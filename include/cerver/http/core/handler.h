@@ -381,6 +381,14 @@ struct _HttpReceive {
 	 */
 	unsigned int n_requests;
 
+	/**
+	 * @brief The stream of HTTP/2 that carries the request, NULL for a request of HTTP/1.x; its response leaves
+	 * through it, and the connection of the receive is not its own to close. Only cerver reads it.
+	 *
+	 * @since 2.1b-26
+	 */
+	struct Http2Stream *http2;
+
 };
 
 /** @brief The state of an HTTP connection, see struct _HttpReceive. */
