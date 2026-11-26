@@ -9,6 +9,8 @@ data
 autobahn-certificates
 autobahn-reports
 fuzz-artifacts
+http2-certificates
+http2-reports
 nginx-tls-certificates
 repeat-artifacts
 testssl-reports
