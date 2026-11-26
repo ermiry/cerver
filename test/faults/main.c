@@ -6,6 +6,7 @@
 #include "client.h"
 #include "core.h"
 #include "http.h"
+#include "http2.h"
 #include "websockets.h"
 
 int main (void) {
@@ -20,6 +21,7 @@ int main (void) {
 	faults_tests_core ();
 	faults_tests_client ();
 	faults_tests_http ();
+	faults_tests_http2 ();
 	faults_tests_websockets ();
 
 	(void) printf ("\nDone with FAULTS tests!\n\n");
