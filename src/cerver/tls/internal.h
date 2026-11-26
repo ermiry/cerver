@@ -573,6 +573,16 @@ CERVER_HIDDEN const char *tls_connection_server_name (const TlsConnection *conne
 
 /**
  * @internal
+ * @brief Returns whether the handshake of a connection chose a protocol in its ALPN.
+ *
+ * @param[in] connection the connection, after its handshake; it can be NULL
+ * @param[in] protocol the name of the protocol, as it is offered
+ * @return true when the connection chose that protocol; false without ALPN or with another one
+ */
+CERVER_HIDDEN bool tls_connection_alpn_is (const TlsConnection *connection, const char *protocol);
+
+/**
+ * @internal
  * @brief Takes the early data that the handshake read, before any receive.
  *
  * @param[in,out] connection the connection

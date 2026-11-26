@@ -23,6 +23,10 @@
 #include "cerver/handler/internal.h"
 #include "cerver/network/socket.h"
 
+#include "cerver/http/core/http.h"
+#include "cerver/http/http2/http2.h"
+#include "cerver/http/http2/internal.h"
+
 #include "cerver/threads/thpool.h"
 #include "cerver/threads/thread.h"
 
@@ -47,6 +51,10 @@
 // the name of the threads of the handshakes and of the maintenance
 #define CERVER_TLS_HANDSHAKES_NAME			"tls"
 #define CERVER_TLS_MAINTENANCE_NAME			"tls-maintenance"
+
+// the protocols of a web cerver that serves HTTP/2, in the order in which it prefers them
+#define CERVER_TLS_HTTP2_ALPN				HTTP2_ALPN_PROTOCOL ",http/1.1"
+#define CERVER_TLS_ALPN_SEPARATOR			','
 
 // a poll () of the maintenance that waits forever
 #define CERVER_TLS_WAIT_FOREVER				(-1)
@@ -181,9 +189,59 @@ static void cerver_tls_context_set (CerverTls *tls, CryptoTlsContext *context) {
 
 }
 
+// whether a list of protocols separated by commas has one
+static bool cerver_tls_alpn_has (const char *protocols, const char *protocol) {
+
+	const size_t length = strlen (protocol);
+
+	bool found = false;
+
+	const char *start = protocols;
+	while (start && !found) {
+		const char *end = strchr (start, CERVER_TLS_ALPN_SEPARATOR);
+		const size_t size = end ? (size_t) (end - start) : strlen (start);
+
+		found = (size == length) && !memcmp (start, protocol, length);
+
+		start = end ? (end + 1) : NULL;
+	}
+
+	return found;
+
+}
+
+// a web cerver that serves HTTP/2 offers it before HTTP/1.1 when it has no protocols of its own; one that does
+// not serve it can not offer it: its connections would choose a protocol that the cerver does not speak
+// returns true when the protocols of the cerver can be offered
+static bool cerver_tls_alpn_prepare (const Cerver *cerver, CerverTls *tls) {
+
+	bool retval = true;
+
+	if (cerver->type == CERVER_TYPE_WEB) {
+		const bool http2 = http_cerver_get_http2 ((const HttpCerver *) cerver->cerver_data);
+		const char *protocols = tls->settings->alpn;
+
+		if (http2 && !protocols) retval = !tls_settings_set_alpn (tls->settings, CERVER_TLS_HTTP2_ALPN);
+
+		else if (!http2 && protocols && cerver_tls_alpn_has (protocols, HTTP2_ALPN_PROTOCOL)) {
+			cerver_log_error (
+				"Cerver %s TLS - its ALPN offers %s and the cerver does not serve HTTP/2: http_cerver_set_http2 ()",
+				cerver->info->name, HTTP2_ALPN_PROTOCOL
+			);
+
+			retval = false;
+		}
+	}
+
+	return retval;
+
+}
+
 static CryptoTlsContext *cerver_tls_context_build (const Cerver *cerver, CerverTls *tls) {
 
 	char error[TLS_ERROR_SIZE] = { 0 };
+
+	if (!cerver_tls_alpn_prepare (cerver, tls)) return NULL;
 
 	CryptoTlsContext *context = cerver_crypto_provider_tls_context_create (
 		tls->settings, true, cerver->type == CERVER_TYPE_WEB, error, sizeof (error)

@@ -1272,4 +1272,13 @@ const char *tls_connection_server_name (const TlsConnection *connection) {
 
 }
 
+bool tls_connection_alpn_is (const TlsConnection *connection, const char *protocol) {
+
+	unsigned int size = 0;
+	const u8 *selected = connection ? cerver_crypto_provider_tls_session_alpn (connection->session, &size) : NULL;
+
+	return selected && protocol && (size == strlen (protocol)) && !memcmp (selected, protocol, size);
+
+}
+
 #pragma endregion
