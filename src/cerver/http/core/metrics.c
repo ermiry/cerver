@@ -17,6 +17,7 @@
 #include "cerver/http/core/internal.h"
 #include "cerver/http/core/metrics.h"
 #include "cerver/http/core/pool.h"
+#include "cerver/http/http2/http2.h"
 #include "cerver/http/requests/request.h"
 #include "cerver/http/routes/route.h"
 #include "cerver/http/routes/tree.h"
@@ -1083,6 +1084,72 @@ static void http_metrics_web_sockets (String *metrics, const HttpCerver *http_ce
 
 }
 
+// a metric of HTTP/2: its name, its help, its type and where its value is in the stats
+typedef struct HttpMetricsHttp2 {
+
+	const char *name;
+	const char *help;
+	const char *const *type;
+	size_t offset;
+
+} HttpMetricsHttp2;
+
+static const HttpMetricsHttp2 http_metrics_http2_values[] = {
+	{
+		"cerver_http2_connections_total", "The connections of HTTP/2 that started.",
+		&http_metrics_type_counter, offsetof (Http2Stats, n_connections)
+	},
+	{
+		"cerver_http2_connections", "The connections of HTTP/2 that are open.",
+		&http_metrics_type_gauge, offsetof (Http2Stats, n_active_connections)
+	},
+	{
+		"cerver_http2_streams_total", "The streams of HTTP/2 whose request was given to a handler.",
+		&http_metrics_type_counter, offsetof (Http2Stats, n_streams)
+	},
+	{
+		"cerver_http2_refused_streams_total", "The streams of HTTP/2 that were refused.",
+		&http_metrics_type_counter, offsetof (Http2Stats, n_refused_streams)
+	},
+	{
+		"cerver_http2_reset_streams_total", "The streams of HTTP/2 that their client reset.",
+		&http_metrics_type_counter, offsetof (Http2Stats, n_reset_streams)
+	},
+	{
+		"cerver_http2_stream_errors_total", "The streams of HTTP/2 that the cerver reset with an error.",
+		&http_metrics_type_counter, offsetof (Http2Stats, n_stream_errors)
+	},
+	{
+		"cerver_http2_connection_errors_total", "The connections of HTTP/2 that the cerver ended with an error.",
+		&http_metrics_type_counter, offsetof (Http2Stats, n_connection_errors)
+	},
+	{
+		"cerver_http2_abuse_connections_total", "The connections of HTTP/2 that the cerver ended because of the frames of an attack.",
+		&http_metrics_type_counter, offsetof (Http2Stats, n_abuse_connections)
+	}
+};
+
+static const size_t http_metrics_n_http2_values = (
+	sizeof (http_metrics_http2_values) / sizeof (HttpMetricsHttp2)
+);
+
+// what a cerver that serves HTTP/2 did with its connections and their streams
+static void http_metrics_http2 (String *metrics, const HttpCerver *http_cerver) {
+
+	Http2Stats stats;
+	http_cerver_get_http2_stats (http_cerver, &stats);
+
+	for (size_t index = 0; index < http_metrics_n_http2_values; index++) {
+		const HttpMetricsHttp2 *value = &http_metrics_http2_values[index];
+
+		const u64 *counter = (const u64 *) ((const char *) &stats + value->offset);
+
+		http_metrics_header (metrics, value->name, value->help, *value->type);
+		http_metrics_value (metrics, value->name, (size_t) *counter);
+	}
+
+}
+
 String *http_cerver_metrics_generate (const HttpCerver *http_cerver) {
 
 	String *metrics = NULL;
@@ -1113,6 +1180,8 @@ String *http_cerver_metrics_generate (const HttpCerver *http_cerver) {
 			http_metrics_uploads (metrics, http_cerver);
 
 			if (http_cerver->web_sockets) http_metrics_web_sockets (metrics, http_cerver);
+
+			if (http_cerver->http2) http_metrics_http2 (metrics, http_cerver);
 
 			if (http_cerver->tree) http_metrics_endpoints_all (metrics, http_cerver);
 		}
