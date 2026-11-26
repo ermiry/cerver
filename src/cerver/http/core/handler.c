@@ -46,6 +46,7 @@
 #include "cerver/http/core/recycle.h"
 #include "cerver/http/core/settings.h"
 #include "cerver/http/headers/fields.h"
+#include "cerver/http/http2/internal.h"
 #include "cerver/http/json/json.h"
 #include "cerver/http/jwt/alg.h"
 #include "cerver/http/jwt/jwt.h"
@@ -299,6 +300,8 @@ static void http_receive_init (HttpReceive *http_receive) {
 		http_receive->connection = NULL;
 
 		http_receive->n_requests = 0;
+
+		http_receive->http2 = NULL;
 
 		http_receive_request_init (http_receive);
 	}
@@ -840,7 +843,13 @@ static HttpClientState http_receive_client_state_check (const HttpReceive *http_
 	const Connection *connection = http_receive->cr ? http_receive->cr->connection : NULL;
 	const int sock_fd = (connection && connection->socket) ? connection->socket->sock_fd : -1;
 
-	if (sock_fd > -1) {
+	// the client of a request of HTTP/2 is gone when it reset its stream or its connection ended:
+	// its socket has the frames of other requests, it says nothing of this one
+	if (http_receive->http2) {
+		state = http2_stream_is_cancelled (http_receive->http2) ? HTTP_CLIENT_STATE_RESET : HTTP_CLIENT_STATE_CONNECTED;
+	}
+
+	else if (sock_fd > -1) {
 		struct pollfd descriptor = { sock_fd, POLLIN | POLLRDHUP, 0 };
 
 		const int ready = poll (&descriptor, 1, 0);
@@ -1574,7 +1583,8 @@ static int http_receive_handle_expect_continue (HttpReceive *http_receive) {
 
 	int retval = 0;
 
-	const String *expect = http_receive->request->headers[HTTP_HEADER_EXPECT];
+	// the request of a stream of HTTP/2 arrived whole: its client does not wait for anything
+	const String *expect = http_receive->http2 ? NULL : http_receive->request->headers[HTTP_HEADER_EXPECT];
 	if (expect && !strcasecmp (expect->str, expect_continue_value)) {
 		const ssize_t sent = http_receive_send_continue (http_receive);
 
@@ -2437,7 +2447,8 @@ void http_receive_close (
 	Connection *connection = http_receive->cr->connection;
 	const int sock_fd = connection->socket->sock_fd;
 
-	if (!http_receive->keep_alive && (sock_fd > -1)) {
+	// the connection of a stream of HTTP/2 has the ones of other requests: only its stream ends
+	if (!http_receive->http2 && !http_receive->keep_alive && (sock_fd > -1)) {
 		socket_end_writes (connection->socket);
 
 		if (rejected) {

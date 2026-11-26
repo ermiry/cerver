@@ -35,6 +35,7 @@
 #include "cerver/http/core/utils.h"
 #include "cerver/http/headers/buffer.h"
 #include "cerver/http/headers/fields.h"
+#include "cerver/http/http2/internal.h"
 #include "cerver/http/json/json.h"
 #include "cerver/http/json/value.h"
 #include "cerver/http/requests/content.h"
@@ -1064,6 +1065,10 @@ static void http_response_sent_bytes (
 	const HttpReceive *http_receive, const size_t bytes
 );
 
+// what the log says that failed when the response of a stream of HTTP/2 could not leave:
+// its client reset it (errno ECONNRESET) or did not open its window in time (EAGAIN)
+static const char http_response_stream_operation[] = { "HTTP/2 stream send" };
+
 // a response that could not be sent completely marks its request,
 // it is counted once as a failed response and where its client left
 static void http_response_send_failed (
@@ -1071,11 +1076,13 @@ static void http_response_send_failed (
 	const int error, const size_t pending
 ) {
 
+	// the response of a request of HTTP/2 leaves through its stream: no call of the socket failed for it
 	char error_description[CERVER_ERRNO_DESCRIPTION_SIZE] = { 0 };
 	cerver_log_with_date (
 		LOG_TYPE_WARNING, LOG_TYPE_HTTP,
 		"http_response_send () - %s () failed - fd %d - errno %d (%s) - pending %zu",
-		operation, http_receive->cr->connection->socket->sock_fd, error,
+		http_receive->http2 ? http_response_stream_operation : operation,
+		http_receive->cr->connection->socket->sock_fd, error,
 		strerror_r (error, error_description, sizeof (error_description)),
 		pending
 	);
@@ -1083,8 +1090,9 @@ static void http_response_send_failed (
 	// the client can not find the end of a response that was cut
 	((HttpReceive *) http_receive)->framed = false;
 
-	// a client that did not read in all the time of the response is taken as gone
-	(void) socket_end_on_send_timeout (http_receive->cr->connection->socket, error);
+	// a client that did not read in all the time of the response is taken as gone;
+	// the one of a stream of HTTP/2 only loses its stream, its connection has other requests
+	if (!http_receive->http2) (void) socket_end_on_send_timeout (http_receive->cr->connection->socket, error);
 
 	http_receive_response_failed (http_receive, error);
 
@@ -1092,7 +1100,8 @@ static void http_response_send_failed (
 
 // how the bytes of a request leave: a thread that handles the request waits for a full socket
 // until the deadline of the response; the thread of an event loop never waits,
-// its connection keeps what the socket does not take and writes it later
+// its connection keeps what the socket does not take and writes it later;
+// the ones of a request of HTTP/2 leave as the frames of its stream
 // returns 0 on success, 1 on error
 static u8 http_response_transport_send (
 	const HttpReceive *http_receive, struct iovec *parts, const int n_parts,
@@ -1100,6 +1109,12 @@ static u8 http_response_transport_send (
 ) {
 
 	HttpConnection *connection = http_receive->connection;
+
+	if (http_receive->http2) {
+		return http2_stream_send (
+			http_receive->http2, parts, n_parts, http_response_send_deadline (http_receive), sent, error
+		);
+	}
 
 	return (connection && http_connection_is_loop_owned (connection)) ?
 		http_connection_send (connection, parts, n_parts, sent, error) :
@@ -1154,7 +1169,9 @@ static void http_response_sent_bytes (
 	if (http_receive->cr->cerver)
 		CERVER_STATS_ADD (http_receive->cr->cerver->stats->total_bytes_sent, bytes);
 
-	http_receive->cr->connection->stats->total_bytes_sent += bytes;
+	// the streams of a connection of HTTP/2 send from several threads
+	if (http_receive->http2) CERVER_STATS_ADD (http_receive->cr->connection->stats->total_bytes_sent, bytes);
+	else http_receive->cr->connection->stats->total_bytes_sent += bytes;
 
 	HttpReceive *receive = (HttpReceive *) http_receive;
 	receive->sent += bytes;
@@ -2464,10 +2481,17 @@ static u8 http_response_send_file_pipe (
 
 	size_t sent = 0;
 	int error = 0;
-	u8 retval = socket_send_file_until (
-		http_receive->cr->connection->socket, file_fd, offset, remaining,
-		http_response_send_deadline (http_receive), &sent, &error
-	);
+
+	// the file of a request of HTTP/2 is read to leave as the data of its stream
+	u8 retval = http_receive->http2 ?
+		http2_stream_send_file (
+			http_receive->http2, file_fd, offset, remaining,
+			http_response_send_deadline (http_receive), &sent, &error
+		) :
+		socket_send_file_until (
+			http_receive->cr->connection->socket, file_fd, offset, remaining,
+			http_response_send_deadline (http_receive), &sent, &error
+		);
 
 	*total_sent += sent;
 
