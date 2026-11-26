@@ -33,6 +33,12 @@
 /** @brief The last chunk of a stream, without trailers. */
 #define HTTP_STREAM_LAST_CHUNK				"0\r\n\r\n"
 
+/** @brief The size of the last chunk of a stream with trailers, that follow it. */
+#define HTTP_STREAM_TRAILERS_CHUNK			"0\r\n"
+
+/** @brief The parts of the end of a stream with trailers: its last chunk, the trailers and "\r\n". */
+#define HTTP_STREAM_TRAILERS_PARTS			3
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -115,6 +121,28 @@ CERVER_EXPORT u8 http_response_stream_write (
  */
 CERVER_EXPORT u8 http_response_stream_end (
 	const struct _HttpReceive *http_receive
+);
+
+/**
+ * @brief Ends the body of a response with trailers: the headers that are only known after the body was sent,
+ * like a checksum or a status of the whole stream.
+ *
+ * In HTTP/1.1 the trailers follow the last chunk (RFC 9112 section 7.1.2), and in HTTP/2 they are the header block
+ * that ends the stream (RFC 9113 section 8.1). The response that started the stream should name them in its
+ * `Trailer` header.
+ *
+ * @param[in] http_receive the receive of the request
+ * @param[in] trailers a response whose headers are the trailers (added with http_response_add_header () or
+ * http_response_add_custom_header ()); only its headers are read, it stays with its owner. NULL or one without
+ * headers ends the stream like http_response_stream_end ()
+ * @retval 0 the stream was ended, or it was already ended
+ * @retval 1 a NULL receive, a stream that was not started or that failed, or its end was not sent
+ * @warning The trailers are not sent to a client of HTTP/1.0, whose stream is not chunked, nor in the response of a
+ * HEAD request.
+ * @since 2.1b-26
+ */
+CERVER_EXPORT u8 http_response_stream_end_with_trailers (
+	const struct _HttpReceive *http_receive, const struct _HttpResponse *trailers
 );
 
 /**
