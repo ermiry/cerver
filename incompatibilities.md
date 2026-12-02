@@ -3,6 +3,25 @@
 The changes of each version that can break code, binaries or peers built with the version before it, the newest first.
 Unlike `CHANGELOG.md`, which only has the current version, every entry stays here.
 
+## 1.9.3 (from 1.9.2)
+
+Three additions that are off by default, so a 1.9.3 behaves like a 1.9.2 until an app enables them. Nothing is removed
+and no field moves: the new fields go at the end of `Cerver` and `Client`, which grow (a binary that allocates them
+itself is built again, cerver allocates both).
+
+- **The stats of a cerver for its clients (#54):** `CERVER_PACKET_TYPE_STATS` (a new row of
+  `CERVER_PACKET_TYPE_MAP`), `cerver_set_stats_requests ()` and `client_request_cerver_stats ()`; the answer is a
+  `CerverStatsSummary` (`cerver_stats_summary_schema`, in `core/serialization.h`) that `CLIENT_EVENT_CERVER_STATS`
+  gets as its response data. A cerver without the option ignores the request like any cerver packet from a client,
+  so a 1.9.3 client talks with a 1.9.2 cerver (it gets no answer), and a connection on hold never gets them.
+- **The resync of a corrupted stream (#211):** `cerver_set_receive_resync ()` and `client_set_receive_resync ()`.
+  With it, a header that does not decode or an invalid size continues at the next valid header of the received
+  buffer instead of closing the connection; the bad bytes are one bad packet. Without it (the default), the
+  connection is closed as before.
+- **SHA-256 with the SHA-2 instructions of ARMv8 (#238):** `sha256_calc ()` uses them when the processor has them
+  (`getauxval ()`), the same hashes, about 6.8 times faster on the machine of the tests; the other processors keep
+  the scalar code (the SHA-NI of x86 is not there yet).
+
 ## 1.9.2 (from 1.9.1)
 
 The ports between the lines and the backlog of the 1.9.1. The ABI and the wire do not change, a 1.9.2 talks with a
