@@ -3,6 +3,20 @@
 The changes of each version that can break code, binaries or peers built with the version before it, the newest first.
 Unlike `CHANGELOG.md`, which only has the current version, every entry stays here.
 
+## 2.0b-80 (from 2.0b-79)
+
+The core of the 1.9.3 of `core`, nothing of HTTP. Only additions, off by default, so a web cerver behaves like in
+the 2.0b-79: see the entry «1.9.3 (from 1.9.2)» of `incompatibilities.md` of `core`.
+
+- **New:** `cerver_set_stats_requests ()`, `client_request_cerver_stats ()`, the row `STATS` of
+  `CERVER_PACKET_TYPE_MAP` and the `CerverStatsSummary` with `cerver_stats_summary_schema`; `cerver_set_receive_resync ()`
+  and `client_set_receive_resync ()`. They are for the TCP packets of cerver, not for HTTP.
+- **`Cerver` and `Client` grow** with their new fields at their end (`stats_requests`, `receive_resync`): no field
+  moves, and cerver allocates both, so an app is only built again if it allocates them itself.
+- **SHA-256 uses the SHA-2 instructions of ARMv8** when the processor has them, with the same hashes.
+- **pycerver 1.1.6** binds the new functions (its `test_bindings.py` requires every public function of the headers
+  that it covers), so the pair of this beta is pycerver 1.1.6 with libauth 0.5.1.
+
 ## 2.0b-79 (from 2.0b-78)
 
 The core of the 1.9.2 of `core` and the failure paths of HTTP that its sweeps found. The ABI, the exported symbols
