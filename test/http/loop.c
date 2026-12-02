@@ -82,6 +82,16 @@
 // the pauses of the thread that completes a deferred request after its cerver was asked to stop
 #define LOOP_DEFERRED_LATE_PAUSES			(1 << 6)
 
+// secs of the drain timeout of the cerver that stops with deferred requests that nobody completes
+#define LOOP_ABANDONED_DRAIN_TIMEOUT		1
+
+// the deferred requests that are completed around their request timeout, and the secs after the first one was
+// sent when the first one is completed and over which they all are; the even ones run in the event loops
+#define LOOP_RACED_REQUESTS					(1 << 6)
+#define LOOP_RACED_START					0.875
+#define LOOP_RACED_WINDOW					0.5
+#define LOOP_RACED_PARITY					2
+
 #define LOOP_ALARM							256
 
 #define LOOP_THREADS						2
@@ -239,6 +249,19 @@ static const char *loop_files_body = {
 // the content of the file of every request of the tests with one
 static const char *loop_files_content = { "the file of a request" };
 
+// the head of the request of the endpoint of the event loops whose uploads go to a directory of their own, with
+// the body of loop_files_body, and the directory that its dirname generator gives them
+static const char *loop_directory_head = {
+	"POST /loop/directory HTTP/1.1\r\n"
+	"Host: localhost\r\n"
+	"Content-Type: multipart/form-data; boundary=server-test\r\n"
+	"Content-Length: 151\r\n"
+	"\r\n"
+};
+
+static const char *loop_directory_name = { "loop-directory" };
+static const char *loop_directory_part = { "file" };
+
 // the head of a request with a value and a file for the endpoint whose files cerver saves
 static const char *loop_files_form_head = {
 	"POST /loop/files HTTP/1.1\r\n"
@@ -354,6 +377,8 @@ static const char *loop_pool_client_request = { "GET /loop/pool/client HTTP/1.1\
 static const char *loop_deferred_after_request = { "GET /loop/after HTTP/1.1\r\nHost: localhost\r\n\r\n" };
 static const char *loop_held_request = { "GET /loop/held HTTP/1.1\r\nHost: localhost\r\n\r\n" };
 static const char *loop_pool_held_request = { "GET /loop/pool/held HTTP/1.1\r\nHost: localhost\r\n\r\n" };
+static const char *loop_raced_request = { "GET /loop/raced HTTP/1.1\r\nHost: localhost\r\n\r\n" };
+static const char *loop_pool_raced_request = { "GET /loop/pool/raced HTTP/1.1\r\nHost: localhost\r\n\r\n" };
 
 // what the thread that completes a deferred request answers it with
 static const char *loop_deferred_body = { "deferred" };
@@ -429,6 +454,9 @@ static bool loop_per_core = false;
 
 // the request timeout of the cervers of the test that runs now, in seconds; 0 keeps the default one
 static unsigned int loop_request_timeout = 0;
+
+// the drain timeout of the cervers of the test that runs now, in seconds; 0 keeps LOOP_DRAIN_TIMEOUT
+static unsigned int loop_drain_timeout = 0;
 
 #pragma region routes
 
@@ -761,6 +789,25 @@ static void loop_held_handler (CerverHttpContext *context) {
 
 }
 
+// the contexts of the requests whose response is completed around their request timeout, in the order of their
+// requests, and the handlers that deferred them
+static CerverHttpContext *loop_raced_contexts[LOOP_RACED_REQUESTS] = { 0 };
+static unsigned int loop_raced_count = 0;
+
+// defers its response and returns: the test sends one request at a time, so the count is the index of its context
+static void loop_raced_handler (CerverHttpContext *context) {
+
+	test_check_unsigned_eq (cerver_http_context_defer (context), 0, NULL);
+
+	const unsigned int index = __atomic_load_n (&loop_raced_count, __ATOMIC_SEQ_CST);
+	test_check_true (index < LOOP_RACED_REQUESTS);
+
+	__atomic_store_n (&loop_raced_contexts[index], context, __ATOMIC_SEQ_CST);
+
+	test_counter_add (&loop_raced_count);
+
+}
+
 // the processors that the thread of the caller can run in, 0 when they can not be read
 static unsigned int loop_processors (void) {
 
@@ -867,6 +914,81 @@ static void loop_upload_thread_expect (const char *prefix) {
 	}
 
 	test_check_int_eq (strncmp (saved, prefix, strlen (prefix)), 0, NULL);
+
+}
+
+// the thread that named the uploads directory of the last request of the test, and whether its handler found its
+// file saved in that directory, with its content
+static char loop_directory_thread[LOOP_THREAD_NAME_SIZE] = { 0 };
+static bool loop_directory_found = false;
+
+static void loop_uploads_dirname_generator (CerverHttpContext *context) {
+
+	(void) pthread_mutex_lock (&loop_threads_mutex);
+	(void) pthread_getname_np (pthread_self (), loop_directory_thread, LOOP_THREAD_NAME_SIZE);
+	(void) pthread_mutex_unlock (&loop_threads_mutex);
+
+	cerver_http_request_set_uploads_directory (context, "%s", loop_directory_name);
+
+}
+
+static void loop_directory_reset (void) {
+
+	(void) pthread_mutex_lock (&loop_threads_mutex);
+	(void) memset (loop_directory_thread, 0, LOOP_THREAD_NAME_SIZE);
+	(void) pthread_mutex_unlock (&loop_threads_mutex);
+
+	__atomic_store_n (&loop_directory_found, false, __ATOMIC_SEQ_CST);
+
+}
+
+static void loop_directory_thread_expect (const char *prefix) {
+
+	char saved[LOOP_THREAD_NAME_SIZE] = { 0 };
+
+	(void) pthread_mutex_lock (&loop_threads_mutex);
+	(void) memcpy (saved, loop_directory_thread, LOOP_THREAD_NAME_SIZE);
+	(void) pthread_mutex_unlock (&loop_threads_mutex);
+
+	if (strncmp (saved, prefix, strlen (prefix))) {
+		(void) fprintf (stderr, "the thread \"%s\" is not one of \"%s\"\n", saved, prefix);
+	}
+
+	test_check_int_eq (strncmp (saved, prefix, strlen (prefix)), 0, NULL);
+
+}
+
+// the file was saved with its content: the handler reads it before the request ends, that deletes it
+static bool loop_directory_file_is_saved (const char *path) {
+
+	char content[LOOP_PARTS_DATA_SIZE] = { 0 };
+
+	const int file = open (path, O_RDONLY);
+	const ssize_t length = (file > -1) ? read (file, content, LOOP_PARTS_DATA_SIZE - 1) : -1;
+	if (file > -1) (void) close (file);
+
+	return (length == (ssize_t) strlen (loop_files_content)) && !strcmp (content, loop_files_content);
+
+}
+
+// the file of the request is in the directory that its generator named, inside the uploads path
+static void loop_directory_handler (CerverHttpContext *context) {
+
+	char directory[LOOP_PARTS_DATA_SIZE] = { 0 };
+	(void) snprintf (directory, LOOP_PARTS_DATA_SIZE, "%s/%s/", LOOP_UPLOADS_PATH, loop_directory_name);
+
+	const CerverHttpView saved = cerver_http_part_saved_filename (
+		cerver_http_request_part (context, loop_directory_part)
+	);
+
+	const bool found = saved.data
+		&& !strncmp (saved.data, directory, strlen (directory))
+		&& cerver_http_view_equals (cerver_http_request_uploads_directory (context), loop_directory_name)
+		&& loop_directory_file_is_saved (saved.data);
+
+	__atomic_store_n (&loop_directory_found, found, __ATOMIC_SEQ_CST);
+
+	loop_thread_handler (context);
 
 }
 
@@ -1167,6 +1289,10 @@ static void loop_routes (CerverHttp *http_cerver) {
 	test_check_ptr (cerver_http_group_get (group, "held", loop_held_handler));
 	test_check_ptr (cerver_http_group_get (pool, "held", loop_held_handler));
 
+	// the deferred responses that are completed around their request timeout
+	test_check_ptr (cerver_http_group_get (group, "raced", loop_raced_handler));
+	test_check_ptr (cerver_http_group_get (pool, "raced", loop_raced_handler));
+
 	// the handlers that ask another endpoint for their response, with the HTTP client of the cerver
 	test_check_ptr (cerver_http_group_get (group, "client", loop_client_handler));
 	test_check_ptr (cerver_http_group_get (pool, "client", loop_client_waiting_handler));
@@ -1183,6 +1309,12 @@ static void loop_routes (CerverHttp *http_cerver) {
 	test_check_ptr (files_endpoint);
 	cerver_http_endpoint_set_modifier (files_endpoint, HTTP_ROUTE_MODIFIER_MULTI_PART);
 	loop_files_endpoint = files_endpoint;
+
+	// the endpoint of the event loops whose uploads go to a directory that its generator names
+	CerverHttpEndpoint *directory_endpoint = cerver_http_group_post (group, "directory", loop_directory_handler);
+	test_check_ptr (directory_endpoint);
+	cerver_http_endpoint_set_modifier (directory_endpoint, HTTP_ROUTE_MODIFIER_MULTI_PART);
+	cerver_http_endpoint_set_uploads_dirname_generator (directory_endpoint, loop_uploads_dirname_generator);
 
 	CerverHttpEndpoint *pool_files_endpoint = cerver_http_group_post (pool, "files", loop_thread_handler);
 	test_check_ptr (pool_files_endpoint);
@@ -1255,7 +1387,7 @@ static void *loop_server_thread (void *server_ptr) {
 
 	LoopServer *server = (LoopServer *) server_ptr;
 
-	test_check_unsigned_eq (cerver_start (server->cerver), 0, NULL);
+	test_check_start (cerver_start (server->cerver));
 
 	return NULL;
 
@@ -1271,7 +1403,7 @@ static Cerver *loop_cerver_create (void) {
 
 	cerver_set_thpool_n_threads (cerver, LOOP_THREADS);
 	cerver_set_thpool_queue_size (cerver, LOOP_QUEUE_SIZE);
-	cerver_set_drain_timeout (cerver, LOOP_DRAIN_TIMEOUT);
+	cerver_set_drain_timeout (cerver, loop_drain_timeout ? loop_drain_timeout : LOOP_DRAIN_TIMEOUT);
 
 	if (loop_per_core) {
 		cerver_set_io_threads (cerver, CERVER_IO_THREADS_PER_CORE);
@@ -2716,6 +2848,71 @@ static void test_loop_files (void) {
 
 }
 
+// the request of an event loop whose uploads go to a directory of their own: a thread of the pool parses its
+// body, and it names and creates that directory with its first bytes, the loop never does. Its file is saved in
+// it and its handler runs in its loop
+static void loop_directory_expect (LoopClient *client) {
+
+	loop_client_expect_thread (client, loop_events_thread);
+
+	loop_directory_thread_expect (loop_pool_thread);
+
+	test_check_true (__atomic_load_n (&loop_directory_found, __ATOMIC_SEQ_CST));
+
+}
+
+// the head and the body in one send
+static void loop_directory_joined_exchange (LoopClient *client) {
+
+	char request[LOOP_PIPELINE_SIZE] = { 0 };
+	const int length = snprintf (request, LOOP_PIPELINE_SIZE, "%s%s", loop_directory_head, loop_files_body);
+	test_check_true ((length > 0) && (length < LOOP_PIPELINE_SIZE));
+
+	loop_directory_reset ();
+
+	loop_client_send_bytes (client, request, (size_t) length);
+
+	loop_directory_expect (client);
+
+}
+
+// the head alone first: the body continues without bytes until they arrive (since the 3.0b-14, the loop named and
+// created the directory when it parsed the head)
+static void loop_directory_split_exchange (LoopClient *client) {
+
+	loop_directory_reset ();
+
+	loop_client_send (client, loop_directory_head);
+	loop_pause ();
+
+	loop_client_send (client, loop_files_body);
+
+	loop_directory_expect (client);
+
+}
+
+static void test_loop_uploads_directory (void) {
+
+	(void) mkdir (LOOP_UPLOADS_PATH, LOOP_UPLOADS_MODE);
+
+	LoopServer *server = loop_server_start (true);
+
+	LoopClient *client = loop_client_connect (server);
+
+	loop_directory_joined_exchange (client);
+	loop_directory_split_exchange (client);
+
+	loop_client_thread (client, loop_thread_request, loop_events_thread);
+
+	loop_client_close (client);
+
+	loop_server_stop (server);
+
+	// the files were deleted when their requests ended, and the directory that they created with them
+	test_check_int_eq (rmdir (LOOP_UPLOADS_PATH), 0, NULL);
+
+}
+
 // a request whose parts are taken by handlers of its endpoint: they get each part, in order and in a thread of
 // the pool, and the request is handled where its endpoint runs
 static void loop_parts_exchange (LoopClient *client, const char *head, const char *prefix) {
@@ -2991,8 +3188,9 @@ static void test_loop_verdict_request (void) {
 
 }
 
-// a verdict that is not given before the request timeout loses its client: its connection is shut down, and the
-// request is rejected when its verdict arrives, whatever it is: its handler never runs
+// a verdict that is not given before the request timeout loses its client: it is answered with 504 and its
+// connection is shut down, and the request is rejected when its verdict arrives late, whatever it is: its handler
+// never runs (since the 3.0b-14, the client had nothing)
 static void loop_verdict_timeout_exchange (const LoopServer *server, const char *request) {
 
 	LoopClient *client = loop_client_connect (server);
@@ -3003,11 +3201,12 @@ static void loop_verdict_timeout_exchange (const LoopServer *server, const char 
 
 	CerverHttpContext *context = loop_verdict_take (handlers + 1);
 
+	loop_client_expect_status (client, HTTP_STATUS_GATEWAY_TIMEOUT);
 	loop_client_expect_end (client);
 
 	test_check_true (cerver_http_context_client_is_gone (context));
 
-	test_check_unsigned_eq (cerver_http_context_authentication_complete (context, true), 0, NULL);
+	test_check_unsigned_eq (cerver_http_context_authentication_complete (context, true), 1, NULL);
 
 	loop_client_close (client);
 
@@ -3043,8 +3242,9 @@ static void test_loop_verdict_timeout (void) {
 
 }
 
-// a deferred response that is not completed before the request timeout loses its client: its connection is
-// shut down, what is written of the response fails, and the request is still completed
+// a deferred response that is not completed before the request timeout loses its client: it is answered with 503
+// and its connection is shut down, what is written of the response fails, and the request ends when it is
+// completed, late (since the 3.0b-14, the client had nothing)
 static void loop_deferred_timeout_exchange (const LoopServer *server, const char *request) {
 
 	LoopClient *client = loop_client_connect (server);
@@ -3055,6 +3255,7 @@ static void loop_deferred_timeout_exchange (const LoopServer *server, const char
 
 	CerverHttpContext *context = loop_deferred_take (handlers + 1);
 
+	loop_client_expect_status (client, HTTP_STATUS_SERVICE_UNAVAILABLE);
 	loop_client_expect_end (client);
 
 	test_check_true (cerver_http_context_client_is_gone (context));
@@ -3063,7 +3264,7 @@ static void loop_deferred_timeout_exchange (const LoopServer *server, const char
 		cerver_http_response_send_text (context, loop_deferred_body, strlen (loop_deferred_body)), 1, NULL
 	);
 
-	test_check_unsigned_eq (cerver_http_context_complete (context), 0, NULL);
+	test_check_unsigned_eq (cerver_http_context_complete (context), 1, NULL);
 
 	loop_client_close (client);
 
@@ -3258,6 +3459,341 @@ static void test_loop_deferred_stream (void) {
 
 }
 
+// what a deferred request that is given up waits for: who completes its response, or who gives its verdict
+static unsigned int loop_abandoned_handlers (const bool verdict) {
+
+	return verdict ? __atomic_load_n (&loop_verdict_count, __ATOMIC_SEQ_CST) : loop_deferred_handlers ();
+
+}
+
+static CerverHttpContext *loop_abandoned_take (const bool verdict, const unsigned int count) {
+
+	return verdict ? loop_verdict_take (count) : loop_deferred_take (count);
+
+}
+
+static u8 loop_abandoned_complete (CerverHttpContext *context, const bool verdict) {
+
+	return verdict ?
+		cerver_http_context_authentication_complete (context, true) : cerver_http_context_complete (context);
+
+}
+
+// a verdict that nobody gave is a 504, a response that nobody completed a 503
+static unsigned int loop_abandoned_status (const bool verdict) {
+
+	return verdict ? HTTP_STATUS_GATEWAY_TIMEOUT : HTTP_STATUS_SERVICE_UNAVAILABLE;
+
+}
+
+// the teardown drains the cerver: it waits until the request that was given up is completed
+static void *loop_server_end_thread (void *server_ptr) {
+
+	loop_server_end ((LoopServer *) server_ptr);
+
+	return NULL;
+
+}
+
+// a cerver that stops gives its deferred requests the time of its drain: the one that nobody completed by then is
+// answered and its connection is shut down, and it ends when it is completed, late. The teardown waits for that,
+// and then it releases the cerver and the request
+static void loop_abandoned_drain_exchange (const char *request, const bool verdict) {
+
+	LoopServer *server = loop_server_start (true);
+
+	LoopClient *client = loop_client_connect (server);
+
+	const unsigned int handlers = loop_abandoned_handlers (verdict);
+
+	loop_client_send (client, request);
+
+	CerverHttpContext *context = loop_abandoned_take (verdict, handlers + 1);
+
+	// cerver_start () returns when its cerver is asked to stop: the drain is of its teardown
+	loop_server_shutdown (server);
+
+	pthread_t thread;
+	test_check_int_eq (pthread_create (&thread, NULL, loop_server_end_thread, server), 0, NULL);
+
+	loop_client_expect_status (client, loop_abandoned_status (verdict));
+	loop_client_expect_end (client);
+
+	test_check_true (cerver_http_context_client_is_gone (context));
+
+	test_check_unsigned_eq (loop_abandoned_complete (context, verdict), 1, NULL);
+
+	test_check_int_eq (pthread_join (thread, NULL), 0, NULL);
+
+	loop_client_close (client);
+
+}
+
+// the deferred responses and the deferred verdicts that are still waiting when the drain of their cerver ends, in
+// the event loops and in the pool of threads (since the 3.0b-14, the drain waited for them until its grace ended)
+static void test_loop_deferred_drained (void) {
+
+	loop_drain_timeout = LOOP_ABANDONED_DRAIN_TIMEOUT;
+
+	__atomic_store_n (&loop_verdict_refused, 0, __ATOMIC_SEQ_CST);
+
+	loop_abandoned_drain_exchange (loop_deferred_request, false);
+	loop_abandoned_drain_exchange (loop_pool_deferred_request, false);
+	loop_abandoned_drain_exchange (loop_verdict_request, true);
+	loop_abandoned_drain_exchange (loop_pool_verdict_request, true);
+
+	// the handler of the endpoint of the GET, that writes this, never ran
+	test_check_unsigned_eq (__atomic_load_n (&loop_verdict_refused, __ATOMIC_SEQ_CST), 0, NULL);
+
+	loop_drain_timeout = 0;
+
+}
+
+// reads until the cerver ends the connection
+static void loop_client_read_end (LoopClient *client) {
+
+	ssize_t received = 1;
+	while ((received > 0) && (client->length < LOOP_BUFFER_SIZE)) {
+		received = recv (client->fd, client->buffer + client->length, LOOP_BUFFER_SIZE - client->length, 0);
+
+		if (received > 0) client->length += (size_t) received;
+		else if (received < 0) client->timed_out = (errno == EAGAIN) || (errno == EWOULDBLOCK);
+	}
+
+	// a client that waited until its receive timeout did not see its connection end
+	test_check_false (client->timed_out);
+
+}
+
+// what the client received starts with a status line, and it is the only one
+static void loop_client_expect_one_status (const LoopClient *client) {
+
+	const size_t prefix = strlen (loop_status_prefix);
+
+	test_check_true (client->length > prefix);
+	test_check_int_eq (strncmp (client->buffer, loop_status_prefix, prefix), 0, NULL);
+
+	const bool another = memmem (client->buffer + prefix, client->length - prefix, loop_status_prefix, prefix) != NULL;
+	if (another) {
+		(void) fprintf (
+			stderr, "the client received another status line:\n%.*s\n", (int) client->length, client->buffer
+		);
+	}
+
+	test_check_false (another);
+
+}
+
+// a deferred response whose start was written before its handler returned, and that nobody completes before the
+// request timeout: its client has what was written, and then its connection ends, without a 503 after it. What
+// is written of it fails, and the request ends when it is completed, late
+static void loop_started_timeout_exchange (const LoopServer *server, const char *request) {
+
+	LoopClient *client = loop_client_connect (server);
+
+	const unsigned int handlers = loop_deferred_handlers ();
+
+	loop_client_send (client, request);
+
+	CerverHttpContext *context = loop_deferred_take (handlers + 1);
+
+	test_check_true (loop_client_wait_text (client, loop_header_end));
+	test_check_true (loop_client_has_text (client, loop_stream_chunked));
+
+	loop_client_read_end (client);
+
+	loop_client_expect_one_status (client);
+	test_check_false (loop_client_has_text (client, loop_stream_last_chunk));
+
+	test_check_true (cerver_http_context_client_is_gone (context));
+
+	test_check_unsigned_eq (
+		cerver_http_response_stream_write (context, loop_stream_first, strlen (loop_stream_first)), 1, NULL
+	);
+
+	test_check_unsigned_eq (cerver_http_context_complete (context), 1, NULL);
+
+	loop_client_close (client);
+
+	// the request ended: its connection left its loop
+	loop_server_wait (server, loop_server_connections, 0);
+
+}
+
+// the request timeout of a deferred response whose start was written, and then the cerver still serves
+static void loop_started_timeout (const char *request) {
+
+	loop_request_timeout = LOOP_DEFERRED_REQUEST_TIMEOUT;
+
+	LoopServer *server = loop_server_start (true);
+
+	loop_started_timeout_exchange (server, request);
+
+	// the cerver still serves
+	LoopClient *client = loop_client_connect (server);
+	loop_client_thread (client, loop_thread_request, loop_events_thread);
+	loop_client_close (client);
+
+	loop_server_stop (server);
+
+	loop_request_timeout = 0;
+
+}
+
+// the start of the stream was written by its handler in a thread of the pool
+static void test_loop_deferred_started (void) {
+
+	loop_started_timeout (loop_pool_stream_request);
+
+}
+
+// the start of the stream was written by its handler in its event loop: that write takes the output of the
+// request too, so the loop that gives the request up does not answer it with a 503 after the start of the stream
+// (a write of the thread of the loop did not take it while the 3.0b-14 was written)
+static void test_loop_deferred_started_in_loop (void) {
+
+	loop_started_timeout (loop_stream_request);
+
+}
+
+// a deferred request that is completed around its request timeout, and what writing its response and completing
+// it returned
+typedef struct LoopRaced {
+
+	LoopClient *client;
+	CerverHttpContext *context;
+
+	u8 sent;
+	u8 completed;
+
+} LoopRaced;
+
+// the even requests are handled in the event loops, the odd ones in the pool of threads
+static const char *loop_raced_request_of (const unsigned int index) {
+
+	return (index % LOOP_RACED_PARITY) ? loop_pool_raced_request : loop_raced_request;
+
+}
+
+// one request at a time: its handler took the next context
+static void loop_raced_send (const LoopServer *server, LoopRaced *raced, const unsigned int index) {
+
+	raced->client = loop_client_connect (server);
+
+	loop_client_send (raced->client, loop_raced_request_of (index));
+
+	test_check_unsigned_eq (
+		test_wait_counter (&loop_raced_count, index + 1, LOOP_WAIT_TIMEOUT * test_time_scale ()), index + 1, NULL
+	);
+
+	raced->context = __atomic_load_n (&loop_raced_contexts[index], __ATOMIC_SEQ_CST);
+
+}
+
+static void loop_wait_until (const double when) {
+
+	while (test_wait_now () < when) loop_pause ();
+
+}
+
+static void loop_raced_complete (LoopRaced *raced, const double when) {
+
+	loop_wait_until (when);
+
+	raced->sent = cerver_http_response_send_text (raced->context, loop_deferred_body, strlen (loop_deferred_body));
+
+	raced->completed = cerver_http_context_complete (raced->context);
+
+}
+
+// completed in time: its response was written, its client has it and its connection is kept
+static void loop_raced_answered (LoopRaced *raced) {
+
+	if (raced->sent) (void) fprintf (stderr, "a deferred request was completed without its response\n");
+
+	test_check_unsigned_eq (raced->sent, 0, NULL);
+
+	loop_client_expect_text (raced->client, loop_deferred_body);
+
+}
+
+// the write of its response failed: its loop gave up on it before the write (its client has a 503 and the end), or
+// right after it took the response (its client is cut, with the response when its loop sent it before that)
+static void loop_raced_abandoned (LoopClient *client) {
+
+	LoopAnswer answer;
+	if (loop_client_answer (client, &answer)) {
+		test_check (
+			(answer.status == HTTP_STATUS_SERVICE_UNAVAILABLE) || (answer.status == HTTP_STATUS_OK),
+			"a request that was given up has another status"
+		);
+	}
+
+	loop_client_expect_end (client);
+
+}
+
+// its response was written before its loop gave up on it: its client is only cut, with the response when its loop
+// sent it before that, never with a 503
+static void loop_raced_cut (LoopClient *client) {
+
+	LoopAnswer answer;
+	if (loop_client_answer (client, &answer)) test_check_unsigned_eq (answer.status, HTTP_STATUS_OK, NULL);
+
+	loop_client_expect_end (client);
+
+}
+
+static void loop_raced_expect (LoopRaced *raced) {
+
+	if (!raced->completed) loop_raced_answered (raced);
+	else if (raced->sent) loop_raced_abandoned (raced->client);
+	else loop_raced_cut (raced->client);
+
+}
+
+// deferred requests whose responses are completed from the thread of the test right around their request
+// timeout, in the event loops and in the pool of threads: each one is either answered or given up, with what
+// completing it returned, and the cerver still serves
+static void test_loop_deferred_raced (void) {
+
+	loop_request_timeout = LOOP_DEFERRED_REQUEST_TIMEOUT;
+
+	__atomic_store_n (&loop_raced_count, 0, __ATOMIC_SEQ_CST);
+
+	LoopServer *server = loop_server_start (true);
+
+	LoopRaced raced[LOOP_RACED_REQUESTS];
+	(void) memset (raced, 0, sizeof (raced));
+
+	const double first = test_wait_now ();
+
+	for (unsigned int idx = 0; idx < LOOP_RACED_REQUESTS; idx++) loop_raced_send (server, &raced[idx], idx);
+
+	// the completions are spread over a window that holds the request timeouts
+	for (unsigned int idx = 0; idx < LOOP_RACED_REQUESTS; idx++) {
+		loop_raced_complete (
+			&raced[idx], first + LOOP_RACED_START + ((LOOP_RACED_WINDOW * idx) / LOOP_RACED_REQUESTS)
+		);
+	}
+
+	for (unsigned int idx = 0; idx < LOOP_RACED_REQUESTS; idx++) {
+		loop_raced_expect (&raced[idx]);
+
+		loop_client_close (raced[idx].client);
+	}
+
+	// the cerver still serves
+	LoopClient *client = loop_client_connect (server);
+	loop_client_thread (client, loop_thread_request, loop_events_thread);
+	loop_client_close (client);
+
+	loop_server_stop (server);
+
+	loop_request_timeout = 0;
+
+}
+
 #pragma endregion
 
 static void loop_big_body_create (void) {
@@ -3314,11 +3850,16 @@ void http_tests_loop (void) {
 	test_run (test_loop_verdict_timeout);
 	test_run (test_loop_verdict_static);
 	test_run (test_loop_files);
+	test_run (test_loop_uploads_directory);
 	test_run (test_loop_parts);
 	test_run (test_loop_stream_drained);
 	test_run (test_loop_deferred_timeout);
 	test_run (test_loop_deferred_stop);
 	test_run (test_loop_deferred_stream);
+	test_run (test_loop_deferred_drained);
+	test_run (test_loop_deferred_started);
+	test_run (test_loop_deferred_raced);
+	test_run (test_loop_deferred_started_in_loop);
 
 	(void) alarm (0);
 
