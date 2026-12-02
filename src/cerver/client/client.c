@@ -297,6 +297,8 @@ Client *client_new (void) {
 		client->stats = NULL;
 
 		client->recycle_next = NULL;
+
+		client->receive_resync = CLIENT_DEFAULT_RECEIVE_RESYNC;
 	}
 
 	return client;
@@ -561,6 +563,15 @@ void client_set_max_bad_packets (
 ) {
 
 	if (client) client->max_bad_packets = max_bad_packets;
+
+}
+
+// a corrupted stream continues at its next valid header, the default value is CLIENT_DEFAULT_RECEIVE_RESYNC
+void client_set_receive_resync (
+	Client *client, bool value
+) {
+
+	if (client) client->receive_resync = value;
 
 }
 
