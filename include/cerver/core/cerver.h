@@ -89,6 +89,12 @@
 /** @brief cerver_start () ignores SIGPIPE by default when the process has not set a handler for it. */
 #define CERVER_DEFAULT_IGNORE_SIGPIPE				true
 
+/**
+ * @brief A cerver does not answer the stats requests of its clients by default (cerver_set_stats_requests ()).
+ * @since 1.9.3
+ */
+#define CERVER_DEFAULT_STATS_REQUESTS				false
+
 /** @brief The default number of threads of the thpool. */
 #define CERVER_DEFAULT_POOL_THREADS					4
 
@@ -478,6 +484,13 @@ struct _Cerver {
 	/** @brief The load balancer that the cerver belongs to, NULL if it does not belong to one. */
 	struct _Balancer *balancer;
 
+	/**
+	 * @brief The cerver answers the stats requests of its authenticated clients, see cerver_set_stats_requests ();
+	 * at the end of the struct, so the offsets of the other fields do not change.
+	 * @since 1.9.3
+	 */
+	bool stats_requests;
+
 };
 
 /** @brief A cerver, see struct _Cerver. */
@@ -602,6 +615,23 @@ CERVER_EXPORT bool cerver_is_running (const Cerver *cerver);
  * @param[in] value true to ignore it, the default is #CERVER_DEFAULT_IGNORE_SIGPIPE
  */
 CERVER_EXPORT void cerver_set_ignore_sigpipe (
+	Cerver *cerver, bool value
+);
+
+/**
+ * @brief Sets whether the cerver answers the stats requests of its clients (client_request_cerver_stats ()).
+ *
+ * A client that asks for the stats gets a PACKET_TYPE_CERVER packet of CERVER_PACKET_TYPE_STATS with a
+ * CerverStatsSummary: its uptime, its clients and its connections, and the packets and bytes that it received and
+ * sent. A connection that is on hold (not authenticated yet) never gets them, and a cerver without the option
+ * ignores the request, as it did before.
+ *
+ * @param[in,out] cerver the cerver
+ * @param[in] value true to answer them, the default is #CERVER_DEFAULT_STATS_REQUESTS
+ * @warning The stats tell a client how busy the cerver is: enable them only for clients that can know it.
+ * @since 1.9.3
+ */
+CERVER_EXPORT void cerver_set_stats_requests (
 	Cerver *cerver, bool value
 );
 
