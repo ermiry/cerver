@@ -21,7 +21,7 @@ void cerver_http_origin_delete (void *origin_ptr) {
 
 }
 
-const int cerver_http_origin_get_len (
+int cerver_http_origin_get_len (
 	const HttpOrigin *origin
 ) {
 

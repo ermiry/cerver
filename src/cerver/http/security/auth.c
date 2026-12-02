@@ -53,7 +53,7 @@ const char *cerver_http_jwt_get_bearer (const HttpJwt *http_jwt) {
 
 }
 
-const size_t cerver_http_jwt_get_bearer_len (const HttpJwt *http_jwt) {
+size_t cerver_http_jwt_get_bearer_len (const HttpJwt *http_jwt) {
 
 	return http_jwt->bearer_len;
 
@@ -65,7 +65,7 @@ const char *cerver_http_jwt_get_json (const HttpJwt *http_jwt) {
 
 }
 
-const size_t cerver_http_jwt_get_json_len (const HttpJwt *http_jwt) {
+size_t cerver_http_jwt_get_json_len (const HttpJwt *http_jwt) {
 
 	return http_jwt->json_len;
 

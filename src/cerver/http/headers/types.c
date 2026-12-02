@@ -80,7 +80,7 @@ static void http_headers_table_init (void) {
 
 }
 
-const CerverHttpHeader cerver_http_header_with_string (
+CerverHttpHeader cerver_http_header_with_string (
 	const char *header_type_string
 ) {
 
