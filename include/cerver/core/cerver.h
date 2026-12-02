@@ -95,6 +95,12 @@
  */
 #define CERVER_DEFAULT_STATS_REQUESTS				false
 
+/**
+ * @brief A corrupted stream closes its connection by default (cerver_set_receive_resync ()).
+ * @since 1.9.3
+ */
+#define CERVER_DEFAULT_RECEIVE_RESYNC				false
+
 /** @brief The default number of threads of the thpool. */
 #define CERVER_DEFAULT_POOL_THREADS					4
 
@@ -491,6 +497,12 @@ struct _Cerver {
 	 */
 	bool stats_requests;
 
+	/**
+	 * @brief A corrupted stream of a client continues at its next valid header, see cerver_set_receive_resync ().
+	 * @since 1.9.3
+	 */
+	bool receive_resync;
+
 };
 
 /** @brief A cerver, see struct _Cerver. */
@@ -632,6 +644,25 @@ CERVER_EXPORT void cerver_set_ignore_sigpipe (
  * @since 1.9.3
  */
 CERVER_EXPORT void cerver_set_stats_requests (
+	Cerver *cerver, bool value
+);
+
+/**
+ * @brief Sets whether a corrupted stream of a client continues at its next valid header instead of closing.
+ *
+ * A header that does not decode or a packet with an invalid size means that the stream is corrupted: by default
+ * the connection is closed. With the resync, the rest of the received buffer is searched for the next header that
+ * decodes and has a valid size, from the byte after the start of the bad one, and the packets continue from it;
+ * the bad bytes are counted as one bad packet (so the check of the bad packets still drops the connection), and the
+ * connection is closed when the buffer has no valid header. The search does not cross to the next buffer.
+ *
+ * @param[in,out] cerver the cerver
+ * @param[in] value true to resync, the default is #CERVER_DEFAULT_RECEIVE_RESYNC
+ * @warning Random bytes can look like a valid header: use it with peers that only send cerver packets, like the
+ * clients of a link that can corrupt them, not with any peer of the network.
+ * @since 1.9.3
+ */
+CERVER_EXPORT void cerver_set_receive_resync (
 	Cerver *cerver, bool value
 );
 
