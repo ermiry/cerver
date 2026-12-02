@@ -169,16 +169,19 @@ static bool http_receive_web_socket_validate (
 
 }
 
-// the Origin of the request is in the origins whitelist of the cerver
+// the Origin of the request is one of the origins of its endpoint, of its groups or of the whitelist of the cerver
 static bool http_receive_web_socket_origin_allowed (
-	const HttpCerver *http_cerver, const HttpRequest *request
+	const HttpReceive *http_receive, const HttpRequest *request
 ) {
 
 	const String *origin = request->headers[HTTP_HEADER_ORIGIN];
 
+	u8 n_origins = 0;
+	const HttpOrigin *origins = http_receive_origins (http_receive, &n_origins);
+
 	bool allowed = false;
-	for (u8 idx = 0; origin && !allowed && (idx < http_cerver->n_origins); idx++) {
-		allowed = !strcmp (http_cerver->origins_whitelist[idx].value, origin->str);
+	for (u8 idx = 0; origin && !allowed && (idx < n_origins); idx++) {
+		allowed = !strcmp (origins[idx].value, origin->str);
 	}
 
 	return allowed;
@@ -252,7 +255,7 @@ static int http_receive_web_socket_prepare (
 		);
 	}
 
-	else if (endpoint->resolved.web_socket.origin_check && !http_receive_web_socket_origin_allowed (http_cerver, request)) {
+	else if (endpoint->resolved.web_socket.origin_check && !http_receive_web_socket_origin_allowed (http_receive, request)) {
 		retval = http_receive_web_socket_reject (http_receive, forbidden_error, HTTP_WEB_SOCKET_REJECTION_ORIGIN);
 	}
 

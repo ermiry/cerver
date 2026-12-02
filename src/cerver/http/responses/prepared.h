@@ -117,6 +117,27 @@
 	"\r\n"														\
 	HTTP_RESPONSE_SERVICE_UNAVAILABLE_BODY
 
+/**
+ * @brief The body of #HTTP_RESPONSE_GATEWAY_TIMEOUT.
+ *
+ * @since 3.0b-14
+ */
+#define HTTP_RESPONSE_GATEWAY_TIMEOUT_BODY		"{\"error\": \"Gateway timeout!\"}"
+
+/**
+ * @brief The complete response of a request whose deferred authentication was not given in its request timeout:
+ * a 504 that closes the connection.
+ *
+ * @since 3.0b-14
+ */
+#define HTTP_RESPONSE_GATEWAY_TIMEOUT							\
+	"HTTP/1.1 504 Gateway Timeout\r\n"							\
+	"Content-Type: application/json\r\n"						\
+	"Content-Length: 29\r\n"									\
+	HTTP_RESPONSE_CONNECTION_CLOSE_HEADER						\
+	"\r\n"														\
+	HTTP_RESPONSE_GATEWAY_TIMEOUT_BODY
+
 /** @} */
 
 #ifdef __cplusplus
@@ -521,15 +542,17 @@ CERVER_PRIVATE u8 http_response_add_whitelist_cors_header_from_origin (
 );
 
 /**
- * @brief Sets the Access-Control-Allow-Origin header of a response when the Origin of the request is in the
- * origins whitelist.
+ * @brief Sets the Access-Control-Allow-Origin header of a response when the Origin of the request is one of the
+ * origins of its endpoint or of its groups (cerver_http_group_add_origin ()), or else of the origins whitelist of
+ * its cerver.
  *
  * @param[in] http_receive the receive of the request
  * @param[in,out] response the response
  * @retval 0 the header was set
- * @retval 1 a NULL receive or request, a request without an Origin, an origin that is not in the whitelist, or the
+ * @retval 1 a NULL receive or request, a request without an Origin, an origin that is not accepted, or the
  * header was not set
  * @note For the internal methods of cerver.
+ * @since 3.0b-14 the origins of the endpoint replace the whitelist of the cerver
  */
 CERVER_PRIVATE u8 http_response_add_whitelist_cors_header_from_request (
 	const struct _HttpReceive *http_receive,
@@ -1282,6 +1305,20 @@ CERVER_PRIVATE void http_responses_end (void);
  * @note For the internal methods of cerver.
  */
 CERVER_PRIVATE u8 http_response_send_service_unavailable (
+	const int sock_fd
+);
+
+/**
+ * @brief Sends #HTTP_RESPONSE_GATEWAY_TIMEOUT without blocking to the client of a request whose deferred
+ * authentication was not given in time; the socket is not closed.
+ *
+ * @param[in] sock_fd the socket of the connection
+ * @retval 0 the whole response was sent
+ * @retval 1 a negative socket, or it was not sent completely
+ * @note For the internal methods of cerver.
+ * @since 3.0b-14
+ */
+CERVER_HIDDEN u8 http_response_send_gateway_timeout (
 	const int sock_fd
 );
 

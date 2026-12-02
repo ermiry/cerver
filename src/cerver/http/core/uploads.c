@@ -256,3 +256,52 @@ void cerver_http_set_uploads_delete_when_done (
 }
 
 #pragma endregion
+
+#pragma region request
+
+// an endpoint that set no directory saves no file, like a cerver without one
+static const char *http_receive_uploads_no_path = { "" };
+
+// the settings of the endpoint of the request, NULL without one
+static const HttpRouteSettings *http_receive_uploads_route (const HttpReceive *http_receive) {
+
+	return http_receive->endpoint ? &http_receive->endpoint->resolved : NULL;
+
+}
+
+const char *http_receive_uploads_path (
+	const HttpReceive *http_receive, size_t *length
+) {
+
+	const char *path = http_receive->http_cerver->uploads_path;
+	*length = (size_t) http_receive->http_cerver->uploads_path_len;
+
+	const HttpRouteSettings *route = http_receive_uploads_route (http_receive);
+	if (route && (route->set & HTTP_ROUTE_SETTING_UPLOADS_PATH)) {
+		path = route->uploads_path ? route->uploads_path->str : http_receive_uploads_no_path;
+		*length = route->uploads_path ? route->uploads_path->len : 0;
+	}
+
+	return path;
+
+}
+
+CerverHttpHandler http_receive_uploads_dirname_generator (const HttpReceive *http_receive) {
+
+	const HttpRouteSettings *route = http_receive_uploads_route (http_receive);
+
+	return (route && (route->set & HTTP_ROUTE_SETTING_UPLOADS_DIRNAME_GENERATOR)) ?
+		route->uploads_dirname_generator : http_receive->http_cerver->uploads_dirname_generator;
+
+}
+
+CerverHttpHandler http_receive_uploads_filename_generator (const HttpReceive *http_receive) {
+
+	const HttpRouteSettings *route = http_receive_uploads_route (http_receive);
+
+	return (route && (route->set & HTTP_ROUTE_SETTING_UPLOADS_FILENAME_GENERATOR)) ?
+		route->uploads_filename_generator : http_receive->http_cerver->uploads_filename_generator;
+
+}
+
+#pragma endregion

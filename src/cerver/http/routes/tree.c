@@ -127,6 +127,8 @@ static void http_route_settings_init (HttpRouteSettings *settings) {
 	settings->compression_min_size = 0;
 	settings->compression_level = 0;
 
+	http_route_settings_limits_init (settings);
+
 	(void) memset (settings->pool_name, 0, HTTP_POOL_NAME_SIZE);
 	settings->pool = NULL;
 
@@ -176,6 +178,8 @@ static void http_route_settings_end_custom_data (HttpRouteSettings *settings) {
 static void http_route_settings_end (HttpRouteSettings *settings) {
 
 	http_route_settings_end_custom_data (settings);
+
+	http_route_settings_limits_end (settings);
 
 	http_middlewares_end (&settings->middlewares);
 
@@ -253,6 +257,8 @@ static void http_route_settings_inherit (
 	if (missing & HTTP_ROUTE_SETTING_POOL) {
 		(void) memcpy (resolved->pool_name, source->pool_name, HTTP_POOL_NAME_SIZE);
 	}
+
+	http_route_settings_limits_inherit (resolved, source, missing);
 
 	resolved->set |= missing;
 

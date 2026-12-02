@@ -12,6 +12,7 @@
 #include "cerver/files/files.h"
 
 #include "cerver/http/core/http.h"
+#include "cerver/http/core/internal.h"
 #include "cerver/http/core/types.h"
 #include "cerver/http/security/auth.h"
 
@@ -548,22 +549,52 @@ static void cerver_http_auth_jwt_validation_set (
 
 }
 
-// verifies the token with the public key of the cerver and validates its claims with its settings:
-// "exp", "nbf" and "iat" with its leeway, and the "iss", the "sub" and the "aud" that it asks for
+// each value that a group or an endpoint set replaces the one of the cerver
+static void cerver_http_auth_jwt_validation_route (
+	const HttpRouteJwt *jwt, CerverJwtValidation *validation
+) {
+
+	if (jwt->set & HTTP_ROUTE_JWT_LEEWAY) validation->leeway = jwt->leeway_seconds;
+
+	if (jwt->set & HTTP_ROUTE_JWT_REQUIRE_EXPIRATION) validation->require_expiration = jwt->require_expiration;
+
+	if (jwt->set & HTTP_ROUTE_JWT_ISSUER) validation->issuer = cerver_http_auth_string_get (jwt->issuer);
+	if (jwt->set & HTTP_ROUTE_JWT_SUBJECT) validation->subject = cerver_http_auth_string_get (jwt->subject);
+	if (jwt->set & HTTP_ROUTE_JWT_AUDIENCE) validation->audience = cerver_http_auth_string_get (jwt->audience);
+
+	if (jwt->set & HTTP_ROUTE_JWT_MAX_SIZE) validation->max_size = jwt->max_size;
+
+}
+
+// the key of the endpoint, of one of its groups, or the public key of the cerver
+static const CerverJwtKey *cerver_http_auth_jwt_route_key (
+	const HttpCerver *http_cerver, const HttpRouteJwt *jwt
+) {
+
+	return (jwt && (jwt->set & HTTP_ROUTE_JWT_KEY)) ? jwt->key : http_cerver->jwt_public_key;
+
+}
+
+// verifies the token with the key of the endpoint, or with the public key of the cerver, and validates its claims
+// with the values of the endpoint and of the cerver: "exp", "nbf" and "iat" with the leeway, and the "iss", the
+// "sub" and the "aud" that they ask for
 // returns the claims, that live in the arena, or NULL if the token is not valid
-const CerverJsonValue *cerver_http_auth_jwt_verify (
-	const HttpCerver *http_cerver, Arena *arena,
+const CerverJsonValue *cerver_http_auth_jwt_verify_route (
+	const HttpCerver *http_cerver, const HttpRouteJwt *jwt, Arena *arena,
 	const char *token, const size_t token_length
 ) {
 
 	const CerverJsonValue *claims = NULL;
 
-	if (http_cerver && arena && token && http_cerver->jwt_public_key) {
+	const CerverJwtKey *key = http_cerver ? cerver_http_auth_jwt_route_key (http_cerver, jwt) : NULL;
+
+	if (key && arena && token) {
 		CerverJwtValidation validation = CERVER_ZERO_INITIALIZER;
 		cerver_http_auth_jwt_validation_set (http_cerver, &validation);
+		if (jwt) cerver_http_auth_jwt_validation_route (jwt, &validation);
 
 		const CerverJwtError error = cerver_jwt_verify (
-			http_cerver->jwt_public_key, arena, token, token_length, &validation, &claims
+			key, arena, token, token_length, &validation, &claims
 		);
 
 		#ifdef HTTP_AUTH_DEBUG
@@ -576,6 +607,17 @@ const CerverJsonValue *cerver_http_auth_jwt_verify (
 	}
 
 	return claims;
+
+}
+
+// verifies the token with the public key of the cerver and validates its claims with its settings
+// returns the claims, that live in the arena, or NULL if the token is not valid
+const CerverJsonValue *cerver_http_auth_jwt_verify (
+	const HttpCerver *http_cerver, Arena *arena,
+	const char *token, const size_t token_length
+) {
+
+	return cerver_http_auth_jwt_verify_route (http_cerver, NULL, arena, token, token_length);
 
 }
 

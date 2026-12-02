@@ -2,6 +2,12 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "cerver/types/types.h"
+
+#include "cerver/http/core/internal.h"
+#include "cerver/http/core/types.h"
+#include "cerver/http/requests/method.h"
+#include "cerver/http/routes/internal.h"
 #include "cerver/http/security/origin.h"
 
 HttpOrigin *cerver_http_origin_new (void) {
@@ -69,5 +75,49 @@ void cerver_http_origin_print (const HttpOrigin *origin) {
 	if (origin) {
 		(void) printf ("(%d) %s\n", origin->len, origin->value);
 	}
+
+}
+
+// a preflight has no endpoint: its origins are the ones of the endpoint of the method that it asks for
+static const HttpEndpoint *http_receive_origins_preflight_endpoint (const HttpReceive *http_receive) {
+
+	const HttpEndpoint *endpoint = NULL;
+
+	const String *method = (http_receive->node && http_receive->request) ?
+		http_receive->request->headers[HTTP_HEADER_ACCESS_CONTROL_REQUEST_METHOD] : NULL;
+
+	for (unsigned int idx = 0; method && !endpoint && (idx < REQUEST_METHOD_SIZE); idx++) {
+		if (!strcmp (cerver_http_method_to_string ((CerverHttpMethod) idx), method->str)) {
+			endpoint = http_receive->node->endpoints[idx];
+		}
+	}
+
+	return endpoint;
+
+}
+
+const HttpOrigin *http_receive_origins (
+	const HttpReceive *http_receive, u8 *n_origins
+) {
+
+	const HttpOrigin *origins = NULL;
+	*n_origins = 0;
+
+	const HttpEndpoint *endpoint = http_receive->endpoint ?
+		http_receive->endpoint : http_receive_origins_preflight_endpoint (http_receive);
+
+	const HttpRouteOrigins *route = endpoint ? endpoint->resolved.origins : NULL;
+
+	if (route) {
+		origins = route->origins;
+		*n_origins = route->n_origins;
+	}
+
+	else if (http_receive->http_cerver) {
+		origins = http_receive->http_cerver->origins_whitelist;
+		*n_origins = http_receive->http_cerver->n_origins;
+	}
+
+	return origins;
 
 }

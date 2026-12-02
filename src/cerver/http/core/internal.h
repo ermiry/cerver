@@ -796,7 +796,8 @@ CERVER_HIDDEN void http_receive_handle_not_found_route (HttpReceive *http_receiv
 
 /**
  * @internal
- * @brief Prepares the multipart parser of a request and the directory of its uploads.
+ * @brief Prepares the multipart parser of a request and the directory of its uploads; the directory of a request
+ * whose body a thread of a pool parses is left to that thread (http_receive_uploads_directory_prepare ()).
  *
  * @param[in,out] http_receive the receive
  * @param[in] boundary the boundary of the body
@@ -806,6 +807,17 @@ CERVER_HIDDEN void http_receive_handle_not_found_route (HttpReceive *http_receiv
 CERVER_HIDDEN int http_receive_init_mpart_parser (
 	HttpReceive *http_receive, const char *boundary
 );
+
+/**
+ * @internal
+ * @brief Names and creates the directory of the uploads of a request that left it for the thread that parses its
+ * body, with its first bytes; nothing for one that already has it.
+ *
+ * @param[in,out] http_receive the receive, in the thread that parses its body
+ * @return 0, or what http_receive_reject () returned when the directory could not be created (answered with 500)
+ * @since 3.0b-14
+ */
+CERVER_HIDDEN int http_receive_uploads_directory_prepare (HttpReceive *http_receive);
 
 /**
  * @internal
@@ -1063,6 +1075,75 @@ CERVER_HIDDEN void http_receive_web_socket_pending (
 CERVER_HIDDEN void http_receive_web_socket_upgrade (
 	HttpReceive *http_receive, HttpRequest *request, const HttpEndpoint *endpoint
 );
+
+/**
+ * @internal
+ * @brief Verifies a token like cerver_http_auth_jwt_verify (), with the key and the values of the JWT that an
+ * endpoint or its groups set (cerver_http_group_set_jwt_key ()): what they did not set is the one of the cerver.
+ *
+ * @param[in] http_cerver the CerverHttp
+ * @param[in] jwt the JWT of the resolved settings of the endpoint, NULL for the ones of the cerver
+ * @param[in,out] arena the arena where the claims are read
+ * @param[in] token the token, without "Bearer "
+ * @param[in] token_length its length
+ * @return the claims of the token, that live as long as the arena; NULL if the token is not valid or there is no
+ * key to verify it
+ * @since 3.0b-14
+ */
+CERVER_HIDDEN const CerverJsonValue *cerver_http_auth_jwt_verify_route (
+	const HttpCerver *http_cerver, const HttpRouteJwt *jwt, struct Arena *arena,
+	const char *token, const size_t token_length
+);
+
+/**
+ * @internal
+ * @brief The origins that a request accepts: the ones of its endpoint or of its groups, or else the whitelist of
+ * its cerver.
+ *
+ * @param[in] http_receive the receive of the request
+ * @param[out] n_origins the origins of the list
+ * @return the list; NULL, with 0 origins, without an HTTP cerver
+ * @since 3.0b-14
+ */
+CERVER_HIDDEN const HttpOrigin *http_receive_origins (
+	const HttpReceive *http_receive, u8 *n_origins
+);
+
+/**
+ * @internal
+ * @brief The directory where the files of a request are saved: the one of its endpoint or of its groups
+ * (cerver_http_group_set_uploads_path ()), or else the one of its cerver.
+ *
+ * @param[in] http_receive the receive of the request, with its HTTP cerver
+ * @param[out] length the length of the directory, 0 when the request saves no file
+ * @return the directory, never NULL
+ * @since 3.0b-14
+ */
+CERVER_HIDDEN const char *http_receive_uploads_path (
+	const HttpReceive *http_receive, size_t *length
+);
+
+/**
+ * @internal
+ * @brief The method that names the directory of the uploads of a request: the one of its endpoint or of its groups,
+ * or else the one of its cerver.
+ *
+ * @param[in] http_receive the receive of the request, with its HTTP cerver
+ * @return the method, NULL for none
+ * @since 3.0b-14
+ */
+CERVER_HIDDEN CerverHttpHandler http_receive_uploads_dirname_generator (const HttpReceive *http_receive);
+
+/**
+ * @internal
+ * @brief The method that names each file of a request: the one of its endpoint or of its groups, or else the one
+ * of its cerver.
+ *
+ * @param[in] http_receive the receive of the request, with its HTTP cerver
+ * @return the method, NULL keeps the name that the client sent
+ * @since 3.0b-14
+ */
+CERVER_HIDDEN CerverHttpHandler http_receive_uploads_filename_generator (const HttpReceive *http_receive);
 
 #ifdef __cplusplus
 }
