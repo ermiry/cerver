@@ -94,6 +94,9 @@ CERVER_EXPORT u8 cerver_set_welcome_msg (
  *
  * @param[in,out] cerver the cerver
  * @note For the internal methods of cerver.
+ * @deprecated cerver does not call it: the admin info and the metrics compute the uptime from `time_started` for
+ * each response, because several threads generate them at the same time and this write has no lock. It goes away
+ * in a later version.
  */
 CERVER_PRIVATE void cerver_update_uptime (
 	struct _Cerver *cerver
