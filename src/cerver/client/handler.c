@@ -101,6 +101,29 @@ static void client_cerver_packet_handle_info (Packet *packet) {
 
 }
 
+// the stats are an object of the stats summary schema, validated when they are decoded;
+// CLIENT_EVENT_CERVER_STATS gets them as its response data, that its event data releases
+static void client_cerver_packet_handle_stats (Packet *packet) {
+
+	CerverStatsSummary *summary = (CerverStatsSummary *) malloc (sizeof (CerverStatsSummary));
+	const bool decoded = summary
+		&& (packet_get_object (packet, &cerver_stats_summary_schema, NULL, summary) == SERIALIZER_RESULT_NONE);
+
+	if (decoded) {
+		client_event_trigger_with_response (
+			CLIENT_EVENT_CERVER_STATS, packet->client, packet->connection,
+			summary, free
+		);
+	}
+
+	else {
+		cerver_log_warning ("Got a cerver stats packet without its summary!");
+
+		free (summary);
+	}
+
+}
+
 // handles cerver type packets
 static ClientHandlerError client_cerver_packet_handler (Packet *packet) {
 
@@ -123,6 +146,10 @@ static ClientHandlerError client_cerver_packet_handler (Packet *packet) {
 			#endif
 
 			client_event_trigger (CLIENT_EVENT_CERVER_TEARDOWN, packet->client, packet->connection);
+			break;
+
+		case CERVER_PACKET_TYPE_STATS:
+			client_cerver_packet_handle_stats (packet);
 			break;
 
 		default:

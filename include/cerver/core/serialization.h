@@ -83,6 +83,45 @@ CERVER_PRIVATE struct _Packet *cerver_packet_generate (
 	Cerver *cerver
 );
 
+/**
+ * @brief The version of the schema of the stats summary.
+ * @since 1.9.3
+ */
+#define CERVER_STATS_SUMMARY_VERSION		1
+
+/**
+ * @brief The X-macro table of the fields of the stats summary: the stats of a cerver that it sends to a client that
+ * asks for them (client_request_cerver_stats ()), when its stats requests are enabled (cerver_set_stats_requests ()).
+ *
+ * SERIALIZER_DECLARE () makes the struct CerverStatsSummary and the schema cerver_stats_summary_schema from it.
+ * @since 1.9.3
+ */
+#define CERVER_STATS_SUMMARY_FIELDS(T, SCALAR, ENUM, STRING, ARRAY, OBJECT, OBJECTS)		\
+	SCALAR(T, 1, U64, uptime, SERIALIZER_OPTIONAL, 0)											\
+	SCALAR(T, 2, U64, connected_clients, SERIALIZER_OPTIONAL, 0)								\
+	SCALAR(T, 3, U64, active_connections, SERIALIZER_OPTIONAL, 0)								\
+	SCALAR(T, 4, U64, total_clients, SERIALIZER_OPTIONAL, 0)									\
+	SCALAR(T, 5, U64, received_packets, SERIALIZER_OPTIONAL, 0)								\
+	SCALAR(T, 6, U64, received_bytes, SERIALIZER_OPTIONAL, 0)									\
+	SCALAR(T, 7, U64, sent_packets, SERIALIZER_OPTIONAL, 0)									\
+	SCALAR(T, 8, U64, sent_bytes, SERIALIZER_OPTIONAL, 0)
+
+SERIALIZER_DECLARE (CerverStatsSummary, cerver_stats_summary, CERVER_STATS_SUMMARY_FIELDS)
+
+/**
+ * @brief Creates the stats packet of a cerver, with the summary of its stats, ready to be sent.
+ *
+ * The uptime is the seconds since the cerver started; the counters are the ones of its CerverStats.
+ *
+ * @param[in] cerver the cerver
+ * @return the new packet, NULL for a NULL cerver or if it could not be created
+ * @note For the internal methods of cerver.
+ * @since 1.9.3
+ */
+CERVER_PRIVATE struct _Packet *cerver_stats_packet_generate (
+	const Cerver *cerver
+);
+
 /** @} */
 
 #ifdef __cplusplus
