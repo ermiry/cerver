@@ -46,6 +46,10 @@
 #include <cerver/json/value.h>
 #include <cerver/json/writer.h>
 
+#include <cerver/jwt/jwt.h>
+#include <cerver/jwt/key.h>
+#include <cerver/jwt/sign.h>
+
 #include <cerver/threads/thpool.h>
 
 #include "../handler.h"
@@ -104,6 +108,8 @@
 // the sleeps of SERVER_TEST_SLOW_SLEEP that leave a cerver idle for more than twice its headers timeout
 #define SERVER_TEST_IDLE_CERVER_SLEEPS		8
 #define SERVER_TEST_REQUEST_TIMEOUT			2
+// the request timeout of the group of the limits, less than the time of a slow body
+#define SERVER_TEST_GROUP_REQUEST_TIMEOUT	(1 << 10)
 #define SERVER_TEST_SEND_TIMEOUT			1
 #define SERVER_TEST_DRAIN_TIMEOUT			8
 #define SERVER_TEST_SLOW_BODY_SIZE			8
@@ -235,6 +241,104 @@ static const char *slow_body_headers = {
 };
 
 static const char *slow_body = { "12345678" };
+
+// the group with its own request timeout and its own origins, since the 3.0b-14
+static const char *limits_slow_body_headers = {
+	"POST /limits/echo HTTP/1.1\r\n"
+	"Host: localhost\r\n"
+	"Content-Type: text/plain\r\n"
+	"Content-Length: 8\r\n"
+	"\r\n"
+};
+
+static const char *limits_origin = { "https://limits.cerver.test" };
+static const char *limits_cerver_origin = { "https://cerver.cerver.test" };
+
+static const char *limits_group_origin_request = {
+	"GET /limits/ok HTTP/1.1\r\n"
+	"Host: localhost\r\n"
+	"Origin: https://limits.cerver.test\r\n"
+	"\r\n"
+};
+
+static const char *limits_cerver_origin_request = {
+	"GET /limits/ok HTTP/1.1\r\n"
+	"Host: localhost\r\n"
+	"Origin: https://cerver.cerver.test\r\n"
+	"\r\n"
+};
+
+static const char *limits_preflight_request = {
+	"OPTIONS /limits/ok HTTP/1.1\r\n"
+	"Host: localhost\r\n"
+	"Origin: https://limits.cerver.test\r\n"
+	"Access-Control-Request-Method: GET\r\n"
+	"\r\n"
+};
+
+static const char *limits_allow_origin_header = { "Access-Control-Allow-Origin: https://limits.cerver.test" };
+
+// the subgroups of the limits with a bearer authentication: one with its own secret and its issuer, and one
+// without a key, that verifies with the one of the cerver (it has none)
+#define SERVER_TEST_JWT_EXPIRATION			60
+#define SERVER_TEST_JWT_CLAIMS_SIZE			(1 << 7)
+#define SERVER_TEST_JWT_TOKEN_SIZE			(1 << 9)
+#define SERVER_TEST_JWT_REQUEST_SIZE		(1 << 10)
+
+// a literal, so the compiler checks its arguments
+#define SERVER_TEST_JWT_CLAIMS_FORMAT		"{\"exp\": %ld, \"iss\": \"%s\"}"
+#define SERVER_TEST_JWT_EXPIRATION_FORMAT	"{\"exp\": %ld}"
+#define SERVER_TEST_JWT_REQUEST_FORMAT		\
+	"GET %s HTTP/1.1\r\n"					\
+	"Host: localhost\r\n"					\
+	"Authorization: Bearer %s\r\n"			\
+	"\r\n"
+
+// the secrets of HS256 have at least the 32 bytes of its digest
+static const char *limits_bearer_secret = { "server-test-bearer-0123456789abcdef" };
+static const char *limits_bearer_other_secret = { "server-test-other-0123456789abcdef" };
+static const char *limits_bearer_issuer = { "server-test-issuer" };
+
+static const char *limits_bearer_path = { "/limits/bearer/ok" };
+static const char *limits_unkeyed_path = { "/limits/unkeyed/ok" };
+
+// the endpoints of the limits with their own uploads: one with its directory and the name of its files, and one
+// without a directory, that saves no file
+#define SERVER_TEST_ENDPOINT_UPLOADS_PATH		"/tmp/cerver-server-endpoint-uploads"
+#define SERVER_TEST_ENDPOINT_UPLOADS_FILENAME	"endpoint-upload.txt"
+#define SERVER_TEST_ENDPOINT_UPLOADS_SAVED		SERVER_TEST_ENDPOINT_UPLOADS_PATH "/" SERVER_TEST_ENDPOINT_UPLOADS_FILENAME
+
+static const char *limits_upload_part = { "file" };
+
+static const char *limits_upload_request = {
+	"POST /limits/upload HTTP/1.1\r\n"
+	"Host: localhost\r\n"
+	"Content-Type: multipart/form-data; boundary=server-test\r\n"
+	"Content-Length: 151\r\n"
+	"\r\n"
+	"--server-test\r\n"
+	"Content-Disposition: form-data; name=\"file\"; filename=\"limits.txt\"\r\n"
+	"Content-Type: text/plain\r\n"
+	"\r\n"
+	"the file of a request\r\n"
+	"--server-test--\r\n"
+};
+
+static const char *limits_unsaved_request = {
+	"POST /limits/unsaved HTTP/1.1\r\n"
+	"Host: localhost\r\n"
+	"Content-Type: multipart/form-data; boundary=server-test\r\n"
+	"Content-Length: 151\r\n"
+	"\r\n"
+	"--server-test\r\n"
+	"Content-Disposition: form-data; name=\"file\"; filename=\"limits.txt\"\r\n"
+	"Content-Type: text/plain\r\n"
+	"\r\n"
+	"the file of a request\r\n"
+	"--server-test--\r\n"
+};
+static const char *status_preflight = { "HTTP/1.1 204" };
+static const char *allow_origin_header = { "Access-Control-Allow-Origin" };
 
 // a literal, so the compiler checks its arguments
 #define SERVER_TEST_HUGE_REQUEST_FORMAT		\
@@ -407,6 +511,7 @@ static const char *status_server_error = { "HTTP/1.1 500" };
 static const char *status_payload_too_large = { "HTTP/1.1 413" };
 static const char *status_request_timeout = { "HTTP/1.1 408" };
 static const char *status_service_unavailable = { "HTTP/1.1 503" };
+static const char *status_unauthorized = { "HTTP/1.1 401" };
 static const char *retry_after_header = { "Retry-After: " HTTP_RESPONSE_RETRY_AFTER_SECONDS };
 static const char *content_length_header = { "Content-Length: " };
 static const char *headers_end = { "\r\n\r\n" };
@@ -955,6 +1060,123 @@ static void server_test_route (
 
 }
 
+// the name of the file of /limits/upload, instead of the one of the cerver
+static void server_test_endpoint_upload_filename (CerverHttpContext *context) {
+
+	cerver_http_part_set_generated_filename (
+		cerver_http_request_current_part (context), "%s", SERVER_TEST_ENDPOINT_UPLOADS_FILENAME
+	);
+
+}
+
+// the file was saved in the directory of its endpoint, with the name of its generator
+static bool server_test_endpoint_upload_saved (const CerverHttpContext *context) {
+
+	const CerverHttpPart *part = cerver_http_request_part (context, limits_upload_part);
+
+	return cerver_http_view_equals (cerver_http_part_saved_filename (part), SERVER_TEST_ENDPOINT_UPLOADS_SAVED)
+		&& !access (SERVER_TEST_ENDPOINT_UPLOADS_SAVED, F_OK);
+
+}
+
+// POST /limits/upload, 400 if its file is not where its endpoint says
+static void server_test_endpoint_upload_handler (CerverHttpContext *context) {
+
+	(void) cerver_http_response_send_common (
+		context,
+		server_test_endpoint_upload_saved (context) ?
+			CERVER_HTTP_COMMON_RESPONSE_OK : CERVER_HTTP_COMMON_RESPONSE_BAD_REQUEST
+	);
+
+}
+
+// the part is a file, without a saved name and without the bytes that were written
+static bool server_test_endpoint_upload_unsaved (const CerverHttpContext *context) {
+
+	const CerverHttpPart *part = cerver_http_request_part (context, limits_upload_part);
+
+	return (cerver_http_request_files_count (context) == 1)
+		&& cerver_http_part_is_file (part)
+		&& !cerver_http_part_saved_filename (part).length
+		&& !cerver_http_part_size (part);
+
+}
+
+// POST /limits/unsaved, 400 if its file was saved
+static void server_test_endpoint_unsaved_handler (CerverHttpContext *context) {
+
+	(void) cerver_http_response_send_common (
+		context,
+		server_test_endpoint_upload_unsaved (context) ?
+			CERVER_HTTP_COMMON_RESPONSE_OK : CERVER_HTTP_COMMON_RESPONSE_BAD_REQUEST
+	);
+
+}
+
+// the key of a secret of HS256
+static CerverJwtKey *server_test_jwt_key (const char *secret) {
+
+	CerverJwtKey *key = cerver_jwt_key_create_secret (
+		CERVER_JWT_ALGORITHM_HS256, secret, strlen (secret), NULL
+	);
+
+	test_check_ptr (key);
+
+	return key;
+
+}
+
+// a subgroup of the limits with a bearer authentication and its own key and issuer, and one that has none
+static void server_test_limits_bearer_routes (CerverHttpGroup *limits) {
+
+	CerverHttpGroup *bearer = cerver_http_group_subgroup_add (limits, "bearer");
+	test_check_ptr (bearer);
+	cerver_http_group_set_auth (bearer, HTTP_ROUTE_AUTH_TYPE_BEARER);
+	cerver_http_group_set_jwt_key (bearer, server_test_jwt_key (limits_bearer_secret));
+	cerver_http_group_set_jwt_issuer (bearer, limits_bearer_issuer);
+	test_check_ptr (cerver_http_group_get (bearer, "ok", server_test_ok_handler));
+
+	CerverHttpGroup *unkeyed = cerver_http_group_subgroup_add (limits, "unkeyed");
+	test_check_ptr (unkeyed);
+	cerver_http_group_set_auth (unkeyed, HTTP_ROUTE_AUTH_TYPE_BEARER);
+	test_check_ptr (cerver_http_group_get (unkeyed, "ok", server_test_ok_handler));
+
+}
+
+// an endpoint with its own uploads directory and the name of its files, and one without a directory
+static void server_test_limits_uploads_routes (CerverHttpGroup *limits) {
+
+	CerverHttpEndpoint *upload = cerver_http_group_post (limits, "upload", server_test_endpoint_upload_handler);
+	test_check_ptr (upload);
+	cerver_http_endpoint_set_modifier (upload, HTTP_ROUTE_MODIFIER_MULTI_PART);
+	cerver_http_endpoint_set_uploads_path (upload, SERVER_TEST_ENDPOINT_UPLOADS_PATH);
+	cerver_http_endpoint_set_uploads_filename_generator (upload, server_test_endpoint_upload_filename);
+
+	CerverHttpEndpoint *unsaved = cerver_http_group_post (limits, "unsaved", server_test_endpoint_unsaved_handler);
+	test_check_ptr (unsaved);
+	cerver_http_endpoint_set_modifier (unsaved, HTTP_ROUTE_MODIFIER_MULTI_PART);
+	cerver_http_endpoint_set_uploads_path (unsaved, NULL);
+
+}
+
+// a group with its own request timeout and its own origins; the cerver accepts another one
+static void server_test_limits_routes (CerverHttp *http_cerver) {
+
+	test_check_unsigned_eq (cerver_http_add_origin_to_whitelist (http_cerver, limits_cerver_origin), 0, NULL);
+
+	CerverHttpGroup *limits = cerver_http_group_create (http_cerver, "limits");
+	cerver_http_group_set_request_timeout_milliseconds (limits, SERVER_TEST_GROUP_REQUEST_TIMEOUT);
+	cerver_http_group_set_cors (limits, true);
+	test_check_unsigned_eq (cerver_http_group_add_origin (limits, limits_origin), 0, NULL);
+
+	test_check_ptr (cerver_http_group_post (limits, "echo", server_test_echo_handler));
+	test_check_ptr (cerver_http_group_get (limits, "ok", server_test_ok_handler));
+
+	server_test_limits_bearer_routes (limits);
+	server_test_limits_uploads_routes (limits);
+
+}
+
 static void server_test_routes (CerverHttp *http_cerver) {
 
 	server_test_route (http_cerver, REQUEST_METHOD_GET, "ok", server_test_ok_handler);
@@ -1005,6 +1227,8 @@ static void server_test_routes (CerverHttp *http_cerver) {
 	CerverHttpGroup *zero = cerver_http_group_create (http_cerver, "zero");
 	test_check_ptr (cerver_http_group_get (zero, "file", server_test_zero_file_handler));
 	test_check_ptr (cerver_http_group_get (zero, "video", server_test_zero_video_handler));
+
+	server_test_limits_routes (http_cerver);
 
 }
 
@@ -1609,15 +1833,21 @@ static void test_server_idle_cerver (void) {
 
 }
 
-static void server_test_send_slow_body (const int fd) {
+static void server_test_send_slow_body_with (const int fd, const char *headers) {
 
-	server_test_send (fd, slow_body_headers);
+	server_test_send (fd, headers);
 
 	const size_t length = strlen (slow_body);
 	for (size_t i = 0; (i < length) && !server_test_has_response (fd); i++) {
 		server_test_sleep (SERVER_TEST_SLOW_SLEEP);
 		(void) send (fd, slow_body + i, 1, MSG_NOSIGNAL);
 	}
+
+}
+
+static void server_test_send_slow_body (const int fd) {
+
+	server_test_send_slow_body_with (fd, slow_body_headers);
 
 }
 
@@ -1653,6 +1883,123 @@ static void test_server_request_timeout (void) {
 	const CerverHttp *http_cerver = cerver_http_get (server->cerver);
 	const size_t n_timeout_requests = CERVER_STATS_GET (http_cerver->n_timeout_requests);
 	test_check (n_timeout_requests == 1, NULL);
+
+	server_test_stop (server);
+
+}
+
+// the request timeout of a group stops the same slow body that the cerver, without one, receives
+static void test_server_group_request_timeout (void) {
+
+	ServerTestOptions options = server_test_options_default ();
+	ServerTest *server = server_test_start (&options);
+
+	int fd = server_test_connect (server->port);
+	server_test_send_slow_body_with (fd, limits_slow_body_headers);
+	server_test_expect (fd, status_request_timeout);
+	(void) close (fd);
+
+	fd = server_test_connect (server->port);
+	server_test_send_slow_body (fd);
+	server_test_expect (fd, status_ok);
+	(void) close (fd);
+
+	server_test_stop (server);
+
+}
+
+// the response of a request has the header of its origin, or it does not
+static void server_test_expect_allowed_origin (
+	const u16 port, const char *request, const char *status, const char *header
+) {
+
+	int fd = server_test_connect (port);
+	server_test_send (fd, request);
+
+	char response[SERVER_TEST_RESPONSE_SIZE];
+	(void) server_test_read (fd, response);
+	(void) close (fd);
+
+	test_check (server_test_starts_with (response, status), "unexpected response status");
+
+	if (header) test_check_ptr (strstr (response, header));
+	else test_check_null_ptr (strstr (response, allow_origin_header));
+
+}
+
+// the origins of a group replace the whitelist of the cerver, in its responses and in its preflights
+static void test_server_group_origins (void) {
+
+	ServerTestOptions options = server_test_options_default ();
+	ServerTest *server = server_test_start (&options);
+
+	server_test_expect_allowed_origin (
+		server->port, limits_group_origin_request, status_ok, limits_allow_origin_header
+	);
+
+	server_test_expect_allowed_origin (server->port, limits_cerver_origin_request, status_ok, NULL);
+
+	server_test_expect_allowed_origin (
+		server->port, limits_preflight_request, status_preflight, limits_allow_origin_header
+	);
+
+	server_test_stop (server);
+
+}
+
+// signs some claims with a secret of HS256, the token is written with its end
+static void server_test_jwt_sign (const char *secret, const char *claims, char *token) {
+
+	CerverJwtKey *key = server_test_jwt_key (secret);
+
+	size_t length = 0;
+	test_check_unsigned_eq (
+		cerver_jwt_sign (key, claims, strlen (claims), token, SERVER_TEST_JWT_TOKEN_SIZE, &length),
+		CERVER_JWT_ERROR_NONE, claims
+	);
+
+	cerver_jwt_key_delete (key);
+
+}
+
+// sends a request with a bearer token to a path and expects its status
+static void server_test_jwt_expect (
+	const u16 port, const char *path, const char *token, const char *status
+) {
+
+	char request[SERVER_TEST_JWT_REQUEST_SIZE];
+	(void) snprintf (request, SERVER_TEST_JWT_REQUEST_SIZE, SERVER_TEST_JWT_REQUEST_FORMAT, path, token);
+
+	server_test_request (port, request, status);
+
+}
+
+// the key and the issuer of a group verify the tokens of its endpoints; a group without a key verifies them
+// with the public key of the cerver, that has none, so it rejects every token
+static void test_server_group_jwt (void) {
+
+	ServerTestOptions options = server_test_options_default ();
+	ServerTest *server = server_test_start (&options);
+
+	const long expiration = (long) time (NULL) + SERVER_TEST_JWT_EXPIRATION;
+
+	char claims[SERVER_TEST_JWT_CLAIMS_SIZE];
+	(void) snprintf (claims, SERVER_TEST_JWT_CLAIMS_SIZE, SERVER_TEST_JWT_CLAIMS_FORMAT, expiration, limits_bearer_issuer);
+
+	char claims_without_issuer[SERVER_TEST_JWT_CLAIMS_SIZE];
+	(void) snprintf (claims_without_issuer, SERVER_TEST_JWT_CLAIMS_SIZE, SERVER_TEST_JWT_EXPIRATION_FORMAT, expiration);
+
+	char token[SERVER_TEST_JWT_TOKEN_SIZE];
+
+	server_test_jwt_sign (limits_bearer_secret, claims, token);
+	server_test_jwt_expect (server->port, limits_bearer_path, token, status_ok);
+	server_test_jwt_expect (server->port, limits_unkeyed_path, token, status_unauthorized);
+
+	server_test_jwt_sign (limits_bearer_other_secret, claims, token);
+	server_test_jwt_expect (server->port, limits_bearer_path, token, status_unauthorized);
+
+	server_test_jwt_sign (limits_bearer_secret, claims_without_issuer, token);
+	server_test_jwt_expect (server->port, limits_bearer_path, token, status_unauthorized);
 
 	server_test_stop (server);
 
@@ -2806,7 +3153,7 @@ static void test_server_stop_before_start (void) {
 	Cerver *cerver = server_test_cerver_create (port, &options);
 
 	test_check_unsigned_eq (cerver_shutdown (cerver), 0, NULL);
-	test_check_unsigned_eq (cerver_start (cerver), 0, NULL);
+	test_check_start (cerver_start (cerver));
 	test_check (!cerver_http_get (cerver)->global_reference, "a stopped cerver took the shared state");
 	test_check_unsigned_eq (cerver_teardown (cerver), 0, NULL);
 
@@ -2890,7 +3237,6 @@ static const char *upload_request = {
 	"--server-test--\r\n"
 };
 
-static const char *status_unauthorized = { "HTTP/1.1 401" };
 static const char *status_no_content = { "HTTP/1.1 204" };
 
 static void server_test_wait_parked (const Cerver *cerver, const unsigned int expected) {
@@ -2946,6 +3292,37 @@ static void server_test_uploads_remove (void) {
 
 		(void) closedir (directory);
 	}
+
+}
+
+// the uploads of an endpoint go to its own directory with the names of its own generator, and an endpoint
+// whose directory is NULL saves no file, not even in the one of the cerver; the cerver keeps the files, so
+// what each request left is checked after it ends
+static void test_server_endpoint_uploads (void) {
+
+	(void) mkdir (SERVER_TEST_UPLOADS_PATH, SERVER_TEST_UPLOADS_MODE);
+	(void) mkdir (SERVER_TEST_ENDPOINT_UPLOADS_PATH, SERVER_TEST_UPLOADS_MODE);
+
+	ServerTestOptions options = server_test_options_default ();
+	options.keep_uploads = true;
+	ServerTest *server = server_test_start (&options);
+
+	server_test_request (server->port, limits_upload_request, status_ok);
+	server_test_wait_connections (server->cerver, 0);
+	test_check_int_eq (access (SERVER_TEST_ENDPOINT_UPLOADS_SAVED, F_OK), 0, NULL);
+	test_check_unsigned_eq (server_test_uploads_count (), 0, NULL);
+
+	server_test_request (server->port, limits_unsaved_request, status_ok);
+	server_test_wait_connections (server->cerver, 0);
+	test_check_unsigned_eq (server_test_uploads_count (), 0, NULL);
+
+	server_test_stop (server);
+
+	(void) unlink (SERVER_TEST_ENDPOINT_UPLOADS_SAVED);
+	(void) rmdir (SERVER_TEST_ENDPOINT_UPLOADS_PATH);
+
+	server_test_uploads_remove ();
+	(void) rmdir (SERVER_TEST_UPLOADS_PATH);
 
 }
 
@@ -3561,6 +3938,10 @@ static void server_tests_model (void) {
 	test_run (test_server_idle_cerver);
 	test_run (test_server_slow_body);
 	test_run (test_server_request_timeout);
+	test_run (test_server_group_request_timeout);
+	test_run (test_server_group_origins);
+	test_run (test_server_group_jwt);
+	test_run (test_server_endpoint_uploads);
 	test_run (test_server_send_timeout);
 
 	test_run (test_server_unanswered);

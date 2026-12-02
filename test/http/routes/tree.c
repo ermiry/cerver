@@ -19,6 +19,9 @@
 #include <cerver/http/websockets/frame.h>
 #include <cerver/http/websockets/settings.h>
 
+#include <cerver/jwt/jwt.h>
+#include <cerver/jwt/key.h>
+
 #include "../../test.h"
 
 #define TEST_TREE_PATH_SIZE					512
@@ -32,6 +35,26 @@
 #define TEST_TREE_ENDPOINT_MAX_FILE_SIZE			512
 #define TEST_TREE_ENDPOINT_COMPRESSION_MIN_SIZE		16
 #define TEST_TREE_ENDPOINT_COMPRESSION_LEVEL		HTTP_COMPRESSION_MAX_LEVEL
+
+// the timeouts, the JWT and the uploads that a group, a subgroup and an endpoint set, since the 3.0b-14
+#define TEST_TREE_GROUP_REQUEST_TIMEOUT				4000
+#define TEST_TREE_GROUP_SEND_TIMEOUT				2000
+#define TEST_TREE_ENDPOINT_SEND_TIMEOUT				500
+#define TEST_TREE_GROUP_JWT_LEEWAY					30
+#define TEST_TREE_GROUP_JWT_MAX_SIZE				1024
+#define TEST_TREE_SUBGROUP_JWT_LEEWAY				5
+
+static const char *test_tree_jwt_secret = { "the secret of the tokens of a group of the routes" };
+
+static const char *test_tree_origin = { "https://api.cerver.test" };
+static const char *test_tree_other_origin = { "https://other.cerver.test" };
+static const char *test_tree_public_origin = { "https://public.cerver.test" };
+
+static const char *test_tree_issuer = { "cerver.test" };
+static const char *test_tree_audience = { "the.api" };
+
+static const char *test_tree_uploads_path = { "/var/uploads/api" };
+static const char *test_tree_public_uploads_path = { "/var/uploads/public" };
 
 // a path of TEST_TREE_PATH_SIZE with its first slash
 #define TEST_TREE_URL_SIZE					(TEST_TREE_PATH_SIZE * 2)
@@ -618,6 +641,125 @@ static void test_tree_inheritance (void) {
 
 }
 
+static void test_tree_uploads_generator (CerverHttpContext *context) {
+
+	(void) context;
+
+}
+
+static void test_tree_uploads_other_generator (CerverHttpContext *context) {
+
+	(void) context;
+
+}
+
+// the group of the timeouts, the origins, the JWT and the uploads of test_tree_limits_inheritance ()
+static HttpGroup *test_tree_limits_group (HttpCerver *http_cerver, CerverJwtKey *key) {
+
+	HttpGroup *api = cerver_http_group_create (http_cerver, "api");
+
+	cerver_http_group_set_request_timeout_milliseconds (api, TEST_TREE_GROUP_REQUEST_TIMEOUT);
+	cerver_http_group_set_send_timeout_milliseconds (api, TEST_TREE_GROUP_SEND_TIMEOUT);
+
+	test_check_unsigned_eq (cerver_http_group_add_origin (api, test_tree_origin), 0, NULL);
+	test_check_unsigned_eq (cerver_http_group_add_origin (api, test_tree_other_origin), 0, NULL);
+	test_check_unsigned_eq (cerver_http_group_add_origin (NULL, test_tree_origin), 1, NULL);
+	test_check_unsigned_eq (cerver_http_group_add_origin (api, NULL), 1, NULL);
+
+	cerver_http_group_set_jwt_key (api, key);
+	cerver_http_group_set_jwt_leeway_seconds (api, TEST_TREE_GROUP_JWT_LEEWAY);
+	cerver_http_group_set_jwt_max_size (api, TEST_TREE_GROUP_JWT_MAX_SIZE);
+	cerver_http_group_set_jwt_require_expiration (api, true);
+	cerver_http_group_set_jwt_issuer (api, test_tree_issuer);
+	cerver_http_group_set_jwt_audience (api, test_tree_audience);
+
+	cerver_http_group_set_uploads_path (api, test_tree_uploads_path);
+	cerver_http_group_set_uploads_dirname_generator (api, test_tree_uploads_generator);
+	cerver_http_group_set_uploads_filename_generator (api, test_tree_uploads_generator);
+
+	return api;
+
+}
+
+// the endpoints take each timeout, the origins, each value of the JWT and each one of the uploads from the nearest
+// group that set it; the ones that nobody set stay unset, so the request uses the ones of the cerver
+static void test_tree_limits_inheritance (void) {
+
+	HttpCerver *http_cerver = test_tree_cerver ();
+
+	CerverJwtKey *key = cerver_jwt_key_create_secret (
+		CERVER_JWT_ALGORITHM_HS256, test_tree_jwt_secret, strlen (test_tree_jwt_secret), NULL
+	);
+	test_check_ptr (key);
+
+	HttpGroup *api = test_tree_limits_group (http_cerver, key);
+
+	// a subgroup replaces the origins and accepts any issuer, a NULL that is not inherited
+	HttpGroup *public_group = cerver_http_group_subgroup_add (api, "public");
+	test_check_unsigned_eq (cerver_http_group_add_origin (public_group, test_tree_public_origin), 0, NULL);
+	cerver_http_group_set_jwt_issuer (public_group, NULL);
+	cerver_http_group_set_jwt_leeway_seconds (public_group, TEST_TREE_SUBGROUP_JWT_LEEWAY);
+	cerver_http_group_set_uploads_path (public_group, test_tree_public_uploads_path);
+	cerver_http_group_set_uploads_filename_generator (public_group, NULL);
+
+	HttpEndpoint *inherited = cerver_http_group_get (api, "users", test_tree_handler);
+	HttpEndpoint *own = cerver_http_group_post (public_group, "upload", test_tree_handler);
+	cerver_http_endpoint_set_send_timeout_milliseconds (own, TEST_TREE_ENDPOINT_SEND_TIMEOUT);
+	cerver_http_endpoint_set_uploads_dirname_generator (own, test_tree_uploads_other_generator);
+
+	// a route outside the group has none of them
+	HttpGroup *other = cerver_http_group_create (http_cerver, "other");
+	HttpEndpoint *plain = cerver_http_group_get (other, "items", test_tree_handler);
+
+	test_check_unsigned_eq (cerver_http_routes_compile (http_cerver), 0, NULL);
+
+	test_check_unsigned_eq (inherited->resolved.request_timeout, TEST_TREE_GROUP_REQUEST_TIMEOUT, NULL);
+	test_check_unsigned_eq (inherited->resolved.send_timeout, TEST_TREE_GROUP_SEND_TIMEOUT, NULL);
+	test_check_unsigned_eq (own->resolved.request_timeout, TEST_TREE_GROUP_REQUEST_TIMEOUT, NULL);
+	test_check_unsigned_eq (own->resolved.send_timeout, TEST_TREE_ENDPOINT_SEND_TIMEOUT, NULL);
+	test_check_unsigned_eq (plain->resolved.request_timeout, 0, NULL);
+	test_check_unsigned_eq (plain->resolved.send_timeout, 0, NULL);
+
+	test_check_ptr (inherited->resolved.origins);
+	test_check_unsigned_eq (inherited->resolved.origins->n_origins, 2, NULL);
+	test_check_str_eq (inherited->resolved.origins->origins[1].value, test_tree_other_origin, NULL);
+	test_check_ptr (own->resolved.origins);
+	test_check_unsigned_eq (own->resolved.origins->n_origins, 1, NULL);
+	test_check_str_eq (own->resolved.origins->origins[0].value, test_tree_public_origin, NULL);
+	test_check_null_ptr (plain->resolved.origins);
+
+	test_check_ptr_eq (inherited->resolved.jwt.key, key);
+	test_check_ptr_eq (own->resolved.jwt.key, key);
+	test_check_unsigned_eq (inherited->resolved.jwt.leeway_seconds, TEST_TREE_GROUP_JWT_LEEWAY, NULL);
+	test_check_unsigned_eq (own->resolved.jwt.leeway_seconds, TEST_TREE_SUBGROUP_JWT_LEEWAY, NULL);
+	test_check_unsigned_eq (own->resolved.jwt.max_size, TEST_TREE_GROUP_JWT_MAX_SIZE, NULL);
+	test_check_true (own->resolved.jwt.require_expiration);
+	test_check_str_eq (inherited->resolved.jwt.issuer->str, test_tree_issuer, NULL);
+	test_check_true (own->resolved.jwt.set & HTTP_ROUTE_JWT_ISSUER);
+	test_check_null_ptr (own->resolved.jwt.issuer);
+	test_check_str_eq (own->resolved.jwt.audience->str, test_tree_audience, NULL);
+	test_check_unsigned_eq (plain->resolved.jwt.set, 0, NULL);
+
+	test_check_str_eq (inherited->resolved.uploads_path->str, test_tree_uploads_path, NULL);
+	test_check_str_eq (own->resolved.uploads_path->str, test_tree_public_uploads_path, NULL);
+	test_check_ptr_eq (inherited->resolved.uploads_dirname_generator, test_tree_uploads_generator);
+	test_check_ptr_eq (own->resolved.uploads_dirname_generator, test_tree_uploads_other_generator);
+	test_check_ptr_eq (inherited->resolved.uploads_filename_generator, test_tree_uploads_generator);
+	test_check_true (own->resolved.set & HTTP_ROUTE_SETTING_UPLOADS_FILENAME_GENERATOR);
+	test_check_null_ptr (own->resolved.uploads_filename_generator);
+	test_check_null_ptr (plain->resolved.uploads_path);
+
+	// a NULL group or endpoint releases the key that it was given
+	CerverJwtKey *lost = cerver_jwt_key_create_secret (
+		CERVER_JWT_ALGORITHM_HS256, test_tree_jwt_secret, strlen (test_tree_jwt_secret), NULL
+	);
+	cerver_http_group_set_jwt_key (NULL, lost);
+
+	// the group releases its key, its origins and its strings once
+	cerver_http_delete (http_cerver);
+
+}
+
 // the cerver's middlewares, then the groups' from the outermost and then the endpoint's,
 // the after middlewares run in the opposite order
 static void test_tree_middlewares (void) {
@@ -989,6 +1131,7 @@ void http_tests_tree (void) {
 	test_tree_params_names ();
 	test_tree_registration_errors ();
 	test_tree_inheritance ();
+	test_tree_limits_inheritance ();
 	test_tree_middlewares ();
 	test_tree_group_root ();
 	test_tree_admin_groups ();
