@@ -236,11 +236,30 @@ static u8 http_client_request_give_loop (CerverHttpClientRequest *request) {
 
 }
 
+// the end of the client waits for the longest request that it sent, also one with more time than the client gives
+static void http_client_longest_timeout_take (CerverHttpClient *client, const CerverHttpClientRequest *request) {
+
+	const u64 timeout = request->timeout ? request->timeout : client->request_timeout;
+
+	u64 longest = __atomic_load_n (&client->longest_timeout, __ATOMIC_SEQ_CST);
+
+	// a failed exchange reads the value that another request set
+	bool done = (timeout <= longest);
+	while (!done) {
+		done = __atomic_compare_exchange_n (
+			&client->longest_timeout, &longest, timeout, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST
+		) || (timeout <= longest);
+	}
+
+}
+
 u8 http_client_request_give (CerverHttpClientRequest *request) {
 
 	u8 retval = 1;
 
 	CerverHttpClient *client = request->client;
+
+	http_client_longest_timeout_take (client, request);
 
 	if (http_client_request_count (client)) {
 		if (http_client_enter (client)) {
@@ -437,13 +456,16 @@ static void http_client_pools_close (CerverHttpClient *client) {
 
 }
 
-// the requests of the client of a cerver end by themselves, each one within the time of its client (without a
-// limit when it has none); then its loops close the connections that they keep. The loops of a cerver that ended
-// left nothing of the client
+// the requests of the client of a cerver end by themselves, each one within its own time or the one of its client
+// (without a limit when the client has none); then its loops close the connections that they keep. The loops of
+// a cerver that ended left nothing of the client
 static bool http_client_cerver_end (CerverHttpClient *client) {
 
+	const u64 longest = __atomic_load_n (&client->longest_timeout, __ATOMIC_SEQ_CST);
+	const u64 timeout = (longest > client->request_timeout) ? longest : client->request_timeout;
+
 	const u64 milliseconds = client->request_timeout ?
-		(client->request_timeout + client->connect_timeout + HTTP_CLIENT_DELETE_GRACE) : 0;
+		(timeout + client->connect_timeout + HTTP_CLIENT_DELETE_GRACE) : 0;
 
 	bool ended = http_client_wait_until (client, http_client_is_quiet, milliseconds);
 
