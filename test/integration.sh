@@ -46,6 +46,7 @@ PAIRS=(
 	web/pools
 	web/features
 	web/websocket
+	web/client
 )
 
 EXAMPLE_PAIRS=(

@@ -5,7 +5,7 @@ IMAGE=${IMAGE:-ermiry/cerver:test}
 BUILD=${BUILD:-1}
 
 NGINX_IMAGES=(${NGINX_IMAGES:-nginx:1.31.6-alpine nginx:1.30.6-alpine})
-CONFIGS=(${CONFIGS:-direct services pair restart})
+CONFIGS=(${CONFIGS:-direct services pair restart client})
 BACKENDS=(${BACKENDS:-uring epoll})
 
 PROJECT=${PROJECT:-cerver-nginx}
@@ -32,6 +32,8 @@ RESTART_ROUNDS=2
 RESTART_TIMEOUT=16
 RESTART_PAUSE_SECONDS=2
 RESTART_REQUESTS_PER_THREAD=64
+
+CLIENT_REUSED_MINIMUM=32
 
 if [ "$BUILD" -ne 0 ]; then
 	$DOCKER build -t "$IMAGE" -f Dockerfile.test . || exit 1
@@ -156,6 +158,7 @@ nginx_config_file () {
 		services) echo "services.conf" ;;
 		pair) echo "pair.conf" ;;
 		restart) echo "restart.conf" ;;
+		client) echo "client.conf" ;;
 		*) echo "nginx.conf" ;;
 	esac
 }
@@ -199,6 +202,38 @@ nginx_websocket () {
 	nginx_websocket_at 127.0.0.1 && nginx_websocket_at ::1
 }
 
+# the HTTP client of cerver through nginx: "1" when nginx keeps its connections, "0" when it closes each one
+nginx_client_at () {
+	COMMAND="./test/bin/client/web/client"
+	run_in_nginx \
+		--security-opt seccomp=unconfined \
+		-e CERVER_TEST_ADDRESS="$1" \
+		-e CERVER_TEST_BACKEND="$BACKEND" \
+		-e CLIENT_PORT="$NGINX_PORT" \
+		-e CLIENT_PROXY=1 \
+		-e CLIENT_KEPT="$2"
+}
+
+nginx_client () {
+	nginx_client_at 127.0.0.1 "$1" && nginx_client_at ::1 "$1"
+}
+
+nginx_client_config () {
+	local failed=0
+
+	nginx_client 1 || { echo "$NGINX_IMAGE: the HTTP client failed"; failed=1; }
+
+	local reused=$(nginx_metric $REUSED_METRIC)
+	echo "$NGINX_IMAGE: $reused requests of the HTTP client through connections that the cerver kept"
+	[[ "$reused" =~ ^[0-9]+$ ]] && [ "$reused" -ge $CLIENT_REUSED_MINIMUM ] || failed=1
+
+	resets=$($COMPOSE logs nginx 2>&1 | grep -c -E "Connection reset by peer|upstream prematurely closed")
+	echo "$NGINX_IMAGE: upstream errors: $resets"
+	[ "$resets" -eq 0 ] || failed=1
+
+	return $failed
+}
+
 nginx_direct () {
 	local failed=0
 
@@ -237,6 +272,10 @@ nginx_run () {
 		direct)
 			nginx_direct || failed=1
 			nginx_disconnect || { echo "$NGINX_IMAGE - $CONFIG: the disconnect client failed"; failed=1; }
+			nginx_client 0 || { echo "$NGINX_IMAGE - $CONFIG: the HTTP client failed"; failed=1; }
+			;;
+		client)
+			nginx_client_config || { echo "$NGINX_IMAGE - $CONFIG: the HTTP client through nginx failed"; failed=1; }
 			;;
 		restart)
 			nginx_restart || { echo "$NGINX_IMAGE - $CONFIG: a request failed while the cervers restarted"; failed=1; }
