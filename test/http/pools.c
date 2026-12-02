@@ -446,7 +446,7 @@ static void *pools_server_thread (void *server_ptr) {
 
 	PoolsServer *server = (PoolsServer *) server_ptr;
 
-	test_check_unsigned_eq (cerver_start (server->cerver), 0, NULL);
+	test_check_start (cerver_start (server->cerver));
 
 	return NULL;
 

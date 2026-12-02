@@ -1035,7 +1035,8 @@ static void event_loop_accept_place (
 
 }
 
-// a loop that stops does not take the connections that were on their way
+// a loop that stops does not take the connections that were on their way: its cerver can not run their requests
+// anymore (they would wait for the drain to end and get a 503), so their clients try another one
 static void event_loop_accepted (
 	EventLoop *loop, const int fd, const struct sockaddr_storage *address
 ) {
@@ -1094,9 +1095,11 @@ static void event_loop_accept_check (EventLoop *loop) {
 static void event_loop_listen_close (EventLoop *loop) {
 
 	if (loop->listen_ended && !loop->listen.operations && (loop->listen_fd > -1)) {
-		if (loop->listen_owned) (void) close (loop->listen_fd);
+		// atomic: the thread that stops the cerver reads it (event_loop_group_stop_listening ())
+		const int listen_fd = loop->listen_fd;
+		__atomic_store_n (&loop->listen_fd, -1, __ATOMIC_SEQ_CST);
 
-		loop->listen_fd = -1;
+		if (loop->listen_owned) (void) close (listen_fd);
 	}
 
 }
@@ -1293,6 +1296,21 @@ static void event_loop_stop_connections (EventLoop *loop) {
 
 }
 
+// a loop that finishes was given the time of the drain for its deferred requests: the ones that still wait for
+// who completes them are taken back and answered, so their connections end and the loop can end
+static void event_loop_abandon_deferred (EventLoop *loop) {
+
+	HttpConnection *connection = loop->active;
+	while (connection) {
+		HttpConnection *next = connection->active_next;
+
+		(void) http_connection_abandon (connection);
+
+		connection = next;
+	}
+
+}
+
 static void event_loop_stop_check (EventLoop *loop) {
 
 	if (event_loop_is_stopping (loop)) {
@@ -1302,7 +1320,11 @@ static void event_loop_stop_check (EventLoop *loop) {
 	}
 
 	// the sources work while the loop only stops: the requests of its connections can wait for them
-	if (__atomic_load_n (&loop->finishing, __ATOMIC_SEQ_CST)) event_loop_sources_stop (loop);
+	if (__atomic_load_n (&loop->finishing, __ATOMIC_SEQ_CST)) {
+		event_loop_sources_stop (loop);
+
+		if (event_loop_deferred (loop)) event_loop_abandon_deferred (loop);
+	}
 
 }
 

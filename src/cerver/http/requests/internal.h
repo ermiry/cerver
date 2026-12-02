@@ -255,8 +255,9 @@ CERVER_PRIVATE struct Arena *http_request_get_arena (
  * @brief Allocates an empty request.
  *
  * @return the new request, released with http_request_delete (); NULL if it could not be allocated
+ * @note For the internal methods of cerver.
  */
-CERVER_PUBLIC HttpRequest *http_request_new (void);
+CERVER_PRIVATE HttpRequest *http_request_new (void);
 
 /**
  * @brief Creates an empty request in an arena, see HttpRequest::arena.
@@ -271,8 +272,9 @@ CERVER_PRIVATE HttpRequest *http_request_new_arena (struct Arena *arena);
  * @brief Releases a request: its strings, its lists, its data with their delete methods and its own arena.
  *
  * @param[in] http_request the request, it can be NULL
+ * @note For the internal methods of cerver.
  */
-CERVER_PUBLIC void http_request_delete (
+CERVER_PRIVATE void http_request_delete (
 	HttpRequest *http_request
 );
 
@@ -280,8 +282,9 @@ CERVER_PUBLIC void http_request_delete (
  * @brief Creates an empty request, like http_request_new ().
  *
  * @return the new request, NULL if it could not be allocated
+ * @note For the internal methods of cerver.
  */
-CERVER_PUBLIC HttpRequest *http_request_create (void);
+CERVER_PRIVATE HttpRequest *http_request_create (void);
 
 /**
  * @brief Ends a request: its uploaded files are removed unless they are kept.
@@ -298,8 +301,9 @@ CERVER_PRIVATE void http_request_destroy (
  *
  * @param[in] http_request the request
  * @return the method
+ * @note For the internal methods of cerver.
  */
-CERVER_EXPORT const CerverHttpMethod http_request_get_method (
+CERVER_PRIVATE CerverHttpMethod http_request_get_method (
 	const HttpRequest *http_request
 );
 
@@ -308,8 +312,9 @@ CERVER_EXPORT const CerverHttpMethod http_request_get_method (
  *
  * @param[in] http_request the request
  * @return the id when the cerver identifies its requests (cerver_http_set_request_id ()), "" otherwise
+ * @note For the internal methods of cerver.
  */
-CERVER_EXPORT const char *http_request_get_id (
+CERVER_PRIVATE const char *http_request_get_id (
 	const HttpRequest *http_request
 );
 
@@ -318,8 +323,9 @@ CERVER_EXPORT const char *http_request_get_id (
  *
  * @param[in] http_request the request
  * @return the peer, or the address forwarded by a trusted proxy (cerver_http_set_trusted_proxies ())
+ * @note For the internal methods of cerver.
  */
-CERVER_EXPORT const char *http_request_get_client_ip (
+CERVER_PRIVATE const char *http_request_get_client_ip (
 	const HttpRequest *http_request
 );
 
@@ -340,8 +346,9 @@ CERVER_PRIVATE void http_request_resolve_id (
  * @param[in] value the value
  * @param[in] length its length
  * @return true for a valid id, false for a NULL or an empty value
+ * @note For the internal methods of cerver.
  */
-CERVER_PUBLIC bool http_request_id_is_valid (
+CERVER_PRIVATE bool http_request_id_is_valid (
 	const char *value, const size_t length
 );
 
@@ -351,16 +358,18 @@ CERVER_PUBLIC bool http_request_id_is_valid (
  * @param[out] id the buffer, of at least #HTTP_REQUEST_ID_UUID_LENGTH + 1 bytes
  * @retval 0 the id was written
  * @retval 1 a NULL buffer or the random bytes failed
+ * @note For the internal methods of cerver.
  */
-CERVER_PUBLIC u8 http_request_id_generate (char *id);
+CERVER_PRIVATE u8 http_request_id_generate (char *id);
 
 /**
  * @brief Returns the path of the url of a request.
  *
  * @param[in] http_request the request
  * @return the path
+ * @note For the internal methods of cerver.
  */
-CERVER_EXPORT const String *http_request_get_url (
+CERVER_PRIVATE const String *http_request_get_url (
 	const HttpRequest *http_request
 );
 
@@ -369,8 +378,9 @@ CERVER_EXPORT const String *http_request_get_url (
  *
  * @param[in] http_request the request
  * @return the query, NULL if it has none
+ * @note For the internal methods of cerver.
  */
-CERVER_EXPORT const String *http_request_get_query (
+CERVER_PRIVATE const String *http_request_get_query (
 	const HttpRequest *http_request
 );
 
@@ -381,8 +391,9 @@ CERVER_EXPORT const String *http_request_get_query (
  * @return the list of KeyValuePair, NULL if it has none
  * @note The list is created the first time that it is asked for, with a copy of each pair: a handler that only
  * reads some values reads them with http_request_query_params_get_value (), that does not allocate.
+ * @note For the internal methods of cerver.
  */
-CERVER_EXPORT const DoubleList *http_request_get_query_params (
+CERVER_PRIVATE const DoubleList *http_request_get_query_params (
 	const HttpRequest *http_request
 );
 
@@ -391,8 +402,9 @@ CERVER_EXPORT const DoubleList *http_request_get_query_params (
  *
  * @param[in] http_request the request
  * @return the params
+ * @note For the internal methods of cerver.
  */
-CERVER_EXPORT const unsigned int http_request_get_n_params (
+CERVER_PRIVATE const unsigned int http_request_get_n_params (
 	const HttpRequest *http_request
 );
 
@@ -402,8 +414,9 @@ CERVER_EXPORT const unsigned int http_request_get_n_params (
  * @param[in] http_request the request
  * @param[in] idx the index
  * @return the value, that lives only while the route handler runs; NULL for an index out of range
+ * @note For the internal methods of cerver.
  */
-CERVER_EXPORT const String *http_request_get_param_at_idx (
+CERVER_PRIVATE const String *http_request_get_param_at_idx (
 	const HttpRequest *http_request, const unsigned int idx
 );
 
@@ -413,8 +426,9 @@ CERVER_EXPORT const String *http_request_get_param_at_idx (
  * @param[in] http_request the request
  * @param[in] name the name
  * @return the value, that lives only while the route handler runs; NULL for a NULL name or a missing param
+ * @note For the internal methods of cerver.
  */
-CERVER_EXPORT const String *http_request_get_param (
+CERVER_PRIVATE const String *http_request_get_param (
 	const HttpRequest *http_request, const char *name
 );
 
@@ -424,8 +438,9 @@ CERVER_EXPORT const String *http_request_get_param (
  * @param[in] http_request the request
  * @param[in] idx the index
  * @return the name, NULL if it has no name or for an index out of range
+ * @note For the internal methods of cerver.
  */
-CERVER_EXPORT const char *http_request_get_param_name_at_idx (
+CERVER_PRIVATE const char *http_request_get_param_name_at_idx (
 	const HttpRequest *http_request, const unsigned int idx
 );
 
@@ -435,8 +450,9 @@ CERVER_EXPORT const char *http_request_get_param_name_at_idx (
  * @param[in] http_request the request
  * @param[in] header the header
  * @return the value, NULL if the request does not have it or for a value out of the table
+ * @note For the internal methods of cerver.
  */
-CERVER_EXPORT const String *http_request_get_header (
+CERVER_PRIVATE const String *http_request_get_header (
 	const HttpRequest *http_request, const CerverHttpHeader header
 );
 
@@ -479,8 +495,9 @@ CERVER_PRIVATE HttpCustomHeader *http_request_custom_header_find (
  *
  * @param[in] http_request the request
  * @return the custom headers
+ * @note For the internal methods of cerver.
  */
-CERVER_EXPORT const size_t http_request_get_custom_headers_count (
+CERVER_PRIVATE size_t http_request_get_custom_headers_count (
 	const HttpRequest *http_request
 );
 
@@ -492,8 +509,9 @@ CERVER_EXPORT const size_t http_request_get_custom_headers_count (
  * @param[in] http_request the request
  * @param[in] header the name
  * @return the value, NULL for a NULL name or a missing header
+ * @note For the internal methods of cerver.
  */
-CERVER_EXPORT const char *http_request_get_custom_header (
+CERVER_PRIVATE const char *http_request_get_custom_header (
 	const HttpRequest *http_request, const char *header
 );
 
@@ -502,8 +520,9 @@ CERVER_EXPORT const char *http_request_get_custom_header (
  *
  * @param[in] http_request the request
  * @return the content type, HTTP_CONTENT_TYPE_NONE without a Content-Type or with an unknown one
+ * @note For the internal methods of cerver.
  */
-CERVER_EXPORT CerverHttpContentType http_request_get_content_type (
+CERVER_PRIVATE CerverHttpContentType http_request_get_content_type (
 	const HttpRequest *http_request
 );
 
@@ -512,8 +531,9 @@ CERVER_EXPORT CerverHttpContentType http_request_get_content_type (
  *
  * @param[in] http_request the request
  * @return the value, NULL if it has none
+ * @note For the internal methods of cerver.
  */
-CERVER_EXPORT const String *http_request_get_content_type_string (
+CERVER_PRIVATE const String *http_request_get_content_type_string (
 	const HttpRequest *http_request
 );
 
@@ -522,8 +542,9 @@ CERVER_EXPORT const String *http_request_get_content_type_string (
  *
  * @param[in] http_request the request
  * @return true for json, false without a Content-Type
+ * @note For the internal methods of cerver.
  */
-CERVER_EXPORT bool http_request_content_type_is_json (
+CERVER_PRIVATE bool http_request_content_type_is_json (
 	const HttpRequest *http_request
 );
 
@@ -533,8 +554,9 @@ CERVER_EXPORT bool http_request_content_type_is_json (
  * @param[in] http_request the request
  * @param[out] bytes_range the range
  * @return true when the request has a valid bytes range, false otherwise
+ * @note For the internal methods of cerver.
  */
-CERVER_EXPORT bool http_request_get_bytes_range (
+CERVER_PRIVATE bool http_request_get_bytes_range (
 	const HttpRequest *http_request, CerverHttpBytesRange *bytes_range
 );
 
@@ -545,9 +567,10 @@ CERVER_EXPORT bool http_request_get_bytes_range (
  * @param[in] http_request the request
  * @return the claims, an object of the JSON of cerver that lives as long as the request; NULL for a NULL request
  * and for one whose route did not verify a bearer
+ * @note For the internal methods of cerver.
  * @since 3.0b-8
  */
-CERVER_EXPORT const CerverJsonValue *http_request_claims (
+CERVER_PRIVATE const CerverJsonValue *http_request_claims (
 	const HttpRequest *http_request
 );
 
@@ -557,8 +580,9 @@ CERVER_EXPORT const CerverJsonValue *http_request_claims (
  *
  * @param[in] http_request the request
  * @return the data, NULL if it has none
+ * @note For the internal methods of cerver.
  */
-CERVER_EXPORT const void *http_request_get_decoded_data (
+CERVER_PRIVATE const void *http_request_get_decoded_data (
 	const HttpRequest *http_request
 );
 
@@ -567,8 +591,9 @@ CERVER_EXPORT const void *http_request_get_decoded_data (
  *
  * @param[in,out] http_request the request
  * @param[in] decoded_data the data
+ * @note For the internal methods of cerver.
  */
-CERVER_EXPORT void http_request_set_decoded_data (
+CERVER_PRIVATE void http_request_set_decoded_data (
 	HttpRequest *http_request, void *decoded_data
 );
 
@@ -577,8 +602,9 @@ CERVER_EXPORT void http_request_set_decoded_data (
  *
  * @param[in,out] http_request the request
  * @param[in] delete_decoded_data releases the data, NULL to keep it
+ * @note For the internal methods of cerver.
  */
-CERVER_EXPORT void http_request_set_delete_decoded_data (
+CERVER_PRIVATE void http_request_set_delete_decoded_data (
 	HttpRequest *http_request, void (*delete_decoded_data)(void *)
 );
 
@@ -586,8 +612,9 @@ CERVER_EXPORT void http_request_set_delete_decoded_data (
  * @brief Releases the decoded data of a request with free ().
  *
  * @param[in,out] http_request the request
+ * @note For the internal methods of cerver.
  */
-CERVER_EXPORT void http_request_set_default_delete_decoded_data (
+CERVER_PRIVATE void http_request_set_default_delete_decoded_data (
 	HttpRequest *http_request
 );
 
@@ -596,8 +623,9 @@ CERVER_EXPORT void http_request_set_default_delete_decoded_data (
  *
  * @param[in] http_request the request
  * @return the data, NULL if it has none
+ * @note For the internal methods of cerver.
  */
-CERVER_EXPORT const void *http_request_get_custom_data (
+CERVER_PRIVATE const void *http_request_get_custom_data (
 	const HttpRequest *http_request
 );
 
@@ -606,8 +634,9 @@ CERVER_EXPORT const void *http_request_get_custom_data (
  *
  * @param[in,out] http_request the request
  * @param[in] custom_data the data
+ * @note For the internal methods of cerver.
  */
-CERVER_EXPORT void http_request_set_custom_data (
+CERVER_PRIVATE void http_request_set_custom_data (
 	HttpRequest *http_request, void *custom_data
 );
 
@@ -616,8 +645,9 @@ CERVER_EXPORT void http_request_set_custom_data (
  *
  * @param[in,out] http_request the request
  * @param[in] delete_custom_data releases the data, NULL to keep it
+ * @note For the internal methods of cerver.
  */
-CERVER_EXPORT void http_request_set_delete_custom_data (
+CERVER_PRIVATE void http_request_set_delete_custom_data (
 	HttpRequest *http_request, void (*delete_custom_data)(void *)
 );
 
@@ -625,8 +655,9 @@ CERVER_EXPORT void http_request_set_delete_custom_data (
  * @brief Releases the custom data of a request with free ().
  *
  * @param[in,out] http_request the request
+ * @note For the internal methods of cerver.
  */
-CERVER_EXPORT void http_request_set_default_delete_custom_data (
+CERVER_PRIVATE void http_request_set_default_delete_custom_data (
 	HttpRequest *http_request
 );
 
@@ -635,8 +666,9 @@ CERVER_EXPORT void http_request_set_default_delete_custom_data (
  *
  * @param[in] http_request the request
  * @return the body, NULL if it has none
+ * @note For the internal methods of cerver.
  */
-CERVER_EXPORT const String *http_request_get_body (
+CERVER_PRIVATE const String *http_request_get_body (
 	const HttpRequest *http_request
 );
 
@@ -655,9 +687,10 @@ CERVER_EXPORT const String *http_request_get_body (
  * (CERVER_JSON_ERROR_ARGUMENTS)
  * @warning The value is released when the handler of the request returns, like its url and its headers.
  * @threadsafety Only from the thread that handles the request.
+ * @note For the internal methods of cerver.
  * @since 3.0b-6
  */
-CERVER_EXPORT const CerverJsonValue *http_request_json (
+CERVER_PRIVATE const CerverJsonValue *http_request_json (
 	const HttpRequest *http_request, CerverJsonError *error
 );
 
@@ -666,8 +699,9 @@ CERVER_EXPORT const CerverJsonValue *http_request_json (
  *
  * @param[in] http_request the request
  * @return the part, NULL if there is none
+ * @note For the internal methods of cerver.
  */
-CERVER_EXPORT const MultiPart *http_request_get_current_mpart (
+CERVER_PRIVATE const MultiPart *http_request_get_current_mpart (
 	const HttpRequest *http_request
 );
 
@@ -676,8 +710,9 @@ CERVER_EXPORT const MultiPart *http_request_get_current_mpart (
  *
  * @param[in] http_request the request
  * @return the files
+ * @note For the internal methods of cerver.
  */
-CERVER_EXPORT const u8 http_request_get_n_files (
+CERVER_PRIVATE u8 http_request_get_n_files (
 	const HttpRequest *http_request
 );
 
@@ -686,8 +721,9 @@ CERVER_EXPORT const u8 http_request_get_n_files (
  *
  * @param[in] http_request the request
  * @return the values
+ * @note For the internal methods of cerver.
  */
-CERVER_EXPORT const u8 http_request_get_n_values (
+CERVER_PRIVATE u8 http_request_get_n_values (
 	const HttpRequest *http_request
 );
 
@@ -696,8 +732,9 @@ CERVER_EXPORT const u8 http_request_get_n_values (
  *
  * @param[in] http_request the request
  * @return the length, see http_request_set_dirname ()
+ * @note For the internal methods of cerver.
  */
-CERVER_EXPORT const int http_request_get_dirname_len (
+CERVER_PRIVATE int http_request_get_dirname_len (
 	const HttpRequest *http_request
 );
 
@@ -706,8 +743,9 @@ CERVER_EXPORT const int http_request_get_dirname_len (
  *
  * @param[in] http_request the request
  * @return the directory, empty if it has none
+ * @note For the internal methods of cerver.
  */
-CERVER_EXPORT const char *http_request_get_dirname (
+CERVER_PRIVATE const char *http_request_get_dirname (
 	const HttpRequest *http_request
 );
 
@@ -719,8 +757,9 @@ CERVER_EXPORT const char *http_request_get_dirname (
  * @param[in] ... the arguments of the format
  * @note The length is what the format needed: a directory of REQUEST_DIRNAME_SIZE - 1 characters is kept whole, and
  * the cerver does not use one whose length is #REQUEST_DIRNAME_SIZE or more (it was cut).
+ * @note For the internal methods of cerver.
  */
-CERVER_PUBLIC void http_request_set_dirname (
+CERVER_PRIVATE void http_request_set_dirname (
 	const HttpRequest *http_request, const char *format, ...
 ) CERVER_PRINTF_FORMAT (2, 3);
 
@@ -731,8 +770,9 @@ CERVER_PUBLIC void http_request_set_dirname (
  * @return the list of KeyValuePair, NULL if it has none
  * @note The list is created the first time that it is asked for, like the one of http_request_get_query_params ();
  * http_request_body_get_value () does not allocate.
+ * @note For the internal methods of cerver.
  */
-CERVER_EXPORT const DoubleList *http_request_get_body_values (
+CERVER_PRIVATE const DoubleList *http_request_get_body_values (
 	const HttpRequest *http_request
 );
 
@@ -740,8 +780,9 @@ CERVER_EXPORT const DoubleList *http_request_get_body_values (
  * @brief Logs the known headers that a request has.
  *
  * @param[in] http_request the request, NULL prints nothing
+ * @note For the internal methods of cerver.
  */
-CERVER_PUBLIC void http_request_headers_print (
+CERVER_PRIVATE void http_request_headers_print (
 	const HttpRequest *http_request
 );
 
@@ -749,8 +790,9 @@ CERVER_PUBLIC void http_request_headers_print (
  * @brief Logs every known header, with "NULL" for the ones that the request does not have.
  *
  * @param[in] http_request the request, NULL prints nothing
+ * @note For the internal methods of cerver.
  */
-CERVER_PUBLIC void http_request_headers_print_full (
+CERVER_PRIVATE void http_request_headers_print_full (
 	const HttpRequest *http_request
 );
 
@@ -758,8 +800,9 @@ CERVER_PUBLIC void http_request_headers_print_full (
  * @brief Prints the query params of a request to stdout.
  *
  * @param[in] http_request the request, NULL prints nothing
+ * @note For the internal methods of cerver.
  */
-CERVER_PUBLIC void http_request_query_params_print (
+CERVER_PRIVATE void http_request_query_params_print (
 	const HttpRequest *http_request
 );
 
@@ -769,8 +812,9 @@ CERVER_PUBLIC void http_request_query_params_print (
  * @param[in] http_request the request
  * @param[in] key the key
  * @return the value, NULL for a NULL argument, a request without query params or a missing key
+ * @note For the internal methods of cerver.
  */
-CERVER_EXPORT const String *http_request_query_params_get_value (
+CERVER_PRIVATE const String *http_request_query_params_get_value (
 	const HttpRequest *http_request, const char *key
 );
 
@@ -780,8 +824,9 @@ CERVER_EXPORT const String *http_request_query_params_get_value (
  * @param[in] http_request the request
  * @param[in] key the name of the part
  * @return the part, that must not be deleted; NULL for a NULL argument or a missing part
+ * @note For the internal methods of cerver.
  */
-CERVER_EXPORT const MultiPart *http_request_multi_parts_get (
+CERVER_PRIVATE const MultiPart *http_request_multi_parts_get (
 	const HttpRequest *http_request, const char *key
 );
 
@@ -791,8 +836,9 @@ CERVER_EXPORT const MultiPart *http_request_multi_parts_get (
  * @param[in] http_request the request
  * @param[in] key the name of the part
  * @return the value, that must not be deleted; NULL for a NULL argument or a missing part
+ * @note For the internal methods of cerver.
  */
-CERVER_EXPORT const char *http_request_multi_parts_get_value (
+CERVER_PRIVATE const char *http_request_multi_parts_get_value (
 	const HttpRequest *http_request, const char *key
 );
 
@@ -802,8 +848,9 @@ CERVER_EXPORT const char *http_request_multi_parts_get_value (
  * @param[in] http_request the request
  * @param[in] key the name of the part
  * @return the filename, that must not be deleted; NULL for a NULL argument or a missing part
+ * @note For the internal methods of cerver.
  */
-CERVER_EXPORT const char *http_request_multi_parts_get_filename (
+CERVER_PRIVATE const char *http_request_multi_parts_get_filename (
 	const HttpRequest *http_request, const char *key
 );
 
@@ -813,8 +860,9 @@ CERVER_EXPORT const char *http_request_multi_parts_get_filename (
  * @param[in] http_request the request
  * @param[in] key the name of the part
  * @return the saved filename, that must not be deleted; NULL for a NULL argument or a missing part
+ * @note For the internal methods of cerver.
  */
-CERVER_EXPORT const char *http_request_multi_parts_get_saved_filename (
+CERVER_PRIVATE const char *http_request_multi_parts_get_saved_filename (
 	const HttpRequest *http_request, const char *key
 );
 
@@ -823,8 +871,9 @@ CERVER_EXPORT const char *http_request_multi_parts_get_saved_filename (
  *
  * @param[in] http_request the request
  * @return true when the request has parts, false otherwise
+ * @note For the internal methods of cerver.
  */
-CERVER_EXPORT bool http_request_multi_parts_iter_start (
+CERVER_PRIVATE bool http_request_multi_parts_iter_start (
 	const HttpRequest *http_request
 );
 
@@ -833,8 +882,9 @@ CERVER_EXPORT bool http_request_multi_parts_iter_start (
  *
  * @param[in] http_request the request
  * @return the part, NULL after the last one
+ * @note For the internal methods of cerver.
  */
-CERVER_EXPORT const MultiPart *http_request_multi_parts_iter_get_next (
+CERVER_PRIVATE const MultiPart *http_request_multi_parts_iter_get_next (
 	const HttpRequest *http_request
 );
 
@@ -844,8 +894,9 @@ CERVER_EXPORT const MultiPart *http_request_multi_parts_iter_get_next (
  * @param[in] http_request the request
  * @return a new list of the filenames, that belong to the parts; deleted with
  * http_request_multi_parts_all_filenames_delete (); NULL for a NULL request or one without parts
+ * @note For the internal methods of cerver.
  */
-CERVER_EXPORT DoubleList *http_request_multi_parts_get_all_filenames (
+CERVER_PRIVATE DoubleList *http_request_multi_parts_get_all_filenames (
 	const HttpRequest *http_request
 );
 
@@ -855,8 +906,9 @@ CERVER_EXPORT DoubleList *http_request_multi_parts_get_all_filenames (
  * @param[in] http_request the request
  * @return a new list of the saved filenames, that belong to the parts; deleted with
  * http_request_multi_parts_all_filenames_delete (); NULL for a NULL request or one without parts
+ * @note For the internal methods of cerver.
  */
-CERVER_EXPORT DoubleList *http_request_multi_parts_get_all_saved_filenames (
+CERVER_PRIVATE DoubleList *http_request_multi_parts_get_all_saved_filenames (
 	const HttpRequest *http_request
 );
 
@@ -865,8 +917,9 @@ CERVER_EXPORT DoubleList *http_request_multi_parts_get_all_saved_filenames (
  * http_request_multi_parts_get_all_saved_filenames (), without the filenames.
  *
  * @param[in] all_filenames the list, it can be NULL
+ * @note For the internal methods of cerver.
  */
-CERVER_EXPORT void http_request_multi_parts_all_filenames_delete (
+CERVER_PRIVATE void http_request_multi_parts_all_filenames_delete (
 	DoubleList *all_filenames
 );
 
@@ -877,8 +930,9 @@ CERVER_EXPORT void http_request_multi_parts_all_filenames_delete (
  * (cerver_http_set_uploads_delete_when_done ()).
  *
  * @param[in,out] http_request the request, NULL is ignored
+ * @note For the internal methods of cerver.
  */
-CERVER_EXPORT void http_request_multi_part_keep_files (
+CERVER_PRIVATE void http_request_multi_part_keep_files (
 	HttpRequest *http_request
 );
 
@@ -886,8 +940,9 @@ CERVER_EXPORT void http_request_multi_part_keep_files (
  * @brief Removes every saved file of the parts of a request.
  *
  * @param[in] http_request the request, NULL is ignored
+ * @note For the internal methods of cerver.
  */
-CERVER_PUBLIC void http_request_multi_part_discard_files (
+CERVER_PRIVATE void http_request_multi_part_discard_files (
 	const HttpRequest *http_request
 );
 
@@ -895,8 +950,9 @@ CERVER_PUBLIC void http_request_multi_part_discard_files (
  * @brief Prints the parts of a request to stdout.
  *
  * @param[in] http_request the request, NULL prints nothing
+ * @note For the internal methods of cerver.
  */
-CERVER_PUBLIC void http_request_multi_parts_print (
+CERVER_PRIVATE void http_request_multi_parts_print (
 	const HttpRequest *http_request
 );
 
@@ -904,8 +960,9 @@ CERVER_PUBLIC void http_request_multi_parts_print (
  * @brief Prints the files of the parts of a request to stdout.
  *
  * @param[in] http_request the request, NULL prints nothing
+ * @note For the internal methods of cerver.
  */
-CERVER_PUBLIC void http_request_multi_parts_files_print (
+CERVER_PRIVATE void http_request_multi_parts_files_print (
 	const HttpRequest *http_request
 );
 
@@ -915,8 +972,9 @@ CERVER_PUBLIC void http_request_multi_parts_files_print (
  * @param[in] http_request the request
  * @param[in] key the key
  * @return the value, that must not be deleted; NULL for a missing key or a request without body values
+ * @note For the internal methods of cerver.
  */
-CERVER_EXPORT const String *http_request_body_get_value (
+CERVER_PRIVATE const String *http_request_body_get_value (
 	const HttpRequest *http_request, const char *key
 );
 

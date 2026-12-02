@@ -18,12 +18,16 @@
 
 #include "cerver/config.h"
 
+#include "cerver/http/core/context.h"
 #include "cerver/http/requests/method.h"
 #include "cerver/http/routes/middleware.h"
 #include "cerver/http/routes/route.h"
 #include "cerver/http/routes/tree.h"
 #include "cerver/http/routes/validator.h"
+#include "cerver/http/security/origin.h"
 #include "cerver/http/websockets/settings.h"
+
+#include "cerver/jwt/jwt.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -99,6 +103,131 @@ struct HttpPool;
  * @since 3.0b-13
  */
 #define HTTP_ROUTE_SETTING_PART_HANDLERS			(1 << 15)
+/**
+ * @brief The request timeout was set.
+ *
+ * @since 3.0b-14
+ */
+#define HTTP_ROUTE_SETTING_REQUEST_TIMEOUT			(1 << 16)
+/**
+ * @brief The send timeout was set.
+ *
+ * @since 3.0b-14
+ */
+#define HTTP_ROUTE_SETTING_SEND_TIMEOUT				(1 << 17)
+/**
+ * @brief The origins of the CORS were set.
+ *
+ * @since 3.0b-14
+ */
+#define HTTP_ROUTE_SETTING_ORIGINS					(1 << 18)
+/**
+ * @brief The directory of the uploads was set.
+ *
+ * @since 3.0b-14
+ */
+#define HTTP_ROUTE_SETTING_UPLOADS_PATH				(1 << 19)
+/**
+ * @brief The method that names the directory of the uploads of a request was set.
+ *
+ * @since 3.0b-14
+ */
+#define HTTP_ROUTE_SETTING_UPLOADS_DIRNAME_GENERATOR	(1 << 20)
+/**
+ * @brief The method that names each uploaded file was set.
+ *
+ * @since 3.0b-14
+ */
+#define HTTP_ROUTE_SETTING_UPLOADS_FILENAME_GENERATOR	(1 << 21)
+
+/**
+ * @brief The public key of the JWT was set.
+ *
+ * @since 3.0b-14
+ */
+#define HTTP_ROUTE_JWT_KEY							(1 << 0)
+/**
+ * @brief The max size of a token was set.
+ *
+ * @since 3.0b-14
+ */
+#define HTTP_ROUTE_JWT_MAX_SIZE						(1 << 1)
+/**
+ * @brief Whether a token needs its "exp" was set.
+ *
+ * @since 3.0b-14
+ */
+#define HTTP_ROUTE_JWT_REQUIRE_EXPIRATION			(1 << 2)
+/**
+ * @brief The leeway of the times of a token was set.
+ *
+ * @since 3.0b-14
+ */
+#define HTTP_ROUTE_JWT_LEEWAY						(1 << 3)
+/**
+ * @brief The "iss" that a token needs was set.
+ *
+ * @since 3.0b-14
+ */
+#define HTTP_ROUTE_JWT_ISSUER						(1 << 4)
+/**
+ * @brief The "sub" that a token needs was set.
+ *
+ * @since 3.0b-14
+ */
+#define HTTP_ROUTE_JWT_SUBJECT						(1 << 5)
+/**
+ * @brief The "aud" that a token needs was set.
+ *
+ * @since 3.0b-14
+ */
+#define HTTP_ROUTE_JWT_AUDIENCE						(1 << 6)
+
+/**
+ * @brief How a group or an endpoint verifies the JWT of its bearer authentication; each value is inherited on its
+ * own, and what nobody set is the one of the cerver.
+ *
+ * @since 3.0b-14
+ */
+typedef struct HttpRouteJwt {
+
+	/** @brief The HTTP_ROUTE_JWT_* flags of the values that were set. */
+	unsigned int set;
+
+	/** @brief The public key that verifies the tokens, owned by the settings that set it. */
+	CerverJwtKey *key;
+
+	/** @brief The max size of a token, in bytes. */
+	size_t max_size;
+
+	/** @brief A token without its "exp" is rejected. */
+	bool require_expiration;
+
+	/** @brief The seconds of leeway of "exp", "nbf" and "iat". */
+	unsigned int leeway_seconds;
+
+	/** @brief The "iss" that a token needs, NULL for any; owned by the settings that set it. */
+	String *issuer;
+	/** @brief The "sub" that a token needs, NULL for any; owned by the settings that set it. */
+	String *subject;
+	/** @brief The "aud" that a token needs, NULL for any; owned by the settings that set it. */
+	String *audience;
+
+} HttpRouteJwt;
+
+/**
+ * @brief The origins that a group or an endpoint accepts instead of the ones of its cerver.
+ *
+ * @since 3.0b-14
+ */
+typedef struct HttpRouteOrigins {
+
+	/** @brief The origins of #origins. */
+	u8 n_origins;
+	/** @brief The origins, in the order that they were added. */
+	HttpOrigin origins[HTTP_ORIGINS_SIZE];
+
+} HttpRouteOrigins;
 
 /**
  * @brief The settings of a group or an endpoint.
@@ -179,6 +308,54 @@ struct _HttpRouteSettings {
 	 * @since 3.0b-13
 	 */
 	int compression_level;
+
+	/**
+	 * @brief The milliseconds that a request has, from its first byte to the end of its response; 0 uses the
+	 * request timeout of the cerver.
+	 *
+	 * @since 3.0b-14
+	 */
+	u64 request_timeout;
+	/**
+	 * @brief The milliseconds that a response has to be sent; 0 uses the send timeout of the cerver.
+	 *
+	 * @since 3.0b-14
+	 */
+	u64 send_timeout;
+
+	/**
+	 * @brief The origins of the CORS and of the Origin check of WebSocket, instead of the whitelist of the cerver;
+	 * owned by the settings that set them.
+	 *
+	 * @since 3.0b-14
+	 */
+	HttpRouteOrigins *origins;
+
+	/**
+	 * @brief How the JWT of a bearer authentication is verified.
+	 *
+	 * @since 3.0b-14
+	 */
+	HttpRouteJwt jwt;
+
+	/**
+	 * @brief The directory of the uploads, instead of the one of the cerver; owned by the settings that set it.
+	 *
+	 * @since 3.0b-14
+	 */
+	String *uploads_path;
+	/**
+	 * @brief Names the directory of the uploads of a request, NULL for none.
+	 *
+	 * @since 3.0b-14
+	 */
+	CerverHttpHandler uploads_dirname_generator;
+	/**
+	 * @brief Names each uploaded file, NULL keeps the name that the client sent.
+	 *
+	 * @since 3.0b-14
+	 */
+	CerverHttpHandler uploads_filename_generator;
 
 	/**
 	 * @brief The name of the pool of threads that handles the requests (http/core/pool.h).
@@ -530,6 +707,39 @@ CERVER_PRIVATE bool http_tree_match (
  * @note For the internal methods of cerver.
  */
 CERVER_PRIVATE char *http_tree_generate_json (const HttpTree *tree);
+
+/**
+ * @brief Clears the timeouts, the origins, the JWT and the uploads of settings that are created.
+ *
+ * @param[out] settings the settings
+ * @note For the internal methods of cerver.
+ * @since 3.0b-14
+ */
+CERVER_HIDDEN void http_route_settings_limits_init (HttpRouteSettings *settings);
+
+/**
+ * @brief Releases the origins, the key and the strings of the JWT and the directory of the uploads that the
+ * settings own.
+ *
+ * @param[in,out] settings the settings of a group or an endpoint, never the resolved ones
+ * @note For the internal methods of cerver.
+ * @since 3.0b-14
+ */
+CERVER_HIDDEN void http_route_settings_limits_end (HttpRouteSettings *settings);
+
+/**
+ * @brief Takes from source the timeouts, the origins, the JWT values and the uploads that resolved does not have;
+ * resolved keeps references to what source owns.
+ *
+ * @param[in,out] resolved the settings that are being resolved
+ * @param[in] source the settings of a group
+ * @param[in] missing the HTTP_ROUTE_SETTING_* flags that source has and resolved does not
+ * @note For the internal methods of cerver.
+ * @since 3.0b-14
+ */
+CERVER_HIDDEN void http_route_settings_limits_inherit (
+	HttpRouteSettings *resolved, const HttpRouteSettings *source, const unsigned int missing
+);
 
 /** @} */
 

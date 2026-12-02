@@ -89,6 +89,12 @@ case "$PAIR" in
 	balancer/large | balancer/concurrent | balancer/abandon)
 		upstream_servers "" "${PAIR#balancer/}"
 		;;
+	web/client)
+		SERVERS=("test/bin/web/features")
+		PORTS=($WEB_PORT)
+		CLIENT="test/bin/client/web/client"
+		DIRECTORY="test/web"
+		;;
 	web/*)
 		SERVERS=("test/bin/web/${PAIR#web/}")
 		PORTS=($WEB_PORT)

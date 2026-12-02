@@ -10,14 +10,14 @@ static const char hex[] = "0123456789abcdef";
 static const size_t url_escape_length = 3;
 
 // converts a hex character to its integer value
-static const char from_hex (const char ch) {
+static char from_hex (const char ch) {
 
 	return isdigit (ch) ? ch - '0' : tolower (ch) - 'a' + 10;
 
 }
 
 // converts an integer value to its hex character
-static const char to_hex (const char code) {
+static char to_hex (const char code) {
 
 	return hex[code & 15];
 

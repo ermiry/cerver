@@ -39,15 +39,17 @@ typedef struct KeyValuePair {
  * @brief Allocates an empty pair.
  *
  * @return the new pair, NULL if it could not be allocated
+ * @note For the internal methods of cerver.
  */
-CERVER_PUBLIC KeyValuePair *key_value_pair_new (void);
+CERVER_PRIVATE KeyValuePair *key_value_pair_new (void);
 
 /**
  * @brief Releases a pair, its key and its value.
  *
  * @param[in] kvp_ptr the pair, it can be NULL
+ * @note For the internal methods of cerver.
  */
-CERVER_PUBLIC void key_value_pair_delete (void *kvp_ptr);
+CERVER_PRIVATE void key_value_pair_delete (void *kvp_ptr);
 
 /**
  * @brief Creates a pair with a copy of a key and of a value.
@@ -55,8 +57,9 @@ CERVER_PUBLIC void key_value_pair_delete (void *kvp_ptr);
  * @param[in] key the key, NULL for a pair without a key
  * @param[in] value the value, NULL for a pair without a value
  * @return the new pair, released with key_value_pair_delete (); NULL if it could not be allocated
+ * @note For the internal methods of cerver.
  */
-CERVER_PUBLIC KeyValuePair *key_value_pair_create (
+CERVER_PRIVATE KeyValuePair *key_value_pair_create (
 	const char *key, const char *value
 );
 
@@ -66,8 +69,9 @@ CERVER_PUBLIC KeyValuePair *key_value_pair_create (
  * @param[in] pairs the list of KeyValuePair
  * @param[in] key the key
  * @return the value, that belongs to the pair; NULL for a NULL argument, a missing key or a pair without a value
+ * @note For the internal methods of cerver.
  */
-CERVER_PUBLIC const String *key_value_pairs_get_value (
+CERVER_PRIVATE const String *key_value_pairs_get_value (
 	const DoubleList *pairs, const char *key
 );
 
@@ -75,8 +79,9 @@ CERVER_PUBLIC const String *key_value_pairs_get_value (
  * @brief Prints each pair of a list to stdout; a missing key or value is printed as an empty string.
  *
  * @param[in] pairs the list of KeyValuePair, NULL prints nothing
+ * @note For the internal methods of cerver.
  */
-CERVER_PUBLIC void key_value_pairs_print (
+CERVER_PRIVATE void key_value_pairs_print (
 	const DoubleList *pairs
 );
 
@@ -88,8 +93,9 @@ CERVER_PUBLIC void key_value_pairs_print (
  * @param[in] first the first character of the query
  * @param[in] last the character after the last one of the query
  * @return the new list of KeyValuePair, released with dlist_delete (); NULL for a NULL argument
+ * @note For the internal methods of cerver.
  */
-CERVER_PUBLIC DoubleList *http_parse_query_into_pairs (
+CERVER_PRIVATE DoubleList *http_parse_query_into_pairs (
 	const char *first, const char *last
 );
 
@@ -99,8 +105,9 @@ CERVER_PUBLIC DoubleList *http_parse_query_into_pairs (
  * @param[in] pairs the list of KeyValuePair
  * @param[in] key the key
  * @return the value, that belongs to the pair; NULL if it is not found
+ * @note For the internal methods of cerver.
  */
-CERVER_PUBLIC const String *cerver_http_query_pairs_get_value (
+CERVER_PRIVATE const String *cerver_http_query_pairs_get_value (
 	const DoubleList *pairs, const char *key
 );
 
@@ -108,8 +115,9 @@ CERVER_PUBLIC const String *cerver_http_query_pairs_get_value (
  * @brief Prints the pairs of a query, like key_value_pairs_print ().
  *
  * @param[in] pairs the list of KeyValuePair
+ * @note For the internal methods of cerver.
  */
-CERVER_PUBLIC void cerver_http_query_pairs_print (
+CERVER_PRIVATE void cerver_http_query_pairs_print (
 	const DoubleList *pairs
 );
 

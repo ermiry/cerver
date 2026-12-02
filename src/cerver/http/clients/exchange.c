@@ -1020,6 +1020,63 @@ static void http_client_exchange_resolve (CerverHttpClientRequest *request) {
 
 }
 
+// the entry of the host and the port of a request in the cache of its loop, NULL without one
+static HttpClientDnsEntry *http_client_dns_find (HttpClientPool *pool, const CerverHttpClientRequest *request) {
+
+	HttpClientDnsEntry *found = NULL;
+
+	for (unsigned int idx = 0; !found && (idx < HTTP_CLIENT_DNS_CACHE_SIZE); idx++) {
+		HttpClientDnsEntry *entry = &pool->dns[idx];
+
+		if ((entry->port == request->port) && !strcmp (entry->host, request->host)) found = entry;
+	}
+
+	return found;
+
+}
+
+// a host whose addresses the loop found a while ago is not looked for again: no thread, no wait
+// returns true when the request took the addresses
+static bool http_client_dns_lookup (CerverHttpClientRequest *request) {
+
+	EventLoop *loop = request->source.loop;
+
+	HttpClientPool *pool = http_client_pool_of (request->client, loop);
+	const HttpClientDnsEntry *entry = pool ? http_client_dns_find (pool, request) : NULL;
+
+	const bool found = entry && entry->n_addresses && (loop->now < entry->expiry);
+	if (found) {
+		(void) memcpy (request->addresses, entry->addresses, sizeof (request->addresses));
+		request->n_addresses = entry->n_addresses;
+	}
+
+	return found;
+
+}
+
+// the addresses that a thread found are remembered by the loop: in the entry of the host, or in the next one
+static void http_client_dns_store (const CerverHttpClientRequest *request) {
+
+	EventLoop *loop = request->source.loop;
+
+	HttpClientPool *pool = http_client_pool_of (request->client, loop);
+	if (pool) {
+		HttpClientDnsEntry *entry = http_client_dns_find (pool, request);
+		if (!entry) {
+			entry = &pool->dns[pool->dns_next];
+			pool->dns_next = (pool->dns_next + 1) % HTTP_CLIENT_DNS_CACHE_SIZE;
+
+			(void) snprintf (entry->host, HTTP_CLIENT_HOST_SIZE, "%s", request->host);
+			entry->port = request->port;
+		}
+
+		(void) memcpy (entry->addresses, request->addresses, sizeof (entry->addresses));
+		entry->n_addresses = request->n_addresses;
+		entry->expiry = loop->now + HTTP_CLIENT_DNS_CACHE_TTL;
+	}
+
+}
+
 // the thread that looked for the address of a request gave it back; a request that ended while it was there
 // (its time ended, or its loop does) only waited to be left
 static void http_client_exchange_resolved (CerverHttpClientRequest *request) {
@@ -1029,6 +1086,8 @@ static void http_client_exchange_resolved (CerverHttpClientRequest *request) {
 	}
 
 	else if (request->n_addresses) {
+		http_client_dns_store (request);
+
 		http_client_exchange_open (request);
 	}
 
@@ -1042,7 +1101,7 @@ static void http_client_exchange_resolved (CerverHttpClientRequest *request) {
 
 static void http_client_exchange_connect (CerverHttpClientRequest *request) {
 
-	if (request->n_addresses) http_client_exchange_open (request);
+	if (request->n_addresses || http_client_dns_lookup (request)) http_client_exchange_open (request);
 	else http_client_exchange_resolve (request);
 
 }

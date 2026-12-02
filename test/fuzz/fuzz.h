@@ -212,6 +212,15 @@ static void fuzz_drain (const int fd) {
 
 }
 
+// what the responses of a piece wrote is read without waiting, so many pipelined requests never fill the socket
+// pair: the cerver would wait for each one to be sent, longer than the time of a unit
+static void fuzz_drain_available (const int fd) {
+
+	char response[FUZZ_RESPONSE_BUFFER_SIZE];
+	while (recv (fd, response, FUZZ_RESPONSE_BUFFER_SIZE, MSG_DONTWAIT) > 0);
+
+}
+
 static Connection *fuzz_connection_create (const int sock_fd) {
 
 	Connection *connection = connection_create_empty ();
@@ -262,6 +271,8 @@ static inline void fuzz_feed (
 	) {
 		const size_t left = request_len - start;
 		fuzz_feed_piece (http_receive, request + start, (left < step) ? left : step);
+
+		fuzz_drain_available (fds[FUZZ_CLIENT]);
 	}
 
 	if (connection->socket->sock_fd != -1) connection_end (connection);

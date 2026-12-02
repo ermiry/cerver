@@ -1158,13 +1158,13 @@ static void test_parser_strings (void) {
 	test_check_str_eq (cerver_http_parser_error_reason ((CerverHttpParserError) 1000), "No error", NULL);
 
 	#define XX(num, name, string, description)																\
-		test_check_str_eq (http_parser_lenient_string (HTTP_PARSER_LENIENT_##name), #string, NULL);			\
-		test_check_str_eq (http_parser_lenient_description (HTTP_PARSER_LENIENT_##name), #description, NULL);
+		test_check_str_eq (cerver_http_parser_lenient_string (HTTP_PARSER_LENIENT_##name), #string, NULL);			\
+		test_check_str_eq (cerver_http_parser_lenient_description (HTTP_PARSER_LENIENT_##name), #description, NULL);
 	HTTP_PARSER_LENIENT_MAP(XX)
 	#undef XX
 
-	test_check_str_eq (http_parser_lenient_string (HTTP_PARSER_LENIENT_NONE), "none", NULL);
-	test_check_str_eq (http_parser_lenient_description ((HttpParserLenient) 0x400), "none", NULL);
+	test_check_str_eq (cerver_http_parser_lenient_string (HTTP_PARSER_LENIENT_NONE), "none", NULL);
+	test_check_str_eq (cerver_http_parser_lenient_description ((HttpParserLenient) 0x400), "none", NULL);
 
 }
 

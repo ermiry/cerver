@@ -117,6 +117,27 @@
 	"\r\n"														\
 	HTTP_RESPONSE_SERVICE_UNAVAILABLE_BODY
 
+/**
+ * @brief The body of #HTTP_RESPONSE_GATEWAY_TIMEOUT.
+ *
+ * @since 3.0b-14
+ */
+#define HTTP_RESPONSE_GATEWAY_TIMEOUT_BODY		"{\"error\": \"Gateway timeout!\"}"
+
+/**
+ * @brief The complete response of a request whose deferred authentication was not given in its request timeout:
+ * a 504 that closes the connection.
+ *
+ * @since 3.0b-14
+ */
+#define HTTP_RESPONSE_GATEWAY_TIMEOUT							\
+	"HTTP/1.1 504 Gateway Timeout\r\n"							\
+	"Content-Type: application/json\r\n"						\
+	"Content-Length: 29\r\n"									\
+	HTTP_RESPONSE_CONNECTION_CLOSE_HEADER						\
+	"\r\n"														\
+	HTTP_RESPONSE_GATEWAY_TIMEOUT_BODY
+
 /** @} */
 
 #ifdef __cplusplus
@@ -209,24 +230,27 @@ CERVER_PRIVATE void http_response_reset (HttpResponse *response);
  * @brief Releases a response and all of its data: it is reset and kept to be reused.
  *
  * @param[in] res_ptr the response, it can be NULL
+ * @note For the internal methods of cerver.
  */
-CERVER_EXPORT void http_response_delete (void *res_ptr);
+CERVER_PRIVATE void http_response_delete (void *res_ptr);
 
 /**
  * @brief Takes a response from the pool of the responses, ready to be used.
  *
  * @return the response, given back with http_response_return (); NULL if the pool could not produce one, or
  * without the pool, which exists while an HTTP cerver is running (http_responses_init ())
+ * @note For the internal methods of cerver.
  */
-CERVER_EXPORT HttpResponse *http_response_get (void);
+CERVER_PRIVATE HttpResponse *http_response_get (void);
 
 /**
  * @brief Resets a response that was taken with http_response_get () and gives it back to the pool.
  *
  * @param[in] response the response, it can be NULL
  * @note Without the pool, or when the pool can not take it, the response is released.
+ * @note For the internal methods of cerver.
  */
-CERVER_EXPORT void http_response_return (HttpResponse *response);
+CERVER_PRIVATE void http_response_return (HttpResponse *response);
 
 /**
  * @brief Sets the status of a response.
@@ -235,8 +259,9 @@ CERVER_EXPORT void http_response_return (HttpResponse *response);
  *
  * @param[in,out] response the response
  * @param[in] status the status
+ * @note For the internal methods of cerver.
  */
-CERVER_EXPORT void http_response_set_status (
+CERVER_PRIVATE void http_response_set_status (
 	HttpResponse *response, const CerverHttpStatus status
 );
 
@@ -249,8 +274,9 @@ CERVER_EXPORT void http_response_set_status (
  * @param[in] header the status line and the headers, with the empty line; the response owns them and frees them
  * when it is deleted; NULL only releases the current header
  * @param[in] header_len the length of the header
+ * @note For the internal methods of cerver.
  */
-CERVER_EXPORT void http_response_set_header (
+CERVER_PRIVATE void http_response_set_header (
 	HttpResponse *response, const void *header, const size_t header_len
 );
 
@@ -262,8 +288,9 @@ CERVER_EXPORT void http_response_set_header (
  * @param[in] value the value, copied; it can not have a CR, a LF or a NUL
  * @retval 0 the header was set
  * @retval 1 a NULL argument or a value that is not valid
+ * @note For the internal methods of cerver.
  */
-CERVER_EXPORT u8 http_response_header_set (
+CERVER_PRIVATE u8 http_response_header_set (
 	HttpResponse *response, const CerverHttpHeader type, const char *value
 );
 
@@ -275,8 +302,9 @@ CERVER_EXPORT u8 http_response_header_set (
  * @param[in] value the value, copied; it can not have a CR, a LF or a NUL
  * @retval 0 the header was added
  * @retval 1 a NULL argument or a value that is not valid
+ * @note For the internal methods of cerver.
  */
-CERVER_EXPORT u8 http_response_header_add (
+CERVER_PRIVATE u8 http_response_header_add (
 	HttpResponse *response, const CerverHttpHeader type, const char *value
 );
 
@@ -286,8 +314,9 @@ CERVER_EXPORT u8 http_response_header_add (
  * @param[in,out] response the response
  * @param[in] type the header
  * @return the number of headers that were removed, 0 for a NULL response
+ * @note For the internal methods of cerver.
  */
-CERVER_EXPORT unsigned int http_response_header_remove (
+CERVER_PRIVATE unsigned int http_response_header_remove (
 	HttpResponse *response, const CerverHttpHeader type
 );
 
@@ -297,8 +326,9 @@ CERVER_EXPORT unsigned int http_response_header_remove (
  * @param[in] response the response
  * @param[in] type the header
  * @return the number of headers, 0 for a NULL response
+ * @note For the internal methods of cerver.
  */
-CERVER_EXPORT unsigned int http_response_header_count (
+CERVER_PRIVATE unsigned int http_response_header_count (
 	const HttpResponse *response, const CerverHttpHeader type
 );
 
@@ -310,8 +340,9 @@ CERVER_EXPORT unsigned int http_response_header_count (
  * @param[in] position the position, 0 is the first one that was added
  * @param[out] value_length the length of the value, 0 when it does not have it; it can be NULL
  * @return the value, that does not end with a terminator; NULL if the response does not have it
+ * @note For the internal methods of cerver.
  */
-CERVER_EXPORT const char *http_response_header_get (
+CERVER_PRIVATE const char *http_response_header_get (
 	const HttpResponse *response, const CerverHttpHeader type,
 	const unsigned int position, size_t *value_length
 );
@@ -324,8 +355,9 @@ CERVER_EXPORT const char *http_response_header_get (
  * @param[in] value the value
  * @retval 0 the header was set
  * @retval 1 a NULL argument, a name that is not a token or a value that is not valid
+ * @note For the internal methods of cerver.
  */
-CERVER_EXPORT u8 http_response_header_set_with_name (
+CERVER_PRIVATE u8 http_response_header_set_with_name (
 	HttpResponse *response, const char *name, const char *value
 );
 
@@ -337,8 +369,9 @@ CERVER_EXPORT u8 http_response_header_set_with_name (
  * @param[in] value the value
  * @retval 0 the header was added
  * @retval 1 a NULL argument, a name that is not a token or a value that is not valid
+ * @note For the internal methods of cerver.
  */
-CERVER_EXPORT u8 http_response_header_add_with_name (
+CERVER_PRIVATE u8 http_response_header_add_with_name (
 	HttpResponse *response, const char *name, const char *value
 );
 
@@ -348,8 +381,9 @@ CERVER_EXPORT u8 http_response_header_add_with_name (
  * @param[in,out] response the response
  * @param[in] name the name
  * @return the number of headers that were removed, 0 for a NULL argument
+ * @note For the internal methods of cerver.
  */
-CERVER_EXPORT unsigned int http_response_header_remove_with_name (
+CERVER_PRIVATE unsigned int http_response_header_remove_with_name (
 	HttpResponse *response, const char *name
 );
 
@@ -359,8 +393,9 @@ CERVER_EXPORT unsigned int http_response_header_remove_with_name (
  * @param[in] response the response
  * @param[in] name the name
  * @return the number of headers, 0 for a NULL argument
+ * @note For the internal methods of cerver.
  */
-CERVER_EXPORT unsigned int http_response_header_count_with_name (
+CERVER_PRIVATE unsigned int http_response_header_count_with_name (
 	const HttpResponse *response, const char *name
 );
 
@@ -372,8 +407,9 @@ CERVER_EXPORT unsigned int http_response_header_count_with_name (
  * @param[in] position the position, 0 is the first one that was added
  * @param[out] value_length the length of the value, 0 when it does not have it; it can be NULL
  * @return the value, that does not end with a terminator; NULL if the response does not have it
+ * @note For the internal methods of cerver.
  */
-CERVER_EXPORT const char *http_response_header_get_with_name (
+CERVER_PRIVATE const char *http_response_header_get_with_name (
 	const HttpResponse *response, const char *name,
 	const unsigned int position, size_t *value_length
 );
@@ -386,8 +422,9 @@ CERVER_EXPORT const char *http_response_header_get_with_name (
  * @param[in] actual_header the value
  * @retval 0 the header was set
  * @retval 1 a NULL argument or a value that is not valid
+ * @note For the internal methods of cerver.
  */
-CERVER_EXPORT u8 http_response_add_header (
+CERVER_PRIVATE u8 http_response_add_header (
 	HttpResponse *response,
 	const CerverHttpHeader type, const char *actual_header
 );
@@ -402,8 +439,9 @@ CERVER_EXPORT u8 http_response_add_header (
  * @retval 0 the header was set
  * @retval 1 a NULL argument, a value longer than #HTTP_RESPONSE_HEADER_FORMAT_SIZE - 1 (it is not added cut) or one
  * that is not valid
+ * @note For the internal methods of cerver.
  */
-CERVER_EXPORT u8 http_response_add_custom_header (
+CERVER_PRIVATE u8 http_response_add_custom_header (
 	HttpResponse *response,
 	const CerverHttpHeader type, const char *format, ...
 ) CERVER_PRINTF_FORMAT (3, 4);
@@ -415,8 +453,9 @@ CERVER_EXPORT u8 http_response_add_custom_header (
  * @param[in] type the content type
  * @retval 0 the header was set
  * @retval 1 a NULL response or the header was not set
+ * @note For the internal methods of cerver.
  */
-CERVER_EXPORT u8 http_response_add_content_type_header (
+CERVER_PRIVATE u8 http_response_add_content_type_header (
 	HttpResponse *response, const CerverHttpContentType type
 );
 
@@ -427,8 +466,9 @@ CERVER_EXPORT u8 http_response_add_content_type_header (
  * @param[in] length the length of the body
  * @retval 0 the header was set
  * @retval 1 a NULL response or the header was not set
+ * @note For the internal methods of cerver.
  */
-CERVER_EXPORT u8 http_response_add_content_length_header (
+CERVER_PRIVATE u8 http_response_add_content_length_header (
 	HttpResponse *response, const size_t length
 );
 
@@ -437,8 +477,9 @@ CERVER_EXPORT u8 http_response_add_content_length_header (
  *
  * @param[in,out] response the response
  * @param[in] json_len the length of the json body
+ * @note For the internal methods of cerver.
  */
-CERVER_EXPORT void http_response_add_json_headers (
+CERVER_PRIVATE void http_response_add_json_headers (
 	HttpResponse *response, const size_t json_len
 );
 
@@ -449,8 +490,9 @@ CERVER_EXPORT void http_response_add_json_headers (
  * @param[in] origin the origin
  * @retval 0 the header was set
  * @retval 1 a NULL argument or the header was not set
+ * @note For the internal methods of cerver.
  */
-CERVER_EXPORT u8 http_response_add_cors_header (
+CERVER_PRIVATE u8 http_response_add_cors_header (
 	HttpResponse *response, const char *origin
 );
 
@@ -461,8 +503,9 @@ CERVER_EXPORT u8 http_response_add_cors_header (
  * @param[in] origin the origin
  * @retval 0 the header was set
  * @retval 1 a NULL argument or the header was not set
+ * @note For the internal methods of cerver.
  */
-CERVER_EXPORT u8 http_response_add_cors_header_from_origin (
+CERVER_PRIVATE u8 http_response_add_cors_header_from_origin (
 	HttpResponse *response, const HttpOrigin *origin
 );
 
@@ -474,9 +517,10 @@ CERVER_EXPORT u8 http_response_add_cors_header_from_origin (
  * @param[in] domain the domain, compared exactly with each origin of the whitelist
  * @retval 0 the header was set
  * @retval 1 a NULL argument, a domain that is not in the whitelist, or the header was not set
+ * @note For the internal methods of cerver.
  * @since 3.0b-12 it takes the cerver, the whitelist was the one of the first HTTP cerver of the process
  */
-CERVER_EXPORT u8 http_response_add_whitelist_cors_header (
+CERVER_PRIVATE u8 http_response_add_whitelist_cors_header (
 	const struct _HttpCerver *http_cerver,
 	HttpResponse *response, const char *domain
 );
@@ -489,24 +533,28 @@ CERVER_EXPORT u8 http_response_add_whitelist_cors_header (
  * @param[in] origin the origin
  * @retval 0 the header was set
  * @retval 1 a NULL argument, an origin that is not in the whitelist, or the header was not set
+ * @note For the internal methods of cerver.
  * @since 3.0b-12 it takes the cerver
  */
-CERVER_EXPORT u8 http_response_add_whitelist_cors_header_from_origin (
+CERVER_PRIVATE u8 http_response_add_whitelist_cors_header_from_origin (
 	const struct _HttpCerver *http_cerver,
 	HttpResponse *response, const HttpOrigin *origin
 );
 
 /**
- * @brief Sets the Access-Control-Allow-Origin header of a response when the Origin of the request is in the
- * origins whitelist.
+ * @brief Sets the Access-Control-Allow-Origin header of a response when the Origin of the request is one of the
+ * origins of its endpoint or of its groups (cerver_http_group_add_origin ()), or else of the origins whitelist of
+ * its cerver.
  *
  * @param[in] http_receive the receive of the request
  * @param[in,out] response the response
  * @retval 0 the header was set
- * @retval 1 a NULL receive or request, a request without an Origin, an origin that is not in the whitelist, or the
+ * @retval 1 a NULL receive or request, a request without an Origin, an origin that is not accepted, or the
  * header was not set
+ * @note For the internal methods of cerver.
+ * @since 3.0b-14 the origins of the endpoint replace the whitelist of the cerver
  */
-CERVER_EXPORT u8 http_response_add_whitelist_cors_header_from_request (
+CERVER_PRIVATE u8 http_response_add_whitelist_cors_header_from_request (
 	const struct _HttpReceive *http_receive,
 	HttpResponse *response
 );
@@ -518,8 +566,9 @@ CERVER_EXPORT u8 http_response_add_whitelist_cors_header_from_request (
  * @param[in,out] response the response
  * @retval 0 the header was set
  * @retval 1 a NULL response or the header was not set
+ * @note For the internal methods of cerver.
  */
-CERVER_EXPORT u8 http_response_add_cors_allow_credentials_header (
+CERVER_PRIVATE u8 http_response_add_cors_allow_credentials_header (
 	HttpResponse *response
 );
 
@@ -531,8 +580,9 @@ CERVER_EXPORT u8 http_response_add_cors_allow_credentials_header (
  * @param[in] methods the list of methods, like "GET, HEAD, OPTIONS"
  * @retval 0 the header was set
  * @retval 1 a NULL argument or the header was not set
+ * @note For the internal methods of cerver.
  */
-CERVER_EXPORT u8 http_response_add_cors_allow_methods_header (
+CERVER_PRIVATE u8 http_response_add_cors_allow_methods_header (
 	HttpResponse *response, const char *methods
 );
 
@@ -543,8 +593,9 @@ CERVER_EXPORT u8 http_response_add_cors_allow_methods_header (
  * @param[in] bytes_range the range
  * @retval 0 the header was set
  * @retval 1 a NULL argument or the header was not set
+ * @note For the internal methods of cerver.
  */
-CERVER_PUBLIC u8 http_response_add_content_range_header (
+CERVER_PRIVATE u8 http_response_add_content_range_header (
 	HttpResponse *response, const CerverHttpBytesRange *bytes_range
 );
 
@@ -555,8 +606,9 @@ CERVER_PUBLIC u8 http_response_add_content_range_header (
  * @param[in,out] response the response
  * @param[in] content_type the content type of the video
  * @param[in] bytes_range the range, it must not be NULL
+ * @note For the internal methods of cerver.
  */
-CERVER_PUBLIC void http_response_add_video_headers (
+CERVER_PRIVATE void http_response_add_video_headers (
 	HttpResponse *response,
 	const CerverHttpContentType content_type, const CerverHttpBytesRange *bytes_range
 );
@@ -570,8 +622,9 @@ CERVER_PUBLIC void http_response_add_video_headers (
  * @param[in] data the body, allocated with malloc (); the response owns it and frees it when it is deleted; NULL
  * leaves the response without a body
  * @param[in] data_len the length of the body
+ * @note For the internal methods of cerver.
  */
-CERVER_EXPORT void http_response_set_data (
+CERVER_PRIVATE void http_response_set_data (
 	HttpResponse *response, const void *data, const size_t data_len
 );
 
@@ -584,8 +637,9 @@ CERVER_EXPORT void http_response_set_data (
  * @param[in] data_size the length of the body
  * @retval 0 the reference was set
  * @retval 1 a NULL argument
+ * @note For the internal methods of cerver.
  */
-CERVER_EXPORT u8 http_response_set_data_ref (
+CERVER_PRIVATE u8 http_response_set_data_ref (
 	HttpResponse *response, const void *data, const size_t data_size
 );
 
@@ -596,8 +650,9 @@ CERVER_EXPORT u8 http_response_set_data_ref (
  * @param[in] data the body, copied, so the original can be released; NULL for a response without a body
  * @param[in] data_len the length of the body
  * @return the new response, released with http_response_delete (); NULL if it could not be allocated
+ * @note For the internal methods of cerver.
  */
-CERVER_EXPORT HttpResponse *http_response_create (
+CERVER_PRIVATE HttpResponse *http_response_create (
 	const CerverHttpStatus status, const void *data, size_t data_len
 );
 
@@ -606,8 +661,9 @@ CERVER_EXPORT HttpResponse *http_response_create (
  * default headers of the HTTP cerver that the response does not have.
  *
  * @param[in,out] response the response, it must not be NULL
+ * @note For the internal methods of cerver.
  */
-CERVER_PUBLIC void http_response_compile_header (
+CERVER_PRIVATE void http_response_compile_header (
 	HttpResponse *response
 );
 
@@ -618,8 +674,9 @@ CERVER_PUBLIC void http_response_compile_header (
  * @param[in,out] response the response
  * @retval 0 the response was compiled
  * @retval 1 a NULL response or the buffer could not be allocated
+ * @note For the internal methods of cerver.
  */
-CERVER_EXPORT u8 http_response_compile (
+CERVER_PRIVATE u8 http_response_compile (
 	HttpResponse *response
 );
 
@@ -627,8 +684,9 @@ CERVER_EXPORT u8 http_response_compile (
  * @brief Prints the compiled response, if it was compiled.
  *
  * @param[in] response the response
+ * @note For the internal methods of cerver.
  */
-CERVER_PUBLIC void http_response_print (
+CERVER_PRIVATE void http_response_print (
 	const HttpResponse *response
 );
 
@@ -706,8 +764,9 @@ CERVER_PRIVATE u8 http_response_send_pieces (
  * @param[in] http_receive the receive of the request
  * @retval 0 the response was sent
  * @retval 1 a NULL argument, a receive without a connection, or it was not sent
+ * @note For the internal methods of cerver.
  */
-CERVER_EXPORT u8 http_response_send (
+CERVER_PRIVATE u8 http_response_send (
 	HttpResponse *response,
 	const struct _HttpReceive *http_receive
 );
@@ -721,8 +780,9 @@ CERVER_EXPORT u8 http_response_send (
  * @retval 0 the response was sent
  * @retval 1 a NULL argument, a receive without a connection, a response without a header or without a body, or it
  * was not sent
+ * @note For the internal methods of cerver.
  */
-CERVER_EXPORT u8 http_response_send_split (
+CERVER_PRIVATE u8 http_response_send_split (
 	HttpResponse *response,
 	const struct _HttpReceive *http_receive
 );
@@ -736,8 +796,9 @@ CERVER_EXPORT u8 http_response_send_split (
  * @param[in] http_receive the receive of the request
  * @retval 0 the response was sent
  * @retval 1 it could not be created, compiled or sent
+ * @note For the internal methods of cerver.
  */
-CERVER_EXPORT u8 http_response_create_and_send (
+CERVER_PRIVATE u8 http_response_create_and_send (
 	const CerverHttpStatus status, const void *data, size_t data_len,
 	const struct _HttpReceive *http_receive
 );
@@ -772,8 +833,9 @@ CERVER_PRIVATE u8 http_response_send_file_internal (
  * @param[in] filename the path of the file
  * @retval 0 the file was sent
  * @retval 1 the file was not found or it was not sent
+ * @note For the internal methods of cerver.
  */
-CERVER_EXPORT u8 http_response_send_file (
+CERVER_PRIVATE u8 http_response_send_file (
 	const struct _HttpReceive *http_receive,
 	const CerverHttpStatus status,
 	const char *filename
@@ -788,8 +850,9 @@ CERVER_EXPORT u8 http_response_send_file (
  * @param[in] ... the arguments of the format
  * @retval 0 the file was sent
  * @retval 1 the file was not found or it was not sent
+ * @note For the internal methods of cerver.
  */
-CERVER_EXPORT u8 http_response_send_file_generate (
+CERVER_PRIVATE u8 http_response_send_file_generate (
 	const struct _HttpReceive *http_receive,
 	const CerverHttpStatus status,
 	const char *format, ...
@@ -813,8 +876,9 @@ CERVER_EXPORT u8 http_response_send_file_generate (
  * @param[in] text_len the length of the text
  * @retval 0 the response was sent
  * @retval 1 a NULL argument, a receive without a connection, or it was not sent
+ * @note For the internal methods of cerver.
  */
-CERVER_EXPORT u8 http_response_render_text (
+CERVER_PRIVATE u8 http_response_render_text (
 	const struct _HttpReceive *http_receive,
 	const CerverHttpStatus status,
 	const char *text, const size_t text_len
@@ -829,8 +893,9 @@ CERVER_EXPORT u8 http_response_render_text (
  * @param[in] json_len the length of the json
  * @retval 0 the response was sent
  * @retval 1 a NULL argument, a receive without a connection, or it was not sent
+ * @note For the internal methods of cerver.
  */
-CERVER_EXPORT u8 http_response_render_json (
+CERVER_PRIVATE u8 http_response_render_json (
 	const struct _HttpReceive *http_receive,
 	const CerverHttpStatus status,
 	const char *json, const size_t json_len
@@ -859,9 +924,10 @@ CERVER_EXPORT u8 http_response_render_json (
  * @param[in] filename the path of the video
  * @retval 0 the response was sent
  * @retval 1 the video was not found, it could not be opened, or the response could not be created or sent
+ * @note For the internal methods of cerver.
  * @since 2.0b-75 (the 200 and the 416)
  */
-CERVER_EXPORT u8 http_response_handle_video (
+CERVER_PRIVATE u8 http_response_handle_video (
 	const struct _HttpReceive *http_receive,
 	const char *filename
 );
@@ -874,8 +940,9 @@ CERVER_EXPORT u8 http_response_handle_video (
  * @param[in] ... the arguments of the format
  * @retval 0 the piece was sent
  * @retval 1 the video was not found, it could not be opened or the piece was not sent
+ * @note For the internal methods of cerver.
  */
-CERVER_EXPORT u8 http_response_handle_video_generate (
+CERVER_PRIVATE u8 http_response_handle_video_generate (
 	const struct _HttpReceive *http_receive,
 	const char *format, ...
 ) CERVER_PRINTF_FORMAT (2, 3);
@@ -899,8 +966,9 @@ CERVER_EXPORT u8 http_response_handle_video_generate (
  * @param[in] json the json, that must live until the response is sent
  * @param[in] json_len the length of the json
  * @return the new response, NULL for a NULL json or if it could not be allocated
+ * @note For the internal methods of cerver.
  */
-CERVER_EXPORT HttpResponse *http_response_create_json (
+CERVER_PRIVATE HttpResponse *http_response_create_json (
 	const CerverHttpStatus status, const char *json, const size_t json_len
 );
 
@@ -911,8 +979,9 @@ CERVER_EXPORT HttpResponse *http_response_create_json (
  * @param[in] key the key
  * @param[in] value the value, a string
  * @return the new response, NULL for a NULL argument or if the json could not be created
+ * @note For the internal methods of cerver.
  */
-CERVER_EXPORT HttpResponse *http_response_create_json_key_value (
+CERVER_PRIVATE HttpResponse *http_response_create_json_key_value (
 	const CerverHttpStatus status, const char *key, const char *value
 );
 
@@ -923,8 +992,9 @@ CERVER_EXPORT HttpResponse *http_response_create_json_key_value (
  * @param[in] key the key
  * @param[in] value the value
  * @return the new response, NULL for a NULL key or if the json could not be created
+ * @note For the internal methods of cerver.
  */
-CERVER_EXPORT HttpResponse *http_response_json_int_value (
+CERVER_PRIVATE HttpResponse *http_response_json_int_value (
 	const CerverHttpStatus status, const char *key, const int value
 );
 
@@ -937,8 +1007,9 @@ CERVER_EXPORT HttpResponse *http_response_json_int_value (
  * @param[in] value the value
  * @retval 0 the response was sent
  * @retval 1 it could not be created or sent
+ * @note For the internal methods of cerver.
  */
-CERVER_EXPORT u8 http_response_json_int_value_send (
+CERVER_PRIVATE u8 http_response_json_int_value_send (
 	const struct _HttpReceive *http_receive,
 	const CerverHttpStatus status, const char *key, const int value
 );
@@ -950,8 +1021,9 @@ CERVER_EXPORT u8 http_response_json_int_value_send (
  * @param[in] key the key
  * @param[in] value the value
  * @return the new response, NULL for a NULL key or if the json could not be created
+ * @note For the internal methods of cerver.
  */
-CERVER_EXPORT HttpResponse *http_response_json_large_int_value (
+CERVER_PRIVATE HttpResponse *http_response_json_large_int_value (
 	const CerverHttpStatus status, const char *key, const long value
 );
 
@@ -964,8 +1036,9 @@ CERVER_EXPORT HttpResponse *http_response_json_large_int_value (
  * @param[in] value the value
  * @retval 0 the response was sent
  * @retval 1 it could not be created or sent
+ * @note For the internal methods of cerver.
  */
-CERVER_EXPORT u8 http_response_json_large_int_value_send (
+CERVER_PRIVATE u8 http_response_json_large_int_value_send (
 	const struct _HttpReceive *http_receive,
 	const CerverHttpStatus status, const char *key, const long value
 );
@@ -977,8 +1050,9 @@ CERVER_EXPORT u8 http_response_json_large_int_value_send (
  * @param[in] key the key
  * @param[in] value the value, written without the locale
  * @return the new response, NULL for a NULL key, a NaN or if the json could not be created
+ * @note For the internal methods of cerver.
  */
-CERVER_EXPORT HttpResponse *http_response_json_real_value (
+CERVER_PRIVATE HttpResponse *http_response_json_real_value (
 	const CerverHttpStatus status, const char *key, const double value
 );
 
@@ -991,8 +1065,9 @@ CERVER_EXPORT HttpResponse *http_response_json_real_value (
  * @param[in] value the value
  * @retval 0 the response was sent
  * @retval 1 it could not be created or sent
+ * @note For the internal methods of cerver.
  */
-CERVER_EXPORT u8 http_response_json_real_value_send (
+CERVER_PRIVATE u8 http_response_json_real_value_send (
 	const struct _HttpReceive *http_receive,
 	const CerverHttpStatus status, const char *key, const double value
 );
@@ -1004,8 +1079,9 @@ CERVER_EXPORT u8 http_response_json_real_value_send (
  * @param[in] key the key
  * @param[in] value the value
  * @return the new response, NULL for a NULL key or if the json could not be created
+ * @note For the internal methods of cerver.
  */
-CERVER_EXPORT HttpResponse *http_response_json_bool_value (
+CERVER_PRIVATE HttpResponse *http_response_json_bool_value (
 	const CerverHttpStatus status, const char *key, const bool value
 );
 
@@ -1018,8 +1094,9 @@ CERVER_EXPORT HttpResponse *http_response_json_bool_value (
  * @param[in] value the value
  * @retval 0 the response was sent
  * @retval 1 it could not be created or sent
+ * @note For the internal methods of cerver.
  */
-CERVER_EXPORT u8 http_response_json_bool_value_send (
+CERVER_PRIVATE u8 http_response_json_bool_value_send (
 	const struct _HttpReceive *http_receive,
 	const CerverHttpStatus status, const char *key, const bool value
 );
@@ -1030,8 +1107,9 @@ CERVER_EXPORT u8 http_response_json_bool_value_send (
  * @param[in] status the status
  * @param[in] msg the message
  * @return the new response, NULL for a NULL message or if the json could not be created
+ * @note For the internal methods of cerver.
  */
-CERVER_EXPORT HttpResponse *http_response_json_msg (
+CERVER_PRIVATE HttpResponse *http_response_json_msg (
 	const CerverHttpStatus status, const char *msg
 );
 
@@ -1043,8 +1121,9 @@ CERVER_EXPORT HttpResponse *http_response_json_msg (
  * @param[in] msg the message
  * @retval 0 the response was sent
  * @retval 1 it could not be created or sent
+ * @note For the internal methods of cerver.
  */
-CERVER_EXPORT u8 http_response_json_msg_send (
+CERVER_PRIVATE u8 http_response_json_msg_send (
 	const struct _HttpReceive *http_receive,
 	const CerverHttpStatus status, const char *msg
 );
@@ -1055,8 +1134,9 @@ CERVER_EXPORT u8 http_response_json_msg_send (
  * @param[in] status the status
  * @param[in] error_msg the message of the error
  * @return the new response, NULL for a NULL message or if the json could not be created
+ * @note For the internal methods of cerver.
  */
-CERVER_EXPORT HttpResponse *http_response_json_error (
+CERVER_PRIVATE HttpResponse *http_response_json_error (
 	const CerverHttpStatus status, const char *error_msg
 );
 
@@ -1068,8 +1148,9 @@ CERVER_EXPORT HttpResponse *http_response_json_error (
  * @param[in] error_msg the message of the error
  * @retval 0 the response was sent
  * @retval 1 it could not be created or sent
+ * @note For the internal methods of cerver.
  */
-CERVER_EXPORT u8 http_response_json_error_send (
+CERVER_PRIVATE u8 http_response_json_error_send (
 	const struct _HttpReceive *http_receive,
 	const CerverHttpStatus status, const char *error_msg
 );
@@ -1082,8 +1163,9 @@ CERVER_EXPORT u8 http_response_json_error_send (
  * @param[in] key the key
  * @param[in] value the value
  * @return the new response, NULL for a NULL argument or if the json could not be created
+ * @note For the internal methods of cerver.
  */
-CERVER_EXPORT HttpResponse *http_response_json_key_value (
+CERVER_PRIVATE HttpResponse *http_response_json_key_value (
 	const CerverHttpStatus status, const char *key, const char *value
 );
 
@@ -1096,8 +1178,9 @@ CERVER_EXPORT HttpResponse *http_response_json_key_value (
  * @param[in] value the value
  * @retval 0 the response was sent
  * @retval 1 it could not be created or sent
+ * @note For the internal methods of cerver.
  */
-CERVER_EXPORT u8 http_response_json_key_value_send (
+CERVER_PRIVATE u8 http_response_json_key_value_send (
 	const struct _HttpReceive *http_receive,
 	const CerverHttpStatus status, const char *key, const char *value
 );
@@ -1108,8 +1191,9 @@ CERVER_EXPORT u8 http_response_json_key_value_send (
  * @param[in] status the status
  * @param[in] json the json, a string that is copied
  * @return the new response, NULL for a NULL json or if it could not be allocated
+ * @note For the internal methods of cerver.
  */
-CERVER_EXPORT HttpResponse *http_response_json_custom (
+CERVER_PRIVATE HttpResponse *http_response_json_custom (
 	const CerverHttpStatus status, const char *json
 );
 
@@ -1121,8 +1205,9 @@ CERVER_EXPORT HttpResponse *http_response_json_custom (
  * @param[in] json the json, a string that is copied
  * @retval 0 the response was sent
  * @retval 1 a NULL argument, or it could not be created or sent
+ * @note For the internal methods of cerver.
  */
-CERVER_EXPORT u8 http_response_json_custom_send (
+CERVER_PRIVATE u8 http_response_json_custom_send (
 	const struct _HttpReceive *http_receive,
 	const CerverHttpStatus status, const char *json
 );
@@ -1134,8 +1219,9 @@ CERVER_EXPORT u8 http_response_json_custom_send (
  * @param[in] json the json, that must live until the response is sent
  * @param[in] json_len the length of the json
  * @return the new response, NULL for a NULL json or if it could not be allocated
+ * @note For the internal methods of cerver.
  */
-CERVER_EXPORT HttpResponse *http_response_json_custom_reference (
+CERVER_PRIVATE HttpResponse *http_response_json_custom_reference (
 	const CerverHttpStatus status,
 	const char *json, const size_t json_len
 );
@@ -1149,8 +1235,9 @@ CERVER_EXPORT HttpResponse *http_response_json_custom_reference (
  * @param[in] json_len the length of the json
  * @retval 0 the response was sent
  * @retval 1 a NULL argument, or it could not be created or sent
+ * @note For the internal methods of cerver.
  */
-CERVER_EXPORT u8 http_response_json_custom_reference_send (
+CERVER_PRIVATE u8 http_response_json_custom_reference_send (
 	const struct _HttpReceive *http_receive,
 	const CerverHttpStatus status,
 	const char *json, const size_t json_len
@@ -1167,17 +1254,17 @@ CERVER_EXPORT u8 http_response_json_custom_reference_send (
  */
 
 /** @brief The common 200 response, `{"oki": "doki"}`. */
-CERVER_PUBLIC struct _HttpResponse *oki_doki;
+CERVER_PRIVATE struct _HttpResponse *oki_doki;
 /** @brief The common 400 response, `{"error": "Bad request!"}`. */
-CERVER_PUBLIC struct _HttpResponse *bad_request_error;
+CERVER_PRIVATE struct _HttpResponse *bad_request_error;
 /** @brief The common 400 response of a bad user, `{"error": "Bad user!"}`. */
-CERVER_PUBLIC struct _HttpResponse *bad_user_error;
+CERVER_PRIVATE struct _HttpResponse *bad_user_error;
 /** @brief The common 401 response, `{"error": "Failed to authenticate!"}`. */
-CERVER_PUBLIC struct _HttpResponse *bad_auth_error;
+CERVER_PRIVATE struct _HttpResponse *bad_auth_error;
 /** @brief The common 404 response, `{"error": "Not found!"}`. */
-CERVER_PUBLIC struct _HttpResponse *not_found_error;
+CERVER_PRIVATE struct _HttpResponse *not_found_error;
 /** @brief The common 500 response, `{"error": "Internal error!"}`. */
-CERVER_PUBLIC struct _HttpResponse *server_error;
+CERVER_PRIVATE struct _HttpResponse *server_error;
 
 /** @} */
 
@@ -1218,6 +1305,20 @@ CERVER_PRIVATE void http_responses_end (void);
  * @note For the internal methods of cerver.
  */
 CERVER_PRIVATE u8 http_response_send_service_unavailable (
+	const int sock_fd
+);
+
+/**
+ * @brief Sends #HTTP_RESPONSE_GATEWAY_TIMEOUT without blocking to the client of a request whose deferred
+ * authentication was not given in time; the socket is not closed.
+ *
+ * @param[in] sock_fd the socket of the connection
+ * @retval 0 the whole response was sent
+ * @retval 1 a negative socket, or it was not sent completely
+ * @note For the internal methods of cerver.
+ * @since 3.0b-14
+ */
+CERVER_HIDDEN u8 http_response_send_gateway_timeout (
 	const int sock_fd
 );
 

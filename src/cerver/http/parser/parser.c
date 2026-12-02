@@ -27,7 +27,7 @@ static const char *http_parser_error_reasons[] = {
 
 static const char *http_parser_lenient_none = { "none" };
 
-const char *http_parser_lenient_string (const HttpParserLenient lenient) {
+const char *cerver_http_parser_lenient_string (const HttpParserLenient lenient) {
 
 	switch (lenient) {
 		#define XX(num, name, string, description) case HTTP_PARSER_LENIENT_##name: return #string;
@@ -41,7 +41,7 @@ const char *http_parser_lenient_string (const HttpParserLenient lenient) {
 
 }
 
-const char *http_parser_lenient_description (const HttpParserLenient lenient) {
+const char *cerver_http_parser_lenient_description (const HttpParserLenient lenient) {
 
 	switch (lenient) {
 		#define XX(num, name, string, description) case HTTP_PARSER_LENIENT_##name: return #description;

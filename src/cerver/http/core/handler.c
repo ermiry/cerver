@@ -220,6 +220,7 @@ static void http_receive_request_init (HttpReceive *http_receive) {
 
 	http_receive->upload_sequence = 0;
 	http_receive->upload_directory_created = false;
+	http_receive->upload_directory_pending = false;
 
 	http_receive->body_size = 0;
 	http_receive->n_parts = 0;
@@ -537,10 +538,13 @@ static void http_receive_uploads_directory_remove (const HttpReceive *http_recei
 	const HttpRequest *request = http_receive->request;
 
 	if (http_receive->upload_directory_created && http_cerver && request && (request->dirname_len > 0)) {
+		size_t uploads_path_len = 0;
+		const char *uploads_path = http_receive_uploads_path (http_receive, &uploads_path_len);
+
 		char dirname[HTTP_MULTI_PART_DIRNAME_SIZE] = { 0 };
 		const int written = snprintf (
 			dirname, HTTP_MULTI_PART_DIRNAME_SIZE,
-			"%s/%s", http_cerver->uploads_path, request->dirname
+			"%s/%s", uploads_path, request->dirname
 		);
 
 		if ((written > 0) && (written < HTTP_MULTI_PART_DIRNAME_SIZE)) (void) rmdir (dirname);
@@ -655,7 +659,7 @@ const CerverReceive *http_receive_get_cerver_receive (
 // the socket of a NULL receive
 static const int http_receive_no_sock_fd = -1;
 
-const int http_receive_get_sock_fd (
+int http_receive_get_sock_fd (
 	const HttpReceive *http_receive
 ) {
 
@@ -1149,15 +1153,15 @@ static bool http_receive_handle_select_auth_bearer (
 
 	bool authenticated = false;
 
-	// the header must be "Bearer <token>"
-	// and a token can only be validated with the cerver's public key
+	// the header must be "Bearer <token>", verified with the key of the endpoint, of one of its groups or with
+	// the public key of the cerver
 	const String *authorization = request->headers[HTTP_HEADER_AUTHORIZATION];
 	const char *token = authorization ?
 		cerver_http_auth_bearer_token (authorization->str, authorization->len) : NULL;
 
 	// the claims are read in the arena of the request
-	const CerverJsonValue *claims = token ? cerver_http_auth_jwt_verify (
-		http_cerver, http_request_get_arena (request),
+	const CerverJsonValue *claims = token ? cerver_http_auth_jwt_verify_route (
+		http_cerver, &found->jwt, http_request_get_arena (request),
 		token, authorization->len - HTTP_JWT_BEARER_PREFIX_LENGTH
 	) : NULL;
 
@@ -1466,11 +1470,15 @@ static bool http_receive_uploads_directory_path (
 
 	bool has_directory = false;
 
-	HttpCerver *http_cerver = http_receive->http_cerver;
 	HttpRequest *request = http_receive->request;
 
-	if (http_cerver->uploads_dirname_generator && (http_cerver->uploads_path_len > 0)) {
-		http_cerver->uploads_dirname_generator (http_receive);
+	size_t uploads_path_len = 0;
+	const char *uploads_path = http_receive_uploads_path (http_receive, &uploads_path_len);
+
+	const CerverHttpHandler dirname_generator = http_receive_uploads_dirname_generator (http_receive);
+
+	if (dirname_generator && (uploads_path_len > 0)) {
+		dirname_generator (http_receive);
 
 		// a name that did not fit is not used
 		if (request->dirname_len >= REQUEST_DIRNAME_SIZE) {
@@ -1481,7 +1489,7 @@ static bool http_receive_uploads_directory_path (
 		if (request->dirname_len > 0) {
 			const int written = snprintf (
 				dirname, HTTP_MULTI_PART_DIRNAME_SIZE,
-				"%s/%s", http_cerver->uploads_path, request->dirname
+				"%s/%s", uploads_path, request->dirname
 			);
 
 			has_directory = (written > 0) && (written < HTTP_MULTI_PART_DIRNAME_SIZE);
@@ -1556,7 +1564,27 @@ int http_receive_init_mpart_parser (
 
 	int retval = (http_receive->mpart_parser && http_receive->request->multi_parts) ? 0 : 1;
 
-	if (!retval) {
+	// the thread of a pool that parses the body of the request of an event loop creates its directory
+	if (!retval && http_receive->body_off_loop) {
+		http_receive->upload_directory_pending = true;
+	}
+
+	else if (!retval && http_receive_uploads_directory_path (http_receive, dirname)) {
+		retval = http_receive_uploads_directory_create (http_receive, dirname);
+	}
+
+	return retval;
+
+}
+
+int http_receive_uploads_directory_prepare (HttpReceive *http_receive) {
+
+	int retval = 0;
+
+	if (http_receive->upload_directory_pending) {
+		http_receive->upload_directory_pending = false;
+
+		char dirname[HTTP_MULTI_PART_DIRNAME_SIZE] = { 0 };
 		if (http_receive_uploads_directory_path (http_receive, dirname)) {
 			retval = http_receive_uploads_directory_create (http_receive, dirname);
 		}
@@ -1746,9 +1774,13 @@ static int http_receive_headers_select (HttpReceive *http_receive, const CerverH
 
 	const HttpEndpoint *endpoint = http_receive->endpoint;
 
-	// an endpoint can have its own body limit
+	// an endpoint can have its own body limit, and its own request and send timeouts
 	http_receive->max_body_size = (endpoint && endpoint->resolved.max_body_size) ?
 		endpoint->resolved.max_body_size : http_cerver->max_body_size;
+
+	if (endpoint && http_receive->connection) {
+		http_connection_endpoint_timeouts (http_receive->connection, endpoint);
+	}
 
 	if (http_receive_body_too_large (http_receive, parser)) {
 		return http_receive_reject (

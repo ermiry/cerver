@@ -24,6 +24,8 @@
 #include "cerver/http/websockets/deflate.h"
 #include "cerver/http/websockets/settings.h"
 
+#include "cerver/jwt/jwt.h"
+
 /**
  * @defgroup http_routes Routes
  * @ingroup http
@@ -387,6 +389,168 @@ CERVER_EXPORT u8 cerver_http_endpoint_set_compression_level (
  */
 CERVER_EXPORT void cerver_http_endpoint_set_pool (
 	CerverHttpEndpoint *endpoint, const char *name
+);
+
+/**
+ * @brief Sets the request timeout of the requests of an endpoint: the milliseconds to receive a complete request
+ * (its headers and its body), and the most that a deferred response waits; a slower one is answered with 408.
+ *
+ * It applies once the request was matched with the endpoint, counted from the start of the request: until then
+ * its headers have the request timeout of the cerver.
+ *
+ * @param[in,out] endpoint the endpoint
+ * @param[in] request_timeout the milliseconds, 0 uses the one of the cerver
+ * (cerver_http_set_request_timeout_milliseconds ())
+ * @since 3.0b-14
+ */
+CERVER_EXPORT void cerver_http_endpoint_set_request_timeout_milliseconds (
+	CerverHttpEndpoint *endpoint, const unsigned int request_timeout
+);
+
+/**
+ * @brief Sets the send timeout of the responses of an endpoint: the most milliseconds that all the sends of a
+ * response take together, like cerver_http_set_send_timeout_milliseconds ().
+ *
+ * @param[in,out] endpoint the endpoint
+ * @param[in] send_timeout the milliseconds, 0 uses the one of the cerver (cerver_http_set_send_timeout_milliseconds ())
+ * @since 3.0b-14
+ */
+CERVER_EXPORT void cerver_http_endpoint_set_send_timeout_milliseconds (
+	CerverHttpEndpoint *endpoint, const unsigned int send_timeout
+);
+
+/**
+ * @brief Adds an origin that an endpoint accepts: the first one replaces the whitelist of the cerver
+ * (cerver_http_add_origin_to_whitelist ()) for its CORS and for the Origin check of a WebSocket endpoint.
+ *
+ * @param[in,out] endpoint the endpoint
+ * @param[in] origin the origin, like "https://cerver.ermiry.com", copied; a longer one than
+ * #HTTP_ORIGIN_VALUE_SIZE - 1 bytes is truncated
+ * @retval 0 the origin was added
+ * @retval 1 a NULL argument, the endpoint already has #HTTP_ORIGINS_SIZE origins or no memory
+ * @since 3.0b-14
+ */
+CERVER_EXPORT u8 cerver_http_endpoint_add_origin (
+	CerverHttpEndpoint *endpoint, const char *origin
+);
+
+/**
+ * @brief Sets the key that verifies the JWT of the bearer authentication of an endpoint, instead of the public key
+ * of the cerver (cerver_http_auth_set_jwt_pub_key_filename ()).
+ *
+ * @param[in,out] endpoint the endpoint
+ * @param[in] key the key, created with cerver_jwt_key_create_pem (), cerver_jwt_key_create_jwk () or
+ * cerver_jwt_key_create_secret () (jwt/key.h); the endpoint owns it from now on, also when the endpoint is NULL
+ * (the key is released)
+ * @note A token signed with another algorithm than the one of the key is rejected.
+ * @since 3.0b-14
+ */
+CERVER_EXPORT void cerver_http_endpoint_set_jwt_key (
+	CerverHttpEndpoint *endpoint, CerverJwtKey *key
+);
+
+/**
+ * @brief Sets the max size of the JWT of the bearer authentication of an endpoint.
+ *
+ * @param[in,out] endpoint the endpoint
+ * @param[in] max_size the bytes of a token, 0 (or more than #CERVER_JWT_SIZE_MAX) for #CERVER_JWT_SIZE_MAX
+ * @since 3.0b-14
+ */
+CERVER_EXPORT void cerver_http_endpoint_set_jwt_max_size (
+	CerverHttpEndpoint *endpoint, const size_t max_size
+);
+
+/**
+ * @brief Sets whether the JWT of the bearer authentication of an endpoint needs its "exp".
+ *
+ * @param[in,out] endpoint the endpoint
+ * @param[in] require true to reject a token without it
+ * @since 3.0b-14
+ */
+CERVER_EXPORT void cerver_http_endpoint_set_jwt_require_expiration (
+	CerverHttpEndpoint *endpoint, const bool require
+);
+
+/**
+ * @brief Sets the leeway of the times ("exp", "nbf" and "iat") of the JWT of the bearer authentication of an
+ * endpoint.
+ *
+ * @param[in,out] endpoint the endpoint
+ * @param[in] leeway_seconds the seconds
+ * @since 3.0b-14
+ */
+CERVER_EXPORT void cerver_http_endpoint_set_jwt_leeway_seconds (
+	CerverHttpEndpoint *endpoint, const unsigned int leeway_seconds
+);
+
+/**
+ * @brief Sets the "iss" that the JWT of the bearer authentication of an endpoint needs.
+ *
+ * @param[in,out] endpoint the endpoint
+ * @param[in] issuer the issuer, copied; NULL accepts any, also when its cerver or its groups ask for one
+ * @since 3.0b-14
+ */
+CERVER_EXPORT void cerver_http_endpoint_set_jwt_issuer (
+	CerverHttpEndpoint *endpoint, const char *issuer
+);
+
+/**
+ * @brief Sets the "sub" that the JWT of the bearer authentication of an endpoint needs.
+ *
+ * @param[in,out] endpoint the endpoint
+ * @param[in] subject the subject, copied; NULL accepts any, also when its cerver or its groups ask for one
+ * @since 3.0b-14
+ */
+CERVER_EXPORT void cerver_http_endpoint_set_jwt_subject (
+	CerverHttpEndpoint *endpoint, const char *subject
+);
+
+/**
+ * @brief Sets the "aud" that the JWT of the bearer authentication of an endpoint needs.
+ *
+ * @param[in,out] endpoint the endpoint
+ * @param[in] audience the audience, copied; NULL accepts any, also when its cerver or its groups ask for one
+ * @since 3.0b-14
+ */
+CERVER_EXPORT void cerver_http_endpoint_set_jwt_audience (
+	CerverHttpEndpoint *endpoint, const char *audience
+);
+
+/**
+ * @brief Sets the directory where the files of the multipart requests of an endpoint are saved, instead of the
+ * one of the cerver (cerver_http_set_uploads_path ()).
+ *
+ * @param[in,out] endpoint the endpoint
+ * @param[in] uploads_path the directory, copied; NULL keeps the files of its requests in none: its parts must have
+ * handlers (cerver_http_endpoint_set_part_handlers ())
+ * @since 3.0b-14
+ */
+CERVER_EXPORT void cerver_http_endpoint_set_uploads_path (
+	CerverHttpEndpoint *endpoint, const char *uploads_path
+);
+
+/**
+ * @brief Sets the method that names the directory of the uploads of each multipart request of an endpoint,
+ * inside its uploads path, instead of the one of the cerver (cerver_http_set_uploads_dirname_generator ()).
+ *
+ * @param[in,out] endpoint the endpoint
+ * @param[in] dirname_generator the method, NULL saves the files in the uploads path itself
+ * @since 3.0b-14
+ */
+CERVER_EXPORT void cerver_http_endpoint_set_uploads_dirname_generator (
+	CerverHttpEndpoint *endpoint, const CerverHttpHandler dirname_generator
+);
+
+/**
+ * @brief Sets the method that names each file of the multipart requests of an endpoint, instead of the one of
+ * the cerver (cerver_http_set_uploads_filename_generator ()).
+ *
+ * @param[in,out] endpoint the endpoint
+ * @param[in] filename_generator the method, NULL keeps the name that the client sent
+ * @since 3.0b-14
+ */
+CERVER_EXPORT void cerver_http_endpoint_set_uploads_filename_generator (
+	CerverHttpEndpoint *endpoint, const CerverHttpHandler filename_generator
 );
 
 /**
@@ -848,6 +1012,157 @@ CERVER_EXPORT void cerver_http_group_set_pool (
 );
 
 /**
+ * @brief Sets the request timeout that the endpoints of a group inherit, like
+ * cerver_http_endpoint_set_request_timeout_milliseconds ().
+ *
+ * @param[in,out] group the group
+ * @param[in] request_timeout the milliseconds, 0 uses the one of the cerver
+ * @since 3.0b-14
+ */
+CERVER_EXPORT void cerver_http_group_set_request_timeout_milliseconds (
+	CerverHttpGroup *group, const unsigned int request_timeout
+);
+
+/**
+ * @brief Sets the send timeout that the endpoints of a group inherit, like
+ * cerver_http_endpoint_set_send_timeout_milliseconds ().
+ *
+ * @param[in,out] group the group
+ * @param[in] send_timeout the milliseconds, 0 uses the one of the cerver
+ * @since 3.0b-14
+ */
+CERVER_EXPORT void cerver_http_group_set_send_timeout_milliseconds (
+	CerverHttpGroup *group, const unsigned int send_timeout
+);
+
+/**
+ * @brief Adds an origin that the endpoints of a group accept, like cerver_http_endpoint_add_origin (): the origins
+ * of an endpoint or of an inner group replace these ones.
+ *
+ * @param[in,out] group the group
+ * @param[in] origin the origin, copied
+ * @retval 0 the origin was added
+ * @retval 1 a NULL argument, the group already has #HTTP_ORIGINS_SIZE origins or no memory
+ * @since 3.0b-14
+ */
+CERVER_EXPORT u8 cerver_http_group_add_origin (
+	CerverHttpGroup *group, const char *origin
+);
+
+/**
+ * @brief Sets the key that verifies the JWT of the endpoints of a group, like cerver_http_endpoint_set_jwt_key ().
+ *
+ * @param[in,out] group the group
+ * @param[in] key the key, the group owns it from now on, also when the group is NULL (the key is released)
+ * @since 3.0b-14
+ */
+CERVER_EXPORT void cerver_http_group_set_jwt_key (
+	CerverHttpGroup *group, CerverJwtKey *key
+);
+
+/**
+ * @brief Sets the max size of the JWT that the endpoints of a group inherit.
+ *
+ * @param[in,out] group the group
+ * @param[in] max_size the bytes of a token, 0 (or more than #CERVER_JWT_SIZE_MAX) for #CERVER_JWT_SIZE_MAX
+ * @since 3.0b-14
+ */
+CERVER_EXPORT void cerver_http_group_set_jwt_max_size (
+	CerverHttpGroup *group, const size_t max_size
+);
+
+/**
+ * @brief Sets whether the JWT of the endpoints of a group needs its "exp".
+ *
+ * @param[in,out] group the group
+ * @param[in] require true to reject a token without it
+ * @since 3.0b-14
+ */
+CERVER_EXPORT void cerver_http_group_set_jwt_require_expiration (
+	CerverHttpGroup *group, const bool require
+);
+
+/**
+ * @brief Sets the leeway of the times of the JWT that the endpoints of a group inherit.
+ *
+ * @param[in,out] group the group
+ * @param[in] leeway_seconds the seconds
+ * @since 3.0b-14
+ */
+CERVER_EXPORT void cerver_http_group_set_jwt_leeway_seconds (
+	CerverHttpGroup *group, const unsigned int leeway_seconds
+);
+
+/**
+ * @brief Sets the "iss" that the JWT of the endpoints of a group needs.
+ *
+ * @param[in,out] group the group
+ * @param[in] issuer the issuer, copied; NULL accepts any
+ * @since 3.0b-14
+ */
+CERVER_EXPORT void cerver_http_group_set_jwt_issuer (
+	CerverHttpGroup *group, const char *issuer
+);
+
+/**
+ * @brief Sets the "sub" that the JWT of the endpoints of a group needs.
+ *
+ * @param[in,out] group the group
+ * @param[in] subject the subject, copied; NULL accepts any
+ * @since 3.0b-14
+ */
+CERVER_EXPORT void cerver_http_group_set_jwt_subject (
+	CerverHttpGroup *group, const char *subject
+);
+
+/**
+ * @brief Sets the "aud" that the JWT of the endpoints of a group needs.
+ *
+ * @param[in,out] group the group
+ * @param[in] audience the audience, copied; NULL accepts any
+ * @since 3.0b-14
+ */
+CERVER_EXPORT void cerver_http_group_set_jwt_audience (
+	CerverHttpGroup *group, const char *audience
+);
+
+/**
+ * @brief Sets the directory of the uploads that the endpoints of a group inherit, like
+ * cerver_http_endpoint_set_uploads_path ().
+ *
+ * @param[in,out] group the group
+ * @param[in] uploads_path the directory, copied
+ * @since 3.0b-14
+ */
+CERVER_EXPORT void cerver_http_group_set_uploads_path (
+	CerverHttpGroup *group, const char *uploads_path
+);
+
+/**
+ * @brief Sets the method that names the directory of the uploads of a request that the endpoints of a group
+ * inherit, like cerver_http_endpoint_set_uploads_dirname_generator ().
+ *
+ * @param[in,out] group the group
+ * @param[in] dirname_generator the method, NULL for none
+ * @since 3.0b-14
+ */
+CERVER_EXPORT void cerver_http_group_set_uploads_dirname_generator (
+	CerverHttpGroup *group, const CerverHttpHandler dirname_generator
+);
+
+/**
+ * @brief Sets the method that names each uploaded file that the endpoints of a group inherit, like
+ * cerver_http_endpoint_set_uploads_filename_generator ().
+ *
+ * @param[in,out] group the group
+ * @param[in] filename_generator the method, NULL keeps the name that the client sent
+ * @since 3.0b-14
+ */
+CERVER_EXPORT void cerver_http_group_set_uploads_filename_generator (
+	CerverHttpGroup *group, const CerverHttpHandler filename_generator
+);
+
+/**
  * @brief Adds a before middleware to a group; the ones of the outer groups run first.
  *
  * @param[in,out] group the group
@@ -996,8 +1311,9 @@ CERVER_EXPORT void cerver_http_group_set_web_socket_send_timeout_milliseconds (
  * @param[in] error_size the size of error
  * @retval 0 the path is valid
  * @retval 1 it is not (a NULL path, a path that starts with "//", a segment that is not valid)
+ * @since 3.0b-14 it replaces http_tree_path_validate ().
  */
-CERVER_PUBLIC u8 http_tree_path_validate (
+CERVER_PUBLIC u8 cerver_http_tree_path_validate (
 	const char *path, char *error, const size_t error_size
 );
 
@@ -1005,16 +1321,18 @@ CERVER_PUBLIC u8 http_tree_path_validate (
  * @brief Prints the compiled routes tree.
  *
  * @param[in] tree the tree, nothing is printed before it is compiled
+ * @since 3.0b-14 it replaces http_tree_print ().
  */
-CERVER_PUBLIC void http_tree_print (const struct _HttpTree *tree);
+CERVER_PUBLIC void cerver_http_tree_print (const struct _HttpTree *tree);
 
 /**
  * @brief Returns the number of endpoints in the compiled tree.
  *
  * @param[in] tree the tree
  * @return the number of endpoints, 0 for a NULL tree
+ * @since 3.0b-14 it replaces http_tree_get_n_endpoints ().
  */
-CERVER_PUBLIC size_t http_tree_get_n_endpoints (const struct _HttpTree *tree);
+CERVER_PUBLIC size_t cerver_http_tree_get_n_endpoints (const struct _HttpTree *tree);
 
 /** @} */
 

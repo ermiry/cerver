@@ -67,8 +67,9 @@ typedef enum HttpReceiveStatus {
  * @param[in] status the status
  * @return the string of its row in #HTTP_RECEIVE_STATUS_MAP, or the one of HTTP_RECEIVE_STATUS_NONE for a value
  * out of the table; a static string that must not be freed
+ * @note For the internal methods of cerver.
  */
-CERVER_PUBLIC const char *http_receive_status_str (
+CERVER_PRIVATE const char *http_receive_status_str (
 	const HttpReceiveStatus status
 );
 
@@ -338,6 +339,13 @@ struct _HttpReceive {
 
 	/** @brief The request created the directory of its uploads, it is removed if it ends empty. */
 	bool upload_directory_created;
+	/**
+	 * @brief The directory of the uploads of a request whose body a thread of a pool parses is named and created by
+	 * that thread, with the first bytes of its body: its event loop never waits for the disk.
+	 *
+	 * @since 3.0b-14
+	 */
+	bool upload_directory_pending;
 
 	/** @brief The bytes of the body, for the limits. */
 	size_t body_size;
@@ -640,8 +648,9 @@ CERVER_PRIVATE void http_receive_handle_timeout (
  *
  * @param[in] http_receive the receive
  * @return the cerver receive, NULL for a NULL receive
+ * @note For the internal methods of cerver.
  */
-CERVER_EXPORT const CerverReceive *http_receive_get_cerver_receive (
+CERVER_PRIVATE const CerverReceive *http_receive_get_cerver_receive (
 	const HttpReceive *http_receive
 );
 
@@ -650,8 +659,9 @@ CERVER_EXPORT const CerverReceive *http_receive_get_cerver_receive (
  *
  * @param[in] http_receive the receive
  * @return the fd, -1 for a NULL receive
+ * @note For the internal methods of cerver.
  */
-CERVER_EXPORT const int http_receive_get_sock_fd (
+CERVER_PRIVATE int http_receive_get_sock_fd (
 	const HttpReceive *http_receive
 );
 
@@ -660,8 +670,9 @@ CERVER_EXPORT const int http_receive_get_sock_fd (
  *
  * @param[in] http_receive the receive
  * @return the HttpCerver, NULL for a NULL receive
+ * @note For the internal methods of cerver.
  */
-CERVER_EXPORT const HttpCerver *http_receive_get_cerver (
+CERVER_PRIVATE const HttpCerver *http_receive_get_cerver (
 	const HttpReceive *http_receive
 );
 
@@ -670,8 +681,9 @@ CERVER_EXPORT const HttpCerver *http_receive_get_cerver (
  *
  * @param[in] http_receive the receive
  * @return the endpoint, NULL if no endpoint matched or for a NULL receive
+ * @note For the internal methods of cerver.
  */
-CERVER_EXPORT const HttpEndpoint *http_receive_get_endpoint (
+CERVER_PRIVATE const HttpEndpoint *http_receive_get_endpoint (
 	const HttpReceive *http_receive
 );
 
@@ -681,8 +693,9 @@ CERVER_EXPORT const HttpEndpoint *http_receive_get_endpoint (
  *
  * @param[in] http_receive the receive
  * @return the data, NULL if it has none or for a NULL receive
+ * @note For the internal methods of cerver.
  */
-CERVER_EXPORT const void *http_receive_get_route_custom_data (
+CERVER_PRIVATE const void *http_receive_get_route_custom_data (
 	const HttpReceive *http_receive
 );
 
@@ -691,8 +704,9 @@ CERVER_EXPORT const void *http_receive_get_route_custom_data (
  *
  * @param[in] http_receive the receive
  * @return the data, NULL if it has none or for a NULL receive
+ * @note For the internal methods of cerver.
  */
-CERVER_EXPORT const void *http_receive_get_cerver_custom_data (
+CERVER_PRIVATE const void *http_receive_get_cerver_custom_data (
 	const HttpReceive *http_receive
 );
 
@@ -701,8 +715,9 @@ CERVER_EXPORT const void *http_receive_get_cerver_custom_data (
  *
  * @param[in] http_receive the receive
  * @return true for a HEAD, false for any other request or a NULL receive
+ * @note For the internal methods of cerver.
  */
-CERVER_EXPORT bool http_receive_is_head (
+CERVER_PRIVATE bool http_receive_is_head (
 	const HttpReceive *http_receive
 );
 
@@ -711,8 +726,9 @@ CERVER_EXPORT bool http_receive_is_head (
  *
  * @param[in] http_receive the receive
  * @return the value, that belongs to the routes tree; NULL if the path did not match any route
+ * @note For the internal methods of cerver.
  */
-CERVER_EXPORT const char *http_receive_get_allow (
+CERVER_PRIVATE const char *http_receive_get_allow (
 	const HttpReceive *http_receive
 );
 
@@ -721,8 +737,9 @@ CERVER_EXPORT const char *http_receive_get_allow (
  *
  * @param[in] http_receive the receive
  * @return the stage, HTTP_STAGE_QUEUED for a NULL receive
+ * @note For the internal methods of cerver.
  */
-CERVER_EXPORT CerverHttpStage http_receive_get_stage (
+CERVER_PRIVATE CerverHttpStage http_receive_get_stage (
 	const HttpReceive *http_receive
 );
 
@@ -734,8 +751,9 @@ CERVER_EXPORT CerverHttpStage http_receive_get_stage (
  * @param[in] http_receive the receive
  * @return HTTP_CLIENT_STATE_CONNECTED, HTTP_CLIENT_STATE_CLOSED when the client closed its side (an EOF), or
  * HTTP_CLIENT_STATE_RESET when its connection failed (a RST) and for a NULL receive; a gone client never comes back
+ * @note For the internal methods of cerver.
  */
-CERVER_EXPORT CerverHttpClientState http_receive_get_client_state (
+CERVER_PRIVATE CerverHttpClientState http_receive_get_client_state (
 	const HttpReceive *http_receive
 );
 
@@ -748,8 +766,9 @@ CERVER_EXPORT CerverHttpClientState http_receive_get_client_state (
  *
  * @param[in] http_receive the receive
  * @return true if the client is gone, and for a NULL receive
+ * @note For the internal methods of cerver.
  */
-CERVER_EXPORT bool http_receive_is_client_gone (
+CERVER_PRIVATE bool http_receive_is_client_gone (
 	const HttpReceive *http_receive
 );
 

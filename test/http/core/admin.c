@@ -4,6 +4,8 @@
 #include <string.h>
 #include <time.h>
 
+#include <cerver/types/string.h>
+
 #include <cerver/version.h>
 
 #include <cerver/core/cerver.h>
@@ -14,6 +16,7 @@
 #include <cerver/http/core/context.h>
 #include <cerver/http/core/http.h>
 #include "cerver/http/core/internal.h"
+#include <cerver/http/core/metrics.h>
 #include <cerver/http/core/routes.h>
 #include <cerver/http/core/settings.h>
 #include <cerver/http/responses/response.h>
@@ -197,6 +200,10 @@ static const double test_admin_file_system_used_percentage = 40.0;
 static const time_t test_admin_started_ago = 90;
 static const u64 test_admin_kept_uptime = 7;
 
+#define TEST_ADMIN_DECIMAL_BASE			10
+
+static const char *test_admin_uptime_metric = { "\ncerver_uptime_seconds " };
+
 static const unsigned int test_admin_first_worker = 1;
 static const unsigned int test_admin_second_worker = 2;
 
@@ -279,6 +286,38 @@ static void test_http_admin_json_info (void) {
 	);
 
 	test_http_admin_json_check (json, expected);
+
+	(void) cerver_teardown (test_cerver);
+
+}
+
+// the uptime metric is the time since the cerver started, read in the second of the generation or the next, and
+// the generator does not write the one that the cerver keeps: the event loops generate it at the same time
+static void test_http_admin_metrics_uptime (void) {
+
+	Cerver *test_cerver = cerver_create_web ("test-cerver", 8080, 2);
+	test_check_ptr (test_cerver);
+
+	HttpCerver *http_cerver = cerver_http_get (test_cerver);
+
+	test_cerver->info->time_started = time (NULL) - test_admin_started_ago;
+	test_cerver->info->uptime = test_admin_kept_uptime;
+
+	String *metrics = cerver_http_metrics_generate (http_cerver);
+	test_check_ptr (metrics);
+
+	const char *found = strstr (metrics->str, test_admin_uptime_metric);
+	test_check_ptr (found);
+
+	const long long uptime = strtoll (found + strlen (test_admin_uptime_metric), NULL, TEST_ADMIN_DECIMAL_BASE);
+	test_check (
+		(uptime >= (long long) test_admin_started_ago) && (uptime <= (long long) test_admin_started_ago + 1),
+		"the uptime metric is not the time since the cerver started"
+	);
+
+	str_delete (metrics);
+
+	test_check (test_cerver->info->uptime == test_admin_kept_uptime, "the metrics wrote the uptime of the cerver");
 
 	(void) cerver_teardown (test_cerver);
 
@@ -517,6 +556,7 @@ void http_tests_admin (void) {
 
 	// bytes
 	test_http_admin_json_info ();
+	test_http_admin_metrics_uptime ();
 	test_http_admin_json_stats ();
 	test_http_admin_json_file_systems ();
 	test_http_admin_json_workers ();

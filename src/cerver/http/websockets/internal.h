@@ -721,8 +721,9 @@ typedef struct HttpWebSocketClientResponse {
  * @retval HTTP_WEB_SOCKET_CLIENT_RESPONSE_PARTIAL it needs more bytes
  * @retval HTTP_WEB_SOCKET_CLIENT_RESPONSE_INVALID it is not valid (invalid is set), also without its end in
  * #HTTP_WEB_SOCKET_CLIENT_RESPONSE_SIZE bytes
+ * @note For the internal methods of cerver.
  */
-CERVER_PUBLIC u8 http_web_socket_client_response_parse (
+CERVER_PRIVATE u8 http_web_socket_client_response_parse (
 	const char *data, const size_t size,
 	HttpWebSocketClientResponse *response
 );
@@ -741,8 +742,9 @@ CERVER_PUBLIC u8 http_web_socket_client_response_parse (
  * @param[out] compression true when permessage-deflate was agreed
  * @param[out] parameters the parameters of the extension
  * @return true when the connection can start
+ * @note For the internal methods of cerver.
  */
-CERVER_PUBLIC bool http_web_socket_client_response_check (
+CERVER_PRIVATE bool http_web_socket_client_response_check (
 	const HttpWebSocketClientResponse *response, const char *key,
 	char * const *protocols, const unsigned int n_protocols,
 	const HttpWebSocketDeflateOptions *options,

@@ -167,7 +167,7 @@ CERVER_PUBLIC const char *cerver_http_header_description (
  * @return the type, HTTP_HEADER_UNDEFINED for a NULL or an unknown name
  * @threadsafety Safe from any thread, the table is built once with pthread_once ().
  */
-CERVER_PUBLIC const CerverHttpHeader cerver_http_header_with_string (
+CERVER_PUBLIC CerverHttpHeader cerver_http_header_with_string (
 	const char *header_type_string
 );
 

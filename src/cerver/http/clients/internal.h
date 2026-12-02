@@ -70,6 +70,44 @@ typedef struct HttpClientAddress {
 
 } HttpClientAddress;
 
+/**
+ * @internal
+ * @brief The hosts whose addresses a loop of a client remembers.
+ *
+ * @since 3.0b-14
+ */
+#define HTTP_CLIENT_DNS_CACHE_SIZE				(1 << 3)
+
+/**
+ * @internal
+ * @brief The milliseconds that the addresses of a host are remembered: getaddrinfo () does not give the time to
+ * live of the record, so it is the same for every host.
+ *
+ * @since 3.0b-14
+ */
+#define HTTP_CLIENT_DNS_CACHE_TTL				(1 << 16)
+
+/**
+ * @internal
+ * @brief The addresses that were found for a host and a port.
+ *
+ * @since 3.0b-14
+ */
+typedef struct HttpClientDnsEntry {
+
+	/** @internal @brief The host, empty for an entry that was never used. */
+	char host[HTTP_CLIENT_HOST_SIZE];
+	/** @internal @brief The port. */
+	u16 port;
+	/** @internal @brief The milliseconds of the loop when the entry is not used anymore. */
+	u64 expiry;
+	/** @internal @brief The addresses, in the order that they were found. */
+	HttpClientAddress addresses[HTTP_CLIENT_ADDRESSES];
+	/** @internal @brief The addresses in #addresses. */
+	unsigned int n_addresses;
+
+} HttpClientDnsEntry;
+
 /** @internal @brief A connection of a client, see struct HttpClientConnection. */
 typedef struct HttpClientConnection HttpClientConnection;
 
@@ -90,6 +128,20 @@ typedef struct HttpClientPool {
 	HttpClientConnection *idle;
 	/** @internal @brief The connections in #idle. */
 	unsigned int n_idle;
+	/**
+	 * @internal
+	 * @brief The addresses of the hosts of the last requests of the loop; only the loop uses them.
+	 *
+	 * @since 3.0b-14
+	 */
+	HttpClientDnsEntry dns[HTTP_CLIENT_DNS_CACHE_SIZE];
+	/**
+	 * @internal
+	 * @brief The entry of #dns that the next host takes when it has none.
+	 *
+	 * @since 3.0b-14
+	 */
+	unsigned int dns_next;
 	/**
 	 * @internal
 	 * @brief Whether the pool was given to its loop to be closed, a value of HttpClientPoolState; atomic: the
@@ -312,6 +364,14 @@ struct _CerverHttpClient {
 	u64 connect_timeout;
 	/** @internal @brief The milliseconds that a request has, from the moment it is sent until its response is complete. */
 	u64 request_timeout;
+	/**
+	 * @internal
+	 * @brief The longest of the request timeouts of the requests that were sent, the one that its end waits for;
+	 * atomic.
+	 *
+	 * @since 3.0b-14
+	 */
+	u64 longest_timeout;
 	/** @internal @brief The milliseconds that a connection is kept without a request. */
 	u64 idle_timeout;
 	/** @internal @brief The connections that each loop keeps for each destination, 0 keeps none. */

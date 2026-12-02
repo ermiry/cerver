@@ -48,6 +48,11 @@
 // a valid pointer for the parser when a request continues without bytes
 static const char http_connection_no_bytes[] = "";
 
+// who writes the response of a request (HttpConnection::output_owner)
+#define HTTP_CONNECTION_OUTPUT_FREE			0
+#define HTTP_CONNECTION_OUTPUT_WRITER		1
+#define HTTP_CONNECTION_OUTPUT_LOOP			2
+
 static void http_connection_end (HttpConnection *connection);
 static void http_connection_settle (HttpConnection *connection, const HttpConnectionNext next);
 static void http_connection_unavailable (HttpConnection *connection);
@@ -63,6 +68,9 @@ static void http_connection_output_fail (HttpConnection *connection, const int e
 static int http_connection_output_error (const HttpConnection *connection);
 static void http_connection_output_rested (HttpConnection *connection);
 static u64 http_connection_send_timeout (const HttpConnection *connection);
+static bool http_connection_deferred_exchange (
+	HttpConnection *connection, const HttpConnectionDeferred from, const HttpConnectionDeferred to
+);
 
 // what happened with the part of the output that the loop was sending
 typedef enum HttpConnectionProgress {
@@ -290,6 +298,8 @@ static void http_connection_request_deadlines (HttpConnection *connection) {
 	const u64 now = connection->loop->now;
 	const HttpCerver *http_cerver = connection->receive.http_cerver;
 
+	connection->request_started = now;
+
 	connection->headers_deadline = http_connection_deadline_after (now, http_cerver->headers_timeout);
 	connection->request_deadline = http_connection_deadline_after (now, http_cerver->request_timeout);
 
@@ -297,6 +307,7 @@ static void http_connection_request_deadlines (HttpConnection *connection) {
 	connection->output_budget = http_connection_send_timeout (connection);
 	connection->output_waits = false;
 	__atomic_store_n (&connection->output_sent, 0, __ATOMIC_SEQ_CST);
+	__atomic_store_n (&connection->output_owner, HTTP_CONNECTION_OUTPUT_FREE, __ATOMIC_SEQ_CST);
 
 }
 
@@ -336,6 +347,22 @@ static u64 http_connection_send_timeout (const HttpConnection *connection) {
 	else if (cerver->send_timeout) timeout = (u64) cerver->send_timeout * HTTP_CONNECTION_MILLISECONDS_PER_SECOND;
 
 	return timeout;
+
+}
+
+void http_connection_endpoint_timeouts (
+	HttpConnection *connection, const HttpEndpoint *endpoint
+) {
+
+	const HttpRouteSettings *resolved = &endpoint->resolved;
+
+	if (resolved->request_timeout) {
+		connection->request_deadline = http_connection_deadline_after (
+			connection->request_started, resolved->request_timeout
+		);
+	}
+
+	if (resolved->send_timeout) connection->output_budget = resolved->send_timeout;
 
 }
 
@@ -670,6 +697,29 @@ bool http_connection_output_is_failed (const HttpConnection *connection) {
 
 }
 
+// the first one that writes the response of a request takes it: its handler or who completes it, or its loop,
+// that answers a deferred request that nobody completed; the loop writes what is its own
+static bool http_connection_output_claim (HttpConnection *connection, const unsigned int owner) {
+
+	unsigned int expected = HTTP_CONNECTION_OUTPUT_FREE;
+
+	const bool claimed = __atomic_compare_exchange_n (
+		&connection->output_owner, &expected, owner, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST
+	);
+
+	return claimed || (expected == owner);
+
+}
+
+// whoever writes a response takes it, also a handler of the loop: a response that its loop answered after its
+// request was given up fails, like one whose client did not read in time. The answer of the loop is sent to the
+// socket as it is, without this
+static bool http_connection_output_writable_by (HttpConnection *connection) {
+
+	return http_connection_output_claim (connection, HTTP_CONNECTION_OUTPUT_WRITER);
+
+}
+
 static bool http_connection_output_is_pending (const HttpConnection *connection) {
 
 	return connection->output_head != NULL;
@@ -837,7 +887,11 @@ u8 http_connection_send (
 	*sent = 0;
 	*error = 0;
 
-	if (http_connection_output_is_failed (connection)) {
+	if (!http_connection_output_writable_by (connection)) {
+		*error = ETIMEDOUT;
+	}
+
+	else if (http_connection_output_is_failed (connection)) {
 		*error = http_connection_output_error (connection);
 	}
 
@@ -890,7 +944,11 @@ u8 http_connection_send_file (
 
 	*error = 0;
 
-	if (http_connection_output_is_failed (connection)) {
+	if (!http_connection_output_writable_by (connection)) {
+		*error = ETIMEDOUT;
+	}
+
+	else if (http_connection_output_is_failed (connection)) {
 		*error = http_connection_output_error (connection);
 	}
 
@@ -1782,6 +1840,15 @@ u8 http_connection_complete (HttpConnection *connection) {
 			done = true;
 		}
 
+		// its loop gave up on it and answered its client: it ends now, and the caller is told that it was late
+		else if (http_connection_deferred_exchange (
+			connection, HTTP_CONNECTION_DEFERRED_ABANDONED, HTTP_CONNECTION_DEFERRED_NONE
+		)) {
+			http_connection_complete_waiting (connection);
+
+			done = true;
+		}
+
 		else {
 			const unsigned int deferred = __atomic_load_n (&connection->deferred, __ATOMIC_SEQ_CST);
 
@@ -1822,8 +1889,60 @@ static void http_connection_deferred_ended (HttpConnection *connection) {
 
 }
 
-// a deferred response that was not completed before the deadline of its request: its client is not kept
-// waiting, what is written of the response from now on fails, and the connection ends when it is completed
+// the client of a request that nobody completed is not kept waiting: what is written of its response from now on
+// fails, and its socket is shut down; the request ends when it is completed
+static void http_connection_abandoned_cut (HttpConnection *connection) {
+
+	// the output fails first, so its client is gone before it sees the end; the failure can end a connection of its
+	// loop (not this one, that is of who completes it), so the socket is the one that was read before
+	const int fd = http_connection_fd (connection);
+
+	http_connection_output_fail (connection, ETIMEDOUT);
+
+	(void) shutdown (fd, SHUT_RDWR);
+
+}
+
+// a verdict that nobody gave is a 504, a response that nobody completed a 503: complete responses that are sent
+// as they are, without the request, that is still of who completes it
+static void http_connection_abandoned_answer (HttpConnection *connection) {
+
+	const int fd = http_connection_fd (connection);
+
+	if (connection->receive.authentication_deferred) (void) http_response_send_gateway_timeout (fd);
+	else (void) http_response_send_service_unavailable (fd);
+
+}
+
+static bool http_connection_deferred_is_waiting (const HttpConnection *connection) {
+
+	return __atomic_load_n (&connection->deferred, __ATOMIC_SEQ_CST) == HTTP_CONNECTION_DEFERRED_WAITING;
+
+}
+
+// the request is given up first: a completion after that is late, and its response is never lost by a write that
+// the loop refused. Then the loop answers only a response that nobody started to write: once it holds the output,
+// a thread that writes it fails without touching it
+bool http_connection_abandon (HttpConnection *connection) {
+
+	bool answered = false;
+
+	if (http_connection_deferred_is_waiting (connection) && http_connection_deferred_exchange (
+		connection, HTTP_CONNECTION_DEFERRED_WAITING, HTTP_CONNECTION_DEFERRED_ABANDONED
+	)) {
+		answered = http_connection_output_claim (connection, HTTP_CONNECTION_OUTPUT_LOOP);
+
+		if (answered) http_connection_abandoned_answer (connection);
+
+		http_connection_abandoned_cut (connection);
+	}
+
+	return answered;
+
+}
+
+// a deferred response that was not completed before the deadline of its request: its client is answered when
+// nobody started to write its response, and it is cut either way
 static void http_connection_deferred_expired (HttpConnection *connection) {
 
 	cerver_log_with_date (
@@ -1834,9 +1953,7 @@ static void http_connection_deferred_expired (HttpConnection *connection) {
 
 	CERVER_STATS_ADD (connection->receive.http_cerver->n_timeout_requests, 1);
 
-	http_connection_output_fail (connection, ETIMEDOUT);
-
-	(void) shutdown (http_connection_fd (connection), SHUT_RDWR);
+	(void) http_connection_abandon (connection);
 
 }
 
@@ -2105,14 +2222,15 @@ static void http_connection_body (
 
 }
 
-// the bytes of a request are parsed by the loop that read them, except the body of one that is saved to the disk
+// the bytes of a request are parsed by the loop that read them, except the body of one that is saved to the disk;
+// a parser that only has to continue, without bytes (the headers arrived alone), does not need a thread
 static void http_connection_parse (
 	HttpConnection *connection, const char *buffer, const size_t length
 ) {
 
 	HttpReceive *receive = &connection->receive;
 
-	if (receive->body_off_loop) {
+	if (receive->body_off_loop && length) {
 		http_connection_body (connection, buffer, length);
 	}
 

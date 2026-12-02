@@ -81,8 +81,9 @@ CERVER_PRIVATE void http_header_set (
  * @brief Prints the length and the value of a header to stdout.
  *
  * @param[in] header the header, it must not be NULL
+ * @since 3.0b-14 it replaces http_header_print ().
  */
-CERVER_PUBLIC void http_header_print (
+CERVER_PUBLIC void cerver_http_header_print (
 	const HttpHeader *header
 );
 

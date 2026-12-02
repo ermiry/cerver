@@ -297,6 +297,21 @@ unsigned int event_loop_group_deferred (const struct _Cerver *cerver) {
 
 }
 
+// a loop that its group did not create yet has no socket of its own
+void event_loop_group_stop_listening (const struct _Cerver *cerver) {
+
+	const EventLoopGroup *group = cerver ? __atomic_load_n (&cerver->event_loops, __ATOMIC_SEQ_CST) : NULL;
+
+	for (unsigned int idx = 0; group && (idx < group->n_loops); idx++) {
+		const EventLoop *loop = group->loops[idx];
+
+		const int listen_fd = (loop && loop->listen_owned) ? __atomic_load_n (&loop->listen_fd, __ATOMIC_SEQ_CST) : -1;
+
+		if (listen_fd > -1) (void) shutdown (listen_fd, SHUT_RDWR);
+	}
+
+}
+
 unsigned int event_loop_group_idle (const struct _Cerver *cerver) {
 
 	unsigned int idle = 0;
@@ -473,7 +488,8 @@ static u8 event_loop_group_start (Cerver *cerver, EventLoopGroup *group) {
 
 	u8 retval = 1;
 
-	cerver->event_loops = group;
+	// published with its loops and their sockets: the thread that stops the cerver reads them
+	__atomic_store_n (&cerver->event_loops, group, __ATOMIC_SEQ_CST);
 
 	// the HTTP clients of the cerver can give their requests to its loops from now on
 	http_clients_open ((HttpCerver *) cerver->cerver_data);

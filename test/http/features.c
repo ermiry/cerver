@@ -607,7 +607,7 @@ static const char *features_header (
 	const char *found = NULL;
 	size_t found_length = 0;
 
-	if (http_headers_buffer_find (response->raw, response->header_length - 2, name, strlen (name), &found, &found_length)) {
+	if (cerver_http_headers_buffer_find (response->raw, response->header_length - 2, name, strlen (name), &found, &found_length)) {
 		(void) snprintf (value, FEATURES_TEST_VALUE_SIZE, "%.*s", (int) found_length, found);
 		return value;
 	}

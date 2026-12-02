@@ -549,9 +549,12 @@ u8 http_response_add_whitelist_cors_header_from_origin (
 
 }
 
-// checks if the HTTP request's "Origin" header value
-// matches any domain in the whitelist
-// then adds an "Access-Control-Allow-Origin" header to the response
+static bool http_response_origin_is_whitelisted (
+	const HttpReceive *http_receive, const char *origin
+);
+
+// checks if the HTTP request's "Origin" header value matches any origin of its endpoint, of its groups or of the
+// whitelist of its cerver, then adds an "Access-Control-Allow-Origin" header to the response
 // returns 0 on success, 1 on error
 u8 http_response_add_whitelist_cors_header_from_request (
 	const HttpReceive *http_receive,
@@ -560,12 +563,11 @@ u8 http_response_add_whitelist_cors_header_from_request (
 
 	u8 retval = 1;
 
-	if (http_receive && http_receive->request && http_receive->request->headers[HTTP_HEADER_ORIGIN]) {
-		retval = http_response_add_whitelist_cors_header (
-			http_receive->http_cerver, response, http_receive->request->headers[
-				HTTP_HEADER_ORIGIN
-			]->str
-		);
+	const String *origin = (http_receive && http_receive->request) ?
+		http_receive->request->headers[HTTP_HEADER_ORIGIN] : NULL;
+
+	if (origin && http_response_origin_is_whitelisted (http_receive, origin->str)) {
+		retval = http_response_add_header (response, HTTP_HEADER_ACCESS_CONTROL_ALLOW_ORIGIN, origin->str);
 	}
 
 	return retval;
@@ -1365,7 +1367,7 @@ static bool http_response_message_find (
 
 	return message->headers ?
 		http_response_message_find_in_lists (message, type, name, name_length, value, value_length) :
-		http_headers_buffer_find (
+		cerver_http_headers_buffer_find (
 			message->header, message->header_length, name, name_length, value, value_length
 		);
 
@@ -1420,14 +1422,18 @@ static void http_response_extra_request_id (
 
 }
 
+// the origins of the endpoint of the request, of one of its groups or the whitelist of the cerver
 static bool http_response_origin_is_whitelisted (
-	const HttpCerver *http_cerver, const String *origin
+	const HttpReceive *http_receive, const char *origin
 ) {
+
+	u8 n_origins = 0;
+	const HttpOrigin *origins = http_receive_origins (http_receive, &n_origins);
 
 	bool whitelisted = false;
 
-	for (u8 idx = 0; !whitelisted && (idx < http_cerver->n_origins); idx++) {
-		whitelisted = !strcmp (http_cerver->origins_whitelist[idx].value, origin->str);
+	for (u8 idx = 0; !whitelisted && (idx < n_origins); idx++) {
+		whitelisted = !strcmp (origins[idx].value, origin);
 	}
 
 	return whitelisted;
@@ -1444,7 +1450,7 @@ static void http_response_extra_cors (
 
 	if (
 		origin
-		&& http_response_origin_is_whitelisted (http_receive->http_cerver, origin)
+		&& http_response_origin_is_whitelisted (http_receive, origin->str)
 		&& !http_response_message_has (message, HTTP_HEADER_ACCESS_CONTROL_ALLOW_ORIGIN)
 	) {
 		http_response_extra_add_header (
@@ -3783,6 +3789,28 @@ u8 http_response_send_unavailable (const HttpReceive *http_receive) {
 	return http_response_send_pieces_status (
 		http_receive, HTTP_STATUS_SERVICE_UNAVAILABLE, &part, 1
 	);
+
+}
+
+static const char http_response_gateway_timeout[] = HTTP_RESPONSE_GATEWAY_TIMEOUT;
+
+// sends HTTP_RESPONSE_GATEWAY_TIMEOUT without blocking
+// returns 0 on success, 1 on error
+u8 http_response_send_gateway_timeout (const int sock_fd) {
+
+	u8 retval = 1;
+
+	if (sock_fd >= 0) {
+		const size_t length = sizeof (http_response_gateway_timeout) - 1;
+
+		const ssize_t sent = send (
+			sock_fd, http_response_gateway_timeout, length, MSG_NOSIGNAL | MSG_DONTWAIT
+		);
+
+		retval = (sent == (ssize_t) length) ? 0 : 1;
+	}
+
+	return retval;
 
 }
 

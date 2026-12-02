@@ -96,6 +96,15 @@
 // the idle connections of the test of a busy pool: the one that waited and the one that had the thread
 #define KEEPALIVE_BUSY_IDLE					2
 
+// the cervers of the test of the requests that arrive while it stops, and the clients of each one: the ones that
+// were kept and the new ones
+#define KEEPALIVE_RACING_ROUNDS				(1 << 3)
+#define KEEPALIVE_RACING_CLIENTS			(1 << 3)
+// the new connections of all the rounds that can be reset: the one that the kernel completes at the moment that the
+// sockets stop listening is reset by it, a race of the kernel (the 3.0b-13 reset most of them: it only stopped
+// listening in the socket of the cerver, the ones of its other loops queued them)
+#define KEEPALIVE_RACING_RESETS_MAX			KEEPALIVE_RACING_ROUNDS
+
 #define KEEPALIVE_ALARM						256
 
 #define KEEPALIVE_NANOSECONDS_PER_MILLISECOND	1000000L
@@ -349,7 +358,7 @@ static void *keepalive_server_thread (void *server_ptr) {
 
 	KeepAliveServer *server = (KeepAliveServer *) server_ptr;
 
-	test_check_unsigned_eq (cerver_start (server->cerver), 0, NULL);
+	test_check_start (cerver_start (server->cerver));
 
 	return NULL;
 
@@ -1297,6 +1306,90 @@ static void test_keepalive_drain_idle (void) {
 
 }
 
+// reads the connection until the cerver closes it: true when it was reset instead of closed
+static bool keepalive_client_was_reset (const int fd) {
+
+	char buffer[KEEPALIVE_RESPONSE_SIZE];
+
+	ssize_t received = 1;
+	while (received > 0) received = recv (fd, buffer, sizeof (buffer), 0);
+
+	return (received < 0) && (errno == ECONNRESET);
+
+}
+
+// a request of a client that connects while the cerver stops: -1 when the cerver did not take its connection
+static int keepalive_racing_connect (const u16 port) {
+
+	const int fd = keepalive_connect_once (port);
+
+	if (fd > -1) {
+		(void) sock_set_timeout (fd, KEEPALIVE_RECEIVE_TIMEOUT);
+
+		(void) send (fd, keepalive_ok_request, strlen (keepalive_ok_request), MSG_NOSIGNAL);
+	}
+
+	return fd;
+
+}
+
+// the resets of one cerver that stops while its kept connections and new ones send a request each
+static unsigned int keepalive_racing_round (void) {
+
+	const KeepAliveOptions options = keepalive_options_default ();
+	KeepAliveServer *server = keepalive_server_start (&options);
+
+	KeepAliveClient kept[KEEPALIVE_RACING_CLIENTS];
+	for (unsigned int idx = 0; idx < KEEPALIVE_RACING_CLIENTS; idx++) {
+		keepalive_client_start (&kept[idx], server);
+		keepalive_client_send (&kept[idx], keepalive_ok_request);
+		keepalive_client_expect_kept (&kept[idx], "HTTP/1.1 200", NULL);
+	}
+
+	test_check_unsigned_eq (cerver_shutdown (server->cerver), 0, NULL);
+
+	int fresh[KEEPALIVE_RACING_CLIENTS];
+	for (unsigned int idx = 0; idx < KEEPALIVE_RACING_CLIENTS; idx++) {
+		(void) send (kept[idx].fd, keepalive_ok_request, strlen (keepalive_ok_request), MSG_NOSIGNAL);
+
+		fresh[idx] = keepalive_racing_connect (server->port);
+	}
+
+	unsigned int kept_resets = 0;
+	unsigned int fresh_resets = 0;
+	for (unsigned int idx = 0; idx < KEEPALIVE_RACING_CLIENTS; idx++) {
+		if (keepalive_client_was_reset (kept[idx].fd)) kept_resets += 1;
+		keepalive_client_end (&kept[idx]);
+
+		if ((fresh[idx] > -1) && keepalive_client_was_reset (fresh[idx])) fresh_resets += 1;
+		if (fresh[idx] > -1) (void) close (fresh[idx]);
+	}
+
+	// a kept connection is never reset
+	test_check_unsigned_eq (kept_resets, 0, "a request of a kept connection was reset while the cerver stopped");
+
+	keepalive_server_join (server);
+
+	keepalive_server_end (server);
+
+	return fresh_resets;
+
+}
+
+// a request that arrives while the cerver stops, in a connection that it kept or in a new one, is answered, or its
+// connection is closed or refused: it is not reset (a proxy does not retry a POST that was reset), except a new
+// connection that the kernel completes at the moment that the sockets stop listening
+static void test_keepalive_drain_racing (void) {
+
+	unsigned int resets = 0;
+	for (unsigned int round = 0; round < KEEPALIVE_RACING_ROUNDS; round++) resets += keepalive_racing_round ();
+
+	if (resets > KEEPALIVE_RACING_RESETS_MAX) (void) fprintf (stderr, "%u new connections were reset\n", resets);
+
+	test_check (resets <= KEEPALIVE_RACING_RESETS_MAX, "the new connections were reset while the cerver stopped");
+
+}
+
 // a request that is being handled when the cerver stops is answered completely,
 // and its connection is closed after it
 static void test_keepalive_drain_request (void) {
@@ -1655,6 +1748,7 @@ static void keepalive_tests_connections (void) {
 	test_run (test_keepalive_upgrade);
 	test_run (test_keepalive_disabled);
 	test_run (test_keepalive_drain_idle);
+	test_run (test_keepalive_drain_racing);
 	test_run (test_keepalive_drain_request);
 	test_run (test_keepalive_drain_partial);
 

@@ -3,6 +3,65 @@
 The changes of each version that can break code, binaries or peers built with the version before it, the newest first.
 Unlike `CHANGELOG.md`, which only has the current version, every entry stays here.
 
+## 3.0b-14 (from 3.0b-13)
+
+The core of the Release 1.9.1, the settings of a group and of an endpoint that were missing, and what the review
+of the 3.0b-13 left (the deferred requests that nobody completes, a cerver that stops while requests arrive, the
+installed headers). What changes for code of the 3.0b-13:
+
+- **Eight public functions have the `cerver_http_` prefix:** `http_tree_print ()`, `http_tree_get_n_endpoints ()`,
+  `http_tree_path_validate ()`, `http_route_methods_string ()`, `http_header_print ()`,
+  `http_headers_buffer_find ()`, `http_parser_lenient_string ()` and `http_parser_lenient_description ()` are now
+  `cerver_http_tree_print ()`, `cerver_http_tree_get_n_endpoints ()`, `cerver_http_tree_path_validate ()`,
+  `cerver_http_route_methods_string ()`, `cerver_http_header_print ()`, `cerver_http_headers_buffer_find ()`,
+  `cerver_http_parser_lenient_string ()` and `cerver_http_parser_lenient_description ()`; the old names are gone
+  from `libcerver.so`
+- **No function returns a `const` value:** `cerver_http_origin_get_len ()`, `cerver_http_jwt_get_bearer_len ()`,
+  `cerver_http_jwt_get_json_len ()` and `cerver_http_header_with_string ()` return `int`, `size_t` and
+  `CerverHttpHeader` (a code built with `-Wextra -Werror` had a warning for each one). The ABI does not change
+- **The functions of the internal headers of `src/` that `libcerver.so` exports are `CERVER_PRIVATE`** (they were
+  `CERVER_EXPORT` or `CERVER_PUBLIC`): they are for the internal methods of cerver and the tests that read the
+  internal headers, not an API
+- **A deferred request that is not completed before its request timeout is answered:**
+  - its client gets a 503, or a 504 when it waited for the verdict of its authentication, when nobody started to
+    write its response;
+  - its socket is shut down, as before;
+  - `cerver_http_context_complete ()` and `cerver_http_context_authentication_complete ()` return 1 for it (before:
+    0) and still end it;
+  - the same happens to the deferred requests that are not completed when the drain of a cerver that stops ends;
+  - a thread that writes the response after its loop answered it fails (`ETIMEDOUT`)
+- **A cerver with `CERVER_HANDLER_TYPE_EVENTS` that stops stops listening in all its sockets at once:**
+  `cerver_stop_request ()` shuts down, with the socket of the cerver, the `SO_REUSEPORT` sockets of its event loops
+  (before, only the first one). A client that connects while the cerver drains is refused and tries another server,
+  instead of waiting in the queue of a loop that resets it when it ends
+- **The directory of the uploads of a request of an event loop is named and created by the thread of the pool that
+  parses its body**, with its first bytes (before: by the loop, while it parsed the headers). The method of
+  `cerver_http_set_uploads_dirname_generator ()` runs in that thread
+- **`cerver_update_uptime ()` is deprecated:** nothing in cerver calls it, and the metrics compute the uptime for
+  each response too (`cerver_uptime_seconds`)
+- **`HttpConnection`, `HttpReceive`, `HttpRouteSettings` and `HttpClientPool` (internal) have new fields:** the code
+  that reads the internal headers of `src/` is built again
+
+**New** (nothing to migrate):
+
+- **The settings of a group and of an endpoint** (`cerver/http/routes/tree.h`), each one inherited on its own from
+  the nearest group that set it, the one of the cerver when nobody did:
+  - the request and the send timeouts: `cerver_http_group_set_request_timeout_milliseconds ()`,
+    `cerver_http_group_set_send_timeout_milliseconds ()`;
+  - the origins of the CORS and of the Origin check of WebSocket: `cerver_http_group_add_origin ()`;
+  - the verification of the JWT of a bearer authentication: `cerver_http_group_set_jwt_key ()`, `_jwt_max_size ()`,
+    `_jwt_require_expiration ()`, `_jwt_leeway_seconds ()`, `_jwt_issuer ()`, `_jwt_subject ()` and
+    `_jwt_audience ()`;
+  - the uploads: `cerver_http_group_set_uploads_path ()`, `_uploads_dirname_generator ()` and
+    `_uploads_filename_generator ()`;
+  - and the `cerver_http_endpoint_*` of each one.
+- **The HTTP client remembers the addresses of a name** for 2^16 ms in each event loop, and
+  `cerver_http_client_delete ()` waits for the longest request timeout of the requests that were sent
+- **A start that fails logs its errno:** `cerver_start ()` logs `cerver_start () of cerver <name> failed - errno N`
+  for every step that fails, also the ones that did not log anything
+- **The core of the Release 1.9.1:** `client_connect_to_cerver ()` and the direct requests of a client keep their
+  connection when the read of their response fails (`include/cerver/client/connect.h`, `requests.h`)
+
 ## 3.0b-13 (from 3.0b-12)
 
 The second part of L5 of `roadmap.md`, the asynchronous half: deferred responses, an authentication that asks
