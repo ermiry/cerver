@@ -70,6 +70,8 @@ static const char *client_custom_name = { "X-Custom:" };
 
 static const char *client_text_body = { "hello" };
 
+static const char *client_test_resolved_host = { "localhost" };
+
 static const char *client_text_response = {
 	"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 5\r\n\r\nhello"
 };
@@ -1168,7 +1170,20 @@ static void test_client_resolve (void) {
 	client_server_last_request (server, sent);
 	test_check_str_eq (sent, expected, NULL);
 
+	// the loop remembers the addresses of the name, since the 3.0b-14: the next request does not look for them
+	const HttpClientDnsEntry *entry = &client->pools[0].dns[0];
+	test_check_str_eq (entry->host, client_test_resolved_host, NULL);
+	test_check_unsigned_eq (entry->port, server->port, NULL);
+	test_check (entry->n_addresses > 0, "the addresses of the name were not remembered");
+	test_check_unsigned_eq (client->pools[0].dns_next, 1, NULL);
+
+	client_test_get (client, url, CERVER_HTTP_CLIENT_ERROR_NONE, CLIENT_TEST_STATUS_OK, client_text_body);
+	test_check_unsigned_eq (client->pools[0].dns_next, 1, "the same name took another entry");
+
 	client_test_get (client, "http://name.that.does.not.exist.invalid/", CERVER_HTTP_CLIENT_ERROR_RESOLVE, 0, NULL);
+
+	// a name without addresses is not remembered
+	test_check_unsigned_eq (client->pools[0].dns_next, 1, "a name without addresses was remembered");
 
 	cerver_http_client_delete (client);
 
