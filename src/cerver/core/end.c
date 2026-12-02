@@ -160,7 +160,7 @@ void cerver_stop_request (Cerver *cerver) {
 	const int saved_errno = errno;
 
 	if (cerver) {
-		__atomic_store_n (&cerver->stop_requested, true, __ATOMIC_SEQ_CST);
+		const bool first = !__atomic_exchange_n (&cerver->stop_requested, true, __ATOMIC_SEQ_CST);
 
 		cerver_set_running (cerver, false);
 
@@ -170,6 +170,12 @@ void cerver_stop_request (Cerver *cerver) {
 		if (sock >= 0) {
 			(void) shutdown (sock, SHUT_RDWR);
 		}
+
+		// the other sockets of the event loops stop listening at the same time: a client that connects now is
+		// refused and tries another server, it is not left in a queue that is reset when its loop ends. Only the
+		// first stop: the loops close their sockets after it, and a later one could take another socket that
+		// received the same fd
+		if (first) event_loop_group_stop_listening (cerver);
 
 		cerver_stop_wake_threads (cerver);
 	}

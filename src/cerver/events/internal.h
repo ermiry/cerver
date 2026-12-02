@@ -1219,6 +1219,18 @@ CERVER_PRIVATE unsigned int event_loop_group_deferred (const struct _Cerver *cer
 
 /**
  * @internal
+ * @brief The sockets that the loops of a cerver own (`SO_REUSEPORT`, all but the one of the cerver) stop listening:
+ * a client that connects from now on is refused, instead of waiting in a queue that is reset when its loop ends.
+ *
+ * @param[in] cerver the cerver, it can have no loops
+ * @note For the internal methods of cerver.
+ * @threadsafety Safe from any thread and from a signal handler: it only reads and calls shutdown ().
+ * @since 3.0b-14
+ */
+CERVER_HIDDEN void event_loop_group_stop_listening (const struct _Cerver *cerver);
+
+/**
+ * @internal
  * @brief The connections of all the loops of a cerver that wait for a place in the pool of a lane.
  *
  * @param[in] cerver the cerver
