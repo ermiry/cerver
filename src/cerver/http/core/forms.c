@@ -633,11 +633,13 @@ static const char *http_receive_mpart_saved_name (
 
 	const char *name = multi_part->filename;
 
-	if (http_receive->http_cerver->uploads_filename_generator) {
+	const CerverHttpHandler filename_generator = http_receive_uploads_filename_generator (http_receive);
+
+	if (filename_generator) {
 		multi_part->generated_filename_len = 0;
 		multi_part->generated_filename[0] = '\0';
 
-		http_receive->http_cerver->uploads_filename_generator (http_receive);
+		filename_generator (http_receive);
 
 		if (multi_part->generated_filename_len > 0) {
 			name = multi_part->generated_filename;
@@ -655,25 +657,37 @@ static const char *http_receive_mpart_saved_name (
 
 }
 
+// the request has a directory for its files: the one of its endpoint, of its groups or of its cerver
+static bool http_receive_mpart_saves_files (const HttpReceive *http_receive) {
+
+	size_t uploads_path_len = 0;
+	(void) http_receive_uploads_path (http_receive, &uploads_path_len);
+
+	return uploads_path_len > 0;
+
+}
+
 // sets the path where the part is saved, inside the uploads path and the request's directory
 // returns 0 on success, 1 if the path does not fit
 static int http_receive_mpart_saved_filename (
 	HttpReceive *http_receive, MultiPart *multi_part
 ) {
 
-	const HttpCerver *http_cerver = http_receive->http_cerver;
 	const HttpRequest *request = http_receive->request;
+
+	size_t uploads_path_len = 0;
+	const char *uploads_path = http_receive_uploads_path (http_receive, &uploads_path_len);
 
 	const char *name = http_receive_mpart_saved_name (http_receive, multi_part);
 
 	const int written = (request->dirname_len > 0) ?
 		snprintf (
 			multi_part->saved_filename, HTTP_MULTI_PART_SAVED_FILENAME_SIZE,
-			"%s/%s/%s", http_cerver->uploads_path, request->dirname, name
+			"%s/%s/%s", uploads_path, request->dirname, name
 		) :
 		snprintf (
 			multi_part->saved_filename, HTTP_MULTI_PART_SAVED_FILENAME_SIZE,
-			"%s/%s", http_cerver->uploads_path, name
+			"%s/%s", uploads_path, name
 		);
 
 	const bool fits = (written > 0) && (written < HTTP_MULTI_PART_SAVED_FILENAME_SIZE);
@@ -739,7 +753,7 @@ int http_receive_handle_mpart_headers_completed (CerverHttpMultipart *parser) {
 				// the parts of the request are of the application: its file is not saved
 				if (callbacks) return http_receive_mpart_streamed_start (http_receive, multi_part, callbacks);
 
-				if (http_receive->http_cerver->uploads_path_len > 0) {
+				if (http_receive_mpart_saves_files (http_receive)) {
 					if (http_receive_mpart_saved_filename (http_receive, multi_part)) {
 						return http_receive_mpart_file_failed (
 							http_receive, multi_part, "name", ENAMETOOLONG
@@ -848,6 +862,10 @@ int http_receive_handle_mpart_body (
 ) {
 
 	if (http_receive_check_body_size (http_receive, length)) return HTTP_RECEIVE_PARSER_STOP;
+
+	// the directory of its uploads is created here, in the thread that parses the body, not in its event loop
+	const int prepared = http_receive_uploads_directory_prepare (http_receive);
+	if (prepared) return http_receive_parser_result (prepared);
 
 	const size_t parsed = cerver_http_multipart_execute (
 		http_receive->mpart_parser, at, length

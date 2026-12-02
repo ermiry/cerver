@@ -190,7 +190,16 @@ typedef enum HttpConnectionDeferred {
 	/** @internal @brief The handler returned: the request waits, without a thread, for who completes it. */
 	HTTP_CONNECTION_DEFERRED_WAITING		= 2,
 	/** @internal @brief The request was completed before its handler returned: it ends when it returns. */
-	HTTP_CONNECTION_DEFERRED_COMPLETED		= 3
+	HTTP_CONNECTION_DEFERRED_COMPLETED		= 3,
+	/**
+	 * @internal
+	 * @brief Nobody completed the request before its request timeout or the end of the drain: its loop answered its
+	 * client and shut its socket down. The request and its memory are still of who completes it, who is told that
+	 * it was late, and its connection ends then.
+	 *
+	 * @since 3.0b-14
+	 */
+	HTTP_CONNECTION_DEFERRED_ABANDONED		= 4
 
 } HttpConnectionDeferred;
 
@@ -284,6 +293,14 @@ struct HttpConnection {
 	u64 request_deadline;
 	/** @internal @brief The deadline of its headers. */
 	u64 headers_deadline;
+	/**
+	 * @internal
+	 * @brief The milliseconds of the loop when its request started: the request timeout of its endpoint counts from
+	 * there.
+	 *
+	 * @since 3.0b-14
+	 */
+	u64 request_started;
 
 	/** @internal @brief The connection of the cerver: its socket, its address and its stats. */
 	Connection *peer;
@@ -310,6 +327,14 @@ struct HttpConnection {
 	size_t output_queued;
 	/** @internal @brief A send failed, nothing more is sent and the connection ends; atomic: its loop sets it, the thread that writes reads it. */
 	bool output_failed;
+	/**
+	 * @internal
+	 * @brief Who writes the response of its request: nobody yet, its handler or who completes it, or its loop, that
+	 * answers a deferred request that nobody completed. Atomic: the first one that writes takes it.
+	 *
+	 * @since 3.0b-14
+	 */
+	unsigned int output_owner;
 	/** @internal @brief The errno of the send that failed; atomic, like #output_failed. */
 	int output_error;
 	/**
@@ -486,6 +511,20 @@ CERVER_HIDDEN void http_connection_timeout (HttpConnection *connection);
 
 /**
  * @internal
+ * @brief The request of a connection was matched with an endpoint: its request timeout counts from the start of the
+ * request with the one of the endpoint, and its response has the send timeout of the endpoint; the ones that the
+ * endpoint and its groups did not set stay the ones of the cerver.
+ *
+ * @param[in,out] connection the connection, in its loop, before any byte of the response was sent
+ * @param[in] endpoint the endpoint, with its resolved settings
+ * @since 3.0b-14
+ */
+CERVER_HIDDEN void http_connection_endpoint_timeouts (
+	HttpConnection *connection, const struct _HttpEndpoint *endpoint
+);
+
+/**
+ * @internal
  * @brief Handles a connection that the thread that ran its job gave back to its loop.
  *
  * @param[in,out] connection the connection
@@ -511,6 +550,20 @@ CERVER_HIDDEN u8 http_connection_defer (HttpConnection *connection);
  * @return true while the request waits for who completes it
  */
 CERVER_HIDDEN bool http_connection_is_deferred (const HttpConnection *connection);
+
+/**
+ * @internal
+ * @brief The loop of a connection gives up on the request that waits for who completes it: when nobody started to
+ * write its response, its client is answered with 503, or with 504 when it waited for the verdict of its
+ * authentication; what is written of its response from then on fails, and its socket is shut down. The request
+ * ends when it is completed.
+ *
+ * @param[in,out] connection the connection, in its loop
+ * @return true when the request waited and its client was answered, false when it did not wait or a part of its
+ * response was already written (its client is only cut)
+ * @since 3.0b-14
+ */
+CERVER_HIDDEN bool http_connection_abandon (HttpConnection *connection);
 
 /**
  * @internal
@@ -565,7 +618,8 @@ CERVER_HIDDEN bool http_connection_is_in_loop (const HttpConnection *connection)
  *
  * @param[in,out] connection the connection
  * @retval 0 the request was completed, or it will be when its handler returns
- * @retval 1 its response was not deferred, or it was already completed
+ * @retval 1 its response was not deferred or it was already completed; also a request that its loop gave up on
+ * (http_connection_abandon ()), that ends now
  * @threadsafety Any thread, once for each deferred response.
  */
 CERVER_HIDDEN u8 http_connection_complete (HttpConnection *connection);

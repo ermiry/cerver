@@ -269,12 +269,16 @@ CERVER_EXPORT int cerver_http_context_socket (
  * @retval 1 a NULL context, a call that is not made from the handler of the request, or a response that was
  * already deferred
  * @warning **A deferred request must be completed, once:** its connection and its memory are kept until then, also
- * when its client left, and a cerver that stops waits for it (its drain timeout).
- * @warning A request that is not completed before its request timeout (cerver_http_set_request_timeout ()) loses
- * its client: its connection is shut down and what is written of its response after that fails. It still has to be
- * completed. cerver_http_context_client_is_gone () tells it.
+ * when its client left or its event loop gave up on it, and a cerver that stops waits for it (its drain timeout).
+ * @warning A request that is not completed before its request timeout (cerver_http_set_request_timeout (), or the
+ * one of its endpoint) is given up by its event loop: its client is answered with 503 when nobody started to write
+ * its response (a client whose response was started is only cut), its socket is shut down and what is written of
+ * the response after that fails. So are the ones that are not completed when the drain of a cerver that stops ends.
+ * cerver_http_context_client_is_gone () tells it; cerver_http_context_complete () returns 1 for it and must still be
+ * called: the request and its connection end then.
  * @threadsafety The thread that runs the handler of the request.
  * @since 3.0b-13
+ * @since 3.0b-14 the client of a request that is not completed in time is answered with 503
  */
 CERVER_EXPORT u8 cerver_http_context_defer (CerverHttpContext *context);
 
@@ -288,7 +292,9 @@ CERVER_EXPORT u8 cerver_http_context_defer (CerverHttpContext *context);
  * @param[in,out] context the context of the deferred request
  * @retval 0 the request was completed; when its handler has not returned yet, it ends when it does
  * @retval 1 a NULL context, or a request whose response is not deferred or that was already completed; also a
- * request that waits for the verdict of its authentication (cerver_http_context_authentication_complete ())
+ * request that waits for the verdict of its authentication (cerver_http_context_authentication_complete ()), and
+ * one that its event loop gave up on (cerver_http_context_defer ()), that ends now: what was written for it is not
+ * sent
  * @threadsafety Any thread, also the handler of the request before it returns; one call for each deferred response.
  * A response is written by one thread at a time.
  * @since 3.0b-13
@@ -323,12 +329,16 @@ CERVER_EXPORT u8 cerver_http_context_complete (CerverHttpContext *context);
  * @retval 1 a NULL context, a call that is not made from the authentication handler of the request, or a verdict
  * that was already deferred
  * @warning **A deferred verdict must be given, once:** the connection and the memory of the request are kept until
- * then, also when its client left, and a cerver that stops waits for it (its drain timeout).
- * @warning A request whose verdict is not given before its request timeout (cerver_http_set_request_timeout ())
- * loses its client: its connection is shut down, and the request is rejected when its verdict is given, whatever
- * it is.
+ * then, also when its client left or its event loop gave up on it, and a cerver that stops waits for it (its drain
+ * timeout).
+ * @warning A request whose verdict is not given before its request timeout (cerver_http_set_request_timeout (), or
+ * the one of its endpoint), or when the drain of a cerver that stops ends, is given up by its event loop: its client
+ * is answered with 504 when nobody started to write a response for it, and its socket is shut down.
+ * cerver_http_context_authentication_complete () returns 1 for it and must still be called: the request ends then,
+ * rejected whatever the verdict.
  * @threadsafety The thread that runs the authentication handler of the request.
  * @since 3.0b-13
+ * @since 3.0b-14 a verdict that is not given in time is answered with 504 by the event loop
  */
 CERVER_EXPORT u8 cerver_http_context_authentication_defer (CerverHttpContext *context);
 
@@ -342,7 +352,8 @@ CERVER_EXPORT u8 cerver_http_context_authentication_defer (CerverHttpContext *co
  * @param[in,out] context the context of the request
  * @param[in] authenticated true when the request is authenticated, false to reject it
  * @retval 0 the verdict was given
- * @retval 1 a NULL context, or a request whose verdict is not deferred or was already given
+ * @retval 1 a NULL context, or a request whose verdict is not deferred or was already given; also a request that
+ * its event loop gave up on (cerver_http_context_authentication_defer ()), that ends now
  * @threadsafety Any thread, also the authentication handler of the request before it returns; one call for each
  * deferred verdict.
  * @since 3.0b-13

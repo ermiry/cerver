@@ -339,6 +339,13 @@ struct _HttpReceive {
 
 	/** @brief The request created the directory of its uploads, it is removed if it ends empty. */
 	bool upload_directory_created;
+	/**
+	 * @brief The directory of the uploads of a request whose body a thread of a pool parses is named and created by
+	 * that thread, with the first bytes of its body: its event loop never waits for the disk.
+	 *
+	 * @since 3.0b-14
+	 */
+	bool upload_directory_pending;
 
 	/** @brief The bytes of the body, for the limits. */
 	size_t body_size;
