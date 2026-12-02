@@ -31,6 +31,7 @@
 #include "cerver/connection/registry.h"
 #include "cerver/core/cerver.h"
 #include "cerver/core/end.h"
+#include "cerver/core/serialization.h"
 #include "cerver/core/start.h"
 #include "cerver/files/cerver.h"
 #include "cerver/files/files.h"
@@ -1238,6 +1239,32 @@ static CerverHandlerError cerver_packet_handler_check_version (
 
 }
 
+// the stats of the cerver go to the connection that asked for them
+static void cerver_stats_send (const Packet *request) {
+
+	Packet *stats = cerver_stats_packet_generate (request->cerver);
+	if (stats) {
+		packet_set_network_values (stats, request->cerver, request->client, request->connection, NULL);
+		(void) packet_send (stats, 0, NULL, false);
+
+		packet_delete (stats);
+	}
+
+}
+
+// a cerver only answers the stats requests of its clients, when they are enabled (cerver_set_stats_requests ()),
+// any other cerver packet from a client is not handled
+static void cerver_packet_handler_cerver (Packet *packet) {
+
+	const bool answered = (packet->header.request_type == CERVER_PACKET_TYPE_STATS)
+		&& packet->cerver->stats_requests;
+
+	if (answered) cerver_stats_send (packet);
+
+	packet_delete (packet);
+
+}
+
 static CerverHandlerError cerver_packet_handler_actual (
 	Packet *packet
 ) {
@@ -1247,8 +1274,11 @@ static CerverHandlerError cerver_packet_handler_actual (
 	switch (packet->header.packet_type) {
 		// a cerver does not handle these packets from a client, they were leaked
 		case PACKET_TYPE_NONE:
-		case PACKET_TYPE_CERVER:
 			packet_delete (packet);
+			break;
+
+		case PACKET_TYPE_CERVER:
+			cerver_packet_handler_cerver (packet);
 			break;
 
 		case PACKET_TYPE_CLIENT: {
