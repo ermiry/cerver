@@ -142,6 +142,27 @@ unsigned int client_request_to_cerver_async (
 
 }
 
+// the stats come back like any other packet of the connection, as CLIENT_EVENT_CERVER_STATS
+unsigned int client_request_cerver_stats (
+	Client *client, Connection *connection
+) {
+
+	unsigned int retval = 1;
+
+	Packet *request = (client && connection) ?
+		packet_generate_request (PACKET_TYPE_CERVER, CERVER_PACKET_TYPE_STATS, NULL, 0) : NULL;
+
+	if (request) {
+		packet_set_network_values (request, NULL, client, connection, NULL);
+		retval = packet_send (request, 0, NULL, false) ? 1 : 0;
+
+		packet_delete (request);
+	}
+
+	return retval;
+
+}
+
 #pragma endregion
 
 #pragma region files
