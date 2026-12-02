@@ -1,0 +1,25 @@
+FROM golang:1.24 AS h2spec
+
+ARG H2SPEC_VERSION=v2.6.0
+
+RUN git clone --depth 1 --branch ${H2SPEC_VERSION} https://github.com/summerwind/h2spec.git /opt/h2spec
+WORKDIR /opt/h2spec
+RUN CGO_ENABLED=0 go build -ldflags "-X main.VERSION=${H2SPEC_VERSION} -X main.COMMIT=$(git rev-parse --short HEAD)" -o /opt/h2spec/bin/h2spec ./cmd/h2spec
+
+FROM gcc:16.2
+
+ARG SANITIZER=''
+ARG WERROR=1
+
+RUN apt-get update && apt-get install -y libssl-dev libcurl4-openssl-dev zlib1g-dev curl openssl nghttp2-client python3 python3-h2 && apt-get clean
+
+COPY --from=h2spec /opt/h2spec/bin/h2spec /usr/local/bin/h2spec
+
+WORKDIR /opt/cerver
+
+COPY . .
+RUN make clean && make TYPE=test SANITIZER=${SANITIZER} WERROR=${WERROR} -j4 && make TYPE=test SANITIZER=${SANITIZER} WERROR=${WERROR} -j4 examples
+
+ENV LD_LIBRARY_PATH=/opt/cerver/bin
+
+CMD ["bash", "test/http2/run.sh"]

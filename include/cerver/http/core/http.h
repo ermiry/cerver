@@ -788,6 +788,14 @@ struct _HttpCerver {
 	 */
 	size_t n_pool_read_requests;
 
+	/**
+	 * @brief The settings and the stats of HTTP/2 of a cerver that serves it, NULL when it does not; set with
+	 * http_cerver_set_http2 (), only cerver reads them.
+	 *
+	 * @since 2.1b-26
+	 */
+	struct Http2Server *http2;
+
 };
 
 /** @brief The HTTP data of a web cerver, see struct _HttpCerver. */

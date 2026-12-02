@@ -55,6 +55,7 @@
 #include "cerver/http/core/handler.h"
 #include "cerver/http/core/http.h"
 #include "cerver/http/core/internal.h"
+#include "cerver/http/http2/internal.h"
 #include "cerver/http/responses/response.h"
 #include "cerver/http/websockets/internal.h"
 #include "cerver/http/websockets/websocket.h"
@@ -2668,6 +2669,28 @@ static void cerver_receive_http_unavailable (CerverReceive *cr) {
 
 }
 
+// a connection of a cerver that serves HTTP/2 speaks it when its handshake of TLS chose it in its ALPN,
+// and without TLS when its first bytes are the preface of HTTP/2; only before its first request:
+// a connection that came back from the thpool already speaks HTTP/1.1
+static bool cerver_receive_http_is_http2 (const CerverReceive *cr) {
+
+	const HttpCerver *http_cerver = (const HttpCerver *) cr->cerver->cerver_data;
+
+	bool http2 = false;
+
+	if (http_cerver->http2 && !cr->n_requests) {
+		const unsigned int timeout = http_cerver->headers_timeout ?
+			http_cerver->headers_timeout : HTTP_CERVER_DEFAULT_HEADERS_TIMEOUT_MILLISECONDS;
+
+		http2 = cr->socket->tls ?
+			tls_connection_alpn_is (cr->socket->tls, HTTP2_ALPN_PROTOCOL) :
+			http2_preface_peek (cr->socket->sock_fd, timeout);
+	}
+
+	return http2;
+
+}
+
 // a cerver closes the connection after its request, so one request is expected:
 // the socket is read until the request ends, then the request is logged and counted,
 // and the connection is dropped or handed to its WebSocket
@@ -2679,6 +2702,12 @@ static void *cerver_receive_http (void *cerver_receive_ptr) {
 	// the handshake of TLS runs once, in the first thread that takes the connection
 	if (cr->cerver->tls && !cerver_tls_accept (cr->cerver, cr->socket)) {
 		cerver_receive_http_handshake_failed (cr);
+		return NULL;
+	}
+
+	// a connection of HTTP/2 is read by a thread of its own from now on, that owns it
+	if (cerver_receive_http_is_http2 (cr)) {
+		if (!http2_connection_start (cr)) cerver_receive_http_unavailable (cr);
 		return NULL;
 	}
 

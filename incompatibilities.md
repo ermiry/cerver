@@ -3,6 +3,34 @@
 The changes of each version that can break code, binaries or peers built with the version before it, the newest first.
 Unlike `CHANGELOG.md`, which only has the current version, every entry stays here.
 
+## 2.1b-26 (from 2.1b-25)
+
+HTTP/2 in the threads of a cerver (RFC 9113 with HPACK, RFC 7541), written by cerver. A cerver only serves it when
+`http_cerver_set_http2 ()` asks for it, so a cerver that does not call it answers the same bytes as before; what
+changes for every application is the size of two public structures.
+
+- **`HttpCerver` and `HttpReceive` are larger**: `HttpCerver::http2` (the settings and the stats of HTTP/2 of the
+  cerver) and `HttpReceive::http2` (the stream that carries the request) are new fields at their end. Code that
+  allocates them by itself or that was built against the headers of the 2.1b-25 must be built again
+- **`Http2ResponseSink` and the other types of `cerver/http/http2/` are new**: the packages `http2`, `frame`,
+  `stream`, `hpack`, `huffman`, `headers` and `bridge` export their methods (`http2_*`)
+- **A cerver with CERVER_HANDLER_TYPE_EVENTS that was asked for HTTP/2 does not start**, and neither does a web cerver
+  with TLS whose own ALPN (`tls_settings_set_alpn ()`) offers `h2` without `http_cerver_set_http2 ()`: before, that
+  cerver chose `h2` in its handshake and then spoke HTTP/1.1 in the connection
+- **A web cerver with TLS that serves HTTP/2 and has no ALPN of its own offers `h2,http/1.1`**, it offered
+  `http/1.1`. One with an ALPN of its own keeps it as it is
+- **A cerver without TLS that serves HTTP/2 looks at the first bytes of each new connection** before its first
+  request (`MSG_PEEK`): one that starts with `PRI * HTTP/2.0` is a connection of HTTP/2, it was answered with 505.
+  The connections of a cerver that does not serve HTTP/2 are read as before, and their preface is still a 505
+- **The handler of a request of HTTP/2 sees a request of HTTP/1.1**: its stream is written as one (the `:authority`
+  is its `Host`, its `cookie` fields are one header, a body without `content-length` is chunked), so the request
+  is whole in memory before its handler runs, up to `Http2Settings::max_request_size` (a larger one is answered
+  with 413), and its trailers are checked and not given to the handler. `http_receive_is_client_gone ()` and
+  `http_receive_get_client_state ()` answer for the stream: its client is gone when it reset the stream or its
+  connection ended
+- **`http_response_stream_end_with_trailers ()` is new** (`cerver/http/responses/stream.h`): the trailers of a
+  streamed response, after the last chunk in HTTP/1.1 and as the header block that ends the stream in HTTP/2
+
 ## 2.1b-25 (from 2.1b-24)
 
 The core of the 1.9.1 of `core`, the fixes of HTTP of the 2.0b-78 and the backlog of the 2.1b-22 to the 2.1b-24. The

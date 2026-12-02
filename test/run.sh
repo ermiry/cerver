@@ -68,6 +68,8 @@ fi
 
 run ./test/bin/http
 
+run ./test/bin/http2
+
 run_models ./test/bin/websockets
 
 run ./test/bin/json

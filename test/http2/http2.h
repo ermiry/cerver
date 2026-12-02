@@ -1,0 +1,22 @@
+#ifndef _CERVER_TESTS_HTTP2_H_
+#define _CERVER_TESTS_HTTP2_H_
+
+/*** units ***/
+
+extern void http2_tests_huffman (void);
+
+extern void http2_tests_hpack (void);
+
+extern void http2_tests_frame (void);
+
+extern void http2_tests_stream (void);
+
+extern void http2_tests_headers (void);
+
+extern void http2_tests_bridge (void);
+
+/*** server ***/
+
+extern void http2_tests_server (void);
+
+#endif

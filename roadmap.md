@@ -1385,6 +1385,55 @@ RFC 7541 (Apéndice B), los streams y el control de flujo. Sin server push. Tamb
 - **Rendimiento:** req/s y asignaciones por petición en h2 (meta: las mismas que HTTP/1.1 con keep-alive) y por stream.
 - **Gate:** el de §5 más h2spec en verde, el fuzz de 30 min por target nuevo y los tests de §4.9.4.
 
+#### 4.9.6 Lo que hizo F9a, el servidor (2.1b-26)
+
+El servidor de HTTP/2 sobre hilos, h2c con prior knowledge y h2 por ALPN, encendido por cerver con
+`http_cerver_set_http2 ()`. Lo que cambió frente a §4.9.2:
+
+- **Cada stream se traduce a HTTP/1.1** (el usuario, 2026-11-24): la petición de un stream se valida con las reglas
+  de la RFC 9113 §8 y se escribe en memoria como una petición de HTTP/1.1 (`bridge.c`, `Http2RequestWriter`), que
+  lee un `HttpReceive` normal con llhttp; los bytes de la respuesta de HTTP/1.1 que manda el handler se leen de
+  vuelta (`Http2ResponseReader`, llhttp en modo respuesta) y salen como HEADERS y DATA. Ningún sitio de la respuesta
+  se reescribió por protocolo: el receive lleva su stream (`HttpReceive::http2`) y solo cambian el envío, el archivo
+  (lectura + DATA en lugar de `sendfile ()`), el `100 Continue` (no se manda) y el cierre de la conexión (no se
+  cierra). **El receive con protocolo, sin traducción, va con F9b.**
+- **Lo que esa forma deja fuera hasta F9b:** la petición se guarda entera antes de su handler, hasta
+  `Http2Settings::max_request_size` (2^24; una mayor es un 413 de la conexión), también las subidas; los trailers de
+  la petición se validan y no llegan al handler; el límite de body de un endpoint no aplica antes de guardarla.
+- **Archivos:** `http2.{h,c}` (los ajustes, las stats y el encendido; no hay `settings.c`), `connection.c`,
+  `bridge.{h,c}`, `frame`, `stream`, `hpack`, `huffman`, `headers` e `internal.h`. No hay `priority.c` ni
+  `client.c`.
+- **Un hilo por conexión** en `connection_threads`, que lee los frames, decodifica HPACK y lleva la tabla de streams
+  y las ventanas; **las peticiones de una conexión esperan su turno en una cola propia** y solo la mitad de los
+  hilos del thpool (uno al menos) atiende a una misma conexión, así que un cliente con muchos streams no le quita
+  el pool a las demás; las que esperan cuentan contra `SETTINGS_MAX_CONCURRENT_STREAMS`.
+- **La escritura:** el hilo del handler arma los frames de su respuesta y los manda con el write mutex del socket,
+  en un solo `sendmsg ()` cuando la respuesta llega en una llamada (HEADERS + DATA, con el fin del stream en el
+  último frame); espera la ventana de su cliente con el deadline de la respuesta, sin retener el socket.
+- **La detección:** con TLS, el ALPN del handshake (`tls_connection_alpn_is ()`); sin TLS, los primeros bytes de la
+  conexión se miran con `MSG_PEEK` antes de su primera petición. Un preface inválido sin TLS no se distingue de un
+  HTTP/1.1 malo y se contesta 400: es la única falla de h2spec, la 3.5/2 sin TLS, y `test/http2/run.sh` la espera.
+- **Los guardas:** EVENTS con HTTP/2 no arranca; `h2` en el ALPN propio sin encenderlo no arranca; con HTTP/2 y sin
+  ALPN propio el cerver ofrece `h2,http/1.1`.
+- **Los trailers de respuesta:** `http_response_stream_end_with_trailers ()`, después del último chunk en HTTP/1.1
+  y como el bloque de cabeceras que cierra el stream en HTTP/2.
+- **La cancelación del handler** (§25 #1 del backlog): `http_receive_is_client_gone ()` y
+  `http_receive_get_client_state ()` contestan por el stream; su cliente se fue cuando lo reseteó o cuando su
+  conexión terminó. Una petición reseteada mientras espera su turno no llega a su handler.
+- **Las defensas de §4.9.4:** los resets (los del cliente y los que provoca) y los frames de control (PING,
+  SETTINGS, PRIORITY, DATA y CONTINUATION vacíos) se cuentan por ventana de tiempo (`Http2Settings::abuse_window`,
+  `max_resets`, `max_control_frames`) y pasarse cierra con `ENHANCE_YOUR_CALM`; un bloque de cabeceras se limita
+  antes de decodificarlo y su lista decodificada contra `max_header_list_size` (431); el ACK de SETTINGS tiene su
+  timeout; una ventana en cero termina con el deadline de envío del stream.
+- **Las métricas:** `cerver_http2_*` (conexiones, streams, rechazados, reseteados, errores de stream y de conexión,
+  abuso) en la ruta de métricas, y `http_cerver_get_http2_stats ()`.
+- **Lo que no se hizo:** las prioridades de la RFC 9218 (se anuncia `SETTINGS_NO_RFC7540_PRIORITIES`; `PRIORITY` y
+  `PRIORITY_UPDATE` se leen y se ignoran: con un hilo por stream no hay un planificador que reparta la ventana) y
+  el doble `GOAWAY` del drenado (se manda uno, con el último stream que se tomó).
+- **Las pruebas:** `test/bin/http2` (las capas, el puente y `server.c`, un cerver real con un cliente de frames
+  crudos); `test/http2/run.sh` en `Dockerfile.http2` (h2spec en h2c y con TLS, curl, `h2load`, `nghttp` y las
+  sondas de los límites); `examples/web/http2.c`; los fuzzers `hpack` y `http2`.
+
 ### 4.10 Deprecación (2.1)
 
 - `http_route_*`, la capa de compatibilidad y THREADS para web registran un warning de obsoleto.

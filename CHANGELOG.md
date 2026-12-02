@@ -1,38 +1,44 @@
 ## General
-- Renamed the RequestMethod type to HttpRequestMethod
-- Updated the roadmap with the betas of HTTP/2 & this one
-- Updated the CLAUDE.md with the client faults & the frees
-- Added the changes of the 2.1b-25 to the incompatibilities
-
-## Client
-- Reading a cerver info without freeing the client connection
-- Keeping the connection of a request whose response fails
+- Updated the roadmap with what the 2.1b-26 did of HTTP/2
+- Updated the CLAUDE.md with the HTTP/2 code & its tests
+- Added the changes of the 2.1b-26 to the incompatibilities
 
 ## HTTP
-- Counting the limited & the timed out requests with atomics
-- Counting the multipart stats of the sizes only with the files
-- Computing the uptime of the admin info & of all its metrics
-- Sending the default headers of a cerver in all its responses
-- Serving every HTTP/1.x & reading a later minor as HTTP/1.1
-- Using a curl handle of every thread for its remote requests
+- Added the frames of HTTP/2 with their incremental parser
+- Added the Huffman code of HPACK with its table of codes
+- Added HPACK with its tables, its integers & its two coders
+- Added the states of a stream of HTTP/2 & its flow windows
+- Added the checks of the fields of a request & of its trailers
+- Added the bridge between a stream of HTTP/2 & HTTP/1.1
+- Added the settings & the stats of HTTP/2 of HTTP cervers
+- Added the connection of HTTP/2 with its thread & streams
+- Added the stream of HTTP/2 of a receive & cerver settings
+- Sending the response of a request of HTTP/2 by its stream
+- Added the trailers to the end of a streamed response body
+- Giving the connections that speak HTTP/2 to their threads
+- Added the metrics of HTTP/2 connections & their streams
+- Included the HTTP/2 headers in the HTTP umbrella header
+- Added an example of a web cerver that serves HTTP/2 too
 
 ## TLS
-- Never waiting in an event loop to give the TLS key to kTLS
+- Offering h2 in the ALPN of web cervers that serve HTTP/2
 
 ## Tests
-- Added tests of the connects & requests that cervers close
-- Watching the allocations & their frees in the faults binaries
-- Added a faults test for the client update thread that leaked
-- Registering the client tests in the main of the faults binary
-- Checking the sizes of the files of a multipart in its receives
-- Testing the uptime of the admin info & of the cerver metric
-- Testing the counters, the default headers & send timeouts
-- Scaling the idle timeout of disconnect & emptying uploads
-- Setting a headers timeout in the api cerver of the web pair
-- Requesting the api cerver of the web pairs after it was idle
-- Testing the HTTP/1.x versions & the ones that are rejected
-- Testing the connection that a thread keeps with its service
-- Added a larger certificate to the ones of the TLS unit tests
-- Testing an event loop with clients stuck in their handshake
-- Waiting for a closed WebSocket to leave its room in its test
-- Running autobahn with wss in events & the long fuzz of tls
+- Building the tests of HTTP/2 & running them with the units
+- Added unit tests of the Huffman code of HPACK of HTTP/2
+- Added unit tests of HPACK with the examples of RFC 7541
+- Added the unit tests of the frames of HTTP/2 in every split
+- Added unit tests of the states of a stream & of its windows
+- Added the unit tests of the checks of the fields of a stream
+- Added the unit tests of the bridge of HTTP/2 with HTTP/1.1
+- Added a client of raw frames of HTTP/2 to the server tests
+- Added the tests of cervers that serve HTTP/2 connections
+- Registered every test of HTTP/2 in the main of their binary
+- Added the faults tests of the allocations of HTTP/2 coders
+- Added a fuzzer of the blocks of HPACK with a seed corpus
+- Added a fuzzer of the HTTP/2 frames with its seed corpus
+- Running the fuzzers of HTTP/2 in the script & in scheduled
+- Added a Dockerfile with h2spec & nghttp2 for the h2 tests
+- Added the script that runs h2spec & the probes of HTTP/2
+- Fixed a test of TLS whose stuck clients read their answers
+- Suppressing a false positive of scan-build in HTTP/2 code

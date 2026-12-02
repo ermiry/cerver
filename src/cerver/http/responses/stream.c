@@ -22,6 +22,9 @@ static const size_t http_stream_chunk_end_length = 2;
 static const char http_stream_last_chunk[] = { HTTP_STREAM_LAST_CHUNK };
 static const size_t http_stream_last_chunk_length = sizeof (HTTP_STREAM_LAST_CHUNK) - 1;
 
+static const char http_stream_trailers_chunk[] = { HTTP_STREAM_TRAILERS_CHUNK };
+static const size_t http_stream_trailers_chunk_length = sizeof (HTTP_STREAM_TRAILERS_CHUNK) - 1;
+
 #define HTTP_STREAM_CHUNK_HEADER_FORMAT		"%zx\r\n"
 
 // the first version that has chunked transfer coding
@@ -145,39 +148,74 @@ u8 http_response_stream_write (
 
 }
 
+// the end of a chunked stream: its last chunk, followed by the lines of its trailers when it has them
+static u8 http_stream_send_end (const HttpReceive *http_receive, const HttpHeaders *trailers) {
+
+	size_t lines_length = 0;
+	const char *lines = trailers ? http_headers_lines (trailers, &lines_length) : NULL;
+
+	struct iovec parts[HTTP_STREAM_TRAILERS_PARTS];
+	int n_parts = 1;
+
+	parts[0].iov_base = (void *) http_stream_last_chunk;
+	parts[0].iov_len = http_stream_last_chunk_length;
+
+	if (lines && lines_length) {
+		parts[0].iov_base = (void *) http_stream_trailers_chunk;
+		parts[0].iov_len = http_stream_trailers_chunk_length;
+		parts[1].iov_base = (void *) lines;
+		parts[1].iov_len = lines_length;
+		parts[2].iov_base = (void *) http_stream_chunk_end;
+		parts[2].iov_len = http_stream_chunk_end_length;
+
+		n_parts = HTTP_STREAM_TRAILERS_PARTS;
+	}
+
+	return http_response_send_pieces (http_receive, parts, n_parts);
+
+}
+
+static u8 http_stream_end (HttpReceive *receive, const HttpHeaders *trailers) {
+
+	u8 retval = 1;
+
+	if (receive->stream.state == HTTP_STREAM_STATE_STARTED) {
+		receive->stream.state = HTTP_STREAM_STATE_ENDED;
+
+		retval = 0;
+		if (receive->stream.chunked && !http_stream_is_head (receive)) {
+			retval = http_stream_send_end (receive, trailers);
+
+			if (retval) receive->stream.state = HTTP_STREAM_STATE_FAILED;
+
+			// the last chunk is the end of the response
+			else receive->framed = true;
+		}
+	}
+
+	// ending a stream twice is not an error
+	else if (receive->stream.state == HTTP_STREAM_STATE_ENDED) {
+		retval = 0;
+	}
+
+	return retval;
+
+}
+
 u8 http_response_stream_end (
 	const HttpReceive *http_receive
 ) {
 
-	u8 retval = 1;
+	return http_receive ? http_stream_end ((HttpReceive *) http_receive, NULL) : 1;
 
-	HttpReceive *receive = (HttpReceive *) http_receive;
-	if (receive) {
-		if (receive->stream.state == HTTP_STREAM_STATE_STARTED) {
-			receive->stream.state = HTTP_STREAM_STATE_ENDED;
+}
 
-			retval = 0;
-			if (receive->stream.chunked && !http_stream_is_head (receive)) {
-				struct iovec part;
-				part.iov_base = (void *) http_stream_last_chunk;
-				part.iov_len = http_stream_last_chunk_length;
+u8 http_response_stream_end_with_trailers (
+	const HttpReceive *http_receive, const HttpResponse *trailers
+) {
 
-				retval = http_response_send_pieces (receive, &part, 1);
-
-				if (retval) receive->stream.state = HTTP_STREAM_STATE_FAILED;
-
-				// the last chunk is the end of the response
-				else receive->framed = true;
-			}
-		}
-
-		// ending a stream twice is not an error
-		else if (receive->stream.state == HTTP_STREAM_STATE_ENDED) {
-			retval = 0;
-		}
-	}
-
-	return retval;
+	return http_receive ?
+		http_stream_end ((HttpReceive *) http_receive, trailers ? &trailers->headers : NULL) : 1;
 
 }
 

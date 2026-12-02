@@ -97,6 +97,8 @@
 #define SERVER_STUCK_PAUSE_MILLISECONDS		(1 << 5)
 // the request is answered in less than this part of what the loop would wait for all the stuck clients
 #define SERVER_STUCK_WAIT_PART				2
+// what a read of the empty memory of a stuck client returns: nothing yet, to be tried again
+#define SERVER_STUCK_RETRY					(-1)
 
 static const unsigned char server_alpn_h2[] = { 2, 'h', '2' };
 static const unsigned char server_alpn_both[] = { 2, 'h', '2', 8, 'h', 't', 't', 'p', '/', '1', '.', '1' };
@@ -1127,7 +1129,14 @@ static RawTls *server_stuck_connect (const u16 port) {
 	test_check_int_eq (SSL_CTX_set_min_proto_version (raw->ctx, TLS1_3_VERSION), 1, NULL);
 	raw->ssl = SSL_new (raw->ctx);
 	test_check_ptr (raw->ssl);
-	test_check_int_eq (SSL_set_fd (raw->ssl, raw->fd), 1, NULL);
+	// the client writes to its socket and reads from a memory that is always empty: with the socket, a cerver
+	// that answered between the write of the hello and its read let the handshake end in this call
+	BIO *answers = BIO_new (BIO_s_mem ());
+	test_check_ptr (answers);
+	(void) BIO_set_mem_eof_return (answers, SERVER_STUCK_RETRY);
+	BIO *output = BIO_new_socket (raw->fd, BIO_NOCLOSE);
+	test_check_ptr (output);
+	SSL_set_bio (raw->ssl, answers, output);
 
 	// the hello goes, and the handshake waits for an answer that is never read
 	test_check_int_eq (fcntl (raw->fd, F_SETFL, fcntl (raw->fd, F_GETFL) | O_NONBLOCK), 0, NULL);

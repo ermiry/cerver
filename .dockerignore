@@ -11,6 +11,8 @@ docs
 examples/bin
 examples/objs
 fuzz-artifacts
+http2-certificates
+http2-reports
 nginx-tls-certificates
 objs
 repeat-artifacts

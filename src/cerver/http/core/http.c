@@ -41,6 +41,7 @@
 #include "cerver/http/core/recycle.h"
 #include "cerver/http/core/settings.h"
 #include "cerver/http/headers/fields.h"
+#include "cerver/http/http2/internal.h"
 #include "cerver/http/json/json.h"
 #include "cerver/http/jwt/alg.h"
 #include "cerver/http/jwt/jwt.h"
@@ -214,6 +215,8 @@ HttpCerver *http_cerver_new (void) {
 
 		http_cerver->web_sockets = NULL;
 
+		http_cerver->http2 = NULL;
+
 		http_cerver->n_timeout_requests = 0;
 
 		http_cerver->n_unanswered_requests = 0;
@@ -357,6 +360,8 @@ void http_cerver_delete (void *http_cerver_ptr) {
 
 		str_delete (http_cerver->health_route);
 		str_delete (http_cerver->ready_route);
+
+		http2_server_delete (http_cerver);
 
 		free (http_cerver_ptr);
 	}
@@ -828,6 +833,26 @@ static void http_cerver_init_keep_alive (HttpCerver *http_cerver) {
 
 }
 
+// HTTP/2 is served by the threads of a cerver, an event loop does not speak it yet: a cerver that was asked
+// for both does not start, instead of serving something else than what it was asked for
+// returns 0 on success, 1 on error
+static unsigned int http_cerver_init_http2 (const HttpCerver *http_cerver) {
+
+	unsigned int retval = 0;
+
+	if (http_cerver->http2 && (http_cerver->cerver->handler_type != CERVER_HANDLER_TYPE_THREADS)) {
+		cerver_log_error (
+			"Cerver %s can not serve HTTP/2 with its handler type: only CERVER_HANDLER_TYPE_THREADS serves it",
+			http_cerver->cerver->info->name
+		);
+
+		retval = 1;
+	}
+
+	return retval;
+
+}
+
 // an event loop answers the health and the ready routes by itself, also when every thread is busy;
 // with the other handler types they are answered by the thread that has the connection, that waits for a thread
 static void http_cerver_init_health (const HttpCerver *http_cerver) {
@@ -855,6 +880,8 @@ static unsigned int http_cerver_init_internal (
 	#endif
 
 	http_cerver_init_keep_alive (http_cerver);
+
+	errors |= http_cerver_init_http2 (http_cerver);
 
 	// the thpool of the cerver was started before, the named pools start here
 	errors |= http_cerver_pools_start (http_cerver);
