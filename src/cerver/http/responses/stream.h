@@ -81,8 +81,9 @@ typedef struct HttpStream {
  * @retval 0 the header was sent
  * @retval 1 a NULL argument, a receive without a connection, a stream that was already started, a response with a
  * Content-Length, or the header was not sent (then the stream is HTTP_STREAM_STATE_FAILED)
+ * @note For the internal methods of cerver.
  */
-CERVER_EXPORT u8 http_response_stream_begin (
+CERVER_PRIVATE u8 http_response_stream_begin (
 	const struct _HttpReceive *http_receive, struct _HttpResponse *response
 );
 
@@ -99,8 +100,9 @@ CERVER_EXPORT u8 http_response_stream_begin (
  * @retval 1 the stream was not started, it failed before, or the piece was not sent
  * @warning A piece that fails ends the stream (HTTP_STREAM_STATE_FAILED): the client is gone, so the next pieces
  * fail without being sent and the handler should stop producing them.
+ * @note For the internal methods of cerver.
  */
-CERVER_EXPORT u8 http_response_stream_write (
+CERVER_PRIVATE u8 http_response_stream_write (
 	const struct _HttpReceive *http_receive,
 	const void *data, const size_t length
 );
@@ -113,8 +115,9 @@ CERVER_EXPORT u8 http_response_stream_write (
  * @param[in] http_receive the receive of the request
  * @retval 0 the stream was ended, or it was already ended
  * @retval 1 a NULL receive, a stream that was not started or that failed, or the last chunk was not sent
+ * @note For the internal methods of cerver.
  */
-CERVER_EXPORT u8 http_response_stream_end (
+CERVER_PRIVATE u8 http_response_stream_end (
 	const struct _HttpReceive *http_receive
 );
 
@@ -123,8 +126,9 @@ CERVER_EXPORT u8 http_response_stream_end (
  *
  * @param[in] http_receive the receive of the request
  * @return true while the stream is HTTP_STREAM_STATE_STARTED
+ * @note For the internal methods of cerver.
  */
-CERVER_EXPORT bool http_response_stream_is_active (
+CERVER_PRIVATE bool http_response_stream_is_active (
 	const struct _HttpReceive *http_receive
 );
 

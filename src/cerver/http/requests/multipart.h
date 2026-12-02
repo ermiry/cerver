@@ -200,8 +200,9 @@ CERVER_PRIVATE void http_multi_part_reset (
  *
  * @param[in] multi_part the part
  * @return true if it is not empty, false for a part of type MULTI_PART_TYPE_NONE
+ * @note For the internal methods of cerver.
  */
-CERVER_EXPORT bool http_multi_part_is_not_empty (
+CERVER_PRIVATE bool http_multi_part_is_not_empty (
 	const MultiPart *multi_part
 );
 
@@ -210,8 +211,9 @@ CERVER_EXPORT bool http_multi_part_is_not_empty (
  *
  * @param[in] multi_part the part
  * @return its type
+ * @note For the internal methods of cerver.
  */
-CERVER_PUBLIC MultiPartType http_multi_part_get_type (
+CERVER_PRIVATE MultiPartType http_multi_part_get_type (
 	const MultiPart *multi_part
 );
 
@@ -220,8 +222,9 @@ CERVER_PUBLIC MultiPartType http_multi_part_get_type (
  *
  * @param[in] multi_part the part
  * @return true for a file
+ * @note For the internal methods of cerver.
  */
-CERVER_PUBLIC bool http_multi_part_is_file (
+CERVER_PRIVATE bool http_multi_part_is_file (
 	const MultiPart *multi_part
 );
 
@@ -230,8 +233,9 @@ CERVER_PUBLIC bool http_multi_part_is_file (
  *
  * @param[in] multi_part the part
  * @return true for a value
+ * @note For the internal methods of cerver.
  */
-CERVER_PUBLIC bool http_multi_part_is_value (
+CERVER_PRIVATE bool http_multi_part_is_value (
 	const MultiPart *multi_part
 );
 
@@ -240,8 +244,9 @@ CERVER_PUBLIC bool http_multi_part_is_value (
  *
  * @param[in] multi_part the part
  * @return the name, that belongs to the part; NULL if it has none
+ * @note For the internal methods of cerver.
  */
-CERVER_PUBLIC const String *http_multi_part_get_name (
+CERVER_PRIVATE const String *http_multi_part_get_name (
 	const MultiPart *multi_part
 );
 
@@ -250,8 +255,9 @@ CERVER_PUBLIC const String *http_multi_part_get_name (
  *
  * @param[in] multi_part the part
  * @return the filename, that belongs to the part
+ * @note For the internal methods of cerver.
  */
-CERVER_PUBLIC const char *http_multi_part_get_filename (
+CERVER_PRIVATE const char *http_multi_part_get_filename (
 	const MultiPart *multi_part
 );
 
@@ -260,8 +266,9 @@ CERVER_PUBLIC const char *http_multi_part_get_filename (
  *
  * @param[in] multi_part the part
  * @return the length
+ * @note For the internal methods of cerver.
  */
-CERVER_PUBLIC int http_multi_part_get_filename_len (
+CERVER_PRIVATE int http_multi_part_get_filename_len (
 	const MultiPart *multi_part
 );
 
@@ -270,8 +277,9 @@ CERVER_PUBLIC int http_multi_part_get_filename_len (
  *
  * @param[in] multi_part the part
  * @return the filename, that belongs to the part; empty if it has none
+ * @note For the internal methods of cerver.
  */
-CERVER_PUBLIC const char *http_multi_part_get_generated_filename (
+CERVER_PRIVATE const char *http_multi_part_get_generated_filename (
 	const MultiPart *multi_part
 );
 
@@ -280,8 +288,9 @@ CERVER_PUBLIC const char *http_multi_part_get_generated_filename (
  *
  * @param[in] multi_part the part
  * @return the length
+ * @note For the internal methods of cerver.
  */
-CERVER_PUBLIC int http_multi_part_get_generated_filename_len (
+CERVER_PRIVATE int http_multi_part_get_generated_filename_len (
 	const MultiPart *multi_part
 );
 
@@ -293,8 +302,9 @@ CERVER_PUBLIC int http_multi_part_get_generated_filename_len (
  * @param[in] ... the arguments of the format
  * @note A filename that does not fit is truncated and its length is the one that was kept; a format that fails
  * leaves it empty, so the sanitized filename is used.
+ * @note For the internal methods of cerver.
  */
-CERVER_PUBLIC void http_multi_part_set_generated_filename (
+CERVER_PRIVATE void http_multi_part_set_generated_filename (
 	const MultiPart *multi_part, const char *format, ...
 ) CERVER_PRINTF_FORMAT (2, 3);
 
@@ -303,8 +313,9 @@ CERVER_PUBLIC void http_multi_part_set_generated_filename (
  *
  * @param[in] multi_part the part
  * @return the receives
+ * @note For the internal methods of cerver.
  */
-CERVER_PUBLIC u32 http_multi_part_get_n_reads (
+CERVER_PRIVATE u32 http_multi_part_get_n_reads (
 	const MultiPart *multi_part
 );
 
@@ -313,8 +324,9 @@ CERVER_PUBLIC u32 http_multi_part_get_n_reads (
  *
  * @param[in] multi_part the part
  * @return the bytes
+ * @note For the internal methods of cerver.
  */
-CERVER_PUBLIC u32 http_multi_part_get_total_wrote (
+CERVER_PRIVATE u32 http_multi_part_get_total_wrote (
 	const MultiPart *multi_part
 );
 
@@ -323,8 +335,9 @@ CERVER_PUBLIC u32 http_multi_part_get_total_wrote (
  *
  * @param[in] multi_part the part
  * @return the errno, 0 if the file was saved completely
+ * @note For the internal methods of cerver.
  */
-CERVER_PUBLIC int http_multi_part_get_error (
+CERVER_PRIVATE int http_multi_part_get_error (
 	const MultiPart *multi_part
 );
 
@@ -333,8 +346,9 @@ CERVER_PUBLIC int http_multi_part_get_error (
  *
  * @param[in] multi_part the part
  * @return the path, that belongs to the part; empty if it was not saved
+ * @note For the internal methods of cerver.
  */
-CERVER_PUBLIC const char *http_multi_part_get_saved_filename (
+CERVER_PRIVATE const char *http_multi_part_get_saved_filename (
 	const MultiPart *multi_part
 );
 
@@ -343,8 +357,9 @@ CERVER_PUBLIC const char *http_multi_part_get_saved_filename (
  *
  * @param[in] multi_part the part
  * @return the length
+ * @note For the internal methods of cerver.
  */
-CERVER_PUBLIC int http_multi_part_get_saved_filename_len (
+CERVER_PRIVATE int http_multi_part_get_saved_filename_len (
 	const MultiPart *multi_part
 );
 
@@ -353,8 +368,9 @@ CERVER_PUBLIC int http_multi_part_get_saved_filename_len (
  *
  * @param[in] multi_part the part
  * @return true if it was moved
+ * @note For the internal methods of cerver.
  */
-CERVER_PUBLIC bool http_multi_part_get_moved_file (
+CERVER_PRIVATE bool http_multi_part_get_moved_file (
 	const MultiPart *multi_part
 );
 
@@ -363,8 +379,9 @@ CERVER_PUBLIC bool http_multi_part_get_moved_file (
  *
  * @param[in] multi_part the part
  * @return the value, that belongs to the part
+ * @note For the internal methods of cerver.
  */
-CERVER_PUBLIC const char *http_multi_part_get_value (
+CERVER_PRIVATE const char *http_multi_part_get_value (
 	const MultiPart *multi_part
 );
 
@@ -373,8 +390,9 @@ CERVER_PUBLIC const char *http_multi_part_get_value (
  *
  * @param[in] multi_part the part
  * @return the length
+ * @note For the internal methods of cerver.
  */
-CERVER_PUBLIC int http_multi_part_get_value_len (
+CERVER_PRIVATE int http_multi_part_get_value_len (
 	const MultiPart *multi_part
 );
 
@@ -385,8 +403,9 @@ CERVER_PUBLIC int http_multi_part_get_value_len (
  * @param[in] destination_path the destination
  * @retval 0 the file was moved
  * @retval 1 a NULL argument or the file could not be moved
+ * @note For the internal methods of cerver.
  */
-CERVER_PUBLIC unsigned int http_multi_part_move_file (
+CERVER_PRIVATE unsigned int http_multi_part_move_file (
 	MultiPart *mpart, const char *destination_path
 );
 
@@ -399,8 +418,9 @@ CERVER_PUBLIC unsigned int http_multi_part_move_file (
  * @param[in] ... the arguments of the format
  * @retval 0 the file was moved
  * @retval 1 a NULL argument or the file could not be moved
+ * @note For the internal methods of cerver.
  */
-CERVER_PUBLIC unsigned int http_multi_part_move_file_generate_destination (
+CERVER_PRIVATE unsigned int http_multi_part_move_file_generate_destination (
 	MultiPart *mpart, const char *format, ...
 ) CERVER_PRINTF_FORMAT (2, 3);
 
@@ -408,8 +428,9 @@ CERVER_PUBLIC unsigned int http_multi_part_move_file_generate_destination (
  * @brief Logs the headers of a part.
  *
  * @param[in] mpart the part, NULL prints nothing
+ * @note For the internal methods of cerver.
  */
-CERVER_PUBLIC void http_multi_part_headers_print (
+CERVER_PRIVATE void http_multi_part_headers_print (
 	const MultiPart *mpart
 );
 
@@ -417,8 +438,9 @@ CERVER_PUBLIC void http_multi_part_headers_print (
  * @brief Prints the values of a part to stdout.
  *
  * @param[in] mpart the part, NULL prints nothing
+ * @note For the internal methods of cerver.
  */
-CERVER_PUBLIC void http_multi_part_print (
+CERVER_PRIVATE void http_multi_part_print (
 	const MultiPart *mpart
 );
 
