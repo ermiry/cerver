@@ -65,7 +65,7 @@ static void tree_register (HttpGroup *group, const char *line) {
 	if (!line[0]) return;
 
 	char error[TREE_ERROR_SIZE];
-	(void) http_tree_path_validate (line + 1, error, TREE_ERROR_SIZE);
+	(void) cerver_http_tree_path_validate (line + 1, error, TREE_ERROR_SIZE);
 
 	const unsigned char selector = (unsigned char) line[0];
 

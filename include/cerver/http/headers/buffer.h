@@ -38,8 +38,9 @@ extern "C" {
  * @param[out] value the value, without the surrounding spaces; it points inside the buffer
  * @param[out] value_length the length of the value
  * @return true if it was found, false for a NULL buffer or name or a missing header
+ * @since 3.0b-14 it replaces http_headers_buffer_find ().
  */
-CERVER_PUBLIC bool http_headers_buffer_find (
+CERVER_PUBLIC bool cerver_http_headers_buffer_find (
 	const char *buffer, const size_t length,
 	const char *name, const size_t name_length,
 	const char **value, size_t *value_length

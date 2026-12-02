@@ -285,7 +285,7 @@ static void cerver_http_parser_lenient_warning (
 		cerver_log_warning (
 			"HTTP cerver - the parser accepts %s (lenient %s), "
 			"it can open the cerver to request smuggling or cache poisoning attacks",
-			http_parser_lenient_description (lenient), http_parser_lenient_string (lenient)
+			cerver_http_parser_lenient_description (lenient), cerver_http_parser_lenient_string (lenient)
 		);
 	}
 

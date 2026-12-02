@@ -345,7 +345,7 @@ int main (int argc, char **argv) {
 	(void) cerver_http_routes_compile (http_cerver);
 
 	(void) printf ("%zu routes (%zu endpoints in the tree) - %zu rounds\n",
-		tree_bench_n_routes, http_tree_get_n_endpoints (http_cerver->tree), rounds);
+		tree_bench_n_routes, cerver_http_tree_get_n_endpoints (http_cerver->tree), rounds);
 
 	const TreeBenchResult old = tree_bench_old (rounds);
 	const TreeBenchResult tree = tree_bench_tree (http_cerver->tree, rounds);

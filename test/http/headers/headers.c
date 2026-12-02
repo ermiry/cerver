@@ -219,7 +219,7 @@ static void test_http_header_print (void) {
 	test_check_str_eq (header.value, content_type_header, NULL);
 	test_check_int_eq (header.len, (int) strlen (content_type_header), NULL);
 
-	http_header_print (&header);
+	cerver_http_header_print (&header);
 
 }
 

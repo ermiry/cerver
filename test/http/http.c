@@ -628,9 +628,9 @@ static void test_http_receive_create_lenient (void) {
 	cerver_http_set_parser_lenient (&http_cerver, HTTP_PARSER_LENIENT_VERSION | HTTP_PARSER_LENIENT_HEADERS);
 	test_check_unsigned_eq (http_cerver.parser_lenient, (HTTP_PARSER_LENIENT_VERSION | HTTP_PARSER_LENIENT_HEADERS), NULL);
 
-	test_check_str_eq (http_parser_lenient_string (HTTP_PARSER_LENIENT_VERSION), "version", NULL);
-	test_check_str_eq (http_parser_lenient_string (HTTP_PARSER_LENIENT_NONE), "none", NULL);
-	test_check_str_eq (http_parser_lenient_description (HTTP_PARSER_LENIENT_VERSION), "any HTTP version", NULL);
+	test_check_str_eq (cerver_http_parser_lenient_string (HTTP_PARSER_LENIENT_VERSION), "version", NULL);
+	test_check_str_eq (cerver_http_parser_lenient_string (HTTP_PARSER_LENIENT_NONE), "none", NULL);
+	test_check_str_eq (cerver_http_parser_lenient_description (HTTP_PARSER_LENIENT_VERSION), "any HTTP version", NULL);
 
 	Cerver cerver;
 	(void) memset (&cerver, 0, sizeof (Cerver));

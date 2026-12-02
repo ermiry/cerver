@@ -90,8 +90,9 @@ typedef enum HttpParserLenient {
  * @return the name of its row in #HTTP_PARSER_LENIENT_MAP, or "none" for any other value; a static string that must
  * not be freed
  * @threadsafety Safe from any thread.
+ * @since 3.0b-14 it replaces http_parser_lenient_string ().
  */
-CERVER_PUBLIC const char *http_parser_lenient_string (
+CERVER_PUBLIC const char *cerver_http_parser_lenient_string (
 	const HttpParserLenient lenient
 );
 
@@ -102,8 +103,9 @@ CERVER_PUBLIC const char *http_parser_lenient_string (
  * @return the description of its row in #HTTP_PARSER_LENIENT_MAP, or "none" for any other value; a static string
  * that must not be freed
  * @threadsafety Safe from any thread.
+ * @since 3.0b-14 it replaces http_parser_lenient_description ().
  */
-CERVER_PUBLIC const char *http_parser_lenient_description (
+CERVER_PUBLIC const char *cerver_http_parser_lenient_description (
 	const HttpParserLenient lenient
 );
 

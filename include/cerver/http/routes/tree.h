@@ -996,8 +996,9 @@ CERVER_EXPORT void cerver_http_group_set_web_socket_send_timeout_milliseconds (
  * @param[in] error_size the size of error
  * @retval 0 the path is valid
  * @retval 1 it is not (a NULL path, a path that starts with "//", a segment that is not valid)
+ * @since 3.0b-14 it replaces http_tree_path_validate ().
  */
-CERVER_PUBLIC u8 http_tree_path_validate (
+CERVER_PUBLIC u8 cerver_http_tree_path_validate (
 	const char *path, char *error, const size_t error_size
 );
 
@@ -1005,16 +1006,18 @@ CERVER_PUBLIC u8 http_tree_path_validate (
  * @brief Prints the compiled routes tree.
  *
  * @param[in] tree the tree, nothing is printed before it is compiled
+ * @since 3.0b-14 it replaces http_tree_print ().
  */
-CERVER_PUBLIC void http_tree_print (const struct _HttpTree *tree);
+CERVER_PUBLIC void cerver_http_tree_print (const struct _HttpTree *tree);
 
 /**
  * @brief Returns the number of endpoints in the compiled tree.
  *
  * @param[in] tree the tree
  * @return the number of endpoints, 0 for a NULL tree
+ * @since 3.0b-14 it replaces http_tree_get_n_endpoints ().
  */
-CERVER_PUBLIC size_t http_tree_get_n_endpoints (const struct _HttpTree *tree);
+CERVER_PUBLIC size_t cerver_http_tree_get_n_endpoints (const struct _HttpTree *tree);
 
 /** @} */
 

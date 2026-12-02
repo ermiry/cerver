@@ -1365,7 +1365,7 @@ static bool http_response_message_find (
 
 	return message->headers ?
 		http_response_message_find_in_lists (message, type, name, name_length, value, value_length) :
-		http_headers_buffer_find (
+		cerver_http_headers_buffer_find (
 			message->header, message->header_length, name, name_length, value, value_length
 		);
 

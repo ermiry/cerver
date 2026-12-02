@@ -178,7 +178,7 @@ clientes de cerver o sockets crudos.
 | `fuzz/url` | `http_url_decode`, `http_url_decode_path`, el parseo de la query |
 | `fuzz/json` | `json_loadb` |
 | `fuzz/jwt` | `jwt_decode` con una llave fija |
-| `fuzz/tree` | el registro de paths arbitrarios (`http_tree_path_validate`, `http_group_route_add`) y el match de URLs arbitrarias contra un árbol fijo |
+| `fuzz/tree` | el registro de paths arbitrarios (`cerver_http_tree_path_validate`, `http_group_route_add`) y el match de URLs arbitrarias contra un árbol fijo |
 
 - **Corpus semilla:** `test/fuzz/corpus/<target>`, con las peticiones de `test/http/receive.c` y las rutas reales.
 - **Makefile:** un target `fuzz` (`CC=clang`).

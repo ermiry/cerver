@@ -121,7 +121,7 @@ static void cerver_http_admin_handler_general_stats (
 ) {
 
 	http_json_member_integer (writer, "groups", (i64) dlist_size (http_cerver->tree->groups));
-	http_json_member_integer (writer, "total_handlers", (i64) http_tree_get_n_endpoints (http_cerver->tree));
+	http_json_member_integer (writer, "total_handlers", (i64) cerver_http_tree_get_n_endpoints (http_cerver->tree));
 
 }
 

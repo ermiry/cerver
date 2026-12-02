@@ -459,7 +459,7 @@ static void test_tree_params_names (void) {
 static void test_tree_expect_invalid (const char *path) {
 
 	char error[HTTP_TREE_ERROR_SIZE] = { 0 };
-	test_check_unsigned_eq (http_tree_path_validate (path, error, HTTP_TREE_ERROR_SIZE), 1, NULL);
+	test_check_unsigned_eq (cerver_http_tree_path_validate (path, error, HTTP_TREE_ERROR_SIZE), 1, NULL);
 
 	const bool has_reason = (strlen (error) > 0);
 	test_check_true (has_reason);
@@ -470,10 +470,10 @@ static void test_tree_expect_invalid (const char *path) {
 static void test_tree_registration_errors (void) {
 
 	char error[HTTP_TREE_ERROR_SIZE] = { 0 };
-	test_check_unsigned_eq (http_tree_path_validate ("", error, HTTP_TREE_ERROR_SIZE), 0, NULL);
-	test_check_unsigned_eq (http_tree_path_validate ("/", error, HTTP_TREE_ERROR_SIZE), 0, NULL);
-	test_check_unsigned_eq (http_tree_path_validate ("users/:id<objectid>/v1:batch/*rest", error, HTTP_TREE_ERROR_SIZE), 0, NULL);
-	test_check_unsigned_eq (http_tree_path_validate ("files/*", error, HTTP_TREE_ERROR_SIZE), 0, NULL);
+	test_check_unsigned_eq (cerver_http_tree_path_validate ("", error, HTTP_TREE_ERROR_SIZE), 0, NULL);
+	test_check_unsigned_eq (cerver_http_tree_path_validate ("/", error, HTTP_TREE_ERROR_SIZE), 0, NULL);
+	test_check_unsigned_eq (cerver_http_tree_path_validate ("users/:id<objectid>/v1:batch/*rest", error, HTTP_TREE_ERROR_SIZE), 0, NULL);
+	test_check_unsigned_eq (cerver_http_tree_path_validate ("files/*", error, HTTP_TREE_ERROR_SIZE), 0, NULL);
 
 	test_tree_expect_invalid (NULL);
 	test_tree_expect_invalid ("a//b");
@@ -744,7 +744,7 @@ static void test_tree_admin_groups (void) {
 	test_check_unsigned_eq (cerver_http_routes_errors_count (http_cerver), 0, NULL);
 
 	// 2 endpoints and the 5 admin routes with their HEAD
-	test_check_unsigned_eq (http_tree_get_n_endpoints (http_cerver->tree), 12, NULL);
+	test_check_unsigned_eq (cerver_http_tree_get_n_endpoints (http_cerver->tree), 12, NULL);
 
 	test_tree_expect_auth (http_cerver, REQUEST_METHOD_GET, "/cerver/metrics", HTTP_ROUTE_AUTH_TYPE_NONE);
 	test_tree_expect_auth (http_cerver, REQUEST_METHOD_HEAD, "/cerver/metrics", HTTP_ROUTE_AUTH_TYPE_NONE);
@@ -919,7 +919,7 @@ static void test_tree_fuzz (void) {
 	}
 
 	test_check_unsigned_eq (cerver_http_routes_compile (http_cerver), 0, NULL);
-	test_check_unsigned_eq (http_tree_get_n_endpoints (http_cerver->tree), n_routes, NULL);
+	test_check_unsigned_eq (cerver_http_tree_get_n_endpoints (http_cerver->tree), n_routes, NULL);
 
 	HttpRequestParam params[HTTP_TREE_DEFAULT_MAX_PARAMS];
 	for (size_t idx = 0; idx < TEST_TREE_FUZZ_URLS; idx++) {

@@ -346,8 +346,9 @@ CERVER_PUBLIC void cerver_http_route_file_stats_snapshot (
  * @param[out] buffer where the methods are written, it always ends with a terminator
  * @param[in] buffer_size the size of the buffer, a method that does not fit is not written
  * @return the length of the string
+ * @since 3.0b-14 it replaces http_route_methods_string ().
  */
-CERVER_PUBLIC size_t http_route_methods_string (
+CERVER_PUBLIC size_t cerver_http_route_methods_string (
 	HttpHandler const *handlers, char *buffer, const size_t buffer_size
 );
 

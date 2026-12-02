@@ -42,7 +42,7 @@ void http_header_set (
 
 }
 
-void http_header_print (const HttpHeader *header) {
+void cerver_http_header_print (const HttpHeader *header) {
 
 	(void) printf ("(%d) - %s\n", header->len, header->value);
 

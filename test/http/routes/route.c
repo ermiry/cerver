@@ -39,19 +39,19 @@ static void test_http_route_methods_string (void) {
 	handlers[REQUEST_METHOD_PATCH] = test_handler;
 
 	char methods[HTTP_ROUTE_METHODS_STRING_SIZE] = { 0 };
-	const size_t length = http_route_methods_string (handlers, methods, HTTP_ROUTE_METHODS_STRING_SIZE);
+	const size_t length = cerver_http_route_methods_string (handlers, methods, HTTP_ROUTE_METHODS_STRING_SIZE);
 
 	test_check_str_eq (methods, "GET, POST, PATCH", NULL);
 	test_check_unsigned_eq (length, strlen ("GET, POST, PATCH"), NULL);
 
 	// a small buffer is never overflowed
 	char small[TEST_ROUTE_SMALL_METHODS_SIZE] = { 0 };
-	(void) http_route_methods_string (handlers, small, sizeof (small));
+	(void) cerver_http_route_methods_string (handlers, small, sizeof (small));
 	test_check_unsigned_eq (strlen (small), TEST_ROUTE_SMALL_METHODS_SIZE - 1, NULL);
 
 	// a table without handlers has no methods
 	HttpHandler none[HTTP_HANDLERS_COUNT] = { 0 };
-	test_check_unsigned_eq (http_route_methods_string (none, methods, HTTP_ROUTE_METHODS_STRING_SIZE), 0, NULL);
+	test_check_unsigned_eq (cerver_http_route_methods_string (none, methods, HTTP_ROUTE_METHODS_STRING_SIZE), 0, NULL);
 	test_check_str_eq (methods, "", NULL);
 
 }

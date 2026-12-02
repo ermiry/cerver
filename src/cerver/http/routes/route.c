@@ -379,7 +379,7 @@ void cerver_http_route_file_stats_snapshot (
 
 // writes in buffer the methods with a handler, separated with ", "
 // returns the length of the string
-size_t http_route_methods_string (
+size_t cerver_http_route_methods_string (
 	HttpHandler const *handlers, char *buffer, const size_t buffer_size
 ) {
 

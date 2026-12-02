@@ -70,7 +70,7 @@ void cerver_http_routes_stats_print (const HttpCerver *http_cerver) {
 
 	if (http_cerver) {
 		cerver_log_msg ("Groups: %zu", dlist_size (http_cerver->tree->groups));
-		cerver_log_msg ("Total handlers: %zu", http_tree_get_n_endpoints (http_cerver->tree));
+		cerver_log_msg ("Total handlers: %zu", cerver_http_tree_get_n_endpoints (http_cerver->tree));
 	}
 
 }

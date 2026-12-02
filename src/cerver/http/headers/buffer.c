@@ -51,7 +51,7 @@ static void http_headers_buffer_value (
 
 }
 
-bool http_headers_buffer_find (
+bool cerver_http_headers_buffer_find (
 	const char *buffer, const size_t length,
 	const char *name, const size_t name_length,
 	const char **value, size_t *value_length

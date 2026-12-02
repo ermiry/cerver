@@ -879,7 +879,7 @@ static u8 http_tree_path_segments (
 
 // checks the syntax of a path relative to a group
 // returns 0 if it is valid, 1 if it is not (the reason is written in error)
-u8 http_tree_path_validate (
+u8 cerver_http_tree_path_validate (
 	const char *path, char *error, const size_t error_size
 ) {
 
@@ -952,7 +952,7 @@ static HttpGroup *cerver_http_group_create_internal (
 	const char *relative = prefix ? prefix : http_tree_empty_path;
 
 	char error[HTTP_TREE_ERROR_SIZE] = { 0 };
-	if (http_tree_path_validate (relative, error, HTTP_TREE_ERROR_SIZE)) {
+	if (cerver_http_tree_path_validate (relative, error, HTTP_TREE_ERROR_SIZE)) {
 		http_tree_error (tree, "group \"%s\" - %s", relative, error);
 	}
 
@@ -1036,7 +1036,7 @@ static HttpEndpoint *cerver_http_group_endpoint_add (
 			http_tree_error (group->tree, "route %s \"%s\" - a handler is required", cerver_http_method_to_string (method), path ? path : "");
 		}
 
-		else if (http_tree_path_validate (path, error, HTTP_TREE_ERROR_SIZE)) {
+		else if (cerver_http_tree_path_validate (path, error, HTTP_TREE_ERROR_SIZE)) {
 			http_tree_error (group->tree, "route %s \"%s\" - %s", cerver_http_method_to_string (method), path ? path : "", error);
 		}
 
@@ -1561,7 +1561,7 @@ static void http_route_node_allow_build (HttpRouteNode *node) {
 	if (methods[REQUEST_METHOD_GET]) methods[REQUEST_METHOD_HEAD] = http_route_node_allow_marker;
 	methods[REQUEST_METHOD_OPTIONS] = http_route_node_allow_marker;
 
-	node->allow_len = http_route_methods_string (methods, node->allow, HTTP_TREE_ALLOW_SIZE);
+	node->allow_len = cerver_http_route_methods_string (methods, node->allow, HTTP_TREE_ALLOW_SIZE);
 
 }
 
@@ -2387,7 +2387,7 @@ static void http_tree_print_node (
 }
 
 // prints the compiled routes tree
-void http_tree_print (const HttpTree *tree) {
+void cerver_http_tree_print (const HttpTree *tree) {
 
 	if (tree && tree->root) {
 		cerver_log_msg ("HTTP routes (%zu endpoints):", tree->n_endpoints);
@@ -2400,7 +2400,7 @@ void http_tree_print (const HttpTree *tree) {
 }
 
 // the number of endpoints in the compiled tree
-size_t http_tree_get_n_endpoints (const HttpTree *tree) {
+size_t cerver_http_tree_get_n_endpoints (const HttpTree *tree) {
 
 	return tree ? tree->n_endpoints : 0;
 

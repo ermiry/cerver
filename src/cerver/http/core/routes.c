@@ -216,7 +216,7 @@ void cerver_http_routes_print (
 	const HttpCerver *http_cerver
 ) {
 
-	if (http_cerver) http_tree_print (http_cerver->tree);
+	if (http_cerver) cerver_http_tree_print (http_cerver->tree);
 
 }
 

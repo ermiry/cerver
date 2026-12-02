@@ -929,7 +929,7 @@ static u8 cerver_http_init_routes (
 	const u8 retval = http_tree_compile (http_cerver->tree);
 
 	if (!retval) {
-		http_tree_print (http_cerver->tree);
+		cerver_http_tree_print (http_cerver->tree);
 
 		#ifdef HTTP_DEBUG
 		cerver_log_success ("Done loading HTTP routes!");
