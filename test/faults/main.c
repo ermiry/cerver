@@ -3,6 +3,7 @@
 #include <stdlib.h>
 
 #include "../test.h"
+#include "client.h"
 #include "clients.h"
 #include "core.h"
 #include "crypto.h"
@@ -22,6 +23,7 @@ int main (void) {
 	(void) printf ("Testing FAULTS...\n");
 
 	faults_tests_core ();
+	faults_tests_client ();
 	faults_tests_crypto ();
 	faults_tests_events ();
 	faults_tests_http ();
