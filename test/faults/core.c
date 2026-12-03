@@ -27,9 +27,20 @@
 #define FAULTS_CORE_FILENAME			FAULTS_CORE_BASENAME ".txt"
 #define FAULTS_CORE_TOKEN				'.'
 
+// with the index of the token, the string before the token keeps it
+#define FAULTS_CORE_BASENAME_TOKEN		FAULTS_CORE_BASENAME "."
+#define FAULTS_CORE_LAST_TOKEN			-1
+
 // the types of the scoreboard are not the size of any other of its allocations
 #define FAULTS_CORE_SCORE_PLAYERS		8
 #define FAULTS_CORE_SCORE_TYPES			6
+
+// the names of the scoreboard whose copy fails, of a size that no other allocation of their paths has
+#define FAULTS_CORE_SCORE_PLAYER		"faults-score-player-name"
+#define FAULTS_CORE_SCORE_TYPE			"faults-score-type-name"
+#define FAULTS_CORE_SCORE_OTHER_TYPE	"kills"
+#define FAULTS_CORE_SCORE_TYPES_TWO		2
+#define FAULTS_CORE_SCORE_COPIES		2
 
 // the characters of the strings are not the size of their String
 #define FAULTS_CORE_STRING_ROOM			64
@@ -103,6 +114,37 @@ static void faults_core_bsem (void) {
 
 }
 
+static void faults_core_c_string_sub_check (char *removed, char *sub) {
+
+	faults_disarm (FAULTS_FUNCTION_CALLOC);
+	faults_watch_stop ();
+
+	test_check_null_ptr (removed);
+	test_check_null_ptr (sub);
+	test_check_unsigned_eq (faults_watch_alive (), 0, "the sub of a split without memory was leaked");
+
+}
+
+// a split whose string before the token can not be allocated does not give its sub
+// (it was returned with a NULL result, and the caller leaked it)
+static void faults_core_c_string_sub (void) {
+
+	char name[] = FAULTS_CORE_FILENAME;
+	char *sub = NULL;
+
+	faults_watch_start (FAULTS_ANY_SIZE);
+	faults_arm (FAULTS_FUNCTION_CALLOC, true, sizeof (FAULTS_CORE_BASENAME));
+	char *removed = c_string_remove_sub_after_token (name, FAULTS_CORE_TOKEN, &sub);
+	faults_core_c_string_sub_check (removed, sub);
+
+	sub = NULL;
+	faults_watch_start (FAULTS_ANY_SIZE);
+	faults_arm (FAULTS_FUNCTION_CALLOC, true, sizeof (FAULTS_CORE_BASENAME_TOKEN));
+	removed = c_string_remove_sub_after_token_with_idx (name, FAULTS_CORE_TOKEN, &sub, FAULTS_CORE_LAST_TOKEN);
+	faults_core_c_string_sub_check (removed, sub);
+
+}
+
 // a copy without memory is NULL (it copied into a NULL string)
 static void faults_core_c_string (void) {
 
@@ -130,6 +172,46 @@ static void faults_core_score (void) {
 		(unsigned int) (FAULTS_CORE_SCORE_TYPES * sizeof (char *) != sizeof (ScoreBoard)), 1,
 		"the types have the size of the scoreboard"
 	);
+
+	test_check_null_ptr (board);
+
+}
+
+// a player, a score type or a board whose name can not be copied is not added: the player was registered with a
+// NULL name (its table was inserted), and the type was added as NULL, and the next remove or type read them
+static void faults_core_score_names (void) {
+
+	ScoreBoard *board = game_score_create (
+		FAULTS_CORE_SCORE_PLAYERS, FAULTS_CORE_SCORE_TYPES_TWO, FAULTS_CORE_SCORE_OTHER_TYPE, FAULTS_CORE_SCORE_TYPE
+	);
+	test_check_ptr (board);
+
+	// the copy of the name and the key of its table have the same size: the first and the second of them fail
+	for (unsigned int passed = 0; passed < FAULTS_CORE_SCORE_COPIES; passed++) {
+		faults_arm_after (FAULTS_FUNCTION_MALLOC, true, sizeof (FAULTS_CORE_SCORE_PLAYER), passed);
+		const u8 added = game_score_add_player (board, FAULTS_CORE_SCORE_PLAYER);
+		faults_disarm (FAULTS_FUNCTION_MALLOC);
+
+		test_check_unsigned_eq (added, 1, "a player without the copy of its name was added");
+		test_check_int_eq (board->registeredPlayers, 0, NULL);
+		test_check_unsigned_eq (game_score_remove_player (board, FAULTS_CORE_SCORE_PLAYER), 1, NULL);
+	}
+
+	test_check_unsigned_eq (game_score_remove_scoreType (board, FAULTS_CORE_SCORE_TYPE), 0, NULL);
+	faults_arm (FAULTS_FUNCTION_MALLOC, true, sizeof (FAULTS_CORE_SCORE_TYPE));
+	game_score_add_scoreType (board, FAULTS_CORE_SCORE_TYPE);
+	faults_disarm (FAULTS_FUNCTION_MALLOC);
+
+	test_check_int_eq (board->scoresNum, 1, "a score type without the copy of its name was added");
+	test_check_unsigned_eq (game_score_add_player (board, FAULTS_CORE_SCORE_PLAYER), 0, NULL);
+
+	game_score_delete (board);
+
+	faults_arm (FAULTS_FUNCTION_MALLOC, true, sizeof (FAULTS_CORE_SCORE_TYPE));
+	board = game_score_create (
+		FAULTS_CORE_SCORE_PLAYERS, FAULTS_CORE_SCORE_TYPES_TWO, FAULTS_CORE_SCORE_OTHER_TYPE, FAULTS_CORE_SCORE_TYPE
+	);
+	faults_disarm (FAULTS_FUNCTION_MALLOC);
 
 	test_check_null_ptr (board);
 
@@ -225,7 +307,9 @@ void faults_tests_core (void) {
 	faults_core_handler_create ();
 	faults_core_bsem ();
 	faults_core_c_string ();
+	faults_core_c_string_sub ();
 	faults_core_score ();
+	faults_core_score_names ();
 	faults_core_string ();
 	faults_core_string_characters ();
 	faults_core_string_copy ();
