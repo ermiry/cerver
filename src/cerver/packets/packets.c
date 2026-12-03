@@ -1264,8 +1264,8 @@ static void packet_send_update_stats (
 	#endif
 
 	#ifdef CONNECTION_STATS
-	connection->stats->n_packets_sent += 1;
-	connection->stats->total_bytes_sent += sent;
+	CERVER_STATS_ADD (connection->stats->n_packets_sent, 1);
+	CERVER_STATS_ADD (connection->stats->total_bytes_sent, sent);
 	#endif
 
 	if (lobby) {
@@ -1279,10 +1279,10 @@ static void packet_send_update_stats (
 		case PACKET_TYPE_CERVER:
 			if (cerver) CERVER_STATS_ADD (cerver->stats->sent_packets->n_cerver_packets, 1);
 			#ifdef CLIENT_STATS
-			if (client) client->stats->sent_packets->n_cerver_packets += 1;
+			if (client) CERVER_STATS_ADD (client->stats->sent_packets->n_cerver_packets, 1);
 			#endif
 			#ifdef CONNECTION_STATS
-			connection->stats->sent_packets->n_cerver_packets += 1;
+			CERVER_STATS_ADD (connection->stats->sent_packets->n_cerver_packets, 1);
 			#endif
 			if (lobby) CERVER_STATS_ADD (lobby->stats->sent_packets->n_cerver_packets, 1);
 			break;
@@ -1290,10 +1290,10 @@ static void packet_send_update_stats (
 		case PACKET_TYPE_CLIENT:
 			if (cerver) CERVER_STATS_ADD (cerver->stats->sent_packets->n_client_packets, 1);
 			#ifdef CLIENT_STATS
-			if (client) client->stats->sent_packets->n_client_packets += 1;
+			if (client) CERVER_STATS_ADD (client->stats->sent_packets->n_client_packets, 1);
 			#endif
 			#ifdef CONNECTION_STATS
-			connection->stats->sent_packets->n_client_packets += 1;
+			CERVER_STATS_ADD (connection->stats->sent_packets->n_client_packets, 1);
 			#endif
 			if (lobby) CERVER_STATS_ADD (lobby->stats->sent_packets->n_client_packets, 1);
 			break;
@@ -1301,10 +1301,10 @@ static void packet_send_update_stats (
 		case PACKET_TYPE_ERROR:
 			if (cerver) CERVER_STATS_ADD (cerver->stats->sent_packets->n_error_packets, 1);
 			#ifdef CLIENT_STATS
-			if (client) client->stats->sent_packets->n_error_packets += 1;
+			if (client) CERVER_STATS_ADD (client->stats->sent_packets->n_error_packets, 1);
 			#endif
 			#ifdef CONNECTION_STATS
-			connection->stats->sent_packets->n_error_packets += 1;
+			CERVER_STATS_ADD (connection->stats->sent_packets->n_error_packets, 1);
 			#endif
 			if (lobby) CERVER_STATS_ADD (lobby->stats->sent_packets->n_error_packets, 1);
 			break;
@@ -1312,10 +1312,10 @@ static void packet_send_update_stats (
 		case PACKET_TYPE_REQUEST:
 			if (cerver) CERVER_STATS_ADD (cerver->stats->sent_packets->n_request_packets, 1);
 			#ifdef CLIENT_STATS
-			if (client) client->stats->sent_packets->n_request_packets += 1;
+			if (client) CERVER_STATS_ADD (client->stats->sent_packets->n_request_packets, 1);
 			#endif
 			#ifdef CONNECTION_STATS
-			connection->stats->sent_packets->n_request_packets += 1;
+			CERVER_STATS_ADD (connection->stats->sent_packets->n_request_packets, 1);
 			#endif
 			if (lobby) CERVER_STATS_ADD (lobby->stats->sent_packets->n_request_packets, 1);
 			break;
@@ -1323,10 +1323,10 @@ static void packet_send_update_stats (
 		case PACKET_TYPE_AUTH:
 			if (cerver) CERVER_STATS_ADD (cerver->stats->sent_packets->n_auth_packets, 1);
 			#ifdef CLIENT_STATS
-			if (client) client->stats->sent_packets->n_auth_packets += 1;
+			if (client) CERVER_STATS_ADD (client->stats->sent_packets->n_auth_packets, 1);
 			#endif
 			#ifdef CONNECTION_STATS
-			connection->stats->sent_packets->n_auth_packets += 1;
+			CERVER_STATS_ADD (connection->stats->sent_packets->n_auth_packets, 1);
 			#endif
 			if (lobby) CERVER_STATS_ADD (lobby->stats->sent_packets->n_auth_packets, 1);
 			break;
@@ -1334,10 +1334,10 @@ static void packet_send_update_stats (
 		case PACKET_TYPE_GAME:
 			if (cerver) CERVER_STATS_ADD (cerver->stats->sent_packets->n_game_packets, 1);
 			#ifdef CLIENT_STATS
-			if (client) client->stats->sent_packets->n_game_packets += 1;
+			if (client) CERVER_STATS_ADD (client->stats->sent_packets->n_game_packets, 1);
 			#endif
 			#ifdef CONNECTION_STATS
-			connection->stats->sent_packets->n_game_packets += 1;
+			CERVER_STATS_ADD (connection->stats->sent_packets->n_game_packets, 1);
 			#endif
 			if (lobby) CERVER_STATS_ADD (lobby->stats->sent_packets->n_game_packets, 1);
 			break;
@@ -1345,10 +1345,10 @@ static void packet_send_update_stats (
 		case PACKET_TYPE_APP:
 			if (cerver) CERVER_STATS_ADD (cerver->stats->sent_packets->n_app_packets, 1);
 			#ifdef CLIENT_STATS
-			if (client) client->stats->sent_packets->n_app_packets += 1;
+			if (client) CERVER_STATS_ADD (client->stats->sent_packets->n_app_packets, 1);
 			#endif
 			#ifdef CONNECTION_STATS
-			connection->stats->sent_packets->n_app_packets += 1;
+			CERVER_STATS_ADD (connection->stats->sent_packets->n_app_packets, 1);
 			#endif
 			if (lobby) CERVER_STATS_ADD (lobby->stats->sent_packets->n_app_packets, 1);
 			break;
@@ -1356,10 +1356,10 @@ static void packet_send_update_stats (
 		case PACKET_TYPE_APP_ERROR:
 			if (cerver) CERVER_STATS_ADD (cerver->stats->sent_packets->n_app_error_packets, 1);
 			#ifdef CLIENT_STATS
-			if (client) client->stats->sent_packets->n_app_error_packets += 1;
+			if (client) CERVER_STATS_ADD (client->stats->sent_packets->n_app_error_packets, 1);
 			#endif
 			#ifdef CONNECTION_STATS
-			connection->stats->sent_packets->n_app_error_packets += 1;
+			CERVER_STATS_ADD (connection->stats->sent_packets->n_app_error_packets, 1);
 			#endif
 			if (lobby) CERVER_STATS_ADD (lobby->stats->sent_packets->n_app_error_packets, 1);
 			break;
@@ -1367,10 +1367,10 @@ static void packet_send_update_stats (
 		case PACKET_TYPE_CUSTOM:
 			if (cerver) CERVER_STATS_ADD (cerver->stats->sent_packets->n_custom_packets, 1);
 			#ifdef CLIENT_STATS
-			if (client) client->stats->sent_packets->n_custom_packets += 1;
+			if (client) CERVER_STATS_ADD (client->stats->sent_packets->n_custom_packets, 1);
 			#endif
 			#ifdef CONNECTION_STATS
-			connection->stats->sent_packets->n_custom_packets += 1;
+			CERVER_STATS_ADD (connection->stats->sent_packets->n_custom_packets, 1);
 			#endif
 			if (lobby) CERVER_STATS_ADD (lobby->stats->sent_packets->n_custom_packets, 1);
 			break;
@@ -1378,10 +1378,10 @@ static void packet_send_update_stats (
 		case PACKET_TYPE_TEST:
 			if (cerver) CERVER_STATS_ADD (cerver->stats->sent_packets->n_test_packets, 1);
 			#ifdef CLIENT_STATS
-			if (client) client->stats->sent_packets->n_test_packets += 1;
+			if (client) CERVER_STATS_ADD (client->stats->sent_packets->n_test_packets, 1);
 			#endif
 			#ifdef CONNECTION_STATS
-			connection->stats->sent_packets->n_test_packets += 1;
+			CERVER_STATS_ADD (connection->stats->sent_packets->n_test_packets, 1);
 			#endif
 			if (lobby) CERVER_STATS_ADD (lobby->stats->sent_packets->n_test_packets, 1);
 			break;
@@ -1389,10 +1389,10 @@ static void packet_send_update_stats (
 		default:
 			if (cerver) CERVER_STATS_ADD (cerver->stats->sent_packets->n_unknown_packets, 1);
 			#ifdef CLIENT_STATS
-			if (client) client->stats->sent_packets->n_unknown_packets += 1;
+			if (client) CERVER_STATS_ADD (client->stats->sent_packets->n_unknown_packets, 1);
 			#endif
 			#ifdef CONNECTION_STATS
-			connection->stats->sent_packets->n_unknown_packets += 1;
+			CERVER_STATS_ADD (connection->stats->sent_packets->n_unknown_packets, 1);
 			#endif
 			if (lobby) CERVER_STATS_ADD (lobby->stats->sent_packets->n_unknown_packets, 1);
 			break;
@@ -1449,11 +1449,11 @@ static void packet_send_failed_stats (
 	if (cerver) CERVER_STATS_ADD (cerver->stats->sent_packets->n_bad_packets, 1);
 
 	#ifdef CLIENT_STATS
-	if (client) client->stats->sent_packets->n_bad_packets += 1;
+	if (client) CERVER_STATS_ADD (client->stats->sent_packets->n_bad_packets, 1);
 	#endif
 
 	#ifdef CONNECTION_STATS
-	if (connection) connection->stats->sent_packets->n_bad_packets += 1;
+	if (connection) CERVER_STATS_ADD (connection->stats->sent_packets->n_bad_packets, 1);
 	#endif
 
 	if (total_sent) *total_sent = 0;
