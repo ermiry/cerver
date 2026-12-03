@@ -434,12 +434,25 @@ void cerver_start_ignore_sigpipe (const Cerver *cerver) {
 
 }
 
+// the cerver owns its data: a different one releases the one it replaces like its teardown,
+// with its delete or with free (), and the same one again is kept (it was replaced without releasing it)
+static void cerver_data_replace (Cerver *cerver, const void *data) {
+
+	if (cerver->cerver_data && (cerver->cerver_data != data)) {
+		if (cerver->delete_cerver_data) cerver->delete_cerver_data (cerver->cerver_data);
+		else free (cerver->cerver_data);
+	}
+
+}
+
 // sets the cerver's data and a way to free it
 void cerver_set_cerver_data (
 	Cerver *cerver, void *data, Action delete_data
 ) {
 
 	if (cerver) {
+		cerver_data_replace (cerver, data);
+
 		cerver->cerver_data = data;
 		cerver->delete_cerver_data = delete_data;
 	}

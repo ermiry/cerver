@@ -672,7 +672,8 @@ CERVER_EXPORT void cerver_set_receive_resync (
  * @param[in,out] cerver the cerver
  * @param[in] data the data, the cerver owns it from now on
  * @param[in] delete_data releases the data in the teardown, NULL to release it with free ()
- * @warning It replaces the data of the type of the cerver (a game, the files cerver), without releasing it.
+ * @warning A different data releases the one it replaces, with its delete or with free (), also the data of the
+ * type of the cerver (a game, the files cerver); the same data again is kept.
  */
 CERVER_EXPORT void cerver_set_cerver_data (
 	Cerver *cerver, void *data, Action delete_data

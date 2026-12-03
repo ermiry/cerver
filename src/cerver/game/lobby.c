@@ -357,10 +357,24 @@ void lobby_set_packet_handler (Lobby *lobby, Action packet_handler) {
 
 }
 
+// the lobby owns its settings and its game data: a different value releases the one it replaces like
+// lobby_delete (), with its delete or with free (), and the same one again is kept
+// (it was replaced without releasing it)
+static void lobby_value_replace (void *current, Action current_delete, const void *value) {
+
+	if (current && (current != value)) {
+		if (current_delete) current_delete (current);
+		else free (current);
+	}
+
+}
+
 // sets the lobby settings and a function to delete it
 void lobby_set_game_settings (Lobby *lobby, void *game_settings, Action game_settings_delete) {
 
 	if (lobby) {
+		lobby_value_replace (lobby->game_settings, lobby->game_settings_delete, game_settings);
+
 		lobby->game_settings = game_settings;
 		lobby->game_settings_delete = game_settings_delete;
 	}
@@ -371,6 +385,8 @@ void lobby_set_game_settings (Lobby *lobby, void *game_settings, Action game_set
 void lobby_set_game_data (Lobby *lobby, void *game_data, Action game_data_delete) {
 
 	if (lobby) {
+		lobby_value_replace (lobby->game_data, lobby->game_data_delete, game_data);
+
 		lobby->game_data = game_data;
 		lobby->game_data_delete = game_data_delete;
 	}
