@@ -26,8 +26,8 @@ extern "C" {
 /**
  * @brief The stats of the admin cerver.
  *
- * @warning The counters are plain integers, not the __atomic ones of CerverStats: they are updated by the admin
- * poll, the handlers and the on hold poll without a common lock.
+ * @threadsafety The admin poll, the handlers and the threads that send to the admins update the counters with
+ * #CERVER_STATS_ADD, like the ones of CerverStats.
  */
 struct _AdminCerverStats {
 
