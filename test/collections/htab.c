@@ -2,10 +2,16 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include <pthread.h>
+
 #include <cerver/collections/htab.h>
 
 #include "../test.h"
 #include "data.h"
+
+#define HTAB_PRINT_RACE_INSERTS		32
+#define HTAB_PRINT_RACE_PRINTS		4
+#define HTAB_PRINT_RACE_VALUE		2000
 
 static Htab *test_htab_create (void) {
 
@@ -420,6 +426,38 @@ static void test_htab_int_get_multple (void) {
 
 }
 
+static void *htab_print_race_insert (void *map_ptr) {
+
+	Htab *map = (Htab *) map_ptr;
+
+	for (unsigned int i = 0; i < HTAB_PRINT_RACE_INSERTS; i++) {
+		const void *key = &i;
+		Data *data = data_new (i, HTAB_PRINT_RACE_VALUE + i);
+
+		test_check_int_eq (htab_insert (map, key, sizeof (unsigned int), data, sizeof (Data)), 0, NULL);
+	}
+
+	return NULL;
+
+}
+
+// a table can be printed while another thread inserts in it (it read the buckets without the mutex)
+static void test_htab_print_while_inserting (void) {
+
+	Htab *map = test_htab_create ();
+
+	pthread_t thread;
+	test_check_int_eq (pthread_create (&thread, NULL, htab_print_race_insert, map), 0, NULL);
+
+	for (unsigned int i = 0; i < HTAB_PRINT_RACE_PRINTS; i++) htab_print (map);
+
+	test_check_int_eq (pthread_join (thread, NULL), 0, NULL);
+	test_check_int_eq ((int) map->count, HTAB_PRINT_RACE_INSERTS, NULL);
+
+	htab_destroy (map);
+
+}
+
 void collections_tests_htab (void) {
 
 	(void) printf ("Testing COLLECTIONS htab...\n");
@@ -435,6 +473,8 @@ void collections_tests_htab (void) {
 	test_htab_int_get_single ();
 
 	test_htab_int_get_multple ();
+
+	test_htab_print_while_inserting ();
 
 	(void) printf ("Done!\n");
 
