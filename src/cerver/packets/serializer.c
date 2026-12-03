@@ -184,6 +184,13 @@ static void serializer_member_write_signed (void *member, const size_t size, con
 
 }
 
+// the member of an arena field is a pointer, it is written with the size of the pointer
+static void serializer_member_write_pointer (char *member, const void *pointer) {
+
+	(void) memcpy (member, &pointer, sizeof (pointer));
+
+}
+
 static u32 serializer_member_read_count (const void *object, const SerializerField *field) {
 
 	u32 count = 0;
@@ -512,7 +519,7 @@ static void serializer_field_init (const SerializerField *field, char *member) {
 
 		case SERIALIZER_TYPE_TEXT_ARENA:
 		case SERIALIZER_TYPE_BYTES_ARENA:
-			(void) memset (member, 0, sizeof (void *));
+			serializer_member_write_pointer (member, NULL);
 			break;
 
 		case SERIALIZER_TYPE_ARRAY:
@@ -580,7 +587,7 @@ static void serializer_write_big_endian (
 	SerializerWriter *writer, const u64 value, const size_t length
 ) {
 
-	u8 bytes[sizeof (u64)];
+	u8 bytes[sizeof (u64)] = { 0 };
 	for (size_t i = 0; i < length; i++) {
 		bytes[i] = (u8) (value >> ((length - 1 - i) * SERIALIZER_BITS_PER_BYTE));
 	}
@@ -773,7 +780,7 @@ static SerializerResult serializer_encode_text_arena (
 ) {
 
 	const char *text = NULL;
-	(void) memcpy (&text, member, sizeof (char *));
+	(void) memcpy (&text, member, sizeof (text));
 
 	const size_t length = text ? strnlen (text, field->capacity + 1) : 0;
 
@@ -794,7 +801,7 @@ static SerializerResult serializer_encode_bytes (
 
 	const u8 *bytes = (const u8 *) member;
 	if (field->type == SERIALIZER_TYPE_BYTES_ARENA) {
-		(void) memcpy (&bytes, member, sizeof (u8 *));
+		(void) memcpy (&bytes, member, sizeof (bytes));
 	}
 
 	if (count > field->capacity) result = SERIALIZER_RESULT_LENGTH;
@@ -1149,7 +1156,8 @@ static SerializerResult serializer_decode_unsigned (
 		result = SERIALIZER_RESULT_RANGE;
 	}
 
-	if ((result == SERIALIZER_RESULT_NONE) && reader->writing) {
+	// the first pass of a decode only checks: it has no object, so no member
+	if ((result == SERIALIZER_RESULT_NONE) && member) {
 		serializer_member_write_unsigned (member, size, head.value);
 	}
 
@@ -1198,7 +1206,7 @@ static SerializerResult serializer_decode_signed (
 		result = SERIALIZER_RESULT_RANGE;
 	}
 
-	if ((result == SERIALIZER_RESULT_NONE) && reader->writing) {
+	if ((result == SERIALIZER_RESULT_NONE) && member) {
 		serializer_member_write_signed (member, field->size, value);
 	}
 
@@ -1218,7 +1226,7 @@ static SerializerResult serializer_decode_bool (SerializerReader *reader, char *
 		result = SERIALIZER_RESULT_TYPE;
 	}
 
-	if ((result == SERIALIZER_RESULT_NONE) && reader->writing) {
+	if ((result == SERIALIZER_RESULT_NONE) && member) {
 		const bool value = (head.info == SERIALIZER_SIMPLE_TRUE);
 		(void) memcpy (member, &value, sizeof (bool));
 	}
@@ -1263,7 +1271,7 @@ static SerializerResult serializer_decode_float (
 		result = SERIALIZER_RESULT_RANGE;
 	}
 
-	if ((result == SERIALIZER_RESULT_NONE) && reader->writing) {
+	if ((result == SERIALIZER_RESULT_NONE) && member) {
 		if (type == SERIALIZER_TYPE_F32) {
 			const float single = (float) value;
 			(void) memcpy (member, &single, sizeof (float));
@@ -1328,7 +1336,7 @@ static SerializerResult serializer_decode_text (
 		reader, SERIALIZER_MAJOR_TEXT, (u64) field->size - 1, &payload, &length
 	);
 
-	if ((result == SERIALIZER_RESULT_NONE) && reader->writing) {
+	if ((result == SERIALIZER_RESULT_NONE) && member) {
 		(void) memset (member, 0, field->size);
 		(void) memcpy (member, payload, length);
 	}
@@ -1349,7 +1357,7 @@ static SerializerResult serializer_decode_bytes (
 		reader, SERIALIZER_MAJOR_BYTES, field->capacity, &payload, &length
 	);
 
-	if ((result == SERIALIZER_RESULT_NONE) && reader->writing) {
+	if ((result == SERIALIZER_RESULT_NONE) && object) {
 		(void) memset (member, 0, field->size);
 		(void) memcpy (member, payload, length);
 		serializer_member_write_count (object, field, (u32) length);
@@ -1401,10 +1409,10 @@ static SerializerResult serializer_decode_arena (
 			if (text) copy[length] = '\0';
 		}
 
-		if (reader->writing) (void) memcpy (member, &copy, sizeof (char *));
+		if (member) serializer_member_write_pointer (member, copy);
 	}
 
-	if ((result == SERIALIZER_RESULT_NONE) && reader->writing && !text) {
+	if ((result == SERIALIZER_RESULT_NONE) && object && !text) {
 		serializer_member_write_count (object, field, (u32) length);
 	}
 
@@ -1437,7 +1445,7 @@ static SerializerResult serializer_decode_array (
 			: serializer_decode_scalar (reader, field, field->element_type, element);
 	}
 
-	if ((result == SERIALIZER_RESULT_NONE) && reader->writing) {
+	if ((result == SERIALIZER_RESULT_NONE) && object) {
 		serializer_member_write_count (object, field, (u32) head.value);
 	}
 
@@ -1582,7 +1590,7 @@ static SerializerResult serializer_decode_object (
 		result = SERIALIZER_RESULT_ELEMENTS;
 	}
 
-	if ((result == SERIALIZER_RESULT_NONE) && reader->writing) {
+	if ((result == SERIALIZER_RESULT_NONE) && object) {
 		serializer_objects_init (schema, object);
 	}
 
