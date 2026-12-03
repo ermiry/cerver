@@ -308,8 +308,11 @@ static unsigned int job_queue_ring_grow (JobQueueRing *ring) {
 
 	JobQueueEntry *entries = (JobQueueEntry *) malloc (capacity * sizeof (JobQueueEntry));
 	if (entries) {
+		// the source wraps at the end of the old ring
+		size_t source = ring->head;
 		for (size_t index = 0; index < ring->count; index++) {
-			entries[index] = ring->entries[(ring->head + index) % ring->capacity];
+			entries[index] = ring->entries[source];
+			source = ((source + 1) < ring->capacity) ? (source + 1) : 0;
 		}
 
 		free (ring->entries);
