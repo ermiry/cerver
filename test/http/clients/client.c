@@ -1177,6 +1177,12 @@ static void test_client_resolve (void) {
 	test_check (entry->n_addresses > 0, "the addresses of the name were not remembered");
 	test_check_unsigned_eq (client->pools[0].dns_next, 1, NULL);
 
+	// the server only listens in IPv4: the address that connected is the first one that the next request tries,
+	// since the 3.0b-15 (with ::1 first, each new connection tried it and failed before the IPv4 one, §50 #7)
+	test_check_int_eq (
+		entry->addresses[0].address.ss_family, AF_INET, "the address that connected is not the first one"
+	);
+
 	client_test_get (client, url, CERVER_HTTP_CLIENT_ERROR_NONE, CLIENT_TEST_STATUS_OK, client_text_body);
 	test_check_unsigned_eq (client->pools[0].dns_next, 1, "the same name took another entry");
 
