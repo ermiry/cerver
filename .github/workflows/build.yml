@@ -42,6 +42,11 @@ jobs:
       - name: g++ benchmarks
         run: make CC=g++ bench tree load
 
+      - name: gcc headers
+        run: bash test/headers.sh
+      - name: g++ headers
+        run: CC=g++ bash test/headers.sh
+
       - name: Archive Shared Library
         uses: actions/upload-artifact@v7
         with:
@@ -75,6 +80,16 @@ jobs:
         run: make TYPE=test ZLIB=1 CC=g++ test
       - name: g++ run tests
         run: bash test/run.sh
+
+      - name: clean
+        run: make clean
+
+      - name: gcc library without recycling
+        run: make TYPE=test RECYCLE=0
+      - name: gcc tests without recycling
+        run: make TYPE=test RECYCLE=0 test
+      - name: gcc faults without recycling
+        run: ./test/bin/faults
 
   clang:
     name: Cerver build & tests with clang
