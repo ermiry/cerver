@@ -89,6 +89,18 @@
 /** @brief cerver_start () ignores SIGPIPE by default when the process has not set a handler for it. */
 #define CERVER_DEFAULT_IGNORE_SIGPIPE				true
 
+/**
+ * @brief A cerver does not answer the stats requests of its clients by default (cerver_set_stats_requests ()).
+ * @since 1.9.3
+ */
+#define CERVER_DEFAULT_STATS_REQUESTS				false
+
+/**
+ * @brief A corrupted stream closes its connection by default (cerver_set_receive_resync ()).
+ * @since 1.9.3
+ */
+#define CERVER_DEFAULT_RECEIVE_RESYNC				false
+
 /** @brief The default number of threads of the thpool. */
 #define CERVER_DEFAULT_POOL_THREADS					4
 
@@ -538,6 +550,19 @@ struct _Cerver {
 	 */
 	bool io_threads_affinity;
 
+	/**
+	 * @brief The cerver answers the stats requests of its authenticated clients, see cerver_set_stats_requests ();
+	 * at the end of the struct, so the offsets of the other fields do not change.
+	 * @since 1.9.3
+	 */
+	bool stats_requests;
+
+	/**
+	 * @brief A corrupted stream of a client continues at its next valid header, see cerver_set_receive_resync ().
+	 * @since 1.9.3
+	 */
+	bool receive_resync;
+
 };
 
 /** @brief A cerver, see struct _Cerver. */
@@ -666,12 +691,49 @@ CERVER_EXPORT void cerver_set_ignore_sigpipe (
 );
 
 /**
+ * @brief Sets whether the cerver answers the stats requests of its clients (client_request_cerver_stats ()).
+ *
+ * A client that asks for the stats gets a PACKET_TYPE_CERVER packet of CERVER_PACKET_TYPE_STATS with a
+ * CerverStatsSummary: its uptime, its clients and its connections, and the packets and bytes that it received and
+ * sent. A connection that is on hold (not authenticated yet) never gets them, and a cerver without the option
+ * ignores the request, as it did before.
+ *
+ * @param[in,out] cerver the cerver
+ * @param[in] value true to answer them, the default is #CERVER_DEFAULT_STATS_REQUESTS
+ * @warning The stats tell a client how busy the cerver is: enable them only for clients that can know it.
+ * @since 1.9.3
+ */
+CERVER_EXPORT void cerver_set_stats_requests (
+	Cerver *cerver, bool value
+);
+
+/**
+ * @brief Sets whether a corrupted stream of a client continues at its next valid header instead of closing.
+ *
+ * A header that does not decode or a packet with an invalid size means that the stream is corrupted: by default
+ * the connection is closed. With the resync, the rest of the received buffer is searched for the next header that
+ * decodes and has a valid size, from the byte after the start of the bad one, and the packets continue from it;
+ * the bad bytes are counted as one bad packet (so the check of the bad packets still drops the connection), and the
+ * connection is closed when the buffer has no valid header. The search does not cross to the next buffer.
+ *
+ * @param[in,out] cerver the cerver
+ * @param[in] value true to resync, the default is #CERVER_DEFAULT_RECEIVE_RESYNC
+ * @warning Random bytes can look like a valid header: use it with peers that only send cerver packets, like the
+ * clients of a link that can corrupt them, not with any peer of the network.
+ * @since 1.9.3
+ */
+CERVER_EXPORT void cerver_set_receive_resync (
+	Cerver *cerver, bool value
+);
+
+/**
  * @brief Sets the data of the cerver and how to release it.
  *
  * @param[in,out] cerver the cerver
  * @param[in] data the data, the cerver owns it from now on
  * @param[in] delete_data releases the data in the teardown, NULL to release it with free ()
- * @warning It replaces the data of the type of the cerver (a game, the files cerver), without releasing it.
+ * @warning A different data releases the one it replaces, with its delete or with free (), also the data of the
+ * type of the cerver (a game, the files cerver); the same data again is kept.
  */
 CERVER_EXPORT void cerver_set_cerver_data (
 	Cerver *cerver, void *data, Action delete_data

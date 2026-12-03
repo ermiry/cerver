@@ -1430,6 +1430,22 @@ static void cerver_start_failed_log (const Cerver *cerver, const int error) {
 
 }
 
+// the stop is logged here, by the thread of cerver_start (), and not by cerver_shutdown (),
+// that a signal handler calls (a log is not async-signal-safe)
+static void cerver_start_stopped_log (const Cerver *cerver) {
+
+	#ifdef CERVER_DEBUG
+	cerver_log (
+		LOG_TYPE_DEBUG, LOG_TYPE_CERVER,
+		"The cerver %s has stopped accepting connections.",
+		cerver->info->name
+	);
+	#else
+	(void) cerver;
+	#endif
+
+}
+
 // initializes cerver's structures like thpool (if any)
 // and any other processes that have been configured before
 // a cerver is started only once, a stop requested before cancels it
@@ -1526,6 +1542,8 @@ u8 cerver_start (Cerver *cerver) {
 
 		// the accept loop has ended or the cerver failed to start
 		cerver_stop_request (cerver);
+
+		if (!retval) cerver_start_stopped_log (cerver);
 
 		errno = error;
 	}
