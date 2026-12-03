@@ -69,7 +69,8 @@
 // coverage holes:
 // - a handler can not be cancelled when its client leaves, it can only ask for its state
 
-#define DISCONNECT_PORT_BASE				(10240)
+// out of the ports of the loop (10240 …) and of the WebSocket suites (11264 …) (§50 #12)
+#define DISCONNECT_PORT_BASE				((1 << 13) + (1 << 12))
 
 #define DISCONNECT_THREADS					16
 #define DISCONNECT_QUEUE_SIZE				1024
