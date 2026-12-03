@@ -9,7 +9,7 @@
 > | **Fecha** | 2026-11-13 (L0, el plan de la línea) |
 > | **Rama base** | `nightly` en la 2.1b-13 (`b8217b7b`); `labs-beta` desde `nightly-beta` en el tag `2.1b-13` (`a6f32f14`) |
 > | **Ramas** | `labs` (desarrollo) y `labs-beta` (las betas 3.0b-N) |
-> | **Estado** | L0 a L0.4 hechas (de la 3.0b-1 a la 3.0b-5); L1, el JSON propio, hecha en dos betas: la 3.0b-6 (el módulo, §4.1) y la 3.0b-7 (HTTP sobre él, Jansson fuera de la API); L2, el JWT propio, hecha en la 3.0b-8 (§4.2, libjwt y Jansson borrados); L3, el parser HTTP/1.1 propio, hecha en la 3.0b-9 (§4.3, llhttp y multipart-parser-c fuera); L0.5, la sincronía con las otras líneas, en la 3.0b-10 (§4.0.5); L4, el I/O sobre io_uring (§4.4), hecha en la 3.0b-11 (el anillo, el respaldo de epoll, los loops por núcleo, la conexión y los handlers en el loop); L5, la API de aplicación (§4.5), en dos betas: la primera parte en la 3.0b-12 (un contexto por petición, las vistas, el escritor de la respuesta, solo grupos y endpoints, un web cerver siempre sobre los event loops) y la segunda en la 3.0b-13 (las respuestas y la autenticación diferidas, el cliente HTTP propio sobre el loop, multipart en streaming y sus bodies fuera del loop); L5.1, lo que L5 dejó, en la 3.0b-14 (§4.5.4: los settings por grupo, las diferidas que nadie completa, el paro sin resets, los headers instalados y el core de la 1.9.1); lo que L4 dejó para medir pasa a la beta de optimización, la 3.0b-15 (§4.5.3), y L6 … L9 son de la 3.0b-16 a la 3.0b-19 |
+> | **Estado** | L0 a L0.4 hechas (de la 3.0b-1 a la 3.0b-5); L1, el JSON propio, hecha en dos betas: la 3.0b-6 (el módulo, §4.1) y la 3.0b-7 (HTTP sobre él, Jansson fuera de la API); L2, el JWT propio, hecha en la 3.0b-8 (§4.2, libjwt y Jansson borrados); L3, el parser HTTP/1.1 propio, hecha en la 3.0b-9 (§4.3, llhttp y multipart-parser-c fuera); L0.5, la sincronía con las otras líneas, en la 3.0b-10 (§4.0.5); L4, el I/O sobre io_uring (§4.4), hecha en la 3.0b-11 (el anillo, el respaldo de epoll, los loops por núcleo, la conexión y los handlers en el loop); L5, la API de aplicación (§4.5), en dos betas: la primera parte en la 3.0b-12 (un contexto por petición, las vistas, el escritor de la respuesta, solo grupos y endpoints, un web cerver siempre sobre los event loops) y la segunda en la 3.0b-13 (las respuestas y la autenticación diferidas, el cliente HTTP propio sobre el loop, multipart en streaming y sus bodies fuera del loop); L5.1, lo que L5 dejó, en la 3.0b-14 (§4.5.4: los settings por grupo, las diferidas que nadie completa, el paro sin resets, los headers instalados y el core de la 1.9.1); L5.2, la sincronía con el core de la 1.9.2 a la 1.9.4, en la 3.0b-15 (§4.5.5); lo que L4 dejó para medir pasa a la beta de optimización, la 3.0b-16 (§4.5.3), y L6 … L9 son de la 3.0b-17 a la 3.0b-20 |
 
 **Las citas `archivo:línea`:**
 
@@ -164,11 +164,12 @@ puede ocupar varias.
 | **L5** | 3.0b-12 | La API de aplicación, primera parte: un contexto por petición, las vistas, el escritor de la respuesta, solo grupos y endpoints, un web cerver siempre sobre los event loops | L4 |
 | **L5** | 3.0b-13 | La API de aplicación, segunda parte: los handlers y la auth asíncronos, el cliente HTTP propio sobre el loop, multipart en streaming | 3.0b-12 |
 | **L5.1** | 3.0b-14 | Lo que L5 dejó: los settings por grupo y por endpoint que faltaban, las diferidas que nadie completa, el paro sin resets, la segunda pasada de los headers instalados; y el core de la 1.9.1 (§4.5.4) | L5 |
-| **LO** | 3.0b-15 | La optimización: lo que L4 y L5 dejaron para medir, y la decisión de la implementación de máximo rendimiento | L5.1 |
-| **L6** | 3.0b-16 | SHA-1, SHA-256, base64 y deflate propios | L0.2 |
-| **L7** | 3.0b-17 | HPACK y HTTP/2 | L4, L5, LO |
-| **L8** | 3.0b-18 | TLS con el proveedor, sobre el ring | L4, LO |
-| **L9** | 3.0b-19 | WebSocket sobre el I/O nuevo | L4, L5, LO |
+| **L5.2** | 3.0b-15 | La sincronía con el core de la 1.9.2, la 1.9.3 y la 1.9.4 (el que la 2.0 lleva), los puertos de las suites de HTTP y la caché de DNS del cliente (§4.5.5) | L5.1 |
+| **LO** | 3.0b-16 | La optimización: lo que L4 y L5 dejaron para medir, y la decisión de la implementación de máximo rendimiento | L5.2 |
+| **L6** | 3.0b-17 | SHA-1, SHA-256, base64 y deflate propios | L0.2 |
+| **L7** | 3.0b-18 | HPACK y HTTP/2 | L4, L5, LO |
+| **L8** | 3.0b-19 | TLS con el proveedor, sobre el ring | L4, LO |
+| **L9** | 3.0b-20 | WebSocket sobre el I/O nuevo | L4, L5, LO |
 | **Release** | → 3.0 | §2 | 2.1 en `master` |
 
 **Fuera de la meta:** la implementación mayor de game (los `GameSettings` de la aplicación, un lobby sobre el loop)
@@ -684,7 +685,7 @@ pool y lo rápido se declara «loop» (el default cambia en L5); el kernel míni
 - **Las pruebas:** las unidades del anillo y de los dos backends, el eje del backend en las suites, la inyección de
   fallos de `syscall ()`, y `benchmarks/flood` (un cliente de carga por eventos con pipelining).
 
-#### 4.4.2 Lo que pasa a la beta de optimización (3.0b-15)
+#### 4.4.2 Lo que pasa a la beta de optimización (3.0b-16)
 
 L4 se cerró con la 3.0b-11 (decisión del 2026-11-18): lo que era su segunda parte se mide y se decide en la beta de
 optimización (§4.5.3), después de L5.
@@ -780,11 +781,12 @@ Hecha (2026-11-18):
   con nombre viejo), y el `mkdir` del directorio de los uploads de una petición, que todavía corre en su loop.
 - **pycerver `labs`** se rehace en su sesión, con la lista de lo que cambia para los bindings.
 
-#### 4.5.3 LO — La optimización (3.0b-15)
+#### 4.5.3 LO — La optimización (3.0b-16)
 
 Una beta dedicada, sin funciones nuevas (decisión del usuario, 2026-11-18): se mide todo y se decide la
 implementación de máximo rendimiento. El 2026-11-23 el usuario la movió a la 3.0b-15: la 3.0b-14 cierra antes lo
-que L5 dejó (§4.5.4), para medir sobre la API terminada.
+que L5 dejó (§4.5.4), para medir sobre la API terminada; el 2026-12-02 pasó a la 3.0b-16, detrás de la sincronía
+con el core de la 2.0 (§4.5.5).
 
 - **La holgura de las asignaciones por conexión** de `test/performance.sh` (el extra de 13 a 102 por 1 024
   requests, igual en GET, POST y bearer): se mide de dónde sale y se fija con su causa.
@@ -832,6 +834,22 @@ Hecha (2026-11-23):
   incluyen `routes/{middleware,route,validator}.h` y `headers/fields.h`, cuyos tipos son de la API.
 - **El cliente HTTP:** un límite de conexiones simultáneas por destino, y los pools de los loops nuevos de un cerver
   que rearranca con más loops.
+
+#### 4.5.5 L5.2 — La sincronía con el core de la 2.0 (3.0b-15)
+
+Hecha (2026-12-02):
+
+- **El core de la 1.9.2, la 1.9.3 y la 1.9.4 de `core`** (el que la 2.0b-81 lleva): los barridos y el reloj de
+  `test/faults/` (con las syscalls de `labs`), el drenado con un deadline para los hilos de las conexiones, los
+  `ThreadGroup` monotónicos, las stats por paquete y con campos, la resync del receive, SHA-256 con ARMv8, las stats
+  con atómicos, los setters que liberan lo que reemplazan, el receive de los polls sin socket, el scoreboard y los
+  analizadores con seis supresiones.
+- **Los puertos de las suites de HTTP** que se enciman en `test/bin/http` (las features de los pools, el disconnect
+  del loop y de WebSocket).
+- **La caché de DNS del cliente** pone primero la dirección que conectó.
+
+**Queda pendiente:** en el drenado de `labs`, cada paso del event loop y de los pools toma el timeout entero; solo los
+hilos de las conexiones toman lo que queda.
 
 ### 4.6 L6 — SHA-1, SHA-256, base64 y deflate propios
 
