@@ -90,33 +90,34 @@ void admin_cerver_packet_send_update_stats (
 	PacketType packet_type, size_t sent
 ) {
 
-	stats->total_n_packets_sent += 1;
-	stats->total_bytes_sent += sent;
+	// the packets to the admins are sent from any thread
+	CERVER_STATS_ADD (stats->total_n_packets_sent, 1);
+	CERVER_STATS_ADD (stats->total_bytes_sent, sent);
 
 	switch (packet_type) {
 		case PACKET_TYPE_NONE: break;
 
-		case PACKET_TYPE_CERVER: stats->sent_packets->n_cerver_packets += 1; break;
+		case PACKET_TYPE_CERVER: CERVER_STATS_ADD (stats->sent_packets->n_cerver_packets, 1); break;
 
 		case PACKET_TYPE_CLIENT: break;
 
-		case PACKET_TYPE_ERROR: stats->sent_packets->n_error_packets += 1; break;
+		case PACKET_TYPE_ERROR: CERVER_STATS_ADD (stats->sent_packets->n_error_packets, 1); break;
 
-		case PACKET_TYPE_REQUEST: stats->sent_packets->n_request_packets += 1; break;
+		case PACKET_TYPE_REQUEST: CERVER_STATS_ADD (stats->sent_packets->n_request_packets, 1); break;
 
-		case PACKET_TYPE_AUTH: stats->sent_packets->n_auth_packets += 1; break;
+		case PACKET_TYPE_AUTH: CERVER_STATS_ADD (stats->sent_packets->n_auth_packets, 1); break;
 
-		case PACKET_TYPE_GAME: stats->sent_packets->n_game_packets += 1; break;
+		case PACKET_TYPE_GAME: CERVER_STATS_ADD (stats->sent_packets->n_game_packets, 1); break;
 
-		case PACKET_TYPE_APP: stats->sent_packets->n_app_packets += 1; break;
+		case PACKET_TYPE_APP: CERVER_STATS_ADD (stats->sent_packets->n_app_packets, 1); break;
 
-		case PACKET_TYPE_APP_ERROR: stats->sent_packets->n_app_error_packets += 1; break;
+		case PACKET_TYPE_APP_ERROR: CERVER_STATS_ADD (stats->sent_packets->n_app_error_packets, 1); break;
 
-		case PACKET_TYPE_CUSTOM: stats->sent_packets->n_custom_packets += 1; break;
+		case PACKET_TYPE_CUSTOM: CERVER_STATS_ADD (stats->sent_packets->n_custom_packets, 1); break;
 
-		case PACKET_TYPE_TEST: stats->sent_packets->n_test_packets += 1; break;
+		case PACKET_TYPE_TEST: CERVER_STATS_ADD (stats->sent_packets->n_test_packets, 1); break;
 
-		default: stats->sent_packets->n_unknown_packets += 1; break;
+		default: CERVER_STATS_ADD (stats->sent_packets->n_unknown_packets, 1); break;
 	}
 
 }

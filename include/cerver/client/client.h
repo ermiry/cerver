@@ -58,6 +58,12 @@
 /** @brief The default bad packets that a connection of a client can receive before the client ends it. */
 #define CLIENT_DEFAULT_MAX_BAD_PACKETS				16
 
+/**
+ * @brief A corrupted stream from a cerver closes its connection by default (client_set_receive_resync ()).
+ * @since 1.9.3
+ */
+#define CLIENT_DEFAULT_RECEIVE_RESYNC				false
+
 /** @brief The pieces in which client_connection_get_next_packet () reads a packet. */
 #define CLIENT_NEXT_PACKET_BUFFER_SIZE				(1 << 12)
 
@@ -365,6 +371,13 @@ struct _Client {
 	/** @brief The next deleted client that waits to be reused. */
 	struct _Client *recycle_next;
 
+	/**
+	 * @brief A corrupted stream from a cerver continues at its next valid header, see client_set_receive_resync ();
+	 * at the end of the struct, so the offsets of the other fields do not change.
+	 * @since 1.9.3
+	 */
+	bool receive_resync;
+
 };
 
 /** @brief A client, see struct _Client. */
@@ -531,6 +544,19 @@ CERVER_EXPORT void client_set_check_packets (
  */
 CERVER_EXPORT void client_set_max_bad_packets (
 	Client *client, u8 max_bad_packets
+);
+
+/**
+ * @brief Sets whether a corrupted stream from a cerver continues at its next valid header instead of closing, like
+ * cerver_set_receive_resync () does for a cerver.
+ *
+ * @param[in,out] client the client
+ * @param[in] value true to resync, the default is #CLIENT_DEFAULT_RECEIVE_RESYNC
+ * @warning Random bytes can look like a valid header: use it only with cervers that send cerver packets.
+ * @since 1.9.3
+ */
+CERVER_EXPORT void client_set_receive_resync (
+	Client *client, bool value
 );
 
 /**

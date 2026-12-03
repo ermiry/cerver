@@ -296,6 +296,8 @@ Client *client_new (void) {
 		client->stats = NULL;
 
 		client->recycle_next = NULL;
+
+		client->receive_resync = CLIENT_DEFAULT_RECEIVE_RESYNC;
 	}
 
 	return client;
@@ -374,6 +376,12 @@ Client *client_create (void) {
 
 		client_stats_init (&client->stats_storage);
 		client->stats = &client->stats_storage;
+
+		// the connections of a client are used without a check
+		if (!client->connections) {
+			client_delete (client);
+			client = NULL;
+		}
 	}
 
 	return client;
@@ -554,6 +562,15 @@ void client_set_max_bad_packets (
 ) {
 
 	if (client) client->max_bad_packets = max_bad_packets;
+
+}
+
+// a corrupted stream continues at its next valid header, the default value is CLIENT_DEFAULT_RECEIVE_RESYNC
+void client_set_receive_resync (
+	Client *client, bool value
+) {
+
+	if (client) client->receive_resync = value;
 
 }
 
@@ -1382,6 +1399,19 @@ u8 client_start (Client *client) {
 
 }
 
+// a connection that could not be registered is not released by the teardown of its client:
+// its socket from connection_init () is closed here, connection_delete () only closes an active one
+static Connection *client_connection_create_unregistered (Connection *connection) {
+
+	cerver_log_error ("Failed to register a new connection to its client!");
+
+	(void) socket_close (connection->socket);
+	connection_delete (connection);
+
+	return NULL;
+
+}
+
 // creates a new connection that is ready to connect and registers it to the client
 Connection *client_connection_create (
 	Client *client,
@@ -1396,9 +1426,12 @@ Connection *client_connection_create (
 		if (connection) {
 			connection_set_values (connection, ip_address, port, protocol, use_ipv6);
 			connection_init (connection);
-			connection_register_to_client (client, connection);
 
-			connection_set_synchronization (connection);
+			if (connection_register_to_client (client, connection)) {
+				connection = client_connection_create_unregistered (connection);
+			}
+
+			else connection_set_synchronization (connection);
 		}
 	}
 
@@ -1451,8 +1484,8 @@ static void client_connection_get_next_packet_feed (
 	CERVER_STATS_ADD (client->stats->total_bytes_received, size);
 
 	#ifdef CONNECTION_STATS
-	connection->stats->n_receives_done += 1;
-	connection->stats->total_bytes_received += size;
+	CERVER_STATS_ADD (connection->stats->n_receives_done, 1);
+	CERVER_STATS_ADD (connection->stats->total_bytes_received, size);
 	#endif
 
 	connection->receive_handle.buffer = buffer;
