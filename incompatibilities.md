@@ -3,6 +3,24 @@
 The changes of each version that can break code, binaries or peers built with the version before it, the newest first.
 Unlike `CHANGELOG.md`, which only has the current version, every entry stays here.
 
+## 2.0b-81 (from 2.0b-80)
+
+The core of the 1.9.4 of `core`, nothing of HTTP: see the entry «1.9.4 (from 1.9.3)» of `incompatibilities.md` of
+`core`. The ABI and the wire do not change; the core of the two branches is the same again, except the web parts.
+
+- **The setters of the data release the data that they replace** (`cerver_set_cerver_data ()`, `player_set_data ()`,
+  `lobby_set_game_settings ()`, `lobby_set_game_data ()`), with its delete or with `free ()`; the same value again is
+  kept.
+- **`xtoi ()` takes the value without sign**, `c_string_trim ()` takes NULL, and the splits of
+  `c_string_remove_sub_after_token*` return NULL with a NULL sub when a copy can not be allocated.
+- **New:** `client_request_cerver_stats_with_fields ()`, `CerverStatsField` (`CERVER_STATS_FIELD_MAP`) and the
+  `CerverStatsRequest` with `cerver_stats_request_schema`, for the TCP packets of cerver, not for HTTP.
+- **The stats of the files, the packets and the admin cerver are updated with atomics**, `job_queue_start ()` creates
+  its thread once when many threads start it, `htab_print ()` takes the mutex, `cerver_shutdown ()` does not log and
+  a start that fails logs the errno of its step. The parameters of `game/score.h` are `const char *`.
+- **pycerver 1.1.7** binds the new function and its constants, so the pair of this beta is pycerver 1.1.7 with
+  libauth 0.5.1.
+
 ## 2.0b-80 (from 2.0b-79)
 
 The core of the 1.9.3 of `core`, nothing of HTTP. Only additions, off by default, so a web cerver behaves like in
