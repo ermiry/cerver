@@ -9,6 +9,9 @@
 - Updated the roadmap with the sync of the core of 2.1b-27
 - Added the changes of the 2.1b-27 to the incompatibilities
 
+## HTTP
+- Returning the values of the getters without const qualifiers
+
 ## Tests
 - Ported the sweeps & the clock of the faults of the core
 - Ported the tests of the cervers, the clients & the receive
