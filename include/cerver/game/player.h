@@ -92,7 +92,8 @@ CERVER_EXPORT void player_set_id (Player *player, const char *id);
  * @param[in,out] player the player
  * @param[in] data the data, the player owns it
  * @param[in] data_delete releases the data, NULL to release it with free ()
- * @warning Data that was already set is replaced without being released.
+ * @warning A different data releases the one it replaces, with its delete or with free (); the same data again is
+ * kept.
  */
 CERVER_EXPORT void player_set_data (Player *player, void *data, Action data_delete);
 
