@@ -146,6 +146,44 @@ static void test_converters_null (void) {
 
 }
 
+#define XTOI_ALL_BITS			"FFFFFFFF"
+#define XTOI_LARGEST			"7fffffff"
+#define XTOI_LARGEST_VALUE		2147483647
+#define XTOI_NINE_DIGITS		"123456789"
+#define XTOI_LAST_EIGHT			0x23456789
+
+// more than 7 digits are taken without sign: 8 digits are the whole int and more keep the last 8
+// (they overflowed the signed int, undefined, seen with UBSan)
+static void test_xtoi_digits (void) {
+
+	char all_bits[] = XTOI_ALL_BITS;
+	test_check_int_eq (xtoi (all_bits), -1, NULL);
+
+	char largest[] = XTOI_LARGEST;
+	test_check_int_eq (xtoi (largest), XTOI_LARGEST_VALUE, NULL);
+
+	char nine[] = XTOI_NINE_DIGITS;
+	test_check_int_eq (xtoi (nine), XTOI_LAST_EIGHT, NULL);
+
+}
+
+// a NULL string is returned as it is (it was read), and only the white space of the ends is cut
+static void test_c_string_trim (void) {
+
+	test_check_null_ptr (c_string_trim (NULL));
+
+	char padded[] = " \t hola y adios \n ";
+	test_check_str_eq (c_string_trim (padded), "hola y adios", NULL);
+
+	// a byte over 127 is a negative char, it is not white space
+	char high[] = "\xa0hola\xa0";
+	test_check_str_eq (c_string_trim (high), "\xa0hola\xa0", NULL);
+
+	char spaces[] = "   ";
+	test_check_str_eq (c_string_trim (spaces), "", NULL);
+
+}
+
 static void test_c_string_concat (void) {
 
 	char s1[STRING_LEN] = { 0 };
@@ -348,6 +386,8 @@ void utils_tests_c_strings (void) {
 	test_c_string_create_with_ptrs ();
 	test_c_string_remove_sub_after_token_with_idx ();
 	test_converters_null ();
+	test_xtoi_digits ();
+	test_c_string_trim ();
 	test_c_string_concat_safe ();
 	test_c_string_create ();
 	test_c_string_remove_spaces ();

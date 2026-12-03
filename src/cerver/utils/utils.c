@@ -90,24 +90,30 @@ float random_float (const float abs) {
 
 /*** converters ***/
 
-// convert a string representing a hex to a string
+#define XTOI_DIGIT_BITS			4
+
+// the characters between '9' and 'A'
+#define XTOI_LETTERS_GAP		('A' - '9' - 1)
+
+// convert a string representing a hex to a string,
+// the value is taken without sign, so more than 7 digits do not overflow a signed int
 int xtoi (char *hex_string) {
 
-	int i = 0;
+	unsigned int value = 0;
 
-	if (!hex_string) return i;
+	if (!hex_string) return (int) value;
 
 	if ((*hex_string == '0') && (*(hex_string + 1) == 'x')) hex_string += 2;
 
 	while (*hex_string) {
-		char c = toupper (*hex_string++);
+		int c = toupper ((unsigned char) *hex_string++);
 		if ((c < '0') || (c > 'F') || ((c > '9') && (c < 'A'))) break;
 		c -= '0';
-		if (c > 9) c-= 7;
-		i = (i << 4) + c;
+		if (c > 9) c -= XTOI_LETTERS_GAP;
+		value = (value << XTOI_DIGIT_BITS) + (unsigned int) c;
 	}
 
-	return i;
+	return (int) value;
 
 }
 
@@ -479,15 +485,18 @@ char *c_string_remove_sub (char *str, const char *sub) {
 
 }
 
-// removes any white space from the string
+// removes any white space from the string,
+// the <ctype.h> functions take the characters as unsigned (a negative char is undefined)
 char *c_string_trim (char *str) {
 
-	while (isspace (*str)) str++;
+	if (!str) return str;
+
+	while (isspace ((unsigned char) *str)) str++;
 
 	if (*str == 0) return str;
 
 	char *end = str + strlen (str) - 1;
-	while (end > str && isspace (*end)) end--;
+	while (end > str && isspace ((unsigned char) *end)) end--;
 
 	*(end + 1) = 0;
 
@@ -586,6 +595,28 @@ char *c_string_create_with_ptrs (char *first, char *last) {
 
 }
 
+// the two copies of a split: when one of them could not be allocated, both are released,
+// so the caller does not get a sub with a NULL result (it leaked it)
+static char *c_string_split_copies (char *before, char *after, char **sub) {
+
+	if (sub) {
+		if (before && after) {
+			*sub = after;
+		}
+
+		else {
+			free (before);
+			free (after);
+
+			before = NULL;
+			*sub = NULL;
+		}
+	}
+
+	return before;
+
+}
+
 // removes a substring from a c string that is defined after a token
 // returns a newly allocated string without the sub,
 // and option to retrieve the actual substring
@@ -609,9 +640,9 @@ char *c_string_remove_sub_after_token (
 		size_t sub_len = strlen (ptr);
 		size_t diff_len = str_len - sub_len;
 
-		if (sub) *sub = c_string_copy_length (ptr, sub_len);
+		char *after = sub ? c_string_copy_length (ptr, sub_len) : NULL;
 
-		retval = c_string_copy_length (str, diff_len);
+		retval = c_string_split_copies (c_string_copy_length (str, diff_len), after, sub);
 	}
 
 	return retval;
@@ -654,9 +685,9 @@ char *c_string_remove_sub_after_token_with_idx (
 		size_t sub_len = strlen (last_ptr);
 		size_t diff_len = str_len - sub_len;
 
-		if (sub) *sub = c_string_copy_length (last_ptr, sub_len);
+		char *after = sub ? c_string_copy_length (last_ptr, sub_len) : NULL;
 
-		retval = c_string_copy_length (str, diff_len);
+		retval = c_string_split_copies (c_string_copy_length (str, diff_len), after, sub);
 	}
 
 	return retval;
