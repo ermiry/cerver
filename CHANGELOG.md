@@ -1,31 +1,22 @@
 ## General
-- Added the changes of the 3.0b-14 to the incompatibilities
-
-## Client
-- Reading a cerver info without freeing the client connection
-- Keeping the connection of a request whose response fails
+- Ported the build without the recycling & the headers check
+- Updated the roadmap & the CLAUDE.md for the 3.0b-15
+- Added the changes of the 3.0b-15 to the incompatibilities
 
 ## Core
-- Logging the errno of a start of a cerver that fails anywhere
-- Refusing the connections that arrive while the cerver stops
+- Ported the strings, the utils & SHA-256 of the core of 1.9.4
+- Ported the lists, the hash table & the threads of the core
+- Ported the creation, the start & the drain of the cervers
+- Ported the stats requests & the serializer of the core 1.9.4
+- Ported the handlers, the clients & the connections of the core
+- Ported the data & the scoreboard of the games of the core
 
-## HTTP
-- Computing the uptime metric of a cerver for each response
-- Returning the values of the http getters without their const
-- Renamed the public http functions that had the old names
-- Marking the exports of the internal http headers as private
-- Added the timeouts, origins, JWT & uploads of the routes
-- Giving up the deferred requests nobody completes in time
-- Remembering the addresses of the hosts in an HTTP client
+## Client
+- Trying first the address of a host that connected last time
 
 ## Tests
-- Added tests of the connects & requests that cervers close
-- Watching the allocations & their frees in the faults binaries
-- Added a faults test for the client update thread that leaked
-- Checking the start of the cervers of the tests with its errno
-- Testing the settings that the groups & the endpoints have
-- Testing the deferred requests that nobody completes at all
-- Testing the requests that come in while a cerver is stopping
-- Reading the responses of each piece that the fuzzers feed
-- Testing the addresses of hosts that the HTTP client keeps
-- Added the integration pair of the HTTP client & with nginx
+- Ported the sweeps & the clock of the faults of the core
+- Ported the tests of the cervers, the clients & the receive
+- Ported the tests of collections, threads, utils & the games
+- Added a test of the first address that the client keeps
+- Separated the ports of the HTTP suites that share a binary
