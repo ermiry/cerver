@@ -63,6 +63,27 @@ static void string_test (const char input[], const char output[]) {
 
 }
 
+// the long message of the NIST examples, a million 'a': 15625 chunks, with the instructions of the processor
+// when it has them (ARMv8), so every round of them is checked
+#define SHA256_MILLION_LENGTH			1000000
+#define SHA256_MILLION_CHARACTER		'a'
+#define SHA256_MILLION_HASH				"cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0"
+
+static void sha256_million_test (void) {
+
+	char *input = (char *) malloc (SHA256_MILLION_LENGTH);
+	test_check_ptr (input);
+	(void) memset (input, SHA256_MILLION_CHARACTER, SHA256_MILLION_LENGTH);
+
+	char hash_string[SHA256_STRING_LEN] = { 0 };
+	sha256_generate (hash_string, input, SHA256_MILLION_LENGTH);
+
+	test_check_str_eq (hash_string, SHA256_MILLION_HASH, NULL);
+
+	free (input);
+
+}
+
 void utils_tests_sha256 (void) {
 
 	(void) printf ("Testing UTILS sha256...\n");
@@ -71,6 +92,8 @@ void utils_tests_sha256 (void) {
 		const struct string_vector *vector = &STRING_VECTORS[i];
 		string_test (vector->input, vector->output);
 	}
+
+	sha256_million_test ();
 
 	(void) printf ("Done!\n");
 

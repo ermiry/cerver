@@ -24,6 +24,7 @@
 // - game_type_get_with_name () returned the last game type when none matched
 // - game_type_unregister () used the element that it had just released
 // - a second player_set_id () leaked the first id
+// - the data of a player, of a lobby and of a cerver was replaced without releasing it
 
 #define GAME_TEST_PLAYERS			2
 #define GAME_TEST_SCORES			2
@@ -34,14 +35,15 @@
 #define GAME_TEST_BIG_DECREMENT		-100
 #define GAME_TEST_MAX_PLAYERS		4
 
-// two names that share their first 8 bytes, a key with the size of a pointer can not tell them apart
-static char first_player[] = { "long-player-name-1" };
-static char second_player[] = { "long-player-name-2" };
-static char missing_player[] = { "missing-player" };
+// two names that share their first 8 bytes, a key with the size of a pointer can not tell them apart;
+// the scores take them as const (they took char *, so a const name did not compile)
+static const char first_player[] = { "long-player-name-1" };
+static const char second_player[] = { "long-player-name-2" };
+static const char missing_player[] = { "missing-player" };
 
-static char kills[] = { "kills" };
-static char deaths[] = { "deaths" };
-static char assists[] = { "assists" };
+static const char kills[] = { "kills" };
+static const char deaths[] = { "deaths" };
+static const char assists[] = { "assists" };
 
 static const char *first_type = { "deathmatch" };
 static const char *second_type = { "capture" };
@@ -252,6 +254,67 @@ static void test_game_lobbies (void) {
 
 #pragma endregion
 
+#pragma region data
+
+static unsigned int game_test_data_deleted = 0;
+
+static void game_test_data_delete (void *data) {
+
+	game_test_data_deleted += 1;
+
+	free (data);
+
+}
+
+static void *game_test_data_new (void) {
+
+	void *data = malloc (GAME_TEST_VALUE);
+	test_check_ptr (data);
+
+	return data;
+
+}
+
+// a different data releases the one it replaces with its delete, the same data again is kept
+// (it was replaced without releasing it)
+static void test_game_data_replace (void) {
+
+	game_test_data_deleted = 0;
+
+	Player *player = player_new ();
+	test_check_ptr (player);
+	void *data = game_test_data_new ();
+	player_set_data (player, data, game_test_data_delete);
+	player_set_data (player, data, game_test_data_delete);
+	test_check_unsigned_eq (game_test_data_deleted, 0, "the same data of a player was released");
+	player_set_data (player, game_test_data_new (), game_test_data_delete);
+	test_check_unsigned_eq (game_test_data_deleted, 1, "the data that a player replaced was kept");
+	player_delete (player);
+	test_check_unsigned_eq (game_test_data_deleted, 2, NULL);
+
+	Lobby *lobby = lobby_new ();
+	test_check_ptr (lobby);
+	lobby_set_game_settings (lobby, game_test_data_new (), game_test_data_delete);
+	lobby_set_game_settings (lobby, game_test_data_new (), game_test_data_delete);
+	test_check_unsigned_eq (game_test_data_deleted, 3, "the settings that a lobby replaced were kept");
+	lobby_set_game_data (lobby, game_test_data_new (), game_test_data_delete);
+	lobby_set_game_data (lobby, game_test_data_new (), game_test_data_delete);
+	test_check_unsigned_eq (game_test_data_deleted, 4, "the game data that a lobby replaced was kept");
+	lobby_delete (lobby);
+	test_check_unsigned_eq (game_test_data_deleted, 6, NULL);
+
+	Cerver *cerver = cerver_create (CERVER_TYPE_CUSTOM, "game-data-test", CERVER_DEFAULT_PORT, PROTOCOL_TCP, false, 1);
+	test_check_ptr (cerver);
+	cerver_set_cerver_data (cerver, game_test_data_new (), game_test_data_delete);
+	cerver_set_cerver_data (cerver, game_test_data_new (), game_test_data_delete);
+	test_check_unsigned_eq (game_test_data_deleted, 7, "the data that a cerver replaced was kept");
+	cerver_delete (cerver);
+	test_check_unsigned_eq (game_test_data_deleted, 8, NULL);
+
+}
+
+#pragma endregion
+
 int main (int argc, char **argv) {
 
 	test_output_init ();
@@ -268,6 +331,7 @@ int main (int argc, char **argv) {
 	test_game_types ();
 	test_game_players ();
 	test_game_lobbies ();
+	test_game_data_replace ();
 
 	cerver_init ();
 

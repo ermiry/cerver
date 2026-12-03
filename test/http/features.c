@@ -46,7 +46,8 @@
 // (Date, X-Request-Id, CORS, Vary), the entity tags and 304, the compression,
 // the streams, the chunked bodies, the client's address and the metrics
 
-#define FEATURES_TEST_PORT					((1 << 13) + (1 << 10))
+// out of the ports of the pools (9216 …), they run in the same binary (§50 #12)
+#define FEATURES_TEST_PORT					((1 << 13) + (1 << 10) + (1 << 9))
 #define FEATURES_TEST_ADDRESS				"127.0.0.1"
 
 #define FEATURES_TEST_RESPONSE_SIZE			(1 << 16)

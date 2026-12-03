@@ -824,6 +824,19 @@ static void http_client_exchange_unconnected (CerverHttpClientRequest *request, 
 
 }
 
+static void http_client_dns_prefer (const CerverHttpClientRequest *request);
+
+// the connection of a request connected to its address: the cache of its loop tries that one first from now on
+static void http_client_exchange_connected (CerverHttpClientRequest *request, HttpClientConnection *connection) {
+
+	connection->connected = true;
+
+	http_client_dns_prefer (request);
+
+	http_client_exchange_begin (request);
+
+}
+
 // the socket of a connection that was connecting can be written, or it failed
 static void http_client_connection_writable (HttpClientConnection *connection, const int result) {
 
@@ -832,15 +845,8 @@ static void http_client_connection_writable (HttpClientConnection *connection, c
 	if (request && !connection->connected) {
 		const int error = (result < 0) ? -result : http_client_socket_error (connection->source.handle.fd);
 
-		if (error) {
-			http_client_exchange_unconnected (request, error);
-		}
-
-		else {
-			connection->connected = true;
-
-			http_client_exchange_begin (request);
-		}
+		if (error) http_client_exchange_unconnected (request, error);
+		else http_client_exchange_connected (request, connection);
 	}
 
 }
@@ -865,9 +871,7 @@ static void http_client_connection_connect (
 	const HttpClientAddress *address = &request->addresses[request->next_address];
 
 	if (!connect (fd, (const struct sockaddr *) &address->address, address->length)) {
-		connection->connected = true;
-
-		http_client_exchange_begin (request);
+		http_client_exchange_connected (request, connection);
 	}
 
 	else if (
@@ -1073,6 +1077,34 @@ static void http_client_dns_store (const CerverHttpClientRequest *request) {
 		(void) memcpy (entry->addresses, request->addresses, sizeof (entry->addresses));
 		entry->n_addresses = request->n_addresses;
 		entry->expiry = loop->now + HTTP_CLIENT_DNS_CACHE_TTL;
+	}
+
+}
+
+// the address that connected goes first in the entry of its host, so the next connections do not try the ones that
+// failed before it (with ::1 first and a server in 127.0.0.1, every connection tried ::1 and was refused, §50 #7)
+// two addresses are the same when their bytes are, the padding of the struct is not compared
+static bool http_client_address_equals (const HttpClientAddress *one, const HttpClientAddress *two) {
+
+	return (one->length == two->length) && !memcmp (&one->address, &two->address, one->length);
+
+}
+
+static void http_client_dns_prefer (const CerverHttpClientRequest *request) {
+
+	const unsigned int connected = request->next_address;
+
+	HttpClientPool *pool = connected ? http_client_pool_of (request->client, request->source.loop) : NULL;
+	HttpClientDnsEntry *entry = pool ? http_client_dns_find (pool, request) : NULL;
+
+	// another request of the loop can have stored other addresses of the host in the meantime
+	const bool same = entry && (connected < entry->n_addresses)
+		&& http_client_address_equals (&entry->addresses[connected], &request->addresses[connected]);
+
+	if (same) {
+		const HttpClientAddress first = entry->addresses[0];
+		entry->addresses[0] = entry->addresses[connected];
+		entry->addresses[connected] = first;
 	}
 
 }
