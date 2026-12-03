@@ -458,24 +458,29 @@ static void handler_do_while_admin (Handler *handler) {
 
 }
 
+// the lock of the cerver, the client or the admin that owns the handler, NULL for a handler without a type
+static pthread_mutex_t *handler_owner_lock (const Handler *handler) {
+
+	pthread_mutex_t *handlers_lock = NULL;
+
+	switch (handler->type) {
+		case HANDLER_TYPE_CERVER: handlers_lock = handler->cerver->handlers_lock; break;
+		case HANDLER_TYPE_CLIENT: handlers_lock = handler->client->handlers_lock; break;
+		case HANDLER_TYPE_ADMIN: handlers_lock = handler->cerver->admin->handlers_lock; break;
+		default: break;
+	}
+
+	return handlers_lock;
+
+}
+
+// handler_start () refuses a handler without a type, the only one without the lock of its owner
 static void *handler_do (void *handler_ptr) {
 
-	if (handler_ptr) {
-		Handler *handler = (Handler *) handler_ptr;
+	Handler *handler = (Handler *) handler_ptr;
+	pthread_mutex_t *handlers_lock = handler ? handler_owner_lock (handler) : NULL;
 
-		pthread_mutex_t *handlers_lock = NULL;
-		switch (handler->type) {
-			case HANDLER_TYPE_CERVER:
-				handlers_lock = handler->cerver->handlers_lock;
-				break;
-			case HANDLER_TYPE_CLIENT:
-				handlers_lock = handler->client->handlers_lock;
-				break;
-			case HANDLER_TYPE_ADMIN:
-				handlers_lock = handler->cerver->admin->handlers_lock;
-				break;
-			default: break;
-		}
+	if (handlers_lock) {
 
 		// set the thread name
 		if (handler->id >= 0) {
@@ -1908,6 +1913,10 @@ void cerver_receive_internal (
 	CerverReceive *cr,
 	char *packet_buffer, const size_t packet_buffer_size
 ) {
+
+	// a fd without its client or its connection (another thread removed them, or a rogue fd that the receive
+	// already closed) has no socket to read: the polls called it anyway, and it read from a NULL socket
+	if (!cr->socket) return;
 
 	ssize_t rc = recv (
 		cr->socket->sock_fd,
