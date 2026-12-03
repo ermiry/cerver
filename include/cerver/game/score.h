@@ -79,7 +79,7 @@ CERVER_EXPORT void game_score_delete (ScoreBoard *sb);
  * @param[in,out] sb the scoreboard
  * @param[in] newScore the score type, copied
  */
-CERVER_EXPORT void game_score_add_scoreType (ScoreBoard *sb, char *newScore);
+CERVER_EXPORT void game_score_add_scoreType (ScoreBoard *sb, const char *newScore);
 
 /**
  * @brief Adds the players of a lobby by their ids, with the lock of its game cerver; the players without an id are
@@ -98,7 +98,7 @@ CERVER_EXPORT void game_score_add_lobby_players (ScoreBoard *sb, const struct _L
  * @retval 0 the score type was removed
  * @retval 1 a NULL argument or the score type does not exist
  */
-CERVER_EXPORT u8 game_score_remove_scoreType (ScoreBoard *sb, char *oldScore);
+CERVER_EXPORT u8 game_score_remove_scoreType (ScoreBoard *sb, const char *oldScore);
 
 /**
  * @brief Adds a player with every score type in 0.
@@ -108,7 +108,7 @@ CERVER_EXPORT u8 game_score_remove_scoreType (ScoreBoard *sb, char *oldScore);
  * @retval 0 the player was added
  * @retval 1 a NULL argument, the player already exists or it could not be allocated
  */
-CERVER_EXPORT u8 game_score_add_player (ScoreBoard *sb, char *playerName);
+CERVER_EXPORT u8 game_score_add_player (ScoreBoard *sb, const char *playerName);
 
 /**
  * @brief Removes a player and its scores.
@@ -118,7 +118,7 @@ CERVER_EXPORT u8 game_score_add_player (ScoreBoard *sb, char *playerName);
  * @retval 0 the player was removed
  * @retval 1 a NULL argument or the player does not exist
  */
-CERVER_EXPORT u8 game_score_remove_player (ScoreBoard *sb, char *playerName);
+CERVER_EXPORT u8 game_score_remove_player (ScoreBoard *sb, const char *playerName);
 
 /**
  * @brief Sets the value of a score of a player; a negative one is set as 0.
@@ -128,7 +128,7 @@ CERVER_EXPORT u8 game_score_remove_player (ScoreBoard *sb, char *playerName);
  * @param[in] scoreType the score type
  * @param[in] value the value
  */
-CERVER_EXPORT void game_score_set (ScoreBoard *sb, char *playerName, char *scoreType, i32 value);
+CERVER_EXPORT void game_score_set (ScoreBoard *sb, const char *playerName, const char *scoreType, i32 value);
 
 /**
  * @brief Returns the value of a score of a player.
@@ -138,7 +138,7 @@ CERVER_EXPORT void game_score_set (ScoreBoard *sb, char *playerName, char *score
  * @param[in] scoreType the score type
  * @return the value, -1 if the player or the score type does not exist
  */
-CERVER_EXPORT i32 game_score_get (ScoreBoard *sb, char *playerName, char *scoreType);
+CERVER_EXPORT i32 game_score_get (ScoreBoard *sb, const char *playerName, const char *scoreType);
 
 /**
  * @brief Adds a value, that can be negative, to a score of a player; the result is clamped to 0.
@@ -148,7 +148,7 @@ CERVER_EXPORT i32 game_score_get (ScoreBoard *sb, char *playerName, char *scoreT
  * @param[in] scoreType the score type
  * @param[in] value the value to add
  */
-CERVER_EXPORT void game_score_update (ScoreBoard *sb, char *playerName, char *scoreType, i32 value);
+CERVER_EXPORT void game_score_update (ScoreBoard *sb, const char *playerName, const char *scoreType, i32 value);
 
 /**
  * @brief Sets every score of a player to 0.
@@ -156,7 +156,7 @@ CERVER_EXPORT void game_score_update (ScoreBoard *sb, char *playerName, char *sc
  * @param[in,out] sb the scoreboard
  * @param[in] playerName the name
  */
-CERVER_EXPORT void game_score_reset (ScoreBoard *sb, char *playerName);
+CERVER_EXPORT void game_score_reset (ScoreBoard *sb, const char *playerName);
 
 /** @} */
 
