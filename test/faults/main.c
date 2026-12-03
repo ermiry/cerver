@@ -5,12 +5,14 @@
 #include "../test.h"
 #include "client.h"
 #include "clients.h"
+#include "clock.h"
 #include "core.h"
 #include "crypto.h"
 #include "events.h"
 #include "http.h"
 #include "json.h"
 #include "jwt.h"
+#include "sweep.h"
 #include "websockets.h"
 
 int main (void) {
@@ -31,6 +33,10 @@ int main (void) {
 	faults_tests_json ();
 	faults_tests_jwt ();
 	faults_tests_websockets ();
+
+	faults_tests_clock ();
+
+	faults_tests_sweep ();
 
 	(void) printf ("\nDone with FAULTS tests!\n\n");
 
