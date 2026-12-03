@@ -3,6 +3,43 @@
 The changes of each version that can break code, binaries or peers built with the version before it, the newest first.
 Unlike `CHANGELOG.md`, which only has the current version, every entry stays here.
 
+## 1.9.4 (from 1.9.3)
+
+The pending fixes of the core before the 2.0. The ABI and the wire do not change, a 1.9.4 talks with a 1.9.3, but
+some setters release what they replace, and some functions return another value.
+
+- **The setters of the data release the data that they replace:** `cerver_set_cerver_data ()`, `player_set_data ()`,
+  `lobby_set_game_settings ()` and `lobby_set_game_data ()` release the value that was set before with its delete, or
+  with `free ()` without one, like the teardown does; the same value again is kept. They replaced it without
+  releasing it, so an app that kept using the old value, or released it after setting a new one, releases it once now
+  (it leaked before). `cerver_set_cerver_data ()` on a game or a files cerver releases its game or its files cerver.
+- **`xtoi ()` takes the value without sign:** 8 hex digits fill the int (`FFFFFFFF` is -1) and more keep the last 8;
+  they overflowed the signed int, which is undefined.
+- **`c_string_trim ()` takes a NULL string** (it returns NULL), and `c_string_remove_sub_after_token ()` and
+  `c_string_remove_sub_after_token_with_idx ()` return NULL with a NULL sub when one of their copies can not be
+  allocated (they returned the sub with a NULL result).
+- **`job_queue_start ()` creates the thread once also when many threads start the queue at the same time** (each one
+  could see it stopped), and it returns 1 for a NULL queue, as its code always did (its documentation said 0).
+- **The stats are updated with atomics in every thread:** the ones of a files cerver, of the files of a client, of the
+  packets of a client and a connection (with `CLIENT_STATS` and `CONNECTION_STATS`) and of the admin cerver. The
+  structs do not change.
+- **The stats requests can ask for some fields (§49 #12):** `client_request_cerver_stats_with_fields ()` sends a
+  `CerverStatsRequest` (`cerver_stats_request_schema`, in `core/serialization.h`) with the `CerverStatsField` bits
+  of the fields; the `CerverStatsSummary` of the answer has the others in 0. A request without data asks for every
+  field, so a 1.9.3 client gets the same answer; a 1.9.3 cerver does not read the request and answers every field;
+  a request that is not a `CerverStatsRequest` is answered with an error packet (`CERVER_ERROR_PACKET_ERROR`).
+- **`cerver_shutdown ()` does not log**, so a signal handler can call it with `CERVER_DEBUG`; `cerver_start ()` logs
+  the stop in its thread, and a start that fails logs it with the errno of the step that failed.
+- **The scoreboard checks the copies of its names:** `game_score_add_player ()` returns 1 and adds nothing when the
+  name can not be copied (it registered the player with a NULL name, that the next remove read),
+  `game_score_add_scoreType ()` adds nothing, and `game_score_create ()` returns NULL when the copy of a type fails.
+- **A fd of a poll without its client or its connection is not read:** when another thread removed them while the
+  poll was waiting, the receive had no socket and the poll read from it, which crashed the cerver; now it is closed
+  like a rogue fd.
+- **`htab_print ()` takes the mutex of the table.** The parameters of the scores of `game/score.h` are `const char *`.
+- **The analyzers:** ten of their sixteen suppressions are gone, the code that they warned about was rewritten (two
+  were the bugs above); `test/suppressions.txt` keeps six false positives.
+
 ## 1.9.3 (from 1.9.2)
 
 Three additions that are off by default, so a 1.9.3 behaves like a 1.9.2 until an app enables them. Nothing is removed
