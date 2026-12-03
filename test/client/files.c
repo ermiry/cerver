@@ -39,6 +39,10 @@
 #define FILES_WITHOUT_UPLOADS_PORT		7501
 #define FILES_WITHOUT_UPLOADS_NAME		"files-cerver-without-uploads"
 
+// a thread for each connection, so the requests of many connections are handled at the same time
+#define FILES_THREADS_PORT				7502
+#define FILES_THREADS_NAME				"files-cerver-threads"
+
 #define FILES_THREADS					4
 #define FILES_POLL_TIMEOUT				200
 #define FILES_JOIN_SECONDS				8
@@ -65,6 +69,13 @@
 
 #define FILES_FILENAME_SIZE				512
 
+#define FILES_CONCURRENT_CONNECTIONS	4
+#define FILES_CONCURRENT_REQUESTS		16
+#define FILES_CONCURRENT_SENDS			2
+
+// each thread sends its own file, two uploads with the same name in the same second are the same file
+#define FILES_CONCURRENT_SENT_FORMAT	FILES_SEND_PATH "/sent-%u.bin"
+
 typedef struct FilesCerver {
 
 	Cerver *cerver;
@@ -72,6 +83,16 @@ typedef struct FilesCerver {
 	u8 start_result;
 
 } FilesCerver;
+
+typedef struct FilesConcurrent {
+
+	Client *client;
+	Connection *connection;
+	pthread_t thread;
+	char filename[FILES_FILENAME_SIZE];
+	unsigned int errors;
+
+} FilesConcurrent;
 
 static unsigned int cerver_started = 0;
 
@@ -82,6 +103,9 @@ static unsigned int send_file_errors = 0;
 
 static char cerver_saved_filename[FILES_FILENAME_SIZE] = { 0 };
 static char client_saved_filename[FILES_FILENAME_SIZE] = { 0 };
+
+// the threads of the cerver save the uploads of many connections at the same time
+static pthread_mutex_t cerver_saved_filename_lock = PTHREAD_MUTEX_INITIALIZER;
 
 #pragma region files
 
@@ -141,6 +165,12 @@ static void files_directories_create (void) {
 	files_create (FILES_SERVED_PATH "/" FILES_SERVED_NAME, FILES_SIZE, 0);
 	files_create (FILES_SEND_PATH "/" FILES_SENT_NAME, FILES_SIZE, FILES_SENT_SEED);
 
+	char filename[FILES_FILENAME_SIZE] = { 0 };
+	for (unsigned int i = 0; i < FILES_CONCURRENT_SENDS; i++) {
+		(void) snprintf (filename, FILES_FILENAME_SIZE, FILES_CONCURRENT_SENT_FORMAT, i);
+		files_create (filename, FILES_SIZE, FILES_SENT_SEED);
+	}
+
 }
 
 #pragma endregion
@@ -156,7 +186,9 @@ static void files_cerver_upload_cb (
 	(void) client;
 	(void) connection;
 
+	(void) pthread_mutex_lock (&cerver_saved_filename_lock);
 	(void) snprintf (cerver_saved_filename, FILES_FILENAME_SIZE, "%s", saved_filename);
+	(void) pthread_mutex_unlock (&cerver_saved_filename_lock);
 
 	test_counter_add (&cerver_uploads);
 
@@ -185,7 +217,8 @@ static void *files_cerver_thread (void *files_cerver_ptr) {
 // a NULL uploads path leaves the files cerver without one
 static void files_cerver_start (
 	FilesCerver *files_cerver,
-	const char *name, const u16 port, const char *uploads_path
+	const char *name, const u16 port, const char *uploads_path,
+	const CerverHandlerType handler_type
 ) {
 
 	const unsigned int started = __atomic_load_n (&cerver_started, __ATOMIC_SEQ_CST);
@@ -199,7 +232,7 @@ static void files_cerver_start (
 
 	cerver_set_reusable_address_flags (cerver, true);
 	cerver_set_thpool_n_threads (cerver, FILES_THREADS);
-	cerver_set_handler_type (cerver, CERVER_HANDLER_TYPE_POLL);
+	cerver_set_handler_type (cerver, handler_type);
 	cerver_set_poll_time_out (cerver, FILES_POLL_TIMEOUT);
 
 	FileCerver *file_cerver = (FileCerver *) cerver->cerver_data;
@@ -429,6 +462,105 @@ static void test_files_send_without_uploads_path (Client *client, FilesCerver *f
 
 }
 
+static void *files_concurrent_get (void *concurrent_ptr) {
+
+	FilesConcurrent *concurrent = (FilesConcurrent *) concurrent_ptr;
+
+	for (unsigned int i = 0; i < FILES_CONCURRENT_REQUESTS; i++) {
+		if (client_file_get (concurrent->client, concurrent->connection, FILES_MISSING_NAME)) {
+			concurrent->errors += 1;
+		}
+	}
+
+	return NULL;
+
+}
+
+static void *files_concurrent_send (void *concurrent_ptr) {
+
+	FilesConcurrent *concurrent = (FilesConcurrent *) concurrent_ptr;
+
+	if (client_file_send (concurrent->client, concurrent->connection, concurrent->filename)) {
+		concurrent->errors += 1;
+	}
+
+	return NULL;
+
+}
+
+static void files_concurrent_run (
+	FilesConcurrent *concurrent, const unsigned int count,
+	Client *client, const u16 port, void *(*work) (void *)
+) {
+
+	for (unsigned int i = 0; i < count; i++) {
+		concurrent[i].client = client;
+		concurrent[i].connection = files_client_connect (client, port);
+		(void) snprintf (concurrent[i].filename, FILES_FILENAME_SIZE, FILES_CONCURRENT_SENT_FORMAT, i);
+		concurrent[i].errors = 0;
+	}
+
+	for (unsigned int i = 0; i < count; i++) {
+		test_check_int_eq (pthread_create (&concurrent[i].thread, NULL, work, &concurrent[i]), 0, NULL);
+	}
+
+	for (unsigned int i = 0; i < count; i++) {
+		test_check_int_eq (pthread_join (concurrent[i].thread, NULL), 0, NULL);
+		test_check_unsigned_eq (concurrent[i].errors, 0, NULL);
+	}
+
+}
+
+// the requests of many connections are handled by many threads of the cerver at the same time,
+// and every one of them counts in the stats of the files cerver (they were not atomic)
+static void test_files_get_concurrent (Client *client, FilesCerver *files_cerver) {
+
+	const FileCerver *file_cerver = (const FileCerver *) files_cerver->cerver->cerver_data;
+
+	const u64 requests = CERVER_STATS_GET (file_cerver->stats->n_files_requests);
+	const u64 bad_requests = CERVER_STATS_GET (file_cerver->stats->n_bad_files_requests);
+	const unsigned int errors = __atomic_load_n (&not_found_errors, __ATOMIC_SEQ_CST);
+
+	const unsigned int total = FILES_CONCURRENT_CONNECTIONS * FILES_CONCURRENT_REQUESTS;
+
+	FilesConcurrent concurrent[FILES_CONCURRENT_CONNECTIONS];
+	files_concurrent_run (concurrent, FILES_CONCURRENT_CONNECTIONS, client, FILES_THREADS_PORT, files_concurrent_get);
+
+	test_check_unsigned_eq (
+		test_wait_counter (&not_found_errors, errors + total, TEST_WAIT_SECONDS),
+		errors + total, "the missing files were not reported"
+	);
+
+	test_check_unsigned_eq (
+		CERVER_STATS_GET (file_cerver->stats->n_files_requests), requests + total, "a request was not counted"
+	);
+
+	test_check_unsigned_eq (
+		CERVER_STATS_GET (file_cerver->stats->n_bad_files_requests), bad_requests + total, "a bad request was not counted"
+	);
+
+}
+
+// the files that a client sends from many threads count in its stats (they were not atomic)
+static void test_files_send_concurrent (Client *client) {
+
+	const u64 sent = CERVER_STATS_GET (client->file_stats->n_files_sent);
+	const unsigned int uploads = __atomic_load_n (&cerver_uploads, __ATOMIC_SEQ_CST);
+
+	FilesConcurrent concurrent[FILES_CONCURRENT_SENDS];
+	files_concurrent_run (concurrent, FILES_CONCURRENT_SENDS, client, FILES_PORT, files_concurrent_send);
+
+	test_check_unsigned_eq (
+		test_wait_counter (&cerver_uploads, uploads + FILES_CONCURRENT_SENDS, TEST_WAIT_SECONDS),
+		uploads + FILES_CONCURRENT_SENDS, "the cerver did not save the files"
+	);
+
+	test_check_unsigned_eq (
+		CERVER_STATS_GET (client->file_stats->n_files_sent), sent + FILES_CONCURRENT_SENDS, "a sent file was not counted"
+	);
+
+}
+
 #pragma endregion
 
 int main (int argc, char **argv) {
@@ -443,10 +575,22 @@ int main (int argc, char **argv) {
 	files_directories_create ();
 
 	FilesCerver files_cerver = { NULL, 0, 0 };
-	files_cerver_start (&files_cerver, FILES_NAME, FILES_PORT, FILES_CERVER_UPLOADS_PATH);
+	files_cerver_start (
+		&files_cerver, FILES_NAME, FILES_PORT,
+		FILES_CERVER_UPLOADS_PATH, CERVER_HANDLER_TYPE_POLL
+	);
 
 	FilesCerver without_uploads = { NULL, 0, 0 };
-	files_cerver_start (&without_uploads, FILES_WITHOUT_UPLOADS_NAME, FILES_WITHOUT_UPLOADS_PORT, NULL);
+	files_cerver_start (
+		&without_uploads, FILES_WITHOUT_UPLOADS_NAME, FILES_WITHOUT_UPLOADS_PORT,
+		NULL, CERVER_HANDLER_TYPE_POLL
+	);
+
+	FilesCerver threads_cerver = { NULL, 0, 0 };
+	files_cerver_start (
+		&threads_cerver, FILES_THREADS_NAME, FILES_THREADS_PORT,
+		FILES_CERVER_UPLOADS_PATH, CERVER_HANDLER_TYPE_THREADS
+	);
 
 	Connection *connection = NULL;
 	Client *client = files_client_create (&connection);
@@ -457,10 +601,13 @@ int main (int argc, char **argv) {
 	test_files_get_outside (client, connection);
 	test_files_send (client, connection);
 	test_files_send_without_directory (client, connection);
+	test_files_get_concurrent (client, &threads_cerver);
+	test_files_send_concurrent (client);
 	test_files_send_without_uploads_path (client, &without_uploads);
 
 	test_check_unsigned_eq (client_teardown (client), 0, NULL);
 
+	files_cerver_stop (&threads_cerver);
 	files_cerver_stop (&without_uploads);
 	files_cerver_stop (&files_cerver);
 
