@@ -7,7 +7,9 @@
 
 #include <dirent.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <pthread.h>
+#include <sys/socket.h>
 #include <unistd.h>
 
 #include <cerver/admin/admin.h>
@@ -1329,6 +1331,71 @@ static void test_core_stats_requests_disabled (void) {
 
 }
 
+#define CORE_STATS_FIELDS			(CERVER_STATS_FIELD_CONNECTED_CLIENTS | CERVER_STATS_FIELD_RECEIVED_PACKETS)
+#define CORE_STATS_BAD_REQUEST		"not a stats request"
+
+// a stats request with fields is answered with only those fields, the others are 0 (§49 #12),
+// and one with data that is not a CerverStatsRequest is answered with an error, the connection keeps working
+static void test_core_stats_requests_fields (void) {
+
+	core_counters_reset ();
+	client_stats_events = 0;
+	(void) memset (&client_stats, 0, sizeof (CerverStatsSummary));
+
+	const u16 port = core_port++;
+	Cerver *cerver = core_cerver_create (port, CERVER_HANDLER_TYPE_POLL);
+	cerver_set_stats_requests (cerver, true);
+
+	CoreCerver core;
+	core_cerver_start (&core, cerver, port);
+
+	CoreClient client = core_stats_client (port);
+
+	core_client_send (&client, PACKET_TYPE_APP, CORE_REQUEST_ECHO, 0, CORE_PACKETS);
+	test_check_unsigned_eq (test_wait_counter (&echoes, CORE_PACKETS, TEST_WAIT_SECONDS), CORE_PACKETS, NULL);
+
+	test_check_unsigned_eq (
+		client_request_cerver_stats_with_fields (client.client, client.connection, CORE_STATS_FIELDS), 0, NULL
+	);
+
+	test_check_unsigned_eq (
+		test_wait_counter (&client_stats_events, 1, TEST_WAIT_SECONDS),
+		1, "the client did not get the fields of the stats of its cerver"
+	);
+
+	test_check (client_stats.connected_clients >= 1, "a field that was asked for is not in the stats");
+	test_check (client_stats.received_packets >= CORE_PACKETS, "a field that was asked for is not in the stats");
+	test_check_unsigned_eq (client_stats.total_clients, 0, "a field that was not asked for is in the stats");
+	test_check_unsigned_eq (client_stats.sent_packets, 0, "a field that was not asked for is in the stats");
+	test_check_unsigned_eq (client_stats.received_bytes, 0, "a field that was not asked for is in the stats");
+
+	Packet *bad = packet_generate_request (
+		PACKET_TYPE_CERVER, CERVER_PACKET_TYPE_STATS, CORE_STATS_BAD_REQUEST, sizeof (CORE_STATS_BAD_REQUEST)
+	);
+
+	test_check_ptr (bad);
+	packet_set_network_values (bad, NULL, client.client, client.connection, NULL);
+	test_check_unsigned_eq (packet_send (bad, 0, NULL, false), 0, NULL);
+	packet_delete (bad);
+
+	test_check_unsigned_eq (
+		test_wait_counter (&packet_errors, 1, TEST_WAIT_SECONDS), 1, "a bad stats request was not answered with an error"
+	);
+
+	core_client_send (&client, PACKET_TYPE_APP, CORE_REQUEST_ECHO, 0, CORE_PACKETS);
+	test_check_unsigned_eq (
+		test_wait_counter (&echoes, CORE_PACKETS * 2, TEST_WAIT_SECONDS), CORE_PACKETS * 2, NULL
+	);
+
+	test_check_unsigned_eq (
+		__atomic_load_n (&client_stats_events, __ATOMIC_SEQ_CST), 1, "a bad stats request was answered with the stats"
+	);
+
+	core_cerver_stop (&core);
+	core_client_end (&client);
+
+}
+
 // an on hold connection that its client closes disconnects, it is not dropped
 static void test_core_on_hold_disconnected (void) {
 
@@ -2215,6 +2282,51 @@ static void test_core_handler_data_never_started (void) {
 
 }
 
+#define CORE_ROGUE_BYTE				"x"
+#define CORE_ROGUE_WAIT_MS			(TEST_WAIT_SECONDS * 1000)
+
+// a fd of the poll whose client was removed by another thread has no socket in its receive:
+// the poll closes it like a rogue connection (it read from the NULL socket and the cerver crashed)
+static void test_core_poll_rogue_fd (void) {
+
+	core_counters_reset ();
+
+	const u16 port = core_port++;
+	Cerver *cerver = core_cerver_create (port, CERVER_HANDLER_TYPE_POLL);
+
+	CoreCerver core;
+	core_cerver_start (&core, cerver, port);
+
+	int pair[2] = { -1, -1 };
+	test_check_int_eq (socketpair (AF_UNIX, SOCK_STREAM, 0, pair), 0, NULL);
+
+	// a connection that is in the poll and not in the clients of the cerver
+	Connection *connection = connection_create_empty ();
+	test_check_ptr (connection);
+	connection->socket->sock_fd = pair[0];
+
+	test_check_unsigned_eq (cerver_poll_register_connection (cerver, connection), 0, NULL);
+	test_check_int_eq ((int) write (pair[1], CORE_ROGUE_BYTE, sizeof (CORE_ROGUE_BYTE)), (int) sizeof (CORE_ROGUE_BYTE), NULL);
+
+	// the poll closes the rogue fd, so its other end reads the end of the stream,
+	// or a reset because the byte was not read
+	struct pollfd peer = { pair[1], POLLIN, 0 };
+	test_check_int_eq (poll (&peer, 1, CORE_ROGUE_WAIT_MS), 1, "the poll did not close the rogue fd");
+
+	char byte = 0;
+	test_check ((int) read (pair[1], &byte, sizeof (byte)) <= 0, "the rogue fd was not closed");
+
+	test_check (cerver_is_running (cerver), "the cerver stopped");
+
+	// the cerver closed the fd, the connection must not close it again
+	connection->socket->sock_fd = -1;
+	connection_delete (connection);
+	(void) close (pair[1]);
+
+	core_cerver_stop (&core);
+
+}
+
 // the thread of a handler with a queue releases its data, and the handler does not release it again
 static void test_core_handler_data_started (void) {
 
@@ -2254,7 +2366,9 @@ static void test_core_start_failed_socket (void) {
 	cerver_set_reusable_address_flags (failed, false);
 	cerver_set_handler_type (failed, CERVER_HANDLER_TYPE_POLL);
 
+	// the start returns with the error of the step that failed, the bind
 	test_check_unsigned_eq (cerver_start (failed), 1, "a cerver started in a port that is in use");
+	test_check_int_eq (errno, EADDRINUSE, "the start did not return with the error of its bind");
 
 	int pipe_fds[2] = { -1, -1 };
 	test_check_int_eq (pipe (pipe_fds), 0, NULL);
@@ -3277,6 +3391,7 @@ int main (int argc, char **argv) {
 	test_core_client_cerver_events ();
 	test_core_stats_requests ();
 	test_core_stats_requests_disabled ();
+	test_core_stats_requests_fields ();
 	test_core_drop_request_poll ();
 	test_core_drop_request_threads ();
 	test_core_receive_interrupted ();
@@ -3314,6 +3429,7 @@ int main (int argc, char **argv) {
 	test_core_stop_before_start_threads ();
 	test_core_stop_while_starting ();
 	test_core_start_failed_socket ();
+	test_core_poll_rogue_fd ();
 	test_core_handler_data_never_started ();
 	test_core_handler_data_started ();
 	test_core_address_loopback ();
