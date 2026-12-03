@@ -59,7 +59,7 @@ typedef struct HtabBucket {
 /**
  * @brief A hash table.
  *
- * @threadsafety The methods take its mutex, except htab_print ().
+ * @threadsafety The methods take its mutex.
  */
 typedef struct Htab {
 
@@ -252,7 +252,8 @@ extern void htab_destroy (Htab *ht);
  * @brief Prints the buckets and the nodes of the table, for debugging and testing.
  *
  * @param[in] htab the table
- * @warning It only works when both the keys and the values are ints, and it does not take the mutex.
+ * @warning It only works when both the keys and the values are ints.
+ * @threadsafety It takes the mutex of the table.
  */
 extern void htab_print (Htab *htab);
 

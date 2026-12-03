@@ -238,7 +238,8 @@ CERVER_PUBLIC void job_handler_return (
  * @param[in] job_queue a queue of JOB_QUEUE_TYPE_HANDLERS, started with its handler
  * @param[in] data the data
  * @param[in] data_delete releases the data, NULL to keep it
- * @warning Without a job handler (a NULL queue or no memory) it returns right away, without releasing the data.
+ * @note Without a job handler (a NULL queue or no memory) it returns right away, and it releases the data with
+ * data_delete.
  */
 CERVER_PUBLIC void job_handler_wait (
 	struct _JobQueue *job_queue,
@@ -447,7 +448,8 @@ CERVER_PUBLIC JobQueue *job_queue_create_with_priorities (
  *
  * @param[in,out] queue the queue
  * @param[in] handler gets the data of each job handler, in the thread of the queue
- * @warning Set it before job_queue_start (): the thread of the queue calls it without checking it.
+ * @warning Set it before job_queue_start (): the thread of the queue reads it without a lock. Without a handler,
+ * the job handlers are answered without running anything.
  */
 CERVER_PUBLIC void job_queue_set_handler (
 	JobQueue *queue, void (*handler) (void *data)
@@ -669,9 +671,10 @@ CERVER_PUBLIC void job_queue_stats_print (JobQueue *job_queue);
  * handlers to its handler (JOB_QUEUE_TYPE_HANDLERS) until job_queue_stop ().
  *
  * @param[in,out] job_queue the queue, it can be NULL
- * @retval 0 the thread was started, or the queue is NULL
- * @retval 1 a queue of JOB_QUEUE_TYPE_NONE or the thread could not be created
- * @warning A second start creates another thread and loses the first one.
+ * @retval 0 the thread was started
+ * @retval 1 a NULL queue, a queue that is already running, a queue of JOB_QUEUE_TYPE_NONE or the thread could not
+ * be created
+ * @threadsafety Only one start creates the thread, also when many threads start the queue at the same time.
  */
 CERVER_PUBLIC unsigned int job_queue_start (JobQueue *job_queue);
 
