@@ -1400,6 +1400,34 @@ static bool cerver_start_cancelled (Cerver *cerver) {
 
 }
 
+// every start that fails says so with the last error of its thread, also when the step that failed does not log
+static void cerver_start_failed_log (const Cerver *cerver, const int error) {
+
+	char error_description[CERVER_ERRNO_DESCRIPTION_SIZE] = { 0 };
+
+	cerver_log_error (
+		"cerver_start () of cerver %s failed - errno %d (%s)",
+		cerver->info->name, error, strerror_r (error, error_description, sizeof (error_description))
+	);
+
+}
+
+// the stop is logged here, by the thread of cerver_start (), and not by cerver_shutdown (),
+// that a signal handler calls (a log is not async-signal-safe)
+static void cerver_start_stopped_log (const Cerver *cerver) {
+
+	#ifdef CERVER_DEBUG
+	cerver_log (
+		LOG_TYPE_DEBUG, LOG_TYPE_CERVER,
+		"The cerver %s has stopped accepting connections.",
+		cerver->info->name
+	);
+	#else
+	(void) cerver;
+	#endif
+
+}
+
 // initializes cerver's structures like thpool (if any)
 // and any other processes that have been configured before
 // a cerver is started only once, a stop requested before cancels it
@@ -1490,8 +1518,16 @@ u8 cerver_start (Cerver *cerver) {
 			);
 		}
 
+		// the error of the step that failed, before the stop can change it
+		const int error = errno;
+		if (retval) cerver_start_failed_log (cerver, error);
+
 		// the accept loop has ended or the cerver failed to start
 		cerver_stop_request (cerver);
+
+		if (!retval) cerver_start_stopped_log (cerver);
+
+		errno = error;
 	}
 
 	else if (cerver) {
