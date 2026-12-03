@@ -17,7 +17,7 @@
 
 #include "cerver/utils/log.h"
 
-static const char *receive_bad_packet_size = { "The packet is bigger than the maximum size" };
+static const char *const receive_bad_packet_size = { "The packet is bigger than the maximum size" };
 
 #define RECEIVE_BAD_HEADER_MESSAGE_SIZE			128
 #define RECEIVE_BAD_HEADER_MESSAGE				"%s, the cerver expects the header format %d"
@@ -119,12 +119,23 @@ typedef struct ReceiveCursor {
 	size_t max_packet_size;
 	u8 (*dispatch) (ReceiveHandle *receive_handle, Packet *packet);
 
+	// the bytes of the header that was just read that are still in the buffer before the cursor, after its first
+	// one: a resync looks for the next header from them (0 for a header that was split between buffers)
+	size_t header_rest;
+
 } ReceiveCursor;
 
 static void receive_cursor_advance (ReceiveCursor *cursor, const size_t length) {
 
 	cursor->data += length;
 	cursor->remaining -= length;
+
+}
+
+static void receive_cursor_rewind (ReceiveCursor *cursor, const size_t length) {
+
+	cursor->data -= length;
+	cursor->remaining += length;
 
 }
 
@@ -194,10 +205,73 @@ static u8 receive_handle_lost (
 
 }
 
+static bool receive_packet_size_is_valid (
+	const ReceiveCursor *cursor, const u64 packet_size
+);
+
+// the resync of the cerver of the receive, or of its client for the receive of a client
+static bool receive_handle_resyncs (const ReceiveHandle *receive_handle) {
+
+	return receive_handle->cerver ? receive_handle->cerver->receive_resync
+		: (receive_handle->client && receive_handle->client->receive_resync);
+
+}
+
+// the first header of the rest of the buffer that decodes and has a valid size,
+// returns its offset from the cursor, or the remaining bytes when the buffer has none
+static size_t receive_handle_resync_offset (const ReceiveCursor *cursor) {
+
+	size_t offset = 0;
+
+	bool found = false;
+	while (!found && ((offset + PACKET_HEADER_SIZE) <= cursor->remaining)) {
+		PacketHeader header;
+		found = (packet_header_decode ((const u8 *) cursor->data + offset, &header) == PACKET_HEADER_RESULT_NONE)
+			&& receive_packet_size_is_valid (cursor, header.packet_size);
+
+		if (!found) offset += 1;
+	}
+
+	return found ? offset : cursor->remaining;
+
+}
+
+// a corrupted stream (a header that is not valid, or an invalid size) continues at the next valid header of the
+// buffer, from the byte after the start of the bad one: the bad bytes are counted as a bad packet,
+// and the connection is closed when the buffer has no valid header
+static u8 receive_handle_resync (ReceiveHandle *receive_handle, ReceiveCursor *cursor) {
+
+	u8 stop = 0;
+
+	receive_cursor_rewind (cursor, cursor->header_rest);
+	cursor->header_rest = 0;
+
+	const size_t offset = receive_handle_resync_offset (cursor);
+	const int sock_fd = receive_handle_sock_fd (receive_handle);
+
+	if (offset < cursor->remaining) {
+		receive_cursor_advance (cursor, offset);
+		receive_handle->state = RECEIVE_HANDLE_STATE_NORMAL;
+
+		cerver_log_with_date (
+			LOG_TYPE_WARNING, LOG_TYPE_PACKET,
+			"receive_handle_buffer () - skipped %zu corrupted bytes from sock fd <%d>",
+			offset, sock_fd
+		);
+	}
+
+	else {
+		stop = receive_handle_close (receive_handle, sock_fd);
+	}
+
+	return stop;
+
+}
+
 // a header with another format, unknown flags or reserved bytes closes the connection,
 // the error tells the peer the format that the cerver expects
 static u8 receive_handle_bad_header (
-	ReceiveHandle *receive_handle, const PacketHeaderResult result
+	ReceiveHandle *receive_handle, ReceiveCursor *cursor, const PacketHeaderResult result
 ) {
 
 	char message[RECEIVE_BAD_HEADER_MESSAGE_SIZE] = { 0 };
@@ -208,6 +282,8 @@ static u8 receive_handle_bad_header (
 	);
 
 	receive_handle_lost_report (receive_handle, message);
+
+	if (receive_handle_resyncs (receive_handle)) return receive_handle_resync (receive_handle, cursor);
 
 	const int sock_fd = receive_handle_sock_fd (receive_handle);
 
@@ -342,6 +418,19 @@ static void receive_packet_set_values (
 
 }
 
+// a packet with an invalid size is a corrupted stream too: it closes the connection, or resyncs it
+static u8 receive_handle_bad_size (
+	ReceiveHandle *receive_handle, ReceiveCursor *cursor, const u64 packet_size
+) {
+
+	if (!receive_handle_resyncs (receive_handle)) return receive_handle_lost (receive_handle, (size_t) packet_size);
+
+	receive_handle_lost_report (receive_handle, receive_bad_packet_size);
+
+	return receive_handle_resync (receive_handle, cursor);
+
+}
+
 // creates the packet of a complete header
 // a packet without data is dispatched right away
 static u8 receive_handle_packet_start (
@@ -353,8 +442,14 @@ static u8 receive_handle_packet_start (
 
 	const u64 packet_size = header->packet_size;
 
-	Packet *packet = receive_packet_size_is_valid (cursor, packet_size) ?
-		packet_create_with_data ((size_t) packet_size - PACKET_HEADER_SIZE) : NULL;
+	if (!receive_packet_size_is_valid (cursor, packet_size)) {
+		return receive_handle_bad_size (receive_handle, cursor, packet_size);
+	}
+
+	// the cursor moves on from a valid header, a resync never goes back to it
+	cursor->header_rest = 0;
+
+	Packet *packet = packet_create_with_data ((size_t) packet_size - PACKET_HEADER_SIZE);
 
 	if (packet) {
 		receive_packet_set_values (receive_handle, packet, header);
@@ -389,7 +484,7 @@ static u8 receive_handle_encoded_header (
 
 	return (result == PACKET_HEADER_RESULT_NONE)
 		? receive_handle_packet_start (receive_handle, &header, cursor)
-		: receive_handle_bad_header (receive_handle, result);
+		: receive_handle_bad_header (receive_handle, cursor, result);
 
 }
 
@@ -404,6 +499,9 @@ static u8 receive_handle_header (
 	if (cursor->remaining >= PACKET_HEADER_SIZE) {
 		const u8 *encoded = (const u8 *) cursor->data;
 		receive_cursor_advance (cursor, PACKET_HEADER_SIZE);
+
+		// the header is in this buffer, so a resync starts at its second byte
+		cursor->header_rest = PACKET_HEADER_SIZE - 1;
 
 		stop = receive_handle_encoded_header (receive_handle, encoded, cursor);
 	}
@@ -445,6 +543,9 @@ static u8 receive_handle_split_header (
 
 		receive_handle->state = RECEIVE_HANDLE_STATE_NORMAL;
 
+		// the first bytes of the header were in an earlier buffer, a resync starts after it
+		cursor->header_rest = 0;
+
 		stop = receive_handle_encoded_header (receive_handle, encoded, cursor);
 	}
 
@@ -464,7 +565,7 @@ void receive_handle_buffer (
 	if (receive_handle && dispatch) {
 		ReceiveCursor cursor = {
 			receive_handle->buffer, receive_handle->received_size,
-			max_packet_size, dispatch
+			max_packet_size, dispatch, 0
 		};
 
 		u8 stop = 0;

@@ -196,8 +196,8 @@ static void admin_custom_packet_handler (Packet *packet) {
 
 }
 
-static const char *admin_bad_packet_version = { "The packet has an incompatible version" };
-static const char *admin_bad_packet_type = { "The packet has an unknown type" };
+static const char *const admin_bad_packet_version = { "The packet has an incompatible version" };
+static const char *const admin_bad_packet_type = { "The packet has an unknown type" };
 
 // a bad packet of an admin connection: its sender gets an error,
 // and the connection is dropped when it reaches the admin cerver limit
@@ -239,8 +239,8 @@ static AdminCerverHandlerError admin_packet_handler_actual (
 	switch (packet->header.packet_type) {
 		case PACKET_TYPE_CLIENT:
 			CERVER_STATS_ADD (packet->cerver->admin->stats->received_packets->n_client_packets, 1);
-			packet->client->stats->received_packets->n_client_packets += 1;
-			packet->connection->stats->received_packets->n_client_packets += 1;
+			CERVER_STATS_ADD (packet->client->stats->received_packets->n_client_packets, 1);
+			CERVER_STATS_ADD (packet->connection->stats->received_packets->n_client_packets, 1);
 			error = admin_cerver_client_packet_handler (packet);
 			packet_delete (packet);
 			break;
@@ -248,36 +248,36 @@ static AdminCerverHandlerError admin_packet_handler_actual (
 		// handles a request made from the admin
 		case PACKET_TYPE_REQUEST:
 			CERVER_STATS_ADD (packet->cerver->admin->stats->received_packets->n_request_packets, 1);
-			packet->client->stats->received_packets->n_request_packets += 1;
-			packet->connection->stats->received_packets->n_request_packets += 1;
+			CERVER_STATS_ADD (packet->client->stats->received_packets->n_request_packets, 1);
+			CERVER_STATS_ADD (packet->connection->stats->received_packets->n_request_packets, 1);
 			admin_cerver_request_packet_handler (packet);
 			packet_delete (packet);
 			break;
 
 		case PACKET_TYPE_APP:
 			CERVER_STATS_ADD (packet->cerver->admin->stats->received_packets->n_app_packets, 1);
-			packet->client->stats->received_packets->n_app_packets += 1;
-			packet->connection->stats->received_packets->n_app_packets += 1;
+			CERVER_STATS_ADD (packet->client->stats->received_packets->n_app_packets, 1);
+			CERVER_STATS_ADD (packet->connection->stats->received_packets->n_app_packets, 1);
 			admin_app_packet_handler (packet);
 			break;
 
 		case PACKET_TYPE_APP_ERROR:
 			CERVER_STATS_ADD (packet->cerver->admin->stats->received_packets->n_app_error_packets, 1);
-			packet->client->stats->received_packets->n_app_error_packets += 1;
-			packet->connection->stats->received_packets->n_app_error_packets += 1;
+			CERVER_STATS_ADD (packet->client->stats->received_packets->n_app_error_packets, 1);
+			CERVER_STATS_ADD (packet->connection->stats->received_packets->n_app_error_packets, 1);
 			admin_app_error_packet_handler (packet);
 			break;
 
 		case PACKET_TYPE_CUSTOM:
 			CERVER_STATS_ADD (packet->cerver->admin->stats->received_packets->n_custom_packets, 1);
-			packet->client->stats->received_packets->n_custom_packets += 1;
-			packet->connection->stats->received_packets->n_custom_packets += 1;
+			CERVER_STATS_ADD (packet->client->stats->received_packets->n_custom_packets, 1);
+			CERVER_STATS_ADD (packet->connection->stats->received_packets->n_custom_packets, 1);
 			admin_custom_packet_handler (packet);
 			break;
 
 		default: {
-			packet->client->stats->received_packets->n_bad_packets += 1;
-			packet->connection->stats->received_packets->n_bad_packets += 1;
+			CERVER_STATS_ADD (packet->client->stats->received_packets->n_bad_packets, 1);
+			CERVER_STATS_ADD (packet->connection->stats->received_packets->n_bad_packets, 1);
 
 			error = admin_bad_packet (packet, admin_bad_packet_type);
 			packet_delete (packet);
