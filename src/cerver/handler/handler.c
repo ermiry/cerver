@@ -1168,6 +1168,7 @@ static void cerver_custom_packet_handler (Packet *packet) {
 static const char *const cerver_bad_packet_version = { "The packet has an incompatible version" };
 static const char *const cerver_bad_packet_type = { "The packet has an unknown type" };
 static const char *const cerver_already_authenticated = { "The connection is already authenticated" };
+static const char *const cerver_bad_stats_request = { "The stats request is not a valid CerverStatsRequest" };
 
 // a bad packet of an authenticated connection: its sender gets an error,
 // and the connection is dropped when it reaches the cerver limit
@@ -1240,16 +1241,56 @@ static CerverHandlerError cerver_packet_handler_check_version (
 
 }
 
-// the stats of the cerver go to the connection that asked for them
-static void cerver_stats_send (const Packet *request) {
+// a request without data asks for every field (the requests of the 1.9.3),
+// one with a CerverStatsRequest for the fields of its bits
+// returns 0 with the fields, 1 for data that is not a CerverStatsRequest
+static u8 cerver_stats_request_fields (const Packet *request, u64 *fields) {
 
-	Packet *stats = cerver_stats_packet_generate (request->cerver);
+	u8 retval = 0;
+
+	*fields = CERVER_STATS_FIELD_ALL;
+
+	if (request->data_size) {
+		CerverStatsRequest stats_request;
+		const SerializerResult result = packet_get_object (
+			request, &cerver_stats_request_schema, NULL, &stats_request
+		);
+
+		if (result == SERIALIZER_RESULT_NONE) *fields = stats_request.fields;
+		else retval = 1;
+	}
+
+	return retval;
+
+}
+
+static void cerver_stats_send_bad_request (const Packet *request) {
+
+	(void) error_packet_generate_and_send (
+		CERVER_ERROR_PACKET_ERROR, cerver_bad_stats_request,
+		request->cerver, request->client, request->connection
+	);
+
+}
+
+static void cerver_stats_send_fields (const Packet *request, const u64 fields) {
+
+	Packet *stats = cerver_stats_packet_generate_with_fields (request->cerver, fields);
 	if (stats) {
 		packet_set_network_values (stats, request->cerver, request->client, request->connection, NULL);
 		(void) packet_send (stats, 0, NULL, false);
 
 		packet_delete (stats);
 	}
+
+}
+
+// the stats of the cerver go to the connection that asked for them, a bad request is answered with an error
+static void cerver_stats_send (const Packet *request) {
+
+	u64 fields = 0;
+	if (cerver_stats_request_fields (request, &fields)) cerver_stats_send_bad_request (request);
+	else cerver_stats_send_fields (request, fields);
 
 }
 
