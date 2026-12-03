@@ -173,7 +173,8 @@ void cerver_stop_request (Cerver *cerver) {
 }
 
 // stops accepting new connections and wakes up cerver_start ()
-// it can be called after the cerver was stopped by a signal
+// it can be called after the cerver was stopped by a signal, and from a signal handler:
+// it does not log, cerver_start () logs the stop in its own thread
 // returns 0 on success, 1 on error
 u8 cerver_shutdown (Cerver *cerver) {
 
@@ -181,14 +182,6 @@ u8 cerver_shutdown (Cerver *cerver) {
 
 	if (cerver) {
 		cerver_stop_request (cerver);
-
-		#ifdef CERVER_DEBUG
-		cerver_log (
-			LOG_TYPE_DEBUG, LOG_TYPE_CERVER,
-			"The cerver %s has stopped accepting connections.",
-			cerver->info->name
-		);
-		#endif
 
 		retval = 0;
 	}
