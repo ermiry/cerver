@@ -4,9 +4,11 @@
 
 #include "../test.h"
 #include "client.h"
+#include "clock.h"
 #include "core.h"
 #include "http.h"
 #include "http2.h"
+#include "sweep.h"
 #include "websockets.h"
 
 int main (void) {
@@ -23,6 +25,10 @@ int main (void) {
 	faults_tests_http ();
 	faults_tests_http2 ();
 	faults_tests_websockets ();
+
+	faults_tests_clock ();
+
+	faults_tests_sweep ();
 
 	(void) printf ("\nDone with FAULTS tests!\n\n");
 
