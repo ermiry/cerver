@@ -115,7 +115,7 @@ int main (int argc, char **argv) {
 
 	udp_cerver_events_register ();
 
-	test_check_unsigned_eq (cerver_start (cerver), 0, NULL);
+	test_check_start (cerver_start (cerver));
 
 	test_check (success_auths >= 1, "no client authenticated");
 	test_check (connected_clients >= 1, "no client connected");
