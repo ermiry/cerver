@@ -123,7 +123,8 @@ static void test_cerver_lifecycle_null (void) {
 }
 
 #define CERVER_STOP_NAME				"test-cerver-stop"
-#define CERVER_STOP_PORT				7402
+// out of the ports of the routing of the balancer (7400 …)
+#define CERVER_STOP_PORT				7470
 #define CERVER_STOP_SLEEP_SECONDS		16
 #define CERVER_STOP_JOIN_SECONDS		8
 #define CERVER_STOP_SIGNAL_NANOSECONDS	256000000L
