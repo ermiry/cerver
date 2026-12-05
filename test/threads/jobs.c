@@ -534,6 +534,71 @@ static void test_job_queue_misuse (void) {
 
 }
 
+#define JOB_QUEUE_START_THREADS		8
+#define JOB_QUEUE_START_ROUNDS		2048
+
+typedef struct JobQueueStartRace {
+
+	JobQueue *job_queue;
+	pthread_barrier_t *barrier;
+	unsigned int result;
+
+} JobQueueStartRace;
+
+static void *job_queue_start_race (void *race_ptr) {
+
+	JobQueueStartRace *race = (JobQueueStartRace *) race_ptr;
+
+	(void) pthread_barrier_wait (race->barrier);
+
+	race->result = job_queue_start (race->job_queue);
+
+	return NULL;
+
+}
+
+static unsigned int job_queue_start_race_round (void) {
+
+	JobQueue *job_queue = job_queue_create (JOB_QUEUE_TYPE_JOBS);
+	test_check_ptr (job_queue);
+
+	pthread_barrier_t barrier;
+	test_check_int_eq (pthread_barrier_init (&barrier, NULL, JOB_QUEUE_START_THREADS), 0, NULL);
+
+	pthread_t threads[JOB_QUEUE_START_THREADS];
+	JobQueueStartRace races[JOB_QUEUE_START_THREADS];
+	for (unsigned int i = 0; i < JOB_QUEUE_START_THREADS; i++) {
+		races[i].job_queue = job_queue;
+		races[i].barrier = &barrier;
+		races[i].result = 1;
+		test_check_int_eq (pthread_create (&threads[i], NULL, job_queue_start_race, &races[i]), 0, NULL);
+	}
+
+	unsigned int started = 0;
+	for (unsigned int i = 0; i < JOB_QUEUE_START_THREADS; i++) {
+		test_check_int_eq (pthread_join (threads[i], NULL), 0, NULL);
+		if (!races[i].result) started += 1;
+	}
+
+	(void) pthread_barrier_destroy (&barrier);
+
+	test_check_unsigned_eq (job_queue_stop (job_queue), 0, NULL);
+	job_queue_delete (job_queue);
+
+	return started;
+
+}
+
+// many threads that start the same queue at the same time create its thread once
+// (each one could see it stopped, and every one of them created a thread)
+static void test_job_queue_start_racing (void) {
+
+	for (unsigned int round = 0; round < JOB_QUEUE_START_ROUNDS; round++) {
+		test_check_unsigned_eq (job_queue_start_race_round (), 1, "a queue was started more than once");
+	}
+
+}
+
 // the jobs come from the pool of the queue and go back to it
 static void test_job_queue_pool (void) {
 
@@ -780,6 +845,7 @@ void threads_tests_jobs (void) {
 	test_job_queue_request ();
 	test_job_queue_request_two_waiters ();
 	test_job_queue_misuse ();
+	test_job_queue_start_racing ();
 	test_job_queue_pool ();
 	test_job_queue_pool_steady ();
 	test_job_queue_threads ();
