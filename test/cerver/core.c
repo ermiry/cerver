@@ -7,7 +7,9 @@
 
 #include <dirent.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <pthread.h>
+#include <sys/socket.h>
 #include <unistd.h>
 
 #include <cerver/admin/admin.h>
@@ -2215,6 +2217,51 @@ static void test_core_handler_data_never_started (void) {
 
 }
 
+#define CORE_ROGUE_BYTE				"x"
+#define CORE_ROGUE_WAIT_MS			(TEST_WAIT_SECONDS * 1000)
+
+// a fd of the poll whose client was removed by another thread has no socket in its receive:
+// the poll closes it like a rogue connection (it read from the NULL socket and the cerver crashed)
+static void test_core_poll_rogue_fd (void) {
+
+	core_counters_reset ();
+
+	const u16 port = core_port++;
+	Cerver *cerver = core_cerver_create (port, CERVER_HANDLER_TYPE_POLL);
+
+	CoreCerver core;
+	core_cerver_start (&core, cerver, port);
+
+	int pair[2] = { -1, -1 };
+	test_check_int_eq (socketpair (AF_UNIX, SOCK_STREAM, 0, pair), 0, NULL);
+
+	// a connection that is in the poll and not in the clients of the cerver
+	Connection *connection = connection_create_empty ();
+	test_check_ptr (connection);
+	connection->socket->sock_fd = pair[0];
+
+	test_check_unsigned_eq (cerver_poll_register_connection (cerver, connection), 0, NULL);
+	test_check_int_eq ((int) write (pair[1], CORE_ROGUE_BYTE, sizeof (CORE_ROGUE_BYTE)), (int) sizeof (CORE_ROGUE_BYTE), NULL);
+
+	// the poll closes the rogue fd, so its other end reads the end of the stream,
+	// or a reset because the byte was not read
+	struct pollfd peer = { pair[1], POLLIN, 0 };
+	test_check_int_eq (poll (&peer, 1, CORE_ROGUE_WAIT_MS), 1, "the poll did not close the rogue fd");
+
+	char byte = 0;
+	test_check ((int) read (pair[1], &byte, sizeof (byte)) <= 0, "the rogue fd was not closed");
+
+	test_check (cerver_is_running (cerver), "the cerver stopped");
+
+	// the cerver closed the fd, the connection must not close it again
+	connection->socket->sock_fd = -1;
+	connection_delete (connection);
+	(void) close (pair[1]);
+
+	core_cerver_stop (&core);
+
+}
+
 // the thread of a handler with a queue releases its data, and the handler does not release it again
 static void test_core_handler_data_started (void) {
 
@@ -3316,6 +3363,7 @@ int main (int argc, char **argv) {
 	test_core_stop_before_start_threads ();
 	test_core_stop_while_starting ();
 	test_core_start_failed_socket ();
+	test_core_poll_rogue_fd ();
 	test_core_handler_data_never_started ();
 	test_core_handler_data_started ();
 	test_core_address_loopback ();
