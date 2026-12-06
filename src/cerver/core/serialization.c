@@ -154,14 +154,26 @@ static void cerver_stats_summary_set (CerverStatsSummary *summary, const Cerver 
 
 }
 
-// creates a cerver stats packet ready to be sent
-Packet *cerver_stats_packet_generate (const Cerver *cerver) {
+SERIALIZER_DEFINE (CerverStatsRequest, cerver_stats_request, CERVER_STATS_REQUEST_VERSION, CERVER_STATS_REQUEST_FIELDS)
+
+// the fields that were not asked for are sent as 0, the summary keeps its schema
+static void cerver_stats_summary_select (CerverStatsSummary *summary, const u64 fields) {
+
+	#define XX(bit, name, field) if (!(fields & (u64) CERVER_STATS_FIELD_##name)) summary->field = 0;
+	CERVER_STATS_FIELD_MAP (XX)
+	#undef XX
+
+}
+
+// creates a cerver stats packet with some of its fields ready to be sent
+Packet *cerver_stats_packet_generate_with_fields (const Cerver *cerver, const u64 fields) {
 
 	Packet *packet = NULL;
 
 	if (cerver) {
 		CerverStatsSummary summary;
 		cerver_stats_summary_set (&summary, cerver);
+		cerver_stats_summary_select (&summary, fields);
 
 		packet = packet_create_serialized (
 			PACKET_TYPE_CERVER, CERVER_PACKET_TYPE_STATS,
@@ -170,6 +182,13 @@ Packet *cerver_stats_packet_generate (const Cerver *cerver) {
 	}
 
 	return packet;
+
+}
+
+// creates a cerver stats packet ready to be sent
+Packet *cerver_stats_packet_generate (const Cerver *cerver) {
+
+	return cerver_stats_packet_generate_with_fields (cerver, CERVER_STATS_FIELD_ALL);
 
 }
 

@@ -145,8 +145,9 @@ void cerver_stats_count_client (Cerver *cerver) {
 
 RequestStats (*cerver_request_stats_new (void))[CERVER_REQUEST_STATS_ENTRIES] {
 
+	// each element is a row of CERVER_REQUEST_STATS_ENTRIES stats, one for each packet type
 	RequestStats (*request_stats)[CERVER_REQUEST_STATS_ENTRIES] = (RequestStats (*)[CERVER_REQUEST_STATS_ENTRIES]) malloc (
-		sizeof (RequestStats) * CERVER_REQUEST_PACKET_TYPES * CERVER_REQUEST_STATS_ENTRIES
+		sizeof (*request_stats) * CERVER_REQUEST_PACKET_TYPES
 	);
 
 	if (request_stats) {

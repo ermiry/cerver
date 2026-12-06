@@ -1485,8 +1485,8 @@ static void client_connection_get_next_packet_feed (
 	CERVER_STATS_ADD (client->stats->total_bytes_received, size);
 
 	#ifdef CONNECTION_STATS
-	connection->stats->n_receives_done += 1;
-	connection->stats->total_bytes_received += size;
+	CERVER_STATS_ADD (connection->stats->n_receives_done, 1);
+	CERVER_STATS_ADD (connection->stats->total_bytes_received, size);
 	#endif
 
 	connection->receive_handle.buffer = buffer;

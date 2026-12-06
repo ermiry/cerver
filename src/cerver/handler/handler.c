@@ -463,24 +463,29 @@ static void handler_do_while_admin (Handler *handler) {
 
 }
 
+// the lock of the cerver, the client or the admin that owns the handler, NULL for a handler without a type
+static pthread_mutex_t *handler_owner_lock (const Handler *handler) {
+
+	pthread_mutex_t *handlers_lock = NULL;
+
+	switch (handler->type) {
+		case HANDLER_TYPE_CERVER: handlers_lock = handler->cerver->handlers_lock; break;
+		case HANDLER_TYPE_CLIENT: handlers_lock = handler->client->handlers_lock; break;
+		case HANDLER_TYPE_ADMIN: handlers_lock = handler->cerver->admin->handlers_lock; break;
+		default: break;
+	}
+
+	return handlers_lock;
+
+}
+
+// handler_start () refuses a handler without a type, the only one without the lock of its owner
 static void *handler_do (void *handler_ptr) {
 
-	if (handler_ptr) {
-		Handler *handler = (Handler *) handler_ptr;
+	Handler *handler = (Handler *) handler_ptr;
+	pthread_mutex_t *handlers_lock = handler ? handler_owner_lock (handler) : NULL;
 
-		pthread_mutex_t *handlers_lock = NULL;
-		switch (handler->type) {
-			case HANDLER_TYPE_CERVER:
-				handlers_lock = handler->cerver->handlers_lock;
-				break;
-			case HANDLER_TYPE_CLIENT:
-				handlers_lock = handler->client->handlers_lock;
-				break;
-			case HANDLER_TYPE_ADMIN:
-				handlers_lock = handler->cerver->admin->handlers_lock;
-				break;
-			default: break;
-		}
+	if (handlers_lock) {
 
 		// set the thread name
 		if (handler->id >= 0) {
@@ -794,7 +799,8 @@ static inline void cerver_request_get_file_actual (Packet *packet) {
 
 	FileCerver *file_cerver = (FileCerver *) packet->cerver->cerver_data;
 
-	file_cerver->stats->n_files_requests += 1;
+	// the threads of every connection update the stats of the files cerver
+	CERVER_STATS_ADD (file_cerver->stats->n_files_requests, 1);
 
 	// get the necessary information to fulfil the request
 	FileHeader requested = { { 0 }, 0 };
@@ -822,9 +828,9 @@ static inline void cerver_request_get_file_actual (Packet *packet) {
 			);
 
 			if (sent > 0) {
-				file_cerver->stats->n_success_files_requests += 1;
-				file_cerver->stats->n_files_sent += 1;
-				file_cerver->stats->n_bytes_sent += sent;
+				CERVER_STATS_ADD (file_cerver->stats->n_success_files_requests, 1);
+				CERVER_STATS_ADD (file_cerver->stats->n_files_sent, 1);
+				CERVER_STATS_ADD (file_cerver->stats->n_bytes_sent, (u64) sent);
 
 				#ifdef HANDLER_DEBUG
 				cerver_log_success (
@@ -838,7 +844,7 @@ static inline void cerver_request_get_file_actual (Packet *packet) {
 					"Failed to send file %s", actual_filename->str
 				);
 
-				file_cerver->stats->n_bad_files_sent += 1;
+				CERVER_STATS_ADD (file_cerver->stats->n_bad_files_sent, 1);
 			}
 
 			str_delete (actual_filename);
@@ -855,7 +861,7 @@ static inline void cerver_request_get_file_actual (Packet *packet) {
 				packet->cerver, packet->client, packet->connection
 			);
 
-			file_cerver->stats->n_bad_files_requests += 1;
+			CERVER_STATS_ADD (file_cerver->stats->n_bad_files_requests, 1);
 		}
 
 	}
@@ -871,7 +877,7 @@ static inline void cerver_request_get_file_actual (Packet *packet) {
 			packet->cerver, packet->client, packet->connection
 		);
 
-		file_cerver->stats->n_bad_files_requests += 1;
+		CERVER_STATS_ADD (file_cerver->stats->n_bad_files_requests, 1);
 	}
 
 }
@@ -906,7 +912,7 @@ static inline void cerver_request_send_file_actual (Packet *packet) {
 
 	FileCerver *file_cerver = (FileCerver *) packet->cerver->cerver_data;
 
-	file_cerver->stats->n_files_upload_requests += 1;
+	CERVER_STATS_ADD (file_cerver->stats->n_files_upload_requests, 1);
 
 	// get the necessary information to fulfil the request
 	FileHeader received = { { 0 }, 0 };
@@ -930,9 +936,9 @@ static inline void cerver_request_send_file_actual (Packet *packet) {
 			file_data, file_data_len,
 			&saved_filename
 		)) {
-			file_cerver->stats->n_success_files_uploaded += 1;
+			CERVER_STATS_ADD (file_cerver->stats->n_success_files_uploaded, 1);
 
-			file_cerver->stats->n_bytes_received += file_header->len;
+			CERVER_STATS_ADD (file_cerver->stats->n_bytes_received, file_header->len);
 
 			if (file_cerver->file_upload_cb) {
 				file_cerver->file_upload_cb (
@@ -947,7 +953,7 @@ static inline void cerver_request_send_file_actual (Packet *packet) {
 		else {
 			cerver_log_error ("Failed to receive file");
 
-			file_cerver->stats->n_bad_files_received += 1;
+			CERVER_STATS_ADD (file_cerver->stats->n_bad_files_received, 1);
 		}
 	}
 
@@ -958,7 +964,7 @@ static inline void cerver_request_send_file_actual (Packet *packet) {
 			packet->cerver, packet->client, packet->connection
 		);
 
-		file_cerver->stats->n_bad_files_upload_requests += 1;
+		CERVER_STATS_ADD (file_cerver->stats->n_bad_files_upload_requests, 1);
 	}
 
 }
@@ -1167,6 +1173,7 @@ static void cerver_custom_packet_handler (Packet *packet) {
 static const char *const cerver_bad_packet_version = { "The packet has an incompatible version" };
 static const char *const cerver_bad_packet_type = { "The packet has an unknown type" };
 static const char *const cerver_already_authenticated = { "The connection is already authenticated" };
+static const char *const cerver_bad_stats_request = { "The stats request is not a valid CerverStatsRequest" };
 
 // a bad packet of an authenticated connection: its sender gets an error,
 // and the connection is dropped when it reaches the cerver limit
@@ -1239,16 +1246,56 @@ static CerverHandlerError cerver_packet_handler_check_version (
 
 }
 
-// the stats of the cerver go to the connection that asked for them
-static void cerver_stats_send (const Packet *request) {
+// a request without data asks for every field (the requests of the 1.9.3),
+// one with a CerverStatsRequest for the fields of its bits
+// returns 0 with the fields, 1 for data that is not a CerverStatsRequest
+static u8 cerver_stats_request_fields (const Packet *request, u64 *fields) {
 
-	Packet *stats = cerver_stats_packet_generate (request->cerver);
+	u8 retval = 0;
+
+	*fields = CERVER_STATS_FIELD_ALL;
+
+	if (request->data_size) {
+		CerverStatsRequest stats_request;
+		const SerializerResult result = packet_get_object (
+			request, &cerver_stats_request_schema, NULL, &stats_request
+		);
+
+		if (result == SERIALIZER_RESULT_NONE) *fields = stats_request.fields;
+		else retval = 1;
+	}
+
+	return retval;
+
+}
+
+static void cerver_stats_send_bad_request (const Packet *request) {
+
+	(void) error_packet_generate_and_send (
+		CERVER_ERROR_PACKET_ERROR, cerver_bad_stats_request,
+		request->cerver, request->client, request->connection
+	);
+
+}
+
+static void cerver_stats_send_fields (const Packet *request, const u64 fields) {
+
+	Packet *stats = cerver_stats_packet_generate_with_fields (request->cerver, fields);
 	if (stats) {
 		packet_set_network_values (stats, request->cerver, request->client, request->connection, NULL);
 		(void) packet_send (stats, 0, NULL, false);
 
 		packet_delete (stats);
 	}
+
+}
+
+// the stats of the cerver go to the connection that asked for them, a bad request is answered with an error
+static void cerver_stats_send (const Packet *request) {
+
+	u64 fields = 0;
+	if (cerver_stats_request_fields (request, &fields)) cerver_stats_send_bad_request (request);
+	else cerver_stats_send_fields (request, fields);
 
 }
 
@@ -1284,10 +1331,10 @@ static CerverHandlerError cerver_packet_handler_actual (
 		case PACKET_TYPE_CLIENT: {
 			CERVER_STATS_ADD (packet->cerver->stats->received_packets->n_client_packets, 1);
 			#ifdef CLIENT_STATS
-			packet->client->stats->received_packets->n_client_packets += 1;
+			CERVER_STATS_ADD (packet->client->stats->received_packets->n_client_packets, 1);
 			#endif
 			#ifdef CONNECTION_STATS
-			packet->connection->stats->received_packets->n_client_packets += 1;
+			CERVER_STATS_ADD (packet->connection->stats->received_packets->n_client_packets, 1);
 			#endif
 			if (packet->lobby) CERVER_STATS_ADD (packet->lobby->stats->received_packets->n_client_packets, 1);
 			error = cerver_client_packet_handler (packet);
@@ -1298,10 +1345,10 @@ static CerverHandlerError cerver_packet_handler_actual (
 		case PACKET_TYPE_ERROR: {
 			CERVER_STATS_ADD (packet->cerver->stats->received_packets->n_error_packets, 1);
 			#ifdef CLIENT_STATS
-			packet->client->stats->received_packets->n_error_packets += 1;
+			CERVER_STATS_ADD (packet->client->stats->received_packets->n_error_packets, 1);
 			#endif
 			#ifdef CONNECTION_STATS
-			packet->connection->stats->received_packets->n_error_packets += 1;
+			CERVER_STATS_ADD (packet->connection->stats->received_packets->n_error_packets, 1);
 			#endif
 			if (packet->lobby) CERVER_STATS_ADD (packet->lobby->stats->received_packets->n_error_packets, 1);
 			cerver_error_packet_handler (packet);
@@ -1312,10 +1359,10 @@ static CerverHandlerError cerver_packet_handler_actual (
 		case PACKET_TYPE_REQUEST: {
 			CERVER_STATS_ADD (packet->cerver->stats->received_packets->n_request_packets, 1);
 			#ifdef CLIENT_STATS
-			packet->client->stats->received_packets->n_request_packets += 1;
+			CERVER_STATS_ADD (packet->client->stats->received_packets->n_request_packets, 1);
 			#endif
 			#ifdef CONNECTION_STATS
-			packet->connection->stats->received_packets->n_request_packets += 1;
+			CERVER_STATS_ADD (packet->connection->stats->received_packets->n_request_packets, 1);
 			#endif
 			if (packet->lobby) CERVER_STATS_ADD (packet->lobby->stats->received_packets->n_request_packets, 1);
 			cerver_request_packet_handler (packet);
@@ -1326,10 +1373,10 @@ static CerverHandlerError cerver_packet_handler_actual (
 		case PACKET_TYPE_AUTH: {
 			CERVER_STATS_ADD (packet->cerver->stats->received_packets->n_auth_packets, 1);
 			#ifdef CLIENT_STATS
-			packet->client->stats->received_packets->n_auth_packets += 1;
+			CERVER_STATS_ADD (packet->client->stats->received_packets->n_auth_packets, 1);
 			#endif
 			#ifdef CONNECTION_STATS
-			packet->connection->stats->received_packets->n_auth_packets += 1;
+			CERVER_STATS_ADD (packet->connection->stats->received_packets->n_auth_packets, 1);
 			#endif
 			if (packet->lobby) CERVER_STATS_ADD (packet->lobby->stats->received_packets->n_auth_packets, 1);
 
@@ -1346,10 +1393,10 @@ static CerverHandlerError cerver_packet_handler_actual (
 		case PACKET_TYPE_GAME: {
 			CERVER_STATS_ADD (packet->cerver->stats->received_packets->n_game_packets, 1);
 			#ifdef CLIENT_STATS
-			packet->client->stats->received_packets->n_game_packets += 1;
+			CERVER_STATS_ADD (packet->client->stats->received_packets->n_game_packets, 1);
 			#endif
 			#ifdef CONNECTION_STATS
-			packet->connection->stats->received_packets->n_game_packets += 1;
+			CERVER_STATS_ADD (packet->connection->stats->received_packets->n_game_packets, 1);
 			#endif
 			if (packet->lobby) CERVER_STATS_ADD (packet->lobby->stats->received_packets->n_game_packets, 1);
 			game_packet_handler (packet);
@@ -1361,10 +1408,10 @@ static CerverHandlerError cerver_packet_handler_actual (
 		case PACKET_TYPE_APP: {
 			CERVER_STATS_ADD (packet->cerver->stats->received_packets->n_app_packets, 1);
 			#ifdef CLIENT_STATS
-			packet->client->stats->received_packets->n_app_packets += 1;
+			CERVER_STATS_ADD (packet->client->stats->received_packets->n_app_packets, 1);
 			#endif
 			#ifdef CONNECTION_STATS
-			packet->connection->stats->received_packets->n_app_packets += 1;
+			CERVER_STATS_ADD (packet->connection->stats->received_packets->n_app_packets, 1);
 			#endif
 			if (packet->lobby) CERVER_STATS_ADD (packet->lobby->stats->received_packets->n_app_packets, 1);
 
@@ -1376,10 +1423,10 @@ static CerverHandlerError cerver_packet_handler_actual (
 		case PACKET_TYPE_APP_ERROR: {
 			CERVER_STATS_ADD (packet->cerver->stats->received_packets->n_app_error_packets, 1);
 			#ifdef CLIENT_STATS
-			packet->client->stats->received_packets->n_app_error_packets += 1;
+			CERVER_STATS_ADD (packet->client->stats->received_packets->n_app_error_packets, 1);
 			#endif
 			#ifdef CONNECTION_STATS
-			packet->connection->stats->received_packets->n_app_error_packets += 1;
+			CERVER_STATS_ADD (packet->connection->stats->received_packets->n_app_error_packets, 1);
 			#endif
 			if (packet->lobby) CERVER_STATS_ADD (packet->lobby->stats->received_packets->n_app_error_packets, 1);
 			cerver_app_error_packet_handler (packet);
@@ -1389,10 +1436,10 @@ static CerverHandlerError cerver_packet_handler_actual (
 		case PACKET_TYPE_CUSTOM: {
 			CERVER_STATS_ADD (packet->cerver->stats->received_packets->n_custom_packets, 1);
 			#ifdef CLIENT_STATS
-			packet->client->stats->received_packets->n_custom_packets += 1;
+			CERVER_STATS_ADD (packet->client->stats->received_packets->n_custom_packets, 1);
 			#endif
 			#ifdef CONNECTION_STATS
-			packet->connection->stats->received_packets->n_custom_packets += 1;
+			CERVER_STATS_ADD (packet->connection->stats->received_packets->n_custom_packets, 1);
 			#endif
 			if (packet->lobby) CERVER_STATS_ADD (packet->lobby->stats->received_packets->n_custom_packets, 1);
 			cerver_custom_packet_handler (packet);
@@ -1402,10 +1449,10 @@ static CerverHandlerError cerver_packet_handler_actual (
 		case PACKET_TYPE_TEST: {
 			CERVER_STATS_ADD (packet->cerver->stats->received_packets->n_test_packets, 1);
 			#ifdef CLIENT_STATS
-			packet->client->stats->received_packets->n_test_packets += 1;
+			CERVER_STATS_ADD (packet->client->stats->received_packets->n_test_packets, 1);
 			#endif
 			#ifdef CONNECTION_STATS
-			packet->connection->stats->received_packets->n_test_packets += 1;
+			CERVER_STATS_ADD (packet->connection->stats->received_packets->n_test_packets, 1);
 			#endif
 			if (packet->lobby) CERVER_STATS_ADD (packet->lobby->stats->received_packets->n_test_packets, 1);
 			cerver_test_packet_handler (packet);
@@ -1414,10 +1461,10 @@ static CerverHandlerError cerver_packet_handler_actual (
 
 		default: {
 			#ifdef CLIENT_STATS
-			packet->client->stats->received_packets->n_bad_packets += 1;
+			CERVER_STATS_ADD (packet->client->stats->received_packets->n_bad_packets, 1);
 			#endif
 			#ifdef CONNECTION_STATS
-			packet->connection->stats->received_packets->n_bad_packets += 1;
+			CERVER_STATS_ADD (packet->connection->stats->received_packets->n_bad_packets, 1);
 			#endif
 			if (packet->lobby) CERVER_STATS_ADD (packet->lobby->stats->received_packets->n_bad_packets, 1);
 
@@ -1472,10 +1519,10 @@ u8 cerver_udp_packet_handle (Packet *packet) {
 	CERVER_STATS_ADD (packet->cerver->stats->total_n_packets_received, 1);
 
 	#ifdef CLIENT_STATS
-	packet->client->stats->n_packets_received += 1;
+	CERVER_STATS_ADD (packet->client->stats->n_packets_received, 1);
 	#endif
 	#ifdef CONNECTION_STATS
-	packet->connection->stats->n_packets_received += 1;
+	CERVER_STATS_ADD (packet->connection->stats->n_packets_received, 1);
 	#endif
 
 	return cerver_packet_handler (packet);
@@ -1500,10 +1547,10 @@ static u8 cerver_packet_select_handler (
 			CERVER_STATS_ADD (packet->cerver->stats->total_n_packets_received, 1);
 
 			#ifdef CLIENT_STATS
-			packet->client->stats->n_packets_received += 1;
+			CERVER_STATS_ADD (packet->client->stats->n_packets_received, 1);
 			#endif
 			#ifdef CONNECTION_STATS
-			packet->connection->stats->n_packets_received += 1;
+			CERVER_STATS_ADD (packet->connection->stats->n_packets_received, 1);
 			#endif
 
 			if (packet->lobby) CERVER_STATS_ADD (packet->lobby->stats->n_packets_received, 1);
@@ -1516,7 +1563,7 @@ static u8 cerver_packet_select_handler (
 			packet->connection = receive_handle->connection;
 
 			CERVER_STATS_ADD (packet->cerver->stats->on_hold_n_packets_received, 1);
-			packet->connection->stats->n_packets_received += 1;
+			CERVER_STATS_ADD (packet->connection->stats->n_packets_received, 1);
 
 			retval = on_hold_packet_handler (packet);
 		} break;
@@ -1528,9 +1575,9 @@ static u8 cerver_packet_select_handler (
 
 			CERVER_STATS_ADD (packet->cerver->admin->stats->total_n_packets_received, 1);
 
-			receive_handle->admin->client->stats->n_packets_received += 1;
+			CERVER_STATS_ADD (receive_handle->admin->client->stats->n_packets_received, 1);
 
-			packet->connection->stats->n_packets_received += 1;
+			CERVER_STATS_ADD (packet->connection->stats->n_packets_received, 1);
 
 			retval = admin_packet_handler (packet);
 		} break;
@@ -1856,13 +1903,13 @@ static void cerver_receive_success (
 			__atomic_store_n (&cr->client->last_activity, time (NULL), __ATOMIC_RELAXED);
 
 			#ifdef CLIENT_STATS
-			cr->client->stats->n_receives_done += 1;
-			cr->client->stats->total_bytes_received += received;
+			CERVER_STATS_ADD (cr->client->stats->n_receives_done, 1);
+			CERVER_STATS_ADD (cr->client->stats->total_bytes_received, received);
 			#endif
 
 			#ifdef CONNECTION_STATS
-			cr->connection->stats->n_receives_done += 1;
-			cr->connection->stats->total_bytes_received += received;
+			CERVER_STATS_ADD (cr->connection->stats->n_receives_done, 1);
+			CERVER_STATS_ADD (cr->connection->stats->total_bytes_received, received);
 			#endif
 		} break;
 
@@ -1870,8 +1917,8 @@ static void cerver_receive_success (
 			CERVER_STATS_ADD (cr->cerver->stats->on_hold_receives_done, 1);
 			CERVER_STATS_ADD (cr->cerver->stats->on_hold_bytes_received, received);
 
-			cr->connection->stats->n_receives_done += 1;
-			cr->connection->stats->total_bytes_received += received;
+			CERVER_STATS_ADD (cr->connection->stats->n_receives_done, 1);
+			CERVER_STATS_ADD (cr->connection->stats->total_bytes_received, received);
 		} break;
 
 		case RECEIVE_TYPE_ADMIN: {
@@ -1879,13 +1926,13 @@ static void cerver_receive_success (
 			CERVER_STATS_ADD (cr->cerver->admin->stats->total_bytes_received, received);
 
 			#ifdef CLIENT_STATS
-			cr->client->stats->n_receives_done += 1;
-			cr->client->stats->total_bytes_received += received;
+			CERVER_STATS_ADD (cr->client->stats->n_receives_done, 1);
+			CERVER_STATS_ADD (cr->client->stats->total_bytes_received, received);
 			#endif
 
 			#ifdef CONNECTION_STATS
-			cr->connection->stats->n_receives_done += 1;
-			cr->connection->stats->total_bytes_received += received;
+			CERVER_STATS_ADD (cr->connection->stats->n_receives_done, 1);
+			CERVER_STATS_ADD (cr->connection->stats->total_bytes_received, received);
 			#endif
 		} break;
 
@@ -1912,6 +1959,10 @@ void cerver_receive_internal (
 	CerverReceive *cr,
 	char *packet_buffer, const size_t packet_buffer_size
 ) {
+
+	// a fd without its client or its connection (another thread removed them, or a rogue fd that the receive
+	// already closed) has no socket to read: the polls called it anyway, and it read from a NULL socket
+	if (!cr->socket) return;
 
 	ssize_t rc = recv (
 		cr->socket->sock_fd,

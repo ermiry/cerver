@@ -1,17 +1,28 @@
 ## General
-- Added the stats summary of a cerver & a new packet type
-- Setting a cerver to answer the stats requests of the clients
-- Answering the stats requests of the clients of every cerver
-- Requesting the stats of a cerver & triggering a client event
-- Setting the resync of corrupt streams for cervers & clients
-- Resyncing a corrupted stream at its next valid header now
-- Hashing each SHA-256 block with the ARMv8 instructions
-- Added the SHA-2 instructions of ARMv8 to the third-party
-- Updated the CLAUDE.md with the core of the 1.9.3 release
-- Added the changes of the 2.0b-80 to the incompatibilities
+- Counting the files of the cervers & clients with atomic stats
+- Updated the packet stats of the clients & connections too
+- Counting the packets of an admin cerver with atomic stats
+- Starting a job queue only once when many threads start it
+- Checked the hex conversion & the copies of strings in utils
+- Releasing the data that a cerver or a game object replaces
+- Taking the mutex of the hash table when it is being printed
+- Checking the scoreboard names & taking them as constants
+- Logging a failed start with its errno & the stop in its thread
+- Not reading the fd of a poll that has no socket in its receive
+- Requesting some fields of the stats of a cerver by schema
+- Rewrote the serializer code that the analyzers warned on
+- Rewrote the lists, rings & lobbies that analyzers warned on
+- Updated the CLAUDE.md with the core of the 1.9.4 release
+- Added the changes of the 2.0b-81 to the incompatibilities
 
 ## Tests
-- Added the tests of the stats requests of a cerver & a client
-- Added the resync tests of a stream with junk & large sizes
-- Fuzzing the receive of a stream with the resync of cervers
-- Added a test of the million characters of NIST in SHA-256
+- Removed the suppressions of the code that was rewritten
+- Added the tests of the file stats requested in many threads
+- Added a test of a job queue that the threads start at once
+- Added the tests of the copies of strings & the score names
+- Added the tests of the data that a cerver & a game replace
+- Added a test of a hash table printed while a thread inserts
+- Checking the start of the tests with the errno of the failure
+- Added a test of a poll whose fd lost its client & connection
+- Added the tests of the stats requests with fields of cervers
+- Separated the ports of the tests that run one after another
