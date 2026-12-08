@@ -125,4 +125,52 @@ Packet *cerver_packet_generate (Cerver *cerver) {
 
 }
 
+SERIALIZER_DEFINE (CerverStatsSummary, cerver_stats_summary, CERVER_STATS_SUMMARY_VERSION, CERVER_STATS_SUMMARY_FIELDS)
+
+// the seconds since the cerver started, 0 before it starts
+static u64 cerver_stats_summary_uptime (const Cerver *cerver) {
+
+	const time_t started = cerver->info->time_started;
+
+	return started ? (u64) (time (NULL) - started) : 0;
+
+}
+
+// the counters are read one by one: they are written by the threads of the cerver at the same time
+static void cerver_stats_summary_set (CerverStatsSummary *summary, const Cerver *cerver) {
+
+	serializer_object_init (&cerver_stats_summary_schema, summary);
+
+	const CerverStats *stats = cerver->stats;
+
+	summary->uptime = cerver_stats_summary_uptime (cerver);
+	summary->connected_clients = CERVER_STATS_GET (stats->current_n_connected_clients);
+	summary->active_connections = CERVER_STATS_GET (stats->current_active_client_connections);
+	summary->total_clients = CERVER_STATS_GET (stats->total_n_clients);
+	summary->received_packets = CERVER_STATS_GET (stats->total_n_packets_received);
+	summary->received_bytes = CERVER_STATS_GET (stats->total_bytes_received);
+	summary->sent_packets = CERVER_STATS_GET (stats->n_packets_sent);
+	summary->sent_bytes = CERVER_STATS_GET (stats->total_bytes_sent);
+
+}
+
+// creates a cerver stats packet ready to be sent
+Packet *cerver_stats_packet_generate (const Cerver *cerver) {
+
+	Packet *packet = NULL;
+
+	if (cerver) {
+		CerverStatsSummary summary;
+		cerver_stats_summary_set (&summary, cerver);
+
+		packet = packet_create_serialized (
+			PACKET_TYPE_CERVER, CERVER_PACKET_TYPE_STATS,
+			&cerver_stats_summary_schema, &summary
+		);
+	}
+
+	return packet;
+
+}
+
 #pragma endregion
