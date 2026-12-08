@@ -50,6 +50,14 @@ typedef long (*FaultsSyscall) (long number, ...);
 // the errno of the system call that is armed to fail
 static int faults_syscall_error = 0;
 
+typedef int (*FaultsClockGettime) (clockid_t clock, struct timespec *time);
+
+// what clock_gettime () returns when it fails
+#define FAULTS_CLOCK_FAILED				(-1)
+
+// the seconds that CLOCK_REALTIME is moved, read and written atomically
+static time_t faults_realtime_shift = 0;
+
 typedef struct FaultsArm {
 
 	// read and written atomically: armed is taken by the call that fails
@@ -164,15 +172,12 @@ unsigned int faults_sweep (FaultsSweepWork work, void *data) {
 
 }
 
-// the most allocations that a watch keeps, the next ones are not watched
-#define FAULTS_WATCH_MAX				(1 << 6)
-
 typedef struct FaultsWatch {
 
 	// read and written atomically: free () reads the pointers in any thread
 	bool watching;
 	unsigned int allocated;
-	void *pointers[FAULTS_WATCH_MAX];
+	void *pointers[FAULTS_WATCH_CAPACITY];
 
 	pthread_t thread;
 	size_t size;
@@ -183,7 +188,7 @@ static FaultsWatch faults_watch;
 
 void faults_watch_start (const size_t size) {
 
-	for (unsigned int i = 0; i < FAULTS_WATCH_MAX; i++) {
+	for (unsigned int i = 0; i < FAULTS_WATCH_CAPACITY; i++) {
 		__atomic_store_n (&faults_watch.pointers[i], NULL, __ATOMIC_RELEASE);
 	}
 
@@ -211,7 +216,7 @@ unsigned int faults_watch_allocated (void) {
 unsigned int faults_watch_alive (void) {
 
 	unsigned int alive = 0;
-	for (unsigned int i = 0; i < FAULTS_WATCH_MAX; i++) {
+	for (unsigned int i = 0; i < FAULTS_WATCH_CAPACITY; i++) {
 		if (__atomic_load_n (&faults_watch.pointers[i], __ATOMIC_ACQUIRE)) alive += 1;
 	}
 
@@ -219,16 +224,34 @@ unsigned int faults_watch_alive (void) {
 
 }
 
+void *faults_watch_alive_first (void) {
+
+	void *first = NULL;
+	for (unsigned int i = 0; (i < FAULTS_WATCH_CAPACITY) && !first; i++) {
+		first = __atomic_load_n (&faults_watch.pointers[i], __ATOMIC_ACQUIRE);
+	}
+
+	return first;
+
+}
+
+// the watched size, or any size with FAULTS_ANY_SIZE
+static bool faults_watch_sized (const size_t size) {
+
+	return (faults_watch.size == FAULTS_ANY_SIZE) || (size == faults_watch.size);
+
+}
+
 // an allocation of the watched size in the watched thread is kept
 static void faults_watch_add (void *pointer, const size_t size) {
 
 	const bool watched = pointer && __atomic_load_n (&faults_watch.watching, __ATOMIC_ACQUIRE)
-		&& (size == faults_watch.size) && pthread_equal (faults_watch.thread, pthread_self ());
+		&& faults_watch_sized (size) && pthread_equal (faults_watch.thread, pthread_self ());
 
 	if (!watched) return;
 
 	const unsigned int index = __atomic_fetch_add (&faults_watch.allocated, 1, __ATOMIC_ACQ_REL);
-	if (index < FAULTS_WATCH_MAX) __atomic_store_n (&faults_watch.pointers[index], pointer, __ATOMIC_RELEASE);
+	if (index < FAULTS_WATCH_CAPACITY) __atomic_store_n (&faults_watch.pointers[index], pointer, __ATOMIC_RELEASE);
 
 }
 
@@ -238,13 +261,16 @@ static void faults_watch_remove (const void *pointer) {
 	if (!pointer) return;
 
 	const unsigned int allocated = __atomic_load_n (&faults_watch.allocated, __ATOMIC_ACQUIRE);
-	const unsigned int count = (allocated < FAULTS_WATCH_MAX) ? allocated : FAULTS_WATCH_MAX;
+	const unsigned int count = (allocated < FAULTS_WATCH_CAPACITY) ? allocated : FAULTS_WATCH_CAPACITY;
 
 	for (unsigned int i = 0; i < count; i++) {
 		void *expected = (void *) pointer;
-		if (__atomic_compare_exchange_n (
-			&faults_watch.pointers[i], &expected, NULL, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE
-		)) break;
+		const bool found = (__atomic_load_n (&faults_watch.pointers[i], __ATOMIC_ACQUIRE) == pointer)
+			&& __atomic_compare_exchange_n (
+				&faults_watch.pointers[i], &expected, NULL, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE
+			);
+
+		if (found) break;
 	}
 
 }
@@ -389,6 +415,41 @@ FAULTS_LINKAGE long syscall (long number, ...) FAULTS_NO_THROW {
 		else {
 			errno = ENOSYS;
 		}
+	}
+
+	return result;
+
+}
+
+void faults_shift_realtime (const time_t seconds) {
+
+	__atomic_store_n (&faults_realtime_shift, seconds, __ATOMIC_RELEASE);
+
+}
+
+// the clock_gettime () of the system, the one after this program
+static FaultsClockGettime faults_clock_gettime_next (void) {
+
+	static FaultsClockGettime next = NULL;
+
+	FaultsClockGettime found = __atomic_load_n (&next, __ATOMIC_ACQUIRE);
+	if (!found) {
+		void *symbol = dlsym (RTLD_NEXT, "clock_gettime");
+		(void) memcpy (&found, &symbol, sizeof (FaultsClockGettime));
+		__atomic_store_n (&next, found, __ATOMIC_RELEASE);
+	}
+
+	return found;
+
+}
+
+FAULTS_LINKAGE int clock_gettime (clockid_t clock, struct timespec *time) FAULTS_NO_THROW {
+
+	FaultsClockGettime next = faults_clock_gettime_next ();
+
+	const int result = next ? next (clock, time) : FAULTS_CLOCK_FAILED;
+	if (!result && (clock == CLOCK_REALTIME)) {
+		time->tv_sec += __atomic_load_n (&faults_realtime_shift, __ATOMIC_ACQUIRE);
 	}
 
 	return result;
