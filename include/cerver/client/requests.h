@@ -69,6 +69,23 @@ CERVER_EXPORT unsigned int client_request_to_cerver_async (
 CERVER_EXPORT void client_requests_wait (Client *client);
 
 /**
+ * @brief Asks the cerver of a connection for its stats.
+ *
+ * The response arrives like any other packet of the connection: its update thread (or a direct read) triggers
+ * CLIENT_EVENT_CERVER_STATS with the CerverStatsSummary as the response data of the event data, that the event
+ * data releases. A cerver whose stats requests are not enabled (cerver_set_stats_requests ()) does not answer.
+ *
+ * @param[in,out] client the client, already connected
+ * @param[in,out] connection the connection to the cerver
+ * @retval 0 the request was sent
+ * @retval 1 a NULL argument, or the request could not be created or sent
+ * @since 1.9.3
+ */
+CERVER_EXPORT unsigned int client_request_cerver_stats (
+	Client *client, struct _Connection *connection
+);
+
+/**
  * @brief Adds a path where the client searches the files that a cerver requests.
  *
  * @param[in,out] client the client
