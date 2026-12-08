@@ -6,6 +6,8 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+#include <cerver/core/cerver.h>
+#include <cerver/core/end.h>
 #include <cerver/handler/receive.h>
 #include <cerver/network/socket.h>
 #include <cerver/packets/packets.h>
@@ -415,6 +417,114 @@ static void test_receive_buffer_invalid (void) {
 
 }
 
+// the bytes that a corrupted stream inserts before a packet: none of them starts a valid header
+#define RECEIVE_TEST_GARBAGE_SIZE			13
+#define RECEIVE_TEST_GARBAGE_BYTE			((char) 0xAA)
+
+#define RECEIVE_TEST_RESYNC_NAME			"receive-resync"
+#define RECEIVE_TEST_RESYNC_PORT			7901
+
+#define RECEIVE_TEST_RESYNC_PACKETS			3
+
+// a stream of three packets without data, with the garbage before the second one
+static size_t receive_test_resync_stream (char *stream, const size_t garbage) {
+
+	size_t position = receive_test_append_packet (stream, 0, 0, 0, PACKET_HEADER_SIZE);
+
+	(void) memset (stream + position, RECEIVE_TEST_GARBAGE_BYTE, garbage);
+	position += garbage;
+
+	position = receive_test_append_packet (stream, position, 1, 0, PACKET_HEADER_SIZE);
+
+	return receive_test_append_packet (stream, position, 2, 0, PACKET_HEADER_SIZE);
+
+}
+
+// feeds the stream to a receive of a cerver with its resync, returns the state that the receive ends in
+static ReceiveHandleState receive_test_resync_feed (const char *stream, const size_t stream_size) {
+
+	(void) memset (&dispatched, 0, sizeof (ReceiveTestDispatched));
+
+	Cerver *cerver = cerver_create (
+		CERVER_TYPE_CUSTOM, RECEIVE_TEST_RESYNC_NAME,
+		RECEIVE_TEST_RESYNC_PORT, PROTOCOL_TCP, false, CERVER_DEFAULT_CONNECTION_QUEUE
+	);
+
+	test_check_ptr (cerver);
+	cerver_set_receive_resync (cerver, true);
+
+	int fds[2] = { -1, -1 };
+	test_check_int_eq (socketpair (AF_UNIX, SOCK_STREAM, 0, fds), 0, NULL);
+
+	Socket *socket = socket_create (fds[0]);
+	ReceiveHandle *receive_handle = receive_handle_new ();
+	receive_handle->cerver = cerver;
+	receive_handle->socket = socket;
+	receive_handle->state = RECEIVE_HANDLE_STATE_NORMAL;
+
+	receive_test_feed_piece (receive_handle, stream, stream_size);
+
+	const ReceiveHandleState state = receive_handle->state;
+
+	receive_handle_end (receive_handle);
+	receive_handle_delete (receive_handle);
+
+	(void) close (fds[0]);
+	(void) close (fds[1]);
+	socket_delete (socket);
+
+	test_check_unsigned_eq (cerver_teardown (cerver), 0, NULL);
+
+	return state;
+
+}
+
+// with the resync, the packet after the garbage is found and every packet arrives in order (#211)
+// (the connection was closed, and the packets after the garbage were lost)
+static void test_receive_buffer_resync (void) {
+
+	char stream[(RECEIVE_TEST_RESYNC_PACKETS * PACKET_HEADER_SIZE) + RECEIVE_TEST_GARBAGE_SIZE];
+	const size_t stream_size = receive_test_resync_stream (stream, RECEIVE_TEST_GARBAGE_SIZE);
+
+	test_check (receive_test_resync_feed (stream, stream_size) == RECEIVE_HANDLE_STATE_NORMAL, "the stream was closed");
+	test_check_unsigned_eq (dispatched.n_packets, RECEIVE_TEST_RESYNC_PACKETS, NULL);
+
+	for (unsigned int i = 0; i < RECEIVE_TEST_RESYNC_PACKETS; i++) {
+		test_check_unsigned_eq (dispatched.request_types[i], i, "the packets arrived out of order");
+	}
+
+}
+
+// with the resync, a packet with an invalid size is skipped and the next one arrives
+static void test_receive_buffer_resync_size (void) {
+
+	char stream[(RECEIVE_TEST_RESYNC_PACKETS * PACKET_HEADER_SIZE)];
+	size_t position = receive_test_append_packet (stream, 0, 0, 0, PACKET_HEADER_SIZE);
+	position = receive_test_append_packet (stream, position, 1, 0, RECEIVE_TEST_MAX_PACKET_SIZE + 1);
+	position = receive_test_append_packet (stream, position, 2, 0, PACKET_HEADER_SIZE);
+
+	test_check (receive_test_resync_feed (stream, position) == RECEIVE_HANDLE_STATE_NORMAL, "the stream was closed");
+	test_check_unsigned_eq (dispatched.n_packets, 2, NULL);
+	test_check_unsigned_eq (dispatched.request_types[1], 2, NULL);
+
+}
+
+// with the resync, a buffer without a valid header after the bad one is still closed
+static void test_receive_buffer_resync_lost (void) {
+
+	char stream[PACKET_HEADER_SIZE + (2 * PACKET_HEADER_SIZE)];
+	const size_t position = receive_test_append_packet (stream, 0, 0, 0, PACKET_HEADER_SIZE);
+	(void) memset (stream + position, RECEIVE_TEST_GARBAGE_BYTE, 2 * PACKET_HEADER_SIZE);
+
+	test_check (
+		receive_test_resync_feed (stream, position + (2 * PACKET_HEADER_SIZE)) == RECEIVE_HANDLE_STATE_LOST,
+		"a stream without a valid header was not closed"
+	);
+
+	test_check_unsigned_eq (dispatched.n_packets, 1, NULL);
+
+}
+
 static void test_receive_buffer (void) {
 
 	(void) printf ("Testing RECEIVE HANDLE buffer...\n");
@@ -429,6 +539,9 @@ static void test_receive_buffer (void) {
 	test_receive_buffer_stop (stream, stream_size);
 	test_receive_buffer_partial (stream);
 	test_receive_buffer_invalid ();
+	test_receive_buffer_resync ();
+	test_receive_buffer_resync_size ();
+	test_receive_buffer_resync_lost ();
 
 	free (stream);
 
