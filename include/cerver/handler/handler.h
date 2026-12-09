@@ -500,11 +500,13 @@ CERVER_PRIVATE void cerver_receive_handle_failed (
 );
 
 /**
- * @brief Handles the bytes that a receive got from its connection.
+ * @brief Reads from the socket of a receive into a buffer and handles the bytes that it got.
+ *
+ * A receive without a socket (its fd had no client or no connection) is not read.
  *
  * @param[in] cr the receive
- * @param[in] packet_buffer the received bytes
- * @param[in] packet_buffer_size the number of received bytes
+ * @param[out] packet_buffer the buffer for the bytes
+ * @param[in] packet_buffer_size the size of the buffer
  * @note For the internal methods of cerver.
  */
 CERVER_PRIVATE void cerver_receive_internal (
