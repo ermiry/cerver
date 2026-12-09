@@ -144,7 +144,8 @@ CERVER_PUBLIC float random_float (
  *
  * @param[in] hex_string the string, NULL returns 0
  * @return the value, 0 without digits
- * @warning More than 7 digits overflow the int.
+ * @note The value is taken without sign: 8 digits fill the int (`FFFFFFFF` is -1), and with more only the last 8
+ * are kept.
  */
 CERVER_PUBLIC int xtoi (char *hex_string);
 
@@ -329,8 +330,8 @@ CERVER_PUBLIC char *c_string_remove_sub (
 /**
  * @brief Removes the white space at the start and at the end of a string.
  *
- * @param[in,out] str the string, it must not be NULL; its end is cut with a null byte
- * @return a pointer inside str to its first character that is not a white space
+ * @param[in,out] str the string, it can be NULL; its end is cut with a null byte
+ * @return a pointer inside str to its first character that is not a white space, NULL for a NULL string
  */
 CERVER_PUBLIC char *c_string_trim (char *str);
 
@@ -382,8 +383,8 @@ CERVER_PUBLIC char *c_string_create_with_ptrs (
  * @param[in] str the string
  * @param[in] token the token
  * @param[out] sub a new string from the token to the end (empty without the token), it can be NULL
- * @return a new string with the characters before the token (all of them without it), NULL for a NULL string
- * @warning The allocations are not checked: without memory the copies write to NULL.
+ * @return a new string with the characters before the token (all of them without it), NULL for a NULL string or if
+ * a copy could not be allocated; then sub is NULL too
  */
 CERVER_PUBLIC char *c_string_remove_sub_after_token (
 	char *str, const char token, char **sub
@@ -399,8 +400,8 @@ CERVER_PUBLIC char *c_string_remove_sub_after_token (
  * @param[in] token the token
  * @param[out] sub a new string after the token, it can be NULL
  * @param[in] idx the appearance of the token, from 1; -1 for the last one
- * @return a new string up to the token, with it; NULL for a NULL string or when the token (or its appearance) is not
- * in the string
+ * @return a new string up to the token, with it; NULL for a NULL string, when the token (or its appearance) is not
+ * in the string or if a copy could not be allocated, and then sub is NULL too
  */
 CERVER_PUBLIC char *c_string_remove_sub_after_token_with_idx (
 	char *str, const char token, char **sub, int idx
