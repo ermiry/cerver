@@ -114,13 +114,24 @@ ScoreBoard *game_score_create (unsigned int playersNum, unsigned int scoresNum, 
 		va_list valist;
 		va_start (valist, scoresNum);
 
-		for (unsigned int i = 0; i < scoresNum; i++) {
-			sb->scoreTypes[i] = strdup (va_arg (valist, char *));
+		unsigned int copied = 0;
+		while (copied < scoresNum) {
+			char *type = strdup (va_arg (valist, char *));
+			if (!type) break;
+
+			sb->scoreTypes[copied] = type;
+			copied += 1;
 		}
 
 		va_end (valist);
 
-		sb->scoresNum = scoresNum;
+		sb->scoresNum = copied;
+
+		// a board without the copy of one of its types is not returned (its methods read the NULL type)
+		if (copied < scoresNum) {
+			game_score_delete (sb);
+			sb = NULL;
+		}
 	}
 
 	return sb;
@@ -147,15 +158,22 @@ void game_score_delete (ScoreBoard *sb) {
 
 #pragma region types
 
-void game_score_add_scoreType (ScoreBoard *sb, char *newScore) {
+void game_score_add_scoreType (ScoreBoard *sb, const char *newScore) {
 
 	if (!sb || !newScore || (game_score_type_idx (sb, newScore) >= 0)) return;
 
+	// without its copy the type is not added (the methods read the NULL type)
+	char *type = strdup (newScore);
+	if (!type) return;
+
 	char **types = (char **) realloc (sb->scoreTypes, (sb->scoresNum + 1) * sizeof (char *));
-	if (!types) return;
+	if (!types) {
+		free (type);
+		return;
+	}
 
 	sb->scoreTypes = types;
-	sb->scoreTypes[sb->scoresNum] = strdup (newScore);
+	sb->scoreTypes[sb->scoresNum] = type;
 	sb->scoresNum += 1;
 
 	for (int i = 0; i < sb->registeredPlayers; i++) {
@@ -180,7 +198,7 @@ void game_score_add_lobby_players (ScoreBoard *sb, const Lobby *lobby) {
 
 }
 
-u8 game_score_remove_scoreType (ScoreBoard *sb, char *oldScore) {
+u8 game_score_remove_scoreType (ScoreBoard *sb, const char *oldScore) {
 
 	const int idx = (sb && oldScore) ? game_score_type_idx (sb, oldScore) : -1;
 	if (idx < 0) return 1;
@@ -203,7 +221,31 @@ u8 game_score_remove_scoreType (ScoreBoard *sb, char *oldScore) {
 
 #pragma region players
 
-u8 game_score_add_player (ScoreBoard *sb, char *playerName) {
+// the scores of a new player, every type in 0
+static Htab *game_score_player_scores_create (const ScoreBoard *sb) {
+
+	Htab *scores = htab_create (sb->scoresNum, NULL, free);
+	if (scores) {
+		for (int i = 0; i < sb->scoresNum; i++) game_score_value_add (scores, sb->scoreTypes[i]);
+	}
+
+	return scores;
+
+}
+
+// a player that could not be added leaves nothing behind
+static u8 game_score_add_player_failed (char *name, Htab *scores) {
+
+	if (scores) htab_destroy (scores);
+	free (name);
+
+	return 1;
+
+}
+
+// the name is copied before the player is inserted: without its copy the player was registered with a NULL name,
+// that the next remove or the next score type read
+u8 game_score_add_player (ScoreBoard *sb, const char *playerName) {
 
 	if (!sb || !playerName || game_score_player_scores (sb, playerName)) return 1;
 
@@ -211,24 +253,21 @@ u8 game_score_add_player (ScoreBoard *sb, char *playerName) {
 	if (!names) return 1;
 	sb->playerNames = names;
 
-	Htab *scores = htab_create (sb->scoresNum, NULL, free);
-	if (!scores) return 1;
+	char *name = strdup (playerName);
+	Htab *scores = name ? game_score_player_scores_create (sb) : NULL;
 
-	for (int i = 0; i < sb->scoresNum; i++) game_score_value_add (scores, sb->scoreTypes[i]);
-
-	if (htab_insert (sb->scores, playerName, game_score_key_size (playerName), scores, sizeof (Htab))) {
-		htab_destroy (scores);
-		return 1;
+	if (!scores || htab_insert (sb->scores, playerName, game_score_key_size (playerName), scores, sizeof (Htab))) {
+		return game_score_add_player_failed (name, scores);
 	}
 
-	sb->playerNames[sb->registeredPlayers] = strdup (playerName);
+	sb->playerNames[sb->registeredPlayers] = name;
 	sb->registeredPlayers += 1;
 
 	return 0;
 
 }
 
-u8 game_score_remove_player (ScoreBoard *sb, char *playerName) {
+u8 game_score_remove_player (ScoreBoard *sb, const char *playerName) {
 
 	const int idx = (sb && playerName) ? game_score_player_idx (sb, playerName) : -1;
 	if (idx < 0) return 1;
@@ -249,7 +288,7 @@ u8 game_score_remove_player (ScoreBoard *sb, char *playerName) {
 
 #pragma region scores
 
-void game_score_set (ScoreBoard *sb, char *playerName, char *scoreType, i32 value) {
+void game_score_set (ScoreBoard *sb, const char *playerName, const char *scoreType, i32 value) {
 
 	i32 *current = (sb && playerName && scoreType) ? game_score_value (sb, playerName, scoreType) : NULL;
 
@@ -257,7 +296,7 @@ void game_score_set (ScoreBoard *sb, char *playerName, char *scoreType, i32 valu
 
 }
 
-i32 game_score_get (ScoreBoard *sb, char *playerName, char *scoreType) {
+i32 game_score_get (ScoreBoard *sb, const char *playerName, const char *scoreType) {
 
 	const i32 *current = (sb && playerName && scoreType) ? game_score_value (sb, playerName, scoreType) : NULL;
 
@@ -265,7 +304,7 @@ i32 game_score_get (ScoreBoard *sb, char *playerName, char *scoreType) {
 
 }
 
-void game_score_update (ScoreBoard *sb, char *playerName, char *scoreType, i32 value) {
+void game_score_update (ScoreBoard *sb, const char *playerName, const char *scoreType, i32 value) {
 
 	i32 *current = (sb && playerName && scoreType) ? game_score_value (sb, playerName, scoreType) : NULL;
 
@@ -273,7 +312,7 @@ void game_score_update (ScoreBoard *sb, char *playerName, char *scoreType, i32 v
 
 }
 
-void game_score_reset (ScoreBoard *sb, char *playerName) {
+void game_score_reset (ScoreBoard *sb, const char *playerName) {
 
 	if (!sb || !playerName) return;
 
