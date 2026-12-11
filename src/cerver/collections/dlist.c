@@ -225,11 +225,9 @@ static void dlist_internal_move_matches (
 	const void *match
 ) {
 
-	size_t count = 0;
-	size_t original_size = dlist->size;
-	ListElement *le = dlist->start;
+	// the next element is taken before the current one moves to the other list
 	ListElement *next = NULL;
-	while (count < original_size) {
+	for (ListElement *le = dlist->start; le; le = next) {
 		next = le->next;
 
 		if (compare (le->data, match)) {
@@ -239,9 +237,6 @@ static void dlist_internal_move_matches (
 				le, matches->end
 			);
 		}
-
-		le = next;
-		count += 1;
 	}
 
 }
@@ -1022,11 +1017,9 @@ unsigned int dlist_remove_with_condition (
 	if (dlist && compare) {
 		(void) pthread_mutex_lock (dlist->mutex);
 
-		size_t original_size = dlist->size;
-		size_t count = 0;
-		ListElement *le = dlist->start;
+		// the next element is taken before the current one is removed
 		ListElement *next = NULL;
-		while (count < original_size) {
+		for (ListElement *le = dlist->start; le; le = next) {
 			next = le->next;
 
 			if (compare (le->data, match)) {
@@ -1040,9 +1033,6 @@ unsigned int dlist_remove_with_condition (
 
 				matches += 1;
 			}
-
-			le = next;
-			count += 1;
 		}
 
 		(void) pthread_mutex_unlock (dlist->mutex);
@@ -1412,16 +1402,16 @@ DoubleList *dlist_split_half (DoubleList *dlist) {
 	if (dlist) {
 		(void) pthread_mutex_lock (dlist->mutex);
 
-		if (dlist->size > 1) {
+		// the first half keeps the extra element,
+		// the first element of the second half is found before the new list is created
+		const size_t half_count = (dlist->size + 1) / 2;
+		ListElement *le = (dlist->size > 1) ? dlist_internal_get_element_at (dlist, half_count) : NULL;
+
+		if (le && le->prev) {
 			half = dlist_init (dlist->destroy, dlist->compare);
 		}
 
 		if (half) {
-			// the first half keeps the extra element
-			size_t half_count = (dlist->size + 1) / 2;
-
-			ListElement *le = dlist_internal_get_element_at (dlist, half_count);
-
 			half->start = le;
 			half->end = dlist->end;
 			half->size = dlist->size - half_count;

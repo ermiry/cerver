@@ -681,9 +681,12 @@ static void htab_bucket_print (
 
 }
 
+// it takes the mutex like the other methods (it read the buckets while another thread changed them)
 void htab_print (Htab *htab) {
 
 	if (htab) {
+		(void) pthread_mutex_lock (htab->mutex);
+
 		(void) printf ("\n\n");
 		(void) printf ("Htab's size: %zu\n", htab->size);
 		(void) printf ("Htab's count: %zu\n", htab->count);
@@ -693,6 +696,8 @@ void htab_print (Htab *htab) {
 		}
 
 		(void) printf ("\n\n");
+
+		(void) pthread_mutex_unlock (htab->mutex);
 	}
 
 }

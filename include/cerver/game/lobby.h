@@ -296,7 +296,8 @@ CERVER_EXPORT void lobby_set_packet_handler (Lobby *lobby, Action packet_handler
  * @param[in,out] lobby the lobby
  * @param[in] game_settings the settings, the lobby owns them
  * @param[in] game_settings_delete releases them, NULL to release them with free ()
- * @warning Settings that were already set are replaced without being released.
+ * @warning Different settings release the ones they replace, with their delete or with free (); the same settings
+ * again are kept.
  */
 CERVER_EXPORT void lobby_set_game_settings (
 	Lobby *lobby, void *game_settings, Action game_settings_delete
@@ -308,7 +309,8 @@ CERVER_EXPORT void lobby_set_game_settings (
  * @param[in,out] lobby the lobby
  * @param[in] game_data the data, the lobby owns it
  * @param[in] game_data_delete releases it, NULL to release it with free ()
- * @warning Data that was already set is replaced without being released.
+ * @warning A different data releases the one it replaces, with its delete or with free (); the same data again is
+ * kept.
  */
 CERVER_EXPORT void lobby_set_game_data (Lobby *lobby, void *game_data, Action game_data_delete);
 

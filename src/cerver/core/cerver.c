@@ -206,6 +206,9 @@ Cerver *cerver_new (void) {
 		cerver->request_stats = NULL;
 
 		cerver->balancer = NULL;
+
+		cerver->stats_requests = CERVER_DEFAULT_STATS_REQUESTS;
+		cerver->receive_resync = CERVER_DEFAULT_RECEIVE_RESYNC;
 	}
 
 	return cerver;
@@ -415,6 +418,24 @@ void cerver_set_ignore_sigpipe (
 
 }
 
+// the stats requests of the clients are answered, the default value is CERVER_DEFAULT_STATS_REQUESTS
+void cerver_set_stats_requests (
+	Cerver *cerver, bool value
+) {
+
+	if (cerver) cerver->stats_requests = value;
+
+}
+
+// a corrupted stream continues at its next valid header, the default value is CERVER_DEFAULT_RECEIVE_RESYNC
+void cerver_set_receive_resync (
+	Cerver *cerver, bool value
+) {
+
+	if (cerver) cerver->receive_resync = value;
+
+}
+
 // a handler that the application installed is never replaced
 void cerver_start_ignore_sigpipe (const Cerver *cerver) {
 
@@ -431,12 +452,25 @@ void cerver_start_ignore_sigpipe (const Cerver *cerver) {
 
 }
 
+// the cerver owns its data: a different one releases the one it replaces like its teardown,
+// with its delete or with free (), and the same one again is kept (it was replaced without releasing it)
+static void cerver_data_replace (Cerver *cerver, const void *data) {
+
+	if (cerver->cerver_data && (cerver->cerver_data != data)) {
+		if (cerver->delete_cerver_data) cerver->delete_cerver_data (cerver->cerver_data);
+		else free (cerver->cerver_data);
+	}
+
+}
+
 // sets the cerver's data and a way to free it
 void cerver_set_cerver_data (
 	Cerver *cerver, void *data, Action delete_data
 ) {
 
 	if (cerver) {
+		cerver_data_replace (cerver, data);
+
 		cerver->cerver_data = data;
 		cerver->delete_cerver_data = delete_data;
 	}
@@ -954,6 +988,35 @@ u8 cerver_set_admin_enable (Cerver *cerver) {
 
 #pragma region create
 
+// the data of a game or a files cerver: the other types start without one
+static bool cerver_create_type_data (const Cerver *cerver) {
+
+	const bool needs_data = (cerver->type == CERVER_TYPE_GAME) || (cerver->type == CERVER_TYPE_FILES);
+
+	return !needs_data || cerver->cerver_data;
+
+}
+
+// a cerver without its data, its info or its stats is released: the rest of cerver uses them without a check
+static Cerver *cerver_create_check (Cerver *cerver) {
+
+	const bool created = cerver_create_type_data (cerver)
+		&& cerver->info && cerver->stats && cerver->request_stats;
+
+	if (!created) {
+		cerver_log (
+			LOG_TYPE_ERROR, LOG_TYPE_NONE,
+			"Failed to allocate the parts of a new cerver!"
+		);
+
+		cerver_delete (cerver);
+		cerver = NULL;
+	}
+
+	return cerver;
+
+}
+
 // returns a new cerver with the specified parameters
 Cerver *cerver_create (
 	const CerverType type, const char *name,
@@ -999,10 +1062,12 @@ Cerver *cerver_create (
 			cerver_set_handle_recieved_buffer (cerver, cerver_receive_handle_buffer);
 
 			cerver->info = cerver_info_new ();
-			cerver_set_name (cerver, name);
+			if (cerver->info) cerver_set_name (cerver, name);
 
 			cerver->stats = cerver_stats_new ();
 			cerver->request_stats = cerver_request_stats_new ();
+
+			cerver = cerver_create_check (cerver);
 		}
 	}
 

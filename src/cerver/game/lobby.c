@@ -347,10 +347,24 @@ void lobby_set_packet_handler (Lobby *lobby, Action packet_handler) {
 
 }
 
+// the lobby owns its settings and its game data: a different value releases the one it replaces like
+// lobby_delete (), with its delete or with free (), and the same one again is kept
+// (it was replaced without releasing it)
+static void lobby_value_replace (void *current, Action current_delete, const void *value) {
+
+	if (current && (current != value)) {
+		if (current_delete) current_delete (current);
+		else free (current);
+	}
+
+}
+
 // sets the lobby settings and a function to delete it
 void lobby_set_game_settings (Lobby *lobby, void *game_settings, Action game_settings_delete) {
 
 	if (lobby) {
+		lobby_value_replace (lobby->game_settings, lobby->game_settings_delete, game_settings);
+
 		lobby->game_settings = game_settings;
 		lobby->game_settings_delete = game_settings_delete;
 	}
@@ -361,6 +375,8 @@ void lobby_set_game_settings (Lobby *lobby, void *game_settings, Action game_set
 void lobby_set_game_data (Lobby *lobby, void *game_data, Action game_data_delete) {
 
 	if (lobby) {
+		lobby_value_replace (lobby->game_data, lobby->game_data_delete, game_data);
+
 		lobby->game_data = game_data;
 		lobby->game_data_delete = game_data_delete;
 	}
@@ -645,10 +661,11 @@ static u8 lobby_realloc_poll_fds (Lobby *lobby) {
 
 }
 
-// gets a free idx in the lobby poll structure
+// gets a free idx in the lobby poll structure,
+// a lobby without its poll array has no free idx
 static i32 lobby_poll_get_free_idx (const Lobby *lobby) {
 
-	for (u32 i = 0; i < lobby->max_players_fds; i++)
+	for (u32 i = 0; lobby->players_fds && (i < lobby->max_players_fds); i++)
 		if (lobby->players_fds[i].fd == -1) return (i32) i;
 
 	return -1;

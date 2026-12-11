@@ -3,15 +3,44 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include <cerver/core/cerver.h>
 #include <cerver/handler/receive.h>
 #include <cerver/packets/packets.h>
 
 // the assembly of packets from the received buffers: the first byte selects the size of
 // every piece, so a header or a packet is split at any offset, and the rest is the stream
 // a packet with an invalid size stops the stream, like a closed connection
+// the high bit of the first byte receives the stream with the resync of a cerver (1.9.3): a corrupted stream
+// continues at its next valid header
 
 #define FUZZ_RECEIVE_MAX_PACKET_SIZE		(1 << 16)
 #define FUZZ_RECEIVE_PIECE_SELECTOR_SIZE	1
+
+#define FUZZ_RECEIVE_RESYNC_BIT				0x80
+#define FUZZ_RECEIVE_PIECE_MASK				0x7F
+
+#define FUZZ_RECEIVE_CERVER_NAME			"fuzz-receive"
+#define FUZZ_RECEIVE_CERVER_PORT			8091
+
+// the cerver with the resync, created once and never started
+static Cerver *fuzz_receive_cerver = NULL;
+
+static Cerver *fuzz_receive_resync_cerver (void) {
+
+	if (!fuzz_receive_cerver) {
+		fuzz_receive_cerver = cerver_create (
+			CERVER_TYPE_CUSTOM, FUZZ_RECEIVE_CERVER_NAME,
+			FUZZ_RECEIVE_CERVER_PORT, PROTOCOL_TCP, false, CERVER_DEFAULT_CONNECTION_QUEUE
+		);
+
+		if (!fuzz_receive_cerver) abort ();
+
+		cerver_set_receive_resync (fuzz_receive_cerver, true);
+	}
+
+	return fuzz_receive_cerver;
+
+}
 
 static u8 fuzz_receive_dispatch (ReceiveHandle *receive_handle, Packet *packet) {
 
@@ -51,7 +80,8 @@ int LLVMFuzzerTestOneInput (const uint8_t *data, size_t size) {
 	if (size <= FUZZ_RECEIVE_PIECE_SELECTOR_SIZE) return 0;
 
 	// a piece of 0 bytes feeds the stream whole
-	const size_t piece_size = data[0] ? (size_t) data[0] : (size - FUZZ_RECEIVE_PIECE_SELECTOR_SIZE);
+	const size_t piece = (size_t) (data[0] & FUZZ_RECEIVE_PIECE_MASK);
+	const size_t piece_size = piece ? piece : (size - FUZZ_RECEIVE_PIECE_SELECTOR_SIZE);
 
 	const uint8_t *stream = data + FUZZ_RECEIVE_PIECE_SELECTOR_SIZE;
 	const size_t stream_size = size - FUZZ_RECEIVE_PIECE_SELECTOR_SIZE;
@@ -60,6 +90,8 @@ int LLVMFuzzerTestOneInput (const uint8_t *data, size_t size) {
 	if (!receive_handle) return 0;
 
 	receive_handle->state = RECEIVE_HANDLE_STATE_NORMAL;
+
+	if (data[0] & FUZZ_RECEIVE_RESYNC_BIT) receive_handle->cerver = fuzz_receive_resync_cerver ();
 
 	for (
 		size_t start = 0;
