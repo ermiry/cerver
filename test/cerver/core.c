@@ -1331,6 +1331,71 @@ static void test_core_stats_requests_disabled (void) {
 
 }
 
+#define CORE_STATS_FIELDS			(CERVER_STATS_FIELD_CONNECTED_CLIENTS | CERVER_STATS_FIELD_RECEIVED_PACKETS)
+#define CORE_STATS_BAD_REQUEST		"not a stats request"
+
+// a stats request with fields is answered with only those fields, the others are 0 (§49 #12),
+// and one with data that is not a CerverStatsRequest is answered with an error, the connection keeps working
+static void test_core_stats_requests_fields (void) {
+
+	core_counters_reset ();
+	client_stats_events = 0;
+	(void) memset (&client_stats, 0, sizeof (CerverStatsSummary));
+
+	const u16 port = core_port++;
+	Cerver *cerver = core_cerver_create (port, CERVER_HANDLER_TYPE_POLL);
+	cerver_set_stats_requests (cerver, true);
+
+	CoreCerver core;
+	core_cerver_start (&core, cerver, port);
+
+	CoreClient client = core_stats_client (port);
+
+	core_client_send (&client, PACKET_TYPE_APP, CORE_REQUEST_ECHO, 0, CORE_PACKETS);
+	test_check_unsigned_eq (test_wait_counter (&echoes, CORE_PACKETS, TEST_WAIT_SECONDS), CORE_PACKETS, NULL);
+
+	test_check_unsigned_eq (
+		client_request_cerver_stats_with_fields (client.client, client.connection, CORE_STATS_FIELDS), 0, NULL
+	);
+
+	test_check_unsigned_eq (
+		test_wait_counter (&client_stats_events, 1, TEST_WAIT_SECONDS),
+		1, "the client did not get the fields of the stats of its cerver"
+	);
+
+	test_check (client_stats.connected_clients >= 1, "a field that was asked for is not in the stats");
+	test_check (client_stats.received_packets >= CORE_PACKETS, "a field that was asked for is not in the stats");
+	test_check_unsigned_eq (client_stats.total_clients, 0, "a field that was not asked for is in the stats");
+	test_check_unsigned_eq (client_stats.sent_packets, 0, "a field that was not asked for is in the stats");
+	test_check_unsigned_eq (client_stats.received_bytes, 0, "a field that was not asked for is in the stats");
+
+	Packet *bad = packet_generate_request (
+		PACKET_TYPE_CERVER, CERVER_PACKET_TYPE_STATS, CORE_STATS_BAD_REQUEST, sizeof (CORE_STATS_BAD_REQUEST)
+	);
+
+	test_check_ptr (bad);
+	packet_set_network_values (bad, NULL, client.client, client.connection, NULL);
+	test_check_unsigned_eq (packet_send (bad, 0, NULL, false), 0, NULL);
+	packet_delete (bad);
+
+	test_check_unsigned_eq (
+		test_wait_counter (&packet_errors, 1, TEST_WAIT_SECONDS), 1, "a bad stats request was not answered with an error"
+	);
+
+	core_client_send (&client, PACKET_TYPE_APP, CORE_REQUEST_ECHO, 0, CORE_PACKETS);
+	test_check_unsigned_eq (
+		test_wait_counter (&echoes, CORE_PACKETS * 2, TEST_WAIT_SECONDS), CORE_PACKETS * 2, NULL
+	);
+
+	test_check_unsigned_eq (
+		__atomic_load_n (&client_stats_events, __ATOMIC_SEQ_CST), 1, "a bad stats request was answered with the stats"
+	);
+
+	core_cerver_stop (&core);
+	core_client_end (&client);
+
+}
+
 // an on hold connection that its client closes disconnects, it is not dropped
 static void test_core_on_hold_disconnected (void) {
 
@@ -3326,6 +3391,7 @@ int main (int argc, char **argv) {
 	test_core_client_cerver_events ();
 	test_core_stats_requests ();
 	test_core_stats_requests_disabled ();
+	test_core_stats_requests_fields ();
 	test_core_drop_request_poll ();
 	test_core_drop_request_threads ();
 	test_core_receive_interrupted ();
