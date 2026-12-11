@@ -30,7 +30,8 @@
 // - the cerver is stopped with its clients connected
 
 #define LOBBY_ADDRESS					"127.0.0.1"
-#define LOBBY_PORT						7600
+// out of the ports of the peers (7600 …), that run right after it
+#define LOBBY_PORT						7680
 #define LOBBY_NAME						"lobby-cerver"
 
 #define LOBBY_THREADS					4
