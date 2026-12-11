@@ -3,6 +3,29 @@
 The changes of each version that can break code, binaries or peers built with the version before it, the newest first.
 Unlike `CHANGELOG.md`, which only has the current version, every entry stays here.
 
+## 3.0b-15 (from 3.0b-14)
+
+The sync with the core of `core` that the 2.0 takes: the Release 1.9.2, the 1.9.3 and the 1.9.4 (their entries are
+in the `incompatibilities.md` of `core`). Nothing of the API of HTTP changes. What changes for code of the 3.0b-14:
+
+- **`Cerver` and `Client` grow** with `stats_requests` and `receive_resync` at their end (cerver allocates both).
+- **New, off by default:** the stats requests of the clients (`cerver_set_stats_requests ()`,
+  `client_request_cerver_stats ()`, `client_request_cerver_stats_with_fields ()`, `CerverStatsSummary`,
+  `CerverStatsRequest`) and the resync of a corrupted stream (`cerver_set_receive_resync ()`,
+  `client_set_receive_resync ()`), for the TCP packets of cerver.
+- **The functions that create return NULL when a part of theirs can not be allocated** (`cerver_create ()`,
+  `client_create ()`, `connection_create_empty ()`, `client_connection_create ()`, `str_new ()`, `str_allocate ()`,
+  `str_create_from_bytes ()`), and the scoreboard does not add a player or a type whose name can not be copied.
+- **The setters of the data release the data that they replace** (`cerver_set_cerver_data ()`, `player_set_data ()`,
+  `lobby_set_game_settings ()`, `lobby_set_game_data ()`); `xtoi ()` takes the value without sign; `c_string_trim ()`
+  takes NULL; `job_queue_start ()` creates its thread once when many threads start the queue.
+- **The drain:** the connection threads take what is left of the timeout of `cerver_teardown ()`, and the waits of a
+  `ThreadGroup` use the monotonic clock. `cerver_shutdown ()` does not log, so a signal handler can call it.
+- **SHA-256 uses the SHA-2 instructions of ARMv8** when the processor has them, with the same hashes.
+- **The HTTP client** tries first the address of a host that connected the last time.
+- **The build:** `RECYCLE=0` builds without the recycled objects, `test/headers.sh` compiles each installed header on
+  its own, and `test/suppressions.txt` keeps six false positives of the analyzers.
+
 ## 3.0b-14 (from 3.0b-13)
 
 The core of the Release 1.9.1, the settings of a group and of an endpoint that were missing, and what the review
