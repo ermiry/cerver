@@ -209,6 +209,7 @@ Cerver *cerver_new (void) {
 		cerver->tls = NULL;
 
 		cerver->stats_requests = CERVER_DEFAULT_STATS_REQUESTS;
+		cerver->receive_resync = CERVER_DEFAULT_RECEIVE_RESYNC;
 	}
 
 	return cerver;
@@ -426,6 +427,15 @@ void cerver_set_stats_requests (
 ) {
 
 	if (cerver) cerver->stats_requests = value;
+
+}
+
+// a corrupted stream continues at its next valid header, the default value is CERVER_DEFAULT_RECEIVE_RESYNC
+void cerver_set_receive_resync (
+	Cerver *cerver, bool value
+) {
+
+	if (cerver) cerver->receive_resync = value;
 
 }
 
