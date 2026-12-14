@@ -343,8 +343,9 @@ u8 client_file_send (
 					file_fd, actual_filename, filestatus.st_size
 				);
 
-				client->file_stats->n_files_sent += 1;
-				client->file_stats->n_bytes_sent += sent;
+				// a client can send files from many threads at the same time
+				CERVER_STATS_ADD (client->file_stats->n_files_sent, 1);
+				CERVER_STATS_ADD (client->file_stats->n_bytes_sent, sent);
 
 				if (sent == (size_t) filestatus.st_size) retval = 0;
 
