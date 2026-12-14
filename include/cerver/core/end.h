@@ -44,8 +44,8 @@ CERVER_PRIVATE void cerver_stop_request (Cerver *cerver);
  * @param[in,out] cerver the cerver
  * @retval 0 the cerver was stopped
  * @retval 1 the cerver is NULL
- * @warning With CERVER_DEBUG it logs the stop, which is not async-signal-safe; without it the stop is, like
- * cerver_stop_request ().
+ * @note It is async-signal-safe, like cerver_stop_request (): it does not log, cerver_start () logs the stop with
+ * CERVER_DEBUG in its own thread.
  */
 CERVER_EXPORT u8 cerver_shutdown (Cerver *cerver);
 
