@@ -1,7 +1,16 @@
+#include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+// the SHA-2 instructions of ARMv8 are compiled for their own function and used when the processor has them
+#if defined (__aarch64__) && defined (__linux__)
+#define SHA256_ARM_INSTRUCTIONS
+#include <arm_neon.h>
+#include <asm/hwcap.h>
+#include <sys/auxv.h>
+#endif
 
 #include "cerver/utils/sha256.h"
 
@@ -10,6 +19,15 @@
 
 #define CHUNK_SIZE			64
 #define TOTAL_LEN_LEN		8
+
+// the 8 words of the state, 4 in each vector of the ARMv8 instructions
+#define SHA256_STATE_WORDS			8
+#define SHA256_VECTOR_WORDS			4
+#define SHA256_VECTOR_BYTES			16
+
+// the 64 rounds in groups of 4, the message schedule is extended in the first 12 of them
+#define SHA256_ROUND_GROUPS			16
+#define SHA256_SCHEDULE_GROUPS		12
 
 /*
  * Initialize array of round constants:
@@ -115,6 +133,138 @@ static int calc_chunk (
 	return 1;
 }
 
+// compresses a chunk of 64 bytes into the state
+typedef void (*Sha256Compress) (uint32_t h[SHA256_STATE_WORDS], const uint8_t chunk[CHUNK_SIZE]);
+
+static void sha256_compress_scalar (uint32_t h[SHA256_STATE_WORDS], const uint8_t chunk[CHUNK_SIZE]) {
+
+	unsigned i, j;
+
+	uint32_t ah[8];
+
+	const uint8_t *p = chunk;
+
+	/* Initialize working variables to current hash value: */
+	for (i = 0; i < 8; i++)
+		ah[i] = h[i];
+
+	/* Compression function main loop: */
+	for (i = 0; i < 4; i++) {
+		/*
+		 * The w-array is really w[64], but since we only need
+		 * 16 of them at a time, we save stack by calculating
+		 * 16 at a time.
+		 *
+		 * This optimization was not there initially and the
+		 * rest of the comments about w[64] are kept in their
+		 * initial state.
+		 */
+
+		/*
+		 * create a 64-entry message schedule array w[0..63] of 32-bit words
+		 * (The initial values in w[0..63] don't matter, so many implementations zero them here)
+		 * copy chunk into first 16 words w[0..15] of the message schedule array
+		 */
+		uint32_t w[16];
+
+		for (j = 0; j < 16; j++) {
+			if (i == 0) {
+				w[j] = (uint32_t) p[0] << 24 | (uint32_t) p[1] << 16 |
+					(uint32_t) p[2] << 8 | (uint32_t) p[3];
+				p += 4;
+			}
+
+			else {
+				/* Extend the first 16 words into the remaining 48 words w[16..63] of the message schedule array: */
+				const uint32_t s0 = right_rot (w[(j + 1) & 0xf], 7) ^ right_rot (w[(j + 1) & 0xf], 18) ^ (w[(j + 1) & 0xf] >> 3);
+				const uint32_t s1 = right_rot (w[(j + 14) & 0xf], 17) ^ right_rot (w[(j + 14) & 0xf], 19) ^ (w[(j + 14) & 0xf] >> 10);
+				w[j] = w[j] + s0 + w[(j + 9) & 0xf] + s1;
+			}
+
+			const uint32_t s1 = right_rot (ah[4], 6) ^ right_rot (ah[4], 11) ^ right_rot (ah[4], 25);
+			const uint32_t ch = (ah[4] & ah[5]) ^ (~ah[4] & ah[6]);
+			const uint32_t temp1 = ah[7] + s1 + ch + k[i << 4 | j] + w[j];
+			const uint32_t s0 = right_rot (ah[0], 2) ^ right_rot (ah[0], 13) ^ right_rot (ah[0], 22);
+			const uint32_t maj = (ah[0] & ah[1]) ^ (ah[0] & ah[2]) ^ (ah[1] & ah[2]);
+			const uint32_t temp2 = s0 + maj;
+
+			ah[7] = ah[6];
+			ah[6] = ah[5];
+			ah[5] = ah[4];
+			ah[4] = ah[3] + temp1;
+			ah[3] = ah[2];
+			ah[2] = ah[1];
+			ah[1] = ah[0];
+			ah[0] = temp1 + temp2;
+		}
+	}
+
+	/* Add the compressed chunk to the current hash value: */
+	for (i = 0; i < 8; i++)
+		h[i] += ah[i];
+
+}
+
+#ifdef SHA256_ARM_INSTRUCTIONS
+
+// the 64 rounds with the SHA-2 instructions of ARMv8, 4 in each group: the words of the chunk are big endian
+__attribute__ ((target ("+sha2")))
+static void sha256_compress_arm (uint32_t h[SHA256_STATE_WORDS], const uint8_t chunk[CHUNK_SIZE]) {
+
+	uint32x4_t abcd = vld1q_u32 (&h[0]);
+	uint32x4_t efgh = vld1q_u32 (&h[SHA256_VECTOR_WORDS]);
+
+	const uint32x4_t initial_abcd = abcd;
+	const uint32x4_t initial_efgh = efgh;
+
+	uint32x4_t message[SHA256_VECTOR_WORDS];
+	for (unsigned int i = 0; i < SHA256_VECTOR_WORDS; i++) {
+		message[i] = vreinterpretq_u32_u8 (vrev32q_u8 (vld1q_u8 (chunk + (i * SHA256_VECTOR_BYTES))));
+	}
+
+	for (unsigned int group = 0; group < SHA256_ROUND_GROUPS; group++) {
+		const unsigned int current = group % SHA256_VECTOR_WORDS;
+
+		const uint32x4_t words = vaddq_u32 (message[current], vld1q_u32 (&k[group * SHA256_VECTOR_WORDS]));
+
+		if (group < SHA256_SCHEDULE_GROUPS) {
+			message[current] = vsha256su1q_u32 (
+				vsha256su0q_u32 (message[current], message[(current + 1) % SHA256_VECTOR_WORDS]),
+				message[(current + 2) % SHA256_VECTOR_WORDS], message[(current + 3) % SHA256_VECTOR_WORDS]
+			);
+		}
+
+		const uint32x4_t previous_abcd = abcd;
+		abcd = vsha256hq_u32 (abcd, efgh, words);
+		efgh = vsha256h2q_u32 (efgh, previous_abcd, words);
+	}
+
+	vst1q_u32 (&h[0], vaddq_u32 (abcd, initial_abcd));
+	vst1q_u32 (&h[SHA256_VECTOR_WORDS], vaddq_u32 (efgh, initial_efgh));
+
+}
+
+static bool sha256_arm_available (void) {
+
+	return (getauxval (AT_HWCAP) & HWCAP_SHA2) != 0;
+
+}
+
+#endif
+
+// the instructions of the processor when it has them, the scalar code otherwise
+static Sha256Compress sha256_compress_select (void) {
+
+	Sha256Compress compress = sha256_compress_scalar;
+
+	#ifdef SHA256_ARM_INSTRUCTIONS
+	if (sha256_arm_available ()) compress = sha256_compress_arm;
+	#endif
+
+	return compress;
+
+}
+
 /*
  * Limitations:
  * - Since input is a pointer in RAM, the data to hash should be in RAM, which could be a problem
@@ -152,70 +302,9 @@ void sha256_calc (
 
 	init_buf_state (&state, input, len);
 
-	while (calc_chunk (chunk, &state)) {
-		uint32_t ah[8];
+	const Sha256Compress compress = sha256_compress_select ();
 
-		const uint8_t *p = chunk;
-
-		/* Initialize working variables to current hash value: */
-		for (i = 0; i < 8; i++)
-			ah[i] = h[i];
-
-		/* Compression function main loop: */
-		for (i = 0; i < 4; i++) {
-			/*
-			 * The w-array is really w[64], but since we only need
-			 * 16 of them at a time, we save stack by calculating
-			 * 16 at a time.
-			 *
-			 * This optimization was not there initially and the
-			 * rest of the comments about w[64] are kept in their
-			 * initial state.
-			 */
-
-			/*
-			 * create a 64-entry message schedule array w[0..63] of 32-bit words
-			 * (The initial values in w[0..63] don't matter, so many implementations zero them here)
-			 * copy chunk into first 16 words w[0..15] of the message schedule array
-			 */
-			uint32_t w[16];
-
-			for (j = 0; j < 16; j++) {
-				if (i == 0) {
-					w[j] = (uint32_t) p[0] << 24 | (uint32_t) p[1] << 16 |
-						(uint32_t) p[2] << 8 | (uint32_t) p[3];
-					p += 4;
-				}
-				
-				else {
-					/* Extend the first 16 words into the remaining 48 words w[16..63] of the message schedule array: */
-					const uint32_t s0 = right_rot (w[(j + 1) & 0xf], 7) ^ right_rot (w[(j + 1) & 0xf], 18) ^ (w[(j + 1) & 0xf] >> 3);
-					const uint32_t s1 = right_rot (w[(j + 14) & 0xf], 17) ^ right_rot (w[(j + 14) & 0xf], 19) ^ (w[(j + 14) & 0xf] >> 10);
-					w[j] = w[j] + s0 + w[(j + 9) & 0xf] + s1;
-				}
-
-				const uint32_t s1 = right_rot (ah[4], 6) ^ right_rot (ah[4], 11) ^ right_rot (ah[4], 25);
-				const uint32_t ch = (ah[4] & ah[5]) ^ (~ah[4] & ah[6]);
-				const uint32_t temp1 = ah[7] + s1 + ch + k[i << 4 | j] + w[j];
-				const uint32_t s0 = right_rot (ah[0], 2) ^ right_rot (ah[0], 13) ^ right_rot (ah[0], 22);
-				const uint32_t maj = (ah[0] & ah[1]) ^ (ah[0] & ah[2]) ^ (ah[1] & ah[2]);
-				const uint32_t temp2 = s0 + maj;
-
-				ah[7] = ah[6];
-				ah[6] = ah[5];
-				ah[5] = ah[4];
-				ah[4] = ah[3] + temp1;
-				ah[3] = ah[2];
-				ah[2] = ah[1];
-				ah[1] = ah[0];
-				ah[0] = temp1 + temp2;
-			}
-		}
-
-		/* Add the compressed chunk to the current hash value: */
-		for (i = 0; i < 8; i++)
-			h[i] += ah[i];
-	}
+	while (calc_chunk (chunk, &state)) compress (h, chunk);
 
 	/* Produce the final hash value (big-endian): */
 	for (i = 0, j = 0; i < 8; i++) {
