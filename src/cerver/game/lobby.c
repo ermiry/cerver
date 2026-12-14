@@ -695,10 +695,11 @@ static u8 lobby_realloc_poll_fds (Lobby *lobby) {
 
 }
 
-// gets a free idx in the lobby poll structure
+// gets a free idx in the lobby poll structure,
+// a lobby without its poll array has no free idx
 static i32 lobby_poll_get_free_idx (const Lobby *lobby) {
 
-	for (u32 i = 0; i < lobby->max_players_fds; i++)
+	for (u32 i = 0; lobby->players_fds && (i < lobby->max_players_fds); i++)
 		if (lobby->players_fds[i].fd == -1) return (i32) i;
 
 	return -1;
