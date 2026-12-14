@@ -16,6 +16,7 @@
 #include <cerver/client/client.h>
 #include <cerver/client/connect.h>
 #include <cerver/client/events.h>
+#include <cerver/client/requests.h>
 #include <cerver/connection/connection.h>
 #include <cerver/connection/data.h>
 #include <cerver/connection/end.h>
@@ -23,6 +24,7 @@
 #include <cerver/core/cerver.h>
 #include <cerver/core/end.h>
 #include <cerver/core/handler.h>
+#include <cerver/core/serialization.h>
 #include <cerver/core/start.h>
 #include <cerver/handler/events.h>
 #include <cerver/handler/handler.h>
@@ -1222,6 +1224,107 @@ static void test_core_client_cerver_events (void) {
 		1, "the client did not get the teardown of its cerver"
 	);
 
+	core_client_end (&client);
+
+}
+
+static unsigned int client_stats_events = 0;
+
+// written by the event before it counts it, read after the count (a static starts zeroed)
+static CerverStatsSummary client_stats;
+
+static void *core_client_stats_event (void *event_data_ptr) {
+
+	ClientEventData *event_data = (ClientEventData *) event_data_ptr;
+
+	test_check_ptr (event_data->response_data);
+	(void) memcpy (&client_stats, event_data->response_data, sizeof (CerverStatsSummary));
+
+	test_counter_add (&client_stats_events);
+
+	client_event_data_delete (event_data);
+
+	return NULL;
+
+}
+
+// a client of a cerver, started, with the event of the stats of its cerver
+static CoreClient core_stats_client (const u16 port) {
+
+	CoreClient client = core_client_create (port, NULL, false);
+
+	test_check_unsigned_eq (
+		client_event_register (
+			client.client, CLIENT_EVENT_CERVER_STATS,
+			core_client_stats_event, NULL, NULL, false, false
+		), 0, NULL
+	);
+
+	return core_client_start (client);
+
+}
+
+// a cerver with its stats requests enabled answers them with its counters (#54)
+static void test_core_stats_requests (void) {
+
+	core_counters_reset ();
+	client_stats_events = 0;
+	(void) memset (&client_stats, 0, sizeof (CerverStatsSummary));
+
+	const u16 port = core_port++;
+	Cerver *cerver = core_cerver_create (port, CERVER_HANDLER_TYPE_POLL);
+	cerver_set_stats_requests (cerver, true);
+
+	CoreCerver core;
+	core_cerver_start (&core, cerver, port);
+
+	CoreClient client = core_stats_client (port);
+
+	core_client_send (&client, PACKET_TYPE_APP, CORE_REQUEST_ECHO, 0, CORE_PACKETS);
+	test_check_unsigned_eq (test_wait_counter (&echoes, CORE_PACKETS, TEST_WAIT_SECONDS), CORE_PACKETS, NULL);
+
+	test_check_unsigned_eq (client_request_cerver_stats (client.client, client.connection), 0, NULL);
+	test_check_unsigned_eq (
+		test_wait_counter (&client_stats_events, 1, TEST_WAIT_SECONDS),
+		1, "the client did not get the stats of its cerver"
+	);
+
+	test_check (client_stats.connected_clients >= 1, "the stats do not count the client");
+	test_check (client_stats.total_clients >= 1, NULL);
+	test_check (client_stats.received_packets >= CORE_PACKETS, "the stats do not count the packets of the client");
+	test_check (client_stats.sent_packets >= CORE_PACKETS, NULL);
+	test_check (client_stats.received_bytes > 0, NULL);
+
+	core_cerver_stop (&core);
+	core_client_end (&client);
+
+}
+
+// a cerver without its stats requests enabled does not answer them, and the connection keeps working
+static void test_core_stats_requests_disabled (void) {
+
+	core_counters_reset ();
+	client_stats_events = 0;
+
+	const u16 port = core_port++;
+	Cerver *cerver = core_cerver_create (port, CERVER_HANDLER_TYPE_POLL);
+
+	CoreCerver core;
+	core_cerver_start (&core, cerver, port);
+
+	CoreClient client = core_stats_client (port);
+
+	test_check_unsigned_eq (client_request_cerver_stats (client.client, client.connection), 0, NULL);
+
+	core_client_send (&client, PACKET_TYPE_APP, CORE_REQUEST_ECHO, 0, CORE_PACKETS);
+	test_check_unsigned_eq (test_wait_counter (&echoes, CORE_PACKETS, TEST_WAIT_SECONDS), CORE_PACKETS, NULL);
+
+	// the echoes come after the request in the same connection, so its answer would have arrived first
+	test_check_unsigned_eq (
+		__atomic_load_n (&client_stats_events, __ATOMIC_SEQ_CST), 0, "a cerver without the option sent its stats"
+	);
+
+	core_cerver_stop (&core);
 	core_client_end (&client);
 
 }
@@ -3172,6 +3275,8 @@ int main (int argc, char **argv) {
 	test_core_on_hold_without_timeout ();
 	test_core_on_hold_disconnected ();
 	test_core_client_cerver_events ();
+	test_core_stats_requests ();
+	test_core_stats_requests_disabled ();
 	test_core_drop_request_poll ();
 	test_core_drop_request_threads ();
 	test_core_receive_interrupted ();
