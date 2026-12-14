@@ -1196,7 +1196,6 @@ static unsigned int job_queue_start_internal (JobQueue *job_queue) {
 
 	unsigned int retval = 1;
 
-	__atomic_store_n (&job_queue->running, true, __ATOMIC_RELEASE);
 	// joined by job_queue_stop (), before the queue can be deleted
 	switch (job_queue->type) {
 		case JOB_QUEUE_TYPE_JOBS:
@@ -1222,12 +1221,17 @@ static unsigned int job_queue_start_internal (JobQueue *job_queue) {
 
 }
 
-// a queue that is already running keeps its thread, a second start would create another one
+// a queue that is already running keeps its thread, a second start would create another one,
+// so only the start that changes the flag creates it (two starts at the same time both saw it stopped)
 unsigned int job_queue_start (JobQueue *job_queue) {
 
 	unsigned int errors = 1;
 
-	if (job_queue && !__atomic_load_n (&job_queue->running, __ATOMIC_ACQUIRE)) {
+	bool stopped = false;
+	if (job_queue && __atomic_compare_exchange_n (
+		&job_queue->running, &stopped, true,
+		false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE
+	)) {
 		errors = job_queue_start_internal (job_queue);
 		if (errors) __atomic_store_n (&job_queue->running, false, __ATOMIC_RELEASE);
 	}
