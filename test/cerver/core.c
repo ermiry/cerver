@@ -7,7 +7,9 @@
 
 #include <dirent.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <pthread.h>
+#include <sys/socket.h>
 #include <unistd.h>
 
 #include <cerver/admin/admin.h>
@@ -16,6 +18,7 @@
 #include <cerver/client/client.h>
 #include <cerver/client/connect.h>
 #include <cerver/client/events.h>
+#include <cerver/client/requests.h>
 #include <cerver/connection/connection.h>
 #include <cerver/connection/data.h>
 #include <cerver/connection/end.h>
@@ -23,10 +26,14 @@
 #include <cerver/core/cerver.h>
 #include <cerver/core/end.h>
 #include <cerver/core/handler.h>
+#include <cerver/core/serialization.h>
 #include <cerver/core/start.h>
 #include <cerver/handler/events.h>
 #include <cerver/handler/handler.h>
 #include <cerver/packets/packets.h>
+
+#include <cerver/threads/thpool.h>
+#include <cerver/threads/thread.h>
 
 #include "../test.h"
 #include <app/auth.h>
@@ -117,11 +124,19 @@
 #define CORE_REQUEST_DROP				2
 #define CORE_REQUEST_ADDRESS			3
 #define CORE_REQUEST_SLOW				4
+#define CORE_REQUEST_STUCK				7
 
 #define CORE_SLOW_EVENT_NANOSECONDS		(1L << 29)
 #define CORE_SLOW_HANDLER_SECONDS		2
 #define CORE_SLOW_UPDATE_FPS			1
 #define CORE_DRAIN_TIMEOUT				1
+
+// a handler that outlasts the drain and its grace, but not two drains and two graces
+#define CORE_STUCK_HANDLER_SECONDS		8
+#define CORE_STUCK_CONNECTIONS			2
+
+// what a teardown that is not drained takes past the drain and its grace
+#define CORE_DRAIN_DEADLINE_MARGIN		2
 
 #define CORE_INTERRUPT_SIGNAL			SIGUSR1
 #define CORE_INTERRUPTS					8
@@ -181,6 +196,8 @@ static unsigned int direct_request_packets = 0;
 static unsigned int slow_events = 0;
 static unsigned int slow_started = 0;
 static unsigned int slow_finished = 0;
+static unsigned int stuck_started = 0;
+static unsigned int stuck_finished = 0;
 static unsigned int update_ticks = 0;
 static unsigned int interval_ticks = 0;
 static unsigned int events[CORE_EVENTS] = { 0 };
@@ -206,6 +223,8 @@ static void core_counters_reset (void) {
 	slow_events = 0;
 	slow_started = 0;
 	slow_finished = 0;
+	stuck_started = 0;
+	stuck_finished = 0;
 	update_ticks = 0;
 	interval_ticks = 0;
 	(void) memset (events, 0, sizeof (events));
@@ -271,6 +290,13 @@ static void core_app_handler (void *packet_ptr) {
 			test_counter_add (&slow_started);
 			(void) sleep (CORE_SLOW_HANDLER_SECONDS);
 			test_counter_add (&slow_finished);
+			break;
+
+		// a handler that is still working when the grace of the drain ends
+		case CORE_REQUEST_STUCK:
+			test_counter_add (&stuck_started);
+			(void) sleep (CORE_STUCK_HANDLER_SECONDS);
+			test_counter_add (&stuck_finished);
 			break;
 
 		default: break;
@@ -1204,6 +1230,172 @@ static void test_core_client_cerver_events (void) {
 
 }
 
+static unsigned int client_stats_events = 0;
+
+// written by the event before it counts it, read after the count (a static starts zeroed)
+static CerverStatsSummary client_stats;
+
+static void *core_client_stats_event (void *event_data_ptr) {
+
+	ClientEventData *event_data = (ClientEventData *) event_data_ptr;
+
+	test_check_ptr (event_data->response_data);
+	(void) memcpy (&client_stats, event_data->response_data, sizeof (CerverStatsSummary));
+
+	test_counter_add (&client_stats_events);
+
+	client_event_data_delete (event_data);
+
+	return NULL;
+
+}
+
+// a client of a cerver, started, with the event of the stats of its cerver
+static CoreClient core_stats_client (const u16 port) {
+
+	CoreClient client = core_client_create (port, NULL, false);
+
+	test_check_unsigned_eq (
+		client_event_register (
+			client.client, CLIENT_EVENT_CERVER_STATS,
+			core_client_stats_event, NULL, NULL, false, false
+		), 0, NULL
+	);
+
+	return core_client_start (client);
+
+}
+
+// a cerver with its stats requests enabled answers them with its counters (#54)
+static void test_core_stats_requests (void) {
+
+	core_counters_reset ();
+	client_stats_events = 0;
+	(void) memset (&client_stats, 0, sizeof (CerverStatsSummary));
+
+	const u16 port = core_port++;
+	Cerver *cerver = core_cerver_create (port, CERVER_HANDLER_TYPE_POLL);
+	cerver_set_stats_requests (cerver, true);
+
+	CoreCerver core;
+	core_cerver_start (&core, cerver, port);
+
+	CoreClient client = core_stats_client (port);
+
+	core_client_send (&client, PACKET_TYPE_APP, CORE_REQUEST_ECHO, 0, CORE_PACKETS);
+	test_check_unsigned_eq (test_wait_counter (&echoes, CORE_PACKETS, TEST_WAIT_SECONDS), CORE_PACKETS, NULL);
+
+	test_check_unsigned_eq (client_request_cerver_stats (client.client, client.connection), 0, NULL);
+	test_check_unsigned_eq (
+		test_wait_counter (&client_stats_events, 1, TEST_WAIT_SECONDS),
+		1, "the client did not get the stats of its cerver"
+	);
+
+	test_check (client_stats.connected_clients >= 1, "the stats do not count the client");
+	test_check (client_stats.total_clients >= 1, NULL);
+	test_check (client_stats.received_packets >= CORE_PACKETS, "the stats do not count the packets of the client");
+	test_check (client_stats.sent_packets >= CORE_PACKETS, NULL);
+	test_check (client_stats.received_bytes > 0, NULL);
+
+	core_cerver_stop (&core);
+	core_client_end (&client);
+
+}
+
+// a cerver without its stats requests enabled does not answer them, and the connection keeps working
+static void test_core_stats_requests_disabled (void) {
+
+	core_counters_reset ();
+	client_stats_events = 0;
+
+	const u16 port = core_port++;
+	Cerver *cerver = core_cerver_create (port, CERVER_HANDLER_TYPE_POLL);
+
+	CoreCerver core;
+	core_cerver_start (&core, cerver, port);
+
+	CoreClient client = core_stats_client (port);
+
+	test_check_unsigned_eq (client_request_cerver_stats (client.client, client.connection), 0, NULL);
+
+	core_client_send (&client, PACKET_TYPE_APP, CORE_REQUEST_ECHO, 0, CORE_PACKETS);
+	test_check_unsigned_eq (test_wait_counter (&echoes, CORE_PACKETS, TEST_WAIT_SECONDS), CORE_PACKETS, NULL);
+
+	// the echoes come after the request in the same connection, so its answer would have arrived first
+	test_check_unsigned_eq (
+		__atomic_load_n (&client_stats_events, __ATOMIC_SEQ_CST), 0, "a cerver without the option sent its stats"
+	);
+
+	core_cerver_stop (&core);
+	core_client_end (&client);
+
+}
+
+#define CORE_STATS_FIELDS			(CERVER_STATS_FIELD_CONNECTED_CLIENTS | CERVER_STATS_FIELD_RECEIVED_PACKETS)
+#define CORE_STATS_BAD_REQUEST		"not a stats request"
+
+// a stats request with fields is answered with only those fields, the others are 0 (§49 #12),
+// and one with data that is not a CerverStatsRequest is answered with an error, the connection keeps working
+static void test_core_stats_requests_fields (void) {
+
+	core_counters_reset ();
+	client_stats_events = 0;
+	(void) memset (&client_stats, 0, sizeof (CerverStatsSummary));
+
+	const u16 port = core_port++;
+	Cerver *cerver = core_cerver_create (port, CERVER_HANDLER_TYPE_POLL);
+	cerver_set_stats_requests (cerver, true);
+
+	CoreCerver core;
+	core_cerver_start (&core, cerver, port);
+
+	CoreClient client = core_stats_client (port);
+
+	core_client_send (&client, PACKET_TYPE_APP, CORE_REQUEST_ECHO, 0, CORE_PACKETS);
+	test_check_unsigned_eq (test_wait_counter (&echoes, CORE_PACKETS, TEST_WAIT_SECONDS), CORE_PACKETS, NULL);
+
+	test_check_unsigned_eq (
+		client_request_cerver_stats_with_fields (client.client, client.connection, CORE_STATS_FIELDS), 0, NULL
+	);
+
+	test_check_unsigned_eq (
+		test_wait_counter (&client_stats_events, 1, TEST_WAIT_SECONDS),
+		1, "the client did not get the fields of the stats of its cerver"
+	);
+
+	test_check (client_stats.connected_clients >= 1, "a field that was asked for is not in the stats");
+	test_check (client_stats.received_packets >= CORE_PACKETS, "a field that was asked for is not in the stats");
+	test_check_unsigned_eq (client_stats.total_clients, 0, "a field that was not asked for is in the stats");
+	test_check_unsigned_eq (client_stats.sent_packets, 0, "a field that was not asked for is in the stats");
+	test_check_unsigned_eq (client_stats.received_bytes, 0, "a field that was not asked for is in the stats");
+
+	Packet *bad = packet_generate_request (
+		PACKET_TYPE_CERVER, CERVER_PACKET_TYPE_STATS, CORE_STATS_BAD_REQUEST, sizeof (CORE_STATS_BAD_REQUEST)
+	);
+
+	test_check_ptr (bad);
+	packet_set_network_values (bad, NULL, client.client, client.connection, NULL);
+	test_check_unsigned_eq (packet_send (bad, 0, NULL, false), 0, NULL);
+	packet_delete (bad);
+
+	test_check_unsigned_eq (
+		test_wait_counter (&packet_errors, 1, TEST_WAIT_SECONDS), 1, "a bad stats request was not answered with an error"
+	);
+
+	core_client_send (&client, PACKET_TYPE_APP, CORE_REQUEST_ECHO, 0, CORE_PACKETS);
+	test_check_unsigned_eq (
+		test_wait_counter (&echoes, CORE_PACKETS * 2, TEST_WAIT_SECONDS), CORE_PACKETS * 2, NULL
+	);
+
+	test_check_unsigned_eq (
+		__atomic_load_n (&client_stats_events, __ATOMIC_SEQ_CST), 1, "a bad stats request was answered with the stats"
+	);
+
+	core_cerver_stop (&core);
+	core_client_end (&client);
+
+}
+
 // an on hold connection that its client closes disconnects, it is not dropped
 static void test_core_on_hold_disconnected (void) {
 
@@ -1930,6 +2122,88 @@ static void test_core_drain_grace (void) {
 
 }
 
+// a cerver that the drain left working is not released: it stays reachable, so LSan does not report it
+static Cerver *volatile core_undrained = NULL;
+
+static bool core_thpool_idle (const Cerver *cerver) {
+
+	return !thpool_get_num_threads_working (cerver->thpool);
+
+}
+
+// the connections that the drain left end, with the events of their ends, before the next test resets the counters
+static void core_undrained_wait (Cerver *cerver) {
+
+	test_check_unsigned_eq (
+		test_wait_counter (&stuck_finished, CORE_STUCK_CONNECTIONS, TEST_WAIT_SECONDS),
+		CORE_STUCK_CONNECTIONS, NULL
+	);
+
+	test_check_unsigned_eq (thread_group_wait (&cerver->connection_threads, THREAD_GROUP_WAIT_FOREVER), 0, NULL);
+
+	const struct timespec interval = { 0, TEST_WAIT_POLL_NANOSECONDS };
+	const double deadline = test_wait_now () + (double) TEST_WAIT_SECONDS;
+	while (!core_thpool_idle (cerver) && (test_wait_now () < deadline)) {
+		(void) nanosleep (&interval, NULL);
+	}
+
+	test_check (core_thpool_idle (cerver), "a connection that the drain left is still working");
+
+	test_check_unsigned_eq (thread_group_wait (&cerver->event_threads, THREAD_GROUP_WAIT_FOREVER), 0, NULL);
+
+}
+
+// a connection in the thpool and another in a detachable thread that outlast the drain share its deadline:
+// the drain and its grace end in their timeouts, not in twice them (each wait had its own timeout)
+static void test_core_drain_deadline (void) {
+
+	core_counters_reset ();
+
+	const u16 port = core_port++;
+	Cerver *cerver = core_cerver_create (port, CERVER_HANDLER_TYPE_THREADS);
+	cerver_set_drain_timeout (cerver, CORE_DRAIN_TIMEOUT);
+
+	CoreCerver core;
+	core_cerver_start (&core, cerver, port);
+
+	// the first connection goes to the thpool, the second one to its own thread
+	CoreClient pooled = core_client_connect (port, NULL);
+	core_client_send (&pooled, PACKET_TYPE_APP, CORE_REQUEST_STUCK, 0, 1);
+	test_check_unsigned_eq (test_wait_counter (&stuck_started, 1, TEST_WAIT_SECONDS), 1, NULL);
+
+	cerver_set_handle_detachable_threads (cerver, true);
+
+	CoreClient detached = core_client_connect (port, NULL);
+	core_client_send (&detached, PACKET_TYPE_APP, CORE_REQUEST_STUCK, 0, 1);
+	test_check_unsigned_eq (
+		test_wait_counter (&stuck_started, CORE_STUCK_CONNECTIONS, TEST_WAIT_SECONDS),
+		CORE_STUCK_CONNECTIONS, NULL
+	);
+
+	const double start = test_wait_now ();
+
+	test_check_unsigned_eq (cerver_shutdown (cerver), 0, NULL);
+	core_cerver_join (&core);
+
+	core_undrained = cerver;
+	test_check_unsigned_eq (cerver_teardown (cerver), 0, NULL);
+
+	const double elapsed = test_wait_now () - start;
+	test_check (
+		elapsed < (double) (CORE_DRAIN_TIMEOUT + CERVER_DRAIN_GRACE_TIMEOUT + CORE_DRAIN_DEADLINE_MARGIN),
+		"the drain waited twice its timeout"
+	);
+
+	test_check_unsigned_eq (__atomic_load_n (&stuck_finished, __ATOMIC_SEQ_CST), 0, "the drain waited for them");
+
+	// the handlers end before the next test, with the cerver that was not released
+	core_undrained_wait (cerver);
+
+	core_client_end (&pooled);
+	core_client_end (&detached);
+
+}
+
 // a stop requested before cerver_start () cancels it, the cerver never listens
 static void test_core_stop_before_start (const CerverHandlerType handler_type) {
 
@@ -2008,6 +2282,51 @@ static void test_core_handler_data_never_started (void) {
 
 }
 
+#define CORE_ROGUE_BYTE				"x"
+#define CORE_ROGUE_WAIT_MS			(TEST_WAIT_SECONDS * 1000)
+
+// a fd of the poll whose client was removed by another thread has no socket in its receive:
+// the poll closes it like a rogue connection (it read from the NULL socket and the cerver crashed)
+static void test_core_poll_rogue_fd (void) {
+
+	core_counters_reset ();
+
+	const u16 port = core_port++;
+	Cerver *cerver = core_cerver_create (port, CERVER_HANDLER_TYPE_POLL);
+
+	CoreCerver core;
+	core_cerver_start (&core, cerver, port);
+
+	int pair[2] = { -1, -1 };
+	test_check_int_eq (socketpair (AF_UNIX, SOCK_STREAM, 0, pair), 0, NULL);
+
+	// a connection that is in the poll and not in the clients of the cerver
+	Connection *connection = connection_create_empty ();
+	test_check_ptr (connection);
+	connection->socket->sock_fd = pair[0];
+
+	test_check_unsigned_eq (cerver_poll_register_connection (cerver, connection), 0, NULL);
+	test_check_int_eq ((int) write (pair[1], CORE_ROGUE_BYTE, sizeof (CORE_ROGUE_BYTE)), (int) sizeof (CORE_ROGUE_BYTE), NULL);
+
+	// the poll closes the rogue fd, so its other end reads the end of the stream,
+	// or a reset because the byte was not read
+	struct pollfd peer = { pair[1], POLLIN, 0 };
+	test_check_int_eq (poll (&peer, 1, CORE_ROGUE_WAIT_MS), 1, "the poll did not close the rogue fd");
+
+	char byte = 0;
+	test_check ((int) read (pair[1], &byte, sizeof (byte)) <= 0, "the rogue fd was not closed");
+
+	test_check (cerver_is_running (cerver), "the cerver stopped");
+
+	// the cerver closed the fd, the connection must not close it again
+	connection->socket->sock_fd = -1;
+	connection_delete (connection);
+	(void) close (pair[1]);
+
+	core_cerver_stop (&core);
+
+}
+
 // the thread of a handler with a queue releases its data, and the handler does not release it again
 static void test_core_handler_data_started (void) {
 
@@ -2047,7 +2366,9 @@ static void test_core_start_failed_socket (void) {
 	cerver_set_reusable_address_flags (failed, false);
 	cerver_set_handler_type (failed, CERVER_HANDLER_TYPE_POLL);
 
+	// the start returns with the error of the step that failed, the bind
 	test_check_unsigned_eq (cerver_start (failed), 1, "a cerver started in a port that is in use");
+	test_check_int_eq (errno, EADDRINUSE, "the start did not return with the error of its bind");
 
 	int pipe_fds[2] = { -1, -1 };
 	test_check_int_eq (pipe (pipe_fds), 0, NULL);
@@ -3068,6 +3389,9 @@ int main (int argc, char **argv) {
 	test_core_on_hold_without_timeout ();
 	test_core_on_hold_disconnected ();
 	test_core_client_cerver_events ();
+	test_core_stats_requests ();
+	test_core_stats_requests_disabled ();
+	test_core_stats_requests_fields ();
 	test_core_drop_request_poll ();
 	test_core_drop_request_threads ();
 	test_core_receive_interrupted ();
@@ -3100,10 +3424,12 @@ int main (int argc, char **argv) {
 	test_core_detachable_threads ();
 	test_core_slow_update_teardown ();
 	test_core_drain_grace ();
+	test_core_drain_deadline ();
 	test_core_stop_before_start_poll ();
 	test_core_stop_before_start_threads ();
 	test_core_stop_while_starting ();
 	test_core_start_failed_socket ();
+	test_core_poll_rogue_fd ();
 	test_core_handler_data_never_started ();
 	test_core_handler_data_started ();
 	test_core_address_loopback ();

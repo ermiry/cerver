@@ -78,10 +78,23 @@ void player_set_id (Player *player, const char *id) {
 
 }
 
+// the player owns its data: a different one releases the one it replaces like player_delete (),
+// with its delete or with free (), and the same one again is kept (it was replaced without releasing it)
+static void player_data_replace (Player *player, const void *data) {
+
+	if (player->data && (player->data != data)) {
+		if (player->data_delete) player->data_delete (player->data);
+		else free (player->data);
+	}
+
+}
+
 // sets player data and a way to delete it
 void player_set_data (Player *player, void *data, Action data_delete) {
 
 	if (player) {
+		player_data_replace (player, data);
+
 		player->data = data;
 		player->data_delete = data_delete;
 	}

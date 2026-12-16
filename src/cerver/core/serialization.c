@@ -125,4 +125,71 @@ Packet *cerver_packet_generate (Cerver *cerver) {
 
 }
 
+SERIALIZER_DEFINE (CerverStatsSummary, cerver_stats_summary, CERVER_STATS_SUMMARY_VERSION, CERVER_STATS_SUMMARY_FIELDS)
+
+// the seconds since the cerver started, 0 before it starts
+static u64 cerver_stats_summary_uptime (const Cerver *cerver) {
+
+	const time_t started = cerver->info->time_started;
+
+	return started ? (u64) (time (NULL) - started) : 0;
+
+}
+
+// the counters are read one by one: they are written by the threads of the cerver at the same time
+static void cerver_stats_summary_set (CerverStatsSummary *summary, const Cerver *cerver) {
+
+	serializer_object_init (&cerver_stats_summary_schema, summary);
+
+	const CerverStats *stats = cerver->stats;
+
+	summary->uptime = cerver_stats_summary_uptime (cerver);
+	summary->connected_clients = CERVER_STATS_GET (stats->current_n_connected_clients);
+	summary->active_connections = CERVER_STATS_GET (stats->current_active_client_connections);
+	summary->total_clients = CERVER_STATS_GET (stats->total_n_clients);
+	summary->received_packets = CERVER_STATS_GET (stats->total_n_packets_received);
+	summary->received_bytes = CERVER_STATS_GET (stats->total_bytes_received);
+	summary->sent_packets = CERVER_STATS_GET (stats->n_packets_sent);
+	summary->sent_bytes = CERVER_STATS_GET (stats->total_bytes_sent);
+
+}
+
+SERIALIZER_DEFINE (CerverStatsRequest, cerver_stats_request, CERVER_STATS_REQUEST_VERSION, CERVER_STATS_REQUEST_FIELDS)
+
+// the fields that were not asked for are sent as 0, the summary keeps its schema
+static void cerver_stats_summary_select (CerverStatsSummary *summary, const u64 fields) {
+
+	#define XX(bit, name, field) if (!(fields & (u64) CERVER_STATS_FIELD_##name)) summary->field = 0;
+	CERVER_STATS_FIELD_MAP (XX)
+	#undef XX
+
+}
+
+// creates a cerver stats packet with some of its fields ready to be sent
+Packet *cerver_stats_packet_generate_with_fields (const Cerver *cerver, const u64 fields) {
+
+	Packet *packet = NULL;
+
+	if (cerver) {
+		CerverStatsSummary summary;
+		cerver_stats_summary_set (&summary, cerver);
+		cerver_stats_summary_select (&summary, fields);
+
+		packet = packet_create_serialized (
+			PACKET_TYPE_CERVER, CERVER_PACKET_TYPE_STATS,
+			&cerver_stats_summary_schema, &summary
+		);
+	}
+
+	return packet;
+
+}
+
+// creates a cerver stats packet ready to be sent
+Packet *cerver_stats_packet_generate (const Cerver *cerver) {
+
+	return cerver_stats_packet_generate_with_fields (cerver, CERVER_STATS_FIELD_ALL);
+
+}
+
 #pragma endregion

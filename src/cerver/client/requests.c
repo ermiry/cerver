@@ -19,6 +19,7 @@
 #include "cerver/client/requests.h"
 #include "cerver/connection/connection.h"
 #include "cerver/core/cerver.h"
+#include "cerver/core/serialization.h"
 #include "cerver/files/files.h"
 #include "cerver/files/internal.h"
 #include "cerver/files/receive.h"
@@ -136,6 +137,55 @@ unsigned int client_request_to_cerver_async (
 			);
 			#endif
 		}
+	}
+
+	return retval;
+
+}
+
+// the stats come back like any other packet of the connection, as CLIENT_EVENT_CERVER_STATS
+unsigned int client_request_cerver_stats (
+	Client *client, Connection *connection
+) {
+
+	unsigned int retval = 1;
+
+	Packet *request = (client && connection) ?
+		packet_generate_request (PACKET_TYPE_CERVER, CERVER_PACKET_TYPE_STATS, NULL, 0) : NULL;
+
+	if (request) {
+		packet_set_network_values (request, NULL, client, connection, NULL);
+		retval = packet_send (request, 0, NULL, false) ? 1 : 0;
+
+		packet_delete (request);
+	}
+
+	return retval;
+
+}
+
+// the request carries a CerverStatsRequest with the bits of the fields,
+// a cerver of the 1.9.3 does not read it and answers every field
+unsigned int client_request_cerver_stats_with_fields (
+	Client *client, Connection *connection, const u64 fields
+) {
+
+	unsigned int retval = 1;
+
+	CerverStatsRequest stats_request;
+	serializer_object_init (&cerver_stats_request_schema, &stats_request);
+	stats_request.fields = fields;
+
+	Packet *request = (client && connection) ? packet_create_serialized (
+		PACKET_TYPE_CERVER, CERVER_PACKET_TYPE_STATS,
+		&cerver_stats_request_schema, &stats_request
+	) : NULL;
+
+	if (request) {
+		packet_set_network_values (request, NULL, client, connection, NULL);
+		retval = packet_send (request, 0, NULL, false) ? 1 : 0;
+
+		packet_delete (request);
 	}
 
 	return retval;
@@ -322,8 +372,9 @@ u8 client_file_send (
 					file_fd, actual_filename, filestatus.st_size
 				);
 
-				client->file_stats->n_files_sent += 1;
-				client->file_stats->n_bytes_sent += sent;
+				// a client can send files from many threads at the same time
+				CERVER_STATS_ADD (client->file_stats->n_files_sent, 1);
+				CERVER_STATS_ADD (client->file_stats->n_bytes_sent, sent);
 
 				if (sent == (size_t) filestatus.st_size) retval = 0;
 

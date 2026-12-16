@@ -48,7 +48,8 @@ struct _Lobby;
 #define CERVER_PACKET_TYPE_MAP(XX)			\
 	XX(0, 	NONE)							\
 	XX(1, 	INFO)							\
-	XX(2, 	TEARDOWN)
+	XX(2, 	TEARDOWN)						\
+	XX(3, 	STATS)
 
 /**
  * @brief The request type of a PACKET_TYPE_CERVER packet, one `CERVER_PACKET_TYPE_<name>` for each row of

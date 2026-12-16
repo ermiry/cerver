@@ -1,9 +1,11 @@
 #ifndef _CERVER_TESTS_H_
 #define _CERVER_TESTS_H_
 
+#include <errno.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <time.h>
 
 // setvbuf () allocates the buffer with its default size
@@ -129,6 +131,26 @@ static inline void test_output_init (void) {
 			);														\
 																	\
 			if (msg) (void) fprintf (stderr, "%s\n", (char *) msg);	\
+			exit (1);												\
+		}															\
+	})
+
+// a start that fails says with what and with the last error of its thread, read right after it returned (the
+// tests do not start the log of cerver, and the CI only keeps what the test prints)
+#define																\
+	test_check_start(start)											\
+	({																\
+		const unsigned int test_start_result = (unsigned int) (start);	\
+		const int test_start_error = errno;							\
+		if (test_start_result) {									\
+			where;													\
+			(void) fprintf (										\
+				stderr,												\
+				"the start ended with %u - errno %d (%s)\n",		\
+				test_start_result, test_start_error,				\
+				strerror (test_start_error)							\
+			);														\
+																	\
 			exit (1);												\
 		}															\
 	})
