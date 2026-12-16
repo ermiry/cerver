@@ -2254,7 +2254,9 @@ static void test_core_start_failed_socket (void) {
 	cerver_set_reusable_address_flags (failed, false);
 	cerver_set_handler_type (failed, CERVER_HANDLER_TYPE_POLL);
 
+	// the start returns with the error of the step that failed, the bind
 	test_check_unsigned_eq (cerver_start (failed), 1, "a cerver started in a port that is in use");
+	test_check_int_eq (errno, EADDRINUSE, "the start did not return with the error of its bind");
 
 	int pipe_fds[2] = { -1, -1 };
 	test_check_int_eq (pipe (pipe_fds), 0, NULL);
