@@ -1438,6 +1438,50 @@ El servidor de HTTP/2 sobre hilos, h2c con prior knowledge y h2 por ALPN, encend
   crudos); `test/http2/run.sh` en `Dockerfile.http2` (h2spec en h2c y con TLS, curl, `h2load`, `nghttp` y las
   sondas de los límites); `examples/web/http2.c`; los fuzzers `hpack` y `http2`.
 
+#### 4.9.7 Lo que hizo F9a, WebSocket sobre h2 y el cliente (2.1b-28)
+
+La segunda parte de F9a, con la forma B de la 2.1b-26:
+
+- **WebSocket sobre h2 (RFC 8441):** el cerver anuncia `SETTINGS_ENABLE_CONNECT_PROTOCOL`; el CONNECT extendido con
+  `:protocol websocket` se escribe como el `GET` del upgrade de HTTP/1.1 que valida `core/upgrade.c` (con una
+  `Sec-WebSocket-Key` propia, nunca la del cliente) y el 101 del handler sale como un 200 sin el fin del stream
+  (`http2_request_writer_is_tunnel ()`, `http2_response_reader_set_tunnel ()`). El stream no termina con su handler:
+  el hilo del pool crea su WebSocket (`http_web_socket_tunnel_start ()`, sin hilo ni loop propios) y el hilo de la
+  conexión le pasa los DATA del stream, corre sus timers en su tick y lo termina; un RST_STREAM, el fin de la conexión
+  o el fin del WebSocket terminan solo el stream. Su transporte (`http2_tunnel_transport`) no espera la ventana: toma
+  lo que dan las ventanas en ese momento y la cola del WebSocket guarda el resto hasta un WINDOW_UPDATE, porque los
+  métodos del WebSocket corren en el hilo que lee esos WINDOW_UPDATE.
+- **El cliente de peticiones** (`http/clients/`, `HttpRequestClient*`): HTTP/1.1 con el lector de respuestas del
+  puente (`Http2ResponseReader`, sin moverlo), HTTP/2 por ALPN con TLS o por prior knowledge sin TLS (el lado del
+  cliente es propio, `clients/stream.c`, una petición en vuelo por conexión), un pool de conexiones por destino, los
+  timeouts del connect y de la petición, las redirecciones (sin las credenciales a otro destino) y un límite del
+  cuerpo de la respuesta. El parser de URL absolutas es público (`requests/url.c`, `HttpUrl`) y lo usa también el
+  cliente WebSocket.
+- **El cliente WebSocket sobre h2** (`http_web_socket_client_set_http2 ()`, `websockets/tunnel.c`): el WebSocket es el
+  primer stream de su conexión; su transporte lee los frames de la conexión y escribe DATA hasta donde dan las
+  ventanas, y el nuevo método `can_write` del transporte hace que su hilo espere el WINDOW_UPDATE de una lectura en
+  lugar de un socket que se puede escribir.
+- **Lo que dejó la 2.1b-26 (backlog §51):** un bloque de cabeceras mayor que la lista es un 431 y la conexión sigue
+  (el abuso empieza en cuatro veces la lista con un frame); una petición que espera su turno más que el timeout de
+  una petición se rechaza con REFUSED_STREAM; el fuzzer del puente (`test/fuzz/bridge.c`: llhttp parsea cada petición
+  que el puente toma entera), los de la respuesta y de la URL, y los mutantes de `connection.c`, `bridge.c` y
+  `headers.c`.
+- **Lo que encontraron los fuzzers y los servidores de verdad:** el puente dejaba pasar a HTTP/1.1 bytes que su parser
+  rechaza (un `:path` con bytes fuera del ASCII visible, controles en un valor) y el lector daba cuerpo a una
+  respuesta interina o con un status menor que 100; el cliente tomaba como error el RST_STREAM sin error que manda un
+  servidor que contestó antes del cuerpo (RFC 9113 §8.1), y volvía a usar una conexión que el servidor cerró mientras
+  esperaba en el pool (el close_notify de TLS, el GOAWAY de HTTP/2). Las pruebas del cliente contra nginx y nghttpx
+  quedaron fuera del repositorio. De 37 mutantes de los túneles, el puente y la cola, las pruebas de antes mataban 21
+  y las nuevas 11; los 5 que viven son equivalentes. El `:protocol` de un CONNECT extendido se compara sin mayúsculas
+  (RFC 9110 §7.8), y `test/faults/` prueba el encoder de HPACK sin memoria en una conexión de verdad
+  (`faults_watch_start_any_thread ()`).
+- **Lo que no se hizo:** el cliente HTTP/2 con varios streams en vuelo sobre una conexión, el reintento de una
+  petición idempotente cuando una conexión del pool falla antes de la respuesta, los métodos de los WebSockets de
+  los streams en el pool, el doble `GOAWAY` y las prioridades de la RFC 9218 (F9b).
+- **Las pruebas:** `test/bin/http2` con los WebSockets de los streams, `test/bin/clients` (la URL, el cliente contra
+  un cerver en claro y con TLS, el cliente WebSocket sobre h2), `examples/web/fetch.c` y `/ws/echo` en
+  `examples/web/http2.c`.
+
 ### 4.10 Deprecación (2.1)
 
 - `http_route_*`, la capa de compatibilidad y THREADS para web registran un warning de obsoleto.
