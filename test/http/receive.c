@@ -144,6 +144,7 @@ typedef struct TestReceiveObserved {
 	char param[TEST_RECEIVE_VALUE_SIZE];
 
 	unsigned int n_parts;
+	char part_name[TEST_RECEIVE_VALUE_SIZE];
 	char part_value[TEST_RECEIVE_VALUE_SIZE];
 
 	unsigned int n_files;
@@ -415,6 +416,8 @@ static void test_receive_upload_handler (
 		const MultiPart *multi_part = http_request_multi_parts_iter_get_next (request);
 		while (multi_part) {
 			observed.n_parts += 1;
+
+			test_receive_copy (observed.part_name, http_multi_part_get_name (multi_part));
 
 			if (http_multi_part_is_file (multi_part)) test_receive_observe_file (multi_part);
 			else test_receive_copy_c_string (observed.part_value, http_multi_part_get_value (multi_part));
@@ -1783,6 +1786,111 @@ static void test_receive_attribute_without_value (Cerver *cerver) {
 
 }
 
+#define TEST_RECEIVE_PART_REQUEST_SIZE		(1 << 13)
+#define TEST_RECEIVE_PART_BOUNDARY			"----CerverBoundary7MA4YWxk"
+#define TEST_RECEIVE_LONG_PART_SIZE			300
+#define TEST_RECEIVE_PART_CONTENT			"hello"
+
+// literals, so the compiler checks their arguments
+#define TEST_RECEIVE_PART_BODY_FORMAT							\
+	"--" TEST_RECEIVE_PART_BOUNDARY "\r\n"						\
+	"Content-Disposition: form-data; %s\r\n"					\
+	"\r\n"														\
+	"%s\r\n"													\
+	"--" TEST_RECEIVE_PART_BOUNDARY "--\r\n"
+
+#define TEST_RECEIVE_PART_REQUEST_FORMAT						\
+	"POST /test/upload HTTP/1.1\r\n"							\
+	"Host: localhost:8080\r\n"									\
+	"Content-Type: multipart/form-data; boundary=" TEST_RECEIVE_PART_BOUNDARY "\r\n"	\
+	"Content-Length: %d\r\n"									\
+	"\r\n"														\
+	"%s"
+
+// what the checks of the parts expect
+static const char *expected_part_name = NULL;
+
+// a request with one part: the params of its Content-Disposition and its content
+static char *test_receive_part_request (const char *params, const char *content) {
+
+	char *body = (char *) calloc (TEST_RECEIVE_PART_REQUEST_SIZE, sizeof (char));
+	char *request = (char *) calloc (TEST_RECEIVE_PART_REQUEST_SIZE, sizeof (char));
+	test_check_ptr (body);
+	test_check_ptr (request);
+
+	const int body_len = snprintf (
+		body, TEST_RECEIVE_PART_REQUEST_SIZE, TEST_RECEIVE_PART_BODY_FORMAT, params, content
+	);
+
+	(void) snprintf (
+		request, TEST_RECEIVE_PART_REQUEST_SIZE, TEST_RECEIVE_PART_REQUEST_FORMAT, body_len, body
+	);
+
+	free (body);
+
+	return request;
+
+}
+
+// a text of that size, all with the same byte
+static char *test_receive_long_text (const char byte, const size_t size) {
+
+	char *text = (char *) calloc (size + 1, sizeof (char));
+	test_check_ptr (text);
+
+	(void) memset (text, byte, size);
+
+	return text;
+
+}
+
+static void test_receive_check_part_name (void) {
+
+	test_receive_expect (test_receive_status_is ("200"));
+	test_receive_expect (observed.n_handled == 1);
+	test_receive_expect (observed.n_parts == 1);
+	test_receive_expect (!strcmp (observed.part_name, expected_part_name));
+	test_receive_expect (!strcmp (observed.part_value, TEST_RECEIVE_PART_CONTENT));
+
+}
+
+// a value part with that name, whole, split at every byte and byte by byte
+static void test_receive_part_name_case (
+	Cerver *cerver, const char *case_name, const char *name
+) {
+
+	char params[TEST_RECEIVE_PART_REQUEST_SIZE] = { 0 };
+	(void) snprintf (params, TEST_RECEIVE_PART_REQUEST_SIZE, "name=\"%s\"", name);
+
+	char *request = test_receive_part_request (params, TEST_RECEIVE_PART_CONTENT);
+
+	expected_part_name = name;
+	test_receive_every_split (cerver, case_name, request, strlen (request), test_receive_check_part_name);
+
+	free (request);
+
+}
+
+// the header of a part was cut at 255 bytes in silence, so a long name arrived cut;
+// a name in UTF-8 arrives byte by byte, without a normalization (NFC and NFD stay different)
+static void test_receive_part_headers (Cerver *cerver) {
+
+	char *long_name = test_receive_long_text ('n', TEST_RECEIVE_LONG_PART_SIZE);
+
+	test_receive_part_name_case (cerver, "a part with a name longer than 256 bytes", long_name);
+
+	test_receive_part_name_case (
+		cerver, "a part with a name in UTF-8 NFC", "Nombre del ni" "\xc3\xb1" "o"
+	);
+
+	test_receive_part_name_case (
+		cerver, "a part with a name in UTF-8 NFD", "Nombre del nin" "\xcc\x83" "o"
+	);
+
+	free (long_name);
+
+}
+
 // a request with a bearer of up to HTTP_JWT_BEARER_SIZE
 #define TEST_RECEIVE_BEARER_REQUEST_SIZE	(1 << 14)
 #define TEST_RECEIVE_JWT_EXPIRED_SECONDS	3600
@@ -2654,6 +2762,7 @@ void http_tests_receive (void) {
 	test_receive_dirname_with_uploads_path (cerver);
 	test_receive_default_dirnames (cerver);
 	test_receive_attribute_without_value (cerver);
+	test_receive_part_headers (cerver);
 	test_receive_upload_error (cerver);
 	test_receive_foreign_files (cerver);
 	test_receive_empty_generated_filename (cerver);
