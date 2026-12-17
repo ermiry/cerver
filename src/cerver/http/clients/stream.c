@@ -221,27 +221,48 @@ void http_request_client_http2_end (HttpRequestClientConnection *connection) {
 
 #pragma region receive
 
-static void http_request_client_http2_setting (
+// the windows of the streams move with their initial size (RFC 9113 section 6.9.2)
+static Http2Error http_request_client_http2_set_window (
+	HttpRequestClientHttp2Session *session, HttpRequestClientStream *stream, const u32 value
+) {
+
+	Http2Error error = (value > HTTP2_WINDOW_MAX_SIZE) ? HTTP2_ERROR_FLOW_CONTROL_ERROR : HTTP2_ERROR_NO_ERROR;
+
+	if ((error == HTTP2_ERROR_NO_ERROR) && stream) {
+		error = http2_window_adjust (&stream->send_window, session->peer_initial_window_size, value);
+	}
+
+	if (error == HTTP2_ERROR_NO_ERROR) session->peer_initial_window_size = value;
+
+	return error;
+
+}
+
+// a value out of the range of its setting is an error of the connection (RFC 9113 section 6.5.2)
+static Http2Error http_request_client_http2_setting (
 	HttpRequestClientConnection *connection, HttpRequestClientStream *stream, const u16 identifier, const u32 value
 ) {
 
 	HttpRequestClientHttp2Session *session = connection->http2;
 
+	Http2Error error = HTTP2_ERROR_NO_ERROR;
+
 	switch (identifier) {
-		case HTTP2_SETTING_MAX_FRAME_SIZE: session->peer_max_frame_size = value; break;
+		case HTTP2_SETTING_MAX_FRAME_SIZE: {
+			if ((value >= HTTP2_FRAME_DEFAULT_MAX_SIZE) && (value <= HTTP2_FRAME_MAX_SIZE)) session->peer_max_frame_size = value;
+			else error = HTTP2_ERROR_PROTOCOL_ERROR;
+		} break;
 
 		case HTTP2_SETTING_HEADER_TABLE_SIZE: http2_hpack_encoder_set_peer_table_size (session->encoder, value); break;
 
 		case HTTP2_SETTING_MAX_CONCURRENT_STREAMS: session->peer_max_concurrent_streams = value; break;
 
-		// the windows of the streams move with their initial size (RFC 9113 section 6.9.2)
-		case HTTP2_SETTING_INITIAL_WINDOW_SIZE: {
-			if (stream) stream->send_window += (i64) value - (i64) session->peer_initial_window_size;
-			session->peer_initial_window_size = value;
-		} break;
+		case HTTP2_SETTING_INITIAL_WINDOW_SIZE: error = http_request_client_http2_set_window (session, stream, value); break;
 
 		default: break;
 	}
+
+	return error;
 
 }
 
@@ -253,13 +274,16 @@ static u8 http_request_client_http2_on_settings (
 	if (frame->flags & HTTP2_FRAME_FLAG_ACK) return 0;
 
 	const unsigned int count = frame->length / HTTP2_FRAME_SETTING_SIZE;
-	for (unsigned int index = 0; index < count; index++) {
+	Http2Error error = HTTP2_ERROR_NO_ERROR;
+	for (unsigned int index = 0; (error == HTTP2_ERROR_NO_ERROR) && (index < count); index++) {
 		u16 identifier = 0;
 		u32 value = 0;
 		http2_frame_setting_read (payload, index, &identifier, &value);
 
-		http_request_client_http2_setting (connection, stream, identifier, value);
+		error = http_request_client_http2_setting (connection, stream, identifier, value);
 	}
+
+	if (error != HTTP2_ERROR_NO_ERROR) return 1;
 
 	const Http2Frame acknowledge = { 0, HTTP2_FRAME_TYPE_SETTINGS, HTTP2_FRAME_FLAG_ACK, 0 };
 

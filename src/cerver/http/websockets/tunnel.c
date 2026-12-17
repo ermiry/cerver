@@ -163,24 +163,41 @@ static void http_web_socket_client_tunnel_deadline (struct timespec *deadline) {
 
 #pragma region receive
 
+// the window of the stream moves with the initial size (RFC 9113 section 6.9.2)
 // called with the write mutex
-static void http_web_socket_client_tunnel_setting (
+static Http2Error http_web_socket_client_tunnel_set_window (HttpWebSocketClientTunnel *tunnel, const u32 value) {
+
+	const Http2Error error = (value > HTTP2_WINDOW_MAX_SIZE) ?
+		HTTP2_ERROR_FLOW_CONTROL_ERROR : http2_window_adjust (&tunnel->send_window, tunnel->peer_initial_window_size, value);
+
+	if (error == HTTP2_ERROR_NO_ERROR) tunnel->peer_initial_window_size = value;
+
+	return error;
+
+}
+
+// a value out of the range of its setting is an error of the connection (RFC 9113 section 6.5.2)
+// called with the write mutex
+static Http2Error http_web_socket_client_tunnel_setting (
 	HttpWebSocketClientTunnel *tunnel, const u16 identifier, const u32 value
 ) {
 
+	Http2Error error = HTTP2_ERROR_NO_ERROR;
+
 	switch (identifier) {
-		case HTTP2_SETTING_MAX_FRAME_SIZE: tunnel->peer_max_frame_size = value; break;
+		case HTTP2_SETTING_MAX_FRAME_SIZE: {
+			if ((value >= HTTP2_FRAME_DEFAULT_MAX_SIZE) && (value <= HTTP2_FRAME_MAX_SIZE)) tunnel->peer_max_frame_size = value;
+			else error = HTTP2_ERROR_PROTOCOL_ERROR;
+		} break;
+
 		case HTTP2_SETTING_HEADER_TABLE_SIZE: http2_hpack_encoder_set_peer_table_size (tunnel->encoder, value); break;
 		case HTTP2_SETTING_ENABLE_CONNECT_PROTOCOL: tunnel->connect_protocol = (value != 0); break;
-
-		// the window of the stream moves with the initial size (RFC 9113 section 6.9.2)
-		case HTTP2_SETTING_INITIAL_WINDOW_SIZE: {
-			tunnel->send_window += (i64) value - (i64) tunnel->peer_initial_window_size;
-			tunnel->peer_initial_window_size = value;
-		} break;
+		case HTTP2_SETTING_INITIAL_WINDOW_SIZE: error = http_web_socket_client_tunnel_set_window (tunnel, value); break;
 
 		default: break;
 	}
+
+	return error;
 
 }
 
@@ -193,17 +210,20 @@ static u8 http_web_socket_client_tunnel_on_settings (
 	(void) pthread_mutex_lock (&tunnel->write_mutex);
 
 	const unsigned int count = frame->length / HTTP2_FRAME_SETTING_SIZE;
-	for (unsigned int index = 0; index < count; index++) {
+	Http2Error error = HTTP2_ERROR_NO_ERROR;
+	for (unsigned int index = 0; (error == HTTP2_ERROR_NO_ERROR) && (index < count); index++) {
 		u16 identifier = 0;
 		u32 value = 0;
 		http2_frame_setting_read (payload, index, &identifier, &value);
 
-		http_web_socket_client_tunnel_setting (tunnel, identifier, value);
+		error = http_web_socket_client_tunnel_setting (tunnel, identifier, value);
 	}
 
 	tunnel->settings_received = true;
 
 	(void) pthread_mutex_unlock (&tunnel->write_mutex);
+
+	if (error != HTTP2_ERROR_NO_ERROR) return 1;
 
 	struct timespec deadline;
 	http_web_socket_client_tunnel_deadline (&deadline);
