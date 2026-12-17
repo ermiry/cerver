@@ -619,6 +619,33 @@ static u8 http_receive_mpart_filename_fallback (Arena *arena, MultiPart *multi_p
 
 }
 
+// the bytes that files_sanitize_filename () keeps: the letters and the numbers of ASCII, '-', '_' and '.'
+static bool http_mpart_filename_byte_is_clean (const char byte) {
+
+	return ((byte >= 'a') && (byte <= 'z'))
+		|| ((byte >= 'A') && (byte <= 'Z'))
+		|| ((byte >= '0') && (byte <= '9'))
+		|| (byte == '-') || (byte == '_') || (byte == '.');
+
+}
+
+// removes in one pass the bytes that files_sanitize_filename () removes, until the first '\0' like it:
+// that one moves the rest of the name for each byte that it removes, so a long name took a quadratic time
+static void http_mpart_filename_clean (MultiPartText *text) {
+
+	int kept = 0;
+	for (int idx = 0; (idx < text->len) && text->value[idx]; idx++) {
+		if (http_mpart_filename_byte_is_clean (text->value[idx])) {
+			text->value[kept] = text->value[idx];
+			kept += 1;
+		}
+	}
+
+	text->value[kept] = '\0';
+	text->len = kept;
+
+}
+
 // the sanitized filename of the part: a copy of the original one in the arena of the request,
 // without the bytes that files_sanitize_filename () removes
 // returns 0 on success, 1 without memory
@@ -630,8 +657,7 @@ static u8 http_receive_mpart_filename_sanitize (
 		arena, &multi_part->filename, original_filename->str, original_filename->len
 	)) return 1;
 
-	files_sanitize_filename (multi_part->filename.value);
-	multi_part->filename.len = (int) strlen (multi_part->filename.value);
+	http_mpart_filename_clean (&multi_part->filename);
 
 	return http_receive_mpart_filename_fallback (arena, multi_part);
 
