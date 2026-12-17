@@ -25,6 +25,7 @@
 #include <cerver/http/http2/frame.h>
 #include <cerver/http/http2/hpack.h>
 #include <cerver/http/http2/http2.h>
+#include <cerver/http/http2/stream.h>
 #include <cerver/http/requests/request.h>
 #include <cerver/http/responses/response.h>
 #include <cerver/http/routes/route.h>
@@ -686,7 +687,11 @@ typedef enum ClientTestRawMode {
 	// a 413 with the end of the stream before the body of the request, and a RST_STREAM with NO_ERROR
 	CLIENT_TEST_RAW_EARLY		= 0,
 	// data of the stream before any head
-	CLIENT_TEST_RAW_DATA_FIRST	= 1
+	CLIENT_TEST_RAW_DATA_FIRST	= 1,
+	// a whole 200, after the settings of the server
+	CLIENT_TEST_RAW_OK			= 2,
+	// a 200 with more fields than the list that a client takes
+	CLIENT_TEST_RAW_FIELDS		= 3
 
 } ClientTestRawMode;
 
@@ -697,16 +702,25 @@ typedef struct ClientTestRaw {
 	ClientTestRawMode mode;
 	pthread_t thread;
 
+	// a setting that the server sends after the one that takes the extended CONNECT
+	u16 setting;
+	u32 value;
+
 } ClientTestRaw;
 
 #define CLIENT_TEST_RAW_STREAM				1
 #define CLIENT_TEST_RAW_BACKLOG				1
 #define CLIENT_TEST_RAW_STATUS				"413"
+#define CLIENT_TEST_RAW_STATUS_OK			"200"
+#define CLIENT_TEST_RAW_SETTINGS			2
+#define CLIENT_TEST_RAW_FIELDS_COUNT		(1 << 11)
 #define CLIENT_TEST_RAW_BODY_SIZE			(1 << 18)
 #define CLIENT_TEST_RAW_WORD_SIZE			4
 #define CLIENT_TEST_RAW_DATA				"data"
 
 static const char *client_test_raw_status_name = { ":status" };
+static const char *client_test_raw_field_name = { "x-field" };
+static const char *client_test_raw_field_value = { "value" };
 
 static bool client_test_raw_read (const int fd, void *buffer, const size_t size) {
 
@@ -732,20 +746,39 @@ static void client_test_raw_frame (const int fd, const u8 type, const u8 flags, 
 
 }
 
-// the head of the response: :status in a block of the encoder of the test
-static void client_test_raw_head (const int fd, const u8 flags) {
+// the settings of the server: it takes the extended CONNECT, and the one of the test
+static void client_test_raw_settings (const int fd, const ClientTestRaw *raw) {
+
+	u8 settings[CLIENT_TEST_RAW_SETTINGS * HTTP2_FRAME_SETTING_SIZE];
+	http2_frame_setting_write (settings, HTTP2_SETTING_ENABLE_CONNECT_PROTOCOL, 1);
+	http2_frame_setting_write (settings + HTTP2_FRAME_SETTING_SIZE, raw->setting, raw->value);
+
+	client_test_raw_frame (fd, HTTP2_FRAME_TYPE_SETTINGS, 0, 0, settings, sizeof (settings));
+
+}
+
+// the head of the response: :status and some fields in a block of the encoder of the test
+static void client_test_raw_head (const int fd, const u8 flags, const char *code, const unsigned int n_fields) {
 
 	Http2HpackEncoder *encoder = http2_hpack_encoder_create (HTTP2_HPACK_DEFAULT_TABLE_SIZE);
 	test_check_ptr (encoder);
 
 	http2_hpack_encoder_begin (encoder);
 	const Http2HpackField status = {
-		client_test_raw_status_name, strlen (client_test_raw_status_name), CLIENT_TEST_RAW_STATUS, strlen (CLIENT_TEST_RAW_STATUS), false
+		client_test_raw_status_name, strlen (client_test_raw_status_name), code, strlen (code), false
 	};
 	test_check_unsigned_eq (http2_hpack_encoder_add (encoder, &status), 0, NULL);
 
+	const Http2HpackField field = {
+		client_test_raw_field_name, strlen (client_test_raw_field_name), client_test_raw_field_value, strlen (client_test_raw_field_value), false
+	};
+	for (unsigned int index = 0; index < n_fields; index++) {
+		test_check_unsigned_eq (http2_hpack_encoder_add (encoder, &field), 0, NULL);
+	}
+
 	size_t size = 0;
 	const u8 *block = http2_hpack_encoder_block (encoder, &size);
+	test_check (size <= HTTP2_FRAME_DEFAULT_MAX_SIZE, "the head does not fit in one frame");
 	client_test_raw_frame (fd, HTTP2_FRAME_TYPE_HEADERS, flags | HTTP2_FRAME_FLAG_END_HEADERS, CLIENT_TEST_RAW_STREAM, block, (u32) size);
 
 	http2_hpack_encoder_delete (encoder);
@@ -758,13 +791,20 @@ static void client_test_raw_answer (const int fd, const ClientTestRawMode mode) 
 	const u8 no_error[CLIENT_TEST_RAW_WORD_SIZE] = { 0 };
 
 	if (mode == CLIENT_TEST_RAW_EARLY) {
-		client_test_raw_head (fd, HTTP2_FRAME_FLAG_END_STREAM);
+		client_test_raw_head (fd, HTTP2_FRAME_FLAG_END_STREAM, CLIENT_TEST_RAW_STATUS, 0);
 		client_test_raw_frame (fd, HTTP2_FRAME_TYPE_RST_STREAM, 0, CLIENT_TEST_RAW_STREAM, no_error, CLIENT_TEST_RAW_WORD_SIZE);
 	}
 
-	else {
+	else if (mode == CLIENT_TEST_RAW_DATA_FIRST) {
 		client_test_raw_frame (fd, HTTP2_FRAME_TYPE_DATA, 0, CLIENT_TEST_RAW_STREAM, CLIENT_TEST_RAW_DATA, strlen (CLIENT_TEST_RAW_DATA));
-		client_test_raw_head (fd, HTTP2_FRAME_FLAG_END_STREAM);
+		client_test_raw_head (fd, HTTP2_FRAME_FLAG_END_STREAM, CLIENT_TEST_RAW_STATUS, 0);
+	}
+
+	else {
+		client_test_raw_head (
+			fd, HTTP2_FRAME_FLAG_END_STREAM, CLIENT_TEST_RAW_STATUS_OK,
+			(mode == CLIENT_TEST_RAW_FIELDS) ? CLIENT_TEST_RAW_FIELDS_COUNT : 0
+		);
 	}
 
 }
@@ -780,7 +820,7 @@ static void *client_test_raw_thread (void *raw_ptr) {
 	test_check (client_test_raw_read (fd, preface, sizeof (preface)), "the preface did not arrive");
 
 	// the settings of the server and the acknowledge of the ones of the client
-	client_test_raw_frame (fd, HTTP2_FRAME_TYPE_SETTINGS, 0, 0, NULL, 0);
+	client_test_raw_settings (fd, raw);
 
 	bool answered = false;
 	u8 header[HTTP2_FRAME_HEADER_SIZE];
@@ -831,18 +871,29 @@ static int client_test_raw_listen (const u16 port) {
 
 }
 
-static ClientTestRaw *client_test_raw_start (const ClientTestRawMode mode) {
+static ClientTestRaw *client_test_raw_start_with_setting (
+	const ClientTestRawMode mode, const u16 setting, const u32 value
+) {
 
 	ClientTestRaw *raw = (ClientTestRaw *) calloc (1, sizeof (ClientTestRaw));
 	test_check_ptr (raw);
 
 	raw->mode = mode;
+	raw->setting = setting;
+	raw->value = value;
 	raw->port = client_test_port++;
 	raw->listen_fd = client_test_raw_listen (raw->port);
 
 	test_check_int_eq (pthread_create (&raw->thread, NULL, client_test_raw_thread, raw), 0, NULL);
 
 	return raw;
+
+}
+
+// a server with a setting that changes nothing
+static ClientTestRaw *client_test_raw_start (const ClientTestRawMode mode) {
+
+	return client_test_raw_start_with_setting (mode, HTTP2_SETTING_MAX_FRAME_SIZE, HTTP2_FRAME_DEFAULT_MAX_SIZE);
 
 }
 
@@ -883,6 +934,56 @@ static void test_client_http2_responses (void) {
 
 	http_request_client_delete (client);
 	client_test_raw_stop (raw);
+
+}
+
+// a request and a WebSocket to a raw server that a client must not take: the request ends with an error of its
+// response, and the WebSocket does not open
+static void client_test_raw_refused (const ClientTestRawMode mode, const u16 setting, const u32 value) {
+
+	char url[CLIENT_TEST_URL_SIZE];
+
+	ClientTestRaw *raw = client_test_raw_start_with_setting (mode, setting, value);
+
+	HttpRequestClient *client = http_request_client_create ();
+	test_check_ptr (client);
+	http_request_client_set_http2 (client, HTTP_REQUEST_CLIENT_HTTP2_PRIOR_KNOWLEDGE);
+
+	client_test_url (url, "http", test_address (), raw->port, "/hello");
+	client_test_fails (client, REQUEST_METHOD_GET, url, HTTP_REQUEST_CLIENT_ERROR_RESPONSE);
+
+	http_request_client_delete (client);
+	client_test_raw_stop (raw);
+
+	raw = client_test_raw_start_with_setting (mode, setting, value);
+
+	HttpWebSocketClient *web_socket_client = http_web_socket_client_create ();
+	test_check_ptr (web_socket_client);
+	http_web_socket_client_set_http2 (web_socket_client, true);
+
+	client_test_url (url, "ws", test_address (), raw->port, "/ws/echo");
+	test_check_unsigned_eq (http_web_socket_client_set_url (web_socket_client, url), 0, NULL);
+	test_check_unsigned_eq (http_web_socket_client_connect (web_socket_client), 1, "the WebSocket was opened");
+
+	http_web_socket_client_delete (web_socket_client);
+	client_test_raw_stop (raw);
+
+}
+
+// a value of a setting out of its range is an error of the connection (RFC 9113 section 6.5.2)
+static void test_client_http2_settings (void) {
+
+	client_test_raw_refused (CLIENT_TEST_RAW_OK, HTTP2_SETTING_MAX_FRAME_SIZE, 0);
+	client_test_raw_refused (CLIENT_TEST_RAW_OK, HTTP2_SETTING_MAX_FRAME_SIZE, HTTP2_FRAME_DEFAULT_MAX_SIZE - 1);
+	client_test_raw_refused (CLIENT_TEST_RAW_OK, HTTP2_SETTING_MAX_FRAME_SIZE, HTTP2_FRAME_MAX_SIZE + 1);
+	client_test_raw_refused (CLIENT_TEST_RAW_OK, HTTP2_SETTING_INITIAL_WINDOW_SIZE, (u32) HTTP2_WINDOW_MAX_SIZE + 1);
+
+}
+
+// a head whose fields were not all kept is not a response
+static void test_client_http2_fields (void) {
+
+	client_test_raw_refused (CLIENT_TEST_RAW_FIELDS, HTTP2_SETTING_MAX_FRAME_SIZE, HTTP2_FRAME_DEFAULT_MAX_SIZE);
 
 }
 
@@ -981,6 +1082,8 @@ void clients_tests_client (void) {
 	test_run (test_client_errors);
 	test_run (test_client_idle);
 	test_run (test_client_http2_responses);
+	test_run (test_client_http2_settings);
+	test_run (test_client_http2_fields);
 	test_run (test_client_web_socket);
 
 	free (client_test_large_body);
