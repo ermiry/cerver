@@ -337,6 +337,39 @@ static const char *limits_unsaved_request = {
 	"the file of a request\r\n"
 	"--server-test--\r\n"
 };
+// a form whose name, filename and value are longer than the 256 bytes that the 3.0b-15 kept of each one:
+// the Content-Disposition headers of its two parts are longer than them too
+#define SERVER_TEST_LONG_NAME_SIZE				300
+#define SERVER_TEST_LONG_FILENAME_SIZE			300
+#define SERVER_TEST_LONG_VALUE_SIZE				1000
+#define SERVER_TEST_LONG_REQUEST_SIZE			(1 << 12)
+#define SERVER_TEST_LONG_FIRST_LETTER			'a'
+#define SERVER_TEST_LONG_LETTERS				26
+
+#define SERVER_TEST_LONG_BODY_FORMAT															\
+	"--server-test\r\n"																			\
+	"Content-Disposition: form-data; name=\"%s\"\r\n"											\
+	"\r\n"																						\
+	"%s\r\n"																					\
+	"--server-test\r\n"																			\
+	"Content-Disposition: form-data; name=\"file\"; filename=\"%s\"\r\n"						\
+	"Content-Type: text/plain\r\n"																\
+	"\r\n"																						\
+	"the file of a request\r\n"																	\
+	"--server-test--\r\n"
+
+#define SERVER_TEST_LONG_REQUEST_FORMAT															\
+	"POST /limits/long HTTP/1.1\r\n"															\
+	"Host: localhost\r\n"																		\
+	"Content-Type: multipart/form-data; boundary=server-test\r\n"								\
+	"Content-Length: %zu\r\n"																	\
+	"\r\n"																						\
+	"%s"
+
+static char server_test_long_name[SERVER_TEST_LONG_NAME_SIZE + 1] = { 0 };
+static char server_test_long_filename[SERVER_TEST_LONG_FILENAME_SIZE + 1] = { 0 };
+static char server_test_long_value[SERVER_TEST_LONG_VALUE_SIZE + 1] = { 0 };
+
 static const char *status_preflight = { "HTTP/1.1 204" };
 static const char *allow_origin_header = { "Access-Control-Allow-Origin" };
 
@@ -1113,6 +1146,29 @@ static void server_test_endpoint_unsaved_handler (CerverHttpContext *context) {
 
 }
 
+// the long name finds its part, whose value and the filename of the other part arrived whole
+static bool server_test_long_part_whole (const CerverHttpContext *context) {
+
+	const CerverHttpPart *value = cerver_http_request_part (context, server_test_long_name);
+	const CerverHttpPart *file = cerver_http_request_part (context, limits_upload_part);
+
+	return value && file
+		&& cerver_http_view_equals (cerver_http_part_value (value), server_test_long_value)
+		&& cerver_http_view_equals (cerver_http_part_filename (file), server_test_long_filename);
+
+}
+
+// POST /limits/long, 400 if a name, a filename or a value was cut
+static void server_test_long_part_handler (CerverHttpContext *context) {
+
+	(void) cerver_http_response_send_common (
+		context,
+		server_test_long_part_whole (context) ?
+			CERVER_HTTP_COMMON_RESPONSE_OK : CERVER_HTTP_COMMON_RESPONSE_BAD_REQUEST
+	);
+
+}
+
 // the key of a secret of HS256
 static CerverJwtKey *server_test_jwt_key (const char *secret) {
 
@@ -1156,6 +1212,11 @@ static void server_test_limits_uploads_routes (CerverHttpGroup *limits) {
 	test_check_ptr (unsaved);
 	cerver_http_endpoint_set_modifier (unsaved, HTTP_ROUTE_MODIFIER_MULTI_PART);
 	cerver_http_endpoint_set_uploads_path (unsaved, NULL);
+
+	CerverHttpEndpoint *long_part = cerver_http_group_post (limits, "long", server_test_long_part_handler);
+	test_check_ptr (long_part);
+	cerver_http_endpoint_set_modifier (long_part, HTTP_ROUTE_MODIFIER_MULTI_PART);
+	cerver_http_endpoint_set_uploads_path (long_part, NULL);
 
 }
 
@@ -3326,6 +3387,47 @@ static void test_server_endpoint_uploads (void) {
 
 }
 
+// letters, so the sanitized filename is the same as the original one
+static void server_test_long_fill (char *text, const size_t size) {
+
+	for (size_t idx = 0; idx < size; idx++) {
+		text[idx] = (char) (SERVER_TEST_LONG_FIRST_LETTER + (idx % SERVER_TEST_LONG_LETTERS));
+	}
+
+	text[size] = '\0';
+
+}
+
+// a header, a filename and a value of a part longer than 256 bytes arrive whole: they grow in the arena of the
+// request, only the max request size limits them (the 3.0b-15 cut each one at 255)
+static void test_server_long_parts (void) {
+
+	server_test_long_fill (server_test_long_name, SERVER_TEST_LONG_NAME_SIZE);
+	server_test_long_fill (server_test_long_filename, SERVER_TEST_LONG_FILENAME_SIZE);
+	server_test_long_fill (server_test_long_value, SERVER_TEST_LONG_VALUE_SIZE);
+
+	char body[SERVER_TEST_LONG_REQUEST_SIZE] = { 0 };
+	const int body_length = snprintf (
+		body, sizeof (body), SERVER_TEST_LONG_BODY_FORMAT,
+		server_test_long_name, server_test_long_value, server_test_long_filename
+	);
+	test_check ((body_length > 0) && ((size_t) body_length < sizeof (body)), "the long form does not fit");
+
+	char request[SERVER_TEST_LONG_REQUEST_SIZE * 2] = { 0 };
+	const int request_length = snprintf (
+		request, sizeof (request), SERVER_TEST_LONG_REQUEST_FORMAT, (size_t) body_length, body
+	);
+	test_check ((request_length > 0) && ((size_t) request_length < sizeof (request)), "the long request does not fit");
+
+	ServerTestOptions options = server_test_options_default ();
+	ServerTest *server = server_test_start (&options);
+
+	server_test_request (server->port, request, status_ok);
+
+	server_test_stop (server);
+
+}
+
 // only a web cerver with a thpool can handle its connections with event loops
 static void test_server_events_requirements (void) {
 
@@ -3942,6 +4044,7 @@ static void server_tests_model (void) {
 	test_run (test_server_group_origins);
 	test_run (test_server_group_jwt);
 	test_run (test_server_endpoint_uploads);
+	test_run (test_server_long_parts);
 	test_run (test_server_send_timeout);
 
 	test_run (test_server_unanswered);

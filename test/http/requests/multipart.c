@@ -340,6 +340,67 @@ static void test_http_multi_part_reset (void) {
 
 }
 
+// a text of a part grows in its arena: the whole bytes, longer than the 256 of the buffers of the 3.0b-15,
+// added in pieces, with its '\0'
+#define TEST_MULTI_PART_LONG_TEXT			(1 << 10)
+#define TEST_MULTI_PART_PIECE				100
+#define TEST_MULTI_PART_FIRST_LETTER		'a'
+#define TEST_MULTI_PART_LETTERS				26
+
+static void test_http_multi_part_text_append_long (void) {
+
+	char long_value[TEST_MULTI_PART_LONG_TEXT + 1] = { 0 };
+	for (size_t idx = 0; idx < TEST_MULTI_PART_LONG_TEXT; idx++) {
+		long_value[idx] = (char) (TEST_MULTI_PART_FIRST_LETTER + (idx % TEST_MULTI_PART_LETTERS));
+	}
+
+	Arena *arena = test_multi_part_arena ();
+	MultiPart *mpart = test_http_multi_part_new ();
+
+	mpart->type = MULTI_PART_TYPE_VALUE;
+
+	for (size_t offset = 0; offset < TEST_MULTI_PART_LONG_TEXT; offset += TEST_MULTI_PART_PIECE) {
+		const size_t left = TEST_MULTI_PART_LONG_TEXT - offset;
+
+		test_check_unsigned_eq (
+			http_multi_part_text_append (
+				arena, &mpart->value, &mpart->value_len, &mpart->value_size,
+				long_value + offset, (left < TEST_MULTI_PART_PIECE) ? left : TEST_MULTI_PART_PIECE
+			),
+			0, NULL
+		);
+	}
+
+	test_check_int_eq (http_multi_part_get_value_len (mpart), TEST_MULTI_PART_LONG_TEXT, NULL);
+	test_check_str_eq (http_multi_part_get_value (mpart), long_value, NULL);
+	test_check (mpart->value_size > mpart->value_len, "a text has no room for its terminator");
+
+	http_multi_part_delete (mpart);
+	arena_delete (arena);
+
+}
+
+// without an arena a text does not change
+static void test_http_multi_part_text_append_no_arena (void) {
+
+	static const char *value = "hola";
+
+	MultiPart *mpart = test_http_multi_part_new ();
+
+	test_check_unsigned_eq (
+		http_multi_part_text_append (
+			NULL, &mpart->value, &mpart->value_len, &mpart->value_size, value, strlen (value)
+		),
+		1, NULL
+	);
+
+	test_check_null_ptr (mpart->value);
+	test_check_int_eq (mpart->value_len, 0, NULL);
+
+	http_multi_part_delete (mpart);
+
+}
+
 void http_tests_multiparts (void) {
 
 	(void) printf ("Testing HTTP multi-parts...\n");
@@ -361,6 +422,9 @@ void http_tests_multiparts (void) {
 	test_http_multi_part_get_value ();
 
 	test_http_multi_part_reset ();
+
+	test_http_multi_part_text_append_long ();
+	test_http_multi_part_text_append_no_arena ();
 
 	(void) printf ("Done!\n");
 
