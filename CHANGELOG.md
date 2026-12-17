@@ -1,62 +1,61 @@
 ## General
-- Using one deadline for both the thpool & threads in a drain
-- Waiting for each thread group until its monotonic deadline
-- Releasing a new cerver that is missing its info or stats now
-- Checking the connection list of new clients & the registers
-- Returning no new connection that has no allocated socket
-- Returning no string when its characters were not allocated
-- Deprecated cerver_update_uptime () since nothing calls it
-- Using constant pointers for the static strings of the cerver
-- Building the library without recycling with RECYCLE=0 flag
-- Building the benchmarks, the faults & the headers in its CI
-- Enabling IPv6 in the containers of the production tests job
-- Added the stats summary of a cerver & a new packet type
-- Setting a cerver to answer the stats requests of the clients
-- Answering the stats requests of the clients of every cerver
-- Requesting the stats of a cerver & triggering a client event
-- Setting the resync of corrupt streams for cervers & clients
-- Resyncing a corrupted stream at its next valid header now
-- Hashing each SHA-256 block with the ARMv8 instructions
-- Added the SHA-2 instructions of ARMv8 to the third-party
-- Counting the files of the cervers & clients with atomic stats
-- Updated the packet stats of the clients & connections too
-- Counting the packets of an admin cerver with atomic stats
-- Starting a job queue only once when many threads start it
-- Checked the hex conversion & the copies of strings in utils
-- Releasing the data that a cerver or a game object replaces
-- Taking the mutex of the hash table when it is being printed
-- Checking the scoreboard names & taking them as constants
-- Logging a failed start with its errno & the stop in its thread
-- Not reading the fd of a poll that has no socket in its receive
-- Requesting some fields of the stats of a cerver by schema
-- Rewrote the serializer code that the analyzers warned on
-- Rewrote the lists, rings & lobbies that analyzers warned on
-- Updated the roadmap with the sync of the core of 2.1b-27
-- Added the changes of the 2.1b-27 to the incompatibilities
+- Opening the uploaded files only when their names are new
+- Retrying the names of uploads with other random numbers
+- Saving the files that a client receives with the same names
+- Documented the bytes removed from a sanitized filename
+- Updated the roadmap with the h2 WebSockets & the client
+- Updated the CLAUDE.md with the HTTP clients of 2.1b-28
+- Added the new changes of 2.1b-28 to the incompatibilities
 
 ## HTTP
-- Returning the values of the http getters without their const
+- Growing the headers of the parts of multiparts in the arena
+- Growing the values of the parts of multiparts in the arenas
+- Growing the filenames of parts & cutting the saved names
+- Kept the original filenames of the parts before the sanitize
+- Splitting the params of each part with their quoted strings
+- Sanitizing the filenames of the parts in a single linear pass
+- Deprecated the two old sizes of the filenames & the values
+- Warned about the memory that parts can take in the arena
+- Offering the extended CONNECT of WebSockets to clients
+- Writing the extended CONNECT as an upgrade of HTTP/1.1
+- Answering a 200 to the upgrade of an extended CONNECT
+- Reading the interim responses without bodies & below 100
+- Refusing the bytes of paths & values that HTTP/1.1 refuses
+- Taking the protocol of the extended CONNECT in any case
+- Waiting for a window of a stream before its writable socket
+- Setting a WebSocket with its transport, not with its socket
+- Starting the WebSocket of a stream without its own thread
+- Added a transport of WebSockets over streams of HTTP/2
+- Added an echo WebSocket to the example of HTTP/2 now
+- Added the public parser of URLs with its scheme & its port
+- Taking the url of the WebSocket client with the URL parser
+- Added a client of the HTTP/1.1 requests & llhttp responses
+- Added the client side of the connection of HTTP/2 & ALPN
+- Connecting the WebSocket client over a stream of HTTP/2
+- Added an example that fetches a URL with the HTTP client
+- Answering a 431 to a header block too big for the settings
+- Added a deadline for the requests that wait in their queues
+- Refusing the settings of HTTP/2 servers out of their range
+- Failing the requests whose response lost some of its fields
+- Limiting the bytes of each header while a response arrives
+- Ending the TLS handshake with the timeout of its connect
+- Ending the WebSocket of a stream after a partial h2 frame
 
 ## Tests
-- Failing an allocation after some calls & sweeping the paths
-- Added the sweeps of four core paths into the faults binary
-- Added a faults test of a thread group while its clock jumps
-- Added a faults test of the strings that lose their characters
-- Registering the sweeps & the clock tests in the faults main
-- Added a drain test of a thpool & a connection in its thread
-- Added a script that compiles every header of cerver alone
-- Logging how the supervised servers ended in their last run
-- Added the tests of the stats requests of a cerver & a client
-- Added the resync tests of a stream with junk & large sizes
-- Fuzzing the receive of a stream with the resync of cervers
-- Added a test of the million characters of NIST in SHA-256
-- Removed the suppressions of the code that was rewritten
-- Added the tests of the file stats requested in many threads
-- Added a test of a job queue that the threads start at once
-- Added the tests of the copies of strings & the score names
-- Added the tests of the data that a cerver & a game replace
-- Added a test of a hash table printed while a thread inserts
-- Checking the start of the tests with the errno of the failure
-- Added a test of a poll whose fd lost its client & connection
-- Added the tests of the stats requests with fields of cervers
-- Separated the ports of the tests that run one after another
+- Added the tests of the received files with names that exist
+- Added a test of the bytes that the sanitized filenames lose
+- Waiting until the stats count the failures of a TLS 1.1 client
+- Added the tests of the statuses & the bytes bridges refuse
+- Added the tests of the WebSockets on streams of HTTP/2
+- Added the tests of the URL parser & of the requests client
+- Added a fuzzer of the URLs that the public parser accepts
+- Added a fuzzer of the responses that HTTP/1.1 clients take
+- Added a fuzzer of the requests that the bridge in h2 writes
+- Added a test of the 431 of a header block over its limit too
+- Added the tests of requests that waited past their timeout
+- Added a faults test of an HPACK encoder without memory
+- Fuzzing the bridge & the responses with the other targets
+- Added the tests of the settings & fields that clients refuse
+- Added the test of the headers of responses that never end
+- Added the test of the handshakes that a server never ends
+- Added a faults test of the partial frame that a tunnel sends
