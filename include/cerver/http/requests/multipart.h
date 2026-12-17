@@ -46,13 +46,21 @@
 
 /** @brief The size of the directory of the uploads of a request, with the uploads path. */
 #define HTTP_MULTI_PART_DIRNAME_SIZE					1024
-/** @brief The size of the sanitized original filename of a part. */
+/**
+ * @brief The size that the sanitized original filename of a part had.
+ *
+ * @deprecated Since 2.0b-82 the filename grows in the arena of the request (MultiPartText) and nothing uses it.
+ */
 #define HTTP_MULTI_PART_FILENAME_SIZE					256
 /** @brief The size of the filename that a generator gives to a part. */
 #define HTTP_MULTI_PART_GENERATED_FILENAME_SIZE			512
 /** @brief The size of the path where the file of a part is saved. */
 #define HTTP_MULTI_PART_SAVED_FILENAME_SIZE				1024
-/** @brief The size of the value of a part that is not a file. */
+/**
+ * @brief The size that the value of a part that is not a file had.
+ *
+ * @deprecated Since 2.0b-82 the value grows in the arena of the request (MultiPartText) and nothing uses it.
+ */
 #define HTTP_MULTI_PART_VALUE_SIZE						256
 
 /** @brief The size of the destination that http_multi_part_move_file_generate_destination () generates. */
