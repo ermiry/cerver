@@ -70,6 +70,10 @@
 #include "cerver/utils/log.h"
 #include "cerver/utils/utils.h"
 
+// the first bytes that a text of a part reserves, they grow by this factor while they do not fit
+#define MULTI_PART_TEXT_FIRST_SIZE				64
+#define MULTI_PART_TEXT_GROWTH					2
+
 static Pool *multi_parts_pool = NULL;
 
 static const char *multi_part_header_value = { "multipart/form-data;" };
@@ -374,6 +378,53 @@ static int http_receive_mpart_file_write (
 
 }
 
+// the bytes to reserve for a text that needs at least needed bytes,
+// never more than an int can count
+static size_t http_mpart_text_size (const MultiPartText *text, const size_t needed) {
+
+	size_t size = text->size ? (size_t) text->size : MULTI_PART_TEXT_FIRST_SIZE;
+	while (size < needed) size *= MULTI_PART_TEXT_GROWTH;
+
+	return (size > INT_MAX) ? needed : size;
+
+}
+
+// adds bytes to a text of a part, the text moves to a bigger piece of the arena when they do not fit
+// returns 0 on success, 1 without memory or if the text does not fit in an int
+static u8 http_mpart_text_append (
+	Arena *arena, MultiPartText *text, const char *at, const size_t length
+) {
+
+	const size_t needed = (size_t) text->len + length + 1;
+	if (needed > INT_MAX) return 1;
+
+	if (needed > (size_t) text->size) {
+		const size_t size = http_mpart_text_size (text, needed);
+
+		char *value = (char *) arena_alloc (arena, size);
+		if (!value) return 1;
+
+		if (text->len) (void) memcpy (value, text->value, (size_t) text->len);
+
+		text->value = value;
+		text->size = (int) size;
+	}
+
+	(void) memcpy (text->value + text->len, at, length);
+	text->len += (int) length;
+	text->value[text->len] = '\0';
+
+	return 0;
+
+}
+
+// a text of a part without memory to grow fails the request
+static int http_receive_mpart_text_failed (HttpReceive *http_receive) {
+
+	return http_receive_reject (http_receive, server_error, HTTP_RECEIVE_STATUS_UPLOAD_ERROR);
+
+}
+
 // adds a piece of a multi-part value, a value that does not fit is truncated
 static int http_receive_mpart_value_append (
 	MultiPart *multi_part, const char *at, const size_t length
@@ -472,23 +523,19 @@ int http_receive_handle_mpart_header_value (
 	(void) printf ("Header value: %.*s\n", (int) length, at);
 	#endif
 
-	MultiPart *multi_part = ((HttpReceive *) parser->data)->request->current_part;
-	if (multi_part->next_header != MULTI_PART_HEADER_INVALID) {
-		HttpHeader *header = &multi_part->headers[multi_part->next_header];
-		char *end = header->value + header->len;
-
-		(void) snprintf (
-			end, HTTP_HEADER_VALUE_SIZE - header->len,
-			"%.*s", (int) length, at
-		);
-
-		header->len = (int) strlen (header->value);
-	}
+	HttpReceive *http_receive = (HttpReceive *) parser->data;
+	MultiPart *multi_part = http_receive->request->current_part;
 
 	// reset temp header after the actual value has been handled
 	http_header_reset (&multi_part->temp_header);
 
-	return 0;
+	return (
+		(multi_part->next_header != MULTI_PART_HEADER_INVALID)
+		&& http_mpart_text_append (
+			http_request_get_arena (http_receive->request),
+			&multi_part->headers[multi_part->next_header], at, length
+		)
+	) ? http_receive_mpart_text_failed (http_receive) : 0;
 
 }
 

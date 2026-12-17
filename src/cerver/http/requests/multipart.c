@@ -25,7 +25,7 @@ void *http_multi_part_new (void) {
 		multi_part->next_header = MULTI_PART_HEADER_INVALID;
 
 		(void) memset (
-			multi_part->headers, 0, sizeof (HttpHeader) * MULTI_PART_HEADERS_SIZE
+			multi_part->headers, 0, sizeof (MultiPartText) * MULTI_PART_HEADERS_SIZE
 		);
 
 		(void) memset (&multi_part->temp_header, 0, sizeof (HttpHeader));
@@ -81,7 +81,7 @@ void http_multi_part_reset (MultiPart *multi_part) {
 		multi_part->next_header = MULTI_PART_HEADER_INVALID;
 
 		(void) memset (
-			multi_part->headers, 0, sizeof (HttpHeader) * MULTI_PART_HEADERS_SIZE
+			multi_part->headers, 0, sizeof (MultiPartText) * MULTI_PART_HEADERS_SIZE
 		);
 
 		(void) memset (&multi_part->temp_header, 0, sizeof (HttpHeader));
@@ -369,7 +369,7 @@ void http_multi_part_headers_print (const MultiPart *mpart) {
 
 	if (mpart) {
 		const char *null = "NULL";
-		const HttpHeader *header = NULL;
+		const MultiPartText *header = NULL;
 		for (u8 i = 0; i < MULTI_PART_HEADERS_SIZE; i++) {
 			header = &mpart->headers[i];
 

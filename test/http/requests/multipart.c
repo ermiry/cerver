@@ -14,7 +14,8 @@ static void test_http_multi_part_fields (MultiPart *mpart) {
 	test_check_unsigned_eq (mpart->next_header, MULTI_PART_HEADER_INVALID, NULL);
 	for (u8 i = 0; i < MULTI_PART_HEADERS_SIZE; i++) {
 		test_check_int_eq (mpart->headers[i].len, 0, NULL);
-		test_check_str_empty (mpart->headers[i].value);
+		test_check_int_eq (mpart->headers[i].size, 0, NULL);
+		test_check_null_ptr (mpart->headers[i].value);
 	}
 
 	test_check_int_eq (mpart->temp_header.len, 0, NULL);

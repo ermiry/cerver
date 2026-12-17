@@ -102,6 +102,24 @@ typedef enum MultiPartHeader {
 #define MULTI_PART_HEADERS_SIZE					4
 
 /**
+ * @brief A text of a part that grows in the arena of its request, without a fixed size.
+ *
+ * It is limited only by the max body size of the request (#HttpCerver max_body_size).
+ *
+ * @since 2.0b-82
+ */
+typedef struct MultiPartText {
+
+	/** @brief The bytes of the text, that end with a '\0'; NULL while it is empty. */
+	char *value;
+	/** @brief The length of #value. */
+	int len;
+	/** @brief The bytes reserved for #value, with its '\0'. */
+	int size;
+
+} MultiPartText;
+
+/**
  * @brief A part of a multipart body.
  */
 struct _MultiPart {
@@ -111,8 +129,8 @@ struct _MultiPart {
 
 	/** @brief The header whose value is being received. */
 	MultiPartHeader next_header;
-	/** @brief The headers of the part, by MultiPartHeader. */
-	HttpHeader headers[MULTI_PART_HEADERS_SIZE];
+	/** @brief The headers of the part, by MultiPartHeader, that live in the arena of the request. */
+	MultiPartText headers[MULTI_PART_HEADERS_SIZE];
 
 	/** @brief The name of the header that is being received. */
 	HttpHeader temp_header;
