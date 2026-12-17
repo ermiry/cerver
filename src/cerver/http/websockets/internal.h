@@ -777,6 +777,70 @@ CERVER_HIDDEN bool http_web_socket_start (
 
 /**
  * @internal
+ * @brief Starts the connection of the server of an upgraded request over a stream of HTTP/2 (RFC 8441).
+ *
+ * The connection has no thread nor loop of its own: the thread of the connection of HTTP/2 gives it the data of its
+ * stream with http_web_socket_tunnel_receive (), runs its timers with http_web_socket_tunnel_tick () and ends it
+ * with http_web_socket_tunnel_end (). Its on_open () runs here, in the thread of the request.
+ *
+ * @param[in,out] cr the receive of the connection of HTTP/2, that keeps its TCP connection
+ * @param[in,out] http_receive the receive of the request of the stream
+ * @param[in] transport the transport of the stream, that never blocks
+ * @param[in] transport_data the stream, that the transport uses
+ * @return the connection, with the reference of its creation for the stream; NULL when it could not start
+ * @since 2.1b-28
+ */
+CERVER_HIDDEN struct _HttpWebSocket *http_web_socket_tunnel_start (
+	struct CerverReceive *cr, struct _HttpReceive *http_receive,
+	const HttpWebSocketTransport *transport, void *transport_data
+);
+
+/**
+ * @internal
+ * @brief Gives the connection of a stream of HTTP/2 the data of its stream.
+ *
+ * @param[in,out] web_socket the connection
+ * @param[in] data the bytes; parsed in place
+ * @param[in] size the number of bytes
+ * @return true when the connection ends: then http_web_socket_tunnel_end ()
+ * @since 2.1b-28
+ */
+CERVER_HIDDEN bool http_web_socket_tunnel_receive (struct _HttpWebSocket *web_socket, u8 *data, const size_t size);
+
+/**
+ * @internal
+ * @brief The client ended its side of the stream (or reset it): a connection without the closing handshake is
+ * closed with 1006.
+ *
+ * @param[in,out] web_socket the connection
+ * @return true, the connection ends: then http_web_socket_tunnel_end ()
+ * @since 2.1b-28
+ */
+CERVER_HIDDEN bool http_web_socket_tunnel_peer_ended (struct _HttpWebSocket *web_socket);
+
+/**
+ * @internal
+ * @brief What the thread of a connection does between its reads: a close, a going away or an abort of another
+ * thread, the queue that the windows of the stream take now, on_drain () and the timers.
+ *
+ * @param[in,out] web_socket the connection
+ * @return true when the connection ends: then http_web_socket_tunnel_end ()
+ * @since 2.1b-28
+ */
+CERVER_HIDDEN bool http_web_socket_tunnel_tick (struct _HttpWebSocket *web_socket);
+
+/**
+ * @internal
+ * @brief Ends the connection of a stream of HTTP/2: what the windows take of its queue, the end of its side of the
+ * stream, its last methods and its registry. The caller still releases the reference of the creation.
+ *
+ * @param[in,out] web_socket the connection
+ * @since 2.1b-28
+ */
+CERVER_HIDDEN void http_web_socket_tunnel_end (struct _HttpWebSocket *web_socket);
+
+/**
+ * @internal
  * @brief The transport of a socket: the one of TLS when the socket has it, the plain one without it.
  *
  * @param[in] socket the socket
