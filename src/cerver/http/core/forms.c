@@ -505,16 +505,63 @@ static int http_receive_mpart_discard (MultiPart *multi_part) {
 
 // a name that is empty after it was sanitized, or that refers to a directory,
 // is replaced, so the file is always saved inside the uploads path
-static void http_receive_mpart_filename_fallback (MultiPart *multi_part) {
+// returns 0 on success, 1 without memory for the default name
+static u8 http_receive_mpart_filename_fallback (Arena *arena, MultiPart *multi_part) {
 
-	const char *filename = multi_part->filename;
+	const char *filename = multi_part->filename.value;
 
+	u8 retval = 0;
 	if (!filename[0] || !strcmp (filename, ".") || !strcmp (filename, "..")) {
-		(void) snprintf (
-			multi_part->filename, HTTP_MULTI_PART_FILENAME_SIZE,
-			"%s", HTTP_MULTI_PART_DEFAULT_FILENAME
+		multi_part->filename.len = 0;
+		retval = http_mpart_text_append (
+			arena, &multi_part->filename,
+			HTTP_MULTI_PART_DEFAULT_FILENAME, strlen (HTTP_MULTI_PART_DEFAULT_FILENAME)
 		);
 	}
+
+	return retval;
+
+}
+
+// the sanitized filename of the part: a copy of the original one in the arena of the request,
+// without the bytes that files_sanitize_filename () removes
+// returns 0 on success, 1 without memory
+static u8 http_receive_mpart_filename_sanitize (
+	Arena *arena, MultiPart *multi_part, const String *original_filename
+) {
+
+	if (http_mpart_text_append (
+		arena, &multi_part->filename, original_filename->str, original_filename->len
+	)) return 1;
+
+	files_sanitize_filename (multi_part->filename.value);
+	multi_part->filename.len = (int) strlen (multi_part->filename.value);
+
+	return http_receive_mpart_filename_fallback (arena, multi_part);
+
+}
+
+// the name of a saved file that fits in HTTP_MULTI_PART_SAVED_NAME_MAX_SIZE,
+// a longer one is cut from its end and keeps its extension only if it is short:
+// the sanitized names are ASCII, so a cut never splits a character
+static void http_receive_mpart_disk_name (char *disk_name, const char *name) {
+
+	const int name_len = (int) strlen (name);
+
+	const char *dot = strrchr (name, '.');
+	const int extension_len = dot ? (int) (name_len - (dot - name)) : 0;
+
+	const bool fits = (name_len <= HTTP_MULTI_PART_SAVED_NAME_MAX_SIZE);
+	const int kept_extension = (
+		!fits && (extension_len <= HTTP_MULTI_PART_SAVED_EXTENSION_MAX_SIZE)
+	) ? extension_len : 0;
+
+	const int kept_name = fits ? name_len : (HTTP_MULTI_PART_SAVED_NAME_MAX_SIZE - kept_extension);
+
+	(void) snprintf (
+		disk_name, HTTP_MULTI_PART_SAVED_NAME_MAX_SIZE + 1,
+		"%.*s%.*s", kept_name, name, kept_extension, kept_extension ? dot : ""
+	);
 
 }
 
@@ -524,7 +571,7 @@ static const char *http_receive_mpart_saved_name (
 	HttpReceive *http_receive, MultiPart *multi_part
 ) {
 
-	const char *name = multi_part->filename;
+	const char *name = multi_part->filename.value;
 
 	if (http_receive->http_cerver->uploads_filename_generator) {
 		multi_part->generated_filename_len = 0;
@@ -541,7 +588,7 @@ static const char *http_receive_mpart_saved_name (
 		else {
 			cerver_log_warning (
 				"The uploads filename generator did not set a name, using %s",
-				multi_part->filename
+				multi_part->filename.value
 			);
 		}
 	}
@@ -561,14 +608,22 @@ static int http_receive_mpart_saved_filename (
 
 	const char *name = http_receive_mpart_saved_name (http_receive, multi_part);
 
+	// the directories of a generated name stay, only the last component, the final name, is shortened
+	const char *slash = strrchr (name, '/');
+	const char *component = slash ? (slash + 1) : name;
+	const int directories_len = (int) (component - name);
+
+	char disk_name[HTTP_MULTI_PART_SAVED_NAME_MAX_SIZE + 1] = { 0 };
+	http_receive_mpart_disk_name (disk_name, component);
+
 	const int written = (request->dirname_len > 0) ?
 		snprintf (
 			multi_part->saved_filename, HTTP_MULTI_PART_SAVED_FILENAME_SIZE,
-			"%s/%s/%s", http_cerver->uploads_path, request->dirname, name
+			"%s/%s/%.*s%s", http_cerver->uploads_path, request->dirname, directories_len, name, disk_name
 		) :
 		snprintf (
 			multi_part->saved_filename, HTTP_MULTI_PART_SAVED_FILENAME_SIZE,
-			"%s/%s", http_cerver->uploads_path, name
+			"%s/%.*s%s", http_cerver->uploads_path, directories_len, name, disk_name
 		);
 
 	const bool fits = (written > 0) && (written < HTTP_MULTI_PART_SAVED_FILENAME_SIZE);
@@ -616,16 +671,9 @@ int http_receive_handle_mpart_headers_completed (multipart_parser *parser) {
 				// stats
 				http_receive->file_stats->n_uploaded_files += 1;
 
-				// sanitize file
-				(void) snprintf (
-					multi_part->filename, HTTP_MULTI_PART_FILENAME_SIZE,
-					"%s", original_filename->str
-				);
-
-				files_sanitize_filename (multi_part->filename);
-				http_receive_mpart_filename_fallback (multi_part);
-
-				multi_part->filename_len = (int) strlen (multi_part->filename);
+				if (http_receive_mpart_filename_sanitize (
+					http_request_get_arena (http_receive->request), multi_part, original_filename
+				)) return http_receive_mpart_text_failed (http_receive);
 
 				http_receive->request->n_files += 1;
 
