@@ -1905,6 +1905,31 @@ static void test_receive_part_headers (Cerver *cerver) {
 
 }
 
+// the params of the Content-Disposition were split at every ';' and '=', without the quoted-string of
+// RFC 7578 / RFC 2183, and the quotes and the apostrophes at their ends were removed
+static void test_receive_part_quoted_params (Cerver *cerver) {
+
+	test_receive_part_name_case (cerver, "a part with a name with a semicolon", "a;b");
+
+	test_receive_part_name_case (cerver, "a part with a name with an equals sign", "a=b");
+
+	test_receive_part_name_case (cerver, "a part with a name between apostrophes", "'quoted'");
+
+	char params[TEST_RECEIVE_PART_REQUEST_SIZE] = { 0 };
+	(void) snprintf (params, TEST_RECEIVE_PART_REQUEST_SIZE, "%s", "name=\"say \\\"hi\\\"\"");
+
+	char *request = test_receive_part_request (params, TEST_RECEIVE_PART_CONTENT);
+
+	expected_part_name = "say \"hi\"";
+	expected_part_value = TEST_RECEIVE_PART_CONTENT;
+	test_receive_every_split (
+		cerver, "a part with a name with escaped quotes", request, strlen (request), test_receive_check_part_name
+	);
+
+	free (request);
+
+}
+
 // the value of a part that is not a file was cut at 255 bytes in silence
 static void test_receive_part_long_value (Cerver *cerver) {
 
@@ -2023,6 +2048,17 @@ static void test_receive_part_original_filename (Cerver *cerver) {
 		cerver, "a file with a filename in UTF-8 NFD",
 		"analcoho" "\xcc\x81" "licos final" TEST_RECEIVE_PART_EXTENSION,
 		"analcoholicosfinal" TEST_RECEIVE_PART_EXTENSION, TEST_RECEIVE_PART_EXTENSION
+	);
+
+}
+
+// a filename with a ';' arrived cut at it
+static void test_receive_part_quoted_filename (Cerver *cerver) {
+
+	test_receive_part_sanitized_file_case (
+		cerver, "a file with a filename with a semicolon",
+		"first;second" TEST_RECEIVE_PART_EXTENSION,
+		"firstsecond" TEST_RECEIVE_PART_EXTENSION, TEST_RECEIVE_PART_EXTENSION
 	);
 
 }
@@ -2902,6 +2938,8 @@ void http_tests_receive (void) {
 	test_receive_part_long_value (cerver);
 	test_receive_part_long_filename (cerver);
 	test_receive_part_original_filename (cerver);
+	test_receive_part_quoted_params (cerver);
+	test_receive_part_quoted_filename (cerver);
 	test_receive_upload_error (cerver);
 	test_receive_foreign_files (cerver);
 	test_receive_empty_generated_filename (cerver);

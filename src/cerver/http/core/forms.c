@@ -145,23 +145,77 @@ static void http_mpart_attribute_add (DoubleList *attributes, const char *name, 
 
 }
 
+// a quoted-string value (RFC 7578, RFC 2183): it ends at the quote that is not escaped,
+// its escapes are removed in place, and a ';' or a '=' inside it does not separate the params
+// returns where the parse continues, the start of the next param
+static char *http_mpart_attribute_quoted (char *start, char **value) {
+
+	char *read = start + 1;
+	char *write = read;
+	*value = write;
+
+	while (*read && (*read != '"')) {
+		if ((*read == '\\') && read[1]) read++;
+		*write++ = *read++;
+	}
+
+	if (*read == '"') read++;
+	*write = '\0';
+
+	// what follows the closing quote until the next param is ignored
+	read += strcspn (read, ";");
+
+	return (*read == ';') ? (read + 1) : read;
+
+}
+
+// a token value, until the next ';'
+// returns where the parse continues, the start of the next param
+static char *http_mpart_attribute_token (char *start, char **value) {
+
+	char *end = start + strcspn (start, ";");
+	const bool separator = (*end == ';');
+	*end = '\0';
+
+	*value = c_string_trim (start);
+
+	return separator ? (end + 1) : end;
+
+}
+
+// parses the param that starts at the cursor
+// returns where the next one starts
+static char *http_mpart_attribute_parse (DoubleList *attributes, char *cursor) {
+
+	char *name = cursor;
+	cursor += strcspn (cursor, "=;");
+
+	// an attribute without a value ("form-data; name") is ignored
+	if (*cursor != '=') return (*cursor == ';') ? (cursor + 1) : cursor;
+
+	*cursor = '\0';
+	cursor += 1;
+	cursor += strspn (cursor, " \t");
+
+	char *value = NULL;
+	cursor = (*cursor == '"') ?
+		http_mpart_attribute_quoted (cursor, &value) :
+		http_mpart_attribute_token (cursor, &value);
+
+	http_mpart_attribute_add (attributes, c_string_trim (name), value);
+
+	return cursor;
+
+}
+
 // the attributes of a copy of the header, that is changed
 static void http_mpart_attributes_parse_copy (DoubleList *attributes, char *header_str) {
 
-	char *pair = NULL, *name = NULL, *value = NULL;
+	char *cursor = header_str + strspn (header_str, " \t;");
 
-	while (isspace ((unsigned char) *header_str)) header_str++;
-
-	while ((pair = strsep (&header_str, ";")) && pair != NULL) {
-		name = strsep (&pair, "=");
-		value = strsep (&pair, "=");
-
-		// an attribute without a value ("form-data; name") is ignored
-		if (!value) continue;
-
-		http_mpart_attribute_add (
-			attributes, c_string_trim (name), c_string_trim (c_string_strip_quotes (value))
-		);
+	while (*cursor) {
+		cursor = http_mpart_attribute_parse (attributes, cursor);
+		cursor += strspn (cursor, " \t;");
 	}
 
 }
