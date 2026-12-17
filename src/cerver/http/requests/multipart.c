@@ -42,6 +42,7 @@ void *http_multi_part_new (void) {
 		multi_part->params = dlist_init (key_value_pair_delete, NULL);
 
 		multi_part->name = NULL;
+		multi_part->original_filename = NULL;
 
 		(void) memset (&multi_part->filename, 0, sizeof (MultiPartText));
 
@@ -95,6 +96,7 @@ void http_multi_part_reset (MultiPart *multi_part) {
 		dlist_reset (multi_part->params);
 
 		multi_part->name = NULL;
+		multi_part->original_filename = NULL;
 
 		// the filename lived in the arena of the request that ended
 		(void) memset (&multi_part->filename, 0, sizeof (MultiPartText));
@@ -192,6 +194,23 @@ const String *http_multi_part_get_name (
 ) {
 
 	return multi_part->name;
+
+}
+
+const char *http_multi_part_get_original_filename (
+	const MultiPart *multi_part
+) {
+
+	return (multi_part->original_filename && multi_part->original_filename->str) ?
+		multi_part->original_filename->str : multi_part_empty_text;
+
+}
+
+int http_multi_part_get_original_filename_len (
+	const MultiPart *multi_part
+) {
+
+	return multi_part->original_filename ? (int) multi_part->original_filename->len : 0;
 
 }
 
