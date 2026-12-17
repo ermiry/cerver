@@ -95,7 +95,7 @@
 /** @brief The size of the pieces in which a file is sent. */
 #define HTTP_RESPONSE_FILE_CHUNK_SIZE			2097152
 
-/** @brief The size of the piece of a video that is sent when the range does not say it. */
+/** @brief The default size of the piece of a video that is sent when the range does not say it. */
 #define HTTP_RESPONSE_VIDEO_CHUNK_SIZE			2097152
 
 /** @brief The Retry-After of the response that the cerver sends when it can not handle a new connection. */
@@ -337,6 +337,22 @@ CERVER_EXPORT u8 http_response_add_cors_header_from_origin (
 );
 
 /**
+ * @brief Works like http_response_add_cors_header (), only if the domain is in the origins whitelist of an HTTP
+ * cerver.
+ *
+ * @param[in,out] response the response
+ * @param[in] http_cerver the HTTP cerver whose whitelist is used, usually the one that sends the response
+ * @param[in] domain the domain, compared exactly with each origin of the whitelist
+ * @retval 0 the header was set
+ * @retval 1 a NULL argument, a domain that is not in the whitelist, or the header was not set
+ * @threadsafety The whitelist is read without a lock: the HTTP cerver must stay alive while it is called.
+ * @since 2.0b-82
+ */
+CERVER_EXPORT u8 http_response_add_whitelist_cors_header_from_cerver (
+	HttpResponse *response, const struct _HttpCerver *http_cerver, const char *domain
+);
+
+/**
  * @brief Works like http_response_add_cors_header (), only if the domain is in the origins whitelist.
  *
  * @param[in,out] response the response
@@ -344,13 +360,13 @@ CERVER_EXPORT u8 http_response_add_cors_header_from_origin (
  * @retval 0 the header was set
  * @retval 1 a NULL argument, no HTTP cerver, a domain that is not in the whitelist, or the header was not set
  * @note The whitelist is the one of the HTTP cerver of the responses (http_responses_init ()).
- * @warning With more than one HTTP cerver in a process, it is the whitelist of the first one that is alive, not
- * the one of the cerver that sends the response: http_response_add_whitelist_cors_header_from_request () takes the
- * one of the cerver of the request.
+ * @deprecated With more than one HTTP cerver in a process it is the whitelist of the first one that is alive, not the
+ * one of the cerver that sends the response: http_response_add_whitelist_cors_header_from_cerver () takes the
+ * cerver, and http_response_add_whitelist_cors_header_from_request () the one of the request.
  */
-CERVER_EXPORT u8 http_response_add_whitelist_cors_header (
+DEPRECATED (CERVER_EXPORT u8 http_response_add_whitelist_cors_header (
 	HttpResponse *response, const char *domain
-);
+));
 
 /**
  * @brief Works like http_response_add_whitelist_cors_header () with an HttpOrigin.
@@ -359,10 +375,14 @@ CERVER_EXPORT u8 http_response_add_whitelist_cors_header (
  * @param[in] origin the origin
  * @retval 0 the header was set
  * @retval 1 a NULL argument, an origin that is not in the whitelist, or the header was not set
+ * @deprecated It takes the whitelist of the first HTTP cerver that is alive, like
+ * http_response_add_whitelist_cors_header (): http_response_add_whitelist_cors_header_from_cerver () with the value of
+ * the origin takes the one of a cerver, and http_response_add_whitelist_cors_header_from_request () the one of the
+ * request.
  */
-CERVER_EXPORT u8 http_response_add_whitelist_cors_header_from_origin (
+DEPRECATED (CERVER_EXPORT u8 http_response_add_whitelist_cors_header_from_origin (
 	HttpResponse *response, const HttpOrigin *origin
-);
+));
 
 /**
  * @brief Sets the Access-Control-Allow-Origin header of a response when the Origin of the request is in the
@@ -720,7 +740,8 @@ CERVER_EXPORT u8 http_response_render_json (
  *
  * Without a Range (or with an invalid one, like `bytes=9-1`) the whole video goes with 200; a range that starts
  * inside the video goes with 206 Partial Content and its Content-Range: `bytes=N-M` includes M and ends with the
- * video, a range without an end (`bytes=N-`) sends at most #HTTP_RESPONSE_VIDEO_CHUNK_SIZE bytes, and `bytes=-N` the
+ * video, a range without an end (`bytes=N-`) sends at most the video chunk size of the cerver
+ * (http_cerver_set_video_chunk_size (), #HTTP_RESPONSE_VIDEO_CHUNK_SIZE by default) bytes, and `bytes=-N` the
  * last N; a range that starts after the end of the video gets 416 with a Content-Range of the unsatisfied range
  * (`bytes`, an asterisk, a slash and the size of the video). The content type comes from the extension of the file
  * (MP4 without one).
@@ -1038,8 +1059,9 @@ CERVER_EXPORT u8 http_response_json_custom_reference_send (
 /**
  * @brief Creates the producer of the responses and its pool.
  *
- * The producer is shared by every HTTP cerver of the process: the origins whitelist of
- * http_response_add_whitelist_cors_header () is the one of the first HTTP cerver that started.
+ * The producer is shared by every HTTP cerver of the process: the origins whitelist of the deprecated
+ * http_response_add_whitelist_cors_header () and http_response_add_whitelist_cors_header_from_origin () is the one of
+ * the first HTTP cerver that is alive.
  *
  * @param[in] http_cerver the HTTP cerver
  * @retval 0 the producer was created

@@ -7,8 +7,8 @@
 > |---|---|
 > | **Fecha** | 2026-11-04; el estado (§3), al día con la 2.0b-78 (2026-11-19) |
 > | **Rama base** | `http`: desde el tag `2.0b-56`; hoy la 2.0b-78 |
-> | **Contexto** | `percepthor-backend/docs/context/cerver-module-context.md` (el estado del módulo, las fases, las versiones y el 502 de gepp) |
-> | **Alcance** | cerver (`/Users/ermiry/Documents/cerver`), pycerver (`/Users/ermiry/Documents/py-cerver`), la imagen devel (`percepthor-devops`) y los servicios de validación (gepp, balance, payloads) |
+> | **Contexto** | el documento de contexto del módulo, fuera de este repositorio (el estado del módulo, las fases, las versiones y el 502 de un servicio de producción) |
+> | **Alcance** | cerver, pycerver, la imagen devel de los servicios y los servicios de validación (los servicios que usan cerver) |
 
 Las citas `archivo:línea` son relativas a `src/cerver/` salvo que se indique otra cosa, y corresponden al estado de la rama
 `http` el 2026-11-04. Hay que re-verificarlas antes de tocar cada zona, porque cada fase mueve las líneas.
@@ -38,56 +38,53 @@ Principios que guían cada fase:
 
 ## 2. Necesidades del sistema que fijan la prioridad
 
-cerver sostiene todo el backend de Percepthor por pycerver (ctypes sobre `/usr/local/lib/libcerver.so`). Todos los
-servicios se configuran igual: `cerver_create_web`, `cerver_set_receive_buffer_size`, `cerver_set_thpool_n_threads`,
-`cerver_set_handler_type (THREADS)`, `cerver_set_reusable_address_flags`, uploads a `/var/uploads` (tmpfs) y el árbol de
-rutas con auth custom (libauth). Ver por ejemplo `gepp-service/service/service.py:175-230`.
+cerver sostiene los servicios de producción que lo usan por pycerver (ctypes sobre `/usr/local/lib/libcerver.so`).
+Todos los servicios se configuran igual: `cerver_create_web`, `cerver_set_receive_buffer_size`,
+`cerver_set_thpool_n_threads`, `cerver_set_handler_type (THREADS)`, `cerver_set_reusable_address_flags`, uploads a
+`/var/uploads` (tmpfs) y el árbol de rutas con auth custom (una librería de auth de los servicios).
 
 | Servicio | Tráfico | Lo que exige a cerver |
 |---|---|---|
-| **gepp-service** (`:5060`, 2 réplicas, 32 hilos / cola 64) | Multipart de fotos (`refris/upload` con 1–6 JPEG de 21–44 KB, `censos/v2/upload`). Meta GEPP: 250 k tiendas por semana, 3.5 subidas/s en el pico de 4 h, 7/s de holgura, `breakpoint` hasta 28/s | multipart confiable, nada de RST bajo concurrencia, poca latencia de cerver (el GIL ya serializa a los 32 hilos) |
-| **payloads-service** (`:5032`, 16 hilos / cola 32, **buffer 16384**) | Payloads de encuestas: `/upload` de un solo envío, o por chunks `/upload/start` → `/chunk` → `/end`. Una encuesta abandonada deja ~20 MB | bodies grandes y multipart con muchas partes. Es el servicio con el buffer más grande "porque así funciona" |
-| **balance-service** (`:6000`, 2 réplicas, **64 hilos / cola 128**) | Proxy de inferencia: reenvía el multipart del cliente a los thors on-prem o a la nube, con timeouts de hasta 180 s | hilos ocupados mucho tiempo: el pool se agota y entonces cerver crea hilos desprendidos sin límite (§4.3) |
-| nginx 1.31.6 delante de todos | HTTP/1.1 hacia los upstreams, **reutiliza conexiones**. `client_max_body_size` de 16M (gepp) y 64M (payloads) | `Connection: close` correcto hoy, keep-alive real mañana |
+| **Un servicio de fotos** (2 réplicas, 32 hilos / cola 64) | Multipart de fotos (1–6 JPEG de 21–44 KB por subida). Meta: 3.5 subidas/s en el pico de 4 h, 7/s de holgura, `breakpoint` hasta 28/s | multipart confiable, nada de RST bajo concurrencia, poca latencia de cerver (el GIL ya serializa a los 32 hilos) |
+| **Un servicio de encuestas** (16 hilos / cola 32, **buffer 16384**) | Las respuestas de las encuestas: `/upload` de un solo envío, o por chunks `/upload/start` → `/chunk` → `/end`. Una encuesta abandonada deja ~20 MB | bodies grandes y multipart con muchas partes. Es el servicio con el buffer más grande "porque así funciona" |
+| **Un proxy de inferencia** (2 réplicas, **64 hilos / cola 128**) | Reenvía el multipart del cliente a los servidores de inferencia, con timeouts de hasta 180 s | hilos ocupados mucho tiempo: el pool se agota y entonces cerver crea hilos desprendidos sin límite (§4.3) |
+| nginx 1.31.6 delante de todos | HTTP/1.1 hacia los upstreams, **reutiliza conexiones**. `client_max_body_size` de 16M (fotos) y 64M (encuestas) | `Connection: close` correcto hoy, keep-alive real mañana |
 
-**La configuración de `CERVER_RECEIVE_BUFFER_SIZE` / `CERVER_POOL_THREADS` / `CERVER_CONNECTION_QUEUE`**, por compose
-(en `percepthor-backend/` salvo que se indique otra cosa):
+**La configuración de `CERVER_RECEIVE_BUFFER_SIZE` / `CERVER_POOL_THREADS` / `CERVER_CONNECTION_QUEUE`** en los
+servicios que usan cerver:
 
-| Compose | Servicios | Buffer / hilos / cola |
+| Despliegue | Servicios | Buffer / hilos / cola |
 |---|---|---|
-| `docker-compose.yml` (prod) | la mayoría | 8192 / 8 / 8 |
-| | payloads, surveys | 16384 / 16 / 32 |
-| | exports | 16384 / 4 / 8 |
-| | auth, images, results | 8192 / 32 / 64 |
-| | controller, recon | 8192 / 32 / 32 |
-| `docker-compose.test.yml` | todos | 8192 / 4 / 4 |
-| `docker-compose.dev.yml`, `.devel.yml` | todos | 4096 / 4 / 4 |
-| `docker-compose.clients.yml` (prod) | gepp | 8192 / 32 / 64 |
-| `docker-compose.balance.yml` (prod) | balance | 8192 / 64 / 128 |
-| `docker-compose.fifco.yml` | fifco-payloads | 16384 / 16 / 32 |
-| `docker-compose.core.yml` | optical | 16384 / 8 / 8 |
-| `docker-compose.recon.yml` | recon | 4096 / 8–16 / igual |
-| `*/tests/Dockerfile` | todas las suites | 4096 / 4 / 4 |
+| producción | la mayoría | 8192 / 8 / 8 |
+| | los de encuestas | 16384 / 16 / 32 |
+| | los de exportaciones | 16384 / 4 / 8 |
+| | los de auth, imágenes y resultados | 8192 / 32 / 64 |
+| | otros dos | 8192 / 32 / 32 |
+| test | todos | 8192 / 4 / 4 |
+| dev y devel | todos | 4096 / 4 / 4 |
+| producción | el de fotos | 8192 / 32 / 64 |
+| producción | el proxy de inferencia | 8192 / 64 / 128 |
+| | otro de encuestas | 16384 / 16 / 32 |
+| | uno de visión | 16384 / 8 / 8 |
+| | uno de reconocimiento | 4096 / 8–16 / igual |
+| las suites | todas | 4096 / 4 / 4 |
 
-- El commit `d4590b5` del backend (2022-11-23, "Refactored production services custom receive buffer size") subió 31
+- Un commit de los servicios (2022-11-23, "Refactored production services custom receive buffer size") subió 31
   servicios de 4096 a 8192 y uno a 16384, sin dejar razón escrita.
 - **La razón real está en §4.1.** No existe un valor correcto: el bug depende de dónde se parte la petición entre
   `recv ()`, y eso lo decide la red, no el buffer.
 
-**Problemas de cerver que el backend ya documentó** (en `percepthor-backend/docs/`):
+**Problemas de cerver que los servicios ya documentaron** (en sus documentos, fuera de este repositorio):
 - Uploads truncados cuando se llena el tmpfs: cerver reporta éxito y `saved_filename`. Los servicios comparan contra
-  `http_multi_part_get_total_wrote`. Ver `context/payloads-uploads-recovery-module-context.md` §5 y
-  `operations/uploads-maintenance.md`.
+  `http_multi_part_get_total_wrote`.
 - Apagado: el handler de SIGTERM puede no correr mientras `cerver_start` bloquea, y `cerver_shutdown` no espera a los
-  handlers en curso. Ver `context/client-rolling-deploy-session-context.md`.
-- Agotamiento del pool por handlers síncronos de 15–25 s. Ver `context/client-findings-module-context.md` §3.8.
-- La trampa del orden de rutas: `:id/{literal}` hace match con cualquier primer segmento. Ver
-  `context/virtual-cycles-session-context.md:542`.
+  handlers en curso.
+- Agotamiento del pool por handlers síncronos de 15–25 s.
+- La trampa del orden de rutas: `:id/{literal}` hace match con cualquier primer segmento.
 - Multipart:
-  - `content_type` siempre es None (`backlog/modules-service-tests-findings.md:21`);
+  - `content_type` siempre es None;
   - `mpart_has_field` reinicia el iterador;
-  - los validadores `validate_mparts_*` y `validate_query_*` caen al default en silencio y no reciben `errors`
-    (`backlog/payloads-service-tests-findings.md` §2–3).
+  - los validadores `validate_mparts_*` y `validate_query_*` caen al default en silencio y no reciben `errors`.
 
 ## 3. Estado actual (rama `http`)
 
@@ -121,14 +118,14 @@ El detalle de cada beta, en su `CHANGELOG.md` y en `incompatibilities.md`.
 
 Lo de abajo es el estado como se escribió en cada fase.
 
-**2026-11-06: la Fase 3 y la suite de tests se publicaron en la Beta 2.0b-59**, con la migración de gepp, balance,
-payloads y tickets validada en test (§4.3.4). La Beta 2.0b-60 publicó la Fase 3b (§4.3.5), sin WebSocket, y los
+**2026-11-06: la Fase 3 y la suite de tests se publicaron en la Beta 2.0b-59**, con la migración de cuatro de los
+servicios que usan cerver validada en test (§4.3.4). La Beta 2.0b-60 publicó la Fase 3b (§4.3.5), sin WebSocket, y los
 arreglos de CI de 2.0b-59 (el crecimiento geométrico de `String` y la reserva del body).
 
 **2026-11-08: la Beta 2.0b-61** (§4.3.6) trae los tres arreglos que no necesitan el event loop: el 500 de un handler
 sin respuesta, la espera con `poll` en un socket no bloqueante lleno y la secuencia de los uploads; además, `gcc:16.2`
 en los Dockerfiles. La Fase 4 pasó a ser la línea 2.1 (`nightly`), que nace de `http` después de esta beta. El
-detalle está en `percepthor-backend/docs/context/cerver-http-module-context.md`.
+detalle está en el documento de contexto del módulo http, fuera de este repositorio.
 
 - **Rutas:**
   - árbol radix (`http/tree.c`) compilado en `cerver_start`, con prioridad estático > parámetro > comodín;
@@ -140,7 +137,7 @@ detalle está en `percepthor-backend/docs/context/cerver-http-module-context.md`
   - política del `/` final;
   - `max_body` por endpoint.
 - **Rendimiento:**
-  - match sin asignaciones (~40 ns contra ~180–230 ns con las rutas reales de gepp e indicators);
+  - match sin asignaciones (~40 ns contra ~180–230 ns con las rutas reales de dos servicios de producción);
   - lookup de cabeceras por hash;
   - cabeceras custom en la arena;
   - respuestas con un solo `sendmsg`.
@@ -183,7 +180,7 @@ El estado previo a las Fases 0 y 1:
 | **Lock de `pool_push`.** `dlist_end ()` se leía fuera del mutex que protege la inserción | `collections/pool.c:99-115` | arreglo definitivo |
 | Instrumentación `CERVER_DIAGNOSTICS` | `cerver.c`, `connection.c`, `handler.c`, `http/http.c`, `http/response.c` | provisional: se integra en la Fase 0 |
 
-Validado en test con `gepp-service:devel`: el reproductor pasó de 2–3 % de 502 a 0 de 640, y `peak` de 0.90 % de
+Validado en test con la imagen devel de un servicio de producción: el reproductor pasó de 2–3 % de 502 a 0 de 640, y `peak` de 0.90 % de
 errores a 0 de 12,610.
 
 ---
@@ -196,7 +193,7 @@ Cada fase cierra con:
 3. los bindings de pycerver al día (§4.6);
 4. la validación devel en test (§6);
 5. el commit dedicado de versión ("Updated version to Beta 2.0b-N") con su `CHANGELOG.md`;
-6. un documento de contexto en `percepthor-backend/docs/context/`.
+6. un documento de contexto, fuera de este repositorio.
 
 ### 4.0 Fase 0 — Integración y base de pruebas
 
@@ -220,7 +217,7 @@ errores reales se loguean siempre. Se quita el prefijo `[DIAGNOSTICS]` y se usa 
 | `http/http.c` (`http_receive_handle`) | `parser error` | siempre, fusionado con el `cerver_log_error` existente en una línea (n parsed, received, `http_errno_name`, descripción, status) |
 | `http/response.c` (`http_response_send_actual`) | `send () failed` | siempre (warning, con errno y bytes pendientes) |
 
-Además, `percepthor-devops/Dockerfile.devel` pasa su `CERVER_DEFINES` por omisión a `-D _GNU_SOURCE`.
+Además, el `Dockerfile.devel` de la imagen de los servicios pasa su `CERVER_DEFINES` por omisión a `-D _GNU_SOURCE`.
 
 **0.2 Tests.**
 - **El test del arreglo de `pool_push`:** un `test/collections/pool.c` nuevo con N hilos haciendo `pool_push` /
@@ -245,8 +242,8 @@ Además, `percepthor-devops/Dockerfile.devel` pasa su `CERVER_DEFINES` por omisi
 - `build.yml` corre `make test` en modo development; agregar `TYPE=test`.
 
 **0.4 pycerver y la cadena devel.**
-- `percepthor-devops/Dockerfile.devel`: `pip install` desde `--build-context pycerver=/Users/ermiry/Documents/py-cerver`
-  en lugar de `pycerver==0.9.8`. `devel.sh` agrega `PYCERVER_DIR`.
+- El `Dockerfile.devel` de la imagen de los servicios: `pip install` desde un `--build-context pycerver` con la copia
+  local de pycerver en lugar de `pycerver==0.9.8`. `devel.sh` agrega `PYCERVER_DIR`.
 - **Auditoría de bindings.** Hay unas 50 funciones `http_*` exportadas sin binding, por ejemplo:
   - `http_cerver_auth_generate_jwt`, `_validate_jwt`, `_load_key`;
   - `http_response_add_custom_header`;
@@ -260,13 +257,13 @@ Además, `percepthor-devops/Dockerfile.devel` pasa su `CERVER_DEFINES` por omisi
     `cerver_set_receive_buffer_size` recibe `size_t`.
   - Si falta un símbolo, ctypes falla al importar. Por eso se verifica con `python -c "import cerver, cerver.http"`
     dentro de la imagen.
-- Nuevos `payloads-service/Dockerfile.devel` y `devel.sh` (submódulo en `percepthor-backend/payloads-service`), con el
-  patrón de gepp, y su override de compose en test.
+- Nuevos `Dockerfile.devel` y `devel.sh` del servicio de encuestas, con el patrón del servicio de fotos, y su override
+  de compose en test.
 
 **Criterio de salida:**
 - `test/run.sh` en verde con gcc 13 y con ASan;
 - las tres imágenes devel construidas;
-- gepp validado de nuevo (sin regresión del 502);
+- el servicio de fotos validado de nuevo (sin regresión del 502);
 - bump a **2.0b-57**.
 
 ### 4.1 Fase 1 — Correctitud HTTP: el bug del body y la seguridad
@@ -355,13 +352,13 @@ cerver suponen que cada llamada trae el token completo:
 - cada límite con su código;
 - multipart con el boundary partido.
 
-**Criterio de salida:** el escenario de payloads de §6 pasa con buffers de 1024, 4096, 8192 y 16384 bytes.
+**Criterio de salida:** el escenario de encuestas de §6 pasa con buffers de 1024, 4096, 8192 y 16384 bytes.
 
 ### 4.2 Fase 2 — Concurrencia incremental (sobre el modelo actual)
 
 **Estado (2026-11-05): implementada y validada.**
 
-- La evidencia y las decisiones están en `percepthor-backend/docs/context/cerver-module-context.md` §3.5.
+- La evidencia y las decisiones están en el documento de contexto del módulo, fuera de este repositorio.
 - Los puntos de esta sección describen el código **antes** de la fase.
 - Desviaciones del plan:
   - `job_queue` (los Handlers) conserva su semáforo binario, porque cada cola tiene un solo consumidor;
@@ -373,7 +370,7 @@ cerver suponen que cada llamada trae el token completo:
   `cerver_register_new_connection_normal_web` (`handler.c:2583-2655`).
 - Cada conexión aceptada es un job bloqueante del thpool.
 - **Si `thpool_is_full ()`, se crea un hilo desprendido nuevo** (`handler.c:2598-2615`). No hay tope, así que bajo
-  carga (balance con handlers de 180 s) se crean hilos sin límite, con stacks de 8 MB.
+  carga (el proxy de inferencia con handlers de 180 s) se crean hilos sin límite, con stacks de 8 MB.
 - Cada petición hace unos 15 `malloc`: Connection, ConnectionStats y sus dos `packets_per_type`, CerverReceive,
   HttpReceive, `http_parser`, HttpRequest, file stats, Job, las Strings de URL, query y cabeceras, el body y la copia
   de `http_response_compile`.
@@ -469,17 +466,17 @@ listas intrusivas, arenas por petición y locks solo donde de verdad se comparte
 - `pool` y `queue` con 8 hilos × 1 M operaciones;
 - ráfaga de thpool mucho mayor que el número de hilos, y destroy con la cola llena;
 - TSan en todo lo anterior;
-- el escenario de saturación de balance (§6).
+- el escenario de saturación del proxy de inferencia (§6).
 
 **Criterio de salida:**
 - TSan limpio en los unit tests;
-- balance saturado responde 503 en lugar de crear hilos;
+- el proxy de inferencia saturado responde 503 en lugar de crear hilos;
 - `docker stop` drena sin cortar peticiones.
 
 ### 4.3 Fase 3 — Capacidades HTTP, con el registro de rutas como eje
 
-**Estado (2026-11-05): implementada** en cerver, pycerver, pypercepthor y libauth, y **migrados** gepp, balance,
-payloads y tickets (§4.3.4). tickets ya corre en test con la imagen devel; falta validar en test los otros tres.
+**Estado (2026-11-05): implementada** en cerver, pycerver y las librerías de los servicios, y **migrados** cuatro de
+los servicios que usan cerver (§4.3.4). Uno ya corre en test con la imagen devel; falta validar en test los otros tres.
 
 **Alcance real:** el router y su semántica, más las cabeceras zero-copy y el envío con un solo `sendmsg`. Chunked,
 Date / ETag / 304, request id, métricas y WebSocket pasan a la Fase 3b (§4.3.5).
@@ -497,12 +494,12 @@ Date / ETag / 304, request id, métricas y WebSocket pasan a la Fase 3b (§4.3.5
 | OPTIONS / CORS | OPTIONS automático (204 + `Allow`); el preflight CORS por grupo / endpoint es opt-in |
 | Validadores | `objectid`, `int`, `uuid` y custom; un valor rechazado no hace match (404) |
 | Middlewares | `before` / `after` en C y en Python, por cerver, grupo y endpoint |
-| Python | Grupos + funciones y decoradores encima, en pycerver y pypercepthor |
+| Python | Grupos + funciones y decoradores encima, en pycerver y en la librería de los servicios |
 | Archivos | Una palabra por archivo: `tree.c`, `middleware.c`, `validator.c`, `compatibility.c` |
 
 **El diagnóstico de abajo corregido con el código de la Fase 2:**
 - los desbordes de más de 16 segmentos y de más de 8 parámetros ya estaban protegidos;
-- gepp registra 256 rutas (las ~500 son de indicators-service, en 11 top-level);
+- el servicio de fotos registra 256 rutas (las ~500 son de otro servicio, en 11 top-level);
 - `http_route_set_handler` sí se usa (8 llamadas en 6 servicios);
 - las citas de línea se movieron.
 
@@ -524,7 +521,7 @@ Fuentes: `http/route.c`, `include/cerver/http/route.h`, y `http_receive_handle_s
 - **El auth, el modifier y el custom data son de la ruta, no del método.** Para tener el mismo path con métodos de
   distinta configuración hay que crear dos rutas, y entonces la primera registrada tapa a la segunda. Ningún servicio
   usa `http_route_set_handler`.
-  - Esto **no** es una crítica a los paths de la API: endpoints como `POST /refris/:id/delete` son diseño de la API y se
+  - Esto **no** es una crítica a los paths de la API: endpoints como `POST /items/:id/delete` son diseño de la API y se
     respetan. El router nuevo debe soportar cualquier estilo de path.
 - **Sin validaciones al registrar:** no se detectan duplicados ni conflictos de parámetros, no se valida el formato
   (`//`, `/` final, `:` vacío) ni hay verificación al hacer `cerver_start`. Tampoco hay un error de registro que el
@@ -537,14 +534,14 @@ Fuentes: `http/route.c`, `include/cerver/http/route.h`, y `http_receive_handle_s
 **El match en cada petición:**
 - **Es lineal.** Recorre las rutas top-level y, dentro de la cubeta de tokens, todos los hijos con un `strcmp` por
   token.
-  - gepp registra unas 500 rutas bajo una sola top-level.
+  - un servicio de producción registra unas 500 rutas bajo una sola top-level.
   - Cada petición hace además `c_string_split` (`utils/utils.c:324`), con un `strdup` y un `malloc` por segmento.
 - **El prefijo se busca con `strstr` en cualquier posición** (`http/http.c:2539`) y luego se recorta por longitud,
   como si estuviera al inicio:
   - `/x/api/…` hace match con `/api`;
   - `/apiv2/users` hace match con `/api`, porque no se verifica el límite de segmento.
 - **Gana la primera ruta registrada.** Un `*` acepta cualquier segmento y no hay prioridad de estático sobre parámetro.
-  Es la trampa del orden que el backend ya documentó.
+  Es la trampa del orden que los servicios ya documentaron.
 - **`/` final y segmentos vacíos.** `c_string_split` colapsa `//` y descarta el `/` final, así que `/api/` no hace
   match y `/api//users` hace match con `/api/users`.
 - **Métodos:**
@@ -584,7 +581,7 @@ Fuentes: `http/route.c`, `include/cerver/http/route.h`, y `http_receive_handle_s
 
 **Parámetros por nombre:**
 - `http_request_get_param (request, "id")`, además del índice;
-- validadores de tipo opcionales en la ruta (`:id<objectid>`, `:n<int>`), útiles para los ObjectId de Percepthor, que
+- validadores de tipo opcionales en la ruta (`:id<objectid>`, `:n<int>`), útiles para los ObjectId de los servicios, que
   responden 404 o 400 sin llegar al handler.
 
 **Semántica HTTP:**
@@ -602,8 +599,7 @@ Fuentes: `http/route.c`, `include/cerver/http/route.h`, y `http_receive_handle_s
 - **Capa de compatibilidad.** `http_route_create` + `http_route_child_add` (con `:id`) se traducen al árbol nuevo y se
   marcan como obsoletas. Los servicios migran a su ritmo, y la capa se quita en la versión mayor.
   - pycerver expone la API nueva;
-  - el paquete `percepthor` (`percepthor_route_create`, `_action_route_create`, `_role_route_create`) puede registrar
-    auth y custom data por método;
+  - la librería de los servicios (sus funciones `*_route_create`) puede registrar auth y custom data por método;
   - **los paths de la API no se migran.**
 
 **Tests:**
@@ -617,7 +613,7 @@ Fuentes: `http/route.c`, `include/cerver/http/route.h`, y `http_receive_handle_s
   - grupos y herencia;
   - errores de registro;
 - fuzzing de paths;
-- **benchmark de match con las ~500 rutas reales de gepp**, el algoritmo actual contra el árbol.
+- **benchmark de match con las ~500 rutas reales de un servicio de producción**, el algoritmo actual contra el árbol.
 
 #### 4.3.3 El resto de las capacidades HTTP
 
@@ -630,14 +626,12 @@ Lo que entró en la Fase 3:
 - **Respuestas sin copias:** un solo `sendmsg` con la cabecera y el body (un `writev` con `MSG_NOSIGNAL`), en lugar de
   `malloc` + `memcpy`. Las respuestas ya compiladas se envían de su buffer.
 
-#### 4.3.4 La migración de gepp, balance, payloads y tickets (hecha, 2026-11-05)
+#### 4.3.4 La migración de cuatro servicios (hecha, 2026-11-05)
 
-- El registro de sus `service/api/*.py` pasó a grupos + `percepthor_route` (pypercepthor), y salió de `service.py`
-  a `service/api/service.py`. Los handlers, los paths y las respuestas no cambiaron; los parámetros se siguen leyendo
-  por índice y las rutas no usan validadores.
-- **La raíz de un grupo se registra al crearlo**: `percepthor_subgroup_create (api, "refris", REQUEST_METHOD_GET,
-  refris_handler, **settings)` (y lo mismo `percepthor_group_create`), sobre `http_group_root_add (group, method,
-  handler)` en C y `HttpGroup.create / subgroup / root` en pycerver. Nunca un `""` en un `percepthor_route`.
+- El registro de sus rutas pasó a grupos con la librería de los servicios. Los handlers, los paths y las respuestas no
+  cambiaron; los parámetros se siguen leyendo por índice y las rutas no usan validadores.
+- **La raíz de un grupo se registra al crearlo**, con su método y su handler, sobre `http_group_root_add (group,
+  method, handler)` en C y `HttpGroup.create / subgroup / root` en pycerver. Nunca una ruta `""`.
 - **Admin en grupos**: un cerver sin rutas de la API vieja cuelga `cerver/info`, `cerver/stats`,
   `cerver/stats/filesystems` y `cerver/stats/workers` del primer grupo top-level (`http_cerver_admin_group_init`),
   con el auth de admin y no el del grupo; `http_cerver_init_admin_routes` es idempotente (`admin_routes_ready`) y
@@ -647,13 +641,11 @@ Lo que entró en la Fase 3:
 - **La equivalencia la prueba cada servicio**: `tests/routes_expected.py` (método, path, handler, auth/acción,
   multipart) se generó del registro viejo y se cruzó con el árbol que compiló la compat; `tests/unit/test_api_routes.py`
   lo compara contra el árbol real. Verificado con tres mutaciones (un path, un `public`, un duplicado).
-- Las dos rutas duplicadas de payloads pasaron a `:id/status/update/internal` y `dynamic/:id/status/update/internal`,
-  como decían sus comentarios.
-- Las suites se construyen con `PERCEPTHOR_IMAGE=itpercepthor/percepthor:devel ./tests/build.sh` (ARG en
-  `tests/Dockerfile`) hasta publicar pypercepthor 0.7.0 y reconstruir `percepthor:latest`.
+- Las dos rutas duplicadas de un servicio pasaron a `:id/status/update/internal` y
+  `dynamic/:id/status/update/internal`, como decían sus comentarios.
+- Las suites se construyen con la imagen devel de los servicios hasta publicar su librería y reconstruir su imagen.
 - Los otros 41 servicios corren con la capa de compatibilidad.
-- Contexto completo: `percepthor-backend/docs/changelog/cerver-http-history.md` §2 (antes un documento de sesión, ya
-  consolidado).
+- El contexto completo está en la historia del módulo http, fuera de este repositorio.
 
 #### 4.3.5 Fase 3b — Capacidades HTTP restantes (Beta 2.0b-60)
 
@@ -681,7 +673,7 @@ producción, 1.31.6, y la stable), con el upstream en `keepalive`.
   respuestas.
 - **La IP real del cliente** detrás de proxies: `X-Forwarded-For` (de derecha a izquierda) o `X-Real-IP`, solo desde
   un proxy de confianza (`NONE` por default, una lista CIDR, las redes privadas o todos). En el log, con
-  `http_request_get_client_ip`, y libauth la reenvía al servicio de auth.
+  `http_request_get_client_ip`, y la librería de auth de los servicios la reenvía a su servicio de auth.
 - **`Connection: close` se mantiene** hasta el keep-alive de la Fase 4.
 
 #### 4.3.6 Los arreglos sin el event loop (Beta 2.0b-61)
@@ -887,7 +879,7 @@ formas (FIN, RST, half-close y desaparecer), también detrás de nginx con una y
 - los mutantes de cada arreglo;
 - el gate habitual;
 - pycerver 1.1 contra la imagen devel;
-- artemis con gepp, payloads, tickets y balance.
+- el servidor de test con cuatro de los servicios que usan cerver.
 
 #### 4.3.10 El port de la 1.8 completa y los pendientes de la 2.0b-65 (Beta 2.0b-66) — implementado, sin commits
 
@@ -1000,7 +992,7 @@ vendorizado, MIT) encontró:
 
 - `CERVER_PRIVATE` es oculto (`-fvisibility=hidden`); los internos del JSON y del JWT pasan a `CERVER_PRIVATE` o
   `static`.
-- Los `json_*` siguen públicos: libauth los usa.
+- Los `json_*` siguen públicos: la librería de auth de los servicios los usa.
 - Los avisos de licencia de jansson y libjwt.
 
 **Los tests:** cada arreglo con su test visto fallar contra la 2.0b-66; los fuzzers de JWT con HMAC, ES y el round
@@ -1045,7 +1037,7 @@ Las 19 asignaciones de POST JSON de `performance.sh`:
 - **Las issues:** #182 ya lo resolvía la arena del hilo (`http_receive_create_arena`), #328 el pool de `MultiPart`
   (`multi_parts_pool`, con sus campos en búferes fijos) y #145 la `FreeList` de `CerverReceive` (`handler.c`).
 - **El A/B de `jsonp_malloc` no se hizo:** el búfer de `json_dumps ()` sale de `jsonp_strdup ()` y quien lo recibe lo
-  libera con `free ()` (las respuestas, admin, el árbol, auth, libauth y los handlers), así que una caché por clases
+  libera con `free ()` (las respuestas, admin, el árbol, auth, la librería de auth de los servicios y los handlers), así que una caché por clases
   necesita un prefijo de tamaño que rompería esos `free ()`. Queda para el allocator propio del JSON (backlog,
   «Implementaciones propias en lugar de los vendorizados»). Además la Mac estaba cargada por otra sesión: x86 y la
   dispersión de las req/s quedan pendientes.
@@ -1178,7 +1170,7 @@ Es la implementación mayor. Llega cuando las Fases 0–3 estén estables en pro
   - los 47 servicios registran sus rutas con grupos y endpoints;
   - se quitan `http/compatibility.c` y la API `http_route_*` vieja (`HttpRoute`, `http_cerver_route_register`,
     `http_route_child_add`, los params solo por índice);
-  - pycerver y pypercepthor quitan sus bindings viejos (`percepthor_*_route_create`).
+  - pycerver y la librería de los servicios quitan sus bindings viejos (sus `*_route_create`).
 
   En la 3.0 también se puede rediseñar la firma del handler (un contexto único en lugar de `(HttpReceive *,
   HttpRequest *)`), porque todos los servicios se migran a la vez.
@@ -1191,7 +1183,7 @@ Es la implementación mayor. Llega cuando las Fases 0–3 estén estables en pro
   `include/cerver/version.h`, `ARG CERVER_VERSION` del `Dockerfile` y `cerver-install.sh`, y reemplaza
   `CHANGELOG.md`.
 - **Validación devel** en test (§6).
-- **Documento de contexto** en `percepthor-backend/docs/context/`.
+- **Documento de contexto**, fuera de este repositorio.
 
 ### 4.6 Resumen de prioridades
 
@@ -1199,8 +1191,8 @@ Es la implementación mayor. Llega cuando las Fases 0–3 estén estables en pro
 |---|---|---|
 | 1 | Fase 0 | sin tests confiables, ni sanitizers, ni la cadena devel, ninguna otra fase se puede validar |
 | 2 | Fase 1 (body y seguridad) | es el bug que todos los servicios pagan con el buffer, y hay crashes y escrituras remotas |
-| 3 | Fase 2 (thpool, apagado, collections) | balance y los handlers síncronos agotan el pool; el rolling deploy necesita drenado |
-| 4 | Fase 3 (rutas y HTTP) | las ~500 rutas de indicators y las 256 de gepp en match lineal, la trampa del orden, 405 / `PATCH` / `HEAD` |
+| 3 | Fase 2 (thpool, apagado, collections) | el proxy de inferencia y los handlers síncronos agotan el pool; el rolling deploy necesita drenado |
+| 4 | Fase 3 (rutas y HTTP) | las ~500 rutas de un servicio y las 256 de otro en match lineal, la trampa del orden, 405 / `PATCH` / `HEAD` |
 | 4b | Fase 3b (chunked, streaming, `Date`, ETag, compresión, request id, métricas, CORS, la IP real) | lo que completa HTTP/1.1 detrás de nginx antes del event loop |
 | 5 | Fase 4 (event loop) | el techo de rendimiento, cuando lo anterior esté estable |
 
@@ -1271,52 +1263,54 @@ loader JSON, el decoder JWT y el match de rutas.
 
 ## 6. Workflow de validación devel
 
-Es la generalización del workflow con el que se encontró y validó el 502 de gepp.
+Es la generalización del workflow con el que se encontró y validó el 502 de un servicio de producción.
 
 ### 6.1 Imágenes
 
-1. **Base devel, solo local:** `percepthor-devops/devel.sh` → `itpercepthor/percepthor:devel`.
-   - `docker build --platform=linux/amd64` con build contexts `cerver=/Users/ermiry/Documents/cerver`,
-     `auth=/Users/ermiry/Documents/Work/libauth` y (desde la Fase 0) `pycerver=/Users/ermiry/Documents/py-cerver`.
+1. **Base devel, solo local:** el `devel.sh` de la imagen de los servicios construye su imagen base devel.
+   - `docker build --platform=linux/amd64` con build contexts de las copias locales de cerver, de la librería de auth
+     de los servicios y (desde la Fase 0) de pycerver.
    - `Dockerfile.devel` compila cerver con `make TYPE=${CERVER_TYPE} DEFINES="${CERVER_DEFINES}"` (por omisión `beta` y
-     `-D _GNU_SOURCE`; los defines de debug solo para depurar) y libauth con `TYPE=production`, sobre `gcc:13.4`. El
-     runtime es `python:3.12.10-slim-bookworm`.
-2. **Imágenes de servicio:** `FROM itpercepthor/percepthor:devel`, construidas y empujadas desde la Mac con
-   `devel.sh` como `…/<servicio>:devel` en GCP Artifact Registry.
-   - gepp-service y balance-service ya tienen su `Dockerfile.devel` y `devel.sh`.
-   - payloads-service los recibe en la Fase 0.
+     `-D _GNU_SOURCE`; los defines de debug solo para depurar) y la librería de auth con `TYPE=production`, sobre
+     `gcc:13.4`. El runtime es `python:3.12.10-slim-bookworm`.
+2. **Imágenes de servicio:** `FROM` la imagen base devel, construidas y empujadas desde la Mac con `devel.sh` como
+   `…/<servicio>:devel` en el registro de imágenes.
+   - El servicio de fotos y el proxy de inferencia ya tienen su `Dockerfile.devel` y `devel.sh`.
+   - El servicio de encuestas los recibe en la Fase 0.
 
 ### 6.2 Gate local
 
 - Unit tests de cerver en Docker: `make TYPE=test && make TYPE=test test && bash test/run.sh`. Desde la Fase 0, también
   con `SANITIZER=address` y `SANITIZER=thread`.
 - Las suites de cada servicio en su imagen: `tests/build.sh`, luego `./run.sh` (`unit`, `integration`).
-- Para gepp, además: `GEPP_E2E_PHOTOS_DIR=/Users/ermiry/Documents/Work/gepp-service/tests/stress/images ./run.sh e2e`.
+- Para el servicio de fotos, además: su `./run.sh e2e` con un directorio local de fotos.
 - `python -c "import cerver, cerver.http"` en la imagen base.
 
-### 6.3 Despliegue en test (`test.percepthor.com`, host `artemis`)
+### 6.3 Despliegue en test (el servidor de test de los servicios)
 
-- SSH `erick_salas@test.percepthor.com`, `sudo -n` disponible.
-- Autorizado: diagnóstico (logs, contadores, tcpdump, py-spy) y desplegar gepp y balance. **Desplegar payloads
-  requiere autorización explícita.** nginx, la restauración de test y lo demás los decide el usuario.
+- El acceso al servidor de test está en los documentos de los servicios, fuera de este repositorio.
+- Autorizado: diagnóstico (logs, contadores, tcpdump, py-spy) y desplegar el servicio de fotos y el proxy de
+  inferencia. **Desplegar el servicio de encuestas requiere autorización explícita.** nginx, la restauración de test y
+  lo demás los decide el usuario.
 - Por cada réplica, una por una y **sin `sudo`**:
   1. `docker compose -f <compose> [-f <override devel>] pull <réplicas>`
   2. `docker compose -f <compose> [-f <override devel>] up -d --no-deps --wait --wait-timeout 600 <réplica>`
 - Composes:
-  - gepp: `~/percepthor/clients/docker-compose.test.clients.yml`;
-  - balance: `~/percepthor/balance/docker-compose.test.balance.yml` con `docker-compose.test.balance.devel.yml`;
-  - payloads: su compose de test con un override `devel` nuevo, que solo cambia `image`.
-- Confirmar en el log de arranque de cada réplica la configuración de cerver y, en gepp, `STRESS_MODE: True`.
+  - el servicio de fotos: su compose de test;
+  - el proxy de inferencia: su compose de test con su override `devel`;
+  - el servicio de encuestas: su compose de test con un override `devel` nuevo, que solo cambia `image`.
+- Confirmar en el log de arranque de cada réplica la configuración de cerver y, en el servicio de fotos, su modo de
+  estrés.
 
 ### 6.4 Escenarios por servicio
 
 | Servicio | Escenario | Criterio |
 |---|---|---|
-| **gepp** | El reproductor (`burst.py`: 8 hilos con `threading.Barrier`, una `requests.Session` por hilo, `POST /api/gepp/refris/<24 hex>/delete`; 404 = atendida, 502 = reset), por nginx y directo a `gepp-1:5060` | 0 resets |
-| | `tcpdump -i any` en el namespace de la réplica | SYN = POST (una conexión por petición), 0 RST de gepp |
-| | `gepp-service/tests/stress/run.sh peak` (y `headroom`, `breakpoint`, `window` cuando se decida cómo medir la latencia) | 0 errores. p95 del servidor (`server.py` → `peak.performance.json`) ≤ 3 s en refris y ≤ 5 s en censos. Limpieza con `failed 0` |
-| **payloads** | Un cliente que fuerce cortes de `recv`: cabeceras y body en escrituras separadas, `send` de pocos bytes, cabeceras de más de 4 KB, `Transfer-Encoding: chunked`, el flujo `/upload/start` → `/chunk` → `/end` con imágenes reales | antes de la Fase 1 reproduce el bug; después de la Fase 1 pasa **con cualquier `CERVER_RECEIVE_BUFFER_SIZE`** (1024 / 4096 / 8192 / 16384) |
-| **balance** | Saturar el pool con peticiones de larga duración (más concurrencia que hilos más cola) | antes de la Fase 2: medir los hilos desprendidos (`/proc/<pid>/status` `Threads`) y la latencia. Después: el número de hilos queda acotado y el exceso recibe 503 |
+| **El servicio de fotos** | El reproductor (`burst.py`: 8 hilos con `threading.Barrier`, una `requests.Session` por hilo, un `POST …/:id/delete`; 404 = atendida, 502 = reset), por nginx y directo a una réplica | 0 resets |
+| | `tcpdump -i any` en el namespace de la réplica | SYN = POST (una conexión por petición), 0 RST del servicio |
+| | su prueba de estrés `peak` (y `headroom`, `breakpoint`, `window` cuando se decida cómo medir la latencia) | 0 errores. p95 del servidor ≤ 3 s y ≤ 5 s en sus dos subidas. Limpieza con `failed 0` |
+| **El servicio de encuestas** | Un cliente que fuerce cortes de `recv`: cabeceras y body en escrituras separadas, `send` de pocos bytes, cabeceras de más de 4 KB, `Transfer-Encoding: chunked`, el flujo `/upload/start` → `/chunk` → `/end` con imágenes reales | antes de la Fase 1 reproduce el bug; después de la Fase 1 pasa **con cualquier `CERVER_RECEIVE_BUFFER_SIZE`** (1024 / 4096 / 8192 / 16384) |
+| **El proxy de inferencia** | Saturar el pool con peticiones de larga duración (más concurrencia que hilos más cola) | antes de la Fase 2: medir los hilos desprendidos (`/proc/<pid>/status` `Threads`) y la latencia. Después: el número de hilos queda acotado y el exceso recibe 503 |
 | Todos | `docker stop` de una réplica bajo carga | después de la Fase 2: 0 peticiones cortadas, `Done!` en el log |
 
 ### 6.5 Evidencia
@@ -1331,9 +1325,9 @@ Es la generalización del workflow con el que se encontró y validó el 502 de g
 
 ### 6.6 Restauración
 
-- gepp sin modo estrés: `percepthor-backend/deploy/clients.test.sh gepp`.
-- balance sin el override devel.
-- payloads a `:test`.
+- El servicio de fotos sin modo de estrés, con su script de despliegue de test.
+- El proxy de inferencia sin el override devel.
+- El servicio de encuestas a `:test`.
 
 Las decisiones de restauración son del usuario.
 
@@ -1341,9 +1335,9 @@ Las decisiones de restauración son del usuario.
 
 - La Mac no tiene `timeout`: ponerlo solo del lado remoto.
 - La shell remota es zsh: una variable con espacios no se separa en palabras.
-- Separar el despliegue de los pasos posteriores y comprobar el estado con `docker inspect` (un `ssh` de despliegue se
-  quedó colgado una vez).
-- No filtrar contenedores con `grep gepp`: el registry se llama `gepp-300009`.
+- Separar el despliegue de los pasos posteriores y comprobar el estado con `docker inspect` (una conexión remota de
+  despliegue se quedó colgada una vez).
+- No filtrar contenedores con un `grep` del nombre del servicio: el registro de imágenes lleva el mismo nombre.
 - Usar siempre `tcpdump -i any`: el orden de las interfaces cambia al redesplegar.
 - Para contar conexiones reutilizadas, comparar SYN contra POST, no agrupar por puerto.
 - El p95 de Locust desde la Mac incluye la subida por su red (~13 s contra ~1 s en el servidor): juzgar con
@@ -1396,7 +1390,7 @@ Las decisiones de restauración son del usuario.
   - los atómicos se escriben con `__atomic_*`.
 - **Vendorizados** (`http_parser.c`, `http/json/`, `http/jwt/`): no se reestilizan.
 
-### Las adoptadas del backend (`percepthor-backend/docs/conventions/`)
+### Las adoptadas de las convenciones de los servicios
 
 - **Nombres:**
   - palabras completas, sin abreviaturas, en defines, logs, nombres y paths (`SOCKET_DEBUG`, `error_buffer`). Los
@@ -1408,6 +1402,6 @@ Las decisiones de restauración son del usuario.
   - commits con verbo en pasado, sin prefijos, uno por cambio ("Added …", "Fixed …", "Refactored …"), con la línea
     correspondiente en `CHANGELOG.md` **solo** en el commit de versión;
   - nunca se sube la versión sin una instrucción explícita.
-- **Documentación de sesión:** un documento de contexto por sesión en `percepthor-backend/docs/context/` (goal,
+- **Documentación de sesión:** un documento de contexto por sesión, fuera de este repositorio (goal,
   motivación, decisiones, lo encontrado, lo trabajado, cómo seguir, sutilezas y referencias), y este roadmap como plan
   vivo: cada fase actualiza su estado aquí.

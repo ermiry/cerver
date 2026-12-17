@@ -3,6 +3,42 @@
 The changes of each version that can break code, binaries or peers built with the version before it, the newest first.
 Unlike `CHANGELOG.md`, which only has the current version, every entry stays here.
 
+## 2.0b-82 (from 2.0b-81)
+
+The core of the 1.9.5 of `core` (see its entry «1.9.5 (from 1.9.4)» in `incompatibilities.md` of `core`), the parts of
+a multipart without fixed sizes, two content types, the video chunk of each cerver, the whitelist of a cerver for the
+CORS of a response and the errors of OpenSSL of the keys. **The ABI changes:** `MultiPart` has another layout, so an
+app or a binding that reads its fields is built again; the wire does not change.
+
+- **The headers of a part, its filename and the value of a part that is not a file grow in the arena of the request**
+  (`MultiPartText`: `value`, `len` and `size`), without a fixed size: they were cut at 255 bytes in silence (a long
+  `name` or `filename` arrived cut). `MultiPart.headers` is `MultiPartText [MULTI_PART_HEADERS_SIZE]` instead of
+  `HttpHeader`, `filename` and `value` are `MultiPartText` instead of their `char []` and their `filename_len` and
+  `value_len` (the getters return the same: the text, empty if there is none, and its length). `HttpHeader` of the
+  responses does not change.
+- **Each one can take in memory up to the max body size of the request,** `HTTP_CERVER_DEFAULT_MAX_BODY_SIZE` (512 MB)
+  by default; a server that does not need it lowers it with `http_cerver_set_max_body_size ()`. A file part without
+  an uploads path does not keep its data as a value anymore (it kept its first 255 bytes).
+- **The name of a saved file is shortened** to `HTTP_MULTI_PART_SAVED_NAME_MAX_SIZE` (`NAME_MAX` without the room of the
+  number of a name that exists), with its extension when it has up to `HTTP_MULTI_PART_SAVED_EXTENSION_MAX_SIZE` (16)
+  bytes; the sanitized filename and the original one stay whole.
+- **New:** `http_multi_part_get_original_filename ()` and `_len ()`, the filename as the client sent it, without its
+  quotes and not sanitized (`MultiPart.original_filename`).
+- **The params of the `Content-Disposition` of a part follow the `quoted-string` of RFC 7578 and RFC 2183:** a `;` or a
+  `=` inside the quotes does not split them, `\"` is a quote, and only the quotes that delimit a value are removed. A
+  value between apostrophes keeps them (they were removed), and the spaces inside the quotes are kept.
+- **`HTTP_MULTI_PART_FILENAME_SIZE` and `HTTP_MULTI_PART_VALUE_SIZE` are deprecated:** nothing uses them.
+- **New content types:** `HTTP_CONTENT_TYPE_MOV` (`video/quicktime`) and `HTTP_CONTENT_TYPE_MKV` (`video/x-matroska`),
+  at the end of `HTTP_CONTENT_TYPE_MAP` (#374).
+- **New:** `http_cerver_set_video_chunk_size ()` and `HttpCerver.video_chunk_size`, what a range of a video without an
+  end sends, `HTTP_RESPONSE_VIDEO_CHUNK_SIZE` by default (#376). `HttpCerver` grows.
+- **New:** `http_response_add_whitelist_cors_header_from_cerver ()`, with the whitelist of the cerver that is given;
+  `http_response_add_whitelist_cors_header ()` and `http_response_add_whitelist_cors_header_from_origin ()` are
+  deprecated (`DEPRECATED ()`, so their callers get a warning): they take the whitelist of the first HTTP cerver that
+  is alive.
+- **`jwt_key_create ()` releases the errors that OpenSSL leaves in the queue of the thread** when it reads a key, so an
+  invalid key does not leave them in the thread that starts the cerver.
+
 ## 2.0b-81 (from 2.0b-80)
 
 The core of the 1.9.4 of `core`, nothing of HTTP: see the entry «1.9.4 (from 1.9.3)» of `incompatibilities.md` of

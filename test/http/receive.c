@@ -16,6 +16,7 @@
 #include <cerver/connection/end.h>
 #include <cerver/core/cerver.h>
 #include <cerver/core/end.h>
+#include <cerver/files/files.h>
 #include <cerver/handler/handler.h>
 
 #include <cerver/http/core/handler.h>
@@ -107,6 +108,8 @@ typedef struct TestReceiveFile {
 
 	size_t size;
 	char content[TEST_RECEIVE_VALUE_SIZE];
+	char original_filename[TEST_RECEIVE_VALUE_SIZE];
+	char filename[TEST_RECEIVE_VALUE_SIZE];
 	char saved_filename[TEST_RECEIVE_PATH_SIZE];
 
 } TestReceiveFile;
@@ -144,6 +147,7 @@ typedef struct TestReceiveObserved {
 	char param[TEST_RECEIVE_VALUE_SIZE];
 
 	unsigned int n_parts;
+	char part_name[TEST_RECEIVE_VALUE_SIZE];
 	char part_value[TEST_RECEIVE_VALUE_SIZE];
 
 	unsigned int n_files;
@@ -393,6 +397,8 @@ static void test_receive_observe_file (const MultiPart *multi_part) {
 		TestReceiveFile *file = &observed.files[observed.n_files];
 		observed.n_files += 1;
 
+		test_receive_copy_c_string (file->original_filename, http_multi_part_get_original_filename (multi_part));
+		test_receive_copy_c_string (file->filename, http_multi_part_get_filename (multi_part));
 		test_receive_copy_c_string (file->saved_filename, http_multi_part_get_saved_filename (multi_part));
 
 		FILE *saved = fopen (file->saved_filename, "rb");
@@ -415,6 +421,8 @@ static void test_receive_upload_handler (
 		const MultiPart *multi_part = http_request_multi_parts_iter_get_next (request);
 		while (multi_part) {
 			observed.n_parts += 1;
+
+			test_receive_copy (observed.part_name, http_multi_part_get_name (multi_part));
 
 			if (http_multi_part_is_file (multi_part)) test_receive_observe_file (multi_part);
 			else test_receive_copy_c_string (observed.part_value, http_multi_part_get_value (multi_part));
@@ -1783,6 +1791,387 @@ static void test_receive_attribute_without_value (Cerver *cerver) {
 
 }
 
+#define TEST_RECEIVE_PART_REQUEST_SIZE		(1 << 13)
+#define TEST_RECEIVE_PART_BOUNDARY			"----CerverBoundary7MA4YWxk"
+#define TEST_RECEIVE_LONG_PART_SIZE			300
+#define TEST_RECEIVE_PART_CONTENT			"hello"
+
+// literals, so the compiler checks their arguments
+#define TEST_RECEIVE_PART_BODY_FORMAT							\
+	"--" TEST_RECEIVE_PART_BOUNDARY "\r\n"						\
+	"Content-Disposition: form-data; %s\r\n"					\
+	"\r\n"														\
+	"%s\r\n"													\
+	"--" TEST_RECEIVE_PART_BOUNDARY "--\r\n"
+
+#define TEST_RECEIVE_PART_REQUEST_FORMAT						\
+	"POST /test/upload HTTP/1.1\r\n"							\
+	"Host: localhost:8080\r\n"									\
+	"Content-Type: multipart/form-data; boundary=" TEST_RECEIVE_PART_BOUNDARY "\r\n"	\
+	"Content-Length: %d\r\n"									\
+	"\r\n"														\
+	"%s"
+
+// what the checks of the parts expect
+static const char *expected_part_name = NULL;
+static const char *expected_part_value = NULL;
+
+// a request with one part: the params of its Content-Disposition and its content,
+// with the room of its lines besides them
+static char *test_receive_part_request (const char *params, const char *content) {
+
+	const size_t size = strlen (params) + strlen (content) + TEST_RECEIVE_PART_REQUEST_SIZE;
+
+	char *body = (char *) calloc (size, sizeof (char));
+	char *request = (char *) calloc (size, sizeof (char));
+	test_check_ptr (body);
+	test_check_ptr (request);
+
+	const int body_len = snprintf (body, size, TEST_RECEIVE_PART_BODY_FORMAT, params, content);
+
+	(void) snprintf (request, size, TEST_RECEIVE_PART_REQUEST_FORMAT, body_len, body);
+
+	free (body);
+
+	return request;
+
+}
+
+// a text of that size, all with the same byte
+static char *test_receive_long_text (const char byte, const size_t size) {
+
+	char *text = (char *) calloc (size + 1, sizeof (char));
+	test_check_ptr (text);
+
+	(void) memset (text, byte, size);
+
+	return text;
+
+}
+
+static void test_receive_check_part_name (void) {
+
+	test_receive_expect (test_receive_status_is ("200"));
+	test_receive_expect (observed.n_handled == 1);
+	test_receive_expect (observed.n_parts == 1);
+	test_receive_expect (!strcmp (observed.part_name, expected_part_name));
+	test_receive_expect (!strcmp (observed.part_value, expected_part_value));
+
+}
+
+// a value part with that name and that value, whole, split at every byte and byte by byte
+static void test_receive_part_value_case (
+	Cerver *cerver, const char *case_name, const char *name, const char *value
+) {
+
+	char params[TEST_RECEIVE_PART_REQUEST_SIZE] = { 0 };
+	(void) snprintf (params, TEST_RECEIVE_PART_REQUEST_SIZE, "name=\"%s\"", name);
+
+	char *request = test_receive_part_request (params, value);
+
+	expected_part_name = name;
+	expected_part_value = value;
+	test_receive_every_split (cerver, case_name, request, strlen (request), test_receive_check_part_name);
+
+	free (request);
+
+}
+
+static void test_receive_part_name_case (
+	Cerver *cerver, const char *case_name, const char *name
+) {
+
+	test_receive_part_value_case (cerver, case_name, name, TEST_RECEIVE_PART_CONTENT);
+
+}
+
+// the header of a part was cut at 255 bytes in silence, so a long name arrived cut;
+// a name in UTF-8 arrives byte by byte, without a normalization (NFC and NFD stay different)
+static void test_receive_part_headers (Cerver *cerver) {
+
+	char *long_name = test_receive_long_text ('n', TEST_RECEIVE_LONG_PART_SIZE);
+
+	test_receive_part_name_case (cerver, "a part with a name longer than 256 bytes", long_name);
+
+	test_receive_part_name_case (
+		cerver, "a part with a name in UTF-8 NFC", "Nombre del ni" "\xc3\xb1" "o"
+	);
+
+	test_receive_part_name_case (
+		cerver, "a part with a name in UTF-8 NFD", "Nombre del nin" "\xcc\x83" "o"
+	);
+
+	free (long_name);
+
+}
+
+// the params of the Content-Disposition were split at every ';' and '=', without the quoted-string of
+// RFC 7578 / RFC 2183, and the quotes and the apostrophes at their ends were removed
+static void test_receive_part_quoted_params (Cerver *cerver) {
+
+	test_receive_part_name_case (cerver, "a part with a name with a semicolon", "a;b");
+
+	test_receive_part_name_case (cerver, "a part with a name with an equals sign", "a=b");
+
+	test_receive_part_name_case (cerver, "a part with a name between apostrophes", "'quoted'");
+
+	char params[TEST_RECEIVE_PART_REQUEST_SIZE] = { 0 };
+	(void) snprintf (params, TEST_RECEIVE_PART_REQUEST_SIZE, "%s", "name=\"say \\\"hi\\\"\"");
+
+	char *request = test_receive_part_request (params, TEST_RECEIVE_PART_CONTENT);
+
+	expected_part_name = "say \"hi\"";
+	expected_part_value = TEST_RECEIVE_PART_CONTENT;
+	test_receive_every_split (
+		cerver, "a part with a name with escaped quotes", request, strlen (request), test_receive_check_part_name
+	);
+
+	free (request);
+
+}
+
+// the value of a part that is not a file was cut at 255 bytes in silence
+static void test_receive_part_long_value (Cerver *cerver) {
+
+	char *long_value = test_receive_long_text ('v', TEST_RECEIVE_LONG_PART_SIZE);
+
+	test_receive_part_value_case (cerver, "a part with a value longer than 256 bytes", "field", long_value);
+
+	free (long_value);
+
+}
+
+#define TEST_RECEIVE_PART_EXTENSION			".txt"
+
+static const char *expected_part_original_filename = NULL;
+static const char *expected_part_filename = NULL;
+static const char *expected_saved_extension = NULL;
+
+// the name of a saved file, the last component of its path
+static const char *test_receive_saved_name (const char *saved_filename) {
+
+	const char *slash = strrchr (saved_filename, '/');
+
+	return slash ? (slash + 1) : saved_filename;
+
+}
+
+static bool test_receive_ends_with (const char *text, const char *end) {
+
+	const size_t text_len = strlen (text);
+	const size_t end_len = strlen (end);
+
+	return (text_len >= end_len) && !strcmp (text + (text_len - end_len), end);
+
+}
+
+static void test_receive_check_part_file (void) {
+
+	test_receive_expect (test_receive_status_is ("200"));
+	test_receive_expect (observed.n_handled == 1);
+	test_receive_expect (observed.n_files == 1);
+	test_receive_expect (!strcmp (observed.files[0].original_filename, expected_part_original_filename));
+	test_receive_expect (!strcmp (observed.files[0].filename, expected_part_filename));
+	test_receive_expect (!strcmp (observed.files[0].content, TEST_RECEIVE_PART_CONTENT));
+
+	const char *saved_name = test_receive_saved_name (observed.files[0].saved_filename);
+	test_receive_expect (strlen (saved_name) > 0);
+	test_receive_expect (strlen (saved_name) <= HTTP_MULTI_PART_SAVED_NAME_MAX_SIZE);
+	test_receive_expect (!expected_saved_extension || test_receive_ends_with (saved_name, expected_saved_extension));
+
+	test_receive_expect (test_receive_uploads_count () == 0);
+
+}
+
+// a file part with that filename, whole, split at every byte and byte by byte;
+// its sanitized filename is the same one when sanitized is NULL
+static void test_receive_part_sanitized_file_case (
+	Cerver *cerver, const char *case_name,
+	const char *filename, const char *sanitized, const char *saved_extension
+) {
+
+	char params[TEST_RECEIVE_PART_REQUEST_SIZE] = { 0 };
+	(void) snprintf (params, TEST_RECEIVE_PART_REQUEST_SIZE, "name=\"file\"; filename=\"%s\"", filename);
+
+	char *request = test_receive_part_request (params, TEST_RECEIVE_PART_CONTENT);
+
+	expected_part_original_filename = filename;
+	expected_part_filename = sanitized ? sanitized : filename;
+	expected_saved_extension = saved_extension;
+	test_receive_every_split (cerver, case_name, request, strlen (request), test_receive_check_part_file);
+
+	free (request);
+
+}
+
+static void test_receive_part_file_case (
+	Cerver *cerver, const char *case_name, const char *filename, const char *saved_extension
+) {
+
+	test_receive_part_sanitized_file_case (cerver, case_name, filename, NULL, saved_extension);
+
+}
+
+// the sanitized filename was cut at 255 bytes in silence; now it is whole,
+// and only the name of the saved file is shortened to fit in the file system
+// (with its extension when it is short, and without failing when the extension is huge)
+static void test_receive_part_long_filename (Cerver *cerver) {
+
+	char *name = test_receive_long_text ('f', TEST_RECEIVE_LONG_PART_SIZE);
+
+	char filename[TEST_RECEIVE_PART_REQUEST_SIZE] = { 0 };
+	(void) snprintf (filename, TEST_RECEIVE_PART_REQUEST_SIZE, "%s" TEST_RECEIVE_PART_EXTENSION, name);
+
+	test_receive_part_file_case (
+		cerver, "a file with a filename longer than 256 bytes", filename, TEST_RECEIVE_PART_EXTENSION
+	);
+
+	(void) snprintf (filename, TEST_RECEIVE_PART_REQUEST_SIZE, "a.%s", name);
+
+	test_receive_part_file_case (cerver, "a file with an extension longer than 256 bytes", filename, NULL);
+
+	free (name);
+
+}
+
+// the filename as the client sent it is kept, byte by byte: only the saved name is sanitized
+// (the sanitize removes the space and every byte that is not ASCII, so NFC and NFD end different)
+static void test_receive_part_original_filename (Cerver *cerver) {
+
+	test_receive_part_sanitized_file_case (
+		cerver, "a file with a filename in UTF-8 NFC",
+		"analcoh" "\xc3\xb3" "licos final" TEST_RECEIVE_PART_EXTENSION,
+		"analcohlicosfinal" TEST_RECEIVE_PART_EXTENSION, TEST_RECEIVE_PART_EXTENSION
+	);
+
+	test_receive_part_sanitized_file_case (
+		cerver, "a file with a filename in UTF-8 NFD",
+		"analcoho" "\xcc\x81" "licos final" TEST_RECEIVE_PART_EXTENSION,
+		"analcoholicosfinal" TEST_RECEIVE_PART_EXTENSION, TEST_RECEIVE_PART_EXTENSION
+	);
+
+}
+
+#define TEST_RECEIVE_SANITIZE_LONG_REPEATS		100
+#define TEST_RECEIVE_SANITIZE_HUGE_SIZE			(1 << 20)
+#define TEST_RECEIVE_SANITIZE_SECONDS			2
+#define TEST_RECEIVE_NANOSECONDS				1000000000.0
+
+// the sanitized filename that files_sanitize_filename () gives, with the name of a part that ends empty
+static char *test_receive_sanitized (const char *filename) {
+
+	char *sanitized = strdup (filename);
+	test_check_ptr (sanitized);
+
+	files_sanitize_filename (sanitized);
+
+	if (!sanitized[0] || !strcmp (sanitized, ".") || !strcmp (sanitized, "..")) {
+		free (sanitized);
+		sanitized = strdup (HTTP_MULTI_PART_DEFAULT_FILENAME);
+		test_check_ptr (sanitized);
+	}
+
+	return sanitized;
+
+}
+
+static void test_receive_sanitize_parity_case (
+	Cerver *cerver, const char *case_name, const char *filename
+) {
+
+	char *sanitized = test_receive_sanitized (filename);
+
+	test_receive_part_sanitized_file_case (cerver, case_name, filename, sanitized, NULL);
+
+	free (sanitized);
+
+}
+
+// the sanitize of the filename of a part is its own one, in one pass, so it must remove the same bytes
+// as files_sanitize_filename ()
+static void test_receive_sanitize_parity (Cerver *cerver) {
+
+	test_receive_sanitize_parity_case (cerver, "the sanitize of an ASCII filename", "Report_2026-12.final.pdf");
+
+	test_receive_sanitize_parity_case (
+		cerver, "the sanitize of a filename in UTF-8 NFC", "analcoh" "\xc3\xb3" "licos final.txt"
+	);
+
+	test_receive_sanitize_parity_case (
+		cerver, "the sanitize of a filename in UTF-8 NFD", "analcoho" "\xcc\x81" "licos final.txt"
+	);
+
+	test_receive_sanitize_parity_case (
+		cerver, "the sanitize of a filename with only bytes that are removed", "\xc3\xb3" " " "\xcc\x81" "!?"
+	);
+
+	test_receive_sanitize_parity_case (
+		cerver, "the sanitize of a filename with punctuation", "a!b@c#d$e%f^g&h(i)j+k,l~m.txt"
+	);
+
+	char *long_name = (char *) calloc ((TEST_RECEIVE_SANITIZE_LONG_REPEATS * 3) + 1, sizeof (char));
+	test_check_ptr (long_name);
+	for (unsigned int idx = 0; idx < TEST_RECEIVE_SANITIZE_LONG_REPEATS; idx++) {
+		(void) strcat (long_name, "a" "\xc3\xa9");
+	}
+
+	test_receive_sanitize_parity_case (cerver, "the sanitize of a long filename", long_name);
+
+	free (long_name);
+
+}
+
+static double test_receive_seconds (const struct timespec *start, const struct timespec *end) {
+
+	return (double) (end->tv_sec - start->tv_sec)
+		+ ((double) (end->tv_nsec - start->tv_nsec) / TEST_RECEIVE_NANOSECONDS);
+
+}
+
+// a filename of 1 MB of bytes that are removed: files_sanitize_filename () moves the rest of the name
+// for each byte that it removes, so it took a quadratic time (the sanitize of a part only saw 255 bytes before)
+static void test_receive_sanitize_huge_filename (Cerver *cerver) {
+
+	char *params = (char *) calloc (TEST_RECEIVE_SANITIZE_HUGE_SIZE + TEST_RECEIVE_PART_REQUEST_SIZE, sizeof (char));
+	test_check_ptr (params);
+
+	(void) strcpy (params, "name=\"file\"; filename=\"");
+	(void) memset (params + strlen (params), '!', TEST_RECEIVE_SANITIZE_HUGE_SIZE);
+	(void) strcat (params, TEST_RECEIVE_PART_EXTENSION "\"");
+
+	char *request = test_receive_part_request (params, TEST_RECEIVE_PART_CONTENT);
+
+	struct timespec start = CERVER_ZERO_INITIALIZER;
+	struct timespec end = CERVER_ZERO_INITIALIZER;
+	(void) clock_gettime (CLOCK_MONOTONIC, &start);
+
+	test_receive_whole_case (cerver, "a file with a filename of 1 MB that is removed", request);
+
+	(void) clock_gettime (CLOCK_MONOTONIC, &end);
+
+	test_receive_expect (test_receive_status_is ("200"));
+	test_receive_expect (observed.n_files == 1);
+	test_receive_expect (!strcmp (observed.files[0].filename, TEST_RECEIVE_PART_EXTENSION));
+	test_receive_expect (
+		test_receive_seconds (&start, &end) < (double) (TEST_RECEIVE_SANITIZE_SECONDS * test_time_scale ())
+	);
+
+	free (request);
+	free (params);
+
+}
+
+// a filename with a ';' arrived cut at it
+static void test_receive_part_quoted_filename (Cerver *cerver) {
+
+	test_receive_part_sanitized_file_case (
+		cerver, "a file with a filename with a semicolon",
+		"first;second" TEST_RECEIVE_PART_EXTENSION,
+		"firstsecond" TEST_RECEIVE_PART_EXTENSION, TEST_RECEIVE_PART_EXTENSION
+	);
+
+}
+
 // a request with a bearer of up to HTTP_JWT_BEARER_SIZE
 #define TEST_RECEIVE_BEARER_REQUEST_SIZE	(1 << 14)
 #define TEST_RECEIVE_JWT_EXPIRED_SECONDS	3600
@@ -2654,6 +3043,14 @@ void http_tests_receive (void) {
 	test_receive_dirname_with_uploads_path (cerver);
 	test_receive_default_dirnames (cerver);
 	test_receive_attribute_without_value (cerver);
+	test_receive_part_headers (cerver);
+	test_receive_part_long_value (cerver);
+	test_receive_part_long_filename (cerver);
+	test_receive_part_original_filename (cerver);
+	test_receive_part_quoted_params (cerver);
+	test_receive_part_quoted_filename (cerver);
+	test_receive_sanitize_parity (cerver);
+	test_receive_sanitize_huge_filename (cerver);
 	test_receive_upload_error (cerver);
 	test_receive_foreign_files (cerver);
 	test_receive_empty_generated_filename (cerver);

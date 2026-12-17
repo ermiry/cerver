@@ -468,9 +468,18 @@ static u8 http_response_add_whitelisted_origin (
 }
 
 // works like http_response_add_cors_header () but first
-// checks if the domain matches any entry in the whitelist of the producer cerver
+// checks if the domain matches any entry in the whitelist of the cerver
 // returns 0 on success, 1 on error
-u8 http_response_add_whitelist_cors_header (
+u8 http_response_add_whitelist_cors_header_from_cerver (
+	HttpResponse *response, const HttpCerver *http_cerver, const char *domain
+) {
+
+	return http_response_add_whitelisted_origin (response, http_cerver, domain);
+
+}
+
+// the whitelist of the producer cerver, that is not released while it is read
+static u8 http_response_add_producer_whitelisted_origin (
 	HttpResponse *response, const char *domain
 ) {
 
@@ -484,13 +493,24 @@ u8 http_response_add_whitelist_cors_header (
 
 }
 
+// works like http_response_add_cors_header () but first
+// checks if the domain matches any entry in the whitelist of the producer cerver
+// returns 0 on success, 1 on error
+u8 http_response_add_whitelist_cors_header (
+	HttpResponse *response, const char *domain
+) {
+
+	return http_response_add_producer_whitelisted_origin (response, domain);
+
+}
+
 // works like http_response_add_whitelist_cors_header ()
 // but takes a HttpOrigin instead of a c string
 u8 http_response_add_whitelist_cors_header_from_origin (
 	HttpResponse *response, const HttpOrigin *origin
 ) {
 
-	return origin ? http_response_add_whitelist_cors_header (
+	return origin ? http_response_add_producer_whitelisted_origin (
 		response, origin->value
 	) : 1;
 
@@ -2439,11 +2459,11 @@ static u8 http_response_handle_video_unsatisfiable (
 
 }
 
-// bytes=N- sends at most HTTP_RESPONSE_VIDEO_CHUNK_SIZE bytes, and never after the last one of the video
-static void http_response_video_range_open (BytesRange *bytes_range) {
+// bytes=N- sends at most the video chunk size of the cerver bytes, and never after the last one of the video
+static void http_response_video_range_open (BytesRange *bytes_range, const size_t chunk_size) {
 
 	const long last = bytes_range->file_size - 1;
-	const long end = bytes_range->start + HTTP_RESPONSE_VIDEO_CHUNK_SIZE - 1;
+	const long end = bytes_range->start + (long) chunk_size - 1;
 
 	bytes_range->end = (end < last) ? end : last;
 
@@ -2470,12 +2490,12 @@ static void http_response_video_range_suffix (BytesRange *bytes_range) {
 }
 
 // the range of the video with its last byte, its size is what is sent
-static void http_response_video_range_resolve (BytesRange *bytes_range) {
+static void http_response_video_range_resolve (BytesRange *bytes_range, const size_t chunk_size) {
 
 	switch (bytes_range->type) {
 		case HTTP_RANGE_TYPE_EMPTY:
 		case HTTP_RANGE_TYPE_FIRST:
-			http_response_video_range_open (bytes_range);
+			http_response_video_range_open (bytes_range, chunk_size);
 			break;
 
 		case HTTP_RANGE_TYPE_FULL:
@@ -2556,7 +2576,7 @@ u8 http_response_handle_video (
 		(void) http_request_get_bytes_range (http_receive->request, &bytes_range);
 
 		http_response_video_range_check (&bytes_range);
-		http_response_video_range_resolve (&bytes_range);
+		http_response_video_range_resolve (&bytes_range, http_receive->http_cerver->video_chunk_size);
 
 		retval = http_response_handle_video_answer (http_receive, filename, &bytes_range);
 	}

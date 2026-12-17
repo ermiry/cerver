@@ -23,8 +23,21 @@ extern "C" {
  */
 
 /**
- * @brief Saves a file in a path that was already created: first the bytes that came with its packet, then the
- * rest of the file from the connection.
+ * @brief How many names an uploaded file tries, each one with another random number, while the one before already
+ * exists.
+ * @since 1.9.5
+ */
+#define FILE_RECEIVE_NAME_ATTEMPTS			8
+
+/**
+ * @brief The random number of the name of an uploaded file goes from 0 to this value.
+ * @since 1.9.5
+ */
+#define FILE_RECEIVE_NAME_RANDOM_MAX		1000
+
+/**
+ * @brief Saves a file in a new path: first the bytes that came with its packet, then the rest of the file from
+ * the connection.
  *
  * @param[in] client the client of the connection
  * @param[in] connection the connection
@@ -36,6 +49,8 @@ extern "C" {
  * @retval 0 the whole file was saved
  * @retval 1 the file could not be opened, written or received; a file that was opened is removed, so no partial
  * file is left in its path
+ * @warning The path is opened with O_EXCL: a path that already exists is not opened, it is left as it was and the
+ * call returns 1 (before the 1.9.5 it was opened with O_TRUNC and overwritten).
  * @note For the internal methods of cerver.
  */
 CERVER_PRIVATE u8 file_receive_actual (

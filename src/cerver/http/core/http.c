@@ -199,6 +199,8 @@ HttpCerver *http_cerver_new (void) {
 		http_cerver->compression_min_size = HTTP_COMPRESSION_DEFAULT_MIN_SIZE;
 		http_cerver->compression_level = HTTP_COMPRESSION_DEFAULT_LEVEL;
 
+		http_cerver->video_chunk_size = HTTP_RESPONSE_VIDEO_CHUNK_SIZE;
+
 		http_cerver->trusted_proxies = HTTP_CERVER_DEFAULT_TRUSTED_PROXIES;
 		http_cerver->n_trusted_proxies = 0;
 		(void) memset (
