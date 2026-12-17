@@ -288,6 +288,7 @@ static void file_receive_discard (char **saved_filename) {
 
 // opens the file using an already created filename
 // and use the fd to receive and save the file
+// a file that already exists is never opened, so another upload can not overwrite it
 u8 file_receive_actual (
 	Client *client, Connection *connection,
 	FileHeader *file_header,
@@ -297,7 +298,7 @@ u8 file_receive_actual (
 
 	u8 retval = 1;
 
-	int file_fd = open (*saved_filename, O_CREAT | O_WRONLY | O_TRUNC, 0777);
+	int file_fd = open (*saved_filename, O_CREAT | O_WRONLY | O_EXCL, 0777);
 	if (file_fd > -1) {
 		// ssize_t received = splice (
 		// 	connection->socket->sock_fd, NULL,
