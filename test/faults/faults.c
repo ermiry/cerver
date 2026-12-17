@@ -5,6 +5,7 @@
 #include <string.h>
 
 #include <dlfcn.h>
+#include <poll.h>
 #include <pthread.h>
 
 #include "faults.h"
@@ -38,6 +39,11 @@ typedef int (*FaultsThreadCreate) (
 );
 
 typedef int (*FaultsClockGettime) (clockid_t clock, struct timespec *time);
+
+typedef int (*FaultsPoll) (struct pollfd *fds, nfds_t count, int timeout);
+
+// what poll () returns when it fails
+#define FAULTS_POLL_FAILED				(-1)
 
 // what clock_gettime () returns when it fails
 #define FAULTS_CLOCK_FAILED				(-1)
@@ -366,6 +372,53 @@ FAULTS_LINKAGE int pthread_create (
 	}
 
 	return result;
+
+}
+
+// the poll () of the system, the one after this program
+static FaultsPoll faults_poll_next (void) {
+
+	static FaultsPoll next = NULL;
+
+	FaultsPoll found = __atomic_load_n (&next, __ATOMIC_ACQUIRE);
+	if (!found) {
+		void *symbol = dlsym (RTLD_NEXT, "poll");
+		(void) memcpy (&found, &symbol, sizeof (FaultsPoll));
+		__atomic_store_n (&next, found, __ATOMIC_RELEASE);
+	}
+
+	return found;
+
+}
+
+static int faults_poll (struct pollfd *fds, const nfds_t count, const int timeout) {
+
+	FaultsPoll next = faults_poll_next ();
+
+	int result = FAULTS_POLL_FAILED;
+
+	if (!next || faults_fails (FAULTS_FUNCTION_POLL, FAULTS_ANY_SIZE)) errno = ENOMEM;
+
+	else result = next (fds, count, timeout);
+
+	return result;
+
+}
+
+FAULTS_LINKAGE int poll (struct pollfd *fds, nfds_t count, int timeout) {
+
+	return faults_poll (fds, count, timeout);
+
+}
+
+// the poll () that checks the size of its descriptors, the one that clang calls with _FORTIFY_SOURCE
+FAULTS_LINKAGE int __poll_chk (struct pollfd *fds, nfds_t count, int timeout, size_t size);
+
+FAULTS_LINKAGE int __poll_chk (struct pollfd *fds, nfds_t count, int timeout, size_t size) {
+
+	(void) size;
+
+	return faults_poll (fds, count, timeout);
 
 }
 

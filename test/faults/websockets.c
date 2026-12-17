@@ -6,6 +6,7 @@
 
 #include <arpa/inet.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <poll.h>
 #include <pthread.h>
 #include <sys/socket.h>
@@ -16,6 +17,9 @@
 #include <cerver/core/start.h>
 
 #include <cerver/http/core/http.h>
+#include <cerver/http/http2/frame.h>
+#include <cerver/http/http2/http2.h>
+#include <cerver/http/http2/stream.h>
 #include <cerver/http/routes/tree.h>
 #include <cerver/http/websockets/client.h>
 #include <cerver/http/websockets/frame.h>
@@ -50,6 +54,20 @@
 // A5: a message larger than the first buffer of the queue (2^12), that grows it to 2^13
 #define FAULTS_TEST_QUEUE_MESSAGE			((1 << 12) + (1 << 10))
 #define FAULTS_TEST_QUEUE_CAPACITY			(1 << 13)
+
+// a message larger than the buffers of the socket of a server that does not read, and the ones of that server
+#define FAULTS_TEST_STREAM_MESSAGE			((1 << 20) - (1 << 12))
+#define FAULTS_TEST_STREAM_BUFFER			(1 << 12)
+#define FAULTS_TEST_STREAM_SEGMENT			(1 << 9)
+#define FAULTS_TEST_STREAM_SETTINGS			2
+#define FAULTS_TEST_STREAM_WORD				4
+#define FAULTS_TEST_STREAM_ID				1
+
+// the microseconds between two looks at the faults
+#define FAULTS_TEST_STREAM_WAIT				1000
+
+// a header block with only the static field of :status 200
+#define FAULTS_TEST_STREAM_STATUS			0x88
 
 static const char *faults_test_key_header = { "Sec-WebSocket-Key: " };
 
@@ -266,6 +284,146 @@ static HttpWebSocketClient *faults_test_client (const u16 port) {
 
 #pragma endregion
 
+#pragma region stream
+
+// a server of HTTP/2 that opens the WebSocket of its client and does not read until a poll () of the client fails
+typedef struct FaultsTestStream {
+
+	int listener;
+	u16 port;
+	pthread_t thread;
+
+	// the calls to poll () that had failed before the test
+	unsigned int triggered;
+
+	// the frames of data of the client, and the bytes that were not a frame of its stream
+	unsigned int frames;
+	unsigned int broken;
+
+} FaultsTestStream;
+
+static bool faults_test_stream_read (const int fd, u8 *buffer, const size_t size) {
+
+	size_t used = 0;
+	bool open = true;
+	while (open && (used < size)) {
+		const ssize_t received = recv (fd, buffer + used, size - used, 0);
+		open = (received > 0);
+		if (open) used += (size_t) received;
+	}
+
+	return open;
+
+}
+
+static void faults_test_stream_send (const int fd, const Http2Frame *frame, const u8 *payload) {
+
+	u8 header[HTTP2_FRAME_HEADER_SIZE];
+	http2_frame_header_write (header, frame);
+
+	raw_send (fd, header, HTTP2_FRAME_HEADER_SIZE);
+	if (frame->length) raw_send (fd, payload, frame->length);
+
+}
+
+// reads a frame with its payload, false at the end of the connection or with one that is not of HTTP/2
+static bool faults_test_stream_frame (const int fd, Http2Frame *frame) {
+
+	static u8 payload[HTTP2_FRAME_DEFAULT_MAX_SIZE];
+
+	u8 header[HTTP2_FRAME_HEADER_SIZE];
+	(void) memset (frame, 0, sizeof (Http2Frame));
+
+	bool complete = faults_test_stream_read (fd, header, HTTP2_FRAME_HEADER_SIZE);
+	if (complete) {
+		http2_frame_header_read (header, frame);
+
+		complete = (frame->length <= HTTP2_FRAME_DEFAULT_MAX_SIZE) && faults_test_stream_read (fd, payload, frame->length);
+	}
+
+	return complete;
+
+}
+
+// the preface, the settings with the largest windows, and the 200 of the extended CONNECT
+static void faults_test_stream_open (const int fd) {
+
+	u8 preface[HTTP2_CLIENT_PREFACE_SIZE];
+	test_check_true (faults_test_stream_read (fd, preface, HTTP2_CLIENT_PREFACE_SIZE));
+
+	u8 settings[FAULTS_TEST_STREAM_SETTINGS * HTTP2_FRAME_SETTING_SIZE];
+	http2_frame_setting_write (settings, HTTP2_SETTING_ENABLE_CONNECT_PROTOCOL, 1);
+	http2_frame_setting_write (settings + HTTP2_FRAME_SETTING_SIZE, HTTP2_SETTING_INITIAL_WINDOW_SIZE, HTTP2_WINDOW_MAX_SIZE);
+	const Http2Frame settings_frame = { sizeof (settings), HTTP2_FRAME_TYPE_SETTINGS, 0, 0 };
+	faults_test_stream_send (fd, &settings_frame, settings);
+
+	u8 window[FAULTS_TEST_STREAM_WORD];
+	http2_frame_word_write (window, HTTP2_WINDOW_MAX_SIZE - HTTP2_WINDOW_DEFAULT_SIZE);
+	const Http2Frame window_frame = { FAULTS_TEST_STREAM_WORD, HTTP2_FRAME_TYPE_WINDOW_UPDATE, 0, 0 };
+	faults_test_stream_send (fd, &window_frame, window);
+
+	Http2Frame frame;
+	bool reading = true;
+	while (reading) {
+		reading = faults_test_stream_frame (fd, &frame) && (frame.type != HTTP2_FRAME_TYPE_HEADERS);
+	}
+
+	test_check_unsigned_eq (frame.type, HTTP2_FRAME_TYPE_HEADERS, NULL);
+
+	const u8 status = FAULTS_TEST_STREAM_STATUS;
+	const Http2Frame head = { sizeof (u8), HTTP2_FRAME_TYPE_HEADERS, HTTP2_FRAME_FLAG_END_HEADERS, FAULTS_TEST_STREAM_ID };
+	faults_test_stream_send (fd, &head, &status);
+
+}
+
+static void *faults_test_stream_thread (void *stream_ptr) {
+
+	FaultsTestStream *stream = (FaultsTestStream *) stream_ptr;
+
+	const int fd = accept (stream->listener, NULL, NULL);
+	test_check (fd >= 0, "the client did not connect");
+
+	faults_test_stream_open (fd);
+
+	// the client fills the buffers of the socket meanwhile
+	while (faults_triggered (FAULTS_FUNCTION_POLL) == stream->triggered) (void) usleep (FAULTS_TEST_STREAM_WAIT);
+
+	// the bytes that the client sent before and after the failure
+	Http2Frame frame;
+	while (faults_test_stream_frame (fd, &frame)) {
+		const bool data = (frame.type == HTTP2_FRAME_TYPE_DATA) && (frame.stream_id == FAULTS_TEST_STREAM_ID);
+
+		if (data) stream->frames += 1;
+		else if (frame.type != HTTP2_FRAME_TYPE_SETTINGS) stream->broken += 1;
+	}
+
+	if (frame.length > HTTP2_FRAME_DEFAULT_MAX_SIZE) stream->broken += 1;
+
+	(void) close (fd);
+
+	return NULL;
+
+}
+
+static void faults_test_stream_start (FaultsTestStream *stream) {
+
+	(void) memset (stream, 0, sizeof (FaultsTestStream));
+	stream->triggered = faults_triggered (FAULTS_FUNCTION_POLL);
+	stream->port = faults_test_port++;
+	stream->listener = faults_test_listen (stream->port);
+
+	// the socket of the client inherits them: the kernel also sizes the buffer of its sends with the segments
+	const int size = FAULTS_TEST_STREAM_BUFFER;
+	test_check_int_eq (setsockopt (stream->listener, SOL_SOCKET, SO_RCVBUF, &size, sizeof (int)), 0, NULL);
+	const int segment = FAULTS_TEST_STREAM_SEGMENT;
+	test_check_int_eq (setsockopt (stream->listener, IPPROTO_TCP, TCP_MAXSEG, &segment, sizeof (int)), 0, NULL);
+
+	test_check_int_eq (pthread_create (&stream->thread, NULL, faults_test_stream_thread, stream), 0, NULL);
+
+}
+
+#pragma endregion
+
 #pragma region client
 
 // C14: the frames that came with the 101 and that have no memory fail the attempt,
@@ -359,6 +517,42 @@ static void test_client_queue_without_memory (void) {
 
 	http_web_socket_client_delete (client);
 	faults_test_fake_stop (&fake);
+
+}
+
+// a send over a stream of HTTP/2 that fails with a part of its frame in the socket ends the connection:
+// the bytes after that part would not be a frame
+static void test_client_stream_partial_frame (void) {
+
+	(void) memset (&state, 0, sizeof (FaultsTestState));
+
+	FaultsTestStream stream;
+	faults_test_stream_start (&stream);
+
+	HttpWebSocketClient *client = faults_test_client (stream.port);
+	http_web_socket_client_set_http2 (client, true);
+	test_check_unsigned_eq (http_web_socket_client_connect (client), 0, NULL);
+
+	u8 *data = (u8 *) calloc (1, FAULTS_TEST_STREAM_MESSAGE);
+	test_check_ptr (data);
+
+	faults_arm (FAULTS_FUNCTION_POLL, true, FAULTS_ANY_SIZE);
+	const HttpWebSocketSendResult result = http_web_socket_client_send_binary (client, data, FAULTS_TEST_STREAM_MESSAGE);
+	faults_disarm (FAULTS_FUNCTION_POLL);
+
+	test_check_unsigned_eq (faults_triggered (FAULTS_FUNCTION_POLL), stream.triggered + 1, NULL);
+	test_check_unsigned_eq (result, HTTP_WEB_SOCKET_SEND_FAILED, "the send went on after a part of a frame");
+	test_check_unsigned_eq (test_wait_counter (&state.closed, 1, TEST_WAIT_SECONDS), 1, NULL);
+
+	free (data);
+
+	http_web_socket_client_delete (client);
+
+	test_check_int_eq (pthread_join (stream.thread, NULL), 0, NULL);
+	(void) close (stream.listener);
+
+	test_check (stream.frames > 0, "no frame arrived");
+	test_check_unsigned_eq (stream.broken, 0, "a frame started in the middle of another one");
 
 }
 
@@ -561,6 +755,7 @@ void faults_tests_websockets (void) {
 	test_run (test_client_early_frames_without_memory);
 	test_run (test_client_thread_not_created);
 	test_run (test_client_queue_without_memory);
+	test_run (test_client_stream_partial_frame);
 	test_run (test_server_thread_not_created);
 
 	(void) printf ("Done!\n");
