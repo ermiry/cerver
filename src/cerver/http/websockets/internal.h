@@ -207,6 +207,14 @@ typedef struct HttpWebSocketTransport {
 	 */
 	ssize_t (*flush) (struct _HttpWebSocket *web_socket);
 
+	/**
+	 * @internal
+	 * @brief Whether a write can take bytes now (a stream of HTTP/2: its windows), so the queue waits for a read
+	 * instead of a writable socket; NULL when a writable socket is enough.
+	 * @since 2.1b-28
+	 */
+	bool (*can_write) (const struct _HttpWebSocket *web_socket);
+
 } HttpWebSocketTransport;
 
 /** @internal @brief The transport of the connections over a socket. */

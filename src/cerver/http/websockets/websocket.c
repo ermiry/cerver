@@ -1341,8 +1341,10 @@ static bool http_web_socket_step (HttpWebSocket *web_socket) {
 
 	bool finished = false;
 
+	// a stream of HTTP/2 with its windows full waits for the read that opens them, not for a writable socket
 	const int sock_fd = web_socket->transport->fd (web_socket);
-	const short writes = http_web_socket_queue_is_empty (web_socket) ? 0 : POLLOUT;
+	const bool can_write = !web_socket->transport->can_write || web_socket->transport->can_write (web_socket);
+	const short writes = (http_web_socket_queue_is_empty (web_socket) || !can_write) ? 0 : POLLOUT;
 
 	struct pollfd fds[HTTP_WEB_SOCKET_POLL_FDS];
 	fds[HTTP_WEB_SOCKET_POLL_SOCKET].fd = sock_fd;
