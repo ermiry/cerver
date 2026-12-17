@@ -2910,6 +2910,38 @@ static u32 http2_connection_expired_stream (Http2Connection *connection, const d
 
 }
 
+// the first request of the queue of the connection that waited for its turn longer than the time of a request is
+// taken out of it: it is refused, nothing of it was handled
+// called with the mutex of the connection; returns NULL without one
+static Http2Stream *http2_connection_expired_waiting (Http2Connection *connection, const double now) {
+
+	const double timeout = (double) connection->http_cerver->request_timeout / HTTP2_MILLISECONDS_PER_SECOND;
+
+	Http2Stream *expired = NULL;
+	Http2Stream *previous = NULL;
+
+	Http2Stream **link = &connection->pending_first;
+	while ((timeout > 0) && !expired && *link) {
+		Http2Stream *stream = *link;
+
+		if ((now - stream->started) > timeout) {
+			expired = stream;
+
+			*link = stream->pending_next;
+			if (connection->pending_last == stream) connection->pending_last = previous;
+			stream->pending_next = NULL;
+		}
+
+		else {
+			previous = stream;
+			link = &stream->pending_next;
+		}
+	}
+
+	return expired;
+
+}
+
 // a connection without streams nor requests has nothing to wait for
 // called with the mutex of the connection
 static bool http2_connection_is_idle (const Http2Connection *connection) {
@@ -2936,6 +2968,7 @@ static bool http2_connection_tick (Http2Connection *connection) {
 	const bool idle = http2_connection_is_idle (connection);
 	const bool stopping = cerver_is_stopping (connection->cerver);
 	const u32 expired = http2_connection_expired_stream (connection, now);
+	Http2Stream *waited = http2_connection_expired_waiting (connection, now);
 
 	const unsigned int idle_milliseconds = connection->http_cerver->idle_timeout ?
 		connection->http_cerver->idle_timeout : HTTP_CERVER_DEFAULT_IDLE_TIMEOUT_MILLISECONDS;
@@ -2952,6 +2985,9 @@ static bool http2_connection_tick (Http2Connection *connection) {
 	(void) pthread_mutex_unlock (&connection->mutex);
 
 	if (announce) (void) http2_connection_send_goaway (connection, HTTP2_ERROR_NO_ERROR);
+
+	// a request that waited too long for its turn is refused, and its client can send it again
+	if (waited) http2_stream_rejected (waited);
 
 	// the requests that the pool did not take are given again
 	http2_connection_pump (connection);
