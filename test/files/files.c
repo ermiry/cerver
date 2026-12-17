@@ -75,6 +75,53 @@ static void test_files_sanitize_complete_filename (void) {
 
 }
 
+// the same name in NFC (one character for the accent) and in NFD (a letter and its combining accent)
+#define SANITIZE_NFC_NAME				"analcoh\xc3\xb3licos.txt"
+#define SANITIZE_NFD_NAME				"analcoho\xcc\x81licos.txt"
+
+typedef struct SanitizeCase {
+
+	const char *name;
+	const char *sanitized;
+
+} SanitizeCase;
+
+// the bytes are removed, not replaced, so different names can end up the same, or empty
+static const SanitizeCase sanitize_cases[] = {
+	{ SANITIZE_NFC_NAME, "analcohlicos.txt" },
+	{ SANITIZE_NFD_NAME, "analcoholicos.txt" },
+	{ "a b.txt", "ab.txt" },
+	{ "ab.txt", "ab.txt" },
+	{ "a\tb\n.txt", "ab.txt" },
+	{ "r\xc3\xa9sum\xc3\xa9 (1).pdf", "rsum1.pdf" },
+	{ "a;b,c=d\"e'f.txt", "abcdef.txt" },
+	{ "../etc/passwd", "..etcpasswd" },
+	{ "\xc3\xb1\xc3\xb3", "" },
+	{ "Image_2-final.PNG", "Image_2-final.PNG" }
+};
+
+static void test_files_sanitize_bytes (void) {
+
+	char buffer[FILENAME_DEFAULT_SIZE] = { 0 };
+
+	const size_t count = sizeof (sanitize_cases) / sizeof (sanitize_cases[0]);
+	for (size_t i = 0; i < count; i++) {
+		(void) memset (buffer, 0, FILENAME_DEFAULT_SIZE);
+		(void) strncpy (buffer, sanitize_cases[i].name, FILENAME_DEFAULT_SIZE - 1);
+		files_sanitize_filename (buffer);
+		test_check_str_eq (buffer, sanitize_cases[i].sanitized, NULL);
+	}
+
+	// the complete one keeps the '/', so a path with "../" keeps it
+	(void) strncpy (buffer, "../a b/\xc3\xb3.txt", FILENAME_DEFAULT_SIZE - 1);
+	files_sanitize_complete_filename (buffer);
+	test_check_str_eq (buffer, "../ab/.txt", NULL);
+
+	files_sanitize_filename (NULL);
+	files_sanitize_complete_filename (NULL);
+
+}
+
 static void test_files_create_dir (void) {
 
 	(void) files_remove_recursive ("hola");
@@ -1211,6 +1258,7 @@ int main (void) {
 
 	// main
 	test_files_sanitize_complete_filename ();
+	test_files_sanitize_bytes ();
 	test_files_create_dir ();
 	test_files_create_recursive_dir ();
 	test_files_get_file_extension_reference ();
