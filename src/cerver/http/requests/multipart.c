@@ -1,3 +1,4 @@
+#include <limits.h>
 #include <stdarg.h>
 #include <stdbool.h>
 #include <stdio.h>
@@ -5,6 +6,8 @@
 #include <string.h>
 
 #include <unistd.h>
+
+#include "cerver/collections/arena.h"
 
 #include "cerver/files/files.h"
 
@@ -15,6 +18,27 @@
 
 #pragma region parts
 
+// what returns a part that has no filename or no value
+static const char *http_multi_part_empty = "";
+
+// the header values, the filename and the value of a part live in the arena of its request,
+// a part that is used again only forgets them
+static void http_multi_part_texts_forget (MultiPart *multi_part) {
+
+	(void) memset (
+		multi_part->headers, 0, sizeof (MultiPartHeaderValue) * MULTI_PART_HEADERS_SIZE
+	);
+
+	multi_part->filename = NULL;
+	multi_part->filename_len = 0;
+	multi_part->filename_size = 0;
+
+	multi_part->value = NULL;
+	multi_part->value_len = 0;
+	multi_part->value_size = 0;
+
+}
+
 void *http_multi_part_new (void) {
 
 	MultiPart *multi_part = (MultiPart *) malloc (sizeof (MultiPart));
@@ -23,19 +47,13 @@ void *http_multi_part_new (void) {
 
 		multi_part->next_header = MULTI_PART_HEADER_INVALID;
 
-		(void) memset (
-			multi_part->headers, 0, sizeof (HttpHeader) * MULTI_PART_HEADERS_SIZE
-		);
+		http_multi_part_texts_forget (multi_part);
 
 		(void) memset (&multi_part->temp_header, 0, sizeof (HttpHeader));
 
 		multi_part->params = dlist_init (key_value_pair_delete, NULL);
 
 		multi_part->name = NULL;
-		// multi_part->filename = NULL;
-
-		multi_part->filename_len = 0;
-		(void) memset (multi_part->filename, 0, HTTP_MULTI_PART_FILENAME_SIZE);
 
 		multi_part->generated_filename_len = 0;
 		(void) memset (multi_part->generated_filename, 0, HTTP_MULTI_PART_GENERATED_FILENAME_SIZE);
@@ -49,9 +67,6 @@ void *http_multi_part_new (void) {
 		(void) memset (multi_part->saved_filename, 0, HTTP_MULTI_PART_SAVED_FILENAME_SIZE);
 
 		multi_part->moved_file = false;
-
-		multi_part->value_len = 0;
-		(void) memset (multi_part->value, 0, HTTP_MULTI_PART_VALUE_SIZE);
 
 		multi_part->error = 0;
 	}
@@ -79,19 +94,13 @@ void http_multi_part_reset (MultiPart *multi_part) {
 
 		multi_part->next_header = MULTI_PART_HEADER_INVALID;
 
-		(void) memset (
-			multi_part->headers, 0, sizeof (HttpHeader) * MULTI_PART_HEADERS_SIZE
-		);
+		http_multi_part_texts_forget (multi_part);
 
 		(void) memset (&multi_part->temp_header, 0, sizeof (HttpHeader));
 
 		dlist_reset (multi_part->params);
 
 		multi_part->name = NULL;
-		// multi_part->filename = NULL;
-
-		multi_part->filename_len = 0;
-		(void) memset (multi_part->filename, 0, HTTP_MULTI_PART_FILENAME_SIZE);
 
 		multi_part->generated_filename_len = 0;
 		(void) memset (multi_part->generated_filename, 0, HTTP_MULTI_PART_GENERATED_FILENAME_SIZE);
@@ -109,11 +118,48 @@ void http_multi_part_reset (MultiPart *multi_part) {
 
 		multi_part->moved_file = false;
 
-		multi_part->value_len = 0;
-		(void) memset (multi_part->value, 0, HTTP_MULTI_PART_VALUE_SIZE);
-
 		multi_part->error = 0;
 	}
+
+}
+
+// the size that takes the bytes that a text needs: it doubles from the initial one
+static size_t http_multi_part_text_size (const int size, const size_t needed) {
+
+	size_t grown = size ? (size_t) size : HTTP_MULTI_PART_TEXT_INITIAL_SIZE;
+	while (grown < needed) grown *= 2;
+
+	return grown;
+
+}
+
+// a text that grows takes new bytes of the arena, the ones that it had stay there until the request ends
+unsigned int http_multi_part_text_append (
+	Arena *arena, char **text, int *len, int *size,
+	const char *bytes, const size_t length
+) {
+
+	const size_t needed = (size_t) *len + length + 1;
+	if (needed > (size_t) INT_MAX) return 1;
+
+	if (needed > (size_t) *size) {
+		const size_t grown = http_multi_part_text_size (*size, needed);
+		if (grown > (size_t) INT_MAX) return 1;
+
+		char *bigger = arena ? (char *) arena_alloc (arena, grown) : NULL;
+		if (!bigger) return 1;
+
+		if (*len) (void) memcpy (bigger, *text, (size_t) *len);
+
+		*text = bigger;
+		*size = (int) grown;
+	}
+
+	(void) memcpy (*text + *len, bytes, length);
+	*len += (int) length;
+	(*text)[*len] = '\0';
+
+	return 0;
 
 }
 
@@ -139,7 +185,7 @@ bool http_multi_part_is_not_empty (const MultiPart *multi_part) {
 		case MULTI_PART_TYPE_FILE: {
 			result |= http_multi_part_name_is_not_empty (multi_part);
 
-			result |= (multi_part->filename_len && strlen (multi_part->filename));
+			result |= (multi_part->filename_len > 0);
 
 			result |= (multi_part->saved_filename_len && strlen (multi_part->saved_filename));
 		} break;
@@ -147,7 +193,7 @@ bool http_multi_part_is_not_empty (const MultiPart *multi_part) {
 		case MULTI_PART_TYPE_VALUE: {
 			result |= http_multi_part_name_is_not_empty (multi_part);
 
-			result |= (multi_part->value_len && strlen (multi_part->value));
+			result |= (multi_part->value_len > 0);
 		} break;
 
 		default: break;
@@ -193,7 +239,7 @@ const char *http_multi_part_get_filename (
 	const MultiPart *multi_part
 ) {
 
-	return multi_part->filename;
+	return multi_part->filename ? multi_part->filename : http_multi_part_empty;
 
 }
 
@@ -300,7 +346,7 @@ const char *http_multi_part_get_value (
 	const MultiPart *multi_part
 ) {
 
-	return multi_part->value;
+	return multi_part->value ? multi_part->value : http_multi_part_empty;
 
 }
 
@@ -368,7 +414,7 @@ void http_multi_part_headers_print (const MultiPart *mpart) {
 
 	if (mpart) {
 		const char *null = "NULL";
-		const HttpHeader *header = NULL;
+		const MultiPartHeaderValue *header = NULL;
 		for (u8 i = 0; i < MULTI_PART_HEADERS_SIZE; i++) {
 			header = &mpart->headers[i];
 
@@ -396,14 +442,14 @@ void http_multi_part_print (const MultiPart *mpart) {
 		if (mpart->type == MULTI_PART_TYPE_FILE) {
 			(void) printf (
 				"FILE: %s - %s -> %s\n",
-				mpart->name->str, mpart->filename, mpart->saved_filename
+				mpart->name->str, http_multi_part_get_filename (mpart), mpart->saved_filename
 			);
 		}
 
 		else if (mpart->type == MULTI_PART_TYPE_VALUE) {
 			(void) printf (
 				"VALUE: %s - %s\n",
-				mpart->name->str, mpart->value
+				mpart->name->str, http_multi_part_get_value (mpart)
 			);
 		}
 	}

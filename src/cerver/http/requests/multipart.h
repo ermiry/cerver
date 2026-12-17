@@ -47,14 +47,17 @@
 
 /** @brief The size of the directory of the uploads of a request, with the uploads path. */
 #define HTTP_MULTI_PART_DIRNAME_SIZE					1024
-/** @brief The size of the sanitized original filename of a part. */
-#define HTTP_MULTI_PART_FILENAME_SIZE					256
 /** @brief The size of the filename that a generator gives to a part. */
 #define HTTP_MULTI_PART_GENERATED_FILENAME_SIZE			512
 /** @brief The size of the path where the file of a part is saved. */
 #define HTTP_MULTI_PART_SAVED_FILENAME_SIZE				1024
-/** @brief The size of the value of a part that is not a file. */
-#define HTTP_MULTI_PART_VALUE_SIZE						256
+/**
+ * @brief The bytes that a header value, the filename or the value of a part take in the arena of its request the
+ * first time; they double each time that they do not fit.
+ *
+ * @since 3.0b-16
+ */
+#define HTTP_MULTI_PART_TEXT_INITIAL_SIZE				64
 
 /** @brief The size of the destination that http_multi_part_move_file_generate_destination () generates. */
 #define HTTP_MULTI_PART_GENERATED_DESTINATION_SIZE		512
@@ -64,6 +67,8 @@
 
 /** @brief The name of a file whose name is empty after it was sanitized, or that refers to a directory. */
 #define HTTP_MULTI_PART_DEFAULT_FILENAME				"file"
+
+struct Arena;
 
 #ifdef __cplusplus
 extern "C" {
@@ -104,6 +109,23 @@ typedef enum MultiPartHeader {
 #define MULTI_PART_HEADERS_SIZE					4
 
 /**
+ * @brief The value of a header of a part, in the arena of its request: it grows to take the whole value, only
+ * limited by the max request size.
+ *
+ * @since 3.0b-16
+ */
+typedef struct MultiPartHeaderValue {
+
+	/** @brief The bytes of the value, with a '\0' after them; NULL until a byte is added. */
+	char *value;
+	/** @brief The bytes in #value. */
+	int len;
+	/** @brief The bytes that #value can take, its '\0' included. */
+	int size;
+
+} MultiPartHeaderValue;
+
+/**
  * @brief A part of a multipart body.
  */
 struct _MultiPart {
@@ -113,8 +135,8 @@ struct _MultiPart {
 
 	/** @brief The header whose value is being received. */
 	MultiPartHeader next_header;
-	/** @brief The headers of the part, by MultiPartHeader. */
-	HttpHeader headers[MULTI_PART_HEADERS_SIZE];
+	/** @brief The headers of the part, by MultiPartHeader, in the arena of its request. */
+	MultiPartHeaderValue headers[MULTI_PART_HEADERS_SIZE];
 
 	/** @brief The name of the header that is being received. */
 	HttpHeader temp_header;
@@ -128,8 +150,10 @@ struct _MultiPart {
 
 	/** @brief The length of #filename. */
 	int filename_len;
-	/** @brief The sanitized original filename. */
-	char filename[HTTP_MULTI_PART_FILENAME_SIZE];
+	/** @brief The bytes that #filename can take, its '\0' included. */
+	int filename_size;
+	/** @brief The sanitized original filename, in the arena of its request; NULL until it is read. */
+	char *filename;
 
 	/** @brief The length of #generated_filename. */
 	int generated_filename_len;
@@ -155,8 +179,10 @@ struct _MultiPart {
 
 	/** @brief The length of #value. */
 	int value_len;
-	/** @brief The value of a part that is not a file. */
-	char value[HTTP_MULTI_PART_VALUE_SIZE];
+	/** @brief The bytes that #value can take, its '\0' included. */
+	int value_size;
+	/** @brief The value of a part that is not a file, in the arena of its request; NULL until a byte is read. */
+	char *value;
 
 	/** @brief The errno of the open () or write () that failed to save the file, 0 if the file was saved completely. */
 	int error;
@@ -187,11 +213,33 @@ CERVER_PRIVATE void http_multi_part_delete (
 /**
  * @brief Empties a part to be used again; an open file is closed.
  *
+ * Its header values, its filename and its value are in the arena of its request: they are only forgotten.
+ *
  * @param[in,out] multi_part the part, it can be NULL
  * @note For the internal methods of cerver.
  */
 CERVER_PRIVATE void http_multi_part_reset (
 	MultiPart *multi_part
+);
+
+/**
+ * @brief Adds bytes to a header value, the filename or the value of a part, in the arena of its request: it grows
+ * when they do not fit, always with a '\0' after them.
+ *
+ * @param[in,out] arena the arena of the request
+ * @param[in,out] text the bytes, NULL the first time
+ * @param[in,out] len the bytes in text
+ * @param[in,out] size the bytes that text can take
+ * @param[in] bytes the bytes to add
+ * @param[in] length the bytes to add
+ * @retval 0 they were added
+ * @retval 1 there is no arena or no memory, or the text would not fit in an int; text did not change
+ * @note For the internal methods of cerver.
+ * @since 3.0b-16
+ */
+CERVER_PRIVATE unsigned int http_multi_part_text_append (
+	struct Arena *arena, char **text, int *len, int *size,
+	const char *bytes, const size_t length
 );
 
 /**
@@ -254,7 +302,7 @@ CERVER_PRIVATE const String *http_multi_part_get_name (
  * @brief Returns the sanitized original filename of a part.
  *
  * @param[in] multi_part the part
- * @return the filename, that belongs to the part
+ * @return the filename, in the arena of its request, "" when it has none
  * @note For the internal methods of cerver.
  */
 CERVER_PRIVATE const char *http_multi_part_get_filename (
@@ -378,7 +426,7 @@ CERVER_PRIVATE bool http_multi_part_get_moved_file (
  * @brief Returns the value of a part that is not a file.
  *
  * @param[in] multi_part the part
- * @return the value, that belongs to the part
+ * @return the value, in the arena of its request, "" when it has none
  * @note For the internal methods of cerver.
  */
 CERVER_PRIVATE const char *http_multi_part_get_value (

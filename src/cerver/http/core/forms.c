@@ -483,21 +483,36 @@ static int http_receive_mpart_file_write (
 
 }
 
-// adds a piece of a multi-part value, a value that does not fit is truncated
-static int http_receive_mpart_value_append (
-	MultiPart *multi_part, const char *at, const size_t length
+// a part whose header value, filename or value could not grow in the arena of its request
+static int http_receive_mpart_no_memory (HttpReceive *http_receive) {
+
+	cerver_log_error ("Failed to allocate the text of a multipart part");
+
+	return http_receive_reject (http_receive, server_error, HTTP_RECEIVE_STATUS_REJECTED);
+
+}
+
+// adds bytes to a header value, the filename or the value of the part, in the arena of the request:
+// only the max request size limits them
+static int http_receive_mpart_text_append (
+	HttpReceive *http_receive, char **text, int *len, int *size,
+	const char *at, const size_t length
 ) {
 
-	char *end = multi_part->value + multi_part->value_len;
+	return http_multi_part_text_append (
+		http_request_get_arena (http_receive->request), text, len, size, at, length
+	) ? http_receive_mpart_no_memory (http_receive) : 0;
 
-	(void) snprintf (
-		end, HTTP_MULTI_PART_VALUE_SIZE - multi_part->value_len,
-		"%.*s", (int) length, at
+}
+
+// adds a piece of a multi-part value
+static int http_receive_mpart_value_append (
+	HttpReceive *http_receive, MultiPart *multi_part, const char *at, const size_t length
+) {
+
+	return http_receive_mpart_text_append (
+		http_receive, &multi_part->value, &multi_part->value_len, &multi_part->value_size, at, length
 	);
-
-	multi_part->value_len = (int) strlen (multi_part->value);
-
-	return 0;
 
 }
 
@@ -581,23 +596,23 @@ int http_receive_handle_mpart_header_value (
 	(void) printf ("Header value: %.*s\n", (int) length, at);
 	#endif
 
-	MultiPart *multi_part = ((HttpReceive *) parser->data)->request->current_part;
+	HttpReceive *http_receive = (HttpReceive *) parser->data;
+	MultiPart *multi_part = http_receive->request->current_part;
+
+	int retval = 0;
+
 	if (multi_part->next_header != MULTI_PART_HEADER_INVALID) {
-		HttpHeader *header = &multi_part->headers[multi_part->next_header];
-		char *end = header->value + header->len;
+		MultiPartHeaderValue *header = &multi_part->headers[multi_part->next_header];
 
-		(void) snprintf (
-			end, HTTP_HEADER_VALUE_SIZE - header->len,
-			"%.*s", (int) length, at
+		retval = http_receive_mpart_text_append (
+			http_receive, &header->value, &header->len, &header->size, at, length
 		);
-
-		header->len = (int) strlen (header->value);
 	}
 
 	// reset temp header after the actual value has been handled
 	http_header_reset (&multi_part->temp_header);
 
-	return 0;
+	return retval;
 
 }
 
@@ -612,16 +627,46 @@ static int http_receive_mpart_discard (MultiPart *multi_part) {
 
 // a name that is empty after it was sanitized, or that refers to a directory,
 // is replaced, so the file is always saved inside the uploads path
-static void http_receive_mpart_filename_fallback (MultiPart *multi_part) {
+static int http_receive_mpart_filename_fallback (HttpReceive *http_receive, MultiPart *multi_part) {
 
 	const char *filename = multi_part->filename;
 
+	int retval = 0;
+
 	if (!filename[0] || !strcmp (filename, ".") || !strcmp (filename, "..")) {
-		(void) snprintf (
-			multi_part->filename, HTTP_MULTI_PART_FILENAME_SIZE,
-			"%s", HTTP_MULTI_PART_DEFAULT_FILENAME
+		multi_part->filename_len = 0;
+
+		retval = http_receive_mpart_text_append (
+			http_receive, &multi_part->filename, &multi_part->filename_len, &multi_part->filename_size,
+			HTTP_MULTI_PART_DEFAULT_FILENAME, strlen (HTTP_MULTI_PART_DEFAULT_FILENAME)
 		);
 	}
+
+	return retval;
+
+}
+
+// the filename of the part is the original one, in the arena of the request, sanitized: it is kept whole,
+// only the path where its file is saved has a limit (HTTP_MULTI_PART_SAVED_FILENAME_SIZE)
+static int http_receive_mpart_filename_set (
+	HttpReceive *http_receive, MultiPart *multi_part, const String *original_filename
+) {
+
+	if (http_receive_mpart_text_append (
+		http_receive, &multi_part->filename, &multi_part->filename_len, &multi_part->filename_size,
+		original_filename->str, original_filename->len
+	)) {
+		return 1;
+	}
+
+	files_sanitize_filename (multi_part->filename);
+	multi_part->filename_len = (int) strlen (multi_part->filename);
+
+	if (http_receive_mpart_filename_fallback (http_receive, multi_part)) return 1;
+
+	multi_part->filename_len = (int) strlen (multi_part->filename);
+
+	return 0;
 
 }
 
@@ -737,16 +782,7 @@ int http_receive_handle_mpart_headers_completed (CerverHttpMultipart *parser) {
 				// stats
 				http_receive->file_stats->n_uploaded_files += 1;
 
-				// sanitize file
-				(void) snprintf (
-					multi_part->filename, HTTP_MULTI_PART_FILENAME_SIZE,
-					"%s", original_filename->str
-				);
-
-				files_sanitize_filename (multi_part->filename);
-				http_receive_mpart_filename_fallback (multi_part);
-
-				multi_part->filename_len = (int) strlen (multi_part->filename);
+				if (http_receive_mpart_filename_set (http_receive, multi_part, original_filename)) return 1;
 
 				http_receive->request->n_files += 1;
 
@@ -812,7 +848,7 @@ int http_receive_handle_mpart_data (
 
 	return (multi_part->fd != -1) ?
 		http_receive_mpart_file_write (http_receive, multi_part, at, length) :
-		http_receive_mpart_value_append (multi_part, at, length);
+		http_receive_mpart_value_append (http_receive, multi_part, at, length);
 
 }
 

@@ -2,6 +2,8 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include <cerver/collections/arena.h>
+
 #include <cerver/http/core/http.h>
 #include <cerver/http/requests/multipart.h>
 
@@ -14,7 +16,8 @@ static void test_http_multi_part_fields (MultiPart *mpart) {
 	test_check_unsigned_eq (mpart->next_header, MULTI_PART_HEADER_INVALID, NULL);
 	for (u8 i = 0; i < MULTI_PART_HEADERS_SIZE; i++) {
 		test_check_int_eq (mpart->headers[i].len, 0, NULL);
-		test_check_str_empty (mpart->headers[i].value);
+		test_check_int_eq (mpart->headers[i].size, 0, NULL);
+		test_check_null_ptr (mpart->headers[i].value);
 	}
 
 	test_check_int_eq (mpart->temp_header.len, 0, NULL);
@@ -25,7 +28,9 @@ static void test_http_multi_part_fields (MultiPart *mpart) {
 	test_check_null_ptr (mpart->name);
 
 	test_check_int_eq (mpart->filename_len, 0, NULL);
-	test_check_str_empty (mpart->filename);
+	test_check_int_eq (mpart->filename_size, 0, NULL);
+	test_check_null_ptr (mpart->filename);
+	test_check_str_empty (http_multi_part_get_filename (mpart));
 
 	test_check_int_eq (mpart->generated_filename_len, 0, NULL);
 	test_check_str_empty (mpart->generated_filename);
@@ -40,7 +45,43 @@ static void test_http_multi_part_fields (MultiPart *mpart) {
 	test_check_false (mpart->moved_file);
 
 	test_check_int_eq (mpart->value_len, 0, NULL);
-	test_check_str_empty (mpart->value);
+	test_check_int_eq (mpart->value_size, 0, NULL);
+	test_check_null_ptr (mpart->value);
+	test_check_str_empty (http_multi_part_get_value (mpart));
+
+}
+
+// the arena where a test puts the texts of its parts, like the one of a request
+#define TEST_MULTI_PART_ARENA_CHUNK			(1 << 12)
+
+static Arena *test_multi_part_arena (void) {
+
+	Arena *arena = arena_create (TEST_MULTI_PART_ARENA_CHUNK);
+	test_check_ptr (arena);
+
+	return arena;
+
+}
+
+static void test_multi_part_set_filename (Arena *arena, MultiPart *mpart, const char *filename) {
+
+	test_check_unsigned_eq (
+		http_multi_part_text_append (
+			arena, &mpart->filename, &mpart->filename_len, &mpart->filename_size, filename, strlen (filename)
+		),
+		0, NULL
+	);
+
+}
+
+static void test_multi_part_set_value (Arena *arena, MultiPart *mpart, const char *value) {
+
+	test_check_unsigned_eq (
+		http_multi_part_text_append (
+			arena, &mpart->value, &mpart->value_len, &mpart->value_size, value, strlen (value)
+		),
+		0, NULL
+	);
 
 }
 
@@ -150,15 +191,14 @@ static void test_http_multi_part_get_filename (void) {
 
 	const char *filename = "file";
 
+	Arena *arena = test_multi_part_arena ();
 	MultiPart *mpart = test_http_multi_part_new ();
 
 	test_check_ptr (mpart);
 
 	mpart->type = MULTI_PART_TYPE_FILE;
 
-	// manualy set mpart filename
-	(void) strncpy (mpart->filename, filename, HTTP_MULTI_PART_FILENAME_SIZE - 1);
-	mpart->filename_len = strlen (mpart->filename);
+	test_multi_part_set_filename (arena, mpart, filename);
 
 	test_check_str_eq (http_multi_part_get_filename (mpart), filename, NULL);
 
@@ -167,6 +207,7 @@ static void test_http_multi_part_get_filename (void) {
 	test_check_true (http_multi_part_is_not_empty (mpart));
 
 	http_multi_part_delete (mpart);
+	arena_delete (arena);
 
 }
 
@@ -246,15 +287,14 @@ static void test_http_multi_part_get_value (void) {
 
 	static const char *value = "hola";
 
+	Arena *arena = test_multi_part_arena ();
 	MultiPart *mpart = test_http_multi_part_new ();
 
 	test_check_ptr (mpart);
 
 	mpart->type = MULTI_PART_TYPE_VALUE;
 
-	// manualy set mpart value
-	(void) strncpy (mpart->value, value, HTTP_MULTI_PART_VALUE_SIZE - 1);
-	mpart->value_len = strlen (mpart->value);
+	test_multi_part_set_value (arena, mpart, value);
 
 	test_check_str_eq (http_multi_part_get_value (mpart), value, NULL);
 
@@ -263,6 +303,7 @@ static void test_http_multi_part_get_value (void) {
 	test_check_true (http_multi_part_is_not_empty (mpart));
 
 	http_multi_part_delete (mpart);
+	arena_delete (arena);
 
 }
 
@@ -276,19 +317,16 @@ static void test_http_multi_part_reset (void) {
 
 	static const char *value = "hola";
 
+	Arena *arena = test_multi_part_arena ();
 	MultiPart *mpart = test_http_multi_part_new ();
 
 	test_check_ptr (mpart);
 
-	// manualy set mpart filename
-	(void) strncpy (mpart->filename, filename, HTTP_MULTI_PART_FILENAME_SIZE - 1);
-	mpart->filename_len = strlen (mpart->filename);
+	test_multi_part_set_filename (arena, mpart, filename);
 
 	http_multi_part_set_generated_filename (mpart, "%s/%s", path, filename);
 
-	// manualy set mpart value
-	(void) strncpy (mpart->value, value, HTTP_MULTI_PART_VALUE_SIZE - 1);
-	mpart->value_len = strlen (mpart->value);
+	test_multi_part_set_value (arena, mpart, value);
 
 	http_multi_part_reset (mpart);
 
@@ -298,6 +336,7 @@ static void test_http_multi_part_reset (void) {
 	test_http_multi_part_fields (mpart);
 
 	http_multi_part_delete (mpart);
+	arena_delete (arena);
 
 }
 
