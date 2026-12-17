@@ -136,6 +136,30 @@ static void test_http_content_type_is_json (void) {
 
 }
 
+static const char *content_type_mov_string = { "mov" };
+static const char *content_type_mkv_string = { "mkv" };
+
+static const char *content_type_mov_description = { "video/quicktime" };
+static const char *content_type_mkv_description = { "video/x-matroska" };
+
+// the videos of QuickTime and Matroska had no content type, so they were sent without their mime (#374)
+static void test_http_content_type_videos (void) {
+
+	test_check_str_eq (http_content_type_mime_with_extension (content_type_mov_string), content_type_mov_description, NULL);
+	test_check_str_eq (http_content_type_mime_with_extension (content_type_mkv_string), content_type_mkv_description, NULL);
+
+	test_check_str_eq (
+		http_content_type_extension (http_content_type_with_mime (content_type_mov_description)),
+		content_type_mov_string, NULL
+	);
+
+	test_check_str_eq (
+		http_content_type_extension (http_content_type_with_mime (content_type_mkv_description)),
+		content_type_mkv_string, NULL
+	);
+
+}
+
 // the lookups of a NULL mime or extension find nothing
 static void test_http_content_type_null (void) {
 
@@ -156,6 +180,7 @@ void http_tests_contents (void) {
 	test_http_content_type_by_extension ();
 	test_http_content_type_mime_by_extension ();
 	test_http_content_type_is_json ();
+	test_http_content_type_videos ();
 	test_http_content_type_null ();
 
 	(void) printf ("Done!\n");
