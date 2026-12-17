@@ -159,6 +159,14 @@ struct _MultiPart {
 	/** @brief The name of the part, taken from #params; it must not be deleted. */
 	const String *name;
 	/**
+	 * @brief The filename of the part as the client sent it, without its quotes and not sanitized, taken from
+	 * #params; it must not be deleted.
+	 *
+	 * @since 2.0b-82
+	 */
+	const String *original_filename;
+
+	/**
 	 * @brief The sanitized original filename, that lives in the arena of the request.
 	 *
 	 * It is whole; only the name of the saved file is shortened to fit in #HTTP_MULTI_PART_SAVED_NAME_MAX_SIZE.
@@ -274,6 +282,30 @@ CERVER_PUBLIC bool http_multi_part_is_value (
  * @return the name, that belongs to the part; NULL if it has none
  */
 CERVER_PUBLIC const String *http_multi_part_get_name (
+	const MultiPart *multi_part
+);
+
+/**
+ * @brief Returns the filename of a part as the client sent it: without its quotes, byte by byte (UTF-8 included) and
+ * not sanitized.
+ *
+ * @param[in] multi_part the part
+ * @return the original filename, that belongs to the part; empty if it has none
+ * @warning It is not safe as a path: use http_multi_part_get_filename () or the saved filename for the file system.
+ * @since 2.0b-82
+ */
+CERVER_PUBLIC const char *http_multi_part_get_original_filename (
+	const MultiPart *multi_part
+);
+
+/**
+ * @brief Returns the length of the original filename of a part.
+ *
+ * @param[in] multi_part the part
+ * @return the length, 0 if it has none
+ * @since 2.0b-82
+ */
+CERVER_PUBLIC int http_multi_part_get_original_filename_len (
 	const MultiPart *multi_part
 );
 

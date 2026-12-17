@@ -24,6 +24,7 @@ static void test_http_multi_part_fields (MultiPart *mpart) {
 	test_check_ptr (mpart->params);
 
 	test_check_null_ptr (mpart->name);
+	test_check_null_ptr (mpart->original_filename);
 
 	test_check_int_eq (mpart->filename.len, 0, NULL);
 	test_check_int_eq (mpart->filename.size, 0, NULL);
@@ -80,6 +81,10 @@ static void test_http_multi_part_create (void) {
 	test_check_false (http_multi_part_is_value (mpart));
 
 	test_check_null_ptr (http_multi_part_get_name (mpart));
+
+	test_check_ptr (http_multi_part_get_original_filename (mpart));
+	test_check_str_empty (http_multi_part_get_original_filename (mpart));
+	test_check_int_eq (http_multi_part_get_original_filename_len (mpart), 0, NULL);
 
 	test_check_ptr (http_multi_part_get_filename (mpart));
 	test_check_str_empty (http_multi_part_get_filename (mpart));

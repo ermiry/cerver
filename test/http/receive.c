@@ -107,6 +107,7 @@ typedef struct TestReceiveFile {
 
 	size_t size;
 	char content[TEST_RECEIVE_VALUE_SIZE];
+	char original_filename[TEST_RECEIVE_VALUE_SIZE];
 	char filename[TEST_RECEIVE_VALUE_SIZE];
 	char saved_filename[TEST_RECEIVE_PATH_SIZE];
 
@@ -395,6 +396,7 @@ static void test_receive_observe_file (const MultiPart *multi_part) {
 		TestReceiveFile *file = &observed.files[observed.n_files];
 		observed.n_files += 1;
 
+		test_receive_copy_c_string (file->original_filename, http_multi_part_get_original_filename (multi_part));
 		test_receive_copy_c_string (file->filename, http_multi_part_get_filename (multi_part));
 		test_receive_copy_c_string (file->saved_filename, http_multi_part_get_saved_filename (multi_part));
 
@@ -1916,6 +1918,7 @@ static void test_receive_part_long_value (Cerver *cerver) {
 
 #define TEST_RECEIVE_PART_EXTENSION			".txt"
 
+static const char *expected_part_original_filename = NULL;
 static const char *expected_part_filename = NULL;
 static const char *expected_saved_extension = NULL;
 
@@ -1942,6 +1945,7 @@ static void test_receive_check_part_file (void) {
 	test_receive_expect (test_receive_status_is ("200"));
 	test_receive_expect (observed.n_handled == 1);
 	test_receive_expect (observed.n_files == 1);
+	test_receive_expect (!strcmp (observed.files[0].original_filename, expected_part_original_filename));
 	test_receive_expect (!strcmp (observed.files[0].filename, expected_part_filename));
 	test_receive_expect (!strcmp (observed.files[0].content, TEST_RECEIVE_PART_CONTENT));
 
@@ -1954,9 +1958,11 @@ static void test_receive_check_part_file (void) {
 
 }
 
-// a file part with that filename, whole, split at every byte and byte by byte
-static void test_receive_part_file_case (
-	Cerver *cerver, const char *case_name, const char *filename, const char *saved_extension
+// a file part with that filename, whole, split at every byte and byte by byte;
+// its sanitized filename is the same one when sanitized is NULL
+static void test_receive_part_sanitized_file_case (
+	Cerver *cerver, const char *case_name,
+	const char *filename, const char *sanitized, const char *saved_extension
 ) {
 
 	char params[TEST_RECEIVE_PART_REQUEST_SIZE] = { 0 };
@@ -1964,11 +1970,20 @@ static void test_receive_part_file_case (
 
 	char *request = test_receive_part_request (params, TEST_RECEIVE_PART_CONTENT);
 
-	expected_part_filename = filename;
+	expected_part_original_filename = filename;
+	expected_part_filename = sanitized ? sanitized : filename;
 	expected_saved_extension = saved_extension;
 	test_receive_every_split (cerver, case_name, request, strlen (request), test_receive_check_part_file);
 
 	free (request);
+
+}
+
+static void test_receive_part_file_case (
+	Cerver *cerver, const char *case_name, const char *filename, const char *saved_extension
+) {
+
+	test_receive_part_sanitized_file_case (cerver, case_name, filename, NULL, saved_extension);
 
 }
 
@@ -1991,6 +2006,24 @@ static void test_receive_part_long_filename (Cerver *cerver) {
 	test_receive_part_file_case (cerver, "a file with an extension longer than 256 bytes", filename, NULL);
 
 	free (name);
+
+}
+
+// the filename as the client sent it is kept, byte by byte: only the saved name is sanitized
+// (the sanitize removes the space and every byte that is not ASCII, so NFC and NFD end different)
+static void test_receive_part_original_filename (Cerver *cerver) {
+
+	test_receive_part_sanitized_file_case (
+		cerver, "a file with a filename in UTF-8 NFC",
+		"analcoh" "\xc3\xb3" "licos final" TEST_RECEIVE_PART_EXTENSION,
+		"analcohlicosfinal" TEST_RECEIVE_PART_EXTENSION, TEST_RECEIVE_PART_EXTENSION
+	);
+
+	test_receive_part_sanitized_file_case (
+		cerver, "a file with a filename in UTF-8 NFD",
+		"analcoho" "\xcc\x81" "licos final" TEST_RECEIVE_PART_EXTENSION,
+		"analcoholicosfinal" TEST_RECEIVE_PART_EXTENSION, TEST_RECEIVE_PART_EXTENSION
+	);
 
 }
 
@@ -2868,6 +2901,7 @@ void http_tests_receive (void) {
 	test_receive_part_headers (cerver);
 	test_receive_part_long_value (cerver);
 	test_receive_part_long_filename (cerver);
+	test_receive_part_original_filename (cerver);
 	test_receive_upload_error (cerver);
 	test_receive_foreign_files (cerver);
 	test_receive_empty_generated_filename (cerver);

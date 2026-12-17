@@ -657,10 +657,11 @@ int http_receive_handle_mpart_headers_completed (multipart_parser *parser) {
 			multi_part->params = http_mpart_attributes_parse (end);
 
 			multi_part->name = key_value_pairs_get_value (multi_part->params, "name");
-			// multi_part->filename = key_value_pairs_get_value (multi_part->params, "filename");
 			const String *original_filename = key_value_pairs_get_value (
 				multi_part->params, "filename"
 			);
+
+			multi_part->original_filename = original_filename;
 
 			if (original_filename) {
 				multi_part->type = MULTI_PART_TYPE_FILE;
