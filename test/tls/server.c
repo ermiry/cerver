@@ -334,6 +334,8 @@ static u64 server_reloads (const TlsStats *stats) { return stats->reloads; }
 
 static u64 server_timeouts (const TlsStats *stats) { return stats->failures[TLS_FAILURE_TIMEOUT]; }
 
+static u64 server_protocol_failures (const TlsStats *stats) { return stats->failures[TLS_FAILURE_PROTOCOL]; }
+
 // waits until a stat of the cerver reaches the expected value
 static u64 server_wait_stat (const TlsServer *server, u64 (*field) (const TlsStats *), const u64 expected) {
 
@@ -384,9 +386,11 @@ static void test_server_versions (const TestCertificates *certificates) {
 	test_check_false (old->connected);
 	raw_tls_close (old);
 
+	// the cerver counts the failure of the handshake after the client saw it, in its own thread
+	test_check_true (server_wait_stat (server, server_protocol_failures, 1) >= 1);
+
 	const TlsStats stats = server_stats (server);
 	test_check_true (stats.handshakes >= 2);
-	test_check_true (stats.failures[TLS_FAILURE_PROTOCOL] >= 1);
 
 	server_stop (server);
 
