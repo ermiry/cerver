@@ -169,11 +169,14 @@ typedef struct FaultsWatch {
 	pthread_t thread;
 	size_t size;
 
+	// the allocations of every thread are watched, not only the ones of the thread that started the watch
+	bool any_thread;
+
 } FaultsWatch;
 
 static FaultsWatch faults_watch;
 
-void faults_watch_start (const size_t size) {
+static void faults_watch_begin (const size_t size, const bool any_thread) {
 
 	for (unsigned int i = 0; i < FAULTS_WATCH_CAPACITY; i++) {
 		__atomic_store_n (&faults_watch.pointers[i], NULL, __ATOMIC_RELEASE);
@@ -183,8 +186,21 @@ void faults_watch_start (const size_t size) {
 
 	faults_watch.thread = pthread_self ();
 	faults_watch.size = size;
+	faults_watch.any_thread = any_thread;
 
 	__atomic_store_n (&faults_watch.watching, true, __ATOMIC_RELEASE);
+
+}
+
+void faults_watch_start (const size_t size) {
+
+	faults_watch_begin (size, false);
+
+}
+
+void faults_watch_start_any_thread (const size_t size) {
+
+	faults_watch_begin (size, true);
 
 }
 
@@ -229,11 +245,18 @@ static bool faults_watch_sized (const size_t size) {
 
 }
 
+// the thread that started the watch, or any one when the watch takes them all
+static bool faults_watch_threaded (void) {
+
+	return faults_watch.any_thread || pthread_equal (faults_watch.thread, pthread_self ());
+
+}
+
 // an allocation of the watched size in the watched thread is kept
 static void faults_watch_add (void *pointer, const size_t size) {
 
 	const bool watched = pointer && __atomic_load_n (&faults_watch.watching, __ATOMIC_ACQUIRE)
-		&& faults_watch_sized (size) && pthread_equal (faults_watch.thread, pthread_self ());
+		&& faults_watch_sized (size) && faults_watch_threaded ();
 
 	if (!watched) return;
 

@@ -3,14 +3,33 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include <poll.h>
+#include <pthread.h>
+#include <sys/socket.h>
+#include <sys/types.h>
+#include <unistd.h>
+
 #include <cerver/types/types.h>
 
+#include <cerver/core/cerver.h>
+#include <cerver/core/end.h>
+#include <cerver/core/start.h>
+
+#include <cerver/http/core/handler.h>
+#include <cerver/http/core/http.h>
+#include <cerver/http/core/routes.h>
 #include <cerver/http/headers/fields.h>
 #include <cerver/http/http2/bridge.h>
 #include <cerver/http/http2/frame.h>
 #include <cerver/http/http2/hpack.h>
+#include <cerver/http/http2/http2.h>
+#include <cerver/http/requests/request.h>
+#include <cerver/http/responses/response.h>
+#include <cerver/http/routes/route.h>
 
+#include "../address.h"
 #include "../test.h"
+#include "../websockets/raw.h"
 #include "faults.h"
 #include "http2.h"
 
@@ -48,6 +67,29 @@
 
 // a body that is not the size of any buffer of the request
 #define FAULTS_HTTP2_DATA_CHARACTER			'd'
+
+// the cerver of a real connection, after the ports of the WebSockets of the faults
+#define FAULTS_HTTP2_PORT					((1 << 14) + (1 << 10))
+#define FAULTS_HTTP2_THREADS				4
+
+// the value of the header of the response of the real connection, raw (FAULTS_HTTP2_RAW_CHARACTER): the reader of
+// the bridge keeps it in a buffer of 2^12 bytes, and the block of the encoder, that has the status and the name
+// before it, grows to 2^13 in one realloc () that nothing else of the path makes
+#define FAULTS_HTTP2_RESPONSE_VALUE_SIZE	((1 << 12) - (1 << 3))
+#define FAULTS_HTTP2_ENCODER_GROWN			(1 << 13)
+
+// the bytes of a read of the client, and the milliseconds that it waits for the cerver
+#define FAULTS_HTTP2_RECEIVE_SIZE			(1 << 14)
+#define FAULTS_HTTP2_CLIENT_TIMEOUT			(test_milliseconds (1 << 13))
+#define FAULTS_HTTP2_MILLISECONDS			1000.0
+
+#define FAULTS_HTTP2_CLIENT_STREAM			1
+#define FAULTS_HTTP2_STATUS_BASE			10
+
+static const char *faults_http2_route = { "faults" };
+static const char *faults_http2_status_name = { ":status" };
+
+static char faults_http2_response_value[FAULTS_HTTP2_RESPONSE_VALUE_SIZE + 1];
 
 static const char *faults_http2_name = { "x-large" };
 static const char *faults_http2_small_name = { "x-small" };
@@ -645,6 +687,343 @@ static void faults_http2_bridge (void) {
 
 #pragma endregion
 
+#pragma region connection
+
+typedef struct FaultsHttp2Server {
+
+	Cerver *cerver;
+	HttpCerver *http_cerver;
+	pthread_t thread;
+
+} FaultsHttp2Server;
+
+// what the cerver sent in the connection of a client
+typedef struct FaultsHttp2Client {
+
+	int fd;
+	bool closed;
+
+	Http2FrameParser parser;
+	Http2HpackEncoder *encoder;
+	Http2HpackDecoder *decoder;
+
+	unsigned int status;
+	bool ended;
+
+	bool reset;
+	u32 reset_error;
+
+	bool goaway;
+	u32 goaway_error;
+
+} FaultsHttp2Client;
+
+// GET /faults, a response with the large header
+static void faults_http2_large_handler (
+	const HttpReceive *http_receive, const HttpRequest *request
+) {
+
+	(void) request;
+
+	HttpResponse *response = http_response_create (HTTP_STATUS_OK, NULL, 0);
+	if (response) {
+		(void) http_response_header_add_with_name (response, faults_http2_name, faults_http2_response_value);
+		(void) http_response_send (response, http_receive);
+		http_response_delete (response);
+	}
+
+}
+
+static void *faults_http2_server_thread (void *server_ptr) {
+
+	FaultsHttp2Server *server = (FaultsHttp2Server *) server_ptr;
+
+	(void) cerver_start (server->cerver);
+
+	return NULL;
+
+}
+
+static void faults_http2_server_start (FaultsHttp2Server *server) {
+
+	(void) memset (faults_http2_response_value, FAULTS_HTTP2_RAW_CHARACTER, FAULTS_HTTP2_RESPONSE_VALUE_SIZE);
+	faults_http2_response_value[FAULTS_HTTP2_RESPONSE_VALUE_SIZE] = '\0';
+
+	Cerver *cerver = cerver_create_web ("faults-http2", FAULTS_HTTP2_PORT, CERVER_DEFAULT_CONNECTION_QUEUE);
+	test_check_ptr (cerver);
+
+	cerver_set_handler_type (cerver, CERVER_HANDLER_TYPE_THREADS);
+	cerver_set_reusable_address_flags (cerver, true);
+	test_check_unsigned_eq (cerver_set_bind_address (cerver, test_address ()), 0, NULL);
+	cerver_set_thpool_n_threads (cerver, FAULTS_HTTP2_THREADS);
+
+	HttpCerver *http_cerver = (HttpCerver *) cerver->cerver_data;
+	test_check_unsigned_eq (http_cerver_set_http2 (http_cerver, true), 0, NULL);
+	http_cerver_route_register (http_cerver, http_route_create (REQUEST_METHOD_GET, faults_http2_route, faults_http2_large_handler));
+
+	server->cerver = cerver;
+	server->http_cerver = http_cerver;
+
+	test_check_int_eq (pthread_create (&server->thread, NULL, faults_http2_server_thread, server), 0, NULL);
+
+	// the first connection waits until it listens, it ends without sending anything
+	(void) close (raw_connect (FAULTS_HTTP2_PORT));
+
+}
+
+static void faults_http2_server_stop (FaultsHttp2Server *server) {
+
+	test_check_unsigned_eq (cerver_shutdown (server->cerver), 0, NULL);
+	test_check_int_eq (pthread_join (server->thread, NULL), 0, NULL);
+	test_check_unsigned_eq (cerver_teardown (server->cerver), 0, NULL);
+
+}
+
+static Http2Stats faults_http2_server_stats (const FaultsHttp2Server *server) {
+
+	Http2Stats stats;
+	http_cerver_get_http2_stats (server->http_cerver, &stats);
+
+	return stats;
+
+}
+
+// waits until no connection of HTTP/2 is open
+static u64 faults_http2_server_wait_idle (const FaultsHttp2Server *server) {
+
+	const struct timespec interval = { 0, TEST_WAIT_POLL_NANOSECONDS };
+	const double deadline = test_wait_now () + (double) TEST_WAIT_SECONDS;
+
+	u64 active = faults_http2_server_stats (server).n_active_connections;
+	while (active && (test_wait_now () < deadline)) {
+		(void) nanosleep (&interval, NULL);
+		active = faults_http2_server_stats (server).n_active_connections;
+	}
+
+	return active;
+
+}
+
+// a connection stops being an active one before its blocks are released: waits until the watched ones are
+static unsigned int faults_http2_wait_released (void) {
+
+	const struct timespec interval = { 0, TEST_WAIT_POLL_NANOSECONDS };
+	const double deadline = test_wait_now () + (double) TEST_WAIT_SECONDS;
+
+	unsigned int alive = faults_watch_alive ();
+	while (alive && (test_wait_now () < deadline)) {
+		(void) nanosleep (&interval, NULL);
+		alive = faults_watch_alive ();
+	}
+
+	return alive;
+
+}
+
+static void faults_http2_client_send_frame (
+	const FaultsHttp2Client *client, const u8 type, const u8 flags, const u32 stream_id,
+	const u8 *payload, const size_t length
+) {
+
+	u8 header[HTTP2_FRAME_HEADER_SIZE];
+	const Http2Frame frame = { (u32) length, type, flags, stream_id };
+	http2_frame_header_write (header, &frame);
+
+	raw_send (client->fd, header, HTTP2_FRAME_HEADER_SIZE);
+	if (length) raw_send (client->fd, payload, length);
+
+}
+
+static int faults_http2_client_on_field (void *data, const Http2HpackField *field) {
+
+	FaultsHttp2Client *client = (FaultsHttp2Client *) data;
+
+	const bool status = (field->name_length == strlen (faults_http2_status_name))
+		&& !strncmp (field->name, faults_http2_status_name, field->name_length);
+
+	if (status) client->status = (unsigned int) strtoul (field->value, NULL, FAULTS_HTTP2_STATUS_BASE);
+
+	return 0;
+
+}
+
+// the head of the response is in one frame: the largest one of the cerver takes it whole
+static void faults_http2_client_on_headers (FaultsHttp2Client *client, const Http2Frame *frame, const u8 *payload) {
+
+	test_check (frame->flags & HTTP2_FRAME_FLAG_END_HEADERS, "the head of the response came in more frames");
+
+	test_check_unsigned_eq (
+		http2_hpack_decode (client->decoder, payload, frame->length, 0, faults_http2_client_on_field, client),
+		HTTP2_HPACK_ERROR_NONE, NULL
+	);
+
+}
+
+// the SETTINGS of the cerver are acknowledged, the frames of the stream and the GOAWAY are kept
+static int faults_http2_client_on_frame (Http2FrameParser *parser, const Http2Frame *frame, const u8 *payload) {
+
+	FaultsHttp2Client *client = (FaultsHttp2Client *) parser->data;
+
+	const bool stream = (frame->stream_id == FAULTS_HTTP2_CLIENT_STREAM);
+
+	switch (frame->type) {
+		case HTTP2_FRAME_TYPE_SETTINGS:
+			if (!(frame->flags & HTTP2_FRAME_FLAG_ACK)) {
+				faults_http2_client_send_frame (client, HTTP2_FRAME_TYPE_SETTINGS, HTTP2_FRAME_FLAG_ACK, 0, NULL, 0);
+			}
+			break;
+
+		case HTTP2_FRAME_TYPE_HEADERS:
+			if (stream) faults_http2_client_on_headers (client, frame, payload);
+			break;
+
+		case HTTP2_FRAME_TYPE_RST_STREAM:
+			client->reset = stream;
+			client->reset_error = http2_frame_word_read (payload);
+			break;
+
+		case HTTP2_FRAME_TYPE_GOAWAY:
+			client->goaway = true;
+			client->goaway_error = http2_frame_word_read (payload + HTTP2_FRAME_WORD_SIZE);
+			break;
+
+		default: break;
+	}
+
+	if (stream && (frame->flags & HTTP2_FRAME_FLAG_END_STREAM)) client->ended = true;
+
+	return 0;
+
+}
+
+// connects, and sends the preface, empty settings and a request of the large response
+static void faults_http2_client_open (FaultsHttp2Client *client) {
+
+	(void) memset (client, 0, sizeof (FaultsHttp2Client));
+
+	client->fd = raw_connect (FAULTS_HTTP2_PORT);
+	http2_frame_parser_init (&client->parser, faults_http2_client_on_frame, client, HTTP2_FRAME_DEFAULT_MAX_SIZE);
+
+	client->encoder = http2_hpack_encoder_create (HTTP2_HPACK_DEFAULT_TABLE_SIZE);
+	test_check_ptr (client->encoder);
+	client->decoder = http2_hpack_decoder_create (HTTP2_HPACK_DEFAULT_TABLE_SIZE);
+	test_check_ptr (client->decoder);
+
+	raw_send (client->fd, HTTP2_CLIENT_PREFACE, HTTP2_CLIENT_PREFACE_SIZE);
+	faults_http2_client_send_frame (client, HTTP2_FRAME_TYPE_SETTINGS, 0, 0, NULL, 0);
+
+	http2_hpack_encoder_begin (client->encoder);
+	for (unsigned int index = 0; index < FAULTS_HTTP2_N_PSEUDO; index++) {
+		const Http2HpackField field = faults_http2_field (
+			faults_http2_pseudo[index].name, faults_http2_pseudo[index].value, strlen (faults_http2_pseudo[index].value)
+		);
+
+		test_check_unsigned_eq (http2_hpack_encoder_add (client->encoder, &field), 0, NULL);
+	}
+
+	size_t size = 0;
+	const u8 *block = http2_hpack_encoder_block (client->encoder, &size);
+	test_check_ptr (block);
+
+	faults_http2_client_send_frame (
+		client, HTTP2_FRAME_TYPE_HEADERS, HTTP2_FRAME_FLAG_END_HEADERS | HTTP2_FRAME_FLAG_END_STREAM,
+		FAULTS_HTTP2_CLIENT_STREAM, block, size
+	);
+
+}
+
+// reads the frames of the cerver until the response ends or the cerver ends the connection
+static void faults_http2_client_run (FaultsHttp2Client *client) {
+
+	u8 buffer[FAULTS_HTTP2_RECEIVE_SIZE];
+
+	const double deadline = test_wait_now () + ((double) FAULTS_HTTP2_CLIENT_TIMEOUT / FAULTS_HTTP2_MILLISECONDS);
+
+	while (!client->ended && !client->closed) {
+		test_check (test_wait_now () < deadline, "the cerver neither answered nor ended the connection");
+
+		struct pollfd pfd = { client->fd, POLLIN, 0 };
+		if (poll (&pfd, 1, FAULTS_HTTP2_CLIENT_TIMEOUT) <= 0) continue;
+
+		const ssize_t received = recv (client->fd, buffer, FAULTS_HTTP2_RECEIVE_SIZE, 0);
+		if (received <= 0) client->closed = true;
+
+		else {
+			const size_t parsed = http2_frame_parser_execute (&client->parser, buffer, (size_t) received);
+			test_check_unsigned_eq (parsed, (size_t) received, "the frames of the cerver are not valid");
+		}
+	}
+
+}
+
+static void faults_http2_client_close (FaultsHttp2Client *client) {
+
+	http2_frame_parser_end (&client->parser);
+	http2_hpack_encoder_delete (client->encoder);
+	http2_hpack_decoder_delete (client->decoder);
+
+	(void) close (client->fd);
+
+}
+
+// the encoder of a real connection can not grow its block for the head of a response: its stream is reset, and the
+// connection ends with INTERNAL_ERROR, because its table may not be the one of its client anymore; the block that it
+// had is released with the connection, and the cerver serves the next connection
+static void faults_http2_encoder_connection (void) {
+
+	FaultsHttp2Server server;
+	faults_http2_server_start (&server);
+
+	// the connection that waited until it listened ended before the one of the test
+	test_check_unsigned_eq (faults_http2_server_wait_idle (&server), 0, NULL);
+	const u64 errors = faults_http2_server_stats (&server).n_connection_errors;
+
+	// the first block of the encoder of the connection, and the one of the decoder, that live with it
+	faults_watch_start_any_thread (FAULTS_HTTP2_HPACK_INITIAL);
+
+	const unsigned int before = faults_triggered (FAULTS_FUNCTION_REALLOC);
+	faults_arm (FAULTS_FUNCTION_REALLOC, false, FAULTS_HTTP2_ENCODER_GROWN);
+
+	FaultsHttp2Client client;
+	faults_http2_client_open (&client);
+	faults_http2_client_run (&client);
+
+	faults_disarm (FAULTS_FUNCTION_REALLOC);
+	faults_http2_check_triggered (FAULTS_FUNCTION_REALLOC, before);
+
+	test_check_false (client.ended);
+	test_check_unsigned_eq (client.status, 0, "the head of the response was sent");
+	test_check_true (client.closed);
+	test_check (client.goaway, "the connection ended without a GOAWAY");
+	test_check_unsigned_eq (client.goaway_error, HTTP2_ERROR_INTERNAL_ERROR, NULL);
+
+	faults_http2_client_close (&client);
+
+	test_check_unsigned_eq (faults_http2_server_wait_idle (&server), 0, NULL);
+	const unsigned int alive = faults_http2_wait_released ();
+	faults_watch_stop ();
+
+	test_check (faults_watch_allocated () > 0, "the blocks of the connection were not watched");
+	test_check_unsigned_eq (alive, 0, "the block of the encoder leaked");
+	test_check_unsigned_eq (faults_http2_server_stats (&server).n_connection_errors, errors + 1, NULL);
+
+	// the next connection is served whole
+	faults_http2_client_open (&client);
+	faults_http2_client_run (&client);
+
+	test_check_true (client.ended);
+	test_check_unsigned_eq (client.status, HTTP_STATUS_OK, NULL);
+	test_check_false (client.reset);
+	test_check_false (client.goaway);
+
+	faults_http2_client_close (&client);
+
+	faults_http2_server_stop (&server);
+
+}
+
+#pragma endregion
+
 void faults_tests_http2 (void) {
 
 	(void) printf ("Testing FAULTS http2...\n");
@@ -657,6 +1036,8 @@ void faults_tests_http2 (void) {
 	faults_http2_hpack_encode ();
 
 	faults_http2_bridge ();
+
+	faults_http2_encoder_connection ();
 
 	(void) printf ("Done!\n");
 

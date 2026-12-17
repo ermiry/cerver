@@ -47,6 +47,9 @@ extern unsigned int faults_triggered (const FaultsFunction function);
 // until faults_watch_stop (), and their free () is seen in any thread, so a test finds what a failure path leaks
 extern void faults_watch_start (const size_t size);
 
+// like faults_watch_start (), with the allocations of every thread, like the ones of the threads of a cerver
+extern void faults_watch_start_any_thread (const size_t size);
+
 // no new allocation is watched, the ones already watched still see their free ()
 extern void faults_watch_stop (void);
 
