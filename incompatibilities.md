@@ -3,6 +3,25 @@
 The changes of each version that can break code, binaries or peers built with the version before it, the newest first.
 Unlike `CHANGELOG.md`, which only has the current version, every entry stays here.
 
+## 3.0b-16 (from 3.0b-15)
+
+The fixes before the optimization beta and the core of the Release 1.9.5 (its entry is in the
+`incompatibilities.md` of `core`). What changes for code of the 3.0b-15:
+
+- **The received files of the core are opened with `O_EXCL`:** `file_receive_actual ()` does not overwrite a path
+  that exists, the default upload handler of a files cerver tries another random number while the name exists
+  (`FILE_RECEIVE_NAME_RANDOM_MAX`, `FILE_RECEIVE_NAME_ATTEMPTS`), and the files that a client receives are saved as
+  `<time>-<random>-<filename>`.
+- **The parts of a multipart body are not truncated:** the values of the headers of a part, its filename and its
+  value grow in the arena of the request, only limited by the max request size; they were cut at 255 bytes, and a
+  part whose `name` was longer was not found by it. `cerver_http_part_value ()`, `cerver_http_part_filename ()` and
+  `cerver_http_request_part ()` give the whole bytes. The internal `HTTP_MULTI_PART_FILENAME_SIZE` and
+  `HTTP_MULTI_PART_VALUE_SIZE` are gone, and `libcerver.so` exports one more symbol, the private
+  `http_multi_part_text_append ()`.
+- **Two headers are not installed anymore:** `cerver/http/core/custom.h` and `cerver/http/headers/header.h` only had
+  what the library uses, and the umbrella `cerver/http/http.h` does not include them; `cerver_http_header_print ()`
+  is `CERVER_PRIVATE` (it is still exported).
+
 ## 3.0b-15 (from 3.0b-14)
 
 The sync with the core of `core` that the 2.0 takes: the Release 1.9.2, the 1.9.3 and the 1.9.4 (their entries are
