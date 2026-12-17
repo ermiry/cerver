@@ -1,4 +1,3 @@
-#include <ctype.h>
 #include <errno.h>
 #include <limits.h>
 #include <stdbool.h>
@@ -29,6 +28,7 @@
 #include "cerver/http/headers/fields.h"
 #include "cerver/http/parser/api.h"
 #include "cerver/http/parser/helpers.h"
+#include "cerver/http/requests/url.h"
 #include "cerver/http/websockets/client.h"
 #include "cerver/http/websockets/deflate.h"
 #include "cerver/http/websockets/handshake.h"
@@ -43,12 +43,6 @@
 
 #include "cerver/utils/log.h"
 
-#define HTTP_WEB_SOCKET_CLIENT_SCHEME_LENGTH			(sizeof (HTTP_WEB_SOCKET_CLIENT_SCHEME) - 1)
-#define HTTP_WEB_SOCKET_CLIENT_SECURE_SCHEME_LENGTH		(sizeof (HTTP_WEB_SOCKET_CLIENT_SECURE_SCHEME) - 1)
-
-#define HTTP_WEB_SOCKET_CLIENT_MAX_PORT					65535
-#define HTTP_WEB_SOCKET_CLIENT_DECIMAL_BASE				10
-
 // the bytes of the name of a header of the response, a longer one is never one that is checked
 #define HTTP_WEB_SOCKET_CLIENT_FIELD_SIZE				(1 << 6)
 
@@ -59,16 +53,7 @@ static const char *http_web_socket_client_headers_end = { "\r\n\r\n" };
 static const char *http_web_socket_client_values_separator = { ", " };
 #define HTTP_WEB_SOCKET_CLIENT_VALUES_SEPARATOR_LENGTH	2
 
-static const char http_web_socket_client_ipv6_start = '[';
-static const char http_web_socket_client_ipv6_end = ']';
 static const char http_web_socket_client_port_separator = ':';
-static const char http_web_socket_client_path_start = '/';
-static const char http_web_socket_client_query_start = '?';
-static const char http_web_socket_client_fragment_start = '#';
-
-// the characters of a url are above the space and are not the delete control
-static const unsigned char http_web_socket_client_url_space = ' ';
-static const unsigned char http_web_socket_client_url_delete = 0x7F;
 
 static const char *http_web_socket_client_root_path = { "/" };
 
@@ -114,8 +99,6 @@ static __thread const HttpWebSocketClient *http_web_socket_client_running = NULL
 #define HTTP_WEB_SOCKET_CLIENT_WAKE_VALUE				1
 
 #define HTTP_WEB_SOCKET_CLIENT_HOST_FORMAT				"%s"
-
-static const char http_web_socket_client_zero = '0';
 
 #pragma region response
 
@@ -485,203 +468,30 @@ void http_web_socket_client_delete (HttpWebSocketClient *client) {
 
 }
 
-// the host, in brackets for an IPv6, until its port or its path
-// returns the position after it, 0 on error
-static size_t http_web_socket_client_url_host (
-	HttpWebSocketClient *client, const char *url, size_t position, const size_t length
-) {
+// only a ws:// or a wss:// url is the one of a WebSocket
+static bool http_web_socket_client_url_is_web_socket (const HttpUrl *parsed) {
 
-	size_t start = position;
-	size_t end = position;
-	size_t next = 0;
-
-	if ((position < length) && (url[position] == http_web_socket_client_ipv6_start)) {
-		const char *closing = (const char *) memchr (url + position, http_web_socket_client_ipv6_end, length - position);
-		if (closing) {
-			start = position + 1;
-			end = (size_t) (closing - url);
-			next = end + 1;
-		}
-	}
-
-	else {
-		while (
-			(end < length) && (url[end] != http_web_socket_client_port_separator)
-			&& (url[end] != http_web_socket_client_path_start) && (url[end] != http_web_socket_client_query_start)
-		) {
-			end += 1;
-		}
-
-		next = end;
-	}
-
-	const size_t host_length = end - start;
-	if (next && host_length && (host_length < HTTP_WEB_SOCKET_CLIENT_HOST_SIZE)) {
-		(void) memcpy (client->host, url + start, host_length);
-		client->host[host_length] = '\0';
-	}
-
-	else {
-		next = 0;
-	}
-
-	return next;
+	return (parsed->scheme == HTTP_URL_SCHEME_WS) || (parsed->scheme == HTTP_URL_SCHEME_WSS);
 
 }
 
-// the port after the ':', 1 to 65535
-// returns the position after it, 0 on error
-static size_t http_web_socket_client_url_port (
-	HttpWebSocketClient *client, const char *url, size_t position, const size_t length
-) {
-
-	size_t next = position;
-	client->port = client->secure ? HTTP_WEB_SOCKET_CLIENT_SECURE_DEFAULT_PORT : HTTP_WEB_SOCKET_CLIENT_DEFAULT_PORT;
-
-	if ((position < length) && (url[position] == http_web_socket_client_port_separator)) {
-		unsigned long port = 0;
-		next = position + 1;
-		while ((next < length) && isdigit ((unsigned char) url[next]) && (port <= HTTP_WEB_SOCKET_CLIENT_MAX_PORT)) {
-			port = (port * HTTP_WEB_SOCKET_CLIENT_DECIMAL_BASE) + (unsigned long) (url[next] - http_web_socket_client_zero);
-			next += 1;
-		}
-
-		if ((next == (position + 1)) || !port || (port > HTTP_WEB_SOCKET_CLIENT_MAX_PORT)) next = 0;
-		else client->port = (u16) port;
-	}
-
-	return next;
-
-}
-
-// the path and the query, "/" when it has none, a URL can not have a fragment
-static u8 http_web_socket_client_url_path (
-	HttpWebSocketClient *client, const char *url, const size_t position, const size_t length
-) {
-
-	u8 retval = 1;
-
-	const char *path = url + position;
-	const size_t path_length = length - position;
-
-	if (memchr (path, http_web_socket_client_fragment_start, path_length)) {
-		retval = 1;
-	}
-
-	else if (!path_length) {
-		(void) strcpy (client->path, http_web_socket_client_root_path);
-		retval = 0;
-	}
-
-	// a query without a path is a query of the root
-	else if ((path[0] == http_web_socket_client_query_start) && ((path_length + 1) < HTTP_WEB_SOCKET_CLIENT_PATH_SIZE)) {
-		client->path[0] = http_web_socket_client_path_start;
-		(void) memcpy (client->path + 1, path, path_length);
-		client->path[path_length + 1] = '\0';
-		retval = 0;
-	}
-
-	else if ((path[0] == http_web_socket_client_path_start) && (path_length < HTTP_WEB_SOCKET_CLIENT_PATH_SIZE)) {
-		(void) memcpy (client->path, path, path_length);
-		client->path[path_length] = '\0';
-		retval = 0;
-	}
-
-	return retval;
-
-}
-
-// the url is written in the request line and in the Host header:
-// a space or a control character in it would end them and start other lines
-static bool http_web_socket_client_url_is_visible (const char *url) {
-
-	bool visible = true;
-
-	for (const unsigned char *ch = (const unsigned char *) url; visible && *ch; ch++) {
-		visible = (*ch > http_web_socket_client_url_space) && (*ch != http_web_socket_client_url_delete);
-	}
-
-	return visible;
-
-}
-
-// the host, the port and the path of the url that a client connects to
-typedef struct HttpWebSocketClientTarget {
-
-	bool secure;
-	char host[HTTP_WEB_SOCKET_CLIENT_HOST_SIZE];
-	u16 port;
-	char path[HTTP_WEB_SOCKET_CLIENT_PATH_SIZE];
-
-} HttpWebSocketClientTarget;
-
-static void http_web_socket_client_target_get (
-	const HttpWebSocketClient *client, HttpWebSocketClientTarget *target
-) {
-
-	target->secure = client->secure;
-	(void) memcpy (target->host, client->host, HTTP_WEB_SOCKET_CLIENT_HOST_SIZE);
-	target->port = client->port;
-	(void) memcpy (target->path, client->path, HTTP_WEB_SOCKET_CLIENT_PATH_SIZE);
-
-}
-
-static void http_web_socket_client_target_set (
-	HttpWebSocketClient *client, const HttpWebSocketClientTarget *target
-) {
-
-	client->secure = target->secure;
-	(void) memcpy (client->host, target->host, HTTP_WEB_SOCKET_CLIENT_HOST_SIZE);
-	client->port = target->port;
-	(void) memcpy (client->path, target->path, HTTP_WEB_SOCKET_CLIENT_PATH_SIZE);
-
-}
-
-// the size of the scheme of the url, ws:// or wss://, 0 for any other
-static size_t http_web_socket_client_url_scheme (const char *url, bool *secure) {
-
-	size_t scheme = 0;
-
-	if (!strncasecmp (url, HTTP_WEB_SOCKET_CLIENT_SCHEME, HTTP_WEB_SOCKET_CLIENT_SCHEME_LENGTH)) {
-		scheme = HTTP_WEB_SOCKET_CLIENT_SCHEME_LENGTH;
-		*secure = false;
-	}
-
-	else if (!strncasecmp (url, HTTP_WEB_SOCKET_CLIENT_SECURE_SCHEME, HTTP_WEB_SOCKET_CLIENT_SECURE_SCHEME_LENGTH)) {
-		scheme = HTTP_WEB_SOCKET_CLIENT_SECURE_SCHEME_LENGTH;
-		*secure = true;
-	}
-
-	return scheme;
-
-}
-
+// a url that is rejected in any of its parts does not change the client
 u8 http_web_socket_client_set_url (
 	HttpWebSocketClient *client, const char *url
 ) {
 
-	u8 retval = 1;
+	HttpUrl parsed;
 
-	bool secure = false;
-	const size_t scheme = (client && url) ? http_web_socket_client_url_scheme (url, &secure) : 0;
+	const bool valid = client && !http_url_parse (&parsed, url) && http_web_socket_client_url_is_web_socket (&parsed);
 
-	if (scheme && http_web_socket_client_url_is_visible (url)) {
-		const size_t length = strlen (url);
-
-		// a url that is rejected in any of its parts does not change the client
-		HttpWebSocketClientTarget previous;
-		http_web_socket_client_target_get (client, &previous);
-
-		client->secure = secure;
-
-		size_t position = http_web_socket_client_url_host (client, url, scheme, length);
-		if (position) position = http_web_socket_client_url_port (client, url, position, length);
-		if (position) retval = http_web_socket_client_url_path (client, url, position, length);
-
-		if (retval) http_web_socket_client_target_set (client, &previous);
+	if (valid) {
+		client->secure = parsed.secure;
+		(void) memcpy (client->host, parsed.host, HTTP_WEB_SOCKET_CLIENT_HOST_SIZE);
+		client->port = parsed.port;
+		(void) memcpy (client->path, parsed.target, HTTP_WEB_SOCKET_CLIENT_PATH_SIZE);
 	}
 
-	return retval;
+	return valid ? 0 : 1;
 
 }
 
