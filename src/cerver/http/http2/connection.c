@@ -65,8 +65,11 @@
 #define HTTP2_CONNECTION_CLOSED_MEMORY			(1 << 6)
 
 // the settings that the cerver sends, and the bytes of their frame
-#define HTTP2_CONNECTION_SETTINGS				6
+#define HTTP2_CONNECTION_SETTINGS				7
 #define HTTP2_CONNECTION_SETTINGS_SIZE			(HTTP2_CONNECTION_SETTINGS * HTTP2_FRAME_SETTING_SIZE)
+
+// the value of a setting that is turned on
+#define HTTP2_CONNECTION_SETTING_ON				1
 
 // the frames of a response that leave in one send, each one with its header and its payload
 #define HTTP2_OUTPUT_FRAMES						(1 << 3)
@@ -517,7 +520,8 @@ static u8 http2_connection_send_goaway (Http2Connection *connection, const Http2
 
 }
 
-// what the cerver tells its client of its connections; it never takes the priorities of RFC 7540 (RFC 9218)
+// what the cerver tells its client of its connections; it never takes the priorities of RFC 7540 (RFC 9218),
+// and it takes the extended CONNECT of the WebSockets (RFC 8441)
 static u8 http2_connection_send_settings (Http2Connection *connection) {
 
 	const Http2Settings *settings = &connection->settings;
@@ -535,7 +539,9 @@ static u8 http2_connection_send_settings (Http2Connection *connection) {
 	next += HTTP2_FRAME_SETTING_SIZE;
 	http2_frame_setting_write (next, HTTP2_SETTING_MAX_HEADER_LIST_SIZE, settings->max_header_list_size);
 	next += HTTP2_FRAME_SETTING_SIZE;
-	http2_frame_setting_write (next, HTTP2_SETTING_NO_RFC7540_PRIORITIES, 1);
+	http2_frame_setting_write (next, HTTP2_SETTING_NO_RFC7540_PRIORITIES, HTTP2_CONNECTION_SETTING_ON);
+	next += HTTP2_FRAME_SETTING_SIZE;
+	http2_frame_setting_write (next, HTTP2_SETTING_ENABLE_CONNECT_PROTOCOL, HTTP2_CONNECTION_SETTING_ON);
 
 	const Http2Frame frame = { HTTP2_CONNECTION_SETTINGS_SIZE, HTTP2_FRAME_TYPE_SETTINGS, 0, 0 };
 
