@@ -380,21 +380,14 @@ static int http_receive_mpart_text_failed (HttpReceive *http_receive) {
 
 }
 
-// adds a piece of a multi-part value, a value that does not fit is truncated
+// adds a piece of a multi-part value, it grows in the arena of the request
 static int http_receive_mpart_value_append (
-	MultiPart *multi_part, const char *at, const size_t length
+	HttpReceive *http_receive, MultiPart *multi_part, const char *at, const size_t length
 ) {
 
-	char *end = multi_part->value + multi_part->value_len;
-
-	(void) snprintf (
-		end, HTTP_MULTI_PART_VALUE_SIZE - multi_part->value_len,
-		"%.*s", (int) length, at
-	);
-
-	multi_part->value_len = (int) strlen (multi_part->value);
-
-	return 0;
+	return http_mpart_text_append (
+		http_request_get_arena (http_receive->request), &multi_part->value, at, length
+	) ? http_receive_mpart_text_failed (http_receive) : 0;
 
 }
 
@@ -688,9 +681,11 @@ int http_receive_handle_mpart_data (
 
 	if (multi_part->discard) return 0;
 
-	return (multi_part->fd != -1) ?
-		http_receive_mpart_file_write (http_receive, multi_part, at, length) :
-		http_receive_mpart_value_append (multi_part, at, length);
+	if (multi_part->fd != -1) return http_receive_mpart_file_write (http_receive, multi_part, at, length);
+
+	// a file that is not saved (there is no uploads path) is not kept as a value
+	return (multi_part->type == MULTI_PART_TYPE_VALUE) ?
+		http_receive_mpart_value_append (http_receive, multi_part, at, length) : 0;
 
 }
 

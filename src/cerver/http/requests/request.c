@@ -943,7 +943,7 @@ const char *http_request_multi_parts_get_value (
 
 	if (http_request && key) {
 		MultiPart *mpart = http_request_multi_parts_get_internal (http_request, key);
-		if (mpart) return mpart->value;
+		if (mpart) return http_multi_part_get_value (mpart);
 	}
 
 	return NULL;

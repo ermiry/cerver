@@ -40,8 +40,18 @@ static void test_http_multi_part_fields (MultiPart *mpart) {
 
 	test_check_false (mpart->moved_file);
 
-	test_check_int_eq (mpart->value_len, 0, NULL);
-	test_check_str_empty (mpart->value);
+	test_check_int_eq (mpart->value.len, 0, NULL);
+	test_check_int_eq (mpart->value.size, 0, NULL);
+	test_check_null_ptr (mpart->value.value);
+
+}
+
+// a text of a part with the bytes of a buffer of the test, as the parser sets it in the arena of the request
+static void test_http_multi_part_text_set (MultiPartText *text, char *buffer) {
+
+	text->value = buffer;
+	text->len = (int) strlen (buffer);
+	text->size = text->len + 1;
 
 }
 
@@ -246,6 +256,7 @@ static void test_http_multi_part_get_total_wrote (void) {
 static void test_http_multi_part_get_value (void) {
 
 	static const char *value = "hola";
+	char value_buffer[] = { "hola" };
 
 	MultiPart *mpart = test_http_multi_part_new ();
 
@@ -254,8 +265,7 @@ static void test_http_multi_part_get_value (void) {
 	mpart->type = MULTI_PART_TYPE_VALUE;
 
 	// manualy set mpart value
-	(void) strncpy (mpart->value, value, HTTP_MULTI_PART_VALUE_SIZE - 1);
-	mpart->value_len = strlen (mpart->value);
+	test_http_multi_part_text_set (&mpart->value, value_buffer);
 
 	test_check_str_eq (http_multi_part_get_value (mpart), value, NULL);
 
@@ -275,7 +285,7 @@ static void test_http_multi_part_reset (void) {
 	char buffer[HTTP_MULTI_PART_GENERATED_FILENAME_SIZE] = { 0 };
 	(void) snprintf (buffer, HTTP_MULTI_PART_GENERATED_FILENAME_SIZE, "%s/%s", path, filename);
 
-	static const char *value = "hola";
+	char value_buffer[] = { "hola" };
 
 	MultiPart *mpart = test_http_multi_part_new ();
 
@@ -288,8 +298,7 @@ static void test_http_multi_part_reset (void) {
 	http_multi_part_set_generated_filename (mpart, "%s/%s", path, filename);
 
 	// manualy set mpart value
-	(void) strncpy (mpart->value, value, HTTP_MULTI_PART_VALUE_SIZE - 1);
-	mpart->value_len = strlen (mpart->value);
+	test_http_multi_part_text_set (&mpart->value, value_buffer);
 
 	http_multi_part_reset (mpart);
 

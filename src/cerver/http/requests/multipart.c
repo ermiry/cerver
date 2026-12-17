@@ -13,7 +13,16 @@
 #include "cerver/http/core/pairs.h"
 #include "cerver/http/requests/multipart.h"
 
+static const char *const multi_part_empty_text = { "" };
+
 #pragma region parts
+
+// the bytes of a text of a part, empty while it has none
+static const char *http_multi_part_text (const MultiPartText *text) {
+
+	return text->value ? text->value : multi_part_empty_text;
+
+}
 
 void *http_multi_part_new (void) {
 
@@ -50,8 +59,7 @@ void *http_multi_part_new (void) {
 
 		multi_part->moved_file = false;
 
-		multi_part->value_len = 0;
-		(void) memset (multi_part->value, 0, HTTP_MULTI_PART_VALUE_SIZE);
+		(void) memset (&multi_part->value, 0, sizeof (MultiPartText));
 
 		multi_part->error = 0;
 	}
@@ -109,8 +117,8 @@ void http_multi_part_reset (MultiPart *multi_part) {
 
 		multi_part->moved_file = false;
 
-		multi_part->value_len = 0;
-		(void) memset (multi_part->value, 0, HTTP_MULTI_PART_VALUE_SIZE);
+		// the value lived in the arena of the request that ended
+		(void) memset (&multi_part->value, 0, sizeof (MultiPartText));
 
 		multi_part->error = 0;
 	}
@@ -147,7 +155,7 @@ bool http_multi_part_is_not_empty (const MultiPart *multi_part) {
 		case MULTI_PART_TYPE_VALUE: {
 			result |= http_multi_part_name_is_not_empty (multi_part);
 
-			result |= (multi_part->value_len && strlen (multi_part->value));
+			result |= (multi_part->value.len && strlen (multi_part->value.value));
 		} break;
 
 		default: break;
@@ -300,7 +308,7 @@ const char *http_multi_part_get_value (
 	const MultiPart *multi_part
 ) {
 
-	return multi_part->value;
+	return http_multi_part_text (&multi_part->value);
 
 }
 
@@ -308,7 +316,7 @@ int http_multi_part_get_value_len (
 	const MultiPart *multi_part
 ) {
 
-	return multi_part->value_len;
+	return multi_part->value.len;
 
 }
 
@@ -403,7 +411,7 @@ void http_multi_part_print (const MultiPart *mpart) {
 		else if (mpart->type == MULTI_PART_TYPE_VALUE) {
 			(void) printf (
 				"VALUE: %s - %s\n",
-				mpart->name->str, mpart->value
+				mpart->name->str, http_multi_part_text (&mpart->value)
 			);
 		}
 	}

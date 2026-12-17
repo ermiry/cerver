@@ -1809,6 +1809,7 @@ static void test_receive_attribute_without_value (Cerver *cerver) {
 
 // what the checks of the parts expect
 static const char *expected_part_name = NULL;
+static const char *expected_part_value = NULL;
 
 // a request with one part: the params of its Content-Disposition and its content
 static char *test_receive_part_request (const char *params, const char *content) {
@@ -1850,24 +1851,33 @@ static void test_receive_check_part_name (void) {
 	test_receive_expect (observed.n_handled == 1);
 	test_receive_expect (observed.n_parts == 1);
 	test_receive_expect (!strcmp (observed.part_name, expected_part_name));
-	test_receive_expect (!strcmp (observed.part_value, TEST_RECEIVE_PART_CONTENT));
+	test_receive_expect (!strcmp (observed.part_value, expected_part_value));
 
 }
 
-// a value part with that name, whole, split at every byte and byte by byte
-static void test_receive_part_name_case (
-	Cerver *cerver, const char *case_name, const char *name
+// a value part with that name and that value, whole, split at every byte and byte by byte
+static void test_receive_part_value_case (
+	Cerver *cerver, const char *case_name, const char *name, const char *value
 ) {
 
 	char params[TEST_RECEIVE_PART_REQUEST_SIZE] = { 0 };
 	(void) snprintf (params, TEST_RECEIVE_PART_REQUEST_SIZE, "name=\"%s\"", name);
 
-	char *request = test_receive_part_request (params, TEST_RECEIVE_PART_CONTENT);
+	char *request = test_receive_part_request (params, value);
 
 	expected_part_name = name;
+	expected_part_value = value;
 	test_receive_every_split (cerver, case_name, request, strlen (request), test_receive_check_part_name);
 
 	free (request);
+
+}
+
+static void test_receive_part_name_case (
+	Cerver *cerver, const char *case_name, const char *name
+) {
+
+	test_receive_part_value_case (cerver, case_name, name, TEST_RECEIVE_PART_CONTENT);
 
 }
 
@@ -1888,6 +1898,17 @@ static void test_receive_part_headers (Cerver *cerver) {
 	);
 
 	free (long_name);
+
+}
+
+// the value of a part that is not a file was cut at 255 bytes in silence
+static void test_receive_part_long_value (Cerver *cerver) {
+
+	char *long_value = test_receive_long_text ('v', TEST_RECEIVE_LONG_PART_SIZE);
+
+	test_receive_part_value_case (cerver, "a part with a value longer than 256 bytes", "field", long_value);
+
+	free (long_value);
 
 }
 
@@ -2763,6 +2784,7 @@ void http_tests_receive (void) {
 	test_receive_default_dirnames (cerver);
 	test_receive_attribute_without_value (cerver);
 	test_receive_part_headers (cerver);
+	test_receive_part_long_value (cerver);
 	test_receive_upload_error (cerver);
 	test_receive_foreign_files (cerver);
 	test_receive_empty_generated_filename (cerver);

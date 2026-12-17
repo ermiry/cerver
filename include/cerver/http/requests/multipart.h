@@ -168,10 +168,8 @@ struct _MultiPart {
 	/** @brief The file was moved with http_multi_part_move_file (). */
 	bool moved_file;
 
-	/** @brief The length of #value. */
-	int value_len;
-	/** @brief The value of a part that is not a file. */
-	char value[HTTP_MULTI_PART_VALUE_SIZE];
+	/** @brief The value of a part that is not a file, that lives in the arena of the request. */
+	MultiPartText value;
 
 	/** @brief The errno of the open () or write () that failed to save the file, 0 if the file was saved completely. */
 	int error;
@@ -377,7 +375,9 @@ CERVER_PUBLIC bool http_multi_part_get_moved_file (
  * @brief Returns the value of a part that is not a file.
  *
  * @param[in] multi_part the part
- * @return the value, that belongs to the part
+ * @return the value, that belongs to the part and lives until its request ends; empty if it has none
+ * @note The value is whole, it is limited only by the max body size of the request (since 2.0b-82, it was cut at
+ * #HTTP_MULTI_PART_VALUE_SIZE - 1 bytes).
  */
 CERVER_PUBLIC const char *http_multi_part_get_value (
 	const MultiPart *multi_part
