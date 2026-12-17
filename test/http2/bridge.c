@@ -28,6 +28,9 @@
 #define BRIDGE_TEST_BYTE					1
 #define BRIDGE_TEST_PIECE					7
 
+// the bytes of each piece of a header without an end
+#define BRIDGE_TEST_ENDLESS_PIECE			(1 << 10)
+
 // a field with its strings terminated
 typedef struct BridgeTestField {
 
@@ -756,6 +759,44 @@ static void test_bridge_response_chunked (void) {
 
 }
 
+// a header without an end fails before it takes more memory than the headers of a response, in its name, in its value
+// and in the trailers
+static void bridge_test_response_endless_with_start (const char *start) {
+
+	BridgeTestResponse response;
+	(void) memset (&response, 0, sizeof (BridgeTestResponse));
+
+	Http2ResponseReader *reader = bridge_test_reader (&response, false);
+	test_check_unsigned_eq (bridge_test_feed (reader, start, BRIDGE_TEST_WHOLE), HTTP2_BRIDGE_ERROR_NONE, NULL);
+
+	char letters[BRIDGE_TEST_ENDLESS_PIECE];
+	(void) memset (letters, 'a', sizeof (letters));
+
+	Http2BridgeError error = HTTP2_BRIDGE_ERROR_NONE;
+	size_t fed = 0;
+	while ((error == HTTP2_BRIDGE_ERROR_NONE) && (fed < (HTTP_HEADERS_BUFFER_MAX * 2))) {
+		error = http2_response_reader_feed (reader, letters, sizeof (letters));
+		fed += sizeof (letters);
+	}
+
+	test_check_unsigned_eq (error, HTTP2_BRIDGE_ERROR_MEMORY, start);
+	test_check (fed <= (HTTP_HEADERS_BUFFER_MAX + sizeof (letters)), "the header took more bytes than the limit");
+	test_check_unsigned_eq (response.ends, 0, NULL);
+
+	http2_response_reader_delete (reader);
+
+}
+
+static void test_bridge_response_endless (void) {
+
+	bridge_test_response_endless_with_start ("HTTP/1.1 200 OK\r\nX-");
+	bridge_test_response_endless_with_start ("HTTP/1.1 200 OK\r\nX-Endless: ");
+	bridge_test_response_endless_with_start (
+		"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nX-Endless: "
+	);
+
+}
+
 static const char bridge_test_response_interim[] = {
 	"HTTP/1.1 100 Continue\r\n"
 	"\r\n"
@@ -1149,6 +1190,7 @@ void http2_tests_bridge (void) {
 	test_run (test_bridge_response_rest);
 	test_run (test_bridge_response_chunked);
 	test_run (test_bridge_response_trailers);
+	test_run (test_bridge_response_endless);
 	test_run (test_bridge_response_interim);
 	test_run (test_bridge_response_no_body);
 	test_run (test_bridge_response_until_end);
