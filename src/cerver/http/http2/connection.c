@@ -72,6 +72,9 @@
 // the value of a setting that is turned on
 #define HTTP2_CONNECTION_SETTING_ON				1
 
+// how many times the largest header list (with a frame) a block can have before it is the one of an attack
+#define HTTP2_CONNECTION_BLOCK_ABUSE_FACTOR		4
+
 // the frames of a response that leave in one send, each one with its header and its payload
 #define HTTP2_OUTPUT_FRAMES						(1 << 3)
 #define HTTP2_OUTPUT_PARTS						(HTTP2_OUTPUT_FRAMES * 2)
@@ -1147,8 +1150,11 @@ static bool http2_connection_block_append (
 	Http2Connection *connection, const u8 *fragment, const size_t length
 ) {
 
+	// a block above the list that the cerver takes is decoded whole and answered with a 431, so the table of the
+	// connection stays the one of its client; only one many times larger is the one of an attack
 	const size_t needed = connection->block_used + length;
-	const size_t limit = (size_t) connection->settings.max_header_list_size + connection->settings.max_frame_size;
+	const size_t limit = ((size_t) connection->settings.max_header_list_size + connection->settings.max_frame_size)
+		* HTTP2_CONNECTION_BLOCK_ABUSE_FACTOR;
 
 	bool appended = (needed <= limit);
 
