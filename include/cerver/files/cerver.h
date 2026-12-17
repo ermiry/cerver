@@ -78,7 +78,8 @@ struct _FileCerver {
 	 * @brief Receives an uploaded file: it reads the rest of the file from the connection and returns 0 on success
 	 * and 1 on error, with the path where it was saved in saved_filename (allocated with malloc ()).
 	 *
-	 * The default one saves the file in #uploads_path.
+	 * The default one saves the file in #uploads_path as "<time>-<random>-<filename>", and tries another random
+	 * number while the name exists, so it never overwrites a file (#FILE_RECEIVE_NAME_ATTEMPTS names).
 	 */
 	u8 (*file_upload_handler) (
 		struct _Cerver *, struct _Client *, struct _Connection *,
