@@ -2,19 +2,30 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
+#include <dirent.h>
 #include <pthread.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <cerver/client/client.h>
+#include <cerver/client/connect.h>
+#include <cerver/client/requests.h>
 #include <cerver/connection/connection.h>
+#include <cerver/core/cerver.h>
+#include <cerver/core/end.h>
+#include <cerver/files/cerver.h>
 #include <cerver/files/files.h>
 #include <cerver/files/images.h>
 #include <cerver/files/receive.h>
 #include <cerver/files/send.h>
+#include <cerver/network/network.h>
 #include <cerver/network/socket.h>
 #include <cerver/packets/packets.h>
+
+#include <cerver/utils/utils.h>
 
 #include "../test.h"
 
@@ -524,10 +535,11 @@ static void test_files_image_get_type_bmp (void) {
 #pragma endregion
 
 #define FILES_RECEIVE_TEMPLATE			"/tmp/cerver-receive-XXXXXX"
-#define FILES_RECEIVE_PATH_SIZE			32
+#define FILES_RECEIVE_PATH_SIZE			64
 #define FILES_RECEIVE_LENGTH			4096
 #define FILES_RECEIVE_FIRST				"first"
 #define FILES_RECEIVE_SENT				128
+#define FILES_RECEIVE_PARTIAL_NAME		"partial.bin"
 
 // a file whose sender goes away in the middle is not left partially written in its path
 static void test_files_receive_partial (void) {
@@ -544,10 +556,12 @@ static void test_files_receive_partial (void) {
 	test_check_int_eq ((int) send (fds[1], sent, FILES_RECEIVE_SENT, 0), FILES_RECEIVE_SENT, NULL);
 	(void) close (fds[1]);
 
-	char path[FILES_RECEIVE_PATH_SIZE] = FILES_RECEIVE_TEMPLATE;
-	const int file_fd = mkstemp (path);
-	test_check (file_fd > -1, "failed to create a temporary file");
-	(void) close (file_fd);
+	// the file is received in a new path, a path that exists is not opened
+	char directory[FILES_RECEIVE_PATH_SIZE] = FILES_RECEIVE_TEMPLATE;
+	test_check_ptr (mkdtemp (directory));
+
+	char path[FILENAME_DEFAULT_SIZE] = { 0 };
+	(void) snprintf (path, FILENAME_DEFAULT_SIZE, "%s/%s", directory, FILES_RECEIVE_PARTIAL_NAME);
 
 	char *saved_filename = strdup (path);
 	test_check_ptr (saved_filename);
@@ -566,10 +580,324 @@ static void test_files_receive_partial (void) {
 	test_check_bool_eq (file_exists (path), false, "a partial file was left in its path");
 
 	(void) unlink (path);
+	(void) rmdir (directory);
 	connection_delete (connection);
 	(void) close (fds[0]);
 
 }
+
+#pragma region names
+
+#define FILES_UNIQUE_TEMPLATE			"/tmp/cerver-unique-XXXXXX"
+#define FILES_UNIQUE_SEED				1953
+#define FILES_UNIQUE_NAME				"upload.txt"
+#define FILES_UNIQUE_TAKEN				"taken"
+#define FILES_UNIQUE_DATA				"uploaded"
+#define FILES_UNIQUE_CONTENT_SIZE		32
+
+// the names are taken for the current second and the next one, in case the second changes before the receive
+#define FILES_UNIQUE_SECONDS			2
+
+#define FILES_UNIQUE_CERVER_NAME		"files-unique"
+#define FILES_UNIQUE_CERVER_PORT		7590
+#define FILES_UNIQUE_CERVER_QUEUE		4
+
+static char files_unique_directory[FILES_RECEIVE_PATH_SIZE] = { 0 };
+
+static void files_unique_header (FileHeader *file_header) {
+
+	(void) memset (file_header, 0, sizeof (FileHeader));
+	(void) strncpy (file_header->filename, FILES_UNIQUE_NAME, FILENAME_DEFAULT_SIZE - 1);
+	file_header->len = strlen (FILES_UNIQUE_DATA);
+
+}
+
+// the random numbers that the next names get, and the seed again so the receive gets the same ones
+static void files_unique_randoms (int *randoms, const unsigned int count) {
+
+	random_set_seed (FILES_UNIQUE_SEED);
+	for (unsigned int i = 0; i < count; i++) {
+		randoms[i] = random_int_in_range (0, FILE_RECEIVE_NAME_RANDOM_MAX);
+	}
+
+	random_set_seed (FILES_UNIQUE_SEED);
+
+}
+
+static const char *files_unique_path (
+	char *path, const time_t now, const unsigned int second, const int random
+) {
+
+	(void) snprintf (
+		path, FILENAME_DEFAULT_SIZE, "%s/%ld-%d-%s",
+		files_unique_directory, (long) (now + (time_t) second), random, FILES_UNIQUE_NAME
+	);
+
+	return path;
+
+}
+
+static void files_unique_write (const char *path, const char *content) {
+
+	FILE *file = fopen (path, "w");
+	test_check_ptr (file);
+	test_check_int_gt (fputs (content, file), -1);
+	test_check_int_eq (fclose (file), 0, NULL);
+
+}
+
+static void files_unique_check_content (const char *path, const char *expected) {
+
+	char content[FILES_UNIQUE_CONTENT_SIZE] = { 0 };
+
+	FILE *file = fopen (path, "r");
+	test_check_ptr (file);
+	const size_t length = fread (content, 1, FILES_UNIQUE_CONTENT_SIZE - 1, file);
+	(void) fclose (file);
+
+	test_check_unsigned_eq (length, strlen (expected), "a file that existed was overwritten");
+	test_check_str_eq (content, expected, NULL);
+
+}
+
+// creates the files of the first count names, as another upload of the same name would
+static void files_unique_take (const time_t now, const int *randoms, const unsigned int count) {
+
+	char path[FILENAME_DEFAULT_SIZE] = { 0 };
+	for (unsigned int second = 0; second < FILES_UNIQUE_SECONDS; second++) {
+		for (unsigned int i = 0; i < count; i++) {
+			files_unique_write (files_unique_path (path, now, second, randoms[i]), FILES_UNIQUE_TAKEN);
+		}
+	}
+
+}
+
+static void files_unique_check_taken (const time_t now, const int *randoms, const unsigned int count) {
+
+	char path[FILENAME_DEFAULT_SIZE] = { 0 };
+	for (unsigned int second = 0; second < FILES_UNIQUE_SECONDS; second++) {
+		for (unsigned int i = 0; i < count; i++) {
+			files_unique_check_content (files_unique_path (path, now, second, randoms[i]), FILES_UNIQUE_TAKEN);
+		}
+	}
+
+}
+
+static unsigned int files_unique_count (void) {
+
+	unsigned int count = 0;
+
+	DIR *directory = opendir (files_unique_directory);
+	test_check_ptr (directory);
+	for (struct dirent *entry = readdir (directory); entry; entry = readdir (directory)) {
+		if (entry->d_name[0] != '.') count += 1;
+	}
+
+	(void) closedir (directory);
+
+	return count;
+
+}
+
+static void files_unique_start (void) {
+
+	(void) strncpy (files_unique_directory, FILES_UNIQUE_TEMPLATE, FILES_RECEIVE_PATH_SIZE - 1);
+	test_check_ptr (mkdtemp (files_unique_directory));
+
+}
+
+static void files_unique_end (void) {
+
+	test_check_unsigned_eq (files_remove_recursive (files_unique_directory), 0, NULL);
+
+}
+
+static u8 files_unique_cerver_receive (Cerver *cerver, FileHeader *file_header, char **saved_filename) {
+
+	FileCerver *file_cerver = (FileCerver *) cerver->cerver_data;
+
+	return file_cerver->file_upload_handler (
+		cerver, NULL, NULL, file_header,
+		FILES_UNIQUE_DATA, strlen (FILES_UNIQUE_DATA), saved_filename
+	);
+
+}
+
+static Cerver *files_unique_cerver (void) {
+
+	Cerver *cerver = cerver_create (
+		CERVER_TYPE_FILES, FILES_UNIQUE_CERVER_NAME,
+		FILES_UNIQUE_CERVER_PORT, PROTOCOL_TCP, false, FILES_UNIQUE_CERVER_QUEUE
+	);
+
+	test_check_ptr (cerver);
+	file_cerver_set_uploads_path ((FileCerver *) cerver->cerver_data, files_unique_directory);
+
+	return cerver;
+
+}
+
+// a path that exists is not opened, its file is left as it was
+static void test_files_receive_existing (void) {
+
+	files_unique_start ();
+
+	char path[FILENAME_DEFAULT_SIZE] = { 0 };
+	(void) snprintf (path, FILENAME_DEFAULT_SIZE, "%s/%s", files_unique_directory, FILES_UNIQUE_NAME);
+	files_unique_write (path, FILES_UNIQUE_TAKEN);
+
+	char *saved_filename = strdup (path);
+	test_check_ptr (saved_filename);
+
+	FileHeader file_header;
+	files_unique_header (&file_header);
+
+	test_check_unsigned_eq (
+		file_receive_actual (
+			NULL, NULL, &file_header, FILES_UNIQUE_DATA, strlen (FILES_UNIQUE_DATA), &saved_filename
+		), 1, NULL
+	);
+
+	test_check_null_ptr (saved_filename);
+	files_unique_check_content (path, FILES_UNIQUE_TAKEN);
+
+	files_unique_end ();
+
+}
+
+// an upload whose name exists takes another random number, the file that existed is not overwritten
+static void test_files_receive_taken_name (void) {
+
+	files_unique_start ();
+	Cerver *cerver = files_unique_cerver ();
+
+	int randoms[FILE_RECEIVE_NAME_ATTEMPTS] = { 0 };
+	const time_t now = time (NULL);
+	files_unique_randoms (randoms, FILE_RECEIVE_NAME_ATTEMPTS);
+	files_unique_take (now, randoms, 1);
+
+	FileHeader file_header;
+	files_unique_header (&file_header);
+
+	char *saved_filename = NULL;
+	test_check_unsigned_eq (files_unique_cerver_receive (cerver, &file_header, &saved_filename), 0, NULL);
+	test_check_ptr (saved_filename);
+
+	files_unique_check_taken (now, randoms, 1);
+	files_unique_check_content (saved_filename, FILES_UNIQUE_DATA);
+	test_check_unsigned_eq (files_unique_count (), FILES_UNIQUE_SECONDS + 1, NULL);
+
+	free (saved_filename);
+	(void) cerver_teardown (cerver);
+	files_unique_end ();
+
+}
+
+// when every name that it tries exists, the upload fails and leaves every file as it was
+static void test_files_receive_names_exhausted (void) {
+
+	files_unique_start ();
+	Cerver *cerver = files_unique_cerver ();
+
+	int randoms[FILE_RECEIVE_NAME_ATTEMPTS] = { 0 };
+	const time_t now = time (NULL);
+	files_unique_randoms (randoms, FILE_RECEIVE_NAME_ATTEMPTS);
+	files_unique_take (now, randoms, FILE_RECEIVE_NAME_ATTEMPTS);
+
+	FileHeader file_header;
+	files_unique_header (&file_header);
+
+	char *saved_filename = NULL;
+	test_check_unsigned_eq (files_unique_cerver_receive (cerver, &file_header, &saved_filename), 1, NULL);
+	test_check_null_ptr (saved_filename);
+
+	files_unique_check_taken (now, randoms, FILE_RECEIVE_NAME_ATTEMPTS);
+	test_check_unsigned_eq (files_unique_count (), FILES_UNIQUE_SECONDS * FILE_RECEIVE_NAME_ATTEMPTS, NULL);
+
+	(void) cerver_teardown (cerver);
+	files_unique_end ();
+
+}
+
+// the name that a client used before the 1.9.5, without its random number
+static void files_unique_take_plain (const time_t now) {
+
+	char path[FILENAME_DEFAULT_SIZE] = { 0 };
+	for (unsigned int second = 0; second < FILES_UNIQUE_SECONDS; second++) {
+		(void) snprintf (
+			path, FILENAME_DEFAULT_SIZE, "%s/%ld-%s",
+			files_unique_directory, (long) (now + (time_t) second), FILES_UNIQUE_NAME
+		);
+
+		files_unique_write (path, FILES_UNIQUE_TAKEN);
+	}
+
+}
+
+static void files_unique_check_plain (const time_t now) {
+
+	char path[FILENAME_DEFAULT_SIZE] = { 0 };
+	for (unsigned int second = 0; second < FILES_UNIQUE_SECONDS; second++) {
+		(void) snprintf (
+			path, FILENAME_DEFAULT_SIZE, "%s/%ld-%s",
+			files_unique_directory, (long) (now + (time_t) second), FILES_UNIQUE_NAME
+		);
+
+		files_unique_check_content (path, FILES_UNIQUE_TAKEN);
+	}
+
+}
+
+// a file that a client receives gets a new name like the uploads of a files cerver
+static void test_client_receive_taken_name (void) {
+
+	files_unique_start ();
+
+	Client *client = client_create ();
+	test_check_ptr (client);
+	client_files_set_uploads_path (client, files_unique_directory);
+
+	int randoms[FILE_RECEIVE_NAME_ATTEMPTS] = { 0 };
+	const time_t now = time (NULL);
+	files_unique_take_plain (now);
+	files_unique_randoms (randoms, FILE_RECEIVE_NAME_ATTEMPTS);
+	files_unique_take (now, randoms, 1);
+
+	FileHeader file_header;
+	files_unique_header (&file_header);
+
+	char *saved_filename = NULL;
+	test_check_unsigned_eq (
+		client->file_upload_handler (
+			client, NULL, &file_header,
+			FILES_UNIQUE_DATA, strlen (FILES_UNIQUE_DATA), &saved_filename
+		), 0, NULL
+	);
+
+	test_check_ptr (saved_filename);
+
+	files_unique_check_plain (now);
+	files_unique_check_taken (now, randoms, 1);
+	files_unique_check_content (saved_filename, FILES_UNIQUE_DATA);
+	// the plain names, the taken ones and the new one
+	test_check_unsigned_eq (files_unique_count (), FILES_UNIQUE_SECONDS + FILES_UNIQUE_SECONDS + 1, NULL);
+
+	free (saved_filename);
+	(void) client_teardown (client);
+	files_unique_end ();
+
+}
+
+static void test_files_receive_names (void) {
+
+	test_files_receive_existing ();
+	test_files_receive_taken_name ();
+	test_files_receive_names_exhausted ();
+	test_client_receive_taken_name ();
+
+}
+
+#pragma endregion
 
 #define FILES_HEADER_NAME			"image.png"
 #define FILES_HEADER_LENGTH			256
@@ -890,6 +1218,7 @@ int main (void) {
 	test_file_n_read ();
 	test_files_header_is_valid ();
 	test_files_receive_partial ();
+	test_files_receive_names ();
 	test_files_header_get ();
 
 	// copy, remove and move
