@@ -80,6 +80,9 @@ struct _FileCerver {
 	 *
 	 * The default one saves the file in #uploads_path as "<time>-<random>-<filename>", and tries another random
 	 * number while the name exists, so it never overwrites a file (#FILE_RECEIVE_NAME_ATTEMPTS names).
+	 *
+	 * @note The default one does not sanitize the filename: it only takes a valid one (file_header_is_valid (), a
+	 * single name without '/'), with its bytes as they came; files_sanitize_filename () removes bytes, see it.
 	 */
 	u8 (*file_upload_handler) (
 		struct _Cerver *, struct _Client *, struct _Connection *,
