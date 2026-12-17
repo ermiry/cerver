@@ -154,11 +154,15 @@ CERVER_PUBLIC Http2BridgeError http2_request_writer_field (
  * A request with a `content-length` keeps it; one without it whose stream goes on is written with
  * `Transfer-Encoding: chunked`, and its data as chunks.
  *
+ * An extended CONNECT with `:protocol websocket` (RFC 8441) whose stream goes on is written as the `GET` of the
+ * upgrade of HTTP/1.1 to a WebSocket, with `Upgrade`, `Connection` and a `Sec-WebSocket-Key` of its own instead of
+ * the one of its client, and the request is complete with its head: http2_request_writer_is_tunnel () is true.
+ *
  * @param[in,out] writer the writer
  * @param[in] end_stream the header block ended its stream: the request has no data
  * @retval HTTP2_BRIDGE_ERROR_NONE the head was written
  * @retval HTTP2_BRIDGE_ERROR_FIELDS a pseudo-header is missing or forbidden: http2_request_writer_fields_error ()
- * @retval HTTP2_BRIDGE_ERROR_CONNECT the method is CONNECT
+ * @retval HTTP2_BRIDGE_ERROR_CONNECT the method is CONNECT, and it is not the extended one of a WebSocket
  * @retval HTTP2_BRIDGE_ERROR_LENGTH the stream ended and its content-length is not 0
  * @retval HTTP2_BRIDGE_ERROR_SIZE the head is larger than its limit
  * @retval HTTP2_BRIDGE_ERROR_MEMORY a buffer could not grow
@@ -217,6 +221,16 @@ CERVER_PUBLIC Http2FieldsError http2_request_writer_fields_error (
  * @since 2.1b-26
  */
 CERVER_PUBLIC bool http2_request_writer_is_head (const Http2RequestWriter *writer);
+
+/**
+ * @brief Returns whether the request is the extended CONNECT of a WebSocket (RFC 8441): its response opens the
+ * WebSocket over its stream, and the data of its stream are the frames of the WebSocket.
+ *
+ * @param[in] writer the writer, after its head ended
+ * @return true for the request of a WebSocket over its stream
+ * @since 2.1b-28
+ */
+CERVER_PUBLIC bool http2_request_writer_is_tunnel (const Http2RequestWriter *writer);
 
 /**
  * @brief Returns the bytes of the request that were written so far: its head once it ended, and its data.

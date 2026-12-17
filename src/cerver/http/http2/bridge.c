@@ -51,6 +51,17 @@ static const char http2_bridge_last_chunk[] = { "0\r\n\r\n" };
 static const char http2_bridge_head_method[] = { "HEAD" };
 static const char http2_bridge_asterisk[] = { "*" };
 
+// an extended CONNECT of a WebSocket (RFC 8441) is written as the upgrade of HTTP/1.1 that the handshake takes;
+// its key is never sent, the stream has no Sec-WebSocket-Accept (RFC 8441 section 5)
+static const char http2_bridge_web_socket[] = { "websocket" };
+static const char http2_bridge_upgrade_method[] = { "GET" };
+static const char http2_bridge_upgrade[] = {
+	"Upgrade: websocket\r\n"
+	"Connection: Upgrade\r\n"
+	"Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+};
+static const char http2_bridge_web_socket_key[] = { "sec-websocket-key" };
+
 #define HTTP2_BRIDGE_LENGTH(string)				(sizeof (string) - 1)
 
 #pragma region strings
@@ -178,6 +189,10 @@ struct Http2RequestWriter {
 	Http2BridgeBuffer path;
 	Http2BridgeBuffer authority;
 
+	// the :protocol of an extended CONNECT, and the request is the one of a WebSocket over its stream
+	Http2BridgeBuffer protocol;
+	bool tunnel;
+
 	// the lines of the regular fields, and the cookies joined in one
 	Http2BridgeBuffer headers;
 	Http2BridgeBuffer cookie;
@@ -219,6 +234,7 @@ void http2_request_writer_delete (Http2RequestWriter *writer) {
 		http2_bridge_buffer_end (&writer->method);
 		http2_bridge_buffer_end (&writer->path);
 		http2_bridge_buffer_end (&writer->authority);
+		http2_bridge_buffer_end (&writer->protocol);
 		http2_bridge_buffer_end (&writer->headers);
 		http2_bridge_buffer_end (&writer->cookie);
 		http2_bridge_buffer_end (&writer->request);
@@ -330,7 +346,13 @@ static Http2BridgeError http2_request_writer_pseudo (
 			);
 			break;
 
-		// the scheme and the protocol say nothing to a request of HTTP/1.1
+		case HTTP2_FIELD_KIND_PROTOCOL:
+			error = http2_request_writer_target (
+				&writer->protocol, http2_bridge_is_all_visible (field->value, field->value_length), field
+			);
+			break;
+
+		// the scheme says nothing to a request of HTTP/1.1
 		default: break;
 	}
 
@@ -368,14 +390,21 @@ static bool http2_request_writer_line (
 }
 
 // a regular field that has no line of its own: the host of a request with an authority, that is its Host,
-// and a content-length that says again the one that was written
+// a content-length that says again the one that was written, and a key of a WebSocket in an extended CONNECT,
+// that has the one of its upgrade (its pseudo-headers come before its regular fields)
 static bool http2_request_writer_skips (
 	Http2RequestWriter *writer, const Http2HpackField *field
 ) {
 
 	bool skips = false;
 
-	if (http2_bridge_equal (
+	if (writer->protocol.used && http2_bridge_equal (
+		field->name, field->name_length, http2_bridge_web_socket_key, HTTP2_BRIDGE_LENGTH (http2_bridge_web_socket_key)
+	)) {
+		skips = true;
+	}
+
+	else if (http2_bridge_equal (
 		field->name, field->name_length, http2_bridge_host_name, HTTP2_BRIDGE_LENGTH (http2_bridge_host_name)
 	)) {
 		skips = (writer->authority.used > 0);
@@ -444,12 +473,21 @@ Http2BridgeError http2_request_writer_field (
 
 }
 
+// the method of the request line: the one of an upgrade for an extended CONNECT
+static bool http2_request_writer_method (Http2RequestWriter *writer) {
+
+	return writer->tunnel ?
+		http2_bridge_buffer_append (&writer->request, http2_bridge_upgrade_method, HTTP2_BRIDGE_LENGTH (http2_bridge_upgrade_method)) :
+		http2_bridge_buffer_append (&writer->request, writer->method.bytes, writer->method.used);
+
+}
+
 // the request line, and the authority as the Host header
 static bool http2_request_writer_request_line (Http2RequestWriter *writer) {
 
 	Http2BridgeBuffer *request = &writer->request;
 
-	bool written = http2_bridge_buffer_append (request, writer->method.bytes, writer->method.used)
+	bool written = http2_request_writer_method (writer)
 		&& http2_bridge_buffer_append (request, " ", 1)
 		&& http2_bridge_buffer_append (request, writer->path.bytes, writer->path.used)
 		&& http2_bridge_buffer_append (request, http2_bridge_version, HTTP2_BRIDGE_LENGTH (http2_bridge_version));
@@ -482,22 +520,39 @@ static bool http2_request_writer_headers (Http2RequestWriter *writer) {
 		written = http2_bridge_buffer_append (request, http2_bridge_chunked, HTTP2_BRIDGE_LENGTH (http2_bridge_chunked));
 	}
 
+	if (written && writer->tunnel) {
+		written = http2_bridge_buffer_append (request, http2_bridge_upgrade, HTTP2_BRIDGE_LENGTH (http2_bridge_upgrade));
+	}
+
 	return written && http2_bridge_buffer_append (request, http2_bridge_line_end, HTTP2_BRIDGE_LENGTH (http2_bridge_line_end));
 
 }
 
-// the pseudo-headers that the request needs; a CONNECT request is not served
+// only the extended CONNECT of a WebSocket is served, and its stream goes on after its head
+static Http2BridgeError http2_request_writer_connect (
+	Http2RequestWriter *writer, const bool end_stream
+) {
+
+	writer->tunnel = !end_stream && http2_bridge_equal (
+		writer->protocol.bytes, writer->protocol.used, http2_bridge_web_socket, HTTP2_BRIDGE_LENGTH (http2_bridge_web_socket)
+	);
+
+	return writer->tunnel ? HTTP2_BRIDGE_ERROR_NONE : HTTP2_BRIDGE_ERROR_CONNECT;
+
+}
+
+// the pseudo-headers that the request needs; the cerver takes the extended CONNECT (RFC 8441)
 static Http2BridgeError http2_request_writer_head_check (
 	Http2RequestWriter *writer, const bool end_stream
 ) {
 
 	Http2BridgeError error = HTTP2_BRIDGE_ERROR_NONE;
 
-	writer->fields_error = http2_request_fields_end (&writer->fields, false);
+	writer->fields_error = http2_request_fields_end (&writer->fields, true);
 
-	if (writer->fields.connect) error = HTTP2_BRIDGE_ERROR_CONNECT;
+	if (writer->fields_error != HTTP2_FIELDS_ERROR_NONE) error = HTTP2_BRIDGE_ERROR_FIELDS;
 
-	else if (writer->fields_error != HTTP2_FIELDS_ERROR_NONE) error = HTTP2_BRIDGE_ERROR_FIELDS;
+	else if (writer->fields.connect) error = http2_request_writer_connect (writer, end_stream);
 
 	else if (end_stream && writer->fields.has_content_length && writer->fields.content_length) {
 		error = HTTP2_BRIDGE_ERROR_LENGTH;
@@ -516,17 +571,19 @@ Http2BridgeError http2_request_writer_head_end (
 	Http2BridgeError error = http2_request_writer_head_check (writer, end_stream);
 
 	if (error == HTTP2_BRIDGE_ERROR_NONE) {
-		// a request without a length whose stream goes on has its data in chunks
-		writer->chunked = !end_stream && !writer->fields.has_content_length;
+		// a request without a length whose stream goes on has its data in chunks,
+		// but the data of the stream of a WebSocket is its frames, never a body
+		writer->chunked = !end_stream && !writer->tunnel && !writer->fields.has_content_length;
 
 		if (!http2_request_writer_request_line (writer) || !http2_request_writer_headers (writer)) {
 			error = HTTP2_BRIDGE_ERROR_MEMORY;
 		}
 	}
 
+	// the upgrade of a WebSocket is complete with its head
 	if (error == HTTP2_BRIDGE_ERROR_NONE) {
 		writer->head_ended = true;
-		writer->ended = end_stream;
+		writer->ended = end_stream || writer->tunnel;
 	}
 
 	return error;
@@ -600,6 +657,12 @@ Http2FieldsError http2_request_writer_fields_error (
 ) {
 
 	return writer ? writer->fields_error : HTTP2_FIELDS_ERROR_NONE;
+
+}
+
+bool http2_request_writer_is_tunnel (const Http2RequestWriter *writer) {
+
+	return writer && writer->tunnel;
 
 }
 
