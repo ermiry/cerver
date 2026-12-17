@@ -2439,11 +2439,11 @@ static u8 http_response_handle_video_unsatisfiable (
 
 }
 
-// bytes=N- sends at most HTTP_RESPONSE_VIDEO_CHUNK_SIZE bytes, and never after the last one of the video
-static void http_response_video_range_open (BytesRange *bytes_range) {
+// bytes=N- sends at most the video chunk size of the cerver bytes, and never after the last one of the video
+static void http_response_video_range_open (BytesRange *bytes_range, const size_t chunk_size) {
 
 	const long last = bytes_range->file_size - 1;
-	const long end = bytes_range->start + HTTP_RESPONSE_VIDEO_CHUNK_SIZE - 1;
+	const long end = bytes_range->start + (long) chunk_size - 1;
 
 	bytes_range->end = (end < last) ? end : last;
 
@@ -2470,12 +2470,12 @@ static void http_response_video_range_suffix (BytesRange *bytes_range) {
 }
 
 // the range of the video with its last byte, its size is what is sent
-static void http_response_video_range_resolve (BytesRange *bytes_range) {
+static void http_response_video_range_resolve (BytesRange *bytes_range, const size_t chunk_size) {
 
 	switch (bytes_range->type) {
 		case HTTP_RANGE_TYPE_EMPTY:
 		case HTTP_RANGE_TYPE_FIRST:
-			http_response_video_range_open (bytes_range);
+			http_response_video_range_open (bytes_range, chunk_size);
 			break;
 
 		case HTTP_RANGE_TYPE_FULL:
@@ -2556,7 +2556,7 @@ u8 http_response_handle_video (
 		(void) http_request_get_bytes_range (http_receive->request, &bytes_range);
 
 		http_response_video_range_check (&bytes_range);
-		http_response_video_range_resolve (&bytes_range);
+		http_response_video_range_resolve (&bytes_range, http_receive->http_cerver->video_chunk_size);
 
 		retval = http_response_handle_video_answer (http_receive, filename, &bytes_range);
 	}

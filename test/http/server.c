@@ -1765,6 +1765,26 @@ static void server_test_video_ranges (const u16 port) {
 
 }
 
+#define SERVER_TEST_VIDEO_CHUNK_SIZE		(1 << 12)
+
+// the piece of a video of a range without an end was always HTTP_RESPONSE_VIDEO_CHUNK_SIZE (#376),
+// now it is the one of the cerver, and 0 restores the default
+static void server_test_video_chunk_size (ServerTest *server) {
+
+	HttpCerver *http_cerver = (HttpCerver *) server->cerver->cerver_data;
+
+	http_cerver_set_video_chunk_size (http_cerver, SERVER_TEST_VIDEO_CHUNK_SIZE);
+	server_test_nonblocking_response (
+		server->port, nonblocking_video_request, status_partial_content, SERVER_TEST_VIDEO_CHUNK_SIZE
+	);
+
+	http_cerver_set_video_chunk_size (http_cerver, 0);
+	server_test_nonblocking_response (
+		server->port, nonblocking_video_request, status_partial_content, HTTP_RESPONSE_VIDEO_CHUNK_SIZE
+	);
+
+}
+
 // a full non blocking socket buffer waits until the client reads,
 // before, send () and sendfile () gave up after a few retries and the response arrived truncated
 static void test_server_nonblocking (void) {
@@ -1792,6 +1812,8 @@ static void test_server_nonblocking (void) {
 	);
 
 	server_test_video_ranges (server->port);
+
+	server_test_video_chunk_size (server);
 
 	server_test_stop (server);
 
