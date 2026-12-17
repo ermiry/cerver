@@ -55,6 +55,9 @@
 #define CLIENT_TEST_SHORT_TIMEOUT			(1 << 8)
 #define CLIENT_TEST_SLOW_MILLISECONDS		(1 << 11)
 
+// the milliseconds of a handshake without an answer, below the ones that TLS waits by default
+#define CLIENT_TEST_SILENT_LIMIT			(1 << 12)
+
 #define CLIENT_TEST_REDIRECTS				3
 
 // the cerver closes its idle connections soon, and the client waits longer than that between its requests
@@ -987,6 +990,47 @@ static void test_client_http2_fields (void) {
 
 }
 
+static long client_test_elapsed (const struct timespec *start) {
+
+	struct timespec now = { 0, 0 };
+	(void) clock_gettime (CLOCK_MONOTONIC, &now);
+
+	return ((now.tv_sec - start->tv_sec) * CLIENT_TEST_MILLISECONDS_PER_SECOND)
+		+ ((now.tv_nsec - start->tv_nsec) / CLIENT_TEST_NANOSECONDS_PER_MILLISECOND);
+
+}
+
+// a server that takes the connection and never answers the handshake of TLS
+static void client_test_silent_tls (const unsigned int connect_timeout, const unsigned int request_timeout) {
+
+	const u16 port = client_test_port++;
+	const int fd = client_test_raw_listen (port);
+
+	HttpRequestClient *client = http_request_client_create ();
+	test_check_ptr (client);
+	http_request_client_set_timeouts (client, connect_timeout, request_timeout);
+
+	char url[CLIENT_TEST_URL_SIZE];
+	client_test_url (url, "https", test_address (), port, "/hello");
+
+	struct timespec start = { 0, 0 };
+	(void) clock_gettime (CLOCK_MONOTONIC, &start);
+	client_test_fails (client, REQUEST_METHOD_GET, url, HTTP_REQUEST_CLIENT_ERROR_TLS);
+	test_check (client_test_elapsed (&start) < CLIENT_TEST_SILENT_LIMIT, "the handshake outlasted its timeout");
+
+	http_request_client_delete (client);
+	(void) close (fd);
+
+}
+
+// the handshake of TLS ends with the timeout of the connect and with the one of the whole request
+static void test_client_handshake_timeout (void) {
+
+	client_test_silent_tls (CLIENT_TEST_SHORT_TIMEOUT, HTTP_REQUEST_CLIENT_REQUEST_TIMEOUT);
+	client_test_silent_tls (HTTP_REQUEST_CLIENT_CONNECT_TIMEOUT, CLIENT_TEST_SHORT_TIMEOUT);
+
+}
+
 static void client_test_client_on_open (HttpWebSocket *web_socket) {
 
 	(void) web_socket;
@@ -1084,6 +1128,7 @@ void clients_tests_client (void) {
 	test_run (test_client_http2_responses);
 	test_run (test_client_http2_settings);
 	test_run (test_client_http2_fields);
+	test_run (test_client_handshake_timeout);
 	test_run (test_client_web_socket);
 
 	free (client_test_large_body);
