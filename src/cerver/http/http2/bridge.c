@@ -4,6 +4,8 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include <strings.h>
+
 #include "cerver/types/types.h"
 
 #include "cerver/http/headers/fields.h"
@@ -61,6 +63,7 @@ static const char http2_bridge_upgrade[] = {
 	"Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
 };
 static const char http2_bridge_web_socket_key[] = { "sec-websocket-key" };
+static const char http2_bridge_web_socket_accept[] = { "sec-websocket-accept" };
 
 #define HTTP2_BRIDGE_LENGTH(string)				(sizeof (string) - 1)
 
@@ -697,6 +700,9 @@ struct Http2ResponseReader {
 	// the request was a HEAD one: the headers of its response describe a body that it does not have
 	bool head_request;
 
+	// the request was the extended CONNECT of a WebSocket: its 101 opens the WebSocket over the stream
+	bool tunnel;
+
 	llhttp_t parser;
 	llhttp_settings_t settings;
 
@@ -742,12 +748,21 @@ static int http2_response_reader_on_value (llhttp_t *parser, const char *at, siz
 
 }
 
+// the accept of the 101 of a WebSocket over a stream, that its response never has (RFC 8441 section 5)
+static bool http2_response_reader_skips (const Http2ResponseReader *reader) {
+
+	return reader->tunnel
+		&& (reader->field.used == HTTP2_BRIDGE_LENGTH (http2_bridge_web_socket_accept))
+		&& !strncasecmp (reader->field.bytes, http2_bridge_web_socket_accept, reader->field.used);
+
+}
+
 // a header is complete: it goes to the list of the response, and its buffers start again
 static int http2_response_reader_on_value_complete (llhttp_t *parser) {
 
 	Http2ResponseReader *reader = (Http2ResponseReader *) parser->data;
 
-	const u8 failed = http_headers_add_with_name (
+	const u8 failed = http2_response_reader_skips (reader) ? 0 : http_headers_add_with_name (
 		&reader->headers, reader->field.bytes, reader->field.used, reader->value.bytes ? reader->value.bytes : "", reader->value.used
 	);
 
@@ -758,14 +773,36 @@ static int http2_response_reader_on_value_complete (llhttp_t *parser) {
 
 }
 
-// the head of a response: an interim one is followed by another, and a protocol switch is not of a stream
+// the 101 of a WebSocket over a stream is its 200 (RFC 8441 section 5): the head goes to the sink without the end
+// of the stream, and the response is complete, the bytes that follow are the frames of the WebSocket
+static int http2_response_reader_open (Http2ResponseReader *reader) {
+
+	const int stopped = reader->sink.on_head ?
+		reader->sink.on_head (reader->sink.data, HTTP2_BRIDGE_STATUS_FINAL, &reader->headers, false) : 0;
+
+	http_headers_reset (&reader->headers);
+
+	if (stopped) return http2_response_reader_stop (reader, HTTP2_BRIDGE_ERROR_SINK);
+
+	reader->has_head = true;
+	reader->complete = true;
+
+	return HPE_PAUSED;
+
+}
+
+// the head of a response: an interim one is followed by another, and a protocol switch is only the one of the
+// WebSocket of an extended CONNECT
 static int http2_response_reader_on_headers_complete (llhttp_t *parser) {
 
 	Http2ResponseReader *reader = (Http2ResponseReader *) parser->data;
 
 	reader->status = (unsigned int) llhttp_get_status_code (parser);
 
-	if (reader->status == HTTP2_BRIDGE_STATUS_SWITCHING) return http2_response_reader_stop (reader, HTTP2_BRIDGE_ERROR_RESPONSE);
+	if (reader->status == HTTP2_BRIDGE_STATUS_SWITCHING) {
+		return reader->tunnel ?
+			http2_response_reader_open (reader) : http2_response_reader_stop (reader, HTTP2_BRIDGE_ERROR_RESPONSE);
+	}
 
 	const bool interim = (reader->status < HTTP2_BRIDGE_STATUS_FINAL);
 
@@ -845,6 +882,12 @@ Http2ResponseReader *http2_response_reader_create (
 	}
 
 	return reader;
+
+}
+
+void http2_response_reader_set_tunnel (Http2ResponseReader *reader) {
+
+	if (reader) reader->tunnel = true;
 
 }
 

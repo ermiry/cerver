@@ -305,6 +305,18 @@ CERVER_PUBLIC Http2ResponseReader *http2_response_reader_create (
 );
 
 /**
+ * @brief Tells the reader that its request was the extended CONNECT of a WebSocket (RFC 8441).
+ *
+ * Its 101 goes to the sink as the head of a final response with the status 200 and without its
+ * `Sec-WebSocket-Accept`, and the response is complete then without the end of the sink: the stream goes on with the
+ * frames of the WebSocket. Without it a 101 is an error of the response.
+ *
+ * @param[in,out] reader the reader, before its first bytes; NULL does nothing
+ * @since 2.1b-28
+ */
+CERVER_PUBLIC void http2_response_reader_set_tunnel (Http2ResponseReader *reader);
+
+/**
  * @brief Deletes the reader of a response.
  *
  * @param[in] reader the reader; it can be NULL
