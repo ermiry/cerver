@@ -30,7 +30,8 @@
 // the size of a chunk in hexadecimal, with its end of line
 #define HTTP2_BRIDGE_CHUNK_SIZE					((2 * sizeof (size_t)) + 3)
 
-// the first status that is not interim, and the one of a protocol switch
+// the first status of all, the first one that is not interim, and the one of a protocol switch
+#define HTTP2_BRIDGE_STATUS_FIRST				100
 #define HTTP2_BRIDGE_STATUS_FINAL				200
 #define HTTP2_BRIDGE_STATUS_SWITCHING			101
 
@@ -799,6 +800,9 @@ static int http2_response_reader_on_headers_complete (llhttp_t *parser) {
 
 	reader->status = (unsigned int) llhttp_get_status_code (parser);
 
+	// a status below the first one is not interim: its body would come without a head (RFC 9110 section 15)
+	if (reader->status < HTTP2_BRIDGE_STATUS_FIRST) return http2_response_reader_stop (reader, HTTP2_BRIDGE_ERROR_RESPONSE);
+
 	if (reader->status == HTTP2_BRIDGE_STATUS_SWITCHING) {
 		return reader->tunnel ?
 			http2_response_reader_open (reader) : http2_response_reader_stop (reader, HTTP2_BRIDGE_ERROR_RESPONSE);
@@ -815,7 +819,8 @@ static int http2_response_reader_on_headers_complete (llhttp_t *parser) {
 
 	if (!interim) reader->has_head = true;
 
-	return (reader->head_request && !interim) ? HTTP2_BRIDGE_PARSER_SKIP_BODY : 0;
+	// an interim response ends with its head, also with a length or chunks (RFC 9110 section 15.2)
+	return (reader->head_request || interim) ? HTTP2_BRIDGE_PARSER_SKIP_BODY : 0;
 
 }
 
