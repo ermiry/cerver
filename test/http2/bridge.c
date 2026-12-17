@@ -378,6 +378,68 @@ static void test_bridge_request_head_errors (void) {
 
 }
 
+// the extended CONNECT of a WebSocket (RFC 8441) is the upgrade of HTTP/1.1, complete with its head: its data is
+// the frames of the WebSocket, never a body; one that ends its stream, or of another protocol, is not served
+static void test_bridge_request_tunnel (void) {
+
+	const BridgeTestField list[] = {
+		{ ":method", "CONNECT" }, { ":protocol", "websocket" }, { ":scheme", "https" }, { ":path", "/chat" },
+		{ ":authority", "example.com" }, { "sec-websocket-version", "13" }
+	};
+
+	Http2RequestWriter *writer = http2_request_writer_create (0);
+	test_check_unsigned_eq (bridge_test_fields (writer, list, 6), HTTP2_BRIDGE_ERROR_NONE, NULL);
+	test_check_unsigned_eq (http2_request_writer_head_end (writer, false), HTTP2_BRIDGE_ERROR_NONE, NULL);
+	test_check_true (http2_request_writer_is_tunnel (writer));
+
+	bridge_test_check_request (
+		writer,
+		"GET /chat HTTP/1.1\r\n"
+		"Host: example.com\r\n"
+		"sec-websocket-version: 13\r\n"
+		"Upgrade: websocket\r\n"
+		"Connection: Upgrade\r\n"
+		"Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+		"\r\n"
+	);
+
+	// the request is over: the data of the stream goes to the WebSocket, not to it
+	test_check_unsigned_eq (http2_request_writer_data (writer, (const u8 *) "x", 1), HTTP2_BRIDGE_ERROR_STATE, NULL);
+	test_check_unsigned_eq (http2_request_writer_end (writer), HTTP2_BRIDGE_ERROR_NONE, NULL);
+	http2_request_writer_delete (writer);
+
+	// the name of the protocol is in any case
+	const BridgeTestField capitals[] = {
+		{ ":method", "CONNECT" }, { ":protocol", "WebSocket" }, { ":scheme", "https" }, { ":path", "/chat" },
+		{ ":authority", "example.com" }
+	};
+
+	writer = http2_request_writer_create (0);
+	test_check_unsigned_eq (bridge_test_fields (writer, capitals, 5), HTTP2_BRIDGE_ERROR_NONE, NULL);
+	test_check_unsigned_eq (http2_request_writer_head_end (writer, false), HTTP2_BRIDGE_ERROR_NONE, NULL);
+	test_check_true (http2_request_writer_is_tunnel (writer));
+	http2_request_writer_delete (writer);
+
+	// a WebSocket needs its stream after the head
+	writer = http2_request_writer_create (0);
+	test_check_unsigned_eq (bridge_test_fields (writer, list, 6), HTTP2_BRIDGE_ERROR_NONE, NULL);
+	test_check_unsigned_eq (http2_request_writer_head_end (writer, true), HTTP2_BRIDGE_ERROR_CONNECT, NULL);
+	test_check_false (http2_request_writer_is_tunnel (writer));
+	http2_request_writer_delete (writer);
+
+	const BridgeTestField other[] = {
+		{ ":method", "CONNECT" }, { ":protocol", "chat" }, { ":scheme", "https" }, { ":path", "/chat" },
+		{ ":authority", "example.com" }
+	};
+
+	writer = http2_request_writer_create (0);
+	test_check_unsigned_eq (bridge_test_fields (writer, other, 5), HTTP2_BRIDGE_ERROR_NONE, NULL);
+	test_check_unsigned_eq (http2_request_writer_head_end (writer, false), HTTP2_BRIDGE_ERROR_CONNECT, NULL);
+	test_check_false (http2_request_writer_is_tunnel (writer));
+	http2_request_writer_delete (writer);
+
+}
+
 // the calls out of the order of a request, and the NULL arguments
 static void test_bridge_request_state (void) {
 
@@ -975,6 +1037,44 @@ static void test_bridge_response_errors (void) {
 
 }
 
+// the 101 of the WebSocket of an extended CONNECT is its 200, final, complete with its head, without the
+// Sec-WebSocket-Accept (RFC 8441 section 5); a header whose name only starts like it is kept
+static const char bridge_test_response_tunnel[] = {
+	"HTTP/1.1 101 Switching Protocols\r\n"
+	"Upgrade: websocket\r\n"
+	"Connection: Upgrade\r\n"
+	"Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n"
+	"Sec-WebSocket: kept\r\n"
+	"\r\n"
+};
+
+// the headers of the 101 that the 200 keeps
+#define BRIDGE_TEST_TUNNEL_HEADERS			3
+
+static void test_bridge_response_tunnel (void) {
+
+	BridgeTestResponse response;
+	(void) memset (&response, 0, sizeof (BridgeTestResponse));
+
+	Http2ResponseReader *reader = bridge_test_reader (&response, false);
+	http2_response_reader_set_tunnel (reader);
+
+	test_check_unsigned_eq (
+		bridge_test_feed (reader, bridge_test_response_tunnel, BRIDGE_TEST_WHOLE), HTTP2_BRIDGE_ERROR_NONE, NULL
+	);
+
+	test_check_unsigned_eq (response.heads, 1, NULL);
+	test_check_unsigned_eq (response.interims, 0, NULL);
+	test_check_unsigned_eq (response.status, 200, NULL);
+	test_check_unsigned_eq (response.n_headers, BRIDGE_TEST_TUNNEL_HEADERS, "the accept of the WebSocket was kept");
+	test_check_unsigned_eq (response.ends, 0, NULL);
+	test_check_true (http2_response_reader_has_head (reader));
+	test_check_true (http2_response_reader_is_complete (reader));
+
+	http2_response_reader_delete (reader);
+
+}
+
 // a sink that stops the response in each of its calls
 static void test_bridge_response_sink (void) {
 
@@ -1042,6 +1142,7 @@ void http2_tests_bridge (void) {
 	test_run (test_bridge_request_length_errors);
 	test_run (test_bridge_request_target);
 	test_run (test_bridge_request_head_errors);
+	test_run (test_bridge_request_tunnel);
 	test_run (test_bridge_request_state);
 
 	test_run (test_bridge_response_length);
@@ -1052,6 +1153,7 @@ void http2_tests_bridge (void) {
 	test_run (test_bridge_response_no_body);
 	test_run (test_bridge_response_until_end);
 	test_run (test_bridge_response_errors);
+	test_run (test_bridge_response_tunnel);
 	test_run (test_bridge_response_sink);
 
 }
