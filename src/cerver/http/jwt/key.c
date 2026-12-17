@@ -294,6 +294,9 @@ JwtKey *jwt_key_create (
 
 	JwtKey *key = NULL;
 
+	// the errors that OpenSSL leaves in the queue of the thread while it reads the key are released below
+	(void) ERR_set_mark ();
+
 	const JwtKeyAlgorithm *algorithm = jwt_key_algorithm_get (alg);
 	if (algorithm->family == JWT_KEY_FAMILY_NONE) {
 		result = JWT_KEY_ERROR_ALGORITHM;
@@ -320,6 +323,9 @@ JwtKey *jwt_key_create (
 		jwt_key_delete (key);
 		key = NULL;
 	}
+
+	// an invalid key left them in the queue of a thread that lives long, the error of the key says what failed
+	(void) ERR_pop_to_mark ();
 
 	if (error) *error = result;
 
