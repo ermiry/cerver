@@ -222,6 +222,22 @@ CERVER_HIDDEN const HttpWebSocketTransport http_web_socket_socket_transport;
 
 /**
  * @internal
+ * @brief The HTTP/2 of the connection of a client whose WebSocket is its first stream (RFC 8441). Its definition is
+ * internal.
+ * @since 2.1b-28
+ */
+typedef struct HttpWebSocketClientTunnel HttpWebSocketClientTunnel;
+
+/**
+ * @internal
+ * @brief The transport of a client over a stream of HTTP/2: its reads handle the frames of the connection and give
+ * the data of the stream, its writes send data as far as the windows take it; its data is its tunnel.
+ * @since 2.1b-28
+ */
+CERVER_HIDDEN const HttpWebSocketTransport http_web_socket_client_tunnel_transport;
+
+/**
+ * @internal
  * @brief The transport of the connections over TLS: a write encrypts every byte into the output of the TLS of the
  * socket (it takes them all), and the encrypted bytes that the socket does not take wait there.
  * @since 2.1b-22
@@ -1468,6 +1484,79 @@ CERVER_PUBLIC bool http_web_socket_client_response_check (
 
 /**
  * @internal
+ * @brief Checks the response of the extended CONNECT of a WebSocket over a stream of HTTP/2 (RFC 8441 section 5): a
+ * 200, a subprotocol that was offered and permessage-deflate; the stream has no tokens nor accept.
+ *
+ * @param[in] response the response
+ * @param[in] protocols the subprotocols that were offered
+ * @param[in] n_protocols the number of subprotocols
+ * @param[in] options the options of the compression
+ * @param[out] protocol the subprotocol of the server, it can be NULL
+ * @param[out] compression true when permessage-deflate was agreed
+ * @param[out] parameters the parameters of the extension
+ * @return true when the connection can start
+ * @since 2.1b-28
+ */
+CERVER_PUBLIC bool http_web_socket_client_tunnel_check (
+	const HttpWebSocketClientResponse *response,
+	char * const *protocols, const unsigned int n_protocols,
+	const HttpWebSocketDeflateOptions *options,
+	const char **protocol, bool *compression, HttpWebSocketDeflateParameters *parameters
+);
+
+/**
+ * @internal
+ * @brief Creates the HTTP/2 of the connection of a client over its socket.
+ *
+ * @param[in] socket the socket, the tunnel does not own it
+ * @return the tunnel, deleted with http_web_socket_client_tunnel_delete (); NULL without memory
+ * @since 2.1b-28
+ */
+CERVER_HIDDEN HttpWebSocketClientTunnel *http_web_socket_client_tunnel_create (Socket *socket);
+
+/**
+ * @internal
+ * @brief Deletes a tunnel.
+ *
+ * @param[in] tunnel the tunnel; NULL does nothing
+ * @since 2.1b-28
+ */
+CERVER_HIDDEN void http_web_socket_client_tunnel_delete (HttpWebSocketClientTunnel *tunnel);
+
+/**
+ * @internal
+ * @brief The socket of a tunnel is going to be closed: no read nor write of the tunnel touches it after this.
+ *
+ * @param[in,out] tunnel the tunnel; NULL does nothing
+ * @since 2.1b-28
+ */
+CERVER_HIDDEN void http_web_socket_client_tunnel_forget_socket (HttpWebSocketClientTunnel *tunnel);
+
+/**
+ * @internal
+ * @brief The handshake of a WebSocket over the first stream of a connection of HTTP/2: the preface, the settings,
+ * the SETTINGS_ENABLE_CONNECT_PROTOCOL of the server and the extended CONNECT, until the head of its response.
+ *
+ * @param[in,out] tunnel the tunnel
+ * @param[in] scheme its `:scheme`, http or https
+ * @param[in] authority its `:authority`
+ * @param[in] path its `:path`
+ * @param[in] request the request of HTTP/1.1 of the handshake, whose lines (other than Host, Upgrade, Connection
+ * and Sec-WebSocket-Key) are its fields
+ * @param[in] deadline the deadline of the handshake
+ * @param[out] response what the client checks of the response
+ * @retval HTTP_WEB_SOCKET_ERROR_NONE the response has its head, http_web_socket_client_tunnel_check () goes next
+ * @retval HTTP_WEB_SOCKET_ERROR_HANDSHAKE the server does not take the extended CONNECT, or it did not answer
+ * @retval HTTP_WEB_SOCKET_ERROR_MEMORY without memory
+ * @since 2.1b-28
+ */
+CERVER_HIDDEN HttpWebSocketError http_web_socket_client_tunnel_handshake (
+	HttpWebSocketClientTunnel *tunnel, const char *scheme, const char *authority, const char *path,
+	const char *request, const struct timespec *deadline, HttpWebSocketClientResponse *response
+);
+
+/**
+ * @internal
  * @brief A WebSocket client.
  */
 struct _HttpWebSocketClient {
@@ -1476,6 +1565,9 @@ struct _HttpWebSocketClient {
 	bool secure;
 	/** @internal @brief The TLS of the client, made with the default settings for a wss:// url without one. */
 	struct _ClientTls *tls;
+
+	/** @internal @brief The client opens its WebSocket over a stream of HTTP/2 when the server takes it (RFC 8441). */
+	bool http2;
 
 	/** @internal @brief The host of the url. */
 	char host[HTTP_WEB_SOCKET_CLIENT_HOST_SIZE];

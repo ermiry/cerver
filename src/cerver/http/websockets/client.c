@@ -55,6 +55,14 @@ static const char *http_web_socket_client_values_separator = { ", " };
 
 static const char http_web_socket_client_port_separator = ':';
 
+// the protocols that a client of HTTP/2 offers with TLS, and the one of HTTP/2 (RFC 8441)
+#define HTTP_WEB_SOCKET_CLIENT_ALPN						"h2,http/1.1"
+static const char *http_web_socket_client_alpn_http2 = { "h2" };
+
+// the :scheme of the extended CONNECT
+static const char *http_web_socket_client_scheme_http = { "http" };
+static const char *http_web_socket_client_scheme_https = { "https" };
+
 static const char *http_web_socket_client_root_path = { "/" };
 
 #define HTTP_WEB_SOCKET_CLIENT_REQUEST_START			\
@@ -354,6 +362,32 @@ static bool http_web_socket_client_protocol_check (
 	}
 
 	if (protocol) *protocol = selected;
+
+	return valid;
+
+}
+
+bool http_web_socket_client_tunnel_check (
+	const HttpWebSocketClientResponse *response,
+	char * const *protocols, const unsigned int n_protocols,
+	const HttpWebSocketDeflateOptions *options,
+	const char **protocol, bool *compression, HttpWebSocketDeflateParameters *parameters
+) {
+
+	bool valid = false;
+
+	if (
+		response && options && compression && parameters
+		&& response->complete && !response->invalid
+		&& (response->status == HTTP_STATUS_OK)
+		&& http_web_socket_client_protocol_check (response, protocols, n_protocols, protocol)
+	) {
+		// the server can only use an extension that the client offered
+		*compression = response->has_extensions;
+		valid = !response->has_extensions || http_web_socket_deflate_accept (
+			response->extensions, strlen (response->extensions), options, parameters
+		);
+	}
 
 	return valid;
 
@@ -991,6 +1025,100 @@ static HttpWebSocketError http_web_socket_client_handshake (
 
 }
 
+// a client of HTTP/2 speaks it when its TLS took h2, or by prior knowledge without TLS
+static bool http_web_socket_client_speaks_http2 (const HttpWebSocketClient *client, const Socket *socket) {
+
+	return client->http2 && (!socket->tls || tls_connection_alpn_is (socket->tls, http_web_socket_client_alpn_http2));
+
+}
+
+// the stream of the connection: its socket, or the first stream of HTTP/2 over it
+// returns 0 when the connection has its stream, 1 without memory
+static u8 http_web_socket_client_stream (HttpWebSocket *web_socket, Socket *socket, const bool tunneled) {
+
+	HttpWebSocketClientTunnel *tunnel = tunneled ? http_web_socket_client_tunnel_create (socket) : NULL;
+	if (tunneled && !tunnel) return 1;
+
+	const u8 failed = http_web_socket_stream_set (
+		web_socket, socket,
+		tunnel ? &http_web_socket_client_tunnel_transport : http_web_socket_socket_transport_of (socket), tunnel, true
+	);
+
+	// a connection without its stream ends with its socket, without its tunnel
+	if (failed && tunnel) {
+		web_socket->transport = NULL;
+		web_socket->transport_data = NULL;
+
+		http_web_socket_client_tunnel_delete (tunnel);
+	}
+
+	return failed;
+
+}
+
+// the extended CONNECT of the WebSocket in the first stream of HTTP/2, with the lines of the request of HTTP/1.1
+// as its fields, and the response that the client checks
+static HttpWebSocketError http_web_socket_client_tunnel_shake (
+	HttpWebSocketClient *client, HttpWebSocket *web_socket, const char *request
+) {
+
+	struct timespec deadline;
+	socket_deadline_create_milliseconds (&deadline, client->handshake_timeout);
+
+	char authority[HTTP_WEB_SOCKET_CLIENT_HOST_SIZE + HTTP_WEB_SOCKET_CLIENT_VALUE_SIZE];
+	http_web_socket_client_host_header (client, authority, sizeof (authority));
+
+	const char *scheme = client->secure ? http_web_socket_client_scheme_https : http_web_socket_client_scheme_http;
+
+	HttpWebSocketClientResponse parsed;
+	HttpWebSocketError error = http_web_socket_client_tunnel_handshake (
+		(HttpWebSocketClientTunnel *) web_socket->transport_data, scheme, authority, client->path, request, &deadline, &parsed
+	);
+
+	const char *protocol = NULL;
+	bool compression = false;
+	HttpWebSocketDeflateParameters parameters;
+	(void) memset (&parameters, 0, sizeof (HttpWebSocketDeflateParameters));
+
+	if ((error == HTTP_WEB_SOCKET_ERROR_NONE) && !http_web_socket_client_tunnel_check (
+		&parsed, client->settings.protocols, client->settings.n_protocols,
+		&client->settings.compression, &protocol, &compression, &parameters
+	)) {
+		error = HTTP_WEB_SOCKET_ERROR_HANDSHAKE;
+	}
+
+	// the frames of the server that already arrived wait in the tunnel, not in the pending bytes of a response
+	parsed.size = 0;
+
+	return (error == HTTP_WEB_SOCKET_ERROR_NONE) ? http_web_socket_client_accepted_take (
+		client, web_socket, NULL, 0, &parsed, protocol, compression ? &parameters : NULL
+	) : error;
+
+}
+
+// the handshake of HTTP/1.1, or the one of a stream of HTTP/2 with the same request
+static HttpWebSocketError http_web_socket_client_shake (
+	HttpWebSocketClient *client, HttpWebSocket *web_socket, const bool tunneled
+) {
+
+	if (!tunneled) return http_web_socket_client_handshake (client, web_socket);
+
+	HttpWebSocketError error = HTTP_WEB_SOCKET_ERROR_MEMORY;
+
+	char key[HTTP_WEB_SOCKET_KEY_SIZE];
+	char *request = (char *) malloc (HTTP_WEB_SOCKET_CLIENT_REQUEST_SIZE);
+
+	const size_t request_length = (request && http_web_socket_key_generate (key)) ?
+		http_web_socket_client_request (client, key, request) : 0;
+
+	if (request_length) error = http_web_socket_client_tunnel_shake (client, web_socket, request);
+
+	free (request);
+
+	return error;
+
+}
+
 // the connection could not start, its methods report it
 static void http_web_socket_client_failed (
 	HttpWebSocket *web_socket, const HttpWebSocketError error
@@ -1004,7 +1132,7 @@ static void http_web_socket_client_failed (
 
 }
 
-// releases the socket of a connection that ended
+// releases the socket of a connection that ended, and the HTTP/2 of a connection over a stream
 static void http_web_socket_client_socket_end (HttpWebSocket *web_socket) {
 
 	(void) pthread_mutex_lock (&web_socket->mutex);
@@ -1012,9 +1140,21 @@ static void http_web_socket_client_socket_end (HttpWebSocket *web_socket) {
 	web_socket->socket = NULL;
 	(void) pthread_mutex_unlock (&web_socket->mutex);
 
+	HttpWebSocketClientTunnel *tunnel = (web_socket->transport == &http_web_socket_client_tunnel_transport) ?
+		(HttpWebSocketClientTunnel *) web_socket->transport_data : NULL;
+
+	http_web_socket_client_tunnel_forget_socket (tunnel);
+
 	if (socket) {
 		(void) socket_close (socket);
 		socket_delete (socket);
+	}
+
+	if (tunnel) {
+		web_socket->transport = NULL;
+		web_socket->transport_data = NULL;
+
+		http_web_socket_client_tunnel_delete (tunnel);
 	}
 
 }
@@ -1037,12 +1177,26 @@ static void http_web_socket_client_open_hook_run (HttpWebSocketClient *client) {
 
 // the handshake of TLS of a wss:// url, with the settings of the client or the default ones (the store of the
 // system), the host of the url as the name that it asks for and verifies
+// the settings by default, that offer h2 in ALPN to a client of HTTP/2
+static TlsSettings *http_web_socket_client_tls_settings (const HttpWebSocketClient *client) {
+
+	TlsSettings *settings = tls_settings_create ();
+
+	if (settings && client->http2 && tls_settings_set_alpn (settings, HTTP_WEB_SOCKET_CLIENT_ALPN)) {
+		tls_settings_delete (settings);
+		settings = NULL;
+	}
+
+	return settings;
+
+}
+
 static HttpWebSocketError http_web_socket_client_secure (HttpWebSocketClient *client, Socket *socket) {
 
 	HttpWebSocketError error = HTTP_WEB_SOCKET_ERROR_NONE;
 
 	if (client->secure) {
-		if (!client->tls) client->tls = client_tls_create (tls_settings_create ());
+		if (!client->tls) client->tls = client_tls_create (http_web_socket_client_tls_settings (client));
 
 		TlsFailure failure = TLS_FAILURE_NONE;
 		socket->tls = client->tls ?
@@ -1055,11 +1209,20 @@ static HttpWebSocketError http_web_socket_client_secure (HttpWebSocketClient *cl
 
 }
 
+void http_web_socket_client_set_http2 (HttpWebSocketClient *client, const bool http2) {
+
+	if (client) client->http2 = http2;
+
+}
+
 u8 http_web_socket_client_set_tls (HttpWebSocketClient *client, TlsSettings *settings) {
 
 	u8 retval = 1;
 
-	ClientTls *client_tls = (client && settings) ? client_tls_create (settings) : NULL;
+	// a client of HTTP/2 offers h2 in ALPN
+	const bool offers = client && settings && (!client->http2 || !tls_settings_set_alpn (settings, HTTP_WEB_SOCKET_CLIENT_ALPN));
+
+	ClientTls *client_tls = offers ? client_tls_create (settings) : NULL;
 	if (client_tls) {
 		client_tls_delete (client->tls);
 		client->tls = client_tls;
@@ -1099,11 +1262,12 @@ static HttpWebSocket *http_web_socket_client_attempt (HttpWebSocketClient *clien
 			const HttpWebSocketError secured = socket ? http_web_socket_client_secure (client, socket) : HTTP_WEB_SOCKET_ERROR_MEMORY;
 
 			// the socket is the one of the connection also when it could not have its stream: it is closed with it
+			const bool tunneled = socket && (secured == HTTP_WEB_SOCKET_ERROR_NONE) && http_web_socket_client_speaks_http2 (client, socket);
 			const bool streaming = socket && (secured == HTTP_WEB_SOCKET_ERROR_NONE)
-				&& !http_web_socket_stream_set (web_socket, socket, http_web_socket_socket_transport_of (socket), NULL, true);
+				&& !http_web_socket_client_stream (web_socket, socket, tunneled);
 			if (socket && !streaming) web_socket->socket = socket;
 
-			error = streaming ? http_web_socket_client_handshake (client, web_socket) : (
+			error = streaming ? http_web_socket_client_shake (client, web_socket, tunneled) : (
 				(secured != HTTP_WEB_SOCKET_ERROR_NONE) ? secured : HTTP_WEB_SOCKET_ERROR_MEMORY
 			);
 		}
