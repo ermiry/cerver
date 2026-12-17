@@ -336,7 +336,10 @@ static u8 http_web_socket_client_tunnel_block_end (
 
 	tunnel->block_used = 0;
 
-	if ((error != HTTP2_HPACK_ERROR_NONE) && !http2_hpack_error_keeps_table (error)) return 1;
+	// a head whose fields were not all read is not the one of the response
+	const bool head_lost = ours && !tunnel->head && (error != HTTP2_HPACK_ERROR_NONE);
+
+	if (head_lost || !http2_hpack_error_keeps_table (error)) return 1;
 
 	if (ours && tunnel->response && !tunnel->head && (tunnel->response->status >= HTTP_WEB_SOCKET_CLIENT_TUNNEL_STATUS_OK)) {
 		tunnel->head = true;

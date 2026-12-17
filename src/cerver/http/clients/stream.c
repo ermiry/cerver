@@ -385,7 +385,14 @@ static u8 http_request_client_http2_block_end (HttpRequestClientConnection *conn
 	// a block that was not decoded leaves the table of the connection unknown
 	if ((error != HTTP2_HPACK_ERROR_NONE) && !http2_hpack_error_keeps_table (error)) return 1;
 
-	if (stream && !stream->head) http_request_client_http2_head (stream);
+	// a head whose fields were not all kept is not the one of the response
+	if (stream && !stream->head && (error != HTTP2_HPACK_ERROR_NONE)) {
+		stream->response->error = (error == HTTP2_HPACK_ERROR_HANDLER) ?
+			HTTP_REQUEST_CLIENT_ERROR_MEMORY : HTTP_REQUEST_CLIENT_ERROR_RESPONSE;
+		stream->reset = true;
+	}
+
+	else if (stream && !stream->head) http_request_client_http2_head (stream);
 
 	if (stream && session->block_end_stream) stream->ended = true;
 
