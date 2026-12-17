@@ -124,7 +124,8 @@ CERVER_HIDDEN unsigned int client_connection_read_direct (
 /**
  * @internal
  * @brief The default file upload handler: it saves the file in the uploads path of the client, as
- * `<uploads path>/<time>-<filename>`.
+ * `<uploads path>/<time>-<random>-<filename>`, with file_receive_unique (), that tries another random number while
+ * the name exists (since the 1.9.5; it was `<time>-<filename>` and overwrote a file with the same name).
  *
  * @param[in,out] client the client, with its uploads path
  * @param[in,out] connection the connection
