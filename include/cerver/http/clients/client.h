@@ -47,7 +47,8 @@ extern "C" {
 /** @brief The redirects that a client follows by default: none. */
 #define HTTP_REQUEST_CLIENT_REDIRECTS				0
 
-/** @brief The bytes of the body of a response by default; a larger one is an error. */
+/** @brief The bytes of the body of a response by default; a larger one is an error. Its headers also have a limit: 2^14
+ * bytes and 256 fields with HTTP/1.1, 2^16 bytes with HTTP/2. */
 #define HTTP_REQUEST_CLIENT_MAX_BODY_SIZE			(1 << 24)
 
 /** @brief The idle connections that the pool keeps for each destination by default. */

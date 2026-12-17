@@ -784,12 +784,23 @@ static int http2_response_reader_stop (Http2ResponseReader *reader, const Http2B
 
 }
 
+// a part of the name or of the value of a header: one that can not be in the headers of the response is not kept
+static int http2_response_reader_header (
+	Http2ResponseReader *reader, Http2BridgeBuffer *buffer, const char *at, const size_t length
+) {
+
+	const bool fits = (reader->field.used + reader->value.used + length) <= HTTP_HEADERS_BUFFER_MAX;
+
+	return (fits && http2_bridge_buffer_append (buffer, at, length)) ?
+		0 : http2_response_reader_stop (reader, HTTP2_BRIDGE_ERROR_MEMORY);
+
+}
+
 static int http2_response_reader_on_field (llhttp_t *parser, const char *at, size_t length) {
 
 	Http2ResponseReader *reader = (Http2ResponseReader *) parser->data;
 
-	return http2_bridge_buffer_append (&reader->field, at, length) ?
-		0 : http2_response_reader_stop (reader, HTTP2_BRIDGE_ERROR_MEMORY);
+	return http2_response_reader_header (reader, &reader->field, at, length);
 
 }
 
@@ -797,8 +808,7 @@ static int http2_response_reader_on_value (llhttp_t *parser, const char *at, siz
 
 	Http2ResponseReader *reader = (Http2ResponseReader *) parser->data;
 
-	return http2_bridge_buffer_append (&reader->value, at, length) ?
-		0 : http2_response_reader_stop (reader, HTTP2_BRIDGE_ERROR_MEMORY);
+	return http2_response_reader_header (reader, &reader->value, at, length);
 
 }
 
