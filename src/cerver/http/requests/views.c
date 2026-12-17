@@ -539,7 +539,7 @@ CerverHttpView cerver_http_part_value (const CerverHttpPart *part) {
 	const bool has_value = part && http_multi_part_is_value (part) && (part->value_len >= 0);
 
 	return http_view_with_characters (
-		has_value ? part->value : NULL, has_value ? (size_t) part->value_len : 0
+		has_value ? http_multi_part_get_value (part) : NULL, has_value ? (size_t) part->value_len : 0
 	);
 
 }

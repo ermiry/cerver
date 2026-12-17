@@ -1592,11 +1592,20 @@ static bool disconnect_case_read_cut_ready (DisconnectCase *dc) {
 
 }
 
+// the secs that a client waits for the cut of its response: as long as the cerver keeps sending it,
+// under valgrind its longer send timeout, a client that read 874496 of 1048576 bytes in 8 secs failed
+static unsigned int disconnect_cut_seconds (void) {
+
+	return disconnect_under_valgrind () ?
+		disconnect_send_timeout () : (DISCONNECT_CLIENT_TIMEOUT * test_time_scale ());
+
+}
+
 // a client reads the cut of its response; while it waits for it (its handler has to start) and between
 // its reads, the half-close clients of its batch that already left keep reading theirs
 static void disconnect_case_read_cut (DisconnectCase *dc) {
 
-	const double deadline = test_wait_now () + (double) DISCONNECT_CLIENT_TIMEOUT;
+	const double deadline = test_wait_now () + (double) disconnect_cut_seconds ();
 
 	bool ended = false;
 	while ((dc->received < dc->cut) && !ended && (test_wait_now () < deadline)) {

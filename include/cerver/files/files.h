@@ -60,6 +60,10 @@ struct FileHeader;
  * '-', '_' and '.', and removes the whitespaces.
  *
  * @param[in,out] filename the filename, it can be NULL
+ * @warning Every other byte is removed, not replaced: the spaces, every byte that is not ASCII (each byte of an
+ * UTF-8 character) and the punctuation other than '-', '_' and '.'. Different names can end up the same: in NFC
+ * "analcohólicos.txt" is "analcohlicos.txt" and in NFD it is "analcoholicos.txt", "a b.txt" and "ab.txt" are both
+ * "ab.txt"; and a name without any of the kept bytes ends up empty.
  */
 CERVER_EXPORT void files_sanitize_filename (char *filename);
 
@@ -67,6 +71,8 @@ CERVER_EXPORT void files_sanitize_filename (char *filename);
  * @brief Works like files_sanitize_filename (), but also keeps the '/' characters.
  *
  * @param[in,out] filename the filename, it can be NULL
+ * @warning It removes the same bytes as files_sanitize_filename (): only the '/' are kept besides its bytes, so a
+ * path with "../" keeps it.
  */
 CERVER_EXPORT void files_sanitize_complete_filename (char *filename);
 

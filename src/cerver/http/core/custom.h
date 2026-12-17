@@ -1,6 +1,9 @@
 /**
+ * @internal
  * @file cerver/http/core/custom.h
  * @brief The custom headers of a request: the ones that are not in the map of the HTTP headers.
+ *
+ * Only the library uses them; it was installed until the 3.0b-15.
  */
 
 #ifndef _CERVER_HTTP_CUSTOM_H_

@@ -1008,7 +1008,7 @@ const char *http_request_multi_parts_get_value (
 
 	if (http_request && key) {
 		MultiPart *mpart = http_request_multi_parts_get_internal (http_request, key);
-		if (mpart) return mpart->value;
+		if (mpart) return http_multi_part_get_value (mpart);
 	}
 
 	return NULL;
@@ -1023,7 +1023,7 @@ const char *http_request_multi_parts_get_filename (
 
 	if (http_request && key) {
 		MultiPart *mpart = http_request_multi_parts_get_internal (http_request, key);
-		if (mpart) return mpart->filename;
+		if (mpart) return http_multi_part_get_filename (mpart);
 	}
 
 	return NULL;
@@ -1242,14 +1242,14 @@ void http_request_multi_parts_files_print (
 					if (mpart->moved_file) {
 						(void) printf (
 							"MOVED %s - %s -> %s\n",
-							mpart->name->str, mpart->filename, mpart->saved_filename
+							mpart->name->str, http_multi_part_get_filename (mpart), mpart->saved_filename
 						);
 					}
 
 					else {
 						(void) printf (
 							"%s - %s -> %s\n",
-							mpart->name->str, mpart->filename, mpart->saved_filename
+							mpart->name->str, http_multi_part_get_filename (mpart), mpart->saved_filename
 						);
 					}
 				}
