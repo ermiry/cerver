@@ -23,7 +23,8 @@
 // what a header adds to its name and its value in a request of HTTP/1.1: ": " and its end of line
 #define HTTP2_BRIDGE_LINE_OVERHEAD				4
 
-// the bytes of a path or an authority: the visible ones, and the ones above ASCII
+// the bytes of a path or an authority: the visible ones, and the ones above ASCII; the tab of a value
+#define HTTP2_BRIDGE_TAB						0x09
 #define HTTP2_BRIDGE_SPACE						0x20
 #define HTTP2_BRIDGE_DELETE						0x7F
 
@@ -299,6 +300,50 @@ static bool http2_bridge_is_all_visible (const char *bytes, const size_t length)
 
 }
 
+// a byte of the value of a header of HTTP/1.1: no control bytes but the tab (RFC 9110 section 5.5), the parser
+// of HTTP/1.1 takes no other
+static bool http2_bridge_is_value_byte (const char byte) {
+
+	const unsigned char value = (unsigned char) byte;
+
+	return ((value >= HTTP2_BRIDGE_SPACE) || (value == HTTP2_BRIDGE_TAB)) && (value != HTTP2_BRIDGE_DELETE);
+
+}
+
+static bool http2_bridge_is_all_value (const char *bytes, const size_t length) {
+
+	bool valid = true;
+
+	for (size_t index = 0; valid && (index < length); index++) {
+		valid = http2_bridge_is_value_byte (bytes[index]);
+	}
+
+	return valid;
+
+}
+
+// a byte of a path: a visible one of ASCII, the parser of HTTP/1.1 takes no other in a request line (RFC 3986
+// section 2), a path with others is sent percent-encoded
+static bool http2_bridge_is_path_byte (const char byte) {
+
+	const unsigned char value = (unsigned char) byte;
+
+	return (value > HTTP2_BRIDGE_SPACE) && (value < HTTP2_BRIDGE_DELETE);
+
+}
+
+static bool http2_bridge_is_all_path (const char *bytes, const size_t length) {
+
+	bool valid = true;
+
+	for (size_t index = 0; valid && (index < length); index++) {
+		valid = http2_bridge_is_path_byte (bytes[index]);
+	}
+
+	return valid;
+
+}
+
 // the origin form or the asterisk one (RFC 9113 section 8.3.1)
 static bool http2_bridge_path_is_valid (const char *path, const size_t length) {
 
@@ -306,7 +351,7 @@ static bool http2_bridge_path_is_valid (const char *path, const size_t length) {
 		(path[0] == '/') || http2_bridge_equal (path, length, http2_bridge_asterisk, HTTP2_BRIDGE_LENGTH (http2_bridge_asterisk))
 	);
 
-	return form && http2_bridge_is_all_visible (path, length);
+	return form && http2_bridge_is_all_path (path, length);
 
 }
 
@@ -466,6 +511,13 @@ Http2BridgeError http2_request_writer_field (
 
 	Http2FieldKind kind = HTTP2_FIELD_KIND_REGULAR;
 	writer->fields_error = http2_request_fields_check (&writer->fields, field, &kind);
+
+	// a value with control bytes is one that RFC 9113 takes but a header of HTTP/1.1 does not; the pseudo-headers
+	// have the checks of their parts
+	const bool regular = (writer->fields_error == HTTP2_FIELDS_ERROR_NONE) && (kind == HTTP2_FIELD_KIND_REGULAR);
+	if (regular && !http2_bridge_is_all_value (field->value, field->value_length)) {
+		writer->fields_error = HTTP2_FIELDS_ERROR_VALUE;
+	}
 
 	if (writer->fields_error != HTTP2_FIELDS_ERROR_NONE) return HTTP2_BRIDGE_ERROR_FIELDS;
 
