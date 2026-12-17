@@ -3,6 +3,26 @@
 The changes of each version that can break code, binaries or peers built with the version before it, the newest first.
 Unlike `CHANGELOG.md`, which only has the current version, every entry stays here.
 
+## 1.9.5 (from 1.9.4)
+
+The names of the received files and the documentation. The ABI and the wire do not change, a 1.9.5 talks with a
+1.9.4, and `libcerver.so` exports the same symbols, but a received file never overwrites another one.
+
+- **A received file is opened with `O_EXCL`:** `file_receive_actual ()` does not open a path that already exists, it
+  leaves it as it was and returns 1; it opened it with `O_TRUNC` and overwrote it.
+- **The default upload handler of a files cerver tries another name while the one before exists:**
+  `<time>-<random>-<filename>`, with another random number from 0 to `FILE_RECEIVE_NAME_RANDOM_MAX` (1000), up to
+  `FILE_RECEIVE_NAME_ATTEMPTS` (8) names, both in `files/receive.h`. Two uploads of the same name in the same second
+  that got the same number overwrote each other (1 of each 1001 times); now the second one takes another number, and
+  when every name exists the upload fails like one that could not be saved.
+- **The files that a client receives are saved as `<time>-<random>-<filename>`,** like the uploads of a files cerver,
+  with the same retry; they were `<time>-<filename>`, so two files of the same name in the same second overwrote each
+  other, always. An app that built the path of a received file from its name has to take it from `saved_filename`
+  (the argument of the `file_upload_cb`).
+- **`files_sanitize_filename ()` and `files_sanitize_complete_filename ()` do not change,** they are documented: they
+  remove (not replace) the spaces, every byte that is not ASCII and the punctuation other than `-`, `_` and `.` (and
+  `/`), so different names can end up the same, or empty.
+
 ## 1.9.4 (from 1.9.3)
 
 The pending fixes of the core before the 2.0. The ABI and the wire do not change, a 1.9.4 talks with a 1.9.3, but

@@ -282,31 +282,18 @@ u8 file_cerver_receive (
 	char **saved_filename
 ) {
 
-	u8 retval = 1;
-
 	FileCerver *file_cerver = (FileCerver *) cerver->cerver_data;
 	if (!file_cerver->uploads_path) {
 		return file_cerver_receive_reject (cerver, client, connection);
 	}
 
-	// generate a custom filename taking into account the uploads path
-	*saved_filename = c_string_create (
-		"%s/%ld-%d-%s",
-		file_cerver->uploads_path->str,
-		time (NULL), random_int_in_range (0, 1000),
-		file_header->filename
+	// a new name in the uploads path, that never overwrites another upload
+	return file_receive_unique (
+		connection,
+		file_header,
+		file_data, file_data_len,
+		file_cerver->uploads_path->str, saved_filename
 	);
-
-	if (*saved_filename) {
-		retval = file_receive_actual (
-			client, connection,
-			file_header,
-			file_data, file_data_len,
-			saved_filename
-		);
-	}
-
-	return retval;
 
 }
 
