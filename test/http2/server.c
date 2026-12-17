@@ -102,8 +102,13 @@ static const char *server_test_small_length = { "3" };
 #define SERVER_TEST_FLOOD_PINGS				SERVER_TEST_MAX_CONTROL
 #define SERVER_TEST_FLOOD_SETTINGS			(SERVER_TEST_MAX_CONTROL - 1)
 
-// the size of the fragments of a header block that grows over its limit
+// the size of the fragments of a header block that grows over its limit, and the CONTINUATION frames after its
+// HEADERS that pass the limit of an attack: four times the largest list with a frame
 #define SERVER_TEST_FRAGMENT_SIZE			HTTP2_FRAME_DEFAULT_MAX_SIZE
+#define SERVER_TEST_ABUSE_FRAGMENTS			5
+
+// a field that is larger than the list of the server and than a frame, but not an attack
+#define SERVER_TEST_HUGE_FIELD				((1 << 15) + (1 << 13))
 
 // the pieces of a header block that is sent in CONTINUATION frames
 #define SERVER_TEST_BLOCK_PIECES			3
@@ -1539,12 +1544,23 @@ static void test_server_limits (void) {
 	http2_client_request (&client, 5, "GET", "/json", &large_field, 1, true);
 	server_test_check_status (&client, 5, 431);
 
+	// a block larger than the list and a frame is decoded whole: a 431, and the connection goes on
+	char *huge = (char *) malloc (SERVER_TEST_HUGE_FIELD + 1);
+	test_check_ptr (huge);
+	(void) memset (huge, 'v', SERVER_TEST_HUGE_FIELD);
+	huge[SERVER_TEST_HUGE_FIELD] = '\0';
+
+	const Http2TestField huge_field = { "x-huge", huge };
+	http2_client_request (&client, 7, "GET", "/json", &huge_field, 1, true);
+	server_test_check_status (&client, 7, 431);
+
 	static const Http2TestField connect[] = { { ":method", "CONNECT" }, { ":authority", "localhost:443" } };
-	http2_client_send_headers (&client, 7, connect, 2, true);
-	server_test_check_status (&client, 7, 501);
+	http2_client_send_headers (&client, 9, connect, 2, true);
+	server_test_check_status (&client, 9, 501);
 
-	server_test_check_json (&client, 9);
+	server_test_check_json (&client, 11);
 
+	free (huge);
 	free (large);
 	free (body);
 	http2_client_close (&client);
@@ -2395,7 +2411,9 @@ static void server_test_block_flood (const u16 port) {
 	http2_client_connect (&client, port);
 
 	http2_client_send_frame (&client, HTTP2_FRAME_TYPE_HEADERS, HTTP2_FRAME_FLAG_END_STREAM, 1, fragment, SERVER_TEST_FRAGMENT_SIZE);
-	http2_client_send_frame (&client, HTTP2_FRAME_TYPE_CONTINUATION, 0, 1, fragment, SERVER_TEST_FRAGMENT_SIZE);
+	for (unsigned int index = 0; index < SERVER_TEST_ABUSE_FRAGMENTS; index++) {
+		http2_client_send_frame (&client, HTTP2_FRAME_TYPE_CONTINUATION, 0, 1, fragment, SERVER_TEST_FRAGMENT_SIZE);
+	}
 
 	http2_client_expect_goaway (&client, HTTP2_ERROR_ENHANCE_YOUR_CALM);
 	http2_client_close (&client);
