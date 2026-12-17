@@ -555,7 +555,9 @@ static HttpRequestClientResponse *http_request_client_send_once (
 	HttpRequestClientConnection *connection = http_request_client_connection_get (client, &request->parsed, deadline, error);
 
 	if (connection) {
-		const bool usable = http_request_client_exchange (client, connection, request, response, deadline);
+		const bool usable = (connection->protocol == HTTP_REQUEST_CLIENT_PROTOCOL_HTTP2) ?
+			http_request_client_http2_exchange (client, connection, request, response, deadline) :
+			http_request_client_exchange (client, connection, request, response, deadline);
 
 		http_request_client_connection_put (client, connection, usable && response->complete);
 

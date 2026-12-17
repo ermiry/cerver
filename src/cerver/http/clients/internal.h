@@ -298,6 +298,19 @@ CERVER_HIDDEN void http_request_client_http2_end (HttpRequestClientConnection *c
 
 /**
  * @internal
+ * @brief Reads the frames that came to an idle connection of HTTP/2 without waiting: its settings and its pings
+ * are answered, its GOAWAY or its end close it.
+ *
+ * @param[in,out] connection the connection
+ * @param[in] deadline the deadline of the answers
+ * @return true when the connection can take another request
+ */
+CERVER_HIDDEN bool http_request_client_http2_idle_read (
+	HttpRequestClientConnection *connection, const struct timespec *deadline
+);
+
+/**
+ * @internal
  * @brief Sends a request in a new stream of HTTP/2 and reads its response.
  *
  * @param[in] client the client

@@ -196,9 +196,22 @@ static u8 http_request_client_secure (
 
 }
 
+// the protocol of a new connection: h2 when its TLS took it, or by prior knowledge
+static bool http_request_client_speaks_http2 (
+	const HttpRequestClient *client, const HttpRequestClientConnection *connection
+) {
+
+	return connection->socket->tls ?
+		tls_connection_alpn_is (connection->socket->tls, HTTP_REQUEST_CLIENT_ALPN_HTTP2) :
+		(client->http2 == HTTP_REQUEST_CLIENT_HTTP2_PRIOR_KNOWLEDGE);
+
+}
+
 static void http_request_client_connection_delete (HttpRequestClientConnection *connection) {
 
 	if (connection) {
+		http_request_client_http2_end (connection);
+
 		if (connection->socket) {
 			(void) socket_close (connection->socket);
 			socket_delete (connection->socket);
@@ -239,11 +252,14 @@ static HttpRequestClientConnection *http_request_client_connection_open (
 		*error = HTTP_REQUEST_CLIENT_ERROR_MEMORY;
 	}
 
-	// the deadline of the request is the one of the preface of HTTP/2, that a connection of HTTP/1.1 does not send
-	(void) deadline;
-
 	if (connection->socket && url->secure && http_request_client_secure (client, connection, url)) {
 		*error = HTTP_REQUEST_CLIENT_ERROR_TLS;
+	}
+
+	else if (connection->socket && http_request_client_speaks_http2 (client, connection)) {
+		connection->protocol = HTTP_REQUEST_CLIENT_PROTOCOL_HTTP2;
+
+		if (http_request_client_http2_start (connection, deadline)) *error = HTTP_REQUEST_CLIENT_ERROR_SEND;
 	}
 
 	if (*error != HTTP_REQUEST_CLIENT_ERROR_NONE) {
@@ -281,16 +297,22 @@ static bool http_request_client_connection_tls_is_alive (const HttpRequestClient
 
 }
 
-// an idle connection that the server closed reads its end: it is not used again; the records of TLS of HTTP/1.1
-// are read now
-static bool http_request_client_connection_is_alive (const HttpRequestClientConnection *connection) {
+// an idle connection that the server closed reads its end: it is not used again; the frames of HTTP/2 that came
+// meanwhile (a GOAWAY closes it) and the records of TLS of HTTP/1.1 are read now
+static bool http_request_client_connection_is_alive (
+	HttpRequestClientConnection *connection, const struct timespec *deadline
+) {
 
 	char byte = 0;
 	const ssize_t peeked = recv (connection->socket->sock_fd, &byte, sizeof (char), MSG_PEEK | MSG_DONTWAIT);
 
 	bool alive = false;
 
-	if (peeked > 0) alive = connection->socket->tls && http_request_client_connection_tls_is_alive (connection);
+	if (peeked > 0) {
+		alive = connection->http2 ?
+			http_request_client_http2_idle_read (connection, deadline) :
+			(connection->socket->tls && http_request_client_connection_tls_is_alive (connection));
+	}
 
 	else if (peeked < 0) alive = (errno == EAGAIN) || (errno == EWOULDBLOCK);
 
@@ -338,7 +360,7 @@ HttpRequestClientConnection *http_request_client_connection_get (
 		connection = http_request_client_pool_take (client, destination);
 		(void) pthread_mutex_unlock (&client->mutex);
 
-		searching = connection && !http_request_client_connection_is_alive (connection);
+		searching = connection && !http_request_client_connection_is_alive (connection, deadline);
 		if (searching) {
 			http_request_client_connection_delete (connection);
 			connection = NULL;
