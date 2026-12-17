@@ -25,8 +25,9 @@ static void test_http_multi_part_fields (MultiPart *mpart) {
 
 	test_check_null_ptr (mpart->name);
 
-	test_check_int_eq (mpart->filename_len, 0, NULL);
-	test_check_str_empty (mpart->filename);
+	test_check_int_eq (mpart->filename.len, 0, NULL);
+	test_check_int_eq (mpart->filename.size, 0, NULL);
+	test_check_null_ptr (mpart->filename.value);
 
 	test_check_int_eq (mpart->generated_filename_len, 0, NULL);
 	test_check_str_empty (mpart->generated_filename);
@@ -160,6 +161,7 @@ static void test_http_multi_part_is_value (void) {
 static void test_http_multi_part_get_filename (void) {
 
 	const char *filename = "file";
+	char filename_buffer[] = { "file" };
 
 	MultiPart *mpart = test_http_multi_part_new ();
 
@@ -168,8 +170,7 @@ static void test_http_multi_part_get_filename (void) {
 	mpart->type = MULTI_PART_TYPE_FILE;
 
 	// manualy set mpart filename
-	(void) strncpy (mpart->filename, filename, HTTP_MULTI_PART_FILENAME_SIZE - 1);
-	mpart->filename_len = strlen (mpart->filename);
+	test_http_multi_part_text_set (&mpart->filename, filename_buffer);
 
 	test_check_str_eq (http_multi_part_get_filename (mpart), filename, NULL);
 
@@ -285,6 +286,7 @@ static void test_http_multi_part_reset (void) {
 	char buffer[HTTP_MULTI_PART_GENERATED_FILENAME_SIZE] = { 0 };
 	(void) snprintf (buffer, HTTP_MULTI_PART_GENERATED_FILENAME_SIZE, "%s/%s", path, filename);
 
+	char filename_buffer[] = { "test-file.png" };
 	char value_buffer[] = { "hola" };
 
 	MultiPart *mpart = test_http_multi_part_new ();
@@ -292,8 +294,7 @@ static void test_http_multi_part_reset (void) {
 	test_check_ptr (mpart);
 
 	// manualy set mpart filename
-	(void) strncpy (mpart->filename, filename, HTTP_MULTI_PART_FILENAME_SIZE - 1);
-	mpart->filename_len = strlen (mpart->filename);
+	test_http_multi_part_text_set (&mpart->filename, filename_buffer);
 
 	http_multi_part_set_generated_filename (mpart, "%s/%s", path, filename);
 

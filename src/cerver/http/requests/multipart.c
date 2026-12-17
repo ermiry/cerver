@@ -42,10 +42,8 @@ void *http_multi_part_new (void) {
 		multi_part->params = dlist_init (key_value_pair_delete, NULL);
 
 		multi_part->name = NULL;
-		// multi_part->filename = NULL;
 
-		multi_part->filename_len = 0;
-		(void) memset (multi_part->filename, 0, HTTP_MULTI_PART_FILENAME_SIZE);
+		(void) memset (&multi_part->filename, 0, sizeof (MultiPartText));
 
 		multi_part->generated_filename_len = 0;
 		(void) memset (multi_part->generated_filename, 0, HTTP_MULTI_PART_GENERATED_FILENAME_SIZE);
@@ -97,10 +95,9 @@ void http_multi_part_reset (MultiPart *multi_part) {
 		dlist_reset (multi_part->params);
 
 		multi_part->name = NULL;
-		// multi_part->filename = NULL;
 
-		multi_part->filename_len = 0;
-		(void) memset (multi_part->filename, 0, HTTP_MULTI_PART_FILENAME_SIZE);
+		// the filename lived in the arena of the request that ended
+		(void) memset (&multi_part->filename, 0, sizeof (MultiPartText));
 
 		multi_part->generated_filename_len = 0;
 		(void) memset (multi_part->generated_filename, 0, HTTP_MULTI_PART_GENERATED_FILENAME_SIZE);
@@ -148,7 +145,7 @@ bool http_multi_part_is_not_empty (const MultiPart *multi_part) {
 		case MULTI_PART_TYPE_FILE: {
 			result |= http_multi_part_name_is_not_empty (multi_part);
 
-			result |= (multi_part->filename_len && strlen (multi_part->filename));
+			result |= (multi_part->filename.len && strlen (multi_part->filename.value));
 
 			result |= (multi_part->saved_filename_len && strlen (multi_part->saved_filename));
 		} break;
@@ -202,7 +199,7 @@ const char *http_multi_part_get_filename (
 	const MultiPart *multi_part
 ) {
 
-	return multi_part->filename;
+	return http_multi_part_text (&multi_part->filename);
 
 }
 
@@ -210,7 +207,7 @@ int http_multi_part_get_filename_len (
 	const MultiPart *multi_part
 ) {
 
-	return multi_part->filename_len;
+	return multi_part->filename.len;
 
 }
 
@@ -405,7 +402,7 @@ void http_multi_part_print (const MultiPart *mpart) {
 		if (mpart->type == MULTI_PART_TYPE_FILE) {
 			(void) printf (
 				"FILE: %s - %s -> %s\n",
-				mpart->name->str, mpart->filename, mpart->saved_filename
+				mpart->name->str, http_multi_part_text (&mpart->filename), mpart->saved_filename
 			);
 		}
 

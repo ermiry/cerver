@@ -6,6 +6,7 @@
 #ifndef _CERVER_HTTP_MULTIPART_H_
 #define _CERVER_HTTP_MULTIPART_H_
 
+#include <limits.h>
 #include <stdbool.h>
 #include <stdlib.h>
 
@@ -59,6 +60,24 @@
 
 /** @brief The numbers that are tried when a saved filename already exists ("name-1.png", ...). */
 #define HTTP_MULTI_PART_FILENAME_NUMBERS				(1 << 6)
+
+/** @brief The room of the number that is added to a saved name that already exists ("-64"), with its '\0'. */
+#define HTTP_MULTI_PART_FILENAME_NUMBER_SIZE			4
+
+/**
+ * @brief The max bytes of the name of a saved file, without its directories: the NAME_MAX of the file system
+ * without the room of the number that is added to a name that already exists.
+ *
+ * @since 2.0b-82
+ */
+#define HTTP_MULTI_PART_SAVED_NAME_MAX_SIZE				(NAME_MAX - HTTP_MULTI_PART_FILENAME_NUMBER_SIZE)
+
+/**
+ * @brief The longest extension, with its dot, that a saved name that is shortened keeps.
+ *
+ * @since 2.0b-82
+ */
+#define HTTP_MULTI_PART_SAVED_EXTENSION_MAX_SIZE		16
 
 /** @brief The name of a file whose name is empty after it was sanitized, or that refers to a directory. */
 #define HTTP_MULTI_PART_DEFAULT_FILENAME				"file"
@@ -140,12 +159,12 @@ struct _MultiPart {
 
 	/** @brief The name of the part, taken from #params; it must not be deleted. */
 	const String *name;
-	// const String *filename;
-
-	/** @brief The length of #filename. */
-	int filename_len;
-	/** @brief The sanitized original filename. */
-	char filename[HTTP_MULTI_PART_FILENAME_SIZE];
+	/**
+	 * @brief The sanitized original filename, that lives in the arena of the request.
+	 *
+	 * It is whole; only the name of the saved file is shortened to fit in #HTTP_MULTI_PART_SAVED_NAME_MAX_SIZE.
+	 */
+	MultiPartText filename;
 
 	/** @brief The length of #generated_filename. */
 	int generated_filename_len;
@@ -263,7 +282,10 @@ CERVER_PUBLIC const String *http_multi_part_get_name (
  * @brief Returns the sanitized original filename of a part.
  *
  * @param[in] multi_part the part
- * @return the filename, that belongs to the part
+ * @return the filename, that belongs to the part and lives until its request ends; empty if it has none
+ * @note The filename is whole (since 2.0b-82, it was cut at #HTTP_MULTI_PART_FILENAME_SIZE - 1 bytes); only the name
+ * of the saved file is shortened to fit in #HTTP_MULTI_PART_SAVED_NAME_MAX_SIZE, keeping an extension of up to
+ * #HTTP_MULTI_PART_SAVED_EXTENSION_MAX_SIZE bytes.
  */
 CERVER_PUBLIC const char *http_multi_part_get_filename (
 	const MultiPart *multi_part
@@ -347,6 +369,9 @@ CERVER_PUBLIC int http_multi_part_get_error (
  *
  * @param[in] multi_part the part
  * @return the path, that belongs to the part; empty if it was not saved
+ * @note Its name, the last component of the path, has at most #HTTP_MULTI_PART_SAVED_NAME_MAX_SIZE bytes before the
+ * number of a name that already exists (since 2.0b-82): a longer one is shortened from its end, keeping an extension
+ * of up to #HTTP_MULTI_PART_SAVED_EXTENSION_MAX_SIZE bytes.
  */
 CERVER_PUBLIC const char *http_multi_part_get_saved_filename (
 	const MultiPart *multi_part
