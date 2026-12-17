@@ -1,6 +1,9 @@
 /**
+ * @internal
  * @file cerver/http/headers/header.h
- * @brief A header with its value in a fixed buffer, like the headers of a part of a multipart body.
+ * @brief A header with its value in a fixed buffer, like the name of a header of a part of a multipart body.
+ *
+ * Only the library uses it; it was installed until the 3.0b-15.
  */
 
 #ifndef _CERVER_HTTP_HEADERS_HEADER_H_
@@ -81,9 +84,10 @@ CERVER_PRIVATE void http_header_set (
  * @brief Prints the length and the value of a header to stdout.
  *
  * @param[in] header the header, it must not be NULL
+ * @note For the internal methods of cerver: since the 3.0b-16 this header is not installed.
  * @since 3.0b-14 it replaces http_header_print ().
  */
-CERVER_PUBLIC void cerver_http_header_print (
+CERVER_PRIVATE void cerver_http_header_print (
 	const HttpHeader *header
 );
 
