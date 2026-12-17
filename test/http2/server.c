@@ -110,6 +110,9 @@ static const char *server_test_small_length = { "3" };
 // a field that is larger than the list of the server and than a frame, but not an attack
 #define SERVER_TEST_HUGE_FIELD				((1 << 15) + (1 << 13))
 
+// the milliseconds of a request whose turn in the queue does not come
+#define SERVER_TEST_QUEUE_TIMEOUT			(1 << 9)
+
 // the pieces of a header block that is sent in CONTINUATION frames
 #define SERVER_TEST_BLOCK_PIECES			3
 
@@ -649,7 +652,8 @@ static Cerver *server_test_cerver (const u16 port, const CerverHandlerType handl
 
 }
 
-static ServerTest *server_test_start_tls (const Http2Settings *settings, TlsSettings *tls) {
+// a server that has not started, to set the values that its threads read without a lock
+static ServerTest *server_test_create (const Http2Settings *settings, TlsSettings *tls) {
 
 	ServerTest *server = (ServerTest *) calloc (1, sizeof (ServerTest));
 	test_check_ptr (server);
@@ -663,10 +667,23 @@ static ServerTest *server_test_start_tls (const Http2Settings *settings, TlsSett
 	if (settings) test_check_unsigned_eq (http_cerver_set_http2_settings (server->http_cerver, settings), 0, NULL);
 	if (tls) test_check_unsigned_eq (cerver_set_tls (server->cerver, tls), 0, NULL);
 
+	return server;
+
+}
+
+static void server_test_run (ServerTest *server) {
+
 	test_check_int_eq (pthread_create (&server->thread, NULL, server_test_thread, server), 0, NULL);
 
 	// the first connection waits until it listens, it ends without sending anything
 	(void) close (raw_connect (server->port));
+
+}
+
+static ServerTest *server_test_start_tls (const Http2Settings *settings, TlsSettings *tls) {
+
+	ServerTest *server = server_test_create (settings, tls);
+	server_test_run (server);
 
 	return server;
 
@@ -1735,6 +1752,82 @@ static void test_server_queue (void) {
 	test_check_unsigned_eq (server_test_stats (server).n_refused_streams, 0, NULL);
 
 	test_check (http2_client_quiet (&client, HTTP2_TEST_CLIENT_QUIET), "the server sent more frames");
+
+	http2_client_close (&client);
+	server_test_stop (server);
+
+}
+
+// a request that waits for its turn longer than the time of a request is refused, and its client can send it again;
+// the ones that run are not touched
+static void test_server_queue_timeout (void) {
+
+	ServerTest *server = server_test_create (NULL, NULL);
+	http_cerver_set_request_timeout_milliseconds (server->http_cerver, test_milliseconds (SERVER_TEST_QUEUE_TIMEOUT));
+	server_test_run (server);
+
+	server_gate_reset ();
+	server_counters_reset ();
+
+	Http2TestClient client;
+	http2_client_connect (&client, server->port);
+
+	static const u32 running[] = { 1, 3 };
+	static const u32 waiting[] = { 5 };
+
+	server_test_request_queue (&client, running, SERVER_TEST_MAX_RUNNING);
+	server_test_wait_started (SERVER_TEST_MAX_RUNNING);
+
+	server_test_request_queue (&client, waiting, 1);
+	http2_client_expect_reset (&client, waiting[0], HTTP2_ERROR_REFUSED_STREAM);
+
+	server_gate_release ();
+	server_test_check_released (&client, running, SERVER_TEST_MAX_RUNNING);
+
+	test_check_unsigned_eq (__atomic_load_n (&server_queue_started, __ATOMIC_SEQ_CST), SERVER_TEST_MAX_RUNNING, "the stream that was refused ran");
+	test_check_unsigned_eq (server_test_stats (server).n_refused_streams, 1, NULL);
+
+	server_test_check_json (&client, 7);
+
+	http2_client_close (&client);
+	server_test_stop (server);
+
+}
+
+// every request of the queue that waits too long is refused, one after the other, and the queue that they leave
+// empty takes the next request, that runs when the handlers are released
+static void test_server_queue_timeouts (void) {
+
+	ServerTest *server = server_test_create (NULL, NULL);
+	http_cerver_set_request_timeout_milliseconds (server->http_cerver, test_milliseconds (SERVER_TEST_QUEUE_TIMEOUT));
+	server_test_run (server);
+
+	server_gate_reset ();
+	server_counters_reset ();
+
+	Http2TestClient client;
+	http2_client_connect (&client, server->port);
+
+	static const u32 running[] = { 1, 3 };
+	static const u32 waiting[] = { 5, 7 };
+	static const u32 next[] = { 9 };
+	static const u32 answered[] = { 1, 3, 9 };
+
+	server_test_request_queue (&client, running, SERVER_TEST_MAX_RUNNING);
+	server_test_wait_started (SERVER_TEST_MAX_RUNNING);
+
+	server_test_request_queue (&client, waiting, 2);
+	http2_client_expect_reset (&client, waiting[0], HTTP2_ERROR_REFUSED_STREAM);
+	http2_client_expect_reset (&client, waiting[1], HTTP2_ERROR_REFUSED_STREAM);
+
+	server_test_request_queue (&client, next, 1);
+	server_test_sync (&client);
+
+	server_gate_release ();
+	server_test_check_released (&client, answered, 3);
+
+	test_check_unsigned_eq (__atomic_load_n (&server_queue_started, __ATOMIC_SEQ_CST), 3, "a stream that was refused ran");
+	test_check_unsigned_eq (server_test_stats (server).n_refused_streams, 2, NULL);
 
 	http2_client_close (&client);
 	server_test_stop (server);
@@ -3141,6 +3234,8 @@ void http2_tests_server (void) {
 	test_run (test_server_start_guards);
 	test_run (test_server_queue);
 	test_run (test_server_queue_reset);
+	test_run (test_server_queue_timeout);
+	test_run (test_server_queue_timeouts);
 	test_run (test_server_queue_limit);
 	test_run (test_server_trailers);
 	test_run (test_server_client_gone);
