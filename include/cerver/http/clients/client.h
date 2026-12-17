@@ -38,7 +38,7 @@ extern "C" {
  * @{
  */
 
-/** @brief The milliseconds of a connect () by default. */
+/** @brief The milliseconds of a connect () and of the handshake of TLS by default. */
 #define HTTP_REQUEST_CLIENT_CONNECT_TIMEOUT			10000
 
 /** @brief The milliseconds of a whole request by default, from its first byte to the last one of its response. */
@@ -165,6 +165,10 @@ CERVER_EXPORT void http_request_client_delete (HttpRequestClient *client);
 
 /**
  * @brief Sets the timeouts of a client.
+ *
+ * The connect () and the handshake of TLS also end with the timeout of the request, and the handshake with the one
+ * of its settings (tls_settings_set_handshake_timeout_milliseconds ()). The resolution of the name of a host has the
+ * timeouts of the resolver of the system, not these ones.
  *
  * @param[in,out] client the client
  * @param[in] connect_timeout the milliseconds of a connect () and of the handshake of TLS; 0 keeps the current one

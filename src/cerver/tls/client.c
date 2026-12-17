@@ -1,12 +1,15 @@
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <time.h>
 
 #include <pthread.h>
 
 #include "cerver/types/types.h"
 
 #include "cerver/client/client.h"
+
+#include "cerver/network/socket.h"
 
 #include "cerver/tls/client.h"
 #include "cerver/tls/internal.h"
@@ -64,8 +67,22 @@ static CryptoTlsContext *client_tls_context_get (ClientTls *client_tls, TlsFailu
 
 }
 
+// the milliseconds of a handshake: the ones of the settings, or the ones before a deadline that ends sooner
+// a deadline that ended leaves one, because 0 is the timeout by default
+static unsigned int client_tls_handshake_timeout (const TlsSettings *settings, const struct timespec *deadline) {
+
+	unsigned int timeout = settings->handshake_timeout_milliseconds;
+
+	const int remaining = deadline ? socket_deadline_remaining (deadline) : 0;
+	if (deadline && ((unsigned int) remaining < timeout)) timeout = (remaining > 0) ? (unsigned int) remaining : 1;
+
+	return timeout;
+
+}
+
 TlsConnection *client_tls_connect (
-	ClientTls *client_tls, const int fd, const char *host, const u16 port, TlsFailure *failure
+	ClientTls *client_tls, const int fd, const char *host, const u16 port,
+	const struct timespec *deadline, TlsFailure *failure
 ) {
 
 	*failure = TLS_FAILURE_NONE;
@@ -90,7 +107,7 @@ TlsConnection *client_tls_connect (
 		}
 
 		else {
-			*failure = tls_connection_handshake (connection, client_tls->settings->handshake_timeout_milliseconds);
+			*failure = tls_connection_handshake (connection, client_tls_handshake_timeout (client_tls->settings, deadline));
 
 			if (*failure != TLS_FAILURE_NONE) {
 				tls_connection_delete (connection);

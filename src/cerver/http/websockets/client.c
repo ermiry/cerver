@@ -1200,7 +1200,7 @@ static HttpWebSocketError http_web_socket_client_secure (HttpWebSocketClient *cl
 
 		TlsFailure failure = TLS_FAILURE_NONE;
 		socket->tls = client->tls ?
-			client_tls_connect (client->tls, socket->sock_fd, client->host, client->port, &failure) : NULL;
+			client_tls_connect (client->tls, socket->sock_fd, client->host, client->port, NULL, &failure) : NULL;
 
 		if (!socket->tls) error = HTTP_WEB_SOCKET_ERROR_TLS;
 	}

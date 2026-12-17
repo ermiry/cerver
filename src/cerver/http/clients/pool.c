@@ -134,15 +134,23 @@ static int http_request_client_connect_address (
 
 }
 
+// the end of the connect () and of the handshake of TLS: their timeout, or the end of the request when it is sooner
+static void http_request_client_connect_deadline (
+	const HttpRequestClient *client, const struct timespec *request_deadline, struct timespec *deadline
+) {
+
+	socket_deadline_create_milliseconds (deadline, client->connect_timeout);
+
+	if (socket_deadline_remaining (request_deadline) < socket_deadline_remaining (deadline)) *deadline = *request_deadline;
+
+}
+
 // tries every address of the host in the order of the resolution
 static int http_request_client_connect_host (
-	const HttpRequestClient *client, const HttpUrl *url, HttpRequestClientError *error
+	const HttpUrl *url, const struct timespec *deadline, HttpRequestClientError *error
 ) {
 
 	int fd = -1;
-
-	struct timespec deadline = { 0, 0 };
-	socket_deadline_create_milliseconds (&deadline, client->connect_timeout);
 
 	NetworkAddresses addresses;
 	if (network_resolve_addresses (url->host, url->port, false, IPPROTO_TCP, &addresses)) {
@@ -151,7 +159,7 @@ static int http_request_client_connect_host (
 
 	else {
 		for (unsigned int index = 0; (fd < 0) && (index < addresses.count); index++) {
-			fd = http_request_client_connect_address (&addresses.addresses[index], &deadline);
+			fd = http_request_client_connect_address (&addresses.addresses[index], deadline);
 		}
 
 		if (fd < 0) *error = HTTP_REQUEST_CLIENT_ERROR_CONNECT;
@@ -181,7 +189,8 @@ static ClientTls *http_request_client_tls (HttpRequestClient *client) {
 
 // the handshake of TLS of an https:// url, the host of the url as the name that it verifies
 static u8 http_request_client_secure (
-	HttpRequestClient *client, HttpRequestClientConnection *connection, const HttpUrl *url
+	HttpRequestClient *client, HttpRequestClientConnection *connection, const HttpUrl *url,
+	const struct timespec *deadline
 ) {
 
 	(void) pthread_mutex_lock (&client->mutex);
@@ -190,7 +199,7 @@ static u8 http_request_client_secure (
 
 	TlsFailure failure = TLS_FAILURE_NONE;
 	connection->socket->tls = client_tls ?
-		client_tls_connect (client_tls, connection->socket->sock_fd, url->host, url->port, &failure) : NULL;
+		client_tls_connect (client_tls, connection->socket->sock_fd, url->host, url->port, deadline, &failure) : NULL;
 
 	return connection->socket->tls ? 0 : 1;
 
@@ -244,7 +253,10 @@ static HttpRequestClientConnection *http_request_client_connection_open (
 
 	http_request_client_destination (url, connection->destination, sizeof (connection->destination));
 
-	const int fd = http_request_client_connect_host (client, url, error);
+	struct timespec connect_deadline = { 0, 0 };
+	http_request_client_connect_deadline (client, deadline, &connect_deadline);
+
+	const int fd = http_request_client_connect_host (url, &connect_deadline, error);
 
 	connection->socket = (fd >= 0) ? socket_create (fd) : NULL;
 	if ((fd >= 0) && !connection->socket) {
@@ -252,7 +264,7 @@ static HttpRequestClientConnection *http_request_client_connection_open (
 		*error = HTTP_REQUEST_CLIENT_ERROR_MEMORY;
 	}
 
-	if (connection->socket && url->secure && http_request_client_secure (client, connection, url)) {
+	if (connection->socket && url->secure && http_request_client_secure (client, connection, url, &connect_deadline)) {
 		*error = HTTP_REQUEST_CLIENT_ERROR_TLS;
 	}
 
