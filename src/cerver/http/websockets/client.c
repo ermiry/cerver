@@ -1290,7 +1290,7 @@ static HttpWebSocket *http_web_socket_client_attempt (HttpWebSocketClient *clien
 
 			// the socket is the one of the connection also when it could not have its stream: it is closed with it
 			const bool streaming = socket && (secured == HTTP_WEB_SOCKET_ERROR_NONE)
-				&& !http_web_socket_stream_set (web_socket, socket, true);
+				&& !http_web_socket_stream_set (web_socket, socket, http_web_socket_socket_transport_of (socket), NULL, true);
 			if (socket && !streaming) web_socket->socket = socket;
 
 			error = streaming ? http_web_socket_client_handshake (client, web_socket) : (

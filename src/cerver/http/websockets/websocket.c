@@ -1621,10 +1621,20 @@ static void *http_web_socket_thread (void *web_socket_ptr) {
 
 }
 
-u8 http_web_socket_stream_set (HttpWebSocket *web_socket, Socket *socket, const bool thread) {
+const HttpWebSocketTransport *http_web_socket_socket_transport_of (const Socket *socket) {
+
+	return socket->tls ? &http_web_socket_tls_transport : &http_web_socket_socket_transport;
+
+}
+
+u8 http_web_socket_stream_set (
+	HttpWebSocket *web_socket, Socket *socket,
+	const HttpWebSocketTransport *transport, void *transport_data, const bool thread
+) {
 
 	web_socket->socket = socket;
-	web_socket->transport = socket->tls ? &http_web_socket_tls_transport : &http_web_socket_socket_transport;
+	web_socket->transport = transport;
+	web_socket->transport_data = transport_data;
 
 	http_web_socket_queue_setup (web_socket);
 
@@ -1744,7 +1754,11 @@ static HttpWebSocket *http_web_socket_server_create (
 
 		http_web_socket_adopt (web_socket, handshake, http_receive->request);
 
-		const bool failed = http_web_socket_stream_set (web_socket, cr->connection->socket, thread) || (
+		Socket *socket = cr->connection->socket;
+
+		const bool failed = http_web_socket_stream_set (
+			web_socket, socket, http_web_socket_socket_transport_of (socket), NULL, thread
+		) || (
 			handshake->compression
 			&& http_web_socket_set_compression (web_socket, &handshake->deflate, &endpoint->resolved.web_socket.compression)
 		);

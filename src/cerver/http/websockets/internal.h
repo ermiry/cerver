@@ -489,6 +489,8 @@ struct _HttpWebSocket {
 	size_t masks_position;
 	/** @internal @brief How the connection reads and writes, NULL until it has a stream. */
 	const HttpWebSocketTransport *transport;
+	/** @internal @brief What the transport uses besides the socket: the stream of HTTP/2 (RFC 8441), or NULL. */
+	void *transport_data;
 
 	/**
 	 * @internal
@@ -775,15 +777,31 @@ CERVER_HIDDEN bool http_web_socket_start (
 
 /**
  * @internal
- * @brief A connection reads and writes a socket: its transport, its queue and, with its own thread, its buffer.
+ * @brief The transport of a socket: the one of TLS when the socket has it, the plain one without it.
+ *
+ * @param[in] socket the socket
+ * @return the transport
+ * @since 2.1b-28
+ */
+CERVER_HIDDEN const HttpWebSocketTransport *http_web_socket_socket_transport_of (const Socket *socket);
+
+/**
+ * @internal
+ * @brief A connection reads and writes its stream: its transport, its queue and, with its own thread, its buffer.
  *
  * @param[in,out] web_socket the connection
- * @param[in] socket the socket, the connection does not own it
+ * @param[in] socket the socket, the connection does not own it; NULL for a stream of HTTP/2 (RFC 8441)
+ * @param[in] transport how the connection reads and writes its stream
+ * @param[in] transport_data what the transport uses besides the socket (the stream of HTTP/2), or NULL
  * @param[in] thread the connection runs in its own thread, that reads in a buffer of its own
  * @retval 0 the connection has its stream
  * @retval 1 no memory
+ * @since 2.1b-28, with its transport; before, it took the transport of its socket
  */
-CERVER_HIDDEN u8 http_web_socket_stream_set (HttpWebSocket *web_socket, Socket *socket, const bool thread);
+CERVER_HIDDEN u8 http_web_socket_stream_set (
+	HttpWebSocket *web_socket, Socket *socket,
+	const HttpWebSocketTransport *transport, void *transport_data, const bool thread
+);
 
 /**
  * @internal
