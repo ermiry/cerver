@@ -92,6 +92,9 @@ struct HttpWebSocketClientTunnel {
 	i64 send_window;
 	i64 connection_send_window;
 
+	// a send failed: the socket can have a part of its frame
+	bool broken;
+
 	u32 receive_pending;
 	u32 connection_receive_pending;
 
@@ -120,6 +123,21 @@ struct HttpWebSocketClientTunnel {
 
 #pragma region frames
 
+// the header and the payload of a frame, called with the write mutex; a frame that fails can leave a part of it in the
+// socket, so nothing is sent after it
+static u8 http_web_socket_client_tunnel_send_parts (
+	HttpWebSocketClientTunnel *tunnel, struct iovec *parts, const int n_parts, const struct timespec *deadline
+) {
+
+	const u8 failed = (tunnel->socket && !tunnel->broken) ?
+		socket_send_vector_until (tunnel->socket, parts, n_parts, 0, deadline, NULL, NULL) : 1;
+
+	if (failed) tunnel->broken = true;
+
+	return failed;
+
+}
+
 static u8 http_web_socket_client_tunnel_send_frame (
 	HttpWebSocketClientTunnel *tunnel, const Http2Frame *frame, const u8 *payload, const struct timespec *deadline
 ) {
@@ -130,8 +148,7 @@ static u8 http_web_socket_client_tunnel_send_frame (
 	struct iovec parts[2] = { { header, HTTP2_FRAME_HEADER_SIZE }, { (void *) payload, frame->length } };
 
 	(void) pthread_mutex_lock (&tunnel->write_mutex);
-	const u8 failed = tunnel->socket ?
-		socket_send_vector_until (tunnel->socket, parts, frame->length ? 2 : 1, 0, deadline, NULL, NULL) : 1;
+	const u8 failed = http_web_socket_client_tunnel_send_parts (tunnel, parts, frame->length ? 2 : 1, deadline);
 	(void) pthread_mutex_unlock (&tunnel->write_mutex);
 
 	return failed;
@@ -631,7 +648,11 @@ static size_t http_web_socket_client_tunnel_write_frame (
 	struct timespec deadline;
 	http_web_socket_client_tunnel_deadline (&deadline);
 
-	if (socket_send_vector_until (tunnel->socket, parts, 2, 0, &deadline, NULL, error)) return 0;
+	if (http_web_socket_client_tunnel_send_parts (tunnel, parts, 2, &deadline)) {
+		*error = EPIPE;
+
+		return 0;
+	}
 
 	tunnel->send_window -= (i64) length;
 	tunnel->connection_send_window -= (i64) length;
@@ -670,7 +691,7 @@ static ssize_t http_web_socket_client_tunnel_write (
 	(void) pthread_mutex_lock (&tunnel->write_mutex);
 
 	if (!tunnel->socket) error = EBADF;
-	else if (tunnel->ended) error = EPIPE;
+	else if (tunnel->ended || tunnel->broken) error = EPIPE;
 
 	bool complete = true;
 	for (int index = 0; !error && complete && (index < n_parts); index++) {
