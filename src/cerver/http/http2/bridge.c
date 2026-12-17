@@ -589,9 +589,10 @@ static Http2BridgeError http2_request_writer_connect (
 	Http2RequestWriter *writer, const bool end_stream
 ) {
 
-	writer->tunnel = !end_stream && http2_bridge_equal (
-		writer->protocol.bytes, writer->protocol.used, http2_bridge_web_socket, HTTP2_BRIDGE_LENGTH (http2_bridge_web_socket)
-	);
+	// the name of a protocol is in any case (RFC 9110 section 7.8)
+	writer->tunnel = !end_stream
+		&& (writer->protocol.used == HTTP2_BRIDGE_LENGTH (http2_bridge_web_socket))
+		&& !strncasecmp (writer->protocol.bytes, http2_bridge_web_socket, writer->protocol.used);
 
 	return writer->tunnel ? HTTP2_BRIDGE_ERROR_NONE : HTTP2_BRIDGE_ERROR_CONNECT;
 
