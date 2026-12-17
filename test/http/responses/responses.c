@@ -574,9 +574,18 @@ static void test_http_response_headers_null (void) {
 	HttpResponse *response = test_http_response_new ();
 
 	test_check_unsigned_eq (http_response_add_cors_header_from_origin (response, NULL), 1, "added a NULL origin");
+
+	// the deprecated whitelists keep their tests while they exist
+	#pragma GCC diagnostic push
+	#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
 	test_check_unsigned_eq (http_response_add_whitelist_cors_header (response, NULL), 1, "added a NULL domain");
 	test_check_unsigned_eq (
 		http_response_add_whitelist_cors_header_from_origin (response, NULL), 1, "added a NULL whitelist origin"
+	);
+	#pragma GCC diagnostic pop
+
+	test_check_unsigned_eq (
+		http_response_add_whitelist_cors_header_from_cerver (response, NULL, NULL), 1, "added a NULL cerver whitelist"
 	);
 	test_check_unsigned_eq (
 		http_response_add_whitelist_cors_header_from_request (NULL, response), 1, "added the origin of a NULL request"

@@ -468,9 +468,18 @@ static u8 http_response_add_whitelisted_origin (
 }
 
 // works like http_response_add_cors_header () but first
-// checks if the domain matches any entry in the whitelist of the producer cerver
+// checks if the domain matches any entry in the whitelist of the cerver
 // returns 0 on success, 1 on error
-u8 http_response_add_whitelist_cors_header (
+u8 http_response_add_whitelist_cors_header_from_cerver (
+	HttpResponse *response, const HttpCerver *http_cerver, const char *domain
+) {
+
+	return http_response_add_whitelisted_origin (response, http_cerver, domain);
+
+}
+
+// the whitelist of the producer cerver, that is not released while it is read
+static u8 http_response_add_producer_whitelisted_origin (
 	HttpResponse *response, const char *domain
 ) {
 
@@ -484,13 +493,24 @@ u8 http_response_add_whitelist_cors_header (
 
 }
 
+// works like http_response_add_cors_header () but first
+// checks if the domain matches any entry in the whitelist of the producer cerver
+// returns 0 on success, 1 on error
+u8 http_response_add_whitelist_cors_header (
+	HttpResponse *response, const char *domain
+) {
+
+	return http_response_add_producer_whitelisted_origin (response, domain);
+
+}
+
 // works like http_response_add_whitelist_cors_header ()
 // but takes a HttpOrigin instead of a c string
 u8 http_response_add_whitelist_cors_header_from_origin (
 	HttpResponse *response, const HttpOrigin *origin
 ) {
 
-	return origin ? http_response_add_whitelist_cors_header (
+	return origin ? http_response_add_producer_whitelisted_origin (
 		response, origin->value
 	) : 1;
 
