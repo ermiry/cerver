@@ -41,6 +41,10 @@
 // how many times a recv () can time out in the middle of a file
 #define FILES_RECEIVE_MAX_TIMEOUTS		4
 
+// a received file is always a new one, a path that exists is not opened
+#define FILES_RECEIVE_OPEN_FLAGS		(O_CREAT | O_WRONLY | O_EXCL)
+#define FILES_RECEIVE_FILE_MODE			0777
+
 // the bytes that a file of a connection with TLS is decrypted in: 2^16
 #define FILES_RECEIVE_DECRYPTED_SIZE	65536
 
@@ -283,6 +287,80 @@ static void file_receive_discard (char **saved_filename) {
 
 }
 
+// saves the file in the fd that was opened for it, and closes it
+static u8 file_receive_with_fd (
+	Connection *connection,
+	FileHeader *file_header,
+	const char *file_data, size_t file_data_len,
+	int file_fd, char **saved_filename
+) {
+
+	u8 retval = 1;
+
+	// ssize_t received = splice (
+	// 	connection->socket->sock_fd, NULL,
+	// 	file_fd, NULL,
+	// 	file_header->len,
+	// 	0
+	// );
+
+	// we received some part of the file when reading packets,
+	// they should be the first ones to be saved into the file
+	// the bytes after the file belong to the next packets
+	if (file_data_len > file_header->len) file_data_len = file_header->len;
+
+	bool failed = false;
+	if (file_data && file_data_len) {
+		failed = file_receive_write_all (file_fd, file_data, file_data_len);
+		if (failed) {
+			cerver_log_error ("file_receive_with_fd () - write () has failed!");
+			perror ("Error");
+			cerver_log_line_break ();
+		}
+	}
+
+	// the whole file was in the buffer, it was always an error before
+	if (!failed && (file_data_len == file_header->len)) {
+		retval = 0;
+	}
+
+	// there is still more data to be received
+	else if (!failed) {
+		size_t real_filelen = file_header->len - file_data_len;
+		#ifdef FILES_DEBUG
+		cerver_log_debug (
+			"\nfilelen: %lu - file data len %zu = %zu\n\n",
+			file_header->len, file_data_len, real_filelen
+		);
+		#endif
+		if (!file_receive_select (
+			connection,
+			real_filelen,
+			file_fd
+		)) {
+			#ifdef FILES_DEBUG
+			cerver_log_success ("file_receive_internal () has finished");
+			#endif
+
+			retval = 0;
+		}
+	}
+
+	(void) close (file_fd);
+
+	if (retval) file_receive_discard (saved_filename);
+
+	return retval;
+
+}
+
+static void file_receive_release_name (char **saved_filename) {
+
+	free (*saved_filename);
+	*saved_filename = NULL;
+
+}
+
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wunused-parameter"
 
@@ -298,67 +376,17 @@ u8 file_receive_actual (
 
 	u8 retval = 1;
 
-	int file_fd = open (*saved_filename, O_CREAT | O_WRONLY | O_EXCL, 0777);
+	int file_fd = open (*saved_filename, FILES_RECEIVE_OPEN_FLAGS, FILES_RECEIVE_FILE_MODE);
 	if (file_fd > -1) {
-		// ssize_t received = splice (
-		// 	connection->socket->sock_fd, NULL,
-		// 	file_fd, NULL,
-		// 	file_header->len,
-		// 	0
-		// );
-
-		// we received some part of the file when reading packets,
-		// they should be the first ones to be saved into the file
-		// the bytes after the file belong to the next packets
-		if (file_data_len > file_header->len) file_data_len = file_header->len;
-
-		bool failed = false;
-		if (file_data && file_data_len) {
-			failed = file_receive_write_all (file_fd, file_data, file_data_len);
-			if (failed) {
-				cerver_log_error ("file_receive_actual () - write () has failed!");
-				perror ("Error");
-				cerver_log_line_break ();
-			}
-		}
-
-		// the whole file was in the buffer, it was always an error before
-		if (!failed && (file_data_len == file_header->len)) {
-			retval = 0;
-		}
-
-		// there is still more data to be received
-		else if (!failed) {
-			size_t real_filelen = file_header->len - file_data_len;
-			#ifdef FILES_DEBUG
-			cerver_log_debug (
-				"\nfilelen: %lu - file data len %zu = %zu\n\n",
-				file_header->len, file_data_len, real_filelen
-			);
-			#endif
-			if (!file_receive_select (
-				connection,
-				real_filelen,
-				file_fd
-			)) {
-				#ifdef FILES_DEBUG
-				cerver_log_success ("file_receive_internal () has finished");
-				#endif
-
-				retval = 0;
-			}
-		}
-
-		(void) close (file_fd);
-
-		if (retval) file_receive_discard (saved_filename);
+		retval = file_receive_with_fd (
+			connection, file_header, file_data, file_data_len, file_fd, saved_filename
+		);
 	}
 
 	else {
 		cerver_log_error ("file_receive_actual () - failed to open file");
 
-		free (*saved_filename);
-		*saved_filename = NULL;
+		file_receive_release_name (saved_filename);
 	}
 
 	return retval;
@@ -366,5 +394,89 @@ u8 file_receive_actual (
 }
 
 #pragma GCC diagnostic pop
+
+// opens "<path>/<time>-<random>-<filename>", taken tells if it failed because the name exists,
+// errno is read before the name is released
+static int file_receive_unique_attempt (
+	const char *path, const time_t now, const char *filename,
+	char **saved_filename, bool *taken
+) {
+
+	int file_fd = -1;
+	*taken = false;
+
+	*saved_filename = c_string_create (
+		"%s/%ld-%d-%s",
+		path, (long) now, random_int_in_range (0, FILE_RECEIVE_NAME_RANDOM_MAX), filename
+	);
+
+	if (*saved_filename) {
+		file_fd = open (*saved_filename, FILES_RECEIVE_OPEN_FLAGS, FILES_RECEIVE_FILE_MODE);
+		*taken = (file_fd < 0) && (errno == EEXIST);
+		if (file_fd < 0) file_receive_release_name (saved_filename);
+	}
+
+	return file_fd;
+
+}
+
+// two files with the same name in the same second can get the same random number,
+// the second one tries another number instead of overwriting the first one
+// taken tells if it failed because every name that it tried exists
+static int file_receive_unique_open (
+	const char *path, const char *filename, char **saved_filename, bool *taken
+) {
+
+	int file_fd = -1;
+	*taken = true;
+
+	const time_t now = time (NULL);
+	for (unsigned int attempt = 0; (file_fd < 0) && *taken && (attempt < FILE_RECEIVE_NAME_ATTEMPTS); attempt++) {
+		file_fd = file_receive_unique_attempt (path, now, filename, saved_filename, taken);
+	}
+
+	return file_fd;
+
+}
+
+static void file_receive_unique_open_failed (const char *filename, const bool taken) {
+
+	if (taken) {
+		cerver_log_error (
+			"file_receive_unique () - the %d names for %s already exist",
+			FILE_RECEIVE_NAME_ATTEMPTS, filename
+		);
+	}
+
+	else {
+		cerver_log_error ("file_receive_unique () - failed to open a new file for %s", filename);
+	}
+
+}
+
+u8 file_receive_unique (
+	Connection *connection,
+	FileHeader *file_header,
+	const char *file_data, size_t file_data_len,
+	const char *path, char **saved_filename
+) {
+
+	u8 retval = 1;
+
+	bool taken = false;
+	int file_fd = file_receive_unique_open (path, file_header->filename, saved_filename, &taken);
+	if (file_fd > -1) {
+		retval = file_receive_with_fd (
+			connection, file_header, file_data, file_data_len, file_fd, saved_filename
+		);
+	}
+
+	else {
+		file_receive_unique_open_failed (file_header->filename, taken);
+	}
+
+	return retval;
+
+}
 
 #pragma endregion

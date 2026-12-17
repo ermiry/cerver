@@ -23,6 +23,19 @@ extern "C" {
  */
 
 /**
+ * @brief How many names an uploaded file tries, each one with another random number, while the one before already
+ * exists.
+ * @since 1.9.5
+ */
+#define FILE_RECEIVE_NAME_ATTEMPTS			8
+
+/**
+ * @brief The random number of the name of an uploaded file goes from 0 to this value.
+ * @since 1.9.5
+ */
+#define FILE_RECEIVE_NAME_RANDOM_MAX		1000
+
+/**
  * @brief Saves a file in a new path: first the bytes that came with its packet, then the rest of the file from
  * the connection.
  *
