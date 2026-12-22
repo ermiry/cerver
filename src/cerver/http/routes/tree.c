@@ -1646,7 +1646,8 @@ u8 http_tree_compile (HttpTree *tree) {
 			errors |= http_tree_compile_group (tree, (HttpGroup *) le->data);
 		}
 
-		(void) http_compatibility_translate (tree, tree->http_cerver->routes);
+		// a tree without its cerver only has the routes of its groups
+		if (tree->http_cerver) (void) http_compatibility_translate (tree, tree->http_cerver->routes);
 
 		if (http_route_node_finish (tree->root, http_tree_get_n_listeners (tree))) {
 			http_tree_error (tree, "failed to allocate the listeners of the routes");
