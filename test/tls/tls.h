@@ -75,6 +75,13 @@ typedef struct RawTlsOptions {
 	struct ssl_session_st *session;
 	const char *early_data;
 
+	// sent in the same write as the last flight of the handshake, before anything else is read
+	const void *first;
+	size_t first_size;
+
+	// the bytes of each write of the handshake and of first, 0 for whole flights
+	size_t piece_size;
+
 } RawTlsOptions;
 
 typedef struct RawTls {
@@ -96,6 +103,10 @@ extern unsigned int raw_tls_request (RawTls *raw, const char *request, char *bod
 extern unsigned int raw_tls_response (RawTls *raw, char *body, size_t body_size);
 
 extern void raw_tls_close (RawTls *raw);
+
+// sends bytes that are not a whole handshake, the client can close its side after them
+// returns true if the cerver closed the connection before the timeout of a raw client
+extern bool raw_tls_is_refused (const u16 port, const void *bytes, const size_t size, const bool closes);
 
 // the common name of the certificate of the cerver
 extern void raw_tls_peer_name (const RawTls *raw, char *name, size_t size);

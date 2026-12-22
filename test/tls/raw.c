@@ -1,15 +1,19 @@
 #include <errno.h>
+#include <poll.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <fcntl.h>
 #include <unistd.h>
 
 #include <arpa/inet.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <sys/socket.h>
 #include <sys/time.h>
 
+#include <openssl/bio.h>
 #include <openssl/err.h>
 #include <openssl/ssl.h>
 #include <openssl/x509.h>
@@ -19,9 +23,16 @@
 
 // the seconds that a raw client waits for its cerver
 #define RAW_TLS_TIMEOUT_SECONDS				8
+#define RAW_TLS_MILLISECONDS				1000
 
 // the most bytes of a response that is read
 #define RAW_TLS_RESPONSE_SIZE				(1 << 16)
+
+// the bytes of an alert, or more
+#define RAW_TLS_ANSWER_SIZE					64
+
+// the pause between two pieces of a flight
+#define RAW_TLS_PIECE_MICROSECONDS			1000
 
 // the status after "HTTP/1.1 "
 #define RAW_TLS_STATUS_OFFSET				9
@@ -78,6 +89,67 @@ static void raw_tls_write_early (RawTls *raw, const char *early_data) {
 
 }
 
+// writes what the client has in its memory, returns false when the cerver closed the socket
+static bool raw_tls_flight_send (const RawTls *raw, BIO *output, const size_t piece_size) {
+
+	char *bytes = NULL;
+	const size_t size = (size_t) BIO_get_mem_data (output, &bytes);
+
+	bool sent = true;
+	for (size_t offset = 0; sent && (offset < size);) {
+		const size_t left = size - offset;
+		const size_t piece = (piece_size && (piece_size < left)) ? piece_size : left;
+
+		sent = (send (raw->fd, bytes + offset, piece, MSG_NOSIGNAL) == (ssize_t) piece);
+		offset += piece;
+
+		if (piece_size) (void) usleep (RAW_TLS_PIECE_MICROSECONDS);
+	}
+
+	(void) BIO_reset (output);
+
+	return sent;
+
+}
+
+// the flights of the client wait in a memory, so the last one leaves with the first bytes of the application
+static bool raw_tls_connect_first (RawTls *raw, const RawTlsOptions *options) {
+
+	const int no_delay = 1;
+	(void) setsockopt (raw->fd, IPPROTO_TCP, TCP_NODELAY, &no_delay, sizeof (no_delay));
+
+	BIO *output = BIO_new (BIO_s_mem ());
+	test_check_ptr (output);
+	SSL_set0_wbio (raw->ssl, output);
+
+	// a read that would wait returns, so the flight that is in the memory is sent before
+	const int flags = fcntl (raw->fd, F_GETFL);
+	(void) fcntl (raw->fd, F_SETFL, flags | O_NONBLOCK);
+
+	struct pollfd readable = { raw->fd, POLLIN, 0 };
+
+	bool waiting = true;
+	int result = 0;
+	while (waiting) {
+		result = SSL_connect (raw->ssl);
+		waiting = (result != 1) && (SSL_get_error (raw->ssl, result) == SSL_ERROR_WANT_READ)
+			&& raw_tls_flight_send (raw, output, options->piece_size)
+			&& (poll (&readable, 1, RAW_TLS_TIMEOUT_SECONDS * RAW_TLS_MILLISECONDS) == 1);
+	}
+
+	(void) fcntl (raw->fd, F_SETFL, flags);
+
+	size_t written = 0;
+	const bool connected = (result == 1)
+		&& (SSL_write_ex (raw->ssl, options->first, options->first_size, &written) == 1)
+		&& raw_tls_flight_send (raw, output, options->piece_size);
+
+	SSL_set0_wbio (raw->ssl, BIO_new_socket (raw->fd, BIO_NOCLOSE));
+
+	return connected;
+
+}
+
 RawTls *raw_tls_connect (const u16 port, const RawTlsOptions *options) {
 
 	RawTls *raw = (RawTls *) calloc (1, sizeof (RawTls));
@@ -99,7 +171,7 @@ RawTls *raw_tls_connect (const u16 port, const RawTlsOptions *options) {
 	if (options->early_data && options->session) raw_tls_write_early (raw, options->early_data);
 
 	// TLS 1.3 tells a failed certificate of the client after the handshake: the first read of a request sees it
-	raw->connected = (SSL_connect (raw->ssl) == 1);
+	raw->connected = options->first ? raw_tls_connect_first (raw, options) : (SSL_connect (raw->ssl) == 1);
 
 	raw->early_accepted = (SSL_get_early_data_status (raw->ssl) == SSL_EARLY_DATA_ACCEPTED);
 
@@ -168,6 +240,25 @@ void raw_tls_peer_name (const RawTls *raw, char *name, size_t size) {
 	if (peer) {
 		(void) X509_NAME_get_text_by_NID (X509_get_subject_name (peer), NID_commonName, name, (int) size);
 	}
+
+}
+
+bool raw_tls_is_refused (const u16 port, const void *bytes, const size_t size, const bool closes) {
+
+	const int fd = raw_tls_socket (port);
+	test_check_int_eq ((int) send (fd, bytes, size, MSG_NOSIGNAL), (int) size, NULL);
+	if (closes) (void) shutdown (fd, SHUT_WR);
+
+	// an alert can come before the end
+	char answer[RAW_TLS_ANSWER_SIZE];
+	ssize_t received = 1;
+	while (received > 0) received = recv (fd, answer, sizeof (answer), 0);
+
+	const bool refused = !received || ((errno != EAGAIN) && (errno != EWOULDBLOCK));
+
+	(void) close (fd);
+
+	return refused;
 
 }
 
