@@ -398,6 +398,49 @@ static void test_http_response_add_header_lengths (void) {
 
 }
 
+// the limit of the cerver that started is the one of the responses, and the headers of the body are out of it
+static void test_http_response_headers_limit (void) {
+
+	HttpCerver *limited = http_cerver_new ();
+	HttpCerver *alive = http_cerver_new ();
+	test_check_ptr (limited);
+	test_check_ptr (alive);
+
+	http_cerver_set_max_response_headers_size (NULL, TEST_HEADER_SMALL_LIMIT);
+	http_cerver_set_max_response_headers_size (limited, 0);
+	test_check_unsigned_eq (limited->max_response_headers_size, HTTP_CERVER_DEFAULT_MAX_RESPONSE_HEADERS_SIZE, NULL);
+	http_cerver_set_max_response_headers_size (limited, 1);
+	test_check_unsigned_eq (limited->max_response_headers_size, TEST_HEADER_SMALL_LIMIT, NULL);
+	http_cerver_set_max_response_headers_size (limited, TEST_HEADER_SMALL_LIMIT);
+
+	char value[TEST_HEADER_SMALL_LIMIT + 1] = { 0 };
+	(void) memset (value, 'l', TEST_HEADER_SMALL_LIMIT - strlen ("Location: \r\n"));
+
+	test_check_unsigned_eq (http_cerver_add_responses_header (limited, HTTP_HEADER_LOCATION, value), 0, NULL);
+	test_check_unsigned_eq (http_cerver_add_responses_header (limited, HTTP_HEADER_ETAG, "t"), 1, NULL);
+
+	test_check_unsigned_eq (http_responses_init (limited), 0, NULL);
+
+	HttpResponse *response = test_http_response_new ();
+	test_check_unsigned_eq (http_response_add_header (response, HTTP_HEADER_LOCATION, value), 0, NULL);
+	test_check_unsigned_eq (http_response_add_header (response, HTTP_HEADER_ETAG, "t"), 1, NULL);
+	test_check_unsigned_eq (http_response_add_custom_header (response, HTTP_HEADER_ETAG, "%s%s", value, value), 1, NULL);
+
+	http_response_add_json_headers (response, 128);
+	test_check_unsigned_eq (response->headers.count, 3, NULL);
+
+	// the cerver that is left has its own limit
+	http_responses_follow (limited, alive);
+	test_check_unsigned_eq (http_response_add_header (response, HTTP_HEADER_ETAG, "t"), 0, NULL);
+
+	http_response_delete (response);
+	http_responses_end ();
+
+	http_cerver_delete (limited);
+	http_cerver_delete (alive);
+
+}
+
 // the length of the biggest body is complete
 static void test_http_response_content_length_max (void) {
 
@@ -843,6 +886,8 @@ void http_tests_responses (void) {
 	test_http_response_json_owned ();
 
 	test_http_responses_end ();
+
+	test_http_response_headers_limit ();
 
 	test_http_responses_without_pool ();
 

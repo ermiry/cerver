@@ -119,6 +119,26 @@ void http_cerver_set_max_headers (
 
 }
 
+void http_cerver_set_max_response_headers_size (
+	HttpCerver *http_cerver, const size_t max_response_headers_size
+) {
+
+	if (http_cerver) {
+		http_cerver_limit_check_power_of_two ("max_response_headers_size", max_response_headers_size);
+
+		// 0 is the default
+		const bool below = max_response_headers_size
+			&& (max_response_headers_size < HTTP_CERVER_MIN_MAX_RESPONSE_HEADERS_SIZE);
+
+		http_headers_set_max_length (
+			&http_cerver->response_headers,
+			below ? HTTP_CERVER_MIN_MAX_RESPONSE_HEADERS_SIZE : max_response_headers_size
+		);
+		http_cerver->max_response_headers_size = http_cerver->response_headers.max_length;
+	}
+
+}
+
 void http_cerver_set_max_custom_header_size (
 	HttpCerver *http_cerver, const size_t max_custom_header_size
 ) {
