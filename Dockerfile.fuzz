@@ -24,7 +24,7 @@ RUN curl -fsSL https://github.com/nodejs/llhttp/archive/refs/tags/release/v${LLH
 WORKDIR /opt/cerver
 
 COPY . .
-RUN make TYPE=test CC=clang ZLIB=1 WERROR=${WERROR} REFERENCES=${REFERENCES} -j4 fuzz \
-	&& make TYPE=test CC=clang ZLIB=1 WERROR=${WERROR} REFERENCES=${REFERENCES} differential
+RUN make TYPE=test CC=clang WERROR=${WERROR} REFERENCES=${REFERENCES} -j4 fuzz \
+	&& make TYPE=test CC=clang WERROR=${WERROR} REFERENCES=${REFERENCES} differential
 
 CMD ["bash", "test/fuzz.sh"]
