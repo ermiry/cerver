@@ -916,6 +916,73 @@ static void test_listeners_reload (const TestCertificates *certificates) {
 
 }
 
+typedef struct ListenersReloader {
+
+	Cerver *cerver;
+	pthread_t thread;
+	unsigned int failures;
+
+} ListenersReloader;
+
+static void *listeners_reloader_thread (void *reloader_ptr) {
+
+	ListenersReloader *reloader = (ListenersReloader *) reloader_ptr;
+
+	for (unsigned int idx = 0; idx < LISTENERS_RELOADS; idx++) {
+		if (cerver_tls_reload (reloader->cerver)) reloader->failures += 1;
+	}
+
+	return NULL;
+
+}
+
+// reloads from many threads at once, with clients, and the cerver is asked to stop while they still run: every
+// reload ends well and is counted, and none of them uses the context that another one replaced
+static void test_listeners_reload_threads (const TestCertificates *certificates) {
+
+	ListenersServer *server = listeners_create (1);
+	test_check_unsigned_eq (
+		cerver_set_tls (server->cerver, listeners_settings (certificates->server_chain, certificates->server_key)), 0, NULL
+	);
+	test_check_unsigned_eq (
+		cerver_listener_set_tls (
+			server->cerver, 1, listeners_settings (certificates->other_chain, certificates->other_key)
+		), 0, NULL
+	);
+	listeners_start (server);
+
+	ListenersReloader reloaders[LISTENERS_RELOADERS];
+	(void) memset (reloaders, 0, sizeof (reloaders));
+	for (unsigned int idx = 0; idx < LISTENERS_RELOADERS; idx++) {
+		reloaders[idx].cerver = server->cerver;
+		test_check_int_eq (
+			pthread_create (&reloaders[idx].thread, NULL, listeners_reloader_thread, &reloaders[idx]), 0, NULL
+		);
+	}
+
+	const RawTlsOptions options = listeners_options (certificates);
+	for (unsigned int idx = 0; idx < LISTENERS_RELOAD_CLIENTS; idx++) {
+		bool resumed = false;
+		test_check_true (listeners_offer (listeners_port (server, idx % 2), &options, NULL, &resumed));
+	}
+
+	test_check_unsigned_eq (cerver_shutdown (server->cerver), 0, NULL);
+
+	for (unsigned int idx = 0; idx < LISTENERS_RELOADERS; idx++) {
+		test_check_int_eq (pthread_join (reloaders[idx].thread, NULL), 0, NULL);
+		test_check_unsigned_eq (reloaders[idx].failures, 0, NULL);
+	}
+
+	for (u32 id = CERVER_LISTENER_MAIN; id < 2; id++) {
+		const TlsStats stats = listeners_stats (server, id);
+		test_check_unsigned_eq ((unsigned int) stats.reloads, LISTENERS_RELOADERS * LISTENERS_RELOADS, NULL);
+		test_check_unsigned_eq ((unsigned int) stats.reload_failures, 0, NULL);
+	}
+
+	listeners_stop (server);
+
+}
+
 #pragma endregion
 
 #pragma region https
@@ -1115,6 +1182,7 @@ static void listeners_tests (
 	test_listeners_sessions (certificates);
 	test_listeners_sessions_cervers (certificates);
 	test_listeners_reload (certificates);
+	test_listeners_reload_threads (certificates);
 	test_listeners_redirect (certificates);
 	test_listeners_hsts (certificates);
 

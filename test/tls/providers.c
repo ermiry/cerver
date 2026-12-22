@@ -12,10 +12,12 @@
 #include <sys/prctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/time.h>
 #include <sys/wait.h>
 
 #include <openssl/err.h>
 #include <openssl/ocsp.h>
+#include <openssl/pem.h>
 #include <openssl/ssl.h>
 
 #include <cerver/core/cerver.h>
@@ -47,6 +49,14 @@
 // the microseconds that the responder takes to listen, and the times that it is asked again
 #define PROVIDERS_RESPONDER_WAIT		(1 << 18)
 #define PROVIDERS_OCSP_ATTEMPTS			8
+
+// the seconds of the answers that the test signs: the age, and the time since the end of one that expired, less than
+// what cerver accepts for the difference of the clocks
+#define PROVIDERS_ANSWER_AGE			(1L << 12)
+#define PROVIDERS_ANSWER_EXPIRED		(1L << 6)
+
+// the requests that wait in the responder of the test
+#define PROVIDERS_ANSWER_QUEUE			4
 
 // the tools that a part of the test needs, it is skipped without them
 #define PROVIDERS_OPENSSL				"/usr/bin/openssl"
@@ -310,6 +320,191 @@ static void test_providers_ocsp (const TestCertificates *certificates, const u16
 
 }
 
+static X509 *providers_certificate (const char *path) {
+
+	BIO *file = BIO_new_file (path, "r");
+	X509 *certificate = file ? PEM_read_bio_X509 (file, NULL, NULL, NULL) : NULL;
+	test_check_ptr (certificate);
+	BIO_free (file);
+
+	return certificate;
+
+}
+
+// the DER of a good answer for the server, signed by its authority, that ends these seconds from now
+static int providers_answer_create (const TestCertificates *certificates, const long seconds, unsigned char **der) {
+
+	X509 *leaf = providers_certificate (certificates->server_chain);
+	X509 *authority = providers_certificate (certificates->authority);
+
+	BIO *file = BIO_new_file (certificates->authority_key, "r");
+	EVP_PKEY *key = file ? PEM_read_bio_PrivateKey (file, NULL, NULL, NULL) : NULL;
+	test_check_ptr (key);
+	BIO_free (file);
+
+	OCSP_BASICRESP *basic = OCSP_BASICRESP_new ();
+	OCSP_CERTID *id = OCSP_cert_to_id (NULL, leaf, authority);
+	ASN1_TIME *before = X509_gmtime_adj (NULL, -PROVIDERS_ANSWER_AGE);
+	ASN1_TIME *after = X509_gmtime_adj (NULL, seconds);
+
+	test_check_ptr (OCSP_basic_add1_status (basic, id, V_OCSP_CERTSTATUS_GOOD, 0, NULL, before, after));
+	test_check_int_eq (OCSP_basic_sign (basic, authority, key, EVP_sha256 (), NULL, 0), 1, NULL);
+
+	OCSP_RESPONSE *response = OCSP_response_create (OCSP_RESPONSE_STATUS_SUCCESSFUL, basic);
+	const int size = i2d_OCSP_RESPONSE (response, der);
+	test_check_int_gt (size, 0);
+
+	OCSP_RESPONSE_free (response);
+	ASN1_TIME_free (after);
+	ASN1_TIME_free (before);
+	OCSP_CERTID_free (id);
+	OCSP_BASICRESP_free (basic);
+	EVP_PKEY_free (key);
+	X509_free (authority);
+	X509_free (leaf);
+
+	return size;
+
+}
+
+// a responder in the test: it answers when the test wants, whatever it is asked
+typedef struct ProvidersAnswer {
+
+	int fd;
+	unsigned char *der;
+	int size;
+	char url[PROVIDERS_COMMAND_SIZE];
+
+} ProvidersAnswer;
+
+static ProvidersAnswer providers_answer_listen (const TestCertificates *certificates, const long seconds) {
+
+	ProvidersAnswer answer;
+	(void) memset (&answer, 0, sizeof (ProvidersAnswer));
+	answer.fd = socket (AF_INET, SOCK_STREAM, 0);
+	answer.size = providers_answer_create (certificates, seconds, &answer.der);
+
+	struct sockaddr_in address;
+	(void) memset (&address, 0, sizeof (address));
+	address.sin_family = AF_INET;
+	address.sin_addr.s_addr = htonl (INADDR_LOOPBACK);
+	socklen_t address_size = sizeof (address);
+	test_check_int_eq (bind (answer.fd, (struct sockaddr *) &address, sizeof (address)), 0, NULL);
+	test_check_int_eq (listen (answer.fd, PROVIDERS_ANSWER_QUEUE), 0, NULL);
+	test_check_int_eq (getsockname (answer.fd, (struct sockaddr *) &address, &address_size), 0, NULL);
+
+	// a cerver that never asks does not hold the test
+	const struct timeval timeout = { TEST_WAIT_SECONDS, 0 };
+	(void) setsockopt (answer.fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof (timeout));
+
+	(void) snprintf (answer.url, sizeof (answer.url), "http://127.0.0.1:%u", (unsigned int) ntohs (address.sin_port));
+
+	return answer;
+
+}
+
+// the next one that asks
+static int providers_answer_accept (const ProvidersAnswer *answer) {
+
+	const int fd = accept (answer->fd, NULL, NULL);
+	test_check (fd >= 0, "nobody asked the responder");
+
+	return fd;
+
+}
+
+static void providers_answer_send (const ProvidersAnswer *answer, const int fd) {
+
+	char request[PROVIDERS_COMMAND_SIZE];
+	(void) !recv (fd, request, sizeof (request), 0);
+
+	char head[PROVIDERS_COMMAND_SIZE];
+	const int length = snprintf (
+		head, sizeof (head),
+		"HTTP/1.0 200 OK\r\nContent-Type: application/ocsp-response\r\nContent-Length: %d\r\n\r\n", answer->size
+	);
+
+	(void) !send (fd, head, (size_t) length, MSG_NOSIGNAL);
+	(void) !send (fd, answer->der, (size_t) answer->size, MSG_NOSIGNAL);
+
+	// the rest of the request is read, a close with bytes that wait would reset the answer
+	(void) shutdown (fd, SHUT_WR);
+	while (recv (fd, request, sizeof (request), 0) > 0) (void) 0;
+	(void) close (fd);
+
+}
+
+static void providers_answer_end (ProvidersAnswer *answer) {
+
+	(void) close (answer->fd);
+	OPENSSL_free (answer->der);
+
+}
+
+// a cerver that staples the answers of the responder, after its first one
+static ProvidersServer providers_answer_start (
+	const TestCertificates *certificates, const ProvidersAnswer *answer, const u16 port
+) {
+
+	TlsSettings *settings = tls_settings_create ();
+	test_check_unsigned_eq (tls_settings_add_certificate (settings, certificates->server_chain, certificates->server_key), 0, NULL);
+	tls_settings_set_ocsp_stapling (settings, true);
+	test_check_unsigned_eq (tls_settings_set_ocsp_responder (settings, answer->url), 0, NULL);
+
+	const ProvidersServer server = providers_start (port, settings);
+	providers_answer_send (answer, providers_answer_accept (answer));
+
+	// the cerver takes it, also one that ended: the clocks of both can differ
+	const TlsStats stats = providers_wait_ocsp (&server, true);
+	test_check_true (stats.ocsp_refreshes >= 1);
+
+	return server;
+
+}
+
+static void *providers_reload_thread (void *cerver_ptr) {
+
+	return cerver_tls_reload ((Cerver *) cerver_ptr) ? cerver_ptr : NULL;
+
+}
+
+// a reload that waits for its responder does not hold another one, that replaces its certificates meanwhile:
+// the first one still has them when its answer comes
+static void test_providers_ocsp_reloads (const TestCertificates *certificates, const u16 port) {
+
+	ProvidersAnswer answer = providers_answer_listen (certificates, PROVIDERS_ANSWER_AGE);
+	ProvidersServer server = providers_answer_start (certificates, &answer, port);
+
+	pthread_t first;
+	test_check_int_eq (pthread_create (&first, NULL, providers_reload_thread, server.cerver), 0, NULL);
+	const int first_fd = providers_answer_accept (&answer);
+
+	// it asks once its certificates took the place of the ones of the first
+	pthread_t second;
+	test_check_int_eq (pthread_create (&second, NULL, providers_reload_thread, server.cerver), 0, NULL);
+	const int second_fd = providers_answer_accept (&answer);
+
+	providers_answer_send (&answer, first_fd);
+
+	void *failed = NULL;
+	test_check_int_eq (pthread_join (first, &failed), 0, NULL);
+	test_check_null_ptr (failed);
+
+	providers_answer_send (&answer, second_fd);
+	test_check_int_eq (pthread_join (second, &failed), 0, NULL);
+	test_check_null_ptr (failed);
+
+	TlsStats stats;
+	test_check_unsigned_eq (cerver_tls_get_stats (server.cerver, &stats), 0, NULL);
+	test_check_unsigned_eq ((unsigned int) stats.reloads, 2, NULL);
+	test_check_unsigned_eq ((unsigned int) stats.ocsp_refreshes, 3, NULL);
+	test_check_true (providers_stapled (port, certificates));
+
+	providers_stop (&server);
+	providers_answer_end (&answer);
+
+}
+
 #pragma endregion
 
 #pragma region pkcs11
@@ -396,6 +591,7 @@ void tls_tests_providers (const TestCertificates *certificates) {
 	(void) printf ("Testing TLS providers...\n");
 
 	test_providers_ocsp (certificates, PROVIDERS_PORT_BASE);
+	test_providers_ocsp_reloads (certificates, (u16) (PROVIDERS_PORT_BASE + (1 << 4) + 2));
 	test_providers_pkcs11 (certificates, (u16) (PROVIDERS_PORT_BASE + (1 << 3)));
 
 	(void) printf ("Done!\n");
