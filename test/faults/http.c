@@ -10,15 +10,18 @@
 #include <cerver/config.h>
 
 #include <cerver/core/cerver.h>
+#include <cerver/core/listener.h>
 #include <cerver/handler/handler.h>
 
 #include <cerver/http/core/handler.h>
 #include <cerver/http/core/http.h>
 #include <cerver/http/core/pairs.h>
 #include <cerver/http/core/public.h>
+#include <cerver/http/core/routes.h>
 #include <cerver/http/parser/http_parser.h>
 #include <cerver/http/requests/request.h>
 #include <cerver/http/responses/response.h>
+#include <cerver/http/routes/tree.h>
 
 #include "../test.h"
 #include "faults.h"
@@ -117,6 +120,15 @@ static void faults_http_response_compile (void) {
 
 }
 
+static void faults_http_handler (
+	const HttpReceive *http_receive, const HttpRequest *request
+) {
+
+	(void) http_receive;
+	(void) request;
+
+}
+
 // adds the static path with a fault armed in one of the allocations of its path
 static void faults_http_static_path_add_failed (
 	HttpCerver *http_cerver, const FaultsFunction function, const size_t size
@@ -148,6 +160,40 @@ static void faults_http_static_path (void) {
 	test_check_ptr (http_cerver_static_path_add (http_cerver, FAULTS_HTTP_STATIC_PATH));
 	test_check_unsigned_eq ((unsigned int) dlist_size (http_cerver->static_paths), 1, NULL);
 
+	http_cerver_delete (http_cerver);
+
+}
+
+static HttpCerver *faults_http_listener_create (void) {
+
+	HttpCerver *http_cerver = http_cerver_create (NULL);
+	test_check_ptr (http_cerver);
+
+	HttpGroup *group = http_cerver_group_create (http_cerver, "internal");
+	http_group_set_listener (group, CERVER_LISTENER_MAIN);
+	test_check_ptr (http_group_get (group, "metrics", faults_http_handler));
+
+	return http_cerver;
+
+}
+
+// a cerver without memory for the routes of its listeners does not compile them
+static void faults_http_route_listeners (void) {
+
+	HttpCerver *http_cerver = faults_http_listener_create ();
+
+	const unsigned int triggered = faults_triggered (FAULTS_FUNCTION_CALLOC);
+	faults_arm (FAULTS_FUNCTION_CALLOC, true, sizeof (HttpRouteListener));
+	const u8 result = http_cerver_routes_compile (http_cerver);
+	faults_disarm (FAULTS_FUNCTION_CALLOC);
+
+	test_check_unsigned_eq (faults_triggered (FAULTS_FUNCTION_CALLOC), triggered + 1, "the listeners did not fail");
+	test_check_unsigned_ne (result, 0);
+
+	http_cerver_delete (http_cerver);
+
+	http_cerver = faults_http_listener_create ();
+	test_check_unsigned_eq (http_cerver_routes_compile (http_cerver), 0, NULL);
 	http_cerver_delete (http_cerver);
 
 }
@@ -208,6 +254,8 @@ void faults_tests_http (void) {
 	faults_http_response_compile ();
 
 	faults_http_static_path ();
+
+	faults_http_route_listeners ();
 
 	faults_http_receive_create ();
 
