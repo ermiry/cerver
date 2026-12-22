@@ -878,7 +878,9 @@ CERVER_EXPORT void cerver_set_drain_policy (
 /**
  * @brief Sets how many seconds the cerver waits for its connections when it is drained.
  *
- * The connections that are still queued after it are rejected.
+ * Its event loops, its thpool, its named pools and its connection threads share this time, they do not get it each.
+ * The connections that are still queued after it are rejected, and #CERVER_DRAIN_GRACE_TIMEOUT more seconds are
+ * given to the ones that did not finish.
  *
  * @param[in,out] cerver the cerver
  * @param[in] drain_timeout the seconds, 0 waits until every connection has finished; the default is

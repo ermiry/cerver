@@ -473,6 +473,25 @@ CERVER_PRIVATE int event_wheel_next (const EventWheel *wheel, const u64 now);
  */
 CERVER_PRIVATE u64 event_clock_milliseconds (void);
 
+/**
+ * @internal
+ * @brief The seconds that are left until a deadline of the clock, rounded up: for what waits in seconds.
+ *
+ * @param[in] deadline the milliseconds of event_clock_milliseconds ()
+ * @return the seconds, at least 1 while there is some time left; 0 when the deadline passed
+ */
+CERVER_HIDDEN time_t event_clock_seconds_left (const u64 deadline);
+
+/**
+ * @internal
+ * @brief A deadline of the clock as a time of CLOCK_MONOTONIC: for what waits until a timespec.
+ *
+ * @param[in] deadline the milliseconds of event_clock_milliseconds (), 0 is no deadline
+ * @param[out] value where the time is written
+ * @return value, or NULL when there is no deadline
+ */
+CERVER_HIDDEN const struct timespec *event_clock_deadline_timespec (const u64 deadline, struct timespec *value);
+
 /** @} */
 
 /**
@@ -1212,8 +1231,18 @@ typedef struct EventLoopGroup {
 /** @internal @brief The milliseconds between two checks of the loops by the thread that waits for them. */
 #define EVENT_LOOP_GROUP_POLL				(1 << 2)
 
-/** @internal @brief The milliseconds that the loops get to end the connections that a drain rejected at its deadline. */
+/**
+ * @internal
+ * @brief The milliseconds that the loops get to end the connections that a drain rejected: they are kept at the end
+ * of its deadline, or one part in #EVENT_LOOP_GROUP_REJECT_SHARE of what is left of it when that is shorter.
+ */
 #define EVENT_LOOP_GROUP_REJECT_GRACE		(1 << 11)
+
+/** @internal @brief The parts of what is left of a short deadline, one of them is kept for the rejection. */
+#define EVENT_LOOP_GROUP_REJECT_SHARE		2
+
+/** @internal @brief The deadline of a drain of the loops that waits without a limit. */
+#define EVENT_LOOP_GROUP_NO_DEADLINE		0
 
 /**
  * @internal
@@ -1233,14 +1262,18 @@ CERVER_HIDDEN u8 event_loop_group_run (struct _Cerver *cerver);
  * @brief The first part of the drain of the loops, before the thpool is drained: they stop accepting and it waits
  * until every request that they are reading went to the thpool or ended.
  *
- * With reject, and when the timeout ends, the requests that have not gone to the thpool are answered with 503.
+ * With reject, and when only the time that is kept for the rejection is left of the deadline (the grace,
+ * #EVENT_LOOP_GROUP_REJECT_GRACE, or a part of a shorter deadline), the requests that have not gone to the thpool
+ * are answered with 503 or closed until the deadline. A deadline that already passed
+ * checks the loops, rejects and checks them again, without waiting.
  *
  * @param[in,out] group the group
  * @param[in] reject the drain policy rejects what is not running
- * @param[in] timeout the seconds to wait, 0 waits until they end
+ * @param[in] deadline the milliseconds of event_clock_milliseconds () when the drain ends,
+ * #EVENT_LOOP_GROUP_NO_DEADLINE waits until they end
  * @return true when no loop has a request that is not in the thpool
  */
-CERVER_HIDDEN bool event_loop_group_quiesce (EventLoopGroup *group, const bool reject, const time_t timeout);
+CERVER_HIDDEN bool event_loop_group_quiesce (EventLoopGroup *group, const bool reject, const u64 deadline);
 
 /**
  * @internal
@@ -1248,10 +1281,11 @@ CERVER_HIDDEN bool event_loop_group_quiesce (EventLoopGroup *group, const bool r
  * connections and their threads are joined.
  *
  * @param[in,out] group the group
- * @param[in] timeout the seconds to wait, 0 waits until they end
+ * @param[in] deadline the milliseconds of event_clock_milliseconds () when the drain ends, one that passed only
+ * checks them, #EVENT_LOOP_GROUP_NO_DEADLINE waits until they end
  * @return true when every loop ended
  */
-CERVER_HIDDEN bool event_loop_group_finish (EventLoopGroup *group, const time_t timeout);
+CERVER_HIDDEN bool event_loop_group_finish (EventLoopGroup *group, const u64 deadline);
 
 /**
  * @internal
