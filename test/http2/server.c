@@ -7,6 +7,8 @@
 
 #include <poll.h>
 #include <pthread.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <sys/socket.h>
 #include <sys/types.h>
 #include <unistd.h>
@@ -152,6 +154,9 @@ static const char *server_test_small_length = { "3" };
 #define SERVER_TEST_HTTP1_SIZE				(1 << 12)
 
 #define SERVER_TEST_MILLISECONDS_PER_SECOND	1000.0
+
+// the fds of the process where the sockets that a cerver accepted are searched
+#define SERVER_TEST_MAX_FD					(1 << 8)
 
 static const u8 server_test_ping_payload[HTTP2_FRAME_PING_SIZE] = { 'c', 'e', 'r', 'v', 'e', 'r', 'h', '2' };
 
@@ -950,6 +955,54 @@ static void test_server_uninitialized (void) {
 	test_check_false (http_cerver_get_http2 (http_cerver));
 
 	test_check_unsigned_eq (cerver_teardown (cerver), 0, NULL);
+
+}
+
+// if the fd is the end of the cerver in a connection of that port
+static bool server_test_is_accepted (const int fd, const u16 port) {
+
+	struct sockaddr_storage local;
+	struct sockaddr_storage peer;
+	socklen_t local_size = sizeof (struct sockaddr_storage);
+	socklen_t peer_size = sizeof (struct sockaddr_storage);
+
+	const bool connected = !getsockname (fd, (struct sockaddr *) &local, &local_size)
+		&& !getpeername (fd, (struct sockaddr *) &peer, &peer_size);
+
+	return connected && (local.ss_family == AF_INET) && (ntohs (((const struct sockaddr_in *) &local)->sin_port) == port);
+
+}
+
+// the only connection that a cerver has does not hold its small writes
+static void server_test_check_no_delay (const u16 port) {
+
+	unsigned int n_accepted = 0;
+	for (int fd = 0; fd < SERVER_TEST_MAX_FD; fd++) {
+		if (server_test_is_accepted (fd, port)) {
+			int enabled = 0;
+			socklen_t size = sizeof (int);
+			test_check_int_eq (getsockopt (fd, IPPROTO_TCP, TCP_NODELAY, &enabled, &size), 0, NULL);
+			test_check (enabled, "a small response waits for the acknowledgement of its client");
+			n_accepted += 1;
+		}
+	}
+
+	test_check_unsigned_eq (n_accepted, 1, NULL);
+
+}
+
+static void test_server_no_delay (void) {
+
+	ServerTest *server = server_test_start (NULL);
+
+	Http2TestClient client;
+	http2_client_connect (&client, server->port);
+	server_test_check_json (&client, 1);
+
+	server_test_check_no_delay (server->port);
+
+	http2_client_close (&client);
+	server_test_stop (server);
 
 }
 
@@ -2665,6 +2718,7 @@ static void server_test_tls (const TestCertificates *certificates) {
 	http2_client_start (&client, NULL, NULL, 0);
 	server_test_check_json (&client, 1);
 	server_test_check_json (&client, 3);
+	server_test_check_no_delay (server->port);
 	http2_client_close (&client);
 
 	// a client that offers only HTTP/1.1 gets it
@@ -3217,6 +3271,7 @@ void http2_tests_server (void) {
 
 	test_run (test_server_uninitialized);
 	test_run (test_server_start);
+	test_run (test_server_no_delay);
 	test_run (test_server_requests);
 	test_run (test_server_bodies);
 	test_run (test_server_interleaved);
