@@ -8,7 +8,7 @@
 > | **Fecha** | 2026-11-08 (F0); 2026-11-11 (F2 adelantada; F6a, WebSocket completo sobre hilos); 2026-11-12 (el diseño de F8 y F9; el merge de la 2.0b-70); 2026-11-13 (F1; los arreglos de la revisión, §4.12); 2026-11-14 (la estructura y la documentación; F3, el event loop) |
 > | **Rama base** | `http` en la 2.0b-61; mergeada hasta la 2.0b-70. Desde la 2.1b-15 `nightly` no mergea `http`: sus arreglos se portan a mano |
 > | **Ramas** | `nightly` (desarrollo) y `nightly-beta` (las betas 2.1b-N) |
-> | **Estado** | F0 publicada (2.1b-7); F2, llhttp, la 2.1b-8 (§4.2); F6a, WebSocket sobre hilos con el cliente, la 2.1b-9 (§4.6); el merge de la 2.0b-66 a la 2.0b-70, la 2.1b-10; F1, la respuesta estructurada y la recepción por petición, la 2.1b-11 (§4.1); los arreglos de la revisión de la 2.1b-10, la 2.1b-12 y la 2.1b-13 (§4.12); la estructura, la documentación y la licencia de `labs`, la 2.1b-14; F3, el event loop cerrando por petición, la 2.1b-15 (§4.3); F4, el keep-alive, la 2.1b-16 (§4.4); F5, los pools, health y las métricas, la 2.1b-17 (§4.5); los arreglos de la auditoría de las otras líneas, la 2.1b-18 (§4.13); F4b, la 2.1b-19; la sincronía, la 2.1b-20; F6b, la 2.1b-21 (§4.6); F8a, TLS sobre hilos y en los clientes, la 2.1b-22 (§4.8.11); F8b, TLS en el loop, la 2.1b-23 (§4.8.12); F7, la auth asíncrona, la 2.1b-24 (§4.7.1) |
+> | **Estado** | F0 publicada (2.1b-7); F2, llhttp, la 2.1b-8 (§4.2); F6a, WebSocket sobre hilos con el cliente, la 2.1b-9 (§4.6); el merge de la 2.0b-66 a la 2.0b-70, la 2.1b-10; F1, la respuesta estructurada y la recepción por petición, la 2.1b-11 (§4.1); los arreglos de la revisión de la 2.1b-10, la 2.1b-12 y la 2.1b-13 (§4.12); la estructura, la documentación y la licencia de `labs`, la 2.1b-14; F3, el event loop cerrando por petición, la 2.1b-15 (§4.3); F4, el keep-alive, la 2.1b-16 (§4.4); F5, los pools, health y las métricas, la 2.1b-17 (§4.5); los arreglos de la auditoría de las otras líneas, la 2.1b-18 (§4.13); F4b, la 2.1b-19; la sincronía, la 2.1b-20; F6b, la 2.1b-21 (§4.6); F8a, TLS sobre hilos y en los clientes, la 2.1b-22 (§4.8.11); F8b, TLS en el loop, la 2.1b-23 (§4.8.12); F7, la auth asíncrona, la 2.1b-24 (§4.7.1); el TLS de cada listener, la 2.1b-30 (§4.8.13) |
 
 **Las citas `archivo:línea`:**
 
@@ -141,7 +141,8 @@ El orden de las betas no es el de los números de las fases: F2 (llhttp) se adel
 | **Sincronización** | 2.1b-27 | El port del core de la 1.9.2, la 1.9.3 y la 1.9.4 de `core` (el que la 2.0b-81 lleva, con lo del core de la 3.0b-14 de `labs`) | 2.1b-26 |
 | **F9a** | 2.1b-28 | HTTP/2 sobre hilos, la segunda parte: WebSocket sobre h2 y el cliente HTTP | 2.1b-27 |
 | **Arreglos** | 2.1b-29 | Los avisos de lo obsoleto (§4.10) y lo de la 2.0b-82 que no es multipart | 2.1b-28 |
-| **F9b** | 2.1b-30 | HTTP/2 en el loop | F8b, F9a |
+| **Sincronización** | 2.1b-30 | El port del Release 1.9.6 de `core` y de la 2.0b-83 de `http`, y el TLS de cada listener, la redirección a https y HSTS (§4.8.13) | 2.1b-29 |
+| **F9b** | 2.1b-31 a 2.1b-33 | HTTP/2 en el loop | F8b, F9a |
 | **Merge a `http`** | → 2.1 | Lo terminado, como mínimo F0–F5 (§4.11) | 2.0 en `master` |
 
 - **La 2.1b-14 fue la estructura,** así que F3 y las fases que siguen se recorren una beta; **la 2.1b-18 (los arreglos
@@ -157,6 +158,8 @@ El orden de las betas no es el de los números de las fases: F2 (llhttp) se adel
 - **La 2.1b-29 sin el drenado con el deadline ni varias direcciones de escucha** (2026-12-17): el drenado deja a la
   vista un defecto del loop que no cabe en una beta de arreglos (como en `labs`), y las direcciones de escucha son del
   core compartido, así que van primero a `core` como una 1.9.x. Lleva lo de la 2.0b-82 que no es multipart.
+- **Una sincronización antes de F9b** (2026-12-21): la 2.1b-30 trae los listeners de la 1.9.6, que en esta línea piden que
+  cada uno decida su TLS; F9b pasa a la 2.1b-31 y se parte en tres.
 - **`nightly` ya no mergea `http`** (desde la 2.1b-15): el código de las dos líneas ya es otro (llhttp, la lista de
   cabeceras, la estructura por dominios, el loop), y un merge solo trae conflictos. Los arreglos de `http` se portan
   a mano, archivo por archivo, como en la 2.1b-12 y la 2.1b-13 (§4.12) y como hace `labs`. El `.gitattributes` con
@@ -1300,6 +1303,23 @@ El diseño de §4.8.9 sobre el motor de F8a (las decisiones se tomaron con el us
   peticiones en registros seguidos (enteras y partidas) y WebSocket sin los parks del pool.
 - **Lo que queda para la medición** (sin mediciones en la sesión de la 2.1b-23, por decisión del usuario): lo de
   §4.8.11, con TLS en el loop.
+
+#### 4.8.13 El TLS de cada listener (2.1b-30)
+
+- **Cada listener elige** (el usuario, 2026-12-21): usa el TLS de su cerver, que es el default, no usa ninguno
+  (`cerver_listener_disable_tls ()`) o tiene el suyo (`cerver_listener_set_tls ()`), con sus certificados, su mTLS, su
+  recarga y sus contadores. El código pregunta por la conexión, `cerver_connection_tls ()`, nunca por `cerver->tls`.
+- **La reanudación no cruza listeners:** el contexto de cada uno escribe su `session id context`. Con las mismas llaves de
+  tickets, el ticket de un listener sin mTLS abriría el que lo exige. El del cerver conserva el de siempre, para que sus
+  tickets sigan sirviendo entre procesos.
+- **El loop escucha en todos los listeners:** cada loop tiene un socket por listener, el lote de accepts es de cada uno y la
+  pausa (sin fds o en el límite de conexiones) es de todos.
+- **La redirección a https** (`http_cerver_set_https_redirect ()`) responde 308 antes de la ruta, la autenticación y el body, y
+  cierra la conexión. El host es el de la configuración, nunca el `Host` de la petición, que controla el cliente. `health` y
+  `ready` siguen respondiendo. En un listener con TLS es un error del arranque.
+- **HSTS** (`http_cerver_set_hsts ()`) está apagado por default y solo va en lo que sale por TLS. `X-Forwarded-Proto` no
+  cuenta: el proxy que termina TLS es el que lo agrega.
+- **Lo que queda:** la redirección con varios hosts, y HSTS por listener o por grupo.
 
 ### 4.9 F9 — HTTP/2
 
