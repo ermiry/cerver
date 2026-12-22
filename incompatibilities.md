@@ -3,6 +3,103 @@
 The changes of each version that can break code, binaries or peers built with the version before it, the newest first.
 Unlike `CHANGELOG.md`, which only has the current version, every entry stays here.
 
+## 2.1b-30 (from 2.1b-29)
+
+The listeners of the Release 1.9.6 with their own TLS, and what a web cerver needs to only serve https. Nothing
+changes for a cerver with one port: a listener uses the TLS of its cerver by default. What changes for code of the
+2.1b-29:
+
+- **New, from the Release 1.9.6:** a cerver listens in more than one address and port with `cerver_listener_add ()`,
+  `cerver_get_n_listeners ()`, `cerver_listener_get_port ()`, `cerver_listener_get_accepted ()` and
+  `connection_get_listener ()`; the port of the cerver is `CERVER_LISTENER_MAIN`. `thpool_drain_until ()` drains a
+  thpool until a deadline.
+- **New:** `cerver_listener_set_tls ()` (the listener has its own certificates, mTLS, reload and stats),
+  `cerver_listener_disable_tls ()`, `cerver_listener_has_tls ()`, `cerver_listener_tls_get_stats ()`,
+  `cerver_listener_tls_set_reload_signal ()` and `cerver_listener_tls_set_reload_watch ()`, for a TCP cerver of any
+  type. A session of a listener with its own TLS is never resumed in another one, also with the same ticket keys.
+- **`cerver_tls_reload ()` also reloads the TLS of the listeners** and returns 1 when one of them failed: the ones
+  that were right use their new certificates. `cerver_set_tls ()`, `cerver_has_tls ()` and `cerver_tls_get_stats ()`
+  are still only about the TLS of the cerver.
+- `TlsStats.reloads` counts a reload when it ends, not when it starts: once it changed, the files can be replaced.
+- **A client with TLS only looks for the name of its cerver in the alternative names of the certificate**
+  (`subjectAltName`), never in the common name of its subject (RFC 9525). A certificate without alternative names,
+  like an old one of an internal authority, does not verify anymore: make it again with its names.
+- **A cerver that verifies its clients only resumes the sessions of one that asks the same of them**: the same mode
+  and the same authorities, also when they share the keys of their tickets, and after a reload that changes the
+  authorities. The first connection of each client after the update makes its complete handshake.
+- **The files of the folder of authorities of `tls_settings_set_ca ()` are read when a cerver that verifies its clients
+  starts and in each reload:** an authority that is added, changed or removed ends the sessions of before in the reload
+  that follows. **A cerver that can not read the folder does not start anymore** (it started, and rejected the
+  clients of those authorities): it logs `TLS - the authorities could not be read: <folder>`. A reload without it fails
+  and keeps what the cerver had. A file of the folder that can not be read does not stop the start, and a cerver that
+  does not ask for certificates does not read the folder. It is read twice in each start and in each reload, to see
+  if it changed while the certificates loaded: each time 300 files take around 3 ms, and 10000 around 0.2 s.
+- **A cerver without early data skips the one that a client sends** with a ticket that let it, and its handshake goes on.
+  From the 2.1b-22 to the 2.1b-29 that handshake failed: the ticket could be of the same cerver before a restart or a
+  reload, or of another one. With those versions do not turn early data off while there are live tickets that let it.
+- An OCSP answer that passed its next update is not stapled anymore, the client asks the responder by itself.
+- `cerver_tls_reload ()` from many threads at once is safe, the reloads run one after the other: before, one could use
+  the certificates that another one had released.
+- The errors of a key in a store write its URI without its query, that can have the PIN.
+- **A cerver with its keys in a PKCS#11 token does not crash anymore when its process ends:** with SoftHSM it could end
+  with a SIGSEGV after `main ()`, from the 2.1b-22 to the 2.1b-29, because OpenSSL closed the sessions of the token
+  after its module had ended. The provider of a key store is now loaded in a library context of cerver, that reads the
+  configuration file of OpenSSL (`openssl.cnf`) and stays until the process ends. One that can not be loaded there is
+  still taken from the global one with a warning in the log, like the ones of `OSSL_PROVIDER_add_builtin ()`. Only
+  `providers` (the path of the module and its PIN), `alg_section` and `random` of that file are used there: a token that
+  needs another module of it, like `engines` or `oid_section`, does not have it in that context, and the names are
+  exact (not `providers.1`). An application that loads a token by itself in the global one has to end it on its own.
+- The keys of a token also work with OpenSSL 3.0 and an old `pkcs11-provider` (0.3, the one of Ubuntu 24.04): there no
+  handshake ended.
+- **The keys of the stores of a process are loaded and released one at a time:** many cervers that loaded theirs at once
+  could be left without them, and with some versions of `pkcs11-provider` around one of each 100 reloads with traffic
+  did not find its key and kept the previous certificates. A token that is slow to load a key makes the other loads wait,
+  and also the connection that ends the last use of the previous certificates: with event loops, its loop waits.
+- **The connections of HTTP/2 with threads have `TCP_NODELAY`:** a small response leaves right away. From the 2.1b-26 to
+  the 2.1b-29 many of them at once in one connection waited for the acknowledgement of the client, around 40
+  ms: 8 at once were 200 responses per second in the 2.1b-28, and they are 34100.
+- **New:** `http_cerver_set_https_redirect ()`, a listener without TLS that answers 308 to https to every request but
+  the health and the ready routes, and `http_cerver_set_hsts ()`, the `Strict-Transport-Security` of the responses
+  that are sent over TLS. Both are off by default.
+- **An event loop listens in every listener of its cerver**, with its own socket in each one when the cerver has more
+  than one loop. The listeners share the backoff of a cerver without fds or at its limit of connections.
+- **New:** `http_group_set_listener ()`, the routes of a group and of its subgroups are only served in one listener of
+  the cerver, also over TLS and HTTP/2. In the others they do not exist: when no method of the path is served there, a
+  param or a wildcard that also matches it is used, and without one the request is answered with 404, never with the
+  catch all route (it does not count in `n_catch_all_requests`). A hidden method of a path that has others is a 405 with
+  `http_cerver_set_method_not_allowed ()`. A listener that does not exist stops the start of the cerver.
+  `http_tree_match_listener ()` matches the routes of one listener.
+- **A GET or HEAD with a file extension that no static path has is answered like any other request to its path:** with
+  `http_cerver_set_method_not_allowed ()`, a path that only has other methods is a 405, and with
+  `HTTP_TRAILING_SLASH_REDIRECT` one that only matches without its trailing slash is a 308. Both were answered by the
+  catch all route, only in a cerver with static paths.
+- **The headers of each part of a multipart are limited by `http_cerver_set_max_header_size ()`**, like the ones of the
+  request (64 KB by default): the names and the values of all of them, its filename included. A part above it is
+  answered with 431, the count starts again in each part. The limit is always active, 0 sets the default.
+- **New value:** `HTTP_RECEIVE_DISPATCH_NOT_FOUND` is 8 and `HTTP_RECEIVE_DISPATCH_MAX` moves to 9 (they are 6 and 7 in
+  the 2.0b-83), and `HTTP_ROUTE_SETTING_LISTENER` is `1 << 12` (`1 << 10` there): a binding takes them from its headers.
+- `Cerver`, `CerverListener`, `Connection`, `HttpCerver`, `HttpReceive`, `HttpRouteSettings`, `HttpEndpoint`, `HttpGroup`
+  and `HttpRouteNode` grow: the code that uses them has to be compiled again.
+- Up to 64 TLS of a process, of its cervers and of its listeners, can be reloaded with a signal; it was 16.
+- **A connection with TLS that sends many records without data does not hold its event loop anymore**, also with some
+  data between them: each read takes from its socket once, and the other connections and the deadlines of the loop have
+  their turn before the next one. It affects the event loops from the 2.1b-23 to the 2.1b-29, and in a cerver that is
+  not web, from the 2.1b-22 to the 2.1b-29, the threads that poll its clients with `CERVER_HANDLER_TYPE_POLL`, its
+  connections on hold and its admins.
+- **The deadlines of a request apply with TLS as they do without it** with `CERVER_HANDLER_TYPE_THREADS` and
+  `CERVER_HANDLER_TYPE_POLL`, and the ones of a connection of HTTP/2 too: the bytes that bring no data to the request do
+  not make its thread wait past `http_cerver_set_headers_timeout ()` or `http_cerver_set_request_timeout ()` anymore.
+  The idle timeout of a request still starts again with any byte.
+- **A connection with TLS whose peer does not read what TLS answers by itself (key updates, alerts) is closed** once more
+  than 64 KB of those answers wait. The responses of the application do not count.
+- **The drain has one deadline:** the event loops, the thpool, the named pools and the connection threads share the
+  time of `cerver_set_drain_timeout ()`, and later the one of the grace (`CERVER_DRAIN_GRACE_TIMEOUT`). Each one of
+  them had it complete, so `cerver_teardown ()` could take several times that time. A cerver whose stop needed more
+  than its timeout has to set a longer one. The last 2 seconds of the timeout, or its half when that is shorter, are
+  for the 503 of the requests that have not arrived complete.
+- A request whose remote authentication is answered after the pool of its route was closed gets a 503 at once: with
+  `CERVER_OVERLOAD_POLICY_WAIT` it waited for a place that never came, and it held the stop.
+
 ## 2.1b-29 (from 2.1b-28)
 
 The warnings of what the 2.1 deprecates (`roadmap.md` §4.10) and what the 2.0b-82 changed outside of the multipart:
@@ -29,6 +126,10 @@ errors of OpenSSL of the keys. What changes for code of the 2.1b-28:
   cerver that ends is not released while another thread reads it.
 - **`jwt_key_create ()` releases the errors that OpenSSL leaves in the queue of the thread** when it reads a key, so an
   invalid key does not leave them in the thread that starts the cerver.
+- **A cerver with TLS and `CERVER_HANDLER_TYPE_POLL`, or with TLS and authentication in any handler type, did not handle
+  the first packet of a client** when it arrived together with the end of the handshake: the handshake took it from the
+  socket, the `poll ()` never reported it, and the client waited until it sent something else. It was there since the
+  2.1b-22. Now the packet stays in the socket.
 - **pycerver nightly** keeps the 1.2b-15: the bindings of the new functions are for a later beta.
 
 ## 2.1b-28 (from 2.1b-27)
@@ -74,10 +175,6 @@ with the core of the Release 1.9.5 and the parts of the multipart of the 2.0b-82
   request instead of their fixed buffers, the original filename is kept before its sanitize, the parameters of a part
   are split with their quoted strings, and the old sizes of the filenames and the values are deprecated.
 - **The tests:** the protocol failure of a TLS 1.1 client is waited for in the stats instead of read once.
-- **A cerver with TLS and `CERVER_HANDLER_TYPE_POLL`, or with TLS and authentication in any handler type, did not handle
-  the first packet of a client** when it arrived together with the end of the handshake: the handshake took it from the
-  socket, the `poll ()` never reported it, and the client waited until it sent something else. It was there since the
-  2.1b-22. Now the packet stays in the socket.
 - **pycerver nightly 1.2b-15** takes the 2.1b-28.
 
 ## 2.1b-27 (from 2.1b-26)
