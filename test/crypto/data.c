@@ -103,10 +103,10 @@ size_t crypto_test_hex_decode (const char *hex, u8 *bytes, const size_t capacity
 size_t crypto_test_base64url_decode (const char *encoded, u8 *bytes, const size_t capacity) {
 
 	const size_t length = strlen (encoded);
-	test_check (base64url_decode_length (length) <= capacity, "the buffer of the test is too small for the base64url");
+	test_check (cerver_base64url_decode_length (length) <= capacity, "the buffer of the test is too small for the base64url");
 
 	size_t size = 0;
-	test_check_unsigned_eq (base64url_decode (bytes, &size, encoded, length), 0, encoded);
+	test_check_unsigned_eq (cerver_base64url_decode (bytes, &size, encoded, length), 0, encoded);
 
 	return size;
 

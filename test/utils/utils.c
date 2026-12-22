@@ -16,8 +16,6 @@ int main (void) {
 
 	utils_tests_math ();
 
-	utils_tests_sha256 ();
-
 	utils_tests_timer ();
 
 	utils_tests_serializer ();

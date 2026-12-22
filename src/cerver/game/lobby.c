@@ -30,15 +30,14 @@
 #include "cerver/game/player.h"
 #include "cerver/game/types.h"
 
+#include "cerver/crypto/hash.h"
+
 #include "cerver/threads/thread.h"
 
 #include "cerver/utils/log.h"
-#include "cerver/utils/sha256.h"
 #include "cerver/utils/utils.h"
 
 #define LOBBY_ID_SOURCE_SIZE				64
-#define LOBBY_ID_HASH_SIZE					32
-#define LOBBY_ID_HASH_STRING_SIZE			65
 
 #define LOBBY_WAKE_READ						0
 #define LOBBY_WAKE_WRITE					1
@@ -73,11 +72,11 @@ void *lobby_default_id_generator (const void *data_ptr) {
 		__atomic_add_fetch (&lobby_id_counter, 1, __ATOMIC_SEQ_CST)
 	);
 
-	uint8_t hash[LOBBY_ID_HASH_SIZE];
-	char hash_string[LOBBY_ID_HASH_STRING_SIZE];
+	u8 hash[CERVER_CRYPTO_SHA256_SIZE] = { 0 };
+	char hash_string[cerver_crypto_hex_size (CERVER_CRYPTO_SHA256_SIZE)] = { 0 };
 
-	sha256_calc (hash, source, (size_t) length);
-	sha256_hash_to_string (hash_string, hash);
+	(void) cerver_crypto_sha256 (source, (size_t) length, hash);
+	(void) cerver_crypto_hex (hash_string, hash, CERVER_CRYPTO_SHA256_SIZE);
 
 	return str_new (hash_string);
 

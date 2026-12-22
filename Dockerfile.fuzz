@@ -7,6 +7,8 @@ ARG WERROR=1
 ENV LLHTTP_VERSION=9.4.3
 ENV MULTIPART_PARSER_COMMIT=772639cf10db6d9f5a655ee9b7eb20b815fab396
 
+ENV OLD_BASE64_VERSION=3.0b-16
+
 ENV REFERENCES=/opt/references
 
 WORKDIR ${REFERENCES}
@@ -14,12 +16,15 @@ WORKDIR ${REFERENCES}
 RUN curl -fsSL https://github.com/nodejs/llhttp/archive/refs/tags/release/v${LLHTTP_VERSION}.tar.gz | tar xz \
 	&& mv llhttp-release-v${LLHTTP_VERSION} llhttp \
 	&& curl -fsSL https://github.com/iafonov/multipart-parser-c/archive/${MULTIPART_PARSER_COMMIT}.tar.gz | tar xz \
-	&& mv multipart-parser-c-${MULTIPART_PARSER_COMMIT} multipart
+	&& mv multipart-parser-c-${MULTIPART_PARSER_COMMIT} multipart \
+	&& curl -fsSL https://github.com/ermiry/cerver/archive/refs/tags/${OLD_BASE64_VERSION}.tar.gz | tar xz \
+		cerver-${OLD_BASE64_VERSION}/include/cerver/utils/base64.h cerver-${OLD_BASE64_VERSION}/src/cerver/utils/base64.c \
+	&& mv cerver-${OLD_BASE64_VERSION} cerver
 
 WORKDIR /opt/cerver
 
 COPY . .
 RUN make TYPE=test CC=clang ZLIB=1 WERROR=${WERROR} REFERENCES=${REFERENCES} -j4 fuzz \
-	&& make TYPE=test CC=clang ZLIB=1 WERROR=${WERROR} differential
+	&& make TYPE=test CC=clang ZLIB=1 WERROR=${WERROR} REFERENCES=${REFERENCES} differential
 
 CMD ["bash", "test/fuzz.sh"]

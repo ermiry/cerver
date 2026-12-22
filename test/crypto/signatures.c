@@ -466,7 +466,7 @@ static void signature_test_hex_to_base64url (const char *hex, char *encoded) {
 	u8 bytes[SIGNATURE_TEST_VECTOR_SIZE] = { 0 };
 	const size_t size = crypto_test_hex_decode (hex, bytes, sizeof (bytes));
 
-	(void) base64url_encode (encoded, bytes, size);
+	(void) cerver_base64url_encode (encoded, bytes, size);
 
 }
 

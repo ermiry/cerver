@@ -93,7 +93,7 @@ jobs:
           retention-days: 7
 
   conformance:
-    name: Cerver JSON, JWT & HTTP conformance (JSONTestSuite, Wycheproof, the corpus of llhttp)
+    name: Cerver JSON, JWT, hash, base64 & HTTP conformance (JSONTestSuite, Wycheproof, NIST CAVP, RFC 4648, the corpus of llhttp)
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -106,6 +106,16 @@ jobs:
         env:
           BUILD: 0
         run: bash test/conformance/jwt.sh
+
+      - name: Hash
+        env:
+          BUILD: 0
+        run: bash test/conformance/hash.sh
+
+      - name: Base64
+        env:
+          BUILD: 0
+        run: bash test/conformance/base64.sh
 
       - name: HTTP
         env:

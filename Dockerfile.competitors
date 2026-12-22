@@ -13,6 +13,9 @@ ENV MULTIPART_PARSER_COMMIT=772639cf10db6d9f5a655ee9b7eb20b815fab396
 ENV LIBJWT_VERSION=1.17.2
 ENV L8W8JWT_VERSION=2.5.0
 ENV JWT_CPP_VERSION=0.7.2
+ENV AKLOMP_BASE64_VERSION=0.6.0
+ENV SIMDUTF_VERSION=9.6.0
+ENV LEGACY_VERSION=3.0b-16
 ENV NGINX_VERSION=1.31.6
 ENV H2O_COMMIT=d3e43fcf00c3e6b17826b95d2d362d646185918a
 ENV WRK_VERSION=4.2.0
@@ -51,6 +54,18 @@ RUN git clone --depth 1 --branch ${L8W8JWT_VERSION} --recurse-submodules --shall
 	&& cmake --build l8w8jwt-build -j 4
 RUN curl -fsSL https://github.com/Thalhammer/jwt-cpp/archive/refs/tags/v${JWT_CPP_VERSION}.tar.gz | tar xz \
 	&& mv jwt-cpp-${JWT_CPP_VERSION} jwt-cpp
+RUN curl -fsSL https://github.com/aklomp/base64/archive/refs/tags/v${AKLOMP_BASE64_VERSION}.tar.gz | tar xz \
+	&& cmake -S base64-${AKLOMP_BASE64_VERSION} -B aklomp-build -D CMAKE_BUILD_TYPE=Release -D BASE64_BUILD_CLI=OFF \
+		-D CMAKE_C_FLAGS="-O3 -march=native" \
+	&& cmake --build aklomp-build -j 4 && cmake --install aklomp-build --prefix ${COMPETITORS}/aklomp
+RUN curl -fsSL https://github.com/simdutf/simdutf/archive/refs/tags/v${SIMDUTF_VERSION}.tar.gz | tar xz \
+	&& cmake -S simdutf-${SIMDUTF_VERSION} -B simdutf-build -D CMAKE_BUILD_TYPE=Release -D SIMDUTF_TESTS=OFF \
+		-D SIMDUTF_TOOLS=OFF -D SIMDUTF_ICONV=OFF -D CMAKE_CXX_FLAGS="-O3 -march=native" \
+	&& cmake --build simdutf-build -j 4 && cmake --install simdutf-build --prefix ${COMPETITORS}/simdutf
+RUN curl -fsSL https://github.com/ermiry/cerver/archive/refs/tags/${LEGACY_VERSION}.tar.gz | tar xz \
+		cerver-${LEGACY_VERSION}/include/cerver/utils/base64.h cerver-${LEGACY_VERSION}/src/cerver/utils/base64.c \
+		cerver-${LEGACY_VERSION}/include/cerver/utils/sha256.h cerver-${LEGACY_VERSION}/src/cerver/utils/sha256.c \
+	&& mv cerver-${LEGACY_VERSION} legacy
 RUN curl -fsSL https://nginx.org/download/nginx-${NGINX_VERSION}.tar.gz | tar xz \
 	&& cd nginx-${NGINX_VERSION} \
 	&& ./configure --prefix=${COMPETITORS}/nginx --with-cc-opt="-O3 -march=native" --without-http_gzip_module \

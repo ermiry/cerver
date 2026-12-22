@@ -1,705 +1,668 @@
 #include <stdbool.h>
 #include <stddef.h>
-#include <stdint.h>
 
-// the AVX2 implementation is only compiled when the target supports it,
-// its intrinsics are AVX2 only, AVX alone is not enough
-#if defined (__AVX2__)
-#include <x86intrin.h>
-#endif
+#include "cerver/types/types.h"
 
 #include "cerver/utils/base64.h"
-#include "cerver/utils/utils.h"
+#include "cerver/utils/processor.h"
 
-#define CHAR62			'+'
-#define CHAR63			'/'
-#define CHARPAD			'='
-
-#define MODP_B64_ERROR ((size_t)-1)
-
-static const char e0[256] = {
-	'A',  'A',  'A',  'A',  'B',  'B',  'B',  'B',  'C',  'C',
-	'C',  'C',  'D',  'D',  'D',  'D',  'E',  'E',  'E',  'E',
-	'F',  'F',  'F',  'F',  'G',  'G',  'G',  'G',  'H',  'H',
-	'H',  'H',  'I',  'I',  'I',  'I',  'J',  'J',  'J',  'J',
-	'K',  'K',  'K',  'K',  'L',  'L',  'L',  'L',  'M',  'M',
-	'M',  'M',  'N',  'N',  'N',  'N',  'O',  'O',  'O',  'O',
-	'P',  'P',  'P',  'P',  'Q',  'Q',  'Q',  'Q',  'R',  'R',
-	'R',  'R',  'S',  'S',  'S',  'S',  'T',  'T',  'T',  'T',
-	'U',  'U',  'U',  'U',  'V',  'V',  'V',  'V',  'W',  'W',
-	'W',  'W',  'X',  'X',  'X',  'X',  'Y',  'Y',  'Y',  'Y',
-	'Z',  'Z',  'Z',  'Z',  'a',  'a',  'a',  'a',  'b',  'b',
-	'b',  'b',  'c',  'c',  'c',  'c',  'd',  'd',  'd',  'd',
-	'e',  'e',  'e',  'e',  'f',  'f',  'f',  'f',  'g',  'g',
-	'g',  'g',  'h',  'h',  'h',  'h',  'i',  'i',  'i',  'i',
-	'j',  'j',  'j',  'j',  'k',  'k',  'k',  'k',  'l',  'l',
-	'l',  'l',  'm',  'm',  'm',  'm',  'n',  'n',  'n',  'n',
-	'o',  'o',  'o',  'o',  'p',  'p',  'p',  'p',  'q',  'q',
-	'q',  'q',  'r',  'r',  'r',  'r',  's',  's',  's',  's',
-	't',  't',  't',  't',  'u',  'u',  'u',  'u',  'v',  'v',
-	'v',  'v',  'w',  'w',  'w',  'w',  'x',  'x',  'x',  'x',
-	'y',  'y',  'y',  'y',  'z',  'z',  'z',  'z',  '0',  '0',
-	'0',  '0',  '1',  '1',  '1',  '1',  '2',  '2',  '2',  '2',
-	'3',  '3',  '3',  '3',  '4',  '4',  '4',  '4',  '5',  '5',
-	'5',  '5',  '6',  '6',  '6',  '6',  '7',  '7',  '7',  '7',
-	'8',  '8',  '8',  '8',  '9',  '9',  '9',  '9',  '+',  '+',
-	'+',  '+',  '/',  '/',  '/',  '/'
-};
-
-static const char e1[256] = {
-	'A',  'B',  'C',  'D',  'E',  'F',  'G',  'H',  'I',  'J',
-	'K',  'L',  'M',  'N',  'O',  'P',  'Q',  'R',  'S',  'T',
-	'U',  'V',  'W',  'X',  'Y',  'Z',  'a',  'b',  'c',  'd',
-	'e',  'f',  'g',  'h',  'i',  'j',  'k',  'l',  'm',  'n',
-	'o',  'p',  'q',  'r',  's',  't',  'u',  'v',  'w',  'x',
-	'y',  'z',  '0',  '1',  '2',  '3',  '4',  '5',  '6',  '7',
-	'8',  '9',  '+',  '/',  'A',  'B',  'C',  'D',  'E',  'F',
-	'G',  'H',  'I',  'J',  'K',  'L',  'M',  'N',  'O',  'P',
-	'Q',  'R',  'S',  'T',  'U',  'V',  'W',  'X',  'Y',  'Z',
-	'a',  'b',  'c',  'd',  'e',  'f',  'g',  'h',  'i',  'j',
-	'k',  'l',  'm',  'n',  'o',  'p',  'q',  'r',  's',  't',
-	'u',  'v',  'w',  'x',  'y',  'z',  '0',  '1',  '2',  '3',
-	'4',  '5',  '6',  '7',  '8',  '9',  '+',  '/',  'A',  'B',
-	'C',  'D',  'E',  'F',  'G',  'H',  'I',  'J',  'K',  'L',
-	'M',  'N',  'O',  'P',  'Q',  'R',  'S',  'T',  'U',  'V',
-	'W',  'X',  'Y',  'Z',  'a',  'b',  'c',  'd',  'e',  'f',
-	'g',  'h',  'i',  'j',  'k',  'l',  'm',  'n',  'o',  'p',
-	'q',  'r',  's',  't',  'u',  'v',  'w',  'x',  'y',  'z',
-	'0',  '1',  '2',  '3',  '4',  '5',  '6',  '7',  '8',  '9',
-	'+',  '/',  'A',  'B',  'C',  'D',  'E',  'F',  'G',  'H',
-	'I',  'J',  'K',  'L',  'M',  'N',  'O',  'P',  'Q',  'R',
-	'S',  'T',  'U',  'V',  'W',  'X',  'Y',  'Z',  'a',  'b',
-	'c',  'd',  'e',  'f',  'g',  'h',  'i',  'j',  'k',  'l',
-	'm',  'n',  'o',  'p',  'q',  'r',  's',  't',  'u',  'v',
-	'w',  'x',  'y',  'z',  '0',  '1',  '2',  '3',  '4',  '5',
-	'6',  '7',  '8',  '9',  '+',  '/'
-};
-
-static const char e2[256] = {
-	'A',  'B',  'C',  'D',  'E',  'F',  'G',  'H',  'I',  'J',
-	'K',  'L',  'M',  'N',  'O',  'P',  'Q',  'R',  'S',  'T',
-	'U',  'V',  'W',  'X',  'Y',  'Z',  'a',  'b',  'c',  'd',
-	'e',  'f',  'g',  'h',  'i',  'j',  'k',  'l',  'm',  'n',
-	'o',  'p',  'q',  'r',  's',  't',  'u',  'v',  'w',  'x',
-	'y',  'z',  '0',  '1',  '2',  '3',  '4',  '5',  '6',  '7',
-	'8',  '9',  '+',  '/',  'A',  'B',  'C',  'D',  'E',  'F',
-	'G',  'H',  'I',  'J',  'K',  'L',  'M',  'N',  'O',  'P',
-	'Q',  'R',  'S',  'T',  'U',  'V',  'W',  'X',  'Y',  'Z',
-	'a',  'b',  'c',  'd',  'e',  'f',  'g',  'h',  'i',  'j',
-	'k',  'l',  'm',  'n',  'o',  'p',  'q',  'r',  's',  't',
-	'u',  'v',  'w',  'x',  'y',  'z',  '0',  '1',  '2',  '3',
-	'4',  '5',  '6',  '7',  '8',  '9',  '+',  '/',  'A',  'B',
-	'C',  'D',  'E',  'F',  'G',  'H',  'I',  'J',  'K',  'L',
-	'M',  'N',  'O',  'P',  'Q',  'R',  'S',  'T',  'U',  'V',
-	'W',  'X',  'Y',  'Z',  'a',  'b',  'c',  'd',  'e',  'f',
-	'g',  'h',  'i',  'j',  'k',  'l',  'm',  'n',  'o',  'p',
-	'q',  'r',  's',  't',  'u',  'v',  'w',  'x',  'y',  'z',
-	'0',  '1',  '2',  '3',  '4',  '5',  '6',  '7',  '8',  '9',
-	'+',  '/',  'A',  'B',  'C',  'D',  'E',  'F',  'G',  'H',
-	'I',  'J',  'K',  'L',  'M',  'N',  'O',  'P',  'Q',  'R',
-	'S',  'T',  'U',  'V',  'W',  'X',  'Y',  'Z',  'a',  'b',
-	'c',  'd',  'e',  'f',  'g',  'h',  'i',  'j',  'k',  'l',
-	'm',  'n',  'o',  'p',  'q',  'r',  's',  't',  'u',  'v',
-	'w',  'x',  'y',  'z',  '0',  '1',  '2',  '3',  '4',  '5',
-	'6',  '7',  '8',  '9',  '+',  '/'
-};
-
-/* SPECIAL DECODE TABLES FOR LITTLE ENDIAN (INTEL) CPUS */
-
-static const uint32_t d0[256] = {
-	0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff,
-	0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff,
-	0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff,
-	0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff,
-	0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff,
-	0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff,
-	0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff,
-	0x01ffffff, 0x000000f8, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x000000fc,
-	0x000000d0, 0x000000d4, 0x000000d8, 0x000000dc, 0x000000e0, 0x000000e4,
-	0x000000e8, 0x000000ec, 0x000000f0, 0x000000f4, 0x01ffffff, 0x01ffffff,
-	0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x00000000,
-	0x00000004, 0x00000008, 0x0000000c, 0x00000010, 0x00000014, 0x00000018,
-	0x0000001c, 0x00000020, 0x00000024, 0x00000028, 0x0000002c, 0x00000030,
-	0x00000034, 0x00000038, 0x0000003c, 0x00000040, 0x00000044, 0x00000048,
-	0x0000004c, 0x00000050, 0x00000054, 0x00000058, 0x0000005c, 0x00000060,
-	0x00000064, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff,
-	0x01ffffff, 0x00000068, 0x0000006c, 0x00000070, 0x00000074, 0x00000078,
-	0x0000007c, 0x00000080, 0x00000084, 0x00000088, 0x0000008c, 0x00000090,
-	0x00000094, 0x00000098, 0x0000009c, 0x000000a0, 0x000000a4, 0x000000a8,
-	0x000000ac, 0x000000b0, 0x000000b4, 0x000000b8, 0x000000bc, 0x000000c0,
-	0x000000c4, 0x000000c8, 0x000000cc, 0x01ffffff, 0x01ffffff, 0x01ffffff,
-	0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff,
-	0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff,
-	0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff,
-	0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff,
-	0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff,
-	0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff,
-	0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff,
-	0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff,
-	0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff,
-	0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff,
-	0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff,
-	0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff,
-	0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff,
-	0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff,
-	0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff,
-	0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff,
-	0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff,
-	0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff,
-	0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff,
-	0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff,
-	0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff,
-	0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff
-};
-
-
-static const uint32_t d1[256] = {
-	0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff,
-	0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff,
-	0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff,
-	0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff,
-	0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff,
-	0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff,
-	0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff,
-	0x01ffffff, 0x0000e003, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x0000f003,
-	0x00004003, 0x00005003, 0x00006003, 0x00007003, 0x00008003, 0x00009003,
-	0x0000a003, 0x0000b003, 0x0000c003, 0x0000d003, 0x01ffffff, 0x01ffffff,
-	0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x00000000,
-	0x00001000, 0x00002000, 0x00003000, 0x00004000, 0x00005000, 0x00006000,
-	0x00007000, 0x00008000, 0x00009000, 0x0000a000, 0x0000b000, 0x0000c000,
-	0x0000d000, 0x0000e000, 0x0000f000, 0x00000001, 0x00001001, 0x00002001,
-	0x00003001, 0x00004001, 0x00005001, 0x00006001, 0x00007001, 0x00008001,
-	0x00009001, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff,
-	0x01ffffff, 0x0000a001, 0x0000b001, 0x0000c001, 0x0000d001, 0x0000e001,
-	0x0000f001, 0x00000002, 0x00001002, 0x00002002, 0x00003002, 0x00004002,
-	0x00005002, 0x00006002, 0x00007002, 0x00008002, 0x00009002, 0x0000a002,
-	0x0000b002, 0x0000c002, 0x0000d002, 0x0000e002, 0x0000f002, 0x00000003,
-	0x00001003, 0x00002003, 0x00003003, 0x01ffffff, 0x01ffffff, 0x01ffffff,
-	0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff,
-	0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff,
-	0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff,
-	0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff,
-	0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff,
-	0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff,
-	0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff,
-	0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff,
-	0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff,
-	0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff,
-	0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff,
-	0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff,
-	0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff,
-	0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff,
-	0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff,
-	0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff,
-	0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff,
-	0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff,
-	0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff,
-	0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff,
-	0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff,
-	0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff
-};
-
-
-static const uint32_t d2[256] = {
-	0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff,
-	0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff,
-	0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff,
-	0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff,
-	0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff,
-	0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff,
-	0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff,
-	0x01ffffff, 0x00800f00, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x00c00f00,
-	0x00000d00, 0x00400d00, 0x00800d00, 0x00c00d00, 0x00000e00, 0x00400e00,
-	0x00800e00, 0x00c00e00, 0x00000f00, 0x00400f00, 0x01ffffff, 0x01ffffff,
-	0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x00000000,
-	0x00400000, 0x00800000, 0x00c00000, 0x00000100, 0x00400100, 0x00800100,
-	0x00c00100, 0x00000200, 0x00400200, 0x00800200, 0x00c00200, 0x00000300,
-	0x00400300, 0x00800300, 0x00c00300, 0x00000400, 0x00400400, 0x00800400,
-	0x00c00400, 0x00000500, 0x00400500, 0x00800500, 0x00c00500, 0x00000600,
-	0x00400600, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff,
-	0x01ffffff, 0x00800600, 0x00c00600, 0x00000700, 0x00400700, 0x00800700,
-	0x00c00700, 0x00000800, 0x00400800, 0x00800800, 0x00c00800, 0x00000900,
-	0x00400900, 0x00800900, 0x00c00900, 0x00000a00, 0x00400a00, 0x00800a00,
-	0x00c00a00, 0x00000b00, 0x00400b00, 0x00800b00, 0x00c00b00, 0x00000c00,
-	0x00400c00, 0x00800c00, 0x00c00c00, 0x01ffffff, 0x01ffffff, 0x01ffffff,
-	0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff,
-	0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff,
-	0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff,
-	0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff,
-	0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff,
-	0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff,
-	0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff,
-	0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff,
-	0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff,
-	0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff,
-	0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff,
-	0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff,
-	0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff,
-	0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff,
-	0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff,
-	0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff,
-	0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff,
-	0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff,
-	0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff,
-	0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff,
-	0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff,
-	0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff
-};
-
-
-static const uint32_t d3[256] = {
-	0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff,
-	0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff,
-	0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff,
-	0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff,
-	0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff,
-	0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff,
-	0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff,
-	0x01ffffff, 0x003e0000, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x003f0000,
-	0x00340000, 0x00350000, 0x00360000, 0x00370000, 0x00380000, 0x00390000,
-	0x003a0000, 0x003b0000, 0x003c0000, 0x003d0000, 0x01ffffff, 0x01ffffff,
-	0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x00000000,
-	0x00010000, 0x00020000, 0x00030000, 0x00040000, 0x00050000, 0x00060000,
-	0x00070000, 0x00080000, 0x00090000, 0x000a0000, 0x000b0000, 0x000c0000,
-	0x000d0000, 0x000e0000, 0x000f0000, 0x00100000, 0x00110000, 0x00120000,
-	0x00130000, 0x00140000, 0x00150000, 0x00160000, 0x00170000, 0x00180000,
-	0x00190000, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff,
-	0x01ffffff, 0x001a0000, 0x001b0000, 0x001c0000, 0x001d0000, 0x001e0000,
-	0x001f0000, 0x00200000, 0x00210000, 0x00220000, 0x00230000, 0x00240000,
-	0x00250000, 0x00260000, 0x00270000, 0x00280000, 0x00290000, 0x002a0000,
-	0x002b0000, 0x002c0000, 0x002d0000, 0x002e0000, 0x002f0000, 0x00300000,
-	0x00310000, 0x00320000, 0x00330000, 0x01ffffff, 0x01ffffff, 0x01ffffff,
-	0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff,
-	0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff,
-	0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff,
-	0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff,
-	0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff,
-	0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff,
-	0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff,
-	0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff,
-	0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff,
-	0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff,
-	0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff,
-	0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff,
-	0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff,
-	0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff,
-	0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff,
-	0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff,
-	0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff,
-	0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff,
-	0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff,
-	0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff,
-	0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff,
-	0x01ffffff, 0x01ffffff, 0x01ffffff, 0x01ffffff
-};
-
-#define BADCHAR 	0x01FFFFFF
-
-#define DOPAD 		1
-
-#ifndef DOPAD
-#undef CHARPAD
-#define CHARPAD '\0'
+// the kernels with the vectors of the processor are compiled for arm64 and x86_64 with Linux,
+// CERVER_BASE64_SCALAR leaves only the scalar code
+#if !defined (CERVER_BASE64_SCALAR) && defined (__aarch64__) && defined (__linux__)
+#define BASE64_KERNELS_NEON
+#include <arm_neon.h>
+#elif !defined (CERVER_BASE64_SCALAR) && defined (__x86_64__) && defined (__linux__)
+#define BASE64_KERNELS_AVX2
+#include <immintrin.h>
 #endif
 
-size_t chromium_base64_encode (char* dest, const char* str, size_t len) {
-
-	size_t i = 0;
-	uint8_t* p = (uint8_t*) dest;
-
-	/* unsigned here is important! */
-	uint8_t t1, t2, t3;
-
-	if (len > 2) {
-		for (; i < len - 2; i += 3) {
-			t1 = str[i]; t2 = str[i+1]; t3 = str[i+2];
-			*p++ = e0[t1];
-			*p++ = e1[((t1 & 0x03) << 4) | ((t2 >> 4) & 0x0F)];
-			*p++ = e1[((t2 & 0x0F) << 2) | ((t3 >> 6) & 0x03)];
-			*p++ = e2[t3];
-		}
-	}
-
-	switch (len - i) {
-		case 0:
-			break;
-		case 1:
-			t1 = str[i];
-			*p++ = e0[t1];
-			*p++ = e1[(t1 & 0x03) << 4];
-			*p++ = CHARPAD;
-			*p++ = CHARPAD;
-			break;
-		default: /* case 2 */
-			t1 = str[i]; t2 = str[i+1];
-			*p++ = e0[t1];
-			*p++ = e1[((t1 & 0x03) << 4) | ((t2 >> 4) & 0x0F)];
-			*p++ = e2[(t2 & 0x0F) << 2];
-			*p++ = CHARPAD;
-	}
-
-	*p = '\0';
-	return p - (uint8_t*)dest;
-
-}
-
-size_t chromium_base64_decode (char *dest, const char *src, size_t len) {
-
-	if (len == 0) return 0;
-
-	#ifdef DOPAD
-	/*
-	 * if padding is used, then the message must be at least
-	 * 4 chars and be a multiple of 4
-	 */
-	if (len < 4 || (len % 4 != 0)) {
-	  return MODP_B64_ERROR; /* error */
-	}
-
-	/* there can be at most 2 pad chars at the end */
-	if (src[len-1] == CHARPAD) {
-		len--;
-		if (src[len -1] == CHARPAD) {
-			len--;
-		}
-	}
-	#endif
-
-	size_t i;
-	int leftover = len % 4;
-	size_t chunks = (leftover == 0) ? len / 4 - 1 : len /4;
-
-	uint8_t* p = (uint8_t*)dest;
-	uint32_t x = 0;
-	const uint8_t* y = (uint8_t*)src;
-	for (i = 0; i < chunks; ++i, y += 4) {
-		x = d0[y[0]] | d1[y[1]] | d2[y[2]] | d3[y[3]];
-		if (x >= BADCHAR) return MODP_B64_ERROR;
-		*p++ =  ((uint8_t*)(&x))[0];
-		*p++ =  ((uint8_t*)(&x))[1];
-		*p++ =  ((uint8_t*)(&x))[2];
-	}
-
-	switch (leftover) {
-		case 0:
-			x = d0[y[0]] | d1[y[1]] | d2[y[2]] | d3[y[3]];
-
-			if (x >= BADCHAR) return MODP_B64_ERROR;
-			*p++ =  ((uint8_t*)(&x))[0];
-			*p++ =  ((uint8_t*)(&x))[1];
-			*p =    ((uint8_t*)(&x))[2];
-			return (chunks+1)*3;
-			break;
-		case 1:  /* with padding this is an impossible case */
-			x = d0[y[0]];
-			*p = *((uint8_t*)(&x)); // i.e. first char/byte in int
-			break;
-		case 2: // * case 2, 1  output byte */
-			x = d0[y[0]] | d1[y[1]];
-			*p = *((uint8_t*)(&x)); // i.e. first char
-			break;
-		default: /* case 3, 2 output bytes */
-			x = d0[y[0]] | d1[y[1]] | d2[y[2]];  /* 0x3c */
-			*p++ =  ((uint8_t*)(&x))[0];
-			*p =  ((uint8_t*)(&x))[1];
-			break;
-	}
-
-	if (x >= BADCHAR) return MODP_B64_ERROR;
-
-	return 3 * chunks + (6 * leftover) / 8;
-
-}
-
-#if defined (__AVX2__)
-
-/**
-* This code borrows from Wojciech Mula's library at
-* https://github.com/WojciechMula/base64simd (published under BSD)
-* as well as code from Alfred Klomp's library https://github.com/aklomp/base64 (published under BSD)
-*/
-
-/**
-* Note : Hardware such as Knights Landing might do poorly with this AVX2 code since it relies on shuffles. Alternatives might be faster.
-*/
-static inline __m256i enc_reshuffle (const __m256i input) {
-
-	// translation from SSE into AVX2 of procedure
-	// https://github.com/WojciechMula/base64simd/blob/master/encode/unpack_bigendian.cpp
-	const __m256i in = _mm256_shuffle_epi8 (
-		input,
-		_mm256_set_epi8 (
-			10, 11, 9, 10,
-			7,  8,  6,  7,
-			4,  5,  3,  4,
-			1,  2,  0,  1,
-
-			14, 15, 13, 14,
-			11, 12, 10, 11,
-			8,  9,  7,  8,
-			5,  6,  4,  5
-		)
-	);
-
-	const __m256i t0 = _mm256_and_si256 (in, _mm256_set1_epi32 (0x0fc0fc00));
-	const __m256i t1 = _mm256_mulhi_epu16 (t0, _mm256_set1_epi32 (0x04000040));
-
-	const __m256i t2 = _mm256_and_si256 (in, _mm256_set1_epi32 (0x003f03f0));
-	const __m256i t3 = _mm256_mullo_epi16 (t2, _mm256_set1_epi32 (0x01000010));
-
-	return _mm256_or_si256 (t1, t3);
-
-}
-
-static inline __m256i enc_translate (const __m256i in) {
-  const __m256i lut = _mm256_setr_epi8 (
-	  65, 71, -4, -4, -4, -4, -4, -4, -4, -4, -4, -4, -19, -16, 0, 0, 65, 71,
-	  -4, -4, -4, -4, -4, -4, -4, -4, -4, -4, -19, -16, 0, 0);
-  __m256i indices = _mm256_subs_epu8 (in, _mm256_set1_epi8 (51));
-  __m256i mask = _mm256_cmpgt_epi8 ((in), _mm256_set1_epi8 (25));
-  indices = _mm256_sub_epi8 (indices, mask);
-  __m256i out = _mm256_add_epi8 (in, _mm256_shuffle_epi8 (lut, indices));
-  return out;
-}
-
-static inline __m256i dec_reshuffle (__m256i in) {
-
-	// inlined procedure pack_madd from https://github.com/WojciechMula/base64simd/blob/master/decode/pack.avx2.cpp
-	// The only difference is that elements are reversed,
-	// only the multiplication constants were changed.
-
-	//_mm256_maddubs_epi16 is likely expensive
-	const __m256i merge_ab_and_bc = _mm256_maddubs_epi16 (in, _mm256_set1_epi32 (0x01400140));
-	__m256i out = _mm256_madd_epi16 (merge_ab_and_bc, _mm256_set1_epi32 (0x00011000));
-	// end of inlined
-
-	// Pack bytes together within 32-bit words, discarding words 3 and 7:
-	out = _mm256_shuffle_epi8 (out, _mm256_setr_epi8 (
-		2, 1, 0, 6, 5, 4, 10, 9, 8, 14, 13, 12, -1, -1, -1, -1,
-		2, 1, 0, 6, 5, 4, 10, 9, 8, 14, 13, 12, -1, -1, -1, -1
-	));
-
-	// the call to _mm256_permutevar8x32_epi32 could be replaced by a call to _mm256_storeu2_m128i but it is doubtful that it would help
-	return _mm256_permutevar8x32_epi32 (
-		out, _mm256_setr_epi32 (0, 1, 2, 4, 5, 6, -1, -1)
-	);
-
-}
-
-size_t fast_avx2_base64_encode (char *dest, const char* str, size_t len) {
-
-	  const char* const dest_orig = dest;
-	  if (len >= 32 - 4) {
-		// first load is masked
-		__m256i inputvector = _mm256_maskload_epi32 (
-			(int const *)(str - 4),
-			_mm256_set_epi32 (
-				0x80000000,
-				0x80000000,
-				0x80000000,
-				0x80000000,
-
-				0x80000000,
-				0x80000000,
-				0x80000000,
-				0x00000000 // we do not load the first 4 bytes
-			)
-		);
-
-		//////////
-		// Intel docs: Faults occur only due to mask-bit required memory accesses that caused the faults.
-		// Faults will not occur due to referencing any memory location if the corresponding mask bit for
-		//that memory location is 0. For example, no faults will be detected if the mask bits are all zero.
-		////////////
-		while (true) {
-			inputvector = enc_reshuffle (inputvector);
-			inputvector = enc_translate (inputvector);
-			_mm256_storeu_si256 ((__m256i *)dest, inputvector);
-			str += 24;
-			dest += 32;
-			len -= 24;
-			if (len >= 32) {
-				inputvector = _mm256_loadu_si256 ((__m256i *)(str - 4)); // no need for a mask here
-				// we could do a mask load as long as len >= 24
-			}
-
-			else {
-				break;
-			}
-		}
-	}
-
-	size_t scalarret = chromium_base64_encode (dest, str, len);
-	if (scalarret == MODP_B64_ERROR) return MODP_B64_ERROR;
-	return (dest - dest_orig) + scalarret;
-
-}
-
-size_t fast_avx2_base64_decode (char *out, const char *src, size_t srclen) {
-
-	char *out_orig = out;
-	while (srclen >= 45) {
-		// The input consists of six character sets in the Base64 alphabet,
-		// which we need to map back to the 6-bit values they represent.
-		// There are three ranges, two singles, and then there's the rest.
-		//
-		//  #  From       To        Add  Characters
-		//  1  [43]       [62]      +19  +
-		//  2  [47]       [63]      +16  /
-		//  3  [48..57]   [52..61]   +4  0..9
-		//  4  [65..90]   [0..25]   -65  A..Z
-		//  5  [97..122]  [26..51]  -71  a..z
-		// (6) Everything else => invalid input
-
-		__m256i str = _mm256_loadu_si256 ((__m256i *)src);
-
-		// code by @aqrit from
-		// https://github.com/WojciechMula/base64simd/issues/3#issuecomment-271137490
-		// transated into AVX2
-		const __m256i lut_lo = _mm256_setr_epi8 (
-			0x15, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11,
-			0x11, 0x11, 0x13, 0x1A, 0x1B, 0x1B, 0x1B, 0x1A,
-			0x15, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11,
-			0x11, 0x11, 0x13, 0x1A, 0x1B, 0x1B, 0x1B, 0x1A
-		);
-
-		const __m256i lut_hi = _mm256_setr_epi8 (
-			0x10, 0x10, 0x01, 0x02, 0x04, 0x08, 0x04, 0x08,
-			0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x10,
-			0x10, 0x10, 0x01, 0x02, 0x04, 0x08, 0x04, 0x08,
-			0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x10
-		);
-
-		const __m256i lut_roll = _mm256_setr_epi8 (
-			0,   16,  19,   4, -65, -65, -71, -71,
-			0,   0,   0,   0,   0,   0,   0,   0,
-			0,   16,  19,   4, -65, -65, -71, -71,
-			0,   0,   0,   0,   0,   0,   0,   0
-		);
-
-		const __m256i mask_2F = _mm256_set1_epi8 (0x2f);
-
-		// lookup
-		__m256i hi_nibbles  = _mm256_srli_epi32 (str, 4);
-		__m256i lo_nibbles  = _mm256_and_si256 (str, mask_2F);
-
-		const __m256i lo    = _mm256_shuffle_epi8 (lut_lo, lo_nibbles);
-		const __m256i eq_2F = _mm256_cmpeq_epi8 (str, mask_2F);
-
-		hi_nibbles = _mm256_and_si256 (hi_nibbles, mask_2F);
-		const __m256i hi    = _mm256_shuffle_epi8 (lut_hi, hi_nibbles);
-		const __m256i roll  = _mm256_shuffle_epi8 (lut_roll, _mm256_add_epi8 (eq_2F, hi_nibbles));
-
-		if (!_mm256_testz_si256 (lo, hi)) {
-			break;
-		}
-
-		str = _mm256_add_epi8 (str, roll);
-		// end of copied function
-
-		srclen -= 32;
-		src += 32;
-
-		// end of inlined function
-
-		// Reshuffle the input to packed 12-byte output format:
-		str = dec_reshuffle (str);
-		_mm256_storeu_si256 ((__m256i *)out, str);
-		out += 24;
-	}
-
-	size_t scalarret = chromium_base64_decode (out, src, srclen);
-	if (scalarret == MODP_B64_ERROR) return MODP_B64_ERROR;
-	return (out - out_orig) + scalarret;
-
-}
-
-#endif
-
-size_t base64_encode (
-	char *encoded, const char *input, size_t inlen
-) {
-
-	#if defined (__AVX2__)
-	return fast_avx2_base64_encode (encoded, input, inlen);
-	#endif
-
-	return chromium_base64_encode (encoded, input, inlen);
-
-}
-
-size_t base64_decode (
-	char *output, const char *bufcoded, size_t codedlen
-) {
-
-	#if defined (__AVX2__)
-	return fast_avx2_base64_decode (output, bufcoded, codedlen);
-	#endif
-
-	return chromium_base64_decode (output, bufcoded, codedlen);
-
-}
-
-#pragma region url
-
-#define BASE64URL_BITS_PER_CHARACTER		6
-#define BASE64URL_BITS_PER_BYTE				8
-#define BASE64URL_CHARACTER_MASK			0x3F
-#define BASE64URL_BYTE_MASK					0xFF
-#define BASE64URL_INVALID					0xFF
-
-// the values where each range of the alphabet starts
-#define BASE64URL_LOWERCASE_FIRST_VALUE		26
-#define BASE64URL_DIGITS_FIRST_VALUE		52
-#define BASE64URL_DASH_VALUE				62
-#define BASE64URL_UNDERSCORE_VALUE			63
-
-// a group of 4 characters that has a single one left is not valid base64
-#define BASE64URL_GROUP_SIZE				4
-#define BASE64URL_INVALID_REMAINDER			1
-
-static const char base64url_alphabet[] = {
+// the base64 of cerver, written from RFC 4648: each group of 3 bytes is 4 characters of 6 bits
+
+#define BASE64_GROUP_BYTES					3
+#define BASE64_GROUP_CHARACTERS				4
+
+// the characters of a last group that is not whole: one of them alone carries less than a byte
+#define BASE64_TAIL_ONE_BYTE				2
+#define BASE64_TAIL_TWO_BYTES				3
+
+#define BASE64_PADDING						'='
+#define BASE64_PADDING_MAX					2
+
+#define BASE64_VALUES						256
+#define BASE64_CHARACTER_MASK				0x3F
+#define BASE64_BYTE_MASK					0xFF
+
+// the value of a character out of the alphabet, and the bit that only it has
+#define BASE64_INVALID						0xFF
+#define BASE64_INVALID_BIT					0x80
+
+// where the bits of each byte go in the characters of its group, and back
+#define BASE64_FIRST_SHIFT					2
+#define BASE64_FIRST_REST_MASK				0x03
+#define BASE64_FIRST_REST_SHIFT				4
+#define BASE64_SECOND_SHIFT					4
+#define BASE64_SECOND_REST_MASK				0x0F
+#define BASE64_SECOND_REST_SHIFT			2
+#define BASE64_THIRD_SHIFT					6
+
+typedef struct Base64Variant {
+
+	// the character of each value
+	const char *alphabet;
+	// the value of each character, or BASE64_INVALID
+	const u8 *values;
+	// whether the last group is filled with BASE64_PADDING
+	bool padding;
+
+	// for the vectors of AVX2, BASE64_NIBBLE_VALUES bytes each one:
+	// what is added to a value to get its character, by the class of the value
+	const u8 *encode_offsets;
+	// the classes where a low nibble is not of the alphabet
+	const u8 *decode_low;
+	// the bit of the class of a high nibble
+	const u8 *decode_high;
+	// what is added to a character to get its value, by its high nibble
+	const u8 *decode_offsets;
+	// the character whose value does not follow the one of its class, and what is added to it besides
+	u8 special;
+	u8 special_offset;
+
+} Base64Variant;
+
+// a kernel of encode returns the bytes that it encoded, a multiple of BASE64_GROUP_BYTES: for each group it wrote
+// its BASE64_GROUP_CHARACTERS characters and nothing else
+typedef size_t (*Base64EncodeKernel) (
+	char *encoded, const u8 *input, const size_t length, const Base64Variant *variant
+);
+
+// a kernel of decode returns the characters that it decoded, a multiple of BASE64_GROUP_CHARACTERS: for each group
+// it wrote its BASE64_GROUP_BYTES bytes and nothing else; it stops before the first vector that has a character
+// out of the alphabet, that the scalar code finds and rejects
+typedef size_t (*Base64DecodeKernel) (
+	u8 *output, const u8 *encoded, const size_t length, const Base64Variant *variant
+);
+
+// the kernels of a choice: the scalar one has none, the scalar code does everything
+typedef struct Base64Kernels {
+
+	Base64EncodeKernel encode;
+	Base64DecodeKernel decode;
+
+} Base64Kernels;
+
+#define BASE64_NIBBLE_VALUES				16
+
+static const char base64_standard_alphabet[] = {
+	"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+};
+
+static const char base64_url_alphabet[] = {
 	"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
 };
 
-// the value of each character, or BASE64URL_INVALID
-static unsigned char base64url_value (const char character) {
+static const u8 base64_standard_values[BASE64_VALUES] = {
+	0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+	0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+	0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x3E, 0xFF, 0xFF, 0xFF, 0x3F,
+	0x34, 0x35, 0x36, 0x37, 0x38, 0x39, 0x3A, 0x3B, 0x3C, 0x3D, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+	0xFF, 0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x0E,
+	0x0F, 0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+	0xFF, 0x1A, 0x1B, 0x1C, 0x1D, 0x1E, 0x1F, 0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28,
+	0x29, 0x2A, 0x2B, 0x2C, 0x2D, 0x2E, 0x2F, 0x30, 0x31, 0x32, 0x33, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+	0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+	0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+	0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+	0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+	0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+	0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+	0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+	0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF
+};
 
-	unsigned char value = BASE64URL_INVALID;
+static const u8 base64_url_values[BASE64_VALUES] = {
+	0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+	0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+	0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x3E, 0xFF, 0xFF,
+	0x34, 0x35, 0x36, 0x37, 0x38, 0x39, 0x3A, 0x3B, 0x3C, 0x3D, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+	0xFF, 0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x0E,
+	0x0F, 0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0xFF, 0xFF, 0xFF, 0xFF, 0x3F,
+	0xFF, 0x1A, 0x1B, 0x1C, 0x1D, 0x1E, 0x1F, 0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28,
+	0x29, 0x2A, 0x2B, 0x2C, 0x2D, 0x2E, 0x2F, 0x30, 0x31, 0x32, 0x33, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+	0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+	0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+	0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+	0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+	0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+	0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+	0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+	0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF
+};
 
-	if ((character >= 'A') && (character <= 'Z')) value = (unsigned char) (character - 'A');
-	else if ((character >= 'a') && (character <= 'z')) value = (unsigned char) (character - 'a' + BASE64URL_LOWERCASE_FIRST_VALUE);
-	else if ((character >= '0') && (character <= '9')) value = (unsigned char) (character - '0' + BASE64URL_DIGITS_FIRST_VALUE);
-	else if (character == '-') value = BASE64URL_DASH_VALUE;
-	else if (character == '_') value = BASE64URL_UNDERSCORE_VALUE;
+// the classes of a value, by where its character is: 13 the uppercase letters, 0 the lowercase ones, 1 to 10
+// the digits, 11 and 12 the last two characters; each one with its character minus its value, as a byte
+static const u8 base64_standard_encode_offsets[BASE64_NIBBLE_VALUES] = {
+	0x47, 0xFC, 0xFC, 0xFC, 0xFC, 0xFC, 0xFC, 0xFC, 0xFC, 0xFC, 0xFC, 0xED, 0xF0, 0x41, 0x00, 0x00
+};
 
-	return value;
+static const u8 base64_url_encode_offsets[BASE64_NIBBLE_VALUES] = {
+	0x47, 0xFC, 0xFC, 0xFC, 0xFC, 0xFC, 0xFC, 0xFC, 0xFC, 0xFC, 0xFC, 0xEF, 0x20, 0x41, 0x00, 0x00
+};
+
+// the classes of a character, by its high nibble: 0x01 the one of 2 (the signs), 0x02 the one of 3 (the digits),
+// 0x04 the ones of 4 and 6 (the letters up to the o), 0x08 the ones of 5 and 7 (the letters from the p), and 0x10
+// the others, that have no character of the alphabet; in base64url the 7 has its own, 0x20, because the 5 has the _
+static const u8 base64_standard_decode_high[BASE64_NIBBLE_VALUES] = {
+	0x10, 0x10, 0x01, 0x02, 0x04, 0x08, 0x04, 0x08, 0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x10
+};
+
+static const u8 base64_url_decode_high[BASE64_NIBBLE_VALUES] = {
+	0x10, 0x10, 0x01, 0x02, 0x04, 0x08, 0x04, 0x20, 0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x10
+};
+
+// for each low nibble, the classes that do not have a character of the alphabet with it: a character is of the
+// alphabet when its two nibbles share no bit
+static const u8 base64_standard_decode_low[BASE64_NIBBLE_VALUES] = {
+	0x15, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x13, 0x1A, 0x1B, 0x1B, 0x1B, 0x1A
+};
+
+static const u8 base64_url_decode_low[BASE64_NIBBLE_VALUES] = {
+	0x15, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x13, 0x3B, 0x3B, 0x3A, 0x3B, 0x33
+};
+
+// the value of a character minus the character, as a byte, by its high nibble: the one of the first sign,
+// of the digits, of the uppercase letters and of the lowercase ones
+static const u8 base64_standard_decode_offsets[BASE64_NIBBLE_VALUES] = {
+	0x00, 0x00, 0x13, 0x04, 0xBF, 0xBF, 0xB9, 0xB9, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00
+};
+
+static const u8 base64_url_decode_offsets[BASE64_NIBBLE_VALUES] = {
+	0x00, 0x00, 0x11, 0x04, 0xBF, 0xBF, 0xB9, 0xB9, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00
+};
+
+// the / shares its high nibble with the +, whose offset leaves it 3 over its value;
+// the _ shares it with the uppercase letters, whose offset leaves it 33 under
+#define BASE64_STANDARD_SPECIAL				'/'
+#define BASE64_STANDARD_SPECIAL_OFFSET		0xFD
+#define BASE64_URL_SPECIAL					'_'
+#define BASE64_URL_SPECIAL_OFFSET			0x21
+
+static const Base64Variant base64_standard = {
+	base64_standard_alphabet, base64_standard_values, true,
+	base64_standard_encode_offsets, base64_standard_decode_low, base64_standard_decode_high,
+	base64_standard_decode_offsets, BASE64_STANDARD_SPECIAL, BASE64_STANDARD_SPECIAL_OFFSET
+};
+
+static const Base64Variant base64_url = {
+	base64_url_alphabet, base64_url_values, false,
+	base64_url_encode_offsets, base64_url_decode_low, base64_url_decode_high,
+	base64_url_decode_offsets, BASE64_URL_SPECIAL, BASE64_URL_SPECIAL_OFFSET
+};
+
+#pragma region avx2
+
+#ifdef BASE64_KERNELS_AVX2
+
+// the vectors of AVX2 follow the technique of Wojciech Mula and Daniel Lemire, "Faster Base64 Encoding and
+// Decoding using AVX2 Instructions" (2018); the tables are made from each alphabet, and the value of a
+// character is the offset of its high nibble with a correction for the only character that does not follow it
+
+// an encode takes 12 bytes in each half of a vector, with a load of 16: the second one reads up to the byte 28
+#define BASE64_AVX2_ENCODE_BYTES			24
+#define BASE64_AVX2_ENCODE_HALF_BYTES		12
+#define BASE64_AVX2_ENCODE_READ				28
+
+// a decode takes 32 characters, and its 24 bytes are stored as 16 and 8
+#define BASE64_AVX2_DECODE_CHARACTERS		32
+#define BASE64_AVX2_DECODE_FIRST_STORE		16
+
+#define BASE64_AVX2_UPPER_HALF				1
+
+// the bits of the first and of the third value of each word of b1 b0 b2 b1, and the products that move them
+// to their bytes; the ones of the second and of the fourth value
+#define BASE64_AVX2_ENCODE_ODD_MASK			0x0fc0fc00
+#define BASE64_AVX2_ENCODE_ODD_SHIFTS		0x04000040
+#define BASE64_AVX2_ENCODE_EVEN_MASK		0x003f03f0
+#define BASE64_AVX2_ENCODE_EVEN_SHIFTS		0x01000010
+
+// the last value of the lowercase letters, the first one after the uppercase ones, and the class of these
+#define BASE64_AVX2_LOWERCASE_LAST			51
+#define BASE64_AVX2_UPPERCASE_END			26
+#define BASE64_AVX2_UPPERCASE_CLASS			13
+
+#define BASE64_AVX2_NIBBLE_MASK				0x0F
+#define BASE64_AVX2_NIBBLE_BITS				4
+
+// the products that join two values of 6 bits into 12, and two of 12 into 24
+#define BASE64_AVX2_DECODE_PAIRS			0x01400140
+#define BASE64_AVX2_DECODE_WORDS			0x00011000
+
+// each 3 bytes b0 b1 b2 of a half go to a word as b1 b0 b2 b1
+static const u8 base64_avx2_encode_spread[BASE64_NIBBLE_VALUES] = {
+	1, 0, 2, 1, 4, 3, 5, 4, 7, 6, 8, 7, 10, 9, 11, 10
+};
+
+// the 3 bytes of each word in their order, together at the start of a half; the others are cleared
+static const u8 base64_avx2_decode_gather[BASE64_NIBBLE_VALUES] = {
+	2, 1, 0, 6, 5, 4, 10, 9, 8, 14, 13, 12, 0x80, 0x80, 0x80, 0x80
+};
+
+// the 3 words of each half that have bytes, one half after the other
+static const u32 base64_avx2_decode_halves[sizeof (__m256i) / sizeof (u32)] = {
+	0, 1, 2, 4, 5, 6, 7, 7
+};
+
+// a table of 16 bytes in both halves of a vector
+__attribute__ ((target ("avx2")))
+static inline __m256i base64_avx2_table (const u8 *table) {
+
+	return _mm256_broadcastsi128_si256 (_mm_loadu_si128 ((const __m128i *) table));
 
 }
 
-size_t base64url_encode (
-	char *encoded, const unsigned char *input, size_t input_length
+// the 32 values of 6 bits of 24 bytes, each one in its byte
+__attribute__ ((target ("avx2")))
+static inline __m256i base64_avx2_encode_values (const u8 *input) {
+
+	const __m256i bytes = _mm256_shuffle_epi8 (
+		_mm256_inserti128_si256 (
+			_mm256_castsi128_si256 (_mm_loadu_si128 ((const __m128i *) input)),
+			_mm_loadu_si128 ((const __m128i *) (input + BASE64_AVX2_ENCODE_HALF_BYTES)),
+			BASE64_AVX2_UPPER_HALF
+		),
+		base64_avx2_table (base64_avx2_encode_spread)
+	);
+
+	return _mm256_or_si256 (
+		_mm256_mulhi_epu16 (
+			_mm256_and_si256 (bytes, _mm256_set1_epi32 (BASE64_AVX2_ENCODE_ODD_MASK)),
+			_mm256_set1_epi32 (BASE64_AVX2_ENCODE_ODD_SHIFTS)
+		),
+		_mm256_mullo_epi16 (
+			_mm256_and_si256 (bytes, _mm256_set1_epi32 (BASE64_AVX2_ENCODE_EVEN_MASK)),
+			_mm256_set1_epi32 (BASE64_AVX2_ENCODE_EVEN_SHIFTS)
+		)
+	);
+
+}
+
+// the character of each value: the value plus the offset of its class
+__attribute__ ((target ("avx2")))
+static inline __m256i base64_avx2_encode_characters (const __m256i values, const __m256i offsets) {
+
+	// 0 up to the last lowercase letter, 1 to 12 after it
+	__m256i classes = _mm256_subs_epu8 (values, _mm256_set1_epi8 (BASE64_AVX2_LOWERCASE_LAST));
+
+	classes = _mm256_or_si256 (classes, _mm256_and_si256 (
+		_mm256_cmpgt_epi8 (_mm256_set1_epi8 (BASE64_AVX2_UPPERCASE_END), values),
+		_mm256_set1_epi8 (BASE64_AVX2_UPPERCASE_CLASS)
+	));
+
+	return _mm256_add_epi8 (values, _mm256_shuffle_epi8 (offsets, classes));
+
+}
+
+__attribute__ ((target ("avx2")))
+static size_t base64_encode_avx2 (
+	char *encoded, const u8 *input, const size_t length, const Base64Variant *variant
 ) {
 
-	size_t length = 0;
-	unsigned int buffer = 0;
-	unsigned int buffered_bits = 0;
+	const __m256i offsets = base64_avx2_table (variant->encode_offsets);
 
-	for (size_t i = 0; i < input_length; i++) {
-		buffer = (buffer << BASE64URL_BITS_PER_BYTE) | input[i];
-		buffered_bits += BASE64URL_BITS_PER_BYTE;
+	size_t done = 0;
 
-		while (buffered_bits >= BASE64URL_BITS_PER_CHARACTER) {
-			buffered_bits -= BASE64URL_BITS_PER_CHARACTER;
-			encoded[length++] = base64url_alphabet[(buffer >> buffered_bits) & BASE64URL_CHARACTER_MASK];
+	while ((length - done) >= BASE64_AVX2_ENCODE_READ) {
+		_mm256_storeu_si256 (
+			(__m256i *) (encoded + ((done / BASE64_GROUP_BYTES) * BASE64_GROUP_CHARACTERS)),
+			base64_avx2_encode_characters (base64_avx2_encode_values (input + done), offsets)
+		);
+
+		done += BASE64_AVX2_ENCODE_BYTES;
+	}
+
+	return done;
+
+}
+
+// the 24 bytes of 32 values of 6 bits, at the start of the vector
+__attribute__ ((target ("avx2")))
+static inline __m256i base64_avx2_decode_pack (const __m256i values) {
+
+	const __m256i words = _mm256_madd_epi16 (
+		_mm256_maddubs_epi16 (values, _mm256_set1_epi32 (BASE64_AVX2_DECODE_PAIRS)),
+		_mm256_set1_epi32 (BASE64_AVX2_DECODE_WORDS)
+	);
+
+	return _mm256_permutevar8x32_epi32 (
+		_mm256_shuffle_epi8 (words, base64_avx2_table (base64_avx2_decode_gather)),
+		_mm256_loadu_si256 ((const __m256i *) base64_avx2_decode_halves)
+	);
+
+}
+
+__attribute__ ((target ("avx2")))
+static size_t base64_decode_avx2 (
+	u8 *output, const u8 *encoded, const size_t length, const Base64Variant *variant
+) {
+
+	const __m256i low_classes = base64_avx2_table (variant->decode_low);
+	const __m256i high_classes = base64_avx2_table (variant->decode_high);
+	const __m256i offsets = base64_avx2_table (variant->decode_offsets);
+	const __m256i nibble_mask = _mm256_set1_epi8 (BASE64_AVX2_NIBBLE_MASK);
+	const __m256i special = _mm256_set1_epi8 ((char) variant->special);
+	const __m256i special_offset = _mm256_set1_epi8 ((char) variant->special_offset);
+
+	size_t done = 0;
+	bool valid = true;
+
+	while (valid && ((length - done) >= BASE64_AVX2_DECODE_CHARACTERS)) {
+		const __m256i characters = _mm256_loadu_si256 ((const __m256i *) (encoded + done));
+
+		const __m256i low_nibbles = _mm256_and_si256 (characters, nibble_mask);
+		const __m256i high_nibbles = _mm256_and_si256 (
+			_mm256_srli_epi32 (characters, BASE64_AVX2_NIBBLE_BITS), nibble_mask
+		);
+
+		valid = _mm256_testz_si256 (
+			_mm256_shuffle_epi8 (low_classes, low_nibbles), _mm256_shuffle_epi8 (high_classes, high_nibbles)
+		) != 0;
+
+		if (valid) {
+			const __m256i values = _mm256_add_epi8 (
+				_mm256_add_epi8 (characters, _mm256_shuffle_epi8 (offsets, high_nibbles)),
+				_mm256_and_si256 (_mm256_cmpeq_epi8 (characters, special), special_offset)
+			);
+
+			const __m256i bytes = base64_avx2_decode_pack (values);
+
+			u8 *target = output + ((done / BASE64_GROUP_CHARACTERS) * BASE64_GROUP_BYTES);
+			_mm_storeu_si128 ((__m128i *) target, _mm256_castsi256_si128 (bytes));
+			_mm_storel_epi64 (
+				(__m128i *) (target + BASE64_AVX2_DECODE_FIRST_STORE),
+				_mm256_extracti128_si256 (bytes, BASE64_AVX2_UPPER_HALF)
+			);
+
+			done += BASE64_AVX2_DECODE_CHARACTERS;
 		}
 	}
 
-	// the last bits are padded with zeros on the right
-	if (buffered_bits) {
-		encoded[length++] = base64url_alphabet[
-			(buffer << (BASE64URL_BITS_PER_CHARACTER - buffered_bits)) & BASE64URL_CHARACTER_MASK
-		];
+	return done;
+
+}
+
+static const Base64Kernels base64_kernels_vectors = { base64_encode_avx2, base64_decode_avx2 };
+
+#endif
+
+#pragma endregion
+
+#pragma region neon
+
+#ifdef BASE64_KERNELS_NEON
+
+// arm64 has tables of 64 entries and loads and stores that split and join the bytes of each group, so NEON is
+// the scalar code with 16 groups at a time and with its same tables
+
+#define BASE64_NEON_VECTOR_BYTES			16
+#define BASE64_NEON_TABLE_VECTORS			4
+#define BASE64_NEON_TABLE_SIZE				64
+
+#define BASE64_NEON_ENCODE_BYTES			48
+#define BASE64_NEON_DECODE_CHARACTERS		64
+
+// a table of 64 entries
+static inline uint8x16x4_t base64_neon_table (const u8 *table) {
+
+	uint8x16x4_t vectors;
+
+	for (unsigned int i = 0; i < BASE64_NEON_TABLE_VECTORS; i++) {
+		vectors.val[i] = vld1q_u8 (table + (i * BASE64_NEON_VECTOR_BYTES));
+	}
+
+	return vectors;
+
+}
+
+static size_t base64_encode_neon (
+	char *encoded, const u8 *input, const size_t length, const Base64Variant *variant
+) {
+
+	const uint8x16x4_t alphabet = base64_neon_table ((const u8 *) variant->alphabet);
+
+	size_t done = 0;
+
+	while ((length - done) >= BASE64_NEON_ENCODE_BYTES) {
+		const uint8x16x3_t bytes = vld3q_u8 (input + done);
+
+		uint8x16x4_t characters;
+
+		characters.val[0] = vqtbl4q_u8 (alphabet, vshrq_n_u8 (bytes.val[0], BASE64_FIRST_SHIFT));
+
+		characters.val[1] = vqtbl4q_u8 (alphabet, vorrq_u8 (
+			vshlq_n_u8 (vandq_u8 (bytes.val[0], vdupq_n_u8 (BASE64_FIRST_REST_MASK)), BASE64_FIRST_REST_SHIFT),
+			vshrq_n_u8 (bytes.val[1], BASE64_SECOND_SHIFT)
+		));
+
+		characters.val[2] = vqtbl4q_u8 (alphabet, vorrq_u8 (
+			vshlq_n_u8 (vandq_u8 (bytes.val[1], vdupq_n_u8 (BASE64_SECOND_REST_MASK)), BASE64_SECOND_REST_SHIFT),
+			vshrq_n_u8 (bytes.val[2], BASE64_THIRD_SHIFT)
+		));
+
+		characters.val[3] = vqtbl4q_u8 (alphabet, vandq_u8 (bytes.val[2], vdupq_n_u8 (BASE64_CHARACTER_MASK)));
+
+		vst4q_u8 ((u8 *) encoded + ((done / BASE64_GROUP_BYTES) * BASE64_GROUP_CHARACTERS), characters);
+
+		done += BASE64_NEON_ENCODE_BYTES;
+	}
+
+	return done;
+
+}
+
+// the value of each character: an index that is not of a table leaves what there was, BASE64_INVALID;
+// a character under 64 is of the first one, one under 128 of the second one, and the others of none
+static inline uint8x16_t base64_neon_values (
+	const uint8x16_t characters, const uint8x16x4_t first, const uint8x16x4_t second
+) {
+
+	return vqtbx4q_u8 (
+		vqtbx4q_u8 (vdupq_n_u8 (BASE64_INVALID), first, characters),
+		second, vsubq_u8 (characters, vdupq_n_u8 (BASE64_NEON_TABLE_SIZE))
+	);
+
+}
+
+static size_t base64_decode_neon (
+	u8 *output, const u8 *encoded, const size_t length, const Base64Variant *variant
+) {
+
+	const uint8x16x4_t first = base64_neon_table (variant->values);
+	const uint8x16x4_t second = base64_neon_table (variant->values + BASE64_NEON_TABLE_SIZE);
+
+	size_t done = 0;
+	bool valid = true;
+
+	while (valid && ((length - done) >= BASE64_NEON_DECODE_CHARACTERS)) {
+		const uint8x16x4_t characters = vld4q_u8 (encoded + done);
+
+		uint8x16_t values[BASE64_GROUP_CHARACTERS];
+		uint8x16_t any = vdupq_n_u8 (0);
+		for (unsigned int i = 0; i < BASE64_GROUP_CHARACTERS; i++) {
+			values[i] = base64_neon_values (characters.val[i], first, second);
+			any = vorrq_u8 (any, values[i]);
+		}
+
+		valid = !(vmaxvq_u8 (any) & BASE64_INVALID_BIT);
+
+		if (valid) {
+			uint8x16x3_t bytes;
+
+			bytes.val[0] = vorrq_u8 (
+				vshlq_n_u8 (values[0], BASE64_FIRST_SHIFT), vshrq_n_u8 (values[1], BASE64_FIRST_REST_SHIFT)
+			);
+
+			bytes.val[1] = vorrq_u8 (
+				vshlq_n_u8 (values[1], BASE64_SECOND_SHIFT), vshrq_n_u8 (values[2], BASE64_SECOND_REST_SHIFT)
+			);
+
+			bytes.val[2] = vorrq_u8 (vshlq_n_u8 (values[2], BASE64_THIRD_SHIFT), values[3]);
+
+			vst3q_u8 (output + ((done / BASE64_GROUP_CHARACTERS) * BASE64_GROUP_BYTES), bytes);
+
+			done += BASE64_NEON_DECODE_CHARACTERS;
+		}
+	}
+
+	return done;
+
+}
+
+static const Base64Kernels base64_kernels_vectors = { base64_encode_neon, base64_decode_neon };
+
+#endif
+
+#pragma endregion
+
+#pragma region kernels
+
+static const Base64Kernels base64_kernels_scalar = { NULL, NULL };
+
+// the kernels that encode and decode, chosen the first time that they are used
+static const Base64Kernels *base64_kernels = NULL;
+
+// the kernels with the vectors of the processor, NULL when it does not have them
+static const Base64Kernels *base64_kernels_vectors_get (void) {
+
+	const Base64Kernels *kernels = NULL;
+
+	#if defined (BASE64_KERNELS_AVX2)
+	if (processor_features () & PROCESSOR_FEATURE_AVX2) kernels = &base64_kernels_vectors;
+	#elif defined (BASE64_KERNELS_NEON)
+	if (processor_features () & PROCESSOR_FEATURE_NEON) kernels = &base64_kernels_vectors;
+	#endif
+
+	return kernels;
+
+}
+
+static const Base64Kernels *base64_kernels_select (const CerverBase64Kernel kernel) {
+
+	const Base64Kernels *selected = NULL;
+
+	if (kernel != CERVER_BASE64_KERNEL_SCALAR) selected = base64_kernels_vectors_get ();
+
+	if (!selected && (kernel != CERVER_BASE64_KERNEL_VECTORS)) selected = &base64_kernels_scalar;
+
+	return selected;
+
+}
+
+// two threads that find no kernels choose the same ones; the choice is only stored where there was none,
+// so it never replaces the kernels that a test set at the same time
+static const Base64Kernels *base64_kernels_get (void) {
+
+	const Base64Kernels *current = __atomic_load_n (&base64_kernels, __ATOMIC_RELAXED);
+	if (!current) {
+		const Base64Kernels *selected = base64_kernels_select (CERVER_BASE64_KERNEL_AUTOMATIC);
+		const bool stored = __atomic_compare_exchange_n (
+			&base64_kernels, &current, selected, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED
+		);
+
+		// when another thread stored them first, current already is those
+		if (stored) current = selected;
+	}
+
+	return current;
+
+}
+
+bool cerver_base64_kernel_set (const CerverBase64Kernel kernel) {
+
+	const Base64Kernels *selected = base64_kernels_select (kernel);
+
+	if (selected) __atomic_store_n (&base64_kernels, selected, __ATOMIC_RELAXED);
+
+	return selected != NULL;
+
+}
+
+CerverBase64Kernel cerver_base64_kernel_get (void) {
+
+	return (base64_kernels_get () == &base64_kernels_scalar) ?
+		CERVER_BASE64_KERNEL_SCALAR : CERVER_BASE64_KERNEL_VECTORS;
+
+}
+
+#pragma endregion
+
+#pragma region encode
+
+// the 4 characters of 3 bytes
+static inline void base64_encode_group (char *encoded, const u8 *input, const char *alphabet) {
+
+	encoded[0] = alphabet[input[0] >> BASE64_FIRST_SHIFT];
+	encoded[1] = alphabet[
+		((input[0] & BASE64_FIRST_REST_MASK) << BASE64_FIRST_REST_SHIFT) | (input[1] >> BASE64_SECOND_SHIFT)
+	];
+	encoded[2] = alphabet[
+		((input[1] & BASE64_SECOND_REST_MASK) << BASE64_SECOND_REST_SHIFT) | (input[2] >> BASE64_THIRD_SHIFT)
+	];
+	encoded[3] = alphabet[input[2] & BASE64_CHARACTER_MASK];
+
+}
+
+// the last 1 or 2 bytes: their bits are completed with zeros, and their group with the padding of the variant;
+// returns the characters that it wrote
+static size_t base64_encode_tail (
+	char *encoded, const u8 *input, const size_t left, const Base64Variant *variant
+) {
+
+	const u8 bytes[BASE64_GROUP_BYTES] = {
+		input[0], (u8) ((left > 1) ? input[1] : 0), 0
+	};
+
+	char group[BASE64_GROUP_CHARACTERS];
+	base64_encode_group (group, bytes, variant->alphabet);
+
+	// a byte takes 2 characters, 2 bytes take 3
+	size_t length = left + 1;
+	for (size_t i = 0; i < length; i++) encoded[i] = group[i];
+
+	if (variant->padding) {
+		while (length < BASE64_GROUP_CHARACTERS) encoded[length++] = BASE64_PADDING;
+	}
+
+	return length;
+
+}
+
+static size_t base64_encode_variant (
+	char *encoded, const void *input, const size_t input_length, const Base64Variant *variant
+) {
+
+	if (!encoded) return 0;
+
+	size_t length = 0;
+
+	if (input) {
+		const u8 *bytes = (const u8 *) input;
+		size_t left = input_length;
+
+		// the vectors take the groups that they can, the scalar code goes on from there
+		const Base64Kernels *kernels = base64_kernels_get ();
+		if (kernels->encode) {
+			const size_t done = kernels->encode (encoded, bytes, input_length, variant);
+			bytes += done;
+			left -= done;
+			length = (done / BASE64_GROUP_BYTES) * BASE64_GROUP_CHARACTERS;
+		}
+
+		for (; left >= BASE64_GROUP_BYTES; left -= BASE64_GROUP_BYTES) {
+			base64_encode_group (encoded + length, bytes, variant->alphabet);
+			bytes += BASE64_GROUP_BYTES;
+			length += BASE64_GROUP_CHARACTERS;
+		}
+
+		if (left) length += base64_encode_tail (encoded + length, bytes, left, variant);
 	}
 
 	encoded[length] = '\0';
@@ -708,54 +671,181 @@ size_t base64url_encode (
 
 }
 
-// the bits that the last character carries but that are not part of a byte
-// must be zero, otherwise two strings would decode into the same bytes
-static unsigned int base64url_decode_check_end (
-	const unsigned int buffer, const unsigned int buffered_bits
+size_t cerver_base64_encode (
+	char *encoded, const void *input, size_t input_length
 ) {
 
-	return (buffer & ((1u << buffered_bits) - 1)) ? 1 : 0;
+	return base64_encode_variant (encoded, input, input_length, &base64_standard);
 
 }
 
-unsigned int base64url_decode (
+size_t cerver_base64url_encode (
+	char *encoded, const void *input, size_t input_length
+) {
+
+	return base64_encode_variant (encoded, input, input_length, &base64_url);
+
+}
+
+#pragma endregion
+
+#pragma region decode
+
+// the 3 bytes of 4 characters; false for a character out of the alphabet
+static inline bool base64_decode_group (u8 *output, const u8 *encoded, const u8 *values) {
+
+	const u8 first = values[encoded[0]];
+	const u8 second = values[encoded[1]];
+	const u8 third = values[encoded[2]];
+	const u8 fourth = values[encoded[3]];
+
+	output[0] = (u8) ((first << BASE64_FIRST_SHIFT) | (second >> BASE64_FIRST_REST_SHIFT));
+	output[1] = (u8) (((second & BASE64_SECOND_REST_MASK) << BASE64_SECOND_SHIFT) | (third >> BASE64_SECOND_REST_SHIFT));
+	output[2] = (u8) (((third & BASE64_FIRST_REST_MASK) << BASE64_THIRD_SHIFT) | fourth);
+
+	return !((first | second | third | fourth) & BASE64_INVALID_BIT);
+
+}
+
+// a last group of 2 characters is a byte: the 4 bits that the second one has left must be zero,
+// otherwise two strings would decode into the same bytes
+static bool base64_decode_tail_one (u8 *output, const u8 *encoded, const u8 *values) {
+
+	const u8 first = values[encoded[0]];
+	const u8 second = values[encoded[1]];
+
+	const bool valid = !((first | second) & BASE64_INVALID_BIT) && !(second & BASE64_SECOND_REST_MASK);
+	if (valid) output[0] = (u8) ((first << BASE64_FIRST_SHIFT) | (second >> BASE64_FIRST_REST_SHIFT));
+
+	return valid;
+
+}
+
+// a last group of 3 characters is 2 bytes: the 2 bits that the third one has left must be zero
+static bool base64_decode_tail_two (u8 *output, const u8 *encoded, const u8 *values) {
+
+	const u8 first = values[encoded[0]];
+	const u8 second = values[encoded[1]];
+	const u8 third = values[encoded[2]];
+
+	const bool valid = !((first | second | third) & BASE64_INVALID_BIT) && !(third & BASE64_FIRST_REST_MASK);
+	if (valid) {
+		output[0] = (u8) ((first << BASE64_FIRST_SHIFT) | (second >> BASE64_FIRST_REST_SHIFT));
+		output[1] = (u8) (
+			((second & BASE64_SECOND_REST_MASK) << BASE64_SECOND_SHIFT) | (third >> BASE64_SECOND_REST_SHIFT)
+		);
+	}
+
+	return valid;
+
+}
+
+// the characters of a string without its padding; false for a single character in the last group
+// returns the bytes in decoded
+static bool base64_decode_characters (
+	u8 *output, size_t *decoded, const u8 *encoded, const size_t length, const Base64Variant *variant
+) {
+
+	const u8 *values = variant->values;
+
+	bool valid = true;
+	size_t written = 0;
+
+	const size_t groups = length / BASE64_GROUP_CHARACTERS;
+	const size_t tail = length % BASE64_GROUP_CHARACTERS;
+
+	// the vectors take the groups that they can: the scalar code goes on from there,
+	// and it is the one that finds a character out of the alphabet
+	size_t first = 0;
+	const Base64Kernels *kernels = base64_kernels_get ();
+	if (kernels->decode) {
+		first = kernels->decode (output, encoded, length, variant) / BASE64_GROUP_CHARACTERS;
+		written = first * BASE64_GROUP_BYTES;
+	}
+
+	for (size_t i = first; (i < groups) && valid; i++) {
+		valid = base64_decode_group (output + written, encoded + (i * BASE64_GROUP_CHARACTERS), values);
+		written += BASE64_GROUP_BYTES;
+	}
+
+	if (valid && tail) {
+		const u8 *last = encoded + (groups * BASE64_GROUP_CHARACTERS);
+
+		if (tail == BASE64_TAIL_ONE_BYTE) valid = base64_decode_tail_one (output + written, last, values);
+		else if (tail == BASE64_TAIL_TWO_BYTES) valid = base64_decode_tail_two (output + written, last, values);
+		else valid = false;
+
+		written += tail - 1;
+	}
+
+	*decoded = written;
+
+	return valid;
+
+}
+
+// the characters of padding at the end of a string whose length is a multiple of a group, up to 2
+static size_t base64_decode_padding (const char *encoded, const size_t length) {
+
+	size_t padding = 0;
+
+	while (
+		(padding < BASE64_PADDING_MAX) && (padding < length)
+		&& (encoded[length - padding - 1] == BASE64_PADDING)
+	) {
+		padding += 1;
+	}
+
+	return padding;
+
+}
+
+unsigned int cerver_base64_decode (
 	unsigned char *output, size_t *output_length,
 	const char *encoded, size_t encoded_length
 ) {
 
-	unsigned int errors = 0;
-
-	if (!output || !output_length || (!encoded && encoded_length)) return 1;
-
-	if ((encoded_length % BASE64URL_GROUP_SIZE) == BASE64URL_INVALID_REMAINDER) return 1;
-
-	size_t length = 0;
-	unsigned int buffer = 0;
-	unsigned int buffered_bits = 0;
-
-	for (size_t i = 0; (i < encoded_length) && !errors; i++) {
-		unsigned char value = base64url_value (encoded[i]);
-		if (value == BASE64URL_INVALID) {
-			errors = 1;
-		}
-
-		else {
-			// only the last bits are used, the older ones are shifted out
-			buffer = (buffer << BASE64URL_BITS_PER_CHARACTER) | value;
-			buffered_bits += BASE64URL_BITS_PER_CHARACTER;
-
-			if (buffered_bits >= BASE64URL_BITS_PER_BYTE) {
-				buffered_bits -= BASE64URL_BITS_PER_BYTE;
-				output[length++] = (unsigned char) ((buffer >> buffered_bits) & BASE64URL_BYTE_MASK);
-			}
-		}
+	if (!output || !output_length || (!encoded && encoded_length)) {
+		if (output_length) *output_length = 0;
+		return 1;
 	}
 
-	if (!errors) errors = base64url_decode_check_end (buffer, buffered_bits);
+	bool valid = !(encoded_length % BASE64_GROUP_CHARACTERS);
+	size_t decoded = 0;
 
-	*output_length = errors ? 0 : length;
+	if (valid && encoded_length) {
+		// any other padding is a character out of the alphabet
+		const size_t padding = base64_decode_padding (encoded, encoded_length);
+		valid = base64_decode_characters (
+			output, &decoded, (const u8 *) encoded, encoded_length - padding, &base64_standard
+		);
+	}
 
-	return errors;
+	*output_length = valid ? decoded : 0;
+
+	return valid ? 0 : 1;
+
+}
+
+unsigned int cerver_base64url_decode (
+	unsigned char *output, size_t *output_length,
+	const char *encoded, size_t encoded_length
+) {
+
+	if (!output || !output_length || (!encoded && encoded_length)) {
+		if (output_length) *output_length = 0;
+		return 1;
+	}
+
+	size_t decoded = 0;
+
+	const bool valid = !encoded_length || base64_decode_characters (
+		output, &decoded, (const u8 *) encoded, encoded_length, &base64_url
+	);
+
+	*output_length = valid ? decoded : 0;
+
+	return valid ? 0 : 1;
 
 }
 

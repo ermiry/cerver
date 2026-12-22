@@ -1,0 +1,10 @@
+# the vectors of the NIST for the hashes of cerver (CAVP, shabytetestvectors.zip, the one of Dockerfile.conformance)
+# suite <file> <cases>: the digests that the file has, all of them are run with every kernel
+
+suite SHA1ShortMsg.rsp 65
+suite SHA1LongMsg.rsp 64
+suite SHA1Monte.rsp 100
+
+suite SHA256ShortMsg.rsp 65
+suite SHA256LongMsg.rsp 64
+suite SHA256Monte.rsp 100

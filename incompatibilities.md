@@ -3,6 +3,51 @@
 The changes of each version that can break code, binaries or peers built with the version before it, the newest first.
 Unlike `CHANGELOG.md`, which only has the current version, every entry stays here.
 
+## 3.0b-17 (from 3.0b-16)
+
+The SHA-1, the SHA-256 and the base64 of cerver replace the code of sha-2 and of fastbase64, and the SHA-1 of the
+provider of the cryptography. What changes for code of the 3.0b-16:
+
+- **`cerver/utils/sha256.h` is gone**, with `sha256_calc ()`, `sha256_hash_to_string ()`, `sha256_generate ()`,
+  `sha256_generate_output ()` and `SHA256_STRING_LEN`. The SHA-256 is in `cerver/crypto/hash.h`:
+  `cerver_crypto_sha256 (data, size, digest)` returns a `bool` and takes the bytes before the digest, and
+  `cerver_crypto_hex (hex, bytes, size)` writes any bytes as lowercase hex characters with their null byte
+  (`cerver_crypto_hex_size ()`). What `sha256_generate ()` did is a `cerver_crypto_sha256 ()` and a
+  `cerver_crypto_hex ()`; nothing allocates a string like `sha256_generate_output ()` did.
+- **`cerver_crypto_sha1 ()` is the code of cerver**, not the one of the provider: its signature and its digests are
+  the same. The hashes also take their input in parts: `CerverCryptoSha1` and `CerverCryptoSha256` with their
+  `_init ()`, `_update ()` and `_final ()`.
+- **The base64 has the names of cerver:** `cerver_base64_encode ()`, `cerver_base64_decode ()`,
+  `cerver_base64url_encode ()` and `cerver_base64url_decode ()` replace `base64_encode ()`, `base64_decode ()`,
+  `base64url_encode ()` and `base64url_decode ()`; an encode takes its input as `const void *`. The sizes are
+  `cerver_base64_encode_length ()` (it was `base64_encode_strlen ()`), `cerver_base64_encode_size ()`
+  (`base64_encode_len ()`), `cerver_base64_decode_length ()` (`base64_decode_len ()`),
+  `cerver_base64url_encode_length ()` (`base64url_encode_length ()`), `cerver_base64url_encode_size ()` and
+  `cerver_base64url_decode_length ()` (`base64url_decode_length ()`): the old macros are gone.
+- **`cerver_base64_decode ()` has the signature of the base64url one:** it returns 0 or 1 and gives the number of
+  bytes through `output_length`, 0 on error; `base64_decode ()` returned the bytes, or `(size_t) -1`. Its output is
+  `unsigned char *`.
+- **A base64 string has a single valid form:** `cerver_base64_decode ()` rejects the unused bits of the last
+  character that are not zero (`QR==`, that `base64_decode ()` decoded like `QQ==`), like the base64url did since the
+  2.0b-67. The rest was already rejected: a length that is not a multiple of 4, a character out of the alphabet (a
+  white space or a line break too) and a padding that is not at the end.
+- **`cerver_base64_decode_length ()` is exact:** `(length / 4) * 3`, the most bytes that a decode writes;
+  `base64_decode_len ()` asked for 2 more bytes, that the vectors of fastbase64 could overwrite.
+- **`chromium_base64_encode ()`, `chromium_base64_decode ()`, `fast_avx2_base64_encode ()` and
+  `fast_avx2_base64_decode ()` are gone**, they were the code of fastbase64. The vectors are chosen when the process
+  runs, not when cerver is compiled: a build without `-mavx2` uses AVX2 in a processor that has it.
+- **The speed was only measured as a reference** (`benchmarks/competitors/results/`, arm64, a shared machine): this
+  version was closed by its correctness. With the vectors, the base64 of cerver is faster than the one that it
+  replaces from 64 bytes, and slower for 16 bytes; a SHA-256 of 64 bytes is slower than the one of sha-2, one of 1 KiB is
+  within the noise of it, and from 16 KiB it was faster in the published run; `cerver_crypto_sha1 ()` is about a fifth slower than the
+  SHA-1 of OpenSSL, that it used before, from 1 KiB; and the scalar base64, the one of a processor without vectors
+  or of a build with `CERVER_BASE64_SCALAR`, is slower than the one of fastbase64 in every size. Nothing was measured
+  against other implementations in x86_64. The small inputs are the ones of the parts of a JWT and of the handshake
+  of a WebSocket; the optimization beta measures them in a machine of its own.
+- **`libcerver.so`** does not export the symbols above anymore, and exports the new ones, with the private
+  `cerver_crypto_sha1_kernel_set ()`, `cerver_crypto_sha256_kernel_set ()` and `cerver_base64_kernel_set ()` of the
+  tests, and their `_kernel_get ()`. `CERVER_CRYPTO_SCALAR` and `CERVER_BASE64_SCALAR` build cerver with only the scalar code.
+
 ## 3.0b-16 (from 3.0b-15)
 
 The fixes before the optimization beta and the core of the Release 1.9.5 (its entry is in the

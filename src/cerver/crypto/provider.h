@@ -14,7 +14,6 @@
 
 #include "cerver/config.h"
 
-#include "cerver/crypto/hash.h"
 #include "cerver/crypto/key.h"
 #include "cerver/crypto/signature.h"
 
@@ -66,20 +65,6 @@ typedef struct CryptoRsaParts {
 	CryptoBytes coefficient;
 
 } CryptoRsaParts;
-
-/**
- * @internal
- * @brief The SHA-1 of the provider of the cryptography; cerver_crypto_sha1 () already checked the arguments.
- *
- * @param[in] data the bytes, NULL is taken as an empty input
- * @param[in] size the number of bytes
- * @param[out] digest where the #CERVER_CRYPTO_SHA1_SIZE bytes of the digest are written
- * @return true on success
- */
-CERVER_HIDDEN bool cerver_crypto_provider_sha1 (
-	const void *data, const size_t size,
-	u8 digest[CERVER_CRYPTO_SHA1_SIZE]
-);
 
 /**
  * @internal

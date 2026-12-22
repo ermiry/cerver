@@ -9,7 +9,7 @@
 > | **Fecha** | 2026-11-13 (L0, el plan de la línea) |
 > | **Rama base** | `nightly` en la 2.1b-13 (`b8217b7b`); `labs-beta` desde `nightly-beta` en el tag `2.1b-13` (`a6f32f14`) |
 > | **Ramas** | `labs` (desarrollo) y `labs-beta` (las betas 3.0b-N) |
-> | **Estado** | L0 a L0.4 hechas (de la 3.0b-1 a la 3.0b-5); L1, el JSON propio, hecha en dos betas: la 3.0b-6 (el módulo, §4.1) y la 3.0b-7 (HTTP sobre él, Jansson fuera de la API); L2, el JWT propio, hecha en la 3.0b-8 (§4.2, libjwt y Jansson borrados); L3, el parser HTTP/1.1 propio, hecha en la 3.0b-9 (§4.3, llhttp y multipart-parser-c fuera); L0.5, la sincronía con las otras líneas, en la 3.0b-10 (§4.0.5); L4, el I/O sobre io_uring (§4.4), hecha en la 3.0b-11 (el anillo, el respaldo de epoll, los loops por núcleo, la conexión y los handlers en el loop); L5, la API de aplicación (§4.5), en dos betas: la primera parte en la 3.0b-12 (un contexto por petición, las vistas, el escritor de la respuesta, solo grupos y endpoints, un web cerver siempre sobre los event loops) y la segunda en la 3.0b-13 (las respuestas y la autenticación diferidas, el cliente HTTP propio sobre el loop, multipart en streaming y sus bodies fuera del loop); L5.1, lo que L5 dejó, en la 3.0b-14 (§4.5.4: los settings por grupo, las diferidas que nadie completa, el paro sin resets, los headers instalados y el core de la 1.9.1); L5.2, la sincronía con el core de la 1.9.2 a la 1.9.4, en la 3.0b-15 (§4.5.5); L5.3, los arreglos, en la 3.0b-16 (§4.5.6: el core de la 1.9.5, el multipart sin truncar, los dos headers instalados que eran internos); lo que L4 dejó para medir pasa a la beta de optimización, la 3.0b-17 (§4.5.3), y L6 … L9 son de la 3.0b-18 a la 3.0b-21 |
+> | **Estado** | L0 a L0.4 hechas (de la 3.0b-1 a la 3.0b-5); L1, el JSON propio, hecha en dos betas: la 3.0b-6 (el módulo, §4.1) y la 3.0b-7 (HTTP sobre él, Jansson fuera de la API); L2, el JWT propio, hecha en la 3.0b-8 (§4.2, libjwt y Jansson borrados); L3, el parser HTTP/1.1 propio, hecha en la 3.0b-9 (§4.3, llhttp y multipart-parser-c fuera); L0.5, la sincronía con las otras líneas, en la 3.0b-10 (§4.0.5); L4, el I/O sobre io_uring (§4.4), hecha en la 3.0b-11 (el anillo, el respaldo de epoll, los loops por núcleo, la conexión y los handlers en el loop); L5, la API de aplicación (§4.5), en dos betas: la primera parte en la 3.0b-12 (un contexto por petición, las vistas, el escritor de la respuesta, solo grupos y endpoints, un web cerver siempre sobre los event loops) y la segunda en la 3.0b-13 (las respuestas y la autenticación diferidas, el cliente HTTP propio sobre el loop, multipart en streaming y sus bodies fuera del loop); L5.1, lo que L5 dejó, en la 3.0b-14 (§4.5.4: los settings por grupo, las diferidas que nadie completa, el paro sin resets, los headers instalados y el core de la 1.9.1); L5.2, la sincronía con el core de la 1.9.2 a la 1.9.4, en la 3.0b-15 (§4.5.5); L5.3, los arreglos, en la 3.0b-16 (§4.5.6: el core de la 1.9.5, el multipart sin truncar, los dos headers instalados que eran internos); L6a, el SHA-1, el SHA-256 y el base64 propios, en la 3.0b-17 (§4.6: sha-2 y fastbase64 fuera, cerrada por corrección); lo que L4 dejó para medir pasa a la beta de optimización (§4.5.3), con su número por definir, y L6b … L9 son las betas que siguen a la 3.0b-17 |
 
 **Las citas `archivo:línea`:**
 
@@ -166,11 +166,12 @@ puede ocupar varias.
 | **L5.1** | 3.0b-14 | Lo que L5 dejó: los settings por grupo y por endpoint que faltaban, las diferidas que nadie completa, el paro sin resets, la segunda pasada de los headers instalados; y el core de la 1.9.1 (§4.5.4) | L5 |
 | **L5.2** | 3.0b-15 | La sincronía con el core de la 1.9.2, la 1.9.3 y la 1.9.4 (el que la 2.0 lleva), los puertos de las suites de HTTP y la caché de DNS del cliente (§4.5.5) | L5.1 |
 | **L5.3** | 3.0b-16 | Los arreglos: el core de la 1.9.5, el multipart sin truncar, los headers instalados que eran internos (§4.5.6) | L5.2 |
-| **LO** | 3.0b-17 | La optimización: lo que L4 y L5 dejaron para medir, y la decisión de la implementación de máximo rendimiento | L5.3 |
-| **L6** | 3.0b-18 | SHA-1, SHA-256, base64 y deflate propios | L0.2 |
-| **L7** | 3.0b-19 | HPACK y HTTP/2 | L4, L5, LO |
+| **LO** | por definir | La optimización: lo que L4 y L5 dejaron para medir, y la decisión de la implementación de máximo rendimiento | L5.3 |
+| **L6a** | 3.0b-17 | SHA-1, SHA-256 y base64 propios, hecha (§4.6) | L0.2 |
+| **L6b** | después de la 3.0b-17 | Inflate, deflate y gzip propios (§4.6) | L0.2 |
+| **L7** | 3.0b-19 | HPACK y HTTP/2 | L4, L5 |
 | **L8** | 3.0b-20 | TLS con el proveedor, sobre el ring | L4, LO |
-| **L9** | 3.0b-21 | WebSocket sobre el I/O nuevo | L4, L5, LO |
+| **L9** | 3.0b-21 | WebSocket sobre el I/O nuevo | L4, L5 |
 | **Release** | → 3.0 | §2 | 2.1 en `master` |
 
 **Fuera de la meta:** la implementación mayor de game (los `GameSettings` de la aplicación, un lobby sobre el loop)
@@ -686,7 +687,7 @@ pool y lo rápido se declara «loop» (el default cambia en L5); el kernel míni
 - **Las pruebas:** las unidades del anillo y de los dos backends, el eje del backend en las suites, la inyección de
   fallos de `syscall ()`, y `benchmarks/flood` (un cliente de carga por eventos con pipelining).
 
-#### 4.4.2 Lo que pasa a la beta de optimización (3.0b-17)
+#### 4.4.2 Lo que pasa a la beta de optimización
 
 L4 se cerró con la 3.0b-11 (decisión del 2026-11-18): lo que era su segunda parte se mide y se decide en la beta de
 optimización (§4.5.3), después de L5.
@@ -782,13 +783,14 @@ Hecha (2026-11-18):
   con nombre viejo), y el `mkdir` del directorio de los uploads de una petición, que todavía corre en su loop.
 - **pycerver `labs`** se rehace en su sesión, con la lista de lo que cambia para los bindings.
 
-#### 4.5.3 LO — La optimización (3.0b-17)
+#### 4.5.3 LO — La optimización
 
 Una beta dedicada, sin funciones nuevas (decisión del usuario, 2026-11-18): se mide todo y se decide la
 implementación de máximo rendimiento. El 2026-11-23 el usuario la movió a la 3.0b-15: la 3.0b-14 cierra antes lo
 que L5 dejó (§4.5.4), para medir sobre la API terminada; el 2026-12-02 pasó a la 3.0b-16, detrás de la sincronía
 con el core de la 2.0 (§4.5.5), y el 2026-12-16 a la 3.0b-17, detrás de los arreglos (§4.5.6), cuando haya una
-máquina dedicada para medir.
+máquina dedicada para medir. El 2026-12-21 salió del periodo: la 3.0b-17 es L6a (§4.6), y la optimización va después
+de L9 y de L7, que ya no la esperan (§4), con su número por definir; L8 sí la espera.
 
 - **La holgura de las asignaciones por conexión** de `test/performance.sh` (el extra de 13 a 102 por 1 024
   requests, igual en GET, POST y bearer): se mide de dónde sale y se fija con su causa.
@@ -876,18 +878,32 @@ fuzzer `pipeline`).
 
 ### 4.6 L6 — SHA-1, SHA-256, base64 y deflate propios
 
-- **SHA-1 y SHA-256 propios** (FIPS 180-4): SHA-1 solo para el accept de WebSocket (RFC 6455), SHA-256 para los ids
-  de sesión y los lobbies; los vectores del NIST y el proveedor como oráculo en los tests. Se quita `utils/sha256.c`
-  (sha-2).
-- **base64 y base64url propios** (RFC 4648), escalar y SIMD (AVX2, NEON), con el base64url canónico de la 2.0b-67
-  y fuzz diferencial contra el código actual. Se quita el código de fastbase64 de `utils/base64.c`.
+**L6a, hecho en la 3.0b-17:**
+
+- **SHA-1 y SHA-256 propios** (FIPS 180-4), en `cerver/crypto/` (`hash.c`, `sha1.c`, `sha256.c`): en una llamada o
+  por partes, con el kernel escalar o con las instrucciones SHA del procesador (las extensiones de x86_64, las de
+  ARMv8), elegido al primer uso. SHA-1 solo para el accept de WebSocket (RFC 6455), SHA-256 para los lobbies; los ids
+  de sesión usan `cerver_crypto_hex ()`. Los vectores del NIST (CAVP) en `test/conformance/hash.c` y OpenSSL como
+  oráculo en `test/fuzz/differential/hash.c`. Se quitaron `utils/sha256.c` (sha-2) y el SHA-1 del proveedor.
+- **base64 y base64url propios** (RFC 4648), en `utils/base64.c`: el escalar, que valida y termina, y los vectores
+  (AVX2, NEON), que solo toman grupos completos. Los dos son canónicos estrictos, como el base64url de la 2.0b-67;
+  fuzz diferencial contra OpenSSL y contra el base64 de la 3.0b-16. Se quitó el código de fastbase64.
+- Se cerró por corrección: la velocidad se midió solo como referencia (`benchmarks/competitors/`), y lo que falte
+  contra aklomp y simdutf es de LO.
+
+**L6b, lo que falta:**
 - **Inflate y deflate propios (RFC 1951)**, con gzip (RFC 1952) para las respuestas y permessage-deflate (RFC 7692)
   para WebSocket:
   - con ventana y contexto por conexión;
   - inflate con límite de salida contra las bombas.
 - **Las pruebas:** fuzz diferencial contra zlib, en las dos direcciones; los casos de autobahn 12.x y 13.x.
 - **Contra quién:** zlib, zlib-ng y libdeflate.
-- **Al cerrar:** zlib deja de ser una dependencia, y las filas de sha-2 y de fastbase64 salen de `thirdparty.md`.
+- **Al cerrar:** zlib deja de ser una dependencia. Las filas de sha-2 y de fastbase64 ya salieron de `thirdparty.md`
+  (3.0b-17). **Queda la revisión de origen de todo el árbol** (§3): al auditar la 3.0b-17 se encontró que
+  `threads/bsem.c` viene de C-Thread-Pool (MIT) y que su aviso se había quitado en 2020; ya está en `thirdparty.md`.
+  Se revisaron con la historia `threads/thpool.c` (vino de C-Thread-Pool y hoy está reescrito) y `collections/avl.c`
+  y `collections/htab.c` (su origen no se pudo determinar; del árbol AVL sigue parte del código inicial). Falta el
+  resto del árbol.
 - **Contra quién**, también: el base64 de aklomp y el de simdutf; el SHA del proveedor.
 
 ### 4.7 L7 — HPACK y HTTP/2

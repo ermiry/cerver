@@ -54,7 +54,7 @@ jobs:
           retention-days: 7
 
   conformance-sanitizers:
-    name: Cerver JSON & JWT conformance with the sanitizers
+    name: Cerver JSON, JWT, hash & base64 conformance with the sanitizers
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -70,6 +70,18 @@ jobs:
           SANITIZER: address,undefined
           BUILD: 0
         run: bash test/conformance/jwt.sh
+
+      - name: Hash
+        env:
+          SANITIZER: address,undefined
+          BUILD: 0
+        run: bash test/conformance/hash.sh
+
+      - name: Base64
+        env:
+          SANITIZER: address,undefined
+          BUILD: 0
+        run: bash test/conformance/base64.sh
 
   units-thread:
     name: Cerver in process tests with thread sanitizer
@@ -210,7 +222,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [request, lenient, pipeline, loop, multipart, llhttp, parts, url, json, number, writer, scan, jwt, jwk, differential, tree, receive, packet, client, file, datagram, address, serializer, game, frame, handshake]
+        target: [request, lenient, pipeline, loop, multipart, llhttp, parts, url, json, number, writer, scan, jwt, jwk, differential, hash, differential-hash, base64, differential-base64, tree, receive, packet, client, file, datagram, address, serializer, game, frame, handshake]
     steps:
       - name: Checkout
         uses: actions/checkout@v6

@@ -75,7 +75,7 @@ static CryptoBytes crypto_jwk_member (CryptoJwk *jwk, const char *name) {
 	size_t size = 0;
 	if (
 		cerver_json_is_string (member)
-		&& !base64url_decode (
+		&& !cerver_base64url_decode (
 			jwk->decoded, &size, cerver_json_string_value (member), cerver_json_string_length (member)
 		)
 	) {

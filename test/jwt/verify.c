@@ -54,8 +54,8 @@
 
 // a signature with one byte more than the largest one, in base64url, and one with many times its bytes:
 // decoded into the buffer of a signature, it would be written over the stack of the call
-#define VERIFY_TEST_LONG_SIGNATURE_LENGTH	base64url_encode_length (CERVER_CRYPTO_SIGNATURE_SIZE_MAX + 1)
-#define VERIFY_TEST_HUGE_SIGNATURE_LENGTH	base64url_encode_length (CERVER_CRYPTO_SIGNATURE_SIZE_MAX << 5)
+#define VERIFY_TEST_LONG_SIGNATURE_LENGTH	cerver_base64url_encode_length (CERVER_CRYPTO_SIGNATURE_SIZE_MAX + 1)
+#define VERIFY_TEST_HUGE_SIGNATURE_LENGTH	cerver_base64url_encode_length (CERVER_CRYPTO_SIGNATURE_SIZE_MAX << 5)
 
 // a whole group of base64url, three bytes, and its characters
 #define VERIFY_TEST_GROUP					"AAAA"
@@ -130,12 +130,12 @@ static char *verify_test_forge_encoded (const char *parts) {
 	cerver_crypto_key_delete (key);
 
 	const size_t length = strlen (parts);
-	char *token = (char *) calloc (length + base64url_encode_length (size) + sizeof ("."), sizeof (char));
+	char *token = (char *) calloc (length + cerver_base64url_encode_length (size) + sizeof ("."), sizeof (char));
 	test_check_ptr (token);
 
 	(void) memcpy (token, parts, length);
 	token[length] = '.';
-	(void) base64url_encode (token + length + 1, signature, size);
+	(void) cerver_base64url_encode (token + length + 1, signature, size);
 
 	return token;
 
@@ -568,7 +568,7 @@ static void verify_test_header_padded (const size_t header_size, const CerverJwt
 static void test_verify_header_size (void) {
 
 	test_check_unsigned_eq (
-		base64url_encode_length (VERIFY_TEST_HEADER_SIZE_MAX), CERVER_JWT_HEADER_SIZE_MAX,
+		cerver_base64url_encode_length (VERIFY_TEST_HEADER_SIZE_MAX), CERVER_JWT_HEADER_SIZE_MAX,
 		"the header of the test is not the longest one"
 	);
 
@@ -867,7 +867,7 @@ static void test_verify_signature (void) {
 	test_check_ptr (large);
 
 	(void) memcpy (large, token, signature);
-	(void) memset (large + signature, 'A', base64url_encode_length (CERVER_CRYPTO_SIGNATURE_SIZE_MAX));
+	(void) memset (large + signature, 'A', cerver_base64url_encode_length (CERVER_CRYPTO_SIGNATURE_SIZE_MAX));
 	test_check_int_eq (verify_test (verify_test_key, large, NULL), CERVER_JWT_ERROR_SIGNATURE, NULL);
 
 	(void) memset (large + signature, 'A', VERIFY_TEST_LONG_SIGNATURE_LENGTH);

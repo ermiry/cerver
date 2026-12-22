@@ -573,8 +573,11 @@ REFERENCESSRC	:= $(REFERENCES)/llhttp/src/api.c $(REFERENCES)/llhttp/src/http.c 
 REFERENCESFLAGS	:= -x c -w
 
 conformance:
-	$(MAKE) ./$(TESTBUILD)/conformance/json.$(OBJEXT) ./$(TESTBUILD)/conformance/jwt.$(OBJEXT)
+	$(MAKE) ./$(TESTBUILD)/conformance/base64.$(OBJEXT) ./$(TESTBUILD)/conformance/hash.$(OBJEXT) \
+		./$(TESTBUILD)/conformance/json.$(OBJEXT) ./$(TESTBUILD)/conformance/jwt.$(OBJEXT)
 	@mkdir -p ./$(TESTTARGET)/conformance
+	$(CC) $(TESTINC) ./$(TESTBUILD)/conformance/base64.$(OBJEXT) -o ./$(TESTTARGET)/conformance/base64 $(TESTLIBS)
+	$(CC) $(TESTINC) ./$(TESTBUILD)/conformance/hash.$(OBJEXT) -o ./$(TESTTARGET)/conformance/hash $(TESTLIBS)
 	$(CC) $(TESTINC) ./$(TESTBUILD)/conformance/json.$(OBJEXT) -o ./$(TESTTARGET)/conformance/json $(TESTLIBS)
 	$(CC) $(TESTINC) ./$(TESTBUILD)/conformance/jwt.$(OBJEXT) -o ./$(TESTTARGET)/conformance/jwt $(TESTLIBS)
 ifneq ($(REFERENCES),)
@@ -644,6 +647,7 @@ bench: $(BENCHOBJS)
 	$(CC) $(BENCHINC) ./$(BENCHBUILD)/base64.o -o ./$(BENCHTARGET)/base64 $(BENCHLIBS)
 	$(CC) $(BENCHINC) ./$(BENCHBUILD)/frames.o -o ./$(BENCHTARGET)/frames $(BENCHLIBS)
 	$(CC) $(BENCHINC) ./$(BENCHBUILD)/handler.o -o ./$(BENCHTARGET)/handler $(BENCHLIBS)
+	$(CC) $(BENCHINC) ./$(BENCHBUILD)/hash.o -o ./$(BENCHTARGET)/hash $(BENCHLIBS)
 	$(CC) $(BENCHINC) ./$(BENCHBUILD)/web.o -o ./$(BENCHTARGET)/web $(BENCHLIBS)
 
 # matches real routes with the matcher of 2.0b-58 and with the routes tree
@@ -703,12 +707,25 @@ endif
 
 # the target that gives every token to the JWT of cerver and to the libjwt of the system,
 # built only where it is installed: make TYPE=test CC=clang differential
+# the one of the hashes compares them with OpenSSL, and the one of base64 also with the base64 of the 3.0b-16,
+# so it is built only with its code (REFERENCES)
 DIFFERENTIALDIR	:= $(FUZZDIR)/differential
 DIFFERENTIALLIBS	:= -l jwt
+
+OLDBASE64INC	:= -I $(REFERENCES)/cerver/include -I $(INCDIR)
+OLDBASE64SRC	:= $(REFERENCES)/cerver/src/cerver/utils/base64.c
+OLDBASE64OBJ	:= ./$(FUZZBUILD)/old/base64.$(OBJEXT)
 
 differential: $(FUZZLIBOBJS)
 	@mkdir -p ./$(FUZZTARGET)
 	$(CC) $(FUZZFLAGS) $(FUZZINC) $(DIFFERENTIALDIR)/jwt.$(SRCEXT) $(FUZZLIBOBJS) -o ./$(FUZZTARGET)/differential $(FUZZLIBS) $(DIFFERENTIALLIBS)
+	$(CC) $(FUZZFLAGS) $(FUZZINC) $(DIFFERENTIALDIR)/hash.$(SRCEXT) $(FUZZLIBOBJS) -o ./$(FUZZTARGET)/differential-hash $(FUZZLIBS)
+ifneq ($(REFERENCES),)
+	@mkdir -p $(dir $(OLDBASE64OBJ))
+	$(CC) $(FUZZLIBFLAGS) $(REFERENCESFLAGS) $(OLDBASE64INC) -c $(OLDBASE64SRC) -o $(OLDBASE64OBJ)
+	$(CC) $(FUZZFLAGS) $(FUZZINC) $(DIFFERENTIALDIR)/base64.$(SRCEXT) $(OLDBASE64OBJ) $(FUZZLIBOBJS) \
+		-o ./$(FUZZTARGET)/differential-base64 $(FUZZLIBS)
+endif
 
 $(FUZZBUILD)/%.$(OBJEXT): $(SRCDIR)/%.$(SRCEXT)
 	@mkdir -p $(dir $@)
