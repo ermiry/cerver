@@ -72,7 +72,7 @@
 #define DISCONNECT_HEADERS_TIMEOUT			8000
 
 // secs, a client that stops reading its response
-#define DISCONNECT_SEND_TIMEOUT				1
+#define DISCONNECT_SEND_TIMEOUT				4
 
 // valgrind runs one thread at a time, so a client that reads a large response
 // can wait longer than the send timeout for its turn, and since the 2.0b-66
@@ -1446,6 +1446,7 @@ static DisconnectOptions disconnect_options_default (void) {
 }
 
 // a sanitizer or a loaded machine makes the reads of a half-close client slower, the timeout grows with the scale
+// (with 1 second and less than half of a cpu, a half-close client only got a part of a compressed response)
 static unsigned int disconnect_send_timeout (void) {
 
 	return disconnect_under_valgrind () ?
