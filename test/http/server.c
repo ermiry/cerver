@@ -782,6 +782,9 @@ typedef struct ServerTestOptions {
 	// the max body size of its requests, 0 keeps the default
 	size_t max_body_size;
 
+	// the files of its requests stay when they are done
+	bool keep_uploads;
+
 	// what only a cerver with event loops uses:
 	// the secs that a request waits for a place in the thpool, a negative value keeps the default
 	int overload_wait_timeout;
@@ -818,6 +821,7 @@ static ServerTestOptions server_test_options_default (void) {
 		server_test_handler_type,
 		0,
 		NULL, 0,
+		false,
 		SERVER_TEST_DEFAULT_WAIT_TIMEOUT, 0, 0
 	};
 
@@ -1070,6 +1074,8 @@ static Cerver *server_test_cerver_create (
 	http_cerver_set_keep_alive (http_cerver, false);
 
 	server_test_routes (http_cerver);
+
+	if (options->keep_uploads) http_cerver_set_uploads_delete_when_done (http_cerver, false);
 
 	return cerver;
 
@@ -1459,8 +1465,11 @@ static void test_server_huge_body (void) {
 	server_test_expect (fd, status_ok);
 	(void) close (fd);
 
+	server_test_stop (server);
+
 	// half of the body
-	http_cerver_set_max_body_size ((HttpCerver *) server->cerver->cerver_data, server_test_huge_size >> 1);
+	options.max_body_size = server_test_huge_size >> 1;
+	server = server_test_start (&options);
 
 	fd = server_test_connect (server->port);
 	server_test_huge_headers (fd);
@@ -3124,9 +3133,8 @@ static void test_server_events_rejected_uploads (void) {
 
 	ServerTestOptions options = server_test_options_default ();
 	options.overload_wait_timeout = SERVER_TEST_WAIT_TIMEOUT;
+	options.keep_uploads = true;
 	ServerTest *server = server_test_start (&options);
-
-	http_cerver_set_uploads_delete_when_done ((HttpCerver *) server->cerver->cerver_data, false);
 
 	// the file of a request that is handled stays
 	server_test_request (server->port, upload_request, status_ok);
