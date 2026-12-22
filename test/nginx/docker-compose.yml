@@ -60,6 +60,7 @@ services:
 
   nginx:
     image: ${NGINX_IMAGE:-nginx:1.31.6-alpine}
+    # nginx ends when it does not find the name of an instance, the second ones only exist in their profiles
     depends_on:
       cerver:
         condition: service_started
@@ -68,6 +69,9 @@ services:
         required: false
       cerver-disconnect:
         condition: service_started
+      cerver-disconnect-2:
+        condition: service_started
+        required: false
       cerver-websocket:
         condition: service_started
     sysctls:
