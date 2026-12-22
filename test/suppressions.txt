@@ -11,6 +11,6 @@ scan-build src/cerver/http/json/json.c core.NonNullParamChecker
 clang-tidy src/cerver/system/system.c cert-err34-c
 clang-tidy src/cerver/utils/utils.c cert-msc30-c
 cppcheck src/cerver/threads/jobs.c autoVariables
-gcc src/cerver/core/start.c analyzer-fd-leak
+gcc src/cerver/core/listener.c analyzer-fd-leak
 gcc src/cerver/game/lobby.c analyzer-use-after-free
 scan-build src/cerver/game/lobby.c unix.Malloc

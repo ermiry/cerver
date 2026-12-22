@@ -205,7 +205,7 @@ CERVER_EXPORT void http_cerver_routes_print (
  * @brief Returns the compiled endpoints as a json string.
  *
  * The json is `{"n_endpoints": N, "endpoints": [{"method", "path", "auth", "modifier", "compatibility", "cors",
- * "etag", "compression"}]}`.
+ * "etag", "compression", "listener"}]}`, where only the endpoints that are served in one listener have its `listener`.
  *
  * @param[in] http_cerver the HttpCerver
  * @return the json, deleted with http_cerver_routes_json_delete (); NULL if the routes are not compiled

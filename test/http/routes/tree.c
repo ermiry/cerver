@@ -4,6 +4,9 @@
 
 #include <cerver/collections/dlist.h>
 
+#include <cerver/core/cerver.h>
+#include <cerver/core/listener.h>
+
 #include <cerver/http/core/admin.h>
 #include <cerver/http/core/handler.h>
 #include <cerver/http/core/http.h>
@@ -931,6 +934,255 @@ static void test_tree_json (void) {
 
 }
 
+// the node that matched the path in the listener, NULL if it does not serve the path
+static const HttpRouteNode *test_tree_match_listener (
+	const HttpCerver *http_cerver, const char *path, const u32 listener, bool *hidden
+) {
+
+	HttpRequestParam params[HTTP_TREE_DEFAULT_MAX_PARAMS];
+	HttpRouteMatch match = { NULL, 0 };
+
+	*hidden = false;
+	const bool found = http_tree_match_listener (
+		http_cerver->tree, path, strlen (path), listener, params, &match, hidden
+	);
+
+	test_check (found == (match.node != NULL), NULL);
+
+	return match.node;
+
+}
+
+static HttpCerver *test_tree_listeners_cerver (Cerver **cerver, u32 *internal, u32 *other) {
+
+	*cerver = cerver_create_web ("test-tree-listeners", 8080, 2);
+	test_check_ptr (*cerver);
+
+	test_check_unsigned_eq (cerver_listener_add (*cerver, NULL, 8081, internal), 0, NULL);
+	test_check_unsigned_eq (cerver_listener_add (*cerver, NULL, 8082, other), 0, NULL);
+
+	return (HttpCerver *) (*cerver)->cerver_data;
+
+}
+
+// the listener is inherited, the nearest group that set it is the one that counts
+static void test_tree_listeners_inheritance (void) {
+
+	Cerver *cerver = NULL;
+	u32 internal = 0;
+	u32 other = 0;
+	HttpCerver *http_cerver = test_tree_listeners_cerver (&cerver, &internal, &other);
+
+	HttpGroup *group = http_cerver_group_create (http_cerver, "internal");
+	http_group_set_listener (group, internal);
+	http_group_set_listener (NULL, internal);
+
+	HttpGroup *inherited = http_group_create (group, "inherited");
+	HttpGroup *replaced = http_group_create (group, "replaced");
+	http_group_set_listener (replaced, other);
+
+	test_check_ptr (http_group_get (group, "", test_tree_handler));
+	test_check_ptr (http_group_get (inherited, "", test_tree_handler));
+	test_check_ptr (http_group_get (replaced, "", test_tree_handler));
+
+	test_check_unsigned_eq (http_cerver_routes_compile (http_cerver), 0, NULL);
+
+	bool hidden = false;
+	test_check_ptr (test_tree_match_listener (http_cerver, "/internal", internal, &hidden));
+	test_check_false (hidden);
+	test_check_ptr (test_tree_match_listener (http_cerver, "/internal/inherited", internal, &hidden));
+	test_check_ptr (test_tree_match_listener (http_cerver, "/internal/replaced", other, &hidden));
+
+	test_check_null_ptr (test_tree_match_listener (http_cerver, "/internal", CERVER_LISTENER_MAIN, &hidden));
+	test_check_true (hidden);
+	test_check_null_ptr (test_tree_match_listener (http_cerver, "/internal/inherited", other, &hidden));
+	test_check_true (hidden);
+	test_check_null_ptr (test_tree_match_listener (http_cerver, "/internal/replaced", internal, &hidden));
+	test_check_true (hidden);
+
+	// a path that no listener serves is not hidden, and neither is one of a listener that does not exist served
+	test_check_null_ptr (test_tree_match_listener (http_cerver, "/missing", internal, &hidden));
+	test_check_false (hidden);
+	test_check_null_ptr (test_tree_match_listener (http_cerver, "/internal", other + 1, &hidden));
+	test_check_true (hidden);
+
+	// the match without a listener finds every route
+	HttpRequestParam params[HTTP_TREE_DEFAULT_MAX_PARAMS];
+	test_check_ptr (test_tree_match (http_cerver, REQUEST_METHOD_GET, "/internal/replaced", params, NULL));
+
+	cerver_delete (cerver);
+
+}
+
+// a route that is hidden in a listener does not hide the param nor the wildcard that also match its path
+static void test_tree_listeners_backtracking (void) {
+
+	Cerver *cerver = NULL;
+	u32 internal = 0;
+	u32 other = 0;
+	HttpCerver *http_cerver = test_tree_listeners_cerver (&cerver, &internal, &other);
+
+	HttpGroup *group = http_cerver_group_create (http_cerver, NULL);
+	http_group_set_listener (group, internal);
+	const HttpEndpoint *root = http_group_root_add (group, REQUEST_METHOD_GET, test_tree_handler);
+	const HttpEndpoint *metrics = http_group_get (group, "items/metrics", test_tree_handler);
+	const HttpEndpoint *deep = http_group_get (group, "items/deep/metrics", test_tree_handler);
+
+	HttpGroup *everywhere = http_cerver_group_create (http_cerver, "items");
+	const HttpEndpoint *param = http_group_get (everywhere, ":id", test_tree_handler);
+	const HttpEndpoint *wildcard = http_group_get (everywhere, "*path", test_tree_handler);
+
+	test_check_unsigned_eq (http_cerver_routes_compile (http_cerver), 0, NULL);
+
+	bool hidden = false;
+	const HttpRouteNode *node = test_tree_match_listener (http_cerver, "/items/metrics", internal, &hidden);
+	test_check_ptr (node);
+	test_check_ptr_eq (node->endpoints[REQUEST_METHOD_GET], metrics);
+
+	node = test_tree_match_listener (http_cerver, "/items/metrics", other, &hidden);
+	test_check_ptr (node);
+	test_check_ptr_eq (node->endpoints[REQUEST_METHOD_GET], param);
+
+	node = test_tree_match_listener (http_cerver, "/items/deep/metrics", internal, &hidden);
+	test_check_ptr (node);
+	test_check_ptr_eq (node->endpoints[REQUEST_METHOD_GET], deep);
+
+	node = test_tree_match_listener (http_cerver, "/items/deep/metrics", other, &hidden);
+	test_check_ptr (node);
+	test_check_ptr_eq (node->endpoints[REQUEST_METHOD_GET], wildcard);
+
+	node = test_tree_match_listener (http_cerver, "/", internal, &hidden);
+	test_check_ptr (node);
+	test_check_ptr_eq (node->endpoints[REQUEST_METHOD_GET], root);
+	test_check_null_ptr (test_tree_match_listener (http_cerver, "/", other, &hidden));
+	test_check_true (hidden);
+
+	cerver_delete (cerver);
+
+}
+
+// the methods of a path can be in different listeners, each one has its own Allow header
+static void test_tree_listeners_methods (void) {
+
+	Cerver *cerver = NULL;
+	u32 internal = 0;
+	u32 other = 0;
+	HttpCerver *http_cerver = test_tree_listeners_cerver (&cerver, &internal, &other);
+
+	HttpGroup *everywhere = http_cerver_group_create (http_cerver, "items");
+	test_check_ptr (http_group_get (everywhere, "", test_tree_handler));
+
+	HttpGroup *group = http_cerver_group_create (http_cerver, "items");
+	http_group_set_listener (group, internal);
+	http_group_set_cors (group, true);
+	test_check_ptr (http_group_post (group, "", test_tree_handler));
+
+	test_check_unsigned_eq (http_cerver_routes_compile (http_cerver), 0, NULL);
+
+	bool hidden = false;
+	const HttpRouteNode *node = test_tree_match_listener (http_cerver, "/items", other, &hidden);
+	test_check_ptr (node);
+	test_check_true (node->limited);
+	test_check_unsigned_eq (node->n_listeners, 3, NULL);
+
+	test_check_str_eq (node->listeners[other].allow, "GET, HEAD, OPTIONS", NULL);
+	test_check_false (node->listeners[other].cors);
+	test_check_str_eq (node->listeners[internal].allow, node->allow, NULL);
+	test_check_true (node->listeners[internal].cors);
+
+	// the routes can be compiled again
+	test_check_unsigned_eq (http_cerver_routes_compile (http_cerver), 0, NULL);
+
+	cerver_delete (cerver);
+
+}
+
+static void test_tree_listeners_errors (void) {
+
+	Cerver *cerver = NULL;
+	u32 internal = 0;
+	u32 other = 0;
+	HttpCerver *http_cerver = test_tree_listeners_cerver (&cerver, &internal, &other);
+
+	// a listener that does not exist stops the cerver
+	HttpGroup *group = http_cerver_group_create (http_cerver, "missing");
+	http_group_set_listener (group, other + 1);
+	test_check_unsigned_eq (http_cerver_routes_compile (http_cerver), 1, NULL);
+	test_check_str_eq (
+		http_cerver_routes_error (http_cerver), "group \"/missing\" - the listener 3 does not exist", NULL
+	);
+
+	cerver_delete (cerver);
+
+	// there is only one tree, so the same method of a path is a conflict also in other listener
+	http_cerver = test_tree_listeners_cerver (&cerver, &internal, &other);
+
+	group = http_cerver_group_create (http_cerver, "items");
+	http_group_set_listener (group, internal);
+	test_check_ptr (http_group_get (group, "", test_tree_handler));
+
+	group = http_cerver_group_create (http_cerver, "items");
+	http_group_set_listener (group, other);
+	test_check_ptr (http_group_get (group, "", test_tree_handler));
+
+	test_check_unsigned_eq (http_cerver_routes_compile (http_cerver), 1, NULL);
+
+	cerver_delete (cerver);
+
+	// without a cerver there is only the main one
+	http_cerver = test_tree_cerver ();
+
+	group = http_cerver_group_create (http_cerver, "main");
+	http_group_set_listener (group, CERVER_LISTENER_MAIN);
+	test_check_ptr (http_group_get (group, "", test_tree_handler));
+	test_check_unsigned_eq (http_cerver_routes_compile (http_cerver), 0, NULL);
+
+	http_cerver_delete (http_cerver);
+
+}
+
+// only the endpoints that are served in one listener have it in the json
+static void test_tree_listeners_json (void) {
+
+	Cerver *cerver = NULL;
+	u32 internal = 0;
+	u32 other = 0;
+	HttpCerver *http_cerver = test_tree_listeners_cerver (&cerver, &internal, &other);
+
+	HttpGroup *group = http_cerver_group_create (http_cerver, "internal");
+	http_group_set_listener (group, internal);
+	test_check_ptr (http_group_get (group, "", test_tree_handler));
+
+	HttpGroup *everywhere = http_cerver_group_create (http_cerver, "everywhere");
+	test_check_ptr (http_group_get (everywhere, "", test_tree_handler));
+
+	test_check_unsigned_eq (http_cerver_routes_compile (http_cerver), 0, NULL);
+	http_cerver_routes_print (http_cerver);
+
+	char *json_string = http_cerver_routes_generate_json (http_cerver);
+	test_check_ptr (json_string);
+
+	json_error_t error = CERVER_ZERO_INITIALIZER;
+	json_t *json = json_loads (json_string, 0, &error);
+	test_check_ptr (json);
+
+	const json_t *endpoints = json_object_get (json, "endpoints");
+
+	const json_t *limited = test_tree_json_endpoint (endpoints, "GET", "/internal");
+	test_check_ptr (limited);
+	test_check_unsigned_eq (json_integer_value (json_object_get (limited, "listener")), internal, NULL);
+
+	const json_t *served = test_tree_json_endpoint (endpoints, "GET", "/everywhere");
+	test_check_ptr (served);
+	test_check_null_ptr (json_object_get (served, "listener"));
+
+	json_decref (json);
+	http_cerver_routes_json_delete (json_string);
+
+	cerver_delete (cerver);
+
+}
+
 static bool test_tree_fuzz_is_registered (
 	char routes[TEST_TREE_FUZZ_ROUTES][TEST_TREE_PATH_SIZE], const size_t n_routes, const char *url
 ) {
@@ -1061,6 +1313,11 @@ void http_tests_tree (void) {
 	test_tree_group_root ();
 	test_tree_admin_groups ();
 	test_tree_json ();
+	test_tree_listeners_inheritance ();
+	test_tree_listeners_backtracking ();
+	test_tree_listeners_methods ();
+	test_tree_listeners_errors ();
+	test_tree_listeners_json ();
 	test_tree_fuzz ();
 	test_tree_custom_data_replaced ();
 

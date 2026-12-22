@@ -135,10 +135,11 @@ typedef enum MultiPartHeader {
 /**
  * @brief A text of a part that grows in the arena of its request, without a fixed size.
  *
- * It is limited only by the max body size of the request.
+ * The headers of a part, and its filename that is taken from them, are limited by http_cerver_set_max_header_size ()
+ * (since 2.0b-83); its value is limited only by the max body size of the request.
  *
- * @warning It can take in memory up to the max body size of the request, #HTTP_CERVER_DEFAULT_MAX_BODY_SIZE (512 MB)
- * by default: a server that does not need it lowers it with http_cerver_set_max_body_size ().
+ * @warning A value can take in memory up to the max body size of the request, #HTTP_CERVER_DEFAULT_MAX_BODY_SIZE
+ * (512 MB) by default: a server that does not need it lowers it with http_cerver_set_max_body_size ().
  * @since 2.0b-82
  */
 typedef struct MultiPartText {
@@ -165,7 +166,7 @@ struct _MultiPart {
 	/**
 	 * @brief The headers of the part, by MultiPartHeader, that live in the arena of the request.
 	 *
-	 * @warning Each one can take in memory up to the max body size of the request (see MultiPartText).
+	 * All of them are limited together by http_cerver_set_max_header_size ().
 	 */
 	MultiPartText headers[MULTI_PART_HEADERS_SIZE];
 
@@ -189,8 +190,7 @@ struct _MultiPart {
 	 * @brief The sanitized original filename, that lives in the arena of the request.
 	 *
 	 * It is whole; only the name of the saved file is shortened to fit in #HTTP_MULTI_PART_SAVED_NAME_MAX_SIZE.
-	 *
-	 * @warning It can take in memory up to the max body size of the request (see MultiPartText).
+	 * It is limited as the headers of the part are, by http_cerver_set_max_header_size ().
 	 */
 	MultiPartText filename;
 
@@ -341,8 +341,8 @@ CERVER_PUBLIC int http_multi_part_get_original_filename_len (
  * @return the filename, that belongs to the part and lives until its request ends; empty if it has none
  * @note The filename is whole (since 2.0b-82, it was cut at #HTTP_MULTI_PART_FILENAME_SIZE - 1 bytes); only the name
  * of the saved file is shortened to fit in #HTTP_MULTI_PART_SAVED_NAME_MAX_SIZE, keeping an extension of up to
- * #HTTP_MULTI_PART_SAVED_EXTENSION_MAX_SIZE bytes.
- * @warning It can take in memory up to the max body size of the request (see MultiPartText).
+ * #HTTP_MULTI_PART_SAVED_EXTENSION_MAX_SIZE bytes. It is limited as the headers of the part are, by
+ * http_cerver_set_max_header_size ().
  */
 CERVER_PUBLIC const char *http_multi_part_get_filename (
 	const MultiPart *multi_part

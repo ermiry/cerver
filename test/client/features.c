@@ -81,6 +81,9 @@ typedef struct FeaturesCerver {
 	// the cerver binds this address, NULL for every address
 	const char *bind_address;
 
+	// the credentials that it takes as objects, NULL for their bytes
+	const SerializerSchema *auth_schema;
+
 } FeaturesCerver;
 
 static u16 features_port = FEATURES_PORT_BASE;
@@ -241,6 +244,7 @@ static void features_cerver_start_with (
 	cerver_set_app_handlers (features->cerver, app_handler, NULL);
 
 	if (sessions) features_cerver_sessions (features->cerver);
+	if (features->auth_schema) cerver_set_auth_schema (features->cerver, features->auth_schema);
 
 	(void) cerver_event_register (
 		features->cerver, CERVER_EVENT_STARTED,
@@ -915,8 +919,8 @@ static void test_features_auth_schema (void) {
 	const u16 port = features_port++;
 
 	FeaturesCerver features = CERVER_ZERO_INITIALIZER;
+	features.auth_schema = &credentials_schema;
 	features_cerver_start_with (&features, port, true);
-	cerver_set_auth_schema (features.cerver, &credentials_schema);
 
 	Credentials *credentials = credentials_new (FEATURES_USERNAME, FEATURES_PASSWORD);
 	test_check_ptr (credentials);

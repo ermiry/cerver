@@ -240,6 +240,8 @@ static void http_receive_init (HttpReceive *http_receive) {
 		http_receive->send_deadline_set = false;
 
 		http_receive->client_state = HTTP_CLIENT_STATE_CONNECTED;
+
+		http_receive->part_header_size = 0;
 	}
 
 }
@@ -520,11 +522,35 @@ bool http_receive_is_head (
 
 }
 
+// the listener that accepted the connection of the request
+static u32 http_receive_get_listener (const HttpReceive *http_receive) {
+
+	return connection_get_listener (http_receive->cr ? http_receive->cr->connection : NULL);
+
+}
+
+// the node that matched is served in the listener of the request
+static const char *http_receive_node_allow (const HttpReceive *http_receive) {
+
+	const HttpRouteNode *node = http_receive->node;
+
+	return node->limited ? node->listeners[http_receive_get_listener (http_receive)].allow : node->allow;
+
+}
+
+static bool http_receive_node_cors (const HttpReceive *http_receive) {
+
+	const HttpRouteNode *node = http_receive->node;
+
+	return node->limited ? node->listeners[http_receive_get_listener (http_receive)].cors : node->cors;
+
+}
+
 const char *http_receive_get_allow (
 	const HttpReceive *http_receive
 ) {
 
-	return (http_receive && http_receive->node) ? http_receive->node->allow : NULL;
+	return (http_receive && http_receive->node) ? http_receive_node_allow (http_receive) : NULL;
 
 }
 
@@ -733,6 +759,15 @@ static void http_receive_handle_catch_all (
 
 		CERVER_STATS_ADD (http_cerver->n_catch_all_requests, 1);
 	}
+
+}
+
+// a route that is only served in other listeners is never answered with the catch all route
+static void http_receive_handle_not_found (HttpReceive *http_receive) {
+
+	http_receive->receive_status = HTTP_RECEIVE_STATUS_UNHANDLED;
+
+	http_receive->http_cerver->not_found (http_receive, http_receive->request);
 
 }
 
@@ -966,10 +1001,11 @@ static bool http_receive_handle_authenticate (
 }
 
 // matches the request's path with the routes tree, with the trailing slash policy
-// redirect is set when the path only matches without its trailing slash
+// redirect is set when the path only matches without its trailing slash,
+// and hidden when a route that matches is only served in other listeners
 static bool http_receive_select_node (
-	const HttpTree *tree, const HttpRequest *request,
-	HttpRequestParam *params, HttpRouteMatch *match, bool *redirect
+	const HttpTree *tree, const HttpRequest *request, const u32 listener,
+	HttpRequestParam *params, HttpRouteMatch *match, bool *redirect, bool *hidden
 ) {
 
 	const char *path = request->url->str;
@@ -980,17 +1016,21 @@ static bool http_receive_select_node (
 
 	switch (tree->trailing_slash) {
 		case HTTP_TRAILING_SLASH_TOLERANT:
-			found = http_tree_match (tree, path, trailing ? path_len - 1 : path_len, params, match);
+			found = http_tree_match_listener (
+				tree, path, trailing ? path_len - 1 : path_len, listener, params, match, hidden
+			);
 			break;
 
 		case HTTP_TRAILING_SLASH_REDIRECT:
-			found = http_tree_match (tree, path, path_len, params, match);
-			*redirect = !found && trailing && http_tree_match (tree, path, path_len - 1, params, match);
+			found = http_tree_match_listener (tree, path, path_len, listener, params, match, hidden);
+			*redirect = !found && trailing && http_tree_match_listener (
+				tree, path, path_len - 1, listener, params, match, hidden
+			);
 			found = found || *redirect;
 			break;
 
 		default:
-			found = http_tree_match (tree, path, path_len, params, match);
+			found = http_tree_match_listener (tree, path, path_len, listener, params, match, hidden);
 			break;
 	}
 
@@ -998,19 +1038,35 @@ static bool http_receive_select_node (
 
 }
 
+// the endpoint of a method in the node, hidden is set when it is only served in other listeners
+static HttpEndpoint *http_receive_select_endpoint (
+	const HttpRouteNode *node, const RequestMethod method, const u32 listener, bool *hidden
+) {
+
+	HttpEndpoint *endpoint = http_request_method_is_valid (method) ? node->endpoints[method] : NULL;
+	if (endpoint && !http_endpoint_is_served (endpoint, listener)) {
+		*hidden = true;
+		endpoint = NULL;
+	}
+
+	return endpoint;
+
+}
+
 // selects the endpoint of the request's method in the node that matched its path
 // a HEAD request uses the GET endpoint, an OPTIONS request without endpoint is answered by the cerver
+// hidden tells that another route that matches the path is only served in other listeners
 static void http_receive_select_method (
-	HttpReceive *http_receive, const HttpRequest *request
+	HttpReceive *http_receive, const HttpRequest *request, const u32 listener, bool hidden
 ) {
 
 	const HttpRouteNode *node = http_receive->node;
 	const RequestMethod method = request->method;
 
-	HttpEndpoint *endpoint = http_request_method_is_valid (method) ? node->endpoints[method] : NULL;
-	if (!endpoint && (method == REQUEST_METHOD_HEAD) && node->endpoints[REQUEST_METHOD_GET]) {
-		endpoint = node->endpoints[REQUEST_METHOD_GET];
-		http_receive->head = true;
+	HttpEndpoint *endpoint = http_receive_select_endpoint (node, method, listener, &hidden);
+	if (!endpoint && (method == REQUEST_METHOD_HEAD)) {
+		endpoint = http_receive_select_endpoint (node, REQUEST_METHOD_GET, listener, &hidden);
+		http_receive->head = (endpoint != NULL);
 	}
 
 	http_receive->endpoint = endpoint;
@@ -1019,6 +1075,7 @@ static void http_receive_select_method (
 	if (endpoint) http_receive->dispatch = HTTP_RECEIVE_DISPATCH_ENDPOINT;
 	else if (method == REQUEST_METHOD_OPTIONS) http_receive->dispatch = HTTP_RECEIVE_DISPATCH_OPTIONS;
 	else if (http_receive->http_cerver->tree->method_not_allowed) http_receive->dispatch = HTTP_RECEIVE_DISPATCH_METHOD_NOT_ALLOWED;
+	else if (hidden) http_receive->dispatch = HTTP_RECEIVE_DISPATCH_NOT_FOUND;
 	else http_receive->dispatch = HTTP_RECEIVE_DISPATCH_CATCH_ALL;
 
 }
@@ -1028,6 +1085,7 @@ static void http_receive_select (HttpReceive *http_receive) {
 
 	HttpRequest *request = http_receive->request;
 	const HttpTree *tree = http_receive->http_cerver->tree;
+	const u32 listener = http_receive_get_listener (http_receive);
 
 	http_receive->dispatch = HTTP_RECEIVE_DISPATCH_CATCH_ALL;
 
@@ -1037,8 +1095,9 @@ static void http_receive_select (HttpReceive *http_receive) {
 	) : NULL;
 
 	bool redirect = false;
+	bool hidden = false;
 	HttpRouteMatch match = { NULL, 0 };
-	if (params && http_receive_select_node (tree, request, params, &match, &redirect)) {
+	if (params && http_receive_select_node (tree, request, listener, params, &match, &redirect, &hidden)) {
 		http_receive->node = match.node;
 
 		if (redirect) {
@@ -1046,13 +1105,15 @@ static void http_receive_select (HttpReceive *http_receive) {
 		}
 
 		else {
-			http_receive_select_method (http_receive, request);
+			http_receive_select_method (http_receive, request, listener, hidden);
 
 			request->params = params;
 			request->n_params = match.n_params;
 			request->params_names = http_receive->endpoint ? http_receive->endpoint->params_names : NULL;
 		}
 	}
+
+	else if (hidden) http_receive->dispatch = HTTP_RECEIVE_DISPATCH_NOT_FOUND;
 
 }
 
@@ -1458,7 +1519,10 @@ static bool http_receive_handle_static_authenticate (
 
 }
 
-// the request was authenticated in on_headers_complete with its static path
+static void http_receive_handle_dispatch (HttpReceive *http_receive);
+
+// the request was authenticated in on_headers_complete with its static path,
+// without a file it is answered like any other request to its path
 static void http_receive_handle_serve_file (HttpReceive *http_receive) {
 
 	char real_filename[PATH_MAX] = { 0 };
@@ -1485,10 +1549,7 @@ static void http_receive_handle_serve_file (HttpReceive *http_receive) {
 		);
 		#endif
 
-		http_receive_handle_catch_all (
-			http_receive->http_cerver,
-			http_receive, http_receive->request
-		);
+		http_receive_handle_dispatch (http_receive);
 	}
 
 }
@@ -1523,7 +1584,7 @@ static void http_receive_handle_preflight (
 		request->headers[HTTP_HEADER_ACCESS_CONTROL_REQUEST_METHOD]
 		&& !http_response_add_whitelist_cors_header_from_request (http_receive, response)
 	) {
-		(void) http_response_add_cors_allow_methods_header (response, http_receive->node->allow);
+		(void) http_response_add_cors_allow_methods_header (response, http_receive_node_allow (http_receive));
 
 		const String *request_headers = request->headers[HTTP_HEADER_ACCESS_CONTROL_REQUEST_HEADERS];
 		if (request_headers) {
@@ -1541,9 +1602,9 @@ static void http_receive_handle_options (HttpReceive *http_receive) {
 
 	HttpResponse *response = http_response_create (HTTP_STATUS_NO_CONTENT, NULL, 0);
 	if (response) {
-		(void) http_response_add_header (response, HTTP_HEADER_ALLOW, http_receive->node->allow);
+		(void) http_response_add_header (response, HTTP_HEADER_ALLOW, http_receive_node_allow (http_receive));
 
-		if (http_receive->node->cors) http_receive_handle_preflight (http_receive, response);
+		if (http_receive_node_cors (http_receive)) http_receive_handle_preflight (http_receive, response);
 
 		(void) http_response_send (response, http_receive);
 		http_response_delete (response);
@@ -1567,7 +1628,7 @@ static void http_receive_handle_method_not_allowed (HttpReceive *http_receive) {
 	);
 
 	if (response) {
-		(void) http_response_add_header (response, HTTP_HEADER_ALLOW, http_receive->node->allow);
+		(void) http_response_add_header (response, HTTP_HEADER_ALLOW, http_receive_node_allow (http_receive));
 		(void) http_response_add_content_type_header (response, HTTP_CONTENT_TYPE_JSON);
 		(void) http_response_add_content_length_header (response, response->data_len);
 
@@ -1617,6 +1678,10 @@ static void http_receive_handle_dispatch (HttpReceive *http_receive) {
 
 		case HTTP_RECEIVE_DISPATCH_REDIRECT:
 			http_receive_handle_redirect (http_receive);
+			break;
+
+		case HTTP_RECEIVE_DISPATCH_NOT_FOUND:
+			http_receive_handle_not_found (http_receive);
 			break;
 
 		default:

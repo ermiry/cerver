@@ -748,6 +748,9 @@ typedef struct ServerTestOptions {
 	// the value of the default Cache-Control header of the responses of the cerver, NULL for none
 	const char *default_header;
 
+	// the max body size of its requests, 0 keeps the default
+	size_t max_body_size;
+
 } ServerTestOptions;
 
 typedef struct ServerTest {
@@ -771,7 +774,8 @@ static ServerTestOptions server_test_options_default (void) {
 		HTTP_CERVER_DEFAULT_HEADERS_TIMEOUT, HTTP_CERVER_DEFAULT_REQUEST_TIMEOUT,
 		CERVER_HANDLER_TYPE_THREADS,
 		0,
-		NULL
+		NULL,
+		0
 	};
 
 	return options;
@@ -902,6 +906,8 @@ static Cerver *server_test_cerver_create (
 	http_cerver_set_headers_timeout (http_cerver, options->headers_timeout);
 	http_cerver_set_request_timeout (http_cerver, options->request_timeout);
 	http_cerver_set_send_timeout_milliseconds (http_cerver, options->response_send_timeout);
+
+	if (options->max_body_size) http_cerver_set_max_body_size (http_cerver, options->max_body_size);
 
 	if (options->default_header) {
 		test_check_unsigned_eq (
@@ -1299,8 +1305,11 @@ static void test_server_huge_body (void) {
 	server_test_expect (fd, status_ok);
 	(void) close (fd);
 
+	server_test_stop (server);
+
 	// half of the body
-	http_cerver_set_max_body_size ((HttpCerver *) server->cerver->cerver_data, server_test_huge_size >> 1);
+	options.max_body_size = server_test_huge_size >> 1;
+	server = server_test_start (&options);
 
 	fd = server_test_connect (server->port);
 	server_test_huge_headers (fd);
@@ -1437,10 +1446,10 @@ static void *server_test_counters_reader (void *reader_ptr) {
 static void test_server_counters (void) {
 
 	ServerTestOptions options = server_test_options_default ();
+	options.max_body_size = SERVER_TEST_LIMITED_BODY_SIZE;
 	ServerTest *server = server_test_start (&options);
 
 	HttpCerver *http_cerver = (HttpCerver *) server->cerver->cerver_data;
-	http_cerver_set_max_body_size (http_cerver, SERVER_TEST_LIMITED_BODY_SIZE);
 
 	ServerTestCountersReader reader = { http_cerver, true };
 

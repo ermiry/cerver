@@ -72,7 +72,7 @@
 #define DISCONNECT_HEADERS_TIMEOUT			8000
 
 // secs, a client that stops reading its response
-#define DISCONNECT_SEND_TIMEOUT				1
+#define DISCONNECT_SEND_TIMEOUT				4
 
 // valgrind runs one thread at a time, so a client that reads a large response
 // can wait longer than the send timeout for its turn, and since the 2.0b-66
@@ -1446,6 +1446,7 @@ static DisconnectOptions disconnect_options_default (void) {
 }
 
 // a sanitizer or a loaded machine makes the reads of a half-close client slower, the timeout grows with the scale
+// (with 1 second and less than half of a cpu, a half-close client only got a part of a compressed response)
 static unsigned int disconnect_send_timeout (void) {
 
 	return disconnect_under_valgrind () ?
@@ -1622,11 +1623,20 @@ static bool disconnect_case_read_cut_ready (DisconnectCase *dc) {
 
 }
 
+// the secs that a client waits for the cut of its response: as long as the cerver keeps sending it,
+// under valgrind its longer send timeout, a client that read 874496 of 1048576 bytes in 8 secs failed
+static unsigned int disconnect_cut_seconds (void) {
+
+	return disconnect_under_valgrind () ?
+		disconnect_send_timeout () : (DISCONNECT_CLIENT_TIMEOUT * test_time_scale ());
+
+}
+
 // a client reads the cut of its response; while it waits for it (its handler has to start) and between
 // its reads, the half-close clients of its batch that already left keep reading theirs
 static void disconnect_case_read_cut (DisconnectCase *dc) {
 
-	const double deadline = test_wait_now () + (double) DISCONNECT_CLIENT_TIMEOUT;
+	const double deadline = test_wait_now () + (double) disconnect_cut_seconds ();
 
 	bool ended = false;
 	while ((dc->received < dc->cut) && !ended && (test_wait_now () < deadline)) {

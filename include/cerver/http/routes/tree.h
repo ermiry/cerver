@@ -157,6 +157,8 @@ CERVER_PUBLIC const char *http_trailing_slash_description (
 #define HTTP_ROUTE_SETTING_ETAG						(1 << 8)
 /** @brief The compression was set. */
 #define HTTP_ROUTE_SETTING_COMPRESSION				(1 << 9)
+/** @brief The listener was set. */
+#define HTTP_ROUTE_SETTING_LISTENER					(1 << 10)
 
 /**
  * @brief The settings of a group or an endpoint.
@@ -208,6 +210,9 @@ struct _HttpRouteSettings {
 
 	/** @brief The middlewares. */
 	HttpMiddlewares middlewares;
+
+	/** @brief The only listener that serves the routes, every listener serves them when it was not set. */
+	u32 listener;
 
 };
 
@@ -745,6 +750,34 @@ CERVER_EXPORT void http_group_set_compression (
 );
 
 /**
+ * @brief Serves the endpoints of a group and of its subgroups only in one listener of the cerver.
+ *
+ * By default they are served in every listener. The nearest group that set a listener is the one that counts.
+ *
+ * In any other listener the routes do not exist: when it does not serve any method of a path, another route that matches
+ * the path is used (a param or a wildcard), and without one the request is answered with 404, before its authentication
+ * and also for OPTIONS. The 404 is the one of http_cerver_set_not_found_route () when it was set, never the catch all
+ * route. When it serves other methods of the path, a hidden one is answered like a method without a handler: 405 with
+ * http_cerver_set_method_not_allowed (), 404 without it. The Allow header only has the methods that the listener serves.
+ *
+ * @param[in,out] group the group
+ * @param[in] listener_id the listener, the id that cerver_listener_add () set or CERVER_LISTENER_MAIN; the cerver does
+ * not start if it does not exist
+ * @note There is only one tree of routes: the same method of a path can not have a handler in each listener.
+ * @note The static paths and the routes of the first routes API are served in every listener, but a route of the first
+ * API is not added when a group has its same method and path.
+ * @note Add the listener before http_cerver_routes_compile (): its errors are not removed by another call.
+ * @note A path without any route is answered by the catch all route, so a client can tell it from a hidden one; with
+ * http_cerver_set_not_found_route () both have the same answer.
+ * @warning The admin routes are served in the listener of the first top level group, but in every listener when the
+ * cerver has routes of the first routes API.
+ * @since 2.0b-83
+ */
+CERVER_EXPORT void http_group_set_listener (
+	HttpGroup *group, const u32 listener_id
+);
+
+/**
  * @brief Adds a before middleware to a group; the ones of the outer groups run first.
  *
  * @param[in,out] group the group
@@ -797,6 +830,22 @@ typedef enum HttpRouteNodeType {
 } HttpRouteNodeType;
 
 /**
+ * @brief What a listener serves of a node of the routes tree.
+ *
+ * @since 2.0b-83
+ */
+typedef struct HttpRouteListener {
+
+	/** @brief The listener serves an endpoint of the node. */
+	bool served;
+	/** @brief An endpoint that the listener serves answers CORS preflights. */
+	bool cors;
+	/** @brief The methods that the listener serves, for the Allow header. */
+	char allow[HTTP_TREE_ALLOW_SIZE];
+
+} HttpRouteListener;
+
+/**
  * @brief A segment of the routes tree.
  *
  * A segment of a url is matched with the static children first (a binary search), then with the params (the ones
@@ -838,6 +887,13 @@ struct _HttpRouteNode {
 
 	/** @brief An endpoint of the node answers CORS preflights. */
 	bool cors;
+
+	/** @brief An endpoint of the node is only served in one listener. */
+	bool limited;
+	/** @brief The number of #listeners. */
+	u32 n_listeners;
+	/** @brief What each listener serves of a #limited node, NULL for the others. */
+	HttpRouteListener *listeners;
 
 };
 
@@ -1013,6 +1069,27 @@ CERVER_PRIVATE bool http_tree_match (
 );
 
 /**
+ * @brief Matches a path with the routes that a listener serves, like http_tree_match () does with all of them.
+ *
+ * @param[in] tree the compiled tree
+ * @param[in] path the path of the url
+ * @param[in] path_len the length of the path
+ * @param[in] listener the listener that received the request
+ * @param[out] params where the params are written, with max_params + 1 slots
+ * @param[out] match the node and the number of params
+ * @param[out] hidden set to true when a route that matches the path is only served in other listeners; it is not
+ * changed otherwise
+ * @return true if a node with endpoints that the listener serves matched the path
+ * @note For the internal methods of cerver.
+ * @since 2.0b-83
+ */
+CERVER_PRIVATE bool http_tree_match_listener (
+	const HttpTree *tree,
+	const char *path, const size_t path_len, const u32 listener,
+	HttpRequestParam *params, HttpRouteMatch *match, bool *hidden
+);
+
+/**
  * @brief Prints the compiled routes tree.
  *
  * @param[in] tree the tree, nothing is printed before it is compiled
@@ -1030,7 +1107,8 @@ CERVER_PUBLIC size_t http_tree_get_n_endpoints (const HttpTree *tree);
 /**
  * @brief Returns the compiled endpoints as json.
  *
- * `{"n_endpoints": N, "endpoints": [{"method", "path", "auth", "modifier", "compatibility"}]}`
+ * `{"n_endpoints": N, "endpoints": [{"method", "path", "auth", "modifier", "compatibility"}]}`, and the "listener" of
+ * the endpoints that are only served in one
  *
  * @param[in] tree the tree
  * @return the json, allocated with malloc (); NULL if the tree is not compiled

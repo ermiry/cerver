@@ -2153,6 +2153,22 @@ static void core_undrained_wait (Cerver *cerver) {
 
 }
 
+// once a connection is stuck in the thpool, the next ones go to their own threads; it runs in the thread that
+// accepts, the only one that reads how the connections are handled
+static void *core_drain_connected (void *event_data_ptr) {
+
+	CerverEventData *event_data = (CerverEventData *) event_data_ptr;
+
+	if (__atomic_load_n (&stuck_started, __ATOMIC_SEQ_CST)) {
+		cerver_set_handle_detachable_threads ((Cerver *) event_data->cerver, true);
+	}
+
+	cerver_event_data_delete (event_data);
+
+	return NULL;
+
+}
+
 // a connection in the thpool and another in a detachable thread that outlast the drain share its deadline:
 // the drain and its grace end in their timeouts, not in twice them (each wait had its own timeout)
 static void test_core_drain_deadline (void) {
@@ -2163,6 +2179,14 @@ static void test_core_drain_deadline (void) {
 	Cerver *cerver = core_cerver_create (port, CERVER_HANDLER_TYPE_THREADS);
 	cerver_set_drain_timeout (cerver, CORE_DRAIN_TIMEOUT);
 
+	test_check_unsigned_eq (
+		cerver_event_register (
+			cerver, CERVER_EVENT_CLIENT_CONNECTED,
+			core_drain_connected, NULL, NULL,
+			false, false
+		), 0, NULL
+	);
+
 	CoreCerver core;
 	core_cerver_start (&core, cerver, port);
 
@@ -2171,13 +2195,15 @@ static void test_core_drain_deadline (void) {
 	core_client_send (&pooled, PACKET_TYPE_APP, CORE_REQUEST_STUCK, 0, 1);
 	test_check_unsigned_eq (test_wait_counter (&stuck_started, 1, TEST_WAIT_SECONDS), 1, NULL);
 
-	cerver_set_handle_detachable_threads (cerver, true);
-
 	CoreClient detached = core_client_connect (port, NULL);
 	core_client_send (&detached, PACKET_TYPE_APP, CORE_REQUEST_STUCK, 0, 1);
 	test_check_unsigned_eq (
 		test_wait_counter (&stuck_started, CORE_STUCK_CONNECTIONS, TEST_WAIT_SECONDS),
 		CORE_STUCK_CONNECTIONS, NULL
+	);
+
+	test_check_unsigned_eq (
+		thread_group_alive (&cerver->connection_threads), 1, "the second connection is not the one in its own thread"
 	);
 
 	const double start = test_wait_now ();
@@ -3279,6 +3305,12 @@ static void core_interrupt_receive_thread (void) {
 	for (unsigned int i = 0; i < CORE_INTERRUPTS; i++) {
 		(void) nanosleep (&interval, NULL);
 		test_check_int_eq (pthread_kill (interrupted_thread, CORE_INTERRUPT_SIGNAL), 0, NULL);
+
+		// the kernel keeps only one pending signal of each number
+		test_check_unsigned_eq (
+			test_wait_counter (&interrupt_signals, i + 1, TEST_WAIT_SECONDS), i + 1,
+			"the receive thread did not get the signal"
+		);
 	}
 
 }
@@ -3316,10 +3348,6 @@ static void test_core_receive_interrupted (void) {
 	test_check_unsigned_eq (test_wait_counter (&interrupted_packets, 1, TEST_WAIT_SECONDS), 1, NULL);
 
 	core_interrupt_receive_thread ();
-	test_check_unsigned_eq (
-		test_wait_counter (&interrupt_signals, CORE_INTERRUPTS, TEST_WAIT_SECONDS),
-		CORE_INTERRUPTS, "the receive thread did not get the signals"
-	);
 
 	core_client_send (&client, PACKET_TYPE_APP, 0, 0, 1);
 	test_check_unsigned_eq (
