@@ -3,6 +3,36 @@
 The changes of each version that can break code, binaries or peers built with the version before it, the newest first.
 Unlike `CHANGELOG.md`, which only has the current version, every entry stays here.
 
+## 2.0b-83 (from 2.0b-82)
+
+The core of the 1.9.6 of `core` (see its entry «1.9.6 (from 1.9.5)» in `incompatibilities.md` of `core`), a limit for the
+headers of the parts of a multipart and the routes that are only served in one listener. **The ABI changes:** the structs
+below have more fields, so an app or a binding that reads them is built again.
+
+- **The headers of each part of a multipart are limited by `http_cerver_set_max_header_size ()`**
+  (`HTTP_CERVER_DEFAULT_MAX_HEADER_SIZE`, 64 KB by default), like the ones of the request: the names and the values of all of
+  them, its filename included. A part above it is answered with 431; before, they were only limited by the max body size.
+  The count starts again in each part, and 0 disables the limit. The value of a part does not change.
+- **New:** `http_group_set_listener ()`, the routes of a group and of its subgroups are only served in one listener of the
+  cerver. In the others they do not exist: when no method of the path is served there, a param or a wildcard that also
+  matches it is used, and without one the request is answered with 404, never with the catch all route (it does not count
+  in `n_catch_all_requests`). A hidden method of a path that has others is a 405 with
+  `http_cerver_set_method_not_allowed ()`. A listener that does not exist stops the start of the cerver. Without it
+  nothing changes: the routes are served in every listener.
+- **A GET or HEAD with a file extension that no static path has is answered like any other request to its path:** with
+  `http_cerver_set_method_not_allowed ()`, a path that only has other methods is a 405, and with
+  `HTTP_TRAILING_SLASH_REDIRECT` one that only matches without its trailing slash is a 308. Both were answered by the
+  catch all route, only in a cerver with static paths.
+  Known problem: a 308 whose `Location` (the path without its trailing slash, and the query) has 128 bytes or more is
+  sent without it, like every 308 of `HTTP_TRAILING_SLASH_REDIRECT` since the 2.0b-71 (before, it was cut).
+- **New:** `HTTP_ROUTE_SETTING_LISTENER`, the struct `HttpRouteListener` and `http_tree_match_listener ()`;
+  `http_tree_match ()` does not change, it matches the routes of every listener.
+- **New value:** `HTTP_RECEIVE_DISPATCH_NOT_FOUND`; `HTTP_RECEIVE_DISPATCH_MAX` moves to 7.
+- **New fields (ABI):** `HttpReceive.part_header_size`, `HttpRouteSettings.listener` (`HttpEndpoint` and `HttpGroup` grow
+  with it) and `HttpRouteNode.limited`, `n_listeners` and `listeners`,
+  and the ones of `Cerver` and `Connection` of the core.
+- The json of the routes has the `listener` of the endpoints that are only served in one, and only of them.
+
 ## 2.0b-82 (from 2.0b-81)
 
 The core of the 1.9.5 of `core` (see its entry «1.9.5 (from 1.9.4)» in `incompatibilities.md` of `core`), the parts of
