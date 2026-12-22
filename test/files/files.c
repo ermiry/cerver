@@ -122,6 +122,100 @@ static void test_files_sanitize_bytes (void) {
 
 }
 
+#define SANITIZE_PARITY_ROUNDS			4096
+#define SANITIZE_PARITY_SIZE			64
+#define SANITIZE_BYTES					256
+#define SANITIZE_LONG_SIZE				(1 << 20)
+#define SANITIZE_LONG_SECONDS			2
+
+// the sanitize until the 1.9.5: it moves the rest of the name for each byte that it removes
+static void files_sanitize_quadratic (char *filename, const bool keep_separators) {
+
+	for (int i = 0, j; filename[i] != '\0'; ++i) {
+		while (
+			!(filename[i] >= 'a' && filename[i] <= 'z') && !(filename[i] >= 'A' && filename[i] <= 'Z')
+			&& !(filename[i] >= 48 && filename[i] <= 57)
+			&& !(keep_separators && (filename[i] == '/'))
+			&& !(filename[i] == '-') && !(filename[i] == '_') && !(filename[i] == '.')
+			&& !(filename[i] == '\0')
+		) {
+			for (j = i; filename[j] != '\0'; ++j) {
+				filename[j] = filename[j + 1];
+			}
+
+			filename[j] = '\0';
+		}
+	}
+
+	c_string_remove_spaces (filename);
+
+}
+
+static void files_sanitize_check_parity (const char *name) {
+
+	char expected[SANITIZE_BYTES] = { 0 };
+	char actual[SANITIZE_BYTES] = { 0 };
+
+	(void) snprintf (expected, SANITIZE_BYTES, "%s", name);
+	(void) snprintf (actual, SANITIZE_BYTES, "%s", name);
+	files_sanitize_quadratic (expected, false);
+	files_sanitize_filename (actual);
+	test_check_str_eq (actual, expected, NULL);
+
+	(void) snprintf (expected, SANITIZE_BYTES, "%s", name);
+	(void) snprintf (actual, SANITIZE_BYTES, "%s", name);
+	files_sanitize_quadratic (expected, true);
+	files_sanitize_complete_filename (actual);
+	test_check_str_eq (actual, expected, NULL);
+
+}
+
+// the sanitize in one pass keeps the same bytes as the one before it
+static void test_files_sanitize_parity (void) {
+
+	char name[SANITIZE_BYTES] = { 0 };
+
+	for (unsigned int byte = 1; byte < SANITIZE_BYTES; byte++) name[byte - 1] = (char) byte;
+	files_sanitize_check_parity (name);
+
+	unsigned int seed = 1;
+	for (unsigned int round = 0; round < SANITIZE_PARITY_ROUNDS; round++) {
+		const unsigned int len = (unsigned int) rand_r (&seed) % SANITIZE_PARITY_SIZE;
+		for (unsigned int i = 0; i < len; i++) {
+			name[i] = (char) (1 + (rand_r (&seed) % (SANITIZE_BYTES - 1)));
+		}
+
+		name[len] = '\0';
+		files_sanitize_check_parity (name);
+	}
+
+}
+
+// a long name without any clean byte took minutes
+static void test_files_sanitize_long (void) {
+
+	char *name = (char *) malloc (SANITIZE_LONG_SIZE + 1);
+	test_check_ptr (name);
+
+	(void) memset (name, ' ', SANITIZE_LONG_SIZE);
+	name[SANITIZE_LONG_SIZE - 1] = 'a';
+	name[SANITIZE_LONG_SIZE] = '\0';
+
+	struct timespec start, end;
+	(void) clock_gettime (CLOCK_MONOTONIC, &start);
+	files_sanitize_filename (name);
+	(void) clock_gettime (CLOCK_MONOTONIC, &end);
+
+	test_check_str_eq (name, "a", NULL);
+	test_check (
+		(end.tv_sec - start.tv_sec) < (SANITIZE_LONG_SECONDS * test_time_scale ()),
+		"the sanitize of a long name is not linear"
+	);
+
+	free (name);
+
+}
+
 static void test_files_create_dir (void) {
 
 	(void) files_remove_recursive ("hola");
@@ -1259,6 +1353,8 @@ int main (void) {
 	// main
 	test_files_sanitize_complete_filename ();
 	test_files_sanitize_bytes ();
+	test_files_sanitize_parity ();
+	test_files_sanitize_long ();
 	test_files_create_dir ();
 	test_files_create_recursive_dir ();
 	test_files_get_file_extension_reference ();
