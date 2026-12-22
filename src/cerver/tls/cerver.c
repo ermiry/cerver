@@ -880,7 +880,7 @@ static u8 cerver_tls_maintenance_start (Cerver *cerver, CerverTls *tls) {
 	}
 
 	if (retval) {
-		if (maintenance && (maintenance->watch_fd >= 0)) (void) close (maintenance->watch_fd);
+		if (maintenance && (tls->wake_fd >= 0) && (maintenance->watch_fd >= 0)) (void) close (maintenance->watch_fd);
 		free (maintenance);
 	}
 
