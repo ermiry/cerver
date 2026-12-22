@@ -707,12 +707,25 @@ endif
 
 # the target that gives every token to the JWT of cerver and to the libjwt of the system,
 # built only where it is installed: make TYPE=test CC=clang differential
+# the one of the hashes compares them with OpenSSL, and the one of base64 also with the base64 of the 3.0b-16,
+# so it is built only with its code (REFERENCES)
 DIFFERENTIALDIR	:= $(FUZZDIR)/differential
 DIFFERENTIALLIBS	:= -l jwt
+
+OLDBASE64INC	:= -I $(REFERENCES)/cerver/include -I $(INCDIR)
+OLDBASE64SRC	:= $(REFERENCES)/cerver/src/cerver/utils/base64.c
+OLDBASE64OBJ	:= ./$(FUZZBUILD)/old/base64.$(OBJEXT)
 
 differential: $(FUZZLIBOBJS)
 	@mkdir -p ./$(FUZZTARGET)
 	$(CC) $(FUZZFLAGS) $(FUZZINC) $(DIFFERENTIALDIR)/jwt.$(SRCEXT) $(FUZZLIBOBJS) -o ./$(FUZZTARGET)/differential $(FUZZLIBS) $(DIFFERENTIALLIBS)
+	$(CC) $(FUZZFLAGS) $(FUZZINC) $(DIFFERENTIALDIR)/hash.$(SRCEXT) $(FUZZLIBOBJS) -o ./$(FUZZTARGET)/differential-hash $(FUZZLIBS)
+ifneq ($(REFERENCES),)
+	@mkdir -p $(dir $(OLDBASE64OBJ))
+	$(CC) $(FUZZLIBFLAGS) $(REFERENCESFLAGS) $(OLDBASE64INC) -c $(OLDBASE64SRC) -o $(OLDBASE64OBJ)
+	$(CC) $(FUZZFLAGS) $(FUZZINC) $(DIFFERENTIALDIR)/base64.$(SRCEXT) $(OLDBASE64OBJ) $(FUZZLIBOBJS) \
+		-o ./$(FUZZTARGET)/differential-base64 $(FUZZLIBS)
+endif
 
 $(FUZZBUILD)/%.$(OBJEXT): $(SRCDIR)/%.$(SRCEXT)
 	@mkdir -p $(dir $@)
