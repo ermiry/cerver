@@ -66,6 +66,8 @@ extern void http_tests_receive (void);
 
 extern void http_tests_server (void);
 
+extern void http_tests_listeners (void);
+
 extern void http_tests_features (void);
 
 extern void http_tests_disconnect (void);

@@ -681,6 +681,7 @@ static void http_tests_main (void) {
 
 // the full matrix of test/disconnect.sh runs alone, without the other suites
 #define DISCONNECT_ONLY_VARIABLE			"DISCONNECT_ONLY"
+#define LISTENERS_ONLY_VARIABLE			"LISTENERS_ONLY"
 
 int main (void) {
 
@@ -688,6 +689,11 @@ int main (void) {
 
 	if (getenv (DISCONNECT_ONLY_VARIABLE)) {
 		http_tests_disconnect ();
+		return 0;
+	}
+
+	if (getenv (LISTENERS_ONLY_VARIABLE)) {
+		http_tests_listeners ();
 		return 0;
 	}
 
@@ -732,6 +738,9 @@ int main (void) {
 
 	// a real cerver: deadlines, overload policies, drain and signals
 	http_tests_server ();
+
+	// a real cerver with two ports, and routes that are only served in one
+	http_tests_listeners ();
 
 	// the headers that cerver adds, entity tags, compression, streams and metrics
 	http_tests_features ();
