@@ -1054,7 +1054,7 @@ static void test_receive_feed_loop (
 	struct sockaddr_storage address;
 	(void) memset (&address, 0, sizeof (struct sockaddr_storage));
 
-	test_check_unsigned_eq (event_loop_adopt (receive_loop, fds[TEST_RECEIVE_SERVER], &address), 0, NULL);
+	test_check_unsigned_eq (event_loop_adopt (receive_loop, fds[TEST_RECEIVE_SERVER], &address, 0), 0, NULL);
 
 	size_t start = 0;
 	for (size_t i = 0; (i <= n_cuts) && event_loop_connections (receive_loop); i++) {
@@ -4496,7 +4496,7 @@ static int test_receive_loop_output_start (const char *request, const size_t req
 	struct sockaddr_storage address;
 	(void) memset (&address, 0, sizeof (struct sockaddr_storage));
 
-	test_check_unsigned_eq (event_loop_adopt (receive_loop, fds[TEST_RECEIVE_SERVER], &address), 0, NULL);
+	test_check_unsigned_eq (event_loop_adopt (receive_loop, fds[TEST_RECEIVE_SERVER], &address, 0), 0, NULL);
 
 	test_check (
 		send (fds[TEST_RECEIVE_CLIENT], request, request_length, MSG_NOSIGNAL) == (ssize_t) request_length,
@@ -4778,7 +4778,7 @@ static int test_receive_manual_client (int *server_fd) {
 	struct sockaddr_storage address;
 	(void) memset (&address, 0, sizeof (struct sockaddr_storage));
 
-	test_check_unsigned_eq (event_loop_adopt (receive_loop, fds[TEST_RECEIVE_SERVER], &address), 0, NULL);
+	test_check_unsigned_eq (event_loop_adopt (receive_loop, fds[TEST_RECEIVE_SERVER], &address, 0), 0, NULL);
 
 	*server_fd = fds[TEST_RECEIVE_SERVER];
 
@@ -5166,7 +5166,7 @@ static void test_receive_loop_out_of_fds (Cerver *cerver) {
 	struct sockaddr_in address;
 	const int listen_fd = test_receive_accept_listen (&address);
 
-	test_check_unsigned_eq (event_loop_listen (receive_loop, listen_fd, false), 0, NULL);
+	test_check_unsigned_eq (event_loop_listen (receive_loop, 0, listen_fd, false), 0, NULL);
 
 	int client_fds[TEST_RECEIVE_ACCEPT_CLIENTS];
 	for (unsigned int idx = 0; idx < TEST_RECEIVE_ACCEPT_CLIENTS; idx++) {
@@ -5456,7 +5456,7 @@ static void test_receive_loop_kept_close (Cerver *cerver) {
 	struct sockaddr_storage address;
 	(void) memset (&address, 0, sizeof (struct sockaddr_storage));
 
-	test_check_unsigned_eq (event_loop_adopt (receive_loop, fds[TEST_RECEIVE_SERVER], &address), 0, NULL);
+	test_check_unsigned_eq (event_loop_adopt (receive_loop, fds[TEST_RECEIVE_SERVER], &address, 0), 0, NULL);
 
 	test_check_unsigned_eq (test_receive_manual_taken (), 1, NULL);
 
@@ -5576,7 +5576,7 @@ static void test_receive_loop_kept_pipelined (Cerver *cerver) {
 	struct sockaddr_storage address;
 	(void) memset (&address, 0, sizeof (struct sockaddr_storage));
 
-	test_check_unsigned_eq (event_loop_adopt (receive_loop, fds[TEST_RECEIVE_SERVER], &address), 0, NULL);
+	test_check_unsigned_eq (event_loop_adopt (receive_loop, fds[TEST_RECEIVE_SERVER], &address, 0), 0, NULL);
 
 	// only the first one went to the pool, the others wait behind it
 	test_check_unsigned_eq (test_receive_manual_taken (), 1, NULL);
@@ -6395,7 +6395,7 @@ static void test_receive_loop_accept_pause (Cerver *cerver) {
 
 	struct sockaddr_in address;
 	const int listen_fd = test_receive_accept_listen (&address);
-	test_check_unsigned_eq (event_loop_listen (receive_loop, listen_fd, false), 0, NULL);
+	test_check_unsigned_eq (event_loop_listen (receive_loop, 0, listen_fd, false), 0, NULL);
 
 	// the only connection that the cerver can have is being handled, it is not idle
 	int server_fd = -1;
@@ -6405,16 +6405,16 @@ static void test_receive_loop_accept_pause (Cerver *cerver) {
 	const int waiting_fd = test_receive_accept_client (&address);
 	(void) event_loop_step (receive_loop, TEST_RECEIVE_LOOP_WAIT);
 
-	test_check (!receive_loop->listen.registered, "the loop did not stop accepting at its limit");
+	test_check (!receive_loop->listeners[0].source.registered, "the loop did not stop accepting at its limit");
 	test_check_unsigned_eq (receive_loop->accept_resume, manual_clock + EVENT_LOOP_ACCEPT_BACKOFF, NULL);
 
 	manual_clock += EVENT_LOOP_ACCEPT_BACKOFF - 1;
 	(void) event_loop_step (receive_loop, 0);
-	test_check (!receive_loop->listen.registered, "the loop accepted before its pause ended");
+	test_check (!receive_loop->listeners[0].source.registered, "the loop accepted before its pause ended");
 
 	manual_clock += 1;
 	(void) event_loop_step (receive_loop, 0);
-	test_check (receive_loop->listen.registered, "the loop did not accept again when its pause ended");
+	test_check (receive_loop->listeners[0].source.registered, "the loop did not accept again when its pause ended");
 
 	cerver->max_connections = max_connections;
 

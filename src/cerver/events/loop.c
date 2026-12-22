@@ -16,6 +16,8 @@
 #include "cerver/connection/internal.h"
 #include "cerver/core/cerver.h"
 #include "cerver/core/data.h"
+#include "cerver/core/internal.h"
+#include "cerver/core/listener.h"
 #include "cerver/events/internal.h"
 #include "cerver/handler/internal.h"
 
@@ -52,6 +54,46 @@ static void event_loop_recycled_delete (EventLoop *loop) {
 
 }
 
+static void event_loop_listeners_create (EventLoop *loop) {
+
+	const u32 n_listeners = cerver_get_n_listeners (loop->cerver);
+
+	loop->listeners = (EventListener *) calloc (n_listeners, sizeof (EventListener));
+	if (loop->listeners) {
+		loop->n_listeners = n_listeners;
+
+		for (u32 id = 0; id < n_listeners; id++) {
+			EventListener *listener = &loop->listeners[id];
+
+			event_source_init (&listener->source, EVENT_SOURCE_TYPE_LISTEN, listener);
+			listener->id = id;
+			listener->fd = -1;
+		}
+	}
+
+}
+
+// the sockets of the first loop are closed by the cerver
+static void event_loop_listeners_close (EventLoop *loop) {
+
+	for (u32 id = 0; id < loop->n_listeners; id++) {
+		EventListener *listener = &loop->listeners[id];
+
+		if (listener->owned && (listener->fd > -1)) (void) close (listener->fd);
+
+		listener->fd = -1;
+	}
+
+}
+
+static void event_loop_listeners_delete (EventLoop *loop) {
+
+	event_loop_listeners_close (loop);
+
+	free (loop->listeners);
+
+}
+
 void event_loop_delete (EventLoop *loop) {
 
 	if (loop) {
@@ -68,7 +110,7 @@ void event_loop_delete (EventLoop *loop) {
 		// its sockets leave its poller before it is released
 		http_remote_loop_delete (loop);
 
-		if (loop->listen_owned && (loop->listen_fd > -1)) (void) close (loop->listen_fd);
+		event_loop_listeners_delete (loop);
 
 		event_poller_delete (loop->poller);
 
@@ -98,8 +140,7 @@ EventLoop *event_loop_create (struct _Cerver *cerver, EventDispatcher *dispatche
 
 		event_wheel_init (&loop->wheel, loop->now);
 
-		event_source_init (&loop->listen, EVENT_SOURCE_TYPE_LISTEN, loop);
-		loop->listen_fd = -1;
+		event_loop_listeners_create (loop);
 
 		loop->recycle_limit = EVENT_LOOP_RECYCLE_LIMIT;
 
@@ -115,7 +156,7 @@ EventLoop *event_loop_create (struct _Cerver *cerver, EventDispatcher *dispatche
 		loop->buffer_size = EVENT_LOOP_BUFFER_SIZE;
 		loop->buffer = (char *) malloc (loop->buffer_size);
 
-		if (!loop->poller || !loop->ready || !loop->buffer) {
+		if (!loop->poller || !loop->ready || !loop->buffer || !loop->listeners) {
 			event_loop_delete (loop);
 			loop = NULL;
 		}
@@ -884,13 +925,29 @@ static bool event_loop_is_stopping (const EventLoop *loop) {
 
 }
 
-// stops accepting for a while: the listening socket leaves the poller (it would be reported in every step)
-// and the loop brings it back when its time comes, a tick of its timers would be too long
+static void event_loop_listeners_remove (EventLoop *loop) {
+
+	for (u32 id = 0; id < loop->n_listeners; id++) {
+		(void) event_poller_remove (loop->poller, &loop->listeners[id].source);
+	}
+
+}
+
+// stops accepting for a while: the listening sockets leave the poller (they would be reported in every step)
+// and the loop brings them back when their time comes, a tick of its timers would be too long
 static void event_loop_accept_pause (EventLoop *loop) {
 
-	(void) event_poller_remove (loop->poller, &loop->listen);
+	event_loop_listeners_remove (loop);
 
 	loop->accept_resume = loop->now + EVENT_LOOP_ACCEPT_BACKOFF;
+
+}
+
+// returns 0 when the listener is in the poller or it has no socket, 1 on error
+static unsigned int event_loop_listener_add (EventLoop *loop, EventListener *listener) {
+
+	return ((listener->fd > -1) && !listener->source.registered) ?
+		event_poller_add (loop->poller, &listener->source, listener->fd, EVENT_INTEREST_READ) : 0;
 
 }
 
@@ -898,11 +955,15 @@ static void event_loop_accept_resume (EventLoop *loop) {
 
 	loop->accept_resume = 0;
 
-	if (!event_loop_is_stopping (loop) && (loop->listen_fd > -1) && !loop->listen.registered) {
-		if (event_poller_add (loop->poller, &loop->listen, loop->listen_fd, EVENT_INTEREST_READ)) {
-			event_loop_accept_pause (loop);
+	unsigned int errors = 0;
+
+	if (!event_loop_is_stopping (loop)) {
+		for (u32 id = 0; id < loop->n_listeners; id++) {
+			errors |= event_loop_listener_add (loop, &loop->listeners[id]);
 		}
 	}
+
+	if (errors) event_loop_accept_pause (loop);
 
 }
 
@@ -916,25 +977,26 @@ static void event_loop_accept_check (EventLoop *loop) {
 // a loop that stops does not accept anymore
 static void event_loop_accept_end (EventLoop *loop) {
 
-	(void) event_poller_remove (loop->poller, &loop->listen);
+	event_loop_listeners_remove (loop);
 
 	loop->accept_resume = 0;
 
-	if (loop->listen_owned && (loop->listen_fd > -1)) (void) close (loop->listen_fd);
-
-	loop->listen_fd = -1;
+	event_loop_listeners_close (loop);
 
 }
 
-unsigned int event_loop_listen (EventLoop *loop, const int listen_fd, const bool owned) {
+unsigned int event_loop_listen (
+	EventLoop *loop, const u32 listener_id, const int listen_fd, const bool owned
+) {
 
 	unsigned int retval = 1;
 
-	if (loop && (listen_fd > -1) && (loop->listen_fd < 0)) {
-		retval = event_poller_add (loop->poller, &loop->listen, listen_fd, EVENT_INTEREST_READ);
+	EventListener *listener = (loop && (listener_id < loop->n_listeners)) ? &loop->listeners[listener_id] : NULL;
+	if (listener && (listen_fd > -1) && (listener->fd < 0)) {
+		retval = event_poller_add (loop->poller, &listener->source, listen_fd, EVENT_INTEREST_READ);
 		if (!retval) {
-			loop->listen_fd = listen_fd;
-			loop->listen_owned = owned;
+			listener->fd = listen_fd;
+			listener->owned = owned;
 
 			cerver_accept_reserve_fd_open ();
 		}
@@ -945,7 +1007,7 @@ unsigned int event_loop_listen (EventLoop *loop, const int listen_fd, const bool
 }
 
 unsigned int event_loop_adopt (
-	EventLoop *loop, const int fd, const struct sockaddr_storage *address
+	EventLoop *loop, const int fd, const struct sockaddr_storage *address, const u32 listener_id
 ) {
 
 	unsigned int retval = 1;
@@ -953,6 +1015,8 @@ unsigned int event_loop_adopt (
 	if (loop && (fd > -1) && address) {
 		Connection *peer = connection_create (fd, address, loop->cerver->protocol);
 		if (peer) {
+			peer->listener = listener_id;
+
 			connection_set_send_timeout (peer, loop->cerver->send_timeout);
 
 			connection_set_active (peer, true);
@@ -987,9 +1051,9 @@ static void event_loop_accept_rejected (EventLoop *loop, const int error) {
 
 // without fds the pending connection is accepted with the reserve fd and closed
 // returns true when a connection waited: accept4 () also fails without fds when none does
-static bool event_loop_accept_out_of_fds (EventLoop *loop, const int error) {
+static bool event_loop_accept_out_of_fds (EventLoop *loop, const int listen_fd, const int error) {
 
-	const bool rejected = cerver_accept_reserve_fd_reject (loop->listen_fd);
+	const bool rejected = cerver_accept_reserve_fd_reject (listen_fd);
 
 	if (rejected) event_loop_accept_rejected (loop, error);
 
@@ -1015,7 +1079,7 @@ static void event_loop_accept_failed_unknown (EventLoop *loop, const int error) 
 // returns true when the loop can accept the next connection;
 // pause tells that it has to stop accepting for a while when its batch ends:
 // the listening socket would be reported in every step
-static bool event_loop_accept_failed (EventLoop *loop, const int error, bool *pause) {
+static bool event_loop_accept_failed (EventLoop *loop, const int listen_fd, const int error, bool *pause) {
 
 	bool again = false;
 
@@ -1038,13 +1102,13 @@ static bool event_loop_accept_failed (EventLoop *loop, const int error, bool *pa
 		// with one for each pause the rest waited in the listen backlog for seconds
 		case EMFILE:
 		case ENFILE:
-			again = event_loop_accept_out_of_fds (loop, error);
+			again = event_loop_accept_out_of_fds (loop, listen_fd, error);
 			*pause = true;
 			break;
 
 		case ENOBUFS:
 		case ENOMEM:
-			(void) event_loop_accept_out_of_fds (loop, error);
+			(void) event_loop_accept_out_of_fds (loop, listen_fd, error);
 			*pause = true;
 			break;
 
@@ -1076,7 +1140,9 @@ static bool event_loop_accept_has_place (const EventLoop *loop, const bool at_li
 // waited the longest for its next request is closed to give its place to it, once the new one was accepted:
 // an idle connection is never closed for a client that is not there
 // returns true when the loop can accept another connection, pause is the one of event_loop_accept_failed ()
-static bool event_loop_accept_next (EventLoop *loop, const bool at_limit, bool *pause) {
+static bool event_loop_accept_next (
+	EventLoop *loop, const EventListener *listener, const bool at_limit, bool *pause
+) {
 
 	bool again = true;
 
@@ -1085,27 +1151,30 @@ static bool event_loop_accept_next (EventLoop *loop, const bool at_limit, bool *
 	socklen_t address_length = sizeof (struct sockaddr_storage);
 
 	const int fd = accept4 (
-		loop->listen_fd, (struct sockaddr *) &address, &address_length,
+		listener->fd, (struct sockaddr *) &address, &address_length,
 		SOCK_NONBLOCK | SOCK_CLOEXEC
 	);
 
 	if (fd > -1) {
 		if (at_limit) event_loop_idle_evict (loop);
 
-		(void) event_loop_adopt (loop, fd, &address);
+		cerver_listener_accepted_add (loop->cerver, listener->id);
+
+		(void) event_loop_adopt (loop, fd, &address, listener->id);
 	}
 
 	else {
-		again = event_loop_accept_failed (loop, errno, pause);
+		again = event_loop_accept_failed (loop, listener->fd, errno, pause);
 	}
 
 	return again;
 
 }
 
-// accepts the connections that wait, some at a time: the loop also has to handle the ones that it has
-// without a place for a new one the loop stops accepting for a while, the new connections wait in the listen backlog
-static void event_loop_accept (EventLoop *loop) {
+// accepts the connections that wait in a listener, some at a time: the loop also has to handle the ones that it has
+// returns true when the loop has to stop accepting for a while: without a place for a new one,
+// the new connections wait in the listen backlog
+static bool event_loop_accept_listener (EventLoop *loop, const EventListener *listener) {
 
 	bool again = !event_loop_is_stopping (loop);
 	bool pause = false;
@@ -1114,12 +1183,31 @@ static void event_loop_accept (EventLoop *loop) {
 		const bool at_limit = event_loop_is_at_limit (loop);
 
 		if (event_loop_accept_has_place (loop, at_limit)) {
-			again = event_loop_accept_next (loop, at_limit, &pause);
+			again = event_loop_accept_next (loop, listener, at_limit, &pause);
 		}
 
 		else {
 			pause = true;
 			again = false;
+		}
+	}
+
+	return pause;
+
+}
+
+// each listener that was reported has its own batch, so one with many connections never keeps the others out
+static void event_loop_accept (EventLoop *loop) {
+
+	bool pause = false;
+
+	for (u32 id = 0; id < loop->n_listeners; id++) {
+		EventListener *listener = &loop->listeners[id];
+
+		if (listener->ready) {
+			listener->ready = false;
+
+			pause |= event_loop_accept_listener (loop, listener);
 		}
 	}
 
@@ -1178,7 +1266,7 @@ static void event_loop_reject_pending (EventLoop *loop) {
 static void event_loop_stop_check (EventLoop *loop) {
 
 	if (event_loop_is_stopping (loop)) {
-		if (loop->listen_fd > -1) event_loop_accept_end (loop);
+		event_loop_accept_end (loop);
 
 		event_loop_idle_end (loop);
 
@@ -1224,6 +1312,7 @@ static void event_loop_ready_handle (EventLoop *loop, const int n_ready) {
 		}
 
 		else if (ready->source->type == EVENT_SOURCE_TYPE_LISTEN) {
+			((EventListener *) ready->source->owner)->ready = true;
 			accept = true;
 		}
 	}

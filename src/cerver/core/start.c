@@ -58,8 +58,6 @@
 
 #pragma region init
 
-static bool cerver_network_shares_port (const Cerver *cerver);
-
 static i32 cerver_network_create_socket (const Cerver *cerver);
 
 // every address of the cerver's family
@@ -256,7 +254,7 @@ static u8 cerver_network_init_block_socket (Cerver *cerver) {
 
 // each event loop of a cerver with more than one listens in its own socket of the same address,
 // the kernel shares the new connections among them
-static bool cerver_network_shares_port (const Cerver *cerver) {
+bool cerver_network_shares_port (const Cerver *cerver) {
 
 	return cerver->reusable_port || (
 		(cerver->handler_type == CERVER_HANDLER_TYPE_EVENTS) && (cerver->n_io_threads > 1)
@@ -264,33 +262,37 @@ static bool cerver_network_shares_port (const Cerver *cerver) {
 
 }
 
-// the options of a socket that listens in the address of the cerver and its bind
+// the options of a socket that listens in the address of a listener and its bind
 // returns 0 on success, 1 on error
-static u8 cerver_network_socket_bind (const Cerver *cerver, const i32 sock) {
+static u8 cerver_network_socket_bind (
+	const Cerver *cerver, const i32 sock, const struct sockaddr_storage *address
+) {
 
-	if (cerver->use_ipv6) (void) sock_set_ipv6_only (sock, cerver->ipv6_only);
+	if (address->ss_family == AF_INET6) (void) sock_set_ipv6_only (sock, cerver->ipv6_only);
 
 	if (cerver->reusable) (void) sock_set_reusable (sock);
 
 	(void) sock_set_reusable_port (sock);
 
 	return bind (
-		sock, (const struct sockaddr *) &cerver->address, sock_address_size (&cerver->address)
+		sock, (const struct sockaddr *) address, sock_address_size (address)
 	) ? 1 : 0;
 
 }
 
-// another socket that listens in the address of the cerver, for an event loop that is not the first:
+// another socket that listens in the address of a listener, for an event loop that is not the first:
 // non blocking, with SO_REUSEPORT like the socket of the cerver
 // returns the socket, -1 on error
-i32 cerver_network_listen_socket_create (const Cerver *cerver) {
+i32 cerver_network_listen_socket_create (
+	const Cerver *cerver, const struct sockaddr_storage *address
+) {
 
-	i32 sock = cerver_network_create_socket (cerver);
+	i32 sock = socket (address->ss_family, SOCK_STREAM, 0);
 
 	if (sock >= 0) {
 		if (
 			!sock_set_blocking (sock, false)
-			|| cerver_network_socket_bind (cerver, sock)
+			|| cerver_network_socket_bind (cerver, sock, address)
 			|| listen (sock, cerver->connection_queue)
 		) {
 			cerver_log_error (

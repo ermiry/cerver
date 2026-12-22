@@ -51,28 +51,46 @@ static void *event_loop_group_thread (void *loop_ptr) {
 
 }
 
-// the first loop accepts from the socket of the cerver, that the cerver closes;
-// each one of the others has its own socket in the same address
+// a socket of the loop in the address of a listener, with the port that the socket of the cerver got
+// returns 0 on success, 1 on error
+static unsigned int event_loop_group_loop_listen_own (
+	const Cerver *cerver, EventLoop *loop, const u32 listener_id
+) {
+
+	unsigned int retval = 1;
+
+	const i32 sock = cerver_network_listen_socket_create (
+		cerver, cerver_listener_get_address (cerver, listener_id)
+	);
+
+	if (sock >= 0) {
+		retval = event_loop_listen (loop, listener_id, sock, true);
+		if (retval) (void) close (sock);
+	}
+
+	return retval;
+
+}
+
+// the first loop accepts from the sockets of the cerver, that the cerver closes;
+// each one of the others has its own socket in the address of each listener
 // returns 0 on success, 1 on error
 static unsigned int event_loop_group_loop_listen (
 	const EventLoopGroup *group, EventLoop *loop
 ) {
 
-	unsigned int retval = 1;
+	unsigned int errors = 0;
 
-	if (!loop->id) {
-		retval = event_loop_listen (loop, group->cerver->sock, false);
+	const Cerver *cerver = group->cerver;
+
+	const u32 n_listeners = cerver_get_n_listeners (cerver);
+	for (u32 id = CERVER_LISTENER_MAIN; (id < n_listeners) && !errors; id++) {
+		errors = loop->id ?
+			event_loop_group_loop_listen_own (cerver, loop, id) :
+			event_loop_listen (loop, id, cerver_listener_get_sock (cerver, id), false);
 	}
 
-	else {
-		const i32 sock = cerver_network_listen_socket_create (group->cerver);
-		if (sock >= 0) {
-			retval = event_loop_listen (loop, sock, true);
-			if (retval) (void) close (sock);
-		}
-	}
-
-	return retval;
+	return errors;
 
 }
 
@@ -503,7 +521,7 @@ u8 event_loop_group_run (struct _Cerver *cerver) {
 	u8 retval = 1;
 
 	if (cerver && event_loop_group_can_run (cerver)) {
-		if (!listen (cerver->sock, cerver->connection_queue)) {
+		if (!cerver_listeners_listen (cerver)) {
 			EventLoopGroup *group = event_loop_group_create (cerver);
 
 			if (group && !event_loop_group_stop_pipe_check (cerver)) {

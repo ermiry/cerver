@@ -612,6 +612,27 @@ typedef struct EventLane {
 
 /**
  * @internal
+ * @brief A socket of a listener of the cerver where a loop accepts connections.
+ *
+ * @since 2.1b-30
+ */
+typedef struct EventListener {
+
+	/** @internal @brief Its source in the poller, that owns it. */
+	EventSource source;
+	/** @internal @brief Its position in the cerver, see cerver_listener_add (). */
+	u32 id;
+	/** @internal @brief The socket, -1 without one. */
+	int fd;
+	/** @internal @brief The loop closes #fd when it stops accepting (the first loop uses the sockets of its cerver). */
+	bool owned;
+	/** @internal @brief It was reported in the current step: its connections are accepted after the rest is handled. */
+	bool ready;
+
+} EventListener;
+
+/**
+ * @internal
  * @brief An event loop.
  *
  * Only its thread uses it, except the queue of completed connections (with its mutex), the wake up and the
@@ -645,15 +666,18 @@ typedef struct EventLoop {
 	/** @internal @brief The lanes in use: one more than the last lane with a dispatcher. */
 	unsigned int n_lanes;
 
-	/** @internal @brief The socket that accepts connections. */
-	EventSource listen;
-	/** @internal @brief The fd of #listen, -1 without one. */
-	int listen_fd;
-	/** @internal @brief The loop closes #listen_fd when it stops accepting (the first loop uses the socket of its cerver). */
-	bool listen_owned;
 	/**
 	 * @internal
-	 * @brief When the loop arms #listen again after a backoff, in the milliseconds of its clock; 0 while it accepts.
+	 * @brief The sockets that accept connections, one for each listener of the cerver, in the position of its id.
+	 *
+	 * @since 2.1b-30
+	 */
+	EventListener *listeners;
+	/** @internal @brief How many #listeners. */
+	u32 n_listeners;
+	/**
+	 * @internal
+	 * @brief When the loop arms its #listeners again after a backoff, in the milliseconds of its clock; 0 while it accepts.
 	 *
 	 * @since 2.1b-19
 	 */
@@ -833,11 +857,14 @@ CERVER_PRIVATE void event_loop_set_clock (EventLoop *loop, u64 (*clock) (void));
  * @brief Makes the loop accept the connections of a listening socket.
  *
  * @param[in,out] loop the loop
+ * @param[in] listener_id the listener of the cerver, without a socket in the loop yet
  * @param[in] listen_fd a non blocking socket that listens
  * @param[in] owned the loop closes it when it stops accepting
  * @return 0 on success, 1 on error
  */
-CERVER_PRIVATE unsigned int event_loop_listen (EventLoop *loop, const int listen_fd, const bool owned);
+CERVER_PRIVATE unsigned int event_loop_listen (
+	EventLoop *loop, const u32 listener_id, const int listen_fd, const bool owned
+);
 
 /**
  * @internal
@@ -846,10 +873,11 @@ CERVER_PRIVATE unsigned int event_loop_listen (EventLoop *loop, const int listen
  * @param[in,out] loop the loop, the caller is its thread
  * @param[in] fd a non blocking socket; the loop owns it from now on
  * @param[in] address the address of its peer
+ * @param[in] listener_id the listener that accepted it, that decides whether it uses TLS
  * @return 0 on success, 1 on error (the socket was closed)
  */
 CERVER_PRIVATE unsigned int event_loop_adopt (
-	EventLoop *loop, const int fd, const struct sockaddr_storage *address
+	EventLoop *loop, const int fd, const struct sockaddr_storage *address, const u32 listener_id
 );
 
 /**

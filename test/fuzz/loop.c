@@ -98,7 +98,7 @@ static void loop_feed (
 	struct sockaddr_storage address;
 	(void) memset (&address, 0, sizeof (struct sockaddr_storage));
 
-	if (event_loop_adopt (loop_events, fds[FUZZ_SERVER], &address)) abort ();
+	if (event_loop_adopt (loop_events, fds[FUZZ_SERVER], &address, 0)) abort ();
 
 	const size_t step = piece_len ? piece_len : data_len;
 
