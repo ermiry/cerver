@@ -33,6 +33,9 @@ extern "C" {
 /** @internal @brief The most plaintext of a record: 2^14 (RFC 8446 section 5.1). */
 #define TLS_RECORD_PLAINTEXT_SIZE			16384
 
+/** @internal @brief The bytes of the header of a record: its type, its version and its length. */
+#define TLS_RECORD_HEADER_SIZE				5
+
 /** @internal @brief The room of the input of a connection: two records with their overhead, 2^15 + 2^9. */
 #define TLS_INPUT_SIZE						33280
 
@@ -182,6 +185,13 @@ struct _TlsConnection {
 
 	/** @internal @brief The records that were received and not decrypted yet. */
 	TlsBuffer input;
+	/** @internal @brief The header of the record that the handshake receives, while it is not complete. */
+	u8 record_header[TLS_RECORD_HEADER_SIZE];
+	/** @internal @brief The bytes of record_header that were received. */
+	size_t record_header_size;
+	/** @internal @brief The bytes that are left of the body of the record that the handshake receives. */
+	size_t record_left;
+
 	/** @internal @brief The records that were encrypted and not sent yet. */
 	TlsBuffer output;
 	/** @internal @brief The bytes that were appended to the output since the connection started. */

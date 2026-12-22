@@ -3,6 +3,34 @@
 The changes of each version that can break code, binaries or peers built with the version before it, the newest first.
 Unlike `CHANGELOG.md`, which only has the current version, every entry stays here.
 
+## 2.1b-29 (from 2.1b-28)
+
+The warnings of what the 2.1 deprecates (`roadmap.md` §4.10) and what the 2.0b-82 changed outside of the multipart:
+the content types, the video chunk of each cerver, the whitelist of a cerver for the CORS of a response and the
+errors of OpenSSL of the keys. What changes for code of the 2.1b-28:
+
+- **A web cerver logs a warning each time that it starts** (once, not once for each route) when it has routes of the
+  first routes API (`http_route_create ()` registered with `http_cerver_route_register ()`), with their number, and
+  when it handles its clients with `CERVER_HANDLER_TYPE_THREADS` without HTTP/2: the first routes API and the threads
+  of a web cerver are deprecated in the 2.1, the routes go in groups and the clients in the event loops. Nothing else
+  changes: both still work, and their removal is for a later 2.x. `http_route_create ()` and
+  `http_cerver_route_register ()` are documented as deprecated, without the attribute.
+- **New content types:** `HTTP_CONTENT_TYPE_MOV` (`video/quicktime`) and `HTTP_CONTENT_TYPE_MKV` (`video/x-matroska`),
+  at the end of `HTTP_CONTENT_TYPE_MAP` (#374).
+- **New:** `http_cerver_set_video_chunk_size ()` and `HttpCerver.video_chunk_size`, what a range of a video without an
+  end sends, `HTTP_RESPONSE_VIDEO_CHUNK_SIZE` by default (#376). `HttpCerver` grows.
+- **New:** `http_response_add_whitelist_cors_header_from_cerver ()`, with the whitelist of the cerver that is given;
+  `http_response_add_whitelist_cors_header ()` and `http_response_add_whitelist_cors_header_from_origin ()` are
+  deprecated (`DEPRECATED ()`, so their callers get a warning, an error with `-Werror`): they take the whitelist of
+  the first HTTP cerver that is alive.
+- **The producer of the responses is read with a lock** (`producer_lock`, like the 2.0b-79 of `http`): the two
+  deprecated functions while they read its whitelist, and `http_response_compile ()`, `http_response_compile_header ()`
+  and `http_response_create_and_send ()` without a request while they read its default headers. The first HTTP
+  cerver that ends is not released while another thread reads it.
+- **`jwt_key_create ()` releases the errors that OpenSSL leaves in the queue of the thread** when it reads a key, so an
+  invalid key does not leave them in the thread that starts the cerver.
+- **pycerver nightly** keeps the 1.2b-15: the bindings of the new functions are for a later beta.
+
 ## 2.1b-28 (from 2.1b-27)
 
 The second part of F9a: the WebSockets over the streams of HTTP/2 (RFC 8441) and the public client of HTTP requests,
@@ -46,6 +74,10 @@ with the core of the Release 1.9.5 and the parts of the multipart of the 2.0b-82
   request instead of their fixed buffers, the original filename is kept before its sanitize, the parameters of a part
   are split with their quoted strings, and the old sizes of the filenames and the values are deprecated.
 - **The tests:** the protocol failure of a TLS 1.1 client is waited for in the stats instead of read once.
+- **A cerver with TLS and `CERVER_HANDLER_TYPE_POLL`, or with TLS and authentication in any handler type, did not handle
+  the first packet of a client** when it arrived together with the end of the handshake: the handshake took it from the
+  socket, the `poll ()` never reported it, and the client waited until it sent something else. It was there since the
+  2.1b-22. Now the packet stays in the socket.
 - **pycerver nightly 1.2b-15** takes the 2.1b-28.
 
 ## 2.1b-27 (from 2.1b-26)

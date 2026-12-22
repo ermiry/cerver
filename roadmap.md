@@ -140,7 +140,7 @@ El orden de las betas no es el de los números de las fases: F2 (llhttp) se adel
 | **F9a** | 2.1b-26 | HTTP/2 sobre hilos, el servidor: h2c y h2, HPACK, las defensas, y la cancelación del handler | F8a |
 | **Sincronización** | 2.1b-27 | El port del core de la 1.9.2, la 1.9.3 y la 1.9.4 de `core` (el que la 2.0b-81 lleva, con lo del core de la 3.0b-14 de `labs`) | 2.1b-26 |
 | **F9a** | 2.1b-28 | HTTP/2 sobre hilos, la segunda parte: WebSocket sobre h2 y el cliente HTTP | 2.1b-27 |
-| **Arreglos** | 2.1b-29 | Los avisos de lo obsoleto (§4.10) y varias direcciones de escucha | 2.1b-28 |
+| **Arreglos** | 2.1b-29 | Los avisos de lo obsoleto (§4.10) y lo de la 2.0b-82 que no es multipart | 2.1b-28 |
 | **F9b** | 2.1b-30 | HTTP/2 en el loop | F8b, F9a |
 | **Merge a `http`** | → 2.1 | Lo terminado, como mínimo F0–F5 (§4.11) | 2.0 en `master` |
 
@@ -154,6 +154,9 @@ El orden de las betas no es el de los números de las fases: F2 (llhttp) se adel
 - **Otra sincronización antes de la segunda parte de F9a** (el usuario, 2026-12-02): la 2.1b-27 trae el core de la
   1.9.2 a la 1.9.4, el que la 2.0 lleva; WebSocket sobre h2 y el cliente HTTP pasan a la 2.1b-28, los arreglos a la
   2.1b-29 y F9b a la 2.1b-30.
+- **La 2.1b-29 sin el drenado con el deadline ni varias direcciones de escucha** (2026-12-17): el drenado deja a la
+  vista un defecto del loop que no cabe en una beta de arreglos (como en `labs`), y las direcciones de escucha son del
+  core compartido, así que van primero a `core` como una 1.9.x. Lleva lo de la 2.0b-82 que no es multipart.
 - **`nightly` ya no mergea `http`** (desde la 2.1b-15): el código de las dos líneas ya es otro (llhttp, la lista de
   cabeceras, la estructura por dominios, el loop), y un merge solo trae conflictos. Los arreglos de `http` se portan
   a mano, archivo por archivo, como en la 2.1b-12 y la 2.1b-13 (§4.12) y como hace `labs`. El `.gitattributes` con
@@ -1486,6 +1489,15 @@ La segunda parte de F9a, con la forma B de la 2.1b-26:
 
 - `http_route_*`, la capa de compatibilidad y THREADS para web registran un warning de obsoleto.
 - Se quitan en una 2.x posterior, cuando las aplicaciones registren con grupos y corran en EVENTS.
+- **Lo que hizo la 2.1b-29:** un cerver web avisa una vez cada vez que arranca (`http_cerver_init ()`), no una vez por
+  ruta, con `cerver_log_warning ()`:
+  - con cuántas rutas registró con la API de rutas de la 2.0 (`http_cerver_route_register ()`), y que van en grupos;
+  - si maneja sus clientes con `CERVER_HANDLER_TYPE_THREADS`, y que el sustituto es EVENTS. **Un cerver con HTTP/2 no
+    recibe este aviso,** porque hoy solo los hilos sirven h2; el aviso vuelve cuando F9b sirva h2 en el loop.
+
+  `http_route_create ()` y `http_cerver_route_register ()` tienen su `@deprecated`, sin el atributo de compilación:
+  con `WERROR=1` rompería los tests, los ejemplos y pycerver, que todavía los usan. La documentación de THREADS está
+  en el core compartido (`core/types.h`) y espera una 1.9.x.
 - Una firma nueva del handler (un contexto único) sería aditiva: otro tipo de handler, sin romper el actual.
 
 ### 4.11 La integración: `nightly` → `http` → 2.1

@@ -23,8 +23,6 @@
 #include "cerver/tls/internal.h"
 #include "cerver/tls/tls.h"
 
-// the bytes of the header of a record: its type, its version and its length
-#define TLS_RECORD_HEADER_SIZE				5
 // where the length of a record starts in its header
 #define TLS_RECORD_LENGTH_OFFSET			3
 // the bits that the high byte of the length is shifted
@@ -147,6 +145,14 @@ static size_t tls_buffer_take (TlsBuffer *buffer, void *data, const size_t size)
 
 }
 
+// the bytes of a record that follow its header
+static size_t tls_record_length (const u8 *header) {
+
+	return ((size_t) header[TLS_RECORD_LENGTH_OFFSET] << TLS_RECORD_LENGTH_SHIFT)
+		| (size_t) header[TLS_RECORD_LENGTH_OFFSET + 1];
+
+}
+
 // a whole record already arrived, so the provider can decrypt it without receiving
 static bool tls_buffer_has_record (const TlsBuffer *buffer) {
 
@@ -154,11 +160,7 @@ static bool tls_buffer_has_record (const TlsBuffer *buffer) {
 
 	const size_t used = tls_buffer_used (buffer);
 	if (used >= TLS_RECORD_HEADER_SIZE) {
-		const u8 *header = buffer->bytes + buffer->start;
-		const size_t length = ((size_t) header[TLS_RECORD_LENGTH_OFFSET] << TLS_RECORD_LENGTH_SHIFT)
-			| (size_t) header[TLS_RECORD_LENGTH_OFFSET + 1];
-
-		retval = (used >= (TLS_RECORD_HEADER_SIZE + length));
+		retval = (used >= (TLS_RECORD_HEADER_SIZE + tls_record_length (buffer->bytes + buffer->start)));
 	}
 
 	return retval;
@@ -550,8 +552,8 @@ static TlsFailure tls_connection_failed (TlsConnection *connection, const TlsFai
 
 }
 
-// receives what came, without waiting; returns the bytes, 0 when the peer closed, -1 with errno
-static ssize_t tls_connection_receive_records (TlsConnection *connection, const int flags) {
+// receives what came, up to some bytes; returns the bytes, 0 when the peer closed, -1 with errno
+static ssize_t tls_connection_receive_records (TlsConnection *connection, const size_t most, const int flags) {
 
 	ssize_t received = -1;
 
@@ -560,6 +562,7 @@ static ssize_t tls_connection_receive_records (TlsConnection *connection, const 
 	size_t room = connection->input.capacity - connection->input.end;
 	(void) pthread_mutex_unlock (&connection->mutex);
 
+	if (room > most) room = most;
 	if (room > sizeof (tls_connection_receive_scratch)) room = sizeof (tls_connection_receive_scratch);
 
 	do {
@@ -571,6 +574,39 @@ static ssize_t tls_connection_receive_records (TlsConnection *connection, const 
 		(void) tls_buffer_append (&connection->input, tls_connection_receive_scratch, (size_t) received);
 		(void) pthread_mutex_unlock (&connection->mutex);
 	}
+
+	return received;
+
+}
+
+// counts the bytes that were received of a record, its header tells how many are left
+static void tls_connection_record_received (TlsConnection *connection, const u8 *bytes, const size_t size) {
+
+	if (connection->record_left) {
+		connection->record_left -= size;
+	}
+
+	else {
+		(void) memcpy (connection->record_header + connection->record_header_size, bytes, size);
+		connection->record_header_size += size;
+
+		if (connection->record_header_size == TLS_RECORD_HEADER_SIZE) {
+			connection->record_left = tls_record_length (connection->record_header);
+			connection->record_header_size = 0;
+		}
+	}
+
+}
+
+// receives only what is left of the header or of the body of a record: what the peer sends after its handshake
+// stays in the socket, a poll () would never report it if the handshake took it
+static ssize_t tls_connection_receive_record (TlsConnection *connection) {
+
+	const size_t missing = connection->record_left ?
+		connection->record_left : (TLS_RECORD_HEADER_SIZE - connection->record_header_size);
+
+	const ssize_t received = tls_connection_receive_records (connection, missing, MSG_DONTWAIT);
+	if (received > 0) tls_connection_record_received (connection, tls_connection_receive_scratch, (size_t) received);
 
 	return received;
 
@@ -664,7 +700,7 @@ static TlsFailure tls_connection_handshake_receive (
 	}
 
 	else if (!arrived) {
-		const ssize_t received = tls_connection_receive_records (connection, MSG_DONTWAIT);
+		const ssize_t received = tls_connection_receive_record (connection);
 
 		if (!received) failure = TLS_FAILURE_CLOSED;
 		else if ((received < 0) && !tls_connection_would_block (errno)) failure = TLS_FAILURE_SYSTEM;
@@ -764,7 +800,7 @@ static bool tls_connection_handshake_take (TlsConnection *connection, TlsFailure
 	bool advances = arrived;
 
 	if (!arrived) {
-		const ssize_t received = tls_connection_receive_records (connection, MSG_DONTWAIT);
+		const ssize_t received = tls_connection_receive_records (connection, TLS_INPUT_SIZE, MSG_DONTWAIT);
 		advances = (received > 0);
 
 		if (!received) *failure = TLS_FAILURE_CLOSED;
@@ -893,7 +929,7 @@ ssize_t tls_connection_receive (
 		}
 
 		else {
-			const ssize_t received = tls_connection_receive_records (connection, flags & MSG_DONTWAIT);
+			const ssize_t received = tls_connection_receive_records (connection, TLS_INPUT_SIZE, flags & MSG_DONTWAIT);
 
 			// a close without close_notify ends the stream as a close of the socket
 			if (!received) {

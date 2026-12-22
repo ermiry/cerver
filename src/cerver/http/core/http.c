@@ -227,6 +227,8 @@ HttpCerver *http_cerver_new (void) {
 		http_cerver->compression_min_size = HTTP_COMPRESSION_DEFAULT_MIN_SIZE;
 		http_cerver->compression_level = HTTP_COMPRESSION_DEFAULT_LEVEL;
 
+		http_cerver->video_chunk_size = HTTP_RESPONSE_VIDEO_CHUNK_SIZE;
+
 		http_cerver->trusted_proxies = HTTP_CERVER_DEFAULT_TRUSTED_PROXIES;
 		http_cerver->n_trusted_proxies = 0;
 		(void) memset (
@@ -869,6 +871,38 @@ static void http_cerver_init_health (const HttpCerver *http_cerver) {
 
 }
 
+// the first routes API (http_route_* registered with http_cerver_route_register ()) is deprecated since the 2.1,
+// a cerver that still uses it is warned once each time that it starts, not once for each route
+static void http_cerver_init_deprecated_routes (const HttpCerver *http_cerver) {
+
+	const size_t n_routes = dlist_size (http_cerver->routes);
+
+	if (n_routes) {
+		cerver_log_warning (
+			"Cerver %s registers %zu routes with the first routes API (http_route_*), deprecated in the 2.1: "
+			"register them in groups (http_cerver_group_create (), http_group_route_add ())",
+			http_cerver->cerver->info->name, n_routes
+		);
+	}
+
+}
+
+// a thread for each client of a web cerver is deprecated since the 2.1, the event loops replace it;
+// HTTP/2 is still served only by the threads until it runs in the loops, so a cerver with it is not warned
+static void http_cerver_init_deprecated_threads (const HttpCerver *http_cerver) {
+
+	const bool threads = (http_cerver->cerver->handler_type == CERVER_HANDLER_TYPE_THREADS);
+
+	if (threads && !http_cerver->http2) {
+		cerver_log_warning (
+			"Cerver %s handles its clients with CERVER_HANDLER_TYPE_THREADS, deprecated in the 2.1 for web cervers: "
+			"use CERVER_HANDLER_TYPE_EVENTS",
+			http_cerver->cerver->info->name
+		);
+	}
+
+}
+
 static unsigned int http_cerver_init_internal (
 	HttpCerver *http_cerver
 ) {
@@ -878,6 +912,10 @@ static unsigned int http_cerver_init_internal (
 	#ifdef HTTP_DEBUG
 	cerver_log_msg ("Initializing HTTP cerver...");
 	#endif
+
+	http_cerver_init_deprecated_routes (http_cerver);
+
+	http_cerver_init_deprecated_threads (http_cerver);
 
 	http_cerver_init_keep_alive (http_cerver);
 

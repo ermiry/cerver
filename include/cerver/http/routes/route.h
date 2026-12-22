@@ -435,6 +435,9 @@ CERVER_PUBLIC void http_route_delete (void *route_ptr);
  * @param[in] handler the handler of the method; an invalid method is logged and gets no handler
  * @return the new route, released with http_route_delete () (the HTTP cerver releases the ones that it has); NULL
  * for a NULL actual_route or if it could not be allocated
+ * @deprecated The first routes API is deprecated in the 2.1, and a web cerver that registers its routes logs a
+ * warning each time that it starts: the routes go in groups (http_cerver_group_create (), http_group_route_add ()).
+ * It is removed in a later 2.x.
  */
 CERVER_EXPORT HttpRoute *http_route_create (
 	const HttpRequestMethod method,

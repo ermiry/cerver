@@ -818,6 +818,27 @@ static void pools_metrics_expect (const PoolsServer *server, const char *line, c
 
 }
 
+// waits until the metrics of the cerver have a line: a loop counts a request after it gave it to its pool,
+// so its response can arrive before
+static void pools_metrics_wait (const PoolsServer *server, const char *line) {
+
+	bool found = false;
+
+	const double deadline = test_wait_now () + (double) (POOLS_WAIT_TIMEOUT * test_time_scale ());
+	while (!found && (test_wait_now () < deadline)) {
+		String *metrics = http_cerver_metrics_generate (server->http_cerver);
+		test_check_ptr (metrics);
+
+		found = (strstr (metrics->str, line) != NULL);
+		str_delete (metrics);
+
+		if (!found) pools_pause ();
+	}
+
+	pools_metrics_expect (server, line, true);
+
+}
+
 // the stats of the admin routes have a text
 static void pools_admin_expect (const PoolsServer *server, const char *text) {
 
@@ -1414,7 +1435,7 @@ static void test_pools_wait (void) {
 	test_check_unsigned_eq (__atomic_load_n (&server->slow->n_unavailable, __ATOMIC_ACQUIRE), 1, NULL);
 
 	// the time that each one waited: the one whose wait ended waited the time of the pool
-	pools_metrics_expect (server, "cerver_http_pool_parked_seconds_count{pool=\"slow\"} 2\n", true);
+	pools_metrics_wait (server, "cerver_http_pool_parked_seconds_count{pool=\"slow\"} 2\n");
 	pools_metrics_expect (server, "cerver_http_pool_parked_seconds_bucket{pool=\"slow\",le=\"+Inf\"} 2\n", true);
 	pools_metrics_expect (server, "cerver_http_pool_parked_seconds_count{pool=\"default\"} 0\n", true);
 	test_check (

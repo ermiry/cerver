@@ -418,7 +418,7 @@ static size_t disconnect_tls_request_record (RawTls *raw, unsigned char *record,
 
 static void disconnect_tls_check_answers (const DisconnectTlsServer *server, const TestCertificates *certificates) {
 
-	const RawTlsOptions options = { 0, 0, NULL, NULL, NULL, 0, certificates->authority, NULL, NULL, NULL, NULL };
+	const RawTlsOptions options = { 0, 0, NULL, NULL, NULL, 0, certificates->authority, NULL, NULL, NULL, NULL, NULL, 0, 0 };
 
 	RawTls *raw = raw_tls_connect (server->port, &options);
 	test_check_true (raw->connected);
@@ -496,7 +496,7 @@ static void disconnect_tls_cut_record (
 	const size_t cut, const DisconnectTlsForm form
 ) {
 
-	const RawTlsOptions options = { 0, 0, NULL, NULL, NULL, 0, certificates->authority, NULL, NULL, NULL, NULL };
+	const RawTlsOptions options = { 0, 0, NULL, NULL, NULL, 0, certificates->authority, NULL, NULL, NULL, NULL, NULL, 0, 0 };
 
 	const u64 handshakes = disconnect_tls_handshakes (server);
 

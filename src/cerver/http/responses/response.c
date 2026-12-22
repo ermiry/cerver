@@ -7,6 +7,7 @@
 
 #include <fcntl.h>
 #include <poll.h>
+#include <pthread.h>
 #include <strings.h>
 #include <sys/sendfile.h>
 #include <sys/socket.h>
@@ -101,19 +102,16 @@ static void http_response_producer_delete (
 
 }
 
+// the readers of the producer hold it while they read its cerver (its origins, its default headers),
+// so the cerver that ends is not released while they read it (http_responses_follow ())
+static pthread_rwlock_t producer_lock = PTHREAD_RWLOCK_INITIALIZER;
+
 // the HTTP cerver whose defaults (its response headers, its origins) a response without a request takes,
 // NULL without an HTTP cerver; it can change when its own one ends while another HTTP cerver is alive,
-// so each function loads it once
+// so it is read with producer_lock
 static const HttpCerver *http_response_producer_cerver (void) {
 
 	return producer ? __atomic_load_n (&producer->http_cerver, __ATOMIC_ACQUIRE) : NULL;
-
-}
-
-// the HTTP cerver of a request, the producer one without a request
-static const HttpCerver *http_response_receive_cerver (const HttpReceive *http_receive) {
-
-	return http_receive ? http_receive->http_cerver : http_response_producer_cerver ();
 
 }
 
@@ -592,13 +590,39 @@ static u8 http_response_add_whitelisted_origin (
 }
 
 // works like http_response_add_cors_header () but first
+// checks if the domain matches any entry in the whitelist of the cerver
+// returns 0 on success, 1 on error
+u8 http_response_add_whitelist_cors_header_from_cerver (
+	HttpResponse *response, const HttpCerver *http_cerver, const char *domain
+) {
+
+	return http_response_add_whitelisted_origin (response, http_cerver, domain);
+
+}
+
+// the whitelist of the producer cerver, that is not released while it is read
+static u8 http_response_add_producer_whitelisted_origin (
+	HttpResponse *response, const char *domain
+) {
+
+	(void) pthread_rwlock_rdlock (&producer_lock);
+
+	const u8 retval = http_response_add_whitelisted_origin (response, http_response_producer_cerver (), domain);
+
+	(void) pthread_rwlock_unlock (&producer_lock);
+
+	return retval;
+
+}
+
+// works like http_response_add_cors_header () but first
 // checks if the domain matches any entry in the whitelist of the producer cerver
 // returns 0 on success, 1 on error
 u8 http_response_add_whitelist_cors_header (
 	HttpResponse *response, const char *domain
 ) {
 
-	return http_response_add_whitelisted_origin (response, http_response_producer_cerver (), domain);
+	return http_response_add_producer_whitelisted_origin (response, domain);
 
 }
 
@@ -608,7 +632,7 @@ u8 http_response_add_whitelist_cors_header_from_origin (
 	HttpResponse *response, const HttpOrigin *origin
 ) {
 
-	return origin ? http_response_add_whitelist_cors_header (
+	return origin ? http_response_add_producer_whitelisted_origin (
 		response, origin->value
 	) : 1;
 
@@ -924,10 +948,15 @@ void http_response_compile_header_with_cerver (
 
 }
 
-// the header without a request takes the default headers of the producer cerver
+// the header without a request takes the default headers of the producer cerver,
+// that is not released while they are read
 void http_response_compile_header (HttpResponse *response) {
 
+	(void) pthread_rwlock_rdlock (&producer_lock);
+
 	http_response_compile_header_with_cerver (response, http_response_producer_cerver ());
+
+	(void) pthread_rwlock_unlock (&producer_lock);
 
 }
 
@@ -993,11 +1022,31 @@ u8 http_response_compile_with_cerver (
 
 }
 
-// a response compiled without a request takes the default headers of the producer cerver
+// a response compiled without a request takes the default headers of the producer cerver,
+// that is not released while they are read
 // returns 0 on success, 1 on error
 u8 http_response_compile (HttpResponse *response) {
 
-	return http_response_compile_with_cerver (response, http_response_producer_cerver ());
+	(void) pthread_rwlock_rdlock (&producer_lock);
+
+	const u8 retval = http_response_compile_with_cerver (response, http_response_producer_cerver ());
+
+	(void) pthread_rwlock_unlock (&producer_lock);
+
+	return retval;
+
+}
+
+// a response with a request takes the default headers of the cerver of the request,
+// one without a request the ones of the producer cerver
+// returns 0 on success, 1 on error
+static u8 http_response_compile_for_receive (
+	HttpResponse *response, const HttpReceive *http_receive
+) {
+
+	return http_receive ?
+		http_response_compile_with_cerver (response, http_receive->http_cerver) :
+		http_response_compile (response);
 
 }
 
@@ -2436,7 +2485,7 @@ u8 http_response_create_and_send (
 
 	HttpResponse *response = http_response_create (status, data, data_len);
 	if (response) {
-		if (!http_response_compile_with_cerver (response, http_response_receive_cerver (http_receive))) {
+		if (!http_response_compile_for_receive (response, http_receive)) {
 			retval = http_response_send (response, http_receive);
 		}
 
@@ -2918,11 +2967,11 @@ static u8 http_response_handle_video_unsatisfiable (
 
 }
 
-// bytes=N- sends at most HTTP_RESPONSE_VIDEO_CHUNK_SIZE bytes, and never after the last one of the video
-static void http_response_video_range_open (BytesRange *bytes_range) {
+// bytes=N- sends at most the video chunk size of the cerver bytes, and never after the last one of the video
+static void http_response_video_range_open (BytesRange *bytes_range, const size_t chunk_size) {
 
 	const long last = bytes_range->file_size - 1;
-	const long end = bytes_range->start + HTTP_RESPONSE_VIDEO_CHUNK_SIZE - 1;
+	const long end = bytes_range->start + (long) chunk_size - 1;
 
 	bytes_range->end = (end < last) ? end : last;
 
@@ -2949,12 +2998,12 @@ static void http_response_video_range_suffix (BytesRange *bytes_range) {
 }
 
 // the range of the video with its last byte, its size is what is sent
-static void http_response_video_range_resolve (BytesRange *bytes_range) {
+static void http_response_video_range_resolve (BytesRange *bytes_range, const size_t chunk_size) {
 
 	switch (bytes_range->type) {
 		case HTTP_RANGE_TYPE_EMPTY:
 		case HTTP_RANGE_TYPE_FIRST:
-			http_response_video_range_open (bytes_range);
+			http_response_video_range_open (bytes_range, chunk_size);
 			break;
 
 		case HTTP_RANGE_TYPE_FULL:
@@ -3035,7 +3084,7 @@ u8 http_response_handle_video (
 		(void) http_request_get_bytes_range (http_receive->request, &bytes_range);
 
 		http_response_video_range_check (&bytes_range);
-		http_response_video_range_resolve (&bytes_range);
+		http_response_video_range_resolve (&bytes_range, http_receive->http_cerver->video_chunk_size);
 
 		retval = http_response_handle_video_answer (http_receive, filename, &bytes_range);
 	}
@@ -3664,20 +3713,29 @@ unsigned int http_responses_init (
 
 }
 
+// a reader of the whitelist of the cerver that ends finishes before it is replaced (and released)
 void http_responses_follow (
 	const HttpCerver *ended, const HttpCerver *alive
 ) {
+
+	(void) pthread_rwlock_wrlock (&producer_lock);
 
 	if (producer && (http_response_producer_cerver () == ended)) {
 		__atomic_store_n (&producer->http_cerver, alive, __ATOMIC_RELEASE);
 	}
 
+	(void) pthread_rwlock_unlock (&producer_lock);
+
 }
 
 void http_responses_end (void) {
 
+	(void) pthread_rwlock_wrlock (&producer_lock);
+
 	http_response_producer_delete (producer);
 	producer = NULL;
+
+	(void) pthread_rwlock_unlock (&producer_lock);
 
 }
 

@@ -93,6 +93,16 @@ void http_cerver_set_compression_min_size (
 
 }
 
+void http_cerver_set_video_chunk_size (
+	HttpCerver *http_cerver, const size_t chunk_size
+) {
+
+	if (http_cerver) {
+		http_cerver->video_chunk_size = chunk_size ? chunk_size : HTTP_RESPONSE_VIDEO_CHUNK_SIZE;
+	}
+
+}
+
 void http_cerver_set_compression_level (
 	HttpCerver *http_cerver, const int level
 ) {

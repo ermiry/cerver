@@ -1,61 +1,19 @@
 ## General
-- Opening the uploaded files only when their names are new
-- Retrying the names of uploads with other random numbers
-- Saving the files that a client receives with the same names
-- Documented the bytes removed from a sanitized filename
-- Updated the roadmap with the h2 WebSockets & the client
-- Updated the CLAUDE.md with the HTTP clients of 2.1b-28
-- Added the new changes of 2.1b-28 to the incompatibilities
+- Updated the roadmap with the deprecations in the 2.1b-29
+- Updated the CLAUDE.md with the warnings of the 2.1b-29
+- Added the changes of the 2.1b-29 to the incompatibilities
 
 ## HTTP
-- Growing the headers of the parts of multiparts in the arena
-- Growing the values of the parts of multiparts in the arenas
-- Growing the filenames of parts & cutting the saved names
-- Kept the original filenames of the parts before the sanitize
-- Splitting the params of each part with their quoted strings
-- Sanitizing the filenames of the parts in a single linear pass
-- Deprecated the two old sizes of the filenames & the values
-- Warned about the memory that parts can take in the arena
-- Offering the extended CONNECT of WebSockets to clients
-- Writing the extended CONNECT as an upgrade of HTTP/1.1
-- Answering a 200 to the upgrade of an extended CONNECT
-- Reading the interim responses without bodies & below 100
-- Refusing the bytes of paths & values that HTTP/1.1 refuses
-- Taking the protocol of the extended CONNECT in any case
-- Waiting for a window of a stream before its writable socket
-- Setting a WebSocket with its transport, not with its socket
-- Starting the WebSocket of a stream without its own thread
-- Added a transport of WebSockets over streams of HTTP/2
-- Added an echo WebSocket to the example of HTTP/2 now
-- Added the public parser of URLs with its scheme & its port
-- Taking the url of the WebSocket client with the URL parser
-- Added a client of the HTTP/1.1 requests & llhttp responses
-- Added the client side of the connection of HTTP/2 & ALPN
-- Connecting the WebSocket client over a stream of HTTP/2
-- Added an example that fetches a URL with the HTTP client
-- Answering a 431 to a header block too big for the settings
-- Added a deadline for the requests that wait in their queues
-- Refusing the settings of HTTP/2 servers out of their range
-- Failing the requests whose response lost some of its fields
-- Limiting the bytes of each header while a response arrives
-- Ending the TLS handshake with the timeout of its connect
-- Ending the WebSocket of a stream after a partial h2 frame
+- Added the content types for the mov & mkv videos (#374)
+- Setting the chunk size of the videos of each cerver (#376)
+- Added the whitelist of a cerver for the CORS of responses
+- Holding the lock of the producer while reading its whitelist
+- Holding the lock of the producer while reading its headers
+- Releasing the errors of OpenSSL that an invalid key leaves
+- Warning when a web cerver starts with the first routes API
+- Warning when a web cerver starts with a thread for clients
+- Marked the first routes API as deprecated in its comments
 
 ## Tests
-- Added the tests of the received files with names that exist
-- Added a test of the bytes that the sanitized filenames lose
-- Waiting until the stats count the failures of a TLS 1.1 client
-- Added the tests of the statuses & the bytes bridges refuse
-- Added the tests of the WebSockets on streams of HTTP/2
-- Added the tests of the URL parser & of the requests client
-- Added a fuzzer of the URLs that the public parser accepts
-- Added a fuzzer of the responses that HTTP/1.1 clients take
-- Added a fuzzer of the requests that the bridge in h2 writes
-- Added a test of the 431 of a header block over its limit too
-- Added the tests of requests that waited past their timeout
-- Added a faults test of an HPACK encoder without memory
-- Fuzzing the bridge & the responses with the other targets
-- Added the tests of the settings & fields that clients refuse
-- Added the test of the headers of responses that never end
-- Added the test of the handshakes that a server never ends
-- Added a faults test of the partial frame that a tunnel sends
+- Added a test of the whitelist read while its cerver is ending
+- Added the tests of the warnings for the first API & threads

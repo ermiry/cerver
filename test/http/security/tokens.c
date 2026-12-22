@@ -5,6 +5,8 @@
 #include <string.h>
 #include <time.h>
 
+#include <openssl/err.h>
+
 #include <cerver/core/cerver.h>
 #include <cerver/core/end.h>
 
@@ -395,6 +397,28 @@ static void tokens_keys (void) {
 
 }
 
+// an invalid key left the errors of OpenSSL in the queue of the thread that loaded it (the one that starts the
+// cerver, that lives long), only the signatures and the verifications released theirs (§49 #7)
+static void tokens_keys_errors_queue (void) {
+
+	JwtKeyError error = JWT_KEY_ERROR_NONE;
+
+	ERR_clear_error ();
+
+	test_check_null_ptr (jwt_key_create (JWT_ALG_RS256, JWT_KEY_TYPE_PUBLIC, (const unsigned char *) TOKENS_SECRET, strlen (TOKENS_SECRET), &error));
+	test_check_int_eq (error, JWT_KEY_ERROR_PEM, NULL);
+	test_check_unsigned_eq (ERR_peek_error (), 0, "an invalid PEM left its errors in the queue");
+
+	test_check_null_ptr (tokens_key_create (JWT_ALG_ES256, JWT_KEY_TYPE_PUBLIC, TOKENS_RSA_PUBLIC_FILE, &error));
+	test_check_int_eq (error, JWT_KEY_ERROR_TYPE, NULL);
+	test_check_unsigned_eq (ERR_peek_error (), 0, "a key of another type left its errors in the queue");
+
+	test_check_null_ptr (tokens_key_create (JWT_ALG_ES256, JWT_KEY_TYPE_PUBLIC, TOKENS_P384_PUBLIC_FILE, &error));
+	test_check_int_eq (error, JWT_KEY_ERROR_CURVE, NULL);
+	test_check_unsigned_eq (ERR_peek_error (), 0, "a key of another curve left its errors in the queue");
+
+}
+
 // ES256 signs with its curve and with a low S, and verifies its own signatures
 static void tokens_ecdsa (void) {
 
@@ -644,6 +668,7 @@ void http_tests_tokens (void) {
 	test_run (tokens_algorithm);
 	test_run (tokens_parts);
 	test_run (tokens_keys);
+	test_run (tokens_keys_errors_queue);
 	test_run (tokens_ecdsa);
 	test_run (tokens_cerver_keys);
 	test_run (tokens_cerver_claims);

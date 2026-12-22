@@ -48,6 +48,10 @@ extern void http_tests_proxy (void);
 
 extern void http_tests_origins_whitelist (void);
 
+extern void http_tests_origins_two_cervers (void);
+
+extern void http_tests_origins_from_cerver (void);
+
 extern void http_tests_jwt (void);
 
 extern void http_tests_jwt_encode (void);
@@ -57,6 +61,8 @@ extern void http_tests_jwt_decode (void);
 extern void http_tests_tokens (void);
 
 extern void http_tests_admin (void);
+
+extern void http_tests_deprecated (void);
 
 extern void http_tests_receive (void);
 
