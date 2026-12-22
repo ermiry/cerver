@@ -1321,7 +1321,8 @@ CERVER_PUBLIC size_t http_tree_get_n_endpoints (const HttpTree *tree);
 /**
  * @brief Returns the compiled endpoints as json.
  *
- * `{"n_endpoints": N, "endpoints": [{"method", "path", "auth", "modifier", "compatibility"}]}`
+ * `{"n_endpoints": N, "endpoints": [{"method", "path", "auth", "modifier", "compatibility"}]}`, and the "listener" of
+ * the endpoints that are only served in one
  *
  * @param[in] tree the tree
  * @return the json, allocated with malloc (); NULL if the tree is not compiled

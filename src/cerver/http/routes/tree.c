@@ -2256,6 +2256,29 @@ static const char *http_tree_print_auth (const HttpEndpoint *endpoint) {
 
 }
 
+// the listener of each method of a route that has a limited one
+static void http_tree_print_listeners (const HttpRouteNode *node, const char *indent) {
+
+	char values[HTTP_TREE_PRINT_VALUES_SIZE] = { 0 };
+	size_t length = 0;
+
+	for (unsigned int method = 0; method < REQUEST_METHOD_SIZE; method++) {
+		const HttpEndpoint *endpoint = node->endpoints[method];
+		if (endpoint && http_endpoint_is_limited (endpoint)) {
+			char value[HTTP_TREE_PRINT_VALUES_SIZE] = { 0 };
+			(void) snprintf (
+				value, HTTP_TREE_PRINT_VALUES_SIZE, "%s %u",
+				http_request_method_to_string (endpoint->method), endpoint->resolved.listener
+			);
+
+			http_tree_print_append (values, &length, value);
+		}
+	}
+
+	cerver_log_msg ("%sListener: %s", indent, values);
+
+}
+
 static void http_tree_print_node (
 	const HttpRouteNode *node, char *indent, const size_t depth
 );
@@ -2299,6 +2322,7 @@ static void http_tree_print_route (
 	http_tree_print_methods (node, indent);
 	http_tree_print_value (node, indent, "Modifier", http_tree_print_modifier);
 	http_tree_print_value (node, indent, "Auth", http_tree_print_auth);
+	if (node->limited) http_tree_print_listeners (node, indent);
 
 	const size_t n_children = http_tree_print_count_children (node);
 	if (n_children) {
@@ -2402,6 +2426,12 @@ static json_t *http_tree_endpoint_json (const HttpEndpoint *endpoint) {
 
 		if (endpoint->resolved.modifier == HTTP_ROUTE_MODIFIER_WEB_SOCKET) {
 			(void) json_object_set_new (endpoint_object, "websocket", http_tree_web_socket_json (endpoint));
+		}
+
+		if (http_endpoint_is_limited (endpoint)) {
+			(void) json_object_set_new (
+				endpoint_object, "listener", json_integer ((json_int_t) endpoint->resolved.listener)
+			);
 		}
 	}
 
