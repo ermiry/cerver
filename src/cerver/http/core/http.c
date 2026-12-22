@@ -871,6 +871,22 @@ static void http_cerver_init_health (const HttpCerver *http_cerver) {
 
 }
 
+// the first routes API (http_route_* registered with http_cerver_route_register ()) is deprecated since the 2.1,
+// a cerver that still uses it is warned once each time that it starts, not once for each route
+static void http_cerver_init_deprecated_routes (const HttpCerver *http_cerver) {
+
+	const size_t n_routes = dlist_size (http_cerver->routes);
+
+	if (n_routes) {
+		cerver_log_warning (
+			"Cerver %s registers %zu routes with the first routes API (http_route_*), deprecated in the 2.1: "
+			"register them in groups (http_cerver_group_create (), http_group_route_add ())",
+			http_cerver->cerver->info->name, n_routes
+		);
+	}
+
+}
+
 static unsigned int http_cerver_init_internal (
 	HttpCerver *http_cerver
 ) {
@@ -880,6 +896,8 @@ static unsigned int http_cerver_init_internal (
 	#ifdef HTTP_DEBUG
 	cerver_log_msg ("Initializing HTTP cerver...");
 	#endif
+
+	http_cerver_init_deprecated_routes (http_cerver);
 
 	http_cerver_init_keep_alive (http_cerver);
 
