@@ -123,6 +123,22 @@ CERVER_EXPORT u8 http_web_socket_client_set_url (
 );
 
 /**
+ * @brief Opens the WebSocket of a client over a stream of HTTP/2 (RFC 8441).
+ *
+ * A wss:// url offers `h2` and `http/1.1` in ALPN and uses HTTP/2 when the server takes it; a ws:// url uses HTTP/2
+ * with prior knowledge. The server must say SETTINGS_ENABLE_CONNECT_PROTOCOL in its settings, or the handshake
+ * fails. The WebSocket is the only stream of its connection.
+ *
+ * @warning The ALPN of TLS follows this when the TLS of the client is made: it goes before
+ * http_web_socket_client_set_tls ().
+ *
+ * @param[in,out] client the client; NULL does nothing
+ * @param[in] http2 true to use HTTP/2
+ * @since 2.1b-28
+ */
+CERVER_EXPORT void http_web_socket_client_set_http2 (HttpWebSocketClient *client, const bool http2);
+
+/**
  * @brief Sets the TLS of the wss:// connections of the client; the client takes the settings.
  *
  * @param[in,out] client the client, before it connects

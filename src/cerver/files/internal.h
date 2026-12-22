@@ -61,7 +61,8 @@ CERVER_HIDDEN int file_send_open (
 
 /**
  * @internal
- * @brief The default upload handler: saves the file in the uploads path as "<time>-<random>-<filename>".
+ * @brief The default upload handler: saves the file in the uploads path as "<time>-<random>-<filename>", with
+ * file_receive_unique (), that tries another random number while the name exists.
  *
  * @param[in] cerver the files cerver
  * @param[in] client the client
@@ -99,6 +100,30 @@ u8 file_receive_actual (
 	FileHeader *file_header,
 	const char *file_data, size_t file_data_len,
 	char **saved_filename
+);
+
+/**
+ * @internal
+ * @brief Saves a file in a new path, "<path>/<time>-<random>-<filename>": while the name already exists it tries
+ * another random number from 0 to #FILE_RECEIVE_NAME_RANDOM_MAX, up to #FILE_RECEIVE_NAME_ATTEMPTS names, so it never
+ * overwrites a file.
+ *
+ * @param[in] connection the connection
+ * @param[in] file_header the header of the file, with its filename and its length
+ * @param[in] file_data the first bytes of the file that came in the buffer of the packet, it can be NULL
+ * @param[in] file_data_len the bytes of file_data
+ * @param[in] path the directory where the file is saved
+ * @param[out] saved_filename the path where the file was saved, allocated with malloc (); NULL on error
+ * @retval 0 the whole file was saved
+ * @retval 1 every name already existed, or the file could not be opened, written or received; a file that was
+ * opened is removed, and a file that existed is left as it was
+ * @since 1.9.5
+ */
+CERVER_HIDDEN u8 file_receive_unique (
+	Connection *connection,
+	FileHeader *file_header,
+	const char *file_data, size_t file_data_len,
+	const char *path, char **saved_filename
 );
 
 #ifdef __cplusplus

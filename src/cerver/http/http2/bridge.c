@@ -4,6 +4,8 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include <strings.h>
+
 #include "cerver/types/types.h"
 
 #include "cerver/http/headers/fields.h"
@@ -21,14 +23,16 @@
 // what a header adds to its name and its value in a request of HTTP/1.1: ": " and its end of line
 #define HTTP2_BRIDGE_LINE_OVERHEAD				4
 
-// the bytes of a path or an authority: the visible ones, and the ones above ASCII
+// the bytes of a path or an authority: the visible ones, and the ones above ASCII; the tab of a value
+#define HTTP2_BRIDGE_TAB						0x09
 #define HTTP2_BRIDGE_SPACE						0x20
 #define HTTP2_BRIDGE_DELETE						0x7F
 
 // the size of a chunk in hexadecimal, with its end of line
 #define HTTP2_BRIDGE_CHUNK_SIZE					((2 * sizeof (size_t)) + 3)
 
-// the first status that is not interim, and the one of a protocol switch
+// the first status of all, the first one that is not interim, and the one of a protocol switch
+#define HTTP2_BRIDGE_STATUS_FIRST				100
 #define HTTP2_BRIDGE_STATUS_FINAL				200
 #define HTTP2_BRIDGE_STATUS_SWITCHING			101
 
@@ -50,6 +54,18 @@ static const char http2_bridge_chunked[] = { "Transfer-Encoding: chunked\r\n" };
 static const char http2_bridge_last_chunk[] = { "0\r\n\r\n" };
 static const char http2_bridge_head_method[] = { "HEAD" };
 static const char http2_bridge_asterisk[] = { "*" };
+
+// an extended CONNECT of a WebSocket (RFC 8441) is written as the upgrade of HTTP/1.1 that the handshake takes;
+// its key is never sent, the stream has no Sec-WebSocket-Accept (RFC 8441 section 5)
+static const char http2_bridge_web_socket[] = { "websocket" };
+static const char http2_bridge_upgrade_method[] = { "GET" };
+static const char http2_bridge_upgrade[] = {
+	"Upgrade: websocket\r\n"
+	"Connection: Upgrade\r\n"
+	"Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+};
+static const char http2_bridge_web_socket_key[] = { "sec-websocket-key" };
+static const char http2_bridge_web_socket_accept[] = { "sec-websocket-accept" };
 
 #define HTTP2_BRIDGE_LENGTH(string)				(sizeof (string) - 1)
 
@@ -178,6 +194,10 @@ struct Http2RequestWriter {
 	Http2BridgeBuffer path;
 	Http2BridgeBuffer authority;
 
+	// the :protocol of an extended CONNECT, and the request is the one of a WebSocket over its stream
+	Http2BridgeBuffer protocol;
+	bool tunnel;
+
 	// the lines of the regular fields, and the cookies joined in one
 	Http2BridgeBuffer headers;
 	Http2BridgeBuffer cookie;
@@ -219,6 +239,7 @@ void http2_request_writer_delete (Http2RequestWriter *writer) {
 		http2_bridge_buffer_end (&writer->method);
 		http2_bridge_buffer_end (&writer->path);
 		http2_bridge_buffer_end (&writer->authority);
+		http2_bridge_buffer_end (&writer->protocol);
 		http2_bridge_buffer_end (&writer->headers);
 		http2_bridge_buffer_end (&writer->cookie);
 		http2_bridge_buffer_end (&writer->request);
@@ -279,6 +300,50 @@ static bool http2_bridge_is_all_visible (const char *bytes, const size_t length)
 
 }
 
+// a byte of the value of a header of HTTP/1.1: no control bytes but the tab (RFC 9110 section 5.5), the parser
+// of HTTP/1.1 takes no other
+static bool http2_bridge_is_value_byte (const char byte) {
+
+	const unsigned char value = (unsigned char) byte;
+
+	return ((value >= HTTP2_BRIDGE_SPACE) || (value == HTTP2_BRIDGE_TAB)) && (value != HTTP2_BRIDGE_DELETE);
+
+}
+
+static bool http2_bridge_is_all_value (const char *bytes, const size_t length) {
+
+	bool valid = true;
+
+	for (size_t index = 0; valid && (index < length); index++) {
+		valid = http2_bridge_is_value_byte (bytes[index]);
+	}
+
+	return valid;
+
+}
+
+// a byte of a path: a visible one of ASCII, the parser of HTTP/1.1 takes no other in a request line (RFC 3986
+// section 2), a path with others is sent percent-encoded
+static bool http2_bridge_is_path_byte (const char byte) {
+
+	const unsigned char value = (unsigned char) byte;
+
+	return (value > HTTP2_BRIDGE_SPACE) && (value < HTTP2_BRIDGE_DELETE);
+
+}
+
+static bool http2_bridge_is_all_path (const char *bytes, const size_t length) {
+
+	bool valid = true;
+
+	for (size_t index = 0; valid && (index < length); index++) {
+		valid = http2_bridge_is_path_byte (bytes[index]);
+	}
+
+	return valid;
+
+}
+
 // the origin form or the asterisk one (RFC 9113 section 8.3.1)
 static bool http2_bridge_path_is_valid (const char *path, const size_t length) {
 
@@ -286,7 +351,7 @@ static bool http2_bridge_path_is_valid (const char *path, const size_t length) {
 		(path[0] == '/') || http2_bridge_equal (path, length, http2_bridge_asterisk, HTTP2_BRIDGE_LENGTH (http2_bridge_asterisk))
 	);
 
-	return form && http2_bridge_is_all_visible (path, length);
+	return form && http2_bridge_is_all_path (path, length);
 
 }
 
@@ -330,7 +395,13 @@ static Http2BridgeError http2_request_writer_pseudo (
 			);
 			break;
 
-		// the scheme and the protocol say nothing to a request of HTTP/1.1
+		case HTTP2_FIELD_KIND_PROTOCOL:
+			error = http2_request_writer_target (
+				&writer->protocol, http2_bridge_is_all_visible (field->value, field->value_length), field
+			);
+			break;
+
+		// the scheme says nothing to a request of HTTP/1.1
 		default: break;
 	}
 
@@ -368,14 +439,21 @@ static bool http2_request_writer_line (
 }
 
 // a regular field that has no line of its own: the host of a request with an authority, that is its Host,
-// and a content-length that says again the one that was written
+// a content-length that says again the one that was written, and a key of a WebSocket in an extended CONNECT,
+// that has the one of its upgrade (its pseudo-headers come before its regular fields)
 static bool http2_request_writer_skips (
 	Http2RequestWriter *writer, const Http2HpackField *field
 ) {
 
 	bool skips = false;
 
-	if (http2_bridge_equal (
+	if (writer->protocol.used && http2_bridge_equal (
+		field->name, field->name_length, http2_bridge_web_socket_key, HTTP2_BRIDGE_LENGTH (http2_bridge_web_socket_key)
+	)) {
+		skips = true;
+	}
+
+	else if (http2_bridge_equal (
 		field->name, field->name_length, http2_bridge_host_name, HTTP2_BRIDGE_LENGTH (http2_bridge_host_name)
 	)) {
 		skips = (writer->authority.used > 0);
@@ -434,6 +512,13 @@ Http2BridgeError http2_request_writer_field (
 	Http2FieldKind kind = HTTP2_FIELD_KIND_REGULAR;
 	writer->fields_error = http2_request_fields_check (&writer->fields, field, &kind);
 
+	// a value with control bytes is one that RFC 9113 takes but a header of HTTP/1.1 does not; the pseudo-headers
+	// have the checks of their parts
+	const bool regular = (writer->fields_error == HTTP2_FIELDS_ERROR_NONE) && (kind == HTTP2_FIELD_KIND_REGULAR);
+	if (regular && !http2_bridge_is_all_value (field->value, field->value_length)) {
+		writer->fields_error = HTTP2_FIELDS_ERROR_VALUE;
+	}
+
 	if (writer->fields_error != HTTP2_FIELDS_ERROR_NONE) return HTTP2_BRIDGE_ERROR_FIELDS;
 
 	if (!http2_request_writer_fits (writer, field)) return HTTP2_BRIDGE_ERROR_SIZE;
@@ -444,12 +529,21 @@ Http2BridgeError http2_request_writer_field (
 
 }
 
+// the method of the request line: the one of an upgrade for an extended CONNECT
+static bool http2_request_writer_method (Http2RequestWriter *writer) {
+
+	return writer->tunnel ?
+		http2_bridge_buffer_append (&writer->request, http2_bridge_upgrade_method, HTTP2_BRIDGE_LENGTH (http2_bridge_upgrade_method)) :
+		http2_bridge_buffer_append (&writer->request, writer->method.bytes, writer->method.used);
+
+}
+
 // the request line, and the authority as the Host header
 static bool http2_request_writer_request_line (Http2RequestWriter *writer) {
 
 	Http2BridgeBuffer *request = &writer->request;
 
-	bool written = http2_bridge_buffer_append (request, writer->method.bytes, writer->method.used)
+	bool written = http2_request_writer_method (writer)
 		&& http2_bridge_buffer_append (request, " ", 1)
 		&& http2_bridge_buffer_append (request, writer->path.bytes, writer->path.used)
 		&& http2_bridge_buffer_append (request, http2_bridge_version, HTTP2_BRIDGE_LENGTH (http2_bridge_version));
@@ -482,22 +576,40 @@ static bool http2_request_writer_headers (Http2RequestWriter *writer) {
 		written = http2_bridge_buffer_append (request, http2_bridge_chunked, HTTP2_BRIDGE_LENGTH (http2_bridge_chunked));
 	}
 
+	if (written && writer->tunnel) {
+		written = http2_bridge_buffer_append (request, http2_bridge_upgrade, HTTP2_BRIDGE_LENGTH (http2_bridge_upgrade));
+	}
+
 	return written && http2_bridge_buffer_append (request, http2_bridge_line_end, HTTP2_BRIDGE_LENGTH (http2_bridge_line_end));
 
 }
 
-// the pseudo-headers that the request needs; a CONNECT request is not served
+// only the extended CONNECT of a WebSocket is served, and its stream goes on after its head
+static Http2BridgeError http2_request_writer_connect (
+	Http2RequestWriter *writer, const bool end_stream
+) {
+
+	// the name of a protocol is in any case (RFC 9110 section 7.8)
+	writer->tunnel = !end_stream
+		&& (writer->protocol.used == HTTP2_BRIDGE_LENGTH (http2_bridge_web_socket))
+		&& !strncasecmp (writer->protocol.bytes, http2_bridge_web_socket, writer->protocol.used);
+
+	return writer->tunnel ? HTTP2_BRIDGE_ERROR_NONE : HTTP2_BRIDGE_ERROR_CONNECT;
+
+}
+
+// the pseudo-headers that the request needs; the cerver takes the extended CONNECT (RFC 8441)
 static Http2BridgeError http2_request_writer_head_check (
 	Http2RequestWriter *writer, const bool end_stream
 ) {
 
 	Http2BridgeError error = HTTP2_BRIDGE_ERROR_NONE;
 
-	writer->fields_error = http2_request_fields_end (&writer->fields, false);
+	writer->fields_error = http2_request_fields_end (&writer->fields, true);
 
-	if (writer->fields.connect) error = HTTP2_BRIDGE_ERROR_CONNECT;
+	if (writer->fields_error != HTTP2_FIELDS_ERROR_NONE) error = HTTP2_BRIDGE_ERROR_FIELDS;
 
-	else if (writer->fields_error != HTTP2_FIELDS_ERROR_NONE) error = HTTP2_BRIDGE_ERROR_FIELDS;
+	else if (writer->fields.connect) error = http2_request_writer_connect (writer, end_stream);
 
 	else if (end_stream && writer->fields.has_content_length && writer->fields.content_length) {
 		error = HTTP2_BRIDGE_ERROR_LENGTH;
@@ -516,17 +628,19 @@ Http2BridgeError http2_request_writer_head_end (
 	Http2BridgeError error = http2_request_writer_head_check (writer, end_stream);
 
 	if (error == HTTP2_BRIDGE_ERROR_NONE) {
-		// a request without a length whose stream goes on has its data in chunks
-		writer->chunked = !end_stream && !writer->fields.has_content_length;
+		// a request without a length whose stream goes on has its data in chunks,
+		// but the data of the stream of a WebSocket is its frames, never a body
+		writer->chunked = !end_stream && !writer->tunnel && !writer->fields.has_content_length;
 
 		if (!http2_request_writer_request_line (writer) || !http2_request_writer_headers (writer)) {
 			error = HTTP2_BRIDGE_ERROR_MEMORY;
 		}
 	}
 
+	// the upgrade of a WebSocket is complete with its head
 	if (error == HTTP2_BRIDGE_ERROR_NONE) {
 		writer->head_ended = true;
-		writer->ended = end_stream;
+		writer->ended = end_stream || writer->tunnel;
 	}
 
 	return error;
@@ -603,6 +717,12 @@ Http2FieldsError http2_request_writer_fields_error (
 
 }
 
+bool http2_request_writer_is_tunnel (const Http2RequestWriter *writer) {
+
+	return writer && writer->tunnel;
+
+}
+
 bool http2_request_writer_is_head (const Http2RequestWriter *writer) {
 
 	return writer && http2_bridge_equal (
@@ -634,6 +754,9 @@ struct Http2ResponseReader {
 	// the request was a HEAD one: the headers of its response describe a body that it does not have
 	bool head_request;
 
+	// the request was the extended CONNECT of a WebSocket: its 101 opens the WebSocket over the stream
+	bool tunnel;
+
 	llhttp_t parser;
 	llhttp_settings_t settings;
 
@@ -661,12 +784,23 @@ static int http2_response_reader_stop (Http2ResponseReader *reader, const Http2B
 
 }
 
+// a part of the name or of the value of a header: one that can not be in the headers of the response is not kept
+static int http2_response_reader_header (
+	Http2ResponseReader *reader, Http2BridgeBuffer *buffer, const char *at, const size_t length
+) {
+
+	const bool fits = (reader->field.used + reader->value.used + length) <= HTTP_HEADERS_BUFFER_MAX;
+
+	return (fits && http2_bridge_buffer_append (buffer, at, length)) ?
+		0 : http2_response_reader_stop (reader, HTTP2_BRIDGE_ERROR_MEMORY);
+
+}
+
 static int http2_response_reader_on_field (llhttp_t *parser, const char *at, size_t length) {
 
 	Http2ResponseReader *reader = (Http2ResponseReader *) parser->data;
 
-	return http2_bridge_buffer_append (&reader->field, at, length) ?
-		0 : http2_response_reader_stop (reader, HTTP2_BRIDGE_ERROR_MEMORY);
+	return http2_response_reader_header (reader, &reader->field, at, length);
 
 }
 
@@ -674,8 +808,16 @@ static int http2_response_reader_on_value (llhttp_t *parser, const char *at, siz
 
 	Http2ResponseReader *reader = (Http2ResponseReader *) parser->data;
 
-	return http2_bridge_buffer_append (&reader->value, at, length) ?
-		0 : http2_response_reader_stop (reader, HTTP2_BRIDGE_ERROR_MEMORY);
+	return http2_response_reader_header (reader, &reader->value, at, length);
+
+}
+
+// the accept of the 101 of a WebSocket over a stream, that its response never has (RFC 8441 section 5)
+static bool http2_response_reader_skips (const Http2ResponseReader *reader) {
+
+	return reader->tunnel
+		&& (reader->field.used == HTTP2_BRIDGE_LENGTH (http2_bridge_web_socket_accept))
+		&& !strncasecmp (reader->field.bytes, http2_bridge_web_socket_accept, reader->field.used);
 
 }
 
@@ -684,7 +826,7 @@ static int http2_response_reader_on_value_complete (llhttp_t *parser) {
 
 	Http2ResponseReader *reader = (Http2ResponseReader *) parser->data;
 
-	const u8 failed = http_headers_add_with_name (
+	const u8 failed = http2_response_reader_skips (reader) ? 0 : http_headers_add_with_name (
 		&reader->headers, reader->field.bytes, reader->field.used, reader->value.bytes ? reader->value.bytes : "", reader->value.used
 	);
 
@@ -695,14 +837,39 @@ static int http2_response_reader_on_value_complete (llhttp_t *parser) {
 
 }
 
-// the head of a response: an interim one is followed by another, and a protocol switch is not of a stream
+// the 101 of a WebSocket over a stream is its 200 (RFC 8441 section 5): the head goes to the sink without the end
+// of the stream, and the response is complete, the bytes that follow are the frames of the WebSocket
+static int http2_response_reader_open (Http2ResponseReader *reader) {
+
+	const int stopped = reader->sink.on_head ?
+		reader->sink.on_head (reader->sink.data, HTTP2_BRIDGE_STATUS_FINAL, &reader->headers, false) : 0;
+
+	http_headers_reset (&reader->headers);
+
+	if (stopped) return http2_response_reader_stop (reader, HTTP2_BRIDGE_ERROR_SINK);
+
+	reader->has_head = true;
+	reader->complete = true;
+
+	return HPE_PAUSED;
+
+}
+
+// the head of a response: an interim one is followed by another, and a protocol switch is only the one of the
+// WebSocket of an extended CONNECT
 static int http2_response_reader_on_headers_complete (llhttp_t *parser) {
 
 	Http2ResponseReader *reader = (Http2ResponseReader *) parser->data;
 
 	reader->status = (unsigned int) llhttp_get_status_code (parser);
 
-	if (reader->status == HTTP2_BRIDGE_STATUS_SWITCHING) return http2_response_reader_stop (reader, HTTP2_BRIDGE_ERROR_RESPONSE);
+	// a status below the first one is not interim: its body would come without a head (RFC 9110 section 15)
+	if (reader->status < HTTP2_BRIDGE_STATUS_FIRST) return http2_response_reader_stop (reader, HTTP2_BRIDGE_ERROR_RESPONSE);
+
+	if (reader->status == HTTP2_BRIDGE_STATUS_SWITCHING) {
+		return reader->tunnel ?
+			http2_response_reader_open (reader) : http2_response_reader_stop (reader, HTTP2_BRIDGE_ERROR_RESPONSE);
+	}
 
 	const bool interim = (reader->status < HTTP2_BRIDGE_STATUS_FINAL);
 
@@ -715,7 +882,8 @@ static int http2_response_reader_on_headers_complete (llhttp_t *parser) {
 
 	if (!interim) reader->has_head = true;
 
-	return (reader->head_request && !interim) ? HTTP2_BRIDGE_PARSER_SKIP_BODY : 0;
+	// an interim response ends with its head, also with a length or chunks (RFC 9110 section 15.2)
+	return (reader->head_request || interim) ? HTTP2_BRIDGE_PARSER_SKIP_BODY : 0;
 
 }
 
@@ -782,6 +950,12 @@ Http2ResponseReader *http2_response_reader_create (
 	}
 
 	return reader;
+
+}
+
+void http2_response_reader_set_tunnel (Http2ResponseReader *reader) {
+
+	if (reader) reader->tunnel = true;
 
 }
 

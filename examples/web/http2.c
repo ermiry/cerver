@@ -22,6 +22,9 @@
 #include <cerver/http/responses/response.h>
 #include <cerver/http/responses/stream.h>
 #include <cerver/http/routes/route.h>
+#include <cerver/http/routes/tree.h>
+#include <cerver/http/websockets/settings.h>
+#include <cerver/http/websockets/websocket.h>
 
 #include <cerver/tls/cerver.h>
 #include <cerver/tls/tls.h>
@@ -194,6 +197,33 @@ static void http2_stream_handler (
 
 #pragma endregion
 
+#pragma region websockets
+
+// /ws/echo, every message comes back: over HTTP/1.1 with its upgrade, over HTTP/2 with its extended CONNECT
+static void http2_web_socket_message (
+	HttpWebSocket *web_socket, HttpWebSocketOpcode type, const void *data, size_t size
+) {
+
+	(void) http_web_socket_send (web_socket, type, data, size);
+
+}
+
+static const HttpWebSocketHandlers http2_web_socket_handlers = {
+	NULL, NULL, http2_web_socket_message, NULL, NULL, NULL, NULL, NULL, NULL
+};
+
+static void http2_web_sockets (HttpCerver *http_cerver) {
+
+	HttpGroup *ws = http_cerver_group_create (http_cerver, "ws");
+	if (ws) {
+		http_group_set_web_socket_handlers (ws, &http2_web_socket_handlers);
+		(void) http_group_web_socket_add (ws, "echo", NULL);
+	}
+
+}
+
+#pragma endregion
+
 #pragma region start
 
 static void http2_large_fill (void) {
@@ -267,6 +297,8 @@ static void http2_configure (HttpCerver *http_cerver) {
 	http2_route (http_cerver, REQUEST_METHOD_GET, "large", http2_large_handler);
 	http2_route (http_cerver, REQUEST_METHOD_GET, "file", http2_file_handler);
 	http2_route (http_cerver, REQUEST_METHOD_GET, "stream", http2_stream_handler);
+
+	http2_web_sockets (http_cerver);
 
 }
 

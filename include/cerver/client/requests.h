@@ -120,6 +120,9 @@ CERVER_EXPORT u8 client_files_add_path (
  * @brief Sets the path where the received files are placed; without it, the client rejects the files that a
  * cerver sends.
  *
+ * The default handler saves each file as "<uploads path>/<time>-<random>-<filename>", and tries another random
+ * number while the name exists, so it never overwrites a file (#FILE_RECEIVE_NAME_ATTEMPTS names).
+ *
  * @param[in,out] client the client
  * @param[in] uploads_path the path, copied; NULL keeps the current one
  */

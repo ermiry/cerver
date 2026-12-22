@@ -203,25 +203,14 @@ u8 client_file_receive (
 	char **saved_filename
 ) {
 
-	u8 retval = 1;
-
-	// generate a custom filename taking into account the uploads path
-	*saved_filename = c_string_create (
-		"%s/%ld-%s",
-		client->uploads_path->str,
-		time (NULL), file_header->filename
+	// a new name in the uploads path, like the ones of a files cerver,
+	// so two files with the same name in the same second are both kept
+	return file_receive_unique (
+		connection,
+		file_header,
+		file_data, file_data_len,
+		client->uploads_path->str, saved_filename
 	);
-
-	if (*saved_filename) {
-		retval = file_receive_actual (
-			client, connection,
-			file_header,
-			file_data, file_data_len,
-			saved_filename
-		);
-	}
-
-	return retval;
 
 }
 

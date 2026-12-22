@@ -767,11 +767,14 @@ CERVER_HIDDEN void client_tls_delete (void *client_tls_ptr);
  * @param[in] fd the connected socket
  * @param[in] host the host that it connected to, the name that is verified when the settings have none
  * @param[in] port the port, for the cache of sessions
+ * @param[in] deadline when the handshake ends if its timeout in the settings did not end before; NULL only for that
+ * timeout
  * @param[out] failure the reason when it fails
  * @return the TLS of the connection, NULL when it failed
  */
 CERVER_HIDDEN TlsConnection *client_tls_connect (
-	ClientTls *client_tls, const int fd, const char *host, const u16 port, TlsFailure *failure
+	ClientTls *client_tls, const int fd, const char *host, const u16 port,
+	const struct timespec *deadline, TlsFailure *failure
 );
 
 #pragma endregion

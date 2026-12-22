@@ -3,6 +3,51 @@
 The changes of each version that can break code, binaries or peers built with the version before it, the newest first.
 Unlike `CHANGELOG.md`, which only has the current version, every entry stays here.
 
+## 2.1b-28 (from 2.1b-27)
+
+The second part of F9a: the WebSockets over the streams of HTTP/2 (RFC 8441) and the public client of HTTP requests,
+with the core of the Release 1.9.5 and the parts of the multipart of the 2.0b-82. What changes for code of the
+2.1b-27:
+
+- **The SETTINGS of a cerver of HTTP/2 have SETTINGS_ENABLE_CONNECT_PROTOCOL = 1** (seven settings), and the extended
+  CONNECT of a WebSocket (`:protocol websocket`) opens the WebSocket of its endpoint over its stream: its 101 is a
+  200 without the end of the stream, its data are the frames of the WebSocket, and its end (or a reset) ends only its
+  stream. Another CONNECT is still a 501; a CONNECT with pseudo-headers that are missing or forbidden resets its
+  stream with PROTOCOL_ERROR instead of the 501.
+- **The WebSockets of the streams run in the thread of their connection of HTTP/2**: their methods (on_open aside,
+  that runs in the thread of the request) block the other streams of the connection while they run, and their timers
+  have the tick of the connection (256 ms) as their resolution. A stream of a WebSocket counts against
+  SETTINGS_MAX_CONCURRENT_STREAMS while it lives.
+- **A header block larger than the list of the cerver is a 431 and the connection goes on**; only a block four times
+  larger than the list and a frame ends the connection with ENHANCE_YOUR_CALM.
+- **A request that waits for its turn in the queue of its connection longer than the request timeout is refused**
+  with REFUSED_STREAM, so its client can send it again.
+- **The bridge of HTTP/2 takes only what a request of HTTP/1.1 can carry** (found by its new fuzzer): a `:path` with
+  a byte that is not visible ASCII, like the raw UTF-8 of `/caf\xC3\xA9`, is `HTTP2_BRIDGE_ERROR_TARGET` and resets
+  its stream, its client sends it percent-encoded (`/caf%C3%A9`); a value of a header with a control byte other than
+  the tab is `HTTP2_FIELDS_ERROR_VALUE`. The 2.1b-26 and the 2.1b-27 passed both to the request of HTTP/1.1.
+- **The reader of the responses ends an interim response at its head**, also when it says a length or chunks, and
+  rejects a status below 100: before, their bytes could go to the body of the final response. A header larger than
+  `HTTP_HEADERS_BUFFER_MAX` is refused while it arrives, not at its end.
+- **New:** the client of requests (`include/cerver/http/clients/client.h`: `HttpRequestClient`,
+  `HttpRequestClientRequest`, `HttpRequestClientResponse`) with HTTP/1.1, HTTP/2 by ALPN or by prior knowledge, a pool
+  of connections for each destination, timeouts and redirects; the parser of absolute urls (`http_url_parse ()`,
+  `http_url_authority ()`, `HttpUrl`, `HTTP_URL_SCHEME_MAP`); the WebSocket of a client over HTTP/2
+  (`http_web_socket_client_set_http2 ()`); `http2_request_writer_is_tunnel ()` and
+  `http2_response_reader_set_tunnel ()` of the bridge.
+- **The WebSocket client takes its url with `http_url_parse ()`**: a url with user information (`ws://user@host/`) is
+  rejected.
+- **The internal transport of a WebSocket has a ninth method** (`can_write`), and `http_web_socket_stream_set ()` takes
+  its transport: code that used the internal headers is built again.
+- **The core of the Release 1.9.5:** the files that a cerver or a client receives are opened only with names that do not
+  exist (`O_EXCL`, another random number while the name exists), and the bytes that the sanitize of a filename
+  removes are documented (its entry is in the `incompatibilities.md` of `core`).
+- **The multipart of the 2.0b-82:** the headers, the values and the filenames of the parts grow in the arena of the
+  request instead of their fixed buffers, the original filename is kept before its sanitize, the parameters of a part
+  are split with their quoted strings, and the old sizes of the filenames and the values are deprecated.
+- **The tests:** the protocol failure of a TLS 1.1 client is waited for in the stats instead of read once.
+- **pycerver nightly 1.2b-15** takes the 2.1b-28.
+
 ## 2.1b-27 (from 2.1b-26)
 
 The sync with the core of `core` that the 2.0b-81 takes: the Release 1.9.2, the 1.9.3 and the 1.9.4 (their entries

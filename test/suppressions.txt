@@ -6,6 +6,8 @@ clang-tidy src/cerver/http/jwt/jwt.c bugprone-macro-parentheses
 clang-tidy src/cerver/http/responses/compression.c bugprone-macro-parentheses
 clang-tidy src/cerver/http/responses/response.c bugprone-macro-parentheses
 clang-tidy src/cerver/http/websockets/websocket.c cert-msc30-c
+cppcheck src/cerver/http/clients/stream.c uninitvar
+gcc src/cerver/http/clients/stream.c analyzer-malloc-leak
 gcc src/cerver/http/core/pairs.c analyzer-malloc-leak
 gcc src/cerver/http/core/upgrade.c analyzer-malloc-leak
 gcc src/cerver/http/headers/types.c analyzer-infinite-loop

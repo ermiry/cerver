@@ -1,4 +1,3 @@
-#include <ctype.h>
 #include <errno.h>
 #include <limits.h>
 #include <stdbool.h>
@@ -29,6 +28,7 @@
 #include "cerver/http/headers/fields.h"
 #include "cerver/http/parser/api.h"
 #include "cerver/http/parser/helpers.h"
+#include "cerver/http/requests/url.h"
 #include "cerver/http/websockets/client.h"
 #include "cerver/http/websockets/deflate.h"
 #include "cerver/http/websockets/handshake.h"
@@ -43,12 +43,6 @@
 
 #include "cerver/utils/log.h"
 
-#define HTTP_WEB_SOCKET_CLIENT_SCHEME_LENGTH			(sizeof (HTTP_WEB_SOCKET_CLIENT_SCHEME) - 1)
-#define HTTP_WEB_SOCKET_CLIENT_SECURE_SCHEME_LENGTH		(sizeof (HTTP_WEB_SOCKET_CLIENT_SECURE_SCHEME) - 1)
-
-#define HTTP_WEB_SOCKET_CLIENT_MAX_PORT					65535
-#define HTTP_WEB_SOCKET_CLIENT_DECIMAL_BASE				10
-
 // the bytes of the name of a header of the response, a longer one is never one that is checked
 #define HTTP_WEB_SOCKET_CLIENT_FIELD_SIZE				(1 << 6)
 
@@ -59,16 +53,15 @@ static const char *http_web_socket_client_headers_end = { "\r\n\r\n" };
 static const char *http_web_socket_client_values_separator = { ", " };
 #define HTTP_WEB_SOCKET_CLIENT_VALUES_SEPARATOR_LENGTH	2
 
-static const char http_web_socket_client_ipv6_start = '[';
-static const char http_web_socket_client_ipv6_end = ']';
 static const char http_web_socket_client_port_separator = ':';
-static const char http_web_socket_client_path_start = '/';
-static const char http_web_socket_client_query_start = '?';
-static const char http_web_socket_client_fragment_start = '#';
 
-// the characters of a url are above the space and are not the delete control
-static const unsigned char http_web_socket_client_url_space = ' ';
-static const unsigned char http_web_socket_client_url_delete = 0x7F;
+// the protocols that a client of HTTP/2 offers with TLS, and the one of HTTP/2 (RFC 8441)
+#define HTTP_WEB_SOCKET_CLIENT_ALPN						"h2,http/1.1"
+static const char *http_web_socket_client_alpn_http2 = { "h2" };
+
+// the :scheme of the extended CONNECT
+static const char *http_web_socket_client_scheme_http = { "http" };
+static const char *http_web_socket_client_scheme_https = { "https" };
 
 static const char *http_web_socket_client_root_path = { "/" };
 
@@ -114,8 +107,6 @@ static __thread const HttpWebSocketClient *http_web_socket_client_running = NULL
 #define HTTP_WEB_SOCKET_CLIENT_WAKE_VALUE				1
 
 #define HTTP_WEB_SOCKET_CLIENT_HOST_FORMAT				"%s"
-
-static const char http_web_socket_client_zero = '0';
 
 #pragma region response
 
@@ -376,6 +367,32 @@ static bool http_web_socket_client_protocol_check (
 
 }
 
+bool http_web_socket_client_tunnel_check (
+	const HttpWebSocketClientResponse *response,
+	char * const *protocols, const unsigned int n_protocols,
+	const HttpWebSocketDeflateOptions *options,
+	const char **protocol, bool *compression, HttpWebSocketDeflateParameters *parameters
+) {
+
+	bool valid = false;
+
+	if (
+		response && options && compression && parameters
+		&& response->complete && !response->invalid
+		&& (response->status == HTTP_STATUS_OK)
+		&& http_web_socket_client_protocol_check (response, protocols, n_protocols, protocol)
+	) {
+		// the server can only use an extension that the client offered
+		*compression = response->has_extensions;
+		valid = !response->has_extensions || http_web_socket_deflate_accept (
+			response->extensions, strlen (response->extensions), options, parameters
+		);
+	}
+
+	return valid;
+
+}
+
 bool http_web_socket_client_response_check (
 	const HttpWebSocketClientResponse *response, const char *key,
 	char * const *protocols, const unsigned int n_protocols,
@@ -485,203 +502,30 @@ void http_web_socket_client_delete (HttpWebSocketClient *client) {
 
 }
 
-// the host, in brackets for an IPv6, until its port or its path
-// returns the position after it, 0 on error
-static size_t http_web_socket_client_url_host (
-	HttpWebSocketClient *client, const char *url, size_t position, const size_t length
-) {
+// only a ws:// or a wss:// url is the one of a WebSocket
+static bool http_web_socket_client_url_is_web_socket (const HttpUrl *parsed) {
 
-	size_t start = position;
-	size_t end = position;
-	size_t next = 0;
-
-	if ((position < length) && (url[position] == http_web_socket_client_ipv6_start)) {
-		const char *closing = (const char *) memchr (url + position, http_web_socket_client_ipv6_end, length - position);
-		if (closing) {
-			start = position + 1;
-			end = (size_t) (closing - url);
-			next = end + 1;
-		}
-	}
-
-	else {
-		while (
-			(end < length) && (url[end] != http_web_socket_client_port_separator)
-			&& (url[end] != http_web_socket_client_path_start) && (url[end] != http_web_socket_client_query_start)
-		) {
-			end += 1;
-		}
-
-		next = end;
-	}
-
-	const size_t host_length = end - start;
-	if (next && host_length && (host_length < HTTP_WEB_SOCKET_CLIENT_HOST_SIZE)) {
-		(void) memcpy (client->host, url + start, host_length);
-		client->host[host_length] = '\0';
-	}
-
-	else {
-		next = 0;
-	}
-
-	return next;
+	return (parsed->scheme == HTTP_URL_SCHEME_WS) || (parsed->scheme == HTTP_URL_SCHEME_WSS);
 
 }
 
-// the port after the ':', 1 to 65535
-// returns the position after it, 0 on error
-static size_t http_web_socket_client_url_port (
-	HttpWebSocketClient *client, const char *url, size_t position, const size_t length
-) {
-
-	size_t next = position;
-	client->port = client->secure ? HTTP_WEB_SOCKET_CLIENT_SECURE_DEFAULT_PORT : HTTP_WEB_SOCKET_CLIENT_DEFAULT_PORT;
-
-	if ((position < length) && (url[position] == http_web_socket_client_port_separator)) {
-		unsigned long port = 0;
-		next = position + 1;
-		while ((next < length) && isdigit ((unsigned char) url[next]) && (port <= HTTP_WEB_SOCKET_CLIENT_MAX_PORT)) {
-			port = (port * HTTP_WEB_SOCKET_CLIENT_DECIMAL_BASE) + (unsigned long) (url[next] - http_web_socket_client_zero);
-			next += 1;
-		}
-
-		if ((next == (position + 1)) || !port || (port > HTTP_WEB_SOCKET_CLIENT_MAX_PORT)) next = 0;
-		else client->port = (u16) port;
-	}
-
-	return next;
-
-}
-
-// the path and the query, "/" when it has none, a URL can not have a fragment
-static u8 http_web_socket_client_url_path (
-	HttpWebSocketClient *client, const char *url, const size_t position, const size_t length
-) {
-
-	u8 retval = 1;
-
-	const char *path = url + position;
-	const size_t path_length = length - position;
-
-	if (memchr (path, http_web_socket_client_fragment_start, path_length)) {
-		retval = 1;
-	}
-
-	else if (!path_length) {
-		(void) strcpy (client->path, http_web_socket_client_root_path);
-		retval = 0;
-	}
-
-	// a query without a path is a query of the root
-	else if ((path[0] == http_web_socket_client_query_start) && ((path_length + 1) < HTTP_WEB_SOCKET_CLIENT_PATH_SIZE)) {
-		client->path[0] = http_web_socket_client_path_start;
-		(void) memcpy (client->path + 1, path, path_length);
-		client->path[path_length + 1] = '\0';
-		retval = 0;
-	}
-
-	else if ((path[0] == http_web_socket_client_path_start) && (path_length < HTTP_WEB_SOCKET_CLIENT_PATH_SIZE)) {
-		(void) memcpy (client->path, path, path_length);
-		client->path[path_length] = '\0';
-		retval = 0;
-	}
-
-	return retval;
-
-}
-
-// the url is written in the request line and in the Host header:
-// a space or a control character in it would end them and start other lines
-static bool http_web_socket_client_url_is_visible (const char *url) {
-
-	bool visible = true;
-
-	for (const unsigned char *ch = (const unsigned char *) url; visible && *ch; ch++) {
-		visible = (*ch > http_web_socket_client_url_space) && (*ch != http_web_socket_client_url_delete);
-	}
-
-	return visible;
-
-}
-
-// the host, the port and the path of the url that a client connects to
-typedef struct HttpWebSocketClientTarget {
-
-	bool secure;
-	char host[HTTP_WEB_SOCKET_CLIENT_HOST_SIZE];
-	u16 port;
-	char path[HTTP_WEB_SOCKET_CLIENT_PATH_SIZE];
-
-} HttpWebSocketClientTarget;
-
-static void http_web_socket_client_target_get (
-	const HttpWebSocketClient *client, HttpWebSocketClientTarget *target
-) {
-
-	target->secure = client->secure;
-	(void) memcpy (target->host, client->host, HTTP_WEB_SOCKET_CLIENT_HOST_SIZE);
-	target->port = client->port;
-	(void) memcpy (target->path, client->path, HTTP_WEB_SOCKET_CLIENT_PATH_SIZE);
-
-}
-
-static void http_web_socket_client_target_set (
-	HttpWebSocketClient *client, const HttpWebSocketClientTarget *target
-) {
-
-	client->secure = target->secure;
-	(void) memcpy (client->host, target->host, HTTP_WEB_SOCKET_CLIENT_HOST_SIZE);
-	client->port = target->port;
-	(void) memcpy (client->path, target->path, HTTP_WEB_SOCKET_CLIENT_PATH_SIZE);
-
-}
-
-// the size of the scheme of the url, ws:// or wss://, 0 for any other
-static size_t http_web_socket_client_url_scheme (const char *url, bool *secure) {
-
-	size_t scheme = 0;
-
-	if (!strncasecmp (url, HTTP_WEB_SOCKET_CLIENT_SCHEME, HTTP_WEB_SOCKET_CLIENT_SCHEME_LENGTH)) {
-		scheme = HTTP_WEB_SOCKET_CLIENT_SCHEME_LENGTH;
-		*secure = false;
-	}
-
-	else if (!strncasecmp (url, HTTP_WEB_SOCKET_CLIENT_SECURE_SCHEME, HTTP_WEB_SOCKET_CLIENT_SECURE_SCHEME_LENGTH)) {
-		scheme = HTTP_WEB_SOCKET_CLIENT_SECURE_SCHEME_LENGTH;
-		*secure = true;
-	}
-
-	return scheme;
-
-}
-
+// a url that is rejected in any of its parts does not change the client
 u8 http_web_socket_client_set_url (
 	HttpWebSocketClient *client, const char *url
 ) {
 
-	u8 retval = 1;
+	HttpUrl parsed;
 
-	bool secure = false;
-	const size_t scheme = (client && url) ? http_web_socket_client_url_scheme (url, &secure) : 0;
+	const bool valid = client && !http_url_parse (&parsed, url) && http_web_socket_client_url_is_web_socket (&parsed);
 
-	if (scheme && http_web_socket_client_url_is_visible (url)) {
-		const size_t length = strlen (url);
-
-		// a url that is rejected in any of its parts does not change the client
-		HttpWebSocketClientTarget previous;
-		http_web_socket_client_target_get (client, &previous);
-
-		client->secure = secure;
-
-		size_t position = http_web_socket_client_url_host (client, url, scheme, length);
-		if (position) position = http_web_socket_client_url_port (client, url, position, length);
-		if (position) retval = http_web_socket_client_url_path (client, url, position, length);
-
-		if (retval) http_web_socket_client_target_set (client, &previous);
+	if (valid) {
+		client->secure = parsed.secure;
+		(void) memcpy (client->host, parsed.host, HTTP_WEB_SOCKET_CLIENT_HOST_SIZE);
+		client->port = parsed.port;
+		(void) memcpy (client->path, parsed.target, HTTP_WEB_SOCKET_CLIENT_PATH_SIZE);
 	}
 
-	return retval;
+	return valid ? 0 : 1;
 
 }
 
@@ -1181,6 +1025,100 @@ static HttpWebSocketError http_web_socket_client_handshake (
 
 }
 
+// a client of HTTP/2 speaks it when its TLS took h2, or by prior knowledge without TLS
+static bool http_web_socket_client_speaks_http2 (const HttpWebSocketClient *client, const Socket *socket) {
+
+	return client->http2 && (!socket->tls || tls_connection_alpn_is (socket->tls, http_web_socket_client_alpn_http2));
+
+}
+
+// the stream of the connection: its socket, or the first stream of HTTP/2 over it
+// returns 0 when the connection has its stream, 1 without memory
+static u8 http_web_socket_client_stream (HttpWebSocket *web_socket, Socket *socket, const bool tunneled) {
+
+	HttpWebSocketClientTunnel *tunnel = tunneled ? http_web_socket_client_tunnel_create (socket) : NULL;
+	if (tunneled && !tunnel) return 1;
+
+	const u8 failed = http_web_socket_stream_set (
+		web_socket, socket,
+		tunnel ? &http_web_socket_client_tunnel_transport : http_web_socket_socket_transport_of (socket), tunnel, true
+	);
+
+	// a connection without its stream ends with its socket, without its tunnel
+	if (failed && tunnel) {
+		web_socket->transport = NULL;
+		web_socket->transport_data = NULL;
+
+		http_web_socket_client_tunnel_delete (tunnel);
+	}
+
+	return failed;
+
+}
+
+// the extended CONNECT of the WebSocket in the first stream of HTTP/2, with the lines of the request of HTTP/1.1
+// as its fields, and the response that the client checks
+static HttpWebSocketError http_web_socket_client_tunnel_shake (
+	HttpWebSocketClient *client, HttpWebSocket *web_socket, const char *request
+) {
+
+	struct timespec deadline;
+	socket_deadline_create_milliseconds (&deadline, client->handshake_timeout);
+
+	char authority[HTTP_WEB_SOCKET_CLIENT_HOST_SIZE + HTTP_WEB_SOCKET_CLIENT_VALUE_SIZE];
+	http_web_socket_client_host_header (client, authority, sizeof (authority));
+
+	const char *scheme = client->secure ? http_web_socket_client_scheme_https : http_web_socket_client_scheme_http;
+
+	HttpWebSocketClientResponse parsed;
+	HttpWebSocketError error = http_web_socket_client_tunnel_handshake (
+		(HttpWebSocketClientTunnel *) web_socket->transport_data, scheme, authority, client->path, request, &deadline, &parsed
+	);
+
+	const char *protocol = NULL;
+	bool compression = false;
+	HttpWebSocketDeflateParameters parameters;
+	(void) memset (&parameters, 0, sizeof (HttpWebSocketDeflateParameters));
+
+	if ((error == HTTP_WEB_SOCKET_ERROR_NONE) && !http_web_socket_client_tunnel_check (
+		&parsed, client->settings.protocols, client->settings.n_protocols,
+		&client->settings.compression, &protocol, &compression, &parameters
+	)) {
+		error = HTTP_WEB_SOCKET_ERROR_HANDSHAKE;
+	}
+
+	// the frames of the server that already arrived wait in the tunnel, not in the pending bytes of a response
+	parsed.size = 0;
+
+	return (error == HTTP_WEB_SOCKET_ERROR_NONE) ? http_web_socket_client_accepted_take (
+		client, web_socket, NULL, 0, &parsed, protocol, compression ? &parameters : NULL
+	) : error;
+
+}
+
+// the handshake of HTTP/1.1, or the one of a stream of HTTP/2 with the same request
+static HttpWebSocketError http_web_socket_client_shake (
+	HttpWebSocketClient *client, HttpWebSocket *web_socket, const bool tunneled
+) {
+
+	if (!tunneled) return http_web_socket_client_handshake (client, web_socket);
+
+	HttpWebSocketError error = HTTP_WEB_SOCKET_ERROR_MEMORY;
+
+	char key[HTTP_WEB_SOCKET_KEY_SIZE];
+	char *request = (char *) malloc (HTTP_WEB_SOCKET_CLIENT_REQUEST_SIZE);
+
+	const size_t request_length = (request && http_web_socket_key_generate (key)) ?
+		http_web_socket_client_request (client, key, request) : 0;
+
+	if (request_length) error = http_web_socket_client_tunnel_shake (client, web_socket, request);
+
+	free (request);
+
+	return error;
+
+}
+
 // the connection could not start, its methods report it
 static void http_web_socket_client_failed (
 	HttpWebSocket *web_socket, const HttpWebSocketError error
@@ -1194,7 +1132,7 @@ static void http_web_socket_client_failed (
 
 }
 
-// releases the socket of a connection that ended
+// releases the socket of a connection that ended, and the HTTP/2 of a connection over a stream
 static void http_web_socket_client_socket_end (HttpWebSocket *web_socket) {
 
 	(void) pthread_mutex_lock (&web_socket->mutex);
@@ -1202,9 +1140,21 @@ static void http_web_socket_client_socket_end (HttpWebSocket *web_socket) {
 	web_socket->socket = NULL;
 	(void) pthread_mutex_unlock (&web_socket->mutex);
 
+	HttpWebSocketClientTunnel *tunnel = (web_socket->transport == &http_web_socket_client_tunnel_transport) ?
+		(HttpWebSocketClientTunnel *) web_socket->transport_data : NULL;
+
+	http_web_socket_client_tunnel_forget_socket (tunnel);
+
 	if (socket) {
 		(void) socket_close (socket);
 		socket_delete (socket);
+	}
+
+	if (tunnel) {
+		web_socket->transport = NULL;
+		web_socket->transport_data = NULL;
+
+		http_web_socket_client_tunnel_delete (tunnel);
 	}
 
 }
@@ -1227,16 +1177,30 @@ static void http_web_socket_client_open_hook_run (HttpWebSocketClient *client) {
 
 // the handshake of TLS of a wss:// url, with the settings of the client or the default ones (the store of the
 // system), the host of the url as the name that it asks for and verifies
+// the settings by default, that offer h2 in ALPN to a client of HTTP/2
+static TlsSettings *http_web_socket_client_tls_settings (const HttpWebSocketClient *client) {
+
+	TlsSettings *settings = tls_settings_create ();
+
+	if (settings && client->http2 && tls_settings_set_alpn (settings, HTTP_WEB_SOCKET_CLIENT_ALPN)) {
+		tls_settings_delete (settings);
+		settings = NULL;
+	}
+
+	return settings;
+
+}
+
 static HttpWebSocketError http_web_socket_client_secure (HttpWebSocketClient *client, Socket *socket) {
 
 	HttpWebSocketError error = HTTP_WEB_SOCKET_ERROR_NONE;
 
 	if (client->secure) {
-		if (!client->tls) client->tls = client_tls_create (tls_settings_create ());
+		if (!client->tls) client->tls = client_tls_create (http_web_socket_client_tls_settings (client));
 
 		TlsFailure failure = TLS_FAILURE_NONE;
 		socket->tls = client->tls ?
-			client_tls_connect (client->tls, socket->sock_fd, client->host, client->port, &failure) : NULL;
+			client_tls_connect (client->tls, socket->sock_fd, client->host, client->port, NULL, &failure) : NULL;
 
 		if (!socket->tls) error = HTTP_WEB_SOCKET_ERROR_TLS;
 	}
@@ -1245,11 +1209,20 @@ static HttpWebSocketError http_web_socket_client_secure (HttpWebSocketClient *cl
 
 }
 
+void http_web_socket_client_set_http2 (HttpWebSocketClient *client, const bool http2) {
+
+	if (client) client->http2 = http2;
+
+}
+
 u8 http_web_socket_client_set_tls (HttpWebSocketClient *client, TlsSettings *settings) {
 
 	u8 retval = 1;
 
-	ClientTls *client_tls = (client && settings) ? client_tls_create (settings) : NULL;
+	// a client of HTTP/2 offers h2 in ALPN
+	const bool offers = client && settings && (!client->http2 || !tls_settings_set_alpn (settings, HTTP_WEB_SOCKET_CLIENT_ALPN));
+
+	ClientTls *client_tls = offers ? client_tls_create (settings) : NULL;
 	if (client_tls) {
 		client_tls_delete (client->tls);
 		client->tls = client_tls;
@@ -1289,11 +1262,12 @@ static HttpWebSocket *http_web_socket_client_attempt (HttpWebSocketClient *clien
 			const HttpWebSocketError secured = socket ? http_web_socket_client_secure (client, socket) : HTTP_WEB_SOCKET_ERROR_MEMORY;
 
 			// the socket is the one of the connection also when it could not have its stream: it is closed with it
+			const bool tunneled = socket && (secured == HTTP_WEB_SOCKET_ERROR_NONE) && http_web_socket_client_speaks_http2 (client, socket);
 			const bool streaming = socket && (secured == HTTP_WEB_SOCKET_ERROR_NONE)
-				&& !http_web_socket_stream_set (web_socket, socket, true);
+				&& !http_web_socket_client_stream (web_socket, socket, tunneled);
 			if (socket && !streaming) web_socket->socket = socket;
 
-			error = streaming ? http_web_socket_client_handshake (client, web_socket) : (
+			error = streaming ? http_web_socket_client_shake (client, web_socket, tunneled) : (
 				(secured != HTTP_WEB_SOCKET_ERROR_NONE) ? secured : HTTP_WEB_SOCKET_ERROR_MEMORY
 			);
 		}

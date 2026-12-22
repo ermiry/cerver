@@ -1341,8 +1341,10 @@ static bool http_web_socket_step (HttpWebSocket *web_socket) {
 
 	bool finished = false;
 
+	// a stream of HTTP/2 with its windows full waits for the read that opens them, not for a writable socket
 	const int sock_fd = web_socket->transport->fd (web_socket);
-	const short writes = http_web_socket_queue_is_empty (web_socket) ? 0 : POLLOUT;
+	const bool can_write = !web_socket->transport->can_write || web_socket->transport->can_write (web_socket);
+	const short writes = (http_web_socket_queue_is_empty (web_socket) || !can_write) ? 0 : POLLOUT;
 
 	struct pollfd fds[HTTP_WEB_SOCKET_POLL_FDS];
 	fds[HTTP_WEB_SOCKET_POLL_SOCKET].fd = sock_fd;
@@ -1619,10 +1621,20 @@ static void *http_web_socket_thread (void *web_socket_ptr) {
 
 }
 
-u8 http_web_socket_stream_set (HttpWebSocket *web_socket, Socket *socket, const bool thread) {
+const HttpWebSocketTransport *http_web_socket_socket_transport_of (const Socket *socket) {
+
+	return socket->tls ? &http_web_socket_tls_transport : &http_web_socket_socket_transport;
+
+}
+
+u8 http_web_socket_stream_set (
+	HttpWebSocket *web_socket, Socket *socket,
+	const HttpWebSocketTransport *transport, void *transport_data, const bool thread
+) {
 
 	web_socket->socket = socket;
-	web_socket->transport = socket->tls ? &http_web_socket_tls_transport : &http_web_socket_socket_transport;
+	web_socket->transport = transport;
+	web_socket->transport_data = transport_data;
 
 	http_web_socket_queue_setup (web_socket);
 
@@ -1717,10 +1729,28 @@ static void http_web_socket_start_failed (HttpWebSocket *web_socket) {
 
 }
 
+// the stream of a connection of the server: its socket, or the stream of HTTP/2 that the transport uses,
+// whose TCP connection belongs to its connection of HTTP/2 and is never dropped by the WebSocket
+static u8 http_web_socket_server_stream (
+	HttpWebSocket *web_socket, CerverReceive *cr,
+	const HttpWebSocketTransport *transport, void *transport_data, const bool thread
+) {
+
+	Socket *socket = transport_data ? NULL : cr->connection->socket;
+
+	if (transport_data) web_socket->connection = NULL;
+
+	return http_web_socket_stream_set (
+		web_socket, socket, socket ? http_web_socket_socket_transport_of (socket) : transport, transport_data, thread
+	);
+
+}
+
 // creates the connection of the server with what the handshake learned,
 // a thread reads in a buffer of its own and a loop in its buffer
 static HttpWebSocket *http_web_socket_server_create (
-	CerverReceive *cr, HttpReceive *http_receive, HttpWebSocketHandshake *handshake, const bool thread
+	CerverReceive *cr, HttpReceive *http_receive, HttpWebSocketHandshake *handshake,
+	const HttpWebSocketTransport *transport, void *transport_data, const bool thread
 ) {
 
 	const HttpEndpoint *endpoint = http_receive->endpoint;
@@ -1742,7 +1772,7 @@ static HttpWebSocket *http_web_socket_server_create (
 
 		http_web_socket_adopt (web_socket, handshake, http_receive->request);
 
-		const bool failed = http_web_socket_stream_set (web_socket, cr->connection->socket, thread) || (
+		const bool failed = http_web_socket_server_stream (web_socket, cr, transport, transport_data, thread) || (
 			handshake->compression
 			&& http_web_socket_set_compression (web_socket, &handshake->deflate, &endpoint->resolved.web_socket.compression)
 		);
@@ -1770,7 +1800,7 @@ bool http_web_socket_start (CerverReceive *cr, HttpReceive *http_receive, EventL
 
 	HttpWebSocketHandshake *handshake = http_receive ? http_receive->web_socket : NULL;
 	if (cr && cr->connection && handshake && http_receive->upgraded) {
-		HttpWebSocket *web_socket = http_web_socket_server_create (cr, http_receive, handshake, !loop);
+		HttpWebSocket *web_socket = http_web_socket_server_create (cr, http_receive, handshake, NULL, NULL, !loop);
 		if (web_socket) {
 			// the loop holds the reference of the creation
 			started = loop ? http_web_socket_loop_adopt (web_socket, loop) : http_web_socket_start_thread (cr, web_socket);
@@ -1780,6 +1810,92 @@ bool http_web_socket_start (CerverReceive *cr, HttpReceive *http_receive, EventL
 	}
 
 	return started;
+
+}
+
+#pragma endregion
+
+#pragma region tunnel
+
+// what the thread of a connection does before its first read, done by the thread of the connection of HTTP/2
+static void http_web_socket_tunnel_open (HttpWebSocket *web_socket) {
+
+	http_web_socket_receiver_setup (web_socket);
+
+	http_web_socket_opened (web_socket);
+	http_web_socket_alive (web_socket);
+
+	if (web_socket->settings.handlers.on_open) web_socket->settings.handlers.on_open (web_socket);
+
+	http_web_socket_register (web_socket);
+
+}
+
+HttpWebSocket *http_web_socket_tunnel_start (
+	CerverReceive *cr, HttpReceive *http_receive,
+	const HttpWebSocketTransport *transport, void *transport_data
+) {
+
+	HttpWebSocket *web_socket = NULL;
+
+	HttpWebSocketHandshake *handshake = http_receive ? http_receive->web_socket : NULL;
+	if (cr && cr->connection && handshake && http_receive->upgraded && transport && transport_data) {
+		web_socket = http_web_socket_server_create (cr, http_receive, handshake, transport, transport_data, false);
+
+		if (web_socket) http_web_socket_tunnel_open (web_socket);
+	}
+
+	return web_socket;
+
+}
+
+bool http_web_socket_tunnel_receive (HttpWebSocket *web_socket, u8 *data, const size_t size) {
+
+	bool finished = http_web_socket_is_aborted (web_socket);
+
+	if (!finished && size) {
+		http_web_socket_alive (web_socket);
+		finished = http_web_socket_receive_bytes (web_socket, data, size);
+	}
+
+	return finished;
+
+}
+
+bool http_web_socket_tunnel_peer_ended (HttpWebSocket *web_socket) {
+
+	if (!web_socket->close_received) {
+		http_web_socket_set_close (web_socket, HTTP_WEB_SOCKET_CLOSE_CODE_ABNORMAL, NULL, 0);
+	}
+
+	return true;
+
+}
+
+bool http_web_socket_tunnel_tick (HttpWebSocket *web_socket) {
+
+	bool finished = http_web_socket_woken (web_socket);
+
+	if (!finished) finished = http_web_socket_writable (web_socket);
+
+	if (!finished) http_web_socket_drain_check (web_socket);
+
+	if (!finished) finished = http_web_socket_timers (web_socket, true) || http_web_socket_is_aborted (web_socket);
+
+	return finished;
+
+}
+
+// the stream of HTTP/2 can not be polled: what its windows take of the queue leaves now, and its end follows
+void http_web_socket_tunnel_end (HttpWebSocket *web_socket) {
+
+	if (!http_web_socket_is_aborted (web_socket)) (void) http_web_socket_writable (web_socket);
+
+	web_socket->transport->end_writes (web_socket);
+
+	http_web_socket_closed_methods (web_socket, http_web_socket_ended (web_socket));
+
+	http_web_socket_stream_end (web_socket);
 
 }
 

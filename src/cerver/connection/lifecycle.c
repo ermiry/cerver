@@ -380,7 +380,7 @@ static int connection_connect_tls (Connection *connection) {
 
 		TlsFailure failure = TLS_FAILURE_NONE;
 		connection->socket->tls = client_tls_connect (
-			client_tls, connection->socket->sock_fd, connection->ip, connection->port, &failure
+			client_tls, connection->socket->sock_fd, connection->ip, connection->port, NULL, &failure
 		);
 
 		if (!connection->socket->tls) {

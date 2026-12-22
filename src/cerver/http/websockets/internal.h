@@ -207,10 +207,34 @@ typedef struct HttpWebSocketTransport {
 	 */
 	ssize_t (*flush) (struct _HttpWebSocket *web_socket);
 
+	/**
+	 * @internal
+	 * @brief Whether a write can take bytes now (a stream of HTTP/2: its windows), so the queue waits for a read
+	 * instead of a writable socket; NULL when a writable socket is enough.
+	 * @since 2.1b-28
+	 */
+	bool (*can_write) (const struct _HttpWebSocket *web_socket);
+
 } HttpWebSocketTransport;
 
 /** @internal @brief The transport of the connections over a socket. */
 CERVER_HIDDEN const HttpWebSocketTransport http_web_socket_socket_transport;
+
+/**
+ * @internal
+ * @brief The HTTP/2 of the connection of a client whose WebSocket is its first stream (RFC 8441). Its definition is
+ * internal.
+ * @since 2.1b-28
+ */
+typedef struct HttpWebSocketClientTunnel HttpWebSocketClientTunnel;
+
+/**
+ * @internal
+ * @brief The transport of a client over a stream of HTTP/2: its reads handle the frames of the connection and give
+ * the data of the stream, its writes send data as far as the windows take it; its data is its tunnel.
+ * @since 2.1b-28
+ */
+CERVER_HIDDEN const HttpWebSocketTransport http_web_socket_client_tunnel_transport;
 
 /**
  * @internal
@@ -481,6 +505,8 @@ struct _HttpWebSocket {
 	size_t masks_position;
 	/** @internal @brief How the connection reads and writes, NULL until it has a stream. */
 	const HttpWebSocketTransport *transport;
+	/** @internal @brief What the transport uses besides the socket: the stream of HTTP/2 (RFC 8441), or NULL. */
+	void *transport_data;
 
 	/**
 	 * @internal
@@ -767,15 +793,95 @@ CERVER_HIDDEN bool http_web_socket_start (
 
 /**
  * @internal
- * @brief A connection reads and writes a socket: its transport, its queue and, with its own thread, its buffer.
+ * @brief Starts the connection of the server of an upgraded request over a stream of HTTP/2 (RFC 8441).
+ *
+ * The connection has no thread nor loop of its own: the thread of the connection of HTTP/2 gives it the data of its
+ * stream with http_web_socket_tunnel_receive (), runs its timers with http_web_socket_tunnel_tick () and ends it
+ * with http_web_socket_tunnel_end (). Its on_open () runs here, in the thread of the request.
+ *
+ * @param[in,out] cr the receive of the connection of HTTP/2, that keeps its TCP connection
+ * @param[in,out] http_receive the receive of the request of the stream
+ * @param[in] transport the transport of the stream, that never blocks
+ * @param[in] transport_data the stream, that the transport uses
+ * @return the connection, with the reference of its creation for the stream; NULL when it could not start
+ * @since 2.1b-28
+ */
+CERVER_HIDDEN struct _HttpWebSocket *http_web_socket_tunnel_start (
+	struct CerverReceive *cr, struct _HttpReceive *http_receive,
+	const HttpWebSocketTransport *transport, void *transport_data
+);
+
+/**
+ * @internal
+ * @brief Gives the connection of a stream of HTTP/2 the data of its stream.
  *
  * @param[in,out] web_socket the connection
- * @param[in] socket the socket, the connection does not own it
+ * @param[in] data the bytes; parsed in place
+ * @param[in] size the number of bytes
+ * @return true when the connection ends: then http_web_socket_tunnel_end ()
+ * @since 2.1b-28
+ */
+CERVER_HIDDEN bool http_web_socket_tunnel_receive (struct _HttpWebSocket *web_socket, u8 *data, const size_t size);
+
+/**
+ * @internal
+ * @brief The client ended its side of the stream (or reset it): a connection without the closing handshake is
+ * closed with 1006.
+ *
+ * @param[in,out] web_socket the connection
+ * @return true, the connection ends: then http_web_socket_tunnel_end ()
+ * @since 2.1b-28
+ */
+CERVER_HIDDEN bool http_web_socket_tunnel_peer_ended (struct _HttpWebSocket *web_socket);
+
+/**
+ * @internal
+ * @brief What the thread of a connection does between its reads: a close, a going away or an abort of another
+ * thread, the queue that the windows of the stream take now, on_drain () and the timers.
+ *
+ * @param[in,out] web_socket the connection
+ * @return true when the connection ends: then http_web_socket_tunnel_end ()
+ * @since 2.1b-28
+ */
+CERVER_HIDDEN bool http_web_socket_tunnel_tick (struct _HttpWebSocket *web_socket);
+
+/**
+ * @internal
+ * @brief Ends the connection of a stream of HTTP/2: what the windows take of its queue, the end of its side of the
+ * stream, its last methods and its registry. The caller still releases the reference of the creation.
+ *
+ * @param[in,out] web_socket the connection
+ * @since 2.1b-28
+ */
+CERVER_HIDDEN void http_web_socket_tunnel_end (struct _HttpWebSocket *web_socket);
+
+/**
+ * @internal
+ * @brief The transport of a socket: the one of TLS when the socket has it, the plain one without it.
+ *
+ * @param[in] socket the socket
+ * @return the transport
+ * @since 2.1b-28
+ */
+CERVER_HIDDEN const HttpWebSocketTransport *http_web_socket_socket_transport_of (const Socket *socket);
+
+/**
+ * @internal
+ * @brief A connection reads and writes its stream: its transport, its queue and, with its own thread, its buffer.
+ *
+ * @param[in,out] web_socket the connection
+ * @param[in] socket the socket, the connection does not own it; NULL for a stream of HTTP/2 (RFC 8441)
+ * @param[in] transport how the connection reads and writes its stream
+ * @param[in] transport_data what the transport uses besides the socket (the stream of HTTP/2), or NULL
  * @param[in] thread the connection runs in its own thread, that reads in a buffer of its own
  * @retval 0 the connection has its stream
  * @retval 1 no memory
+ * @since 2.1b-28, with its transport; before, it took the transport of its socket
  */
-CERVER_HIDDEN u8 http_web_socket_stream_set (HttpWebSocket *web_socket, Socket *socket, const bool thread);
+CERVER_HIDDEN u8 http_web_socket_stream_set (
+	HttpWebSocket *web_socket, Socket *socket,
+	const HttpWebSocketTransport *transport, void *transport_data, const bool thread
+);
 
 /**
  * @internal
@@ -1378,6 +1484,79 @@ CERVER_PUBLIC bool http_web_socket_client_response_check (
 
 /**
  * @internal
+ * @brief Checks the response of the extended CONNECT of a WebSocket over a stream of HTTP/2 (RFC 8441 section 5): a
+ * 200, a subprotocol that was offered and permessage-deflate; the stream has no tokens nor accept.
+ *
+ * @param[in] response the response
+ * @param[in] protocols the subprotocols that were offered
+ * @param[in] n_protocols the number of subprotocols
+ * @param[in] options the options of the compression
+ * @param[out] protocol the subprotocol of the server, it can be NULL
+ * @param[out] compression true when permessage-deflate was agreed
+ * @param[out] parameters the parameters of the extension
+ * @return true when the connection can start
+ * @since 2.1b-28
+ */
+CERVER_PUBLIC bool http_web_socket_client_tunnel_check (
+	const HttpWebSocketClientResponse *response,
+	char * const *protocols, const unsigned int n_protocols,
+	const HttpWebSocketDeflateOptions *options,
+	const char **protocol, bool *compression, HttpWebSocketDeflateParameters *parameters
+);
+
+/**
+ * @internal
+ * @brief Creates the HTTP/2 of the connection of a client over its socket.
+ *
+ * @param[in] socket the socket, the tunnel does not own it
+ * @return the tunnel, deleted with http_web_socket_client_tunnel_delete (); NULL without memory
+ * @since 2.1b-28
+ */
+CERVER_HIDDEN HttpWebSocketClientTunnel *http_web_socket_client_tunnel_create (Socket *socket);
+
+/**
+ * @internal
+ * @brief Deletes a tunnel.
+ *
+ * @param[in] tunnel the tunnel; NULL does nothing
+ * @since 2.1b-28
+ */
+CERVER_HIDDEN void http_web_socket_client_tunnel_delete (HttpWebSocketClientTunnel *tunnel);
+
+/**
+ * @internal
+ * @brief The socket of a tunnel is going to be closed: no read nor write of the tunnel touches it after this.
+ *
+ * @param[in,out] tunnel the tunnel; NULL does nothing
+ * @since 2.1b-28
+ */
+CERVER_HIDDEN void http_web_socket_client_tunnel_forget_socket (HttpWebSocketClientTunnel *tunnel);
+
+/**
+ * @internal
+ * @brief The handshake of a WebSocket over the first stream of a connection of HTTP/2: the preface, the settings,
+ * the SETTINGS_ENABLE_CONNECT_PROTOCOL of the server and the extended CONNECT, until the head of its response.
+ *
+ * @param[in,out] tunnel the tunnel
+ * @param[in] scheme its `:scheme`, http or https
+ * @param[in] authority its `:authority`
+ * @param[in] path its `:path`
+ * @param[in] request the request of HTTP/1.1 of the handshake, whose lines (other than Host, Upgrade, Connection
+ * and Sec-WebSocket-Key) are its fields
+ * @param[in] deadline the deadline of the handshake
+ * @param[out] response what the client checks of the response
+ * @retval HTTP_WEB_SOCKET_ERROR_NONE the response has its head, http_web_socket_client_tunnel_check () goes next
+ * @retval HTTP_WEB_SOCKET_ERROR_HANDSHAKE the server does not take the extended CONNECT, or it did not answer
+ * @retval HTTP_WEB_SOCKET_ERROR_MEMORY without memory
+ * @since 2.1b-28
+ */
+CERVER_HIDDEN HttpWebSocketError http_web_socket_client_tunnel_handshake (
+	HttpWebSocketClientTunnel *tunnel, const char *scheme, const char *authority, const char *path,
+	const char *request, const struct timespec *deadline, HttpWebSocketClientResponse *response
+);
+
+/**
+ * @internal
  * @brief A WebSocket client.
  */
 struct _HttpWebSocketClient {
@@ -1386,6 +1565,9 @@ struct _HttpWebSocketClient {
 	bool secure;
 	/** @internal @brief The TLS of the client, made with the default settings for a wss:// url without one. */
 	struct _ClientTls *tls;
+
+	/** @internal @brief The client opens its WebSocket over a stream of HTTP/2 when the server takes it (RFC 8441). */
+	bool http2;
 
 	/** @internal @brief The host of the url. */
 	char host[HTTP_WEB_SOCKET_CLIENT_HOST_SIZE];

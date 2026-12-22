@@ -39,6 +39,7 @@
 #include "cerver/http/http2/http2.h"
 #include "cerver/http/http2/internal.h"
 #include "cerver/http/http2/stream.h"
+#include "cerver/http/websockets/internal.h"
 
 #include "cerver/utils/log.h"
 
@@ -65,8 +66,14 @@
 #define HTTP2_CONNECTION_CLOSED_MEMORY			(1 << 6)
 
 // the settings that the cerver sends, and the bytes of their frame
-#define HTTP2_CONNECTION_SETTINGS				6
+#define HTTP2_CONNECTION_SETTINGS				7
 #define HTTP2_CONNECTION_SETTINGS_SIZE			(HTTP2_CONNECTION_SETTINGS * HTTP2_FRAME_SETTING_SIZE)
+
+// the value of a setting that is turned on
+#define HTTP2_CONNECTION_SETTING_ON				1
+
+// how many times the largest header list (with a frame) a block can have before it is the one of an attack
+#define HTTP2_CONNECTION_BLOCK_ABUSE_FACTOR		4
 
 // the frames of a response that leave in one send, each one with its header and its payload
 #define HTTP2_OUTPUT_FRAMES						(1 << 3)
@@ -156,6 +163,25 @@ struct Http2Stream {
 	bool head_sent;
 	bool ended;
 
+	// the request was the extended CONNECT of a WebSocket (RFC 8441): the data of the stream are its frames
+	bool tunnel;
+
+	// serializes the data that the WebSocket of the stream parses; taken before the mutex of the connection
+	pthread_mutex_t tunnel_mutex;
+
+	// the WebSocket once it started, with a reference of the stream, and the next one of the connection;
+	// the mutex of the connection protects them, and only the thread of the connection ends the WebSocket
+	HttpWebSocket *web_socket;
+	struct Http2Stream *tunnel_next;
+
+	// the data that arrived before the WebSocket started, and the client ended its side then
+	u8 *tunnel_bytes;
+	size_t tunnel_size;
+	bool tunnel_ended;
+
+	// the WebSocket ended in the thread of the request: the thread of the connection ends it; read with __atomic
+	bool tunnel_finished;
+
 };
 
 struct Http2Connection {
@@ -196,6 +222,9 @@ struct Http2Connection {
 	unsigned int n_counted;
 	unsigned int n_jobs;
 	u32 last_stream_id;
+
+	// the streams that have a WebSocket (RFC 8441)
+	Http2Stream *tunnels;
 
 	// the requests that wait for a thread of the pool, in their order, and the ones that are there
 	Http2Stream *pending_first;
@@ -272,10 +301,22 @@ typedef struct Http2Actions {
 
 	const u8 *ping;
 
+	// the data of a stream that goes to its WebSocket, with a reference of the stream, and its client ended it
+	Http2Stream *tunnel;
+	const u8 *tunnel_data;
+	size_t tunnel_length;
+	bool tunnel_end;
+
+	// a window grew: the WebSockets write what waits in their queues
+	bool window_grew;
+
 } Http2Actions;
 
 static void http2_stream_work (void *stream_ptr);
 static void http2_stream_rejected (void *stream_ptr);
+
+static void http2_connection_tunnel_feed (Http2Connection *connection, const Http2Actions *actions);
+static void http2_connection_tunnels_tick (Http2Connection *connection, const bool ending);
 
 #pragma region time
 
@@ -517,7 +558,8 @@ static u8 http2_connection_send_goaway (Http2Connection *connection, const Http2
 
 }
 
-// what the cerver tells its client of its connections; it never takes the priorities of RFC 7540 (RFC 9218)
+// what the cerver tells its client of its connections; it never takes the priorities of RFC 7540 (RFC 9218),
+// and it takes the extended CONNECT of the WebSockets (RFC 8441)
 static u8 http2_connection_send_settings (Http2Connection *connection) {
 
 	const Http2Settings *settings = &connection->settings;
@@ -535,7 +577,9 @@ static u8 http2_connection_send_settings (Http2Connection *connection) {
 	next += HTTP2_FRAME_SETTING_SIZE;
 	http2_frame_setting_write (next, HTTP2_SETTING_MAX_HEADER_LIST_SIZE, settings->max_header_list_size);
 	next += HTTP2_FRAME_SETTING_SIZE;
-	http2_frame_setting_write (next, HTTP2_SETTING_NO_RFC7540_PRIORITIES, 1);
+	http2_frame_setting_write (next, HTTP2_SETTING_NO_RFC7540_PRIORITIES, HTTP2_CONNECTION_SETTING_ON);
+	next += HTTP2_FRAME_SETTING_SIZE;
+	http2_frame_setting_write (next, HTTP2_SETTING_ENABLE_CONNECT_PROTOCOL, HTTP2_CONNECTION_SETTING_ON);
 
 	const Http2Frame frame = { HTTP2_CONNECTION_SETTINGS_SIZE, HTTP2_FRAME_TYPE_SETTINGS, 0, 0 };
 
@@ -606,6 +650,8 @@ static Http2Stream *http2_stream_create (Http2Connection *connection, const u32 
 		}
 	}
 
+	if (stream) (void) pthread_mutex_init (&stream->tunnel_mutex, NULL);
+
 	return stream;
 
 }
@@ -614,6 +660,9 @@ static void http2_stream_delete (Http2Stream *stream) {
 
 	http2_request_writer_delete (stream->writer);
 	http2_response_reader_delete (stream->reader);
+
+	free (stream->tunnel_bytes);
+	(void) pthread_mutex_destroy (&stream->tunnel_mutex);
 
 	free (stream);
 
@@ -941,8 +990,9 @@ static void http2_stream_job_finish (Http2Stream *stream) {
 
 	(void) pthread_mutex_lock (&connection->mutex);
 
+	// the stream of a WebSocket counts while its WebSocket lives
 	http2_stream_stopped (stream);
-	http2_stream_uncount (stream);
+	if (!stream->web_socket) http2_stream_uncount (stream);
 	http2_stream_release (stream);
 
 	connection->n_jobs -= 1;
@@ -1085,6 +1135,10 @@ static void http2_connection_act (Http2Connection *connection, const Http2Action
 
 	if (actions->dispatch) http2_connection_dispatch (connection, actions->dispatch);
 
+	if (actions->tunnel) http2_connection_tunnel_feed (connection, actions);
+
+	if (actions->window_grew) http2_connection_tunnels_tick (connection, false);
+
 }
 
 #pragma endregion
@@ -1096,8 +1150,11 @@ static bool http2_connection_block_append (
 	Http2Connection *connection, const u8 *fragment, const size_t length
 ) {
 
+	// a block above the list that the cerver takes is decoded whole and answered with a 431, so the table of the
+	// connection stays the one of its client; only one many times larger is the one of an attack
 	const size_t needed = connection->block_used + length;
-	const size_t limit = (size_t) connection->settings.max_header_list_size + connection->settings.max_frame_size;
+	const size_t limit = ((size_t) connection->settings.max_header_list_size + connection->settings.max_frame_size)
+		* HTTP2_CONNECTION_BLOCK_ABUSE_FACTOR;
 
 	bool appended = (needed <= limit);
 
@@ -1177,11 +1234,14 @@ static void http2_connection_request_head (
 
 	switch (error) {
 		case HTTP2_BRIDGE_ERROR_NONE: {
+			// the upgrade of a WebSocket is complete with its head, and its stream goes on
+			stream->tunnel = http2_request_writer_is_tunnel (stream->writer);
+
 			if (connection->block_invalid) {
 				http2_actions_reset (connection, actions, stream, stream->id, HTTP2_ERROR_PROTOCOL_ERROR);
 			}
 
-			else if (connection->block_end_stream) http2_connection_request_end (connection, actions, stream);
+			else if (connection->block_end_stream || stream->tunnel) http2_connection_request_end (connection, actions, stream);
 		} break;
 
 		case HTTP2_BRIDGE_ERROR_SIZE:
@@ -1259,8 +1319,9 @@ static void http2_connection_trailers (
 		http2_actions_reset (connection, actions, stream, stream->id, error);
 	}
 
+	// a tunnel only takes DATA after its request, which already runs
 	else if (
-		!connection->block_end_stream || connection->block_invalid
+		stream->tunnel || !connection->block_end_stream || connection->block_invalid
 		|| (fields->trailers_error != HTTP2_FIELDS_ERROR_NONE)
 	) {
 		http2_actions_reset (connection, actions, stream, stream->id, HTTP2_ERROR_PROTOCOL_ERROR);
@@ -1335,6 +1396,57 @@ static bool http2_frame_depends_on_itself (const Http2Frame *frame, const u8 *pr
 
 }
 
+// the data that arrives before the WebSocket of the stream started waits for it, up to the size of a request
+// called with the mutex of the connection; returns true when it was kept
+static bool http2_stream_tunnel_keep (
+	Http2Stream *stream, const u8 *data, const size_t length, const size_t max_size
+) {
+
+	bool kept = !length;
+
+	if (length && ((stream->tunnel_size + length) <= max_size)) {
+		u8 *bytes = (u8 *) realloc (stream->tunnel_bytes, stream->tunnel_size + length);
+		if (bytes) {
+			(void) memcpy (bytes + stream->tunnel_size, data, length);
+
+			stream->tunnel_bytes = bytes;
+			stream->tunnel_size += length;
+			kept = true;
+		}
+	}
+
+	return kept;
+
+}
+
+// the data of the stream of a WebSocket: to the WebSocket after the frame, or kept until it starts;
+// its window is given back as it arrives, the WebSocket has its own limits
+// called with the mutex of the connection
+static void http2_connection_tunnel_data (
+	Http2Connection *connection, Http2Actions *actions, Http2Stream *stream,
+	const u8 *data, const size_t length, const bool end, const u32 frame_length
+) {
+
+	if (stream->web_socket) {
+		stream->references += 1;
+
+		actions->tunnel = stream;
+		actions->tunnel_data = data;
+		actions->tunnel_length = length;
+		actions->tunnel_end = end;
+	}
+
+	else if (!http2_stream_tunnel_keep (stream, data, length, connection->settings.max_request_size)) {
+		http2_actions_reset (connection, actions, stream, stream->id, HTTP2_ERROR_ENHANCE_YOUR_CALM);
+		return;
+	}
+
+	else if (end) stream->tunnel_ended = true;
+
+	if (!end) http2_actions_stream_received (connection, actions, stream, frame_length);
+
+}
+
 static void http2_connection_on_data (
 	Http2Connection *connection, const Http2Frame *frame, const u8 *payload, Http2Actions *actions
 ) {
@@ -1384,6 +1496,11 @@ static void http2_connection_on_data (
 	}
 
 	stream->state = next;
+
+	if (stream->tunnel) {
+		http2_connection_tunnel_data (connection, actions, stream, data, length, end, frame->length);
+		return;
+	}
 
 	size_t size = 0;
 	(void) http2_request_writer_bytes (stream->writer, &size);
@@ -1632,6 +1749,9 @@ static void http2_connection_on_window_update (
 			http2_actions_reset (connection, actions, stream, frame->stream_id, error);
 		}
 	}
+
+	// the WebSockets of the streams never wait for a window: what their queues keep leaves now
+	actions->window_grew = (connection->tunnels != NULL);
 
 	(void) pthread_cond_broadcast (&connection->condition);
 
@@ -2061,6 +2181,426 @@ static void http2_stream_finish (Http2Stream *stream) {
 
 #pragma endregion
 
+#pragma region tunnels
+
+// the windows of the stream of a WebSocket and of its connection give what they have now: the WebSocket never
+// waits for them, because its methods run in the thread of the connection, the one that reads their updates
+// returns the bytes that were taken; 0 without space, or with an error for a stream that is over
+static u32 http2_tunnel_window_take (Http2Stream *stream, const size_t length, int *error) {
+
+	Http2Connection *connection = stream->connection;
+
+	u32 taken = 0;
+
+	(void) pthread_mutex_lock (&connection->mutex);
+
+	const i64 window = (stream->send_window < connection->send_window) ? stream->send_window : connection->send_window;
+
+	if (http2_stream_is_cancelled (stream) || stream->ended) *error = ECONNRESET;
+
+	else if (window > 0) {
+		const u32 max_size = __atomic_load_n (&connection->peer_max_frame_size, __ATOMIC_RELAXED);
+
+		size_t fits = (length < (size_t) window) ? length : (size_t) window;
+		if (fits > max_size) fits = max_size;
+
+		taken = (u32) fits;
+		stream->send_window -= (i64) taken;
+		connection->send_window -= (i64) taken;
+	}
+
+	(void) pthread_mutex_unlock (&connection->mutex);
+
+	return taken;
+
+}
+
+// the frames of a part of a write, as much as the windows take
+// returns the bytes that were written; it stops when the windows are full or with an error
+static size_t http2_tunnel_write_part (
+	Http2Stream *stream, Http2Output *output, const u8 *bytes, const size_t length, int *error
+) {
+
+	size_t written = 0;
+
+	bool full = false;
+	while (!*error && !full && (written < length)) {
+		const u32 taken = http2_tunnel_window_take (stream, length - written, error);
+		full = !taken;
+
+		const Http2Frame frame = { taken, HTTP2_FRAME_TYPE_DATA, 0, stream->id };
+		if (taken && http2_output_frame (output, &frame, bytes + written)) *error = output->error ? output->error : EPIPE;
+
+		else written += taken;
+	}
+
+	return written;
+
+}
+
+static ssize_t http2_tunnel_read (HttpWebSocket *web_socket, void *buffer, size_t size) {
+
+	(void) web_socket;
+	(void) buffer;
+	(void) size;
+
+	// the thread of the connection gives the data of the stream to its WebSocket
+	errno = EAGAIN;
+
+	return -1;
+
+}
+
+// the frames of the WebSocket as data of its stream: what the windows take now, the rest waits in its queue
+static ssize_t http2_tunnel_write (HttpWebSocket *web_socket, const struct iovec *parts, int n_parts) {
+
+	Http2Stream *stream = (Http2Stream *) web_socket->transport_data;
+
+	struct timespec deadline = { 0, 0 };
+	http2_connection_deadline (stream->connection, &deadline);
+
+	Http2Output output;
+	http2_output_init (&output, stream->connection, &deadline);
+
+	size_t written = 0;
+	int error = 0;
+
+	bool complete = true;
+	for (int index = 0; !error && complete && (index < n_parts); index++) {
+		const size_t part = http2_tunnel_write_part (
+			stream, &output, (const u8 *) parts[index].iov_base, parts[index].iov_len, &error
+		);
+
+		written += part;
+		complete = (part == parts[index].iov_len);
+	}
+
+	// the frames point to the bytes of the caller: they leave before it gets them back
+	if (http2_output_flush (&output) && !error) error = output.error ? output.error : EPIPE;
+	http2_output_unlock (&output);
+
+	if (error) written = 0;
+	if (!error && !written) error = EAGAIN;
+
+	if (error) errno = error;
+
+	return error ? -1 : (ssize_t) written;
+
+}
+
+// the end of the side of cerver of the stream, an empty frame of data that ends it
+static void http2_tunnel_end_writes (HttpWebSocket *web_socket) {
+
+	Http2Stream *stream = (Http2Stream *) web_socket->transport_data;
+	Http2Connection *connection = stream->connection;
+
+	if (http2_stream_send_event (stream, HTTP2_STREAM_EVENT_SEND_DATA_END)) {
+		(void) pthread_mutex_lock (&connection->mutex);
+		stream->ended = true;
+		(void) pthread_mutex_unlock (&connection->mutex);
+
+		struct timespec deadline = { 0, 0 };
+		http2_connection_deadline (connection, &deadline);
+
+		Http2Output output;
+		http2_output_init (&output, connection, &deadline);
+
+		const Http2Frame frame = { 0, HTTP2_FRAME_TYPE_DATA, HTTP2_FRAME_FLAG_END_STREAM, stream->id };
+		if (!http2_output_frame (&output, &frame, NULL)) (void) http2_output_flush (&output);
+
+		http2_output_unlock (&output);
+	}
+
+}
+
+// the stream is reset by the thread of the connection after the end of its WebSocket
+static void http2_tunnel_shutdown (HttpWebSocket *web_socket) {
+
+	(void) web_socket;
+
+}
+
+// a stream has no file descriptor to poll
+static int http2_tunnel_fd (const HttpWebSocket *web_socket) {
+
+	(void) web_socket;
+
+	return -1;
+
+}
+
+static bool http2_tunnel_pending (const HttpWebSocket *web_socket) {
+
+	(void) web_socket;
+
+	return false;
+
+}
+
+static size_t http2_tunnel_waiting (const HttpWebSocket *web_socket) {
+
+	(void) web_socket;
+
+	return 0;
+
+}
+
+static ssize_t http2_tunnel_flush (HttpWebSocket *web_socket) {
+
+	(void) web_socket;
+
+	return 0;
+
+}
+
+// the transport of a WebSocket over a stream (RFC 8441), that never blocks
+static const HttpWebSocketTransport http2_tunnel_transport = {
+	http2_tunnel_read,
+	http2_tunnel_write,
+	http2_tunnel_end_writes,
+	http2_tunnel_shutdown,
+	http2_tunnel_fd,
+	http2_tunnel_pending,
+	http2_tunnel_waiting,
+	http2_tunnel_flush,
+	NULL
+};
+
+// called with the mutex of the connection
+static void http2_connection_tunnel_add (
+	Http2Connection *connection, Http2Stream *stream, HttpWebSocket *web_socket
+) {
+
+	stream->web_socket = web_socket;
+	stream->references += 1;
+
+	stream->tunnel_next = connection->tunnels;
+	connection->tunnels = stream;
+
+}
+
+// called with the mutex of the connection
+static void http2_connection_tunnel_remove (Http2Connection *connection, Http2Stream *stream) {
+
+	Http2Stream **link = &connection->tunnels;
+	while (*link && (*link != stream)) link = &(*link)->tunnel_next;
+
+	if (*link) *link = stream->tunnel_next;
+
+	stream->tunnel_next = NULL;
+
+}
+
+// the WebSocket of the stream has the data that arrived before it; a WebSocket that ended there is ended by the
+// thread of the connection
+static void http2_stream_tunnel_adopt (Http2Stream *stream, HttpWebSocket *web_socket) {
+
+	Http2Connection *connection = stream->connection;
+
+	(void) pthread_mutex_lock (&connection->mutex);
+
+	http2_connection_tunnel_add (connection, stream, web_socket);
+
+	u8 *bytes = stream->tunnel_bytes;
+	const size_t size = stream->tunnel_size;
+	const bool ended = stream->tunnel_ended;
+
+	stream->tunnel_bytes = NULL;
+	stream->tunnel_size = 0;
+
+	(void) pthread_mutex_unlock (&connection->mutex);
+
+	bool finished = http_web_socket_tunnel_receive (web_socket, bytes, size);
+	if (!finished && ended) finished = http_web_socket_tunnel_peer_ended (web_socket);
+
+	if (finished) __atomic_store_n (&stream->tunnel_finished, true, __ATOMIC_RELEASE);
+
+	free (bytes);
+
+}
+
+// the client of the stream left before its WebSocket started
+static void http2_stream_tunnel_abandon (HttpWebSocket *web_socket) {
+
+	(void) http_web_socket_tunnel_peer_ended (web_socket);
+
+	http_web_socket_tunnel_end (web_socket);
+
+	http_web_socket_release (web_socket);
+
+}
+
+// the 101 of the WebSocket of the stream was sent: the WebSocket starts over the stream
+// returns true when it started, then the stream goes on after its request
+static bool http2_stream_tunnel_start (Http2Stream *stream, HttpReceive *http_receive) {
+
+	Http2Connection *connection = stream->connection;
+
+	(void) pthread_mutex_lock (&stream->tunnel_mutex);
+
+	HttpWebSocket *web_socket = http_web_socket_tunnel_start (
+		connection->cr, http_receive, &http2_tunnel_transport, stream
+	);
+
+	if (web_socket && !http2_stream_is_cancelled (stream)) http2_stream_tunnel_adopt (stream, web_socket);
+
+	else if (web_socket) http2_stream_tunnel_abandon (web_socket);
+
+	(void) pthread_mutex_unlock (&stream->tunnel_mutex);
+
+	return (web_socket != NULL);
+
+}
+
+// the WebSocket of the stream did not start after its 101: the stream is reset
+static void http2_stream_tunnel_failed (Http2Stream *stream) {
+
+	Http2Connection *connection = stream->connection;
+
+	(void) pthread_mutex_lock (&connection->mutex);
+
+	if (stream->in_table) http2_stream_cancel (connection, stream);
+	http2_connection_remember_reset (connection, stream->id);
+
+	(void) pthread_mutex_unlock (&connection->mutex);
+
+	CERVER_STATS_ADD (connection->server->stats.n_stream_errors, 1);
+
+	(void) http2_connection_send_word (connection, HTTP2_FRAME_TYPE_RST_STREAM, stream->id, HTTP2_ERROR_INTERNAL_ERROR);
+
+}
+
+// the stream of a WebSocket that ended leaves the connection: a client that did not end its side is told to stop
+// with a reset without an error (RFC 9113 section 8.1)
+static void http2_connection_tunnel_leave (Http2Connection *connection, Http2Stream *stream) {
+
+	const u32 id = stream->id;
+
+	(void) pthread_mutex_lock (&connection->mutex);
+
+	const bool open = stream->in_table;
+	if (open) {
+		http2_stream_cancel (connection, stream);
+		http2_connection_remember_reset (connection, id);
+	}
+
+	http2_stream_uncount (stream);
+
+	// the reference of the WebSocket
+	http2_stream_release (stream);
+
+	(void) pthread_cond_broadcast (&connection->condition);
+
+	(void) pthread_mutex_unlock (&connection->mutex);
+
+	if (open) (void) http2_connection_send_word (connection, HTTP2_FRAME_TYPE_RST_STREAM, id, HTTP2_ERROR_NO_ERROR);
+
+}
+
+// ends the WebSocket of a stream, only in the thread of the connection: its last methods and the end of its stream
+static void http2_connection_tunnel_close (Http2Connection *connection, Http2Stream *stream) {
+
+	(void) pthread_mutex_lock (&stream->tunnel_mutex);
+
+	(void) pthread_mutex_lock (&connection->mutex);
+	HttpWebSocket *web_socket = stream->web_socket;
+	stream->web_socket = NULL;
+	http2_connection_tunnel_remove (connection, stream);
+	(void) pthread_mutex_unlock (&connection->mutex);
+
+	if (web_socket) {
+		// a stream that its client reset, or a connection that ended, never had its closing handshake
+		if (http2_stream_is_cancelled (stream)) (void) http_web_socket_tunnel_peer_ended (web_socket);
+
+		http_web_socket_tunnel_end (web_socket);
+		http_web_socket_release (web_socket);
+	}
+
+	(void) pthread_mutex_unlock (&stream->tunnel_mutex);
+
+	if (web_socket) http2_connection_tunnel_leave (connection, stream);
+
+}
+
+// the data of the stream of a WebSocket, after the frame: the WebSocket parses it in place, in the buffer of the
+// connection, that is read again only after this
+static void http2_connection_tunnel_feed (Http2Connection *connection, const Http2Actions *actions) {
+
+	Http2Stream *stream = actions->tunnel;
+
+	(void) pthread_mutex_lock (&stream->tunnel_mutex);
+
+	// only this thread takes it from its stream
+	HttpWebSocket *web_socket = stream->web_socket;
+
+	bool finished = false;
+	if (web_socket) {
+		finished = http_web_socket_tunnel_receive (web_socket, (u8 *) actions->tunnel_data, actions->tunnel_length);
+		if (!finished && actions->tunnel_end) finished = http_web_socket_tunnel_peer_ended (web_socket);
+	}
+
+	(void) pthread_mutex_unlock (&stream->tunnel_mutex);
+
+	if (finished) http2_connection_tunnel_close (connection, stream);
+
+	(void) pthread_mutex_lock (&connection->mutex);
+	http2_stream_release (stream);
+	(void) pthread_mutex_unlock (&connection->mutex);
+
+}
+
+// what a WebSocket of a stream does between its data; returns true when it ends
+static bool http2_stream_tunnel_tick (Http2Stream *stream, const bool ending) {
+
+	bool finished = ending || http2_stream_is_cancelled (stream)
+		|| __atomic_load_n (&stream->tunnel_finished, __ATOMIC_ACQUIRE);
+
+	if (!finished) {
+		(void) pthread_mutex_lock (&stream->tunnel_mutex);
+		if (stream->web_socket) finished = http_web_socket_tunnel_tick (stream->web_socket);
+		(void) pthread_mutex_unlock (&stream->tunnel_mutex);
+	}
+
+	return finished;
+
+}
+
+// called with the mutex of the connection; the next stream keeps a reference while the current one is handled
+static Http2Stream *http2_connection_tunnel_hold (Http2Stream *stream) {
+
+	if (stream) stream->references += 1;
+
+	return stream;
+
+}
+
+// the WebSockets of the streams of the connection between their data: their timers, what other threads asked for
+// and what the windows take of their queues; all of them end with the connection
+static void http2_connection_tunnels_tick (Http2Connection *connection, const bool ending) {
+
+	(void) pthread_mutex_lock (&connection->mutex);
+	Http2Stream *stream = http2_connection_tunnel_hold (connection->tunnels);
+	(void) pthread_mutex_unlock (&connection->mutex);
+
+	// the next one is taken before the current one leaves the list
+	while (stream) {
+		(void) pthread_mutex_lock (&connection->mutex);
+		Http2Stream *next = http2_connection_tunnel_hold (stream->tunnel_next);
+		(void) pthread_mutex_unlock (&connection->mutex);
+
+		if (http2_stream_tunnel_tick (stream, ending)) http2_connection_tunnel_close (connection, stream);
+
+		(void) pthread_mutex_lock (&connection->mutex);
+		http2_stream_release (stream);
+		(void) pthread_mutex_unlock (&connection->mutex);
+
+		stream = next;
+	}
+
+}
+
+#pragma endregion
+
 #pragma region requests
 
 // the request of the stream, written as one of HTTP/1.1, is handled by a receive of its own
@@ -2074,6 +2614,12 @@ static void http2_stream_handle (Http2Stream *stream) {
 
 	stream->reader = http2_response_reader_create (&sink, http2_request_writer_is_head (stream->writer));
 
+	if (stream->tunnel) http2_response_reader_set_tunnel (stream->reader);
+
+	// the 101 of an extended CONNECT opens its WebSocket over the stream, before the receive takes its handshake
+	bool opened = false;
+	bool tunneled = false;
+
 	HttpReceive *http_receive = stream->reader ? http_receive_create (connection->cr) : NULL;
 	if (http_receive) {
 		http_receive->http2 = stream;
@@ -2085,12 +2631,20 @@ static void http2_stream_handle (Http2Stream *stream) {
 
 		http_receive->handler (http_receive, (ssize_t) length, (char *) request);
 
+		opened = stream->tunnel && http_receive->upgraded && http2_response_reader_is_complete (stream->reader);
+		tunneled = opened && http2_stream_tunnel_start (stream, http_receive);
+
 		http_access_request (http_receive);
 
 		http_receive_delete (http_receive);
 	}
 
-	if (stream->reader) http2_stream_finish (stream);
+	// the stream of a WebSocket goes on after its request
+	if (tunneled) return;
+
+	if (opened) http2_stream_tunnel_failed (stream);
+
+	else if (stream->reader) http2_stream_finish (stream);
 
 	// without memory for its request the stream is refused
 	else {
@@ -2356,6 +2910,38 @@ static u32 http2_connection_expired_stream (Http2Connection *connection, const d
 
 }
 
+// the first request of the queue of the connection that waited for its turn longer than the time of a request is
+// taken out of it: it is refused, nothing of it was handled
+// called with the mutex of the connection; returns NULL without one
+static Http2Stream *http2_connection_expired_waiting (Http2Connection *connection, const double now) {
+
+	const double timeout = (double) connection->http_cerver->request_timeout / HTTP2_MILLISECONDS_PER_SECOND;
+
+	Http2Stream *expired = NULL;
+	Http2Stream *previous = NULL;
+
+	Http2Stream **link = &connection->pending_first;
+	while ((timeout > 0) && !expired && *link) {
+		Http2Stream *stream = *link;
+
+		if ((now - stream->started) > timeout) {
+			expired = stream;
+
+			*link = stream->pending_next;
+			if (connection->pending_last == stream) connection->pending_last = previous;
+			stream->pending_next = NULL;
+		}
+
+		else {
+			previous = stream;
+			link = &stream->pending_next;
+		}
+	}
+
+	return expired;
+
+}
+
 // a connection without streams nor requests has nothing to wait for
 // called with the mutex of the connection
 static bool http2_connection_is_idle (const Http2Connection *connection) {
@@ -2382,6 +2968,7 @@ static bool http2_connection_tick (Http2Connection *connection) {
 	const bool idle = http2_connection_is_idle (connection);
 	const bool stopping = cerver_is_stopping (connection->cerver);
 	const u32 expired = http2_connection_expired_stream (connection, now);
+	Http2Stream *waited = http2_connection_expired_waiting (connection, now);
 
 	const unsigned int idle_milliseconds = connection->http_cerver->idle_timeout ?
 		connection->http_cerver->idle_timeout : HTTP_CERVER_DEFAULT_IDLE_TIMEOUT_MILLISECONDS;
@@ -2399,8 +2986,13 @@ static bool http2_connection_tick (Http2Connection *connection) {
 
 	if (announce) (void) http2_connection_send_goaway (connection, HTTP2_ERROR_NO_ERROR);
 
+	// a request that waited too long for its turn is refused, and its client can send it again
+	if (waited) http2_stream_rejected (waited);
+
 	// the requests that the pool did not take are given again
 	http2_connection_pump (connection);
+
+	http2_connection_tunnels_tick (connection, false);
 
 	if (expired) {
 		(void) http2_connection_send_word (connection, HTTP2_FRAME_TYPE_RST_STREAM, expired, HTTP2_ERROR_CANCEL);
@@ -2530,6 +3122,9 @@ static void http2_connection_end (Http2Connection *connection, const bool presen
 	while (connection->n_jobs) (void) pthread_cond_wait (&connection->condition, &connection->mutex);
 
 	(void) pthread_mutex_unlock (&connection->mutex);
+
+	// no thread starts another WebSocket: the ones of its streams end with it (1006)
+	http2_connection_tunnels_tick (connection, true);
 
 }
 

@@ -6,6 +6,7 @@
 #ifndef _CERVER_HTTP_MULTIPART_H_
 #define _CERVER_HTTP_MULTIPART_H_
 
+#include <limits.h>
 #include <stdbool.h>
 #include <stdlib.h>
 
@@ -24,6 +25,11 @@
  * @brief The parts of a multipart/form-data body.
  *
  * The getters of a part take a part that is not NULL.
+ *
+ * @warning The headers of a part (its name and its filename) and the value of a part that is not a file grow in the
+ * arena of the request without a size of their own (since 2.0b-82): each one can take in memory up to the max body
+ * size of the request, #HTTP_CERVER_DEFAULT_MAX_BODY_SIZE (512 MB) by default. A server that does not need it lowers
+ * it with http_cerver_set_max_body_size () or the limit of its endpoints.
  * @{
  */
 
@@ -45,13 +51,21 @@
 
 /** @brief The size of the directory of the uploads of a request, with the uploads path. */
 #define HTTP_MULTI_PART_DIRNAME_SIZE					1024
-/** @brief The size of the sanitized original filename of a part. */
+/**
+ * @brief The size that the sanitized original filename of a part had.
+ *
+ * @deprecated Since 2.0b-82 the filename grows in the arena of the request (MultiPartText) and nothing uses it.
+ */
 #define HTTP_MULTI_PART_FILENAME_SIZE					256
 /** @brief The size of the filename that a generator gives to a part. */
 #define HTTP_MULTI_PART_GENERATED_FILENAME_SIZE			512
 /** @brief The size of the path where the file of a part is saved. */
 #define HTTP_MULTI_PART_SAVED_FILENAME_SIZE				1024
-/** @brief The size of the value of a part that is not a file. */
+/**
+ * @brief The size that the value of a part that is not a file had.
+ *
+ * @deprecated Since 2.0b-82 the value grows in the arena of the request (MultiPartText) and nothing uses it.
+ */
 #define HTTP_MULTI_PART_VALUE_SIZE						256
 
 /** @brief The size of the destination that http_multi_part_move_file_generate_destination () generates. */
@@ -59,6 +73,24 @@
 
 /** @brief The numbers that are tried when a saved filename already exists ("name-1.png", ...). */
 #define HTTP_MULTI_PART_FILENAME_NUMBERS				(1 << 6)
+
+/** @brief The room of the number that is added to a saved name that already exists ("-64"), with its '\0'. */
+#define HTTP_MULTI_PART_FILENAME_NUMBER_SIZE			4
+
+/**
+ * @brief The max bytes of the name of a saved file, without its directories: the NAME_MAX of the file system
+ * without the room of the number that is added to a name that already exists.
+ *
+ * @since 2.0b-82
+ */
+#define HTTP_MULTI_PART_SAVED_NAME_MAX_SIZE				(NAME_MAX - HTTP_MULTI_PART_FILENAME_NUMBER_SIZE)
+
+/**
+ * @brief The longest extension, with its dot, that a saved name that is shortened keeps.
+ *
+ * @since 2.0b-82
+ */
+#define HTTP_MULTI_PART_SAVED_EXTENSION_MAX_SIZE		16
 
 /** @brief The name of a file whose name is empty after it was sanitized, or that refers to a directory. */
 #define HTTP_MULTI_PART_DEFAULT_FILENAME				"file"
@@ -102,6 +134,26 @@ typedef enum MultiPartHeader {
 #define MULTI_PART_HEADERS_SIZE					4
 
 /**
+ * @brief A text of a part that grows in the arena of its request, without a fixed size.
+ *
+ * It is limited only by the max body size of the request.
+ *
+ * @warning It can take in memory up to the max body size of the request, #HTTP_CERVER_DEFAULT_MAX_BODY_SIZE (512 MB)
+ * by default: a server that does not need it lowers it with http_cerver_set_max_body_size ().
+ * @since 2.0b-82
+ */
+typedef struct MultiPartText {
+
+	/** @brief The bytes of the text, that end with a '\0'; NULL while it is empty. */
+	char *value;
+	/** @brief The length of #value. */
+	int len;
+	/** @brief The bytes reserved for #value, with its '\0'. */
+	int size;
+
+} MultiPartText;
+
+/**
  * @brief A part of a multipart body.
  */
 struct _MultiPart {
@@ -111,8 +163,12 @@ struct _MultiPart {
 
 	/** @brief The header whose value is being received. */
 	MultiPartHeader next_header;
-	/** @brief The headers of the part, by MultiPartHeader. */
-	HttpHeader headers[MULTI_PART_HEADERS_SIZE];
+	/**
+	 * @brief The headers of the part, by MultiPartHeader, that live in the arena of the request.
+	 *
+	 * @warning Each one can take in memory up to the max body size of the request (see MultiPartText).
+	 */
+	MultiPartText headers[MULTI_PART_HEADERS_SIZE];
 
 	/** @brief The name of the header that is being received. */
 	HttpHeader temp_header;
@@ -122,12 +178,22 @@ struct _MultiPart {
 
 	/** @brief The name of the part, taken from #params; it must not be deleted. */
 	const String *name;
-	// const String *filename;
+	/**
+	 * @brief The filename of the part as the client sent it, without its quotes and not sanitized, taken from
+	 * #params; it must not be deleted.
+	 *
+	 * @since 2.0b-82
+	 */
+	const String *original_filename;
 
-	/** @brief The length of #filename. */
-	int filename_len;
-	/** @brief The sanitized original filename. */
-	char filename[HTTP_MULTI_PART_FILENAME_SIZE];
+	/**
+	 * @brief The sanitized original filename, that lives in the arena of the request.
+	 *
+	 * It is whole; only the name of the saved file is shortened to fit in #HTTP_MULTI_PART_SAVED_NAME_MAX_SIZE.
+	 *
+	 * @warning It can take in memory up to the max body size of the request (see MultiPartText).
+	 */
+	MultiPartText filename;
 
 	/** @brief The length of #generated_filename. */
 	int generated_filename_len;
@@ -151,10 +217,12 @@ struct _MultiPart {
 	/** @brief The file was moved with http_multi_part_move_file (). */
 	bool moved_file;
 
-	/** @brief The length of #value. */
-	int value_len;
-	/** @brief The value of a part that is not a file. */
-	char value[HTTP_MULTI_PART_VALUE_SIZE];
+	/**
+	 * @brief The value of a part that is not a file, that lives in the arena of the request.
+	 *
+	 * @warning It can take in memory up to the max body size of the request (see MultiPartText).
+	 */
+	MultiPartText value;
 
 	/** @brief The errno of the open () or write () that failed to save the file, 0 if the file was saved completely. */
 	int error;
@@ -244,10 +312,38 @@ CERVER_PUBLIC const String *http_multi_part_get_name (
 );
 
 /**
+ * @brief Returns the filename of a part as the client sent it: without its quotes, byte by byte (UTF-8 included) and
+ * not sanitized.
+ *
+ * @param[in] multi_part the part
+ * @return the original filename, that belongs to the part; empty if it has none
+ * @warning It is not safe as a path: use http_multi_part_get_filename () or the saved filename for the file system.
+ * @since 2.0b-82
+ */
+CERVER_PUBLIC const char *http_multi_part_get_original_filename (
+	const MultiPart *multi_part
+);
+
+/**
+ * @brief Returns the length of the original filename of a part.
+ *
+ * @param[in] multi_part the part
+ * @return the length, 0 if it has none
+ * @since 2.0b-82
+ */
+CERVER_PUBLIC int http_multi_part_get_original_filename_len (
+	const MultiPart *multi_part
+);
+
+/**
  * @brief Returns the sanitized original filename of a part.
  *
  * @param[in] multi_part the part
- * @return the filename, that belongs to the part
+ * @return the filename, that belongs to the part and lives until its request ends; empty if it has none
+ * @note The filename is whole (since 2.0b-82, it was cut at #HTTP_MULTI_PART_FILENAME_SIZE - 1 bytes); only the name
+ * of the saved file is shortened to fit in #HTTP_MULTI_PART_SAVED_NAME_MAX_SIZE, keeping an extension of up to
+ * #HTTP_MULTI_PART_SAVED_EXTENSION_MAX_SIZE bytes.
+ * @warning It can take in memory up to the max body size of the request (see MultiPartText).
  */
 CERVER_PUBLIC const char *http_multi_part_get_filename (
 	const MultiPart *multi_part
@@ -331,6 +427,9 @@ CERVER_PUBLIC int http_multi_part_get_error (
  *
  * @param[in] multi_part the part
  * @return the path, that belongs to the part; empty if it was not saved
+ * @note Its name, the last component of the path, has at most #HTTP_MULTI_PART_SAVED_NAME_MAX_SIZE bytes before the
+ * number of a name that already exists (since 2.0b-82): a longer one is shortened from its end, keeping an extension
+ * of up to #HTTP_MULTI_PART_SAVED_EXTENSION_MAX_SIZE bytes.
  */
 CERVER_PUBLIC const char *http_multi_part_get_saved_filename (
 	const MultiPart *multi_part
@@ -360,7 +459,10 @@ CERVER_PUBLIC bool http_multi_part_get_moved_file (
  * @brief Returns the value of a part that is not a file.
  *
  * @param[in] multi_part the part
- * @return the value, that belongs to the part
+ * @return the value, that belongs to the part and lives until its request ends; empty if it has none
+ * @note The value is whole, it is limited only by the max body size of the request (since 2.0b-82, it was cut at
+ * #HTTP_MULTI_PART_VALUE_SIZE - 1 bytes).
+ * @warning It can take in memory up to the max body size of the request (see MultiPartText).
  */
 CERVER_PUBLIC const char *http_multi_part_get_value (
 	const MultiPart *multi_part
