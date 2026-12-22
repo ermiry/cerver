@@ -55,6 +55,7 @@
 #define SERVER_MARK_LIMIT					(TLS_OUTPUT_FLUSH_MARK + (2 * (TLS_RECORD_PLAINTEXT_SIZE + (1 << 9))))
 
 // where the log of the start of a cerver is read
+#define SERVER_LOG_PIN					"73519"
 #define SERVER_LOG_TEMPLATE					"/tmp/cerver-tls-log-XXXXXX"
 #define SERVER_LOG_SIZE						(1 << 14)
 
@@ -1288,6 +1289,54 @@ static void test_server_expiry_warning (const TestCertificates *certificates) {
 
 }
 
+// the log of a cerver that could not load the key of its certificate
+static void server_key_error (const TestCertificates *certificates, const char *key, char *logged, const size_t size) {
+
+	char path[] = SERVER_LOG_TEMPLATE;
+	const int log = mkstemp (path);
+	test_check_int_gt (log, -1);
+
+	const int saved = dup (STDERR_FILENO);
+	test_check_int_eq (dup2 (log, STDERR_FILENO), STDERR_FILENO, NULL);
+
+	TlsSettings *settings = tls_settings_create ();
+	const u8 added = tls_settings_add_certificate (settings, certificates->server_chain, key);
+	Cerver *cerver = server_create (server_port++, settings);
+	const u8 started = cerver_start (cerver);
+	(void) cerver_teardown (cerver);
+
+	test_check_int_eq (dup2 (saved, STDERR_FILENO), STDERR_FILENO, NULL);
+	(void) close (saved);
+
+	test_check_unsigned_eq (added, 0, NULL);
+	test_check_unsigned_eq (started, 1, NULL);
+
+	(void) memset (logged, 0, size);
+	test_check_true (pread (log, logged, size - 1, 0) > 0);
+
+	(void) close (log);
+	(void) unlink (path);
+
+}
+
+// the URI of a key can have the PIN of its store: the error of a key that could not be loaded never writes it
+static void test_server_key_error (const TestCertificates *certificates) {
+
+	static const char *keys[] = {
+		"pkcs11:token=missing;object=server?pin-value=" SERVER_LOG_PIN,
+		"pkcs11:token=missing;object=server?module-path=/none.so&pin-value=" SERVER_LOG_PIN
+	};
+
+	for (size_t idx = 0; idx < (sizeof (keys) / sizeof (keys[0])); idx++) {
+		char logged[SERVER_LOG_SIZE] = { 0 };
+		server_key_error (certificates, keys[idx], logged, sizeof (logged));
+
+		test_check_ptr (strstr (logged, "pkcs11:token=missing;object=server"));
+		test_check_null_ptr (strstr (logged, SERVER_LOG_PIN));
+	}
+
+}
+
 // a full web cerver with threads closes a connection without its handshake: a 503 in plain would be the first bytes
 // of a TLS stream; the thread runs the handshake of a silent client, and another one waits in the queue
 static void test_server_full (const TestCertificates *certificates) {
@@ -1358,6 +1407,7 @@ static void server_tests (const TestCertificates *certificates) {
 	if (server_handler_type == CERVER_HANDLER_TYPE_THREADS) test_server_full (certificates);
 
 	test_server_expiry_warning (certificates);
+	test_server_key_error (certificates);
 	test_server_flush_mark (certificates);
 
 }

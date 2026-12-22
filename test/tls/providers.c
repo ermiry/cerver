@@ -15,9 +15,11 @@
 #include <sys/time.h>
 #include <sys/wait.h>
 
+#include <openssl/conf.h>
 #include <openssl/err.h>
 #include <openssl/ocsp.h>
 #include <openssl/pem.h>
+#include <openssl/provider.h>
 #include <openssl/ssl.h>
 
 #include <cerver/core/cerver.h>
@@ -60,6 +62,18 @@
 
 // the tools that a part of the test needs, it is skipped without them
 #define PROVIDERS_OPENSSL				"/usr/bin/openssl"
+#define PROVIDERS_BUILTIN					"providers-builtin"
+
+// the configuration of OpenSSL of the process and the one that the application loads after it
+#define PROVIDERS_CONFIGURATION_SYSTEM		"providers-system.cnf"
+#define PROVIDERS_CONFIGURATION_OWN			"providers-own.cnf"
+// a provider that every OpenSSL has inside, for the key stores without a token
+#define PROVIDERS_BASE						"base"
+#define PROVIDERS_SHARED_CERVERS			4
+
+// a key with an URI and without a slash, that is what cerver opens with a store: OpenSSL finds the file by its name
+#define PROVIDERS_KEY_URI					"providers:server.key"
+
 #define PROVIDERS_SOFTHSM_UTIL			"/usr/bin/softhsm2-util"
 #define PROVIDERS_SOFTHSM_MODULE		"/usr/lib/softhsm/libsofthsm2.so"
 
@@ -124,7 +138,7 @@ static void providers_wait_listen (const u16 port) {
 
 }
 
-static ProvidersServer providers_start (const u16 port, TlsSettings *settings) {
+static ProvidersServer providers_create (const u16 port, TlsSettings *settings) {
 
 	ProvidersServer server;
 	(void) memset (&server, 0, sizeof (ProvidersServer));
@@ -140,6 +154,14 @@ static ProvidersServer providers_start (const u16 port, TlsSettings *settings) {
 	(void) http_group_get (root, "hello", providers_hello);
 
 	test_check_unsigned_eq (cerver_set_tls (server.cerver, settings), 0, NULL);
+
+	return server;
+
+}
+
+static ProvidersServer providers_start (const u16 port, TlsSettings *settings) {
+
+	ProvidersServer server = providers_create (port, settings);
 
 	test_check_int_eq (pthread_create (&server.thread, NULL, providers_thread, server.cerver), 0, NULL);
 	providers_wait_listen (port);
@@ -530,6 +552,174 @@ static void test_providers_ocsp_reloads (const TestCertificates *certificates, c
 
 #pragma endregion
 
+#pragma region builtin
+
+// a request to a cerver with the key of the tests
+static void providers_check_hello (const TestCertificates *certificates, const u16 port) {
+
+	RawTlsOptions options;
+	(void) memset (&options, 0, sizeof (RawTlsOptions));
+	options.authority = certificates->authority;
+
+	RawTls *raw = raw_tls_connect (port, &options);
+	test_check_true (raw->connected);
+	test_check_unsigned_eq (raw_tls_request (raw, providers_hello_request, NULL, 0), 200, NULL);
+	raw_tls_close (raw);
+
+}
+
+static TlsSettings *providers_store_settings (const TestCertificates *certificates, const char *key_store) {
+
+	TlsSettings *settings = tls_settings_create ();
+	test_check_unsigned_eq (
+		tls_settings_add_certificate (settings, certificates->server_chain, PROVIDERS_KEY_URI), 0, NULL
+	);
+	test_check_unsigned_eq (tls_settings_set_key_store (settings, key_store, NULL), 0, NULL);
+
+	return settings;
+
+}
+
+static void providers_configuration_create (const char *path, const char *version) {
+
+	FILE *file = fopen (path, "w");
+	test_check_ptr (file);
+	(void) fprintf (
+		file,
+		"openssl_conf = init\n\n[init]\nproviders = providers\nssl_conf = ssl\n\n"
+		"[providers]\ndefault = default_provider\n\n[default_provider]\nactivate = 1\n\n"
+		"[ssl]\nsystem_default = settings\n\n[settings]\nMinProtocol = %s\n", version
+	);
+	test_check_int_eq (fclose (file), 0, NULL);
+
+}
+
+// returns true when the SSL of the process still has the configuration of the application after a key store was loaded
+static bool providers_configuration_kept (const TestCertificates *certificates, const u16 port) {
+
+	bool retval = (setenv ("OPENSSL_CONF", PROVIDERS_CONFIGURATION_SYSTEM, 1) == 0)
+		&& (CONF_modules_load_file (PROVIDERS_CONFIGURATION_OWN, NULL, 0) == 1);
+
+	// the key is not there: the cerver loads its key store and then it does not start
+	ProvidersServer server = providers_create (port, providers_store_settings (certificates, PROVIDERS_BASE));
+	retval = retval && (cerver_start (server.cerver) == 1);
+
+	SSL_CTX *ctx = SSL_CTX_new (TLS_server_method ());
+	retval = retval && ctx && (SSL_CTX_get_min_proto_version (ctx) == TLS1_3_VERSION);
+	SSL_CTX_free (ctx);
+
+	return retval;
+
+}
+
+// the library context of the key stores is created once in a process: another one does it
+static void test_providers_configuration (const TestCertificates *certificates, const u16 port) {
+
+	(void) unlink (PROVIDERS_KEY_URI);
+	providers_configuration_create (PROVIDERS_CONFIGURATION_SYSTEM, "TLSv1.2");
+	providers_configuration_create (PROVIDERS_CONFIGURATION_OWN, "TLSv1.3");
+
+	(void) fflush (stdout);
+	const pid_t pid = fork ();
+	test_check (pid >= 0, "fork () failed");
+	if (!pid) _exit (providers_configuration_kept (certificates, port) ? EXIT_SUCCESS : EXIT_FAILURE);
+
+	int status = 0;
+	test_check_int_eq (waitpid (pid, &status, 0), pid, NULL);
+	test_check (WIFEXITED (status) && (WEXITSTATUS (status) == EXIT_SUCCESS), "the configuration of SSL changed");
+
+	(void) unlink (PROVIDERS_CONFIGURATION_SYSTEM);
+	(void) unlink (PROVIDERS_CONFIGURATION_OWN);
+
+}
+
+typedef struct ProvidersShared {
+
+	pthread_barrier_t *barrier;
+	Cerver *cerver;
+
+} ProvidersShared;
+
+static void *providers_shared_thread (void *shared_ptr) {
+
+	ProvidersShared *shared = (ProvidersShared *) shared_ptr;
+
+	(void) pthread_barrier_wait (shared->barrier);
+
+	return providers_thread (shared->cerver);
+
+}
+
+// the first key stores of the process, all at once: their cervers create the library context that they share
+// (it is the first test with a key store, after another one it is already there)
+static void test_providers_shared (const TestCertificates *certificates, const u16 port) {
+
+	(void) unlink (PROVIDERS_KEY_URI);
+	test_check_int_eq (symlink (certificates->server_key, PROVIDERS_KEY_URI), 0, NULL);
+
+	pthread_barrier_t barrier;
+	test_check_int_eq (pthread_barrier_init (&barrier, NULL, PROVIDERS_SHARED_CERVERS), 0, NULL);
+
+	ProvidersServer servers[PROVIDERS_SHARED_CERVERS];
+	ProvidersShared shared[PROVIDERS_SHARED_CERVERS];
+	for (u16 idx = 0; idx < PROVIDERS_SHARED_CERVERS; idx++) {
+		servers[idx] = providers_create ((u16) (port + idx), providers_store_settings (certificates, PROVIDERS_BASE));
+
+		shared[idx].barrier = &barrier;
+		shared[idx].cerver = servers[idx].cerver;
+		test_check_int_eq (
+			pthread_create (&servers[idx].thread, NULL, providers_shared_thread, &shared[idx]), 0, NULL
+		);
+	}
+
+	for (u16 idx = 0; idx < PROVIDERS_SHARED_CERVERS; idx++) {
+		providers_wait_listen (servers[idx].port);
+		providers_check_hello (certificates, servers[idx].port);
+	}
+
+	for (u16 idx = 0; idx < PROVIDERS_SHARED_CERVERS; idx++) providers_stop (&servers[idx]);
+
+	(void) pthread_barrier_destroy (&barrier);
+	(void) unlink (PROVIDERS_KEY_URI);
+
+}
+
+// a provider without algorithms, the default one opens the key
+static int providers_builtin_init (
+	const OSSL_CORE_HANDLE *handle, const OSSL_DISPATCH *in, const OSSL_DISPATCH **out, void **context
+) {
+
+	static const OSSL_DISPATCH functions[] = { { 0, NULL } };
+
+	(void) in;
+
+	*out = functions;
+	*context = (void *) handle;
+
+	return 1;
+
+}
+
+// the application added its key store to the global library context of OpenSSL
+static void test_providers_builtin (const TestCertificates *certificates, const u16 port) {
+
+	test_check_int_eq (OSSL_PROVIDER_add_builtin (NULL, PROVIDERS_BUILTIN, providers_builtin_init), 1, NULL);
+
+	(void) unlink (PROVIDERS_KEY_URI);
+	test_check_int_eq (symlink (certificates->server_key, PROVIDERS_KEY_URI), 0, NULL);
+
+	ProvidersServer server = providers_start (port, providers_store_settings (certificates, PROVIDERS_BUILTIN));
+
+	providers_check_hello (certificates, port);
+
+	providers_stop (&server);
+
+	(void) unlink (PROVIDERS_KEY_URI);
+
+}
+
+#pragma endregion
+
 #pragma region pkcs11
 
 static int providers_run (const char *command) {
@@ -600,6 +790,14 @@ static void test_providers_pkcs11 (const TestCertificates *certificates, const u
 
 	RawTls *raw = raw_tls_connect (port, &options);
 	test_check_true (raw->connected);
+
+	// the key of a reload is another one of the same token, and the connection of before keeps its own
+	test_check_unsigned_eq (cerver_tls_reload (server.cerver), 0, NULL);
+	test_check_unsigned_eq (raw_tls_request (raw, providers_hello_request, NULL, 0), 200, NULL);
+	raw_tls_close (raw);
+
+	raw = raw_tls_connect (port, &options);
+	test_check_true (raw->connected);
 	test_check_unsigned_eq (raw_tls_request (raw, providers_hello_request, NULL, 0), 200, NULL);
 	raw_tls_close (raw);
 
@@ -613,9 +811,12 @@ void tls_tests_providers (const TestCertificates *certificates) {
 
 	(void) printf ("Testing TLS providers...\n");
 
+	test_providers_configuration (certificates, (u16) (PROVIDERS_PORT_BASE + (1 << 5) + (1 << 4)));
+	test_providers_shared (certificates, (u16) (PROVIDERS_PORT_BASE + (1 << 5)));
 	test_providers_ocsp (certificates, PROVIDERS_PORT_BASE);
 	test_providers_ocsp_expired (certificates, (u16) (PROVIDERS_PORT_BASE + (1 << 4)));
 	test_providers_ocsp_reloads (certificates, (u16) (PROVIDERS_PORT_BASE + (1 << 4) + 2));
+	test_providers_builtin (certificates, (u16) (PROVIDERS_PORT_BASE + (1 << 2)));
 	test_providers_pkcs11 (certificates, (u16) (PROVIDERS_PORT_BASE + (1 << 3)));
 
 	(void) printf ("Done!\n");
