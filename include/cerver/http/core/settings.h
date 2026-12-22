@@ -69,6 +69,17 @@ CERVER_EXPORT void http_cerver_set_compression_level (
 );
 
 /**
+ * @brief Sets the most bytes that http_response_handle_video () sends for a range without an end (`bytes=N-`).
+ *
+ * @param[in,out] http_cerver the HttpCerver
+ * @param[in] chunk_size the bytes, 0 restores the default, #HTTP_RESPONSE_VIDEO_CHUNK_SIZE
+ * @since 2.0b-82
+ */
+CERVER_EXPORT void http_cerver_set_video_chunk_size (
+	HttpCerver *http_cerver, const size_t chunk_size
+);
+
+/**
  * @brief Sets from which peers the X-Forwarded-For and X-Real-IP headers are used to find the address of the
  * client (http_request_get_client_ip ()).
  *

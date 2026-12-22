@@ -94,7 +94,7 @@
 /** @brief The size of the pieces in which a file is sent. */
 #define HTTP_RESPONSE_FILE_CHUNK_SIZE			2097152
 
-/** @brief The size of the piece of a video that is sent when the range does not say it. */
+/** @brief The default size of the piece of a video that is sent when the range does not say it. */
 #define HTTP_RESPONSE_VIDEO_CHUNK_SIZE			2097152
 
 /** @brief The Retry-After of the response that the cerver sends when it can not handle a new connection. */
@@ -853,7 +853,8 @@ CERVER_EXPORT u8 http_response_render_json (
  *
  * Without a Range (or with an invalid one, like `bytes=9-1`) the whole video goes with 200; a range that starts
  * inside the video goes with 206 Partial Content and its Content-Range: `bytes=N-M` includes M and ends with the
- * video, a range without an end (`bytes=N-`) sends at most #HTTP_RESPONSE_VIDEO_CHUNK_SIZE bytes, and `bytes=-N` the
+ * video, a range without an end (`bytes=N-`) sends at most the video chunk size of the cerver
+ * (http_cerver_set_video_chunk_size (), #HTTP_RESPONSE_VIDEO_CHUNK_SIZE by default) bytes, and `bytes=-N` the
  * last N; a range that starts after the end of the video gets 416 with a Content-Range of the unsatisfied range
  * (`bytes`, an asterisk, a slash and the size of the video). The content type comes from the extension of the file
  * (MP4 without one).
