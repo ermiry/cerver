@@ -2173,6 +2173,154 @@ static void test_receive_sanitize_huge_filename (Cerver *cerver) {
 
 }
 
+// the limit of the headers of the requests of these cases, above the headers of the request itself
+#define TEST_RECEIVE_PART_HEADERS_LIMIT		(1 << 8)
+
+#define TEST_RECEIVE_PART_FIELD				"name=\"field\""
+#define TEST_RECEIVE_PART_PADDING			"X-Padding"
+
+// the bytes of a part that count before the value of its X-Padding
+#define TEST_RECEIVE_PART_HEADERS_BASE		\
+	"Content-Disposition" "form-data; " TEST_RECEIVE_PART_FIELD TEST_RECEIVE_PART_PADDING
+
+static void test_receive_check_part_headers_rejected (void) {
+
+	test_receive_expect (test_receive_status_is ("431"));
+	test_receive_expect (result.status == HTTP_RECEIVE_STATUS_LIMIT);
+	test_receive_expect (observed.n_handled == 0);
+
+}
+
+static void test_receive_check_two_parts (void) {
+
+	test_receive_expect (test_receive_status_is ("200"));
+	test_receive_expect (observed.n_handled == 1);
+	test_receive_expect (observed.n_parts == 2);
+
+}
+
+// a part with more headers after its Content-Disposition, whole, split at every byte and byte by byte
+static void test_receive_part_limit_case (
+	Cerver *cerver, const char *case_name,
+	const char *headers, const char *content, void (*check)(void)
+) {
+
+	char params[TEST_RECEIVE_PART_REQUEST_SIZE] = { 0 };
+	(void) snprintf (params, TEST_RECEIVE_PART_REQUEST_SIZE, TEST_RECEIVE_PART_FIELD "\r\n%s", headers);
+
+	char *request = test_receive_part_request (params, content);
+
+	test_receive_every_split (cerver, case_name, request, strlen (request), check);
+
+	free (request);
+
+}
+
+// a part whose X-Padding has a value of that size
+static void test_receive_part_padding_case (
+	Cerver *cerver, const char *case_name, const size_t size, void (*check)(void)
+) {
+
+	char *padding = test_receive_long_text ('p', size);
+
+	char headers[TEST_RECEIVE_PART_REQUEST_SIZE] = { 0 };
+	(void) snprintf (headers, TEST_RECEIVE_PART_REQUEST_SIZE, TEST_RECEIVE_PART_PADDING ": %s", padding);
+
+	test_receive_part_limit_case (cerver, case_name, headers, TEST_RECEIVE_PART_CONTENT, check);
+
+	free (padding);
+
+}
+
+// the headers of a part were only limited by the max body size
+static void test_receive_part_headers_rejected (Cerver *cerver) {
+
+	char *text = test_receive_long_text ('a', TEST_RECEIVE_PART_HEADERS_LIMIT);
+
+	char headers[TEST_RECEIVE_PART_REQUEST_SIZE] = { 0 };
+	(void) snprintf (headers, TEST_RECEIVE_PART_REQUEST_SIZE, "Content-Type: %s", text);
+	test_receive_part_limit_case (
+		cerver, "a part with a known header above the limit",
+		headers, TEST_RECEIVE_PART_CONTENT, test_receive_check_part_headers_rejected
+	);
+
+	(void) snprintf (headers, TEST_RECEIVE_PART_REQUEST_SIZE, "%s: value", text);
+	test_receive_part_limit_case (
+		cerver, "a part with the name of a header above the limit",
+		headers, TEST_RECEIVE_PART_CONTENT, test_receive_check_part_headers_rejected
+	);
+
+	// each header is below the limit, but not all of them
+	const int half = TEST_RECEIVE_PART_HEADERS_LIMIT / 2;
+	(void) snprintf (
+		headers, TEST_RECEIVE_PART_REQUEST_SIZE, "X-One: %.*s\r\nX-Two: %.*s", half, text, half, text
+	);
+	test_receive_part_limit_case (
+		cerver, "a part whose headers are above the limit together",
+		headers, TEST_RECEIVE_PART_CONTENT, test_receive_check_part_headers_rejected
+	);
+
+	free (text);
+
+}
+
+// each part has its own count, two parts below the limit are accepted
+static void test_receive_part_headers_each (Cerver *cerver) {
+
+	const int half = TEST_RECEIVE_PART_HEADERS_LIMIT / 2;
+	char *text = test_receive_long_text ('a', (size_t) half);
+
+	char headers[TEST_RECEIVE_PART_REQUEST_SIZE] = { 0 };
+	(void) snprintf (headers, TEST_RECEIVE_PART_REQUEST_SIZE, TEST_RECEIVE_PART_PADDING ": %s", text);
+
+	char content[TEST_RECEIVE_PART_REQUEST_SIZE] = { 0 };
+	(void) snprintf (
+		content, TEST_RECEIVE_PART_REQUEST_SIZE,
+		TEST_RECEIVE_PART_CONTENT "\r\n--" TEST_RECEIVE_PART_BOUNDARY "\r\n"
+		"Content-Disposition: form-data; name=\"other\"\r\n" TEST_RECEIVE_PART_PADDING ": %s\r\n\r\n"
+		TEST_RECEIVE_PART_CONTENT, text
+	);
+
+	test_receive_part_limit_case (
+		cerver, "two parts whose headers are only above the limit together",
+		headers, content, test_receive_check_two_parts
+	);
+
+	free (text);
+
+}
+
+static void test_receive_part_headers_limit (Cerver *cerver) {
+
+	HttpCerver *http_cerver = (HttpCerver *) cerver->cerver_data;
+
+	const size_t exact = TEST_RECEIVE_PART_HEADERS_LIMIT - strlen (TEST_RECEIVE_PART_HEADERS_BASE);
+
+	expected_part_name = "field";
+	expected_part_value = TEST_RECEIVE_PART_CONTENT;
+
+	http_cerver_set_max_header_size (http_cerver, TEST_RECEIVE_PART_HEADERS_LIMIT);
+
+	test_receive_part_padding_case (
+		cerver, "a part whose headers are exactly the limit", exact, test_receive_check_part_name
+	);
+
+	test_receive_part_padding_case (
+		cerver, "a part whose headers are a byte above the limit", exact + 1, test_receive_check_part_headers_rejected
+	);
+
+	test_receive_part_headers_rejected (cerver);
+	test_receive_part_headers_each (cerver);
+
+	http_cerver_set_max_header_size (http_cerver, 0);
+	test_receive_part_padding_case (
+		cerver, "a part without a limit of its headers", exact + 1, test_receive_check_part_name
+	);
+
+	test_receive_limits_reset (http_cerver);
+
+}
+
 // a filename with a ';' arrived cut at it
 static void test_receive_part_quoted_filename (Cerver *cerver) {
 
@@ -3132,6 +3280,7 @@ void http_tests_receive (void) {
 	test_receive_part_long_filename (cerver);
 	test_receive_part_original_filename (cerver);
 	test_receive_part_quoted_params (cerver);
+	test_receive_part_headers_limit (cerver);
 	test_receive_part_quoted_filename (cerver);
 	test_receive_sanitize_parity (cerver);
 	test_receive_sanitize_huge_filename (cerver);
