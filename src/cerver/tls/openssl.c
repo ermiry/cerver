@@ -6,7 +6,10 @@
 #include <time.h>
 
 #include <arpa/inet.h>
+#include <dirent.h>
+#include <limits.h>
 #include <pthread.h>
+#include <sys/stat.h>
 
 #include "cerver/types/types.h"
 
@@ -21,6 +24,7 @@
 
 #include <openssl/bio.h>
 #include <openssl/bn.h>
+#include <openssl/conf.h>
 #include <openssl/core_names.h>
 #include <openssl/err.h>
 #include <openssl/evp.h>
@@ -64,6 +68,9 @@
 // the mode of the file of the keys of the tickets, and the provider that loading another one stops
 #define CRYPTO_TLS_KEYS_FILE_MODE			"rb"
 #define CRYPTO_TLS_DEFAULT_PROVIDER			"default"
+// the name in the configuration file of OpenSSL of the section with its modules, and the one that cerver adds for its keys
+#define CRYPTO_TLS_CONFIGURATION_MODULES	"openssl_conf"
+#define CRYPTO_TLS_KEYS_CONFIGURATION		"cerver_keys"
 
 // the ALPN of a web cerver without one in its settings
 #define CRYPTO_TLS_WEB_ALPN				"http/1.1"
@@ -72,6 +79,12 @@
 
 // the context of the session ids of the cache of a cerver
 #define CRYPTO_TLS_SESSION_ID_CONTEXT	"cerver"
+
+// the bytes that are read at once of a file: of the authorities, for the identity of the sessions, or of a configuration
+#define CRYPTO_TLS_FILE_READ_SIZE	(1 << 12)
+
+// what starts the query of the URI of a key
+#define CRYPTO_TLS_URI_QUERY	"?"
 
 // the sessions that a client keeps for their destinations: 2^6
 #define CRYPTO_TLS_CLIENT_CACHE_SIZE	64
@@ -197,6 +210,7 @@ struct CryptoTlsContext {
 	bool ocsp_stapling;
 	char *ocsp_responder;
 
+	OSSL_LIB_CTX *key_library;
 	OSSL_PROVIDER *default_provider;
 	OSSL_PROVIDER *key_store;
 	char *key_store_properties;
@@ -409,6 +423,18 @@ static CryptoTlsResult crypto_tls_result (const int ssl_error) {
 	else if (ssl_error == SSL_ERROR_ZERO_RETURN) result = CRYPTO_TLS_RESULT_CLOSED;
 
 	return result;
+
+}
+
+// the error of a step of a handshake. The provider of a token can sign and leave an error of its own in the queue of
+// the thread, that SSL_get_error () takes for a failure: the step only waits for its client when its last read does
+static int crypto_tls_handshake_error (const SSL *ssl, const int value) {
+
+	const int error = SSL_get_error (ssl, value);
+
+	const bool waits = (error == SSL_ERROR_SSL) && SSL_want_read (ssl) && BIO_should_read (SSL_get_rbio (ssl));
+
+	return waits ? SSL_ERROR_WANT_READ : error;
 
 }
 
@@ -685,7 +711,16 @@ static bool crypto_tls_ticket_keys_read (
 
 #pragma region ocsp
 
-// the status callback: the answer that was fetched, without a staple when there is none
+// an answer without a next update has no end; one that passed it is not stapled: a client that verifies it would end
+// the connection, and without a staple it asks the responder by itself
+static bool crypto_tls_ocsp_is_current (const CryptoTlsCertificate *certificate) {
+
+	return certificate->ocsp && certificate->ocsp_size
+		&& (!certificate->ocsp_next_update || (certificate->ocsp_next_update > time (NULL)));
+
+}
+
+// the status callback: the answer that was fetched, without a staple when there is none that is current
 static int crypto_tls_ocsp_status_callback (SSL *ssl, void *argument) {
 
 	CryptoTlsCertificate *certificate = (CryptoTlsCertificate *) argument;
@@ -701,7 +736,7 @@ static int crypto_tls_ocsp_status_callback (SSL *ssl, void *argument) {
 
 	(void) pthread_mutex_lock (&context->mutex);
 
-	if (certificate->ocsp && certificate->ocsp_size) {
+	if (crypto_tls_ocsp_is_current (certificate)) {
 		unsigned char *copy = (unsigned char *) OPENSSL_memdup (certificate->ocsp, certificate->ocsp_size);
 		if (copy && (SSL_set_tlsext_status_ocsp_resp (ssl, copy, (long) certificate->ocsp_size) == 1)) {
 			retval = SSL_TLSEXT_ERR_OK;
@@ -873,13 +908,18 @@ static bool crypto_tls_ocsp_refresh_certificate (CryptoTlsContext *context, Cryp
 }
 
 // the seconds until an answer is renewed: half of what is left of it
-static time_t crypto_tls_ocsp_renew_seconds (const CryptoTlsCertificate *certificate, const time_t now) {
+static time_t crypto_tls_ocsp_renew_seconds (
+	CryptoTlsContext *context, const CryptoTlsCertificate *certificate, const time_t now
+) {
 
 	time_t seconds = CRYPTO_TLS_OCSP_DEFAULT_SECONDS;
 
-	if (certificate->ocsp_next_update > now) {
-		seconds = (certificate->ocsp_next_update - now) / CRYPTO_TLS_OCSP_RENEW_DIVISOR;
-	}
+	// a reload can refresh the same context
+	(void) pthread_mutex_lock (&context->mutex);
+	const time_t next_update = certificate->ocsp_next_update;
+	(void) pthread_mutex_unlock (&context->mutex);
+
+	if (next_update > now) seconds = (next_update - now) / CRYPTO_TLS_OCSP_RENEW_DIVISOR;
 
 	return (seconds < CRYPTO_TLS_OCSP_RETRY_SECONDS) ? CRYPTO_TLS_OCSP_RETRY_SECONDS : seconds;
 
@@ -904,7 +944,7 @@ u8 cerver_crypto_provider_tls_context_refresh_ocsp (
 			if (!refreshed) retval = 1;
 
 			const time_t seconds = refreshed ?
-				crypto_tls_ocsp_renew_seconds (certificate, now) : CRYPTO_TLS_OCSP_RETRY_SECONDS;
+				crypto_tls_ocsp_renew_seconds (context, certificate, now) : CRYPTO_TLS_OCSP_RETRY_SECONDS;
 
 			if (!next || (seconds < next)) next = seconds;
 		}
@@ -920,13 +960,132 @@ u8 cerver_crypto_provider_tls_context_refresh_ocsp (
 
 #pragma region keys
 
+// one at a time: cervers that load their key stores at once in a new library context can leave it unable to load a key,
+// and the module of a token can miss a key that loads while its last use ends
+static pthread_mutex_t crypto_tls_keys_mutex = PTHREAD_MUTEX_INITIALIZER;
+static OSSL_LIB_CTX *crypto_tls_keys_library = NULL;
+
+// the modules of the configuration file that belong to a library context. The others are of the whole process, like the
+// one of SSL: to run them again changes what the threads that create an SSL_CTX are reading, also the ones of the application
+static const char *crypto_tls_keys_modules[] = { "providers", "alg_section", "random" };
+
+// returns the text of the configuration file of OpenSSL, NULL without one
+static BIO *crypto_tls_keys_configuration_read (void) {
+
+	char *path = CONF_get1_default_config_file ();
+	BIO *file = path ? BIO_new_file (path, CRYPTO_TLS_KEYS_FILE_MODE) : NULL;
+	BIO *text = file ? BIO_new (BIO_s_mem ()) : NULL;
+
+	char buffer[CRYPTO_TLS_FILE_READ_SIZE];
+	int length = 0;
+	while (text && ((length = BIO_read (file, buffer, sizeof (buffer))) > 0)) (void) BIO_write (text, buffer, length);
+
+	// the file can have the PIN of a token
+	OPENSSL_cleanse (buffer, sizeof (buffer));
+
+	BIO_free (file);
+	OPENSSL_free (path);
+
+	return text;
+
+}
+
+// takes the text, returns NULL when it is not valid
+static CONF *crypto_tls_keys_configuration_parse (BIO *text) {
+
+	CONF *configuration = text ? NCONF_new_ex (crypto_tls_keys_library, NULL) : NULL;
+
+	long line = 0;
+	if (configuration && (NCONF_load_bio (configuration, text, &line) <= 0)) {
+		NCONF_free (configuration);
+		configuration = NULL;
+	}
+
+	BIO_free (text);
+
+	return configuration;
+
+}
+
+// the section of a module, only from the list of the modules: NCONF_get_string () also looks for it in the default section
+static const char *crypto_tls_keys_module_section (const STACK_OF (CONF_VALUE) *modules, const char *name) {
+
+	const char *section = NULL;
+	for (int index = 0; !section && (index < sk_CONF_VALUE_num (modules)); index++) {
+		const CONF_VALUE *module = sk_CONF_VALUE_value (modules, index);
+		if (!strcmp (module->name, name)) section = module->value;
+	}
+
+	return section;
+
+}
+
+// adds to the text a section with only the modules of a library context
+static void crypto_tls_keys_configuration_select (BIO *text) {
+
+	char *content = NULL;
+	const long size = BIO_get_mem_data (text, &content);
+
+	CONF *configuration = crypto_tls_keys_configuration_parse (BIO_new_mem_buf (content, (int) size));
+	const char *list = configuration ? NCONF_get_string (configuration, NULL, CRYPTO_TLS_CONFIGURATION_MODULES) : NULL;
+	const STACK_OF (CONF_VALUE) *modules = list ? NCONF_get_section (configuration, list) : NULL;
+
+	// the last line of the file can end with the character that joins it with the next one
+	(void) BIO_printf (
+		text, "\n\n[default]\n%s = %s\n[%s]\n",
+		CRYPTO_TLS_KEYS_CONFIGURATION, CRYPTO_TLS_KEYS_CONFIGURATION, CRYPTO_TLS_KEYS_CONFIGURATION
+	);
+
+	const size_t n_modules = sizeof (crypto_tls_keys_modules) / sizeof (crypto_tls_keys_modules[0]);
+	for (size_t index = 0; modules && (index < n_modules); index++) {
+		const char *section = crypto_tls_keys_module_section (modules, crypto_tls_keys_modules[index]);
+		if (section) (void) BIO_printf (text, "%s = %s\n", crypto_tls_keys_modules[index], section);
+	}
+
+	NCONF_free (configuration);
+
+}
+
+static void crypto_tls_keys_library_configure (void) {
+
+	BIO *text = crypto_tls_keys_configuration_read ();
+	if (text) {
+		crypto_tls_keys_configuration_select (text);
+
+		CONF *configuration = crypto_tls_keys_configuration_parse (text);
+		if (configuration) {
+			(void) CONF_modules_load (configuration, CRYPTO_TLS_KEYS_CONFIGURATION, CONF_MFLAGS_IGNORE_RETURN_CODES);
+			NCONF_free (configuration);
+		}
+	}
+
+}
+
+// the providers of the key stores have their own library context, with the configuration file of OpenSSL
+// OpenSSL ends the global one when the process exits, after the module of a token has ended, and the provider still uses
+// it there. This one is kept until the process ends, and it is not a leak: there is only one for all the contexts of TLS,
+// and to free it, or to have one for each of them, ends the module of the token for everyone that uses it in the process
+static void crypto_tls_keys_library_create (void) {
+
+	// OpenSSL loads the configuration of the process only once, it has to be there before this one
+	(void) OPENSSL_init_crypto (OPENSSL_INIT_LOAD_CONFIG, NULL);
+
+	crypto_tls_keys_library = OSSL_LIB_CTX_new ();
+	if (crypto_tls_keys_library) crypto_tls_keys_library_configure ();
+
+	ERR_clear_error ();
+
+}
+
 // the key in a key store, by its URI (pkcs11:...)
 static EVP_PKEY *crypto_tls_key_from_store (const CryptoTlsContext *context, const char *uri) {
 
 	EVP_PKEY *key = NULL;
 
+	(void) pthread_mutex_lock (&crypto_tls_keys_mutex);
+
 	OSSL_STORE_CTX *store = OSSL_STORE_open_ex (
-		uri, NULL, context->key_store_properties, NULL, NULL, NULL, NULL, NULL
+		uri, context->key_library, context->key_store_properties, NULL, NULL, NULL, NULL, NULL
 	);
 
 	while (store && !key && !OSSL_STORE_eof (store)) {
@@ -939,7 +1098,26 @@ static EVP_PKEY *crypto_tls_key_from_store (const CryptoTlsContext *context, con
 
 	if (store) (void) OSSL_STORE_close (store);
 
+	(void) pthread_mutex_unlock (&crypto_tls_keys_mutex);
+
 	return key;
+
+}
+
+// the part of the path or of the URI of a key that can be logged: the query of a URI can have the PIN of its store
+// (RFC 7512, pin-value), also when the URI was taken as a path
+static void crypto_tls_key_name (const char *key_path, char *name, const size_t name_size) {
+
+	(void) snprintf (name, name_size, "%.*s", (int) strcspn (key_path, CRYPTO_TLS_URI_QUERY), key_path);
+
+}
+
+// a key that its certificate did not take ends here
+static void crypto_tls_key_release (EVP_PKEY *key) {
+
+	(void) pthread_mutex_lock (&crypto_tls_keys_mutex);
+	EVP_PKEY_free (key);
+	(void) pthread_mutex_unlock (&crypto_tls_keys_mutex);
 
 }
 
@@ -952,16 +1130,19 @@ static bool crypto_tls_use_key (
 	if (tls_settings_key_is_uri (key_path)) {
 		EVP_PKEY *key = crypto_tls_key_from_store (context, key_path);
 		retval = key && (SSL_CTX_use_PrivateKey (ctx, key) == 1);
-		EVP_PKEY_free (key);
+		crypto_tls_key_release (key);
 	}
 
 	else {
 		retval = (SSL_CTX_use_PrivateKey_file (ctx, key_path, SSL_FILETYPE_PEM) == 1);
 	}
 
-	if (!retval) crypto_tls_error (error, error_size, "the key could not be loaded:", key_path);
+	char name[TLS_ERROR_SIZE] = { 0 };
+	crypto_tls_key_name (key_path, name, sizeof (name));
+
+	if (!retval) crypto_tls_error (error, error_size, "the key could not be loaded:", name);
 	else if (SSL_CTX_check_private_key (ctx) != 1) {
-		crypto_tls_error (error, error_size, "the key does not match its certificate:", key_path);
+		crypto_tls_error (error, error_size, "the key does not match its certificate:", name);
 		retval = false;
 	}
 
@@ -976,9 +1157,25 @@ static bool crypto_tls_load_key_store (
 	bool retval = true;
 
 	if (settings->key_store_name) {
+		(void) pthread_mutex_lock (&crypto_tls_keys_mutex);
+
+		if (!crypto_tls_keys_library) crypto_tls_keys_library_create ();
+		context->key_library = crypto_tls_keys_library;
+		if (context->key_library) context->key_store = OSSL_PROVIDER_load (context->key_library, settings->key_store_name);
+
+		// one that only the application knows, in the global library context
+		if (!context->key_store) {
+			context->key_library = NULL;
+			context->key_store = OSSL_PROVIDER_load (NULL, settings->key_store_name);
+			if (context->key_store) {
+				cerver_log_warning ("The key store %s was loaded from the global context of OpenSSL", settings->key_store_name);
+			}
+		}
+
 		// loading another provider stops the default from loading by itself
-		context->default_provider = OSSL_PROVIDER_load (NULL, CRYPTO_TLS_DEFAULT_PROVIDER);
-		context->key_store = OSSL_PROVIDER_load (NULL, settings->key_store_name);
+		context->default_provider = OSSL_PROVIDER_load (context->key_library, CRYPTO_TLS_DEFAULT_PROVIDER);
+
+		(void) pthread_mutex_unlock (&crypto_tls_keys_mutex);
 
 		if (settings->key_store_properties) context->key_store_properties = strdup (settings->key_store_properties);
 
@@ -1272,12 +1469,174 @@ static void crypto_tls_ctx_set_status_callback (SSL_CTX *ctx, CryptoTlsCertifica
 
 #pragma clang diagnostic pop
 
+// the content and then its size, that separates it from what goes after it
+static bool crypto_tls_digest_content (EVP_MD_CTX *digest, BIO *file) {
+
+	bool retval = true;
+
+	unsigned char buffer[CRYPTO_TLS_FILE_READ_SIZE];
+	u64 size = 0;
+	int length = 0;
+	while (retval && ((length = BIO_read (file, buffer, sizeof (buffer))) > 0)) {
+		retval = (EVP_DigestUpdate (digest, buffer, (size_t) length) == 1);
+		size += (u64) length;
+	}
+
+	return retval && (length == 0) && (EVP_DigestUpdate (digest, &size, sizeof (size)) == 1);
+
+}
+
+static bool crypto_tls_digest_file (EVP_MD_CTX *digest, const char *path) {
+
+	BIO *file = BIO_new_file (path, CRYPTO_TLS_KEYS_FILE_MODE);
+
+	const bool retval = file && crypto_tls_digest_content (digest, file);
+
+	BIO_free (file);
+
+	return retval;
+
+}
+
+// a file that can not be read only counts with its name: no handshake can trust what it has
+static bool crypto_tls_digest_folder_file (EVP_MD_CTX *digest, const char *folder, const char *name) {
+
+	char path[PATH_MAX];
+	struct stat information;
+
+	bool retval = (snprintf (path, sizeof (path), "%s/%s", folder, name) < (int) sizeof (path))
+		&& (EVP_DigestUpdate (digest, name, strlen (name) + 1) == 1);
+
+	if (retval && !stat (path, &information) && S_ISREG (information.st_mode)) {
+		(void) ERR_set_mark ();
+		BIO *file = BIO_new_file (path, CRYPTO_TLS_KEYS_FILE_MODE);
+		(void) ERR_pop_to_mark ();
+
+		if (file) retval = crypto_tls_digest_content (digest, file);
+
+		BIO_free (file);
+	}
+
+	return retval;
+
+}
+
+static int crypto_tls_folder_takes (const struct dirent *entry) {
+
+	return strcmp (entry->d_name, ".") && strcmp (entry->d_name, "..");
+
+}
+
+// by their bytes, alphasort () depends on the locale of each process
+static int crypto_tls_folder_order (const struct dirent **a, const struct dirent **b) {
+
+	return strcmp ((*a)->d_name, (*b)->d_name);
+
+}
+
+// the names and the content of the files of a folder of authorities, as they are now
+static bool crypto_tls_digest_folder (EVP_MD_CTX *digest, const char *folder) {
+
+	struct dirent **entries = NULL;
+	const int count = scandir (folder, &entries, crypto_tls_folder_takes, crypto_tls_folder_order);
+
+	bool retval = (count >= 0);
+
+	for (int index = 0; index < count; index++) {
+		if (retval) retval = crypto_tls_digest_folder_file (digest, folder, entries[index]->d_name);
+
+		free (entries[index]);
+	}
+
+	free (entries);
+
+	return retval;
+
+}
+
+// the digest of what a cerver asks of its clients: whether it verifies them and the authorities that it trusts
+static bool crypto_tls_digest_clients (
+	const char *name, const TlsSettings *settings, unsigned char *value, unsigned int *size
+) {
+
+	const unsigned char verify = (unsigned char) settings->client_verify;
+
+	EVP_MD_CTX *digest = EVP_MD_CTX_new ();
+
+	const bool retval = digest
+		&& (EVP_DigestInit_ex (digest, EVP_sha256 (), NULL) == 1)
+		&& (EVP_DigestUpdate (digest, name, strlen (name) + 1) == 1)
+		&& (EVP_DigestUpdate (digest, &verify, sizeof (verify)) == 1)
+		&& (!settings->ca_path || crypto_tls_digest_folder (digest, settings->ca_path))
+		&& (!settings->ca_file || crypto_tls_digest_file (digest, settings->ca_file))
+		&& (EVP_DigestFinal_ex (digest, value, size) == 1);
+
+	EVP_MD_CTX_free (digest);
+
+	return retval;
+
+}
+
+// what identifies the sessions of a cerver
+typedef struct CryptoTlsIdentity {
+
+	unsigned char value[EVP_MAX_MD_SIZE];
+	unsigned int size;
+
+} CryptoTlsIdentity;
+
+// a resumed session does not verify the client again: one is only resumed by a cerver that asks the same of its
+// clients, also when the cervers share the keys of their tickets
+// returns false when the authorities can not be read
+static bool crypto_tls_identity_read (const TlsSettings *settings, CryptoTlsIdentity *identity) {
+
+	const char *name = settings->session_context[0] ? settings->session_context : CRYPTO_TLS_SESSION_ID_CONTEXT;
+
+	bool retval = true;
+
+	(void) memset (identity, 0, sizeof (CryptoTlsIdentity));
+
+	if (settings->client_verify == TLS_CLIENT_VERIFY_NONE) {
+		identity->size = (unsigned int) strlen (name);
+		(void) memcpy (identity->value, name, identity->size);
+	}
+
+	else {
+		retval = crypto_tls_digest_clients (name, settings, identity->value, &identity->size);
+	}
+
+	return retval;
+
+}
+
+// the authorities that changed while the certificates loaded can be the ones of before or the new ones:
+// nobody else has that identity, so those sessions are only resumed here
+static bool crypto_tls_identity_check (const CryptoTlsIdentity *before, CryptoTlsIdentity *identity) {
+
+	const bool same = (before->size == identity->size) && !memcmp (before->value, identity->value, identity->size);
+
+	return same || (RAND_bytes (identity->value, (int) identity->size) == 1);
+
+}
+
+// before is the identity that was read before the authorities were loaded
+static bool crypto_tls_context_identify (
+	CryptoTlsContext *context, const TlsSettings *settings, const CryptoTlsIdentity *before
+) {
+
+	CryptoTlsIdentity identity;
+	bool retval = crypto_tls_identity_read (settings, &identity) && crypto_tls_identity_check (before, &identity);
+
+	for (size_t index = 0; retval && (index < context->n_certificates); index++) {
+		retval = (SSL_CTX_set_session_id_context (context->certificates[index].ctx, identity.value, identity.size) == 1);
+	}
+
+	return retval;
+
+}
+
 // the sessions, the tickets, the early data and the callbacks of an SSL_CTX of a cerver
 static void crypto_tls_ctx_server_sessions (CryptoTlsContext *context, SSL_CTX *ctx, const TlsSettings *settings) {
-
-	(void) SSL_CTX_set_session_id_context (
-		ctx, (const unsigned char *) CRYPTO_TLS_SESSION_ID_CONTEXT, sizeof (CRYPTO_TLS_SESSION_ID_CONTEXT) - 1
-	);
 
 	(void) SSL_CTX_set_session_cache_mode (ctx, SSL_SESS_CACHE_SERVER);
 	(void) SSL_CTX_sess_set_cache_size (ctx, TLS_SESSION_CACHE_SIZE);
@@ -1286,7 +1645,10 @@ static void crypto_tls_ctx_server_sessions (CryptoTlsContext *context, SSL_CTX *
 	else (void) SSL_CTX_set_options (ctx, SSL_OP_NO_TICKET);
 
 	(void) SSL_CTX_set_max_early_data (ctx, settings->early_data);
-	(void) SSL_CTX_set_recv_max_early_data (ctx, settings->early_data);
+
+	// without early data the one that a client sends, with the ticket of a cerver that takes it, is skipped up to the
+	// limit of OpenSSL; a limit of 0 fails its handshake
+	if (settings->early_data) (void) SSL_CTX_set_recv_max_early_data (ctx, settings->early_data);
 
 	crypto_tls_ctx_set_server_name_callback (ctx, context);
 
@@ -1434,6 +1796,9 @@ static bool crypto_tls_server_create (
 	bool retval = (settings->n_certificates > 0);
 	if (!retval) (void) snprintf (error, error_size, "a cerver with TLS needs a certificate");
 
+	CryptoTlsIdentity before;
+	(void) crypto_tls_identity_read (settings, &before);
+
 	if (retval) {
 		context->certificates = (CryptoTlsCertificate *) calloc (settings->n_certificates, sizeof (CryptoTlsCertificate));
 		retval = (context->certificates != NULL);
@@ -1445,6 +1810,14 @@ static bool crypto_tls_server_create (
 		);
 
 		context->n_certificates = index + 1;
+	}
+
+	if (retval && !crypto_tls_context_identify (context, settings, &before)) {
+		crypto_tls_error (
+			error, error_size, "the authorities could not be read:",
+			settings->ca_path ? settings->ca_path : settings->ca_file
+		);
+		retval = false;
 	}
 
 	if (retval) retval = crypto_tls_validate_names (context, error, error_size);
@@ -1524,12 +1897,28 @@ static void crypto_tls_certificate_end (CryptoTlsCertificate *certificate) {
 
 }
 
+static void crypto_tls_context_keys_end (CryptoTlsContext *context) {
+
+	for (size_t index = 0; index < context->n_certificates; index++) {
+		crypto_tls_certificate_end (&context->certificates[index]);
+	}
+
+	SSL_CTX_free (context->client_ctx);
+
+	if (context->key_store) (void) OSSL_PROVIDER_unload (context->key_store);
+	if (context->default_provider) (void) OSSL_PROVIDER_unload (context->default_provider);
+
+}
+
 void cerver_crypto_provider_tls_context_release (CryptoTlsContext *context) {
 
 	if (context && !__atomic_sub_fetch (&context->references, 1, __ATOMIC_ACQ_REL)) {
-		for (size_t index = 0; index < context->n_certificates; index++) {
-			crypto_tls_certificate_end (&context->certificates[index]);
-		}
+		const bool stored = (context->key_store || context->default_provider);
+		if (stored) (void) pthread_mutex_lock (&crypto_tls_keys_mutex);
+
+		crypto_tls_context_keys_end (context);
+
+		if (stored) (void) pthread_mutex_unlock (&crypto_tls_keys_mutex);
 
 		free (context->certificates);
 
@@ -1537,12 +1926,7 @@ void cerver_crypto_provider_tls_context_release (CryptoTlsContext *context) {
 			SSL_SESSION_free (context->cache[index].session);
 		}
 
-		SSL_CTX_free (context->client_ctx);
-
 		OPENSSL_cleanse (context->ticket_keys, sizeof (context->ticket_keys));
-
-		if (context->key_store) (void) OSSL_PROVIDER_unload (context->key_store);
-		if (context->default_provider) (void) OSSL_PROVIDER_unload (context->default_provider);
 
 		free (context->key_store_properties);
 		free (context->ocsp_responder);
@@ -1584,7 +1968,8 @@ static bool crypto_tls_is_address (const char *name) {
 
 }
 
-// a client asks for the name with SNI and verifies it in the certificate (RFC 9525), an address by its IP
+// a client asks for the name with SNI and verifies it in the certificate, an address by its IP
+// only the alternative names count, never the common name of the subject (RFC 9525)
 static bool crypto_tls_session_client (CryptoTlsSession *session, const char *server_name, const char *destination) {
 
 	bool retval = true;
@@ -1594,6 +1979,8 @@ static bool crypto_tls_session_client (CryptoTlsSession *session, const char *se
 	}
 
 	else if (server_name) {
+		SSL_set_hostflags (session->ssl, X509_CHECK_FLAG_NEVER_CHECK_SUBJECT);
+
 		retval = (SSL_set_tlsext_host_name (session->ssl, server_name) == 1) && (SSL_set1_host (session->ssl, server_name) == 1);
 	}
 
@@ -1678,7 +2065,7 @@ CryptoTlsResult cerver_crypto_provider_tls_session_handshake (
 
 	const int value = SSL_do_handshake (session->ssl);
 	if (value != 1) {
-		const int ssl_error = SSL_get_error (session->ssl, value);
+		const int ssl_error = crypto_tls_handshake_error (session->ssl, value);
 		result = crypto_tls_result (ssl_error);
 
 		if (result != CRYPTO_TLS_RESULT_WANT_READ) *failure = crypto_tls_failure (ssl_error);
@@ -1704,7 +2091,7 @@ CryptoTlsResult cerver_crypto_provider_tls_session_read_early (
 		}
 
 		else if (value == SSL_READ_EARLY_DATA_ERROR) {
-			result = crypto_tls_result (SSL_get_error (session->ssl, 0));
+			result = crypto_tls_result (crypto_tls_handshake_error (session->ssl, 0));
 			if (result != CRYPTO_TLS_RESULT_WANT_READ) result = CRYPTO_TLS_RESULT_FAILED;
 		}
 	}

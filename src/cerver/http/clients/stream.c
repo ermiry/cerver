@@ -755,8 +755,8 @@ bool http_request_client_http2_idle_read (
 		}
 
 		else {
-			reading = false;
 			alive = (received < 0) && ((errno == EAGAIN) || (errno == EWOULDBLOCK));
+			reading = !http_request_client_connection_is_quiet (connection) && (socket_deadline_remaining (deadline) > 0);
 		}
 	}
 

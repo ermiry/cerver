@@ -1309,6 +1309,8 @@ static const char http_response_vary_origin_and_encoding[] = { "Origin, Accept-E
 
 static const char http_response_vary_name[] = { "Vary" };
 
+static const char http_response_hsts_name[] = { "Strict-Transport-Security" };
+
 // the headers of a response that a 304 keeps (RFC 9110 section 15.4.5)
 static const http_header http_response_not_modified_headers[] = {
 	HTTP_HEADER_CACHE_CONTROL,
@@ -1665,6 +1667,28 @@ static void http_response_extra_connection (
 
 }
 
+// a response in clear text never has it (RFC 6797 section 7.2)
+static void http_response_extra_hsts (
+	const HttpReceive *http_receive, HttpResponseMessage *message
+) {
+
+	const String *hsts = http_receive->http_cerver->hsts;
+
+	if (
+		hsts && http_receive_tls (http_receive)
+		&& !http_response_message_find (
+			message, HTTP_HEADER_UNDEFINED,
+			http_response_hsts_name, sizeof (http_response_hsts_name) - 1, NULL, NULL
+		)
+	) {
+		http_response_extra_add_with_name (
+			&message->extra,
+			http_response_hsts_name, sizeof (http_response_hsts_name) - 1, hsts->str, hsts->len
+		);
+	}
+
+}
+
 // the headers that every response of the request has
 static void http_response_extra_common (
 	const HttpReceive *http_receive, HttpResponseMessage *message
@@ -1675,6 +1699,8 @@ static void http_response_extra_common (
 	http_response_extra_date (http_receive, message);
 
 	http_response_extra_request_id (http_receive, message);
+
+	http_response_extra_hsts (http_receive, message);
 
 	const HttpEndpoint *endpoint = http_receive->endpoint;
 	const bool cors = endpoint && endpoint->resolved.cors;

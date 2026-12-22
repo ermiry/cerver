@@ -10,6 +10,8 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+#include <openssl/ssl.h>
+
 #include <cerver/types/types.h>
 #include <cerver/types/string.h>
 
@@ -911,6 +913,230 @@ static void client_test_raw_stop (ClientTestRaw *raw) {
 
 #pragma endregion
 
+#pragma region left
+
+// a server with TLS that sends records without data to its first connection once it answered, and then the end of the
+// socket without a close_notify; it answers its second connection too
+#define CLIENT_TEST_LEFT_CONNECTIONS		2
+#define CLIENT_TEST_LEFT_RECORDS			2
+#define CLIENT_TEST_LEFT_BUFFER_SIZE		(1 << 12)
+
+typedef struct ClientTestLeft {
+
+	int listen_fd;
+	u16 port;
+	bool http2;
+	SSL_CTX *context;
+	pthread_t thread;
+
+	// the connections that were answered, and the ones that the server left
+	unsigned int answered;
+	unsigned int left;
+
+} ClientTestLeft;
+
+static const char *client_test_left_response = { "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n" };
+
+static const unsigned char client_test_left_alpn_http1[] = { 8, 'h', 't', 't', 'p', '/', '1', '.', '1' };
+static const unsigned char client_test_left_alpn_http2[] = { 2, 'h', '2' };
+
+// :status 200 of the static table of HPACK
+static const u8 client_test_left_head[] = { 0x88 };
+
+static int client_test_left_alpn (
+	SSL *ssl, const unsigned char **out, unsigned char *out_size, const unsigned char *in, unsigned int in_size, void *left_ptr
+) {
+
+	(void) ssl;
+
+	const ClientTestLeft *left = (const ClientTestLeft *) left_ptr;
+	const unsigned char *served = left->http2 ? client_test_left_alpn_http2 : client_test_left_alpn_http1;
+	const unsigned int size = left->http2 ? sizeof (client_test_left_alpn_http2) : sizeof (client_test_left_alpn_http1);
+
+	unsigned char *selected = NULL;
+	const int result = SSL_select_next_proto (&selected, out_size, served, size, in, in_size);
+	*out = selected;
+
+	return (result == OPENSSL_NPN_NEGOTIATED) ? SSL_TLSEXT_ERR_OK : SSL_TLSEXT_ERR_NOACK;
+
+}
+
+static bool client_test_left_read (SSL *ssl, void *buffer, const size_t size) {
+
+	bool retval = true;
+
+	size_t total = 0;
+	while (retval && (total < size)) {
+		size_t read = 0;
+		retval = (SSL_read_ex (ssl, (u8 *) buffer + total, size - total, &read) == 1);
+		total += read;
+	}
+
+	return retval;
+
+}
+
+static void client_test_left_write (SSL *ssl, const void *bytes, const size_t size) {
+
+	size_t written = 0;
+	test_check_int_eq (SSL_write_ex (ssl, bytes, size, &written), 1, NULL);
+
+}
+
+static void client_test_left_frame (SSL *ssl, const u8 type, const u8 flags, const u32 stream_id, const void *payload, const u32 length) {
+
+	u8 header[HTTP2_FRAME_HEADER_SIZE];
+	const Http2Frame frame = { length, type, flags, stream_id };
+	http2_frame_header_write (header, &frame);
+
+	client_test_left_write (ssl, header, HTTP2_FRAME_HEADER_SIZE);
+	if (length) client_test_left_write (ssl, payload, length);
+
+}
+
+static void client_test_left_http1 (SSL *ssl) {
+
+	char request[CLIENT_TEST_LEFT_BUFFER_SIZE] = { 0 };
+	size_t total = 0;
+	size_t read = 0;
+	while (!strstr (request, "\r\n\r\n") && (SSL_read_ex (ssl, request + total, sizeof (request) - 1 - total, &read) == 1)) {
+		total += read;
+	}
+
+	client_test_left_write (ssl, client_test_left_response, strlen (client_test_left_response));
+
+}
+
+static void client_test_left_http2 (SSL *ssl) {
+
+	u8 buffer[CLIENT_TEST_LEFT_BUFFER_SIZE];
+	test_check (client_test_left_read (ssl, buffer, HTTP2_CLIENT_PREFACE_SIZE), "the preface did not arrive");
+	client_test_left_frame (ssl, HTTP2_FRAME_TYPE_SETTINGS, 0, 0, NULL, 0);
+
+	Http2Frame frame = { 0, 0, 0, 0 };
+	while (frame.type != HTTP2_FRAME_TYPE_HEADERS) {
+		test_check (client_test_left_read (ssl, buffer, HTTP2_FRAME_HEADER_SIZE), "the request did not arrive");
+		http2_frame_header_read (buffer, &frame);
+		test_check (frame.length <= sizeof (buffer), "the frame is too large");
+		test_check (client_test_left_read (ssl, buffer, frame.length), "the frame did not arrive");
+
+		if ((frame.type == HTTP2_FRAME_TYPE_SETTINGS) && !(frame.flags & HTTP2_FRAME_FLAG_ACK)) {
+			client_test_left_frame (ssl, HTTP2_FRAME_TYPE_SETTINGS, HTTP2_FRAME_FLAG_ACK, 0, NULL, 0);
+		}
+	}
+
+	client_test_left_frame (
+		ssl, HTTP2_FRAME_TYPE_HEADERS, HTTP2_FRAME_FLAG_END_HEADERS | HTTP2_FRAME_FLAG_END_STREAM, frame.stream_id,
+		client_test_left_head, sizeof (client_test_left_head)
+	);
+
+}
+
+static void *client_test_left_thread (void *left_ptr) {
+
+	ClientTestLeft *left = (ClientTestLeft *) left_ptr;
+
+	SSL *connections[CLIENT_TEST_LEFT_CONNECTIONS] = { NULL };
+
+	for (unsigned int index = 0; index < CLIENT_TEST_LEFT_CONNECTIONS; index++) {
+		const int fd = accept (left->listen_fd, NULL, NULL);
+		test_check (fd >= 0, "the server did not accept its client");
+
+		SSL *ssl = SSL_new (left->context);
+		test_check_ptr (ssl);
+		test_check_int_eq (SSL_set_fd (ssl, fd), 1, NULL);
+		test_check_int_eq (SSL_accept (ssl), 1, NULL);
+		connections[index] = ssl;
+
+		if (left->http2) client_test_left_http2 (ssl);
+		else client_test_left_http1 (ssl);
+
+		(void) __atomic_add_fetch (&left->answered, 1, __ATOMIC_SEQ_CST);
+
+		if (!index) {
+			// the client leaves its connection in the pool first
+			client_test_sleep (test_milliseconds (CLIENT_TEST_SHORT_TIMEOUT));
+
+			for (unsigned int record = 0; record < CLIENT_TEST_LEFT_RECORDS; record++) {
+				test_check_int_eq (SSL_key_update (ssl, SSL_KEY_UPDATE_NOT_REQUESTED), 1, NULL);
+				test_check_int_eq (SSL_do_handshake (ssl), 1, NULL);
+			}
+
+			test_check_int_eq (shutdown (fd, SHUT_WR), 0, NULL);
+			(void) __atomic_add_fetch (&left->left, 1, __ATOMIC_SEQ_CST);
+		}
+	}
+
+	for (unsigned int index = 0; index < CLIENT_TEST_LEFT_CONNECTIONS; index++) {
+		// until the client closes its side, so its bytes are never answered with a reset
+		u8 byte = 0;
+		while (client_test_left_read (connections[index], &byte, sizeof (u8)));
+
+		(void) close (SSL_get_fd (connections[index]));
+		SSL_free (connections[index]);
+	}
+
+	return NULL;
+
+}
+
+// an idle connection whose server left after records without data is not used again
+static void client_test_left (const bool http2) {
+
+	ClientTestLeft left;
+	(void) memset (&left, 0, sizeof (ClientTestLeft));
+	left.http2 = http2;
+	left.port = client_test_port++;
+	left.listen_fd = client_test_raw_listen (left.port);
+
+	left.context = SSL_CTX_new (TLS_server_method ());
+	test_check_ptr (left.context);
+	test_check_int_eq (SSL_CTX_set_min_proto_version (left.context, TLS1_3_VERSION), 1, NULL);
+	test_check_int_eq (SSL_CTX_use_certificate_chain_file (left.context, client_test_certificates.server_chain), 1, NULL);
+	test_check_int_eq (SSL_CTX_use_PrivateKey_file (left.context, client_test_certificates.server_key, SSL_FILETYPE_PEM), 1, NULL);
+	SSL_CTX_set_alpn_select_cb (left.context, client_test_left_alpn, &left);
+
+	test_check_int_eq (pthread_create (&left.thread, NULL, client_test_left_thread, &left), 0, NULL);
+
+	HttpRequestClient *client = http_request_client_create ();
+	test_check_ptr (client);
+	test_check_unsigned_eq (http_request_client_set_tls (client, client_test_client_tls ()), 0, NULL);
+	if (!http2) http_request_client_set_http2 (client, HTTP_REQUEST_CLIENT_HTTP2_NEVER);
+
+	char url[CLIENT_TEST_URL_SIZE];
+	client_test_url (url, "https", test_address (), left.port, "/");
+
+	for (unsigned int index = 0; index < CLIENT_TEST_LEFT_CONNECTIONS; index++) {
+		HttpRequestClientResponse *response = client_test_send (client, REQUEST_METHOD_GET, url, NULL, 0);
+		test_check_unsigned_eq (http_request_client_response_status (response), 200, NULL);
+		test_check_unsigned_eq (
+			http_request_client_response_protocol (response),
+			http2 ? HTTP_REQUEST_CLIENT_PROTOCOL_HTTP2 : HTTP_REQUEST_CLIENT_PROTOCOL_HTTP1, NULL
+		);
+		http_request_client_response_delete (response);
+
+		test_check_unsigned_eq (test_wait_counter (&left.left, 1, TEST_WAIT_SECONDS * test_time_scale ()), 1, NULL);
+	}
+
+	test_check_unsigned_eq (__atomic_load_n (&left.answered, __ATOMIC_SEQ_CST), CLIENT_TEST_LEFT_CONNECTIONS, NULL);
+
+	http_request_client_delete (client);
+
+	test_check_int_eq (pthread_join (left.thread, NULL), 0, NULL);
+	(void) close (left.listen_fd);
+	SSL_CTX_free (left.context);
+
+}
+
+static void test_client_left (void) {
+
+	client_test_left (false);
+	client_test_left (true);
+
+}
+
+#pragma endregion
+
 // a response that ends its stream before the body of its request, with a RST_STREAM with NO_ERROR after it, is kept
 // (RFC 9113 section 8.1), and data before any head is a malformed response
 static void test_client_http2_responses (void) {
@@ -1125,6 +1351,7 @@ void clients_tests_client (void) {
 	test_run (test_client_limits);
 	test_run (test_client_errors);
 	test_run (test_client_idle);
+	test_run (test_client_left);
 	test_run (test_client_http2_responses);
 	test_run (test_client_http2_settings);
 	test_run (test_client_http2_fields);

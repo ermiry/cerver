@@ -28,6 +28,7 @@
 #include "cerver/connection/connection.h"
 #include "cerver/core/cerver.h"
 #include "cerver/core/internal.h"
+#include "cerver/core/listener.h"
 #include "cerver/core/start.h"
 #include "cerver/core/update.h"
 #include "cerver/files/cerver.h"
@@ -210,6 +211,14 @@ Cerver *cerver_new (void) {
 
 		cerver->stats_requests = CERVER_DEFAULT_STATS_REQUESTS;
 		cerver->receive_resync = CERVER_DEFAULT_RECEIVE_RESYNC;
+
+		cerver->listeners = NULL;
+		cerver->n_listeners = 0;
+		cerver->listening_port = 0;
+		cerver->accepted_connections = 0;
+
+		cerver->listener_tls.own = NULL;
+		cerver->listener_tls.disabled = false;
 	}
 
 	return cerver;
@@ -227,6 +236,8 @@ void cerver_delete (void *ptr) {
 		}
 
 		cerver_stop_pipe_close (cerver);
+
+		cerver_listeners_delete (cerver);
 
 		if (cerver->clients) avl_delete (cerver->clients);
 		if (cerver->client_sock_fd_map) htab_destroy (cerver->client_sock_fd_map);
@@ -274,6 +285,7 @@ void cerver_delete (void *ptr) {
 		admin_cerver_delete (cerver->admin);
 
 		cerver_tls_delete (cerver->tls);
+		cerver_tls_delete (cerver->listener_tls.own);
 
 		for (unsigned int i = 0; i < CERVER_MAX_EVENTS; i++)
 			if (cerver->events[i]) cerver_event_delete (cerver->events[i]);

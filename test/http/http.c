@@ -748,6 +748,7 @@ static void http_tests_main (void) {
 
 // the full matrix of test/disconnect.sh runs alone, without the other suites
 #define DISCONNECT_ONLY_VARIABLE			"DISCONNECT_ONLY"
+#define LISTENERS_ONLY_VARIABLE			"LISTENERS_ONLY"
 
 // the connections that are kept run alone to be repeated, they hand each connection between threads
 #define KEEPALIVE_ONLY_VARIABLE				"KEEPALIVE_ONLY"
@@ -779,6 +780,11 @@ int main (void) {
 
 	if (getenv (REMOTE_ONLY_VARIABLE)) {
 		http_tests_remote ();
+		return 0;
+	}
+
+	if (getenv (LISTENERS_ONLY_VARIABLE)) {
+		http_tests_listeners ();
 		return 0;
 	}
 
@@ -835,6 +841,9 @@ int main (void) {
 
 	// a custom authentication that asks another service, without a thread while it waits in a loop
 	http_tests_remote ();
+
+	// a real cerver with two ports, and routes that are only served in one
+	http_tests_listeners ();
 
 	// the headers that cerver adds, entity tags, compression, streams and metrics
 	http_tests_features ();

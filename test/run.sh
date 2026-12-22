@@ -22,6 +22,8 @@ run ./test/bin/cerver/test
 
 run ./test/bin/cerver/core
 
+run ./test/bin/cerver/listeners
+
 run ./test/bin/cerver/lobby
 
 run ./test/bin/cerver/peers

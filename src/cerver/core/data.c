@@ -27,6 +27,7 @@
 #include "cerver/connection/connection.h"
 #include "cerver/core/cerver.h"
 #include "cerver/core/internal.h"
+#include "cerver/core/listener.h"
 #include "cerver/files/files.h"
 #include "cerver/handler/errors.h"
 #include "cerver/handler/events.h"
@@ -287,6 +288,23 @@ static void cerver_stats_print_thpool (Cerver *cerver) {
 
 }
 
+// only a cerver with more than one listener shows them
+static void cerver_stats_print_listeners (const Cerver *cerver) {
+
+	if (cerver->n_listeners) {
+		cerver_log_msg ("\nListeners accepted connections:");
+
+		const u32 n_listeners = cerver_get_n_listeners (cerver);
+		for (u32 id = CERVER_LISTENER_MAIN; id < n_listeners; id++) {
+			cerver_log_msg (
+				"Listener %u - port %u:        %lu",
+				id, cerver_listener_get_port (cerver, id), cerver_listener_get_accepted (cerver, id)
+			);
+		}
+	}
+
+}
+
 void cerver_stats_print (Cerver *cerver, bool received, bool sent) {
 
 	if (cerver) {
@@ -322,6 +340,8 @@ void cerver_stats_print (Cerver *cerver, bool received, bool sent) {
 			cerver_log_msg ("Total clients:                             %lu", CERVER_STATS_GET (stats->total_n_clients));
 			cerver_log_msg ("Unique clients:                            %lu", CERVER_STATS_GET (stats->unique_clients));
 			cerver_log_msg ("Total client connections:                  %lu", CERVER_STATS_GET (stats->total_client_connections));
+
+			cerver_stats_print_listeners (cerver);
 
 			cerver_stats_print_thpool (cerver);
 

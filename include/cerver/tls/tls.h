@@ -199,6 +199,22 @@ CERVER_EXPORT u8 tls_settings_add_certificate (
 /**
  * @brief Loads a key store, like the PKCS#11 one, for the keys given as an URI; cerver never reads those keys.
  *
+ * All the cervers and the clients of the process share one library context of OpenSSL for their key stores: it is created
+ * by the first one, it reads the configuration file of OpenSSL (`openssl.cnf`), and it is kept until the process ends, also
+ * when no cerver uses it. A change of that file is only seen by a new process, a reload does not read it again. A key store
+ * that can not be loaded there is taken from the global library context.
+ *
+ * The keys of the key stores are loaded and released one at a time in the process, so a slow token makes the other cervers
+ * that start or reload wait. The last connection of the certificates that a reload replaced releases their keys: with
+ * CERVER_HANDLER_TYPE_EVENTS, its event loop also waits for the key that is loading.
+ *
+ * Only three modules of the configuration file are used there: `providers` (with the path of the module of a token and its
+ * PIN), `alg_section` and `random`. The others, like `ssl_conf`, `engines` and `oid_section`, are of the whole process and
+ * OpenSSL already loads them for it: a token that needs one of them in its library context does not have it. The names of
+ * the modules are exact, one with a suffix (`providers.1`) is not used.
+ *
+ * @warning A process that is created with fork () while a key loads can not use the key stores, it has to call exec ().
+ *
  * @param[in,out] settings the settings
  * @param[in] name the name of the key store of the provider (`pkcs11`)
  * @param[in] properties the properties of the key store, it can be NULL
@@ -257,6 +273,15 @@ CERVER_EXPORT u8 tls_settings_set_alpn (TlsSettings *settings, const char *proto
 /**
  * @brief Sets the certificates of the authorities that are trusted: by a cerver for the certificates of its
  * clients, by a client for the one of its cerver (instead of the store of the system).
+ *
+ * A cerver that verifies its clients only resumes the sessions of one with the same authorities: the content of
+ * ca_file, and the names and the content of the files of ca_path. They are read when it starts and in each reload, so
+ * an authority that is added, changed or removed ends the sessions of before in the reload that follows.
+ *
+ * @warning A change of ca_path without a reload is not complete: an authority that was already used stays in memory. To
+ * stop trusting one, remove its file and reload (cerver_tls_reload ()): until then its clients can still connect.
+ * @warning A cerver that verifies its clients does not start when it can not read the folder of ca_path. A file of it
+ * that can not be read is only compared by its name.
  *
  * @param[in,out] settings the settings
  * @param[in] ca_file a PEM file with the certificates, it can be NULL
@@ -462,7 +487,7 @@ typedef struct TlsStats {
 	u64 early_data_accepted;
 	/** @brief The requests from early data that were answered with 425. */
 	u64 early_data_rejected;
-	/** @brief The reloads that were tried. */
+	/** @brief The reloads that ended, also the ones that failed: a reload is counted when it no longer reads the files. */
 	u64 reloads;
 	/** @brief The reloads that failed and kept the previous certificates. */
 	u64 reload_failures;

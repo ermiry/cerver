@@ -35,6 +35,8 @@
 #include "cerver/threads/thpool.h"
 #include "cerver/threads/thread.h"
 
+#include "cerver/tls/cerver.h"
+
 #include "cerver/utils/histogram.h"
 
 /**
@@ -228,6 +230,7 @@ extern "C" {
 
 struct _Balancer;
 struct _Cerver;
+struct _CerverListener;
 struct _AdminCerver;
 struct _Client;
 struct _Connection;
@@ -562,6 +565,35 @@ struct _Cerver {
 	 */
 	bool receive_resync;
 
+	/**
+	 * @brief The first listener of cerver_listener_add (), NULL without them; read and written with __atomic.
+	 * @since 1.9.6
+	 */
+	struct _CerverListener *listeners;
+	/**
+	 * @brief The listeners of cerver_listener_add (), without the main one.
+	 * @since 1.9.6
+	 */
+	u32 n_listeners;
+	/**
+	 * @brief The port that the kernel gave to the main listener, 0 when the cerver has its own; read and written with
+	 * __atomic, use cerver_listener_get_port ().
+	 * @since 1.9.6
+	 */
+	u16 listening_port;
+	/**
+	 * @brief The connections that the main listener accepted; read and written with __atomic, use
+	 * cerver_listener_get_accepted ().
+	 * @since 1.9.6
+	 */
+	u64 accepted_connections;
+
+	/**
+	 * @brief What the main listener does with TLS, see cerver_listener_set_tls ().
+	 * @since 2.1b-30
+	 */
+	CerverListenerTls listener_tls;
+
 };
 
 /** @brief A cerver, see struct _Cerver. */
@@ -846,7 +878,9 @@ CERVER_EXPORT void cerver_set_drain_policy (
 /**
  * @brief Sets how many seconds the cerver waits for its connections when it is drained.
  *
- * The connections that are still queued after it are rejected.
+ * Its event loops, its thpool, its named pools and its connection threads share this time, they do not get it each.
+ * The connections that are still queued after it are rejected, and #CERVER_DRAIN_GRACE_TIMEOUT more seconds are
+ * given to the ones that did not finish.
  *
  * @param[in,out] cerver the cerver
  * @param[in] drain_timeout the seconds, 0 waits until every connection has finished; the default is

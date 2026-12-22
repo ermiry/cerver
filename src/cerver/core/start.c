@@ -30,6 +30,7 @@
 #include "cerver/core/cerver.h"
 #include "cerver/core/end.h"
 #include "cerver/core/internal.h"
+#include "cerver/core/listener.h"
 #include "cerver/core/serialization.h"
 #include "cerver/core/start.h"
 #include "cerver/events/internal.h"
@@ -56,8 +57,6 @@
 #include "cerver/utils/utils.h"
 
 #pragma region init
-
-static bool cerver_network_shares_port (const Cerver *cerver);
 
 static i32 cerver_network_create_socket (const Cerver *cerver);
 
@@ -173,6 +172,30 @@ static u8 cerver_network_init_address (Cerver *cerver) {
 
 }
 
+// binds the main listener and the others, all of them or none
+static u8 cerver_network_init_listeners (Cerver *cerver) {
+
+	u8 retval = cerver_network_init_address (cerver);
+
+	if (!retval) {
+		// only a port 0 has another one after the bind
+		if (!cerver->port && cerver_listener_read_address (
+			cerver->sock, &cerver->address, &cerver->listening_port
+		)) {
+			cerver_log_warning (
+				"Failed to read the port of cerver %s",
+				cerver->info->name
+			);
+		}
+
+		retval = (u8) cerver_listeners_open (cerver);
+		if (retval) cerver_close_socket (cerver);
+	}
+
+	return retval;
+
+}
+
 // sets the socket to non blocking mode
 // returns 0 on success, 1 on error
 static u8 cerver_network_init_non_blocking (Cerver *cerver) {
@@ -231,7 +254,7 @@ static u8 cerver_network_init_block_socket (Cerver *cerver) {
 
 // each event loop of a cerver with more than one listens in its own socket of the same address,
 // the kernel shares the new connections among them
-static bool cerver_network_shares_port (const Cerver *cerver) {
+bool cerver_network_shares_port (const Cerver *cerver) {
 
 	return cerver->reusable_port || (
 		(cerver->handler_type == CERVER_HANDLER_TYPE_EVENTS) && (cerver->n_io_threads > 1)
@@ -239,33 +262,37 @@ static bool cerver_network_shares_port (const Cerver *cerver) {
 
 }
 
-// the options of a socket that listens in the address of the cerver and its bind
+// the options of a socket that listens in the address of a listener and its bind
 // returns 0 on success, 1 on error
-static u8 cerver_network_socket_bind (const Cerver *cerver, const i32 sock) {
+static u8 cerver_network_socket_bind (
+	const Cerver *cerver, const i32 sock, const struct sockaddr_storage *address
+) {
 
-	if (cerver->use_ipv6) (void) sock_set_ipv6_only (sock, cerver->ipv6_only);
+	if (address->ss_family == AF_INET6) (void) sock_set_ipv6_only (sock, cerver->ipv6_only);
 
 	if (cerver->reusable) (void) sock_set_reusable (sock);
 
 	(void) sock_set_reusable_port (sock);
 
 	return bind (
-		sock, (const struct sockaddr *) &cerver->address, sock_address_size (&cerver->address)
+		sock, (const struct sockaddr *) address, sock_address_size (address)
 	) ? 1 : 0;
 
 }
 
-// another socket that listens in the address of the cerver, for an event loop that is not the first:
+// another socket that listens in the address of a listener, for an event loop that is not the first:
 // non blocking, with SO_REUSEPORT like the socket of the cerver
 // returns the socket, -1 on error
-i32 cerver_network_listen_socket_create (const Cerver *cerver) {
+i32 cerver_network_listen_socket_create (
+	const Cerver *cerver, const struct sockaddr_storage *address
+) {
 
-	i32 sock = cerver_network_create_socket (cerver);
+	i32 sock = socket (address->ss_family, SOCK_STREAM, 0);
 
 	if (sock >= 0) {
 		if (
 			!sock_set_blocking (sock, false)
-			|| cerver_network_socket_bind (cerver, sock)
+			|| cerver_network_socket_bind (cerver, sock, address)
 			|| listen (sock, cerver->connection_queue)
 		) {
 			cerver_log_error (
@@ -350,7 +377,7 @@ static u8 cerver_network_init (Cerver *cerver) {
 			#endif
 
 			if (!cerver_network_init_block_socket (cerver)) {
-				retval = cerver_network_init_address (cerver);
+				retval = cerver_network_init_listeners (cerver);
 			}
 		}
 
@@ -371,7 +398,11 @@ static u8 cerver_init_poll_fds (Cerver *cerver) {
 
 	u8 retval = 1;
 
-	// max_n_fds is the initial size, from cerver_set_poll_fds ()
+	// max_n_fds is the initial size, from cerver_set_poll_fds (),
+	// every listener and at least one connection fit in it
+	const u32 min_fds = cerver->n_listeners + CERVER_POLL_MIN_FDS;
+	if (cerver->max_n_fds < min_fds) cerver->max_n_fds = min_fds;
+
 	cerver->fds = (struct pollfd *) calloc (cerver->max_n_fds, sizeof (struct pollfd));
 	if (cerver->fds) {
 		// set all fds as available spaces
@@ -1247,6 +1278,18 @@ static u8 cerver_start_inactive (Cerver *cerver) {
 
 }
 
+// set up the listening sockets, the poll array has room for all of them (cerver_init_poll_fds ())
+static void cerver_start_poll_listeners (Cerver *cerver) {
+
+	const u32 n_listeners = cerver_get_n_listeners (cerver);
+	for (u32 id = CERVER_LISTENER_MAIN; id < n_listeners; id++) {
+		cerver->fds[cerver->current_n_fds].fd = cerver_listener_get_sock (cerver, id);
+		cerver->fds[cerver->current_n_fds].events = POLLIN;
+		cerver->current_n_fds++;
+	}
+
+}
+
 static u8 cerver_start_tcp (Cerver *cerver) {
 
 	u8 retval = 1;
@@ -1262,14 +1305,11 @@ static u8 cerver_start_tcp (Cerver *cerver) {
 
 		case CERVER_HANDLER_TYPE_POLL: {
 			if (!cerver->blocking) {
-				if (!listen (cerver->sock, cerver->connection_queue)) {
+				if (!cerver_listeners_listen (cerver)) {
 					// register the cerver start time
 					time (&cerver->info->time_started);
 
-					// set up the initial listening socket
-					cerver->fds[cerver->current_n_fds].fd = cerver->sock;
-					cerver->fds[cerver->current_n_fds].events = POLLIN;
-					cerver->current_n_fds++;
+					cerver_start_poll_listeners (cerver);
 
 					cerver_event_trigger (
 						CERVER_EVENT_STARTED,
@@ -1278,16 +1318,6 @@ static u8 cerver_start_tcp (Cerver *cerver) {
 					);
 
 					retval = cerver_poll (cerver);
-				}
-
-				else {
-					cerver_log (
-						LOG_TYPE_ERROR, LOG_TYPE_CERVER,
-						"Failed to listen in cerver %s socket!",
-						cerver->info->name
-					);
-
-					cerver_close_socket (cerver);
 				}
 			}
 
@@ -1302,7 +1332,7 @@ static u8 cerver_start_tcp (Cerver *cerver) {
 
 		case CERVER_HANDLER_TYPE_THREADS: {
 			if (cerver->blocking) {
-				if (!listen (cerver->sock, cerver->connection_queue)) {
+				if (!cerver_listeners_listen (cerver)) {
 					// register the cerver start time
 					time (&cerver->info->time_started);
 
@@ -1313,16 +1343,6 @@ static u8 cerver_start_tcp (Cerver *cerver) {
 					);
 
 					retval = cerver_threads (cerver);
-				}
-
-				else {
-					cerver_log (
-						LOG_TYPE_ERROR, LOG_TYPE_CERVER,
-						"Failed to listen in cerver %s socket!",
-						cerver->info->name
-					);
-
-					cerver_close_socket (cerver);
 				}
 			}
 

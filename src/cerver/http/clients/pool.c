@@ -33,6 +33,15 @@
 
 #pragma region io
 
+bool http_request_client_connection_is_quiet (const HttpRequestClientConnection *connection) {
+
+	char byte = 0;
+	const ssize_t peeked = recv (connection->socket->sock_fd, &byte, sizeof (char), MSG_PEEK | MSG_DONTWAIT);
+
+	return (peeked < 0) && ((errno == EAGAIN) || (errno == EWOULDBLOCK));
+
+}
+
 bool http_request_client_connection_wait (
 	const HttpRequestClientConnection *connection, const short events, const struct timespec *deadline
 ) {
@@ -300,12 +309,21 @@ static bool http_request_client_connection_expired (
 
 // the records of TLS that came to an idle connection of HTTP/1.1: its tickets are taken without a byte, its close
 // (a close_notify or the end of the socket) or any byte (a response never has bytes after it) end it
-static bool http_request_client_connection_tls_is_alive (const HttpRequestClientConnection *connection) {
+static bool http_request_client_connection_tls_is_alive (
+	const HttpRequestClientConnection *connection, const struct timespec *deadline
+) {
 
-	u8 byte = 0;
-	const ssize_t received = socket_receive (connection->socket, &byte, sizeof (u8), MSG_DONTWAIT);
+	bool alive = true;
+	bool reading = true;
+	while (alive && reading) {
+		u8 byte = 0;
+		const ssize_t received = socket_receive (connection->socket, &byte, sizeof (u8), MSG_DONTWAIT);
 
-	return (received < 0) && ((errno == EAGAIN) || (errno == EWOULDBLOCK));
+		alive = (received < 0) && ((errno == EAGAIN) || (errno == EWOULDBLOCK));
+		reading = !http_request_client_connection_is_quiet (connection) && (socket_deadline_remaining (deadline) > 0);
+	}
+
+	return alive;
 
 }
 
@@ -323,7 +341,7 @@ static bool http_request_client_connection_is_alive (
 	if (peeked > 0) {
 		alive = connection->http2 ?
 			http_request_client_http2_idle_read (connection, deadline) :
-			(connection->socket->tls && http_request_client_connection_tls_is_alive (connection));
+			(connection->socket->tls && http_request_client_connection_tls_is_alive (connection, deadline));
 	}
 
 	else if (peeked < 0) alive = (errno == EAGAIN) || (errno == EWOULDBLOCK);

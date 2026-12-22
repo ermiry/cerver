@@ -3,6 +3,7 @@
 #include <poll.h>
 #include <signal.h>
 #include <stdbool.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
@@ -20,6 +21,8 @@
 #include "cerver/connection/connection.h"
 #include "cerver/connection/end.h"
 #include "cerver/core/cerver.h"
+#include "cerver/core/internal.h"
+#include "cerver/core/listener.h"
 #include "cerver/handler/internal.h"
 #include "cerver/network/socket.h"
 
@@ -36,8 +39,12 @@
 
 #include "cerver/utils/log.h"
 
-// the cervers whose eventfd a reload signal writes: 2^4
-#define CERVER_TLS_SIGNAL_SLOTS				16
+// the TLS of the cervers and of their listeners whose eventfd a reload signal writes: 2^6
+#define CERVER_TLS_SIGNAL_SLOTS				64
+
+// what the logs and the sessions of a listener with its own TLS have after the ones of its cerver
+#define CERVER_TLS_LABEL_FORMAT				" listener %u"
+#define CERVER_TLS_SESSION_CONTEXT_FORMAT	"cerver-listener-%u"
 
 // the events of the folders of the certificates that a renewal makes
 #define CERVER_TLS_WATCH_EVENTS				(IN_CLOSE_WRITE | IN_MOVED_TO | IN_CREATE)
@@ -65,6 +72,9 @@
 
 // the eventfds of the cervers that reload with a signal: the handler only writes them
 static int cerver_tls_signal_fds[CERVER_TLS_SIGNAL_SLOTS] = {
+	-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+	-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+	-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
 	-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1
 };
 
@@ -79,6 +89,7 @@ static CerverTls *cerver_tls_create (TlsSettings *settings) {
 		tls->reload_debounce_milliseconds = TLS_RELOAD_DEBOUNCE_MILLISECONDS_DEFAULT;
 
 		(void) pthread_mutex_init (&tls->mutex, NULL);
+		(void) pthread_mutex_init (&tls->reload_mutex, NULL);
 	}
 
 	return tls;
@@ -93,6 +104,7 @@ void cerver_tls_delete (void *tls_ptr) {
 		tls_settings_delete (tls->settings);
 
 		(void) pthread_mutex_destroy (&tls->mutex);
+		(void) pthread_mutex_destroy (&tls->reload_mutex);
 
 		free (tls);
 	}
@@ -126,9 +138,31 @@ bool cerver_has_tls (const Cerver *cerver) {
 
 }
 
+static u8 cerver_tls_reload_signal_set (CerverTls *tls, const int signal_number) {
+
+	if (tls) tls->reload_signal = signal_number;
+
+	return tls ? 0 : 1;
+
+}
+
 void cerver_tls_set_reload_signal (Cerver *cerver, const int signal_number) {
 
-	if (cerver && cerver->tls) cerver->tls->reload_signal = signal_number;
+	if (cerver) (void) cerver_tls_reload_signal_set (cerver->tls, signal_number);
+
+}
+
+static u8 cerver_tls_reload_watch_set (
+	CerverTls *tls, const bool enable, const unsigned int debounce_milliseconds
+) {
+
+	if (tls) {
+		tls->reload_watch = enable;
+		tls->reload_debounce_milliseconds = debounce_milliseconds ?
+			debounce_milliseconds : TLS_RELOAD_DEBOUNCE_MILLISECONDS_DEFAULT;
+	}
+
+	return tls ? 0 : 1;
 
 }
 
@@ -136,24 +170,173 @@ void cerver_tls_set_reload_watch (
 	Cerver *cerver, const bool enable, const unsigned int debounce_milliseconds
 ) {
 
-	if (cerver && cerver->tls) {
-		cerver->tls->reload_watch = enable;
-		cerver->tls->reload_debounce_milliseconds = debounce_milliseconds ?
-			debounce_milliseconds : TLS_RELOAD_DEBOUNCE_MILLISECONDS_DEFAULT;
-	}
+	if (cerver) (void) cerver_tls_reload_watch_set (cerver->tls, enable, debounce_milliseconds);
+
+}
+
+static u8 cerver_tls_stats_copy (const CerverTls *tls, TlsStats *stats) {
+
+	const bool copies = tls && stats;
+	if (copies) tls_counters_copy (&tls->counters, stats);
+
+	return copies ? 0 : 1;
 
 }
 
 u8 cerver_tls_get_stats (const Cerver *cerver, TlsStats *stats) {
 
+	return cerver ? cerver_tls_stats_copy (cerver->tls, stats) : 1;
+
+}
+
+#pragma endregion
+
+#pragma region listeners
+
+// the choice of a listener, NULL when the cerver does not have it
+static CerverListenerTls *cerver_listener_tls_choice (const Cerver *cerver, const u32 listener_id) {
+
+	if (listener_id == CERVER_LISTENER_MAIN) return (CerverListenerTls *) &cerver->listener_tls;
+
+	CerverListener *listener = cerver_listener_with_id (cerver, listener_id);
+
+	return listener ? &listener->tls : NULL;
+
+}
+
+CerverTls *cerver_listener_tls (const Cerver *cerver, const u32 listener_id) {
+
+	const CerverListenerTls *choice = cerver_listener_tls_choice (cerver, listener_id);
+	if (!choice || choice->disabled) return NULL;
+
+	return choice->own ? choice->own : cerver->tls;
+
+}
+
+// the choice of a listener that can still change: the connections of a cerver that runs use its TLS
+static CerverListenerTls *cerver_listener_tls_choice_get (const Cerver *cerver, const u32 listener_id) {
+
+	return (cerver && !cerver_is_running (cerver)) ? cerver_listener_tls_choice (cerver, listener_id) : NULL;
+
+}
+
+// the TLS that belongs to a listener, NULL when it uses the one of its cerver
+static CerverTls *cerver_listener_tls_own (const Cerver *cerver, const u32 listener_id) {
+
+	const CerverListenerTls *choice = cerver ? cerver_listener_tls_choice (cerver, listener_id) : NULL;
+
+	return choice ? choice->own : NULL;
+
+}
+
+// each action runs for every TLS, also after one of them failed
+// returns 0 when all of them ended well, 1 when one failed
+static u8 cerver_tls_each (Cerver *cerver, u8 (*action) (Cerver *cerver, CerverTls *tls)) {
+
+	u8 errors = 0;
+
+	if (cerver->tls) errors |= action (cerver, cerver->tls);
+
+	const u32 n_listeners = cerver_get_n_listeners (cerver);
+	for (u32 id = CERVER_LISTENER_MAIN; id < n_listeners; id++) {
+		CerverTls *own = cerver_listener_tls_own (cerver, id);
+		if (own) errors |= action (cerver, own);
+	}
+
+	return errors;
+
+}
+
+// whether the cerver or one of its listeners has a TLS
+static bool cerver_tls_any (const Cerver *cerver) {
+
+	bool any = cerver_has_tls (cerver);
+
+	const u32 n_listeners = cerver_get_n_listeners (cerver);
+	for (u32 id = CERVER_LISTENER_MAIN; (id < n_listeners) && !any; id++) {
+		any = (cerver_listener_tls_own (cerver, id) != NULL);
+	}
+
+	return any;
+
+}
+
+// the sessions of a listener with its own TLS are never resumed in another one:
+// two listeners can share the keys of their tickets and ask for different certificates of their clients
+static void cerver_listener_tls_identify (CerverTls *tls, const u32 listener_id) {
+
+	(void) snprintf (tls->label, CERVER_TLS_LABEL_SIZE, CERVER_TLS_LABEL_FORMAT, listener_id);
+
+	(void) snprintf (
+		tls->settings->session_context, TLS_SESSION_CONTEXT_SIZE, CERVER_TLS_SESSION_CONTEXT_FORMAT, listener_id
+	);
+
+}
+
+u8 cerver_listener_set_tls (Cerver *cerver, const u32 listener_id, TlsSettings *settings) {
+
 	u8 retval = 1;
 
-	if (cerver && cerver->tls && stats) {
-		tls_counters_copy (&cerver->tls->counters, stats);
+	CerverListenerTls *choice = (cerver && settings && (cerver->protocol == PROTOCOL_TCP)) ?
+		cerver_listener_tls_choice_get (cerver, listener_id) : NULL;
+
+	CerverTls *tls = choice ? cerver_tls_create (settings) : NULL;
+	if (tls) {
+		cerver_listener_tls_identify (tls, listener_id);
+
+		cerver_tls_delete (choice->own);
+		choice->own = tls;
+		choice->disabled = false;
+
 		retval = 0;
 	}
 
+	else {
+		tls_settings_delete (settings);
+	}
+
 	return retval;
+
+}
+
+u8 cerver_listener_disable_tls (Cerver *cerver, const u32 listener_id) {
+
+	CerverListenerTls *choice = cerver_listener_tls_choice_get (cerver, listener_id);
+	if (choice) {
+		cerver_tls_delete (choice->own);
+		choice->own = NULL;
+		choice->disabled = true;
+	}
+
+	return choice ? 0 : 1;
+
+}
+
+bool cerver_listener_has_tls (const Cerver *cerver, const u32 listener_id) {
+
+	return cerver && cerver_listener_tls (cerver, listener_id);
+
+}
+
+u8 cerver_listener_tls_get_stats (const Cerver *cerver, const u32 listener_id, TlsStats *stats) {
+
+	return cerver ? cerver_tls_stats_copy (cerver_listener_tls (cerver, listener_id), stats) : 1;
+
+}
+
+u8 cerver_listener_tls_set_reload_signal (Cerver *cerver, const u32 listener_id, const int signal_number) {
+
+	return cerver_tls_reload_signal_set (cerver_listener_tls_own (cerver, listener_id), signal_number);
+
+}
+
+u8 cerver_listener_tls_set_reload_watch (
+	Cerver *cerver, const u32 listener_id, const bool enable, const unsigned int debounce_milliseconds
+) {
+
+	return cerver_tls_reload_watch_set (
+		cerver_listener_tls_own (cerver, listener_id), enable, debounce_milliseconds
+	);
 
 }
 
@@ -173,19 +356,18 @@ static CryptoTlsContext *cerver_tls_context_get (CerverTls *tls) {
 }
 
 // the new context replaces the current one: the connections that are alive keep their reference to the previous one
+// takes the reference of the caller, that can not use the context afterwards: another reload can release it
 static void cerver_tls_context_set (CerverTls *tls, CryptoTlsContext *context) {
+
+	const i64 expiry = cerver_crypto_provider_tls_context_expiry_seconds (context);
 
 	(void) pthread_mutex_lock (&tls->mutex);
 	CryptoTlsContext *previous = tls->context;
 	tls->context = context;
+	__atomic_store_n (&tls->counters.stats.certificate_expiry_seconds, expiry, __ATOMIC_RELAXED);
 	(void) pthread_mutex_unlock (&tls->mutex);
 
 	cerver_crypto_provider_tls_context_release (previous);
-
-	__atomic_store_n (
-		&tls->counters.stats.certificate_expiry_seconds,
-		cerver_crypto_provider_tls_context_expiry_seconds (context), __ATOMIC_RELAXED
-	);
 
 }
 
@@ -225,8 +407,8 @@ static bool cerver_tls_alpn_prepare (const Cerver *cerver, CerverTls *tls) {
 
 		else if (!http2 && protocols && cerver_tls_alpn_has (protocols, HTTP2_ALPN_PROTOCOL)) {
 			cerver_log_error (
-				"Cerver %s TLS - its ALPN offers %s and the cerver does not serve HTTP/2: http_cerver_set_http2 ()",
-				cerver->info->name, HTTP2_ALPN_PROTOCOL
+				"Cerver %s%s TLS - its ALPN offers %s and the cerver does not serve HTTP/2: http_cerver_set_http2 ()",
+				cerver->info->name, tls->label, HTTP2_ALPN_PROTOCOL
 			);
 
 			retval = false;
@@ -248,41 +430,68 @@ static CryptoTlsContext *cerver_tls_context_build (const Cerver *cerver, CerverT
 	);
 
 	if (!context) {
-		cerver_log_error ("Cerver %s TLS - %s", cerver->info->name, error);
+		cerver_log_error ("Cerver %s%s TLS - %s", cerver->info->name, tls->label, error);
 	}
 
 	return context;
 
 }
 
-u8 cerver_tls_reload (Cerver *cerver) {
+// asks for the OCSP answers of a context, it can take the seconds of the responder
+// returns the seconds until the next time, 0 when there is none
+static time_t cerver_tls_ocsp_refresh (CerverTls *tls, CryptoTlsContext *context) {
 
-	u8 retval = 1;
+	time_t next = 0;
+	const u8 result = cerver_crypto_provider_tls_context_refresh_ocsp (context, &next);
+	if (!result) tls_counter_add (&tls->counters.stats.ocsp_refreshes, 1);
+	else if (result == 1) tls_counter_add (&tls->counters.stats.ocsp_failures, 1);
 
-	if (cerver && cerver->tls) {
-		CerverTls *tls = cerver->tls;
-		tls_counter_add (&tls->counters.stats.reloads, 1);
+	return next;
 
-		CryptoTlsContext *context = cerver_tls_context_build (cerver, tls);
-		if (context) {
-			cerver_tls_context_set (tls, context);
+}
 
-			time_t next = 0;
-			const u8 stapled = cerver_crypto_provider_tls_context_refresh_ocsp (context, &next);
-			if (!stapled) tls_counter_add (&tls->counters.stats.ocsp_refreshes, 1);
-			else if (stapled == 1) tls_counter_add (&tls->counters.stats.ocsp_failures, 1);
+// reads the files and gives the new certificates to the new connections, one reload at a time
+// returns the new context with a reference for the caller, NULL when the previous certificates were kept
+static CryptoTlsContext *cerver_tls_context_replace (const Cerver *cerver, CerverTls *tls) {
 
-			cerver_log_success ("Cerver %s reloaded its certificates", cerver->info->name);
-			retval = 0;
-		}
+	(void) pthread_mutex_lock (&tls->reload_mutex);
 
-		else {
-			tls_counter_add (&tls->counters.stats.reload_failures, 1);
-			cerver_log_warning ("Cerver %s kept its previous certificates", cerver->info->name);
-		}
+	CryptoTlsContext *context = cerver_tls_context_build (cerver, tls);
+	if (context) cerver_tls_context_set (tls, cerver_crypto_provider_tls_context_reference (context));
+	else tls_counter_add (&tls->counters.stats.reload_failures, 1);
+
+	// at the end: who sees it counted can replace the files, the reload does not read them anymore
+	tls_counter_add (&tls->counters.stats.reloads, 1);
+
+	(void) pthread_mutex_unlock (&tls->reload_mutex);
+
+	return context;
+
+}
+
+// returns 0 on success, 1 when the previous certificates were kept
+static u8 cerver_tls_context_reload (Cerver *cerver, CerverTls *tls) {
+
+	CryptoTlsContext *context = cerver_tls_context_replace (cerver, tls);
+	if (context) {
+		// without the mutex: another reload does not wait for the responder
+		(void) cerver_tls_ocsp_refresh (tls, context);
+		cerver_crypto_provider_tls_context_release (context);
+
+		cerver_log_success ("Cerver %s%s reloaded its certificates", cerver->info->name, tls->label);
 	}
 
-	return retval;
+	else {
+		cerver_log_warning ("Cerver %s%s kept its previous certificates", cerver->info->name, tls->label);
+	}
+
+	return context ? 0 : 1;
+
+}
+
+u8 cerver_tls_reload (Cerver *cerver) {
+
+	return cerver_tls_any (cerver) ? cerver_tls_each (cerver, cerver_tls_context_reload) : 1;
 
 }
 
@@ -290,9 +499,13 @@ u8 cerver_tls_reload (Cerver *cerver) {
 
 #pragma region connections
 
-bool cerver_tls_attach (Cerver *cerver, Socket *socket) {
+CerverTls *cerver_connection_tls (const Cerver *cerver, const Connection *connection) {
 
-	CerverTls *tls = cerver->tls;
+	return cerver_listener_tls (cerver, connection_get_listener (connection));
+
+}
+
+bool cerver_tls_attach (CerverTls *tls, Socket *socket) {
 
 	CryptoTlsContext *context = cerver_tls_context_get (tls);
 	TlsConnection *connection = context ? tls_connection_create (
@@ -308,13 +521,13 @@ bool cerver_tls_attach (Cerver *cerver, Socket *socket) {
 
 }
 
-unsigned int cerver_tls_handshake_timeout (const Cerver *cerver) {
+unsigned int cerver_tls_handshake_timeout (const CerverTls *tls) {
 
-	return cerver->tls->settings->handshake_timeout_milliseconds;
+	return tls->settings->handshake_timeout_milliseconds;
 
 }
 
-bool cerver_tls_accept (Cerver *cerver, Socket *socket) {
+bool cerver_tls_accept (CerverTls *tls, Socket *socket) {
 
 	bool retval = false;
 
@@ -322,8 +535,8 @@ bool cerver_tls_accept (Cerver *cerver, Socket *socket) {
 		retval = socket->tls->established;
 	}
 
-	else if (cerver_tls_attach (cerver, socket)) {
-		retval = (tls_connection_handshake (socket->tls, cerver_tls_handshake_timeout (cerver)) == TLS_FAILURE_NONE);
+	else if (cerver_tls_attach (tls, socket)) {
+		retval = (tls_connection_handshake (socket->tls, cerver_tls_handshake_timeout (tls)) == TLS_FAILURE_NONE);
 	}
 
 	return retval;
@@ -334,6 +547,7 @@ bool cerver_tls_accept (Cerver *cerver, Socket *socket) {
 typedef struct CerverTlsHandshake {
 
 	Cerver *cerver;
+	CerverTls *tls;
 	Connection *connection;
 
 } CerverTlsHandshake;
@@ -342,7 +556,7 @@ static void cerver_tls_handshake_work (void *handshake_ptr) {
 
 	CerverTlsHandshake *handshake = (CerverTlsHandshake *) handshake_ptr;
 
-	if (cerver_tls_accept (handshake->cerver, handshake->connection->socket)) {
+	if (cerver_tls_accept (handshake->tls, handshake->connection->socket)) {
 		cerver_register_new_connection_ready (handshake->cerver, handshake->connection);
 	}
 
@@ -359,24 +573,25 @@ static void cerver_tls_handshake_reject (void *handshake_ptr) {
 
 	CerverTlsHandshake *handshake = (CerverTlsHandshake *) handshake_ptr;
 
-	tls_counter_add (&handshake->cerver->tls->counters.stats.failures[TLS_FAILURE_REJECTED], 1);
+	cerver_tls_reject (handshake->tls);
 	connection_drop (handshake->cerver, handshake->connection);
 
 	free (handshake);
 
 }
 
-u8 cerver_tls_dispatch (Cerver *cerver, Connection *connection) {
+u8 cerver_tls_dispatch (Cerver *cerver, CerverTls *tls, Connection *connection) {
 
 	u8 retval = 1;
 
 	CerverTlsHandshake *handshake = (CerverTlsHandshake *) malloc (sizeof (CerverTlsHandshake));
 	if (handshake) {
 		handshake->cerver = cerver;
+		handshake->tls = tls;
 		handshake->connection = connection;
 
 		if (!thpool_add_work_with_reject (
-			cerver->tls->handshakes, cerver_tls_handshake_work, cerver_tls_handshake_reject, handshake
+			tls->handshakes, cerver_tls_handshake_work, cerver_tls_handshake_reject, handshake
 		)) {
 			retval = 0;
 		}
@@ -386,15 +601,15 @@ u8 cerver_tls_dispatch (Cerver *cerver, Connection *connection) {
 		}
 	}
 
-	if (retval) tls_counter_add (&cerver->tls->counters.stats.failures[TLS_FAILURE_REJECTED], 1);
+	if (retval) cerver_tls_reject (tls);
 
 	return retval;
 
 }
 
-void cerver_tls_reject (Cerver *cerver) {
+void cerver_tls_reject (CerverTls *tls) {
 
-	tls_counter_add (&cerver->tls->counters.stats.failures[TLS_FAILURE_REJECTED], 1);
+	tls_counter_add (&tls->counters.stats.failures[TLS_FAILURE_REJECTED], 1);
 
 }
 
@@ -505,6 +720,7 @@ static bool cerver_tls_watch_drain (const int fd) {
 typedef struct CerverTlsMaintenance {
 
 	Cerver *cerver;
+	CerverTls *tls;
 	int watch_fd;
 	bool reload_pending;
 	struct timespec reload_at;
@@ -549,14 +765,11 @@ static int cerver_tls_maintenance_timeout (const CerverTlsMaintenance *maintenan
 
 static void cerver_tls_maintenance_ocsp (CerverTlsMaintenance *maintenance) {
 
-	CerverTls *tls = maintenance->cerver->tls;
+	CerverTls *tls = maintenance->tls;
 
 	CryptoTlsContext *context = cerver_tls_context_get (tls);
 
-	time_t next = 0;
-	const u8 result = cerver_crypto_provider_tls_context_refresh_ocsp (context, &next);
-	if (!result) tls_counter_add (&tls->counters.stats.ocsp_refreshes, 1);
-	else if (result == 1) tls_counter_add (&tls->counters.stats.ocsp_failures, 1);
+	const time_t next = cerver_tls_ocsp_refresh (tls, context);
 
 	maintenance->ocsp_at = next ? (time (NULL) + next) : 0;
 
@@ -569,7 +782,7 @@ static void cerver_tls_maintenance_schedule_reload (CerverTlsMaintenance *mainte
 
 	maintenance->reload_pending = true;
 	socket_deadline_create_milliseconds (
-		&maintenance->reload_at, maintenance->cerver->tls->reload_debounce_milliseconds
+		&maintenance->reload_at, maintenance->tls->reload_debounce_milliseconds
 	);
 
 }
@@ -578,7 +791,7 @@ static void cerver_tls_maintenance_due (CerverTlsMaintenance *maintenance) {
 
 	if (maintenance->reload_pending && !socket_deadline_remaining (&maintenance->reload_at)) {
 		maintenance->reload_pending = false;
-		(void) cerver_tls_reload (maintenance->cerver);
+		(void) cerver_tls_context_reload (maintenance->cerver, maintenance->tls);
 	}
 
 	if (maintenance->ocsp_at && (time (NULL) >= maintenance->ocsp_at)) {
@@ -589,14 +802,16 @@ static void cerver_tls_maintenance_due (CerverTlsMaintenance *maintenance) {
 
 static void cerver_tls_maintenance_events (CerverTlsMaintenance *maintenance, const struct pollfd *fds) {
 
-	CerverTls *tls = maintenance->cerver->tls;
+	CerverTls *tls = maintenance->tls;
 
 	if (fds[0].revents & POLLIN) {
 		u64 value = 0;
 		(void) !read (tls->wake_fd, &value, sizeof (value));
 
 		// a signal reloads at once
-		if (!__atomic_load_n (&tls->stopping, __ATOMIC_ACQUIRE)) (void) cerver_tls_reload (maintenance->cerver);
+		if (!__atomic_load_n (&tls->stopping, __ATOMIC_ACQUIRE)) {
+			(void) cerver_tls_context_reload (maintenance->cerver, tls);
+		}
 	}
 
 	if ((maintenance->watch_fd >= 0) && (fds[1].revents & POLLIN) && cerver_tls_watch_drain (maintenance->watch_fd)) {
@@ -608,7 +823,7 @@ static void cerver_tls_maintenance_events (CerverTlsMaintenance *maintenance, co
 static void *cerver_tls_maintenance_thread (void *maintenance_ptr) {
 
 	CerverTlsMaintenance *maintenance = (CerverTlsMaintenance *) maintenance_ptr;
-	CerverTls *tls = maintenance->cerver->tls;
+	CerverTls *tls = maintenance->tls;
 
 	while (!__atomic_load_n (&tls->stopping, __ATOMIC_ACQUIRE)) {
 		struct pollfd fds[CERVER_TLS_MAINTENANCE_FDS] = {
@@ -638,17 +853,16 @@ static bool cerver_tls_maintenance_needed (const CerverTls *tls) {
 
 }
 
-static u8 cerver_tls_maintenance_start (Cerver *cerver) {
+static u8 cerver_tls_maintenance_start (Cerver *cerver, CerverTls *tls) {
 
 	u8 retval = 1;
-
-	CerverTls *tls = cerver->tls;
 
 	CerverTlsMaintenance *maintenance = (CerverTlsMaintenance *) calloc (1, sizeof (CerverTlsMaintenance));
 	tls->wake_fd = maintenance ? eventfd (0, EFD_NONBLOCK | EFD_CLOEXEC) : -1;
 
 	if (tls->wake_fd >= 0) {
 		maintenance->cerver = cerver;
+		maintenance->tls = tls;
 		maintenance->watch_fd = tls->reload_watch ? cerver_tls_watch_create (tls->settings) : -1;
 
 		// the first OCSP answer is asked for at once by the thread: a responder that does not answer never holds the
@@ -656,7 +870,7 @@ static u8 cerver_tls_maintenance_start (Cerver *cerver) {
 		if (tls->settings->ocsp_stapling) maintenance->ocsp_at = time (NULL);
 
 		if (tls->reload_signal && !cerver_tls_signal_register (tls->wake_fd, tls->reload_signal)) {
-			cerver_log_warning ("Cerver %s TLS - the reload signal could not be set", cerver->info->name);
+			cerver_log_warning ("Cerver %s%s TLS - the reload signal could not be set", cerver->info->name, tls->label);
 		}
 
 		if (!thread_create_joinable (&tls->maintenance, cerver_tls_maintenance_thread, maintenance)) {
@@ -666,7 +880,7 @@ static u8 cerver_tls_maintenance_start (Cerver *cerver) {
 	}
 
 	if (retval) {
-		if (maintenance && (maintenance->watch_fd >= 0)) (void) close (maintenance->watch_fd);
+		if (maintenance && (tls->wake_fd >= 0) && (maintenance->watch_fd >= 0)) (void) close (maintenance->watch_fd);
 		free (maintenance);
 	}
 
@@ -697,11 +911,9 @@ static void cerver_tls_maintenance_stop (CerverTls *tls) {
 
 #pragma region lifecycle
 
-static u8 cerver_tls_handshakes_start (Cerver *cerver) {
+static u8 cerver_tls_handshakes_start (const Cerver *cerver, CerverTls *tls) {
 
 	u8 retval = 0;
-
-	CerverTls *tls = cerver->tls;
 
 	// a web cerver runs its handshakes in the threads that receive
 	if (cerver->type != CERVER_TYPE_WEB) {
@@ -715,40 +927,48 @@ static u8 cerver_tls_handshakes_start (Cerver *cerver) {
 
 }
 
-u8 cerver_tls_start (Cerver *cerver) {
+static u8 cerver_tls_context_start (Cerver *cerver, CerverTls *tls) {
 
-	u8 retval = 0;
+	u8 retval = 1;
 
-	CerverTls *tls = cerver->tls;
-	if (tls) {
-		retval = 1;
+	CryptoTlsContext *context = cerver_tls_context_build (cerver, tls);
+	if (context) {
+		cerver_tls_context_set (tls, context);
 
-		CryptoTlsContext *context = cerver_tls_context_build (cerver, tls);
-		if (context) {
-			cerver_tls_context_set (tls, context);
-
-			retval = cerver_tls_handshakes_start (cerver);
-			if (!retval && cerver_tls_maintenance_needed (tls)) retval = cerver_tls_maintenance_start (cerver);
-		}
+		retval = cerver_tls_handshakes_start (cerver, tls);
+		if (!retval && cerver_tls_maintenance_needed (tls)) retval = cerver_tls_maintenance_start (cerver, tls);
 	}
 
 	return retval;
 
 }
 
+u8 cerver_tls_start (Cerver *cerver) {
+
+	return cerver_tls_each (cerver, cerver_tls_context_start);
+
+}
+
+static u8 cerver_tls_context_end (Cerver *cerver, CerverTls *tls) {
+
+	(void) cerver;
+
+	cerver_tls_maintenance_stop (tls);
+
+	// the handshakes that wait drop their connections, the ones that run end with their deadline
+	if (tls->handshakes) {
+		(void) thpool_drain (tls->handshakes, false, THPOOL_DRAIN_TIMEOUT_NONE);
+		thpool_destroy (tls->handshakes);
+		tls->handshakes = NULL;
+	}
+
+	return 0;
+
+}
+
 void cerver_tls_end (Cerver *cerver) {
 
-	CerverTls *tls = cerver->tls;
-	if (tls) {
-		cerver_tls_maintenance_stop (tls);
-
-		// the handshakes that wait drop their connections, the ones that run end with their deadline
-		if (tls->handshakes) {
-			(void) thpool_drain (tls->handshakes, false, THPOOL_DRAIN_TIMEOUT_NONE);
-			thpool_destroy (tls->handshakes);
-			tls->handshakes = NULL;
-		}
-	}
+	(void) cerver_tls_each (cerver, cerver_tls_context_end);
 
 }
 

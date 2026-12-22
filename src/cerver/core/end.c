@@ -173,6 +173,8 @@ void cerver_stop_request (Cerver *cerver) {
 			(void) shutdown (sock, SHUT_RDWR);
 		}
 
+		cerver_listeners_shutdown (cerver);
+
 		cerver_stop_wake_threads (cerver);
 	}
 
@@ -211,6 +213,8 @@ void cerver_close_socket (Cerver *cerver) {
 
 		cerver->sock = -1;
 	}
+
+	cerver_listeners_close (cerver);
 
 }
 
@@ -346,14 +350,14 @@ static HttpCerver *cerver_http_data (const Cerver *cerver) {
 }
 
 // the named pools of a web cerver are drained like its thpool
-// returns true if their jobs finished before the timeout
+// returns true if their jobs finished before the deadline
 static bool cerver_drain_pools (
-	const Cerver *cerver, const bool run_queued, const time_t timeout
+	const Cerver *cerver, const bool run_queued, const u64 deadline
 ) {
 
 	HttpCerver *http_cerver = cerver_http_data (cerver);
 
-	return !http_cerver || !http_cerver_pools_drain (http_cerver, run_queued, timeout);
+	return !http_cerver || !http_cerver_pools_drain (http_cerver, run_queued, deadline);
 
 }
 
@@ -377,49 +381,50 @@ static unsigned int cerver_drain_queued (const Cerver *cerver) {
 
 }
 
-#define CERVER_DRAIN_NANOSECONDS_PER_SECOND			1000000000L
+#define CERVER_DRAIN_MILLISECONDS_PER_SECOND		1000
 
-// the seconds that are left until the deadline of a drain, rounded up, 0 when it passed
-static time_t cerver_drain_remaining (const struct timespec *deadline) {
+// the deadline of a drain in the clock of the event loops, a timeout of 0 has none
+static u64 cerver_drain_deadline (const time_t timeout) {
 
-	struct timespec now = { 0, 0 };
-	(void) clock_gettime (CLOCK_MONOTONIC, &now);
-
-	const i64 nanoseconds = ((i64) (deadline->tv_sec - now.tv_sec) * CERVER_DRAIN_NANOSECONDS_PER_SECOND)
-		+ (i64) (deadline->tv_nsec - now.tv_nsec);
-
-	return (nanoseconds > 0)
-		? (time_t) ((nanoseconds + CERVER_DRAIN_NANOSECONDS_PER_SECOND - 1) / CERVER_DRAIN_NANOSECONDS_PER_SECOND)
-		: 0;
+	return timeout ?
+		event_clock_milliseconds () + ((u64) timeout * CERVER_DRAIN_MILLISECONDS_PER_SECOND) :
+		EVENT_LOOP_GROUP_NO_DEADLINE;
 
 }
 
-// the connection threads get what the thpool left of the timeout, not a timeout of their own;
+// the thpool waits until the deadline of the drain; once it passed, it only rejects what it has queued
+// returns true if its jobs finished before the deadline
+static bool cerver_drain_thpool (Thpool *thpool, const bool run_queued, const u64 deadline) {
+
+	struct timespec until = { 0, 0 };
+
+	return !thpool_drain_until (thpool, run_queued, event_clock_deadline_timespec (deadline, &until));
+
+}
+
+// the connection threads get what the other steps left of the deadline, not a timeout of their own;
 // without any time left they are only counted: a timeout of 0 waits for them (THREAD_GROUP_WAIT_FOREVER)
 // returns the threads that are still alive
-static unsigned int cerver_drain_wait_threads (
-	Cerver *cerver, const time_t timeout, const struct timespec *deadline
-) {
+static unsigned int cerver_drain_wait_threads (Cerver *cerver, const u64 deadline) {
 
-	if (timeout == THREAD_GROUP_WAIT_FOREVER) {
+	if (deadline == EVENT_LOOP_GROUP_NO_DEADLINE) {
 		return thread_group_wait (&cerver->connection_threads, THREAD_GROUP_WAIT_FOREVER);
 	}
 
-	const time_t remaining = cerver_drain_remaining (deadline);
+	const time_t left = event_clock_seconds_left (deadline);
 
-	return remaining
-		? thread_group_wait (&cerver->connection_threads, remaining)
+	return left
+		? thread_group_wait (&cerver->connection_threads, left)
 		: thread_group_alive (&cerver->connection_threads);
 
 }
 
 // waits for the event loops, the thpool, the named pools and the detachable connection threads,
-// the connection threads in what is left of the timeout, returns true if all of them finished before it
+// each step until the deadline that they share, returns true if all of them finished before it
+// the connection threads wait in seconds, that round up what is left of it
 static bool cerver_drain_wait (Cerver *cerver, const time_t timeout) {
 
-	struct timespec deadline = { 0, 0 };
-	(void) clock_gettime (CLOCK_MONOTONIC, &deadline);
-	deadline.tv_sec += timeout;
+	const u64 deadline = cerver_drain_deadline (timeout);
 
 	bool drained = true;
 
@@ -427,24 +432,24 @@ static bool cerver_drain_wait (Cerver *cerver, const time_t timeout) {
 
 	// the requests that the event loops are reading go to the thpool or end first:
 	// a thpool that is being drained does not take them anymore
-	if (cerver->event_loops && !event_loop_group_quiesce (cerver->event_loops, !run_queued, timeout)) {
+	if (cerver->event_loops && !event_loop_group_quiesce (cerver->event_loops, !run_queued, deadline)) {
 		drained = false;
 	}
 
-	if (cerver->thpool && thpool_drain (cerver->thpool, run_queued, timeout)) {
+	if (cerver->thpool && !cerver_drain_thpool (cerver->thpool, run_queued, deadline)) {
 		drained = false;
 	}
 
-	if (!cerver_drain_pools (cerver, run_queued, timeout)) {
+	if (!cerver_drain_pools (cerver, run_queued, deadline)) {
 		drained = false;
 	}
 
 	// the event loops end when the thpool gave them back their connections
-	if (cerver->event_loops && !event_loop_group_finish (cerver->event_loops, timeout)) {
+	if (cerver->event_loops && !event_loop_group_finish (cerver->event_loops, deadline)) {
 		drained = false;
 	}
 
-	if (cerver_drain_wait_threads (cerver, timeout, &deadline)) {
+	if (cerver_drain_wait_threads (cerver, deadline)) {
 		drained = false;
 	}
 

@@ -7,6 +7,8 @@
 
 #include <poll.h>
 #include <pthread.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <sys/socket.h>
 #include <sys/types.h>
 #include <sys/uio.h>
@@ -3032,7 +3034,8 @@ static bool http2_connection_loop (Http2Connection *connection, char *buffer) {
 	while (present && http2_connection_tick (connection)) {
 		if (!http2_connection_wait (connection)) continue;
 
-		const ssize_t received = socket_receive (connection->socket, buffer, HTTP2_CONNECTION_BUFFER_SIZE, 0);
+		// with TLS some bytes can bring no data: a read that waits for it would not let the deadlines be checked
+		const ssize_t received = socket_receive (connection->socket, buffer, HTTP2_CONNECTION_BUFFER_SIZE, MSG_DONTWAIT);
 
 		if (received > 0) {
 			CERVER_STATS_ADD (connection->cerver->stats->total_n_receives_done, 1);
@@ -3128,6 +3131,16 @@ static void http2_connection_end (Http2Connection *connection, const bool presen
 
 }
 
+// a small response leaves as soon as it is written, it does not wait until the client acknowledges the one before it;
+// a connection without the option is only slower, so an error is not the end of it
+static void http2_connection_send_now (const Http2Connection *connection) {
+
+	const int enabled = 1;
+
+	(void) setsockopt (connection->socket->sock_fd, IPPROTO_TCP, TCP_NODELAY, &enabled, sizeof (int));
+
+}
+
 static void *http2_connection_thread (void *connection_ptr) {
 
 	Http2Connection *connection = (Http2Connection *) connection_ptr;
@@ -3135,6 +3148,8 @@ static void *http2_connection_thread (void *connection_ptr) {
 
 	CERVER_STATS_ADD (connection->server->stats.n_connections, 1);
 	CERVER_STATS_ADD (connection->server->stats.n_active_connections, 1);
+
+	http2_connection_send_now (connection);
 
 	bool present = false;
 

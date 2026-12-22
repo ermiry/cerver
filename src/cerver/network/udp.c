@@ -25,6 +25,7 @@
 #include "cerver/core/cerver.h"
 #include "cerver/core/end.h"
 #include "cerver/core/internal.h"
+#include "cerver/core/listener.h"
 #include "cerver/handler/errors.h"
 #include "cerver/handler/events.h"
 #include "cerver/handler/handler.h"
@@ -1204,7 +1205,10 @@ u8 cerver_udp_start (Cerver *cerver) {
 	char *buffer = (char *) malloc (MAX_UDP_PACKET_SIZE);
 
 	if (udp_is_valid (cerver->udp) && buffer) {
-		cerver_log_success ("Cerver %s receives UDP datagrams in port %u", cerver->info->name, cerver->port);
+		cerver_log_success (
+			"Cerver %s receives UDP datagrams in port %u",
+			cerver->info->name, cerver_listener_get_port (cerver, CERVER_LISTENER_MAIN)
+		);
 
 		bool proceed = true;
 		udp_receive_loop (cerver, buffer, &proceed);

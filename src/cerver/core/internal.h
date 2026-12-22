@@ -9,11 +9,14 @@
 
 #include <stdbool.h>
 
+#include <sys/socket.h>
+
 #include "cerver/types/types.h"
 
 #include "cerver/config.h"
 
 #include "cerver/core/cerver.h"
+#include "cerver/core/listener.h"
 #include "cerver/core/report.h"
 
 /** @internal @brief The inactive clients of one check that are logged by their id, the rest only by their count. */
@@ -198,7 +201,7 @@ CERVER_HIDDEN u8 cerver_handlers_destroy (Cerver *cerver);
 
 /**
  * @internal
- * @brief Closes the socket of the cerver, if it has one, and sets it to -1.
+ * @brief Closes the sockets of all the listeners of the cerver that are open, and sets them to -1.
  *
  * @param[in,out] cerver the cerver
  */
@@ -206,13 +209,144 @@ CERVER_HIDDEN void cerver_close_socket (Cerver *cerver);
 
 /**
  * @internal
- * @brief Creates another socket that listens in the address of the cerver, for an event loop that is not the
+ * @brief Finds a listener that was added; the main one is in the fields of the cerver.
+ *
+ * @param[in] cerver the cerver
+ * @param[in] listener_id the id
+ * @return the listener, NULL for #CERVER_LISTENER_MAIN or an unknown id
+ */
+CERVER_HIDDEN CerverListener *cerver_listener_with_id (
+	const Cerver *cerver, const u32 listener_id
+);
+
+/**
+ * @internal
+ * @brief Finds the listener that was added that has a socket.
+ *
+ * @param[in] cerver the cerver
+ * @param[in] sock_fd the socket
+ * @return the listener, NULL if the socket is the one of the main listener or of a connection
+ */
+CERVER_HIDDEN CerverListener *cerver_listener_with_sock (
+	const Cerver *cerver, const i32 sock_fd
+);
+
+/**
+ * @internal
+ * @brief Returns the socket of a listener, also of the main one.
+ *
+ * @param[in] cerver the cerver
+ * @param[in] listener_id the id
+ * @return the socket, -1 if it is not open or the id is unknown
+ */
+CERVER_HIDDEN i32 cerver_listener_get_sock (
+	const Cerver *cerver, const u32 listener_id
+);
+
+/**
+ * @internal
+ * @brief Returns the address of a listener, also of the main one, with its real port after its bind.
+ *
+ * @param[in] cerver the cerver
+ * @param[in] listener_id the id
+ * @return the address, NULL for an unknown id
+ */
+CERVER_HIDDEN const struct sockaddr_storage *cerver_listener_get_address (
+	const Cerver *cerver, const u32 listener_id
+);
+
+/**
+ * @internal
+ * @brief Counts a connection that a listener accepted, also the main one.
+ *
+ * @param[in,out] cerver the cerver
+ * @param[in] listener_id the id
+ */
+CERVER_HIDDEN void cerver_listener_accepted_add (
+	Cerver *cerver, const u32 listener_id
+);
+
+/**
+ * @internal
+ * @brief Reads the address that a socket is bound to, with the port that the kernel gave it.
+ *
+ * @param[in] sock the socket
+ * @param[out] address the address, it does not change on error
+ * @param[out] listening_port the port in the order of the host, set with __atomic
+ * @retval 0 the address was read
+ * @retval 1 getsockname () failed
+ */
+CERVER_HIDDEN unsigned int cerver_listener_read_address (
+	const i32 sock, struct sockaddr_storage *address, u16 *listening_port
+);
+
+/**
+ * @internal
+ * @brief Creates and binds the socket of each listener that was added.
+ *
+ * @param[in,out] cerver the cerver, with its main socket already bound
+ * @retval 0 every listener is bound
+ * @retval 1 one failed, the ones that were open are not closed
+ */
+CERVER_HIDDEN unsigned int cerver_listeners_open (Cerver *cerver);
+
+/**
+ * @internal
+ * @brief Listens in every listener, also the main one.
+ *
+ * @param[in,out] cerver the cerver, with its sockets already bound
+ * @retval 0 every listener is listening
+ * @retval 1 one failed, and all of them were closed
+ */
+CERVER_HIDDEN unsigned int cerver_listeners_listen (Cerver *cerver);
+
+/**
+ * @internal
+ * @brief Shuts down the listeners that were added, to wake up the thread that waits for them.
+ *
+ * @param[in] cerver the cerver
+ * @note It is async-signal-safe.
+ */
+CERVER_HIDDEN void cerver_listeners_shutdown (const Cerver *cerver);
+
+/**
+ * @internal
+ * @brief Closes the sockets of the listeners that were added.
+ *
+ * @param[in,out] cerver the cerver
+ */
+CERVER_HIDDEN void cerver_listeners_close (Cerver *cerver);
+
+/**
+ * @internal
+ * @brief Releases the listeners that were added, when the cerver is deleted.
+ *
+ * @param[in,out] cerver the cerver
+ */
+CERVER_HIDDEN void cerver_listeners_delete (Cerver *cerver);
+
+/**
+ * @internal
+ * @brief Returns whether the listeners of the cerver use SO_REUSEPORT: it was asked for, or more than one event loop
+ * listens in the same address.
+ *
+ * @param[in] cerver the cerver
+ * @return true with SO_REUSEPORT
+ */
+CERVER_HIDDEN bool cerver_network_shares_port (const Cerver *cerver);
+
+/**
+ * @internal
+ * @brief Creates another socket that listens in the address of a listener, for an event loop that is not the
  * first one: non blocking and with SO_REUSEPORT, like the socket of a cerver with more than one I/O thread.
  *
- * @param[in] cerver the cerver, with its address already set by its own socket
+ * @param[in] cerver the cerver
+ * @param[in] address the address of the listener, with the port that its own socket got
  * @return the socket, -1 on error
  */
-CERVER_HIDDEN i32 cerver_network_listen_socket_create (const Cerver *cerver);
+CERVER_HIDDEN i32 cerver_network_listen_socket_create (
+	const Cerver *cerver, const struct sockaddr_storage *address
+);
 
 /**
  * @internal

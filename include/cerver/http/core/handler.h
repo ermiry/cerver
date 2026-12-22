@@ -106,8 +106,11 @@ typedef enum HttpReceiveDispatch {
 	 */
 	HTTP_RECEIVE_DISPATCH_READY					= 7,
 
+	/** @brief The 404 of a route that is only served in other listeners. */
+	HTTP_RECEIVE_DISPATCH_NOT_FOUND				= 8,
+
 	/** @brief The number of dispatches, the first value that is not valid. */
-	HTTP_RECEIVE_DISPATCH_MAX					= 8
+	HTTP_RECEIVE_DISPATCH_MAX					= 9
 
 } HttpReceiveDispatch;
 
@@ -389,6 +392,9 @@ struct _HttpReceive {
 	 */
 	struct Http2Stream *http2;
 
+	/** @brief The bytes of the headers of the current part of a multipart body, for the limits. */
+	size_t part_header_size;
+
 };
 
 /** @brief The state of an HTTP connection, see struct _HttpReceive. */
@@ -563,6 +569,8 @@ CERVER_EXPORT bool http_receive_is_head (
 
 /**
  * @brief Returns the methods that the path of a request accepts, the value of the Allow header.
+ *
+ * They are only the ones that the listener of the request serves (see http_group_set_listener ()).
  *
  * @param[in] http_receive the receive
  * @return the value, that belongs to the routes tree; NULL if the path did not match any route

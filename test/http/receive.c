@@ -20,6 +20,7 @@
 #include <cerver/connection/end.h>
 #include <cerver/core/cerver.h>
 #include <cerver/core/end.h>
+#include <cerver/core/listener.h>
 #include <cerver/files/files.h>
 #include <cerver/handler/handler.h>
 
@@ -810,6 +811,11 @@ static void test_receive_groups_create (HttpCerver *http_cerver) {
 	HttpEndpoint *forbidden = http_group_post (v2, "items/:id", test_receive_echo_handler);
 	test_check_unsigned_eq (http_endpoint_add_before (forbidden, test_receive_forbid_before), 0, NULL);
 
+	test_check_ptr (http_group_post (v2, "report.json", test_receive_echo_handler));
+	test_check_ptr (http_group_root_add (
+		http_cerver_group_create (http_cerver, "index.html"), REQUEST_METHOD_POST, test_receive_echo_handler
+	));
+
 	HttpEndpoint *limited = http_group_post (v2, "limited", test_receive_echo_handler);
 	http_endpoint_set_max_body_size (limited, TEST_RECEIVE_ENDPOINT_MAX_BODY);
 
@@ -910,6 +916,9 @@ static void test_receive_limits_reset (HttpCerver *http_cerver) {
 #pragma endregion
 
 #pragma region feed
+
+// the listener of the connections of the requests
+static u32 receive_listener = CERVER_LISTENER_MAIN;
 
 // a piece is copied to a buffer of its exact size, so the sanitizers catch any read past it
 static void test_receive_feed_piece (
@@ -1045,7 +1054,7 @@ static void test_receive_feed_loop (
 	struct sockaddr_storage address;
 	(void) memset (&address, 0, sizeof (struct sockaddr_storage));
 
-	test_check_unsigned_eq (event_loop_adopt (receive_loop, fds[TEST_RECEIVE_SERVER], &address), 0, NULL);
+	test_check_unsigned_eq (event_loop_adopt (receive_loop, fds[TEST_RECEIVE_SERVER], &address, 0), 0, NULL);
 
 	size_t start = 0;
 	for (size_t i = 0; (i <= n_cuts) && event_loop_connections (receive_loop); i++) {
@@ -1104,6 +1113,7 @@ static void test_receive_feed (
 	test_check_ptr (connection);
 	connection->socket->sock_fd = fds[TEST_RECEIVE_SERVER];
 	connection->active = true;
+	connection->listener = receive_listener;
 
 	CerverReceive cerver_receive;
 	(void) memset (&cerver_receive, 0, sizeof (CerverReceive));
@@ -2576,9 +2586,14 @@ static double test_receive_seconds (const struct timespec *start, const struct t
 
 }
 
-// a filename of 1 MB of bytes that are removed: files_sanitize_filename () moves the rest of the name
-// for each byte that it removes, so it took a quadratic time (the sanitize of a part only saw 255 bytes before)
+// a filename of 1 MB of bytes that are removed: files_sanitize_filename () moved the rest of the name
+// for each byte that it removed, so it took a quadratic time (the sanitize of a part only saw 255 bytes before)
 static void test_receive_sanitize_huge_filename (Cerver *cerver) {
+
+	HttpCerver *http_cerver = (HttpCerver *) cerver->cerver_data;
+
+	// a filename is part of a header of its part
+	http_cerver_set_max_header_size (http_cerver, TEST_RECEIVE_SANITIZE_HUGE_SIZE << 1);
 
 	char *params = (char *) calloc (TEST_RECEIVE_SANITIZE_HUGE_SIZE + TEST_RECEIVE_PART_REQUEST_SIZE, sizeof (char));
 	test_check_ptr (params);
@@ -2604,8 +2619,158 @@ static void test_receive_sanitize_huge_filename (Cerver *cerver) {
 		test_receive_seconds (&start, &end) < (double) (TEST_RECEIVE_SANITIZE_SECONDS * test_time_scale ())
 	);
 
+	test_receive_limits_reset (http_cerver);
+
 	free (request);
 	free (params);
+
+}
+
+// the limit of the headers of the requests of these cases, above the headers of the request itself
+#define TEST_RECEIVE_PART_HEADERS_LIMIT		(1 << 8)
+
+#define TEST_RECEIVE_PART_FIELD				"name=\"field\""
+#define TEST_RECEIVE_PART_PADDING			"X-Padding"
+
+// the bytes of a part that count before the value of its X-Padding
+#define TEST_RECEIVE_PART_HEADERS_BASE		\
+	"Content-Disposition" "form-data; " TEST_RECEIVE_PART_FIELD TEST_RECEIVE_PART_PADDING
+
+static void test_receive_check_part_headers_rejected (void) {
+
+	test_receive_expect (test_receive_status_is ("431"));
+	test_receive_expect (result.status == HTTP_RECEIVE_STATUS_LIMIT);
+	test_receive_expect (observed.n_handled == 0);
+
+}
+
+static void test_receive_check_two_parts (void) {
+
+	test_receive_expect (test_receive_status_is ("200"));
+	test_receive_expect (observed.n_handled == 1);
+	test_receive_expect (observed.n_parts == 2);
+
+}
+
+// a part with more headers after its Content-Disposition, whole, split at every byte and byte by byte
+static void test_receive_part_limit_case (
+	Cerver *cerver, const char *case_name,
+	const char *headers, const char *content, void (*check)(void)
+) {
+
+	char params[TEST_RECEIVE_PART_REQUEST_SIZE] = { 0 };
+	(void) snprintf (params, TEST_RECEIVE_PART_REQUEST_SIZE, TEST_RECEIVE_PART_FIELD "\r\n%s", headers);
+
+	char *request = test_receive_part_request (params, content);
+
+	test_receive_every_split (cerver, case_name, request, strlen (request), check);
+
+	free (request);
+
+}
+
+// a part whose X-Padding has a value of that size
+static void test_receive_part_padding_case (
+	Cerver *cerver, const char *case_name, const size_t size, void (*check)(void)
+) {
+
+	char *padding = test_receive_long_text ('p', size);
+
+	char headers[TEST_RECEIVE_PART_REQUEST_SIZE] = { 0 };
+	(void) snprintf (headers, TEST_RECEIVE_PART_REQUEST_SIZE, TEST_RECEIVE_PART_PADDING ": %s", padding);
+
+	test_receive_part_limit_case (cerver, case_name, headers, TEST_RECEIVE_PART_CONTENT, check);
+
+	free (padding);
+
+}
+
+// the headers of a part were only limited by the max body size
+static void test_receive_part_headers_rejected (Cerver *cerver) {
+
+	char *text = test_receive_long_text ('a', TEST_RECEIVE_PART_HEADERS_LIMIT);
+
+	char headers[TEST_RECEIVE_PART_REQUEST_SIZE] = { 0 };
+	(void) snprintf (headers, TEST_RECEIVE_PART_REQUEST_SIZE, "Content-Type: %s", text);
+	test_receive_part_limit_case (
+		cerver, "a part with a known header above the limit",
+		headers, TEST_RECEIVE_PART_CONTENT, test_receive_check_part_headers_rejected
+	);
+
+	(void) snprintf (headers, TEST_RECEIVE_PART_REQUEST_SIZE, "%s: value", text);
+	test_receive_part_limit_case (
+		cerver, "a part with the name of a header above the limit",
+		headers, TEST_RECEIVE_PART_CONTENT, test_receive_check_part_headers_rejected
+	);
+
+	// each header is below the limit, but not all of them
+	const int half = TEST_RECEIVE_PART_HEADERS_LIMIT / 2;
+	(void) snprintf (
+		headers, TEST_RECEIVE_PART_REQUEST_SIZE, "X-One: %.*s\r\nX-Two: %.*s", half, text, half, text
+	);
+	test_receive_part_limit_case (
+		cerver, "a part whose headers are above the limit together",
+		headers, TEST_RECEIVE_PART_CONTENT, test_receive_check_part_headers_rejected
+	);
+
+	free (text);
+
+}
+
+// each part has its own count, two parts below the limit are accepted
+static void test_receive_part_headers_each (Cerver *cerver) {
+
+	const int half = TEST_RECEIVE_PART_HEADERS_LIMIT / 2;
+	char *text = test_receive_long_text ('a', (size_t) half);
+
+	char headers[TEST_RECEIVE_PART_REQUEST_SIZE] = { 0 };
+	(void) snprintf (headers, TEST_RECEIVE_PART_REQUEST_SIZE, TEST_RECEIVE_PART_PADDING ": %s", text);
+
+	char content[TEST_RECEIVE_PART_REQUEST_SIZE] = { 0 };
+	(void) snprintf (
+		content, TEST_RECEIVE_PART_REQUEST_SIZE,
+		TEST_RECEIVE_PART_CONTENT "\r\n--" TEST_RECEIVE_PART_BOUNDARY "\r\n"
+		"Content-Disposition: form-data; name=\"other\"\r\n" TEST_RECEIVE_PART_PADDING ": %s\r\n\r\n"
+		TEST_RECEIVE_PART_CONTENT, text
+	);
+
+	test_receive_part_limit_case (
+		cerver, "two parts whose headers are only above the limit together",
+		headers, content, test_receive_check_two_parts
+	);
+
+	free (text);
+
+}
+
+static void test_receive_part_headers_limit (Cerver *cerver) {
+
+	HttpCerver *http_cerver = (HttpCerver *) cerver->cerver_data;
+
+	const size_t exact = TEST_RECEIVE_PART_HEADERS_LIMIT - strlen (TEST_RECEIVE_PART_HEADERS_BASE);
+
+	expected_part_name = "field";
+	expected_part_value = TEST_RECEIVE_PART_CONTENT;
+
+	http_cerver_set_max_header_size (http_cerver, TEST_RECEIVE_PART_HEADERS_LIMIT);
+
+	test_receive_part_padding_case (
+		cerver, "a part whose headers are exactly the limit", exact, test_receive_check_part_name
+	);
+
+	test_receive_part_padding_case (
+		cerver, "a part whose headers are a byte above the limit", exact + 1, test_receive_check_part_headers_rejected
+	);
+
+	test_receive_part_headers_rejected (cerver);
+	test_receive_part_headers_each (cerver);
+
+	http_cerver_set_max_header_size (http_cerver, 0);
+	test_receive_part_padding_case (
+		cerver, "a part with the default limit of its headers", exact + 1, test_receive_check_part_name
+	);
+
+	test_receive_limits_reset (http_cerver);
 
 }
 
@@ -3134,6 +3299,78 @@ static void test_receive_method_not_allowed (Cerver *cerver) {
 
 	http_cerver_set_method_not_allowed_handler (http_cerver, NULL);
 	http_cerver_set_method_not_allowed (http_cerver, false);
+
+}
+
+// a request to a path with an extension, with its status without the 405 (the one of always) and with it
+typedef struct TestReceiveStaticCase {
+
+	const char *line;
+	const char *status;
+	const char *not_allowed_status;
+
+	// what the response with the 405 enabled has
+	const char *content;
+
+} TestReceiveStaticCase;
+
+static const TestReceiveStaticCase static_cases[] = {
+	// no static path has the file, its path only has a POST
+	{ "GET /v2/report.json", "200", "405", "Allow: POST, OPTIONS\r\n" },
+	{ "HEAD /v2/report.json", "200", "405", "Allow: POST, OPTIONS\r\n" },
+	{ "DELETE /v2/report.json", "200", "405", "Allow: POST, OPTIONS\r\n" },
+	{ "OPTIONS /v2/report.json", "204", "204", "Allow: POST, OPTIONS\r\n" },
+
+	// a static path has the file, its path also has a POST
+	{ "GET /index.html", "200", "200", "<html>public</html>" },
+	{ "HEAD /index.html", "200", "200", "Content-Length: " },
+	{ "DELETE /index.html", "200", "405", "Allow: POST, OPTIONS\r\n" },
+	{ "OPTIONS /index.html", "204", "204", "Allow: POST, OPTIONS\r\n" },
+
+	// neither a file nor a route
+	{ "GET /v2/missing.json", "200", "200", "HTTP Cerver!" }
+};
+
+static void test_receive_static_cases_run (Cerver *cerver, const bool not_allowed) {
+
+	http_cerver_set_method_not_allowed ((HttpCerver *) cerver->cerver_data, not_allowed);
+
+	for (size_t idx = 0; idx < (sizeof (static_cases) / sizeof (static_cases[0])); idx++) {
+		const TestReceiveStaticCase *static_case = &static_cases[idx];
+
+		char request[TEST_RECEIVE_PATH_SIZE] = { 0 };
+		(void) snprintf (
+			request, TEST_RECEIVE_PATH_SIZE, "%s HTTP/1.1\r\nHost: localhost:8080\r\n\r\n", static_case->line
+		);
+
+		test_receive_whole_case (cerver, static_case->line, request);
+		test_receive_expect (test_receive_status_is (not_allowed ? static_case->not_allowed_status : static_case->status));
+		if (not_allowed) test_receive_expect (test_receive_has_header (static_case->content));
+	}
+
+	http_cerver_set_method_not_allowed ((HttpCerver *) cerver->cerver_data, false);
+
+}
+
+// a path with an extension that no static path has is answered like any other path
+// (it was always answered by the catch all route)
+static void test_receive_static_missing (Cerver *cerver) {
+
+	HttpCerver *http_cerver = (HttpCerver *) cerver->cerver_data;
+
+	test_receive_static_cases_run (cerver, false);
+	test_receive_static_cases_run (cerver, true);
+
+	http_cerver_set_trailing_slash (http_cerver, HTTP_TRAILING_SLASH_REDIRECT);
+
+	test_receive_whole_case (
+		cerver, "a missing file that matches without its slash",
+		"GET /v2/report.json/?page=2 HTTP/1.1\r\nHost: localhost:8080\r\n\r\n"
+	);
+	test_receive_expect (test_receive_status_is ("308"));
+	test_receive_expect (test_receive_has_header ("Location: /v2/report.json?page=2\r\n"));
+
+	http_cerver_set_trailing_slash (http_cerver, HTTP_TREE_DEFAULT_TRAILING_SLASH);
 
 }
 
@@ -4259,7 +4496,7 @@ static int test_receive_loop_output_start (const char *request, const size_t req
 	struct sockaddr_storage address;
 	(void) memset (&address, 0, sizeof (struct sockaddr_storage));
 
-	test_check_unsigned_eq (event_loop_adopt (receive_loop, fds[TEST_RECEIVE_SERVER], &address), 0, NULL);
+	test_check_unsigned_eq (event_loop_adopt (receive_loop, fds[TEST_RECEIVE_SERVER], &address, 0), 0, NULL);
 
 	test_check (
 		send (fds[TEST_RECEIVE_CLIENT], request, request_length, MSG_NOSIGNAL) == (ssize_t) request_length,
@@ -4541,7 +4778,7 @@ static int test_receive_manual_client (int *server_fd) {
 	struct sockaddr_storage address;
 	(void) memset (&address, 0, sizeof (struct sockaddr_storage));
 
-	test_check_unsigned_eq (event_loop_adopt (receive_loop, fds[TEST_RECEIVE_SERVER], &address), 0, NULL);
+	test_check_unsigned_eq (event_loop_adopt (receive_loop, fds[TEST_RECEIVE_SERVER], &address, 0), 0, NULL);
 
 	*server_fd = fds[TEST_RECEIVE_SERVER];
 
@@ -4929,7 +5166,7 @@ static void test_receive_loop_out_of_fds (Cerver *cerver) {
 	struct sockaddr_in address;
 	const int listen_fd = test_receive_accept_listen (&address);
 
-	test_check_unsigned_eq (event_loop_listen (receive_loop, listen_fd, false), 0, NULL);
+	test_check_unsigned_eq (event_loop_listen (receive_loop, 0, listen_fd, false), 0, NULL);
 
 	int client_fds[TEST_RECEIVE_ACCEPT_CLIENTS];
 	for (unsigned int idx = 0; idx < TEST_RECEIVE_ACCEPT_CLIENTS; idx++) {
@@ -5219,7 +5456,7 @@ static void test_receive_loop_kept_close (Cerver *cerver) {
 	struct sockaddr_storage address;
 	(void) memset (&address, 0, sizeof (struct sockaddr_storage));
 
-	test_check_unsigned_eq (event_loop_adopt (receive_loop, fds[TEST_RECEIVE_SERVER], &address), 0, NULL);
+	test_check_unsigned_eq (event_loop_adopt (receive_loop, fds[TEST_RECEIVE_SERVER], &address, 0), 0, NULL);
 
 	test_check_unsigned_eq (test_receive_manual_taken (), 1, NULL);
 
@@ -5339,7 +5576,7 @@ static void test_receive_loop_kept_pipelined (Cerver *cerver) {
 	struct sockaddr_storage address;
 	(void) memset (&address, 0, sizeof (struct sockaddr_storage));
 
-	test_check_unsigned_eq (event_loop_adopt (receive_loop, fds[TEST_RECEIVE_SERVER], &address), 0, NULL);
+	test_check_unsigned_eq (event_loop_adopt (receive_loop, fds[TEST_RECEIVE_SERVER], &address, 0), 0, NULL);
 
 	// only the first one went to the pool, the others wait behind it
 	test_check_unsigned_eq (test_receive_manual_taken (), 1, NULL);
@@ -6158,7 +6395,7 @@ static void test_receive_loop_accept_pause (Cerver *cerver) {
 
 	struct sockaddr_in address;
 	const int listen_fd = test_receive_accept_listen (&address);
-	test_check_unsigned_eq (event_loop_listen (receive_loop, listen_fd, false), 0, NULL);
+	test_check_unsigned_eq (event_loop_listen (receive_loop, 0, listen_fd, false), 0, NULL);
 
 	// the only connection that the cerver can have is being handled, it is not idle
 	int server_fd = -1;
@@ -6168,16 +6405,16 @@ static void test_receive_loop_accept_pause (Cerver *cerver) {
 	const int waiting_fd = test_receive_accept_client (&address);
 	(void) event_loop_step (receive_loop, TEST_RECEIVE_LOOP_WAIT);
 
-	test_check (!receive_loop->listen.registered, "the loop did not stop accepting at its limit");
+	test_check (!receive_loop->listeners[0].source.registered, "the loop did not stop accepting at its limit");
 	test_check_unsigned_eq (receive_loop->accept_resume, manual_clock + EVENT_LOOP_ACCEPT_BACKOFF, NULL);
 
 	manual_clock += EVENT_LOOP_ACCEPT_BACKOFF - 1;
 	(void) event_loop_step (receive_loop, 0);
-	test_check (!receive_loop->listen.registered, "the loop accepted before its pause ended");
+	test_check (!receive_loop->listeners[0].source.registered, "the loop accepted before its pause ended");
 
 	manual_clock += 1;
 	(void) event_loop_step (receive_loop, 0);
-	test_check (receive_loop->listen.registered, "the loop did not accept again when its pause ended");
+	test_check (receive_loop->listeners[0].source.registered, "the loop did not accept again when its pause ended");
 
 	cerver->max_connections = max_connections;
 
@@ -6877,6 +7114,258 @@ static void test_receive_reset (Cerver *cerver) {
 
 #pragma endregion
 
+#pragma region listeners
+
+#define TEST_RECEIVE_LISTENER_NOT_FOUND		"custom not found"
+
+// the listener where the internal routes are served
+static u32 internal_listener = CERVER_LISTENER_MAIN;
+
+static void test_receive_listeners_not_found (
+	const HttpReceive *http_receive, const HttpRequest *request
+) {
+
+	(void) request;
+
+	HttpResponse *response = http_response_create_json_key_value (
+		HTTP_STATUS_NOT_FOUND, "error", TEST_RECEIVE_LISTENER_NOT_FOUND
+	);
+
+	(void) http_response_send (response, http_receive);
+	http_response_delete (response);
+
+}
+
+static Cerver *test_receive_listeners_create (void) {
+
+	Cerver *cerver = cerver_create_web ("test-receive-listeners", 8080, 2);
+	test_check_ptr (cerver);
+
+	test_check_unsigned_eq (cerver_listener_add (cerver, NULL, 8081, &internal_listener), 0, NULL);
+
+	HttpCerver *http_cerver = (HttpCerver *) cerver->cerver_data;
+
+	HttpGroup *internal = http_cerver_group_create (http_cerver, "internal");
+	http_group_set_listener (internal, internal_listener);
+	http_group_set_auth (internal, HTTP_ROUTE_AUTH_TYPE_CUSTOM);
+	http_group_set_authentication_handler (internal, test_receive_authentication_handler);
+	test_check_ptr (http_group_get (internal, "metrics", test_receive_echo_handler));
+	test_check_ptr (http_group_get (internal, "metrics.json", test_receive_echo_handler));
+	test_check_ptr (http_group_post (internal, "metrics", test_receive_echo_handler));
+
+	HttpGroup *shared = http_cerver_group_create (http_cerver, "shared");
+	test_check_ptr (http_group_get (shared, "", test_receive_echo_handler));
+	test_check_ptr (http_group_get (shared, "*path", test_receive_echo_handler));
+	test_check_ptr (http_group_post (shared, "report.json", test_receive_echo_handler));
+
+	HttpGroup *shared_internal = http_cerver_group_create (http_cerver, "shared");
+	http_group_set_listener (shared_internal, internal_listener);
+	test_check_ptr (http_group_post (shared_internal, "", test_receive_echo_handler));
+	test_check_ptr (http_group_post (shared_internal, "metrics", test_receive_echo_handler));
+	test_check_ptr (http_group_get (shared_internal, "report.json", test_receive_echo_handler));
+	test_check_ptr (http_group_route_add (shared_internal, REQUEST_METHOD_HEAD, "", test_receive_echo_handler));
+
+	// the same path with its CORS only in one listener
+	HttpGroup *cors = http_cerver_group_create (http_cerver, "cors");
+	test_check_ptr (http_group_get (cors, "", test_receive_echo_handler));
+
+	HttpGroup *cors_internal = http_cerver_group_create (http_cerver, "cors");
+	http_group_set_listener (cors_internal, internal_listener);
+	http_group_set_cors (cors_internal, true);
+	test_check_ptr (http_group_post (cors_internal, "", test_receive_echo_handler));
+
+	HttpGroup *preflight = http_cerver_group_create (http_cerver, "preflight");
+	http_group_set_cors (preflight, true);
+	test_check_ptr (http_group_get (preflight, "", test_receive_echo_handler));
+
+	HttpGroup *preflight_internal = http_cerver_group_create (http_cerver, "preflight");
+	http_group_set_listener (preflight_internal, internal_listener);
+	test_check_ptr (http_group_post (preflight_internal, "", test_receive_echo_handler));
+
+	(void) http_cerver_add_origin_to_whitelist (http_cerver, TEST_RECEIVE_ALLOWED_ORIGIN);
+
+	(void) http_cerver_static_path_add (http_cerver, TEST_RECEIVE_STATIC_PATH);
+
+	test_check_unsigned_eq (http_cerver_init (http_cerver), 0, NULL);
+
+	return cerver;
+
+}
+
+// a request with the token that test_receive_authentication_handler () takes
+static void test_receive_listeners_case (
+	Cerver *cerver, const char *name, const u32 listener,
+	const char *line, const char *status, const unsigned int n_handled
+) {
+
+	char request[TEST_RECEIVE_PATH_SIZE] = { 0 };
+	(void) snprintf (
+		request, TEST_RECEIVE_PATH_SIZE,
+		"%s HTTP/1.1\r\nHost: localhost:8080\r\nAuthorization: %s\r\nContent-Length: 4\r\n\r\ndata",
+		line, valid_authorization
+	);
+
+	receive_listener = listener;
+	test_receive_whole_case (cerver, name, request);
+	receive_listener = CERVER_LISTENER_MAIN;
+
+	test_receive_expect (test_receive_status_is (status));
+	test_receive_expect (observed.n_handled == n_handled);
+
+}
+
+// a route of another listener is always answered with 404, never with the catch all route,
+// before its authentication and whatever the method
+static void test_receive_listeners_hidden (Cerver *cerver, const char *body) {
+
+	static const char *const lines[] = {
+		"GET /internal/metrics", "HEAD /internal/metrics", "POST /internal/metrics", "OPTIONS /internal/metrics",
+		"DELETE /internal/metrics", "GET /internal/metrics/", "GET /internal/metrics.json"
+	};
+
+	for (size_t idx = 0; idx < (sizeof (lines) / sizeof (lines[0])); idx++) {
+		test_receive_listeners_case (cerver, lines[idx], CERVER_LISTENER_MAIN, lines[idx], "404", 0);
+		test_receive_expect (observed.n_authentications == 0);
+		test_receive_expect (strstr (result.response, "Allow:") == NULL);
+		if (strncmp (lines[idx], "HEAD", strlen ("HEAD"))) {
+			test_receive_expect (strstr (result.response, body) != NULL);
+		}
+	}
+
+}
+
+static void test_receive_listeners_served (Cerver *cerver) {
+
+	test_receive_listeners_case (
+		cerver, "a route in its listener", internal_listener, "GET /internal/metrics", "200", 1
+	);
+	test_receive_expect (observed.n_authentications == 1);
+
+	test_receive_listeners_case (
+		cerver, "the options of a route in its listener", internal_listener, "OPTIONS /internal/metrics", "204", 0
+	);
+	test_receive_expect (strstr (result.response, "Allow: GET, HEAD, POST, OPTIONS") != NULL);
+
+	// a path that no listener serves keeps the catch all route
+	test_receive_listeners_case (
+		cerver, "a path without a route", CERVER_LISTENER_MAIN, "GET /missing", "200", 0
+	);
+	test_receive_expect (strstr (result.response, catch_all_message) != NULL);
+
+}
+
+// a path with a method in each listener
+static void test_receive_listeners_methods (Cerver *cerver) {
+
+	HttpCerver *http_cerver = (HttpCerver *) cerver->cerver_data;
+
+	test_receive_listeners_case (cerver, "a shared path", CERVER_LISTENER_MAIN, "GET /shared", "200", 1);
+	test_receive_listeners_case (cerver, "a shared path in the other", internal_listener, "GET /shared", "200", 1);
+	test_receive_listeners_case (cerver, "its method", internal_listener, "POST /shared", "200", 1);
+	test_receive_listeners_case (cerver, "a hidden method", CERVER_LISTENER_MAIN, "POST /shared", "404", 0);
+
+	test_receive_listeners_case (cerver, "the options of a listener", CERVER_LISTENER_MAIN, "OPTIONS /shared", "204", 0);
+	test_receive_expect (strstr (result.response, "Allow: GET, HEAD, OPTIONS\r\n") != NULL);
+
+	// the HEAD of the GET that is served, where its own endpoint is hidden
+	test_receive_listeners_case (cerver, "a hidden HEAD", CERVER_LISTENER_MAIN, "HEAD /shared", "200", 1);
+	test_receive_listeners_case (cerver, "the HEAD of a listener", internal_listener, "HEAD /shared", "200", 1);
+
+	// the wildcard is used where the route is hidden, and it does not have that method
+	test_receive_listeners_case (cerver, "a wildcard", CERVER_LISTENER_MAIN, "GET /shared/metrics", "200", 1);
+	test_receive_listeners_case (
+		cerver, "a wildcard without the method", CERVER_LISTENER_MAIN, "POST /shared/metrics", "404", 0
+	);
+
+	// a file that no static path has
+	test_receive_listeners_case (
+		cerver, "a hidden method with an extension", CERVER_LISTENER_MAIN, "GET /shared/report.json", "404", 0
+	);
+
+	http_cerver_set_method_not_allowed (http_cerver, true);
+	test_receive_listeners_case (
+		cerver, "a hidden method with an extension that is not allowed", CERVER_LISTENER_MAIN,
+		"GET /shared/report.json", "405", 0
+	);
+	test_receive_expect (strstr (result.response, "Allow: POST, OPTIONS\r\n") != NULL);
+	test_receive_listeners_case (cerver, "a method that is not allowed", CERVER_LISTENER_MAIN, "POST /shared", "405", 0);
+	test_receive_expect (strstr (result.response, "Allow: GET, HEAD, OPTIONS\r\n") != NULL);
+	test_receive_listeners_case (
+		cerver, "a hidden route is not a method", CERVER_LISTENER_MAIN, "DELETE /internal/metrics", "404", 0
+	);
+	http_cerver_set_method_not_allowed (http_cerver, false);
+
+}
+
+// a preflight request with the methods that it has to answer, NULL when the path has no CORS in the listener
+static void test_receive_listeners_preflight (
+	Cerver *cerver, const char *name, const u32 listener, const char *path, const char *methods
+) {
+
+	char request[TEST_RECEIVE_PATH_SIZE] = { 0 };
+	(void) snprintf (
+		request, TEST_RECEIVE_PATH_SIZE,
+		"OPTIONS %s HTTP/1.1\r\nHost: localhost:8080\r\nOrigin: %s\r\n"
+		"Access-Control-Request-Method: GET\r\n\r\n",
+		path, TEST_RECEIVE_ALLOWED_ORIGIN
+	);
+
+	receive_listener = listener;
+	test_receive_whole_case (cerver, name, request);
+	receive_listener = CERVER_LISTENER_MAIN;
+
+	test_receive_expect (test_receive_status_is ("204"));
+
+	const char *header = strstr (result.response, "Access-Control-Allow-Methods: ");
+	test_receive_expect ((header != NULL) == (methods != NULL));
+	if (header && methods) test_receive_expect (strstr (header, methods) != NULL);
+
+}
+
+// the CORS of a path are the ones of the endpoints that the listener serves, with only their methods
+static void test_receive_listeners_cors (Cerver *cerver) {
+
+	test_receive_listeners_preflight (cerver, "a hidden CORS", CERVER_LISTENER_MAIN, "/cors", NULL);
+	test_receive_listeners_preflight (
+		cerver, "the CORS of a listener", internal_listener, "/cors", "Methods: GET, HEAD, POST, OPTIONS\r\n"
+	);
+
+	test_receive_listeners_preflight (
+		cerver, "the methods of a listener", CERVER_LISTENER_MAIN, "/preflight", "Methods: GET, HEAD, OPTIONS\r\n"
+	);
+	test_receive_listeners_preflight (
+		cerver, "the methods of the other", internal_listener, "/preflight", "Methods: GET, HEAD, POST, OPTIONS\r\n"
+	);
+
+}
+
+static void test_receive_listeners (void) {
+
+	Cerver *cerver = test_receive_listeners_create ();
+	HttpCerver *http_cerver = (HttpCerver *) cerver->cerver_data;
+
+	test_receive_listeners_hidden (cerver, "Not found!");
+	test_receive_listeners_served (cerver);
+	test_receive_listeners_methods (cerver);
+	test_receive_listeners_cors (cerver);
+
+	// a hidden route is not redirected
+	http_cerver_set_trailing_slash (http_cerver, HTTP_TRAILING_SLASH_REDIRECT);
+	test_receive_listeners_hidden (cerver, "Not found!");
+	test_receive_listeners_case (
+		cerver, "a redirect in its listener", internal_listener, "GET /internal/metrics/", "308", 0
+	);
+	http_cerver_set_trailing_slash (http_cerver, HTTP_TREE_DEFAULT_TRAILING_SLASH);
+
+	http_cerver_set_not_found_route (http_cerver, test_receive_listeners_not_found);
+	test_receive_listeners_hidden (cerver, TEST_RECEIVE_LISTENER_NOT_FOUND);
+
+	(void) cerver_teardown (cerver);
+
+}
+
+#pragma endregion
+
 void http_tests_receive (void) {
 
 	(void) printf ("Testing HTTP receive...\n");
@@ -6907,6 +7396,7 @@ void http_tests_receive (void) {
 	test_receive_part_long_filename (cerver);
 	test_receive_part_original_filename (cerver);
 	test_receive_part_quoted_params (cerver);
+	test_receive_part_headers_limit (cerver);
 	test_receive_part_quoted_filename (cerver);
 	test_receive_sanitize_parity (cerver);
 	test_receive_sanitize_huge_filename (cerver);
@@ -6917,6 +7407,7 @@ void http_tests_receive (void) {
 
 	test_receive_groups (cerver);
 	test_receive_method_not_allowed (cerver);
+	test_receive_static_missing (cerver);
 	test_receive_trailing_slash (cerver);
 	test_receive_repeated_header (cerver);
 	test_receive_header_values (cerver);
@@ -6946,6 +7437,8 @@ void http_tests_receive (void) {
 
 	test_receive_static_custom_authentication ();
 	test_receive_static_bearer_authentication ();
+
+	test_receive_listeners ();
 
 	test_receive_arena_delete ();
 	test_receive_files_delete ();

@@ -214,6 +214,9 @@ void test_certificates_create (TestCertificates *certificates) {
 	const CertificateRequest expiring = { "localhost", "DNS:localhost,IP:127.0.0.1", false, -1, CERTIFICATES_EXPIRING_DAYS, 8 };
 	certificates_leaf (certificates, &expiring, authority, authority_key, certificates->expiring_chain, certificates->expiring_key, "expiring");
 
+	const CertificateRequest unnamed = { "unnamed.test", NULL, false, -1, CERTIFICATES_VALID_DAYS, 9 };
+	certificates_leaf (certificates, &unnamed, authority, authority_key, certificates->unnamed_chain, certificates->unnamed_key, "unnamed");
+
 	// a key that is not the one of the server
 	certificates_path (certificates->mismatch_key, certificates->directory, "mismatch.key");
 	EVP_PKEY *mismatch = certificates_key ();
@@ -254,6 +257,7 @@ void test_certificates_delete (TestCertificates *certificates) {
 		certificates->client_chain, certificates->client_key,
 		certificates->expired_chain, certificates->expired_key,
 		certificates->expiring_chain, certificates->expiring_key,
+		certificates->unnamed_chain, certificates->unnamed_key,
 		certificates->mismatch_key,
 		certificates->stranger_chain, certificates->stranger_key,
 		certificates->large_chain, certificates->large_key

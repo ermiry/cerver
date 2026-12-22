@@ -68,6 +68,12 @@
 // secs that a cerver has to stop
 #define POOLS_STOP_TIMEOUT					(1 << 4)
 #define POOLS_DRAIN_TIMEOUT					(1 << 3)
+// secs of a drain that ends before its requests, and what its stop can take on top of the drain and its grace
+#define POOLS_SHORT_DRAIN_TIMEOUT			2
+#define POOLS_SHORT_DRAIN_MARGIN			3
+// 2^28 ns: what a loop has to read the start of a request, and what a client takes to send its end,
+// less than half of that drain
+#define POOLS_LATE_INTERVAL					268435456L
 
 // secs that the test waits for a state of its cerver
 #define POOLS_WAIT_TIMEOUT					(1 << 4)
@@ -216,6 +222,10 @@ static const char *pools_thread_prefix = { "thpool-" };
 // a request of the ready route in two pieces: the cerver is asked to stop between them
 static const char *pools_ready_start = { "GET /ready HTTP/1.1\r\nHost: local" };
 static const char *pools_ready_end = { "host\r\nConnection: close\r\n\r\n" };
+
+// a request in two pieces: the cerver is asked to stop between them
+static const char *pools_ok_start = { "GET /pools/ok HTTP/1.1\r\nHost: local" };
+static const char *pools_ok_end = { "host\r\nConnection: close\r\n\r\n" };
 
 static unsigned int pools_port = POOLS_PORT_BASE;
 
@@ -447,6 +457,9 @@ typedef struct PoolsOptions {
 	// the microseconds that a thread looks for the next request of its connection, 0 keeps the default
 	unsigned int follow;
 
+	// secs, 0 for POOLS_DRAIN_TIMEOUT
+	time_t drain_timeout;
+
 } PoolsOptions;
 
 typedef struct PoolsServer {
@@ -467,6 +480,7 @@ static PoolsOptions pools_options_default (void) {
 		0, 0, CERVER_OVERLOAD_POLICY_NONE,
 		0, 0, CERVER_OVERLOAD_POLICY_NONE, POOLS_WAIT_NOT_SET,
 		CERVER_DRAIN_POLICY_NONE,
+		0,
 		0
 	};
 
@@ -494,7 +508,7 @@ static Cerver *pools_cerver_create (const PoolsOptions *options) {
 
 	cerver_set_thpool_n_threads (cerver, (u16) (options->threads ? options->threads : POOLS_THREADS));
 	cerver_set_thpool_queue_size (cerver, options->queue_size ? options->queue_size : POOLS_QUEUE_SIZE);
-	cerver_set_drain_timeout (cerver, POOLS_DRAIN_TIMEOUT);
+	cerver_set_drain_timeout (cerver, options->drain_timeout ? options->drain_timeout : POOLS_DRAIN_TIMEOUT);
 
 	if (options->policy != CERVER_OVERLOAD_POLICY_NONE) cerver_set_overload_policy (cerver, options->policy);
 
@@ -1505,6 +1519,139 @@ static void test_pools_drain (void) {
 
 }
 
+// a cerver that the drain left working is not released: it stays reachable, so LSan does not report it
+static PoolsServer *volatile pools_undrained = NULL;
+
+static unsigned int pools_working (const PoolsServer *server) {
+
+	return thpool_get_num_threads_working (server->cerver->thpool)
+		+ thpool_get_num_threads_working (server->slow->thpool);
+
+}
+
+// the loops of a cerver that still run
+static unsigned int pools_loops_running (const PoolsServer *server) {
+
+	const EventLoopGroup *group = server->cerver->event_loops;
+
+	unsigned int running = 0;
+	for (unsigned int idx = 0; idx < group->n_loops; idx++) {
+		const EventLoop *loop = group->loops[idx];
+		if (loop->started && !__atomic_load_n (&loop->ended, __ATOMIC_ACQUIRE)) running += 1;
+	}
+
+	return running;
+
+}
+
+// a cerver that did not drain keeps its loops: they end when the requests give them back their connections
+static void pools_loops_join (const PoolsServer *server) {
+
+	pools_server_wait (server, pools_loops_running, 0);
+
+	EventLoopGroup *group = server->cerver->event_loops;
+	for (unsigned int idx = 0; idx < group->n_loops; idx++) {
+		EventLoop *loop = group->loops[idx];
+		if (loop->started) test_check_int_eq (pthread_join (loop->thread, NULL), 0, NULL);
+		loop->started = false;
+	}
+
+}
+
+// a loop that waits for a request, the thpool and a named pool that outlast the drain share its deadline:
+// the whole stop ends in the drain and its grace, each one of them does not wait its own timeout
+static void test_pools_drain_deadline (void) {
+
+	pools_gate_reset ();
+
+	PoolsOptions options = pools_options_default ();
+	options.drain_timeout = POOLS_SHORT_DRAIN_TIMEOUT;
+	PoolsServer *server = pools_server_start (&options);
+
+	int fds[POOLS_SLOW_THREADS];
+	pools_slow_fill_threads (server, fds, POOLS_SLOW_THREADS);
+
+	const int default_fd = pools_send (server, pools_block_request);
+	pools_gate_wait_for (POOLS_SLOW_THREADS + 1);
+
+	// the loop has the start of this request, and it never gets the end
+	const int partial_fd = pools_send (server, pools_ok_start);
+	pools_server_wait (server, pools_loop_connections, POOLS_SLOW_THREADS + 2);
+
+	const struct timespec interval = { 0, POOLS_LATE_INTERVAL };
+	(void) nanosleep (&interval, NULL);
+
+	const double start = test_wait_now ();
+
+	test_check_unsigned_eq (cerver_shutdown (server->cerver), 0, NULL);
+	pools_server_join (server);
+
+	pools_undrained = server;
+	test_check_unsigned_eq (cerver_teardown (server->cerver), 0, NULL);
+
+	const double elapsed = test_wait_now () - start;
+	(void) fprintf (stderr, "the stop took %.3f secs\n", elapsed);
+	test_check (
+		elapsed < (double) (POOLS_SHORT_DRAIN_TIMEOUT + CERVER_DRAIN_GRACE_TIMEOUT + POOLS_SHORT_DRAIN_MARGIN),
+		"the parts of the drain did not share its deadline"
+	);
+
+	// they were still working when the drain ended, and they end before the next test
+	test_check_unsigned_eq (pools_working (server), POOLS_SLOW_THREADS + 1, NULL);
+
+	pools_expect_answer (partial_fd, pools_status_unavailable);
+
+	pools_gate_open ();
+
+	pools_expect_answer (default_fd, pools_status_ok);
+	for (unsigned int idx = 0; idx < POOLS_SLOW_THREADS; idx++) pools_expect_answer (fds[idx], pools_status_ok);
+
+	pools_server_wait (server, pools_working, 0);
+	pools_loops_join (server);
+
+}
+
+static void *pools_end_thread (void *server_ptr) {
+
+	pools_server_end ((PoolsServer *) server_ptr);
+
+	return NULL;
+
+}
+
+// a short drain also waits for the request that its loop is reading before it rejects it
+static void test_pools_drain_short (void) {
+
+	pools_gate_reset ();
+
+	PoolsOptions options = pools_options_default ();
+	options.drain_timeout = POOLS_SHORT_DRAIN_TIMEOUT;
+	PoolsServer *server = pools_server_start (&options);
+
+	pools_server_wait (server, pools_loop_connections, 0);
+
+	const int fd = pools_send (server, pools_ok_start);
+	pools_server_wait (server, pools_loop_connections, 1);
+
+	test_check_unsigned_eq (cerver_shutdown (server->cerver), 0, NULL);
+	pools_server_join (server);
+
+	// the drain is of the teardown, that also releases the cerver: nothing of it is used here from now on
+	pthread_t thread_id;
+	test_check_int_eq (pthread_create (&thread_id, NULL, pools_end_thread, server), 0, NULL);
+
+	const struct timespec interval = { 0, POOLS_LATE_INTERVAL };
+	(void) nanosleep (&interval, NULL);
+
+	const size_t length = strlen (pools_ok_end);
+	test_check (send (fd, pools_ok_end, length, MSG_NOSIGNAL) == (ssize_t) length, "send () failed");
+
+	pools_expect_answer (fd, pools_status_ok);
+
+	test_check_int_eq (pthread_join (thread_id, NULL), 0, NULL);
+
+}
+
 // a cerver that was asked to stop is not ready, although the threads of its pools still take requests:
 // it waits for the request that it is reading, the one of the ready route, and answers it with 503
 static void test_pools_ready_stopping (void) {
@@ -1769,6 +1916,10 @@ static void pools_tests_events (void) {
 	test_run (test_pools_drain);
 	test_run (test_pools_ready_stopping);
 	test_run (test_pools_drain_reject);
+
+	test_run (test_pools_drain_deadline);
+
+	test_run (test_pools_drain_short);
 	test_run (test_pools_health_busy);
 
 	(void) alarm (0);

@@ -3,6 +3,8 @@
 
 #include <stdbool.h>
 #include <stddef.h>
+#include <stdlib.h>
+#include <string.h>
 
 #include <cerver/types/types.h>
 
@@ -15,6 +17,31 @@ struct ssl_session_st;
 #define TLS_TEST_PORT_BASE					(12288)
 
 #define TEST_CERTIFICATE_PATH_SIZE			256
+
+// the records without data of a client that sends them without a pause, half of them with a sanitizer
+#define TLS_TEST_FLOOD_RECORDS				(1 << 16)
+#define TLS_TEST_FLOOD_RECORDS_SLOW			(1 << 15)
+// valgrind runs one thread at a time: the memory is checked, not which client is answered first
+#define TLS_TEST_FLOOD_RECORDS_VALGRIND		(1 << 12)
+
+#define TLS_TEST_VALGRIND_PRELOAD			"vgpreload"
+
+static inline bool tls_test_under_valgrind (void) {
+
+	const char *preload = getenv ("LD_PRELOAD");
+
+	return preload && strstr (preload, TLS_TEST_VALGRIND_PRELOAD);
+
+}
+
+static inline unsigned int tls_test_flood_records (const unsigned int scale) {
+
+	unsigned int records = (scale > 1) ? TLS_TEST_FLOOD_RECORDS_SLOW : TLS_TEST_FLOOD_RECORDS;
+	if (tls_test_under_valgrind ()) records = TLS_TEST_FLOOD_RECORDS_VALGRIND;
+
+	return records;
+
+}
 
 // the certificates of a run, made in a folder of /tmp
 typedef struct TestCertificates {
@@ -42,6 +69,10 @@ typedef struct TestCertificates {
 	// valid, it expires before the warning of cerver (TLS_CERTIFICATE_EXPIRY_WARNING_DAYS)
 	char expiring_chain[TEST_CERTIFICATE_PATH_SIZE];
 	char expiring_key[TEST_CERTIFICATE_PATH_SIZE];
+
+	// without alternative names, only the common name unnamed.test
+	char unnamed_chain[TEST_CERTIFICATE_PATH_SIZE];
+	char unnamed_key[TEST_CERTIFICATE_PATH_SIZE];
 
 	char mismatch_key[TEST_CERTIFICATE_PATH_SIZE];
 
@@ -122,6 +153,8 @@ extern void tls_tests_client (const TestCertificates *certificates);
 extern void tls_tests_providers (const TestCertificates *certificates);
 
 extern void tls_tests_cervers (const TestCertificates *certificates);
+
+extern void tls_tests_listeners (const TestCertificates *certificates);
 
 extern void tls_tests_disconnect (const TestCertificates *certificates);
 

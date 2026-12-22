@@ -7,6 +7,8 @@
 
 #include <poll.h>
 #include <pthread.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <sys/socket.h>
 #include <sys/types.h>
 #include <unistd.h>
@@ -17,12 +19,14 @@
 
 #include <cerver/core/cerver.h>
 #include <cerver/core/end.h>
+#include <cerver/core/listener.h>
 #include <cerver/core/start.h>
 
 #include <cerver/http/core/handler.h>
 #include <cerver/http/core/http.h>
 #include <cerver/http/core/limits.h>
 #include <cerver/http/core/routes.h>
+#include <cerver/http/core/settings.h>
 #include <cerver/http/http2/frame.h>
 #include <cerver/http/http2/hpack.h>
 #include <cerver/http/http2/http2.h>
@@ -152,6 +156,9 @@ static const char *server_test_small_length = { "3" };
 #define SERVER_TEST_HTTP1_SIZE				(1 << 12)
 
 #define SERVER_TEST_MILLISECONDS_PER_SECOND	1000.0
+
+// the fds of the process where the sockets that a cerver accepted are searched
+#define SERVER_TEST_MAX_FD					(1 << 8)
 
 static const u8 server_test_ping_payload[HTTP2_FRAME_PING_SIZE] = { 'c', 'e', 'r', 'v', 'e', 'r', 'h', '2' };
 
@@ -950,6 +957,54 @@ static void test_server_uninitialized (void) {
 	test_check_false (http_cerver_get_http2 (http_cerver));
 
 	test_check_unsigned_eq (cerver_teardown (cerver), 0, NULL);
+
+}
+
+// if the fd is the end of the cerver in a connection of that port
+static bool server_test_is_accepted (const int fd, const u16 port) {
+
+	struct sockaddr_storage local;
+	struct sockaddr_storage peer;
+	socklen_t local_size = sizeof (struct sockaddr_storage);
+	socklen_t peer_size = sizeof (struct sockaddr_storage);
+
+	const bool connected = !getsockname (fd, (struct sockaddr *) &local, &local_size)
+		&& !getpeername (fd, (struct sockaddr *) &peer, &peer_size);
+
+	return connected && (local.ss_family == AF_INET) && (ntohs (((const struct sockaddr_in *) &local)->sin_port) == port);
+
+}
+
+// the only connection that a cerver has does not hold its small writes
+static void server_test_check_no_delay (const u16 port) {
+
+	unsigned int n_accepted = 0;
+	for (int fd = 0; fd < SERVER_TEST_MAX_FD; fd++) {
+		if (server_test_is_accepted (fd, port)) {
+			int enabled = 0;
+			socklen_t size = sizeof (int);
+			test_check_int_eq (getsockopt (fd, IPPROTO_TCP, TCP_NODELAY, &enabled, &size), 0, NULL);
+			test_check (enabled, "a small response waits for the acknowledgement of its client");
+			n_accepted += 1;
+		}
+	}
+
+	test_check_unsigned_eq (n_accepted, 1, NULL);
+
+}
+
+static void test_server_no_delay (void) {
+
+	ServerTest *server = server_test_start (NULL);
+
+	Http2TestClient client;
+	http2_client_connect (&client, server->port);
+	server_test_check_json (&client, 1);
+
+	server_test_check_no_delay (server->port);
+
+	http2_client_close (&client);
+	server_test_stop (server);
 
 }
 
@@ -2665,6 +2720,7 @@ static void server_test_tls (const TestCertificates *certificates) {
 	http2_client_start (&client, NULL, NULL, 0);
 	server_test_check_json (&client, 1);
 	server_test_check_json (&client, 3);
+	server_test_check_no_delay (server->port);
 	http2_client_close (&client);
 
 	// a client that offers only HTTP/1.1 gets it
@@ -2686,6 +2742,112 @@ static void server_test_tls (const TestCertificates *certificates) {
 
 }
 
+static void server_test_check_route (
+	Http2TestClient *client, const u32 stream_id, const char *path, const unsigned int expected
+) {
+
+	Http2TestResponse response;
+	http2_client_get (client, stream_id, path, &response);
+	test_check_unsigned_eq (response.status, expected, path);
+	http2_client_response_end (&response);
+
+}
+
+// the streams of a connection only find the routes of the listener that accepted it
+static void server_test_listeners_routes (const TestCertificates *certificates) {
+
+	ServerTest *server = server_test_create (NULL, NULL);
+
+	test_check_unsigned_eq (cerver_listener_add (server->cerver, test_address (), 0, NULL), 0, NULL);
+	test_check_unsigned_eq (cerver_listener_set_tls (server->cerver, 1, server_test_tls_settings (certificates)), 0, NULL);
+
+	HttpGroup *plain = http_cerver_group_create (server->http_cerver, "");
+	http_group_set_listener (plain, CERVER_LISTENER_MAIN);
+	(void) http_group_get (plain, "plain", server_test_json_handler);
+
+	HttpGroup *secure = http_cerver_group_create (server->http_cerver, "");
+	http_group_set_listener (secure, 1);
+	(void) http_group_get (secure, "secure", server_test_json_handler);
+
+	server_test_run (server);
+
+	Http2TestClient client;
+	http2_client_connect (&client, server->port);
+	server_test_check_route (&client, 1, "/plain", 200);
+	server_test_check_route (&client, 3, "/secure", 404);
+	http2_client_close (&client);
+
+	const u16 port = cerver_listener_get_port (server->cerver, 1);
+	(void) close (raw_connect (port));
+
+	http2_client_open_tls (
+		&client, server_test_tls_connect (port, certificates, server_test_alpn_both, sizeof (server_test_alpn_both))
+	);
+	http2_client_start (&client, NULL, NULL, 0);
+	server_test_check_route (&client, 1, "/plain", 404);
+	server_test_check_route (&client, 3, "/secure", 200);
+	http2_client_close (&client);
+
+	test_check_unsigned_eq (server_test_wait_active (server, 0), 0, NULL);
+
+	server_test_stop (server);
+
+}
+
+// h2 with ALPN in the listener with its own TLS, and h2 with its preface in the one in clear text
+// and in another one that sends its clients to https
+static void server_test_listeners (const TestCertificates *certificates) {
+
+	ServerTest *server = server_test_create (NULL, NULL);
+	Cerver *cerver = server->cerver;
+
+	test_check_unsigned_eq (cerver_listener_add (cerver, test_address (), 0, NULL), 0, NULL);
+	test_check_unsigned_eq (cerver_listener_add (cerver, test_address (), 0, NULL), 0, NULL);
+	test_check_unsigned_eq (cerver_listener_set_tls (cerver, 1, server_test_tls_settings (certificates)), 0, NULL);
+	test_check_unsigned_eq (http_cerver_set_https_redirect (server->http_cerver, 2, "example.com", 0), 0, NULL);
+	test_check_unsigned_eq (http_cerver_set_hsts (server->http_cerver, 60, false, false), 0, NULL);
+
+	server_test_run (server);
+
+	(void) close (raw_connect (cerver_listener_get_port (cerver, 1)));
+
+	RawTls *raw = server_test_tls_connect (
+		cerver_listener_get_port (cerver, 1), certificates, server_test_alpn_both, sizeof (server_test_alpn_both)
+	);
+
+	Http2TestClient client;
+	Http2TestResponse response;
+	http2_client_open_tls (&client, raw);
+	http2_client_start (&client, NULL, NULL, 0);
+	http2_client_get (&client, 1, "/json", &response);
+	test_check_unsigned_eq (response.status, 200, NULL);
+	test_check_str_eq (http2_client_response_field (&response, "strict-transport-security"), "max-age=60", NULL);
+	http2_client_response_end (&response);
+	http2_client_close (&client);
+
+	http2_client_connect (&client, server->port);
+	http2_client_get (&client, 1, "/json", &response);
+	test_check_unsigned_eq (response.status, 200, NULL);
+	test_check_null_ptr (http2_client_response_field (&response, "strict-transport-security"));
+	http2_client_response_end (&response);
+	http2_client_close (&client);
+
+	// each stream has its own redirect, and none of them ends the connection
+	http2_client_connect (&client, cerver_listener_get_port (cerver, 2));
+	for (u32 stream_id = 1; stream_id < 6; stream_id += 2) {
+		http2_client_get (&client, stream_id, "/json?a=b", &response);
+		test_check_unsigned_eq (response.status, 308, NULL);
+		test_check_str_eq (http2_client_response_field (&response, "location"), "https://example.com/json?a=b", NULL);
+		http2_client_response_end (&response);
+	}
+	http2_client_close (&client);
+
+	test_check_unsigned_eq (server_test_wait_active (server, 0), 0, NULL);
+
+	server_test_stop (server);
+
+}
+
 // the cervers that can not serve what they were asked for do not start
 static void test_server_start_guards (void) {
 
@@ -2696,12 +2858,21 @@ static void test_server_start_guards (void) {
 	test_certificates_create (&certificates);
 
 	server_test_tls (&certificates);
+	server_test_listeners (&certificates);
+	server_test_listeners_routes (&certificates);
 
 	// h2 in the own ALPN of a cerver that does not serve HTTP/2
 	Cerver *cerver = server_test_cerver (server_test_port++, CERVER_HANDLER_TYPE_THREADS, false);
 	TlsSettings *settings = server_test_tls_settings (&certificates);
 	test_check_unsigned_eq (tls_settings_set_alpn (settings, server_test_own_alpn), 0, NULL);
 	test_check_unsigned_eq (cerver_set_tls (cerver, settings), 0, NULL);
+	server_test_check_start_fails (cerver);
+
+	// nor in the one of a listener
+	cerver = server_test_cerver (server_test_port++, CERVER_HANDLER_TYPE_THREADS, false);
+	settings = server_test_tls_settings (&certificates);
+	test_check_unsigned_eq (tls_settings_set_alpn (settings, server_test_own_alpn), 0, NULL);
+	test_check_unsigned_eq (cerver_listener_set_tls (cerver, CERVER_LISTENER_MAIN, settings), 0, NULL);
 	server_test_check_start_fails (cerver);
 
 	test_certificates_delete (&certificates);
@@ -3217,6 +3388,7 @@ void http2_tests_server (void) {
 
 	test_run (test_server_uninitialized);
 	test_run (test_server_start);
+	test_run (test_server_no_delay);
 	test_run (test_server_requests);
 	test_run (test_server_bodies);
 	test_run (test_server_interleaved);

@@ -42,6 +42,7 @@ extern "C" {
 
 struct _Cerver;
 struct _HttpCerver;
+struct _HttpEndpoint;
 struct _HttpGroup;
 struct _HttpRoute;
 
@@ -132,15 +133,19 @@ CERVER_HIDDEN unsigned int http_cerver_pools_start (struct _HttpCerver *http_cer
 /**
  * @internal
  * @brief Drains the named pools of an HTTP cerver, like the cerver drains its thpool (thpool_drain ()); the pools
- * share the timeout.
+ * share the deadline.
+ *
+ * A pool whose turn comes when the deadline passed does not wait: it stops taking jobs, rejects the ones that it
+ * has queued and it is counted when it was not idle.
  *
  * @param[in,out] http_cerver the HTTP cerver
  * @param[in] run_queued true to run the jobs that wait in their queues, false to drop them
- * @param[in] timeout the seconds for all the pools, #THPOOL_DRAIN_TIMEOUT_NONE waits until every job has finished
- * @return the pools that still had threads working when the time ended, 0 when every pool was drained
+ * @param[in] deadline the milliseconds of event_clock_milliseconds () when the drain ends,
+ * #EVENT_LOOP_GROUP_NO_DEADLINE waits until every job has finished
+ * @return the pools that still had threads working or jobs queued when the time ended, 0 when every pool was drained
  */
 CERVER_HIDDEN unsigned int http_cerver_pools_drain (
-	struct _HttpCerver *http_cerver, const bool run_queued, const time_t timeout
+	struct _HttpCerver *http_cerver, const bool run_queued, const u64 deadline
 );
 
 /**
@@ -405,6 +410,18 @@ CERVER_PRIVATE unsigned int http_custom_header_set_value (
 	const char *value, const size_t value_len
 );
 
+/**
+ * @internal
+ * @brief Returns whether a listener serves an endpoint, with its resolved settings.
+ *
+ * @param[in] endpoint the endpoint of a compiled tree, it must not be NULL
+ * @param[in] listener the listener
+ * @return true if its groups did not set a listener, or if they set that one
+ */
+CERVER_HIDDEN bool http_endpoint_is_served (
+	const struct _HttpEndpoint *endpoint, const u32 listener
+);
+
 /** @internal @brief The response of the catch all route, created by the first HTTP cerver. */
 CERVER_HIDDEN HttpResponse *catch_all;
 
@@ -566,6 +583,72 @@ CERVER_HIDDEN int http_receive_reject (
 	HttpReceive *http_receive,
 	HttpResponse *response, const HttpReceiveStatus status
 );
+
+/**
+ * @internal
+ * @brief A listener that redirects its requests to https.
+ *
+ * @since 2.1b-30
+ */
+typedef struct HttpsRedirect {
+
+	/** @internal @brief The listener. */
+	u32 listener_id;
+	/** @internal @brief The start of every Location: https, the host and the port when it is not the default one. */
+	String *origin;
+	/** @internal @brief The one of another listener. */
+	struct HttpsRedirect *next;
+
+} HttpsRedirect;
+
+/**
+ * @internal
+ * @brief Checks that no listener with TLS redirects to https.
+ *
+ * @param[in] http_cerver the HttpCerver, before it starts
+ * @return 0 on success, 1 on error
+ * @since 2.1b-30
+ */
+CERVER_HIDDEN unsigned int http_cerver_init_https (const HttpCerver *http_cerver);
+
+/**
+ * @internal
+ * @brief Releases the redirects to https of every listener.
+ *
+ * @param[in,out] http_cerver the HttpCerver
+ * @since 2.1b-30
+ */
+CERVER_HIDDEN void http_cerver_https_redirects_delete (HttpCerver *http_cerver);
+
+/**
+ * @internal
+ * @brief Returns the redirect to https of the listener that accepted the connection of a request.
+ *
+ * @param[in] http_receive the receive
+ * @return the redirect, NULL when the listener does not have one
+ * @since 2.1b-30
+ */
+CERVER_HIDDEN const HttpsRedirect *http_receive_https_redirect (const HttpReceive *http_receive);
+
+/**
+ * @internal
+ * @brief Rejects a request with its redirect to https.
+ *
+ * @param[in,out] http_receive the receive, with the method and the url of its request
+ * @param[in] redirect the redirect of its listener
+ * @return always 1, like http_receive_reject ()
+ * @since 2.1b-30
+ */
+CERVER_HIDDEN int http_receive_reject_https (HttpReceive *http_receive, const HttpsRedirect *redirect);
+
+/**
+ * @internal
+ * @brief Returns the TLS of the connection of a request.
+ *
+ * @param[in] http_receive the receive
+ * @return the TLS, NULL when the connection does not use it
+ */
+CERVER_HIDDEN struct _TlsConnection *http_receive_tls (const HttpReceive *http_receive);
 
 /**
  * @internal

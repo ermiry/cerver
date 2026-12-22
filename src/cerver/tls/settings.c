@@ -64,13 +64,13 @@ const char *tls_failure_description (const TlsFailure failure) {
 
 void tls_counter_add (u64 *counter, const u64 value) {
 
-	(void) __atomic_add_fetch (counter, value, __ATOMIC_RELAXED);
+	(void) __atomic_add_fetch (counter, value, __ATOMIC_RELEASE);
 
 }
 
 static u64 tls_counter_get (const u64 *counter) {
 
-	return __atomic_load_n (counter, __ATOMIC_RELAXED);
+	return __atomic_load_n (counter, __ATOMIC_ACQUIRE);
 
 }
 
@@ -86,6 +86,7 @@ void tls_counters_copy (const TlsCounters *counters, TlsStats *stats) {
 	stats->ktls_send = tls_counter_get (&counters->stats.ktls_send);
 	stats->early_data_accepted = tls_counter_get (&counters->stats.early_data_accepted);
 	stats->early_data_rejected = tls_counter_get (&counters->stats.early_data_rejected);
+	// a reload counts its failure before itself: who sees the reload also sees that it failed
 	stats->reloads = tls_counter_get (&counters->stats.reloads);
 	stats->reload_failures = tls_counter_get (&counters->stats.reload_failures);
 	stats->ocsp_refreshes = tls_counter_get (&counters->stats.ocsp_refreshes);

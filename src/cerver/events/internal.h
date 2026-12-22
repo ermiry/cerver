@@ -386,6 +386,8 @@ typedef struct EventTimer {
 	u64 deadline;
 	/** @internal @brief The timer is in the wheel. */
 	bool armed;
+	/** @internal @brief The timer expired and the wheel has not reported it yet: it is out of its slot. */
+	bool expiring;
 	/** @internal @brief The owner of the timer. */
 	void *owner;
 	/**
@@ -410,6 +412,8 @@ typedef struct EventWheel {
 	u64 tick;
 	/** @internal @brief The timers that are armed. */
 	unsigned int armed;
+	/** @internal @brief The timers that expired and wait to be reported, a callback can remove them. */
+	EventTimer *expired;
 
 } EventWheel;
 
@@ -472,6 +476,25 @@ CERVER_PRIVATE int event_wheel_next (const EventWheel *wheel, const u64 now);
  * @return the milliseconds
  */
 CERVER_PRIVATE u64 event_clock_milliseconds (void);
+
+/**
+ * @internal
+ * @brief The seconds that are left until a deadline of the clock, rounded up: for what waits in seconds.
+ *
+ * @param[in] deadline the milliseconds of event_clock_milliseconds ()
+ * @return the seconds, at least 1 while there is some time left; 0 when the deadline passed
+ */
+CERVER_HIDDEN time_t event_clock_seconds_left (const u64 deadline);
+
+/**
+ * @internal
+ * @brief A deadline of the clock as a time of CLOCK_MONOTONIC: for what waits until a timespec.
+ *
+ * @param[in] deadline the milliseconds of event_clock_milliseconds (), 0 is no deadline
+ * @param[out] value where the time is written
+ * @return value, or NULL when there is no deadline
+ */
+CERVER_HIDDEN const struct timespec *event_clock_deadline_timespec (const u64 deadline, struct timespec *value);
 
 /** @} */
 
@@ -612,6 +635,27 @@ typedef struct EventLane {
 
 /**
  * @internal
+ * @brief A socket of a listener of the cerver where a loop accepts connections.
+ *
+ * @since 2.1b-30
+ */
+typedef struct EventListener {
+
+	/** @internal @brief Its source in the poller, that owns it. */
+	EventSource source;
+	/** @internal @brief Its position in the cerver, see cerver_listener_add (). */
+	u32 id;
+	/** @internal @brief The socket, -1 without one. */
+	int fd;
+	/** @internal @brief The loop closes #fd when it stops accepting (the first loop uses the sockets of its cerver). */
+	bool owned;
+	/** @internal @brief It was reported in the current step: its connections are accepted after the rest is handled. */
+	bool ready;
+
+} EventListener;
+
+/**
+ * @internal
  * @brief An event loop.
  *
  * Only its thread uses it, except the queue of completed connections (with its mutex), the wake up and the
@@ -645,15 +689,18 @@ typedef struct EventLoop {
 	/** @internal @brief The lanes in use: one more than the last lane with a dispatcher. */
 	unsigned int n_lanes;
 
-	/** @internal @brief The socket that accepts connections. */
-	EventSource listen;
-	/** @internal @brief The fd of #listen, -1 without one. */
-	int listen_fd;
-	/** @internal @brief The loop closes #listen_fd when it stops accepting (the first loop uses the socket of its cerver). */
-	bool listen_owned;
 	/**
 	 * @internal
-	 * @brief When the loop arms #listen again after a backoff, in the milliseconds of its clock; 0 while it accepts.
+	 * @brief The sockets that accept connections, one for each listener of the cerver, in the position of its id.
+	 *
+	 * @since 2.1b-30
+	 */
+	EventListener *listeners;
+	/** @internal @brief How many #listeners. */
+	u32 n_listeners;
+	/**
+	 * @internal
+	 * @brief When the loop arms its #listeners again after a backoff, in the milliseconds of its clock; 0 while it accepts.
 	 *
 	 * @since 2.1b-19
 	 */
@@ -833,11 +880,14 @@ CERVER_PRIVATE void event_loop_set_clock (EventLoop *loop, u64 (*clock) (void));
  * @brief Makes the loop accept the connections of a listening socket.
  *
  * @param[in,out] loop the loop
+ * @param[in] listener_id the listener of the cerver, without a socket in the loop yet
  * @param[in] listen_fd a non blocking socket that listens
  * @param[in] owned the loop closes it when it stops accepting
  * @return 0 on success, 1 on error
  */
-CERVER_PRIVATE unsigned int event_loop_listen (EventLoop *loop, const int listen_fd, const bool owned);
+CERVER_PRIVATE unsigned int event_loop_listen (
+	EventLoop *loop, const u32 listener_id, const int listen_fd, const bool owned
+);
 
 /**
  * @internal
@@ -846,10 +896,11 @@ CERVER_PRIVATE unsigned int event_loop_listen (EventLoop *loop, const int listen
  * @param[in,out] loop the loop, the caller is its thread
  * @param[in] fd a non blocking socket; the loop owns it from now on
  * @param[in] address the address of its peer
+ * @param[in] listener_id the listener that accepted it, that decides whether it uses TLS
  * @return 0 on success, 1 on error (the socket was closed)
  */
 CERVER_PRIVATE unsigned int event_loop_adopt (
-	EventLoop *loop, const int fd, const struct sockaddr_storage *address
+	EventLoop *loop, const int fd, const struct sockaddr_storage *address, const u32 listener_id
 );
 
 /**
@@ -1184,8 +1235,18 @@ typedef struct EventLoopGroup {
 /** @internal @brief The milliseconds between two checks of the loops by the thread that waits for them. */
 #define EVENT_LOOP_GROUP_POLL				(1 << 2)
 
-/** @internal @brief The milliseconds that the loops get to end the connections that a drain rejected at its deadline. */
+/**
+ * @internal
+ * @brief The milliseconds that the loops get to end the connections that a drain rejected: they are kept at the end
+ * of its deadline, or one part in #EVENT_LOOP_GROUP_REJECT_SHARE of what is left of it when that is shorter.
+ */
 #define EVENT_LOOP_GROUP_REJECT_GRACE		(1 << 11)
+
+/** @internal @brief The parts of what is left of a short deadline, one of them is kept for the rejection. */
+#define EVENT_LOOP_GROUP_REJECT_SHARE		2
+
+/** @internal @brief The deadline of a drain of the loops that waits without a limit. */
+#define EVENT_LOOP_GROUP_NO_DEADLINE		0
 
 /**
  * @internal
@@ -1205,14 +1266,18 @@ CERVER_HIDDEN u8 event_loop_group_run (struct _Cerver *cerver);
  * @brief The first part of the drain of the loops, before the thpool is drained: they stop accepting and it waits
  * until every request that they are reading went to the thpool or ended.
  *
- * With reject, and when the timeout ends, the requests that have not gone to the thpool are answered with 503.
+ * With reject, and when only the time that is kept for the rejection is left of the deadline (the grace,
+ * #EVENT_LOOP_GROUP_REJECT_GRACE, or a part of a shorter deadline), the requests that have not gone to the thpool
+ * are answered with 503 or closed until the deadline. A deadline that already passed
+ * checks the loops, rejects and checks them again, without waiting.
  *
  * @param[in,out] group the group
  * @param[in] reject the drain policy rejects what is not running
- * @param[in] timeout the seconds to wait, 0 waits until they end
+ * @param[in] deadline the milliseconds of event_clock_milliseconds () when the drain ends,
+ * #EVENT_LOOP_GROUP_NO_DEADLINE waits until they end
  * @return true when no loop has a request that is not in the thpool
  */
-CERVER_HIDDEN bool event_loop_group_quiesce (EventLoopGroup *group, const bool reject, const time_t timeout);
+CERVER_HIDDEN bool event_loop_group_quiesce (EventLoopGroup *group, const bool reject, const u64 deadline);
 
 /**
  * @internal
@@ -1220,10 +1285,11 @@ CERVER_HIDDEN bool event_loop_group_quiesce (EventLoopGroup *group, const bool r
  * connections and their threads are joined.
  *
  * @param[in,out] group the group
- * @param[in] timeout the seconds to wait, 0 waits until they end
+ * @param[in] deadline the milliseconds of event_clock_milliseconds () when the drain ends, one that passed only
+ * checks them, #EVENT_LOOP_GROUP_NO_DEADLINE waits until they end
  * @return true when every loop ended
  */
-CERVER_HIDDEN bool event_loop_group_finish (EventLoopGroup *group, const time_t timeout);
+CERVER_HIDDEN bool event_loop_group_finish (EventLoopGroup *group, const u64 deadline);
 
 /**
  * @internal
