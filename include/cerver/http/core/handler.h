@@ -95,8 +95,11 @@ typedef enum HttpReceiveDispatch {
 	/** @brief A redirect of the path. */
 	HTTP_RECEIVE_DISPATCH_REDIRECT				= 5,
 
+	/** @brief The 404 of a route that is only served in other listeners. */
+	HTTP_RECEIVE_DISPATCH_NOT_FOUND				= 6,
+
 	/** @brief The number of dispatches, the first value that is not valid. */
-	HTTP_RECEIVE_DISPATCH_MAX					= 6
+	HTTP_RECEIVE_DISPATCH_MAX					= 7
 
 } HttpReceiveDispatch;
 
@@ -404,6 +407,8 @@ CERVER_EXPORT bool http_receive_is_head (
 
 /**
  * @brief Returns the methods that the path of a request accepts, the value of the Allow header.
+ *
+ * They are only the ones that the listener of the request serves (see http_group_set_listener ()).
  *
  * @param[in] http_receive the receive
  * @return the methods, NULL if the path did not match any route or for a NULL receive
