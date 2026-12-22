@@ -1364,6 +1364,50 @@ static void test_listeners_hsts (const TestCertificates *certificates) {
 
 #pragma endregion
 
+static void listeners_check_route (
+	const ListenersServer *server, const RawTlsOptions *options, const char *path, const bool plain
+) {
+
+	char request[LISTENERS_NAME_SIZE] = { 0 };
+	(void) snprintf (request, sizeof (request), "GET /%s HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n", path);
+
+	char response[LISTENERS_RESPONSE_SIZE] = { 0 };
+	listeners_plain (listeners_port (server, CERVER_LISTENER_MAIN), request, response);
+	listeners_check_contains (response, plain ? "HTTP/1.1 200" : "HTTP/1.1 404");
+
+	(void) memset (response, 0, sizeof (response));
+	listeners_secure (listeners_port (server, 1), options, request, response);
+	listeners_check_contains (response, plain ? "HTTP/1.1 404" : "HTTP/1.1 200");
+
+}
+
+// the routes of the port in clear text do not exist in the one with TLS, and the other way around
+static void test_listeners_routes (const TestCertificates *certificates) {
+
+	ListenersServer *server = listeners_create (1);
+	test_check_unsigned_eq (cerver_listener_set_tls (
+		server->cerver, 1, listeners_settings (certificates->server_chain, certificates->server_key)
+	), 0, NULL);
+
+	HttpCerver *http_cerver = (HttpCerver *) server->cerver->cerver_data;
+	HttpGroup *plain = http_cerver_group_create (http_cerver, "");
+	http_group_set_listener (plain, CERVER_LISTENER_MAIN);
+	(void) http_group_get (plain, "plain", listeners_hello);
+
+	HttpGroup *secure = http_cerver_group_create (http_cerver, "");
+	http_group_set_listener (secure, 1);
+	(void) http_group_get (secure, "secure", listeners_hello);
+
+	listeners_start (server);
+
+	const RawTlsOptions options = listeners_options (certificates);
+	listeners_check_route (server, &options, "plain", true);
+	listeners_check_route (server, &options, "secure", false);
+
+	listeners_stop (server);
+
+}
+
 static void listeners_tests (
 	const TestCertificates *certificates, const CerverHandlerType handler_type, const unsigned int loops
 ) {
@@ -1387,6 +1431,7 @@ static void listeners_tests (
 	test_listeners_reload_threads (certificates);
 	test_listeners_redirect (certificates);
 	test_listeners_hsts (certificates);
+	test_listeners_routes (certificates);
 
 }
 

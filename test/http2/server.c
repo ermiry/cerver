@@ -19,12 +19,14 @@
 
 #include <cerver/core/cerver.h>
 #include <cerver/core/end.h>
+#include <cerver/core/listener.h>
 #include <cerver/core/start.h>
 
 #include <cerver/http/core/handler.h>
 #include <cerver/http/core/http.h>
 #include <cerver/http/core/limits.h>
 #include <cerver/http/core/routes.h>
+#include <cerver/http/core/settings.h>
 #include <cerver/http/http2/frame.h>
 #include <cerver/http/http2/hpack.h>
 #include <cerver/http/http2/http2.h>
@@ -2740,6 +2742,112 @@ static void server_test_tls (const TestCertificates *certificates) {
 
 }
 
+static void server_test_check_route (
+	Http2TestClient *client, const u32 stream_id, const char *path, const unsigned int expected
+) {
+
+	Http2TestResponse response;
+	http2_client_get (client, stream_id, path, &response);
+	test_check_unsigned_eq (response.status, expected, path);
+	http2_client_response_end (&response);
+
+}
+
+// the streams of a connection only find the routes of the listener that accepted it
+static void server_test_listeners_routes (const TestCertificates *certificates) {
+
+	ServerTest *server = server_test_create (NULL, NULL);
+
+	test_check_unsigned_eq (cerver_listener_add (server->cerver, test_address (), 0, NULL), 0, NULL);
+	test_check_unsigned_eq (cerver_listener_set_tls (server->cerver, 1, server_test_tls_settings (certificates)), 0, NULL);
+
+	HttpGroup *plain = http_cerver_group_create (server->http_cerver, "");
+	http_group_set_listener (plain, CERVER_LISTENER_MAIN);
+	(void) http_group_get (plain, "plain", server_test_json_handler);
+
+	HttpGroup *secure = http_cerver_group_create (server->http_cerver, "");
+	http_group_set_listener (secure, 1);
+	(void) http_group_get (secure, "secure", server_test_json_handler);
+
+	server_test_run (server);
+
+	Http2TestClient client;
+	http2_client_connect (&client, server->port);
+	server_test_check_route (&client, 1, "/plain", 200);
+	server_test_check_route (&client, 3, "/secure", 404);
+	http2_client_close (&client);
+
+	const u16 port = cerver_listener_get_port (server->cerver, 1);
+	(void) close (raw_connect (port));
+
+	http2_client_open_tls (
+		&client, server_test_tls_connect (port, certificates, server_test_alpn_both, sizeof (server_test_alpn_both))
+	);
+	http2_client_start (&client, NULL, NULL, 0);
+	server_test_check_route (&client, 1, "/plain", 404);
+	server_test_check_route (&client, 3, "/secure", 200);
+	http2_client_close (&client);
+
+	test_check_unsigned_eq (server_test_wait_active (server, 0), 0, NULL);
+
+	server_test_stop (server);
+
+}
+
+// h2 with ALPN in the listener with its own TLS, and h2 with its preface in the one in clear text
+// and in another one that sends its clients to https
+static void server_test_listeners (const TestCertificates *certificates) {
+
+	ServerTest *server = server_test_create (NULL, NULL);
+	Cerver *cerver = server->cerver;
+
+	test_check_unsigned_eq (cerver_listener_add (cerver, test_address (), 0, NULL), 0, NULL);
+	test_check_unsigned_eq (cerver_listener_add (cerver, test_address (), 0, NULL), 0, NULL);
+	test_check_unsigned_eq (cerver_listener_set_tls (cerver, 1, server_test_tls_settings (certificates)), 0, NULL);
+	test_check_unsigned_eq (http_cerver_set_https_redirect (server->http_cerver, 2, "example.com", 0), 0, NULL);
+	test_check_unsigned_eq (http_cerver_set_hsts (server->http_cerver, 60, false, false), 0, NULL);
+
+	server_test_run (server);
+
+	(void) close (raw_connect (cerver_listener_get_port (cerver, 1)));
+
+	RawTls *raw = server_test_tls_connect (
+		cerver_listener_get_port (cerver, 1), certificates, server_test_alpn_both, sizeof (server_test_alpn_both)
+	);
+
+	Http2TestClient client;
+	Http2TestResponse response;
+	http2_client_open_tls (&client, raw);
+	http2_client_start (&client, NULL, NULL, 0);
+	http2_client_get (&client, 1, "/json", &response);
+	test_check_unsigned_eq (response.status, 200, NULL);
+	test_check_str_eq (http2_client_response_field (&response, "strict-transport-security"), "max-age=60", NULL);
+	http2_client_response_end (&response);
+	http2_client_close (&client);
+
+	http2_client_connect (&client, server->port);
+	http2_client_get (&client, 1, "/json", &response);
+	test_check_unsigned_eq (response.status, 200, NULL);
+	test_check_null_ptr (http2_client_response_field (&response, "strict-transport-security"));
+	http2_client_response_end (&response);
+	http2_client_close (&client);
+
+	// each stream has its own redirect, and none of them ends the connection
+	http2_client_connect (&client, cerver_listener_get_port (cerver, 2));
+	for (u32 stream_id = 1; stream_id < 6; stream_id += 2) {
+		http2_client_get (&client, stream_id, "/json?a=b", &response);
+		test_check_unsigned_eq (response.status, 308, NULL);
+		test_check_str_eq (http2_client_response_field (&response, "location"), "https://example.com/json?a=b", NULL);
+		http2_client_response_end (&response);
+	}
+	http2_client_close (&client);
+
+	test_check_unsigned_eq (server_test_wait_active (server, 0), 0, NULL);
+
+	server_test_stop (server);
+
+}
+
 // the cervers that can not serve what they were asked for do not start
 static void test_server_start_guards (void) {
 
@@ -2750,12 +2858,21 @@ static void test_server_start_guards (void) {
 	test_certificates_create (&certificates);
 
 	server_test_tls (&certificates);
+	server_test_listeners (&certificates);
+	server_test_listeners_routes (&certificates);
 
 	// h2 in the own ALPN of a cerver that does not serve HTTP/2
 	Cerver *cerver = server_test_cerver (server_test_port++, CERVER_HANDLER_TYPE_THREADS, false);
 	TlsSettings *settings = server_test_tls_settings (&certificates);
 	test_check_unsigned_eq (tls_settings_set_alpn (settings, server_test_own_alpn), 0, NULL);
 	test_check_unsigned_eq (cerver_set_tls (cerver, settings), 0, NULL);
+	server_test_check_start_fails (cerver);
+
+	// nor in the one of a listener
+	cerver = server_test_cerver (server_test_port++, CERVER_HANDLER_TYPE_THREADS, false);
+	settings = server_test_tls_settings (&certificates);
+	test_check_unsigned_eq (tls_settings_set_alpn (settings, server_test_own_alpn), 0, NULL);
+	test_check_unsigned_eq (cerver_listener_set_tls (cerver, CERVER_LISTENER_MAIN, settings), 0, NULL);
 	server_test_check_start_fails (cerver);
 
 	test_certificates_delete (&certificates);
