@@ -38,6 +38,9 @@ CERVER_EXPORT void http_cerver_set_main_route (
  *
  * @param[in,out] http_cerver the HttpCerver
  * @param[in] route the route, the HttpCerver owns it from now on; NULL is ignored
+ * @deprecated The first routes API is deprecated in the 2.1: a web cerver with routes registered here logs a
+ * warning with their number each time that it starts. The routes go in groups (http_cerver_group_create (),
+ * http_group_route_add ()); the first routes API is removed in a later 2.x.
  */
 CERVER_EXPORT void http_cerver_route_register (
 	HttpCerver *http_cerver, HttpRoute *route
