@@ -69,6 +69,8 @@ run_backends ./test/bin/http
 
 run_backends ./test/bin/websockets
 
+run ./test/bin/compression
+
 run ./test/bin/json
 
 run ./test/bin/jwt
