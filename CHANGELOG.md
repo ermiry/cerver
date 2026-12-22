@@ -59,3 +59,4 @@
 - Added the test of the headers of responses that never end
 - Added the test of the handshakes that a server never ends
 - Added a faults test of the partial frame that a tunnel sends
+- Waiting for the cut of a response as long as the sends wait
