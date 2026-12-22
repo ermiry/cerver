@@ -18,6 +18,8 @@
 #include "cerver/core/listener.h"
 #include "cerver/network/network.h"
 
+#include "cerver/tls/internal.h"
+
 #include "cerver/utils/log.h"
 
 #pragma region main
@@ -43,6 +45,9 @@ static CerverListener *cerver_listener_create (
 		listener->sock = -1;
 		listener->port = port;
 		listener->any_address = !address;
+
+		listener->tls.own = NULL;
+		listener->tls.disabled = false;
 
 		if (address) {
 			(void) snprintf (listener->bind_address, CERVER_BIND_ADDRESS_SIZE, "%s", address);
@@ -122,7 +127,10 @@ void cerver_listeners_delete (Cerver *cerver) {
 
 	while (listener) {
 		CerverListener *next = listener->next;
+
+		cerver_tls_delete (listener->tls.own);
 		free (listener);
+
 		listener = next;
 	}
 

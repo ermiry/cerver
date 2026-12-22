@@ -35,6 +35,8 @@
 #include "cerver/threads/thpool.h"
 #include "cerver/threads/thread.h"
 
+#include "cerver/tls/cerver.h"
+
 #include "cerver/utils/histogram.h"
 
 /**
@@ -585,6 +587,12 @@ struct _Cerver {
 	 * @since 1.9.6
 	 */
 	u64 accepted_connections;
+
+	/**
+	 * @brief What the main listener does with TLS, see cerver_listener_set_tls ().
+	 * @since 2.1b-30
+	 */
+	CerverListenerTls listener_tls;
 
 };
 

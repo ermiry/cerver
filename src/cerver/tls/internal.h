@@ -54,6 +54,9 @@ extern "C" {
 /** @internal @brief The size of the reason of an error of a context. */
 #define TLS_ERROR_SIZE						512
 
+/** @internal @brief The size of the name of the listener of a TLS in the logs: 2^5. */
+#define CERVER_TLS_LABEL_SIZE				32
+
 /** @internal @brief The size of a destination of a client: a host, `:` and a port. */
 #define TLS_DESTINATION_SIZE				320
 
@@ -256,10 +259,19 @@ typedef enum TlsHandshakeStep {
 
 /**
  * @internal
- * @brief The TLS of a cerver: its settings, its current context and the threads of its handshakes and of its
- * maintenance (the reloads, OCSP).
+ * @brief The TLS of a cerver or of one of its listeners: its settings, its current context and the threads of its
+ * handshakes and of its maintenance (the reloads, OCSP).
  */
 typedef struct _CerverTls {
+
+	/**
+	 * @internal
+	 * @brief The listener that it belongs to, as the logs write it after the name of the cerver; empty for the one of
+	 * the cerver.
+	 *
+	 * @since 2.1b-30
+	 */
+	char label[CERVER_TLS_LABEL_SIZE];
 
 	/** @internal @brief The settings, owned. */
 	TlsSettings *settings;
@@ -679,8 +691,8 @@ CERVER_HIDDEN void cerver_tls_delete (void *tls_ptr);
 
 /**
  * @internal
- * @brief Makes the context of a cerver with TLS and starts the threads of its handshakes and of its maintenance;
- * called by cerver_start ().
+ * @brief Makes the contexts of a cerver and of its listeners with TLS and starts the threads of their handshakes and
+ * of their maintenance; called by cerver_start ().
  *
  * @param[in,out] cerver the cerver
  * @retval 0 started, or the cerver has no TLS
@@ -695,6 +707,17 @@ CERVER_HIDDEN u8 cerver_tls_start (struct _Cerver *cerver);
  * @param[in,out] cerver the cerver
  */
 CERVER_HIDDEN void cerver_tls_end (struct _Cerver *cerver);
+
+/**
+ * @internal
+ * @brief Returns the TLS that a listener uses: its own or the one of its cerver.
+ *
+ * @param[in] cerver the cerver
+ * @param[in] listener_id the listener
+ * @return the TLS, NULL when the listener does not use it or does not exist
+ * @since 2.1b-30
+ */
+CERVER_HIDDEN CerverTls *cerver_listener_tls (const struct _Cerver *cerver, const u32 listener_id);
 
 /**
  * @internal

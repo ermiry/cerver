@@ -216,6 +216,9 @@ Cerver *cerver_new (void) {
 		cerver->n_listeners = 0;
 		cerver->listening_port = 0;
 		cerver->accepted_connections = 0;
+
+		cerver->listener_tls.own = NULL;
+		cerver->listener_tls.disabled = false;
 	}
 
 	return cerver;
@@ -282,6 +285,7 @@ void cerver_delete (void *ptr) {
 		admin_cerver_delete (cerver->admin);
 
 		cerver_tls_delete (cerver->tls);
+		cerver_tls_delete (cerver->listener_tls.own);
 
 		for (unsigned int i = 0; i < CERVER_MAX_EVENTS; i++)
 			if (cerver->events[i]) cerver_event_delete (cerver->events[i]);
