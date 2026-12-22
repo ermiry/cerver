@@ -9,9 +9,9 @@
 #include "cerver/client/client.h"
 #include "cerver/packets/packets.h"
 
+#include "cerver/crypto/hash.h"
 #include "cerver/crypto/random.h"
 
-#include "cerver/utils/sha256.h"
 #include "cerver/utils/utils.h"
 
 SessionData *session_data_new (
@@ -46,7 +46,7 @@ void *session_default_generate_id (const void *session_data) {
 		u8 random_bytes[SESSION_ID_RANDOM_BYTES] = { 0 };
 		if (cerver_crypto_random_bytes (random_bytes, SESSION_ID_RANDOM_BYTES)) {
 			retval = (char *) malloc (SESSION_ID_LENGTH + 1);
-			if (retval) sha256_hash_to_string (retval, random_bytes);
+			if (retval) (void) cerver_crypto_hex (retval, random_bytes, SESSION_ID_RANDOM_BYTES);
 		}
 	}
 
