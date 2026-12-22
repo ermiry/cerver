@@ -16,6 +16,7 @@
 #include <cerver/connection/end.h>
 #include <cerver/core/cerver.h>
 #include <cerver/core/end.h>
+#include <cerver/core/listener.h>
 #include <cerver/files/files.h>
 #include <cerver/handler/handler.h>
 
@@ -660,6 +661,9 @@ static void test_receive_limits_reset (HttpCerver *http_cerver) {
 
 #pragma region feed
 
+// the listener of the connections of the requests
+static u32 receive_listener = CERVER_LISTENER_MAIN;
+
 // a piece is copied to a buffer of its exact size, so the sanitizers catch any read past it
 static void test_receive_feed_piece (
 	HttpReceive *http_receive, const char *piece, const size_t piece_len
@@ -716,6 +720,7 @@ static void test_receive_feed (
 	test_check_ptr (connection);
 	connection->socket->sock_fd = fds[TEST_RECEIVE_SERVER];
 	connection->active = true;
+	connection->listener = receive_listener;
 
 	CerverReceive cerver_receive;
 	(void) memset (&cerver_receive, 0, sizeof (CerverReceive));
@@ -3251,6 +3256,258 @@ static void test_receive_preflight_long_headers (Cerver *cerver) {
 
 #pragma endregion
 
+#pragma region listeners
+
+#define TEST_RECEIVE_LISTENER_NOT_FOUND		"custom not found"
+
+// the listener where the internal routes are served
+static u32 internal_listener = CERVER_LISTENER_MAIN;
+
+static void test_receive_listeners_not_found (
+	const HttpReceive *http_receive, const HttpRequest *request
+) {
+
+	(void) request;
+
+	HttpResponse *response = http_response_create_json_key_value (
+		HTTP_STATUS_NOT_FOUND, "error", TEST_RECEIVE_LISTENER_NOT_FOUND
+	);
+
+	(void) http_response_send (response, http_receive);
+	http_response_delete (response);
+
+}
+
+static Cerver *test_receive_listeners_create (void) {
+
+	Cerver *cerver = cerver_create_web ("test-receive-listeners", 8080, 2);
+	test_check_ptr (cerver);
+
+	test_check_unsigned_eq (cerver_listener_add (cerver, NULL, 8081, &internal_listener), 0, NULL);
+
+	HttpCerver *http_cerver = (HttpCerver *) cerver->cerver_data;
+
+	HttpGroup *internal = http_cerver_group_create (http_cerver, "internal");
+	http_group_set_listener (internal, internal_listener);
+	http_group_set_auth (internal, HTTP_ROUTE_AUTH_TYPE_CUSTOM);
+	http_group_set_authentication_handler (internal, test_receive_authentication_handler);
+	test_check_ptr (http_group_get (internal, "metrics", test_receive_echo_handler));
+	test_check_ptr (http_group_get (internal, "metrics.json", test_receive_echo_handler));
+	test_check_ptr (http_group_post (internal, "metrics", test_receive_echo_handler));
+
+	HttpGroup *shared = http_cerver_group_create (http_cerver, "shared");
+	test_check_ptr (http_group_get (shared, "", test_receive_echo_handler));
+	test_check_ptr (http_group_get (shared, "*path", test_receive_echo_handler));
+	test_check_ptr (http_group_post (shared, "report.json", test_receive_echo_handler));
+
+	HttpGroup *shared_internal = http_cerver_group_create (http_cerver, "shared");
+	http_group_set_listener (shared_internal, internal_listener);
+	test_check_ptr (http_group_post (shared_internal, "", test_receive_echo_handler));
+	test_check_ptr (http_group_post (shared_internal, "metrics", test_receive_echo_handler));
+	test_check_ptr (http_group_get (shared_internal, "report.json", test_receive_echo_handler));
+	test_check_ptr (http_group_route_add (shared_internal, REQUEST_METHOD_HEAD, "", test_receive_echo_handler));
+
+	// the same path with its CORS only in one listener
+	HttpGroup *cors = http_cerver_group_create (http_cerver, "cors");
+	test_check_ptr (http_group_get (cors, "", test_receive_echo_handler));
+
+	HttpGroup *cors_internal = http_cerver_group_create (http_cerver, "cors");
+	http_group_set_listener (cors_internal, internal_listener);
+	http_group_set_cors (cors_internal, true);
+	test_check_ptr (http_group_post (cors_internal, "", test_receive_echo_handler));
+
+	HttpGroup *preflight = http_cerver_group_create (http_cerver, "preflight");
+	http_group_set_cors (preflight, true);
+	test_check_ptr (http_group_get (preflight, "", test_receive_echo_handler));
+
+	HttpGroup *preflight_internal = http_cerver_group_create (http_cerver, "preflight");
+	http_group_set_listener (preflight_internal, internal_listener);
+	test_check_ptr (http_group_post (preflight_internal, "", test_receive_echo_handler));
+
+	(void) http_cerver_add_origin_to_whitelist (http_cerver, TEST_RECEIVE_ALLOWED_ORIGIN);
+
+	(void) http_cerver_static_path_add (http_cerver, TEST_RECEIVE_STATIC_PATH);
+
+	test_check_unsigned_eq (http_cerver_init (http_cerver), 0, NULL);
+
+	return cerver;
+
+}
+
+// a request with the token that test_receive_authentication_handler () takes
+static void test_receive_listeners_case (
+	Cerver *cerver, const char *name, const u32 listener,
+	const char *line, const char *status, const unsigned int n_handled
+) {
+
+	char request[TEST_RECEIVE_PATH_SIZE] = { 0 };
+	(void) snprintf (
+		request, TEST_RECEIVE_PATH_SIZE,
+		"%s HTTP/1.1\r\nHost: localhost:8080\r\nAuthorization: %s\r\nContent-Length: 4\r\n\r\ndata",
+		line, valid_authorization
+	);
+
+	receive_listener = listener;
+	test_receive_whole_case (cerver, name, request);
+	receive_listener = CERVER_LISTENER_MAIN;
+
+	test_receive_expect (test_receive_status_is (status));
+	test_receive_expect (observed.n_handled == n_handled);
+
+}
+
+// a route of another listener is always answered with 404, never with the catch all route,
+// before its authentication and whatever the method
+static void test_receive_listeners_hidden (Cerver *cerver, const char *body) {
+
+	static const char *const lines[] = {
+		"GET /internal/metrics", "HEAD /internal/metrics", "POST /internal/metrics", "OPTIONS /internal/metrics",
+		"DELETE /internal/metrics", "GET /internal/metrics/", "GET /internal/metrics.json"
+	};
+
+	for (size_t idx = 0; idx < (sizeof (lines) / sizeof (lines[0])); idx++) {
+		test_receive_listeners_case (cerver, lines[idx], CERVER_LISTENER_MAIN, lines[idx], "404", 0);
+		test_receive_expect (observed.n_authentications == 0);
+		test_receive_expect (strstr (result.response, "Allow:") == NULL);
+		if (strncmp (lines[idx], "HEAD", strlen ("HEAD"))) {
+			test_receive_expect (strstr (result.response, body) != NULL);
+		}
+	}
+
+}
+
+static void test_receive_listeners_served (Cerver *cerver) {
+
+	test_receive_listeners_case (
+		cerver, "a route in its listener", internal_listener, "GET /internal/metrics", "200", 1
+	);
+	test_receive_expect (observed.n_authentications == 1);
+
+	test_receive_listeners_case (
+		cerver, "the options of a route in its listener", internal_listener, "OPTIONS /internal/metrics", "204", 0
+	);
+	test_receive_expect (strstr (result.response, "Allow: GET, HEAD, POST, OPTIONS") != NULL);
+
+	// a path that no listener serves keeps the catch all route
+	test_receive_listeners_case (
+		cerver, "a path without a route", CERVER_LISTENER_MAIN, "GET /missing", "200", 0
+	);
+	test_receive_expect (strstr (result.response, catch_all_message) != NULL);
+
+}
+
+// a path with a method in each listener
+static void test_receive_listeners_methods (Cerver *cerver) {
+
+	HttpCerver *http_cerver = (HttpCerver *) cerver->cerver_data;
+
+	test_receive_listeners_case (cerver, "a shared path", CERVER_LISTENER_MAIN, "GET /shared", "200", 1);
+	test_receive_listeners_case (cerver, "a shared path in the other", internal_listener, "GET /shared", "200", 1);
+	test_receive_listeners_case (cerver, "its method", internal_listener, "POST /shared", "200", 1);
+	test_receive_listeners_case (cerver, "a hidden method", CERVER_LISTENER_MAIN, "POST /shared", "404", 0);
+
+	test_receive_listeners_case (cerver, "the options of a listener", CERVER_LISTENER_MAIN, "OPTIONS /shared", "204", 0);
+	test_receive_expect (strstr (result.response, "Allow: GET, HEAD, OPTIONS\r\n") != NULL);
+
+	// the HEAD of the GET that is served, where its own endpoint is hidden
+	test_receive_listeners_case (cerver, "a hidden HEAD", CERVER_LISTENER_MAIN, "HEAD /shared", "200", 1);
+	test_receive_listeners_case (cerver, "the HEAD of a listener", internal_listener, "HEAD /shared", "200", 1);
+
+	// the wildcard is used where the route is hidden, and it does not have that method
+	test_receive_listeners_case (cerver, "a wildcard", CERVER_LISTENER_MAIN, "GET /shared/metrics", "200", 1);
+	test_receive_listeners_case (
+		cerver, "a wildcard without the method", CERVER_LISTENER_MAIN, "POST /shared/metrics", "404", 0
+	);
+
+	// a file that no static path has
+	test_receive_listeners_case (
+		cerver, "a hidden method with an extension", CERVER_LISTENER_MAIN, "GET /shared/report.json", "404", 0
+	);
+
+	http_cerver_set_method_not_allowed (http_cerver, true);
+	test_receive_listeners_case (
+		cerver, "a hidden method with an extension that is not allowed", CERVER_LISTENER_MAIN,
+		"GET /shared/report.json", "405", 0
+	);
+	test_receive_expect (strstr (result.response, "Allow: POST, OPTIONS\r\n") != NULL);
+	test_receive_listeners_case (cerver, "a method that is not allowed", CERVER_LISTENER_MAIN, "POST /shared", "405", 0);
+	test_receive_expect (strstr (result.response, "Allow: GET, HEAD, OPTIONS\r\n") != NULL);
+	test_receive_listeners_case (
+		cerver, "a hidden route is not a method", CERVER_LISTENER_MAIN, "DELETE /internal/metrics", "404", 0
+	);
+	http_cerver_set_method_not_allowed (http_cerver, false);
+
+}
+
+// a preflight request with the methods that it has to answer, NULL when the path has no CORS in the listener
+static void test_receive_listeners_preflight (
+	Cerver *cerver, const char *name, const u32 listener, const char *path, const char *methods
+) {
+
+	char request[TEST_RECEIVE_PATH_SIZE] = { 0 };
+	(void) snprintf (
+		request, TEST_RECEIVE_PATH_SIZE,
+		"OPTIONS %s HTTP/1.1\r\nHost: localhost:8080\r\nOrigin: %s\r\n"
+		"Access-Control-Request-Method: GET\r\n\r\n",
+		path, TEST_RECEIVE_ALLOWED_ORIGIN
+	);
+
+	receive_listener = listener;
+	test_receive_whole_case (cerver, name, request);
+	receive_listener = CERVER_LISTENER_MAIN;
+
+	test_receive_expect (test_receive_status_is ("204"));
+
+	const char *header = strstr (result.response, "Access-Control-Allow-Methods: ");
+	test_receive_expect ((header != NULL) == (methods != NULL));
+	if (header && methods) test_receive_expect (strstr (header, methods) != NULL);
+
+}
+
+// the CORS of a path are the ones of the endpoints that the listener serves, with only their methods
+static void test_receive_listeners_cors (Cerver *cerver) {
+
+	test_receive_listeners_preflight (cerver, "a hidden CORS", CERVER_LISTENER_MAIN, "/cors", NULL);
+	test_receive_listeners_preflight (
+		cerver, "the CORS of a listener", internal_listener, "/cors", "Methods: GET, HEAD, POST, OPTIONS\r\n"
+	);
+
+	test_receive_listeners_preflight (
+		cerver, "the methods of a listener", CERVER_LISTENER_MAIN, "/preflight", "Methods: GET, HEAD, OPTIONS\r\n"
+	);
+	test_receive_listeners_preflight (
+		cerver, "the methods of the other", internal_listener, "/preflight", "Methods: GET, HEAD, POST, OPTIONS\r\n"
+	);
+
+}
+
+static void test_receive_listeners (void) {
+
+	Cerver *cerver = test_receive_listeners_create ();
+	HttpCerver *http_cerver = (HttpCerver *) cerver->cerver_data;
+
+	test_receive_listeners_hidden (cerver, "Not found!");
+	test_receive_listeners_served (cerver);
+	test_receive_listeners_methods (cerver);
+	test_receive_listeners_cors (cerver);
+
+	// a hidden route is not redirected
+	http_cerver_set_trailing_slash (http_cerver, HTTP_TRAILING_SLASH_REDIRECT);
+	test_receive_listeners_hidden (cerver, "Not found!");
+	test_receive_listeners_case (
+		cerver, "a redirect in its listener", internal_listener, "GET /internal/metrics/", "308", 0
+	);
+	http_cerver_set_trailing_slash (http_cerver, HTTP_TREE_DEFAULT_TRAILING_SLASH);
+
+	http_cerver_set_not_found_route (http_cerver, test_receive_listeners_not_found);
+	test_receive_listeners_hidden (cerver, TEST_RECEIVE_LISTENER_NOT_FOUND);
+
+	(void) cerver_teardown (cerver);
+
+}
+
+#pragma endregion
+
 void http_tests_receive (void) {
 
 	(void) printf ("Testing HTTP receive...\n");
@@ -3306,6 +3563,8 @@ void http_tests_receive (void) {
 
 	test_receive_static_custom_authentication ();
 	test_receive_static_bearer_authentication ();
+
+	test_receive_listeners ();
 
 	test_receive_arena_delete ();
 	test_receive_files_delete ();
