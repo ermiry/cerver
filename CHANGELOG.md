@@ -1,39 +1,36 @@
 ## General
-- Updated the third party code with sha-2 & fastbase64 out
-- Updated the roadmap and the CLAUDE.md for the 3.0b-17
-- Added the changes of the 3.0b-17 to the incompatibilities
+- Removed a suppression that scan-build does not find now
+- Building the images of the tests with cerver's compression
+- Running the CI with cerver's compression & the zlib oracle
+- Added the values & the methods from zlib to thirdparty.md
+- Updated the README with the own compression of cerver
+- Updated the roadmap and the CLAUDE.md for the 3.0b-18
+- Added the changes of this 3.0b-18 to the incompatibilities
 
-## Crypto
-- Added the SHA-1 & the SHA-256 of cerver & their kernels
-- Removed the SHA-1 from the provider of the cryptography
+## Compression
+- Added both headers, the constants & the tables of deflate
+- Added the inflate of cerver, with the limit of its output size
+- Added the lengths & the codes of the Huffman of a deflate
+- Added the search of the longest match along a hash chain
+- Added the blocks of deflate: stored, fixed or with its codes
+- Added the deflate of cerver with its ten levels & its flushes
+- Added the gzip of cerver with its CRC-32 and the umbrella
 
-## Core
-- Using the hashes of cerver in the sessions & in the lobbies
-
-## Utils
-- Added the instructions of a processor for all of the kernels
-- Removed the SHA-256 of sha-2 with its header & its tests
-- Replaced the fastbase64 code with a strict base64 codec
-
-## Benchmarks
-- Measuring the base64 & hashes with each of their kernels
-- Measuring the base64 of cerver against all its competitors
-- Added the hashes of cerver against all of their competitors
-- Building all the competitors of the base64 & of the hashes
-- Added the arm64 results of base64 & hashes competitors
+## HTTP
+- Compressing the HTTP responses using the gzip of cerver
+- Using the inflate & the deflate of cerver in the WebSockets
+- Added a budget for all the memory of permessage-deflate
+- Fixed the messages that end in an empty last block for zlib
 
 ## Tests
-- Testing the hashes of cerver with each one of their kernels
-- Using the names of the base64 of cerver in all of the tests
-- Testing the base64 & base64url of cerver with each kernel
-- Added the conformance of the hashes with the NIST CAVP
-- Added the conformance of the base64 with the RFC 4648
-- Running the conformance of hashes & of base64 in the CI
-- Added a fuzzer of the hashes against each of their kernels
-- Added the fuzzer of the base64 against each of its kernels
-- Added a differential fuzzer of the hashes against OpenSSL
-- Added a base64 fuzzer against OpenSSL & the old version
-- Running the new fuzzers of the hashes & base64 in the CI
-- Fixed the data races of tests that change a running cerver
-- Waiting longer for the sends of the tests of disconnections
-- Printing the last recv & the wait of a cut that did not arrive
+- Added the tests of the inflate and of the bits of its streams
+- Added the tests of the deflate: its levels, windows, flushes
+- Added the tests of the gzip members and of their CRC-32
+- Added the fuzzer of the inflate: pieces, no room & the limit
+- Added the fuzzer of the deflate with its pieces and flushes
+- Added the fuzzer of the gzip members and of its contents
+- Added the differential fuzzer of the deflate & gzip with zlib
+- Registered the tests & the fuzzers of the new compression
+- Added the faults of the allocations inside the compression
+- Added the tests of permessage-deflate over cerver's code
+- Reading back the bodies of the test of the gzip responses
