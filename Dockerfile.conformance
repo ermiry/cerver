@@ -1,7 +1,7 @@
 FROM gcc:16.2
 
 ARG SANITIZER=''
-ARG ZLIB=1
+ARG ZLIB=0
 ARG WERROR=1
 
 RUN apt-get update && apt-get install -y libssl-dev zlib1g-dev && apt-get clean

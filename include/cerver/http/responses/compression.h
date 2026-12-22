@@ -14,20 +14,21 @@
 /**
  * @defgroup http_responses_compression Compression
  * @ingroup http_responses
- * @brief The gzip content coding of the responses, compiled with zlib (ZLIB=1).
+ * @brief The gzip content coding of the responses, over the compression of cerver
+ * (cerver/compression/compression.h), or over zlib when cerver was built with it (ZLIB=1).
  * @{
  */
 
 /** @brief The smallest body that is compressed, a smaller one is sent as it is. */
 #define HTTP_COMPRESSION_DEFAULT_MIN_SIZE		(1 << 10)
 
-/** @brief The default compression level of zlib. */
+/** @brief The default compression level. */
 #define HTTP_COMPRESSION_DEFAULT_LEVEL			6
 
-/** @brief The fastest compression level of zlib. */
+/** @brief The fastest compression level. */
 #define HTTP_COMPRESSION_MIN_LEVEL				1
 
-/** @brief The smallest compression level of zlib. */
+/** @brief The compression level that gives the smallest bodies. */
 #define HTTP_COMPRESSION_MAX_LEVEL				9
 
 /** @brief The only content coding that cerver uses. */
@@ -40,9 +41,9 @@ extern "C" {
 struct Arena;
 
 /**
- * @brief Returns whether cerver was compiled with zlib (ZLIB=1).
+ * @brief Returns whether cerver can compress its responses: always, with its own compression or with zlib.
  *
- * @return true with zlib; without it, the compression settings are accepted but nothing is compressed
+ * @return true
  */
 CERVER_EXPORT bool cerver_http_compression_available (void);
 
@@ -76,16 +77,17 @@ CERVER_PUBLIC bool cerver_http_compression_is_compressible (
 /**
  * @brief Compresses the data with gzip into memory of the arena.
  *
- * The memory of zlib is also taken from the arena, so nothing is allocated with malloc ().
+ * With zlib its memory is also taken from the arena. The compressor of cerver is allocated with malloc () for
+ * the call, with the window and the memory that the length of the data needs.
  *
  * @param[in,out] arena the arena of the request
  * @param[in] data the data
- * @param[in] length the length of the data, from 1 to UINT32_MAX
- * @param[in] level the compression level of zlib
+ * @param[in] length the length of the data, from 1; with zlib, up to UINT32_MAX
+ * @param[in] level the compression level, 0 to 9
  * @param[out] compressed the compressed data, in the arena
  * @param[out] compressed_length the length of the compressed data
- * @return true on success; false for a NULL argument, a length out of range, a failure of zlib, or when cerver was
- * compiled without zlib
+ * @return true on success; false for a NULL argument, a length or a level out of range, or if the memory could
+ * not be allocated
  * @note For the internal methods of cerver.
  */
 CERVER_PRIVATE bool cerver_http_compression_gzip (

@@ -9,8 +9,11 @@ DEBUG		:= 0
 # address, thread or undefined
 SANITIZER	:=
 
-# 1 compiles the gzip compression of the HTTP responses with zlib
+# 1 compresses the HTTP responses and the WebSocket messages with zlib, instead of with the compression of cerver
 ZLIB		:= 0
+
+# zlib compares the compression of cerver with it in its tests, the library does not change
+ORACLE		:=
 
 # the provider of the cryptography of cerver/crypto: openssl
 CRYPTO		:= openssl
@@ -366,6 +369,13 @@ ifeq ($(ZLIB), 1)
 	TESTZLIB += $(ZLIBLIB)
 endif
 
+TESTORACLE	:=
+
+ifeq ($(ORACLE), zlib)
+	TESTFLAGS += -D CERVER_TEST_ZLIB
+	TESTORACLE += $(ZLIBLIB)
+endif
+
 TESTLIBS	:= -L /usr/local/lib $(PTHREAD) $(SANITIZERFLAGS)
 
 TESTLIBS += -Wl,-rpath=./$(TARGETDIR) -L ./$(TARGETDIR) -l cerver
@@ -438,6 +448,7 @@ endif
 	$(CC) $(TESTINC) ./$(TESTBUILD)/http/*.o ./$(TESTBUILD)/http/*/*.o -o ./$(TESTTARGET)/http $(TESTLIBS) $(TESTAPPLIB)
 	$(CC) $(TESTINC) ./$(TESTBUILD)/files/*.o -o ./$(TESTTARGET)/files $(TESTLIBS)
 	$(CC) $(TESTINC) ./$(TESTBUILD)/handler/*.o -o ./$(TESTTARGET)/handler $(TESTLIBS)
+	$(CC) $(TESTINC) ./$(TESTBUILD)/compression/*.o -o ./$(TESTTARGET)/compression $(TESTLIBS) $(TESTORACLE)
 	$(CC) $(TESTINC) ./$(TESTBUILD)/json/*.o -o ./$(TESTTARGET)/json $(TESTLIBS) $(MATH)
 	$(CC) $(TESTINC) ./$(TESTBUILD)/jwt/*.o -o ./$(TESTTARGET)/jwt $(TESTLIBS)
 	$(CC) $(TESTINC) ./$(TESTBUILD)/packets/*.o -o ./$(TESTTARGET)/packets $(TESTLIBS)
@@ -707,8 +718,8 @@ endif
 
 # the target that gives every token to the JWT of cerver and to the libjwt of the system,
 # built only where it is installed: make TYPE=test CC=clang differential
-# the one of the hashes compares them with OpenSSL, and the one of base64 also with the base64 of the 3.0b-16,
-# so it is built only with its code (REFERENCES)
+# the one of the hashes compares them with OpenSSL, the one of deflate compares the compression with zlib,
+# and the one of base64 also with the base64 of the 3.0b-16, so it is built only with its code (REFERENCES)
 DIFFERENTIALDIR	:= $(FUZZDIR)/differential
 DIFFERENTIALLIBS	:= -l jwt
 
@@ -720,6 +731,7 @@ differential: $(FUZZLIBOBJS)
 	@mkdir -p ./$(FUZZTARGET)
 	$(CC) $(FUZZFLAGS) $(FUZZINC) $(DIFFERENTIALDIR)/jwt.$(SRCEXT) $(FUZZLIBOBJS) -o ./$(FUZZTARGET)/differential $(FUZZLIBS) $(DIFFERENTIALLIBS)
 	$(CC) $(FUZZFLAGS) $(FUZZINC) $(DIFFERENTIALDIR)/hash.$(SRCEXT) $(FUZZLIBOBJS) -o ./$(FUZZTARGET)/differential-hash $(FUZZLIBS)
+	$(CC) $(FUZZFLAGS) $(FUZZINC) $(DIFFERENTIALDIR)/deflate.$(SRCEXT) $(FUZZLIBOBJS) -o ./$(FUZZTARGET)/differential-deflate $(FUZZLIBS) $(ZLIBLIB)
 ifneq ($(REFERENCES),)
 	@mkdir -p $(dir $(OLDBASE64OBJ))
 	$(CC) $(FUZZLIBFLAGS) $(REFERENCESFLAGS) $(OLDBASE64INC) -c $(OLDBASE64SRC) -o $(OLDBASE64OBJ)

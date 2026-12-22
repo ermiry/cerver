@@ -58,7 +58,7 @@ CERVER_EXPORT void cerver_http_set_compression_min_size (
 );
 
 /**
- * @brief Sets the level of zlib of the compression.
+ * @brief Sets the level of the compression of the responses.
  *
  * @param[in,out] http_cerver the CerverHttp
  * @param[in] level from HTTP_COMPRESSION_MIN_LEVEL to HTTP_COMPRESSION_MAX_LEVEL, another value logs a warning and

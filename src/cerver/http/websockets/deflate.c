@@ -13,6 +13,9 @@
 
 #include "cerver/types/types.h"
 
+#include "cerver/compression/deflate.h"
+#include "cerver/compression/inflate.h"
+
 #include "cerver/http/websockets/deflate.h"
 #include "cerver/http/websockets/frame.h"
 
@@ -64,15 +67,39 @@ static const char *http_web_socket_deflate_delimiters = { "()<>@,;:\\\"/[]?={}" 
 // the end of a flushed block, that the sender removes and the receiver adds again (RFC 7692 section 7.2.1)
 #define HTTP_WEB_SOCKET_DEFLATE_TAIL_SIZE				4
 
-#ifdef CERVER_ZLIB
 static const u8 http_web_socket_deflate_tail[HTTP_WEB_SOCKET_DEFLATE_TAIL_SIZE] = { 0x00, 0x00, 0xFF, 0xFF };
 
+// the window bits that a side takes when the memory of the compression is over its budget:
+// the compressor of cerver does not take less memory with a smaller window, and zlib does not compress with one
+#define HTTP_WEB_SOCKET_DEFLATE_DEGRADED_BITS			9
+
+#ifdef CERVER_ZLIB
 // the payload of a message without bytes: the header of a block without compression
 static const u8 http_web_socket_deflate_empty_block = 0x00;
 
 // the bit of the data_type of zlib that says that inflate () stopped between two blocks
 #define HTTP_WEB_SOCKET_DEFLATE_BLOCK_BOUNDARY			(1 << 7)
 #endif
+
+// the memory that the compressions of the connections can take, and the one that they took
+struct HttpWebSocketDeflateBudget {
+
+	size_t limit;
+	size_t used;
+	// the owner and each compression that was created with the budget
+	unsigned int references;
+
+};
+
+// a compression with the budget that it took its memory from
+typedef struct HttpWebSocketDeflateActual {
+
+	// the first field, so the compression is given as it
+	HttpWebSocketDeflate deflate;
+	HttpWebSocketDeflateBudget *budget;
+	size_t reserved;
+
+} HttpWebSocketDeflateActual;
 
 void http_web_socket_deflate_options_init (
 	HttpWebSocketDeflateOptions *options
@@ -85,19 +112,102 @@ void http_web_socket_deflate_options_init (
 		options->window_bits = HTTP_WEB_SOCKET_DEFLATE_MAX_WINDOW_BITS;
 		options->no_context_takeover = false;
 		options->min_size = HTTP_WEB_SOCKET_DEFLATE_DEFAULT_MIN_SIZE;
+		options->budget = NULL;
 	}
 
 }
 
+// cerver compresses with its own code, and with zlib when it was built with it
 bool http_web_socket_deflate_available (void) {
 
-	#ifdef CERVER_ZLIB
 	return true;
+
+}
+
+// the smallest window that the compressor of this build takes: zlib does not compress with 2^8
+static u8 http_web_socket_deflate_compression_bits_min (void) {
+
+	#ifdef CERVER_ZLIB
+	return HTTP_WEB_SOCKET_DEFLATE_MIN_COMPRESSION_BITS;
 	#else
-	return false;
+	return HTTP_WEB_SOCKET_DEFLATE_MIN_WINDOW_BITS;
 	#endif
 
 }
+
+#pragma region budget
+
+HttpWebSocketDeflateBudget *http_web_socket_deflate_budget_create (const size_t limit) {
+
+	HttpWebSocketDeflateBudget *budget = (HttpWebSocketDeflateBudget *) calloc (
+		1, sizeof (HttpWebSocketDeflateBudget)
+	);
+
+	if (budget) {
+		budget->limit = limit;
+		budget->references = 1;
+	}
+
+	return budget;
+
+}
+
+static void http_web_socket_deflate_budget_retain (HttpWebSocketDeflateBudget *budget) {
+
+	(void) __atomic_add_fetch (&budget->references, 1, __ATOMIC_SEQ_CST);
+
+}
+
+// the budget is released with its last reference: a connection can outlive the owner of its budget
+static void http_web_socket_deflate_budget_release (HttpWebSocketDeflateBudget *budget) {
+
+	if (!__atomic_sub_fetch (&budget->references, 1, __ATOMIC_SEQ_CST)) free (budget);
+
+}
+
+void http_web_socket_deflate_budget_delete (HttpWebSocketDeflateBudget *budget) {
+
+	if (budget) http_web_socket_deflate_budget_release (budget);
+
+}
+
+void http_web_socket_deflate_budget_set_limit (HttpWebSocketDeflateBudget *budget, const size_t limit) {
+
+	if (budget) __atomic_store_n (&budget->limit, limit, __ATOMIC_SEQ_CST);
+
+}
+
+size_t http_web_socket_deflate_budget_limit (const HttpWebSocketDeflateBudget *budget) {
+
+	return budget ? __atomic_load_n (&budget->limit, __ATOMIC_SEQ_CST) : 0;
+
+}
+
+size_t http_web_socket_deflate_budget_used (const HttpWebSocketDeflateBudget *budget) {
+
+	return budget ? __atomic_load_n (&budget->used, __ATOMIC_SEQ_CST) : 0;
+
+}
+
+// a budget without a limit takes any cost
+static bool http_web_socket_deflate_budget_fits (
+	const HttpWebSocketDeflateBudget *budget, const size_t cost
+) {
+
+	bool fits = true;
+
+	const size_t limit = http_web_socket_deflate_budget_limit (budget);
+	if (limit) {
+		const size_t used = http_web_socket_deflate_budget_used (budget);
+
+		fits = (used < limit) && (cost <= (limit - used));
+	}
+
+	return fits;
+
+}
+
+#pragma endregion
 
 #pragma region parse
 
@@ -441,10 +551,132 @@ static u8 http_web_socket_deflate_options_bits (
 ) {
 
 	u8 bits = options->window_bits;
-	if (bits < HTTP_WEB_SOCKET_DEFLATE_MIN_COMPRESSION_BITS) bits = HTTP_WEB_SOCKET_DEFLATE_MIN_COMPRESSION_BITS;
+	if (bits < http_web_socket_deflate_compression_bits_min ()) bits = http_web_socket_deflate_compression_bits_min ();
 	if (bits > HTTP_WEB_SOCKET_DEFLATE_MAX_WINDOW_BITS) bits = HTTP_WEB_SOCKET_DEFLATE_MAX_WINDOW_BITS;
 
 	return bits;
+
+}
+
+// a memory level out of its range is not one: it is not cut to a byte, that could make it a valid one
+static u8 http_web_socket_deflate_memory_level (const int memory_level) {
+
+	return (
+		(memory_level >= CERVER_DEFLATE_MIN_MEMORY_LEVEL) && (memory_level <= CERVER_DEFLATE_MAX_MEMORY_LEVEL)
+	) ? (u8) memory_level : 0;
+
+}
+
+// the window bits of the compressor of this side
+static u8 http_web_socket_deflate_compressor_bits (
+	const HttpWebSocketRole role, const HttpWebSocketDeflateParameters *parameters
+) {
+
+	const u8 bits = (role == HTTP_WEB_SOCKET_ROLE_SERVER) ?
+		parameters->server_max_window_bits : parameters->client_max_window_bits;
+
+	return (bits < http_web_socket_deflate_compression_bits_min ()) ?
+		http_web_socket_deflate_compression_bits_min () : bits;
+
+}
+
+// the window bits of the decompressor of this side: the ones of the compressor of the peer
+// only when the response has them, a peer that was not told can use any window (RFC 7692 section 7.2.2)
+static u8 http_web_socket_deflate_decompressor_bits (
+	const HttpWebSocketRole role, const HttpWebSocketDeflateParameters *parameters
+) {
+
+	u8 bits = HTTP_WEB_SOCKET_DEFLATE_MAX_WINDOW_BITS;
+
+	#ifndef CERVER_ZLIB
+	if ((role == HTTP_WEB_SOCKET_ROLE_SERVER) && parameters->client_max_window_bits_set) {
+		bits = parameters->client_max_window_bits;
+	}
+
+	else if ((role != HTTP_WEB_SOCKET_ROLE_SERVER) && parameters->server_max_window_bits_set) {
+		bits = parameters->server_max_window_bits;
+	}
+
+	if (bits > HTTP_WEB_SOCKET_DEFLATE_MAX_WINDOW_BITS) bits = HTTP_WEB_SOCKET_DEFLATE_MAX_WINDOW_BITS;
+	if (bits < HTTP_WEB_SOCKET_DEFLATE_MIN_WINDOW_BITS) bits = HTTP_WEB_SOCKET_DEFLATE_MIN_WINDOW_BITS;
+	#else
+	// the decompressor of zlib always takes the largest window
+	(void) role;
+	(void) parameters;
+	#endif
+
+	return bits;
+
+}
+
+size_t http_web_socket_deflate_cost (
+	const HttpWebSocketRole role,
+	const HttpWebSocketDeflateParameters *parameters,
+	const HttpWebSocketDeflateOptions *options
+) {
+
+	size_t cost = 0;
+
+	if (parameters && options) {
+		cost = sizeof (HttpWebSocketDeflateActual)
+			+ cerver_inflate_memory (http_web_socket_deflate_decompressor_bits (role, parameters))
+			+ cerver_deflate_memory (
+				http_web_socket_deflate_compressor_bits (role, parameters),
+				http_web_socket_deflate_memory_level (options->memory_level)
+			)
+			+ HTTP_WEB_SOCKET_DEFLATE_OUTPUT_SIZE + HTTP_WEB_SOCKET_DEFLATE_CHUNK_SIZE;
+	}
+
+	return cost;
+
+}
+
+// the parameters that take the least memory: no side keeps its context between two messages,
+// and both compress with a small window; the client is only told its window when it offered it
+static void http_web_socket_deflate_degrade (
+	const HttpWebSocketDeflateExtension *offer, HttpWebSocketDeflateParameters *parameters
+) {
+
+	parameters->server_no_context_takeover = true;
+	parameters->client_no_context_takeover = true;
+
+	if (parameters->server_max_window_bits > HTTP_WEB_SOCKET_DEFLATE_DEGRADED_BITS) {
+		parameters->server_max_window_bits = HTTP_WEB_SOCKET_DEFLATE_DEGRADED_BITS;
+	}
+
+	parameters->server_max_window_bits_set = true;
+
+	if (offer->seen & HTTP_WEB_SOCKET_DEFLATE_SEEN_CLIENT_BITS) {
+		if (parameters->client_max_window_bits > HTTP_WEB_SOCKET_DEFLATE_DEGRADED_BITS) {
+			parameters->client_max_window_bits = HTTP_WEB_SOCKET_DEFLATE_DEGRADED_BITS;
+		}
+
+		parameters->client_max_window_bits_set = true;
+	}
+
+}
+
+// the parameters of an offer fit in the budget of the options, as they are or with the least memory
+// returns false when they do not fit either way
+static bool http_web_socket_deflate_accept_budget (
+	const HttpWebSocketDeflateExtension *offer,
+	const HttpWebSocketDeflateOptions *options,
+	HttpWebSocketDeflateParameters *parameters
+) {
+
+	bool fits = http_web_socket_deflate_budget_fits (
+		options->budget, http_web_socket_deflate_cost (HTTP_WEB_SOCKET_ROLE_SERVER, parameters, options)
+	);
+
+	if (!fits) {
+		http_web_socket_deflate_degrade (offer, parameters);
+
+		fits = http_web_socket_deflate_budget_fits (
+			options->budget, http_web_socket_deflate_cost (HTTP_WEB_SOCKET_ROLE_SERVER, parameters, options)
+		);
+	}
+
+	return fits;
 
 }
 
@@ -460,7 +692,7 @@ static bool http_web_socket_deflate_accept_offer (
 
 	u8 bits = http_web_socket_deflate_options_bits (options);
 	const bool limited = (offer->seen & HTTP_WEB_SOCKET_DEFLATE_SEEN_SERVER_BITS) != 0;
-	if (!limited || (offer->server_max_window_bits >= HTTP_WEB_SOCKET_DEFLATE_MIN_COMPRESSION_BITS)) {
+	if (!limited || (offer->server_max_window_bits >= http_web_socket_deflate_compression_bits_min ())) {
 		if (limited && (offer->server_max_window_bits < bits)) bits = offer->server_max_window_bits;
 
 		(void) memset (parameters, 0, sizeof (HttpWebSocketDeflateParameters));
@@ -471,12 +703,12 @@ static bool http_web_socket_deflate_accept_offer (
 		parameters->server_max_window_bits = bits;
 		parameters->server_max_window_bits_set = limited || (bits < HTTP_WEB_SOCKET_DEFLATE_MAX_WINDOW_BITS);
 
-		// the client keeps its window, the decompressor of cerver always takes 2^15
+		// the client keeps its window: what it offered is a hint, and it is not told one
 		parameters->client_max_window_bits = (offer->seen & HTTP_WEB_SOCKET_DEFLATE_SEEN_CLIENT_BITS) ?
 			offer->client_max_window_bits : HTTP_WEB_SOCKET_DEFLATE_MAX_WINDOW_BITS;
 		parameters->client_max_window_bits_set = false;
 
-		accepted = true;
+		accepted = http_web_socket_deflate_accept_budget (offer, options, parameters);
 	}
 
 	return accepted;
@@ -624,7 +856,7 @@ static bool http_web_socket_deflate_accept_response (
 
 	u8 bits = http_web_socket_deflate_options_bits (options);
 	const bool limited = (response->seen & HTTP_WEB_SOCKET_DEFLATE_SEEN_CLIENT_BITS) != 0;
-	if (!limited || (response->client_max_window_bits >= HTTP_WEB_SOCKET_DEFLATE_MIN_COMPRESSION_BITS)) {
+	if (!limited || (response->client_max_window_bits >= http_web_socket_deflate_compression_bits_min ())) {
 		if (limited && (response->client_max_window_bits < bits)) bits = response->client_max_window_bits;
 
 		(void) memset (parameters, 0, sizeof (HttpWebSocketDeflateParameters));
@@ -680,6 +912,34 @@ bool http_web_socket_deflate_accept (
 
 #pragma region streams
 
+// the memory of a compression is taken from the budget when it is created and not when it is first used,
+// so a connection is never left without its compression later because of the budget
+static void http_web_socket_deflate_reserve (
+	HttpWebSocketDeflateActual *actual, const HttpWebSocketDeflateOptions *options
+) {
+
+	if (options->budget) {
+		actual->budget = options->budget;
+		actual->reserved = http_web_socket_deflate_cost (
+			actual->deflate.role, &actual->deflate.parameters, options
+		);
+
+		http_web_socket_deflate_budget_retain (actual->budget);
+		(void) __atomic_add_fetch (&actual->budget->used, actual->reserved, __ATOMIC_SEQ_CST);
+	}
+
+}
+
+static void http_web_socket_deflate_unreserve (HttpWebSocketDeflateActual *actual) {
+
+	if (actual->budget) {
+		(void) __atomic_sub_fetch (&actual->budget->used, actual->reserved, __ATOMIC_SEQ_CST);
+
+		http_web_socket_deflate_budget_release (actual->budget);
+	}
+
+}
+
 HttpWebSocketDeflate *http_web_socket_deflate_create (
 	const HttpWebSocketRole role,
 	const HttpWebSocketDeflateParameters *parameters,
@@ -688,31 +948,25 @@ HttpWebSocketDeflate *http_web_socket_deflate_create (
 
 	HttpWebSocketDeflate *deflate = NULL;
 
-	if (parameters && options && http_web_socket_deflate_available ()) {
-		deflate = (HttpWebSocketDeflate *) calloc (1, sizeof (HttpWebSocketDeflate));
-		if (deflate) {
+	if (parameters && options) {
+		HttpWebSocketDeflateActual *actual = (HttpWebSocketDeflateActual *) calloc (
+			1, sizeof (HttpWebSocketDeflateActual)
+		);
+
+		if (actual) {
+			// the compression is the first field of what was allocated: it is given, and released, as it
+			deflate = (HttpWebSocketDeflate *) actual;
 			deflate->role = role;
 			deflate->parameters = *parameters;
 			deflate->level = options->level;
 			deflate->memory_level = options->memory_level;
 			deflate->min_size = options->min_size;
+
+			http_web_socket_deflate_reserve (actual, options);
 		}
 	}
 
 	return deflate;
-
-}
-
-#ifdef CERVER_ZLIB
-
-// the window bits of the compressor of cerver, the decompressor takes any window
-static int http_web_socket_deflate_compressor_bits (const HttpWebSocketDeflate *deflate) {
-
-	const u8 bits = (deflate->role == HTTP_WEB_SOCKET_ROLE_SERVER) ?
-		deflate->parameters.server_max_window_bits : deflate->parameters.client_max_window_bits;
-
-	return (bits < HTTP_WEB_SOCKET_DEFLATE_MIN_COMPRESSION_BITS) ?
-		HTTP_WEB_SOCKET_DEFLATE_MIN_COMPRESSION_BITS : bits;
 
 }
 
@@ -732,6 +986,8 @@ static bool http_web_socket_deflate_decompressor_resets (const HttpWebSocketDefl
 
 }
 
+#ifdef CERVER_ZLIB
+
 static z_stream *http_web_socket_deflate_compressor (HttpWebSocketDeflate *deflate) {
 
 	if (!deflate->compressor) {
@@ -740,7 +996,7 @@ static z_stream *http_web_socket_deflate_compressor (HttpWebSocketDeflate *defla
 			// a negative window is raw deflate, without the header and the checksum of zlib
 			if (deflateInit2 (
 				stream, deflate->level, Z_DEFLATED,
-				-http_web_socket_deflate_compressor_bits (deflate),
+				-((int) http_web_socket_deflate_compressor_bits (deflate->role, &deflate->parameters)),
 				deflate->memory_level, Z_DEFAULT_STRATEGY
 			) == Z_OK) {
 				deflate->compressor = stream;
@@ -780,6 +1036,8 @@ static z_stream *http_web_socket_deflate_decompressor (HttpWebSocketDeflate *def
 
 }
 
+#endif
+
 // doubles the output when it is full
 static bool http_web_socket_deflate_output_reserve (HttpWebSocketDeflate *deflate) {
 
@@ -803,6 +1061,8 @@ static bool http_web_socket_deflate_output_reserve (HttpWebSocketDeflate *deflat
 	return reserved;
 
 }
+
+#ifdef CERVER_ZLIB
 
 // runs the compressor until it takes all the input, and until it flushes everything at the end
 static u8 http_web_socket_deflate_compress_run (
@@ -1009,7 +1269,8 @@ static u8 http_web_socket_deflate_decompress_end (
 		stream->avail_in = HTTP_WEB_SOCKET_DEFLATE_TAIL_SIZE;
 		retval = http_web_socket_deflate_decompress_run (deflate, stream, sink, sink_data);
 
-		if (!retval && !(stream->data_type & HTTP_WEB_SOCKET_DEFLATE_BLOCK_BOUNDARY)) {
+		// a last block that ends with the last byte of the tail is the empty block that ends a message too
+		if (!retval && !deflate->ended && !(stream->data_type & HTTP_WEB_SOCKET_DEFLATE_BLOCK_BOUNDARY)) {
 			retval = HTTP_WEB_SOCKET_INFLATE_INVALID;
 		}
 	}
@@ -1046,28 +1307,110 @@ u8 http_web_socket_deflate_decompress (
 
 }
 
-void http_web_socket_deflate_delete (HttpWebSocketDeflate *deflate) {
+static void http_web_socket_deflate_streams_delete (HttpWebSocketDeflate *deflate) {
 
-	if (deflate) {
-		if (deflate->compressor) {
-			(void) deflateEnd ((z_stream *) deflate->compressor);
-			free (deflate->compressor);
-		}
+	if (deflate->compressor) {
+		(void) deflateEnd ((z_stream *) deflate->compressor);
+		free (deflate->compressor);
+	}
 
-		if (deflate->decompressor) {
-			(void) inflateEnd ((z_stream *) deflate->decompressor);
-			free (deflate->decompressor);
-		}
-
-		free (deflate->output);
-		free (deflate->chunk);
-
-		free (deflate);
+	if (deflate->decompressor) {
+		(void) inflateEnd ((z_stream *) deflate->decompressor);
+		free (deflate->decompressor);
 	}
 
 }
 
 #else
+
+// the level of the options that means the default one
+#define HTTP_WEB_SOCKET_DEFLATE_LEVEL_DEFAULT			(-1)
+
+static CerverDeflate *http_web_socket_deflate_compressor (HttpWebSocketDeflate *deflate) {
+
+	if (!deflate->compressor) {
+		deflate->compressor = cerver_deflate_create (
+			(deflate->level == HTTP_WEB_SOCKET_DEFLATE_LEVEL_DEFAULT) ?
+				HTTP_WEB_SOCKET_DEFLATE_DEFAULT_LEVEL : deflate->level,
+			http_web_socket_deflate_compressor_bits (deflate->role, &deflate->parameters),
+			http_web_socket_deflate_memory_level (deflate->memory_level)
+		);
+	}
+
+	return (CerverDeflate *) deflate->compressor;
+
+}
+
+static CerverInflate *http_web_socket_deflate_decompressor (HttpWebSocketDeflate *deflate) {
+
+	if (!deflate->chunk) {
+		deflate->chunk = (u8 *) malloc (HTTP_WEB_SOCKET_DEFLATE_CHUNK_SIZE);
+		if (deflate->chunk) deflate->chunk_size = HTTP_WEB_SOCKET_DEFLATE_CHUNK_SIZE;
+	}
+
+	if (deflate->chunk && !deflate->decompressor) {
+		deflate->decompressor = cerver_inflate_create (
+			http_web_socket_deflate_decompressor_bits (deflate->role, &deflate->parameters)
+		);
+	}
+
+	return deflate->chunk ? (CerverInflate *) deflate->decompressor : NULL;
+
+}
+
+// runs the compressor until it takes all the input, and until its flush is complete at the end
+// returns 0 on success, 1 on error
+static u8 http_web_socket_deflate_compress_run (
+	HttpWebSocketDeflate *compression, CerverDeflate *deflate,
+	const u8 *data, size_t size, const CerverDeflateFlush flush
+) {
+
+	u8 retval = 0;
+
+	bool running = true;
+	while (running && !retval) {
+		if (!http_web_socket_deflate_output_reserve (compression)) {
+			retval = 1;
+			break;
+		}
+
+		size_t produced = 0;
+		const CerverDeflateResult result = cerver_deflate_run (
+			deflate, &data, &size,
+			compression->output + compression->output_size,
+			compression->output_capacity - compression->output_size, &produced,
+			flush
+		);
+
+		compression->output_size += produced;
+
+		if (result == CERVER_DEFLATE_RESULT_ERROR) retval = 1;
+
+		// without a flush the compressor is done when it took the input and did not fill the output
+		running = (flush == CERVER_DEFLATE_FLUSH_NONE) ?
+			(size || (compression->output_size == compression->output_capacity)) :
+			(result != CERVER_DEFLATE_RESULT_DONE);
+	}
+
+	return retval;
+
+}
+
+// the flush of the end of a message always ends with the tail, that is removed; a message without bytes
+// is left as the header of its empty block (RFC 7692 section 7.2.3.6)
+// a compressor that does not keep its context is released until the next message
+static void http_web_socket_deflate_compress_end (HttpWebSocketDeflate *deflate) {
+
+	if (deflate->output_size >= HTTP_WEB_SOCKET_DEFLATE_TAIL_SIZE) {
+		deflate->output_size -= HTTP_WEB_SOCKET_DEFLATE_TAIL_SIZE;
+	}
+
+	if (http_web_socket_deflate_compressor_resets (deflate)) {
+		cerver_deflate_delete ((CerverDeflate *) deflate->compressor);
+		deflate->compressor = NULL;
+	}
+
+}
 
 u8 http_web_socket_deflate_compress (
 	HttpWebSocketDeflate *deflate,
@@ -1075,14 +1418,106 @@ u8 http_web_socket_deflate_compress (
 	const u8 **output, size_t *output_size
 ) {
 
-	(void) deflate;
-	(void) data;
-	(void) size;
-	(void) end;
-	(void) output;
-	(void) output_size;
+	u8 retval = 1;
 
-	return 1;
+	CerverDeflate *compressor = deflate ? http_web_socket_deflate_compressor (deflate) : NULL;
+	if (compressor && (data || !size) && output && output_size) {
+		deflate->output_size = 0;
+
+		retval = http_web_socket_deflate_compress_run (
+			deflate, compressor, (const u8 *) data, size,
+			end ? CERVER_DEFLATE_FLUSH_SYNC : CERVER_DEFLATE_FLUSH_NONE
+		);
+
+		if (!retval && end) http_web_socket_deflate_compress_end (deflate);
+
+		*output = deflate->output;
+		*output_size = deflate->output_size;
+	}
+
+	return retval;
+
+}
+
+// the memory of the decompressor is a failure of cerver, anything else is in the bytes of the peer
+static u8 http_web_socket_deflate_decompress_error (const CerverInflateResult result) {
+
+	return (result == CERVER_INFLATE_RESULT_MEMORY) ?
+		HTTP_WEB_SOCKET_INFLATE_FAILED : HTTP_WEB_SOCKET_INFLATE_INVALID;
+
+}
+
+// decompresses some bytes, giving each piece to the sink
+// a block with BFINAL does not end the message nor the context of the connection
+// (RFC 7692 section 7.2.3.4): the decompressor goes on in the next byte and keeps its window
+static u8 http_web_socket_deflate_decompress_run (
+	HttpWebSocketDeflate *deflate, CerverInflate *inflate,
+	const u8 *data, size_t size,
+	HttpWebSocketInflateSink sink, void *sink_data
+) {
+
+	u8 retval = 0;
+
+	bool running = true;
+	while (running && !retval) {
+		size_t produced = 0;
+
+		deflate->ended = false;
+
+		const CerverInflateResult result = cerver_inflate_run (
+			inflate, &data, &size, deflate->chunk, deflate->chunk_size, &produced
+		);
+
+		if (produced && sink (sink_data, deflate->chunk, produced)) retval = HTTP_WEB_SOCKET_INFLATE_STOPPED;
+
+		if (result == CERVER_INFLATE_RESULT_END) {
+			cerver_inflate_restart (inflate);
+			deflate->ended = true;
+
+			// the blocks that follow the last one
+			running = (size != 0);
+		}
+
+		else if (result != CERVER_INFLATE_RESULT_OK) {
+			if (!retval) retval = http_web_socket_deflate_decompress_error (result);
+		}
+
+		else {
+			// the decompressor has more to write when it filled the piece
+			running = size || (produced == deflate->chunk_size);
+		}
+	}
+
+	return retval;
+
+}
+
+// the end of a message: the tail that its sender removed completes the empty block of its flush,
+// and the decompressor must be left between two blocks, a message that ends inside one was cut
+// a message that ends right after a block with BFINAL is complete without the tail
+// a decompressor of a peer that does not keep its context is released until the next message
+// returns 0 on success, HTTP_WEB_SOCKET_INFLATE_INVALID on a message that is not complete
+static u8 http_web_socket_deflate_decompress_end (
+	HttpWebSocketDeflate *deflate, CerverInflate *inflate,
+	HttpWebSocketInflateSink sink, void *sink_data
+) {
+
+	u8 retval = 0;
+
+	if (!deflate->ended) {
+		retval = http_web_socket_deflate_decompress_run (
+			deflate, inflate, http_web_socket_deflate_tail, HTTP_WEB_SOCKET_DEFLATE_TAIL_SIZE, sink, sink_data
+		);
+
+		if (!retval && !cerver_inflate_at_boundary (inflate)) retval = HTTP_WEB_SOCKET_INFLATE_INVALID;
+	}
+
+	if (!retval && http_web_socket_deflate_decompressor_resets (deflate)) {
+		cerver_inflate_delete (inflate);
+		deflate->decompressor = NULL;
+	}
+
+	return retval;
 
 }
 
@@ -1092,23 +1527,55 @@ u8 http_web_socket_deflate_decompress (
 	HttpWebSocketInflateSink sink, void *sink_data
 ) {
 
-	(void) deflate;
-	(void) data;
-	(void) size;
-	(void) end;
-	(void) sink;
-	(void) sink_data;
+	// without its decompressor (its memory)
+	u8 retval = HTTP_WEB_SOCKET_INFLATE_FAILED;
 
-	return HTTP_WEB_SOCKET_INFLATE_FAILED;
+	CerverInflate *inflate = deflate ? http_web_socket_deflate_decompressor (deflate) : NULL;
+	if (inflate && (data || !size) && sink) {
+		retval = size ?
+			http_web_socket_deflate_decompress_run (deflate, inflate, data, size, sink, sink_data) : 0;
+
+		if (!retval && end) {
+			retval = http_web_socket_deflate_decompress_end (deflate, inflate, sink, sink_data);
+		}
+
+		if (end) deflate->ended = false;
+	}
+
+	return retval;
 
 }
 
-void http_web_socket_deflate_delete (HttpWebSocketDeflate *deflate) {
+static void http_web_socket_deflate_streams_delete (HttpWebSocketDeflate *deflate) {
 
-	free (deflate);
+	cerver_deflate_delete ((CerverDeflate *) deflate->compressor);
+	cerver_inflate_delete ((CerverInflate *) deflate->decompressor);
 
 }
 
 #endif
+
+// the output of a message is never bigger than what its bytes take with the fixed codes
+size_t http_web_socket_deflate_bound (const HttpWebSocketDeflate *deflate, const size_t size) {
+
+	return deflate ? cerver_deflate_bound (size) : 0;
+
+}
+
+// the compression is the first field of what http_web_socket_deflate_create () allocated
+void http_web_socket_deflate_delete (HttpWebSocketDeflate *deflate) {
+
+	if (deflate) {
+		http_web_socket_deflate_streams_delete (deflate);
+
+		free (deflate->output);
+		free (deflate->chunk);
+
+		http_web_socket_deflate_unreserve ((HttpWebSocketDeflateActual *) deflate);
+
+		free (deflate);
+	}
+
+}
 
 #pragma endregion

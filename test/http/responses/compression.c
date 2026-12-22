@@ -4,6 +4,8 @@
 
 #include <cerver/collections/arena.h>
 
+#include <cerver/compression/gzip.h>
+
 #include <cerver/http/responses/compression.h>
 
 #include "../../test.h"
@@ -91,20 +93,31 @@ static void test_compression_gzip (void) {
 		&compressed, &compressed_length
 	);
 
-	if (cerver_http_compression_available ()) {
-		test_check_true (done);
-		test_check_ptr (compressed);
-		test_check (compressed_length < TEST_COMPRESSION_BODY_SIZE, "the body was not compressed");
+	// cerver always compresses: with its own code, or with zlib
+	test_check_true (cerver_http_compression_available ());
+	test_check_true (done);
+	test_check_ptr (compressed);
+	test_check (compressed_length < TEST_COMPRESSION_BODY_SIZE, "the body was not compressed");
 
-		const unsigned char *bytes = (const unsigned char *) compressed;
-		test_check_unsigned_eq (bytes[0], TEST_COMPRESSION_GZIP_MAGIC_FIRST, NULL);
-		test_check_unsigned_eq (bytes[1], TEST_COMPRESSION_GZIP_MAGIC_SECOND, NULL);
-	}
+	const unsigned char *bytes = (const unsigned char *) compressed;
+	test_check_unsigned_eq (bytes[0], TEST_COMPRESSION_GZIP_MAGIC_FIRST, NULL);
+	test_check_unsigned_eq (bytes[1], TEST_COMPRESSION_GZIP_MAGIC_SECOND, NULL);
 
-	// without zlib nothing is compressed
-	else {
-		test_check_false (done);
-	}
+	// the body is the one that a client reads, whole and with its checks
+	char *read = (char *) malloc (TEST_COMPRESSION_BODY_SIZE);
+	test_check_ptr (read);
+	size_t read_length = 0;
+	size_t consumed = 0;
+	test_check_int_eq (
+		cerver_gzip_decompress (
+			compressed, compressed_length, read, TEST_COMPRESSION_BODY_SIZE, &read_length, &consumed
+		),
+		CERVER_INFLATE_RESULT_END, NULL
+	);
+	test_check_unsigned_eq (read_length, TEST_COMPRESSION_BODY_SIZE, NULL);
+	test_check_unsigned_eq (consumed, compressed_length, NULL);
+	test_check (!memcmp (read, body, TEST_COMPRESSION_BODY_SIZE), "the body that was compressed is not the same");
+	free (read);
 
 	// nothing to compress
 	test_check_false (cerver_http_compression_gzip (
@@ -122,7 +135,7 @@ static void test_compression_gzip (void) {
 
 void http_tests_compression (void) {
 
-	(void) printf ("Testing HTTP compression (%s zlib)...\n", cerver_http_compression_available () ? "with" : "without");
+	(void) printf ("Testing HTTP compression...\n");
 
 	test_compression_accepts_gzip ();
 
