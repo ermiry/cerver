@@ -7,8 +7,6 @@ extern void utils_tests_c_strings (void);
 
 extern void utils_tests_math (void);
 
-extern void utils_tests_sha256 (void);
-
 extern void utils_tests_timer (void);
 
 extern void utils_tests_serializer (void);

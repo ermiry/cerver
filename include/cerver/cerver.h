@@ -114,7 +114,6 @@
 #include "cerver/utils/base64.h"
 #include "cerver/utils/histogram.h"
 #include "cerver/utils/log.h"
-#include "cerver/utils/sha256.h"
 #include "cerver/utils/utils.h"
 
 #endif
