@@ -9,6 +9,8 @@
 
 #include "cerver/collections/dlist.h"
 
+#include "cerver/core/listener.h"
+
 #include "cerver/http/core/http.h"
 #include "cerver/http/json/json.h"
 #include "cerver/http/json/value.h"
@@ -118,6 +120,8 @@ static void http_route_settings_init (HttpRouteSettings *settings) {
 
 	settings->compression = false;
 
+	settings->listener = CERVER_LISTENER_MAIN;
+
 	http_middlewares_init (&settings->middlewares);
 
 }
@@ -192,6 +196,8 @@ static void http_route_settings_inherit (
 	if (missing & HTTP_ROUTE_SETTING_ETAG) resolved->etag = source->etag;
 
 	if (missing & HTTP_ROUTE_SETTING_COMPRESSION) resolved->compression = source->compression;
+
+	if (missing & HTTP_ROUTE_SETTING_LISTENER) resolved->listener = source->listener;
 
 	resolved->set |= missing;
 
@@ -959,6 +965,17 @@ void http_group_set_compression (
 	if (group) {
 		group->settings.compression = compression;
 		group->settings.set |= HTTP_ROUTE_SETTING_COMPRESSION;
+	}
+
+}
+
+void http_group_set_listener (
+	HttpGroup *group, const u32 listener_id
+) {
+
+	if (group) {
+		group->settings.listener = listener_id;
+		group->settings.set |= HTTP_ROUTE_SETTING_LISTENER;
 	}
 
 }
