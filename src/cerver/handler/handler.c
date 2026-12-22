@@ -30,6 +30,8 @@
 #include "cerver/connection/registry.h"
 #include "cerver/core/cerver.h"
 #include "cerver/core/end.h"
+#include "cerver/core/internal.h"
+#include "cerver/core/listener.h"
 #include "cerver/core/serialization.h"
 #include "cerver/core/start.h"
 #include "cerver/files/cerver.h"
@@ -62,6 +64,9 @@ static const char *const HANDLER_RESERVE_FD_PATH = "/dev/null";
 static const long HANDLER_ACCEPT_BACKOFF = 16777216L;
 
 static const u32 HANDLER_POLL_FDS_GROWTH_FACTOR = 2;
+
+// waits until a listener has something to report
+static const int HANDLER_LISTENERS_POLL_TIMEOUT = -1;
 
 // how long handler_stop () waits for the thread before waking it again (2^24 ns)
 static const long HANDLER_STOP_WAKE_NANOSECONDS = 16777216L;
@@ -2194,7 +2199,7 @@ static void cerver_receive_threads_reject (void *cerver_receive_ptr) {
 // every connection owns its socket, they are never reused,
 // so a thread that keeps an old socket can never use the fd of a new connection
 static Connection *cerver_connection_create (
-	Cerver *cerver,
+	Cerver *cerver, const u32 listener_id,
 	const i32 new_fd, const struct sockaddr_storage *client_address
 ) {
 
@@ -2203,6 +2208,8 @@ static Connection *cerver_connection_create (
 	);
 
 	connection_set_send_timeout (connection, cerver->send_timeout);
+
+	if (connection) connection->listener = listener_id;
 
 	return connection;
 
@@ -2482,12 +2489,12 @@ static inline u8 cerver_register_new_connection_select (
 }
 
 static void cerver_register_new_connection (
-	Cerver *cerver,
+	Cerver *cerver, const u32 listener_id,
 	const i32 new_fd, const struct sockaddr_storage *client_address
 ) {
 
 	Connection *connection = cerver_connection_create (
-		cerver, new_fd, client_address
+		cerver, listener_id, new_fd, client_address
 	);
 	
 	if (connection) {
@@ -2615,7 +2622,9 @@ static void cerver_accept_reserve_fd_open (void) {
 // without fds, the pending connection is accepted with the reserve fd and closed,
 // then the cerver waits a bit, otherwise the listening socket is always readable
 // and accept () fails in a busy loop
-static void cerver_accept_out_of_fds (Cerver *cerver, const int error) {
+static void cerver_accept_out_of_fds (
+	Cerver *cerver, const i32 sock, const int error
+) {
 
 	(void) pthread_mutex_lock (&handler_reserve_fd_mutex);
 
@@ -2623,7 +2632,7 @@ static void cerver_accept_out_of_fds (Cerver *cerver, const int error) {
 		(void) close (handler_reserve_fd);
 		handler_reserve_fd = -1;
 
-		int fd = accept (cerver->sock, NULL, NULL);
+		int fd = accept (sock, NULL, NULL);
 		if (fd > -1) (void) close (fd);
 	}
 
@@ -2659,7 +2668,9 @@ static void cerver_accept_failed_unknown (Cerver *cerver, const int error) {
 
 }
 
-static void cerver_accept_failed (Cerver *cerver, const int error) {
+static void cerver_accept_failed (
+	Cerver *cerver, const i32 sock, const int error
+) {
 
 	switch (error) {
 		// a signal stops the cerver,
@@ -2673,7 +2684,7 @@ static void cerver_accept_failed (Cerver *cerver, const int error) {
 			cerver_stop_request (cerver);
 		} break;
 
-		// the listening socket is non blocking in CERVER_HANDLER_TYPE_POLL
+		// the listening sockets are non blocking in CERVER_HANDLER_TYPE_POLL and with more than one
 		case EAGAIN:
 		#if EAGAIN != EWOULDBLOCK
 		case EWOULDBLOCK:
@@ -2689,7 +2700,7 @@ static void cerver_accept_failed (Cerver *cerver, const int error) {
 		case ENFILE:
 		case ENOBUFS:
 		case ENOMEM:
-			cerver_accept_out_of_fds (cerver, error);
+			cerver_accept_out_of_fds (cerver, sock, error);
 			break;
 
 		default: {
@@ -2716,10 +2727,10 @@ static void cerver_accept_configure_fd (const Cerver *cerver, const i32 new_fd) 
 
 }
 
-// accepst a new connection to the cerver
-static void cerver_accept (void *cerver_ptr) {
-
-	Cerver *cerver = (Cerver *) cerver_ptr;
+// accepts a new connection from one of the listeners of the cerver
+static void cerver_accept (
+	Cerver *cerver, const i32 sock, const u32 listener_id
+) {
 
 	cerver_accept_wait_space (cerver);
 
@@ -2729,19 +2740,21 @@ static void cerver_accept (void *cerver_ptr) {
 		socklen_t socklen = sizeof (struct sockaddr_storage);
 
 		// accept the new connection
-		i32 new_fd = accept (cerver->sock, (struct sockaddr *) &client_address, &socklen);
+		i32 new_fd = accept (sock, (struct sockaddr *) &client_address, &socklen);
 		if (new_fd > -1) {
 			#ifdef HANDLER_DEBUG
 			cerver_log_debug ("Accepted fd: %d", new_fd);
 			#endif
 
+			cerver_listener_accepted_add (cerver, listener_id);
+
 			cerver_accept_configure_fd (cerver, new_fd);
 
-			cerver_register_new_connection (cerver, new_fd, &client_address);
+			cerver_register_new_connection (cerver, listener_id, new_fd, &client_address);
 		}
 
 		else {
-			cerver_accept_failed (cerver, errno);
+			cerver_accept_failed (cerver, sock, errno);
 		}
 	}
 
@@ -2791,16 +2804,29 @@ u8 cerver_handler_register_connection (
 #pragma region poll
 
 // the address with its zone and the port where the cerver accepts connections
-static void cerver_log_ready (const Cerver *cerver) {
+static void cerver_log_ready_listener (
+	const Cerver *cerver, const u32 listener_id
+) {
 
 	char ip[NETWORK_ADDRESS_STRING_SIZE] = { 0 };
-	(void) sock_ip_to_string_actual ((const struct sockaddr *) &cerver->address, ip);
+	(void) sock_ip_to_string_actual (
+		(const struct sockaddr *) cerver_listener_get_address (cerver, listener_id), ip
+	);
 
 	cerver_log (
 		LOG_TYPE_SUCCESS, LOG_TYPE_CERVER,
 		"Cerver %s is ready in %s port %d!",
-		cerver->info->name, ip, cerver->port
+		cerver->info->name, ip, cerver_listener_get_port (cerver, listener_id)
 	);
+
+}
+
+static void cerver_log_ready (const Cerver *cerver) {
+
+	const u32 n_listeners = cerver_get_n_listeners (cerver);
+	for (u32 id = CERVER_LISTENER_MAIN; id < n_listeners; id++) {
+		cerver_log_ready_listener (cerver, id);
+	}
 
 }
 
@@ -3046,11 +3072,12 @@ u8 cerver_poll_unregister_connection (Cerver *cerver, Connection *connection) {
 // the poll thread accepts the connection itself,
 // so it is the only thread that adds fds to the poll array
 static inline void cerver_poll_handle_actual_accept (
-	Cerver *cerver, const short revents
+	Cerver *cerver,
+	const i32 sock_fd, const u32 listener_id, const short revents
 ) {
 
 	if (revents & POLLIN) {
-		cerver_accept (cerver);
+		cerver_accept (cerver, sock_fd, listener_id);
 	}
 
 }
@@ -3134,6 +3161,25 @@ static bool cerver_poll_is_registered (
 
 }
 
+static inline void cerver_poll_handle_fd (
+	Cerver *cerver, char *packet_buffer,
+	const i32 sock_fd, const short revents
+) {
+
+	const CerverListener *listener = cerver_listener_with_sock (cerver, sock_fd);
+
+	if (listener) {
+		cerver_poll_handle_actual_accept (cerver, sock_fd, listener->id, revents);
+	}
+
+	else {
+		cerver_poll_handle_actual_receive (
+			cerver, sock_fd, revents, packet_buffer
+		);
+	}
+
+}
+
 static inline void cerver_poll_handle (
 	Cerver *cerver, char *packet_buffer,
 	const struct pollfd *polled_fds, const u32 polled_size
@@ -3146,13 +3192,11 @@ static inline void cerver_poll_handle (
 
 		if ((sock_fd > -1) && revents && cerver_poll_is_registered (cerver, idx, sock_fd)) {
 			if (sock_fd == cerver->sock) {
-				cerver_poll_handle_actual_accept (cerver, revents);
+				cerver_poll_handle_actual_accept (cerver, sock_fd, CERVER_LISTENER_MAIN, revents);
 			}
 
 			else {
-				cerver_poll_handle_actual_receive (
-					cerver, sock_fd, revents, packet_buffer
-				);
+				cerver_poll_handle_fd (cerver, packet_buffer, sock_fd, revents);
 			}
 		}
 	}
@@ -3274,6 +3318,78 @@ u8 cerver_poll (Cerver *cerver) {
 
 #pragma region threads
 
+// accepts one connection from each listener that has something to report,
+// an error also goes to accept (), that waits a bit after it fails
+static void cerver_threads_accept (
+	Cerver *cerver, const struct pollfd *listeners, const u32 n_listeners
+) {
+
+	for (u32 id = CERVER_LISTENER_MAIN; id < n_listeners; id++) {
+		if (listeners[id].revents) cerver_accept (cerver, listeners[id].fd, id);
+	}
+
+}
+
+static void cerver_threads_poll (
+	Cerver *cerver, struct pollfd *listeners, const u32 n_listeners
+) {
+
+	while (cerver_is_running (cerver)) {
+		// the shutdown () of the listeners wakes it up, as it does with a single accept ()
+		if (poll (listeners, n_listeners, HANDLER_LISTENERS_POLL_TIMEOUT) >= 0) {
+			cerver_threads_accept (cerver, listeners, n_listeners);
+		}
+
+		else cerver_poll_failed (cerver, errno);
+	}
+
+}
+
+// with more than one listener the thread waits for all of them in a poll (), indexed by their ids,
+// and no accept () can block it: a connection can go away before it is accepted
+// returns 0 when the cerver was stopped, 1 on error
+static u8 cerver_threads_listeners (Cerver *cerver) {
+
+	u8 retval = 1;
+
+	const u32 n_listeners = cerver_get_n_listeners (cerver);
+
+	struct pollfd *listeners = (struct pollfd *) calloc (n_listeners, sizeof (struct pollfd));
+	if (listeners && sock_set_blocking (cerver->sock, false)) {
+		for (u32 id = CERVER_LISTENER_MAIN; id < n_listeners; id++) {
+			listeners[id].fd = cerver_listener_get_sock (cerver, id);
+			listeners[id].events = POLLIN;
+		}
+
+		cerver_threads_poll (cerver, listeners, n_listeners);
+
+		retval = 0;
+	}
+
+	else {
+		cerver_log_error (
+			"Failed to wait for the listeners of cerver %s!",
+			cerver->info->name
+		);
+	}
+
+	free (listeners);
+
+	return retval;
+
+}
+
+// a single listener waits in its accept ()
+static u8 cerver_threads_single (Cerver *cerver) {
+
+	while (cerver_is_running (cerver)) {
+		cerver_accept (cerver, cerver->sock, CERVER_LISTENER_MAIN);
+	}
+
+	return 0;
+
+}
+
 // handle new connections in dedicated threads
 u8 cerver_threads (Cerver *cerver) {
 
@@ -3291,9 +3407,8 @@ u8 cerver_threads (Cerver *cerver) {
 
 		cerver_accept_reserve_fd_open ();
 
-		while (cerver_is_running (cerver)) {
-			cerver_accept (cerver);
-		}
+		retval = cerver->n_listeners ?
+			cerver_threads_listeners (cerver) : cerver_threads_single (cerver);
 
 		#ifdef CERVER_DEBUG
 		cerver_log (
@@ -3302,8 +3417,6 @@ u8 cerver_threads (Cerver *cerver) {
 			cerver->info->name
 		);
 		#endif
-
-		retval = 0;
 	}
 
 	else {
