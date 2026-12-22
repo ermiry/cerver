@@ -3257,9 +3257,10 @@ static void test_receive_cors_preflight (Cerver *cerver) {
 #define TEST_RECEIVE_PREFLIGHT_HUGE_HEADERS		(1 << 13)
 
 static const char *preflight_header_end = { "\r\n\r\n" };
+static const char *preflight_allow_headers = { "Access-Control-Allow-Headers: " };
 
 static void test_receive_preflight_headers_case (
-	Cerver *cerver, const char *name, const size_t headers_length
+	Cerver *cerver, const char *name, const size_t headers_length, const bool fits
 ) {
 
 	char *headers = (char *) malloc (headers_length + 1);
@@ -3283,37 +3284,51 @@ static void test_receive_preflight_headers_case (
 	current_case = name;
 	test_receive_feed_whole (cerver, request, (size_t) request_length);
 
-	test_receive_expect (test_receive_status_is ("204"));
-
-	// the response is text until its end, and its header ends with its empty line
-	test_receive_expect (result.response_len == strlen (result.response));
 	test_receive_expect (result.response_len > strlen (preflight_header_end));
-	test_receive_expect (
-		!strcmp (result.response + result.response_len - strlen (preflight_header_end), preflight_header_end)
-	);
 
-	// the header that does not fit is not sent, the other ones of the preflight are
-	test_receive_expect (!test_receive_has_header ("Access-Control-Allow-Headers"));
-	test_receive_expect (test_receive_has_header ("Access-Control-Allow-Origin: " TEST_RECEIVE_ALLOWED_ORIGIN "\r\n"));
-	test_receive_expect (test_receive_has_header ("Access-Control-Allow-Methods: GET, HEAD, OPTIONS\r\n"));
+	// every header that it asks for is sent back
+	if (fits) {
+		test_receive_expect (test_receive_status_is ("204"));
+		test_receive_expect (result.response_len == strlen (result.response));
+		test_receive_expect (
+			!strcmp (result.response + result.response_len - strlen (preflight_header_end), preflight_header_end)
+		);
+
+		const char *allowed = strstr (result.response, preflight_allow_headers);
+		test_receive_expect (allowed && !strncmp (allowed + strlen (preflight_allow_headers), headers, headers_length));
+		test_receive_expect (allowed && (allowed[strlen (preflight_allow_headers) + headers_length] == '\r'));
+
+		test_receive_expect (test_receive_has_header ("Access-Control-Allow-Origin: " TEST_RECEIVE_ALLOWED_ORIGIN "\r\n"));
+		test_receive_expect (test_receive_has_header ("Access-Control-Allow-Methods: GET, HEAD, OPTIONS\r\n"));
+	}
+
+	else {
+		test_receive_expect (test_receive_status_is ("431"));
+		test_receive_expect (!test_receive_has_header (preflight_allow_headers));
+	}
 
 	free (request);
 	free (headers);
 
 }
 
-// the headers that a preflight asks for are sent back only when they fit in a header of the response:
-// its length was the one of the whole value, so the bytes after its 256 were sent to the client
+// the headers that a preflight asks for are sent back, or it is answered with 431:
+// a 204 without them leaves the browser without a reason
 static void test_receive_preflight_long_headers (Cerver *cerver) {
 
 	test_receive_preflight_headers_case (
 		cerver, "a preflight that asks for headers longer than 256 bytes",
-		TEST_RECEIVE_PREFLIGHT_LONG_HEADERS
+		TEST_RECEIVE_PREFLIGHT_LONG_HEADERS, true
 	);
 
 	test_receive_preflight_headers_case (
-		cerver, "a preflight that asks for headers longer than a response",
-		TEST_RECEIVE_PREFLIGHT_HUGE_HEADERS
+		cerver, "a preflight that asks for many headers",
+		TEST_RECEIVE_PREFLIGHT_HUGE_HEADERS, true
+	);
+
+	test_receive_preflight_headers_case (
+		cerver, "a preflight that asks for more headers than the ones of a response",
+		HTTP_CERVER_DEFAULT_MAX_RESPONSE_HEADERS_SIZE, false
 	);
 
 }
