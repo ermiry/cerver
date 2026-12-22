@@ -576,6 +576,11 @@ static void test_receive_groups_create (HttpCerver *http_cerver) {
 	HttpEndpoint *forbidden = http_group_post (v2, "items/:id", test_receive_echo_handler);
 	test_check_unsigned_eq (http_endpoint_add_before (forbidden, test_receive_forbid_before), 0, NULL);
 
+	test_check_ptr (http_group_post (v2, "report.json", test_receive_echo_handler));
+	test_check_ptr (http_group_root_add (
+		http_cerver_group_create (http_cerver, "index.html"), REQUEST_METHOD_POST, test_receive_echo_handler
+	));
+
 	HttpEndpoint *limited = http_group_post (v2, "limited", test_receive_echo_handler);
 	http_endpoint_set_max_body_size (limited, TEST_RECEIVE_ENDPOINT_MAX_BODY);
 
@@ -2672,6 +2677,78 @@ static void test_receive_method_not_allowed (Cerver *cerver) {
 
 }
 
+// a request to a path with an extension, with its status without the 405 (the one of always) and with it
+typedef struct TestReceiveStaticCase {
+
+	const char *line;
+	const char *status;
+	const char *not_allowed_status;
+
+	// what the response with the 405 enabled has
+	const char *content;
+
+} TestReceiveStaticCase;
+
+static const TestReceiveStaticCase static_cases[] = {
+	// no static path has the file, its path only has a POST
+	{ "GET /v2/report.json", "200", "405", "Allow: POST, OPTIONS\r\n" },
+	{ "HEAD /v2/report.json", "200", "405", "Allow: POST, OPTIONS\r\n" },
+	{ "DELETE /v2/report.json", "200", "405", "Allow: POST, OPTIONS\r\n" },
+	{ "OPTIONS /v2/report.json", "204", "204", "Allow: POST, OPTIONS\r\n" },
+
+	// a static path has the file, its path also has a POST
+	{ "GET /index.html", "200", "200", "<html>public</html>" },
+	{ "HEAD /index.html", "200", "200", "Content-Length: " },
+	{ "DELETE /index.html", "200", "405", "Allow: POST, OPTIONS\r\n" },
+	{ "OPTIONS /index.html", "204", "204", "Allow: POST, OPTIONS\r\n" },
+
+	// neither a file nor a route
+	{ "GET /v2/missing.json", "200", "200", "HTTP Cerver!" }
+};
+
+static void test_receive_static_cases_run (Cerver *cerver, const bool not_allowed) {
+
+	http_cerver_set_method_not_allowed ((HttpCerver *) cerver->cerver_data, not_allowed);
+
+	for (size_t idx = 0; idx < (sizeof (static_cases) / sizeof (static_cases[0])); idx++) {
+		const TestReceiveStaticCase *static_case = &static_cases[idx];
+
+		char request[TEST_RECEIVE_PATH_SIZE] = { 0 };
+		(void) snprintf (
+			request, TEST_RECEIVE_PATH_SIZE, "%s HTTP/1.1\r\nHost: localhost:8080\r\n\r\n", static_case->line
+		);
+
+		test_receive_whole_case (cerver, static_case->line, request);
+		test_receive_expect (test_receive_status_is (not_allowed ? static_case->not_allowed_status : static_case->status));
+		if (not_allowed) test_receive_expect (test_receive_has_header (static_case->content));
+	}
+
+	http_cerver_set_method_not_allowed ((HttpCerver *) cerver->cerver_data, false);
+
+}
+
+// a path with an extension that no static path has is answered like any other path
+// (it was always answered by the catch all route)
+static void test_receive_static_missing (Cerver *cerver) {
+
+	HttpCerver *http_cerver = (HttpCerver *) cerver->cerver_data;
+
+	test_receive_static_cases_run (cerver, false);
+	test_receive_static_cases_run (cerver, true);
+
+	http_cerver_set_trailing_slash (http_cerver, HTTP_TRAILING_SLASH_REDIRECT);
+
+	test_receive_whole_case (
+		cerver, "a missing file that matches without its slash",
+		"GET /v2/report.json/?page=2 HTTP/1.1\r\nHost: localhost:8080\r\n\r\n"
+	);
+	test_receive_expect (test_receive_status_is ("308"));
+	test_receive_expect (test_receive_has_header ("Location: /v2/report.json?page=2\r\n"));
+
+	http_cerver_set_trailing_slash (http_cerver, HTTP_TREE_DEFAULT_TRAILING_SLASH);
+
+}
+
 // tolerant (the default), strict and redirect
 static void test_receive_trailing_slash (Cerver *cerver) {
 
@@ -3058,6 +3135,7 @@ void http_tests_receive (void) {
 
 	test_receive_groups (cerver);
 	test_receive_method_not_allowed (cerver);
+	test_receive_static_missing (cerver);
 	test_receive_trailing_slash (cerver);
 	test_receive_repeated_header (cerver);
 	test_receive_header_values (cerver);
