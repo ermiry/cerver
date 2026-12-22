@@ -7,7 +7,6 @@ cppcheck src/cerver/events/ring.h preprocessorErrorDirective
 gcc src/cerver/http/core/pairs.c analyzer-malloc-leak
 gcc src/cerver/http/core/upgrade.c analyzer-malloc-leak
 gcc src/cerver/http/headers/types.c analyzer-infinite-loop
-scan-build src/cerver/http/websockets/deflate.c core.uninitialized.ArraySubscript
 clang-tidy src/cerver/system/system.c cert-err34-c
 clang-tidy src/cerver/utils/utils.c cert-msc30-c
 cppcheck src/cerver/threads/jobs.c autoVariables
