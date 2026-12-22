@@ -909,6 +909,11 @@ ssize_t tls_connection_receive (
 	ssize_t retval = -1;
 	bool receiving = true;
 
+	// records without data (key updates) can arrive without an end: a read that does not wait takes from the socket
+	// once, and never when it starts with records, its callers read again while there are some: the poller reports
+	// what is left after the other connections had their turn
+	bool taken = (flags & MSG_DONTWAIT) && tls_connection_pending (connection);
+
 	while (receiving) {
 		size_t read = 0;
 		const CryptoTlsResult result = tls_connection_receive_step (connection, buffer, size, &read);
@@ -928,8 +933,14 @@ ssize_t tls_connection_receive (
 			receiving = false;
 		}
 
+		else if (taken && (flags & MSG_DONTWAIT)) {
+			errno = EAGAIN;
+			receiving = false;
+		}
+
 		else {
 			const ssize_t received = tls_connection_receive_records (connection, TLS_INPUT_SIZE, flags & MSG_DONTWAIT);
+			taken = true;
 
 			// a close without close_notify ends the stream as a close of the socket
 			if (!received) {

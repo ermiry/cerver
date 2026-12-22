@@ -367,6 +367,16 @@ CERVER_HIDDEN void http_request_client_response_clear_fields (HttpRequestClientR
 
 /**
  * @internal
+ * @brief Checks that the socket of a connection has nothing to read: a read of TLS that does not wait can return
+ * before the end of what came.
+ *
+ * @param[in] connection the connection
+ * @return true when the socket has no bytes and the server did not close it
+ */
+CERVER_HIDDEN bool http_request_client_connection_is_quiet (const HttpRequestClientConnection *connection);
+
+/**
+ * @internal
  * @brief Waits for the socket of a connection until a deadline.
  *
  * @param[in] connection the connection

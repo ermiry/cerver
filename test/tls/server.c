@@ -1,3 +1,4 @@
+#include <errno.h>
 #include <signal.h>
 #include <stdbool.h>
 #include <stdio.h>
@@ -9,6 +10,7 @@
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <pthread.h>
+#include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/time.h>
 
@@ -28,6 +30,8 @@
 #include <cerver/http/requests/request.h>
 #include <cerver/http/responses/response.h>
 #include <cerver/http/routes/tree.h>
+#include <cerver/http/websockets/settings.h>
+#include <cerver/http/websockets/websocket.h>
 
 #include <cerver/tls/cerver.h>
 #include <cerver/tls/tls.h>
@@ -53,6 +57,18 @@
 #define SERVER_MARK_SAMPLES					(1 << 6)
 // the mark and two records with their overhead
 #define SERVER_MARK_LIMIT					(TLS_OUTPUT_FLUSH_MARK + (2 * (TLS_RECORD_PLAINTEXT_SIZE + (1 << 9))))
+
+// records without data, more than a read of the socket takes (TLS_INPUT_SIZE) and less than what a socket keeps
+#define SERVER_RECORDS_MANY					(3 << 9)
+#define SERVER_RECORDS_FEW					(1 << 2)
+#define SERVER_RECORDS_BUFFER_SIZE			(1 << 6)
+
+// the records without data between two bytes of a body or of a frame, the frame always has a length of 16 bits
+#define SERVER_FLOOD_RECORDS_BYTE			(1 << 5)
+#define SERVER_FLOOD_BUFFER_SIZE			(1 << 12)
+#define SERVER_FLOOD_BODY_REQUEST			"POST /echo HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Type: text/plain\r\nContent-Length: %u\r\n\r\n"
+// what a client that sends its records without a pause has sent before another one comes
+#define SERVER_FLOOD_STARTED				(1 << 16)
 
 // where the log of the start of a cerver is read
 #define SERVER_LOG_PIN					"73519"
@@ -111,6 +127,8 @@ static const char *server_ok_status = "HTTP/1.1 200";
 
 static const char *server_expiry_warning = "expires in";
 
+static const char *server_held_request = "GET /held HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+
 static const char *server_tracked_request = "GET /tracked HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
 
 // a path without a route, the default route of cerver answers it
@@ -128,6 +146,10 @@ static CerverHandlerType server_handler_type = CERVER_HANDLER_TYPE_THREADS;
 
 // the TLS of the request of the tracked response while its handler sends it
 static TlsConnection *server_tracked_tls = NULL;
+
+// the socket of the request whose handler waits, the test reads from it until it releases the handler
+static Socket *server_held_socket = NULL;
+static bool server_held_released = false;
 
 typedef struct TlsServer {
 
@@ -195,15 +217,44 @@ static void server_tracked_handler (const HttpReceive *receive, const HttpReques
 
 }
 
+// nobody else reads the connection while its handler runs
+static void server_held_handler (const HttpReceive *receive, const HttpRequest *request) {
+
+	(void) request;
+
+	__atomic_store_n (&server_held_socket, receive->cr->connection->socket, __ATOMIC_SEQ_CST);
+
+	while (!__atomic_load_n (&server_held_released, __ATOMIC_SEQ_CST)) (void) usleep (1 << 10);
+
+	__atomic_store_n (&server_held_socket, NULL, __ATOMIC_SEQ_CST);
+
+	(void) http_response_json_msg_send (receive, HTTP_STATUS_OK, "held");
+
+}
+
+static void server_socket_message (
+	HttpWebSocket *web_socket, HttpWebSocketOpcode type, const void *data, size_t size
+) {
+
+	(void) http_web_socket_send (web_socket, type, data, size);
+
+}
+
 static void server_routes (HttpCerver *http_cerver) {
 
 	HttpGroup *root = http_cerver_group_create (http_cerver, "");
 	(void) http_group_get (root, "hello", server_hello);
 	(void) http_group_get (root, "tracked", server_tracked_handler);
+	(void) http_group_get (root, "held", server_held_handler);
 	(void) http_group_post (root, "echo", server_echo);
 	(void) http_group_get (root, "name", server_name);
 	(void) http_group_get (root, "certificate", server_certificate);
 	(void) http_group_get (root, "large", server_large_handler);
+
+	HttpWebSocketHandlers socket_handlers;
+	(void) memset (&socket_handlers, 0, sizeof (HttpWebSocketHandlers));
+	socket_handlers.on_message = server_socket_message;
+	test_check_ptr (http_group_web_socket_add (root, "socket", &socket_handlers));
 
 	HttpGroup *mtls = http_cerver_group_create (http_cerver, "mtls");
 	http_group_set_client_certificate (mtls, HTTP_CLIENT_CERTIFICATE_REQUIRED);
@@ -237,6 +288,10 @@ static Cerver *server_create (const u16 port, TlsSettings *settings) {
 	cerver_set_reusable_address_flags (cerver, true);
 	cerver_set_thpool_n_threads (cerver, SERVER_THREADS);
 	cerver_set_io_threads (cerver, SERVER_IO_THREADS);
+
+	http_cerver_set_headers_timeout (
+		(HttpCerver *) cerver->cerver_data, HTTP_CERVER_DEFAULT_HEADERS_TIMEOUT * test_time_scale ()
+	);
 
 	server_routes ((HttpCerver *) cerver->cerver_data);
 
@@ -1256,6 +1311,347 @@ static void test_server_flush_mark (const TestCertificates *certificates) {
 
 }
 
+static double server_records_limit (void) {
+
+	return test_wait_now () + (double) (TEST_WAIT_SECONDS * test_time_scale ());
+
+}
+
+// what the client writes stays in memory, the test decides when its bytes are sent
+static BIO *server_records_start (RawTls *raw) {
+
+	BIO *records = BIO_new (BIO_s_mem ());
+	test_check_ptr (records);
+	SSL_set0_wbio (raw->ssl, records);
+
+	return records;
+
+}
+
+static void server_records_updates (RawTls *raw, const unsigned int n_updates, const int type) {
+
+	for (unsigned int index = 0; index < n_updates; index++) {
+		test_check_int_eq (SSL_key_update (raw->ssl, type), 1, NULL);
+		test_check_int_eq (SSL_do_handshake (raw->ssl), 1, NULL);
+	}
+
+}
+
+static void server_records_data (RawTls *raw, const char *data) {
+
+	size_t written = 0;
+	test_check_int_eq (SSL_write_ex (raw->ssl, data, strlen (data), &written), 1, NULL);
+
+}
+
+static size_t server_records_queued (const int fd) {
+
+	int queued = 0;
+	test_check_int_eq (ioctl (fd, FIONREAD, &queued), 0, NULL);
+
+	return (size_t) queued;
+
+}
+
+// sends up to size bytes of the records, and waits until all of them are in the socket of the cerver
+static size_t server_records_send (const RawTls *raw, BIO *records, const int server_fd, const size_t size) {
+
+	char *bytes = NULL;
+	const size_t waiting = (size_t) BIO_get_mem_data (records, &bytes);
+	const size_t sending = (size < waiting) ? size : waiting;
+	const size_t expected = server_records_queued (server_fd) + sending;
+
+	test_check_int_eq ((int) send (raw->fd, bytes, sending, 0), (int) sending, NULL);
+
+	// what was sent leaves the memory
+	char *sent = (char *) malloc (sending);
+	test_check_ptr (sent);
+	test_check_int_eq (BIO_read (records, sent, (int) sending), (int) sending, NULL);
+	free (sent);
+
+	const double limit = server_records_limit ();
+	while ((server_records_queued (server_fd) < expected) && (test_wait_now () < limit)) (void) usleep (1 << 10);
+	test_check_unsigned_eq (server_records_queued (server_fd), expected, NULL);
+
+	return sending;
+
+}
+
+static void server_records_check_data (Socket *socket, const int flags, const char *expected) {
+
+	char buffer[SERVER_RECORDS_BUFFER_SIZE] = { 0 };
+	test_check_int_eq ((int) socket_receive (socket, buffer, sizeof (buffer) - 1, flags), (int) strlen (expected), NULL);
+	test_check_str_eq (buffer, expected, NULL);
+
+}
+
+// a read that does not wait and found no data: what was received was decrypted, so only the socket has more
+static void server_records_check_none (Socket *socket) {
+
+	char buffer[SERVER_RECORDS_BUFFER_SIZE] = { 0 };
+	const ssize_t received = socket_receive (socket, buffer, sizeof (buffer), MSG_DONTWAIT);
+	const int error = errno;
+	test_check_int_eq ((int) received, -1, NULL);
+	test_check_int_eq (error, EAGAIN, NULL);
+	test_check_false (socket_pending (socket));
+
+}
+
+// each read that does not wait takes from the socket once, until the socket has less than what is left
+static void server_records_check_turns (Socket *socket, const int server_fd, const size_t left) {
+
+	unsigned int turns = 0;
+	size_t queued = server_records_queued (server_fd);
+	while (queued > left) {
+		server_records_check_none (socket);
+
+		const size_t now = server_records_queued (server_fd);
+		test_check_true (now < queued);
+		test_check_true ((queued - now) <= TLS_INPUT_SIZE);
+
+		queued = now;
+		turns += 1;
+	}
+
+	test_check_true (turns > 1);
+
+}
+
+// records without data never hold the thread that reads without waiting: it takes from the socket once and returns.
+// The records that one read brought are all handled before that, the poller of the connection would not report them
+static void test_server_records (const TestCertificates *certificates) {
+
+	TlsServer *server = server_start (server_settings (certificates));
+
+	RawTlsOptions options = server_options (certificates);
+	options.min_version = TLS1_3_VERSION;
+	RawTls *raw = raw_tls_connect (server->port, &options);
+	test_check_true (raw->connected);
+	server_read_timeout (raw);
+
+	__atomic_store_n (&server_held_released, false, __ATOMIC_SEQ_CST);
+	server_records_data (raw, server_held_request);
+
+	Socket *socket = NULL;
+	const double limit = server_records_limit ();
+	while (!(socket = __atomic_load_n (&server_held_socket, __ATOMIC_SEQ_CST)) && (test_wait_now () < limit)) {
+		(void) usleep (1 << 10);
+	}
+	test_check_ptr (socket);
+	const int server_fd = socket->sock_fd;
+
+	BIO *records = server_records_start (raw);
+
+	// only records without data, more than a read takes
+	server_records_updates (raw, SERVER_RECORDS_MANY, SSL_KEY_UPDATE_NOT_REQUESTED);
+	test_check_true (server_records_send (raw, records, server_fd, SIZE_MAX) > TLS_INPUT_SIZE);
+	server_records_check_turns (socket, server_fd, 0);
+	server_records_check_none (socket);
+
+	// records without data and then data, in the same read
+	server_records_updates (raw, SERVER_RECORDS_FEW, SSL_KEY_UPDATE_NOT_REQUESTED);
+	server_records_data (raw, "first");
+	(void) server_records_send (raw, records, server_fd, SIZE_MAX);
+	server_records_check_data (socket, MSG_DONTWAIT, "first");
+	server_records_check_none (socket);
+
+	// many records with data in the same read
+	server_records_data (raw, "first");
+	server_records_data (raw, "second");
+	server_records_data (raw, "third");
+	(void) server_records_send (raw, records, server_fd, SIZE_MAX);
+	server_records_check_data (socket, MSG_DONTWAIT, "first");
+	test_check_true (socket_pending (socket));
+	server_records_check_data (socket, MSG_DONTWAIT, "second");
+	test_check_true (socket_pending (socket));
+	server_records_check_data (socket, MSG_DONTWAIT, "third");
+	server_records_check_none (socket);
+
+	// a read that starts with records never takes from the socket: the bytes that come between them would keep it reading
+	server_records_data (raw, "first");
+	server_records_updates (raw, SERVER_RECORDS_MANY, SSL_KEY_UPDATE_NOT_REQUESTED);
+	(void) server_records_send (raw, records, server_fd, SIZE_MAX);
+	server_records_check_data (socket, MSG_DONTWAIT, "first");
+	test_check_true (socket_pending (socket));
+	const size_t queued = server_records_queued (server_fd);
+	test_check_true (queued > 0);
+	server_records_check_none (socket);
+	test_check_unsigned_eq (server_records_queued (server_fd), queued, NULL);
+	server_records_check_none (socket);
+	test_check_unsigned_eq (server_records_queued (server_fd), 0, NULL);
+
+	// a record that arrives in two parts
+	server_records_data (raw, "first");
+	(void) server_records_send (raw, records, server_fd, SERVER_RECORDS_FEW);
+	server_records_check_none (socket);
+	(void) server_records_send (raw, records, server_fd, SIZE_MAX);
+	server_records_check_data (socket, MSG_DONTWAIT, "first");
+
+	// a read that waits returns with the data, whatever comes before it
+	server_records_updates (raw, SERVER_RECORDS_MANY, SSL_KEY_UPDATE_NOT_REQUESTED);
+	server_records_data (raw, "first");
+	(void) server_records_send (raw, records, server_fd, SIZE_MAX);
+	server_records_check_data (socket, 0, "first");
+
+	__atomic_store_n (&server_held_released, true, __ATOMIC_SEQ_CST);
+	test_check_unsigned_eq (raw_tls_response (raw, NULL, 0), 200, NULL);
+
+	raw_tls_close (raw);
+
+	server_stop (server);
+
+}
+
+// what a client sends with its records without data
+typedef enum ServerFloodType {
+
+	SERVER_FLOOD_NONE			= 0,
+	// the records ask for the ones of the cerver
+	SERVER_FLOOD_REQUESTED		= 1,
+	// the bytes of the body of a request between them
+	SERVER_FLOOD_BODY			= 2,
+	// the bytes of a frame of a WebSocket between them
+	SERVER_FLOOD_FRAME			= 3,
+	SERVER_FLOOD_TYPES			= 4
+
+} ServerFloodType;
+
+// a client that sends its records without data without a pause, and something that is answered at their end
+typedef struct ServerFlood {
+
+	RawTls *raw;
+	BIO *records;
+	ServerFloodType type;
+	size_t sent;
+	bool answered;
+	bool succeeded;
+
+} ServerFlood;
+
+static const char *server_flood_socket_request = "GET /socket HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+	"Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n";
+
+// a text frame of 16 bits of length, with a mask of zeros
+static const unsigned char server_flood_frame_head[] = { 0x81, 0xfe };
+static const unsigned char server_flood_frame_mask[] = { 0, 0, 0, 0 };
+
+static void *server_flood_thread (void *flood_ptr) {
+
+	ServerFlood *flood = (ServerFlood *) flood_ptr;
+
+	char *bytes = NULL;
+	const size_t size = (size_t) BIO_get_mem_data (flood->records, &bytes);
+
+	bool sending = true;
+	while (sending && (flood->sent < size)) {
+		const ssize_t sent = send (flood->raw->fd, bytes + flood->sent, size - flood->sent, 0);
+		if (sent > 0) (void) __atomic_add_fetch (&flood->sent, (size_t) sent, __ATOMIC_SEQ_CST);
+		else sending = false;
+	}
+
+	if (flood->type == SERVER_FLOOD_FRAME) {
+		// the same message comes back
+		char message[SERVER_FLOOD_BUFFER_SIZE] = { 0 };
+		size_t read = 0;
+		flood->succeeded = (SSL_read_ex (flood->raw->ssl, message, sizeof (message), &read) == 1)
+			&& ((unsigned char) message[0] == server_flood_frame_head[0]);
+	}
+
+	else flood->succeeded = (raw_tls_response (flood->raw, NULL, 0) == 200);
+
+	__atomic_store_n (&flood->answered, true, __ATOMIC_SEQ_CST);
+
+	return NULL;
+
+}
+
+static void server_flood_bytes (const ServerFlood *flood, const unsigned int n_records) {
+
+	for (unsigned int index = 0; index < (n_records / SERVER_FLOOD_RECORDS_BYTE); index++) {
+		server_records_updates (flood->raw, SERVER_FLOOD_RECORDS_BYTE, SSL_KEY_UPDATE_NOT_REQUESTED);
+		server_records_data (flood->raw, "a");
+	}
+
+}
+
+// makes everything that the client sends, a WebSocket is opened before
+static void server_flood_create (ServerFlood *flood) {
+
+	RawTls *raw = flood->raw;
+
+	const unsigned int n_records = tls_test_flood_records (test_time_scale ());
+	const unsigned int n_bytes = n_records / SERVER_FLOOD_RECORDS_BYTE;
+
+	if (flood->type == SERVER_FLOOD_FRAME) {
+		test_check_unsigned_eq (raw_tls_request (raw, server_flood_socket_request, NULL, 0), 101, NULL);
+	}
+
+	flood->records = server_records_start (raw);
+
+	if (flood->type == SERVER_FLOOD_BODY) {
+		char head[SERVER_FLOOD_BUFFER_SIZE];
+		(void) snprintf (head, sizeof (head), SERVER_FLOOD_BODY_REQUEST, n_bytes);
+		server_records_data (raw, head);
+		server_flood_bytes (flood, n_records);
+	}
+
+	else if (flood->type == SERVER_FLOOD_FRAME) {
+		const unsigned char length[] = { (unsigned char) (n_bytes >> 8), (unsigned char) (n_bytes & 0xff) };
+		size_t written = 0;
+		test_check_int_eq (SSL_write_ex (raw->ssl, server_flood_frame_head, sizeof (server_flood_frame_head), &written), 1, NULL);
+		test_check_int_eq (SSL_write_ex (raw->ssl, length, sizeof (length), &written), 1, NULL);
+		test_check_int_eq (SSL_write_ex (raw->ssl, server_flood_frame_mask, sizeof (server_flood_frame_mask), &written), 1, NULL);
+		server_flood_bytes (flood, n_records);
+	}
+
+	else {
+		server_records_updates (
+			raw, n_records,
+			(flood->type == SERVER_FLOOD_REQUESTED) ? SSL_KEY_UPDATE_REQUESTED : SSL_KEY_UPDATE_NOT_REQUESTED
+		);
+		server_records_data (raw, server_close_request);
+	}
+
+}
+
+// the other clients of an event loop have their turn while a client sends records without data: a new one is answered
+// before what comes at the end of those records, that is answered too
+static void test_server_flood (const TestCertificates *certificates, const ServerFloodType type) {
+
+	TlsServer *server = server_start (server_settings (certificates));
+
+	RawTlsOptions options = server_options (certificates);
+	options.min_version = TLS1_3_VERSION;
+
+	ServerFlood flood;
+	(void) memset (&flood, 0, sizeof (ServerFlood));
+	flood.type = type;
+	flood.raw = raw_tls_connect (server->port, &options);
+	test_check_true (flood.raw->connected);
+	server_read_timeout (flood.raw);
+	server_flood_create (&flood);
+
+	pthread_t thread;
+	test_check_int_eq (pthread_create (&thread, NULL, server_flood_thread, &flood), 0, NULL);
+
+	const double limit = server_records_limit ();
+	while ((__atomic_load_n (&flood.sent, __ATOMIC_SEQ_CST) < SERVER_FLOOD_STARTED) && (test_wait_now () < limit)) {
+		(void) usleep (1 << 10);
+	}
+	test_check_true (__atomic_load_n (&flood.sent, __ATOMIC_SEQ_CST) >= SERVER_FLOOD_STARTED);
+
+	test_check_unsigned_eq (server_status (server, &options, server_hello_request, NULL), 200, NULL);
+	if (!tls_test_under_valgrind ()) test_check_false (__atomic_load_n (&flood.answered, __ATOMIC_SEQ_CST));
+
+	test_check_int_eq (pthread_join (thread, NULL), 0, NULL);
+	test_check_true (flood.succeeded);
+
+	raw_tls_close (flood.raw);
+
+	server_stop (server);
+
+}
+
 // a certificate that expires before TLS_CERTIFICATE_EXPIRY_WARNING_DAYS is a warning of the start of its cerver,
 // that goes to stderr: the test reads it from a file while the cerver starts
 static void test_server_expiry_warning (const TestCertificates *certificates) {
@@ -1409,6 +1805,12 @@ static void server_tests (const TestCertificates *certificates) {
 	test_server_expiry_warning (certificates);
 	test_server_key_error (certificates);
 	test_server_flush_mark (certificates);
+	test_server_records (certificates);
+
+	// with threads, each client has its own
+	if (server_handler_type == CERVER_HANDLER_TYPE_EVENTS) {
+		for (unsigned int type = 0; type < SERVER_FLOOD_TYPES; type++) test_server_flood (certificates, (ServerFloodType) type);
+	}
 
 }
 
