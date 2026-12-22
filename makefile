@@ -644,6 +644,7 @@ bench: $(BENCHOBJS)
 	$(CC) $(BENCHINC) ./$(BENCHBUILD)/base64.o -o ./$(BENCHTARGET)/base64 $(BENCHLIBS)
 	$(CC) $(BENCHINC) ./$(BENCHBUILD)/frames.o -o ./$(BENCHTARGET)/frames $(BENCHLIBS)
 	$(CC) $(BENCHINC) ./$(BENCHBUILD)/handler.o -o ./$(BENCHTARGET)/handler $(BENCHLIBS)
+	$(CC) $(BENCHINC) ./$(BENCHBUILD)/hash.o -o ./$(BENCHTARGET)/hash $(BENCHLIBS)
 	$(CC) $(BENCHINC) ./$(BENCHBUILD)/web.o -o ./$(BENCHTARGET)/web $(BENCHLIBS)
 
 # matches real routes with the matcher of 2.0b-58 and with the routes tree
