@@ -83,6 +83,9 @@
 // the bytes that are read at once of a file: of the authorities, for the identity of the sessions, or of a configuration
 #define CRYPTO_TLS_FILE_READ_SIZE	(1 << 12)
 
+// what starts the query of the URI of a key
+#define CRYPTO_TLS_URI_QUERY	"?"
+
 // the sessions that a client keeps for their destinations: 2^6
 #define CRYPTO_TLS_CLIENT_CACHE_SIZE	64
 
@@ -1101,6 +1104,14 @@ static EVP_PKEY *crypto_tls_key_from_store (const CryptoTlsContext *context, con
 
 }
 
+// the part of the path or of the URI of a key that can be logged: the query of a URI can have the PIN of its store
+// (RFC 7512, pin-value), also when the URI was taken as a path
+static void crypto_tls_key_name (const char *key_path, char *name, const size_t name_size) {
+
+	(void) snprintf (name, name_size, "%.*s", (int) strcspn (key_path, CRYPTO_TLS_URI_QUERY), key_path);
+
+}
+
 // a key that its certificate did not take ends here
 static void crypto_tls_key_release (EVP_PKEY *key) {
 
@@ -1126,9 +1137,12 @@ static bool crypto_tls_use_key (
 		retval = (SSL_CTX_use_PrivateKey_file (ctx, key_path, SSL_FILETYPE_PEM) == 1);
 	}
 
-	if (!retval) crypto_tls_error (error, error_size, "the key could not be loaded:", key_path);
+	char name[TLS_ERROR_SIZE] = { 0 };
+	crypto_tls_key_name (key_path, name, sizeof (name));
+
+	if (!retval) crypto_tls_error (error, error_size, "the key could not be loaded:", name);
 	else if (SSL_CTX_check_private_key (ctx) != 1) {
-		crypto_tls_error (error, error_size, "the key does not match its certificate:", key_path);
+		crypto_tls_error (error, error_size, "the key does not match its certificate:", name);
 		retval = false;
 	}
 
