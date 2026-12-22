@@ -371,6 +371,12 @@ struct _Connection {
 	/** @brief The next deleted connection that waits to be reused. */
 	struct _Connection *recycle_next;
 
+	/**
+	 * @brief The listener of the cerver that accepted the connection, see connection_get_listener ().
+	 * @since 1.9.6
+	 */
+	u32 listener;
+
 };
 
 /** @brief A connection, see struct _Connection. */
@@ -580,6 +586,16 @@ CERVER_EXPORT void connection_set_received_data (
 CERVER_EXPORT void connection_set_update_timeout (
 	Connection *connection, u32 timeout
 );
+
+/**
+ * @brief Returns the id of the listener of the cerver that accepted the connection.
+ *
+ * @param[in] connection the connection
+ * @return the id from cerver_listener_add (), or #CERVER_LISTENER_MAIN (0) for the main one, a connection that was not
+ * accepted by a cerver or a NULL connection
+ * @since 1.9.6
+ */
+CERVER_EXPORT u32 connection_get_listener (const Connection *connection);
 
 /**
  * @brief Sets how long a send waits for space in a full non blocking socket before it fails.
