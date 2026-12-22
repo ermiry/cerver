@@ -8,6 +8,9 @@
 
 #include "cerver/types/types.h"
 
+#include "cerver/utils/log.h"
+
+#include "cerver/http/headers/fields.h"
 #include "cerver/http/headers/header.h"
 
 // the line of a header in a response
@@ -58,19 +61,50 @@ static u8 http_response_header_take (
 
 }
 
+// a value with a CR, a LF or a NUL would end its line, what follows it would be another header:
+// the log has the name of the header, never its value
+static u8 http_response_header_set_value (
+	HttpHeader *header, const http_header type,
+	const char *value, const size_t value_length
+) {
+
+	u8 retval = 1;
+
+	if (http_header_value_is_valid (value, value_length)) {
+		char line[HTTP_HEADER_VALUE_SIZE];
+		const int length = snprintf (
+			line, HTTP_HEADER_VALUE_SIZE,
+			HTTP_HEADER_LINE_FORMAT,
+			http_header_string (type), value
+		);
+
+		retval = http_response_header_take (header, line, length);
+
+		if (retval) {
+			cerver_log_warning (
+				"The %s header does not fit in a header of a response, it was not added",
+				http_header_string (type)
+			);
+		}
+	}
+
+	else {
+		cerver_log_warning (
+			"The value of the %s header has a CR, a LF or a NUL, it was not added",
+			http_header_string (type)
+		);
+	}
+
+	return retval;
+
+}
+
 u8 http_response_header_set_with_type (
 	HttpHeader *header, const http_header type,
 	const char *actual_header
 ) {
 
-	char line[HTTP_HEADER_VALUE_SIZE];
-	const int length = snprintf (
-		line, HTTP_HEADER_VALUE_SIZE,
-		HTTP_HEADER_LINE_FORMAT,
-		http_header_string (type), actual_header
-	);
-
-	return http_response_header_take (header, line, length);
+	return http_response_header_set_value (header, type, actual_header, strlen (actual_header));
 
 }
 
@@ -88,7 +122,14 @@ u8 http_response_header_set_with_type_and_args (
 	);
 
 	if ((length >= 0) && (length < HTTP_HEADER_ACTUAL_SIZE)) {
-		retval = http_response_header_set_with_type (header, type, actual_header);
+		retval = http_response_header_set_value (header, type, actual_header, (size_t) length);
+	}
+
+	else {
+		cerver_log_warning (
+			"The value of the %s header does not fit in a header of a response, it was not added",
+			http_header_string (type)
+		);
 	}
 
 	return retval;

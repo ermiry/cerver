@@ -270,18 +270,10 @@ void http_response_set_header (
 // a header that was set is counted once,
 // the one that does not fit is not a header of the response, that keeps the one it had
 static u8 http_response_header_added (
-	HttpResponse *response, const http_header type,
-	const bool had, const u8 result
+	HttpResponse *response, const bool had, const u8 result
 ) {
 
-	if (result) {
-		cerver_log_warning (
-			"The %s header does not fit in a header of a response, it was not added",
-			http_header_string (type)
-		);
-	}
-
-	else if (!had) response->n_headers += 1;
+	if (!result && !had) response->n_headers += 1;
 
 	return result;
 
@@ -303,7 +295,7 @@ u8 http_response_add_header (
 		const bool had = (response->headers[type].len > 0);
 
 		retval = http_response_header_added (
-			response, type, had,
+			response, had,
 			http_response_header_set_with_type (
 				&response->headers[type], type, actual_header
 			)
@@ -330,7 +322,7 @@ u8 http_response_add_custom_header (
 		const bool had = (response->headers[type].len > 0);
 
 		retval = http_response_header_added (
-			response, type, had,
+			response, had,
 			http_response_header_set_with_type_and_args (
 				&response->headers[type], type,
 				format, args

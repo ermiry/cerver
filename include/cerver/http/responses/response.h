@@ -235,7 +235,8 @@ CERVER_EXPORT void http_response_set_status (
 /**
  * @brief Sets the header of a response as the bytes that are sent.
  *
- * It releases the compiled header that the response had.
+ * It releases the compiled header that the response had. The bytes are sent as they are: the application checks the
+ * values that it writes in them.
  *
  * @param[in,out] response the response
  * @param[in] header the status line and the headers, with the empty line; the response owns them and frees them
@@ -253,8 +254,8 @@ CERVER_EXPORT void http_response_set_header (
  * @param[in] type the header
  * @param[in] actual_header the value, copied
  * @retval 0 the header was set
- * @retval 1 a NULL argument, a type out of the map, or a line that does not fit in HTTP_HEADER_VALUE_SIZE (it is
- * logged and the header keeps what it had)
+ * @retval 1 a NULL argument, a type out of the map, a value with a CR or a LF, or a line that does not fit in
+ * HTTP_HEADER_VALUE_SIZE (it is logged and the header keeps what it had)
  * @note A header that was already compiled does not change; compile it again after the change.
  */
 CERVER_EXPORT u8 http_response_add_header (
@@ -270,8 +271,8 @@ CERVER_EXPORT u8 http_response_add_header (
  * @param[in] format the printf () format of the value
  * @param[in] ... the arguments of the format
  * @retval 0 the header was set
- * @retval 1 a NULL argument, a type out of the map, a value that does not fit in HTTP_HEADER_ACTUAL_SIZE or a line
- * that does not fit in HTTP_HEADER_VALUE_SIZE (it is not added cut)
+ * @retval 1 a NULL argument, a type out of the map, a value with a CR, a LF or a NUL, a value that does not fit in
+ * HTTP_HEADER_ACTUAL_SIZE or a line that does not fit in HTTP_HEADER_VALUE_SIZE (it is not added cut)
  */
 CERVER_EXPORT u8 http_response_add_custom_header (
 	HttpResponse *response,
