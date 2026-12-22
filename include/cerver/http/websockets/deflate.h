@@ -63,6 +63,13 @@ extern "C" {
 #endif
 
 /**
+ * @brief The memory that the compressions of some connections can take, and the one that they took.
+ *
+ * @since 3.0b-18
+ */
+typedef struct HttpWebSocketDeflateBudget HttpWebSocketDeflateBudget;
+
+/**
  * @brief How cerver wants to use the extension, in the server or in the client.
  */
 typedef struct HttpWebSocketDeflateOptions {
@@ -87,6 +94,13 @@ typedef struct HttpWebSocketDeflateOptions {
 
 	/** @brief The messages smaller than this are sent without compression. */
 	size_t min_size;
+	/**
+	 * @brief The budget that the compressions that are created with these options take their memory from, NULL
+	 * for none; it is not owned by the options.
+	 *
+	 * @since 3.0b-18
+	 */
+	HttpWebSocketDeflateBudget *budget;
 
 } HttpWebSocketDeflateOptions;
 
@@ -106,6 +120,64 @@ CERVER_PUBLIC void http_web_socket_deflate_options_init (
  * @return true
  */
 CERVER_PUBLIC bool http_web_socket_deflate_available (void);
+
+/**
+ * @brief Creates a budget for the memory of the compressions of some connections.
+ *
+ * When the compression of a new connection does not fit in what is left of the budget, the server answers its
+ * offer with the parameters that take the least memory (no side keeps its context between two messages, and both
+ * compress with a small window), and when it does not fit either the offer is declined, so the connection goes on
+ * without compression. The connections that were already accepted are not touched. The budget is not exact:
+ * the output of a compression grows with its messages and is not counted, and connections that are accepted at
+ * the same time can pass the limit by their own cost. Only the server decides with it; the compressions of a
+ * client are counted too.
+ *
+ * @param[in] limit the bytes, 0 is no limit
+ * @return the new budget, released with http_web_socket_deflate_budget_delete (); NULL if it could not be allocated
+ * @since 3.0b-18
+ */
+CERVER_PUBLIC HttpWebSocketDeflateBudget *http_web_socket_deflate_budget_create (const size_t limit);
+
+/**
+ * @brief Releases the reference of the owner of a budget: its memory is released with the last compression that
+ * was created with it.
+ *
+ * @param[in] budget the budget, it can be NULL
+ * @warning It is called when no options with the budget are going to be used again to negotiate or to create a
+ * compression.
+ * @since 3.0b-18
+ */
+CERVER_PUBLIC void http_web_socket_deflate_budget_delete (HttpWebSocketDeflateBudget *budget);
+
+/**
+ * @brief Sets the limit of a budget, for the connections that are accepted from now on.
+ *
+ * @param[in,out] budget the budget, it can be NULL
+ * @param[in] limit the bytes, 0 is no limit
+ * @threadsafety It can be called from any thread.
+ * @since 3.0b-18
+ */
+CERVER_PUBLIC void http_web_socket_deflate_budget_set_limit (
+	HttpWebSocketDeflateBudget *budget, const size_t limit
+);
+
+/**
+ * @brief Returns the limit of a budget.
+ *
+ * @param[in] budget the budget
+ * @return the bytes, 0 for no limit or for a NULL budget
+ * @since 3.0b-18
+ */
+CERVER_PUBLIC size_t http_web_socket_deflate_budget_limit (const HttpWebSocketDeflateBudget *budget);
+
+/**
+ * @brief Returns the memory that the compressions that were created with a budget took from it.
+ *
+ * @param[in] budget the budget
+ * @return the bytes, 0 for a NULL budget
+ * @since 3.0b-18
+ */
+CERVER_PUBLIC size_t http_web_socket_deflate_budget_used (const HttpWebSocketDeflateBudget *budget);
 
 /**
  * @brief The parameters that were agreed for a connection.
@@ -138,7 +210,8 @@ typedef struct HttpWebSocketDeflateParameters {
  * @param[in] length the length of the value
  * @param[in] options the options of the server
  * @param[out] parameters the parameters of the offer that was accepted
- * @return true when an offer was accepted; false for a NULL argument or disabled options
+ * @return true when an offer was accepted; false for a NULL argument, disabled options, or when no offer fits
+ * in the budget of the options
  */
 CERVER_PUBLIC bool http_web_socket_deflate_negotiate (
 	const char *offers, const size_t length,
@@ -238,8 +311,25 @@ typedef struct HttpWebSocketDeflate {
 } HttpWebSocketDeflate;
 
 /**
+ * @brief Returns the memory that the compression of a connection is counted with in a budget: its compressor,
+ * its decompressor and their first buffers, with the windows that were agreed.
+ *
+ * @param[in] role the role of this side
+ * @param[in] parameters the parameters that were agreed
+ * @param[in] options the options, for their memory level
+ * @return the bytes, an estimate (with zlib, of the same windows in the compression of cerver); 0 for a NULL
+ * argument
+ * @since 3.0b-18
+ */
+CERVER_PUBLIC size_t http_web_socket_deflate_cost (
+	const HttpWebSocketRole role,
+	const HttpWebSocketDeflateParameters *parameters,
+	const HttpWebSocketDeflateOptions *options
+);
+
+/**
  * @brief Creates the compressor and the decompressor of a connection; their states are created when they are
- * first used.
+ * first used, and its cost is taken from the budget of the options now.
  *
  * The decompressor takes the window of the compressor of the peer only when the response has it, and the largest
  * one otherwise (RFC 7692 section 7.2.2).
@@ -257,9 +347,10 @@ CERVER_PUBLIC HttpWebSocketDeflate *http_web_socket_deflate_create (
 );
 
 /**
- * @brief Releases a compression, its states and its buffers.
+ * @brief Releases a compression, its states and its buffers, and gives its cost back to its budget.
  *
  * @param[in] deflate the compression, it can be NULL
+ * @warning Only a compression that http_web_socket_deflate_create () returned.
  */
 CERVER_PUBLIC void http_web_socket_deflate_delete (HttpWebSocketDeflate *deflate);
 

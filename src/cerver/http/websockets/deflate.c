@@ -69,6 +69,10 @@ static const char *http_web_socket_deflate_delimiters = { "()<>@,;:\\\"/[]?={}" 
 
 static const u8 http_web_socket_deflate_tail[HTTP_WEB_SOCKET_DEFLATE_TAIL_SIZE] = { 0x00, 0x00, 0xFF, 0xFF };
 
+// the window bits that a side takes when the memory of the compression is over its budget:
+// the compressor of cerver does not take less memory with a smaller window, and zlib does not compress with one
+#define HTTP_WEB_SOCKET_DEFLATE_DEGRADED_BITS			9
+
 #ifdef CERVER_ZLIB
 // the payload of a message without bytes: the header of a block without compression
 static const u8 http_web_socket_deflate_empty_block = 0x00;
@@ -76,6 +80,26 @@ static const u8 http_web_socket_deflate_empty_block = 0x00;
 // the bit of the data_type of zlib that says that inflate () stopped between two blocks
 #define HTTP_WEB_SOCKET_DEFLATE_BLOCK_BOUNDARY			(1 << 7)
 #endif
+
+// the memory that the compressions of the connections can take, and the one that they took
+struct HttpWebSocketDeflateBudget {
+
+	size_t limit;
+	size_t used;
+	// the owner and each compression that was created with the budget
+	unsigned int references;
+
+};
+
+// a compression with the budget that it took its memory from
+typedef struct HttpWebSocketDeflateActual {
+
+	// the first field, so the compression is given as it
+	HttpWebSocketDeflate deflate;
+	HttpWebSocketDeflateBudget *budget;
+	size_t reserved;
+
+} HttpWebSocketDeflateActual;
 
 void http_web_socket_deflate_options_init (
 	HttpWebSocketDeflateOptions *options
@@ -88,6 +112,7 @@ void http_web_socket_deflate_options_init (
 		options->window_bits = HTTP_WEB_SOCKET_DEFLATE_MAX_WINDOW_BITS;
 		options->no_context_takeover = false;
 		options->min_size = HTTP_WEB_SOCKET_DEFLATE_DEFAULT_MIN_SIZE;
+		options->budget = NULL;
 	}
 
 }
@@ -109,6 +134,80 @@ static u8 http_web_socket_deflate_compression_bits_min (void) {
 	#endif
 
 }
+
+#pragma region budget
+
+HttpWebSocketDeflateBudget *http_web_socket_deflate_budget_create (const size_t limit) {
+
+	HttpWebSocketDeflateBudget *budget = (HttpWebSocketDeflateBudget *) calloc (
+		1, sizeof (HttpWebSocketDeflateBudget)
+	);
+
+	if (budget) {
+		budget->limit = limit;
+		budget->references = 1;
+	}
+
+	return budget;
+
+}
+
+static void http_web_socket_deflate_budget_retain (HttpWebSocketDeflateBudget *budget) {
+
+	(void) __atomic_add_fetch (&budget->references, 1, __ATOMIC_SEQ_CST);
+
+}
+
+// the budget is released with its last reference: a connection can outlive the owner of its budget
+static void http_web_socket_deflate_budget_release (HttpWebSocketDeflateBudget *budget) {
+
+	if (!__atomic_sub_fetch (&budget->references, 1, __ATOMIC_SEQ_CST)) free (budget);
+
+}
+
+void http_web_socket_deflate_budget_delete (HttpWebSocketDeflateBudget *budget) {
+
+	if (budget) http_web_socket_deflate_budget_release (budget);
+
+}
+
+void http_web_socket_deflate_budget_set_limit (HttpWebSocketDeflateBudget *budget, const size_t limit) {
+
+	if (budget) __atomic_store_n (&budget->limit, limit, __ATOMIC_SEQ_CST);
+
+}
+
+size_t http_web_socket_deflate_budget_limit (const HttpWebSocketDeflateBudget *budget) {
+
+	return budget ? __atomic_load_n (&budget->limit, __ATOMIC_SEQ_CST) : 0;
+
+}
+
+size_t http_web_socket_deflate_budget_used (const HttpWebSocketDeflateBudget *budget) {
+
+	return budget ? __atomic_load_n (&budget->used, __ATOMIC_SEQ_CST) : 0;
+
+}
+
+// a budget without a limit takes any cost
+static bool http_web_socket_deflate_budget_fits (
+	const HttpWebSocketDeflateBudget *budget, const size_t cost
+) {
+
+	bool fits = true;
+
+	const size_t limit = http_web_socket_deflate_budget_limit (budget);
+	if (limit) {
+		const size_t used = http_web_socket_deflate_budget_used (budget);
+
+		fits = (used < limit) && (cost <= (limit - used));
+	}
+
+	return fits;
+
+}
+
+#pragma endregion
 
 #pragma region parse
 
@@ -510,6 +609,77 @@ static u8 http_web_socket_deflate_decompressor_bits (
 
 }
 
+size_t http_web_socket_deflate_cost (
+	const HttpWebSocketRole role,
+	const HttpWebSocketDeflateParameters *parameters,
+	const HttpWebSocketDeflateOptions *options
+) {
+
+	size_t cost = 0;
+
+	if (parameters && options) {
+		cost = sizeof (HttpWebSocketDeflateActual)
+			+ cerver_inflate_memory (http_web_socket_deflate_decompressor_bits (role, parameters))
+			+ cerver_deflate_memory (
+				http_web_socket_deflate_compressor_bits (role, parameters),
+				http_web_socket_deflate_memory_level (options->memory_level)
+			)
+			+ HTTP_WEB_SOCKET_DEFLATE_OUTPUT_SIZE + HTTP_WEB_SOCKET_DEFLATE_CHUNK_SIZE;
+	}
+
+	return cost;
+
+}
+
+// the parameters that take the least memory: no side keeps its context between two messages,
+// and both compress with a small window; the client is only told its window when it offered it
+static void http_web_socket_deflate_degrade (
+	const HttpWebSocketDeflateExtension *offer, HttpWebSocketDeflateParameters *parameters
+) {
+
+	parameters->server_no_context_takeover = true;
+	parameters->client_no_context_takeover = true;
+
+	if (parameters->server_max_window_bits > HTTP_WEB_SOCKET_DEFLATE_DEGRADED_BITS) {
+		parameters->server_max_window_bits = HTTP_WEB_SOCKET_DEFLATE_DEGRADED_BITS;
+	}
+
+	parameters->server_max_window_bits_set = true;
+
+	if (offer->seen & HTTP_WEB_SOCKET_DEFLATE_SEEN_CLIENT_BITS) {
+		if (parameters->client_max_window_bits > HTTP_WEB_SOCKET_DEFLATE_DEGRADED_BITS) {
+			parameters->client_max_window_bits = HTTP_WEB_SOCKET_DEFLATE_DEGRADED_BITS;
+		}
+
+		parameters->client_max_window_bits_set = true;
+	}
+
+}
+
+// the parameters of an offer fit in the budget of the options, as they are or with the least memory
+// returns false when they do not fit either way
+static bool http_web_socket_deflate_accept_budget (
+	const HttpWebSocketDeflateExtension *offer,
+	const HttpWebSocketDeflateOptions *options,
+	HttpWebSocketDeflateParameters *parameters
+) {
+
+	bool fits = http_web_socket_deflate_budget_fits (
+		options->budget, http_web_socket_deflate_cost (HTTP_WEB_SOCKET_ROLE_SERVER, parameters, options)
+	);
+
+	if (!fits) {
+		http_web_socket_deflate_degrade (offer, parameters);
+
+		fits = http_web_socket_deflate_budget_fits (
+			options->budget, http_web_socket_deflate_cost (HTTP_WEB_SOCKET_ROLE_SERVER, parameters, options)
+		);
+	}
+
+	return fits;
+
+}
+
 // the server decides the parameters of an offer that it can accept
 // returns false when it has to decline it
 static bool http_web_socket_deflate_accept_offer (
@@ -538,7 +708,7 @@ static bool http_web_socket_deflate_accept_offer (
 			offer->client_max_window_bits : HTTP_WEB_SOCKET_DEFLATE_MAX_WINDOW_BITS;
 		parameters->client_max_window_bits_set = false;
 
-		accepted = true;
+		accepted = http_web_socket_deflate_accept_budget (offer, options, parameters);
 	}
 
 	return accepted;
@@ -742,6 +912,34 @@ bool http_web_socket_deflate_accept (
 
 #pragma region streams
 
+// the memory of a compression is taken from the budget when it is created and not when it is first used,
+// so a connection is never left without its compression later because of the budget
+static void http_web_socket_deflate_reserve (
+	HttpWebSocketDeflateActual *actual, const HttpWebSocketDeflateOptions *options
+) {
+
+	if (options->budget) {
+		actual->budget = options->budget;
+		actual->reserved = http_web_socket_deflate_cost (
+			actual->deflate.role, &actual->deflate.parameters, options
+		);
+
+		http_web_socket_deflate_budget_retain (actual->budget);
+		(void) __atomic_add_fetch (&actual->budget->used, actual->reserved, __ATOMIC_SEQ_CST);
+	}
+
+}
+
+static void http_web_socket_deflate_unreserve (HttpWebSocketDeflateActual *actual) {
+
+	if (actual->budget) {
+		(void) __atomic_sub_fetch (&actual->budget->used, actual->reserved, __ATOMIC_SEQ_CST);
+
+		http_web_socket_deflate_budget_release (actual->budget);
+	}
+
+}
+
 HttpWebSocketDeflate *http_web_socket_deflate_create (
 	const HttpWebSocketRole role,
 	const HttpWebSocketDeflateParameters *parameters,
@@ -751,13 +949,20 @@ HttpWebSocketDeflate *http_web_socket_deflate_create (
 	HttpWebSocketDeflate *deflate = NULL;
 
 	if (parameters && options) {
-		deflate = (HttpWebSocketDeflate *) calloc (1, sizeof (HttpWebSocketDeflate));
-		if (deflate) {
+		HttpWebSocketDeflateActual *actual = (HttpWebSocketDeflateActual *) calloc (
+			1, sizeof (HttpWebSocketDeflateActual)
+		);
+
+		if (actual) {
+			// the compression is the first field of what was allocated: it is given, and released, as it
+			deflate = (HttpWebSocketDeflate *) actual;
 			deflate->role = role;
 			deflate->parameters = *parameters;
 			deflate->level = options->level;
 			deflate->memory_level = options->memory_level;
 			deflate->min_size = options->min_size;
+
+			http_web_socket_deflate_reserve (actual, options);
 		}
 	}
 
@@ -1356,6 +1561,7 @@ size_t http_web_socket_deflate_bound (const HttpWebSocketDeflate *deflate, const
 
 }
 
+// the compression is the first field of what http_web_socket_deflate_create () allocated
 void http_web_socket_deflate_delete (HttpWebSocketDeflate *deflate) {
 
 	if (deflate) {
@@ -1363,6 +1569,8 @@ void http_web_socket_deflate_delete (HttpWebSocketDeflate *deflate) {
 
 		free (deflate->output);
 		free (deflate->chunk);
+
+		http_web_socket_deflate_unreserve ((HttpWebSocketDeflateActual *) deflate);
 
 		free (deflate);
 	}
