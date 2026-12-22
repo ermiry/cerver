@@ -827,6 +827,206 @@ static void test_listeners_sessions_cervers (const TestCertificates *certificate
 
 }
 
+static const int listeners_versions[LISTENERS_VERSIONS] = { TLS1_2_VERSION, TLS1_3_VERSION };
+
+static ListenersServer *listeners_folder_create (
+	const TestCertificates *certificates, const char *keys, const char *folder
+) {
+
+	TlsSettings *settings = listeners_settings (certificates->server_chain, certificates->server_key);
+	test_check_unsigned_eq (tls_settings_set_ticket_keys (settings, keys), 0, NULL);
+	test_check_unsigned_eq (tls_settings_set_ca (settings, NULL, folder), 0, NULL);
+	tls_settings_set_client_verify (settings, TLS_CLIENT_VERIFY_REQUIRED);
+
+	ListenersServer *server = listeners_create (0);
+	test_check_unsigned_eq (cerver_set_tls (server->cerver, settings), 0, NULL);
+
+	return server;
+
+}
+
+// OpenSSL looks for an authority in a folder by the hash of its name
+static void listeners_folder_authority (const char *authority, const char *folder, char *path) {
+
+	FILE *file = fopen (authority, "r");
+	test_check_ptr (file);
+
+	X509 *certificate = PEM_read_X509 (file, NULL, NULL, NULL);
+	test_check_ptr (certificate);
+	(void) fclose (file);
+
+	(void) snprintf (path, LISTENERS_FOLDER_PATH_SIZE, "%s/%08lx.0", folder, X509_subject_name_hash (certificate));
+	X509_free (certificate);
+
+	test_certificates_replace (authority, path);
+
+}
+
+static void listeners_folder_write (const char *path, const char *content, const size_t size) {
+
+	FILE *file = fopen (path, "w");
+	test_check_ptr (file);
+	test_check_unsigned_eq (fwrite (content, 1, size, file), size, NULL);
+	(void) fclose (file);
+
+}
+
+static void listeners_folder_sessions (
+	const ListenersServer *server, const RawTlsOptions *client, SSL_SESSION **sessions
+) {
+
+	for (unsigned int idx = 0; idx < LISTENERS_VERSIONS; idx++) {
+		RawTlsOptions options = *client;
+		options.min_version = listeners_versions[idx];
+		options.max_version = listeners_versions[idx];
+		sessions[idx] = listeners_session (listeners_port (server, CERVER_LISTENER_MAIN), &options);
+	}
+
+}
+
+// reloads the cerver and offers the sessions of before
+static void listeners_folder_check (
+	const ListenersServer *server, const RawTlsOptions *client, SSL_SESSION **sessions,
+	const u8 reload, const bool resumes, const bool answers
+) {
+
+	test_check_unsigned_eq (cerver_tls_reload (server->cerver), reload, NULL);
+
+	for (unsigned int idx = 0; idx < LISTENERS_VERSIONS; idx++) {
+		RawTlsOptions options = *client;
+		options.min_version = listeners_versions[idx];
+		options.max_version = listeners_versions[idx];
+
+		bool resumed = false;
+		test_check_bool_eq (
+			listeners_offer (listeners_port (server, CERVER_LISTENER_MAIN), &options, sessions[idx], &resumed), answers, NULL
+		);
+		test_check_bool_eq (resumed, resumes, NULL);
+
+		SSL_SESSION_free (sessions[idx]);
+	}
+
+}
+
+// the sessions end with the reload that follows a change of the folder of the authorities, with the same path
+static void test_listeners_sessions_folder (const TestCertificates *certificates) {
+
+	char keys[LISTENERS_KEYS_PATH_SIZE] = { 0 };
+	listeners_keys_create (certificates, keys);
+
+	char folder[LISTENERS_KEYS_PATH_SIZE] = { 0 };
+	(void) snprintf (folder, sizeof (folder), "%s/authorities", certificates->directory);
+	test_check_int_eq (mkdir (folder, LISTENERS_FOLDER_MODE), 0, NULL);
+
+	char authority[LISTENERS_FOLDER_PATH_SIZE] = { 0 };
+	listeners_folder_authority (certificates->authority, folder, authority);
+
+	char other[LISTENERS_FOLDER_PATH_SIZE] = { 0 };
+	(void) snprintf (other, sizeof (other), "%s/other.pem", folder);
+
+	char second[LISTENERS_FOLDER_PATH_SIZE] = { 0 };
+	(void) snprintf (second, sizeof (second), "%s/second.pem", folder);
+	static const char joined[] = "twosecond.pem\0end";
+
+	char broken[LISTENERS_FOLDER_PATH_SIZE] = { 0 };
+	(void) snprintf (broken, sizeof (broken), "%s/broken.pem", folder);
+
+	// a link without its file does not stop the start
+	test_check_int_eq (symlink ("missing.pem", broken), 0, NULL);
+
+	ListenersServer *server = listeners_folder_create (certificates, keys, folder);
+	listeners_start (server);
+
+	RawTlsOptions client = listeners_options (certificates);
+	client.client_chain = certificates->client_chain;
+	client.client_key = certificates->client_key;
+
+	SSL_SESSION *sessions[LISTENERS_VERSIONS] = { NULL, NULL };
+
+	// the same folder
+	listeners_folder_sessions (server, &client, sessions);
+	listeners_folder_check (server, &client, sessions, 0, true, true);
+
+	// a file is added
+	listeners_folder_sessions (server, &client, sessions);
+	listeners_folder_write (other, "one", 3);
+	listeners_folder_check (server, &client, sessions, 0, false, true);
+
+	// it changes, with the same name and the same size
+	listeners_folder_sessions (server, &client, sessions);
+	listeners_folder_write (other, "two", 3);
+	listeners_folder_check (server, &client, sessions, 0, false, true);
+
+	// two files are now one with the same bytes: the name and the content of the second one after its own
+	listeners_folder_write (second, "end", 3);
+	test_check_unsigned_eq (cerver_tls_reload (server->cerver), 0, NULL);
+	listeners_folder_sessions (server, &client, sessions);
+	(void) unlink (second);
+	listeners_folder_write (other, joined, sizeof (joined) - 1);
+	listeners_folder_check (server, &client, sessions, 0, false, true);
+
+	// the authority of the client is removed
+	listeners_folder_sessions (server, &client, sessions);
+	(void) unlink (authority);
+	listeners_folder_check (server, &client, sessions, 0, false, false);
+
+	// without its folder the cerver keeps what it had, and another one does not start
+	test_certificates_replace (certificates->authority, authority);
+	test_check_unsigned_eq (cerver_tls_reload (server->cerver), 0, NULL);
+	listeners_folder_sessions (server, &client, sessions);
+
+	(void) unlink (authority);
+	(void) unlink (other);
+	(void) unlink (broken);
+	test_check_int_eq (rmdir (folder), 0, NULL);
+
+	listeners_folder_check (server, &client, sessions, 1, true, true);
+	listeners_stop (server);
+
+	listeners_check_start_fails (listeners_folder_create (certificates, keys, folder));
+
+	(void) unlink (keys);
+
+}
+
+// a ticket of the listener that takes early data is offered, with early data, to the one that does not take it
+static void test_listeners_early_data (const TestCertificates *certificates) {
+
+	char keys[LISTENERS_KEYS_PATH_SIZE] = { 0 };
+	listeners_keys_create (certificates, keys);
+
+	ListenersServer *server = listeners_create (1);
+
+	TlsSettings *settings = listeners_settings (certificates->server_chain, certificates->server_key);
+	test_check_unsigned_eq (tls_settings_set_ticket_keys (settings, keys), 0, NULL);
+	tls_settings_set_early_data (settings, LISTENERS_EARLY_DATA_SIZE);
+	test_check_unsigned_eq (cerver_set_tls (server->cerver, settings), 0, NULL);
+
+	settings = listeners_settings (certificates->server_chain, certificates->server_key);
+	test_check_unsigned_eq (tls_settings_set_ticket_keys (settings, keys), 0, NULL);
+	test_check_unsigned_eq (cerver_listener_set_tls (server->cerver, 1, settings), 0, NULL);
+
+	listeners_start (server);
+
+	RawTlsOptions options = listeners_options (certificates);
+	options.min_version = TLS1_3_VERSION;
+
+	SSL_SESSION *session = listeners_session (listeners_port (server, CERVER_LISTENER_MAIN), &options);
+	test_check_true (SSL_SESSION_get_max_early_data (session) > 0);
+
+	options.early_data = listeners_hello_request;
+
+	bool resumed = false;
+	test_check_true (listeners_offer (listeners_port (server, 1), &options, session, &resumed));
+	test_check_false (resumed);
+	SSL_SESSION_free (session);
+
+	listeners_stop (server);
+
+	(void) unlink (keys);
+
+}
+
 // every listener shares the keys of the tickets: a session of the one without mTLS would open the one that requires it
 static void test_listeners_sessions (const TestCertificates *certificates) {
 
@@ -1181,6 +1381,8 @@ static void listeners_tests (
 
 	test_listeners_sessions (certificates);
 	test_listeners_sessions_cervers (certificates);
+	test_listeners_sessions_folder (certificates);
+	test_listeners_early_data (certificates);
 	test_listeners_reload (certificates);
 	test_listeners_reload_threads (certificates);
 	test_listeners_redirect (certificates);
