@@ -6,6 +6,7 @@
 #include "client.h"
 #include "clients.h"
 #include "clock.h"
+#include "compression.h"
 #include "core.h"
 #include "crypto.h"
 #include "events.h"
@@ -32,6 +33,7 @@ int main (void) {
 	faults_tests_clients ();
 	faults_tests_json ();
 	faults_tests_jwt ();
+	faults_tests_compression ();
 	faults_tests_websockets ();
 
 	faults_tests_clock ();
