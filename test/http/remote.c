@@ -59,6 +59,9 @@
 // what the test waits for a remote request that should never be answered
 #define REMOTE_SETTLE_MILLISECONDS			(1 << 8)
 #define REMOTE_MICROSECONDS_PER_MILLISECOND	1000
+// secs that a request can wait for a place in its pool in the test of the stop: more than the stop can take
+#define REMOTE_PLACE_TIMEOUT				(1 << 4)
+#define REMOTE_STOP_MILLISECONDS			(1 << 13)
 #define REMOTE_MILLISECONDS_PER_SECOND		1000
 #define REMOTE_NANOSECONDS_PER_MILLISECOND	1000000
 
@@ -93,6 +96,9 @@ static u16 remote_port = REMOTE_PORT_BASE;
 static u16 remote_service_port = 0;
 
 static unsigned int remote_answers = 0;
+
+// the authentications that started in a thread of the pool and wait there before they send their request
+static unsigned int remote_late_started = 0;
 
 // the connections that the service of the test accepted with a request
 static unsigned int remote_service_connections = 0;
@@ -195,6 +201,17 @@ static unsigned int remote_authenticate (const HttpReceive *receive, const HttpR
 
 }
 
+// an authentication that is still in its thread when its cerver is asked to stop
+static unsigned int remote_authenticate_late (const HttpReceive *receive, const HttpRequest *request) {
+
+	(void) __atomic_add_fetch (&remote_late_started, 1, __ATOMIC_SEQ_CST);
+
+	(void) usleep ((useconds_t) (test_milliseconds (REMOTE_SLOW_MILLISECONDS) * REMOTE_MICROSECONDS_PER_MILLISECOND));
+
+	return remote_authenticate (receive, request);
+
+}
+
 // an authentication that leaves a remote request and does not return what http_auth_request () returned: its request
 // is never sent, and the value of the handler decides
 static unsigned int remote_authenticate_ignored (const HttpReceive *receive, const HttpRequest *request) {
@@ -294,7 +311,7 @@ static void remote_service_start (RemoteServer *service) {
 
 }
 
-static void remote_cerver_start (RemoteServer *server, const CerverHandlerType type) {
+static void remote_cerver_prepare (RemoteServer *server, const CerverHandlerType type) {
 
 	server->port = remote_port++;
 	server->cerver = remote_cerver_create ("remote-test", server->port, type, REMOTE_CERVER_THREADS);
@@ -318,6 +335,16 @@ static void remote_cerver_start (RemoteServer *server, const CerverHandlerType t
 	http_group_set_authentication_handler (ignored, remote_authenticate_ignored);
 	(void) http_group_get (ignored, "fast", remote_secret);
 
+	HttpGroup *late = http_cerver_group_create (http_cerver, "late");
+	http_group_set_auth (late, HTTP_ROUTE_AUTH_TYPE_CUSTOM);
+	http_group_set_authentication_handler (late, remote_authenticate_late);
+	(void) http_group_get (late, "slow", remote_secret);
+
+}
+
+static void remote_cerver_start (RemoteServer *server, const CerverHandlerType type) {
+
+	remote_cerver_prepare (server, type);
 	remote_server_start (server);
 
 }
@@ -594,6 +621,39 @@ static void remote_check_stop (void) {
 
 }
 
+// the answer of a remote authentication that comes when the drain already closed the pool: its request does not wait
+// for a place there, that never comes, and the cerver ends
+static void remote_check_stop_late (void) {
+
+	RemoteServer service;
+	remote_service_start (&service);
+
+	RemoteServer server;
+	remote_cerver_prepare (&server, CERVER_HANDLER_TYPE_EVENTS);
+	cerver_set_overload_policy (server.cerver, CERVER_OVERLOAD_POLICY_WAIT);
+	cerver_set_overload_wait_timeout (server.cerver, REMOTE_PLACE_TIMEOUT * test_time_scale ());
+	remote_server_start (&server);
+
+	(void) __atomic_store_n (&remote_late_started, 0, __ATOMIC_SEQ_CST);
+
+	const int fd = remote_connect (server.port);
+	remote_send (fd, "GET", "/late/slow", remote_good_token, NULL);
+	test_check_unsigned_eq (test_wait_counter (&remote_late_started, 1, TEST_WAIT_SECONDS), 1, NULL);
+
+	const u64 started = remote_milliseconds ();
+	remote_server_stop (&server);
+	const u64 elapsed = remote_milliseconds () - started;
+
+	(void) fprintf (stderr, "the late stop took %lu ms\n", (unsigned long) elapsed);
+	test_check_true (elapsed < (u64) test_milliseconds (REMOTE_STOP_MILLISECONDS));
+
+	test_check_unsigned_eq (remote_read (fd), 503, NULL);
+	(void) close (fd);
+
+	remote_server_stop (&service);
+
+}
+
 #pragma endregion
 
 static void remote_tests (void) {
@@ -606,6 +666,7 @@ static void remote_tests (void) {
 
 	(void) printf ("\tstop\n");
 	remote_check_stop ();
+	remote_check_stop_late ();
 
 }
 
