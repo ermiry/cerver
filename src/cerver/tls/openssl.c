@@ -708,7 +708,16 @@ static bool crypto_tls_ticket_keys_read (
 
 #pragma region ocsp
 
-// the status callback: the answer that was fetched, without a staple when there is none
+// an answer without a next update has no end; one that passed it is not stapled: a client that verifies it would end
+// the connection, and without a staple it asks the responder by itself
+static bool crypto_tls_ocsp_is_current (const CryptoTlsCertificate *certificate) {
+
+	return certificate->ocsp && certificate->ocsp_size
+		&& (!certificate->ocsp_next_update || (certificate->ocsp_next_update > time (NULL)));
+
+}
+
+// the status callback: the answer that was fetched, without a staple when there is none that is current
 static int crypto_tls_ocsp_status_callback (SSL *ssl, void *argument) {
 
 	CryptoTlsCertificate *certificate = (CryptoTlsCertificate *) argument;
@@ -724,7 +733,7 @@ static int crypto_tls_ocsp_status_callback (SSL *ssl, void *argument) {
 
 	(void) pthread_mutex_lock (&context->mutex);
 
-	if (certificate->ocsp && certificate->ocsp_size) {
+	if (crypto_tls_ocsp_is_current (certificate)) {
 		unsigned char *copy = (unsigned char *) OPENSSL_memdup (certificate->ocsp, certificate->ocsp_size);
 		if (copy && (SSL_set_tlsext_status_ocsp_resp (ssl, copy, (long) certificate->ocsp_size) == 1)) {
 			retval = SSL_TLSEXT_ERR_OK;
