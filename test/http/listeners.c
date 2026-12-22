@@ -252,6 +252,7 @@ void http_tests_listeners (void) {
 
 	test_http_listeners (CERVER_HANDLER_TYPE_POLL);
 	test_http_listeners (CERVER_HANDLER_TYPE_THREADS);
+	test_http_listeners (CERVER_HANDLER_TYPE_EVENTS);
 
 	(void) printf ("Done!\n");
 
