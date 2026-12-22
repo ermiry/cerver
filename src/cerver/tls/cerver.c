@@ -42,8 +42,9 @@
 // the TLS of the cervers and of their listeners whose eventfd a reload signal writes: 2^6
 #define CERVER_TLS_SIGNAL_SLOTS				64
 
-// what the logs of a listener with its own TLS have after the name of its cerver
+// what the logs and the sessions of a listener with its own TLS have after the ones of its cerver
 #define CERVER_TLS_LABEL_FORMAT				" listener %u"
+#define CERVER_TLS_SESSION_CONTEXT_FORMAT	"cerver-listener-%u"
 
 // the events of the folders of the certificates that a renewal makes
 #define CERVER_TLS_WATCH_EVENTS				(IN_CLOSE_WRITE | IN_MOVED_TO | IN_CREATE)
@@ -258,9 +259,15 @@ static bool cerver_tls_any (const Cerver *cerver) {
 
 }
 
+// the sessions of a listener with its own TLS are never resumed in another one:
+// two listeners can share the keys of their tickets and ask for different certificates of their clients
 static void cerver_listener_tls_identify (CerverTls *tls, const u32 listener_id) {
 
 	(void) snprintf (tls->label, CERVER_TLS_LABEL_SIZE, CERVER_TLS_LABEL_FORMAT, listener_id);
+
+	(void) snprintf (
+		tls->settings->session_context, TLS_SESSION_CONTEXT_SIZE, CERVER_TLS_SESSION_CONTEXT_FORMAT, listener_id
+	);
 
 }
 

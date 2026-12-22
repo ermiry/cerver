@@ -1272,12 +1272,17 @@ static void crypto_tls_ctx_set_status_callback (SSL_CTX *ctx, CryptoTlsCertifica
 
 #pragma clang diagnostic pop
 
+// a session is only resumed by the cerver or the listener that made it, also when they share the keys of their tickets
+static bool crypto_tls_ctx_session_context (SSL_CTX *ctx, const TlsSettings *settings) {
+
+	const char *name = settings->session_context[0] ? settings->session_context : CRYPTO_TLS_SESSION_ID_CONTEXT;
+
+	return (SSL_CTX_set_session_id_context (ctx, (const unsigned char *) name, (unsigned int) strlen (name)) == 1);
+
+}
+
 // the sessions, the tickets, the early data and the callbacks of an SSL_CTX of a cerver
 static void crypto_tls_ctx_server_sessions (CryptoTlsContext *context, SSL_CTX *ctx, const TlsSettings *settings) {
-
-	(void) SSL_CTX_set_session_id_context (
-		ctx, (const unsigned char *) CRYPTO_TLS_SESSION_ID_CONTEXT, sizeof (CRYPTO_TLS_SESSION_ID_CONTEXT) - 1
-	);
 
 	(void) SSL_CTX_set_session_cache_mode (ctx, SSL_SESS_CACHE_SERVER);
 	(void) SSL_CTX_sess_set_cache_size (ctx, TLS_SESSION_CACHE_SIZE);
@@ -1322,6 +1327,11 @@ static bool crypto_tls_certificate_create (
 
 	if (retval && !crypto_tls_ctx_trust (certificate->ctx, settings, true)) {
 		crypto_tls_error (error, error_size, "the authorities could not be loaded:", settings->ca_file);
+		retval = false;
+	}
+
+	if (retval && !crypto_tls_ctx_session_context (certificate->ctx, settings)) {
+		crypto_tls_error (error, error_size, "the sessions could not be set", NULL);
 		retval = false;
 	}
 

@@ -54,6 +54,9 @@ extern "C" {
 /** @internal @brief The size of the reason of an error of a context. */
 #define TLS_ERROR_SIZE						512
 
+/** @internal @brief The size of what identifies the sessions of a context: the most that TLS takes, 2^5. */
+#define TLS_SESSION_CONTEXT_SIZE			32
+
 /** @internal @brief The size of the name of the listener of a TLS in the logs: 2^5. */
 #define CERVER_TLS_LABEL_SIZE				32
 
@@ -135,6 +138,15 @@ struct TlsSettings {
 	unsigned int handshake_timeout_milliseconds;
 	/** @internal @brief The threads of the handshakes of a cerver that is not a web one. */
 	unsigned int handshake_threads;
+
+	/**
+	 * @internal
+	 * @brief What identifies the sessions of a cerver: one of another context is never resumed. Empty for the one of
+	 * the cerver, that is the same in every process.
+	 *
+	 * @since 2.1b-30
+	 */
+	char session_context[TLS_SESSION_CONTEXT_SIZE];
 
 };
 
