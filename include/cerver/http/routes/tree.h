@@ -1283,6 +1283,27 @@ CERVER_PRIVATE bool http_tree_match (
 );
 
 /**
+ * @brief Matches a path with the routes that a listener serves, like http_tree_match () does with all of them.
+ *
+ * @param[in] tree the compiled tree
+ * @param[in] path the path of the url
+ * @param[in] path_len the length of the path
+ * @param[in] listener the listener that received the request
+ * @param[out] params where the params are written, with max_params + 1 slots
+ * @param[out] match the node and the number of params
+ * @param[out] hidden set to true when a route that matches the path is only served in other listeners; it is not
+ * changed otherwise
+ * @return true if a node with endpoints that the listener serves matched the path
+ * @note For the internal methods of cerver.
+ * @since 2.0b-83
+ */
+CERVER_PRIVATE bool http_tree_match_listener (
+	const HttpTree *tree,
+	const char *path, const size_t path_len, const u32 listener,
+	HttpRequestParam *params, HttpRouteMatch *match, bool *hidden
+);
+
+/**
  * @brief Prints the compiled routes tree.
  *
  * @param[in] tree the tree, nothing is printed before it is compiled
