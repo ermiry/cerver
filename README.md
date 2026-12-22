@@ -6,7 +6,7 @@
 
 **Cerver** is a framework, created by Ermiry, to build fast and reliable servers in C, also usable from C++. It is a single shared library, `libcerver.so`, with everything that a server needs out of the box: sockets and connections, the packets of its own protocol, handlers and threads, authentication and sessions, a load balancer, file transfers, game lobbies, an HTTP server and the collections and utilities that all of them are built with.
 
-This is the 2.0 line, the one with the HTTP server. It depends on pthreads and OpenSSL, and optionally on zlib for the compression of the HTTP responses.
+This is the 2.0 line, the one with the HTTP server. It depends on pthreads and OpenSSL; the compression of the HTTP responses and of the WebSocket messages is its own, and zlib can take its place (`ZLIB=1`).
 
 ## Goal
 
@@ -43,7 +43,7 @@ Cerver started in 2018 as the multiplayer server of a game. Linux exposes a sock
 - **JWT authentication** with HMAC, RSA or ECDSA keys (HS, RS and ES of 256, 384 and 512 bits), validated against their algorithm when the cerver starts
 - **Uploads** of multipart forms, with their own limits and a path that never keeps the files of a request that failed
 - **JSON** to parse the bodies and to build the responses
-- **Responses** with files, streams and chunked bodies, ETag and 304, gzip with zlib, CORS by origin and the headers of every response
+- **Responses** with files, streams and chunked bodies, ETag and 304, gzip, CORS by origin and the headers of every response
 - **Behind a proxy**: the real address of the client from the trusted proxies, and a request id
 - **Metrics** of the routes, the requests and their responses, and the requests that their clients abandoned at each stage
 - **Admin routes** to inspect a running cerver
@@ -69,7 +69,7 @@ Cerver builds in Linux with gcc 16.2 and `make`:
 
 ``` bash
 make -j4                         # bin/libcerver.so
-make ZLIB=1 -j4                  # with the gzip of the HTTP responses
+make ZLIB=1 -j4                  # with zlib instead of the compression of cerver
 make examples -j4                # examples/bin
 sudo make install                # /usr/local/lib/libcerver.so and /usr/local/include/cerver
 ```
