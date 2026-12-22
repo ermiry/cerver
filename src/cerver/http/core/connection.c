@@ -1569,13 +1569,13 @@ static void http_connection_handshake (HttpConnection *connection) {
 
 }
 
-static void http_connection_handshake_start (HttpConnection *connection) {
+static void http_connection_handshake_start (HttpConnection *connection, const CerverTls *tls) {
 
 	const EventLoop *loop = connection->loop;
 
 	http_connection_set_state (connection, HTTP_CONNECTION_STATE_HANDSHAKE);
 
-	connection->handshake_deadline = loop->now + cerver_tls_handshake_timeout (loop->cerver);
+	connection->handshake_deadline = loop->now + cerver_tls_handshake_timeout (tls);
 
 	http_connection_handshake (connection);
 
@@ -1640,13 +1640,13 @@ static unsigned int http_connection_start (HttpConnection *connection, Connectio
 }
 
 // what the client sent with its connection is read now, most requests never wait for the poller;
-// the connection of a cerver with TLS runs its handshake first, one without memory for it is closed
+// the connection of a listener with TLS runs its handshake first, one without memory for it is closed
 static void http_connection_open (HttpConnection *connection) {
 
-	Cerver *cerver = connection->loop->cerver;
+	CerverTls *tls = cerver_connection_tls (connection->loop->cerver, connection->peer);
 
-	if (!cerver->tls) http_connection_read (connection);
-	else if (cerver_tls_attach (cerver, connection->peer->socket)) http_connection_handshake_start (connection);
+	if (!tls) http_connection_read (connection);
+	else if (cerver_tls_attach (tls, connection->peer->socket)) http_connection_handshake_start (connection, tls);
 	else http_connection_end (connection);
 
 }

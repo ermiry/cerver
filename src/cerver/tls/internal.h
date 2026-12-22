@@ -698,55 +698,71 @@ CERVER_HIDDEN void cerver_tls_end (struct _Cerver *cerver);
 
 /**
  * @internal
+ * @brief Returns the TLS of the listener that accepted a connection.
+ *
+ * @param[in] cerver the cerver
+ * @param[in] connection a connection of the cerver
+ * @return the TLS, NULL when the connection does not use it
+ * @since 2.1b-30
+ */
+CERVER_HIDDEN CerverTls *cerver_connection_tls (
+	const struct _Cerver *cerver, const struct _Connection *connection
+);
+
+/**
+ * @internal
  * @brief Runs the handshake of a connection of the cerver, once: the TLS is set in its socket.
  *
- * @param[in,out] cerver the cerver with TLS
+ * @param[in,out] tls the TLS of the connection
  * @param[in,out] socket the socket of the connection
  * @return true when the handshake ended (now or before)
  */
-CERVER_HIDDEN bool cerver_tls_accept (struct _Cerver *cerver, struct _Socket *socket);
+CERVER_HIDDEN bool cerver_tls_accept (CerverTls *tls, struct _Socket *socket);
 
 /**
  * @internal
  * @brief Gives a socket of a cerver its TLS with the current context, without its handshake: the connection of an
  * event loop runs it without waiting (tls_connection_handshake_advance ()).
  *
- * @param[in] cerver the cerver, with TLS
+ * @param[in,out] tls the TLS of the connection
  * @param[in,out] socket the socket of the connection, without TLS
  * @return true when the socket has its TLS; false without memory (counted as #TLS_FAILURE_MEMORY)
  * @since 2.1b-23
  */
-CERVER_HIDDEN bool cerver_tls_attach (struct _Cerver *cerver, struct _Socket *socket);
+CERVER_HIDDEN bool cerver_tls_attach (CerverTls *tls, struct _Socket *socket);
 
 /**
  * @internal
- * @brief Returns the deadline of each handshake of a cerver.
+ * @brief Returns the deadline of each handshake of a TLS.
  *
- * @param[in] cerver the cerver, with TLS
+ * @param[in] tls the TLS
  * @return the milliseconds
  * @since 2.1b-23
  */
-CERVER_HIDDEN unsigned int cerver_tls_handshake_timeout (const struct _Cerver *cerver);
+CERVER_HIDDEN unsigned int cerver_tls_handshake_timeout (const CerverTls *tls);
 
 /**
  * @internal
  * @brief Queues the handshake of a new connection of a cerver that is not a web one; the connection is registered
  * after it ends (cerver_register_new_connection_ready ()) or dropped when it fails.
  *
- * @param[in,out] cerver the cerver with TLS
+ * @param[in,out] cerver the cerver
+ * @param[in,out] tls the TLS of the connection
  * @param[in] connection the new connection
  * @retval 0 queued
  * @retval 1 the queue is full or no memory, the caller drops the connection
  */
-CERVER_HIDDEN u8 cerver_tls_dispatch (struct _Cerver *cerver, struct _Connection *connection);
+CERVER_HIDDEN u8 cerver_tls_dispatch (
+	struct _Cerver *cerver, CerverTls *tls, struct _Connection *connection
+);
 
 /**
  * @internal
  * @brief Counts a connection that was closed before its handshake because the cerver was full.
  *
- * @param[in,out] cerver the cerver with TLS
+ * @param[in,out] tls the TLS of the connection
  */
-CERVER_HIDDEN void cerver_tls_reject (struct _Cerver *cerver);
+CERVER_HIDDEN void cerver_tls_reject (CerverTls *tls);
 
 #pragma endregion
 

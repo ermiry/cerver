@@ -2785,7 +2785,8 @@ static void *cerver_receive_http (void *cerver_receive_ptr) {
 	CerverReceive *cr = (CerverReceive *) cerver_receive_ptr;
 
 	// the handshake of TLS runs once, in the first thread that takes the connection
-	if (cr->cerver->tls && !cerver_tls_accept (cr->cerver, cr->socket)) {
+	CerverTls *tls = cerver_connection_tls (cr->cerver, cr->connection);
+	if (tls && !cerver_tls_accept (tls, cr->socket)) {
 		cerver_receive_http_handshake_failed (cr);
 		return NULL;
 	}
@@ -3003,8 +3004,9 @@ static void cerver_reject_web_connection (
 
 	CERVER_STATS_ADD (cerver->stats->total_rejected_connections, 1);
 
-	if (cerver->tls) {
-		cerver_tls_reject (cerver);
+	CerverTls *tls = cerver_connection_tls (cerver, connection);
+	if (tls) {
+		cerver_tls_reject (tls);
 	}
 
 	else if (sock_fd > -1) {
@@ -3403,12 +3405,13 @@ void cerver_register_new_connection_ready (Cerver *cerver, Connection *connectio
 
 }
 
-// a cerver with TLS that is not a web one registers the connection after its handshake, in the pool of its TLS,
+// a connection with TLS of a cerver that is not a web one is registered after its handshake, in the pool of its TLS,
 // so its info packet is the first thing that goes encrypted; a web one runs it in the thread that receives
 static void cerver_register_new_connection_dispatch (Cerver *cerver, Connection *connection) {
 
-	if (cerver->tls && (cerver->type != CERVER_TYPE_WEB)) {
-		if (cerver_tls_dispatch (cerver, connection)) connection_drop (cerver, connection);
+	CerverTls *tls = (cerver->type != CERVER_TYPE_WEB) ? cerver_connection_tls (cerver, connection) : NULL;
+	if (tls) {
+		if (cerver_tls_dispatch (cerver, tls, connection)) connection_drop (cerver, connection);
 	}
 
 	else {
