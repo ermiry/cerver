@@ -398,6 +398,43 @@ static void test_http_response_add_header_lengths (void) {
 
 }
 
+// a repeated header has a line for each one, and a set replaces them all
+static void test_http_response_header_add (void) {
+
+	HttpResponse *response = test_http_response_new ();
+
+	test_check_unsigned_eq (http_response_header_add (response, HTTP_HEADER_SET_COOKIE, "a=1"), 0, NULL);
+	test_check_unsigned_eq (http_response_header_add (response, HTTP_HEADER_SET_COOKIE, "b=2"), 0, NULL);
+
+	http_response_compile_header (response);
+	test_check_ptr (strstr ((const char *) response->header, "Set-Cookie: a=1\r\nSet-Cookie: b=2\r\n\r\n"));
+
+	test_check_unsigned_eq (http_response_header_add (response, HTTP_HEADER_SET_COOKIE, "c=3\r\nX-Injected: yes"), 1, NULL);
+	test_check_unsigned_eq (http_response_header_add (response, HTTP_HEADER_UNDEFINED, "u"), 1, NULL);
+	test_check_unsigned_eq (http_response_header_add (response, HTTP_HEADER_SET_COOKIE, NULL), 1, NULL);
+	test_check_unsigned_eq (http_response_header_add (NULL, HTTP_HEADER_SET_COOKIE, "a=1"), 1, NULL);
+	test_check_unsigned_eq (response->headers.count, 2, NULL);
+
+	test_check_unsigned_eq (http_response_add_header (response, HTTP_HEADER_SET_COOKIE, "d=4"), 0, NULL);
+	test_check_unsigned_eq (response->headers.count, 1, NULL);
+
+	// it is compiled again without leaking the header that it had
+	http_response_compile_header (response);
+	test_check_ptr (strstr ((const char *) response->header, "Set-Cookie: d=4\r\n\r\n"));
+
+	// the headers of the body are never lost, however many the response has
+	for (unsigned int idx = 0; idx < TEST_HEADER_MANY; idx++) {
+		test_check_unsigned_eq (http_response_header_add (response, HTTP_HEADER_SET_COOKIE, "e=5"), 0, NULL);
+	}
+
+	http_response_add_json_headers (response, TEST_HEADER_MANY);
+	http_response_compile_header (response);
+	test_check_ptr (strstr ((const char *) response->header, "Content-Length: 300\r\n"));
+
+	http_response_delete (response);
+
+}
+
 // the limit of the cerver that started is the one of the responses, and the headers of the body are out of it
 static void test_http_response_headers_limit (void) {
 
@@ -860,6 +897,7 @@ void http_tests_responses (void) {
 	test_http_response_add_header_too_long ();
 	test_http_response_add_header_invalid_value ();
 	test_http_response_add_header_lengths ();
+	test_http_response_header_add ();
 	test_http_response_content_length_max ();
 	test_http_response_add_content_type_header ();
 	test_http_response_add_content_length_header ();

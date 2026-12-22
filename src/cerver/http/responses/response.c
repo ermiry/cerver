@@ -308,6 +308,27 @@ u8 http_response_add_header (
 
 }
 
+// adds a header to the response, the ones with the same type are kept
+// returns 0 on success, 1 on error
+u8 http_response_header_add (
+	HttpResponse *response, const http_header type, const char *value
+) {
+
+	u8 retval = 1;
+
+	if (response && value && (type < HTTP_HEADER_UNDEFINED)) {
+		HttpHeaders *headers = http_response_headers (response);
+		const size_t value_length = strlen (value);
+
+		retval = http_headers_add (headers, type, value, value_length);
+
+		if (retval) http_headers_log_rejected (headers, type, value, value_length);
+	}
+
+	return retval;
+
+}
+
 static u8 http_response_header_format_long (
 	HttpResponse *response, const http_header type,
 	const char *format, va_list args, const size_t length

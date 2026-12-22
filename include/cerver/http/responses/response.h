@@ -274,6 +274,29 @@ CERVER_EXPORT u8 http_response_add_header (
 );
 
 /**
+ * @brief Adds a header to a response after the ones with the same type, that are kept: a response with two cookies has
+ * two Set-Cookie.
+ *
+ * @param[in,out] response the response
+ * @param[in] type the header
+ * @param[in] value the value, copied
+ * @retval 0 the header was added
+ * @retval 1 a NULL argument, an unknown type, a value with a CR or a LF, or a header that does not fit
+ * (http_cerver_set_max_response_headers_size ()); it is logged
+ * @warning A header that can only be once in a response (Content-Length, Content-Type, Location) is also repeated: set
+ * it with http_response_add_header ().
+ * @note A response that was already compiled does not change: call http_response_compile_header () and then
+ * http_response_compile () after the change, in that order. The ones of http_response_json_msg (),
+ * http_response_json_error (), http_response_json_key_value () and http_response_json_custom () write their header
+ * without these: call http_response_add_json_headers () with the length of the body before, or they lose their
+ * Content-Type and their Content-Length.
+ * @since 2.0b-84
+ */
+CERVER_EXPORT u8 http_response_header_add (
+	HttpResponse *response, const http_header type, const char *value
+);
+
+/**
  * @brief Works like http_response_add_header () with a value written with a format.
  *
  * @param[in,out] response the response
