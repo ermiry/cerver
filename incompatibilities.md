@@ -3,6 +3,27 @@
 The changes of each version that can break code, binaries or peers built with the version before it, the newest first.
 Unlike `CHANGELOG.md`, which only has the current version, every entry stays here.
 
+## 1.9.6 (from 1.9.5)
+
+More than one address where a cerver listens, the drain of a thpool with a deadline and a linear sanitize. The wire does
+not change, a 1.9.6 talks with a 1.9.5, and `libcerver.so` only adds symbols, but two structs are bigger.
+
+- **`Cerver` and `Connection` have new fields at their end** (`listeners`, `n_listeners`, `listening_port` and
+  `accepted_connections`; `listener`): the offsets of the others do not change, their sizes do, so a binary that
+  allocates or embeds them, and a binding with their layouts, has to be built again.
+- **A cerver can listen in more than one address (#39):** `cerver_listener_add ()`, before `cerver_start ()` and only
+  with TCP; `cerver_get_n_listeners ()`, `cerver_listener_get_port ()`, `cerver_listener_get_accepted ()` and
+  `connection_get_listener ()`. A cerver without them works as before. With them the start is all or nothing, and with
+  `CERVER_HANDLER_TYPE_THREADS` the main socket is also non blocking, and any signal with a handler that arrives to the
+  thread of `cerver_start ()` stops the cerver, also with `SA_RESTART`, as with `CERVER_HANDLER_TYPE_POLL`.
+- **The report that a client gets has the port of the main listener,** also when it connected to another one.
+- **A cerver with the port 0 logs the port that the kernel gave it,** and `Cerver::address` has it; `Cerver::port` keeps
+  the 0. They had the 0, so nobody could read the port.
+- **`thpool_drain_until ()`** drains with a deadline of `CLOCK_MONOTONIC`: one that already passed does not wait and
+  rejects the queued jobs. `thpool_drain ()` does not change, its 0 is still without a limit.
+- **`files_sanitize_filename ()` and `files_sanitize_complete_filename ()` take a linear time,** with the same results: a
+  name of 1 MB of bytes to remove took minutes.
+
 ## 1.9.5 (from 1.9.4)
 
 The names of the received files and the documentation. The ABI and the wire do not change, a 1.9.5 talks with a
