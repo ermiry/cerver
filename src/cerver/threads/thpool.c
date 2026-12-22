@@ -559,7 +559,7 @@ static void thpool_deadline_create (
 }
 
 // waits until there is nothing queued nor running
-// returns 0 when idle, 1 if the deadline was reached
+// returns 0 when idle, 1 if the deadline was reached or it is not valid
 static unsigned int thpool_wait_idle (
 	Thpool *thpool, const struct timespec *deadline
 ) {
@@ -573,7 +573,8 @@ static unsigned int thpool_wait_idle (
 			pthread_cond_timedwait (thpool->threads_all_idle, thpool->mutex, deadline) :
 			pthread_cond_wait (thpool->threads_all_idle, thpool->mutex);
 
-		if (result == ETIMEDOUT) {
+		// also with a deadline that is not valid, that would fail forever
+		if (result) {
 			retval = 1;
 			break;
 		}
@@ -1047,6 +1048,35 @@ void thpool_wait (Thpool *thpool) {
 
 }
 
+// stops accepting new jobs, the queued ones are rejected when they are not going to run
+static void thpool_drain_start (Thpool *thpool, bool run_queued) {
+
+	(void) pthread_mutex_lock (thpool->mutex);
+
+	thpool->accepting = false;
+	(void) pthread_cond_broadcast (thpool->has_space);
+	thpool_space_notify (thpool);
+
+	(void) pthread_mutex_unlock (thpool->mutex);
+
+	if (!run_queued) thpool_queue_reject_all (thpool);
+
+}
+
+// waits until the deadline, the jobs that could not run in time are rejected
+// returns 0 when every job finished, 1 if the deadline was reached
+static unsigned int thpool_drain_wait (
+	Thpool *thpool, const struct timespec *deadline
+) {
+
+	const unsigned int retval = thpool_wait_idle (thpool, deadline);
+
+	if (retval) thpool_queue_reject_all (thpool);
+
+	return retval;
+
+}
+
 // stops accepting new jobs and waits for the current ones
 unsigned int thpool_drain (
 	Thpool *thpool, bool run_queued, time_t timeout
@@ -1055,25 +1085,32 @@ unsigned int thpool_drain (
 	unsigned int retval = 0;
 
 	if (thpool) {
-		(void) pthread_mutex_lock (thpool->mutex);
+		thpool_drain_start (thpool, run_queued);
 
-		thpool->accepting = false;
-		(void) pthread_cond_broadcast (thpool->has_space);
-		thpool_space_notify (thpool);
-
-		(void) pthread_mutex_unlock (thpool->mutex);
-
-		if (!run_queued) thpool_queue_reject_all (thpool);
-
+		// the rejected jobs do not take time from the timeout
 		struct timespec deadline;
 		thpool_deadline_create (&deadline, timeout);
 
-		retval = thpool_wait_idle (
+		retval = thpool_drain_wait (
 			thpool, (timeout == THPOOL_DRAIN_TIMEOUT_NONE) ? NULL : &deadline
 		);
+	}
 
-		// the jobs that could not run in time are rejected
-		if (retval) thpool_queue_reject_all (thpool);
+	return retval;
+
+}
+
+// works like thpool_drain () but with a deadline of CLOCK_MONOTONIC
+unsigned int thpool_drain_until (
+	Thpool *thpool, bool run_queued, const struct timespec *deadline
+) {
+
+	unsigned int retval = 0;
+
+	if (thpool) {
+		thpool_drain_start (thpool, run_queued);
+
+		retval = thpool_drain_wait (thpool, deadline);
 	}
 
 	return retval;
