@@ -7,6 +7,7 @@
 
 #include <fcntl.h>
 #include <poll.h>
+#include <pthread.h>
 #include <strings.h>
 #include <sys/sendfile.h>
 #include <sys/socket.h>
@@ -100,6 +101,10 @@ static void http_response_producer_delete (
 	}
 
 }
+
+// the readers of the whitelist of the producer hold it while they read the origins of its cerver,
+// so the cerver that ends is not released while they read it (http_responses_follow ())
+static pthread_rwlock_t producer_lock = PTHREAD_RWLOCK_INITIALIZER;
 
 // the HTTP cerver whose defaults (its response headers, its origins) a response without a request takes,
 // NULL without an HTTP cerver; it can change when its own one ends while another HTTP cerver is alive,
@@ -607,7 +612,13 @@ static u8 http_response_add_producer_whitelisted_origin (
 	HttpResponse *response, const char *domain
 ) {
 
-	return http_response_add_whitelisted_origin (response, http_response_producer_cerver (), domain);
+	(void) pthread_rwlock_rdlock (&producer_lock);
+
+	const u8 retval = http_response_add_whitelisted_origin (response, http_response_producer_cerver (), domain);
+
+	(void) pthread_rwlock_unlock (&producer_lock);
+
+	return retval;
 
 }
 
@@ -3684,20 +3695,29 @@ unsigned int http_responses_init (
 
 }
 
+// a reader of the whitelist of the cerver that ends finishes before it is replaced (and released)
 void http_responses_follow (
 	const HttpCerver *ended, const HttpCerver *alive
 ) {
+
+	(void) pthread_rwlock_wrlock (&producer_lock);
 
 	if (producer && (http_response_producer_cerver () == ended)) {
 		__atomic_store_n (&producer->http_cerver, alive, __ATOMIC_RELEASE);
 	}
 
+	(void) pthread_rwlock_unlock (&producer_lock);
+
 }
 
 void http_responses_end (void) {
 
+	(void) pthread_rwlock_wrlock (&producer_lock);
+
 	http_response_producer_delete (producer);
 	producer = NULL;
+
+	(void) pthread_rwlock_unlock (&producer_lock);
 
 }
 
