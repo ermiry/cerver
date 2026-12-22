@@ -341,6 +341,75 @@ static void test_http_response_add_header_invalid_value (void) {
 #define TEST_HEADER_MANY						300
 #define TEST_HEADER_SMALL_LIMIT				HTTP_CERVER_MIN_MAX_RESPONSE_HEADERS_SIZE
 
+// the lengths around the ones where a header was lost: the 128 bytes of a formatted value and the 256 of a line
+static const size_t value_lengths[] = { 1, 127, 128, 241, 242, 255, 256, 1024, 8000 };
+static const size_t n_value_lengths = 9;
+
+static void test_http_response_check_value (
+	const HttpHeaders *headers, const char *value, const size_t value_length
+) {
+
+	size_t length = 0;
+	const HttpHeaderField *field = http_headers_find (headers, HTTP_HEADER_SET_COOKIE, 0);
+	test_check_ptr (field);
+
+	const char *current = http_headers_field_value (headers, field, &length);
+	test_check_unsigned_eq (length, value_length, NULL);
+	test_check (!memcmp (current, value, value_length), "the value is not complete");
+
+}
+
+// a value has the size that it needs in every way to add it
+static void test_http_response_add_header_lengths (void) {
+
+	char *value = (char *) malloc (HTTP_HEADERS_LENGTH_DEFAULT);
+	test_check_ptr (value);
+
+	for (size_t idx = 0; idx < n_value_lengths; idx++) {
+		const size_t length = value_lengths[idx];
+		(void) memset (value, 'v', length);
+		value[length] = '\0';
+
+		HttpResponse *response = test_http_response_new ();
+
+		test_check_unsigned_eq (http_response_add_header (response, HTTP_HEADER_SET_COOKIE, value), 0, NULL);
+		test_http_response_check_value (&response->headers, value, length);
+
+		test_check_unsigned_eq (http_response_add_custom_header (response, HTTP_HEADER_SET_COOKIE, "%s", value), 0, NULL);
+		test_http_response_check_value (&response->headers, value, length);
+		test_check_unsigned_eq (response->headers.count, 1, NULL);
+
+		// the compiled header has all of it
+		http_response_compile_header (response);
+		test_check_ptr (response->header);
+		test_check_ptr (strstr ((const char *) response->header, value));
+		test_check_unsigned_eq (response->header_len, strlen ((const char *) response->header), NULL);
+
+		http_response_delete (response);
+
+		HttpCerver *other = http_cerver_new ();
+		test_check_ptr (other);
+		test_check_unsigned_eq (http_cerver_add_responses_header (other, HTTP_HEADER_SET_COOKIE, value), 0, NULL);
+		test_http_response_check_value (&other->response_headers, value, length);
+		http_cerver_delete (other);
+	}
+
+	free (value);
+
+}
+
+// the length of the biggest body is complete
+static void test_http_response_content_length_max (void) {
+
+	HttpResponse *response = test_http_response_new ();
+
+	test_check_unsigned_eq (http_response_add_content_length_header (response, SIZE_MAX), 0, NULL);
+	test_http_response_check_line (response, HTTP_HEADER_CONTENT_LENGTH, "Content-Length: 18446744073709551615\r\n");
+
+	http_response_delete (response);
+
+}
+
 static void test_http_response_add_content_type_header (void) {
 
 	HttpResponse *response = test_http_response_new ();
@@ -747,6 +816,8 @@ void http_tests_responses (void) {
 	test_http_response_add_header ();
 	test_http_response_add_header_too_long ();
 	test_http_response_add_header_invalid_value ();
+	test_http_response_add_header_lengths ();
+	test_http_response_content_length_max ();
 	test_http_response_add_content_type_header ();
 	test_http_response_add_content_length_header ();
 	test_http_response_add_json_headers ();
