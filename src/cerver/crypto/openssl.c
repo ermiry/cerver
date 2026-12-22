@@ -6,7 +6,6 @@
 
 #include "cerver/types/types.h"
 
-#include "cerver/crypto/hash.h"
 #include "cerver/crypto/key.h"
 #include "cerver/crypto/provider.h"
 #include "cerver/crypto/signature.h"
@@ -163,24 +162,7 @@ static const CryptoOpensslCurve *crypto_openssl_curve_get (const CerverCryptoCur
 
 #pragma endregion
 
-#pragma region hash
-
-bool cerver_crypto_provider_sha1 (
-	const void *data, const size_t size,
-	u8 digest[CERVER_CRYPTO_SHA1_SIZE]
-) {
-
-	unsigned int length = 0;
-
-	const int result = EVP_Digest (
-		data ? data : &cerver_crypto_openssl_empty, size,
-		digest, &length,
-		EVP_sha1 (), NULL
-	);
-
-	return (result == CRYPTO_OPENSSL_SUCCESS) && (length == CERVER_CRYPTO_SHA1_SIZE);
-
-}
+#pragma region memory
 
 bool cerver_crypto_provider_equal (
 	const void *first, const void *second, const size_t size
