@@ -105,10 +105,22 @@ static const char *requests_forged = {
 	"\r\n"
 };
 
+// a value that does not fit in a chunk of the arena of the request has its own allocation
+#define REQUESTS_LONG_HEADER_SIZE		(REQUEST_ARENA_CHUNK_SIZE << 1)
+
+#define REQUESTS_HEADER_FORMAT			\
+	"GET /api/header HTTP/1.1\r\n"		\
+	"Host: localhost\r\n"				\
+	"Accept: %s\r\n"					\
+	"\r\n"
+
 static Cerver *requests_cerver = NULL;
 
 // the request with the bearer of the cerver
 static char requests_private[REQUESTS_REQUEST_SIZE] = { 0 };
+
+// the request with the long header
+static char requests_header[REQUESTS_REQUEST_SIZE] = { 0 };
 
 #pragma region cerver
 
@@ -117,6 +129,19 @@ static void requests_ok_handler (
 ) {
 
 	(void) request;
+
+	(void) http_response_send (oki_doki, http_receive);
+
+}
+
+// the request is only handled with all of its header
+static void requests_header_handler (
+	const HttpReceive *http_receive, const HttpRequest *request
+) {
+
+	const String *accept = http_request_get_header (request, HTTP_HEADER_ACCEPT);
+	test_check_ptr (accept);
+	test_check_unsigned_eq (accept->len, REQUESTS_LONG_HEADER_SIZE - 1, NULL);
 
 	(void) http_response_send (oki_doki, http_receive);
 
@@ -151,6 +176,7 @@ static void requests_routes (HttpCerver *http_cerver) {
 	HttpGroup *api = http_cerver_group_create (http_cerver, "api");
 
 	(void) http_group_get (api, "ok", requests_ok_handler);
+	(void) http_group_get (api, "header", requests_header_handler);
 	(void) http_group_post (api, "json", requests_json_handler);
 
 	HttpEndpoint *upload = http_group_post (api, "upload", requests_ok_handler);
@@ -173,6 +199,15 @@ static void requests_bearer (HttpCerver *http_cerver) {
 	(void) snprintf (requests_private, REQUESTS_REQUEST_SIZE, REQUESTS_PRIVATE_FORMAT, http_jwt_get_bearer (http_jwt));
 
 	http_cerver_auth_jwt_delete (http_jwt);
+
+}
+
+static void requests_header_create (void) {
+
+	char value[REQUESTS_LONG_HEADER_SIZE] = { 0 };
+	(void) memset (value, 'a', REQUESTS_LONG_HEADER_SIZE - 1);
+
+	(void) snprintf (requests_header, REQUESTS_REQUEST_SIZE, REQUESTS_HEADER_FORMAT, value);
 
 }
 
@@ -290,8 +325,10 @@ void faults_tests_requests (void) {
 	(void) printf ("Testing FAULTS requests...\n");
 
 	requests_cerver_create ();
+	requests_header_create ();
 
 	faults_sweep_path ("request get", requests_feed, (void *) requests_get);
+	faults_sweep_path ("request header", requests_feed, (void *) requests_header);
 	faults_sweep_path ("request json", requests_feed, (void *) requests_json);
 	faults_sweep_path ("request multipart", requests_feed, (void *) requests_multipart);
 
