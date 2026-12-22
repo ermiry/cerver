@@ -290,6 +290,58 @@ static void test_http_response_add_header_too_long (void) {
 
 }
 
+// what is after the CR or the LF of a value would be another header of the response
+static const char *invalid_values[] = {
+	"\r\nX-Injected: yes", "a=1\r\nX-Injected: yes", "a=1\nX-Injected: yes",
+	"a=1\rX-Injected: yes", "a=1\r\n", "a=1\r", "a=1\n"
+};
+
+static const size_t n_invalid_values = 7;
+
+static const char *kept_header = { "Set-Cookie: a=1\r\n" };
+
+static void test_http_response_check_kept (HttpResponse *response) {
+
+	http_response_compile_header (response);
+
+	test_check_ptr (response->header);
+	test_check_ptr (strstr ((const char *) response->header, kept_header));
+	test_check_null_ptr (strstr ((const char *) response->header, "X-Injected"));
+	test_check_unsigned_eq (response->header_len, strlen ((const char *) response->header), NULL);
+
+	http_response_delete (response);
+
+}
+
+// a value that would end its line is rejected in every way to add it, and the header that was there is kept
+static void test_http_response_add_header_invalid_value (void) {
+
+	for (size_t idx = 0; idx < n_invalid_values; idx++) {
+		const char *value = invalid_values[idx];
+
+		HttpResponse *response = test_http_response_new ();
+		test_check_unsigned_eq (http_response_add_header (response, HTTP_HEADER_SET_COOKIE, "a=1"), 0, NULL);
+
+		test_check_unsigned_eq (http_response_add_header (response, HTTP_HEADER_SET_COOKIE, value), 1, NULL);
+		test_check_unsigned_eq (http_response_add_header (response, HTTP_HEADER_LOCATION, value), 1, NULL);
+		test_check_unsigned_eq (http_response_add_custom_header (response, HTTP_HEADER_SET_COOKIE, "%s", value), 1, NULL);
+		test_check_unsigned_eq (http_response_add_cors_header (response, value), 1, NULL);
+		test_check_unsigned_eq (http_response_add_cors_allow_methods_header (response, value), 1, NULL);
+
+		test_http_response_check_kept (response);
+
+		test_check_unsigned_eq (http_cerver_add_responses_header (http_cerver, HTTP_HEADER_SET_COOKIE, value), 1, NULL);
+	}
+
+	// a NUL can only be seen in a value that is formatted
+	HttpResponse *response = test_http_response_new ();
+	test_check_unsigned_eq (http_response_add_header (response, HTTP_HEADER_SET_COOKIE, "a=1"), 0, NULL);
+	test_check_unsigned_eq (http_response_add_custom_header (response, HTTP_HEADER_SET_COOKIE, "a%cb", '\0'), 1, NULL);
+
+	test_http_response_check_kept (response);
+
+}
+
 static void test_http_response_add_content_type_header (void) {
 
 	HttpResponse *response = test_http_response_new ();
@@ -713,6 +765,7 @@ void http_tests_responses (void) {
 	test_http_response_set_header ();
 	test_http_response_add_header ();
 	test_http_response_add_header_too_long ();
+	test_http_response_add_header_invalid_value ();
 	test_http_response_add_content_type_header ();
 	test_http_response_add_content_length_header ();
 	test_http_response_add_json_headers ();
