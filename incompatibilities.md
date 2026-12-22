@@ -3,6 +3,51 @@
 The changes of each version that can break code, binaries or peers built with the version before it, the newest first.
 Unlike `CHANGELOG.md`, which only has the current version, every entry stays here.
 
+## 2.0b-84 (from 2.0b-83)
+
+The headers of a response without a fixed size. **The ABI changes:** `HttpResponse` and `HttpCerver` have another
+layout and another size, so every app and every binding is built again. The functions keep their signatures.
+
+- **A value with a CR, a LF or a NUL is not a header of a response:** `http_response_add_header ()`,
+  `http_response_add_custom_header ()`, `http_cerver_add_responses_header ()` and the functions of CORS return 1, log the
+  name of the header (never its value) and keep the one that was there. Before, what followed the line break was sent
+  as another header, so an app that copied data of a client to a header let it add its own ones. A NUL is only seen in
+  a value with a format; in the others it ends the string. `http_response_set_header ()` still sends the bytes that it
+  gets as they are.
+- **A header has the size that it needs.** The limit is the one of all the headers of a response together, with their
+  names and the end of each line: 16 KB by default (`HTTP_CERVER_DEFAULT_MAX_RESPONSE_HEADERS_SIZE`). Before, a line had
+  up to 255 bytes, and a value with a format up to 127; a longer one was not added. One that does not fit is still not
+  added, it returns 1 and it is logged with its length.
+- **New:** `http_cerver_set_max_response_headers_size ()`, before the cerver starts; 0 sets the default, and the
+  least is 1 KB (`HTTP_CERVER_MIN_MAX_RESPONSE_HEADERS_SIZE`). A response is created without its cerver, so in a process
+  with more than one HTTP cerver the responses have the limit of the first one that started, and when it ends, the one
+  of another that is alive. The headers that every response has are limited apart from the ones of the response, and
+  the Content-Type and the Content-Length that cerver writes are never rejected by the limit; a response without memory
+  for them is not sent, and its request is answered with 500.
+- **New:** `http_response_header_add ()`, adds a header and keeps the ones with the same type, for more than one
+  `Set-Cookie`. `http_response_add_header ()` still replaces them.
+- **The headers are sent in the order they were added,** and the ones of the cerver after them; before, in the order of
+  their types. A header that is replaced goes to the end.
+- **The 308 of `HTTP_TRAILING_SLASH_REDIRECT` always has its `Location`:** it was sent without it from 128 bytes on. One that
+  does not fit in the headers of a response is answered with 500.
+- **A preflight that asks for headers that do not fit in the response is answered with 431,** instead of a 204 without
+  `Access-Control-Allow-Headers`.
+- **A request is answered with 500 when there is no memory to keep one of its known headers.**
+- **What a client sends after its request was rejected is read for `HTTP_RECEIVE_DRAIN_TIMEOUT` (1 second) in total.** A
+  client that goes on sending for longer can lose its response.
+- **`http_cerver_add_responses_header ()` returns 1 when the cerver already started:** its threads read the headers without
+  a lock.
+- **`HTTP_HEADER_UNDEFINED` is not a header of a response:** the functions return 1; before, they sent a line `Undefined`.
+- `http_response_compile_header ()` releases the header that the response had, so it is not called for a response that
+  another thread sends.
+- **`HttpResponse.headers` and `HttpCerver.response_headers` are an `HttpHeaders`** (`cerver/http/headers/fields.h`) instead of an
+  `HttpHeader []` by type. **Removed:** `HttpResponse.n_headers`, `HttpCerver.n_response_headers`, `HTTP_HEADER_ACTUAL_SIZE`,
+  `http_response_header_set_with_type ()` and `http_response_header_set_with_type_and_args ()`. `HttpHeader` is only used by
+  the multipart. **New fields:** `HttpCerver.max_response_headers_size` and
+  `HttpResponse.incomplete`.
+- Not a change, it was missing in the 2.0b-83: the static files and the routes of the first routes API are served in
+  every listener of a cerver; only the routes of a group can be limited to one.
+
 ## 2.0b-83 (from 2.0b-82)
 
 The core of the 1.9.6 of `core` (see its entry «1.9.6 (from 1.9.5)» in `incompatibilities.md` of `core`), a limit for the
