@@ -2956,6 +2956,70 @@ static void test_receive_trailing_slash (Cerver *cerver) {
 
 }
 
+#define TEST_RECEIVE_REDIRECT_REQUEST_SIZE		(1 << 15)
+
+// the last length that arrived and the first one that did not, with the bytes of the path before them
+static const size_t redirect_query_lengths[] = { 109, 110, 128, 256, 1024, 8000, HTTP_CERVER_DEFAULT_MAX_RESPONSE_HEADERS_SIZE };
+static const size_t n_redirect_query_lengths = 7;
+
+static void test_receive_trailing_slash_length (Cerver *cerver, const size_t query_length) {
+
+	char *query = (char *) malloc (query_length + 1);
+	char *request = (char *) malloc (TEST_RECEIVE_REDIRECT_REQUEST_SIZE);
+	char *location = (char *) malloc (TEST_RECEIVE_REDIRECT_REQUEST_SIZE);
+	test_check_ptr (query);
+	test_check_ptr (request);
+	test_check_ptr (location);
+
+	(void) memset (query, 'x', query_length);
+	query[query_length] = '\0';
+
+	(void) snprintf (
+		request, TEST_RECEIVE_REDIRECT_REQUEST_SIZE,
+		"GET /v2/items/abc/?q=%s HTTP/1.1\r\nHost: localhost:8080\r\n\r\n", query
+	);
+
+	(void) snprintf (
+		location, TEST_RECEIVE_REDIRECT_REQUEST_SIZE, "Location: /v2/items/abc?q=%s\r\n", query
+	);
+
+	test_receive_whole_case (cerver, "a redirected trailing slash of a long url", request);
+
+	// a redirect is never sent without its location
+	if (query_length < HTTP_CERVER_DEFAULT_MAX_RESPONSE_HEADERS_SIZE) {
+		test_receive_expect (test_receive_status_is ("308"));
+		test_receive_expect (test_receive_has_header (location));
+	}
+
+	else {
+		test_receive_expect (test_receive_status_is ("500"));
+		test_receive_expect (!test_receive_has_header ("Location"));
+	}
+
+	test_receive_expect (observed.n_handled == 0);
+
+	free (location);
+	free (request);
+	free (query);
+
+}
+
+static void test_receive_trailing_slash_long (Cerver *cerver) {
+
+	HttpCerver *http_cerver = (HttpCerver *) cerver->cerver_data;
+
+	http_cerver_set_max_url_size (http_cerver, TEST_RECEIVE_REDIRECT_REQUEST_SIZE);
+	http_cerver_set_trailing_slash (http_cerver, HTTP_TRAILING_SLASH_REDIRECT);
+
+	for (size_t idx = 0; idx < n_redirect_query_lengths; idx++) {
+		test_receive_trailing_slash_length (cerver, redirect_query_lengths[idx]);
+	}
+
+	http_cerver_set_trailing_slash (http_cerver, HTTP_TRAILING_SLASH_TOLERANT);
+	http_cerver_set_max_url_size (http_cerver, HTTP_CERVER_DEFAULT_MAX_URL_SIZE);
+
+}
+
 #define TEST_RECEIVE_REPEATED_HEADERS			100
 #define TEST_RECEIVE_REPEATED_VALUE_SIZE		64
 #define TEST_RECEIVE_REPEATED_LINE_SIZE			128
@@ -3550,6 +3614,7 @@ void http_tests_receive (void) {
 	test_receive_method_not_allowed (cerver);
 	test_receive_static_missing (cerver);
 	test_receive_trailing_slash (cerver);
+	test_receive_trailing_slash_long (cerver);
 	test_receive_repeated_header (cerver);
 	test_receive_header_values (cerver);
 	test_receive_targets (cerver);
