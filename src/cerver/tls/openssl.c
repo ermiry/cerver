@@ -1954,7 +1954,8 @@ static bool crypto_tls_is_address (const char *name) {
 
 }
 
-// a client asks for the name with SNI and verifies it in the certificate (RFC 9525), an address by its IP
+// a client asks for the name with SNI and verifies it in the certificate, an address by its IP
+// only the alternative names count, never the common name of the subject (RFC 9525)
 static bool crypto_tls_session_client (CryptoTlsSession *session, const char *server_name, const char *destination) {
 
 	bool retval = true;
@@ -1964,6 +1965,8 @@ static bool crypto_tls_session_client (CryptoTlsSession *session, const char *se
 	}
 
 	else if (server_name) {
+		SSL_set_hostflags (session->ssl, X509_CHECK_FLAG_NEVER_CHECK_SUBJECT);
+
 		retval = (SSL_set_tlsext_host_name (session->ssl, server_name) == 1) && (SSL_set1_host (session->ssl, server_name) == 1);
 	}
 
