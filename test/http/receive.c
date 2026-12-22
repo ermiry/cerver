@@ -2128,8 +2128,8 @@ static double test_receive_seconds (const struct timespec *start, const struct t
 
 }
 
-// a filename of 1 MB of bytes that are removed: files_sanitize_filename () moves the rest of the name
-// for each byte that it removes, so it took a quadratic time (the sanitize of a part only saw 255 bytes before)
+// a filename of 1 MB of bytes that are removed: files_sanitize_filename () moved the rest of the name
+// for each byte that it removed, so it took a quadratic time (the sanitize of a part only saw 255 bytes before)
 static void test_receive_sanitize_huge_filename (Cerver *cerver) {
 
 	char *params = (char *) calloc (TEST_RECEIVE_SANITIZE_HUGE_SIZE + TEST_RECEIVE_PART_REQUEST_SIZE, sizeof (char));

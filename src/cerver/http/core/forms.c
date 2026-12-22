@@ -587,8 +587,7 @@ static bool http_mpart_filename_byte_is_clean (const char byte) {
 
 }
 
-// removes in one pass the bytes that files_sanitize_filename () removes, until the first '\0' like it:
-// that one moves the rest of the name for each byte that it removes, so a long name took a quadratic time
+// removes in one pass the bytes that files_sanitize_filename () removes, until the first '\0' like it
 static void http_mpart_filename_clean (MultiPartText *text) {
 
 	int kept = 0;
