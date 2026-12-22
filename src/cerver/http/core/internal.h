@@ -35,6 +35,7 @@ extern "C" {
 #endif
 
 struct _HttpCerver;
+struct _HttpEndpoint;
 struct _HttpGroup;
 struct _HttpRoute;
 
@@ -151,6 +152,18 @@ CERVER_PRIVATE u8 http_cerver_admin_init (
 CERVER_PRIVATE u8 http_cerver_admin_group_init (
 	const struct _HttpCerver *http_cerver,
 	struct _HttpGroup *group
+);
+
+/**
+ * @internal
+ * @brief Returns whether a listener serves an endpoint, with its resolved settings.
+ *
+ * @param[in] endpoint the endpoint of a compiled tree, it must not be NULL
+ * @param[in] listener the listener
+ * @return true if its groups did not set a listener, or if they set that one
+ */
+CERVER_HIDDEN bool http_endpoint_is_served (
+	const struct _HttpEndpoint *endpoint, const u32 listener
 );
 
 /** @internal @brief The response of the catch all route, created by http_cerver_init (). */

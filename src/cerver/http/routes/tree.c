@@ -12,6 +12,7 @@
 #include "cerver/core/listener.h"
 
 #include "cerver/http/core/http.h"
+#include "cerver/http/core/internal.h"
 #include "cerver/http/json/json.h"
 #include "cerver/http/json/value.h"
 #include "cerver/http/requests/request.h"
@@ -1028,6 +1029,8 @@ static void http_route_node_delete (HttpRouteNode *node) {
 		free (node->statics);
 		free (node->params);
 
+		free (node->listeners);
+
 		str_delete (node->segment);
 
 		free (node);
@@ -1145,27 +1148,88 @@ static void http_route_node_allow_marker (
 
 }
 
-// the methods of the node with HEAD (when it has GET) and OPTIONS
+static bool http_endpoint_is_limited (const HttpEndpoint *endpoint) {
+
+	return (endpoint->resolved.set & HTTP_ROUTE_SETTING_LISTENER) != 0;
+
+}
+
+bool http_endpoint_is_served (const HttpEndpoint *endpoint, const u32 listener) {
+
+	return !http_endpoint_is_limited (endpoint) || (endpoint->resolved.listener == listener);
+
+}
+
+// the methods with a handler, with HEAD (when they have GET) and OPTIONS
+static size_t http_route_node_allow_string (HttpHandler *methods, char *allow) {
+
+	if (methods[REQUEST_METHOD_GET]) methods[REQUEST_METHOD_HEAD] = http_route_node_allow_marker;
+	methods[REQUEST_METHOD_OPTIONS] = http_route_node_allow_marker;
+
+	return http_route_methods_string (methods, allow, HTTP_TREE_ALLOW_SIZE);
+
+}
+
+// the methods of all the endpoints of the node
 static void http_route_node_allow_build (HttpRouteNode *node) {
 
 	HttpHandler methods[REQUEST_METHOD_SIZE] = { 0 };
 
 	for (unsigned int method = 0; method < REQUEST_METHOD_SIZE; method++) {
-		if (node->endpoints[method]) {
+		const HttpEndpoint *endpoint = node->endpoints[method];
+		if (endpoint) {
 			methods[method] = http_route_node_allow_marker;
-			if (node->endpoints[method]->resolved.cors) node->cors = true;
+			if (endpoint->resolved.cors) node->cors = true;
+			if (http_endpoint_is_limited (endpoint)) node->limited = true;
 		}
 	}
 
-	if (methods[REQUEST_METHOD_GET]) methods[REQUEST_METHOD_HEAD] = http_route_node_allow_marker;
-	methods[REQUEST_METHOD_OPTIONS] = http_route_node_allow_marker;
+	node->allow_len = http_route_node_allow_string (methods, node->allow);
 
-	node->allow_len = http_route_methods_string (methods, node->allow, HTTP_TREE_ALLOW_SIZE);
+}
+
+// what a listener serves of the node
+static void http_route_node_listener_build (
+	const HttpRouteNode *node, const u32 listener, HttpRouteListener *served
+) {
+
+	HttpHandler methods[REQUEST_METHOD_SIZE] = { 0 };
+
+	for (unsigned int method = 0; method < REQUEST_METHOD_SIZE; method++) {
+		const HttpEndpoint *endpoint = node->endpoints[method];
+		if (endpoint && http_endpoint_is_served (endpoint, listener)) {
+			methods[method] = http_route_node_allow_marker;
+			served->served = true;
+			if (endpoint->resolved.cors) served->cors = true;
+		}
+	}
+
+	(void) http_route_node_allow_string (methods, served->allow);
+
+}
+
+// the requests of a node with a limited endpoint do not build anything, each listener has its own answers
+// returns 0 on success, 1 without memory
+static u8 http_route_node_listeners_build (HttpRouteNode *node, const u32 n_listeners) {
+
+	node->listeners = (HttpRouteListener *) calloc (n_listeners, sizeof (HttpRouteListener));
+	if (!node->listeners) return 1;
+
+	node->n_listeners = n_listeners;
+
+	for (u32 listener = 0; listener < n_listeners; listener++) {
+		http_route_node_listener_build (node, listener, &node->listeners[listener]);
+	}
+
+	return 0;
 
 }
 
 // sorts the children of each node and builds their Allow headers
-static void http_route_node_finish (HttpRouteNode *node) {
+// returns 0 on success, 1 without memory
+static u8 http_route_node_finish (HttpRouteNode *node, const u32 n_listeners) {
+
+	u8 errors = 0;
 
 	if (node) {
 		if (node->n_statics > 1) {
@@ -1177,11 +1241,20 @@ static void http_route_node_finish (HttpRouteNode *node) {
 		}
 
 		if (node->n_endpoints) http_route_node_allow_build (node);
+		if (node->limited) errors |= http_route_node_listeners_build (node, n_listeners);
 
-		for (size_t idx = 0; idx < node->n_statics; idx++) http_route_node_finish (node->statics[idx]);
-		for (size_t idx = 0; idx < node->n_params; idx++) http_route_node_finish (node->params[idx]);
-		http_route_node_finish (node->wildcard);
+		for (size_t idx = 0; idx < node->n_statics; idx++) {
+			errors |= http_route_node_finish (node->statics[idx], n_listeners);
+		}
+
+		for (size_t idx = 0; idx < node->n_params; idx++) {
+			errors |= http_route_node_finish (node->params[idx], n_listeners);
+		}
+
+		errors |= http_route_node_finish (node->wildcard, n_listeners);
 	}
+
+	return errors;
 
 }
 
@@ -1513,9 +1586,35 @@ static u8 http_tree_resolve_endpoint (
 
 }
 
+// the listeners of the cerver of the tree, a tree without a cerver only has the main one
+static u32 http_tree_get_n_listeners (const HttpTree *tree) {
+
+	const u32 n_listeners = tree->http_cerver ? cerver_get_n_listeners (tree->http_cerver->cerver) : 0;
+
+	return n_listeners ? n_listeners : 1;
+
+}
+
+// the listener that a group set has to exist
+static void http_tree_check_group_listener (HttpTree *tree, const HttpGroup *group) {
+
+	if (
+		(group->settings.set & HTTP_ROUTE_SETTING_LISTENER)
+		&& (group->settings.listener >= http_tree_get_n_listeners (tree))
+	) {
+		http_tree_error (
+			tree, "group \"%s\" - the listener %u does not exist",
+			group->prefix->str, group->settings.listener
+		);
+	}
+
+}
+
 static u8 http_tree_compile_group (HttpTree *tree, HttpGroup *group) {
 
 	u8 errors = 0;
+
+	http_tree_check_group_listener (tree, group);
 
 	for (ListElement *le = dlist_start (group->endpoints); le; le = le->next) {
 		HttpEndpoint *endpoint = (HttpEndpoint *) le->data;
@@ -1549,7 +1648,9 @@ u8 http_tree_compile (HttpTree *tree) {
 
 		(void) http_compatibility_translate (tree, tree->http_cerver->routes);
 
-		http_route_node_finish (tree->root);
+		if (http_route_node_finish (tree->root, http_tree_get_n_listeners (tree))) {
+			http_tree_error (tree, "failed to allocate the listeners of the routes");
+		}
 
 		tree->compiled = true;
 
