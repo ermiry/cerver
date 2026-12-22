@@ -50,6 +50,8 @@ extern void http_tests_origins_whitelist (void);
 
 extern void http_tests_origins_two_cervers (void);
 
+extern void http_tests_origins_from_cerver (void);
+
 extern void http_tests_jwt (void);
 
 extern void http_tests_jwt_encode (void);

@@ -36,7 +36,11 @@ static u8 test_create_response (
 		(void) http_response_add_content_type_header (response, HTTP_CONTENT_TYPE_JSON);
 		(void) http_response_add_content_length_header (response, strlen (oki_doki_json));
 
+		// the deprecated whitelist of the first HTTP cerver that is alive keeps its tests while it exists
+		#pragma GCC diagnostic push
+		#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
 		retval = http_response_add_whitelist_cors_header (response, domain);
+		#pragma GCC diagnostic pop
 
 		(void) http_response_compile (response);
 		
@@ -101,13 +105,13 @@ static void *test_origins_reader (void *data) {
 
 }
 
-static Cerver *test_origins_cerver (const char *name) {
+static Cerver *test_origins_cerver (const char *name, const char *domain) {
 
 	Cerver *cerver = cerver_create (CERVER_TYPE_WEB, name, 8080, PROTOCOL_TCP, false, 2);
 	test_check_ptr (cerver);
 
 	HttpCerver *http_cerver = (HttpCerver *) cerver->cerver_data;
-	test_check_unsigned_eq (http_cerver_add_origin_to_whitelist (http_cerver, domain_1), 0, NULL);
+	test_check_unsigned_eq (http_cerver_add_origin_to_whitelist (http_cerver, domain), 0, NULL);
 
 	test_check_unsigned_eq (http_cerver_init (http_cerver), 0, NULL);
 
@@ -121,8 +125,8 @@ void http_tests_origins_two_cervers (void) {
 
 	(void) printf ("Testing HTTP origins of two cervers...\n");
 
-	Cerver *first = test_origins_cerver ("test-origins-first");
-	Cerver *second = test_origins_cerver ("test-origins-second");
+	Cerver *first = test_origins_cerver ("test-origins-first", domain_1);
+	Cerver *second = test_origins_cerver ("test-origins-second", domain_1);
 
 	pthread_t reader = 0;
 	test_check_int_eq (pthread_create (&reader, NULL, test_origins_reader, NULL), 0, NULL);
@@ -134,6 +138,43 @@ void http_tests_origins_two_cervers (void) {
 	test_check_unsigned_eq (test_create_response (NULL, domain_1), 0, "the producer did not follow the second cerver");
 
 	cerver_teardown (second);
+
+	(void) printf ("Done!\n");
+
+}
+
+// a response with the CORS header of the whitelist of that cerver
+static u8 test_origins_cerver_response (const Cerver *cerver, const char *domain) {
+
+	HttpResponse *response = http_response_create (HTTP_STATUS_OK, oki_doki_json, strlen (oki_doki_json));
+	test_check_ptr (response);
+
+	const u8 retval = http_response_add_whitelist_cors_header_from_cerver (
+		response, cerver ? (const HttpCerver *) cerver->cerver_data : NULL, domain
+	);
+
+	http_response_delete (response);
+
+	return retval;
+
+}
+
+// the whitelist of a response was always the one of the first HTTP cerver that is alive,
+// with the cerver it is the one of that cerver
+void http_tests_origins_from_cerver (void) {
+
+	(void) printf ("Testing HTTP origins from a cerver...\n");
+
+	Cerver *first = test_origins_cerver ("test-origins-first", domain_1);
+	Cerver *second = test_origins_cerver ("test-origins-second", domain_3);
+
+	test_check_unsigned_eq (test_origins_cerver_response (second, domain_3), 0, "the whitelist of the second cerver");
+	test_check_unsigned_eq (test_origins_cerver_response (second, domain_1), 1, "the whitelist of the first cerver");
+	test_check_unsigned_eq (test_origins_cerver_response (first, domain_1), 0, "the whitelist of the first cerver");
+	test_check_unsigned_eq (test_origins_cerver_response (NULL, domain_1), 1, "the whitelist of a NULL cerver");
+
+	cerver_teardown (second);
+	cerver_teardown (first);
 
 	(void) printf ("Done!\n");
 
