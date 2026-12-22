@@ -244,6 +244,9 @@ struct _HttpReceive {
 	/** @brief The last state of the client that was found, a gone client never comes back. */
 	HttpClientState client_state;
 
+	/** @brief The bytes of the headers of the current part of a multipart body, for the limits. */
+	size_t part_header_size;
+
 };
 
 /** @brief The receive of a request, see struct _HttpReceive. */

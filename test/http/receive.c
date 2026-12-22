@@ -2137,6 +2137,11 @@ static double test_receive_seconds (const struct timespec *start, const struct t
 // for each byte that it removed, so it took a quadratic time (the sanitize of a part only saw 255 bytes before)
 static void test_receive_sanitize_huge_filename (Cerver *cerver) {
 
+	HttpCerver *http_cerver = (HttpCerver *) cerver->cerver_data;
+
+	// a filename is part of a header of its part
+	http_cerver_set_max_header_size (http_cerver, 0);
+
 	char *params = (char *) calloc (TEST_RECEIVE_SANITIZE_HUGE_SIZE + TEST_RECEIVE_PART_REQUEST_SIZE, sizeof (char));
 	test_check_ptr (params);
 
@@ -2160,6 +2165,8 @@ static void test_receive_sanitize_huge_filename (Cerver *cerver) {
 	test_receive_expect (
 		test_receive_seconds (&start, &end) < (double) (TEST_RECEIVE_SANITIZE_SECONDS * test_time_scale ())
 	);
+
+	test_receive_limits_reset (http_cerver);
 
 	free (request);
 	free (params);

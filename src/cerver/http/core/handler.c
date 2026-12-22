@@ -240,6 +240,8 @@ static void http_receive_init (HttpReceive *http_receive) {
 		http_receive->send_deadline_set = false;
 
 		http_receive->client_state = HTTP_CLIENT_STATE_CONNECTED;
+
+		http_receive->part_header_size = 0;
 	}
 
 }

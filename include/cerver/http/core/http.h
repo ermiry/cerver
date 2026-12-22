@@ -494,7 +494,7 @@ struct _HttpCerver {
 	size_t max_body_size;
 	/** @brief The max bytes of an url, 0 disables the limit. */
 	size_t max_url_size;
-	/** @brief The max bytes of the headers of a request, 0 disables the limit of cerver. */
+	/** @brief The max bytes of the headers of a request, and of the ones of each part of its multipart; 0 disables it. */
 	size_t max_header_size;
 	/** @brief The max headers of a request, 0 disables the limit. */
 	unsigned int max_headers;
