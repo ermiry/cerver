@@ -586,6 +586,72 @@ CERVER_HIDDEN int http_receive_reject (
 
 /**
  * @internal
+ * @brief A listener that redirects its requests to https.
+ *
+ * @since 2.1b-30
+ */
+typedef struct HttpsRedirect {
+
+	/** @internal @brief The listener. */
+	u32 listener_id;
+	/** @internal @brief The start of every Location: https, the host and the port when it is not the default one. */
+	String *origin;
+	/** @internal @brief The one of another listener. */
+	struct HttpsRedirect *next;
+
+} HttpsRedirect;
+
+/**
+ * @internal
+ * @brief Checks that no listener with TLS redirects to https.
+ *
+ * @param[in] http_cerver the HttpCerver, before it starts
+ * @return 0 on success, 1 on error
+ * @since 2.1b-30
+ */
+CERVER_HIDDEN unsigned int http_cerver_init_https (const HttpCerver *http_cerver);
+
+/**
+ * @internal
+ * @brief Releases the redirects to https of every listener.
+ *
+ * @param[in,out] http_cerver the HttpCerver
+ * @since 2.1b-30
+ */
+CERVER_HIDDEN void http_cerver_https_redirects_delete (HttpCerver *http_cerver);
+
+/**
+ * @internal
+ * @brief Returns the redirect to https of the listener that accepted the connection of a request.
+ *
+ * @param[in] http_receive the receive
+ * @return the redirect, NULL when the listener does not have one
+ * @since 2.1b-30
+ */
+CERVER_HIDDEN const HttpsRedirect *http_receive_https_redirect (const HttpReceive *http_receive);
+
+/**
+ * @internal
+ * @brief Rejects a request with its redirect to https.
+ *
+ * @param[in,out] http_receive the receive, with the method and the url of its request
+ * @param[in] redirect the redirect of its listener
+ * @return always 1, like http_receive_reject ()
+ * @since 2.1b-30
+ */
+CERVER_HIDDEN int http_receive_reject_https (HttpReceive *http_receive, const HttpsRedirect *redirect);
+
+/**
+ * @internal
+ * @brief Returns the TLS of the connection of a request.
+ *
+ * @param[in] http_receive the receive
+ * @return the TLS, NULL when the connection does not use it
+ */
+CERVER_HIDDEN struct _TlsConnection *http_receive_tls (const HttpReceive *http_receive);
+
+/**
+ * @internal
  * @brief Adds bytes to the body of the request and rejects it with 413 when it exceeds its limit.
  *
  * @param[in,out] http_receive the receive

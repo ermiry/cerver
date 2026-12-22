@@ -217,6 +217,8 @@ HttpCerver *http_cerver_new (void) {
 
 		http_cerver->http2 = NULL;
 
+		http_cerver->https_redirects = NULL;
+
 		http_cerver->n_timeout_requests = 0;
 
 		http_cerver->n_unanswered_requests = 0;
@@ -362,6 +364,8 @@ void http_cerver_delete (void *http_cerver_ptr) {
 
 		str_delete (http_cerver->health_route);
 		str_delete (http_cerver->ready_route);
+
+		http_cerver_https_redirects_delete (http_cerver);
 
 		http2_server_delete (http_cerver);
 
@@ -920,6 +924,8 @@ static unsigned int http_cerver_init_internal (
 	http_cerver_init_keep_alive (http_cerver);
 
 	errors |= http_cerver_init_http2 (http_cerver);
+
+	errors |= http_cerver_init_https (http_cerver);
 
 	// the thpool of the cerver was started before, the named pools start here
 	errors |= http_cerver_pools_start (http_cerver);

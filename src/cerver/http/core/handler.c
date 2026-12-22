@@ -1209,8 +1209,8 @@ static bool http_receive_handle_select_auth_custom (
 
 static bool http_receive_has_body (const llhttp_t *parser);
 
-// the TLS of the connection of a request that a thread reads; a connection of an event loop never has it
-static TlsConnection *http_receive_tls (const HttpReceive *http_receive) {
+// the TLS of the connection of a request, that a thread or an event loop reads
+TlsConnection *http_receive_tls (const HttpReceive *http_receive) {
 
 	const CerverReceive *cr = http_receive->cr;
 
@@ -1487,6 +1487,16 @@ static void http_receive_select_tree (HttpReceive *http_receive) {
 static void http_receive_select (HttpReceive *http_receive) {
 
 	if (!http_receive_select_own (http_receive)) http_receive_select_tree (http_receive);
+
+}
+
+// a listener that redirects to https only answers its health and its ready routes
+// returns the redirect of the request, NULL without one
+static const HttpsRedirect *http_receive_select_https (HttpReceive *http_receive) {
+
+	const HttpsRedirect *redirect = http_receive_https_redirect (http_receive);
+
+	return (redirect && !http_receive_select_own (http_receive)) ? redirect : NULL;
 
 }
 
@@ -1803,6 +1813,10 @@ static int http_receive_headers_select (HttpReceive *http_receive, llhttp_t *par
 	#endif
 
 	http_receive->type = HTTP_RECEIVE_TYPE_ROUTE;
+
+	const HttpsRedirect *redirect = http_receive_select_https (http_receive);
+	if (redirect) return http_receive_reject_https (http_receive, redirect);
+
 	http_receive_select (http_receive);
 
 	const HttpEndpoint *endpoint = http_receive->endpoint;

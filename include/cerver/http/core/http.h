@@ -803,6 +803,14 @@ struct _HttpCerver {
 	 */
 	struct Http2Server *http2;
 
+	/**
+	 * @brief The listeners that redirect to https, NULL without one; set with http_cerver_set_https_redirect (),
+	 * only cerver reads them.
+	 *
+	 * @since 2.1b-30
+	 */
+	struct HttpsRedirect *https_redirects;
+
 };
 
 /** @brief The HTTP data of a web cerver, see struct _HttpCerver. */
