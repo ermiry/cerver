@@ -10,6 +10,7 @@
 
 #include <cerver/core/cerver.h>
 #include <cerver/core/end.h>
+#include <cerver/core/listener.h>
 #include <cerver/core/start.h>
 
 #include <cerver/http/core/http.h>
@@ -124,7 +125,9 @@ static void websocket_expect (const size_t size) {
 
 }
 
-static HttpWebSocketClient *websocket_client (const TestCertificates *certificates, const u16 port, const bool verified) {
+static HttpWebSocketClient *websocket_client (
+	const TestCertificates *certificates, const char *scheme, const u16 port, const bool verified
+) {
 
 	HttpWebSocketClient *client = http_web_socket_client_create ();
 	test_check_ptr (client);
@@ -143,7 +146,7 @@ static HttpWebSocketClient *websocket_client (const TestCertificates *certificat
 	http_web_socket_client_set_handlers (client, &handlers);
 
 	char url[WEBSOCKET_URL_SIZE];
-	(void) snprintf (url, sizeof (url), "wss://localhost:%u/ws/echo", (unsigned int) port);
+	(void) snprintf (url, sizeof (url), "%s://localhost:%u/ws/echo", scheme, (unsigned int) port);
 	test_check_unsigned_eq (http_web_socket_client_set_url (client, url), 0, NULL);
 
 	return client;
@@ -184,6 +187,11 @@ static void websocket_check (
 	test_check_unsigned_eq (tls_settings_add_certificate (settings, certificates->server_chain, certificates->server_key), 0, NULL);
 	test_check_unsigned_eq (cerver_set_tls (cerver, settings), 0, NULL);
 
+	// the same endpoint in clear text
+	u32 plain = 0;
+	test_check_unsigned_eq (cerver_listener_add (cerver, "127.0.0.1", 0, &plain), 0, NULL);
+	test_check_unsigned_eq (cerver_listener_disable_tls (cerver, plain), 0, NULL);
+
 	HttpWebSocketHandlers echo_handlers;
 	(void) memset (&echo_handlers, 0, sizeof (HttpWebSocketHandlers));
 	echo_handlers.on_message = websocket_echo;
@@ -196,7 +204,15 @@ static void websocket_check (
 	websocket_wait_listen (port);
 
 	// wss:// with the authority of the test: small and large messages, both ways encrypted
-	HttpWebSocketClient *client = websocket_client (certificates, port, true);
+	HttpWebSocketClient *client = websocket_client (certificates, "wss", port, true);
+	test_check_unsigned_eq (http_web_socket_client_connect (client), 0, NULL);
+	websocket_exchange (client, WEBSOCKET_SMALL_MESSAGES, WEBSOCKET_SMALL_SIZE);
+	websocket_exchange (client, WEBSOCKET_LARGE_MESSAGES, WEBSOCKET_LARGE_SIZE);
+	http_web_socket_client_delete (client);
+
+	// ws:// in its listener, while the cerver has TLS
+	websocket_wait_listen (cerver_listener_get_port (cerver, plain));
+	client = websocket_client (certificates, "ws", cerver_listener_get_port (cerver, plain), false);
 	test_check_unsigned_eq (http_web_socket_client_connect (client), 0, NULL);
 	websocket_exchange (client, WEBSOCKET_SMALL_MESSAGES, WEBSOCKET_SMALL_SIZE);
 	websocket_exchange (client, WEBSOCKET_LARGE_MESSAGES, WEBSOCKET_LARGE_SIZE);
@@ -204,7 +220,7 @@ static void websocket_check (
 
 	// the store of the system does not have the authority of the test: the verification fails
 	websocket_expect (WEBSOCKET_SMALL_SIZE);
-	client = websocket_client (certificates, port, false);
+	client = websocket_client (certificates, "wss", port, false);
 	test_check_unsigned_eq (http_web_socket_client_connect (client), 1, NULL);
 	test_check_unsigned_eq (websocket_counters.errors, 1, NULL);
 	http_web_socket_client_delete (client);

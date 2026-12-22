@@ -20,6 +20,7 @@
 #include <cerver/connection/connection.h>
 #include <cerver/connection/data.h>
 #include <cerver/core/cerver.h>
+#include <cerver/core/listener.h>
 #include <cerver/core/end.h>
 #include <cerver/core/start.h>
 #include <cerver/files/cerver.h>
@@ -341,16 +342,13 @@ static void *cervers_cerver_thread (void *server_ptr) {
 
 }
 
-// sets TLS in the cerver, starts it in its thread and waits for its event
-static void cervers_cerver_start (CerversCerver *server, Cerver *cerver, TlsSettings *settings) {
+// starts the cerver in its thread and waits for its event
+static void cervers_cerver_run (CerversCerver *server, Cerver *cerver) {
 
 	server->cerver = cerver;
 	server->start_result = 0;
 	server->started = 0;
 	server->packets = 0;
-
-	test_check_unsigned_eq (cerver_set_tls (cerver, settings), 0, NULL);
-	test_check_true (cerver_has_tls (cerver));
 
 	(void) cerver_event_register (
 		cerver, CERVER_EVENT_STARTED,
@@ -364,6 +362,15 @@ static void cervers_cerver_start (CerversCerver *server, Cerver *cerver, TlsSett
 		test_wait_counter (&server->started, 1, TEST_WAIT_SECONDS),
 		1, "the cerver did not start"
 	);
+
+}
+
+static void cervers_cerver_start (CerversCerver *server, Cerver *cerver, TlsSettings *settings) {
+
+	test_check_unsigned_eq (cerver_set_tls (cerver, settings), 0, NULL);
+	test_check_true (cerver_has_tls (cerver));
+
+	cervers_cerver_run (server, cerver);
 
 }
 
@@ -459,13 +466,16 @@ static void cervers_client_handler (void *packet_ptr) {
 
 }
 
+// without the certificates the client does not use TLS
 static Client *cervers_client_create (const TestCertificates *certificates) {
 
 	Client *client = client_create ();
 	test_check_ptr (client);
 
 	client_set_max_received_packet_size (client, CERVERS_MAX_PACKET_SIZE);
-	test_check_unsigned_eq (client_set_tls (client, cervers_client_settings (certificates)), 0, NULL);
+	if (certificates) {
+		test_check_unsigned_eq (client_set_tls (client, cervers_client_settings (certificates)), 0, NULL);
+	}
 
 	Handler *app_handler = handler_create (cervers_client_handler);
 	handler_set_direct_handle (app_handler, true);
@@ -969,6 +979,62 @@ static void test_cervers_auth_threads (const TestCertificates *certificates) {
 
 #pragma endregion
 
+#pragma region listeners
+
+// a listener in clear text and two with their own TLS, their clients at the same time
+static void cervers_listeners_check (const TestCertificates *certificates, const CerverHandlerType handler_type) {
+
+	cervers_counters_reset ();
+
+	CerversCerver server;
+	Cerver *cerver = cervers_echo_cerver_create (&server, "tls-listeners", cervers_port++, handler_type);
+
+	test_check_unsigned_eq (cerver_listener_add (cerver, CERVERS_ADDRESS, 0, NULL), 0, NULL);
+	test_check_unsigned_eq (cerver_listener_add (cerver, CERVERS_ADDRESS, 0, NULL), 0, NULL);
+	test_check_unsigned_eq (cerver_listener_set_tls (cerver, 1, cervers_server_settings (certificates)), 0, NULL);
+	test_check_unsigned_eq (cerver_listener_set_tls (cerver, 2, cervers_server_settings (certificates)), 0, NULL);
+
+	cervers_cerver_run (&server, cerver);
+
+	CerversClient plain = cervers_client_connect (NULL, cerver_listener_get_port (cerver, CERVER_LISTENER_MAIN));
+	CerversClient first = cervers_client_connect (certificates, cerver_listener_get_port (cerver, 1));
+	CerversClient second = cervers_client_connect (certificates, cerver_listener_get_port (cerver, 2));
+
+	cervers_client_check_echoes (&plain, CERVERS_PACKETS);
+	cervers_client_check_echoes (&first, CERVERS_PACKETS);
+	cervers_client_check_echoes (&second, CERVERS_PACKETS);
+	cervers_client_check_echoes (&plain, CERVERS_PACKETS);
+
+	// each handshake was counted in its own listener
+	TlsStats stats;
+	test_check_unsigned_eq (cerver_tls_get_stats (cerver, &stats), 1, NULL);
+	for (u32 id = 1; id <= 2; id++) {
+		test_check_unsigned_eq (cerver_listener_tls_get_stats (cerver, id, &stats), 0, NULL);
+		test_check_unsigned_eq (stats.handshakes, 1, NULL);
+	}
+
+	cervers_client_end (&second);
+	cervers_client_end (&first);
+	cervers_client_end (&plain);
+
+	cervers_cerver_stop (&server);
+
+}
+
+static void test_cervers_listeners_poll (const TestCertificates *certificates) {
+
+	cervers_listeners_check (certificates, CERVER_HANDLER_TYPE_POLL);
+
+}
+
+static void test_cervers_listeners_threads (const TestCertificates *certificates) {
+
+	cervers_listeners_check (certificates, CERVER_HANDLER_TYPE_THREADS);
+
+}
+
+#pragma endregion
+
 #pragma region first
 
 static RawTlsOptions cervers_first_options (const TestCertificates *certificates) {
@@ -1084,6 +1150,29 @@ static void test_cervers_first_threads (const TestCertificates *certificates) {
 
 }
 
+// the port of the cerver is in clear text, the one of its listener has its own TLS
+static void test_cervers_first_listener (const TestCertificates *certificates) {
+
+	CerversCerver server;
+	Cerver *cerver = cervers_echo_cerver_create (
+		&server, "tls-first-listener", cervers_port++, CERVER_HANDLER_TYPE_POLL
+	);
+
+	u32 listener_id = 0;
+	test_check_unsigned_eq (cerver_listener_add (cerver, CERVERS_ADDRESS, 0, &listener_id), 0, NULL);
+	test_check_unsigned_eq (
+		cerver_listener_set_tls (cerver, listener_id, cervers_server_settings (certificates)), 0, NULL
+	);
+
+	cervers_cerver_run (&server, cerver);
+
+	const RawTlsOptions options = cervers_first_options (certificates);
+	cervers_first_check_pieces (&server, cerver_listener_get_port (cerver, listener_id), &options);
+
+	cervers_cerver_stop (&server);
+
+}
+
 // the credentials are the packet that comes with the end of the handshake
 static void cervers_first_auth_send (
 	const TestCertificates *certificates, const u16 port, const AuthPacketType type, unsigned int *authenticated
@@ -1185,6 +1274,8 @@ void tls_tests_cervers (const TestCertificates *certificates) {
 	(void) printf ("\ttest_cervers_first_poll\n");
 	test_cervers_first_poll (certificates);
 
+	(void) printf ("\ttest_cervers_first_listener\n");
+	test_cervers_first_listener (certificates);
 	(void) printf ("\ttest_cervers_first_auth\n");
 	test_cervers_first_auth (certificates);
 	(void) printf ("\ttest_cervers_refused\n");
@@ -1197,6 +1288,11 @@ void tls_tests_cervers (const TestCertificates *certificates) {
 	test_cervers_auth_poll (certificates);
 	(void) printf ("\ttest_cervers_auth_threads\n");
 	test_cervers_auth_threads (certificates);
+
+	(void) printf ("\ttest_cervers_listeners_poll\n");
+	test_cervers_listeners_poll (certificates);
+	(void) printf ("\ttest_cervers_listeners_threads\n");
+	test_cervers_listeners_threads (certificates);
 
 	cervers_folders_delete ();
 

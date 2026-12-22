@@ -123,6 +123,8 @@ extern void tls_tests_providers (const TestCertificates *certificates);
 
 extern void tls_tests_cervers (const TestCertificates *certificates);
 
+extern void tls_tests_listeners (const TestCertificates *certificates);
+
 extern void tls_tests_disconnect (const TestCertificates *certificates);
 
 #endif
