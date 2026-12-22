@@ -236,6 +236,7 @@ static void http_receive_request_init (HttpReceive *http_receive) {
 	http_receive->n_headers = 0;
 	http_receive->body_size = 0;
 	http_receive->n_parts = 0;
+	http_receive->part_header_size = 0;
 
 	http_receive->responded = false;
 	http_receive->framed = false;

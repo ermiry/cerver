@@ -389,6 +389,9 @@ struct _HttpReceive {
 	 */
 	struct Http2Stream *http2;
 
+	/** @brief The bytes of the headers of the current part of a multipart body, for the limits. */
+	size_t part_header_size;
+
 };
 
 /** @brief The state of an HTTP connection, see struct _HttpReceive. */
