@@ -31,6 +31,8 @@
 // what goes between the path and the query of a url
 #define HTTP_HTTPS_QUERY				"?"
 
+#define HTTP_HSTS_VALUE_SIZE			64
+
 static const char http_https_root[] = { "/" };
 
 #pragma region hosts
@@ -271,6 +273,38 @@ int http_receive_reject_https (HttpReceive *http_receive, const HttpsRedirect *r
 	http_response_delete (response);
 
 	return 1;
+
+}
+
+#pragma endregion
+
+#pragma region hsts
+
+u8 http_cerver_set_hsts (
+	HttpCerver *http_cerver, const u32 max_age, const bool include_subdomains, const bool preload
+) {
+
+	u8 retval = 1;
+
+	const bool preload_allowed = include_subdomains && (max_age >= HTTP_HSTS_PRELOAD_MAX_AGE);
+
+	if (http_cerver && !cerver_is_running (http_cerver->cerver) && (!preload || preload_allowed)) {
+		char value[HTTP_HSTS_VALUE_SIZE] = { 0 };
+		(void) snprintf (
+			value, sizeof (value), "max-age=%u%s%s",
+			max_age, include_subdomains ? "; includeSubDomains" : "", preload ? "; preload" : ""
+		);
+
+		String *hsts = str_new (value);
+		if (hsts) {
+			str_delete (http_cerver->hsts);
+			http_cerver->hsts = hsts;
+
+			retval = 0;
+		}
+	}
+
+	return retval;
 
 }
 

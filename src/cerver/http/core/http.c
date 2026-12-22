@@ -218,6 +218,7 @@ HttpCerver *http_cerver_new (void) {
 		http_cerver->http2 = NULL;
 
 		http_cerver->https_redirects = NULL;
+		http_cerver->hsts = NULL;
 
 		http_cerver->n_timeout_requests = 0;
 
@@ -366,6 +367,7 @@ void http_cerver_delete (void *http_cerver_ptr) {
 		str_delete (http_cerver->ready_route);
 
 		http_cerver_https_redirects_delete (http_cerver);
+		str_delete (http_cerver->hsts);
 
 		http2_server_delete (http_cerver);
 

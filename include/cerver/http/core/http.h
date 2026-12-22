@@ -811,6 +811,14 @@ struct _HttpCerver {
 	 */
 	struct HttpsRedirect *https_redirects;
 
+	/**
+	 * @brief The Strict-Transport-Security of the responses over TLS, NULL without it; set with
+	 * http_cerver_set_hsts ().
+	 *
+	 * @since 2.1b-30
+	 */
+	String *hsts;
+
 };
 
 /** @brief The HTTP data of a web cerver, see struct _HttpCerver. */

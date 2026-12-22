@@ -210,6 +210,9 @@ CERVER_PUBLIC u8 http_cerver_add_responses_header_with_name (
 /** @brief The port of https, that the urls do not write. @since 2.1b-30 */
 #define HTTP_HTTPS_PORT						443
 
+/** @brief The smallest max age that the preload lists of the browsers take: a year, in seconds. @since 2.1b-30 */
+#define HTTP_HSTS_PRELOAD_MAX_AGE			31536000
+
 /**
  * @brief Makes a listener without TLS answer every request with 308 to https, with the path and the query of the
  * request; the 308 keeps the method and the body.
@@ -229,6 +232,28 @@ CERVER_PUBLIC u8 http_cerver_add_responses_header_with_name (
  */
 CERVER_EXPORT u8 http_cerver_set_https_redirect (
 	HttpCerver *http_cerver, const u32 listener_id, const char *host, const u16 port
+);
+
+/**
+ * @brief Adds Strict-Transport-Security (RFC 6797) to the responses that are sent over TLS; it is off by default.
+ *
+ * The browsers that receive it only use https with the host, until its max age ends: there is no way back before it
+ * for the ones that do not visit it again, so start with a short one. A response that already has the header keeps
+ * its own. The X-Forwarded-Proto of a proxy is not used: the proxy that ends TLS is the one that adds it. The
+ * responses without the common headers never have it: the 101 of a WebSocket, the raw ones and the 503 of a cerver
+ * without a place for a connection.
+ *
+ * @param[in,out] http_cerver the HttpCerver of a cerver that has not started
+ * @param[in] max_age the seconds, 0 tells the browsers to forget it
+ * @param[in] include_subdomains it is also for every subdomain of the host
+ * @param[in] preload the owner of the host accepts to be in the preload lists of the browsers; it needs the
+ * subdomains and at least #HTTP_HSTS_PRELOAD_MAX_AGE
+ * @retval 0 set
+ * @retval 1 a NULL HttpCerver, a preload without what it needs, no memory or a cerver that is running
+ * @since 2.1b-30
+ */
+CERVER_EXPORT u8 http_cerver_set_hsts (
+	HttpCerver *http_cerver, const u32 max_age, const bool include_subdomains, const bool preload
 );
 
 /** @} */
