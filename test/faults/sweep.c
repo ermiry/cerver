@@ -16,6 +16,7 @@
 #include <cerver/connection/connection.h>
 #include <cerver/core/cerver.h>
 #include <cerver/core/end.h>
+#include <cerver/core/listener.h>
 #include <cerver/core/start.h>
 #include <cerver/packets/packets.h>
 
@@ -28,6 +29,7 @@
 
 #define SWEEP_ADDRESS					"127.0.0.1"
 #define SWEEP_CERVER_NAME				"sweep-cerver"
+#define SWEEP_LISTENERS					2
 
 // the cervers of the sweep listen in this port, one at a time
 #define SWEEP_CERVER_PORT				7801
@@ -282,13 +284,7 @@ static void sweep_stopper_end (void) {
 
 }
 
-// a cerver that starts in this thread, so each of the allocations of its start fails in a run
-static void sweep_cerver_started (void *data) {
-
-	(void) data;
-
-	Cerver *cerver = sweep_cerver_create ();
-	if (!cerver) return;
+static void sweep_cerver_start (Cerver *cerver) {
 
 	sweep_stopper_set (cerver);
 	(void) cerver_start (cerver);
@@ -297,6 +293,35 @@ static void sweep_cerver_started (void *data) {
 	sweep_stopper_set (NULL);
 
 	test_check_unsigned_eq (cerver_teardown (cerver), 0, NULL);
+
+}
+
+// a cerver that starts in this thread, so each of the allocations of its start fails in a run
+static void sweep_cerver_started (void *data) {
+
+	(void) data;
+
+	Cerver *cerver = sweep_cerver_create ();
+	if (cerver) sweep_cerver_start (cerver);
+
+}
+
+// a listener that can not be allocated is not added, and the cerver starts with the others
+static void sweep_cerver_listeners (void *handler_type) {
+
+	Cerver *cerver = sweep_cerver_create ();
+	if (cerver) {
+		cerver_set_handler_type (cerver, *(const CerverHandlerType *) handler_type);
+
+		u32 added = 0;
+		for (unsigned int i = 0; i < SWEEP_LISTENERS; i++) {
+			if (!cerver_listener_add (cerver, SWEEP_ADDRESS, 0, NULL)) added += 1;
+		}
+
+		test_check_unsigned_eq (cerver_get_n_listeners (cerver), added + 1, NULL);
+
+		sweep_cerver_start (cerver);
+	}
 
 }
 
@@ -379,6 +404,11 @@ void faults_tests_sweep (void) {
 
 	sweep_stopper_start ();
 	faults_sweep_path ("cerver started", sweep_cerver_started, NULL);
+
+	CerverHandlerType handler_type = CERVER_HANDLER_TYPE_THREADS;
+	faults_sweep_path ("cerver listeners with threads", sweep_cerver_listeners, &handler_type);
+	handler_type = CERVER_HANDLER_TYPE_POLL;
+	faults_sweep_path ("cerver listeners with poll", sweep_cerver_listeners, &handler_type);
 	sweep_stopper_end ();
 
 	u16 port = 0;
