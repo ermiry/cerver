@@ -35,6 +35,9 @@ extern "C" {
 /** @brief The number of rows of #HTTP_HEADERS_MAP, with HTTP_HEADER_UNDEFINED. */
 #define HTTP_HEADERS_SIZE				64
 
+/** @brief The most bytes of the name of a header of a list. */
+#define HTTP_HEADER_NAME_MAX			128
+
 /** @brief The size of the open addressing table that finds a header type by its name, a power of 2 bigger than twice the number of headers. */
 #define HTTP_HEADERS_TABLE_SIZE			128
 /**

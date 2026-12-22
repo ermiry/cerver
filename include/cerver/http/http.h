@@ -22,6 +22,7 @@
 #include "cerver/http/core/uploads.h"
 #include "cerver/http/core/utils.h"
 #include "cerver/http/headers/buffer.h"
+#include "cerver/http/headers/fields.h"
 #include "cerver/http/headers/header.h"
 #include "cerver/http/headers/types.h"
 #include "cerver/http/json/json.h"

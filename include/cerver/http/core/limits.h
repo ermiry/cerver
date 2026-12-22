@@ -69,6 +69,27 @@ CERVER_EXPORT void http_cerver_set_max_headers (
 );
 
 /**
+ * @brief Sets the max size in bytes of all the headers of a response, with their names and the end of each line; a
+ * header that does not fit is not added.
+ *
+ * The headers that every response has (http_cerver_add_responses_header ()) have the same limit, apart from it.
+ *
+ * @param[in,out] http_cerver the HttpCerver
+ * @param[in] max_response_headers_size the size, from #HTTP_CERVER_MIN_MAX_RESPONSE_HEADERS_SIZE to
+ * #HTTP_HEADERS_LENGTH_MAX (one out of them is changed to the nearest); 0 sets the default,
+ * #HTTP_CERVER_DEFAULT_MAX_RESPONSE_HEADERS_SIZE
+ * @note The Content-Type and the Content-Length that cerver writes (http_response_add_content_type_header (),
+ * http_response_add_content_length_header ()) are never rejected by this limit, but the headers that are added after
+ * them count their bytes.
+ * @note Set it before the cerver starts; the headers that are added before it have the default. A response is created
+ * without its cerver, so in a process with more than one HTTP cerver all the responses have the limit of the first one
+ * that started, and when it ends, the one of another that is alive.
+ */
+CERVER_EXPORT void http_cerver_set_max_response_headers_size (
+	HttpCerver *http_cerver, const size_t max_response_headers_size
+);
+
+/**
  * @brief Sets the max size in bytes of the value of a header that is not in the map of the HTTP headers (a custom
  * header, like the ones of a trace or the ones that a proxy adds), with the values of its repetitions joined; a
  * bigger value is answered with 431.

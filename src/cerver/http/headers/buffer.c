@@ -10,9 +10,8 @@
 
 #include "cerver/http/headers/buffer.h"
 #include "cerver/http/headers/header.h"
+#include "cerver/http/headers/internal.h"
 
-static const char http_headers_line_end[] = { "\r\n" };
-static const size_t http_headers_line_end_length = 2;
 static const char http_headers_name_separator = ':';
 
 // returns the line that starts at start, without its "\r\n"

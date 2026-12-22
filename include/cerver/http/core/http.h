@@ -18,7 +18,7 @@
 
 #include "cerver/handler/handler.h"
 
-#include "cerver/http/headers/header.h"
+#include "cerver/http/headers/fields.h"
 #include "cerver/http/jwt/alg.h"
 #include "cerver/http/parser/http_parser.h"
 #include "cerver/http/requests/multipart.h"
@@ -63,6 +63,10 @@
 #define HTTP_CERVER_DEFAULT_MAX_HEADER_SIZE			(1 << 16)
 /** @brief The default max headers of a request; 0 disables the limit. */
 #define HTTP_CERVER_DEFAULT_MAX_HEADERS				(1 << 7)
+/** @brief The default max bytes of all the headers of a response; the limit is always active. */
+#define HTTP_CERVER_DEFAULT_MAX_RESPONSE_HEADERS_SIZE	HTTP_HEADERS_LENGTH_DEFAULT
+/** @brief The least max bytes of all the headers of a response: the ones that cerver adds to a preflight fit in it. */
+#define HTTP_CERVER_MIN_MAX_RESPONSE_HEADERS_SIZE		(1 << 10)
 /** @brief The default max bytes of a custom header; 0 disables the limit. */
 #define HTTP_CERVER_DEFAULT_MAX_CUSTOM_HEADER_SIZE	(1 << 13)
 /** @brief The default max parts of a multipart body; 0 disables the limit. */
@@ -115,7 +119,7 @@
 #define HTTP_RECEIVE_DRAIN_SIZE						(1 << 16)
 /** @brief The size of the buffer that reads the body of a rejected request. */
 #define HTTP_RECEIVE_DRAIN_BUFFER_SIZE				(1 << 12)
-/** @brief The SO_RCVTIMEO in seconds while the body of a rejected request is read. */
+/** @brief The most seconds, in total, that the rest of a rejected request is read. */
 #define HTTP_RECEIVE_DRAIN_TIMEOUT					1
 
 /** @brief Joins the values of a repeated header (RFC 9110 section 5.3). */
@@ -423,10 +427,8 @@ struct _HttpCerver {
 	/** @brief Releases the data of the application when the HttpCerver is deleted. */
 	void (*delete_custom_data)(void *);
 
-	/** @brief The number of types of #response_headers that have a value. */
-	u8 n_response_headers;
-	/** @brief The headers that are added to every response that does not have them, by their type. */
-	HttpHeader response_headers[HTTP_HEADERS_SIZE];
+	/** @brief The headers that are added to every response that does not have them, one of each type at most. */
+	HttpHeaders response_headers;
 
 	/**
 	 * @brief Holds a reference to the state shared by every HTTP cerver of the process: the jwt pool, the responses
@@ -498,6 +500,8 @@ struct _HttpCerver {
 	size_t max_header_size;
 	/** @brief The max headers of a request, 0 disables the limit. */
 	unsigned int max_headers;
+	/** @brief The max bytes of the lines of all the headers of a response; the limit is always active. */
+	size_t max_response_headers_size;
 	/** @brief The max parts of a multipart body, 0 disables the limit. */
 	unsigned int max_multipart_parts;
 	/** @brief The max bytes of an uploaded file, 0 disables the limit. */

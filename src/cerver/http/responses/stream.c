@@ -57,7 +57,7 @@ u8 http_response_stream_begin (
 			cerver_log_error ("http_response_stream_begin () - The stream was already started");
 		}
 
-		else if (response->headers[HTTP_HEADER_CONTENT_LENGTH].len > 0) {
+		else if (http_headers_count (&response->headers, HTTP_HEADER_CONTENT_LENGTH)) {
 			cerver_log_error ("http_response_stream_begin () - A stream can not have a Content-Length");
 		}
 

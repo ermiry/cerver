@@ -1295,6 +1295,16 @@ static void test_tree_custom_data_replaced (void) {
 
 }
 
+// a tree without a cerver has no routes of the first api
+static void test_tree_without_cerver (void) {
+
+	HttpTree *tree = http_tree_create (NULL);
+	test_check_ptr (tree);
+	test_check_unsigned_eq (http_tree_compile (tree), 0, NULL);
+	http_tree_delete (tree);
+
+}
+
 void http_tests_tree (void) {
 
 	(void) printf ("Testing HTTP routes tree...\n");
@@ -1320,6 +1330,7 @@ void http_tests_tree (void) {
 	test_tree_listeners_json ();
 	test_tree_fuzz ();
 	test_tree_custom_data_replaced ();
+	test_tree_without_cerver ();
 
 	(void) printf ("Done!\n");
 

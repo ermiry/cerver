@@ -55,7 +55,8 @@
 #define DISCONNECT_NANOSECONDS_PER_MILLISECOND	1000000L
 #define DISCONNECT_MILLISECONDS_PER_SECOND	1000
 
-#define DISCONNECT_LARGE_SIZE				(1 << 22)
+// more than the buffers of the sockets between the cerver, nginx and the client keep together
+#define DISCONNECT_LARGE_SIZE				(1 << 26)
 #define DISCONNECT_SMALL_BUFFER				(1 << 12)
 
 #define DISCONNECT_JSON_SIZE				256

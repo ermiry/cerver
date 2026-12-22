@@ -390,6 +390,13 @@ static int http_receive_close_known_header (
 
 	if (!request->headers[type]) {
 		request->headers[type] = http_receive_string_create (http_receive, value, value_len);
+
+		// without memory for it the request is not handled
+		if (!request->headers[type]) {
+			retval = http_receive_reject (
+				http_receive, server_error, HTTP_RECEIVE_STATUS_PARSER_ERROR
+			);
+		}
 	}
 
 	else if (http_header_is_unique (type)) {

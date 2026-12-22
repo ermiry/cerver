@@ -30,6 +30,7 @@
 #include "cerver/handler/errors.h"
 #include "cerver/handler/handler.h"
 #include "cerver/network/network.h"
+#include "cerver/network/socket.h"
 #include "cerver/packets/packets.h"
 
 #include "cerver/http/core/custom.h"
@@ -1574,9 +1575,13 @@ static void http_receive_handle_route (HttpReceive *http_receive) {
 }
 
 // adds the CORS headers of a preflight request from a whitelisted origin
-static void http_receive_handle_preflight (
+// returns 1 when the headers that it asks for do not fit in the response: without them
+// the browser blocks the request and nothing says why
+static u8 http_receive_handle_preflight (
 	const HttpReceive *http_receive, HttpResponse *response
 ) {
+
+	u8 retval = 0;
 
 	const HttpRequest *request = http_receive->request;
 
@@ -1588,11 +1593,13 @@ static void http_receive_handle_preflight (
 
 		const String *request_headers = request->headers[HTTP_HEADER_ACCESS_CONTROL_REQUEST_HEADERS];
 		if (request_headers) {
-			(void) http_response_add_header (
+			retval = http_response_add_header (
 				response, HTTP_HEADER_ACCESS_CONTROL_ALLOW_HEADERS, request_headers->str
 			);
 		}
 	}
+
+	return retval;
 
 }
 
@@ -1604,9 +1611,10 @@ static void http_receive_handle_options (HttpReceive *http_receive) {
 	if (response) {
 		(void) http_response_add_header (response, HTTP_HEADER_ALLOW, http_receive_node_allow (http_receive));
 
-		if (http_receive_node_cors (http_receive)) http_receive_handle_preflight (http_receive, response);
+		const u8 errors = http_receive_node_cors (http_receive) ?
+			http_receive_handle_preflight (http_receive, response) : 0;
 
-		(void) http_response_send (response, http_receive);
+		(void) http_response_send (errors ? header_fields_too_large_error : response, http_receive);
 		http_response_delete (response);
 	}
 
@@ -1638,23 +1646,52 @@ static void http_receive_handle_method_not_allowed (HttpReceive *http_receive) {
 
 }
 
-// a path with a trailing slash is redirected with 308 (that keeps the method and the body)
-static void http_receive_handle_redirect (HttpReceive *http_receive) {
+// the path without its trailing slash and the query, with the size that they need
+// returns 0 on success, 1 on error
+static u8 http_receive_redirect_location (
+	const HttpRequest *request, HttpResponse *response
+) {
 
-	const HttpRequest *request = http_receive->request;
+	u8 retval = 1;
+
+	const size_t path_len = request->url->len - 1;
+	const size_t separator_len = request->query ? strlen (query_separator) : 0;
+	const size_t query_len = request->query ? request->query->len : 0;
+
+	char *location = (char *) malloc (path_len + separator_len + query_len + 1);
+	if (location) {
+		(void) memcpy (location, request->url->str, path_len);
+
+		if (request->query) {
+			(void) memcpy (location + path_len, query_separator, separator_len);
+			(void) memcpy (location + path_len + separator_len, request->query->str, query_len);
+		}
+
+		location[path_len + separator_len + query_len] = '\0';
+
+		retval = http_response_add_header (response, HTTP_HEADER_LOCATION, location);
+
+		free (location);
+	}
+
+	return retval;
+
+}
+
+// a path with a trailing slash is redirected with 308 (that keeps the method and the body)
+// a redirect without its Location tells its client nothing: it is an error of the cerver instead
+static void http_receive_handle_redirect (HttpReceive *http_receive) {
 
 	HttpResponse *response = http_response_create (HTTP_STATUS_PERMANENT_REDIRECT, NULL, 0);
 	if (response) {
-		(void) http_response_add_custom_header (
-			response, HTTP_HEADER_LOCATION, "%.*s%s%s",
-			(int) (request->url->len - 1), request->url->str,
-			request->query ? query_separator : "",
-			request->query ? request->query->str : ""
-		);
+		if (!http_receive_redirect_location (http_receive->request, response)) {
+			(void) http_response_add_content_length_header (response, 0);
 
-		(void) http_response_add_content_length_header (response, 0);
+			(void) http_response_send (response, http_receive);
+		}
 
-		(void) http_response_send (response, http_receive);
+		else (void) http_response_send (server_error, http_receive);
+
 		http_response_delete (response);
 	}
 
@@ -1756,19 +1793,33 @@ static int http_receive_handle_message_completed (http_parser *parser) {
 
 }
 
+// waits for more data of the client until the deadline
+static bool http_receive_drain_wait (const int sock_fd, const struct timespec *deadline) {
+
+	struct pollfd descriptor = { sock_fd, POLLIN, 0 };
+	const int remaining = socket_deadline_remaining (deadline);
+
+	return (remaining > 0) && (poll (&descriptor, 1, remaining) > 0);
+
+}
+
 // reads the data that the client already sent, up to HTTP_RECEIVE_DRAIN_SIZE bytes
-// waiting tells if recv () waits for more data, with the socket's timeout
-static void http_receive_drain (const int sock_fd, const bool waiting) {
+// with a deadline it waits for more data until it passes
+static void http_receive_drain (const int sock_fd, const struct timespec *deadline) {
 
 	char buffer[HTTP_RECEIVE_DRAIN_BUFFER_SIZE];
-	const int flags = waiting ? 0 : MSG_DONTWAIT;
 
 	size_t drained = 0;
-	while (drained < HTTP_RECEIVE_DRAIN_SIZE) {
-		const ssize_t received = recv (sock_fd, buffer, sizeof (buffer), flags);
-		if (received <= 0) break;
+	bool draining = true;
+	while (draining && (drained < HTTP_RECEIVE_DRAIN_SIZE)) {
+		const ssize_t received = recv (sock_fd, buffer, sizeof (buffer), MSG_DONTWAIT);
 
-		drained += (size_t) received;
+		if (received > 0) drained += (size_t) received;
+
+		else {
+			draining = deadline && (received < 0) && ((errno == EAGAIN) || (errno == EWOULDBLOCK))
+				&& http_receive_drain_wait (sock_fd, deadline);
+		}
 	}
 
 }
@@ -1781,7 +1832,7 @@ u8 http_receive_drain_available (const int sock_fd) {
 	u8 retval = 1;
 
 	if (sock_fd > -1) {
-		http_receive_drain (sock_fd, false);
+		http_receive_drain (sock_fd, NULL);
 		retval = 0;
 	}
 
@@ -1792,7 +1843,7 @@ u8 http_receive_drain_available (const int sock_fd) {
 // closes the connection after its response was sent
 // the data that the client already sent is read first,
 // because a close () with unread data answers with a RST that can destroy the response
-// a rejected request waits a bit for the rest of its body
+// a rejected request waits for the rest of its body, up to HTTP_RECEIVE_DRAIN_TIMEOUT in total
 static void http_receive_close (
 	HttpReceive *http_receive, const bool rejected
 ) {
@@ -1803,11 +1854,10 @@ static void http_receive_close (
 	if (!http_receive->keep_alive && (sock_fd > -1)) {
 		(void) shutdown (sock_fd, SHUT_WR);
 
-		if (rejected) {
-			(void) sock_set_timeout (sock_fd, HTTP_RECEIVE_DRAIN_TIMEOUT);
-		}
+		struct timespec deadline;
+		socket_deadline_create (&deadline, HTTP_RECEIVE_DRAIN_TIMEOUT);
 
-		http_receive_drain (sock_fd, rejected);
+		http_receive_drain (sock_fd, rejected ? &deadline : NULL);
 
 		connection_end (connection);
 	}

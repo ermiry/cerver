@@ -566,6 +566,18 @@ static void disconnect_handler (const char *prefix) {
 
 }
 
+// what the instances counted, to know why the scenario failed
+static void disconnect_failed_responses_print (
+	const DisconnectCounters *before, const DisconnectCounters *after
+) {
+
+	(void) printf (
+		"\tfailed responses: %zu before, %zu after\n",
+		before->failed_responses, after->failed_responses
+	);
+
+}
+
 // the client leaves after the first byte of a large response:
 // buffered, nginx may keep reading it, unbuffered, the cerver's response fails
 static void disconnect_response (const char *prefix, const bool buffered) {
@@ -579,6 +591,9 @@ static void disconnect_response (const char *prefix, const bool buffered) {
 	const int fd = disconnect_connect (nginx_address, nginx_port);
 	char byte = 0;
 	if ((fd > -1) && disconnect_send (fd, request, (size_t) length) && (recv (fd, &byte, 1, 0) == 1)) {
+		// the response fills every buffer before the client leaves, what is left of it can not be sent
+		disconnect_milliseconds_sleep (DISCONNECT_FORWARD_WAIT);
+
 		disconnect_reset (fd);
 
 		if (buffered) {
@@ -593,10 +608,10 @@ static void disconnect_response (const char *prefix, const bool buffered) {
 		}
 
 		else {
-			disconnect_check (
-				disconnect_wait_condition (&before, disconnect_condition_failed, &after),
-				"an unbuffered response that the client leaves"
-			);
+			const bool failed = disconnect_wait_condition (&before, disconnect_condition_failed, &after);
+			if (!failed) disconnect_failed_responses_print (&before, &after);
+
+			disconnect_check (failed, "an unbuffered response that the client leaves");
 		}
 	}
 

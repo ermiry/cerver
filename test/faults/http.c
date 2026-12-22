@@ -120,6 +120,97 @@ static void faults_http_response_compile (void) {
 
 }
 
+#define FAULTS_HTTP_LONG_VALUE_SIZE		700
+
+// a header that needs memory and does not get it is not added, the one that the response had is kept
+static void faults_http_response_header_grow (void) {
+
+	char value[FAULTS_HTTP_LONG_VALUE_SIZE] = { 0 };
+	(void) memset (value, 'v', FAULTS_HTTP_LONG_VALUE_SIZE - 1);
+
+	HttpResponse *response = (HttpResponse *) http_response_new ();
+	test_check_ptr (response);
+	test_check_unsigned_eq (http_response_add_header (response, HTTP_HEADER_LOCATION, "/kept"), 0, NULL);
+
+	const size_t length = response->headers.length;
+
+	// the lines of the list
+	unsigned int triggered = faults_triggered (FAULTS_FUNCTION_MALLOC);
+	faults_arm (FAULTS_FUNCTION_MALLOC, true, HTTP_HEADERS_BUFFER_SIZE << 1);
+	u8 result = http_response_add_header (response, HTTP_HEADER_LOCATION, value);
+	faults_disarm (FAULTS_FUNCTION_MALLOC);
+
+	test_check_unsigned_eq (faults_triggered (FAULTS_FUNCTION_MALLOC), triggered + 1, "the lines did not fail");
+	test_check_unsigned_eq (result, 1, NULL);
+	test_check_unsigned_eq (response->headers.length, length, NULL);
+	test_check_unsigned_eq (http_headers_count (&response->headers, HTTP_HEADER_LOCATION), 1, NULL);
+
+	// the value that is formatted
+	triggered = faults_triggered (FAULTS_FUNCTION_MALLOC);
+	faults_arm (FAULTS_FUNCTION_MALLOC, true, FAULTS_HTTP_LONG_VALUE_SIZE);
+	result = http_response_add_custom_header (response, HTTP_HEADER_LOCATION, "%s", value);
+	faults_disarm (FAULTS_FUNCTION_MALLOC);
+
+	test_check_unsigned_eq (faults_triggered (FAULTS_FUNCTION_MALLOC), triggered + 1, "the value did not fail");
+	test_check_unsigned_eq (result, 1, NULL);
+	test_check_unsigned_eq (response->headers.length, length, NULL);
+
+	// the fields of the list
+	for (unsigned int idx = response->headers.count; idx < HTTP_HEADERS_FIELDS_SIZE; idx++) {
+		test_check_unsigned_eq (http_response_header_add (response, HTTP_HEADER_VIA, "v"), 0, NULL);
+	}
+
+	triggered = faults_triggered (FAULTS_FUNCTION_MALLOC);
+	faults_arm (FAULTS_FUNCTION_MALLOC, true, (HTTP_HEADERS_FIELDS_SIZE << 1) * sizeof (HttpHeaderField));
+	result = http_response_header_add (response, HTTP_HEADER_VIA, "v");
+	faults_disarm (FAULTS_FUNCTION_MALLOC);
+
+	test_check_unsigned_eq (faults_triggered (FAULTS_FUNCTION_MALLOC), triggered + 1, "the fields did not fail");
+	test_check_unsigned_eq (result, 1, NULL);
+	test_check_unsigned_eq (response->headers.count, HTTP_HEADERS_FIELDS_SIZE, NULL);
+
+	// with memory it is added
+	test_check_unsigned_eq (http_response_header_add (response, HTTP_HEADER_VIA, "v"), 0, NULL);
+	test_check_unsigned_eq (http_response_add_header (response, HTTP_HEADER_LOCATION, value), 0, NULL);
+
+	http_response_delete (response);
+
+}
+
+// a response without memory for its Content-Length is not compiled, so it is never sent without it
+static void faults_http_response_incomplete (void) {
+
+	// the line fills the list, only the one of the Content-Length does not fit
+	char value[HTTP_HEADERS_BUFFER_SIZE] = { 0 };
+	(void) memset (value, 'v', HTTP_HEADERS_BUFFER_SIZE - strlen ("Location: \r\n"));
+
+	HttpResponse *response = (HttpResponse *) http_response_new ();
+	test_check_ptr (response);
+	test_check_unsigned_eq (http_response_add_header (response, HTTP_HEADER_LOCATION, value), 0, NULL);
+	test_check_unsigned_eq (http_response_set_data_ref (response, (void *) FAULTS_HTTP_BODY, strlen (FAULTS_HTTP_BODY)), 0, NULL);
+
+	const unsigned int triggered = faults_triggered (FAULTS_FUNCTION_MALLOC);
+	faults_arm (FAULTS_FUNCTION_MALLOC, true, HTTP_HEADERS_BUFFER_SIZE << 1);
+	const u8 result = http_response_add_content_length_header (response, strlen (FAULTS_HTTP_BODY));
+	faults_disarm (FAULTS_FUNCTION_MALLOC);
+
+	test_check_unsigned_eq (faults_triggered (FAULTS_FUNCTION_MALLOC), triggered + 1, "the lines did not fail");
+	test_check_unsigned_eq (result, 1, NULL);
+
+	test_check_unsigned_eq (http_response_compile (response), 1, NULL);
+	test_check_null_ptr (response->header);
+	test_check_null_ptr (response->res);
+
+	// a response that is reset is a new one
+	http_response_reset (response);
+	test_check_unsigned_eq (http_response_add_content_length_header (response, 0), 0, NULL);
+	test_check_unsigned_eq (http_response_compile (response), 0, NULL);
+	test_check_ptr (response->header);
+
+	http_response_delete (response);
+
+}
+
 static void faults_http_handler (
 	const HttpReceive *http_receive, const HttpRequest *request
 ) {
@@ -252,6 +343,10 @@ void faults_tests_http (void) {
 	faults_http_query_pairs ();
 
 	faults_http_response_compile ();
+
+	faults_http_response_header_grow ();
+
+	faults_http_response_incomplete ();
 
 	faults_http_static_path ();
 
