@@ -26,8 +26,8 @@ extern "C" {
 /**
  * @brief Stops accepting new connections and wakes up cerver_start () and the threads of the cerver that sleep.
  *
- * It can be called more than once and from another thread; an interrupted accept () or poll () (a signal without
- * SA_RESTART) also stops the cerver. The connections in progress are drained by cerver_teardown ().
+ * It can be called more than once and from another thread; an accept () interrupted by a signal without SA_RESTART,
+ * or a poll () interrupted by any signal, also stops the cerver. The connections in progress are drained by cerver_teardown ().
  *
  * @param[in,out] cerver the cerver, it can be NULL
  * @note It is async-signal-safe: it only uses atomics, shutdown () and a write () in the stop pipe of the cerver.
