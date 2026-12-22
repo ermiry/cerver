@@ -45,7 +45,6 @@ static const char *HEADER_WEB_SOCKET_VERSION = { "Sec-WebSocket-Version" };
 
 static const char *HEADER_OTHER = { "Undefined" };
 
-static const char *content_type_header = { "Content-Type: application/json\r\n" };
 static const char *content_length_header = { "Content-Length: 128\r\n" };
 
 static void test_http_headers_get_string (void) {
@@ -196,30 +195,6 @@ static void test_http_header_set (void) {
 
 }
 
-static void test_http_response_header_set_with_type (void) {
-
-	const char *content_type = "application/json";
-	const char *content_length = "128";
-
-	HttpHeader header;
-
-	// "Content-Type: application/json\r\n"
-	http_response_header_set_with_type (&header, HTTP_HEADER_CONTENT_TYPE, content_type);
-
-	test_check_str_eq (header.value, content_type_header, NULL);
-	test_check_str_len (header.value, strlen (content_type_header), NULL);
-	test_check_int_eq (header.len, (int) strlen (content_type_header), NULL);
-
-
-	// "Content-Length: 128\r\n"
-	http_response_header_set_with_type (&header, HTTP_HEADER_CONTENT_LENGTH, content_length);
-
-	test_check_str_eq (header.value, content_length_header, NULL);
-	test_check_str_len (header.value, strlen (content_length_header), NULL);
-	test_check_int_eq (header.len, (int) strlen (content_length_header), NULL);
-
-}
-
 static void test_http_header_print (void) {
 
 	const char *content_type = "application/json";
@@ -227,7 +202,7 @@ static void test_http_header_print (void) {
 	HttpHeader header;
 
 	// "Content-Type: application/json\r\n"
-	http_response_header_set_with_type (&header, HTTP_HEADER_CONTENT_TYPE, content_type);
+	http_header_set (&header, "Content-Type: %s\r\n", content_type);
 
 	http_header_print (&header);
 
@@ -866,8 +841,6 @@ void http_tests_headers (void) {
 	test_http_header_type_by_string ();
 
 	test_http_header_set ();
-
-	test_http_response_header_set_with_type ();
 
 	test_http_header_print ();
 

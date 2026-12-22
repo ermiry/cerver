@@ -16,7 +16,7 @@
 #include "cerver/handler/handler.h"
 
 #include "cerver/http/core/utils.h"
-#include "cerver/http/headers/header.h"
+#include "cerver/http/headers/fields.h"
 #include "cerver/http/requests/content.h"
 #include "cerver/http/responses/status.h"
 #include "cerver/http/security/origin.h"
@@ -57,7 +57,7 @@
 #define HTTP_RESPONSE_CONNECTION_CLOSE_HEADER	"Connection: close\r\n"
 
 /** @brief The size of the digits of the length of a body. */
-#define HTTP_RESPONSE_CONTENT_LENGTH_SIZE		16
+#define HTTP_RESPONSE_CONTENT_LENGTH_SIZE		32
 
 /** @brief The size of the header of a response that sends a file. */
 #define HTTP_RESPONSE_SEND_FILE_HEADER_SIZE		256
@@ -94,6 +94,9 @@
 
 /** @brief The size of the pieces in which a file is sent. */
 #define HTTP_RESPONSE_FILE_CHUNK_SIZE			2097152
+
+/** @brief The size of the value of a header with a format that is written without allocating it. */
+#define HTTP_RESPONSE_HEADER_FORMAT_SIZE		128
 
 /** @brief The default size of the piece of a video that is sent when the range does not say it. */
 #define HTTP_RESPONSE_VIDEO_CHUNK_SIZE			2097152
@@ -141,10 +144,13 @@ struct _HttpResponse {
 	/** @brief The status of the response, HTTP_STATUS_OK by default. */
 	http_status status;
 
-	/** @brief The number of types of #headers that have a value. */
-	u8 n_headers;
-	/** @brief The headers of the response, one line of each type at most. */
-	HttpHeader headers[HTTP_HEADERS_SIZE];
+	/** @brief The headers of the response, in the order they were added. */
+	HttpHeaders headers;
+	/**
+	 * @brief There was no memory for the Content-Type or the Content-Length that cerver writes: the response is not
+	 * compiled nor sent, until it is reset.
+	 */
+	bool incomplete;
 
 	/**
 	 * @brief The status and the headers as they are sent, compiled from #headers and the headers of the cerver, or
@@ -248,15 +254,19 @@ CERVER_EXPORT void http_response_set_header (
 );
 
 /**
- * @brief Sets the header of a type of a response: a response has one line of each type, a second call replaces it.
+ * @brief Sets the header of a type of a response, after removing the ones with the same type.
  *
  * @param[in,out] response the response
  * @param[in] type the header
  * @param[in] actual_header the value, copied
  * @retval 0 the header was set
- * @retval 1 a NULL argument, a type out of the map, a value with a CR or a LF, or a line that does not fit in
- * HTTP_HEADER_VALUE_SIZE (it is logged and the header keeps what it had)
- * @note A header that was already compiled does not change; compile it again after the change.
+ * @retval 1 a NULL argument, an unknown type, a value with a CR or a LF, or a header that does not fit
+ * (http_cerver_set_max_response_headers_size ()); it is logged and the response keeps the one that it had
+ * @note A response that was already compiled does not change: call http_response_compile_header () and then
+ * http_response_compile () after the change, in that order. The ones of http_response_json_msg (),
+ * http_response_json_error (), http_response_json_key_value () and http_response_json_custom () write their header
+ * without these: call http_response_add_json_headers () with the length of the body before, or they lose their
+ * Content-Type and their Content-Length.
  */
 CERVER_EXPORT u8 http_response_add_header (
 	HttpResponse *response,
@@ -271,8 +281,8 @@ CERVER_EXPORT u8 http_response_add_header (
  * @param[in] format the printf () format of the value
  * @param[in] ... the arguments of the format
  * @retval 0 the header was set
- * @retval 1 a NULL argument, a type out of the map, a value with a CR, a LF or a NUL, a value that does not fit in
- * HTTP_HEADER_ACTUAL_SIZE or a line that does not fit in HTTP_HEADER_VALUE_SIZE (it is not added cut)
+ * @retval 1 a NULL argument, an unknown type, a value with a CR, a LF or a NUL, a header that does not fit
+ * (http_cerver_set_max_response_headers_size ()), or without memory; it is logged and never added cut
  */
 CERVER_EXPORT u8 http_response_add_custom_header (
 	HttpResponse *response,

@@ -135,11 +135,7 @@ HttpCerver *http_cerver_new (void) {
 		http_cerver->custom_data = NULL;
 		http_cerver->delete_custom_data = NULL;
 
-		http_cerver->n_response_headers = 0;
-		(void) memset (
-			http_cerver->response_headers, 0,
-			HTTP_HEADERS_SIZE * sizeof (HttpHeader)
-		);
+		http_headers_init (&http_cerver->response_headers);
 
 		http_cerver->global_reference = false;
 
@@ -177,6 +173,7 @@ HttpCerver *http_cerver_new (void) {
 		http_cerver->max_url_size = HTTP_CERVER_DEFAULT_MAX_URL_SIZE;
 		http_cerver->max_header_size = HTTP_CERVER_DEFAULT_MAX_HEADER_SIZE;
 		http_cerver->max_headers = HTTP_CERVER_DEFAULT_MAX_HEADERS;
+		http_cerver->max_response_headers_size = HTTP_CERVER_DEFAULT_MAX_RESPONSE_HEADERS_SIZE;
 		http_cerver->max_multipart_parts = HTTP_CERVER_DEFAULT_MAX_MULTIPART_PARTS;
 		http_cerver->max_file_size = HTTP_CERVER_DEFAULT_MAX_FILE_SIZE;
 		http_cerver->max_custom_header_size = HTTP_CERVER_DEFAULT_MAX_CUSTOM_HEADER_SIZE;
@@ -244,6 +241,8 @@ void http_cerver_delete (void *http_cerver_ptr) {
 
 		str_delete (http_cerver->jwt_issuer);
 		str_delete (http_cerver->jwt_audience);
+
+		http_headers_reset (&http_cerver->response_headers);
 
 		if (http_cerver->custom_data) {
 			if (http_cerver->delete_custom_data) {

@@ -1,5 +1,6 @@
 #include <math.h>
 #include <stdbool.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -7,6 +8,7 @@
 #include <cerver/version.h>
 
 #include <cerver/http/core/http.h>
+#include <cerver/http/core/limits.h>
 #include <cerver/http/core/settings.h>
 #include <cerver/http/json/json.h>
 #include <cerver/http/json/value.h>
@@ -38,7 +40,7 @@ static void test_http_responses_init (void) {
 
 	(void) snprintf (
 		json_header, TEST_HEADER_LEN,
-		"HTTP/1.1 200 OK\r\nServer: Cerver/%s\r\nConnection: close\r\nContent-Length: 128\r\nContent-Type: application/json\r\n\r\n",
+		"HTTP/1.1 200 OK\r\nServer: Cerver/%s\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: 128\r\n\r\n",
 		CERVER_VERSION
 	);
 
@@ -92,15 +94,8 @@ static HttpResponse *test_http_response_new (void) {
 
 	test_check_ptr (response);
 	test_check_unsigned_eq (response->status, HTTP_STATUS_OK, NULL);
-	test_check_unsigned_eq (response->n_headers, 0, NULL);
-
-	HttpHeader *header = NULL;
-	for (unsigned int i = 0; i < HTTP_HEADERS_SIZE; i++) {
-		header = &response->headers[i];
-
-		test_check_int_eq (header->len, 0, NULL);
-		test_check_str_empty (header->value);
-	}
+	test_check_unsigned_eq (response->headers.count, 0, NULL);
+	test_check_unsigned_eq (response->headers.length, 0, NULL);
 
 	test_check_null_ptr (response->header);
 	test_check_unsigned_eq (response->header_len, 0, NULL);
@@ -116,6 +111,22 @@ static HttpResponse *test_http_response_new (void) {
 
 }
 
+// the first header of the type is the line
+static void test_http_response_check_line (
+	const HttpResponse *response, const http_header type, const char *expected
+) {
+
+	const HttpHeaderField *field = http_headers_find (&response->headers, type, 0);
+	test_check_ptr (field);
+
+	size_t length = 0;
+	const char *line = http_headers_field_line (&response->headers, field, &length);
+
+	test_check_unsigned_eq (length, strlen (expected), NULL);
+	test_check (!memcmp (line, expected, length), "the line of the header is not the expected one");
+
+}
+
 static void test_http_response_reset (void) {
 
 	HttpResponse *response = test_http_response_new ();
@@ -124,15 +135,8 @@ static void test_http_response_reset (void) {
 
 	test_check_ptr (response);
 	test_check_unsigned_eq (response->status, HTTP_STATUS_OK, NULL);
-	test_check_unsigned_eq (response->n_headers, 0, NULL);
-
-	HttpHeader *header = NULL;
-	for (unsigned int i = 0; i < HTTP_HEADERS_SIZE; i++) {
-		header = &response->headers[i];
-
-		test_check_int_eq (header->len, 0, NULL);
-		test_check_str_empty (header->value);
-	}
+	test_check_unsigned_eq (response->headers.count, 0, NULL);
+	test_check_unsigned_eq (response->headers.length, 0, NULL);
 
 	test_check_null_ptr (response->header);
 	test_check_unsigned_eq (response->header_len, 0, NULL);
@@ -192,10 +196,8 @@ static void test_http_response_add_header (void) {
 
 	test_check_unsigned_eq (result, 0, NULL);
 	test_check_unsigned_eq (response->status, HTTP_STATUS_OK, NULL);
-	test_check_unsigned_eq (response->n_headers, 1, NULL);
-	test_check_str_eq (response->headers[HTTP_HEADER_CONTENT_TYPE].value, content_type_header, NULL);
-	test_check_str_len (response->headers[HTTP_HEADER_CONTENT_TYPE].value, strlen (content_type_header), NULL);
-	test_check_int_eq (response->headers[HTTP_HEADER_CONTENT_TYPE].len, (int) strlen (content_type_header), NULL);
+	test_check_unsigned_eq (response->headers.count, 1, NULL);
+	test_http_response_check_line (response, HTTP_HEADER_CONTENT_TYPE, content_type_header);
 	test_check_null_ptr (response->header);
 	test_check_unsigned_eq (response->header_len, 0, NULL);
 
@@ -206,10 +208,8 @@ static void test_http_response_add_header (void) {
 
 	test_check_unsigned_eq (result, 0, NULL);
 	test_check_unsigned_eq (response->status, HTTP_STATUS_OK, NULL);
-	test_check_unsigned_eq (response->n_headers, 2, NULL);
-	test_check_str_eq (response->headers[HTTP_HEADER_CONTENT_LENGTH].value, content_length_header, NULL);
-	test_check_str_len (response->headers[HTTP_HEADER_CONTENT_LENGTH].value, strlen (content_length_header), NULL);
-	test_check_int_eq (response->headers[HTTP_HEADER_CONTENT_LENGTH].len, (int) strlen (content_length_header), NULL);
+	test_check_unsigned_eq (response->headers.count, 2, NULL);
+	test_http_response_check_line (response, HTTP_HEADER_CONTENT_LENGTH, content_length_header);
 	test_check_null_ptr (response->header);
 	test_check_unsigned_eq (response->header_len, 0, NULL);
 
@@ -231,13 +231,12 @@ static void test_http_response_add_header (void) {
 
 }
 
-#define TEST_HEADER_LONG_VALUE_SIZE			300
-#define TEST_HEADER_FORMATTED_VALUE_SIZE	200
+#define TEST_HEADER_LONG_VALUE_SIZE			(HTTP_HEADERS_LENGTH_DEFAULT + 1)
+#define TEST_HEADER_FORMATTED_VALUE_SIZE	(HTTP_HEADERS_LENGTH_DEFAULT + 1)
 
 static const char *location_header = { "Location: /short\r\n" };
 
-// a header that does not fit in its 256 bytes is rejected and the one that the response had is kept:
-// its length was the one of the whole value, so the bytes after it were sent to the client
+// a header that does not fit in the ones of the response is rejected and the one that it had is kept
 static void test_http_response_add_header_too_long (void) {
 
 	char long_value[TEST_HEADER_LONG_VALUE_SIZE] = { 0 };
@@ -249,25 +248,22 @@ static void test_http_response_add_header_too_long (void) {
 	HttpResponse *response = test_http_response_new ();
 
 	test_check_unsigned_eq (http_response_add_header (response, HTTP_HEADER_LOCATION, long_value), 1, NULL);
-	test_check_unsigned_eq (response->n_headers, 0, NULL);
-	test_check_int_eq (response->headers[HTTP_HEADER_LOCATION].len, 0, NULL);
-	test_check_str_empty (response->headers[HTTP_HEADER_LOCATION].value);
+	test_check_unsigned_eq (response->headers.count, 0, NULL);
+	test_check_unsigned_eq (http_headers_count (&response->headers, HTTP_HEADER_LOCATION), 0, NULL);
 
 	// the header that the response had is kept
 	test_check_unsigned_eq (http_response_add_header (response, HTTP_HEADER_LOCATION, "/short"), 0, NULL);
 	test_check_unsigned_eq (http_response_add_header (response, HTTP_HEADER_LOCATION, long_value), 1, NULL);
-	test_check_unsigned_eq (response->n_headers, 1, NULL);
-	test_check_str_eq (response->headers[HTTP_HEADER_LOCATION].value, location_header, NULL);
-	test_check_int_eq (response->headers[HTTP_HEADER_LOCATION].len, (int) strlen (location_header), NULL);
+	test_check_unsigned_eq (response->headers.count, 1, NULL);
+	test_http_response_check_line (response, HTTP_HEADER_LOCATION, location_header);
 
 	// a formatted value that would be cut is not a header
 	test_check_unsigned_eq (
 		http_response_add_custom_header (response, HTTP_HEADER_ETAG, "%s", formatted_value), 1, NULL
 	);
 
-	test_check_unsigned_eq (response->n_headers, 1, NULL);
-	test_check_int_eq (response->headers[HTTP_HEADER_ETAG].len, 0, NULL);
-	test_check_str_empty (response->headers[HTTP_HEADER_ETAG].value);
+	test_check_unsigned_eq (response->headers.count, 1, NULL);
+	test_check_unsigned_eq (http_headers_count (&response->headers, HTTP_HEADER_ETAG), 0, NULL);
 
 	// the compiled header is text until its end, with the header that was kept
 	http_response_compile_header (response);
@@ -279,14 +275,14 @@ static void test_http_response_add_header_too_long (void) {
 	http_response_delete (response);
 
 	// the headers of the cerver
-	const u8 n_response_headers = http_cerver->n_response_headers;
+	const unsigned int n_response_headers = http_cerver->response_headers.count;
 
 	test_check_unsigned_eq (
 		http_cerver_add_responses_header (http_cerver, HTTP_HEADER_LOCATION, long_value), 1, NULL
 	);
 
-	test_check_unsigned_eq (http_cerver->n_response_headers, n_response_headers, NULL);
-	test_check_int_eq (http_cerver->response_headers[HTTP_HEADER_LOCATION].len, 0, NULL);
+	test_check_unsigned_eq (http_cerver->response_headers.count, n_response_headers, NULL);
+	test_check_unsigned_eq (http_headers_count (&http_cerver->response_headers, HTTP_HEADER_LOCATION), 0, NULL);
 
 }
 
@@ -342,6 +338,9 @@ static void test_http_response_add_header_invalid_value (void) {
 
 }
 
+#define TEST_HEADER_MANY						300
+#define TEST_HEADER_SMALL_LIMIT				HTTP_CERVER_MIN_MAX_RESPONSE_HEADERS_SIZE
+
 static void test_http_response_add_content_type_header (void) {
 
 	HttpResponse *response = test_http_response_new ();
@@ -352,11 +351,9 @@ static void test_http_response_add_content_type_header (void) {
 
 	test_check_unsigned_eq (result, 0, NULL);
 	test_check_unsigned_eq (response->status, HTTP_STATUS_OK, NULL);
-	test_check_unsigned_eq (response->n_headers, 1, NULL);
+	test_check_unsigned_eq (response->headers.count, 1, NULL);
 
-	test_check_str_eq (response->headers[HTTP_HEADER_CONTENT_TYPE].value, content_type_header, NULL);
-	test_check_str_len (response->headers[HTTP_HEADER_CONTENT_TYPE].value, strlen (content_type_header), NULL);
-	test_check_int_eq (response->headers[HTTP_HEADER_CONTENT_TYPE].len, (int) strlen (content_type_header), NULL);
+	test_http_response_check_line (response, HTTP_HEADER_CONTENT_TYPE, content_type_header);
 	test_check_null_ptr (response->header);
 	test_check_unsigned_eq (response->header_len, 0, NULL);
 
@@ -388,11 +385,9 @@ static void test_http_response_add_content_length_header (void) {
 
 	test_check_unsigned_eq (result, 0, NULL);
 	test_check_unsigned_eq (response->status, HTTP_STATUS_OK, NULL);
-	test_check_unsigned_eq (response->n_headers, 1, NULL);
+	test_check_unsigned_eq (response->headers.count, 1, NULL);
 
-	test_check_str_eq (response->headers[HTTP_HEADER_CONTENT_LENGTH].value, content_length_header, NULL);
-	test_check_str_len (response->headers[HTTP_HEADER_CONTENT_LENGTH].value, strlen (content_length_header), NULL);
-	test_check_int_eq (response->headers[HTTP_HEADER_CONTENT_LENGTH].len, (int) strlen (content_length_header), NULL);
+	test_http_response_check_line (response, HTTP_HEADER_CONTENT_LENGTH, content_length_header);
 	test_check_null_ptr (response->header);
 	test_check_unsigned_eq (response->header_len, 0, NULL);
 
@@ -423,17 +418,13 @@ static void test_http_response_add_json_headers (void) {
 	);
 
 	test_check_unsigned_eq (response->status, HTTP_STATUS_OK, NULL);
-	test_check_unsigned_eq (response->n_headers, 2, NULL);
+	test_check_unsigned_eq (response->headers.count, 2, NULL);
 
-	test_check_str_eq (response->headers[HTTP_HEADER_CONTENT_TYPE].value, content_type_header, NULL);
-	test_check_str_len (response->headers[HTTP_HEADER_CONTENT_TYPE].value, strlen (content_type_header), NULL);
-	test_check_int_eq (response->headers[HTTP_HEADER_CONTENT_TYPE].len, (int) strlen (content_type_header), NULL);
+	test_http_response_check_line (response, HTTP_HEADER_CONTENT_TYPE, content_type_header);
 	test_check_null_ptr (response->header);
 	test_check_unsigned_eq (response->header_len, 0, NULL);
 
-	test_check_str_eq (response->headers[HTTP_HEADER_CONTENT_LENGTH].value, content_length_header, NULL);
-	test_check_str_len (response->headers[HTTP_HEADER_CONTENT_LENGTH].value, strlen (content_length_header), NULL);
-	test_check_int_eq (response->headers[HTTP_HEADER_CONTENT_LENGTH].len, (int) strlen (content_length_header), NULL);
+	test_http_response_check_line (response, HTTP_HEADER_CONTENT_LENGTH, content_length_header);
 	test_check_null_ptr (response->header);
 	test_check_unsigned_eq (response->header_len, 0, NULL);
 
@@ -469,11 +460,9 @@ static void test_http_response_add_cors_header (void) {
 
 	test_check_unsigned_eq (result, 0, NULL);
 	test_check_unsigned_eq (response->status, HTTP_STATUS_OK, NULL);
-	test_check_unsigned_eq (response->n_headers, 1, NULL);
+	test_check_unsigned_eq (response->headers.count, 1, NULL);
 
-	test_check_str_eq (response->headers[HTTP_HEADER_ACCESS_CONTROL_ALLOW_ORIGIN].value, allow_origin_header, NULL);
-	test_check_str_len (response->headers[HTTP_HEADER_ACCESS_CONTROL_ALLOW_ORIGIN].value, strlen (allow_origin_header), NULL);
-	test_check_int_eq (response->headers[HTTP_HEADER_ACCESS_CONTROL_ALLOW_ORIGIN].len, (int) strlen (allow_origin_header), NULL);
+	test_http_response_check_line (response, HTTP_HEADER_ACCESS_CONTROL_ALLOW_ORIGIN, allow_origin_header);
 	test_check_null_ptr (response->header);
 	test_check_unsigned_eq (response->header_len, 0, NULL);
 
@@ -494,11 +483,9 @@ static void test_http_response_add_cors_header_from_origin (void) {
 
 	test_check_unsigned_eq (result, 0, NULL);
 	test_check_unsigned_eq (response->status, HTTP_STATUS_OK, NULL);
-	test_check_unsigned_eq (response->n_headers, 1, NULL);
+	test_check_unsigned_eq (response->headers.count, 1, NULL);
 
-	test_check_str_eq (response->headers[HTTP_HEADER_ACCESS_CONTROL_ALLOW_ORIGIN].value, allow_origin_header, NULL);
-	test_check_str_len (response->headers[HTTP_HEADER_ACCESS_CONTROL_ALLOW_ORIGIN].value, strlen (allow_origin_header), NULL);
-	test_check_int_eq (response->headers[HTTP_HEADER_ACCESS_CONTROL_ALLOW_ORIGIN].len, (int) strlen (allow_origin_header), NULL);
+	test_http_response_check_line (response, HTTP_HEADER_ACCESS_CONTROL_ALLOW_ORIGIN, allow_origin_header);
 	test_check_null_ptr (response->header);
 	test_check_unsigned_eq (response->header_len, 0, NULL);
 
@@ -516,11 +503,9 @@ static void test_http_response_add_cors_allow_credentials_header (void) {
 
 	test_check_unsigned_eq (result, 0, NULL);
 	test_check_unsigned_eq (response->status, HTTP_STATUS_OK, NULL);
-	test_check_unsigned_eq (response->n_headers, 1, NULL);
+	test_check_unsigned_eq (response->headers.count, 1, NULL);
 
-	test_check_str_eq (response->headers[HTTP_HEADER_ACCESS_CONTROL_ALLOW_CREDENTIALS].value, allow_credentials_header, NULL);
-	test_check_str_len (response->headers[HTTP_HEADER_ACCESS_CONTROL_ALLOW_CREDENTIALS].value, strlen (allow_credentials_header), NULL);
-	test_check_int_eq (response->headers[HTTP_HEADER_ACCESS_CONTROL_ALLOW_CREDENTIALS].len, (int) strlen (allow_credentials_header), NULL);
+	test_http_response_check_line (response, HTTP_HEADER_ACCESS_CONTROL_ALLOW_CREDENTIALS, allow_credentials_header);
 	test_check_null_ptr (response->header);
 	test_check_unsigned_eq (response->header_len, 0, NULL);
 
@@ -538,11 +523,9 @@ static void test_http_response_add_cors_allow_methods_header_single (void) {
 
 	test_check_unsigned_eq (result, 0, NULL);
 	test_check_unsigned_eq (response->status, HTTP_STATUS_OK, NULL);
-	test_check_unsigned_eq (response->n_headers, 1, NULL);
+	test_check_unsigned_eq (response->headers.count, 1, NULL);
 
-	test_check_str_eq (response->headers[HTTP_HEADER_ACCESS_CONTROL_ALLOW_METHODS].value, allow_single_method_header, NULL);
-	test_check_str_len (response->headers[HTTP_HEADER_ACCESS_CONTROL_ALLOW_METHODS].value, strlen (allow_single_method_header), NULL);
-	test_check_int_eq (response->headers[HTTP_HEADER_ACCESS_CONTROL_ALLOW_METHODS].len, (int) strlen (allow_single_method_header), NULL);
+	test_http_response_check_line (response, HTTP_HEADER_ACCESS_CONTROL_ALLOW_METHODS, allow_single_method_header);
 	test_check_null_ptr (response->header);
 	test_check_unsigned_eq (response->header_len, 0, NULL);
 
@@ -560,11 +543,9 @@ static void test_http_response_add_cors_allow_methods_header_multiple (void) {
 
 	test_check_unsigned_eq (result, 0, NULL);
 	test_check_unsigned_eq (response->status, HTTP_STATUS_OK, NULL);
-	test_check_unsigned_eq (response->n_headers, 1, NULL);
+	test_check_unsigned_eq (response->headers.count, 1, NULL);
 
-	test_check_str_eq (response->headers[HTTP_HEADER_ACCESS_CONTROL_ALLOW_METHODS].value, allow_multiple_methods_header, NULL);
-	test_check_str_len (response->headers[HTTP_HEADER_ACCESS_CONTROL_ALLOW_METHODS].value, strlen (allow_multiple_methods_header), NULL);
-	test_check_int_eq (response->headers[HTTP_HEADER_ACCESS_CONTROL_ALLOW_METHODS].len, (int) strlen (allow_multiple_methods_header), NULL);
+	test_http_response_check_line (response, HTTP_HEADER_ACCESS_CONTROL_ALLOW_METHODS, allow_multiple_methods_header);
 	test_check_null_ptr (response->header);
 	test_check_unsigned_eq (response->header_len, 0, NULL);
 

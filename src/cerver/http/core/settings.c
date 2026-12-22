@@ -257,7 +257,7 @@ void http_cerver_set_default_delete_custom_data (
 // this header will be added to all the responses
 // if the response has the same header type,
 // it will be used instead of the global header
-// a header that does not fit in HTTP_HEADER_VALUE_SIZE is not added
+// a header that does not fit in the ones of the cerver is not added
 // returns 0 on success, 1 on error
 u8 http_cerver_add_responses_header (
 	HttpCerver *http_cerver,
@@ -266,15 +266,12 @@ u8 http_cerver_add_responses_header (
 
 	u8 retval = 1;
 
-	if (http_cerver && actual_header && (type < HTTP_HEADERS_SIZE)) {
-		const bool had = (http_cerver->response_headers[type].len > 0);
+	if (http_cerver && actual_header && (type < HTTP_HEADER_UNDEFINED)) {
+		const size_t length = strlen (actual_header);
 
-		retval = http_response_header_set_with_type (
-			&http_cerver->response_headers[type],
-			type, actual_header
-		);
+		retval = http_headers_set (&http_cerver->response_headers, type, actual_header, length);
 
-		if (!retval && !had) http_cerver->n_response_headers += 1;
+		if (retval) http_headers_log_rejected (&http_cerver->response_headers, type, actual_header, length);
 	}
 
 	return retval;
