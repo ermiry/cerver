@@ -15,16 +15,16 @@
  */
 
 /** @brief The id of the version, like `2.1b-14` or `1.8.2`. */
-#define CERVER_VERSION				"2.1b-29"
+#define CERVER_VERSION				"2.1b-30"
 
 /** @brief The name of the version, like `Beta 2.1b-14` or `Release 1.8.2`. */
-#define CERVER_VERSION_NAME			"Beta 2.1b-29"
+#define CERVER_VERSION_NAME			"Beta 2.1b-30"
 
 /** @brief The date of the version, as `dd/mm/yyyy`. */
 #define CERVER_VERSION_DATE			"22/12/2026"
 
 /** @brief The time of the version, as `hh:mm` with its time zone. */
-#define CERVER_VERSION_TIME			"02:55 CST"
+#define CERVER_VERSION_TIME			"14:33 CST"
 
 /** @brief The author of the version. */
 #define CERVER_VERSION_AUTHOR		"Erick Salas"
