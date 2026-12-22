@@ -189,6 +189,7 @@ CERVER_PUBLIC struct _HttpResponse *server_error;
  * @retval 0 the header was added
  * @retval 1 a NULL argument, an unknown type, a value with a CR or a LF, or a header that does not fit
  * (http_cerver_set_max_response_headers_size ()); it is logged and the cerver keeps the one that it had
+ * @note Add them before the cerver starts, then it returns 1: its threads read them without a lock.
  */
 CERVER_PUBLIC u8 http_cerver_add_responses_header (
 	HttpCerver *http_cerver,

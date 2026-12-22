@@ -266,7 +266,15 @@ u8 http_cerver_add_responses_header (
 
 	u8 retval = 1;
 
-	if (http_cerver && actual_header && (type < HTTP_HEADER_UNDEFINED)) {
+	// the threads that send the responses read them without a lock
+	if (http_cerver && http_cerver->global_reference) {
+		cerver_log_warning (
+			"http_cerver_add_responses_header () - The %s header was not added, the cerver already started",
+			http_header_string (type)
+		);
+	}
+
+	else if (http_cerver && actual_header && (type < HTTP_HEADER_UNDEFINED)) {
 		const size_t length = strlen (actual_header);
 
 		retval = http_headers_set (&http_cerver->response_headers, type, actual_header, length);

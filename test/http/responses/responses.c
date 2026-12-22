@@ -478,6 +478,29 @@ static void test_http_response_headers_limit (void) {
 
 }
 
+// the threads of a cerver that started read its headers without a lock
+static void test_http_response_defaults_started (void) {
+
+	HttpCerver *started = http_cerver_new ();
+	test_check_ptr (started);
+
+	test_check_unsigned_eq (http_cerver_add_responses_header (started, HTTP_HEADER_ETAG, "kept"), 0, NULL);
+
+	started->global_reference = true;
+	test_check_unsigned_eq (http_cerver_add_responses_header (started, HTTP_HEADER_ETAG, "late"), 1, NULL);
+	test_check_unsigned_eq (http_cerver_add_responses_header (started, HTTP_HEADER_VIA, "late"), 1, NULL);
+	started->global_reference = false;
+
+	test_check_unsigned_eq (started->response_headers.count, 1, NULL);
+	size_t length = 0;
+	const char *lines = http_headers_lines (&started->response_headers, &length);
+	test_check_unsigned_eq (length, strlen ("ETag: kept\r\n"), NULL);
+	test_check (!memcmp (lines, "ETag: kept\r\n", length), "the default header changed");
+
+	http_cerver_delete (started);
+
+}
+
 // the length of the biggest body is complete
 static void test_http_response_content_length_max (void) {
 
@@ -898,6 +921,7 @@ void http_tests_responses (void) {
 	test_http_response_add_header_invalid_value ();
 	test_http_response_add_header_lengths ();
 	test_http_response_header_add ();
+	test_http_response_defaults_started ();
 	test_http_response_content_length_max ();
 	test_http_response_add_content_type_header ();
 	test_http_response_add_content_length_header ();
