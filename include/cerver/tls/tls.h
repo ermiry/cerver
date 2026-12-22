@@ -331,6 +331,9 @@ CERVER_EXPORT u8 tls_settings_set_ticket_keys (TlsSettings *settings, const char
  * In a web cerver only a GET, HEAD or OPTIONS without a body is answered from early data; any other request that
  * arrives as early data is answered with 425 Too Early (RFC 8470).
  *
+ * With `CERVER_HANDLER_TYPE_POLL`, or while a connection waits to authenticate, the packets that arrive as early data
+ * can wait until the client sends more bytes, because the poll does not report what the handshake already read.
+ *
  * @param[in,out] settings the settings
  * @param[in] max_bytes the most bytes of early data, 0 turns it off
  * @warning Early data can be replayed by an attacker (RFC 8446 section 8): a handler that runs from it must be

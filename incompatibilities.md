@@ -46,6 +46,10 @@ with the core of the Release 1.9.5 and the parts of the multipart of the 2.0b-82
   request instead of their fixed buffers, the original filename is kept before its sanitize, the parameters of a part
   are split with their quoted strings, and the old sizes of the filenames and the values are deprecated.
 - **The tests:** the protocol failure of a TLS 1.1 client is waited for in the stats instead of read once.
+- **A cerver with TLS and `CERVER_HANDLER_TYPE_POLL`, or with TLS and authentication in any handler type, did not handle
+  the first packet of a client** when it arrived together with the end of the handshake: the handshake took it from the
+  socket, the `poll ()` never reported it, and the client waited until it sent something else. It was there since the
+  2.1b-22. Now the packet stays in the socket.
 - **pycerver nightly 1.2b-15** takes the 2.1b-28.
 
 ## 2.1b-27 (from 2.1b-26)
