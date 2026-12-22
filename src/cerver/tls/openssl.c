@@ -24,6 +24,7 @@
 
 #include <openssl/bio.h>
 #include <openssl/bn.h>
+#include <openssl/conf.h>
 #include <openssl/core_names.h>
 #include <openssl/err.h>
 #include <openssl/evp.h>
@@ -67,6 +68,9 @@
 // the mode of the file of the keys of the tickets, and the provider that loading another one stops
 #define CRYPTO_TLS_KEYS_FILE_MODE			"rb"
 #define CRYPTO_TLS_DEFAULT_PROVIDER			"default"
+// the name in the configuration file of OpenSSL of the section with its modules, and the one that cerver adds for its keys
+#define CRYPTO_TLS_CONFIGURATION_MODULES	"openssl_conf"
+#define CRYPTO_TLS_KEYS_CONFIGURATION		"cerver_keys"
 
 // the ALPN of a web cerver without one in its settings
 #define CRYPTO_TLS_WEB_ALPN				"http/1.1"
@@ -203,6 +207,7 @@ struct CryptoTlsContext {
 	bool ocsp_stapling;
 	char *ocsp_responder;
 
+	OSSL_LIB_CTX *key_library;
 	OSSL_PROVIDER *default_provider;
 	OSSL_PROVIDER *key_store;
 	char *key_store_properties;
@@ -931,13 +936,132 @@ u8 cerver_crypto_provider_tls_context_refresh_ocsp (
 
 #pragma region keys
 
+// one at a time: cervers that load their key stores at once in a new library context can leave it unable to load a key,
+// and the module of a token can miss a key that loads while its last use ends
+static pthread_mutex_t crypto_tls_keys_mutex = PTHREAD_MUTEX_INITIALIZER;
+static OSSL_LIB_CTX *crypto_tls_keys_library = NULL;
+
+// the modules of the configuration file that belong to a library context. The others are of the whole process, like the
+// one of SSL: to run them again changes what the threads that create an SSL_CTX are reading, also the ones of the application
+static const char *crypto_tls_keys_modules[] = { "providers", "alg_section", "random" };
+
+// returns the text of the configuration file of OpenSSL, NULL without one
+static BIO *crypto_tls_keys_configuration_read (void) {
+
+	char *path = CONF_get1_default_config_file ();
+	BIO *file = path ? BIO_new_file (path, CRYPTO_TLS_KEYS_FILE_MODE) : NULL;
+	BIO *text = file ? BIO_new (BIO_s_mem ()) : NULL;
+
+	char buffer[CRYPTO_TLS_FILE_READ_SIZE];
+	int length = 0;
+	while (text && ((length = BIO_read (file, buffer, sizeof (buffer))) > 0)) (void) BIO_write (text, buffer, length);
+
+	// the file can have the PIN of a token
+	OPENSSL_cleanse (buffer, sizeof (buffer));
+
+	BIO_free (file);
+	OPENSSL_free (path);
+
+	return text;
+
+}
+
+// takes the text, returns NULL when it is not valid
+static CONF *crypto_tls_keys_configuration_parse (BIO *text) {
+
+	CONF *configuration = text ? NCONF_new_ex (crypto_tls_keys_library, NULL) : NULL;
+
+	long line = 0;
+	if (configuration && (NCONF_load_bio (configuration, text, &line) <= 0)) {
+		NCONF_free (configuration);
+		configuration = NULL;
+	}
+
+	BIO_free (text);
+
+	return configuration;
+
+}
+
+// the section of a module, only from the list of the modules: NCONF_get_string () also looks for it in the default section
+static const char *crypto_tls_keys_module_section (const STACK_OF (CONF_VALUE) *modules, const char *name) {
+
+	const char *section = NULL;
+	for (int index = 0; !section && (index < sk_CONF_VALUE_num (modules)); index++) {
+		const CONF_VALUE *module = sk_CONF_VALUE_value (modules, index);
+		if (!strcmp (module->name, name)) section = module->value;
+	}
+
+	return section;
+
+}
+
+// adds to the text a section with only the modules of a library context
+static void crypto_tls_keys_configuration_select (BIO *text) {
+
+	char *content = NULL;
+	const long size = BIO_get_mem_data (text, &content);
+
+	CONF *configuration = crypto_tls_keys_configuration_parse (BIO_new_mem_buf (content, (int) size));
+	const char *list = configuration ? NCONF_get_string (configuration, NULL, CRYPTO_TLS_CONFIGURATION_MODULES) : NULL;
+	const STACK_OF (CONF_VALUE) *modules = list ? NCONF_get_section (configuration, list) : NULL;
+
+	// the last line of the file can end with the character that joins it with the next one
+	(void) BIO_printf (
+		text, "\n\n[default]\n%s = %s\n[%s]\n",
+		CRYPTO_TLS_KEYS_CONFIGURATION, CRYPTO_TLS_KEYS_CONFIGURATION, CRYPTO_TLS_KEYS_CONFIGURATION
+	);
+
+	const size_t n_modules = sizeof (crypto_tls_keys_modules) / sizeof (crypto_tls_keys_modules[0]);
+	for (size_t index = 0; modules && (index < n_modules); index++) {
+		const char *section = crypto_tls_keys_module_section (modules, crypto_tls_keys_modules[index]);
+		if (section) (void) BIO_printf (text, "%s = %s\n", crypto_tls_keys_modules[index], section);
+	}
+
+	NCONF_free (configuration);
+
+}
+
+static void crypto_tls_keys_library_configure (void) {
+
+	BIO *text = crypto_tls_keys_configuration_read ();
+	if (text) {
+		crypto_tls_keys_configuration_select (text);
+
+		CONF *configuration = crypto_tls_keys_configuration_parse (text);
+		if (configuration) {
+			(void) CONF_modules_load (configuration, CRYPTO_TLS_KEYS_CONFIGURATION, CONF_MFLAGS_IGNORE_RETURN_CODES);
+			NCONF_free (configuration);
+		}
+	}
+
+}
+
+// the providers of the key stores have their own library context, with the configuration file of OpenSSL
+// OpenSSL ends the global one when the process exits, after the module of a token has ended, and the provider still uses
+// it there. This one is kept until the process ends, and it is not a leak: there is only one for all the contexts of TLS,
+// and to free it, or to have one for each of them, ends the module of the token for everyone that uses it in the process
+static void crypto_tls_keys_library_create (void) {
+
+	// OpenSSL loads the configuration of the process only once, it has to be there before this one
+	(void) OPENSSL_init_crypto (OPENSSL_INIT_LOAD_CONFIG, NULL);
+
+	crypto_tls_keys_library = OSSL_LIB_CTX_new ();
+	if (crypto_tls_keys_library) crypto_tls_keys_library_configure ();
+
+	ERR_clear_error ();
+
+}
+
 // the key in a key store, by its URI (pkcs11:...)
 static EVP_PKEY *crypto_tls_key_from_store (const CryptoTlsContext *context, const char *uri) {
 
 	EVP_PKEY *key = NULL;
 
+	(void) pthread_mutex_lock (&crypto_tls_keys_mutex);
+
 	OSSL_STORE_CTX *store = OSSL_STORE_open_ex (
-		uri, NULL, context->key_store_properties, NULL, NULL, NULL, NULL, NULL
+		uri, context->key_library, context->key_store_properties, NULL, NULL, NULL, NULL, NULL
 	);
 
 	while (store && !key && !OSSL_STORE_eof (store)) {
@@ -950,7 +1074,18 @@ static EVP_PKEY *crypto_tls_key_from_store (const CryptoTlsContext *context, con
 
 	if (store) (void) OSSL_STORE_close (store);
 
+	(void) pthread_mutex_unlock (&crypto_tls_keys_mutex);
+
 	return key;
+
+}
+
+// a key that its certificate did not take ends here
+static void crypto_tls_key_release (EVP_PKEY *key) {
+
+	(void) pthread_mutex_lock (&crypto_tls_keys_mutex);
+	EVP_PKEY_free (key);
+	(void) pthread_mutex_unlock (&crypto_tls_keys_mutex);
 
 }
 
@@ -963,7 +1098,7 @@ static bool crypto_tls_use_key (
 	if (tls_settings_key_is_uri (key_path)) {
 		EVP_PKEY *key = crypto_tls_key_from_store (context, key_path);
 		retval = key && (SSL_CTX_use_PrivateKey (ctx, key) == 1);
-		EVP_PKEY_free (key);
+		crypto_tls_key_release (key);
 	}
 
 	else {
@@ -987,9 +1122,25 @@ static bool crypto_tls_load_key_store (
 	bool retval = true;
 
 	if (settings->key_store_name) {
+		(void) pthread_mutex_lock (&crypto_tls_keys_mutex);
+
+		if (!crypto_tls_keys_library) crypto_tls_keys_library_create ();
+		context->key_library = crypto_tls_keys_library;
+		if (context->key_library) context->key_store = OSSL_PROVIDER_load (context->key_library, settings->key_store_name);
+
+		// one that only the application knows, in the global library context
+		if (!context->key_store) {
+			context->key_library = NULL;
+			context->key_store = OSSL_PROVIDER_load (NULL, settings->key_store_name);
+			if (context->key_store) {
+				cerver_log_warning ("The key store %s was loaded from the global context of OpenSSL", settings->key_store_name);
+			}
+		}
+
 		// loading another provider stops the default from loading by itself
-		context->default_provider = OSSL_PROVIDER_load (NULL, CRYPTO_TLS_DEFAULT_PROVIDER);
-		context->key_store = OSSL_PROVIDER_load (NULL, settings->key_store_name);
+		context->default_provider = OSSL_PROVIDER_load (context->key_library, CRYPTO_TLS_DEFAULT_PROVIDER);
+
+		(void) pthread_mutex_unlock (&crypto_tls_keys_mutex);
 
 		if (settings->key_store_properties) context->key_store_properties = strdup (settings->key_store_properties);
 
@@ -1711,12 +1862,28 @@ static void crypto_tls_certificate_end (CryptoTlsCertificate *certificate) {
 
 }
 
+static void crypto_tls_context_keys_end (CryptoTlsContext *context) {
+
+	for (size_t index = 0; index < context->n_certificates; index++) {
+		crypto_tls_certificate_end (&context->certificates[index]);
+	}
+
+	SSL_CTX_free (context->client_ctx);
+
+	if (context->key_store) (void) OSSL_PROVIDER_unload (context->key_store);
+	if (context->default_provider) (void) OSSL_PROVIDER_unload (context->default_provider);
+
+}
+
 void cerver_crypto_provider_tls_context_release (CryptoTlsContext *context) {
 
 	if (context && !__atomic_sub_fetch (&context->references, 1, __ATOMIC_ACQ_REL)) {
-		for (size_t index = 0; index < context->n_certificates; index++) {
-			crypto_tls_certificate_end (&context->certificates[index]);
-		}
+		const bool stored = (context->key_store || context->default_provider);
+		if (stored) (void) pthread_mutex_lock (&crypto_tls_keys_mutex);
+
+		crypto_tls_context_keys_end (context);
+
+		if (stored) (void) pthread_mutex_unlock (&crypto_tls_keys_mutex);
 
 		free (context->certificates);
 
@@ -1724,12 +1891,7 @@ void cerver_crypto_provider_tls_context_release (CryptoTlsContext *context) {
 			SSL_SESSION_free (context->cache[index].session);
 		}
 
-		SSL_CTX_free (context->client_ctx);
-
 		OPENSSL_cleanse (context->ticket_keys, sizeof (context->ticket_keys));
-
-		if (context->key_store) (void) OSSL_PROVIDER_unload (context->key_store);
-		if (context->default_provider) (void) OSSL_PROVIDER_unload (context->default_provider);
 
 		free (context->key_store_properties);
 		free (context->ocsp_responder);

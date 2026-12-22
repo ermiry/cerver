@@ -199,6 +199,22 @@ CERVER_EXPORT u8 tls_settings_add_certificate (
 /**
  * @brief Loads a key store, like the PKCS#11 one, for the keys given as an URI; cerver never reads those keys.
  *
+ * All the cervers and the clients of the process share one library context of OpenSSL for their key stores: it is created
+ * by the first one, it reads the configuration file of OpenSSL (`openssl.cnf`), and it is kept until the process ends, also
+ * when no cerver uses it. A change of that file is only seen by a new process, a reload does not read it again. A key store
+ * that can not be loaded there is taken from the global library context.
+ *
+ * The keys of the key stores are loaded and released one at a time in the process, so a slow token makes the other cervers
+ * that start or reload wait. The last connection of the certificates that a reload replaced releases their keys: with
+ * CERVER_HANDLER_TYPE_EVENTS, its event loop also waits for the key that is loading.
+ *
+ * Only three modules of the configuration file are used there: `providers` (with the path of the module of a token and its
+ * PIN), `alg_section` and `random`. The others, like `ssl_conf`, `engines` and `oid_section`, are of the whole process and
+ * OpenSSL already loads them for it: a token that needs one of them in its library context does not have it. The names of
+ * the modules are exact, one with a suffix (`providers.1`) is not used.
+ *
+ * @warning A process that is created with fork () while a key loads can not use the key stores, it has to call exec ().
+ *
  * @param[in,out] settings the settings
  * @param[in] name the name of the key store of the provider (`pkcs11`)
  * @param[in] properties the properties of the key store, it can be NULL
