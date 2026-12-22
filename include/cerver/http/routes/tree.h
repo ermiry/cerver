@@ -622,8 +622,7 @@ CERVER_EXPORT u8 cerver_http_endpoint_set_web_socket_protocols (
 );
 
 /**
- * @brief Enables or disables permessage-deflate (RFC 7692) with the default options, when cerver was built with
- * zlib.
+ * @brief Enables or disables permessage-deflate (RFC 7692) with the default options.
  *
  * @param[in,out] endpoint the endpoint
  * @param[in] compression true to enable it
