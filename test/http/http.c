@@ -818,6 +818,9 @@ int main (void) {
 
 	http_tests_admin ();
 
+	// the warnings of what the 2.1 deprecates
+	http_tests_deprecated ();
+
 	// the parser fed with every request split at every byte
 	http_tests_receive ();
 
