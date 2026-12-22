@@ -54,7 +54,7 @@ jobs:
           retention-days: 7
 
   conformance-sanitizers:
-    name: Cerver JSON & JWT conformance with the sanitizers
+    name: Cerver JSON, JWT, hash & base64 conformance with the sanitizers
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -70,6 +70,18 @@ jobs:
           SANITIZER: address,undefined
           BUILD: 0
         run: bash test/conformance/jwt.sh
+
+      - name: Hash
+        env:
+          SANITIZER: address,undefined
+          BUILD: 0
+        run: bash test/conformance/hash.sh
+
+      - name: Base64
+        env:
+          SANITIZER: address,undefined
+          BUILD: 0
+        run: bash test/conformance/base64.sh
 
   units-thread:
     name: Cerver in process tests with thread sanitizer

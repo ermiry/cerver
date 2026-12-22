@@ -573,8 +573,11 @@ REFERENCESSRC	:= $(REFERENCES)/llhttp/src/api.c $(REFERENCES)/llhttp/src/http.c 
 REFERENCESFLAGS	:= -x c -w
 
 conformance:
-	$(MAKE) ./$(TESTBUILD)/conformance/json.$(OBJEXT) ./$(TESTBUILD)/conformance/jwt.$(OBJEXT)
+	$(MAKE) ./$(TESTBUILD)/conformance/base64.$(OBJEXT) ./$(TESTBUILD)/conformance/hash.$(OBJEXT) \
+		./$(TESTBUILD)/conformance/json.$(OBJEXT) ./$(TESTBUILD)/conformance/jwt.$(OBJEXT)
 	@mkdir -p ./$(TESTTARGET)/conformance
+	$(CC) $(TESTINC) ./$(TESTBUILD)/conformance/base64.$(OBJEXT) -o ./$(TESTTARGET)/conformance/base64 $(TESTLIBS)
+	$(CC) $(TESTINC) ./$(TESTBUILD)/conformance/hash.$(OBJEXT) -o ./$(TESTTARGET)/conformance/hash $(TESTLIBS)
 	$(CC) $(TESTINC) ./$(TESTBUILD)/conformance/json.$(OBJEXT) -o ./$(TESTTARGET)/conformance/json $(TESTLIBS)
 	$(CC) $(TESTINC) ./$(TESTBUILD)/conformance/jwt.$(OBJEXT) -o ./$(TESTTARGET)/conformance/jwt $(TESTLIBS)
 ifneq ($(REFERENCES),)

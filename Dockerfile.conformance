@@ -8,6 +8,8 @@ RUN apt-get update && apt-get install -y libssl-dev zlib1g-dev && apt-get clean
 
 ENV JSON_TEST_SUITE_COMMIT=1ef36fa01286573e846ac449e8683f8833c5b26a
 ENV WYCHEPROOF_COMMIT=65ca494727a52944c204441c860b039e6786b99b
+ENV HASH_VECTORS=shabytetestvectors
+ENV HASH_VECTORS_SHA256=929ef80b7b3418aca026643f6f248815913b60e01741a44bba9e118067f4c9b8
 ENV LLHTTP_VERSION=9.4.3
 ENV MULTIPART_PARSER_COMMIT=772639cf10db6d9f5a655ee9b7eb20b815fab396
 
@@ -20,6 +22,11 @@ RUN curl -fsSL https://github.com/nst/JSONTestSuite/archive/${JSON_TEST_SUITE_CO
 	&& mv JSONTestSuite-${JSON_TEST_SUITE_COMMIT} json
 RUN curl -fsSL https://github.com/C2SP/wycheproof/archive/${WYCHEPROOF_COMMIT}.tar.gz | tar xz \
 	&& mv wycheproof-${WYCHEPROOF_COMMIT} wycheproof
+RUN curl -fsSLO https://csrc.nist.gov/CSRC/media/Projects/Cryptographic-Algorithm-Validation-Program/documents/shs/${HASH_VECTORS}.zip \
+	&& echo "${HASH_VECTORS_SHA256}  ${HASH_VECTORS}.zip" | sha256sum -c - \
+	&& unzip -q ${HASH_VECTORS}.zip \
+	&& mv ${HASH_VECTORS} hash \
+	&& rm ${HASH_VECTORS}.zip
 RUN curl -fsSL https://github.com/nodejs/llhttp/archive/refs/tags/v${LLHTTP_VERSION}.tar.gz | tar xz \
 	&& mv llhttp-${LLHTTP_VERSION}/test http \
 	&& rm -rf llhttp-${LLHTTP_VERSION}
