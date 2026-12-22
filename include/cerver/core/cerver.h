@@ -228,6 +228,7 @@ extern "C" {
 
 struct _Balancer;
 struct _Cerver;
+struct _CerverListener;
 struct _AdminCerver;
 struct _Client;
 struct _Connection;
@@ -561,6 +562,29 @@ struct _Cerver {
 	 * @since 1.9.3
 	 */
 	bool receive_resync;
+
+	/**
+	 * @brief The first listener of cerver_listener_add (), NULL without them; read and written with __atomic.
+	 * @since 1.9.6
+	 */
+	struct _CerverListener *listeners;
+	/**
+	 * @brief The listeners of cerver_listener_add (), without the main one.
+	 * @since 1.9.6
+	 */
+	u32 n_listeners;
+	/**
+	 * @brief The port that the kernel gave to the main listener, 0 when the cerver has its own; read and written with
+	 * __atomic, use cerver_listener_get_port ().
+	 * @since 1.9.6
+	 */
+	u16 listening_port;
+	/**
+	 * @brief The connections that the main listener accepted; read and written with __atomic, use
+	 * cerver_listener_get_accepted ().
+	 * @since 1.9.6
+	 */
+	u64 accepted_connections;
 
 };
 
