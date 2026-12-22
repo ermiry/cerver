@@ -3305,6 +3305,12 @@ static void core_interrupt_receive_thread (void) {
 	for (unsigned int i = 0; i < CORE_INTERRUPTS; i++) {
 		(void) nanosleep (&interval, NULL);
 		test_check_int_eq (pthread_kill (interrupted_thread, CORE_INTERRUPT_SIGNAL), 0, NULL);
+
+		// the kernel keeps only one pending signal of each number
+		test_check_unsigned_eq (
+			test_wait_counter (&interrupt_signals, i + 1, TEST_WAIT_SECONDS), i + 1,
+			"the receive thread did not get the signal"
+		);
 	}
 
 }
@@ -3342,10 +3348,6 @@ static void test_core_receive_interrupted (void) {
 	test_check_unsigned_eq (test_wait_counter (&interrupted_packets, 1, TEST_WAIT_SECONDS), 1, NULL);
 
 	core_interrupt_receive_thread ();
-	test_check_unsigned_eq (
-		test_wait_counter (&interrupt_signals, CORE_INTERRUPTS, TEST_WAIT_SECONDS),
-		CORE_INTERRUPTS, "the receive thread did not get the signals"
-	);
 
 	core_client_send (&client, PACKET_TYPE_APP, 0, 0, 1);
 	test_check_unsigned_eq (
