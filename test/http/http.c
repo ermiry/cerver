@@ -808,6 +808,7 @@ int main (void) {
 
 	// integration tests
 	http_tests_origins_whitelist ();
+	http_tests_origins_two_cervers ();
 	http_tests_jwt_encode ();
 	http_tests_jwt_decode ();
 

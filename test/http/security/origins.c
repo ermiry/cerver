@@ -2,6 +2,8 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include <pthread.h>
+
 #include <cerver/core/cerver.h>
 #include <cerver/core/end.h>
 
@@ -79,6 +81,59 @@ void http_tests_origins_whitelist (void) {
 	test_check_unsigned_eq (test_create_response (http_cerver, domain_3), 1, NULL);
 
 	cerver_teardown (test_cerver);
+
+	(void) printf ("Done!\n");
+
+}
+
+#define ORIGINS_TEST_READS			(1 << 12)
+
+// reads the whitelist of the responses while the first HTTP cerver ends
+static void *test_origins_reader (void *data) {
+
+	(void) data;
+
+	for (unsigned int idx = 0; idx < ORIGINS_TEST_READS; idx++) {
+		(void) test_create_response (NULL, domain_1);
+	}
+
+	return NULL;
+
+}
+
+static Cerver *test_origins_cerver (const char *name) {
+
+	Cerver *cerver = cerver_create (CERVER_TYPE_WEB, name, 8080, PROTOCOL_TCP, false, 2);
+	test_check_ptr (cerver);
+
+	HttpCerver *http_cerver = (HttpCerver *) cerver->cerver_data;
+	test_check_unsigned_eq (http_cerver_add_origin_to_whitelist (http_cerver, domain_1), 0, NULL);
+
+	test_check_unsigned_eq (http_cerver_init (http_cerver), 0, NULL);
+
+	return cerver;
+
+}
+
+// the whitelist of the responses is the one of the first HTTP cerver that is alive: a thread that reads it while
+// that cerver ends must never read it released, the producer follows the second one (§48 #2, under TSan)
+void http_tests_origins_two_cervers (void) {
+
+	(void) printf ("Testing HTTP origins of two cervers...\n");
+
+	Cerver *first = test_origins_cerver ("test-origins-first");
+	Cerver *second = test_origins_cerver ("test-origins-second");
+
+	pthread_t reader = 0;
+	test_check_int_eq (pthread_create (&reader, NULL, test_origins_reader, NULL), 0, NULL);
+
+	cerver_teardown (first);
+
+	test_check_int_eq (pthread_join (reader, NULL), 0, NULL);
+
+	test_check_unsigned_eq (test_create_response (NULL, domain_1), 0, "the producer did not follow the second cerver");
+
+	cerver_teardown (second);
 
 	(void) printf ("Done!\n");
 
