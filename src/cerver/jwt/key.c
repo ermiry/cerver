@@ -121,7 +121,7 @@ static bool jwt_key_header_set (CerverJwtKey *key) {
 	const bool fits = (length > 0) && (length < JWT_KEY_HEADER_SIZE);
 
 	key->header_length = fits ?
-		base64url_encode (key->header, (const unsigned char *) header, (size_t) length) : 0;
+		cerver_base64url_encode (key->header, (const unsigned char *) header, (size_t) length) : 0;
 
 	return fits;
 

@@ -87,12 +87,12 @@ static CerverJwtError jwt_part_read (
 
 	size_t length = 0;
 	unsigned char *text = (unsigned char *) arena_alloc (
-		arena, base64url_decode_length (part_length) + CERVER_JSON_PADDING
+		arena, cerver_base64url_decode_length (part_length) + CERVER_JSON_PADDING
 	);
 
 	if (!text) return CERVER_JWT_ERROR_MEMORY;
 
-	if (base64url_decode (text, &length, part, part_length)) return CERVER_JWT_ERROR_FORMAT;
+	if (cerver_base64url_decode (text, &length, part, part_length)) return CERVER_JWT_ERROR_FORMAT;
 
 	CerverJsonLimits limits = CERVER_ZERO_INITIALIZER;
 	limits.depth = depth;
@@ -214,13 +214,13 @@ static CerverJwtError jwt_signature_check (
 ) {
 
 	// a signature that is longer than the largest one is not decoded
-	if (base64url_decode_length (parts->signature_length) > CERVER_CRYPTO_SIGNATURE_SIZE_MAX) {
+	if (cerver_base64url_decode_length (parts->signature_length) > CERVER_CRYPTO_SIGNATURE_SIZE_MAX) {
 		return CERVER_JWT_ERROR_SIGNATURE;
 	}
 
 	u8 signature[CERVER_CRYPTO_SIGNATURE_SIZE_MAX];
 	size_t signature_size = 0;
-	if (base64url_decode (signature, &signature_size, parts->signature, parts->signature_length)) {
+	if (cerver_base64url_decode (signature, &signature_size, parts->signature, parts->signature_length)) {
 		return CERVER_JWT_ERROR_FORMAT;
 	}
 

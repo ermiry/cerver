@@ -73,8 +73,8 @@ bool http_web_socket_key_generate (char *key) {
 
 	u8 bytes[HTTP_WEB_SOCKET_KEY_BYTES];
 	if (key && cerver_crypto_random_bytes (bytes, HTTP_WEB_SOCKET_KEY_BYTES)) {
-		char encoded[base64_encode_len (HTTP_WEB_SOCKET_KEY_BYTES)];
-		const size_t length = base64_encode (encoded, (const char *) bytes, HTTP_WEB_SOCKET_KEY_BYTES);
+		char encoded[cerver_base64_encode_size (HTTP_WEB_SOCKET_KEY_BYTES)];
+		const size_t length = cerver_base64_encode (encoded, bytes, HTTP_WEB_SOCKET_KEY_BYTES);
 		if (length == HTTP_WEB_SOCKET_KEY_LENGTH) {
 			(void) memcpy (key, encoded, HTTP_WEB_SOCKET_KEY_LENGTH);
 			key[HTTP_WEB_SOCKET_KEY_LENGTH] = '\0';
@@ -99,8 +99,8 @@ bool http_web_socket_accept_compute (
 
 		u8 hash[CERVER_CRYPTO_SHA1_SIZE];
 		if (cerver_crypto_sha1 (input, sizeof (input), hash)) {
-			char encoded[base64_encode_len (CERVER_CRYPTO_SHA1_SIZE)];
-			const size_t encoded_length = base64_encode (encoded, (const char *) hash, CERVER_CRYPTO_SHA1_SIZE);
+			char encoded[cerver_base64_encode_size (CERVER_CRYPTO_SHA1_SIZE)];
+			const size_t encoded_length = cerver_base64_encode (encoded, hash, CERVER_CRYPTO_SHA1_SIZE);
 			if (encoded_length == HTTP_WEB_SOCKET_ACCEPT_LENGTH) {
 				(void) memcpy (accept, encoded, HTTP_WEB_SOCKET_ACCEPT_LENGTH);
 				accept[HTTP_WEB_SOCKET_ACCEPT_LENGTH] = '\0';

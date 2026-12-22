@@ -19,8 +19,8 @@
 static size_t jwt_sign_length (const CerverJwtKey *key, const size_t claims_size) {
 
 	return key->header_length
-		+ base64url_encode_length (claims_size)
-		+ base64url_encode_length (key->signature_size)
+		+ cerver_base64url_encode_length (claims_size)
+		+ cerver_base64url_encode_length (key->signature_size)
 		+ JWT_SIGN_SEPARATORS;
 
 }
@@ -57,7 +57,7 @@ static CerverJwtError jwt_sign_write (
 
 	size_t position = signed_length;
 	token[position++] = JWT_SEPARATOR;
-	position += base64url_encode (token + position, signature, signature_size);
+	position += cerver_base64url_encode (token + position, signature, signature_size);
 
 	*length = position;
 
@@ -85,7 +85,7 @@ CerverJwtError cerver_jwt_sign (
 
 	size_t position = key->header_length;
 	token[position++] = JWT_SEPARATOR;
-	position += base64url_encode (token + position, (const unsigned char *) claims, claims_size);
+	position += cerver_base64url_encode (token + position, (const unsigned char *) claims, claims_size);
 
 	const CerverJwtError error = jwt_sign_write (key, token, position, length);
 
