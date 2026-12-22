@@ -188,15 +188,15 @@ static void jwt_fuzz_forge (const char *text, const size_t length) {
 	const size_t payload_size = length - header_size - 1;
 
 	char *token = (char *) malloc (
-		base64url_encode_length (header_size) + base64url_encode_length (payload_size)
-		+ base64url_encode_length (CERVER_CRYPTO_SIGNATURE_SIZE_MAX) + sizeof ("..")
+		cerver_base64url_encode_length (header_size) + cerver_base64url_encode_length (payload_size)
+		+ cerver_base64url_encode_length (CERVER_CRYPTO_SIGNATURE_SIZE_MAX) + sizeof ("..")
 	);
 
 	if (!token) abort ();
 
-	size_t position = base64url_encode (token, (const unsigned char *) text, header_size);
+	size_t position = cerver_base64url_encode (token, (const unsigned char *) text, header_size);
 	token[position++] = JWT_FUZZ_TOKEN_SEPARATOR;
-	position += base64url_encode (token + position, (const unsigned char *) separator + 1, payload_size);
+	position += cerver_base64url_encode (token + position, (const unsigned char *) separator + 1, payload_size);
 
 	u8 signature[CERVER_CRYPTO_SIGNATURE_SIZE_MAX];
 	size_t signature_size = 0;
@@ -210,7 +210,7 @@ static void jwt_fuzz_forge (const char *text, const size_t length) {
 	}
 
 	token[position++] = JWT_FUZZ_TOKEN_SEPARATOR;
-	position += base64url_encode (token + position, signature, signature_size);
+	position += cerver_base64url_encode (token + position, signature, signature_size);
 
 	jwt_fuzz_hmac (token, position);
 

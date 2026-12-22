@@ -90,8 +90,8 @@ static CerverJwtKey *jwt_test_signer_key (const JwtTestSigner *signer, const boo
 static size_t jwt_test_signer_length (const JwtTestSigner *signer, const size_t claims_size) {
 
 	return JWT_TEST_HEADER_LENGTH
-		+ base64url_encode_length (claims_size)
-		+ base64url_encode_length (signer->signature_size)
+		+ cerver_base64url_encode_length (claims_size)
+		+ cerver_base64url_encode_length (signer->signature_size)
 		+ JWT_TEST_SEPARATORS;
 
 }
@@ -134,7 +134,7 @@ static void jwt_test_header_check (const JwtTestSigner *signer, const char *toke
 	unsigned char header[JWT_TEST_HEADER_LENGTH] = { 0 };
 	size_t header_size = 0;
 	test_check_unsigned_eq (
-		base64url_decode (header, &header_size, token, JWT_TEST_HEADER_LENGTH), 0, signer->header
+		cerver_base64url_decode (header, &header_size, token, JWT_TEST_HEADER_LENGTH), 0, signer->header
 	);
 
 	test_check_unsigned_eq (header_size, strlen (signer->header), signer->header);
@@ -293,11 +293,11 @@ static void test_sign_size (void) {
 	test_check_unsigned_eq (cerver_jwt_sign_size (NULL, strlen (JWT_TEST_CLAIMS)), 0, NULL);
 
 	// the claims of the largest token: its characters without the header, the signature and the separators
-	const size_t fixed = JWT_TEST_HEADER_LENGTH + base64url_encode_length (32) + JWT_TEST_SEPARATORS;
-	const size_t largest = base64url_decode_length (CERVER_JWT_SIZE_MAX - fixed);
+	const size_t fixed = JWT_TEST_HEADER_LENGTH + cerver_base64url_encode_length (32) + JWT_TEST_SEPARATORS;
+	const size_t largest = cerver_base64url_decode_length (CERVER_JWT_SIZE_MAX - fixed);
 
 	test_check_unsigned_eq (
-		JWT_TEST_HEADER_LENGTH + base64url_encode_length (largest) + base64url_encode_length (32) + JWT_TEST_SEPARATORS,
+		JWT_TEST_HEADER_LENGTH + cerver_base64url_encode_length (largest) + cerver_base64url_encode_length (32) + JWT_TEST_SEPARATORS,
 		CERVER_JWT_SIZE_MAX, "the claims of the test do not make the largest token"
 	);
 
@@ -371,7 +371,7 @@ static void test_sign_claims (void) {
 		unsigned char decoded[JWT_TEST_TOKEN_SIZE] = { 0 };
 		size_t decoded_size = 0;
 		test_check_unsigned_eq (
-			base64url_decode (decoded, &decoded_size, payload, (size_t) (end - payload)), 0, claims[i]
+			cerver_base64url_decode (decoded, &decoded_size, payload, (size_t) (end - payload)), 0, claims[i]
 		);
 
 		test_check_unsigned_eq (decoded_size, claims_size, claims[i]);

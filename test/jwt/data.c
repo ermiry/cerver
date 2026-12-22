@@ -136,16 +136,16 @@ static char *jwt_test_signed_parts (
 	const size_t header_size = strlen (header);
 
 	char *token = (char *) calloc (
-		base64url_encode_length (header_size) + base64url_encode_length (payload_size)
-		+ base64url_encode_length (CERVER_CRYPTO_SIGNATURE_SIZE_MAX) + sizeof ("..") ,
+		cerver_base64url_encode_length (header_size) + cerver_base64url_encode_length (payload_size)
+		+ cerver_base64url_encode_length (CERVER_CRYPTO_SIGNATURE_SIZE_MAX) + sizeof ("..") ,
 		sizeof (char)
 	);
 
 	test_check_ptr (token);
 
-	size_t position = base64url_encode (token, (const unsigned char *) header, header_size);
+	size_t position = cerver_base64url_encode (token, (const unsigned char *) header, header_size);
 	token[position++] = JWT_TEST_SEPARATOR;
-	position += base64url_encode (token + position, (const unsigned char *) payload, payload_size);
+	position += cerver_base64url_encode (token + position, (const unsigned char *) payload, payload_size);
 
 	*length = position;
 
@@ -164,7 +164,7 @@ char *jwt_test_join (
 	char *token = jwt_test_signed_parts (header, payload, payload_size, &position);
 
 	token[position++] = JWT_TEST_SEPARATOR;
-	(void) base64url_encode (token + position, signature, signature_size);
+	(void) cerver_base64url_encode (token + position, signature, signature_size);
 
 	return token;
 
@@ -185,7 +185,7 @@ char *jwt_test_forge (
 	);
 
 	token[position++] = JWT_TEST_SEPARATOR;
-	(void) base64url_encode (token + position, bytes, size);
+	(void) cerver_base64url_encode (token + position, bytes, size);
 
 	return token;
 

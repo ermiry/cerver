@@ -176,10 +176,10 @@ static bool differential_header_has_unsigned (const char *token, const size_t le
 	const size_t header_length = separator ? (size_t) (separator - token) : 0;
 
 	size_t size = 0;
-	unsigned char *header = (unsigned char *) malloc (base64url_decode_length (header_length) + 1);
+	unsigned char *header = (unsigned char *) malloc (cerver_base64url_decode_length (header_length) + 1);
 	if (!header) abort ();
 
-	if (header_length && !base64url_decode (header, &size, token, header_length)) {
+	if (header_length && !cerver_base64url_decode (header, &size, token, header_length)) {
 		CerverJsonDocument *document = cerver_json_parse (
 			NULL, (const char *) header, size, CERVER_JSON_FLAGS_NONE, NULL, NULL
 		);
@@ -268,15 +268,15 @@ static void differential_forge (const char *text, const size_t length) {
 	const size_t payload_size = length - header_size - 1;
 
 	char *token = (char *) malloc (
-		base64url_encode_length (header_size) + base64url_encode_length (payload_size)
-		+ base64url_encode_length (CERVER_CRYPTO_SIGNATURE_SIZE_MAX) + sizeof ("..")
+		cerver_base64url_encode_length (header_size) + cerver_base64url_encode_length (payload_size)
+		+ cerver_base64url_encode_length (CERVER_CRYPTO_SIGNATURE_SIZE_MAX) + sizeof ("..")
 	);
 
 	if (!token) abort ();
 
-	size_t position = base64url_encode (token, (const unsigned char *) text, header_size);
+	size_t position = cerver_base64url_encode (token, (const unsigned char *) text, header_size);
 	token[position++] = DIFFERENTIAL_TOKEN_SEPARATOR;
-	position += base64url_encode (token + position, (const unsigned char *) separator + 1, payload_size);
+	position += cerver_base64url_encode (token + position, (const unsigned char *) separator + 1, payload_size);
 
 	u8 signature[CERVER_CRYPTO_SIGNATURE_SIZE_MAX];
 	size_t signature_size = 0;
@@ -290,7 +290,7 @@ static void differential_forge (const char *text, const size_t length) {
 	}
 
 	token[position++] = DIFFERENTIAL_TOKEN_SEPARATOR;
-	position += base64url_encode (token + position, signature, signature_size);
+	position += cerver_base64url_encode (token + position, signature, signature_size);
 
 	differential_token (token, position);
 

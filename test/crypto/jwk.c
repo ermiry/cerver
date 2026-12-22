@@ -442,8 +442,8 @@ static void test_jwk_curve_padded (void) {
 		JWK_TEST_P256_SIZE, NULL
 	);
 
-	char encoded[base64url_encode_length (JWK_TEST_P256_SIZE + 1) + 1];
-	(void) base64url_encode (encoded, secret, JWK_TEST_P256_SIZE + 1);
+	char encoded[cerver_base64url_encode_length (JWK_TEST_P256_SIZE + 1) + 1];
+	(void) cerver_base64url_encode (encoded, secret, JWK_TEST_P256_SIZE + 1);
 
 	char jwk[JWK_TEST_TEXT_SIZE] = { 0 };
 	(void) snprintf (jwk, JWK_TEST_TEXT_SIZE, "{" CRYPTO_VECTOR_P256_PUBLIC_MEMBERS ",\"d\":\"%s\"}", encoded);
@@ -555,19 +555,19 @@ static void test_jwk_curve (void) {
 static void jwk_test_ed448_write (char *jwk, const char *secret_hex, const char *public_hex) {
 
 	u8 bytes[JWK_TEST_ED448_SIZE] = { 0 };
-	char encoded_public[base64url_encode_length (JWK_TEST_ED448_SIZE) + 1];
-	char encoded_secret[base64url_encode_length (JWK_TEST_ED448_SIZE) + 1];
+	char encoded_public[cerver_base64url_encode_length (JWK_TEST_ED448_SIZE) + 1];
+	char encoded_secret[cerver_base64url_encode_length (JWK_TEST_ED448_SIZE) + 1];
 
 	test_check_unsigned_eq (
 		crypto_test_hex_decode (public_hex, bytes, JWK_TEST_ED448_SIZE), JWK_TEST_ED448_SIZE, NULL
 	);
-	(void) base64url_encode (encoded_public, bytes, JWK_TEST_ED448_SIZE);
+	(void) cerver_base64url_encode (encoded_public, bytes, JWK_TEST_ED448_SIZE);
 
 	if (secret_hex) {
 		test_check_unsigned_eq (
 			crypto_test_hex_decode (secret_hex, bytes, JWK_TEST_ED448_SIZE), JWK_TEST_ED448_SIZE, NULL
 		);
-		(void) base64url_encode (encoded_secret, bytes, JWK_TEST_ED448_SIZE);
+		(void) cerver_base64url_encode (encoded_secret, bytes, JWK_TEST_ED448_SIZE);
 
 		(void) snprintf (
 			jwk, JWK_TEST_TEXT_SIZE, "{\"kty\":\"OKP\",\"crv\":\"Ed448\",\"x\":\"%s\",\"d\":\"%s\"}",

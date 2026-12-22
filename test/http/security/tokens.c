@@ -131,9 +131,9 @@ static char *tokens_forge (
 	char *token = (char *) calloc (TOKENS_TOKEN_SIZE, 1);
 	test_check_ptr (token);
 
-	size_t position = base64url_encode (token, (const unsigned char *) header, strlen (header));
+	size_t position = cerver_base64url_encode (token, (const unsigned char *) header, strlen (header));
 	token[position++] = '.';
-	position += base64url_encode (token + position, (const unsigned char *) payload, strlen (payload));
+	position += cerver_base64url_encode (token + position, (const unsigned char *) payload, strlen (payload));
 
 	CerverCryptoKey *key = cerver_crypto_key_create_secret (secret, strlen (secret), NULL);
 	test_check_ptr (key);
@@ -148,7 +148,7 @@ static char *tokens_forge (
 	);
 
 	token[position++] = '.';
-	(void) base64url_encode (token + position, signature, signature_length);
+	(void) cerver_base64url_encode (token + position, signature, signature_length);
 
 	cerver_crypto_key_delete (key);
 
