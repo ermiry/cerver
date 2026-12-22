@@ -1029,6 +1029,22 @@ typedef enum HttpRouteNodeType {
 } HttpRouteNodeType;
 
 /**
+ * @brief What a listener serves of a node of the routes tree.
+ *
+ * @since 2.0b-83
+ */
+typedef struct HttpRouteListener {
+
+	/** @brief The listener serves an endpoint of the node. */
+	bool served;
+	/** @brief An endpoint that the listener serves answers CORS preflights. */
+	bool cors;
+	/** @brief The methods that the listener serves, for the Allow header. */
+	char allow[HTTP_TREE_ALLOW_SIZE];
+
+} HttpRouteListener;
+
+/**
  * @brief A segment of the routes tree.
  *
  * A segment of a url is matched with the static children first (a binary search), then with the params (the ones
@@ -1070,6 +1086,13 @@ struct _HttpRouteNode {
 
 	/** @brief An endpoint of the node answers CORS preflights. */
 	bool cors;
+
+	/** @brief An endpoint of the node is only served in one listener. */
+	bool limited;
+	/** @brief The number of #listeners. */
+	u32 n_listeners;
+	/** @brief What each listener serves of a #limited node, NULL for the others. */
+	HttpRouteListener *listeners;
 
 };
 
