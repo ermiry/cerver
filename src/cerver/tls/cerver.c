@@ -456,11 +456,12 @@ static CryptoTlsContext *cerver_tls_context_replace (const Cerver *cerver, Cerve
 
 	(void) pthread_mutex_lock (&tls->reload_mutex);
 
-	tls_counter_add (&tls->counters.stats.reloads, 1);
-
 	CryptoTlsContext *context = cerver_tls_context_build (cerver, tls);
 	if (context) cerver_tls_context_set (tls, cerver_crypto_provider_tls_context_reference (context));
 	else tls_counter_add (&tls->counters.stats.reload_failures, 1);
+
+	// at the end: who sees it counted can replace the files, the reload does not read them anymore
+	tls_counter_add (&tls->counters.stats.reloads, 1);
 
 	(void) pthread_mutex_unlock (&tls->reload_mutex);
 

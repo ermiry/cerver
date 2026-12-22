@@ -462,7 +462,7 @@ typedef struct TlsStats {
 	u64 early_data_accepted;
 	/** @brief The requests from early data that were answered with 425. */
 	u64 early_data_rejected;
-	/** @brief The reloads that were tried. */
+	/** @brief The reloads that ended, also the ones that failed: a reload is counted when it no longer reads the files. */
 	u64 reloads;
 	/** @brief The reloads that failed and kept the previous certificates. */
 	u64 reload_failures;
