@@ -142,7 +142,7 @@ struct TlsSettings {
 	/**
 	 * @internal
 	 * @brief What identifies the sessions of a cerver: one of another context is never resumed. Empty for the one of
-	 * the cerver, that is the same in every process.
+	 * the cerver, that is the same in every process. The provider adds what the cerver asks of its clients.
 	 *
 	 * @since 2.1b-30
 	 */

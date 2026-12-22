@@ -258,6 +258,15 @@ CERVER_EXPORT u8 tls_settings_set_alpn (TlsSettings *settings, const char *proto
  * @brief Sets the certificates of the authorities that are trusted: by a cerver for the certificates of its
  * clients, by a client for the one of its cerver (instead of the store of the system).
  *
+ * A cerver that verifies its clients only resumes the sessions of one with the same authorities: the content of
+ * ca_file, and the names and the content of the files of ca_path. They are read when it starts and in each reload, so
+ * an authority that is added, changed or removed ends the sessions of before in the reload that follows.
+ *
+ * @warning A change of ca_path without a reload is not complete: an authority that was already used stays in memory. To
+ * stop trusting one, remove its file and reload (cerver_tls_reload ()): until then its clients can still connect.
+ * @warning A cerver that verifies its clients does not start when it can not read the folder of ca_path. A file of it
+ * that can not be read is only compared by its name.
+ *
  * @param[in,out] settings the settings
  * @param[in] ca_file a PEM file with the certificates, it can be NULL
  * @param[in] ca_path a folder of certificates by their hash, it can be NULL

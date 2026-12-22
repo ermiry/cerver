@@ -6,7 +6,10 @@
 #include <time.h>
 
 #include <arpa/inet.h>
+#include <dirent.h>
+#include <limits.h>
 #include <pthread.h>
+#include <sys/stat.h>
 
 #include "cerver/types/types.h"
 
@@ -72,6 +75,9 @@
 
 // the context of the session ids of the cache of a cerver
 #define CRYPTO_TLS_SESSION_ID_CONTEXT	"cerver"
+
+// the bytes that are read at once of a file: of the authorities, for the identity of the sessions, or of a configuration
+#define CRYPTO_TLS_FILE_READ_SIZE	(1 << 12)
 
 // the sessions that a client keeps for their destinations: 2^6
 #define CRYPTO_TLS_CLIENT_CACHE_SIZE	64
@@ -1277,12 +1283,169 @@ static void crypto_tls_ctx_set_status_callback (SSL_CTX *ctx, CryptoTlsCertifica
 
 #pragma clang diagnostic pop
 
-// a session is only resumed by the cerver or the listener that made it, also when they share the keys of their tickets
-static bool crypto_tls_ctx_session_context (SSL_CTX *ctx, const TlsSettings *settings) {
+// the content and then its size, that separates it from what goes after it
+static bool crypto_tls_digest_content (EVP_MD_CTX *digest, BIO *file) {
+
+	bool retval = true;
+
+	unsigned char buffer[CRYPTO_TLS_FILE_READ_SIZE];
+	u64 size = 0;
+	int length = 0;
+	while (retval && ((length = BIO_read (file, buffer, sizeof (buffer))) > 0)) {
+		retval = (EVP_DigestUpdate (digest, buffer, (size_t) length) == 1);
+		size += (u64) length;
+	}
+
+	return retval && (length == 0) && (EVP_DigestUpdate (digest, &size, sizeof (size)) == 1);
+
+}
+
+static bool crypto_tls_digest_file (EVP_MD_CTX *digest, const char *path) {
+
+	BIO *file = BIO_new_file (path, CRYPTO_TLS_KEYS_FILE_MODE);
+
+	const bool retval = file && crypto_tls_digest_content (digest, file);
+
+	BIO_free (file);
+
+	return retval;
+
+}
+
+// a file that can not be read only counts with its name: no handshake can trust what it has
+static bool crypto_tls_digest_folder_file (EVP_MD_CTX *digest, const char *folder, const char *name) {
+
+	char path[PATH_MAX];
+	struct stat information;
+
+	bool retval = (snprintf (path, sizeof (path), "%s/%s", folder, name) < (int) sizeof (path))
+		&& (EVP_DigestUpdate (digest, name, strlen (name) + 1) == 1);
+
+	if (retval && !stat (path, &information) && S_ISREG (information.st_mode)) {
+		(void) ERR_set_mark ();
+		BIO *file = BIO_new_file (path, CRYPTO_TLS_KEYS_FILE_MODE);
+		(void) ERR_pop_to_mark ();
+
+		if (file) retval = crypto_tls_digest_content (digest, file);
+
+		BIO_free (file);
+	}
+
+	return retval;
+
+}
+
+static int crypto_tls_folder_takes (const struct dirent *entry) {
+
+	return strcmp (entry->d_name, ".") && strcmp (entry->d_name, "..");
+
+}
+
+// by their bytes, alphasort () depends on the locale of each process
+static int crypto_tls_folder_order (const struct dirent **a, const struct dirent **b) {
+
+	return strcmp ((*a)->d_name, (*b)->d_name);
+
+}
+
+// the names and the content of the files of a folder of authorities, as they are now
+static bool crypto_tls_digest_folder (EVP_MD_CTX *digest, const char *folder) {
+
+	struct dirent **entries = NULL;
+	const int count = scandir (folder, &entries, crypto_tls_folder_takes, crypto_tls_folder_order);
+
+	bool retval = (count >= 0);
+
+	for (int index = 0; index < count; index++) {
+		if (retval) retval = crypto_tls_digest_folder_file (digest, folder, entries[index]->d_name);
+
+		free (entries[index]);
+	}
+
+	free (entries);
+
+	return retval;
+
+}
+
+// the digest of what a cerver asks of its clients: whether it verifies them and the authorities that it trusts
+static bool crypto_tls_digest_clients (
+	const char *name, const TlsSettings *settings, unsigned char *value, unsigned int *size
+) {
+
+	const unsigned char verify = (unsigned char) settings->client_verify;
+
+	EVP_MD_CTX *digest = EVP_MD_CTX_new ();
+
+	const bool retval = digest
+		&& (EVP_DigestInit_ex (digest, EVP_sha256 (), NULL) == 1)
+		&& (EVP_DigestUpdate (digest, name, strlen (name) + 1) == 1)
+		&& (EVP_DigestUpdate (digest, &verify, sizeof (verify)) == 1)
+		&& (!settings->ca_path || crypto_tls_digest_folder (digest, settings->ca_path))
+		&& (!settings->ca_file || crypto_tls_digest_file (digest, settings->ca_file))
+		&& (EVP_DigestFinal_ex (digest, value, size) == 1);
+
+	EVP_MD_CTX_free (digest);
+
+	return retval;
+
+}
+
+// what identifies the sessions of a cerver
+typedef struct CryptoTlsIdentity {
+
+	unsigned char value[EVP_MAX_MD_SIZE];
+	unsigned int size;
+
+} CryptoTlsIdentity;
+
+// a resumed session does not verify the client again: one is only resumed by a cerver that asks the same of its
+// clients, also when the cervers share the keys of their tickets
+// returns false when the authorities can not be read
+static bool crypto_tls_identity_read (const TlsSettings *settings, CryptoTlsIdentity *identity) {
 
 	const char *name = settings->session_context[0] ? settings->session_context : CRYPTO_TLS_SESSION_ID_CONTEXT;
 
-	return (SSL_CTX_set_session_id_context (ctx, (const unsigned char *) name, (unsigned int) strlen (name)) == 1);
+	bool retval = true;
+
+	(void) memset (identity, 0, sizeof (CryptoTlsIdentity));
+
+	if (settings->client_verify == TLS_CLIENT_VERIFY_NONE) {
+		identity->size = (unsigned int) strlen (name);
+		(void) memcpy (identity->value, name, identity->size);
+	}
+
+	else {
+		retval = crypto_tls_digest_clients (name, settings, identity->value, &identity->size);
+	}
+
+	return retval;
+
+}
+
+// the authorities that changed while the certificates loaded can be the ones of before or the new ones:
+// nobody else has that identity, so those sessions are only resumed here
+static bool crypto_tls_identity_check (const CryptoTlsIdentity *before, CryptoTlsIdentity *identity) {
+
+	const bool same = (before->size == identity->size) && !memcmp (before->value, identity->value, identity->size);
+
+	return same || (RAND_bytes (identity->value, (int) identity->size) == 1);
+
+}
+
+// before is the identity that was read before the authorities were loaded
+static bool crypto_tls_context_identify (
+	CryptoTlsContext *context, const TlsSettings *settings, const CryptoTlsIdentity *before
+) {
+
+	CryptoTlsIdentity identity;
+	bool retval = crypto_tls_identity_read (settings, &identity) && crypto_tls_identity_check (before, &identity);
+
+	for (size_t index = 0; retval && (index < context->n_certificates); index++) {
+		retval = (SSL_CTX_set_session_id_context (context->certificates[index].ctx, identity.value, identity.size) == 1);
+	}
+
+	return retval;
 
 }
 
@@ -1332,11 +1495,6 @@ static bool crypto_tls_certificate_create (
 
 	if (retval && !crypto_tls_ctx_trust (certificate->ctx, settings, true)) {
 		crypto_tls_error (error, error_size, "the authorities could not be loaded:", settings->ca_file);
-		retval = false;
-	}
-
-	if (retval && !crypto_tls_ctx_session_context (certificate->ctx, settings)) {
-		crypto_tls_error (error, error_size, "the sessions could not be set", NULL);
 		retval = false;
 	}
 
@@ -1449,6 +1607,9 @@ static bool crypto_tls_server_create (
 	bool retval = (settings->n_certificates > 0);
 	if (!retval) (void) snprintf (error, error_size, "a cerver with TLS needs a certificate");
 
+	CryptoTlsIdentity before;
+	(void) crypto_tls_identity_read (settings, &before);
+
 	if (retval) {
 		context->certificates = (CryptoTlsCertificate *) calloc (settings->n_certificates, sizeof (CryptoTlsCertificate));
 		retval = (context->certificates != NULL);
@@ -1460,6 +1621,14 @@ static bool crypto_tls_server_create (
 		);
 
 		context->n_certificates = index + 1;
+	}
+
+	if (retval && !crypto_tls_context_identify (context, settings, &before)) {
+		crypto_tls_error (
+			error, error_size, "the authorities could not be read:",
+			settings->ca_path ? settings->ca_path : settings->ca_file
+		);
+		retval = false;
 	}
 
 	if (retval) retval = crypto_tls_validate_names (context, error, error_size);
