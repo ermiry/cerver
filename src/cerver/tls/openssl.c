@@ -423,6 +423,18 @@ static CryptoTlsResult crypto_tls_result (const int ssl_error) {
 
 }
 
+// the error of a step of a handshake. The provider of a token can sign and leave an error of its own in the queue of
+// the thread, that SSL_get_error () takes for a failure: the step only waits for its client when its last read does
+static int crypto_tls_handshake_error (const SSL *ssl, const int value) {
+
+	const int error = SSL_get_error (ssl, value);
+
+	const bool waits = (error == SSL_ERROR_SSL) && SSL_want_read (ssl) && BIO_should_read (SSL_get_rbio (ssl));
+
+	return waits ? SSL_ERROR_WANT_READ : error;
+
+}
+
 #pragma endregion
 
 #pragma region names
@@ -2027,7 +2039,7 @@ CryptoTlsResult cerver_crypto_provider_tls_session_handshake (
 
 	const int value = SSL_do_handshake (session->ssl);
 	if (value != 1) {
-		const int ssl_error = SSL_get_error (session->ssl, value);
+		const int ssl_error = crypto_tls_handshake_error (session->ssl, value);
 		result = crypto_tls_result (ssl_error);
 
 		if (result != CRYPTO_TLS_RESULT_WANT_READ) *failure = crypto_tls_failure (ssl_error);
@@ -2053,7 +2065,7 @@ CryptoTlsResult cerver_crypto_provider_tls_session_read_early (
 		}
 
 		else if (value == SSL_READ_EARLY_DATA_ERROR) {
-			result = crypto_tls_result (SSL_get_error (session->ssl, 0));
+			result = crypto_tls_result (crypto_tls_handshake_error (session->ssl, 0));
 			if (result != CRYPTO_TLS_RESULT_WANT_READ) result = CRYPTO_TLS_RESULT_FAILED;
 		}
 	}
