@@ -30,6 +30,7 @@
 #include "cerver/handler/errors.h"
 #include "cerver/handler/handler.h"
 #include "cerver/network/network.h"
+#include "cerver/network/socket.h"
 #include "cerver/packets/packets.h"
 
 #include "cerver/http/core/custom.h"
@@ -1792,19 +1793,33 @@ static int http_receive_handle_message_completed (http_parser *parser) {
 
 }
 
+// waits for more data of the client until the deadline
+static bool http_receive_drain_wait (const int sock_fd, const struct timespec *deadline) {
+
+	struct pollfd descriptor = { sock_fd, POLLIN, 0 };
+	const int remaining = socket_deadline_remaining (deadline);
+
+	return (remaining > 0) && (poll (&descriptor, 1, remaining) > 0);
+
+}
+
 // reads the data that the client already sent, up to HTTP_RECEIVE_DRAIN_SIZE bytes
-// waiting tells if recv () waits for more data, with the socket's timeout
-static void http_receive_drain (const int sock_fd, const bool waiting) {
+// with a deadline it waits for more data until it passes
+static void http_receive_drain (const int sock_fd, const struct timespec *deadline) {
 
 	char buffer[HTTP_RECEIVE_DRAIN_BUFFER_SIZE];
-	const int flags = waiting ? 0 : MSG_DONTWAIT;
 
 	size_t drained = 0;
-	while (drained < HTTP_RECEIVE_DRAIN_SIZE) {
-		const ssize_t received = recv (sock_fd, buffer, sizeof (buffer), flags);
-		if (received <= 0) break;
+	bool draining = true;
+	while (draining && (drained < HTTP_RECEIVE_DRAIN_SIZE)) {
+		const ssize_t received = recv (sock_fd, buffer, sizeof (buffer), MSG_DONTWAIT);
 
-		drained += (size_t) received;
+		if (received > 0) drained += (size_t) received;
+
+		else {
+			draining = deadline && (received < 0) && ((errno == EAGAIN) || (errno == EWOULDBLOCK))
+				&& http_receive_drain_wait (sock_fd, deadline);
+		}
 	}
 
 }
@@ -1817,7 +1832,7 @@ u8 http_receive_drain_available (const int sock_fd) {
 	u8 retval = 1;
 
 	if (sock_fd > -1) {
-		http_receive_drain (sock_fd, false);
+		http_receive_drain (sock_fd, NULL);
 		retval = 0;
 	}
 
@@ -1828,7 +1843,7 @@ u8 http_receive_drain_available (const int sock_fd) {
 // closes the connection after its response was sent
 // the data that the client already sent is read first,
 // because a close () with unread data answers with a RST that can destroy the response
-// a rejected request waits a bit for the rest of its body
+// a rejected request waits for the rest of its body, up to HTTP_RECEIVE_DRAIN_TIMEOUT in total
 static void http_receive_close (
 	HttpReceive *http_receive, const bool rejected
 ) {
@@ -1839,11 +1854,10 @@ static void http_receive_close (
 	if (!http_receive->keep_alive && (sock_fd > -1)) {
 		(void) shutdown (sock_fd, SHUT_WR);
 
-		if (rejected) {
-			(void) sock_set_timeout (sock_fd, HTTP_RECEIVE_DRAIN_TIMEOUT);
-		}
+		struct timespec deadline;
+		socket_deadline_create (&deadline, HTTP_RECEIVE_DRAIN_TIMEOUT);
 
-		http_receive_drain (sock_fd, rejected);
+		http_receive_drain (sock_fd, rejected ? &deadline : NULL);
 
 		connection_end (connection);
 	}
