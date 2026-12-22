@@ -1269,7 +1269,8 @@ static u8 http_web_socket_deflate_decompress_end (
 		stream->avail_in = HTTP_WEB_SOCKET_DEFLATE_TAIL_SIZE;
 		retval = http_web_socket_deflate_decompress_run (deflate, stream, sink, sink_data);
 
-		if (!retval && !(stream->data_type & HTTP_WEB_SOCKET_DEFLATE_BLOCK_BOUNDARY)) {
+		// a last block that ends with the last byte of the tail is the empty block that ends a message too
+		if (!retval && !deflate->ended && !(stream->data_type & HTTP_WEB_SOCKET_DEFLATE_BLOCK_BOUNDARY)) {
 			retval = HTTP_WEB_SOCKET_INFLATE_INVALID;
 		}
 	}
