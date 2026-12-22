@@ -1458,7 +1458,10 @@ static bool http_receive_handle_static_authenticate (
 
 }
 
-// the request was authenticated in on_headers_complete with its static path
+static void http_receive_handle_dispatch (HttpReceive *http_receive);
+
+// the request was authenticated in on_headers_complete with its static path,
+// without a file it is answered like any other request to its path
 static void http_receive_handle_serve_file (HttpReceive *http_receive) {
 
 	char real_filename[PATH_MAX] = { 0 };
@@ -1485,10 +1488,7 @@ static void http_receive_handle_serve_file (HttpReceive *http_receive) {
 		);
 		#endif
 
-		http_receive_handle_catch_all (
-			http_receive->http_cerver,
-			http_receive, http_receive->request
-		);
+		http_receive_handle_dispatch (http_receive);
 	}
 
 }
