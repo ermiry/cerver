@@ -3034,7 +3034,8 @@ static bool http2_connection_loop (Http2Connection *connection, char *buffer) {
 	while (present && http2_connection_tick (connection)) {
 		if (!http2_connection_wait (connection)) continue;
 
-		const ssize_t received = socket_receive (connection->socket, buffer, HTTP2_CONNECTION_BUFFER_SIZE, 0);
+		// with TLS some bytes can bring no data: a read that waits for it would not let the deadlines be checked
+		const ssize_t received = socket_receive (connection->socket, buffer, HTTP2_CONNECTION_BUFFER_SIZE, MSG_DONTWAIT);
 
 		if (received > 0) {
 			CERVER_STATS_ADD (connection->cerver->stats->total_n_receives_done, 1);

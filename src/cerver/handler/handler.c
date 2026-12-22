@@ -2517,8 +2517,27 @@ static HandlerIdle cerver_receive_http_idle (CerverReceive *cr, HttpReceive *htt
 
 }
 
+// with TLS some bytes can bring no data (a part of a record, a key update), and they can arrive without an end: a read
+// that waits for data would never let its thread check the deadlines of the request. The thread waits here for the
+// bytes instead, as long as a recv () would, and the ones without data end the read as a signal does: with EINTR
+static ssize_t cerver_receive_http_read (
+	CerverReceive *cr, const HttpConnectionTimeouts *timeouts, char *buffer, const size_t buffer_size
+) {
+
+	ssize_t received = socket_receive (cr->socket, buffer, buffer_size, cr->socket->tls ? MSG_DONTWAIT : 0);
+
+	if (cr->socket->tls && (received < 0) && ((errno == EAGAIN) || (errno == EWOULDBLOCK))) {
+		struct pollfd descriptor = { cr->socket->sock_fd, POLLIN, 0 };
+
+		errno = poll (&descriptor, 1, (int) timeouts->applied_timeout) ? EINTR : EAGAIN;
+	}
+
+	return received;
+
+}
+
 static inline u8 cerver_receive_http_actual (
-	CerverReceive *cr, HttpReceive *http_receive,
+	CerverReceive *cr, HttpReceive *http_receive, const HttpConnectionTimeouts *timeouts,
 	char *buffer, const size_t buffer_size
 ) {
 
@@ -2526,7 +2545,7 @@ static inline u8 cerver_receive_http_actual (
 
 	HttpReceiveDiagnostics *diagnostics = &http_receive->diagnostics;
 
-	ssize_t rc = socket_receive (cr->socket, buffer, buffer_size, 0);
+	ssize_t rc = cerver_receive_http_read (cr, timeouts, buffer, buffer_size);
 
 	diagnostics->last_rc = rc;
 	diagnostics->last_errno = (rc < 0) ? errno : 0;
@@ -2666,7 +2685,7 @@ static bool cerver_receive_http_requests (
 			break;
 		}
 
-		if (cerver_receive_http_actual (cr, http_receive, buffer, buffer_size)) break;
+		if (cerver_receive_http_actual (cr, http_receive, &timeouts, buffer, buffer_size)) break;
 	}
 
 	// an idle connection or an expired deadline
