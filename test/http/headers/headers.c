@@ -3,6 +3,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include <cerver/http/headers/fields.h>
 #include <cerver/http/headers/header.h>
 
 #include "../../test.h"
@@ -271,6 +272,40 @@ static void test_http_header_type_by_string_hash (void) {
 
 }
 
+static void test_http_header_name_is_valid (void) {
+
+	char name[HTTP_HEADER_NAME_MAX + 1];
+	(void) memset (name, 'n', HTTP_HEADER_NAME_MAX + 1);
+
+	test_check_true (http_header_name_is_valid ("X-Custom_1", strlen ("X-Custom_1")));
+	test_check_true (http_header_name_is_valid (name, HTTP_HEADER_NAME_MAX));
+	test_check_false (http_header_name_is_valid (name, HTTP_HEADER_NAME_MAX + 1));
+
+	test_check_false (http_header_name_is_valid (NULL, 1));
+	test_check_false (http_header_name_is_valid ("", 0));
+	test_check_false (http_header_name_is_valid ("X Custom", strlen ("X Custom")));
+	test_check_false (http_header_name_is_valid ("X:Custom", strlen ("X:Custom")));
+	test_check_false (http_header_name_is_valid ("X\r\nCustom", strlen ("X\r\nCustom")));
+	test_check_false (http_header_name_is_valid ("X\0C", 3));
+
+}
+
+static void test_http_header_value_is_valid (void) {
+
+	test_check_true (http_header_value_is_valid ("", 0));
+	test_check_true (http_header_value_is_valid ("a value\twith \xc3\xb1", strlen ("a value\twith \xc3\xb1")));
+
+	test_check_false (http_header_value_is_valid (NULL, 0));
+	test_check_false (http_header_value_is_valid ("\rvalue", strlen ("\rvalue")));
+	test_check_false (http_header_value_is_valid ("va\nlue", strlen ("va\nlue")));
+	test_check_false (http_header_value_is_valid ("value\r\n", strlen ("value\r\n")));
+	test_check_false (http_header_value_is_valid ("va\0lue", 6));
+
+	// only the bytes of the value are read
+	test_check_true (http_header_value_is_valid ("value\r\n", strlen ("value")));
+
+}
+
 void http_tests_headers (void) {
 
 	(void) printf ("Testing HTTP headers...\n");
@@ -288,6 +323,10 @@ void http_tests_headers (void) {
 	test_http_response_header_set_with_type ();
 
 	test_http_header_print ();
+
+	test_http_header_name_is_valid ();
+
+	test_http_header_value_is_valid ();
 
 	(void) printf ("Done!\n");
 
