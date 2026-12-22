@@ -168,7 +168,7 @@ puede ocupar varias.
 | **L5.3** | 3.0b-16 | Los arreglos: el core de la 1.9.5, el multipart sin truncar, los headers instalados que eran internos (§4.5.6) | L5.2 |
 | **LO** | por definir | La optimización: lo que L4 y L5 dejaron para medir, y la decisión de la implementación de máximo rendimiento | L5.3 |
 | **L6a** | 3.0b-17 | SHA-1, SHA-256 y base64 propios, hecha (§4.6) | L0.2 |
-| **L6b** | después de la 3.0b-17 | Inflate, deflate y gzip propios (§4.6) | L0.2 |
+| **L6b** | 3.0b-18 | Inflate, deflate y gzip propios, hecha (§4.6) | L0.2 |
 | **L7** | 3.0b-19 | HPACK y HTTP/2 | L4, L5 |
 | **L8** | 3.0b-20 | TLS con el proveedor, sobre el ring | L4, LO |
 | **L9** | 3.0b-21 | WebSocket sobre el I/O nuevo | L4, L5 |
@@ -891,15 +891,29 @@ fuzzer `pipeline`).
 - Se cerró por corrección: la velocidad se midió solo como referencia (`benchmarks/competitors/`), y lo que falte
   contra aklomp y simdutf es de LO.
 
-**L6b, lo que falta:**
-- **Inflate y deflate propios (RFC 1951)**, con gzip (RFC 1952) para las respuestas y permessage-deflate (RFC 7692)
-  para WebSocket:
-  - con ventana y contexto por conexión;
-  - inflate con límite de salida contra las bombas.
-- **Las pruebas:** fuzz diferencial contra zlib, en las dos direcciones; los casos de autobahn 12.x y 13.x.
-- **Contra quién:** zlib, zlib-ng y libdeflate.
-- **Al cerrar:** zlib deja de ser una dependencia. Las filas de sha-2 y de fastbase64 ya salieron de `thirdparty.md`
-  (3.0b-17). **Queda la revisión de origen de todo el árbol** (§3): al auditar la 3.0b-17 se encontró que
+**L6b, hecho en la 3.0b-18:**
+- **Inflate y deflate propios (RFC 1951)**, con gzip (RFC 1952) y su CRC-32, en `include/cerver/compression/` y
+  `src/cerver/compression/`, públicos y en streaming: `cerver_inflate_*`, `cerver_deflate_*`, `cerver_gzip_*`.
+  - El inflate lee en cualquier partición de su entrada y de su salida, con su ventana (2^8 a 2^15) y con un
+    **límite de salida contra las bombas**: nunca escribe un byte más.
+  - El deflate tiene los niveles 0 a 9 (0 sin comprimir, 1 a 3 con la primera coincidencia, 4 a 9 esperando una
+    mejor), la ventana de 2^8 a 2^15, el nivel de memoria y los flushes `SYNC` y `FINISH`.
+- **Las respuestas con gzip y permessage-deflate (RFC 7692) lo usan en todo build**; `ZLIB=1` pone zlib en su
+  lugar. Cada conexión tiene su ventana y su contexto, del tamaño que se acordó, y un **presupuesto** de memoria
+  (`http_web_socket_deflate_budget_*`): al llenarse, el servidor responde con los parámetros que menos memoria
+  toman y después declina la extensión.
+- **Las pruebas:** las unitarias (`test/bin/compression`, con cada rechazo del formato y cada partición), las fallas
+  de memoria (`test/faults/compression.c`), los fuzzers `inflate`, `deflate`, `gzip` y `differential-deflate`
+  (contra zlib, en las dos direcciones), los mutantes y autobahn con sus casos 12.x y 13.x, con los dos backends.
+- Se cerró por corrección: la velocidad queda para LO.
+
+**L6, lo que falta:**
+- **Contra quién:** zlib, zlib-ng y libdeflate (LO), con el código en una tabla de dos niveles, SIMD y un CRC-32
+  más rápido.
+- La descompresión de los requests con `Content-Encoding: gzip` y de las respuestas del cliente HTTP, y la
+  degradación por presupuesto en el cliente de WebSocket.
+- **Al cerrar LO:** zlib deja de ser una opción del build. Las filas de sha-2 y de fastbase64 ya salieron de
+  `thirdparty.md` (3.0b-17). **Queda la revisión de origen de todo el árbol** (§3): al auditar la 3.0b-17 se encontró que
   `threads/bsem.c` viene de C-Thread-Pool (MIT) y que su aviso se había quitado en 2020; ya está en `thirdparty.md`.
   Se revisaron con la historia `threads/thpool.c` (vino de C-Thread-Pool y hoy está reescrito) y `collections/avl.c`
   y `collections/htab.c` (su origen no se pudo determinar; del árbol AVL sigue parte del código inicial). Falta el
