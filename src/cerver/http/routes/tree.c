@@ -9,6 +9,8 @@
 
 #include "cerver/collections/dlist.h"
 
+#include "cerver/core/listener.h"
+
 #include "cerver/http/core/http.h"
 #include "cerver/http/core/pool.h"
 #include "cerver/http/json/json.h"
@@ -125,6 +127,8 @@ static void http_route_settings_init (HttpRouteSettings *settings) {
 
 	settings->client_certificate = HTTP_CLIENT_CERTIFICATE_NONE;
 
+	settings->listener = CERVER_LISTENER_MAIN;
+
 	http_middlewares_init (&settings->middlewares);
 
 	http_web_socket_settings_init (&settings->web_socket);
@@ -232,6 +236,8 @@ static void http_route_settings_inherit (
 	}
 
 	if (missing & HTTP_ROUTE_SETTING_CLIENT_CERTIFICATE) resolved->client_certificate = source->client_certificate;
+
+	if (missing & HTTP_ROUTE_SETTING_LISTENER) resolved->listener = source->listener;
 
 	resolved->set |= missing;
 
@@ -1084,6 +1090,17 @@ void http_group_set_pool (
 			group->tree, "group \"%s\" - the name of its pool is too long",
 			group->prefix ? group->prefix->str : http_tree_empty_path
 		);
+	}
+
+}
+
+void http_group_set_listener (
+	HttpGroup *group, const u32 listener_id
+) {
+
+	if (group) {
+		group->settings.listener = listener_id;
+		group->settings.set |= HTTP_ROUTE_SETTING_LISTENER;
 	}
 
 }

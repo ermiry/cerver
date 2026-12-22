@@ -171,6 +171,8 @@ CERVER_PUBLIC const char *http_trailing_slash_description (
  * @since 2.1b-22
  */
 #define HTTP_ROUTE_SETTING_CLIENT_CERTIFICATE		(1 << 11)
+/** @brief The listener was set. */
+#define HTTP_ROUTE_SETTING_LISTENER					(1 << 12)
 
 /**
  * @brief The X-macro table of what an endpoint asks of the certificate of the client (mTLS): the number, the name and
@@ -280,6 +282,9 @@ struct _HttpRouteSettings {
 
 	/** @brief The settings of the connections of a WebSocket endpoint (HTTP_ROUTE_MODIFIER_WEB_SOCKET), each one inherited on its own. */
 	HttpWebSocketSettings web_socket;
+
+	/** @brief The only listener that serves the routes, every listener serves them when it was not set. */
+	u32 listener;
 
 };
 
@@ -904,6 +909,34 @@ CERVER_EXPORT void http_group_set_client_certificate (
  */
 CERVER_EXPORT void http_group_set_pool (
 	HttpGroup *group, const char *name
+);
+
+/**
+ * @brief Serves the endpoints of a group and of its subgroups only in one listener of the cerver.
+ *
+ * By default they are served in every listener. The nearest group that set a listener is the one that counts.
+ *
+ * In any other listener the routes do not exist: when it does not serve any method of a path, another route that matches
+ * the path is used (a param or a wildcard), and without one the request is answered with 404, before its authentication
+ * and also for OPTIONS. The 404 is the one of http_cerver_set_not_found_route () when it was set, never the catch all
+ * route. When it serves other methods of the path, a hidden one is answered like a method without a handler: 405 with
+ * http_cerver_set_method_not_allowed (), 404 without it. The Allow header only has the methods that the listener serves.
+ *
+ * @param[in,out] group the group
+ * @param[in] listener_id the listener, the id that cerver_listener_add () set or CERVER_LISTENER_MAIN; the cerver does
+ * not start if it does not exist
+ * @note There is only one tree of routes: the same method of a path can not have a handler in each listener.
+ * @note The static paths and the routes of the first routes API are served in every listener, but a route of the first
+ * API is not added when a group has its same method and path.
+ * @note Add the listener before http_cerver_routes_compile (): its errors are not removed by another call.
+ * @note A path without any route is answered by the catch all route, so a client can tell it from a hidden one; with
+ * http_cerver_set_not_found_route () both have the same answer.
+ * @warning The admin routes are served in the listener of the first top level group, but in every listener when the
+ * cerver has routes of the first routes API.
+ * @since 2.0b-83
+ */
+CERVER_EXPORT void http_group_set_listener (
+	HttpGroup *group, const u32 listener_id
 );
 
 /**
