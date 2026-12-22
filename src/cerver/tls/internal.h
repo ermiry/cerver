@@ -45,6 +45,13 @@ extern "C" {
 /** @internal @brief A sender encrypts up to these bytes before it sends them: 2^16. */
 #define TLS_OUTPUT_FLUSH_MARK				65536
 
+/**
+ * @internal
+ * @brief The bytes that the provider can answer by itself (key updates, alerts) while the peer does not read them, a
+ * connection that passes them fails.
+ */
+#define TLS_OUTPUT_ANSWERS_MAX				65536
+
 /** @internal @brief The bytes that a file is read in to be encrypted: 2^16. */
 #define TLS_FILE_BUFFER_SIZE				65536
 
@@ -213,6 +220,8 @@ struct _TlsConnection {
 	u64 output_appended;
 	/** @internal @brief The bytes of the output that were sent since the connection started. */
 	u64 output_sent;
+	/** @internal @brief The bytes that the provider wrote by itself while it read, at most the ones of the output that wait. */
+	u64 output_answers;
 
 	/** @internal @brief The early data that was read in the handshake and not taken yet. */
 	TlsBuffer early;

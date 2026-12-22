@@ -868,6 +868,22 @@ size_t tls_connection_take_early (
 
 }
 
+// what the provider answers by itself waits in the output while the peer does not read, and the records that ask for it
+// can arrive without an end; returns false when the connection fails for it, with the mutex held
+static bool tls_connection_answers_fit (TlsConnection *connection, const u64 answers) {
+
+	// the ones that were sent do not count: they are never more than what waits
+	const u64 waiting = (u64) tls_buffer_used (&connection->output);
+	connection->output_answers += answers;
+	if (connection->output_answers > waiting) connection->output_answers = waiting;
+
+	const bool fit = (connection->output_answers <= TLS_OUTPUT_ANSWERS_MAX);
+	if (!fit) connection->failed = true;
+
+	return fit;
+
+}
+
 // one decryption with the mutex held; what the provider wrote while it read (an alert, a ticket, a key update)
 // is sent if the socket takes it now, the rest waits for the next send
 static CryptoTlsResult tls_connection_receive_step (
@@ -888,12 +904,16 @@ static CryptoTlsResult tls_connection_receive_step (
 	}
 
 	else if (!connection->failed) {
+		const u64 appended = connection->output_appended;
 		result = cerver_crypto_provider_tls_session_read (connection->session, buffer, size, read);
+		const u64 answers = connection->output_appended - appended;
 
 		if (result == CRYPTO_TLS_RESULT_CLOSED) connection->received_close = true;
 		else if (result == CRYPTO_TLS_RESULT_FAILED) connection->failed = true;
 
 		(void) tls_connection_output_send_once (connection);
+
+		if (!tls_connection_answers_fit (connection, answers)) result = CRYPTO_TLS_RESULT_FAILED;
 	}
 
 	(void) pthread_mutex_unlock (&connection->mutex);
