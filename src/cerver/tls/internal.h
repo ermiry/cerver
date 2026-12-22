@@ -290,6 +290,14 @@ typedef struct _CerverTls {
 
 	/** @internal @brief Guards the context while it is replaced. */
 	pthread_mutex_t mutex;
+	/**
+	 * @internal
+	 * @brief Only one reload reads the files at a time, so one that started before never replaces the certificates of a
+	 * later one. No handshake waits for it, and it is not held while an OCSP responder is asked.
+	 *
+	 * @since 2.1b-30
+	 */
+	pthread_mutex_t reload_mutex;
 	/** @internal @brief The context of the new connections. */
 	CryptoTlsContext *context;
 

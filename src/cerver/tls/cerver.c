@@ -89,6 +89,7 @@ static CerverTls *cerver_tls_create (TlsSettings *settings) {
 		tls->reload_debounce_milliseconds = TLS_RELOAD_DEBOUNCE_MILLISECONDS_DEFAULT;
 
 		(void) pthread_mutex_init (&tls->mutex, NULL);
+		(void) pthread_mutex_init (&tls->reload_mutex, NULL);
 	}
 
 	return tls;
@@ -103,6 +104,7 @@ void cerver_tls_delete (void *tls_ptr) {
 		tls_settings_delete (tls->settings);
 
 		(void) pthread_mutex_destroy (&tls->mutex);
+		(void) pthread_mutex_destroy (&tls->reload_mutex);
 
 		free (tls);
 	}
@@ -354,19 +356,18 @@ static CryptoTlsContext *cerver_tls_context_get (CerverTls *tls) {
 }
 
 // the new context replaces the current one: the connections that are alive keep their reference to the previous one
+// takes the reference of the caller, that can not use the context afterwards: another reload can release it
 static void cerver_tls_context_set (CerverTls *tls, CryptoTlsContext *context) {
+
+	const i64 expiry = cerver_crypto_provider_tls_context_expiry_seconds (context);
 
 	(void) pthread_mutex_lock (&tls->mutex);
 	CryptoTlsContext *previous = tls->context;
 	tls->context = context;
+	__atomic_store_n (&tls->counters.stats.certificate_expiry_seconds, expiry, __ATOMIC_RELAXED);
 	(void) pthread_mutex_unlock (&tls->mutex);
 
 	cerver_crypto_provider_tls_context_release (previous);
-
-	__atomic_store_n (
-		&tls->counters.stats.certificate_expiry_seconds,
-		cerver_crypto_provider_tls_context_expiry_seconds (context), __ATOMIC_RELAXED
-	);
 
 }
 
@@ -436,32 +437,54 @@ static CryptoTlsContext *cerver_tls_context_build (const Cerver *cerver, CerverT
 
 }
 
-// reads the files of a TLS again, returns 0 on success, 1 when its previous certificates were kept
-static u8 cerver_tls_context_reload (Cerver *cerver, CerverTls *tls) {
+// asks for the OCSP answers of a context, it can take the seconds of the responder
+// returns the seconds until the next time, 0 when there is none
+static time_t cerver_tls_ocsp_refresh (CerverTls *tls, CryptoTlsContext *context) {
 
-	u8 retval = 1;
+	time_t next = 0;
+	const u8 result = cerver_crypto_provider_tls_context_refresh_ocsp (context, &next);
+	if (!result) tls_counter_add (&tls->counters.stats.ocsp_refreshes, 1);
+	else if (result == 1) tls_counter_add (&tls->counters.stats.ocsp_failures, 1);
+
+	return next;
+
+}
+
+// reads the files and gives the new certificates to the new connections, one reload at a time
+// returns the new context with a reference for the caller, NULL when the previous certificates were kept
+static CryptoTlsContext *cerver_tls_context_replace (const Cerver *cerver, CerverTls *tls) {
+
+	(void) pthread_mutex_lock (&tls->reload_mutex);
 
 	tls_counter_add (&tls->counters.stats.reloads, 1);
 
 	CryptoTlsContext *context = cerver_tls_context_build (cerver, tls);
-	if (context) {
-		cerver_tls_context_set (tls, context);
+	if (context) cerver_tls_context_set (tls, cerver_crypto_provider_tls_context_reference (context));
+	else tls_counter_add (&tls->counters.stats.reload_failures, 1);
 
-		time_t next = 0;
-		const u8 stapled = cerver_crypto_provider_tls_context_refresh_ocsp (context, &next);
-		if (!stapled) tls_counter_add (&tls->counters.stats.ocsp_refreshes, 1);
-		else if (stapled == 1) tls_counter_add (&tls->counters.stats.ocsp_failures, 1);
+	(void) pthread_mutex_unlock (&tls->reload_mutex);
+
+	return context;
+
+}
+
+// returns 0 on success, 1 when the previous certificates were kept
+static u8 cerver_tls_context_reload (Cerver *cerver, CerverTls *tls) {
+
+	CryptoTlsContext *context = cerver_tls_context_replace (cerver, tls);
+	if (context) {
+		// without the mutex: another reload does not wait for the responder
+		(void) cerver_tls_ocsp_refresh (tls, context);
+		cerver_crypto_provider_tls_context_release (context);
 
 		cerver_log_success ("Cerver %s%s reloaded its certificates", cerver->info->name, tls->label);
-		retval = 0;
 	}
 
 	else {
-		tls_counter_add (&tls->counters.stats.reload_failures, 1);
 		cerver_log_warning ("Cerver %s%s kept its previous certificates", cerver->info->name, tls->label);
 	}
 
-	return retval;
+	return context ? 0 : 1;
 
 }
 
@@ -745,10 +768,7 @@ static void cerver_tls_maintenance_ocsp (CerverTlsMaintenance *maintenance) {
 
 	CryptoTlsContext *context = cerver_tls_context_get (tls);
 
-	time_t next = 0;
-	const u8 result = cerver_crypto_provider_tls_context_refresh_ocsp (context, &next);
-	if (!result) tls_counter_add (&tls->counters.stats.ocsp_refreshes, 1);
-	else if (result == 1) tls_counter_add (&tls->counters.stats.ocsp_failures, 1);
+	const time_t next = cerver_tls_ocsp_refresh (tls, context);
 
 	maintenance->ocsp_at = next ? (time (NULL) + next) : 0;
 

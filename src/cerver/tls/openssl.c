@@ -873,13 +873,18 @@ static bool crypto_tls_ocsp_refresh_certificate (CryptoTlsContext *context, Cryp
 }
 
 // the seconds until an answer is renewed: half of what is left of it
-static time_t crypto_tls_ocsp_renew_seconds (const CryptoTlsCertificate *certificate, const time_t now) {
+static time_t crypto_tls_ocsp_renew_seconds (
+	CryptoTlsContext *context, const CryptoTlsCertificate *certificate, const time_t now
+) {
 
 	time_t seconds = CRYPTO_TLS_OCSP_DEFAULT_SECONDS;
 
-	if (certificate->ocsp_next_update > now) {
-		seconds = (certificate->ocsp_next_update - now) / CRYPTO_TLS_OCSP_RENEW_DIVISOR;
-	}
+	// a reload can refresh the same context
+	(void) pthread_mutex_lock (&context->mutex);
+	const time_t next_update = certificate->ocsp_next_update;
+	(void) pthread_mutex_unlock (&context->mutex);
+
+	if (next_update > now) seconds = (next_update - now) / CRYPTO_TLS_OCSP_RENEW_DIVISOR;
 
 	return (seconds < CRYPTO_TLS_OCSP_RETRY_SECONDS) ? CRYPTO_TLS_OCSP_RETRY_SECONDS : seconds;
 
@@ -904,7 +909,7 @@ u8 cerver_crypto_provider_tls_context_refresh_ocsp (
 			if (!refreshed) retval = 1;
 
 			const time_t seconds = refreshed ?
-				crypto_tls_ocsp_renew_seconds (certificate, now) : CRYPTO_TLS_OCSP_RETRY_SECONDS;
+				crypto_tls_ocsp_renew_seconds (context, certificate, now) : CRYPTO_TLS_OCSP_RETRY_SECONDS;
 
 			if (!next || (seconds < next)) next = seconds;
 		}
