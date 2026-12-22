@@ -165,6 +165,8 @@ void cerver_stop_request (Cerver *cerver) {
 			(void) shutdown (sock, SHUT_RDWR);
 		}
 
+		cerver_listeners_shutdown (cerver);
+
 		cerver_stop_wake_threads (cerver);
 	}
 
@@ -203,6 +205,8 @@ void cerver_close_socket (Cerver *cerver) {
 
 		cerver->sock = -1;
 	}
+
+	cerver_listeners_close (cerver);
 
 }
 

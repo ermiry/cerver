@@ -487,6 +487,23 @@ CERVER_EXPORT unsigned int thpool_drain (
 );
 
 /**
+ * @brief Works like thpool_drain (), but waits until a deadline.
+ *
+ * With a deadline that has already passed it does not wait: it stops accepting jobs, rejects the ones that are
+ * still queued and returns whether the thpool was idle.
+ *
+ * @param[in,out] thpool the thpool
+ * @param[in] run_queued true to run the queued jobs
+ * @param[in] deadline the time of CLOCK_MONOTONIC when the wait ends, NULL waits until every job has finished
+ * @retval 0 every job finished, or the thpool is NULL
+ * @retval 1 some jobs were queued or running at the deadline; one that is not a valid time is taken as already passed
+ * @since 1.9.6
+ */
+CERVER_EXPORT unsigned int thpool_drain_until (
+	Thpool *thpool, bool run_queued, const struct timespec *deadline
+);
+
+/**
  * @brief Stops the threads after their current job, rejects every job that is still queued and deletes the thpool.
  *
  * @param[in] thpool the thpool, invalid after the call; it can be NULL
