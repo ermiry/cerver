@@ -340,7 +340,7 @@ CERVER_EXPORT void cerver_http_endpoint_set_etag (
  * @brief Sets whether the responses of an endpoint are compressed with gzip when the request accepts it.
  *
  * @param[in,out] endpoint the endpoint
- * @param[in] compression true to enable it, it only compresses when cerver was compiled with zlib
+ * @param[in] compression true to enable it
  */
 CERVER_EXPORT void cerver_http_endpoint_set_compression (
 	CerverHttpEndpoint *endpoint, const bool compression

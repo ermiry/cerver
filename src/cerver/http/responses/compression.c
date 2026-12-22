@@ -11,6 +11,8 @@
 
 #include "cerver/collections/arena.h"
 
+#include "cerver/compression/gzip.h"
+
 #include "cerver/http/responses/compression.h"
 
 static const char cerver_http_compression_gzip_name[] = { HTTP_COMPRESSION_ENCODING };
@@ -50,13 +52,10 @@ static const size_t cerver_http_compression_n_type_suffixes = 2;
 
 static const char cerver_http_compression_type_parameters_separator = ';';
 
+// cerver compresses with its own code, and with zlib when it was built with it
 bool cerver_http_compression_available (void) {
 
-	#ifdef CERVER_ZLIB
 	return true;
-	#else
-	return false;
-	#endif
 
 }
 
@@ -292,14 +291,19 @@ bool cerver_http_compression_gzip (
 	void **compressed, size_t *compressed_length
 ) {
 
-	(void) arena;
-	(void) data;
-	(void) length;
-	(void) level;
-	(void) compressed;
-	(void) compressed_length;
+	bool done = false;
 
-	return false;
+	if (arena && data && length && compressed && compressed_length) {
+		const size_t bound = cerver_gzip_bound (length);
+
+		void *output = arena_alloc (arena, bound);
+		if (output && cerver_gzip_compress (data, length, level, output, bound, compressed_length)) {
+			*compressed = output;
+			done = true;
+		}
+	}
+
+	return done;
 
 }
 
