@@ -59,3 +59,33 @@ gcc $FLAGS $SOURCE/multipart/cerver.c $OUTPUT/multipart.o $OUTPUT/measure.o -o $
 
 gcc $FLAGS -I "$COMPETITORS/multipart" $SOURCE/multipart/legacy.c "$COMPETITORS/multipart/multipart_parser.c" \
 	$OUTPUT/multipart.o $OUTPUT/measure.o -o $OUTPUT/multipart-legacy
+
+gcc $FLAGS -c $SOURCE/base64/driver.c -o $OUTPUT/base64.o
+
+gcc $FLAGS $SOURCE/base64/cerver.c $OUTPUT/base64.o $OUTPUT/measure.o -o $OUTPUT/base64-cerver $CERVER
+
+gcc $FLAGS -D BASE64_CERVER_SCALAR $SOURCE/base64/cerver.c $OUTPUT/base64.o $OUTPUT/measure.o \
+	-o $OUTPUT/base64-cerver-scalar $CERVER
+
+gcc $FLAGS -I "$COMPETITORS/legacy/include" -I ./include $SOURCE/base64/legacy.c \
+	"$COMPETITORS/legacy/src/cerver/utils/base64.c" $OUTPUT/base64.o $OUTPUT/measure.o -o $OUTPUT/base64-legacy
+
+gcc $FLAGS $SOURCE/base64/openssl.c $OUTPUT/base64.o $OUTPUT/measure.o -o $OUTPUT/base64-openssl -l crypto
+
+gcc $FLAGS -I "$COMPETITORS/aklomp/include" $SOURCE/base64/aklomp.c $OUTPUT/base64.o $OUTPUT/measure.o \
+	-o $OUTPUT/base64-aklomp -L "$COMPETITORS/aklomp/lib" -l:libbase64.a
+
+g++ $FLAGS -std=c++17 -I "$COMPETITORS/simdutf/include" $SOURCE/base64/simdutf.cpp $OUTPUT/base64.o $OUTPUT/measure.o \
+	-o $OUTPUT/base64-simdutf -L "$COMPETITORS/simdutf/lib" -l:libsimdutf.a
+
+gcc $FLAGS -c $SOURCE/hash/driver.c -o $OUTPUT/hash.o
+
+gcc $FLAGS $SOURCE/hash/cerver.c $OUTPUT/hash.o $OUTPUT/measure.o -o $OUTPUT/hash-cerver $CERVER
+
+gcc $FLAGS -D HASH_CERVER_SCALAR $SOURCE/hash/cerver.c $OUTPUT/hash.o $OUTPUT/measure.o \
+	-o $OUTPUT/hash-cerver-scalar $CERVER
+
+gcc $FLAGS -I "$COMPETITORS/legacy/include" -I ./include $SOURCE/hash/legacy.c \
+	"$COMPETITORS/legacy/src/cerver/utils/sha256.c" $OUTPUT/hash.o $OUTPUT/measure.o -o $OUTPUT/hash-legacy
+
+gcc $FLAGS $SOURCE/hash/openssl.c $OUTPUT/hash.o $OUTPUT/measure.o -o $OUTPUT/hash-openssl -l crypto
