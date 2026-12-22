@@ -93,6 +93,32 @@ static void event_wheel_unlink (EventWheel *wheel, EventTimer *timer) {
 
 }
 
+// a timer that expired waits here until it is reported, out of its slot
+static void event_wheel_expired_link (EventWheel *wheel, EventTimer *timer) {
+
+	timer->previous = NULL;
+	timer->next = wheel->expired;
+	if (wheel->expired) wheel->expired->previous = timer;
+	wheel->expired = timer;
+
+	timer->expiring = true;
+
+}
+
+static void event_wheel_expired_unlink (EventWheel *wheel, EventTimer *timer) {
+
+	if (timer->previous) timer->previous->next = timer->next;
+	else wheel->expired = timer->next;
+
+	if (timer->next) timer->next->previous = timer->previous;
+
+	timer->next = NULL;
+	timer->previous = NULL;
+
+	timer->expiring = false;
+
+}
+
 #pragma endregion
 
 #pragma region timers
@@ -104,6 +130,7 @@ void event_wheel_init (EventWheel *wheel, const u64 now) {
 
 		wheel->tick = now / EVENT_WHEEL_TICK;
 		wheel->armed = 0;
+		wheel->expired = NULL;
 	}
 
 }
@@ -112,6 +139,7 @@ void event_wheel_add (EventWheel *wheel, EventTimer *timer, const u64 deadline) 
 
 	if (wheel && timer) {
 		if (timer->armed) event_wheel_unlink (wheel, timer);
+		else if (timer->expiring) event_wheel_expired_unlink (wheel, timer);
 
 		// a deadline that already passed expires with the next tick,
 		// it is kept as the start of that tick so its slot is the one that is searched to remove it
@@ -127,8 +155,11 @@ void event_wheel_add (EventWheel *wheel, EventTimer *timer, const u64 deadline) 
 
 void event_wheel_remove (EventWheel *wheel, EventTimer *timer) {
 
-	if (wheel && timer && timer->armed) {
-		event_wheel_unlink (wheel, timer);
+	if (wheel && timer) {
+		if (timer->armed) event_wheel_unlink (wheel, timer);
+
+		// it expired with the timer that is being reported: its owner does not hear of it anymore
+		else if (timer->expiring) event_wheel_expired_unlink (wheel, timer);
 	}
 
 }
@@ -137,11 +168,8 @@ void event_wheel_remove (EventWheel *wheel, EventTimer *timer) {
 
 #pragma region advance
 
-// takes out of a slot the timers of the tick, the ones of a later turn stay
-// returns them linked by next
-static EventTimer *event_wheel_take_expired (EventWheel *wheel, const u64 tick) {
-
-	EventTimer *expired = NULL;
+// takes out of a slot the timers of the tick, the ones of a later turn stay: they wait in the wheel to be reported
+static void event_wheel_take_expired (EventWheel *wheel, const u64 tick) {
 
 	EventTimer *timer = wheel->slots[tick % EVENT_WHEEL_SLOTS];
 	while (timer) {
@@ -150,28 +178,27 @@ static EventTimer *event_wheel_take_expired (EventWheel *wheel, const u64 tick) 
 		if (event_wheel_deadline_tick (timer->deadline) <= tick) {
 			event_wheel_unlink (wheel, timer);
 
-			timer->next = expired;
-			expired = timer;
+			event_wheel_expired_link (wheel, timer);
 		}
 
 		timer = next;
 	}
 
-	return expired;
-
 }
 
-// the timers are out of the wheel before they are reported, so a callback can arm its timer again
+// the timers are out of their slots before they are reported, so a callback can arm its timer again; the ones
+// that wait to be reported are still of the wheel, so a callback can also remove the timer of another owner
+// that it ends: that timer is not reported
 static unsigned int event_wheel_report (
-	EventTimer *expired, const EventTimerExpired callback, void *args
+	EventWheel *wheel, const EventTimerExpired callback, void *args
 ) {
 
 	unsigned int count = 0;
 
-	while (expired) {
-		EventTimer *timer = expired;
-		expired = timer->next;
-		timer->next = NULL;
+	while (wheel->expired) {
+		EventTimer *timer = wheel->expired;
+
+		event_wheel_expired_unlink (wheel, timer);
 
 		if (callback) callback (timer, args);
 
@@ -201,9 +228,9 @@ unsigned int event_wheel_advance (
 			wheel->tick = tick;
 
 			if (wheel->armed) {
-				count += event_wheel_report (
-					event_wheel_take_expired (wheel, tick), expired, args
-				);
+				event_wheel_take_expired (wheel, tick);
+
+				count += event_wheel_report (wheel, expired, args);
 			}
 		}
 	}

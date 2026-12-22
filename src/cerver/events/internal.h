@@ -386,6 +386,8 @@ typedef struct EventTimer {
 	u64 deadline;
 	/** @internal @brief The timer is in the wheel. */
 	bool armed;
+	/** @internal @brief The timer expired and the wheel has not reported it yet: it is out of its slot. */
+	bool expiring;
 	/** @internal @brief The owner of the timer. */
 	void *owner;
 	/**
@@ -410,6 +412,8 @@ typedef struct EventWheel {
 	u64 tick;
 	/** @internal @brief The timers that are armed. */
 	unsigned int armed;
+	/** @internal @brief The timers that expired and wait to be reported, a callback can remove them. */
+	EventTimer *expired;
 
 } EventWheel;
 
