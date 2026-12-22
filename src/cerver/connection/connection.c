@@ -26,6 +26,7 @@
 #include "cerver/connection/internal.h"
 #include "cerver/connection/update.h"
 #include "cerver/core/cerver.h"
+#include "cerver/core/listener.h"
 #include "cerver/core/report.h"
 #include "cerver/handler/handler.h"
 #include "cerver/handler/receive.h"
@@ -187,6 +188,8 @@ Connection *connection_new (void) {
 		connection->mutex = NULL;
 
 		connection->recycle_next = NULL;
+
+		connection->listener = CERVER_LISTENER_MAIN;
 	}
 
 	return connection;
@@ -452,6 +455,13 @@ void connection_set_receive_buffer_size (Connection *connection, u32 size) {
 void connection_set_update_timeout (Connection *connection, u32 timeout) {
 
 	if (connection) connection->update_timeout = timeout;
+
+}
+
+// returns the id of the listener that accepted the connection
+u32 connection_get_listener (const Connection *connection) {
+
+	return connection ? connection->listener : CERVER_LISTENER_MAIN;
 
 }
 
