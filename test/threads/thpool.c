@@ -40,6 +40,14 @@
 #define THPOOL_DRAIN_TIMEOUT			8
 #define THPOOL_DRAIN_SHORT_TIMEOUT		1
 
+#define THPOOL_TEST_MILLISECONDS_PER_SECOND			1000L
+#define THPOOL_TEST_NANOSECONDS_PER_MILLISECOND		1000000L
+#define THPOOL_TEST_NANOSECONDS_PER_SECOND			1000000000L
+
+// less than the second that is the smallest timeout of thpool_drain ()
+#define THPOOL_TEST_DEADLINE			128L
+#define THPOOL_TEST_DEADLINE_MARGIN		512L
+
 // 2^24 ns
 #define THPOOL_TEST_SHORT_SLEEP			16777216L
 
@@ -709,6 +717,126 @@ static void test_thpool_drain_timeout (void) {
 
 }
 
+// a deadline from now, a negative one has already passed
+static struct timespec thpool_test_deadline (const long milliseconds) {
+
+	struct timespec deadline;
+	(void) clock_gettime (CLOCK_MONOTONIC, &deadline);
+
+	deadline.tv_sec += (time_t) (milliseconds / THPOOL_TEST_MILLISECONDS_PER_SECOND);
+	deadline.tv_nsec += (milliseconds % THPOOL_TEST_MILLISECONDS_PER_SECOND) * THPOOL_TEST_NANOSECONDS_PER_MILLISECOND;
+
+	if (deadline.tv_nsec >= THPOOL_TEST_NANOSECONDS_PER_SECOND) {
+		deadline.tv_sec += 1;
+		deadline.tv_nsec -= THPOOL_TEST_NANOSECONDS_PER_SECOND;
+	}
+
+	else if (deadline.tv_nsec < 0) {
+		deadline.tv_sec -= 1;
+		deadline.tv_nsec += THPOOL_TEST_NANOSECONDS_PER_SECOND;
+	}
+
+	return deadline;
+
+}
+
+static long thpool_test_milliseconds_since (const struct timespec *start) {
+
+	struct timespec now;
+	(void) clock_gettime (CLOCK_MONOTONIC, &now);
+
+	return ((long) (now.tv_sec - start->tv_sec) * THPOOL_TEST_MILLISECONDS_PER_SECOND)
+		+ ((now.tv_nsec - start->tv_nsec) / THPOOL_TEST_NANOSECONDS_PER_MILLISECOND);
+
+}
+
+// drains a thpool with its threads and its queue full, whose jobs do not end before the deadline
+// returns the milliseconds of the drain
+static long thpool_test_drain_until_full (
+	const bool run_queued, const struct timespec *deadline
+) {
+
+	Thpool *thpool = thpool_test_create_small ();
+
+	ThpoolTestGate gate;
+	thpool_test_gate_init (&gate);
+
+	thpool_test_fill (thpool, &gate);
+
+	const struct timespec start = thpool_test_deadline (0);
+	test_check_unsigned_eq (thpool_drain_until (thpool, run_queued, deadline), 1, NULL);
+	const long elapsed = thpool_test_milliseconds_since (&start);
+
+	test_check_unsigned_eq (thpool_test_counter_get (&gate.rejected), THPOOL_SMALL_QUEUE, NULL);
+	test_check_unsigned_eq (thpool_get_queued (thpool), 0, NULL);
+	test_check_unsigned_eq (thpool_get_num_threads_working (thpool), THPOOL_SMALL_THREADS, NULL);
+	test_check_int_eq (thpool_add_work (thpool, thpool_test_sleep_work, NULL), 1, NULL);
+
+	thpool_test_gate_open (&gate);
+	thpool_destroy (thpool);
+
+	test_check_unsigned_eq (thpool_test_counter_get (&gate.ran), THPOOL_SMALL_THREADS, NULL);
+
+	thpool_test_gate_end (&gate);
+
+	return elapsed;
+
+}
+
+// the wait ends in the deadline, with more precision than the seconds of thpool_drain ()
+static void test_thpool_drain_until_deadline (void) {
+
+	const struct timespec deadline = thpool_test_deadline (THPOOL_TEST_DEADLINE);
+
+	(void) thpool_test_drain_until_full (true, &deadline);
+
+	test_check (thpool_test_milliseconds_since (&deadline) >= 0, "the drain ended before its deadline");
+	test_check (
+		thpool_test_milliseconds_since (&deadline) < (THPOOL_TEST_DEADLINE_MARGIN * test_time_scale ()),
+		"the drain did not end in its deadline"
+	);
+
+}
+
+// a deadline that passed, or that is not valid, does not wait and rejects the queued jobs
+static void test_thpool_drain_until_passed (void) {
+
+	const struct timespec passed = thpool_test_deadline (-THPOOL_TEST_DEADLINE);
+	struct timespec invalid = thpool_test_deadline (THPOOL_TEST_DEADLINE);
+	invalid.tv_nsec = THPOOL_TEST_NANOSECONDS_PER_SECOND;
+
+	const long margin = THPOOL_TEST_DEADLINE_MARGIN * test_time_scale ();
+	test_check (thpool_test_drain_until_full (true, &passed) < margin, "a passed deadline waited");
+	test_check (thpool_test_drain_until_full (false, &passed) < margin, "a passed deadline waited");
+	test_check (thpool_test_drain_until_full (true, &invalid) < margin, "an invalid deadline waited");
+
+}
+
+// an idle thpool is drained also when the deadline passed, and without one the drain waits for every job
+static void test_thpool_drain_until_idle (void) {
+
+	const struct timespec passed = thpool_test_deadline (-THPOOL_TEST_DEADLINE);
+
+	Thpool *thpool = thpool_create (THPOOL_SMALL_THREADS);
+	test_check_unsigned_eq (thpool_set_queue_size (thpool, THPOOL_DRAIN_JOBS), 0, NULL);
+	test_check_unsigned_eq (thpool_init (thpool), 0, NULL);
+
+	unsigned int counter = 0;
+	for (unsigned int i = 0; i < THPOOL_DRAIN_JOBS; i++) {
+		test_check_int_eq (thpool_add_work (thpool, thpool_test_sleep_work, &counter), 0, NULL);
+	}
+
+	test_check_unsigned_eq (thpool_drain_until (thpool, true, NULL), 0, NULL);
+	test_check_unsigned_eq (thpool_test_counter_get (&counter), THPOOL_DRAIN_JOBS, NULL);
+
+	test_check_unsigned_eq (thpool_drain_until (thpool, true, &passed), 0, NULL);
+
+	thpool_destroy (thpool);
+
+	test_check_unsigned_eq (thpool_drain_until (NULL, true, &passed), 0, NULL);
+
+}
+
 static void thpool_test_free_args (void *args) {
 
 	free (args);
@@ -1102,6 +1230,9 @@ void threads_tests_thpool (void) {
 	test_thpool_drain_run ();
 	test_thpool_drain_reject ();
 	test_thpool_drain_timeout ();
+	test_thpool_drain_until_deadline ();
+	test_thpool_drain_until_passed ();
+	test_thpool_drain_until_idle ();
 	test_thpool_stats_bucket ();
 	test_thpool_stats_counts ();
 	test_thpool_stats_times ();
