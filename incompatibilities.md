@@ -3,6 +3,45 @@
 The changes of each version that can break code, binaries or peers built with the version before it, the newest first.
 Unlike `CHANGELOG.md`, which only has the current version, every entry stays here.
 
+## 3.0b-18 (from 3.0b-17)
+
+L6b of `roadmap.md`: cerver has its own inflate, deflate and gzip (`cerver/compression/compression.h`), and the
+gzip of the responses and permessage-deflate use them. What changes for code of the 3.0b-17:
+
+- **Every build compresses:** `cerver_http_compression_available ()` and `http_web_socket_deflate_available ()`
+  always return true. A build without `ZLIB=1` did not compress anything; now it compresses the responses of the
+  endpoints that have the compression enabled, and it offers and accepts permessage-deflate when its options are
+  enabled. `ZLIB=1` only chooses zlib instead of the code of cerver for those two uses; the module is always built.
+- **The bytes of a compressed response or message are not the ones of zlib** in a build without `ZLIB=1`: they
+  decompress to the same content, but a test that compares the compressed bytes can fail.
+- **permessage-deflate with a window of 2^8:** the compressor of cerver takes it, so an offer with
+  `server_max_window_bits=8` is accepted and a response with `client_max_window_bits=8` is valid; with zlib both
+  are still declined. `HTTP_WEB_SOCKET_DEFLATE_MIN_COMPRESSION_BITS` (9) is the smallest window only with zlib.
+- **The decompressor of a connection takes the window that was agreed:** when the response has the window of the
+  compressor of the peer (`server_max_window_bits` for a client, `client_max_window_bits` for a server), a message
+  with a distance that is bigger than it is not valid (1007); it was read with 2^15 always. Without it in the
+  response the window is 2^15, as RFC 7692 section 7.2.2 says. With zlib nothing changes.
+- **A compressor and a decompressor that do not keep their context are released after each message,** and created
+  again with the next one: `HttpWebSocketDeflate::compressor` and `::decompressor` can be NULL between two
+  messages. With zlib they are reset as before.
+- **`HttpWebSocketDeflateOptions` grows** with `budget` at its end, that `http_web_socket_deflate_options_init ()`
+  sets to NULL: code that fills the options without it must set the field. `HttpWebSocketSettings` has the options
+  by value, so it grows too and the fields after them move. `HttpWebSocketDeflate` keeps its layout.
+- **`http_web_socket_deflate_delete ()` only takes a compression of `http_web_socket_deflate_create ()`:** the
+  budget that it took its memory from is kept after the public struct, so one that was filled by hand is not valid.
+- **A message that ends with an empty last block is valid:** the payload `01` (BFINAL in the empty block that the
+  tail completes) was closed with 1007, with zlib too.
+- **`http_web_socket_deflate_compress ()` and `http_web_socket_deflate_decompress ()` take any size** without zlib
+  (they were limited to `HTTP_WEB_SOCKET_DEFLATE_INPUT_MAX`), and a level of -1 is the default one. A memory level
+  out of 1 to 9 is an error: it is not cut to a byte.
+- **The memory of `cerver_http_compression_gzip ()`** is not all from the arena without zlib: the compressor is
+  allocated with `calloc ()` for the call.
+- **New symbols:** `cerver_inflate_*`, `cerver_deflate_*`, `cerver_gzip_*`, `cerver_crc32 ()`,
+  `http_web_socket_deflate_budget_*`, `http_web_socket_deflate_cost ()`, `http_web_socket_deflate_bound ()` and
+  the private `cerver_deflate_huffman_lengths ()`, that the tests call. None was removed.
+- **The tests can link zlib without the library:** `make ORACLE=zlib` compares the compression of cerver with
+  zlib in `test/bin/compression` and in the differential fuzzer.
+
 ## 3.0b-17 (from 3.0b-16)
 
 The SHA-1, the SHA-256 and the base64 of cerver replace the code of sha-2 and of fastbase64, and the SHA-1 of the
