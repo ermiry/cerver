@@ -122,7 +122,7 @@ static void client_check_plain (const u16 port) {
 // a CUSTOM cerver with TLS: its info packet is the first thing that goes encrypted, after the handshake that runs
 // in the pool of its TLS
 static Cerver *client_cerver_start (
-	const TestCertificates *certificates, const u16 port, const CerverHandlerType type, pthread_t *thread
+	const char *chain, const char *key, const u16 port, const CerverHandlerType type, pthread_t *thread
 ) {
 
 	Cerver *cerver = cerver_create (CERVER_TYPE_CUSTOM, "tls-custom", port, PROTOCOL_TCP, false, CERVER_DEFAULT_CONNECTION_QUEUE);
@@ -133,7 +133,7 @@ static Cerver *client_cerver_start (
 	cerver_set_thpool_n_threads (cerver, CLIENT_THREADS);
 
 	TlsSettings *settings = tls_settings_create ();
-	test_check_unsigned_eq (tls_settings_add_certificate (settings, certificates->server_chain, certificates->server_key), 0, NULL);
+	test_check_unsigned_eq (tls_settings_add_certificate (settings, chain, key), 0, NULL);
 	tls_settings_set_handshake_timeout_milliseconds (settings, test_milliseconds (CLIENT_HANDSHAKE_TIMEOUT));
 	test_check_unsigned_eq (cerver_set_tls (cerver, settings), 0, NULL);
 
@@ -197,7 +197,9 @@ static void client_check_model (const TestCertificates *certificates, const Cerv
 	const u16 port = client_port++;
 
 	pthread_t thread;
-	Cerver *cerver = client_cerver_start (certificates, port, type, &thread);
+	Cerver *cerver = client_cerver_start (
+		certificates->server_chain, certificates->server_key, port, type, &thread
+	);
 
 	// the address of the connection is verified in the IP of the certificate
 	Client *client = client_with_tls (certificates, NULL);
@@ -239,12 +241,45 @@ static void client_check_model (const TestCertificates *certificates, const Cerv
 
 }
 
+static bool client_check_name (
+	const TestCertificates *certificates, const char *chain, const char *key, const char *name
+) {
+
+	const u16 port = client_port++;
+
+	pthread_t thread;
+	Cerver *cerver = client_cerver_start (chain, key, port, CERVER_HANDLER_TYPE_THREADS, &thread);
+
+	Client *client = client_with_tls (certificates, name);
+	const bool connected = client_check_connect (client, port);
+	client_delete (client);
+
+	client_cerver_stop (cerver, thread);
+
+	return connected;
+
+}
+
+// the name of a cerver is only looked for in the alternative names of its certificate, never in its common name
+static void test_client_common_name (const TestCertificates *certificates) {
+
+	test_check_true (client_check_name (
+		certificates, certificates->other_chain, certificates->other_key, "other.test"
+	));
+
+	test_check_false (client_check_name (
+		certificates, certificates->unnamed_chain, certificates->unnamed_key, "unnamed.test"
+	));
+
+}
+
 void tls_tests_client (const TestCertificates *certificates) {
 
 	(void) printf ("Testing TLS client...\n");
 
 	client_check_model (certificates, CERVER_HANDLER_TYPE_THREADS);
 	client_check_model (certificates, CERVER_HANDLER_TYPE_POLL);
+	test_client_common_name (certificates);
 
 	(void) printf ("Done!\n");
 

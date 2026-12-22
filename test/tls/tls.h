@@ -43,6 +43,10 @@ typedef struct TestCertificates {
 	char expiring_chain[TEST_CERTIFICATE_PATH_SIZE];
 	char expiring_key[TEST_CERTIFICATE_PATH_SIZE];
 
+	// without alternative names, only the common name unnamed.test
+	char unnamed_chain[TEST_CERTIFICATE_PATH_SIZE];
+	char unnamed_key[TEST_CERTIFICATE_PATH_SIZE];
+
 	char mismatch_key[TEST_CERTIFICATE_PATH_SIZE];
 
 	char stranger_chain[TEST_CERTIFICATE_PATH_SIZE];

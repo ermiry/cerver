@@ -462,6 +462,29 @@ static ProvidersServer providers_answer_start (
 
 }
 
+// returns whether a cerver staples an answer that ends these seconds from now
+static bool providers_staples (const TestCertificates *certificates, const u16 port, const long seconds) {
+
+	ProvidersAnswer answer = providers_answer_listen (certificates, seconds);
+	ProvidersServer server = providers_answer_start (certificates, &answer, port);
+
+	const bool stapled = providers_stapled (port, certificates);
+
+	providers_stop (&server);
+	providers_answer_end (&answer);
+
+	return stapled;
+
+}
+
+// an answer that passed its next update is never stapled
+static void test_providers_ocsp_expired (const TestCertificates *certificates, const u16 port) {
+
+	test_check_true (providers_staples (certificates, port, PROVIDERS_ANSWER_AGE));
+	test_check_false (providers_staples (certificates, (u16) (port + 1), -PROVIDERS_ANSWER_EXPIRED));
+
+}
+
 static void *providers_reload_thread (void *cerver_ptr) {
 
 	return cerver_tls_reload ((Cerver *) cerver_ptr) ? cerver_ptr : NULL;
@@ -591,6 +614,7 @@ void tls_tests_providers (const TestCertificates *certificates) {
 	(void) printf ("Testing TLS providers...\n");
 
 	test_providers_ocsp (certificates, PROVIDERS_PORT_BASE);
+	test_providers_ocsp_expired (certificates, (u16) (PROVIDERS_PORT_BASE + (1 << 4)));
 	test_providers_ocsp_reloads (certificates, (u16) (PROVIDERS_PORT_BASE + (1 << 4) + 2));
 	test_providers_pkcs11 (certificates, (u16) (PROVIDERS_PORT_BASE + (1 << 3)));
 
