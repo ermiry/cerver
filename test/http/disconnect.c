@@ -1522,6 +1522,12 @@ typedef struct DisconnectCase {
 	char response[DISCONNECT_RESPONSE_SIZE];
 	size_t received;
 
+	// how the wait for its cut ended, to tell a cerver that closed from one that never answered:
+	// what its last recv returned with its errno, and the milliseconds that it waited
+	ssize_t cut_result;
+	int cut_errno;
+	unsigned int cut_waited;
+
 } DisconnectCase;
 
 static void disconnect_case_init (DisconnectCase *dc, const DisconnectForm form) {
@@ -1575,6 +1581,9 @@ static void disconnect_cases_drain (DisconnectCase *cases, const size_t n_starte
 // the milliseconds that a client waits for more of its cut before the other clients of its batch read again
 #define DISCONNECT_CUT_POLL					(1 << 4)
 
+// what a recv returns when it fails, for a client whose cut was never ready
+#define DISCONNECT_CUT_NOTHING				-1
+
 // reads what is ready of the cut of a client, without waiting
 // returns true when its response ended before the cut
 static bool disconnect_case_read_cut_ready (DisconnectCase *dc) {
@@ -1587,9 +1596,12 @@ static bool disconnect_case_read_cut_ready (DisconnectCase *dc) {
 		dc->fd, buffer, (left < DISCONNECT_READ_BUFFER) ? left : DISCONNECT_READ_BUFFER, MSG_DONTWAIT
 	);
 
+	dc->cut_result = rc;
+	dc->cut_errno = (rc < 0) ? errno : 0;
+
 	if (rc > 0) disconnect_case_keep (dc, buffer, (size_t) rc);
 
-	return !rc || ((rc < 0) && (errno != EAGAIN) && (errno != EINTR));
+	return !rc || ((rc < 0) && (dc->cut_errno != EAGAIN) && (dc->cut_errno != EINTR));
 
 }
 
@@ -1606,7 +1618,12 @@ static unsigned int disconnect_cut_seconds (void) {
 // its reads, the half-close clients of its batch that already left keep reading theirs
 static void disconnect_case_read_cut (DisconnectCase *dc) {
 
-	const double deadline = test_wait_now () + (double) disconnect_cut_seconds ();
+	const double start = test_wait_now ();
+	const double deadline = start + (double) disconnect_cut_seconds ();
+
+	// until a recv says something else, nothing was ready to be read
+	dc->cut_result = DISCONNECT_CUT_NOTHING;
+	dc->cut_errno = EAGAIN;
 
 	bool ended = false;
 	while ((dc->received < dc->cut) && !ended && (test_wait_now () < deadline)) {
@@ -1615,6 +1632,20 @@ static void disconnect_case_read_cut (DisconnectCase *dc) {
 
 		disconnect_cases_drain (disconnect_batch_cases, disconnect_batch_started);
 	}
+
+	dc->cut_waited = (unsigned int) ((test_wait_now () - start) * DISCONNECT_MILLISECONDS_PER_SECOND);
+
+}
+
+// a cut that did not arrive: a last recv of 0 is a cerver that closed the connection, one that failed has its
+// errno, and a wait as long as its limit without any of them is a cerver that never sent it
+static void disconnect_case_describe_cut (const DisconnectCase *dc) {
+
+	(void) fprintf (
+		stderr, "\t\tthe last recv returned %zd with errno %d, after %u of %u milliseconds\n",
+		dc->cut_result, dc->cut_errno, dc->cut_waited,
+		disconnect_cut_seconds () * (unsigned int) DISCONNECT_MILLISECONDS_PER_SECOND
+	);
 
 }
 
@@ -1625,7 +1656,11 @@ static void disconnect_case_send (DisconnectCase *dc) {
 
 	if (dc->cut) {
 		disconnect_case_read_cut (dc);
-		if (dc->received != dc->cut) disconnect_case_describe (dc);
+		if (dc->received != dc->cut) {
+			disconnect_case_describe (dc);
+			disconnect_case_describe_cut (dc);
+		}
+
 		test_check (dc->received == dc->cut, "the response ended before the cut");
 	}
 
