@@ -1263,6 +1263,22 @@ static void event_loop_reject_pending (EventLoop *loop) {
 
 }
 
+// a loop that finishes after the pools of its cerver were closed: the connections that wait for a place in one of
+// them (a request that went back to its pool while the cerver was drained) would never get it, and the loop
+// would never end: their requests are answered with 503
+static void event_loop_unpark_closed (EventLoop *loop) {
+
+	HttpConnection *connection = loop->active;
+	while (connection) {
+		HttpConnection *next = connection->active_next;
+
+		if (connection->state == HTTP_CONNECTION_STATE_PARKED) http_connection_abort (connection);
+
+		connection = next;
+	}
+
+}
+
 static void event_loop_stop_check (EventLoop *loop) {
 
 	if (event_loop_is_stopping (loop)) {
@@ -1271,6 +1287,10 @@ static void event_loop_stop_check (EventLoop *loop) {
 		event_loop_idle_end (loop);
 
 		if (__atomic_load_n (&loop->rejecting, __ATOMIC_ACQUIRE)) event_loop_reject_pending (loop);
+	}
+
+	if (__atomic_load_n (&loop->finishing, __ATOMIC_ACQUIRE) && event_loop_parked (loop)) {
+		event_loop_unpark_closed (loop);
 	}
 
 }

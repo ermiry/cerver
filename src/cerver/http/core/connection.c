@@ -994,14 +994,16 @@ static void http_connection_park (HttpConnection *connection) {
 
 }
 
-// each pool has its own policy and its own wait, the ones of the cerver when they were not set
+// each pool has its own policy and its own wait, the ones of the cerver when they were not set; a loop that
+// finishes has no pool to wait for: the drain of its cerver closed them before, so a place never comes
 static bool http_connection_can_wait (const HttpConnection *connection) {
 
 	const EventLoop *loop = connection->loop;
 
 	return (http_pool_overload_policy (loop->cerver, connection->pool) == CERVER_OVERLOAD_POLICY_WAIT)
 		&& http_pool_wait_timeout (loop->cerver, connection->pool)
-		&& !__atomic_load_n (&loop->rejecting, __ATOMIC_ACQUIRE);
+		&& !__atomic_load_n (&loop->rejecting, __ATOMIC_ACQUIRE)
+		&& !__atomic_load_n (&loop->finishing, __ATOMIC_ACQUIRE);
 
 }
 
