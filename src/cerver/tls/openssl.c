@@ -1459,7 +1459,10 @@ static void crypto_tls_ctx_server_sessions (CryptoTlsContext *context, SSL_CTX *
 	else (void) SSL_CTX_set_options (ctx, SSL_OP_NO_TICKET);
 
 	(void) SSL_CTX_set_max_early_data (ctx, settings->early_data);
-	(void) SSL_CTX_set_recv_max_early_data (ctx, settings->early_data);
+
+	// without early data the one that a client sends, with the ticket of a cerver that takes it, is skipped up to the
+	// limit of OpenSSL; a limit of 0 fails its handshake
+	if (settings->early_data) (void) SSL_CTX_set_recv_max_early_data (ctx, settings->early_data);
 
 	crypto_tls_ctx_set_server_name_callback (ctx, context);
 
