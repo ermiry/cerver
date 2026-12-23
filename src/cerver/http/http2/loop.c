@@ -2103,6 +2103,26 @@ void http2_loop_stop (EventLoop *loop) {
 
 }
 
+// an idle connection gives its place to a new one: its client is told, in one write, and the socket ends
+bool http2_loop_evict (EventLoop *loop) {
+
+	Http2Connection *connection = loop->http2_idle_first;
+	const bool evicted = (connection != NULL);
+
+	if (evicted) {
+		http2_loop_close (connection);
+		http2_loop_write (connection);
+
+		(void) http_receive_drain_available (connection->socket->sock_fd);
+
+		http2_loop_end (connection, false);
+		http2_loop_update (connection);
+	}
+
+	return evicted;
+
+}
+
 void http2_loop_delete (EventLoop *loop) {
 
 	while (loop->http2_connections) {

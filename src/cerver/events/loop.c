@@ -626,6 +626,7 @@ static void event_loop_idle_evict (EventLoop *loop) {
 
 	HttpConnection *connection = event_loop_idle_take (loop, false);
 	if (connection) http_connection_evict (connection);
+	else (void) http2_loop_evict (loop);
 
 }
 
@@ -1284,7 +1285,7 @@ static bool event_loop_is_at_limit (const EventLoop *loop) {
 // of the loop that waits idle for its next request: the idle ones never keep new clients out
 static bool event_loop_accept_has_place (const EventLoop *loop, const bool at_limit) {
 
-	return !at_limit || event_loop_idle (loop);
+	return !at_limit || event_loop_idle (loop) || loop->http2_idle_first;
 
 }
 

@@ -154,6 +154,16 @@ CERVER_HIDDEN void http2_loop_stop (struct EventLoop *loop);
 
 /**
  * @internal
+ * @brief Ends the connection of HTTP/2 that has been idle the longest, to give its place to a new one.
+ *
+ * @param[in,out] loop the loop
+ * @return true when there was one
+ * @since 2.1b-32
+ */
+CERVER_HIDDEN bool http2_loop_evict (struct EventLoop *loop);
+
+/**
+ * @internal
  * @brief Releases the connections of HTTP/2 of a loop that is released, no thread uses them.
  *
  * @param[in,out] loop the loop
