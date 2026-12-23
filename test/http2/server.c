@@ -696,6 +696,40 @@ static void server_test_file_handler (const HttpReceive *http_receive, const Htt
 
 }
 
+// the bytes that a file has less than its status said, or more with a negative one
+static off_t server_test_file_missing = 0;
+
+// GET /changed, the file of the test, that changed after its status was read
+static void server_test_file_changed_handler (const HttpReceive *http_receive, const HttpRequest *request) {
+
+	(void) request;
+
+	struct stat status;
+	test_check_int_eq (stat (server_test_file, &status), 0, NULL);
+	status.st_size += server_test_file_missing;
+
+	(void) http_response_send_file_internal (http_receive, HTTP_STATUS_OK, server_test_file, &status);
+
+}
+
+// GET /nothing, the file of the test with a status that has no body
+static void server_test_file_nothing_handler (const HttpReceive *http_receive, const HttpRequest *request) {
+
+	(void) request;
+
+	(void) http_response_send_file (http_receive, HTTP_STATUS_NO_CONTENT, server_test_file);
+
+}
+
+// GET /video, the ranges of the file of the test
+static void server_test_file_video_handler (const HttpReceive *http_receive, const HttpRequest *request) {
+
+	(void) request;
+
+	(void) http_response_handle_video (http_receive, server_test_file);
+
+}
+
 #pragma region held
 
 // a thread that stops right after it leaves the socket of its connection: what it did not do before that, the other
@@ -710,6 +744,7 @@ static void server_test_file_handler (const HttpReceive *http_receive, const Htt
 
 // a file of one piece that does not leave with its head, and the largest one that does
 #define SERVER_HELD_FILE_SIZE				((1 << 15) + 1)
+#define SERVER_HELD_SMALL_SIZE				(1 << 15)
 
 #if defined (__SANITIZE_THREAD__) || defined (__SANITIZE_ADDRESS__)
 	#define SERVER_HELD_SANITIZED
@@ -865,6 +900,16 @@ static void server_held_handler (const HttpReceive *http_receive, const HttpRequ
 static void server_held_file_handler (const HttpReceive *http_receive, const HttpRequest *request) {
 
 	server_held_skipped = SERVER_HELD_FILE_SKIPPED;
+	server_held_mutex = http_receive->cr->socket->write_mutex;
+
+	server_test_file_handler (http_receive, request);
+
+}
+
+// GET /small, a file whose thread stops the first time that it leaves the socket
+static void server_held_small_handler (const HttpReceive *http_receive, const HttpRequest *request) {
+
+	server_held_skipped = 0;
 	server_held_mutex = http_receive->cr->socket->write_mutex;
 
 	server_test_file_handler (http_receive, request);
@@ -1612,8 +1657,12 @@ static void server_test_routes (HttpCerver *http_cerver) {
 	http_cerver_route_register (http_cerver, http_route_create (REQUEST_METHOD_POST, "upload-queue", server_test_queue_handler));
 	http_cerver_route_register (http_cerver, http_route_create (REQUEST_METHOD_POST, "described", server_test_described_handler));
 	http_cerver_route_register (http_cerver, http_route_create (REQUEST_METHOD_GET, "file", server_test_file_handler));
+	http_cerver_route_register (http_cerver, http_route_create (REQUEST_METHOD_GET, "changed", server_test_file_changed_handler));
+	http_cerver_route_register (http_cerver, http_route_create (REQUEST_METHOD_GET, "nothing", server_test_file_nothing_handler));
+	http_cerver_route_register (http_cerver, http_route_create (REQUEST_METHOD_GET, "video", server_test_file_video_handler));
 	http_cerver_route_register (http_cerver, http_route_create (REQUEST_METHOD_GET, "held", server_held_handler));
 	http_cerver_route_register (http_cerver, http_route_create (REQUEST_METHOD_GET, "piece", server_held_file_handler));
+	http_cerver_route_register (http_cerver, http_route_create (REQUEST_METHOD_GET, "small", server_held_small_handler));
 	http_cerver_route_register (http_cerver, http_route_create (REQUEST_METHOD_GET, "status", server_test_status_handler));
 
 	HttpGroup *heads = http_cerver_group_create (http_cerver, "heads");
@@ -3066,12 +3115,12 @@ static void server_test_file_create (const size_t size) {
 }
 
 // a stream that is reset while its file is sent leaves no frame that points to the piece that was read
-static void test_server_file_reset (void) {
+static void server_test_file_reset (const size_t size) {
 
 	static const u16 ids[] = { HTTP2_SETTING_INITIAL_WINDOW_SIZE };
 	static const u32 values[] = { SERVER_TEST_FILE_WINDOW };
 
-	server_test_file_create (SERVER_TEST_FILE_SIZE);
+	server_test_file_create (size);
 	ServerTest *server = server_test_start (NULL);
 
 	Http2TestClient client;
@@ -3101,6 +3150,13 @@ static void test_server_file_reset (void) {
 	server_test_stop (server);
 
 	(void) unlink (server_test_file);
+
+}
+
+static void test_server_file_reset (void) {
+
+	server_test_file_reset (SERVER_TEST_FILE_SIZE);
+	server_test_file_reset (SERVER_HELD_SMALL_SIZE);
 
 }
 
@@ -3142,6 +3198,174 @@ static void test_server_place_before_socket (void) {
 		http2_client_close (&client);
 		server_test_stop (server);
 	}
+
+	(void) unlink (server_test_file);
+
+}
+
+// a small file leaves with its head: all of it arrives before its thread does anything else
+static void test_server_file_small (void) {
+
+	server_test_file_create (SERVER_HELD_SMALL_SIZE);
+
+	__atomic_store_n (&server_held_reached, false, __ATOMIC_SEQ_CST);
+	__atomic_store_n (&server_held_released, false, __ATOMIC_SEQ_CST);
+
+	ServerTest *server = server_test_start (NULL);
+
+	Http2TestClient client;
+	http2_client_connect (&client, server->port);
+
+	http2_client_request (&client, 1, "GET", "/small", NULL, 0, true);
+
+	Http2TestResponse response;
+	http2_client_response_init (&response, 1);
+	test_check (
+		http2_client_collect (&client, &response, 1, (int) test_milliseconds (SERVER_HELD_TIMEOUT)),
+		"the file did not leave with its head"
+	);
+	test_check_unsigned_eq (response.status, 200, NULL);
+	test_check_unsigned_eq (response.body_size, SERVER_HELD_SMALL_SIZE, NULL);
+	http2_client_response_end (&response);
+
+	server_held_expect ();
+	__atomic_store_n (&server_held_released, true, __ATOMIC_SEQ_CST);
+
+	http2_client_close (&client);
+	server_test_stop (server);
+
+	(void) unlink (server_test_file);
+
+}
+
+// the files around the size of the ones that leave with their head arrive whole
+static void test_server_file_sizes (void) {
+
+	static const size_t sizes[] = { 0, 1, SERVER_HELD_SMALL_SIZE - 1, SERVER_HELD_SMALL_SIZE, SERVER_HELD_FILE_SIZE };
+
+	for (unsigned int index = 0; index < (sizeof (sizes) / sizeof (sizes[0])); index++) {
+		server_test_file_create (sizes[index]);
+		ServerTest *server = server_test_start (NULL);
+
+		Http2TestClient client;
+		http2_client_connect (&client, server->port);
+
+		Http2TestResponse response;
+		http2_client_get (&client, 1, "/file", &response);
+		test_check_unsigned_eq (response.status, 200, NULL);
+		test_check_unsigned_eq (response.body_size, sizes[index], NULL);
+
+		size_t same = 0;
+		while ((same < response.body_size) && ((u8) response.body[same] == SERVER_TEST_FILE_BYTE)) same += 1;
+		test_check_unsigned_eq (same, sizes[index], NULL);
+		test_check_false (response.reset);
+
+		http2_client_response_end (&response);
+
+		http2_client_close (&client);
+		server_test_stop (server);
+
+		(void) unlink (server_test_file);
+	}
+
+}
+
+#define SERVER_TEST_FILE_CHANGE				100
+
+// a file that is shorter than its status said does not end as if it were whole, and with the threads one that is
+// longer has the bytes that its head says; the connection serves the next request
+static void test_server_file_changed (void) {
+
+	server_test_file_create (SERVER_HELD_SMALL_SIZE - SERVER_TEST_FILE_CHANGE);
+	ServerTest *server = server_test_start (NULL);
+
+	Http2TestClient client;
+	http2_client_connect (&client, server->port);
+
+	Http2TestResponse response;
+	server_test_file_missing = SERVER_TEST_FILE_CHANGE;
+	http2_client_get (&client, 1, "/changed", &response);
+	test_check_true (response.reset);
+	http2_client_response_end (&response);
+
+	if (server_test_handler_type == CERVER_HANDLER_TYPE_THREADS) {
+		server_test_file_missing = -SERVER_TEST_FILE_CHANGE;
+		http2_client_get (&client, 3, "/changed", &response);
+		test_check_unsigned_eq (response.status, 200, NULL);
+		test_check_false (response.reset);
+		test_check_unsigned_eq (response.body_size, SERVER_HELD_SMALL_SIZE - (2 * SERVER_TEST_FILE_CHANGE), NULL);
+		http2_client_response_end (&response);
+	}
+
+	http2_client_get (&client, 5, "/json", &response);
+	test_check_unsigned_eq (response.status, 200, NULL);
+	http2_client_response_end (&response);
+
+	http2_client_close (&client);
+	server_test_stop (server);
+
+	(void) unlink (server_test_file);
+
+}
+
+typedef struct ServerTestFileRequest {
+
+	const char *method;
+	const char *path;
+	Http2TestField field;
+
+	unsigned int status;
+	size_t body_size;
+
+} ServerTestFileRequest;
+
+#define SERVER_TEST_FILE_REQUESTS_SIZE		(1 << 12)
+#define SERVER_TEST_FILE_RANGE_SIZE			16
+
+static const ServerTestFileRequest server_test_file_requests[] = {
+	{ "GET", "/file", { NULL, NULL }, 200, SERVER_TEST_FILE_REQUESTS_SIZE },
+	{ "HEAD", "/file", { NULL, NULL }, 200, 0 },
+	{ "GET", "/file", { "if-none-match", "*" }, 304, 0 },
+	{ "GET", "/file", { "accept-encoding", "gzip" }, 200, SERVER_TEST_FILE_REQUESTS_SIZE },
+	{ "GET", "/file", { "range", "bytes=0-15" }, 200, SERVER_TEST_FILE_REQUESTS_SIZE },
+	{ "GET", "/nothing", { NULL, NULL }, 204, 0 },
+	{ "GET", "/video", { "range", "bytes=0-15" }, 206, SERVER_TEST_FILE_RANGE_SIZE }
+};
+
+#define SERVER_TEST_N_FILE_REQUESTS			(sizeof (server_test_file_requests) / sizeof (server_test_file_requests[0]))
+
+// the requests of a small file that do not get all of it, and the ones that do not change it
+static void test_server_file_requests (void) {
+
+	server_test_file_create (SERVER_TEST_FILE_REQUESTS_SIZE);
+	ServerTest *server = server_test_start (NULL);
+
+	Http2TestClient client;
+	http2_client_connect (&client, server->port);
+
+	u32 stream_id = 1;
+	for (size_t index = 0; index < SERVER_TEST_N_FILE_REQUESTS; index++) {
+		const ServerTestFileRequest *request = &server_test_file_requests[index];
+
+		http2_client_request (
+			&client, stream_id, request->method, request->path, &request->field, request->field.name ? 1 : 0, true
+		);
+
+		Http2TestResponse response;
+		http2_client_response_init (&response, stream_id);
+		test_check (http2_client_collect (&client, &response, 1, HTTP2_TEST_CLIENT_TIMEOUT), "the response did not arrive");
+		test_check_unsigned_eq (response.status, request->status, NULL);
+		test_check_unsigned_eq (response.body_size, request->body_size, NULL);
+		test_check (request->body_size || !response.n_data_frames, "a response without a body has DATA");
+		test_check_false (response.reset);
+		test_check_null_ptr (http2_client_response_field (&response, "content-encoding"));
+		http2_client_response_end (&response);
+
+		stream_id += SERVER_TEST_STREAM_STEP;
+	}
+
+	http2_client_close (&client);
+	server_test_stop (server);
 
 	(void) unlink (server_test_file);
 
@@ -8597,6 +8821,9 @@ static void server_tests_model (const CerverHandlerType handler_type, const unsi
 	test_run (test_server_limits);
 	test_run (test_server_early_response);
 	test_run (test_server_file_reset);
+	test_run (test_server_file_sizes);
+	test_run (test_server_file_changed);
+	test_run (test_server_file_requests);
 	test_run (test_server_malformed);
 	test_run (test_server_connection_errors);
 	test_run (test_server_control);
@@ -8666,6 +8893,7 @@ static void server_tests_threads (void) {
 	(void) alarm (SERVER_TEST_ALARM * test_time_scale ());
 
 	test_run (test_server_place_before_socket);
+	test_run (test_server_file_small);
 	test_run (test_server_order_wakes);
 	test_run (test_server_queue_timeout);
 	test_run (test_server_queue_timeouts);
