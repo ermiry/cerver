@@ -363,6 +363,29 @@ struct EventDispatcher {
 	 */
 	unsigned int (*submit) (EventDispatcher *dispatcher, struct HttpConnection *connection);
 
+	/**
+	 * @internal
+	 * @brief Takes a work that is not the job of a connection, without waiting: the handlers of a source of the
+	 * loop, like the ones of a WebSocket.
+	 *
+	 * Returns 0 when it was taken, 1 when there is no place. A work that was taken ends with one call, of work
+	 * or of dropped, never both. The dispatcher does not assume one work for each source: many of the same loop
+	 * and lane can be taken at the same time. work runs in a thread of the dispatcher, or, with the dispatcher
+	 * that runs inline, in the thread of the loop and inside this call: it calls event_loop_space () when it
+	 * starts, and its owner goes back to its loop with one event_loop_source_give () of its source (a source is
+	 * not given again while it waits in the queue of its loop, so its owner keeps what goes back). dropped runs
+	 * in any thread, also in the one that drains or destroys the dispatcher: a drain whose deadline passed
+	 * rejects its queue from the thread of the drain.
+	 *
+	 * work or dropped can run and end BEFORE this method returns (with the inline dispatcher, always): the owner
+	 * leaves its state ready for them before it calls, and it uses nothing that they can change when the call
+	 * returns but its result.
+	 */
+	unsigned int (*submit_owner) (
+		EventDispatcher *dispatcher, void *owner,
+		void (*work) (void *owner), void (*dropped) (void *owner)
+	);
+
 	/** @internal @brief Returns whether a submit would find no place, to not try it. */
 	bool (*is_full) (const EventDispatcher *dispatcher);
 

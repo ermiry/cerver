@@ -25,6 +25,16 @@ static unsigned int event_dispatcher_thpool_submit (
 
 }
 
+// the same queue takes the work of an owner: one that the thpool drops is told to its owner
+static unsigned int event_dispatcher_thpool_submit_owner (
+	EventDispatcher *dispatcher, void *owner,
+	void (*work) (void *owner), void (*dropped) (void *owner)
+) {
+
+	return thpool_add_work_with_reject ((Thpool *) dispatcher->data, work, dropped, owner) ? 1 : 0;
+
+}
+
 static bool event_dispatcher_thpool_is_full (const EventDispatcher *dispatcher) {
 
 	return thpool_is_full ((Thpool *) dispatcher->data);
@@ -35,6 +45,7 @@ void event_dispatcher_thpool (EventDispatcher *dispatcher, Thpool *thpool) {
 
 	if (dispatcher) {
 		dispatcher->submit = event_dispatcher_thpool_submit;
+		dispatcher->submit_owner = event_dispatcher_thpool_submit_owner;
 		dispatcher->is_full = event_dispatcher_thpool_is_full;
 		dispatcher->data = thpool;
 		dispatcher->in_loop = false;
@@ -58,6 +69,20 @@ static unsigned int event_dispatcher_inline_submit (
 
 }
 
+static unsigned int event_dispatcher_inline_submit_owner (
+	EventDispatcher *dispatcher, void *owner,
+	void (*work) (void *owner), void (*dropped) (void *owner)
+) {
+
+	(void) dispatcher;
+	(void) dropped;
+
+	work (owner);
+
+	return 0;
+
+}
+
 static bool event_dispatcher_inline_is_full (const EventDispatcher *dispatcher) {
 
 	(void) dispatcher;
@@ -70,6 +95,7 @@ void event_dispatcher_inline (EventDispatcher *dispatcher) {
 
 	if (dispatcher) {
 		dispatcher->submit = event_dispatcher_inline_submit;
+		dispatcher->submit_owner = event_dispatcher_inline_submit_owner;
 		dispatcher->is_full = event_dispatcher_inline_is_full;
 		dispatcher->data = NULL;
 		dispatcher->in_loop = true;
