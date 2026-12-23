@@ -34,7 +34,6 @@
 #include "cerver/http/core/http.h"
 #include "cerver/http/core/internal.h"
 #include "cerver/http/headers/fields.h"
-#include "cerver/http/http2/bridge.h"
 #include "cerver/http/http2/frame.h"
 #include "cerver/http/http2/headers.h"
 #include "cerver/http/http2/hpack.h"
@@ -97,6 +96,10 @@
 // the statuses of the responses that the connection sends by itself
 // the first status of a final response, the ones below it are interim (RFC 9110 section 15.2)
 #define HTTP2_STATUS_FINAL_MIN					200
+
+// the bytes of the body of a request that a stream keeps in memory for its handler, whatever the limit of its
+// endpoint: a larger body is for a handler that reads it by pieces
+#define HTTP2_BODY_MEMORY_SIZE					(1 << 24)
 
 // the part of the buffer of a body that its handler has to have read for it to be moved to its start
 #define HTTP2_BODY_COMPACT_PART					2
@@ -1591,7 +1594,17 @@ static bool http2_frame_depends_on_itself (const Http2Frame *frame, const u8 *pr
 
 }
 
-// the data that arrives before the WebSocket of the stream started waits for it, up to the size of a request
+// the bytes that a stream keeps before its WebSocket started: the window that its client has, which is the one
+// of the settings of the cerver and never less than the one of the protocol, that a client uses until it reads them
+static size_t http2_connection_tunnel_limit (const Http2Connection *connection) {
+
+	const size_t window = connection->settings.initial_window_size;
+
+	return (window > HTTP2_WINDOW_DEFAULT_SIZE) ? window : HTTP2_WINDOW_DEFAULT_SIZE;
+
+}
+
+// the data that arrives before the WebSocket of the stream started waits for it, up to the window of a stream
 // called with the mutex of the connection; returns true when it was kept
 static bool http2_stream_tunnel_keep (
 	Http2Stream *stream, const u8 *data, const size_t length, const size_t max_size
@@ -1631,7 +1644,7 @@ static void http2_connection_tunnel_data (
 		actions->tunnel_end = end;
 	}
 
-	else if (!http2_stream_tunnel_keep (stream, data, length, connection->settings.max_request_size)) {
+	else if (!http2_stream_tunnel_keep (stream, data, length, http2_connection_tunnel_limit (connection))) {
 		http2_actions_reset (connection, actions, stream, stream->id, HTTP2_ERROR_ENHANCE_YOUR_CALM);
 		return;
 	}
@@ -1791,7 +1804,7 @@ static void http2_connection_request_data (
 	}
 
 	// what a stream keeps in memory before its handler has its own limit, whatever the one of its endpoint
-	else if (receive->body_size > connection->settings.max_request_size) {
+	else if (receive->body_size > HTTP2_BODY_MEMORY_SIZE) {
 		http2_actions_respond (connection, actions, stream, stream->id, HTTP2_STATUS_TOO_LARGE);
 	}
 

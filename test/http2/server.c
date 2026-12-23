@@ -145,6 +145,9 @@ static const char *server_test_small_length = { "3" };
 #define SERVER_TEST_MAX_REQUEST				(1 << 10)
 #define SERVER_TEST_MAX_LIST				(1 << 10)
 #define SERVER_TEST_TOO_LARGE_BODY			((1 << 11) + 1)
+
+// the bytes that a stream keeps before its WebSocket started: the window of a stream of the protocol
+#define SERVER_TEST_TUNNEL_WINDOW			65535
 #define SERVER_TEST_LARGE_FIELD				((1 << 10) + (1 << 9))
 #define SERVER_TEST_MAX_RESETS				4
 #define SERVER_TEST_MAX_CONTROL				8
@@ -726,6 +729,15 @@ static void server_pieces_routes (HttpCerver *http_cerver) {
 	test_check_ptr (small);
 
 	http_endpoint_set_max_body_size (small, SERVER_TEST_PIECES_LIMIT);
+
+	// an endpoint that keeps the body of its requests, with a small limit
+	HttpGroup *limited = http_cerver_group_create (http_cerver, "limited");
+	test_check_ptr (limited);
+
+	HttpEndpoint *echo = http_group_post (limited, "echo", server_test_echo_handler);
+	test_check_ptr (echo);
+
+	http_endpoint_set_max_body_size (echo, SERVER_TEST_MAX_REQUEST);
 
 }
 
@@ -1710,12 +1722,26 @@ static void test_server_max_streams (void) {
 
 }
 
+// a body over the limit of its endpoint is answered with the 413 of cerver, like in HTTP/1.1, and the rest of
+// the request is not wanted: the stream is reset without an error once it was answered
+static void server_test_check_too_large (Http2TestClient *client, const u32 stream_id) {
+
+	Http2TestResponse response;
+	http2_client_response_init (&response, stream_id);
+	test_check (http2_client_collect (client, &response, 1, HTTP2_TEST_CLIENT_TIMEOUT), "the response did not arrive");
+
+	test_check_unsigned_eq (response.status, 413, NULL);
+	http2_client_response_end (&response);
+
+	http2_client_expect_reset (client, stream_id, HTTP2_ERROR_NO_ERROR);
+
+}
+
 // the requests over the limits are answered by the connection, which goes on
 static void test_server_limits (void) {
 
 	Http2Settings settings;
 	server_test_settings (&settings);
-	settings.max_request_size = SERVER_TEST_MAX_REQUEST;
 	settings.max_header_list_size = SERVER_TEST_MAX_LIST;
 
 	ServerTest *server = server_test_start (&settings);
@@ -1723,16 +1749,21 @@ static void test_server_limits (void) {
 	Http2TestClient client;
 	http2_client_connect (&client, server->port);
 
+	// the limit of the body of an endpoint: a body that says a length over it is answered with its head,
+	// and one without a length when its data passes it
 	u8 *body = server_test_body (SERVER_TEST_TOO_LARGE_BODY);
 	char length[RAW_RESPONSE_SIZE];
 	(void) snprintf (length, sizeof (length), "%d", SERVER_TEST_TOO_LARGE_BODY);
 	const Http2TestField field = { "content-length", length };
 
-	http2_client_request (&client, 1, "POST", "/echo", &field, 1, false);
-	http2_client_send_data (&client, 1, body, SERVER_TEST_TOO_LARGE_BODY, true);
-	server_test_check_status (&client, 1, 413);
+	http2_client_request (&client, 1, "POST", "/limited/echo", &field, 1, false);
+	server_test_check_too_large (&client, 1);
 
-	server_test_check_json (&client, 3);
+	http2_client_request (&client, 3, "POST", "/limited/echo", NULL, 0, false);
+	http2_client_send_data (&client, 3, body, SERVER_TEST_TOO_LARGE_BODY, false);
+	server_test_check_too_large (&client, 3);
+
+	server_test_check_json (&client, 5);
 
 	// a field larger than the list of fields that the server takes
 	char *large = (char *) malloc (SERVER_TEST_LARGE_FIELD + 1);
@@ -1741,8 +1772,8 @@ static void test_server_limits (void) {
 	large[SERVER_TEST_LARGE_FIELD] = '\0';
 
 	const Http2TestField large_field = { "x-large", large };
-	http2_client_request (&client, 5, "GET", "/json", &large_field, 1, true);
-	server_test_check_status (&client, 5, 431);
+	http2_client_request (&client, 7, "GET", "/json", &large_field, 1, true);
+	server_test_check_status (&client, 7, 431);
 
 	// a block larger than the list and a frame is decoded whole: a 431, and the connection goes on
 	char *huge = (char *) malloc (SERVER_TEST_HUGE_FIELD + 1);
@@ -1751,14 +1782,14 @@ static void test_server_limits (void) {
 	huge[SERVER_TEST_HUGE_FIELD] = '\0';
 
 	const Http2TestField huge_field = { "x-huge", huge };
-	http2_client_request (&client, 7, "GET", "/json", &huge_field, 1, true);
-	server_test_check_status (&client, 7, 431);
+	http2_client_request (&client, 9, "GET", "/json", &huge_field, 1, true);
+	server_test_check_status (&client, 9, 431);
 
 	static const Http2TestField connect[] = { { ":method", "CONNECT" }, { ":authority", "localhost:443" } };
-	http2_client_send_headers (&client, 9, connect, 2, true);
-	server_test_check_status (&client, 9, 501);
+	http2_client_send_headers (&client, 11, connect, 2, true);
+	server_test_check_status (&client, 11, 501);
 
-	server_test_check_json (&client, 11);
+	server_test_check_json (&client, 13);
 
 	free (huge);
 	free (large);
@@ -3670,15 +3701,11 @@ static void test_server_tunnel_early_end (void) {
 
 }
 
-// the data that waits for the WebSocket takes the size of a request at most: more resets the stream with
+// the data that waits for the WebSocket takes the window of a stream at most: more resets the stream with
 // ENHANCE_YOUR_CALM, and the WebSocket that starts after it ends without its handshake
 static void test_server_tunnel_early_limit (void) {
 
-	Http2Settings settings;
-	server_test_settings (&settings);
-	settings.max_request_size = SERVER_TEST_MAX_REQUEST;
-
-	ServerTest *server = server_test_start (&settings);
+	ServerTest *server = server_test_start (NULL);
 	server_gate_reset ();
 	server_tunnel_counters_reset ();
 
@@ -3687,8 +3714,10 @@ static void test_server_tunnel_early_limit (void) {
 
 	server_tunnel_open_path (&client, 1, server_tunnel_late_path);
 
-	u8 *data = server_test_body (SERVER_TEST_TOO_LARGE_BODY);
-	http2_client_send_data (&client, 1, data, SERVER_TEST_TOO_LARGE_BODY, false);
+	// the window of the stream is what waits at most: all of it is kept, and one byte more is not
+	u8 *data = server_test_body (SERVER_TEST_TUNNEL_WINDOW + 1);
+	http2_client_send_data (&client, 1, data, SERVER_TEST_TUNNEL_WINDOW, false);
+	http2_client_send_data (&client, 1, data + SERVER_TEST_TUNNEL_WINDOW, 1, false);
 	http2_client_expect_reset (&client, 1, HTTP2_ERROR_ENHANCE_YOUR_CALM);
 
 	server_gate_release ();
