@@ -3,6 +3,14 @@
 The changes of each version that can break code, binaries or peers built with the version before it, the newest first.
 Unlike `CHANGELOG.md`, which only has the current version, every entry stays here.
 
+## 2.0b-86 (from 2.0b-85)
+
+The functions, their signatures and the ABI are the same.
+
+- **The failed auth events have no connection when it was dropped:** `CERVER_EVENT_CLIENT_FAILED_AUTH` and
+  `CERVER_EVENT_ADMIN_FAILED_AUTH` have a NULL `connection` after the last try of `max_auth_tries`, with credentials and
+  with session tokens, so an action has to check it before it uses it.
+
 ## 2.0b-85 (from 2.0b-84)
 
 The functions, their signatures and the ABI are the same.

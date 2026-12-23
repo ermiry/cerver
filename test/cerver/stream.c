@@ -1,0 +1,549 @@
+#include <stdbool.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <poll.h>
+#include <pthread.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+#include <cerver/admin/admin.h>
+#include <cerver/admin/cerver.h>
+#include <cerver/auth/auth.h>
+#include <cerver/auth/sessions.h>
+#include <cerver/client/client.h>
+#include <cerver/connection/connection.h>
+#include <cerver/core/cerver.h>
+#include <cerver/core/end.h>
+#include <cerver/core/handler.h>
+#include <cerver/core/start.h>
+#include <cerver/handler/events.h>
+#include <cerver/handler/handler.h>
+#include <cerver/packets/packets.h>
+
+#include "../test.h"
+#include <app/auth.h>
+
+// a TCP cerver in the same process, with raw sockets that choose what arrives in each buffer:
+// - the packets behind a disconnect are not handled, with POLL and THREADS
+// - the failed auth event of a connection that was dropped has no connection
+// - the packets behind the close of one of the connections of an admin are not handled
+
+#define STREAM_ADDRESS				"127.0.0.1"
+#define STREAM_PORT_BASE			7400
+#define STREAM_NAME					"stream-cerver"
+
+#define STREAM_THREADS				4
+#define STREAM_POLL_TIMEOUT			200
+#define STREAM_JOIN_SECONDS			8
+#define STREAM_AUTH_TRIES			2
+#define STREAM_SINGLE_TRY			1
+
+#define STREAM_USERNAME				"ermiry"
+#define STREAM_PASSWORD				"049ec1af7c1332193d602986f2fdad5b4d1c2ff90e5cdc65388c794c1f10226b"
+#define STREAM_UNKNOWN_TOKEN		"unknown-session"
+#define STREAM_TOKEN				"stream-session"
+
+#define STREAM_BUFFER_SIZE			4096
+#define STREAM_REPLY_SIZE			65536
+#define STREAM_REPLY_WAIT_MS		8000
+#define STREAM_PACKETS				8
+#define STREAM_ROUNDS				8
+
+typedef struct StreamCerver {
+
+	Cerver *cerver;
+	u16 port;
+	pthread_t thread;
+
+} StreamCerver;
+
+// the packets that are sent in a single write ()
+typedef struct StreamBuffer {
+
+	u8 bytes[STREAM_BUFFER_SIZE];
+	size_t length;
+
+} StreamBuffer;
+
+typedef struct StreamTest {
+
+	const char *name;
+	void (*work) (void);
+
+} StreamTest;
+
+static u16 stream_port = STREAM_PORT_BASE;
+
+static unsigned int stream_app_packets = 0;
+static unsigned int stream_events[CERVER_EVENT_UNKNOWN + 1] = { 0 };
+static unsigned int stream_event_connections = 0;
+
+#pragma region cerver
+
+static void stream_app_handler (void *packet_ptr) {
+
+	(void) packet_ptr;
+
+	test_counter_add (&stream_app_packets);
+
+}
+
+// it reads the connection of the event, that must be alive while the action runs
+static void *stream_event (void *event_data_ptr) {
+
+	CerverEventData *event_data = (CerverEventData *) event_data_ptr;
+
+	if (event_data->connection) {
+		if (event_data->connection->socket) test_counter_add (&stream_event_connections);
+	}
+
+	if (event_data->client) (void) event_data->client->connections->size;
+
+	test_counter_add ((unsigned int *) event_data->action_args);
+
+	cerver_event_data_delete (event_data);
+
+	return NULL;
+
+}
+
+static void stream_event_register (Cerver *cerver, const CerverEventType type) {
+
+	test_check_unsigned_eq (
+		cerver_event_register (cerver, type, stream_event, &stream_events[type], NULL, false, false), 0, NULL
+	);
+
+}
+
+static Cerver *stream_cerver_create (const u16 port, const CerverHandlerType handler_type) {
+
+	__atomic_store_n (&stream_app_packets, 0, __ATOMIC_SEQ_CST);
+	__atomic_store_n (&stream_event_connections, 0, __ATOMIC_SEQ_CST);
+	(void) memset (stream_events, 0, sizeof (stream_events));
+
+	Cerver *cerver = cerver_create (
+		CERVER_TYPE_CUSTOM, STREAM_NAME, port, PROTOCOL_TCP, false, CERVER_DEFAULT_CONNECTION_QUEUE
+	);
+
+	test_check_ptr (cerver);
+
+	cerver_set_reusable_address_flags (cerver, true);
+	cerver_set_thpool_n_threads (cerver, STREAM_THREADS);
+	cerver_set_handler_type (cerver, handler_type);
+	cerver_set_poll_time_out (cerver, STREAM_POLL_TIMEOUT);
+	cerver_set_on_hold_poll_timeout (cerver, STREAM_POLL_TIMEOUT);
+
+	Handler *app_handler = handler_create (stream_app_handler);
+	handler_set_direct_handle (app_handler, true);
+	cerver_set_app_handlers (cerver, app_handler, NULL);
+
+	stream_event_register (cerver, CERVER_EVENT_STARTED);
+	stream_event_register (cerver, CERVER_EVENT_CLIENT_CONNECTED);
+	stream_event_register (cerver, CERVER_EVENT_CLIENT_DISCONNECTED);
+	stream_event_register (cerver, CERVER_EVENT_CLIENT_SUCCESS_AUTH);
+	stream_event_register (cerver, CERVER_EVENT_CLIENT_FAILED_AUTH);
+	stream_event_register (cerver, CERVER_EVENT_ON_HOLD_DROPPED);
+
+	return cerver;
+
+}
+
+static void *stream_cerver_thread (void *cerver_ptr) {
+
+	(void) cerver_start ((Cerver *) cerver_ptr);
+
+	return NULL;
+
+}
+
+static void stream_cerver_start (StreamCerver *stream, Cerver *cerver, const u16 port) {
+
+	stream->cerver = cerver;
+	stream->port = port;
+
+	test_check_int_eq (pthread_create (&stream->thread, NULL, stream_cerver_thread, cerver), 0, NULL);
+	test_check_unsigned_eq (
+		test_wait_counter (&stream_events[CERVER_EVENT_STARTED], 1, TEST_WAIT_SECONDS), 1, "the cerver did not start"
+	);
+
+}
+
+static void stream_cerver_stop (StreamCerver *stream) {
+
+	test_check (cerver_is_running (stream->cerver), "the cerver stopped");
+	test_check_unsigned_eq (cerver_shutdown (stream->cerver), 0, NULL);
+
+	struct timespec deadline = { 0, 0 };
+	(void) clock_gettime (CLOCK_REALTIME, &deadline);
+	deadline.tv_sec += STREAM_JOIN_SECONDS;
+
+	test_check_int_eq (pthread_timedjoin_np (stream->thread, NULL, &deadline), 0, "cerver_start () did not return");
+	test_check_unsigned_eq (cerver_teardown (stream->cerver), 0, NULL);
+
+}
+
+#pragma endregion
+
+#pragma region client
+
+static int stream_connect (const u16 port) {
+
+	const int fd = socket (AF_INET, SOCK_STREAM, 0);
+	test_check (fd > -1, "socket () failed");
+
+	struct sockaddr_in address;
+	(void) memset (&address, 0, sizeof (address));
+	address.sin_family = AF_INET;
+	address.sin_port = htons (port);
+	test_check_int_eq (inet_pton (AF_INET, STREAM_ADDRESS, &address.sin_addr), 1, NULL);
+	test_check_int_eq (connect (fd, (const struct sockaddr *) &address, sizeof (address)), 0, NULL);
+
+	return fd;
+
+}
+
+static void stream_add (
+	StreamBuffer *buffer,
+	const PacketType packet_type, const u32 request_type, const u8 flags,
+	const void *data, const size_t data_size
+) {
+
+	test_check ((buffer->length + PACKET_HEADER_SIZE + data_size) <= STREAM_BUFFER_SIZE, "the buffer is full");
+
+	PacketHeader header;
+	(void) memset (&header, 0, sizeof (header));
+	header.packet_type = packet_type;
+	header.request_type = request_type;
+	header.packet_size = PACKET_HEADER_SIZE + data_size;
+	header.flags = flags;
+	header.version.protocol_id = packets_get_protocol_id ();
+	header.version.protocol_version = packets_get_protocol_version ();
+
+	packet_header_encode (&header, buffer->bytes + buffer->length);
+	buffer->length += PACKET_HEADER_SIZE;
+
+	if (data_size) (void) memcpy (buffer->bytes + buffer->length, data, data_size);
+	buffer->length += data_size;
+
+}
+
+static void stream_add_app (StreamBuffer *buffer, const unsigned int count) {
+
+	for (unsigned int i = 0; i < count; i++) stream_add (buffer, PACKET_TYPE_APP, i, 0, NULL, 0);
+
+}
+
+static void stream_add_auth (StreamBuffer *buffer, const AuthPacketType request_type) {
+
+	Credentials *credentials = credentials_new (STREAM_USERNAME, STREAM_PASSWORD);
+	stream_add (buffer, PACKET_TYPE_AUTH, request_type, 0, credentials, sizeof (Credentials));
+	credentials_delete (credentials);
+
+}
+
+static void stream_add_token (
+	StreamBuffer *buffer, const AuthPacketType request_type, const char *session_id
+) {
+
+	u8 encoded[SESSION_TOKEN_MAX_ENCODED_SIZE];
+	size_t length = 0;
+	test_check_unsigned_eq (session_token_encode (session_id, encoded, &length), 0, NULL);
+
+	stream_add (buffer, PACKET_TYPE_AUTH, request_type, PACKET_FLAG_SERIALIZED, encoded, length);
+
+}
+
+static void stream_send (const int fd, const StreamBuffer *buffer) {
+
+	test_check_int_eq ((int) send (fd, buffer->bytes, buffer->length, MSG_NOSIGNAL), (int) buffer->length, NULL);
+
+}
+
+// reads what the cerver sends until it closes the connection
+static void stream_wait_close (const int fd) {
+
+	char reply[STREAM_REPLY_SIZE];
+	struct pollfd peer = { fd, POLLIN, 0 };
+
+	ssize_t received = 1;
+	while (received > 0) {
+		test_check_int_eq (poll (&peer, 1, STREAM_REPLY_WAIT_MS), 1, "the cerver did not close the connection");
+		received = recv (fd, reply, STREAM_REPLY_SIZE, 0);
+	}
+
+	(void) close (fd);
+
+}
+
+#pragma endregion
+
+#pragma region tests
+
+static void stream_authenticate (const int fd) {
+
+	StreamBuffer credentials = { { 0 }, 0 };
+	stream_add_auth (&credentials, AUTH_PACKET_TYPE_CLIENT_AUTH);
+	stream_send (fd, &credentials);
+
+}
+
+static void stream_disconnect (
+	const CerverHandlerType handler_type, const bool auth, const unsigned int count
+) {
+
+	const u16 port = stream_port++;
+	Cerver *cerver = stream_cerver_create (port, handler_type);
+	if (auth) test_check_unsigned_eq (cerver_set_auth (cerver, STREAM_AUTH_TRIES, app_auth_method), 0, NULL);
+
+	StreamCerver stream;
+	stream_cerver_start (&stream, cerver, port);
+
+	// another client, that is still handled after the others leave
+	const int other = stream_connect (port);
+	unsigned int connected = 1;
+	if (auth) stream_authenticate (other);
+	test_check_unsigned_eq (
+		test_wait_counter (&stream_events[CERVER_EVENT_CLIENT_CONNECTED], connected, TEST_WAIT_SECONDS), connected, NULL
+	);
+
+	for (unsigned int i = 0; i < STREAM_ROUNDS; i++) {
+		const int fd = stream_connect (port);
+		connected += 1;
+
+		if (auth) {
+			stream_authenticate (fd);
+			test_check_unsigned_eq (
+				test_wait_counter (&stream_events[CERVER_EVENT_CLIENT_CONNECTED], connected, TEST_WAIT_SECONDS),
+				connected, NULL
+			);
+		}
+
+		StreamBuffer buffer = { { 0 }, 0 };
+		stream_add (&buffer, PACKET_TYPE_CLIENT, CLIENT_PACKET_TYPE_DISCONNECT, 0, NULL, 0);
+		stream_add_app (&buffer, count);
+		stream_send (fd, &buffer);
+
+		stream_wait_close (fd);
+	}
+
+	test_check_unsigned_eq (
+		__atomic_load_n (&stream_app_packets, __ATOMIC_SEQ_CST), 0, "a packet behind the disconnect was handled"
+	);
+
+	StreamBuffer last = { { 0 }, 0 };
+	stream_add_app (&last, 1);
+	stream_send (other, &last);
+	test_check_unsigned_eq (
+		test_wait_counter (&stream_app_packets, 1, TEST_WAIT_SECONDS), 1, "the other client was not handled"
+	);
+
+	(void) close (other);
+
+	stream_cerver_stop (&stream);
+
+	test_check_unsigned_eq (stream_events[CERVER_EVENT_CLIENT_DISCONNECTED], STREAM_ROUNDS, NULL);
+
+}
+
+static void test_stream_disconnect_poll (void) { stream_disconnect (CERVER_HANDLER_TYPE_POLL, false, STREAM_PACKETS); }
+
+static void test_stream_disconnect_threads (void) { stream_disconnect (CERVER_HANDLER_TYPE_THREADS, false, STREAM_PACKETS); }
+
+static void test_stream_disconnect_only_poll (void) { stream_disconnect (CERVER_HANDLER_TYPE_POLL, false, 0); }
+
+static void test_stream_disconnect_only_threads (void) { stream_disconnect (CERVER_HANDLER_TYPE_THREADS, false, 0); }
+
+static void test_stream_disconnect_auth (void) { stream_disconnect (CERVER_HANDLER_TYPE_POLL, true, STREAM_PACKETS); }
+
+// every client gets the same session id, so a second connection can use it without reading the first reply
+static void *stream_session_id (const void *session_data) {
+
+	(void) session_data;
+
+	return strdup (STREAM_TOKEN);
+
+}
+
+// the disconnect of a client closes all of its connections
+static void test_stream_disconnect_many_poll (void) {
+
+	const u16 port = stream_port++;
+	Cerver *cerver = stream_cerver_create (port, CERVER_HANDLER_TYPE_POLL);
+	test_check_unsigned_eq (cerver_set_auth (cerver, STREAM_AUTH_TRIES, app_auth_method), 0, NULL);
+	test_check_unsigned_eq (cerver_set_sessions (cerver, stream_session_id), 0, NULL);
+	stream_event_register (cerver, CERVER_EVENT_CLIENT_NEW_CONNECTION);
+
+	StreamCerver stream;
+	stream_cerver_start (&stream, cerver, port);
+
+	const int first = stream_connect (port);
+	stream_authenticate (first);
+	test_check_unsigned_eq (
+		test_wait_counter (&stream_events[CERVER_EVENT_CLIENT_CONNECTED], 1, TEST_WAIT_SECONDS), 1, NULL
+	);
+
+	const int second = stream_connect (port);
+	StreamBuffer token = { { 0 }, 0 };
+	stream_add_token (&token, AUTH_PACKET_TYPE_CLIENT_TOKEN, STREAM_TOKEN);
+	stream_send (second, &token);
+	test_check_unsigned_eq (
+		test_wait_counter (&stream_events[CERVER_EVENT_CLIENT_NEW_CONNECTION], 1, TEST_WAIT_SECONDS), 1, NULL
+	);
+
+	StreamBuffer buffer = { { 0 }, 0 };
+	stream_add (&buffer, PACKET_TYPE_CLIENT, CLIENT_PACKET_TYPE_DISCONNECT, 0, NULL, 0);
+	stream_add_app (&buffer, STREAM_PACKETS);
+	stream_send (second, &buffer);
+
+	stream_wait_close (second);
+	stream_wait_close (first);
+
+	stream_cerver_stop (&stream);
+
+	test_check_unsigned_eq (stream_app_packets, 0, "a packet behind the disconnect was handled");
+
+}
+
+static Cerver *stream_admin_cerver_create (const u16 port, const u8 auth_tries) {
+
+	Cerver *cerver = stream_cerver_create (port, CERVER_HANDLER_TYPE_POLL);
+	test_check_unsigned_eq (cerver_set_auth (cerver, auth_tries, app_auth_method), 0, NULL);
+	test_check_unsigned_eq (cerver_set_sessions (cerver, stream_session_id), 0, NULL);
+	test_check_unsigned_eq (cerver_set_admin_enable (cerver), 0, NULL);
+	admin_cerver_set_authenticate (cerver->admin, app_auth_method);
+
+	Handler *admin_handler = handler_create (stream_app_handler);
+	handler_set_direct_handle (admin_handler, true);
+	admin_cerver_set_app_handlers (cerver->admin, admin_handler, NULL);
+
+	stream_event_register (cerver, CERVER_EVENT_ADMIN_CONNECTED);
+	stream_event_register (cerver, CERVER_EVENT_ADMIN_NEW_CONNECTION);
+	stream_event_register (cerver, CERVER_EVENT_ADMIN_FAILED_AUTH);
+
+	return cerver;
+
+}
+
+// the last failed try drops the connection, so its event does not have it
+static void stream_token_failed (
+	Cerver *cerver, const u16 port,
+	const AuthPacketType request_type, const CerverEventType failed_event
+) {
+
+	StreamCerver stream;
+	stream_cerver_start (&stream, cerver, port);
+
+	const int fd = stream_connect (port);
+
+	StreamBuffer buffer = { { 0 }, 0 };
+	stream_add_token (&buffer, request_type, STREAM_UNKNOWN_TOKEN);
+	stream_send (fd, &buffer);
+
+	stream_wait_close (fd);
+
+	test_check_unsigned_eq (
+		test_wait_counter (&stream_events[failed_event], 1, TEST_WAIT_SECONDS), 1, NULL
+	);
+
+	stream_cerver_stop (&stream);
+
+	test_check_unsigned_eq (stream_event_connections, 0, "the event has a connection that was dropped");
+
+}
+
+static void test_stream_token_failed (void) {
+
+	const u16 port = stream_port++;
+	Cerver *cerver = stream_cerver_create (port, CERVER_HANDLER_TYPE_POLL);
+	test_check_unsigned_eq (cerver_set_auth (cerver, STREAM_SINGLE_TRY, app_auth_method), 0, NULL);
+	test_check_unsigned_eq (cerver_set_sessions (cerver, session_default_generate_id), 0, NULL);
+
+	stream_token_failed (cerver, port, AUTH_PACKET_TYPE_CLIENT_TOKEN, CERVER_EVENT_CLIENT_FAILED_AUTH);
+
+}
+
+static void test_stream_admin_token_failed (void) {
+
+	const u16 port = stream_port++;
+	Cerver *cerver = stream_admin_cerver_create (port, STREAM_SINGLE_TRY);
+
+	stream_token_failed (cerver, port, AUTH_PACKET_TYPE_ADMIN_TOKEN, CERVER_EVENT_ADMIN_FAILED_AUTH);
+
+}
+
+// one of the two connections of an admin is closed, the packets behind it are not handled
+static void test_stream_admin_close (void) {
+
+	const u16 port = stream_port++;
+	Cerver *cerver = stream_admin_cerver_create (port, STREAM_AUTH_TRIES);
+
+	StreamCerver stream;
+	stream_cerver_start (&stream, cerver, port);
+
+	const int first = stream_connect (port);
+	StreamBuffer credentials = { { 0 }, 0 };
+	stream_add_auth (&credentials, AUTH_PACKET_TYPE_ADMIN_AUTH);
+	stream_send (first, &credentials);
+	test_check_unsigned_eq (
+		test_wait_counter (&stream_events[CERVER_EVENT_ADMIN_CONNECTED], 1, TEST_WAIT_SECONDS), 1, NULL
+	);
+
+	const int second = stream_connect (port);
+	StreamBuffer token = { { 0 }, 0 };
+	stream_add_token (&token, AUTH_PACKET_TYPE_ADMIN_TOKEN, STREAM_TOKEN);
+	stream_send (second, &token);
+	test_check_unsigned_eq (
+		test_wait_counter (&stream_events[CERVER_EVENT_ADMIN_NEW_CONNECTION], 1, TEST_WAIT_SECONDS), 1, NULL
+	);
+
+	StreamBuffer buffer = { { 0 }, 0 };
+	stream_add (&buffer, PACKET_TYPE_CLIENT, CLIENT_PACKET_TYPE_CLOSE_CONNECTION, 0, NULL, 0);
+	stream_add_app (&buffer, STREAM_PACKETS);
+	stream_send (second, &buffer);
+
+	stream_wait_close (second);
+
+	(void) close (first);
+
+	stream_cerver_stop (&stream);
+
+	test_check_unsigned_eq (stream_app_packets, 0, "a packet behind the close was handled");
+
+}
+
+#pragma endregion
+
+static const StreamTest stream_tests[] = {
+	{ "disconnect-poll", test_stream_disconnect_poll },
+	{ "disconnect-threads", test_stream_disconnect_threads },
+	{ "disconnect-auth", test_stream_disconnect_auth },
+	{ "disconnect-only-poll", test_stream_disconnect_only_poll },
+	{ "disconnect-only-threads", test_stream_disconnect_only_threads },
+	{ "disconnect-many-poll", test_stream_disconnect_many_poll },
+	{ "token-failed", test_stream_token_failed },
+	{ "admin-token-failed", test_stream_admin_token_failed },
+	{ "admin-close", test_stream_admin_close }
+};
+
+// runs every test, or the one of its name
+int main (int argc, const char **argv) {
+
+	(void) printf ("Testing STREAM...\n");
+
+	for (size_t i = 0; i < (sizeof (stream_tests) / sizeof (stream_tests[0])); i++) {
+		if ((argc < 2) || !strcmp (argv[1], stream_tests[i].name)) {
+			stream_tests[i].work ();
+			(void) printf ("%s passed\n", stream_tests[i].name);
+		}
+	}
+
+	(void) printf ("\nDone with STREAM tests!\n\n");
+
+	return 0;
+
+}

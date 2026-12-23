@@ -83,9 +83,11 @@ CERVER_PUBLIC void key_value_pairs_print (
  *
  * The pairs are split by '&' and their keys by the first '='; a piece without a '=' is not added.
  *
+ * A pair that could not be allocated is not added.
+ *
  * @param[in] first the first character of the query
  * @param[in] last the character after the last one of the query
- * @return the new list of KeyValuePair, released with dlist_delete (); NULL for a NULL argument
+ * @return the new list of KeyValuePair, released with dlist_delete (); NULL for a NULL argument or without memory
  */
 CERVER_PUBLIC DoubleList *http_parse_query_into_pairs (
 	const char *first, const char *last

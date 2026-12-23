@@ -92,6 +92,9 @@ static AdminCerverHandlerError admin_cerver_client_packet_handler (
 				),
 				packet->connection->socket->sock_fd
 			)) {
+				// the connection was deleted, with its admin when it had no others,
+				// so the rest of its buffer is not handled
+				case ADMIN_CONNECTIONS_STATUS_NONE:
 				case ADMIN_CONNECTIONS_STATUS_DROPPED:
 					error = ADMIN_CERVER_HANDLER_ERROR_DROPPED;
 					break;
