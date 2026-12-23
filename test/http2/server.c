@@ -5140,8 +5140,9 @@ static void test_server_tunnel_early_end (void) {
 
 }
 
-// the data that waits for the WebSocket takes the window of a stream at most: more resets the stream with
-// ENHANCE_YOUR_CALM, and the WebSocket that starts after it ends without its handshake
+// the data that waits for the WebSocket takes the window of its stream, that does not go back until the WebSocket
+// has it: a client that keeps to its window never sends more than what can wait, and what it sends after the
+// WebSocket started arrives whole
 static void test_server_tunnel_early_limit (void) {
 
 	ServerTest *server = server_test_start (NULL);
@@ -5150,22 +5151,44 @@ static void test_server_tunnel_early_limit (void) {
 
 	Http2TestClient client;
 	http2_client_connect (&client, server->port);
+	client.auto_window = true;
 
 	server_tunnel_open_path (&client, 1, server_tunnel_late_path);
 
-	// the window of the stream is what waits at most: all of it is kept, and one byte more is not
-	u8 *data = server_test_body (SERVER_TEST_TUNNEL_WINDOW + 1);
-	http2_client_send_data (&client, 1, data, SERVER_TEST_TUNNEL_WINDOW, false);
-	http2_client_send_data (&client, 1, data + SERVER_TEST_TUNNEL_WINDOW, 1, false);
-	http2_client_expect_reset (&client, 1, HTTP2_ERROR_ENHANCE_YOUR_CALM);
+	u8 *large = (u8 *) malloc (SERVER_TUNNEL_LARGE_SIZE);
+	u8 *frame = (u8 *) malloc (SERVER_TUNNEL_LARGE_SIZE + SERVER_TUNNEL_FRAME_SIZE);
+	u8 *echoed = (u8 *) malloc (SERVER_TUNNEL_LARGE_SIZE + SERVER_TUNNEL_LARGE_HEADER);
+	test_check_ptr (large);
+	test_check_ptr (frame);
+	test_check_ptr (echoed);
+
+	for (size_t index = 0; index < SERVER_TUNNEL_LARGE_SIZE; index++) large[index] = (u8) (index % UINT8_MAX);
+
+	const size_t length = raw_frame (frame, true, false, HTTP_WEB_SOCKET_OPCODE_BINARY, large, SERVER_TUNNEL_LARGE_SIZE, true);
+
+	// the start of the message is the whole window of the stream: it waits, and its window with it
+	http2_client_send_data (&client, 1, frame, SERVER_TEST_TUNNEL_WINDOW, false);
+	server_test_sync (&client);
+	test_check_unsigned_eq (client.n_stream_updates, 0, "the window of the data that waits went back");
 
 	server_gate_release ();
-	server_tunnel_wait_close (SERVER_TUNNEL_ABNORMAL);
 
-	server_test_check_json (&client, 3);
+	// the rest of the message needs the window that the WebSocket gave back
+	http2_client_send_data (&client, 1, frame + SERVER_TEST_TUNNEL_WINDOW, length - SERVER_TEST_TUNNEL_WINDOW, false);
+	test_check (client.n_stream_updates > 0, "the window of the data that waited did not go back");
 
-	free (data);
+	server_tunnel_read (&client, 1, echoed, SERVER_TUNNEL_LARGE_SIZE + SERVER_TUNNEL_LARGE_HEADER);
+
+	test_check_unsigned_eq (echoed[0], SERVER_TUNNEL_FINAL | HTTP_WEB_SOCKET_OPCODE_BINARY, NULL);
+	test_check (!memcmp (echoed + SERVER_TUNNEL_LARGE_HEADER, large, SERVER_TUNNEL_LARGE_SIZE), "the large message came back changed");
+
+	free (large);
+	free (frame);
+	free (echoed);
+
 	http2_client_close (&client);
+
+	server_tunnel_wait_close (SERVER_TUNNEL_ABNORMAL);
 	server_test_stop (server);
 
 }
