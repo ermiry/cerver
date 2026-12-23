@@ -37,29 +37,40 @@ bool file_exists (const char *filename);
 
 #pragma region main
 
+// the letters and the numbers of ASCII, '-', '_' and '.', and the '/' of a path
+static bool files_filename_byte_is_clean (
+	const char byte, const bool keep_separators
+) {
+
+	return ((byte >= 'a') && (byte <= 'z'))
+		|| ((byte >= 'A') && (byte <= 'Z'))
+		|| ((byte >= '0') && (byte <= '9'))
+		|| (byte == '-') || (byte == '_') || (byte == '.')
+		|| (keep_separators && (byte == '/'));
+
+}
+
+// removes in one pass the bytes that are not clean
+static void files_filename_clean (char *filename, const bool keep_separators) {
+
+	size_t kept = 0;
+	for (size_t idx = 0; filename[idx]; idx++) {
+		if (files_filename_byte_is_clean (filename[idx], keep_separators)) {
+			filename[kept] = filename[idx];
+			kept += 1;
+		}
+	}
+
+	filename[kept] = '\0';
+
+}
+
 // sanitizes a filename to correctly be used to save a file
 // removes every character & whitespaces except for
 // alphabet, numbers, '-', '_' and  '.'
 void files_sanitize_filename (char *filename) {
 
-	if (filename) {
-		for (int i = 0, j; filename[i] != '\0'; ++i) {
-			while (
-				!(filename[i] >= 'a' && filename[i] <= 'z') && !(filename[i] >= 'A' && filename[i] <= 'Z')	// alphabet
-				&& !(filename[i] >= 48 && filename[i] <= 57)												// numbers
-				&& !(filename[i] == '-') && !(filename[i] == '_') && !(filename[i] == '.')					// clean characters
-				&& !(filename[i] == '\0')
-			) {
-				for (j = i; filename[j] != '\0'; ++j) {
-					filename[j] = filename[j + 1];
-				}
-
-				filename[j] = '\0';
-			}
-		}
-
-		c_string_remove_spaces (filename);
-	}
+	if (filename) files_filename_clean (filename, false);
 
 }
 
@@ -67,25 +78,7 @@ void files_sanitize_filename (char *filename) {
 // but also keeps '/' characters
 void files_sanitize_complete_filename (char *filename) {
 
-	if (filename) {
-		for (int i = 0, j; filename[i] != '\0'; ++i) {
-			while (
-				!(filename[i] >= 'a' && filename[i] <= 'z') && !(filename[i] >= 'A' && filename[i] <= 'Z')	// alphabet
-				&& !(filename[i] >= 48 && filename[i] <= 57)												// numbers
-				&& !(filename[i] == '/')																	// path related
-				&& !(filename[i] == '-') && !(filename[i] == '_') && !(filename[i] == '.')					// clean characters
-				&& !(filename[i] == '\0')
-			) {
-				for (j = i; filename[j] != '\0'; ++j) {
-					filename[j] = filename[j + 1];
-				}
-
-				filename[j] = '\0';
-			}
-		}
-
-		c_string_remove_spaces (filename);
-	}
+	if (filename) files_filename_clean (filename, true);
 
 }
 
