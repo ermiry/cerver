@@ -1,7 +1,8 @@
 /**
  * @file http/http2/connection.h
  * @internal
- * @brief A connection of HTTP/2 and its streams, for the files that run it: what its frames do (connection.c).
+ * @brief A connection of HTTP/2 and its streams, for the files that run it: what its frames do (connection.c, that
+ * also has the model of a thread for each connection) and its event loop (loop.c).
  *
  * This header is not installed.
  */
@@ -20,6 +21,7 @@
 #include "cerver/config.h"
 
 #include "cerver/core/cerver.h"
+#include "cerver/events/internal.h"
 #include "cerver/handler/handler.h"
 #include "cerver/network/socket.h"
 
@@ -30,6 +32,7 @@
 #include "cerver/http/http2/hpack.h"
 #include "cerver/http/http2/http2.h"
 #include "cerver/http/http2/internal.h"
+#include "cerver/http/http2/queue.h"
 #include "cerver/http/http2/request.h"
 #include "cerver/http/http2/stream.h"
 #include "cerver/http/websockets/internal.h"
@@ -37,6 +40,9 @@
 #ifdef __cplusplus
 extern "C" {
 #endif
+
+// the pool of a request has no place for it
+#define HTTP2_STATUS_UNAVAILABLE				503
 
 // the streams that the connection reset whose late frames are ignored, at least: a connection remembers as many
 // as the streams that it takes at once, because each one of them can be answered before its request ended
@@ -60,6 +66,18 @@ extern "C" {
 typedef struct Http2Connection Http2Connection;
 
 typedef struct Http2Actions Http2Actions;
+
+// where a connection of an event loop is
+typedef enum Http2LoopState {
+
+	// it reads and writes, also after the GOAWAY of a normal end
+	HTTP2_LOOP_STATE_OPEN		= 0,
+	// it takes nothing more: what it has to say is written, and then what its client still sends is discarded
+	HTTP2_LOOP_STATE_LINGER		= 1,
+	// its socket was shut down, it waits for the threads that use it
+	HTTP2_LOOP_STATE_ENDED		= 2
+
+} Http2LoopState;
 
 // the frames of a response that wait to leave in one send, while the socket is locked for them
 typedef struct Http2Output {
@@ -181,6 +199,45 @@ struct Http2Stream {
 	// the WebSocket ended in the thread of the request: the thread of the connection ends it; read with __atomic
 	bool tunnel_finished;
 
+	// its request was not given to a thread
+	bool waiting;
+
+	// the rest is of a connection of an event loop, protected by its mutex
+
+	// the bytes of the response that wait for a window, the trailers and the end that follow them
+	Http2Bytes queued;
+	HttpHeaders *queued_trailers;
+	bool queued_end;
+
+	// the last frame of the response was written in the queue of the connection, and the handler ended
+	bool answered;
+	bool handled;
+
+	// no thread has its job anymore
+	bool job_ended;
+
+	// it is one of the streams that can send
+	bool sending;
+	struct Http2Stream *sending_next;
+
+	// of the thread that handles the request: the deadline of its send and the errno that stopped it
+	const struct timespec *send_until;
+	int send_error;
+
+	// something of its response was queued since its sends began
+	bool send_queued;
+
+	// when its request was ready, for the time that it waits for a thread
+	double ready_at;
+	u64 parked_since;
+	unsigned int lane;
+	struct HttpPool *pool;
+	EventWaiter waiter;
+
+	// when the response has to be out once its handler ended, and what the connection had sent when it was set
+	double send_deadline;
+	u64 send_framed;
+
 };
 
 struct Http2Connection {
@@ -201,7 +258,8 @@ struct Http2Connection {
 	Http2FrameParser parser;
 	Http2HpackDecoder *decoder;
 
-	// used with the write mutex of the socket: the blocks leave in the order in which they are encoded
+	// used with the write mutex of the socket, or with the mutex of the connection in an event loop: the blocks leave
+	// in the order in which they are encoded
 	Http2HpackEncoder *encoder;
 
 	size_t preface_read;
@@ -289,6 +347,59 @@ struct Http2Connection {
 
 	// the receives of the streams that no thread handled, deleted by the thread of the connection without its mutex
 	HttpReceive *detached;
+
+	// the requests of the streams of the table that no thread has
+	unsigned int n_waiting;
+
+	// a window of its client changed since its loop looked at it
+	bool windows_changed;
+
+	// the rest is of a connection of an event loop, NULL for the one of a thread
+	EventLoop *loop;
+
+	// its receive is the one of the connection of HTTP/1.1 that it was, with a reference of its own to the socket
+	CerverReceive receive;
+
+	Http2LoopState loop_state;
+	EventSource source;
+	EventTimer timer;
+
+	// what other threads asked the loop for, with __atomic; the first one gives the task to the loop
+	unsigned int requests;
+	EventTask task;
+
+	// protected by the mutex: what waits to be written, the streams that can send in their turns,
+	// the bytes of their data that were framed, and the threads that wait for a place in the queue
+	Http2Queue queue;
+	Http2Stream *sending_first;
+	Http2Stream *sending_last;
+	u64 framed;
+	unsigned int n_senders;
+
+	// the requests that the threads of each pool have, a part of them at most
+	unsigned int lanes_running[EVENT_LOOP_LANES_SIZE];
+
+	// the soonest of the times of the connection, 0 without one; protected by the mutex
+	double next_deadline;
+
+	// the timer of the loop has that deadline
+	bool timer_set;
+
+	// only of the loop: when the output has to be written, and the end of the linger
+	double output_deadline;
+	double linger_deadline;
+	bool writes_ended;
+	bool writes_more;
+
+	// it counts as a pending one of its loop, and as an idle one
+	bool pending;
+	bool idle;
+	double idle_since;
+
+	struct Http2Connection *loop_previous;
+	struct Http2Connection *loop_next;
+	struct Http2Connection *idle_previous;
+	struct Http2Connection *idle_next;
 
 };
 
@@ -382,6 +493,8 @@ CERVER_HIDDEN void http2_connection_remove (
 	Http2Connection *connection, Http2Stream *stream, const bool finished
 );
 
+CERVER_HIDDEN void http2_stream_given (Http2Stream *stream);
+
 CERVER_HIDDEN void http2_stream_uncount (Http2Stream *stream);
 
 CERVER_HIDDEN void http2_stream_handle (Http2Stream *stream);
@@ -420,6 +533,15 @@ CERVER_HIDDEN u8 http2_connection_send_word (
 CERVER_HIDDEN u8 http2_connection_send_goaway (Http2Connection *connection, const Http2Error error);
 
 CERVER_HIDDEN u8 http2_connection_send_settings (Http2Connection *connection);
+
+// the pool of the request is full and nothing waits for a place in it: the request is answered with its head, like one
+// of HTTP/1.1, and its body is not taken. It counts the request
+// called with the mutex of the connection
+CERVER_HIDDEN bool http2_loop_refuse_head (Http2Stream *stream);
+
+// a stream of a connection of a loop leaves the table: nothing of it waits in the queues of the connection anymore
+// called with the mutex of the connection
+CERVER_HIDDEN void http2_loop_stream_left (Http2Connection *connection, Http2Stream *stream);
 
 #ifdef __cplusplus
 }

@@ -87,7 +87,14 @@ typedef enum EventSourceType {
 	 *
 	 * @since 2.1b-24
 	 */
-	EVENT_SOURCE_TYPE_REMOTE			= 4
+	EVENT_SOURCE_TYPE_REMOTE			= 4,
+	/**
+	 * @internal
+	 * @brief A connection of HTTP/2 (http/http2/loop.c).
+	 *
+	 * @since 2.1b-32
+	 */
+	EVENT_SOURCE_TYPE_HTTP2				= 5
 
 } EventSourceType;
 
@@ -368,7 +375,14 @@ typedef enum EventTimerOwner {
 	 *
 	 * @since 2.1b-21
 	 */
-	EVENT_TIMER_OWNER_WEB_SOCKET		= 1
+	EVENT_TIMER_OWNER_WEB_SOCKET		= 1,
+	/**
+	 * @internal
+	 * @brief A connection of HTTP/2 (http/http2/loop.c).
+	 *
+	 * @since 2.1b-32
+	 */
+	EVENT_TIMER_OWNER_HTTP2				= 2
 
 } EventTimerOwner;
 
@@ -889,6 +903,19 @@ typedef struct EventLoop {
 	 */
 	struct HttpConnection *stripped;
 
+	/**
+	 * @internal
+	 * @brief The connections of HTTP/2 of the loop (http/http2/loop.c), only its thread uses them: they count in
+	 * #n_connections like the other ones.
+	 *
+	 * @since 2.1b-32
+	 */
+	struct Http2Connection *http2_connections;
+	/** @internal @brief The one of them that has been idle the longest, NULL without one. */
+	struct Http2Connection *http2_idle_first;
+	/** @internal @brief The last one that was idle. */
+	struct Http2Connection *http2_idle_last;
+
 	/** @internal @brief Every connection that the loop has taken; atomic. */
 	u64 n_accepted;
 	/** @internal @brief Every connection of the loop that ended; atomic. */
@@ -901,6 +928,14 @@ typedef struct EventLoop {
 
 	/** @internal @brief The loop does not accept more connections and ends the ones without a request; atomic. */
 	bool stopping;
+	/**
+	 * @internal
+	 * @brief The thread of the loop did what #stopping asks for at least once: from then on it does not take a new
+	 * request; atomic.
+	 *
+	 * @since 2.1b-32
+	 */
+	bool stopped;
 	/** @internal @brief Pending connections are answered with 503 instead of being completed; atomic. */
 	bool rejecting;
 	/** @internal @brief The loop ends when it has no connections; atomic. */
@@ -1032,6 +1067,24 @@ CERVER_HIDDEN void event_loop_complete (EventLoop *loop, struct HttpConnection *
  * @since 2.1b-21
  */
 CERVER_HIDDEN void event_loop_web_socket_push (EventLoop *loop, struct _HttpWebSocket *web_socket);
+
+/**
+ * @internal
+ * @brief Counts a connection of the loop, also against the limit of its cerver.
+ *
+ * @param[in,out] loop the loop
+ * @since 2.1b-32
+ */
+CERVER_HIDDEN void event_loop_connections_add (EventLoop *loop);
+
+/**
+ * @internal
+ * @brief A connection of the loop that was counted ended.
+ *
+ * @param[in,out] loop the loop
+ * @since 2.1b-32
+ */
+CERVER_HIDDEN void event_loop_connections_remove (EventLoop *loop);
 
 /**
  * @internal
@@ -1411,7 +1464,7 @@ CERVER_HIDDEN u8 event_loop_group_run (struct _Cerver *cerver);
  * #EVENT_LOOP_GROUP_NO_DEADLINE waits until they end
  * @return true when no loop has a request that is not in the thpool
  */
-CERVER_HIDDEN bool event_loop_group_quiesce (EventLoopGroup *group, const bool reject, const u64 deadline);
+CERVER_PRIVATE bool event_loop_group_quiesce (EventLoopGroup *group, const bool reject, const u64 deadline);
 
 /**
  * @internal

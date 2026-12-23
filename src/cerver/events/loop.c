@@ -22,6 +22,7 @@
 #include "cerver/handler/internal.h"
 
 #include "cerver/http/core/connection.h"
+#include "cerver/http/http2/internal.h"
 #include "cerver/http/security/internal.h"
 #include "cerver/http/websockets/internal.h"
 
@@ -100,6 +101,8 @@ static void event_loop_listeners_delete (EventLoop *loop) {
 void event_loop_delete (EventLoop *loop) {
 
 	if (loop) {
+		http2_loop_delete (loop);
+
 		event_loop_recycled_delete (loop);
 
 		// the requests of the WebSocket connections that the loop did not take hold their references
@@ -261,7 +264,7 @@ static unsigned int event_loop_total_connections (const EventLoop *loop) {
 
 }
 
-static void event_loop_connections_add (EventLoop *loop) {
+void event_loop_connections_add (EventLoop *loop) {
 
 	(void) __atomic_add_fetch (&loop->n_accepted, 1, __ATOMIC_RELEASE);
 
@@ -270,7 +273,7 @@ static void event_loop_connections_add (EventLoop *loop) {
 
 }
 
-static void event_loop_connections_remove (EventLoop *loop) {
+void event_loop_connections_remove (EventLoop *loop) {
 
 	(void) __atomic_add_fetch (&loop->n_ended, 1, __ATOMIC_RELEASE);
 
@@ -1435,7 +1438,11 @@ static void event_loop_stop_check (EventLoop *loop) {
 
 		event_loop_idle_end (loop);
 
+		http2_loop_stop (loop);
+
 		if (__atomic_load_n (&loop->rejecting, __ATOMIC_ACQUIRE)) event_loop_reject_pending (loop);
+
+		__atomic_store_n (&loop->stopped, true, __ATOMIC_RELEASE);
 	}
 
 	if (__atomic_load_n (&loop->finishing, __ATOMIC_ACQUIRE) && event_loop_parked (loop)) {
@@ -1453,7 +1460,10 @@ static void event_loop_timer_expired (EventTimer *timer, void *loop_ptr) {
 	EventLoop *loop = (EventLoop *) loop_ptr;
 
 	if (timer == &loop->idle_timer) event_loop_idle_sweep (loop);
-	else if (timer->owner_type == EVENT_TIMER_OWNER_WEB_SOCKET) http_web_socket_loop_timeout ((struct _HttpWebSocket *) timer->owner);
+	else if (timer->owner_type == EVENT_TIMER_OWNER_WEB_SOCKET) {
+		http_web_socket_loop_timeout ((struct _HttpWebSocket *) timer->owner);
+	}
+	else if (timer->owner_type == EVENT_TIMER_OWNER_HTTP2) http2_loop_timeout ((struct Http2Connection *) timer->owner);
 	else http_connection_timeout ((HttpConnection *) timer->owner);
 
 }
@@ -1474,6 +1484,10 @@ static void event_loop_ready_handle (EventLoop *loop, const int n_ready) {
 
 		else if (ready->source->type == EVENT_SOURCE_TYPE_WEB_SOCKET) {
 			http_web_socket_loop_ready ((struct _HttpWebSocket *) ready->source->owner, ready->ready);
+		}
+
+		else if (ready->source->type == EVENT_SOURCE_TYPE_HTTP2) {
+			http2_loop_ready ((struct Http2Connection *) ready->source->owner, ready->ready);
 		}
 
 		else if (ready->source->type == EVENT_SOURCE_TYPE_REMOTE) {

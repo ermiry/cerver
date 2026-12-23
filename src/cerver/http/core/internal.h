@@ -154,7 +154,7 @@ CERVER_HIDDEN void http_cerver_drain_expire (struct _HttpCerver *http_cerver);
  * @param[in] http_cerver the HTTP cerver
  * @return true once http_cerver_drain_expire () was called
  */
-CERVER_HIDDEN bool http_cerver_drain_is_expired (const struct _HttpCerver *http_cerver);
+CERVER_PRIVATE bool http_cerver_drain_is_expired (const struct _HttpCerver *http_cerver);
 
 /**
  * @internal

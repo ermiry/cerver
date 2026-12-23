@@ -251,8 +251,11 @@ static unsigned int event_loop_group_threads_start (EventLoopGroup *group) {
 	for (unsigned int idx = 0; (idx < group->n_loops) && !errors; idx++) {
 		EventLoop *loop = group->loops[idx];
 
+		// before its thread, that can take a connection right away: who ends the loops has to count it
+		__atomic_store_n (&loop->started, true, __ATOMIC_RELEASE);
+
 		errors = thread_create_joinable (&loop->thread, event_loop_group_thread, loop);
-		if (!errors) loop->started = true;
+		if (errors) __atomic_store_n (&loop->started, false, __ATOMIC_RELEASE);
 	}
 
 	if (errors) {
@@ -551,7 +554,8 @@ u8 event_loop_group_run (struct _Cerver *cerver) {
 
 #pragma region drain
 
-// no loop has a request that has not gone to the thpool to be handled
+// no loop has a request that has not gone to the thpool to be handled, and none of them takes a new one: a client of
+// HTTP/2 can send another request until its loop tells it that the connection ends
 static bool event_loop_group_is_quiet (const EventLoopGroup *group) {
 
 	bool quiet = true;
@@ -559,7 +563,8 @@ static bool event_loop_group_is_quiet (const EventLoopGroup *group) {
 	for (unsigned int idx = 0; (idx < group->n_loops) && quiet; idx++) {
 		const EventLoop *loop = group->loops[idx];
 
-		quiet = !loop->started || !event_loop_pending (loop);
+		quiet = !__atomic_load_n (&loop->started, __ATOMIC_ACQUIRE)
+			|| (__atomic_load_n (&loop->stopped, __ATOMIC_ACQUIRE) && !event_loop_pending (loop));
 	}
 
 	return quiet;
@@ -574,7 +579,7 @@ static bool event_loop_group_has_ended (const EventLoopGroup *group) {
 	for (unsigned int idx = 0; (idx < group->n_loops) && ended; idx++) {
 		const EventLoop *loop = group->loops[idx];
 
-		ended = !loop->started || __atomic_load_n (&loop->ended, __ATOMIC_ACQUIRE);
+		ended = !__atomic_load_n (&loop->started, __ATOMIC_ACQUIRE) || __atomic_load_n (&loop->ended, __ATOMIC_ACQUIRE);
 	}
 
 	return ended;
@@ -658,10 +663,10 @@ static void event_loop_group_join (EventLoopGroup *group) {
 	for (unsigned int idx = 0; idx < group->n_loops; idx++) {
 		EventLoop *loop = group->loops[idx];
 
-		if (loop->started && __atomic_load_n (&loop->ended, __ATOMIC_ACQUIRE)) {
+		if (__atomic_load_n (&loop->started, __ATOMIC_ACQUIRE) && __atomic_load_n (&loop->ended, __ATOMIC_ACQUIRE)) {
 			(void) pthread_join (loop->thread, NULL);
 
-			loop->started = false;
+			__atomic_store_n (&loop->started, false, __ATOMIC_RELEASE);
 		}
 	}
 

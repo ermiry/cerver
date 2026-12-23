@@ -376,9 +376,14 @@ u8 http2_connection_send_settings (Http2Connection *connection) {
 	next += HTTP2_FRAME_SETTING_SIZE;
 	http2_frame_setting_write (next, HTTP2_SETTING_NO_RFC7540_PRIORITIES, HTTP2_CONNECTION_SETTING_ON);
 	next += HTTP2_FRAME_SETTING_SIZE;
-	http2_frame_setting_write (next, HTTP2_SETTING_ENABLE_CONNECT_PROTOCOL, HTTP2_CONNECTION_SETTING_ON);
 
-	const Http2Frame frame = { HTTP2_CONNECTION_SETTINGS_SIZE, HTTP2_FRAME_TYPE_SETTINGS, 0, 0 };
+	// the WebSockets over a stream need a thread that reads their connection
+	if (!connection->loop) {
+		http2_frame_setting_write (next, HTTP2_SETTING_ENABLE_CONNECT_PROTOCOL, HTTP2_CONNECTION_SETTING_ON);
+		next += HTTP2_FRAME_SETTING_SIZE;
+	}
+
+	const Http2Frame frame = { (u32) (next - payload), HTTP2_FRAME_TYPE_SETTINGS, 0, 0 };
 
 	if (settings->settings_timeout) connection->settings_deadline = http2_time () + (double) settings->settings_timeout;
 
@@ -749,6 +754,9 @@ static bool http2_connection_add (Http2Connection *connection, Http2Stream *stre
 	if (stream->in_table) {
 		stream->counted = true;
 		connection->n_counted += 1;
+
+		stream->waiting = true;
+		connection->n_waiting += 1;
 	}
 
 	return stream->in_table;
@@ -766,15 +774,30 @@ void http2_stream_uncount (Http2Stream *stream) {
 
 }
 
+// the request of the stream is not one that waits for a thread anymore
+// called with the mutex of the connection
+void http2_stream_given (Http2Stream *stream) {
+
+	if (stream->waiting) {
+		stream->waiting = false;
+		stream->connection->n_waiting -= 1;
+	}
+
+}
+
 // takes a stream out of the table: it is closed for its client; the thread that handles its request keeps it
 // called with the mutex of the connection
 void http2_connection_remove (Http2Connection *connection, Http2Stream *stream, const bool finished) {
 
 	if (stream->in_table) {
+		if (connection->loop) http2_loop_stream_left (connection, stream);
+
 		const unsigned int size = connection->settings.max_concurrent_streams;
 		for (unsigned int index = 0; index < size; index++) {
 			if (connection->streams[index] == stream) connection->streams[index] = NULL;
 		}
+
+		http2_stream_given (stream);
 
 		stream->in_table = false;
 		stream->state = HTTP2_STREAM_STATE_CLOSED;
@@ -784,7 +807,7 @@ void http2_connection_remove (Http2Connection *connection, Http2Stream *stream, 
 		connection->closed_next = (connection->closed_next + 1) % HTTP2_CONNECTION_CLOSED_MEMORY;
 
 		// a stream whose request is still handled after its client reset it keeps its place
-		if (finished || !stream->dispatched) http2_stream_uncount (stream);
+		if (finished || !stream->dispatched || stream->job_ended) http2_stream_uncount (stream);
 
 		http2_stream_release (stream);
 
@@ -831,6 +854,9 @@ static bool http2_connection_was_closed (const Http2Connection *connection, cons
 void http2_stream_cancel (Http2Connection *connection, Http2Stream *stream) {
 
 	__atomic_store_n (&stream->cancelled, true, __ATOMIC_RELEASE);
+
+	// the handler of an event loop already ended: no send of it fails to count the response that its client did not take
+	if (stream->handled && !stream->answered) CERVER_STATS_ADD (connection->http_cerver->n_failed_responses, 1);
 
 	http2_connection_remove (connection, stream, false);
 
@@ -1013,6 +1039,7 @@ void http2_stream_stopped (Http2Stream *stream) {
 	if (stream->running) {
 		stream->running = false;
 		stream->connection->n_running -= 1;
+		if (stream->connection->loop) stream->connection->lanes_running[stream->lane] -= 1;
 	}
 
 }
@@ -1295,6 +1322,12 @@ static void http2_connection_request_select (
 	// the upgrade of a WebSocket is complete with its head, and its stream goes on
 	stream->tunnel = stream->request.tunnel;
 
+	// an event loop does not open them, and its settings said so
+	if (stream->tunnel && connection->loop) {
+		http2_actions_respond (connection, actions, stream, stream->id, HTTP2_STATUS_NOT_IMPLEMENTED);
+		return;
+	}
+
 	stream->received = stream->request.head_size;
 
 	stream->verdict = stream->request.verdict;
@@ -1320,6 +1353,10 @@ static void http2_connection_request_select (
 
 	else if (receive->message.has_length && http2_stream_memory_exceeds (stream, receive->message.length)) {
 		http2_actions_respond (connection, actions, stream, stream->id, HTTP2_STATUS_TOO_LARGE);
+	}
+
+	else if (connection->loop && http2_loop_refuse_head (stream)) {
+		http2_actions_respond (connection, actions, stream, stream->id, HTTP2_STATUS_UNAVAILABLE);
 	}
 
 }
@@ -2051,6 +2088,7 @@ static void http2_connection_on_settings (
 	actions->acknowledge_settings = (actions->error == HTTP2_ERROR_NO_ERROR);
 
 	// the streams that waited for a window may have one now
+	connection->windows_changed = true;
 	(void) pthread_cond_broadcast (&connection->condition);
 
 }
@@ -2091,6 +2129,7 @@ static void http2_connection_on_window_update (
 
 	// the WebSockets of the streams never wait for a window: what their queues keep leaves now
 	actions->window_grew = (connection->tunnels != NULL);
+	connection->windows_changed = true;
 
 	(void) pthread_cond_broadcast (&connection->condition);
 

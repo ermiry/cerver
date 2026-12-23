@@ -31,7 +31,9 @@
 extern "C" {
 #endif
 
+struct _Connection;
 struct _HttpCerver;
+struct EventLoop;
 struct Http2Actions;
 struct Http2Connection;
 
@@ -104,6 +106,60 @@ CERVER_HIDDEN bool http2_preface_peek (const int sock_fd, const unsigned int tim
  * @return true when the thread started; false leaves the receive and its connection to the caller
  */
 CERVER_HIDDEN bool http2_connection_start (CerverReceive *cr);
+
+/**
+ * @internal
+ * @brief An event loop takes a connection that speaks HTTP/2: its frames are read and written by the loop, and the
+ * request of each stream runs in the pool of its cerver.
+ *
+ * @param[in,out] loop the loop, the caller is its thread; the socket is not in its poller
+ * @param[in,out] peer the connection, that the loop drops when it ends
+ * @param[in] bytes what was read of it, from the preface of its client; NULL without them
+ * @param[in] length the number of bytes
+ * @return true when the loop took it, it can have ended already; false without memory, the caller still has it
+ * @since 2.1b-32
+ */
+CERVER_HIDDEN bool http2_loop_adopt (
+	struct EventLoop *loop, struct _Connection *peer, const char *bytes, const size_t length
+);
+
+/**
+ * @internal
+ * @brief Handles what the poller of the loop reported of a connection of HTTP/2.
+ *
+ * @param[in,out] connection the connection, that can end
+ * @param[in] ready EVENT_READY_* flags
+ * @since 2.1b-32
+ */
+CERVER_HIDDEN void http2_loop_ready (struct Http2Connection *connection, const unsigned int ready);
+
+/**
+ * @internal
+ * @brief Handles the soonest of the times of a connection of HTTP/2.
+ *
+ * @param[in,out] connection the connection, that can end
+ * @since 2.1b-32
+ */
+CERVER_HIDDEN void http2_loop_timeout (struct Http2Connection *connection);
+
+/**
+ * @internal
+ * @brief Tells the connections of HTTP/2 of a loop that stops to end after the requests that they have; the ones
+ * that no thread has are refused when the loop rejects them. It can be called in each step.
+ *
+ * @param[in,out] loop the loop
+ * @since 2.1b-32
+ */
+CERVER_HIDDEN void http2_loop_stop (struct EventLoop *loop);
+
+/**
+ * @internal
+ * @brief Releases the connections of HTTP/2 of a loop that is released, no thread uses them.
+ *
+ * @param[in,out] loop the loop
+ * @since 2.1b-32
+ */
+CERVER_HIDDEN void http2_loop_delete (struct EventLoop *loop);
 
 /**
  * @internal
