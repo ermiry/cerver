@@ -40,6 +40,7 @@
 #include <cerver/http/http2/frame.h>
 #include <cerver/http/http2/hpack.h>
 #include <cerver/http/http2/http2.h>
+#include <cerver/http/http2/priority.h>
 #include <cerver/http/http2/stream.h>
 #include <cerver/http/requests/request.h>
 #include <cerver/http/responses/response.h>
@@ -82,6 +83,10 @@
 
 // the milliseconds that a connection waits for its next request, and the ones that wait together
 #define SERVER_TEST_IDLE_TIMEOUT			(1 << 9)
+
+// the milliseconds of the WebSockets that send pings
+#define SERVER_TUNNEL_PING_INTERVAL			(1 << 7)
+#define SERVER_TUNNEL_PONG_TIMEOUT			(1 << 8)
 #define SERVER_TEST_IDLE_CLIENTS			3
 
 // the most connections of a cerver that is at its limit
@@ -153,6 +158,9 @@ static const u8 server_test_table_fields[] = {
 	0x01, 0x09, 'l', 'o', 'c', 'a', 'l', 'h', 'o', 's', 't'
 };
 
+// the fds of the process of the tests are below it
+#define SERVER_TEST_MAX_FD					(1 << 8)
+
 // a body that its handler reads by pieces: larger than the window of a stream, so its client only sends all of
 // it when the handler reads; and the limit of the endpoint that takes a small one, with a body over it
 #define SERVER_TEST_PIECE_SIZE				4096
@@ -164,6 +172,7 @@ static const u8 server_test_table_fields[] = {
 // only takes a part of a piece, that their client resets while the rest of the piece waits
 #define SERVER_TEST_FILE_TEMPLATE			"/tmp/cerver-http2-XXXXXX.json"
 #define SERVER_TEST_FILE_SUFFIX_LENGTH		5
+// more than one piece of the ones that are read at once
 #define SERVER_TEST_FILE_SIZE				(1 << 18)
 #define SERVER_TEST_FILE_BYTE				'f'
 #define SERVER_TEST_FILE_WINDOW				(1 << 10)
@@ -389,9 +398,6 @@ static const char *server_test_small_length = { "3" };
 // the PING ACK that arrive before the GOAWAY of a flood: the SETTINGS of the client counts as one control frame
 #define SERVER_TEST_FLOOD_PINGS				SERVER_TEST_MAX_CONTROL
 #define SERVER_TEST_FLOOD_SETTINGS			(SERVER_TEST_MAX_CONTROL - 1)
-// the WINDOW_UPDATE frames that a client can send without any DATA, and the small responses whose updates pass them
-#define SERVER_TEST_UPDATES_GRACE			(1 << 6)
-#define SERVER_TEST_SMALL_RESPONSES			((1 << 6) + (1 << 4))
 
 // the size of the fragments of a header block that grows over its limit, and the CONTINUATION frames after its
 // HEADERS that pass the limit of an attack: four times the largest list with a frame
@@ -427,6 +433,10 @@ static const char *server_test_small_length = { "3" };
 // the blocks of the size of an HttpCerver that are poisoned before one is created
 #define SERVER_TEST_POISON_BLOCKS			8
 
+// the WINDOW_UPDATE frames that a client can send without any DATA, and the small responses whose updates pass them
+#define SERVER_TEST_UPDATES_GRACE			(1 << 6)
+#define SERVER_TEST_SMALL_RESPONSES			((1 << 6) + (1 << 4))
+
 // the requests of one connection that the pool handles at once: half of its threads
 #define SERVER_TEST_MAX_RUNNING				(SERVER_TEST_THREADS / 2)
 
@@ -449,9 +459,6 @@ static const char *server_test_small_length = { "3" };
 #define SERVER_TEST_HTTP1_SIZE				(1 << 12)
 
 #define SERVER_TEST_MILLISECONDS_PER_SECOND	1000.0
-
-// the fds of the process where the sockets that a cerver accepted are searched
-#define SERVER_TEST_MAX_FD					(1 << 8)
 
 static const u8 server_test_ping_payload[HTTP2_FRAME_PING_SIZE] = { 'c', 'e', 'r', 'v', 'e', 'r', 'h', '2' };
 
@@ -501,6 +508,24 @@ static const char *server_test_connection_fields[] = {
 };
 
 #define SERVER_TEST_N_CONNECTION_FIELDS		5
+
+// the code of a WebSocket that closed
+#define SERVER_TUNNEL_NORMAL				1000
+
+// the messages that a client sends before it leaves, and the time that each one takes
+#define SERVER_TUNNEL_LAST_MESSAGES			10
+#define SERVER_TUNNEL_MESSAGE_WAIT			20000
+#define SERVER_TUNNEL_SMALL_SIZE			(1 << 6)
+
+// the times that a stream ends while another thread sends in its WebSocket
+#define SERVER_TUNNEL_SENDER_ROUNDS			10
+
+// the window of the streams when only the one of the connection holds them
+#define SERVER_TUNNEL_STREAM_WINDOW			(1 << 20)
+
+// the messages before the close of the server, and a window with place for a part of one
+#define SERVER_TUNNEL_BYE_MESSAGES			5
+#define SERVER_TUNNEL_SMALL_WINDOW			(1 << 3)
 
 static u16 server_test_port = SERVER_TEST_PORT_BASE;
 
@@ -1086,12 +1111,14 @@ static void server_test_watch_handler (
 
 // the WebSockets over the streams of HTTP/2 (RFC 8441): their openings, their closes and the code of the last one
 static unsigned int server_tunnel_opens = 0;
+static unsigned int server_tunnel_messages = 0;
 static unsigned int server_tunnel_closes = 0;
 static unsigned int server_tunnel_close_code = 0;
 
 static void server_tunnel_counters_reset (void) {
 
 	__atomic_store_n (&server_tunnel_opens, 0, __ATOMIC_SEQ_CST);
+	__atomic_store_n (&server_tunnel_messages, 0, __ATOMIC_SEQ_CST);
 	__atomic_store_n (&server_tunnel_closes, 0, __ATOMIC_SEQ_CST);
 	__atomic_store_n (&server_tunnel_close_code, 0, __ATOMIC_SEQ_CST);
 
@@ -1131,6 +1158,44 @@ static const HttpWebSocketHandlers server_tunnel_handlers = {
 	NULL, NULL, server_tunnel_on_close, NULL, NULL
 };
 
+// a WebSocket that only counts what it receives, each message takes a moment
+static void server_tunnel_count_on_message (
+	HttpWebSocket *web_socket, HttpWebSocketOpcode type, const void *data, size_t size
+) {
+
+	(void) web_socket;
+	(void) type;
+	(void) data;
+	(void) size;
+
+	(void) usleep (SERVER_TUNNEL_MESSAGE_WAIT);
+	test_counter_add (&server_tunnel_messages);
+
+}
+
+static const HttpWebSocketHandlers server_tunnel_count_handlers = {
+	NULL, server_tunnel_on_open, server_tunnel_count_on_message, NULL,
+	NULL, NULL, server_tunnel_on_close, NULL, NULL
+};
+
+// a WebSocket that answers some times and closes: its last messages are still in its queue when it does
+static void server_tunnel_bye_on_message (
+	HttpWebSocket *web_socket, HttpWebSocketOpcode type, const void *data, size_t size
+) {
+
+	for (unsigned int index = 0; index < SERVER_TUNNEL_BYE_MESSAGES; index++) {
+		(void) http_web_socket_send (web_socket, type, data, size);
+	}
+
+	(void) http_web_socket_close (web_socket, SERVER_TUNNEL_NORMAL, NULL);
+
+}
+
+static const HttpWebSocketHandlers server_tunnel_bye_handlers = {
+	NULL, server_tunnel_on_open, server_tunnel_bye_on_message, NULL,
+	NULL, NULL, server_tunnel_on_close, NULL, NULL
+};
+
 // a WebSocket that starts over its stream only when the gate opens: the data of its stream that arrives before
 // waits for it
 static void server_tunnel_late_on_open (HttpWebSocket *web_socket) {
@@ -1148,6 +1213,36 @@ static const HttpWebSocketHandlers server_tunnel_late_handlers = {
 	NULL, NULL, server_tunnel_on_close, NULL, NULL
 };
 
+// a WebSocket that another thread uses until it ends: the thread keeps it, and its stream can end at any time
+static void *server_tunnel_sender (void *web_socket_ptr) {
+
+	HttpWebSocket *web_socket = (HttpWebSocket *) web_socket_ptr;
+
+	while (!http_web_socket_send (web_socket, HTTP_WEB_SOCKET_OPCODE_TEXT, "sent", 4)) (void) sched_yield ();
+
+	http_web_socket_release (web_socket);
+	test_counter_add (&server_tunnel_messages);
+
+	return NULL;
+
+}
+
+static void server_tunnel_sent_on_open (HttpWebSocket *web_socket) {
+
+	server_tunnel_on_open (web_socket);
+
+	pthread_t thread;
+	if (!pthread_create (&thread, NULL, server_tunnel_sender, http_web_socket_retain (web_socket))) {
+		(void) pthread_detach (thread);
+	}
+
+}
+
+static const HttpWebSocketHandlers server_tunnel_sent_handlers = {
+	NULL, server_tunnel_sent_on_open, server_tunnel_on_message, NULL,
+	NULL, NULL, server_tunnel_on_close, NULL, NULL
+};
+
 static void server_tunnel_routes (HttpCerver *http_cerver) {
 
 	HttpGroup *ws = http_cerver_group_create (http_cerver, "ws");
@@ -1156,6 +1251,16 @@ static void server_tunnel_routes (HttpCerver *http_cerver) {
 	http_group_set_web_socket_handlers (ws, &server_tunnel_handlers);
 	test_check_ptr (http_group_web_socket_add (ws, "echo", NULL));
 	test_check_ptr (http_group_web_socket_add (ws, "late", &server_tunnel_late_handlers));
+	test_check_ptr (http_group_web_socket_add (ws, "count", &server_tunnel_count_handlers));
+	test_check_ptr (http_group_web_socket_add (ws, "bye", &server_tunnel_bye_handlers));
+	test_check_ptr (http_group_web_socket_add (ws, "sent", &server_tunnel_sent_handlers));
+
+	HttpEndpoint *ping = http_group_web_socket_add (ws, "ping", NULL);
+	test_check_ptr (ping);
+	http_web_socket_settings_set_ping_milliseconds (
+		http_endpoint_get_web_socket_settings (ping),
+		test_milliseconds (SERVER_TUNNEL_PING_INTERVAL), test_milliseconds (SERVER_TUNNEL_PONG_TIMEOUT)
+	);
 
 }
 
@@ -5367,12 +5472,18 @@ static void test_server_start_guards (void) {
 #define SERVER_TUNNEL_LARGE_HEADER			10
 #define SERVER_TUNNEL_FINAL					0x80
 
+// the pongs of a client that no ping asked for
+#define SERVER_TUNNEL_PONG_SIZE				100
+#define SERVER_TUNNEL_PONGS					(1 << 11)
+
 // the code of a close without its handshake (RFC 6455 section 7.4.1)
 #define SERVER_TUNNEL_ABNORMAL				1006
-#define SERVER_TUNNEL_NORMAL				1000
 
 static const char *server_tunnel_path = { "/ws/echo" };
 static const char *server_tunnel_late_path = { "/ws/late" };
+static const char *server_tunnel_count_path = { "/ws/count" };
+static const char *server_tunnel_bye_path = { "/ws/bye" };
+static const char *server_tunnel_sent_path = { "/ws/sent" };
 static const char *server_tunnel_hello = { "hello over a stream" };
 
 static const u8 server_tunnel_normal_close[] = { 0x03, 0xE8 };
@@ -5457,6 +5568,9 @@ static void server_tunnel_send (
 
 }
 
+// the last frame that was read ended its stream: an event loop sends the end with the last data
+static bool server_tunnel_ended = false;
+
 // the data of the stream until it has some bytes; the frames of other streams are not expected
 static void server_tunnel_read (Http2TestClient *client, const u32 stream_id, u8 *bytes, const size_t size) {
 
@@ -5474,6 +5588,7 @@ static void server_tunnel_read (Http2TestClient *client, const u32 stream_id, u8
 
 		if (frame.header.length) (void) memcpy (bytes + read, frame.payload, frame.header.length);
 		read += frame.header.length;
+		server_tunnel_ended = (frame.header.flags & HTTP2_FRAME_FLAG_END_STREAM);
 
 		// the windows of the data are given back as it arrives, like the responses that are collected
 		if (client->auto_window && frame.header.length) {
@@ -5502,19 +5617,29 @@ static void server_tunnel_expect (
 
 }
 
-// the end of the stream: an empty DATA that ends the side of the cerver, and a reset without an error, because the
-// client did not end its side (RFC 9113 section 8.1)
+// the end of the side of the cerver of a stream: it came with the last DATA, or an empty one follows it
+static void server_tunnel_expect_closed (Http2TestClient *client, const u32 stream_id) {
+
+	if (!server_tunnel_ended) {
+		Http2TestFrame frame;
+		http2_client_expect (client, &frame);
+
+		test_check_unsigned_eq (frame.header.stream_id, stream_id, NULL);
+		test_check_unsigned_eq (frame.header.type, HTTP2_FRAME_TYPE_DATA, NULL);
+		test_check_unsigned_eq (frame.header.length, 0, NULL);
+		test_check (frame.header.flags & HTTP2_FRAME_FLAG_END_STREAM, "the stream of the WebSocket did not end");
+
+		http2_client_frame_delete (&frame);
+	}
+
+	server_tunnel_ended = false;
+
+}
+
+// the stream of a client that did not end its side is also reset, without an error (RFC 9113 section 8.1)
 static void server_tunnel_expect_end (Http2TestClient *client, const u32 stream_id) {
 
-	Http2TestFrame frame;
-	http2_client_expect (client, &frame);
-
-	test_check_unsigned_eq (frame.header.stream_id, stream_id, NULL);
-	test_check_unsigned_eq (frame.header.type, HTTP2_FRAME_TYPE_DATA, NULL);
-	test_check (frame.header.flags & HTTP2_FRAME_FLAG_END_STREAM, "the stream of the WebSocket did not end");
-
-	http2_client_frame_delete (&frame);
-
+	server_tunnel_expect_closed (client, stream_id);
 	http2_client_expect_reset (client, stream_id, HTTP2_ERROR_NO_ERROR);
 
 }
@@ -5610,6 +5735,136 @@ static void test_server_tunnel_flow (void) {
 
 }
 
+// the padding of the DATA of a WebSocket is not a message: its window goes back when it arrives
+static void test_server_tunnel_padded (void) {
+
+	ServerTest *server = server_test_start (NULL);
+	server_tunnel_counters_reset ();
+
+	Http2TestClient client;
+	http2_client_connect (&client, server->port);
+	server_tunnel_open (&client, 1);
+
+	// a pong that nobody asked for, that is not answered
+	u8 payload[1 + SERVER_TUNNEL_FRAME_SIZE + SERVER_TEST_PADDED_PADDING] = { 0 };
+	payload[0] = SERVER_TEST_PADDED_PADDING;
+	const size_t length = raw_frame (payload + 1, true, false, HTTP_WEB_SOCKET_OPCODE_PONG, NULL, 0, true);
+
+	for (unsigned int index = 0; index < SERVER_TEST_PADDED_FRAMES; index++) {
+		http2_client_send_frame (
+			&client, HTTP2_FRAME_TYPE_DATA, HTTP2_FRAME_FLAG_PADDED, 1, payload, 1 + length + SERVER_TEST_PADDED_PADDING
+		);
+	}
+
+	server_tunnel_send (&client, 1, HTTP_WEB_SOCKET_OPCODE_TEXT, server_tunnel_hello, strlen (server_tunnel_hello));
+	server_tunnel_expect (&client, 1, HTTP_WEB_SOCKET_OPCODE_TEXT, server_tunnel_hello, strlen (server_tunnel_hello));
+
+	http2_client_close (&client);
+	server_test_stop (server);
+
+}
+
+// the messages that a WebSocket does not answer give back their window too: nothing else writes in the connection
+static void test_server_tunnel_quiet (void) {
+
+	ServerTest *server = server_test_start (NULL);
+	server_tunnel_counters_reset ();
+
+	Http2TestClient client;
+	http2_client_connect (&client, server->port);
+	server_tunnel_open (&client, 1);
+
+	// pongs that nobody asked for, more than two windows of them
+	const u8 payload[SERVER_TUNNEL_PONG_SIZE] = { 0 };
+	u8 *pongs = (u8 *) malloc (SERVER_TUNNEL_PONGS * SERVER_TUNNEL_FRAME_SIZE);
+	test_check_ptr (pongs);
+
+	size_t length = 0;
+	for (unsigned int index = 0; index < SERVER_TUNNEL_PONGS; index++) {
+		length += raw_frame (pongs + length, true, false, HTTP_WEB_SOCKET_OPCODE_PONG, payload, SERVER_TUNNEL_PONG_SIZE, true);
+	}
+
+	http2_client_send_data (&client, 1, pongs, length, false);
+	free (pongs);
+
+	server_tunnel_send (&client, 1, HTTP_WEB_SOCKET_OPCODE_TEXT, server_tunnel_hello, strlen (server_tunnel_hello));
+	server_tunnel_expect (&client, 1, HTTP_WEB_SOCKET_OPCODE_TEXT, server_tunnel_hello, strlen (server_tunnel_hello));
+
+	http2_client_close (&client);
+	server_test_stop (server);
+
+}
+
+// a message that is larger than the output of its stream goes on when its client takes a part of it
+static void test_server_tunnel_output (void) {
+
+	static const u16 ids[] = { HTTP2_SETTING_INITIAL_WINDOW_SIZE };
+	static const u32 closed[] = { 0 };
+
+	ServerTest *server = server_test_start (NULL);
+	server_tunnel_counters_reset ();
+
+	Http2TestClient client;
+	http2_client_open (&client, server->port);
+	http2_client_start (&client, ids, closed, 1);
+	server_tunnel_open (&client, 1);
+
+	const size_t size = SERVER_TUNNEL_LARGE_SIZE + SERVER_TUNNEL_LARGE_HEADER;
+	u8 *large = (u8 *) calloc (SERVER_TUNNEL_LARGE_SIZE, 1);
+	u8 *echoed = (u8 *) malloc (size);
+	test_check_ptr (large);
+	test_check_ptr (echoed);
+
+	server_tunnel_send (&client, 1, HTTP_WEB_SOCKET_OPCODE_BINARY, large, SERVER_TUNNEL_LARGE_SIZE);
+	test_check (http2_client_quiet (&client, HTTP2_TEST_CLIENT_QUIET), "data was sent over the window of the stream");
+
+	// both windows open at once: no other frame of the client tells the cerver to go on
+	client.auto_window = false;
+	const double opened = test_wait_now ();
+	http2_client_send_word (&client, HTTP2_FRAME_TYPE_WINDOW_UPDATE, 0, (u32) size);
+	http2_client_send_word (&client, HTTP2_FRAME_TYPE_WINDOW_UPDATE, 1, (u32) size);
+	server_tunnel_read (&client, 1, echoed, size);
+	test_check (
+		(test_wait_now () - opened) < (SERVER_TEST_PROMPT_SECONDS * test_time_scale ()), "the rest of the message waited for something else"
+	);
+	test_check (!memcmp (echoed + SERVER_TUNNEL_LARGE_HEADER, large, SERVER_TUNNEL_LARGE_SIZE), "the large message came back changed");
+
+	free (large);
+	free (echoed);
+
+	http2_client_close (&client);
+	server_test_stop (server);
+
+}
+
+// new settings leave the window of the stream under zero: its end takes no window, so it leaves
+static void test_server_tunnel_negative_window (void) {
+
+	static const u16 ids[] = { HTTP2_SETTING_INITIAL_WINDOW_SIZE };
+	static const u32 closed[] = { 0 };
+
+	ServerTest *server = server_test_start (NULL);
+	server_tunnel_counters_reset ();
+
+	Http2TestClient client;
+	http2_client_connect (&client, server->port);
+	server_tunnel_open (&client, 1);
+
+	server_tunnel_send (&client, 1, HTTP_WEB_SOCKET_OPCODE_TEXT, server_tunnel_hello, strlen (server_tunnel_hello));
+	server_tunnel_expect (&client, 1, HTTP_WEB_SOCKET_OPCODE_TEXT, server_tunnel_hello, strlen (server_tunnel_hello));
+
+	http2_client_send_settings (&client, ids, closed, 1);
+	server_test_sync (&client);
+
+	http2_client_send_data (&client, 1, NULL, 0, true);
+	server_tunnel_expect_closed (&client, 1);
+	server_tunnel_wait_close (SERVER_TUNNEL_ABNORMAL);
+
+	http2_client_close (&client);
+	server_test_stop (server);
+
+}
+
 // the closing handshake ends the stream, not the connection
 static void test_server_tunnel_close (void) {
 
@@ -5656,10 +5911,277 @@ static void test_server_tunnel_reset (void) {
 
 }
 
-// a stream that carries a WebSocket only takes DATA: a header block does not run its request again
-static void server_tunnel_check_fields (const u16 port, const bool end_stream) {
+// the frames of a WebSocket and the request of another stream can come in the same read
+static void test_server_tunnel_one_write (void) {
 
-	static const Http2TestField trailer = { "x-trailer", "value" };
+	ServerTest *server = server_test_start (NULL);
+
+	server_tunnel_counters_reset ();
+
+	Http2TestClient client;
+	http2_client_connect (&client, server->port);
+	server_tunnel_open (&client, 1);
+
+	http2_client_hold (&client);
+	server_tunnel_send (&client, 1, HTTP_WEB_SOCKET_OPCODE_TEXT, server_tunnel_hello, strlen (server_tunnel_hello));
+	http2_client_request (&client, 3, "HEAD", "/missing", NULL, 0, true);
+	server_tunnel_send (&client, 1, HTTP_WEB_SOCKET_OPCODE_BINARY, server_tunnel_hello, strlen (server_tunnel_hello));
+	http2_client_flush (&client);
+
+	Http2TestResponse response;
+	http2_client_response_init (&response, 3);
+
+	// the echoes and the response arrive in any order
+	size_t echoed = 0;
+	bool answered = false;
+	while (!answered || (echoed < (2 * (strlen (server_tunnel_hello) + 2)))) {
+		Http2TestFrame frame;
+		http2_client_expect (&client, &frame);
+
+		if (frame.header.stream_id == 1) echoed += frame.header.length;
+		else answered = answered || (frame.header.flags & HTTP2_FRAME_FLAG_END_STREAM);
+
+		http2_client_frame_delete (&frame);
+	}
+
+	test_check_unsigned_eq (echoed, 2 * (strlen (server_tunnel_hello) + 2), NULL);
+
+	http2_client_response_end (&response);
+	http2_client_close (&client);
+	server_test_stop (server);
+
+}
+
+// the thread that keeps a WebSocket sends while the client resets its stream: its next send fails
+static void test_server_tunnel_sender (void) {
+
+	ServerTest *server = server_test_start (NULL);
+
+	for (unsigned int round = 0; round < SERVER_TUNNEL_SENDER_ROUNDS; round++) {
+		server_tunnel_counters_reset ();
+
+		Http2TestClient client;
+		http2_client_connect (&client, server->port);
+		client.auto_window = true;
+		server_tunnel_open_path (&client, 1, server_tunnel_sent_path);
+
+		Http2TestFrame frame;
+		http2_client_expect (&client, &frame);
+		test_check_unsigned_eq (frame.header.type, HTTP2_FRAME_TYPE_DATA, NULL);
+		http2_client_frame_delete (&frame);
+
+		if (round % 2) http2_client_send_word (&client, HTTP2_FRAME_TYPE_RST_STREAM, 1, HTTP2_ERROR_CANCEL);
+		else http2_client_close (&client);
+
+		server_tunnel_wait_close (SERVER_TUNNEL_ABNORMAL);
+		test_check_unsigned_eq (test_wait_counter (&server_tunnel_messages, 1, TEST_WAIT_SECONDS), 1, "the thread still sends");
+
+		if (round % 2) http2_client_close (&client);
+	}
+
+	server_test_stop (server);
+
+}
+
+// a client that leaves before the on_open () of its WebSocket ended has both of its methods, in their order
+static void test_server_tunnel_late_reset (void) {
+
+	ServerTest *server = server_test_start (NULL);
+	server_gate_reset ();
+	server_tunnel_counters_reset ();
+
+	Http2TestClient client;
+	http2_client_connect (&client, server->port);
+
+	server_tunnel_open_path (&client, 1, server_tunnel_late_path);
+	http2_client_send_word (&client, HTTP2_FRAME_TYPE_RST_STREAM, 1, HTTP2_ERROR_CANCEL);
+
+	// the reset was read when the request that follows it is answered
+	server_test_check_json (&client, 3);
+	test_check_unsigned_eq (__atomic_load_n (&server_tunnel_closes, __ATOMIC_SEQ_CST), 0, "it closed before it opened");
+
+	server_gate_release ();
+	server_tunnel_wait_close (SERVER_TUNNEL_ABNORMAL);
+	test_check_unsigned_eq (__atomic_load_n (&server_tunnel_opens, __ATOMIC_SEQ_CST), 1, NULL);
+
+	http2_client_close (&client);
+	server_test_stop (server);
+
+}
+
+// sends some messages, and a close after them, in the same DATA
+static void server_tunnel_send_messages (
+	Http2TestClient *client, const u32 stream_id, const unsigned int count, const bool closes
+) {
+
+	u8 buffer[(SERVER_TUNNEL_LAST_MESSAGES + 1) * SERVER_TUNNEL_SMALL_SIZE];
+	size_t length = 0;
+
+	for (unsigned int index = 0; index < count; index++) {
+		length += raw_frame (
+			buffer + length, true, false, HTTP_WEB_SOCKET_OPCODE_TEXT,
+			server_tunnel_hello, strlen (server_tunnel_hello), true
+		);
+	}
+
+	if (closes) {
+		length += raw_frame (
+			buffer + length, true, false, HTTP_WEB_SOCKET_OPCODE_CLOSE,
+			server_tunnel_normal_close, sizeof (server_tunnel_normal_close), true
+		);
+	}
+
+	http2_client_send_data (client, stream_id, buffer, length, false);
+
+}
+
+static void server_tunnel_check_messages (const unsigned int code) {
+
+	server_tunnel_wait_close (code);
+	test_check_unsigned_eq (
+		__atomic_load_n (&server_tunnel_messages, __ATOMIC_SEQ_CST), SERVER_TUNNEL_LAST_MESSAGES, "the last messages were lost"
+	);
+
+}
+
+// what a client sent before it left gets to its WebSocket, with the way in which it left
+static void test_server_tunnel_last_messages (void) {
+
+	ServerTest *server = server_test_start (NULL);
+
+	// it closes its WebSocket and its connection
+	server_tunnel_counters_reset ();
+
+	Http2TestClient client;
+	http2_client_connect (&client, server->port);
+	server_tunnel_open_path (&client, 1, server_tunnel_count_path);
+	server_tunnel_send_messages (&client, 1, SERVER_TUNNEL_LAST_MESSAGES, true);
+	http2_client_close (&client);
+
+	server_tunnel_check_messages (SERVER_TUNNEL_NORMAL);
+
+	// it resets its stream
+	server_tunnel_counters_reset ();
+
+	http2_client_connect (&client, server->port);
+	server_tunnel_open_path (&client, 1, server_tunnel_count_path);
+	server_tunnel_send_messages (&client, 1, SERVER_TUNNEL_LAST_MESSAGES, false);
+	http2_client_send_word (&client, HTTP2_FRAME_TYPE_RST_STREAM, 1, HTTP2_ERROR_CANCEL);
+
+	server_tunnel_check_messages (SERVER_TUNNEL_ABNORMAL);
+
+	http2_client_close (&client);
+	server_test_stop (server);
+
+}
+
+// the frames of the WebSocket can come together in a DATA, or in pieces: all their bytes are compared
+static void server_tunnel_expect_bye (Http2TestClient *client, const u32 stream_id) {
+
+	u8 expected[(SERVER_TUNNEL_BYE_MESSAGES + 1) * SERVER_TUNNEL_SMALL_SIZE];
+	size_t length = 0;
+
+	for (unsigned int index = 0; index < SERVER_TUNNEL_BYE_MESSAGES; index++) {
+		length += raw_frame (
+			expected + length, true, false, HTTP_WEB_SOCKET_OPCODE_TEXT,
+			server_tunnel_hello, strlen (server_tunnel_hello), false
+		);
+	}
+
+	length += raw_frame (
+		expected + length, true, false, HTTP_WEB_SOCKET_OPCODE_CLOSE,
+		server_tunnel_normal_close, sizeof (server_tunnel_normal_close), false
+	);
+
+	u8 bytes[sizeof (expected)];
+	server_tunnel_read (client, stream_id, bytes, length);
+	test_check (!memcmp (bytes, expected, length), "the messages and the close are not in their order");
+
+}
+
+// the messages of the queue, the close and the end of the stream leave in that order, also through a small window
+static void server_tunnel_check_bye (const u16 port, const u32 window) {
+
+	static const u16 ids[] = { HTTP2_SETTING_INITIAL_WINDOW_SIZE };
+
+	server_tunnel_counters_reset ();
+
+	Http2TestClient client;
+	http2_client_open (&client, port);
+	http2_client_start (&client, ids, &window, 1);
+	client.auto_window = true;
+
+	server_tunnel_open_path (&client, 1, server_tunnel_bye_path);
+	server_tunnel_send (&client, 1, HTTP_WEB_SOCKET_OPCODE_TEXT, server_tunnel_hello, strlen (server_tunnel_hello));
+
+	server_tunnel_expect_bye (&client, 1);
+	server_tunnel_send (&client, 1, HTTP_WEB_SOCKET_OPCODE_CLOSE, server_tunnel_normal_close, sizeof (server_tunnel_normal_close));
+	server_tunnel_expect_end (&client, 1);
+
+	server_tunnel_wait_close (SERVER_TUNNEL_NORMAL);
+
+	server_test_check_json (&client, 3);
+	http2_client_close (&client);
+
+}
+
+static void test_server_tunnel_bye (void) {
+
+	ServerTest *server = server_test_start (NULL);
+
+	server_tunnel_check_bye (server->port, HTTP2_WINDOW_DEFAULT_SIZE);
+	server_tunnel_check_bye (server->port, SERVER_TUNNEL_SMALL_WINDOW);
+
+	server_test_stop (server);
+
+}
+
+// the last messages of a WebSocket wait for the window of the connection, that another response used, and leave in
+// their order when it opens
+static void test_server_tunnel_closed_connection (void) {
+
+	static const u16 ids[] = { HTTP2_SETTING_INITIAL_WINDOW_SIZE };
+	static const u32 values[] = { SERVER_TUNNEL_STREAM_WINDOW };
+
+	ServerTest *server = server_test_start (NULL);
+
+	server_tunnel_counters_reset ();
+
+	Http2TestClient client;
+	http2_client_open (&client, server->port);
+	http2_client_start (&client, ids, values, 1);
+	server_tunnel_open_path (&client, 1, server_tunnel_bye_path);
+
+	Http2TestResponse response;
+	http2_client_response_init (&response, 3);
+	http2_client_request (&client, 3, "GET", "/large", NULL, 0, true);
+	test_check_false (http2_client_collect (&client, &response, 1, HTTP2_TEST_CLIENT_QUIET));
+	test_check_unsigned_eq (response.body_size, HTTP2_WINDOW_DEFAULT_SIZE, NULL);
+	http2_client_response_end (&response);
+	http2_client_send_word (&client, HTTP2_FRAME_TYPE_RST_STREAM, 3, HTTP2_ERROR_CANCEL);
+
+	server_tunnel_send (&client, 1, HTTP_WEB_SOCKET_OPCODE_TEXT, server_tunnel_hello, strlen (server_tunnel_hello));
+
+	Http2TestFrame frame;
+	test_check (!http2_client_next (&client, &frame, HTTP2_TEST_CLIENT_QUIET), "a frame left without a window");
+
+	http2_client_send_word (&client, HTTP2_FRAME_TYPE_WINDOW_UPDATE, 0, HTTP2_WINDOW_DEFAULT_SIZE);
+	server_tunnel_expect_bye (&client, 1);
+	server_tunnel_send (&client, 1, HTTP_WEB_SOCKET_OPCODE_CLOSE, server_tunnel_normal_close, sizeof (server_tunnel_normal_close));
+	server_tunnel_expect_end (&client, 1);
+	server_tunnel_wait_close (SERVER_TUNNEL_NORMAL);
+
+	server_test_check_json (&client, 5);
+
+	http2_client_close (&client);
+	server_test_stop (server);
+
+}
+
+// a stream that carries a WebSocket only takes DATA: a header block does not run its request again
+static void server_tunnel_check_fields (const u16 port, const char *value, const bool end_stream) {
+
+	const Http2TestField trailer = { "x-trailer", value };
 
 	server_tunnel_counters_reset ();
 
@@ -5680,12 +6202,64 @@ static void server_tunnel_check_fields (const u16 port, const bool end_stream) {
 
 }
 
+// the header block arrives while the WebSocket is starting, or while its request still waits for a thread
+static void server_tunnel_check_early_fields (const u16 port, const bool queued) {
+
+	static const u32 running[] = { 1, 3 };
+	static const Http2TestField extra[] = { { ":protocol", "websocket" }, { "sec-websocket-version", "13" } };
+	static const Http2TestField trailer = { "x-trailer", "value" };
+	const u32 id = 5;
+
+	server_tunnel_counters_reset ();
+	server_counters_reset ();
+	server_gate_reset ();
+
+	Http2TestClient client;
+	http2_client_connect (&client, port);
+
+	if (queued) {
+		server_test_request_queue (&client, running, SERVER_TEST_MAX_RUNNING);
+		server_test_wait_started (SERVER_TEST_MAX_RUNNING);
+
+		http2_client_request (&client, id, "CONNECT", server_tunnel_path, extra, 2, false);
+	}
+
+	else server_tunnel_open_path (&client, id, server_tunnel_late_path);
+
+	http2_client_send_headers (&client, id, &trailer, 1, true);
+	http2_client_expect_reset (&client, id, HTTP2_ERROR_PROTOCOL_ERROR);
+
+	server_gate_release ();
+
+	if (queued) server_test_check_released (&client, running, SERVER_TEST_MAX_RUNNING);
+	else server_tunnel_wait_close (SERVER_TUNNEL_ABNORMAL);
+
+	server_test_check_json (&client, 7);
+	test_check_unsigned_eq (
+		__atomic_load_n (&server_tunnel_opens, __ATOMIC_SEQ_CST), queued ? 0 : 1, "the request of the tunnel ran again"
+	);
+
+	http2_client_close (&client);
+
+}
+
 static void test_server_tunnel_fields (void) {
 
-	ServerTest *server = server_test_start (NULL);
+	Http2Settings settings;
+	server_test_settings (&settings);
+	settings.max_header_list_size = SERVER_TEST_MAX_LIST;
 
-	server_tunnel_check_fields (server->port, true);
-	server_tunnel_check_fields (server->port, false);
+	ServerTest *server = server_test_start (&settings);
+
+	char large[SERVER_TEST_MAX_LIST + 1];
+	(void) memset (large, 'x', SERVER_TEST_MAX_LIST);
+	large[SERVER_TEST_MAX_LIST] = '\0';
+
+	server_tunnel_check_fields (server->port, "value", true);
+	server_tunnel_check_fields (server->port, "value", false);
+	server_tunnel_check_fields (server->port, large, true);
+	server_tunnel_check_early_fields (server->port, false);
+	server_tunnel_check_early_fields (server->port, true);
 
 	server_test_stop (server);
 
@@ -5726,22 +6300,6 @@ static void test_server_tunnel_refused (void) {
 
 	http2_client_close (&client);
 	server_test_stop (server);
-
-}
-
-// the end of the side of the cerver of a stream whose client ended its side: an empty DATA that ends it, without a
-// reset, the stream is closed
-static void server_tunnel_expect_closed (Http2TestClient *client, const u32 stream_id) {
-
-	Http2TestFrame frame;
-	http2_client_expect (client, &frame);
-
-	test_check_unsigned_eq (frame.header.stream_id, stream_id, NULL);
-	test_check_unsigned_eq (frame.header.type, HTTP2_FRAME_TYPE_DATA, NULL);
-	test_check_unsigned_eq (frame.header.length, 0, NULL);
-	test_check (frame.header.flags & HTTP2_FRAME_FLAG_END_STREAM, "the stream of the WebSocket did not end");
-
-	http2_client_frame_delete (&frame);
 
 }
 
@@ -6421,6 +6979,38 @@ static void test_server_events_queue_wait (void) {
 
 }
 
+// a WebSocket that ended leaves its last messages in its stream: a client that never opens its window for them has the
+// time of a response, and the connection goes on
+static void test_server_events_tunnel_timeout (void) {
+
+	ServerTest *server = server_test_create (NULL, NULL);
+	http_cerver_set_send_timeout_milliseconds (server->http_cerver, test_milliseconds (SERVER_TEST_SEND_TIMEOUT));
+	server_test_run (server);
+
+	server_tunnel_counters_reset ();
+
+	Http2TestClient client;
+	server_events_open_closed (&client, server->port);
+
+	server_tunnel_open_path (&client, 1, server_tunnel_bye_path);
+	server_tunnel_send (&client, 1, HTTP_WEB_SOCKET_OPCODE_TEXT, server_tunnel_hello, strlen (server_tunnel_hello));
+	server_tunnel_send (&client, 1, HTTP_WEB_SOCKET_OPCODE_CLOSE, server_tunnel_normal_close, sizeof (server_tunnel_normal_close));
+
+	server_tunnel_wait_close (SERVER_TUNNEL_NORMAL);
+	http2_client_expect_reset (&client, 1, HTTP2_ERROR_CANCEL);
+
+	Http2TestResponse response;
+	http2_client_response_init (&response, 3);
+	http2_client_request (&client, 3, "HEAD", "/missing", NULL, 0, true);
+	test_check (http2_client_collect (&client, &response, 1, HTTP2_TEST_CLIENT_TIMEOUT), "the connection did not go on");
+	test_check_unsigned_eq (response.status, 404, NULL);
+	http2_client_response_end (&response);
+
+	http2_client_close (&client);
+	server_test_stop (server);
+
+}
+
 // a pool that is full and does not wait answers the head of an upload: its client does not send the body
 static void test_server_events_queue_head (void) {
 
@@ -6896,7 +7486,10 @@ static void test_server_events_output_quiet (void) {
 
 }
 
-// what only a cerver with event loops does
+#pragma endregion
+
+#pragma region run
+
 static void server_tests_events (void) {
 
 	(void) printf ("Events only\n");
@@ -6910,6 +7503,7 @@ static void server_tests_events (void) {
 	test_run (test_server_events_output_full);
 	test_run (test_server_events_output_timeout);
 	test_run (test_server_events_output_quiet);
+	test_run (test_server_events_tunnel_timeout);
 	test_run (test_server_events_output_stuck);
 	test_run (test_server_events_window_exact);
 	test_run (test_server_events_window_writing);
@@ -6992,6 +7586,27 @@ static void server_tests_model (const CerverHandlerType handler_type, const unsi
 	test_run (test_server_body_pieces_http1);
 	test_run (test_server_trailers);
 	test_run (test_server_client_gone);
+	test_run (test_server_tunnel_settings);
+	test_run (test_server_tunnel_echo);
+	test_run (test_server_tunnel_flow);
+	test_run (test_server_tunnel_padded);
+	test_run (test_server_tunnel_quiet);
+	test_run (test_server_tunnel_output);
+	test_run (test_server_tunnel_negative_window);
+	test_run (test_server_tunnel_close);
+	test_run (test_server_tunnel_reset);
+	test_run (test_server_tunnel_late_reset);
+	test_run (test_server_tunnel_one_write);
+	test_run (test_server_tunnel_closed_connection);
+	test_run (test_server_tunnel_sender);
+	test_run (test_server_tunnel_fields);
+	test_run (test_server_tunnel_last_messages);
+	test_run (test_server_tunnel_bye);
+	test_run (test_server_tunnel_refused);
+	test_run (test_server_tunnel_peer_end);
+	test_run (test_server_tunnel_early_end);
+	test_run (test_server_tunnel_connection_end);
+
 	test_run (test_server_response_interrupted);
 	test_run (test_server_heads);
 	test_run (test_server_response_guards);
@@ -7004,8 +7619,7 @@ static void server_tests_model (const CerverHandlerType handler_type, const unsi
 
 }
 
-// what only the thread of a connection does: it refuses the requests that waited too long for their turn, and it
-// has the WebSockets of its streams
+// what only the thread of a connection does: it refuses the requests that waited too long for their turn
 static void server_tests_threads (void) {
 
 	(void) printf ("Threads only\n");
@@ -7014,17 +7628,7 @@ static void server_tests_threads (void) {
 
 	test_run (test_server_queue_timeout);
 	test_run (test_server_queue_timeouts);
-	test_run (test_server_tunnel_settings);
-	test_run (test_server_tunnel_echo);
-	test_run (test_server_tunnel_flow);
-	test_run (test_server_tunnel_close);
-	test_run (test_server_tunnel_reset);
-	test_run (test_server_tunnel_fields);
-	test_run (test_server_tunnel_refused);
-	test_run (test_server_tunnel_peer_end);
-	test_run (test_server_tunnel_early_end);
 	test_run (test_server_tunnel_early_limit);
-	test_run (test_server_tunnel_connection_end);
 
 	(void) alarm (0);
 
