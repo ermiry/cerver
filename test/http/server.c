@@ -97,6 +97,13 @@
 #define SERVER_TEST_DRAIN_TIMEOUT			8
 #define SERVER_TEST_SLOW_BODY_SIZE			8
 
+// the clients that go on sending after they were rejected
+#define SERVER_TEST_REJECTED_CLIENTS		2
+#define SERVER_TEST_REJECTED_SECONDS		(HTTP_RECEIVE_DRAIN_TIMEOUT * 5 * test_time_scale ())
+#define SERVER_TEST_REJECTED_LIMIT			(HTTP_RECEIVE_DRAIN_TIMEOUT * 3 * test_time_scale ())
+// the pieces of a body that ends before that time
+#define SERVER_TEST_REJECTED_PIECES			(1 << 3)
+
 // the big responses that a handler sends to a client that does not read,
 // and the secs that it keeps working after them
 #define SERVER_TEST_TWICE_RESPONSES			2
@@ -226,6 +233,32 @@ static const char *slow_body_headers = {
 };
 
 static const char *slow_body = { "12345678" };
+
+static const char *rejected_request = { "NOT A REQUEST\r\n\r\n" };
+static const char *status_bad_request = { "HTTP/1.1 400" };
+
+// its body is over HTTP_CERVER_DEFAULT_MAX_BODY_SIZE
+static const char *oversized_request = {
+	"POST /echo HTTP/1.1\r\n"
+	"Host: localhost\r\n"
+	"Content-Length: 1073741824\r\n"
+	"\r\n"
+};
+
+static const char *whole_request = {
+	"POST /pieces/read HTTP/1.1\r\n"
+	"Host: localhost\r\n"
+	"Content-Length: 5\r\n"
+	"\r\n"
+	"short"
+};
+
+static const char *unread_request = {
+	"POST /pieces/unread HTTP/1.1\r\n"
+	"Host: localhost\r\n"
+	"Content-Length: 1048576\r\n"
+	"\r\n"
+};
 
 static const char *twice_request = {
 	"GET /twice HTTP/1.1\r\n"
@@ -996,6 +1029,17 @@ static void server_test_pieces_handler (
 
 }
 
+// POST /pieces/unread, answers without reading the body of its request
+static void server_test_unread_handler (
+	const HttpReceive *http_receive, const HttpRequest *request
+) {
+
+	(void) request;
+
+	(void) http_response_send (oki_doki, http_receive);
+
+}
+
 static void server_test_routes (HttpCerver *http_cerver) {
 
 	HttpRoute *ok_route = http_route_create (REQUEST_METHOD_GET, "ok", server_test_ok_handler);
@@ -1010,6 +1054,7 @@ static void server_test_routes (HttpCerver *http_cerver) {
 	HttpGroup *pieces = http_cerver_group_create (http_cerver, "pieces");
 	http_group_set_body_streaming (pieces, true);
 	test_check_ptr (http_group_post (pieces, "read", server_test_pieces_handler));
+	test_check_ptr (http_group_post (pieces, "unread", server_test_unread_handler));
 
 	HttpGroup *files = http_cerver_group_create (http_cerver, "files");
 	HttpEndpoint *upload = http_group_post (files, "upload", server_test_upload_handler);
@@ -1583,6 +1628,123 @@ static void test_server_slow_body (void) {
 	int fd = server_test_connect (server->port);
 	server_test_send_slow_body (fd);
 	server_test_expect (fd, status_ok);
+	(void) close (fd);
+
+	server_test_stop (server);
+
+}
+
+typedef struct ServerTestRejected {
+
+	int fds[SERVER_TEST_REJECTED_CLIENTS];
+	unsigned int closed;
+
+} ServerTestRejected;
+
+// sends until the cerver closes the connections
+static void *server_test_rejected_thread (void *rejected_ptr) {
+
+	ServerTestRejected *rejected = (ServerTestRejected *) rejected_ptr;
+
+	bool open[SERVER_TEST_REJECTED_CLIENTS] = { true, true };
+
+	const double start = server_test_now ();
+	while (
+		(rejected->closed < SERVER_TEST_REJECTED_CLIENTS)
+		&& ((server_test_now () - start) < SERVER_TEST_REJECTED_SECONDS)
+	) {
+		for (unsigned int idx = 0; idx < SERVER_TEST_REJECTED_CLIENTS; idx++) {
+			if (open[idx] && (send (rejected->fds[idx], slow_body, 1, MSG_NOSIGNAL) < 0)) {
+				open[idx] = false;
+				rejected->closed += 1;
+			}
+		}
+
+		server_test_sleep (SERVER_TEST_SHORT_SLEEP);
+	}
+
+	return NULL;
+
+}
+
+// the rest of a request is read for HTTP_RECEIVE_DRAIN_TIMEOUT in total, and the cerver goes on answering
+static void server_test_check_rejected (const char *request) {
+
+	ServerTestOptions options = server_test_options_default ();
+	options.threads = SERVER_TEST_REJECTED_CLIENTS;
+	ServerTest *server = server_test_start (&options);
+
+	ServerTestRejected rejected;
+	(void) memset (&rejected, 0, sizeof (ServerTestRejected));
+	for (unsigned int idx = 0; idx < SERVER_TEST_REJECTED_CLIENTS; idx++) {
+		rejected.fds[idx] = server_test_connect (server->port);
+		server_test_send (rejected.fds[idx], request);
+	}
+
+	pthread_t thread_id = 0;
+	test_check_int_eq (pthread_create (&thread_id, NULL, server_test_rejected_thread, &rejected), 0, NULL);
+	server_test_sleep (SERVER_TEST_SHORT_SLEEP);
+
+	const double start = server_test_now ();
+	server_test_request (server->port, ok_request, status_ok);
+	test_check ((server_test_now () - start) < SERVER_TEST_REJECTED_LIMIT, "the request was not answered in time");
+
+	test_check_int_eq (pthread_join (thread_id, NULL), 0, NULL);
+	test_check_unsigned_eq (rejected.closed, SERVER_TEST_REJECTED_CLIENTS, NULL);
+
+	for (unsigned int idx = 0; idx < SERVER_TEST_REJECTED_CLIENTS; idx++) (void) close (rejected.fds[idx]);
+
+	server_test_stop (server);
+
+}
+
+static void test_server_rejected_slow (void) {
+
+	server_test_check_rejected (rejected_request);
+
+}
+
+// a body over the limit is rejected from its headers, and its client goes on sending it
+static void test_server_rejected_large (void) {
+
+	server_test_check_rejected (oversized_request);
+
+}
+
+// a handler that reads its body by pieces answered without reading it
+static void test_server_pieces_unread (void) {
+
+	server_test_check_rejected (unread_request);
+
+}
+
+// a client that goes on sending its body for a moment after it was rejected reads its complete response
+static void test_server_rejected_upload (void) {
+
+	ServerTestOptions options = server_test_options_default ();
+	ServerTest *server = server_test_start (&options);
+
+	const int fd = server_test_connect (server->port);
+	server_test_send (fd, rejected_request);
+
+	for (unsigned int piece = 0; piece < SERVER_TEST_REJECTED_PIECES; piece++) {
+		server_test_sleep (SERVER_TEST_SHORT_SLEEP);
+		server_test_send (fd, slow_body);
+	}
+
+	char response[SERVER_TEST_RESPONSE_SIZE];
+	(void) server_test_read (fd, response);
+	test_check (server_test_starts_with (response, status_bad_request), "unexpected response status");
+
+	// the response is complete: all the bytes of its body arrived
+	const char *length = strstr (response, content_length_header);
+	const char *body = strstr (response, headers_end);
+	test_check_ptr (length);
+	test_check_ptr (body);
+	test_check_unsigned_eq (
+		strlen (body + strlen (headers_end)), strtoul (length + strlen (content_length_header), NULL, 10), NULL
+	);
+
 	(void) close (fd);
 
 	server_test_stop (server);
@@ -3173,6 +3335,29 @@ static void test_server_events_wait_disabled (void) {
 
 }
 
+// the event loops read the whole body before the handler, so there are no pieces of it to read
+static void test_server_events_pieces_whole (void) {
+
+	ServerTestOptions options = server_test_options_default ();
+	ServerTest *server = server_test_start (&options);
+
+	const int fd = server_test_connect (server->port);
+	server_test_send (fd, whole_request);
+
+	char response[SERVER_TEST_RESPONSE_SIZE];
+	(void) server_test_read (fd, response);
+	(void) close (fd);
+
+	test_check (server_test_starts_with (response, status_ok), "unexpected response status");
+
+	char text[SERVER_TEST_PIECES_TEXT_SIZE];
+	(void) snprintf (text, sizeof (text), "read 0 %s", strerror (EINVAL));
+	test_check_ptr (strstr (response, text));
+
+	server_test_stop (server);
+
+}
+
 // with the reject policy and a full thpool, a request with a body is rejected with its headers:
 // its 503 arrives before its body is sent
 static void test_server_events_reject_before_body (void) {
@@ -3482,6 +3667,7 @@ static void server_tests_events (void) {
 	test_run (test_server_events_parked);
 	test_run (test_server_events_wait_timeout);
 	test_run (test_server_events_wait_disabled);
+	test_run (test_server_events_pieces_whole);
 	test_run (test_server_events_reject_before_body);
 	test_run (test_server_events_rejected_uploads);
 	test_run (test_server_events_max_connections);
@@ -3516,10 +3702,16 @@ static void server_tests_model (const CerverHandlerType handler_type) {
 	test_run (test_server_slowloris);
 	test_run (test_server_idle);
 	test_run (test_server_slow_body);
+	test_run (test_server_rejected_slow);
+	test_run (test_server_rejected_large);
+	test_run (test_server_rejected_upload);
 	test_run (test_server_request_timeout);
 
 	// the event loops read the whole body before the handler
-	if (server_test_handler_type == CERVER_HANDLER_TYPE_THREADS) test_run (test_server_pieces_drip);
+	if (server_test_handler_type == CERVER_HANDLER_TYPE_THREADS) {
+		test_run (test_server_pieces_drip);
+		test_run (test_server_pieces_unread);
+	}
 
 	test_run (test_server_counters);
 	test_run (test_server_send_timeout);
