@@ -1377,6 +1377,9 @@ RFC 7541 (Apéndice B), los streams y el control de flujo. Sin server push. Tamb
 
 #### 4.9.3 F9b, en el loop
 
+F9b sale en tres betas: la primera quita la traducción a HTTP/1.1 de F9a, todavía sobre hilos (§4.9.8); la segunda
+lleva los frames al loop; la tercera agrega las prioridades y el doble `GOAWAY`.
+
 - El loop lee y escribe los frames de todas las conexiones h2 (sin un hilo por conexión); los streams van al pool del
   endpoint (F5); las respuestas del handler entran como frames a la cola de salida de la conexión (la de F6b) con el
   control de flujo aplicado por el loop.
@@ -1504,6 +1507,44 @@ La segunda parte de F9a, con la forma B de la 2.1b-26:
 - **Las pruebas:** `test/bin/http2` con los WebSockets de los streams, `test/bin/clients` (la URL, el cliente contra
   un cerver en claro y con TLS, el cliente WebSocket sobre h2), `examples/web/fetch.c` y `/ws/echo` en
   `examples/web/http2.c`.
+
+#### 4.9.8 Lo que hizo F9b-1, HTTP/2 sin el puente (2.1b-31)
+
+La primera de las tres betas de F9b: el receive y la respuesta tienen protocolo y `bridge.{h,c}` sale, todavía
+sobre hilos. Las otras dos llevan el transporte al loop y agregan las prioridades y el doble `GOAWAY`.
+
+- **La entrada:** `http2/request.{h,c}` valida los campos de un bloque (RFC 9113 §8) y llena el `HttpRequest` desde
+  HPACK, sin escribir texto de HTTP/1.1. El núcleo de despacho no lee el parser: lee `HttpReceive::message`
+  (`HttpReceiveMessage`), que llenan las callbacks de llhttp o la entrada de h2, y sus funciones de veredicto no
+  envían (`HttpReceiveVerdict`), para que las use el hilo de una conexión de h2.
+- **La salida:** una respuesta sale de su status y sus listas de headers por `http2_stream_send_head ()`,
+  `_send_data ()`, `_send_trailers ()` y `_send_file ()`, detrás de una tabla (`Http2Transport`) que la beta que
+  sigue implementa sobre el loop. Una cabecera que el handler escribió como bytes se parsea por líneas solo en h2.
+- **El límite del body es el del endpoint**, conocido con la cabeza de la petición; `Http2Settings::max_request_size`
+  sale. Un body en memoria sobre h2 toma 2^24 bytes como máximo, hasta que exista un límite propio de lo que se guarda.
+- **El body por partes** (`http_endpoint_set_body_streaming ()`, `http_request_body_read ()`): el handler corre con
+  la cabeza y lee mientras llega, en h2 y en HTTP/1.1 sobre hilos; la ventana del stream regresa con lo que lee. En
+  un event loop HTTP/1.1 conserva el body en memoria. Sin plazo total: el plazo de la petición es el de cada lectura.
+- **Los trailers de la petición llegan al handler** en los dos protocolos, y `http_request_get_protocol_version ()`
+  y `http_request_get_scheme ()` dicen por dónde llegó.
+- **El paro:** cuando vence el drenado del cerver, el handler que espera un body o la ventana de su stream deja de
+  esperar (`ECANCELED`), en tramos de 256 ms; antes sobrevivía al drenado hasta el plazo de la petición.
+- **El lector de respuestas de HTTP/1.1 del cliente** pasó a `clients/reader.{h,c}`, interno, con sus pruebas y su
+  fuzzer (`response`).
+- **Lo que encontraron las pruebas y la auditoría antes de publicar:** un uso de memoria liberada al enviar un
+  archivo cuyo stream se cancela entre dos frames; los trailers que se agregaban a la lista que su handler ya leía;
+  una respuesta 304 de un body por partes sin leer que conservaba la conexión de HTTP/1.1, con el body leído como la
+  petición siguiente (no existe en ninguna versión publicada: se corrió contra la 2.1b-27); una respuesta cortada
+  que terminaba como completa; un archivo de 0 bytes; el socket retenido durante todo un archivo; un status fuera
+  de rango que cerraba la conexión; y la tabla de HPACK del decoder, que no tomaba `header_table_size`.
+- **Lo que no se hizo:** el transporte en el loop y el body por partes de HTTP/1.1 en un event loop (la beta que
+  sigue), las prioridades de la RFC 9218 y el doble `GOAWAY`, un límite propio del body en memoria, y un plazo total
+  o una tasa mínima, opcionales, para el body por partes. Multipart sobre h2 sigue en memoria.
+- **Las pruebas:** `test/bin/http2` (la entrada, el body por partes en los dos protocolos, los cortes de cada tipo de
+  respuesta por RST_STREAM, cierre y paro, el drenado, las cabezas iguales en los dos protocolos), `test/bin/clients`
+  (el lector), h2spec y Autobahn sobre h2 con un relay (`test/autobahn/relay.py`), iguales caso por caso a los del
+  puente, y el fuzzer `stream` (`test/fuzz/stream.c`: la petición de un stream, llamada como la llama su conexión),
+  que reemplaza al del puente.
 
 ### 4.10 Deprecación (2.1)
 
