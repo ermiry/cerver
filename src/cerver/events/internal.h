@@ -477,6 +477,18 @@ typedef struct EventLoop {
 	unsigned int listens_size;
 	/** @internal @brief The entries of #listens in use. */
 	unsigned int n_listens;
+	/**
+	 * @internal
+	 * @brief The entry of #listens that is asked first when the loop accepts again after a pause: the next one each
+	 * time that the limit of connections of the cerver stopped its sockets and they were asked again, so the places
+	 * that are freed are not always of the same listener.
+	 */
+	unsigned int accept_turn;
+	/**
+	 * @internal
+	 * @brief The limit of connections of the cerver stopped the sockets of the loop since its turn last passed.
+	 */
+	bool accept_limited;
 
 	/**
 	 * @internal

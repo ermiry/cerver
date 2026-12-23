@@ -1058,7 +1058,7 @@ static void event_loop_accept_pause (EventLoop *loop, EventLoopListen *listen) {
 }
 
 // the limit of connections is of the cerver, not of the socket that gave the last one: without a place, the loop
-// stops accepting from all of them
+// stops accepting from all of them, and another socket goes first when it accepts again
 static void event_loop_accept_pause_all (EventLoop *loop) {
 
 	for (unsigned int idx = 0; idx < loop->n_listens; idx++) {
@@ -1066,6 +1066,8 @@ static void event_loop_accept_pause_all (EventLoop *loop) {
 
 		if (!listen->ended) event_loop_accept_pause (loop, listen);
 	}
+
+	loop->accept_limited = true;
 
 }
 
@@ -1134,7 +1136,10 @@ static void event_loop_held_place (EventLoop *loop) {
 
 // accepts again from a socket: after its pause, once the connections that waited in the loop have their place
 // and its backend ended the accept that was stopped
-static void event_loop_accept_resume (EventLoop *loop, EventLoopListen *listen) {
+// returns true if its backend was asked, false if the socket waits for another pause or is not asked anymore
+static bool event_loop_accept_resume (EventLoop *loop, EventLoopListen *listen) {
+
+	bool asked = false;
 
 	listen->accept_resume = 0;
 
@@ -1145,6 +1150,27 @@ static void event_loop_accept_resume (EventLoop *loop, EventLoopListen *listen) 
 		) {
 			listen->accept_resume = loop->now + EVENT_LOOP_ACCEPT_BACKOFF;
 		}
+
+		else asked = true;
+	}
+
+	return asked;
+
+}
+
+// the socket that is asked first is the first one that its backend takes from, and at the limit of the cerver
+// the first connection that does not fit stops them all: after that the next one goes first, or the clients of
+// one listener would wait while another one always has clients. The turn passes when the sockets are asked again
+// after the limit stopped them, not with every pause that ends: one that asks no socket (the connection that
+// waited took the place) would give the turn back to the same socket, and the pause of an error is not a turn.
+// It passes when any socket was asked: the one that had it and could not be asked (its backend has not ended the
+// accept that was stopped) loses it until it comes back, or a socket that is never asked would keep the turn
+static void event_loop_accept_turn_pass (EventLoop *loop) {
+
+	if (loop->accept_limited) {
+		loop->accept_limited = false;
+
+		loop->accept_turn = (loop->accept_turn + 1) % loop->n_listens;
 	}
 
 }
@@ -1169,11 +1195,15 @@ static void event_loop_accept_check (EventLoop *loop) {
 	if (due) {
 		if (!event_loop_is_stopping (loop)) event_loop_held_place (loop);
 
-		for (unsigned int idx = 0; idx < loop->n_listens; idx++) {
-			EventLoopListen *listen = &loop->listens[idx];
+		// from the socket that has the turn
+		bool asked = false;
+		for (unsigned int count = 0; count < loop->n_listens; count++) {
+			EventLoopListen *listen = &loop->listens[(loop->accept_turn + count) % loop->n_listens];
 
-			if (event_loop_listen_is_due (loop, listen)) event_loop_accept_resume (loop, listen);
+			if (event_loop_listen_is_due (loop, listen) && event_loop_accept_resume (loop, listen)) asked = true;
 		}
+
+		if (asked) event_loop_accept_turn_pass (loop);
 	}
 
 }
