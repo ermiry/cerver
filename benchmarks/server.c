@@ -199,7 +199,8 @@ static void bench_web_socket_echo (
 }
 
 static const CerverHttpWebSocketHandlers bench_web_socket_handlers = {
-	NULL, NULL, bench_web_socket_echo, NULL, NULL, NULL, NULL, NULL
+	NULL, NULL, bench_web_socket_echo, NULL, NULL, NULL, NULL, NULL,
+	NULL
 };
 
 // the route with a bearer needs the secret of its tokens, so it is there only with one:
@@ -250,7 +251,7 @@ static void bench_server_routes (CerverHttp *http_cerver) {
 	CerverHttpEndpoint *echo = cerver_http_group_web_socket_add (ws, "echo", &bench_web_socket_handlers);
 
 	// the pings would be measured as messages
-	cerver_http_endpoint_set_web_socket_ping_milliseconds (echo, 0, 0);
+	cerver_http_web_socket_settings_set_ping_milliseconds (cerver_http_endpoint_get_web_socket_settings (echo), 0, 0);
 
 }
 
