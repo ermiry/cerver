@@ -1081,9 +1081,10 @@ static bool http2_connection_pump_stream (Http2Connection *connection, Http2Stre
 		http2_stream_stopped (stream);
 		http2_connection_pending_return (connection, stream);
 
-		(void) pthread_mutex_unlock (&connection->mutex);
+		// the end of the connection already took the ones that waited: no other thread looks for this one
+		taken = http2_connection_is_ended (connection);
 
-		taken = false;
+		(void) pthread_mutex_unlock (&connection->mutex);
 	}
 
 	return taken;
