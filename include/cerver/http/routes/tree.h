@@ -392,6 +392,49 @@ CERVER_EXPORT void cerver_http_endpoint_set_pool (
 );
 
 /**
+ * @brief Serves an endpoint only in one listener of its cerver (cerver_listener_add ()), over the one that its
+ * groups set; by default an endpoint is served in every listener.
+ *
+ * In any other listener the endpoint does not exist. A request for it is answered, in this order: by another route
+ * that the listener serves and that matches the path (a param or a wildcard behind it); with 204 to an OPTIONS and
+ * with 405 to any other method when the listener serves another method of the same path, with an Allow header that
+ * only has the methods that the listener serves (the 405, with cerver_http_set_method_not_allowed ()); and with the
+ * 404 of cerver_http_set_not_found_handler () in any other case, never with the catch all handler and before the
+ * authentication of the endpoint.
+ *
+ * The listener is resolved when the routes are compiled, that the cerver does when it starts: an id that no
+ * listener of the cerver has then is an error of the routes and the cerver does not start.
+ *
+ * @param[in,out] endpoint the endpoint
+ * @param[in] listener_id the id that cerver_listener_add () returned, or #CERVER_LISTENER_MAIN for the main address
+ * of the cerver
+ * @note There is only one tree of routes: the same method of a path can not have a handler in each listener.
+ * @note An endpoint can not go back to every listener once one of its groups set a listener.
+ * @note The health and the ready routes, the admin routes and the static paths are served in every listener.
+ * @note With static paths, the file of a path is not served in a listener that does not serve the endpoint without
+ * params of that path and of the method of the request (a GET, that also takes the HEAD requests without an endpoint
+ * of their own), like a GET of "/report.json": it is answered as said above. An endpoint of another method does not
+ * hide the file: with only a POST of "/report.json" in another listener, its GET is the file in every listener. A
+ * param or a wildcard that the listener does not serve does not hide the files, and neither does a literal after a
+ * param, like "/users/:id/report.json": the file is served, and without one a protected static path authenticates
+ * first and it can answer 401.
+ * @warning Add the listeners of the cerver (cerver_listener_add ()) before its routes are compiled:
+ * the error of an id that did not exist in a call of cerver_http_routes_compile () is kept, like
+ * every error of the routes, and the cerver does not start even if the listener is added after
+ * it.
+ * @warning Without memory for the params of a request, its path is not matched with the routes:
+ * it is answered with the catch all handler, or with its file, also when its route is of another
+ * listener.
+ * @warning With HTTP_TRAILING_SLASH_REDIRECT, a path with a trailing slash of a route that has
+ * another method that the listener serves is answered with 308, and the redirected request with
+ * 404 or 405.
+ * @since 3.0b-20
+ */
+CERVER_EXPORT void cerver_http_endpoint_set_listener (
+	CerverHttpEndpoint *endpoint, const u32 listener_id
+);
+
+/**
  * @brief Sets the request timeout of the requests of an endpoint: the milliseconds to receive a complete request
  * (its headers and its body), and the most that a deferred response waits; a slower one is answered with 408.
  *
@@ -1008,6 +1051,28 @@ CERVER_EXPORT u8 cerver_http_group_set_compression_level (
  */
 CERVER_EXPORT void cerver_http_group_set_pool (
 	CerverHttpGroup *group, const char *name
+);
+
+/**
+ * @brief Serves the endpoints of a group and of its subgroups only in one listener of its cerver, like
+ * cerver_http_endpoint_set_listener (); by default they are served in every listener.
+ *
+ * The nearest one that set a listener counts: the endpoint, then its group, then each parent group. The listener
+ * is resolved when the routes are compiled, that the cerver does when it starts: an id that no listener of the
+ * cerver has then is an error of the routes and the cerver does not start, also in a group without endpoints and in
+ * one whose endpoints all set their own.
+ *
+ * @param[in,out] group the group
+ * @param[in] listener_id the id that cerver_listener_add () returned, or #CERVER_LISTENER_MAIN for the main address
+ * of the cerver
+ * @note A param or a wildcard that a listener does not serve does not hide the files of the static paths there,
+ * see cerver_http_endpoint_set_listener ().
+ * @warning Add the listeners of the cerver before its routes are compiled, see
+ * cerver_http_endpoint_set_listener ().
+ * @since 3.0b-20
+ */
+CERVER_EXPORT void cerver_http_group_set_listener (
+	CerverHttpGroup *group, const u32 listener_id
 );
 
 /**

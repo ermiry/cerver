@@ -9,6 +9,8 @@
 
 #include "cerver/collections/dlist.h"
 
+#include "cerver/core/listener.h"
+
 #include "cerver/http/core/http.h"
 #include "cerver/http/core/internal.h"
 #include "cerver/http/core/pool.h"
@@ -131,6 +133,8 @@ static void http_route_settings_init (HttpRouteSettings *settings) {
 
 	(void) memset (settings->pool_name, 0, HTTP_POOL_NAME_SIZE);
 	settings->pool = NULL;
+
+	settings->listener = CERVER_LISTENER_MAIN;
 
 	http_middlewares_init (&settings->middlewares);
 
@@ -257,6 +261,8 @@ static void http_route_settings_inherit (
 	if (missing & HTTP_ROUTE_SETTING_POOL) {
 		(void) memcpy (resolved->pool_name, source->pool_name, HTTP_POOL_NAME_SIZE);
 	}
+
+	if (missing & HTTP_ROUTE_SETTING_LISTENER) resolved->listener = source->listener;
 
 	http_route_settings_limits_inherit (resolved, source, missing);
 
@@ -619,6 +625,19 @@ void cerver_http_endpoint_set_pool (
 			cerver_http_method_to_string (endpoint->method),
 			endpoint->path ? endpoint->path->str : http_tree_empty_path
 		);
+	}
+
+}
+
+// the id is checked when the tree is compiled: the listeners of the cerver can be added after its routes,
+// but before they are compiled, because the errors of the tree are kept
+void cerver_http_endpoint_set_listener (
+	HttpEndpoint *endpoint, const u32 listener_id
+) {
+
+	if (endpoint) {
+		endpoint->settings.listener = listener_id;
+		endpoint->settings.set |= HTTP_ROUTE_SETTING_LISTENER;
 	}
 
 }
@@ -1299,6 +1318,17 @@ void cerver_http_group_set_pool (
 
 }
 
+void cerver_http_group_set_listener (
+	HttpGroup *group, const u32 listener_id
+) {
+
+	if (group) {
+		group->settings.listener = listener_id;
+		group->settings.set |= HTTP_ROUTE_SETTING_LISTENER;
+	}
+
+}
+
 u8 cerver_http_group_add_before (
 	HttpGroup *group, const HttpBeforeMiddleware middleware
 ) {
@@ -1437,6 +1467,7 @@ static void http_route_node_delete (HttpRouteNode *node) {
 
 		free (node->statics);
 		free (node->params);
+		free (node->listeners);
 
 		str_delete (node->segment);
 
@@ -1552,27 +1583,94 @@ static void http_route_node_allow_marker (CerverHttpContext *context) {
 
 }
 
-// the methods of the node with HEAD (when it has GET) and OPTIONS
+static bool cerver_http_endpoint_is_limited (const HttpEndpoint *endpoint) {
+
+	return (endpoint->resolved.set & HTTP_ROUTE_SETTING_LISTENER) != 0;
+
+}
+
+bool cerver_http_endpoint_is_served (
+	const HttpEndpoint *endpoint, const u32 listener
+) {
+
+	return !cerver_http_endpoint_is_limited (endpoint) || (endpoint->resolved.listener == listener);
+
+}
+
+// the methods with a marker, with HEAD (when they have GET) and OPTIONS
+static size_t http_route_node_allow_string (HttpHandler *methods, char *allow) {
+
+	if (methods[REQUEST_METHOD_GET]) methods[REQUEST_METHOD_HEAD] = http_route_node_allow_marker;
+	methods[REQUEST_METHOD_OPTIONS] = http_route_node_allow_marker;
+
+	return cerver_http_route_methods_string (methods, allow, HTTP_TREE_ALLOW_SIZE);
+
+}
+
+// the methods of all the endpoints of the node
 static void http_route_node_allow_build (HttpRouteNode *node) {
 
 	HttpHandler methods[REQUEST_METHOD_SIZE] = { 0 };
 
 	for (unsigned int method = 0; method < REQUEST_METHOD_SIZE; method++) {
-		if (node->endpoints[method]) {
+		const HttpEndpoint *endpoint = node->endpoints[method];
+		if (endpoint) {
 			methods[method] = http_route_node_allow_marker;
-			if (node->endpoints[method]->resolved.cors) node->cors = true;
+			if (endpoint->resolved.cors) node->cors = true;
+			if (cerver_http_endpoint_is_limited (endpoint)) node->limited = true;
 		}
 	}
 
-	if (methods[REQUEST_METHOD_GET]) methods[REQUEST_METHOD_HEAD] = http_route_node_allow_marker;
-	methods[REQUEST_METHOD_OPTIONS] = http_route_node_allow_marker;
+	node->allow_len = http_route_node_allow_string (methods, node->allow);
 
-	node->allow_len = cerver_http_route_methods_string (methods, node->allow, HTTP_TREE_ALLOW_SIZE);
+}
+
+// what a listener serves of the node
+static void http_route_node_listener_build (
+	const HttpRouteNode *node, const u32 listener, HttpRouteListener *served
+) {
+
+	HttpHandler methods[REQUEST_METHOD_SIZE] = { 0 };
+
+	for (unsigned int method = 0; method < REQUEST_METHOD_SIZE; method++) {
+		const HttpEndpoint *endpoint = node->endpoints[method];
+		if (endpoint && cerver_http_endpoint_is_served (endpoint, listener)) {
+			methods[method] = http_route_node_allow_marker;
+			served->served = true;
+			if (endpoint->resolved.cors) served->cors = true;
+		}
+	}
+
+	served->allow_len = http_route_node_allow_string (methods, served->allow);
+
+}
+
+// only a node with a limited endpoint keeps what each listener serves: its answers change with the listener
+// returns 0 on success, 1 without memory
+static u8 http_route_node_listeners_build (HttpRouteNode *node, const u32 n_listeners) {
+
+	u8 retval = 1;
+
+	node->listeners = (HttpRouteListener *) calloc (n_listeners, sizeof (HttpRouteListener));
+	if (node->listeners) {
+		node->n_listeners = n_listeners;
+
+		for (u32 listener = 0; listener < n_listeners; listener++) {
+			http_route_node_listener_build (node, listener, &node->listeners[listener]);
+		}
+
+		retval = 0;
+	}
+
+	return retval;
 
 }
 
 // sorts the children of each node and builds their Allow headers
-static void http_route_node_finish (HttpRouteNode *node) {
+// returns 0 on success, 1 without memory
+static u8 http_route_node_finish (HttpRouteNode *node, const u32 n_listeners) {
+
+	u8 errors = 0;
 
 	if (node) {
 		if (node->n_statics > 1) {
@@ -1584,11 +1682,20 @@ static void http_route_node_finish (HttpRouteNode *node) {
 		}
 
 		if (node->n_endpoints) http_route_node_allow_build (node);
+		if (node->limited) errors |= http_route_node_listeners_build (node, n_listeners);
 
-		for (size_t idx = 0; idx < node->n_statics; idx++) http_route_node_finish (node->statics[idx]);
-		for (size_t idx = 0; idx < node->n_params; idx++) http_route_node_finish (node->params[idx]);
-		http_route_node_finish (node->wildcard);
+		for (size_t idx = 0; idx < node->n_statics; idx++) {
+			errors |= http_route_node_finish (node->statics[idx], n_listeners);
+		}
+
+		for (size_t idx = 0; idx < node->n_params; idx++) {
+			errors |= http_route_node_finish (node->params[idx], n_listeners);
+		}
+
+		errors |= http_route_node_finish (node->wildcard, n_listeners);
 	}
+
+	return errors;
 
 }
 
@@ -1953,13 +2060,66 @@ static u8 http_tree_resolve_endpoint (
 
 }
 
-static u8 http_tree_compile_group (HttpTree *tree, HttpGroup *group) {
+// the listeners of the cerver of the tree, a tree without a cerver only has the main one
+static u32 http_tree_get_n_listeners (const HttpTree *tree) {
+
+	const u32 n_listeners = tree->http_cerver ? cerver_get_n_listeners (tree->http_cerver->cerver) : 0;
+
+	return n_listeners ? n_listeners : (CERVER_LISTENER_MAIN + 1);
+
+}
+
+// the listener that a group or an endpoint set itself has to exist: the resolved one would miss
+// an empty group, and a group whose listener is replaced by each of its endpoints
+static bool http_tree_listener_is_missing (const HttpTree *tree, const HttpRouteSettings *settings) {
+
+	return (settings->set & HTTP_ROUTE_SETTING_LISTENER)
+		&& (settings->listener >= http_tree_get_n_listeners (tree));
+
+}
+
+static u8 http_tree_check_group_listener (HttpTree *tree, const HttpGroup *group) {
 
 	u8 errors = 0;
+
+	if (http_tree_listener_is_missing (tree, &group->settings)) {
+		http_tree_error (
+			tree, "group \"%s\" - the cerver has no listener %u (cerver_listener_add ())",
+			group->prefix ? group->prefix->str : http_tree_empty_path, group->settings.listener
+		);
+
+		errors = 1;
+	}
+
+	return errors;
+
+}
+
+static u8 http_tree_check_endpoint_listener (HttpTree *tree, const HttpEndpoint *endpoint) {
+
+	u8 errors = 0;
+
+	if (http_tree_listener_is_missing (tree, &endpoint->settings)) {
+		http_tree_error (
+			tree, "route %s \"%s\" - the cerver has no listener %u (cerver_listener_add ())",
+			cerver_http_method_to_string (endpoint->method), endpoint->path->str, endpoint->settings.listener
+		);
+
+		errors = 1;
+	}
+
+	return errors;
+
+}
+
+static u8 http_tree_compile_group (HttpTree *tree, HttpGroup *group) {
+
+	u8 errors = http_tree_check_group_listener (tree, group);
 
 	for (ListElement *le = dlist_start (group->endpoints); le; le = le->next) {
 		HttpEndpoint *endpoint = (HttpEndpoint *) le->data;
 
+		errors |= http_tree_check_endpoint_listener (tree, endpoint);
 		errors |= http_tree_resolve_endpoint (tree, endpoint);
 		errors |= http_tree_insert (tree, endpoint);
 	}
@@ -1987,7 +2147,9 @@ u8 http_tree_compile (HttpTree *tree) {
 			errors |= http_tree_compile_group (tree, (HttpGroup *) le->data);
 		}
 
-		http_route_node_finish (tree->root);
+		if (http_route_node_finish (tree->root, http_tree_get_n_listeners (tree))) {
+			http_tree_error (tree, "failed to allocate what each listener serves of the routes");
+		}
 
 		tree->compiled = true;
 
@@ -2055,7 +2217,45 @@ typedef struct HttpTreeMatch {
 	unsigned int n_params;
 	unsigned int max_params;
 
+	// every node matches, whatever its listener
+	bool any_listener;
+	u32 listener;
+
+	// a node that matched was skipped, its listener does not serve it
+	bool hidden;
+	// the skipped node of a path without params
+	const HttpRouteNode *literal;
+
 } HttpTreeMatch;
+
+// a node without a limited endpoint is served complete in every listener
+static bool http_tree_match_is_served (const HttpRouteNode *node, HttpTreeMatch *match) {
+
+	bool served = true;
+
+	if (node->limited && !match->any_listener) {
+		served = (match->listener < node->n_listeners) && node->listeners[match->listener].served;
+		if (!served) match->hidden = true;
+	}
+
+	return served;
+
+}
+
+// the last node of a path, the one of a path without params that is skipped is kept as the literal: a param
+// was already written when its node gets here, and a wildcard never does (it is skipped before its param is
+// written, in http_tree_match_wildcard ()), so the type of the node is only a second guard
+static bool http_tree_match_last_is_served (const HttpRouteNode *node, HttpTreeMatch *match) {
+
+	const bool served = http_tree_match_is_served (node, match);
+
+	if (!served && (node->type == HTTP_ROUTE_NODE_TYPE_STATIC) && !match->n_params) {
+		match->literal = node;
+	}
+
+	return served;
+
+}
 
 static const HttpRouteNode *http_tree_match_node (
 	const HttpRouteNode *node, const char *rest, const size_t rest_len,
@@ -2071,7 +2271,7 @@ static const HttpRouteNode *http_tree_match_next (
 	const HttpRouteNode *found = NULL;
 
 	if (last) {
-		if (child->n_endpoints) found = child;
+		if (child->n_endpoints && http_tree_match_last_is_served (child, match)) found = child;
 	}
 
 	// a '/' followed by nothing is an empty segment
@@ -2133,7 +2333,11 @@ static const HttpRouteNode *http_tree_match_wildcard (
 	const HttpRouteNode *found = NULL;
 
 	const HttpRouteNode *wildcard = node->wildcard;
-	if (wildcard && wildcard->n_endpoints && http_tree_match_param_push (match, rest, rest_len)) {
+	if (
+		wildcard && wildcard->n_endpoints
+		&& http_tree_match_is_served (wildcard, match)
+		&& http_tree_match_param_push (match, rest, rest_len)
+	) {
 		found = wildcard;
 	}
 
@@ -2175,33 +2379,65 @@ static const HttpRouteNode *http_tree_match_node (
 
 }
 
-// matches a path with the tree, the params are written in params (max_params + 1 slots)
-// returns true if a node with endpoints matched the path
-bool http_tree_match (
+// matches a path with the tree, the params are written in the ones of the state (max_params + 1 slots)
+// returns true if a node with endpoints that the state serves matched the path
+static bool http_tree_match_path (
 	const HttpTree *tree,
 	const char *path, const size_t path_len,
-	HttpRequestParam *params, HttpRouteMatch *match
+	HttpTreeMatch *state, HttpRouteMatch *match
 ) {
 
 	match->node = NULL;
 	match->n_params = 0;
 
 	if (tree && tree->root && path && path_len && (*path == HTTP_TREE_PATH_SEPARATOR)) {
-		HttpTreeMatch state = { params, 0, tree->max_params };
+		state->max_params = tree->max_params;
 
-		// the path "/" is the root itself
+		// the path "/" is the root itself, that is never kept as the literal: no file has its path
 		if (path_len == 1) {
-			if (tree->root->n_endpoints) match->node = tree->root;
+			if (tree->root->n_endpoints && http_tree_match_is_served (tree->root, state)) {
+				match->node = tree->root;
+			}
 		}
 
 		else {
-			match->node = http_tree_match_node (tree->root, path + 1, path_len - 1, &state);
+			match->node = http_tree_match_node (tree->root, path + 1, path_len - 1, state);
 		}
 
-		match->n_params = match->node ? state.n_params : 0;
+		match->n_params = match->node ? state->n_params : 0;
 	}
 
 	return match->node != NULL;
+
+}
+
+bool http_tree_match (
+	const HttpTree *tree,
+	const char *path, const size_t path_len,
+	HttpRequestParam *params, HttpRouteMatch *match
+) {
+
+	HttpTreeMatch state = { params, 0, 0, true, CERVER_LISTENER_MAIN, false, NULL };
+
+	return http_tree_match_path (tree, path, path_len, &state, match);
+
+}
+
+bool http_tree_match_listener (
+	const HttpTree *tree,
+	const char *path, const size_t path_len, const u32 listener,
+	HttpRequestParam *params, HttpRouteMatch *match,
+	bool *hidden, const HttpRouteNode **literal
+) {
+
+	HttpTreeMatch state = { params, 0, 0, false, listener, false, NULL };
+
+	const bool found = http_tree_match_path (tree, path, path_len, &state, match);
+
+	if (state.hidden) *hidden = true;
+	if (state.literal) *literal = state.literal;
+
+	return found;
 
 }
 
@@ -2327,6 +2563,29 @@ static const char *http_tree_print_auth (const HttpEndpoint *endpoint) {
 
 }
 
+// the listener of each method of a route that has a limited one
+static void http_tree_print_listeners (const HttpRouteNode *node, const char *indent) {
+
+	char values[HTTP_TREE_PRINT_VALUES_SIZE] = { 0 };
+	size_t length = 0;
+
+	for (unsigned int method = 0; method < REQUEST_METHOD_SIZE; method++) {
+		const HttpEndpoint *endpoint = node->endpoints[method];
+		if (!endpoint || !cerver_http_endpoint_is_limited (endpoint)) continue;
+
+		char method_value[HTTP_TREE_PRINT_VALUES_SIZE] = { 0 };
+		(void) snprintf (
+			method_value, HTTP_TREE_PRINT_VALUES_SIZE, "%s %u",
+			cerver_http_method_to_string (endpoint->method), endpoint->resolved.listener
+		);
+
+		http_tree_print_append (values, &length, method_value);
+	}
+
+	cerver_log_msg ("%sListener: %s", indent, values);
+
+}
+
 static void http_tree_print_node (
 	const HttpRouteNode *node, char *indent, const size_t depth
 );
@@ -2370,6 +2629,7 @@ static void http_tree_print_route (
 	http_tree_print_methods (node, indent);
 	http_tree_print_value (node, indent, "Modifier", http_tree_print_modifier);
 	http_tree_print_value (node, indent, "Auth", http_tree_print_auth);
+	if (node->limited) http_tree_print_listeners (node, indent);
 
 	const size_t n_children = http_tree_print_count_children (node);
 	if (n_children) {
@@ -2459,6 +2719,11 @@ static void http_tree_endpoint_json (
 	http_json_member_boolean (writer, "cors", endpoint->resolved.cors);
 	http_json_member_boolean (writer, "etag", endpoint->resolved.etag);
 	http_json_member_boolean (writer, "compression", endpoint->resolved.compression);
+
+	// only the endpoints that are served in one listener have it
+	if (cerver_http_endpoint_is_limited (endpoint)) {
+		http_json_member_integer (writer, "listener", (i64) endpoint->resolved.listener);
+	}
 
 	if (endpoint->resolved.modifier == HTTP_ROUTE_MODIFIER_WEB_SOCKET) {
 		http_tree_web_socket_json (writer, endpoint);

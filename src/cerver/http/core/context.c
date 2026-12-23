@@ -4,7 +4,9 @@
 
 #include <pthread.h>
 
+#include "cerver/connection/connection.h"
 #include "cerver/core/cerver.h"
+#include "cerver/core/listener.h"
 #include "cerver/handler/handler.h"
 
 #include "cerver/http/clients/client.h"
@@ -87,6 +89,12 @@ CerverHttpClientState cerver_http_context_client_state (const CerverHttpContext 
 int cerver_http_context_socket (const CerverHttpContext *context) {
 
 	return http_receive_get_sock_fd (context);
+
+}
+
+u32 cerver_http_context_listener (const CerverHttpContext *context) {
+
+	return context ? connection_get_listener (context->cr->connection) : CERVER_LISTENER_MAIN;
 
 }
 

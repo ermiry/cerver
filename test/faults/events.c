@@ -4,15 +4,23 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include <dirent.h>
+#include <pthread.h>
 #include <sys/socket.h>
 #include <sys/syscall.h>
 #include <unistd.h>
 
 #include <cerver/types/types.h>
 
+#include <cerver/core/cerver.h>
+#include <cerver/core/end.h>
+#include <cerver/core/listener.h>
+#include <cerver/core/start.h>
+
 #include <cerver/events/events.h>
 
 #include "cerver/events/backend.h"
+#include "cerver/events/internal.h"
 
 #include "../handler.h"
 #include "../test.h"
@@ -31,6 +39,29 @@
 
 // the calls to io_uring_register () of a backend that is created: the operations of the kernel, and its buffers
 #define EVENTS_FAULTS_REGISTERS				2
+
+// a cerver that never starts, with the listener of its port and another one
+#define EVENTS_FAULTS_CERVER_NAME			"faults-events"
+#define EVENTS_FAULTS_CERVER_PORT			7018
+#define EVENTS_FAULTS_LISTENER_PORT			7019
+#define EVENTS_FAULTS_LISTENERS				2
+
+// a cerver that asks for any port, with more than one event loop
+#define EVENTS_FAULTS_ANY_PORT				0
+#define EVENTS_FAULTS_LOOPS					2
+
+#define EVENTS_FAULTS_FD_DIRECTORY			"/proc/self/fd"
+
+// the seconds that a start that must fail is given to return
+#define EVENTS_FAULTS_START_SECONDS			4
+
+// a cerver that is started in a thread of its own, and what its start returned
+typedef struct EventsFaultsStart {
+
+	Cerver *cerver;
+	unsigned int result;
+
+} EventsFaultsStart;
 
 static const char events_faults_message[] = { "hello" };
 
@@ -223,9 +254,134 @@ static void test_faults_events_enter_failed (void) {
 
 }
 
+// a loop of a cerver with two listeners that has no memory for the places where it accepts is not created,
+// and nothing of what it had is left: it would accept in places that it does not have
+static void test_faults_events_listens (void) {
+
+	Cerver *cerver = cerver_create_web (
+		EVENTS_FAULTS_CERVER_NAME, EVENTS_FAULTS_CERVER_PORT, CERVER_DEFAULT_CONNECTION_QUEUE
+	);
+
+	test_check_ptr (cerver);
+
+	u32 listener = CERVER_LISTENER_MAIN;
+	test_check_unsigned_eq (cerver_listener_add (cerver, NULL, EVENTS_FAULTS_LISTENER_PORT, &listener), 0, NULL);
+	test_check_unsigned_eq (cerver_get_n_listeners (cerver), EVENTS_FAULTS_LISTENERS, NULL);
+
+	EventDispatcher dispatcher;
+	event_dispatcher_inline (&dispatcher);
+
+	const unsigned int triggered = faults_triggered (FAULTS_FUNCTION_CALLOC);
+
+	faults_watch_start (FAULTS_ANY_SIZE);
+	faults_arm (FAULTS_FUNCTION_CALLOC, true, EVENTS_FAULTS_LISTENERS * sizeof (EventLoopListen));
+
+	EventLoop *loop = event_loop_create (cerver, &dispatcher);
+
+	faults_disarm (FAULTS_FUNCTION_CALLOC);
+	faults_watch_stop ();
+
+	test_check_null_ptr (loop);
+	test_check_unsigned_eq (faults_triggered (FAULTS_FUNCTION_CALLOC), triggered + 1, NULL);
+	test_check_unsigned_eq (faults_watch_alive (), 0, "a loop that was not created left memory");
+
+	// with memory the same cerver has its loop, with a place for each listener
+	loop = event_loop_create (cerver, &dispatcher);
+	test_check_ptr (loop);
+	test_check_unsigned_eq (loop->listens_size, EVENTS_FAULTS_LISTENERS, NULL);
+
+	event_loop_delete (loop);
+
+	test_check_unsigned_eq (cerver_teardown (cerver), 0, NULL);
+
+}
+
+// the descriptors that the process has open; the directory has its own while it is read, the same each time
+static size_t events_faults_open_fds (void) {
+
+	size_t count = 0;
+
+	DIR *directory = opendir (EVENTS_FAULTS_FD_DIRECTORY);
+	if (directory) {
+		const struct dirent *entry = readdir (directory);
+		while (entry) {
+			if (entry->d_name[0] != '.') count += 1;
+
+			entry = readdir (directory);
+		}
+
+		(void) closedir (directory);
+	}
+
+	return count;
+
+}
+
+static void *events_faults_start_thread (void *start_ptr) {
+
+	EventsFaultsStart *start = (EventsFaultsStart *) start_ptr;
+
+	start->result = cerver_start (start->cerver);
+
+	return NULL;
+
+}
+
+// a cerver with more than one event loop that asked for any port, and the port that the kernel gave to its
+// socket can not be read: each of its other loops would listen in a port of its own, so the cerver does not
+// start, and its socket, that was already bound, is closed: the process has the descriptors that it had.
+// It starts in its own thread, like every cerver: the rings of a start that failed leave work for their thread
+static void test_faults_events_any_port (void) {
+
+	const size_t fds = events_faults_open_fds ();
+
+	Cerver *cerver = cerver_create_web (
+		EVENTS_FAULTS_CERVER_NAME, EVENTS_FAULTS_ANY_PORT, CERVER_DEFAULT_CONNECTION_QUEUE
+	);
+
+	test_check_ptr (cerver);
+
+	cerver_set_events_backend (cerver, test_events_backend ());
+	cerver_set_io_threads (cerver, EVENTS_FAULTS_LOOPS);
+
+	const unsigned int triggered = faults_triggered (FAULTS_FUNCTION_SOCKET_NAME);
+
+	faults_arm (FAULTS_FUNCTION_SOCKET_NAME, false, FAULTS_ANY_SIZE);
+
+	EventsFaultsStart start = { cerver, 0 };
+	pthread_t thread;
+	test_check_int_eq (pthread_create (&thread, NULL, events_faults_start_thread, &start), 0, NULL);
+
+	// a start that fails returns at once: a cerver that started instead is stopped, to say it
+	struct timespec deadline;
+	(void) clock_gettime (CLOCK_REALTIME, &deadline);
+	deadline.tv_sec += (time_t) (EVENTS_FAULTS_START_SECONDS * test_time_scale ());
+
+	const int joined = pthread_timedjoin_np (thread, NULL, &deadline);
+	if (joined) {
+		(void) cerver_shutdown (cerver);
+		(void) pthread_join (thread, NULL);
+	}
+
+	test_check_int_eq (joined, 0, "the cerver started without the port of its loops");
+
+	faults_disarm (FAULTS_FUNCTION_SOCKET_NAME);
+
+	test_check_unsigned_eq (faults_triggered (FAULTS_FUNCTION_SOCKET_NAME), triggered + 1, NULL);
+	test_check_unsigned_eq (start.result, 1, NULL);
+
+	test_check_unsigned_eq (cerver_teardown (cerver), 0, NULL);
+
+	test_check_unsigned_eq (events_faults_open_fds (), fds, NULL);
+
+}
+
 void faults_tests_events (void) {
 
 	(void) printf ("\nTesting EVENTS faults...\n");
+
+	test_run (test_faults_events_listens);
+	test_run (test_faults_events_any_port);
 
 	test_run (test_faults_events_setup);
 	test_run (test_faults_events_setup_asked);

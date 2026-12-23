@@ -116,9 +116,16 @@ typedef enum HttpReceiveDispatch {
 	 * @since 3.0b-5
 	 */
 	HTTP_RECEIVE_DISPATCH_READY					= 7,
+	/**
+	 * @brief The 404 of a route that the listener of the request does not serve
+	 * (cerver_http_endpoint_set_listener ()), never the catch all handler.
+	 *
+	 * @since 3.0b-20
+	 */
+	HTTP_RECEIVE_DISPATCH_NOT_FOUND				= 8,
 
 	/** @brief The number of dispatches, the first value that is not valid. */
-	HTTP_RECEIVE_DISPATCH_MAX					= 8
+	HTTP_RECEIVE_DISPATCH_MAX					= 9
 
 } HttpReceiveDispatch;
 
@@ -314,6 +321,22 @@ struct _HttpReceive {
 	const HttpRouteNode *node;
 	/** @brief The endpoint that handles the request. */
 	HttpEndpoint *endpoint;
+
+	/**
+	 * @brief A route that matches the request is not served by its listener: a node of its path was skipped, or
+	 * the endpoint of its method (the GET, for a HEAD without its own one) is of another listener. The request is
+	 * never answered with the catch all handler.
+	 *
+	 * @since 3.0b-20
+	 */
+	bool hidden;
+	/**
+	 * @brief The route that is not served has the method of the request and a path without params: the request
+	 * is not served as a file of the static paths.
+	 *
+	 * @since 3.0b-20
+	 */
+	bool hidden_file;
 
 	/** @brief The static file that was served. */
 	const char *served_file;
@@ -666,6 +689,18 @@ CERVER_PRIVATE int http_receive_get_sock_fd (
 );
 
 /**
+ * @brief Returns the listener of the cerver that accepted the connection of a request.
+ *
+ * @param[in] http_receive the receive
+ * @return the id of the listener; #CERVER_LISTENER_MAIN for a NULL receive and for one without a connection
+ * @note For the internal methods of cerver.
+ * @since 3.0b-20
+ */
+CERVER_PRIVATE u32 http_receive_get_listener (
+	const HttpReceive *http_receive
+);
+
+/**
  * @brief Returns the HttpCerver that received a request.
  *
  * @param[in] http_receive the receive
@@ -722,7 +757,8 @@ CERVER_PRIVATE bool http_receive_is_head (
 );
 
 /**
- * @brief Returns the methods that the path of a request accepts, the value of the Allow header.
+ * @brief Returns the methods that the path of a request accepts, the value of the Allow header: only the ones
+ * that the listener of the request serves (cerver_http_endpoint_set_listener ()).
  *
  * @param[in] http_receive the receive
  * @return the value, that belongs to the routes tree; NULL if the path did not match any route

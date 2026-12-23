@@ -139,6 +139,12 @@ struct HttpPool;
  * @since 3.0b-14
  */
 #define HTTP_ROUTE_SETTING_UPLOADS_FILENAME_GENERATOR	(1 << 21)
+/**
+ * @brief The listener was set.
+ *
+ * @since 3.0b-20
+ */
+#define HTTP_ROUTE_SETTING_LISTENER					(1 << 22)
 
 /**
  * @brief The public key of the JWT was set.
@@ -294,7 +300,7 @@ struct _HttpRouteSettings {
 	 */
 	bool etag;
 
-	/** @brief The responses are compressed with gzip when the request accepts it (only when cerver was compiled with zlib). */
+	/** @brief The responses are compressed with gzip when the request accepts it. */
 	bool compression;
 	/**
 	 * @brief The smallest body, in bytes, that is compressed; 0 uses the one of the cerver.
@@ -371,6 +377,13 @@ struct _HttpRouteSettings {
 	 */
 	struct HttpPool *pool;
 
+	/**
+	 * @brief The only listener of the cerver that serves the routes; every listener serves them when it was not set.
+	 *
+	 * @since 3.0b-20
+	 */
+	u32 listener;
+
 	/** @brief The middlewares. */
 	HttpMiddlewares middlewares;
 
@@ -441,6 +454,19 @@ CERVER_PRIVATE HttpEndpoint *cerver_http_endpoint_create (
 CERVER_PRIVATE void cerver_http_endpoint_delete (void *endpoint_ptr);
 
 /**
+ * @brief Returns whether a listener of the cerver serves an endpoint, with its resolved settings.
+ *
+ * @param[in] endpoint the endpoint, it must not be NULL
+ * @param[in] listener the id of the listener
+ * @return true if neither the endpoint nor its groups set a listener, or if the one that they set is that one
+ * @note For the internal methods of cerver.
+ * @since 3.0b-20
+ */
+CERVER_PRIVATE bool cerver_http_endpoint_is_served (
+	const HttpEndpoint *endpoint, const u32 listener
+);
+
+/**
  * @brief A prefix with the settings that its endpoints and subgroups inherit.
  */
 struct _HttpGroup {
@@ -494,6 +520,26 @@ typedef enum HttpRouteNodeType {
 } HttpRouteNodeType;
 
 /**
+ * @brief What one listener of the cerver serves of a node of the routes tree.
+ *
+ * @since 3.0b-20
+ */
+typedef struct HttpRouteListener {
+
+	/** @brief The listener serves an endpoint of the node. */
+	bool served;
+
+	/** @brief An endpoint that the listener serves answers CORS preflights. */
+	bool cors;
+
+	/** @brief The length of #allow. */
+	size_t allow_len;
+	/** @brief The methods that the listener serves, for the Allow header. */
+	char allow[HTTP_TREE_ALLOW_SIZE];
+
+} HttpRouteListener;
+
+/**
  * @brief A segment of the routes tree.
  *
  * A segment of a url is matched with the static children first (a binary search), then with the params (the ones
@@ -535,6 +581,26 @@ struct _HttpRouteNode {
 
 	/** @brief An endpoint of the node answers CORS preflights. */
 	bool cors;
+
+	/**
+	 * @brief An endpoint of the node is only served in one listener.
+	 *
+	 * @since 3.0b-20
+	 */
+	bool limited;
+	/**
+	 * @brief The number of #listeners.
+	 *
+	 * @since 3.0b-20
+	 */
+	u32 n_listeners;
+	/**
+	 * @brief What each listener serves of a #limited node, by its id; NULL in the others, that every listener
+	 * serves complete.
+	 *
+	 * @since 3.0b-20
+	 */
+	HttpRouteListener *listeners;
 
 };
 
@@ -695,6 +761,29 @@ CERVER_PRIVATE bool http_tree_match (
 	const HttpTree *tree,
 	const char *path, const size_t path_len,
 	struct HttpRequestParam *params, HttpRouteMatch *match
+);
+
+/**
+ * @brief Matches a path with the routes that a listener serves, like http_tree_match () does with all of them: a
+ * node that the listener does not serve is skipped, and the match continues with the params and the wildcard.
+ *
+ * @param[in] tree the compiled tree
+ * @param[in] path the path of the url
+ * @param[in] path_len the length of the path
+ * @param[in] listener the id of the listener of the connection
+ * @param[out] params where the params are written, with max_params + 1 slots
+ * @param[out] match the node and the number of params
+ * @param[out] hidden set to true when a node was skipped; it is not written otherwise
+ * @param[out] literal the skipped node of a path without params, there is one at most; it is not written otherwise
+ * @return true if a node with endpoints that the listener serves matched the path
+ * @note For the internal methods of cerver.
+ * @since 3.0b-20
+ */
+CERVER_PRIVATE bool http_tree_match_listener (
+	const HttpTree *tree,
+	const char *path, const size_t path_len, const u32 listener,
+	struct HttpRequestParam *params, HttpRouteMatch *match,
+	bool *hidden, const HttpRouteNode **literal
 );
 
 /**

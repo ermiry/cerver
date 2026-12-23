@@ -7,6 +7,7 @@
 
 #include <dlfcn.h>
 #include <pthread.h>
+#include <sys/socket.h>
 #include <unistd.h>
 
 #include "faults.h"
@@ -46,6 +47,11 @@ typedef int (*FaultsThreadCreate) (
 );
 
 typedef long (*FaultsSyscall) (long number, ...);
+
+typedef int (*FaultsSocketName) (int fd, __SOCKADDR_ARG address, socklen_t *length);
+
+// what a getsockname () that fails returns
+#define FAULTS_SOCKET_NAME_FAILED		(-1)
 
 // the errno of the system call that is armed to fail
 static int faults_syscall_error = 0;
@@ -440,6 +446,39 @@ static FaultsClockGettime faults_clock_gettime_next (void) {
 	}
 
 	return found;
+
+}
+
+// the getsockname () of the system, the one after this program
+static FaultsSocketName faults_socket_name_next (void) {
+
+	static FaultsSocketName next = NULL;
+
+	FaultsSocketName found = __atomic_load_n (&next, __ATOMIC_ACQUIRE);
+	if (!found) {
+		void *symbol = dlsym (RTLD_NEXT, "getsockname");
+		(void) memcpy (&found, &symbol, sizeof (FaultsSocketName));
+		__atomic_store_n (&next, found, __ATOMIC_RELEASE);
+	}
+
+	return found;
+
+}
+
+FAULTS_LINKAGE int getsockname (int fd, __SOCKADDR_ARG address, socklen_t *length) FAULTS_NO_THROW {
+
+	int result = FAULTS_SOCKET_NAME_FAILED;
+
+	if (faults_fails (FAULTS_FUNCTION_SOCKET_NAME, FAULTS_ANY_SIZE)) {
+		errno = ENOBUFS;
+	}
+
+	else {
+		FaultsSocketName next = faults_socket_name_next ();
+		if (next) result = next (fd, address, length);
+	}
+
+	return result;
 
 }
 

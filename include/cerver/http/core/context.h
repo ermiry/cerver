@@ -189,7 +189,8 @@ CERVER_EXPORT const void *cerver_http_context_http_custom_data (
 );
 
 /**
- * @brief Returns the methods that the path of a request handles, as the value of an Allow header.
+ * @brief Returns the methods that the path of a request handles, as the value of an Allow header: only the ones
+ * that the listener of the request serves (cerver_http_endpoint_set_listener ()).
  *
  * @param[in] context the context of the request
  * @return the methods separated with ", ", like "GET, HEAD, OPTIONS"; NULL when the path matched no route
@@ -229,6 +230,20 @@ CERVER_EXPORT bool cerver_http_context_client_is_gone (
  * @since 3.0b-12 it replaces http_receive_get_sock_fd ().
  */
 CERVER_EXPORT int cerver_http_context_socket (
+	const CerverHttpContext *context
+);
+
+/**
+ * @brief Returns the listener of the cerver that accepted the connection of a request: the address and the port
+ * where its client connected.
+ *
+ * @param[in] context the context of the request
+ * @return the id that cerver_listener_add () gave to the listener; #CERVER_LISTENER_MAIN for the main address of
+ * the cerver, the only one of a cerver without added listeners, and for a NULL context
+ * @note The listener is of the connection: it is the same in every request of a connection that is kept.
+ * @since 3.0b-20
+ */
+CERVER_EXPORT u32 cerver_http_context_listener (
 	const CerverHttpContext *context
 );
 
