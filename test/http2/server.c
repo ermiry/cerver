@@ -89,6 +89,18 @@ static const char *server_test_described_plain = { "0||3|http" };
 // the bodies that a handler could not read to their end
 static unsigned int server_pieces_failed = 0;
 
+// the same handler reads the body of a request of HTTP/1.1 by pieces: one with its length, and a chunked one
+// with a trailer; the sum of the bytes of "short" is 560
+static const char *server_test_http1_pieces_length = {
+	"POST /pieces/sum HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Length: 5\r\n\r\nshort"
+};
+static const char *server_test_http1_pieces_chunked = {
+	"POST /pieces/sum HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n"
+	"2\r\nsh\r\n3\r\nort\r\n0\r\nX-Checksum: abc123\r\n\r\n"
+};
+static const char *server_test_http1_pieces_plain = { "5|560|0|0|1" };
+static const char *server_test_http1_pieces_trailer = { "5|560|0|1|1" };
+
 // the same request over HTTP/1.1, with a chunked body and its trailers after the last chunk
 static const char *server_test_http1_described = {
 	"POST /described HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n"
@@ -2259,6 +2271,20 @@ static void server_test_check_pieces (
 
 }
 
+// sends a request of HTTP/1.1 to the endpoint whose handler reads its body by pieces, and checks what it read
+static void server_test_check_http1_pieces (const u16 port, const char *request, const char *expected) {
+
+	char buffer[SERVER_TEST_HTTP1_SIZE];
+	const char *body = NULL;
+
+	test_check_int_eq (server_test_http1_read (port, request, strlen (expected), buffer, &body), 200, NULL);
+	test_check_ptr (body);
+
+	if (strcmp (body, expected)) (void) fprintf (stderr, "the response of HTTP/1.1 was:\n%s\n", buffer);
+	test_check_str_eq (body, expected, "the handler did not read the body of HTTP/1.1 by pieces");
+
+}
+
 // the handler of an endpoint reads the body of its request by pieces while it arrives: a body larger than the
 // window of its stream arrives whole, because what the handler reads goes back to the window; its trailers are
 // there after its end; and a body over the limit of its endpoint is answered with a 413 by cerver
@@ -2294,6 +2320,10 @@ static void test_server_body_pieces (void) {
 
 	free (body);
 	http2_client_close (&client);
+
+	// the body of a request of HTTP/1.1, with its length and in chunks with a trailer
+	server_test_check_http1_pieces (server->port, server_test_http1_pieces_length, server_test_http1_pieces_plain);
+	server_test_check_http1_pieces (server->port, server_test_http1_pieces_chunked, server_test_http1_pieces_trailer);
 
 	server_test_stop (server);
 
