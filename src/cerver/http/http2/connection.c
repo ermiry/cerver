@@ -55,6 +55,9 @@
 // the most milliseconds that the thread of a connection waits for its socket before it looks at its timeouts
 #define HTTP2_CONNECTION_TICK_MILLISECONDS		(1 << 8)
 
+// the same while a WebSocket waits for a window that is open, that the responses before it are about to leave
+#define HTTP2_CONNECTION_TUNNEL_MILLISECONDS	(1 << 3)
+
 // how long the connection reads what its client sent after its last frame, and the bytes that it discards at once
 #define HTTP2_CONNECTION_LINGER_SIZE			(1 << 10)
 
@@ -2374,7 +2377,11 @@ static void http2_connection_on_window_update (
 	}
 
 	// the WebSockets of the streams never wait for a window: what their queues keep leaves now
+	// a frame of the window is kept for the one that waits, that goes after this in the same thread, unless the window
+	// has only one and the last one was of a WebSocket
 	actions->window_grew = (connection->tunnels != NULL);
+	connection->tunnel_first = connection->tunnels && connection->tunnel_waits && (connection->send_window > 0)
+		&& (!connection->tunnel_served || (connection->send_window > (i64) HTTP2_FRAME_DEFAULT_MAX_SIZE));
 	connection->windows_changed = true;
 
 	(void) pthread_cond_broadcast (&connection->condition);
@@ -2658,12 +2665,22 @@ static void http2_stream_schedule (Http2Stream *stream) {
 
 }
 
+// the window of the connection without the frame that is kept for a WebSocket
+// called with the mutex of the connection
+static i64 http2_connection_streams_window (const Http2Connection *connection) {
+
+	const i64 kept = connection->tunnel_first ? (i64) HTTP2_FRAME_DEFAULT_MAX_SIZE : 0;
+
+	return connection->send_window - kept;
+
+}
+
 // called with the mutex of the connection
 static bool http2_stream_has_turn (const Http2Stream *stream) {
 
 	const Http2Connection *connection = stream->connection;
 
-	return (connection->send_window > 0) && !connection->turn
+	return (http2_connection_streams_window (connection) > 0) && !connection->turn
 		&& (http2_scheduler_next (&connection->scheduler) == &stream->schedule);
 
 }
@@ -2674,7 +2691,7 @@ static u32 http2_stream_turn_take (Http2Stream *stream, const size_t length) {
 
 	Http2Connection *connection = stream->connection;
 
-	const i64 shared = connection->send_window;
+	const i64 shared = http2_connection_streams_window (connection);
 	const i64 window = (stream->send_window < shared) ? stream->send_window : shared;
 
 	const u32 max_size = __atomic_load_n (&connection->peer_max_frame_size, __ATOMIC_RELAXED);
@@ -2687,6 +2704,7 @@ static u32 http2_stream_turn_take (Http2Stream *stream, const size_t length) {
 	http2_connection_updates_sent (connection, (u32) fits);
 
 	connection->turn = stream;
+	connection->tunnel_served = false;
 	http2_scheduler_served (&connection->scheduler, &stream->schedule);
 
 	return (u32) fits;
@@ -3323,6 +3341,33 @@ static void http2_stream_finish (Http2Stream *stream) {
 
 #pragma region tunnels
 
+// the window of the connection that a WebSocket can take: the last frame of it is of the responses that wait,
+// and when there is no more than that, they take turns
+// called with the mutex of the connection
+static i64 http2_tunnel_window (const Http2Connection *connection) {
+
+	i64 window = connection->send_window;
+
+	if (connection->scheduler.n_queued) {
+		if (window > (i64) HTTP2_FRAME_DEFAULT_MAX_SIZE) window -= (i64) HTTP2_FRAME_DEFAULT_MAX_SIZE;
+		else if (connection->tunnel_served) window = 0;
+	}
+
+	return window;
+
+}
+
+// the responses can take what is left of the window
+// called with the mutex of the connection
+static void http2_tunnel_turn_end (Http2Connection *connection) {
+
+	if (connection->tunnel_first) {
+		connection->tunnel_first = false;
+		(void) pthread_cond_broadcast (&connection->condition);
+	}
+
+}
+
 // the windows of the stream of a WebSocket and of its connection give what they have now: the WebSocket never
 // waits for them, because its methods run in the thread of the connection, the one that reads their updates
 // returns the bytes that were taken; 0 without space, or with an error for a stream that is over
@@ -3334,7 +3379,8 @@ static u32 http2_tunnel_window_take (Http2Stream *stream, const size_t length, i
 
 	(void) pthread_mutex_lock (&connection->mutex);
 
-	const i64 window = (stream->send_window < connection->send_window) ? stream->send_window : connection->send_window;
+	const i64 shared = http2_tunnel_window (connection);
+	const i64 window = (stream->send_window < shared) ? stream->send_window : shared;
 
 	if (http2_stream_is_cancelled (stream) || stream->ended) *error = ECONNRESET;
 
@@ -3347,8 +3393,14 @@ static u32 http2_tunnel_window_take (Http2Stream *stream, const size_t length, i
 		taken = (u32) fits;
 		stream->send_window -= (i64) taken;
 		connection->send_window -= (i64) taken;
+		connection->tunnel_served = true;
+		connection->tunnel_waits = false;
+		http2_tunnel_turn_end (connection);
+
 		http2_connection_updates_sent (connection, taken);
 	}
+
+	else if (stream->send_window > 0) connection->tunnel_waits = true;
 
 	(void) pthread_mutex_unlock (&connection->mutex);
 
@@ -3729,7 +3781,9 @@ static Http2Stream *http2_connection_tunnel_hold (Http2Stream *stream) {
 // and what the windows take of their queues; all of them end with the connection
 static void http2_connection_tunnels_tick (Http2Connection *connection, const bool ending) {
 
+	// the ones that still wait for the window say it again
 	(void) pthread_mutex_lock (&connection->mutex);
+	connection->tunnel_waits = false;
 	Http2Stream *stream = http2_connection_tunnel_hold (connection->tunnels);
 	(void) pthread_mutex_unlock (&connection->mutex);
 
@@ -3747,6 +3801,10 @@ static void http2_connection_tunnels_tick (Http2Connection *connection, const bo
 
 		stream = next;
 	}
+
+	(void) pthread_mutex_lock (&connection->mutex);
+	http2_tunnel_turn_end (connection);
+	(void) pthread_mutex_unlock (&connection->mutex);
 
 }
 
@@ -4222,16 +4280,26 @@ static bool http2_connection_tick (Http2Connection *connection) {
 
 }
 
+static int http2_connection_wait_time (Http2Connection *connection) {
+
+	(void) pthread_mutex_lock (&connection->mutex);
+	const bool soon = connection->tunnel_waits && (connection->send_window > 0);
+	(void) pthread_mutex_unlock (&connection->mutex);
+
+	return soon ? HTTP2_CONNECTION_TUNNEL_MILLISECONDS : HTTP2_CONNECTION_TICK_MILLISECONDS;
+
+}
+
 // waits for the bytes of the connection a part of a second at most
 // returns true when the socket has something to read
-static bool http2_connection_wait (const Http2Connection *connection) {
+static bool http2_connection_wait (Http2Connection *connection) {
 
 	bool ready = socket_pending (connection->socket);
 
 	if (!ready) {
 		struct pollfd fds = { connection->socket->sock_fd, POLLIN, 0 };
 
-		ready = (poll (&fds, 1, HTTP2_CONNECTION_TICK_MILLISECONDS) > 0);
+		ready = (poll (&fds, 1, http2_connection_wait_time (connection)) > 0);
 	}
 
 	return ready;

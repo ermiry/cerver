@@ -316,6 +316,13 @@ struct Http2Connection {
 	Http2Scheduler scheduler;
 	const Http2Stream *turn;
 
+	// how the WebSockets take turns with the responses that wait for the window of the connection, only with the
+	// threads, where they are not in the scheduler: a WebSocket sent the last frame, one found the window closed,
+	// and the window that just opened is first of the WebSockets
+	bool tunnel_served;
+	bool tunnel_waits;
+	bool tunnel_first;
+
 	// its client sent a priority: the streams of one that never does take turns
 	bool prioritized;
 
