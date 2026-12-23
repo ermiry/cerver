@@ -2307,12 +2307,16 @@ static int http2_threads_send_head (
 
 	const bool interim = (head->status < HTTP2_STATUS_FINAL_MIN);
 
-	if (!interim && !http2_stream_send_event (stream, HTTP2_STREAM_EVENT_SEND_HEADERS)) {
-		return http2_stream_stop (stream, ECONNRESET);
-	}
+	// the socket is taken before the stream is looked at: the reset of a stream that is cancelled after that
+	// waits for the socket, and leaves after the head, never before it
+	http2_output_lock (output);
+
+	const bool sends = interim ?
+		!http2_stream_is_cancelled (stream) : http2_stream_send_event (stream, HTTP2_STREAM_EVENT_SEND_HEADERS);
+
+	if (!sends) return http2_stream_stop (stream, ECONNRESET);
 
 	// the block of the encoder is the one of the frames that wait: they leave before the next one is encoded
-	http2_output_lock (output);
 	if (http2_output_flush (output)) return 1;
 
 	const HttpHeaders *lists[] = { head->fields };
@@ -2598,6 +2602,32 @@ static void http2_threads_reset (Http2Stream *stream, const u32 error) {
 
 // the handler of a request read bytes of its body: their window goes back to its client, in the updates that
 // the data that arrives is given back with; a stream that its client ended or that is over needs no window
+// gives a part of the window of a stream back to its client, unless the stream was cancelled: the socket is taken
+// before the stream is looked at, so the reset of a stream that is cancelled after that leaves after the update
+static void http2_threads_window_update (Http2Stream *stream, const u32 increment) {
+
+	Http2Connection *connection = stream->connection;
+
+	struct timespec deadline = { 0, 0 };
+	http2_connection_deadline (connection, &deadline);
+
+	Http2Output output;
+	http2_output_init (&output, connection, &deadline);
+	http2_output_lock (&output);
+
+	if (!http2_stream_is_cancelled (stream)) {
+		u8 payload[HTTP2_FRAME_WORD_SIZE];
+		http2_frame_word_write (payload, increment);
+
+		const Http2Frame frame = { HTTP2_FRAME_WORD_SIZE, HTTP2_FRAME_TYPE_WINDOW_UPDATE, 0, stream->id };
+
+		if (!http2_output_frame (&output, &frame, payload)) (void) http2_output_flush (&output);
+	}
+
+	http2_output_unlock (&output);
+
+}
+
 static void http2_threads_consumed (Http2Stream *stream, const size_t bytes) {
 
 	Http2Connection *connection = stream->connection;
@@ -2617,9 +2647,7 @@ static void http2_threads_consumed (Http2Stream *stream, const size_t bytes) {
 
 	(void) pthread_mutex_unlock (&connection->mutex);
 
-	if (increment) {
-		(void) http2_connection_send_word (connection, HTTP2_FRAME_TYPE_WINDOW_UPDATE, stream->id, increment);
-	}
+	if (increment) http2_threads_window_update (stream, increment);
 
 }
 
