@@ -113,6 +113,46 @@ typedef struct HttpClientConnection HttpClientConnection;
 
 /**
  * @internal
+ * @brief A destination of the requests of a loop of a client with a limit of connections
+ * (cerver_http_client_set_max_connections ()): its places and the requests that wait for one.
+ *
+ * A place belongs to one owner at a time: to the request that is about to open a connection (while its address is
+ * looked for, and between two connections of a request that is sent again), and to its connection from the moment
+ * that it exists until its socket is closed, also while it is kept. Only the thread of the loop of its pool uses it,
+ * and it is released when it has no places taken and no requests.
+ *
+ * Its key is the destination as the requests write it (struct _CerverHttpClientRequest): what tells two
+ * destinations apart goes there.
+ *
+ * @since 3.0b-19
+ */
+typedef struct HttpClientDestination {
+
+	/** @internal @brief Its key: the destination of its requests and of its connections. */
+	char destination[HTTP_CLIENT_DESTINATION_SIZE];
+	/** @internal @brief Its pool. */
+	struct HttpClientPool *pool;
+	/** @internal @brief The places that are taken: the ones of its connections and of its requests. */
+	unsigned int open;
+	/** @internal @brief The request that waits for a place since before the others, NULL without one. */
+	struct _CerverHttpClientRequest *first;
+	/** @internal @brief The request that waited last, NULL without one. */
+	struct _CerverHttpClientRequest *last;
+	/** @internal @brief The requests that wait. */
+	unsigned int n_waiting;
+	/**
+	 * @internal
+	 * @brief Its requests are being served: a place that is left meanwhile is given by that same pass, and the
+	 * destination is not released until it ends.
+	 */
+	bool waking;
+	/** @internal @brief The next destination of its pool. */
+	struct HttpClientDestination *next;
+
+} HttpClientDestination;
+
+/**
+ * @internal
  * @brief The connections of a client that an event loop keeps for its next requests, and the message that
  * closes them when their client is deleted.
  */
@@ -142,6 +182,14 @@ typedef struct HttpClientPool {
 	 * @since 3.0b-14
 	 */
 	unsigned int dns_next;
+	/**
+	 * @internal
+	 * @brief The destinations of the loop that have a place taken or a request that waits, NULL without one; only
+	 * the loop uses them.
+	 *
+	 * @since 3.0b-19
+	 */
+	HttpClientDestination *destinations;
 	/**
 	 * @internal
 	 * @brief Whether the pool was given to its loop to be closed, a value of HttpClientPoolState; atomic: the
@@ -177,7 +225,14 @@ typedef enum HttpClientState {
 	/** @internal @brief Its bytes are being sent and its response is being read. */
 	HTTP_CLIENT_STATE_EXCHANGE			= 4,
 	/** @internal @brief It ended: its response is complete or it has an error. */
-	HTTP_CLIENT_STATE_DONE				= 5
+	HTTP_CLIENT_STATE_DONE				= 5,
+	/**
+	 * @internal
+	 * @brief It waits for a place of its destination, in the queue of it.
+	 *
+	 * @since 3.0b-19
+	 */
+	HTTP_CLIENT_STATE_WAIT				= 6
 
 } HttpClientState;
 
@@ -306,6 +361,35 @@ struct _CerverHttpClientRequest {
 	/** @internal @brief The milliseconds of the clock of its loop when its time ends, 0 without a limit. */
 	u64 deadline;
 
+	/**
+	 * @internal
+	 * @brief The place of its destination that it has, to open a connection; NULL without one.
+	 *
+	 * @since 3.0b-19
+	 */
+	HttpClientDestination *place;
+	/**
+	 * @internal
+	 * @brief The destination whose queue it is in, NULL when it does not wait.
+	 *
+	 * @since 3.0b-19
+	 */
+	HttpClientDestination *queue;
+	/**
+	 * @internal
+	 * @brief The request that waits after it in #queue.
+	 *
+	 * @since 3.0b-19
+	 */
+	struct _CerverHttpClientRequest *next_waiting;
+	/**
+	 * @internal
+	 * @brief The request that waits before it in #queue.
+	 *
+	 * @since 3.0b-19
+	 */
+	struct _CerverHttpClientRequest *previous_waiting;
+
 	/** @internal @brief Its response. */
 	struct _CerverHttpClientResponse response;
 
@@ -325,6 +409,14 @@ struct HttpClientConnection {
 	HttpClientPool *pool;
 	/** @internal @brief The destination that it is connected to. */
 	char destination[HTTP_CLIENT_DESTINATION_SIZE];
+	/**
+	 * @internal
+	 * @brief The place of its destination that it has, until its socket is closed; NULL for a connection that was
+	 * opened without a limit, or whose request took its place back to open another one.
+	 *
+	 * @since 3.0b-19
+	 */
+	HttpClientDestination *place;
 
 	/** @internal @brief The request that it serves, NULL while it is kept. */
 	struct _CerverHttpClientRequest *request;
@@ -376,6 +468,20 @@ struct _CerverHttpClient {
 	u64 idle_timeout;
 	/** @internal @brief The connections that each loop keeps for each destination, 0 keeps none. */
 	unsigned int max_idle;
+	/**
+	 * @internal
+	 * @brief The connections that each loop has at most to each destination, 0 without a limit.
+	 *
+	 * @since 3.0b-19
+	 */
+	unsigned int max_connections;
+	/**
+	 * @internal
+	 * @brief The requests that wait at most for a place of a destination in each loop, 0 without a limit.
+	 *
+	 * @since 3.0b-19
+	 */
+	unsigned int max_waiting;
 	/** @internal @brief The bytes that the body of a response has at most. */
 	size_t max_response_size;
 
@@ -403,6 +509,13 @@ struct _CerverHttpClient {
 	u64 n_connections;
 	/** @internal @brief Every request that took a connection that was kept; atomic. */
 	u64 n_reused;
+	/**
+	 * @internal
+	 * @brief Every request whose time ended while it waited for a place of its destination; atomic.
+	 *
+	 * @since 3.0b-19
+	 */
+	u64 n_waited;
 
 };
 

@@ -75,7 +75,8 @@ extern "C" {
 	XX(6,	SIZE,			Size,			The response is bigger than the limit of the client)					\
 	XX(7,	TIMEOUT,		Timeout,		The response was not complete in time)									\
 	XX(8,	STOPPED,		Stopped,		The event loop of the request ended before its response)				\
-	XX(9,	MEMORY,			Memory,			The memory for the response could not be allocated)
+	XX(9,	MEMORY,			Memory,			The memory for the response could not be allocated)						\
+	XX(10,	LIMIT,			Limit,			The destination has no connection nor place to wait for one)
 
 /**
  * @brief The error of a request of a client, one `CERVER_HTTP_CLIENT_ERROR_<name>` for each row of
@@ -251,6 +252,50 @@ CERVER_EXPORT void cerver_http_client_set_max_response_size (
 );
 
 /**
+ * @brief Sets the connections that each event loop of a client has at most to each destination (a host and a
+ * port): the ones that serve a request, the ones that are kept and the ones that are being opened, from the moment
+ * that the address of their host is looked for.
+ *
+ * A request that finds no connection that was kept and no place to open one waits for it, behind the requests that
+ * already wait for its destination (cerver_http_client_set_max_waiting ()), and goes out when a connection of its
+ * destination is kept or closed. The time of a request counts while it waits: one whose time ends there fails with
+ * CERVER_HTTP_CLIENT_ERROR_TIMEOUT and is counted (cerver_http_client_get_waited ()).
+ *
+ * @param[in,out] client the client, before its first request
+ * @param[in] max_connections the connections, 0 for no limit; the default is no limit
+ * @note A destination is the host as its url writes it, and its port: two spellings of a host have each their
+ * own connections.
+ * @note A request that is sent again in another connection (the one that it took had been closed by its server,
+ * or an address of its host did not connect) keeps its place: its new socket can be opened before the system
+ * closed the one that it replaces.
+ * @warning The limit is the one of each event loop: the client of a cerver with N event loops has up to
+ * N times the connections to a destination.
+ * @warning Set it before the first request, as the other settings: the event loops read it without a lock. A
+ * connection that was opened before the limit was set is not counted, and neither is the one that replaces it
+ * when a request is sent again; a higher limit serves the requests that wait when the next connection of their
+ * destination is kept or closed, not at once; and without a limit again, the new requests do not wait behind the
+ * ones that still do.
+ * @since 3.0b-19
+ */
+CERVER_EXPORT void cerver_http_client_set_max_connections (
+	CerverHttpClient *client, const unsigned int max_connections
+);
+
+/**
+ * @brief Sets the requests that wait at most for a connection to a destination in each event loop of a client with
+ * a limit of connections (cerver_http_client_set_max_connections ()): a request that finds that many fails at once
+ * with CERVER_HTTP_CLIENT_ERROR_LIMIT.
+ *
+ * @param[in,out] client the client, before its first request
+ * @param[in] max_waiting the requests, 0 for no limit; the default is no limit
+ * @warning The limit is the one of each event loop, as the one of the connections.
+ * @since 3.0b-19
+ */
+CERVER_EXPORT void cerver_http_client_set_max_waiting (
+	CerverHttpClient *client, const unsigned int max_waiting
+);
+
+/**
  * @brief Returns every connection that a client has created.
  *
  * @param[in] client the client
@@ -271,6 +316,20 @@ CERVER_EXPORT u64 cerver_http_client_get_connections (
  * @since 3.0b-13
  */
 CERVER_EXPORT u64 cerver_http_client_get_reused (
+	const CerverHttpClient *client
+);
+
+/**
+ * @brief Returns every request of a client whose time ended while it waited for a connection to its destination
+ * (cerver_http_client_set_max_connections ()): the ones that failed with CERVER_HTTP_CLIENT_ERROR_TIMEOUT without
+ * being sent.
+ *
+ * @param[in] client the client
+ * @return the count, 0 for a NULL client
+ * @threadsafety Any thread.
+ * @since 3.0b-19
+ */
+CERVER_EXPORT u64 cerver_http_client_get_waited (
 	const CerverHttpClient *client
 );
 
