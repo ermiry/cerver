@@ -1554,7 +1554,11 @@ static void http2_connection_block_complete (Http2Connection *connection, Http2A
 	else if (stream) {
 		fields.trailers = true;
 
-		if (!stream->dispatched || (stream->streaming && !stream->discards)) fields.kept = &stream->trailers;
+		// the ones of a body that already ended are with its handler, that reads them without the mutex:
+		// nothing is added to them
+		const bool reading = stream->streaming && !stream->discards && !stream->body_ended;
+
+		if (!stream->dispatched || reading) fields.kept = &stream->trailers;
 	}
 
 	// the frames of a closed stream that the cerver did not reset are an error of the connection; a stream below
@@ -2507,15 +2511,15 @@ static int http2_threads_send_file (
 		// a file that ended before its part is not an error of the send
 		else if (!bytes) ended = true;
 
-		// the buffer is used again: its frames leave now
-		else if (
-			http2_threads_send_data (stream, buffer, (size_t) bytes, false)
-			|| http2_output_flush (stream->output)
-		) {
-			failed = 1;
+		else {
+			failed = http2_threads_send_data (stream, buffer, (size_t) bytes, false);
+
+			// the buffer is used again, or released: its frames leave now, also the ones of a send that failed
+			// with some of them waiting, that would point to it after it is gone
+			if (http2_output_flush (stream->output)) failed = 1;
 		}
 
-		else {
+		if (!failed && !ended) {
 			if (offset) *offset += (off_t) bytes;
 			total += (size_t) bytes;
 		}
@@ -2595,7 +2599,35 @@ static size_t http2_stream_body_take (Http2Stream *stream, void *buffer, const s
 
 }
 
-// waits until the body has bytes, or it is over, or the time of the wait ends
+// waits for the condition of the connection a part of the time that is left, so that a cerver whose time to end
+// is over is seen: nothing signals the condition for it
+// called with the mutex of the connection; returns the errno of what ended the wait, 0 to look at the body again
+static int http2_stream_body_wait_part (Http2Connection *connection, const struct timespec *deadline) {
+
+	int error = 0;
+
+	const int remaining = deadline ? socket_deadline_remaining (deadline) : HTTP_CERVER_DRAIN_WAIT_MILLISECONDS;
+
+	if (http_cerver_drain_is_expired (connection->http_cerver)) error = ECANCELED;
+
+	else if (!remaining) error = ETIMEDOUT;
+
+	else {
+		const u32 wait = (remaining < HTTP_CERVER_DRAIN_WAIT_MILLISECONDS) ?
+			(u32) remaining : HTTP_CERVER_DRAIN_WAIT_MILLISECONDS;
+
+		struct timespec part = { 0, 0 };
+		socket_deadline_create_milliseconds (&part, wait);
+
+		(void) pthread_cond_timedwait (&connection->condition, &connection->mutex, &part);
+	}
+
+	return error;
+
+}
+
+// waits until the body has bytes, or it is over, or the time of the wait ends, or the one that its cerver gave to
+// its connections when it stopped
 // called with the mutex of the connection; returns the errno of what ended the wait without bytes, 0 otherwise
 static int http2_stream_body_wait (Http2Stream *stream, const struct timespec *deadline) {
 
@@ -2611,9 +2643,7 @@ static int http2_stream_body_wait (Http2Stream *stream, const struct timespec *d
 
 		else if (http2_stream_is_cancelled (stream)) error = ECONNRESET;
 
-		else if (!deadline) (void) pthread_cond_wait (&connection->condition, &connection->mutex);
-
-		else if (pthread_cond_timedwait (&connection->condition, &connection->mutex, deadline)) error = ETIMEDOUT;
+		else error = http2_stream_body_wait_part (connection, deadline);
 	}
 
 	return error;

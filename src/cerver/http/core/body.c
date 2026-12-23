@@ -4,6 +4,7 @@
 #include <string.h>
 #include <time.h>
 
+#include <poll.h>
 #include <sys/types.h>
 
 #include "cerver/types/types.h"
@@ -150,12 +151,64 @@ static int http_receive_source_parse (HttpReceive *http_receive) {
 
 // receives more bytes of the connection into its buffer, waiting for them like the thread that reads it does
 // returns 0 on success, the errno of a client that left or that sent nothing in time
+// waits a part of the time that is left for the bytes of the connection, so that a cerver whose time to end is
+// over is seen: nothing wakes a receive for it
+// returns the errno of what ended the wait, 0 to look again
+static int http_receive_source_wait_part (
+	const HttpReceive *http_receive, const struct timespec *deadline, bool *ready
+) {
+
+	int error = 0;
+
+	const int remaining = deadline ? socket_deadline_remaining (deadline) : HTTP_CERVER_DRAIN_WAIT_MILLISECONDS;
+
+	if (http_cerver_drain_is_expired (http_receive->http_cerver)) error = ECANCELED;
+
+	else if (!remaining) error = ETIMEDOUT;
+
+	else {
+		struct pollfd descriptor;
+		(void) memset (&descriptor, 0, sizeof (struct pollfd));
+		descriptor.fd = http_receive->cr->socket->sock_fd;
+		descriptor.events = POLLIN;
+
+		const int wait = (remaining < HTTP_CERVER_DRAIN_WAIT_MILLISECONDS) ?
+			remaining : HTTP_CERVER_DRAIN_WAIT_MILLISECONDS;
+
+		// an error of the socket is the one of the receive that follows
+		const int polled = poll (&descriptor, 1, wait);
+
+		*ready = (polled > 0) || ((polled < 0) && (errno != EINTR));
+	}
+
+	return error;
+
+}
+
+// waits until the connection has bytes to read, or the time of the request ends, or the one that its cerver gave to
+// its connections when it stopped
+// returns the errno of what ended the wait without bytes, 0 otherwise
+static int http_receive_source_wait (const HttpReceive *http_receive) {
+
+	struct timespec time = { 0, 0 };
+	const struct timespec *deadline = http_receive_body_deadline (http_receive, &time);
+
+	int error = 0;
+
+	bool ready = socket_pending (http_receive->cr->socket);
+	while (!error && !ready) error = http_receive_source_wait_part (http_receive, deadline, &ready);
+
+	return error;
+
+}
+
 static int http_receive_source_receive (HttpReceive *http_receive) {
 
 	HttpReceiveSource *source = &http_receive->source;
 	CerverReceive *cr = http_receive->cr;
 
-	int error = 0;
+	int error = http_receive_source_wait (http_receive);
+	if (error) return error;
 
 	const ssize_t received = socket_receive (cr->socket, source->buffer, source->size, 0);
 
@@ -214,6 +267,13 @@ static ssize_t http_receive_body_read_source (
 	source->target = NULL;
 	source->target_size = 0;
 
+	// like read (): the bytes that arrived before what ended the body are given first,
+	// and the error is the result of the read that follows
+	if (error && source->target_length) {
+		http_receive->body_error = error;
+		error = 0;
+	}
+
 	if (error) {
 		errno = error;
 
@@ -240,8 +300,10 @@ ssize_t http_request_body_read (
 
 	HttpReceive *http_receive = http_request->receive;
 
-	// what ended the body ends it for every read that follows
-	if (http_receive->body_error) {
+	// what ended the body ends it for every read that follows, once the bytes that came before it were read
+	const bool pending = !http_receive->http2 && http_receive->source.carry_length;
+
+	if (http_receive->body_error && !pending) {
 		errno = http_receive->body_error;
 
 		return -1;
