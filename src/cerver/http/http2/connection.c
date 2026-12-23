@@ -1077,15 +1077,39 @@ static void http2_actions_dispatch (
 
 }
 
-// called with the mutex of the connection
+// the most urgent requests are first, and the ones of an urgency are in the order in which they arrived
 void http2_connection_pending_push (Http2Connection *connection, Http2Stream *stream) {
 
-	stream->pending_next = NULL;
+	const u8 urgency = stream->schedule.priority.urgency;
 
-	if (connection->pending_last) connection->pending_last->pending_next = stream;
-	else connection->pending_first = stream;
+	Http2Stream **link = &connection->pending_first;
+	while (*link && ((*link)->schedule.priority.urgency <= urgency)) link = &(*link)->pending_next;
 
-	connection->pending_last = stream;
+	stream->pending_next = *link;
+	*link = stream;
+
+	if (!stream->pending_next) connection->pending_last = stream;
+
+}
+
+bool http2_connection_pending_remove (Http2Connection *connection, Http2Stream *stream) {
+
+	Http2Stream *previous = NULL;
+	Http2Stream *found = connection->pending_first;
+	while (found && (found != stream)) {
+		previous = found;
+		found = found->pending_next;
+	}
+
+	if (found) {
+		if (previous) previous->pending_next = stream->pending_next;
+		else connection->pending_first = stream->pending_next;
+
+		if (connection->pending_last == stream) connection->pending_last = previous;
+		stream->pending_next = NULL;
+	}
+
+	return (found != NULL);
 
 }
 
@@ -2120,6 +2144,7 @@ static void http2_connection_reprioritize (
 		stream->client_priority = *priority;
 		http2_stream_priority_apply (stream);
 
+		if (http2_connection_pending_remove (connection, stream)) http2_connection_pending_push (connection, stream);
 	}
 
 	// the one of a stream that ended is ignored

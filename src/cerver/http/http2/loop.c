@@ -1860,16 +1860,7 @@ static void http2_loop_stream_take (Http2Connection *connection, Http2Stream *st
 
 	if (stream->waiter.waiting) http2_loop_waiter_leave (stream);
 
-	else {
-		Http2Stream *previous = NULL;
-		Http2Stream *current = connection->pending_first;
-		while (current && (current != stream)) {
-			previous = current;
-			current = current->pending_next;
-		}
-
-		if (current) http2_loop_pending_unlink (connection, stream, previous);
-	}
+	else (void) http2_connection_pending_remove (connection, stream);
 
 }
 

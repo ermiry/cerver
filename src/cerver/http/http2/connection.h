@@ -321,7 +321,7 @@ struct Http2Connection {
 	Http2PriorityUpdate updates[HTTP2_CONNECTION_UPDATES_MEMORY];
 	unsigned int update_next;
 
-	// the requests that wait for a thread of the pool, in their order, and the ones that are there
+	// the requests that wait for a thread of the pool, by their urgency, and the ones that are there
 	Http2Stream *pending_first;
 	Http2Stream *pending_last;
 	unsigned int n_running;
@@ -504,6 +504,9 @@ CERVER_HIDDEN void http2_connection_remember_reset (Http2Connection *connection,
 CERVER_HIDDEN void http2_stream_cancel (Http2Connection *connection, Http2Stream *stream);
 
 CERVER_HIDDEN void http2_connection_pending_push (Http2Connection *connection, Http2Stream *stream);
+
+// returns true when the stream was waiting
+CERVER_HIDDEN bool http2_connection_pending_remove (Http2Connection *connection, Http2Stream *stream);
 
 CERVER_HIDDEN void http2_connection_pending_return (Http2Connection *connection, Http2Stream *stream);
 
