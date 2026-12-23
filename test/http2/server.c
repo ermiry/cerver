@@ -1850,6 +1850,113 @@ static void server_test_reset_held (const u16 port) {
 
 }
 
+// a response by pieces: the first one leaves, and what is after it waits at the gate
+static void server_test_gated_send (const HttpReceive *http_receive, const bool more) {
+
+	HttpResponse *response = http_response_get ();
+	http_response_set_status (response, HTTP_STATUS_OK);
+
+	if (!http_response_stream_begin (http_receive, response)) {
+		(void) http_response_stream_write (http_receive, server_test_released, strlen (server_test_released));
+
+		(void) pthread_mutex_lock (&server_gate_mutex);
+		while (!server_gate_open) (void) pthread_cond_wait (&server_gate_condition, &server_gate_mutex);
+		(void) pthread_mutex_unlock (&server_gate_mutex);
+
+		if (more) (void) http_response_stream_write (http_receive, server_test_released, strlen (server_test_released));
+
+		(void) http_response_stream_end (http_receive);
+	}
+
+	http_response_return (response);
+
+}
+
+static void server_test_gated_handler (
+	const HttpReceive *http_receive, const HttpRequest *request
+) {
+
+	(void) request;
+
+	server_test_gated_send (http_receive, false);
+
+}
+
+static void server_test_gated_more_handler (
+	const HttpReceive *http_receive, const HttpRequest *request
+) {
+
+	(void) request;
+
+	server_test_gated_send (http_receive, true);
+
+}
+
+// opens a stream whose first piece arrived, and leaves its window under 0 with the settings of the client
+static void server_test_window_negative_open (Http2TestClient *client, const u16 port, const char *path, Http2TestResponse *response) {
+
+	static const u16 ids[] = { HTTP2_SETTING_INITIAL_WINDOW_SIZE };
+	static const u32 closed[] = { 0 };
+
+	server_gate_reset ();
+
+	http2_client_connect (client, port);
+	http2_client_request (client, 1, "GET", path, NULL, 0, true);
+
+	http2_client_response_init (response, 1);
+	test_check_false (http2_client_collect (client, response, 1, HTTP2_TEST_CLIENT_QUIET));
+	test_check_unsigned_eq (response->n_data_frames, 1, NULL);
+
+	http2_client_send_settings (client, ids, closed, 1);
+
+	// the server took the settings when it answers what comes after them
+	Http2TestResponse after;
+	http2_client_response_init (&after, 3);
+	http2_client_request (client, 3, "HEAD", "/missing", NULL, 0, true);
+	test_check (http2_client_collect (client, &after, 1, HTTP2_TEST_CLIENT_TIMEOUT), "the settings were not taken");
+	http2_client_response_end (&after);
+
+	server_gate_release ();
+
+}
+
+// the settings of a client leave the window of a stream under 0 when it already sent a part of its response (RFC 9113
+// section 6.9.2): the frame that only ends it does not need a window, and its data waits until the window is over 0
+static void test_server_window_negative (void) {
+
+	ServerTest *server = server_test_create (NULL, NULL);
+	http_cerver_route_register (server->http_cerver, http_route_create (REQUEST_METHOD_GET, "gated", server_test_gated_handler));
+	http_cerver_route_register (server->http_cerver, http_route_create (REQUEST_METHOD_GET, "gated-more", server_test_gated_more_handler));
+	server_test_run (server);
+
+	const size_t length = strlen (server_test_released);
+
+	Http2TestClient client;
+	Http2TestResponse response;
+	server_test_window_negative_open (&client, server->port, "/gated", &response);
+	test_check (http2_client_collect (&client, &response, 1, HTTP2_TEST_CLIENT_TIMEOUT), "the response did not end");
+	server_test_check_body (&response, server_test_released, length);
+	http2_client_response_end (&response);
+	http2_client_close (&client);
+
+	server_test_window_negative_open (&client, server->port, "/gated-more", &response);
+	test_check_false (http2_client_collect (&client, &response, 1, HTTP2_TEST_CLIENT_QUIET));
+
+	// the window is 0 again, that is not enough
+	http2_client_send_word (&client, HTTP2_FRAME_TYPE_WINDOW_UPDATE, 1, (u32) length);
+	test_check_false (http2_client_collect (&client, &response, 1, HTTP2_TEST_CLIENT_QUIET));
+	test_check_unsigned_eq (response.n_data_frames, 1, "the data did not wait for the window");
+
+	http2_client_send_word (&client, HTTP2_FRAME_TYPE_WINDOW_UPDATE, 1, (u32) length);
+	test_check (http2_client_collect (&client, &response, 1, HTTP2_TEST_CLIENT_TIMEOUT), "the response did not end");
+	test_check_unsigned_eq (response.body_size, 2 * length, NULL);
+	http2_client_response_end (&response);
+	http2_client_close (&client);
+
+	server_test_stop (server);
+
+}
+
 static void test_server_response_flow (void) {
 
 	ServerTest *server = server_test_start (NULL);
@@ -5105,6 +5212,7 @@ void http2_tests_server (void) {
 	test_run (test_server_bodies);
 	test_run (test_server_interleaved);
 	test_run (test_server_response_flow);
+	test_run (test_server_window_negative);
 	test_run (test_server_request_flow);
 	test_run (test_server_continuation);
 	test_run (test_server_reset_running);
