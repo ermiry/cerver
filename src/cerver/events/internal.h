@@ -596,6 +596,23 @@ struct EventDispatcher {
 
 };
 
+/**
+ * @internal
+ * @brief Something that other threads give to a loop, embedded in its owner: its thread runs it once for each push.
+ *
+ * @since 2.1b-32
+ */
+typedef struct EventTask {
+
+	/** @internal @brief The next one of the loop. */
+	struct EventTask *next;
+	/** @internal @brief Called by the thread of the loop, the task is not of the loop anymore: it can be pushed again. */
+	void (*run) (struct EventTask *task);
+	/** @internal @brief The owner of the task. */
+	void *owner;
+
+} EventTask;
+
 /** @internal @brief The lanes that a loop has at most: one for each pool of an HTTP cerver. */
 #define EVENT_LOOP_LANES_SIZE				HTTP_CERVER_POOLS_SIZE
 
@@ -752,6 +769,16 @@ typedef struct EventLoop {
 	 * @since 2.1b-24
 	 */
 	struct HttpRemoteLoop *remote;
+
+	/**
+	 * @internal
+	 * @brief The first task that other threads gave, with #completed_mutex.
+	 *
+	 * @since 2.1b-32
+	 */
+	EventTask *tasks_head;
+	/** @internal @brief The last one. */
+	EventTask *tasks_tail;
 
 	/** @internal @brief The parked connections of all its lanes, atomic. */
 	unsigned int n_parked;
@@ -941,6 +968,29 @@ CERVER_HIDDEN void event_loop_complete (EventLoop *loop, struct HttpConnection *
  * @since 2.1b-21
  */
 CERVER_HIDDEN void event_loop_web_socket_push (EventLoop *loop, struct _HttpWebSocket *web_socket);
+
+/**
+ * @internal
+ * @brief Gives a task to the loop, and wakes the loop up when it waits.
+ *
+ * @param[in,out] loop the loop
+ * @param[in,out] task the task, that is not in the loop: its owner pushes it once until it runs
+ * @threadsafety Safe from any thread.
+ * @since 2.1b-32
+ */
+CERVER_PRIVATE void event_loop_task_push (EventLoop *loop, EventTask *task);
+
+/**
+ * @internal
+ * @brief Returns whether the caller runs inside of a step of the loop: it is the thread that would have to do what
+ * it waits for.
+ *
+ * @param[in] loop the loop
+ * @return true in the thread of the loop, during a step
+ * @threadsafety Safe from any thread.
+ * @since 2.1b-32
+ */
+CERVER_PRIVATE bool event_loop_is_current (const EventLoop *loop);
 
 /**
  * @internal

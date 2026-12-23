@@ -27,6 +27,9 @@
 
 #include "cerver/utils/log.h"
 
+// the loop whose step this thread runs, NULL outside of a step
+static __thread const EventLoop *event_loop_current = NULL;
+
 #pragma region lifecycle
 
 static void event_loop_connections_delete (HttpConnection *connection) {
@@ -899,6 +902,63 @@ static int event_loop_web_sockets_handle (EventLoop *loop) {
 
 }
 
+void event_loop_task_push (EventLoop *loop, EventTask *task) {
+
+	task->next = NULL;
+
+	(void) pthread_mutex_lock (&loop->completed_mutex);
+
+	if (loop->tasks_tail) loop->tasks_tail->next = task;
+	else loop->tasks_head = task;
+
+	loop->tasks_tail = task;
+
+	const bool wake = loop->waiting;
+	loop->waiting = false;
+
+	(void) pthread_mutex_unlock (&loop->completed_mutex);
+
+	if (wake) event_poller_wake (loop->poller);
+
+}
+
+static EventTask *event_loop_tasks_take (EventLoop *loop) {
+
+	(void) pthread_mutex_lock (&loop->completed_mutex);
+
+	EventTask *tasks = loop->tasks_head;
+
+	loop->tasks_head = NULL;
+	loop->tasks_tail = NULL;
+
+	(void) pthread_mutex_unlock (&loop->completed_mutex);
+
+	return tasks;
+
+}
+
+// the tasks that were given until now: one that is pushed while they run waits for the next step, so a task that
+// always comes back does not keep the loop from its connections
+static int event_loop_tasks_handle (EventLoop *loop) {
+
+	int handled = 0;
+
+	EventTask *task = event_loop_tasks_take (loop);
+	while (task) {
+		EventTask *next = task->next;
+		task->next = NULL;
+
+		task->run (task);
+
+		handled += 1;
+
+		task = next;
+	}
+
+	return handled;
+
+}
+
 // the loop tells that it is going to wait only when there is nothing to take,
 // under the mutex of the queue: a connection that completes after it wakes the poller up
 // returns true when the loop can wait
@@ -906,7 +966,7 @@ static bool event_loop_completed_wait (EventLoop *loop) {
 
 	(void) pthread_mutex_lock (&loop->completed_mutex);
 
-	const bool empty = (loop->completed_head == NULL) && (loop->web_sockets_head == NULL);
+	const bool empty = !loop->completed_head && !loop->web_sockets_head && !loop->tasks_head;
 	loop->waiting = empty;
 
 	(void) pthread_mutex_unlock (&loop->completed_mutex);
@@ -1406,11 +1466,33 @@ static int event_loop_wait_time (EventLoop *loop, const int timeout) {
 
 }
 
+bool event_loop_is_current (const EventLoop *loop) {
+
+	return loop && (event_loop_current == loop);
+
+}
+
+// what other threads gave to the loop
+// returns how many it handled
+static int event_loop_given_handle (EventLoop *loop) {
+
+	int handled = event_loop_completed_handle (loop);
+
+	handled += event_loop_web_sockets_handle (loop);
+
+	handled += event_loop_tasks_handle (loop);
+
+	return handled;
+
+}
+
 int event_loop_step (EventLoop *loop, const int timeout) {
 
 	int handled = -1;
 
 	if (loop) {
+		event_loop_current = loop;
+
 		loop->now = loop->clock ();
 
 		const int n_ready = event_poller_wait (
@@ -1423,9 +1505,7 @@ int event_loop_step (EventLoop *loop, const int timeout) {
 
 		event_loop_ready_handle (loop, n_ready);
 
-		handled += event_loop_completed_handle (loop);
-
-		handled += event_loop_web_sockets_handle (loop);
+		handled += event_loop_given_handle (loop);
 
 		handled += (int) http_remote_loop_step (loop);
 
@@ -1442,6 +1522,8 @@ int event_loop_step (EventLoop *loop, const int timeout) {
 		http_web_socket_loop_retry (loop);
 
 		if (n_ready < 0) handled = -1;
+
+		event_loop_current = NULL;
 	}
 
 	return handled;
