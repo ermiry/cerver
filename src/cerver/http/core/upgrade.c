@@ -135,19 +135,17 @@ static bool http_request_web_socket_requested (const HttpRequest *request) {
 // a key of 16 bytes, the version 13 and no body
 // returns true when it is valid, and sets the rejection when it is not
 static bool http_receive_web_socket_validate (
-	const llhttp_t *parser, const HttpRequest *request,
+	const HttpReceiveMessage *message, const HttpRequest *request,
 	HttpWebSocketRejection *rejection
 ) {
 
 	const String *key = request->headers[HTTP_HEADER_SEC_WEBSOCKET_KEY];
 	const String *version = request->headers[HTTP_HEADER_SEC_WEBSOCKET_VERSION];
 
-	const u8 major = llhttp_get_http_major (parser);
-	const u8 minor = llhttp_get_http_minor (parser);
-
 	bool valid = false;
 
-	if (!major || ((major == 1) && !minor)) {
+	// an upgrade needs HTTP/1.1 (RFC 6455 section 4.1)
+	if ((message->version == HTTP_PROTOCOL_VERSION_NONE) || (message->version == HTTP_PROTOCOL_VERSION_1_0)) {
 		*rejection = HTTP_WEB_SOCKET_REJECTION_BAD_REQUEST;
 	}
 
@@ -159,7 +157,7 @@ static bool http_receive_web_socket_validate (
 		*rejection = HTTP_WEB_SOCKET_REJECTION_VERSION;
 	}
 
-	else if (((parser->flags & F_CONTENT_LENGTH) && parser->content_length) || (parser->flags & F_CHUNKED)) {
+	else if (message->length || message->unbounded) {
 		*rejection = HTTP_WEB_SOCKET_REJECTION_BAD_REQUEST;
 	}
 
@@ -259,8 +257,7 @@ static HttpWebSocketHandshake *http_receive_web_socket_handshake (
 
 // the checks of an upgrade before its body, a place for its connection is taken
 static int http_receive_web_socket_prepare (
-	HttpReceive *http_receive, const llhttp_t *parser,
-	const HttpEndpoint *endpoint
+	HttpReceive *http_receive, const HttpEndpoint *endpoint
 ) {
 
 	int retval = 0;
@@ -269,7 +266,7 @@ static int http_receive_web_socket_prepare (
 	const HttpRequest *request = http_receive->request;
 	HttpWebSocketRejection rejection = HTTP_WEB_SOCKET_REJECTION_BAD_REQUEST;
 
-	if (!http_receive_web_socket_validate (parser, request, &rejection)) {
+	if (!http_receive_web_socket_validate (&http_receive->message, request, &rejection)) {
 		retval = http_receive_web_socket_reject (
 			http_receive,
 			(rejection == HTTP_WEB_SOCKET_REJECTION_VERSION) ? upgrade_required_error : bad_request_error,
@@ -300,16 +297,14 @@ static int http_receive_web_socket_prepare (
 // a request to a WebSocket endpoint, after its authentication and before its body:
 // an upgrade is checked, a request without one goes to the handler of the endpoint (426 without it)
 // returns 0 to continue, 1 when the request was rejected
-int http_receive_handle_headers_web_socket (
-	HttpReceive *http_receive, const llhttp_t *parser
-) {
+int http_receive_handle_headers_web_socket (HttpReceive *http_receive) {
 
 	int retval = 0;
 
 	const HttpEndpoint *endpoint = http_receive->endpoint;
 	if (endpoint && http_endpoint_is_web_socket (endpoint)) {
-		if (llhttp_get_upgrade (parser) && http_request_web_socket_requested (http_receive->request)) {
-			retval = http_receive_web_socket_prepare (http_receive, parser, endpoint);
+		if (http_receive->message.upgrade && http_request_web_socket_requested (http_receive->request)) {
+			retval = http_receive_web_socket_prepare (http_receive, endpoint);
 		}
 
 		else if (!endpoint->handler) {

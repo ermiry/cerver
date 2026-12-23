@@ -57,10 +57,6 @@
 // the separators ", " and ": " of the json bodies, as they were written before
 #define HTTP_RESPONSE_JSON_DUMP_FLAGS		0
 
-// the version of the clients that close their connection unless its response says "keep-alive": HTTP/1.0
-#define HTTP_RESPONSE_KEEP_ALIVE_VERSION_MAJOR		1
-#define HTTP_RESPONSE_KEEP_ALIVE_VERSION_MINOR		0
-
 typedef struct HttpResponseProducer {
 
 	Pool *pool;
@@ -1609,13 +1605,10 @@ static void http_response_extra_vary (
 
 }
 
-// an HTTP/1.0 client only keeps its connection when the response says so
+// an HTTP/1.0 client closes its connection unless its response says "keep-alive"
 static bool http_response_client_needs_keep_alive (const HttpReceive *http_receive) {
 
-	const llhttp_t *parser = http_receive_parser_read (http_receive);
-
-	return (llhttp_get_http_major (parser) == HTTP_RESPONSE_KEEP_ALIVE_VERSION_MAJOR)
-		&& (llhttp_get_http_minor (parser) == HTTP_RESPONSE_KEEP_ALIVE_VERSION_MINOR);
+	return http_receive->message.version == HTTP_PROTOCOL_VERSION_1_0;
 
 }
 

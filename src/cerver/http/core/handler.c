@@ -205,6 +205,8 @@ static void http_receive_request_init (HttpReceive *http_receive) {
 	http_receive->keep_alive_requested = false;
 	http_receive->unparsed = 0;
 
+	(void) memset (&http_receive->message, 0, sizeof (HttpReceiveMessage));
+
 	http_receive->protocol_length = 0;
 	http_receive->protocol_other = false;
 
@@ -1207,7 +1209,7 @@ static bool http_receive_handle_select_auth_custom (
 
 #pragma region tls
 
-static bool http_receive_has_body (const llhttp_t *parser);
+static bool http_receive_has_body (const HttpReceive *http_receive);
 
 // the TLS of the connection of a request, that a thread or an event loop reads
 TlsConnection *http_receive_tls (const HttpReceive *http_receive) {
@@ -1233,13 +1235,13 @@ static void http_receive_tls_request (const HttpReceive *http_receive, HttpReque
 }
 
 // a GET, a HEAD or an OPTIONS without a body
-static bool http_receive_early_data_allowed (const HttpRequest *request, const llhttp_t *parser) {
+static bool http_receive_early_data_allowed (const HttpReceive *http_receive, const HttpRequest *request) {
 
 	const bool idempotent = (request->method == REQUEST_METHOD_GET)
 		|| (request->method == REQUEST_METHOD_HEAD)
 		|| (request->method == REQUEST_METHOD_OPTIONS);
 
-	return idempotent && !http_receive_has_body (parser);
+	return idempotent && !http_receive_has_body (http_receive);
 
 }
 
@@ -1735,23 +1737,21 @@ static void http_receive_identify (HttpReceive *http_receive) {
 }
 
 // a body bigger than the limit is rejected before receiving it
-// (the parser only has a content length when the request has a Content-Length)
-static bool http_receive_body_too_large (
-	const HttpReceive *http_receive, const llhttp_t *parser
-) {
+// (only a request with a Content-Length says its length)
+static bool http_receive_body_too_large (const HttpReceive *http_receive) {
 
 	return http_receive->max_body_size
-		&& (parser->flags & F_CONTENT_LENGTH)
-		&& (parser->content_length > http_receive->max_body_size);
+		&& http_receive->message.has_length
+		&& (http_receive->message.length > http_receive->max_body_size);
 
 }
 
 // a request whose Transfer-Encoding does not end with chunked can not tell the length of its body
 // (RFC 9112 section 6.3): the parser rejects it, but with its lenient flags of the transfer encoding
 // it reads the body until the connection is closed, a request that cerver never completes nor answers
-static bool http_receive_body_has_no_end (const llhttp_t *parser) {
+static bool http_receive_body_has_no_end (const HttpReceive *http_receive) {
 
-	return (parser->flags & F_TRANSFER_ENCODING) && !(parser->flags & F_CHUNKED);
+	return http_receive->message.endless;
 
 }
 
@@ -1759,10 +1759,10 @@ static bool http_receive_handle_static_authenticate (
 	HttpReceive *http_receive, HttpRequest *request
 );
 
-// the first part of the complete headers, only CPU: the method, the request's id and its client,
-// the route that answers it and the limit of its body
-// returns 0 on success, 1 if the request was rejected
-static int http_receive_headers_select (HttpReceive *http_receive, llhttp_t *parser) {
+// the first part of the complete headers, only CPU: the request's id and its client,
+// the route that answers it and the limit of its body; it sends nothing
+// returns what rejects the request
+HttpReceiveVerdict http_receive_head_select (HttpReceive *http_receive) {
 
 	HttpCerver *http_cerver = http_receive->http_cerver;
 	HttpRequest *request = http_receive->request;
@@ -1772,33 +1772,20 @@ static int http_receive_headers_select (HttpReceive *http_receive, llhttp_t *par
 	// the headers are complete, what follows is the body
 	http_receive->stage = HTTP_STAGE_BODY;
 
-	const uint8_t method = llhttp_get_method (parser);
-	request->method = (HttpRequestMethod) method;
-
 	http_receive_identify (http_receive);
 
-	if (http_receive_body_has_no_end (parser)) {
-		return http_receive_reject (
-			http_receive, bad_request_error, HTTP_RECEIVE_STATUS_PARSER_ERROR
-		);
-	}
+	if (http_receive_body_has_no_end (http_receive)) return HTTP_RECEIVE_VERDICT_BAD_REQUEST;
 
 	// a method that the parser accepts but cerver does not know (RFC 9110 section 9.1)
-	if (!http_request_method_is_valid (request->method)) {
-		return http_receive_reject (
-			http_receive, not_implemented_error, HTTP_RECEIVE_STATUS_REJECTED
-		);
-	}
+	if (!http_request_method_is_valid (request->method)) return HTTP_RECEIVE_VERDICT_NOT_IMPLEMENTED;
 
 	http_receive_tls_request (http_receive, request);
 
 	// early data can be a replay: only an idempotent request without a body is answered from it (RFC 8470)
-	if (request->tls.early_data && !http_receive_early_data_allowed (request, parser)) {
+	if (request->tls.early_data && !http_receive_early_data_allowed (http_receive, request)) {
 		http_receive_tls_count_early (http_receive, false);
 
-		return http_receive_reject (
-			http_receive, too_early_error, HTTP_RECEIVE_STATUS_REJECTED
-		);
+		return HTTP_RECEIVE_VERDICT_TOO_EARLY;
 	}
 
 	if (request->tls.early_data) http_receive_tls_count_early (http_receive, true);
@@ -1814,8 +1801,8 @@ static int http_receive_headers_select (HttpReceive *http_receive, llhttp_t *par
 
 	http_receive->type = HTTP_RECEIVE_TYPE_ROUTE;
 
-	const HttpsRedirect *redirect = http_receive_select_https (http_receive);
-	if (redirect) return http_receive_reject_https (http_receive, redirect);
+	// the redirect is the answer of the thread that handles the request, like every other one of a verdict
+	if (http_receive_select_https (http_receive)) return HTTP_RECEIVE_VERDICT_REDIRECT;
 
 	http_receive_select (http_receive);
 
@@ -1825,13 +1812,16 @@ static int http_receive_headers_select (HttpReceive *http_receive, llhttp_t *par
 	http_receive->max_body_size = (endpoint && endpoint->resolved.max_body_size) ?
 		endpoint->resolved.max_body_size : http_cerver->max_body_size;
 
-	if (http_receive_body_too_large (http_receive, parser)) {
-		return http_receive_reject (
-			http_receive, payload_too_large_error, HTTP_RECEIVE_STATUS_LIMIT
-		);
-	}
+	return http_receive_body_too_large (http_receive) ?
+		HTTP_RECEIVE_VERDICT_TOO_LARGE : HTTP_RECEIVE_VERDICT_NONE;
 
-	return 0;
+}
+
+// the first part of the complete headers of a request that is answered right away
+// returns 0 on success, 1 if the request was rejected
+static int http_receive_headers_select (HttpReceive *http_receive) {
+
+	return http_receive_head_reject (http_receive, http_receive_head_select (http_receive));
 
 }
 
@@ -1854,9 +1844,7 @@ static bool http_receive_headers_authenticate (HttpReceive *http_receive, const 
 
 int http_receive_headers_authorized (HttpReceive *http_receive) {
 
-	llhttp_t *parser = http_receive_parser (http_receive);
-
-	if (http_receive_handle_headers_web_socket (http_receive, parser)) {
+	if (http_receive_handle_headers_web_socket (http_receive)) {
 		return HTTP_RECEIVE_PARSER_STOP;
 	}
 
@@ -1921,9 +1909,9 @@ int http_receive_headers_authorize (HttpReceive *http_receive) {
 }
 
 // a request has a body to wait for when it is chunked or its Content-Length is not 0
-static bool http_receive_has_body (const llhttp_t *parser) {
+static bool http_receive_has_body (const HttpReceive *http_receive) {
 
-	return (parser->flags & F_CHUNKED) || (parser->content_length > 0);
+	return http_receive->message.unbounded || (http_receive->message.length > 0);
 
 }
 
@@ -1955,11 +1943,16 @@ static int http_receive_handle_headers_completed (llhttp_t *parser) {
 
 	HttpReceive *http_receive = (HttpReceive *) parser->data;
 
-	if (http_receive_headers_select (http_receive, parser)) return HTTP_RECEIVE_PARSER_STOP;
+	// what the parser knows of the request, for the parts that handle it without reading the parser
+	http_receive_message_set (http_receive, parser);
+
+	http_receive->request->method = (HttpRequestMethod) llhttp_get_method (parser);
+
+	if (http_receive_headers_select (http_receive)) return HTTP_RECEIVE_PARSER_STOP;
 
 	// the body of a request that an event loop would reject when it is complete is not received
 	if (
-		http_receive->connection && http_receive_has_body (parser)
+		http_receive->connection && http_receive_has_body (http_receive)
 		&& http_connection_refuse (http_receive->connection)
 	) {
 		return HTTP_RECEIVE_PARSER_STOP;
@@ -1968,7 +1961,7 @@ static int http_receive_handle_headers_completed (llhttp_t *parser) {
 	if (http_receive_authorize_is_deferred (http_receive)) {
 		http_receive->authorize_pending = true;
 
-		if (!http_receive_has_body (parser)) return 0;
+		if (!http_receive_has_body (http_receive)) return 0;
 
 		http_receive->pause = HTTP_RECEIVE_PAUSE_HEADERS;
 
@@ -2408,7 +2401,7 @@ static bool http_receive_keep_alive_allowed (const HttpReceive *http_receive) {
 
 	return http_cerver->keep_alive
 		&& http_receive->keep_alive_requested
-		&& !llhttp_get_upgrade (http_receive_parser_read (http_receive))
+		&& !http_receive->message.upgrade
 		&& (
 			!http_cerver->keep_alive_requests
 			|| (http_receive->n_requests < http_cerver->keep_alive_requests)
@@ -2423,7 +2416,7 @@ static bool http_receive_keep_alive_allowed (const HttpReceive *http_receive) {
 static void http_receive_keep_alive_decide (HttpReceive *http_receive) {
 
 	// what the client asked (HTTP/1.1 without close, HTTP/1.0 with keep-alive)
-	http_receive->keep_alive_requested = llhttp_should_keep_alive (http_receive_parser_read (http_receive));
+	http_receive->keep_alive_requested = http_receive->message.keep_alive;
 
 	http_receive->n_requests += 1;
 
@@ -2468,6 +2461,9 @@ static int http_receive_handle_message_completed (llhttp_t *parser) {
 
 	http_receive->receive_status = HTTP_RECEIVE_STATUS_COMPLETED;
 	http_receive->stage = HTTP_STAGE_HANDLER;
+
+	// the parser knows it for sure now that the message is complete
+	http_receive->message.keep_alive = llhttp_should_keep_alive (parser) ? true : false;
 
 	http_receive_keep_alive_decide (http_receive);
 

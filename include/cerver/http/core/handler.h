@@ -174,6 +174,59 @@ typedef enum HttpReceivePause {
 } HttpReceivePause;
 
 /**
+ * @brief The version of the protocol of a request.
+ *
+ * @since 2.1b-31
+ */
+typedef enum HttpProtocolVersion {
+
+	/** @brief The request has no version yet: nothing of it was parsed. */
+	HTTP_PROTOCOL_VERSION_NONE			= 0,
+	/** @brief HTTP/1.0. */
+	HTTP_PROTOCOL_VERSION_1_0			= 1,
+	/** @brief HTTP/1.1. */
+	HTTP_PROTOCOL_VERSION_1_1			= 2,
+	/** @brief HTTP/2: the request of a stream, never the one of a parser of HTTP/1.x. */
+	HTTP_PROTOCOL_VERSION_2				= 3
+
+} HttpProtocolVersion;
+
+/**
+ * @brief What the parts of HTTP need to know of a request to handle it, set by the parser of its protocol when
+ * its head is complete, so they do not read that parser.
+ *
+ * @since 2.1b-31
+ */
+typedef struct HttpReceiveMessage {
+
+	/** @brief The version of the protocol of the request. */
+	HttpProtocolVersion version;
+
+	/** @brief The request has a Content-Length. */
+	bool has_length;
+	/** @brief The Content-Length of the request, 0 without one. */
+	u64 length;
+
+	/**
+	 * @brief The body of the request has no length: it is chunked in HTTP/1.1, and in HTTP/2 it is the data of
+	 * its stream until its end.
+	 */
+	bool unbounded;
+
+	/** @brief The request has a Transfer-Encoding that does not end with chunked, so its body has no end. */
+	bool endless;
+
+	/**
+	 * @brief The request asks for another protocol: an Upgrade in HTTP/1.1, the extended CONNECT in HTTP/2.
+	 */
+	bool upgrade;
+
+	/** @brief What the client asked for its connection after the request, only in HTTP/1.x. */
+	bool keep_alive;
+
+} HttpReceiveMessage;
+
+/**
  * @brief The state of an HTTP connection and of the request that it is receiving.
  *
  * What belongs to the connection (its cerver receive, the parser, the resources of its owner, the state of its
@@ -394,6 +447,13 @@ struct _HttpReceive {
 
 	/** @brief The bytes of the headers of the current part of a multipart body, for the limits. */
 	size_t part_header_size;
+
+	/**
+	 * @brief What the request says of itself, set when its head is complete; a value of each request.
+	 *
+	 * @since 2.1b-31
+	 */
+	HttpReceiveMessage message;
 
 };
 

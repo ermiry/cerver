@@ -27,18 +27,11 @@ static const size_t http_stream_trailers_chunk_length = sizeof (HTTP_STREAM_TRAI
 
 #define HTTP_STREAM_CHUNK_HEADER_FORMAT		"%zx\r\n"
 
-// the first version that has chunked transfer coding
-#define HTTP_STREAM_CHUNKED_MAJOR			1
-#define HTTP_STREAM_CHUNKED_MINOR			1
-
-// the version of the request, a receive whose parser did not parse a request has 0.0
+// HTTP/1.1 is the version that has the chunked transfer coding: a receive that did not parse a request
+// has no version, and the data of a stream of HTTP/2 is not chunked
 static bool http_stream_is_chunked (const HttpReceive *http_receive) {
 
-	const uint8_t major = llhttp_get_http_major (http_receive_parser_read (http_receive));
-	const uint8_t minor = llhttp_get_http_minor (http_receive_parser_read (http_receive));
-
-	return (major > HTTP_STREAM_CHUNKED_MAJOR)
-		|| ((major == HTTP_STREAM_CHUNKED_MAJOR) && (minor >= HTTP_STREAM_CHUNKED_MINOR));
+	return http_receive->message.version == HTTP_PROTOCOL_VERSION_1_1;
 
 }
 
