@@ -180,6 +180,11 @@ static const char *server_test_small_length = { "3" };
 #define SERVER_TEST_MAX_LIST				(1 << 10)
 #define SERVER_TEST_TOO_LARGE_BODY			((1 << 11) + 1)
 
+// the requests that are answered before their end, more than twice the streams of the cerver of the limits,
+// and the step between the streams of a client
+#define SERVER_TEST_EARLY_REQUESTS			((2 * SERVER_TEST_MAX_STREAMS) + 1)
+#define SERVER_TEST_STREAM_STEP				2
+
 // the bytes that a stream keeps before its WebSocket started: the window of a stream of the protocol
 #define SERVER_TEST_TUNNEL_WINDOW			65535
 #define SERVER_TEST_LARGE_FIELD				((1 << 10) + (1 << 9))
@@ -435,6 +440,24 @@ static void server_test_described_handler (
 	);
 
 	(void) http_response_render_text (http_receive, HTTP_STATUS_OK, described, (written > 0) ? (size_t) written : 0);
+
+}
+
+static void server_test_pieces_handler (
+	const HttpReceive *http_receive, const HttpRequest *request
+);
+
+// POST /pieces/gated, the body read by pieces once the gate opens: until then its handler reads nothing of it
+static void server_test_pieces_gated_handler (
+	const HttpReceive *http_receive, const HttpRequest *request
+) {
+
+	(void) pthread_mutex_lock (&server_gate_mutex);
+	test_counter_add (&server_blocked);
+	while (!server_gate_open) (void) pthread_cond_wait (&server_gate_condition, &server_gate_mutex);
+	(void) pthread_mutex_unlock (&server_gate_mutex);
+
+	server_test_pieces_handler (http_receive, request);
 
 }
 
@@ -772,6 +795,7 @@ static void server_pieces_routes (HttpCerver *http_cerver) {
 
 	test_check_ptr (http_group_post (pieces, "sum", server_test_pieces_handler));
 	test_check_ptr (http_group_post (pieces, "first", server_test_pieces_first_handler));
+	test_check_ptr (http_group_post (pieces, "gated", server_test_pieces_gated_handler));
 
 	HttpEndpoint *small = http_group_post (pieces, "small", server_test_pieces_handler);
 	test_check_ptr (small);
@@ -1785,6 +1809,38 @@ static void server_test_check_too_large (Http2TestClient *client, const u32 stre
 
 }
 
+// a request that is answered before its client ended it gives its place back: a client that never ends its
+// requests can open more of them than the streams that the connection takes at once
+static void test_server_early_response (void) {
+
+	Http2Settings settings;
+	server_test_settings (&settings);
+	settings.max_concurrent_streams = SERVER_TEST_MAX_STREAMS;
+
+	ServerTest *server = server_test_start (&settings);
+
+	Http2TestClient client;
+	http2_client_connect (&client, server->port);
+
+	char length[RAW_RESPONSE_SIZE];
+	(void) snprintf (length, sizeof (length), "%d", SERVER_TEST_TOO_LARGE_BODY);
+	const Http2TestField field = { "content-length", length };
+
+	u32 stream_id = 1;
+	for (unsigned int index = 0; index < SERVER_TEST_EARLY_REQUESTS; index++) {
+		http2_client_request (&client, stream_id, "POST", "/limited/echo", &field, 1, false);
+		server_test_check_too_large (&client, stream_id);
+
+		stream_id += SERVER_TEST_STREAM_STEP;
+	}
+
+	server_test_check_json (&client, stream_id);
+
+	http2_client_close (&client);
+	server_test_stop (server);
+
+}
+
 // the requests over the limits are answered by the connection, which goes on
 static void test_server_limits (void) {
 
@@ -2448,6 +2504,61 @@ static void server_test_check_http1_pieces (const u16 port, const char *request,
 
 	if (strcmp (body, expected)) (void) fprintf (stderr, "the response of HTTP/1.1 was:\n%s\n", buffer);
 	test_check_str_eq (body, expected, "the handler did not read the body of HTTP/1.1 by pieces");
+
+}
+
+// a handler that does not read the body of its request does not give the window of its stream back: its client
+// can send what the window takes and no more, while the window of the connection does go back, so the other
+// streams of the connection go on; once the handler reads, the rest of the body arrives
+static void test_server_body_backpressure (void) {
+
+	ServerTest *server = server_test_start (NULL);
+	server_gate_reset ();
+	__atomic_store_n (&server_pieces_failed, 0, __ATOMIC_SEQ_CST);
+
+	Http2TestClient client;
+	http2_client_connect (&client, server->port);
+
+	const size_t size = 2 * (size_t) HTTP2_WINDOW_DEFAULT_SIZE;
+	u8 *body = server_test_body (size);
+
+	u64 sum = 0;
+	for (size_t index = 0; index < size; index++) sum += body[index];
+
+	char expected[SERVER_TEST_DESCRIBED_SIZE] = { 0 };
+	(void) snprintf (expected, sizeof (expected), "%zu|%llu|0|0|1", size, (unsigned long long) sum);
+
+	// all the window of the stream
+	http2_client_request (&client, 1, "POST", "/pieces/gated", NULL, 0, false);
+	http2_client_send_data (&client, 1, body, HTTP2_WINDOW_DEFAULT_SIZE, false);
+
+	server_gate_wait_blocked (1);
+
+	test_check (http2_client_quiet (&client, HTTP2_TEST_CLIENT_QUIET), "the server sent more frames");
+	test_check_unsigned_eq (client.n_stream_updates, 0, "the window of the stream went back before its handler read");
+
+	// the connection is not stopped by the stream that waits
+	server_test_check_json (&client, 3);
+
+	server_gate_release ();
+
+	http2_client_send_data (&client, 1, body + HTTP2_WINDOW_DEFAULT_SIZE, HTTP2_WINDOW_DEFAULT_SIZE, true);
+
+	Http2TestResponse response;
+	http2_client_response_init (&response, 1);
+	test_check (http2_client_collect (&client, &response, 1, HTTP2_TEST_CLIENT_TIMEOUT), "the response did not arrive");
+
+	test_check_unsigned_eq (response.status, 200, NULL);
+	server_test_check_body (&response, expected, strlen (expected));
+	http2_client_response_end (&response);
+
+	test_check (client.n_stream_updates > 0, "the window of the stream never went back");
+	test_check_unsigned_eq (__atomic_load_n (&server_pieces_failed, __ATOMIC_SEQ_CST), 0, NULL);
+
+	free (body);
+	http2_client_close (&client);
+
+	server_test_stop (server);
 
 }
 
@@ -3987,6 +4098,7 @@ void http2_tests_server (void) {
 	test_run (test_server_reset_running);
 	test_run (test_server_max_streams);
 	test_run (test_server_limits);
+	test_run (test_server_early_response);
 	test_run (test_server_malformed);
 	test_run (test_server_connection_errors);
 	test_run (test_server_control);
@@ -4001,6 +4113,7 @@ void http2_tests_server (void) {
 	test_run (test_server_table_size);
 	test_run (test_server_request_trailers);
 	test_run (test_server_body_pieces);
+	test_run (test_server_body_backpressure);
 	test_run (test_server_body_pieces_http1);
 	test_run (test_server_trailers);
 	test_run (test_server_client_gone);
