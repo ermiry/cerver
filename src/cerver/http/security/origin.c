@@ -78,7 +78,8 @@ void cerver_http_origin_print (const HttpOrigin *origin) {
 
 }
 
-// a preflight has no endpoint: its origins are the ones of the endpoint of the method that it asks for
+// a preflight has no endpoint: its origins are the ones of the endpoint of the method that it asks for,
+// when the listener of the request serves it: one of another listener does not exist there
 static const HttpEndpoint *http_receive_origins_preflight_endpoint (const HttpReceive *http_receive) {
 
 	const HttpEndpoint *endpoint = NULL;
@@ -90,6 +91,10 @@ static const HttpEndpoint *http_receive_origins_preflight_endpoint (const HttpRe
 		if (!strcmp (cerver_http_method_to_string ((CerverHttpMethod) idx), method->str)) {
 			endpoint = http_receive->node->endpoints[idx];
 		}
+	}
+
+	if (endpoint && !cerver_http_endpoint_is_served (endpoint, http_receive_get_listener (http_receive))) {
+		endpoint = NULL;
 	}
 
 	return endpoint;
