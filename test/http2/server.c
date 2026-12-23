@@ -130,10 +130,12 @@ static const char *server_test_http1_unfinished = {
 #define SERVER_TEST_TLS_SECONDS				4
 #define SERVER_TEST_TLS_HEAD_FORMAT			"POST /pieces/sum HTTP/1.1\r\nHost: localhost\r\nContent-Length: %d\r\n\r\n"
 
-// a status that is not one, and a request of HTTP/1.1 whose body, that its handler does not read, is the text of
-// another request
+// a status that is not one, and a request of HTTP/1.1 that is answered with a 304 whose body, that its handler
+// does not read, is the text of another request
 #define SERVER_TEST_BAD_STATUS				99
-#define SERVER_TEST_HTTP1_UNREAD_FORMAT		"POST /pieces/unread HTTP/1.1\r\nHost: localhost\r\nContent-Length: %zu\r\n\r\n%s"
+#define SERVER_TEST_HTTP1_UNREAD_FORMAT		"GET /pieces/unread HTTP/1.1\r\nHost: localhost\r\nIf-None-Match: *\r\nContent-Length: %zu\r\n\r\n%s"
+static const char *server_test_http1_status = { "HTTP/1.1 " };
+static const char *server_test_http1_not_modified = { "HTTP/1.1 304" };
 static const char *server_test_http1_hidden = { "GET /json HTTP/1.1\r\nHost: localhost\r\n\r\n" };
 
 // the responses that are cut in the middle of a send, and the window of their streams, that none of them fits in
@@ -537,20 +539,15 @@ static void server_test_pieces_held_handler (
 
 }
 
-// POST /pieces/unread, answered with a response that its handler compiled, without reading the body
+// GET /pieces/unread, answered without reading the body of its request, by an endpoint whose responses have an
+// entity tag: a request that has it already is answered with a 304
 static void server_test_pieces_unread_handler (
 	const HttpReceive *http_receive, const HttpRequest *request
 ) {
 
 	(void) request;
 
-	HttpResponse *response = http_response_create (HTTP_STATUS_OK, server_test_released, strlen (server_test_released));
-	test_check_ptr (response);
-	test_check_unsigned_eq (http_response_compile (response), 0, NULL);
-
-	(void) http_response_send (response, http_receive);
-
-	http_response_delete (response);
+	(void) http_response_render_text (http_receive, HTTP_STATUS_OK, server_test_released, strlen (server_test_released));
 
 }
 
@@ -917,7 +914,10 @@ static void server_pieces_routes (HttpCerver *http_cerver) {
 	test_check_ptr (http_group_post (pieces, "first", server_test_pieces_first_handler));
 	test_check_ptr (http_group_post (pieces, "gated", server_test_pieces_gated_handler));
 	test_check_ptr (http_group_post (pieces, "held", server_test_pieces_held_handler));
-	test_check_ptr (http_group_post (pieces, "unread", server_test_pieces_unread_handler));
+
+	HttpEndpoint *unread = http_group_get (pieces, "unread", server_test_pieces_unread_handler);
+	test_check_ptr (unread);
+	http_endpoint_set_etag (unread, true);
 
 	HttpEndpoint *small = http_group_post (pieces, "small", server_test_pieces_handler);
 	test_check_ptr (small);
@@ -3229,15 +3229,16 @@ static void test_server_body_pieces_http1 (void) {
 	test_check_ptr (strstr (buffer, server_test_http1_ok));
 	test_check_ptr (strstr (buffer, server_test_http1_invalid_body));
 
-	// a body that its handler did not read is not the request that follows, whatever the handler answered with
+	// a body that its handler did not read is not the request that follows, also when its response is a 304
 	char unread[SERVER_TEST_HTTP1_SIZE] = { 0 };
 	(void) snprintf (
 		unread, sizeof (unread), SERVER_TEST_HTTP1_UNREAD_FORMAT, strlen (server_test_http1_hidden), server_test_http1_hidden
 	);
 
 	server_test_http1_exchange (server->port, unread, buffer);
-	if (server_test_count (buffer, server_test_http1_ok) != 1) (void) fprintf (stderr, "the responses of HTTP/1.1 were:\n%s\n", buffer);
-	test_check_unsigned_eq (server_test_count (buffer, server_test_http1_ok), 1, "the body of a request was handled as a request");
+	if (server_test_count (buffer, server_test_http1_status) != 1) (void) fprintf (stderr, "the responses of HTTP/1.1 were:\n%s\n", buffer);
+	test_check_ptr (strstr (buffer, server_test_http1_not_modified));
+	test_check_unsigned_eq (server_test_count (buffer, server_test_http1_status), 1, "the body of a request was handled as a request");
 	test_check (!strstr (buffer, server_test_json), "the body of a request was answered");
 
 	server_test_stop (server);
