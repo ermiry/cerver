@@ -687,6 +687,9 @@ static void http_client_exchange_broken (
 		request->retried = true;
 		request->sent = 0;
 
+		// the end was the one of the connection that was kept: the new one can be kept after its response
+		request->response.ended = false;
+
 		http_client_connection_close (http_client_request_detach (request));
 
 		http_client_exchange_connect (request);
