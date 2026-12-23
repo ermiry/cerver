@@ -20,6 +20,7 @@
 #include <cerver/http/websockets/client.h>
 #include <cerver/http/websockets/frame.h>
 #include <cerver/http/websockets/handshake.h>
+#include <cerver/http/websockets/internal.h>
 #include <cerver/http/websockets/registry.h>
 #include <cerver/http/websockets/websocket.h>
 
@@ -95,7 +96,8 @@ static void faults_test_on_error (CerverHttpWebSocket *web_socket, CerverHttpWeb
 
 static const CerverHttpWebSocketHandlers faults_test_handlers = {
 	NULL, faults_test_on_open, NULL, NULL,
-	NULL, NULL, faults_test_on_close, faults_test_on_error
+	NULL, NULL, faults_test_on_close, faults_test_on_error,
+	NULL
 };
 
 #pragma region fake
@@ -238,7 +240,7 @@ static void faults_test_fake_stop (FaultsTestFake *fake) {
 
 static CerverHttpWebSocketClient *faults_test_client (const u16 port) {
 
-	CerverHttpWebSocketClient *client = cerver_http_web_socket_client_create ();
+	CerverHttpWebSocketClient *client = cerver_http_web_socket_client_create (NULL);
 	test_check_ptr (client);
 
 	const char *address = test_address ();
@@ -252,7 +254,7 @@ static CerverHttpWebSocketClient *faults_test_client (const u16 port) {
 
 	test_check_unsigned_eq (cerver_http_web_socket_client_set_url (client, url), 0, NULL);
 
-	cerver_http_web_socket_client_set_handlers (client, &faults_test_handlers);
+	cerver_http_web_socket_settings_set_handlers (cerver_http_web_socket_client_get_settings (client), &faults_test_handlers);
 	cerver_http_web_socket_client_set_timeouts_milliseconds (client, FAULTS_TEST_TIMEOUT, FAULTS_TEST_TIMEOUT);
 
 	return client;
@@ -274,13 +276,17 @@ static void test_client_early_frames_without_memory (void) {
 
 	CerverHttpWebSocketClient *client = faults_test_client (fake.port);
 
+	// the client connects in its event loop: the allocation fails there, and its methods tell the result
 	const unsigned int triggered = faults_triggered (FAULTS_FUNCTION_MALLOC);
-	faults_arm (FAULTS_FUNCTION_MALLOC, true, FAULTS_TEST_EARLY_FRAME);
-	const u8 result = cerver_http_web_socket_client_connect (client);
+	faults_arm (FAULTS_FUNCTION_MALLOC, false, FAULTS_TEST_EARLY_FRAME);
+	test_check_unsigned_eq (cerver_http_web_socket_client_connect (client), 0, NULL);
+	test_check_unsigned_eq (
+		test_wait_counter (&state.closed, 1, TEST_WAIT_SECONDS), 1,
+		"the attempt lost the frames that came with the response"
+	);
 	faults_disarm (FAULTS_FUNCTION_MALLOC);
 
 	test_check_unsigned_eq (faults_triggered (FAULTS_FUNCTION_MALLOC), triggered + 1, NULL);
-	test_check_unsigned_eq (result, 1, "the attempt lost the frames that came with the response");
 	test_check_unsigned_eq (
 		__atomic_load_n (&state.last_error, __ATOMIC_SEQ_CST), CERVER_HTTP_WEB_SOCKET_ERROR_MEMORY, NULL
 	);
@@ -293,8 +299,8 @@ static void test_client_early_frames_without_memory (void) {
 
 }
 
-// C8: a synchronous connect () whose thread can not be created abandons its connection:
-// its methods report it, and it is not one of the connections that were opened
+// C8: a client without a cerver looks for the addresses of its server in a thread of its own: when that thread
+// can not be created its attempt fails, its methods report it, and no connection is counted
 static void test_client_thread_not_created (void) {
 
 	(void) memset (&state, 0, sizeof (FaultsTestState));
@@ -304,19 +310,25 @@ static void test_client_thread_not_created (void) {
 
 	CerverHttpWebSocketClient *client = faults_test_client (fake.port);
 
+	// the thread is created by the event loop of the client, after its connect returned
 	const unsigned int triggered = faults_triggered (FAULTS_FUNCTION_THREAD);
-	faults_arm (FAULTS_FUNCTION_THREAD, true, FAULTS_ANY_SIZE);
-	const u8 result = cerver_http_web_socket_client_connect (client);
+	faults_arm (FAULTS_FUNCTION_THREAD, false, FAULTS_ANY_SIZE);
+	test_check_unsigned_eq (cerver_http_web_socket_client_connect (client), 0, NULL);
+	test_check_unsigned_eq (test_wait_counter (&state.closed, 1, TEST_WAIT_SECONDS), 1, NULL);
 	faults_disarm (FAULTS_FUNCTION_THREAD);
 
 	test_check_unsigned_eq (faults_triggered (FAULTS_FUNCTION_THREAD), triggered + 1, NULL);
-	test_check_unsigned_eq (result, 1, NULL);
 	test_check_unsigned_eq (
-		__atomic_load_n (&state.last_error, __ATOMIC_SEQ_CST), CERVER_HTTP_WEB_SOCKET_ERROR_MEMORY, NULL
+		__atomic_load_n (&state.last_error, __ATOMIC_SEQ_CST), CERVER_HTTP_WEB_SOCKET_ERROR_CONNECT, NULL
 	);
 
-	test_check_unsigned_eq (cerver_http_web_socket_client_get_connections (client), 0, "the abandoned connection was counted");
-	test_check_unsigned_eq (__atomic_load_n (&state.closed, __ATOMIC_SEQ_CST), 1, NULL);
+	test_check_unsigned_eq (cerver_http_web_socket_client_get_connections (client), 0, "the attempt that failed was counted");
+	test_check_unsigned_eq (__atomic_load_n (&state.opened, __ATOMIC_SEQ_CST), 0, NULL);
+
+	// the client is whole after it: its next attempt reaches its server, that waits for its connection
+	test_check_unsigned_eq (cerver_http_web_socket_client_connect (client), 0, NULL);
+	test_check_unsigned_eq (test_wait_counter (&state.opened, 1, TEST_WAIT_SECONDS), 1, NULL);
+	test_check_unsigned_eq (cerver_http_web_socket_client_get_connections (client), 1, NULL);
 
 	cerver_http_web_socket_client_delete (client);
 	faults_test_fake_stop (&fake);
@@ -363,7 +375,7 @@ static void faults_test_server_start (FaultsTestServer *server) {
 	cerver_set_thpool_n_threads (cerver, FAULTS_TEST_THREADS);
 
 	CerverHttp *http_cerver = cerver_http_get (cerver);
-	http_cerver_set_web_socket_max_connections (http_cerver, 1);
+	cerver_http_set_web_socket_max_connections (http_cerver, 1);
 
 	CerverHttpGroup *ws = cerver_http_group_create (http_cerver, "ws");
 	test_check_ptr (ws);
@@ -402,7 +414,7 @@ static unsigned int faults_test_server_fds (void) {
 static u64 faults_test_server_connections (const FaultsTestServer *server) {
 
 	CerverHttpWebSocketStats stats;
-	test_check_unsigned_eq (http_cerver_web_socket_get_stats (server->http_cerver, &stats), 0, NULL);
+	test_check_unsigned_eq (cerver_http_web_sockets_get_stats (server->http_cerver, &stats), 0, NULL);
 
 	return stats.n_connections;
 
@@ -424,9 +436,9 @@ static u64 faults_test_server_wait_connections (const FaultsTestServer *server, 
 
 }
 
-// S4: a connection whose thread can not be created ends: it is not left open in the registry,
+// S4: a connection that can not be created after its 101 ends: it is not left open in the registry,
 // its place goes back, its socket goes back to its connection, and the cerver takes the next one
-static void test_server_thread_not_created (void) {
+static void test_server_connection_not_created (void) {
 
 	const unsigned int fds = faults_test_server_fds ();
 
@@ -435,23 +447,24 @@ static void test_server_thread_not_created (void) {
 	FaultsTestServer server;
 	faults_test_server_start (&server);
 
-	// the TCP connection is taken before the fault, only the thread of the WebSocket can fail
+	// the TCP connection is taken before the fault, only the connection of the WebSocket can fail: it is made
+	// after the 101, in the event loop of its request, and it has no thread
 	const int fd = raw_connect (server.port);
 
-	const unsigned int triggered = faults_triggered (FAULTS_FUNCTION_THREAD);
-	faults_arm (FAULTS_FUNCTION_THREAD, false, FAULTS_ANY_SIZE);
+	const unsigned int triggered = faults_triggered (FAULTS_FUNCTION_CALLOC);
+	faults_arm (FAULTS_FUNCTION_CALLOC, false, sizeof (CerverHttpWebSocket));
 
 	char response[RAW_RESPONSE_SIZE];
 	(void) raw_upgrade (fd, "/ws/echo", "", response);
 
 	RawReader reader;
 	raw_reader_init (&reader, fd);
-	test_check (raw_wait_end (&reader, FAULTS_TEST_TIMEOUT * 4), "the connection without a thread was not ended");
+	test_check (raw_wait_end (&reader, FAULTS_TEST_TIMEOUT * 4), "the connection that could not be created was not ended");
 	raw_reader_end (&reader);
 	(void) close (fd);
 
-	faults_disarm (FAULTS_FUNCTION_THREAD);
-	test_check_unsigned_eq (faults_triggered (FAULTS_FUNCTION_THREAD), triggered + 1, NULL);
+	faults_disarm (FAULTS_FUNCTION_CALLOC);
+	test_check_unsigned_eq (faults_triggered (FAULTS_FUNCTION_CALLOC), triggered + 1, NULL);
 
 	test_check_unsigned_eq (faults_test_server_wait_connections (&server, 0), 0, "the connection was left in the registry");
 	test_check_unsigned_eq (__atomic_load_n (&state.opened, __ATOMIC_SEQ_CST), 0, NULL);
@@ -467,7 +480,7 @@ static void test_server_thread_not_created (void) {
 
 	faults_test_server_stop (&server);
 
-	// every connection and its thread ended with the cerver
+	// every connection ended with the cerver
 	if (raw_open_fds () != fds) raw_print_fds ();
 	test_check_unsigned_eq (raw_open_fds (), fds, NULL);
 
@@ -481,7 +494,7 @@ void faults_tests_websockets (void) {
 
 	test_run (test_client_early_frames_without_memory);
 	test_run (test_client_thread_not_created);
-	test_run (test_server_thread_not_created);
+	test_run (test_server_connection_not_created);
 
 	(void) printf ("Done!\n");
 
