@@ -98,6 +98,9 @@
 // the first status of a final response, the ones below it are interim (RFC 9110 section 15.2)
 #define HTTP2_STATUS_FINAL_MIN					200
 
+// the part of the buffer of a body that its handler has to have read for it to be moved to its start
+#define HTTP2_BODY_COMPACT_PART					2
+
 // a content-length in decimal with its '\0', and the base that it is read with
 #define HTTP2_RESPONSE_LENGTH_SIZE				24
 #define HTTP2_RESPONSE_LENGTH_BASE				10
@@ -1673,6 +1676,32 @@ static void http2_stream_body_end (Http2Stream *stream, const int error) {
 
 }
 
+// the bytes of the body that its handler already read leave the start of its buffer before more are added, once
+// they are half of it or more: a handler that never reads all that waits would make the buffer grow with the
+// whole body, when what waits is never more than the window of the stream
+// called with the mutex of the connection
+static void http2_stream_body_compact (Http2Stream *stream) {
+
+	const size_t waiting = stream->body.used - stream->body_offset;
+
+	if (stream->body_offset && (stream->body_offset >= (stream->body.used / HTTP2_BODY_COMPACT_PART))) {
+		(void) memmove (stream->body.bytes, stream->body.bytes + stream->body_offset, waiting);
+
+		stream->body.used = waiting;
+		stream->body_offset = 0;
+	}
+
+}
+
+// called with the mutex of the connection; returns true on success
+static bool http2_stream_body_append (Http2Stream *stream, const u8 *data, const size_t length) {
+
+	http2_stream_body_compact (stream);
+
+	return http2_request_buffer_append (&stream->body, (const char *) data, length);
+
+}
+
 // some data of the stream of a request whose handler reads its body by pieces: the bytes wait for it, and only
 // what is not kept (the padding of the frame, the bytes over the limit) goes back to the window of the stream now
 // called with the mutex of the connection
@@ -1698,7 +1727,7 @@ static void http2_connection_body_data (
 		returned = frame_length;
 	}
 
-	else if (!http2_request_buffer_append (&stream->body, (const char *) data, length)) {
+	else if (!http2_stream_body_append (stream, data, length)) {
 		http2_stream_body_end (stream, ENOMEM);
 		http2_actions_reset (connection, actions, stream, stream->id, HTTP2_ERROR_INTERNAL_ERROR);
 		return;
