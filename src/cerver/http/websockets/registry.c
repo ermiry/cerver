@@ -18,11 +18,11 @@
 #include "cerver/http/websockets/registry.h"
 #include "cerver/http/websockets/websocket.h"
 
-const char *http_web_socket_rejection_to_string (const HttpWebSocketRejection rejection) {
+const char *cerver_http_web_socket_rejection_to_string (const CerverHttpWebSocketRejection rejection) {
 
 	switch (rejection) {
-		#define XX(num, name, string, description) case HTTP_WEB_SOCKET_REJECTION_##name: return #string;
-		HTTP_WEB_SOCKET_REJECTION_MAP(XX)
+		#define XX(num, name, string, description) case CERVER_HTTP_WEB_SOCKET_REJECTION_##name: return #string;
+		CERVER_HTTP_WEB_SOCKET_REJECTION_MAP(XX)
 		#undef XX
 	}
 
@@ -30,17 +30,17 @@ const char *http_web_socket_rejection_to_string (const HttpWebSocketRejection re
 
 }
 
-HttpWebSocketRegistry *http_web_socket_registry_create (void) {
+CerverHttpWebSocketRegistry *cerver_http_web_socket_registry_create (void) {
 
-	HttpWebSocketRegistry *registry = (HttpWebSocketRegistry *) calloc (1, sizeof (HttpWebSocketRegistry));
+	CerverHttpWebSocketRegistry *registry = (CerverHttpWebSocketRegistry *) calloc (1, sizeof (CerverHttpWebSocketRegistry));
 	if (registry) {
 		(void) pthread_mutex_init (&registry->mutex, NULL);
 
 		registry->first = NULL;
 		registry->count = 0;
 		registry->reserved = 0;
-		registry->max_connections = HTTP_WEB_SOCKET_DEFAULT_MAX_CONNECTIONS;
-		registry->broadcast_timeout = HTTP_WEB_SOCKET_DEFAULT_BROADCAST_TIMEOUT;
+		registry->max_connections = CERVER_HTTP_WEB_SOCKET_DEFAULT_MAX_CONNECTIONS;
+		registry->broadcast_timeout = CERVER_HTTP_WEB_SOCKET_DEFAULT_BROADCAST_TIMEOUT;
 		registry->stopping = false;
 		registry->next_id = 0;
 	}
@@ -49,7 +49,7 @@ HttpWebSocketRegistry *http_web_socket_registry_create (void) {
 
 }
 
-void http_web_socket_registry_delete (HttpWebSocketRegistry *registry) {
+void cerver_http_web_socket_registry_delete (CerverHttpWebSocketRegistry *registry) {
 
 	if (registry) {
 		(void) pthread_mutex_destroy (&registry->mutex);
@@ -58,7 +58,7 @@ void http_web_socket_registry_delete (HttpWebSocketRegistry *registry) {
 
 }
 
-bool http_web_socket_registry_reserve (HttpWebSocketRegistry *registry) {
+bool cerver_http_web_socket_registry_reserve (CerverHttpWebSocketRegistry *registry) {
 
 	bool reserved = false;
 
@@ -77,7 +77,7 @@ bool http_web_socket_registry_reserve (HttpWebSocketRegistry *registry) {
 
 }
 
-void http_web_socket_registry_unreserve (HttpWebSocketRegistry *registry) {
+void cerver_http_web_socket_registry_unreserve (CerverHttpWebSocketRegistry *registry) {
 
 	if (registry) {
 		(void) pthread_mutex_lock (&registry->mutex);
@@ -87,8 +87,8 @@ void http_web_socket_registry_unreserve (HttpWebSocketRegistry *registry) {
 
 }
 
-u8 http_web_socket_registry_add (
-	HttpWebSocketRegistry *registry, HttpWebSocket *web_socket
+u8 cerver_http_web_socket_registry_add (
+	CerverHttpWebSocketRegistry *registry, CerverHttpWebSocket *web_socket
 ) {
 
 	u8 retval = 1;
@@ -108,7 +108,7 @@ u8 http_web_socket_registry_add (
 			web_socket->registered = true;
 			registry->count += 1;
 
-			(void) http_web_socket_retain (web_socket);
+			(void) cerver_http_web_socket_retain (web_socket);
 
 			CERVER_STATS_ADD (registry->n_opened, 1);
 
@@ -122,8 +122,8 @@ u8 http_web_socket_registry_add (
 
 }
 
-void http_web_socket_registry_remove (
-	HttpWebSocketRegistry *registry, HttpWebSocket *web_socket
+void cerver_http_web_socket_registry_remove (
+	CerverHttpWebSocketRegistry *registry, CerverHttpWebSocket *web_socket
 ) {
 
 	bool removed = false;
@@ -153,19 +153,19 @@ void http_web_socket_registry_remove (
 		(void) pthread_mutex_unlock (&registry->mutex);
 	}
 
-	if (removed) http_web_socket_release (web_socket);
+	if (removed) cerver_http_web_socket_release (web_socket);
 
 }
 
-void http_web_socket_registry_go_away (HttpWebSocketRegistry *registry) {
+void cerver_http_web_socket_registry_go_away (CerverHttpWebSocketRegistry *registry) {
 
 	if (registry) {
 		(void) pthread_mutex_lock (&registry->mutex);
 
 		registry->stopping = true;
 
-		for (HttpWebSocket *web_socket = registry->first; web_socket; web_socket = web_socket->next) {
-			http_web_socket_go_away (web_socket);
+		for (CerverHttpWebSocket *web_socket = registry->first; web_socket; web_socket = web_socket->next) {
+			cerver_http_web_socket_go_away (web_socket);
 		}
 
 		(void) pthread_mutex_unlock (&registry->mutex);
@@ -173,15 +173,15 @@ void http_web_socket_registry_go_away (HttpWebSocketRegistry *registry) {
 
 }
 
-void http_web_socket_registry_abort (HttpWebSocketRegistry *registry) {
+void cerver_http_web_socket_registry_abort (CerverHttpWebSocketRegistry *registry) {
 
 	if (registry) {
 		(void) pthread_mutex_lock (&registry->mutex);
 
 		registry->stopping = true;
 
-		for (HttpWebSocket *web_socket = registry->first; web_socket; web_socket = web_socket->next) {
-			http_web_socket_abort (web_socket);
+		for (CerverHttpWebSocket *web_socket = registry->first; web_socket; web_socket = web_socket->next) {
+			cerver_http_web_socket_abort (web_socket);
 		}
 
 		(void) pthread_mutex_unlock (&registry->mutex);
@@ -189,26 +189,26 @@ void http_web_socket_registry_abort (HttpWebSocketRegistry *registry) {
 
 }
 
-void http_web_socket_registry_count_rejection (
-	HttpWebSocketRegistry *registry, const HttpWebSocketRejection rejection
+void cerver_http_web_socket_registry_count_rejection (
+	CerverHttpWebSocketRegistry *registry, const CerverHttpWebSocketRejection rejection
 ) {
 
-	if (registry && ((unsigned int) rejection < HTTP_WEB_SOCKET_REJECTIONS)) {
+	if (registry && ((unsigned int) rejection < CERVER_HTTP_WEB_SOCKET_REJECTIONS)) {
 		CERVER_STATS_ADD (registry->n_rejected[rejection], 1);
 	}
 
 }
 
-void http_web_socket_registry_count_close (
-	HttpWebSocketRegistry *registry, const u16 code
+void cerver_http_web_socket_registry_count_close (
+	CerverHttpWebSocketRegistry *registry, const u16 code
 ) {
 
 	if (registry) {
 		if (
-			(code >= HTTP_WEB_SOCKET_CLOSE_CODES_FIRST)
-			&& (code < (HTTP_WEB_SOCKET_CLOSE_CODES_FIRST + HTTP_WEB_SOCKET_CLOSE_CODES_SIZE))
+			(code >= CERVER_HTTP_WEB_SOCKET_CLOSE_CODES_FIRST)
+			&& (code < (CERVER_HTTP_WEB_SOCKET_CLOSE_CODES_FIRST + CERVER_HTTP_WEB_SOCKET_CLOSE_CODES_SIZE))
 		) {
-			CERVER_STATS_ADD (registry->n_closes[code - HTTP_WEB_SOCKET_CLOSE_CODES_FIRST], 1);
+			CERVER_STATS_ADD (registry->n_closes[code - CERVER_HTTP_WEB_SOCKET_CLOSE_CODES_FIRST], 1);
 		}
 
 		else {
@@ -227,7 +227,7 @@ void http_cerver_set_web_socket_max_connections (
 	if (http_cerver && http_cerver->web_sockets) {
 		(void) pthread_mutex_lock (&http_cerver->web_sockets->mutex);
 		http_cerver->web_sockets->max_connections = max_connections ?
-			max_connections : HTTP_WEB_SOCKET_DEFAULT_MAX_CONNECTIONS;
+			max_connections : CERVER_HTTP_WEB_SOCKET_DEFAULT_MAX_CONNECTIONS;
 		(void) pthread_mutex_unlock (&http_cerver->web_sockets->mutex);
 	}
 
@@ -240,7 +240,7 @@ void http_cerver_set_web_socket_broadcast_timeout_milliseconds (
 	if (http_cerver && http_cerver->web_sockets) {
 		(void) pthread_mutex_lock (&http_cerver->web_sockets->mutex);
 		http_cerver->web_sockets->broadcast_timeout = broadcast_timeout ?
-			broadcast_timeout : HTTP_WEB_SOCKET_DEFAULT_BROADCAST_TIMEOUT;
+			broadcast_timeout : CERVER_HTTP_WEB_SOCKET_DEFAULT_BROADCAST_TIMEOUT;
 		(void) pthread_mutex_unlock (&http_cerver->web_sockets->mutex);
 	}
 
@@ -248,7 +248,7 @@ void http_cerver_set_web_socket_broadcast_timeout_milliseconds (
 
 // returns the index of the room in the connection, -1 when it is not in it
 // the mutex of the registry must be held
-static int http_web_socket_room_find (const HttpWebSocket *web_socket, const char *room) {
+static int cerver_http_web_socket_room_find (const CerverHttpWebSocket *web_socket, const char *room) {
 
 	int found = -1;
 
@@ -261,9 +261,9 @@ static int http_web_socket_room_find (const HttpWebSocket *web_socket, const cha
 }
 
 // the connection is in the room, or room is NULL
-static bool http_web_socket_room_matches (const HttpWebSocket *web_socket, const char *room) {
+static bool cerver_http_web_socket_room_matches (const CerverHttpWebSocket *web_socket, const char *room) {
 
-	return !room || (http_web_socket_room_find (web_socket, room) >= 0);
+	return !room || (cerver_http_web_socket_room_find (web_socket, room) >= 0);
 
 }
 
@@ -274,7 +274,7 @@ unsigned int http_cerver_web_socket_count (
 	unsigned int count = 0;
 
 	if (http_cerver && http_cerver->web_sockets) {
-		HttpWebSocketRegistry *registry = http_cerver->web_sockets;
+		CerverHttpWebSocketRegistry *registry = http_cerver->web_sockets;
 		(void) pthread_mutex_lock (&registry->mutex);
 
 		if (!room) {
@@ -282,8 +282,8 @@ unsigned int http_cerver_web_socket_count (
 		}
 
 		else {
-			for (HttpWebSocket *web_socket = registry->first; web_socket; web_socket = web_socket->next) {
-				if (http_web_socket_room_matches (web_socket, room)) count += 1;
+			for (CerverHttpWebSocket *web_socket = registry->first; web_socket; web_socket = web_socket->next) {
+				if (cerver_http_web_socket_room_matches (web_socket, room)) count += 1;
 			}
 		}
 
@@ -295,8 +295,8 @@ unsigned int http_cerver_web_socket_count (
 }
 
 // the counters of the registry are read one by one, like its metrics
-static void http_web_socket_registry_stats (
-	HttpWebSocketRegistry *registry, HttpWebSocketStats *stats
+static void cerver_http_web_socket_registry_stats (
+	CerverHttpWebSocketRegistry *registry, CerverHttpWebSocketStats *stats
 ) {
 
 	(void) pthread_mutex_lock (&registry->mutex);
@@ -306,7 +306,7 @@ static void http_web_socket_registry_stats (
 	stats->n_opened = CERVER_STATS_GET (registry->n_opened);
 	stats->n_closed = CERVER_STATS_GET (registry->n_closed);
 
-	for (unsigned int i = 0; i < HTTP_WEB_SOCKET_REJECTIONS; i++) {
+	for (unsigned int i = 0; i < CERVER_HTTP_WEB_SOCKET_REJECTIONS; i++) {
 		stats->n_rejected[i] = CERVER_STATS_GET (registry->n_rejected[i]);
 	}
 
@@ -318,7 +318,7 @@ static void http_web_socket_registry_stats (
 	stats->n_slow = CERVER_STATS_GET (registry->n_slow);
 	stats->n_errors = CERVER_STATS_GET (registry->n_errors);
 
-	for (unsigned int i = 0; i < HTTP_WEB_SOCKET_CLOSE_CODES_SIZE; i++) {
+	for (unsigned int i = 0; i < CERVER_HTTP_WEB_SOCKET_CLOSE_CODES_SIZE; i++) {
 		stats->n_closes[i] = CERVER_STATS_GET (registry->n_closes[i]);
 	}
 
@@ -327,15 +327,15 @@ static void http_web_socket_registry_stats (
 }
 
 u8 http_cerver_web_socket_get_stats (
-	const HttpCerver *http_cerver, HttpWebSocketStats *stats
+	const HttpCerver *http_cerver, CerverHttpWebSocketStats *stats
 ) {
 
 	u8 retval = 1;
 
 	if (http_cerver && http_cerver->web_sockets && stats) {
-		(void) memset (stats, 0, sizeof (HttpWebSocketStats));
+		(void) memset (stats, 0, sizeof (CerverHttpWebSocketStats));
 
-		http_web_socket_registry_stats (http_cerver->web_sockets, stats);
+		cerver_http_web_socket_registry_stats (http_cerver->web_sockets, stats);
 
 		retval = 0;
 	}
@@ -344,14 +344,14 @@ u8 http_cerver_web_socket_get_stats (
 
 }
 
-u8 http_web_socket_get_stats (
-	const HttpWebSocket *web_socket, HttpWebSocketStats *stats
+u8 cerver_http_web_socket_get_stats (
+	const CerverHttpWebSocket *web_socket, CerverHttpWebSocketStats *stats
 ) {
 
 	u8 retval = 1;
 
 	if (web_socket && stats) {
-		(void) memset (stats, 0, sizeof (HttpWebSocketStats));
+		(void) memset (stats, 0, sizeof (CerverHttpWebSocketStats));
 
 		stats->n_messages_received = __atomic_load_n (&web_socket->n_messages_received, __ATOMIC_SEQ_CST);
 		stats->n_messages_sent = __atomic_load_n (&web_socket->n_messages_sent, __ATOMIC_SEQ_CST);
@@ -365,29 +365,29 @@ u8 http_web_socket_get_stats (
 
 }
 
-static HttpWebSocketRegistry *http_web_socket_registry_of (const HttpWebSocket *web_socket) {
+static CerverHttpWebSocketRegistry *cerver_http_web_socket_registry_of (const CerverHttpWebSocket *web_socket) {
 
 	return (web_socket && web_socket->http_cerver) ? web_socket->http_cerver->web_sockets : NULL;
 
 }
 
-u8 http_web_socket_join (HttpWebSocket *web_socket, const char *room) {
+u8 cerver_http_web_socket_join (CerverHttpWebSocket *web_socket, const char *room) {
 
 	u8 retval = 1;
 
-	HttpWebSocketRegistry *registry = http_web_socket_registry_of (web_socket);
-	if (registry && room && (strlen (room) < HTTP_WEB_SOCKET_ROOM_NAME_SIZE)) {
+	CerverHttpWebSocketRegistry *registry = cerver_http_web_socket_registry_of (web_socket);
+	if (registry && room && (strlen (room) < CERVER_HTTP_WEB_SOCKET_ROOM_NAME_SIZE)) {
 		(void) pthread_mutex_lock (&registry->mutex);
 
 		if (!web_socket->registered) {
 			retval = 1;
 		}
 
-		else if (http_web_socket_room_find (web_socket, room) >= 0) {
+		else if (cerver_http_web_socket_room_find (web_socket, room) >= 0) {
 			retval = 0;
 		}
 
-		else if (web_socket->n_rooms < HTTP_WEB_SOCKET_MAX_ROOMS) {
+		else if (web_socket->n_rooms < CERVER_HTTP_WEB_SOCKET_MAX_ROOMS) {
 			(void) strcpy (web_socket->rooms[web_socket->n_rooms], room);
 			web_socket->n_rooms += 1;
 			retval = 0;
@@ -400,22 +400,22 @@ u8 http_web_socket_join (HttpWebSocket *web_socket, const char *room) {
 
 }
 
-u8 http_web_socket_leave (HttpWebSocket *web_socket, const char *room) {
+u8 cerver_http_web_socket_leave (CerverHttpWebSocket *web_socket, const char *room) {
 
 	u8 retval = 1;
 
-	HttpWebSocketRegistry *registry = http_web_socket_registry_of (web_socket);
+	CerverHttpWebSocketRegistry *registry = cerver_http_web_socket_registry_of (web_socket);
 	if (registry && room) {
 		(void) pthread_mutex_lock (&registry->mutex);
 
-		const int found = http_web_socket_room_find (web_socket, room);
+		const int found = cerver_http_web_socket_room_find (web_socket, room);
 		if (found >= 0) {
 			// the last room takes its place
 			web_socket->n_rooms -= 1;
 			if ((unsigned int) found != web_socket->n_rooms) {
 				(void) memcpy (
 					web_socket->rooms[found], web_socket->rooms[web_socket->n_rooms],
-					HTTP_WEB_SOCKET_ROOM_NAME_SIZE
+					CERVER_HTTP_WEB_SOCKET_ROOM_NAME_SIZE
 				);
 			}
 
@@ -429,14 +429,14 @@ u8 http_web_socket_leave (HttpWebSocket *web_socket, const char *room) {
 
 }
 
-bool http_web_socket_in_room (HttpWebSocket *web_socket, const char *room) {
+bool cerver_http_web_socket_in_room (CerverHttpWebSocket *web_socket, const char *room) {
 
 	bool in_room = false;
 
-	HttpWebSocketRegistry *registry = http_web_socket_registry_of (web_socket);
+	CerverHttpWebSocketRegistry *registry = cerver_http_web_socket_registry_of (web_socket);
 	if (registry && room) {
 		(void) pthread_mutex_lock (&registry->mutex);
-		in_room = http_web_socket_room_find (web_socket, room) >= 0;
+		in_room = cerver_http_web_socket_room_find (web_socket, room) >= 0;
 		(void) pthread_mutex_unlock (&registry->mutex);
 	}
 
@@ -446,13 +446,13 @@ bool http_web_socket_in_room (HttpWebSocket *web_socket, const char *room) {
 
 // the connections that match, each one with a reference,
 // the caller releases them and frees the array
-static HttpWebSocket **http_web_socket_registry_snapshot (
-	HttpWebSocketRegistry *registry, const char *room,
-	const HttpEndpoint *endpoint, const HttpWebSocket *except,
+static CerverHttpWebSocket **cerver_http_web_socket_registry_snapshot (
+	CerverHttpWebSocketRegistry *registry, const char *room,
+	const HttpEndpoint *endpoint, const CerverHttpWebSocket *except,
 	unsigned int *n_connections, unsigned int *timeout
 ) {
 
-	HttpWebSocket **connections = NULL;
+	CerverHttpWebSocket **connections = NULL;
 	*n_connections = 0;
 
 	(void) pthread_mutex_lock (&registry->mutex);
@@ -460,17 +460,17 @@ static HttpWebSocket **http_web_socket_registry_snapshot (
 	*timeout = registry->broadcast_timeout;
 
 	if (registry->count) {
-		connections = (HttpWebSocket **) malloc (registry->count * sizeof (HttpWebSocket *));
+		connections = (CerverHttpWebSocket **) malloc (registry->count * sizeof (CerverHttpWebSocket *));
 	}
 
 	if (connections) {
-		for (HttpWebSocket *web_socket = registry->first; web_socket; web_socket = web_socket->next) {
+		for (CerverHttpWebSocket *web_socket = registry->first; web_socket; web_socket = web_socket->next) {
 			if (
 				(web_socket != except)
 				&& (!endpoint || (web_socket->endpoint == endpoint))
-				&& http_web_socket_room_matches (web_socket, room)
+				&& cerver_http_web_socket_room_matches (web_socket, room)
 			) {
-				connections[*n_connections] = http_web_socket_retain (web_socket);
+				connections[*n_connections] = cerver_http_web_socket_retain (web_socket);
 				*n_connections += 1;
 			}
 		}
@@ -483,18 +483,18 @@ static HttpWebSocket **http_web_socket_registry_snapshot (
 }
 
 // sends the message to every connection of the snapshot, and releases them
-static unsigned int http_web_socket_registry_send (
-	HttpWebSocket **connections, const unsigned int n_connections,
-	const HttpWebSocketOpcode type, const void *data, const size_t size,
+static unsigned int cerver_http_web_socket_registry_send (
+	CerverHttpWebSocket **connections, const unsigned int n_connections,
+	const CerverHttpWebSocketOpcode type, const void *data, const size_t size,
 	const unsigned int timeout
 ) {
 
 	unsigned int sent = 0;
 
 	for (unsigned int i = 0; i < n_connections; i++) {
-		if (!http_web_socket_send_timeout (connections[i], type, data, size, timeout)) sent += 1;
+		if (!cerver_http_web_socket_send_timeout (connections[i], type, data, size, timeout)) sent += 1;
 
-		http_web_socket_release (connections[i]);
+		cerver_http_web_socket_release (connections[i]);
 	}
 
 	free (connections);
@@ -503,10 +503,10 @@ static unsigned int http_web_socket_registry_send (
 
 }
 
-static unsigned int http_web_socket_registry_broadcast (
+static unsigned int cerver_http_web_socket_registry_broadcast (
 	HttpCerver *http_cerver, const char *room,
-	const HttpEndpoint *endpoint, const HttpWebSocket *except,
-	const HttpWebSocketOpcode type, const void *data, const size_t size
+	const HttpEndpoint *endpoint, const CerverHttpWebSocket *except,
+	const CerverHttpWebSocketOpcode type, const void *data, const size_t size
 ) {
 
 	unsigned int sent = 0;
@@ -514,11 +514,11 @@ static unsigned int http_web_socket_registry_broadcast (
 	if (http_cerver && http_cerver->web_sockets && (data || !size)) {
 		unsigned int n_connections = 0;
 		unsigned int timeout = 0;
-		HttpWebSocket **connections = http_web_socket_registry_snapshot (
+		CerverHttpWebSocket **connections = cerver_http_web_socket_registry_snapshot (
 			http_cerver->web_sockets, room, endpoint, except, &n_connections, &timeout
 		);
 
-		sent = http_web_socket_registry_send (connections, n_connections, type, data, size, timeout);
+		sent = cerver_http_web_socket_registry_send (connections, n_connections, type, data, size, timeout);
 	}
 
 	return sent;
@@ -526,39 +526,39 @@ static unsigned int http_web_socket_registry_broadcast (
 }
 
 unsigned int http_cerver_web_socket_broadcast (
-	HttpCerver *http_cerver, const char *room, const HttpWebSocket *except,
-	const HttpWebSocketOpcode type, const void *data, const size_t size
+	HttpCerver *http_cerver, const char *room, const CerverHttpWebSocket *except,
+	const CerverHttpWebSocketOpcode type, const void *data, const size_t size
 ) {
 
-	return http_web_socket_registry_broadcast (http_cerver, room, NULL, except, type, data, size);
+	return cerver_http_web_socket_registry_broadcast (http_cerver, room, NULL, except, type, data, size);
 
 }
 
 unsigned int http_endpoint_web_socket_broadcast (
 	HttpCerver *http_cerver, const HttpEndpoint *endpoint,
-	const HttpWebSocketOpcode type, const void *data, const size_t size
+	const CerverHttpWebSocketOpcode type, const void *data, const size_t size
 ) {
 
 	return endpoint ?
-		http_web_socket_registry_broadcast (http_cerver, NULL, endpoint, NULL, type, data, size) : 0;
+		cerver_http_web_socket_registry_broadcast (http_cerver, NULL, endpoint, NULL, type, data, size) : 0;
 
 }
 
 void http_cerver_web_socket_for_each (
 	HttpCerver *http_cerver, const char *room,
-	void (*method)(HttpWebSocket *web_socket, void *args), void *args
+	void (*method)(CerverHttpWebSocket *web_socket, void *args), void *args
 ) {
 
 	if (http_cerver && http_cerver->web_sockets && method) {
 		unsigned int n_connections = 0;
 		unsigned int timeout = 0;
-		HttpWebSocket **connections = http_web_socket_registry_snapshot (
+		CerverHttpWebSocket **connections = cerver_http_web_socket_registry_snapshot (
 			http_cerver->web_sockets, room, NULL, NULL, &n_connections, &timeout
 		);
 
 		for (unsigned int i = 0; i < n_connections; i++) {
 			method (connections[i], args);
-			http_web_socket_release (connections[i]);
+			cerver_http_web_socket_release (connections[i]);
 		}
 
 		free (connections);

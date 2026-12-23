@@ -490,8 +490,8 @@ static void cerver_drain_web_sockets (Cerver *cerver, const bool abort) {
 
 	HttpCerver *http_cerver = (HttpCerver *) cerver->cerver_data;
 	if (http_cerver && http_cerver->web_sockets) {
-		if (abort) http_web_socket_registry_abort (http_cerver->web_sockets);
-		else http_web_socket_registry_go_away (http_cerver->web_sockets);
+		if (abort) cerver_http_web_socket_registry_abort (http_cerver->web_sockets);
+		else cerver_http_web_socket_registry_go_away (http_cerver->web_sockets);
 	}
 
 }

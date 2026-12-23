@@ -94,7 +94,7 @@ static void test_tree_handler (CerverHttpContext *context) {
 
 static void test_tree_web_socket_message (
 	struct _HttpWebSocket *web_socket,
-	HttpWebSocketOpcode type, const void *data, size_t size
+	CerverHttpWebSocketOpcode type, const void *data, size_t size
 ) {
 
 	(void) web_socket;
@@ -957,8 +957,8 @@ static void test_tree_json (void) {
 	test_check_ptr (internal);
 	cerver_http_endpoint_set_auth (internal, HTTP_ROUTE_AUTH_TYPE_NONE);
 
-	HttpWebSocketHandlers handlers;
-	(void) memset (&handlers, 0, sizeof (HttpWebSocketHandlers));
+	CerverHttpWebSocketHandlers handlers;
+	(void) memset (&handlers, 0, sizeof (CerverHttpWebSocketHandlers));
 	handlers.on_message = test_tree_web_socket_message;
 
 	HttpEndpoint *socket = cerver_http_group_web_socket_add (api, "socket", &handlers);

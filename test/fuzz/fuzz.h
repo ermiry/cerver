@@ -63,7 +63,7 @@ static void fuzz_ok_handler (CerverHttpContext *context) {
 
 }
 
-static const HttpWebSocketHandlers fuzz_web_socket_handlers = {
+static const CerverHttpWebSocketHandlers fuzz_web_socket_handlers = {
 	NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL
 };
 

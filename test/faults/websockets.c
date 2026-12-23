@@ -63,7 +63,7 @@ typedef struct FaultsTestState {
 
 static FaultsTestState state;
 
-static void faults_test_on_open (HttpWebSocket *web_socket) {
+static void faults_test_on_open (CerverHttpWebSocket *web_socket) {
 
 	(void) web_socket;
 
@@ -72,7 +72,7 @@ static void faults_test_on_open (HttpWebSocket *web_socket) {
 }
 
 static void faults_test_on_close (
-	HttpWebSocket *web_socket, u16 code, const char *reason, size_t length
+	CerverHttpWebSocket *web_socket, u16 code, const char *reason, size_t length
 ) {
 
 	(void) web_socket;
@@ -84,7 +84,7 @@ static void faults_test_on_close (
 
 }
 
-static void faults_test_on_error (HttpWebSocket *web_socket, HttpWebSocketError error) {
+static void faults_test_on_error (CerverHttpWebSocket *web_socket, CerverHttpWebSocketError error) {
 
 	(void) web_socket;
 
@@ -93,7 +93,7 @@ static void faults_test_on_error (HttpWebSocket *web_socket, HttpWebSocketError 
 
 }
 
-static const HttpWebSocketHandlers faults_test_handlers = {
+static const CerverHttpWebSocketHandlers faults_test_handlers = {
 	NULL, faults_test_on_open, NULL, NULL,
 	NULL, NULL, faults_test_on_close, faults_test_on_error
 };
@@ -162,7 +162,7 @@ static void faults_test_fake_request (const int fd, char *accept) {
 	const char *key = strstr (request, faults_test_key_header);
 	test_check_ptr (key);
 	key += strlen (faults_test_key_header);
-	test_check_true (http_web_socket_accept_compute (key, HTTP_WEB_SOCKET_KEY_LENGTH, accept));
+	test_check_true (cerver_http_web_socket_accept_compute (key, CERVER_HTTP_WEB_SOCKET_KEY_LENGTH, accept));
 
 }
 
@@ -179,7 +179,7 @@ static void faults_test_fake_respond (const FaultsTestFake *fake, const int fd, 
 		char payload[FAULTS_TEST_EARLY_PAYLOAD];
 		(void) memset (payload, FAULTS_TEST_EARLY_CHARACTER, FAULTS_TEST_EARLY_PAYLOAD);
 		length += (int) raw_frame (
-			(u8 *) response + length, true, false, HTTP_WEB_SOCKET_OPCODE_TEXT,
+			(u8 *) response + length, true, false, CERVER_HTTP_WEB_SOCKET_OPCODE_TEXT,
 			payload, FAULTS_TEST_EARLY_PAYLOAD, false
 		);
 	}
@@ -207,7 +207,7 @@ static void *faults_test_fake_thread (void *fake_ptr) {
 
 	const int fd = accept (fake->listener, NULL, NULL);
 	if (fd >= 0) {
-		char accept_value[HTTP_WEB_SOCKET_ACCEPT_SIZE];
+		char accept_value[CERVER_HTTP_WEB_SOCKET_ACCEPT_SIZE];
 		faults_test_fake_request (fd, accept_value);
 		faults_test_fake_respond (fake, fd, accept_value);
 		faults_test_fake_wait_end (fd);
@@ -236,9 +236,9 @@ static void faults_test_fake_stop (FaultsTestFake *fake) {
 
 }
 
-static HttpWebSocketClient *faults_test_client (const u16 port) {
+static CerverHttpWebSocketClient *faults_test_client (const u16 port) {
 
-	HttpWebSocketClient *client = http_web_socket_client_create ();
+	CerverHttpWebSocketClient *client = cerver_http_web_socket_client_create ();
 	test_check_ptr (client);
 
 	const char *address = test_address ();
@@ -250,10 +250,10 @@ static HttpWebSocketClient *faults_test_client (const u16 port) {
 		address, (unsigned int) port
 	);
 
-	test_check_unsigned_eq (http_web_socket_client_set_url (client, url), 0, NULL);
+	test_check_unsigned_eq (cerver_http_web_socket_client_set_url (client, url), 0, NULL);
 
-	http_web_socket_client_set_handlers (client, &faults_test_handlers);
-	http_web_socket_client_set_timeouts_milliseconds (client, FAULTS_TEST_TIMEOUT, FAULTS_TEST_TIMEOUT);
+	cerver_http_web_socket_client_set_handlers (client, &faults_test_handlers);
+	cerver_http_web_socket_client_set_timeouts_milliseconds (client, FAULTS_TEST_TIMEOUT, FAULTS_TEST_TIMEOUT);
 
 	return client;
 
@@ -272,23 +272,23 @@ static void test_client_early_frames_without_memory (void) {
 	FaultsTestFake fake;
 	faults_test_fake_start (&fake, true);
 
-	HttpWebSocketClient *client = faults_test_client (fake.port);
+	CerverHttpWebSocketClient *client = faults_test_client (fake.port);
 
 	const unsigned int triggered = faults_triggered (FAULTS_FUNCTION_MALLOC);
 	faults_arm (FAULTS_FUNCTION_MALLOC, true, FAULTS_TEST_EARLY_FRAME);
-	const u8 result = http_web_socket_client_connect (client);
+	const u8 result = cerver_http_web_socket_client_connect (client);
 	faults_disarm (FAULTS_FUNCTION_MALLOC);
 
 	test_check_unsigned_eq (faults_triggered (FAULTS_FUNCTION_MALLOC), triggered + 1, NULL);
 	test_check_unsigned_eq (result, 1, "the attempt lost the frames that came with the response");
 	test_check_unsigned_eq (
-		__atomic_load_n (&state.last_error, __ATOMIC_SEQ_CST), HTTP_WEB_SOCKET_ERROR_MEMORY, NULL
+		__atomic_load_n (&state.last_error, __ATOMIC_SEQ_CST), CERVER_HTTP_WEB_SOCKET_ERROR_MEMORY, NULL
 	);
 
-	test_check_unsigned_eq (http_web_socket_client_get_connections (client), 0, NULL);
+	test_check_unsigned_eq (cerver_http_web_socket_client_get_connections (client), 0, NULL);
 	test_check_unsigned_eq (__atomic_load_n (&state.opened, __ATOMIC_SEQ_CST), 0, NULL);
 
-	http_web_socket_client_delete (client);
+	cerver_http_web_socket_client_delete (client);
 	faults_test_fake_stop (&fake);
 
 }
@@ -302,23 +302,23 @@ static void test_client_thread_not_created (void) {
 	FaultsTestFake fake;
 	faults_test_fake_start (&fake, false);
 
-	HttpWebSocketClient *client = faults_test_client (fake.port);
+	CerverHttpWebSocketClient *client = faults_test_client (fake.port);
 
 	const unsigned int triggered = faults_triggered (FAULTS_FUNCTION_THREAD);
 	faults_arm (FAULTS_FUNCTION_THREAD, true, FAULTS_ANY_SIZE);
-	const u8 result = http_web_socket_client_connect (client);
+	const u8 result = cerver_http_web_socket_client_connect (client);
 	faults_disarm (FAULTS_FUNCTION_THREAD);
 
 	test_check_unsigned_eq (faults_triggered (FAULTS_FUNCTION_THREAD), triggered + 1, NULL);
 	test_check_unsigned_eq (result, 1, NULL);
 	test_check_unsigned_eq (
-		__atomic_load_n (&state.last_error, __ATOMIC_SEQ_CST), HTTP_WEB_SOCKET_ERROR_MEMORY, NULL
+		__atomic_load_n (&state.last_error, __ATOMIC_SEQ_CST), CERVER_HTTP_WEB_SOCKET_ERROR_MEMORY, NULL
 	);
 
-	test_check_unsigned_eq (http_web_socket_client_get_connections (client), 0, "the abandoned connection was counted");
+	test_check_unsigned_eq (cerver_http_web_socket_client_get_connections (client), 0, "the abandoned connection was counted");
 	test_check_unsigned_eq (__atomic_load_n (&state.closed, __ATOMIC_SEQ_CST), 1, NULL);
 
-	http_web_socket_client_delete (client);
+	cerver_http_web_socket_client_delete (client);
 	faults_test_fake_stop (&fake);
 
 }
@@ -401,7 +401,7 @@ static unsigned int faults_test_server_fds (void) {
 
 static u64 faults_test_server_connections (const FaultsTestServer *server) {
 
-	HttpWebSocketStats stats;
+	CerverHttpWebSocketStats stats;
 	test_check_unsigned_eq (http_cerver_web_socket_get_stats (server->http_cerver, &stats), 0, NULL);
 
 	return stats.n_connections;
@@ -461,7 +461,7 @@ static void test_server_thread_not_created (void) {
 	test_check_unsigned_eq (test_wait_counter (&state.opened, 1, TEST_WAIT_SECONDS), 1, NULL);
 	test_check_unsigned_eq (faults_test_server_wait_connections (&server, 1), 1, NULL);
 
-	raw_send_close (next, HTTP_WEB_SOCKET_CLOSE_NORMAL, NULL);
+	raw_send_close (next, CERVER_HTTP_WEB_SOCKET_CLOSE_NORMAL, NULL);
 	test_check_unsigned_eq (test_wait_counter (&state.closed, 1, TEST_WAIT_SECONDS), 1, NULL);
 	(void) close (next);
 

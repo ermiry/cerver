@@ -1533,7 +1533,7 @@ static void http_response_extra_connection (
 		http_response_extra_connection_add (http_receive, message);
 	}
 
-	else if (http_web_socket_header_has_token (value, value_length, HTTP_RESPONSE_CONNECTION_CLOSE)) {
+	else if (cerver_http_web_socket_header_has_token (value, value_length, HTTP_RESPONSE_CONNECTION_CLOSE)) {
 		((HttpReceive *) http_receive)->keep_alive = false;
 	}
 

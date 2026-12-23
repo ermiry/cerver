@@ -388,7 +388,7 @@ struct _HttpRouteSettings {
 	HttpMiddlewares middlewares;
 
 	/** @brief The settings of the connections of a WebSocket endpoint (HTTP_ROUTE_MODIFIER_WEB_SOCKET), each one inherited on its own. */
-	HttpWebSocketSettings web_socket;
+	CerverHttpWebSocketSettings web_socket;
 
 };
 

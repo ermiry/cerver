@@ -37,14 +37,14 @@ static void end (int dummy) {
 }
 
 static void autobahn_on_message (
-	HttpWebSocket *web_socket, HttpWebSocketOpcode type, const void *data, size_t size
+	CerverHttpWebSocket *web_socket, CerverHttpWebSocketOpcode type, const void *data, size_t size
 ) {
 
-	(void) http_web_socket_send (web_socket, type, data, size);
+	(void) cerver_http_web_socket_send (web_socket, type, data, size);
 
 }
 
-static const HttpWebSocketHandlers autobahn_handlers = {
+static const CerverHttpWebSocketHandlers autobahn_handlers = {
 	NULL, NULL, autobahn_on_message, NULL, NULL, NULL, NULL, NULL
 };
 

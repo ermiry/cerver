@@ -39,7 +39,7 @@ static int fuzz_frame_touch (const u8 *payload, const size_t size) {
 
 }
 
-static int fuzz_frame_on_message (void *data, HttpWebSocketOpcode type, const u8 *payload, size_t size) {
+static int fuzz_frame_on_message (void *data, CerverHttpWebSocketOpcode type, const u8 *payload, size_t size) {
 
 	(void) data;
 	(void) type;
@@ -49,7 +49,7 @@ static int fuzz_frame_on_message (void *data, HttpWebSocketOpcode type, const u8
 }
 
 static int fuzz_frame_on_fragment (
-	void *data, HttpWebSocketOpcode type,
+	void *data, CerverHttpWebSocketOpcode type,
 	const u8 *payload, size_t size, bool first, bool last
 ) {
 
@@ -79,36 +79,36 @@ static int fuzz_frame_on_close (void *data, u16 code, const char *reason, size_t
 
 }
 
-static const HttpWebSocketReceiverHandlers fuzz_frame_handlers = {
+static const CerverHttpWebSocketReceiverHandlers fuzz_frame_handlers = {
 	fuzz_frame_on_message, NULL, fuzz_frame_on_control, fuzz_frame_on_control, fuzz_frame_on_close
 };
 
-static const HttpWebSocketReceiverHandlers fuzz_frame_stream_handlers = {
+static const CerverHttpWebSocketReceiverHandlers fuzz_frame_stream_handlers = {
 	fuzz_frame_on_message, fuzz_frame_on_fragment, fuzz_frame_on_control, fuzz_frame_on_control, fuzz_frame_on_close
 };
 
 // the compression of the connection with the parameters of the second byte of the input,
 // only the one of 15 bits that keeps its context was fuzzed
-static HttpWebSocketDeflate *fuzz_frame_deflate (const HttpWebSocketRole role, const u8 negotiated) {
+static CerverHttpWebSocketDeflate *fuzz_frame_deflate (const CerverHttpWebSocketRole role, const u8 negotiated) {
 
-	HttpWebSocketDeflateOptions options;
-	http_web_socket_deflate_options_init (&options);
+	CerverHttpWebSocketDeflateOptions options;
+	cerver_http_web_socket_deflate_options_init (&options);
 	options.enabled = true;
 
 	const u8 window_bits = (u8) (
-		HTTP_WEB_SOCKET_DEFLATE_MIN_WINDOW_BITS + ((negotiated >> FUZZ_FRAME_WINDOW_SHIFT) & FUZZ_FRAME_WINDOW_BITS)
+		CERVER_HTTP_WEB_SOCKET_DEFLATE_MIN_WINDOW_BITS + ((negotiated >> FUZZ_FRAME_WINDOW_SHIFT) & FUZZ_FRAME_WINDOW_BITS)
 	);
 
 	const bool reset = (negotiated & FUZZ_FRAME_RESET_BIT) != 0;
 
-	HttpWebSocketDeflateParameters parameters;
-	(void) memset (&parameters, 0, sizeof (HttpWebSocketDeflateParameters));
+	CerverHttpWebSocketDeflateParameters parameters;
+	(void) memset (&parameters, 0, sizeof (CerverHttpWebSocketDeflateParameters));
 	parameters.server_max_window_bits = window_bits;
 	parameters.client_max_window_bits = window_bits;
 	parameters.server_no_context_takeover = reset;
 	parameters.client_no_context_takeover = reset;
 
-	return http_web_socket_deflate_create (role, &parameters, &options);
+	return cerver_http_web_socket_deflate_create (role, &parameters, &options);
 
 }
 
@@ -118,21 +118,21 @@ int LLVMFuzzerTestOneInput (const uint8_t *data, size_t size) {
 
 	const u8 selector = data[0];
 	const size_t piece = (size_t) (selector & FUZZ_FRAME_PIECE_BITS) + 1;
-	const HttpWebSocketRole role = (selector & FUZZ_FRAME_CLIENT_BIT) ?
-		HTTP_WEB_SOCKET_ROLE_CLIENT : HTTP_WEB_SOCKET_ROLE_SERVER;
+	const CerverHttpWebSocketRole role = (selector & FUZZ_FRAME_CLIENT_BIT) ?
+		CERVER_HTTP_WEB_SOCKET_ROLE_CLIENT : CERVER_HTTP_WEB_SOCKET_ROLE_SERVER;
 
-	HttpWebSocketDeflate *deflate = (selector & FUZZ_FRAME_DEFLATE_BIT) ? fuzz_frame_deflate (role, data[1]) : NULL;
+	CerverHttpWebSocketDeflate *deflate = (selector & FUZZ_FRAME_DEFLATE_BIT) ? fuzz_frame_deflate (role, data[1]) : NULL;
 
-	HttpWebSocketReceiver receiver;
-	http_web_socket_receiver_init (
+	CerverHttpWebSocketReceiver receiver;
+	cerver_http_web_socket_receiver_init (
 		&receiver, role, FUZZ_FRAME_MAX_MESSAGE, FUZZ_FRAME_MAX_MESSAGE, deflate,
 		(selector & FUZZ_FRAME_STREAM_BIT) ? &fuzz_frame_stream_handlers : &fuzz_frame_handlers, NULL
 	);
 
 	// each piece is copied to a buffer of its exact size, the receiver unmasks it in place
 	size_t position = FUZZ_FRAME_HEADER_SIZE;
-	HttpWebSocketReceiveResult result = HTTP_WEB_SOCKET_RECEIVE_CONTINUE;
-	while ((position < size) && (result == HTTP_WEB_SOCKET_RECEIVE_CONTINUE)) {
+	CerverHttpWebSocketReceiveResult result = CERVER_HTTP_WEB_SOCKET_RECEIVE_CONTINUE;
+	while ((position < size) && (result == CERVER_HTTP_WEB_SOCKET_RECEIVE_CONTINUE)) {
 		const size_t length = ((size - position) < piece) ? (size - position) : piece;
 
 		u8 *buffer = (u8 *) malloc (length);
@@ -140,14 +140,14 @@ int LLVMFuzzerTestOneInput (const uint8_t *data, size_t size) {
 		(void) memcpy (buffer, data + position, length);
 
 		size_t parsed = 0;
-		result = http_web_socket_receiver_execute (&receiver, buffer, length, &parsed);
+		result = cerver_http_web_socket_receiver_execute (&receiver, buffer, length, &parsed);
 		free (buffer);
 
 		position += length;
 	}
 
-	http_web_socket_receiver_end (&receiver);
-	http_web_socket_deflate_delete (deflate);
+	cerver_http_web_socket_receiver_end (&receiver);
+	cerver_http_web_socket_deflate_delete (deflate);
 
 	return 0;
 

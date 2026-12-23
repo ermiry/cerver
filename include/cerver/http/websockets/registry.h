@@ -29,16 +29,16 @@
  */
 
 /** @brief The default most WebSocket connections of an HTTP cerver; an upgrade above it is answered with 503. */
-#define HTTP_WEB_SOCKET_DEFAULT_MAX_CONNECTIONS			(1 << 10)
+#define CERVER_HTTP_WEB_SOCKET_DEFAULT_MAX_CONNECTIONS			(1 << 10)
 
 /** @brief The default milliseconds that a broadcast waits for each connection; a slower one fails. */
-#define HTTP_WEB_SOCKET_DEFAULT_BROADCAST_TIMEOUT		(1 << 8)
+#define CERVER_HTTP_WEB_SOCKET_DEFAULT_BROADCAST_TIMEOUT		(1 << 8)
 
 /** @brief The first close code that is counted on its own; the codes from 1000 to 1015 are counted one by one, the others together. */
-#define HTTP_WEB_SOCKET_CLOSE_CODES_FIRST				1000
+#define CERVER_HTTP_WEB_SOCKET_CLOSE_CODES_FIRST				1000
 
 /** @brief The number of close codes that are counted on their own. */
-#define HTTP_WEB_SOCKET_CLOSE_CODES_SIZE				16
+#define CERVER_HTTP_WEB_SOCKET_CLOSE_CODES_SIZE				16
 
 #ifdef __cplusplus
 extern "C" {
@@ -51,7 +51,7 @@ struct _HttpEndpoint;
  * @brief The X-macro table of the reasons why an upgrade was rejected: the number, the name, the string and the
  * description (with the status) of each one.
  */
-#define HTTP_WEB_SOCKET_REJECTION_MAP(XX)																		\
+#define CERVER_HTTP_WEB_SOCKET_REJECTION_MAP(XX)																		\
 	XX(0,	VERSION,		Version,		The Sec-WebSocket-Version was not 13 (426))						\
 	XX(1,	BAD_REQUEST,	Bad Request,	The request of the upgrade was not valid (400))					\
 	XX(2,	UPGRADE,		Upgrade,		The request had no upgrade to WebSocket (426))					\
@@ -60,34 +60,34 @@ struct _HttpEndpoint;
 	XX(5,	APPLICATION,	Application,	on_upgrade () rejected it)
 
 /**
- * @brief The reason why an upgrade was rejected, one `HTTP_WEB_SOCKET_REJECTION_<name>` for each row of
- * #HTTP_WEB_SOCKET_REJECTION_MAP.
+ * @brief The reason why an upgrade was rejected, one `CERVER_HTTP_WEB_SOCKET_REJECTION_<name>` for each row of
+ * #CERVER_HTTP_WEB_SOCKET_REJECTION_MAP.
  */
-typedef enum HttpWebSocketRejection {
+typedef enum CerverHttpWebSocketRejection {
 
-	#define XX(num, name, string, description) HTTP_WEB_SOCKET_REJECTION_##name = num,
-	HTTP_WEB_SOCKET_REJECTION_MAP (XX)
+	#define XX(num, name, string, description) CERVER_HTTP_WEB_SOCKET_REJECTION_##name = num,
+	CERVER_HTTP_WEB_SOCKET_REJECTION_MAP (XX)
 	#undef XX
 
-} HttpWebSocketRejection;
+} CerverHttpWebSocketRejection;
 
 /** @brief The number of rejection reasons. */
-#define HTTP_WEB_SOCKET_REJECTIONS		6
+#define CERVER_HTTP_WEB_SOCKET_REJECTIONS		6
 
 /**
  * @brief Returns the string of a rejection reason.
  *
  * @param[in] rejection the reason
- * @return the string of its row in #HTTP_WEB_SOCKET_REJECTION_MAP, or "Undefined" for a value out of the table; a
+ * @return the string of its row in #CERVER_HTTP_WEB_SOCKET_REJECTION_MAP, or "Undefined" for a value out of the table; a
  * static string that must not be freed
  */
-CERVER_PUBLIC const char *http_web_socket_rejection_to_string (const HttpWebSocketRejection rejection);
+CERVER_PUBLIC const char *cerver_http_web_socket_rejection_to_string (const CerverHttpWebSocketRejection rejection);
 
 /**
  * @brief Sets the most WebSocket connections of an HTTP cerver.
  *
  * @param[in,out] http_cerver the HTTP cerver
- * @param[in] max_connections the connections, 0 for #HTTP_WEB_SOCKET_DEFAULT_MAX_CONNECTIONS (the default)
+ * @param[in] max_connections the connections, 0 for #CERVER_HTTP_WEB_SOCKET_DEFAULT_MAX_CONNECTIONS (the default)
  */
 CERVER_EXPORT void http_cerver_set_web_socket_max_connections (
 	struct _HttpCerver *http_cerver, const unsigned int max_connections
@@ -97,7 +97,7 @@ CERVER_EXPORT void http_cerver_set_web_socket_max_connections (
  * @brief Sets the milliseconds that a broadcast waits for each connection.
  *
  * @param[in,out] http_cerver the HTTP cerver
- * @param[in] broadcast_timeout the milliseconds, 0 for #HTTP_WEB_SOCKET_DEFAULT_BROADCAST_TIMEOUT (the default)
+ * @param[in] broadcast_timeout the milliseconds, 0 for #CERVER_HTTP_WEB_SOCKET_DEFAULT_BROADCAST_TIMEOUT (the default)
  */
 CERVER_EXPORT void http_cerver_set_web_socket_broadcast_timeout_milliseconds (
 	struct _HttpCerver *http_cerver, const unsigned int broadcast_timeout
@@ -117,7 +117,7 @@ CERVER_EXPORT unsigned int http_cerver_web_socket_count (
 /**
  * @brief A copy of the counters of the WebSocket connections of an HTTP cerver, the ones of its metrics.
  */
-typedef struct HttpWebSocketStats {
+typedef struct CerverHttpWebSocketStats {
 
 	/** @brief The connections that are open. */
 	u64 n_connections;
@@ -127,8 +127,8 @@ typedef struct HttpWebSocketStats {
 	/** @brief The connections that ended. */
 	u64 n_closed;
 
-	/** @brief The upgrades that were rejected, by their HttpWebSocketRejection. */
-	u64 n_rejected[HTTP_WEB_SOCKET_REJECTIONS];
+	/** @brief The upgrades that were rejected, by their CerverHttpWebSocketRejection. */
+	u64 n_rejected[CERVER_HTTP_WEB_SOCKET_REJECTIONS];
 
 	/** @brief The data messages that were received. */
 	u64 n_messages_received;
@@ -146,14 +146,14 @@ typedef struct HttpWebSocketStats {
 	u64 n_errors;
 
 	/**
-	 * @brief The connections that ended with each close code from #HTTP_WEB_SOCKET_CLOSE_CODES_FIRST (1006 without a
+	 * @brief The connections that ended with each close code from #CERVER_HTTP_WEB_SOCKET_CLOSE_CODES_FIRST (1006 without a
 	 * close).
 	 */
-	u64 n_closes[HTTP_WEB_SOCKET_CLOSE_CODES_SIZE];
+	u64 n_closes[CERVER_HTTP_WEB_SOCKET_CLOSE_CODES_SIZE];
 	/** @brief The connections that ended with any other close code. */
 	u64 n_closes_other;
 
-} HttpWebSocketStats;
+} CerverHttpWebSocketStats;
 
 /**
  * @brief Copies the stats of the WebSocket connections of an HTTP cerver.
@@ -164,7 +164,7 @@ typedef struct HttpWebSocketStats {
  * @retval 1 a NULL argument or a cerver without a registry
  */
 CERVER_EXPORT u8 http_cerver_web_socket_get_stats (
-	const struct _HttpCerver *http_cerver, HttpWebSocketStats *stats
+	const struct _HttpCerver *http_cerver, CerverHttpWebSocketStats *stats
 );
 
 /**
@@ -176,20 +176,20 @@ CERVER_EXPORT u8 http_cerver_web_socket_get_stats (
  * @retval 0 the stats were copied
  * @retval 1 a NULL argument
  */
-CERVER_EXPORT u8 http_web_socket_get_stats (
-	const HttpWebSocket *web_socket, HttpWebSocketStats *stats
+CERVER_EXPORT u8 cerver_http_web_socket_get_stats (
+	const CerverHttpWebSocket *web_socket, CerverHttpWebSocketStats *stats
 );
 
 /**
- * @brief Adds a connection to a room; a connection is in #HTTP_WEB_SOCKET_MAX_ROOMS rooms or less.
+ * @brief Adds a connection to a room; a connection is in #CERVER_HTTP_WEB_SOCKET_MAX_ROOMS rooms or less.
  *
  * @param[in,out] web_socket the connection of the server
- * @param[in] room the name, shorter than #HTTP_WEB_SOCKET_ROOM_NAME_SIZE
+ * @param[in] room the name, shorter than #CERVER_HTTP_WEB_SOCKET_ROOM_NAME_SIZE
  * @retval 0 the connection is in the room (also when it already was)
  * @retval 1 a NULL argument, a connection of a client or that is not registered, a name that is too long, or the
  * connection has its most rooms
  */
-CERVER_EXPORT u8 http_web_socket_join (HttpWebSocket *web_socket, const char *room);
+CERVER_EXPORT u8 cerver_http_web_socket_join (CerverHttpWebSocket *web_socket, const char *room);
 
 /**
  * @brief Removes a connection from a room.
@@ -199,7 +199,7 @@ CERVER_EXPORT u8 http_web_socket_join (HttpWebSocket *web_socket, const char *ro
  * @retval 0 the connection left the room
  * @retval 1 it was not in the room, or a NULL argument
  */
-CERVER_EXPORT u8 http_web_socket_leave (HttpWebSocket *web_socket, const char *room);
+CERVER_EXPORT u8 cerver_http_web_socket_leave (CerverHttpWebSocket *web_socket, const char *room);
 
 /**
  * @brief Returns whether a connection is in a room.
@@ -208,7 +208,7 @@ CERVER_EXPORT u8 http_web_socket_leave (HttpWebSocket *web_socket, const char *r
  * @param[in] room the name
  * @return true when the connection is in the room
  */
-CERVER_EXPORT bool http_web_socket_in_room (HttpWebSocket *web_socket, const char *room);
+CERVER_EXPORT bool cerver_http_web_socket_in_room (CerverHttpWebSocket *web_socket, const char *room);
 
 /**
  * @brief Sends a message to every connection of a room, or to every one, but one.
@@ -218,14 +218,14 @@ CERVER_EXPORT bool http_web_socket_in_room (HttpWebSocket *web_socket, const cha
  * @param[in] http_cerver the HTTP cerver
  * @param[in] room the room, NULL for every connection
  * @param[in] except a connection that does not receive it, it can be NULL
- * @param[in] type HTTP_WEB_SOCKET_OPCODE_TEXT or HTTP_WEB_SOCKET_OPCODE_BINARY
+ * @param[in] type CERVER_HTTP_WEB_SOCKET_OPCODE_TEXT or CERVER_HTTP_WEB_SOCKET_OPCODE_BINARY
  * @param[in] data the payload
  * @param[in] size the bytes of the payload
  * @return the connections that received it
  */
 CERVER_EXPORT unsigned int http_cerver_web_socket_broadcast (
-	struct _HttpCerver *http_cerver, const char *room, const HttpWebSocket *except,
-	const HttpWebSocketOpcode type, const void *data, const size_t size
+	struct _HttpCerver *http_cerver, const char *room, const CerverHttpWebSocket *except,
+	const CerverHttpWebSocketOpcode type, const void *data, const size_t size
 );
 
 /**
@@ -233,14 +233,14 @@ CERVER_EXPORT unsigned int http_cerver_web_socket_broadcast (
  *
  * @param[in] http_cerver the HTTP cerver
  * @param[in] endpoint the endpoint
- * @param[in] type HTTP_WEB_SOCKET_OPCODE_TEXT or HTTP_WEB_SOCKET_OPCODE_BINARY
+ * @param[in] type CERVER_HTTP_WEB_SOCKET_OPCODE_TEXT or CERVER_HTTP_WEB_SOCKET_OPCODE_BINARY
  * @param[in] data the payload
  * @param[in] size the bytes of the payload
  * @return the connections that received it, 0 for a NULL endpoint
  */
 CERVER_EXPORT unsigned int http_endpoint_web_socket_broadcast (
 	struct _HttpCerver *http_cerver, const struct _HttpEndpoint *endpoint,
-	const HttpWebSocketOpcode type, const void *data, const size_t size
+	const CerverHttpWebSocketOpcode type, const void *data, const size_t size
 );
 
 /**
@@ -254,7 +254,7 @@ CERVER_EXPORT unsigned int http_endpoint_web_socket_broadcast (
  */
 CERVER_EXPORT void http_cerver_web_socket_for_each (
 	struct _HttpCerver *http_cerver, const char *room,
-	void (*method)(HttpWebSocket *web_socket, void *args), void *args
+	void (*method)(CerverHttpWebSocket *web_socket, void *args), void *args
 );
 
 /** @} */

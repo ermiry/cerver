@@ -13,71 +13,71 @@
 
 #include "cerver/utils/base64.h"
 
-#define HTTP_WEB_SOCKET_GUID_LENGTH					(sizeof (HTTP_WEB_SOCKET_GUID) - 1)
+#define CERVER_HTTP_WEB_SOCKET_GUID_LENGTH					(sizeof (CERVER_HTTP_WEB_SOCKET_GUID) - 1)
 
 // a key ends with two '=' because 16 bytes are not a multiple of 3
-#define HTTP_WEB_SOCKET_KEY_DATA_LENGTH				22
+#define CERVER_HTTP_WEB_SOCKET_KEY_DATA_LENGTH				22
 
 // the last character of the data of a key has 2 bits of its 16 bytes and 4 that are not used:
 // they are zero in the only form that a key has
-#define HTTP_WEB_SOCKET_KEY_UNUSED_BITS				0x0F
+#define CERVER_HTTP_WEB_SOCKET_KEY_UNUSED_BITS				0x0F
 
 // the value of a character that is not of base64
-#define HTTP_WEB_SOCKET_BASE64_NONE					0xFF
+#define CERVER_HTTP_WEB_SOCKET_BASE64_NONE					0xFF
 
-static const char http_web_socket_padding = '=';
+static const char cerver_http_web_socket_padding = '=';
 
-static const char *http_web_socket_base64_alphabet = {
+static const char *cerver_http_web_socket_base64_alphabet = {
 	"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
 };
 
-static const char http_web_socket_list_separator = ',';
-static const char http_web_socket_space = ' ';
-static const char http_web_socket_tab = '\t';
+static const char cerver_http_web_socket_list_separator = ',';
+static const char cerver_http_web_socket_space = ' ';
+static const char cerver_http_web_socket_tab = '\t';
 
-// the 6 bits of a character of base64, HTTP_WEB_SOCKET_BASE64_NONE when it is not one
-static unsigned int http_web_socket_base64_value (const char c) {
+// the 6 bits of a character of base64, CERVER_HTTP_WEB_SOCKET_BASE64_NONE when it is not one
+static unsigned int cerver_http_web_socket_base64_value (const char c) {
 
-	const char *found = (c != '\0') ? strchr (http_web_socket_base64_alphabet, c) : NULL;
+	const char *found = (c != '\0') ? strchr (cerver_http_web_socket_base64_alphabet, c) : NULL;
 
-	return found ? (unsigned int) (found - http_web_socket_base64_alphabet) : HTTP_WEB_SOCKET_BASE64_NONE;
+	return found ? (unsigned int) (found - cerver_http_web_socket_base64_alphabet) : CERVER_HTTP_WEB_SOCKET_BASE64_NONE;
 
 }
 
-bool http_web_socket_key_is_valid (
+bool cerver_http_web_socket_key_is_valid (
 	const char *key, const size_t length
 ) {
 
-	bool valid = key && (length == HTTP_WEB_SOCKET_KEY_LENGTH);
+	bool valid = key && (length == CERVER_HTTP_WEB_SOCKET_KEY_LENGTH);
 
 	unsigned int value = 0;
-	for (size_t i = 0; valid && (i < HTTP_WEB_SOCKET_KEY_DATA_LENGTH); i++) {
-		value = http_web_socket_base64_value (key[i]);
-		valid = (value != HTTP_WEB_SOCKET_BASE64_NONE);
+	for (size_t i = 0; valid && (i < CERVER_HTTP_WEB_SOCKET_KEY_DATA_LENGTH); i++) {
+		value = cerver_http_web_socket_base64_value (key[i]);
+		valid = (value != CERVER_HTTP_WEB_SOCKET_BASE64_NONE);
 	}
 
 	// the last character of the data
-	if (valid) valid = !(value & HTTP_WEB_SOCKET_KEY_UNUSED_BITS);
+	if (valid) valid = !(value & CERVER_HTTP_WEB_SOCKET_KEY_UNUSED_BITS);
 
-	for (size_t i = HTTP_WEB_SOCKET_KEY_DATA_LENGTH; valid && (i < HTTP_WEB_SOCKET_KEY_LENGTH); i++) {
-		valid = (key[i] == http_web_socket_padding);
+	for (size_t i = CERVER_HTTP_WEB_SOCKET_KEY_DATA_LENGTH; valid && (i < CERVER_HTTP_WEB_SOCKET_KEY_LENGTH); i++) {
+		valid = (key[i] == cerver_http_web_socket_padding);
 	}
 
 	return valid;
 
 }
 
-bool http_web_socket_key_generate (char *key) {
+bool cerver_http_web_socket_key_generate (char *key) {
 
 	bool generated = false;
 
-	u8 bytes[HTTP_WEB_SOCKET_KEY_BYTES];
-	if (key && cerver_crypto_random_bytes (bytes, HTTP_WEB_SOCKET_KEY_BYTES)) {
-		char encoded[cerver_base64_encode_size (HTTP_WEB_SOCKET_KEY_BYTES)];
-		const size_t length = cerver_base64_encode (encoded, bytes, HTTP_WEB_SOCKET_KEY_BYTES);
-		if (length == HTTP_WEB_SOCKET_KEY_LENGTH) {
-			(void) memcpy (key, encoded, HTTP_WEB_SOCKET_KEY_LENGTH);
-			key[HTTP_WEB_SOCKET_KEY_LENGTH] = '\0';
+	u8 bytes[CERVER_HTTP_WEB_SOCKET_KEY_BYTES];
+	if (key && cerver_crypto_random_bytes (bytes, CERVER_HTTP_WEB_SOCKET_KEY_BYTES)) {
+		char encoded[cerver_base64_encode_size (CERVER_HTTP_WEB_SOCKET_KEY_BYTES)];
+		const size_t length = cerver_base64_encode (encoded, bytes, CERVER_HTTP_WEB_SOCKET_KEY_BYTES);
+		if (length == CERVER_HTTP_WEB_SOCKET_KEY_LENGTH) {
+			(void) memcpy (key, encoded, CERVER_HTTP_WEB_SOCKET_KEY_LENGTH);
+			key[CERVER_HTTP_WEB_SOCKET_KEY_LENGTH] = '\0';
 			generated = true;
 		}
 	}
@@ -86,24 +86,24 @@ bool http_web_socket_key_generate (char *key) {
 
 }
 
-bool http_web_socket_accept_compute (
+bool cerver_http_web_socket_accept_compute (
 	const char *key, const size_t length, char *accept
 ) {
 
 	bool computed = false;
 
-	if (key && accept && (length == HTTP_WEB_SOCKET_KEY_LENGTH)) {
-		char input[HTTP_WEB_SOCKET_KEY_LENGTH + HTTP_WEB_SOCKET_GUID_LENGTH];
-		(void) memcpy (input, key, HTTP_WEB_SOCKET_KEY_LENGTH);
-		(void) memcpy (input + HTTP_WEB_SOCKET_KEY_LENGTH, HTTP_WEB_SOCKET_GUID, HTTP_WEB_SOCKET_GUID_LENGTH);
+	if (key && accept && (length == CERVER_HTTP_WEB_SOCKET_KEY_LENGTH)) {
+		char input[CERVER_HTTP_WEB_SOCKET_KEY_LENGTH + CERVER_HTTP_WEB_SOCKET_GUID_LENGTH];
+		(void) memcpy (input, key, CERVER_HTTP_WEB_SOCKET_KEY_LENGTH);
+		(void) memcpy (input + CERVER_HTTP_WEB_SOCKET_KEY_LENGTH, CERVER_HTTP_WEB_SOCKET_GUID, CERVER_HTTP_WEB_SOCKET_GUID_LENGTH);
 
 		u8 hash[CERVER_CRYPTO_SHA1_SIZE];
 		if (cerver_crypto_sha1 (input, sizeof (input), hash)) {
 			char encoded[cerver_base64_encode_size (CERVER_CRYPTO_SHA1_SIZE)];
 			const size_t encoded_length = cerver_base64_encode (encoded, hash, CERVER_CRYPTO_SHA1_SIZE);
-			if (encoded_length == HTTP_WEB_SOCKET_ACCEPT_LENGTH) {
-				(void) memcpy (accept, encoded, HTTP_WEB_SOCKET_ACCEPT_LENGTH);
-				accept[HTTP_WEB_SOCKET_ACCEPT_LENGTH] = '\0';
+			if (encoded_length == CERVER_HTTP_WEB_SOCKET_ACCEPT_LENGTH) {
+				(void) memcpy (accept, encoded, CERVER_HTTP_WEB_SOCKET_ACCEPT_LENGTH);
+				accept[CERVER_HTTP_WEB_SOCKET_ACCEPT_LENGTH] = '\0';
 				computed = true;
 			}
 		}
@@ -113,26 +113,26 @@ bool http_web_socket_accept_compute (
 
 }
 
-static bool http_web_socket_is_space (const char c) {
+static bool cerver_http_web_socket_is_space (const char c) {
 
-	return (c == http_web_socket_space) || (c == http_web_socket_tab);
+	return (c == cerver_http_web_socket_space) || (c == cerver_http_web_socket_tab);
 
 }
 
 // the next element of a list, without its spaces
 // returns the position after its separator
-static size_t http_web_socket_list_next (
+static size_t cerver_http_web_socket_list_next (
 	const char *value, const size_t length, size_t position,
 	const char **element, size_t *element_length
 ) {
 
-	while ((position < length) && http_web_socket_is_space (value[position])) position += 1;
+	while ((position < length) && cerver_http_web_socket_is_space (value[position])) position += 1;
 
 	const size_t start = position;
-	while ((position < length) && (value[position] != http_web_socket_list_separator)) position += 1;
+	while ((position < length) && (value[position] != cerver_http_web_socket_list_separator)) position += 1;
 
 	size_t end = position;
-	while ((end > start) && http_web_socket_is_space (value[end - 1])) end -= 1;
+	while ((end > start) && cerver_http_web_socket_is_space (value[end - 1])) end -= 1;
 
 	*element = value + start;
 	*element_length = end - start;
@@ -142,7 +142,7 @@ static size_t http_web_socket_list_next (
 
 }
 
-bool http_web_socket_header_has_token (
+bool cerver_http_web_socket_header_has_token (
 	const char *value, const size_t length, const char *token
 ) {
 
@@ -155,7 +155,7 @@ bool http_web_socket_header_has_token (
 		while (!found && (position < length)) {
 			const char *element = NULL;
 			size_t element_length = 0;
-			position = http_web_socket_list_next (value, length, position, &element, &element_length);
+			position = cerver_http_web_socket_list_next (value, length, position, &element, &element_length);
 
 			found = (element_length == token_length) && !strncasecmp (element, token, token_length);
 		}
@@ -166,7 +166,7 @@ bool http_web_socket_header_has_token (
 }
 
 // returns true when the client offered the protocol (case sensitive, RFC 6455 section 4.1)
-static bool http_web_socket_protocol_offered (
+static bool cerver_http_web_socket_protocol_offered (
 	const char *offered, const size_t length, const char *protocol
 ) {
 
@@ -178,7 +178,7 @@ static bool http_web_socket_protocol_offered (
 	while (!found && (position < length)) {
 		const char *element = NULL;
 		size_t element_length = 0;
-		position = http_web_socket_list_next (offered, length, position, &element, &element_length);
+		position = cerver_http_web_socket_list_next (offered, length, position, &element, &element_length);
 
 		found = (element_length == protocol_length) && !strncmp (element, protocol, protocol_length);
 	}
@@ -187,7 +187,7 @@ static bool http_web_socket_protocol_offered (
 
 }
 
-const char *http_web_socket_protocol_select (
+const char *cerver_http_web_socket_protocol_select (
 	const char *offered, const size_t length,
 	const char * const *protocols, const unsigned int n_protocols
 ) {
@@ -196,7 +196,7 @@ const char *http_web_socket_protocol_select (
 
 	if (offered && protocols) {
 		for (unsigned int i = 0; !selected && (i < n_protocols); i++) {
-			if (protocols[i] && http_web_socket_protocol_offered (offered, length, protocols[i])) {
+			if (protocols[i] && cerver_http_web_socket_protocol_offered (offered, length, protocols[i])) {
 				selected = protocols[i];
 			}
 		}

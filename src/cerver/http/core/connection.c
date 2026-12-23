@@ -647,7 +647,7 @@ static void http_connection_upgrade (HttpConnection *connection) {
 
 	(void) event_backend_stop (loop->backend, &connection->handle);
 
-	if (!http_web_socket_start (&connection->cerver_receive, receive)) {
+	if (!cerver_http_web_socket_start (&connection->cerver_receive, receive)) {
 		connection_drop (loop->cerver, connection->peer);
 	}
 

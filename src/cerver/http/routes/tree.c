@@ -138,7 +138,7 @@ static void http_route_settings_init (HttpRouteSettings *settings) {
 
 	http_middlewares_init (&settings->middlewares);
 
-	http_web_socket_settings_init (&settings->web_socket);
+	cerver_http_web_socket_settings_init (&settings->web_socket);
 
 }
 
@@ -187,7 +187,7 @@ static void http_route_settings_end (HttpRouteSettings *settings) {
 
 	http_middlewares_end (&settings->middlewares);
 
-	http_web_socket_settings_end (&settings->web_socket);
+	cerver_http_web_socket_settings_end (&settings->web_socket);
 
 }
 
@@ -268,7 +268,7 @@ static void http_route_settings_inherit (
 
 	resolved->set |= missing;
 
-	http_web_socket_settings_inherit (&resolved->web_socket, &source->web_socket);
+	cerver_http_web_socket_settings_inherit (&resolved->web_socket, &source->web_socket);
 
 }
 
@@ -663,12 +663,12 @@ u8 cerver_http_endpoint_add_after (
 #pragma region websocket
 
 void cerver_http_endpoint_set_web_socket (
-	HttpEndpoint *endpoint, const HttpWebSocketHandlers *handlers
+	HttpEndpoint *endpoint, const CerverHttpWebSocketHandlers *handlers
 ) {
 
 	if (endpoint && handlers) {
 		cerver_http_endpoint_set_modifier (endpoint, HTTP_ROUTE_MODIFIER_WEB_SOCKET);
-		http_web_socket_settings_set_handlers (&endpoint->settings.web_socket, handlers);
+		cerver_http_web_socket_settings_set_handlers (&endpoint->settings.web_socket, handlers);
 	}
 
 }
@@ -677,7 +677,7 @@ void cerver_http_endpoint_set_web_socket_max_message (
 	HttpEndpoint *endpoint, const size_t max_message
 ) {
 
-	if (endpoint) http_web_socket_settings_set_max_message (&endpoint->settings.web_socket, max_message);
+	if (endpoint) cerver_http_web_socket_settings_set_max_message (&endpoint->settings.web_socket, max_message);
 
 }
 
@@ -686,7 +686,7 @@ u8 cerver_http_endpoint_set_web_socket_protocols (
 ) {
 
 	return endpoint ?
-		http_web_socket_settings_set_protocols (&endpoint->settings.web_socket, protocols, n_protocols) : 1;
+		cerver_http_web_socket_settings_set_protocols (&endpoint->settings.web_socket, protocols, n_protocols) : 1;
 
 }
 
@@ -694,8 +694,8 @@ void cerver_http_endpoint_set_web_socket_compression (
 	HttpEndpoint *endpoint, const bool compression
 ) {
 
-	HttpWebSocketDeflateOptions options;
-	http_web_socket_deflate_options_init (&options);
+	CerverHttpWebSocketDeflateOptions options;
+	cerver_http_web_socket_deflate_options_init (&options);
 	options.enabled = compression;
 
 	cerver_http_endpoint_set_web_socket_compression_options (endpoint, &options);
@@ -703,10 +703,10 @@ void cerver_http_endpoint_set_web_socket_compression (
 }
 
 void cerver_http_endpoint_set_web_socket_compression_options (
-	HttpEndpoint *endpoint, const HttpWebSocketDeflateOptions *options
+	HttpEndpoint *endpoint, const CerverHttpWebSocketDeflateOptions *options
 ) {
 
-	if (endpoint) http_web_socket_settings_set_compression (&endpoint->settings.web_socket, options);
+	if (endpoint) cerver_http_web_socket_settings_set_compression (&endpoint->settings.web_socket, options);
 
 }
 
@@ -714,7 +714,7 @@ void cerver_http_endpoint_set_web_socket_origin_check (
 	HttpEndpoint *endpoint, const bool origin_check
 ) {
 
-	if (endpoint) http_web_socket_settings_set_origin_check (&endpoint->settings.web_socket, origin_check);
+	if (endpoint) cerver_http_web_socket_settings_set_origin_check (&endpoint->settings.web_socket, origin_check);
 
 }
 
@@ -722,7 +722,7 @@ void cerver_http_endpoint_set_web_socket_ping_milliseconds (
 	HttpEndpoint *endpoint, const unsigned int ping_interval, const unsigned int pong_timeout
 ) {
 
-	if (endpoint) http_web_socket_settings_set_ping_milliseconds (&endpoint->settings.web_socket, ping_interval, pong_timeout);
+	if (endpoint) cerver_http_web_socket_settings_set_ping_milliseconds (&endpoint->settings.web_socket, ping_interval, pong_timeout);
 
 }
 
@@ -730,7 +730,7 @@ void cerver_http_endpoint_set_web_socket_close_timeout_milliseconds (
 	HttpEndpoint *endpoint, const unsigned int close_timeout
 ) {
 
-	if (endpoint) http_web_socket_settings_set_close_timeout_milliseconds (&endpoint->settings.web_socket, close_timeout);
+	if (endpoint) cerver_http_web_socket_settings_set_close_timeout_milliseconds (&endpoint->settings.web_socket, close_timeout);
 
 }
 
@@ -738,7 +738,7 @@ void cerver_http_endpoint_set_web_socket_send_timeout_milliseconds (
 	HttpEndpoint *endpoint, const unsigned int send_timeout
 ) {
 
-	if (endpoint) http_web_socket_settings_set_send_timeout_milliseconds (&endpoint->settings.web_socket, send_timeout);
+	if (endpoint) cerver_http_web_socket_settings_set_send_timeout_milliseconds (&endpoint->settings.web_socket, send_timeout);
 
 }
 
@@ -1346,24 +1346,24 @@ u8 cerver_http_group_add_after (
 }
 
 HttpEndpoint *cerver_http_group_web_socket_add (
-	HttpGroup *group, const char *path, const HttpWebSocketHandlers *handlers
+	HttpGroup *group, const char *path, const CerverHttpWebSocketHandlers *handlers
 ) {
 
 	HttpEndpoint *endpoint = cerver_http_group_endpoint_add (group, REQUEST_METHOD_GET, path, NULL, false);
 
 	// without handlers it inherits the ones of its groups
 	cerver_http_endpoint_set_modifier (endpoint, HTTP_ROUTE_MODIFIER_WEB_SOCKET);
-	if (endpoint && handlers) http_web_socket_settings_set_handlers (&endpoint->settings.web_socket, handlers);
+	if (endpoint && handlers) cerver_http_web_socket_settings_set_handlers (&endpoint->settings.web_socket, handlers);
 
 	return endpoint;
 
 }
 
 void cerver_http_group_set_web_socket (
-	HttpGroup *group, const HttpWebSocketHandlers *handlers
+	HttpGroup *group, const CerverHttpWebSocketHandlers *handlers
 ) {
 
-	if (group && handlers) http_web_socket_settings_set_handlers (&group->settings.web_socket, handlers);
+	if (group && handlers) cerver_http_web_socket_settings_set_handlers (&group->settings.web_socket, handlers);
 
 }
 
@@ -1371,7 +1371,7 @@ void cerver_http_group_set_web_socket_max_message (
 	HttpGroup *group, const size_t max_message
 ) {
 
-	if (group) http_web_socket_settings_set_max_message (&group->settings.web_socket, max_message);
+	if (group) cerver_http_web_socket_settings_set_max_message (&group->settings.web_socket, max_message);
 
 }
 
@@ -1380,7 +1380,7 @@ u8 cerver_http_group_set_web_socket_protocols (
 ) {
 
 	return group ?
-		http_web_socket_settings_set_protocols (&group->settings.web_socket, protocols, n_protocols) : 1;
+		cerver_http_web_socket_settings_set_protocols (&group->settings.web_socket, protocols, n_protocols) : 1;
 
 }
 
@@ -1388,8 +1388,8 @@ void cerver_http_group_set_web_socket_compression (
 	HttpGroup *group, const bool compression
 ) {
 
-	HttpWebSocketDeflateOptions options;
-	http_web_socket_deflate_options_init (&options);
+	CerverHttpWebSocketDeflateOptions options;
+	cerver_http_web_socket_deflate_options_init (&options);
 	options.enabled = compression;
 
 	cerver_http_group_set_web_socket_compression_options (group, &options);
@@ -1397,10 +1397,10 @@ void cerver_http_group_set_web_socket_compression (
 }
 
 void cerver_http_group_set_web_socket_compression_options (
-	HttpGroup *group, const HttpWebSocketDeflateOptions *options
+	HttpGroup *group, const CerverHttpWebSocketDeflateOptions *options
 ) {
 
-	if (group) http_web_socket_settings_set_compression (&group->settings.web_socket, options);
+	if (group) cerver_http_web_socket_settings_set_compression (&group->settings.web_socket, options);
 
 }
 
@@ -1408,7 +1408,7 @@ void cerver_http_group_set_web_socket_origin_check (
 	HttpGroup *group, const bool origin_check
 ) {
 
-	if (group) http_web_socket_settings_set_origin_check (&group->settings.web_socket, origin_check);
+	if (group) cerver_http_web_socket_settings_set_origin_check (&group->settings.web_socket, origin_check);
 
 }
 
@@ -1416,7 +1416,7 @@ void cerver_http_group_set_web_socket_ping_milliseconds (
 	HttpGroup *group, const unsigned int ping_interval, const unsigned int pong_timeout
 ) {
 
-	if (group) http_web_socket_settings_set_ping_milliseconds (&group->settings.web_socket, ping_interval, pong_timeout);
+	if (group) cerver_http_web_socket_settings_set_ping_milliseconds (&group->settings.web_socket, ping_interval, pong_timeout);
 
 }
 
@@ -1424,7 +1424,7 @@ void cerver_http_group_set_web_socket_close_timeout_milliseconds (
 	HttpGroup *group, const unsigned int close_timeout
 ) {
 
-	if (group) http_web_socket_settings_set_close_timeout_milliseconds (&group->settings.web_socket, close_timeout);
+	if (group) cerver_http_web_socket_settings_set_close_timeout_milliseconds (&group->settings.web_socket, close_timeout);
 
 }
 
@@ -1432,7 +1432,7 @@ void cerver_http_group_set_web_socket_send_timeout_milliseconds (
 	HttpGroup *group, const unsigned int send_timeout
 ) {
 
-	if (group) http_web_socket_settings_set_send_timeout_milliseconds (&group->settings.web_socket, send_timeout);
+	if (group) cerver_http_web_socket_settings_set_send_timeout_milliseconds (&group->settings.web_socket, send_timeout);
 
 }
 
@@ -1980,7 +1980,7 @@ static u8 http_tree_resolve_web_socket (
 	u8 errors = 0;
 
 	if (endpoint->resolved.modifier == HTTP_ROUTE_MODIFIER_WEB_SOCKET) {
-		if (!(endpoint->resolved.web_socket.set & HTTP_WEB_SOCKET_SETTING_HANDLERS)) {
+		if (!(endpoint->resolved.web_socket.set & CERVER_HTTP_WEB_SOCKET_SETTING_HANDLERS)) {
 			http_tree_error (
 				tree, "websocket \"%s\" - it needs its handlers (cerver_http_endpoint_set_web_socket ())",
 				endpoint->path->str
@@ -2681,7 +2681,7 @@ static void http_tree_web_socket_json (
 	CerverJsonWriter *writer, const HttpEndpoint *endpoint
 ) {
 
-	const HttpWebSocketSettings *settings = &endpoint->resolved.web_socket;
+	const CerverHttpWebSocketSettings *settings = &endpoint->resolved.web_socket;
 
 	cerver_json_writer_key (writer, "websocket");
 	cerver_json_writer_object_begin (writer);

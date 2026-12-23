@@ -236,7 +236,7 @@ struct _HttpReceive;
 struct _HttpResponse;
 
 struct _HttpWebSocketRegistry;
-struct HttpWebSocketHandshake;
+struct CerverHttpWebSocketHandshake;
 
 /**
  * @defgroup http_stages Stages

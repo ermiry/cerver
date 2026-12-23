@@ -35,7 +35,7 @@ static const char *websocket_token = { "pair-token" };
 // what a client received
 typedef struct WebSocketPairClient {
 
-	HttpWebSocketClient *client;
+	CerverHttpWebSocketClient *client;
 
 	unsigned int messages;
 	unsigned int closed;
@@ -48,12 +48,12 @@ typedef struct WebSocketPairClient {
 } WebSocketPairClient;
 
 static void websocket_on_message (
-	HttpWebSocket *web_socket, HttpWebSocketOpcode type, const void *data, size_t size
+	CerverHttpWebSocket *web_socket, CerverHttpWebSocketOpcode type, const void *data, size_t size
 ) {
 
 	(void) type;
 
-	WebSocketPairClient *pair = (WebSocketPairClient *) http_web_socket_get_data (web_socket);
+	WebSocketPairClient *pair = (WebSocketPairClient *) cerver_http_web_socket_get_data (web_socket);
 
 	(void) pthread_mutex_lock (&pair->mutex);
 	if (size <= WEBSOCKET_MESSAGE_SIZE) {
@@ -66,18 +66,18 @@ static void websocket_on_message (
 
 }
 
-static void websocket_on_close (HttpWebSocket *web_socket, u16 code, const char *reason, size_t length) {
+static void websocket_on_close (CerverHttpWebSocket *web_socket, u16 code, const char *reason, size_t length) {
 
 	(void) reason;
 	(void) length;
 
-	WebSocketPairClient *pair = (WebSocketPairClient *) http_web_socket_get_data (web_socket);
+	WebSocketPairClient *pair = (WebSocketPairClient *) cerver_http_web_socket_get_data (web_socket);
 	__atomic_store_n (&pair->last_code, (unsigned int) code, __ATOMIC_SEQ_CST);
 	test_counter_add (&pair->closed);
 
 }
 
-static const HttpWebSocketHandlers websocket_handlers = {
+static const CerverHttpWebSocketHandlers websocket_handlers = {
 	NULL, NULL, websocket_on_message, NULL, NULL, NULL, websocket_on_close, NULL
 };
 
@@ -109,26 +109,26 @@ static bool websocket_connect (WebSocketPairClient *pair, const char *path, cons
 	char url[WEBSOCKET_URL_SIZE];
 	websocket_url (url, path);
 
-	pair->client = http_web_socket_client_create ();
+	pair->client = cerver_http_web_socket_client_create ();
 	test_check_ptr (pair->client);
-	test_check_unsigned_eq (http_web_socket_client_set_url (pair->client, url), 0, NULL);
-	http_web_socket_client_set_handlers (pair->client, &websocket_handlers);
-	http_web_socket_client_set_data (pair->client, pair);
-	http_web_socket_client_set_compression (pair->client, compression);
-	if (token) (void) http_web_socket_client_add_header (pair->client, "Authorization", token);
+	test_check_unsigned_eq (cerver_http_web_socket_client_set_url (pair->client, url), 0, NULL);
+	cerver_http_web_socket_client_set_handlers (pair->client, &websocket_handlers);
+	cerver_http_web_socket_client_set_data (pair->client, pair);
+	cerver_http_web_socket_client_set_compression (pair->client, compression);
+	if (token) (void) cerver_http_web_socket_client_add_header (pair->client, "Authorization", token);
 
-	return !http_web_socket_client_connect (pair->client);
+	return !cerver_http_web_socket_client_connect (pair->client);
 
 }
 
 static void websocket_disconnect (WebSocketPairClient *pair) {
 
-	(void) http_web_socket_client_close (pair->client, 1000, NULL);
-	http_web_socket_client_wait (pair->client);
+	(void) cerver_http_web_socket_client_close (pair->client, 1000, NULL);
+	cerver_http_web_socket_client_wait (pair->client);
 
 	test_check_unsigned_eq (__atomic_load_n (&pair->last_code, __ATOMIC_SEQ_CST), 1000, NULL);
 
-	http_web_socket_client_delete (pair->client);
+	cerver_http_web_socket_client_delete (pair->client);
 	(void) pthread_mutex_destroy (&pair->mutex);
 
 }
@@ -153,20 +153,20 @@ static void websocket_echo (const bool compression) {
 
 	// the echo with the extension is only one when the extension was negotiated, also through a proxy:
 	// without this the two echoes of the pair could be the same one
-	HttpWebSocket *web_socket = http_web_socket_client_get_web_socket (pair->client);
+	CerverHttpWebSocket *web_socket = cerver_http_web_socket_client_get_web_socket (pair->client);
 	test_check_ptr (web_socket);
 	test_check (
-		http_web_socket_is_compressed (web_socket) == (compression && http_web_socket_deflate_available ()),
+		cerver_http_web_socket_is_compressed (web_socket) == (compression && cerver_http_web_socket_deflate_available ()),
 		"the compression of the connection is not the one that was asked"
 	);
 
-	http_web_socket_release (web_socket);
+	cerver_http_web_socket_release (web_socket);
 
 	u8 *data = (u8 *) malloc (WEBSOCKET_MESSAGE_SIZE);
 	for (size_t i = 0; i < WEBSOCKET_MESSAGE_SIZE; i++) data[i] = (u8) ('a' + (i % 23));
 
 	for (size_t i = 0; i < (sizeof (sizes) / sizeof (sizes[0])); i++) {
-		test_check_unsigned_eq (http_web_socket_client_send_binary (pair->client, data, sizes[i]), 0, NULL);
+		test_check_unsigned_eq (cerver_http_web_socket_client_send_binary (pair->client, data, sizes[i]), 0, NULL);
 		websocket_expect (pair, (unsigned int) i + 1, data, sizes[i]);
 	}
 
@@ -183,14 +183,14 @@ static void websocket_chat (void) {
 
 	for (unsigned int i = 0; i < WEBSOCKET_CHAT_CLIENTS; i++) {
 		test_check (websocket_connect (&pairs[i], "/ws/chat", false, NULL), "a chat did not connect");
-		test_check_unsigned_eq (http_web_socket_client_send_text (pairs[i].client, "join:pair", 9), 0, NULL);
+		test_check_unsigned_eq (cerver_http_web_socket_client_send_text (pairs[i].client, "join:pair", 9), 0, NULL);
 		websocket_expect (&pairs[i], 1, "joined", 6);
 	}
 
-	test_check_unsigned_eq (http_web_socket_client_send_text (pairs[0].client, "count:pair", 10), 0, NULL);
+	test_check_unsigned_eq (cerver_http_web_socket_client_send_text (pairs[0].client, "count:pair", 10), 0, NULL);
 	websocket_expect (&pairs[0], 2, "8", 1);
 
-	test_check_unsigned_eq (http_web_socket_client_send_text (pairs[0].client, "say:pair:hello", 14), 0, NULL);
+	test_check_unsigned_eq (cerver_http_web_socket_client_send_text (pairs[0].client, "say:pair:hello", 14), 0, NULL);
 	for (unsigned int i = 1; i < WEBSOCKET_CHAT_CLIENTS; i++) websocket_expect (&pairs[i], 2, "hello", 5);
 
 	for (unsigned int i = 0; i < WEBSOCKET_CHAT_CLIENTS; i++) websocket_disconnect (&pairs[i]);
@@ -205,11 +205,11 @@ static void websocket_auth (void) {
 
 	test_check (!websocket_connect (pair, "/ws/auth", false, NULL), "a connection without its token was accepted");
 	test_check_unsigned_eq (__atomic_load_n (&pair->last_code, __ATOMIC_SEQ_CST), 1006, NULL);
-	http_web_socket_client_delete (pair->client);
+	cerver_http_web_socket_client_delete (pair->client);
 	(void) pthread_mutex_destroy (&pair->mutex);
 
 	test_check (websocket_connect (pair, "/ws/auth", false, websocket_token), "the token was not accepted");
-	test_check_unsigned_eq (http_web_socket_client_send_text (pair->client, "secret", 6), 0, NULL);
+	test_check_unsigned_eq (cerver_http_web_socket_client_send_text (pair->client, "secret", 6), 0, NULL);
 	websocket_expect (pair, 1, "secret", 6);
 	websocket_disconnect (pair);
 

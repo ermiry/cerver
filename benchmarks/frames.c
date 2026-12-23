@@ -28,7 +28,7 @@
 #define FRAMES_SMALL_PAYLOAD			64
 #define FRAMES_LARGE_PAYLOAD			(1 << 16)
 
-static const u8 frames_mask[HTTP_WEB_SOCKET_MASK_SIZE] = { 0x37, 0xFA, 0x21, 0x3D };
+static const u8 frames_mask[CERVER_HTTP_WEB_SOCKET_MASK_SIZE] = { 0x37, 0xFA, 0x21, 0x3D };
 
 static u64 frames_messages = 0;
 
@@ -46,7 +46,7 @@ static double frames_now (void) {
 
 }
 
-static int frames_on_message (void *data, HttpWebSocketOpcode type, const u8 *payload, size_t size) {
+static int frames_on_message (void *data, CerverHttpWebSocketOpcode type, const u8 *payload, size_t size) {
 
 	(void) data;
 	(void) type;
@@ -60,7 +60,7 @@ static int frames_on_message (void *data, HttpWebSocketOpcode type, const u8 *pa
 
 }
 
-static const HttpWebSocketReceiverHandlers frames_handlers = {
+static const CerverHttpWebSocketReceiverHandlers frames_handlers = {
 	frames_on_message, NULL, NULL, NULL, NULL
 };
 
@@ -69,13 +69,13 @@ static const HttpWebSocketReceiverHandlers frames_handlers = {
 static size_t frames_round (u8 *round, const u8 *payload, const size_t payload_size, u64 *frames) {
 
 	size_t size = 0;
-	while ((size + payload_size + HTTP_WEB_SOCKET_FRAME_HEADER_MAX_SIZE) <= FRAMES_ROUND_SIZE) {
-		const size_t header = http_web_socket_frame_header (
-			round + size, true, false, HTTP_WEB_SOCKET_OPCODE_TEXT, payload_size, frames_mask
+	while ((size + payload_size + CERVER_HTTP_WEB_SOCKET_FRAME_HEADER_MAX_SIZE) <= FRAMES_ROUND_SIZE) {
+		const size_t header = cerver_http_web_socket_frame_header (
+			round + size, true, false, CERVER_HTTP_WEB_SOCKET_OPCODE_TEXT, payload_size, frames_mask
 		);
 
 		(void) memcpy (round + size + header, payload, payload_size);
-		http_web_socket_mask (round + size + header, payload_size, frames_mask, 0);
+		cerver_http_web_socket_mask (round + size + header, payload_size, frames_mask, 0);
 		size += header + payload_size;
 
 		*frames += 1;
@@ -99,9 +99,9 @@ static int frames_receiver (const char *name, const size_t payload_size, const s
 	u64 round_frames = 0;
 	const size_t round_size = frames_round (round, payload, payload_size, &round_frames);
 
-	HttpWebSocketReceiver receiver;
-	http_web_socket_receiver_init (
-		&receiver, HTTP_WEB_SOCKET_ROLE_SERVER, payload_size, payload_size, NULL, &frames_handlers, NULL
+	CerverHttpWebSocketReceiver receiver;
+	cerver_http_web_socket_receiver_init (
+		&receiver, CERVER_HTTP_WEB_SOCKET_ROLE_SERVER, payload_size, payload_size, NULL, &frames_handlers, NULL
 	);
 
 	frames_expected = payload;
@@ -118,10 +118,10 @@ static int frames_receiver (const char *name, const size_t payload_size, const s
 		(void) memcpy (copy, round, round_size);
 
 		const double start = frames_now ();
-		const HttpWebSocketReceiveResult result = http_web_socket_receiver_execute (&receiver, copy, round_size, NULL);
+		const CerverHttpWebSocketReceiveResult result = cerver_http_web_socket_receiver_execute (&receiver, copy, round_size, NULL);
 		elapsed += frames_now () - start;
 
-		if (result != HTTP_WEB_SOCKET_RECEIVE_CONTINUE) stopped += 1;
+		if (result != CERVER_HTTP_WEB_SOCKET_RECEIVE_CONTINUE) stopped += 1;
 
 		parsed += round_size;
 		rounds += 1;
@@ -141,7 +141,7 @@ static int frames_receiver (const char *name, const size_t payload_size, const s
 		);
 	}
 
-	http_web_socket_receiver_end (&receiver);
+	cerver_http_web_socket_receiver_end (&receiver);
 	free (round);
 	free (copy);
 	free (payload);
@@ -156,7 +156,7 @@ static void frames_mask_alone (const size_t megabytes) {
 
 	const size_t rounds = megabytes;
 	const double start = frames_now ();
-	for (size_t i = 0; i < rounds; i++) http_web_socket_mask (data, FRAMES_ROUND_SIZE, frames_mask, i);
+	for (size_t i = 0; i < rounds; i++) cerver_http_web_socket_mask (data, FRAMES_ROUND_SIZE, frames_mask, i);
 	const double elapsed = frames_now () - start;
 
 	(void) printf ("mask: %.2f MB/s\n", ((double) rounds * FRAMES_ROUND_SIZE / FRAMES_BYTES_PER_MEGABYTE) / elapsed);
@@ -178,7 +178,7 @@ static void frames_text_alone (const size_t megabytes) {
 
 	bool valid = true;
 	const double start = frames_now ();
-	for (size_t i = 0; i < megabytes; i++) valid = valid && http_web_socket_text_check (data, FRAMES_ROUND_SIZE);
+	for (size_t i = 0; i < megabytes; i++) valid = valid && cerver_http_web_socket_text_check (data, FRAMES_ROUND_SIZE);
 	const double elapsed = frames_now () - start;
 
 	(void) printf (

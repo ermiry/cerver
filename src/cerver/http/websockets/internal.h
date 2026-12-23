@@ -52,7 +52,7 @@ struct CerverReceive;
  *
  * @param[out] settings the settings
  */
-CERVER_HIDDEN void http_web_socket_settings_init (HttpWebSocketSettings *settings);
+CERVER_HIDDEN void cerver_http_web_socket_settings_init (CerverHttpWebSocketSettings *settings);
 
 /**
  * @internal
@@ -60,7 +60,7 @@ CERVER_HIDDEN void http_web_socket_settings_init (HttpWebSocketSettings *setting
  *
  * @param[in,out] settings the settings
  */
-CERVER_HIDDEN void http_web_socket_settings_end (HttpWebSocketSettings *settings);
+CERVER_HIDDEN void cerver_http_web_socket_settings_end (CerverHttpWebSocketSettings *settings);
 
 /**
  * @internal
@@ -70,8 +70,8 @@ CERVER_HIDDEN void http_web_socket_settings_end (HttpWebSocketSettings *settings
  * @param[in,out] resolved the settings that inherit
  * @param[in] source the settings of the group
  */
-CERVER_HIDDEN void http_web_socket_settings_inherit (
-	HttpWebSocketSettings *resolved, const HttpWebSocketSettings *source
+CERVER_HIDDEN void cerver_http_web_socket_settings_inherit (
+	CerverHttpWebSocketSettings *resolved, const CerverHttpWebSocketSettings *source
 );
 
 /**
@@ -81,8 +81,8 @@ CERVER_HIDDEN void http_web_socket_settings_inherit (
  * @param[in,out] settings the settings
  * @param[in] handlers the handlers, copied; NULL changes nothing
  */
-CERVER_HIDDEN void http_web_socket_settings_set_handlers (
-	HttpWebSocketSettings *settings, const HttpWebSocketHandlers *handlers
+CERVER_HIDDEN void cerver_http_web_socket_settings_set_handlers (
+	CerverHttpWebSocketSettings *settings, const CerverHttpWebSocketHandlers *handlers
 );
 
 /**
@@ -90,15 +90,15 @@ CERVER_HIDDEN void http_web_socket_settings_set_handlers (
  * @brief Sets the max message of the settings.
  *
  * @param[in,out] settings the settings
- * @param[in] max_message the bytes, 0 for #HTTP_WEB_SOCKET_DEFAULT_MAX_MESSAGE
+ * @param[in] max_message the bytes, 0 for #CERVER_HTTP_WEB_SOCKET_DEFAULT_MAX_MESSAGE
  */
-CERVER_HIDDEN void http_web_socket_settings_set_max_message (
-	HttpWebSocketSettings *settings, const size_t max_message
+CERVER_HIDDEN void cerver_http_web_socket_settings_set_max_message (
+	CerverHttpWebSocketSettings *settings, const size_t max_message
 );
 
 /**
  * @internal
- * @brief Copies the subprotocols, at most #HTTP_WEB_SOCKET_MAX_PROTOCOLS; a list that is rejected does not change
+ * @brief Copies the subprotocols, at most #CERVER_HTTP_WEB_SOCKET_MAX_PROTOCOLS; a list that is rejected does not change
  * the settings.
  *
  * @param[in,out] settings the settings
@@ -107,8 +107,8 @@ CERVER_HIDDEN void http_web_socket_settings_set_max_message (
  * @retval 0 the subprotocols were set
  * @retval 1 a list that is not valid or no memory
  */
-CERVER_HIDDEN u8 http_web_socket_settings_set_protocols (
-	HttpWebSocketSettings *settings,
+CERVER_HIDDEN u8 cerver_http_web_socket_settings_set_protocols (
+	CerverHttpWebSocketSettings *settings,
 	const char * const *protocols, const unsigned int n_protocols
 );
 
@@ -119,8 +119,8 @@ CERVER_HIDDEN u8 http_web_socket_settings_set_protocols (
  * @param[in,out] settings the settings
  * @param[in] compression the options, copied; NULL changes nothing
  */
-CERVER_HIDDEN void http_web_socket_settings_set_compression (
-	HttpWebSocketSettings *settings, const HttpWebSocketDeflateOptions *compression
+CERVER_HIDDEN void cerver_http_web_socket_settings_set_compression (
+	CerverHttpWebSocketSettings *settings, const CerverHttpWebSocketDeflateOptions *compression
 );
 
 /**
@@ -130,8 +130,8 @@ CERVER_HIDDEN void http_web_socket_settings_set_compression (
  * @param[in,out] settings the settings
  * @param[in] origin_check true to check it
  */
-CERVER_HIDDEN void http_web_socket_settings_set_origin_check (
-	HttpWebSocketSettings *settings, const bool origin_check
+CERVER_HIDDEN void cerver_http_web_socket_settings_set_origin_check (
+	CerverHttpWebSocketSettings *settings, const bool origin_check
 );
 
 /**
@@ -142,8 +142,8 @@ CERVER_HIDDEN void http_web_socket_settings_set_origin_check (
  * @param[in] ping_interval the milliseconds before a ping, 0 disables them
  * @param[in] pong_timeout the milliseconds to wait for the pong
  */
-CERVER_HIDDEN void http_web_socket_settings_set_ping_milliseconds (
-	HttpWebSocketSettings *settings,
+CERVER_HIDDEN void cerver_http_web_socket_settings_set_ping_milliseconds (
+	CerverHttpWebSocketSettings *settings,
 	const unsigned int ping_interval, const unsigned int pong_timeout
 );
 
@@ -154,8 +154,8 @@ CERVER_HIDDEN void http_web_socket_settings_set_ping_milliseconds (
  * @param[in,out] settings the settings
  * @param[in] close_timeout the milliseconds
  */
-CERVER_HIDDEN void http_web_socket_settings_set_close_timeout_milliseconds (
-	HttpWebSocketSettings *settings, const unsigned int close_timeout
+CERVER_HIDDEN void cerver_http_web_socket_settings_set_close_timeout_milliseconds (
+	CerverHttpWebSocketSettings *settings, const unsigned int close_timeout
 );
 
 /**
@@ -165,18 +165,18 @@ CERVER_HIDDEN void http_web_socket_settings_set_close_timeout_milliseconds (
  * @param[in,out] settings the settings
  * @param[in] send_timeout the milliseconds, 0 uses the send timeout of the HTTP cerver
  */
-CERVER_HIDDEN void http_web_socket_settings_set_send_timeout_milliseconds (
-	HttpWebSocketSettings *settings, const unsigned int send_timeout
+CERVER_HIDDEN void cerver_http_web_socket_settings_set_send_timeout_milliseconds (
+	CerverHttpWebSocketSettings *settings, const unsigned int send_timeout
 );
 
 /**
  * @internal
  * @brief What the server learned in the request of an upgrade, until its connection starts.
  */
-typedef struct HttpWebSocketHandshake {
+typedef struct CerverHttpWebSocketHandshake {
 
 	/** @internal @brief The Sec-WebSocket-Accept of the response. */
-	char accept[HTTP_WEB_SOCKET_ACCEPT_SIZE];
+	char accept[CERVER_HTTP_WEB_SOCKET_ACCEPT_SIZE];
 
 	/** @internal @brief A copy of the subprotocol of the response, NULL for none. */
 	char *protocol;
@@ -184,7 +184,7 @@ typedef struct HttpWebSocketHandshake {
 	/** @internal @brief permessage-deflate was agreed. */
 	bool compression;
 	/** @internal @brief The parameters of permessage-deflate. */
-	HttpWebSocketDeflateParameters deflate;
+	CerverHttpWebSocketDeflateParameters deflate;
 
 	/** @internal @brief A place among the connections of the cerver was taken for it. */
 	bool reserved;
@@ -204,7 +204,7 @@ typedef struct HttpWebSocketHandshake {
 	/** @internal @brief The number of pending bytes. */
 	size_t pending_size;
 
-} HttpWebSocketHandshake;
+} CerverHttpWebSocketHandshake;
 
 /**
  * @internal
@@ -216,9 +216,9 @@ struct _HttpWebSocket {
 	u64 id;
 
 	/** @internal @brief The side of the connection. */
-	HttpWebSocketRole role;
+	CerverHttpWebSocketRole role;
 
-	/** @internal @brief The HttpWebSocketState, read and written atomically. */
+	/** @internal @brief The CerverHttpWebSocketState, read and written atomically. */
 	unsigned int state;
 
 	/** @internal @brief The references: the thread of the connection, the registry and the application hold them. */
@@ -243,7 +243,7 @@ struct _HttpWebSocket {
 	struct _HttpWebSocketClient *client;
 
 	/** @internal @brief The resolved settings of the endpoint (or the ones of the client). */
-	HttpWebSocketSettings settings;
+	CerverHttpWebSocketSettings settings;
 
 	/** @internal @brief The path of the request of the upgrade. */
 	String *path;
@@ -264,10 +264,10 @@ struct _HttpWebSocket {
 	void (*delete_decoded_data)(void *);
 
 	/** @internal @brief The compression, NULL when it was not negotiated. */
-	HttpWebSocketDeflate *deflate;
+	CerverHttpWebSocketDeflate *deflate;
 
 	/** @internal @brief The receiver of the messages. */
-	HttpWebSocketReceiver receiver;
+	CerverHttpWebSocketReceiver receiver;
 
 	/** @internal @brief The buffer of each recv (). */
 	u8 *buffer;
@@ -290,7 +290,7 @@ struct _HttpWebSocket {
 	/** @internal @brief Protects the closing handshake and the flags that other threads set. */
 	pthread_mutex_t mutex;
 
-	/** @internal @brief A message is being streamed (http_web_socket_send_begin ()). */
+	/** @internal @brief A message is being streamed (cerver_http_web_socket_send_begin ()). */
 	bool streaming;
 	/**
 	 * @internal @brief The thread that began the stream and holds #message_mutex: only it writes and ends the stream
@@ -317,7 +317,7 @@ struct _HttpWebSocket {
 	/** @internal @brief The code of the end, that on_close reports. */
 	u16 close_code;
 	/** @internal @brief The reason of the end. */
-	char close_reason[HTTP_WEB_SOCKET_CLOSE_REASON_MAX_SIZE + 1];
+	char close_reason[CERVER_HTTP_WEB_SOCKET_CLOSE_REASON_MAX_SIZE + 1];
 	/** @internal @brief The length of the reason. */
 	size_t close_reason_length;
 
@@ -328,7 +328,7 @@ struct _HttpWebSocket {
 	bool aborted;
 
 	/** @internal @brief The first error, reported by the thread of the connection. */
-	HttpWebSocketError error;
+	CerverHttpWebSocketError error;
 
 	/** @internal @brief When the connection last received something. */
 	struct timespec last_received;
@@ -340,14 +340,14 @@ struct _HttpWebSocket {
 	u64 n_pings;
 
 	/** @internal @brief The random bytes of the masks of a client. */
-	u8 masks[HTTP_WEB_SOCKET_MASKS_SIZE];
+	u8 masks[CERVER_HTTP_WEB_SOCKET_MASKS_SIZE];
 	/** @internal @brief The next mask in #masks. */
 	size_t masks_position;
 	/** @internal @brief The buffer where a client masks its payloads. */
 	u8 *scratch;
 
 	/** @internal @brief The rooms, protected by the mutex of the registry. */
-	char rooms[HTTP_WEB_SOCKET_MAX_ROOMS][HTTP_WEB_SOCKET_ROOM_NAME_SIZE];
+	char rooms[CERVER_HTTP_WEB_SOCKET_MAX_ROOMS][CERVER_HTTP_WEB_SOCKET_ROOM_NAME_SIZE];
 	/** @internal @brief The number of rooms. */
 	unsigned int n_rooms;
 
@@ -378,7 +378,7 @@ struct _HttpWebSocket {
  * @param[in] reason the reason, NULL for none
  * @return true if it can be sent
  */
-CERVER_HIDDEN bool http_web_socket_close_is_valid (const u16 code, const char *reason);
+CERVER_HIDDEN bool cerver_http_web_socket_close_is_valid (const u16 code, const char *reason);
 
 /**
  * @internal
@@ -388,8 +388,8 @@ CERVER_HIDDEN bool http_web_socket_close_is_valid (const u16 code, const char *r
  * @param[in] settings the settings
  * @return the new connection, NULL if it could not be created
  */
-CERVER_HIDDEN HttpWebSocket *http_web_socket_create (
-	const HttpWebSocketRole role, const HttpWebSocketSettings *settings
+CERVER_HIDDEN CerverHttpWebSocket *cerver_http_web_socket_create (
+	const CerverHttpWebSocketRole role, const CerverHttpWebSocketSettings *settings
 );
 
 /**
@@ -402,10 +402,10 @@ CERVER_HIDDEN HttpWebSocket *http_web_socket_create (
  * @retval 0 the compression was set
  * @retval 1 it could not be created
  */
-CERVER_HIDDEN u8 http_web_socket_set_compression (
-	HttpWebSocket *web_socket,
-	const HttpWebSocketDeflateParameters *parameters,
-	const HttpWebSocketDeflateOptions *options
+CERVER_HIDDEN u8 cerver_http_web_socket_set_compression (
+	CerverHttpWebSocket *web_socket,
+	const CerverHttpWebSocketDeflateParameters *parameters,
+	const CerverHttpWebSocketDeflateOptions *options
 );
 
 /**
@@ -414,7 +414,7 @@ CERVER_HIDDEN u8 http_web_socket_set_compression (
  *
  * @param[in,out] web_socket the connection
  */
-CERVER_HIDDEN void http_web_socket_opened (HttpWebSocket *web_socket);
+CERVER_HIDDEN void cerver_http_web_socket_opened (CerverHttpWebSocket *web_socket);
 
 /**
  * @internal
@@ -425,7 +425,7 @@ CERVER_HIDDEN void http_web_socket_opened (HttpWebSocket *web_socket);
  *
  * @param[in,out] web_socket the connection
  */
-CERVER_HIDDEN void http_web_socket_closed (HttpWebSocket *web_socket);
+CERVER_HIDDEN void cerver_http_web_socket_closed (CerverHttpWebSocket *web_socket);
 
 /**
  * @internal
@@ -435,8 +435,8 @@ CERVER_HIDDEN void http_web_socket_closed (HttpWebSocket *web_socket);
  * @param[in] pending the bytes, the connection takes them
  * @param[in] pending_size the number of bytes
  */
-CERVER_HIDDEN void http_web_socket_set_pending (
-	HttpWebSocket *web_socket, u8 *pending, const size_t pending_size
+CERVER_HIDDEN void cerver_http_web_socket_set_pending (
+	CerverHttpWebSocket *web_socket, u8 *pending, const size_t pending_size
 );
 
 /**
@@ -446,7 +446,7 @@ CERVER_HIDDEN void http_web_socket_set_pending (
  *
  * @param[in,out] web_socket the connection
  */
-CERVER_HIDDEN void http_web_socket_run (HttpWebSocket *web_socket);
+CERVER_HIDDEN void cerver_http_web_socket_run (CerverHttpWebSocket *web_socket);
 
 /**
  * @internal
@@ -454,7 +454,7 @@ CERVER_HIDDEN void http_web_socket_run (HttpWebSocket *web_socket);
  *
  * @param[in] web_socket the connection
  */
-CERVER_HIDDEN void http_web_socket_wake (HttpWebSocket *web_socket);
+CERVER_HIDDEN void cerver_http_web_socket_wake (CerverHttpWebSocket *web_socket);
 
 /**
  * @internal
@@ -462,7 +462,7 @@ CERVER_HIDDEN void http_web_socket_wake (HttpWebSocket *web_socket);
  *
  * @param[in,out] web_socket the connection
  */
-CERVER_HIDDEN void http_web_socket_go_away (HttpWebSocket *web_socket);
+CERVER_HIDDEN void cerver_http_web_socket_go_away (CerverHttpWebSocket *web_socket);
 
 /**
  * @internal
@@ -470,10 +470,10 @@ CERVER_HIDDEN void http_web_socket_go_away (HttpWebSocket *web_socket);
  *
  * @param[in,out] web_socket the connection
  */
-CERVER_HIDDEN void http_web_socket_abort (HttpWebSocket *web_socket);
+CERVER_HIDDEN void cerver_http_web_socket_abort (CerverHttpWebSocket *web_socket);
 
 /** @internal @brief The timeout of a send that is the one of its connection, resolved when the message can be sent. */
-#define HTTP_WEB_SOCKET_SEND_TIMEOUT_CONNECTION		0
+#define CERVER_HTTP_WEB_SOCKET_SEND_TIMEOUT_CONNECTION		0
 
 /**
  * @internal
@@ -487,13 +487,13 @@ CERVER_HIDDEN void http_web_socket_abort (HttpWebSocket *web_socket);
  * @param[in] type the opcode
  * @param[in] data the payload
  * @param[in] size the bytes of the payload
- * @param[in] timeout the milliseconds, or #HTTP_WEB_SOCKET_SEND_TIMEOUT_CONNECTION
+ * @param[in] timeout the milliseconds, or #CERVER_HTTP_WEB_SOCKET_SEND_TIMEOUT_CONNECTION
  * @retval 0 the message was sent
  * @retval 1 it was not sent
  */
-CERVER_HIDDEN u8 http_web_socket_send_timeout (
-	HttpWebSocket *web_socket,
-	const HttpWebSocketOpcode type, const void *data, const size_t size,
+CERVER_HIDDEN u8 cerver_http_web_socket_send_timeout (
+	CerverHttpWebSocket *web_socket,
+	const CerverHttpWebSocketOpcode type, const void *data, const size_t size,
 	const unsigned int timeout
 );
 
@@ -505,7 +505,7 @@ CERVER_HIDDEN u8 http_web_socket_send_timeout (
  * @param[in,out] http_receive the receive of the request
  * @return true when it started, then the caller must not drop the connection
  */
-CERVER_HIDDEN bool http_web_socket_start (
+CERVER_HIDDEN bool cerver_http_web_socket_start (
 	struct CerverReceive *cr, struct _HttpReceive *http_receive
 );
 
@@ -515,7 +515,7 @@ CERVER_HIDDEN bool http_web_socket_start (
  *
  * @param[in] handshake the handshake, it can be NULL
  */
-CERVER_HIDDEN void http_web_socket_handshake_delete (HttpWebSocketHandshake *handshake);
+CERVER_HIDDEN void cerver_http_web_socket_handshake_delete (CerverHttpWebSocketHandshake *handshake);
 
 /**
  * @internal
@@ -527,7 +527,7 @@ typedef struct _HttpWebSocketRegistry {
 	pthread_mutex_t mutex;
 
 	/** @internal @brief The first connection of the list. */
-	HttpWebSocket *first;
+	CerverHttpWebSocket *first;
 
 	/** @internal @brief The connections that are registered. */
 	unsigned int count;
@@ -552,7 +552,7 @@ typedef struct _HttpWebSocketRegistry {
 	/** @internal @brief The connections that ended. */
 	u64 n_closed;
 	/** @internal @brief The upgrades that were rejected, by reason. */
-	u64 n_rejected[HTTP_WEB_SOCKET_REJECTIONS];
+	u64 n_rejected[CERVER_HTTP_WEB_SOCKET_REJECTIONS];
 	/** @internal @brief The data messages that were received. */
 	u64 n_messages_received;
 	/** @internal @brief The data messages that were sent. */
@@ -565,12 +565,12 @@ typedef struct _HttpWebSocketRegistry {
 	u64 n_slow;
 	/** @internal @brief The connections that ended with an error. */
 	u64 n_errors;
-	/** @internal @brief The connections that ended with each close code from #HTTP_WEB_SOCKET_CLOSE_CODES_FIRST. */
-	u64 n_closes[HTTP_WEB_SOCKET_CLOSE_CODES_SIZE];
+	/** @internal @brief The connections that ended with each close code from #CERVER_HTTP_WEB_SOCKET_CLOSE_CODES_FIRST. */
+	u64 n_closes[CERVER_HTTP_WEB_SOCKET_CLOSE_CODES_SIZE];
 	/** @internal @brief The connections that ended with any other close code. */
 	u64 n_closes_other;
 
-} HttpWebSocketRegistry;
+} CerverHttpWebSocketRegistry;
 
 /**
  * @internal
@@ -578,7 +578,7 @@ typedef struct _HttpWebSocketRegistry {
  *
  * @return the new registry, NULL if it could not be allocated
  */
-CERVER_HIDDEN HttpWebSocketRegistry *http_web_socket_registry_create (void);
+CERVER_HIDDEN CerverHttpWebSocketRegistry *cerver_http_web_socket_registry_create (void);
 
 /**
  * @internal
@@ -586,7 +586,7 @@ CERVER_HIDDEN HttpWebSocketRegistry *http_web_socket_registry_create (void);
  *
  * @param[in] registry the registry, it can be NULL
  */
-CERVER_HIDDEN void http_web_socket_registry_delete (HttpWebSocketRegistry *registry);
+CERVER_HIDDEN void cerver_http_web_socket_registry_delete (CerverHttpWebSocketRegistry *registry);
 
 /**
  * @internal
@@ -595,7 +595,7 @@ CERVER_HIDDEN void http_web_socket_registry_delete (HttpWebSocketRegistry *regis
  * @param[in,out] registry the registry
  * @return false when the cerver has its most connections or it is stopping
  */
-CERVER_HIDDEN bool http_web_socket_registry_reserve (HttpWebSocketRegistry *registry);
+CERVER_HIDDEN bool cerver_http_web_socket_registry_reserve (CerverHttpWebSocketRegistry *registry);
 
 /**
  * @internal
@@ -603,7 +603,7 @@ CERVER_HIDDEN bool http_web_socket_registry_reserve (HttpWebSocketRegistry *regi
  *
  * @param[in,out] registry the registry
  */
-CERVER_HIDDEN void http_web_socket_registry_unreserve (HttpWebSocketRegistry *registry);
+CERVER_HIDDEN void cerver_http_web_socket_registry_unreserve (CerverHttpWebSocketRegistry *registry);
 
 /**
  * @internal
@@ -614,8 +614,8 @@ CERVER_HIDDEN void http_web_socket_registry_unreserve (HttpWebSocketRegistry *re
  * @retval 0 the connection was added
  * @retval 1 the cerver is stopping
  */
-CERVER_HIDDEN u8 http_web_socket_registry_add (
-	HttpWebSocketRegistry *registry, HttpWebSocket *web_socket
+CERVER_HIDDEN u8 cerver_http_web_socket_registry_add (
+	CerverHttpWebSocketRegistry *registry, CerverHttpWebSocket *web_socket
 );
 
 /**
@@ -625,8 +625,8 @@ CERVER_HIDDEN u8 http_web_socket_registry_add (
  * @param[in,out] registry the registry
  * @param[in,out] web_socket the connection
  */
-CERVER_HIDDEN void http_web_socket_registry_remove (
-	HttpWebSocketRegistry *registry, HttpWebSocket *web_socket
+CERVER_HIDDEN void cerver_http_web_socket_registry_remove (
+	CerverHttpWebSocketRegistry *registry, CerverHttpWebSocket *web_socket
 );
 
 /**
@@ -635,7 +635,7 @@ CERVER_HIDDEN void http_web_socket_registry_remove (
  *
  * @param[in,out] registry the registry
  */
-CERVER_HIDDEN void http_web_socket_registry_go_away (HttpWebSocketRegistry *registry);
+CERVER_HIDDEN void cerver_http_web_socket_registry_go_away (CerverHttpWebSocketRegistry *registry);
 
 /**
  * @internal
@@ -643,7 +643,7 @@ CERVER_HIDDEN void http_web_socket_registry_go_away (HttpWebSocketRegistry *regi
  *
  * @param[in,out] registry the registry
  */
-CERVER_HIDDEN void http_web_socket_registry_abort (HttpWebSocketRegistry *registry);
+CERVER_HIDDEN void cerver_http_web_socket_registry_abort (CerverHttpWebSocketRegistry *registry);
 
 /**
  * @internal
@@ -652,8 +652,8 @@ CERVER_HIDDEN void http_web_socket_registry_abort (HttpWebSocketRegistry *regist
  * @param[in,out] registry the registry
  * @param[in] rejection the reason
  */
-CERVER_HIDDEN void http_web_socket_registry_count_rejection (
-	HttpWebSocketRegistry *registry, const HttpWebSocketRejection rejection
+CERVER_HIDDEN void cerver_http_web_socket_registry_count_rejection (
+	CerverHttpWebSocketRegistry *registry, const CerverHttpWebSocketRejection rejection
 );
 
 /**
@@ -663,15 +663,15 @@ CERVER_HIDDEN void http_web_socket_registry_count_rejection (
  * @param[in,out] registry the registry
  * @param[in] code the close code
  */
-CERVER_HIDDEN void http_web_socket_registry_count_close (
-	HttpWebSocketRegistry *registry, const u16 code
+CERVER_HIDDEN void cerver_http_web_socket_registry_count_close (
+	CerverHttpWebSocketRegistry *registry, const u16 code
 );
 
 /**
  * @internal
  * @brief What the client takes from the response of the server.
  */
-typedef struct HttpWebSocketClientResponse {
+typedef struct CerverHttpWebSocketClientResponse {
 
 	/** @internal @brief The status of the response. */
 	int status;
@@ -683,15 +683,15 @@ typedef struct HttpWebSocketClientResponse {
 	bool invalid;
 
 	/** @internal @brief The value of the Upgrade header. */
-	char upgrade[HTTP_WEB_SOCKET_CLIENT_VALUE_SIZE];
+	char upgrade[CERVER_HTTP_WEB_SOCKET_CLIENT_VALUE_SIZE];
 	/** @internal @brief The value of the Connection header. */
-	char connection[HTTP_WEB_SOCKET_CLIENT_VALUE_SIZE];
+	char connection[CERVER_HTTP_WEB_SOCKET_CLIENT_VALUE_SIZE];
 	/** @internal @brief The value of the Sec-WebSocket-Accept header. */
-	char accept[HTTP_WEB_SOCKET_CLIENT_VALUE_SIZE];
+	char accept[CERVER_HTTP_WEB_SOCKET_CLIENT_VALUE_SIZE];
 	/** @internal @brief The value of the Sec-WebSocket-Protocol header. */
-	char protocol[HTTP_WEB_SOCKET_CLIENT_VALUE_SIZE];
+	char protocol[CERVER_HTTP_WEB_SOCKET_CLIENT_VALUE_SIZE];
 	/** @internal @brief The value of the Sec-WebSocket-Extensions header. */
-	char extensions[HTTP_WEB_SOCKET_CLIENT_VALUE_SIZE];
+	char extensions[CERVER_HTTP_WEB_SOCKET_CLIENT_VALUE_SIZE];
 
 	/** @internal @brief The response had a Sec-WebSocket-Protocol. */
 	bool has_protocol;
@@ -701,14 +701,14 @@ typedef struct HttpWebSocketClientResponse {
 	/** @internal @brief The bytes of the response until its empty line, the frames of the server can follow them. */
 	size_t size;
 
-} HttpWebSocketClientResponse;
+} CerverHttpWebSocketClientResponse;
 
-/** @internal @brief A result of http_web_socket_client_response_parse (): the response is complete. */
-#define HTTP_WEB_SOCKET_CLIENT_RESPONSE_COMPLETE	0
-/** @internal @brief A result of http_web_socket_client_response_parse (): it needs more bytes. */
-#define HTTP_WEB_SOCKET_CLIENT_RESPONSE_PARTIAL		1
-/** @internal @brief A result of http_web_socket_client_response_parse (): the response is not valid. */
-#define HTTP_WEB_SOCKET_CLIENT_RESPONSE_INVALID		2
+/** @internal @brief A result of cerver_http_web_socket_client_response_parse (): the response is complete. */
+#define CERVER_HTTP_WEB_SOCKET_CLIENT_RESPONSE_COMPLETE	0
+/** @internal @brief A result of cerver_http_web_socket_client_response_parse (): it needs more bytes. */
+#define CERVER_HTTP_WEB_SOCKET_CLIENT_RESPONSE_PARTIAL		1
+/** @internal @brief A result of cerver_http_web_socket_client_response_parse (): the response is not valid. */
+#define CERVER_HTTP_WEB_SOCKET_CLIENT_RESPONSE_INVALID		2
 
 /**
  * @internal
@@ -717,15 +717,15 @@ typedef struct HttpWebSocketClientResponse {
  * @param[in] data the bytes of the response
  * @param[in] size the number of bytes
  * @param[out] response what the client takes from the response
- * @retval HTTP_WEB_SOCKET_CLIENT_RESPONSE_COMPLETE the response is complete
- * @retval HTTP_WEB_SOCKET_CLIENT_RESPONSE_PARTIAL it needs more bytes
- * @retval HTTP_WEB_SOCKET_CLIENT_RESPONSE_INVALID it is not valid (invalid is set), also without its end in
- * #HTTP_WEB_SOCKET_CLIENT_RESPONSE_SIZE bytes
+ * @retval CERVER_HTTP_WEB_SOCKET_CLIENT_RESPONSE_COMPLETE the response is complete
+ * @retval CERVER_HTTP_WEB_SOCKET_CLIENT_RESPONSE_PARTIAL it needs more bytes
+ * @retval CERVER_HTTP_WEB_SOCKET_CLIENT_RESPONSE_INVALID it is not valid (invalid is set), also without its end in
+ * #CERVER_HTTP_WEB_SOCKET_CLIENT_RESPONSE_SIZE bytes
  * @note For the internal methods of cerver.
  */
-CERVER_PRIVATE u8 http_web_socket_client_response_parse (
+CERVER_PRIVATE u8 cerver_http_web_socket_client_response_parse (
 	const char *data, const size_t size,
-	HttpWebSocketClientResponse *response
+	CerverHttpWebSocketClientResponse *response
 );
 
 /**
@@ -744,11 +744,11 @@ CERVER_PRIVATE u8 http_web_socket_client_response_parse (
  * @return true when the connection can start
  * @note For the internal methods of cerver.
  */
-CERVER_PRIVATE bool http_web_socket_client_response_check (
-	const HttpWebSocketClientResponse *response, const char *key,
+CERVER_PRIVATE bool cerver_http_web_socket_client_response_check (
+	const CerverHttpWebSocketClientResponse *response, const char *key,
 	char * const *protocols, const unsigned int n_protocols,
-	const HttpWebSocketDeflateOptions *options,
-	const char **protocol, bool *compression, HttpWebSocketDeflateParameters *parameters
+	const CerverHttpWebSocketDeflateOptions *options,
+	const char **protocol, bool *compression, CerverHttpWebSocketDeflateParameters *parameters
 );
 
 /**
@@ -758,17 +758,17 @@ CERVER_PRIVATE bool http_web_socket_client_response_check (
 struct _HttpWebSocketClient {
 
 	/** @internal @brief The host of the url. */
-	char host[HTTP_WEB_SOCKET_CLIENT_HOST_SIZE];
+	char host[CERVER_HTTP_WEB_SOCKET_CLIENT_HOST_SIZE];
 	/** @internal @brief The port of the url. */
 	u16 port;
 	/** @internal @brief The path and the query of the url. */
-	char path[HTTP_WEB_SOCKET_CLIENT_PATH_SIZE];
+	char path[CERVER_HTTP_WEB_SOCKET_CLIENT_PATH_SIZE];
 
 	/** @internal @brief The extra headers of the request, "Name: value". */
 	DoubleList *headers;
 
 	/** @internal @brief The methods, the limits and the timeouts of the connection, the subprotocols and the compression that are offered. */
-	HttpWebSocketSettings settings;
+	CerverHttpWebSocketSettings settings;
 
 	/** @internal @brief The milliseconds of each connect (). */
 	unsigned int connect_timeout;
@@ -786,12 +786,12 @@ struct _HttpWebSocketClient {
 	pthread_mutex_t mutex;
 
 	/** @internal @brief The connection of now, NULL between connections. */
-	HttpWebSocket *web_socket;
+	CerverHttpWebSocket *web_socket;
 
 	/** @internal @brief Wakes up the wait between reconnections (an eventfd). */
 	int wake_fd;
 
-	/** @internal @brief http_web_socket_client_close () or delete (): there are no more reconnections. */
+	/** @internal @brief cerver_http_web_socket_client_close () or delete (): there are no more reconnections. */
 	bool stopping;
 
 	/** @internal @brief The thread of the client. */
@@ -836,7 +836,7 @@ struct _HttpWebSocketClient {
  * @param[in] random a random value
  * @return the milliseconds
  */
-CERVER_PRIVATE unsigned int http_web_socket_client_backoff_delay (
+CERVER_PRIVATE unsigned int cerver_http_web_socket_client_backoff_delay (
 	const unsigned int min, const unsigned int max,
 	const unsigned int n_failures, const unsigned int random
 );

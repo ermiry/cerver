@@ -49,19 +49,19 @@
 
 // the smallest window of the extension: zlib does not compress with it, the compressor of cerver does
 #ifdef CERVER_ZLIB
-#define DEFLATE_TEST_MIN_COMPRESSION_BITS		HTTP_WEB_SOCKET_DEFLATE_MIN_COMPRESSION_BITS
+#define DEFLATE_TEST_MIN_COMPRESSION_BITS		CERVER_HTTP_WEB_SOCKET_DEFLATE_MIN_COMPRESSION_BITS
 #define DEFLATE_TEST_SMALLEST_RESPONSE			""
 #define DEFLATE_TEST_SMALLEST_FIRST_RESPONSE	"permessage-deflate; server_max_window_bits=9"
 #else
-#define DEFLATE_TEST_MIN_COMPRESSION_BITS		HTTP_WEB_SOCKET_DEFLATE_MIN_WINDOW_BITS
+#define DEFLATE_TEST_MIN_COMPRESSION_BITS		CERVER_HTTP_WEB_SOCKET_DEFLATE_MIN_WINDOW_BITS
 #define DEFLATE_TEST_SMALLEST_RESPONSE			"permessage-deflate; server_max_window_bits=8"
 #define DEFLATE_TEST_SMALLEST_FIRST_RESPONSE	"permessage-deflate; server_max_window_bits=8"
 #endif
 
-static HttpWebSocketDeflateOptions deflate_test_options (void) {
+static CerverHttpWebSocketDeflateOptions deflate_test_options (void) {
 
-	HttpWebSocketDeflateOptions options;
-	http_web_socket_deflate_options_init (&options);
+	CerverHttpWebSocketDeflateOptions options;
+	cerver_http_web_socket_deflate_options_init (&options);
 	options.enabled = true;
 
 	return options;
@@ -70,16 +70,16 @@ static HttpWebSocketDeflateOptions deflate_test_options (void) {
 
 // the server negotiates the offers, and returns the value of its response, "" when it declined them
 static const char *deflate_test_negotiate (
-	const char *offers, const HttpWebSocketDeflateOptions *options,
-	HttpWebSocketDeflateParameters *parameters
+	const char *offers, const CerverHttpWebSocketDeflateOptions *options,
+	CerverHttpWebSocketDeflateParameters *parameters
 ) {
 
-	static char response[HTTP_WEB_SOCKET_DEFLATE_HEADER_SIZE];
+	static char response[CERVER_HTTP_WEB_SOCKET_DEFLATE_HEADER_SIZE];
 	response[0] = '\0';
 
-	if (http_web_socket_deflate_negotiate (offers, strlen (offers), options, parameters)) {
+	if (cerver_http_web_socket_deflate_negotiate (offers, strlen (offers), options, parameters)) {
 		test_check (
-			http_web_socket_deflate_response (parameters, response, HTTP_WEB_SOCKET_DEFLATE_HEADER_SIZE) > 0,
+			cerver_http_web_socket_deflate_response (parameters, response, CERVER_HTTP_WEB_SOCKET_DEFLATE_HEADER_SIZE) > 0,
 			"the response did not fit"
 		);
 	}
@@ -90,8 +90,8 @@ static const char *deflate_test_negotiate (
 
 static void test_deflate_negotiate (void) {
 
-	HttpWebSocketDeflateOptions options = deflate_test_options ();
-	HttpWebSocketDeflateParameters parameters;
+	CerverHttpWebSocketDeflateOptions options = deflate_test_options ();
+	CerverHttpWebSocketDeflateParameters parameters;
 
 	test_check_str_eq (deflate_test_negotiate ("permessage-deflate", &options, &parameters), "permessage-deflate", NULL);
 
@@ -153,8 +153,8 @@ static void test_deflate_negotiate (void) {
 // the offers that are declined, and the ones after a broken one
 static void test_deflate_declined (void) {
 
-	const HttpWebSocketDeflateOptions options = deflate_test_options ();
-	HttpWebSocketDeflateParameters parameters;
+	const CerverHttpWebSocketDeflateOptions options = deflate_test_options ();
+	CerverHttpWebSocketDeflateParameters parameters;
 
 	static const char *declined[] = {
 		"",
@@ -199,27 +199,27 @@ static void test_deflate_declined (void) {
 
 }
 
-static bool deflate_test_accept (const char *response, HttpWebSocketDeflateParameters *parameters) {
+static bool deflate_test_accept (const char *response, CerverHttpWebSocketDeflateParameters *parameters) {
 
-	const HttpWebSocketDeflateOptions options = deflate_test_options ();
+	const CerverHttpWebSocketDeflateOptions options = deflate_test_options ();
 
-	return http_web_socket_deflate_accept (response, strlen (response), &options, parameters);
+	return cerver_http_web_socket_deflate_accept (response, strlen (response), &options, parameters);
 
 }
 
 // the client validates the response to its offer
 static void test_deflate_client (void) {
 
-	HttpWebSocketDeflateOptions options = deflate_test_options ();
-	HttpWebSocketDeflateParameters parameters;
+	CerverHttpWebSocketDeflateOptions options = deflate_test_options ();
+	CerverHttpWebSocketDeflateParameters parameters;
 
-	char offer[HTTP_WEB_SOCKET_DEFLATE_HEADER_SIZE];
-	test_check (http_web_socket_deflate_offer (&options, offer, sizeof (offer)) > 0, NULL);
+	char offer[CERVER_HTTP_WEB_SOCKET_DEFLATE_HEADER_SIZE];
+	test_check (cerver_http_web_socket_deflate_offer (&options, offer, sizeof (offer)) > 0, NULL);
 	test_check_str_eq (offer, "permessage-deflate; client_max_window_bits", NULL);
 
 	options.no_context_takeover = true;
 	options.window_bits = 12;
-	test_check (http_web_socket_deflate_offer (&options, offer, sizeof (offer)) > 0, NULL);
+	test_check (cerver_http_web_socket_deflate_offer (&options, offer, sizeof (offer)) > 0, NULL);
 	test_check_str_eq (
 		offer, "permessage-deflate; server_no_context_takeover; client_no_context_takeover; client_max_window_bits=12", NULL
 	);
@@ -238,13 +238,13 @@ static void test_deflate_client (void) {
 	test_check_false (deflate_test_accept ("permessage-deflate; client_max_window_bits=8", &parameters));
 	#else
 	test_check_true (deflate_test_accept ("permessage-deflate; client_max_window_bits=8", &parameters));
-	test_check_unsigned_eq (parameters.client_max_window_bits, HTTP_WEB_SOCKET_DEFLATE_MIN_WINDOW_BITS, NULL);
+	test_check_unsigned_eq (parameters.client_max_window_bits, CERVER_HTTP_WEB_SOCKET_DEFLATE_MIN_WINDOW_BITS, NULL);
 	#endif
 	test_check_false (deflate_test_accept ("permessage-deflate; unknown", &parameters));
 
 }
 
-static const u8 deflate_test_mask[HTTP_WEB_SOCKET_MASK_SIZE] = { 0x0A, 0x0B, 0x0C, 0x0D };
+static const u8 deflate_test_mask[CERVER_HTTP_WEB_SOCKET_MASK_SIZE] = { 0x0A, 0x0B, 0x0C, 0x0D };
 
 typedef struct DeflateTestSink {
 
@@ -265,13 +265,13 @@ static int deflate_test_sink (void *sink_ptr, const u8 *bytes, size_t size) {
 
 }
 
-static HttpWebSocketDeflate *deflate_test_create (
-	const HttpWebSocketRole role, const HttpWebSocketDeflateParameters *parameters
+static CerverHttpWebSocketDeflate *deflate_test_create (
+	const CerverHttpWebSocketRole role, const CerverHttpWebSocketDeflateParameters *parameters
 ) {
 
-	const HttpWebSocketDeflateOptions options = deflate_test_options ();
+	const CerverHttpWebSocketDeflateOptions options = deflate_test_options ();
 
-	HttpWebSocketDeflate *deflate = http_web_socket_deflate_create (role, parameters, &options);
+	CerverHttpWebSocketDeflate *deflate = cerver_http_web_socket_deflate_create (role, parameters, &options);
 	test_check_ptr (deflate);
 
 	return deflate;
@@ -281,18 +281,18 @@ static HttpWebSocketDeflate *deflate_test_create (
 // the examples of RFC 7692 section 7.2.3: "Hello" alone, and two of them with a shared window
 static void test_deflate_examples (void) {
 
-	HttpWebSocketDeflateParameters parameters;
-	(void) memset (&parameters, 0, sizeof (HttpWebSocketDeflateParameters));
-	parameters.server_max_window_bits = HTTP_WEB_SOCKET_DEFLATE_MAX_WINDOW_BITS;
-	parameters.client_max_window_bits = HTTP_WEB_SOCKET_DEFLATE_MAX_WINDOW_BITS;
+	CerverHttpWebSocketDeflateParameters parameters;
+	(void) memset (&parameters, 0, sizeof (CerverHttpWebSocketDeflateParameters));
+	parameters.server_max_window_bits = CERVER_HTTP_WEB_SOCKET_DEFLATE_MAX_WINDOW_BITS;
+	parameters.client_max_window_bits = CERVER_HTTP_WEB_SOCKET_DEFLATE_MAX_WINDOW_BITS;
 
-	HttpWebSocketDeflate *client = deflate_test_create (HTTP_WEB_SOCKET_ROLE_CLIENT, &parameters);
+	CerverHttpWebSocketDeflate *client = deflate_test_create (CERVER_HTTP_WEB_SOCKET_ROLE_CLIENT, &parameters);
 
 	u8 output[1 << 6];
 	DeflateTestSink sink = { output, 0 };
 
 	static const u8 hello[] = { 0xf2, 0x48, 0xcd, 0xc9, 0xc9, 0x07, 0x00 };
-	test_check_unsigned_eq (http_web_socket_deflate_decompress (client, hello, sizeof (hello), true, deflate_test_sink, &sink), 0, NULL);
+	test_check_unsigned_eq (cerver_http_web_socket_deflate_decompress (client, hello, sizeof (hello), true, deflate_test_sink, &sink), 0, NULL);
 	test_check_unsigned_eq (sink.size, 5, NULL);
 	test_check (!memcmp (output, "Hello", 5), "the first Hello is wrong");
 
@@ -300,28 +300,28 @@ static void test_deflate_examples (void) {
 	static const u8 second[] = { 0xf2, 0x00, 0x11, 0x00, 0x00 };
 	(void) memset (output, 0, sizeof (output));
 	sink.size = 0;
-	test_check_unsigned_eq (http_web_socket_deflate_decompress (client, second, sizeof (second), true, deflate_test_sink, &sink), 0, NULL);
+	test_check_unsigned_eq (cerver_http_web_socket_deflate_decompress (client, second, sizeof (second), true, deflate_test_sink, &sink), 0, NULL);
 	test_check_unsigned_eq (sink.size, 5, NULL);
 	test_check (!memcmp (output, "Hello", 5), "the second Hello is wrong");
 
 	// an empty message is a single 0x00
-	HttpWebSocketDeflate *server = deflate_test_create (HTTP_WEB_SOCKET_ROLE_SERVER, &parameters);
+	CerverHttpWebSocketDeflate *server = deflate_test_create (CERVER_HTTP_WEB_SOCKET_ROLE_SERVER, &parameters);
 	const u8 *compressed = NULL;
 	size_t compressed_size = 0;
-	test_check_unsigned_eq (http_web_socket_deflate_compress (server, NULL, 0, true, &compressed, &compressed_size), 0, NULL);
+	test_check_unsigned_eq (cerver_http_web_socket_deflate_compress (server, NULL, 0, true, &compressed, &compressed_size), 0, NULL);
 	test_check_unsigned_eq (compressed_size, 1, NULL);
 	test_check_unsigned_eq (compressed[0], 0, NULL);
 
 	// "Hello" alone is the same as the example
 	parameters.server_no_context_takeover = true;
-	HttpWebSocketDeflate *alone = deflate_test_create (HTTP_WEB_SOCKET_ROLE_SERVER, &parameters);
-	test_check_unsigned_eq (http_web_socket_deflate_compress (alone, "Hello", 5, true, &compressed, &compressed_size), 0, NULL);
+	CerverHttpWebSocketDeflate *alone = deflate_test_create (CERVER_HTTP_WEB_SOCKET_ROLE_SERVER, &parameters);
+	test_check_unsigned_eq (cerver_http_web_socket_deflate_compress (alone, "Hello", 5, true, &compressed, &compressed_size), 0, NULL);
 	test_check_unsigned_eq (compressed_size, sizeof (hello), NULL);
 	test_check (!memcmp (compressed, hello, sizeof (hello)), "the compressed Hello is not the one of the example");
 
-	http_web_socket_deflate_delete (client);
-	http_web_socket_deflate_delete (server);
-	http_web_socket_deflate_delete (alone);
+	cerver_http_web_socket_deflate_delete (client);
+	cerver_http_web_socket_deflate_delete (server);
+	cerver_http_web_socket_deflate_delete (alone);
 
 }
 
@@ -332,13 +332,13 @@ static void test_deflate_examples (void) {
 // so it went out as a payload of 0 bytes, that the peer can not inflate
 static void test_deflate_empty_messages (void) {
 
-	HttpWebSocketDeflateParameters parameters;
-	(void) memset (&parameters, 0, sizeof (HttpWebSocketDeflateParameters));
-	parameters.server_max_window_bits = HTTP_WEB_SOCKET_DEFLATE_MAX_WINDOW_BITS;
-	parameters.client_max_window_bits = HTTP_WEB_SOCKET_DEFLATE_MAX_WINDOW_BITS;
+	CerverHttpWebSocketDeflateParameters parameters;
+	(void) memset (&parameters, 0, sizeof (CerverHttpWebSocketDeflateParameters));
+	parameters.server_max_window_bits = CERVER_HTTP_WEB_SOCKET_DEFLATE_MAX_WINDOW_BITS;
+	parameters.client_max_window_bits = CERVER_HTTP_WEB_SOCKET_DEFLATE_MAX_WINDOW_BITS;
 
-	HttpWebSocketDeflate *server = deflate_test_create (HTTP_WEB_SOCKET_ROLE_SERVER, &parameters);
-	HttpWebSocketDeflate *client = deflate_test_create (HTTP_WEB_SOCKET_ROLE_CLIENT, &parameters);
+	CerverHttpWebSocketDeflate *server = deflate_test_create (CERVER_HTTP_WEB_SOCKET_ROLE_SERVER, &parameters);
+	CerverHttpWebSocketDeflate *client = deflate_test_create (CERVER_HTTP_WEB_SOCKET_ROLE_CLIENT, &parameters);
 
 	u8 output[1 << 6];
 	DeflateTestSink sink = { output, 0 };
@@ -352,7 +352,7 @@ static void test_deflate_empty_messages (void) {
 		const size_t size = strlen (messages[i]);
 
 		test_check_unsigned_eq (
-			http_web_socket_deflate_compress (server, size ? messages[i] : NULL, size, true, &compressed, &compressed_size), 0, NULL
+			cerver_http_web_socket_deflate_compress (server, size ? messages[i] : NULL, size, true, &compressed, &compressed_size), 0, NULL
 		);
 
 		if (!size) {
@@ -362,15 +362,15 @@ static void test_deflate_empty_messages (void) {
 
 		sink.size = 0;
 		test_check_unsigned_eq (
-			http_web_socket_deflate_decompress (client, compressed, compressed_size, true, deflate_test_sink, &sink), 0, NULL
+			cerver_http_web_socket_deflate_decompress (client, compressed, compressed_size, true, deflate_test_sink, &sink), 0, NULL
 		);
 
 		test_check_unsigned_eq (sink.size, size, NULL);
 		test_check (!memcmp (output, messages[i], size), "the message is not the one that was compressed");
 	}
 
-	http_web_socket_deflate_delete (client);
-	http_web_socket_deflate_delete (server);
+	cerver_http_web_socket_deflate_delete (client);
+	cerver_http_web_socket_deflate_delete (server);
 
 }
 
@@ -391,15 +391,15 @@ static void test_deflate_round_trip (void) {
 	test_check_ptr (output);
 
 	for (int takeover = 0; takeover <= 1; takeover++) {
-		for (u8 bits = DEFLATE_TEST_MIN_COMPRESSION_BITS; bits <= HTTP_WEB_SOCKET_DEFLATE_MAX_WINDOW_BITS; bits++) {
-			HttpWebSocketDeflateParameters parameters;
-			(void) memset (&parameters, 0, sizeof (HttpWebSocketDeflateParameters));
+		for (u8 bits = DEFLATE_TEST_MIN_COMPRESSION_BITS; bits <= CERVER_HTTP_WEB_SOCKET_DEFLATE_MAX_WINDOW_BITS; bits++) {
+			CerverHttpWebSocketDeflateParameters parameters;
+			(void) memset (&parameters, 0, sizeof (CerverHttpWebSocketDeflateParameters));
 			parameters.server_no_context_takeover = !takeover;
 			parameters.server_max_window_bits = bits;
-			parameters.client_max_window_bits = HTTP_WEB_SOCKET_DEFLATE_MAX_WINDOW_BITS;
+			parameters.client_max_window_bits = CERVER_HTTP_WEB_SOCKET_DEFLATE_MAX_WINDOW_BITS;
 
-			HttpWebSocketDeflate *server = deflate_test_create (HTTP_WEB_SOCKET_ROLE_SERVER, &parameters);
-			HttpWebSocketDeflate *client = deflate_test_create (HTTP_WEB_SOCKET_ROLE_CLIENT, &parameters);
+			CerverHttpWebSocketDeflate *server = deflate_test_create (CERVER_HTTP_WEB_SOCKET_ROLE_SERVER, &parameters);
+			CerverHttpWebSocketDeflate *client = deflate_test_create (CERVER_HTTP_WEB_SOCKET_ROLE_CLIENT, &parameters);
 
 			for (unsigned int n = 0; n < DEFLATE_TEST_MESSAGES; n++) {
 				const size_t size = (n * DEFLATE_TEST_MESSAGE_SIZE) / DEFLATE_TEST_MESSAGES;
@@ -408,7 +408,7 @@ static void test_deflate_round_trip (void) {
 				const u8 *compressed = NULL;
 				size_t compressed_size = 0;
 				test_check_unsigned_eq (
-					http_web_socket_deflate_compress (server, message, size, true, &compressed, &compressed_size), 0, NULL
+					cerver_http_web_socket_deflate_compress (server, message, size, true, &compressed, &compressed_size), 0, NULL
 				);
 
 				// the compressed message is decompressed in pieces of 3 bytes
@@ -416,18 +416,18 @@ static void test_deflate_round_trip (void) {
 				for (size_t position = 0; position < compressed_size; position += 3) {
 					const size_t piece = ((compressed_size - position) > 3) ? 3 : (compressed_size - position);
 					test_check_unsigned_eq (
-						http_web_socket_deflate_decompress (client, compressed + position, piece, false, deflate_test_sink, &sink),
+						cerver_http_web_socket_deflate_decompress (client, compressed + position, piece, false, deflate_test_sink, &sink),
 						0, NULL
 					);
 				}
 
-				test_check_unsigned_eq (http_web_socket_deflate_decompress (client, NULL, 0, true, deflate_test_sink, &sink), 0, NULL);
+				test_check_unsigned_eq (cerver_http_web_socket_deflate_decompress (client, NULL, 0, true, deflate_test_sink, &sink), 0, NULL);
 				test_check_unsigned_eq (sink.size, size, NULL);
 				test_check (!memcmp (output, message, size), "the message changed in its round trip");
 			}
 
-			http_web_socket_deflate_delete (server);
-			http_web_socket_deflate_delete (client);
+			cerver_http_web_socket_deflate_delete (server);
+			cerver_http_web_socket_deflate_delete (client);
 		}
 	}
 
@@ -436,16 +436,16 @@ static void test_deflate_round_trip (void) {
 
 }
 
-// a message compressed in pieces, as http_web_socket_send_write () does
+// a message compressed in pieces, as cerver_http_web_socket_send_write () does
 static void test_deflate_stream (void) {
 
-	HttpWebSocketDeflateParameters parameters;
-	(void) memset (&parameters, 0, sizeof (HttpWebSocketDeflateParameters));
-	parameters.server_max_window_bits = HTTP_WEB_SOCKET_DEFLATE_MAX_WINDOW_BITS;
-	parameters.client_max_window_bits = HTTP_WEB_SOCKET_DEFLATE_MAX_WINDOW_BITS;
+	CerverHttpWebSocketDeflateParameters parameters;
+	(void) memset (&parameters, 0, sizeof (CerverHttpWebSocketDeflateParameters));
+	parameters.server_max_window_bits = CERVER_HTTP_WEB_SOCKET_DEFLATE_MAX_WINDOW_BITS;
+	parameters.client_max_window_bits = CERVER_HTTP_WEB_SOCKET_DEFLATE_MAX_WINDOW_BITS;
 
-	HttpWebSocketDeflate *server = deflate_test_create (HTTP_WEB_SOCKET_ROLE_SERVER, &parameters);
-	HttpWebSocketDeflate *client = deflate_test_create (HTTP_WEB_SOCKET_ROLE_CLIENT, &parameters);
+	CerverHttpWebSocketDeflate *server = deflate_test_create (CERVER_HTTP_WEB_SOCKET_ROLE_SERVER, &parameters);
+	CerverHttpWebSocketDeflate *client = deflate_test_create (CERVER_HTTP_WEB_SOCKET_ROLE_CLIENT, &parameters);
 
 	u8 *message = (u8 *) malloc (DEFLATE_TEST_MESSAGE_SIZE);
 	u8 *output = (u8 *) malloc (DEFLATE_TEST_OUTPUT_SIZE);
@@ -464,25 +464,25 @@ static void test_deflate_stream (void) {
 		const u8 *compressed = NULL;
 		size_t compressed_size = 0;
 		test_check_unsigned_eq (
-			http_web_socket_deflate_compress (server, message + (i * piece), size, end, &compressed, &compressed_size), 0, NULL
+			cerver_http_web_socket_deflate_compress (server, message + (i * piece), size, end, &compressed, &compressed_size), 0, NULL
 		);
 
 		test_check_unsigned_eq (
-			http_web_socket_deflate_decompress (client, compressed, compressed_size, end, deflate_test_sink, &sink), 0, NULL
+			cerver_http_web_socket_deflate_decompress (client, compressed, compressed_size, end, deflate_test_sink, &sink), 0, NULL
 		);
 	}
 
 	test_check_unsigned_eq (sink.size, DEFLATE_TEST_MESSAGE_SIZE, NULL);
 	test_check (!memcmp (output, message, DEFLATE_TEST_MESSAGE_SIZE), "the streamed message changed");
 
-	http_web_socket_deflate_delete (server);
-	http_web_socket_deflate_delete (client);
+	cerver_http_web_socket_deflate_delete (server);
+	cerver_http_web_socket_deflate_delete (client);
 	free (message);
 	free (output);
 
 }
 
-static int deflate_test_count (void *data, HttpWebSocketOpcode type, const u8 *payload, size_t size) {
+static int deflate_test_count (void *data, CerverHttpWebSocketOpcode type, const u8 *payload, size_t size) {
 
 	(void) type;
 	(void) payload;
@@ -494,7 +494,7 @@ static int deflate_test_count (void *data, HttpWebSocketOpcode type, const u8 *p
 
 }
 
-static const HttpWebSocketReceiverHandlers deflate_test_handlers = {
+static const CerverHttpWebSocketReceiverHandlers deflate_test_handlers = {
 	deflate_test_count, NULL, NULL, NULL, NULL
 };
 
@@ -502,13 +502,13 @@ static const HttpWebSocketReceiverHandlers deflate_test_handlers = {
 // without decompressing it all
 static void test_deflate_bomb (void) {
 
-	HttpWebSocketDeflateParameters parameters;
-	(void) memset (&parameters, 0, sizeof (HttpWebSocketDeflateParameters));
-	parameters.server_max_window_bits = HTTP_WEB_SOCKET_DEFLATE_MAX_WINDOW_BITS;
-	parameters.client_max_window_bits = HTTP_WEB_SOCKET_DEFLATE_MAX_WINDOW_BITS;
+	CerverHttpWebSocketDeflateParameters parameters;
+	(void) memset (&parameters, 0, sizeof (CerverHttpWebSocketDeflateParameters));
+	parameters.server_max_window_bits = CERVER_HTTP_WEB_SOCKET_DEFLATE_MAX_WINDOW_BITS;
+	parameters.client_max_window_bits = CERVER_HTTP_WEB_SOCKET_DEFLATE_MAX_WINDOW_BITS;
 
-	HttpWebSocketDeflate *client = deflate_test_create (HTTP_WEB_SOCKET_ROLE_CLIENT, &parameters);
-	HttpWebSocketDeflate *server = deflate_test_create (HTTP_WEB_SOCKET_ROLE_SERVER, &parameters);
+	CerverHttpWebSocketDeflate *client = deflate_test_create (CERVER_HTTP_WEB_SOCKET_ROLE_CLIENT, &parameters);
+	CerverHttpWebSocketDeflate *server = deflate_test_create (CERVER_HTTP_WEB_SOCKET_ROLE_SERVER, &parameters);
 
 	u8 *zeros = (u8 *) calloc (1, DEFLATE_TEST_BOMB_SIZE);
 	test_check_ptr (zeros);
@@ -516,33 +516,33 @@ static void test_deflate_bomb (void) {
 	const u8 *compressed = NULL;
 	size_t compressed_size = 0;
 	test_check_unsigned_eq (
-		http_web_socket_deflate_compress (client, zeros, DEFLATE_TEST_BOMB_SIZE, true, &compressed, &compressed_size), 0, NULL
+		cerver_http_web_socket_deflate_compress (client, zeros, DEFLATE_TEST_BOMB_SIZE, true, &compressed, &compressed_size), 0, NULL
 	);
 
 	test_check (compressed_size < DEFLATE_TEST_BOMB_LIMIT, "the bomb is not small");
 
-	u8 *frame = (u8 *) malloc (compressed_size + HTTP_WEB_SOCKET_FRAME_HEADER_MAX_SIZE);
+	u8 *frame = (u8 *) malloc (compressed_size + CERVER_HTTP_WEB_SOCKET_FRAME_HEADER_MAX_SIZE);
 	test_check_ptr (frame);
-	size_t size = http_web_socket_frame_header (frame, true, true, HTTP_WEB_SOCKET_OPCODE_BINARY, compressed_size, deflate_test_mask);
+	size_t size = cerver_http_web_socket_frame_header (frame, true, true, CERVER_HTTP_WEB_SOCKET_OPCODE_BINARY, compressed_size, deflate_test_mask);
 	(void) memcpy (frame + size, compressed, compressed_size);
-	http_web_socket_mask (frame + size, compressed_size, deflate_test_mask, 0);
+	cerver_http_web_socket_mask (frame + size, compressed_size, deflate_test_mask, 0);
 	size += compressed_size;
 
 	unsigned int n_messages = 0;
-	HttpWebSocketReceiver receiver;
-	http_web_socket_receiver_init (
-		&receiver, HTTP_WEB_SOCKET_ROLE_SERVER, DEFLATE_TEST_BOMB_LIMIT, DEFLATE_TEST_BOMB_LIMIT,
+	CerverHttpWebSocketReceiver receiver;
+	cerver_http_web_socket_receiver_init (
+		&receiver, CERVER_HTTP_WEB_SOCKET_ROLE_SERVER, DEFLATE_TEST_BOMB_LIMIT, DEFLATE_TEST_BOMB_LIMIT,
 		server, &deflate_test_handlers, &n_messages
 	);
 
-	test_check_int_eq (http_web_socket_receiver_execute (&receiver, frame, size, NULL), HTTP_WEB_SOCKET_RECEIVE_FAILED, NULL);
-	test_check_unsigned_eq (receiver.close_code, HTTP_WEB_SOCKET_CLOSE_MESSAGE_TOO_BIG, NULL);
+	test_check_int_eq (cerver_http_web_socket_receiver_execute (&receiver, frame, size, NULL), CERVER_HTTP_WEB_SOCKET_RECEIVE_FAILED, NULL);
+	test_check_unsigned_eq (receiver.close_code, CERVER_HTTP_WEB_SOCKET_CLOSE_MESSAGE_TOO_BIG, NULL);
 	test_check_unsigned_eq (n_messages, 0, NULL);
 	test_check (receiver.message_capacity <= DEFLATE_TEST_BOMB_LIMIT, "the bomb was kept in memory");
 
-	http_web_socket_receiver_end (&receiver);
-	http_web_socket_deflate_delete (client);
-	http_web_socket_deflate_delete (server);
+	cerver_http_web_socket_receiver_end (&receiver);
+	cerver_http_web_socket_deflate_delete (client);
+	cerver_http_web_socket_deflate_delete (server);
 	free (zeros);
 	free (frame);
 
@@ -569,25 +569,25 @@ static void test_deflate_final_block (void) {
 	);
 	cerver_deflate_delete (stream);
 
-	HttpWebSocketDeflateParameters parameters;
-	(void) memset (&parameters, 0, sizeof (HttpWebSocketDeflateParameters));
-	parameters.server_max_window_bits = HTTP_WEB_SOCKET_DEFLATE_MAX_WINDOW_BITS;
-	parameters.client_max_window_bits = HTTP_WEB_SOCKET_DEFLATE_MAX_WINDOW_BITS;
-	HttpWebSocketDeflate *client = deflate_test_create (HTTP_WEB_SOCKET_ROLE_CLIENT, &parameters);
+	CerverHttpWebSocketDeflateParameters parameters;
+	(void) memset (&parameters, 0, sizeof (CerverHttpWebSocketDeflateParameters));
+	parameters.server_max_window_bits = CERVER_HTTP_WEB_SOCKET_DEFLATE_MAX_WINDOW_BITS;
+	parameters.client_max_window_bits = CERVER_HTTP_WEB_SOCKET_DEFLATE_MAX_WINDOW_BITS;
+	CerverHttpWebSocketDeflate *client = deflate_test_create (CERVER_HTTP_WEB_SOCKET_ROLE_CLIENT, &parameters);
 
 	u8 output[1 << 6];
 	for (int message = 0; message < 2; message++) {
 		DeflateTestSink sink = { output, 0 };
-		test_check_unsigned_eq (http_web_socket_deflate_decompress (client, compressed, compressed_size, false, deflate_test_sink, &sink), 0, NULL);
-		test_check_unsigned_eq (http_web_socket_deflate_decompress (client, NULL, 0, true, deflate_test_sink, &sink), 0, NULL);
+		test_check_unsigned_eq (cerver_http_web_socket_deflate_decompress (client, compressed, compressed_size, false, deflate_test_sink, &sink), 0, NULL);
+		test_check_unsigned_eq (cerver_http_web_socket_deflate_decompress (client, NULL, 0, true, deflate_test_sink, &sink), 0, NULL);
 		test_check_unsigned_eq (sink.size, 5, NULL);
 		test_check (!memcmp (output, "Final", 5), "the final block is wrong");
 	}
 
 	// a block with BFINAL ends the stream of zlib, not the message: other blocks can follow it
 	DeflateTestSink sink = { output, 0 };
-	test_check_unsigned_eq (http_web_socket_deflate_decompress (client, compressed, compressed_size, false, deflate_test_sink, &sink), 0, NULL);
-	test_check_unsigned_eq (http_web_socket_deflate_decompress (client, compressed, compressed_size, true, deflate_test_sink, &sink), 0, NULL);
+	test_check_unsigned_eq (cerver_http_web_socket_deflate_decompress (client, compressed, compressed_size, false, deflate_test_sink, &sink), 0, NULL);
+	test_check_unsigned_eq (cerver_http_web_socket_deflate_decompress (client, compressed, compressed_size, true, deflate_test_sink, &sink), 0, NULL);
 	test_check_unsigned_eq (sink.size, 10, NULL);
 	test_check (!memcmp (output, "FinalFinal", 10), "the final blocks are wrong");
 
@@ -595,7 +595,7 @@ static void test_deflate_final_block (void) {
 	// of an empty block without its tail, it was rejected because something followed the last block
 	static const u8 hello[] = { 0xf3, 0x48, 0xcd, 0xc9, 0xc9, 0x07, 0x00, 0x00 };
 	sink.size = 0;
-	test_check_unsigned_eq (http_web_socket_deflate_decompress (client, hello, sizeof (hello), true, deflate_test_sink, &sink), 0, NULL);
+	test_check_unsigned_eq (cerver_http_web_socket_deflate_decompress (client, hello, sizeof (hello), true, deflate_test_sink, &sink), 0, NULL);
 	test_check_unsigned_eq (sink.size, 5, NULL);
 	test_check (!memcmp (output, "Hello", 5), "the Hello of the example is wrong");
 
@@ -604,11 +604,11 @@ static void test_deflate_final_block (void) {
 	static const u8 second[] = { 0xf2, 0x00, 0x11, 0x00, 0x00 };
 	(void) memset (output, 0, sizeof (output));
 	sink.size = 0;
-	test_check_unsigned_eq (http_web_socket_deflate_decompress (client, second, sizeof (second), true, deflate_test_sink, &sink), 0, NULL);
+	test_check_unsigned_eq (cerver_http_web_socket_deflate_decompress (client, second, sizeof (second), true, deflate_test_sink, &sink), 0, NULL);
 	test_check_unsigned_eq (sink.size, 5, NULL);
 	test_check (!memcmp (output, "Hello", 5), "the Hello with the window is wrong");
 
-	http_web_socket_deflate_delete (client);
+	cerver_http_web_socket_deflate_delete (client);
 
 }
 
@@ -616,46 +616,46 @@ static void test_deflate_final_block (void) {
 // and the message after it failed because the inflater was still inside that block
 static void test_deflate_truncated (void) {
 
-	HttpWebSocketDeflateParameters parameters;
-	(void) memset (&parameters, 0, sizeof (HttpWebSocketDeflateParameters));
-	parameters.server_max_window_bits = HTTP_WEB_SOCKET_DEFLATE_MAX_WINDOW_BITS;
-	parameters.client_max_window_bits = HTTP_WEB_SOCKET_DEFLATE_MAX_WINDOW_BITS;
+	CerverHttpWebSocketDeflateParameters parameters;
+	(void) memset (&parameters, 0, sizeof (CerverHttpWebSocketDeflateParameters));
+	parameters.server_max_window_bits = CERVER_HTTP_WEB_SOCKET_DEFLATE_MAX_WINDOW_BITS;
+	parameters.client_max_window_bits = CERVER_HTTP_WEB_SOCKET_DEFLATE_MAX_WINDOW_BITS;
 
 	u8 output[1 << 6];
 	DeflateTestSink sink = { output, 0 };
 
 	// a compressed message without a payload, an empty one is a 0x00
-	HttpWebSocketDeflate *client = deflate_test_create (HTTP_WEB_SOCKET_ROLE_CLIENT, &parameters);
-	test_check_unsigned_eq (http_web_socket_deflate_decompress (client, NULL, 0, true, deflate_test_sink, &sink), 1, NULL);
-	http_web_socket_deflate_delete (client);
+	CerverHttpWebSocketDeflate *client = deflate_test_create (CERVER_HTTP_WEB_SOCKET_ROLE_CLIENT, &parameters);
+	test_check_unsigned_eq (cerver_http_web_socket_deflate_decompress (client, NULL, 0, true, deflate_test_sink, &sink), 1, NULL);
+	cerver_http_web_socket_deflate_delete (client);
 
 	// Hello without its last byte
 	static const u8 cut[] = { 0xf2, 0x48, 0xcd, 0xc9, 0xc9, 0x07 };
-	client = deflate_test_create (HTTP_WEB_SOCKET_ROLE_CLIENT, &parameters);
+	client = deflate_test_create (CERVER_HTTP_WEB_SOCKET_ROLE_CLIENT, &parameters);
 	sink.size = 0;
-	test_check_unsigned_eq (http_web_socket_deflate_decompress (client, cut, sizeof (cut), true, deflate_test_sink, &sink), 1, NULL);
-	http_web_socket_deflate_delete (client);
+	test_check_unsigned_eq (cerver_http_web_socket_deflate_decompress (client, cut, sizeof (cut), true, deflate_test_sink, &sink), 1, NULL);
+	cerver_http_web_socket_deflate_delete (client);
 
 	// the frames of a connection: a compressed text without payload is a 1007 and no message,
 	// it was an empty text and the 1007 was for the valid message after it
-	HttpWebSocketDeflate *server = deflate_test_create (HTTP_WEB_SOCKET_ROLE_SERVER, &parameters);
+	CerverHttpWebSocketDeflate *server = deflate_test_create (CERVER_HTTP_WEB_SOCKET_ROLE_SERVER, &parameters);
 
-	u8 frame[HTTP_WEB_SOCKET_FRAME_HEADER_MAX_SIZE];
-	const size_t size = http_web_socket_frame_header (frame, true, true, HTTP_WEB_SOCKET_OPCODE_TEXT, 0, deflate_test_mask);
+	u8 frame[CERVER_HTTP_WEB_SOCKET_FRAME_HEADER_MAX_SIZE];
+	const size_t size = cerver_http_web_socket_frame_header (frame, true, true, CERVER_HTTP_WEB_SOCKET_OPCODE_TEXT, 0, deflate_test_mask);
 
 	unsigned int n_messages = 0;
-	HttpWebSocketReceiver receiver;
-	http_web_socket_receiver_init (
-		&receiver, HTTP_WEB_SOCKET_ROLE_SERVER, DEFLATE_TEST_BOMB_LIMIT, DEFLATE_TEST_BOMB_LIMIT,
+	CerverHttpWebSocketReceiver receiver;
+	cerver_http_web_socket_receiver_init (
+		&receiver, CERVER_HTTP_WEB_SOCKET_ROLE_SERVER, DEFLATE_TEST_BOMB_LIMIT, DEFLATE_TEST_BOMB_LIMIT,
 		server, &deflate_test_handlers, &n_messages
 	);
 
-	test_check_int_eq (http_web_socket_receiver_execute (&receiver, frame, size, NULL), HTTP_WEB_SOCKET_RECEIVE_FAILED, NULL);
-	test_check_unsigned_eq (receiver.close_code, HTTP_WEB_SOCKET_CLOSE_INVALID_PAYLOAD, NULL);
+	test_check_int_eq (cerver_http_web_socket_receiver_execute (&receiver, frame, size, NULL), CERVER_HTTP_WEB_SOCKET_RECEIVE_FAILED, NULL);
+	test_check_unsigned_eq (receiver.close_code, CERVER_HTTP_WEB_SOCKET_CLOSE_INVALID_PAYLOAD, NULL);
 	test_check_unsigned_eq (n_messages, 0, NULL);
 
-	http_web_socket_receiver_end (&receiver);
-	http_web_socket_deflate_delete (server);
+	cerver_http_web_socket_receiver_end (&receiver);
+	cerver_http_web_socket_deflate_delete (server);
 
 }
 
@@ -664,21 +664,21 @@ static void test_deflate_truncated (void) {
 // was cut to its 32 bits and reported as a success
 static void test_deflate_failures (void) {
 
-	HttpWebSocketDeflateParameters parameters;
-	(void) memset (&parameters, 0, sizeof (HttpWebSocketDeflateParameters));
-	parameters.server_max_window_bits = HTTP_WEB_SOCKET_DEFLATE_MAX_WINDOW_BITS;
-	parameters.client_max_window_bits = HTTP_WEB_SOCKET_DEFLATE_MAX_WINDOW_BITS;
+	CerverHttpWebSocketDeflateParameters parameters;
+	(void) memset (&parameters, 0, sizeof (CerverHttpWebSocketDeflateParameters));
+	parameters.server_max_window_bits = CERVER_HTTP_WEB_SOCKET_DEFLATE_MAX_WINDOW_BITS;
+	parameters.client_max_window_bits = CERVER_HTTP_WEB_SOCKET_DEFLATE_MAX_WINDOW_BITS;
 
 	u8 output[1 << 6];
 	DeflateTestSink sink = { output, 0 };
 
 	static const u8 hello[] = { 0xf2, 0x48, 0xcd, 0xc9, 0xc9, 0x07, 0x00 };
 	test_check_unsigned_eq (
-		http_web_socket_deflate_decompress (NULL, hello, sizeof (hello), true, deflate_test_sink, &sink),
-		HTTP_WEB_SOCKET_INFLATE_FAILED, NULL
+		cerver_http_web_socket_deflate_decompress (NULL, hello, sizeof (hello), true, deflate_test_sink, &sink),
+		CERVER_HTTP_WEB_SOCKET_INFLATE_FAILED, NULL
 	);
 
-	HttpWebSocketDeflate *server = deflate_test_create (HTTP_WEB_SOCKET_ROLE_SERVER, &parameters);
+	CerverHttpWebSocketDeflate *server = deflate_test_create (CERVER_HTTP_WEB_SOCKET_ROLE_SERVER, &parameters);
 
 	const u8 *compressed = NULL;
 	size_t compressed_size = 0;
@@ -686,24 +686,24 @@ static void test_deflate_failures (void) {
 	// only zlib has a limit of the bytes of a call
 	#if defined (CERVER_ZLIB) && (SIZE_MAX > UINT_MAX)
 	test_check_unsigned_eq (
-		http_web_socket_deflate_compress (server, hello, HTTP_WEB_SOCKET_DEFLATE_INPUT_MAX + 1, true, &compressed, &compressed_size), 1, NULL
+		cerver_http_web_socket_deflate_compress (server, hello, CERVER_HTTP_WEB_SOCKET_DEFLATE_INPUT_MAX + 1, true, &compressed, &compressed_size), 1, NULL
 	);
 
 	test_check_unsigned_eq (
-		http_web_socket_deflate_decompress (server, hello, HTTP_WEB_SOCKET_DEFLATE_INPUT_MAX + 1, true, deflate_test_sink, &sink),
-		HTTP_WEB_SOCKET_INFLATE_FAILED, NULL
+		cerver_http_web_socket_deflate_decompress (server, hello, CERVER_HTTP_WEB_SOCKET_DEFLATE_INPUT_MAX + 1, true, deflate_test_sink, &sink),
+		CERVER_HTTP_WEB_SOCKET_INFLATE_FAILED, NULL
 	);
 	#endif
 
 	// nothing of them was taken
-	test_check_unsigned_eq (http_web_socket_deflate_compress (server, "Hello", 5, true, &compressed, &compressed_size), 0, NULL);
+	test_check_unsigned_eq (cerver_http_web_socket_deflate_compress (server, "Hello", 5, true, &compressed, &compressed_size), 0, NULL);
 	test_check_unsigned_eq (compressed_size, sizeof (hello), NULL);
 	test_check (!memcmp (compressed, hello, sizeof (hello)), "the Hello of the compressor is wrong");
 
-	test_check_unsigned_eq (http_web_socket_deflate_decompress (server, hello, sizeof (hello), true, deflate_test_sink, &sink), 0, NULL);
+	test_check_unsigned_eq (cerver_http_web_socket_deflate_decompress (server, hello, sizeof (hello), true, deflate_test_sink, &sink), 0, NULL);
 	test_check_unsigned_eq (sink.size, 5, NULL);
 
-	http_web_socket_deflate_delete (server);
+	cerver_http_web_socket_deflate_delete (server);
 
 }
 
@@ -711,17 +711,17 @@ static void test_deflate_failures (void) {
 // the tail that the receiver adds ends it (RFC 7692 section 7.2.1), it was taken as a message that was cut
 static void test_deflate_final_tail (void) {
 
-	HttpWebSocketDeflateParameters parameters;
-	(void) memset (&parameters, 0, sizeof (HttpWebSocketDeflateParameters));
-	parameters.server_max_window_bits = HTTP_WEB_SOCKET_DEFLATE_MAX_WINDOW_BITS;
-	parameters.client_max_window_bits = HTTP_WEB_SOCKET_DEFLATE_MAX_WINDOW_BITS;
-	HttpWebSocketDeflate *client = deflate_test_create (HTTP_WEB_SOCKET_ROLE_CLIENT, &parameters);
+	CerverHttpWebSocketDeflateParameters parameters;
+	(void) memset (&parameters, 0, sizeof (CerverHttpWebSocketDeflateParameters));
+	parameters.server_max_window_bits = CERVER_HTTP_WEB_SOCKET_DEFLATE_MAX_WINDOW_BITS;
+	parameters.client_max_window_bits = CERVER_HTTP_WEB_SOCKET_DEFLATE_MAX_WINDOW_BITS;
+	CerverHttpWebSocketDeflate *client = deflate_test_create (CERVER_HTTP_WEB_SOCKET_ROLE_CLIENT, &parameters);
 
 	static const u8 last_empty[] = { 0x01 };
 	u8 output[DEFLATE_TEST_SMALL_SIZE];
 	DeflateTestSink sink = { output, 0 };
 	test_check_unsigned_eq (
-		http_web_socket_deflate_decompress (client, last_empty, sizeof (last_empty), true, deflate_test_sink, &sink),
+		cerver_http_web_socket_deflate_decompress (client, last_empty, sizeof (last_empty), true, deflate_test_sink, &sink),
 		0, NULL
 	);
 	test_check_unsigned_eq (sink.size, 0, NULL);
@@ -729,7 +729,7 @@ static void test_deflate_final_tail (void) {
 	// the connection goes on
 	static const u8 hello[] = { 0xf2, 0x48, 0xcd, 0xc9, 0xc9, 0x07, 0x00 };
 	test_check_unsigned_eq (
-		http_web_socket_deflate_decompress (client, hello, sizeof (hello), true, deflate_test_sink, &sink), 0, NULL
+		cerver_http_web_socket_deflate_decompress (client, hello, sizeof (hello), true, deflate_test_sink, &sink), 0, NULL
 	);
 	test_check_unsigned_eq (sink.size, DEFLATE_TEST_HELLO_SIZE, NULL);
 	test_check (!memcmp (output, "Hello", DEFLATE_TEST_HELLO_SIZE), "the Hello after the last block is wrong");
@@ -738,11 +738,11 @@ static void test_deflate_final_tail (void) {
 	static const u8 last_short[] = { 0x01, 0x00, 0x00, 0xFF, 0xFF };
 	sink.size = 0;
 	test_check_unsigned_eq (
-		http_web_socket_deflate_decompress (client, last_short, sizeof (last_short) - 1, true, deflate_test_sink, &sink),
-		HTTP_WEB_SOCKET_INFLATE_INVALID, NULL
+		cerver_http_web_socket_deflate_decompress (client, last_short, sizeof (last_short) - 1, true, deflate_test_sink, &sink),
+		CERVER_HTTP_WEB_SOCKET_INFLATE_INVALID, NULL
 	);
 
-	http_web_socket_deflate_delete (client);
+	cerver_http_web_socket_deflate_delete (client);
 
 }
 
@@ -760,7 +760,7 @@ static void deflate_test_noise (u8 *message, const size_t size) {
 
 // compresses a message in some pieces, and returns the bytes of its whole output
 static size_t deflate_test_compress_pieces (
-	HttpWebSocketDeflate *deflate, const u8 *message, const size_t size, const size_t pieces
+	CerverHttpWebSocketDeflate *deflate, const u8 *message, const size_t size, const size_t pieces
 ) {
 
 	size_t total = 0;
@@ -772,7 +772,7 @@ static size_t deflate_test_compress_pieces (
 		size_t compressed_size = 0;
 
 		test_check_unsigned_eq (
-			http_web_socket_deflate_compress (
+			cerver_http_web_socket_deflate_compress (
 				deflate, message + (i * piece), end ? (size - (i * piece)) : piece, end,
 				&compressed, &compressed_size
 			),
@@ -790,19 +790,19 @@ static size_t deflate_test_compress_pieces (
 // in one call and in several
 static void test_deflate_bound (void) {
 
-	test_check_unsigned_eq (http_web_socket_deflate_bound (NULL, DEFLATE_TEST_MESSAGE_SIZE), 0, NULL);
+	test_check_unsigned_eq (cerver_http_web_socket_deflate_bound (NULL, DEFLATE_TEST_MESSAGE_SIZE), 0, NULL);
 
 	u8 *message = (u8 *) malloc (DEFLATE_TEST_MESSAGE_SIZE);
 	test_check_ptr (message);
 
-	for (u8 bits = DEFLATE_TEST_MIN_COMPRESSION_BITS; bits <= HTTP_WEB_SOCKET_DEFLATE_MAX_WINDOW_BITS; bits++) {
-		HttpWebSocketDeflateParameters parameters;
-		(void) memset (&parameters, 0, sizeof (HttpWebSocketDeflateParameters));
+	for (u8 bits = DEFLATE_TEST_MIN_COMPRESSION_BITS; bits <= CERVER_HTTP_WEB_SOCKET_DEFLATE_MAX_WINDOW_BITS; bits++) {
+		CerverHttpWebSocketDeflateParameters parameters;
+		(void) memset (&parameters, 0, sizeof (CerverHttpWebSocketDeflateParameters));
 		parameters.server_max_window_bits = bits;
-		parameters.client_max_window_bits = HTTP_WEB_SOCKET_DEFLATE_MAX_WINDOW_BITS;
-		HttpWebSocketDeflate *server = deflate_test_create (HTTP_WEB_SOCKET_ROLE_SERVER, &parameters);
+		parameters.client_max_window_bits = CERVER_HTTP_WEB_SOCKET_DEFLATE_MAX_WINDOW_BITS;
+		CerverHttpWebSocketDeflate *server = deflate_test_create (CERVER_HTTP_WEB_SOCKET_ROLE_SERVER, &parameters);
 
-		const size_t bound = http_web_socket_deflate_bound (server, DEFLATE_TEST_MESSAGE_SIZE);
+		const size_t bound = cerver_http_web_socket_deflate_bound (server, DEFLATE_TEST_MESSAGE_SIZE);
 		test_check (bound >= DEFLATE_TEST_MESSAGE_SIZE, "the bound is smaller than the message");
 
 		deflate_test_noise (message, DEFLATE_TEST_MESSAGE_SIZE);
@@ -819,7 +819,7 @@ static void test_deflate_bound (void) {
 			"a message passed its bound"
 		);
 
-		http_web_socket_deflate_delete (server);
+		cerver_http_web_socket_deflate_delete (server);
 	}
 
 	free (message);
@@ -827,16 +827,16 @@ static void test_deflate_bound (void) {
 }
 
 // the parameters of the compression that takes the least memory, as the server answers an offer
-static HttpWebSocketDeflateParameters deflate_test_degraded (const bool client_bits) {
+static CerverHttpWebSocketDeflateParameters deflate_test_degraded (const bool client_bits) {
 
-	HttpWebSocketDeflateParameters parameters;
-	(void) memset (&parameters, 0, sizeof (HttpWebSocketDeflateParameters));
+	CerverHttpWebSocketDeflateParameters parameters;
+	(void) memset (&parameters, 0, sizeof (CerverHttpWebSocketDeflateParameters));
 	parameters.server_no_context_takeover = true;
 	parameters.client_no_context_takeover = true;
 	parameters.server_max_window_bits = DEFLATE_TEST_DEGRADED_BITS;
 	parameters.server_max_window_bits_set = true;
 	parameters.client_max_window_bits = client_bits ?
-		DEFLATE_TEST_DEGRADED_BITS : HTTP_WEB_SOCKET_DEFLATE_MAX_WINDOW_BITS;
+		DEFLATE_TEST_DEGRADED_BITS : CERVER_HTTP_WEB_SOCKET_DEFLATE_MAX_WINDOW_BITS;
 	parameters.client_max_window_bits_set = client_bits;
 
 	return parameters;
@@ -846,40 +846,40 @@ static HttpWebSocketDeflateParameters deflate_test_degraded (const bool client_b
 // a budget without connections: its values, and the methods with NULL
 static void test_deflate_budget_values (void) {
 
-	test_check_unsigned_eq (http_web_socket_deflate_budget_limit (NULL), 0, NULL);
-	test_check_unsigned_eq (http_web_socket_deflate_budget_used (NULL), 0, NULL);
-	http_web_socket_deflate_budget_set_limit (NULL, DEFLATE_TEST_MESSAGE_SIZE);
-	http_web_socket_deflate_budget_delete (NULL);
+	test_check_unsigned_eq (cerver_http_web_socket_deflate_budget_limit (NULL), 0, NULL);
+	test_check_unsigned_eq (cerver_http_web_socket_deflate_budget_used (NULL), 0, NULL);
+	cerver_http_web_socket_deflate_budget_set_limit (NULL, DEFLATE_TEST_MESSAGE_SIZE);
+	cerver_http_web_socket_deflate_budget_delete (NULL);
 
-	HttpWebSocketDeflateBudget *budget = http_web_socket_deflate_budget_create (DEFLATE_TEST_MESSAGE_SIZE);
+	CerverHttpWebSocketDeflateBudget *budget = cerver_http_web_socket_deflate_budget_create (DEFLATE_TEST_MESSAGE_SIZE);
 	test_check_ptr (budget);
-	test_check_unsigned_eq (http_web_socket_deflate_budget_limit (budget), DEFLATE_TEST_MESSAGE_SIZE, NULL);
-	test_check_unsigned_eq (http_web_socket_deflate_budget_used (budget), 0, NULL);
+	test_check_unsigned_eq (cerver_http_web_socket_deflate_budget_limit (budget), DEFLATE_TEST_MESSAGE_SIZE, NULL);
+	test_check_unsigned_eq (cerver_http_web_socket_deflate_budget_used (budget), 0, NULL);
 
-	http_web_socket_deflate_budget_set_limit (budget, 0);
-	test_check_unsigned_eq (http_web_socket_deflate_budget_limit (budget), 0, NULL);
+	cerver_http_web_socket_deflate_budget_set_limit (budget, 0);
+	test_check_unsigned_eq (cerver_http_web_socket_deflate_budget_limit (budget), 0, NULL);
 
-	http_web_socket_deflate_budget_delete (budget);
+	cerver_http_web_socket_deflate_budget_delete (budget);
 
 	// the options do not have a budget until they are given one
-	const HttpWebSocketDeflateOptions options = deflate_test_options ();
+	const CerverHttpWebSocketDeflateOptions options = deflate_test_options ();
 	test_check_null_ptr (options.budget);
 
 	// a smaller window costs less, and the cost needs its arguments
-	HttpWebSocketDeflateParameters parameters;
-	(void) memset (&parameters, 0, sizeof (HttpWebSocketDeflateParameters));
-	parameters.server_max_window_bits = HTTP_WEB_SOCKET_DEFLATE_MAX_WINDOW_BITS;
-	parameters.client_max_window_bits = HTTP_WEB_SOCKET_DEFLATE_MAX_WINDOW_BITS;
-	const HttpWebSocketDeflateParameters degraded = deflate_test_degraded (true);
+	CerverHttpWebSocketDeflateParameters parameters;
+	(void) memset (&parameters, 0, sizeof (CerverHttpWebSocketDeflateParameters));
+	parameters.server_max_window_bits = CERVER_HTTP_WEB_SOCKET_DEFLATE_MAX_WINDOW_BITS;
+	parameters.client_max_window_bits = CERVER_HTTP_WEB_SOCKET_DEFLATE_MAX_WINDOW_BITS;
+	const CerverHttpWebSocketDeflateParameters degraded = deflate_test_degraded (true);
 
-	const size_t cost = http_web_socket_deflate_cost (HTTP_WEB_SOCKET_ROLE_SERVER, &parameters, &options);
+	const size_t cost = cerver_http_web_socket_deflate_cost (CERVER_HTTP_WEB_SOCKET_ROLE_SERVER, &parameters, &options);
 	test_check (cost > 0, "a compression has no cost");
 	test_check (
-		http_web_socket_deflate_cost (HTTP_WEB_SOCKET_ROLE_SERVER, &degraded, &options) < cost,
+		cerver_http_web_socket_deflate_cost (CERVER_HTTP_WEB_SOCKET_ROLE_SERVER, &degraded, &options) < cost,
 		"the smallest compression does not cost less"
 	);
-	test_check_unsigned_eq (http_web_socket_deflate_cost (HTTP_WEB_SOCKET_ROLE_SERVER, NULL, &options), 0, NULL);
-	test_check_unsigned_eq (http_web_socket_deflate_cost (HTTP_WEB_SOCKET_ROLE_SERVER, &parameters, NULL), 0, NULL);
+	test_check_unsigned_eq (cerver_http_web_socket_deflate_cost (CERVER_HTTP_WEB_SOCKET_ROLE_SERVER, NULL, &options), 0, NULL);
+	test_check_unsigned_eq (cerver_http_web_socket_deflate_cost (CERVER_HTTP_WEB_SOCKET_ROLE_SERVER, &parameters, NULL), 0, NULL);
 
 }
 
@@ -887,28 +887,28 @@ static void test_deflate_budget_values (void) {
 // the least memory, and then it declines; what a connection took goes back when it ends
 static void test_deflate_budget (void) {
 
-	HttpWebSocketDeflateOptions options = deflate_test_options ();
-	HttpWebSocketDeflateParameters parameters;
-	(void) memset (&parameters, 0, sizeof (HttpWebSocketDeflateParameters));
-	parameters.server_max_window_bits = HTTP_WEB_SOCKET_DEFLATE_MAX_WINDOW_BITS;
-	parameters.client_max_window_bits = HTTP_WEB_SOCKET_DEFLATE_MAX_WINDOW_BITS;
-	const HttpWebSocketDeflateParameters degraded = deflate_test_degraded (false);
+	CerverHttpWebSocketDeflateOptions options = deflate_test_options ();
+	CerverHttpWebSocketDeflateParameters parameters;
+	(void) memset (&parameters, 0, sizeof (CerverHttpWebSocketDeflateParameters));
+	parameters.server_max_window_bits = CERVER_HTTP_WEB_SOCKET_DEFLATE_MAX_WINDOW_BITS;
+	parameters.client_max_window_bits = CERVER_HTTP_WEB_SOCKET_DEFLATE_MAX_WINDOW_BITS;
+	const CerverHttpWebSocketDeflateParameters degraded = deflate_test_degraded (false);
 
-	const size_t cost = http_web_socket_deflate_cost (HTTP_WEB_SOCKET_ROLE_SERVER, &parameters, &options);
-	const size_t least = http_web_socket_deflate_cost (HTTP_WEB_SOCKET_ROLE_SERVER, &degraded, &options);
+	const size_t cost = cerver_http_web_socket_deflate_cost (CERVER_HTTP_WEB_SOCKET_ROLE_SERVER, &parameters, &options);
+	const size_t least = cerver_http_web_socket_deflate_cost (CERVER_HTTP_WEB_SOCKET_ROLE_SERVER, &degraded, &options);
 
 	// the budget has room for a usual connection and for one that takes the least
-	options.budget = http_web_socket_deflate_budget_create (cost + least);
+	options.budget = cerver_http_web_socket_deflate_budget_create (cost + least);
 	test_check_ptr (options.budget);
 
-	HttpWebSocketDeflateParameters first;
+	CerverHttpWebSocketDeflateParameters first;
 	test_check_str_eq (deflate_test_negotiate ("permessage-deflate", &options, &first), "permessage-deflate", NULL);
-	HttpWebSocketDeflate *usual = http_web_socket_deflate_create (HTTP_WEB_SOCKET_ROLE_SERVER, &first, &options);
+	CerverHttpWebSocketDeflate *usual = cerver_http_web_socket_deflate_create (CERVER_HTTP_WEB_SOCKET_ROLE_SERVER, &first, &options);
 	test_check_ptr (usual);
-	test_check_unsigned_eq (http_web_socket_deflate_budget_used (options.budget), cost, NULL);
+	test_check_unsigned_eq (cerver_http_web_socket_deflate_budget_used (options.budget), cost, NULL);
 
 	// a client that did not offer its window is not told one
-	HttpWebSocketDeflateParameters second;
+	CerverHttpWebSocketDeflateParameters second;
 	test_check_str_eq (
 		deflate_test_negotiate ("permessage-deflate", &options, &second),
 		"permessage-deflate; server_no_context_takeover; client_no_context_takeover; server_max_window_bits=9", NULL
@@ -916,7 +916,7 @@ static void test_deflate_budget (void) {
 	test_check_false (second.client_max_window_bits_set);
 
 	// a client that offered its window gets the small one, and one that asked for less keeps it
-	HttpWebSocketDeflateParameters offered;
+	CerverHttpWebSocketDeflateParameters offered;
 	test_check (
 		deflate_test_negotiate ("permessage-deflate; client_max_window_bits", &options, &offered)[0],
 		"an offer with the window of the client was declined"
@@ -929,30 +929,30 @@ static void test_deflate_budget (void) {
 		deflate_test_negotiate ("permessage-deflate; client_max_window_bits=8", &options, &offered)[0],
 		"an offer with a small window of the client was declined"
 	);
-	test_check_unsigned_eq (offered.client_max_window_bits, HTTP_WEB_SOCKET_DEFLATE_MIN_WINDOW_BITS, NULL);
+	test_check_unsigned_eq (offered.client_max_window_bits, CERVER_HTTP_WEB_SOCKET_DEFLATE_MIN_WINDOW_BITS, NULL);
 
-	HttpWebSocketDeflate *smallest = http_web_socket_deflate_create (HTTP_WEB_SOCKET_ROLE_SERVER, &second, &options);
+	CerverHttpWebSocketDeflate *smallest = cerver_http_web_socket_deflate_create (CERVER_HTTP_WEB_SOCKET_ROLE_SERVER, &second, &options);
 	test_check_ptr (smallest);
-	test_check_unsigned_eq (http_web_socket_deflate_budget_used (options.budget), cost + least, NULL);
+	test_check_unsigned_eq (cerver_http_web_socket_deflate_budget_used (options.budget), cost + least, NULL);
 
 	// nothing else fits
-	HttpWebSocketDeflateParameters third;
+	CerverHttpWebSocketDeflateParameters third;
 	test_check_str_eq (deflate_test_negotiate ("permessage-deflate", &options, &third), "", NULL);
 	test_check_str_eq (
 		deflate_test_negotiate ("permessage-deflate; client_max_window_bits", &options, &third), "", NULL
 	);
 
 	// without a limit everything fits again, and the connections that were accepted are not touched
-	http_web_socket_deflate_budget_set_limit (options.budget, 0);
+	cerver_http_web_socket_deflate_budget_set_limit (options.budget, 0);
 	test_check_str_eq (deflate_test_negotiate ("permessage-deflate", &options, &third), "permessage-deflate", NULL);
-	http_web_socket_deflate_budget_set_limit (options.budget, cost + least);
+	cerver_http_web_socket_deflate_budget_set_limit (options.budget, cost + least);
 
 	// the connection with the least memory works, and it releases its compressor after each message
 	const u8 *compressed = NULL;
 	size_t compressed_size = 0;
 	for (int message = 0; message < DEFLATE_TEST_PIECES; message++) {
 		test_check_unsigned_eq (
-			http_web_socket_deflate_compress (smallest, "Hello", DEFLATE_TEST_HELLO_SIZE, true, &compressed, &compressed_size),
+			cerver_http_web_socket_deflate_compress (smallest, "Hello", DEFLATE_TEST_HELLO_SIZE, true, &compressed, &compressed_size),
 			0, NULL
 		);
 		test_check_unsigned_eq (compressed_size, DEFLATE_TEST_HELLO_SIZE + 2, NULL);
@@ -963,13 +963,13 @@ static void test_deflate_budget (void) {
 	}
 
 	// what a connection took goes back to the budget, and the usual parameters fit again
-	http_web_socket_deflate_delete (usual);
-	test_check_unsigned_eq (http_web_socket_deflate_budget_used (options.budget), least, NULL);
+	cerver_http_web_socket_deflate_delete (usual);
+	test_check_unsigned_eq (cerver_http_web_socket_deflate_budget_used (options.budget), least, NULL);
 	test_check_str_eq (deflate_test_negotiate ("permessage-deflate", &options, &third), "permessage-deflate", NULL);
 
 	// a connection can outlive the owner of its budget
-	http_web_socket_deflate_budget_delete (options.budget);
-	http_web_socket_deflate_delete (smallest);
+	cerver_http_web_socket_deflate_budget_delete (options.budget);
+	cerver_http_web_socket_deflate_delete (smallest);
 
 }
 
@@ -1018,54 +1018,54 @@ static void test_deflate_window (void) {
 	);
 	test_check (compressed_size < DEFLATE_TEST_MESSAGE_SIZE, "the far half of the message was not a match");
 
-	HttpWebSocketDeflateParameters parameters;
-	(void) memset (&parameters, 0, sizeof (HttpWebSocketDeflateParameters));
-	parameters.server_max_window_bits = HTTP_WEB_SOCKET_DEFLATE_MAX_WINDOW_BITS;
+	CerverHttpWebSocketDeflateParameters parameters;
+	(void) memset (&parameters, 0, sizeof (CerverHttpWebSocketDeflateParameters));
+	parameters.server_max_window_bits = CERVER_HTTP_WEB_SOCKET_DEFLATE_MAX_WINDOW_BITS;
 	parameters.client_max_window_bits = DEFLATE_TEST_DEGRADED_BITS;
 
 	// the client was not told its window
-	HttpWebSocketDeflate *server = deflate_test_create (HTTP_WEB_SOCKET_ROLE_SERVER, &parameters);
+	CerverHttpWebSocketDeflate *server = deflate_test_create (CERVER_HTTP_WEB_SOCKET_ROLE_SERVER, &parameters);
 	DeflateTestSink sink = { output, 0 };
 	test_check_unsigned_eq (
-		http_web_socket_deflate_decompress (server, compressed, compressed_size, true, deflate_test_sink, &sink), 0, NULL
+		cerver_http_web_socket_deflate_decompress (server, compressed, compressed_size, true, deflate_test_sink, &sink), 0, NULL
 	);
 	test_check_unsigned_eq (sink.size, DEFLATE_TEST_MESSAGE_SIZE, NULL);
 	test_check (!memcmp (output, message, DEFLATE_TEST_MESSAGE_SIZE), "the message with the far match is wrong");
-	http_web_socket_deflate_delete (server);
+	cerver_http_web_socket_deflate_delete (server);
 
 	// the client was told its window, and it did not keep to it
 	parameters.client_max_window_bits_set = true;
-	server = deflate_test_create (HTTP_WEB_SOCKET_ROLE_SERVER, &parameters);
+	server = deflate_test_create (CERVER_HTTP_WEB_SOCKET_ROLE_SERVER, &parameters);
 	sink.size = 0;
 	test_check_unsigned_eq (
-		http_web_socket_deflate_decompress (server, compressed, compressed_size, true, deflate_test_sink, &sink),
-		HTTP_WEB_SOCKET_INFLATE_INVALID, NULL
+		cerver_http_web_socket_deflate_decompress (server, compressed, compressed_size, true, deflate_test_sink, &sink),
+		CERVER_HTTP_WEB_SOCKET_INFLATE_INVALID, NULL
 	);
-	http_web_socket_deflate_delete (server);
+	cerver_http_web_socket_deflate_delete (server);
 
 	// the same from the other side: a client reads the messages of a server with the largest window,
 	// unless the response told the window of the server
-	(void) memset (&parameters, 0, sizeof (HttpWebSocketDeflateParameters));
+	(void) memset (&parameters, 0, sizeof (CerverHttpWebSocketDeflateParameters));
 	parameters.server_max_window_bits = DEFLATE_TEST_DEGRADED_BITS;
-	parameters.client_max_window_bits = HTTP_WEB_SOCKET_DEFLATE_MAX_WINDOW_BITS;
+	parameters.client_max_window_bits = CERVER_HTTP_WEB_SOCKET_DEFLATE_MAX_WINDOW_BITS;
 
-	HttpWebSocketDeflate *client = deflate_test_create (HTTP_WEB_SOCKET_ROLE_CLIENT, &parameters);
+	CerverHttpWebSocketDeflate *client = deflate_test_create (CERVER_HTTP_WEB_SOCKET_ROLE_CLIENT, &parameters);
 	sink.size = 0;
 	test_check_unsigned_eq (
-		http_web_socket_deflate_decompress (client, compressed, compressed_size, true, deflate_test_sink, &sink), 0, NULL
+		cerver_http_web_socket_deflate_decompress (client, compressed, compressed_size, true, deflate_test_sink, &sink), 0, NULL
 	);
 	test_check_unsigned_eq (sink.size, DEFLATE_TEST_MESSAGE_SIZE, NULL);
 	test_check (!memcmp (output, message, DEFLATE_TEST_MESSAGE_SIZE), "the message of the server is wrong");
-	http_web_socket_deflate_delete (client);
+	cerver_http_web_socket_deflate_delete (client);
 
 	parameters.server_max_window_bits_set = true;
-	client = deflate_test_create (HTTP_WEB_SOCKET_ROLE_CLIENT, &parameters);
+	client = deflate_test_create (CERVER_HTTP_WEB_SOCKET_ROLE_CLIENT, &parameters);
 	sink.size = 0;
 	test_check_unsigned_eq (
-		http_web_socket_deflate_decompress (client, compressed, compressed_size, true, deflate_test_sink, &sink),
-		HTTP_WEB_SOCKET_INFLATE_INVALID, NULL
+		cerver_http_web_socket_deflate_decompress (client, compressed, compressed_size, true, deflate_test_sink, &sink),
+		CERVER_HTTP_WEB_SOCKET_INFLATE_INVALID, NULL
 	);
-	http_web_socket_deflate_delete (client);
+	cerver_http_web_socket_deflate_delete (client);
 
 	free (message);
 	free (compressed);
@@ -1099,13 +1099,13 @@ static int deflate_test_limit_sink (void *limit_ptr, const u8 *bytes, size_t siz
 // bigger than its bytes gives the limit and one more piece, not all of it
 static void test_deflate_stopped (void) {
 
-	HttpWebSocketDeflateParameters parameters;
-	(void) memset (&parameters, 0, sizeof (HttpWebSocketDeflateParameters));
-	parameters.server_max_window_bits = HTTP_WEB_SOCKET_DEFLATE_MAX_WINDOW_BITS;
-	parameters.client_max_window_bits = HTTP_WEB_SOCKET_DEFLATE_MAX_WINDOW_BITS;
+	CerverHttpWebSocketDeflateParameters parameters;
+	(void) memset (&parameters, 0, sizeof (CerverHttpWebSocketDeflateParameters));
+	parameters.server_max_window_bits = CERVER_HTTP_WEB_SOCKET_DEFLATE_MAX_WINDOW_BITS;
+	parameters.client_max_window_bits = CERVER_HTTP_WEB_SOCKET_DEFLATE_MAX_WINDOW_BITS;
 
-	HttpWebSocketDeflate *server = deflate_test_create (HTTP_WEB_SOCKET_ROLE_SERVER, &parameters);
-	HttpWebSocketDeflate *client = deflate_test_create (HTTP_WEB_SOCKET_ROLE_CLIENT, &parameters);
+	CerverHttpWebSocketDeflate *server = deflate_test_create (CERVER_HTTP_WEB_SOCKET_ROLE_SERVER, &parameters);
+	CerverHttpWebSocketDeflate *client = deflate_test_create (CERVER_HTTP_WEB_SOCKET_ROLE_CLIENT, &parameters);
 
 	u8 *zeros = (u8 *) calloc (1, DEFLATE_TEST_BOMB_SIZE);
 	test_check_ptr (zeros);
@@ -1113,17 +1113,17 @@ static void test_deflate_stopped (void) {
 	const u8 *compressed = NULL;
 	size_t compressed_size = 0;
 	test_check_unsigned_eq (
-		http_web_socket_deflate_compress (server, zeros, DEFLATE_TEST_BOMB_SIZE, true, &compressed, &compressed_size),
+		cerver_http_web_socket_deflate_compress (server, zeros, DEFLATE_TEST_BOMB_SIZE, true, &compressed, &compressed_size),
 		0, NULL
 	);
 	test_check (compressed_size < DEFLATE_TEST_BOMB_LIMIT, "the zeros were not compressed");
 
 	DeflateTestLimit limit = { 0, DEFLATE_TEST_BOMB_LIMIT };
 	test_check_unsigned_eq (
-		http_web_socket_deflate_decompress (
+		cerver_http_web_socket_deflate_decompress (
 			client, compressed, compressed_size, true, deflate_test_limit_sink, &limit
 		),
-		HTTP_WEB_SOCKET_INFLATE_STOPPED, NULL
+		CERVER_HTTP_WEB_SOCKET_INFLATE_STOPPED, NULL
 	);
 
 	test_check (limit.received > DEFLATE_TEST_BOMB_LIMIT, "the sink did not get over its limit");
@@ -1134,33 +1134,33 @@ static void test_deflate_stopped (void) {
 
 	free (zeros);
 
-	http_web_socket_deflate_delete (server);
-	http_web_socket_deflate_delete (client);
+	cerver_http_web_socket_deflate_delete (server);
+	cerver_http_web_socket_deflate_delete (client);
 
 }
 
 // a memory level out of its range is an error, also one whose lowest byte is a valid level
 static void test_deflate_memory_level (void) {
 
-	HttpWebSocketDeflateOptions options = deflate_test_options ();
+	CerverHttpWebSocketDeflateOptions options = deflate_test_options ();
 	options.memory_level = DEFLATE_TEST_MEMORY_LEVEL_WRAPPED;
 
-	HttpWebSocketDeflateParameters parameters;
-	(void) memset (&parameters, 0, sizeof (HttpWebSocketDeflateParameters));
-	parameters.server_max_window_bits = HTTP_WEB_SOCKET_DEFLATE_MAX_WINDOW_BITS;
-	parameters.client_max_window_bits = HTTP_WEB_SOCKET_DEFLATE_MAX_WINDOW_BITS;
+	CerverHttpWebSocketDeflateParameters parameters;
+	(void) memset (&parameters, 0, sizeof (CerverHttpWebSocketDeflateParameters));
+	parameters.server_max_window_bits = CERVER_HTTP_WEB_SOCKET_DEFLATE_MAX_WINDOW_BITS;
+	parameters.client_max_window_bits = CERVER_HTTP_WEB_SOCKET_DEFLATE_MAX_WINDOW_BITS;
 
-	HttpWebSocketDeflate *server = http_web_socket_deflate_create (HTTP_WEB_SOCKET_ROLE_SERVER, &parameters, &options);
+	CerverHttpWebSocketDeflate *server = cerver_http_web_socket_deflate_create (CERVER_HTTP_WEB_SOCKET_ROLE_SERVER, &parameters, &options);
 	test_check_ptr (server);
 
 	const u8 *compressed = NULL;
 	size_t compressed_size = 0;
 	test_check_unsigned_eq (
-		http_web_socket_deflate_compress (server, "Hello", DEFLATE_TEST_HELLO_SIZE, true, &compressed, &compressed_size),
+		cerver_http_web_socket_deflate_compress (server, "Hello", DEFLATE_TEST_HELLO_SIZE, true, &compressed, &compressed_size),
 		1, NULL
 	);
 
-	http_web_socket_deflate_delete (server);
+	cerver_http_web_socket_deflate_delete (server);
 
 }
 
@@ -1169,7 +1169,7 @@ void web_socket_tests_deflate (void) {
 	(void) printf ("Testing WebSocket permessage-deflate...\n");
 
 	// cerver always compresses: with its own code, or with zlib
-	test_check_true (http_web_socket_deflate_available ());
+	test_check_true (cerver_http_web_socket_deflate_available ());
 
 	test_run (test_deflate_negotiate);
 	test_run (test_deflate_declined);

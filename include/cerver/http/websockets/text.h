@@ -28,7 +28,7 @@ extern "C" {
  * @brief The state of the UTF-8 validation of a text message, that keeps a code point split between fragments or
  * reads.
  */
-typedef struct HttpWebSocketText {
+typedef struct CerverHttpWebSocketText {
 
 	/** @brief The continuation bytes that the current code point still needs. */
 	u8 remaining;
@@ -41,14 +41,14 @@ typedef struct HttpWebSocketText {
 	/** @brief The upper bound of the next continuation byte. */
 	u8 upper;
 
-} HttpWebSocketText;
+} CerverHttpWebSocketText;
 
 /**
  * @brief Starts the validation of a new text.
  *
  * @param[out] text the state, it can be NULL
  */
-CERVER_PUBLIC void http_web_socket_text_init (HttpWebSocketText *text);
+CERVER_PUBLIC void cerver_http_web_socket_text_init (CerverHttpWebSocketText *text);
 
 /**
  * @brief Validates the next bytes of a text; a code point can continue in the next call.
@@ -59,8 +59,8 @@ CERVER_PUBLIC void http_web_socket_text_init (HttpWebSocketText *text);
  * @return false at the first byte that can not be part of valid UTF-8 (so a text fails as soon as it can not be
  * completed), or for a NULL argument
  */
-CERVER_PUBLIC bool http_web_socket_text_validate (
-	HttpWebSocketText *text, const void *data, const size_t size
+CERVER_PUBLIC bool cerver_http_web_socket_text_validate (
+	CerverHttpWebSocketText *text, const void *data, const size_t size
 );
 
 /**
@@ -69,7 +69,7 @@ CERVER_PUBLIC bool http_web_socket_text_validate (
  * @param[in] text the state
  * @return true when no code point is waiting for its continuation bytes; false for a NULL state
  */
-CERVER_PUBLIC bool http_web_socket_text_complete (const HttpWebSocketText *text);
+CERVER_PUBLIC bool cerver_http_web_socket_text_complete (const CerverHttpWebSocketText *text);
 
 /**
  * @brief Returns whether some bytes are a whole valid UTF-8 text.
@@ -78,7 +78,7 @@ CERVER_PUBLIC bool http_web_socket_text_complete (const HttpWebSocketText *text)
  * @param[in] size the number of bytes
  * @return true when they are valid and complete
  */
-CERVER_PUBLIC bool http_web_socket_text_check (const void *data, const size_t size);
+CERVER_PUBLIC bool cerver_http_web_socket_text_check (const void *data, const size_t size);
 
 /** @} */
 

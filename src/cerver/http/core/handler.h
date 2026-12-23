@@ -458,7 +458,7 @@ struct _HttpReceive {
 	bool send_deadline_set;
 
 	/** @brief The request of an upgrade to a WebSocket endpoint, until its connection starts. */
-	struct HttpWebSocketHandshake *web_socket;
+	struct CerverHttpWebSocketHandshake *web_socket;
 
 	/** @brief The 101 was sent, the connection belongs to its WebSocket now. */
 	bool upgraded;

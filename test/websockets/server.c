@@ -153,7 +153,7 @@ typedef struct ServerTest {
 
 #pragma region handlers
 
-static void server_test_on_open (HttpWebSocket *web_socket) {
+static void server_test_on_open (CerverHttpWebSocket *web_socket) {
 
 	(void) web_socket;
 
@@ -162,7 +162,7 @@ static void server_test_on_open (HttpWebSocket *web_socket) {
 }
 
 static void server_test_on_close (
-	HttpWebSocket *web_socket, u16 code, const char *reason, size_t length
+	CerverHttpWebSocket *web_socket, u16 code, const char *reason, size_t length
 ) {
 
 	(void) web_socket;
@@ -174,7 +174,7 @@ static void server_test_on_close (
 
 }
 
-static void server_test_on_error (HttpWebSocket *web_socket, HttpWebSocketError error) {
+static void server_test_on_error (CerverHttpWebSocket *web_socket, CerverHttpWebSocketError error) {
 
 	(void) web_socket;
 
@@ -184,39 +184,39 @@ static void server_test_on_error (HttpWebSocket *web_socket, HttpWebSocketError 
 }
 
 // sends the pieces of a message in its own frames
-static void server_test_stream (HttpWebSocket *web_socket) {
+static void server_test_stream (CerverHttpWebSocket *web_socket) {
 
-	test_check_unsigned_eq (http_web_socket_send_begin (web_socket, HTTP_WEB_SOCKET_OPCODE_TEXT), 0, NULL);
+	test_check_unsigned_eq (cerver_http_web_socket_send_begin (web_socket, CERVER_HTTP_WEB_SOCKET_OPCODE_TEXT), 0, NULL);
 	for (unsigned int i = 0; i < SERVER_TEST_STREAM_PIECES; i++) {
-		test_check_unsigned_eq (http_web_socket_send_write (web_socket, "piece", 5), 0, NULL);
+		test_check_unsigned_eq (cerver_http_web_socket_send_write (web_socket, "piece", 5), 0, NULL);
 	}
 
-	test_check_unsigned_eq (http_web_socket_send_end (web_socket), 0, NULL);
+	test_check_unsigned_eq (cerver_http_web_socket_send_end (web_socket), 0, NULL);
 
 }
 
 // a stream that can not begin holds nothing: the next send of the thread returns its error,
 // it waited forever for the message that the stream never started
-static void server_test_refused_begin (HttpWebSocket *web_socket) {
+static void server_test_refused_begin (CerverHttpWebSocket *web_socket) {
 
-	(void) http_web_socket_close (web_socket, SERVER_TEST_REFUSED_BEGIN_CODE, "asked");
+	(void) cerver_http_web_socket_close (web_socket, SERVER_TEST_REFUSED_BEGIN_CODE, "asked");
 
-	const bool refused = http_web_socket_send_begin (web_socket, HTTP_WEB_SOCKET_OPCODE_TEXT)
-		&& http_web_socket_send_text (web_socket, "late", 4);
+	const bool refused = cerver_http_web_socket_send_begin (web_socket, CERVER_HTTP_WEB_SOCKET_OPCODE_TEXT)
+		&& cerver_http_web_socket_send_text (web_socket, "late", 4);
 
 	if (refused) test_counter_add (&counters.refused);
 
 }
 
 // the pieces and the end of a stream that could not begin are errors that do not abort its connection
-static void server_test_refused_stream (HttpWebSocket *web_socket) {
+static void server_test_refused_stream (CerverHttpWebSocket *web_socket) {
 
-	(void) http_web_socket_close (web_socket, SERVER_TEST_REFUSED_STREAM_CODE, "asked");
+	(void) cerver_http_web_socket_close (web_socket, SERVER_TEST_REFUSED_STREAM_CODE, "asked");
 
-	const bool refused = http_web_socket_send_begin (web_socket, HTTP_WEB_SOCKET_OPCODE_TEXT)
-		&& http_web_socket_send_write (web_socket, "piece", 5)
-		&& http_web_socket_send_end (web_socket)
-		&& http_web_socket_send_text (web_socket, "late", 4);
+	const bool refused = cerver_http_web_socket_send_begin (web_socket, CERVER_HTTP_WEB_SOCKET_OPCODE_TEXT)
+		&& cerver_http_web_socket_send_write (web_socket, "piece", 5)
+		&& cerver_http_web_socket_send_end (web_socket)
+		&& cerver_http_web_socket_send_text (web_socket, "late", 4);
 
 	if (refused) test_counter_add (&counters.refused);
 
@@ -224,16 +224,16 @@ static void server_test_refused_stream (HttpWebSocket *web_socket) {
 
 // a stream that is open when its connection is closed: its next pieces and its end are errors,
 // its mutex is released by its end and the close of the connection stays clean
-static void server_test_closed_stream (HttpWebSocket *web_socket) {
+static void server_test_closed_stream (CerverHttpWebSocket *web_socket) {
 
-	test_check_unsigned_eq (http_web_socket_send_begin (web_socket, HTTP_WEB_SOCKET_OPCODE_TEXT), 0, NULL);
-	test_check_unsigned_eq (http_web_socket_send_write (web_socket, "piece", 5), 0, NULL);
+	test_check_unsigned_eq (cerver_http_web_socket_send_begin (web_socket, CERVER_HTTP_WEB_SOCKET_OPCODE_TEXT), 0, NULL);
+	test_check_unsigned_eq (cerver_http_web_socket_send_write (web_socket, "piece", 5), 0, NULL);
 
-	(void) http_web_socket_close (web_socket, SERVER_TEST_CLOSED_STREAM_CODE, "asked");
+	(void) cerver_http_web_socket_close (web_socket, SERVER_TEST_CLOSED_STREAM_CODE, "asked");
 
-	const bool refused = http_web_socket_send_write (web_socket, "piece", 5)
-		&& http_web_socket_send_end (web_socket)
-		&& http_web_socket_send_text (web_socket, "late", 4);
+	const bool refused = cerver_http_web_socket_send_write (web_socket, "piece", 5)
+		&& cerver_http_web_socket_send_end (web_socket)
+		&& cerver_http_web_socket_send_text (web_socket, "late", 4);
 
 	if (refused) test_counter_add (&counters.refused);
 
@@ -242,10 +242,10 @@ static void server_test_closed_stream (HttpWebSocket *web_socket) {
 // a thread that did not begin the stream tries its pieces and its end
 static void *server_test_foreign_thread (void *web_socket_ptr) {
 
-	HttpWebSocket *web_socket = (HttpWebSocket *) web_socket_ptr;
+	CerverHttpWebSocket *web_socket = (CerverHttpWebSocket *) web_socket_ptr;
 
-	const bool refused = http_web_socket_send_write (web_socket, "foreign", 7)
-		&& http_web_socket_send_end (web_socket);
+	const bool refused = cerver_http_web_socket_send_write (web_socket, "foreign", 7)
+		&& cerver_http_web_socket_send_end (web_socket);
 
 	if (refused) test_counter_add (&counters.foreign);
 
@@ -255,27 +255,27 @@ static void *server_test_foreign_thread (void *web_socket_ptr) {
 
 // the stream belongs to the thread that began it: the pieces and the end of another thread are errors and the
 // stream goes on (they were sent and the end unlocked the mutex of the owner)
-static void server_test_foreign_stream (HttpWebSocket *web_socket) {
+static void server_test_foreign_stream (CerverHttpWebSocket *web_socket) {
 
-	test_check_unsigned_eq (http_web_socket_send_begin (web_socket, HTTP_WEB_SOCKET_OPCODE_TEXT), 0, NULL);
+	test_check_unsigned_eq (cerver_http_web_socket_send_begin (web_socket, CERVER_HTTP_WEB_SOCKET_OPCODE_TEXT), 0, NULL);
 
 	pthread_t thread;
 	test_check_int_eq (pthread_create (&thread, NULL, server_test_foreign_thread, web_socket), 0, NULL);
 	test_check_int_eq (pthread_join (thread, NULL), 0, NULL);
 
-	test_check_unsigned_eq (http_web_socket_send_write (web_socket, "piece", 5), 0, NULL);
-	test_check_unsigned_eq (http_web_socket_send_end (web_socket), 0, NULL);
+	test_check_unsigned_eq (cerver_http_web_socket_send_write (web_socket, "piece", 5), 0, NULL);
+	test_check_unsigned_eq (cerver_http_web_socket_send_end (web_socket), 0, NULL);
 
 }
 
 // sends large messages until a send fails, to a client that never reads
-static void server_test_flood (HttpWebSocket *web_socket) {
+static void server_test_flood (CerverHttpWebSocket *web_socket) {
 
 	u8 *data = (u8 *) calloc (1, SERVER_TEST_FLOOD_SIZE);
 	test_check_ptr (data);
 
 	unsigned int sent = 0;
-	while ((sent < SERVER_TEST_FLOOD_MESSAGES) && !http_web_socket_send_binary (web_socket, data, SERVER_TEST_FLOOD_SIZE)) {
+	while ((sent < SERVER_TEST_FLOOD_MESSAGES) && !cerver_http_web_socket_send_binary (web_socket, data, SERVER_TEST_FLOOD_SIZE)) {
 		sent += 1;
 	}
 
@@ -286,19 +286,19 @@ static void server_test_flood (HttpWebSocket *web_socket) {
 }
 
 // a text that is a command, the rest are echoed
-static bool server_test_command (HttpWebSocket *web_socket, const char *text) {
+static bool server_test_command (CerverHttpWebSocket *web_socket, const char *text) {
 
 	bool command = true;
 	char argument[SERVER_TEST_TEXT_SIZE] = { 0 };
 
 	if (sscanf (text, "join:%63s", argument) == 1) {
-		test_check_unsigned_eq (http_web_socket_join (web_socket, argument), 0, NULL);
-		(void) http_web_socket_send_text (web_socket, "joined", 6);
+		test_check_unsigned_eq (cerver_http_web_socket_join (web_socket, argument), 0, NULL);
+		(void) cerver_http_web_socket_send_text (web_socket, "joined", 6);
 	}
 
 	else if (sscanf (text, "leave:%63s", argument) == 1) {
-		test_check_unsigned_eq (http_web_socket_leave (web_socket, argument), 0, NULL);
-		(void) http_web_socket_send_text (web_socket, "left", 4);
+		test_check_unsigned_eq (cerver_http_web_socket_leave (web_socket, argument), 0, NULL);
+		(void) cerver_http_web_socket_send_text (web_socket, "left", 4);
 	}
 
 	else if (!strcmp (text, "stream")) server_test_stream (web_socket);
@@ -307,7 +307,7 @@ static bool server_test_command (HttpWebSocket *web_socket, const char *text) {
 	else if (!strcmp (text, "closed-stream")) server_test_closed_stream (web_socket);
 	else if (!strcmp (text, "foreign-stream")) server_test_foreign_stream (web_socket);
 	else if (!strcmp (text, "flood")) server_test_flood (web_socket);
-	else if (!strcmp (text, "close")) (void) http_web_socket_close (web_socket, 4001, "asked");
+	else if (!strcmp (text, "close")) (void) cerver_http_web_socket_close (web_socket, 4001, "asked");
 	else command = false;
 
 	return command;
@@ -315,23 +315,23 @@ static bool server_test_command (HttpWebSocket *web_socket, const char *text) {
 }
 
 static void server_test_on_message (
-	HttpWebSocket *web_socket,
-	HttpWebSocketOpcode type, const void *data, size_t size
+	CerverHttpWebSocket *web_socket,
+	CerverHttpWebSocketOpcode type, const void *data, size_t size
 ) {
 
 	test_counter_add (&counters.messages);
 
 	char text[SERVER_TEST_TEXT_SIZE] = { 0 };
-	const bool short_text = (type == HTTP_WEB_SOCKET_OPCODE_TEXT) && (size < SERVER_TEST_TEXT_SIZE);
+	const bool short_text = (type == CERVER_HTTP_WEB_SOCKET_OPCODE_TEXT) && (size < SERVER_TEST_TEXT_SIZE);
 	if (short_text) (void) memcpy (text, data, size);
 
 	if (!short_text || !server_test_command (web_socket, text)) {
-		(void) http_web_socket_send (web_socket, type, data, size);
+		(void) cerver_http_web_socket_send (web_socket, type, data, size);
 	}
 
 }
 
-static const HttpWebSocketHandlers server_test_echo_handlers = {
+static const CerverHttpWebSocketHandlers server_test_echo_handlers = {
 	NULL, server_test_on_open, server_test_on_message, NULL,
 	NULL, NULL, server_test_on_close, server_test_on_error
 };
@@ -341,8 +341,8 @@ static size_t server_test_fragment_size = 0;
 static unsigned int server_test_fragment_pieces = 0;
 
 static void server_test_on_fragment (
-	HttpWebSocket *web_socket,
-	HttpWebSocketOpcode type, const void *data, size_t size,
+	CerverHttpWebSocket *web_socket,
+	CerverHttpWebSocketOpcode type, const void *data, size_t size,
 	bool first, bool last
 ) {
 
@@ -360,12 +360,12 @@ static void server_test_on_fragment (
 	if (last) {
 		char answer[SERVER_TEST_TEXT_SIZE];
 		const int length = snprintf (answer, SERVER_TEST_TEXT_SIZE, "%u:%zu", server_test_fragment_pieces, server_test_fragment_size);
-		(void) http_web_socket_send_text (web_socket, answer, (size_t) length);
+		(void) cerver_http_web_socket_send_text (web_socket, answer, (size_t) length);
 	}
 
 }
 
-static const HttpWebSocketHandlers server_test_stream_handlers = {
+static const CerverHttpWebSocketHandlers server_test_stream_handlers = {
 	NULL, server_test_on_open, NULL, server_test_on_fragment,
 	NULL, NULL, server_test_on_close, server_test_on_error
 };
@@ -390,7 +390,7 @@ static void server_test_delete_data (void *data) {
 // the ways of rejecting an upgrade: with a status (409), with the default one (403),
 // with a response of its own (404) and after setting the data of the connection (403, the data is deleted)
 static void server_test_upgrade_reject (
-	CerverHttpContext *context, HttpWebSocketUpgrade *upgrade
+	CerverHttpContext *context, CerverHttpWebSocketUpgrade *upgrade
 ) {
 
 	if (server_test_header_is (context, "X-Reject", "yes")) {
@@ -423,7 +423,7 @@ static const char *server_test_upgrade_protocol (const CerverHttpContext *contex
 
 // rejects the upgrades with X-Reject, the others get their data and the last protocol they offered
 static bool server_test_on_upgrade (
-	CerverHttpContext *context, HttpWebSocketUpgrade *upgrade
+	CerverHttpContext *context, CerverHttpWebSocketUpgrade *upgrade
 ) {
 
 	// the default status of a rejection
@@ -436,22 +436,22 @@ static bool server_test_on_upgrade (
 		upgrade->protocol = server_test_upgrade_protocol (context);
 
 		// the headers of the 101: a name can be repeated, the ones of the handshake are of cerver
-		test_check_unsigned_eq (http_web_socket_upgrade_add_header (upgrade, "Set-Cookie", "first=1; Path=/"), 0, NULL);
-		test_check_unsigned_eq (http_web_socket_upgrade_add_header (upgrade, "Set-Cookie", "second=2"), 0, NULL);
-		test_check_unsigned_eq (http_web_socket_upgrade_add_header (upgrade, "X-Upgraded", "yes"), 0, NULL);
+		test_check_unsigned_eq (cerver_http_web_socket_upgrade_add_header (upgrade, "Set-Cookie", "first=1; Path=/"), 0, NULL);
+		test_check_unsigned_eq (cerver_http_web_socket_upgrade_add_header (upgrade, "Set-Cookie", "second=2"), 0, NULL);
+		test_check_unsigned_eq (cerver_http_web_socket_upgrade_add_header (upgrade, "X-Upgraded", "yes"), 0, NULL);
 
-		test_check_unsigned_eq (http_web_socket_upgrade_add_header (upgrade, "Upgrade", "h2c"), 1, NULL);
-		test_check_unsigned_eq (http_web_socket_upgrade_add_header (upgrade, "connection", "close"), 1, NULL);
-		test_check_unsigned_eq (http_web_socket_upgrade_add_header (upgrade, "Sec-WebSocket-Accept", "other"), 1, NULL);
-		test_check_unsigned_eq (http_web_socket_upgrade_add_header (upgrade, "Sec-WebSocket-Protocol", "other"), 1, NULL);
-		test_check_unsigned_eq (http_web_socket_upgrade_add_header (upgrade, "Sec-WebSocket-Extensions", "other"), 1, NULL);
-		test_check_unsigned_eq (http_web_socket_upgrade_add_header (upgrade, "Content-Length", "5"), 1, NULL);
-		test_check_unsigned_eq (http_web_socket_upgrade_add_header (upgrade, "Transfer-Encoding", "chunked"), 1, NULL);
-		test_check_unsigned_eq (http_web_socket_upgrade_add_header (upgrade, "X-Split", "a\r\nX-Other: b"), 1, NULL);
-		test_check_unsigned_eq (http_web_socket_upgrade_add_header (upgrade, "X Space", "a"), 1, NULL);
-		test_check_unsigned_eq (http_web_socket_upgrade_add_header (upgrade, NULL, "a"), 1, NULL);
-		test_check_unsigned_eq (http_web_socket_upgrade_add_header (upgrade, "X-Null", NULL), 1, NULL);
-		test_check_unsigned_eq (http_web_socket_upgrade_add_header (NULL, "X-Null", "a"), 1, NULL);
+		test_check_unsigned_eq (cerver_http_web_socket_upgrade_add_header (upgrade, "Upgrade", "h2c"), 1, NULL);
+		test_check_unsigned_eq (cerver_http_web_socket_upgrade_add_header (upgrade, "connection", "close"), 1, NULL);
+		test_check_unsigned_eq (cerver_http_web_socket_upgrade_add_header (upgrade, "Sec-WebSocket-Accept", "other"), 1, NULL);
+		test_check_unsigned_eq (cerver_http_web_socket_upgrade_add_header (upgrade, "Sec-WebSocket-Protocol", "other"), 1, NULL);
+		test_check_unsigned_eq (cerver_http_web_socket_upgrade_add_header (upgrade, "Sec-WebSocket-Extensions", "other"), 1, NULL);
+		test_check_unsigned_eq (cerver_http_web_socket_upgrade_add_header (upgrade, "Content-Length", "5"), 1, NULL);
+		test_check_unsigned_eq (cerver_http_web_socket_upgrade_add_header (upgrade, "Transfer-Encoding", "chunked"), 1, NULL);
+		test_check_unsigned_eq (cerver_http_web_socket_upgrade_add_header (upgrade, "X-Split", "a\r\nX-Other: b"), 1, NULL);
+		test_check_unsigned_eq (cerver_http_web_socket_upgrade_add_header (upgrade, "X Space", "a"), 1, NULL);
+		test_check_unsigned_eq (cerver_http_web_socket_upgrade_add_header (upgrade, NULL, "a"), 1, NULL);
+		test_check_unsigned_eq (cerver_http_web_socket_upgrade_add_header (upgrade, "X-Null", NULL), 1, NULL);
+		test_check_unsigned_eq (cerver_http_web_socket_upgrade_add_header (NULL, "X-Null", "a"), 1, NULL);
 	}
 
 	else {
@@ -464,7 +464,7 @@ static bool server_test_on_upgrade (
 
 // the connection takes the grants of its request when its upgrade asks for them
 static bool server_test_adopt_upgrade (
-	CerverHttpContext *context, HttpWebSocketUpgrade *upgrade
+	CerverHttpContext *context, CerverHttpWebSocketUpgrade *upgrade
 ) {
 
 	upgrade->adopt_decoded_data = !cerver_http_view_is_missing (
@@ -476,24 +476,24 @@ static bool server_test_adopt_upgrade (
 }
 
 // sends the grants that the connection adopted
-static void server_test_adopt_open (HttpWebSocket *web_socket) {
+static void server_test_adopt_open (CerverHttpWebSocket *web_socket) {
 
 	test_counter_add (&counters.opened);
 
-	const char *grants = (const char *) http_web_socket_get_decoded_data (web_socket);
+	const char *grants = (const char *) cerver_http_web_socket_get_decoded_data (web_socket);
 	if (!grants) grants = server_test_no_grants;
 
-	(void) http_web_socket_send_text (web_socket, grants, strlen (grants));
+	(void) cerver_http_web_socket_send_text (web_socket, grants, strlen (grants));
 
 }
 
-static const HttpWebSocketHandlers server_test_adopt_handlers = {
+static const CerverHttpWebSocketHandlers server_test_adopt_handlers = {
 	server_test_adopt_upgrade, server_test_adopt_open, server_test_on_message, NULL,
 	NULL, NULL, server_test_on_close, server_test_on_error
 };
 
 // the control frames of the peer: the ping was already answered by cerver
-static void server_test_on_ping (HttpWebSocket *web_socket, const void *data, size_t size) {
+static void server_test_on_ping (CerverHttpWebSocket *web_socket, const void *data, size_t size) {
 
 	(void) web_socket;
 
@@ -504,7 +504,7 @@ static void server_test_on_ping (HttpWebSocket *web_socket, const void *data, si
 
 }
 
-static void server_test_on_pong (HttpWebSocket *web_socket, const void *data, size_t size) {
+static void server_test_on_pong (CerverHttpWebSocket *web_socket, const void *data, size_t size) {
 
 	(void) web_socket;
 
@@ -515,7 +515,7 @@ static void server_test_on_pong (HttpWebSocket *web_socket, const void *data, si
 
 }
 
-static const HttpWebSocketHandlers server_test_control_handlers = {
+static const CerverHttpWebSocketHandlers server_test_control_handlers = {
 	NULL, server_test_on_open, server_test_on_message, NULL,
 	server_test_on_ping, server_test_on_pong, server_test_on_close, server_test_on_error
 };
@@ -538,38 +538,38 @@ static CerverHttpMiddlewareResult server_test_guard (CerverHttpContext *context)
 }
 
 // sends its data, its protocol and the query of its request
-static void server_test_upgrade_open (HttpWebSocket *web_socket) {
+static void server_test_upgrade_open (CerverHttpWebSocket *web_socket) {
 
 	test_counter_add (&counters.opened);
 
-	const String *query = http_web_socket_get_query (web_socket);
+	const String *query = cerver_http_web_socket_get_query (web_socket);
 
 	char text[SERVER_TEST_TEXT_SIZE];
 	const int length = snprintf (
 		text, SERVER_TEST_TEXT_SIZE, "%s:%s:%s",
-		(const char *) http_web_socket_get_data (web_socket),
-		http_web_socket_get_protocol (web_socket) ? http_web_socket_get_protocol (web_socket) : "none",
+		(const char *) cerver_http_web_socket_get_data (web_socket),
+		cerver_http_web_socket_get_protocol (web_socket) ? cerver_http_web_socket_get_protocol (web_socket) : "none",
 		query ? query->str : "none"
 	);
 
-	(void) http_web_socket_send_text (web_socket, text, (size_t) length);
+	(void) cerver_http_web_socket_send_text (web_socket, text, (size_t) length);
 
 }
 
-static const HttpWebSocketHandlers server_test_upgrade_handlers = {
+static const CerverHttpWebSocketHandlers server_test_upgrade_handlers = {
 	server_test_on_upgrade, server_test_upgrade_open, server_test_on_message, NULL,
 	NULL, NULL, server_test_on_close, server_test_on_error
 };
 
 // closes the connection as soon as it opens
-static void server_test_closer_open (HttpWebSocket *web_socket) {
+static void server_test_closer_open (CerverHttpWebSocket *web_socket) {
 
 	test_counter_add (&counters.opened);
-	test_check_unsigned_eq (http_web_socket_close (web_socket, 4000, "bye"), 0, NULL);
+	test_check_unsigned_eq (cerver_http_web_socket_close (web_socket, 4000, "bye"), 0, NULL);
 
 }
 
-static const HttpWebSocketHandlers server_test_closer_handlers = {
+static const CerverHttpWebSocketHandlers server_test_closer_handlers = {
 	NULL, server_test_closer_open, server_test_on_message, NULL,
 	NULL, NULL, server_test_on_close, server_test_on_error
 };
@@ -606,8 +606,8 @@ static void server_test_settings_routes (CerverHttpGroup *ws) {
 	CerverHttpGroup *settings = cerver_http_group_subgroup_add (ws, "settings");
 	test_check_ptr (settings);
 
-	HttpWebSocketDeflateOptions options;
-	http_web_socket_deflate_options_init (&options);
+	CerverHttpWebSocketDeflateOptions options;
+	cerver_http_web_socket_deflate_options_init (&options);
 	options.enabled = true;
 	options.level = SERVER_TEST_SETTINGS_LEVEL;
 	options.min_size = SERVER_TEST_SETTINGS_MIN_SIZE;
@@ -685,15 +685,15 @@ static void server_test_routes (CerverHttp *http_cerver) {
 	server_test_settings_routes (ws);
 
 	// more protocols than an endpoint has, and one that is not a token: the list stays as it was
-	static const char *many[HTTP_WEB_SOCKET_MAX_PROTOCOLS + 1] = {
+	static const char *many[CERVER_HTTP_WEB_SOCKET_MAX_PROTOCOLS + 1] = {
 		"p0", "p1", "p2", "p3", "p4", "p5", "p6", "p7", "p8", "p9", "p10", "p11", "p12", "p13", "p14", "p15", "p16"
 	};
 
 	static const char *spaced[] = { "chat", "not a token" };
 
-	test_check_unsigned_eq (cerver_http_endpoint_set_web_socket_protocols (upgrade, many, HTTP_WEB_SOCKET_MAX_PROTOCOLS + 1), 1, NULL);
+	test_check_unsigned_eq (cerver_http_endpoint_set_web_socket_protocols (upgrade, many, CERVER_HTTP_WEB_SOCKET_MAX_PROTOCOLS + 1), 1, NULL);
 	test_check_unsigned_eq (cerver_http_endpoint_set_web_socket_protocols (upgrade, spaced, 2), 1, NULL);
-	test_check_unsigned_eq (cerver_http_endpoint_set_web_socket_protocols (upgrade, many, HTTP_WEB_SOCKET_MAX_PROTOCOLS), 0, NULL);
+	test_check_unsigned_eq (cerver_http_endpoint_set_web_socket_protocols (upgrade, many, CERVER_HTTP_WEB_SOCKET_MAX_PROTOCOLS), 0, NULL);
 	test_check_unsigned_eq (cerver_http_endpoint_set_web_socket_protocols (upgrade, server_test_protocols, SERVER_TEST_N_PROTOCOLS), 0, NULL);
 
 	CerverHttpEndpoint *compressed = cerver_http_group_web_socket_add (ws, "compressed", NULL);
@@ -813,7 +813,7 @@ static unsigned int server_test_request_status (const u16 port, const char *requ
 // the places that the upgrades and the connections of the cerver have taken
 static unsigned int server_test_reserved (const ServerTest *server) {
 
-	HttpWebSocketRegistry *registry = server->http_cerver->web_sockets;
+	CerverHttpWebSocketRegistry *registry = server->http_cerver->web_sockets;
 
 	(void) pthread_mutex_lock (&registry->mutex);
 	const unsigned int reserved = registry->reserved;
@@ -860,7 +860,7 @@ static void server_test_expect_close (RawReader *reader, const u16 code) {
 
 	RawFrame frame;
 	test_check (raw_read_frame (reader, &frame, RAW_TIMEOUT), "the close frame did not arrive");
-	test_check_int_eq (frame.opcode, HTTP_WEB_SOCKET_OPCODE_CLOSE, NULL);
+	test_check_int_eq (frame.opcode, CERVER_HTTP_WEB_SOCKET_OPCODE_CLOSE, NULL);
 	test_check_unsigned_eq (raw_close_code (&frame), code, NULL);
 	raw_frame_delete (&frame);
 
@@ -896,10 +896,10 @@ static void test_server_handshake (void) {
 	// echo, auth, origin and protocols were accepted
 	server_test_wait_closed (4);
 
-	HttpWebSocketStats stats;
+	CerverHttpWebSocketStats stats;
 	test_check_unsigned_eq (http_cerver_web_socket_get_stats (server->http_cerver, &stats), 0, NULL);
-	test_check_unsigned_eq (stats.n_rejected[HTTP_WEB_SOCKET_REJECTION_ORIGIN], 2, NULL);
-	test_check_unsigned_eq (stats.n_rejected[HTTP_WEB_SOCKET_REJECTION_APPLICATION], 1, NULL);
+	test_check_unsigned_eq (stats.n_rejected[CERVER_HTTP_WEB_SOCKET_REJECTION_ORIGIN], 2, NULL);
+	test_check_unsigned_eq (stats.n_rejected[CERVER_HTTP_WEB_SOCKET_REJECTION_APPLICATION], 1, NULL);
 
 	server_test_stop (server);
 
@@ -921,11 +921,11 @@ static void test_server_echo (void) {
 	for (size_t i = 0; i < SERVER_TEST_LARGE_MESSAGE; i++) data[i] = (u8) ('a' + (i % 26));
 
 	for (size_t i = 0; i < (sizeof (sizes) / sizeof (sizes[0])); i++) {
-		raw_send_frame (fd, true, HTTP_WEB_SOCKET_OPCODE_TEXT, data, sizes[i]);
-		server_test_expect_frame (&reader, HTTP_WEB_SOCKET_OPCODE_TEXT, data, sizes[i]);
+		raw_send_frame (fd, true, CERVER_HTTP_WEB_SOCKET_OPCODE_TEXT, data, sizes[i]);
+		server_test_expect_frame (&reader, CERVER_HTTP_WEB_SOCKET_OPCODE_TEXT, data, sizes[i]);
 
-		raw_send_frame (fd, true, HTTP_WEB_SOCKET_OPCODE_BINARY, data, sizes[i]);
-		server_test_expect_frame (&reader, HTTP_WEB_SOCKET_OPCODE_BINARY, data, sizes[i]);
+		raw_send_frame (fd, true, CERVER_HTTP_WEB_SOCKET_OPCODE_BINARY, data, sizes[i]);
+		server_test_expect_frame (&reader, CERVER_HTTP_WEB_SOCKET_OPCODE_BINARY, data, sizes[i]);
 	}
 
 	raw_send_close (fd, 1000, "done");
@@ -950,8 +950,8 @@ static void test_server_pipelined (void) {
 
 	char request[RAW_RESPONSE_SIZE];
 	size_t length = (size_t) snprintf (request, RAW_RESPONSE_SIZE, RAW_UPGRADE_FORMAT, "/ws/echo", "");
-	length += raw_frame ((u8 *) request + length, true, false, HTTP_WEB_SOCKET_OPCODE_TEXT, "first", 5, true);
-	length += raw_frame ((u8 *) request + length, true, false, HTTP_WEB_SOCKET_OPCODE_TEXT, "second", 6, true);
+	length += raw_frame ((u8 *) request + length, true, false, CERVER_HTTP_WEB_SOCKET_OPCODE_TEXT, "first", 5, true);
+	length += raw_frame ((u8 *) request + length, true, false, CERVER_HTTP_WEB_SOCKET_OPCODE_TEXT, "second", 6, true);
 	raw_send (fd, request, length);
 
 	RawReader reader;
@@ -966,17 +966,17 @@ static void test_server_pipelined (void) {
 	}
 
 	test_check (!strncmp (response, "HTTP/1.1 101", 12), "the upgrade was not accepted");
-	server_test_expect_frame (&reader, HTTP_WEB_SOCKET_OPCODE_TEXT, "first", 5);
-	server_test_expect_frame (&reader, HTTP_WEB_SOCKET_OPCODE_TEXT, "second", 6);
+	server_test_expect_frame (&reader, CERVER_HTTP_WEB_SOCKET_OPCODE_TEXT, "first", 5);
+	server_test_expect_frame (&reader, CERVER_HTTP_WEB_SOCKET_OPCODE_TEXT, "second", 6);
 
 	const int enabled = 1;
 	(void) setsockopt (fd, IPPROTO_TCP, TCP_NODELAY, &enabled, sizeof (int));
 
-	u8 frame[HTTP_WEB_SOCKET_FRAME_HEADER_MAX_SIZE + SERVER_TEST_TEXT_SIZE];
-	const size_t size = raw_frame (frame, true, false, HTTP_WEB_SOCKET_OPCODE_TEXT, "byte by byte", 12, true);
+	u8 frame[CERVER_HTTP_WEB_SOCKET_FRAME_HEADER_MAX_SIZE + SERVER_TEST_TEXT_SIZE];
+	const size_t size = raw_frame (frame, true, false, CERVER_HTTP_WEB_SOCKET_OPCODE_TEXT, "byte by byte", 12, true);
 	for (size_t i = 0; i < size; i++) raw_send (fd, frame + i, 1);
 
-	server_test_expect_frame (&reader, HTTP_WEB_SOCKET_OPCODE_TEXT, "byte by byte", 12);
+	server_test_expect_frame (&reader, CERVER_HTTP_WEB_SOCKET_OPCODE_TEXT, "byte by byte", 12);
 
 	raw_reader_end (&reader);
 	(void) close (fd);
@@ -995,12 +995,12 @@ static void test_server_fragments (void) {
 	RawReader reader;
 	raw_reader_init (&reader, fd);
 
-	raw_send_frame (fd, false, HTTP_WEB_SOCKET_OPCODE_TEXT, "Hel", 3);
-	raw_send_frame (fd, true, HTTP_WEB_SOCKET_OPCODE_PING, "ping", 4);
-	raw_send_frame (fd, true, HTTP_WEB_SOCKET_OPCODE_CONTINUATION, "lo", 2);
+	raw_send_frame (fd, false, CERVER_HTTP_WEB_SOCKET_OPCODE_TEXT, "Hel", 3);
+	raw_send_frame (fd, true, CERVER_HTTP_WEB_SOCKET_OPCODE_PING, "ping", 4);
+	raw_send_frame (fd, true, CERVER_HTTP_WEB_SOCKET_OPCODE_CONTINUATION, "lo", 2);
 
-	server_test_expect_frame (&reader, HTTP_WEB_SOCKET_OPCODE_PONG, "ping", 4);
-	server_test_expect_frame (&reader, HTTP_WEB_SOCKET_OPCODE_TEXT, "Hello", 5);
+	server_test_expect_frame (&reader, CERVER_HTTP_WEB_SOCKET_OPCODE_PONG, "ping", 4);
+	server_test_expect_frame (&reader, CERVER_HTTP_WEB_SOCKET_OPCODE_TEXT, "Hello", 5);
 
 	raw_reader_end (&reader);
 	(void) close (fd);
@@ -1021,7 +1021,7 @@ static void test_server_close_server (void) {
 
 	RawFrame frame;
 	test_check (raw_read_frame (&reader, &frame, RAW_TIMEOUT), "the close did not arrive");
-	test_check_int_eq (frame.opcode, HTTP_WEB_SOCKET_OPCODE_CLOSE, NULL);
+	test_check_int_eq (frame.opcode, CERVER_HTTP_WEB_SOCKET_OPCODE_CLOSE, NULL);
 	test_check_unsigned_eq (raw_close_code (&frame), 4000, NULL);
 	test_check ((frame.size == 5) && !memcmp (frame.data + 2, "bye", 3), "the reason is wrong");
 	raw_frame_delete (&frame);
@@ -1038,8 +1038,8 @@ static void test_server_close_server (void) {
 	raw_reader_init (&silent_reader, silent);
 	test_check (raw_wait_end (&silent_reader, RAW_TIMEOUT), "the close timeout did not end the connection");
 	server_test_wait_closed (2);
-	test_check_unsigned_eq (__atomic_load_n (&counters.last_code, __ATOMIC_SEQ_CST), HTTP_WEB_SOCKET_CLOSE_ABNORMAL, NULL);
-	test_check_unsigned_eq (__atomic_load_n (&counters.last_error, __ATOMIC_SEQ_CST), HTTP_WEB_SOCKET_ERROR_CLOSE_TIMEOUT, NULL);
+	test_check_unsigned_eq (__atomic_load_n (&counters.last_code, __ATOMIC_SEQ_CST), CERVER_HTTP_WEB_SOCKET_CLOSE_ABNORMAL, NULL);
+	test_check_unsigned_eq (__atomic_load_n (&counters.last_error, __ATOMIC_SEQ_CST), CERVER_HTTP_WEB_SOCKET_ERROR_CLOSE_TIMEOUT, NULL);
 
 	raw_reader_end (&reader);
 	raw_reader_end (&silent_reader);
@@ -1069,11 +1069,11 @@ static void server_test_protocol_error (
 
 	server_test_wait_closed (closed);
 	test_check_unsigned_eq (__atomic_load_n (&counters.errors, __ATOMIC_SEQ_CST), closed, NULL);
-	test_check_unsigned_eq (__atomic_load_n (&counters.last_error, __ATOMIC_SEQ_CST), HTTP_WEB_SOCKET_ERROR_PROTOCOL, NULL);
+	test_check_unsigned_eq (__atomic_load_n (&counters.last_error, __ATOMIC_SEQ_CST), CERVER_HTTP_WEB_SOCKET_ERROR_PROTOCOL, NULL);
 	test_check_unsigned_eq (__atomic_load_n (&counters.last_code, __ATOMIC_SEQ_CST), code, NULL);
 
 	// the next case must set them again
-	__atomic_store_n (&counters.last_error, HTTP_WEB_SOCKET_ERROR_NONE, __ATOMIC_SEQ_CST);
+	__atomic_store_n (&counters.last_error, CERVER_HTTP_WEB_SOCKET_ERROR_NONE, __ATOMIC_SEQ_CST);
 	__atomic_store_n (&counters.last_code, 0, __ATOMIC_SEQ_CST);
 
 }
@@ -1084,27 +1084,27 @@ static void test_server_protocol_errors (void) {
 	const u16 port = server->port;
 
 	u8 buffer[SERVER_TEST_SMALL_MESSAGE * 2];
-	size_t size = raw_frame (buffer, true, false, HTTP_WEB_SOCKET_OPCODE_TEXT, "unmasked", 8, false);
+	size_t size = raw_frame (buffer, true, false, CERVER_HTTP_WEB_SOCKET_OPCODE_TEXT, "unmasked", 8, false);
 	server_test_protocol_error (port, "/ws/echo", buffer, size, 1002, 1);
 
 	size = raw_frame (buffer, true, false, 0x3, "reserved", 8, true);
 	server_test_protocol_error (port, "/ws/echo", buffer, size, 1002, 2);
 
-	size = raw_frame (buffer, true, false, HTTP_WEB_SOCKET_OPCODE_TEXT, "\xC0\xAF", 2, true);
+	size = raw_frame (buffer, true, false, CERVER_HTTP_WEB_SOCKET_OPCODE_TEXT, "\xC0\xAF", 2, true);
 	server_test_protocol_error (port, "/ws/echo", buffer, size, 1007, 3);
 
-	size = raw_frame (buffer, true, false, HTTP_WEB_SOCKET_OPCODE_CONTINUATION, "alone", 5, true);
+	size = raw_frame (buffer, true, false, CERVER_HTTP_WEB_SOCKET_OPCODE_CONTINUATION, "alone", 5, true);
 	server_test_protocol_error (port, "/ws/echo", buffer, size, 1002, 4);
 
-	size = raw_frame (buffer, true, false, HTTP_WEB_SOCKET_OPCODE_CLOSE, "\x03\xED", 2, true);
+	size = raw_frame (buffer, true, false, CERVER_HTTP_WEB_SOCKET_OPCODE_CLOSE, "\x03\xED", 2, true);
 	server_test_protocol_error (port, "/ws/echo", buffer, size, 1002, 5);
 
-	size = raw_frame (buffer, true, true, HTTP_WEB_SOCKET_OPCODE_TEXT, "a", 1, true);
+	size = raw_frame (buffer, true, true, CERVER_HTTP_WEB_SOCKET_OPCODE_TEXT, "a", 1, true);
 	server_test_protocol_error (port, "/ws/echo", buffer, size, 1002, 6);
 
 	u8 large[SERVER_TEST_SMALL_MESSAGE + 1];
 	(void) memset (large, 'x', sizeof (large));
-	size = raw_frame (buffer, true, false, HTTP_WEB_SOCKET_OPCODE_BINARY, large, sizeof (large), true);
+	size = raw_frame (buffer, true, false, CERVER_HTTP_WEB_SOCKET_OPCODE_BINARY, large, sizeof (large), true);
 	server_test_protocol_error (port, "/ws/small", buffer, size, 1009, 7);
 
 	// a length that is not the shortest encoding of its value: 5 bytes in the 16 bits form
@@ -1127,9 +1127,9 @@ static void test_server_abrupt (void) {
 	int fd = raw_open (server->port, "/ws/echo", NULL);
 	raw_reset (fd);
 	server_test_wait_closed (1);
-	test_check_unsigned_eq (__atomic_load_n (&counters.last_code, __ATOMIC_SEQ_CST), HTTP_WEB_SOCKET_CLOSE_ABNORMAL, NULL);
+	test_check_unsigned_eq (__atomic_load_n (&counters.last_code, __ATOMIC_SEQ_CST), CERVER_HTTP_WEB_SOCKET_CLOSE_ABNORMAL, NULL);
 	test_check_unsigned_eq (__atomic_load_n (&counters.errors, __ATOMIC_SEQ_CST), 1, NULL);
-	test_check_unsigned_eq (__atomic_load_n (&counters.last_error, __ATOMIC_SEQ_CST), HTTP_WEB_SOCKET_ERROR_RECEIVE, NULL);
+	test_check_unsigned_eq (__atomic_load_n (&counters.last_error, __ATOMIC_SEQ_CST), CERVER_HTTP_WEB_SOCKET_ERROR_RECEIVE, NULL);
 
 	fd = raw_open (server->port, "/ws/echo", NULL);
 	(void) close (fd);
@@ -1137,14 +1137,14 @@ static void test_server_abrupt (void) {
 	test_check_unsigned_eq (__atomic_load_n (&counters.errors, __ATOMIC_SEQ_CST), 1, NULL);
 
 	fd = raw_open (server->port, "/ws/echo", NULL);
-	u8 buffer[HTTP_WEB_SOCKET_FRAME_HEADER_MAX_SIZE + SERVER_TEST_TEXT_SIZE];
-	const size_t size = raw_frame (buffer, true, false, HTTP_WEB_SOCKET_OPCODE_TEXT, "never ends", 10, true);
+	u8 buffer[CERVER_HTTP_WEB_SOCKET_FRAME_HEADER_MAX_SIZE + SERVER_TEST_TEXT_SIZE];
+	const size_t size = raw_frame (buffer, true, false, CERVER_HTTP_WEB_SOCKET_OPCODE_TEXT, "never ends", 10, true);
 	raw_send (fd, buffer, size / 2);
 	(void) shutdown (fd, SHUT_WR);
 	server_test_wait_closed (3);
 	(void) close (fd);
 
-	test_check_unsigned_eq (__atomic_load_n (&counters.last_code, __ATOMIC_SEQ_CST), HTTP_WEB_SOCKET_CLOSE_ABNORMAL, NULL);
+	test_check_unsigned_eq (__atomic_load_n (&counters.last_code, __ATOMIC_SEQ_CST), CERVER_HTTP_WEB_SOCKET_CLOSE_ABNORMAL, NULL);
 	test_check_unsigned_eq (__atomic_load_n (&counters.messages, __ATOMIC_SEQ_CST), 0, NULL);
 
 	server_test_stop (server);
@@ -1163,8 +1163,8 @@ static void test_server_ping (void) {
 	for (unsigned int i = 0; i < 3; i++) {
 		RawFrame frame;
 		test_check (raw_read_frame (&reader, &frame, RAW_TIMEOUT), "the ping did not arrive");
-		test_check_int_eq (frame.opcode, HTTP_WEB_SOCKET_OPCODE_PING, NULL);
-		raw_send_frame (fd, true, HTTP_WEB_SOCKET_OPCODE_PONG, frame.data, frame.size);
+		test_check_int_eq (frame.opcode, CERVER_HTTP_WEB_SOCKET_OPCODE_PING, NULL);
+		raw_send_frame (fd, true, CERVER_HTTP_WEB_SOCKET_OPCODE_PONG, frame.data, frame.size);
 		raw_frame_delete (&frame);
 	}
 
@@ -1173,7 +1173,7 @@ static void test_server_ping (void) {
 	// the pings that are not answered end the connection
 	test_check (raw_wait_end (&reader, RAW_TIMEOUT), "the connection was not ended without its pongs");
 	server_test_wait_closed (1);
-	test_check_unsigned_eq (__atomic_load_n (&counters.last_error, __ATOMIC_SEQ_CST), HTTP_WEB_SOCKET_ERROR_PONG_TIMEOUT, NULL);
+	test_check_unsigned_eq (__atomic_load_n (&counters.last_error, __ATOMIC_SEQ_CST), CERVER_HTTP_WEB_SOCKET_ERROR_PONG_TIMEOUT, NULL);
 
 	raw_reader_end (&reader);
 	(void) close (fd);
@@ -1184,7 +1184,7 @@ static void test_server_ping (void) {
 
 typedef struct ServerTestSender {
 
-	HttpWebSocket *web_socket;
+	CerverHttpWebSocket *web_socket;
 	unsigned int id;
 
 } ServerTestSender;
@@ -1201,24 +1201,24 @@ static void *server_test_sender (void *sender_ptr) {
 			sender->id, i, (int) (i % 64), "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
 		);
 
-		test_check_unsigned_eq (http_web_socket_send_text (sender->web_socket, text, (size_t) length), 0, NULL);
+		test_check_unsigned_eq (cerver_http_web_socket_send_text (sender->web_socket, text, (size_t) length), 0, NULL);
 	}
 
 	return NULL;
 
 }
 
-static void server_test_take (HttpWebSocket *web_socket, void *args) {
+static void server_test_take (CerverHttpWebSocket *web_socket, void *args) {
 
-	*((HttpWebSocket **) args) = http_web_socket_retain (web_socket);
+	*((CerverHttpWebSocket **) args) = cerver_http_web_socket_retain (web_socket);
 
 }
 
 // keeps only the first connection that it is given
-static void server_test_take_first (HttpWebSocket *web_socket, void *args) {
+static void server_test_take_first (CerverHttpWebSocket *web_socket, void *args) {
 
-	HttpWebSocket **taken = (HttpWebSocket **) args;
-	if (!*taken) *taken = http_web_socket_retain (web_socket);
+	CerverHttpWebSocket **taken = (CerverHttpWebSocket **) args;
+	if (!*taken) *taken = cerver_http_web_socket_retain (web_socket);
 
 }
 
@@ -1230,7 +1230,7 @@ static void test_server_concurrent_sends (void) {
 	const int fd = raw_open (server->port, "/ws/echo", NULL);
 	test_check_unsigned_eq (test_wait_counter (&counters.opened, 1, TEST_WAIT_SECONDS), 1, NULL);
 
-	HttpWebSocket *web_socket = NULL;
+	CerverHttpWebSocket *web_socket = NULL;
 	http_cerver_web_socket_for_each (server->http_cerver, NULL, server_test_take, &web_socket);
 	test_check_ptr (web_socket);
 
@@ -1249,7 +1249,7 @@ static void test_server_concurrent_sends (void) {
 	for (unsigned int n = 0; n < (SERVER_TEST_SENDERS * SERVER_TEST_SENDER_MESSAGES); n++) {
 		RawFrame frame;
 		test_check (raw_read_frame (&reader, &frame, RAW_TIMEOUT), "a message did not arrive");
-		test_check_int_eq (frame.opcode, HTTP_WEB_SOCKET_OPCODE_TEXT, NULL);
+		test_check_int_eq (frame.opcode, CERVER_HTTP_WEB_SOCKET_OPCODE_TEXT, NULL);
 
 		char text[SERVER_TEST_TEXT_SIZE] = { 0 };
 		(void) memcpy (text, frame.data, frame.size);
@@ -1273,9 +1273,9 @@ static void test_server_concurrent_sends (void) {
 	server_test_wait_closed (1);
 
 	// a send of a connection that ended fails without touching its socket
-	test_check_unsigned_eq (http_web_socket_send_text (web_socket, "late", 4), 1, NULL);
-	test_check_int_eq (http_web_socket_get_state (web_socket), HTTP_WEB_SOCKET_STATE_CLOSED, NULL);
-	http_web_socket_release (web_socket);
+	test_check_unsigned_eq (cerver_http_web_socket_send_text (web_socket, "late", 4), 1, NULL);
+	test_check_int_eq (cerver_http_web_socket_get_state (web_socket), CERVER_HTTP_WEB_SOCKET_STATE_CLOSED, NULL);
+	cerver_http_web_socket_release (web_socket);
 
 	raw_reader_end (&reader);
 	(void) close (fd);
@@ -1287,57 +1287,57 @@ static void test_server_concurrent_sends (void) {
 // the rooms and the broadcasts
 // the limits of the rooms of a connection that is in blue, and the closes that it can not send:
 // none of these branches had a test
-static void server_test_rooms_limits (CerverHttp *http_cerver, HttpWebSocket *web_socket) {
+static void server_test_rooms_limits (CerverHttp *http_cerver, CerverHttpWebSocket *web_socket) {
 
 	// joining a room again changes nothing
-	test_check_true (http_web_socket_in_room (web_socket, "blue"));
-	test_check_unsigned_eq (http_web_socket_join (web_socket, "blue"), 0, NULL);
+	test_check_true (cerver_http_web_socket_in_room (web_socket, "blue"));
+	test_check_unsigned_eq (cerver_http_web_socket_join (web_socket, "blue"), 0, NULL);
 	test_check_unsigned_eq (http_cerver_web_socket_count (http_cerver, "blue"), 1, NULL);
 
-	test_check_false (http_web_socket_in_room (web_socket, "green"));
-	test_check_unsigned_eq (http_web_socket_leave (web_socket, "green"), 1, NULL);
-	test_check_unsigned_eq (http_web_socket_join (web_socket, NULL), 1, NULL);
-	test_check_unsigned_eq (http_web_socket_join (NULL, "green"), 1, NULL);
-	test_check_unsigned_eq (http_web_socket_leave (web_socket, NULL), 1, NULL);
+	test_check_false (cerver_http_web_socket_in_room (web_socket, "green"));
+	test_check_unsigned_eq (cerver_http_web_socket_leave (web_socket, "green"), 1, NULL);
+	test_check_unsigned_eq (cerver_http_web_socket_join (web_socket, NULL), 1, NULL);
+	test_check_unsigned_eq (cerver_http_web_socket_join (NULL, "green"), 1, NULL);
+	test_check_unsigned_eq (cerver_http_web_socket_leave (web_socket, NULL), 1, NULL);
 
 	// the longest name of a room fits with its end, a longer one does not
-	char name[HTTP_WEB_SOCKET_ROOM_NAME_SIZE + 1];
-	(void) memset (name, 'r', HTTP_WEB_SOCKET_ROOM_NAME_SIZE);
-	name[HTTP_WEB_SOCKET_ROOM_NAME_SIZE] = '\0';
-	test_check_unsigned_eq (http_web_socket_join (web_socket, name), 1, NULL);
+	char name[CERVER_HTTP_WEB_SOCKET_ROOM_NAME_SIZE + 1];
+	(void) memset (name, 'r', CERVER_HTTP_WEB_SOCKET_ROOM_NAME_SIZE);
+	name[CERVER_HTTP_WEB_SOCKET_ROOM_NAME_SIZE] = '\0';
+	test_check_unsigned_eq (cerver_http_web_socket_join (web_socket, name), 1, NULL);
 
-	name[HTTP_WEB_SOCKET_ROOM_NAME_SIZE - 1] = '\0';
-	test_check_unsigned_eq (http_web_socket_join (web_socket, name), 0, NULL);
+	name[CERVER_HTTP_WEB_SOCKET_ROOM_NAME_SIZE - 1] = '\0';
+	test_check_unsigned_eq (cerver_http_web_socket_join (web_socket, name), 0, NULL);
 	test_check_unsigned_eq (http_cerver_web_socket_count (http_cerver, name), 1, NULL);
 
 	// it is in two rooms: the rest of them, and the one after the last
-	for (unsigned int i = 2; i < HTTP_WEB_SOCKET_MAX_ROOMS; i++) {
+	for (unsigned int i = 2; i < CERVER_HTTP_WEB_SOCKET_MAX_ROOMS; i++) {
 		(void) snprintf (name, sizeof (name), "room-%u", i);
-		test_check_unsigned_eq (http_web_socket_join (web_socket, name), 0, NULL);
+		test_check_unsigned_eq (cerver_http_web_socket_join (web_socket, name), 0, NULL);
 	}
 
-	test_check_unsigned_eq (http_web_socket_join (web_socket, "one-more"), 1, NULL);
-	test_check_false (http_web_socket_in_room (web_socket, "one-more"));
+	test_check_unsigned_eq (cerver_http_web_socket_join (web_socket, "one-more"), 1, NULL);
+	test_check_false (cerver_http_web_socket_in_room (web_socket, "one-more"));
 
 	// a room that is left gives its place to another one
-	test_check_unsigned_eq (http_web_socket_leave (web_socket, "room-2"), 0, NULL);
-	test_check_unsigned_eq (http_web_socket_join (web_socket, "one-more"), 0, NULL);
+	test_check_unsigned_eq (cerver_http_web_socket_leave (web_socket, "room-2"), 0, NULL);
+	test_check_unsigned_eq (cerver_http_web_socket_join (web_socket, "one-more"), 0, NULL);
 	test_check_unsigned_eq (http_cerver_web_socket_count (http_cerver, "one-more"), 1, NULL);
 	test_check_unsigned_eq (http_cerver_web_socket_count (http_cerver, "room-2"), 0, NULL);
-	test_check_true (http_web_socket_in_room (web_socket, "blue"));
+	test_check_true (cerver_http_web_socket_in_room (web_socket, "blue"));
 
 	// the codes that an endpoint does not send and a reason that does not fit: the connection stays open
-	char reason[HTTP_WEB_SOCKET_CLOSE_REASON_MAX_SIZE + 2];
-	(void) memset (reason, 'r', HTTP_WEB_SOCKET_CLOSE_REASON_MAX_SIZE + 1);
-	reason[HTTP_WEB_SOCKET_CLOSE_REASON_MAX_SIZE + 1] = '\0';
+	char reason[CERVER_HTTP_WEB_SOCKET_CLOSE_REASON_MAX_SIZE + 2];
+	(void) memset (reason, 'r', CERVER_HTTP_WEB_SOCKET_CLOSE_REASON_MAX_SIZE + 1);
+	reason[CERVER_HTTP_WEB_SOCKET_CLOSE_REASON_MAX_SIZE + 1] = '\0';
 
-	test_check_unsigned_eq (http_web_socket_close (web_socket, 999, NULL), 1, NULL);
-	test_check_unsigned_eq (http_web_socket_close (web_socket, HTTP_WEB_SOCKET_CLOSE_NO_STATUS, NULL), 1, NULL);
-	test_check_unsigned_eq (http_web_socket_close (web_socket, HTTP_WEB_SOCKET_CLOSE_ABNORMAL, NULL), 1, NULL);
-	test_check_unsigned_eq (http_web_socket_close (web_socket, HTTP_WEB_SOCKET_CLOSE_NORMAL, reason), 1, NULL);
-	test_check_unsigned_eq (http_web_socket_close (web_socket, HTTP_WEB_SOCKET_CLOSE_NORMAL, "\xC3"), 1, NULL);
-	test_check_unsigned_eq (http_web_socket_close (NULL, HTTP_WEB_SOCKET_CLOSE_NORMAL, NULL), 1, NULL);
-	test_check_int_eq (http_web_socket_get_state (web_socket), HTTP_WEB_SOCKET_STATE_OPEN, NULL);
+	test_check_unsigned_eq (cerver_http_web_socket_close (web_socket, 999, NULL), 1, NULL);
+	test_check_unsigned_eq (cerver_http_web_socket_close (web_socket, CERVER_HTTP_WEB_SOCKET_CLOSE_NO_STATUS, NULL), 1, NULL);
+	test_check_unsigned_eq (cerver_http_web_socket_close (web_socket, CERVER_HTTP_WEB_SOCKET_CLOSE_ABNORMAL, NULL), 1, NULL);
+	test_check_unsigned_eq (cerver_http_web_socket_close (web_socket, CERVER_HTTP_WEB_SOCKET_CLOSE_NORMAL, reason), 1, NULL);
+	test_check_unsigned_eq (cerver_http_web_socket_close (web_socket, CERVER_HTTP_WEB_SOCKET_CLOSE_NORMAL, "\xC3"), 1, NULL);
+	test_check_unsigned_eq (cerver_http_web_socket_close (NULL, CERVER_HTTP_WEB_SOCKET_CLOSE_NORMAL, NULL), 1, NULL);
+	test_check_int_eq (cerver_http_web_socket_get_state (web_socket), CERVER_HTTP_WEB_SOCKET_STATE_OPEN, NULL);
 
 }
 
@@ -1353,8 +1353,8 @@ static void test_server_rooms (void) {
 		raw_reader_init (&readers[i], fds[i]);
 
 		const char *join = (i < 3) ? "join:red" : "join:blue";
-		raw_send_frame (fds[i], true, HTTP_WEB_SOCKET_OPCODE_TEXT, join, strlen (join));
-		server_test_expect_frame (&readers[i], HTTP_WEB_SOCKET_OPCODE_TEXT, "joined", 6);
+		raw_send_frame (fds[i], true, CERVER_HTTP_WEB_SOCKET_OPCODE_TEXT, join, strlen (join));
+		server_test_expect_frame (&readers[i], CERVER_HTTP_WEB_SOCKET_OPCODE_TEXT, "joined", 6);
 	}
 
 	test_check_unsigned_eq (http_cerver_web_socket_count (http_cerver, NULL), 4, NULL);
@@ -1362,40 +1362,40 @@ static void test_server_rooms (void) {
 	test_check_unsigned_eq (http_cerver_web_socket_count (http_cerver, "blue"), 1, NULL);
 	test_check_unsigned_eq (http_cerver_web_socket_count (http_cerver, "green"), 0, NULL);
 
-	test_check_unsigned_eq (http_cerver_web_socket_broadcast (http_cerver, "red", NULL, HTTP_WEB_SOCKET_OPCODE_TEXT, "red", 3), 3, NULL);
-	for (unsigned int i = 0; i < 3; i++) server_test_expect_frame (&readers[i], HTTP_WEB_SOCKET_OPCODE_TEXT, "red", 3);
+	test_check_unsigned_eq (http_cerver_web_socket_broadcast (http_cerver, "red", NULL, CERVER_HTTP_WEB_SOCKET_OPCODE_TEXT, "red", 3), 3, NULL);
+	for (unsigned int i = 0; i < 3; i++) server_test_expect_frame (&readers[i], CERVER_HTTP_WEB_SOCKET_OPCODE_TEXT, "red", 3);
 
 	RawFrame frame;
 	test_check_false (raw_read_frame (&readers[3], &frame, SERVER_TEST_PING_INTERVAL));
 
-	raw_send_frame (fds[1], true, HTTP_WEB_SOCKET_OPCODE_TEXT, "leave:red", 9);
-	server_test_expect_frame (&readers[1], HTTP_WEB_SOCKET_OPCODE_TEXT, "left", 4);
+	raw_send_frame (fds[1], true, CERVER_HTTP_WEB_SOCKET_OPCODE_TEXT, "leave:red", 9);
+	server_test_expect_frame (&readers[1], CERVER_HTTP_WEB_SOCKET_OPCODE_TEXT, "left", 4);
 	test_check_unsigned_eq (http_cerver_web_socket_count (http_cerver, "red"), 2, NULL);
 
-	test_check_unsigned_eq (http_cerver_web_socket_broadcast (http_cerver, NULL, NULL, HTTP_WEB_SOCKET_OPCODE_BINARY, "all", 3), 4, NULL);
+	test_check_unsigned_eq (http_cerver_web_socket_broadcast (http_cerver, NULL, NULL, CERVER_HTTP_WEB_SOCKET_OPCODE_BINARY, "all", 3), 4, NULL);
 	for (unsigned int i = 0; i < SERVER_TEST_ROOM_CLIENTS; i++) {
-		server_test_expect_frame (&readers[i], HTTP_WEB_SOCKET_OPCODE_BINARY, "all", 3);
+		server_test_expect_frame (&readers[i], CERVER_HTTP_WEB_SOCKET_OPCODE_BINARY, "all", 3);
 	}
 
 	// every connection is of the echo endpoint
-	HttpWebSocket *any = NULL;
+	CerverHttpWebSocket *any = NULL;
 	http_cerver_web_socket_for_each (http_cerver, "blue", server_test_take, &any);
 	test_check_ptr (any);
-	const CerverHttpEndpoint *endpoint = http_web_socket_get_endpoint (any);
+	const CerverHttpEndpoint *endpoint = cerver_http_web_socket_get_endpoint (any);
 
 	server_test_rooms_limits (http_cerver, any);
 
-	test_check_unsigned_eq (http_endpoint_web_socket_broadcast (http_cerver, endpoint, HTTP_WEB_SOCKET_OPCODE_TEXT, "echo", 4), 4, NULL);
+	test_check_unsigned_eq (http_endpoint_web_socket_broadcast (http_cerver, endpoint, CERVER_HTTP_WEB_SOCKET_OPCODE_TEXT, "echo", 4), 4, NULL);
 	for (unsigned int i = 0; i < SERVER_TEST_ROOM_CLIENTS; i++) {
-		server_test_expect_frame (&readers[i], HTTP_WEB_SOCKET_OPCODE_TEXT, "echo", 4);
+		server_test_expect_frame (&readers[i], CERVER_HTTP_WEB_SOCKET_OPCODE_TEXT, "echo", 4);
 	}
 
 	// the sender is left out
-	HttpWebSocket *sender = NULL;
+	CerverHttpWebSocket *sender = NULL;
 	http_cerver_web_socket_for_each (http_cerver, "blue", server_test_take, &sender);
-	test_check_unsigned_eq (http_cerver_web_socket_broadcast (http_cerver, NULL, sender, HTTP_WEB_SOCKET_OPCODE_TEXT, "others", 6), 3, NULL);
-	http_web_socket_release (sender);
-	for (unsigned int i = 0; i < 3; i++) server_test_expect_frame (&readers[i], HTTP_WEB_SOCKET_OPCODE_TEXT, "others", 6);
+	test_check_unsigned_eq (http_cerver_web_socket_broadcast (http_cerver, NULL, sender, CERVER_HTTP_WEB_SOCKET_OPCODE_TEXT, "others", 6), 3, NULL);
+	cerver_http_web_socket_release (sender);
+	for (unsigned int i = 0; i < 3; i++) server_test_expect_frame (&readers[i], CERVER_HTTP_WEB_SOCKET_OPCODE_TEXT, "others", 6);
 
 	for (unsigned int i = 0; i < SERVER_TEST_ROOM_CLIENTS; i++) {
 		raw_reader_end (&readers[i]);
@@ -1404,14 +1404,14 @@ static void test_server_rooms (void) {
 
 	server_test_wait_closed (SERVER_TEST_ROOM_CLIENTS);
 	test_check_unsigned_eq (http_cerver_web_socket_count (http_cerver, NULL), 0, NULL);
-	test_check_unsigned_eq (http_endpoint_web_socket_broadcast (http_cerver, endpoint, HTTP_WEB_SOCKET_OPCODE_TEXT, "none", 4), 0, NULL);
+	test_check_unsigned_eq (http_endpoint_web_socket_broadcast (http_cerver, endpoint, CERVER_HTTP_WEB_SOCKET_OPCODE_TEXT, "none", 4), 0, NULL);
 
 	// a connection that ended left its rooms, and it joins no other one
-	test_check_false (http_web_socket_in_room (any, "blue"));
-	test_check_unsigned_eq (http_web_socket_join (any, "late"), 1, NULL);
+	test_check_false (cerver_http_web_socket_in_room (any, "blue"));
+	test_check_unsigned_eq (cerver_http_web_socket_join (any, "late"), 1, NULL);
 	test_check_unsigned_eq (http_cerver_web_socket_count (http_cerver, "late"), 0, NULL);
-	test_check_unsigned_eq (http_web_socket_close (any, HTTP_WEB_SOCKET_CLOSE_NORMAL, NULL), 1, NULL);
-	http_web_socket_release (any);
+	test_check_unsigned_eq (cerver_http_web_socket_close (any, CERVER_HTTP_WEB_SOCKET_CLOSE_NORMAL, NULL), 1, NULL);
+	cerver_http_web_socket_release (any);
 
 	server_test_stop (server);
 
@@ -1430,23 +1430,23 @@ static void test_server_slow_reader (void) {
 	char response[RAW_RESPONSE_SIZE];
 	test_check_int_eq (raw_upgrade (slow, "/ws/slow", NULL, response), 101, NULL);
 
-	raw_send_frame (slow, true, HTTP_WEB_SOCKET_OPCODE_TEXT, "flood", 5);
+	raw_send_frame (slow, true, CERVER_HTTP_WEB_SOCKET_OPCODE_TEXT, "flood", 5);
 
 	const int fd = raw_open (server->port, "/ws/echo", NULL);
 	RawReader reader;
 	raw_reader_init (&reader, fd);
-	raw_send_frame (fd, true, HTTP_WEB_SOCKET_OPCODE_TEXT, "alive", 5);
-	server_test_expect_frame (&reader, HTTP_WEB_SOCKET_OPCODE_TEXT, "alive", 5);
+	raw_send_frame (fd, true, CERVER_HTTP_WEB_SOCKET_OPCODE_TEXT, "alive", 5);
+	server_test_expect_frame (&reader, CERVER_HTTP_WEB_SOCKET_OPCODE_TEXT, "alive", 5);
 
 	test_check_unsigned_eq (test_wait_counter (&counters.floods, 1, TEST_WAIT_SECONDS), 1, NULL);
 	server_test_wait_closed (1);
-	test_check_unsigned_eq (__atomic_load_n (&counters.last_error, __ATOMIC_SEQ_CST), HTTP_WEB_SOCKET_ERROR_SEND, NULL);
-	HttpWebSocketStats stats;
+	test_check_unsigned_eq (__atomic_load_n (&counters.last_error, __ATOMIC_SEQ_CST), CERVER_HTTP_WEB_SOCKET_ERROR_SEND, NULL);
+	CerverHttpWebSocketStats stats;
 	test_check_unsigned_eq (http_cerver_web_socket_get_stats (server->http_cerver, &stats), 0, NULL);
 	test_check (stats.n_slow >= 1, "the slow send was not counted");
 
-	raw_send_frame (fd, true, HTTP_WEB_SOCKET_OPCODE_TEXT, "still", 5);
-	server_test_expect_frame (&reader, HTTP_WEB_SOCKET_OPCODE_TEXT, "still", 5);
+	raw_send_frame (fd, true, CERVER_HTTP_WEB_SOCKET_OPCODE_TEXT, "still", 5);
+	server_test_expect_frame (&reader, CERVER_HTTP_WEB_SOCKET_OPCODE_TEXT, "still", 5);
 
 	raw_reader_end (&reader);
 	(void) close (fd);
@@ -1483,9 +1483,9 @@ static void test_server_limit (void) {
 	// the connections left the registry before their on_close
 	test_check_unsigned_eq (server_test_reserved (server), 0, NULL);
 
-	HttpWebSocketStats stats;
+	CerverHttpWebSocketStats stats;
 	test_check_unsigned_eq (http_cerver_web_socket_get_stats (server->http_cerver, &stats), 0, NULL);
-	test_check_unsigned_eq (stats.n_rejected[HTTP_WEB_SOCKET_REJECTION_LIMIT], 1, NULL);
+	test_check_unsigned_eq (stats.n_rejected[CERVER_HTTP_WEB_SOCKET_REJECTION_LIMIT], 1, NULL);
 
 	server_test_stop (server);
 
@@ -1525,7 +1525,7 @@ static void test_server_shutdown (void) {
 	test_check_unsigned_eq (test_wait_counter (&counters.opened, SERVER_TEST_ROOM_CLIENTS, TEST_WAIT_SECONDS), SERVER_TEST_ROOM_CLIENTS, NULL);
 
 	// a connection that the application keeps after its cerver ended
-	HttpWebSocket *kept = NULL;
+	CerverHttpWebSocket *kept = NULL;
 	http_cerver_web_socket_for_each (server->http_cerver, NULL, server_test_take_first, &kept);
 	test_check_ptr (kept);
 
@@ -1536,10 +1536,10 @@ static void test_server_shutdown (void) {
 	for (unsigned int i = 0; i < SERVER_TEST_ROOM_CLIENTS; i++) {
 		RawFrame frame;
 		test_check (raw_read_frame (&readers[i], &frame, RAW_TIMEOUT), "the going away did not arrive");
-		test_check_unsigned_eq (raw_close_code (&frame), HTTP_WEB_SOCKET_CLOSE_GOING_AWAY, NULL);
+		test_check_unsigned_eq (raw_close_code (&frame), CERVER_HTTP_WEB_SOCKET_CLOSE_GOING_AWAY, NULL);
 		raw_frame_delete (&frame);
 
-		raw_send_close (fds[i], HTTP_WEB_SOCKET_CLOSE_GOING_AWAY, NULL);
+		raw_send_close (fds[i], CERVER_HTTP_WEB_SOCKET_CLOSE_GOING_AWAY, NULL);
 		test_check (raw_wait_end (&readers[i], RAW_TIMEOUT), "the connection did not end");
 	}
 
@@ -1547,9 +1547,9 @@ static void test_server_shutdown (void) {
 
 	// the sends of the connection that was kept only return their error:
 	// the timeout of a send was read from the cerver, that was already released
-	test_check_unsigned_eq (http_web_socket_send_text (kept, "late", 4), 1, NULL);
-	test_check_unsigned_eq (http_web_socket_send_binary (kept, "late", 4), 1, NULL);
-	http_web_socket_release (kept);
+	test_check_unsigned_eq (cerver_http_web_socket_send_text (kept, "late", 4), 1, NULL);
+	test_check_unsigned_eq (cerver_http_web_socket_send_binary (kept, "late", 4), 1, NULL);
+	cerver_http_web_socket_release (kept);
 
 	for (unsigned int i = 0; i < SERVER_TEST_ROOM_CLIENTS; i++) {
 		raw_reader_end (&readers[i]);
@@ -1557,7 +1557,7 @@ static void test_server_shutdown (void) {
 	}
 
 	test_check_unsigned_eq (__atomic_load_n (&counters.closed, __ATOMIC_SEQ_CST), SERVER_TEST_ROOM_CLIENTS, NULL);
-	test_check_unsigned_eq (__atomic_load_n (&counters.last_code, __ATOMIC_SEQ_CST), HTTP_WEB_SOCKET_CLOSE_GOING_AWAY, NULL);
+	test_check_unsigned_eq (__atomic_load_n (&counters.last_code, __ATOMIC_SEQ_CST), CERVER_HTTP_WEB_SOCKET_CLOSE_GOING_AWAY, NULL);
 
 	test_check_unsigned_eq (raw_open_fds (), server->fds, NULL);
 	free (server);
@@ -1567,7 +1567,7 @@ static void test_server_shutdown (void) {
 // the teardown of a cerver whose clients never read nor answer: every connection ends
 // without the close of its peer (1006), and each client finds the 1001 and the end of its connection
 static void server_test_silent_clients (
-	const char *path, const unsigned int drain_timeout, const HttpWebSocketError error
+	const char *path, const unsigned int drain_timeout, const CerverHttpWebSocketError error
 ) {
 
 	ServerTest *server = server_test_start (0);
@@ -1585,9 +1585,9 @@ static void server_test_silent_clients (
 	test_check_unsigned_eq (cerver_teardown (server->cerver), 0, NULL);
 
 	test_check_unsigned_eq (__atomic_load_n (&counters.closed, __ATOMIC_SEQ_CST), SERVER_TEST_ROOM_CLIENTS, NULL);
-	test_check_unsigned_eq (__atomic_load_n (&counters.last_code, __ATOMIC_SEQ_CST), HTTP_WEB_SOCKET_CLOSE_ABNORMAL, NULL);
+	test_check_unsigned_eq (__atomic_load_n (&counters.last_code, __ATOMIC_SEQ_CST), CERVER_HTTP_WEB_SOCKET_CLOSE_ABNORMAL, NULL);
 
-	if (error != HTTP_WEB_SOCKET_ERROR_NONE) {
+	if (error != CERVER_HTTP_WEB_SOCKET_ERROR_NONE) {
 		test_check_unsigned_eq (__atomic_load_n (&counters.errors, __ATOMIC_SEQ_CST), SERVER_TEST_ROOM_CLIENTS, NULL);
 		test_check_unsigned_eq (__atomic_load_n (&counters.last_error, __ATOMIC_SEQ_CST), error, NULL);
 	}
@@ -1598,8 +1598,8 @@ static void server_test_silent_clients (
 
 		RawFrame frame;
 		test_check (raw_read_frame (&reader, &frame, RAW_TIMEOUT), "the going away did not arrive");
-		test_check_int_eq (frame.opcode, HTTP_WEB_SOCKET_OPCODE_CLOSE, NULL);
-		test_check_unsigned_eq (raw_close_code (&frame), HTTP_WEB_SOCKET_CLOSE_GOING_AWAY, NULL);
+		test_check_int_eq (frame.opcode, CERVER_HTTP_WEB_SOCKET_OPCODE_CLOSE, NULL);
+		test_check_unsigned_eq (raw_close_code (&frame), CERVER_HTTP_WEB_SOCKET_CLOSE_GOING_AWAY, NULL);
 		raw_frame_delete (&frame);
 
 		test_check (raw_wait_end (&reader, RAW_TIMEOUT), "the connection did not end");
@@ -1619,9 +1619,9 @@ static void server_test_silent_clients (
 // only the teardown with clients that answer had a test
 static void test_server_shutdown_silent (void) {
 
-	server_test_silent_clients ("/ws/echo", 0, HTTP_WEB_SOCKET_ERROR_CLOSE_TIMEOUT);
+	server_test_silent_clients ("/ws/echo", 0, CERVER_HTTP_WEB_SOCKET_ERROR_CLOSE_TIMEOUT);
 
-	server_test_silent_clients ("/ws/patient", SERVER_TEST_DRAIN_TIMEOUT, HTTP_WEB_SOCKET_ERROR_NONE);
+	server_test_silent_clients ("/ws/patient", SERVER_TEST_DRAIN_TIMEOUT, CERVER_HTTP_WEB_SOCKET_ERROR_NONE);
 
 }
 
@@ -1634,19 +1634,19 @@ static void test_server_streaming (void) {
 	RawReader reader;
 	raw_reader_init (&reader, fd);
 
-	raw_send_frame (fd, true, HTTP_WEB_SOCKET_OPCODE_TEXT, "stream", 6);
+	raw_send_frame (fd, true, CERVER_HTTP_WEB_SOCKET_OPCODE_TEXT, "stream", 6);
 
 	RawFrame frame;
 	for (unsigned int i = 0; i < SERVER_TEST_STREAM_PIECES; i++) {
 		test_check (raw_read_frame (&reader, &frame, RAW_TIMEOUT), "a piece did not arrive");
-		test_check_int_eq (frame.opcode, i ? HTTP_WEB_SOCKET_OPCODE_CONTINUATION : HTTP_WEB_SOCKET_OPCODE_TEXT, NULL);
+		test_check_int_eq (frame.opcode, i ? CERVER_HTTP_WEB_SOCKET_OPCODE_CONTINUATION : CERVER_HTTP_WEB_SOCKET_OPCODE_TEXT, NULL);
 		test_check_false (frame.fin);
 		test_check ((frame.size == 5) && !memcmp (frame.data, "piece", 5), "the piece is wrong");
 		raw_frame_delete (&frame);
 	}
 
 	test_check (raw_read_frame (&reader, &frame, RAW_TIMEOUT), "the end did not arrive");
-	test_check_int_eq (frame.opcode, HTTP_WEB_SOCKET_OPCODE_CONTINUATION, NULL);
+	test_check_int_eq (frame.opcode, CERVER_HTTP_WEB_SOCKET_OPCODE_CONTINUATION, NULL);
 	test_check_true (frame.fin);
 	test_check_unsigned_eq (frame.size, 0, NULL);
 	raw_frame_delete (&frame);
@@ -1657,10 +1657,10 @@ static void test_server_streaming (void) {
 	const int stream = raw_open (server->port, "/ws/stream", NULL);
 	raw_reader_init (&reader, stream);
 
-	raw_send_frame (stream, false, HTTP_WEB_SOCKET_OPCODE_BINARY, "abc", 3);
-	raw_send_frame (stream, false, HTTP_WEB_SOCKET_OPCODE_CONTINUATION, "defg", 4);
-	raw_send_frame (stream, true, HTTP_WEB_SOCKET_OPCODE_CONTINUATION, "h", 1);
-	server_test_expect_frame (&reader, HTTP_WEB_SOCKET_OPCODE_TEXT, "3:8", 3);
+	raw_send_frame (stream, false, CERVER_HTTP_WEB_SOCKET_OPCODE_BINARY, "abc", 3);
+	raw_send_frame (stream, false, CERVER_HTTP_WEB_SOCKET_OPCODE_CONTINUATION, "defg", 4);
+	raw_send_frame (stream, true, CERVER_HTTP_WEB_SOCKET_OPCODE_CONTINUATION, "h", 1);
+	server_test_expect_frame (&reader, CERVER_HTTP_WEB_SOCKET_OPCODE_TEXT, "3:8", 3);
 
 	raw_reader_end (&reader);
 	(void) close (stream);
@@ -1679,17 +1679,17 @@ static void test_server_foreign_stream (void) {
 	RawReader reader;
 	raw_reader_init (&reader, fd);
 
-	raw_send_frame (fd, true, HTTP_WEB_SOCKET_OPCODE_TEXT, "foreign-stream", 14);
+	raw_send_frame (fd, true, CERVER_HTTP_WEB_SOCKET_OPCODE_TEXT, "foreign-stream", 14);
 
 	RawFrame frame;
 	test_check (raw_read_frame (&reader, &frame, RAW_TIMEOUT), "the piece of the owner did not arrive");
-	test_check_int_eq (frame.opcode, HTTP_WEB_SOCKET_OPCODE_TEXT, NULL);
+	test_check_int_eq (frame.opcode, CERVER_HTTP_WEB_SOCKET_OPCODE_TEXT, NULL);
 	test_check_false (frame.fin);
 	test_check ((frame.size == 5) && !memcmp (frame.data, "piece", 5), "a piece of another thread was sent");
 	raw_frame_delete (&frame);
 
 	test_check (raw_read_frame (&reader, &frame, RAW_TIMEOUT), "the end did not arrive");
-	test_check_int_eq (frame.opcode, HTTP_WEB_SOCKET_OPCODE_CONTINUATION, NULL);
+	test_check_int_eq (frame.opcode, CERVER_HTTP_WEB_SOCKET_OPCODE_CONTINUATION, NULL);
 	test_check_true (frame.fin);
 	raw_frame_delete (&frame);
 
@@ -1717,18 +1717,18 @@ static void server_test_refused_case (
 	RawReader reader;
 	raw_reader_init (&reader, fd);
 
-	raw_send_frame (fd, true, HTTP_WEB_SOCKET_OPCODE_TEXT, command, strlen (command));
+	raw_send_frame (fd, true, CERVER_HTTP_WEB_SOCKET_OPCODE_TEXT, command, strlen (command));
 
 	RawFrame frame;
 	if (stream_started) {
 		test_check (raw_read_frame (&reader, &frame, RAW_TIMEOUT), "the piece of the stream did not arrive");
-		test_check_int_eq (frame.opcode, HTTP_WEB_SOCKET_OPCODE_TEXT, NULL);
+		test_check_int_eq (frame.opcode, CERVER_HTTP_WEB_SOCKET_OPCODE_TEXT, NULL);
 		test_check_false (frame.fin);
 		raw_frame_delete (&frame);
 	}
 
 	test_check (raw_read_frame (&reader, &frame, RAW_TIMEOUT), "the close did not arrive");
-	test_check_int_eq (frame.opcode, HTTP_WEB_SOCKET_OPCODE_CLOSE, NULL);
+	test_check_int_eq (frame.opcode, CERVER_HTTP_WEB_SOCKET_OPCODE_CLOSE, NULL);
 	test_check_unsigned_eq (raw_close_code (&frame), code, NULL);
 	raw_frame_delete (&frame);
 
@@ -1769,7 +1769,7 @@ static void test_server_upgrade_data (void) {
 	RawReader reader;
 	raw_reader_init (&reader, fd);
 
-	server_test_expect_frame (&reader, HTTP_WEB_SOCKET_OPCODE_TEXT, "upgrade-data:chat:none", 22);
+	server_test_expect_frame (&reader, CERVER_HTTP_WEB_SOCKET_OPCODE_TEXT, "upgrade-data:chat:none", 22);
 
 	raw_reader_end (&reader);
 	(void) close (fd);
@@ -1799,7 +1799,7 @@ static void test_server_upgrade_data (void) {
 	test_check (strstr (response, "Content-Length") == NULL, "the 101 has a length");
 
 	raw_reader_init (&reader, second);
-	server_test_expect_frame (&reader, HTTP_WEB_SOCKET_OPCODE_TEXT, "upgrade-data:chat:room=7&name=a%20b", 35);
+	server_test_expect_frame (&reader, CERVER_HTTP_WEB_SOCKET_OPCODE_TEXT, "upgrade-data:chat:room=7&name=a%20b", 35);
 
 	raw_reader_end (&reader);
 	(void) close (second);
@@ -1812,7 +1812,7 @@ static void test_server_upgrade_data (void) {
 	(void) close (plain);
 	server_test_wait_closed (3);
 
-	test_check_ptr_eq (http_web_socket_get_query (NULL), NULL);
+	test_check_ptr_eq (cerver_http_web_socket_get_query (NULL), NULL);
 
 	server_test_stop (server);
 
@@ -1833,7 +1833,7 @@ static void server_test_expect_first (
 
 	RawReader reader;
 	raw_reader_init (&reader, fd);
-	server_test_expect_frame (&reader, HTTP_WEB_SOCKET_OPCODE_TEXT, text, strlen (text));
+	server_test_expect_frame (&reader, CERVER_HTTP_WEB_SOCKET_OPCODE_TEXT, text, strlen (text));
 	raw_reader_end (&reader);
 
 	(void) close (fd);
@@ -1880,14 +1880,14 @@ static void test_server_upgrade_decisions (void) {
 	test_check_unsigned_eq (server_test_status (port, "/ws/adopt", NULL), 401, NULL);
 	test_check_unsigned_eq (server_test_status (port, "/ws/guarded", "X-Stop: yes\r\n"), 429, NULL);
 
-	HttpWebSocketStats stats;
+	CerverHttpWebSocketStats stats;
 	test_check_unsigned_eq (http_cerver_web_socket_get_stats (server->http_cerver, &stats), 0, NULL);
-	test_check_unsigned_eq (stats.n_rejected[HTTP_WEB_SOCKET_REJECTION_APPLICATION], 4, NULL);
-	test_check_unsigned_eq (stats.n_rejected[HTTP_WEB_SOCKET_REJECTION_VERSION], 1, NULL);
-	test_check_unsigned_eq (stats.n_rejected[HTTP_WEB_SOCKET_REJECTION_BAD_REQUEST], 3, NULL);
-	test_check_unsigned_eq (stats.n_rejected[HTTP_WEB_SOCKET_REJECTION_UPGRADE], 1, NULL);
-	test_check_unsigned_eq (stats.n_rejected[HTTP_WEB_SOCKET_REJECTION_ORIGIN], 0, NULL);
-	test_check_unsigned_eq (stats.n_rejected[HTTP_WEB_SOCKET_REJECTION_LIMIT], 0, NULL);
+	test_check_unsigned_eq (stats.n_rejected[CERVER_HTTP_WEB_SOCKET_REJECTION_APPLICATION], 4, NULL);
+	test_check_unsigned_eq (stats.n_rejected[CERVER_HTTP_WEB_SOCKET_REJECTION_VERSION], 1, NULL);
+	test_check_unsigned_eq (stats.n_rejected[CERVER_HTTP_WEB_SOCKET_REJECTION_BAD_REQUEST], 3, NULL);
+	test_check_unsigned_eq (stats.n_rejected[CERVER_HTTP_WEB_SOCKET_REJECTION_UPGRADE], 1, NULL);
+	test_check_unsigned_eq (stats.n_rejected[CERVER_HTTP_WEB_SOCKET_REJECTION_ORIGIN], 0, NULL);
+	test_check_unsigned_eq (stats.n_rejected[CERVER_HTTP_WEB_SOCKET_REJECTION_LIMIT], 0, NULL);
 	test_check_unsigned_eq (stats.n_opened, 0, NULL);
 
 	// none of them kept its place
@@ -1937,9 +1937,9 @@ static void server_test_read_frame (const int fd, RawReader *reader, RawFrame *f
 	while (ping) {
 		test_check (raw_read_frame (reader, frame, RAW_TIMEOUT), "the frame did not arrive");
 
-		ping = (frame->opcode == HTTP_WEB_SOCKET_OPCODE_PING);
+		ping = (frame->opcode == CERVER_HTTP_WEB_SOCKET_OPCODE_PING);
 		if (ping) {
-			raw_send_frame (fd, true, HTTP_WEB_SOCKET_OPCODE_PONG, frame->data, frame->size);
+			raw_send_frame (fd, true, CERVER_HTTP_WEB_SOCKET_OPCODE_PONG, frame->data, frame->size);
 			raw_frame_delete (frame);
 		}
 	}
@@ -1951,7 +1951,7 @@ static void server_test_settings_resolved (void) {
 
 	// the endpoint of the group has every setting of its group,
 	// and the methods and the close timeout of the group above it
-	const HttpWebSocketSettings *inherited = &server_test_inherited->resolved.web_socket;
+	const CerverHttpWebSocketSettings *inherited = &server_test_inherited->resolved.web_socket;
 	test_check (inherited->handlers.on_message == server_test_echo_handlers.on_message, "the methods are not the ones of the first group");
 	test_check_unsigned_eq (inherited->max_message, SERVER_TEST_SMALL_MESSAGE, NULL);
 	test_check_unsigned_eq (inherited->n_protocols, SERVER_TEST_N_PROTOCOLS, NULL);
@@ -1966,7 +1966,7 @@ static void server_test_settings_resolved (void) {
 
 	// the endpoint of the subgroup: its own compression and close timeout, the limit and the origin check
 	// of its subgroup, and the rest from the group
-	const HttpWebSocketSettings *own = &server_test_own->resolved.web_socket;
+	const CerverHttpWebSocketSettings *own = &server_test_own->resolved.web_socket;
 	test_check (own->handlers.on_message == server_test_echo_handlers.on_message, "the methods are not the ones of the first group");
 	test_check_unsigned_eq (own->max_message, SERVER_TEST_SETTINGS_MESSAGE, NULL);
 	test_check_unsigned_eq (own->n_protocols, SERVER_TEST_N_PROTOCOLS, NULL);
@@ -2016,7 +2016,7 @@ static void test_server_settings (void) {
 
 	test_check (strstr (response, "Sec-WebSocket-Protocol: chat\r\n") != NULL, "the protocols of the group are missing");
 	test_check (
-		(strstr (response, "Sec-WebSocket-Extensions: permessage-deflate") != NULL) == http_web_socket_deflate_available (),
+		(strstr (response, "Sec-WebSocket-Extensions: permessage-deflate") != NULL) == cerver_http_web_socket_deflate_available (),
 		"the compression is not the one of the group"
 	);
 
@@ -2025,14 +2025,14 @@ static void test_server_settings (void) {
 
 	RawFrame frame;
 	test_check (raw_read_frame (&reader, &frame, RAW_TIMEOUT), "the ping of the group did not arrive");
-	test_check_int_eq (frame.opcode, HTTP_WEB_SOCKET_OPCODE_PING, NULL);
-	raw_send_frame (fd, true, HTTP_WEB_SOCKET_OPCODE_PONG, frame.data, frame.size);
+	test_check_int_eq (frame.opcode, CERVER_HTTP_WEB_SOCKET_OPCODE_PING, NULL);
+	raw_send_frame (fd, true, CERVER_HTTP_WEB_SOCKET_OPCODE_PONG, frame.data, frame.size);
 	raw_frame_delete (&frame);
 
-	raw_send_frame (fd, true, HTTP_WEB_SOCKET_OPCODE_BINARY, message, SERVER_TEST_SMALL_MESSAGE + 1);
+	raw_send_frame (fd, true, CERVER_HTTP_WEB_SOCKET_OPCODE_BINARY, message, SERVER_TEST_SMALL_MESSAGE + 1);
 	server_test_read_frame (fd, &reader, &frame);
-	test_check_int_eq (frame.opcode, HTTP_WEB_SOCKET_OPCODE_CLOSE, NULL);
-	test_check_unsigned_eq (raw_close_code (&frame), HTTP_WEB_SOCKET_CLOSE_MESSAGE_TOO_BIG, NULL);
+	test_check_int_eq (frame.opcode, CERVER_HTTP_WEB_SOCKET_OPCODE_CLOSE, NULL);
+	test_check_unsigned_eq (raw_close_code (&frame), CERVER_HTTP_WEB_SOCKET_CLOSE_MESSAGE_TOO_BIG, NULL);
 	raw_frame_delete (&frame);
 
 	raw_reader_end (&reader);
@@ -2049,16 +2049,16 @@ static void test_server_settings (void) {
 
 	raw_reader_init (&reader, plain);
 
-	raw_send_frame (plain, true, HTTP_WEB_SOCKET_OPCODE_BINARY, message, SERVER_TEST_SMALL_MESSAGE + 1);
+	raw_send_frame (plain, true, CERVER_HTTP_WEB_SOCKET_OPCODE_BINARY, message, SERVER_TEST_SMALL_MESSAGE + 1);
 	server_test_read_frame (plain, &reader, &frame);
-	test_check_int_eq (frame.opcode, HTTP_WEB_SOCKET_OPCODE_BINARY, NULL);
+	test_check_int_eq (frame.opcode, CERVER_HTTP_WEB_SOCKET_OPCODE_BINARY, NULL);
 	test_check_unsigned_eq (frame.size, SERVER_TEST_SMALL_MESSAGE + 1, NULL);
 	raw_frame_delete (&frame);
 
-	raw_send_frame (plain, true, HTTP_WEB_SOCKET_OPCODE_BINARY, message, size);
+	raw_send_frame (plain, true, CERVER_HTTP_WEB_SOCKET_OPCODE_BINARY, message, size);
 	server_test_read_frame (plain, &reader, &frame);
-	test_check_int_eq (frame.opcode, HTTP_WEB_SOCKET_OPCODE_CLOSE, NULL);
-	test_check_unsigned_eq (raw_close_code (&frame), HTTP_WEB_SOCKET_CLOSE_MESSAGE_TOO_BIG, NULL);
+	test_check_int_eq (frame.opcode, CERVER_HTTP_WEB_SOCKET_OPCODE_CLOSE, NULL);
+	test_check_unsigned_eq (raw_close_code (&frame), CERVER_HTTP_WEB_SOCKET_CLOSE_MESSAGE_TOO_BIG, NULL);
 	raw_frame_delete (&frame);
 
 	raw_reader_end (&reader);
@@ -2081,17 +2081,17 @@ static void test_server_control (void) {
 	RawReader reader;
 	raw_reader_init (&reader, fd);
 
-	raw_send_frame (fd, true, HTTP_WEB_SOCKET_OPCODE_PING, server_test_ping_data, strlen (server_test_ping_data));
-	server_test_expect_frame (&reader, HTTP_WEB_SOCKET_OPCODE_PONG, server_test_ping_data, strlen (server_test_ping_data));
+	raw_send_frame (fd, true, CERVER_HTTP_WEB_SOCKET_OPCODE_PING, server_test_ping_data, strlen (server_test_ping_data));
+	server_test_expect_frame (&reader, CERVER_HTTP_WEB_SOCKET_OPCODE_PONG, server_test_ping_data, strlen (server_test_ping_data));
 	test_check_unsigned_eq (test_wait_counter (&counters.pings, 1, TEST_WAIT_SECONDS), 1, NULL);
 
 	// a pong that nobody asked for is not answered
-	raw_send_frame (fd, true, HTTP_WEB_SOCKET_OPCODE_PONG, server_test_pong_data, strlen (server_test_pong_data));
+	raw_send_frame (fd, true, CERVER_HTTP_WEB_SOCKET_OPCODE_PONG, server_test_pong_data, strlen (server_test_pong_data));
 	test_check_unsigned_eq (test_wait_counter (&counters.pongs, 1, TEST_WAIT_SECONDS), 1, NULL);
 
 	// the connection goes on, and its next frame is the echo
-	raw_send_frame (fd, true, HTTP_WEB_SOCKET_OPCODE_TEXT, "still", 5);
-	server_test_expect_frame (&reader, HTTP_WEB_SOCKET_OPCODE_TEXT, "still", 5);
+	raw_send_frame (fd, true, CERVER_HTTP_WEB_SOCKET_OPCODE_TEXT, "still", 5);
+	server_test_expect_frame (&reader, CERVER_HTTP_WEB_SOCKET_OPCODE_TEXT, "still", 5);
 
 	test_check_unsigned_eq (__atomic_load_n (&counters.pings, __ATOMIC_SEQ_CST), 1, NULL);
 	test_check_unsigned_eq (__atomic_load_n (&counters.pongs, __ATOMIC_SEQ_CST), 1, NULL);
@@ -2127,7 +2127,7 @@ static int server_test_sink (void *sink_ptr, const u8 *bytes, size_t size) {
 // the messages of a connection with permessage-deflate, compressed both ways
 static void test_server_compression (void) {
 
-	if (!http_web_socket_deflate_available ()) return;
+	if (!cerver_http_web_socket_deflate_available ()) return;
 
 	ServerTest *server = server_test_start (0);
 
@@ -2139,16 +2139,16 @@ static void test_server_compression (void) {
 
 	test_check (strstr (response, "Sec-WebSocket-Extensions: permessage-deflate\r\n") != NULL, "the extension was not accepted");
 
-	HttpWebSocketDeflateOptions options;
-	http_web_socket_deflate_options_init (&options);
+	CerverHttpWebSocketDeflateOptions options;
+	cerver_http_web_socket_deflate_options_init (&options);
 	options.enabled = true;
 
-	HttpWebSocketDeflateParameters parameters;
-	(void) memset (&parameters, 0, sizeof (HttpWebSocketDeflateParameters));
-	parameters.server_max_window_bits = HTTP_WEB_SOCKET_DEFLATE_MAX_WINDOW_BITS;
-	parameters.client_max_window_bits = HTTP_WEB_SOCKET_DEFLATE_MAX_WINDOW_BITS;
+	CerverHttpWebSocketDeflateParameters parameters;
+	(void) memset (&parameters, 0, sizeof (CerverHttpWebSocketDeflateParameters));
+	parameters.server_max_window_bits = CERVER_HTTP_WEB_SOCKET_DEFLATE_MAX_WINDOW_BITS;
+	parameters.client_max_window_bits = CERVER_HTTP_WEB_SOCKET_DEFLATE_MAX_WINDOW_BITS;
 
-	HttpWebSocketDeflate *deflate = http_web_socket_deflate_create (HTTP_WEB_SOCKET_ROLE_CLIENT, &parameters, &options);
+	CerverHttpWebSocketDeflate *deflate = cerver_http_web_socket_deflate_create (CERVER_HTTP_WEB_SOCKET_ROLE_CLIENT, &parameters, &options);
 	test_check_ptr (deflate);
 
 	// the server sets RSV1 in its compressed messages
@@ -2162,10 +2162,10 @@ static void test_server_compression (void) {
 	for (unsigned int n = 0; n < 3; n++) {
 		const u8 *compressed = NULL;
 		size_t compressed_size = 0;
-		test_check_unsigned_eq (http_web_socket_deflate_compress (deflate, message, sizeof (message), true, &compressed, &compressed_size), 0, NULL);
+		test_check_unsigned_eq (cerver_http_web_socket_deflate_compress (deflate, message, sizeof (message), true, &compressed, &compressed_size), 0, NULL);
 
 		u8 frame[SERVER_TEST_SMALL_MESSAGE * 2];
-		const size_t size = raw_frame (frame, true, true, HTTP_WEB_SOCKET_OPCODE_TEXT, compressed, compressed_size, true);
+		const size_t size = raw_frame (frame, true, true, CERVER_HTTP_WEB_SOCKET_OPCODE_TEXT, compressed, compressed_size, true);
 		raw_send (fd, frame, size);
 
 		RawFrame echo;
@@ -2175,21 +2175,21 @@ static void test_server_compression (void) {
 
 		ServerTestSink sink;
 		sink.size = 0;
-		test_check_unsigned_eq (http_web_socket_deflate_decompress (deflate, echo.data, echo.size, true, server_test_sink, &sink), 0, NULL);
+		test_check_unsigned_eq (cerver_http_web_socket_deflate_decompress (deflate, echo.data, echo.size, true, server_test_sink, &sink), 0, NULL);
 		test_check_unsigned_eq (sink.size, sizeof (message), NULL);
 		test_check (!memcmp (sink.data, message, sizeof (message)), "the decompressed echo is wrong");
 		raw_frame_delete (&echo);
 	}
 
 	// a message smaller than the minimum is sent without compression
-	raw_send_frame (fd, true, HTTP_WEB_SOCKET_OPCODE_TEXT, "tiny", 4);
+	raw_send_frame (fd, true, CERVER_HTTP_WEB_SOCKET_OPCODE_TEXT, "tiny", 4);
 	RawFrame tiny;
 	test_check (raw_read_frame (&reader, &tiny, RAW_TIMEOUT), "the tiny echo did not arrive");
 	test_check_false (tiny.rsv1);
 	test_check ((tiny.size == 4) && !memcmp (tiny.data, "tiny", 4), "the tiny echo is wrong");
 	raw_frame_delete (&tiny);
 
-	http_web_socket_deflate_delete (deflate);
+	cerver_http_web_socket_deflate_delete (deflate);
 	raw_reader_end (&reader);
 	(void) close (fd);
 	server_test_wait_closed (1);
@@ -2199,9 +2199,9 @@ static void test_server_compression (void) {
 }
 
 // the metrics and the admin stats of the connections
-static void server_test_connection_stats (HttpWebSocket *web_socket, void *args) {
+static void server_test_connection_stats (CerverHttpWebSocket *web_socket, void *args) {
 
-	test_check_unsigned_eq (http_web_socket_get_stats (web_socket, (HttpWebSocketStats *) args), 0, NULL);
+	test_check_unsigned_eq (cerver_http_web_socket_get_stats (web_socket, (CerverHttpWebSocketStats *) args), 0, NULL);
 
 }
 
@@ -2220,8 +2220,8 @@ static void test_server_metrics (void) {
 	const int fd = raw_open (server->port, "/ws/echo", NULL);
 	RawReader reader;
 	raw_reader_init (&reader, fd);
-	raw_send_frame (fd, true, HTTP_WEB_SOCKET_OPCODE_TEXT, "metrics", 7);
-	server_test_expect_frame (&reader, HTTP_WEB_SOCKET_OPCODE_TEXT, "metrics", 7);
+	raw_send_frame (fd, true, CERVER_HTTP_WEB_SOCKET_OPCODE_TEXT, "metrics", 7);
+	server_test_expect_frame (&reader, CERVER_HTTP_WEB_SOCKET_OPCODE_TEXT, "metrics", 7);
 
 	// the metrics read what the cerver set when it started: the count of its handler orders it before them,
 	// the echo alone does not because with io_uring the cerver sends without a syscall that TSan sees
@@ -2237,7 +2237,7 @@ static void test_server_metrics (void) {
 
 	// the bytes of a message that is sent in pieces are counted: 7 of the echo and 5 pieces of 5,
 	// they were counted as a message of 0 bytes
-	raw_send_frame (fd, true, HTTP_WEB_SOCKET_OPCODE_TEXT, "stream", 6);
+	raw_send_frame (fd, true, CERVER_HTTP_WEB_SOCKET_OPCODE_TEXT, "stream", 6);
 
 	RawFrame frame;
 	for (unsigned int i = 0; i <= SERVER_TEST_STREAM_PIECES; i++) {
@@ -2254,7 +2254,7 @@ static void test_server_metrics (void) {
 	str_delete (metrics);
 
 	// the same values without the text of the metrics, of the cerver and of its only connection
-	HttpWebSocketStats stats;
+	CerverHttpWebSocketStats stats;
 	test_check_unsigned_eq (http_cerver_web_socket_get_stats (server->http_cerver, &stats), 0, NULL);
 	test_check_unsigned_eq (stats.n_connections, 1, NULL);
 	test_check_unsigned_eq (stats.n_opened, 1, NULL);
@@ -2264,8 +2264,8 @@ static void test_server_metrics (void) {
 	test_check_unsigned_eq (stats.n_bytes_received, 13, NULL);
 	test_check_unsigned_eq (stats.n_bytes_sent, 32, NULL);
 
-	HttpWebSocketStats connection_stats;
-	(void) memset (&connection_stats, 0xFF, sizeof (HttpWebSocketStats));
+	CerverHttpWebSocketStats connection_stats;
+	(void) memset (&connection_stats, 0xFF, sizeof (CerverHttpWebSocketStats));
 	http_cerver_web_socket_for_each (server->http_cerver, NULL, server_test_connection_stats, &connection_stats);
 	test_check_unsigned_eq (connection_stats.n_messages_received, 2, NULL);
 	test_check_unsigned_eq (connection_stats.n_messages_sent, 2, NULL);
@@ -2276,7 +2276,7 @@ static void test_server_metrics (void) {
 
 	test_check_unsigned_eq (http_cerver_web_socket_get_stats (NULL, &stats), 1, NULL);
 	test_check_unsigned_eq (http_cerver_web_socket_get_stats (server->http_cerver, NULL), 1, NULL);
-	test_check_unsigned_eq (http_web_socket_get_stats (NULL, &stats), 1, NULL);
+	test_check_unsigned_eq (cerver_http_web_socket_get_stats (NULL, &stats), 1, NULL);
 
 	raw_send_close (fd, 1000, NULL);
 	server_test_expect_close (&reader, 1000);
@@ -2295,10 +2295,10 @@ static void test_server_metrics (void) {
 	const int stream = raw_open (server->port, "/ws/stream", NULL);
 	raw_reader_init (&reader, stream);
 
-	raw_send_frame (stream, false, HTTP_WEB_SOCKET_OPCODE_BINARY, "abc", 3);
-	raw_send_frame (stream, false, HTTP_WEB_SOCKET_OPCODE_CONTINUATION, "defg", 4);
-	raw_send_frame (stream, true, HTTP_WEB_SOCKET_OPCODE_CONTINUATION, "h", 1);
-	server_test_expect_frame (&reader, HTTP_WEB_SOCKET_OPCODE_TEXT, "3:8", 3);
+	raw_send_frame (stream, false, CERVER_HTTP_WEB_SOCKET_OPCODE_BINARY, "abc", 3);
+	raw_send_frame (stream, false, CERVER_HTTP_WEB_SOCKET_OPCODE_CONTINUATION, "defg", 4);
+	raw_send_frame (stream, true, CERVER_HTTP_WEB_SOCKET_OPCODE_CONTINUATION, "h", 1);
+	server_test_expect_frame (&reader, CERVER_HTTP_WEB_SOCKET_OPCODE_TEXT, "3:8", 3);
 
 	server_test_wait_sent_bytes (server, 35);
 
@@ -2320,11 +2320,11 @@ static void test_server_metrics (void) {
 	test_check_unsigned_eq (stats.n_messages_received, 3, NULL);
 	test_check_unsigned_eq (stats.n_bytes_received, 21, NULL);
 	test_check_unsigned_eq (stats.n_bytes_sent, 35, NULL);
-	test_check_unsigned_eq (stats.n_closes[HTTP_WEB_SOCKET_CLOSE_NORMAL - HTTP_WEB_SOCKET_CLOSE_CODES_FIRST], 1, NULL);
-	test_check_unsigned_eq (stats.n_closes[HTTP_WEB_SOCKET_CLOSE_ABNORMAL - HTTP_WEB_SOCKET_CLOSE_CODES_FIRST], 1, NULL);
+	test_check_unsigned_eq (stats.n_closes[CERVER_HTTP_WEB_SOCKET_CLOSE_NORMAL - CERVER_HTTP_WEB_SOCKET_CLOSE_CODES_FIRST], 1, NULL);
+	test_check_unsigned_eq (stats.n_closes[CERVER_HTTP_WEB_SOCKET_CLOSE_ABNORMAL - CERVER_HTTP_WEB_SOCKET_CLOSE_CODES_FIRST], 1, NULL);
 	test_check_unsigned_eq (stats.n_closes_other, 0, NULL);
 
-	for (unsigned int i = 0; i < HTTP_WEB_SOCKET_REJECTIONS; i++) {
+	for (unsigned int i = 0; i < CERVER_HTTP_WEB_SOCKET_REJECTIONS; i++) {
 		test_check_unsigned_eq (stats.n_rejected[i], 0, NULL);
 	}
 

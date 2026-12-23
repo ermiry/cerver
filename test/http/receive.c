@@ -724,7 +724,7 @@ static unsigned int test_receive_uploads_count (void) {
 }
 
 // the methods of the WebSocket endpoints, a socket pair never starts their connections
-static const HttpWebSocketHandlers test_receive_web_socket_handlers = {
+static const CerverHttpWebSocketHandlers test_receive_web_socket_handlers = {
 	NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL
 };
 

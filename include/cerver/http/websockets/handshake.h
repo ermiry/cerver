@@ -21,31 +21,31 @@
  */
 
 /** @brief The only version of the protocol (RFC 6455 section 4.1). */
-#define HTTP_WEB_SOCKET_VERSION						"13"
+#define CERVER_HTTP_WEB_SOCKET_VERSION						"13"
 
 /** @brief The token of the Upgrade header. */
-#define HTTP_WEB_SOCKET_UPGRADE_TOKEN				"websocket"
+#define CERVER_HTTP_WEB_SOCKET_UPGRADE_TOKEN				"websocket"
 
 /** @brief The token of the Connection header. */
-#define HTTP_WEB_SOCKET_CONNECTION_TOKEN			"Upgrade"
+#define CERVER_HTTP_WEB_SOCKET_CONNECTION_TOKEN			"Upgrade"
 
 /** @brief Appended to the key of the client to compute the accept of the server. */
-#define HTTP_WEB_SOCKET_GUID						"258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+#define CERVER_HTTP_WEB_SOCKET_GUID						"258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 
 /** @brief The random bytes of the key of the client. */
-#define HTTP_WEB_SOCKET_KEY_BYTES					16
+#define CERVER_HTTP_WEB_SOCKET_KEY_BYTES					16
 
 /** @brief The length of the key of the client: 16 bytes in base64. */
-#define HTTP_WEB_SOCKET_KEY_LENGTH					24
+#define CERVER_HTTP_WEB_SOCKET_KEY_LENGTH					24
 
 /** @brief The size of a key, with its terminator. */
-#define HTTP_WEB_SOCKET_KEY_SIZE					(HTTP_WEB_SOCKET_KEY_LENGTH + 1)
+#define CERVER_HTTP_WEB_SOCKET_KEY_SIZE					(CERVER_HTTP_WEB_SOCKET_KEY_LENGTH + 1)
 
 /** @brief The length of the accept: a SHA-1 (20 bytes) in base64. */
-#define HTTP_WEB_SOCKET_ACCEPT_LENGTH				28
+#define CERVER_HTTP_WEB_SOCKET_ACCEPT_LENGTH				28
 
 /** @brief The size of an accept, with its terminator. */
-#define HTTP_WEB_SOCKET_ACCEPT_SIZE					(HTTP_WEB_SOCKET_ACCEPT_LENGTH + 1)
+#define CERVER_HTTP_WEB_SOCKET_ACCEPT_SIZE					(CERVER_HTTP_WEB_SOCKET_ACCEPT_LENGTH + 1)
 
 #ifdef __cplusplus
 extern "C" {
@@ -59,27 +59,27 @@ extern "C" {
  * @param[in] length the length of the key
  * @return true if it is valid
  */
-CERVER_PUBLIC bool http_web_socket_key_is_valid (
+CERVER_PUBLIC bool cerver_http_web_socket_key_is_valid (
 	const char *key, const size_t length
 );
 
 /**
  * @brief Writes a new random key, with the random bytes of the kernel.
  *
- * @param[out] key where the key is written, #HTTP_WEB_SOCKET_KEY_SIZE bytes
+ * @param[out] key where the key is written, #CERVER_HTTP_WEB_SOCKET_KEY_SIZE bytes
  * @return true on success
  */
-CERVER_PUBLIC bool http_web_socket_key_generate (char *key);
+CERVER_PUBLIC bool cerver_http_web_socket_key_generate (char *key);
 
 /**
  * @brief Writes the Sec-WebSocket-Accept of a key.
  *
  * @param[in] key the key
- * @param[in] length the length of the key, it must be #HTTP_WEB_SOCKET_KEY_LENGTH
- * @param[out] accept where the accept is written, #HTTP_WEB_SOCKET_ACCEPT_SIZE bytes
+ * @param[in] length the length of the key, it must be #CERVER_HTTP_WEB_SOCKET_KEY_LENGTH
+ * @param[out] accept where the accept is written, #CERVER_HTTP_WEB_SOCKET_ACCEPT_SIZE bytes
  * @return true on success
  */
-CERVER_PUBLIC bool http_web_socket_accept_compute (
+CERVER_PUBLIC bool cerver_http_web_socket_accept_compute (
 	const char *key, const size_t length, char *accept
 );
 
@@ -92,7 +92,7 @@ CERVER_PUBLIC bool http_web_socket_accept_compute (
  * @param[in] token the token
  * @return true if the list has the token
  */
-CERVER_PUBLIC bool http_web_socket_header_has_token (
+CERVER_PUBLIC bool cerver_http_web_socket_header_has_token (
 	const char *value, const size_t length, const char *token
 );
 
@@ -105,7 +105,7 @@ CERVER_PUBLIC bool http_web_socket_header_has_token (
  * @param[in] n_protocols the number of subprotocols
  * @return the subprotocol (one of protocols), NULL when there is none
  */
-CERVER_PUBLIC const char *http_web_socket_protocol_select (
+CERVER_PUBLIC const char *cerver_http_web_socket_protocol_select (
 	const char *offered, const size_t length,
 	const char * const *protocols, const unsigned int n_protocols
 );

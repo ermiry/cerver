@@ -25,22 +25,22 @@
  */
 
 /** @brief The milliseconds of a second. */
-#define HTTP_WEB_SOCKET_MILLISECONDS_PER_SECOND				1000
+#define CERVER_HTTP_WEB_SOCKET_MILLISECONDS_PER_SECOND				1000
 
 /** @brief The default most bytes of a message, after it was decompressed. */
-#define HTTP_WEB_SOCKET_DEFAULT_MAX_MESSAGE					(1 << 20)
+#define CERVER_HTTP_WEB_SOCKET_DEFAULT_MAX_MESSAGE					(1 << 20)
 
 /** @brief The default milliseconds without receiving anything before a ping, 0 disables it. */
-#define HTTP_WEB_SOCKET_DEFAULT_PING_INTERVAL				((1 << 5) * HTTP_WEB_SOCKET_MILLISECONDS_PER_SECOND)
+#define CERVER_HTTP_WEB_SOCKET_DEFAULT_PING_INTERVAL				((1 << 5) * CERVER_HTTP_WEB_SOCKET_MILLISECONDS_PER_SECOND)
 
 /** @brief The default milliseconds to answer a ping; the connection is closed when it is not answered. */
-#define HTTP_WEB_SOCKET_DEFAULT_PONG_TIMEOUT				((1 << 4) * HTTP_WEB_SOCKET_MILLISECONDS_PER_SECOND)
+#define CERVER_HTTP_WEB_SOCKET_DEFAULT_PONG_TIMEOUT				((1 << 4) * CERVER_HTTP_WEB_SOCKET_MILLISECONDS_PER_SECOND)
 
 /** @brief The default milliseconds that wait for the close frame of the peer after sending one. */
-#define HTTP_WEB_SOCKET_DEFAULT_CLOSE_TIMEOUT				((1 << 2) * HTTP_WEB_SOCKET_MILLISECONDS_PER_SECOND)
+#define CERVER_HTTP_WEB_SOCKET_DEFAULT_CLOSE_TIMEOUT				((1 << 2) * CERVER_HTTP_WEB_SOCKET_MILLISECONDS_PER_SECOND)
 
 /** @brief The most subprotocols of an endpoint. */
-#define HTTP_WEB_SOCKET_MAX_PROTOCOLS						(1 << 4)
+#define CERVER_HTTP_WEB_SOCKET_MAX_PROTOCOLS						(1 << 4)
 
 #ifdef __cplusplus
 extern "C" {
@@ -55,7 +55,7 @@ struct _HttpWebSocket;
  * @brief The X-macro table of the errors of a WebSocket connection: the number, the name, the string and the
  * description of each one.
  */
-#define HTTP_WEB_SOCKET_ERROR_MAP(XX)																	\
+#define CERVER_HTTP_WEB_SOCKET_ERROR_MAP(XX)																	\
 	XX(0,	NONE,			None,			No error)													\
 	XX(1,	PROTOCOL,		Protocol,		The peer broke the protocol)								\
 	XX(2,	RECEIVE,		Receive,		A receive failed)											\
@@ -67,39 +67,39 @@ struct _HttpWebSocket;
 	XX(8,	CONNECT,		Connect,		The client could not connect to the server)
 
 /**
- * @brief The error of a WebSocket connection, one `HTTP_WEB_SOCKET_ERROR_<name>` for each row of
- * #HTTP_WEB_SOCKET_ERROR_MAP.
+ * @brief The error of a WebSocket connection, one `CERVER_HTTP_WEB_SOCKET_ERROR_<name>` for each row of
+ * #CERVER_HTTP_WEB_SOCKET_ERROR_MAP.
  */
-typedef enum HttpWebSocketError {
+typedef enum CerverHttpWebSocketError {
 
-	#define XX(num, name, string, description) HTTP_WEB_SOCKET_ERROR_##name = num,
-	HTTP_WEB_SOCKET_ERROR_MAP (XX)
+	#define XX(num, name, string, description) CERVER_HTTP_WEB_SOCKET_ERROR_##name = num,
+	CERVER_HTTP_WEB_SOCKET_ERROR_MAP (XX)
 	#undef XX
 
-} HttpWebSocketError;
+} CerverHttpWebSocketError;
 
 /**
  * @brief Returns the string of an error.
  *
  * @param[in] error the error
- * @return the string of its row in #HTTP_WEB_SOCKET_ERROR_MAP, or the one of HTTP_WEB_SOCKET_ERROR_NONE for a value
+ * @return the string of its row in #CERVER_HTTP_WEB_SOCKET_ERROR_MAP, or the one of CERVER_HTTP_WEB_SOCKET_ERROR_NONE for a value
  * out of the table; a static string that must not be freed
  */
-CERVER_PUBLIC const char *http_web_socket_error_to_string (const HttpWebSocketError error);
+CERVER_PUBLIC const char *cerver_http_web_socket_error_to_string (const CerverHttpWebSocketError error);
 
 /**
  * @brief Returns the description of an error.
  *
  * @param[in] error the error
- * @return the description of its row in #HTTP_WEB_SOCKET_ERROR_MAP, or the one of HTTP_WEB_SOCKET_ERROR_NONE for a
+ * @return the description of its row in #CERVER_HTTP_WEB_SOCKET_ERROR_MAP, or the one of CERVER_HTTP_WEB_SOCKET_ERROR_NONE for a
  * value out of the table; a static string that must not be freed
  */
-CERVER_PUBLIC const char *http_web_socket_error_description (const HttpWebSocketError error);
+CERVER_PUBLIC const char *cerver_http_web_socket_error_description (const CerverHttpWebSocketError error);
 
 /**
  * @brief What on_upgrade () decides about a connection, before its 101.
  */
-typedef struct HttpWebSocketUpgrade {
+typedef struct CerverHttpWebSocketUpgrade {
 
 	/**
 	 * @brief The subprotocol of the response: already the first one of the endpoint that the client offered; it
@@ -114,7 +114,7 @@ typedef struct HttpWebSocketUpgrade {
 
 	/**
 	 * @brief The connection takes the decoded data of the request (the grants of its bearer JWT):
-	 * http_web_socket_get_decoded_data () returns it, and it is deleted with the connection.
+	 * cerver_http_web_socket_get_decoded_data () returns it, and it is deleted with the connection.
 	 */
 	bool adopt_decoded_data;
 
@@ -123,11 +123,11 @@ typedef struct HttpWebSocketUpgrade {
 
 	/**
 	 * @brief The headers that the 101 adds after the ones of the handshake; they are of cerver,
-	 * http_web_socket_upgrade_add_header () adds one.
+	 * cerver_http_web_socket_upgrade_add_header () adds one.
 	 */
 	struct _HttpHeaders *headers;
 
-} HttpWebSocketUpgrade;
+} CerverHttpWebSocketUpgrade;
 
 /**
  * @brief Adds a header to the 101 of the connection that on_upgrade () accepts, like a Set-Cookie.
@@ -142,8 +142,8 @@ typedef struct HttpWebSocketUpgrade {
  * @retval 0 the header was added
  * @retval 1 a NULL argument, an upgrade without headers, a reserved header, or a name or a value that is not valid
  */
-CERVER_EXPORT u8 http_web_socket_upgrade_add_header (
-	HttpWebSocketUpgrade *upgrade, const char *name, const char *value
+CERVER_EXPORT u8 cerver_http_web_socket_upgrade_add_header (
+	CerverHttpWebSocketUpgrade *upgrade, const char *name, const char *value
 );
 
 /**
@@ -152,9 +152,9 @@ CERVER_EXPORT u8 http_web_socket_upgrade_add_header (
  * @threadsafety All of them but on_upgrade are serialized by connection: in order and never two at the same time,
  * and the ones of different connections run at the same time. The thread that runs them is not part of the API
  * (today it is the one of the connection, with the event loop it is one of a pool), so nothing of a connection is
- * kept in the variables of a thread: its place is http_web_socket_set_data ().
+ * kept in the variables of a thread: its place is cerver_http_web_socket_set_data ().
  */
-typedef struct HttpWebSocketHandlers {
+typedef struct CerverHttpWebSocketHandlers {
 
 	/**
 	 * @brief Decides about the upgrade, in the thread of the request, after the authentication and the before
@@ -166,7 +166,7 @@ typedef struct HttpWebSocketHandlers {
 	 */
 	bool (*on_upgrade)(
 		struct _HttpReceive *context,
-		HttpWebSocketUpgrade *upgrade
+		CerverHttpWebSocketUpgrade *upgrade
 	);
 
 	/** @brief The connection is open, it can already send. */
@@ -175,7 +175,7 @@ typedef struct HttpWebSocketHandlers {
 	/** @brief A whole message; its data is valid only during the call. */
 	void (*on_message)(
 		struct _HttpWebSocket *web_socket,
-		HttpWebSocketOpcode type, const void *data, size_t size
+		CerverHttpWebSocketOpcode type, const void *data, size_t size
 	);
 
 	/**
@@ -184,7 +184,7 @@ typedef struct HttpWebSocketHandlers {
 	 */
 	void (*on_fragment)(
 		struct _HttpWebSocket *web_socket,
-		HttpWebSocketOpcode type, const void *data, size_t size,
+		CerverHttpWebSocketOpcode type, const void *data, size_t size,
 		bool first, bool last
 	);
 
@@ -204,37 +204,37 @@ typedef struct HttpWebSocketHandlers {
 	);
 
 	/** @brief The connection failed, before its on_close. */
-	void (*on_error)(struct _HttpWebSocket *web_socket, HttpWebSocketError error);
+	void (*on_error)(struct _HttpWebSocket *web_socket, CerverHttpWebSocketError error);
 
-} HttpWebSocketHandlers;
+} CerverHttpWebSocketHandlers;
 
 /** @brief A setting that a group passes to its subgroups and endpoints: the handlers. */
-#define HTTP_WEB_SOCKET_SETTING_HANDLERS			(1 << 0)
+#define CERVER_HTTP_WEB_SOCKET_SETTING_HANDLERS			(1 << 0)
 /** @brief A setting that a group passes to its subgroups and endpoints: the max message. */
-#define HTTP_WEB_SOCKET_SETTING_MAX_MESSAGE			(1 << 1)
+#define CERVER_HTTP_WEB_SOCKET_SETTING_MAX_MESSAGE			(1 << 1)
 /** @brief A setting that a group passes to its subgroups and endpoints: the subprotocols. */
-#define HTTP_WEB_SOCKET_SETTING_PROTOCOLS			(1 << 2)
+#define CERVER_HTTP_WEB_SOCKET_SETTING_PROTOCOLS			(1 << 2)
 /** @brief A setting that a group passes to its subgroups and endpoints: the compression. */
-#define HTTP_WEB_SOCKET_SETTING_COMPRESSION			(1 << 3)
+#define CERVER_HTTP_WEB_SOCKET_SETTING_COMPRESSION			(1 << 3)
 /** @brief A setting that a group passes to its subgroups and endpoints: the check of the Origin. */
-#define HTTP_WEB_SOCKET_SETTING_ORIGIN				(1 << 4)
+#define CERVER_HTTP_WEB_SOCKET_SETTING_ORIGIN				(1 << 4)
 /** @brief A setting that a group passes to its subgroups and endpoints: the pings. */
-#define HTTP_WEB_SOCKET_SETTING_PING				(1 << 5)
+#define CERVER_HTTP_WEB_SOCKET_SETTING_PING				(1 << 5)
 /** @brief A setting that a group passes to its subgroups and endpoints: the close timeout. */
-#define HTTP_WEB_SOCKET_SETTING_CLOSE_TIMEOUT		(1 << 6)
+#define CERVER_HTTP_WEB_SOCKET_SETTING_CLOSE_TIMEOUT		(1 << 6)
 /** @brief A setting that a group passes to its subgroups and endpoints: the send timeout. */
-#define HTTP_WEB_SOCKET_SETTING_SEND_TIMEOUT		(1 << 7)
+#define CERVER_HTTP_WEB_SOCKET_SETTING_SEND_TIMEOUT		(1 << 7)
 
 /**
  * @brief The settings of the WebSocket connections of a group or an endpoint.
  */
-typedef struct HttpWebSocketSettings {
+typedef struct CerverHttpWebSocketSettings {
 
-	/** @brief The HTTP_WEB_SOCKET_SETTING_* flags of the settings that were set. */
+	/** @brief The CERVER_HTTP_WEB_SOCKET_SETTING_* flags of the settings that were set. */
 	unsigned int set;
 
 	/** @brief The methods of the connections. */
-	HttpWebSocketHandlers handlers;
+	CerverHttpWebSocketHandlers handlers;
 
 	/** @brief The most bytes of a message, also of each frame. */
 	size_t max_message;
@@ -245,7 +245,7 @@ typedef struct HttpWebSocketSettings {
 	unsigned int n_protocols;
 
 	/** @brief The options of permessage-deflate. */
-	HttpWebSocketDeflateOptions compression;
+	CerverHttpWebSocketDeflateOptions compression;
 
 	/** @brief The Origin of the upgrade must be in the origins whitelist of the cerver (403 if not). */
 	bool origin_check;
@@ -261,7 +261,7 @@ typedef struct HttpWebSocketSettings {
 	/** @brief The milliseconds of each send, 0 uses the send timeout of the HTTP cerver. */
 	unsigned int send_timeout;
 
-} HttpWebSocketSettings;
+} CerverHttpWebSocketSettings;
 
 /** @} */
 

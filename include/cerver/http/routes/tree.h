@@ -638,14 +638,14 @@ CERVER_EXPORT u8 cerver_http_endpoint_add_after (
  * @param[in] handlers the handlers, copied; NULL changes nothing
  */
 CERVER_EXPORT void cerver_http_endpoint_set_web_socket (
-	CerverHttpEndpoint *endpoint, const HttpWebSocketHandlers *handlers
+	CerverHttpEndpoint *endpoint, const CerverHttpWebSocketHandlers *handlers
 );
 
 /**
  * @brief Sets the most bytes of a message (and of each frame); a larger one closes the connection with 1009.
  *
  * @param[in,out] endpoint the endpoint
- * @param[in] max_message the bytes, 0 for #HTTP_WEB_SOCKET_DEFAULT_MAX_MESSAGE (the default)
+ * @param[in] max_message the bytes, 0 for #CERVER_HTTP_WEB_SOCKET_DEFAULT_MAX_MESSAGE (the default)
  */
 CERVER_EXPORT void cerver_http_endpoint_set_web_socket_max_message (
 	CerverHttpEndpoint *endpoint, const size_t max_message
@@ -658,7 +658,7 @@ CERVER_EXPORT void cerver_http_endpoint_set_web_socket_max_message (
  * @param[in] protocols the subprotocols, copied
  * @param[in] n_protocols the number of subprotocols
  * @retval 0 the subprotocols were set
- * @retval 1 a NULL endpoint or they could not be set (see http_web_socket_settings_set_protocols ())
+ * @retval 1 a NULL endpoint or they could not be set (see cerver_http_web_socket_settings_set_protocols ())
  */
 CERVER_EXPORT u8 cerver_http_endpoint_set_web_socket_protocols (
 	CerverHttpEndpoint *endpoint, const char * const *protocols, const unsigned int n_protocols
@@ -681,7 +681,7 @@ CERVER_EXPORT void cerver_http_endpoint_set_web_socket_compression (
  * @param[in] options the options, copied
  */
 CERVER_EXPORT void cerver_http_endpoint_set_web_socket_compression_options (
-	CerverHttpEndpoint *endpoint, const HttpWebSocketDeflateOptions *options
+	CerverHttpEndpoint *endpoint, const CerverHttpWebSocketDeflateOptions *options
 );
 
 /**
@@ -1260,7 +1260,7 @@ CERVER_EXPORT u8 cerver_http_group_add_after (
  * start)
  */
 CERVER_EXPORT CerverHttpEndpoint *cerver_http_group_web_socket_add (
-	CerverHttpGroup *group, const char *path, const HttpWebSocketHandlers *handlers
+	CerverHttpGroup *group, const char *path, const CerverHttpWebSocketHandlers *handlers
 );
 
 /**
@@ -1271,14 +1271,14 @@ CERVER_EXPORT CerverHttpEndpoint *cerver_http_group_web_socket_add (
  * @param[in] handlers the handlers, copied; NULL changes nothing
  */
 CERVER_EXPORT void cerver_http_group_set_web_socket (
-	CerverHttpGroup *group, const HttpWebSocketHandlers *handlers
+	CerverHttpGroup *group, const CerverHttpWebSocketHandlers *handlers
 );
 
 /**
  * @brief Sets the max message that the WebSocket endpoints of a group inherit.
  *
  * @param[in,out] group the group
- * @param[in] max_message the bytes, 0 for #HTTP_WEB_SOCKET_DEFAULT_MAX_MESSAGE
+ * @param[in] max_message the bytes, 0 for #CERVER_HTTP_WEB_SOCKET_DEFAULT_MAX_MESSAGE
  */
 CERVER_EXPORT void cerver_http_group_set_web_socket_max_message (
 	CerverHttpGroup *group, const size_t max_message
@@ -1314,7 +1314,7 @@ CERVER_EXPORT void cerver_http_group_set_web_socket_compression (
  * @param[in] options the options, copied
  */
 CERVER_EXPORT void cerver_http_group_set_web_socket_compression_options (
-	CerverHttpGroup *group, const HttpWebSocketDeflateOptions *options
+	CerverHttpGroup *group, const CerverHttpWebSocketDeflateOptions *options
 );
 
 /**

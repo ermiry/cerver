@@ -34,15 +34,15 @@
 static unsigned int autobahn_cases = 0;
 
 static void autobahn_echo (
-	HttpWebSocket *web_socket, HttpWebSocketOpcode type, const void *data, size_t size
+	CerverHttpWebSocket *web_socket, CerverHttpWebSocketOpcode type, const void *data, size_t size
 ) {
 
-	(void) http_web_socket_send (web_socket, type, data, size);
+	(void) cerver_http_web_socket_send (web_socket, type, data, size);
 
 }
 
 static void autobahn_count (
-	HttpWebSocket *web_socket, HttpWebSocketOpcode type, const void *data, size_t size
+	CerverHttpWebSocket *web_socket, CerverHttpWebSocketOpcode type, const void *data, size_t size
 ) {
 
 	(void) web_socket;
@@ -54,34 +54,34 @@ static void autobahn_count (
 
 }
 
-static const HttpWebSocketHandlers autobahn_echo_handlers = {
+static const CerverHttpWebSocketHandlers autobahn_echo_handlers = {
 	NULL, NULL, autobahn_echo, NULL, NULL, NULL, NULL, NULL
 };
 
-static const HttpWebSocketHandlers autobahn_count_handlers = {
+static const CerverHttpWebSocketHandlers autobahn_count_handlers = {
 	NULL, NULL, autobahn_count, NULL, NULL, NULL, NULL, NULL
 };
 
 // runs a connection until the server closes it
 // returns 0 on success, 1 if it could not connect
-static unsigned int autobahn_run (const char *url, const HttpWebSocketHandlers *handlers) {
+static unsigned int autobahn_run (const char *url, const CerverHttpWebSocketHandlers *handlers) {
 
 	unsigned int retval = 1;
 
-	HttpWebSocketClient *client = http_web_socket_client_create ();
-	if (client && !http_web_socket_client_set_url (client, url)) {
-		http_web_socket_client_set_handlers (client, handlers);
-		http_web_socket_client_set_max_message (client, AUTOBAHN_MAX_MESSAGE);
-		http_web_socket_client_set_compression (client, true);
-		http_web_socket_client_set_ping_milliseconds (client, 0, 0);
+	CerverHttpWebSocketClient *client = cerver_http_web_socket_client_create ();
+	if (client && !cerver_http_web_socket_client_set_url (client, url)) {
+		cerver_http_web_socket_client_set_handlers (client, handlers);
+		cerver_http_web_socket_client_set_max_message (client, AUTOBAHN_MAX_MESSAGE);
+		cerver_http_web_socket_client_set_compression (client, true);
+		cerver_http_web_socket_client_set_ping_milliseconds (client, 0, 0);
 
-		if (!http_web_socket_client_connect (client)) {
-			http_web_socket_client_wait (client);
+		if (!cerver_http_web_socket_client_connect (client)) {
+			cerver_http_web_socket_client_wait (client);
 			retval = 0;
 		}
 	}
 
-	http_web_socket_client_delete (client);
+	cerver_http_web_socket_client_delete (client);
 
 	return retval;
 

@@ -191,14 +191,14 @@ static void bench_slow_handler (CerverHttpContext *context) {
 
 // GET /ws/echo, a WebSocket that answers every message with itself
 static void bench_web_socket_echo (
-	HttpWebSocket *web_socket, HttpWebSocketOpcode type, const void *data, size_t size
+	CerverHttpWebSocket *web_socket, CerverHttpWebSocketOpcode type, const void *data, size_t size
 ) {
 
-	(void) http_web_socket_send (web_socket, type, data, size);
+	(void) cerver_http_web_socket_send (web_socket, type, data, size);
 
 }
 
-static const HttpWebSocketHandlers bench_web_socket_handlers = {
+static const CerverHttpWebSocketHandlers bench_web_socket_handlers = {
 	NULL, NULL, bench_web_socket_echo, NULL, NULL, NULL, NULL, NULL
 };
 

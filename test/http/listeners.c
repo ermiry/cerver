@@ -268,7 +268,7 @@ static unsigned int listeners_authentication_handler (CerverHttpContext *context
 }
 
 // a WebSocket endpoint that only takes the connection
-static const HttpWebSocketHandlers listeners_web_socket_handlers = {
+static const CerverHttpWebSocketHandlers listeners_web_socket_handlers = {
 	NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL
 };
 

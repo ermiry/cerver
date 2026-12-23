@@ -28,35 +28,35 @@
  * @brief The most bytes that zlib takes in a call: a larger message is sent without compression, and with zlib a
  * larger piece of a stream or of a message that is received is an error.
  */
-#define HTTP_WEB_SOCKET_DEFLATE_INPUT_MAX				((size_t) UINT_MAX)
+#define CERVER_HTTP_WEB_SOCKET_DEFLATE_INPUT_MAX				((size_t) UINT_MAX)
 
 /** @brief The name of the extension (RFC 7692). */
-#define HTTP_WEB_SOCKET_DEFLATE_NAME					"permessage-deflate"
+#define CERVER_HTTP_WEB_SOCKET_DEFLATE_NAME					"permessage-deflate"
 
 /** @brief The smallest LZ77 window of the extension, 2^8 bytes. */
-#define HTTP_WEB_SOCKET_DEFLATE_MIN_WINDOW_BITS			8
+#define CERVER_HTTP_WEB_SOCKET_DEFLATE_MIN_WINDOW_BITS			8
 
 /** @brief The largest LZ77 window of the extension, 2^15 bytes. */
-#define HTTP_WEB_SOCKET_DEFLATE_MAX_WINDOW_BITS			15
+#define CERVER_HTTP_WEB_SOCKET_DEFLATE_MAX_WINDOW_BITS			15
 
 /**
  * @brief The smallest window of the compressor of cerver when it is built with zlib, that does not compress raw
  * deflate with a window of 2^8 (it takes 2^9): a peer that asks for it is declined. The compressor of cerver takes
- * #HTTP_WEB_SOCKET_DEFLATE_MIN_WINDOW_BITS.
+ * #CERVER_HTTP_WEB_SOCKET_DEFLATE_MIN_WINDOW_BITS.
  */
-#define HTTP_WEB_SOCKET_DEFLATE_MIN_COMPRESSION_BITS	9
+#define CERVER_HTTP_WEB_SOCKET_DEFLATE_MIN_COMPRESSION_BITS	9
 
 /** @brief The default compression level. */
-#define HTTP_WEB_SOCKET_DEFLATE_DEFAULT_LEVEL			6
+#define CERVER_HTTP_WEB_SOCKET_DEFLATE_DEFAULT_LEVEL			6
 
 /** @brief The default memory level. */
-#define HTTP_WEB_SOCKET_DEFLATE_DEFAULT_MEMORY_LEVEL	8
+#define CERVER_HTTP_WEB_SOCKET_DEFLATE_DEFAULT_MEMORY_LEVEL	8
 
 /** @brief The default size of the smallest message that is compressed, a smaller one is sent without compression. */
-#define HTTP_WEB_SOCKET_DEFLATE_DEFAULT_MIN_SIZE		(1 << 7)
+#define CERVER_HTTP_WEB_SOCKET_DEFLATE_DEFAULT_MIN_SIZE		(1 << 7)
 
 /** @brief The size of a header value with every parameter of the extension. */
-#define HTTP_WEB_SOCKET_DEFLATE_HEADER_SIZE				(1 << 8)
+#define CERVER_HTTP_WEB_SOCKET_DEFLATE_HEADER_SIZE				(1 << 8)
 
 #ifdef __cplusplus
 extern "C" {
@@ -67,12 +67,12 @@ extern "C" {
  *
  * @since 3.0b-18
  */
-typedef struct HttpWebSocketDeflateBudget HttpWebSocketDeflateBudget;
+typedef struct CerverHttpWebSocketDeflateBudget CerverHttpWebSocketDeflateBudget;
 
 /**
  * @brief How cerver wants to use the extension, in the server or in the client.
  */
-typedef struct HttpWebSocketDeflateOptions {
+typedef struct CerverHttpWebSocketDeflateOptions {
 
 	/** @brief The extension is only offered or accepted when it is enabled. */
 	bool enabled;
@@ -100,18 +100,18 @@ typedef struct HttpWebSocketDeflateOptions {
 	 *
 	 * @since 3.0b-18
 	 */
-	HttpWebSocketDeflateBudget *budget;
+	CerverHttpWebSocketDeflateBudget *budget;
 
-} HttpWebSocketDeflateOptions;
+} CerverHttpWebSocketDeflateOptions;
 
 /**
  * @brief Sets the default options: disabled, with the default levels, the largest window and
- * #HTTP_WEB_SOCKET_DEFLATE_DEFAULT_MIN_SIZE.
+ * #CERVER_HTTP_WEB_SOCKET_DEFLATE_DEFAULT_MIN_SIZE.
  *
  * @param[out] options the options, they can be NULL
  */
-CERVER_PUBLIC void http_web_socket_deflate_options_init (
-	HttpWebSocketDeflateOptions *options
+CERVER_PUBLIC void cerver_http_web_socket_deflate_options_init (
+	CerverHttpWebSocketDeflateOptions *options
 );
 
 /**
@@ -119,7 +119,7 @@ CERVER_PUBLIC void http_web_socket_deflate_options_init (
  *
  * @return true
  */
-CERVER_PUBLIC bool http_web_socket_deflate_available (void);
+CERVER_PUBLIC bool cerver_http_web_socket_deflate_available (void);
 
 /**
  * @brief Creates a budget for the memory of the compressions of some connections.
@@ -133,10 +133,10 @@ CERVER_PUBLIC bool http_web_socket_deflate_available (void);
  * client are counted too.
  *
  * @param[in] limit the bytes, 0 is no limit
- * @return the new budget, released with http_web_socket_deflate_budget_delete (); NULL if it could not be allocated
+ * @return the new budget, released with cerver_http_web_socket_deflate_budget_delete (); NULL if it could not be allocated
  * @since 3.0b-18
  */
-CERVER_PUBLIC HttpWebSocketDeflateBudget *http_web_socket_deflate_budget_create (const size_t limit);
+CERVER_PUBLIC CerverHttpWebSocketDeflateBudget *cerver_http_web_socket_deflate_budget_create (const size_t limit);
 
 /**
  * @brief Releases the reference of the owner of a budget: its memory is released with the last compression that
@@ -147,7 +147,7 @@ CERVER_PUBLIC HttpWebSocketDeflateBudget *http_web_socket_deflate_budget_create 
  * compression.
  * @since 3.0b-18
  */
-CERVER_PUBLIC void http_web_socket_deflate_budget_delete (HttpWebSocketDeflateBudget *budget);
+CERVER_PUBLIC void cerver_http_web_socket_deflate_budget_delete (CerverHttpWebSocketDeflateBudget *budget);
 
 /**
  * @brief Sets the limit of a budget, for the connections that are accepted from now on.
@@ -157,8 +157,8 @@ CERVER_PUBLIC void http_web_socket_deflate_budget_delete (HttpWebSocketDeflateBu
  * @threadsafety It can be called from any thread.
  * @since 3.0b-18
  */
-CERVER_PUBLIC void http_web_socket_deflate_budget_set_limit (
-	HttpWebSocketDeflateBudget *budget, const size_t limit
+CERVER_PUBLIC void cerver_http_web_socket_deflate_budget_set_limit (
+	CerverHttpWebSocketDeflateBudget *budget, const size_t limit
 );
 
 /**
@@ -168,7 +168,7 @@ CERVER_PUBLIC void http_web_socket_deflate_budget_set_limit (
  * @return the bytes, 0 for no limit or for a NULL budget
  * @since 3.0b-18
  */
-CERVER_PUBLIC size_t http_web_socket_deflate_budget_limit (const HttpWebSocketDeflateBudget *budget);
+CERVER_PUBLIC size_t cerver_http_web_socket_deflate_budget_limit (const CerverHttpWebSocketDeflateBudget *budget);
 
 /**
  * @brief Returns the memory that the compressions that were created with a budget took from it.
@@ -177,12 +177,12 @@ CERVER_PUBLIC size_t http_web_socket_deflate_budget_limit (const HttpWebSocketDe
  * @return the bytes, 0 for a NULL budget
  * @since 3.0b-18
  */
-CERVER_PUBLIC size_t http_web_socket_deflate_budget_used (const HttpWebSocketDeflateBudget *budget);
+CERVER_PUBLIC size_t cerver_http_web_socket_deflate_budget_used (const CerverHttpWebSocketDeflateBudget *budget);
 
 /**
  * @brief The parameters that were agreed for a connection.
  */
-typedef struct HttpWebSocketDeflateParameters {
+typedef struct CerverHttpWebSocketDeflateParameters {
 
 	/** @brief The server resets its compressor after each message. */
 	bool server_no_context_takeover;
@@ -200,7 +200,7 @@ typedef struct HttpWebSocketDeflateParameters {
 	/** @brief The response says server_max_window_bits. */
 	bool server_max_window_bits_set;
 
-} HttpWebSocketDeflateParameters;
+} CerverHttpWebSocketDeflateParameters;
 
 /**
  * @brief The server takes the first permessage-deflate offer of a Sec-WebSocket-Extensions value that is valid and
@@ -213,10 +213,10 @@ typedef struct HttpWebSocketDeflateParameters {
  * @return true when an offer was accepted; false for a NULL argument, disabled options, or when no offer fits
  * in the budget of the options
  */
-CERVER_PUBLIC bool http_web_socket_deflate_negotiate (
+CERVER_PUBLIC bool cerver_http_web_socket_deflate_negotiate (
 	const char *offers, const size_t length,
-	const HttpWebSocketDeflateOptions *options,
-	HttpWebSocketDeflateParameters *parameters
+	const CerverHttpWebSocketDeflateOptions *options,
+	CerverHttpWebSocketDeflateParameters *parameters
 );
 
 /**
@@ -227,8 +227,8 @@ CERVER_PUBLIC bool http_web_socket_deflate_negotiate (
  * @param[in] size the size of value
  * @return the length of the value, 0 for a NULL argument or when it does not fit
  */
-CERVER_PUBLIC size_t http_web_socket_deflate_response (
-	const HttpWebSocketDeflateParameters *parameters,
+CERVER_PUBLIC size_t cerver_http_web_socket_deflate_response (
+	const CerverHttpWebSocketDeflateParameters *parameters,
 	char *value, const size_t size
 );
 
@@ -240,8 +240,8 @@ CERVER_PUBLIC size_t http_web_socket_deflate_response (
  * @param[in] size the size of value
  * @return the length of the offer, 0 for a NULL argument or when it does not fit
  */
-CERVER_PUBLIC size_t http_web_socket_deflate_offer (
-	const HttpWebSocketDeflateOptions *options,
+CERVER_PUBLIC size_t cerver_http_web_socket_deflate_offer (
+	const CerverHttpWebSocketDeflateOptions *options,
 	char *value, const size_t size
 );
 
@@ -255,22 +255,22 @@ CERVER_PUBLIC size_t http_web_socket_deflate_offer (
  * @param[out] parameters the parameters of the response
  * @return true when the response is valid; false for a NULL argument or disabled options
  */
-CERVER_PUBLIC bool http_web_socket_deflate_accept (
+CERVER_PUBLIC bool cerver_http_web_socket_deflate_accept (
 	const char *value, const size_t length,
-	const HttpWebSocketDeflateOptions *options,
-	HttpWebSocketDeflateParameters *parameters
+	const CerverHttpWebSocketDeflateOptions *options,
+	CerverHttpWebSocketDeflateParameters *parameters
 );
 
 /**
  * @brief The compressor and the decompressor of a connection.
  */
-typedef struct HttpWebSocketDeflate {
+typedef struct CerverHttpWebSocketDeflate {
 
 	/** @brief The role of this side. */
-	HttpWebSocketRole role;
+	CerverHttpWebSocketRole role;
 
 	/** @brief The parameters that were agreed. */
-	HttpWebSocketDeflateParameters parameters;
+	CerverHttpWebSocketDeflateParameters parameters;
 
 	/** @brief The compression level. */
 	int level;
@@ -308,7 +308,7 @@ typedef struct HttpWebSocketDeflate {
 	 */
 	bool ended;
 
-} HttpWebSocketDeflate;
+} CerverHttpWebSocketDeflate;
 
 /**
  * @brief Returns the memory that the compression of a connection is counted with in a budget: its compressor,
@@ -321,10 +321,10 @@ typedef struct HttpWebSocketDeflate {
  * argument
  * @since 3.0b-18
  */
-CERVER_PUBLIC size_t http_web_socket_deflate_cost (
-	const HttpWebSocketRole role,
-	const HttpWebSocketDeflateParameters *parameters,
-	const HttpWebSocketDeflateOptions *options
+CERVER_PUBLIC size_t cerver_http_web_socket_deflate_cost (
+	const CerverHttpWebSocketRole role,
+	const CerverHttpWebSocketDeflateParameters *parameters,
+	const CerverHttpWebSocketDeflateOptions *options
 );
 
 /**
@@ -337,26 +337,26 @@ CERVER_PUBLIC size_t http_web_socket_deflate_cost (
  * @param[in] role the role of this side
  * @param[in] parameters the parameters that were agreed, copied
  * @param[in] options the options, their levels and min size are copied
- * @return the new compression, released with http_web_socket_deflate_delete (); NULL for a NULL argument or if it
+ * @return the new compression, released with cerver_http_web_socket_deflate_delete (); NULL for a NULL argument or if it
  * could not be allocated
  */
-CERVER_PUBLIC HttpWebSocketDeflate *http_web_socket_deflate_create (
-	const HttpWebSocketRole role,
-	const HttpWebSocketDeflateParameters *parameters,
-	const HttpWebSocketDeflateOptions *options
+CERVER_PUBLIC CerverHttpWebSocketDeflate *cerver_http_web_socket_deflate_create (
+	const CerverHttpWebSocketRole role,
+	const CerverHttpWebSocketDeflateParameters *parameters,
+	const CerverHttpWebSocketDeflateOptions *options
 );
 
 /**
  * @brief Releases a compression, its states and its buffers, and gives its cost back to its budget.
  *
  * @param[in] deflate the compression, it can be NULL
- * @warning Only a compression that http_web_socket_deflate_create () returned.
+ * @warning Only a compression that cerver_http_web_socket_deflate_create () returned.
  */
-CERVER_PUBLIC void http_web_socket_deflate_delete (HttpWebSocketDeflate *deflate);
+CERVER_PUBLIC void cerver_http_web_socket_deflate_delete (CerverHttpWebSocketDeflate *deflate);
 
 /**
  * @brief Returns the most bytes that the output of a whole message takes, in one call of
- * http_web_socket_deflate_compress () or in several until its end.
+ * cerver_http_web_socket_deflate_compress () or in several until its end.
  *
  * @param[in] deflate the compression
  * @param[in] size the bytes of the whole message
@@ -365,7 +365,7 @@ CERVER_PUBLIC void http_web_socket_deflate_delete (HttpWebSocketDeflate *deflate
  * next one.
  * @since 3.0b-18
  */
-CERVER_PUBLIC size_t http_web_socket_deflate_bound (const HttpWebSocketDeflate *deflate, const size_t size);
+CERVER_PUBLIC size_t cerver_http_web_socket_deflate_bound (const CerverHttpWebSocketDeflate *deflate, const size_t size);
 
 /**
  * @brief Compresses the next bytes of a message.
@@ -375,7 +375,7 @@ CERVER_PUBLIC size_t http_web_socket_deflate_bound (const HttpWebSocketDeflate *
  *
  * @param[in,out] deflate the compression
  * @param[in] data the bytes, NULL only when size is 0
- * @param[in] size the number of bytes; with zlib, up to #HTTP_WEB_SOCKET_DEFLATE_INPUT_MAX
+ * @param[in] size the number of bytes; with zlib, up to #CERVER_HTTP_WEB_SOCKET_DEFLATE_INPUT_MAX
  * @param[in] end true with the last bytes of the message
  * @param[out] output the compressed bytes, valid until the next call
  * @param[out] output_size the number of compressed bytes
@@ -383,25 +383,25 @@ CERVER_PUBLIC size_t http_web_socket_deflate_bound (const HttpWebSocketDeflate *
  * @retval 1 a NULL argument, a level or a memory level out of range, a size out of range with zlib, or the
  * compressor could not be allocated
  */
-CERVER_PUBLIC u8 http_web_socket_deflate_compress (
-	HttpWebSocketDeflate *deflate,
+CERVER_PUBLIC u8 cerver_http_web_socket_deflate_compress (
+	CerverHttpWebSocketDeflate *deflate,
 	const void *data, const size_t size, const bool end,
 	const u8 **output, size_t *output_size
 );
 
-/** @brief A result of http_web_socket_deflate_decompress (): the stream is not valid. */
-#define HTTP_WEB_SOCKET_INFLATE_INVALID					1
+/** @brief A result of cerver_http_web_socket_deflate_decompress (): the stream is not valid. */
+#define CERVER_HTTP_WEB_SOCKET_INFLATE_INVALID					1
 
-/** @brief A result of http_web_socket_deflate_decompress (): the sink stopped it. */
-#define HTTP_WEB_SOCKET_INFLATE_STOPPED					2
+/** @brief A result of cerver_http_web_socket_deflate_decompress (): the sink stopped it. */
+#define CERVER_HTTP_WEB_SOCKET_INFLATE_STOPPED					2
 
-/** @brief A result of http_web_socket_deflate_decompress (): the decompressor failed (its memory), it is not an error of the peer. */
-#define HTTP_WEB_SOCKET_INFLATE_FAILED					3
+/** @brief A result of cerver_http_web_socket_deflate_decompress (): the decompressor failed (its memory), it is not an error of the peer. */
+#define CERVER_HTTP_WEB_SOCKET_INFLATE_FAILED					3
 
 /**
  * @brief Receives the decompressed bytes; it returns 0 to continue.
  */
-typedef int (*HttpWebSocketInflateSink)(void *data, const u8 *bytes, size_t size);
+typedef int (*CerverHttpWebSocketInflateSink)(void *data, const u8 *bytes, size_t size);
 
 /**
  * @brief Decompresses the next bytes of a message; every decompressed piece goes to the sink, that can stop it.
@@ -417,16 +417,16 @@ typedef int (*HttpWebSocketInflateSink)(void *data, const u8 *bytes, size_t size
  * @param[in] sink the method that receives the decompressed bytes
  * @param[in] sink_data the data of the sink
  * @retval 0 the bytes were decompressed
- * @retval HTTP_WEB_SOCKET_INFLATE_INVALID the stream is not valid
- * @retval HTTP_WEB_SOCKET_INFLATE_STOPPED the sink stopped it
- * @retval HTTP_WEB_SOCKET_INFLATE_FAILED the decompressor failed: its memory, or a NULL argument
+ * @retval CERVER_HTTP_WEB_SOCKET_INFLATE_INVALID the stream is not valid
+ * @retval CERVER_HTTP_WEB_SOCKET_INFLATE_STOPPED the sink stopped it
+ * @retval CERVER_HTTP_WEB_SOCKET_INFLATE_FAILED the decompressor failed: its memory, or a NULL argument
  * @warning The decompressed bytes have no limit here: the sink counts what it receives and stops a message that
  * is too big, as the receiver of a connection does.
  */
-CERVER_PUBLIC u8 http_web_socket_deflate_decompress (
-	HttpWebSocketDeflate *deflate,
+CERVER_PUBLIC u8 cerver_http_web_socket_deflate_decompress (
+	CerverHttpWebSocketDeflate *deflate,
 	const u8 *data, const size_t size, const bool end,
-	HttpWebSocketInflateSink sink, void *sink_data
+	CerverHttpWebSocketInflateSink sink, void *sink_data
 );
 
 /** @} */

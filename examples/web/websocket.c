@@ -61,14 +61,14 @@ static void end (int dummy) {
 #pragma region echo
 
 static void echo_on_message (
-	HttpWebSocket *web_socket, HttpWebSocketOpcode type, const void *data, size_t size
+	CerverHttpWebSocket *web_socket, CerverHttpWebSocketOpcode type, const void *data, size_t size
 ) {
 
-	(void) http_web_socket_send (web_socket, type, data, size);
+	(void) cerver_http_web_socket_send (web_socket, type, data, size);
 
 }
 
-static const HttpWebSocketHandlers echo_handlers = {
+static const CerverHttpWebSocketHandlers echo_handlers = {
 	NULL, NULL, echo_on_message, NULL, NULL, NULL, NULL, NULL
 };
 
@@ -77,29 +77,29 @@ static const HttpWebSocketHandlers echo_handlers = {
 #pragma region chat
 
 // every connection starts in the lobby
-static void chat_on_open (HttpWebSocket *web_socket) {
+static void chat_on_open (CerverHttpWebSocket *web_socket) {
 
 	ChatMember *member = (ChatMember *) calloc (1, sizeof (ChatMember));
 	if (member) {
 		(void) strcpy (member->room, WEBSOCKET_DEFAULT_ROOM);
-		http_web_socket_set_data (web_socket, member, free);
-		(void) http_web_socket_join (web_socket, member->room);
+		cerver_http_web_socket_set_data (web_socket, member, free);
+		(void) cerver_http_web_socket_join (web_socket, member->room);
 	}
 
-	cerver_log_msg ("Connection %lu from %s joined the lobby", http_web_socket_get_id (web_socket), http_web_socket_get_ip (web_socket));
+	cerver_log_msg ("Connection %lu from %s joined the lobby", cerver_http_web_socket_get_id (web_socket), cerver_http_web_socket_get_ip (web_socket));
 
 }
 
-static void chat_join (HttpWebSocket *web_socket, ChatMember *member, const char *room) {
+static void chat_join (CerverHttpWebSocket *web_socket, ChatMember *member, const char *room) {
 
 	if (strlen (room) && (strlen (room) < WEBSOCKET_ROOM_SIZE)) {
-		(void) http_web_socket_leave (web_socket, member->room);
+		(void) cerver_http_web_socket_leave (web_socket, member->room);
 		(void) strcpy (member->room, room);
-		(void) http_web_socket_join (web_socket, member->room);
+		(void) cerver_http_web_socket_join (web_socket, member->room);
 
 		char text[WEBSOCKET_TEXT_SIZE];
 		const int length = snprintf (text, WEBSOCKET_TEXT_SIZE, "you are in %s", member->room);
-		(void) http_web_socket_send_text (web_socket, text, (size_t) length);
+		(void) cerver_http_web_socket_send_text (web_socket, text, (size_t) length);
 	}
 
 }
@@ -119,26 +119,26 @@ static size_t chat_text_length (const int written) {
 }
 
 // a text goes to the others of the room, with the id of its sender
-static void chat_say (HttpWebSocket *web_socket, const ChatMember *member, const char *message) {
+static void chat_say (CerverHttpWebSocket *web_socket, const ChatMember *member, const char *message) {
 
 	char text[WEBSOCKET_TEXT_SIZE];
-	const int written = snprintf (text, WEBSOCKET_TEXT_SIZE, "%lu: %s", http_web_socket_get_id (web_socket), message);
+	const int written = snprintf (text, WEBSOCKET_TEXT_SIZE, "%lu: %s", cerver_http_web_socket_get_id (web_socket), message);
 
 	(void) http_cerver_web_socket_broadcast (
-		http_web_socket_get_http_cerver (web_socket), member->room, web_socket,
-		HTTP_WEB_SOCKET_OPCODE_TEXT, text, chat_text_length (written)
+		cerver_http_web_socket_get_http_cerver (web_socket), member->room, web_socket,
+		CERVER_HTTP_WEB_SOCKET_OPCODE_TEXT, text, chat_text_length (written)
 	);
 
 }
 
 static void chat_on_message (
-	HttpWebSocket *web_socket, HttpWebSocketOpcode type, const void *data, size_t size
+	CerverHttpWebSocket *web_socket, CerverHttpWebSocketOpcode type, const void *data, size_t size
 ) {
 
-	ChatMember *member = (ChatMember *) http_web_socket_get_data (web_socket);
+	ChatMember *member = (ChatMember *) cerver_http_web_socket_get_data (web_socket);
 
 	char message[WEBSOCKET_TEXT_SIZE] = { 0 };
-	if (member && (type == HTTP_WEB_SOCKET_OPCODE_TEXT) && (size < WEBSOCKET_TEXT_SIZE)) {
+	if (member && (type == CERVER_HTTP_WEB_SOCKET_OPCODE_TEXT) && (size < WEBSOCKET_TEXT_SIZE)) {
 		(void) memcpy (message, data, size);
 
 		if (!strncmp (message, WEBSOCKET_JOIN_COMMAND, WEBSOCKET_JOIN_LENGTH)) {
@@ -152,16 +152,16 @@ static void chat_on_message (
 
 }
 
-static void chat_on_close (HttpWebSocket *web_socket, u16 code, const char *reason, size_t length) {
+static void chat_on_close (CerverHttpWebSocket *web_socket, u16 code, const char *reason, size_t length) {
 
 	(void) reason;
 	(void) length;
 
-	cerver_log_msg ("Connection %lu left with %u", http_web_socket_get_id (web_socket), code);
+	cerver_log_msg ("Connection %lu left with %u", cerver_http_web_socket_get_id (web_socket), code);
 
 }
 
-static const HttpWebSocketHandlers chat_handlers = {
+static const CerverHttpWebSocketHandlers chat_handlers = {
 	NULL, chat_on_open, chat_on_message, NULL, NULL, NULL, chat_on_close, NULL
 };
 
@@ -172,7 +172,7 @@ static const HttpWebSocketHandlers chat_handlers = {
 // the browsers can not send an Authorization in an upgrade, the token goes in the query
 static bool private_on_upgrade (
 	CerverHttpContext *context,
-	HttpWebSocketUpgrade *upgrade
+	CerverHttpWebSocketUpgrade *upgrade
 ) {
 
 	const CerverHttpView token = cerver_http_request_query_value (context, websocket_token_parameter);
@@ -184,13 +184,13 @@ static bool private_on_upgrade (
 
 }
 
-static void private_on_open (HttpWebSocket *web_socket) {
+static void private_on_open (CerverHttpWebSocket *web_socket) {
 
-	(void) http_web_socket_send_text (web_socket, "welcome", 7);
+	(void) cerver_http_web_socket_send_text (web_socket, "welcome", 7);
 
 }
 
-static const HttpWebSocketHandlers private_handlers = {
+static const CerverHttpWebSocketHandlers private_handlers = {
 	private_on_upgrade, private_on_open, echo_on_message, NULL, NULL, NULL, NULL, NULL
 };
 
