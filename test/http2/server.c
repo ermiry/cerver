@@ -73,6 +73,12 @@ static const char *server_test_streamed = { "first piece, second piece, last pie
 #define SERVER_TEST_BIG_ECHO_SIZE			((1 << 17) + (1 << 16) + (1 << 13))
 #define SERVER_TEST_ALPHABET				26
 
+// what POST /described answers: the trailers of its request, the version of HTTP/2 and the scheme of the request
+#define SERVER_TEST_DESCRIBED_SIZE			128
+static const char *server_test_request_trailer = { "X-Checksum" };
+static const char *server_test_described_trailers = { "2|abc123|3|http" };
+static const char *server_test_described_plain = { "0||3|http" };
+
 // the bytes of a body that does not match its content-length
 #define SERVER_TEST_SHORT_BODY				5
 static const char *server_test_short_body = { "short" };
@@ -327,6 +333,28 @@ static void server_test_echo_handler (
 	(void) http_response_render_text (
 		http_receive, HTTP_STATUS_OK, (body && body->len) ? body->str : "", (body && body->len) ? body->len : 0
 	);
+
+}
+
+// POST /described, what the request says of itself after its body: the number of its trailers, the value of one
+// of them, the version of its protocol and its scheme
+static void server_test_described_handler (
+	const HttpReceive *http_receive, const HttpRequest *request
+) {
+
+	size_t length = 0;
+	const char *checksum = http_request_get_trailer (request, server_test_request_trailer, &length);
+
+	char described[SERVER_TEST_DESCRIBED_SIZE] = { 0 };
+	const int written = snprintf (
+		described, sizeof (described), "%u|%.*s|%d|%s",
+		http_request_get_trailers_count (request),
+		(int) length, checksum ? checksum : "",
+		(int) http_request_get_protocol_version (request),
+		http_request_get_scheme (request)
+	);
+
+	(void) http_response_render_text (http_receive, HTTP_STATUS_OK, described, (written > 0) ? (size_t) written : 0);
 
 }
 
@@ -609,6 +637,7 @@ static void server_test_routes (HttpCerver *http_cerver) {
 
 	http_cerver_route_register (http_cerver, http_route_create (REQUEST_METHOD_GET, "json", server_test_json_handler));
 	http_cerver_route_register (http_cerver, http_route_create (REQUEST_METHOD_POST, "echo", server_test_echo_handler));
+	http_cerver_route_register (http_cerver, http_route_create (REQUEST_METHOD_POST, "described", server_test_described_handler));
 	http_cerver_route_register (http_cerver, http_route_create (REQUEST_METHOD_GET, "large", server_test_large_handler));
 	http_cerver_route_register (http_cerver, http_route_create (REQUEST_METHOD_GET, "block", server_test_block_handler));
 	http_cerver_route_register (http_cerver, http_route_create (REQUEST_METHOD_GET, "stream", server_test_stream_handler));
@@ -2070,6 +2099,49 @@ static void server_test_check_http1_chunked (const u16 port, const char *request
 
 }
 
+// sends a request with a body to POST /described, with trailers after it or without them, and checks what its
+// handler found in it
+static void server_test_check_described (
+	Http2TestClient *client, const u32 stream_id, const bool trailers, const char *expected
+) {
+
+	static const Http2TestField fields[] = { { "x-checksum", "abc123" }, { "x-pieces", "1" } };
+
+	http2_client_request (client, stream_id, "POST", "/described", NULL, 0, false);
+	http2_client_send_data (client, stream_id, server_test_short_body, SERVER_TEST_SHORT_BODY, !trailers);
+
+	if (trailers) http2_client_send_headers (client, stream_id, fields, 2, true);
+
+	Http2TestResponse response;
+	http2_client_response_init (&response, stream_id);
+	test_check (http2_client_collect (client, &response, 1, HTTP2_TEST_CLIENT_TIMEOUT), "the response did not arrive");
+
+	test_check_unsigned_eq (response.status, 200, NULL);
+	server_test_check_body (&response, expected, strlen (expected));
+
+	http2_client_response_end (&response);
+
+}
+
+// the trailers of a request reach its handler, that finds one by its name in any case; and the version of the
+// protocol of the request and its scheme
+static void test_server_request_trailers (void) {
+
+	ServerTest *server = server_test_start (NULL);
+
+	Http2TestClient client;
+	http2_client_connect (&client, server->port);
+
+	server_test_check_described (&client, 1, true, server_test_described_trailers);
+	server_test_check_described (&client, 3, false, server_test_described_plain);
+	server_test_check_described (&client, 5, true, server_test_described_trailers);
+
+	http2_client_close (&client);
+
+	server_test_stop (server);
+
+}
+
 // the trailers of a stream over HTTP/2 and over HTTP/1.1, and the ends without them
 static void test_server_trailers (void) {
 
@@ -3414,6 +3486,7 @@ void http2_tests_server (void) {
 	test_run (test_server_queue_timeout);
 	test_run (test_server_queue_timeouts);
 	test_run (test_server_queue_limit);
+	test_run (test_server_request_trailers);
 	test_run (test_server_trailers);
 	test_run (test_server_client_gone);
 	test_run (test_server_tunnel_settings);
