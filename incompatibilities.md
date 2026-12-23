@@ -3,6 +3,15 @@
 The changes of each version that can break code, binaries or peers built with the version before it, the newest first.
 Unlike `CHANGELOG.md`, which only has the current version, every entry stays here.
 
+## 1.9.8 (from 1.9.7)
+
+The connection of the failed authentication events. The ABI and the wire do not change, a 1.9.8 talks with a 1.9.7, and
+`libcerver.so` exports the same symbols.
+
+- **The failed auth events have no connection when it was dropped:** `CERVER_EVENT_CLIENT_FAILED_AUTH` and
+  `CERVER_EVENT_ADMIN_FAILED_AUTH` have a NULL `connection` after the last try of `max_auth_tries`, with credentials and
+  with session tokens, so an action has to check it before it uses it.
+
 ## 1.9.7 (from 1.9.6)
 
 The files that are received: a deadline for their next bytes, and what happens to the ones that fail. The ABI and the
