@@ -1,62 +1,41 @@
 ## General
-- Added every change of the 2.1b-31 to the incompatibilities
-- Updated the roadmap with what the 2.1b-31 did in HTTP/2
-- Updated the CLAUDE.md for the HTTP/2 without its bridge
+- Added the tasks that the other threads can leave to a loop
+- Keeping the requests that wait for a pool in the event loop
+- Looking at what is ready before the timers of a loop expire
+- Retrying the requests that wait for a pool before the timers
+- Updated the roadmap with HTTP/2 in the event loops now
+- Updated the CLAUDE.md with HTTP/2 in the events model
+- Added the new changes of 2.1b-32 to the incompatibilities
 
 ## HTTP
-- Added what a request says of itself to the receive of HTTP
-- Sending the responses of the HTTP/2 streams by protocol
-- Filling the requests of the HTTP/2 streams from their fields
-- Added the version, the scheme and the trailers of requests
-- Keeping the trailers of the chunked bodies of the HTTP/1.1
-- Added handlers that read the body of HTTP/2 by its pieces
-- Reading the body of HTTP/1.1 by pieces in threads cervers
-- Moving the unread body of a stream to the start of its data
-- Fixed the size of the HPACK table of the settings of clients
-- Removed the max size of a request of the HTTP/2 settings
-- Remembering as many reset streams as the settings allow
-- Moved the reader of HTTP/1.1 responses to the client code
-- Removed the bridge of HTTP/2 with its tests and its fuzzer
-- Sending a 100 Continue to the streams that read by pieces
-- Added the flag of the drain of an HTTP cerver that expired
-- Fixed the files of the reset streams and the reads in a drain
-- Closing HTTP/1.1 connections whose body was left unread
-- Leaving the answer of a body read by pieces to its handler
-- Fixed the ends, waits and trailers of the HTTP/2 responses
-- Documented the time of each read of the bodies by pieces
-- Added a warning for the time of the bodies read by pieces
-- Fixed the heads & window updates left after stream resets
-- Fixed the data, trailers & ends that left after a stream reset
-- Fixed the data of the tunnels sent after a stream was reset
-- Fixed the method of the rejected streams in the access log
-- Fixed the window of the data that waits for the WebSocket
-- Updated the note of the HTTP/2 body limit to be a warning
-- Rejecting requests of streams without memory for their url
-- Fixed the time of a read of a body by pieces to be only one
+- Moved the internals of HTTP/2 connections to their header
+- Sending every frame of HTTP/2 through its own transports
+- Limiting the bodies that each connection of HTTP/2 keeps
+- Answering a 413 to the bodies over the memory of HTTP/2
+- Added a deadline for the blocks of headers sent by pieces
+- Added the queue of the output of the HTTP/2 connections
+- Added the connections of HTTP/2 that the event loops run
+- Detecting the prefaces of HTTP/2 in event loops by pieces
+- Running the requests of HTTP/2 in the pool of its endpoint
+- Ending the idle connections of HTTP/2 that a loop handles
+- Starting the cervers with HTTP/2 in the event loops as well
+- Releasing the rejected requests of a connection that ends
+- Releasing the removed remote sockets after the loop step
+
+## Examples
+- Updated the example of HTTP/2 to choose its handler type
+- Added a benchmark for many HTTP/2 connections at once
 
 ## Tests
-- Added the relay that runs the Autobahn tests over HTTP/2
-- Updated the HTTP/2 tests to the requests from their fields
-- Added the tests of the trailers of the requests over HTTP/2
-- Added the tests of the trailers of a chunked HTTP/1.1 body
-- Added the tests of the HTTP/2 bodies read by their pieces
-- Added the first tests of the HTTP/1.1 bodies read by pieces
-- Added the test of the HPACK table size that a cerver takes
-- Moved the tests and the fuzzer of the reader to the clients
-- Added the tests of HTTP/1.1 bodies that are read by pieces
-- Added the tests of the back pressure & of early responses
-- Added the test of the 100 Continue of the HTTP/2 streams
-- Added the tests of responses, files and bodies that are cut
-- Added the tests of the guards of all the HTTP/2 responses
-- Updated the test of the unread body to a 304 with its etag
-- Added the tests of a body that hides a request & of trailers
-- Added a new fuzzer of the requests of the HTTP/2 streams
-- Added the tests of equal heads & of the memory of a body
-- Added the 304 & the compressed one to the test of heads
-- Added the suppression of the handshake for the analyzers
-- Added the test of padded data & fixed the one without zlib
-- Added the test of a window that new settings left negative
-- Added the test of the method of a rejected HTTP/2 stream
-- Updated the test of the data that waits for the WebSocket
-- Added the unit tests of the request of the HTTP/2 streams
-- Added the tests of the bytes that give a body read no time
+- Added the tests of the tasks & the waiters of an event loop
+- Added the tests of the event loops that come back too late
+- Added the tests of the queue of the output of HTTP/2 now
+- Running every test of the HTTP/2 server in the two models
+- Added the tests of the limits of bodies & blocks in HTTP/2
+- Added the tests of HTTP/2 that run only in the event loops
+- Added a fuzzer of the frames that an HTTP/2 loop receives
+- Added the faults tests of the HTTP/2 connections in a loop
+- Running the clients & h2spec of HTTP/2 in the two models
+- Added the tests of a cerver that is behind an HTTP/2 proxy
+- Added the faults tests of the requests that a thpool rejects
+- Added more tests of the remote requests of an event loop
