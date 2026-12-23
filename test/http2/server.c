@@ -79,6 +79,16 @@ static const char *server_test_request_trailer = { "X-Checksum" };
 static const char *server_test_described_trailers = { "2|abc123|3|http" };
 static const char *server_test_described_plain = { "0||3|http" };
 
+// a body that its handler reads by pieces: larger than the window of a stream, so its client only sends all of
+// it when the handler reads; and the limit of the endpoint that takes a small one, with a body over it
+#define SERVER_TEST_PIECE_SIZE				4096
+#define SERVER_TEST_PIECES_SIZE				((1 << 18) + 777)
+#define SERVER_TEST_PIECES_LIMIT			1000
+#define SERVER_TEST_PIECES_OVER				5000
+
+// the bodies that a handler could not read to their end
+static unsigned int server_pieces_failed = 0;
+
 // the same request over HTTP/1.1, with a chunked body and its trailers after the last chunk
 static const char *server_test_http1_described = {
 	"POST /described HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n"
@@ -365,6 +375,44 @@ static void server_test_described_handler (
 
 }
 
+// POST /pieces/sum and /pieces/small, the body read by pieces: how many bytes it had, the sum of them, whether the
+// request kept a body, and the number of its trailers; a body that could not be read to its end is not answered
+// here, cerver answers it
+static void server_test_pieces_handler (
+	const HttpReceive *http_receive, const HttpRequest *request
+) {
+
+	HttpRequest *streamed = (HttpRequest *) request;
+
+	u8 piece[SERVER_TEST_PIECE_SIZE];
+	size_t total = 0;
+	u64 sum = 0;
+
+	ssize_t bytes = 0;
+	while ((bytes = http_request_body_read (streamed, piece, sizeof (piece))) > 0) {
+		for (ssize_t index = 0; index < bytes; index++) sum += piece[index];
+
+		total += (size_t) bytes;
+	}
+
+	if (bytes < 0) {
+		test_counter_add (&server_pieces_failed);
+		return;
+	}
+
+	char described[SERVER_TEST_DESCRIBED_SIZE] = { 0 };
+	const int written = snprintf (
+		described, sizeof (described), "%zu|%llu|%d|%u|%d",
+		total, (unsigned long long) sum,
+		http_request_get_body (request) ? 1 : 0,
+		http_request_get_trailers_count (request),
+		http_request_body_is_streaming (request) ? 1 : 0
+	);
+
+	(void) http_response_render_text (http_receive, HTTP_STATUS_OK, described, (written > 0) ? (size_t) written : 0);
+
+}
+
 // GET /large
 static void server_test_large_handler (
 	const HttpReceive *http_receive, const HttpRequest *request
@@ -638,9 +686,27 @@ static void server_tunnel_routes (HttpCerver *http_cerver) {
 
 #pragma endregion
 
+// the endpoints whose handler reads the body of its requests by pieces, one of them with a small limit
+static void server_pieces_routes (HttpCerver *http_cerver) {
+
+	HttpGroup *pieces = http_cerver_group_create (http_cerver, "pieces");
+	test_check_ptr (pieces);
+
+	http_group_set_body_streaming (pieces, true);
+
+	test_check_ptr (http_group_post (pieces, "sum", server_test_pieces_handler));
+
+	HttpEndpoint *small = http_group_post (pieces, "small", server_test_pieces_handler);
+	test_check_ptr (small);
+
+	http_endpoint_set_max_body_size (small, SERVER_TEST_PIECES_LIMIT);
+
+}
+
 static void server_test_routes (HttpCerver *http_cerver) {
 
 	server_tunnel_routes (http_cerver);
+	server_pieces_routes (http_cerver);
 
 	http_cerver_route_register (http_cerver, http_route_create (REQUEST_METHOD_GET, "json", server_test_json_handler));
 	http_cerver_route_register (http_cerver, http_route_create (REQUEST_METHOD_POST, "echo", server_test_echo_handler));
@@ -2162,6 +2228,77 @@ static void test_server_request_trailers (void) {
 
 }
 
+// sends a body to an endpoint whose handler reads it by pieces, and checks what the handler read
+static void server_test_check_pieces (
+	Http2TestClient *client, const u32 stream_id, const u8 *body, const size_t size, const bool trailers
+) {
+
+	static const Http2TestField fields[] = { { "x-checksum", "abc123" } };
+
+	u64 sum = 0;
+	for (size_t index = 0; index < size; index++) sum += body[index];
+
+	char expected[SERVER_TEST_DESCRIBED_SIZE] = { 0 };
+	(void) snprintf (
+		expected, sizeof (expected), "%zu|%llu|0|%u|1", size, (unsigned long long) sum, trailers ? 1u : 0u
+	);
+
+	http2_client_request (client, stream_id, "POST", "/pieces/sum", NULL, 0, false);
+	http2_client_send_data (client, stream_id, body, size, !trailers);
+
+	if (trailers) http2_client_send_headers (client, stream_id, fields, 1, true);
+
+	Http2TestResponse response;
+	http2_client_response_init (&response, stream_id);
+	test_check (http2_client_collect (client, &response, 1, HTTP2_TEST_CLIENT_TIMEOUT), "the response did not arrive");
+
+	test_check_unsigned_eq (response.status, 200, NULL);
+	server_test_check_body (&response, expected, strlen (expected));
+
+	http2_client_response_end (&response);
+
+}
+
+// the handler of an endpoint reads the body of its request by pieces while it arrives: a body larger than the
+// window of its stream arrives whole, because what the handler reads goes back to the window; its trailers are
+// there after its end; and a body over the limit of its endpoint is answered with a 413 by cerver
+static void test_server_body_pieces (void) {
+
+	ServerTest *server = server_test_start (NULL);
+	__atomic_store_n (&server_pieces_failed, 0, __ATOMIC_SEQ_CST);
+
+	Http2TestClient client;
+	http2_client_connect (&client, server->port);
+
+	u8 *body = server_test_body (SERVER_TEST_PIECES_SIZE);
+
+	server_test_check_pieces (&client, 1, body, SERVER_TEST_PIECES_SIZE, false);
+	server_test_check_pieces (&client, 3, body, SERVER_TEST_PIECES_SIZE, true);
+	server_test_check_pieces (&client, 5, body, SERVER_TEST_SHORT_BODY, false);
+
+	test_check_unsigned_eq (__atomic_load_n (&server_pieces_failed, __ATOMIC_SEQ_CST), 0, NULL);
+
+	server_test_check_json (&client, 7);
+
+	// over the limit of its endpoint: the handler gets an error and does not answer, cerver does
+	http2_client_request (&client, 9, "POST", "/pieces/small", NULL, 0, false);
+	http2_client_send_data (&client, 9, body, SERVER_TEST_PIECES_OVER, true);
+
+	Http2TestResponse response;
+	http2_client_response_init (&response, 9);
+	test_check (http2_client_collect (&client, &response, 1, HTTP2_TEST_CLIENT_TIMEOUT), "the response did not arrive");
+	test_check_unsigned_eq (response.status, 413, NULL);
+	http2_client_response_end (&response);
+
+	test_check_unsigned_eq (test_wait_counter (&server_pieces_failed, 1, TEST_WAIT_SECONDS), 1, NULL);
+
+	free (body);
+	http2_client_close (&client);
+
+	server_test_stop (server);
+
+}
+
 // the trailers of a stream over HTTP/2 and over HTTP/1.1, and the ends without them
 static void test_server_trailers (void) {
 
@@ -3507,6 +3644,7 @@ void http2_tests_server (void) {
 	test_run (test_server_queue_timeouts);
 	test_run (test_server_queue_limit);
 	test_run (test_server_request_trailers);
+	test_run (test_server_body_pieces);
 	test_run (test_server_trailers);
 	test_run (test_server_client_gone);
 	test_run (test_server_tunnel_settings);
