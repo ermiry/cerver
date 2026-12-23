@@ -2328,6 +2328,76 @@ static void test_loop_listeners_ipv6 (void) {
 
 }
 
+static size_t loop_event_threads_alive (void);
+static void loop_event_threads_expect (const size_t threads);
+
+// no socket of a port of a cerver that stopped takes a client anymore: the ones of the cerver and the ones that
+// each of its event loops opened in the address of the listener of that port
+static void loop_listeners_port_refuses (const u16 port) {
+
+	unsigned int connected = 0;
+
+	for (unsigned int idx = 0; idx < LOOP_LISTENERS_CONNECTIONS; idx++) {
+		const int fd = loop_connect_once (port);
+		if (fd > -1) {
+			connected += 1;
+
+			(void) close (fd);
+		}
+	}
+
+	if (connected) {
+		(void) fprintf (
+			stderr, "\t\t%u clients connected to the port %u of a cerver that stopped\n",
+			connected, (unsigned int) port
+		);
+	}
+
+	test_check_unsigned_eq (connected, 0, NULL);
+
+}
+
+// a cerver with another listener and more than one event loop stops with a connection that waits for its next
+// request in each port: from then on no client connects to any of the two ports, the connections that were kept
+// end, and its teardown joins every loop
+static void test_loop_listeners_stop (void) {
+
+	const size_t threads = loop_event_threads_alive ();
+
+	loop_listeners = true;
+
+	LoopServer *server = loop_server_start (true);
+
+	loop_listeners = false;
+
+	const u16 added_port = loop_listener_port;
+
+	LoopServer at = *server;
+	at.port = added_port;
+
+	LoopClient *kept = loop_client_connect (server);
+	loop_client_thread (kept, loop_thread_request, loop_events_thread);
+
+	LoopClient *kept_added = loop_client_connect (&at);
+	loop_client_thread (kept_added, loop_thread_request, loop_events_thread);
+
+	loop_server_shutdown (server);
+
+	loop_listeners_port_refuses (server->port);
+	loop_listeners_port_refuses (added_port);
+
+	loop_server_end (server);
+
+	loop_client_expect_end (kept);
+	loop_client_expect_end (kept_added);
+
+	loop_client_close (kept);
+	loop_client_close (kept_added);
+
+	loop_event_threads_expect (threads);
+
+}
+
 // the port that the kernel gave to a listener that asked for any: it is known once its cerver started
 static u16 loop_listener_port_wait (const Cerver *cerver, const u32 listener) {
 
@@ -4353,6 +4423,7 @@ void http_tests_loop (void) {
 	test_run (test_loop_per_core);
 	test_run (test_loop_listeners);
 	test_run (test_loop_listeners_ipv6);
+	test_run (test_loop_listeners_stop);
 	test_run (test_loop_listeners_any_port);
 	test_run (test_loop_big);
 
