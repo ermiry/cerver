@@ -48,6 +48,12 @@ typedef struct Http2Server {
 	/** @internal @brief Its stats, read and written with __atomic. */
 	Http2Stats stats;
 
+	/**
+	 * @internal @brief The cerver does not wait for its connections anymore: they send only their last GOAWAY, and
+	 * the requests that wait are refused; read and written with __atomic.
+	 */
+	bool rejecting;
+
 } Http2Server;
 
 /**

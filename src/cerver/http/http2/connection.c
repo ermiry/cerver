@@ -187,6 +187,9 @@ bool http2_stream_is_cancelled (const Http2Stream *stream) {
 
 #pragma endregion
 
+// the PING whose ACK says that its client knows that the connection ends
+static const u8 http2_drain_ping[HTTP2_FRAME_PING_SIZE] = { 'g', 'o', 'i', 'n', 'g', 'a', 'w', 'y' };
+
 #pragma region output
 
 static void http2_output_init (
@@ -359,17 +362,28 @@ u8 http2_connection_send_word (
 
 }
 
-u8 http2_connection_send_goaway (Http2Connection *connection, const Http2Error error) {
+static u8 http2_connection_send_goaway (
+	Http2Connection *connection, const u32 last_stream_id, const Http2Error error
+) {
 
 	u8 payload[HTTP2_FRAME_GOAWAY_MIN_SIZE];
-	http2_frame_word_write (payload, connection->last_stream_id);
+	http2_frame_word_write (payload, last_stream_id);
 	http2_frame_word_write (payload + HTTP2_FRAME_WORD_SIZE, (u32) error);
 
 	const Http2Frame frame = { HTTP2_FRAME_GOAWAY_MIN_SIZE, HTTP2_FRAME_TYPE_GOAWAY, 0, 0 };
 
-	connection->goaway_sent = true;
-
 	return http2_connection_send (connection, &frame, payload);
+
+}
+
+void http2_connection_send_last_goaway (Http2Connection *connection, const Http2Error error) {
+
+	connection->drain = HTTP2_DRAIN_LAST;
+
+	// the streams that were refused after a last GOAWAY are not in the one of an error (RFC 9113 section 6.8)
+	if (connection->last_stream_id < connection->goaway_stream_id) connection->goaway_stream_id = connection->last_stream_id;
+
+	(void) http2_connection_send_goaway (connection, connection->goaway_stream_id, error);
 
 }
 
@@ -2364,8 +2378,16 @@ static void http2_connection_on_ping (
 		actions->ping = payload;
 	}
 
+	else if (
+		(connection->drain == HTTP2_DRAIN_ANNOUNCED) && !connection->drain_acknowledged
+		&& !memcmp (payload, http2_drain_ping, HTTP2_FRAME_PING_SIZE)
+	) {
+		connection->drain_acknowledged = true;
+	}
+
 	// the acknowledgement of a PING that the cerver did not send
 	else actions->error = http2_connection_count_control (connection);
+
 }
 
 static void http2_connection_on_window_update (
@@ -4103,6 +4125,8 @@ Http2Connection *http2_connection_create (CerverReceive *cr) {
 		connection->max_running = cr->cerver->n_thpool_threads / HTTP2_CONNECTION_POOL_PART;
 		if (!connection->max_running) connection->max_running = 1;
 
+		connection->goaway_stream_id = HTTP2_STREAM_ID_MAX;
+
 		connection->send_window = HTTP2_WINDOW_DEFAULT_SIZE;
 		connection->receive_window = HTTP2_WINDOW_DEFAULT_SIZE;
 
@@ -4228,6 +4252,54 @@ double http2_connection_idle_start (const Http2Connection *connection) {
 
 }
 
+static bool http2_connection_is_rejecting (const Http2Connection *connection) {
+
+	return connection->loop ?
+		__atomic_load_n (&connection->loop->rejecting, __ATOMIC_ACQUIRE) :
+		__atomic_load_n (&connection->server->rejecting, __ATOMIC_ACQUIRE);
+
+}
+
+// a cerver that stops tells its connections to refuse what waits after they can see that it stops
+static bool http2_connection_will_reject (const Http2Connection *connection) {
+
+	return cerver_is_stopping (connection->cerver)
+		&& (connection->cerver->drain_policy != CERVER_DRAIN_POLICY_RUN);
+
+}
+
+// tells its client that the connection ends, and asks it to answer when it knows
+static void http2_connection_drain_announce (Http2Connection *connection, const double now) {
+
+	connection->drain = HTTP2_DRAIN_ANNOUNCED;
+	connection->drain_deadline = now
+		+ ((double) connection->settings.goaway_timeout / HTTP2_MILLISECONDS_PER_SECOND);
+
+	const Http2Frame ping = { HTTP2_FRAME_PING_SIZE, HTTP2_FRAME_TYPE_PING, 0, 0 };
+
+	if (!http2_connection_send_goaway (connection, HTTP2_STREAM_ID_MAX, HTTP2_ERROR_NO_ERROR)) {
+		(void) http2_connection_send (connection, &ping, http2_drain_ping);
+	}
+
+}
+
+void http2_connection_drain (Http2Connection *connection, const double now) {
+
+	const bool single = !connection->settings.goaway_timeout
+		|| http2_connection_is_rejecting (connection) || http2_connection_will_reject (connection);
+
+	if ((connection->drain == HTTP2_DRAIN_NONE) && !single) http2_connection_drain_announce (connection, now);
+
+	else if (single || connection->drain_acknowledged || (now >= connection->drain_deadline)) {
+		(void) pthread_mutex_lock (&connection->mutex);
+		connection->closing = true;
+		(void) pthread_mutex_unlock (&connection->mutex);
+
+		http2_connection_send_last_goaway (connection, HTTP2_ERROR_NO_ERROR);
+	}
+
+}
+
 // what time does to the connection: its cerver stops, its client does not acknowledge the settings,
 // the request of a stream does not arrive, or nothing happens in it
 // returns true when the connection goes on
@@ -4254,11 +4326,8 @@ static bool http2_connection_tick (Http2Connection *connection) {
 	const double idle_timeout = (double) idle_milliseconds / HTTP2_MILLISECONDS_PER_SECOND;
 	const bool idle_expired = idle && ((now - http2_connection_idle_start (connection)) > idle_timeout);
 
-	// a connection that ends tells its client the last stream that it took, once
-	const bool announce = goes_on && (stopping || idle_expired) && !connection->closing;
-	if (stopping || idle_expired) connection->closing = true;
-
-	if (connection->closing && idle) goes_on = false;
+	const bool draining = goes_on && !connection->closing
+		&& (stopping || idle_expired || (connection->drain == HTTP2_DRAIN_ANNOUNCED));
 
 	const bool windows = connection->windows_due;
 
@@ -4266,7 +4335,10 @@ static bool http2_connection_tick (Http2Connection *connection) {
 
 	if (windows) connection->transport->windows (connection);
 
-	if (announce) (void) http2_connection_send_goaway (connection, HTTP2_ERROR_NO_ERROR);
+	if (draining) http2_connection_drain (connection, now);
+
+	// only this thread opens streams and closes the connection
+	if (connection->closing && idle) goes_on = false;
 
 	// a request that waited too long for its turn is refused, and its client can send it again
 	if (waited) http2_stream_rejected (waited);
@@ -4397,8 +4469,8 @@ static void http2_connection_end (Http2Connection *connection, const bool presen
 	http2_connection_count_error (connection);
 
 	// its client is told why, unless it was already told that the connection ends without an error
-	if (present && (!connection->goaway_sent || (connection->error != HTTP2_ERROR_NO_ERROR))) {
-		(void) http2_connection_send_goaway (connection, connection->error);
+	if (present && ((connection->drain != HTTP2_DRAIN_LAST) || (connection->error != HTTP2_ERROR_NO_ERROR))) {
+		http2_connection_send_last_goaway (connection, connection->error);
 	}
 
 	(void) pthread_mutex_lock (&connection->mutex);

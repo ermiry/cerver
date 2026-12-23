@@ -1373,6 +1373,17 @@ static void server_test_settings (Http2Settings *settings) {
 
 }
 
+// a server that sends only its last GOAWAY
+static ServerTest *server_test_start_single (void) {
+
+	Http2Settings settings;
+	server_test_settings (&settings);
+	settings.goaway_timeout = 0;
+
+	return server_test_start (&settings);
+
+}
+
 #pragma endregion
 
 #pragma region checks
@@ -5009,7 +5020,7 @@ static void test_server_defenses (void) {
 // the shutdown with an idle connection, and with a stream whose handler runs
 static void test_server_shutdown (void) {
 
-	ServerTest *server = server_test_start (NULL);
+	ServerTest *server = server_test_start_single ();
 
 	Http2TestClient client;
 	http2_client_connect (&client, server->port);
@@ -5024,7 +5035,7 @@ static void test_server_shutdown (void) {
 	http2_client_close (&client);
 	server_test_check_fds (server);
 
-	server = server_test_start (NULL);
+	server = server_test_start_single ();
 	server_gate_reset ();
 
 	http2_client_connect (&client, server->port);
@@ -6469,16 +6480,16 @@ static void test_server_events_drain_grace (void) {
 
 	Http2TestClient client;
 	http2_client_connect (&client, server->port);
+	client.keep_goaways = true;
+	client.answer_pings = true;
 	http2_client_request (&client, 1, "GET", "/queue", NULL, 0, true);
 	server_test_wait_started (1);
 
 	pthread_t stopper;
 	test_check_int_eq (pthread_create (&stopper, NULL, server_test_stopper, server), 0, NULL);
 
-	Http2TestFrame frame;
-	http2_client_expect (&client, &frame);
-	test_check_unsigned_eq (frame.header.type, HTTP2_FRAME_TYPE_GOAWAY, NULL);
-	http2_client_frame_delete (&frame);
+	// the two GOAWAY of a connection that ends without an error
+	http2_client_wait_goaways (&client, 2);
 
 	const struct timespec interval = { 0, TEST_WAIT_POLL_NANOSECONDS };
 	const double deadline = test_wait_now () + (double) TEST_WAIT_SECONDS;
@@ -6505,7 +6516,7 @@ static void test_server_events_drain_grace (void) {
 // the responses that wait in their queues when the cerver stops arrive before the connection ends
 static void test_server_events_shutdown_output (void) {
 
-	ServerTest *server = server_test_start (NULL);
+	ServerTest *server = server_test_start_single ();
 	server_gate_reset ();
 	server_gate_release ();
 
@@ -6578,7 +6589,7 @@ static void *server_events_quiesce (void *hold_ptr) {
 // a client can send a request that needs a thread
 static void test_server_events_shutdown_seen (void) {
 
-	ServerTest *server = server_test_start (NULL);
+	ServerTest *server = server_test_start_single ();
 
 	Http2TestClient client;
 	http2_client_connect (&client, server->port);
@@ -6675,7 +6686,11 @@ static void test_server_events_late_body (void) {
 // connections that wait for nothing end together when their time ends, and one that has a request does not
 static void test_server_events_idle (void) {
 
-	ServerTest *server = server_test_create (NULL, NULL);
+	Http2Settings settings;
+	server_test_settings (&settings);
+	settings.goaway_timeout = 0;
+
+	ServerTest *server = server_test_create (&settings, NULL);
 	http_cerver_set_keep_alive_timeout_milliseconds (server->http_cerver, SERVER_TEST_IDLE_TIMEOUT);
 	server_test_run (server);
 

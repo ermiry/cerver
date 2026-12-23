@@ -269,6 +269,19 @@ struct Http2Stream {
 
 };
 
+// how a connection without errors ends (RFC 9113 section 6.8)
+typedef enum Http2Drain {
+
+	HTTP2_DRAIN_NONE			= 0,
+
+	// its client was told that the connection ends, and the streams that it opened before it knew are taken
+	HTTP2_DRAIN_ANNOUNCED		= 1,
+
+	// its client knows its last stream, and no more are taken
+	HTTP2_DRAIN_LAST			= 2
+
+} Http2Drain;
+
 struct Http2Connection {
 
 	CerverReceive *cr;
@@ -308,6 +321,9 @@ struct Http2Connection {
 	unsigned int n_counted;
 	unsigned int n_jobs;
 	u32 last_stream_id;
+
+	// the one of the last GOAWAY that was sent, that never grows
+	u32 goaway_stream_id;
 
 	// the streams that have a WebSocket (RFC 8441)
 	Http2Stream *tunnels;
@@ -365,7 +381,11 @@ struct Http2Connection {
 
 	// no more streams are taken, and the connection ends with the ones that it has
 	bool closing;
-	bool goaway_sent;
+
+	// the GOAWAY that its client has, when the last one leaves without the answer of the client, and that answer
+	Http2Drain drain;
+	double drain_deadline;
+	bool drain_acknowledged;
 
 	// the connection is over: its streams are cancelled; read with __atomic
 	bool ended;
@@ -591,7 +611,12 @@ CERVER_HIDDEN u8 http2_connection_send_word (
 	Http2Connection *connection, const u8 type, const u32 stream_id, const u32 value
 );
 
-CERVER_HIDDEN u8 http2_connection_send_goaway (Http2Connection *connection, const Http2Error error);
+// the GOAWAY after which no stream is taken
+CERVER_HIDDEN void http2_connection_send_last_goaway (Http2Connection *connection, const Http2Error error);
+
+// a connection that ends takes the streams that its client opened before it knew: until it answers the PING, or
+// until the time of the settings
+CERVER_HIDDEN void http2_connection_drain (Http2Connection *connection, const double now);
 
 CERVER_HIDDEN u8 http2_connection_send_settings (Http2Connection *connection);
 

@@ -1501,7 +1501,10 @@ static bool http2_connection_is_busy (Http2Connection *connection) {
 
 	(void) pthread_mutex_lock (&connection->mutex);
 
-	const bool busy = connection->n_waiting || (connection->block_expected && !connection->closing);
+	// the client of a connection of a loop that stops can still open streams, until its last GOAWAY
+	const bool takes = !connection->closing
+		&& (connection->block_expected || __atomic_load_n (&connection->loop->stopping, __ATOMIC_ACQUIRE));
+	const bool busy = connection->n_waiting || takes;
 
 	(void) pthread_mutex_unlock (&connection->mutex);
 
@@ -1557,8 +1560,8 @@ static void http2_loop_end (Http2Connection *connection, const bool present) {
 	// one that already waits for its client to leave was counted
 	if (connection->loop_state == HTTP2_LOOP_STATE_OPEN) http2_connection_count_error (connection);
 
-	if (present && (!connection->goaway_sent || (connection->error != HTTP2_ERROR_NO_ERROR))) {
-		(void) http2_connection_send_goaway (connection, connection->error);
+	if (present && ((connection->drain != HTTP2_DRAIN_LAST) || (connection->error != HTTP2_ERROR_NO_ERROR))) {
+		http2_connection_send_last_goaway (connection, connection->error);
 	}
 
 	(void) pthread_mutex_lock (&connection->mutex);
@@ -1796,7 +1799,27 @@ static void http2_loop_close (Http2Connection *connection) {
 
 	(void) pthread_mutex_unlock (&connection->mutex);
 
-	if (announce) (void) http2_connection_send_goaway (connection, HTTP2_ERROR_NO_ERROR);
+	if (announce) http2_connection_send_last_goaway (connection, HTTP2_ERROR_NO_ERROR);
+
+}
+
+// a connection that ends tells its client before it takes no more streams
+static void http2_loop_drain (Http2Connection *connection) {
+
+	http2_connection_drain (connection, http2_time ());
+
+	if (connection->drain == HTTP2_DRAIN_ANNOUNCED) {
+		(void) pthread_mutex_lock (&connection->mutex);
+		http2_loop_deadline_add (connection, connection->drain_deadline);
+		(void) pthread_mutex_unlock (&connection->mutex);
+	}
+
+}
+
+// an idle connection whose client was not told yet that it ends
+static bool http2_loop_can_expire (const Http2Connection *connection) {
+
+	return connection->idle && !connection->closing && (connection->drain == HTTP2_DRAIN_NONE);
 
 }
 
@@ -1809,6 +1832,18 @@ static void http2_loop_check (Http2Connection *connection) {
 	if (http2_connection_is_broken (connection)) http2_loop_end (connection, false);
 
 	else if (connection->error != HTTP2_ERROR_NO_ERROR) http2_loop_end (connection, true);
+
+}
+
+// the last GOAWAY follows the answer of the client, before the output is written: nothing else may write it
+static void http2_loop_check_drain (Http2Connection *connection) {
+
+	if (
+		(connection->loop_state == HTTP2_LOOP_STATE_OPEN)
+		&& (connection->drain == HTTP2_DRAIN_ANNOUNCED) && connection->drain_acknowledged
+	) {
+		http2_loop_drain (connection);
+	}
 
 }
 
@@ -1856,7 +1891,10 @@ static void http2_loop_unwatched (Http2Connection *connection) {
 // the poller can still have a report of a connection that ended, so its memory is released by a task of the loop
 static void http2_loop_update (Http2Connection *connection) {
 
-	if (connection->loop_state == HTTP2_LOOP_STATE_OPEN) http2_loop_check (connection);
+	if (connection->loop_state == HTTP2_LOOP_STATE_OPEN) {
+		http2_loop_check (connection);
+		http2_loop_check_drain (connection);
+	}
 
 	http2_loop_pump (connection);
 
@@ -2042,8 +2080,12 @@ static void http2_loop_expire_connection (Http2Connection *connection, const dou
 			connection->error = HTTP2_ERROR_CANCEL;
 		}
 
-		else if (connection->idle && (now >= http2_loop_idle_deadline (connection))) {
-			http2_loop_close (connection);
+		else if ((connection->drain == HTTP2_DRAIN_ANNOUNCED) && (now >= connection->drain_deadline)) {
+			http2_loop_drain (connection);
+		}
+
+		else if (http2_loop_can_expire (connection) && (now >= http2_loop_idle_deadline (connection))) {
+			http2_loop_drain (connection);
 		}
 	}
 
@@ -2083,7 +2125,9 @@ static void http2_loop_deadlines (Http2Connection *connection) {
 
 	if (!connection->settings_acknowledged) http2_loop_deadline_add (connection, connection->settings_deadline);
 
-	if (connection->idle && !connection->closing) {
+	if (connection->drain == HTTP2_DRAIN_ANNOUNCED) http2_loop_deadline_add (connection, connection->drain_deadline);
+
+	if (http2_loop_can_expire (connection)) {
 		http2_loop_deadline_add (connection, http2_loop_idle_deadline (connection));
 	}
 
@@ -2155,13 +2199,17 @@ static void http2_loop_stop_connection (Http2Connection *connection) {
 
 	const bool rejects = connection->pending && http2_loop_is_rejecting (connection);
 
-	if ((connection->loop_state == HTTP2_LOOP_STATE_OPEN) && (!connection->closing || rejects)) {
-		http2_loop_close (connection);
+	const bool drains = !connection->closing
+		&& ((connection->drain == HTTP2_DRAIN_NONE) || http2_loop_is_rejecting (connection));
 
+	if ((connection->loop_state == HTTP2_LOOP_STATE_OPEN) && (drains || rejects)) {
+		if (drains) http2_loop_drain (connection);
 		if (rejects) http2_loop_reject (connection);
-
 		http2_loop_update (connection);
 	}
+
+	// it was already ending when its loop stopped, and its client can still open streams
+	else if (!connection->pending) http2_loop_count (connection);
 
 	// the time of the drain is over: a handler that works has the grace of the cerver, and a client does not
 	if (http_cerver_drain_is_expired (connection->http_cerver) && http2_loop_waits_client (connection)) {
