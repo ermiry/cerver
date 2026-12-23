@@ -8,6 +8,7 @@
 
 #include <poll.h>
 #include <pthread.h>
+#include <sched.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <sys/resource.h>
@@ -23,12 +24,19 @@
 #include <cerver/core/end.h>
 #include <cerver/core/listener.h>
 #include <cerver/core/start.h>
+#include "cerver/events/internal.h"
+#include <cerver/network/socket.h>
+
+#include <cerver/threads/thpool.h>
 
 #include <cerver/http/core/handler.h>
 #include <cerver/http/core/http.h>
+#include "cerver/http/core/internal.h"
 #include <cerver/http/core/limits.h>
+#include <cerver/http/core/pool.h>
 #include <cerver/http/core/routes.h>
 #include <cerver/http/core/settings.h>
+#include "cerver/http/http2/connection.h"
 #include <cerver/http/http2/frame.h>
 #include <cerver/http/http2/hpack.h>
 #include <cerver/http/http2/http2.h>
@@ -57,6 +65,54 @@
 #define SERVER_TEST_PORT_BASE				((1 << 13) + (1 << 12) + (1 << 10))
 
 #define SERVER_TEST_THREADS					4
+
+// the event loops of the cervers that have more than one
+#define SERVER_TEST_IO_THREADS				4
+
+// the clients that never open their windows, more than the threads of the pool, and the streams of each one
+#define SERVER_TEST_HELD_CLIENTS			(SERVER_TEST_THREADS * 2)
+#define SERVER_TEST_HELD_STREAMS			(1 << 3)
+
+// the milliseconds of a send to a client that does not take it
+#define SERVER_TEST_SEND_TIMEOUT			(1 << 9)
+
+// the seconds that a request waits for a place in the pool
+#define SERVER_TEST_POOL_WAIT				1
+
+// the milliseconds that a connection waits for its next request, and the ones that wait together
+#define SERVER_TEST_IDLE_TIMEOUT			(1 << 9)
+#define SERVER_TEST_IDLE_CLIENTS			3
+
+// the most connections of a cerver that is at its limit
+#define SERVER_TEST_MAX_CONNECTIONS			2
+
+// the requests of a pool, one more than its part for a connection
+#define SERVER_TEST_POOL_STREAMS			3
+
+// the bodies that are uploaded at once, the bytes of each one and of the pieces that take turns, and the limit of
+// what their connection keeps
+#define SERVER_TEST_UPLOADS					8
+#define SERVER_TEST_UPLOAD_SIZE				(1 << 18)
+#define SERVER_TEST_UPLOAD_PIECE			(1 << 13)
+#define SERVER_TEST_BUFFERED				(1 << 18)
+
+// the milliseconds of an upload that does not go on
+#define SERVER_TEST_UPLOAD_TIMEOUT			(1 << 11)
+
+// the milliseconds that the client waits for a frame between its pieces
+#define SERVER_TEST_UPLOAD_WAIT				(1 << 3)
+
+// a limit that one piece fills, and that piece: more than a half of the window of its stream
+#define SERVER_TEST_BUFFERED_SMALL			((1 << 15) + (1 << 13))
+#define SERVER_TEST_BUFFERED_PIECE			((1 << 15) + (1 << 13))
+
+// the milliseconds that a header block has, the blocks that take longer than it together, and the bytes of two pieces
+#define SERVER_TEST_BLOCK_TIMEOUT			(1 << 9)
+#define SERVER_TEST_BLOCK_STREAMS			4
+#define SERVER_TEST_BLOCK_BYTES				(1 << 9)
+
+// the microseconds of a millisecond
+#define SERVER_TEST_MICROSECONDS			1000
 
 // a guard for a test that hangs
 #define SERVER_TEST_ALARM					(1 << 9)
@@ -221,6 +277,8 @@ static const char *server_test_http1_pieces_chunked = {
 };
 static const char *server_test_http1_pieces_plain = { "5|560|0|0|1" };
 static const char *server_test_http1_pieces_trailer = { "5|560|0|1|1" };
+static const char *server_test_http1_whole_plain = { "5|560|1|0|0" };
+static const char *server_test_http1_whole_trailer = { "5|560|1|1|0" };
 
 // the body of a request of HTTP/1.1 that arrives after its headers, in several pieces, larger than the buffer
 // of its reader and than what a connection receives at once
@@ -278,6 +336,25 @@ static const char *server_test_small_length = { "3" };
 
 // the windows that the client opens after it held a response
 #define SERVER_TEST_OPEN_WINDOW				((1 << 18) + (1 << 16))
+
+// the data that an output takes before it is written
+#define SERVER_TEST_EXACT_SIZE				(1 << 18)
+#define SERVER_TEST_EXACT_TIMEOUT			(1 << 10)
+
+// the connections that fill the threads of the pool with their requests, and the ones that fill its queue
+#define SERVER_TEST_HEAD_THREADS			(SERVER_TEST_THREADS / SERVER_TEST_MAX_RUNNING)
+#define SERVER_TEST_HEAD_CLIENTS			(SERVER_TEST_HEAD_THREADS * 3)
+#define SERVER_TEST_HEAD_QUEUE				((SERVER_TEST_HEAD_CLIENTS - SERVER_TEST_HEAD_THREADS) * SERVER_TEST_MAX_RUNNING)
+
+// a socket that does not take an output at once
+#define SERVER_TEST_SMALL_BUFFER			(1 << 12)
+
+// more than a tick of the timers of a loop, in milliseconds
+#define SERVER_TEST_LATE_STEP				(EVENT_WHEEL_TICK + (1u << 5))
+
+// a client whose windows never keep a response, and more of them than what its socket takes
+#define SERVER_TEST_STUCK_WINDOW			((1u << 30) - 1)
+#define SERVER_TEST_STUCK_STREAMS			(1u << 6)
 #define SERVER_TEST_SMALL_WINDOW			(1 << 10)
 
 // a max frame size of the client larger than the default one
@@ -416,6 +493,10 @@ static const char *server_test_connection_fields[] = {
 
 static u16 server_test_port = SERVER_TEST_PORT_BASE;
 
+// how the cervers of the tests handle their connections
+static CerverHandlerType server_test_handler_type = CERVER_HANDLER_TYPE_THREADS;
+static unsigned int server_test_io_threads = 0;
+
 static u8 *server_test_large = NULL;
 
 typedef struct ServerTest {
@@ -490,6 +571,11 @@ static unsigned int server_gone_started = 0;
 static unsigned int server_gone_seen = 0;
 static unsigned int server_watch_gone = 0;
 
+// the handlers of the counted large response that started and that ended, and the ones whose response failed
+static unsigned int server_large_started = 0;
+static unsigned int server_large_ended = 0;
+static unsigned int server_large_failed = 0;
+
 // the ends of a stream with trailers that failed
 static unsigned int server_trailers_failed = 0;
 
@@ -502,6 +588,10 @@ static void server_counters_reset (void) {
 	__atomic_store_n (&server_gone_started, 0, __ATOMIC_SEQ_CST);
 	__atomic_store_n (&server_gone_seen, 0, __ATOMIC_SEQ_CST);
 	__atomic_store_n (&server_watch_gone, 0, __ATOMIC_SEQ_CST);
+
+	__atomic_store_n (&server_large_started, 0, __ATOMIC_SEQ_CST);
+	__atomic_store_n (&server_large_ended, 0, __ATOMIC_SEQ_CST);
+	__atomic_store_n (&server_large_failed, 0, __ATOMIC_SEQ_CST);
 
 	__atomic_store_n (&server_trailers_failed, 0, __ATOMIC_SEQ_CST);
 
@@ -743,6 +833,15 @@ static void server_test_pieces_handler (
 		total += (size_t) bytes;
 	}
 
+	// a connection that can not give the body by pieces has it in memory
+	const String *body = http_request_get_body (request);
+	if ((bytes < 0) && !http_request_body_is_streaming (request) && body) {
+		for (unsigned int index = 0; index < body->len; index++) sum += (u8) body->str[index];
+
+		total = body->len;
+		bytes = 0;
+	}
+
 	if (bytes < 0) {
 		test_counter_add (&server_pieces_failed);
 		return;
@@ -769,6 +868,23 @@ static void server_test_large_handler (
 	(void) request;
 
 	(void) http_response_render_text (http_receive, HTTP_STATUS_OK, (const char *) server_test_large, SERVER_TEST_LARGE_SIZE);
+
+}
+
+// GET /counted, the large response of a handler that counts its start, its end and its failure
+static void server_test_counted_handler (
+	const HttpReceive *http_receive, const HttpRequest *request
+) {
+
+	(void) request;
+
+	test_counter_add (&server_large_started);
+
+	if (http_response_render_text (http_receive, HTTP_STATUS_OK, (const char *) server_test_large, SERVER_TEST_LARGE_SIZE)) {
+		test_counter_add (&server_large_failed);
+	}
+
+	test_counter_add (&server_large_ended);
 
 }
 
@@ -1076,6 +1192,8 @@ static void server_test_routes (HttpCerver *http_cerver) {
 
 	http_cerver_route_register (http_cerver, http_route_create (REQUEST_METHOD_GET, "json", server_test_json_handler));
 	http_cerver_route_register (http_cerver, http_route_create (REQUEST_METHOD_POST, "echo", server_test_echo_handler));
+	http_cerver_route_register (http_cerver, http_route_create (REQUEST_METHOD_POST, "upload", server_test_json_handler));
+	http_cerver_route_register (http_cerver, http_route_create (REQUEST_METHOD_POST, "upload-queue", server_test_queue_handler));
 	http_cerver_route_register (http_cerver, http_route_create (REQUEST_METHOD_POST, "described", server_test_described_handler));
 	http_cerver_route_register (http_cerver, http_route_create (REQUEST_METHOD_GET, "file", server_test_file_handler));
 	http_cerver_route_register (http_cerver, http_route_create (REQUEST_METHOD_GET, "status", server_test_status_handler));
@@ -1089,6 +1207,7 @@ static void server_test_routes (HttpCerver *http_cerver) {
 	test_check_ptr (zip);
 	http_endpoint_set_compression (zip, true);
 	http_cerver_route_register (http_cerver, http_route_create (REQUEST_METHOD_GET, "large", server_test_large_handler));
+	http_cerver_route_register (http_cerver, http_route_create (REQUEST_METHOD_GET, "counted", server_test_counted_handler));
 	http_cerver_route_register (http_cerver, http_route_create (REQUEST_METHOD_GET, "block", server_test_block_handler));
 	http_cerver_route_register (http_cerver, http_route_create (REQUEST_METHOD_GET, "stream", server_test_stream_handler));
 	http_cerver_route_register (http_cerver, http_route_create (REQUEST_METHOD_GET, "queue", server_test_queue_handler));
@@ -1127,6 +1246,7 @@ static Cerver *server_test_cerver (const u16 port, const CerverHandlerType handl
 	cerver_set_reusable_address_flags (cerver, true);
 	test_check_unsigned_eq (cerver_set_bind_address (cerver, test_address ()), 0, NULL);
 	cerver_set_thpool_n_threads (cerver, SERVER_TEST_THREADS);
+	if (server_test_io_threads) cerver_set_io_threads (cerver, server_test_io_threads);
 
 	HttpCerver *http_cerver = (HttpCerver *) cerver->cerver_data;
 
@@ -1147,7 +1267,7 @@ static ServerTest *server_test_create (const Http2Settings *settings, TlsSetting
 	server->fds = raw_open_fds ();
 	server->port = server_test_port++;
 
-	server->cerver = server_test_cerver (server->port, CERVER_HANDLER_TYPE_THREADS, true);
+	server->cerver = server_test_cerver (server->port, server_test_handler_type, true);
 	server->http_cerver = (HttpCerver *) server->cerver->cerver_data;
 
 	if (settings) test_check_unsigned_eq (http_cerver_set_http2_settings (server->http_cerver, settings), 0, NULL);
@@ -1506,7 +1626,11 @@ static void test_server_start (void) {
 		HTTP2_FRAME_DEFAULT_MAX_SIZE, HTTP2_DEFAULT_MAX_HEADER_LIST_SIZE, 1, 1
 	};
 
-	test_check_unsigned_eq (client.n_settings, sizeof (ids) / sizeof (ids[0]), NULL);
+	// the last one is not sent by an event loop
+	const unsigned int n_ids = sizeof (ids) / sizeof (ids[0]);
+	const unsigned int n_expected = (server_test_handler_type == CERVER_HANDLER_TYPE_EVENTS) ? (n_ids - 1) : n_ids;
+
+	test_check_unsigned_eq (client.n_settings, n_expected, NULL);
 	for (unsigned int index = 0; index < client.n_settings; index++) {
 		test_check_unsigned_eq (client.setting_ids[index], ids[index], NULL);
 		test_check_unsigned_eq (client.setting_values[index], values[index], NULL);
@@ -3550,16 +3674,22 @@ static void test_server_body_drain (void) {
 	http2_client_close (&client);
 	server_test_check_fds (server);
 
-	server = server_test_drain_start ();
+	unsigned int failed = 1;
 
-	const int fd = raw_connect (server->port);
-	raw_send (fd, server_test_http1_unfinished, strlen (server_test_http1_unfinished));
-	test_check_unsigned_eq (test_wait_counter (&server_pieces_reading, 2, TEST_WAIT_SECONDS), 2, NULL);
+	// an event loop gives the body of a request of HTTP/1.1 whole
+	if (server_test_handler_type != CERVER_HANDLER_TYPE_EVENTS) {
+		server = server_test_drain_start ();
 
-	server_test_drain_end (server, 2);
+		const int fd = raw_connect (server->port);
+		raw_send (fd, server_test_http1_unfinished, strlen (server_test_http1_unfinished));
+		test_check_unsigned_eq (test_wait_counter (&server_pieces_reading, 2, TEST_WAIT_SECONDS), 2, NULL);
 
-	(void) close (fd);
-	server_test_check_fds (server);
+		failed += 1;
+		server_test_drain_end (server, failed);
+
+		(void) close (fd);
+		server_test_check_fds (server);
+	}
 
 	// and the handler of a response that waits for the window of its stream, that its client does not open
 	server = server_test_drain_start ();
@@ -3567,7 +3697,7 @@ static void test_server_body_drain (void) {
 	server_test_cut_connect (&client, server);
 	server_test_cut_request (&client, 1, server_test_cut_paths[0]);
 
-	server_test_drain_end (server, 2);
+	server_test_drain_end (server, failed);
 
 	http2_client_close (&client);
 	server_test_check_fds (server);
@@ -3740,6 +3870,9 @@ static void server_test_http1_trailers_check (const u16 port) {
 // limit of its endpoint; and a handler that answers before the end of the body, that closes its connection
 static void test_server_body_pieces_http1 (void) {
 
+	// an event loop gives the body whole
+	if (server_test_handler_type == CERVER_HANDLER_TYPE_EVENTS) return;
+
 	// a cerver whose connections have a thread only keeps them when it is told to
 	ServerTest *server = server_test_create (NULL, NULL);
 	http_cerver_set_keep_alive (server->http_cerver, true);
@@ -3856,8 +3989,16 @@ static void test_server_body_pieces (void) {
 	http2_client_close (&client);
 
 	// the body of a request of HTTP/1.1, with its length and in chunks with a trailer
-	server_test_check_http1_pieces (server->port, server_test_http1_pieces_length, server_test_http1_pieces_plain);
-	server_test_check_http1_pieces (server->port, server_test_http1_pieces_chunked, server_test_http1_pieces_trailer);
+	// an event loop gives it whole, in memory
+	const bool events = (server_test_handler_type == CERVER_HANDLER_TYPE_EVENTS);
+
+	server_test_check_http1_pieces (
+		server->port, server_test_http1_pieces_length, events ? server_test_http1_whole_plain : server_test_http1_pieces_plain
+	);
+
+	server_test_check_http1_pieces (
+		server->port, server_test_http1_pieces_chunked, events ? server_test_http1_whole_trailer : server_test_http1_pieces_trailer
+	);
 
 	server_test_stop (server);
 
@@ -4667,8 +4808,8 @@ static void server_test_listeners (const TestCertificates *certificates) {
 // the cervers that can not serve what they were asked for do not start
 static void test_server_start_guards (void) {
 
-	// HTTP/2 is only served by the threads of a cerver
-	server_test_check_start_fails (server_test_cerver (server_test_port++, CERVER_HANDLER_TYPE_EVENTS, true));
+	// a cerver that polls its connections does not serve HTTP/2
+	server_test_check_start_fails (server_test_cerver (server_test_port++, CERVER_HANDLER_TYPE_POLL, true));
 
 	TestCertificates certificates;
 	test_certificates_create (&certificates);
@@ -4678,7 +4819,7 @@ static void test_server_start_guards (void) {
 	server_test_listeners_routes (&certificates);
 
 	// h2 in the own ALPN of a cerver that does not serve HTTP/2
-	Cerver *cerver = server_test_cerver (server_test_port++, CERVER_HANDLER_TYPE_THREADS, false);
+	Cerver *cerver = server_test_cerver (server_test_port++, server_test_handler_type, false);
 	TlsSettings *settings = server_test_tls_settings (&certificates);
 	test_check_unsigned_eq (tls_settings_set_alpn (settings, server_test_own_alpn), 0, NULL);
 	test_check_unsigned_eq (cerver_set_tls (cerver, settings), 0, NULL);
@@ -5215,20 +5356,16 @@ static void test_server_tunnel_connection_end (void) {
 
 #pragma endregion
 
-void http2_tests_server (void) {
+// the tests of a cerver that handles its connections with a model: a thread for each one, or event loops
+static void server_tests_model (const CerverHandlerType handler_type, const unsigned int io_threads) {
 
-	(void) printf ("Testing HTTP/2 server...\n");
+	server_test_handler_type = handler_type;
+	server_test_io_threads = io_threads;
+
+	(void) printf ("%s - %u I/O threads\n", cerver_handler_type_to_string (handler_type), io_threads);
 
 	(void) alarm (SERVER_TEST_ALARM * test_time_scale ());
 
-	server_test_large = server_test_body (SERVER_TEST_LARGE_SIZE);
-
-	// the handler keeps a fd for EMFILE from its first cerver until the process ends
-	ServerTest *warm = server_test_start (NULL);
-	server_test_end (warm);
-	free (warm);
-
-	test_run (test_server_uninitialized);
 	test_run (test_server_start);
 	test_run (test_server_no_delay);
 	test_run (test_server_requests);
@@ -5251,8 +5388,6 @@ void http2_tests_server (void) {
 	test_run (test_server_start_guards);
 	test_run (test_server_queue);
 	test_run (test_server_queue_reset);
-	test_run (test_server_queue_timeout);
-	test_run (test_server_queue_timeouts);
 	test_run (test_server_queue_limit);
 	test_run (test_server_table_size);
 	test_run (test_server_request_trailers);
@@ -5270,6 +5405,24 @@ void http2_tests_server (void) {
 	test_run (test_server_heads);
 	test_run (test_server_response_guards);
 	test_run (test_server_response_cut);
+
+	(void) alarm (0);
+
+	server_test_handler_type = CERVER_HANDLER_TYPE_THREADS;
+	server_test_io_threads = 0;
+
+}
+
+// what only the thread of a connection does: it refuses the requests that waited too long for their turn, and it
+// has the WebSockets of its streams
+static void server_tests_threads (void) {
+
+	(void) printf ("Threads only\n");
+
+	(void) alarm (SERVER_TEST_ALARM * test_time_scale ());
+
+	test_run (test_server_queue_timeout);
+	test_run (test_server_queue_timeouts);
 	test_run (test_server_tunnel_settings);
 	test_run (test_server_tunnel_echo);
 	test_run (test_server_tunnel_flow);
@@ -5282,10 +5435,31 @@ void http2_tests_server (void) {
 	test_run (test_server_tunnel_early_limit);
 	test_run (test_server_tunnel_connection_end);
 
+	(void) alarm (0);
+
+}
+
+void http2_tests_server (void) {
+
+	(void) printf ("Testing HTTP/2 server...\n");
+
+	server_test_large = server_test_body (SERVER_TEST_LARGE_SIZE);
+
+	// the handler keeps a fd for EMFILE from its first cerver until the process ends
+	ServerTest *warm = server_test_start (NULL);
+	server_test_end (warm);
+	free (warm);
+
+	test_run (test_server_uninitialized);
+
+	server_tests_model (CERVER_HANDLER_TYPE_THREADS, 0);
+	server_tests_threads ();
+
+	server_tests_model (CERVER_HANDLER_TYPE_EVENTS, 1);
+	server_tests_model (CERVER_HANDLER_TYPE_EVENTS, SERVER_TEST_IO_THREADS);
+
 	free (server_test_large);
 	server_test_large = NULL;
-
-	(void) alarm (0);
 
 	(void) printf ("Done!\n");
 
