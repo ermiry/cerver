@@ -5,7 +5,7 @@ IMAGE=${IMAGE:-ermiry/cerver:test}
 BUILD=${BUILD:-1}
 
 NGINX_IMAGES=(${NGINX_IMAGES:-nginx:1.31.6-alpine nginx:1.30.6-alpine})
-CONFIGS=(${CONFIGS:-direct services pair restart})
+CONFIGS=(${CONFIGS:-direct services pair restart http2})
 HANDLERS=(${HANDLERS:-threads events keep})
 
 PROJECT=${PROJECT:-cerver-nginx}
@@ -23,6 +23,7 @@ ROUNDS=3
 PAUSE_SECONDS=10
 
 METRICS_PATH=/features/cerver/metrics
+HTTP2_METRIC=cerver_http2_streams_total
 REUSED_METRIC=cerver_http_reused_connections_total
 REUSED_MINIMUM_PERCENT=90
 REUSED_MINIMUM_PERCENT_THREADS=1
@@ -170,7 +171,15 @@ nginx_config_file () {
 		services) echo "services.conf" ;;
 		pair) echo "pair.conf" ;;
 		restart) echo "restart.conf" ;;
+		http2) echo "http2.conf" ;;
 		*) echo "nginx.conf" ;;
+	esac
+}
+
+nginx_config_http2 () {
+	case "$1" in
+		http2) echo "1" ;;
+		*) echo "" ;;
 	esac
 }
 
@@ -252,6 +261,22 @@ nginx_direct () {
 	return $failed
 }
 
+# nginx speaks HTTP/2 with the cerver: every request of the load is a stream
+nginx_http2 () {
+	local failed=0
+	local requests=$(( THREADS * REQUESTS_PER_THREAD * ROUNDS * ${#PATHS_UNDER_TEST[@]} ))
+
+	nginx_features || { echo "$NGINX_IMAGE: the features client failed over HTTP/2"; failed=1; }
+
+	nginx_load || failed=1
+
+	local streams=$(nginx_metric $HTTP2_METRIC)
+	echo "$NGINX_IMAGE: $streams streams of HTTP/2, the load sent $requests"
+	[[ "$streams" =~ ^[0-9]+$ ]] && [ "$streams" -ge "$requests" ] || failed=1
+
+	return $failed
+}
+
 nginx_run () {
 	local failed=0
 
@@ -260,6 +285,7 @@ nginx_run () {
 	export IMAGE NGINX_IMAGE
 	export CERVER_TEST_HANDLER="$(nginx_handler_type "$HANDLER")"
 	export CERVER_TEST_KEEP_ALIVE="$(nginx_handler_keep_alive "$HANDLER")"
+	export CERVER_TEST_HTTP2="$(nginx_config_http2 "$CONFIG")"
 	export NGINX_CONF="$(nginx_config_file "$CONFIG")"
 	export COMPOSE_PROFILES="$(nginx_config_profiles "$CONFIG")"
 
@@ -273,6 +299,9 @@ nginx_run () {
 		direct)
 			nginx_direct || failed=1
 			nginx_disconnect || { echo "$NGINX_IMAGE - $CONFIG: the disconnect client failed"; failed=1; }
+			;;
+		http2)
+			nginx_http2 || { echo "$NGINX_IMAGE - $CONFIG: the cerver behind HTTP/2 failed"; failed=1; }
 			;;
 		restart)
 			nginx_restart || { echo "$NGINX_IMAGE - $CONFIG: a request failed while the cervers restarted"; failed=1; }

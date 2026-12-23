@@ -11,7 +11,7 @@ FROM gcc:16.2
 ARG SANITIZER=''
 ARG WERROR=1
 
-RUN apt-get update && apt-get install -y libssl-dev libcurl4-openssl-dev zlib1g-dev curl openssl nghttp2-client python3 python3-h2 && apt-get clean
+RUN apt-get update && apt-get install -y libssl-dev libcurl4-openssl-dev zlib1g-dev curl openssl nghttp2-client nghttp2-proxy python3 python3-h2 && apt-get clean
 
 COPY --from=h2spec /opt/h2spec/bin/h2spec /usr/local/bin/h2spec
 

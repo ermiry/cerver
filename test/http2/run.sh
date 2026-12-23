@@ -3,6 +3,7 @@
 SERVER=${SERVER:-./examples/bin/web/http2}
 HOST=${HOST:-127.0.0.1}
 PORT=${PORT:-8080}
+PROXY_PORT=${PROXY_PORT:-8090}
 MODES=(${MODES:-plain tls})
 HANDLERS=(${HANDLERS:-threads events})
 SECTIONS=(${SECTIONS:-generic hpack http2})
@@ -37,6 +38,7 @@ PREFACE='PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\x00\x00\x00\x04\x00\x00\x00\x00\x00'
 export LD_LIBRARY_PATH=${LD_LIBRARY_PATH:-./bin}
 
 SERVER_PID=""
+PROXY_PID=""
 FAILURES=()
 WORK=""
 
@@ -247,6 +249,41 @@ check_nghttp () {
 	verdict $? "nghttp $STREAMS concurrent streams on one connection ($completed answered with 200)"
 }
 
+# the streams of the clients of nghttpx share its connections with the server
+check_proxy () {
+	local output="$REPORTS/nghttpx-$HANDLER-$MODE.txt"
+	local backend="$HOST,$PORT;;proto=h2"
+	if [ "$MODE" = "tls" ]; then backend="$backend;tls"; fi
+
+	nghttpx --conf=/dev/null --workers=1 --insecure \
+		--frontend="$HOST,$PROXY_PORT;no-tls" --backend="$backend" > "$output" 2>&1 &
+	PROXY_PID=$!
+
+	local url="http://$HOST:$PROXY_PORT" answer="" attempt
+	for attempt in $(seq 1 "$WAIT_SECONDS"); do
+		answer=$(curl -s --http2-prior-knowledge --max-time "$CURL_SECONDS" -o /dev/null -w '%{http_code}' "$url/json")
+		if [ "$answer" = "200" ]; then break; fi
+		sleep 1
+	done
+	[ "$answer" = "200" ]
+	verdict $? "GET /json behind nghttpx ($answer)"
+
+	curl -s --max-time "$CURL_SECONDS" -o "$WORK/proxy-large" "$url/large" && cmp -s "$WORK/proxy-large" "$WORK/large"
+	verdict $? "GET /large behind nghttpx is byte by byte"
+
+	curl -s --max-time "$CURL_SECONDS" -o "$WORK/proxy-echo" -H 'Content-Type: application/octet-stream' \
+		--data-binary @"$WORK/echo" "$url/echo" && cmp -s "$WORK/proxy-echo" "$WORK/echo"
+	verdict $? "POST /echo behind nghttpx is answered byte by byte"
+
+	h2load -n "$REQUESTS" -c "$CLIENTS" -m "$STREAMS" "$url/" > "$output.load" 2>&1
+	grep -q "status codes: $REQUESTS 2xx" "$output.load"
+	verdict $? "h2load behind nghttpx: $(grep -E '^requests:' "$output.load")"
+
+	kill -TERM "$PROXY_PID" 2> /dev/null
+	wait "$PROXY_PID" 2> /dev/null
+	PROXY_PID=""
+}
+
 probe_continue () {
 	local answer
 	answer=$(h2curl -o "$WORK/continue-answer" -w '%{http_code}' -H 'Expect: 100-continue' \
@@ -371,6 +408,7 @@ run_mode () {
 	check_large
 	check_h2load
 	check_nghttp
+	check_proxy
 
 	probe_continue
 	probe_head
@@ -385,6 +423,7 @@ run_mode () {
 }
 
 cleanup () {
+	if [ -n "$PROXY_PID" ]; then kill -KILL "$PROXY_PID" 2> /dev/null; fi
 	if [ -n "$SERVER_PID" ]; then kill -KILL "$SERVER_PID" 2> /dev/null; fi
 	if [ -n "$WORK" ]; then rm -rf "$WORK"; fi
 }

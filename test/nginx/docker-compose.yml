@@ -7,6 +7,7 @@ services:
       CERVER_TEST_ADDRESS: "::"
       CERVER_TEST_HANDLER: ${CERVER_TEST_HANDLER:-threads}
       CERVER_TEST_KEEP_ALIVE: ${CERVER_TEST_KEEP_ALIVE:-}
+      CERVER_TEST_HTTP2: ${CERVER_TEST_HTTP2:-}
     sysctls:
       net.ipv6.conf.all.disable_ipv6: 0
 
