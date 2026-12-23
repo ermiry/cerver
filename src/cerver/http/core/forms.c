@@ -929,15 +929,21 @@ int http_receive_handle_mpart_body (
 
 	if (http_receive_check_body_size (http_receive, length)) return HTTP_RECEIVE_PARSER_STOP;
 
+	return http_receive_parser_result (http_receive_parts_execute (http_receive, at, length));
+
+}
+
+int http_receive_parts_execute (
+	HttpReceive *http_receive, const char *at, const size_t length
+) {
+
 	const size_t parsed = multipart_parser_execute (
 		http_receive->mpart_parser, at, length
 	);
 
 	// a callback rejected the request, or the multi-part body is not valid
-	return http_receive_parser_result (
-		(parsed != length) ?
-			http_receive_reject (http_receive, bad_request_error, HTTP_RECEIVE_STATUS_PARSER_ERROR) : 0
-	);
+	return (parsed != length) ?
+		http_receive_reject (http_receive, bad_request_error, HTTP_RECEIVE_STATUS_PARSER_ERROR) : 0;
 
 }
 

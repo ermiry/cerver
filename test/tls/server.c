@@ -116,6 +116,14 @@
 
 #define SERVER_BODY_SIZE					(1 << 10)
 
+// a body in one record that arrives byte by byte, the milliseconds between them, and the ones of the timeout of its
+// request: all the record takes several times that timeout
+#define SERVER_DRIP_BODY					"0123456789012345678901234567890123456789012345678901234567890123"
+#define SERVER_DRIP_RECORD_SIZE				(1 << 8)
+#define SERVER_DRIP_MILLISECONDS			(1 << 6)
+#define SERVER_DRIP_TIMEOUT					(1 << 10)
+#define SERVER_PIECE_SIZE					1000
+
 #define SERVER_NAME_SIZE					(1 << 7)
 
 // the milliseconds that a reload waits for the files to settle
@@ -239,6 +247,22 @@ static void server_tracked_handler (const HttpReceive *receive, const HttpReques
 
 }
 
+// reads the body of its request by pieces and answers its bytes
+static void server_pieces (const HttpReceive *receive, const HttpRequest *request) {
+
+	char piece[SERVER_PIECE_SIZE];
+	size_t total = 0;
+
+	ssize_t bytes = 0;
+	while ((bytes = http_request_body_read ((HttpRequest *) request, piece, sizeof (piece))) > 0) total += (size_t) bytes;
+
+	char text[SERVER_BODY_SIZE];
+	(void) snprintf (text, sizeof (text), "%s %zu", http_request_body_is_streaming (request) ? "pieces" : "whole", total);
+
+	(void) http_response_json_msg_send (receive, bytes ? HTTP_STATUS_BAD_REQUEST : HTTP_STATUS_OK, text);
+
+}
+
 // nobody else reads the connection while its handler runs
 static void server_held_handler (const HttpReceive *receive, const HttpRequest *request) {
 
@@ -272,6 +296,9 @@ static void server_routes (HttpCerver *http_cerver) {
 	(void) http_group_get (root, "name", server_name);
 	(void) http_group_get (root, "certificate", server_certificate);
 	(void) http_group_get (root, "large", server_large_handler);
+
+	HttpEndpoint *pieces = http_group_post (root, "pieces", server_pieces);
+	http_endpoint_set_body_streaming (pieces, true);
 
 	HttpWebSocketHandlers socket_handlers;
 	(void) memset (&socket_handlers, 0, sizeof (HttpWebSocketHandlers));
@@ -1345,6 +1372,102 @@ static double server_records_limit (void) {
 
 }
 
+static void server_drip_send (const RawTls *raw, const unsigned char *bytes, const size_t length) {
+
+	test_check_true (send (SSL_get_fd (raw->ssl), bytes, length, MSG_NOSIGNAL) == (ssize_t) length);
+
+}
+
+// sends the head of a request, and gives the record of its body without sending it
+static size_t server_drip_start (RawTls *raw, unsigned char *record, const size_t size) {
+
+	static const char *head = { "POST /pieces HTTP/1.1\r\nHost: localhost\r\nContent-Length: 64\r\n\r\n" };
+
+	size_t written = 0;
+	test_check_int_eq (SSL_write_ex (raw->ssl, head, strlen (head), &written), 1, NULL);
+
+	BIO *output = BIO_new (BIO_s_mem ());
+	test_check_ptr (output);
+	SSL_set0_wbio (raw->ssl, output);
+
+	test_check_int_eq (SSL_write_ex (raw->ssl, SERVER_DRIP_BODY, strlen (SERVER_DRIP_BODY), &written), 1, NULL);
+
+	const int length = BIO_read (output, record, (int) size);
+	test_check_int_gt (length, (int) strlen (SERVER_DRIP_BODY));
+
+	return (size_t) length;
+
+}
+
+static void server_drip_tickets (const RawTls *raw) {
+
+	const int fd = SSL_get_fd (raw->ssl);
+	const int flags = fcntl (fd, F_GETFL);
+
+	(void) fcntl (fd, F_SETFL, flags | O_NONBLOCK);
+
+	char peeked = 0;
+	test_check_int_eq (SSL_peek (raw->ssl, &peeked, 1), -1, NULL);
+	ERR_clear_error ();
+
+	(void) fcntl (fd, F_SETFL, flags);
+
+}
+
+// a record of the body that arrives in two parts is waited for, and one whose bytes do not end has the time of a read
+static void test_server_pieces_record (const TestCertificates *certificates) {
+
+	TlsServer *server = (TlsServer *) calloc (1, sizeof (TlsServer));
+	test_check_ptr (server);
+
+	server->port = server_port++;
+	server->cerver = server_create (server->port, server_settings (certificates));
+	http_cerver_set_request_timeout_milliseconds ((HttpCerver *) server->cerver->cerver_data, test_milliseconds (SERVER_DRIP_TIMEOUT));
+
+	test_check_int_eq (pthread_create (&server->thread, NULL, server_thread, server), 0, NULL);
+	server_wait_listen (server->port);
+
+	const RawTlsOptions options = server_options (certificates);
+
+	unsigned char record[SERVER_DRIP_RECORD_SIZE];
+	char body[SERVER_BODY_SIZE] = { 0 };
+
+	RawTls *raw = raw_tls_connect (server->port, &options);
+	size_t length = server_drip_start (raw, record, sizeof (record));
+
+	server_drip_send (raw, record, length / 2);
+	(void) usleep ((useconds_t) (test_milliseconds (SERVER_DRIP_MILLISECONDS) * SERVER_MICROSECONDS_PER_MILLISECOND));
+	server_drip_send (raw, record + (length / 2), length - (length / 2));
+
+	test_check_unsigned_eq (raw_tls_response (raw, body, sizeof (body)), HTTP_STATUS_OK, NULL);
+	test_check_ptr (strstr (body, "pieces 64"));
+	raw_tls_close (raw);
+
+	raw = raw_tls_connect (server->port, &options);
+	length = server_drip_start (raw, record, sizeof (record));
+
+	// the last byte is never sent
+	struct pollfd descriptor = { SSL_get_fd (raw->ssl), POLLIN, 0 };
+
+	// the tickets of the session are read now: after them, only the response makes the socket readable
+	(void) poll (&descriptor, 1, (int) test_milliseconds (SERVER_DRIP_MILLISECONDS));
+	server_drip_tickets (raw);
+
+	bool answered = false;
+	for (size_t index = 0; (index < (length - 1)) && !answered; index++) {
+		server_drip_send (raw, record + index, 1);
+
+		answered = (poll (&descriptor, 1, (int) test_milliseconds (SERVER_DRIP_MILLISECONDS)) > 0);
+	}
+
+	test_check_true (answered);
+	test_check_unsigned_eq (raw_tls_response (raw, body, sizeof (body)), HTTP_STATUS_BAD_REQUEST, NULL);
+	raw_tls_close (raw);
+
+	server_stop (server);
+
+}
+
 // what the client writes stays in memory, the test decides when its bytes are sent
 static BIO *server_records_start (RawTls *raw) {
 
@@ -2201,6 +2324,9 @@ static void server_tests (const TestCertificates *certificates) {
 
 	// an event loop stops accepting at its limit of connections, it never rejects one
 	if (server_handler_type == CERVER_HANDLER_TYPE_THREADS) test_server_full (certificates);
+
+	// the event loops read the whole body before the handler
+	if (server_handler_type == CERVER_HANDLER_TYPE_THREADS) test_server_pieces_record (certificates);
 
 	test_server_expiry_warning (certificates);
 	test_server_key_error (certificates);

@@ -26,7 +26,6 @@
 #include "cerver/http/headers/fields.h"
 #include "cerver/http/headers/header.h"
 #include "cerver/http/headers/types.h"
-#include "cerver/http/http2/bridge.h"
 #include "cerver/http/http2/frame.h"
 #include "cerver/http/http2/headers.h"
 #include "cerver/http/http2/hpack.h"

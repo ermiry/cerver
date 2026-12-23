@@ -25,9 +25,12 @@
  *
  * @warning Only a cerver with CERVER_HANDLER_TYPE_THREADS serves HTTP/2: with CERVER_HANDLER_TYPE_EVENTS the cerver
  * does not start.
- * @warning The request of a stream is kept whole in memory before its handler runs, up to
- * Http2Settings::max_request_size, also the files of an upload; a larger one is answered with 413. The trailers
- * of a request are checked and not given to its handler.
+ *
+ * @warning The body of a request has the limit of its endpoint, like in HTTP/1.1 (http_endpoint_set_max_body_size ()); a
+ * larger one is answered with 413. A body that is kept in memory for its handler takes 2^24 bytes at most, whatever
+ * the limit of its endpoint: a handler that reads the body by pieces (http_endpoint_set_body_streaming ()) takes a
+ * larger one, without keeping it. The parts of an upload are kept in memory until the request ends, and then
+ * saved. The trailers of a request reach its handler (http_request_get_trailer ()).
  *
  * @since 2.1b-26
  */
@@ -50,9 +53,6 @@ struct _HttpCerver;
 
 /** @brief The largest decoded size of the fields of a request, by default (RFC 7541 section 4.1). */
 #define HTTP2_DEFAULT_MAX_HEADER_LIST_SIZE			(1 << 16)
-
-/** @brief The largest request that is kept before its handler runs, by default. */
-#define HTTP2_DEFAULT_MAX_REQUEST_SIZE				(1 << 24)
 
 /** @brief The seconds that a client has to acknowledge the settings, by default. */
 #define HTTP2_DEFAULT_SETTINGS_TIMEOUT				(1 << 3)
@@ -83,9 +83,6 @@ typedef struct Http2Settings {
 	u32 header_table_size;
 	/** @brief SETTINGS_MAX_HEADER_LIST_SIZE: the largest decoded size of the fields of a request. */
 	u32 max_header_list_size;
-
-	/** @brief The largest request (its head and its data) that is kept before its handler runs. */
-	size_t max_request_size;
 
 	/** @brief The seconds that a client has to acknowledge the settings; 0 waits forever. */
 	unsigned int settings_timeout;

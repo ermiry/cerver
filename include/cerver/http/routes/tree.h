@@ -173,6 +173,12 @@ CERVER_PUBLIC const char *http_trailing_slash_description (
 #define HTTP_ROUTE_SETTING_CLIENT_CERTIFICATE		(1 << 11)
 /** @brief The listener was set. */
 #define HTTP_ROUTE_SETTING_LISTENER					(1 << 12)
+/**
+ * @brief Whether the handler reads the body of its requests by pieces was set.
+ *
+ * @since 2.1b-31
+ */
+#define HTTP_ROUTE_SETTING_BODY_STREAMING			(1 << 13)
 
 /**
  * @brief The X-macro table of what an endpoint asks of the certificate of the client (mTLS): the number, the name and
@@ -240,6 +246,14 @@ struct _HttpRouteSettings {
 
 	/** @brief The max body size of a request, 0 uses the one of the cerver. */
 	size_t max_body_size;
+
+	/**
+	 * @brief The handler reads the body of its requests by pieces, with http_request_body_read (): the request
+	 * reaches it when its headers are complete, and its body is not kept.
+	 *
+	 * @since 2.1b-31
+	 */
+	bool body_streaming;
 
 	/**
 	 * @brief Answers the CORS preflight requests (OPTIONS) with the origins whitelist, and adds the
@@ -480,6 +494,31 @@ CERVER_EXPORT const void *http_endpoint_get_custom_data (
  */
 CERVER_EXPORT void http_endpoint_set_max_body_size (
 	HttpEndpoint *endpoint, const size_t max_body_size
+);
+
+/**
+ * @brief Sets whether the handler of an endpoint reads the body of its requests by pieces.
+ *
+ * The handler of a request with a streamed body runs when the headers of the request are complete, and it reads
+ * the body with http_request_body_read () while it arrives: the body is never kept whole, so it can be larger
+ * than the memory, and its client only sends as fast as the handler reads. The max body size of the endpoint is
+ * the limit of what the handler can read. The body of a streamed request is not parsed: http_request_get_body ()
+ * returns NULL, and its parts and its values are not there.
+ *
+ *
+ * It applies to the requests of HTTP/2 and to the ones of HTTP/1.1 of a cerver whose connections have a thread;
+ * in an event loop the requests of HTTP/1.1 keep their body like without it (http_request_body_is_streaming ()).
+ *
+ * @param[in,out] endpoint the endpoint
+ * @param[in] streaming true to read the body by pieces
+ * @warning The time of a request (http_cerver_set_request_timeout ()) is the one of each read, not the one of the
+ * whole body: a body has no total time, so that a long upload is not cut. A client that sends a byte just before
+ * each read gives up keeps its handler, and a thread of the cerver, for as long as it wants. A handler that needs
+ * a total time or a minimum rate measures them between its reads and stops reading.
+ * @since 2.1b-31
+ */
+CERVER_EXPORT void http_endpoint_set_body_streaming (
+	HttpEndpoint *endpoint, const bool streaming
 );
 
 /**
@@ -856,6 +895,18 @@ CERVER_EXPORT void http_group_set_custom_data (
  */
 CERVER_EXPORT void http_group_set_max_body_size (
 	HttpGroup *group, const size_t max_body_size
+);
+
+/**
+ * @brief Sets whether the handlers of the endpoints of a group read the body of their requests by pieces, like
+ * http_endpoint_set_body_streaming (); the endpoints of the group inherit it.
+ *
+ * @param[in,out] group the group
+ * @param[in] streaming true to read the body by pieces
+ * @since 2.1b-31
+ */
+CERVER_EXPORT void http_group_set_body_streaming (
+	HttpGroup *group, const bool streaming
 );
 
 /**

@@ -82,6 +82,12 @@ static const char *http_web_socket_response_start = {
 	"Sec-WebSocket-Accept: "
 };
 
+// the same fields for the 200 that accepts the extended CONNECT of a stream of HTTP/2
+static const char http_web_socket_field_server[] = { "Server" };
+static const char http_web_socket_field_server_value[] = { "Cerver/" CERVER_VERSION };
+static const char http_web_socket_field_protocol[] = { "Sec-WebSocket-Protocol" };
+static const char http_web_socket_field_extensions[] = { "Sec-WebSocket-Extensions" };
+
 static const char *http_web_socket_response_protocol = { "\r\nSec-WebSocket-Protocol: " };
 static const char *http_web_socket_response_extensions = { "\r\nSec-WebSocket-Extensions: " };
 
@@ -135,23 +141,22 @@ static bool http_request_web_socket_requested (const HttpRequest *request) {
 // a key of 16 bytes, the version 13 and no body
 // returns true when it is valid, and sets the rejection when it is not
 static bool http_receive_web_socket_validate (
-	const llhttp_t *parser, const HttpRequest *request,
-	HttpWebSocketRejection *rejection
+	const HttpReceiveMessage *message, const HttpRequest *request,
+	const bool keyless, HttpWebSocketRejection *rejection
 ) {
 
 	const String *key = request->headers[HTTP_HEADER_SEC_WEBSOCKET_KEY];
 	const String *version = request->headers[HTTP_HEADER_SEC_WEBSOCKET_VERSION];
 
-	const u8 major = llhttp_get_http_major (parser);
-	const u8 minor = llhttp_get_http_minor (parser);
-
 	bool valid = false;
 
-	if (!major || ((major == 1) && !minor)) {
+	// an upgrade needs HTTP/1.1 (RFC 6455 section 4.1)
+	if ((message->version == HTTP_PROTOCOL_VERSION_NONE) || (message->version == HTTP_PROTOCOL_VERSION_1_0)) {
 		*rejection = HTTP_WEB_SOCKET_REJECTION_BAD_REQUEST;
 	}
 
-	else if (!key || !http_web_socket_key_is_valid (key->str, key->len)) {
+	// the extended CONNECT of a stream of HTTP/2 has no key (RFC 8441 section 5)
+	else if (!keyless && (!key || !http_web_socket_key_is_valid (key->str, key->len))) {
 		*rejection = HTTP_WEB_SOCKET_REJECTION_BAD_REQUEST;
 	}
 
@@ -159,7 +164,7 @@ static bool http_receive_web_socket_validate (
 		*rejection = HTTP_WEB_SOCKET_REJECTION_VERSION;
 	}
 
-	else if (((parser->flags & F_CONTENT_LENGTH) && parser->content_length) || (parser->flags & F_CHUNKED)) {
+	else if (message->length || message->unbounded) {
 		*rejection = HTTP_WEB_SOCKET_REJECTION_BAD_REQUEST;
 	}
 
@@ -230,8 +235,9 @@ static HttpWebSocketHandshake *http_receive_web_socket_handshake (
 
 	HttpWebSocketHandshake *handshake = (HttpWebSocketHandshake *) calloc (1, sizeof (HttpWebSocketHandshake));
 
-	// without its accept there is no 101: the request is answered with a 500
-	if (handshake && !http_web_socket_accept_compute (key->str, key->len, handshake->accept)) {
+	// without its accept there is no 101: the request is answered with a 500;
+	// the one of a stream of HTTP/2 has no key and its response no accept
+	if (handshake && key && !http_web_socket_accept_compute (key->str, key->len, handshake->accept)) {
 		free (handshake);
 		handshake = NULL;
 	}
@@ -259,8 +265,7 @@ static HttpWebSocketHandshake *http_receive_web_socket_handshake (
 
 // the checks of an upgrade before its body, a place for its connection is taken
 static int http_receive_web_socket_prepare (
-	HttpReceive *http_receive, const llhttp_t *parser,
-	const HttpEndpoint *endpoint
+	HttpReceive *http_receive, const HttpEndpoint *endpoint
 ) {
 
 	int retval = 0;
@@ -269,7 +274,9 @@ static int http_receive_web_socket_prepare (
 	const HttpRequest *request = http_receive->request;
 	HttpWebSocketRejection rejection = HTTP_WEB_SOCKET_REJECTION_BAD_REQUEST;
 
-	if (!http_receive_web_socket_validate (parser, request, &rejection)) {
+	if (!http_receive_web_socket_validate (
+		&http_receive->message, request, (http_receive->http2 != NULL), &rejection
+	)) {
 		retval = http_receive_web_socket_reject (
 			http_receive,
 			(rejection == HTTP_WEB_SOCKET_REJECTION_VERSION) ? upgrade_required_error : bad_request_error,
@@ -300,16 +307,14 @@ static int http_receive_web_socket_prepare (
 // a request to a WebSocket endpoint, after its authentication and before its body:
 // an upgrade is checked, a request without one goes to the handler of the endpoint (426 without it)
 // returns 0 to continue, 1 when the request was rejected
-int http_receive_handle_headers_web_socket (
-	HttpReceive *http_receive, const llhttp_t *parser
-) {
+int http_receive_handle_headers_web_socket (HttpReceive *http_receive) {
 
 	int retval = 0;
 
 	const HttpEndpoint *endpoint = http_receive->endpoint;
 	if (endpoint && http_endpoint_is_web_socket (endpoint)) {
-		if (llhttp_get_upgrade (parser) && http_request_web_socket_requested (http_receive->request)) {
-			retval = http_receive_web_socket_prepare (http_receive, parser, endpoint);
+		if (http_receive->message.upgrade && http_request_web_socket_requested (http_receive->request)) {
+			retval = http_receive_web_socket_prepare (http_receive, endpoint);
 		}
 
 		else if (!endpoint->handler) {
@@ -353,6 +358,82 @@ static void http_web_socket_response_part (
 
 }
 
+// adds the fields of a list to another one
+// returns 0 on success, 1 when the list is full
+static u8 http_web_socket_fields_add_list (HttpHeaders *fields, const HttpHeaders *headers) {
+
+	u8 retval = 0;
+
+	const HttpHeaderField *field = NULL;
+	for (unsigned int idx = 0; !retval && headers && ((field = http_headers_get (headers, idx)) != NULL); idx++) {
+		size_t name_length = 0;
+		const char *name = http_headers_field_name (headers, field, &name_length);
+
+		size_t value_length = 0;
+		const char *value = http_headers_field_value (headers, field, &value_length);
+
+		retval = http_headers_add_with_name (fields, name, name_length, value, value_length);
+	}
+
+	return retval;
+
+}
+
+// the extensions that the handshake accepted, as a field
+// returns 0 on success, 1 on error
+static u8 http_web_socket_fields_add_extensions (HttpHeaders *fields, const HttpWebSocketHandshake *handshake) {
+
+	char extensions[HTTP_WEB_SOCKET_DEFLATE_HEADER_SIZE];
+	const size_t extensions_length = http_web_socket_deflate_response (
+		&handshake->deflate, extensions, HTTP_WEB_SOCKET_DEFLATE_HEADER_SIZE
+	);
+
+	return extensions_length ?
+		http_headers_add_with_name (
+			fields,
+			http_web_socket_field_extensions, sizeof (http_web_socket_field_extensions) - 1,
+			extensions, extensions_length
+		) : 1;
+
+}
+
+// the extended CONNECT of a stream of HTTP/2 is accepted with a 200 that does not end its stream
+// (RFC 8441 section 5): its head has the protocol and the extensions of the handshake and the headers of
+// on_upgrade (), the fields of the handshake of HTTP/1.1 (Upgrade, Connection, the accept) are not a part of it
+static u8 http_receive_web_socket_switch_stream (
+	HttpReceive *http_receive, const HttpWebSocketHandshake *handshake,
+	const HttpHeaders *headers
+) {
+
+	HttpHeaders fields;
+	http_headers_init (&fields);
+
+	u8 retval = http_headers_add_with_name (
+		&fields,
+		http_web_socket_field_server, sizeof (http_web_socket_field_server) - 1,
+		http_web_socket_field_server_value, sizeof (http_web_socket_field_server_value) - 1
+	);
+
+	if (!retval && handshake->protocol) {
+		retval = http_headers_add_with_name (
+			&fields,
+			http_web_socket_field_protocol, sizeof (http_web_socket_field_protocol) - 1,
+			handshake->protocol, strlen (handshake->protocol)
+		);
+	}
+
+	if (!retval && handshake->compression) retval = http_web_socket_fields_add_extensions (&fields, handshake);
+
+	if (!retval) retval = http_web_socket_fields_add_list (&fields, headers);
+
+	if (!retval) retval = http_response_send_fields (http_receive, HTTP_STATUS_OK, &fields, false);
+
+	http_headers_reset (&fields);
+
+	return retval;
+
+}
+
 // sends the 101, it never has a Content-Length nor a Connection: close:
 // the headers of the handshake, the ones that on_upgrade () added (each one is already its line)
 // and the empty line
@@ -361,6 +442,8 @@ static u8 http_receive_web_socket_switch (
 	HttpReceive *http_receive, const HttpWebSocketHandshake *handshake,
 	const HttpHeaders *headers
 ) {
+
+	if (http_receive->http2) return http_receive_web_socket_switch_stream (http_receive, handshake, headers);
 
 	char response[HTTP_WEB_SOCKET_RESPONSE_SIZE];
 	size_t length = 0;

@@ -23,8 +23,6 @@ void http2_settings_init (Http2Settings *settings) {
 		settings->header_table_size = HTTP2_HPACK_DEFAULT_TABLE_SIZE;
 		settings->max_header_list_size = HTTP2_DEFAULT_MAX_HEADER_LIST_SIZE;
 
-		settings->max_request_size = HTTP2_DEFAULT_MAX_REQUEST_SIZE;
-
 		settings->settings_timeout = HTTP2_DEFAULT_SETTINGS_TIMEOUT;
 
 		settings->abuse_window = HTTP2_DEFAULT_ABUSE_WINDOW;
@@ -42,7 +40,6 @@ static bool http2_settings_are_valid (const Http2Settings *settings) {
 		&& (settings->max_frame_size >= HTTP2_FRAME_DEFAULT_MAX_SIZE)
 		&& (settings->max_frame_size <= HTTP2_FRAME_MAX_SIZE)
 		&& (settings->header_table_size <= HTTP2_HPACK_MAX_TABLE_SIZE)
-		&& (settings->max_request_size > 0)
 		&& (settings->abuse_window > 0);
 
 }

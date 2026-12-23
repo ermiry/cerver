@@ -1,0 +1,12 @@
+{
+	"outdir": "/reports/server",
+	"servers": [
+		{
+			"agent": "cerver",
+			"url": "ws://relay:9002/ws/echo"
+		}
+	],
+	"cases": ["*"],
+	"exclude-cases": [],
+	"exclude-agent-cases": {}
+}

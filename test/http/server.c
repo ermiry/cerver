@@ -85,6 +85,13 @@
 #define SERVER_TEST_POLL_TIMEOUT			256
 
 #define SERVER_TEST_HEADERS_TIMEOUT			1
+
+// the bytes of the size of a chunk that a client sends one by one, and the milliseconds between them: all of them take
+// several times the timeout of the request
+#define SERVER_TEST_PIECES_DRIPS			(1 << 5)
+#define SERVER_TEST_PIECES_DRIP				(1 << 7)
+#define SERVER_TEST_PIECE_SIZE				(1 << 10)
+#define SERVER_TEST_PIECES_TEXT_SIZE		(1 << 7)
 #define SERVER_TEST_REQUEST_TIMEOUT			2
 #define SERVER_TEST_SEND_TIMEOUT			1
 #define SERVER_TEST_DRAIN_TIMEOUT			8
@@ -969,6 +976,26 @@ static void server_test_upload_handler (
 
 }
 
+// POST /pieces/read, reads the body of its request by pieces and answers its bytes and the errno that ended it
+static void server_test_pieces_handler (
+	const HttpReceive *http_receive, const HttpRequest *request
+) {
+
+	char piece[SERVER_TEST_PIECE_SIZE];
+	size_t total = 0;
+
+	ssize_t bytes = 0;
+	while ((bytes = http_request_body_read ((HttpRequest *) request, piece, sizeof (piece))) > 0) total += (size_t) bytes;
+
+	const int error = (bytes < 0) ? errno : 0;
+
+	char text[SERVER_TEST_PIECES_TEXT_SIZE];
+	(void) snprintf (text, sizeof (text), "read %zu %s", total, (error == ETIMEDOUT) ? "timed out" : strerror (error));
+
+	(void) http_response_render_text (http_receive, HTTP_STATUS_OK, text, strlen (text));
+
+}
+
 static void server_test_routes (HttpCerver *http_cerver) {
 
 	HttpRoute *ok_route = http_route_create (REQUEST_METHOD_GET, "ok", server_test_ok_handler);
@@ -979,6 +1006,10 @@ static void server_test_routes (HttpCerver *http_cerver) {
 	http_group_set_authentication_handler (secure, server_test_authentication);
 	test_check_ptr (http_group_get (secure, "ok", server_test_secure_handler));
 	test_check_ptr (http_group_post (secure, "echo", server_test_echo_handler));
+
+	HttpGroup *pieces = http_cerver_group_create (http_cerver, "pieces");
+	http_group_set_body_streaming (pieces, true);
+	test_check_ptr (http_group_post (pieces, "read", server_test_pieces_handler));
 
 	HttpGroup *files = http_cerver_group_create (http_cerver, "files");
 	HttpEndpoint *upload = http_group_post (files, "upload", server_test_upload_handler);
@@ -1573,6 +1604,39 @@ static void test_server_request_timeout (void) {
 	// read without the mutex of the cerver, like the stats and the metrics do
 	HttpCerver *http_cerver = (HttpCerver *) server->cerver->cerver_data;
 	test_check_unsigned_eq ((unsigned int) CERVER_STATS_GET (http_cerver->n_timeout_requests), 1, NULL);
+
+	server_test_stop (server);
+
+}
+
+// the bytes of a client that are not of its body do not give more time to the read of its handler
+static void test_server_pieces_drip (void) {
+
+	ServerTestOptions options = server_test_options_default ();
+	options.request_timeout = SERVER_TEST_HEADERS_TIMEOUT;
+	ServerTest *server = server_test_start (&options);
+
+	const int fd = server_test_connect (server->port);
+	server_test_send (
+		fd, "POST /pieces/read HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nshort\r\n"
+	);
+
+	struct pollfd descriptor = { fd, POLLIN, 0 };
+
+	bool answered = false;
+	for (unsigned int index = 0; (index < SERVER_TEST_PIECES_DRIPS) && !answered; index++) {
+		server_test_send (fd, "0");
+
+		answered = (poll (&descriptor, 1, SERVER_TEST_PIECES_DRIP) > 0);
+	}
+
+	test_check_true (answered);
+
+	char response[SERVER_TEST_RESPONSE_SIZE];
+	(void) server_test_read (fd, response);
+	(void) close (fd);
+
+	test_check_ptr (strstr (response, "read 5 timed out"));
 
 	server_test_stop (server);
 
@@ -3453,6 +3517,10 @@ static void server_tests_model (const CerverHandlerType handler_type) {
 	test_run (test_server_idle);
 	test_run (test_server_slow_body);
 	test_run (test_server_request_timeout);
+
+	// the event loops read the whole body before the handler
+	if (server_test_handler_type == CERVER_HANDLER_TYPE_THREADS) test_run (test_server_pieces_drip);
+
 	test_run (test_server_counters);
 	test_run (test_server_send_timeout);
 	test_run (test_server_send_timeout_ends);

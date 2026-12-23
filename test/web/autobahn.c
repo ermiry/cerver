@@ -10,6 +10,7 @@
 #include <cerver/core/start.h>
 
 #include <cerver/http/core/http.h>
+#include <cerver/http/http2/http2.h>
 #include <cerver/http/routes/tree.h>
 #include <cerver/http/websockets/registry.h>
 #include <cerver/http/websockets/websocket.h>
@@ -23,12 +24,14 @@
 #include "../handler.h"
 
 // the echo server of autobahn-testsuite (fuzzingclient), ws://cerver:9001/ws/echo,
-// or wss:// with the chain and the key of TLS_CERTIFICATE and TLS_KEY (THREADS only)
+// or wss:// with the chain and the key of TLS_CERTIFICATE and TLS_KEY (THREADS only);
+// with CERVER_TEST_HTTP2 it also takes HTTP/2, for the WebSockets over a stream (RFC 8441)
 #define AUTOBAHN_PORT					9001
 #define AUTOBAHN_THREADS				4
 
 #define AUTOBAHN_CERTIFICATE_VARIABLE	"TLS_CERTIFICATE"
 #define AUTOBAHN_KEY_VARIABLE			"TLS_KEY"
+#define AUTOBAHN_HTTP2_VARIABLE			"CERVER_TEST_HTTP2"
 
 // the largest messages of autobahn are 16 MiB (cases 9.1.6 and 9.2.6)
 #define AUTOBAHN_MAX_MESSAGE			(1 << 25)
@@ -66,6 +69,8 @@ static void autobahn_configure (HttpCerver *http_cerver) {
 
 	// autobahn never answers pings of the server
 	http_web_socket_settings_set_ping_milliseconds (settings, 0, 0);
+
+	if (getenv (AUTOBAHN_HTTP2_VARIABLE)) (void) http_cerver_set_http2 (http_cerver, true);
 
 }
 

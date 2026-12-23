@@ -132,6 +132,32 @@ CERVER_HIDDEN unsigned int http_cerver_pools_start (struct _HttpCerver *http_cer
 
 /**
  * @internal
+ * @brief The milliseconds that a handler waits for the body of its request before it looks again at whether the
+ * time that its cerver gave to its connections to end is over: well below the grace that follows that time
+ * (#CERVER_DRAIN_GRACE_TIMEOUT).
+ */
+#define HTTP_CERVER_DRAIN_WAIT_MILLISECONDS			256
+
+/**
+ * @internal
+ * @brief The time that a cerver that stops gave to its connections to end is over: the handlers that wait for the
+ * body of their request stop waiting, within #HTTP_CERVER_DRAIN_WAIT_MILLISECONDS.
+ *
+ * @param[in,out] http_cerver the HTTP cerver
+ */
+CERVER_HIDDEN void http_cerver_drain_expire (struct _HttpCerver *http_cerver);
+
+/**
+ * @internal
+ * @brief Whether the time that a cerver that stops gave to its connections to end is over.
+ *
+ * @param[in] http_cerver the HTTP cerver
+ * @return true once http_cerver_drain_expire () was called
+ */
+CERVER_HIDDEN bool http_cerver_drain_is_expired (const struct _HttpCerver *http_cerver);
+
+/**
+ * @internal
  * @brief Drains the named pools of an HTTP cerver, like the cerver drains its thpool (thpool_drain ()); the pools
  * share the deadline.
  *
@@ -652,6 +678,179 @@ CERVER_HIDDEN struct _TlsConnection *http_receive_tls (const HttpReceive *http_r
 
 /**
  * @internal
+ * @brief What rejects a request before its handler: (value, name, description).
+ *
+ * The parts that find it only return it, they send nothing: the request of a stream of HTTP/2 is checked by the
+ * thread of its connection, that can not send while it has its mutex, and it is answered later by the thread
+ * that handles it. A request of HTTP/1.x is answered right away, with http_receive_head_reject ().
+ *
+ * @since 2.1b-31
+ */
+#define HTTP_RECEIVE_VERDICT_MAP(XX)																\
+	XX(0,	NONE,				None,				The request is not rejected)					\
+	XX(1,	BAD_REQUEST,		Bad Request,		A header that must be unique is repeated or the body has no end)	\
+	XX(2,	NOT_IMPLEMENTED,	Not Implemented,	The method is not one that cerver knows)		\
+	XX(3,	TOO_EARLY,			Too Early,			Early data with a request that is not safe to replay)	\
+	XX(4,	TOO_LARGE,			Too Large,			The body exceeds its limit)						\
+	XX(5,	URL_TOO_LONG,		URL Too Long,		The url exceeds its limit)						\
+	XX(6,	FIELDS_TOO_LARGE,	Fields Too Large,	The headers exceed one of their limits)			\
+	XX(7,	FAILED,				Failed,				A header could not be saved)					\
+	XX(8,	REDIRECT,			Redirect,			The listener of the request redirects to https)
+
+/**
+ * @internal
+ * @brief What rejects a request before its handler, one `HTTP_RECEIVE_VERDICT_<name>` for each row of
+ * #HTTP_RECEIVE_VERDICT_MAP.
+ *
+ * @since 2.1b-31
+ */
+typedef enum HttpReceiveVerdict {
+
+	#define XX(num, name, string, description) HTTP_RECEIVE_VERDICT_##name = num,
+	HTTP_RECEIVE_VERDICT_MAP(XX)
+	#undef XX
+
+} HttpReceiveVerdict;
+
+/**
+ * @internal
+ * @brief Answers a request that a verdict rejects, once, with the response and the status of the receive of that
+ * verdict.
+ *
+ * @param[in,out] http_receive the receive
+ * @param[in] verdict what rejects the request, nothing is sent with #HTTP_RECEIVE_VERDICT_NONE
+ * @return 0 with #HTTP_RECEIVE_VERDICT_NONE, 1 when the request was rejected, so a parser callback stops
+ * @since 2.1b-31
+ */
+CERVER_HIDDEN int http_receive_head_reject (HttpReceive *http_receive, const HttpReceiveVerdict verdict);
+
+/**
+ * @internal
+ * @brief Saves a complete header in the request: one of the HTTP headers map or a custom one, a repeated one is
+ * joined unless it must be unique. It counts the header against the limit of the headers. It sends nothing.
+ *
+ * @param[in,out] http_receive the receive
+ * @param[in] name the name of the header, terminated with '\0'
+ * @param[in] name_length the length of the name
+ * @param[in] value the value
+ * @param[in] value_length the length of the value
+ * @return what rejects the request, #HTTP_RECEIVE_VERDICT_NONE when the header was saved
+ * @since 2.1b-31
+ */
+CERVER_HIDDEN HttpReceiveVerdict http_receive_header_save (
+	HttpReceive *http_receive,
+	const char *name, const size_t name_length,
+	const char *value, const size_t value_length
+);
+
+/**
+ * @internal
+ * @brief Saves the complete url of a request that did not come in the pieces of a parser, against the limit of
+ * the url of its cerver, and splits it into the path and the query of the request. It sends nothing.
+ *
+ * @param[in,out] http_receive the receive
+ * @param[in] url the target of the request, with its query
+ * @param[in] length the length of the url
+ * @return what rejects the request, #HTTP_RECEIVE_VERDICT_NONE when the url was saved
+ * @since 2.1b-31
+ */
+CERVER_HIDDEN HttpReceiveVerdict http_receive_url_save (
+	HttpReceive *http_receive, const char *url, const size_t length
+);
+
+/**
+ * @internal
+ * @brief Adds bytes to the body of the request, against its limit. It sends nothing.
+ *
+ * @param[in,out] http_receive the receive
+ * @param[in] length the bytes
+ * @return #HTTP_RECEIVE_VERDICT_TOO_LARGE when the body exceeds its limit, #HTTP_RECEIVE_VERDICT_NONE otherwise
+ * @since 2.1b-31
+ */
+CERVER_HIDDEN HttpReceiveVerdict http_receive_body_count (HttpReceive *http_receive, const size_t length);
+
+/**
+ * @internal
+ * @brief The callback of the parser for the pieces of the body of a request whose handler reads it by pieces:
+ * they are copied to the buffer of the read that is waiting (HttpReceive::source), what does not fit stays for
+ * the next one, and the parser stops when the reader has what it asked for. A body over its limit sets the error
+ * of the body and stops the parser, without a response.
+ *
+ * @param[in] parser the parser, its data is the receive
+ * @param[in] at the piece
+ * @param[in] length the bytes of the piece
+ * @return 0, or HPE_PAUSED to stop the parser
+ * @since 2.1b-31
+ */
+CERVER_HIDDEN int http_receive_handle_body_piece (
+	llhttp_t *parser, const char *at, size_t length
+);
+
+/**
+ * @internal
+ * @brief Adds bytes to the body that the request keeps for its handler, that it creates with the first ones.
+ * They are not counted against the limit of the body, that is http_receive_body_count ().
+ *
+ * @param[in,out] http_receive the receive
+ * @param[in] at the bytes
+ * @param[in] length the number of bytes
+ * @return 0 on success, 1 without memory
+ * @since 2.1b-31
+ */
+CERVER_HIDDEN int http_receive_body_save (
+	HttpReceive *http_receive, const char *at, const size_t length
+);
+
+/**
+ * @internal
+ * @brief Returns whether the body of the request is made of parts (its Content-Type is a multipart one).
+ *
+ * @param[in] http_receive the receive, with the headers of its request complete
+ * @return true for a request with parts
+ * @since 2.1b-31
+ */
+CERVER_HIDDEN bool http_receive_has_parts (const HttpReceive *http_receive);
+
+/**
+ * @internal
+ * @brief Gives bytes of the body of a request with parts to its parser, after the headers of the request were
+ * authorized; the request is rejected with a 400 when they are not valid parts, or by what a part exceeds.
+ * They are not counted against the limit of the body.
+ *
+ * @param[in,out] http_receive the receive
+ * @param[in] at the bytes
+ * @param[in] length the number of bytes
+ * @return 0 on success, 1 when the request was rejected
+ * @since 2.1b-31
+ */
+CERVER_HIDDEN int http_receive_parts_execute (
+	HttpReceive *http_receive, const char *at, const size_t length
+);
+
+/**
+ * @internal
+ * @brief Handles a request whose body is complete and that was not read by a parser of HTTP/1.x, like the one of
+ * a stream of HTTP/2: what its connection does after it is decided and its handler answers it.
+ *
+ * @param[in,out] http_receive the receive, after http_receive_headers_authorize ()
+ * @since 2.1b-31
+ */
+CERVER_HIDDEN void http_receive_message_complete (HttpReceive *http_receive);
+
+/**
+ * @internal
+ * @brief The first part of the complete head of a request, only CPU: the id of the request and its client, its
+ * TLS, the route that answers it and the limit of its body. The method and what the request says of itself
+ * (HttpReceive::message) are already set by the parser of its protocol. It sends nothing.
+ *
+ * @param[in,out] http_receive the receive
+ * @return what rejects the request, #HTTP_RECEIVE_VERDICT_NONE when it goes on
+ * @since 2.1b-31
+ */
+CERVER_HIDDEN HttpReceiveVerdict http_receive_head_select (HttpReceive *http_receive);
+
+/**
+ * @internal
  * @brief Adds bytes to the body of the request and rejects it with 413 when it exceeds its limit.
  *
  * @param[in,out] http_receive the receive
@@ -728,6 +927,17 @@ CERVER_HIDDEN int http_receive_handle_protocol_complete (llhttp_t *parser);
  * @return 0, or #HTTP_RECEIVE_PARSER_STOP to stop the parser
  */
 CERVER_HIDDEN int http_receive_handle_version_complete (llhttp_t *parser);
+
+/**
+ * @internal
+ * @brief Sets what the request of a parser of HTTP/1.x says of itself, when its headers are complete: its
+ * version (never the one of HTTP/2), its length, its transfer encoding, its upgrade and what it asked for its
+ * connection.
+ *
+ * @param[in,out] http_receive the receive
+ * @param[in] parser the parser of the request
+ */
+CERVER_HIDDEN void http_receive_message_set (HttpReceive *http_receive, const llhttp_t *parser);
 
 /**
  * @internal
@@ -1149,13 +1359,10 @@ CERVER_HIDDEN void http_receive_web_socket_release (HttpReceive *http_receive);
  * @internal
  * @brief Checks the headers of a request to a WebSocket endpoint and keeps its handshake.
  *
- * @param[in,out] http_receive the receive
- * @param[in] parser the parser of the request
+ * @param[in,out] http_receive the receive, with what its request says of itself already set
  * @return 0 to continue, not 0 when the request was rejected
  */
-CERVER_HIDDEN int http_receive_handle_headers_web_socket (
-	HttpReceive *http_receive, const llhttp_t *parser
-);
+CERVER_HIDDEN int http_receive_handle_headers_web_socket (HttpReceive *http_receive);
 
 /**
  * @internal

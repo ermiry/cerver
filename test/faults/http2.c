@@ -9,20 +9,26 @@
 #include <sys/types.h>
 #include <unistd.h>
 
+#include <cerver/types/string.h>
 #include <cerver/types/types.h>
 
+#include <cerver/connection/connection.h>
 #include <cerver/core/cerver.h>
 #include <cerver/core/end.h>
 #include <cerver/core/start.h>
+#include <cerver/handler/handler.h>
 
+#include "cerver/http/clients/reader.h"
+#include "cerver/http/core/internal.h"
 #include <cerver/http/core/handler.h>
 #include <cerver/http/core/http.h>
 #include <cerver/http/core/routes.h>
 #include <cerver/http/headers/fields.h>
-#include <cerver/http/http2/bridge.h>
+#include <cerver/http/headers/types.h>
 #include <cerver/http/http2/frame.h>
 #include <cerver/http/http2/hpack.h>
 #include <cerver/http/http2/http2.h>
+#include "cerver/http/http2/request.h"
 #include <cerver/http/requests/request.h>
 #include <cerver/http/responses/response.h>
 #include <cerver/http/routes/route.h>
@@ -32,6 +38,7 @@
 #include "../websockets/raw.h"
 #include "faults.h"
 #include "http2.h"
+#include "sweep.h"
 
 // the allocations of the parts of HTTP/2 that fail, with a fault injected in one of their calls
 
@@ -46,12 +53,24 @@
 #define FAULTS_HTTP2_ENTRY_SIZE				(3 * sizeof (size_t))
 #define FAULTS_HTTP2_TABLE_ENTRIES			(((HTTP2_HPACK_DEFAULT_TABLE_SIZE / HTTP2_HPACK_ENTRY_OVERHEAD) + 1) * FAULTS_HTTP2_ENTRY_SIZE)
 
-// the buffers of HPACK start with 2^10 bytes and double (hpack.c), the ones of the bridge with 2^9 (bridge.c):
-// a value of 2^10 + 2^9 bytes grows each one to 2^11 in one realloc ()
+// the buffers of HPACK start with 2^10 bytes and double (hpack.c), the ones of the reader of the client with 2^9
+// (reader.c): a value of 2^10 + 2^9 bytes grows each one to 2^11 in one realloc ()
 #define FAULTS_HTTP2_HPACK_INITIAL			(1 << 10)
-#define FAULTS_HTTP2_BRIDGE_INITIAL			(1 << 9)
+#define FAULTS_HTTP2_READER_INITIAL			(1 << 9)
 #define FAULTS_HTTP2_GROWN					(1 << 11)
 #define FAULTS_HTTP2_VALUE_SIZE				((1 << 10) + (1 << 9))
+
+// the buffers of a request start with 2^6 bytes and double (request.c): a first cookie of 2^6 - 2 bytes fits in one
+// with its '\0', and the separator of the next one grows it
+#define FAULTS_HTTP2_REQUEST_INITIAL		(1 << 6)
+#define FAULTS_HTTP2_REQUEST_GROWN			(1 << 7)
+#define FAULTS_HTTP2_COOKIE_SIZE			(FAULTS_HTTP2_REQUEST_INITIAL - 2)
+
+// the path of the requests without a connection (faults_http2_pseudo)
+#define FAULTS_HTTP2_REQUEST_PATH			"/faults"
+
+// the cerver of the requests without a connection, that never starts
+#define FAULTS_HTTP2_REQUEST_CERVER			"faults-http2-request"
 
 // the bytes of a block or of a response with the large value
 #define FAULTS_HTTP2_BLOCK_SIZE				(1 << 12)
@@ -65,16 +84,13 @@
 #define FAULTS_HTTP2_RAW_CHARACTER			'#'
 #define FAULTS_HTTP2_VALUE_CHARACTER		'v'
 
-// a body that is not the size of any buffer of the request
-#define FAULTS_HTTP2_DATA_CHARACTER			'd'
-
 // the cerver of a real connection, after the ports of the WebSockets of the faults
 #define FAULTS_HTTP2_PORT					((1 << 14) + (1 << 10))
 #define FAULTS_HTTP2_THREADS				4
 
-// the value of the header of the response of the real connection, raw (FAULTS_HTTP2_RAW_CHARACTER): the reader of
-// the bridge keeps it in a buffer of 2^12 bytes, and the block of the encoder, that has the status and the name
-// before it, grows to 2^13 in one realloc () that nothing else of the path makes
+// the value of the header of the response of the real connection, raw (FAULTS_HTTP2_RAW_CHARACTER): the lists of
+// headers of the response keep it in buffers of malloc (), and the block of the encoder, that has the status and the
+// name before it, grows to 2^13 in one realloc () that nothing else of the path makes
 #define FAULTS_HTTP2_RESPONSE_VALUE_SIZE	((1 << 12) - (1 << 3))
 #define FAULTS_HTTP2_ENCODER_GROWN			(1 << 13)
 
@@ -409,136 +425,445 @@ static void faults_http2_hpack_encode (void) {
 
 #pragma endregion
 
-#pragma region bridge
+#pragma region request
 
-static bool faults_http2_writer_created (void) {
+// the pseudo-headers of a request with all of them
+static const FaultsHttp2Pseudo faults_http2_request_pseudo[] = {
+	{ ":method", "CONNECT" }, { ":protocol", "websocket" }, { ":scheme", "https" }, { ":path", "/faults?first=1" },
+	{ ":authority", "localhost" }
+};
 
-	Http2RequestWriter *writer = http2_request_writer_create (0);
-	const bool created = (writer != NULL);
+#define FAULTS_HTTP2_N_REQUEST_PSEUDO		(sizeof (faults_http2_request_pseudo) / sizeof (faults_http2_request_pseudo[0]))
 
-	http2_request_writer_delete (writer);
+// a request that makes every allocation: a header that is repeated grows, and a custom one creates its arena
+static const FaultsHttp2Pseudo faults_http2_request_fields[] = {
+	{ ":method", "POST" }, { ":scheme", "https" }, { ":path", "/faults?first=1" }, { ":authority", "localhost" },
+	{ "accept", "text/html" }, { "accept", "text/plain" }, { "x-small", "1" },
+	{ "cookie", "first=0123456789012345678901234567890123456789" }, { "cookie", "second=0123456789" }
+};
 
-	return created;
+#define FAULTS_HTTP2_N_REQUEST_FIELDS		(sizeof (faults_http2_request_fields) / sizeof (faults_http2_request_fields[0]))
+
+static const char *faults_http2_cookie = { "cookie" };
+static const char *faults_http2_accept = { "accept" };
+static const char *faults_http2_accept_values = { "text/html, text/plain" };
+
+// the functions that allocate
+static const FaultsFunction faults_http2_allocators[] = {
+	FAULTS_FUNCTION_MALLOC, FAULTS_FUNCTION_CALLOC, FAULTS_FUNCTION_REALLOC
+};
+
+#define FAULTS_HTTP2_N_ALLOCATORS			(sizeof (faults_http2_allocators) / sizeof (faults_http2_allocators[0]))
+
+// a stream without a connection of HTTP/2: its receive and its request
+typedef struct FaultsHttp2Stream {
+
+	HttpReceive *receive;
+	Http2Request request;
+
+} FaultsHttp2Stream;
+
+// what the receives of the streams take from their connection, that has no socket
+static CerverReceive faults_http2_receive;
+
+static void faults_http2_request_cerver_create (void) {
+
+	Cerver *cerver = cerver_create_web (
+		FAULTS_HTTP2_REQUEST_CERVER, FAULTS_HTTP2_PORT, CERVER_DEFAULT_CONNECTION_QUEUE
+	);
+
+	test_check_ptr (cerver);
+	test_check_unsigned_eq (http_cerver_init ((HttpCerver *) cerver->cerver_data), 0, NULL);
+
+	Connection *connection = connection_create_empty ();
+	test_check_ptr (connection);
+
+	(void) memset (&faults_http2_receive, 0, sizeof (CerverReceive));
+	faults_http2_receive.cerver = cerver;
+	faults_http2_receive.socket = connection->socket;
+	faults_http2_receive.connection = connection;
 
 }
 
-// the pseudo-headers of a GET
-// returns the first error
-static Http2BridgeError faults_http2_writer_pseudo (Http2RequestWriter *writer) {
+static void faults_http2_request_cerver_delete (void) {
 
-	Http2BridgeError error = HTTP2_BRIDGE_ERROR_NONE;
+	connection_delete (faults_http2_receive.connection);
 
-	for (unsigned int index = 0; (error == HTTP2_BRIDGE_ERROR_NONE) && (index < FAULTS_HTTP2_N_PSEUDO); index++) {
-		const Http2HpackField field = faults_http2_field (
-			faults_http2_pseudo[index].name, faults_http2_pseudo[index].value, strlen (faults_http2_pseudo[index].value)
-		);
+	test_check_unsigned_eq (cerver_teardown (faults_http2_receive.cerver), 0, NULL);
 
-		error = http2_request_writer_field (writer, &field);
+}
+
+// returns false without memory for the receive
+static bool faults_http2_stream_start (FaultsHttp2Stream *stream) {
+
+	stream->receive = http_receive_create (&faults_http2_receive);
+	if (stream->receive) http2_request_init (&stream->request, stream->receive, 0);
+
+	return (stream->receive != NULL);
+
+}
+
+static void faults_http2_stream_end (FaultsHttp2Stream *stream) {
+
+	http_receive_delete (stream->receive);
+
+	http2_request_release (&stream->request);
+
+}
+
+static Http2RequestError faults_http2_stream_field (FaultsHttp2Stream *stream, const char *name, const char *value) {
+
+	const Http2HpackField field = faults_http2_field (name, value, strlen (value));
+
+	return http2_request_field (&stream->request, &field);
+
+}
+
+// gives the fields until the first error, taken has how many were taken
+static Http2RequestError faults_http2_stream_fields (
+	FaultsHttp2Stream *stream, const FaultsHttp2Pseudo *fields, const size_t count, unsigned int *taken
+) {
+
+	Http2RequestError error = HTTP2_REQUEST_ERROR_NONE;
+
+	*taken = 0;
+	for (size_t index = 0; (error == HTTP2_REQUEST_ERROR_NONE) && (index < count); index++) {
+		error = faults_http2_stream_field (stream, fields[index].name, fields[index].value);
+		if (error == HTTP2_REQUEST_ERROR_NONE) *taken += 1;
 	}
 
 	return error;
 
 }
 
-static Http2RequestWriter *faults_http2_writer (void) {
+// starts a stream with the pseudo-headers of a GET
+static void faults_http2_stream_open (FaultsHttp2Stream *stream) {
 
-	Http2RequestWriter *writer = http2_request_writer_create (0);
-	test_check_ptr (writer);
+	test_check_true (faults_http2_stream_start (stream));
 
-	return writer;
+	unsigned int taken = 0;
+	test_check_unsigned_eq (
+		faults_http2_stream_fields (stream, faults_http2_pseudo, FAULTS_HTTP2_N_PSEUDO, &taken),
+		HTTP2_REQUEST_ERROR_NONE, NULL
+	);
 
 }
 
-// the buffer of the method, the first one that a request makes
-static void faults_http2_writer_method (void) {
+// a buffer that can not be made or grow keeps the bytes that it had
+static void faults_http2_request_buffer (void) {
 
-	Http2RequestWriter *writer = faults_http2_writer ();
+	char *value = faults_http2_value (FAULTS_HTTP2_VALUE_CHARACTER);
 
-	const unsigned int before = faults_triggered (FAULTS_FUNCTION_REALLOC);
-	faults_arm (FAULTS_FUNCTION_REALLOC, true, FAULTS_HTTP2_BRIDGE_INITIAL);
-	const Http2BridgeError error = faults_http2_writer_pseudo (writer);
+	Http2RequestBuffer buffer = { NULL, 0, 0 };
+
+	unsigned int before = faults_triggered (FAULTS_FUNCTION_REALLOC);
+	faults_arm (FAULTS_FUNCTION_REALLOC, true, FAULTS_HTTP2_REQUEST_INITIAL);
+	bool appended = http2_request_buffer_append (&buffer, value, 1);
 	faults_disarm (FAULTS_FUNCTION_REALLOC);
 
 	faults_http2_check_triggered (FAULTS_FUNCTION_REALLOC, before);
-	test_check_unsigned_eq (error, HTTP2_BRIDGE_ERROR_MEMORY, NULL);
+	test_check_false (appended);
+	test_check_null_ptr (buffer.bytes);
+	test_check_unsigned_eq (buffer.used, 0, NULL);
+	test_check_unsigned_eq (buffer.size, 0, NULL);
 
-	http2_request_writer_delete (writer);
+	test_check_true (http2_request_buffer_append (&buffer, value, 1));
+
+	before = faults_triggered (FAULTS_FUNCTION_REALLOC);
+	faults_arm (FAULTS_FUNCTION_REALLOC, true, FAULTS_HTTP2_GROWN);
+	appended = http2_request_buffer_append (&buffer, value, FAULTS_HTTP2_VALUE_SIZE);
+	faults_disarm (FAULTS_FUNCTION_REALLOC);
+
+	faults_http2_check_triggered (FAULTS_FUNCTION_REALLOC, before);
+	test_check_false (appended);
+	test_check_unsigned_eq (buffer.used, 1, NULL);
+	test_check_unsigned_eq (buffer.size, FAULTS_HTTP2_REQUEST_INITIAL, NULL);
+	test_check_unsigned_eq (strlen (buffer.bytes), 1, NULL);
+
+	test_check_true (http2_request_buffer_append (&buffer, value, FAULTS_HTTP2_VALUE_SIZE));
+	test_check_unsigned_eq (buffer.used, FAULTS_HTTP2_VALUE_SIZE + 1, NULL);
+
+	free (buffer.bytes);
+	free (value);
 
 }
 
-// a regular field that grows the buffer of the lines of the head
-static void faults_http2_writer_field (void) {
+// the buffer of each pseudo-header, that is made with it
+static void faults_http2_request_pseudo_failed (const unsigned int failed) {
 
-	char *value = faults_http2_value (FAULTS_HTTP2_VALUE_CHARACTER);
-	const Http2HpackField field = faults_http2_field (faults_http2_name, value, FAULTS_HTTP2_VALUE_SIZE);
+	FaultsHttp2Stream stream;
+	test_check_true (faults_http2_stream_start (&stream));
 
-	faults_watch_start (FAULTS_HTTP2_BRIDGE_INITIAL);
-
-	Http2RequestWriter *writer = faults_http2_writer ();
-	test_check_unsigned_eq (faults_http2_writer_pseudo (writer), HTTP2_BRIDGE_ERROR_NONE, NULL);
+	faults_watch_start (FAULTS_HTTP2_REQUEST_INITIAL);
 
 	const unsigned int before = faults_triggered (FAULTS_FUNCTION_REALLOC);
-	faults_arm (FAULTS_FUNCTION_REALLOC, true, FAULTS_HTTP2_GROWN);
-	const Http2BridgeError error = http2_request_writer_field (writer, &field);
-	faults_disarm (FAULTS_FUNCTION_REALLOC);
+	faults_arm_after (FAULTS_FUNCTION_REALLOC, true, FAULTS_HTTP2_REQUEST_INITIAL, failed);
 
+	unsigned int taken = 0;
+	const Http2RequestError error = faults_http2_stream_fields (
+		&stream, faults_http2_request_pseudo, FAULTS_HTTP2_N_REQUEST_PSEUDO, &taken
+	);
+
+	faults_disarm (FAULTS_FUNCTION_REALLOC);
 	faults_watch_stop ();
 
 	faults_http2_check_triggered (FAULTS_FUNCTION_REALLOC, before);
-	test_check_unsigned_eq (error, HTTP2_BRIDGE_ERROR_MEMORY, NULL);
+	test_check_unsigned_eq (error, HTTP2_REQUEST_ERROR_MEMORY, NULL);
+	test_check_unsigned_eq (taken, failed, NULL);
 
-	http2_request_writer_delete (writer);
-	test_check (faults_watch_allocated () > 0, "the buffers of the request were not watched");
+	faults_http2_stream_end (&stream);
+	test_check_unsigned_eq (faults_watch_allocated (), failed, NULL);
 	test_check_unsigned_eq (faults_watch_alive (), 0, "the buffers of the request leaked");
+
+}
+
+// a cookie after the ones that the request has, with its buffer failing to be made or to grow to a size
+static void faults_http2_request_cookie_failed (
+	const char *first, const size_t first_length, const char *second, const size_t second_length, const size_t failed
+) {
+
+	FaultsHttp2Stream stream;
+	faults_http2_stream_open (&stream);
+
+	if (first) {
+		const Http2HpackField field = faults_http2_field (faults_http2_cookie, first, first_length);
+		test_check_unsigned_eq (http2_request_field (&stream.request, &field), HTTP2_REQUEST_ERROR_NONE, NULL);
+	}
+
+	const Http2HpackField field = faults_http2_field (faults_http2_cookie, second, second_length);
+
+	const unsigned int before = faults_triggered (FAULTS_FUNCTION_REALLOC);
+	faults_arm (FAULTS_FUNCTION_REALLOC, true, failed);
+	const Http2RequestError error = http2_request_field (&stream.request, &field);
+	faults_disarm (FAULTS_FUNCTION_REALLOC);
+
+	faults_http2_check_triggered (FAULTS_FUNCTION_REALLOC, before);
+	test_check_unsigned_eq (error, HTTP2_REQUEST_ERROR_MEMORY, NULL);
+
+	faults_http2_stream_end (&stream);
+
+}
+
+// the first cookie, the separator of the second one and its value
+static void faults_http2_request_cookies (void) {
+
+	char *value = faults_http2_value (FAULTS_HTTP2_VALUE_CHARACTER);
+
+	faults_http2_request_cookie_failed (NULL, 0, value, 1, FAULTS_HTTP2_REQUEST_INITIAL);
+	faults_http2_request_cookie_failed (value, FAULTS_HTTP2_COOKIE_SIZE, value, 1, FAULTS_HTTP2_REQUEST_GROWN);
+	faults_http2_request_cookie_failed (value, 1, value, FAULTS_HTTP2_VALUE_SIZE, FAULTS_HTTP2_GROWN);
 
 	free (value);
 
 }
 
-// the request of HTTP/1.1 is written when its head ends: its first buffer
-static void faults_http2_writer_head (void) {
+// a header that can not be saved is not an error of its field, it rejects the request
+static void faults_http2_request_header_failed (
+	FaultsHttp2Stream *stream, const FaultsFunction function, const char *name, const char *value
+) {
 
-	Http2RequestWriter *writer = faults_http2_writer ();
-	test_check_unsigned_eq (faults_http2_writer_pseudo (writer), HTTP2_BRIDGE_ERROR_NONE, NULL);
+	const unsigned int before = faults_triggered (function);
+	faults_arm (function, true, FAULTS_ANY_SIZE);
+	const Http2RequestError error = faults_http2_stream_field (stream, name, value);
+	faults_disarm (function);
 
-	const unsigned int before = faults_triggered (FAULTS_FUNCTION_REALLOC);
-	faults_arm (FAULTS_FUNCTION_REALLOC, true, FAULTS_HTTP2_BRIDGE_INITIAL);
-	const Http2BridgeError error = http2_request_writer_head_end (writer, true);
-	faults_disarm (FAULTS_FUNCTION_REALLOC);
-
-	faults_http2_check_triggered (FAULTS_FUNCTION_REALLOC, before);
-	test_check_unsigned_eq (error, HTTP2_BRIDGE_ERROR_MEMORY, NULL);
-
-	size_t length = 0;
-	test_check_null_ptr (http2_request_writer_bytes (writer, &length));
-	test_check_unsigned_eq (length, 0, NULL);
-
-	http2_request_writer_delete (writer);
+	faults_http2_check_triggered (function, before);
+	test_check_unsigned_eq (error, HTTP2_REQUEST_ERROR_NONE, NULL);
 
 }
 
-// data that grows the request after its head
-static void faults_http2_writer_data (void) {
+// the header that is repeated can not grow, and the arena of the custom ones can not be created
+static void faults_http2_request_headers (void) {
 
-	char *data = faults_http2_value (FAULTS_HTTP2_DATA_CHARACTER);
+	FaultsHttp2Stream stream;
+	faults_http2_stream_open (&stream);
+	test_check_unsigned_eq (
+		faults_http2_stream_field (&stream, faults_http2_accept, faults_http2_small_value), HTTP2_REQUEST_ERROR_NONE, NULL
+	);
+	faults_http2_request_header_failed (&stream, FAULTS_FUNCTION_REALLOC, faults_http2_accept, faults_http2_small_value);
+	test_check_unsigned_eq (stream.request.verdict, HTTP_RECEIVE_VERDICT_FAILED, NULL);
+	faults_http2_stream_end (&stream);
 
-	Http2RequestWriter *writer = faults_http2_writer ();
-	test_check_unsigned_eq (faults_http2_writer_pseudo (writer), HTTP2_BRIDGE_ERROR_NONE, NULL);
-	test_check_unsigned_eq (http2_request_writer_head_end (writer, false), HTTP2_BRIDGE_ERROR_NONE, NULL);
-
-	const unsigned int before = faults_triggered (FAULTS_FUNCTION_REALLOC);
-	faults_arm (FAULTS_FUNCTION_REALLOC, true, FAULTS_HTTP2_GROWN);
-	const Http2BridgeError error = http2_request_writer_data (writer, (const u8 *) data, FAULTS_HTTP2_VALUE_SIZE);
-	faults_disarm (FAULTS_FUNCTION_REALLOC);
-
-	faults_http2_check_triggered (FAULTS_FUNCTION_REALLOC, before);
-	test_check_unsigned_eq (error, HTTP2_BRIDGE_ERROR_MEMORY, NULL);
-
-	// the connection resets a stream whose writer failed: the writer is only deleted
-	http2_request_writer_delete (writer);
-	free (data);
+	faults_http2_stream_open (&stream);
+	faults_http2_request_header_failed (&stream, FAULTS_FUNCTION_MALLOC, faults_http2_small_name, faults_http2_small_value);
+	test_check_unsigned_ne (stream.request.verdict, HTTP_RECEIVE_VERDICT_NONE);
+	test_check_null_ptr (http_request_get_custom_header (stream.receive->request, faults_http2_small_name));
+	faults_http2_stream_end (&stream);
 
 }
+
+// a request without its url is rejected and saves nothing more; any other has its whole url
+// the value of Host is saved after the url, and it is not checked here
+static void faults_http2_request_head_check (const FaultsHttp2Stream *stream, unsigned int *rejected) {
+
+	const HttpRequest *request = stream->receive->request;
+
+	if (request->url) {
+		test_check_str_eq (request->url->str, FAULTS_HTTP2_REQUEST_PATH, NULL);
+	}
+
+	else {
+		test_check_unsigned_eq (stream->request.verdict, HTTP_RECEIVE_VERDICT_FAILED, NULL);
+		test_check_null_ptr (http_request_get_header (request, HTTP_HEADER_HOST));
+
+		*rejected += 1;
+	}
+
+}
+
+// returns true if the allocation after the passed ones was reached, and failed
+static bool faults_http2_request_head_failed (
+	const FaultsFunction function, const unsigned int passed, unsigned int *rejected
+) {
+
+	FaultsHttp2Stream stream;
+	faults_http2_stream_open (&stream);
+
+	const unsigned int before = faults_triggered (function);
+	faults_arm_after (function, true, FAULTS_ANY_SIZE, passed);
+	const Http2RequestError error = http2_request_head_end (&stream.request, true);
+	faults_disarm (function);
+
+	const bool failed = (faults_triggered (function) != before);
+
+	test_check_unsigned_eq (error, HTTP2_REQUEST_ERROR_NONE, NULL);
+	faults_http2_request_head_check (&stream, rejected);
+
+	faults_http2_stream_end (&stream);
+
+	return failed;
+
+}
+
+// every allocation of the end of the head fails once, until the request ends without a failure:
+// how many there are, and which function makes each one, depends on the compiler
+static void faults_http2_request_head (void) {
+
+	unsigned int rejected = 0;
+
+	for (size_t index = 0; index < FAULTS_HTTP2_N_ALLOCATORS; index++) {
+		unsigned int passed = 0;
+		while (faults_http2_request_head_failed (faults_http2_allocators[index], passed, &rejected)) passed++;
+	}
+
+	test_check_unsigned_gt (rejected, 0);
+
+}
+
+static unsigned int faults_http2_allocators_triggered (void) {
+
+	unsigned int triggered = 0;
+	for (size_t index = 0; index < FAULTS_HTTP2_N_ALLOCATORS; index++) {
+		triggered += faults_triggered (faults_http2_allocators[index]);
+	}
+
+	return triggered;
+
+}
+
+// the data is only counted, so its calls have no allocation that fails
+static void faults_http2_request_data (void) {
+
+	FaultsHttp2Stream stream;
+	faults_http2_stream_open (&stream);
+	test_check_unsigned_eq (http2_request_head_end (&stream.request, false), HTTP2_REQUEST_ERROR_NONE, NULL);
+
+	const unsigned int before = faults_http2_allocators_triggered ();
+	for (size_t index = 0; index < FAULTS_HTTP2_N_ALLOCATORS; index++) {
+		faults_arm (faults_http2_allocators[index], true, FAULTS_ANY_SIZE);
+	}
+
+	const Http2RequestError data = http2_request_data (&stream.request, FAULTS_HTTP2_VALUE_SIZE);
+	const Http2RequestError end = http2_request_end (&stream.request);
+
+	for (size_t index = 0; index < FAULTS_HTTP2_N_ALLOCATORS; index++) faults_disarm (faults_http2_allocators[index]);
+
+	test_check_unsigned_eq (faults_http2_allocators_triggered (), before, "the data of a request allocated");
+	test_check_unsigned_eq (data, HTTP2_REQUEST_ERROR_NONE, NULL);
+	test_check_unsigned_eq (end, HTTP2_REQUEST_ERROR_NONE, NULL);
+
+	faults_http2_stream_end (&stream);
+
+}
+
+// both values of the header that is repeated: without memory for the first one, the second one is alone
+static bool faults_http2_request_accepts_all (const HttpRequest *request) {
+
+	const String *accept = http_request_get_header (request, HTTP_HEADER_ACCEPT);
+
+	return accept && !strcmp (accept->str, faults_http2_accept_values);
+
+}
+
+// the request of faults_http2_request_fields has everything that its handler reads
+static bool faults_http2_request_is_whole (const HttpRequest *request) {
+
+	return request->url && request->query && request->scheme
+		&& http_request_get_header (request, HTTP_HEADER_HOST)
+		&& faults_http2_request_accepts_all (request)
+		&& http_request_get_header (request, HTTP_HEADER_COOKIE)
+		&& http_request_get_custom_header (request, faults_http2_small_name);
+
+}
+
+// a request from its first field to its end: without a failure it is whole, and one with a failure is rejected
+// or lacks what could not be saved
+static void faults_http2_request_work (void *data) {
+
+	(void) data;
+
+	FaultsHttp2Stream stream;
+	if (!faults_http2_stream_start (&stream)) return;
+
+	const unsigned int before = faults_http2_allocators_triggered ();
+
+	unsigned int taken = 0;
+	Http2RequestError error = faults_http2_stream_fields (
+		&stream, faults_http2_request_fields, FAULTS_HTTP2_N_REQUEST_FIELDS, &taken
+	);
+
+	if (error == HTTP2_REQUEST_ERROR_NONE) error = http2_request_head_end (&stream.request, false);
+
+	const bool failed = (faults_http2_allocators_triggered () != before);
+	const bool accepted = (error == HTTP2_REQUEST_ERROR_NONE) && (stream.request.verdict == HTTP_RECEIVE_VERDICT_NONE);
+	const bool served = accepted && faults_http2_request_is_whole (stream.receive->request);
+
+	test_check ((error == HTTP2_REQUEST_ERROR_NONE) || (error == HTTP2_REQUEST_ERROR_MEMORY), "the error is not the one of the memory");
+	test_check_bool_eq (served, !failed, NULL);
+
+	// the route of a request is found with its url, so one without it is never accepted
+	test_check (!accepted || stream.receive->request->url, "a request without its url was accepted");
+
+	faults_http2_stream_end (&stream);
+
+}
+
+static void faults_http2_request (void) {
+
+	faults_http2_request_cerver_create ();
+
+	faults_http2_request_buffer ();
+
+	for (unsigned int index = 0; index < FAULTS_HTTP2_N_REQUEST_PSEUDO; index++) {
+		faults_http2_request_pseudo_failed (index);
+	}
+
+	faults_http2_request_cookies ();
+	faults_http2_request_headers ();
+
+	faults_http2_request_head ();
+
+	faults_http2_request_data ();
+
+	faults_sweep_path ("http2 request", faults_http2_request_work, NULL);
+
+	faults_http2_request_cerver_delete ();
+
+}
+
+#pragma endregion
+
+#pragma region reader
 
 // the parts of the response that the sink got
 static unsigned int faults_http2_heads = 0;
@@ -583,16 +908,16 @@ static int faults_http2_on_end (void *data) {
 
 }
 
-static const Http2ResponseSink faults_http2_sink = {
+static const HttpRequestClientSink faults_http2_sink = {
 	NULL, faults_http2_on_head, faults_http2_on_data, faults_http2_on_trailers, faults_http2_on_end
 };
 
 static bool faults_http2_reader_created (void) {
 
-	Http2ResponseReader *reader = http2_response_reader_create (&faults_http2_sink, false);
+	HttpRequestClientReader *reader = http_request_client_reader_create (&faults_http2_sink, false);
 	const bool created = (reader != NULL);
 
-	http2_response_reader_delete (reader);
+	http_request_client_reader_delete (reader);
 
 	return created;
 
@@ -621,26 +946,26 @@ static void faults_http2_reader_feed_failed (const char *response, const size_t 
 
 	faults_http2_heads = 0;
 
-	faults_watch_start (FAULTS_HTTP2_BRIDGE_INITIAL);
+	faults_watch_start (FAULTS_HTTP2_READER_INITIAL);
 
-	Http2ResponseReader *reader = http2_response_reader_create (&faults_http2_sink, false);
+	HttpRequestClientReader *reader = http_request_client_reader_create (&faults_http2_sink, false);
 	test_check_ptr (reader);
 
 	const unsigned int before = faults_triggered (FAULTS_FUNCTION_REALLOC);
 	faults_arm (FAULTS_FUNCTION_REALLOC, true, failed);
-	const Http2BridgeError error = http2_response_reader_feed (reader, response, size);
+	const HttpRequestClientReaderError error = http_request_client_reader_feed (reader, response, size);
 	faults_disarm (FAULTS_FUNCTION_REALLOC);
 
 	faults_watch_stop ();
 
 	faults_http2_check_triggered (FAULTS_FUNCTION_REALLOC, before);
-	test_check_unsigned_eq (error, HTTP2_BRIDGE_ERROR_MEMORY, NULL);
+	test_check_unsigned_eq (error, HTTP_REQUEST_CLIENT_READER_ERROR_MEMORY, NULL);
 	test_check_unsigned_eq (faults_http2_heads, 0, NULL);
 
 	// a reader that failed keeps its error
-	test_check_unsigned_eq (http2_response_reader_finish (reader), HTTP2_BRIDGE_ERROR_MEMORY, NULL);
+	test_check_unsigned_eq (http_request_client_reader_finish (reader), HTTP_REQUEST_CLIENT_READER_ERROR_MEMORY, NULL);
 
-	http2_response_reader_delete (reader);
+	http_request_client_reader_delete (reader);
 	test_check_unsigned_eq (faults_watch_alive (), 0, "the buffers of the reader leaked");
 
 }
@@ -652,36 +977,21 @@ static void faults_http2_reader (void) {
 	char response[FAULTS_HTTP2_BLOCK_SIZE];
 	const size_t size = faults_http2_response (response, value);
 
-	faults_http2_reader_feed_failed (response, size, FAULTS_HTTP2_BRIDGE_INITIAL);
+	faults_http2_reader_feed_failed (response, size, FAULTS_HTTP2_READER_INITIAL);
 	faults_http2_reader_feed_failed (response, size, FAULTS_HTTP2_GROWN);
 
 	// with memory the response is complete
 	faults_http2_heads = 0;
-	Http2ResponseReader *reader = http2_response_reader_create (&faults_http2_sink, false);
+	HttpRequestClientReader *reader = http_request_client_reader_create (&faults_http2_sink, false);
 	test_check_ptr (reader);
-	test_check_unsigned_eq (http2_response_reader_feed (reader, response, size), HTTP2_BRIDGE_ERROR_NONE, NULL);
-	test_check_true (http2_response_reader_is_complete (reader));
+	test_check_unsigned_eq (
+		http_request_client_reader_feed (reader, response, size), HTTP_REQUEST_CLIENT_READER_ERROR_NONE, NULL
+	);
+	test_check_true (http_request_client_reader_is_complete (reader));
 	test_check_unsigned_eq (faults_http2_heads, 1, NULL);
-	http2_response_reader_delete (reader);
+	http_request_client_reader_delete (reader);
 
 	free (value);
-
-}
-
-static void faults_http2_bridge (void) {
-
-	faults_http2_create_failed (faults_http2_writer_created, FAULTS_FUNCTION_CALLOC, FAULTS_ANY_SIZE, FAULTS_ANY_SIZE);
-	test_check_true (faults_http2_writer_created ());
-
-	faults_http2_writer_method ();
-	faults_http2_writer_field ();
-	faults_http2_writer_head ();
-	faults_http2_writer_data ();
-
-	faults_http2_create_failed (faults_http2_reader_created, FAULTS_FUNCTION_CALLOC, FAULTS_ANY_SIZE, FAULTS_ANY_SIZE);
-	test_check_true (faults_http2_reader_created ());
-
-	faults_http2_reader ();
 
 }
 
@@ -1035,7 +1345,12 @@ void faults_tests_http2 (void) {
 	faults_http2_hpack_decode ();
 	faults_http2_hpack_encode ();
 
-	faults_http2_bridge ();
+	faults_http2_request ();
+
+	faults_http2_create_failed (faults_http2_reader_created, FAULTS_FUNCTION_CALLOC, FAULTS_ANY_SIZE, FAULTS_ANY_SIZE);
+	test_check_true (faults_http2_reader_created ());
+
+	faults_http2_reader ();
 
 	faults_http2_encoder_connection ();
 

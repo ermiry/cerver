@@ -270,6 +270,8 @@ HttpCerver *http_cerver_new (void) {
 		http_cerver->n_ready_requests = 0;
 		http_cerver->n_not_ready_requests = 0;
 
+		http_cerver->drain_expired = false;
+
 		(void) memset (http_cerver->connection_requests, 0, sizeof (http_cerver->connection_requests));
 		http_cerver->n_connection_requests = 0;
 
@@ -284,6 +286,18 @@ HttpCerver *http_cerver_new (void) {
 	}
 
 	return http_cerver;
+
+}
+
+void http_cerver_drain_expire (HttpCerver *http_cerver) {
+
+	if (http_cerver) __atomic_store_n (&http_cerver->drain_expired, true, __ATOMIC_RELEASE);
+
+}
+
+bool http_cerver_drain_is_expired (const HttpCerver *http_cerver) {
+
+	return http_cerver && __atomic_load_n (&http_cerver->drain_expired, __ATOMIC_ACQUIRE);
 
 }
 

@@ -160,6 +160,15 @@ static void http_access_unhandled (
 
 }
 
+// the method of a request that was rejected: the one that the parser found, because a request of HTTP/1.x can be
+// rejected before its headers are complete; the one of a stream of HTTP/2 has no parser, its fields set it
+HttpRequestMethod http_access_rejected_method (const HttpReceive *http_receive) {
+
+	return http_receive->http2 ? http_receive->request->method :
+		(HttpRequestMethod) llhttp_get_method (http_receive_parser_read (http_receive));
+
+}
+
 // logs a request that was answered before its body was handled:
 // a failed authentication, a limit that was exceeded or a file that could not be saved
 static void http_access_rejected (
@@ -173,14 +182,13 @@ static void http_access_rejected (
 	char client[HTTP_ACCESS_CLIENT_SIZE] = { 0 };
 	http_access_client (http_receive, client);
 
-	// the method that the parser found, the request was rejected before its headers were complete
-	const uint8_t method = llhttp_get_method (http_receive_parser_read (http_receive));
+	const HttpRequestMethod method = http_access_rejected_method (http_receive);
 
 	cerver_log_with_date (
 		LOG_TYPE_NONE, LOG_TYPE_NONE,
 		"%s -> [%s] %s - %zu -> %fs -> %s -> %u - %zu%s%s",
 		client,
-		http_request_method_to_string ((HttpRequestMethod) method),
+		http_request_method_to_string (method),
 		path,
 		http_receive->received,
 		process_time,

@@ -7088,6 +7088,21 @@ static void test_receive_access (Cerver *cerver) {
 	test_receive_access_check (&session, &changes);
 	test_receive_session_end (&session);
 
+	// the method of a request that was rejected is the one of its parser; the receive of a stream of HTTP/2 has
+	// a parser that parsed nothing, and its method is the one that its fields set
+	current_case = "access: the method of a rejected request";
+	test_receive_access_feed (&session, cerver, reset_data_request);
+	test_receive_expect (session.http_receive->receive_status == HTTP_RECEIVE_STATUS_COMPLETED);
+	test_receive_expect (http_access_rejected_method (session.http_receive) == session.http_receive->request->method);
+	test_receive_session_end (&session);
+
+	test_receive_session_start (&session, cerver);
+	session.http_receive->http2 = (struct Http2Stream *) &session;
+	session.http_receive->request->method = REQUEST_METHOD_POST;
+	test_receive_expect (http_access_rejected_method (session.http_receive) == REQUEST_METHOD_POST);
+	session.http_receive->http2 = NULL;
+	test_receive_session_end (&session);
+
 }
 
 // a receive is used by all the requests of its connection, with its own memory

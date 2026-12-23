@@ -17,6 +17,10 @@
 // milliseconds without frames that show that nothing else is coming, with the scale of the run
 #define HTTP2_TEST_CLIENT_QUIET						(test_milliseconds (1 << 8))
 
+// the milliseconds that a client that waits for a window waits for the frames of the server, before it looks at
+// its windows again
+#define HTTP2_TEST_CLIENT_WINDOW_STEP				(1 << 2)
+
 // the stream ids that the client keeps a send window for
 #define HTTP2_TEST_CLIENT_STREAM_IDS					(1 << 8)
 

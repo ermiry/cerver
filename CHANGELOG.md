@@ -1,73 +1,62 @@
 ## General
-- Added a drain of the thpools until the deadline of its caller
-- Removing the bytes of the sanitized filenames in one pass
-- Added more than one address & port to listen in the cerver
-- Added the id of the listener that accepted the connections
-- Opening & binding all of the listeners when a cerver starts
-- Accepting connections in every one of the cerver listeners
-- Closing the sockets of all the listeners when a cerver ends
-- Added the connections of each listener to the cerver stats
-- Added the tests of the cervers with more than one listener
-- Taking the TLS of the connections from their own listeners
-- Added a TLS context of its own to each listener of a cerver
-- Keeping the TLS sessions of a listener only in that listener
-- Reloading the TLS contexts of a cerver one after the other
-- Counting every reload of a TLS context only after it ended
-- Comparing the content of the folder of the TLS authorities
-- Skipping the TLS early data in cervers that do not enable it
-- Loading the key stores in an OpenSSL context of their own
-- Waiting for the clients when a token leaves an error behind
-- Stopped stapling OCSP answers that have already expired
-- Ignoring the common names of certificates without a SAN
-- Hiding the queries of the URIs of the keys in all TLS errors
-- Listening in all of the listeners of a cerver with event loops
-- Sharing one deadline between all of the waits of the drains
-- Fixed the timers that are canceled while the wheel expires
-- Fixed closing the stdin when the TLS reloads can not start
-- Fixed holding an event loop with TLS records without data
-- Fixed keeping TLS answers without a limit on a connection
-- Fixed holding a thread with the records of slow TLS clients
-- Updated the README with the TLS of listeners & redirects
-- Updated the roadmap with the TLS listeners in the 2.1b-30
-- Updated the CLAUDE.md with the listeners of the 2.1b-30
-- Added the changes of the 2.1b-30 to the incompatibilities
+- Added every change of the 2.1b-31 to the incompatibilities
+- Updated the roadmap with what the 2.1b-31 did in HTTP/2
+- Updated the CLAUDE.md for the HTTP/2 without its bridge
 
 ## HTTP
-- Updated the comments of how a long filename is sanitized
-- Answering the missing static files like the rest of their path
-- Limiting the size of the headers of every part of multiparts
-- Added the listener to the settings that every route inherits
-- Building the Allow & the CORS of the routes of all listeners
-- Matching only the routes that each listener of a cerver has
-- Answering with a 404 the routes that other listeners serve
-- Added the listeners of the routes to their JSON & their log
-- Added a redirect to https for the listeners without any TLS
-- Added the Strict-Transport-Security of the TLS responses
-- Rejecting all the late requests of pools that already closed
-- Sending the small responses of HTTP/2 without any delays
-
-## Examples
-- Added an example of a cerver that only serves using https
+- Added what a request says of itself to the receive of HTTP
+- Sending the responses of the HTTP/2 streams by protocol
+- Filling the requests of the HTTP/2 streams from their fields
+- Added the version, the scheme and the trailers of requests
+- Keeping the trailers of the chunked bodies of the HTTP/1.1
+- Added handlers that read the body of HTTP/2 by its pieces
+- Reading the body of HTTP/1.1 by pieces in threads cervers
+- Moving the unread body of a stream to the start of its data
+- Fixed the size of the HPACK table of the settings of clients
+- Removed the max size of a request of the HTTP/2 settings
+- Remembering as many reset streams as the settings allow
+- Moved the reader of HTTP/1.1 responses to the client code
+- Removed the bridge of HTTP/2 with its tests and its fuzzer
+- Sending a 100 Continue to the streams that read by pieces
+- Added the flag of the drain of an HTTP cerver that expired
+- Fixed the files of the reset streams and the reads in a drain
+- Closing HTTP/1.1 connections whose body was left unread
+- Leaving the answer of a body read by pieces to its handler
+- Fixed the ends, waits and trailers of the HTTP/2 responses
+- Documented the time of each read of the bodies by pieces
+- Added a warning for the time of the bodies read by pieces
+- Fixed the heads & window updates left after stream resets
+- Fixed the data, trailers & ends that left after a stream reset
+- Fixed the data of the tunnels sent after a stream was reset
+- Fixed the method of the rejected streams in the access log
+- Fixed the window of the data that waits for the WebSocket
+- Updated the note of the HTTP/2 body limit to be a warning
+- Rejecting requests of streams without memory for their url
+- Fixed the time of a read of a body by pieces to be only one
 
 ## Tests
-- Added the tests of the thpool drained until some deadlines
-- Added the tests of the sanitized filenames in just one pass
-- Added the cervers with listeners to the sweep of the faults
-- Fixed the missed signals in the test of interrupted receives
-- Waiting longer for the sends of the tests of disconnections
-- Starting the nginx of the tests when both instances started
-- Added the tests of the static files that are missing in paths
-- Added the tests of the limit of all the headers of each part
-- Added the tests of the match of the routes of each listener
-- Added the tests of the requests that all listeners will serve
-- Added a fault in the memory of the listeners of every route
-- Added the tests of the routes in cervers with two real ports
-- Fuzzing the match of the routes tree with two listeners too
-- Added the tests of listeners with TLS contexts of their own
-- Added the tests of TLS reloads from many threads at once
-- Added the tests of OCSP answers & names of a certificate
-- Added the tests of the single deadline of the cerver drains
-- Added the tests of the routes of listeners with event loops
-- Added the tests of the folders of authorities and early data
-- Added the tests of routes by listener over TLS and HTTP/2
-- Added the tests of the key stores of an app & their reloads
+- Added the relay that runs the Autobahn tests over HTTP/2
+- Updated the HTTP/2 tests to the requests from their fields
+- Added the tests of the trailers of the requests over HTTP/2
+- Added the tests of the trailers of a chunked HTTP/1.1 body
+- Added the tests of the HTTP/2 bodies read by their pieces
+- Added the first tests of the HTTP/1.1 bodies read by pieces
+- Added the test of the HPACK table size that a cerver takes
+- Moved the tests and the fuzzer of the reader to the clients
+- Added the tests of HTTP/1.1 bodies that are read by pieces
+- Added the tests of the back pressure & of early responses
+- Added the test of the 100 Continue of the HTTP/2 streams
+- Added the tests of responses, files and bodies that are cut
+- Added the tests of the guards of all the HTTP/2 responses
+- Updated the test of the unread body to a 304 with its etag
+- Added the tests of a body that hides a request & of trailers
+- Added a new fuzzer of the requests of the HTTP/2 streams
+- Added the tests of equal heads & of the memory of a body
+- Added the 304 & the compressed one to the test of heads
+- Added the suppression of the handshake for the analyzers
+- Added the test of padded data & fixed the one without zlib
+- Added the test of a window that new settings left negative
+- Added the test of the method of a rejected HTTP/2 stream
+- Updated the test of the data that waits for the WebSocket
+- Added the unit tests of the request of the HTTP/2 streams
+- Added the tests of the bytes that give a body read no time

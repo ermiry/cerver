@@ -2400,7 +2400,11 @@ static void cerver_receive_http_handle (
 		// what the request that ended did not use, read before its receive starts again
 		const size_t unparsed = http_receive->unparsed;
 
-		data += (remaining - unparsed);
+		// a handler that read the body of its request by pieces can have received more bytes into the buffer:
+		// what is left of them starts where its parser stopped
+		if (http_receive->source.refilled) data = http_receive->source.buffer + http_receive->source.position;
+		else data += (remaining - unparsed);
+
 		remaining = cerver_receive_http_next (http_receive) ? unparsed : 0;
 	}
 
@@ -2611,6 +2615,10 @@ static inline u8 cerver_receive_http_actual (
 
 			CERVER_STATS_ADD (cr->cerver->stats->total_n_receives_done, 1);
 			CERVER_STATS_ADD (cr->cerver->stats->total_bytes_received, (u64) rc);
+
+			// the handler of a request can read its body by pieces from this buffer, and receive into it
+			http_receive->source.buffer = buffer;
+			http_receive->source.size = buffer_size;
 
 			cerver_receive_http_handle (http_receive, buffer, (size_t) rc);
 

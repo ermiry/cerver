@@ -9,6 +9,8 @@
 #include <stdbool.h>
 #include <stddef.h>
 
+#include <sys/types.h>
+
 #include "cerver/types/string.h"
 
 #include "cerver/collections/dlist.h"
@@ -92,6 +94,24 @@ typedef struct HttpRequestTls {
 	struct TlsCertificate *client_certificate;
 
 } HttpRequestTls;
+
+/**
+ * @brief The version of the protocol of a request.
+ *
+ * @since 2.1b-31
+ */
+typedef enum HttpProtocolVersion {
+
+	/** @brief The request has no version yet: nothing of it was parsed. */
+	HTTP_PROTOCOL_VERSION_NONE			= 0,
+	/** @brief HTTP/1.0. */
+	HTTP_PROTOCOL_VERSION_1_0			= 1,
+	/** @brief HTTP/1.1. */
+	HTTP_PROTOCOL_VERSION_1_1			= 2,
+	/** @brief HTTP/2: the request of a stream, never the one of a parser of HTTP/1.x. */
+	HTTP_PROTOCOL_VERSION_2				= 3
+
+} HttpProtocolVersion;
 
 /**
  * @brief A request.
@@ -225,6 +245,37 @@ struct _HttpRequest {
 	 */
 	size_t n_body_pairs;
 
+	/**
+	 * @brief The version of the protocol that the request came in, set when its head is complete.
+	 *
+	 * @since 2.1b-31
+	 */
+	HttpProtocolVersion version;
+
+	/**
+	 * @brief The scheme that a request of HTTP/2 said (its `:scheme`), in the arena of the request; NULL for a
+	 * request of HTTP/1.x, whose scheme is the one of its connection.
+	 *
+	 * @since 2.1b-31
+	 */
+	const char *scheme;
+
+	/**
+	 * @brief The trailers of the request, the fields that came after its body; NULL without them. They are not
+	 * the request's own: they live as long as it does.
+	 *
+	 * @since 2.1b-31
+	 */
+	const HttpHeaders *trailers;
+
+	/**
+	 * @brief The receive of the connection that the request came in, that reads the body of a request whose
+	 * handler asks for it by pieces; NULL for a request that was not received. Only cerver reads it.
+	 *
+	 * @since 2.1b-31
+	 */
+	struct _HttpReceive *receive;
+
 };
 
 /** @brief A request, see struct _HttpRequest. */
@@ -311,6 +362,95 @@ CERVER_EXPORT const char *http_request_get_id (
  */
 CERVER_EXPORT const char *http_request_get_client_ip (
 	const HttpRequest *http_request
+);
+
+/**
+ * @brief Returns the version of the protocol that a request came in.
+ *
+ * A handler answers the requests of every version the same way; this tells them apart for what depends on the
+ * protocol, like what a log says.
+ *
+ * @param[in] http_request the request
+ * @return the version, #HTTP_PROTOCOL_VERSION_2 for the request of a stream of HTTP/2
+ * @since 2.1b-31
+ */
+CERVER_EXPORT HttpProtocolVersion http_request_get_protocol_version (
+	const HttpRequest *http_request
+);
+
+/**
+ * @brief Returns the scheme of a request.
+ *
+ * @param[in] http_request the request
+ * @return the `:scheme` of a request of HTTP/2; for a request of HTTP/1.x, "https" when its connection has TLS
+ * and "http" when it does not; a string that the request owns or a static one
+ * @since 2.1b-31
+ */
+CERVER_EXPORT const char *http_request_get_scheme (
+	const HttpRequest *http_request
+);
+
+/**
+ * @brief Returns the number of trailers of a request: the fields that its client sent after its body, the ones
+ * of a chunked body in HTTP/1.1 and the header block that ends its stream in HTTP/2.
+ *
+ * @param[in] http_request the request
+ * @return the number of trailers, 0 without them
+ * @since 2.1b-31
+ */
+CERVER_EXPORT unsigned int http_request_get_trailers_count (
+	const HttpRequest *http_request
+);
+
+/**
+ * @brief Returns the value of a trailer of a request.
+ *
+ * @param[in] http_request the request
+ * @param[in] name the name of the trailer, in any case
+ * @param[out] length the length of the value, it can be NULL
+ * @return the value of the first trailer with that name, terminated like the line of a header and not with a
+ * '\0' (use its length); NULL when the request has no trailer with that name
+ * @since 2.1b-31
+ */
+CERVER_EXPORT const char *http_request_get_trailer (
+	const HttpRequest *http_request, const char *name, size_t *length
+);
+
+/**
+ * @brief Returns whether the handler of a request reads its body by pieces: its endpoint asked for it with
+ * http_endpoint_set_body_streaming () and the connection of the request can give its body that way.
+ *
+ * @param[in] http_request the request
+ * @return true when the body is read with http_request_body_read (); false when the request has its body like
+ * any other (http_request_get_body ()), also for a request without a body
+ * @since 2.1b-31
+ */
+CERVER_EXPORT bool http_request_body_is_streaming (
+	const HttpRequest *http_request
+);
+
+/**
+ * @brief Reads bytes of the body of a request whose handler reads it by pieces, and waits for them while its
+ * client has not sent them, up to the time that the cerver gives to a request
+ * (http_cerver_set_request_timeout ()).
+ *
+ * The handler calls it until it returns 0. A client only sends as fast as the handler reads: in HTTP/2 the
+ * window of the stream of the request is given back with what was read. The trailers of the request are there
+ * after it returned 0.
+ *
+ * @param[in,out] http_request the request, inside its handler
+ * @param[out] buffer where the bytes are copied
+ * @param[in] size the bytes that the buffer takes
+ * @return the bytes that were read; 0 when the body ended; -1 on error, with errno: EINVAL for a request whose
+ * body is not streamed or a NULL argument, ETIMEDOUT when no bytes arrived in time, ECONNRESET for a client that
+ * left or reset its request, EFBIG for a body over the max body size of its endpoint, EBADMSG for a body that is
+ * not valid (it does not match its Content-Length, or its chunks are not valid), ECANCELED when its cerver stopped
+ * and the time that it gave to its connections to end (cerver_set_drain_timeout ()) is over
+ * @threadsafety Only the thread that handles the request reads its body.
+ * @since 2.1b-31
+ */
+CERVER_EXPORT ssize_t http_request_body_read (
+	HttpRequest *http_request, void *buffer, const size_t size
 );
 
 /**
