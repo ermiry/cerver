@@ -1,3 +1,4 @@
+#include <errno.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -6,6 +7,7 @@
 #include <strings.h>
 #include <time.h>
 
+#include <dlfcn.h>
 #include <poll.h>
 #include <pthread.h>
 #include <sched.h>
@@ -694,6 +696,183 @@ static void server_test_file_handler (const HttpReceive *http_receive, const Htt
 
 }
 
+#pragma region held
+
+// a thread that stops right after it leaves the socket of its connection: what it did not do before that, the other
+// responses of the connection wait for. The runtime of a sanitizer has the unlock, so its builds do not hold any
+
+// more than the time that the client waits for the other response
+#define SERVER_HELD_SECONDS					8
+
+#define SERVER_HELD_TIMEOUT					(1 << 11)
+
+#define SERVER_HELD_STEP_NANOSECONDS		(1000 * 1000)
+
+// a file of one piece that does not leave with its head, and the largest one that does
+#define SERVER_HELD_FILE_SIZE				((1 << 15) + 1)
+
+#if defined (__SANITIZE_THREAD__) || defined (__SANITIZE_ADDRESS__)
+	#define SERVER_HELD_SANITIZED
+#elif defined (__has_feature)
+	#if __has_feature (thread_sanitizer) || __has_feature (address_sanitizer)
+		#define SERVER_HELD_SANITIZED
+	#endif
+#endif
+
+// the head of a file leaves the socket before its contents
+#define SERVER_HELD_FILE_SKIPPED			1
+
+// the mutex whose unlock stops the thread, after the ones that are skipped
+static __thread pthread_mutex_t *server_held_mutex = NULL;
+static __thread unsigned int server_held_skipped = 0;
+
+// with __atomic
+static bool server_held_reached = false;
+static bool server_held_released = false;
+
+#ifndef SERVER_HELD_SANITIZED
+
+// the definition matches the declaration of glibc, that does not throw in C++
+#ifdef __cplusplus
+#define SERVER_HELD_NO_THROW				noexcept (true)
+#define SERVER_HELD_LINKAGE					extern "C"
+#else
+#define SERVER_HELD_NO_THROW
+#define SERVER_HELD_LINKAGE
+#endif
+
+typedef int (*ServerHeldUnlock) (pthread_mutex_t *mutex);
+
+static void server_held_wait (void) {
+
+	static const struct timespec step = { 0, SERVER_HELD_STEP_NANOSECONDS };
+
+	__atomic_store_n (&server_held_reached, true, __ATOMIC_SEQ_CST);
+
+	const double deadline = test_wait_now () + (double) (SERVER_HELD_SECONDS * test_time_scale ());
+	while (!__atomic_load_n (&server_held_released, __ATOMIC_SEQ_CST) && (test_wait_now () < deadline)) {
+		(void) nanosleep (&step, NULL);
+	}
+
+}
+
+// the one of the system, the one after this program
+static ServerHeldUnlock server_held_unlock_next (void) {
+
+	static ServerHeldUnlock next = NULL;
+
+	ServerHeldUnlock found = __atomic_load_n (&next, __ATOMIC_ACQUIRE);
+	if (!found) {
+		// a function pointer can not be converted from a void * in ISO C, its bytes are copied
+		void *symbol = dlsym (RTLD_NEXT, "pthread_mutex_unlock");
+		(void) memcpy (&found, &symbol, sizeof (ServerHeldUnlock));
+		__atomic_store_n (&next, found, __ATOMIC_RELEASE);
+	}
+
+	return found;
+
+}
+
+SERVER_HELD_LINKAGE int pthread_mutex_unlock (pthread_mutex_t *mutex) SERVER_HELD_NO_THROW {
+
+	const bool watched = (mutex == server_held_mutex);
+	const bool held = watched && !server_held_skipped;
+
+	if (held) server_held_mutex = NULL;
+	else if (watched) server_held_skipped -= 1;
+
+	ServerHeldUnlock next = server_held_unlock_next ();
+	const int result = next ? next (mutex) : EINVAL;
+
+	if (held) server_held_wait ();
+
+	return result;
+
+}
+
+// the waits of the threads with a deadline last longer while this is set: a stream that nobody wakes up does not go
+// on by itself; with __atomic
+static bool server_waits_long = false;
+static unsigned int server_waits_woken = 0;
+
+// more than the time that the client waits for a frame
+#define SERVER_WAITS_SECONDS				32
+
+typedef int (*ServerWaitsTimed) (pthread_cond_t *condition, pthread_mutex_t *mutex, const struct timespec *deadline);
+
+// the one of the system: the first version of some machines has another condition, and it is the one of dlsym ()
+static ServerWaitsTimed server_waits_next (void) {
+
+	static ServerWaitsTimed next = NULL;
+
+	ServerWaitsTimed found = __atomic_load_n (&next, __ATOMIC_ACQUIRE);
+	if (!found) {
+		void *symbol = dlvsym (RTLD_NEXT, "pthread_cond_timedwait", "GLIBC_2.3.2");
+		if (!symbol) symbol = dlsym (RTLD_NEXT, "pthread_cond_timedwait");
+		(void) memcpy (&found, &symbol, sizeof (ServerWaitsTimed));
+		__atomic_store_n (&next, found, __ATOMIC_RELEASE);
+	}
+
+	return found;
+
+}
+
+SERVER_HELD_LINKAGE int pthread_cond_timedwait (
+	pthread_cond_t *condition, pthread_mutex_t *mutex, const struct timespec *deadline
+) {
+
+	const bool waits_long = __atomic_load_n (&server_waits_long, __ATOMIC_SEQ_CST);
+
+	struct timespec until = *deadline;
+	if (waits_long) until.tv_sec += SERVER_WAITS_SECONDS;
+
+	const int result = server_waits_next () (condition, mutex, &until);
+	if (waits_long && !result) (void) __atomic_add_fetch (&server_waits_woken, 1, __ATOMIC_SEQ_CST);
+
+	return result;
+
+}
+
+#endif
+
+// waits until the thread of the response stopped
+static void server_held_expect (void) {
+
+	#ifndef SERVER_HELD_SANITIZED
+	static const struct timespec step = { 0, SERVER_HELD_STEP_NANOSECONDS };
+
+	const double deadline = test_wait_now () + (double) test_time_scale ();
+	while (!__atomic_load_n (&server_held_reached, __ATOMIC_SEQ_CST) && (test_wait_now () < deadline)) {
+		(void) nanosleep (&step, NULL);
+	}
+
+	test_check_true (__atomic_load_n (&server_held_reached, __ATOMIC_SEQ_CST));
+	#endif
+
+}
+
+// GET /held, a small response
+static void server_held_handler (const HttpReceive *http_receive, const HttpRequest *request) {
+
+	server_held_skipped = 0;
+	server_held_mutex = http_receive->cr->socket->write_mutex;
+
+	server_test_json_handler (http_receive, request);
+
+}
+
+// GET /piece, a file of one piece
+static void server_held_file_handler (const HttpReceive *http_receive, const HttpRequest *request) {
+
+	server_held_skipped = SERVER_HELD_FILE_SKIPPED;
+	server_held_mutex = http_receive->cr->socket->write_mutex;
+
+	server_test_file_handler (http_receive, request);
+
+}
+
+#pragma endregion
+
 static void server_test_pieces_handler (
 	const HttpReceive *http_receive, const HttpRequest *request
 );
@@ -1266,6 +1445,125 @@ static void server_tunnel_routes (HttpCerver *http_cerver) {
 
 #pragma endregion
 
+#pragma region order handlers
+
+// the requests of the queue that started, and the place of the last one of them
+static unsigned int server_order_started = 0;
+static unsigned int server_order_last = 0;
+
+static void server_order_reset (void) {
+
+	__atomic_store_n (&server_order_started, 0, __ATOMIC_SEQ_CST);
+	__atomic_store_n (&server_order_last, 0, __ATOMIC_SEQ_CST);
+
+}
+
+// GET /order/next
+static void server_order_next_handler (
+	const HttpReceive *http_receive, const HttpRequest *request
+) {
+
+	(void) __atomic_add_fetch (&server_order_started, 1, __ATOMIC_SEQ_CST);
+	server_test_json_handler (http_receive, request);
+
+}
+
+// GET /order/last keeps its place
+static void server_order_last_handler (
+	const HttpReceive *http_receive, const HttpRequest *request
+) {
+
+	const unsigned int started = __atomic_add_fetch (&server_order_started, 1, __ATOMIC_SEQ_CST);
+	__atomic_store_n (&server_order_last, started, __ATOMIC_SEQ_CST);
+	server_test_json_handler (http_receive, request);
+
+}
+
+// GET /order/late, a large response that says that it is the least urgent one
+static void server_order_late_handler (
+	const HttpReceive *http_receive, const HttpRequest *request
+) {
+
+	(void) request;
+
+	HttpResponse *response = http_response_create (
+		HTTP_STATUS_OK, server_test_large, SERVER_TEST_LARGE_SIZE
+	);
+
+	if (response) {
+		(void) http_response_set_priority (response, HTTP2_PRIORITY_URGENCIES - 1, false);
+		(void) http_response_compile (response);
+		(void) http_response_send (response, http_receive);
+		http_response_delete (response);
+	}
+
+}
+
+// a large response whose priority header has only one member
+static void server_order_member_send (const HttpReceive *http_receive, const char *member) {
+
+	HttpResponse *response = http_response_create (
+		HTTP_STATUS_OK, server_test_large, SERVER_TEST_LARGE_SIZE
+	);
+
+	if (response) {
+		(void) http_response_header_set_with_name (response, "priority", member);
+		(void) http_response_compile (response);
+		(void) http_response_send (response, http_receive);
+		http_response_delete (response);
+	}
+
+}
+
+// GET /order/turns
+static void server_order_turns_handler (
+	const HttpReceive *http_receive, const HttpRequest *request
+) {
+
+	(void) request;
+
+	server_order_member_send (http_receive, "i");
+
+}
+
+// GET /order/least
+static void server_order_least_handler (
+	const HttpReceive *http_receive, const HttpRequest *request
+) {
+
+	(void) request;
+
+	server_order_member_send (http_receive, "u=7");
+
+}
+
+static void server_order_routes (HttpCerver *http_cerver) {
+
+	HttpGroup *order = http_cerver_group_create (http_cerver, "order");
+	test_check_ptr (order);
+
+	test_check_ptr (http_group_get (order, "next", server_order_next_handler));
+	test_check_ptr (http_group_get (order, "last", server_order_last_handler));
+
+	HttpEndpoint *urgent = http_group_get (order, "urgent", server_test_large_handler);
+	test_check_ptr (urgent);
+	http_endpoint_set_priority (urgent, 0, false);
+
+	HttpEndpoint *shared = http_group_get (order, "shared", server_test_large_handler);
+	test_check_ptr (shared);
+	http_endpoint_set_priority (shared, HTTP2_PRIORITY_DEFAULT_URGENCY, true);
+
+	test_check_ptr (http_group_get (order, "turns", server_order_turns_handler));
+	test_check_ptr (http_group_get (order, "least", server_order_least_handler));
+
+	HttpEndpoint *late = http_group_get (order, "late", server_order_late_handler);
+	test_check_ptr (late);
+	http_endpoint_set_priority (late, 0, false);
+
+}
+
+#pragma endregion
+
 // the endpoints whose handler reads the body of its requests by pieces, one of them with a small limit
 static void server_pieces_routes (HttpCerver *http_cerver) {
 
@@ -1306,12 +1604,16 @@ static void server_test_routes (HttpCerver *http_cerver) {
 	server_tunnel_routes (http_cerver);
 	server_pieces_routes (http_cerver);
 
+	server_order_routes (http_cerver);
+
 	http_cerver_route_register (http_cerver, http_route_create (REQUEST_METHOD_GET, "json", server_test_json_handler));
 	http_cerver_route_register (http_cerver, http_route_create (REQUEST_METHOD_POST, "echo", server_test_echo_handler));
 	http_cerver_route_register (http_cerver, http_route_create (REQUEST_METHOD_POST, "upload", server_test_json_handler));
 	http_cerver_route_register (http_cerver, http_route_create (REQUEST_METHOD_POST, "upload-queue", server_test_queue_handler));
 	http_cerver_route_register (http_cerver, http_route_create (REQUEST_METHOD_POST, "described", server_test_described_handler));
 	http_cerver_route_register (http_cerver, http_route_create (REQUEST_METHOD_GET, "file", server_test_file_handler));
+	http_cerver_route_register (http_cerver, http_route_create (REQUEST_METHOD_GET, "held", server_held_handler));
+	http_cerver_route_register (http_cerver, http_route_create (REQUEST_METHOD_GET, "piece", server_held_file_handler));
 	http_cerver_route_register (http_cerver, http_route_create (REQUEST_METHOD_GET, "status", server_test_status_handler));
 
 	HttpGroup *heads = http_cerver_group_create (http_cerver, "heads");
@@ -2797,6 +3099,49 @@ static void test_server_file_reset (void) {
 
 	http2_client_close (&client);
 	server_test_stop (server);
+
+	(void) unlink (server_test_file);
+
+}
+
+// a response that ended leaves its place between the ones that send before it leaves the socket: the next response of
+// the connection does not wait for its thread
+static void test_server_place_before_socket (void) {
+
+	static const char *paths[] = { "/held", "/piece" };
+
+	server_test_file_create (SERVER_HELD_FILE_SIZE);
+
+	for (unsigned int index = 0; index < (sizeof (paths) / sizeof (paths[0])); index++) {
+		__atomic_store_n (&server_held_reached, false, __ATOMIC_SEQ_CST);
+		__atomic_store_n (&server_held_released, false, __ATOMIC_SEQ_CST);
+
+		ServerTest *server = server_test_start (NULL);
+
+		Http2TestClient client;
+		http2_client_connect (&client, server->port);
+
+		Http2TestResponse response;
+		http2_client_get (&client, 1, paths[index], &response);
+		test_check_unsigned_eq (response.status, 200, NULL);
+		http2_client_response_end (&response);
+
+		server_held_expect ();
+		http2_client_request (&client, 3, "GET", "/json", NULL, 0, true);
+
+		http2_client_response_init (&response, 3);
+		test_check (
+			http2_client_collect (&client, &response, 1, (int) test_milliseconds (SERVER_HELD_TIMEOUT)),
+			"the response waited for the thread of the one before it"
+		);
+		test_check_unsigned_eq (response.status, 200, NULL);
+		http2_client_response_end (&response);
+
+		__atomic_store_n (&server_held_released, true, __ATOMIC_SEQ_CST);
+
+		http2_client_close (&client);
+		server_test_stop (server);
+	}
 
 	(void) unlink (server_test_file);
 
@@ -4722,6 +5067,12 @@ static void server_test_send_push_setting (Http2TestClient *client) {
 
 }
 
+static void server_test_send_priorities_setting (Http2TestClient *client) {
+
+	server_test_send_one_setting (client, HTTP2_SETTING_NO_RFC7540_PRIORITIES, 2);
+
+}
+
 static void server_test_send_large_window_setting (Http2TestClient *client) {
 
 	server_test_send_one_setting (client, HTTP2_SETTING_INITIAL_WINDOW_SIZE, ((u32) HTTP2_WINDOW_MAX_SIZE) + 1);
@@ -4800,6 +5151,7 @@ static const ServerTestConnectionError server_test_connection_errors[] = {
 	{ "first frame not SETTINGS", false, server_test_send_ping_first, HTTP2_ERROR_PROTOCOL_ERROR },
 	{ "SETTINGS of 7 bytes", false, server_test_send_odd_settings, HTTP2_ERROR_FRAME_SIZE_ERROR },
 	{ "SETTINGS_ENABLE_PUSH of 2", false, server_test_send_push_setting, HTTP2_ERROR_PROTOCOL_ERROR },
+	{ "SETTINGS_NO_RFC7540_PRIORITIES of 2", false, server_test_send_priorities_setting, HTTP2_ERROR_PROTOCOL_ERROR },
 	{ "SETTINGS_INITIAL_WINDOW_SIZE over 2^31 - 1", false, server_test_send_large_window_setting, HTTP2_ERROR_FLOW_CONTROL_ERROR },
 	{ "SETTINGS_MAX_FRAME_SIZE under 2^14", false, server_test_send_small_frame_setting, HTTP2_ERROR_PROTOCOL_ERROR },
 	{ "WINDOW_UPDATE of 0 on stream 0", true, server_test_send_empty_update, HTTP2_ERROR_PROTOCOL_ERROR },
@@ -7537,6 +7889,635 @@ static void test_server_events_output_quiet (void) {
 
 #pragma endregion
 
+#pragma region order
+
+// the DATA frames of a turn whose streams are checked, and the bytes that let them out
+#define SERVER_ORDER_FRAMES					8
+#define SERVER_ORDER_WINDOW					(SERVER_ORDER_FRAMES * HTTP2_FRAME_DEFAULT_MAX_SIZE)
+
+// the frames in a row of a stream in its turn: a thread sends some before it wakes up the one of the next stream
+#define SERVER_ORDER_TURN_LOOP				1
+#define SERVER_ORDER_TURN_THREADS			2
+
+// a piece of a file can be in two frames
+#define SERVER_ORDER_MAX_FRAMES				(SERVER_ORDER_FRAMES * 3)
+
+// less than what a WebSocket and a response have to send, so one of them could take it all
+#define SERVER_ORDER_SHARED_WINDOW			(SERVER_ORDER_WINDOW >> 1)
+#define SERVER_ORDER_SHARED_FRAMES			3
+
+// the window of the streams: only the one of the connection holds them
+#define SERVER_ORDER_STREAM_WINDOW			(1 << 20)
+
+#define SERVER_ORDER_STREAMS				2
+
+// the streams that are queued after the one with the lowest priority
+#define SERVER_ORDER_QUEUED					4
+
+// the responses that wait at once in a connection, that uses a half of the threads
+#define SERVER_ORDER_MANY					6
+#define SERVER_ORDER_MANY_THREADS			(SERVER_ORDER_MANY * 2)
+
+// some turns of each response, and the most threads that wake up in them: one in each turn, and all of them with the
+// window, with a margin that is less than what turns of one frame need
+#define SERVER_ORDER_WAKES_TURNS			(SERVER_ORDER_MANY * 4)
+#define SERVER_ORDER_WAKES_WINDOW			(SERVER_ORDER_WAKES_TURNS * SERVER_ORDER_TURN_THREADS * HTTP2_FRAME_DEFAULT_MAX_SIZE)
+#define SERVER_ORDER_WAKES_MAX				(SERVER_ORDER_WAKES_TURNS + (SERVER_ORDER_MANY * 3))
+
+// the times that a WebSocket waits behind a small response, how many can be late, and after how long
+#define SERVER_ORDER_REST_ROUNDS			16
+#define SERVER_ORDER_REST_LATE				1
+#define SERVER_ORDER_REST_SECONDS			0.128
+
+// the ids of the two streams of a check
+#define SERVER_ORDER_FIRST					1
+#define SERVER_ORDER_SECOND					3
+
+// two large responses that share a connection, and which one gets its window
+typedef struct ServerOrder {
+
+	const char *name;
+
+	// the path and the priority header of the requests, NULL without it
+	const char *paths[SERVER_ORDER_STREAMS];
+	const char *priorities[SERVER_ORDER_STREAMS];
+
+	// a PRIORITY_UPDATE of a stream before the requests, and one while both responses wait
+	u32 updated;
+	const char *early;
+	const char *late;
+
+	// the stream that gets every frame, 0 when they take turns
+	u32 expected;
+
+} ServerOrder;
+
+// each order whose winner is one stream is also checked the other way: the same stream never wins both
+static const ServerOrder server_orders[] = {
+	{ "urgency", { "/large", "/large" }, { "u=5", "u=1" }, 0, NULL, NULL, SERVER_ORDER_SECOND },
+	{ "urgency, the other way", { "/large", "/large" }, { "u=1", "u=5" }, 0, NULL, NULL, SERVER_ORDER_FIRST },
+	{ "urgency of a file", { "/large", "/file" }, { "u=5", "u=1" }, 0, NULL, NULL, SERVER_ORDER_SECOND },
+	{ "urgency of a file, the other way", { "/file", "/large" }, { "u=1", "u=5" }, 0, NULL, NULL, SERVER_ORDER_FIRST },
+	{ "serial files", { "/file", "/file" }, { "u=3", "u=3" }, 0, NULL, NULL, SERVER_ORDER_FIRST },
+	{ "urgency of incremental ones", { "/large", "/large" }, { "u=5, i", "u=1, i" }, 0, NULL, NULL, SERVER_ORDER_SECOND },
+	{ "urgency of incremental ones, the other way", { "/large", "/large" }, { "u=1, i", "u=5, i" }, 0, NULL, NULL, SERVER_ORDER_FIRST },
+	{ "early update", { "/large", "/large" }, { NULL, NULL }, SERVER_ORDER_SECOND, "u=0", NULL, SERVER_ORDER_SECOND },
+	{ "early update, the other way", { "/large", "/large" }, { NULL, NULL }, SERVER_ORDER_FIRST, "u=0", NULL, SERVER_ORDER_FIRST },
+	{ "early update over the header", { "/large", "/large" }, { "u=2", "u=7" }, SERVER_ORDER_SECOND, "u=0", NULL, SERVER_ORDER_SECOND },
+	{ "early update over the header, the other way", { "/large", "/large" }, { "u=7", "u=2" }, SERVER_ORDER_FIRST, "u=0", NULL, SERVER_ORDER_FIRST },
+	{ "late update", { "/large", "/large" }, { "u=1", "u=5" }, SERVER_ORDER_SECOND, NULL, "u=0", SERVER_ORDER_SECOND },
+	{ "late update, the other way", { "/large", "/large" }, { "u=5", "u=1" }, SERVER_ORDER_FIRST, NULL, "u=0", SERVER_ORDER_FIRST },
+	{ "late update of a file", { "/file", "/file" }, { "u=1", "u=5" }, SERVER_ORDER_SECOND, NULL, "u=0", SERVER_ORDER_SECOND },
+	{ "late update of a file, the other way", { "/file", "/file" }, { "u=5", "u=1" }, SERVER_ORDER_FIRST, NULL, "u=0", SERVER_ORDER_FIRST },
+	{ "route over the client", { "/large", "/order/urgent" }, { "u=2", "u=7" }, 0, NULL, NULL, SERVER_ORDER_SECOND },
+	{ "route over the client, the other way", { "/order/urgent", "/large" }, { "u=7", "u=2" }, 0, NULL, NULL, SERVER_ORDER_FIRST },
+	{ "response over the route", { "/order/late", "/large" }, { "u=0", "u=5" }, 0, NULL, NULL, SERVER_ORDER_SECOND },
+	{ "response over the route, the other way", { "/large", "/order/late" }, { "u=5", "u=0" }, 0, NULL, NULL, SERVER_ORDER_FIRST },
+	{ "incremental route", { "/order/shared", "/order/shared" }, { "u=3", "u=3" }, 0, NULL, NULL, 0 },
+	{ "response without an urgency", { "/order/turns", "/large" }, { "u=5", "u=1" }, 0, NULL, NULL, SERVER_ORDER_SECOND },
+	{ "response without an urgency, the other way", { "/large", "/order/turns" }, { "u=1", "u=5" }, 0, NULL, NULL, SERVER_ORDER_FIRST },
+	{ "incremental response", { "/order/turns", "/order/turns" }, { "u=3", "u=3" }, 0, NULL, NULL, 0 },
+	{ "response with only an urgency", { "/order/least", "/order/least" }, { "i", "i" }, 0, NULL, NULL, 0 },
+	{ "serial", { "/large", "/large" }, { "u=3", "u=3" }, 0, NULL, NULL, SERVER_ORDER_FIRST },
+	{ "one signal", { "/large", "/large" }, { NULL, "u=3" }, 0, NULL, NULL, SERVER_ORDER_FIRST },
+	{ "incremental", { "/large", "/large" }, { "i", "i" }, 0, NULL, NULL, 0 },
+	{ "without a signal", { "/large", "/large" }, { NULL, NULL }, 0, NULL, NULL, 0 },
+	{ "late update to incremental", { "/large", "/large" }, { "i", "u=3" }, SERVER_ORDER_SECOND, NULL, "i", 0 }
+};
+
+#define SERVER_ORDER_COUNT					(sizeof (server_orders) / sizeof (server_orders[0]))
+
+static void server_order_request (
+	Http2TestClient *client, const u32 stream_id, const char *path, const char *priority
+) {
+
+	const Http2TestField field = { "priority", priority };
+	http2_client_request (client, stream_id, "GET", path, &field, priority ? 1 : 0, true);
+
+}
+
+static void server_order_update (Http2TestClient *client, const u32 stream_id, const char *priority) {
+
+	u8 payload[HTTP2_FRAME_WORD_SIZE + HTTP2_PRIORITY_VALUE_SIZE];
+	const size_t length = strlen (priority);
+
+	http2_frame_word_write (payload, stream_id);
+	(void) memcpy (payload + HTTP2_FRAME_WORD_SIZE, priority, length);
+
+	http2_client_send_frame (client, HTTP2_FRAME_TYPE_PRIORITY_UPDATE, 0, 0, payload, HTTP2_FRAME_WORD_SIZE + length);
+
+}
+
+// opens the window of the connection for some frames, and checks the stream of each one
+static void server_order_check_frames (Http2TestClient *client, const ServerOrder *order) {
+
+	http2_client_send_word (client, HTTP2_FRAME_TYPE_WINDOW_UPDATE, 0, SERVER_ORDER_WINDOW);
+
+	u32 streams[SERVER_ORDER_MAX_FRAMES];
+
+	// the frames of a file end where its pieces do
+	bool right = true;
+	size_t received = 0;
+	unsigned int count = 0;
+	unsigned int in_row = 0;
+	const unsigned int turn = (server_test_handler_type == CERVER_HANDLER_TYPE_EVENTS) ?
+		SERVER_ORDER_TURN_LOOP : SERVER_ORDER_TURN_THREADS;
+	while ((received < SERVER_ORDER_WINDOW) && (count < SERVER_ORDER_MAX_FRAMES)) {
+		Http2TestFrame frame;
+		http2_client_expect (client, &frame);
+		test_check_unsigned_eq (frame.header.type, HTTP2_FRAME_TYPE_DATA, NULL);
+		if (!order->expected) test_check_unsigned_eq (frame.header.length, HTTP2_FRAME_DEFAULT_MAX_SIZE, NULL);
+
+		received += frame.header.length;
+		streams[count] = frame.header.stream_id;
+		http2_client_frame_delete (&frame);
+
+		if (order->expected) right = right && (streams[count] == order->expected);
+
+		else {
+			in_row = (count && (streams[count] == streams[count - 1])) ? (in_row + 1) : 1;
+			right = right && (in_row <= turn);
+		}
+
+		count += 1;
+	}
+
+	test_check_unsigned_eq (received, SERVER_ORDER_WINDOW, NULL);
+
+	if (!right) {
+		(void) fprintf (stderr, "the order of \"%s\" is", order->name);
+		for (unsigned int index = 0; index < count; index++) (void) fprintf (stderr, " %u", streams[index]);
+		(void) fprintf (stderr, "\n");
+	}
+
+	test_check (right, "the DATA frames are not in the order of their priorities");
+
+}
+
+static void server_order_check (const u16 port, const ServerOrder *order) {
+
+	static const u16 ids[] = { HTTP2_SETTING_INITIAL_WINDOW_SIZE };
+	static const u32 values[] = { SERVER_ORDER_STREAM_WINDOW };
+
+	Http2TestClient client;
+	http2_client_open (&client, port);
+	http2_client_start (&client, ids, values, 1);
+
+	if (order->early) server_order_update (&client, order->updated, order->early);
+
+	Http2TestResponse responses[SERVER_ORDER_STREAMS];
+	for (unsigned int index = 0; index < SERVER_ORDER_STREAMS; index++) {
+		http2_client_response_init (&responses[index], (2 * index) + 1);
+		server_order_request (&client, (2 * index) + 1, order->paths[index], order->priorities[index]);
+	}
+
+	// both responses wait for the window of the connection
+	client.auto_window = false;
+	test_check_false (http2_client_collect (&client, responses, SERVER_ORDER_STREAMS, HTTP2_TEST_CLIENT_QUIET));
+	for (unsigned int index = 0; index < SERVER_ORDER_STREAMS; index++) {
+		test_check_unsigned_eq (responses[index].status, 200, NULL);
+	}
+	test_check_unsigned_eq (responses[0].body_size + responses[1].body_size, HTTP2_WINDOW_DEFAULT_SIZE, NULL);
+
+	if (order->late) {
+		server_order_update (&client, order->updated, order->late);
+		server_test_sync (&client);
+	}
+
+	server_order_check_frames (&client, order);
+
+	for (unsigned int index = 0; index < SERVER_ORDER_STREAMS; index++) http2_client_response_end (&responses[index]);
+	http2_client_close (&client);
+
+}
+
+// the DATA of the responses of a connection leaves in the order of their priorities (RFC 9218 section 10)
+static void test_server_order (void) {
+
+	server_test_file_create (SERVER_TEST_LARGE_SIZE);
+	ServerTest *server = server_test_start (NULL);
+
+	for (size_t index = 0; index < SERVER_ORDER_COUNT; index++) server_order_check (server->port, &server_orders[index]);
+
+	server_test_stop (server);
+
+	(void) unlink (server_test_file);
+
+}
+
+// a response that waits for the window of its own stream does not hold the ones that are less urgent
+static void test_server_order_closed_stream (void) {
+
+	static const u16 ids[] = { HTTP2_SETTING_INITIAL_WINDOW_SIZE };
+	static const u32 values[] = { 0 };
+
+	ServerTest *server = server_test_start (NULL);
+
+	Http2TestClient client;
+	http2_client_open (&client, server->port);
+	http2_client_start (&client, ids, values, 1);
+
+	server_order_request (&client, SERVER_ORDER_FIRST, "/json", "u=0");
+	server_order_request (&client, SERVER_ORDER_SECOND, "/json", "u=7");
+
+	Http2TestResponse responses[SERVER_ORDER_STREAMS];
+	http2_client_response_init (&responses[0], SERVER_ORDER_FIRST);
+	http2_client_response_init (&responses[1], SERVER_ORDER_SECOND);
+	test_check_false (http2_client_collect (&client, responses, SERVER_ORDER_STREAMS, HTTP2_TEST_CLIENT_QUIET));
+
+	http2_client_send_word (&client, HTTP2_FRAME_TYPE_WINDOW_UPDATE, SERVER_ORDER_SECOND, SERVER_TEST_SMALL_WINDOW);
+	test_check (
+		http2_client_collect (&client, &responses[1], 1, HTTP2_TEST_CLIENT_TIMEOUT),
+		"a stream without a window held a less urgent one"
+	);
+	test_check_false (responses[0].ended);
+
+	for (unsigned int index = 0; index < SERVER_ORDER_STREAMS; index++) http2_client_response_end (&responses[index]);
+	http2_client_close (&client);
+	server_test_stop (server);
+
+}
+
+// a cerver with a thread for each one of the responses that wait at once
+static ServerTest *server_order_start_many (void) {
+
+	ServerTest *server = server_test_create (NULL, NULL);
+	cerver_set_thpool_n_threads (server->cerver, SERVER_ORDER_MANY_THREADS);
+	server_test_run (server);
+
+	return server;
+
+}
+
+// many responses whose heads arrived and whose data waits for the window of the connection
+static void server_order_wait_many (Http2TestClient *client, const u16 port, const char *path, const char *priority) {
+
+	static const u16 ids[] = { HTTP2_SETTING_INITIAL_WINDOW_SIZE };
+	static const u32 values[] = { SERVER_ORDER_STREAM_WINDOW };
+
+	http2_client_open (client, port);
+	http2_client_start (client, ids, values, 1);
+	client->auto_window = false;
+
+	Http2TestResponse responses[SERVER_ORDER_MANY];
+	http2_client_response_init (&responses[0], SERVER_ORDER_FIRST);
+	server_order_request (client, SERVER_ORDER_FIRST, "/large", "i");
+	test_check_false (http2_client_collect (client, responses, 1, HTTP2_TEST_CLIENT_QUIET));
+	test_check_unsigned_eq (responses[0].body_size, HTTP2_WINDOW_DEFAULT_SIZE, NULL);
+
+	for (unsigned int index = 1; index < SERVER_ORDER_MANY; index++) {
+		http2_client_response_init (&responses[index], (2 * index) + 1);
+		server_order_request (client, (2 * index) + 1, path, priority);
+	}
+
+	test_check_false (http2_client_collect (client, responses, SERVER_ORDER_MANY, HTTP2_TEST_CLIENT_QUIET));
+	for (unsigned int index = 0; index < SERVER_ORDER_MANY; index++) {
+		test_check_unsigned_eq (responses[index].status, 200, NULL);
+		http2_client_response_end (&responses[index]);
+	}
+
+}
+
+// the responses that end before their turn does were served too: a large one of their urgency is not left behind them
+static void test_server_order_small_serial (void) {
+
+	server_test_file_create (HTTP2_FRAME_DEFAULT_MAX_SIZE);
+	ServerTest *server = server_order_start_many ();
+
+	Http2TestClient client;
+	server_order_wait_many (&client, server->port, "/file", "u=3");
+
+	http2_client_send_word (&client, HTTP2_FRAME_TYPE_WINDOW_UPDATE, 0, SERVER_ORDER_SHARED_WINDOW);
+
+	bool served = false;
+	size_t received = 0;
+	while (received < SERVER_ORDER_SHARED_WINDOW) {
+		Http2TestFrame frame;
+		http2_client_expect (&client, &frame);
+		received += frame.header.length;
+		served = served || (frame.header.length && (frame.header.stream_id == SERVER_ORDER_FIRST));
+		http2_client_frame_delete (&frame);
+	}
+
+	test_check (served, "the small responses took every turn");
+
+	http2_client_close (&client);
+	server_test_stop (server);
+
+	(void) unlink (server_test_file);
+
+}
+
+// each turn wakes up the thread of the next stream and not the others, and no stream needs the end of its wait to go on
+static void test_server_order_wakes (void) {
+
+	ServerTest *server = server_order_start_many ();
+
+	Http2TestClient client;
+	server_order_wait_many (&client, server->port, "/large", "i");
+
+	#ifndef SERVER_HELD_SANITIZED
+	__atomic_store_n (&server_waits_woken, 0, __ATOMIC_SEQ_CST);
+	__atomic_store_n (&server_waits_long, true, __ATOMIC_SEQ_CST);
+	#endif
+
+	// the threads that already waited go on with the long waits
+	test_check (http2_client_quiet (&client, HTTP2_TEST_CLIENT_QUIET * 2), "a frame arrived without a window");
+
+	http2_client_send_word (&client, HTTP2_FRAME_TYPE_WINDOW_UPDATE, 0, SERVER_ORDER_WAKES_WINDOW);
+
+	size_t received = 0;
+	while (received < SERVER_ORDER_WAKES_WINDOW) {
+		Http2TestFrame frame;
+		http2_client_expect (&client, &frame);
+		if (frame.header.type == HTTP2_FRAME_TYPE_DATA) received += frame.header.length;
+		http2_client_frame_delete (&frame);
+	}
+
+	#ifndef SERVER_HELD_SANITIZED
+	const unsigned int woken = __atomic_load_n (&server_waits_woken, __ATOMIC_SEQ_CST);
+	if (woken > SERVER_ORDER_WAKES_MAX) (void) fprintf (stderr, "%u threads woke up\n", woken);
+	test_check (woken <= SERVER_ORDER_WAKES_MAX, "the turns woke up more threads than the ones of the next streams");
+	#endif
+
+	// the streams that still wait end with their connection
+	http2_client_close (&client);
+	server_test_stop (server);
+
+	#ifndef SERVER_HELD_SANITIZED
+	__atomic_store_n (&server_waits_long, false, __ATOMIC_SEQ_CST);
+	#endif
+
+}
+
+// the requests that wait for the pool start by their urgency, not only by their arrival
+static void server_order_check_queue (const u16 port, const char *first, const char *others, const char *update) {
+
+	server_gate_reset ();
+	server_order_reset ();
+
+	Http2TestClient client;
+	http2_client_connect (&client, port);
+
+	http2_client_request (&client, 1, "GET", "/block", NULL, 0, true);
+	http2_client_request (&client, 3, "GET", "/block", NULL, 0, true);
+	server_gate_wait_blocked (SERVER_TEST_MAX_RUNNING);
+
+	server_order_request (&client, 5, "/order/last", first);
+	for (unsigned int index = 0; index < SERVER_ORDER_QUEUED; index++) {
+		server_order_request (&client, 7 + (2 * index), "/order/next", others);
+	}
+
+	if (update) server_order_update (&client, 5, update);
+
+	server_test_sync (&client);
+	server_gate_release ();
+
+	Http2TestResponse responses[SERVER_ORDER_QUEUED + SERVER_TEST_MAX_RUNNING + 1];
+	const unsigned int count = SERVER_ORDER_QUEUED + SERVER_TEST_MAX_RUNNING + 1;
+	for (unsigned int index = 0; index < count; index++) http2_client_response_init (&responses[index], (2 * index) + 1);
+	test_check (http2_client_collect (&client, responses, count, HTTP2_TEST_CLIENT_TIMEOUT), "the responses did not arrive");
+	for (unsigned int index = 0; index < count; index++) http2_client_response_end (&responses[index]);
+
+	// another one can start together with the last one, on the other thread of the connection
+	const unsigned int position = __atomic_load_n (&server_order_last, __ATOMIC_SEQ_CST);
+	test_check (position >= SERVER_ORDER_QUEUED, "the least urgent request started before the others");
+
+	http2_client_close (&client);
+
+}
+
+static void test_server_order_queue (void) {
+
+	ServerTest *server = server_test_start (NULL);
+
+	server_order_check_queue (server->port, "u=7", "u=0", NULL);
+
+	// the request was before the others, and an update sends it behind them while it waits
+	server_order_check_queue (server->port, "u=3", "u=3", "u=7");
+
+	server_test_stop (server);
+
+}
+
+// the messages of a WebSocket share the connection with a response of their urgency, whatever its client asked for
+static void test_server_order_tunnel (void) {
+
+	static const u16 ids[] = { HTTP2_SETTING_INITIAL_WINDOW_SIZE };
+	static const u32 values[] = { SERVER_ORDER_STREAM_WINDOW };
+
+	ServerTest *server = server_test_start (NULL);
+	server_tunnel_counters_reset ();
+
+	Http2TestClient client;
+	http2_client_open (&client, server->port);
+	http2_client_start (&client, ids, values, 1);
+
+	server_tunnel_open (&client, SERVER_ORDER_FIRST);
+
+	// a signal of the client: its other streams are not incremental
+	server_order_update (&client, SERVER_ORDER_FIRST, "u=3");
+
+	u8 *large = (u8 *) calloc (SERVER_TUNNEL_LARGE_SIZE, 1);
+	test_check_ptr (large);
+	server_tunnel_send (&client, SERVER_ORDER_FIRST, HTTP_WEB_SOCKET_OPCODE_BINARY, large, SERVER_TUNNEL_LARGE_SIZE);
+	free (large);
+
+	server_order_request (&client, SERVER_ORDER_SECOND, "/large", "u=3");
+
+	client.auto_window = false;
+	Http2TestResponse responses[SERVER_ORDER_STREAMS];
+	http2_client_response_init (&responses[0], SERVER_ORDER_FIRST);
+	http2_client_response_init (&responses[1], SERVER_ORDER_SECOND);
+
+	// the head of the WebSocket was read when it opened
+	responses[0].n_fields = 1;
+
+	test_check_false (http2_client_collect (&client, responses, SERVER_ORDER_STREAMS, HTTP2_TEST_CLIENT_QUIET));
+	test_check_unsigned_eq (responses[1].status, 200, NULL);
+
+	const size_t tunnel = responses[0].body_size;
+	const size_t large_size = responses[1].body_size;
+
+	http2_client_send_word (&client, HTTP2_FRAME_TYPE_WINDOW_UPDATE, 0, SERVER_ORDER_SHARED_WINDOW);
+	test_check_false (http2_client_collect (&client, responses, SERVER_ORDER_STREAMS, HTTP2_TEST_CLIENT_QUIET));
+
+	test_check (responses[0].body_size > tunnel, "the WebSocket had no part of the window");
+	test_check (responses[1].body_size > large_size, "the response had no part of the window");
+
+	// with a window of a frame each time they take turns
+	const size_t tunnel_before = responses[0].body_size;
+	const size_t large_before = responses[1].body_size;
+	for (unsigned int index = 0; index < SERVER_ORDER_SHARED_FRAMES; index++) {
+		http2_client_send_word (&client, HTTP2_FRAME_TYPE_WINDOW_UPDATE, 0, HTTP2_FRAME_DEFAULT_MAX_SIZE);
+		test_check_false (http2_client_collect (&client, responses, SERVER_ORDER_STREAMS, HTTP2_TEST_CLIENT_QUIET));
+	}
+
+	test_check (responses[0].body_size > tunnel_before, "the WebSocket had no turn");
+	test_check (responses[1].body_size > large_before, "the response had no turn");
+
+	for (unsigned int index = 0; index < SERVER_ORDER_STREAMS; index++) http2_client_response_end (&responses[index]);
+	http2_client_close (&client);
+	server_test_stop (server);
+
+}
+
+// what the client gets until nothing else arrives
+static void server_order_take_all (Http2TestClient *client) {
+
+	Http2TestFrame frame;
+	while (http2_client_next (client, &frame, HTTP2_TEST_CLIENT_QUIET)) http2_client_frame_delete (&frame);
+
+}
+
+// waits for a frame of DATA of the stream
+static void server_order_take_data (Http2TestClient *client, const u32 stream_id) {
+
+	bool taken = false;
+	while (!taken) {
+		Http2TestFrame frame;
+		http2_client_expect (client, &frame);
+		taken = (frame.header.type == HTTP2_FRAME_TYPE_DATA) && (frame.header.stream_id == stream_id);
+		http2_client_frame_delete (&frame);
+	}
+
+}
+
+// a WebSocket that left its turn to a small response gets the rest of the window as soon as the response leaves
+static void test_server_order_tunnel_rest (void) {
+
+	static const u16 ids[] = { HTTP2_SETTING_INITIAL_WINDOW_SIZE };
+	static const u32 values[] = { SERVER_ORDER_STREAM_WINDOW };
+
+	ServerTest *server = server_test_start (NULL);
+
+	unsigned int late = 0;
+	for (unsigned int index = 0; index < SERVER_ORDER_REST_ROUNDS; index++) {
+		server_tunnel_counters_reset ();
+
+		Http2TestClient client;
+		http2_client_open (&client, server->port);
+		http2_client_start (&client, ids, values, 1);
+		server_tunnel_open (&client, SERVER_ORDER_FIRST);
+
+		u8 *large = (u8 *) calloc (SERVER_TUNNEL_LARGE_SIZE, 1);
+		test_check_ptr (large);
+		server_tunnel_send (&client, SERVER_ORDER_FIRST, HTTP_WEB_SOCKET_OPCODE_BINARY, large, SERVER_TUNNEL_LARGE_SIZE);
+		free (large);
+
+		// the WebSocket takes the whole window, then the response waits for it too
+		client.auto_window = false;
+		server_order_take_all (&client);
+		server_order_request (&client, SERVER_ORDER_SECOND, "/json", NULL);
+		server_order_take_all (&client);
+
+		const double opened = test_wait_now ();
+		http2_client_send_word (&client, HTTP2_FRAME_TYPE_WINDOW_UPDATE, 0, HTTP2_FRAME_DEFAULT_MAX_SIZE);
+		server_order_take_data (&client, SERVER_ORDER_FIRST);
+		if ((test_wait_now () - opened) > (SERVER_ORDER_REST_SECONDS * test_time_scale ())) late += 1;
+
+		http2_client_close (&client);
+	}
+
+	// a machine that is busy can delay some of them
+	test_check (late <= SERVER_ORDER_REST_LATE, "the WebSocket waited with an open window");
+
+	server_test_stop (server);
+
+}
+
+// a PRIORITY_UPDATE of a stream that ended changes nothing, one of the stream 0 is an error of the connection, and
+// too many of them are an attack
+static void test_server_order_updates (void) {
+
+	Http2Settings settings;
+	server_test_settings (&settings);
+	settings.max_control_frames = SERVER_TEST_MAX_CONTROL;
+
+	ServerTest *server = server_test_start (&settings);
+
+	Http2TestClient client;
+	http2_client_connect (&client, server->port);
+
+	server_test_check_json (&client, 1);
+	server_order_update (&client, 1, "u=0");
+	server_test_check_json (&client, 3);
+
+	server_order_update (&client, 0, "u=0");
+	http2_client_expect_goaway (&client, HTTP2_ERROR_PROTOCOL_ERROR);
+	http2_client_close (&client);
+
+	http2_client_connect (&client, server->port);
+	for (unsigned int index = 0; index < SERVER_TEST_FLOOD; index++) server_order_update (&client, 1, "u=0");
+	http2_client_expect_goaway (&client, HTTP2_ERROR_ENHANCE_YOUR_CALM);
+	http2_client_close (&client);
+
+	server_test_stop (server);
+
+}
+
+#pragma endregion
+
+#pragma region levels
+
+// the most bytes of the queues: two of the large responses do not fit
+#define SERVER_EVENTS_LEVEL_OUTPUT			(1 << 19)
+
+// what the client gets until nothing else arrives: the heads of the responses, their data has no window
+static void server_events_take_heads (Http2TestClient *client) {
+
+	Http2TestFrame frame;
+	while (http2_client_next (client, &frame, HTTP2_TEST_CLIENT_QUIET)) {
+		test_check_unsigned_eq (frame.header.type, HTTP2_FRAME_TYPE_HEADERS, NULL);
+		http2_client_frame_delete (&frame);
+	}
+
+}
+
+// the place in the queue of a connection is by urgency: the less urgent responses do not take the one of the others
+static void test_server_events_output_urgent (void) {
+
+	Http2Settings settings;
+	server_test_settings (&settings);
+	settings.max_stream_output = SERVER_EVENTS_LEVEL_OUTPUT;
+	settings.max_output = SERVER_EVENTS_LEVEL_OUTPUT;
+
+	ServerTest *server = server_test_start (&settings);
+
+	server_counters_reset ();
+
+	Http2TestClient client;
+	server_events_open_closed (&client, server->port);
+
+	// the second one waits for a place: the queue is full
+	server_order_request (&client, 1, "/counted", "u=7");
+	test_check_unsigned_eq (test_wait_counter (&server_large_ended, 1, TEST_WAIT_SECONDS), 1, NULL);
+	server_order_request (&client, 3, "/counted", "u=7");
+	test_check_unsigned_eq (test_wait_counter (&server_large_started, 2, TEST_WAIT_SECONDS), 2, NULL);
+	server_events_take_heads (&client);
+	test_check_unsigned_eq (__atomic_load_n (&server_large_ended, __ATOMIC_SEQ_CST), 1, "the queue has no limit");
+
+	// a more urgent one does not wait for them
+	server_order_request (&client, 5, "/counted", "u=0");
+	test_check_unsigned_eq (test_wait_counter (&server_large_ended, 2, TEST_WAIT_SECONDS), 2, "the less urgent ones took its place");
+
+	// the ones of every urgency have a limit together
+	server_order_request (&client, 7, "/counted", "u=0");
+	test_check_unsigned_eq (test_wait_counter (&server_large_started, 4, TEST_WAIT_SECONDS), 4, NULL);
+	server_order_update (&client, 5, "u=7");
+	server_events_take_heads (&client);
+	test_check_unsigned_eq (__atomic_load_n (&server_large_ended, __ATOMIC_SEQ_CST), 2, "the queue has no limit for every urgency");
+
+	http2_client_close (&client);
+
+	test_check_unsigned_eq (test_wait_counter (&server_large_ended, 4, TEST_WAIT_SECONDS), 4, NULL);
+
+	server_test_stop (server);
+
+}
+
+#pragma endregion
+
 #pragma region run
 
 static void server_tests_events (void) {
@@ -7552,6 +8533,7 @@ static void server_tests_events (void) {
 	test_run (test_server_events_output_full);
 	test_run (test_server_events_output_timeout);
 	test_run (test_server_events_output_quiet);
+	test_run (test_server_events_output_urgent);
 	test_run (test_server_events_tunnel_timeout);
 	test_run (test_server_events_output_stuck);
 	test_run (test_server_events_window_exact);
@@ -7656,6 +8638,13 @@ static void server_tests_model (const CerverHandlerType handler_type, const unsi
 	test_run (test_server_tunnel_peer_end);
 	test_run (test_server_tunnel_early_end);
 	test_run (test_server_tunnel_connection_end);
+	test_run (test_server_order);
+	test_run (test_server_order_closed_stream);
+	test_run (test_server_order_small_serial);
+	test_run (test_server_order_queue);
+	test_run (test_server_order_tunnel);
+	test_run (test_server_order_tunnel_rest);
+	test_run (test_server_order_updates);
 
 	test_run (test_server_response_interrupted);
 	test_run (test_server_heads);
@@ -7676,6 +8665,8 @@ static void server_tests_threads (void) {
 
 	(void) alarm (SERVER_TEST_ALARM * test_time_scale ());
 
+	test_run (test_server_place_before_socket);
+	test_run (test_server_order_wakes);
 	test_run (test_server_queue_timeout);
 	test_run (test_server_queue_timeouts);
 	test_run (test_server_tunnel_early_limit);
