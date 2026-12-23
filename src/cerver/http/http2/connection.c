@@ -2021,13 +2021,27 @@ static Http2Error http2_connection_setting (
 
 }
 
+// the client acknowledged the settings of the cerver: from its next block the table of its encoder has the size
+// that they announced, so the decoder of the connection takes that limit; before it the table of the client is
+// the one of the protocol, the limit that the decoder starts with
+// called with the mutex of the connection
+static void http2_connection_settings_acknowledged (Http2Connection *connection) {
+
+	if (!connection->settings_acknowledged) {
+		connection->settings_acknowledged = true;
+
+		(void) http2_hpack_decoder_set_max_table_size (connection->decoder, connection->settings.header_table_size);
+	}
+
+}
+
 static void http2_connection_on_settings (
 	Http2Connection *connection, const Http2Frame *frame, const u8 *payload, Http2Actions *actions
 ) {
 
 	if (frame->flags & HTTP2_FRAME_FLAG_ACK) {
 		// the first frame of a client is its settings, not the acknowledgement of the ones of the cerver
-		if (connection->settings_received) connection->settings_acknowledged = true;
+		if (connection->settings_received) http2_connection_settings_acknowledged (connection);
 		else actions->error = HTTP2_ERROR_PROTOCOL_ERROR;
 
 		return;
