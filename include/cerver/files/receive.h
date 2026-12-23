@@ -49,6 +49,14 @@ extern "C" {
  * @retval 0 the whole file was saved
  * @retval 1 the file could not be opened, written or received; a file that was opened is removed, so no partial
  * file is left in its path
+ * @note The next bytes of the file are waited for with poll () up to 4 timeouts of the socket (its SO_RCVTIMEO;
+ * the 5 seconds of #CERVER_DEFAULT_SOCKET_RECEIVE_TIMEOUT when it has none, like the socket of a cerver that polls),
+ * and never for more than INT_MAX milliseconds. The wait starts again with every byte of the file.
+ * @note It is called in the thread that receives from the connection: it changes the state of its receive handle.
+ * @warning A file that was opened and fails with bytes still to come ends its connection with
+ * connection_drop_request (), and what the connection already received is discarded: those bytes would be read as
+ * packets. A path that could not be opened leaves the connection as it was, so its caller can try another one: a
+ * caller that does not must end the connection itself.
  * @warning The path is opened with O_EXCL: a path that already exists is not opened, it is left as it was and the
  * call returns 1 (before the 1.9.5 it was opened with O_TRUNC and overwritten).
  * @note For the internal methods of cerver.

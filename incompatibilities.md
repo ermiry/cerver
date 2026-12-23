@@ -3,6 +3,29 @@
 The changes of each version that can break code, binaries or peers built with the version before it, the newest first.
 Unlike `CHANGELOG.md`, which only has the current version, every entry stays here.
 
+## 2.0b-85 (from 2.0b-84)
+
+The functions, their signatures and the ABI are the same.
+
+- **The routes decide before the files of the static paths:** a file is not served when its path inside its static path,
+  the one of the url or the real one of a symbolic link, is the one of any route that the listener serves with an endpoint
+  for the method of the request; a HEAD also takes the GET. It is also so for a param or a wildcard when a more specific
+  route has the path with other methods. In a disk that does not distinguish the case of the letters (ASCII), the path is
+  compared without it. When the request was not for that route, it is answered as one without a file.
+- **A url with an empty segment, "." or ".." is never the one of a file** (`//app.js`, `/./app.js`), also without a route
+  for it.
+- **The file of a path without params that has an endpoint for the method of the request in another listener is not
+  served.** A param or a wildcard that only another listener serves does not hide the files.
+- A file can have more names than the ones that are compared, like a hard link: to protect it with all of them, set the
+  authentication in every static path that has it (`http_static_path_set_auth ()`).
+- **The next bytes of a file that is received have a deadline,** in a cerver and in a client: four timeouts of the socket
+  (its `SO_RCVTIMEO`), or 20 seconds when it has none. It starts again with every byte, so it is not a limit of the whole
+  file.
+- **A file that fails ends its connection when it was not whole in the buffer of its packet,** because the rest of its
+  bytes would be read as packets, and it is removed. A path that could not be opened by `file_receive_actual ()` leaves the
+  connection as it was, and so does a file upload handler of the app that returns an error without these functions.
+- **A file whose last bytes could not be written is an error,** and it is removed.
+
 ## 2.0b-84 (from 2.0b-83)
 
 The headers of a response without a fixed size. **The ABI changes:** `HttpResponse` and `HttpCerver` have another
