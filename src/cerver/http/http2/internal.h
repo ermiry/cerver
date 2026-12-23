@@ -245,6 +245,27 @@ CERVER_HIDDEN u8 http2_stream_send_file (
 
 /**
  * @internal
+ * @brief Reads bytes of the body of the request of a stream whose handler reads it by pieces, waiting for them.
+ * What is read goes back to the window of the stream, so its client can send more.
+ *
+ * @param[in,out] stream the stream of the request
+ * @param[out] buffer where the bytes are copied
+ * @param[in] size the bytes that the buffer takes
+ * @param[in] deadline until when the bytes are waited for, NULL waits without a limit
+ * @param[out] trailers set when the body ended (the result is 0) to the trailers of the request, that live as
+ * long as the stream, or to NULL without them; it can be NULL
+ * @return the bytes that were read, 0 when the body ended, -1 on error with errno: ETIMEDOUT, ECONNRESET for a
+ * stream that was reset or a connection that ended, EFBIG for a body over the limit of its endpoint, EBADMSG for
+ * one that does not match its content-length
+ * @since 2.1b-31
+ */
+CERVER_HIDDEN ssize_t http2_stream_body_read (
+	Http2Stream *stream, void *buffer, const size_t size,
+	const struct timespec *deadline, const HttpHeaders **trailers
+);
+
+/**
+ * @internal
  * @brief Returns whether the client of a stream does not wait for its response anymore: it reset the stream, or
  * its connection ended.
  *

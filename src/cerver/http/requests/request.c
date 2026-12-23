@@ -130,6 +130,7 @@ static void http_request_init (HttpRequest *http_request) {
 		http_request->version = HTTP_PROTOCOL_VERSION_NONE;
 		http_request->scheme = NULL;
 		http_request->trailers = NULL;
+		http_request->receive = NULL;
 
 		http_request->arena = NULL;
 		http_request->own_arena = NULL;

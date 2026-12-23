@@ -207,6 +207,9 @@ static void http_receive_request_init (HttpReceive *http_receive) {
 
 	(void) memset (&http_receive->message, 0, sizeof (HttpReceiveMessage));
 
+	http_receive->body_streaming = false;
+	http_receive->body_error = 0;
+
 	http_receive->protocol_length = 0;
 	http_receive->protocol_other = false;
 
@@ -368,6 +371,9 @@ static u8 http_receive_request_create (HttpReceive *http_receive) {
 
 	if (request && file_stats) {
 		request->keep_files = !http_receive->http_cerver->uploads_delete_when_done;
+
+		// the request reads the body that its handler asks for by pieces through its receive
+		request->receive = http_receive;
 
 		// the stats in an arena are released with it
 		if (arena) http_route_file_stats_init (file_stats);
@@ -2311,9 +2317,37 @@ static const char *http_receive_url (const HttpReceive *http_receive) {
 
 }
 
+// the response of a handler that could not read the body of its request to its end, and returned without an
+// answer of its own: the status of what ended the body; a client that left has no one to answer
+static HttpResponse *http_receive_body_error_response (const int error) {
+
+	HttpResponse *response = NULL;
+
+	switch (error) {
+		case EFBIG: response = payload_too_large_error; break;
+		case EBADMSG: response = bad_request_error; break;
+		case ETIMEDOUT: response = request_timeout_error; break;
+
+		default: break;
+	}
+
+	return response;
+
+}
+
 // a handler that returned without sending a response is answered with 500,
 // instead of closing the connection without one (a proxy answers it with 502)
 static void http_receive_handle_unanswered (HttpReceive *http_receive) {
+
+	// the body that its handler read by pieces did not end well: that is the answer, and not an error of the handler
+	if (!http_receive->responded && http_receive->body_error) {
+		HttpResponse *response = http_receive_body_error_response (http_receive->body_error);
+
+		if (response) (void) http_response_send (response, http_receive);
+
+		// nothing more is sent to a client that is gone
+		else http_receive->responded = true;
+	}
 
 	if (!http_receive->responded) {
 		cerver_log_with_date (

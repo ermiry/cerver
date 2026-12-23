@@ -183,6 +183,18 @@ struct Http2Stream {
 	// the data of the stream is not kept anymore: its request was answered or it has no handler to read it
 	bool discards;
 
+	// the handler of the request reads its body by pieces: the request is dispatched with its head, and the
+	// thread of the connection leaves the data of the stream here for it; the mutex of the connection protects
+	// it. The bytes that wait were not given back to the window of the stream, so its client sends no more than
+	// that window while the handler does not read
+	bool streaming;
+	Http2RequestBuffer body;
+	size_t body_offset;
+	size_t buffered;
+	u64 body_total;
+	bool body_ended;
+	int body_error;
+
 	// the trailers of the request, with their own memory: the thread of the connection saves them here, never in
 	// a request that a handler can be using, and the thread that handles the request gives them to it
 	HttpHeaders trailers;
@@ -753,6 +765,7 @@ static void http2_stream_delete (Http2Stream *stream) {
 
 	http_headers_reset (&stream->trailers);
 
+	free (stream->body.bytes);
 	free (stream->parts.bytes);
 	free (stream->tunnel_bytes);
 	(void) pthread_mutex_destroy (&stream->tunnel_mutex);
@@ -1358,9 +1371,17 @@ static void http2_connection_request_select (
 	stream->discards = (stream->verdict != HTTP_RECEIVE_VERDICT_NONE) || !receive->endpoint;
 	stream->has_parts = !stream->discards && http_receive_has_parts (receive);
 
+	// a handler that reads the body by pieces gets its request now, when a body follows
+	stream->streaming = !stream->discards && !stream->tunnel && !connection->block_end_stream
+		&& receive->endpoint->resolved.body_streaming;
+
+	receive->body_streaming = stream->streaming;
+
 	if (connection->block_end_stream || stream->tunnel) http2_connection_request_end (connection, actions, stream);
 
-	else if (stream->verdict != HTTP_RECEIVE_VERDICT_NONE) http2_actions_dispatch (connection, actions, stream);
+	else if ((stream->verdict != HTTP_RECEIVE_VERDICT_NONE) || stream->streaming) {
+		http2_actions_dispatch (connection, actions, stream);
+	}
 
 }
 
@@ -1444,6 +1465,24 @@ static Http2Stream *http2_connection_stream_open (
 
 }
 
+static void http2_stream_body_end (Http2Stream *stream, const int error);
+
+// the trailers of a request whose handler reads its body by pieces end that body: the handler finds them
+// after it read the last bytes
+// called with the mutex of the connection
+static void http2_connection_body_trailers (
+	Http2Connection *connection, Http2Actions *actions, Http2Stream *stream
+) {
+
+	if (http2_request_end (&stream->request) != HTTP2_REQUEST_ERROR_NONE) {
+		http2_stream_body_end (stream, EBADMSG);
+		http2_actions_reset (connection, actions, stream, stream->id, HTTP2_ERROR_PROTOCOL_ERROR);
+	}
+
+	else http2_stream_body_end (stream, 0);
+
+}
+
 // the trailers of a request end its stream
 // called with the mutex of the connection
 static void http2_connection_trailers (
@@ -1476,7 +1515,9 @@ static void http2_connection_trailers (
 		stream->has_trailers = fields->kept && !fields->overflowed
 			&& (http_headers_get (&stream->trailers, 0) != NULL);
 
-		http2_connection_request_end (connection, actions, stream);
+		if (stream->streaming && !stream->discards) http2_connection_body_trailers (connection, actions, stream);
+
+		else http2_connection_request_end (connection, actions, stream);
 	}
 
 }
@@ -1505,7 +1546,7 @@ static void http2_connection_block_complete (Http2Connection *connection, Http2A
 	else if (stream) {
 		fields.trailers = true;
 
-		if (!stream->dispatched) fields.kept = &stream->trailers;
+		if (!stream->dispatched || (stream->streaming && !stream->discards)) fields.kept = &stream->trailers;
 	}
 
 	// the frames of a closed stream that the cerver did not reset are an error of the connection; a stream below
@@ -1615,6 +1656,73 @@ static bool http2_stream_body_keep (Http2Stream *stream, const u8 *data, const s
 
 }
 
+// the body of a request that its handler reads by pieces is over for it, with an errno when it did not end well:
+// what the stream still gets is not kept, and the handler that waits for bytes wakes up
+// called with the mutex of the connection
+static void http2_stream_body_end (Http2Stream *stream, const int error) {
+
+	if (error) {
+		if (!stream->body_error) stream->body_error = error;
+
+		stream->discards = true;
+	}
+
+	else stream->body_ended = true;
+
+	(void) pthread_cond_broadcast (&stream->connection->condition);
+
+}
+
+// some data of the stream of a request whose handler reads its body by pieces: the bytes wait for it, and only
+// what is not kept (the padding of the frame, the bytes over the limit) goes back to the window of the stream now
+// called with the mutex of the connection
+static void http2_connection_body_data (
+	Http2Connection *connection, Http2Actions *actions, Http2Stream *stream,
+	const u8 *data, const size_t length, const bool end, const u32 frame_length
+) {
+
+	u32 returned = frame_length - (u32) length;
+
+	if (http2_request_data (&stream->request, length) != HTTP2_REQUEST_ERROR_NONE) {
+		http2_stream_body_end (stream, EBADMSG);
+		http2_actions_reset (connection, actions, stream, stream->id, HTTP2_ERROR_PROTOCOL_ERROR);
+		return;
+	}
+
+	stream->body_total += length;
+
+	// the limit of the body of the endpoint is the limit of what its handler reads
+	if (stream->max_body_size && (stream->body_total > stream->max_body_size)) {
+		http2_stream_body_end (stream, EFBIG);
+
+		returned = frame_length;
+	}
+
+	else if (!http2_request_buffer_append (&stream->body, (const char *) data, length)) {
+		http2_stream_body_end (stream, ENOMEM);
+		http2_actions_reset (connection, actions, stream, stream->id, HTTP2_ERROR_INTERNAL_ERROR);
+		return;
+	}
+
+	else {
+		stream->buffered += length;
+
+		if (length) (void) pthread_cond_broadcast (&connection->condition);
+	}
+
+	if (end) {
+		if (http2_request_end (&stream->request) != HTTP2_REQUEST_ERROR_NONE) {
+			http2_stream_body_end (stream, EBADMSG);
+			http2_actions_reset (connection, actions, stream, stream->id, HTTP2_ERROR_PROTOCOL_ERROR);
+		}
+
+		else http2_stream_body_end (stream, 0);
+	}
+
+	else if (returned) http2_actions_stream_received (connection, actions, stream, returned);
+
+}
+
 // some data of the stream of a request: it is counted against the length that its head said and against the
 // limit of its body, and kept until its handler has it all
 // called with the mutex of the connection
@@ -1624,6 +1732,11 @@ static void http2_connection_request_data (
 ) {
 
 	stream->received += frame_length;
+
+	if (stream->streaming && !stream->discards) {
+		http2_connection_body_data (connection, actions, stream, data, length, end, frame_length);
+		return;
+	}
 
 	// the request is already with the thread that answers it: what follows of it is not wanted,
 	// but its window goes back to a client that is still sending
@@ -2366,12 +2479,137 @@ static void http2_threads_reset (Http2Stream *stream, const u32 error) {
 
 }
 
+// the handler of a request read bytes of its body: their window goes back to its client, in the updates that
+// the data that arrives is given back with; a stream that its client ended or that is over needs no window
+static void http2_threads_consumed (Http2Stream *stream, const size_t bytes) {
+
+	Http2Connection *connection = stream->connection;
+
+	u32 increment = 0;
+
+	(void) pthread_mutex_lock (&connection->mutex);
+
+	stream->receive_pending += (u32) bytes;
+
+	const bool open = stream->in_table && !stream->body_ended && !http2_stream_is_cancelled (stream);
+	if (open && (stream->receive_pending >= (connection->settings.initial_window_size / HTTP2_WINDOW_UPDATE_PART))) {
+		increment = stream->receive_pending;
+		stream->receive_window += (i64) stream->receive_pending;
+		stream->receive_pending = 0;
+	}
+
+	(void) pthread_mutex_unlock (&connection->mutex);
+
+	if (increment) {
+		(void) http2_connection_send_word (connection, HTTP2_FRAME_TYPE_WINDOW_UPDATE, stream->id, increment);
+	}
+
+}
+
 // how a cerver whose connections have a thread of their own sends: the thread that handles a request writes its
 // frames to the socket, with the write mutex of the socket, and waits there for the window of its client
 static const Http2Transport http2_transport_threads = {
 	http2_threads_send_head, http2_threads_send_data, http2_threads_send_trailers, http2_threads_send_file,
-	NULL, http2_threads_reset, http2_threads_begin, http2_threads_end
+	http2_threads_consumed, http2_threads_reset, http2_threads_begin, http2_threads_end
 };
+
+// takes the bytes of the body that wait for the handler of the request
+// called with the mutex of the connection; returns the bytes that were taken
+static size_t http2_stream_body_take (Http2Stream *stream, void *buffer, const size_t size) {
+
+	const size_t available = stream->body.used - stream->body_offset;
+	const size_t taken = (available < size) ? available : size;
+
+	if (taken) {
+		(void) memcpy (buffer, stream->body.bytes + stream->body_offset, taken);
+
+		stream->body_offset += taken;
+		stream->buffered -= taken;
+
+		// the buffer is used again from its start once all of it was read
+		if (stream->body_offset == stream->body.used) {
+			stream->body_offset = 0;
+			stream->body.used = 0;
+		}
+	}
+
+	return taken;
+
+}
+
+// waits until the body has bytes, or it is over, or the time of the wait ends
+// called with the mutex of the connection; returns the errno of what ended the wait without bytes, 0 otherwise
+static int http2_stream_body_wait (Http2Stream *stream, const struct timespec *deadline) {
+
+	Http2Connection *connection = stream->connection;
+
+	int error = 0;
+
+	// what ended the body badly comes before its end: a body over its limit can end in the same frame
+	while (!error && !stream->buffered) {
+		if (stream->body_error) error = stream->body_error;
+
+		else if (stream->body_ended) break;
+
+		else if (http2_stream_is_cancelled (stream)) error = ECONNRESET;
+
+		else if (!deadline) (void) pthread_cond_wait (&connection->condition, &connection->mutex);
+
+		else if (pthread_cond_timedwait (&connection->condition, &connection->mutex, deadline)) error = ETIMEDOUT;
+	}
+
+	return error;
+
+}
+
+ssize_t http2_stream_body_read (
+	Http2Stream *stream, void *buffer, const size_t size,
+	const struct timespec *deadline, const HttpHeaders **trailers
+) {
+
+	Http2Connection *connection = stream->connection;
+
+	(void) pthread_mutex_lock (&connection->mutex);
+
+	const int error = http2_stream_body_wait (stream, deadline);
+
+	const size_t taken = error ? 0 : http2_stream_body_take (stream, buffer, size);
+
+	// the body ended: its trailers are all there
+	if (!error && !taken && trailers) *trailers = stream->has_trailers ? &stream->trailers : NULL;
+
+	(void) pthread_mutex_unlock (&connection->mutex);
+
+	if (error) {
+		errno = error;
+
+		return -1;
+	}
+
+	// what was read is not kept anymore: its window goes back, without the mutex of the connection
+	if (taken) connection->transport->consumed (stream, taken);
+
+	return (ssize_t) taken;
+
+}
+
+// the handler of a request that read its body by pieces is done: what it did not read is not kept,
+// and what its stream still gets is not either
+static void http2_stream_body_release (Http2Stream *stream) {
+
+	Http2Connection *connection = stream->connection;
+
+	(void) pthread_mutex_lock (&connection->mutex);
+
+	stream->discards = true;
+
+	stream->buffered = 0;
+	stream->body_offset = 0;
+	stream->body.used = 0;
+
+	(void) pthread_mutex_unlock (&connection->mutex);
+
+}
 
 // what the sends of a response did, as the result of a send and its errno
 static u8 http2_stream_sent (Http2Stream *stream, const int failed, int *error) {
@@ -3012,6 +3250,8 @@ static void http2_stream_handle (Http2Stream *stream) {
 		if (stream->has_trailers) http_receive->request->trailers = &stream->trailers;
 
 		http_receive_message_complete (http_receive);
+
+		if (stream->streaming) http2_stream_body_release (stream);
 
 		opened = stream->tunnel && http_receive->upgraded && stream->head_sent;
 		tunneled = opened && http2_stream_tunnel_start (stream, http_receive);

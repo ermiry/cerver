@@ -453,6 +453,21 @@ struct _HttpReceive {
 	bool trailers_dropped;
 
 	/**
+	 * @brief The handler of the request reads its body by pieces, with http_request_body_read (): the body is
+	 * not kept in the request. A value of each request.
+	 *
+	 * @since 2.1b-31
+	 */
+	bool body_streaming;
+	/**
+	 * @brief The errno of what ended the read of a streamed body without its end, 0 when nothing did; a handler
+	 * that does not answer after it is answered by cerver with the status of that error.
+	 *
+	 * @since 2.1b-31
+	 */
+	int body_error;
+
+	/**
 	 * @brief What the request says of itself, set when its head is complete; a value of each request.
 	 *
 	 * @since 2.1b-31

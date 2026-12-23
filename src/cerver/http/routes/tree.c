@@ -116,6 +116,7 @@ static void http_route_settings_init (HttpRouteSettings *settings) {
 	settings->delete_custom_data = NULL;
 
 	settings->max_body_size = 0;
+	settings->body_streaming = false;
 
 	settings->cors = false;
 
@@ -225,6 +226,8 @@ static void http_route_settings_inherit (
 	if (missing & HTTP_ROUTE_SETTING_CUSTOM_DATA) resolved->custom_data = source->custom_data;
 
 	if (missing & HTTP_ROUTE_SETTING_MAX_BODY_SIZE) resolved->max_body_size = source->max_body_size;
+
+	if (missing & HTTP_ROUTE_SETTING_BODY_STREAMING) resolved->body_streaming = source->body_streaming;
 
 	if (missing & HTTP_ROUTE_SETTING_CORS) resolved->cors = source->cors;
 
@@ -447,6 +450,17 @@ void http_endpoint_set_max_body_size (
 	if (endpoint) {
 		endpoint->settings.max_body_size = max_body_size;
 		endpoint->settings.set |= HTTP_ROUTE_SETTING_MAX_BODY_SIZE;
+	}
+
+}
+
+void http_endpoint_set_body_streaming (
+	HttpEndpoint *endpoint, const bool streaming
+) {
+
+	if (endpoint) {
+		endpoint->settings.body_streaming = streaming;
+		endpoint->settings.set |= HTTP_ROUTE_SETTING_BODY_STREAMING;
 	}
 
 }
@@ -1034,6 +1048,17 @@ void http_group_set_max_body_size (
 	if (group) {
 		group->settings.max_body_size = max_body_size;
 		group->settings.set |= HTTP_ROUTE_SETTING_MAX_BODY_SIZE;
+	}
+
+}
+
+void http_group_set_body_streaming (
+	HttpGroup *group, const bool streaming
+) {
+
+	if (group) {
+		group->settings.body_streaming = streaming;
+		group->settings.set |= HTTP_ROUTE_SETTING_BODY_STREAMING;
 	}
 
 }

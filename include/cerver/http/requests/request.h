@@ -9,6 +9,8 @@
 #include <stdbool.h>
 #include <stddef.h>
 
+#include <sys/types.h>
+
 #include "cerver/types/string.h"
 
 #include "cerver/collections/dlist.h"
@@ -266,6 +268,14 @@ struct _HttpRequest {
 	 */
 	const HttpHeaders *trailers;
 
+	/**
+	 * @brief The receive of the connection that the request came in, that reads the body of a request whose
+	 * handler asks for it by pieces; NULL for a request that was not received. Only cerver reads it.
+	 *
+	 * @since 2.1b-31
+	 */
+	struct _HttpReceive *receive;
+
 };
 
 /** @brief A request, see struct _HttpRequest. */
@@ -404,6 +414,42 @@ CERVER_EXPORT unsigned int http_request_get_trailers_count (
  */
 CERVER_EXPORT const char *http_request_get_trailer (
 	const HttpRequest *http_request, const char *name, size_t *length
+);
+
+/**
+ * @brief Returns whether the handler of a request reads its body by pieces: its endpoint asked for it with
+ * http_endpoint_set_body_streaming () and the connection of the request can give its body that way.
+ *
+ * @param[in] http_request the request
+ * @return true when the body is read with http_request_body_read (); false when the request has its body like
+ * any other (http_request_get_body ()), also for a request without a body
+ * @since 2.1b-31
+ */
+CERVER_EXPORT bool http_request_body_is_streaming (
+	const HttpRequest *http_request
+);
+
+/**
+ * @brief Reads bytes of the body of a request whose handler reads it by pieces, and waits for them while its
+ * client has not sent them, up to the time that the cerver gives to a request
+ * (http_cerver_set_request_timeout ()).
+ *
+ * The handler calls it until it returns 0. A client only sends as fast as the handler reads: in HTTP/2 the
+ * window of the stream of the request is given back with what was read. The trailers of the request are there
+ * after it returned 0.
+ *
+ * @param[in,out] http_request the request, inside its handler
+ * @param[out] buffer where the bytes are copied
+ * @param[in] size the bytes that the buffer takes
+ * @return the bytes that were read; 0 when the body ended; -1 on error, with errno: EINVAL for a request whose
+ * body is not streamed or a NULL argument, ETIMEDOUT when no bytes arrived in time, ECONNRESET for a client that
+ * left or reset its request, EFBIG for a body over the max body size of its endpoint, EBADMSG for a body that is
+ * not valid (it does not match its Content-Length, or its chunks are not valid)
+ * @threadsafety Only the thread that handles the request reads its body.
+ * @since 2.1b-31
+ */
+CERVER_EXPORT ssize_t http_request_body_read (
+	HttpRequest *http_request, void *buffer, const size_t size
 );
 
 /**
