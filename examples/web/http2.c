@@ -34,10 +34,12 @@
 // a web cerver that speaks HTTP/2 on port 8080: with prior knowledge in clear text,
 // or with h2 in its ALPN when CERVER_HTTP2_TLS is set (the chain and the key of
 // CERVER_HTTP2_CERTIFICATE and CERVER_HTTP2_KEY)
+// CERVER_HTTP2_EVENTS handles its connections with an event loop instead of a thread for each one
 #define HTTP2_EXAMPLE_PORT					8080
 #define HTTP2_EXAMPLE_CONNECTION_QUEUE		16
 #define HTTP2_EXAMPLE_THREADS				4
 
+#define HTTP2_EXAMPLE_EVENTS_VARIABLE		"CERVER_HTTP2_EVENTS"
 #define HTTP2_EXAMPLE_TLS_VARIABLE			"CERVER_HTTP2_TLS"
 #define HTTP2_EXAMPLE_CERTIFICATE_VARIABLE	"CERVER_HTTP2_CERTIFICATE"
 #define HTTP2_EXAMPLE_KEY_VARIABLE			"CERVER_HTTP2_KEY"
@@ -253,6 +255,12 @@ static unsigned int http2_queue_size (void) {
 
 }
 
+static CerverHandlerType http2_handler_type (void) {
+
+	return getenv (HTTP2_EXAMPLE_EVENTS_VARIABLE) ? CERVER_HANDLER_TYPE_EVENTS : CERVER_HANDLER_TYPE_THREADS;
+
+}
+
 // returns 0 without CERVER_HTTP2_TLS (clear text) or when the cerver takes its TLS
 static u8 http2_tls (Cerver *cerver) {
 
@@ -320,7 +328,7 @@ int main (void) {
 	if (http2_cerver) {
 		cerver_set_thpool_n_threads (http2_cerver, HTTP2_EXAMPLE_THREADS);
 		cerver_set_thpool_queue_size (http2_cerver, http2_queue_size ());
-		cerver_set_handler_type (http2_cerver, CERVER_HANDLER_TYPE_THREADS);
+		cerver_set_handler_type (http2_cerver, http2_handler_type ());
 		cerver_set_reusable_address_flags (http2_cerver, true);
 
 		http2_configure ((HttpCerver *) http2_cerver->cerver_data);

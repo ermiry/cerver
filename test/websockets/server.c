@@ -33,6 +33,7 @@
 #include <cerver/threads/thread.h>
 
 #include "../handler.h"
+#include "../late.h"
 #include "../test.h"
 #include "raw.h"
 #include "websocket.h"
@@ -1402,6 +1403,39 @@ static void test_server_ping (void) {
 	test_check (raw_wait_end (&reader, RAW_TIMEOUT), "the connection was not ended without its pongs");
 	server_test_wait_closed (1);
 	test_check_unsigned_eq (__atomic_load_n (&counters.last_error, __ATOMIC_SEQ_CST), HTTP_WEB_SOCKET_ERROR_PONG_TIMEOUT, NULL);
+
+	raw_reader_end (&reader);
+	(void) close (fd);
+
+	server_test_stop (server);
+
+}
+
+// the pong of a client arrives when its loop fell behind, after the time that it has: its connection lives
+static void test_server_ping_late (void) {
+
+	// the test stops the only loop
+	if ((test_handler_type () != CERVER_HANDLER_TYPE_EVENTS) || (test_io_threads () > 1)) return;
+
+	ServerTest *server = server_test_start (0);
+
+	const int fd = raw_open (server->port, "/ws/ping", NULL);
+	RawReader reader;
+	raw_reader_init (&reader, fd);
+
+	RawFrame frame;
+	test_check (raw_read_frame (&reader, &frame, RAW_TIMEOUT), "the ping did not arrive");
+
+	test_late_begin (server->cerver->event_loops->loops[0]);
+	raw_send_frame (fd, true, HTTP_WEB_SOCKET_OPCODE_PONG, frame.data, frame.size);
+	test_late_end (SERVER_TEST_PONG_TIMEOUT * 2);
+	raw_frame_delete (&frame);
+
+	test_check (raw_read_frame (&reader, &frame, RAW_TIMEOUT), "the connection ended with its late pong");
+	test_check_int_eq (frame.opcode, HTTP_WEB_SOCKET_OPCODE_PING, NULL);
+	raw_frame_delete (&frame);
+
+	test_check_unsigned_eq (__atomic_load_n (&counters.closed, __ATOMIC_SEQ_CST), 0, NULL);
 
 	raw_reader_end (&reader);
 	(void) close (fd);
@@ -3026,6 +3060,7 @@ void web_socket_tests_server (void) {
 	test_run (test_server_protocol_errors);
 	test_run (test_server_abrupt);
 	test_run (test_server_ping);
+	test_run (test_server_ping_late);
 	test_run (test_server_concurrent_sends);
 	test_run (test_server_owner);
 	test_run (test_server_written_while_blocked);

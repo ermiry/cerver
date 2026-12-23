@@ -3,7 +3,9 @@
 SERVER=${SERVER:-./examples/bin/web/http2}
 HOST=${HOST:-127.0.0.1}
 PORT=${PORT:-8080}
+PROXY_PORT=${PROXY_PORT:-8090}
 MODES=(${MODES:-plain tls})
+HANDLERS=(${HANDLERS:-threads events})
 SECTIONS=(${SECTIONS:-generic hpack http2})
 REPORTS=${REPORTS:-http2-reports}
 CERTIFICATES=${CERTIFICATES:-http2-certificates}
@@ -17,7 +19,7 @@ IDLE_SECONDS=${IDLE_SECONDS:-2}
 LARGE_SIZE=1048576
 LARGE_PATTERN="abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-"
 ECHO_SIZE=204800
-UPLOAD_SIZE=20971520
+UPLOAD_SIZE=41943040
 STREAMS=50
 REQUESTS=200
 CLIENTS=2
@@ -36,16 +38,17 @@ PREFACE='PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\x00\x00\x00\x04\x00\x00\x00\x00\x00'
 export LD_LIBRARY_PATH=${LD_LIBRARY_PATH:-./bin}
 
 SERVER_PID=""
+PROXY_PID=""
 FAILURES=()
 WORK=""
 
 pass () {
-	echo "PASS [$MODE] $1"
+	echo "PASS [$HANDLER $MODE] $1"
 }
 
 fail () {
-	echo "FAIL [$MODE] $1"
-	FAILURES+=("[$MODE] $1")
+	echo "FAIL [$HANDLER $MODE] $1"
+	FAILURES+=("[$HANDLER $MODE] $1")
 }
 
 verdict () {
@@ -60,7 +63,11 @@ listening () {
 }
 
 server_start () {
-	local log="$REPORTS/server-$MODE.log"
+	local log="$REPORTS/server-$HANDLER-$MODE.log"
+
+	unset CERVER_HTTP2_EVENTS
+	if [ "$HANDLER" = "events" ]; then export CERVER_HTTP2_EVENTS=1; fi
+
 	if [ "$MODE" = "tls" ]; then
 		CERVER_HTTP2_TLS=1 CERVER_HTTP2_CERTIFICATE="$CERTIFICATES/server.pem" CERVER_HTTP2_KEY="$CERTIFICATES/server.key" \
 			"$SERVER" > "$log" 2>&1 &
@@ -101,10 +108,10 @@ server_stop () {
 }
 
 server_log_report () {
-	local log="$REPORTS/server-$MODE.log"
+	local log="$REPORTS/server-$HANDLER-$MODE.log"
 	local lines
 	lines=$(grep -ciE "error|warning|sanitizer|runtime error" "$log")
-	echo "server log [$MODE]: $lines error / warning lines (in $log)"
+	echo "server log [$HANDLER $MODE]: $lines error / warning lines (in $log)"
 	grep -iE "error|warning|sanitizer|runtime error" "$log" | sed -E 's/^\[[^]]*\] //' | sort | uniq -c | sort -rn | head -n 20
 }
 
@@ -159,10 +166,10 @@ h2spec_expected_failures () {
 
 h2spec_section () {
 	local section=$1
-	local output="$REPORTS/h2spec-$MODE-$section.txt"
+	local output="$REPORTS/h2spec-$HANDLER-$MODE-$section.txt"
 
 	h2spec "$section" -h "$HOST" -p "$PORT" -o "$H2SPEC_TIMEOUT" $(h2spec_flags) \
-		-j "$REPORTS/h2spec-$MODE-$section.xml" > "$output" 2>&1
+		-j "$REPORTS/h2spec-$HANDLER-$MODE-$section.xml" > "$output" 2>&1
 
 	local counts=$(grep -E '^[0-9]+ tests,' "$output")
 	local failed=$(sed -n '/^Failures:/,/^Finished/p' "$output" | grep -c '×')
@@ -171,7 +178,7 @@ h2spec_section () {
 	local result=1
 	if [ -n "$counts" ] && [ "$failed" -eq "$expected" ]; then result=0; fi
 
-	echo "h2spec $section [$MODE]: $counts ($expected expected)"
+	echo "h2spec $section [$HANDLER $MODE]: $counts ($expected expected)"
 	sed -n '/^Failures:/,/^Finished/p' "$output" | grep -E '^  [0-9]|×|Expected|Actual' | head -n 60
 	verdict "$result" "h2spec $section"
 
@@ -224,7 +231,7 @@ check_large () {
 }
 
 check_h2load () {
-	local output="$REPORTS/h2load-$MODE.txt"
+	local output="$REPORTS/h2load-$HANDLER-$MODE.txt"
 	h2load -n "$REQUESTS" -c "$CLIENTS" -m "$STREAMS" "$(base_url)/" > "$output" 2>&1
 	grep -q "requests: $REQUESTS total, $REQUESTS started, $REQUESTS done, $REQUESTS succeeded, 0 failed, 0 errored" "$output" \
 		&& grep -q "status codes: $REQUESTS 2xx" "$output"
@@ -232,7 +239,7 @@ check_h2load () {
 }
 
 check_nghttp () {
-	local output="$REPORTS/nghttp-$MODE.txt"
+	local output="$REPORTS/nghttp-$HANDLER-$MODE.txt"
 
 	nghttp -n -s -m "$STREAMS" "$(base_url)/json" > "$output" 2>&1
 	local result=$?
@@ -240,6 +247,41 @@ check_nghttp () {
 	completed=$(grep -cE ' 200 +[0-9]+ /json$' "$output")
 	[ "$result" -eq 0 ] && [ "$completed" -eq "$STREAMS" ]
 	verdict $? "nghttp $STREAMS concurrent streams on one connection ($completed answered with 200)"
+}
+
+# the streams of the clients of nghttpx share its connections with the server
+check_proxy () {
+	local output="$REPORTS/nghttpx-$HANDLER-$MODE.txt"
+	local backend="$HOST,$PORT;;proto=h2"
+	if [ "$MODE" = "tls" ]; then backend="$backend;tls"; fi
+
+	nghttpx --conf=/dev/null --workers=1 --insecure \
+		--frontend="$HOST,$PROXY_PORT;no-tls" --backend="$backend" > "$output" 2>&1 &
+	PROXY_PID=$!
+
+	local url="http://$HOST:$PROXY_PORT" answer="" attempt
+	for attempt in $(seq 1 "$WAIT_SECONDS"); do
+		answer=$(curl -s --http2-prior-knowledge --max-time "$CURL_SECONDS" -o /dev/null -w '%{http_code}' "$url/json")
+		if [ "$answer" = "200" ]; then break; fi
+		sleep 1
+	done
+	[ "$answer" = "200" ]
+	verdict $? "GET /json behind nghttpx ($answer)"
+
+	curl -s --max-time "$CURL_SECONDS" -o "$WORK/proxy-large" "$url/large" && cmp -s "$WORK/proxy-large" "$WORK/large"
+	verdict $? "GET /large behind nghttpx is byte by byte"
+
+	curl -s --max-time "$CURL_SECONDS" -o "$WORK/proxy-echo" -H 'Content-Type: application/octet-stream' \
+		--data-binary @"$WORK/echo" "$url/echo" && cmp -s "$WORK/proxy-echo" "$WORK/echo"
+	verdict $? "POST /echo behind nghttpx is answered byte by byte"
+
+	h2load -n "$REQUESTS" -c "$CLIENTS" -m "$STREAMS" "$url/" > "$output.load" 2>&1
+	grep -q "status codes: $REQUESTS 2xx" "$output.load"
+	verdict $? "h2load behind nghttpx: $(grep -E '^requests:' "$output.load")"
+
+	kill -TERM "$PROXY_PID" 2> /dev/null
+	wait "$PROXY_PID" 2> /dev/null
+	PROXY_PID=""
 }
 
 probe_continue () {
@@ -344,12 +386,12 @@ probe_shutdown () {
 
 	[ "$status" -eq 0 ]
 	verdict $? "SIGTERM with an idle HTTP/2 connection: exit $status in ${elapsed}s, the client got $goaway"
-	tail -n 12 "$REPORTS/server-$MODE.log"
+	tail -n 12 "$REPORTS/server-$HANDLER-$MODE.log"
 }
 
 run_mode () {
 	echo
-	echo "HTTP/2 over $MODE..."
+	echo "HTTP/2 over $MODE with $HANDLER..."
 
 	server_start || { fail "server start"; return 1; }
 
@@ -366,6 +408,7 @@ run_mode () {
 	check_large
 	check_h2load
 	check_nghttp
+	check_proxy
 
 	probe_continue
 	probe_head
@@ -380,6 +423,7 @@ run_mode () {
 }
 
 cleanup () {
+	if [ -n "$PROXY_PID" ]; then kill -KILL "$PROXY_PID" 2> /dev/null; fi
 	if [ -n "$SERVER_PID" ]; then kill -KILL "$SERVER_PID" 2> /dev/null; fi
 	if [ -n "$WORK" ]; then rm -rf "$WORK"; fi
 }
@@ -390,9 +434,11 @@ mkdir -p "$REPORTS" || exit 1
 files_create
 certificates_create || { echo "the certificates could not be created"; exit 1; }
 
-for MODE in "${MODES[@]}"; do
-	run_mode
-	SERVER_PID=""
+for HANDLER in "${HANDLERS[@]}"; do
+	for MODE in "${MODES[@]}"; do
+		run_mode
+		SERVER_PID=""
+	done
 done
 
 echo

@@ -23,14 +23,16 @@
  * ALPN, and without TLS it takes the connections that start with the preface of HTTP/2 (prior knowledge). The
  * handlers are the same as the ones of HTTP/1.1.
  *
- * @warning Only a cerver with CERVER_HANDLER_TYPE_THREADS serves HTTP/2: with CERVER_HANDLER_TYPE_EVENTS the cerver
- * does not start.
+ * @warning A cerver with CERVER_HANDLER_TYPE_POLL that serves HTTP/2 does not start.
+ * @warning The WebSockets over a stream (RFC 8441) are only opened with CERVER_HANDLER_TYPE_THREADS: a cerver with
+ * CERVER_HANDLER_TYPE_EVENTS does not announce them, and answers their CONNECT with 501.
  *
  * @warning The body of a request has the limit of its endpoint, like in HTTP/1.1 (http_endpoint_set_max_body_size ()); a
- * larger one is answered with 413. A body that is kept in memory for its handler takes 2^24 bytes at most, whatever
- * the limit of its endpoint: a handler that reads the body by pieces (http_endpoint_set_body_streaming ()) takes a
- * larger one, without keeping it. The parts of an upload are kept in memory until the request ends, and then
- * saved. The trailers of a request reach its handler (http_request_get_trailer ()).
+ * larger one is answered with 413. A body that is kept in memory for its handler takes
+ * Http2Settings::max_buffered_size bytes at most, whatever the limit of its endpoint: a handler that reads the body
+ * by pieces (http_endpoint_set_body_streaming ()) takes a larger one, without keeping it. The parts of an upload are
+ * kept in memory until the request ends, and then saved. The trailers of a request reach its handler
+ * (http_request_get_trailer ()).
  *
  * @since 2.1b-26
  */
@@ -66,6 +68,15 @@ struct _HttpCerver;
 /** @brief The control frames (PING, SETTINGS, PRIORITY, empty ones) that a client can send in a window, by default. */
 #define HTTP2_DEFAULT_MAX_CONTROL_FRAMES			(1 << 11)
 
+/** @brief The bytes of the requests that a connection keeps in memory, by default. */
+#define HTTP2_DEFAULT_MAX_BUFFERED_SIZE				(1 << 25)
+
+/** @brief The bytes of a response that wait in its stream before its handler waits, by default. */
+#define HTTP2_DEFAULT_MAX_STREAM_OUTPUT				(1 << 18)
+
+/** @brief The bytes of all the responses that wait in a connection before their handlers wait, by default. */
+#define HTTP2_DEFAULT_MAX_OUTPUT					(1 << 20)
+
 /**
  * @brief How a cerver serves HTTP/2: what it tells its clients in its SETTINGS frame, and its limits.
  *
@@ -93,6 +104,32 @@ typedef struct Http2Settings {
 	unsigned int max_resets;
 	/** @brief The control frames that a client can send in a window; one more ends its connection. */
 	unsigned int max_control_frames;
+
+	/**
+	 * @brief The bytes of the requests that a connection keeps in memory before only the oldest one that is
+	 * incomplete gets more window; 0 for no limit.
+	 *
+	 * It is also the largest body that is kept in memory for its handler, a larger one is answered with 413.
+	 *
+	 * @since 2.1b-32
+	 */
+	size_t max_buffered_size;
+
+	/**
+	 * @brief The bytes of a response that wait in its stream, for its client, before its handler waits.
+	 *
+	 * Only a cerver with CERVER_HANDLER_TYPE_EVENTS uses it, like #max_output: with CERVER_HANDLER_TYPE_THREADS the
+	 * thread of the handler writes its response.
+	 *
+	 * @since 2.1b-32
+	 */
+	size_t max_stream_output;
+	/**
+	 * @brief The bytes of all the responses that wait in a connection before their handlers wait.
+	 *
+	 * @since 2.1b-32
+	 */
+	size_t max_output;
 
 } Http2Settings;
 
@@ -140,7 +177,7 @@ CERVER_EXPORT void http2_settings_init (Http2Settings *settings);
  * @param[in] enable true to serve HTTP/2
  * @retval 0 on success
  * @retval 1 a NULL HttpCerver, or without memory for its settings
- * @warning A cerver with CERVER_HANDLER_TYPE_EVENTS that serves HTTP/2 does not start, and neither does one whose
+ * @warning A cerver with CERVER_HANDLER_TYPE_POLL that serves HTTP/2 does not start, and neither does one whose
  * own ALPN has `h2` without this call.
  * @since 2.1b-26
  */

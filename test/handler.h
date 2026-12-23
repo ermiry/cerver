@@ -59,4 +59,15 @@ static inline bool test_keep_alive (void) {
 
 }
 
+// a web server of the tests also serves HTTP/2 when the variable has a value
+#define TEST_HTTP2_VARIABLE					"CERVER_TEST_HTTP2"
+
+static inline bool test_http2 (void) {
+
+	const char *http2 = getenv (TEST_HTTP2_VARIABLE);
+
+	return http2 && http2[0];
+
+}
+
 #endif

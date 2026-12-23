@@ -28,6 +28,8 @@
 #include <cerver/http/routes/tree.h>
 #include <cerver/http/security/remote.h>
 
+#include "cerver/events/internal.h"
+
 #include "../test.h"
 #include "http.h"
 
@@ -58,6 +60,15 @@
 #define REMOTE_FAST_MILLISECONDS			(1 << 7)
 // what the test waits for a remote request that should never be answered
 #define REMOTE_SETTLE_MILLISECONDS			(1 << 8)
+// a timeout that ends a little after the slow answer, and what holds the loop until both are over
+#define REMOTE_TIGHT_TIMEOUT_MILLISECONDS	(REMOTE_SLOW_MILLISECONDS + (1 << 7))
+#define REMOTE_TIGHT_DELAY_MILLISECONDS		(1 << 5)
+#define REMOTE_HOLD_MILLISECONDS			(REMOTE_SLOW_MILLISECONDS + (1 << 8))
+// a timeout that never ends before a slow answer
+#define REMOTE_LONG_TIMEOUT_MILLISECONDS	(1 << 12)
+// the two that end together, and the one that is asked after them
+#define REMOTE_TOGETHER_ANSWERS				3
+#define REMOTE_TOGETHER_REQUESTS			2
 #define REMOTE_MICROSECONDS_PER_MILLISECOND	1000
 // secs that a request can wait for a place in its pool in the test of the stop: more than the stop can take
 #define REMOTE_PLACE_TIMEOUT				(1 << 4)
@@ -97,8 +108,14 @@ static u16 remote_service_port = 0;
 
 static unsigned int remote_answers = 0;
 
+// the ones of a request that failed, like one whose timeout ended
+static unsigned int remote_failures = 0;
+
 // the authentications that started in a thread of the pool and wait there before they send their request
 static unsigned int remote_late_started = 0;
+
+// the requests that the service of the test answers slowly
+static unsigned int remote_slow_started = 0;
 
 // the connections that the service of the test accepted with a request
 static unsigned int remote_service_connections = 0;
@@ -131,6 +148,8 @@ static void remote_service_answer (const HttpReceive *receive, const HttpRequest
 
 static void remote_service_slow (const HttpReceive *receive, const HttpRequest *request) {
 
+	(void) __atomic_add_fetch (&remote_slow_started, 1, __ATOMIC_SEQ_CST);
+
 	(void) usleep ((useconds_t) (test_milliseconds (REMOTE_SLOW_MILLISECONDS) * REMOTE_MICROSECONDS_PER_MILLISECOND));
 
 	remote_service_answer (receive, request);
@@ -150,6 +169,7 @@ static unsigned int remote_answered (
 	(void) data;
 
 	(void) __atomic_add_fetch (&remote_answers, 1, __ATOMIC_SEQ_CST);
+	if (!response->status) (void) __atomic_add_fetch (&remote_failures, 1, __ATOMIC_SEQ_CST);
 
 	return (response->status == HTTP_STATUS_OK) ? 0 : 1;
 
@@ -172,8 +192,14 @@ static void remote_destination (const HttpRequest *request, char *url, const siz
 		*timeout = test_milliseconds (REMOTE_SHORT_TIMEOUT_MILLISECONDS);
 	}
 
+	else if (strstr (path, "tight")) {
+		(void) snprintf (url, size, "http://%s:%u/slow", REMOTE_ADDRESS, (unsigned int) remote_service_port);
+		*timeout = test_milliseconds (REMOTE_TIGHT_TIMEOUT_MILLISECONDS);
+	}
+
 	else if (strstr (path, "slow")) {
 		(void) snprintf (url, size, "http://%s:%u/slow", REMOTE_ADDRESS, (unsigned int) remote_service_port);
+		*timeout = test_milliseconds (REMOTE_LONG_TIMEOUT_MILLISECONDS);
 	}
 
 	else {
@@ -233,6 +259,12 @@ static void remote_open (const HttpReceive *receive, const HttpRequest *request)
 
 	(void) request;
 	(void) http_response_json_msg_send (receive, HTTP_STATUS_OK, "open");
+
+}
+
+static void remote_sleep (const unsigned int milliseconds) {
+
+	(void) usleep ((useconds_t) (test_milliseconds (milliseconds) * REMOTE_MICROSECONDS_PER_MILLISECOND));
 
 }
 
@@ -328,6 +360,7 @@ static void remote_cerver_prepare (RemoteServer *server, const CerverHandlerType
 	(void) http_group_post (secret, "fast", remote_secret);
 	(void) http_group_get (secret, "slow", remote_secret);
 	(void) http_group_get (secret, "timeout", remote_secret);
+	(void) http_group_get (secret, "tight", remote_secret);
 	(void) http_group_get (secret, "down", remote_secret);
 
 	HttpGroup *ignored = http_cerver_group_create (http_cerver, "ignored");
@@ -656,6 +689,74 @@ static void remote_check_stop_late (void) {
 
 #pragma endregion
 
+// holds the thread of its loop, that sees nothing until it ends
+static void remote_hold (EventTask *task) {
+
+	(void) task;
+
+	remote_sleep (REMOTE_HOLD_MILLISECONDS);
+
+}
+
+// a loop that comes back late finds the answers of two requests in the same look, and the timeout of the second one is
+// over: the action of the first one also ends the second one, whose socket was already reported; each one is answered
+// once, also when the client of the second one left while it waited
+static void remote_check_ended_together (const bool leaves) {
+
+	RemoteServer service;
+	remote_service_start (&service);
+
+	RemoteServer server;
+	remote_cerver_prepare (&server, CERVER_HANDLER_TYPE_EVENTS);
+	cerver_set_io_threads (server.cerver, 1);
+	remote_server_start (&server);
+
+	const int first = remote_connect (server.port);
+	const int second = remote_connect (server.port);
+
+	EventTask hold;
+	(void) memset (&hold, 0, sizeof (EventTask));
+	hold.run = remote_hold;
+
+	const unsigned int answers = __atomic_load_n (&remote_answers, __ATOMIC_SEQ_CST);
+	const unsigned int failures = __atomic_load_n (&remote_failures, __ATOMIC_SEQ_CST);
+	const unsigned int started = __atomic_load_n (&remote_slow_started, __ATOMIC_SEQ_CST);
+
+	remote_send (first, "GET", "/secret/slow", remote_good_token, NULL);
+	remote_sleep (REMOTE_TIGHT_DELAY_MILLISECONDS);
+	remote_send (second, "GET", "/secret/tight", remote_good_token, NULL);
+
+	// the service has both requests and their answers have not started
+	test_check_unsigned_eq (
+		test_wait_counter (&remote_slow_started, started + REMOTE_TOGETHER_REQUESTS, TEST_WAIT_SECONDS),
+		started + REMOTE_TOGETHER_REQUESTS, NULL
+	);
+	event_loop_task_push (server.cerver->event_loops->loops[0], &hold);
+
+	if (leaves) (void) close (second);
+
+	test_check_unsigned_eq (remote_read (first), 200, NULL);
+	if (!leaves) test_check_unsigned_eq (remote_read (second), 401, NULL);
+
+	// the loop and its pool still work, and nothing else came for the requests that were answered
+	test_check_unsigned_eq (remote_status (server.port, "GET", "/secret/fast", remote_good_token, NULL), 200, NULL);
+
+	char byte = 0;
+	test_check_true (recv (first, &byte, sizeof (char), MSG_PEEK | MSG_DONTWAIT) <= 0);
+	if (!leaves) test_check_true (recv (second, &byte, sizeof (char), MSG_PEEK | MSG_DONTWAIT) <= 0);
+
+	(void) close (first);
+	if (!leaves) (void) close (second);
+
+	remote_server_stop (&server);
+
+	test_check_unsigned_eq (__atomic_load_n (&remote_answers, __ATOMIC_SEQ_CST), answers + REMOTE_TOGETHER_ANSWERS, NULL);
+	test_check_unsigned_eq (__atomic_load_n (&remote_failures, __ATOMIC_SEQ_CST), failures + 1, NULL);
+
+	remote_server_stop (&service);
+
+}
+
 static void remote_tests (void) {
 
 	(void) printf ("\tthreads\n");
@@ -663,6 +764,9 @@ static void remote_tests (void) {
 
 	(void) printf ("\tevents\n");
 	remote_check_model (CERVER_HANDLER_TYPE_EVENTS);
+
+	remote_check_ended_together (false);
+	remote_check_ended_together (true);
 
 	(void) printf ("\tstop\n");
 	remote_check_stop ();

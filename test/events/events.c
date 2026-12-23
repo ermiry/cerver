@@ -14,6 +14,8 @@ int main (void) {
 
 	events_tests_wheel ();
 
+	events_tests_loop ();
+
 	(void) printf ("\nDone with EVENTS tests!\n\n");
 
 	return 0;

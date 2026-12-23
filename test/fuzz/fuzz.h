@@ -23,6 +23,7 @@
 #include <cerver/http/core/handler.h>
 #include <cerver/http/core/http.h>
 #include <cerver/http/core/public.h>
+#include <cerver/http/core/routes.h>
 #include <cerver/http/core/settings.h>
 #include <cerver/http/core/uploads.h>
 #include <cerver/http/headers/fields.h>
@@ -73,6 +74,9 @@ static const HttpWebSocketHandlers fuzz_web_socket_handlers = {
 // a target whose connections would start their WebSocket (the ones of an event loop)
 // clears it before the cerver is created, so no endpoint takes upgrades
 static bool fuzz_web_sockets = true;
+
+// the handler of GET /pieces, only of the fuzzers that set it before the cerver is created
+static HttpHandler fuzz_pieces_handler = NULL;
 
 // the custom authentication accepts the requests whose Authorization starts with this,
 // so it depends only on the bytes of the request
@@ -145,6 +149,10 @@ static void fuzz_routes (HttpCerver *http_cerver) {
 	if (fuzz_web_sockets) fuzz_routes_web_socket (api);
 
 	fuzz_routes_secure (http_cerver);
+
+	if (fuzz_pieces_handler) {
+		http_cerver_route_register (http_cerver, http_route_create (REQUEST_METHOD_GET, "pieces", fuzz_pieces_handler));
+	}
 
 }
 

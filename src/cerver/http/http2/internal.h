@@ -24,13 +24,18 @@
 #include "cerver/handler/handler.h"
 
 #include "cerver/http/headers/fields.h"
+#include "cerver/http/http2/frame.h"
 #include "cerver/http/http2/http2.h"
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
+struct _Connection;
 struct _HttpCerver;
+struct EventLoop;
+struct Http2Actions;
+struct Http2Connection;
 
 /** @internal @brief HTTP/2 in the ALPN of a connection with TLS (RFC 9113 section 3.2). */
 #define HTTP2_ALPN_PROTOCOL						"h2"
@@ -104,6 +109,70 @@ CERVER_HIDDEN bool http2_connection_start (CerverReceive *cr);
 
 /**
  * @internal
+ * @brief An event loop takes a connection that speaks HTTP/2: its frames are read and written by the loop, and the
+ * request of each stream runs in the pool of its cerver.
+ *
+ * @param[in,out] loop the loop, the caller is its thread; the socket is not in its poller
+ * @param[in,out] peer the connection, that the loop drops when it ends
+ * @param[in] bytes what was read of it, from the preface of its client; NULL without them
+ * @param[in] length the number of bytes
+ * @return true when the loop took it, it can have ended already; false without memory, the caller still has it
+ * @since 2.1b-32
+ */
+CERVER_HIDDEN bool http2_loop_adopt (
+	struct EventLoop *loop, struct _Connection *peer, const char *bytes, const size_t length
+);
+
+/**
+ * @internal
+ * @brief Handles what the poller of the loop reported of a connection of HTTP/2.
+ *
+ * @param[in,out] connection the connection, that can end
+ * @param[in] ready EVENT_READY_* flags
+ * @since 2.1b-32
+ */
+CERVER_HIDDEN void http2_loop_ready (struct Http2Connection *connection, const unsigned int ready);
+
+/**
+ * @internal
+ * @brief Handles the soonest of the times of a connection of HTTP/2.
+ *
+ * @param[in,out] connection the connection, that can end
+ * @since 2.1b-32
+ */
+CERVER_HIDDEN void http2_loop_timeout (struct Http2Connection *connection);
+
+/**
+ * @internal
+ * @brief Tells the connections of HTTP/2 of a loop that stops to end after the requests that they have; the ones
+ * that no thread has are refused when the loop rejects them. It can be called in each step.
+ *
+ * @param[in,out] loop the loop
+ * @since 2.1b-32
+ */
+CERVER_HIDDEN void http2_loop_stop (struct EventLoop *loop);
+
+/**
+ * @internal
+ * @brief Ends the connection of HTTP/2 that has been idle the longest, to give its place to a new one.
+ *
+ * @param[in,out] loop the loop
+ * @return true when there was one
+ * @since 2.1b-32
+ */
+CERVER_HIDDEN bool http2_loop_evict (struct EventLoop *loop);
+
+/**
+ * @internal
+ * @brief Releases the connections of HTTP/2 of a loop that is released, no thread uses them.
+ *
+ * @param[in,out] loop the loop
+ * @since 2.1b-32
+ */
+CERVER_HIDDEN void http2_loop_delete (struct EventLoop *loop);
+
+/**
+ * @internal
  * @brief The head of a response as a stream sends it: its status and its fields, the ones that the response
  * sends and no others (the ones of a connection of HTTP/1.1 are left out when they are encoded).
  *
@@ -159,6 +228,22 @@ typedef struct Http2Transport {
 	void (*begin) (Http2Stream *stream, const struct timespec *deadline);
 	/** @internal @brief Ends the sends that begin started: what waited leaves. Returns 0 or an errno. */
 	int (*end) (Http2Stream *stream);
+
+	/** @internal @brief Sends a frame of the connection; returns 0 on success, like status and acknowledge. */
+	u8 (*frame) (struct Http2Connection *connection, const Http2Frame *frame, const u8 *payload);
+	/** @internal @brief Gives back to its client the windows of the streams that are due. */
+	void (*windows) (struct Http2Connection *connection);
+	/** @internal @brief Sends a response without fields nor data, that ends its stream. */
+	u8 (*status) (struct Http2Connection *connection, const u32 stream_id, const unsigned int status);
+	/**
+	 * @internal
+	 * @brief Sets the size of the table of the encoder that the client asked for, and acknowledges its settings.
+	 */
+	u8 (*acknowledge) (struct Http2Connection *connection, const struct Http2Actions *actions);
+	/** @internal @brief The request of a stream is complete: a thread has to handle it. */
+	void (*dispatch) (struct Http2Connection *connection, Http2Stream *stream);
+	/** @internal @brief The handler of a request ended; its response can be incomplete, then its stream is reset. */
+	void (*finished) (Http2Stream *stream, const bool complete);
 
 } Http2Transport;
 

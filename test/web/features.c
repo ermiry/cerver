@@ -20,6 +20,7 @@
 #include <cerver/http/core/routes.h>
 #include <cerver/http/core/settings.h>
 #include <cerver/http/core/stats.h>
+#include <cerver/http/http2/http2.h>
 #include <cerver/http/requests/request.h>
 #include <cerver/http/responses/response.h>
 #include <cerver/http/responses/stream.h>
@@ -210,6 +211,8 @@ static void features_routes (HttpCerver *http_cerver) {
 static void features_configure (HttpCerver *http_cerver) {
 
 	if (test_keep_alive_is_set ()) http_cerver_set_keep_alive (http_cerver, test_keep_alive ());
+
+	if (test_http2 ()) (void) http_cerver_set_http2 (http_cerver, true);
 
 	http_cerver_set_not_found_handler (http_cerver);
 

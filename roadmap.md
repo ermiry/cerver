@@ -1328,7 +1328,8 @@ RFC 7541 (Apéndice B), los streams y el control de flujo. Sin server push. Tamb
 
 - **F9a (2.1b-26 y 2.1b-28): sobre hilos.** En la 2.1b-26 el servidor h2c (prior knowledge) y h2 (ALPN con F8a); en
   la 2.1b-28 WebSocket sobre h2 (RFC 8441) y un **cliente HTTP público** que habla HTTP/1.1 y HTTP/2.
-- **F9b (2.1b-30): en el loop.** Los frames los lee y escribe el loop; los streams van al pool.
+- **F9b (2.1b-31 a 2.1b-33): en el loop.** Los frames los lee y escribe el loop; los streams van al pool. Sale en tres
+  betas (§4.9.3).
 
 #### 4.9.1 Los requisitos (las RFC)
 
@@ -1546,6 +1547,31 @@ sobre hilos. Las otras dos llevan el transporte al loop y agregan las prioridade
   puente, y el fuzzer `stream` (`test/fuzz/stream.c`: la petición de un stream, llamada como la llama su conexión),
   que reemplaza al del puente.
 
+#### 4.9.9 Lo que hizo F9b en el loop (2.1b-32)
+
+Un cerver con `CERVER_HANDLER_TYPE_EVENTS` sirve HTTP/2 sin un hilo por conexión. Lo que quedó de §4.9.3:
+
+- **Solo el loop toca el socket:** lee, escribe, cierra y lleva los plazos (`http2/loop.c`). El hilo de un handler deja
+  sus bytes en la cola de su stream y avisa; los avisos de una conexión se juntan. Un mutex por conexión protege los
+  streams, las ventanas, el encoder de HPACK y las colas.
+- **Lo común a los dos modelos** se queda en `http2/connection.c`: frames, estados, defensas, ventanas y la petición. Lo
+  que cambia es una tabla de funciones (`Http2Transport`): con hilos escribe al socket, con el loop a la cola.
+- **La salida** (`http2/queue.c`): los frames de control y los bloques de HPACK ya codificados van en orden; los datos
+  de cada stream esperan sin marco y el loop los convierte en DATA, por turnos, cuando hay ventana. El handler solo
+  espera al pasar de `max_stream_output` (2^18) o de `max_output` (2^20). Un stream que no avanza en el tiempo de
+  envío recibe `RST_STREAM`, también cuando su handler ya terminó.
+- **El pool:** cada petición corre en el pool de su endpoint; una conexión usa a la vez la mitad de sus hilos. Con el
+  pool lleno la petición espera en el loop y luego es un 503, como en HTTP/1.1.
+- **La memoria de las peticiones** tiene un tope por conexión en los dos modelos, `max_buffered_size` (2^25). Sobre
+  él solo la petición incompleta más antigua recibe ventana: ninguna se rechaza por las demás, aunque su
+  `request_timeout` sigue corriendo. Es también el tope de un body que se guarda en memoria.
+- **Una conexión sin peticiones** se cierra con `GOAWAY` al vencer `keep_alive_timeout`, y antes si el cerver está en
+  su límite de conexiones y llega otra.
+- **Los WebSockets sobre un stream** siguen solo en los hilos: el loop no los anuncia y contesta 501. Van, con el doble
+  `GOAWAY` y las prioridades de la RFC 9218, en la 2.1b-33.
+- **Lo que retiene un hilo:** un handler que pasa de esos topes con un cliente lento (un archivo grande) y una
+  autenticación remota (`http_auth_request ()`), que en HTTP/1.1 espera en el loop y en HTTP/2 no.
+
 ### 4.10 Deprecación (2.1)
 
 - `http_route_*`, la capa de compatibilidad y THREADS para web registran un warning de obsoleto.
@@ -1554,7 +1580,7 @@ sobre hilos. Las otras dos llevan el transporte al loop y agregan las prioridade
   ruta, con `cerver_log_warning ()`:
   - con cuántas rutas registró con la API de rutas de la 2.0 (`http_cerver_route_register ()`), y que van en grupos;
   - si maneja sus clientes con `CERVER_HANDLER_TYPE_THREADS`, y que el sustituto es EVENTS. **Un cerver con HTTP/2 no
-    recibe este aviso,** porque hoy solo los hilos sirven h2; el aviso vuelve cuando F9b sirva h2 en el loop.
+    recibe este aviso,** porque los WebSockets sobre h2 necesitan los hilos hasta la 2.1b-33; el aviso vuelve con ella.
 
   `http_route_create ()` y `http_cerver_route_register ()` tienen su `@deprecated`, sin el atributo de compilación:
   con `WERROR=1` rompería los tests, los ejemplos y pycerver, que todavía los usan. La documentación de THREADS está

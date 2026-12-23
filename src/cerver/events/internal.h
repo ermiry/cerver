@@ -87,7 +87,14 @@ typedef enum EventSourceType {
 	 *
 	 * @since 2.1b-24
 	 */
-	EVENT_SOURCE_TYPE_REMOTE			= 4
+	EVENT_SOURCE_TYPE_REMOTE			= 4,
+	/**
+	 * @internal
+	 * @brief A connection of HTTP/2 (http/http2/loop.c).
+	 *
+	 * @since 2.1b-32
+	 */
+	EVENT_SOURCE_TYPE_HTTP2				= 5
 
 } EventSourceType;
 
@@ -368,7 +375,14 @@ typedef enum EventTimerOwner {
 	 *
 	 * @since 2.1b-21
 	 */
-	EVENT_TIMER_OWNER_WEB_SOCKET		= 1
+	EVENT_TIMER_OWNER_WEB_SOCKET		= 1,
+	/**
+	 * @internal
+	 * @brief A connection of HTTP/2 (http/http2/loop.c).
+	 *
+	 * @since 2.1b-32
+	 */
+	EVENT_TIMER_OWNER_HTTP2				= 2
 
 } EventTimerOwner;
 
@@ -461,6 +475,16 @@ CERVER_PRIVATE unsigned int event_wheel_advance (
 
 /**
  * @internal
+ * @brief Returns whether moving the wheel to a time can expire a timer.
+ *
+ * @param[in] wheel the wheel
+ * @param[in] now the current milliseconds of the clock
+ * @return true when it has timers armed and its next tick came
+ */
+CERVER_PRIVATE bool event_wheel_is_due (const EventWheel *wheel, const u64 now);
+
+/**
+ * @internal
  * @brief The time until the wheel has to be moved again.
  *
  * @param[in] wheel the wheel
@@ -518,6 +542,19 @@ CERVER_HIDDEN const struct timespec *event_clock_deadline_timespec (const u64 de
  * not a timer of the wheel: the loop waits in its poller until then at most, like THREADS waits after a failed accept.
  */
 #define EVENT_LOOP_ACCEPT_BACKOFF			(1u << 4)
+
+/**
+ * @internal
+ * @brief The most times that a loop looks at its poller, without waiting, before its timers expire: what is ready is
+ * handled first. What is still ready after the last look expires as if it had not arrived.
+ */
+#define EVENT_LOOP_READY_LOOKS				(1u << 6)
+
+/** @internal @brief The milliseconds of a step after which it does not look again: the ones of a tick of the wheel. */
+#define EVENT_LOOP_READY_TIME				EVENT_WHEEL_TICK
+
+/** @internal @brief The milliseconds that one of those looks waits: none. */
+#define EVENT_LOOP_READY_WAIT				0
 
 /** @internal @brief The connections without use that a loop keeps to be used again. */
 #define EVENT_LOOP_RECYCLE_LIMIT			FREELIST_RECYCLE_LIMIT (1 << 10)
@@ -596,6 +633,53 @@ struct EventDispatcher {
 
 };
 
+/**
+ * @internal
+ * @brief Something that other threads give to a loop, embedded in its owner: its thread runs it once for each push.
+ *
+ * @since 2.1b-32
+ */
+typedef struct EventTask {
+
+	/** @internal @brief The next one of the loop. */
+	struct EventTask *next;
+	/** @internal @brief Called by the thread of the loop, the task is not of the loop anymore: it can be pushed again. */
+	void (*run) (struct EventTask *task);
+	/** @internal @brief The owner of the task. */
+	void *owner;
+
+} EventTask;
+
+/**
+ * @internal
+ * @brief A job that waits for a place in a lane of a loop and is not the one of a connection, embedded in its owner;
+ * a zeroed waiter does not wait.
+ *
+ * The connections and the waiters of a lane take the places that its pool frees in turns.
+ *
+ * @since 2.1b-32
+ */
+typedef struct EventWaiter {
+
+	/** @internal @brief The next one of its lane. */
+	struct EventWaiter *next;
+	/** @internal @brief It is in its lane. */
+	bool waiting;
+	/** @internal @brief The lane where it waits. */
+	unsigned int lane;
+	/**
+	 * @internal
+	 * @brief Gives the job to the dispatcher of the lane, called when it has a place and out of the lane.
+	 *
+	 * Returns 0 when the job was taken (the loop does not use the waiter anymore), 1 when another loop took the
+	 * place first: the waiter keeps its turn.
+	 */
+	unsigned int (*submit) (struct EventWaiter *waiter);
+	/** @internal @brief The owner of the waiter. */
+	void *owner;
+
+} EventWaiter;
+
 /** @internal @brief The lanes that a loop has at most: one for each pool of an HTTP cerver. */
 #define EVENT_LOOP_LANES_SIZE				HTTP_CERVER_POOLS_SIZE
 
@@ -619,7 +703,18 @@ typedef struct EventLane {
 	struct HttpConnection *parked_head;
 	/** @internal @brief The last one. */
 	struct HttpConnection *parked_tail;
-	/** @internal @brief The connections that wait, atomic: the threads of its pool read it to wake the loop up. */
+	/**
+	 * @internal
+	 * @brief The first job that waits for a place and is not the one of a connection.
+	 *
+	 * @since 2.1b-32
+	 */
+	EventWaiter *waiters_head;
+	/** @internal @brief The last one. */
+	EventWaiter *waiters_tail;
+	/** @internal @brief The next place is for a waiter when a connection waits too: they take turns. */
+	bool waiters_turn;
+	/** @internal @brief The connections and the waiters that wait, atomic: the threads of its pool read it to wake the loop up. */
 	unsigned int n_parked;
 
 	/**
@@ -753,7 +848,17 @@ typedef struct EventLoop {
 	 */
 	struct HttpRemoteLoop *remote;
 
-	/** @internal @brief The parked connections of all its lanes, atomic. */
+	/**
+	 * @internal
+	 * @brief The first task that other threads gave, with #completed_mutex.
+	 *
+	 * @since 2.1b-32
+	 */
+	EventTask *tasks_head;
+	/** @internal @brief The last one. */
+	EventTask *tasks_tail;
+
+	/** @internal @brief The parked connections and the waiters of all its lanes, atomic. */
 	unsigned int n_parked;
 
 	/** @internal @brief The first connection that the loop can still end: the ones whose request is not being handled. */
@@ -798,6 +903,19 @@ typedef struct EventLoop {
 	 */
 	struct HttpConnection *stripped;
 
+	/**
+	 * @internal
+	 * @brief The connections of HTTP/2 of the loop (http/http2/loop.c), only its thread uses them: they count in
+	 * #n_connections like the other ones.
+	 *
+	 * @since 2.1b-32
+	 */
+	struct Http2Connection *http2_connections;
+	/** @internal @brief The one of them that has been idle the longest, NULL without one. */
+	struct Http2Connection *http2_idle_first;
+	/** @internal @brief The last one that was idle. */
+	struct Http2Connection *http2_idle_last;
+
 	/** @internal @brief Every connection that the loop has taken; atomic. */
 	u64 n_accepted;
 	/** @internal @brief Every connection of the loop that ended; atomic. */
@@ -810,6 +928,14 @@ typedef struct EventLoop {
 
 	/** @internal @brief The loop does not accept more connections and ends the ones without a request; atomic. */
 	bool stopping;
+	/**
+	 * @internal
+	 * @brief The thread of the loop did what #stopping asks for at least once: from then on it does not take a new
+	 * request; atomic.
+	 *
+	 * @since 2.1b-32
+	 */
+	bool stopped;
 	/** @internal @brief Pending connections are answered with 503 instead of being completed; atomic. */
 	bool rejecting;
 	/** @internal @brief The loop ends when it has no connections; atomic. */
@@ -944,6 +1070,67 @@ CERVER_HIDDEN void event_loop_web_socket_push (EventLoop *loop, struct _HttpWebS
 
 /**
  * @internal
+ * @brief Counts a connection of the loop, also against the limit of its cerver.
+ *
+ * @param[in,out] loop the loop
+ * @since 2.1b-32
+ */
+CERVER_HIDDEN void event_loop_connections_add (EventLoop *loop);
+
+/**
+ * @internal
+ * @brief A connection of the loop that was counted ended.
+ *
+ * @param[in,out] loop the loop
+ * @since 2.1b-32
+ */
+CERVER_HIDDEN void event_loop_connections_remove (EventLoop *loop);
+
+/**
+ * @internal
+ * @brief Gives a task to the loop, and wakes the loop up when it waits.
+ *
+ * @param[in,out] loop the loop
+ * @param[in,out] task the task, that is not in the loop: its owner pushes it once until it runs
+ * @threadsafety Safe from any thread.
+ * @since 2.1b-32
+ */
+CERVER_PRIVATE void event_loop_task_push (EventLoop *loop, EventTask *task);
+
+/**
+ * @internal
+ * @brief Returns whether the caller runs inside of a step of the loop: it is the thread that would have to do what
+ * it waits for.
+ *
+ * @param[in] loop the loop
+ * @return true in the thread of the loop, during a step
+ * @threadsafety Safe from any thread.
+ * @since 2.1b-32
+ */
+CERVER_PRIVATE bool event_loop_is_current (const EventLoop *loop);
+
+/**
+ * @internal
+ * @brief Adds a job at the end of the waiters of its lane, nothing is done when it already waits.
+ *
+ * @param[in,out] loop the loop, the caller is its thread
+ * @param[in,out] waiter the waiter, with its lane and its submit
+ * @since 2.1b-32
+ */
+CERVER_PRIVATE void event_loop_waiter_add (EventLoop *loop, EventWaiter *waiter);
+
+/**
+ * @internal
+ * @brief Takes a job out of the waiters of its lane, nothing is done when it does not wait.
+ *
+ * @param[in,out] loop the loop, the caller is its thread
+ * @param[in,out] waiter the waiter
+ * @since 2.1b-32
+ */
+CERVER_PRIVATE void event_loop_waiter_remove (EventLoop *loop, EventWaiter *waiter);
+
+/**
+ * @internal
  * @brief Makes the step of the loop return.
  *
  * @param[in] loop the loop
@@ -982,7 +1169,7 @@ CERVER_HIDDEN void event_loop_unpark (EventLoop *loop, struct HttpConnection *co
 
 /**
  * @internal
- * @brief Returns whether a lane of the loop has connections that wait for a place in its dispatcher.
+ * @brief Returns whether a lane of the loop has connections or waiters that wait for a place in its dispatcher.
  *
  * @param[in] loop the loop, the caller is its thread
  * @param[in] lane the lane
@@ -1277,7 +1464,7 @@ CERVER_HIDDEN u8 event_loop_group_run (struct _Cerver *cerver);
  * #EVENT_LOOP_GROUP_NO_DEADLINE waits until they end
  * @return true when no loop has a request that is not in the thpool
  */
-CERVER_HIDDEN bool event_loop_group_quiesce (EventLoopGroup *group, const bool reject, const u64 deadline);
+CERVER_PRIVATE bool event_loop_group_quiesce (EventLoopGroup *group, const bool reject, const u64 deadline);
 
 /**
  * @internal

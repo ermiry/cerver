@@ -3,6 +3,59 @@
 The changes of each version that can break code, binaries or peers built with the version before it, the newest first.
 Unlike `CHANGELOG.md`, which only has the current version, every entry stays here.
 
+## 2.1b-32 (from 2.1b-31)
+
+The second part of F9b (`roadmap.md` §4.9.3): HTTP/2 in the event loops. What changes for code of the 2.1b-31:
+
+- **A cerver with `CERVER_HANDLER_TYPE_EVENTS` serves HTTP/2**: until now it did not start with
+  `http_cerver_set_http2 ()`. A connection does not have a thread: its loop reads its frames and writes its responses,
+  and its requests run in the pool that their endpoint or its groups chose, up to half of the threads of each pool at
+  once for each connection. With `CERVER_HANDLER_TYPE_POLL` the cerver still does not start.
+- **The event loops do not open WebSockets over a stream yet**: their SETTINGS do not have
+  SETTINGS_ENABLE_CONNECT_PROTOCOL (six settings), and an extended CONNECT is answered with 501. The ones of
+  `CERVER_HANDLER_TYPE_THREADS` do not change.
+- **`Http2Settings` has three more fields, at its end**, so code that has one is built again, and one that is not
+  filled with `http2_settings_init ()` has to set them:
+  - `max_buffered_size` (2^25), in both models: the bytes of the requests that a connection keeps in memory. Over
+    them only the oldest request that is not complete gets more window, so a client that uploads several bodies at
+    once can see the other ones wait; none of them is refused because of it, but their request timeout goes on: one
+    that waits longer than it, while a handler keeps a larger body, is reset with CANCEL. It takes the place of the
+    2^24 bytes of the 2.1b-31 for one body: a larger one is a 413, with its head when it has a `content-length`. 0 is
+    without a limit.
+  - `max_stream_output` (2^18) and `max_output` (2^20), only of the event loops: the bytes of the responses that wait
+    for their client in a stream and in a connection. A handler that sends more than them waits until its client takes
+    a part, and its send fails when its time ends, like in a socket that is full.
+- **In the event loops a send that returned does not mean that its client has the bytes**: they wait in the queue of
+  the connection, and they leave after the handler ended. A client that does not take them in the send timeout gets a
+  RST_STREAM, or its connection ends, and it counts in the failed responses of the cerver. One whose last frame was
+  already in the output of the connection does not count, like the bytes that wait in the buffer of a socket.
+  When the time of the drain is over (`cerver_set_drain_timeout ()`) the ones that still wait for their client end, with
+  their connection and without a GOAWAY; a handler that still works has the grace of the cerver to answer,
+  and what the socket does not take when it ends is cut.
+- **An event loop reads what is ready before it ends a connection for its time**, also in HTTP/1.1 and in a WebSocket:
+  a client whose bytes had arrived when the loop was late does not lose its request.
+- **A connection of HTTP/2 of an event loop that waits for its next request ends with a GOAWAY** after the keep alive
+  timeout, and also before it when the cerver is at its limit of connections and another client arrives.
+- **A request that waits too long for a place in its pool is a 503 in the event loops**, like one of HTTP/1.1, and
+  with a policy that does not wait its head gets the 503, before its body;
+  REFUSED_STREAM is only for the streams over the limit and the ones of a cerver that ends.
+  A connection uses at most a half of the threads of a pool, and its other requests wait for their turn that same time;
+  with a wait of 0 they still have the default one, #CERVER_DEFAULT_OVERLOAD_WAIT_TIMEOUT, because the pool can be free.
+- **A header block in pieces has the headers timeout in both models**: a client that does not send the rest of it gets
+  a GOAWAY with CANCEL.
+- **With the threads, a connection of HTTP/2 that ends also releases its requests that the thpool rejected**, and its
+  thread with them.
+- **With the event loops, the sockets of the requests to another service for the authentications
+  (`http_auth_request ()`) are released when the loop ends its step.**
+- **The library exports 19 more symbols only for its own tests,** without a public header, that an application must not
+  use and that can change in any version: `event_wheel_is_due ()`, `event_loop_task_push ()`,
+  `event_loop_is_current ()`, `event_loop_waiter_add ()`, `event_loop_waiter_remove ()`,
+  `event_loop_group_quiesce ()`, `http_cerver_drain_is_expired ()`, the 4 `http2_bytes_* ()` and the 8
+  `http2_queue_* ()`.
+- **h2spec has one known failure, the same one in both models: the case 3.5/2 of http2** (an invalid connection preface),
+  only without TLS. That port also has HTTP/1.1, so bytes that are not the preface are a bad request of HTTP/1.1, and
+  they get a 400 instead of a GOAWAY; the connection ends in both cases. `test/http2/run.sh` expects it.
+
 ## 2.1b-31 (from 2.1b-30)
 
 HTTP/2 without its bridge (`roadmap.md` §4.9.3, the first of the three betas of F9b): the request of a stream is not

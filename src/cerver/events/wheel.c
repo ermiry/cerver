@@ -239,6 +239,12 @@ unsigned int event_wheel_advance (
 
 }
 
+bool event_wheel_is_due (const EventWheel *wheel, const u64 now) {
+
+	return wheel && wheel->armed && ((now / EVENT_WHEEL_TICK) > wheel->tick);
+
+}
+
 int event_wheel_next (const EventWheel *wheel, const u64 now) {
 
 	int next = EVENT_WHEEL_NEXT_NONE;

@@ -22,10 +22,14 @@
 #include "cerver/handler/internal.h"
 
 #include "cerver/http/core/connection.h"
+#include "cerver/http/http2/internal.h"
 #include "cerver/http/security/internal.h"
 #include "cerver/http/websockets/internal.h"
 
 #include "cerver/utils/log.h"
+
+// the loop whose step this thread runs, NULL outside of a step
+static __thread const EventLoop *event_loop_current = NULL;
 
 #pragma region lifecycle
 
@@ -97,6 +101,8 @@ static void event_loop_listeners_delete (EventLoop *loop) {
 void event_loop_delete (EventLoop *loop) {
 
 	if (loop) {
+		http2_loop_delete (loop);
+
 		event_loop_recycled_delete (loop);
 
 		// the requests of the WebSocket connections that the loop did not take hold their references
@@ -258,7 +264,7 @@ static unsigned int event_loop_total_connections (const EventLoop *loop) {
 
 }
 
-static void event_loop_connections_add (EventLoop *loop) {
+void event_loop_connections_add (EventLoop *loop) {
 
 	(void) __atomic_add_fetch (&loop->n_accepted, 1, __ATOMIC_RELEASE);
 
@@ -267,7 +273,7 @@ static void event_loop_connections_add (EventLoop *loop) {
 
 }
 
-static void event_loop_connections_remove (EventLoop *loop) {
+void event_loop_connections_remove (EventLoop *loop) {
 
 	(void) __atomic_add_fetch (&loop->n_ended, 1, __ATOMIC_RELEASE);
 
@@ -620,6 +626,7 @@ static void event_loop_idle_evict (EventLoop *loop) {
 
 	HttpConnection *connection = event_loop_idle_take (loop, false);
 	if (connection) http_connection_evict (connection);
+	else (void) http2_loop_evict (loop);
 
 }
 
@@ -703,30 +710,119 @@ void event_loop_unpark (EventLoop *loop, struct HttpConnection *connection) {
 
 }
 
-bool event_loop_lane_has_parked (const EventLoop *loop, const unsigned int lane) {
+static bool event_loop_lane_is_awaited (const EventLane *lane) {
 
-	return loop->lanes[lane].parked_head != NULL;
+	return lane->parked_head || lane->waiters_head;
 
 }
 
-// the parked connections of a lane take the places of its dispatcher in the order that they arrived
+bool event_loop_lane_has_parked (const EventLoop *loop, const unsigned int lane) {
+
+	return event_loop_lane_is_awaited (&loop->lanes[lane]);
+
+}
+
+void event_loop_waiter_add (EventLoop *loop, EventWaiter *waiter) {
+
+	if (!waiter->waiting) {
+		EventLane *lane = &loop->lanes[waiter->lane];
+
+		waiter->waiting = true;
+		waiter->next = NULL;
+
+		if (lane->waiters_tail) lane->waiters_tail->next = waiter;
+		else lane->waiters_head = waiter;
+
+		lane->waiters_tail = waiter;
+
+		event_loop_parked_add (loop, waiter->lane);
+	}
+
+}
+
+// a waiter that found no place when its turn came goes back to the front, it keeps its turn
+static void event_loop_waiter_add_front (EventLoop *loop, EventWaiter *waiter) {
+
+	EventLane *lane = &loop->lanes[waiter->lane];
+
+	waiter->waiting = true;
+	waiter->next = lane->waiters_head;
+
+	lane->waiters_head = waiter;
+	if (!lane->waiters_tail) lane->waiters_tail = waiter;
+
+	event_loop_parked_add (loop, waiter->lane);
+
+}
+
+void event_loop_waiter_remove (EventLoop *loop, EventWaiter *waiter) {
+
+	if (waiter->waiting) {
+		EventLane *lane = &loop->lanes[waiter->lane];
+
+		EventWaiter *previous = NULL;
+		EventWaiter *current = lane->waiters_head;
+		while (current != waiter) {
+			previous = current;
+			current = current->next;
+		}
+
+		if (previous) previous->next = waiter->next;
+		else lane->waiters_head = waiter->next;
+
+		if (lane->waiters_tail == waiter) lane->waiters_tail = previous;
+
+		waiter->next = NULL;
+		waiter->waiting = false;
+
+		event_loop_parked_remove (loop, waiter->lane);
+	}
+
+}
+
+// gives a place to the first connection that is parked, returns false when another loop took it first
+static bool event_loop_lane_retry_connection (EventLoop *loop, EventLane *lane) {
+
+	HttpConnection *connection = lane->parked_head;
+
+	event_loop_unpark (loop, connection);
+
+	const bool placed = !http_connection_unpark (connection);
+	if (!placed) event_loop_park_front (loop, connection);
+
+	return placed;
+
+}
+
+// gives a place to the first waiter, returns false when another loop took it first
+static bool event_loop_lane_retry_waiter (EventLoop *loop, EventLane *lane) {
+
+	EventWaiter *waiter = lane->waiters_head;
+
+	event_loop_waiter_remove (loop, waiter);
+
+	const bool placed = !waiter->submit (waiter);
+	if (!placed) event_loop_waiter_add_front (loop, waiter);
+
+	return placed;
+
+}
+
+// what waits in a lane takes the places of its dispatcher in the order that it arrived, a connection and a waiter
+// in turns: the many jobs of one of them do not hold the other ones
 static void event_loop_lane_retry (EventLoop *loop, EventLane *lane) {
 
 	EventDispatcher *dispatcher = lane->dispatcher;
 
 	bool has_place = true;
 
-	while (lane->parked_head && has_place && !dispatcher->is_full (dispatcher)) {
-		HttpConnection *connection = lane->parked_head;
+	while (event_loop_lane_is_awaited (lane) && has_place && !dispatcher->is_full (dispatcher)) {
+		const bool waiter = lane->waiters_head && (lane->waiters_turn || !lane->parked_head);
 
-		event_loop_unpark (loop, connection);
+		has_place = waiter ?
+			event_loop_lane_retry_waiter (loop, lane) : event_loop_lane_retry_connection (loop, lane);
 
-		// another loop took the place first
-		if (http_connection_unpark (connection)) {
-			event_loop_park_front (loop, connection);
-
-			has_place = false;
-		}
+		if (has_place) lane->waiters_turn = !waiter;
 	}
 
 }
@@ -735,7 +831,7 @@ static void event_loop_lane_retry (EventLoop *loop, EventLane *lane) {
 static void event_loop_parked_retry (EventLoop *loop) {
 
 	for (unsigned int idx = 0; idx < loop->n_lanes; idx++) {
-		if (loop->lanes[idx].parked_head) event_loop_lane_retry (loop, &loop->lanes[idx]);
+		if (event_loop_lane_is_awaited (&loop->lanes[idx])) event_loop_lane_retry (loop, &loop->lanes[idx]);
 	}
 
 }
@@ -899,6 +995,63 @@ static int event_loop_web_sockets_handle (EventLoop *loop) {
 
 }
 
+void event_loop_task_push (EventLoop *loop, EventTask *task) {
+
+	task->next = NULL;
+
+	(void) pthread_mutex_lock (&loop->completed_mutex);
+
+	if (loop->tasks_tail) loop->tasks_tail->next = task;
+	else loop->tasks_head = task;
+
+	loop->tasks_tail = task;
+
+	const bool wake = loop->waiting;
+	loop->waiting = false;
+
+	(void) pthread_mutex_unlock (&loop->completed_mutex);
+
+	if (wake) event_poller_wake (loop->poller);
+
+}
+
+static EventTask *event_loop_tasks_take (EventLoop *loop) {
+
+	(void) pthread_mutex_lock (&loop->completed_mutex);
+
+	EventTask *tasks = loop->tasks_head;
+
+	loop->tasks_head = NULL;
+	loop->tasks_tail = NULL;
+
+	(void) pthread_mutex_unlock (&loop->completed_mutex);
+
+	return tasks;
+
+}
+
+// the tasks that were given until now: one that is pushed while they run waits for the next step, so a task that
+// always comes back does not keep the loop from its connections
+static int event_loop_tasks_handle (EventLoop *loop) {
+
+	int handled = 0;
+
+	EventTask *task = event_loop_tasks_take (loop);
+	while (task) {
+		EventTask *next = task->next;
+		task->next = NULL;
+
+		task->run (task);
+
+		handled += 1;
+
+		task = next;
+	}
+
+	return handled;
+
+}
+
 // the loop tells that it is going to wait only when there is nothing to take,
 // under the mutex of the queue: a connection that completes after it wakes the poller up
 // returns true when the loop can wait
@@ -906,7 +1059,7 @@ static bool event_loop_completed_wait (EventLoop *loop) {
 
 	(void) pthread_mutex_lock (&loop->completed_mutex);
 
-	const bool empty = (loop->completed_head == NULL) && (loop->web_sockets_head == NULL);
+	const bool empty = !loop->completed_head && !loop->web_sockets_head && !loop->tasks_head;
 	loop->waiting = empty;
 
 	(void) pthread_mutex_unlock (&loop->completed_mutex);
@@ -1132,7 +1285,7 @@ static bool event_loop_is_at_limit (const EventLoop *loop) {
 // of the loop that waits idle for its next request: the idle ones never keep new clients out
 static bool event_loop_accept_has_place (const EventLoop *loop, const bool at_limit) {
 
-	return !at_limit || event_loop_idle (loop);
+	return !at_limit || event_loop_idle (loop) || loop->http2_idle_first;
 
 }
 
@@ -1286,7 +1439,11 @@ static void event_loop_stop_check (EventLoop *loop) {
 
 		event_loop_idle_end (loop);
 
+		http2_loop_stop (loop);
+
 		if (__atomic_load_n (&loop->rejecting, __ATOMIC_ACQUIRE)) event_loop_reject_pending (loop);
+
+		__atomic_store_n (&loop->stopped, true, __ATOMIC_RELEASE);
 	}
 
 	if (__atomic_load_n (&loop->finishing, __ATOMIC_ACQUIRE) && event_loop_parked (loop)) {
@@ -1304,7 +1461,10 @@ static void event_loop_timer_expired (EventTimer *timer, void *loop_ptr) {
 	EventLoop *loop = (EventLoop *) loop_ptr;
 
 	if (timer == &loop->idle_timer) event_loop_idle_sweep (loop);
-	else if (timer->owner_type == EVENT_TIMER_OWNER_WEB_SOCKET) http_web_socket_loop_timeout ((struct _HttpWebSocket *) timer->owner);
+	else if (timer->owner_type == EVENT_TIMER_OWNER_WEB_SOCKET) {
+		http_web_socket_loop_timeout ((struct _HttpWebSocket *) timer->owner);
+	}
+	else if (timer->owner_type == EVENT_TIMER_OWNER_HTTP2) http2_loop_timeout ((struct Http2Connection *) timer->owner);
 	else http_connection_timeout ((HttpConnection *) timer->owner);
 
 }
@@ -1327,6 +1487,10 @@ static void event_loop_ready_handle (EventLoop *loop, const int n_ready) {
 			http_web_socket_loop_ready ((struct _HttpWebSocket *) ready->source->owner, ready->ready);
 		}
 
+		else if (ready->source->type == EVENT_SOURCE_TYPE_HTTP2) {
+			http2_loop_ready ((struct Http2Connection *) ready->source->owner, ready->ready);
+		}
+
 		else if (ready->source->type == EVENT_SOURCE_TYPE_REMOTE) {
 			http_remote_loop_ready (loop, ready->source, ready->ready);
 		}
@@ -1345,7 +1509,7 @@ static void event_loop_ready_handle (EventLoop *loop, const int n_ready) {
 // the loop already told that it waits, so a place that is freed from now on wakes it up
 static bool event_loop_lane_has_place (const EventLane *lane) {
 
-	return lane->parked_head && !lane->dispatcher->is_full (lane->dispatcher);
+	return event_loop_lane_is_awaited (lane) && !lane->dispatcher->is_full (lane->dispatcher);
 
 }
 
@@ -1406,11 +1570,73 @@ static int event_loop_wait_time (EventLoop *loop, const int timeout) {
 
 }
 
+bool event_loop_is_current (const EventLoop *loop) {
+
+	return loop && (event_loop_current == loop);
+
+}
+
+// what other threads gave to the loop
+// returns how many it handled
+static int event_loop_given_handle (EventLoop *loop) {
+
+	int handled = event_loop_completed_handle (loop);
+
+	handled += event_loop_web_sockets_handle (loop);
+
+	handled += event_loop_tasks_handle (loop);
+
+	return handled;
+
+}
+
+// a step that already took the time of a tick does not look again: its timers wait for it
+static inline bool event_loop_looks_again (const EventLoop *loop, const unsigned int looks) {
+
+	return (looks < EVENT_LOOP_READY_LOOKS) && ((loop->clock () - loop->now) < EVENT_LOOP_READY_TIME);
+
+}
+
+// what is ready goes before what expired: a loop that fell behind (its thread was not scheduled, or a handler took
+// long) comes back with timers that are due, of connections whose bytes arrived meanwhile, so it looks at its poller
+// without waiting and handles what it has. The one that got nothing expires in this same step. It looks again while
+// a look gives something, a poller gives its events in batches, up to a limit of looks and of time: a loop that always
+// has something ready still moves its timers, also when each look takes long. The time of the loop does not change, so
+// nothing that a look arms is due in this step
+// returns how many events it handled
+static int event_loop_ready_look (EventLoop *loop) {
+
+	int handled = 0;
+
+	if (event_wheel_is_due (&loop->wheel, loop->now)) {
+		int n_ready = 1;
+
+		for (unsigned int looks = 0; (n_ready > 0) && (!looks || event_loop_looks_again (loop, looks)); looks++) {
+			n_ready = event_poller_wait (loop->poller, loop->ready, loop->max_ready, EVENT_LOOP_READY_WAIT);
+
+			event_loop_ready_handle (loop, n_ready);
+
+			if (n_ready > 0) handled += n_ready;
+		}
+
+		// a request that was completed meanwhile does not expire with its response already written
+		handled += event_loop_given_handle (loop);
+
+		// and one that waited for a place takes the one that is free, instead of a 503 at the end of its wait
+		event_loop_parked_retry (loop);
+	}
+
+	return handled;
+
+}
+
 int event_loop_step (EventLoop *loop, const int timeout) {
 
 	int handled = -1;
 
 	if (loop) {
+		event_loop_current = loop;
+
 		loop->now = loop->clock ();
 
 		const int n_ready = event_poller_wait (
@@ -1423,9 +1649,9 @@ int event_loop_step (EventLoop *loop, const int timeout) {
 
 		event_loop_ready_handle (loop, n_ready);
 
-		handled += event_loop_completed_handle (loop);
+		handled += event_loop_given_handle (loop);
 
-		handled += event_loop_web_sockets_handle (loop);
+		handled += event_loop_ready_look (loop);
 
 		handled += (int) http_remote_loop_step (loop);
 
@@ -1442,6 +1668,8 @@ int event_loop_step (EventLoop *loop, const int timeout) {
 		http_web_socket_loop_retry (loop);
 
 		if (n_ready < 0) handled = -1;
+
+		event_loop_current = NULL;
 	}
 
 	return handled;
