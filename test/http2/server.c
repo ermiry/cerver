@@ -100,11 +100,47 @@ static const u8 server_test_table_fields[] = {
 #define SERVER_TEST_PIECES_LIMIT			1000
 #define SERVER_TEST_PIECES_OVER				5000
 
+// the file that a handler sends: larger than the piece that is read of it at once, for streams whose window
+// only takes a part of a piece, that their client resets while the rest of the piece waits
+#define SERVER_TEST_FILE_TEMPLATE			"/tmp/cerver-http2-XXXXXX.json"
+#define SERVER_TEST_FILE_SUFFIX_LENGTH		5
+#define SERVER_TEST_FILE_SIZE				(1 << 16)
+#define SERVER_TEST_FILE_BYTE				'f'
+#define SERVER_TEST_FILE_WINDOW				(1 << 10)
+#define SERVER_TEST_FILE_STREAMS			(1 << 6)
+
+// the trailer that a handler reads while its client sends more of them, the microseconds between two of its
+// reads, and the blocks of trailers that the client sends after the ones that ended the body
+#define SERVER_TEST_HELD_PAUSE				(1 << 7)
+#define SERVER_TEST_HELD_BLOCKS				(1 << 5)
+static const char *server_test_held_name = { "x-checksum" };
+
+// the seconds that a cerver that stops gives to its connections, the ones after which it must have ended (with
+// the grace that follows them), and a request of HTTP/1.1 whose body never arrives whole
+#define SERVER_TEST_DRAIN_TIMEOUT			2
+#define SERVER_TEST_DRAIN_LIMIT				(SERVER_TEST_DRAIN_TIMEOUT + CERVER_DRAIN_GRACE_TIMEOUT)
+static const char *server_test_http1_unfinished = {
+	"POST /pieces/sum HTTP/1.1\r\nHost: localhost\r\nContent-Length: 10\r\n\r\nshort"
+};
+
+// a request of HTTP/1.1 that fits with its body in one record of TLS, and the seconds in which it is answered
+#define SERVER_TEST_TLS_REQUEST_SIZE		(1 << 14)
+#define SERVER_TEST_TLS_BODY_SIZE			((1 << 13) + (1 << 12) + (1 << 11))
+#define SERVER_TEST_TLS_BODY_BYTE			'b'
+#define SERVER_TEST_TLS_SECONDS				4
+#define SERVER_TEST_TLS_HEAD_FORMAT			"POST /pieces/sum HTTP/1.1\r\nHost: localhost\r\nContent-Length: %d\r\n\r\n"
+
+// the responses that are cut in the middle of a send, and the window of their streams, that none of them fits in
+#define SERVER_TEST_N_CUT_PATHS				4
+#define SERVER_TEST_CUT_WINDOW				(1 << 3)
+static const char *server_test_cut_paths[SERVER_TEST_N_CUT_PATHS] = { "/large", "/stream", "/trailers", "/file" };
+
 // the frames of a response with an interim head: the 100 Continue, the head of the response and its data
 #define SERVER_TEST_INTERIM_FRAMES			2
 
-// the bodies that a handler could not read to their end
+// the bodies that a handler could not read to their end, and the handlers that started to read one
 static unsigned int server_pieces_failed = 0;
+static unsigned int server_pieces_reading = 0;
 
 // the same handler reads the body of a request of HTTP/1.1 by pieces: one with its length, and a chunked one
 // with a trailer; the sum of the bytes of "short" is 560
@@ -150,6 +186,13 @@ static const char *server_test_http1_first = {
 	"POST /pieces/first HTTP/1.1\r\nHost: localhost\r\nContent-Length: 4096\r\n\r\nfirst bytes of a body that never ends"
 };
 static const char *server_test_http1_first_body = { "firs" };
+
+// a chunk that is valid and one that is not, in the same bytes: the handler reads the bytes of the first one
+// before the read that tells it that the body is not valid
+static const char *server_test_http1_invalid = {
+	"POST /pieces/first HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nsh\r\nzz\r\n"
+};
+static const char *server_test_http1_invalid_body = { "\r\n\r\nsh" };
 static const char *server_test_http1_close = { "Connection: close" };
 
 // the same request over HTTP/1.1, with a chunked body and its trailers after the last chunk
@@ -446,9 +489,47 @@ static void server_test_described_handler (
 
 }
 
+static char server_test_file[] = SERVER_TEST_FILE_TEMPLATE;
+
+// GET /file, the file of the test
+static void server_test_file_handler (const HttpReceive *http_receive, const HttpRequest *request) {
+
+	(void) request;
+
+	(void) http_response_send_file (http_receive, HTTP_STATUS_OK, server_test_file);
+
+}
+
 static void server_test_pieces_handler (
 	const HttpReceive *http_receive, const HttpRequest *request
 );
+
+// POST /pieces/held, the body read to its end and its trailers read again and again until the gate opens
+static void server_test_pieces_held_handler (
+	const HttpReceive *http_receive, const HttpRequest *request
+) {
+
+	HttpRequest *streamed = (HttpRequest *) request;
+
+	u8 piece[SERVER_TEST_PIECE_SIZE];
+	while (http_request_body_read (streamed, piece, sizeof (piece)) > 0);
+
+	test_counter_add (&server_blocked);
+
+	unsigned int found = 0;
+	while (!server_gate_is_open ()) {
+		size_t length = 0;
+		if (http_request_get_trailer (request, server_test_held_name, &length)) found += 1;
+
+		(void) usleep (SERVER_TEST_HELD_PAUSE);
+	}
+
+	test_check (found > 0, "the trailers did not reach the handler that holds them");
+	test_check_unsigned_eq (http_request_get_trailers_count (request), 1, NULL);
+
+	(void) http_response_render_text (http_receive, HTTP_STATUS_OK, server_test_released, strlen (server_test_released));
+
+}
 
 // POST /pieces/gated, the body read by pieces once the gate opens: until then its handler reads nothing of it
 static void server_test_pieces_gated_handler (
@@ -489,6 +570,8 @@ static void server_test_pieces_handler (
 	u8 piece[SERVER_TEST_PIECE_SIZE];
 	size_t total = 0;
 	u64 sum = 0;
+
+	test_counter_add (&server_pieces_reading);
 
 	ssize_t bytes = 0;
 	while ((bytes = http_request_body_read (streamed, piece, sizeof (piece))) > 0) {
@@ -799,6 +882,7 @@ static void server_pieces_routes (HttpCerver *http_cerver) {
 	test_check_ptr (http_group_post (pieces, "sum", server_test_pieces_handler));
 	test_check_ptr (http_group_post (pieces, "first", server_test_pieces_first_handler));
 	test_check_ptr (http_group_post (pieces, "gated", server_test_pieces_gated_handler));
+	test_check_ptr (http_group_post (pieces, "held", server_test_pieces_held_handler));
 
 	HttpEndpoint *small = http_group_post (pieces, "small", server_test_pieces_handler);
 	test_check_ptr (small);
@@ -824,6 +908,7 @@ static void server_test_routes (HttpCerver *http_cerver) {
 	http_cerver_route_register (http_cerver, http_route_create (REQUEST_METHOD_GET, "json", server_test_json_handler));
 	http_cerver_route_register (http_cerver, http_route_create (REQUEST_METHOD_POST, "echo", server_test_echo_handler));
 	http_cerver_route_register (http_cerver, http_route_create (REQUEST_METHOD_POST, "described", server_test_described_handler));
+	http_cerver_route_register (http_cerver, http_route_create (REQUEST_METHOD_GET, "file", server_test_file_handler));
 	http_cerver_route_register (http_cerver, http_route_create (REQUEST_METHOD_GET, "large", server_test_large_handler));
 	http_cerver_route_register (http_cerver, http_route_create (REQUEST_METHOD_GET, "block", server_test_block_handler));
 	http_cerver_route_register (http_cerver, http_route_create (REQUEST_METHOD_GET, "stream", server_test_stream_handler));
@@ -1812,6 +1897,138 @@ static void server_test_check_too_large (Http2TestClient *client, const u32 stre
 
 }
 
+static void server_test_file_create (void) {
+
+	(void) strcpy (server_test_file, SERVER_TEST_FILE_TEMPLATE);
+
+	const int file = mkstemps (server_test_file, SERVER_TEST_FILE_SUFFIX_LENGTH);
+	test_check (file > -1, "mkstemps () failed");
+
+	char *contents = (char *) malloc (SERVER_TEST_FILE_SIZE);
+	test_check_ptr (contents);
+	(void) memset (contents, SERVER_TEST_FILE_BYTE, SERVER_TEST_FILE_SIZE);
+	test_check (write (file, contents, SERVER_TEST_FILE_SIZE) == SERVER_TEST_FILE_SIZE, "failed to write the test file");
+	free (contents);
+
+	(void) close (file);
+
+}
+
+// a stream that is reset while its file is sent leaves no frame that points to the piece that was read
+static void test_server_file_reset (void) {
+
+	static const u16 ids[] = { HTTP2_SETTING_INITIAL_WINDOW_SIZE };
+	static const u32 values[] = { SERVER_TEST_FILE_WINDOW };
+
+	server_test_file_create ();
+	ServerTest *server = server_test_start (NULL);
+
+	Http2TestClient client;
+	http2_client_open (&client, server->port);
+	http2_client_start (&client, ids, values, 1);
+
+	u32 stream_id = 1;
+	for (unsigned int index = 0; index < SERVER_TEST_FILE_STREAMS; index++) {
+		http2_client_request (&client, stream_id, "GET", "/file", NULL, 0, true);
+
+		// the first frame of the piece fits in the window of the stream, the rest waits
+		Http2TestFrame frame;
+		do {
+			http2_client_expect (&client, &frame);
+			if (frame.header.type == HTTP2_FRAME_TYPE_DATA) {
+				test_check_unsigned_eq (frame.payload[0], SERVER_TEST_FILE_BYTE, NULL);
+			}
+
+			http2_client_frame_delete (&frame);
+		} while ((frame.header.type != HTTP2_FRAME_TYPE_HEADERS) || (frame.header.stream_id != stream_id));
+
+		http2_client_send_word (&client, HTTP2_FRAME_TYPE_RST_STREAM, stream_id, HTTP2_ERROR_CANCEL);
+		stream_id += SERVER_TEST_STREAM_STEP;
+	}
+
+	http2_client_close (&client);
+	server_test_stop (server);
+
+	(void) unlink (server_test_file);
+
+}
+
+static void server_test_cut_connect (Http2TestClient *client, const ServerTest *server) {
+
+	static const u16 ids[] = { HTTP2_SETTING_INITIAL_WINDOW_SIZE };
+	static const u32 values[] = { SERVER_TEST_CUT_WINDOW };
+
+	http2_client_open (client, server->port);
+	http2_client_start (client, ids, values, 1);
+
+}
+
+// asks for a response and reads until its first data arrived: the rest of it waits for the window of its stream,
+// with its handler in the middle of a send
+static void server_test_cut_request (Http2TestClient *client, const u32 stream_id, const char *path) {
+
+	http2_client_request (client, stream_id, "GET", path, NULL, 0, true);
+
+	bool data = false;
+	while (!data) {
+		Http2TestFrame frame;
+		http2_client_expect (client, &frame);
+		data = (frame.header.type == HTTP2_FRAME_TYPE_DATA) && (frame.header.stream_id == stream_id);
+		http2_client_frame_delete (&frame);
+	}
+
+}
+
+static void server_test_cut_goaway (Http2TestClient *client) {
+
+	bool goaway = false;
+	while (!goaway) {
+		Http2TestFrame frame;
+		http2_client_expect (client, &frame);
+		goaway = (frame.header.type == HTTP2_FRAME_TYPE_GOAWAY);
+		http2_client_frame_delete (&frame);
+	}
+
+}
+
+// each kind of response (a whole one, one by pieces, one with trailers, a file) is cut in the middle of a send
+// by the reset of its stream, by the close of its connection and by the stop of its cerver: the connection of the
+// reset goes on, every handler ends, and nothing that was sent points to memory that is gone
+static void test_server_response_interrupted (void) {
+
+	server_test_file_create ();
+
+	for (unsigned int index = 0; index < SERVER_TEST_N_CUT_PATHS; index++) {
+		const char *path = server_test_cut_paths[index];
+
+		ServerTest *server = server_test_start (NULL);
+
+		Http2TestClient client;
+		server_test_cut_connect (&client, server);
+
+		server_test_cut_request (&client, 1, path);
+		http2_client_send_word (&client, HTTP2_FRAME_TYPE_RST_STREAM, 1, HTTP2_ERROR_CANCEL);
+
+		server_test_cut_request (&client, 3, path);
+		http2_client_close (&client);
+
+		server_test_cut_connect (&client, server);
+		server_test_cut_request (&client, 1, path);
+
+		pthread_t stopper;
+		test_check_int_eq (pthread_create (&stopper, NULL, server_test_stopper, server), 0, NULL);
+
+		server_test_cut_goaway (&client);
+		http2_client_close (&client);
+
+		test_check_int_eq (pthread_join (stopper, NULL), 0, NULL);
+		server_test_check_fds (server);
+	}
+
+	(void) unlink (server_test_file);
+
+}
+
 // a request that is answered before its client ended it gives its place back: a client that never ends its
 // requests can open more of them than the streams that the connection takes at once
 static void test_server_early_response (void) {
@@ -2565,6 +2782,152 @@ static void test_server_body_backpressure (void) {
 
 }
 
+// the trailers that ended a body are with the handler that read it: the blocks of fields that its client still
+// sends for the stream are refused, and nothing of them is added to the ones that the handler reads
+static void test_server_trailers_held (void) {
+
+	static const Http2TestField fields[] = { { "x-checksum", "abc123" } };
+	static const Http2TestField late[] = { { "x-late", "one" }, { "x-later", "two" }, { "x-latest", "three" } };
+
+	ServerTest *server = server_test_start (NULL);
+	server_gate_reset ();
+
+	Http2TestClient client;
+	http2_client_connect (&client, server->port);
+
+	http2_client_request (&client, 1, "POST", "/pieces/held", NULL, 0, false);
+	http2_client_send_data (&client, 1, server_test_short_body, SERVER_TEST_SHORT_BODY, false);
+	http2_client_send_headers (&client, 1, fields, 1, true);
+
+	server_gate_wait_blocked (1);
+
+	// the first one is the error of the stream; the ones after it are of a stream that the cerver reset
+	for (unsigned int index = 0; index < SERVER_TEST_HELD_BLOCKS; index++) {
+		http2_client_send_headers (&client, 1, late, 3, true);
+	}
+
+	http2_client_expect_reset (&client, 1, HTTP2_ERROR_STREAM_CLOSED);
+
+	server_gate_release ();
+
+	server_test_check_json (&client, 3);
+
+	http2_client_close (&client);
+	server_test_stop (server);
+
+}
+
+// starts a request whose handler reads its body by pieces and sends a part of the body: the handler reads it and
+// waits for the rest
+static void server_test_body_wait (Http2TestClient *client, const u32 stream_id, const unsigned int reading) {
+
+	http2_client_request (client, stream_id, "POST", "/pieces/sum", NULL, 0, false);
+	http2_client_send_data (client, stream_id, server_test_short_body, SERVER_TEST_SHORT_BODY, false);
+
+	test_check_unsigned_eq (test_wait_counter (&server_pieces_reading, reading, TEST_WAIT_SECONDS), reading, NULL);
+
+}
+
+// the handler of a request waits for the bytes of its body, and its client resets the stream, or closes its
+// connection, or the cerver stops: each time the read ends with an error and the handler is done, the connection
+// of a stream that was reset goes on, and the cerver that stops ends once the read gave up
+static void test_server_body_interrupted (void) {
+
+	ServerTest *server = server_test_start (NULL);
+	__atomic_store_n (&server_pieces_failed, 0, __ATOMIC_SEQ_CST);
+	__atomic_store_n (&server_pieces_reading, 0, __ATOMIC_SEQ_CST);
+
+	Http2TestClient client;
+	http2_client_connect (&client, server->port);
+
+	server_test_body_wait (&client, 1, 1);
+	http2_client_send_word (&client, HTTP2_FRAME_TYPE_RST_STREAM, 1, HTTP2_ERROR_CANCEL);
+	test_check_unsigned_eq (test_wait_counter (&server_pieces_failed, 1, TEST_WAIT_SECONDS), 1, NULL);
+
+	server_test_check_json (&client, 3);
+
+	server_test_body_wait (&client, 5, 2);
+	http2_client_close (&client);
+	test_check_unsigned_eq (test_wait_counter (&server_pieces_failed, 2, TEST_WAIT_SECONDS), 2, NULL);
+
+	server_test_stop (server);
+
+	// a cerver that stops drains: the read goes on until the time of the request ends, and the cerver ends after it
+	server = server_test_create (NULL, NULL);
+	http_cerver_set_request_timeout_milliseconds (server->http_cerver, test_milliseconds (SERVER_TEST_QUEUE_TIMEOUT));
+	server_test_run (server);
+
+	http2_client_connect (&client, server->port);
+
+	server_test_body_wait (&client, 1, 3);
+	server_test_end (server);
+	test_check_unsigned_eq (__atomic_load_n (&server_pieces_failed, __ATOMIC_SEQ_CST), 3, NULL);
+
+	http2_client_close (&client);
+	server_test_check_fds (server);
+
+}
+
+static ServerTest *server_test_drain_start (void) {
+
+	ServerTest *server = server_test_create (NULL, NULL);
+	cerver_set_drain_timeout (server->cerver, SERVER_TEST_DRAIN_TIMEOUT);
+	server_test_run (server);
+
+	return server;
+
+}
+
+// stops a cerver whose handler waits for a body: the handler had the time of the drain, and not the one of a
+// request, that is much longer
+static void server_test_drain_end (ServerTest *server, const unsigned int failed) {
+
+	const double start = test_wait_now ();
+	server_test_end (server);
+	const double elapsed = test_wait_now () - start;
+
+	if ((elapsed < SERVER_TEST_DRAIN_TIMEOUT) || (elapsed >= SERVER_TEST_DRAIN_LIMIT)) {
+		(void) fprintf (stderr, "the cerver ended after %.3f seconds\n", elapsed);
+	}
+
+	test_check (elapsed >= SERVER_TEST_DRAIN_TIMEOUT, "the cerver did not give the time of its drain to a body");
+	test_check (elapsed < SERVER_TEST_DRAIN_LIMIT, "the cerver waited for a body after the time of its drain");
+
+	test_check_unsigned_eq (__atomic_load_n (&server_pieces_failed, __ATOMIC_SEQ_CST), failed, NULL);
+
+}
+
+// a cerver that stops gives the time of its drain to the body that a handler waits for, over HTTP/2 and over
+// HTTP/1.1; when it is over the read fails and the cerver ends, without the time of a request
+static void test_server_body_drain (void) {
+
+	__atomic_store_n (&server_pieces_failed, 0, __ATOMIC_SEQ_CST);
+	__atomic_store_n (&server_pieces_reading, 0, __ATOMIC_SEQ_CST);
+
+	ServerTest *server = server_test_drain_start ();
+
+	Http2TestClient client;
+	http2_client_connect (&client, server->port);
+	server_test_body_wait (&client, 1, 1);
+
+	server_test_drain_end (server, 1);
+
+	http2_client_close (&client);
+	server_test_check_fds (server);
+
+	server = server_test_drain_start ();
+
+	const int fd = raw_connect (server->port);
+	raw_send (fd, server_test_http1_unfinished, strlen (server_test_http1_unfinished));
+	test_check_unsigned_eq (test_wait_counter (&server_pieces_reading, 2, TEST_WAIT_SECONDS), 2, NULL);
+
+	server_test_drain_end (server, 2);
+
+	(void) close (fd);
+	server_test_check_fds (server);
+
+}
+
 // reads what a server of HTTP/1.1 sends, after what the buffer already has, until the buffer has a text (NULL
 // waits for the end of the connection) or the time of the test ends
 // returns true when the text arrived, or the connection ended when no text is waited for
@@ -2721,6 +3084,11 @@ static void test_server_body_pieces_http1 (void) {
 	test_check_ptr (strstr (buffer, server_test_http1_ok));
 	test_check_ptr (strstr (buffer, server_test_http1_close));
 	test_check_ptr (strstr (buffer, server_test_http1_first_body));
+
+	server_test_http1_exchange (server->port, server_test_http1_invalid, buffer);
+	if (!strstr (buffer, server_test_http1_invalid_body)) (void) fprintf (stderr, "the response of HTTP/1.1 was:\n%s\n", buffer);
+	test_check_ptr (strstr (buffer, server_test_http1_ok));
+	test_check_ptr (strstr (buffer, server_test_http1_invalid_body));
 
 	server_test_stop (server);
 
@@ -3416,6 +3784,25 @@ static RawTls *server_test_tls_connect (const u16 port, const TestCertificates *
 
 }
 
+// a request of HTTP/1.1 whose body arrives whole in one record of TLS, to a handler that reads it by pieces: the
+// bytes that follow the first piece are with the socket, not in its descriptor, and no read waits for them
+static void server_test_tls_pieces (RawTls *raw) {
+
+	char request[SERVER_TEST_TLS_REQUEST_SIZE] = { 0 };
+
+	const int head = snprintf (request, sizeof (request), SERVER_TEST_TLS_HEAD_FORMAT, SERVER_TEST_TLS_BODY_SIZE);
+	test_check (head > 0, "snprintf () failed");
+	(void) memset (request + head, SERVER_TEST_TLS_BODY_BYTE, SERVER_TEST_TLS_BODY_SIZE);
+
+	const double start = test_wait_now ();
+	test_check_unsigned_eq (raw_tls_request (raw, request, NULL, 0), 200, NULL);
+	const double elapsed = test_wait_now () - start;
+
+	if (elapsed >= SERVER_TEST_TLS_SECONDS) (void) fprintf (stderr, "the body was read in %.3f seconds\n", elapsed);
+	test_check (elapsed < SERVER_TEST_TLS_SECONDS, "a read waited for bytes that the socket already had");
+
+}
+
 // ALPN chooses h2 and the requests work over TLS; a bad preface there is an error of HTTP/2
 static void server_test_tls (const TestCertificates *certificates) {
 
@@ -3440,6 +3827,10 @@ static void server_test_tls (const TestCertificates *certificates) {
 	// a client that offers only HTTP/1.1 gets it
 	raw = server_test_tls_connect (server->port, certificates, server_test_alpn_http1, sizeof (server_test_alpn_http1));
 	test_check_unsigned_eq (raw_tls_request (raw, server_test_http1_request, NULL, 0), 200, NULL);
+	raw_tls_close (raw);
+
+	raw = server_test_tls_connect (server->port, certificates, server_test_alpn_http1, sizeof (server_test_alpn_http1));
+	server_test_tls_pieces (raw);
 	raw_tls_close (raw);
 
 	raw = server_test_tls_connect (server->port, certificates, server_test_alpn_both, sizeof (server_test_alpn_both));
@@ -4116,6 +4507,7 @@ void http2_tests_server (void) {
 	test_run (test_server_max_streams);
 	test_run (test_server_limits);
 	test_run (test_server_early_response);
+	test_run (test_server_file_reset);
 	test_run (test_server_malformed);
 	test_run (test_server_connection_errors);
 	test_run (test_server_control);
@@ -4131,9 +4523,13 @@ void http2_tests_server (void) {
 	test_run (test_server_request_trailers);
 	test_run (test_server_body_pieces);
 	test_run (test_server_body_backpressure);
+	test_run (test_server_body_interrupted);
+	test_run (test_server_trailers_held);
+	test_run (test_server_body_drain);
 	test_run (test_server_body_pieces_http1);
 	test_run (test_server_trailers);
 	test_run (test_server_client_gone);
+	test_run (test_server_response_interrupted);
 	test_run (test_server_tunnel_settings);
 	test_run (test_server_tunnel_echo);
 	test_run (test_server_tunnel_flow);
