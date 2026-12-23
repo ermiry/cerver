@@ -20,6 +20,7 @@
 #include <cerver/core/cerver.h>
 #include <cerver/core/data.h>
 #include <cerver/core/end.h>
+#include <cerver/core/listener.h>
 #include <cerver/core/start.h>
 #include <cerver/core/types.h>
 #include <cerver/events/events.h>
@@ -62,6 +63,7 @@
 
 #define LOOP_PORT_BASE						((1 << 13) + (1 << 11))
 #define LOOP_ADDRESS						"127.0.0.1"
+#define LOOP_ADDRESS_IPV6					"::1"
 
 #define LOOP_CONNECT_RETRIES				(1 << 8)
 // 2^22 ns
@@ -85,6 +87,17 @@
 
 // secs of the drain timeout of the cerver that stops with deferred requests that nobody completes
 #define LOOP_ABANDONED_DRAIN_TIMEOUT		1
+
+// the event loops of the cerver that has more than one listener, the connections that the test opens to each of
+// its ports, and the body of the endpoint that tells the listener and the loop of a connection
+#define LOOP_PORT_ANY						0
+#define LOOP_LISTENERS_LOOPS				4
+#define LOOP_LISTENERS_CONNECTIONS			(1 << 6)
+#define LOOP_LISTENER_BODY_SIZE				(1 << 6)
+#define LOOP_LISTENER_BODY_FORMAT			"listener %u %s"
+
+// how the test reads that body: the listener and the number of the event loop
+#define LOOP_LISTENER_ANSWER_FORMAT			"listener %u events-%u"
 
 // secs of the drain timeout of the cerver whose drain is measured, and the secs of the clock that the slower runs
 // scale
@@ -225,6 +238,9 @@ static const char *loop_content_length = { "Content-Length: " };
 static const char *loop_valid_authorization = { "valid" };
 
 static const char *loop_thread_request = { "GET /loop/thread HTTP/1.1\r\nHost: localhost\r\n\r\n" };
+
+// the endpoint that tells the listener and the event loop of its connection
+static const char *loop_listener_request = { "GET /loop/listener HTTP/1.1\r\nHost: localhost\r\n\r\n" };
 static const char *loop_thread_close_request = {
 	"GET /loop/thread HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
 };
@@ -473,6 +489,17 @@ static unsigned int loop_port = LOOP_PORT_BASE;
 // the cervers of the test that runs now have an event loop for each processor, each one in its own
 static bool loop_per_core = false;
 
+// the cerver of the test has another listener: its port and the id that it got
+static bool loop_listeners = false;
+// its listeners ask for any free port
+static bool loop_listeners_any = false;
+static u16 loop_listener_port = 0;
+static u32 loop_listener_id = 0;
+// the address of its other listener, NULL for the one of the cerver
+static const char *loop_listener_address = NULL;
+// the clients of the test connect to the IPv6 loopback
+static bool loop_connect_ipv6 = false;
+
 // the request timeout of the cervers of the test that runs now, in seconds; 0 keeps the default one
 static unsigned int loop_request_timeout = 0;
 
@@ -581,6 +608,22 @@ static void loop_thread_handler (CerverHttpContext *context) {
 	(void) pthread_getname_np (pthread_self (), name, LOOP_THREAD_NAME_SIZE);
 
 	(void) cerver_http_response_send_text (context, name, strlen (name));
+
+}
+
+// answers with the listener of its cerver that accepted its connection and with the name of its thread, the one
+// of the event loop that took it
+static void loop_listener_handler (CerverHttpContext *context) {
+
+	char name[LOOP_THREAD_NAME_SIZE] = { 0 };
+	(void) pthread_getname_np (pthread_self (), name, LOOP_THREAD_NAME_SIZE);
+
+	char body[LOOP_LISTENER_BODY_SIZE] = { 0 };
+	const int length = snprintf (
+		body, LOOP_LISTENER_BODY_SIZE, LOOP_LISTENER_BODY_FORMAT, cerver_http_context_listener (context), name
+	);
+
+	(void) cerver_http_response_send_text (context, body, (size_t) length);
 
 }
 
@@ -1302,6 +1345,7 @@ static void loop_routes (CerverHttp *http_cerver) {
 	test_check_ptr (group);
 
 	test_check_ptr (cerver_http_group_get (group, "thread", loop_thread_handler));
+	test_check_ptr (cerver_http_group_get (group, "listener", loop_listener_handler));
 
 	loop_count_endpoint = cerver_http_group_get (group, "count", loop_count_handler);
 	test_check_ptr (loop_count_endpoint);
@@ -1457,7 +1501,10 @@ static void *loop_server_thread (void *server_ptr) {
 
 static Cerver *loop_cerver_create (void) {
 
-	Cerver *cerver = cerver_create_web (loop_cerver_name, (u16) loop_port++, CERVER_DEFAULT_CONNECTION_QUEUE);
+	// a port 0 is any free one: the kernel gives it
+	const u16 port = loop_listeners_any ? LOOP_PORT_ANY : (u16) loop_port++;
+
+	Cerver *cerver = cerver_create_web (loop_cerver_name, port, CERVER_DEFAULT_CONNECTION_QUEUE);
 	test_check_ptr (cerver);
 
 	cerver_set_events_backend (cerver, test_events_backend ());
@@ -1470,6 +1517,16 @@ static Cerver *loop_cerver_create (void) {
 	if (loop_per_core) {
 		cerver_set_io_threads (cerver, CERVER_IO_THREADS_PER_CORE);
 		cerver_set_io_threads_affinity (cerver, true);
+	}
+
+	// another listener in its own port, and a fixed number of event loops that accept from both
+	if (loop_listeners) {
+		cerver_set_io_threads (cerver, LOOP_LISTENERS_LOOPS);
+
+		loop_listener_port = loop_listeners_any ? LOOP_PORT_ANY : (u16) loop_port++;
+		test_check_unsigned_eq (
+			cerver_listener_add (cerver, loop_listener_address, loop_listener_port, &loop_listener_id), 0, NULL
+		);
 	}
 
 	return cerver;
@@ -1535,7 +1592,8 @@ static LoopServer *loop_server_start (const bool in_loop) {
 
 	server->cerver = cerver;
 	server->http_cerver = http_cerver;
-	server->port = (u16) (loop_port - 1);
+	// the port of its main listener: one that has another listener took the next port too
+	server->port = cerver->port;
 
 	loop_http_client = cerver_http_client_create (http_cerver);
 	test_check_ptr (loop_http_client);
@@ -1716,7 +1774,29 @@ typedef struct LoopAnswer {
 
 } LoopAnswer;
 
+static int loop_connect_once_ipv6 (const u16 port) {
+
+	int fd = socket (AF_INET6, SOCK_STREAM, 0);
+	test_check (fd > -1, "socket () failed");
+
+	struct sockaddr_in6 address;
+	(void) memset (&address, 0, sizeof (struct sockaddr_in6));
+	address.sin6_family = AF_INET6;
+	address.sin6_port = htons (port);
+	(void) inet_pton (AF_INET6, LOOP_ADDRESS_IPV6, &address.sin6_addr);
+
+	if (connect (fd, (const struct sockaddr *) &address, sizeof (struct sockaddr_in6))) {
+		(void) close (fd);
+		fd = -1;
+	}
+
+	return fd;
+
+}
+
 static int loop_connect_once (const u16 port) {
+
+	if (loop_connect_ipv6) return loop_connect_once_ipv6 (port);
 
 	int fd = socket (AF_INET, SOCK_STREAM, 0);
 	test_check (fd > -1, "socket () failed");
@@ -2131,6 +2211,165 @@ static void test_loop_per_core (void) {
 	test_check_unsigned_eq (server->cerver->event_loops->n_loops, processors, NULL);
 
 	loop_server_end (server);
+
+}
+
+// the connections that are opened to a port of the cerver are of the listener of that port, and its kernel shares
+// them among the event loops: every loop has its own socket in the address of each listener, so more than one
+// loop accepted from the port
+static void loop_listeners_port_expect (const LoopServer *server, const u16 port, const u32 listener) {
+
+	LoopServer at = *server;
+	at.port = port;
+
+	bool accepted[LOOP_LISTENERS_LOOPS] = { false };
+
+	for (unsigned int idx = 0; idx < LOOP_LISTENERS_CONNECTIONS; idx++) {
+		LoopClient *client = loop_client_connect (&at);
+
+		loop_client_send (client, loop_listener_request);
+
+		LoopAnswer answer;
+		test_check_true (loop_client_answer (client, &answer));
+		test_check_unsigned_eq (answer.status, HTTP_STATUS_OK, NULL);
+
+		unsigned int id = 0;
+		unsigned int loop = 0;
+		test_check_int_eq (sscanf (answer.body, LOOP_LISTENER_ANSWER_FORMAT, &id, &loop), 2, NULL);
+
+		test_check_unsigned_eq (id, listener, NULL);
+
+		test_check_true (loop < LOOP_LISTENERS_LOOPS);
+		if (loop < LOOP_LISTENERS_LOOPS) accepted[loop] = true;
+
+		loop_client_close (client);
+	}
+
+	unsigned int loops = 0;
+	for (unsigned int idx = 0; idx < LOOP_LISTENERS_LOOPS; idx++) {
+		if (accepted[idx]) loops += 1;
+	}
+
+	test_check_unsigned_gt (loops, 1);
+
+}
+
+// a web cerver with another listener and more than one event loop: it starts, and each loop accepts from the two
+// ports. A connection knows the listener that accepted it, the one of its port, and each listener counts the
+// connections that it accepted
+static void test_loop_listeners (void) {
+
+	loop_listeners = true;
+
+	LoopServer *server = loop_server_start (true);
+
+	loop_listeners = false;
+
+	test_check_unsigned_eq (cerver_get_n_listeners (server->cerver), 2, NULL);
+	test_check_unsigned_ne (loop_listener_id, CERVER_LISTENER_MAIN);
+
+	// out of a request there is no listener to tell: the main one
+	test_check_unsigned_eq (cerver_http_context_listener (NULL), CERVER_LISTENER_MAIN, NULL);
+
+	loop_listeners_port_expect (server, server->port, CERVER_LISTENER_MAIN);
+	loop_listeners_port_expect (server, loop_listener_port, loop_listener_id);
+
+	test_check_true (
+		cerver_listener_get_accepted (server->cerver, CERVER_LISTENER_MAIN) >= LOOP_LISTENERS_CONNECTIONS
+	);
+
+	test_check_true (
+		cerver_listener_get_accepted (server->cerver, loop_listener_id) == LOOP_LISTENERS_CONNECTIONS
+	);
+
+	loop_server_shutdown (server);
+
+	test_check_ptr (server->cerver->event_loops);
+	test_check_unsigned_eq (server->cerver->event_loops->n_loops, LOOP_LISTENERS_LOOPS, NULL);
+
+	loop_server_end (server);
+
+}
+
+// an IPv4 web cerver with a listener in the IPv6 loopback and more than one event loop: each loop opens its own
+// socket of the family of each listener, and accepts from both. A client of the other family does not reach the
+// port of a listener
+static void test_loop_listeners_ipv6 (void) {
+
+	loop_listeners = true;
+	loop_listener_address = LOOP_ADDRESS_IPV6;
+
+	LoopServer *server = loop_server_start (true);
+
+	loop_listeners = false;
+	loop_listener_address = NULL;
+
+	test_check_unsigned_eq (cerver_get_n_listeners (server->cerver), 2, NULL);
+
+	loop_listeners_port_expect (server, server->port, CERVER_LISTENER_MAIN);
+
+	loop_connect_ipv6 = true;
+
+	loop_listeners_port_expect (server, loop_listener_port, loop_listener_id);
+
+	test_check_int_eq (loop_connect_once (server->port), -1, NULL);
+
+	loop_connect_ipv6 = false;
+
+	test_check_int_eq (loop_connect_once (loop_listener_port), -1, NULL);
+
+	test_check_true (
+		cerver_listener_get_accepted (server->cerver, loop_listener_id) == LOOP_LISTENERS_CONNECTIONS
+	);
+
+	loop_server_shutdown (server);
+
+	loop_server_end (server);
+
+}
+
+// the port that the kernel gave to a listener that asked for any: it is known once its cerver started
+static u16 loop_listener_port_wait (const Cerver *cerver, const u32 listener) {
+
+	const double deadline = test_wait_now () + (double) (LOOP_WAIT_TIMEOUT * test_time_scale ());
+	while (
+		!(cerver_is_running (cerver) && cerver_listener_get_port (cerver, listener))
+		&& (test_wait_now () < deadline)
+	) {
+		loop_pause ();
+	}
+
+	const u16 port = cerver_listener_get_port (cerver, listener);
+	test_check_unsigned_ne (port, LOOP_PORT_ANY);
+
+	return port;
+
+}
+
+// the listeners of the cerver ask for any free port: every event loop has its own socket in the port that the
+// kernel gave to each one, so more than one loop accepts from each of the two ports. A loop that bound its
+// socket to the port 0 again would listen alone in another port, and only the first loop would accept
+static void test_loop_listeners_any_port (void) {
+
+	loop_listeners = true;
+	loop_listeners_any = true;
+
+	LoopServer *server = loop_server_start (true);
+
+	loop_listeners = false;
+	loop_listeners_any = false;
+
+	const u16 main_port = loop_listener_port_wait (server->cerver, CERVER_LISTENER_MAIN);
+	const u16 added_port = loop_listener_port_wait (server->cerver, loop_listener_id);
+
+	test_check_unsigned_ne (main_port, added_port);
+
+	server->port = main_port;
+
+	loop_listeners_port_expect (server, main_port, CERVER_LISTENER_MAIN);
+	loop_listeners_port_expect (server, added_port, loop_listener_id);
+
+	loop_server_stop (server);
 
 }
 
@@ -4112,6 +4351,9 @@ void http_tests_loop (void) {
 	test_run (test_loop_authentication);
 	test_run (test_loop_authentication_body);
 	test_run (test_loop_per_core);
+	test_run (test_loop_listeners);
+	test_run (test_loop_listeners_ipv6);
+	test_run (test_loop_listeners_any_port);
 	test_run (test_loop_big);
 
 	test_run (test_loop_pipeline);
