@@ -15,7 +15,10 @@ typedef enum FaultsFunction {
 	FAULTS_FUNCTION_THREAD = 3,
 	FAULTS_FUNCTION_POLL = 4,
 
-	FAULTS_FUNCTION_COUNT = 5
+	// only the calls that add or change a descriptor, a removal never fails
+	FAULTS_FUNCTION_EPOLL_CONTROL = 5,
+
+	FAULTS_FUNCTION_COUNT = 6
 
 } FaultsFunction;
 

@@ -7,6 +7,7 @@
 #include <dlfcn.h>
 #include <poll.h>
 #include <pthread.h>
+#include <sys/epoll.h>
 
 #include "faults.h"
 
@@ -41,6 +42,11 @@ typedef int (*FaultsThreadCreate) (
 typedef int (*FaultsClockGettime) (clockid_t clock, struct timespec *time);
 
 typedef int (*FaultsPoll) (struct pollfd *fds, nfds_t count, int timeout);
+
+typedef int (*FaultsEpollControl) (int epoll_fd, int operation, int fd, struct epoll_event *event);
+
+// what epoll_ctl () returns when it fails
+#define FAULTS_EPOLL_FAILED				(-1)
 
 // what poll () returns when it fails
 #define FAULTS_POLL_FAILED				(-1)
@@ -419,6 +425,39 @@ FAULTS_LINKAGE int __poll_chk (struct pollfd *fds, nfds_t count, int timeout, si
 	(void) size;
 
 	return faults_poll (fds, count, timeout);
+
+}
+
+static FaultsEpollControl faults_epoll_control_next (void) {
+
+	static FaultsEpollControl next = NULL;
+
+	FaultsEpollControl found = __atomic_load_n (&next, __ATOMIC_ACQUIRE);
+	if (!found) {
+		void *symbol = dlsym (RTLD_NEXT, "epoll_ctl");
+
+		(void) memcpy (&found, &symbol, sizeof (FaultsEpollControl));
+		__atomic_store_n (&next, found, __ATOMIC_RELEASE);
+	}
+
+	return found;
+
+}
+
+FAULTS_LINKAGE int epoll_ctl (int epoll_fd, int operation, int fd, struct epoll_event *event) FAULTS_NO_THROW {
+
+	FaultsEpollControl next = faults_epoll_control_next ();
+
+	const bool fails = !next
+		|| ((operation != EPOLL_CTL_DEL) && faults_fails (FAULTS_FUNCTION_EPOLL_CONTROL, FAULTS_ANY_SIZE));
+
+	int result = FAULTS_EPOLL_FAILED;
+
+	if (fails) errno = ENOMEM;
+
+	else result = next (epoll_fd, operation, fd, event);
+
+	return result;
 
 }
 
