@@ -15,6 +15,8 @@ extern void http2_tests_headers (void);
 
 extern void http2_tests_request (void);
 
+extern void http2_tests_queue (void);
+
 /*** server ***/
 
 extern void http2_tests_server (void);
