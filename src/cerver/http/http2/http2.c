@@ -33,6 +33,8 @@ void http2_settings_init (Http2Settings *settings) {
 
 		settings->max_stream_output = HTTP2_DEFAULT_MAX_STREAM_OUTPUT;
 		settings->max_output = HTTP2_DEFAULT_MAX_OUTPUT;
+
+		settings->goaway_timeout = HTTP2_DEFAULT_GOAWAY_TIMEOUT;
 	}
 
 }

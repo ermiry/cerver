@@ -81,6 +81,13 @@ struct _HttpCerver;
 #define HTTP2_DEFAULT_MAX_OUTPUT					(1 << 20)
 
 /**
+ * @brief The most milliseconds between the two GOAWAY frames of a connection that ends, by default.
+ *
+ * @since 2.1b-33
+ */
+#define HTTP2_DEFAULT_GOAWAY_TIMEOUT				(1 << 10)
+
+/**
  * @brief How a cerver serves HTTP/2: what it tells its clients in its SETTINGS frame, and its limits.
  *
  * @since 2.1b-26
@@ -133,6 +140,14 @@ typedef struct Http2Settings {
 	 * @since 2.1b-32
 	 */
 	size_t max_output;
+
+	/**
+	 * @brief The most milliseconds that a connection that ends without an error still takes streams after its first
+	 * GOAWAY: it ends them earlier when its client answers the PING that follows it. 0 sends only the last GOAWAY.
+	 *
+	 * @since 2.1b-33
+	 */
+	unsigned int goaway_timeout;
 
 } Http2Settings;
 
