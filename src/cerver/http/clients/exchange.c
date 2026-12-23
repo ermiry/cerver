@@ -1120,6 +1120,9 @@ static void http_client_exchange_resolved (CerverHttpClientRequest *request) {
 	else if (request->n_addresses) {
 		http_client_dns_store (request);
 
+		// no thread has the request anymore: one that can not open its connection ends here
+		request->state = HTTP_CLIENT_STATE_CONNECT;
+
 		http_client_exchange_open (request);
 	}
 
