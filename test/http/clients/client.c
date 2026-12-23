@@ -1084,8 +1084,20 @@ static void test_client_retry (void) {
 	test_check_unsigned_eq (cerver_http_client_get_reused (client), 1, NULL);
 	test_check_unsigned_eq (__atomic_load_n (&server->requests, __ATOMIC_SEQ_CST), 3, NULL);
 
-	// a request in a new connection that is closed without a response is not sent again
+	// the connection of the request that was sent again is kept as any other one: the next request takes it
+	client_test_get (
+		client, client_test_url (server, "/text"),
+		CERVER_HTTP_CLIENT_ERROR_NONE, CLIENT_TEST_STATUS_OK, client_text_body
+	);
+
+	test_check_unsigned_eq (cerver_http_client_get_connections (client), 2, NULL);
+	test_check_unsigned_eq (cerver_http_client_get_reused (client), 2, NULL);
+
+	// a request whose connection is closed without a response is sent again only once: in the one that was
+	// kept, and in a new one
 	client_test_get (client, client_test_url (server, "/drop"), CERVER_HTTP_CLIENT_ERROR_RECEIVE, 0, NULL);
+
+	test_check_unsigned_eq (cerver_http_client_get_connections (client), 3, NULL);
 
 	cerver_http_client_delete (client);
 
