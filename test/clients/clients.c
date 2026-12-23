@@ -19,6 +19,8 @@ int main (int argc, char **argv) {
 
 	clients_tests_url ();
 
+	clients_tests_reader ();
+
 	clients_tests_client ();
 
 	(void) printf ("\nDone with HTTP clients tests!\n\n");
