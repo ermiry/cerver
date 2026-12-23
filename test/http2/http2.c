@@ -25,6 +25,10 @@ int main (int argc, char **argv) {
 
 	http2_tests_stream ();
 
+	http2_tests_priority ();
+
+	http2_tests_scheduler ();
+
 	http2_tests_headers ();
 
 	http2_tests_request ();

@@ -3,6 +3,73 @@
 The changes of each version that can break code, binaries or peers built with the version before it, the newest first.
 Unlike `CHANGELOG.md`, which only has the current version, every entry stays here.
 
+## 2.1b-33 (from 2.1b-32)
+
+The last part of F9b (`roadmap.md` §4.9.3): the priorities of the responses (RFC 9218), a shutdown of HTTP/2 that does
+not lose streams, and the WebSockets over HTTP/2 in the event loops. What changes for code of the 2.1b-32:
+
+- **The event loops open WebSockets over a stream** (RFC 8441): their SETTINGS have SETTINGS_ENABLE_CONNECT_PROTOCOL,
+  like the ones of the threads, and an extended CONNECT is no longer answered with 501. The callbacks of the WebSocket
+  run in its pool, like the ones of HTTP/1.1: they only run in the loop with `loop_callbacks`, or once the loop stops,
+  where a slow one delays the other connections of its loop.
+- **With the threads, a WebSocket over a stream shares the window of its connection with the responses that wait for
+  it**: it leaves them the last frame of the window, and they take turns when there is no more.
+- **A connection of HTTP/2 that ends without an error sends two GOAWAY frames** in both models: the first one with the
+  stream 2^31 - 1 and a PING after it, and the last one, with the last stream that was taken, when its client answers
+  the PING or after `goaway_timeout`. The streams that arrive between them are served; the ones after the last one are
+  refused. An error of the connection still sends only one, and so does a cerver that drains with
+  `CERVER_DRAIN_POLICY_REJECT`. A cerver whose clients do not answer the PING can take up to `goaway_timeout` longer to
+  stop.
+- **`Http2Settings` has a new field at its end (ABI), `goaway_timeout`** (2^10 milliseconds), so code that has one is
+  built again, and one that is not filled with `http2_settings_init ()` has to set it. 0 sends only the last GOAWAY.
+- **A drain that ends its time cuts what is still open in HTTP/2**: a WebSocket that did not answer its close, and a
+  request whose body did not arrive complete. With the threads their streams are reset, and an event loop ends the
+  connection.
+- **With the threads, a cerver with HTTP/2 that stops while requests still wait for their turn ends on time**: they run
+  before the pool is drained, and the ones that do not get a turn before the drain ends,
+  or any of them with `CERVER_DRAIN_POLICY_REJECT`, are refused.
+- **With the threads, a connection of HTTP/2 is idle since its last request ended**, like in the event loops, and not
+  since the last frame of its client: a request that takes longer than the idle timeout, 5 seconds by default, leaves
+  its connection open for the next one.
+- **A web cerver with HTTP/2 and `CERVER_HANDLER_TYPE_THREADS` logs the warning of the threads when it starts**, like
+  one without HTTP/2: the event loops now serve all that it uses. Nothing else changes.
+- **The DATA of the responses of a connection leaves in the order of their priorities**, and so do its requests that
+  wait for a pool: the `priority` header and the PRIORITY_UPDATE frames of the client are used, and until the client
+  sends one of them the streams take turns. Code that depended on the order of the responses of a connection has to
+  set their priorities. A response that waits behind more urgent ones still has the time of its send (`send_timeout`):
+  one that does not get the window before it ends is reset.
+- **With the threads, a small response without a priority waits for its turn behind the large ones of its connection**:
+  most of them take a bit longer (0.3 ms and not 0.1 with eight files at once in the loopback), and the slowest ones
+  take less than a millisecond, and not some tens. A response with a more urgent priority does not wait.
+- **A connection with many small responses of HTTP/2 at once serves from 2 to 5 % fewer of them per second**, with the
+  threads and with the event loops: it is what their order costs. HTTP/1.1 does not change.
+- **With the threads, a file of HTTP/2 of up to 32 KiB leaves with its head**, in one write when the window of its
+  client has a place for it, and a larger one by pieces of up to 64 KiB, and not of 16: a response that sends a file
+  uses up to 48 KiB more. The ranges of a file do not change.
+- **More frames of a client count for `max_control_frames`** (2^11 in 32 seconds by default), and one more ends its
+  connection with ENHANCE_YOUR_CALM: the PRIORITY_UPDATE, the unknown frames, the acknowledgements of SETTINGS or PING
+  that the cerver did not wait for, and the WINDOW_UPDATE that no DATA of the cerver explains.
+- **A client that breaks the rules of the priorities ends its connection** with PROTOCOL_ERROR: a
+  SETTINGS_NO_RFC7540_PRIORITIES greater than 1, or a PRIORITY_UPDATE of the stream 0 or of one that a client can not
+  open.
+- **What a client sends after its request was rejected is read for `HTTP_RECEIVE_DRAIN_TIMEOUT` (1 second) in total**
+  with `CERVER_HANDLER_TYPE_THREADS` and `CERVER_HANDLER_TYPE_POLL`, like in the event loops, and so is the rest of a
+  body that its handler reads by pieces and did not read to its end. A client that goes on sending for longer can lose
+  its response.
+- **With `CERVER_HANDLER_TYPE_EVENTS`, the listeners of a cerver take turns when it is at its limit of connections**: a
+  place that is freed goes to the next listener of its event loop with clients that wait.
+- **New:** `http_response_set_priority ()`, `http_endpoint_set_priority ()` and `http_group_set_priority ()`. The
+  priority of the response is used before the one of its route, and that one before the one of the client. A
+  `priority` header that a handler already added to its response is now used too.
+- **New headers:** `cerver/http/http2/priority.h`, with `Http2Priority` and the functions that read and write one, and
+  `cerver/http/http2/scheduler.h`, with the order in which the streams of a connection send.
+- **New field (ABI):** `priority`, in the settings of the endpoints and the groups, with
+  `HTTP_ROUTE_SETTING_PRIORITY`. The JSON of the routes has it too, in the endpoints that have
+  one, also from their group.
+- **A connection of an event loop can keep more bytes of its responses**: when they have different urgencies, up to
+  twice `max_output`, so an urgent one does not wait for the place of the others. With the default settings the most
+  goes from 3 to 4 MiB.
+
 ## 2.1b-32 (from 2.1b-31)
 
 The second part of F9b (`roadmap.md` §4.9.3): HTTP/2 in the event loops. What changes for code of the 2.1b-31:

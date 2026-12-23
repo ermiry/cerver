@@ -65,7 +65,10 @@ struct _HttpCerver;
 /** @brief The streams that a client can reset in a window, by default (the rapid reset attack). */
 #define HTTP2_DEFAULT_MAX_RESETS					(1 << 9)
 
-/** @brief The control frames (PING, SETTINGS, PRIORITY, empty ones) that a client can send in a window, by default. */
+/**
+ * @brief The control frames that a client can send in a window, by default: PING, SETTINGS, PRIORITY,
+ * PRIORITY_UPDATE, the empty and unknown ones, and the WINDOW_UPDATE that no DATA explains.
+ */
 #define HTTP2_DEFAULT_MAX_CONTROL_FRAMES			(1 << 11)
 
 /** @brief The bytes of the requests that a connection keeps in memory, by default. */
@@ -76,6 +79,13 @@ struct _HttpCerver;
 
 /** @brief The bytes of all the responses that wait in a connection before their handlers wait, by default. */
 #define HTTP2_DEFAULT_MAX_OUTPUT					(1 << 20)
+
+/**
+ * @brief The most milliseconds between the two GOAWAY frames of a connection that ends, by default.
+ *
+ * @since 2.1b-33
+ */
+#define HTTP2_DEFAULT_GOAWAY_TIMEOUT				(1 << 10)
 
 /**
  * @brief How a cerver serves HTTP/2: what it tells its clients in its SETTINGS frame, and its limits.
@@ -130,6 +140,14 @@ typedef struct Http2Settings {
 	 * @since 2.1b-32
 	 */
 	size_t max_output;
+
+	/**
+	 * @brief The most milliseconds that a connection that ends without an error still takes streams after its first
+	 * GOAWAY: it ends them earlier when its client answers the PING that follows it. 0 sends only the last GOAWAY.
+	 *
+	 * @since 2.1b-33
+	 */
+	unsigned int goaway_timeout;
 
 } Http2Settings;
 

@@ -135,14 +135,14 @@ CERVER_PRIVATE u8 http2_queue_block (
  * @internal
  * @brief The bytes that a stream can add to its queue now.
  *
- * @param[in] queue the queue of its connection
+ * @param[in] total the bytes of the streams of its connection that count for it
  * @param[in] stream the bytes of the stream
  * @param[in] max_stream the most bytes of a stream
  * @param[in] max_total the most bytes of all the streams; a stream can always have #HTTP2_QUEUE_STREAM_RESERVE
  * @return the bytes, 0 when it has to wait
  */
 CERVER_PRIVATE size_t http2_queue_space (
-	const Http2Queue *queue, const Http2Bytes *stream, const size_t max_stream, const size_t max_total
+	const size_t total, const Http2Bytes *stream, const size_t max_stream, const size_t max_total
 );
 
 /**

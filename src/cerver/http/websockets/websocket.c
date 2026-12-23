@@ -1831,19 +1831,40 @@ static void http_web_socket_tunnel_open (HttpWebSocket *web_socket) {
 
 }
 
+static HttpWebSocket *http_web_socket_tunnel_create (
+	CerverReceive *cr, HttpReceive *http_receive,
+	const HttpWebSocketTransport *transport, void *transport_data
+) {
+
+	HttpWebSocketHandshake *handshake = http_receive ? http_receive->web_socket : NULL;
+	const bool valid = cr && cr->connection && handshake && http_receive->upgraded && transport && transport_data;
+
+	return valid ?
+		http_web_socket_server_create (cr, http_receive, handshake, transport, transport_data, false) : NULL;
+
+}
+
 HttpWebSocket *http_web_socket_tunnel_start (
 	CerverReceive *cr, HttpReceive *http_receive,
 	const HttpWebSocketTransport *transport, void *transport_data
 ) {
 
-	HttpWebSocket *web_socket = NULL;
+	HttpWebSocket *web_socket = http_web_socket_tunnel_create (cr, http_receive, transport, transport_data);
 
-	HttpWebSocketHandshake *handshake = http_receive ? http_receive->web_socket : NULL;
-	if (cr && cr->connection && handshake && http_receive->upgraded && transport && transport_data) {
-		web_socket = http_web_socket_server_create (cr, http_receive, handshake, transport, transport_data, false);
+	if (web_socket) http_web_socket_tunnel_open (web_socket);
 
-		if (web_socket) http_web_socket_tunnel_open (web_socket);
-	}
+	return web_socket;
+
+}
+
+HttpWebSocket *http_web_socket_tunnel_prepare (
+	CerverReceive *cr, HttpReceive *http_receive,
+	const HttpWebSocketTransport *transport, void *transport_data, EventLoop *loop
+) {
+
+	HttpWebSocket *web_socket = http_web_socket_tunnel_create (cr, http_receive, transport, transport_data);
+
+	if (web_socket) http_web_socket_loop_prepare (web_socket, loop);
 
 	return web_socket;
 

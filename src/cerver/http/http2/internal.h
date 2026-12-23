@@ -48,6 +48,18 @@ typedef struct Http2Server {
 	/** @internal @brief Its stats, read and written with __atomic. */
 	Http2Stats stats;
 
+	/**
+	 * @internal @brief The connections with a thread of their own that still take streams, or that have requests
+	 * that the thpool did not get; read and written with __atomic.
+	 */
+	unsigned int n_busy;
+
+	/**
+	 * @internal @brief The cerver does not wait for its connections anymore: they send only their last GOAWAY, and
+	 * the requests that wait are refused; read and written with __atomic.
+	 */
+	bool rejecting;
+
 } Http2Server;
 
 /**
@@ -57,6 +69,21 @@ typedef struct Http2Server {
  * @param[in,out] http_cerver the HttpCerver; it stops serving HTTP/2
  */
 CERVER_HIDDEN void http2_server_delete (struct _HttpCerver *http_cerver);
+
+/**
+ * @internal
+ * @brief Waits, in a cerver that is stopping, until its connections of HTTP/2 take no more streams and the thpool
+ * has every request that they took: a thpool that is being drained does not take them anymore.
+ *
+ * @param[in,out] http_cerver the HttpCerver; it can be NULL or not serve HTTP/2
+ * @param[in] reject true refuses the requests that wait, and sends only the last GOAWAY
+ * @param[in] deadline the milliseconds of event_clock_milliseconds () when the drain ends,
+ * #EVENT_LOOP_GROUP_NO_DEADLINE waits until the connections are done
+ * @return true when no connection takes streams anymore
+ */
+CERVER_HIDDEN bool http2_server_quiesce (
+	struct _HttpCerver *http_cerver, const bool reject, const u64 deadline
+);
 
 /** @internal @brief A stream of a connection of HTTP/2, with the request that it carries. */
 typedef struct Http2Stream Http2Stream;

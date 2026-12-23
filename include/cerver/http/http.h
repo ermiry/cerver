@@ -31,6 +31,8 @@
 #include "cerver/http/http2/hpack.h"
 #include "cerver/http/http2/http2.h"
 #include "cerver/http/http2/huffman.h"
+#include "cerver/http/http2/priority.h"
+#include "cerver/http/http2/scheduler.h"
 #include "cerver/http/http2/stream.h"
 #include "cerver/http/json/json.h"
 #include "cerver/http/jwt/alg.h"

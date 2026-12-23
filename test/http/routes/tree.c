@@ -909,6 +909,7 @@ static void test_tree_json (void) {
 	http_group_set_authentication_handler (api, test_tree_authentication);
 	http_group_set_etag (api, true);
 	http_group_set_compression (api, true);
+	http_group_set_priority (api, 5, true);
 	test_check_ptr (http_group_root_add (api, REQUEST_METHOD_GET, test_tree_handler));
 
 	HttpEndpoint *upload = http_group_post (api, "upload", test_tree_handler);
@@ -917,6 +918,10 @@ static void test_tree_json (void) {
 	http_endpoint_set_compression (upload, false);
 	http_endpoint_set_cors (upload, true);
 	http_endpoint_set_etag (upload, false);
+	http_endpoint_set_priority (upload, 1, false);
+
+	// an urgency out of its range is not set
+	http_endpoint_set_priority (upload, HTTP2_PRIORITY_URGENCIES, true);
 
 	HttpEndpoint *internal = http_group_post (api, "internal", test_tree_handler);
 	test_check_ptr (internal);
@@ -947,6 +952,7 @@ static void test_tree_json (void) {
 	test_check (json_is_true (json_object_get (root, "etag")), NULL);
 	test_check (json_is_true (json_object_get (root, "compression")), NULL);
 	test_check (json_is_false (json_object_get (root, "cors")), NULL);
+	test_check_str_eq (json_string_value (json_object_get (root, "priority")), "u=5, i", NULL);
 
 	const json_t *upload_json = test_tree_json_endpoint (endpoints, "POST", "/api/service/upload");
 	test_check_ptr (upload_json);
@@ -954,6 +960,7 @@ static void test_tree_json (void) {
 	test_check (json_is_false (json_object_get (upload_json, "etag")), NULL);
 	test_check (json_is_false (json_object_get (upload_json, "compression")), NULL);
 	test_check (json_is_true (json_object_get (upload_json, "cors")), NULL);
+	test_check_str_eq (json_string_value (json_object_get (upload_json, "priority")), "u=1, i=?0", NULL);
 
 	const json_t *internal_json = test_tree_json_endpoint (endpoints, "POST", "/api/service/internal");
 	test_check_ptr (internal_json);
@@ -962,6 +969,7 @@ static void test_tree_json (void) {
 	const json_t *main_json = test_tree_json_endpoint (endpoints, "GET", "/api/main");
 	test_check_ptr (main_json);
 	test_check (json_is_true (json_object_get (main_json, "compatibility")), NULL);
+	test_check_null_ptr (json_object_get (main_json, "priority"));
 
 	json_decref (json);
 	http_cerver_routes_json_delete (json_string);

@@ -793,7 +793,8 @@ const HttpWebSocketTransport http_web_socket_client_tunnel_transport = {
 	http_web_socket_client_tunnel_pending,
 	http_web_socket_client_tunnel_waiting,
 	http_web_socket_client_tunnel_flush,
-	http_web_socket_client_tunnel_can_write
+	http_web_socket_client_tunnel_can_write,
+	NULL
 };
 
 #pragma endregion

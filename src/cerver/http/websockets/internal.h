@@ -215,6 +215,14 @@ typedef struct HttpWebSocketTransport {
 	 */
 	bool (*can_write) (const struct _HttpWebSocket *web_socket);
 
+	/**
+	 * @internal
+	 * @brief The loop is done with the connection: what the transport uses besides the socket is given back, and an
+	 * abort () of another thread can not reach it after this; NULL when there is nothing to give back.
+	 * @since 2.1b-33
+	 */
+	void (*release) (struct _HttpWebSocket *web_socket);
+
 } HttpWebSocketTransport;
 
 /** @internal @brief The transport of the connections over a socket. */
@@ -319,6 +327,8 @@ typedef struct HttpWebSocketBatch {
 #define HTTP_WEB_SOCKET_REQUEST_GO_AWAY				(1u << 5)
 /** @internal @brief The connection ends now, without its closing handshake. */
 #define HTTP_WEB_SOCKET_REQUEST_ABORT				(1u << 6)
+/** @internal @brief A transport without a file descriptor has something to read, its end too. */
+#define HTTP_WEB_SOCKET_REQUEST_INPUT				(1u << 7)
 
 /** @internal @brief A park whose connection is owned by its loop or by a thread of its pool. */
 #define HTTP_WEB_SOCKET_PARK_TAKEN					0
@@ -900,6 +910,35 @@ CERVER_HIDDEN void http_web_socket_stream_end (HttpWebSocket *web_socket);
  * @return true when the connection drains its peer after its writes ended
  */
 CERVER_HIDDEN bool http_web_socket_drain_needed (const HttpWebSocket *web_socket);
+
+/**
+ * @internal
+ * @brief Gets a new connection of the server ready for a loop, that counts it from now on; the loop takes it with
+ * #HTTP_WEB_SOCKET_REQUEST_ADOPT, that has to be its first request.
+ *
+ * @param[in,out] web_socket the connection
+ * @param[in,out] loop the loop
+ * @since 2.1b-33
+ */
+CERVER_HIDDEN void http_web_socket_loop_prepare (HttpWebSocket *web_socket, EventLoop *loop);
+
+/**
+ * @internal
+ * @brief Creates the WebSocket of a stream of an event loop, ready to be adopted by it like
+ * http_web_socket_loop_prepare () leaves it.
+ *
+ * @param[in] cr the receive of the connection that has the stream
+ * @param[in,out] http_receive the receive of the request, whose upgrade was answered
+ * @param[in] transport how the WebSocket reads and writes its stream, with its release method
+ * @param[in] transport_data the stream, that the transport uses
+ * @param[in,out] loop the loop
+ * @return the WebSocket, with the reference of the loop; NULL on error
+ * @since 2.1b-33
+ */
+CERVER_HIDDEN HttpWebSocket *http_web_socket_tunnel_prepare (
+	CerverReceive *cr, struct _HttpReceive *http_receive,
+	const HttpWebSocketTransport *transport, void *transport_data, EventLoop *loop
+);
 
 /**
  * @internal

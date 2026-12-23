@@ -1056,7 +1056,14 @@ static void faults_http2_gate_wait (void) {
 
 }
 
-// GET /faults, a response with the large header
+// the size of the file, that no other allocation of a response has
+#define FAULTS_HTTP2_FILE_SIZE				12345
+#define FAULTS_HTTP2_FILE_TEMPLATE			"/tmp/cerver-faults-XXXXXX"
+
+// the file that the next request gets, with the memory for its bytes failing once; NULL for the large response
+static const char *faults_http2_file_name = NULL;
+
+// GET /faults, a response with the large header, or the file
 static void faults_http2_large_handler (
 	const HttpReceive *http_receive, const HttpRequest *request
 ) {
@@ -1064,6 +1071,14 @@ static void faults_http2_large_handler (
 	(void) request;
 
 	faults_http2_gate_wait ();
+
+	if (faults_http2_file_name) {
+		faults_arm (FAULTS_FUNCTION_MALLOC, true, FAULTS_HTTP2_FILE_SIZE);
+		test_check_unsigned_eq (http_response_send_file (http_receive, HTTP_STATUS_OK, faults_http2_file_name), 0, NULL);
+		faults_disarm (FAULTS_FUNCTION_MALLOC);
+
+		return;
+	}
 
 	HttpResponse *response = http_response_create (HTTP_STATUS_OK, NULL, 0);
 	if (response) {
@@ -1370,6 +1385,38 @@ static void faults_http2_encoder_connection (void) {
 
 }
 
+// a small file without memory to leave with its head is sent by pieces, like a large one
+static void faults_http2_file (void) {
+
+	char name[] = FAULTS_HTTP2_FILE_TEMPLATE;
+	const int file = mkstemp (name);
+	test_check (file > -1, "mkstemp () failed");
+	test_check_int_eq (ftruncate (file, FAULTS_HTTP2_FILE_SIZE), 0, NULL);
+	(void) close (file);
+
+	FaultsHttp2Server server;
+	faults_http2_server_start (&server, CERVER_HANDLER_TYPE_THREADS);
+
+	faults_http2_file_name = name;
+	const unsigned int before = faults_triggered (FAULTS_FUNCTION_MALLOC);
+
+	FaultsHttp2Client client;
+	faults_http2_client_open (&client);
+	faults_http2_client_run (&client);
+
+	faults_http2_check_triggered (FAULTS_FUNCTION_MALLOC, before);
+	test_check_true (client.ended);
+	test_check_unsigned_eq (client.status, HTTP_STATUS_OK, NULL);
+	test_check_false (client.reset);
+
+	faults_http2_client_close (&client);
+	faults_http2_server_stop (&server);
+
+	faults_http2_file_name = NULL;
+	(void) unlink (name);
+
+}
+
 // the poller can not have a connection of an event loop: it ends, and nothing of it is left in its loop, whose next
 // connections are served
 static void faults_http2_loop_watch (void) {
@@ -1571,6 +1618,7 @@ void faults_tests_http2 (void) {
 	faults_http2_queue_block ();
 
 	faults_http2_encoder_connection ();
+	faults_http2_file ();
 
 	faults_http2_refused_connection ();
 

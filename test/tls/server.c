@@ -1928,7 +1928,7 @@ static void test_server_flood (const TestCertificates *certificates, const Serve
 
 }
 
-// what a client sends slowly, none of it brings data to the cerver
+// what a client sends slowly, none of it brings a request to the cerver
 typedef enum ServerSlowType {
 
 	// records without data, before its request
@@ -1939,7 +1939,9 @@ typedef enum ServerSlowType {
 	SERVER_SLOW_HANDSHAKE		= 2,
 	// records without data in a connection of HTTP/2
 	SERVER_SLOW_HTTP2			= 3,
-	SERVER_SLOW_TYPES			= 4
+	// what comes after a request that was rejected
+	SERVER_SLOW_REJECTED		= 4,
+	SERVER_SLOW_TYPES			= 5
 
 } ServerSlowType;
 
@@ -1952,6 +1954,8 @@ typedef struct ServerSlow {
 	bool closed;
 
 } ServerSlow;
+
+static const char *server_slow_bad_request = "NOT A REQUEST\r\n\r\n";
 
 // the header of a record of a handshake with more bytes than the ones that are sent
 static const unsigned char server_slow_hello[] = { 0x16, 0x03, 0x01, 0x20, 0x00, 0x01, 0x00, 0x1f, 0xfc, 0x03, 0x03 };
@@ -2015,9 +2019,10 @@ static void server_slow_start (
 		slow->raw = raw_tls_connect (server->port, &options);
 		test_check_true (slow->raw->connected);
 		slow->fd = slow->raw->fd;
+		if (type == SERVER_SLOW_REJECTED) server_records_data (slow->raw, server_slow_bad_request);
 		slow->records = server_records_start (slow->raw);
 
-		if (type == SERVER_SLOW_PART) {
+		if ((type == SERVER_SLOW_PART) || (type == SERVER_SLOW_REJECTED)) {
 			char data[SERVER_SLOW_RECORD_SIZE + 1];
 			(void) memset (data, 'a', SERVER_SLOW_RECORD_SIZE);
 			data[SERVER_SLOW_RECORD_SIZE] = '\0';

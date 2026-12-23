@@ -172,18 +172,25 @@ static void test_deprecated_threads (void) {
 
 }
 
-// HTTP/2 is served only by the threads, a cerver that needs them for it is not warned
-static void test_deprecated_threads_http2 (void) {
+static void deprecated_test_http2 (const CerverHandlerType handler_type, const unsigned int expected) {
 
-	Cerver *cerver = deprecated_test_cerver (CERVER_HANDLER_TYPE_THREADS);
+	Cerver *cerver = deprecated_test_cerver (handler_type);
 	test_check_unsigned_eq (http_cerver_set_http2 ((HttpCerver *) cerver->cerver_data, true), 0, NULL);
 
 	DeprecatedTestCapture capture = CERVER_ZERO_INITIALIZER;
 	deprecated_test_init (cerver, &capture);
 
 	test_check_unsigned_eq (
-		deprecated_test_count (&capture, deprecated_test_threads_warning), 0, "a cerver with HTTP/2 was warned"
+		deprecated_test_count (&capture, deprecated_test_threads_warning), expected, "the threads of HTTP/2 were not warned right"
 	);
+
+}
+
+// the event loops serve HTTP/2 and its WebSockets too, so its threads are warned like the ones of HTTP/1.1
+static void test_deprecated_threads_http2 (void) {
+
+	deprecated_test_http2 (CERVER_HANDLER_TYPE_THREADS, 1);
+	deprecated_test_http2 (CERVER_HANDLER_TYPE_EVENTS, 0);
 
 }
 

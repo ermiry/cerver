@@ -37,6 +37,7 @@
 #include "cerver/http/headers/buffer.h"
 #include "cerver/http/headers/fields.h"
 #include "cerver/http/http2/internal.h"
+#include "cerver/http/http2/priority.h"
 #include "cerver/http/json/json.h"
 #include "cerver/http/json/value.h"
 #include "cerver/http/requests/content.h"
@@ -56,6 +57,9 @@
 
 // the separators ", " and ": " of the json bodies, as they were written before
 #define HTTP_RESPONSE_JSON_DUMP_FLAGS		0
+
+// the header of the priority of a response (RFC 9218 section 5)
+static const char *http_response_priority_header = { "Priority" };
 
 typedef struct HttpResponseProducer {
 
@@ -434,6 +438,19 @@ const char *http_response_header_get_with_name (
 		) : NULL,
 		value_length
 	);
+
+}
+
+u8 http_response_set_priority (
+	HttpResponse *response, const u8 urgency, const bool incremental
+) {
+
+	const Http2Priority priority = { urgency, incremental };
+
+	char value[HTTP2_PRIORITY_VALUE_SIZE];
+
+	return http2_priority_write (&priority, value, HTTP2_PRIORITY_VALUE_SIZE) ?
+		http_response_header_set_with_name (response, http_response_priority_header, value) : 1;
 
 }
 
@@ -2937,6 +2954,61 @@ static u8 http_response_send_file_actual (
 
 }
 
+// with the threads, a file of HTTP/2 that is not larger than this one leaves with its head, in the same write
+static const off_t http_response_stream_file_size = (1 << 15);
+
+// reads a file that has at least size bytes
+// returns the bytes, NULL when the file can not be read or it is shorter
+static char *http_response_file_read (const char *filename, const size_t size) {
+
+	char *bytes = (char *) malloc (size);
+	const int file_fd = bytes ? open (filename, O_RDONLY) : -1;
+
+	size_t total = 0;
+	ssize_t received = (file_fd > -1) ? 1 : 0;
+	while ((received > 0) && (total < size)) {
+		received = read (file_fd, bytes + total, size - total);
+		if (received > 0) total += (size_t) received;
+	}
+
+	if (file_fd > -1) (void) close (file_fd);
+
+	if (total < size) {
+		free (bytes);
+		bytes = NULL;
+	}
+
+	return bytes;
+
+}
+
+// sends a small file of HTTP/2 with its head, like any other body: with two sends, the threads of the responses of
+// a connection wait for each other twice. An event loop already joins the frames that its responses leave
+// returns true when the response was sent, with its result in retval
+static bool http_response_send_file_small (
+	const HttpReceive *http_receive, const http_status status,
+	HttpResponse *response, const char *filename, const off_t size, u8 *retval
+) {
+
+	const bool small = http_receive->http2 && (size > 0) && (size <= http_response_stream_file_size)
+		&& !http_response_status_has_no_body (status)
+		&& (http_receive->cr->cerver->handler_type == CERVER_HANDLER_TYPE_THREADS);
+
+	char *bytes = small ? http_response_file_read (filename, (size_t) size) : NULL;
+	const bool sent = (bytes != NULL);
+	if (sent) {
+		*retval = http_response_send_message (
+			http_receive, status, &response->headers,
+			response->header, response->header_len, bytes, (size_t) size, 0
+		);
+
+		free (bytes);
+	}
+
+	return sent;
+
+}
+
 u8 http_response_send_file_internal (
 	const HttpReceive *http_receive,
 	const http_status status,
@@ -2987,11 +3059,14 @@ u8 http_response_send_file_internal (
 	}
 
 	// pipe header
-	else if (!http_response_send_message (
-		http_receive, status, &response->headers,
-		response->header, response->header_len, NULL, 0,
-		HTTP_RESPONSE_SEND_OPTION_HEADER_ONLY
-	)) {
+	else if (
+		!http_response_send_file_small (http_receive, status, response, filename, filestatus->st_size, &retval)
+		&& !http_response_send_message (
+			http_receive, status, &response->headers,
+			response->header, response->header_len, NULL, 0,
+			HTTP_RESPONSE_SEND_OPTION_HEADER_ONLY
+		)
+	) {
 		retval = http_response_send_file_actual (
 			http_receive, filename, (size_t) filestatus->st_size
 		);

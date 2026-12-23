@@ -187,7 +187,7 @@
 #define HTTP_RECEIVE_DRAIN_SIZE						(1 << 16)
 /** @brief The size of the buffer that reads the body of a rejected request. */
 #define HTTP_RECEIVE_DRAIN_BUFFER_SIZE				(1 << 12)
-/** @brief The SO_RCVTIMEO in seconds while the body of a rejected request is read. */
+/** @brief The most seconds, in total, that the rest of a rejected request is read. */
 #define HTTP_RECEIVE_DRAIN_TIMEOUT					1
 
 /** @brief Joins the values of a repeated header (RFC 9110 section 5.3). */

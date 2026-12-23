@@ -618,7 +618,7 @@ static bool event_loop_group_wait_until (
 
 // the loops wait to be quiet until the part of the deadline that is kept for the rejection: the grace, or the
 // share of what is left when that is shorter, so a short drain still waits for the requests that are arriving
-static u64 event_loop_group_quiet_deadline (const u64 deadline) {
+u64 event_loop_group_quiet_deadline (const u64 deadline) {
 
 	u64 quiet_deadline = deadline;
 

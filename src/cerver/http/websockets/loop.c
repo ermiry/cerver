@@ -37,6 +37,9 @@
 // a timer that is not armed
 #define HTTP_WEB_SOCKET_LOOP_NO_TIMEOUT				(-1)
 
+// the fd of a transport that no poller can watch
+#define HTTP_WEB_SOCKET_LOOP_NO_FD					(-1)
+
 // what is read and discarded of a peer that did not answer the close of cerver, before the socket is closed
 #define HTTP_WEB_SOCKET_LOOP_DRAIN_SIZE				(1 << 16)
 #define HTTP_WEB_SOCKET_LOOP_DRAIN_MILLISECONDS		(1 << 8)
@@ -384,12 +387,20 @@ static unsigned int http_web_socket_loop_interest (const HttpWebSocket *web_sock
 
 }
 
+// a stream of HTTP/2 has no file descriptor of its own: its connection asks for its reads and its writes
+static bool http_web_socket_loop_has_fd (const HttpWebSocket *web_socket) {
+
+	return web_socket->transport->fd (web_socket) > HTTP_WEB_SOCKET_LOOP_NO_FD;
+
+}
+
 // a connection that waits for nothing leaves the poller: epoll always reports its hang up,
 // and the loop would see it in every step while a job runs
 static void http_web_socket_loop_watch (HttpWebSocket *web_socket) {
 
 	EventLoop *loop = web_socket->loop;
-	const unsigned int interest = http_web_socket_loop_interest (web_socket);
+	const unsigned int interest = http_web_socket_loop_has_fd (web_socket) ?
+		http_web_socket_loop_interest (web_socket) : EVENT_INTEREST_NONE;
 
 	if (interest == EVENT_INTEREST_NONE) (void) event_poller_remove (loop->poller, &web_socket->source);
 	else if (web_socket->source.registered) (void) event_poller_modify (loop->poller, &web_socket->source, interest);
@@ -447,6 +458,7 @@ static void http_web_socket_loop_release (HttpWebSocket *web_socket) {
 	http_web_socket_park_put (web_socket);
 
 	http_web_socket_stream_end (web_socket);
+	if (web_socket->transport->release) web_socket->transport->release (web_socket);
 
 	(void) __atomic_sub_fetch (&loop->n_web_sockets, 1, __ATOMIC_ACQ_REL);
 
@@ -501,7 +513,8 @@ static void http_web_socket_loop_end_writes (HttpWebSocket *web_socket) {
 		web_socket->writes_ended = true;
 		(void) pthread_mutex_unlock (&web_socket->send_mutex);
 
-		if (http_web_socket_drain_needed (web_socket)) {
+		// the stream of HTTP/2 ends with a RST_STREAM that does not destroy what was sent
+		if (http_web_socket_loop_has_fd (web_socket) && http_web_socket_drain_needed (web_socket)) {
 			web_socket->draining = true;
 			web_socket->drained = 0;
 			web_socket->drain_deadline = web_socket->loop->now + HTTP_WEB_SOCKET_LOOP_DRAIN_MILLISECONDS;
@@ -736,6 +749,11 @@ static void http_web_socket_loop_update (HttpWebSocket *web_socket) {
 		if (!web_socket->released) {
 			http_web_socket_loop_dispatch (web_socket);
 
+			// the methods ran in the loop, and the end of the stream waited for them
+			if (http_web_socket_loop_reads (web_socket) && web_socket->transport->pending (web_socket)) {
+				http_web_socket_loop_request (web_socket, HTTP_WEB_SOCKET_REQUEST_INPUT);
+			}
+
 			if (!web_socket->finished) {
 				http_web_socket_loop_watch (web_socket);
 				http_web_socket_loop_timer (web_socket);
@@ -754,8 +772,8 @@ static void http_web_socket_loop_adopted (HttpWebSocket *web_socket) {
 
 	web_socket->reading = false;
 
-	// the parks are of the loop, it gives them out in its own thread
-	http_web_socket_park_get (web_socket, web_socket->loop);
+	// the parks are of the loop, it gives them out in its own thread; a pool can not watch a stream of HTTP/2
+	if (http_web_socket_loop_has_fd (web_socket)) http_web_socket_park_get (web_socket, web_socket->loop);
 
 	if (http_web_socket_loop_event (
 		web_socket, HTTP_WEB_SOCKET_EVENT_OPEN, HTTP_WEB_SOCKET_OPCODE_CLOSE, NULL, 0, true, true
@@ -1255,7 +1273,7 @@ static unsigned int http_web_socket_loop_lane (const HttpWebSocket *web_socket, 
 
 }
 
-bool http_web_socket_loop_adopt (HttpWebSocket *web_socket, EventLoop *loop) {
+void http_web_socket_loop_prepare (HttpWebSocket *web_socket, EventLoop *loop) {
 
 	web_socket->loop = loop;
 	web_socket->lane = http_web_socket_loop_lane (web_socket, loop);
@@ -1272,6 +1290,12 @@ bool http_web_socket_loop_adopt (HttpWebSocket *web_socket, EventLoop *loop) {
 
 	// the loop does not end while it has it
 	(void) __atomic_add_fetch (&loop->n_web_sockets, 1, __ATOMIC_ACQ_REL);
+
+}
+
+bool http_web_socket_loop_adopt (HttpWebSocket *web_socket, EventLoop *loop) {
+
+	http_web_socket_loop_prepare (web_socket, loop);
 
 	http_web_socket_loop_request (web_socket, HTTP_WEB_SOCKET_REQUEST_ADOPT);
 

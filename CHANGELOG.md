@@ -1,41 +1,47 @@
 ## General
-- Added the tasks that the other threads can leave to a loop
-- Keeping the requests that wait for a pool in the event loop
-- Looking at what is ready before the timers of a loop expire
-- Retrying the requests that wait for a pool before the timers
-- Updated the roadmap with HTTP/2 in the event loops now
-- Updated the CLAUDE.md with HTTP/2 in the events model
-- Added the new changes of 2.1b-32 to the incompatibilities
+- Updated the CLAUDE.md with the priorities & the h2 loops
+- Updated the roadmap with the end of F9b & its last results
+- Added the new changes of 2.1b-33 to the incompatibilities
 
 ## HTTP
-- Moved the internals of HTTP/2 connections to their header
-- Sending every frame of HTTP/2 through its own transports
-- Limiting the bodies that each connection of HTTP/2 keeps
-- Answering a 413 to the bodies over the memory of HTTP/2
-- Added a deadline for the blocks of headers sent by pieces
-- Added the queue of the output of the HTTP/2 connections
-- Added the connections of HTTP/2 that the event loops run
-- Detecting the prefaces of HTTP/2 in event loops by pieces
-- Running the requests of HTTP/2 in the pool of its endpoint
-- Ending the idle connections of HTTP/2 that a loop handles
-- Starting the cervers with HTTP/2 in the event loops as well
-- Releasing the rejected requests of a connection that ends
-- Releasing the removed remote sockets after the loop step
+- Taking turns between the listeners at the connections limit
+- Reading the rest of rejected requests for a second at most
+- Added the priorities of RFC 9218 with their parser & writer
+- Added a scheduler of h2 streams ordered by their urgency
+- Added the method to set the priority of an HTTP response
+- Added the priority of the endpoints & groups to the routes
+- Counting every h2 frame that asks for nothing as an abuse
+- Taking the priorities & the updates that an h2 client sends
+- Ordering the h2 requests that wait for a thread by urgency
+- Taking turns between the DATA of the streams in the loops
+- Sending the DATA of the threads as the scheduler orders it
+- Sharing the h2 window of WebSockets with the responses
+- Counting the idle time of threads since their last response
+- Added the timeout of the last GOAWAY in HTTP/2 settings
+- Ending connections of HTTP/2 with two GOAWAY & a PING
+- Waiting for the last GOAWAY before the drain of the thpool
+- Refusing each of the h2 requests that wait as a drain ends
+- Running the WebSockets of h2 streams in the event loops
+- Waking the next stream only & sending more in its h2 turn
+- Sending the small files of HTTP/2 together with their head
+- Warning about the threads of the cervers of HTTP/2 again
 
 ## Examples
-- Updated the example of HTTP/2 to choose its handler type
-- Added a benchmark for many HTTP/2 connections at once
+- Added a group with its own priority to the HTTP/2 example
 
 ## Tests
-- Added the tests of the tasks & the waiters of an event loop
-- Added the tests of the event loops that come back too late
-- Added the tests of the queue of the output of HTTP/2 now
-- Running every test of the HTTP/2 server in the two models
-- Added the tests of the limits of bodies & blocks in HTTP/2
-- Added the tests of HTTP/2 that run only in the event loops
-- Added a fuzzer of the frames that an HTTP/2 loop receives
-- Added the faults tests of the HTTP/2 connections in a loop
-- Running the clients & h2spec of HTTP/2 in the two models
-- Added the tests of a cerver that is behind an HTTP/2 proxy
-- Added the faults tests of the requests that a thpool rejects
-- Added more tests of the remote requests of an event loop
+- Added the tests of the turns of the listeners in event loops
+- Added the tests of the reads that follow a rejected request
+- Added the tests of the parser of the priorities of RFC 9218
+- Added the tests of the scheduler of the streams of HTTP/2
+- Added the tests of the priorities of the responses & routes
+- Added the fuzzer of the priorities of RFC 9218 & its corpus
+- Keeping each GOAWAY & PING in the client of the h2 tests
+- Added a test of the small h2 files without memory for them
+- Added the tests of the frames that are an abuse in HTTP/2
+- Added the tests of the WebSockets over h2 in event loops
+- Added the test of the late pong of WebSockets on streams
+- Added the tests of the order of the responses over HTTP/2
+- Added the tests of the small files & their heads on HTTP/2
+- Added the tests of the two GOAWAY of a connection in h2
+- Added the test of the clients that ask while a cerver drains

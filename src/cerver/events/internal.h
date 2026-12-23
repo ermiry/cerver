@@ -795,6 +795,13 @@ typedef struct EventLoop {
 	u32 n_listeners;
 	/**
 	 * @internal
+	 * @brief The position of the listener that accepts first: the one after the last one that got a connection.
+	 *
+	 * @since 2.1b-33
+	 */
+	u32 accept_first;
+	/**
+	 * @internal
 	 * @brief When the loop arms its #listeners again after a backoff, in the milliseconds of its clock; 0 while it accepts.
 	 *
 	 * @since 2.1b-19
@@ -1447,6 +1454,16 @@ typedef struct EventLoopGroup {
  * @return 0 when the cerver ran and was stopped, 1 on error
  */
 CERVER_HIDDEN u8 event_loop_group_run (struct _Cerver *cerver);
+
+/**
+ * @internal
+ * @brief When a drain stops waiting for the requests that are arriving, to reject them in what is left of its deadline.
+ *
+ * @param[in] deadline the milliseconds of event_clock_milliseconds () when the drain ends
+ * @return a time before the deadline, or #EVENT_LOOP_GROUP_NO_DEADLINE when there is none
+ * @since 2.1b-33
+ */
+CERVER_HIDDEN u64 event_loop_group_quiet_deadline (const u64 deadline);
 
 /**
  * @internal

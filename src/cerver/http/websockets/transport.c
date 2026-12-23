@@ -124,6 +124,7 @@ const HttpWebSocketTransport http_web_socket_socket_transport = {
 	http_web_socket_transport_socket_pending,
 	http_web_socket_transport_socket_waiting,
 	http_web_socket_transport_socket_flush,
+	NULL,
 	NULL
 };
 
@@ -210,6 +211,7 @@ const HttpWebSocketTransport http_web_socket_tls_transport = {
 	http_web_socket_transport_tls_pending,
 	http_web_socket_transport_tls_waiting,
 	http_web_socket_transport_tls_flush,
+	NULL,
 	NULL
 };
 

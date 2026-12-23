@@ -130,6 +130,7 @@ static void http_route_settings_init (HttpRouteSettings *settings) {
 	settings->client_certificate = HTTP_CLIENT_CERTIFICATE_NONE;
 
 	settings->listener = CERVER_LISTENER_MAIN;
+	http2_priority_init (&settings->priority);
 
 	http_middlewares_init (&settings->middlewares);
 
@@ -242,6 +243,7 @@ static void http_route_settings_inherit (
 	if (missing & HTTP_ROUTE_SETTING_CLIENT_CERTIFICATE) resolved->client_certificate = source->client_certificate;
 
 	if (missing & HTTP_ROUTE_SETTING_LISTENER) resolved->listener = source->listener;
+	if (missing & HTTP_ROUTE_SETTING_PRIORITY) resolved->priority = source->priority;
 
 	resolved->set |= missing;
 
@@ -494,6 +496,18 @@ void http_endpoint_set_compression (
 	if (endpoint) {
 		endpoint->settings.compression = compression;
 		endpoint->settings.set |= HTTP_ROUTE_SETTING_COMPRESSION;
+	}
+
+}
+
+void http_endpoint_set_priority (
+	HttpEndpoint *endpoint, const u8 urgency, const bool incremental
+) {
+
+	if (endpoint && (urgency < HTTP2_PRIORITY_URGENCIES)) {
+		endpoint->settings.priority.urgency = urgency;
+		endpoint->settings.priority.incremental = incremental;
+		endpoint->settings.set |= HTTP_ROUTE_SETTING_PRIORITY;
 	}
 
 }
@@ -1092,6 +1106,18 @@ void http_group_set_compression (
 	if (group) {
 		group->settings.compression = compression;
 		group->settings.set |= HTTP_ROUTE_SETTING_COMPRESSION;
+	}
+
+}
+
+void http_group_set_priority (
+	HttpGroup *group, const u8 urgency, const bool incremental
+) {
+
+	if (group && (urgency < HTTP2_PRIORITY_URGENCIES)) {
+		group->settings.priority.urgency = urgency;
+		group->settings.priority.incremental = incremental;
+		group->settings.set |= HTTP_ROUTE_SETTING_PRIORITY;
 	}
 
 }
@@ -2417,6 +2443,16 @@ static json_t *http_tree_web_socket_json (const HttpEndpoint *endpoint) {
 
 }
 
+// the priority of an endpoint like the value of its header
+static json_t *http_tree_priority_json (const HttpEndpoint *endpoint) {
+
+	char value[HTTP2_PRIORITY_VALUE_SIZE] = CERVER_ZERO_INITIALIZER;
+	(void) http2_priority_write (&endpoint->resolved.priority, value, HTTP2_PRIORITY_VALUE_SIZE);
+
+	return json_string (value);
+
+}
+
 static json_t *http_tree_endpoint_json (const HttpEndpoint *endpoint) {
 
 	json_t *endpoint_object = json_object ();
@@ -2448,6 +2484,10 @@ static json_t *http_tree_endpoint_json (const HttpEndpoint *endpoint) {
 		(void) json_object_set_new (
 			endpoint_object, "compression", json_boolean (endpoint->resolved.compression)
 		);
+
+		if (endpoint->resolved.set & HTTP_ROUTE_SETTING_PRIORITY) {
+			(void) json_object_set_new (endpoint_object, "priority", http_tree_priority_json (endpoint));
+		}
 
 		if (endpoint->resolved.modifier == HTTP_ROUTE_MODIFIER_WEB_SOCKET) {
 			(void) json_object_set_new (endpoint_object, "websocket", http_tree_web_socket_json (endpoint));

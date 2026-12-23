@@ -11,6 +11,10 @@ extern void http2_tests_frame (void);
 
 extern void http2_tests_stream (void);
 
+extern void http2_tests_priority (void);
+
+extern void http2_tests_scheduler (void);
+
 extern void http2_tests_headers (void);
 
 extern void http2_tests_request (void);

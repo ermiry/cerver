@@ -226,7 +226,7 @@ static size_t queue_test_space (const size_t body, const size_t used) {
 
 	Http2Bytes stream = { NULL, 0, used, used };
 
-	return http2_queue_space (&queue, &stream, QUEUE_TEST_MAX_STREAM, QUEUE_TEST_MAX_TOTAL);
+	return http2_queue_space (queue.body, &stream, QUEUE_TEST_MAX_STREAM, QUEUE_TEST_MAX_TOTAL);
 
 }
 
