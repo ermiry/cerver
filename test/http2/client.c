@@ -28,14 +28,48 @@
 
 #define HTTP2_TEST_CLIENT_MILLISECONDS_PER_SECOND		1000.0
 
+// the milliseconds between two looks at the frames that the client keeps
+#define HTTP2_TEST_CLIENT_POLL							(1 << 4)
+
 static const char *http2_client_scheme = { "http" };
 static const char *http2_client_authority = { "localhost" };
 
 #pragma region transport
 
+void http2_client_hold (Http2TestClient *client) {
+
+	client->holds = true;
+
+}
+
+void http2_client_flush (Http2TestClient *client) {
+
+	client->holds = false;
+	http2_client_send_raw (client, client->held, client->held_size);
+
+	free (client->held);
+	client->held = NULL;
+	client->held_size = 0;
+
+}
+
+static void http2_client_keep (Http2TestClient *client, const void *data, const size_t size) {
+
+	u8 *held = (u8 *) realloc (client->held, client->held_size + size + 1);
+	test_check_ptr (held);
+
+	if (size) (void) memcpy (held + client->held_size, data, size);
+
+	client->held = held;
+	client->held_size += size;
+
+}
+
 void http2_client_send_raw (Http2TestClient *client, const void *data, const size_t size) {
 
-	if (client->tls) {
+	if (client->holds) http2_client_keep (client, data, size);
+
+	else if (client->tls) {
 		size_t written = 0;
 		if (size) test_check_int_eq (SSL_write_ex (client->tls->ssl, data, size, &written), 1, NULL);
 	}
@@ -152,6 +186,7 @@ void http2_client_close (Http2TestClient *client) {
 
 	free (client->buffer);
 	free (client->block);
+	free (client->held);
 
 	(void) memset (client, 0, sizeof (Http2TestClient));
 	client->fd = -1;
@@ -423,6 +458,60 @@ static void http2_client_on_settings (Http2TestClient *client, const Http2TestFr
 
 }
 
+static void http2_client_keep_goaway (Http2TestClient *client, const Http2TestFrame *frame) {
+
+	test_check_unsigned_eq (frame->header.stream_id, 0, NULL);
+	test_check (frame->header.length >= HTTP2_FRAME_GOAWAY_MIN_SIZE, "the GOAWAY is too short");
+	test_check_unsigned_eq (
+		http2_frame_word_read (frame->payload + HTTP2_FRAME_WORD_SIZE), HTTP2_ERROR_NO_ERROR, NULL
+	);
+
+	test_check (client->n_goaways < HTTP2_TEST_CLIENT_MAX_GOAWAYS, "the server sent too many GOAWAY frames");
+	client->goaway_streams[client->n_goaways] = http2_frame_word_read (frame->payload) & HTTP2_STREAM_ID_MAX;
+	client->n_goaways += 1;
+
+}
+
+void http2_client_answer_ping (Http2TestClient *client) {
+
+	http2_client_send_frame (
+		client, HTTP2_FRAME_TYPE_PING, HTTP2_FRAME_FLAG_ACK, 0, client->ping, HTTP2_FRAME_PING_SIZE
+	);
+
+}
+
+static void http2_client_keep_ping (Http2TestClient *client, const Http2TestFrame *frame) {
+
+	test_check_unsigned_eq (frame->header.length, HTTP2_FRAME_PING_SIZE, NULL);
+	(void) memcpy (client->ping, frame->payload, HTTP2_FRAME_PING_SIZE);
+	client->n_pings += 1;
+
+	if (client->answer_pings) http2_client_answer_ping (client);
+
+}
+
+// the frames of a server that stops, for a client that keeps them
+static bool http2_client_keeps (Http2TestClient *client, const Http2TestFrame *frame) {
+
+	bool kept = false;
+
+	if (client->keep_goaways && (frame->header.type == HTTP2_FRAME_TYPE_GOAWAY)) {
+		http2_client_keep_goaway (client, frame);
+		kept = true;
+	}
+
+	else if (
+		client->keep_goaways && (frame->header.type == HTTP2_FRAME_TYPE_PING)
+		&& !(frame->header.flags & HTTP2_FRAME_FLAG_ACK)
+	) {
+		http2_client_keep_ping (client, frame);
+		kept = true;
+	}
+
+	return kept;
+
+}
+
 // the frames that the client handles by itself
 static bool http2_client_handles (Http2TestClient *client, const Http2TestFrame *frame) {
 
@@ -439,6 +528,8 @@ static bool http2_client_handles (Http2TestClient *client, const Http2TestFrame 
 
 		handled = true;
 	}
+
+	else handled = http2_client_keeps (client, frame);
 
 	return handled;
 
@@ -530,6 +621,19 @@ void http2_client_expect_reset (Http2TestClient *client, const u32 stream_id, co
 	test_check_unsigned_eq (received, error, NULL);
 
 	http2_client_frame_delete (&frame);
+
+}
+
+void http2_client_wait_goaways (Http2TestClient *client, const unsigned int expected) {
+
+	const double deadline = test_wait_now () + ((double) HTTP2_TEST_CLIENT_TIMEOUT / HTTP2_TEST_CLIENT_MILLISECONDS_PER_SECOND);
+
+	while ((client->n_goaways < expected) && !client->closed && (test_wait_now () < deadline)) {
+		Http2TestFrame frame;
+		test_check (!http2_client_next (client, &frame, HTTP2_TEST_CLIENT_POLL), "a frame that is not a GOAWAY arrived");
+	}
+
+	test_check_unsigned_eq (client->n_goaways, expected, "the GOAWAY frames of the server");
 
 }
 

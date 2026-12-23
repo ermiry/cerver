@@ -35,6 +35,9 @@
 // the frames of a response whose type and flags are kept, in their order
 #define HTTP2_TEST_CLIENT_MAX_RECORDED					(1 << 6)
 
+// the GOAWAY frames that the client keeps
+#define HTTP2_TEST_CLIENT_MAX_GOAWAYS					(1 << 2)
+
 // a field of a request, its name and its value end with a NUL
 typedef struct Http2TestField {
 
@@ -95,6 +98,11 @@ typedef struct Http2TestClient {
 	// the connection ended (EOF or an error)
 	bool closed;
 
+	// what is sent waits here until http2_client_flush ()
+	bool holds;
+	u8 *held;
+	size_t held_size;
+
 	Http2HpackEncoder *encoder;
 	Http2HpackDecoder *decoder;
 
@@ -133,6 +141,18 @@ typedef struct Http2TestClient {
 	u32 goaway_last_stream;
 	u32 goaway_error;
 
+	// the GOAWAY and the PING frames of a server that stops are kept instead of being returned
+	bool keep_goaways;
+
+	// the client answers the PING frames that it keeps
+	bool answer_pings;
+
+	unsigned int n_goaways;
+	u32 goaway_streams[HTTP2_TEST_CLIENT_MAX_GOAWAYS];
+
+	unsigned int n_pings;
+	u8 ping[HTTP2_FRAME_PING_SIZE];
+
 } Http2TestClient;
 
 // connects to the cerver over TCP, nothing is sent
@@ -144,6 +164,11 @@ extern void http2_client_open_tls (Http2TestClient *client, RawTls *tls);
 extern void http2_client_close (Http2TestClient *client);
 
 extern void http2_client_send_raw (Http2TestClient *client, const void *data, const size_t size);
+
+// what the client sends from now on leaves in one write, with http2_client_flush ()
+extern void http2_client_hold (Http2TestClient *client);
+
+extern void http2_client_flush (Http2TestClient *client);
 
 extern void http2_client_send_frame (
 	Http2TestClient *client, const u8 type, const u8 flags, const u32 stream_id,
@@ -203,6 +228,12 @@ extern bool http2_client_quiet (Http2TestClient *client, const int timeout);
 
 // the next frame is a RST_STREAM of the stream with the error
 extern void http2_client_expect_reset (Http2TestClient *client, const u32 stream_id, const u32 error);
+
+// reads until the client, that keeps them, has a number of GOAWAY frames without an error; no other frame is expected
+extern void http2_client_wait_goaways (Http2TestClient *client, const unsigned int expected);
+
+// answers the last PING that the client kept
+extern void http2_client_answer_ping (Http2TestClient *client);
 
 // the next frame is a GOAWAY with the error, and the server ends the connection after it
 extern void http2_client_expect_goaway (Http2TestClient *client, const u32 error);
