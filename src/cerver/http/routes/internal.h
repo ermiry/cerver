@@ -139,6 +139,12 @@ struct HttpPool;
  * @since 3.0b-14
  */
 #define HTTP_ROUTE_SETTING_UPLOADS_FILENAME_GENERATOR	(1 << 21)
+/**
+ * @brief The listener was set.
+ *
+ * @since 3.0b-20
+ */
+#define HTTP_ROUTE_SETTING_LISTENER					(1 << 22)
 
 /**
  * @brief The public key of the JWT was set.
@@ -294,7 +300,7 @@ struct _HttpRouteSettings {
 	 */
 	bool etag;
 
-	/** @brief The responses are compressed with gzip when the request accepts it (only when cerver was compiled with zlib). */
+	/** @brief The responses are compressed with gzip when the request accepts it. */
 	bool compression;
 	/**
 	 * @brief The smallest body, in bytes, that is compressed; 0 uses the one of the cerver.
@@ -370,6 +376,13 @@ struct _HttpRouteSettings {
 	 * @since 3.0b-5
 	 */
 	struct HttpPool *pool;
+
+	/**
+	 * @brief The only listener of the cerver that serves the routes; every listener serves them when it was not set.
+	 *
+	 * @since 3.0b-20
+	 */
+	u32 listener;
 
 	/** @brief The middlewares. */
 	HttpMiddlewares middlewares;

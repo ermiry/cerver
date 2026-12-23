@@ -9,6 +9,8 @@
 
 #include "cerver/collections/dlist.h"
 
+#include "cerver/core/listener.h"
+
 #include "cerver/http/core/http.h"
 #include "cerver/http/core/internal.h"
 #include "cerver/http/core/pool.h"
@@ -131,6 +133,8 @@ static void http_route_settings_init (HttpRouteSettings *settings) {
 
 	(void) memset (settings->pool_name, 0, HTTP_POOL_NAME_SIZE);
 	settings->pool = NULL;
+
+	settings->listener = CERVER_LISTENER_MAIN;
 
 	http_middlewares_init (&settings->middlewares);
 
@@ -257,6 +261,8 @@ static void http_route_settings_inherit (
 	if (missing & HTTP_ROUTE_SETTING_POOL) {
 		(void) memcpy (resolved->pool_name, source->pool_name, HTTP_POOL_NAME_SIZE);
 	}
+
+	if (missing & HTTP_ROUTE_SETTING_LISTENER) resolved->listener = source->listener;
 
 	http_route_settings_limits_inherit (resolved, source, missing);
 
@@ -619,6 +625,19 @@ void cerver_http_endpoint_set_pool (
 			cerver_http_method_to_string (endpoint->method),
 			endpoint->path ? endpoint->path->str : http_tree_empty_path
 		);
+	}
+
+}
+
+// the id is checked when the tree is compiled: the listeners of the cerver can be added after its routes,
+// but before they are compiled, because the errors of the tree are kept
+void cerver_http_endpoint_set_listener (
+	HttpEndpoint *endpoint, const u32 listener_id
+) {
+
+	if (endpoint) {
+		endpoint->settings.listener = listener_id;
+		endpoint->settings.set |= HTTP_ROUTE_SETTING_LISTENER;
 	}
 
 }
@@ -1299,6 +1318,17 @@ void cerver_http_group_set_pool (
 
 }
 
+void cerver_http_group_set_listener (
+	HttpGroup *group, const u32 listener_id
+) {
+
+	if (group) {
+		group->settings.listener = listener_id;
+		group->settings.set |= HTTP_ROUTE_SETTING_LISTENER;
+	}
+
+}
+
 u8 cerver_http_group_add_before (
 	HttpGroup *group, const HttpBeforeMiddleware middleware
 ) {
@@ -1953,13 +1983,66 @@ static u8 http_tree_resolve_endpoint (
 
 }
 
-static u8 http_tree_compile_group (HttpTree *tree, HttpGroup *group) {
+// the listeners of the cerver of the tree, a tree without a cerver only has the main one
+static u32 http_tree_get_n_listeners (const HttpTree *tree) {
+
+	const u32 n_listeners = tree->http_cerver ? cerver_get_n_listeners (tree->http_cerver->cerver) : 0;
+
+	return n_listeners ? n_listeners : (CERVER_LISTENER_MAIN + 1);
+
+}
+
+// the listener that a group or an endpoint set itself has to exist: the resolved one would miss
+// an empty group, and a group whose listener is replaced by each of its endpoints
+static bool http_tree_listener_is_missing (const HttpTree *tree, const HttpRouteSettings *settings) {
+
+	return (settings->set & HTTP_ROUTE_SETTING_LISTENER)
+		&& (settings->listener >= http_tree_get_n_listeners (tree));
+
+}
+
+static u8 http_tree_check_group_listener (HttpTree *tree, const HttpGroup *group) {
 
 	u8 errors = 0;
+
+	if (http_tree_listener_is_missing (tree, &group->settings)) {
+		http_tree_error (
+			tree, "group \"%s\" - the cerver has no listener %u (cerver_listener_add ())",
+			group->prefix ? group->prefix->str : http_tree_empty_path, group->settings.listener
+		);
+
+		errors = 1;
+	}
+
+	return errors;
+
+}
+
+static u8 http_tree_check_endpoint_listener (HttpTree *tree, const HttpEndpoint *endpoint) {
+
+	u8 errors = 0;
+
+	if (http_tree_listener_is_missing (tree, &endpoint->settings)) {
+		http_tree_error (
+			tree, "route %s \"%s\" - the cerver has no listener %u (cerver_listener_add ())",
+			cerver_http_method_to_string (endpoint->method), endpoint->path->str, endpoint->settings.listener
+		);
+
+		errors = 1;
+	}
+
+	return errors;
+
+}
+
+static u8 http_tree_compile_group (HttpTree *tree, HttpGroup *group) {
+
+	u8 errors = http_tree_check_group_listener (tree, group);
 
 	for (ListElement *le = dlist_start (group->endpoints); le; le = le->next) {
 		HttpEndpoint *endpoint = (HttpEndpoint *) le->data;
 
+		errors |= http_tree_check_endpoint_listener (tree, endpoint);
 		errors |= http_tree_resolve_endpoint (tree, endpoint);
 		errors |= http_tree_insert (tree, endpoint);
 	}
