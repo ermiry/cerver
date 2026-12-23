@@ -8829,6 +8829,10 @@ static void test_server_events_output_urgent (void) {
 #define SERVER_DRAIN_IDLE_TIMEOUT			(1 << 9)
 #define SERVER_DRAIN_SLOW_TIMEOUT			(1 << 11)
 
+// the clients that send requests while the cerver stops, and the requests that each one has at once
+#define SERVER_DRAIN_CLIENTS				4
+#define SERVER_DRAIN_REQUESTS				4
+
 // the clients whose requests take every thread of the pool
 #define SERVER_DRAIN_BLOCKERS				(SERVER_TEST_THREADS / SERVER_TEST_MAX_RUNNING)
 
@@ -9272,6 +9276,69 @@ static void test_server_drain_queue (void) {
 
 }
 
+// what a client that sends requests until its server ends saw
+typedef struct ServerDrainClient {
+
+	u16 port;
+	pthread_t thread;
+
+	unsigned int n_answered;
+	unsigned int n_lost;
+
+} ServerDrainClient;
+
+static unsigned int server_drain_busy = 0;
+
+// every stream has its response: its client opened it before it read the first GOAWAY
+static void server_drain_count (ServerDrainClient *drain, const Http2TestResponse *responses) {
+
+	for (unsigned int index = 0; index < SERVER_DRAIN_REQUESTS; index++) {
+		const Http2TestResponse *response = &responses[index];
+
+		if (response->ended && !response->reset && (response->status == 200)) drain->n_answered += 1;
+		else drain->n_lost += 1;
+	}
+
+}
+
+static void *server_drain_client (void *drain_ptr) {
+
+	ServerDrainClient *drain = (ServerDrainClient *) drain_ptr;
+
+	Http2TestClient client;
+	server_drain_connect (&client, drain->port);
+	client.answer_pings = true;
+	client.auto_window = true;
+
+	u32 stream_id = 1;
+	bool goes_on = true;
+	while (goes_on) {
+		Http2TestResponse responses[SERVER_DRAIN_REQUESTS];
+		for (unsigned int index = 0; index < SERVER_DRAIN_REQUESTS; index++) {
+			http2_client_request (&client, stream_id, "GET", "/json", NULL, 0, true);
+			http2_client_response_init (&responses[index], stream_id);
+			stream_id += 2;
+		}
+
+		goes_on = http2_client_collect (&client, responses, SERVER_DRAIN_REQUESTS, HTTP2_TEST_CLIENT_TIMEOUT)
+			&& !client.n_goaways;
+
+		server_drain_count (drain, responses);
+		for (unsigned int index = 0; index < SERVER_DRAIN_REQUESTS; index++) http2_client_response_end (&responses[index]);
+
+		if (stream_id == ((SERVER_DRAIN_REQUESTS * 2) + 1)) test_counter_add (&server_drain_busy);
+	}
+
+	// the last GOAWAY has every stream that the client opened
+	http2_client_wait_goaways (&client, 2);
+	test_check_unsigned_eq (client.goaway_streams[1], stream_id - 2, NULL);
+
+	http2_client_close (&client);
+
+	return NULL;
+
+}
+
 // a WebSocket that ended leaves its last frames in its stream: the time of the drain ends them, not the one of a send
 static void test_server_drain_tunnel_closed (void) {
 
@@ -9348,6 +9415,35 @@ static void test_server_drain_upload (void) {
 
 	server_drain_check_upload (true);
 	server_drain_check_upload (false);
+
+}
+
+// clients that never stop sending requests lose none of them when the cerver stops
+static void test_server_drain_busy (void) {
+
+	ServerTest *server = server_drain_start (SERVER_DRAIN_LONG_TIMEOUT);
+	__atomic_store_n (&server_drain_busy, 0, __ATOMIC_SEQ_CST);
+
+	ServerDrainClient clients[SERVER_DRAIN_CLIENTS];
+	(void) memset (clients, 0, sizeof (clients));
+	for (unsigned int index = 0; index < SERVER_DRAIN_CLIENTS; index++) {
+		clients[index].port = server->port;
+		test_check_int_eq (pthread_create (&clients[index].thread, NULL, server_drain_client, &clients[index]), 0, NULL);
+	}
+
+	test_check_unsigned_eq (
+		test_wait_counter (&server_drain_busy, SERVER_DRAIN_CLIENTS, TEST_WAIT_SECONDS), SERVER_DRAIN_CLIENTS, NULL
+	);
+
+	server_test_end (server);
+
+	for (unsigned int index = 0; index < SERVER_DRAIN_CLIENTS; index++) {
+		test_check_int_eq (pthread_join (clients[index].thread, NULL), 0, NULL);
+		test_check_unsigned_eq (clients[index].n_lost, 0, "requests were lost when the cerver stopped");
+		test_check_unsigned_gt (clients[index].n_answered, 0);
+	}
+
+	server_test_check_fds (server);
 
 }
 
@@ -9498,6 +9594,7 @@ static void server_tests_model (const CerverHandlerType handler_type, const unsi
 	test_run (test_server_drain_tunnel_handler);
 	test_run (test_server_drain_queue);
 	test_run (test_server_drain_upload);
+	test_run (test_server_drain_busy);
 	test_run (test_server_response_interrupted);
 	test_run (test_server_heads);
 	test_run (test_server_response_guards);
