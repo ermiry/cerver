@@ -5466,6 +5466,7 @@ static void test_server_start_guards (void) {
 
 // the bytes of a frame of a WebSocket that the tests send, and of the large message that is echoed
 #define SERVER_TUNNEL_FRAME_SIZE			(1 << 8)
+#define SERVER_TUNNEL_HEAD_SIZE				2
 #define SERVER_TUNNEL_LARGE_SIZE			((1 << 17) + 7)
 
 // the header of a frame of a WebSocket with a payload of 64 bits, and the first byte of a final frame
@@ -7292,6 +7293,54 @@ static void test_server_events_late_body (void) {
 
 }
 
+// a ping of the cerver in the stream of a WebSocket, returns the size of its payload
+static size_t server_tunnel_read_ping (Http2TestClient *client, const u32 stream_id, u8 *payload) {
+
+	Http2TestFrame frame;
+	http2_client_expect (client, &frame);
+
+	test_check_unsigned_eq (frame.header.type, HTTP2_FRAME_TYPE_DATA, NULL);
+	test_check_unsigned_eq (frame.header.stream_id, stream_id, NULL);
+	test_check (frame.header.length >= SERVER_TUNNEL_HEAD_SIZE, "the ping has no head");
+	test_check_unsigned_eq (frame.payload[0], SERVER_TUNNEL_FINAL | HTTP_WEB_SOCKET_OPCODE_PING, NULL);
+
+	const size_t size = frame.header.length - SERVER_TUNNEL_HEAD_SIZE;
+	test_check_unsigned_eq (frame.payload[1], size, "the ping is not whole in its frame");
+	test_check (size <= SERVER_TUNNEL_FRAME_SIZE, "the ping is larger than expected");
+	if (size) (void) memcpy (payload, frame.payload + SERVER_TUNNEL_HEAD_SIZE, size);
+
+	http2_client_frame_delete (&frame);
+
+	return size;
+
+}
+
+// the pong of the client of a WebSocket arrives when its loop fell behind, after the time that it has: it lives
+static void test_server_events_late_pong (void) {
+
+	ServerTest *server = server_test_start (NULL);
+	server_tunnel_counters_reset ();
+
+	Http2TestClient client;
+	http2_client_connect (&client, server->port);
+	server_tunnel_open_path (&client, 1, "/ws/ping");
+
+	u8 payload[SERVER_TUNNEL_FRAME_SIZE];
+	size_t size = server_tunnel_read_ping (&client, 1, payload);
+
+	test_late_begin (server->cerver->event_loops->loops[0]);
+	server_tunnel_send (&client, 1, HTTP_WEB_SOCKET_OPCODE_PONG, payload, size);
+	test_late_end (test_milliseconds (SERVER_TUNNEL_PONG_TIMEOUT) * 2);
+
+	// the next one is only sent by a WebSocket that is open
+	size = server_tunnel_read_ping (&client, 1, payload);
+	server_tunnel_send (&client, 1, HTTP_WEB_SOCKET_OPCODE_PONG, payload, size);
+
+	http2_client_close (&client);
+	server_test_stop (server);
+
+}
+
 // connections that wait for nothing end together when their time ends, and one that has a request does not
 static void test_server_events_idle (void) {
 
@@ -7519,6 +7568,7 @@ static void server_tests_events (void) {
 	test_run (test_server_events_shutdown_seen);
 	test_run (test_server_events_late_idle);
 	test_run (test_server_events_late_body);
+	test_run (test_server_events_late_pong);
 	test_run (test_server_events_idle);
 	test_run (test_server_events_evict);
 	test_run (test_server_events_pools);
