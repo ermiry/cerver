@@ -822,6 +822,22 @@ static bool http2_connection_add (Http2Connection *connection, Http2Stream *stre
 
 }
 
+// a connection without streams nor requests has nothing to wait for
+// called with the mutex of the connection
+bool http2_connection_is_idle (const Http2Connection *connection) {
+
+	return !connection->n_counted && !connection->n_jobs;
+
+}
+
+// a loop has its own time, from when it links the connection with the idle ones
+// called with the mutex of the connection
+static void http2_connection_idle_check (Http2Connection *connection) {
+
+	if (!connection->loop && http2_connection_is_idle (connection)) connection->idle_since = http2_time ();
+
+}
+
 // a stream stops counting when it left the table and its request is not being handled
 // called with the mutex of the connection
 void http2_stream_uncount (Http2Stream *stream) {
@@ -829,6 +845,7 @@ void http2_stream_uncount (Http2Stream *stream) {
 	if (stream->counted) {
 		stream->counted = false;
 		stream->connection->n_counted -= 1;
+		http2_connection_idle_check (stream->connection);
 	}
 
 }
@@ -1179,6 +1196,7 @@ static void http2_stream_job_finish (Http2Stream *stream) {
 	http2_stream_release (stream);
 
 	connection->n_jobs -= 1;
+	http2_connection_idle_check (connection);
 
 	(void) pthread_cond_broadcast (&connection->condition);
 
@@ -4204,11 +4222,9 @@ static Http2Stream *http2_connection_expired_waiting (Http2Connection *connectio
 
 }
 
-// a connection without streams nor requests has nothing to wait for
-// called with the mutex of the connection
-bool http2_connection_is_idle (const Http2Connection *connection) {
+double http2_connection_idle_start (const Http2Connection *connection) {
 
-	return !connection->n_counted && !connection->n_jobs;
+	return (connection->idle_since > connection->last_activity) ? connection->idle_since : connection->last_activity;
 
 }
 
@@ -4236,7 +4252,7 @@ static bool http2_connection_tick (Http2Connection *connection) {
 		connection->http_cerver->idle_timeout : HTTP_CERVER_DEFAULT_IDLE_TIMEOUT_MILLISECONDS;
 
 	const double idle_timeout = (double) idle_milliseconds / HTTP2_MILLISECONDS_PER_SECOND;
-	const bool idle_expired = idle && ((now - connection->last_activity) > idle_timeout);
+	const bool idle_expired = idle && ((now - http2_connection_idle_start (connection)) > idle_timeout);
 
 	// a connection that ends tells its client the last stream that it took, once
 	const bool announce = goes_on && (stopping || idle_expired) && !connection->closing;

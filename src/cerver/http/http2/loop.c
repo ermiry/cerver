@@ -133,13 +133,9 @@ static double http2_loop_idle_time (const Http2Connection *connection) {
 
 }
 
-// a connection is idle since its last stream ended, or since its client sent something after it
 static double http2_loop_idle_deadline (const Http2Connection *connection) {
 
-	const double since = (connection->idle_since > connection->last_activity) ?
-		connection->idle_since : connection->last_activity;
-
-	return since + http2_loop_idle_time (connection);
+	return http2_connection_idle_start (connection) + http2_loop_idle_time (connection);
 
 }
 

@@ -537,6 +537,9 @@ CERVER_HIDDEN u32 http2_connection_expired_stream (Http2Connection *connection, 
 
 CERVER_HIDDEN bool http2_connection_is_idle (const Http2Connection *connection);
 
+// a connection is idle since its last request ended, or since its client sent something after it
+CERVER_HIDDEN double http2_connection_idle_start (const Http2Connection *connection);
+
 CERVER_HIDDEN void http2_connection_count_error (Http2Connection *connection);
 
 CERVER_HIDDEN u32 http2_connection_send_timeout (const Http2Connection *connection);
