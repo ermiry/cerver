@@ -2195,6 +2195,318 @@ static void test_server_continuation (void) {
 
 }
 
+// what a client that uploads some bodies at once sent, and what the server did not answer yet
+typedef struct ServerTestUploads {
+
+	size_t sent[SERVER_TEST_UPLOADS];
+	bool ended[SERVER_TEST_UPLOADS];
+
+	unsigned int n_ended;
+	size_t peak;
+
+} ServerTestUploads;
+
+// one piece of a body, as much as its windows let
+// returns the bytes that were sent
+static size_t server_uploads_send (Http2TestClient *client, ServerTestUploads *uploads, const unsigned int index) {
+
+	static const u8 piece[SERVER_TEST_UPLOAD_PIECE] = { 0 };
+
+	const u32 id = (index * 2) + 1;
+	const size_t left = SERVER_TEST_UPLOAD_SIZE - uploads->sent[index];
+
+	size_t length = (left < sizeof (piece)) ? left : sizeof (piece);
+	if (client->send_window < (i64) length) length = (client->send_window > 0) ? (size_t) client->send_window : 0;
+	if (client->stream_windows[id] < (i64) length) {
+		length = (client->stream_windows[id] > 0) ? (size_t) client->stream_windows[id] : 0;
+	}
+
+	if (length) {
+		http2_client_send_data (client, id, piece, length, length == left);
+		uploads->sent[index] += length;
+	}
+
+	return length;
+
+}
+
+// the bytes of the bodies that the server took and did not answer
+static void server_uploads_measure (ServerTestUploads *uploads) {
+
+	size_t held = 0;
+	for (unsigned int index = 0; index < SERVER_TEST_UPLOADS; index++) {
+		if (!uploads->ended[index]) held += uploads->sent[index];
+	}
+
+	if (held > uploads->peak) uploads->peak = held;
+
+}
+
+// sends every body in turns until each one is answered with its END_STREAM
+static void server_uploads_run (Http2TestClient *client, ServerTestUploads *uploads) {
+
+	double progress = test_wait_now ();
+
+	while (uploads->n_ended < SERVER_TEST_UPLOADS) {
+		size_t sent = 0;
+		for (unsigned int index = 0; index < SERVER_TEST_UPLOADS; index++) {
+			if (!uploads->ended[index]) sent += server_uploads_send (client, uploads, index);
+		}
+
+		server_uploads_measure (uploads);
+
+		// the windows that arrive are taken by the client, that only returns the other frames
+		Http2TestFrame frame;
+		const bool arrived = http2_client_next (client, &frame, SERVER_TEST_UPLOAD_WAIT);
+
+		if (sent || arrived) progress = test_wait_now ();
+		test_check ((test_wait_now () - progress) < TEST_WAIT_SECONDS, "the uploads do not go on");
+
+		if (arrived) {
+			test_check (frame.header.type != HTTP2_FRAME_TYPE_RST_STREAM, "an upload was reset");
+			test_check (frame.header.type != HTTP2_FRAME_TYPE_GOAWAY, "the connection ended");
+
+			const bool answers = (frame.header.type == HTTP2_FRAME_TYPE_DATA) || (frame.header.type == HTTP2_FRAME_TYPE_HEADERS);
+			if (answers && (frame.header.flags & HTTP2_FRAME_FLAG_END_STREAM)) {
+				uploads->ended[(frame.header.stream_id - 1) / 2] = true;
+				uploads->n_ended += 1;
+			}
+
+			http2_client_frame_delete (&frame);
+		}
+	}
+
+}
+
+// opens the uploads and sends them in turns, returns the most bytes that the server kept
+static size_t server_test_uploads (const size_t max_buffered_size) {
+
+	Http2Settings settings;
+	http2_settings_init (&settings);
+	settings.max_buffered_size = max_buffered_size;
+
+	ServerTest *server = server_test_start (&settings);
+
+	Http2TestClient client;
+	http2_client_connect (&client, server->port);
+
+	for (unsigned int index = 0; index < SERVER_TEST_UPLOADS; index++) {
+		http2_client_request (&client, (index * 2) + 1, "POST", "/upload", NULL, 0, false);
+	}
+
+	ServerTestUploads uploads;
+	(void) memset (&uploads, 0, sizeof (ServerTestUploads));
+	server_uploads_run (&client, &uploads);
+
+	// every window was given back: the connection goes on
+	test_check_unsigned_eq (server_test_wait_active (server, 1), 1, NULL);
+
+	http2_client_close (&client);
+	server_test_stop (server);
+
+	return uploads.peak;
+
+}
+
+// over the limit of what a connection keeps only the oldest body gets more window: all of them end, and the server
+// does not keep more than the limit, a window for each stream, and what the oldest one still needs
+static void test_server_buffered (void) {
+
+	const size_t most = SERVER_TEST_BUFFERED + (SERVER_TEST_UPLOADS * HTTP2_WINDOW_DEFAULT_SIZE) + SERVER_TEST_UPLOAD_SIZE;
+
+	test_check (server_test_uploads (SERVER_TEST_BUFFERED) <= most, "the connection kept more than its limit");
+
+	// the same client fills the server without the limit, so the check above can see it
+	test_check (server_test_uploads (0) > most, "the uploads did not go at once");
+
+}
+
+// waits until the server gave back the whole window of a stream that nothing else answers
+static void server_uploads_wait_window (Http2TestClient *client, const u32 stream_id) {
+
+	const double started = test_wait_now ();
+	while (
+		(client->stream_windows[stream_id] < (i64) HTTP2_WINDOW_DEFAULT_SIZE)
+		&& ((test_wait_now () - started) < TEST_WAIT_SECONDS)
+	) {
+		test_check (http2_client_quiet (client, SERVER_TEST_UPLOAD_WAIT), "an upload was answered");
+	}
+
+	test_check_int_eq ((int) client->stream_windows[stream_id], HTTP2_WINDOW_DEFAULT_SIZE, "the window was not given back");
+
+}
+
+// the oldest body leaves without its end, and the next one gets the window that was held
+static void test_server_buffered_reset (void) {
+
+	Http2Settings settings;
+	http2_settings_init (&settings);
+	settings.max_buffered_size = SERVER_TEST_BUFFERED_SMALL;
+
+	ServerTest *server = server_test_start (&settings);
+
+	Http2TestClient client;
+	http2_client_connect (&client, server->port);
+
+	static const u8 piece[SERVER_TEST_BUFFERED_PIECE] = { 0 };
+
+	http2_client_request (&client, 1, "POST", "/upload", NULL, 0, false);
+	http2_client_request (&client, 3, "POST", "/upload", NULL, 0, false);
+
+	// the oldest one keeps the limit by itself
+	http2_client_send_data (&client, 1, piece, SERVER_TEST_BUFFERED_SMALL, false);
+	http2_client_send_data (&client, 3, piece, sizeof (piece), false);
+
+	test_check (http2_client_quiet (&client, HTTP2_TEST_CLIENT_QUIET), "an upload was answered");
+	test_check (client.stream_windows[3] < (i64) HTTP2_WINDOW_DEFAULT_SIZE / 2, "a window over the limit was given back");
+
+	http2_client_send_word (&client, HTTP2_FRAME_TYPE_RST_STREAM, 1, HTTP2_ERROR_CANCEL);
+
+	server_uploads_wait_window (&client, 3);
+
+	http2_client_close (&client);
+	server_test_stop (server);
+
+}
+
+// a header block in pieces has the time of the head of a request: the connection of a client that does not send the
+// rest of it ends, although its other frames could not be taken either
+static void test_server_block_timeout (void) {
+
+	ServerTest *server = server_test_create (NULL, NULL);
+	http_cerver_set_headers_timeout_milliseconds (server->http_cerver, SERVER_TEST_BLOCK_TIMEOUT);
+	server_test_run (server);
+
+	static const Http2TestField fields[] = {
+		{ ":method", "GET" }, { ":scheme", "http" }, { ":path", "/json" }, { ":authority", "localhost" }
+	};
+
+	static const unsigned int n_fields = sizeof (fields) / sizeof (fields[0]);
+
+	Http2TestClient client;
+	http2_client_connect (&client, server->port);
+
+	size_t size = 0;
+	const u8 *block = http2_client_block (&client, fields, n_fields, &size);
+	const double started = test_wait_now ();
+
+	http2_client_send_frame (&client, HTTP2_FRAME_TYPE_HEADERS, HTTP2_FRAME_FLAG_END_STREAM, 1, block, size / 2);
+	http2_client_expect_goaway (&client, HTTP2_ERROR_CANCEL);
+
+	const double elapsed = test_wait_now () - started;
+	test_check (elapsed >= ((double) SERVER_TEST_BLOCK_TIMEOUT / SERVER_TEST_MILLISECONDS_PER_SECOND), "the connection ended before its time");
+
+	http2_client_close (&client);
+	server_test_stop (server);
+
+}
+
+// without the time of a head, a header block in pieces waits for its rest
+static void test_server_block_no_timeout (void) {
+
+	ServerTest *server = server_test_create (NULL, NULL);
+	http_cerver_set_headers_timeout_milliseconds (server->http_cerver, 0);
+	server_test_run (server);
+
+	static const Http2TestField fields[] = {
+		{ ":method", "GET" }, { ":scheme", "http" }, { ":path", "/json" }, { ":authority", "localhost" }
+	};
+
+	static const unsigned int n_fields = sizeof (fields) / sizeof (fields[0]);
+
+	Http2TestClient client;
+	http2_client_connect (&client, server->port);
+
+	size_t size = 0;
+	const u8 *block = http2_client_block (&client, fields, n_fields, &size);
+
+	http2_client_send_frame (&client, HTTP2_FRAME_TYPE_HEADERS, HTTP2_FRAME_FLAG_END_STREAM, 1, block, size / 2);
+	test_check (http2_client_quiet (&client, SERVER_TEST_BLOCK_TIMEOUT), "the connection did not wait for the block");
+
+	http2_client_send_frame (&client, HTTP2_FRAME_TYPE_CONTINUATION, HTTP2_FRAME_FLAG_END_HEADERS, 1, block + (size / 2), size - (size / 2));
+
+	Http2TestResponse response;
+	http2_client_response_init (&response, 1);
+	test_check (http2_client_collect (&client, &response, 1, HTTP2_TEST_CLIENT_TIMEOUT), "the response did not arrive");
+	test_check_unsigned_eq (response.status, 200, NULL);
+	http2_client_response_end (&response);
+
+	http2_client_close (&client);
+	server_test_stop (server);
+
+}
+
+// each block has its own time, also when one ends and the next one starts in the same bytes
+static void test_server_block_times (void) {
+
+	ServerTest *server = server_test_create (NULL, NULL);
+	http_cerver_set_headers_timeout_milliseconds (server->http_cerver, SERVER_TEST_BLOCK_TIMEOUT);
+	server_test_run (server);
+
+	static const Http2TestField fields[] = {
+		{ ":method", "GET" }, { ":scheme", "http" }, { ":path", "/json" }, { ":authority", "localhost" }
+	};
+
+	static const unsigned int n_fields = sizeof (fields) / sizeof (fields[0]);
+
+	Http2TestClient client;
+	http2_client_connect (&client, server->port);
+
+	u8 bytes[SERVER_TEST_BLOCK_BYTES] = { 0 };
+	size_t rest = 0;
+
+	for (u32 index = 0; index <= SERVER_TEST_BLOCK_STREAMS; index++) {
+		const u32 id = (index * 2) + 1;
+		size_t length = 0;
+
+		// the rest of the block before it goes with the first piece of this one
+		if (index) {
+			const Http2Frame end = { (u32) rest, HTTP2_FRAME_TYPE_CONTINUATION, HTTP2_FRAME_FLAG_END_HEADERS, id - 2 };
+			(void) memmove (bytes + HTTP2_FRAME_HEADER_SIZE, bytes, rest);
+			http2_frame_header_write (bytes, &end);
+			length = HTTP2_FRAME_HEADER_SIZE + rest;
+		}
+
+		size_t size = 0;
+		const u8 *block = NULL;
+
+		if (index < SERVER_TEST_BLOCK_STREAMS) {
+			block = http2_client_block (&client, fields, n_fields, &size);
+
+			const Http2Frame first = { (u32) (size / 2), HTTP2_FRAME_TYPE_HEADERS, HTTP2_FRAME_FLAG_END_STREAM, id };
+			http2_frame_header_write (bytes + length, &first);
+			(void) memcpy (bytes + length + HTTP2_FRAME_HEADER_SIZE, block, size / 2);
+			length += HTTP2_FRAME_HEADER_SIZE + (size / 2);
+		}
+
+		http2_client_send_raw (&client, bytes, length);
+
+		if (block) {
+			rest = size - (size / 2);
+			(void) memcpy (bytes, block + (size / 2), rest);
+
+			(void) usleep ((SERVER_TEST_BLOCK_TIMEOUT / 2) * SERVER_TEST_MICROSECONDS);
+		}
+	}
+
+	Http2TestResponse responses[SERVER_TEST_BLOCK_STREAMS];
+	for (u32 index = 0; index < SERVER_TEST_BLOCK_STREAMS; index++) http2_client_response_init (&responses[index], (index * 2) + 1);
+
+	test_check (
+		http2_client_collect (&client, responses, SERVER_TEST_BLOCK_STREAMS, HTTP2_TEST_CLIENT_TIMEOUT),
+		"a block did not have its own time"
+	);
+
+	for (u32 index = 0; index < SERVER_TEST_BLOCK_STREAMS; index++) {
+		test_check_unsigned_eq (responses[index].status, 200, NULL);
+		http2_client_response_end (&responses[index]);
+	}
+
+	http2_client_close (&client);
+	server_test_stop (server);
+
+}
+
 // the client resets a stream while its handler runs: its place is kept until the handler ends,
 // nothing of it arrives after the reset, and the connection goes on
 static void test_server_reset_running (void) {
@@ -4004,6 +4316,141 @@ static void test_server_body_pieces (void) {
 
 }
 
+// a body that does not fit in what its connection keeps is answered with a 413, with its head when it says its length:
+// the connection goes on, and one of the largest size is handled
+static void test_server_buffered_limit (void) {
+
+	Http2Settings settings;
+	http2_settings_init (&settings);
+	settings.max_buffered_size = SERVER_TEST_BUFFERED_SMALL;
+
+	ServerTest *server = server_test_start (&settings);
+
+	Http2TestClient client;
+	http2_client_connect (&client, server->port);
+
+	static const u8 body[SERVER_TEST_BUFFERED_SMALL + 1] = { 0 };
+
+	char length[RAW_RESPONSE_SIZE];
+	(void) snprintf (length, sizeof (length), "%zu", sizeof (body));
+	const Http2TestField field = { "content-length", length };
+
+	http2_client_request (&client, 1, "POST", "/upload", &field, 1, false);
+	server_test_check_too_large (&client, 1);
+
+	http2_client_request (&client, 3, "POST", "/upload", NULL, 0, false);
+	http2_client_send_data (&client, 3, body, sizeof (body), false);
+	server_test_check_too_large (&client, 3);
+
+	Http2TestResponse response;
+	http2_client_request (&client, 5, "POST", "/upload", NULL, 0, false);
+	http2_client_send_data (&client, 5, body, SERVER_TEST_BUFFERED_SMALL, true);
+	http2_client_response_init (&response, 5);
+	test_check (http2_client_collect (&client, &response, 1, HTTP2_TEST_CLIENT_TIMEOUT), "the response did not arrive");
+	test_check_unsigned_eq (response.status, 200, NULL);
+	http2_client_response_end (&response);
+
+	http2_client_close (&client);
+	server_test_stop (server);
+
+}
+
+// a body that is complete is released by its handler: over the limit the ones that are not wait for it
+static void test_server_buffered_complete (void) {
+
+	Http2Settings settings;
+	http2_settings_init (&settings);
+	settings.max_buffered_size = SERVER_TEST_BUFFERED_SMALL;
+
+	ServerTest *server = server_test_start (&settings);
+	server_gate_reset ();
+	server_counters_reset ();
+
+	Http2TestClient client;
+	http2_client_connect (&client, server->port);
+
+	static const u8 piece[SERVER_TEST_BUFFERED_PIECE] = { 0 };
+	static const u32 running[] = { 1 };
+
+	http2_client_request (&client, 1, "POST", "/upload-queue", NULL, 0, false);
+	http2_client_send_data (&client, 1, piece, SERVER_TEST_BUFFERED_SMALL, true);
+	server_test_wait_started (1);
+
+	http2_client_request (&client, 3, "POST", "/upload", NULL, 0, false);
+	http2_client_send_data (&client, 3, piece, sizeof (piece), false);
+
+	test_check (http2_client_quiet (&client, HTTP2_TEST_CLIENT_QUIET), "an upload was answered");
+	test_check (client.stream_windows[3] < (i64) HTTP2_WINDOW_DEFAULT_SIZE / 2, "a window over the limit was given back");
+
+	server_gate_release ();
+	server_test_check_released (&client, running, 1);
+
+	server_uploads_wait_window (&client, 3);
+
+	http2_client_close (&client);
+	server_test_stop (server);
+
+}
+
+// the oldest body does not arrive in the time of a request: nothing else happens in its connection, and the window that
+// it held leaves right away, before the time of the next one ends too
+static void test_server_buffered_timeout (void) {
+
+	Http2Settings settings;
+	http2_settings_init (&settings);
+	settings.max_buffered_size = SERVER_TEST_BUFFERED_SMALL;
+
+	ServerTest *server = server_test_create (&settings, NULL);
+	http_cerver_set_request_timeout_milliseconds (server->http_cerver, SERVER_TEST_UPLOAD_TIMEOUT);
+	server_test_run (server);
+
+	Http2TestClient client;
+	http2_client_connect (&client, server->port);
+
+	static const u8 piece[SERVER_TEST_BUFFERED_PIECE] = { 0 };
+
+	http2_client_request (&client, 1, "POST", "/upload", NULL, 0, false);
+	http2_client_send_data (&client, 1, piece, SERVER_TEST_BUFFERED_SMALL, false);
+
+	test_check (http2_client_quiet (&client, SERVER_TEST_UPLOAD_TIMEOUT / 2), "an upload was answered");
+
+	http2_client_request (&client, 3, "POST", "/upload", NULL, 0, false);
+	http2_client_send_data (&client, 3, piece, sizeof (piece), false);
+
+	http2_client_expect_reset (&client, 1, HTTP2_ERROR_CANCEL);
+	server_uploads_wait_window (&client, 3);
+
+	http2_client_close (&client);
+	server_test_stop (server);
+
+}
+
+// a body that its handler reads by pieces is not one that waits in memory: it arrives whole although an older one keeps
+// its connection over its limit
+static void test_server_buffered_pieces (void) {
+
+	Http2Settings settings;
+	http2_settings_init (&settings);
+	settings.max_buffered_size = SERVER_TEST_BUFFERED_SMALL;
+
+	ServerTest *server = server_test_start (&settings);
+
+	Http2TestClient client;
+	http2_client_connect (&client, server->port);
+
+	u8 *body = server_test_body (SERVER_TEST_PIECES_SIZE);
+
+	http2_client_request (&client, 1, "POST", "/upload", NULL, 0, false);
+	http2_client_send_data (&client, 1, body, SERVER_TEST_BUFFERED_SMALL, false);
+
+	server_test_check_pieces (&client, 3, body, SERVER_TEST_PIECES_SIZE, false);
+
+	free (body);
+	http2_client_close (&client);
+	server_test_stop (server);
+
+}
+
 // the trailers of a stream over HTTP/2 and over HTTP/1.1, and the ends without them
 static void test_server_trailers (void) {
 
@@ -5375,6 +5822,15 @@ static void server_tests_model (const CerverHandlerType handler_type, const unsi
 	test_run (test_server_window_negative);
 	test_run (test_server_request_flow);
 	test_run (test_server_continuation);
+	test_run (test_server_buffered);
+	test_run (test_server_buffered_reset);
+	test_run (test_server_buffered_complete);
+	test_run (test_server_buffered_pieces);
+	test_run (test_server_buffered_timeout);
+	test_run (test_server_buffered_limit);
+	test_run (test_server_block_timeout);
+	test_run (test_server_block_no_timeout);
+	test_run (test_server_block_times);
 	test_run (test_server_reset_running);
 	test_run (test_server_max_streams);
 	test_run (test_server_limits);
