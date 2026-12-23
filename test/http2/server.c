@@ -135,6 +135,27 @@ static const char *server_test_http1_unfinished = {
 #define SERVER_TEST_BAD_STATUS				99
 #define SERVER_TEST_HTTP1_UNREAD_FORMAT		"GET /pieces/unread HTTP/1.1\r\nHost: localhost\r\nIf-None-Match: *\r\nContent-Length: %zu\r\n\r\n%s"
 static const char *server_test_http1_status = { "HTTP/1.1 " };
+
+// the requests whose body is the text of another request and that are answered before the body was read: by a
+// handler that reads a part of it, with a 204, the one of a HEAD, the one over the limit of its endpoint, and
+// the one to an endpoint that keeps its body, that does read it; an expectation that is not known is not one
+// of them: cerver does not answer it with a 417, the request is handled like without it
+#define SERVER_TEST_HTTP1_HIDDEN_FORMAT		"%s HTTP/1.1\r\nHost: localhost\r\n%sContent-Length: %zu\r\n\r\n%s%s"
+#define SERVER_TEST_N_HIDDEN				5
+static const char *server_test_hidden_targets[SERVER_TEST_N_HIDDEN] = {
+	"POST /pieces/first", "POST /pieces/nothing", "HEAD /pieces/unread", "POST /pieces/small", "GET /json"
+};
+static const char *server_test_hidden_fields[SERVER_TEST_N_HIDDEN] = {
+	"", "", "", "", "Connection: close\r\n"
+};
+
+// a chunked body whose trailers are more than the headers that a request can have, to a handler that answers
+// after it read the body to its end, whatever its read said
+#define SERVER_TEST_HTTP1_TRAILERS_HEAD		"POST /pieces/drained HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nsh\r\n0\r\n"
+#define SERVER_TEST_HTTP1_TRAILER_FORMAT	"x-t%u: v\r\n"
+#define SERVER_TEST_HTTP1_N_TRAILERS		(HTTP_CERVER_DEFAULT_MAX_HEADERS + (1 << 4))
+#define SERVER_TEST_HTTP1_TRAILER_SIZE		16
+static const size_t server_test_hidden_padding[SERVER_TEST_N_HIDDEN] = { 0, 0, 0, SERVER_TEST_PIECES_LIMIT, 0 };
 static const char *server_test_http1_not_modified = { "HTTP/1.1 304" };
 static const char *server_test_http1_hidden = { "GET /json HTTP/1.1\r\nHost: localhost\r\n\r\n" };
 
@@ -551,6 +572,29 @@ static void server_test_pieces_unread_handler (
 
 }
 
+// POST /pieces/drained, answered once its body was read to its end or to its error
+static void server_test_pieces_drained_handler (
+	const HttpReceive *http_receive, const HttpRequest *request
+) {
+
+	u8 piece[SERVER_TEST_PIECE_SIZE];
+	while (http_request_body_read ((HttpRequest *) request, piece, sizeof (piece)) > 0);
+
+	(void) http_response_render_text (http_receive, HTTP_STATUS_OK, server_test_released, strlen (server_test_released));
+
+}
+
+// POST /pieces/nothing, answered with a 204 without reading the body of its request
+static void server_test_pieces_nothing_handler (
+	const HttpReceive *http_receive, const HttpRequest *request
+) {
+
+	(void) request;
+
+	(void) http_response_create_and_send (HTTP_STATUS_NO_CONTENT, NULL, 0, http_receive);
+
+}
+
 // GET /status, a response with a status that no response can have
 static void server_test_status_handler (const HttpReceive *http_receive, const HttpRequest *request) {
 
@@ -914,6 +958,8 @@ static void server_pieces_routes (HttpCerver *http_cerver) {
 	test_check_ptr (http_group_post (pieces, "first", server_test_pieces_first_handler));
 	test_check_ptr (http_group_post (pieces, "gated", server_test_pieces_gated_handler));
 	test_check_ptr (http_group_post (pieces, "held", server_test_pieces_held_handler));
+	test_check_ptr (http_group_post (pieces, "nothing", server_test_pieces_nothing_handler));
+	test_check_ptr (http_group_post (pieces, "drained", server_test_pieces_drained_handler));
 
 	HttpEndpoint *unread = http_group_get (pieces, "unread", server_test_pieces_unread_handler);
 	test_check_ptr (unread);
@@ -3179,6 +3225,55 @@ static void server_test_http1_exchange (const u16 port, const char *request, cha
 
 }
 
+// a request whose body is the text of another request gets one response, and the text is never answered
+static void server_test_http1_hidden_check (const u16 port, const unsigned int index) {
+
+	char padding[SERVER_TEST_PIECES_LIMIT + 1] = { 0 };
+	(void) memset (padding, 'x', server_test_hidden_padding[index]);
+
+	char request[SERVER_TEST_HTTP1_SIZE] = { 0 };
+	(void) snprintf (
+		request, sizeof (request), SERVER_TEST_HTTP1_HIDDEN_FORMAT,
+		server_test_hidden_targets[index], server_test_hidden_fields[index],
+		strlen (server_test_http1_hidden) + server_test_hidden_padding[index], server_test_http1_hidden, padding
+	);
+
+	char buffer[SERVER_TEST_HTTP1_SIZE];
+	server_test_http1_exchange (port, request, buffer);
+
+	const unsigned int responses = server_test_count (buffer, server_test_http1_status);
+	if (responses != 1) {
+		(void) fprintf (stderr, "the responses to %s were:\n%s\n", server_test_hidden_targets[index], buffer);
+	}
+
+	test_check_unsigned_eq (responses, 1, "the body of a request was handled as a request");
+
+}
+
+// the trailers that a request can not have are the error of the read of its handler, that is the only one that
+// answers its request
+static void server_test_http1_trailers_check (const u16 port) {
+
+	char request[SERVER_TEST_HTTP1_SIZE] = { 0 };
+	size_t used = (size_t) snprintf (request, sizeof (request), "%s", SERVER_TEST_HTTP1_TRAILERS_HEAD);
+
+	for (unsigned int index = 0; index < SERVER_TEST_HTTP1_N_TRAILERS; index++) {
+		used += (size_t) snprintf (request + used, SERVER_TEST_HTTP1_TRAILER_SIZE, SERVER_TEST_HTTP1_TRAILER_FORMAT, index);
+	}
+
+	(void) snprintf (request + used, sizeof (request) - used, "\r\n");
+
+	char buffer[SERVER_TEST_HTTP1_SIZE];
+	server_test_http1_exchange (port, request, buffer);
+
+	const unsigned int responses = server_test_count (buffer, server_test_http1_status);
+	if (responses != 1) (void) fprintf (stderr, "the responses to the trailers were:\n%s\n", buffer);
+
+	test_check_unsigned_eq (responses, 1, "a request was answered twice");
+	test_check_ptr (strstr (buffer, server_test_http1_ok));
+
+}
+
 // the body of a request of HTTP/1.1 read by pieces: one that arrives after its headers, with and without
 // Expect; a request that follows it in the same bytes, in the connection that is kept; a chunked one over the
 // limit of its endpoint; and a handler that answers before the end of the body, that closes its connection
@@ -3240,6 +3335,10 @@ static void test_server_body_pieces_http1 (void) {
 	test_check_ptr (strstr (buffer, server_test_http1_not_modified));
 	test_check_unsigned_eq (server_test_count (buffer, server_test_http1_status), 1, "the body of a request was handled as a request");
 	test_check (!strstr (buffer, server_test_json), "the body of a request was answered");
+
+	for (unsigned int index = 0; index < SERVER_TEST_N_HIDDEN; index++) server_test_http1_hidden_check (server->port, index);
+
+	server_test_http1_trailers_check (server->port);
 
 	server_test_stop (server);
 
