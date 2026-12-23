@@ -87,10 +87,6 @@
 #define HTTP2_RESPONSE_LENGTH_SIZE				24
 #define HTTP2_RESPONSE_LENGTH_BASE				10
 
-// the bytes of the body of a request that a stream keeps in memory for its handler, whatever the limit of its
-// endpoint: a larger body is for a handler that reads it by pieces
-#define HTTP2_BODY_MEMORY_SIZE					(1 << 24)
-
 // the statuses of the responses that the connection sends by itself
 #define HTTP2_STATUS_TOO_LARGE					413
 #define HTTP2_STATUS_FIELDS_TOO_LARGE			431
@@ -1277,6 +1273,16 @@ static void http2_connection_request_end (
 
 }
 
+// a body that is kept in memory for its handler takes what its connection can keep of all of them, whatever the limit
+// of its endpoint: a larger one is for a handler that reads it by pieces
+static bool http2_stream_memory_exceeds (const Http2Stream *stream, const u64 length) {
+
+	const size_t limit = stream->connection->settings.max_buffered_size;
+
+	return limit && !stream->discards && !stream->streaming && (length > limit);
+
+}
+
 // the head of a request that is valid is complete: its route and the limit of its body are known before its data
 // arrives, only with CPU, and a request that something rejects is answered without waiting for the rest of it
 // called with the mutex of the connection
@@ -1310,6 +1316,10 @@ static void http2_connection_request_select (
 
 	else if ((stream->verdict != HTTP_RECEIVE_VERDICT_NONE) || stream->streaming) {
 		http2_actions_dispatch (connection, actions, stream);
+	}
+
+	else if (receive->message.has_length && http2_stream_memory_exceeds (stream, receive->message.length)) {
+		http2_actions_respond (connection, actions, stream, stream->id, HTTP2_STATUS_TOO_LARGE);
 	}
 
 }
@@ -1747,7 +1757,7 @@ static void http2_connection_request_data (
 	}
 
 	// what a stream keeps in memory before its handler has its own limit, whatever the one of its endpoint
-	else if (receive->body_size > HTTP2_BODY_MEMORY_SIZE) {
+	else if (http2_stream_memory_exceeds (stream, receive->body_size)) {
 		http2_actions_respond (connection, actions, stream, stream->id, HTTP2_STATUS_TOO_LARGE);
 	}
 
