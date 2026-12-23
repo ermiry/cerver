@@ -1,4 +1,5 @@
 #include <errno.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -7,8 +8,11 @@
 #include <dirent.h>
 #include <fcntl.h>
 #include <ftw.h>
+#include <poll.h>
 #include <sys/sendfile.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/time.h>
 #include <sys/types.h>
 #include <unistd.h>
 
@@ -38,8 +42,20 @@
 // the rest of a received file is moved in chunks of this size
 #define FILES_RECEIVE_CHUNK_SIZE		4096
 
-// how many times a recv () can time out in the middle of a file
+// how many timeouts of its socket the next bytes of a file can take to come
 #define FILES_RECEIVE_MAX_TIMEOUTS		4
+
+#define FILES_RECEIVE_SECOND_MILLISECONDS	1000
+#define FILES_RECEIVE_MILLISECOND_MICROSECONDS	1000
+
+// the least milliseconds of the timeout of a socket that has one
+#define FILES_RECEIVE_MIN_TIMEOUT		1
+
+// the milliseconds of the timeout of a socket that has none of its own, like the one of a cerver that polls
+#define FILES_RECEIVE_DEFAULT_TIMEOUT	(CERVER_DEFAULT_SOCKET_RECEIVE_TIMEOUT * FILES_RECEIVE_SECOND_MILLISECONDS)
+
+// the most milliseconds that the next bytes of a file can take to come: the most that a poll () waits
+#define FILES_RECEIVE_MAX_TIMEOUT		INT_MAX
 
 // a received file is always a new one, a path that exists is not opened
 #define FILES_RECEIVE_OPEN_FLAGS		(O_CREAT | O_WRONLY | O_EXCL)
@@ -154,14 +170,65 @@ static u8 file_receive_internal_move_all (
 
 }
 
-// a recv () timeout in the middle of the file is retried a few times
-static inline bool file_receive_internal_retry (
-	const ssize_t received, unsigned int *timeouts
-) {
+// a read that brought nothing is done again when its socket only had no bytes of the file yet
+static inline bool file_receive_internal_retry (const ssize_t received) {
 
 	return (received < 0)
-		&& ((errno == EAGAIN) || (errno == EWOULDBLOCK) || (errno == EINTR))
-		&& (++(*timeouts) < FILES_RECEIVE_MAX_TIMEOUTS);
+		&& ((errno == EAGAIN) || (errno == EWOULDBLOCK) || (errno == EINTR));
+
+}
+
+// the milliseconds that the next bytes of a file can take to come: some timeouts of its socket, never more than
+// FILES_RECEIVE_MAX_TIMEOUT
+static u32 file_receive_wait_timeout (const Connection *connection) {
+
+	struct timeval timeout = { 0, 0 };
+	socklen_t size = sizeof (struct timeval);
+
+	u64 milliseconds = FILES_RECEIVE_DEFAULT_TIMEOUT;
+	if (
+		!getsockopt (connection->socket->sock_fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, &size)
+		&& ((timeout.tv_sec > 0) || ((timeout.tv_sec == 0) && (timeout.tv_usec > 0)))
+	) {
+		const u64 seconds = (u64) timeout.tv_sec;
+
+		milliseconds = (seconds >= (FILES_RECEIVE_MAX_TIMEOUT / FILES_RECEIVE_SECOND_MILLISECONDS)) ?
+			FILES_RECEIVE_MAX_TIMEOUT :
+			((seconds * FILES_RECEIVE_SECOND_MILLISECONDS)
+				+ ((u64) timeout.tv_usec / FILES_RECEIVE_MILLISECOND_MICROSECONDS));
+
+		// a timeout of less than a millisecond is not the one of a socket without one
+		if (milliseconds < FILES_RECEIVE_MIN_TIMEOUT) milliseconds = FILES_RECEIVE_MIN_TIMEOUT;
+	}
+
+	const u64 wait = milliseconds * FILES_RECEIVE_MAX_TIMEOUTS;
+
+	return (wait < FILES_RECEIVE_MAX_TIMEOUT) ? (u32) wait : FILES_RECEIVE_MAX_TIMEOUT;
+
+}
+
+// waits for the next bytes of the file until their deadline: the socket of a cerver that polls has no timeout
+// of its own
+// returns true when the socket can be read
+static bool file_receive_wait (Connection *connection, const struct timespec *deadline) {
+
+	const int sock_fd = connection->socket->sock_fd;
+
+	bool ready = false;
+
+	// a socket that was closed is not waited for
+	bool waiting = (sock_fd >= 0);
+	while (waiting) {
+		struct pollfd descriptor = { sock_fd, POLLIN, 0 };
+
+		// the socket is asked once after the deadline too: the bytes that came while the file was written are there
+		const int polled = poll (&descriptor, 1, socket_deadline_remaining (deadline));
+
+		ready = (polled > 0);
+		waiting = (polled < 0) && (errno == EINTR);
+	}
+
+	return ready;
 
 }
 
@@ -176,20 +243,32 @@ static u8 file_receive_internal (
 	int pipefds[2] = { -1, -1 };
 	if (!pipe (pipefds)) {
 		size_t len = filelen;
-		unsigned int timeouts = 0;
+
+		const u32 timeout = file_receive_wait_timeout (connection);
+
+		struct timespec deadline;
+		socket_deadline_create_milliseconds (&deadline, timeout);
+
 		bool failed = false;
 		while (!failed && len) {
 			const size_t chunk = (len < FILES_RECEIVE_CHUNK_SIZE) ? len : FILES_RECEIVE_CHUNK_SIZE;
 
 			ssize_t received = 0;
-			if (!file_receive_internal_receive (connection, pipefds[1], (int) chunk, &received)) {
-				timeouts = 0;
+			if (!file_receive_wait (connection, &deadline)) {
+				failed = true;
+			}
+
+			else if (!file_receive_internal_receive (connection, pipefds[1], (int) chunk, &received)) {
 				failed = file_receive_internal_move_all (pipefds[0], file_fd, (size_t) received);
 				len -= (size_t) received;
+
+				// the wait starts again once the bytes were written: the time of the disk is not the one of the sender
+				socket_deadline_create_milliseconds (&deadline, timeout);
 			}
 
 			else {
-				failed = !file_receive_internal_retry (received, &timeouts);
+				// a read that brought no bytes of the file after their deadline ends it
+				failed = !file_receive_internal_retry (received) || !socket_deadline_remaining (&deadline);
 			}
 		}
 
