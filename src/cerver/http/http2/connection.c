@@ -61,7 +61,8 @@
 // the part of the threads of the pool that the requests of one connection can use at once
 #define HTTP2_CONNECTION_POOL_PART				2
 
-// the streams that the connection reset whose late frames are ignored
+// the streams that the connection reset whose late frames are ignored, at least: a connection remembers as many
+// as the streams that it takes at once, because each one of them can be answered before its request ended
 #define HTTP2_CONNECTION_RESET_MEMORY			(1 << 5)
 
 // the streams that were closed that the connection remembers, to tell them from the ones that were never opened
@@ -285,7 +286,8 @@ struct Http2Connection {
 	unsigned int n_running;
 	unsigned int max_running;
 
-	u32 reset_streams[HTTP2_CONNECTION_RESET_MEMORY];
+	u32 *reset_streams;
+	unsigned int reset_size;
 	unsigned int reset_next;
 
 	// the last streams that were closed
@@ -865,7 +867,7 @@ static void http2_connection_remove (Http2Connection *connection, Http2Stream *s
 static void http2_connection_remember_reset (Http2Connection *connection, const u32 id) {
 
 	connection->reset_streams[connection->reset_next] = id;
-	connection->reset_next = (connection->reset_next + 1) % HTTP2_CONNECTION_RESET_MEMORY;
+	connection->reset_next = (connection->reset_next + 1) % connection->reset_size;
 
 }
 
@@ -873,7 +875,7 @@ static bool http2_connection_was_reset (const Http2Connection *connection, const
 
 	bool found = false;
 
-	for (unsigned int index = 0; !found && (index < HTTP2_CONNECTION_RESET_MEMORY); index++) {
+	for (unsigned int index = 0; !found && (index < connection->reset_size); index++) {
 		found = (connection->reset_streams[index] == id);
 	}
 
@@ -3448,6 +3450,7 @@ static void http2_connection_delete (Http2Connection *connection) {
 	http2_hpack_encoder_delete (connection->encoder);
 
 	free (connection->streams);
+	free (connection->reset_streams);
 	free (connection->block);
 
 	(void) pthread_cond_destroy (&connection->condition);
@@ -3500,6 +3503,11 @@ static Http2Connection *http2_connection_create (CerverReceive *cr) {
 			connection->settings.max_concurrent_streams, sizeof (Http2Stream *)
 		);
 
+		connection->reset_size = (connection->settings.max_concurrent_streams > HTTP2_CONNECTION_RESET_MEMORY) ?
+			connection->settings.max_concurrent_streams : HTTP2_CONNECTION_RESET_MEMORY;
+
+		connection->reset_streams = (u32 *) calloc (connection->reset_size, sizeof (u32));
+
 		connection->peer_max_frame_size = HTTP2_FRAME_DEFAULT_MAX_SIZE;
 		connection->peer_initial_window_size = HTTP2_WINDOW_DEFAULT_SIZE;
 
@@ -3515,7 +3523,7 @@ static Http2Connection *http2_connection_create (CerverReceive *cr) {
 		connection->abuse_started = http2_time ();
 		connection->last_activity = connection->abuse_started;
 
-		if (!connection->decoder || !connection->encoder || !connection->streams) {
+		if (!connection->decoder || !connection->encoder || !connection->streams || !connection->reset_streams) {
 			http2_connection_delete (connection);
 			connection = NULL;
 		}
