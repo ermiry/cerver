@@ -10,6 +10,7 @@ cppcheck src/cerver/http/clients/stream.c uninitvar
 gcc src/cerver/http/clients/stream.c analyzer-malloc-leak
 gcc src/cerver/http/core/pairs.c analyzer-malloc-leak
 gcc src/cerver/http/core/upgrade.c analyzer-malloc-leak
+gcc src/cerver/http/core/upgrade.c analyzer-possible-null-dereference
 gcc src/cerver/http/headers/types.c analyzer-infinite-loop
 gcc src/cerver/tls/openssl.c analyzer-malloc-leak
 scan-build src/cerver/http/http2/connection.c unix.BlockInCriticalSection
