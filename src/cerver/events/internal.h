@@ -461,6 +461,16 @@ CERVER_PRIVATE unsigned int event_wheel_advance (
 
 /**
  * @internal
+ * @brief Returns whether moving the wheel to a time can expire a timer.
+ *
+ * @param[in] wheel the wheel
+ * @param[in] now the current milliseconds of the clock
+ * @return true when it has timers armed and its next tick came
+ */
+CERVER_PRIVATE bool event_wheel_is_due (const EventWheel *wheel, const u64 now);
+
+/**
+ * @internal
  * @brief The time until the wheel has to be moved again.
  *
  * @param[in] wheel the wheel
@@ -518,6 +528,19 @@ CERVER_HIDDEN const struct timespec *event_clock_deadline_timespec (const u64 de
  * not a timer of the wheel: the loop waits in its poller until then at most, like THREADS waits after a failed accept.
  */
 #define EVENT_LOOP_ACCEPT_BACKOFF			(1u << 4)
+
+/**
+ * @internal
+ * @brief The most times that a loop looks at its poller, without waiting, before its timers expire: what is ready is
+ * handled first. What is still ready after the last look expires as if it had not arrived.
+ */
+#define EVENT_LOOP_READY_LOOKS				(1u << 6)
+
+/** @internal @brief The milliseconds of a step after which it does not look again: the ones of a tick of the wheel. */
+#define EVENT_LOOP_READY_TIME				EVENT_WHEEL_TICK
+
+/** @internal @brief The milliseconds that one of those looks waits: none. */
+#define EVENT_LOOP_READY_WAIT				0
 
 /** @internal @brief The connections without use that a loop keeps to be used again. */
 #define EVENT_LOOP_RECYCLE_LIMIT			FREELIST_RECYCLE_LIMIT (1 << 10)

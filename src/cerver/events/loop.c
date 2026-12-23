@@ -1575,6 +1575,43 @@ static int event_loop_given_handle (EventLoop *loop) {
 
 }
 
+// a step that already took the time of a tick does not look again: its timers wait for it
+static inline bool event_loop_looks_again (const EventLoop *loop, const unsigned int looks) {
+
+	return (looks < EVENT_LOOP_READY_LOOKS) && ((loop->clock () - loop->now) < EVENT_LOOP_READY_TIME);
+
+}
+
+// what is ready goes before what expired: a loop that fell behind (its thread was not scheduled, or a handler took
+// long) comes back with timers that are due, of connections whose bytes arrived meanwhile, so it looks at its poller
+// without waiting and handles what it has. The one that got nothing expires in this same step. It looks again while
+// a look gives something, a poller gives its events in batches, up to a limit of looks and of time: a loop that always
+// has something ready still moves its timers, also when each look takes long. The time of the loop does not change, so
+// nothing that a look arms is due in this step
+// returns how many events it handled
+static int event_loop_ready_look (EventLoop *loop) {
+
+	int handled = 0;
+
+	if (event_wheel_is_due (&loop->wheel, loop->now)) {
+		int n_ready = 1;
+
+		for (unsigned int looks = 0; (n_ready > 0) && (!looks || event_loop_looks_again (loop, looks)); looks++) {
+			n_ready = event_poller_wait (loop->poller, loop->ready, loop->max_ready, EVENT_LOOP_READY_WAIT);
+
+			event_loop_ready_handle (loop, n_ready);
+
+			if (n_ready > 0) handled += n_ready;
+		}
+
+		// a request that was completed meanwhile does not expire with its response already written
+		handled += event_loop_given_handle (loop);
+	}
+
+	return handled;
+
+}
+
 int event_loop_step (EventLoop *loop, const int timeout) {
 
 	int handled = -1;
@@ -1595,6 +1632,8 @@ int event_loop_step (EventLoop *loop, const int timeout) {
 		event_loop_ready_handle (loop, n_ready);
 
 		handled += event_loop_given_handle (loop);
+
+		handled += event_loop_ready_look (loop);
 
 		handled += (int) http_remote_loop_step (loop);
 
