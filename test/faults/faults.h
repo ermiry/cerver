@@ -14,8 +14,10 @@ typedef enum FaultsFunction {
 	FAULTS_FUNCTION_REALLOC = 2,
 	FAULTS_FUNCTION_THREAD = 3,
 	FAULTS_FUNCTION_SYSCALL = 4,
+	// getsockname (): the address that a socket was bound to can not be read
+	FAULTS_FUNCTION_SOCKET_NAME = 5,
 
-	FAULTS_FUNCTION_COUNT = 5
+	FAULTS_FUNCTION_COUNT = 6
 
 } FaultsFunction;
 
