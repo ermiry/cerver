@@ -12,6 +12,9 @@
 
 #include <cerver/utils/log.h>
 
+#include "../../handler.h"
+#include "../../websockets/echo.h"
+
 // the client of autobahn-testsuite (fuzzingserver): it asks for the number of cases,
 // it runs each one echoing every message, and it asks the server to update the reports
 
@@ -33,14 +36,6 @@
 
 static unsigned int autobahn_cases = 0;
 
-static void autobahn_echo (
-	CerverHttpWebSocket *web_socket, CerverHttpWebSocketOpcode type, const void *data, size_t size
-) {
-
-	(void) cerver_http_web_socket_send (web_socket, type, data, size);
-
-}
-
 static void autobahn_count (
 	CerverHttpWebSocket *web_socket, CerverHttpWebSocketOpcode type, const void *data, size_t size
 ) {
@@ -54,12 +49,24 @@ static void autobahn_count (
 
 }
 
+// the error of a case that ended wrong is the only trace that the client leaves of it
+static void autobahn_on_error (CerverHttpWebSocket *web_socket, CerverHttpWebSocketError error) {
+
+	(void) web_socket;
+
+	cerver_log_warning ("The connection of a case failed: %s", cerver_http_web_socket_error_to_string (error));
+
+}
+
+// every message goes back, with the pressure of the queue of its connection
 static const CerverHttpWebSocketHandlers autobahn_echo_handlers = {
-	NULL, NULL, autobahn_echo, NULL, NULL, NULL, NULL, NULL
+	NULL, NULL, echo_message, NULL, NULL, NULL, NULL, autobahn_on_error,
+	echo_drain
 };
 
 static const CerverHttpWebSocketHandlers autobahn_count_handlers = {
-	NULL, NULL, autobahn_count, NULL, NULL, NULL, NULL, NULL
+	NULL, NULL, autobahn_count, NULL, NULL, NULL, NULL, NULL,
+	NULL
 };
 
 // runs a connection until the server closes it
@@ -68,12 +75,12 @@ static unsigned int autobahn_run (const char *url, const CerverHttpWebSocketHand
 
 	unsigned int retval = 1;
 
-	CerverHttpWebSocketClient *client = cerver_http_web_socket_client_create ();
+	CerverHttpWebSocketClient *client = cerver_http_web_socket_client_create (NULL);
 	if (client && !cerver_http_web_socket_client_set_url (client, url)) {
-		cerver_http_web_socket_client_set_handlers (client, handlers);
-		cerver_http_web_socket_client_set_max_message (client, AUTOBAHN_MAX_MESSAGE);
-		cerver_http_web_socket_client_set_compression (client, true);
-		cerver_http_web_socket_client_set_ping_milliseconds (client, 0, 0);
+		cerver_http_web_socket_settings_set_handlers (cerver_http_web_socket_client_get_settings (client), handlers);
+		cerver_http_web_socket_settings_set_max_message (cerver_http_web_socket_client_get_settings (client), AUTOBAHN_MAX_MESSAGE);
+		cerver_http_web_socket_settings_set_compression (cerver_http_web_socket_client_get_settings (client), true);
+		cerver_http_web_socket_settings_set_ping_milliseconds (cerver_http_web_socket_client_get_settings (client), 0, 0);
 
 		if (!cerver_http_web_socket_client_connect (client)) {
 			cerver_http_web_socket_client_wait (client);
@@ -95,6 +102,9 @@ int main (int argc, char **argv) {
 	(void) signal (SIGPIPE, SIG_IGN);
 
 	cerver_init ();
+
+	// the event loop of the client has the backend that the run asks for
+	cerver_http_web_socket_clients_set_backend (test_events_backend ());
 
 	const char *base = getenv (AUTOBAHN_URL_VARIABLE);
 	if (!base) base = AUTOBAHN_DEFAULT_URL;
