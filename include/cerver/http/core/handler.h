@@ -174,24 +174,6 @@ typedef enum HttpReceivePause {
 } HttpReceivePause;
 
 /**
- * @brief The version of the protocol of a request.
- *
- * @since 2.1b-31
- */
-typedef enum HttpProtocolVersion {
-
-	/** @brief The request has no version yet: nothing of it was parsed. */
-	HTTP_PROTOCOL_VERSION_NONE			= 0,
-	/** @brief HTTP/1.0. */
-	HTTP_PROTOCOL_VERSION_1_0			= 1,
-	/** @brief HTTP/1.1. */
-	HTTP_PROTOCOL_VERSION_1_1			= 2,
-	/** @brief HTTP/2: the request of a stream, never the one of a parser of HTTP/1.x. */
-	HTTP_PROTOCOL_VERSION_2				= 3
-
-} HttpProtocolVersion;
-
-/**
  * @brief What the parts of HTTP need to know of a request to handle it, set by the parser of its protocol when
  * its head is complete, so they do not read that parser.
  *

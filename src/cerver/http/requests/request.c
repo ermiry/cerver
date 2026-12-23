@@ -33,6 +33,10 @@ static const char http_request_bytes_range[] = { "bytes=" };
 static const size_t http_request_bytes_range_len = 6;
 
 static const char http_request_bytes_range_separator = '-';
+
+// the scheme of a request that does not say its own: the one of its connection
+static const char http_request_scheme_plain[] = { "http" };
+static const char http_request_scheme_secure[] = { "https" };
 static const int http_request_bytes_range_base = 10;
 
 void http_request_multi_part_discard_files (
@@ -122,6 +126,10 @@ static void http_request_init (HttpRequest *http_request) {
 
 		http_request->id[0] = '\0';
 		http_request->client_ip[0] = '\0';
+
+		http_request->version = HTTP_PROTOCOL_VERSION_NONE;
+		http_request->scheme = NULL;
+		http_request->trailers = NULL;
 
 		http_request->arena = NULL;
 		http_request->own_arena = NULL;
@@ -256,6 +264,65 @@ const char *http_request_get_client_ip (
 ) {
 
 	return http_request->client_ip;
+
+}
+
+HttpProtocolVersion http_request_get_protocol_version (
+	const HttpRequest *http_request
+) {
+
+	return http_request ? http_request->version : HTTP_PROTOCOL_VERSION_NONE;
+
+}
+
+const char *http_request_get_scheme (
+	const HttpRequest *http_request
+) {
+
+	const char *scheme = http_request_scheme_plain;
+
+	if (http_request) {
+		if (http_request->scheme) scheme = http_request->scheme;
+
+		else if (http_request->tls.secure) scheme = http_request_scheme_secure;
+	}
+
+	return scheme;
+
+}
+
+unsigned int http_request_get_trailers_count (
+	const HttpRequest *http_request
+) {
+
+	unsigned int count = 0;
+
+	if (http_request && http_request->trailers) {
+		while (http_headers_get (http_request->trailers, count)) count += 1;
+	}
+
+	return count;
+
+}
+
+const char *http_request_get_trailer (
+	const HttpRequest *http_request, const char *name, size_t *length
+) {
+
+	const char *value = NULL;
+	size_t value_length = 0;
+
+	if (http_request && http_request->trailers && name) {
+		const HttpHeaderField *field = http_headers_find_with_name (
+			http_request->trailers, name, strlen (name), 0
+		);
+
+		if (field) value = http_headers_field_value (http_request->trailers, field, &value_length);
+	}
+
+	if (length) *length = value_length;
+
+	return value;
 
 }
 

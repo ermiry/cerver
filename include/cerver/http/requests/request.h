@@ -94,6 +94,24 @@ typedef struct HttpRequestTls {
 } HttpRequestTls;
 
 /**
+ * @brief The version of the protocol of a request.
+ *
+ * @since 2.1b-31
+ */
+typedef enum HttpProtocolVersion {
+
+	/** @brief The request has no version yet: nothing of it was parsed. */
+	HTTP_PROTOCOL_VERSION_NONE			= 0,
+	/** @brief HTTP/1.0. */
+	HTTP_PROTOCOL_VERSION_1_0			= 1,
+	/** @brief HTTP/1.1. */
+	HTTP_PROTOCOL_VERSION_1_1			= 2,
+	/** @brief HTTP/2: the request of a stream, never the one of a parser of HTTP/1.x. */
+	HTTP_PROTOCOL_VERSION_2				= 3
+
+} HttpProtocolVersion;
+
+/**
  * @brief A request.
  */
 struct _HttpRequest {
@@ -225,6 +243,29 @@ struct _HttpRequest {
 	 */
 	size_t n_body_pairs;
 
+	/**
+	 * @brief The version of the protocol that the request came in, set when its head is complete.
+	 *
+	 * @since 2.1b-31
+	 */
+	HttpProtocolVersion version;
+
+	/**
+	 * @brief The scheme that a request of HTTP/2 said (its `:scheme`), in the arena of the request; NULL for a
+	 * request of HTTP/1.x, whose scheme is the one of its connection.
+	 *
+	 * @since 2.1b-31
+	 */
+	const char *scheme;
+
+	/**
+	 * @brief The trailers of the request, the fields that came after its body; NULL without them. They are not
+	 * the request's own: they live as long as it does.
+	 *
+	 * @since 2.1b-31
+	 */
+	const HttpHeaders *trailers;
+
 };
 
 /** @brief A request, see struct _HttpRequest. */
@@ -311,6 +352,58 @@ CERVER_EXPORT const char *http_request_get_id (
  */
 CERVER_EXPORT const char *http_request_get_client_ip (
 	const HttpRequest *http_request
+);
+
+/**
+ * @brief Returns the version of the protocol that a request came in.
+ *
+ * A handler answers the requests of every version the same way; this tells them apart for what depends on the
+ * protocol, like what a log says.
+ *
+ * @param[in] http_request the request
+ * @return the version, #HTTP_PROTOCOL_VERSION_2 for the request of a stream of HTTP/2
+ * @since 2.1b-31
+ */
+CERVER_EXPORT HttpProtocolVersion http_request_get_protocol_version (
+	const HttpRequest *http_request
+);
+
+/**
+ * @brief Returns the scheme of a request.
+ *
+ * @param[in] http_request the request
+ * @return the `:scheme` of a request of HTTP/2; for a request of HTTP/1.x, "https" when its connection has TLS
+ * and "http" when it does not; a string that the request owns or a static one
+ * @since 2.1b-31
+ */
+CERVER_EXPORT const char *http_request_get_scheme (
+	const HttpRequest *http_request
+);
+
+/**
+ * @brief Returns the number of trailers of a request: the fields that its client sent after its body, the ones
+ * of a chunked body in HTTP/1.1 and the header block that ends its stream in HTTP/2.
+ *
+ * @param[in] http_request the request
+ * @return the number of trailers, 0 without them
+ * @since 2.1b-31
+ */
+CERVER_EXPORT unsigned int http_request_get_trailers_count (
+	const HttpRequest *http_request
+);
+
+/**
+ * @brief Returns the value of a trailer of a request.
+ *
+ * @param[in] http_request the request
+ * @param[in] name the name of the trailer, in any case
+ * @param[out] length the length of the value, it can be NULL
+ * @return the value of the first trailer with that name, terminated like the line of a header and not with a
+ * '\0' (use its length); NULL when the request has no trailer with that name
+ * @since 2.1b-31
+ */
+CERVER_EXPORT const char *http_request_get_trailer (
+	const HttpRequest *http_request, const char *name, size_t *length
 );
 
 /**

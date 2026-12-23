@@ -832,6 +832,7 @@ void http_receive_message_set (HttpReceive *http_receive, const llhttp_t *parser
 	HttpReceiveMessage *message = &http_receive->message;
 
 	message->version = http_receive_message_version (parser);
+	http_receive->request->version = message->version;
 
 	// the parser discounts from its content length what it reads of the body: this is the one of the headers
 	message->has_length = (parser->flags & F_CONTENT_LENGTH) ? true : false;

@@ -183,6 +183,11 @@ struct Http2Stream {
 	// the data of the stream is not kept anymore: its request was answered or it has no handler to read it
 	bool discards;
 
+	// the trailers of the request, with their own memory: the thread of the connection saves them here, never in
+	// a request that a handler can be using, and the thread that handles the request gives them to it
+	HttpHeaders trailers;
+	bool has_trailers;
+
 	// the response of the stream, used only by the thread that handles its request:
 	// the frames that wait to leave, its final head, the length that the head said and what left of its body
 	Http2Output batch;
@@ -681,6 +686,8 @@ static Http2Stream *http2_stream_create (Http2Connection *connection, const u32 
 
 		stream->verdict = HTTP_RECEIVE_VERDICT_NONE;
 
+		http_headers_init (&stream->trailers);
+
 		stream->receive = http_receive_create (connection->cr);
 		if (stream->receive) {
 			stream->receive->http2 = stream;
@@ -743,6 +750,8 @@ static void http2_stream_delete (Http2Stream *stream) {
 	http2_connection_detach (stream->connection, stream);
 
 	http2_request_release (&stream->request);
+
+	http_headers_reset (&stream->trailers);
 
 	free (stream->parts.bytes);
 	free (stream->tunnel_bytes);
@@ -1271,7 +1280,23 @@ typedef struct Http2BlockFields {
 	Http2RequestError request_error;
 	Http2FieldsError trailers_error;
 
+	// where the trailers of a request are kept, and one of them did not fit: none of them is given
+	HttpHeaders *kept;
+	bool overflowed;
+
 } Http2BlockFields;
+
+// a trailer that is valid is kept for the handler of its request; a list has a size, and trailers that do not
+// fit in it are not an error of their client: the request has none of them, like before they were kept
+static void http2_connection_trailer_keep (Http2BlockFields *fields, const Http2HpackField *field) {
+
+	if (!fields->overflowed && http_headers_add_with_name (
+		fields->kept, field->name, field->name_length, field->value, field->value_length
+	)) {
+		fields->overflowed = true;
+	}
+
+}
 
 // every field is decoded, so the table of the connection follows the one of its client: the first error is kept
 static int http2_connection_block_field (void *data, const Http2HpackField *field) {
@@ -1284,6 +1309,8 @@ static int http2_connection_block_field (void *data, const Http2HpackField *fiel
 
 	else if (fields->trailers && (fields->trailers_error == HTTP2_FIELDS_ERROR_NONE)) {
 		fields->trailers_error = http2_trailer_field_check (field);
+
+		if (fields->kept && (fields->trailers_error == HTTP2_FIELDS_ERROR_NONE)) http2_connection_trailer_keep (fields, field);
 	}
 
 	return 0;
@@ -1444,6 +1471,11 @@ static void http2_connection_trailers (
 	else {
 		stream->state = next;
 
+		if (fields->overflowed) http_headers_reset (&stream->trailers);
+
+		stream->has_trailers = fields->kept && !fields->overflowed
+			&& (http_headers_get (&stream->trailers, 0) != NULL);
+
 		http2_connection_request_end (connection, actions, stream);
 	}
 
@@ -1460,7 +1492,7 @@ static void http2_connection_block_complete (Http2Connection *connection, Http2A
 
 	Http2Stream *stream = http2_connection_find (connection, id);
 
-	Http2BlockFields fields = { NULL, false, HTTP2_REQUEST_ERROR_NONE, HTTP2_FIELDS_ERROR_NONE };
+	Http2BlockFields fields = { NULL, false, HTTP2_REQUEST_ERROR_NONE, HTTP2_FIELDS_ERROR_NONE, NULL, false };
 
 	const bool opened = !stream && (id > connection->last_stream_id);
 
@@ -1469,7 +1501,12 @@ static void http2_connection_block_complete (Http2Connection *connection, Http2A
 		if (stream) fields.request = &stream->request;
 	}
 
-	else if (stream) fields.trailers = true;
+	// the trailers of a request that is already with the thread that answers it are only checked
+	else if (stream) {
+		fields.trailers = true;
+
+		if (!stream->dispatched) fields.kept = &stream->trailers;
+	}
 
 	// the frames of a closed stream that the cerver did not reset are an error of the connection; a stream below
 	// the last one that was never opened is an identifier that is not expected (RFC 9113 section 5.1.1)
@@ -2971,6 +3008,9 @@ static void http2_stream_handle (Http2Stream *stream) {
 
 	// its authentication and what follows it can wait or run methods of the application
 	else if (!http_receive_headers_authorize (http_receive) && http2_stream_parts_parse (stream, http_receive)) {
+		// the stream of the request ended: its trailers are all there, and they live as long as the stream
+		if (stream->has_trailers) http_receive->request->trailers = &stream->trailers;
+
 		http_receive_message_complete (http_receive);
 
 		opened = stream->tunnel && http_receive->upgraded && stream->head_sent;

@@ -6,6 +6,8 @@
 
 #include "cerver/types/types.h"
 
+#include "cerver/collections/arena.h"
+
 #include "cerver/http/core/custom.h"
 #include "cerver/http/core/handler.h"
 #include "cerver/http/core/http.h"
@@ -544,12 +546,31 @@ static void http2_request_headers_set (Http2Request *request) {
 
 }
 
+// the version and the scheme that a handler can ask its request for; the scheme lives in the arena of the request
+static void http2_request_scheme_set (Http2Request *request) {
+
+	HttpRequest *http_request = request->receive->request;
+
+	http_request->version = HTTP_PROTOCOL_VERSION_2;
+
+	Arena *arena = http_request_get_arena (http_request);
+	char *scheme = (arena && request->scheme.used) ? (char *) arena_alloc (arena, request->scheme.used + 1) : NULL;
+	if (scheme) {
+		(void) memcpy (scheme, request->scheme.bytes, request->scheme.used + 1);
+
+		http_request->scheme = scheme;
+	}
+
+}
+
 // what the request says of itself, for the parts of HTTP that handle it
 static void http2_request_message_set (Http2Request *request, const bool end_stream) {
 
 	HttpReceiveMessage *message = &request->receive->message;
 
 	message->version = HTTP_PROTOCOL_VERSION_2;
+
+	http2_request_scheme_set (request);
 
 	message->has_length = request->fields.has_content_length;
 	message->length = message->has_length ? request->fields.content_length : 0;
