@@ -4941,6 +4941,110 @@ static void test_receive_loop_out_of_fds (Cerver *cerver) {
 
 }
 
+// the wait of the backend of the loop, that a test replaces for one step, and the socket that it gives
+static int (*receive_accept_wait) (
+	EventBackend *backend, const int timeout, const EventCompletionHandler handler, void *args
+) = NULL;
+
+static int receive_accept_last = -1;
+
+// gives the loop the last connection of its accept, that its backend ended by itself: io_uring does it when the
+// kernel has no more completions to come for the operation
+static int test_receive_accept_wait_last (
+	EventBackend *backend, const int timeout, const EventCompletionHandler handler, void *args
+) {
+
+	(void) timeout;
+
+	backend->wait = receive_accept_wait;
+
+	receive_loop->listen.operations &= ~EVENT_OPERATION_ACCEPT;
+
+	EventCompletion completion;
+	(void) memset (&completion, 0, sizeof (EventCompletion));
+	completion.handle = &receive_loop->listen;
+	completion.operation = EVENT_OPERATION_ACCEPT;
+	completion.result = receive_accept_last;
+
+	handler (&completion, args);
+
+	return 1;
+
+}
+
+// the backend of a loop ended its accept by itself, with a connection: the loop asks for it again, so a client
+// that connects later is accepted. Until the 3.0b-16 nothing asked for it again, and the socket of the loop did
+// not accept anymore. The completion is given over epoll, that never ends its accept like that: the accept that
+// the loop asks again is the only one that its kernel has
+static void test_receive_loop_accept_ended (Cerver *cerver) {
+
+	current_case = "loop: the accept that its backend ended by itself";
+	current_mode = "whole";
+
+	test_receive_loop_start (cerver);
+
+	if (receive_loop->backend->type == CERVER_EVENTS_BACKEND_EPOLL) {
+		struct sockaddr_in address;
+		const int listen_fd = test_receive_accept_listen (&address);
+
+		test_check_unsigned_eq (event_loop_listen (receive_loop, listen_fd, false), 0, NULL);
+
+		int pair[2] = { -1, -1 };
+		test_check_int_eq (socketpair (AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, pair), 0, NULL);
+
+		receive_accept_last = pair[0];
+		receive_accept_wait = receive_loop->backend->wait;
+		receive_loop->backend->wait = test_receive_accept_wait_last;
+
+		(void) event_loop_step (receive_loop, 0);
+
+		test_check_unsigned_eq (event_loop_connections (receive_loop), 1, NULL);
+
+		// the accept is asked again
+		for (
+			unsigned int steps = 0;
+			!(receive_loop->listen.operations & EVENT_OPERATION_ACCEPT) && (steps < TEST_RECEIVE_LOOP_STEPS);
+			steps++
+		) {
+			(void) event_loop_step (receive_loop, TEST_RECEIVE_LOOP_WAIT);
+		}
+
+		test_check_true ((receive_loop->listen.operations & EVENT_OPERATION_ACCEPT) != 0);
+
+		// and a client that connects now is accepted
+		const int client_fd = test_receive_accept_client (&address);
+
+		for (
+			unsigned int steps = 0;
+			(event_loop_connections (receive_loop) < 2) && (steps < TEST_RECEIVE_LOOP_STEPS);
+			steps++
+		) {
+			(void) event_loop_step (receive_loop, TEST_RECEIVE_LOOP_WAIT);
+		}
+
+		test_check_unsigned_eq (event_loop_connections (receive_loop), 2, NULL);
+
+		// the clients leave and the loop ends the connections that it accepted
+		(void) close (client_fd);
+		(void) close (pair[1]);
+
+		for (
+			unsigned int steps = 0;
+			event_loop_connections (receive_loop) && (steps < TEST_RECEIVE_LOOP_STEPS);
+			steps++
+		) {
+			(void) event_loop_step (receive_loop, TEST_RECEIVE_LOOP_WAIT);
+		}
+
+		test_receive_loop_listen_end ();
+
+		(void) close (listen_fd);
+	}
+
+	test_receive_loop_end ();
+
+}
+
 #pragma endregion
 
 #pragma region kept
@@ -6245,6 +6349,7 @@ void http_tests_receive (void) {
 	test_receive_loop_output_timeout (cerver);
 	test_receive_loop_parked (cerver);
 	test_receive_loop_out_of_fds (cerver);
+	test_receive_loop_accept_ended (cerver);
 	test_receive_loop_kept (cerver);
 	test_receive_reset (cerver);
 
