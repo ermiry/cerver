@@ -2430,8 +2430,6 @@ static u32 http2_stream_window_take (Http2Stream *stream, const size_t length) {
 
 }
 
-// the bytes of the body of a response are the DATA frames of its stream; the ones that complete the length
-// that its head said end the stream, and more than them are not a part of the response
 // gives back the window that was taken for data that does not leave: the one of the connection is of every
 // stream of it, that can wait for it
 static void http2_stream_window_return (Http2Stream *stream, const u32 taken) {
@@ -2449,6 +2447,8 @@ static void http2_stream_window_return (Http2Stream *stream, const u32 taken) {
 
 }
 
+// the bytes of the body of a response are the DATA frames of its stream; the ones that complete the length
+// that its head said end the stream, and more than them are not a part of the response
 static int http2_threads_send_data (
 	Http2Stream *stream, const void *data, const size_t length, const bool end_stream
 ) {
@@ -3048,6 +3048,10 @@ static ssize_t http2_tunnel_write (HttpWebSocket *web_socket, const struct iovec
 	Http2Output output;
 	http2_output_init (&output, stream->connection, &deadline);
 
+	// the socket is taken before the stream is looked at: the reset of a stream that is cancelled after that
+	// waits for the socket, and leaves after its data, never before it
+	http2_output_lock (&output);
+
 	size_t written = 0;
 	int error = 0;
 
@@ -3080,22 +3084,25 @@ static void http2_tunnel_end_writes (HttpWebSocket *web_socket) {
 	Http2Stream *stream = (Http2Stream *) web_socket->transport_data;
 	Http2Connection *connection = stream->connection;
 
+	struct timespec deadline = { 0, 0 };
+	http2_connection_deadline (connection, &deadline);
+
+	Http2Output output;
+	http2_output_init (&output, connection, &deadline);
+
+	// the socket is taken before the stream is looked at, like for its data
+	http2_output_lock (&output);
+
 	if (http2_stream_send_event (stream, HTTP2_STREAM_EVENT_SEND_DATA_END)) {
 		(void) pthread_mutex_lock (&connection->mutex);
 		stream->ended = true;
 		(void) pthread_mutex_unlock (&connection->mutex);
 
-		struct timespec deadline = { 0, 0 };
-		http2_connection_deadline (connection, &deadline);
-
-		Http2Output output;
-		http2_output_init (&output, connection, &deadline);
-
 		const Http2Frame frame = { 0, HTTP2_FRAME_TYPE_DATA, HTTP2_FRAME_FLAG_END_STREAM, stream->id };
 		if (!http2_output_frame (&output, &frame, NULL)) (void) http2_output_flush (&output);
-
-		http2_output_unlock (&output);
 	}
+
+	http2_output_unlock (&output);
 
 }
 
