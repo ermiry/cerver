@@ -34,6 +34,7 @@
 
 static const char *const auth_missing_data = { "Missing auth data!" };
 static const char *const auth_internal_error = { "Internal cerver error!" };
+static const char *const auth_invalid_session = { "Session id is invalid!" };
 
 #include "cerver/auth/internal.h"
 
@@ -438,16 +439,7 @@ static CerverAuthError auth_with_token_admin (
 		);
 
 		// if not, the token is invalid!
-		error = auth_failed (
-			packet->cerver, packet->connection,
-			"Session id is invalid!"
-		);
-
-		cerver_event_trigger (
-			CERVER_EVENT_ADMIN_FAILED_AUTH,
-			packet->cerver,
-			NULL, packet->connection
-		);
+		error = auth_failed_with_event (packet, true, auth_invalid_session);
 	}
 
 	return error;
@@ -490,16 +482,7 @@ static CerverAuthError auth_with_token_normal (
 			);
 
 			// if not, the token is invalid!
-			error = auth_failed (
-				packet->cerver, packet->connection,
-				"Session id is invalid!"
-			);
-
-			cerver_event_trigger (
-				CERVER_EVENT_CLIENT_FAILED_AUTH,
-				packet->cerver,
-				client, packet->connection
-			);
+			error = auth_failed_with_event (packet, false, auth_invalid_session);
 		}
 	}
 
