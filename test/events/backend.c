@@ -1138,6 +1138,121 @@ static void test_backend_many (void) {
 
 }
 
+// the reads that a handle with a long backlog has waiting, each one of the whole buffer of a small backend, and
+// the most of them that one wait gives it: the one that it had asked, and the one that the wait itself finds
+#define BACKEND_TEST_FAIR_READS				64
+#define BACKEND_TEST_FAIR_MOST				2
+
+// a handle that asks for its next read in the handler of each one, as a connection does, and another one that
+// only has a message
+typedef struct BackendTestFair {
+
+	EventBackend *backend;
+
+	EventHandle *busy;
+	EventHandle *other;
+
+	unsigned int busy_reads;
+	unsigned int other_reads;
+
+	// the reads of the busy handle in the wait that runs, the most that a wait gave it, and the ones that it
+	// had when the other one got its message
+	unsigned int in_wait;
+	unsigned int most_in_wait;
+	unsigned int busy_before_other;
+
+} BackendTestFair;
+
+static void backend_test_fair_handler (const EventCompletion *completion, void *fair_ptr) {
+
+	BackendTestFair *fair = (BackendTestFair *) fair_ptr;
+
+	if ((completion->operation == EVENT_OPERATION_RECEIVE) && (completion->result > 0)) {
+		if (completion->handle == fair->busy) {
+			fair->busy_reads += 1;
+
+			fair->in_wait += 1;
+			if (fair->in_wait > fair->most_in_wait) fair->most_in_wait = fair->in_wait;
+
+			test_check_unsigned_eq (event_backend_receive (fair->backend, fair->busy), 0, NULL);
+		}
+
+		else if (completion->handle == fair->other) {
+			if (!fair->other_reads) fair->busy_before_other = fair->busy_reads;
+
+			fair->other_reads += 1;
+		}
+	}
+
+}
+
+// a handle whose reads always come full, a peer that sends faster than its handler works, asks for the next
+// one in the handler of each read. A wait gives it its turn and goes on with the others: it does not read the
+// whole backlog of that handle before it looks at anything else, its queue or its timers
+static void test_backend_receive_fair (void) {
+
+	const EventBackendSettings settings = {
+		BACKEND_TEST_SMALL_SUBMISSIONS, BACKEND_TEST_SMALL_COMPLETIONS, BACKEND_TEST_SMALL_BUFFERS,
+		BACKEND_TEST_SMALL_BUFFER_SIZE, BACKEND_TEST_SMALL_EVENTS
+	};
+
+	BackendTest test;
+	backend_test_start (&test, &settings);
+
+	int busy_fds[2] = { -1, -1 };
+	int other_fds[2] = { -1, -1 };
+	backend_test_pair (busy_fds);
+	backend_test_pair (other_fds);
+
+	// a backlog of many whole buffers
+	char data[BACKEND_TEST_SMALL_BUFFER_SIZE];
+	(void) memset (data, 'f', BACKEND_TEST_SMALL_BUFFER_SIZE);
+	for (unsigned int i = 0; i < BACKEND_TEST_FAIR_READS; i++) {
+		test_check_long_int_eq (
+			(long) write (busy_fds[1], data, BACKEND_TEST_SMALL_BUFFER_SIZE), (long) BACKEND_TEST_SMALL_BUFFER_SIZE, NULL
+		);
+	}
+
+	backend_test_write (other_fds[1]);
+
+	EventHandle busy;
+	EventHandle other;
+	event_handle_init (&busy, EVENT_HANDLE_TYPE_CONNECTION, busy_fds[0], NULL);
+	event_handle_init (&other, EVENT_HANDLE_TYPE_CONNECTION, other_fds[0], NULL);
+
+	BackendTestFair fair;
+	(void) memset (&fair, 0, sizeof (BackendTestFair));
+	fair.backend = test.backend;
+	fair.busy = &busy;
+	fair.other = &other;
+
+	test_check_unsigned_eq (event_backend_receive (test.backend, &busy), 0, NULL);
+	test_check_unsigned_eq (event_backend_receive (test.backend, &other), 0, NULL);
+
+	for (unsigned int round = 0; (round < BACKEND_TEST_ROUNDS) && !fair.other_reads; round++) {
+		fair.in_wait = 0;
+
+		test_check_int_gt (
+			event_backend_wait (test.backend, BACKEND_TEST_SHORT_WAIT, backend_test_fair_handler, &fair), -1
+		);
+	}
+
+	test_check_unsigned_eq (fair.other_reads, 1, NULL);
+	test_check (fair.most_in_wait <= BACKEND_TEST_FAIR_MOST, "a wait read the backlog of a handle before it went on");
+	test_check (
+		fair.busy_before_other < BACKEND_TEST_FAIR_READS, "the other handle waited for the whole backlog of the busy one"
+	);
+
+	backend_test_stop (&test, &busy);
+	backend_test_stop (&test, &other);
+
+	backend_test_pair_close (busy_fds);
+	backend_test_pair_close (other_fds);
+
+	backend_test_end (&test);
+
+}
+
 static void test_backend_many_small (void) {
 
 	const EventBackendSettings settings = {
@@ -1307,6 +1422,7 @@ static void backend_tests_run (const char *name, const BackendTestCreate create,
 	test_run (test_backend_receive_reset);
 	test_run (test_backend_many);
 	test_run (test_backend_many_small);
+	test_run (test_backend_receive_fair);
 	test_run (test_backend_no_buffers);
 	test_run (test_backend_wait_completed);
 	test_run (test_backend_wake);
