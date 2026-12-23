@@ -855,16 +855,19 @@ static void http_cerver_init_keep_alive (HttpCerver *http_cerver) {
 
 }
 
-// HTTP/2 is served by the threads of a cerver, an event loop does not speak it yet: a cerver that was asked
-// for both does not start, instead of serving something else than what it was asked for
+// HTTP/2 is served by the threads of a cerver and by its event loops: a cerver that was asked for it with another
+// handler type does not start, instead of serving something else than what it was asked for
 // returns 0 on success, 1 on error
 static unsigned int http_cerver_init_http2 (const HttpCerver *http_cerver) {
 
 	unsigned int retval = 0;
 
-	if (http_cerver->http2 && (http_cerver->cerver->handler_type != CERVER_HANDLER_TYPE_THREADS)) {
+	const CerverHandlerType handler_type = http_cerver->cerver->handler_type;
+	const bool served = (handler_type == CERVER_HANDLER_TYPE_THREADS) || (handler_type == CERVER_HANDLER_TYPE_EVENTS);
+
+	if (http_cerver->http2 && !served) {
 		cerver_log_error (
-			"Cerver %s can not serve HTTP/2 with its handler type: only CERVER_HANDLER_TYPE_THREADS serves it",
+			"Cerver %s can not serve HTTP/2 with its handler type: only CERVER_HANDLER_TYPE_THREADS and CERVER_HANDLER_TYPE_EVENTS serve it",
 			http_cerver->cerver->info->name
 		);
 
@@ -908,7 +911,7 @@ static void http_cerver_init_deprecated_routes (const HttpCerver *http_cerver) {
 }
 
 // a thread for each client of a web cerver is deprecated since the 2.1, the event loops replace it;
-// HTTP/2 is still served only by the threads until it runs in the loops, so a cerver with it is not warned
+// the WebSockets over HTTP/2 are still served only by the threads, so a cerver with HTTP/2 is not warned
 static void http_cerver_init_deprecated_threads (const HttpCerver *http_cerver) {
 
 	const bool threads = (http_cerver->cerver->handler_type == CERVER_HANDLER_TYPE_THREADS);

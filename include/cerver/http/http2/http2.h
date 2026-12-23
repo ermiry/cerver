@@ -23,8 +23,9 @@
  * ALPN, and without TLS it takes the connections that start with the preface of HTTP/2 (prior knowledge). The
  * handlers are the same as the ones of HTTP/1.1.
  *
- * @warning Only a cerver with CERVER_HANDLER_TYPE_THREADS serves HTTP/2: with CERVER_HANDLER_TYPE_EVENTS the cerver
- * does not start.
+ * @warning A cerver with CERVER_HANDLER_TYPE_POLL that serves HTTP/2 does not start.
+ * @warning The WebSockets over a stream (RFC 8441) are only opened with CERVER_HANDLER_TYPE_THREADS: a cerver with
+ * CERVER_HANDLER_TYPE_EVENTS does not announce them, and answers their CONNECT with 501.
  *
  * @warning The body of a request has the limit of its endpoint, like in HTTP/1.1 (http_endpoint_set_max_body_size ()); a
  * larger one is answered with 413. A body that is kept in memory for its handler takes
@@ -176,7 +177,7 @@ CERVER_EXPORT void http2_settings_init (Http2Settings *settings);
  * @param[in] enable true to serve HTTP/2
  * @retval 0 on success
  * @retval 1 a NULL HttpCerver, or without memory for its settings
- * @warning A cerver with CERVER_HANDLER_TYPE_EVENTS that serves HTTP/2 does not start, and neither does one whose
+ * @warning A cerver with CERVER_HANDLER_TYPE_POLL that serves HTTP/2 does not start, and neither does one whose
  * own ALPN has `h2` without this call.
  * @since 2.1b-26
  */
