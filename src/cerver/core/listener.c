@@ -330,7 +330,8 @@ static unsigned int cerver_listener_socket_configure (
 	}
 
 	if (cerver->reusable) errors |= (sock_set_reusable (sock) != 0);
-	if (cerver->reusable_port) errors |= (sock_set_reusable_port (sock) != 0);
+	// also with more than one event loop: each one binds its own socket to the address of every listener
+	if (cerver_network_shares_port (cerver)) errors |= (sock_set_reusable_port (sock) != 0);
 
 	// only the poll () of the cerver waits for its connections
 	errors |= !sock_set_blocking (sock, false);

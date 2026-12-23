@@ -87,6 +87,13 @@ typedef struct _CerverListener CerverListener;
  * handler and arrives to the thread of cerver_start () stops the cerver, also with SA_RESTART.
  * @warning "0.0.0.0" and "::" in the same port need cerver_set_ipv6_only (): without it the IPv6 one also takes the
  * IPv4 connections, and the cerver does not start.
+ * @warning A cerver with CERVER_HANDLER_TYPE_EVENTS and more than one I/O thread (cerver_set_io_threads ()), or one
+ * for each processor, the default of a web cerver, also in a machine with only one, sets SO_REUSEPORT in the
+ * sockets of all its listeners, also when the cerver did not ask for it: each loop binds its own socket to the
+ * address of each listener. With it the
+ * kernel lets two listeners bind addresses that overlap in the same port ("0.0.0.0" and "127.0.0.1"), that without
+ * it would stop the start: the cerver starts, and the kernel decides which listener takes a connection to an
+ * address that both cover.
  * @since 1.9.6
  */
 CERVER_EXPORT unsigned int cerver_listener_add (

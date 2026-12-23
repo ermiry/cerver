@@ -57,7 +57,7 @@
 
 #pragma region init
 
-static bool cerver_network_shares_port (const Cerver *cerver);
+static bool cerver_network_has_loops (const Cerver *cerver);
 
 static i32 cerver_network_create_socket (const Cerver *cerver);
 
@@ -220,9 +220,14 @@ static u8 cerver_network_init_listeners (Cerver *cerver) {
 				"Failed to read the port of cerver %s",
 				cerver->info->name
 			);
+
+			// the other event loops bind their own sockets to the port that the kernel gave:
+			// without it each one would listen in another port
+			if (cerver_network_has_loops (cerver)) retval = 1;
 		}
 
-		retval = (u8) cerver_listeners_open (cerver);
+		if (!retval) retval = (u8) cerver_listeners_open (cerver);
+
 		if (retval) cerver_close_socket (cerver);
 	}
 
@@ -253,13 +258,18 @@ static u8 cerver_network_init_block_socket (Cerver *cerver) {
 
 }
 
+// a cerver with more than one event loop: each one listens in its own sockets
+static bool cerver_network_has_loops (const Cerver *cerver) {
+
+	return (cerver->handler_type == CERVER_HANDLER_TYPE_EVENTS) && (cerver->n_io_threads > 1);
+
+}
+
 // each event loop of a cerver with more than one listens in its own socket of the same address,
 // the kernel shares the new connections among them
-static bool cerver_network_shares_port (const Cerver *cerver) {
+bool cerver_network_shares_port (const Cerver *cerver) {
 
-	return cerver->reusable_port || (
-		(cerver->handler_type == CERVER_HANDLER_TYPE_EVENTS) && (cerver->n_io_threads > 1)
-	);
+	return cerver->reusable_port || cerver_network_has_loops (cerver);
 
 }
 

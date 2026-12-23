@@ -219,6 +219,16 @@ CERVER_HIDDEN i32 cerver_network_listen_socket_create (const Cerver *cerver);
 
 /**
  * @internal
+ * @brief Returns whether the sockets of the cerver share their port with others (SO_REUSEPORT): the cerver asked
+ * for it, or it has more than one event loop, and each one listens in its own sockets of the same addresses.
+ *
+ * @param[in] cerver the cerver
+ * @return true when its sockets take SO_REUSEPORT
+ */
+CERVER_HIDDEN bool cerver_network_shares_port (const Cerver *cerver);
+
+/**
+ * @internal
  * @brief Finds a listener that was added; the main one is in the fields of the cerver.
  *
  * @param[in] cerver the cerver
