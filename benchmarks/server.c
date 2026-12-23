@@ -16,6 +16,7 @@
 #include <cerver/http/core/routes.h>
 #include <cerver/http/core/settings.h>
 #include <cerver/http/core/stats.h>
+#include <cerver/http/http2/http2.h>
 #include <cerver/http/json/internal.h>
 #include <cerver/http/json/json.h>
 #include <cerver/http/json/value.h>
@@ -37,6 +38,7 @@
 // without it that route runs in the thpool of the cerver, with the others
 // BENCH_KEEP_ALIVE_FOLLOW in the environment is the microseconds that a thread looks for the next request
 // of its connection (0 never does), without it the cerver has its default
+// BENCH_HTTP2 in the environment serves HTTP/2 too, in the same port
 
 #define BENCH_SERVER_KEEP_ALIVE_VARIABLE	"BENCH_KEEP_ALIVE"
 #define BENCH_SERVER_KEEP_ALIVE_DISABLED	"0"
@@ -44,6 +46,8 @@
 #define BENCH_SERVER_FOLLOW_VARIABLE		"BENCH_KEEP_ALIVE_FOLLOW"
 
 #define BENCH_SERVER_POOL_VARIABLE			"BENCH_POOL"
+
+#define BENCH_SERVER_HTTP2_VARIABLE			"BENCH_HTTP2"
 
 // the milliseconds that GET /slow takes
 #define BENCH_SERVER_SLOW_MILLISECONDS		(1 << 6)
@@ -223,6 +227,10 @@ int main (int argc, char **argv) {
 			http_cerver_set_keep_alive_follow (
 				(HttpCerver *) bench_cerver->cerver_data, (unsigned int) atoi (follow)
 			);
+		}
+
+		if (getenv (BENCH_SERVER_HTTP2_VARIABLE)) {
+			(void) http_cerver_set_http2 ((HttpCerver *) bench_cerver->cerver_data, true);
 		}
 
 		bench_server_routes ((HttpCerver *) bench_cerver->cerver_data);
