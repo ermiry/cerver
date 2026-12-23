@@ -287,6 +287,20 @@ static void http_receive_close_url (HttpReceive *http_receive) {
 
 }
 
+// whether the request has the path and the query of its target: without memory for one of them the request would
+// be handled as another one, the one of its path alone, or it would have no url to look for a route with
+static bool http_receive_url_is_whole (const HttpRequest *request, const char *url, const size_t length) {
+
+	// a fragment is never part of the query
+	const char *fragment = (const char *) memchr (url, http_target_fragment_start, length);
+	const size_t span = fragment ? (size_t) (fragment - url) : length;
+
+	const bool has_query = (memchr (url, http_target_query_start, span) != NULL);
+
+	return request->url && (!has_query || request->query);
+
+}
+
 HttpReceiveVerdict http_receive_url_save (
 	HttpReceive *http_receive, const char *url, const size_t length
 ) {
@@ -298,7 +312,8 @@ HttpReceiveVerdict http_receive_url_save (
 
 	http_receive_close_url (http_receive);
 
-	return HTTP_RECEIVE_VERDICT_NONE;
+	return http_receive_url_is_whole (http_receive->request, url, length) ?
+		HTTP_RECEIVE_VERDICT_NONE : HTTP_RECEIVE_VERDICT_FAILED;
 
 }
 
