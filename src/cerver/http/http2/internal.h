@@ -24,6 +24,7 @@
 #include "cerver/handler/handler.h"
 
 #include "cerver/http/headers/fields.h"
+#include "cerver/http/http2/frame.h"
 #include "cerver/http/http2/http2.h"
 
 #ifdef __cplusplus
@@ -31,6 +32,8 @@ extern "C" {
 #endif
 
 struct _HttpCerver;
+struct Http2Actions;
+struct Http2Connection;
 
 /** @internal @brief HTTP/2 in the ALPN of a connection with TLS (RFC 9113 section 3.2). */
 #define HTTP2_ALPN_PROTOCOL						"h2"
@@ -159,6 +162,20 @@ typedef struct Http2Transport {
 	void (*begin) (Http2Stream *stream, const struct timespec *deadline);
 	/** @internal @brief Ends the sends that begin started: what waited leaves. Returns 0 or an errno. */
 	int (*end) (Http2Stream *stream);
+
+	/** @internal @brief Sends a frame of the connection; returns 0 on success, like status and acknowledge. */
+	u8 (*frame) (struct Http2Connection *connection, const Http2Frame *frame, const u8 *payload);
+	/** @internal @brief Sends a response without fields nor data, that ends its stream. */
+	u8 (*status) (struct Http2Connection *connection, const u32 stream_id, const unsigned int status);
+	/**
+	 * @internal
+	 * @brief Sets the size of the table of the encoder that the client asked for, and acknowledges its settings.
+	 */
+	u8 (*acknowledge) (struct Http2Connection *connection, const struct Http2Actions *actions);
+	/** @internal @brief The request of a stream is complete: a thread has to handle it. */
+	void (*dispatch) (struct Http2Connection *connection, Http2Stream *stream);
+	/** @internal @brief The handler of a request ended; its response can be incomplete, then its stream is reset. */
+	void (*finished) (Http2Stream *stream, const bool complete);
 
 } Http2Transport;
 

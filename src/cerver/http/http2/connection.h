@@ -365,6 +365,8 @@ CERVER_HIDDEN void http2_stream_uncount (Http2Stream *stream);
 
 CERVER_HIDDEN void http2_stream_handle (Http2Stream *stream);
 
+CERVER_HIDDEN void http2_stream_failed (Http2Stream *stream);
+
 // the status codes below it are the ones of interim responses (RFC 9110 section 15.2), the final response follows
 #define HTTP2_STATUS_FINAL_MIN					200
 
@@ -383,6 +385,16 @@ CERVER_HIDDEN void http2_stream_response_length (Http2Stream *stream, const Http
 
 // deletes the receives that were detached; called without the mutex of the connection
 CERVER_HIDDEN void http2_connection_detached_delete (Http2Connection *connection);
+
+// sends one frame of the connection by itself
+// returns 0 on success, 1 on error
+CERVER_HIDDEN u8 http2_connection_send (
+	Http2Connection *connection, const Http2Frame *frame, const u8 *payload
+);
+
+CERVER_HIDDEN u8 http2_connection_send_word (
+	Http2Connection *connection, const u8 type, const u32 stream_id, const u32 value
+);
 
 CERVER_HIDDEN u8 http2_connection_send_goaway (Http2Connection *connection, const Http2Error error);
 

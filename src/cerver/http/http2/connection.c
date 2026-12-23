@@ -305,9 +305,7 @@ static u8 http2_output_block (
 
 }
 
-// sends one frame of the connection by itself
-// returns 0 on success, 1 on error
-static u8 http2_connection_send (
+static u8 http2_threads_frame (
 	Http2Connection *connection, const Http2Frame *frame, const u8 *payload
 ) {
 
@@ -326,7 +324,15 @@ static u8 http2_connection_send (
 
 }
 
-static u8 http2_connection_send_word (
+u8 http2_connection_send (
+	Http2Connection *connection, const Http2Frame *frame, const u8 *payload
+) {
+
+	return connection->transport->frame (connection, frame, payload);
+
+}
+
+u8 http2_connection_send_word (
 	Http2Connection *connection, const u8 type, const u32 stream_id, const u32 value
 ) {
 
@@ -384,8 +390,7 @@ u8 http2_connection_send_settings (Http2Connection *connection) {
 
 }
 
-// a response without fields nor data, that ends its stream
-static u8 http2_connection_send_status (
+static u8 http2_threads_status (
 	Http2Connection *connection, const u32 stream_id, const unsigned int status
 ) {
 
@@ -909,9 +914,7 @@ static void http2_stream_job_end (Http2Stream *stream) {
 
 }
 
-static void http2_connection_dispatch (Http2Connection *connection, Http2Stream *stream) {
-
-	CERVER_STATS_ADD (connection->server->stats.n_streams, 1);
+static void http2_threads_dispatch (Http2Connection *connection, Http2Stream *stream) {
 
 	(void) pthread_mutex_lock (&connection->mutex);
 	http2_connection_pending_push (connection, stream);
@@ -921,8 +924,7 @@ static void http2_connection_dispatch (Http2Connection *connection, Http2Stream 
 
 }
 
-// sets the size of the table of the encoder that the client asked for, and acknowledges its settings
-static u8 http2_connection_acknowledge_settings (Http2Connection *connection, const Http2Actions *actions) {
+static u8 http2_threads_acknowledge (Http2Connection *connection, const Http2Actions *actions) {
 
 	struct timespec deadline = { 0, 0 };
 	http2_connection_deadline (connection, &deadline);
@@ -949,7 +951,7 @@ static u8 http2_connection_acknowledge_settings (Http2Connection *connection, co
 // what a frame asked for, done without the mutex of the connection
 static void http2_connection_act (Http2Connection *connection, const Http2Actions *actions) {
 
-	if (actions->acknowledge_settings) (void) http2_connection_acknowledge_settings (connection, actions);
+	if (actions->acknowledge_settings) (void) connection->transport->acknowledge (connection, actions);
 
 	if (actions->ping) {
 		const Http2Frame frame = { HTTP2_FRAME_PING_SIZE, HTTP2_FRAME_TYPE_PING, HTTP2_FRAME_FLAG_ACK, 0 };
@@ -957,7 +959,7 @@ static void http2_connection_act (Http2Connection *connection, const Http2Action
 	}
 
 	if (actions->respond_status) {
-		(void) http2_connection_send_status (connection, actions->respond_stream, actions->respond_status);
+		(void) connection->transport->status (connection, actions->respond_stream, actions->respond_status);
 		(void) http2_connection_send_word (
 			connection, HTTP2_FRAME_TYPE_RST_STREAM, actions->respond_stream, HTTP2_ERROR_NO_ERROR
 		);
@@ -981,7 +983,11 @@ static void http2_connection_act (Http2Connection *connection, const Http2Action
 		);
 	}
 
-	if (actions->dispatch) http2_connection_dispatch (connection, actions->dispatch);
+	if (actions->dispatch) {
+		CERVER_STATS_ADD (connection->server->stats.n_streams, 1);
+
+		connection->transport->dispatch (connection, actions->dispatch);
+	}
 
 	if (actions->tunnel) http2_connection_tunnel_feed (connection, actions);
 
@@ -2412,11 +2418,65 @@ static void http2_threads_consumed (Http2Stream *stream, const size_t bytes) {
 
 }
 
+// a stream whose response is complete leaves the table when it is still there, because its client did not end
+// its side or ended it just now; its late frames are the ones of a stream that was reset
+// returns true when its client has to be told, with a reset, that the stream is over
+static bool http2_stream_leave (Http2Stream *stream) {
+
+	Http2Connection *connection = stream->connection;
+
+	bool reset = false;
+
+	(void) pthread_mutex_lock (&connection->mutex);
+
+	if (stream->in_table && !http2_stream_is_cancelled (stream)) {
+		reset = (stream->state != HTTP2_STREAM_STATE_CLOSED);
+
+		http2_connection_remember_reset (connection, stream->id);
+		http2_connection_remove (connection, stream, true);
+	}
+
+	(void) pthread_mutex_unlock (&connection->mutex);
+
+	return reset;
+
+}
+
+// the response of a stream can not be completed: its client does not take the part that it has for all of it
+void http2_stream_failed (Http2Stream *stream) {
+
+	Http2Connection *connection = stream->connection;
+
+	(void) pthread_mutex_lock (&connection->mutex);
+
+	if (stream->in_table) http2_stream_cancel (connection, stream);
+	http2_connection_remember_reset (connection, stream->id);
+
+	(void) pthread_mutex_unlock (&connection->mutex);
+
+	CERVER_STATS_ADD (connection->server->stats.n_stream_errors, 1);
+
+	connection->transport->reset (stream, HTTP2_ERROR_INTERNAL_ERROR);
+
+}
+
+static void http2_threads_finished (Http2Stream *stream, const bool complete) {
+
+	// a response that is complete before its request: the stream leaves the table so its client can open
+	// another one, and it is told that the rest of its request is not wanted (RFC 9113 section 8.1)
+	if (complete && http2_stream_leave (stream)) http2_threads_reset (stream, HTTP2_ERROR_NO_ERROR);
+
+	if (!complete && !http2_stream_is_cancelled (stream)) http2_stream_failed (stream);
+
+}
+
 // how a cerver whose connections have a thread of their own sends: the thread that handles a request writes its
 // frames to the socket, with the write mutex of the socket, and waits there for the window of its client
 static const Http2Transport http2_transport_threads = {
 	http2_threads_send_head, http2_threads_send_data, http2_threads_send_trailers, http2_threads_send_file,
-	http2_threads_consumed, http2_threads_reset, http2_threads_begin, http2_threads_end
+	http2_threads_consumed, http2_threads_reset, http2_threads_begin, http2_threads_end,
+	http2_threads_frame, http2_threads_status, http2_threads_acknowledge, http2_threads_dispatch,
+	http2_threads_finished
 };
 
 // takes the bytes of the body that wait for the handler of the request
@@ -2628,30 +2688,6 @@ u8 http2_stream_send_file (
 
 }
 
-// a stream whose response is complete leaves the table when it is still there, because its client did not end
-// its side or ended it just now; its late frames are the ones of a stream that was reset
-// returns true when its client has to be told, with a reset, that the stream is over
-static bool http2_stream_leave (Http2Stream *stream) {
-
-	Http2Connection *connection = stream->connection;
-
-	bool reset = false;
-
-	(void) pthread_mutex_lock (&connection->mutex);
-
-	if (stream->in_table && !http2_stream_is_cancelled (stream)) {
-		reset = (stream->state != HTTP2_STREAM_STATE_CLOSED);
-
-		http2_connection_remember_reset (connection, stream->id);
-		http2_connection_remove (connection, stream, true);
-	}
-
-	(void) pthread_mutex_unlock (&connection->mutex);
-
-	return reset;
-
-}
-
 // the handler of the request is done: a response without a length ends here, and one that did not end
 // (its handler sent nothing, or a part of it) resets its stream
 static void http2_stream_finish (Http2Stream *stream) {
@@ -2675,22 +2711,7 @@ static void http2_stream_finish (Http2Stream *stream) {
 		complete = true;
 	}
 
-	// a response that is complete before its request: the stream leaves the table so its client can open
-	// another one, and it is told that the rest of its request is not wanted (RFC 9113 section 8.1)
-	if (complete && http2_stream_leave (stream)) transport->reset (stream, HTTP2_ERROR_NO_ERROR);
-
-	if (!complete && !http2_stream_is_cancelled (stream)) {
-		(void) pthread_mutex_lock (&connection->mutex);
-
-		if (stream->in_table) http2_stream_cancel (connection, stream);
-		http2_connection_remember_reset (connection, stream->id);
-
-		(void) pthread_mutex_unlock (&connection->mutex);
-
-		CERVER_STATS_ADD (connection->server->stats.n_stream_errors, 1);
-
-		transport->reset (stream, HTTP2_ERROR_INTERNAL_ERROR);
-	}
+	transport->finished (stream, complete);
 
 }
 
