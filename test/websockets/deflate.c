@@ -292,7 +292,9 @@ static void test_deflate_examples (void) {
 	DeflateTestSink sink = { output, 0 };
 
 	static const u8 hello[] = { 0xf2, 0x48, 0xcd, 0xc9, 0xc9, 0x07, 0x00 };
-	test_check_unsigned_eq (cerver_http_web_socket_deflate_decompress (client, hello, sizeof (hello), true, deflate_test_sink, &sink), 0, NULL);
+	test_check_unsigned_eq (
+		cerver_http_web_socket_deflate_decompress (client, hello, sizeof (hello), true, deflate_test_sink, &sink), 0, NULL
+	);
 	test_check_unsigned_eq (sink.size, 5, NULL);
 	test_check (!memcmp (output, "Hello", 5), "the first Hello is wrong");
 
@@ -300,7 +302,9 @@ static void test_deflate_examples (void) {
 	static const u8 second[] = { 0xf2, 0x00, 0x11, 0x00, 0x00 };
 	(void) memset (output, 0, sizeof (output));
 	sink.size = 0;
-	test_check_unsigned_eq (cerver_http_web_socket_deflate_decompress (client, second, sizeof (second), true, deflate_test_sink, &sink), 0, NULL);
+	test_check_unsigned_eq (
+		cerver_http_web_socket_deflate_decompress (client, second, sizeof (second), true, deflate_test_sink, &sink), 0, NULL
+	);
 	test_check_unsigned_eq (sink.size, 5, NULL);
 	test_check (!memcmp (output, "Hello", 5), "the second Hello is wrong");
 
@@ -421,7 +425,9 @@ static void test_deflate_round_trip (void) {
 					);
 				}
 
-				test_check_unsigned_eq (cerver_http_web_socket_deflate_decompress (client, NULL, 0, true, deflate_test_sink, &sink), 0, NULL);
+				test_check_unsigned_eq (
+					cerver_http_web_socket_deflate_decompress (client, NULL, 0, true, deflate_test_sink, &sink), 0, NULL
+				);
 				test_check_unsigned_eq (sink.size, size, NULL);
 				test_check (!memcmp (output, message, size), "the message changed in its round trip");
 			}
@@ -523,7 +529,9 @@ static void test_deflate_bomb (void) {
 
 	u8 *frame = (u8 *) malloc (compressed_size + CERVER_HTTP_WEB_SOCKET_FRAME_HEADER_MAX_SIZE);
 	test_check_ptr (frame);
-	size_t size = cerver_http_web_socket_frame_header (frame, true, true, CERVER_HTTP_WEB_SOCKET_OPCODE_BINARY, compressed_size, deflate_test_mask);
+	size_t size = cerver_http_web_socket_frame_header (
+		frame, true, true, CERVER_HTTP_WEB_SOCKET_OPCODE_BINARY, compressed_size, deflate_test_mask
+	);
 	(void) memcpy (frame + size, compressed, compressed_size);
 	cerver_http_web_socket_mask (frame + size, compressed_size, deflate_test_mask, 0);
 	size += compressed_size;
@@ -578,7 +586,9 @@ static void test_deflate_final_block (void) {
 	u8 output[1 << 6];
 	for (int message = 0; message < 2; message++) {
 		DeflateTestSink sink = { output, 0 };
-		test_check_unsigned_eq (cerver_http_web_socket_deflate_decompress (client, compressed, compressed_size, false, deflate_test_sink, &sink), 0, NULL);
+		test_check_unsigned_eq (
+			cerver_http_web_socket_deflate_decompress (client, compressed, compressed_size, false, deflate_test_sink, &sink), 0, NULL
+		);
 		test_check_unsigned_eq (cerver_http_web_socket_deflate_decompress (client, NULL, 0, true, deflate_test_sink, &sink), 0, NULL);
 		test_check_unsigned_eq (sink.size, 5, NULL);
 		test_check (!memcmp (output, "Final", 5), "the final block is wrong");
@@ -586,8 +596,12 @@ static void test_deflate_final_block (void) {
 
 	// a block with BFINAL ends the stream of zlib, not the message: other blocks can follow it
 	DeflateTestSink sink = { output, 0 };
-	test_check_unsigned_eq (cerver_http_web_socket_deflate_decompress (client, compressed, compressed_size, false, deflate_test_sink, &sink), 0, NULL);
-	test_check_unsigned_eq (cerver_http_web_socket_deflate_decompress (client, compressed, compressed_size, true, deflate_test_sink, &sink), 0, NULL);
+	test_check_unsigned_eq (
+		cerver_http_web_socket_deflate_decompress (client, compressed, compressed_size, false, deflate_test_sink, &sink), 0, NULL
+	);
+	test_check_unsigned_eq (
+		cerver_http_web_socket_deflate_decompress (client, compressed, compressed_size, true, deflate_test_sink, &sink), 0, NULL
+	);
 	test_check_unsigned_eq (sink.size, 10, NULL);
 	test_check (!memcmp (output, "FinalFinal", 10), "the final blocks are wrong");
 
@@ -595,7 +609,9 @@ static void test_deflate_final_block (void) {
 	// of an empty block without its tail, it was rejected because something followed the last block
 	static const u8 hello[] = { 0xf3, 0x48, 0xcd, 0xc9, 0xc9, 0x07, 0x00, 0x00 };
 	sink.size = 0;
-	test_check_unsigned_eq (cerver_http_web_socket_deflate_decompress (client, hello, sizeof (hello), true, deflate_test_sink, &sink), 0, NULL);
+	test_check_unsigned_eq (
+		cerver_http_web_socket_deflate_decompress (client, hello, sizeof (hello), true, deflate_test_sink, &sink), 0, NULL
+	);
 	test_check_unsigned_eq (sink.size, 5, NULL);
 	test_check (!memcmp (output, "Hello", 5), "the Hello of the example is wrong");
 
@@ -604,7 +620,9 @@ static void test_deflate_final_block (void) {
 	static const u8 second[] = { 0xf2, 0x00, 0x11, 0x00, 0x00 };
 	(void) memset (output, 0, sizeof (output));
 	sink.size = 0;
-	test_check_unsigned_eq (cerver_http_web_socket_deflate_decompress (client, second, sizeof (second), true, deflate_test_sink, &sink), 0, NULL);
+	test_check_unsigned_eq (
+		cerver_http_web_socket_deflate_decompress (client, second, sizeof (second), true, deflate_test_sink, &sink), 0, NULL
+	);
 	test_check_unsigned_eq (sink.size, 5, NULL);
 	test_check (!memcmp (output, "Hello", 5), "the Hello with the window is wrong");
 
@@ -686,11 +704,15 @@ static void test_deflate_failures (void) {
 	// only zlib has a limit of the bytes of a call
 	#if defined (CERVER_ZLIB) && (SIZE_MAX > UINT_MAX)
 	test_check_unsigned_eq (
-		cerver_http_web_socket_deflate_compress (server, hello, CERVER_HTTP_WEB_SOCKET_DEFLATE_INPUT_MAX + 1, true, &compressed, &compressed_size), 1, NULL
+		cerver_http_web_socket_deflate_compress (
+			server, hello, CERVER_HTTP_WEB_SOCKET_DEFLATE_INPUT_MAX + 1, true, &compressed, &compressed_size
+		), 1, NULL
 	);
 
 	test_check_unsigned_eq (
-		cerver_http_web_socket_deflate_decompress (server, hello, CERVER_HTTP_WEB_SOCKET_DEFLATE_INPUT_MAX + 1, true, deflate_test_sink, &sink),
+		cerver_http_web_socket_deflate_decompress (
+			server, hello, CERVER_HTTP_WEB_SOCKET_DEFLATE_INPUT_MAX + 1, true, deflate_test_sink, &sink
+		),
 		CERVER_HTTP_WEB_SOCKET_INFLATE_FAILED, NULL
 	);
 	#endif
@@ -700,7 +722,9 @@ static void test_deflate_failures (void) {
 	test_check_unsigned_eq (compressed_size, sizeof (hello), NULL);
 	test_check (!memcmp (compressed, hello, sizeof (hello)), "the Hello of the compressor is wrong");
 
-	test_check_unsigned_eq (cerver_http_web_socket_deflate_decompress (server, hello, sizeof (hello), true, deflate_test_sink, &sink), 0, NULL);
+	test_check_unsigned_eq (
+		cerver_http_web_socket_deflate_decompress (server, hello, sizeof (hello), true, deflate_test_sink, &sink), 0, NULL
+	);
 	test_check_unsigned_eq (sink.size, 5, NULL);
 
 	cerver_http_web_socket_deflate_delete (server);
