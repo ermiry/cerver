@@ -613,6 +613,36 @@ typedef struct EventTask {
 
 } EventTask;
 
+/**
+ * @internal
+ * @brief A job that waits for a place in a lane of a loop and is not the one of a connection, embedded in its owner;
+ * a zeroed waiter does not wait.
+ *
+ * The connections and the waiters of a lane take the places that its pool frees in turns.
+ *
+ * @since 2.1b-32
+ */
+typedef struct EventWaiter {
+
+	/** @internal @brief The next one of its lane. */
+	struct EventWaiter *next;
+	/** @internal @brief It is in its lane. */
+	bool waiting;
+	/** @internal @brief The lane where it waits. */
+	unsigned int lane;
+	/**
+	 * @internal
+	 * @brief Gives the job to the dispatcher of the lane, called when it has a place and out of the lane.
+	 *
+	 * Returns 0 when the job was taken (the loop does not use the waiter anymore), 1 when another loop took the
+	 * place first: the waiter keeps its turn.
+	 */
+	unsigned int (*submit) (struct EventWaiter *waiter);
+	/** @internal @brief The owner of the waiter. */
+	void *owner;
+
+} EventWaiter;
+
 /** @internal @brief The lanes that a loop has at most: one for each pool of an HTTP cerver. */
 #define EVENT_LOOP_LANES_SIZE				HTTP_CERVER_POOLS_SIZE
 
@@ -636,7 +666,18 @@ typedef struct EventLane {
 	struct HttpConnection *parked_head;
 	/** @internal @brief The last one. */
 	struct HttpConnection *parked_tail;
-	/** @internal @brief The connections that wait, atomic: the threads of its pool read it to wake the loop up. */
+	/**
+	 * @internal
+	 * @brief The first job that waits for a place and is not the one of a connection.
+	 *
+	 * @since 2.1b-32
+	 */
+	EventWaiter *waiters_head;
+	/** @internal @brief The last one. */
+	EventWaiter *waiters_tail;
+	/** @internal @brief The next place is for a waiter when a connection waits too: they take turns. */
+	bool waiters_turn;
+	/** @internal @brief The connections and the waiters that wait, atomic: the threads of its pool read it to wake the loop up. */
 	unsigned int n_parked;
 
 	/**
@@ -780,7 +821,7 @@ typedef struct EventLoop {
 	/** @internal @brief The last one. */
 	EventTask *tasks_tail;
 
-	/** @internal @brief The parked connections of all its lanes, atomic. */
+	/** @internal @brief The parked connections and the waiters of all its lanes, atomic. */
 	unsigned int n_parked;
 
 	/** @internal @brief The first connection that the loop can still end: the ones whose request is not being handled. */
@@ -994,6 +1035,26 @@ CERVER_PRIVATE bool event_loop_is_current (const EventLoop *loop);
 
 /**
  * @internal
+ * @brief Adds a job at the end of the waiters of its lane, nothing is done when it already waits.
+ *
+ * @param[in,out] loop the loop, the caller is its thread
+ * @param[in,out] waiter the waiter, with its lane and its submit
+ * @since 2.1b-32
+ */
+CERVER_PRIVATE void event_loop_waiter_add (EventLoop *loop, EventWaiter *waiter);
+
+/**
+ * @internal
+ * @brief Takes a job out of the waiters of its lane, nothing is done when it does not wait.
+ *
+ * @param[in,out] loop the loop, the caller is its thread
+ * @param[in,out] waiter the waiter
+ * @since 2.1b-32
+ */
+CERVER_PRIVATE void event_loop_waiter_remove (EventLoop *loop, EventWaiter *waiter);
+
+/**
+ * @internal
  * @brief Makes the step of the loop return.
  *
  * @param[in] loop the loop
@@ -1032,7 +1093,7 @@ CERVER_HIDDEN void event_loop_unpark (EventLoop *loop, struct HttpConnection *co
 
 /**
  * @internal
- * @brief Returns whether a lane of the loop has connections that wait for a place in its dispatcher.
+ * @brief Returns whether a lane of the loop has connections or waiters that wait for a place in its dispatcher.
  *
  * @param[in] loop the loop, the caller is its thread
  * @param[in] lane the lane

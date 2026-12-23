@@ -706,30 +706,119 @@ void event_loop_unpark (EventLoop *loop, struct HttpConnection *connection) {
 
 }
 
-bool event_loop_lane_has_parked (const EventLoop *loop, const unsigned int lane) {
+static bool event_loop_lane_is_awaited (const EventLane *lane) {
 
-	return loop->lanes[lane].parked_head != NULL;
+	return lane->parked_head || lane->waiters_head;
 
 }
 
-// the parked connections of a lane take the places of its dispatcher in the order that they arrived
+bool event_loop_lane_has_parked (const EventLoop *loop, const unsigned int lane) {
+
+	return event_loop_lane_is_awaited (&loop->lanes[lane]);
+
+}
+
+void event_loop_waiter_add (EventLoop *loop, EventWaiter *waiter) {
+
+	if (!waiter->waiting) {
+		EventLane *lane = &loop->lanes[waiter->lane];
+
+		waiter->waiting = true;
+		waiter->next = NULL;
+
+		if (lane->waiters_tail) lane->waiters_tail->next = waiter;
+		else lane->waiters_head = waiter;
+
+		lane->waiters_tail = waiter;
+
+		event_loop_parked_add (loop, waiter->lane);
+	}
+
+}
+
+// a waiter that found no place when its turn came goes back to the front, it keeps its turn
+static void event_loop_waiter_add_front (EventLoop *loop, EventWaiter *waiter) {
+
+	EventLane *lane = &loop->lanes[waiter->lane];
+
+	waiter->waiting = true;
+	waiter->next = lane->waiters_head;
+
+	lane->waiters_head = waiter;
+	if (!lane->waiters_tail) lane->waiters_tail = waiter;
+
+	event_loop_parked_add (loop, waiter->lane);
+
+}
+
+void event_loop_waiter_remove (EventLoop *loop, EventWaiter *waiter) {
+
+	if (waiter->waiting) {
+		EventLane *lane = &loop->lanes[waiter->lane];
+
+		EventWaiter *previous = NULL;
+		EventWaiter *current = lane->waiters_head;
+		while (current != waiter) {
+			previous = current;
+			current = current->next;
+		}
+
+		if (previous) previous->next = waiter->next;
+		else lane->waiters_head = waiter->next;
+
+		if (lane->waiters_tail == waiter) lane->waiters_tail = previous;
+
+		waiter->next = NULL;
+		waiter->waiting = false;
+
+		event_loop_parked_remove (loop, waiter->lane);
+	}
+
+}
+
+// gives a place to the first connection that is parked, returns false when another loop took it first
+static bool event_loop_lane_retry_connection (EventLoop *loop, EventLane *lane) {
+
+	HttpConnection *connection = lane->parked_head;
+
+	event_loop_unpark (loop, connection);
+
+	const bool placed = !http_connection_unpark (connection);
+	if (!placed) event_loop_park_front (loop, connection);
+
+	return placed;
+
+}
+
+// gives a place to the first waiter, returns false when another loop took it first
+static bool event_loop_lane_retry_waiter (EventLoop *loop, EventLane *lane) {
+
+	EventWaiter *waiter = lane->waiters_head;
+
+	event_loop_waiter_remove (loop, waiter);
+
+	const bool placed = !waiter->submit (waiter);
+	if (!placed) event_loop_waiter_add_front (loop, waiter);
+
+	return placed;
+
+}
+
+// what waits in a lane takes the places of its dispatcher in the order that it arrived, a connection and a waiter
+// in turns: the many jobs of one of them do not hold the other ones
 static void event_loop_lane_retry (EventLoop *loop, EventLane *lane) {
 
 	EventDispatcher *dispatcher = lane->dispatcher;
 
 	bool has_place = true;
 
-	while (lane->parked_head && has_place && !dispatcher->is_full (dispatcher)) {
-		HttpConnection *connection = lane->parked_head;
+	while (event_loop_lane_is_awaited (lane) && has_place && !dispatcher->is_full (dispatcher)) {
+		const bool waiter = lane->waiters_head && (lane->waiters_turn || !lane->parked_head);
 
-		event_loop_unpark (loop, connection);
+		has_place = waiter ?
+			event_loop_lane_retry_waiter (loop, lane) : event_loop_lane_retry_connection (loop, lane);
 
-		// another loop took the place first
-		if (http_connection_unpark (connection)) {
-			event_loop_park_front (loop, connection);
-
-			has_place = false;
-		}
+		if (has_place) lane->waiters_turn = !waiter;
 	}
 
 }
@@ -738,7 +827,7 @@ static void event_loop_lane_retry (EventLoop *loop, EventLane *lane) {
 static void event_loop_parked_retry (EventLoop *loop) {
 
 	for (unsigned int idx = 0; idx < loop->n_lanes; idx++) {
-		if (loop->lanes[idx].parked_head) event_loop_lane_retry (loop, &loop->lanes[idx]);
+		if (event_loop_lane_is_awaited (&loop->lanes[idx])) event_loop_lane_retry (loop, &loop->lanes[idx]);
 	}
 
 }
@@ -1405,7 +1494,7 @@ static void event_loop_ready_handle (EventLoop *loop, const int n_ready) {
 // the loop already told that it waits, so a place that is freed from now on wakes it up
 static bool event_loop_lane_has_place (const EventLane *lane) {
 
-	return lane->parked_head && !lane->dispatcher->is_full (lane->dispatcher);
+	return event_loop_lane_is_awaited (lane) && !lane->dispatcher->is_full (lane->dispatcher);
 
 }
 
