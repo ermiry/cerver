@@ -646,7 +646,10 @@ static void http2_stream_priority_apply (Http2Stream *stream) {
 	if (override->urgency) priority.urgency = override->priority.urgency;
 	if (override->incremental) priority.incremental = override->priority.incremental;
 
+	const u8 previous = stream->schedule.priority.urgency;
 	http2_scheduler_update (&connection->scheduler, &stream->schedule, &priority);
+
+	if (connection->loop) http2_loop_stream_urgency (stream, previous);
 
 }
 

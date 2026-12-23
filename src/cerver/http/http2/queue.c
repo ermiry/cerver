@@ -180,14 +180,14 @@ static size_t http2_queue_left (const size_t limit, const size_t used) {
 }
 
 size_t http2_queue_space (
-	const Http2Queue *queue, const Http2Bytes *stream, const size_t max_stream, const size_t max_total
+	const size_t total, const Http2Bytes *stream, const size_t max_stream, const size_t max_total
 ) {
 
 	const size_t used = http2_bytes_count (stream);
 
 	const size_t reserve = http2_queue_left (HTTP2_QUEUE_STREAM_RESERVE, used);
 	const size_t of_stream = http2_queue_left (max_stream, used);
-	const size_t of_total = http2_queue_left (max_total, queue->body);
+	const size_t of_total = http2_queue_left (max_total, total);
 
 	const size_t space = (of_total > reserve) ? of_total : reserve;
 

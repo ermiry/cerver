@@ -245,7 +245,7 @@ struct Http2Stream {
 	// no thread has its job anymore
 	bool job_ended;
 
-	// it is one of the streams that can send
+	// it is one of the streams that only have their end to send
 	bool sending;
 	struct Http2Stream *sending_next;
 
@@ -410,9 +410,10 @@ struct Http2Connection {
 	unsigned int requests;
 	EventTask task;
 
-	// protected by the mutex: what waits to be written, the streams that can send in their turns,
-	// the bytes of their data that were framed, and the threads that wait for a place in the queue
+	// protected by the mutex: what waits to be written, the bytes of the streams of each urgency, the streams that only
+	// have their end to send, the bytes of data that were framed, and the threads that wait for a place in the queue
 	Http2Queue queue;
+	size_t queued[HTTP2_PRIORITY_URGENCIES];
 	Http2Stream *sending_first;
 	Http2Stream *sending_last;
 	u64 framed;
@@ -582,6 +583,10 @@ CERVER_HIDDEN u8 http2_connection_send_word (
 CERVER_HIDDEN u8 http2_connection_send_goaway (Http2Connection *connection, const Http2Error error);
 
 CERVER_HIDDEN u8 http2_connection_send_settings (Http2Connection *connection);
+
+// the bytes that a stream of a loop has in the queue have another urgency: the ones that wait for a place look again
+// called with the mutex of the connection
+CERVER_HIDDEN void http2_loop_stream_urgency (Http2Stream *stream, const u8 previous);
 
 // the pool of the request is full and nothing waits for a place in it: the request is answered with its head, like one
 // of HTTP/1.1, and its body is not taken. It counts the request

@@ -36,7 +36,9 @@
 #include "cerver/http/http2/hpack.h"
 #include "cerver/http/http2/http2.h"
 #include "cerver/http/http2/internal.h"
+#include "cerver/http/http2/priority.h"
 #include "cerver/http/http2/queue.h"
+#include "cerver/http/http2/scheduler.h"
 #include "cerver/http/http2/stream.h"
 #include "cerver/http/routes/tree.h"
 
@@ -153,6 +155,67 @@ static double http2_loop_wait_time (const Http2Connection *connection, const Htt
 
 #pragma endregion
 
+#pragma region levels
+
+// called with the mutex of the connection; returns 0 on success, 1 without memory
+static u8 http2_loop_bytes_add (Http2Stream *stream, const void *data, const size_t length) {
+
+	Http2Connection *connection = stream->connection;
+
+	const u8 retval = http2_queue_stream_add (&connection->queue, &stream->queued, data, length);
+	if (!retval) connection->queued[stream->schedule.priority.urgency] += length;
+
+	return retval;
+
+}
+
+// called with the mutex of the connection
+static void http2_loop_bytes_clear (Http2Stream *stream) {
+
+	Http2Connection *connection = stream->connection;
+
+	connection->queued[stream->schedule.priority.urgency] -= http2_bytes_count (&stream->queued);
+	http2_queue_stream_clear (&connection->queue, &stream->queued);
+
+	if (connection->n_senders) (void) pthread_cond_broadcast (&connection->condition);
+
+}
+
+// the bytes of the queue that count for a stream: the less urgent ones leave after its own, so they do not take its
+// place, but all of them together are never more than twice the most bytes of the output
+// called with the mutex of the connection
+static size_t http2_loop_bytes_used (const Http2Stream *stream) {
+
+	const Http2Connection *connection = stream->connection;
+	const size_t max_output = connection->settings.max_output;
+
+	size_t used = 0;
+	for (unsigned int urgency = 0; urgency <= stream->schedule.priority.urgency; urgency++) {
+		used += connection->queued[urgency];
+	}
+
+	const size_t exceeded = (connection->queue.body > max_output) ? (connection->queue.body - max_output) : 0;
+
+	return (used > exceeded) ? used : exceeded;
+
+}
+
+void http2_loop_stream_urgency (Http2Stream *stream, const u8 previous) {
+
+	Http2Connection *connection = stream->connection;
+	const size_t count = http2_bytes_count (&stream->queued);
+
+	connection->queued[previous] -= count;
+	connection->queued[stream->schedule.priority.urgency] += count;
+
+	if (previous != stream->schedule.priority.urgency) {
+		if (connection->n_senders) (void) pthread_cond_broadcast (&connection->condition);
+	}
+
+}
+
+#pragma endregion
+
 #pragma region sending
 
 // called with the mutex of the connection
@@ -164,10 +227,12 @@ static bool http2_loop_stream_can_send (const Http2Stream *stream) {
 
 }
 
+// the streams that only have their end to send go first, in the order in which they got it: it takes no window, and
+// their data already left
 // called with the mutex of the connection
-static void http2_loop_sending_add (Http2Connection *connection, Http2Stream *stream) {
+static void http2_loop_ends_add (Http2Connection *connection, Http2Stream *stream) {
 
-	if (!stream->sending && http2_loop_stream_can_send (stream)) {
+	if (!stream->sending) {
 		stream->sending = true;
 		stream->sending_next = NULL;
 
@@ -180,7 +245,7 @@ static void http2_loop_sending_add (Http2Connection *connection, Http2Stream *st
 }
 
 // called with the mutex of the connection
-static void http2_loop_sending_unlink (Http2Connection *connection, Http2Stream *stream, Http2Stream *previous) {
+static void http2_loop_ends_unlink (Http2Connection *connection, Http2Stream *stream, Http2Stream *previous) {
 
 	if (previous) previous->sending_next = stream->sending_next;
 	else connection->sending_first = stream->sending_next;
@@ -193,7 +258,7 @@ static void http2_loop_sending_unlink (Http2Connection *connection, Http2Stream 
 }
 
 // called with the mutex of the connection
-static void http2_loop_sending_remove (Http2Connection *connection, Http2Stream *stream) {
+static void http2_loop_ends_remove (Http2Connection *connection, Http2Stream *stream) {
 
 	if (stream->sending) {
 		Http2Stream *previous = NULL;
@@ -203,25 +268,55 @@ static void http2_loop_sending_remove (Http2Connection *connection, Http2Stream 
 			current = current->sending_next;
 		}
 
-		http2_loop_sending_unlink (connection, stream, previous);
+		http2_loop_ends_unlink (connection, stream, previous);
 	}
 
 }
 
-// the stream whose turn it is, out of the list: without window in the connection, the next one that only has its end
+// called with the mutex of the connection
+static void http2_loop_sending_remove (Http2Connection *connection, Http2Stream *stream) {
+
+	http2_scheduler_remove (&connection->scheduler, &stream->schedule);
+	http2_loop_ends_remove (connection, stream);
+
+}
+
+// the stream is where its next frame leaves from, or in no place when it can not send
+// called with the mutex of the connection
+static void http2_loop_sending_update (Http2Connection *connection, Http2Stream *stream) {
+
+	const bool data = (http2_bytes_count (&stream->queued) > 0);
+	const bool sends = http2_loop_stream_can_send (stream);
+
+	if (sends && data) http2_scheduler_add (&connection->scheduler, &stream->schedule);
+	else http2_scheduler_remove (&connection->scheduler, &stream->schedule);
+
+	if (sends && !data) http2_loop_ends_add (connection, stream);
+
+}
+
+static Http2Stream *http2_loop_scheduled (Http2ScheduleEntry *entry) {
+
+	return (Http2Stream *) ((u8 *) entry - offsetof (Http2Stream, schedule));
+
+}
+
+// the stream whose turn it is; the ones that have data need the window of the connection
 // called with the mutex of the connection; returns NULL when none can send
 static Http2Stream *http2_connection_next_sender (Http2Connection *connection) {
 
-	Http2Stream *previous = NULL;
 	Http2Stream *stream = connection->sending_first;
 
-	const bool window = (connection->send_window > 0);
-	while (stream && !window && http2_bytes_count (&stream->queued)) {
-		previous = stream;
-		stream = stream->sending_next;
-	}
+	if (stream) http2_loop_ends_unlink (connection, stream, NULL);
 
-	if (stream) http2_loop_sending_unlink (connection, stream, previous);
+	else if (connection->send_window > 0) {
+		Http2ScheduleEntry *entry = http2_scheduler_next (&connection->scheduler);
+
+		if (entry) {
+			http2_scheduler_served (&connection->scheduler, entry);
+			stream = http2_loop_scheduled (entry);
+		}
+	}
 
 	return stream;
 
@@ -230,10 +325,7 @@ static Http2Stream *http2_connection_next_sender (Http2Connection *connection) {
 // called with the mutex of the connection
 static bool http2_connection_has_sender (const Http2Connection *connection) {
 
-	const Http2Stream *stream = connection->sending_first;
-	while (stream && (connection->send_window <= 0) && http2_bytes_count (&stream->queued)) stream = stream->sending_next;
-
-	return (stream != NULL);
+	return connection->sending_first || (connection->scheduler.n_queued && (connection->send_window > 0));
 
 }
 
@@ -247,8 +339,7 @@ static void http2_loop_windows_changed (Http2Connection *connection) {
 	for (unsigned int index = 0; index < size; index++) {
 		Http2Stream *stream = connection->streams[index];
 
-		if (stream && http2_loop_stream_can_send (stream)) http2_loop_sending_add (connection, stream);
-		else if (stream) http2_loop_sending_remove (connection, stream);
+		if (stream) http2_loop_sending_update (connection, stream);
 	}
 
 }
@@ -279,7 +370,7 @@ void http2_loop_stream_left (Http2Connection *connection, Http2Stream *stream) {
 
 	http2_loop_sending_remove (connection, stream);
 
-	http2_queue_stream_clear (&connection->queue, &stream->queued);
+	http2_loop_bytes_clear (stream);
 
 	http2_loop_trailers_delete (stream);
 
@@ -545,7 +636,7 @@ static size_t http2_loop_space_wait (Http2Stream *stream, const size_t wanted) {
 
 		else {
 			space = current ? wanted : http2_queue_space (
-				&connection->queue, &stream->queued,
+				http2_loop_bytes_used (stream), &stream->queued,
 				connection->settings.max_stream_output, connection->settings.max_output
 			);
 		}
@@ -577,7 +668,7 @@ static void http2_loop_queue_end (Http2Stream *stream) {
 	stream->ended = true;
 	stream->queued_end = true;
 
-	http2_loop_sending_add (stream->connection, stream);
+	http2_loop_sending_update (stream->connection, stream);
 
 }
 
@@ -591,12 +682,12 @@ static size_t http2_loop_queue_data (Http2Stream *stream, const u8 *bytes, const
 		const size_t space = http2_loop_space_wait (stream, length - sent);
 
 		if (space) {
-			if (http2_queue_stream_add (&connection->queue, &stream->queued, bytes + sent, space)) {
+			if (http2_loop_bytes_add (stream, bytes + sent, space)) {
 				(void) http2_loop_stop_sending (stream, ENOMEM);
 			}
 
 			else {
-				http2_loop_sending_add (connection, stream);
+				http2_loop_sending_update (connection, stream);
 				stream->send_queued = true;
 
 				sent += space;
@@ -831,6 +922,8 @@ static u8 http2_loop_fill_data (Http2Connection *connection, Http2Stream *stream
 	if (!retval) {
 		stream->send_window -= (i64) length;
 		connection->send_window -= (i64) length;
+		connection->queued[stream->schedule.priority.urgency] -= length;
+
 		http2_connection_updates_sent (connection, (u32) length);
 		connection->framed += length;
 
@@ -868,7 +961,7 @@ static u8 http2_loop_fill_stream (Http2Connection *connection, Http2Stream *stre
 	const u8 retval = (http2_bytes_count (&stream->queued) || !stream->queued_trailers) ?
 		http2_loop_fill_data (connection, stream) : http2_loop_fill_trailers (connection, stream);
 
-	if (!retval) http2_loop_sending_add (connection, stream);
+	if (!retval) http2_loop_sending_update (connection, stream);
 
 	http2_stream_release (stream);
 
