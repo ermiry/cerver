@@ -79,6 +79,13 @@ static const char *server_test_request_trailer = { "X-Checksum" };
 static const char *server_test_described_trailers = { "2|abc123|3|http" };
 static const char *server_test_described_plain = { "0||3|http" };
 
+// the same request over HTTP/1.1, with a chunked body and its trailers after the last chunk
+static const char *server_test_http1_described = {
+	"POST /described HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n"
+	"5\r\nshort\r\n0\r\nX-Checksum: abc123\r\nX-Pieces: 1\r\n\r\n"
+};
+static const char *server_test_http1_described_trailers = { "2|abc123|2|http" };
+
 // the bytes of a body that does not match its content-length
 #define SERVER_TEST_SHORT_BODY				5
 static const char *server_test_short_body = { "short" };
@@ -2137,6 +2144,19 @@ static void test_server_request_trailers (void) {
 	server_test_check_described (&client, 5, true, server_test_described_trailers);
 
 	http2_client_close (&client);
+
+	// the trailers of a chunked body of HTTP/1.1 reach the same handler
+	char buffer[SERVER_TEST_HTTP1_SIZE];
+	const char *body = NULL;
+
+	test_check_int_eq (
+		server_test_http1_read (
+			server->port, server_test_http1_described, strlen (server_test_http1_described_trailers), buffer, &body
+		), 200, NULL
+	);
+
+	test_check_ptr (body);
+	test_check_str_eq (body, server_test_http1_described_trailers, "the trailers of HTTP/1.1 did not reach the handler");
 
 	server_test_stop (server);
 
