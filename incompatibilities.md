@@ -3,6 +3,80 @@
 The changes of each version that can break code, binaries or peers built with the version before it, the newest first.
 Unlike `CHANGELOG.md`, which only has the current version, every entry stays here.
 
+## 2.1b-31 (from 2.1b-30)
+
+HTTP/2 without its bridge (`roadmap.md` §4.9.3, the first of the three betas of F9b): the request of a stream is not
+written as one of HTTP/1.1 anymore, nor its response read back from the bytes of one. Its fields go from HPACK to
+the request that a handler reads, and its response leaves from its status and its headers. A handler sees the same
+request in both protocols. What changes for code of the 2.1b-30:
+
+- **`cerver/http/http2/bridge.h` is gone,** with everything that it declared: `Http2RequestWriter` and the
+  `http2_request_writer_* ()` functions, `Http2ResponseReader`, `Http2ResponseSink` and the
+  `http2_response_reader_* ()` functions, `Http2BridgeError`, `HTTP2_BRIDGE_ERROR_MAP`,
+  `http2_bridge_error_to_string ()` and `http2_bridge_error_description ()`. `cerver/http/http.h` does not include
+  it. The 19 functions that leave the library were all public: the 10 of the writer, the 7 of the reader and the 2
+  of its errors. Nothing replaces them in the API: the reader of the responses of HTTP/1.1 is a part of the client
+  of requests.
+- **The library exports 15 symbols only for its own tests,** without a public header, that an application must not
+  use and that can change in any version: the 6 `http_request_client_reader_* ()`; `http2_request_init ()`,
+  `_release ()`, `_field ()`, `_head_end ()`, `_data ()`, `_end ()`, `http2_request_buffer_append ()` and
+  `http2_request_error_to_string ()` (not the `http2_request_fields_* ()` of `http2/headers.h`, that are public);
+  and `http_access_rejected_method ()`.
+- **`Http2Settings::max_request_size` and `HTTP2_DEFAULT_MAX_REQUEST_SIZE` are gone;** `Http2Settings` is smaller.
+  The limit of the body of a request of HTTP/2 is the one of its endpoint, like in HTTP/1.1
+  (`http_endpoint_set_max_body_size ()`, or the one of the cerver), and it is known with the head of the request:
+  a request whose `content-length` is over it is answered with 413 before any of its data is kept. A body that is
+  kept in memory for its handler takes 2^24 bytes at most whatever that limit says, the value that
+  `max_request_size` had by default; a larger one is answered with a 413 without a body, and it is for a handler
+  that reads it by pieces.
+- **A response that is complete before its request resets its stream with `NO_ERROR`** (RFC 9113 section 8.1) once
+  it was sent, and the stream gives its place back: a client that was still sending the body of a request that was
+  answered (a 413, a 401, a 404, a handler that did not read all of it) gets its response and then that
+  `RST_STREAM`. Before, the stream kept its place until its client ended it.
+- **The table of HPACK of a client takes the size of `Http2Settings::header_table_size`** once the client
+  acknowledged the settings of the cerver. Before, the decoder of a connection kept the 4096 bytes of the protocol
+  whatever that setting said: a client that used a larger table that the cerver had announced got a
+  `COMPRESSION_ERROR`. With a smaller one, a client has to start its next block with the table size update
+  (RFC 7541 section 4.2), and one that does not gets that error. Nothing changes with the default value.
+- **The extended CONNECT of a WebSocket has no `Sec-WebSocket-Key` in its request** (RFC 8441 section 5: a stream
+  has none). The request that `on_upgrade ()` gets still has the method GET and the `Upgrade` and `Connection`
+  headers of an upgrade. The data that a client sends before the WebSocket of its stream started (while its
+  `on_open ()` runs) waits up to the window of a stream, and that window goes back when the WebSocket takes the data:
+  before, up to `Http2Settings::max_request_size` waited.
+- **The time of a request of HTTP/2 starts with its stream,** in its line of the log and in the stats of its route:
+  it has the time that its body took to arrive and the one that the request waited for a thread. Before, it started
+  when its thread took the request, already whole.
+- **A request of HTTP/2 whose method is not one that cerver knows is answered with 400,** like before, and the
+  version that its handler can ask for is 2: nothing in a request of a stream says HTTP/1.1 anymore.
+- **New: the body of a request read by pieces.** `http_endpoint_set_body_streaming ()` and
+  `http_group_set_body_streaming ()` (`HTTP_ROUTE_SETTING_BODY_STREAMING`, `body_streaming` in the settings of a
+  route, that grow), `http_request_body_read ()` and `http_request_body_is_streaming ()`. The handler of such an
+  endpoint runs when the headers of the request are complete and reads the body while it arrives; in HTTP/2 the
+  window of its stream goes back to its client with what the handler reads. The max body size of the endpoint is
+  the limit of what it reads (`EFBIG`), and a handler that returns without an answer after an error of the body is
+  answered by cerver (413, 400 or 408). In HTTP/1.1 it needs a cerver whose connections have a thread
+  (`CERVER_HANDLER_TYPE_THREADS`): in an event loop the setting is ignored and the request keeps its body, and
+  `http_request_body_is_streaming ()` says which one it is. A handler of HTTP/1.1 that answers before it read the
+  body to its end closes its connection after the response, that says it (`Connection: close`), whatever the
+  response is (a 304, a 204, one that the handler compiled): the bytes of a body that was not read are never the
+  next request of the connection. The time of a request is the one of each read: a body has no total time, and a
+  slow client keeps its handler for as long as it sends (see the warning of `http_endpoint_set_body_streaming ()`).
+  A cerver that stops gives such a handler the time of its drain (`cerver_set_drain_timeout ()`) to get its body:
+  once it is over, the read fails with `ECANCELED` in a quarter of a second, and the cerver does not wait for the
+  time of a request. Over HTTP/2, a request with `Expect: 100-continue` to such an endpoint gets its interim `100`
+  response.
+- **New: the trailers of a request reach its handler,** `http_request_get_trailer ()` and
+  `http_request_get_trailers_count ()`, in both protocols (the fields after the last chunk of a chunked body, and
+  the header block that ends a stream). Before they were checked and dropped. Trailers that do not fit in a list
+  of headers (2^14 bytes, 256 fields) are dropped whole.
+- **New:** `http_request_get_protocol_version ()` with `HttpProtocolVersion`, and `http_request_get_scheme ()`.
+- **`HttpReceive` and `HttpRequest` grow:** `HttpReceive::message` (`HttpReceiveMessage`), `detached_next`,
+  `trailers`, `trailers_dropped`, `body_streaming`, `body_error` and `source` (`HttpReceiveSource`);
+  `HttpRequest::version`, `scheme`, `trailers` and `receive`; and `HttpCerver::drain_expired`, that only cerver
+  writes. `HttpRouteSettings` has `body_streaming`, so `HttpEndpoint` and `HttpGroup`, that have one, grow too, and
+  the fields after it move. Code that is built with the headers of the 2.1b-30 and reads their fields has to be built
+  again.
+
 ## 2.1b-30 (from 2.1b-29)
 
 The listeners of the Release 1.9.6 with their own TLS, and what a web cerver needs to only serve https. Nothing
