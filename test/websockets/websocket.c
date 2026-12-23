@@ -27,6 +27,8 @@ int main (int argc, char **argv) {
 
 	web_socket_tests_deflate ();
 
+	web_socket_tests_events ();
+
 	web_socket_tests_server ();
 
 	web_socket_tests_client ();
