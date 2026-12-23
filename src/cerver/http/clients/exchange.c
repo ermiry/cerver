@@ -13,16 +13,13 @@
 
 #include "cerver/http/clients/client.h"
 #include "cerver/http/clients/internal.h"
+#include "cerver/http/clients/reader.h"
 #include "cerver/http/headers/fields.h"
-#include "cerver/http/http2/bridge.h"
 #include "cerver/http/requests/method.h"
 #include "cerver/http/requests/url.h"
 
 // the bytes of the request line, the Host, the length and the end of the head, without the headers of the request
 #define HTTP_REQUEST_CLIENT_HEAD_SIZE				(HTTP_URL_TARGET_SIZE + HTTP_REQUEST_CLIENT_AUTHORITY_SIZE + 128)
-
-// the first status that is not interim
-#define HTTP_REQUEST_CLIENT_STATUS_FINAL			200
 
 #define HTTP_REQUEST_CLIENT_REQUEST_LINE_FORMAT		"%s %s HTTP/1.1\r\nHost: %s\r\n"
 #define HTTP_REQUEST_CLIENT_LENGTH_FORMAT			"Content-Length: %zu\r\n"
@@ -184,11 +181,11 @@ static int http_request_client_on_end (void *data) {
 
 // a response that ends with its connection is complete at its end
 static void http_request_client_response_ended (
-	Http2ResponseReader *reader, HttpRequestClientResponse *response, const HttpRequestClientError error
+	HttpRequestClientReader *reader, HttpRequestClientResponse *response, const HttpRequestClientError error
 ) {
 
 	if (!response->complete && (error == HTTP_REQUEST_CLIENT_ERROR_RECEIVE)) {
-		(void) http2_response_reader_finish (reader);
+		(void) http_request_client_reader_finish (reader);
 	}
 
 	if (!response->complete && (response->error == HTTP_REQUEST_CLIENT_ERROR_NONE)) response->error = error;
@@ -198,7 +195,7 @@ static void http_request_client_response_ended (
 // reads the response until it is complete, it fails or its connection ends
 // returns true when the connection can take another request
 static bool http_request_client_response_read (
-	HttpRequestClientConnection *connection, Http2ResponseReader *reader,
+	HttpRequestClientConnection *connection, HttpRequestClientReader *reader,
 	HttpRequestClientResponse *response, const struct timespec *deadline
 ) {
 
@@ -217,7 +214,7 @@ static bool http_request_client_response_read (
 			usable = false;
 		}
 
-		else if (http2_response_reader_feed (reader, (const char *) buffer, read) != HTTP2_BRIDGE_ERROR_NONE) {
+		else if (http_request_client_reader_feed (reader, (const char *) buffer, read) != HTTP_REQUEST_CLIENT_READER_ERROR_NONE) {
 			if (response->error == HTTP_REQUEST_CLIENT_ERROR_NONE) response->error = HTTP_REQUEST_CLIENT_ERROR_RESPONSE;
 			reading = false;
 			usable = false;
@@ -251,12 +248,12 @@ bool http_request_client_exchange (
 
 	HttpRequestClientExchange exchange = { response, false };
 
-	const Http2ResponseSink sink = {
+	const HttpRequestClientSink sink = {
 		&exchange, http_request_client_on_head, http_request_client_on_data, http_request_client_on_trailers,
 		http_request_client_on_end
 	};
 
-	Http2ResponseReader *reader = http2_response_reader_create (&sink, request->method == REQUEST_METHOD_HEAD);
+	HttpRequestClientReader *reader = http_request_client_reader_create (&sink, request->method == REQUEST_METHOD_HEAD);
 
 	bool usable = false;
 
@@ -269,7 +266,7 @@ bool http_request_client_exchange (
 	// a body that ended with its connection leaves nothing to use again
 	else usable = http_request_client_response_read (connection, reader, response, deadline);
 
-	http2_response_reader_delete (reader);
+	http_request_client_reader_delete (reader);
 
 	return usable && http_request_client_keeps (response);
 
