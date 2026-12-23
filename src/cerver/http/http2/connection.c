@@ -4329,6 +4329,58 @@ void http2_connection_drain (Http2Connection *connection, const double now) {
 
 }
 
+// the requests that the pool will not take are refused, and their client can send them again
+static void http2_connection_refuse_pending (Http2Connection *connection) {
+
+	bool next = true;
+	while (next) {
+		(void) pthread_mutex_lock (&connection->mutex);
+
+		Http2Stream *stream = connection->pending_first;
+		if (stream) {
+			connection->pending_first = stream->pending_next;
+			if (!connection->pending_first) connection->pending_last = NULL;
+			stream->pending_next = NULL;
+		}
+
+		(void) pthread_mutex_unlock (&connection->mutex);
+
+		if (stream) http2_stream_rejected (stream);
+		next = (stream != NULL);
+	}
+
+}
+
+// the requests that did not arrive complete are refused too: no thread has them
+static void http2_connection_refuse_receiving (Http2Connection *connection) {
+
+	const unsigned int size = connection->settings.max_concurrent_streams;
+	for (unsigned int index = 0; index < size; index++) {
+		u32 refused = 0;
+
+		(void) pthread_mutex_lock (&connection->mutex);
+
+		Http2Stream *stream = connection->streams[index];
+		if (stream && !stream->dispatched) {
+			refused = stream->id;
+
+			http2_stream_cancel (connection, stream);
+			http2_connection_remember_reset (connection, refused);
+		}
+
+		(void) pthread_mutex_unlock (&connection->mutex);
+
+		if (refused) {
+			CERVER_STATS_ADD (connection->server->stats.n_refused_streams, 1);
+
+			(void) http2_connection_send_word (
+				connection, HTTP2_FRAME_TYPE_RST_STREAM, refused, HTTP2_ERROR_REFUSED_STREAM
+			);
+		}
+	}
+
+}
+
 // a request of the connection still has to arrive
 // called with the mutex of the connection
 static bool http2_connection_is_receiving (const Http2Connection *connection) {
@@ -4406,6 +4458,11 @@ static bool http2_connection_tick (Http2Connection *connection) {
 
 	// the requests that the pool did not take are given again
 	http2_connection_pump (connection);
+
+	if (http2_connection_is_rejecting (connection)) {
+		http2_connection_refuse_pending (connection);
+		http2_connection_refuse_receiving (connection);
+	}
 
 	http2_connection_check_busy (connection);
 
