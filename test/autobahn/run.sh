@@ -9,13 +9,16 @@ REPORTS=${REPORTS:-autobahn-reports}
 MODES=(${MODES:-server client})
 HANDLER=${HANDLER:-threads}
 SCHEME=${SCHEME:-ws}
+TRANSPORT=${TRANSPORT:-http1}
 NETWORK=${NETWORK:-cerver-autobahn}
 WAIT_SECONDS=${WAIT_SECONDS:-60}
 CERTIFICATES=${CERTIFICATES:-autobahn-certificates}
 
 AUTOBAHN_PORT=9001
+RELAY_PORT=9002
 SERVER=cerver-autobahn-server
 FUZZER=cerver-autobahn-fuzzer
+RELAY=cerver-autobahn-relay
 
 TAG=test
 if [ -n "$SANITIZER" ]; then
@@ -35,6 +38,17 @@ if [ "$SCHEME" = "wss" ]; then
 	CLIENT_TLS=(-e TLS_AUTHORITY=/certificates/authority.pem)
 fi
 
+SERVER_HTTP2=()
+if [ "$TRANSPORT" = "h2" ]; then
+	if [ "$SCHEME" != "ws" ] || [ "${MODES[*]}" != "server" ]; then
+		echo "TRANSPORT=h2 only runs the server over ws: MODES=server SCHEME=ws"
+		exit 1
+	fi
+
+	SUFFIX="-h2"
+	SERVER_HTTP2=(-e CERVER_TEST_HTTP2=1)
+fi
+
 if [ "$BUILD" -ne 0 ]; then
 	echo "Building $IMAGE..."
 	$DOCKER build -t "$IMAGE" --build-arg SANITIZER="$SANITIZER" -f Dockerfile.test . || exit 1
@@ -49,7 +63,7 @@ RUN_FLAGS=(
 )
 
 cleanup () {
-	$DOCKER rm -f "$SERVER" "$FUZZER" > /dev/null 2>&1
+	$DOCKER rm -f "$SERVER" "$FUZZER" "$RELAY" > /dev/null 2>&1
 	$DOCKER network rm "$NETWORK" > /dev/null 2>&1
 }
 
@@ -62,9 +76,9 @@ certificates_create () {
 }
 
 wait_listening () {
-	local container=$1
+	local container=$1 port=${2:-$AUTOBAHN_PORT}
 	local port_hex
-	port_hex=$(printf '%04X' "$AUTOBAHN_PORT")
+	port_hex=$(printf '%04X' "$port")
 	for _ in $(seq 1 "$WAIT_SECONDS"); do
 		if $DOCKER exec "$container" grep -q ":$port_hex 00000000:0000 0A" /proc/net/tcp 2> /dev/null; then
 			return 0
@@ -81,14 +95,32 @@ fuzzer_report () {
 	(sudo -n dmesg 2> /dev/null || dmesg 2> /dev/null) | grep -i "out of memory\|killed process\|oom-kill" | tail -n 8
 }
 
+# the fuzzer only speaks HTTP/1.1: a relay opens each one of its WebSockets over a stream of HTTP/2 and copies their bytes
+relay_start () {
+	$DOCKER run -d --name "$RELAY" --network "$NETWORK" --network-alias relay \
+		-v "$(pwd)/test/autobahn:/config:ro" \
+		"$IMAGE" python3 /config/relay.py --listen "$RELAY_PORT" --host cerver --port "$AUTOBAHN_PORT" > /dev/null || return 1
+
+	wait_listening "$RELAY" "$RELAY_PORT" || { $DOCKER logs "$RELAY" | tail -n 64; return 1; }
+}
+
+relay_stop () {
+	$DOCKER logs "$RELAY" > "$REPORTS/server-relay.log" 2>&1
+	$DOCKER rm -f "$RELAY" > /dev/null
+}
+
 run_server () {
-	echo "Autobahn fuzzingclient against the server of cerver with $HANDLER ($SCHEME)..."
+	echo "Autobahn fuzzingclient against the server of cerver with $HANDLER ($SCHEME, $TRANSPORT)..."
 
 	$DOCKER run -d --name "$SERVER" --network-alias cerver "${RUN_FLAGS[@]}" "${CERTIFICATES_VOLUME[@]}" \
-		-e CERVER_TEST_ADDRESS=0.0.0.0 -e CERVER_TEST_HANDLER="$HANDLER" "${SERVER_TLS[@]}" -w /opt/cerver/test/web \
+		-e CERVER_TEST_ADDRESS=0.0.0.0 -e CERVER_TEST_HANDLER="$HANDLER" "${SERVER_TLS[@]}" "${SERVER_HTTP2[@]}" -w /opt/cerver/test/web \
 		"$IMAGE" ../bin/web/autobahn > /dev/null || return 1
 
 	wait_listening "$SERVER" || { $DOCKER logs "$SERVER" | tail -n 64; return 1; }
+
+	if [ "$TRANSPORT" = "h2" ]; then
+		relay_start || return 1
+	fi
 
 	$DOCKER run --name "$FUZZER" --platform linux/amd64 --network "$NETWORK" \
 		-v "$(pwd)/test/autobahn:/config" -v "$(pwd)/$REPORTS:/reports" \
@@ -100,6 +132,10 @@ run_server () {
 	fi
 
 	$DOCKER rm -f "$FUZZER" > /dev/null
+
+	if [ "$TRANSPORT" = "h2" ]; then
+		relay_stop
+	fi
 
 	$DOCKER stop -t 30 "$SERVER" > /dev/null
 	local status
