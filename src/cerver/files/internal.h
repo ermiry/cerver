@@ -117,6 +117,9 @@ u8 file_receive_actual (
  * @retval 0 the whole file was saved
  * @retval 1 every name already existed, or the file could not be opened, written or received; a file that was
  * opened is removed, and a file that existed is left as it was
+ * @warning A file that fails with bytes still to come, also one that no name could be opened for, ends its
+ * connection with connection_drop_request (), and what the connection already received is discarded: those bytes
+ * would be read as packets.
  * @since 1.9.5
  */
 CERVER_HIDDEN u8 file_receive_unique (
