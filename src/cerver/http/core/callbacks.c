@@ -281,6 +281,21 @@ static void http_receive_close_url (HttpReceive *http_receive) {
 
 }
 
+HttpReceiveVerdict http_receive_url_save (
+	HttpReceive *http_receive, const char *url, const size_t length
+) {
+
+	const size_t max_url_size = http_receive->http_cerver->max_url_size;
+	if (max_url_size && (length > max_url_size)) return HTTP_RECEIVE_VERDICT_URL_TOO_LONG;
+
+	if (http_receive_buffer_append (&http_receive->url_buffer, url, length)) return HTTP_RECEIVE_VERDICT_FAILED;
+
+	http_receive_close_url (http_receive);
+
+	return HTTP_RECEIVE_VERDICT_NONE;
+
+}
+
 // these headers must appear only once (RFC 9110 section 5.3, RFC 6455 section 11.3)
 static inline bool http_header_is_unique (const http_header type) {
 
@@ -656,6 +671,14 @@ static int http_request_body_append (
 	return request->body ?
 		str_append_bytes (request->body, at, length) :
 		http_request_body_create (http_receive, at, length);
+
+}
+
+int http_receive_body_save (
+	HttpReceive *http_receive, const char *at, const size_t length
+) {
+
+	return http_request_body_append (http_receive, at, length);
 
 }
 

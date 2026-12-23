@@ -719,6 +719,21 @@ CERVER_HIDDEN HttpReceiveVerdict http_receive_header_save (
 
 /**
  * @internal
+ * @brief Saves the complete url of a request that did not come in the pieces of a parser, against the limit of
+ * the url of its cerver, and splits it into the path and the query of the request. It sends nothing.
+ *
+ * @param[in,out] http_receive the receive
+ * @param[in] url the target of the request, with its query
+ * @param[in] length the length of the url
+ * @return what rejects the request, #HTTP_RECEIVE_VERDICT_NONE when the url was saved
+ * @since 2.1b-31
+ */
+CERVER_HIDDEN HttpReceiveVerdict http_receive_url_save (
+	HttpReceive *http_receive, const char *url, const size_t length
+);
+
+/**
+ * @internal
  * @brief Adds bytes to the body of the request, against its limit. It sends nothing.
  *
  * @param[in,out] http_receive the receive
@@ -727,6 +742,57 @@ CERVER_HIDDEN HttpReceiveVerdict http_receive_header_save (
  * @since 2.1b-31
  */
 CERVER_HIDDEN HttpReceiveVerdict http_receive_body_count (HttpReceive *http_receive, const size_t length);
+
+/**
+ * @internal
+ * @brief Adds bytes to the body that the request keeps for its handler, that it creates with the first ones.
+ * They are not counted against the limit of the body, that is http_receive_body_count ().
+ *
+ * @param[in,out] http_receive the receive
+ * @param[in] at the bytes
+ * @param[in] length the number of bytes
+ * @return 0 on success, 1 without memory
+ * @since 2.1b-31
+ */
+CERVER_HIDDEN int http_receive_body_save (
+	HttpReceive *http_receive, const char *at, const size_t length
+);
+
+/**
+ * @internal
+ * @brief Returns whether the body of the request is made of parts (its Content-Type is a multipart one).
+ *
+ * @param[in] http_receive the receive, with the headers of its request complete
+ * @return true for a request with parts
+ * @since 2.1b-31
+ */
+CERVER_HIDDEN bool http_receive_has_parts (const HttpReceive *http_receive);
+
+/**
+ * @internal
+ * @brief Gives bytes of the body of a request with parts to its parser, after the headers of the request were
+ * authorized; the request is rejected with a 400 when they are not valid parts, or by what a part exceeds.
+ * They are not counted against the limit of the body.
+ *
+ * @param[in,out] http_receive the receive
+ * @param[in] at the bytes
+ * @param[in] length the number of bytes
+ * @return 0 on success, 1 when the request was rejected
+ * @since 2.1b-31
+ */
+CERVER_HIDDEN int http_receive_parts_execute (
+	HttpReceive *http_receive, const char *at, const size_t length
+);
+
+/**
+ * @internal
+ * @brief Handles a request whose body is complete and that was not read by a parser of HTTP/1.x, like the one of
+ * a stream of HTTP/2: what its connection does after it is decided and its handler answers it.
+ *
+ * @param[in,out] http_receive the receive, after http_receive_headers_authorize ()
+ * @since 2.1b-31
+ */
+CERVER_HIDDEN void http_receive_message_complete (HttpReceive *http_receive);
 
 /**
  * @internal

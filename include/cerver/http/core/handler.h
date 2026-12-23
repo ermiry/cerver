@@ -449,6 +449,14 @@ struct _HttpReceive {
 	size_t part_header_size;
 
 	/**
+	 * @brief The next receive of the ones that a connection of HTTP/2 deletes later, the ones of the streams that
+	 * no thread handled. Only cerver reads it.
+	 *
+	 * @since 2.1b-31
+	 */
+	struct _HttpReceive *detached_next;
+
+	/**
 	 * @brief What the request says of itself, set when its head is complete; a value of each request.
 	 *
 	 * @since 2.1b-31

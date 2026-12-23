@@ -305,6 +305,7 @@ static void http_receive_init (HttpReceive *http_receive) {
 		http_receive->n_requests = 0;
 
 		http_receive->http2 = NULL;
+		http_receive->detached_next = NULL;
 
 		http_receive_request_init (http_receive);
 	}
@@ -1670,6 +1671,14 @@ static int http_receive_handle_expect_continue (HttpReceive *http_receive) {
 
 }
 
+bool http_receive_has_parts (const HttpReceive *http_receive) {
+
+	const String *content_type = http_receive->request->headers[HTTP_HEADER_CONTENT_TYPE];
+
+	return content_type && is_multipart (content_type->str);
+
+}
+
 // prepares the multi-part parser of an authenticated request to a route
 // returns 0 on success, 1 if the request was rejected
 static int http_receive_handle_headers_multi_part (HttpReceive *http_receive) {
@@ -2449,6 +2458,17 @@ bool http_receive_keeps_connection (HttpReceive *http_receive) {
 	}
 
 	return http_receive->keep_alive;
+
+}
+
+void http_receive_message_complete (HttpReceive *http_receive) {
+
+	http_receive->receive_status = HTTP_RECEIVE_STATUS_COMPLETED;
+	http_receive->stage = HTTP_STAGE_HANDLER;
+
+	http_receive_keep_alive_decide (http_receive);
+
+	http_receive_dispatch (http_receive);
 
 }
 

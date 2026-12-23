@@ -40,6 +40,7 @@
 #include "cerver/http/http2/hpack.h"
 #include "cerver/http/http2/http2.h"
 #include "cerver/http/http2/internal.h"
+#include "cerver/http/http2/request.h"
 #include "cerver/http/http2/stream.h"
 #include "cerver/http/websockets/internal.h"
 
@@ -163,8 +164,24 @@ struct Http2Stream {
 	// when its request started, for its timeout
 	double started;
 
-	// the request of the stream, written by the thread of the connection until it is dispatched
-	Http2RequestWriter *writer;
+	// the request of the stream: its receive is filled by the thread of the connection until the request is
+	// dispatched, and from then on it belongs to the thread that handles it, that deletes it
+	HttpReceive *receive;
+	Http2Request request;
+
+	// what rejects the request, found by the thread of the connection and answered by the one that handles it
+	HttpReceiveVerdict verdict;
+
+	// the bytes that the body of the request can have, and the ones of the frames of the request so far
+	size_t max_body_size;
+	u64 received;
+
+	// the body of a request with parts, as it arrived: the thread that handles the request parses it
+	Http2RequestBuffer parts;
+	bool has_parts;
+
+	// the data of the stream is not kept anymore: its request was answered or it has no handler to read it
+	bool discards;
 
 	// the response of the stream, used only by the thread that handles its request:
 	// the frames that wait to leave, its final head, the length that the head said and what left of its body
@@ -288,6 +305,9 @@ struct Http2Connection {
 
 	// how the responses of its streams reach its socket
 	const Http2Transport *transport;
+
+	// the receives of the streams that no thread handled, deleted by the thread of the connection without its mutex
+	HttpReceive *detached;
 
 };
 
@@ -659,8 +679,16 @@ static Http2Stream *http2_stream_create (Http2Connection *connection, const u32 
 		stream->references = 1;
 		stream->started = http2_time ();
 
-		stream->writer = http2_request_writer_create (connection->settings.max_header_list_size);
-		if (!stream->writer) {
+		stream->verdict = HTTP_RECEIVE_VERDICT_NONE;
+
+		stream->receive = http_receive_create (connection->cr);
+		if (stream->receive) {
+			stream->receive->http2 = stream;
+
+			http2_request_init (&stream->request, stream->receive, connection->settings.max_header_list_size);
+		}
+
+		else {
 			free (stream);
 			stream = NULL;
 		}
@@ -672,10 +700,51 @@ static Http2Stream *http2_stream_create (Http2Connection *connection, const u32 
 
 }
 
+// the receive of a stream that no thread handled waits to be deleted without the mutex of the connection:
+// its request can have data of the application and files to delete
+// called with the mutex of the connection
+static void http2_connection_detach (Http2Connection *connection, Http2Stream *stream) {
+
+	HttpReceive *receive = stream->receive;
+	if (receive) {
+		stream->receive = NULL;
+
+		receive->http2 = NULL;
+		receive->detached_next = connection->detached;
+		connection->detached = receive;
+	}
+
+}
+
+// deletes the receives that were detached; called without the mutex of the connection
+static void http2_connection_detached_delete (Http2Connection *connection) {
+
+	(void) pthread_mutex_lock (&connection->mutex);
+
+	HttpReceive *receive = connection->detached;
+	connection->detached = NULL;
+
+	(void) pthread_mutex_unlock (&connection->mutex);
+
+	while (receive) {
+		HttpReceive *next = receive->detached_next;
+
+		http_receive_delete (receive);
+
+		receive = next;
+	}
+
+}
+
+// called with the mutex of the connection
 static void http2_stream_delete (Http2Stream *stream) {
 
-	http2_request_writer_delete (stream->writer);
+	// the thread that handles a request takes its receive: one that is still here was never handled
+	http2_connection_detach (stream->connection, stream);
 
+	http2_request_release (&stream->request);
+
+	free (stream->parts.bytes);
 	free (stream->tunnel_bytes);
 	(void) pthread_mutex_destroy (&stream->tunnel_mutex);
 
@@ -1196,10 +1265,10 @@ static bool http2_connection_block_append (
 typedef struct Http2BlockFields {
 
 	// the request of a new stream, NULL for the trailers of one and for a block that is only decoded
-	Http2RequestWriter *writer;
+	Http2Request *request;
 	bool trailers;
 
-	Http2BridgeError writer_error;
+	Http2RequestError request_error;
 	Http2FieldsError trailers_error;
 
 } Http2BlockFields;
@@ -1209,8 +1278,8 @@ static int http2_connection_block_field (void *data, const Http2HpackField *fiel
 
 	Http2BlockFields *fields = (Http2BlockFields *) data;
 
-	if (fields->writer && (fields->writer_error == HTTP2_BRIDGE_ERROR_NONE)) {
-		fields->writer_error = http2_request_writer_field (fields->writer, field);
+	if (fields->request && (fields->request_error == HTTP2_REQUEST_ERROR_NONE)) {
+		fields->request_error = http2_request_field (fields->request, field);
 	}
 
 	else if (fields->trailers && (fields->trailers_error == HTTP2_FIELDS_ERROR_NONE)) {
@@ -1227,11 +1296,44 @@ static void http2_connection_request_end (
 	Http2Connection *connection, Http2Actions *actions, Http2Stream *stream
 ) {
 
-	if (http2_request_writer_end (stream->writer) != HTTP2_BRIDGE_ERROR_NONE) {
+	// a request that was rejected before its end is already with the thread that answers it,
+	// and the rest of it was not counted
+	if (stream->dispatched) return;
+
+	if (http2_request_end (&stream->request) != HTTP2_REQUEST_ERROR_NONE) {
 		http2_actions_reset (connection, actions, stream, stream->id, HTTP2_ERROR_PROTOCOL_ERROR);
 	}
 
 	else http2_actions_dispatch (connection, actions, stream);
+
+}
+
+// the head of a request that is valid is complete: its route and the limit of its body are known before its data
+// arrives, only with CPU, and a request that something rejects is answered without waiting for the rest of it
+// called with the mutex of the connection
+static void http2_connection_request_select (
+	Http2Connection *connection, Http2Actions *actions, Http2Stream *stream
+) {
+
+	HttpReceive *receive = stream->receive;
+
+	// the upgrade of a WebSocket is complete with its head, and its stream goes on
+	stream->tunnel = stream->request.tunnel;
+
+	stream->received = stream->request.head_size;
+
+	stream->verdict = stream->request.verdict;
+	if (stream->verdict == HTTP_RECEIVE_VERDICT_NONE) stream->verdict = http_receive_head_select (receive);
+
+	stream->max_body_size = receive->max_body_size;
+
+	// a request without an endpoint never saves its body, and one with parts is parsed by the thread that handles it
+	stream->discards = (stream->verdict != HTTP_RECEIVE_VERDICT_NONE) || !receive->endpoint;
+	stream->has_parts = !stream->discards && http_receive_has_parts (receive);
+
+	if (connection->block_end_stream || stream->tunnel) http2_connection_request_end (connection, actions, stream);
+
+	else if (stream->verdict != HTTP_RECEIVE_VERDICT_NONE) http2_actions_dispatch (connection, actions, stream);
 
 }
 
@@ -1242,32 +1344,29 @@ static void http2_connection_request_head (
 	Http2Stream *stream, const Http2BlockFields *fields
 ) {
 
-	Http2BridgeError error = fields->writer_error;
-	if (error == HTTP2_BRIDGE_ERROR_NONE) {
-		error = http2_request_writer_head_end (stream->writer, connection->block_end_stream);
+	Http2RequestError error = fields->request_error;
+	if (error == HTTP2_REQUEST_ERROR_NONE) {
+		error = http2_request_head_end (&stream->request, connection->block_end_stream);
 	}
 
 	switch (error) {
-		case HTTP2_BRIDGE_ERROR_NONE: {
-			// the upgrade of a WebSocket is complete with its head, and its stream goes on
-			stream->tunnel = http2_request_writer_is_tunnel (stream->writer);
-
+		case HTTP2_REQUEST_ERROR_NONE: {
 			if (connection->block_invalid) {
 				http2_actions_reset (connection, actions, stream, stream->id, HTTP2_ERROR_PROTOCOL_ERROR);
 			}
 
-			else if (connection->block_end_stream || stream->tunnel) http2_connection_request_end (connection, actions, stream);
+			else http2_connection_request_select (connection, actions, stream);
 		} break;
 
-		case HTTP2_BRIDGE_ERROR_SIZE:
+		case HTTP2_REQUEST_ERROR_SIZE:
 			http2_actions_respond (connection, actions, stream, stream->id, HTTP2_STATUS_FIELDS_TOO_LARGE);
 			break;
 
-		case HTTP2_BRIDGE_ERROR_CONNECT:
+		case HTTP2_REQUEST_ERROR_CONNECT:
 			http2_actions_respond (connection, actions, stream, stream->id, HTTP2_STATUS_NOT_IMPLEMENTED);
 			break;
 
-		case HTTP2_BRIDGE_ERROR_MEMORY:
+		case HTTP2_REQUEST_ERROR_MEMORY:
 			http2_actions_reset (connection, actions, stream, stream->id, HTTP2_ERROR_INTERNAL_ERROR);
 			break;
 
@@ -1361,13 +1460,13 @@ static void http2_connection_block_complete (Http2Connection *connection, Http2A
 
 	Http2Stream *stream = http2_connection_find (connection, id);
 
-	Http2BlockFields fields = { NULL, false, HTTP2_BRIDGE_ERROR_NONE, HTTP2_FIELDS_ERROR_NONE };
+	Http2BlockFields fields = { NULL, false, HTTP2_REQUEST_ERROR_NONE, HTTP2_FIELDS_ERROR_NONE };
 
 	const bool opened = !stream && (id > connection->last_stream_id);
 
 	if (opened) {
 		stream = http2_connection_stream_open (connection, actions, id);
-		if (stream) fields.writer = stream->writer;
+		if (stream) fields.request = &stream->request;
 	}
 
 	else if (stream) fields.trailers = true;
@@ -1462,6 +1561,71 @@ static void http2_connection_tunnel_data (
 
 }
 
+// keeps some bytes of the body of a request for its handler: in its request, or as they came when they are
+// the parts that the thread that handles the request parses; the ones of a request without an endpoint are not kept
+// returns true on success
+static bool http2_stream_body_keep (Http2Stream *stream, const u8 *data, const size_t length) {
+
+	bool kept = true;
+
+	if (stream->discards || !length) kept = true;
+
+	else if (stream->has_parts) kept = http2_request_buffer_append (&stream->parts, (const char *) data, length);
+
+	else kept = !http_receive_body_save (stream->receive, (const char *) data, length);
+
+	return kept;
+
+}
+
+// some data of the stream of a request: it is counted against the length that its head said and against the
+// limit of its body, and kept until its handler has it all
+// called with the mutex of the connection
+static void http2_connection_request_data (
+	Http2Connection *connection, Http2Actions *actions, Http2Stream *stream,
+	const u8 *data, const size_t length, const bool end, const u32 frame_length
+) {
+
+	stream->received += frame_length;
+
+	// the request is already with the thread that answers it: what follows of it is not wanted,
+	// but its window goes back to a client that is still sending
+	if (stream->dispatched) {
+		if (!end) http2_actions_stream_received (connection, actions, stream, frame_length);
+
+		return;
+	}
+
+	if (http2_request_data (&stream->request, length) != HTTP2_REQUEST_ERROR_NONE) {
+		http2_actions_reset (connection, actions, stream, stream->id, HTTP2_ERROR_PROTOCOL_ERROR);
+		return;
+	}
+
+	HttpReceive *receive = stream->receive;
+
+	// the limit of the body of its endpoint rejects the request like in HTTP/1.1
+	stream->verdict = http_receive_body_count (receive, length);
+	if (stream->verdict != HTTP_RECEIVE_VERDICT_NONE) {
+		stream->discards = true;
+
+		http2_actions_dispatch (connection, actions, stream);
+	}
+
+	// what a stream keeps in memory before its handler has its own limit, whatever the one of its endpoint
+	else if (receive->body_size > connection->settings.max_request_size) {
+		http2_actions_respond (connection, actions, stream, stream->id, HTTP2_STATUS_TOO_LARGE);
+	}
+
+	else if (!http2_stream_body_keep (stream, data, length)) {
+		http2_actions_reset (connection, actions, stream, stream->id, HTTP2_ERROR_INTERNAL_ERROR);
+	}
+
+	else if (end) http2_connection_request_end (connection, actions, stream);
+
+	else http2_actions_stream_received (connection, actions, stream, frame_length);
+
+}
+
 static void http2_connection_on_data (
 	Http2Connection *connection, const Http2Frame *frame, const u8 *payload, Http2Actions *actions
 ) {
@@ -1517,28 +1681,7 @@ static void http2_connection_on_data (
 		return;
 	}
 
-	size_t size = 0;
-	(void) http2_request_writer_bytes (stream->writer, &size);
-
-	if ((size + length) > connection->settings.max_request_size) {
-		http2_actions_respond (connection, actions, stream, stream->id, HTTP2_STATUS_TOO_LARGE);
-		return;
-	}
-
-	switch (http2_request_writer_data (stream->writer, data, length)) {
-		case HTTP2_BRIDGE_ERROR_NONE: {
-			if (end) http2_connection_request_end (connection, actions, stream);
-			else http2_actions_stream_received (connection, actions, stream, frame->length);
-		} break;
-
-		case HTTP2_BRIDGE_ERROR_MEMORY:
-			http2_actions_reset (connection, actions, stream, stream->id, HTTP2_ERROR_INTERNAL_ERROR);
-			break;
-
-		default:
-			http2_actions_reset (connection, actions, stream, stream->id, HTTP2_ERROR_PROTOCOL_ERROR);
-			break;
-	}
+	http2_connection_request_data (connection, actions, stream, data, length, end, frame->length);
 
 }
 
@@ -1852,6 +1995,8 @@ static int http2_connection_on_frame (
 	(void) pthread_mutex_unlock (&connection->mutex);
 
 	http2_connection_act (connection, &actions);
+
+	http2_connection_detached_delete (connection);
 
 	if (actions.error != HTTP2_ERROR_NO_ERROR) connection->error = actions.error;
 
@@ -2297,6 +2442,30 @@ u8 http2_stream_send_file (
 
 }
 
+// a stream whose response is complete leaves the table when it is still there, because its client did not end
+// its side or ended it just now; its late frames are the ones of a stream that was reset
+// returns true when its client has to be told, with a reset, that the stream is over
+static bool http2_stream_leave (Http2Stream *stream) {
+
+	Http2Connection *connection = stream->connection;
+
+	bool reset = false;
+
+	(void) pthread_mutex_lock (&connection->mutex);
+
+	if (stream->in_table && !http2_stream_is_cancelled (stream)) {
+		reset = (stream->state != HTTP2_STREAM_STATE_CLOSED);
+
+		http2_connection_remember_reset (connection, stream->id);
+		http2_connection_remove (connection, stream, true);
+	}
+
+	(void) pthread_mutex_unlock (&connection->mutex);
+
+	return reset;
+
+}
+
 // the handler of the request is done: a response without a length ends here, and one that did not end
 // (its handler sent nothing, or a part of it) resets its stream
 static void http2_stream_finish (Http2Stream *stream) {
@@ -2318,6 +2487,10 @@ static void http2_stream_finish (Http2Stream *stream) {
 
 		complete = true;
 	}
+
+	// a response that is complete before its request: the stream leaves the table so its client can open
+	// another one, and it is told that the rest of its request is not wanted (RFC 9113 section 8.1)
+	if (complete && http2_stream_leave (stream)) transport->reset (stream, HTTP2_ERROR_NO_ERROR);
 
 	if (!complete && !http2_stream_is_cancelled (stream)) {
 		(void) pthread_mutex_lock (&connection->mutex);
@@ -2758,47 +2931,67 @@ static void http2_connection_tunnels_tick (Http2Connection *connection, const bo
 
 #pragma region requests
 
-// the request of the stream, written as one of HTTP/1.1, is handled by a receive of its own
-static void http2_stream_handle (Http2Stream *stream) {
+// the body of a request with parts arrived whole: its parser takes it now that the request was authorized,
+// in the thread that handles it, because it writes the files of the parts
+// returns true when the request goes on to its handler
+static bool http2_stream_parts_parse (Http2Stream *stream, HttpReceive *http_receive) {
+
+	return !stream->has_parts || !http_receive->mpart_parser
+		|| !http_receive_parts_execute (http_receive, stream->parts.bytes, stream->parts.used);
+
+}
+
+// the bytes of the frames of the request, counted by the thread of the connection
+static u64 http2_stream_received (Http2Stream *stream) {
 
 	Http2Connection *connection = stream->connection;
+
+	(void) pthread_mutex_lock (&connection->mutex);
+	const u64 received = stream->received;
+	(void) pthread_mutex_unlock (&connection->mutex);
+
+	return received;
+
+}
+
+// the request of the stream is handled by its receive, that the thread of the connection filled:
+// what follows its head is what a thread of HTTP/1.1 does after the headers of a request
+static void http2_stream_handle (Http2Stream *stream) {
+
+	HttpReceive *http_receive = stream->receive;
 
 	// the response of an extended CONNECT opens its WebSocket over the stream, before the receive takes its handshake
 	bool opened = false;
 	bool tunneled = false;
 
-	HttpReceive *http_receive = http_receive_create (connection->cr);
-	if (http_receive) {
-		http_receive->http2 = stream;
+	// the request was rejected with its head or by the limit of its body, by the thread of its connection
+	if (stream->verdict != HTTP_RECEIVE_VERDICT_NONE) {
+		(void) http_receive_head_reject (http_receive, stream->verdict);
+	}
 
-		size_t length = 0;
-		const char *request = http2_request_writer_bytes (stream->writer, &length);
-
-		http_receive->received += length;
-
-		http_receive->handler (http_receive, (ssize_t) length, (char *) request);
+	// its authentication and what follows it can wait or run methods of the application
+	else if (!http_receive_headers_authorize (http_receive) && http2_stream_parts_parse (stream, http_receive)) {
+		http_receive_message_complete (http_receive);
 
 		opened = stream->tunnel && http_receive->upgraded && stream->head_sent;
 		tunneled = opened && http2_stream_tunnel_start (stream, http_receive);
-
-		http_access_request (http_receive);
-
-		http_receive_delete (http_receive);
 	}
+
+	http_receive->received = (size_t) http2_stream_received (stream);
+
+	http_access_request (http_receive);
+
+	// the thread of the connection does not use the receive after it dispatched its request:
+	// it is deleted here, without the mutex of the connection
+	stream->receive = NULL;
+	http_receive_delete (http_receive);
 
 	// the stream of a WebSocket goes on after its request
 	if (tunneled) return;
 
 	if (opened) http2_stream_tunnel_failed (stream);
 
-	else if (http_receive) http2_stream_finish (stream);
-
-	// without memory for its request the stream is refused
-	else {
-		(void) http2_connection_send_word (
-			connection, HTTP2_FRAME_TYPE_RST_STREAM, stream->id, HTTP2_ERROR_REFUSED_STREAM
-		);
-	}
+	else http2_stream_finish (stream);
 
 }
 
@@ -2910,6 +3103,8 @@ bool http2_preface_peek (const int sock_fd, const unsigned int timeout) {
 #pragma region connection
 
 static void http2_connection_delete (Http2Connection *connection) {
+
+	http2_connection_detached_delete (connection);
 
 	http2_frame_parser_end (&connection->parser);
 
@@ -3143,6 +3338,8 @@ static bool http2_connection_tick (Http2Connection *connection) {
 
 	http2_connection_tunnels_tick (connection, false);
 
+	http2_connection_detached_delete (connection);
+
 	if (expired) {
 		(void) http2_connection_send_word (connection, HTTP2_FRAME_TYPE_RST_STREAM, expired, HTTP2_ERROR_CANCEL);
 	}
@@ -3275,6 +3472,9 @@ static void http2_connection_end (Http2Connection *connection, const bool presen
 
 	// no thread starts another WebSocket: the ones of its streams end with it (1006)
 	http2_connection_tunnels_tick (connection, true);
+
+	// the receives of the streams that ended without a thread
+	http2_connection_detached_delete (connection);
 
 }
 

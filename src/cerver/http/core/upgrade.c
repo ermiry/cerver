@@ -142,7 +142,7 @@ static bool http_request_web_socket_requested (const HttpRequest *request) {
 // returns true when it is valid, and sets the rejection when it is not
 static bool http_receive_web_socket_validate (
 	const HttpReceiveMessage *message, const HttpRequest *request,
-	HttpWebSocketRejection *rejection
+	const bool keyless, HttpWebSocketRejection *rejection
 ) {
 
 	const String *key = request->headers[HTTP_HEADER_SEC_WEBSOCKET_KEY];
@@ -155,7 +155,8 @@ static bool http_receive_web_socket_validate (
 		*rejection = HTTP_WEB_SOCKET_REJECTION_BAD_REQUEST;
 	}
 
-	else if (!key || !http_web_socket_key_is_valid (key->str, key->len)) {
+	// the extended CONNECT of a stream of HTTP/2 has no key (RFC 8441 section 5)
+	else if (!keyless && (!key || !http_web_socket_key_is_valid (key->str, key->len))) {
 		*rejection = HTTP_WEB_SOCKET_REJECTION_BAD_REQUEST;
 	}
 
@@ -234,8 +235,9 @@ static HttpWebSocketHandshake *http_receive_web_socket_handshake (
 
 	HttpWebSocketHandshake *handshake = (HttpWebSocketHandshake *) calloc (1, sizeof (HttpWebSocketHandshake));
 
-	// without its accept there is no 101: the request is answered with a 500
-	if (handshake && !http_web_socket_accept_compute (key->str, key->len, handshake->accept)) {
+	// without its accept there is no 101: the request is answered with a 500;
+	// the one of a stream of HTTP/2 has no key and its response no accept
+	if (handshake && key && !http_web_socket_accept_compute (key->str, key->len, handshake->accept)) {
 		free (handshake);
 		handshake = NULL;
 	}
@@ -272,7 +274,9 @@ static int http_receive_web_socket_prepare (
 	const HttpRequest *request = http_receive->request;
 	HttpWebSocketRejection rejection = HTTP_WEB_SOCKET_REJECTION_BAD_REQUEST;
 
-	if (!http_receive_web_socket_validate (&http_receive->message, request, &rejection)) {
+	if (!http_receive_web_socket_validate (
+		&http_receive->message, request, (http_receive->http2 != NULL), &rejection
+	)) {
 		retval = http_receive_web_socket_reject (
 			http_receive,
 			(rejection == HTTP_WEB_SOCKET_REJECTION_VERSION) ? upgrade_required_error : bad_request_error,
