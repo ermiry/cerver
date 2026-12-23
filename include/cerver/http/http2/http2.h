@@ -66,6 +66,9 @@ struct _HttpCerver;
 /** @brief The control frames (PING, SETTINGS, PRIORITY, empty ones) that a client can send in a window, by default. */
 #define HTTP2_DEFAULT_MAX_CONTROL_FRAMES			(1 << 11)
 
+/** @brief The bytes of the requests that a connection keeps in memory, by default. */
+#define HTTP2_DEFAULT_MAX_BUFFERED_SIZE				(1 << 25)
+
 /**
  * @brief How a cerver serves HTTP/2: what it tells its clients in its SETTINGS frame, and its limits.
  *
@@ -93,6 +96,16 @@ typedef struct Http2Settings {
 	unsigned int max_resets;
 	/** @brief The control frames that a client can send in a window; one more ends its connection. */
 	unsigned int max_control_frames;
+
+	/**
+	 * @brief The bytes of the requests that a connection keeps in memory before only the oldest one that is
+	 * incomplete gets more window; 0 for no limit.
+	 *
+	 * It is also the largest body that is kept in memory for its handler, a larger one is answered with 413.
+	 *
+	 * @since 2.1b-32
+	 */
+	size_t max_buffered_size;
 
 } Http2Settings;
 

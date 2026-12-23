@@ -165,6 +165,8 @@ typedef struct Http2Transport {
 
 	/** @internal @brief Sends a frame of the connection; returns 0 on success, like status and acknowledge. */
 	u8 (*frame) (struct Http2Connection *connection, const Http2Frame *frame, const u8 *payload);
+	/** @internal @brief Gives back to its client the windows of the streams that are due. */
+	void (*windows) (struct Http2Connection *connection);
 	/** @internal @brief Sends a response without fields nor data, that ends its stream. */
 	u8 (*status) (struct Http2Connection *connection, const u32 stream_id, const unsigned int status);
 	/**

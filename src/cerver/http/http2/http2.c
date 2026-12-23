@@ -28,6 +28,8 @@ void http2_settings_init (Http2Settings *settings) {
 		settings->abuse_window = HTTP2_DEFAULT_ABUSE_WINDOW;
 		settings->max_resets = HTTP2_DEFAULT_MAX_RESETS;
 		settings->max_control_frames = HTTP2_DEFAULT_MAX_CONTROL_FRAMES;
+
+		settings->max_buffered_size = HTTP2_DEFAULT_MAX_BUFFERED_SIZE;
 	}
 
 }

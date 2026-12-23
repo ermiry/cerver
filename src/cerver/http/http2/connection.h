@@ -130,6 +130,10 @@ struct Http2Stream {
 	// the data of the stream is not kept anymore: its request was answered or it has no handler to read it
 	bool discards;
 
+	// the bytes of its body that the connection keeps, and the window that has to be given back to its client
+	size_t kept;
+	u32 window_due;
+
 	// the handler of the request reads its body by pieces: the request is dispatched with its head, and the
 	// thread of the connection leaves the data of the stream here for it; the mutex of the connection protects
 	// it. The bytes that wait were not given back to the window of the stream, so its client sends no more than
@@ -242,6 +246,13 @@ struct Http2Connection {
 	u32 block_stream;
 	bool block_expected;
 
+	// the bytes of the bodies that it keeps, the ones of them of the requests that are complete, the windows that
+	// wait because of their limit, and the ones that have to be given back
+	size_t kept;
+	size_t kept_complete;
+	bool windows_held;
+	bool windows_due;
+
 	bool block_end_stream;
 	bool block_invalid;
 
@@ -293,8 +304,9 @@ struct Http2Actions {
 	u32 respond_stream;
 
 	u32 connection_increment;
-	u32 stream_increment;
-	u32 stream_increment_id;
+
+	// some streams have a window to give back
+	bool windows;
 
 	Http2Stream *dispatch;
 
@@ -346,6 +358,10 @@ CERVER_HIDDEN void http2_stream_stopped (Http2Stream *stream);
 CERVER_HIDDEN void http2_connection_delete (Http2Connection *connection);
 
 CERVER_HIDDEN void http2_connection_received (Http2Connection *connection, const char *bytes, const size_t length);
+
+CERVER_HIDDEN void http2_stream_consumed (Http2Stream *stream, const size_t bytes);
+
+CERVER_HIDDEN u32 http2_connection_window_next (Http2Connection *connection, u32 *stream_id);
 
 CERVER_HIDDEN u32 http2_connection_expired_stream (Http2Connection *connection, const double now);
 
