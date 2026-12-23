@@ -4751,10 +4751,60 @@ static void test_receive_loop_parked_place (Cerver *cerver) {
 
 }
 
+// a parked request whose pool has a place when its loop comes back late, after the end of its wait: the request
+// takes the place before the timers of the loop expire. Until the 3.0b-16 the loop looked at its parked requests
+// after its timers: the request was answered with 503 with its place free
+static void test_receive_loop_parked_late (Cerver *cerver) {
+
+	current_case = "loop: a parked request that had a place when its loop fell behind";
+	current_mode = "whole";
+
+	cerver_set_overload_wait_timeout (cerver, TEST_RECEIVE_MANUAL_WAIT);
+
+	const u64 rejected = CERVER_STATS_GET (cerver->stats->total_rejected_connections);
+
+	test_receive_manual_start (cerver, 1);
+
+	manual_clock = TEST_RECEIVE_MANUAL_CLOCK_START;
+	event_loop_set_clock (receive_loop, test_receive_manual_clock);
+
+	int server_fds[TEST_RECEIVE_MANUAL_PAIR] = { -1, -1 };
+	int client_fds[TEST_RECEIVE_MANUAL_PAIR] = { -1, -1 };
+
+	// the first request takes the place, the second one waits
+	client_fds[0] = test_receive_manual_client (&server_fds[0]);
+	client_fds[1] = test_receive_manual_client (&server_fds[1]);
+
+	test_check_unsigned_eq (test_receive_manual_taken (), 1, NULL);
+	test_check_unsigned_eq (event_loop_parked (receive_loop), 1, NULL);
+
+	// a place is free, and the loop comes back a tick after the end of the wait of the request
+	test_receive_manual_place ();
+
+	manual_clock += TEST_RECEIVE_MANUAL_WAIT_MILLISECONDS + 1 + EVENT_WHEEL_TICK;
+	(void) event_loop_step (receive_loop, 0);
+
+	test_check_unsigned_eq (event_loop_parked (receive_loop), 0, NULL);
+	test_check_unsigned_eq (test_receive_manual_taken (), TEST_RECEIVE_MANUAL_PAIR, NULL);
+	test_check_unsigned_eq (CERVER_STATS_GET (cerver->stats->total_rejected_connections), rejected, NULL);
+
+	test_receive_manual_work (1);
+	test_receive_manual_response (client_fds[1], "200");
+
+	test_receive_manual_work (0);
+	test_receive_manual_response (client_fds[0], "200");
+
+	test_receive_loop_end ();
+
+	cerver_set_overload_wait_timeout (cerver, CERVER_DEFAULT_OVERLOAD_WAIT_TIMEOUT);
+
+}
+
 static void test_receive_loop_parked (Cerver *cerver) {
 
 	test_receive_loop_parked_order (cerver);
 	test_receive_loop_parked_timeout (cerver);
+	test_receive_loop_parked_late (cerver);
 	test_receive_loop_parked_wake (cerver);
 	test_receive_loop_parked_place (cerver);
 
