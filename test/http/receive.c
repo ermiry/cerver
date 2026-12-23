@@ -5223,6 +5223,17 @@ static void test_receive_loop_parked (Cerver *cerver) {
 // the milliseconds that a client waits for its connection to be closed
 #define TEST_RECEIVE_ACCEPT_WAIT				1024
 
+// the listeners that take turns, the clients that wait in each one and the times that each one goes first
+#define TEST_RECEIVE_TURN_LISTENERS				4
+#define TEST_RECEIVE_TURN_CLIENTS				8
+#define TEST_RECEIVE_TURN_ROUNDS				3
+
+// the most places that are freed at once
+#define TEST_RECEIVE_TURN_PLACES				2
+
+// the most pauses that end without a place before each one that is freed
+#define TEST_RECEIVE_TURN_PAUSES				2
+
 // valgrind runs the binary with its preload, and it keeps fds of its own
 #define TEST_RECEIVE_PRELOAD_VARIABLE			"LD_PRELOAD"
 #define TEST_RECEIVE_VALGRIND_PRELOAD			"vgpreload"
@@ -6830,9 +6841,124 @@ static void test_receive_loop_accept_pause (Cerver *cerver) {
 
 }
 
+// the cerver of the tests has the listeners of the turns from here on, no socket of the system is opened for them
+static void test_receive_turn_listeners_add (Cerver *cerver) {
+
+	while (cerver_get_n_listeners (cerver) < TEST_RECEIVE_TURN_LISTENERS) {
+		u32 listener_id = CERVER_LISTENER_MAIN;
+		test_check_unsigned_eq (cerver_listener_add (cerver, NULL, 0, &listener_id), 0, NULL);
+	}
+
+}
+
+static u64 test_receive_turn_accepted (const Cerver *cerver) {
+
+	u64 accepted = 0;
+	for (u32 id = 0; id < TEST_RECEIVE_TURN_LISTENERS; id++) accepted += cerver_listener_get_accepted (cerver, id);
+
+	return accepted;
+
+}
+
+// ends the pause of the loop, that accepts what it has a place for
+static void test_receive_turn_pause_end (void) {
+
+	manual_clock += EVENT_LOOP_ACCEPT_BACKOFF;
+
+	(void) event_loop_step (receive_loop, 0);
+	(void) event_loop_step (receive_loop, 0);
+
+}
+
+// at the limit of connections of the cerver, every listener of a loop has more clients than places are freed, and
+// what is freed is for the next listener, whatever the pauses that ended before without a place
+static void test_receive_loop_accept_turns (
+	Cerver *cerver, const u32 n_listeners, const unsigned int places, const unsigned int pauses
+) {
+
+	current_case = "loop: the listeners take turns at the limit of connections";
+	current_mode = pauses ? "pauses" : "whole";
+
+	const unsigned int max_connections = cerver->max_connections;
+
+	test_receive_kept_start (cerver, TEST_RECEIVE_MANUAL_JOBS);
+
+	// the only connection that the cerver can have is being handled, it is not idle
+	int server_fd = -1;
+	const int client_fd = test_receive_manual_client (&server_fd);
+	cerver->max_connections = 1;
+
+	int listen_fds[TEST_RECEIVE_TURN_LISTENERS];
+	int client_fds[TEST_RECEIVE_TURN_LISTENERS][TEST_RECEIVE_TURN_CLIENTS];
+	u64 before[TEST_RECEIVE_TURN_LISTENERS];
+
+	for (u32 id = 0; id < n_listeners; id++) {
+		struct sockaddr_in address;
+		listen_fds[id] = test_receive_accept_listen (&address);
+		test_check_unsigned_eq (event_loop_listen (receive_loop, id, listen_fds[id], false), 0, NULL);
+
+		for (unsigned int idx = 0; idx < TEST_RECEIVE_TURN_CLIENTS; idx++) {
+			client_fds[id][idx] = test_receive_accept_client (&address);
+		}
+
+		before[id] = cerver_listener_get_accepted (cerver, id);
+	}
+
+	(void) event_loop_step (receive_loop, 0);
+
+	const u64 accepted = test_receive_turn_accepted (cerver);
+
+	for (unsigned int round = 1; round <= TEST_RECEIVE_TURN_ROUNDS; round++) {
+		for (u32 turn = 0; turn < n_listeners; turn++) {
+			for (unsigned int idx = 0; idx < pauses; idx++) test_receive_turn_pause_end ();
+
+			cerver->max_connections += places;
+			test_receive_turn_pause_end ();
+		}
+
+		test_check_unsigned_eq (
+			test_receive_turn_accepted (cerver) - accepted, (u64) round * n_listeners * places, NULL
+		);
+
+		for (u32 id = 0; id < n_listeners; id++) {
+			test_check_unsigned_eq (
+				cerver_listener_get_accepted (cerver, id) - before[id], (u64) round * places,
+				"a listener did not get the place of its turn"
+			);
+		}
+	}
+
+	cerver->max_connections = max_connections;
+
+	for (u32 id = 0; id < n_listeners; id++) {
+		for (unsigned int idx = 0; idx < TEST_RECEIVE_TURN_CLIENTS; idx++) (void) close (client_fds[id][idx]);
+	}
+
+	(void) close (client_fd);
+
+	test_receive_turn_pause_end ();
+
+	test_receive_manual_work (0);
+	test_receive_read_wait_ended ();
+
+	test_receive_kept_end (cerver);
+
+	for (u32 id = 0; id < n_listeners; id++) (void) close (listen_fds[id]);
+
+}
+
 static void test_receive_loop_kept (Cerver *cerver) {
 
 	test_receive_loop_accept_pause (cerver);
+
+	test_receive_turn_listeners_add (cerver);
+	for (u32 n_listeners = 1; n_listeners <= TEST_RECEIVE_TURN_LISTENERS; n_listeners++) {
+		for (unsigned int pauses = 0; pauses <= TEST_RECEIVE_TURN_PAUSES; pauses++) {
+			for (unsigned int places = 1; places <= TEST_RECEIVE_TURN_PLACES; places++) {
+				test_receive_loop_accept_turns (cerver, n_listeners, places, pauses);
+			}
+		}
+	}
 
 	test_receive_loop_kept_idle (cerver);
 	test_receive_loop_kept_timeout (cerver);
