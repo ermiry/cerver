@@ -209,13 +209,18 @@ CERVER_HIDDEN void cerver_close_socket (Cerver *cerver);
 
 /**
  * @internal
- * @brief Creates another socket that listens in the address of the cerver, for an event loop that is not the
- * first one: non blocking and with SO_REUSEPORT, like the socket of a cerver with more than one I/O thread.
+ * @brief Creates another socket that listens in the address of a listener of the cerver, for an event loop that
+ * is not the first one: non blocking and with SO_REUSEPORT, like the sockets of a cerver with more than one I/O
+ * thread.
  *
- * @param[in] cerver the cerver, with its address already set by its own socket
+ * @param[in] cerver the cerver, with its sockets already bound
+ * @param[in] address the address of the listener, with the port that its own socket has (the one that the kernel
+ * gave to a port 0): it decides the family of the socket
  * @return the socket, -1 on error
  */
-CERVER_HIDDEN i32 cerver_network_listen_socket_create (const Cerver *cerver);
+CERVER_HIDDEN i32 cerver_network_listen_socket_create (
+	const Cerver *cerver, const struct sockaddr_storage *address
+);
 
 /**
  * @internal

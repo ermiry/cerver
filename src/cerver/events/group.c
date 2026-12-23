@@ -94,7 +94,7 @@ static unsigned int event_loop_group_loop_listen (
 	}
 
 	else {
-		const i32 sock = cerver_network_listen_socket_create (group->cerver);
+		const i32 sock = cerver_network_listen_socket_create (group->cerver, &group->cerver->address);
 		if (sock >= 0) {
 			retval = event_loop_listen (loop, sock, true);
 			if (retval) (void) close (sock);
