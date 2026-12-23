@@ -94,7 +94,6 @@
 // the bytes of a file that are read at once to be sent as data
 #define HTTP2_FILE_BUFFER_SIZE					(1 << 14)
 
-// the statuses of the responses that the connection sends by itself
 // the first status of a final response, the ones below it are interim (RFC 9110 section 15.2)
 #define HTTP2_STATUS_FINAL_MIN					200
 
@@ -113,6 +112,7 @@
 #define HTTP2_RESPONSE_LENGTH_SIZE				24
 #define HTTP2_RESPONSE_LENGTH_BASE				10
 
+// the statuses of the responses that the connection sends by itself
 #define HTTP2_STATUS_TOO_LARGE					413
 #define HTTP2_STATUS_FIELDS_TOO_LARGE			431
 #define HTTP2_STATUS_NOT_IMPLEMENTED			501
@@ -1645,7 +1645,8 @@ static bool http2_stream_tunnel_keep (
 }
 
 // the data of the stream of a WebSocket: to the WebSocket after the frame, or kept until it starts;
-// its window is given back as it arrives, the WebSocket has its own limits
+// the window of what the WebSocket takes is given back as it arrives, the WebSocket has its own limits,
+// and the one of what is kept when the WebSocket has it
 // called with the mutex of the connection
 static void http2_connection_tunnel_data (
 	Http2Connection *connection, Http2Actions *actions, Http2Stream *stream,
@@ -1668,7 +1669,11 @@ static void http2_connection_tunnel_data (
 
 	else if (end) stream->tunnel_ended = true;
 
-	if (!end) http2_actions_stream_received (connection, actions, stream, frame_length);
+	// the window of the data that waits for the WebSocket goes back when the WebSocket takes it: until then only
+	// its padding does, so a client that keeps to its window never sends more than what can wait
+	const u32 received = stream->web_socket ? frame_length : (frame_length - (u32) length);
+
+	if (!end && received) http2_actions_stream_received (connection, actions, stream, received);
 
 }
 
@@ -2632,8 +2637,6 @@ static void http2_threads_reset (Http2Stream *stream, const u32 error) {
 
 }
 
-// the handler of a request read bytes of its body: their window goes back to its client, in the updates that
-// the data that arrives is given back with; a stream that its client ended or that is over needs no window
 // gives a part of the window of a stream back to its client, unless the stream was cancelled: the socket is taken
 // before the stream is looked at, so the reset of a stream that is cancelled after that leaves after the update
 static void http2_threads_window_update (Http2Stream *stream, const u32 increment) {
@@ -2660,6 +2663,8 @@ static void http2_threads_window_update (Http2Stream *stream, const u32 incremen
 
 }
 
+// the handler of a request read bytes of its body: their window goes back to its client, in the updates that
+// the data that arrives is given back with; a stream that its client ended or that is over needs no window
 static void http2_threads_consumed (Http2Stream *stream, const size_t bytes) {
 
 	Http2Connection *connection = stream->connection;
@@ -3209,6 +3214,9 @@ static void http2_stream_tunnel_adopt (Http2Stream *stream, HttpWebSocket *web_s
 	if (finished) __atomic_store_n (&stream->tunnel_finished, true, __ATOMIC_RELEASE);
 
 	free (bytes);
+
+	// the WebSocket has what waited for it: its window goes back to its client, without the mutex of the connection
+	if (size && !ended) connection->transport->consumed (stream, size);
 
 }
 
