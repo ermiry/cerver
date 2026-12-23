@@ -28,6 +28,7 @@
 #include "cerver/http/core/handler.h"
 #include "cerver/http/core/http.h"
 #include "cerver/http/core/internal.h"
+#include "cerver/http/http2/internal.h"
 #include "cerver/http/parser/api.h"
 #include "cerver/http/responses/internal.h"
 #include "cerver/http/responses/response.h"
@@ -487,6 +488,9 @@ static void http_connection_recycle (HttpConnection *connection) {
 	connection->next = HTTP_CONNECTION_NEXT_NONE;
 
 	connection->drained = 0;
+
+	connection->preface_expected = false;
+	connection->preface_length = 0;
 
 	connection->handshake_deadline = 0;
 
@@ -1247,6 +1251,67 @@ static void http_connection_parse (
 
 }
 
+// the event loop goes on with the connection as one of HTTP/2, and what it was for HTTP/1.1 is given back;
+// one that it can not take ends
+static void http_connection_http2 (HttpConnection *connection, const char *bytes, const size_t length) {
+
+	EventLoop *loop = connection->loop;
+	Connection *peer = connection->peer;
+
+	(void) event_poller_remove (loop->poller, &connection->source);
+
+	// it can end at once, with its peer
+	Socket *socket = socket_reference (peer->socket);
+
+	if (http2_loop_adopt (loop, peer, bytes, length)) {
+		http_connection_deadline_clear (connection);
+
+		http_receive_delete (&connection->receive);
+
+		socket_delete (connection->cerver_receive.socket);
+		connection->cerver_receive.socket = NULL;
+
+		http_connection_give_back (connection);
+	}
+
+	else http_connection_end (connection);
+
+	socket_delete (socket);
+
+}
+
+// the first bytes of a connection without TLS say its protocol, a part of the preface of HTTP/2 waits for the rest
+// returns true when the bytes are a request of HTTP/1.1
+static bool http_connection_preface (HttpConnection *connection, const char *bytes, const size_t length) {
+
+	bool request = false;
+
+	switch (http2_preface_check (bytes, length)) {
+		case HTTP2_PREFACE_FOUND:
+			http_connection_http2 (connection, bytes, length);
+			break;
+
+		case HTTP2_PREFACE_PARTIAL: {
+			(void) memcpy (connection->preface, bytes, length);
+			connection->preface_length = length;
+
+			(void) http_connection_wait (
+				connection, EVENT_INTEREST_READ, http_connection_read_deadline (connection)
+			);
+		} break;
+
+		default: {
+			connection->preface_expected = false;
+			connection->preface_length = 0;
+
+			request = true;
+		} break;
+	}
+
+	return request;
+
+}
+
 static void http_connection_received (HttpConnection *connection, const size_t length) {
 
 	EventLoop *loop = connection->loop;
@@ -1259,7 +1324,11 @@ static void http_connection_received (HttpConnection *connection, const size_t l
 
 	receive->received += length;
 
-	http_connection_parse (connection, loop->buffer, length);
+	const size_t total = connection->preface_length + length;
+
+	if (!connection->preface_expected || http_connection_preface (connection, loop->buffer, total)) {
+		http_connection_parse (connection, loop->buffer, total);
+	}
 
 }
 
@@ -1346,7 +1415,13 @@ static void http_connection_read_once (HttpConnection *connection) {
 	EventLoop *loop = connection->loop;
 	HttpReceive *receive = &connection->receive;
 
-	const ssize_t received = http_connection_receive (connection, loop->buffer, loop->buffer_size, 0);
+	// the part of a preface that was read goes before what is read now
+	const size_t kept = connection->preface_length;
+	if (kept) (void) memcpy (loop->buffer, connection->preface, kept);
+
+	const ssize_t received = http_connection_receive (
+		connection, loop->buffer + kept, loop->buffer_size - kept, 0
+	);
 	const int error = (received < 0) ? errno : 0;
 
 	receive->diagnostics.last_rc = received;
@@ -1543,7 +1618,13 @@ static void http_connection_handshake_done (HttpConnection *connection) {
 
 	http_connection_request_deadlines (connection);
 
-	http_connection_read (connection);
+	const HttpCerver *http_cerver = connection->receive.http_cerver;
+
+	if (http_cerver->http2 && tls_connection_alpn_is (http_connection_tls (connection), HTTP2_ALPN_PROTOCOL)) {
+		http_connection_http2 (connection, NULL, 0);
+	}
+
+	else http_connection_read (connection);
 
 }
 
@@ -1646,6 +1727,9 @@ static unsigned int http_connection_start (HttpConnection *connection, Connectio
 static void http_connection_open (HttpConnection *connection) {
 
 	CerverTls *tls = cerver_connection_tls (connection->loop->cerver, connection->peer);
+
+	// the ALPN of TLS says it for the other ones
+	connection->preface_expected = connection->receive.http_cerver->http2 && !tls;
 
 	if (!tls) http_connection_read (connection);
 	else if (cerver_tls_attach (tls, connection->peer->socket)) http_connection_handshake_start (connection, tls);

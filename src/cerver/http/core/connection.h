@@ -23,6 +23,7 @@
 #include "cerver/handler/handler.h"
 
 #include "cerver/http/core/handler.h"
+#include "cerver/http/http2/frame.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -349,6 +350,18 @@ struct HttpConnection {
 	unsigned int follow_misses;
 	/** @internal @brief The requests that are not followed before the next try, 2^follow_misses - 1 after a miss. */
 	unsigned int follow_skip;
+
+	/**
+	 * @internal
+	 * @brief Its first bytes can be the preface of a client of HTTP/2: its cerver serves it, without TLS.
+	 *
+	 * @since 2.1b-32
+	 */
+	bool preface_expected;
+	/** @internal @brief The part of the preface that was read. */
+	char preface[HTTP2_CLIENT_PREFACE_SIZE];
+	/** @internal @brief The bytes of #preface. */
+	size_t preface_length;
 
 };
 
