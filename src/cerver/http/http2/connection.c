@@ -98,6 +98,10 @@
 // the first status of a final response, the ones below it are interim (RFC 9110 section 15.2)
 #define HTTP2_STATUS_FINAL_MIN					200
 
+// the statuses that the head of a response can carry: three digits
+#define HTTP2_STATUS_MIN						100
+#define HTTP2_STATUS_MAX						999
+
 // the bytes of the body of a request that a stream keeps in memory for its handler, whatever the limit of its
 // endpoint: a larger body is for a handler that reads it by pieces
 #define HTTP2_BODY_MEMORY_SIZE					(1 << 24)
@@ -213,6 +217,7 @@ struct Http2Stream {
 	Http2Output *output;
 	bool head_sent;
 	bool ended;
+	bool failed;
 	bool response_has_length;
 	u64 response_length;
 	u64 response_sent;
@@ -1579,6 +1584,12 @@ static void http2_connection_block_complete (Http2Connection *connection, Http2A
 		actions->error = HTTP2_ERROR_COMPRESSION_ERROR;
 	}
 
+	// the request of a stream that already has its thread is answered by it: its trailers that do not fit are
+	// a request that is not valid (RFC 9113 section 10.5.1), and the stream is reset
+	else if (stream && stream->dispatched && (decoded != HTTP2_HPACK_ERROR_NONE)) {
+		http2_actions_reset (connection, actions, stream, id, HTTP2_ERROR_PROTOCOL_ERROR);
+	}
+
 	else if (stream && (decoded != HTTP2_HPACK_ERROR_NONE)) {
 		http2_actions_respond (connection, actions, stream, id, HTTP2_STATUS_FIELDS_TOO_LARGE);
 	}
@@ -2288,6 +2299,12 @@ static int http2_threads_send_head (
 	Http2Connection *connection = stream->connection;
 	Http2Output *output = stream->output;
 
+	// a status that no head can carry is the error of its response alone: nothing of it reaches the encoder,
+	// whose table is the one of every stream of the connection
+	if ((head->status < HTTP2_STATUS_MIN) || (head->status > HTTP2_STATUS_MAX)) {
+		return http2_stream_stop (stream, EPROTO);
+	}
+
 	const bool interim = (head->status < HTTP2_STATUS_FINAL_MIN);
 
 	if (!interim && !http2_stream_send_event (stream, HTTP2_STREAM_EVENT_SEND_HEADERS)) {
@@ -2322,7 +2339,38 @@ static int http2_threads_send_head (
 	stream->head_sent = true;
 	http2_stream_response_length (stream, head->fields);
 
-	return end_stream ? http2_stream_end (stream) : 0;
+	// a response whose head says that it has no body is complete with it: nothing comes after to end its stream
+	const bool empty = stream->response_has_length && !stream->response_length;
+
+	return (end_stream || empty) ? http2_stream_end (stream) : 0;
+
+}
+
+// waits for the condition of the connection a part of the time that is left, so that a cerver whose time to end
+// is over is seen: nothing signals the condition for it
+// called with the mutex of the connection; returns the errno of what ended the wait, 0 to look again at what
+// was waited for
+static int http2_connection_wait_part (Http2Connection *connection, const struct timespec *deadline) {
+
+	int error = 0;
+
+	const int remaining = deadline ? socket_deadline_remaining (deadline) : HTTP_CERVER_DRAIN_WAIT_MILLISECONDS;
+
+	if (http_cerver_drain_is_expired (connection->http_cerver)) error = ECANCELED;
+
+	else if (!remaining) error = ETIMEDOUT;
+
+	else {
+		const u32 wait = (remaining < HTTP_CERVER_DRAIN_WAIT_MILLISECONDS) ?
+			(u32) remaining : HTTP_CERVER_DRAIN_WAIT_MILLISECONDS;
+
+		struct timespec part = { 0, 0 };
+		socket_deadline_create_milliseconds (&part, wait);
+
+		(void) pthread_cond_timedwait (&connection->condition, &connection->mutex, &part);
+	}
+
+	return error;
 
 }
 
@@ -2364,8 +2412,11 @@ static u32 http2_stream_window_take (Http2Stream *stream, const size_t length) {
 			(void) pthread_mutex_lock (&connection->mutex);
 		}
 
-		else if (pthread_cond_timedwait (&connection->condition, &connection->mutex, output->deadline)) {
-			output->error = EAGAIN;
+		// a window that did not open in the time of the send is the EAGAIN of a socket that is full
+		else {
+			const int waited = http2_connection_wait_part (connection, output->deadline);
+
+			output->error = (waited == ETIMEDOUT) ? EAGAIN : waited;
 		}
 	}
 
@@ -2517,6 +2568,10 @@ static int http2_threads_send_file (
 			// the buffer is used again, or released: its frames leave now, also the ones of a send that failed
 			// with some of them waiting, that would point to it after it is gone
 			if (http2_output_flush (stream->output)) failed = 1;
+
+			// the socket is not kept while the next piece is read: the thread of the connection, that answers
+			// the frames of its client, and the other responses of the connection write between two pieces
+			http2_output_unlock (stream->output);
 		}
 
 		if (!failed && !ended) {
@@ -2599,33 +2654,6 @@ static size_t http2_stream_body_take (Http2Stream *stream, void *buffer, const s
 
 }
 
-// waits for the condition of the connection a part of the time that is left, so that a cerver whose time to end
-// is over is seen: nothing signals the condition for it
-// called with the mutex of the connection; returns the errno of what ended the wait, 0 to look at the body again
-static int http2_stream_body_wait_part (Http2Connection *connection, const struct timespec *deadline) {
-
-	int error = 0;
-
-	const int remaining = deadline ? socket_deadline_remaining (deadline) : HTTP_CERVER_DRAIN_WAIT_MILLISECONDS;
-
-	if (http_cerver_drain_is_expired (connection->http_cerver)) error = ECANCELED;
-
-	else if (!remaining) error = ETIMEDOUT;
-
-	else {
-		const u32 wait = (remaining < HTTP_CERVER_DRAIN_WAIT_MILLISECONDS) ?
-			(u32) remaining : HTTP_CERVER_DRAIN_WAIT_MILLISECONDS;
-
-		struct timespec part = { 0, 0 };
-		socket_deadline_create_milliseconds (&part, wait);
-
-		(void) pthread_cond_timedwait (&connection->condition, &connection->mutex, &part);
-	}
-
-	return error;
-
-}
-
 // waits until the body has bytes, or it is over, or the time of the wait ends, or the one that its cerver gave to
 // its connections when it stopped
 // called with the mutex of the connection; returns the errno of what ended the wait without bytes, 0 otherwise
@@ -2643,7 +2671,7 @@ static int http2_stream_body_wait (Http2Stream *stream, const struct timespec *d
 
 		else if (http2_stream_is_cancelled (stream)) error = ECONNRESET;
 
-		else error = http2_stream_body_wait_part (connection, deadline);
+		else error = http2_connection_wait_part (connection, deadline);
 	}
 
 	return error;
@@ -2708,6 +2736,9 @@ static u8 http2_stream_sent (Http2Stream *stream, const int failed, int *error) 
 
 	const u8 retval = (failed || ended) ? 1 : 0;
 
+	// a response with a send that failed is not complete, whatever its handler does after it
+	if (retval) stream->failed = true;
+
 	// a method that failed without an errno of its own could not write to the socket
 	if (error) *error = retval ? (ended ? ended : EPIPE) : 0;
 
@@ -2725,13 +2756,16 @@ u8 http2_stream_send_head (
 
 	transport->begin (stream, deadline);
 
+	// an interim head has no body: data before the final head of a response is not a response
+	const int n_data = (head->status < HTTP2_STATUS_FINAL_MIN) ? 0 : n_parts;
+
 	// the end of the stream goes in the last thing that the response sends
-	int failed = transport->send_head (stream, head, end_stream && !n_parts);
+	int failed = transport->send_head (stream, head, end_stream && !n_data);
 
 	size_t total = 0;
-	for (int index = 0; !failed && (index < n_parts); index++) {
+	for (int index = 0; !failed && (index < n_data); index++) {
 		failed = transport->send_data (
-			stream, parts[index].iov_base, parts[index].iov_len, end_stream && (index == (n_parts - 1))
+			stream, parts[index].iov_base, parts[index].iov_len, end_stream && (index == (n_data - 1))
 		);
 
 		if (!failed) total += parts[index].iov_len;
@@ -2839,8 +2873,9 @@ static void http2_stream_finish (Http2Stream *stream) {
 
 	bool complete = stream->ended;
 
-	// the body of a response whose head said no length is all that its handler sent
-	if (!complete && stream->head_sent && !stream->response_has_length) {
+	// the body of a response whose head said no length is all that its handler sent, when all of it left: one
+	// that was cut is not ended as if it were whole
+	if (!complete && stream->head_sent && !stream->response_has_length && !stream->failed) {
 		struct timespec deadline = { 0, 0 };
 		http2_connection_deadline (connection, &deadline);
 
@@ -3334,8 +3369,9 @@ static void http2_stream_handle (Http2Stream *stream) {
 
 	// its authentication and what follows it can wait or run methods of the application
 	else if (!http_receive_headers_authorize (http_receive) && http2_stream_parts_parse (stream, http_receive)) {
-		// the stream of the request ended: its trailers are all there, and they live as long as the stream
-		if (stream->has_trailers) http_receive->request->trailers = &stream->trailers;
+		// the stream of the request ended: its trailers are all there, and they live as long as the stream; the
+		// ones of a body that is read by pieces are given with its end, by the thread of the connection
+		if (!stream->streaming && stream->has_trailers) http_receive->request->trailers = &stream->trailers;
 
 		http_receive_message_complete (http_receive);
 
