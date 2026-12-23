@@ -764,6 +764,29 @@ CERVER_PRIVATE bool http_tree_match (
 );
 
 /**
+ * @brief Matches a path with the routes that a listener serves, like http_tree_match () does with all of them: a
+ * node that the listener does not serve is skipped, and the match continues with the params and the wildcard.
+ *
+ * @param[in] tree the compiled tree
+ * @param[in] path the path of the url
+ * @param[in] path_len the length of the path
+ * @param[in] listener the id of the listener of the connection
+ * @param[out] params where the params are written, with max_params + 1 slots
+ * @param[out] match the node and the number of params
+ * @param[out] hidden set to true when a node was skipped; it is not written otherwise
+ * @param[out] literal the skipped node of a path without params, there is one at most; it is not written otherwise
+ * @return true if a node with endpoints that the listener serves matched the path
+ * @note For the internal methods of cerver.
+ * @since 3.0b-20
+ */
+CERVER_PRIVATE bool http_tree_match_listener (
+	const HttpTree *tree,
+	const char *path, const size_t path_len, const u32 listener,
+	struct HttpRequestParam *params, HttpRouteMatch *match,
+	bool *hidden, const HttpRouteNode **literal
+);
+
+/**
  * @brief Returns the compiled endpoints as json.
  *
  * `{"n_endpoints": N, "endpoints": [{"method", "path", "auth", "modifier", "compatibility"}]}`

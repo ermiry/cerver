@@ -2217,7 +2217,45 @@ typedef struct HttpTreeMatch {
 	unsigned int n_params;
 	unsigned int max_params;
 
+	// every node matches, whatever its listener
+	bool any_listener;
+	u32 listener;
+
+	// a node that matched was skipped, its listener does not serve it
+	bool hidden;
+	// the skipped node of a path without params
+	const HttpRouteNode *literal;
+
 } HttpTreeMatch;
+
+// a node without a limited endpoint is served complete in every listener
+static bool http_tree_match_is_served (const HttpRouteNode *node, HttpTreeMatch *match) {
+
+	bool served = true;
+
+	if (node->limited && !match->any_listener) {
+		served = (match->listener < node->n_listeners) && node->listeners[match->listener].served;
+		if (!served) match->hidden = true;
+	}
+
+	return served;
+
+}
+
+// the last node of a path, the one of a path without params that is skipped is kept as the literal: a param
+// was already written when its node gets here, and a wildcard never does (it is skipped before its param is
+// written, in http_tree_match_wildcard ()), so the type of the node is only a second guard
+static bool http_tree_match_last_is_served (const HttpRouteNode *node, HttpTreeMatch *match) {
+
+	const bool served = http_tree_match_is_served (node, match);
+
+	if (!served && (node->type == HTTP_ROUTE_NODE_TYPE_STATIC) && !match->n_params) {
+		match->literal = node;
+	}
+
+	return served;
+
+}
 
 static const HttpRouteNode *http_tree_match_node (
 	const HttpRouteNode *node, const char *rest, const size_t rest_len,
@@ -2233,7 +2271,7 @@ static const HttpRouteNode *http_tree_match_next (
 	const HttpRouteNode *found = NULL;
 
 	if (last) {
-		if (child->n_endpoints) found = child;
+		if (child->n_endpoints && http_tree_match_last_is_served (child, match)) found = child;
 	}
 
 	// a '/' followed by nothing is an empty segment
@@ -2295,7 +2333,11 @@ static const HttpRouteNode *http_tree_match_wildcard (
 	const HttpRouteNode *found = NULL;
 
 	const HttpRouteNode *wildcard = node->wildcard;
-	if (wildcard && wildcard->n_endpoints && http_tree_match_param_push (match, rest, rest_len)) {
+	if (
+		wildcard && wildcard->n_endpoints
+		&& http_tree_match_is_served (wildcard, match)
+		&& http_tree_match_param_push (match, rest, rest_len)
+	) {
 		found = wildcard;
 	}
 
@@ -2337,33 +2379,65 @@ static const HttpRouteNode *http_tree_match_node (
 
 }
 
-// matches a path with the tree, the params are written in params (max_params + 1 slots)
-// returns true if a node with endpoints matched the path
-bool http_tree_match (
+// matches a path with the tree, the params are written in the ones of the state (max_params + 1 slots)
+// returns true if a node with endpoints that the state serves matched the path
+static bool http_tree_match_path (
 	const HttpTree *tree,
 	const char *path, const size_t path_len,
-	HttpRequestParam *params, HttpRouteMatch *match
+	HttpTreeMatch *state, HttpRouteMatch *match
 ) {
 
 	match->node = NULL;
 	match->n_params = 0;
 
 	if (tree && tree->root && path && path_len && (*path == HTTP_TREE_PATH_SEPARATOR)) {
-		HttpTreeMatch state = { params, 0, tree->max_params };
+		state->max_params = tree->max_params;
 
-		// the path "/" is the root itself
+		// the path "/" is the root itself, that is never kept as the literal: no file has its path
 		if (path_len == 1) {
-			if (tree->root->n_endpoints) match->node = tree->root;
+			if (tree->root->n_endpoints && http_tree_match_is_served (tree->root, state)) {
+				match->node = tree->root;
+			}
 		}
 
 		else {
-			match->node = http_tree_match_node (tree->root, path + 1, path_len - 1, &state);
+			match->node = http_tree_match_node (tree->root, path + 1, path_len - 1, state);
 		}
 
-		match->n_params = match->node ? state.n_params : 0;
+		match->n_params = match->node ? state->n_params : 0;
 	}
 
 	return match->node != NULL;
+
+}
+
+bool http_tree_match (
+	const HttpTree *tree,
+	const char *path, const size_t path_len,
+	HttpRequestParam *params, HttpRouteMatch *match
+) {
+
+	HttpTreeMatch state = { params, 0, 0, true, CERVER_LISTENER_MAIN, false, NULL };
+
+	return http_tree_match_path (tree, path, path_len, &state, match);
+
+}
+
+bool http_tree_match_listener (
+	const HttpTree *tree,
+	const char *path, const size_t path_len, const u32 listener,
+	HttpRequestParam *params, HttpRouteMatch *match,
+	bool *hidden, const HttpRouteNode **literal
+) {
+
+	HttpTreeMatch state = { params, 0, 0, false, listener, false, NULL };
+
+	const bool found = http_tree_match_path (tree, path, path_len, &state, match);
+
+	if (state.hidden) *hidden = true;
+	if (state.literal) *literal = state.literal;
+
+	return found;
 
 }
 
