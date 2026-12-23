@@ -145,6 +145,9 @@
 // the requests of the test of that client after the first one: their connections were kept
 #define LOOP_CLIENT_REQUESTS				8
 
+// the connections that the client with a limit has to each destination in each event loop
+#define LOOP_LIMIT_CONNECTIONS				1
+
 // what a client keeps of the responses that it has not read
 #define LOOP_BUFFER_SIZE					(1 << 15)
 // the body of a response that a test checks
@@ -390,6 +393,7 @@ static const char *loop_static_content = { "the file of a private static path" }
 
 static const char *loop_client_request = { "GET /loop/client HTTP/1.1\r\nHost: localhost\r\n\r\n" };
 static const char *loop_pool_client_request = { "GET /loop/pool/client HTTP/1.1\r\nHost: localhost\r\n\r\n" };
+static const char *loop_limit_request = { "GET /loop/limit HTTP/1.1\r\nHost: localhost\r\n\r\n" };
 
 static const char *loop_deferred_after_request = { "GET /loop/after HTTP/1.1\r\nHost: localhost\r\n\r\n" };
 static const char *loop_held_request = { "GET /loop/held HTTP/1.1\r\nHost: localhost\r\n\r\n" };
@@ -639,6 +643,46 @@ static void loop_client_handler (CerverHttpContext *context) {
 	}
 
 }
+
+#pragma region limit
+
+// the HTTP client of the cerver of the test that has one connection to each destination in each event loop, and
+// the requests that a handler sent together with it and have not ended: only the loop of that handler uses them
+static CerverHttpClient *loop_limit_client = NULL;
+static unsigned int loop_limit_left = 0;
+
+// the response of one of the requests that a handler sent together: the last one answers its request
+static void loop_limit_response_handler (const CerverHttpClientResponse *response, void *context_ptr) {
+
+	loop_limit_left -= 1;
+
+	if (!loop_limit_left) loop_client_response_handler (response, context_ptr);
+
+}
+
+// defers its response and asks another endpoint of its cerver for it some times at once, with the client that
+// has one connection to it: the requests wait for that connection, one after the other
+static void loop_limit_handler (CerverHttpContext *context) {
+
+	if (!cerver_http_context_defer (context)) {
+		loop_limit_left = LOOP_CLIENT_REQUESTS;
+
+		for (unsigned int idx = 0; idx < LOOP_CLIENT_REQUESTS; idx++) {
+			CerverHttpClientRequest *request = cerver_http_client_request_create (
+				loop_limit_client, REQUEST_METHOD_GET, loop_client_url
+			);
+
+			if (!request || cerver_http_client_request_send (request, loop_limit_response_handler, context)) {
+				loop_limit_left -= 1;
+			}
+		}
+
+		if (!loop_limit_left) (void) cerver_http_context_complete (context);
+	}
+
+}
+
+#pragma endregion
 
 // a handler of a pool of threads waits for the response of the request that it sends
 static void loop_client_waiting_handler (CerverHttpContext *context) {
@@ -1313,6 +1357,7 @@ static void loop_routes (CerverHttp *http_cerver) {
 	// the handlers that ask another endpoint for their response, with the HTTP client of the cerver
 	test_check_ptr (cerver_http_group_get (group, "client", loop_client_handler));
 	test_check_ptr (cerver_http_group_get (pool, "client", loop_client_waiting_handler));
+	test_check_ptr (cerver_http_group_get (group, "limit", loop_limit_handler));
 
 	// the authentications that defer their verdict, in the event loops and in the pool of threads, and the
 	// service that one of them asks
@@ -1495,6 +1540,11 @@ static LoopServer *loop_server_start (const bool in_loop) {
 	loop_http_client = cerver_http_client_create (http_cerver);
 	test_check_ptr (loop_http_client);
 
+	loop_limit_client = cerver_http_client_create (http_cerver);
+	test_check_ptr (loop_limit_client);
+
+	cerver_http_client_set_max_connections (loop_limit_client, LOOP_LIMIT_CONNECTIONS);
+
 	(void) snprintf (
 		loop_client_url, LOOP_CLIENT_URL_SIZE, "http://127.0.0.1:%u/loop/thread", (unsigned int) server->port
 	);
@@ -1532,6 +1582,9 @@ static void loop_server_end (LoopServer *server) {
 
 	cerver_http_client_delete (loop_http_client);
 	loop_http_client = NULL;
+
+	cerver_http_client_delete (loop_limit_client);
+	loop_limit_client = NULL;
 
 	test_check_unsigned_eq (cerver_teardown (server->cerver), 0, NULL);
 
@@ -2768,6 +2821,27 @@ static void test_loop_client (void) {
 
 	// the connection of the test still takes its own requests
 	loop_client_thread (client, loop_thread_request, loop_events_thread);
+
+	loop_client_close (client);
+
+	loop_server_stop (server);
+
+}
+
+// requests that a handler sends together with a client of its cerver that has a limit of one connection to
+// each destination: they go out one after the other in the connection of the loop of the handler, that is kept
+// between them, and the client is deleted with it
+static void test_loop_client_limit (void) {
+
+	LoopServer *server = loop_server_start (true);
+
+	LoopClient *client = loop_client_connect (server);
+
+	loop_client_thread (client, loop_limit_request, loop_events_thread);
+
+	test_check_unsigned_eq (cerver_http_client_get_connections (loop_limit_client), LOOP_LIMIT_CONNECTIONS, NULL);
+	test_check_unsigned_eq (cerver_http_client_get_reused (loop_limit_client), LOOP_CLIENT_REQUESTS - 1, NULL);
+	test_check_unsigned_eq (cerver_http_client_get_waited (loop_limit_client), 0, NULL);
 
 	loop_client_close (client);
 
@@ -4058,6 +4132,7 @@ void http_tests_loop (void) {
 	test_run (test_loop_deferred_unanswered);
 	test_run (test_loop_deferred_refused);
 	test_run (test_loop_client);
+	test_run (test_loop_client_limit);
 	test_run (test_loop_verdict);
 	test_run (test_loop_verdict_early);
 	test_run (test_loop_verdict_request);
