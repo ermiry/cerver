@@ -187,15 +187,88 @@ void key_value_pairs_print (const DoubleList *pairs) {
 
 }
 
-// a pair that the list does not take is deleted (it was lost)
-static void http_query_pairs_insert (
+// a piece without a key or a value is not a pair
+// returns 0 on success, 1 if the pair could not be allocated
+static u8 http_query_pairs_insert (
 	DoubleList *pairs,
 	const char *key_first, const char *key_after,
 	const char *value_first, const char *value_after
 ) {
 
-	KeyValuePair *kvp = key_value_pair_create_pieces (key_first, key_after, value_first, value_after);
-	if (kvp && dlist_insert_at_end (pairs, kvp)) key_value_pair_delete (kvp);
+	u8 retval = 0;
+
+	if (key_first && key_after && value_first && value_after) {
+		KeyValuePair *kvp = key_value_pair_create_pieces (key_first, key_after, value_first, value_after);
+		if (!kvp || dlist_insert_at_end (pairs, kvp)) {
+			key_value_pair_delete (kvp);
+			retval = 1;
+		}
+	}
+
+	return retval;
+
+}
+
+// adds the pairs of the query to the list
+// returns 0 on success, 1 if one of them could not be allocated
+static u8 http_query_pairs_add (
+	DoubleList *pairs, const char *first, const char *last
+) {
+
+	u8 errors = 0;
+
+	const char *walk = first;
+	const char *key_first = first;
+	const char *key_after = NULL;
+	const char *value_first = NULL;
+	const char *value_after = NULL;
+
+	for (; walk < last; walk++) {
+		switch (*walk) {
+			case '&': {
+				if (value_first != NULL) value_after = walk;
+				else key_after = walk;
+
+				errors |= http_query_pairs_insert (pairs, key_first, key_after, value_first, value_after);
+
+				if (walk + 1 < last) key_first = walk + 1;
+				else key_first = NULL;
+
+				key_after = NULL;
+				value_first = NULL;
+				value_after = NULL;
+			} break;
+
+			case '=': {
+				if (key_after == NULL) {
+					key_after = walk;
+					if (walk + 1 <= last) {
+						value_first = walk + 1;
+						value_after = walk + 1;
+					}
+				}
+			} break;
+
+			default: break;
+		}
+	}
+
+	if (value_first != NULL) value_after = walk;
+	else key_after = walk;
+
+	errors |= http_query_pairs_insert (pairs, key_first, key_after, value_first, value_after);
+
+	return errors;
+
+}
+
+u8 http_query_pairs_parse (
+	const char *first, const char *last, DoubleList **pairs
+) {
+
+	*pairs = dlist_init (key_value_pair_delete, NULL);
+
+	return *pairs ? http_query_pairs_add (*pairs, first, last) : 1;
 
 }
 
@@ -205,50 +278,7 @@ DoubleList *http_parse_query_into_pairs (
 
 	DoubleList *pairs = NULL;
 
-	if (first && last) {
-		pairs = dlist_init (key_value_pair_delete, NULL);
-
-		const char *walk = first;
-		const char *key_first = first;
-		const char *key_after = NULL;
-		const char *value_first = NULL;
-		const char *value_after = NULL;
-
-		for (; walk < last; walk++) {
-			switch (*walk) {
-				case '&': {
-					if (value_first != NULL) value_after = walk;
-					else key_after = walk;
-
-					http_query_pairs_insert (pairs, key_first, key_after, value_first, value_after);
-
-					if (walk + 1 < last) key_first = walk + 1;
-					else key_first = NULL;
-
-					key_after = NULL;
-					value_first = NULL;
-					value_after = NULL;
-				} break;
-
-				case '=': {
-					if (key_after == NULL) {
-						key_after = walk;
-						if (walk + 1 <= last) {
-							value_first = walk + 1;
-							value_after = walk + 1;
-						}
-					}
-				} break;
-
-				default: break;
-			}
-		}
-
-		if (value_first != NULL) value_after = walk;
-		else key_after = walk;
-
-		http_query_pairs_insert (pairs, key_first, key_after, value_first, value_after);
-	}
+	if (first && last) (void) http_query_pairs_parse (first, last, &pairs);
 
 	return pairs;
 

@@ -274,6 +274,20 @@ CERVER_HIDDEN void http_receive_buffer_reset (String *buffer);
 
 /**
  * @internal
+ * @brief Parses the query of an url into a list of key value pairs, like http_parse_query_into_pairs ().
+ *
+ * @param[in] first the first character of the query
+ * @param[in] last the character after the last one of the query
+ * @param[out] pairs the list with the pairs that were added, NULL if it could not be created
+ * @retval 0 the list has all the pairs of the query
+ * @retval 1 the list or one of its pairs could not be allocated
+ */
+CERVER_HIDDEN u8 http_query_pairs_parse (
+	const char *first, const char *last, DoubleList **pairs
+);
+
+/**
+ * @internal
  * @brief Closes the url of the request that arrived in pieces, in on_headers_complete.
  *
  * @param[in,out] http_receive the receive

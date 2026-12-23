@@ -788,12 +788,13 @@ static void http_query_piece_decode (String *piece) {
 // the pairs of a query are split by the separators of the original text
 // and then each key and each value is decoded, so an escaped separator is part of its value:
 // decoding the whole text first made a new pair out of "%26" and "%3D"
-static DoubleList *http_query_pairs_decoded (const char *query) {
+// returns 0 on success, 1 if they could not be allocated
+static u8 http_query_pairs_decoded (const char *query, DoubleList **pairs) {
 
-	DoubleList *pairs = query ? http_parse_query_into_pairs (query, query + strlen (query)) : NULL;
-	if (pairs) {
+	u8 retval = query ? http_query_pairs_parse (query, query + strlen (query), pairs) : 0;
+	if (*pairs) {
 		KeyValuePair *pair = NULL;
-		for (ListElement *le = dlist_start (pairs); le; le = le->next) {
+		for (ListElement *le = dlist_start (*pairs); le; le = le->next) {
 			pair = (KeyValuePair *) le->data;
 
 			http_query_piece_decode (pair->key);
@@ -801,27 +802,41 @@ static DoubleList *http_query_pairs_decoded (const char *query) {
 		}
 	}
 
-	return pairs;
+	return retval;
 
 }
 
 // parses the query of the request into its query params
-static void http_receive_parse_query (HttpRequest *request) {
+// returns 0 on success, 1 if they could not be allocated
+static u8 http_receive_parse_query (HttpRequest *request) {
 
-	request->query_params = http_query_pairs_decoded (request->query->str);
+	return http_query_pairs_decoded (request->query->str, &request->query_params);
 
 }
 
 // a x-www-form-urlencoded body is parsed into the request's body values
-static void http_receive_parse_body_values (HttpRequest *request) {
+// returns 0 on success, 1 if they could not be allocated
+static u8 http_receive_parse_body_values (HttpRequest *request) {
+
+	u8 retval = 0;
 
 	const String *content_type = request->headers[HTTP_HEADER_CONTENT_TYPE];
 	if (
 		content_type
 		&& !strncmp (form_urlencoded_value, content_type->str, form_urlencoded_value_len)
 	) {
-		request->body_values = http_query_pairs_decoded (request->body->str);
+		retval = http_query_pairs_decoded (request->body->str, &request->body_values);
 	}
+
+	return retval;
+
+}
+
+// returns 0 when the request has all the values of its query and its body
+static u8 http_receive_parse_values (HttpRequest *request) {
+
+	return (request->query && http_receive_parse_query (request))
+		|| (request->body && http_receive_parse_body_values (request));
 
 }
 
@@ -852,9 +867,14 @@ static void http_receive_handle_match (
 	const HttpEndpoint *endpoint
 ) {
 
-	if (request->query) http_receive_parse_query (request);
+	// the handler never gets a request without some of its values
+	if (http_receive_parse_values (request)) {
+		// its files are removed with it, no handler got them
+		request->keep_files = false;
 
-	if (request->body) http_receive_parse_body_values (request);
+		(void) http_response_send (server_error, http_receive);
+		return;
+	}
 
 	switch (endpoint->resolved.modifier) {
 		// the websocket connections are not supported yet
