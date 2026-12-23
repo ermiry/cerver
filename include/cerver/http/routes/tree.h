@@ -16,6 +16,7 @@
 
 #include "cerver/config.h"
 
+#include "cerver/http/http2/priority.h"
 #include "cerver/http/requests/request.h"
 #include "cerver/http/routes/middleware.h"
 #include "cerver/http/routes/route.h"
@@ -181,6 +182,13 @@ CERVER_PUBLIC const char *http_trailing_slash_description (
 #define HTTP_ROUTE_SETTING_BODY_STREAMING			(1 << 13)
 
 /**
+ * @brief The priority of the responses was set.
+ *
+ * @since 2.1b-33
+ */
+#define HTTP_ROUTE_SETTING_PRIORITY					(1 << 14)
+
+/**
  * @brief The X-macro table of what an endpoint asks of the certificate of the client (mTLS): the number, the name and
  * the description of each one.
  *
@@ -290,6 +298,13 @@ struct _HttpRouteSettings {
 	 * @since 2.1b-22
 	 */
 	HttpClientCertificate client_certificate;
+
+	/**
+	 * @brief The priority of the responses in a connection of HTTP/2.
+	 *
+	 * @since 2.1b-33
+	 */
+	Http2Priority priority;
 
 	/** @brief The middlewares. */
 	HttpMiddlewares middlewares;
@@ -551,6 +566,19 @@ CERVER_EXPORT void http_endpoint_set_etag (
  */
 CERVER_EXPORT void http_endpoint_set_compression (
 	HttpEndpoint *endpoint, const bool compression
+);
+
+/**
+ * @brief Sets the priority of the responses of an endpoint in a connection of HTTP/2 (RFC 9218): it is used instead
+ * of the one that the client asked for, and http_response_set_priority () changes it in one response.
+ *
+ * @param[in,out] endpoint the endpoint
+ * @param[in] urgency the urgency, from 0, the most urgent one, to 7; another value is not set
+ * @param[in] incremental true when the client uses the response as it arrives, like a video or an image
+ * @since 2.1b-33
+ */
+CERVER_EXPORT void http_endpoint_set_priority (
+	HttpEndpoint *endpoint, const u8 urgency, const bool incremental
 );
 
 /**
@@ -937,6 +965,18 @@ CERVER_EXPORT void http_group_set_etag (
  */
 CERVER_EXPORT void http_group_set_compression (
 	HttpGroup *group, const bool compression
+);
+
+/**
+ * @brief Sets the priority that the endpoints of a group inherit, like http_endpoint_set_priority ().
+ *
+ * @param[in,out] group the group
+ * @param[in] urgency the urgency, from 0 to 7; another value is not set
+ * @param[in] incremental true when the client uses the responses as they arrive
+ * @since 2.1b-33
+ */
+CERVER_EXPORT void http_group_set_priority (
+	HttpGroup *group, const u8 urgency, const bool incremental
 );
 
 /**
