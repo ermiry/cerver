@@ -650,6 +650,7 @@ static void http2_stream_priority_apply (Http2Stream *stream) {
 	http2_scheduler_update (&connection->scheduler, &stream->schedule, &priority);
 
 	if (connection->loop) http2_loop_stream_urgency (stream, previous);
+	else if (connection->scheduler.n_queued) (void) pthread_cond_broadcast (&connection->condition);
 
 }
 
@@ -2620,7 +2621,79 @@ int http2_connection_wait_part (Http2Connection *connection, const struct timesp
 
 }
 
-// waits until the windows of the stream and of its connection have space, and takes what fits of some bytes
+// the frame of the stream is written: the next one can take its turn
+// called with the mutex of the connection
+static void http2_stream_turn_end (Http2Stream *stream) {
+
+	Http2Connection *connection = stream->connection;
+
+	if (connection->turn == stream) {
+		connection->turn = NULL;
+
+		if (connection->scheduler.n_queued) (void) pthread_cond_broadcast (&connection->condition);
+	}
+
+}
+
+// called with the mutex of the connection
+static void http2_stream_unschedule (Http2Stream *stream) {
+
+	Http2Connection *connection = stream->connection;
+
+	if (stream->schedule.queued) {
+		http2_scheduler_remove (&connection->scheduler, &stream->schedule);
+
+		if (connection->scheduler.n_queued) (void) pthread_cond_broadcast (&connection->condition);
+	}
+
+}
+
+// a stream without a window of its own does not hold the other ones
+// called with the mutex of the connection
+static void http2_stream_schedule (Http2Stream *stream) {
+
+	if (stream->send_window <= 0) http2_stream_unschedule (stream);
+
+	else if (!stream->schedule.queued) http2_scheduler_add (&stream->connection->scheduler, &stream->schedule);
+
+}
+
+// called with the mutex of the connection
+static bool http2_stream_has_turn (const Http2Stream *stream) {
+
+	const Http2Connection *connection = stream->connection;
+
+	return (connection->send_window > 0) && !connection->turn
+		&& (http2_scheduler_next (&connection->scheduler) == &stream->schedule);
+
+}
+
+// takes the windows of the next frame of the stream, that keeps its turn until the frame is written
+// called with the mutex of the connection
+static u32 http2_stream_turn_take (Http2Stream *stream, const size_t length) {
+
+	Http2Connection *connection = stream->connection;
+
+	const i64 shared = connection->send_window;
+	const i64 window = (stream->send_window < shared) ? stream->send_window : shared;
+
+	const u32 max_size = __atomic_load_n (&connection->peer_max_frame_size, __ATOMIC_RELAXED);
+
+	size_t fits = (length < (size_t) window) ? length : (size_t) window;
+	if (fits > max_size) fits = max_size;
+
+	stream->send_window -= (i64) fits;
+	connection->send_window -= (i64) fits;
+	http2_connection_updates_sent (connection, (u32) fits);
+
+	connection->turn = stream;
+	http2_scheduler_served (&connection->scheduler, &stream->schedule);
+
+	return (u32) fits;
+
+}
+
+// waits until the stream has its turn and the windows have space, and takes what fits of some bytes
 // returns the bytes that were taken, 0 on error
 static u32 http2_stream_window_take (Http2Stream *stream, const size_t length) {
 
@@ -2631,23 +2704,14 @@ static u32 http2_stream_window_take (Http2Stream *stream, const size_t length) {
 
 	(void) pthread_mutex_lock (&connection->mutex);
 
+	http2_stream_turn_end (stream);
+
 	while (!taken && !output->error) {
-		const i64 window = (stream->send_window < connection->send_window) ?
-			stream->send_window : connection->send_window;
+		http2_stream_schedule (stream);
 
 		if (http2_stream_is_cancelled (stream)) output->error = ECONNRESET;
 
-		else if (window > 0) {
-			const u32 max_size = __atomic_load_n (&connection->peer_max_frame_size, __ATOMIC_RELAXED);
-
-			size_t fits = (length < (size_t) window) ? length : (size_t) window;
-			if (fits > max_size) fits = max_size;
-
-			taken = (u32) fits;
-			stream->send_window -= (i64) taken;
-			connection->send_window -= (i64) taken;
-			http2_connection_updates_sent (connection, taken);
-		}
+		else if (http2_stream_has_turn (stream)) taken = http2_stream_turn_take (stream, length);
 
 		// the socket is not kept while the stream waits: the frames that wait leave first
 		else if (output->locked) {
@@ -2673,6 +2737,18 @@ static u32 http2_stream_window_take (Http2Stream *stream, const size_t length) {
 
 }
 
+// the stream has no more data for now
+static void http2_stream_data_end (Http2Stream *stream) {
+
+	(void) pthread_mutex_lock (&stream->connection->mutex);
+
+	http2_stream_turn_end (stream);
+	http2_stream_unschedule (stream);
+
+	(void) pthread_mutex_unlock (&stream->connection->mutex);
+
+}
+
 // gives back the window that was taken for data that does not leave: the one of the connection is of every
 // stream of it, that can wait for it
 static void http2_stream_window_return (Http2Stream *stream, const u32 taken) {
@@ -2690,13 +2766,57 @@ static void http2_stream_window_return (Http2Stream *stream, const u32 taken) {
 
 }
 
+// the socket is taken before the stream is looked at again: the reset of a stream that is cancelled after that waits
+// for the socket, and leaves after the data, never before it
+// returns 0 on success, 1 on error
+static int http2_threads_send_frame (Http2Stream *stream, const u8 *bytes, const u32 length) {
+
+	http2_output_lock (stream->output);
+
+	if (http2_stream_is_cancelled (stream)) {
+		http2_stream_window_return (stream, length);
+
+		return http2_stream_stop (stream, ECONNRESET);
+	}
+
+	const Http2Frame frame = { length, HTTP2_FRAME_TYPE_DATA, 0, stream->id };
+
+	return http2_output_frame (stream->output, &frame, bytes) ? 1 : 0;
+
+}
+
+// the stream keeps its place between the ones that send until all of its write is framed, also between the pieces of
+// a file: a less urgent one never gets a turn between two of its frames
+// returns 0 on success, 1 on error
+static int http2_threads_send_frames (Http2Stream *stream, const u8 *bytes, const size_t length) {
+
+	int retval = 0;
+
+	size_t sent = 0;
+	while (!retval && (sent < length)) {
+		const u32 taken = http2_stream_window_take (stream, length - sent);
+
+		if (!taken || http2_threads_send_frame (stream, bytes + sent, taken)) retval = 1;
+
+		else {
+			sent += taken;
+			stream->response_sent += taken;
+		}
+	}
+
+	(void) pthread_mutex_lock (&stream->connection->mutex);
+	http2_stream_turn_end (stream);
+	(void) pthread_mutex_unlock (&stream->connection->mutex);
+
+	return retval;
+
+}
+
 // the bytes of the body of a response are the DATA frames of its stream; the ones that complete the length
 // that its head said end the stream, and more than them are not a part of the response
 static int http2_threads_send_data (
 	Http2Stream *stream, const void *data, const size_t length, const bool end_stream
 ) {
-
-	const u8 *bytes = (const u8 *) data;
 
 	const bool exceeds = stream->response_has_length
 		&& ((stream->response_sent + length) > stream->response_length);
@@ -2704,27 +2824,7 @@ static int http2_threads_send_data (
 	// a response that ended has no more body
 	if (exceeds || (stream->ended && length)) return http2_stream_stop (stream, EPROTO);
 
-	size_t sent = 0;
-	while (sent < length) {
-		const u32 taken = http2_stream_window_take (stream, length - sent);
-		if (!taken) return 1;
-
-		// the socket is taken before the stream is looked at again: the reset of a stream that is cancelled
-		// after that waits for the socket, and leaves after the data, never before it
-		http2_output_lock (stream->output);
-
-		if (http2_stream_is_cancelled (stream)) {
-			http2_stream_window_return (stream, taken);
-
-			return http2_stream_stop (stream, ECONNRESET);
-		}
-
-		const Http2Frame frame = { taken, HTTP2_FRAME_TYPE_DATA, 0, stream->id };
-		if (http2_output_frame (stream->output, &frame, bytes + sent)) return 1;
-
-		sent += taken;
-		stream->response_sent += taken;
-	}
+	if (http2_threads_send_frames (stream, (const u8 *) data, length)) return 1;
 
 	const bool complete = stream->response_has_length && (stream->response_sent == stream->response_length);
 
@@ -2809,6 +2909,10 @@ static int http2_threads_end (Http2Stream *stream) {
 	Http2Output *output = stream->output;
 
 	(void) http2_output_flush (output);
+
+	// the place is left before the socket: the stream that waits for it finds its turn, and does not wait again
+	http2_stream_data_end (stream);
+
 	http2_output_unlock (output);
 
 	stream->output = NULL;
@@ -2846,15 +2950,16 @@ static int http2_threads_send_file (
 
 			// the buffer is used again, or released: its frames leave now, also the ones of a send that failed
 			if (http2_output_flush (stream->output)) failed = 1;
-
-			// the socket is not kept while the next piece is read: the thread of the connection, that answers
-			// the frames of its client, and the other responses of the connection write between two pieces
-			http2_output_unlock (stream->output);
 		}
 
 		if (!failed && !ended) {
 			if (offset) *offset += (off_t) bytes;
 			total += (size_t) bytes;
+
+			// the socket is not kept while the next piece is read: the thread of the connection, that answers
+			// the frames of its client, and the other responses of the connection write between two pieces;
+			// the last piece leaves it when the response ends, after its place
+			if (total < length) http2_output_unlock (stream->output);
 		}
 	}
 

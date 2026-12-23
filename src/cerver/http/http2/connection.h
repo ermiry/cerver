@@ -312,8 +312,9 @@ struct Http2Connection {
 	// the streams that have a WebSocket (RFC 8441)
 	Http2Stream *tunnels;
 
-	// the streams that have data and a window
+	// the streams that have data and a window, and the one whose frame is being written in the socket by its thread
 	Http2Scheduler scheduler;
+	const Http2Stream *turn;
 
 	// its client sent a priority: the streams of one that never does take turns
 	bool prioritized;
