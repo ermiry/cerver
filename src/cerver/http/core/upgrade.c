@@ -82,6 +82,12 @@ static const char *http_web_socket_response_start = {
 	"Sec-WebSocket-Accept: "
 };
 
+// the same fields for the 200 that accepts the extended CONNECT of a stream of HTTP/2
+static const char http_web_socket_field_server[] = { "Server" };
+static const char http_web_socket_field_server_value[] = { "Cerver/" CERVER_VERSION };
+static const char http_web_socket_field_protocol[] = { "Sec-WebSocket-Protocol" };
+static const char http_web_socket_field_extensions[] = { "Sec-WebSocket-Extensions" };
+
 static const char *http_web_socket_response_protocol = { "\r\nSec-WebSocket-Protocol: " };
 static const char *http_web_socket_response_extensions = { "\r\nSec-WebSocket-Extensions: " };
 
@@ -352,10 +358,88 @@ static void http_web_socket_response_part (
 // the headers of the handshake, the ones that on_upgrade () added (each one is already its line)
 // and the empty line
 // returns 0 on success, 1 on error
+// adds the fields of a list to another one
+// returns 0 on success, 1 when the list is full
+static u8 http_web_socket_fields_add_list (HttpHeaders *fields, const HttpHeaders *headers) {
+
+	u8 retval = 0;
+
+	const HttpHeaderField *field = NULL;
+	for (unsigned int idx = 0; !retval && headers && ((field = http_headers_get (headers, idx)) != NULL); idx++) {
+		size_t name_length = 0;
+		const char *name = http_headers_field_name (headers, field, &name_length);
+
+		size_t value_length = 0;
+		const char *value = http_headers_field_value (headers, field, &value_length);
+
+		retval = http_headers_add_with_name (fields, name, name_length, value, value_length);
+	}
+
+	return retval;
+
+}
+
+// the extensions that the handshake accepted, as a field
+// returns 0 on success, 1 on error
+static u8 http_web_socket_fields_add_extensions (HttpHeaders *fields, const HttpWebSocketHandshake *handshake) {
+
+	char extensions[HTTP_WEB_SOCKET_DEFLATE_HEADER_SIZE];
+	const size_t extensions_length = http_web_socket_deflate_response (
+		&handshake->deflate, extensions, HTTP_WEB_SOCKET_DEFLATE_HEADER_SIZE
+	);
+
+	return extensions_length ?
+		http_headers_add_with_name (
+			fields,
+			http_web_socket_field_extensions, sizeof (http_web_socket_field_extensions) - 1,
+			extensions, extensions_length
+		) : 1;
+
+}
+
+// the extended CONNECT of a stream of HTTP/2 is accepted with a 200 that does not end its stream
+// (RFC 8441 section 5): its head has the protocol and the extensions of the handshake and the headers of
+// on_upgrade (), the fields of the handshake of HTTP/1.1 (Upgrade, Connection, the accept) are not a part of it
+static u8 http_receive_web_socket_switch_stream (
+	HttpReceive *http_receive, const HttpWebSocketHandshake *handshake,
+	const HttpHeaders *headers
+) {
+
+	HttpHeaders fields;
+	http_headers_init (&fields);
+
+	u8 retval = http_headers_add_with_name (
+		&fields,
+		http_web_socket_field_server, sizeof (http_web_socket_field_server) - 1,
+		http_web_socket_field_server_value, sizeof (http_web_socket_field_server_value) - 1
+	);
+
+	if (!retval && handshake->protocol) {
+		retval = http_headers_add_with_name (
+			&fields,
+			http_web_socket_field_protocol, sizeof (http_web_socket_field_protocol) - 1,
+			handshake->protocol, strlen (handshake->protocol)
+		);
+	}
+
+	if (!retval && handshake->compression) retval = http_web_socket_fields_add_extensions (&fields, handshake);
+
+	if (!retval) retval = http_web_socket_fields_add_list (&fields, headers);
+
+	if (!retval) retval = http_response_send_fields (http_receive, HTTP_STATUS_OK, &fields, false);
+
+	http_headers_reset (&fields);
+
+	return retval;
+
+}
+
 static u8 http_receive_web_socket_switch (
 	HttpReceive *http_receive, const HttpWebSocketHandshake *handshake,
 	const HttpHeaders *headers
 ) {
+
+	if (http_receive->http2) return http_receive_web_socket_switch_stream (http_receive, handshake, headers);
 
 	char response[HTTP_WEB_SOCKET_RESPONSE_SIZE];
 	size_t length = 0;

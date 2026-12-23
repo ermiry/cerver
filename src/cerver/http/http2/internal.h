@@ -23,6 +23,7 @@
 
 #include "cerver/handler/handler.h"
 
+#include "cerver/http/headers/fields.h"
 #include "cerver/http/http2/http2.h"
 
 #ifdef __cplusplus
@@ -103,27 +104,129 @@ CERVER_HIDDEN bool http2_connection_start (CerverReceive *cr);
 
 /**
  * @internal
- * @brief Sends bytes of the response of HTTP/1.1 of a request through its stream: they are read as a response and
- * leave as the HEADERS and DATA frames of the stream, waiting for the window of its client until a deadline.
+ * @brief The head of a response as a stream sends it: its status and its fields, the ones that the response
+ * sends and no others (the ones of a connection of HTTP/1.1 are left out when they are encoded).
+ *
+ * @since 2.1b-31
+ */
+typedef struct Http2ResponseHead {
+
+	/** @internal @brief The status of the response; one below 200 is an interim response. */
+	unsigned int status;
+	/** @internal @brief The fields of the head, it can be NULL for a head that only has its status. */
+	const HttpHeaders *fields;
+
+} Http2ResponseHead;
+
+/**
+ * @internal
+ * @brief How the response of a stream reaches its client and how its request is read: everything of a stream
+ * that touches the socket of its connection is behind these methods, one table for each model of a cerver.
+ *
+ * The methods that send are called by the thread that handles the request, between begin and end; they return 0
+ * or the errno of what stopped the response (ECONNRESET for a stream that was reset or a connection that ended,
+ * EAGAIN when the deadline of the response expired, ENOMEM), and what they are given is only theirs during the
+ * call.
+ *
+ * @since 2.1b-31
+ */
+typedef struct Http2Transport {
+
+	/**
+	 * @internal
+	 * @brief Sends the head of a response; an interim one can be sent several times before the final one.
+	 */
+	int (*send_head) (Http2Stream *stream, const Http2ResponseHead *head, const bool end_stream);
+	/** @internal @brief Sends bytes of the body of the response, waiting for the window of its client. */
+	int (*send_data) (Http2Stream *stream, const void *data, const size_t length, const bool end_stream);
+	/** @internal @brief Sends the trailers of the response, that end its stream. */
+	int (*send_trailers) (Http2Stream *stream, const HttpHeaders *trailers);
+	/**
+	 * @internal
+	 * @brief Sends a part of a file as bytes of the body: from an offset that it moves, or from where the file
+	 * is with a NULL one. It sets the bytes that left, and returns 0 with less of them for a file that ended.
+	 */
+	int (*send_file) (Http2Stream *stream, const int file, off_t *offset, const size_t length, size_t *sent);
+	/**
+	 * @internal
+	 * @brief The handler of the request read bytes of its body: their window goes back to the client. Called
+	 * without the mutex of the connection.
+	 */
+	void (*consumed) (Http2Stream *stream, const size_t bytes);
+	/** @internal @brief Resets the stream with an error of HTTP/2. */
+	void (*reset) (Http2Stream *stream, const u32 error);
+	/** @internal @brief Starts the sends of a response that leave together, until a deadline. */
+	void (*begin) (Http2Stream *stream, const struct timespec *deadline);
+	/** @internal @brief Ends the sends that begin started: what waited leaves. Returns 0 or an errno. */
+	int (*end) (Http2Stream *stream);
+
+} Http2Transport;
+
+/**
+ * @internal
+ * @brief Sends the head of the response of a request through its stream, and the bytes of its body that are
+ * already there with it.
+ *
+ * @param[in,out] stream the stream of the request
+ * @param[in] head the head of the response
+ * @param[in] parts the bytes of the body, it can be NULL
+ * @param[in] n_parts the number of parts
+ * @param[in] end_stream the response is complete with this: nothing of it follows
+ * @param[in] deadline the deadline of the response
+ * @param[out] sent the bytes of the body that were taken, it can be NULL
+ * @param[out] error the errno of a failure: EAGAIN when the deadline expired, ECONNRESET for a stream that was
+ * reset or a connection that ended, EPROTO for a body longer than the length that its head said; it can be NULL
+ * @retval 0 the head and every part were taken
+ * @retval 1 on error
+ * @since 2.1b-31
+ */
+CERVER_HIDDEN u8 http2_stream_send_head (
+	Http2Stream *stream, const Http2ResponseHead *head,
+	const struct iovec *parts, const int n_parts, const bool end_stream,
+	const struct timespec *deadline, size_t *sent, int *error
+);
+
+/**
+ * @internal
+ * @brief Sends bytes of the body of the response of a request through its stream, as its DATA frames, waiting
+ * for the window of its client until a deadline. The bytes that complete the length that the head of the
+ * response said end the stream.
  *
  * @param[in,out] stream the stream of the request
  * @param[in] parts the bytes
  * @param[in] n_parts the number of parts
  * @param[in] deadline the deadline of the response
  * @param[out] sent the bytes that were taken, it can be NULL
- * @param[out] error the errno of a failure: EAGAIN when the deadline expired, ECONNRESET for a stream that was
- * reset or a connection that ended, EPROTO for bytes that are not a response; it can be NULL
+ * @param[out] error the errno of a failure, like in http2_stream_send_head (); it can be NULL
  * @retval 0 every part was taken
  * @retval 1 on error
+ * @since 2.1b-31
  */
-CERVER_HIDDEN u8 http2_stream_send (
+CERVER_HIDDEN u8 http2_stream_send_data (
 	Http2Stream *stream, const struct iovec *parts, const int n_parts,
 	const struct timespec *deadline, size_t *sent, int *error
 );
 
 /**
  * @internal
- * @brief Sends a part of a file as bytes of the body of the response of a stream, like http2_stream_send ().
+ * @brief Sends the trailers of the response of a request through its stream: a header block that ends it.
+ *
+ * @param[in,out] stream the stream of the request
+ * @param[in] trailers the trailers
+ * @param[in] deadline the deadline of the response
+ * @param[out] error the errno of a failure, like in http2_stream_send_head (); it can be NULL
+ * @retval 0 the trailers were taken
+ * @retval 1 on error
+ * @since 2.1b-31
+ */
+CERVER_HIDDEN u8 http2_stream_send_trailers (
+	Http2Stream *stream, const HttpHeaders *trailers,
+	const struct timespec *deadline, int *error
+);
+
+/**
+ * @internal
+ * @brief Sends a part of a file as bytes of the body of the response of a stream, like http2_stream_send_data ().
  *
  * @param[in,out] stream the stream of the request
  * @param[in] file_fd the fd of the file

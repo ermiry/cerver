@@ -94,6 +94,13 @@
 #define HTTP2_FILE_BUFFER_SIZE					(1 << 14)
 
 // the statuses of the responses that the connection sends by itself
+// the first status of a final response, the ones below it are interim (RFC 9110 section 15.2)
+#define HTTP2_STATUS_FINAL_MIN					200
+
+// a content-length in decimal with its '\0', and the base that it is read with
+#define HTTP2_RESPONSE_LENGTH_SIZE				24
+#define HTTP2_RESPONSE_LENGTH_BASE				10
+
 #define HTTP2_STATUS_TOO_LARGE					413
 #define HTTP2_STATUS_FIELDS_TOO_LARGE			431
 #define HTTP2_STATUS_NOT_IMPLEMENTED			501
@@ -159,11 +166,15 @@ struct Http2Stream {
 	// the request of the stream, written by the thread of the connection until it is dispatched
 	Http2RequestWriter *writer;
 
-	// the response of the stream, used only by the thread that handles its request
-	Http2ResponseReader *reader;
+	// the response of the stream, used only by the thread that handles its request:
+	// the frames that wait to leave, its final head, the length that the head said and what left of its body
+	Http2Output batch;
 	Http2Output *output;
 	bool head_sent;
 	bool ended;
+	bool response_has_length;
+	u64 response_length;
+	u64 response_sent;
 
 	// the request was the extended CONNECT of a WebSocket (RFC 8441): the data of the stream are its frames
 	bool tunnel;
@@ -274,6 +285,9 @@ struct Http2Connection {
 
 	// the requests that its streams handled
 	unsigned int n_requests;
+
+	// how the responses of its streams reach its socket
+	const Http2Transport *transport;
 
 };
 
@@ -661,7 +675,6 @@ static Http2Stream *http2_stream_create (Http2Connection *connection, const u32 
 static void http2_stream_delete (Http2Stream *stream) {
 
 	http2_request_writer_delete (stream->writer);
-	http2_response_reader_delete (stream->reader);
 
 	free (stream->tunnel_bytes);
 	(void) pthread_mutex_destroy (&stream->tunnel_mutex);
@@ -1884,13 +1897,41 @@ static bool http2_stream_send_event (Http2Stream *stream, const Http2StreamEvent
 
 }
 
-static int http2_stream_on_head (
-	void *data, const unsigned int status, const HttpHeaders *headers, const bool interim
+static int http2_stream_end (Http2Stream *stream);
+
+// the length that the head of a response says, for the end of its stream
+static void http2_stream_response_length (Http2Stream *stream, const HttpHeaders *fields) {
+
+	const HttpHeaderField *field = fields ? http_headers_find (fields, HTTP_HEADER_CONTENT_LENGTH, 0) : NULL;
+	if (field) {
+		size_t length = 0;
+		const char *value = http_headers_field_value (fields, field, &length);
+
+		char number[HTTP2_RESPONSE_LENGTH_SIZE] = { 0 };
+		if (value && length && (length < HTTP2_RESPONSE_LENGTH_SIZE)) {
+			(void) memcpy (number, value, length);
+
+			char *end = NULL;
+			const unsigned long long parsed = strtoull (number, &end, HTTP2_RESPONSE_LENGTH_BASE);
+			if (end && (*end == '\0')) {
+				stream->response_has_length = true;
+				stream->response_length = (u64) parsed;
+			}
+		}
+	}
+
+}
+
+// the head of a response is a header block of its stream; a status below 200 is an interim response,
+// that can be followed by others and by the final one
+static int http2_threads_send_head (
+	Http2Stream *stream, const Http2ResponseHead *head, const bool end_stream
 ) {
 
-	Http2Stream *stream = (Http2Stream *) data;
 	Http2Connection *connection = stream->connection;
 	Http2Output *output = stream->output;
+
+	const bool interim = (head->status < HTTP2_STATUS_FINAL_MIN);
 
 	if (!interim && !http2_stream_send_event (stream, HTTP2_STREAM_EVENT_SEND_HEADERS)) {
 		return http2_stream_stop (stream, ECONNRESET);
@@ -1900,10 +1941,10 @@ static int http2_stream_on_head (
 	http2_output_lock (output);
 	if (http2_output_flush (output)) return 1;
 
-	const HttpHeaders *lists[] = { headers };
+	const HttpHeaders *lists[] = { head->fields };
 
 	http2_hpack_encoder_begin (connection->encoder);
-	if (http2_response_head_encode (connection->encoder, status, lists, 1)) {
+	if (http2_response_head_encode (connection->encoder, head->status, lists, 1)) {
 		http2_connection_encoder_failed (connection);
 
 		return http2_stream_stop (stream, ENOMEM);
@@ -1915,10 +1956,16 @@ static int http2_stream_on_head (
 	if (http2_output_block (output, stream->id, 0, block, size)) return 1;
 
 	// only the head of the final response can carry the end of its stream
-	if (interim) output->last = NULL;
-	else stream->head_sent = true;
+	if (interim) {
+		output->last = NULL;
 
-	return 0;
+		return 0;
+	}
+
+	stream->head_sent = true;
+	http2_stream_response_length (stream, head->fields);
+
+	return end_stream ? http2_stream_end (stream) : 0;
 
 }
 
@@ -1971,9 +2018,19 @@ static u32 http2_stream_window_take (Http2Stream *stream, const size_t length) {
 
 }
 
-static int http2_stream_on_data (void *data, const u8 *bytes, const size_t length) {
+// the bytes of the body of a response are the DATA frames of its stream; the ones that complete the length
+// that its head said end the stream, and more than them are not a part of the response
+static int http2_threads_send_data (
+	Http2Stream *stream, const void *data, const size_t length, const bool end_stream
+) {
 
-	Http2Stream *stream = (Http2Stream *) data;
+	const u8 *bytes = (const u8 *) data;
+
+	const bool exceeds = stream->response_has_length
+		&& ((stream->response_sent + length) > stream->response_length);
+
+	// a response that ended has no more body
+	if (exceeds || (stream->ended && length)) return http2_stream_stop (stream, EPROTO);
 
 	size_t sent = 0;
 	while (sent < length) {
@@ -1984,16 +2041,18 @@ static int http2_stream_on_data (void *data, const u8 *bytes, const size_t lengt
 		if (http2_output_frame (stream->output, &frame, bytes + sent)) return 1;
 
 		sent += taken;
+		stream->response_sent += taken;
 	}
 
-	return 0;
+	const bool complete = stream->response_has_length && (stream->response_sent == stream->response_length);
+
+	return (end_stream || complete) ? http2_stream_end (stream) : 0;
 
 }
 
 // the trailers of the response are a header block that ends its stream (RFC 9113 section 8.1)
-static int http2_stream_on_trailers (void *data, const HttpHeaders *trailers) {
+static int http2_threads_send_trailers (Http2Stream *stream, const HttpHeaders *trailers) {
 
-	Http2Stream *stream = (Http2Stream *) data;
 	Http2Connection *connection = stream->connection;
 	Http2Output *output = stream->output;
 
@@ -2022,9 +2081,8 @@ static int http2_stream_on_trailers (void *data, const HttpHeaders *trailers) {
 }
 
 // the end of the response is the end of its stream: in the last frame of the stream that waits, or in an empty one
-static int http2_stream_on_end (void *data) {
+static int http2_stream_end (Http2Stream *stream) {
 
-	Http2Stream *stream = (Http2Stream *) data;
 	Http2Output *output = stream->output;
 
 	// the trailers already ended the stream
@@ -2048,51 +2106,168 @@ static int http2_stream_on_end (void *data) {
 
 }
 
-// what the response of a stream could not do, as the errno of a send
-static int http2_stream_send_error (const Http2Output *output, const Http2BridgeError error) {
+// the frames of a response wait in the batch of its stream, that takes the socket when it has to write:
+// only the thread that handles the request of the stream sends its response
+static void http2_threads_begin (Http2Stream *stream, const struct timespec *deadline) {
 
-	int result = EPROTO;
+	stream->output = &stream->batch;
 
-	if (output->error) result = output->error;
-
-	else if (error == HTTP2_BRIDGE_ERROR_MEMORY) result = ENOMEM;
-
-	return result;
+	http2_output_init (stream->output, stream->connection, deadline);
 
 }
 
-u8 http2_stream_send (
+// the frames that wait point to the bytes of the caller: they leave before it gets them back
+static int http2_threads_end (Http2Stream *stream) {
+
+	Http2Output *output = stream->output;
+
+	(void) http2_output_flush (output);
+	http2_output_unlock (output);
+
+	stream->output = NULL;
+
+	return output->error;
+
+}
+
+// a part of a file is read by pieces, and each one leaves before the next one is read
+static int http2_threads_send_file (
+	Http2Stream *stream, const int file, off_t *offset, const size_t length, size_t *sent
+) {
+
+	int failed = 0;
+	bool ended = false;
+	size_t total = 0;
+
+	char *buffer = (char *) malloc (HTTP2_FILE_BUFFER_SIZE);
+	if (!buffer) return http2_stream_stop (stream, ENOMEM);
+
+	while (!failed && !ended && (total < length)) {
+		const size_t left = length - total;
+		const size_t wanted = (left < HTTP2_FILE_BUFFER_SIZE) ? left : HTTP2_FILE_BUFFER_SIZE;
+
+		// without an offset the file is read from where it is
+		const ssize_t bytes = offset ? pread (file, buffer, wanted, *offset) : read (file, buffer, wanted);
+
+		if (bytes < 0) failed = http2_stream_stop (stream, errno);
+
+		// a file that ended before its part is not an error of the send
+		else if (!bytes) ended = true;
+
+		// the buffer is used again: its frames leave now
+		else if (
+			http2_threads_send_data (stream, buffer, (size_t) bytes, false)
+			|| http2_output_flush (stream->output)
+		) {
+			failed = 1;
+		}
+
+		else {
+			if (offset) *offset += (off_t) bytes;
+			total += (size_t) bytes;
+		}
+	}
+
+	free (buffer);
+
+	*sent = total;
+
+	return failed;
+
+}
+
+static void http2_threads_reset (Http2Stream *stream, const u32 error) {
+
+	(void) http2_connection_send_word (
+		stream->connection, HTTP2_FRAME_TYPE_RST_STREAM, stream->id, error
+	);
+
+}
+
+// how a cerver whose connections have a thread of their own sends: the thread that handles a request writes its
+// frames to the socket, with the write mutex of the socket, and waits there for the window of its client
+static const Http2Transport http2_transport_threads = {
+	http2_threads_send_head, http2_threads_send_data, http2_threads_send_trailers, http2_threads_send_file,
+	NULL, http2_threads_reset, http2_threads_begin, http2_threads_end
+};
+
+// what the sends of a response did, as the result of a send and its errno
+static u8 http2_stream_sent (Http2Stream *stream, const int failed, int *error) {
+
+	const Http2Transport *transport = stream->connection->transport;
+
+	const int ended = transport->end (stream);
+
+	const u8 retval = (failed || ended) ? 1 : 0;
+
+	// a method that failed without an errno of its own could not write to the socket
+	if (error) *error = retval ? (ended ? ended : EPIPE) : 0;
+
+	return retval;
+
+}
+
+u8 http2_stream_send_head (
+	Http2Stream *stream, const Http2ResponseHead *head,
+	const struct iovec *parts, const int n_parts, const bool end_stream,
+	const struct timespec *deadline, size_t *sent, int *error
+) {
+
+	const Http2Transport *transport = stream->connection->transport;
+
+	transport->begin (stream, deadline);
+
+	// the end of the stream goes in the last thing that the response sends
+	int failed = transport->send_head (stream, head, end_stream && !n_parts);
+
+	size_t total = 0;
+	for (int index = 0; !failed && (index < n_parts); index++) {
+		failed = transport->send_data (
+			stream, parts[index].iov_base, parts[index].iov_len, end_stream && (index == (n_parts - 1))
+		);
+
+		if (!failed) total += parts[index].iov_len;
+	}
+
+	if (sent) *sent = total;
+
+	return http2_stream_sent (stream, failed, error);
+
+}
+
+u8 http2_stream_send_data (
 	Http2Stream *stream, const struct iovec *parts, const int n_parts,
 	const struct timespec *deadline, size_t *sent, int *error
 ) {
 
-	Http2Output output;
-	http2_output_init (&output, stream->connection, deadline);
-	stream->output = &output;
+	const Http2Transport *transport = stream->connection->transport;
 
+	transport->begin (stream, deadline);
+
+	int failed = 0;
 	size_t total = 0;
-	Http2BridgeError result = HTTP2_BRIDGE_ERROR_NONE;
+	for (int index = 0; !failed && (index < n_parts); index++) {
+		failed = transport->send_data (stream, parts[index].iov_base, parts[index].iov_len, false);
 
-	for (int index = 0; (result == HTTP2_BRIDGE_ERROR_NONE) && (index < n_parts); index++) {
-		result = http2_response_reader_feed (
-			stream->reader, (const char *) parts[index].iov_base, parts[index].iov_len
-		);
-
-		if (result == HTTP2_BRIDGE_ERROR_NONE) total += parts[index].iov_len;
+		if (!failed) total += parts[index].iov_len;
 	}
 
-	u8 retval = (result == HTTP2_BRIDGE_ERROR_NONE) ? 0 : 1;
-
-	// the frames that wait point to the bytes of the caller: they leave before it gets them back
-	if (http2_output_flush (&output)) retval = 1;
-	http2_output_unlock (&output);
-
-	stream->output = NULL;
-
 	if (sent) *sent = total;
-	if (error) *error = retval ? http2_stream_send_error (&output, result) : 0;
 
-	return retval;
+	return http2_stream_sent (stream, failed, error);
+
+}
+
+u8 http2_stream_send_trailers (
+	Http2Stream *stream, const HttpHeaders *trailers,
+	const struct timespec *deadline, int *error
+) {
+
+	const Http2Transport *transport = stream->connection->transport;
+
+	transport->begin (stream, deadline);
+
+	return http2_stream_sent (stream, transport->send_trailers (stream, trailers), error);
 
 }
 
@@ -2101,44 +2276,22 @@ u8 http2_stream_send_file (
 	const struct timespec *deadline, size_t *sent, int *error
 ) {
 
-	u8 retval = 0;
-	int failed = 0;
+	const Http2Transport *transport = stream->connection->transport;
+
+	transport->begin (stream, deadline);
+
 	size_t total = 0;
-
-	char *buffer = (char *) malloc (HTTP2_FILE_BUFFER_SIZE);
-	if (!buffer) {
-		retval = 1;
-		failed = ENOMEM;
-	}
-
-	while (!retval && (total < count)) {
-		const size_t left = count - total;
-		const size_t wanted = (left < HTTP2_FILE_BUFFER_SIZE) ? left : HTTP2_FILE_BUFFER_SIZE;
-
-		// without an offset the file is read from where it is
-		const ssize_t bytes = offset ? pread (file_fd, buffer, wanted, *offset) : read (file_fd, buffer, wanted);
-
-		// a file that ended before its part is not an error of the send
-		if (bytes <= 0) {
-			retval = 1;
-			failed = (bytes < 0) ? errno : 0;
-		}
-
-		else {
-			const struct iovec part = { buffer, (size_t) bytes };
-			retval = http2_stream_send (stream, &part, 1, deadline, NULL, &failed);
-
-			if (!retval) {
-				if (offset) *offset += (off_t) bytes;
-				total += (size_t) bytes;
-			}
-		}
-	}
-
-	free (buffer);
+	const int failed = transport->send_file (stream, file_fd, offset, count, &total);
 
 	if (sent) *sent = total;
-	if (error) *error = failed;
+
+	int send_error = 0;
+	u8 retval = http2_stream_sent (stream, failed, &send_error);
+
+	// a file that ended before its part did not send all of it, without an errno
+	if (!retval && (total < count)) retval = 1;
+
+	if (error) *error = send_error;
 
 	return retval;
 
@@ -2150,21 +2303,23 @@ static void http2_stream_finish (Http2Stream *stream) {
 
 	Http2Connection *connection = stream->connection;
 
-	struct timespec deadline = { 0, 0 };
-	http2_connection_deadline (connection, &deadline);
+	const Http2Transport *transport = connection->transport;
 
-	Http2Output output;
-	http2_output_init (&output, connection, &deadline);
-	stream->output = &output;
+	bool complete = stream->ended;
 
-	const Http2BridgeError result = http2_response_reader_finish (stream->reader);
+	// the body of a response whose head said no length is all that its handler sent
+	if (!complete && stream->head_sent && !stream->response_has_length) {
+		struct timespec deadline = { 0, 0 };
+		http2_connection_deadline (connection, &deadline);
 
-	(void) http2_output_flush (&output);
-	http2_output_unlock (&output);
+		transport->begin (stream, &deadline);
+		(void) transport->send_data (stream, NULL, 0, true);
+		(void) transport->end (stream);
 
-	stream->output = NULL;
+		complete = true;
+	}
 
-	if ((result != HTTP2_BRIDGE_ERROR_NONE) && !http2_stream_is_cancelled (stream)) {
+	if (!complete && !http2_stream_is_cancelled (stream)) {
 		(void) pthread_mutex_lock (&connection->mutex);
 
 		if (stream->in_table) http2_stream_cancel (connection, stream);
@@ -2174,9 +2329,7 @@ static void http2_stream_finish (Http2Stream *stream) {
 
 		CERVER_STATS_ADD (connection->server->stats.n_stream_errors, 1);
 
-		(void) http2_connection_send_word (
-			connection, HTTP2_FRAME_TYPE_RST_STREAM, stream->id, HTTP2_ERROR_INTERNAL_ERROR
-		);
+		transport->reset (stream, HTTP2_ERROR_INTERNAL_ERROR);
 	}
 
 }
@@ -2610,19 +2763,11 @@ static void http2_stream_handle (Http2Stream *stream) {
 
 	Http2Connection *connection = stream->connection;
 
-	const Http2ResponseSink sink = {
-		stream, http2_stream_on_head, http2_stream_on_data, http2_stream_on_trailers, http2_stream_on_end
-	};
-
-	stream->reader = http2_response_reader_create (&sink, http2_request_writer_is_head (stream->writer));
-
-	if (stream->tunnel) http2_response_reader_set_tunnel (stream->reader);
-
-	// the 101 of an extended CONNECT opens its WebSocket over the stream, before the receive takes its handshake
+	// the response of an extended CONNECT opens its WebSocket over the stream, before the receive takes its handshake
 	bool opened = false;
 	bool tunneled = false;
 
-	HttpReceive *http_receive = stream->reader ? http_receive_create (connection->cr) : NULL;
+	HttpReceive *http_receive = http_receive_create (connection->cr);
 	if (http_receive) {
 		http_receive->http2 = stream;
 
@@ -2633,7 +2778,7 @@ static void http2_stream_handle (Http2Stream *stream) {
 
 		http_receive->handler (http_receive, (ssize_t) length, (char *) request);
 
-		opened = stream->tunnel && http_receive->upgraded && http2_response_reader_is_complete (stream->reader);
+		opened = stream->tunnel && http_receive->upgraded && stream->head_sent;
 		tunneled = opened && http2_stream_tunnel_start (stream, http_receive);
 
 		http_access_request (http_receive);
@@ -2646,7 +2791,7 @@ static void http2_stream_handle (Http2Stream *stream) {
 
 	if (opened) http2_stream_tunnel_failed (stream);
 
-	else if (stream->reader) http2_stream_finish (stream);
+	else if (http_receive) http2_stream_finish (stream);
 
 	// without memory for its request the stream is refused
 	else {
@@ -2807,6 +2952,8 @@ static Http2Connection *http2_connection_create (CerverReceive *cr) {
 		connection->socket = cr->socket;
 
 		connection->settings = http_cerver->http2->settings;
+
+		connection->transport = &http2_transport_threads;
 
 		(void) pthread_mutex_init (&connection->mutex, NULL);
 		http2_connection_condition_init (connection);

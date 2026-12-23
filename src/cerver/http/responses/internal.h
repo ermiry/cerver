@@ -87,6 +87,38 @@ CERVER_HIDDEN u8 http_response_send_interim (
 
 /**
  * @internal
+ * @brief Sends the head of a response of a request of HTTP/2 from its fields, through its stream, and counts it
+ * with its status: a head that cerver writes itself, like the one that accepts an extended CONNECT.
+ *
+ * @param[in] http_receive the receive of the request, of a stream of HTTP/2
+ * @param[in] status the status of the response
+ * @param[in] fields the fields of the head, it can be NULL
+ * @param[in] complete the response is complete with its head, that ends its stream
+ * @retval 0 the head was sent
+ * @retval 1 it was not sent, or the request is not of HTTP/2
+ * @since 2.1b-31
+ */
+CERVER_HIDDEN u8 http_response_send_fields (
+	const struct _HttpReceive *http_receive, const http_status status,
+	const HttpHeaders *fields, const bool complete
+);
+
+/**
+ * @internal
+ * @brief Sends the trailers of a response of a request of HTTP/2 through its stream, that they end.
+ *
+ * @param[in] http_receive the receive of the request, of a stream of HTTP/2
+ * @param[in] trailers the trailers
+ * @retval 0 the trailers were sent
+ * @retval 1 they were not sent, or the request is not of HTTP/2
+ * @since 2.1b-31
+ */
+CERVER_HIDDEN u8 http_response_send_trailers (
+	const struct _HttpReceive *http_receive, const HttpHeaders *trailers
+);
+
+/**
+ * @internal
  * @brief Answers a request of an event loop that the cerver can not run with #HTTP_RESPONSE_SERVICE_UNAVAILABLE,
  * and counts it with its status.
  *

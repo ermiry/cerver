@@ -31,7 +31,7 @@ static const size_t http_stream_trailers_chunk_length = sizeof (HTTP_STREAM_TRAI
 // has no version, and the data of a stream of HTTP/2 is not chunked
 static bool http_stream_is_chunked (const HttpReceive *http_receive) {
 
-	return http_receive->message.version == HTTP_PROTOCOL_VERSION_1_1;
+	return !http_receive->http2 && (http_receive->message.version == HTTP_PROTOCOL_VERSION_1_1);
 
 }
 
@@ -168,6 +168,15 @@ static u8 http_stream_send_end (const HttpReceive *http_receive, const HttpHeade
 
 }
 
+// a list without headers is the same as no trailers
+static bool http_stream_has_trailers (const HttpHeaders *trailers) {
+
+	size_t lines_length = 0;
+
+	return trailers && http_headers_lines (trailers, &lines_length) && lines_length;
+
+}
+
 static u8 http_stream_end (HttpReceive *receive, const HttpHeaders *trailers) {
 
 	u8 retval = 1;
@@ -176,7 +185,20 @@ static u8 http_stream_end (HttpReceive *receive, const HttpHeaders *trailers) {
 		receive->stream.state = HTTP_STREAM_STATE_ENDED;
 
 		retval = 0;
-		if (receive->stream.chunked && !http_stream_is_head (receive)) {
+
+		// the end of the data of a stream of HTTP/2 is the end of its response, that its trailers carry
+		// when it has them; without them its stream ends when its handler is done
+		if (receive->http2) {
+			if (http_stream_has_trailers (trailers) && !http_stream_is_head (receive)) {
+				retval = http_response_send_trailers (receive, trailers);
+
+				if (retval) receive->stream.state = HTTP_STREAM_STATE_FAILED;
+			}
+
+			if (!retval) receive->framed = true;
+		}
+
+		else if (receive->stream.chunked && !http_stream_is_head (receive)) {
 			retval = http_stream_send_end (receive, trailers);
 
 			if (retval) receive->stream.state = HTTP_STREAM_STATE_FAILED;

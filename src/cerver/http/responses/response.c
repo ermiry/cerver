@@ -1155,8 +1155,9 @@ static u8 http_response_transport_send (
 
 	HttpConnection *connection = http_receive->connection;
 
+	// the head of a response of HTTP/2 never comes here: these are bytes of its body
 	if (http_receive->http2) {
-		return http2_stream_send (
+		return http2_stream_send_data (
 			http_receive->http2, parts, n_parts, http_response_send_deadline (http_receive), sent, error
 		);
 	}
@@ -1289,6 +1290,52 @@ u8 http_response_send_interim (
 
 }
 
+u8 http_response_send_fields (
+	const HttpReceive *http_receive, const http_status status,
+	const HttpHeaders *fields, const bool complete
+) {
+
+	u8 retval = 1;
+
+	if (http_receive->http2) {
+		http_response_mark_responded (http_receive);
+
+		const Http2ResponseHead head = { (unsigned int) status, fields };
+
+		int error = 0;
+		retval = http2_stream_send_head (
+			http_receive->http2, &head, NULL, 0, complete,
+			http_response_send_deadline (http_receive), NULL, &error
+		);
+
+		if (!retval) http_response_sent (http_receive, status, 0);
+
+		else http_response_send_failed (http_receive, http_response_stream_operation, error ? error : EPIPE, 0);
+	}
+
+	return retval;
+
+}
+
+u8 http_response_send_trailers (
+	const HttpReceive *http_receive, const HttpHeaders *trailers
+) {
+
+	u8 retval = 1;
+
+	if (http_receive->http2) {
+		int error = 0;
+		retval = http2_stream_send_trailers (
+			http_receive->http2, trailers, http_response_send_deadline (http_receive), &error
+		);
+
+		if (retval) http_response_send_failed (http_receive, http_response_stream_operation, error ? error : EPIPE, 0);
+	}
+
+	return retval;
+
+}
+
 #pragma endregion
 
 #pragma region message
@@ -1298,6 +1345,15 @@ static const char http_response_headers_end[] = { "\r\n\r\n" };
 static const size_t http_response_headers_end_length = 4;
 
 static const char http_response_header_name_separator = ':';
+
+// the Server header that the status line of HTTP/1.1 is followed by, for a protocol that sends fields
+static const char http_response_server_name[] = { "Server" };
+static const char http_response_server_value[] = { "Cerver/" CERVER_VERSION };
+
+// the ends of a line of a header and the space before its value
+static const char http_response_line_feed = '\n';
+static const char http_response_carriage_return = '\r';
+static const char http_response_field_space = ' ';
 
 static const char http_response_vary_origin[] = { "Origin" };
 static const char http_response_vary_encoding[] = { "Accept-Encoding" };
@@ -1985,6 +2041,187 @@ static void http_response_body_sent (
 
 }
 
+// what the send of a message did: a message that left is counted with its size,
+// and one that did not is logged with the status that it tried to send
+static u8 http_response_message_sent (
+	const HttpReceive *http_receive, const HttpResponseMessage *message,
+	const bool with_body, const u8 retval, const size_t size
+) {
+
+	if (!retval) {
+		http_response_sent (http_receive, message->status, size);
+
+		((HttpReceive *) http_receive)->framed = http_response_message_is_framed (
+			http_receive, message, with_body
+		);
+	}
+
+	else {
+		((HttpReceive *) http_receive)->status = message->status;
+	}
+
+	return retval;
+
+}
+
+// adds a field of a list to another one
+// returns 0 on success, 1 when the list is full
+static u8 http_response_fields_add (
+	HttpHeaders *fields, const HttpHeaders *owner, const HttpHeaderField *field
+) {
+
+	size_t name_length = 0;
+	const char *name = http_headers_field_name (owner, field, &name_length);
+
+	size_t value_length = 0;
+	const char *value = http_headers_field_value (owner, field, &value_length);
+
+	return http_headers_add_with_name (fields, name, name_length, value, value_length);
+
+}
+
+// adds the fields of one of the lists of the message that it sends, the ones that http_response_message_lines ()
+// writes for HTTP/1.1; the ones that cerver adds for the request are all sent
+// returns 0 on success, 1 when the list is full
+static u8 http_response_fields_add_list (
+	const HttpResponseMessage *message, const HttpHeaders *owner, HttpHeaders *fields
+) {
+
+	u8 retval = 0;
+
+	const bool defaults = (owner == message->defaults);
+	const bool extra = (owner == &message->extra);
+
+	const HttpHeaderField *field = NULL;
+	for (unsigned int idx = 0; !retval && owner && ((field = http_headers_get (owner, idx)) != NULL); idx++) {
+		if (
+			extra || (
+				(!defaults || http_response_default_applies (message->headers, owner, field))
+				&& http_response_message_keeps (message, owner, field)
+			)
+		) {
+			retval = http_response_fields_add (fields, owner, field);
+		}
+	}
+
+	return retval;
+
+}
+
+// adds the fields of a header that is only known as its bytes of HTTP/1.1: its lines after the status line
+// returns 0 on success, 1 for a line without a name or when the list is full
+static u8 http_response_fields_add_lines (
+	HttpHeaders *fields, const char *header, const size_t header_length
+) {
+
+	u8 retval = 0;
+
+	const char *end = header + header_length;
+	const char *line = (const char *) memchr (header, http_response_line_feed, header_length);
+
+	// the first line is the status line
+	if (line) line += 1;
+
+	while (!retval && line && (line < end)) {
+		const char *next = (const char *) memchr (line, http_response_line_feed, (size_t) (end - line));
+		const char *line_end = next ? next : end;
+
+		if ((line_end > line) && (line_end[-1] == http_response_carriage_return)) line_end -= 1;
+
+		const char *colon = (const char *) memchr (
+			line, http_response_header_name_separator, (size_t) (line_end - line)
+		);
+
+		// the empty line ends the header
+		if (line_end == line) break;
+
+		if (!colon) retval = 1;
+
+		else {
+			const char *value = colon + 1;
+			while ((value < line_end) && (*value == http_response_field_space)) value += 1;
+
+			retval = http_headers_add_with_name (
+				fields, line, (size_t) (colon - line), value, (size_t) (line_end - value)
+			);
+		}
+
+		line = next ? next + 1 : NULL;
+	}
+
+	return retval;
+
+}
+
+// the fields of the head of a message for a protocol that does not send the bytes of HTTP/1.1: the Server one,
+// the ones of its lists that it sends, and the ones that cerver adds for the request
+// returns 0 on success, 1 on error
+static u8 http_response_message_fields (const HttpResponseMessage *message, HttpHeaders *fields) {
+
+	// the bytes of a header that was set as bytes already have their Server
+	if (!message->headers) {
+		return http_response_fields_add_lines (fields, message->header, message->header_length)
+			|| http_response_fields_add_list (message, &message->extra, fields);
+	}
+
+	return http_headers_add_with_name (
+		fields,
+		http_response_server_name, sizeof (http_response_server_name) - 1,
+		http_response_server_value, sizeof (http_response_server_value) - 1
+	)
+		|| http_response_fields_add_list (message, message->headers, fields)
+		|| http_response_fields_add_list (message, message->defaults, fields)
+		|| http_response_fields_add_list (message, &message->extra, fields);
+
+}
+
+// the message of a request of HTTP/2 leaves through its stream: its head as the fields that it sends and its
+// body as the data of the stream, that ends with a message that is complete
+// returns 0 on success, 1 on error
+static u8 http_response_message_send_stream (
+	const HttpReceive *http_receive, const HttpResponseMessage *message,
+	const bool with_body, const size_t body_length
+) {
+
+	http_response_mark_responded (http_receive);
+
+	HttpHeaders fields;
+	http_headers_init (&fields);
+
+	size_t sent = 0;
+	int error = ENOMEM;
+
+	u8 retval = http_response_message_fields (message, &fields);
+	if (!retval) {
+		const Http2ResponseHead head = { (unsigned int) message->status, &fields };
+
+		struct iovec part;
+		part.iov_base = (void *) message->body;
+		part.iov_len = body_length;
+
+		// a head that is followed by its body (a file, the pieces of a stream) does not end the stream
+		const bool complete = http_response_is_head (http_receive)
+			|| http_response_status_has_no_body (message->status)
+			|| (with_body && (http_receive->stream.state != HTTP_STREAM_STATE_STARTED));
+
+		retval = http2_stream_send_head (
+			http_receive->http2, &head, &part, body_length ? 1 : 0, complete,
+			http_response_send_deadline (http_receive), &sent, &error
+		);
+	}
+
+	http_headers_reset (&fields);
+
+	if (retval) {
+		http_response_sent_bytes (http_receive, sent);
+
+		http_response_send_failed (http_receive, http_response_stream_operation, error ? error : EPIPE, body_length - sent);
+	}
+
+	return retval;
+
+}
+
 static u8 http_response_message_send (
 	const HttpReceive *http_receive, const HttpResponseMessage *message,
 	const bool with_body
@@ -1995,6 +2232,14 @@ static u8 http_response_message_send (
 
 	size_t extra_length = 0;
 	const char *extra = http_headers_lines (&message->extra, &extra_length);
+
+	if (http_receive->http2) {
+		return http_response_message_sent (
+			http_receive, message, with_body,
+			http_response_message_send_stream (http_receive, message, with_body, body_length),
+			message->header_length + extra_length + http_response_header_end_length + body_length
+		);
+	}
 
 	struct iovec parts[HTTP_RESPONSE_MESSAGE_PARTS];
 	parts[0].iov_base = (void *) message->header;
@@ -2008,25 +2253,11 @@ static u8 http_response_message_send (
 
 	const int n_parts = body_length ? HTTP_RESPONSE_MESSAGE_PARTS : HTTP_RESPONSE_MESSAGE_PARTS - 1;
 
-	const u8 retval = http_response_send_vector (http_receive, parts, n_parts);
-
-	if (!retval) {
-		http_response_sent (
-			http_receive, message->status,
-			message->header_length + extra_length + http_response_header_end_length + body_length
-		);
-
-		((HttpReceive *) http_receive)->framed = http_response_message_is_framed (
-			http_receive, message, with_body
-		);
-	}
-
-	// the request is logged with the status that it tried to send
-	else {
-		((HttpReceive *) http_receive)->status = message->status;
-	}
-
-	return retval;
+	return http_response_message_sent (
+		http_receive, message, with_body,
+		http_response_send_vector (http_receive, parts, n_parts),
+		message->header_length + extra_length + http_response_header_end_length + body_length
+	);
 
 }
 
@@ -2218,6 +2449,52 @@ static bool http_response_header_is_complete (
 
 }
 
+// a header that cerver can not complete leaves through a stream of HTTP/2 as the fields of its lines,
+// with its data, as a response that is complete
+static u8 http_response_send_raw_stream (
+	const HttpReceive *http_receive, const http_status status,
+	const void *header, const size_t header_len,
+	const void *data, const size_t body_len
+) {
+
+	http_response_mark_responded (http_receive);
+
+	HttpHeaders fields;
+	http_headers_init (&fields);
+
+	size_t sent = 0;
+	int error = EPROTO;
+
+	u8 retval = http_response_fields_add_lines (&fields, (const char *) header, header_len);
+	if (!retval) {
+		const Http2ResponseHead head = { (unsigned int) status, &fields };
+
+		struct iovec part;
+		part.iov_base = (void *) data;
+		part.iov_len = body_len;
+
+		retval = http2_stream_send_head (
+			http_receive->http2, &head, &part, body_len ? 1 : 0, true,
+			http_response_send_deadline (http_receive), &sent, &error
+		);
+	}
+
+	http_headers_reset (&fields);
+
+	if (!retval) http_response_sent (http_receive, status, header_len + body_len);
+
+	else {
+		http_response_sent_bytes (http_receive, sent);
+
+		http_response_send_failed (http_receive, http_response_stream_operation, error ? error : EPIPE, body_len - sent);
+
+		((HttpReceive *) http_receive)->status = status;
+	}
+
+	return retval;
+
+}
+
 // a header that cerver can not complete is sent as it is, with its data
 static u8 http_response_send_raw (
 	const HttpReceive *http_receive, const http_status status,
@@ -2226,6 +2503,10 @@ static u8 http_response_send_raw (
 ) {
 
 	const size_t body_len = (http_response_is_head (http_receive) || !data) ? 0 : data_len;
+
+	if (http_receive->http2) {
+		return http_response_send_raw_stream (http_receive, status, header, header_len, data, body_len);
+	}
 
 	struct iovec parts[HTTP_RESPONSE_PARTS];
 	parts[0].iov_base = (void *) header;
