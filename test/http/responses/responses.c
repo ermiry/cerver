@@ -8,6 +8,7 @@
 
 #include <cerver/http/core/http.h>
 #include <cerver/http/core/settings.h>
+#include <cerver/http/http2/priority.h>
 #include <cerver/http/json/json.h>
 #include <cerver/http/json/value.h>
 #include <cerver/http/responses/response.h>
@@ -530,6 +531,25 @@ static void test_http_response_header_by_name (void) {
 
 }
 
+// the priority is one header, and a value out of its range does not change it
+static void test_http_response_priority (void) {
+
+	HttpResponse *response = test_http_response_new ();
+
+	test_check_unsigned_eq (http_response_set_priority (response, 5, true), 0, NULL);
+	responses_check_compiled (response, "200 OK", "Priority: u=5, i\r\n");
+
+	test_check_unsigned_eq (http_response_set_priority (response, 0, false), 0, NULL);
+	test_check_unsigned_eq (http_response_set_priority (response, HTTP2_PRIORITY_URGENCIES, true), 1, NULL);
+	test_check_unsigned_eq (http_response_set_priority (NULL, 0, false), 1, NULL);
+
+	test_check_unsigned_eq (http_response_header_count_with_name (response, "priority"), 1, NULL);
+	responses_check_compiled (response, "200 OK", "Priority: u=0, i=?0\r\n");
+
+	http_response_delete (response);
+
+}
+
 // a value that would end its line, a name that is not a token and a value
 // that does not fit in its format are rejected, and nothing is added cut
 static void test_http_response_header_invalid (void) {
@@ -1039,6 +1059,7 @@ void http_tests_responses (void) {
 	test_http_response_header_add ();
 	test_http_response_header_set ();
 	test_http_response_header_by_name ();
+	test_http_response_priority ();
 	test_http_response_header_invalid ();
 	test_http_response_header_compiled_again ();
 	test_http_response_header_defaults ();
