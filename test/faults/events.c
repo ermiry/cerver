@@ -14,11 +14,13 @@
 
 #include <cerver/core/cerver.h>
 #include <cerver/core/end.h>
+#include <cerver/core/listener.h>
 #include <cerver/core/start.h>
 
 #include <cerver/events/events.h>
 
 #include "cerver/events/backend.h"
+#include "cerver/events/internal.h"
 
 #include "../handler.h"
 #include "../test.h"
@@ -38,7 +40,11 @@
 // the calls to io_uring_register () of a backend that is created: the operations of the kernel, and its buffers
 #define EVENTS_FAULTS_REGISTERS				2
 
+// a cerver that never starts, with the listener of its port and another one
 #define EVENTS_FAULTS_CERVER_NAME			"faults-events"
+#define EVENTS_FAULTS_CERVER_PORT			7018
+#define EVENTS_FAULTS_LISTENER_PORT			7019
+#define EVENTS_FAULTS_LISTENERS				2
 
 // a cerver that asks for any port, with more than one event loop
 #define EVENTS_FAULTS_ANY_PORT				0
@@ -248,6 +254,48 @@ static void test_faults_events_enter_failed (void) {
 
 }
 
+// a loop of a cerver with two listeners that has no memory for the places where it accepts is not created,
+// and nothing of what it had is left: it would accept in places that it does not have
+static void test_faults_events_listens (void) {
+
+	Cerver *cerver = cerver_create_web (
+		EVENTS_FAULTS_CERVER_NAME, EVENTS_FAULTS_CERVER_PORT, CERVER_DEFAULT_CONNECTION_QUEUE
+	);
+
+	test_check_ptr (cerver);
+
+	u32 listener = CERVER_LISTENER_MAIN;
+	test_check_unsigned_eq (cerver_listener_add (cerver, NULL, EVENTS_FAULTS_LISTENER_PORT, &listener), 0, NULL);
+	test_check_unsigned_eq (cerver_get_n_listeners (cerver), EVENTS_FAULTS_LISTENERS, NULL);
+
+	EventDispatcher dispatcher;
+	event_dispatcher_inline (&dispatcher);
+
+	const unsigned int triggered = faults_triggered (FAULTS_FUNCTION_CALLOC);
+
+	faults_watch_start (FAULTS_ANY_SIZE);
+	faults_arm (FAULTS_FUNCTION_CALLOC, true, EVENTS_FAULTS_LISTENERS * sizeof (EventLoopListen));
+
+	EventLoop *loop = event_loop_create (cerver, &dispatcher);
+
+	faults_disarm (FAULTS_FUNCTION_CALLOC);
+	faults_watch_stop ();
+
+	test_check_null_ptr (loop);
+	test_check_unsigned_eq (faults_triggered (FAULTS_FUNCTION_CALLOC), triggered + 1, NULL);
+	test_check_unsigned_eq (faults_watch_alive (), 0, "a loop that was not created left memory");
+
+	// with memory the same cerver has its loop, with a place for each listener
+	loop = event_loop_create (cerver, &dispatcher);
+	test_check_ptr (loop);
+	test_check_unsigned_eq (loop->listens_size, EVENTS_FAULTS_LISTENERS, NULL);
+
+	event_loop_delete (loop);
+
+	test_check_unsigned_eq (cerver_teardown (cerver), 0, NULL);
+
+}
+
 // the descriptors that the process has open; the directory has its own while it is read, the same each time
 static size_t events_faults_open_fds (void) {
 
@@ -332,6 +380,7 @@ void faults_tests_events (void) {
 
 	(void) printf ("\nTesting EVENTS faults...\n");
 
+	test_run (test_faults_events_listens);
 	test_run (test_faults_events_any_port);
 
 	test_run (test_faults_events_setup);
