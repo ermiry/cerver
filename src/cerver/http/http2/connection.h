@@ -253,6 +253,9 @@ struct Http2Connection {
 	bool windows_held;
 	bool windows_due;
 
+	// when the header block that is expected has to be complete, 0 without a limit
+	double block_deadline;
+
 	bool block_end_stream;
 	bool block_invalid;
 
@@ -362,6 +365,8 @@ CERVER_HIDDEN void http2_connection_received (Http2Connection *connection, const
 CERVER_HIDDEN void http2_stream_consumed (Http2Stream *stream, const size_t bytes);
 
 CERVER_HIDDEN u32 http2_connection_window_next (Http2Connection *connection, u32 *stream_id);
+
+CERVER_HIDDEN bool http2_connection_block_expired (const Http2Connection *connection, const double now);
 
 CERVER_HIDDEN u32 http2_connection_expired_stream (Http2Connection *connection, const double now);
 

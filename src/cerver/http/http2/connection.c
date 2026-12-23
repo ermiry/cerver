@@ -1469,6 +1469,7 @@ static void http2_connection_block_complete (Http2Connection *connection, Http2A
 	const u32 id = connection->block_stream;
 
 	connection->block_expected = false;
+	connection->block_deadline = 0;
 
 	Http2Stream *stream = http2_connection_find (connection, id);
 
@@ -1830,6 +1831,24 @@ static void http2_connection_on_data (
 
 }
 
+// a header block in pieces has the time of the head of a request, since its first piece
+static void http2_connection_block_deadline (Http2Connection *connection) {
+
+	const unsigned int timeout = connection->http_cerver->headers_timeout;
+
+	if (timeout && !(connection->block_deadline > 0)) {
+		connection->block_deadline = http2_time () + ((double) timeout / HTTP2_MILLISECONDS_PER_SECOND);
+	}
+
+}
+
+// the rest of a header block that did not arrive leaves the connection without its next frames
+bool http2_connection_block_expired (const Http2Connection *connection, const double now) {
+
+	return (connection->block_deadline > 0) && (now >= connection->block_deadline);
+
+}
+
 // the fragment of a header block starts it, or follows the one that waits
 static void http2_connection_block_fragment (
 	Http2Connection *connection, const Http2Frame *frame,
@@ -1843,7 +1862,10 @@ static void http2_connection_block_fragment (
 
 	else if (frame->flags & HTTP2_FRAME_FLAG_END_HEADERS) http2_connection_block_complete (connection, actions);
 
-	else connection->block_expected = true;
+	else {
+		connection->block_expected = true;
+		http2_connection_block_deadline (connection);
+	}
 
 }
 
@@ -3748,6 +3770,11 @@ static bool http2_connection_tick (Http2Connection *connection) {
 
 	if (goes_on && !connection->settings_acknowledged && (connection->settings_deadline > 0) && (now > connection->settings_deadline)) {
 		connection->error = HTTP2_ERROR_SETTINGS_TIMEOUT;
+		goes_on = false;
+	}
+
+	else if (goes_on && http2_connection_block_expired (connection, now)) {
+		connection->error = HTTP2_ERROR_CANCEL;
 		goes_on = false;
 	}
 
