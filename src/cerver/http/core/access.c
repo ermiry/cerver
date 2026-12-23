@@ -129,7 +129,8 @@ static void http_access_completed (
 	const HttpReceive *http_receive, const double process_time
 ) {
 
-	if (http_receive->type == HTTP_RECEIVE_TYPE_FILE) {
+	// a request that was looked for as a file and answered without one has no file to log: it has its url
+	if ((http_receive->type == HTTP_RECEIVE_TYPE_FILE) && http_receive->served_file) {
 		http_access_file (http_receive, process_time);
 	}
 
