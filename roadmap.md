@@ -1572,6 +1572,25 @@ Un cerver con `CERVER_HANDLER_TYPE_EVENTS` sirve HTTP/2 sin un hilo por conexió
 - **Lo que retiene un hilo:** un handler que pasa de esos topes con un cliente lento (un archivo grande) y una
   autenticación remota (`http_auth_request ()`), que en HTTP/1.1 espera en el loop y en HTTP/2 no.
 
+#### 4.9.10 Lo que hizo F9b, las prioridades, el apagado y WebSocket en el loop (2.1b-33)
+
+- **Las prioridades (RFC 9218):** `http2/priority.c` lee y escribe el campo y `http2/scheduler.c` elige el siguiente
+  stream, sin locks ni sockets. La urgencia es estricta; dentro de una, el primer stream que no es incremental se
+  alterna con los incrementales, para que una respuesta sin fin no deje a los demás sin turno. Los dos modelos usan el
+  mismo planificador. El loop da un frame por turno; un hilo manda hasta 32 KiB en el suyo, y al terminar despierta
+  solo al del siguiente stream: con un frame y todos despiertos, ocho archivos a la vez iban a la mitad.
+  Cede el turno después de escribir, y un archivo de hasta 32 KiB sale con su encabezado, en una sola escritura.
+- **De quién es la prioridad:** de la respuesta (`http_response_set_priority ()` o su header `priority`), luego de la
+  ruta (`http_endpoint_set_priority ()`, `http_group_set_priority ()`) y luego del cliente. Mientras un cliente no
+  manda ninguna señal, sus streams se turnan. La urgencia también ordena las peticiones que esperan en el pool.
+- **El doble `GOAWAY`:** el primero con 2^31 − 1 y un `PING`; el último con el ACK o al vencer
+  `Http2Settings::goaway_timeout`. Los streams que llegan entre los dos se atienden. Al vencer el drenado se corta lo
+  que sigue abierto.
+- **El aviso de obsoleto de THREADS (§4.10)** vuelve para los cerver con HTTP/2: el loop ya sirve todo lo que usan.
+- **WebSocket sobre h2 en el loop:** la misma interfaz que en los hilos, con un transporte propio del loop; los callbacks
+  corren en el pool, y en el loop solo con `loop_callbacks` o cuando el loop ya se detiene.
+- **Lo que no se hizo:** reiniciar el orden de los frames que ya están en la salida cuando cambia una prioridad.
+
 ### 4.10 Deprecación (2.1)
 
 - `http_route_*`, la capa de compatibilidad y THREADS para web registran un warning de obsoleto.
