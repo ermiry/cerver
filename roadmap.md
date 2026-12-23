@@ -9,7 +9,7 @@
 > | **Fecha** | 2026-11-13 (L0, el plan de la línea) |
 > | **Rama base** | `nightly` en la 2.1b-13 (`b8217b7b`); `labs-beta` desde `nightly-beta` en el tag `2.1b-13` (`a6f32f14`) |
 > | **Ramas** | `labs` (desarrollo) y `labs-beta` (las betas 3.0b-N) |
-> | **Estado** | L0 a L0.4 hechas (de la 3.0b-1 a la 3.0b-5); L1, el JSON propio, hecha en dos betas: la 3.0b-6 (el módulo, §4.1) y la 3.0b-7 (HTTP sobre él, Jansson fuera de la API); L2, el JWT propio, hecha en la 3.0b-8 (§4.2, libjwt y Jansson borrados); L3, el parser HTTP/1.1 propio, hecha en la 3.0b-9 (§4.3, llhttp y multipart-parser-c fuera); L0.5, la sincronía con las otras líneas, en la 3.0b-10 (§4.0.5); L4, el I/O sobre io_uring (§4.4), hecha en la 3.0b-11 (el anillo, el respaldo de epoll, los loops por núcleo, la conexión y los handlers en el loop); L5, la API de aplicación (§4.5), en dos betas: la primera parte en la 3.0b-12 (un contexto por petición, las vistas, el escritor de la respuesta, solo grupos y endpoints, un web cerver siempre sobre los event loops) y la segunda en la 3.0b-13 (las respuestas y la autenticación diferidas, el cliente HTTP propio sobre el loop, multipart en streaming y sus bodies fuera del loop); L5.1, lo que L5 dejó, en la 3.0b-14 (§4.5.4: los settings por grupo, las diferidas que nadie completa, el paro sin resets, los headers instalados y el core de la 1.9.1); L5.2, la sincronía con el core de la 1.9.2 a la 1.9.4, en la 3.0b-15 (§4.5.5); L5.3, los arreglos, en la 3.0b-16 (§4.5.6: el core de la 1.9.5, el multipart sin truncar, los dos headers instalados que eran internos); L6a, el SHA-1, el SHA-256 y el base64 propios, en la 3.0b-17 (§4.6: sha-2 y fastbase64 fuera, cerrada por corrección); lo que L4 dejó para medir pasa a la beta de optimización (§4.5.3), con su número por definir, y L6b … L9 son las betas que siguen a la 3.0b-17; el drenado con un solo deadline y el tope de conexiones del cliente HTTP, en la 3.0b-19 (§4.5.7); el resto del core de la 1.9.6, los listeners en los event loops y las rutas por puerto, en la 3.0b-20 (§4.5.8) |
+> | **Estado** | L0 a L0.4 hechas (de la 3.0b-1 a la 3.0b-5); L1, el JSON propio, hecha en dos betas: la 3.0b-6 (el módulo, §4.1) y la 3.0b-7 (HTTP sobre él, Jansson fuera de la API); L2, el JWT propio, hecha en la 3.0b-8 (§4.2, libjwt y Jansson borrados); L3, el parser HTTP/1.1 propio, hecha en la 3.0b-9 (§4.3, llhttp y multipart-parser-c fuera); L0.5, la sincronía con las otras líneas, en la 3.0b-10 (§4.0.5); L4, el I/O sobre io_uring (§4.4), hecha en la 3.0b-11 (el anillo, el respaldo de epoll, los loops por núcleo, la conexión y los handlers en el loop); L5, la API de aplicación (§4.5), en dos betas: la primera parte en la 3.0b-12 (un contexto por petición, las vistas, el escritor de la respuesta, solo grupos y endpoints, un web cerver siempre sobre los event loops) y la segunda en la 3.0b-13 (las respuestas y la autenticación diferidas, el cliente HTTP propio sobre el loop, multipart en streaming y sus bodies fuera del loop); L5.1, lo que L5 dejó, en la 3.0b-14 (§4.5.4: los settings por grupo, las diferidas que nadie completa, el paro sin resets, los headers instalados y el core de la 1.9.1); L5.2, la sincronía con el core de la 1.9.2 a la 1.9.4, en la 3.0b-15 (§4.5.5); L5.3, los arreglos, en la 3.0b-16 (§4.5.6: el core de la 1.9.5, el multipart sin truncar, los dos headers instalados que eran internos); L6a, el SHA-1, el SHA-256 y el base64 propios, en la 3.0b-17 (§4.6: sha-2 y fastbase64 fuera, cerrada por corrección); lo que L4 dejó para medir pasa a la beta de optimización (§4.5.3), con su número por definir, y L6b … L9 son las betas que siguen a la 3.0b-17; el drenado con un solo deadline y el tope de conexiones del cliente HTTP, en la 3.0b-19 (§4.5.7); el resto del core de la 1.9.6, los listeners en los event loops y las rutas por puerto, en la 3.0b-20 (§4.5.8); L9, los WebSockets en los event loops, en la 3.0b-21 (§4.9) |
 
 **Las citas `archivo:línea`:**
 
@@ -173,7 +173,7 @@ puede ocupar varias.
 | **L6b** | 3.0b-18 | Inflate, deflate y gzip propios, hecha (§4.6) | L0.2 |
 | **L7** | L7a, 3.0b-22 (prevista); L7b y L7c, las siguientes | HPACK y HTTP/2 | L4, L5 |
 | **L8** | L8a, hacia la 3.0b-25 (prevista) | TLS con el proveedor, sobre el ring | L4, LO |
-| **L9** | 3.0b-21 (prevista) | WebSocket sobre el I/O nuevo | L4, L5 |
+| **L9** | 3.0b-21 | WebSocket sobre el I/O nuevo, hecha (§4.9) | L4, L5 |
 | **Release** | → 3.0 | §2 | 2.1 en `master` |
 
 **Fuera de la meta:** la implementación mayor de game (los `GameSettings` de la aplicación, un lobby sobre el loop)
@@ -999,6 +999,39 @@ contestar 500.
   tamaño encolado, la política de desborde).
 - El deflate propio de L6.
 - Autobahn 517 de 517 en servidor y cliente, en io_uring y en epoll.
+
+**Entregado en la 3.0b-21:**
+
+- Una conexión es una fuente de su event loop (`http/websockets/loop.c`): lee de a una operación, sus plazos van en
+  la rueda del loop y su fin avanza solo en su loop. El cliente (`connect.c`, `client.c`) vive en los loops de su
+  cerver o en uno compartido, con `connect ()` asíncrono; solo la búsqueda de direcciones sale a un hilo.
+- La cola de salida (`output.c`) es de 2^20 bytes por default; un envío nunca espera y regresa `QUEUED`,
+  `BACKPRESSURE`, `REJECTED`, `CLOSED`, `FAILED` o `BUSY`; el desborde rechaza o cierra con 1008; `on_drain ()`
+  avisa cuando la cola quedó sin datos; los frames de control tienen una reserva de 1024 bytes.
+- Los handlers corren donde las peticiones de su endpoint (`events.c`): en el loop por default, con 32 eventos de
+  una lectura por turno, o en el pool del endpoint, un job a la vez y en orden, con lotes de hasta 1 MB.
+- La memoria de la compresión de un cerver tiene un presupuesto (`cerver_http_set_web_socket_compression_memory ()`).
+- Los nombres llevan el prefijo `cerver_http_`, sin alias (`incompatibilities.md`).
+
+**Lo medido** (`benchmarks/messages`, un mensaje y su eco; contenedor de 4 CPU, epoll, `TYPE=test`, 2 loops; medias
+de tres rondas en mensajes por segundo, contra el hilo por conexión de la 3.0b-16):
+
+| Carga | 3.0b-16 | 3.0b-21 en el loop | 3.0b-21 en el pool |
+|---|---|---|---|
+| 64 bytes, 64 conexiones | 176 098 | 266 075 | 158 163 |
+| 16 KB, 64 conexiones | 103 963 | 149 004 | 95 658 |
+| 64 bytes, 1 conexión | 52 970 | 54 638 | 27 322 |
+| 16 KB, 1 conexión | 32 223 | 43 769 | 22 567 |
+
+- Con una conexión las rondas varían hasta 40 % entre sí: en el loop solo se afirma que no es más lento.
+- En el pool cada mensaje va del loop a un hilo y regresa: es lo que cuesta, y lo que LO debe bajar.
+- Con un handler lento (300 µs por mensaje) y una conexión que inunda, otra conexión del mismo loop espera 19 ms,
+  lo mismo que con HTTP/1.1; sin el tope de eventos por turno esperaba 621 ms.
+- La guarda de asignaciones de `test/performance.sh` mide con 8192 mensajes por conexión: en modo pool hay unas 100
+  asignaciones al arrancar (el caché por hilo del reciclador), que no crecen con los mensajes.
+
+**Lo que queda** (backlog de `labs`): el costo del modo pool con una conexión, el envío vectorizado y la política de
+descartar lo viejo (LO); `wss://` (L8); un soak de 4 horas.
 
 ### 4.10 macOS
 
