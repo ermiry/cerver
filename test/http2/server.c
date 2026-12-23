@@ -189,6 +189,8 @@ static const char *server_test_held_name = { "x-checksum" };
 // the seconds that a cerver that stops gives to its connections, the ones after which it must have ended (with
 // the grace that follows them), and a request of HTTP/1.1 whose body never arrives whole
 #define SERVER_TEST_DRAIN_TIMEOUT			2
+// the microseconds that the handlers of a cerver that stops still take
+#define SERVER_TEST_RELEASE_DELAY			500000
 #define SERVER_TEST_DRAIN_LIMIT				(SERVER_TEST_DRAIN_TIMEOUT + CERVER_DRAIN_GRACE_TIMEOUT)
 static const char *server_test_http1_unfinished = {
 	"POST /pieces/sum HTTP/1.1\r\nHost: localhost\r\nContent-Length: 10\r\n\r\nshort"
@@ -3944,6 +3946,62 @@ static void test_server_queue (void) {
 
 	http2_client_close (&client);
 	server_test_stop (server);
+
+}
+
+static void *server_test_release_late (void *args) {
+
+	(void) args;
+
+	(void) usleep (SERVER_TEST_RELEASE_DELAY);
+	server_gate_release ();
+
+	return NULL;
+
+}
+
+// a cerver that stops with requests that wait for their turn: once the handlers of the connection end, the ones that
+// the thpool does not take anymore do not keep the cerver for the time of its drain
+static void server_test_queue_stop (const CerverDrainPolicy policy) {
+
+	static const u32 streams[] = { 1, 3, 5, 7, 9, 11 };
+
+	ServerTest *server = server_test_create (NULL, NULL);
+	cerver_set_drain_timeout (server->cerver, SERVER_TEST_DRAIN_TIMEOUT);
+	cerver_set_drain_policy (server->cerver, policy);
+	server_test_run (server);
+
+	server_gate_reset ();
+	server_counters_reset ();
+
+	Http2TestClient client;
+	http2_client_connect (&client, server->port);
+
+	server_test_request_queue (&client, streams, sizeof (streams) / sizeof (u32));
+	server_test_wait_started (SERVER_TEST_MAX_RUNNING);
+
+	// the handlers end when the cerver is already being drained
+	pthread_t thread;
+	test_check_int_eq (pthread_create (&thread, NULL, server_test_release_late, NULL), 0, NULL);
+
+	const double start = test_wait_now ();
+	server_test_end (server);
+	const double elapsed = test_wait_now () - start;
+
+	test_check_int_eq (pthread_join (thread, NULL), 0, NULL);
+
+	if (elapsed >= SERVER_TEST_DRAIN_TIMEOUT) (void) fprintf (stderr, "the cerver ended after %.3f seconds\n", elapsed);
+	test_check (elapsed < SERVER_TEST_DRAIN_TIMEOUT, "the requests that waited kept the cerver that stopped");
+
+	http2_client_close (&client);
+	server_test_check_fds (server);
+
+}
+
+static void test_server_queue_stop (void) {
+
+	server_test_queue_stop (CERVER_DRAIN_POLICY_RUN);
+	server_test_queue_stop (CERVER_DRAIN_POLICY_REJECT);
 
 }
 
@@ -8682,6 +8740,14 @@ static void test_server_order_updates (void) {
 
 #pragma endregion
 
+// the connection has nothing to do for a while
+static void server_test_quiet (Http2TestClient *client) {
+
+	Http2TestFrame frame;
+	test_check (!http2_client_next (client, &frame, HTTP2_TEST_CLIENT_QUIET), "a frame arrived in a quiet connection");
+
+}
+
 #pragma region levels
 
 // the most bytes of the queues: two of the large responses do not fit
@@ -8742,6 +8808,551 @@ static void test_server_events_output_urgent (void) {
 
 #pragma endregion
 
+#pragma region drain
+
+// a time that a test never reaches: only the answer of the client ends the first part of the drain
+#define SERVER_DRAIN_LONG_TIMEOUT			(1 << 14)
+
+// a time that the tests wait for
+#define SERVER_DRAIN_SHORT_TIMEOUT			(1 << 9)
+
+// the most seconds that a frame that waits for nothing can take
+#define SERVER_DRAIN_PROMPT_SECONDS			2.0
+
+// the seconds of a drain that ends before the milliseconds that a response has, and the most that it takes
+#define SERVER_DRAIN_CUT_SECONDS			1
+#define SERVER_DRAIN_UPLOAD_SECONDS			8
+#define SERVER_DRAIN_SEND_TIMEOUT			(1 << 14)
+#define SERVER_DRAIN_CUT_LIMIT				6.0
+
+// the milliseconds until an idle connection ends
+#define SERVER_DRAIN_IDLE_TIMEOUT			(1 << 9)
+#define SERVER_DRAIN_SLOW_TIMEOUT			(1 << 11)
+
+// the clients whose requests take every thread of the pool
+#define SERVER_DRAIN_BLOCKERS				(SERVER_TEST_THREADS / SERVER_TEST_MAX_RUNNING)
+
+// the cerver looks at a connection whose client left before it stops
+#define SERVER_DRAIN_GONE_MICROSECONDS		(1 << 19)
+
+// the last stream of the first GOAWAY: any stream is still taken (RFC 9113 section 6.8)
+#define SERVER_DRAIN_ANY_STREAM				HTTP2_STREAM_ID_MAX
+
+static const u8 server_drain_other_ping[HTTP2_FRAME_PING_SIZE] = { 'o', 't', 'h', 'e', 'r', 0, 0, 0 };
+
+static const u8 server_drain_going_away[] = { 0x03, 0xE9 };
+
+#define SERVER_DRAIN_GOING_AWAY				1001
+
+static ServerTest *server_drain_create (const unsigned int goaway_timeout) {
+
+	Http2Settings settings;
+	server_test_settings (&settings);
+	settings.goaway_timeout = goaway_timeout;
+
+	return server_test_create (&settings, NULL);
+
+}
+
+static ServerTest *server_drain_start (const unsigned int goaway_timeout) {
+
+	ServerTest *server = server_drain_create (goaway_timeout);
+	server_test_run (server);
+
+	return server;
+
+}
+
+static void server_drain_connect (Http2TestClient *client, const u16 port) {
+
+	http2_client_connect (client, port);
+	client->keep_goaways = true;
+
+}
+
+static void server_drain_stop (ServerTest *server, pthread_t *stopper) {
+
+	test_check_int_eq (pthread_create (stopper, NULL, server_test_stopper, server), 0, NULL);
+
+}
+
+// the connection and its cerver end
+static void server_drain_end (ServerTest *server, Http2TestClient *client, const pthread_t stopper) {
+
+	test_check (http2_client_wait_end (client, HTTP2_TEST_CLIENT_TIMEOUT), "the connection did not end");
+	test_check_int_eq (pthread_join (stopper, NULL), 0, NULL);
+
+	http2_client_close (client);
+	server_test_check_fds (server);
+
+}
+
+static void server_drain_check_response (Http2TestClient *client, const u32 stream_id) {
+
+	Http2TestResponse response;
+	http2_client_response_init (&response, stream_id);
+	test_check (http2_client_collect (client, &response, 1, HTTP2_TEST_CLIENT_TIMEOUT), "the response did not arrive");
+	test_check_false (response.reset);
+	test_check_unsigned_eq (response.status, 200, NULL);
+	http2_client_response_end (&response);
+
+}
+
+// a stream that its client opened before it knew that the cerver stops has its response, and one after the last
+// GOAWAY is refused
+static void test_server_drain_streams (void) {
+
+	ServerTest *server = server_drain_start (SERVER_DRAIN_LONG_TIMEOUT);
+	server_gate_reset ();
+
+	Http2TestClient client;
+	server_drain_connect (&client, server->port);
+
+	http2_client_request (&client, 1, "GET", "/block", NULL, 0, true);
+	server_gate_wait_blocked (1);
+
+	pthread_t stopper;
+	server_drain_stop (server, &stopper);
+
+	http2_client_wait_goaways (&client, 1);
+	test_check_unsigned_eq (client.goaway_streams[0], SERVER_DRAIN_ANY_STREAM, NULL);
+
+	http2_client_request (&client, 3, "GET", "/json", NULL, 0, true);
+	server_drain_check_response (&client, 3);
+	test_check_unsigned_eq (client.n_goaways, 1, NULL);
+	test_check_unsigned_eq (client.n_pings, 1, NULL);
+
+	// nothing else happens in the connection when the answer arrives: the last GOAWAY leaves by itself
+	server_test_quiet (&client);
+
+	const double answered = test_wait_now ();
+	http2_client_answer_ping (&client);
+	http2_client_wait_goaways (&client, 2);
+	test_check ((test_wait_now () - answered) < (SERVER_DRAIN_PROMPT_SECONDS * test_time_scale ()), "the last GOAWAY waited for something else");
+	test_check_unsigned_eq (client.goaway_streams[1], 3, NULL);
+
+	http2_client_request (&client, 5, "GET", "/json", NULL, 0, true);
+	http2_client_expect_reset (&client, 5, HTTP2_ERROR_REFUSED_STREAM);
+
+	server_gate_release ();
+	server_drain_check_response (&client, 1);
+
+	server_drain_end (server, &client, stopper);
+
+}
+
+// the ACK of another PING does not end the first part of the drain
+static void test_server_drain_other_ping (void) {
+
+	ServerTest *server = server_drain_start (SERVER_DRAIN_LONG_TIMEOUT);
+
+	Http2TestClient client;
+	server_drain_connect (&client, server->port);
+
+	pthread_t stopper;
+	server_drain_stop (server, &stopper);
+
+	http2_client_wait_goaways (&client, 1);
+
+	http2_client_send_frame (
+		&client, HTTP2_FRAME_TYPE_PING, HTTP2_FRAME_FLAG_ACK, 0, server_drain_other_ping, HTTP2_FRAME_PING_SIZE
+	);
+
+	test_check (http2_client_quiet (&client, HTTP2_TEST_CLIENT_QUIET), "the ACK of another PING was answered");
+	test_check_unsigned_eq (client.n_goaways, 1, NULL);
+	test_check_unsigned_eq (client.n_pings, 1, NULL);
+
+	http2_client_answer_ping (&client);
+	http2_client_wait_goaways (&client, 2);
+	test_check_unsigned_eq (client.goaway_streams[1], 0, NULL);
+
+	server_drain_end (server, &client, stopper);
+
+}
+
+// a client that never answers the PING has the time of the settings
+static void test_server_drain_timeout (void) {
+
+	ServerTest *server = server_drain_start (SERVER_DRAIN_SHORT_TIMEOUT);
+
+	Http2TestClient client;
+	server_drain_connect (&client, server->port);
+
+	pthread_t stopper;
+	server_drain_stop (server, &stopper);
+
+	http2_client_wait_goaways (&client, 1);
+	test_check_unsigned_eq (client.goaway_streams[0], SERVER_DRAIN_ANY_STREAM, NULL);
+
+	const double started = test_wait_now ();
+	http2_client_wait_goaways (&client, 2);
+	const double waited = (test_wait_now () - started) * SERVER_TEST_MILLISECONDS_PER_SECOND;
+
+	test_check_unsigned_eq (client.goaway_streams[1], 0, NULL);
+	test_check (waited > (SERVER_DRAIN_SHORT_TIMEOUT / 2), "the last GOAWAY did not wait for the client");
+
+	server_drain_end (server, &client, stopper);
+
+}
+
+// a server that sends only the last GOAWAY: without the time of the first one, or that rejects what is queued
+static void server_drain_check_single (ServerTest *server) {
+
+	server_gate_reset ();
+
+	Http2TestClient client;
+	server_drain_connect (&client, server->port);
+
+	http2_client_request (&client, 1, "GET", "/block", NULL, 0, true);
+	server_gate_wait_blocked (1);
+
+	pthread_t stopper;
+	server_drain_stop (server, &stopper);
+
+	http2_client_wait_goaways (&client, 1);
+	test_check_unsigned_eq (client.goaway_streams[0], 1, NULL);
+
+	server_gate_release ();
+	server_drain_check_response (&client, 1);
+	test_check_unsigned_eq (client.n_pings, 0, NULL);
+
+	server_drain_end (server, &client, stopper);
+
+}
+
+static void test_server_drain_single (void) {
+
+	server_drain_check_single (server_drain_start (0));
+
+	ServerTest *server = server_drain_create (SERVER_DRAIN_LONG_TIMEOUT);
+	cerver_set_drain_policy (server->cerver, CERVER_DRAIN_POLICY_REJECT);
+	server_test_run (server);
+	server_drain_check_single (server);
+
+}
+
+// a stream that is refused after the last GOAWAY is not in the one of an error that follows it
+static void test_server_drain_error (void) {
+
+	ServerTest *server = server_drain_start (0);
+	server_gate_reset ();
+
+	Http2TestClient client;
+	server_drain_connect (&client, server->port);
+
+	http2_client_request (&client, 1, "GET", "/block", NULL, 0, true);
+	server_gate_wait_blocked (1);
+
+	pthread_t stopper;
+	server_drain_stop (server, &stopper);
+	http2_client_wait_goaways (&client, 1);
+
+	http2_client_request (&client, 5, "GET", "/json", NULL, 0, true);
+	http2_client_expect_reset (&client, 5, HTTP2_ERROR_REFUSED_STREAM);
+
+	// a frame of DATA always has a stream
+	http2_client_send_frame (&client, HTTP2_FRAME_TYPE_DATA, 0, 0, server_test_ping_payload, HTTP2_FRAME_PING_SIZE);
+	client.keep_goaways = false;
+
+	Http2TestFrame frame;
+	http2_client_expect (&client, &frame);
+	test_check_unsigned_eq (frame.header.type, HTTP2_FRAME_TYPE_GOAWAY, NULL);
+	test_check_unsigned_eq (client.goaway_streams[0], 1, NULL);
+	test_check_unsigned_eq (http2_frame_word_read (frame.payload), 1, "the last stream of the connection grew");
+	test_check_unsigned_eq (http2_frame_word_read (frame.payload + HTTP2_FRAME_WORD_SIZE), HTTP2_ERROR_PROTOCOL_ERROR, NULL);
+	http2_client_frame_delete (&frame);
+
+	server_gate_release ();
+	server_drain_end (server, &client, stopper);
+
+}
+
+// the handlers of a client that left do not delay the rejection of the requests that wait in the pool
+static void test_server_drain_reject_gone (void) {
+
+	ServerTest *server = server_drain_create (SERVER_DRAIN_LONG_TIMEOUT);
+	cerver_set_drain_policy (server->cerver, CERVER_DRAIN_POLICY_REJECT);
+	server_test_run (server);
+	server_gate_reset ();
+
+	// its connection starts while the pool still has threads
+	Http2TestClient waiting;
+	server_drain_connect (&waiting, server->port);
+
+	Http2TestClient clients[SERVER_DRAIN_BLOCKERS];
+	for (unsigned int index = 0; index < SERVER_DRAIN_BLOCKERS; index++) {
+		server_drain_connect (&clients[index], server->port);
+
+		for (unsigned int request = 0; request < SERVER_TEST_MAX_RUNNING; request++) {
+			http2_client_request (&clients[index], (2 * request) + 1, "GET", "/block", NULL, 0, true);
+		}
+
+		server_gate_wait_blocked ((index + 1) * SERVER_TEST_MAX_RUNNING);
+	}
+
+	http2_client_request (&waiting, 1, "GET", "/json", NULL, 0, true);
+	server_test_sync (&waiting);
+
+	http2_client_close (&clients[0]);
+	(void) usleep (SERVER_DRAIN_GONE_MICROSECONDS);
+
+	pthread_t stopper;
+	server_drain_stop (server, &stopper);
+	http2_client_expect_reset (&waiting, 1, HTTP2_ERROR_REFUSED_STREAM);
+
+	server_gate_release ();
+	http2_client_close (&waiting);
+	server_drain_end (server, &clients[1], stopper);
+
+}
+
+// the request that crosses the end of an idle connection has its response
+static void test_server_drain_idle (void) {
+
+	ServerTest *server = server_drain_create (SERVER_DRAIN_LONG_TIMEOUT);
+	http_cerver_set_idle_timeout_milliseconds (server->http_cerver, SERVER_DRAIN_IDLE_TIMEOUT);
+	http_cerver_set_keep_alive_timeout_milliseconds (server->http_cerver, SERVER_DRAIN_IDLE_TIMEOUT);
+	server_test_run (server);
+
+	Http2TestClient client;
+	server_drain_connect (&client, server->port);
+
+	http2_client_wait_goaways (&client, 1);
+	test_check_unsigned_eq (client.goaway_streams[0], SERVER_DRAIN_ANY_STREAM, NULL);
+
+	http2_client_request (&client, 1, "GET", "/json", NULL, 0, true);
+	server_drain_check_response (&client, 1);
+
+	http2_client_answer_ping (&client);
+	http2_client_wait_goaways (&client, 2);
+	test_check_unsigned_eq (client.goaway_streams[1], 1, NULL);
+
+	test_check (http2_client_wait_end (&client, HTTP2_TEST_CLIENT_TIMEOUT), "the connection did not end");
+	http2_client_close (&client);
+	server_test_stop (server);
+
+}
+
+// the time of an idle connection starts when its last request ends, also when its handler took longer than that time
+static void test_server_drain_idle_slow (void) {
+
+	const unsigned int idle = SERVER_DRAIN_SLOW_TIMEOUT;
+
+	ServerTest *server = server_drain_create (SERVER_DRAIN_LONG_TIMEOUT);
+	http_cerver_set_idle_timeout_milliseconds (server->http_cerver, idle);
+	http_cerver_set_keep_alive_timeout_milliseconds (server->http_cerver, idle);
+	server_test_run (server);
+
+	server_gate_reset ();
+	server_counters_reset ();
+
+	Http2TestClient client;
+	server_drain_connect (&client, server->port);
+
+	static const u32 ids[] = { 1 };
+	server_test_request_queue (&client, ids, 1);
+	server_test_wait_started (1);
+
+	test_check (http2_client_quiet (&client, (int) (idle + (idle / 2))), "a connection with a request that runs is not idle");
+
+	const double released = test_wait_now ();
+	server_gate_release ();
+	server_test_check_released (&client, ids, 1);
+
+	http2_client_wait_goaways (&client, 1);
+	test_check (((test_wait_now () - released) * SERVER_TEST_MILLISECONDS_PER_SECOND) >= idle, "the connection was idle before its last request ended");
+
+	http2_client_close (&client);
+	server_test_stop (server);
+
+}
+
+// a WebSocket over a stream is told that the cerver goes away, and its connection ends after it
+static void test_server_drain_tunnel (void) {
+
+	ServerTest *server = server_drain_start (SERVER_DRAIN_LONG_TIMEOUT);
+	server_tunnel_counters_reset ();
+
+	Http2TestClient client;
+	server_drain_connect (&client, server->port);
+	client.answer_pings = true;
+
+	server_tunnel_open (&client, 1);
+
+	pthread_t stopper;
+	server_drain_stop (server, &stopper);
+
+	server_tunnel_expect (
+		&client, 1, HTTP_WEB_SOCKET_OPCODE_CLOSE, server_drain_going_away, sizeof (server_drain_going_away)
+	);
+
+	server_tunnel_send (
+		&client, 1, HTTP_WEB_SOCKET_OPCODE_CLOSE, server_drain_going_away, sizeof (server_drain_going_away)
+	);
+	server_tunnel_expect_end (&client, 1);
+	server_tunnel_wait_close (SERVER_DRAIN_GOING_AWAY);
+
+	http2_client_wait_goaways (&client, 2);
+	test_check_unsigned_eq (client.goaway_streams[1], 1, NULL);
+
+	server_drain_end (server, &client, stopper);
+
+}
+
+// the WebSocket ends while the request of another stream of its connection still runs, and both end well
+static void test_server_drain_tunnel_handler (void) {
+
+	ServerTest *server = server_drain_start (SERVER_DRAIN_LONG_TIMEOUT);
+	server_tunnel_counters_reset ();
+	server_gate_reset ();
+	server_counters_reset ();
+
+	Http2TestClient client;
+	server_drain_connect (&client, server->port);
+	client.answer_pings = true;
+
+	server_tunnel_open (&client, 1);
+
+	static const u32 ids[] = { 3 };
+	server_test_request_queue (&client, ids, 1);
+	server_test_wait_started (1);
+
+	pthread_t stopper;
+	server_drain_stop (server, &stopper);
+
+	server_tunnel_expect (
+		&client, 1, HTTP_WEB_SOCKET_OPCODE_CLOSE, server_drain_going_away, sizeof (server_drain_going_away)
+	);
+
+	server_tunnel_send (
+		&client, 1, HTTP_WEB_SOCKET_OPCODE_CLOSE, server_drain_going_away, sizeof (server_drain_going_away)
+	);
+	server_tunnel_expect_end (&client, 1);
+	server_tunnel_wait_close (SERVER_DRAIN_GOING_AWAY);
+
+	http2_client_wait_goaways (&client, 2);
+	test_check_unsigned_eq (client.goaway_streams[1], 3, NULL);
+
+	const double released = test_wait_now ();
+	server_gate_release ();
+	server_test_check_released (&client, ids, 1);
+
+	server_drain_end (server, &client, stopper);
+	test_check ((test_wait_now () - released) < (SERVER_DRAIN_PROMPT_SECONDS * test_time_scale ()), "the cerver waited for more than its last request");
+
+}
+
+// the requests that wait for their turn when the cerver stops are answered too
+static void test_server_drain_queue (void) {
+
+	ServerTest *server = server_drain_start (SERVER_DRAIN_LONG_TIMEOUT);
+	server_gate_reset ();
+	server_counters_reset ();
+
+	Http2TestClient client;
+	server_drain_connect (&client, server->port);
+	client.answer_pings = true;
+
+	u32 ids[SERVER_TEST_QUEUED];
+	for (unsigned int index = 0; index < SERVER_TEST_QUEUED; index++) ids[index] = (2 * index) + 1;
+
+	server_test_request_queue (&client, ids, SERVER_TEST_QUEUED);
+	server_test_wait_started (SERVER_TEST_MAX_RUNNING);
+
+	pthread_t stopper;
+	server_drain_stop (server, &stopper);
+
+	http2_client_wait_goaways (&client, 2);
+	test_check_unsigned_eq (client.goaway_streams[1], ids[SERVER_TEST_QUEUED - 1], NULL);
+
+	server_gate_release ();
+	server_test_check_released (&client, ids, SERVER_TEST_QUEUED);
+
+	server_drain_end (server, &client, stopper);
+
+}
+
+// a WebSocket that ended leaves its last frames in its stream: the time of the drain ends them, not the one of a send
+static void test_server_drain_tunnel_closed (void) {
+
+	static const u16 ids[] = { HTTP2_SETTING_INITIAL_WINDOW_SIZE };
+	static const u32 closed[] = { 0 };
+
+	ServerTest *server = server_drain_create (SERVER_DRAIN_SHORT_TIMEOUT);
+	cerver_set_drain_timeout (server->cerver, SERVER_DRAIN_CUT_SECONDS);
+	http_cerver_set_send_timeout_milliseconds (server->http_cerver, SERVER_DRAIN_SEND_TIMEOUT);
+	server_test_run (server);
+
+	server_tunnel_counters_reset ();
+
+	Http2TestClient client;
+	http2_client_open (&client, server->port);
+	http2_client_start (&client, ids, closed, 1);
+	client.keep_goaways = true;
+	client.answer_pings = true;
+
+	server_tunnel_open_path (&client, 1, server_tunnel_bye_path);
+	server_tunnel_send (&client, 1, HTTP_WEB_SOCKET_OPCODE_TEXT, server_tunnel_hello, strlen (server_tunnel_hello));
+	server_tunnel_send (&client, 1, HTTP_WEB_SOCKET_OPCODE_CLOSE, server_tunnel_normal_close, sizeof (server_tunnel_normal_close));
+
+	// its WebSocket ended, and its last frames wait for the window of the stream
+	server_tunnel_wait_close (SERVER_TUNNEL_NORMAL);
+
+	const double stopped = test_wait_now ();
+
+	pthread_t stopper;
+	server_drain_stop (server, &stopper);
+
+	// the event loop ends the whole connection
+	server_drain_end (server, &client, stopper);
+
+	test_check ((test_wait_now () - stopped) < (SERVER_DRAIN_CUT_LIMIT * test_time_scale ()), "the drain waited for the time of the sends");
+
+}
+
+// a request whose body still arrives when the cerver stops has the time of the drain to be complete
+static void server_drain_check_upload (const bool ends) {
+
+	ServerTest *server = server_drain_create (SERVER_DRAIN_SHORT_TIMEOUT);
+	cerver_set_drain_timeout (server->cerver, ends ? SERVER_DRAIN_UPLOAD_SECONDS : SERVER_DRAIN_CUT_SECONDS);
+	server_test_run (server);
+
+	Http2TestClient client;
+	server_drain_connect (&client, server->port);
+	client.answer_pings = true;
+
+	http2_client_request (&client, 1, "POST", "/echo", NULL, 0, false);
+	http2_client_send_data (&client, 1, server_tunnel_hello, strlen (server_tunnel_hello), false);
+
+	const double stopped = test_wait_now ();
+
+	pthread_t stopper;
+	server_drain_stop (server, &stopper);
+	http2_client_wait_goaways (&client, 2);
+	test_check_unsigned_eq (client.goaway_streams[1], 1, NULL);
+
+	if (ends) {
+		http2_client_send_data (&client, 1, server_tunnel_hello, strlen (server_tunnel_hello), true);
+		server_drain_check_response (&client, 1);
+	}
+
+	else http2_client_expect_reset (&client, 1, HTTP2_ERROR_REFUSED_STREAM);
+
+	server_drain_end (server, &client, stopper);
+
+	test_check ((test_wait_now () - stopped) < (SERVER_DRAIN_CUT_LIMIT * test_time_scale ()), "the drain waited for more than its time");
+
+}
+
+static void test_server_drain_upload (void) {
+
+	server_drain_check_upload (true);
+	server_drain_check_upload (false);
+
+}
+
+#pragma endregion
+
 #pragma region run
 
 static void server_tests_events (void) {
@@ -8759,6 +9370,7 @@ static void server_tests_events (void) {
 	test_run (test_server_events_output_quiet);
 	test_run (test_server_events_output_urgent);
 	test_run (test_server_events_tunnel_timeout);
+	test_run (test_server_drain_tunnel_closed);
 	test_run (test_server_events_output_stuck);
 	test_run (test_server_events_window_exact);
 	test_run (test_server_events_window_writing);
@@ -8842,6 +9454,7 @@ static void server_tests_model (const CerverHandlerType handler_type, const unsi
 	test_run (test_server_body_padded);
 	test_run (test_server_trailers_held);
 	test_run (test_server_body_drain);
+	test_run (test_server_queue_stop);
 	test_run (test_server_body_pieces_http1);
 	test_run (test_server_trailers);
 	test_run (test_server_client_gone);
@@ -8873,6 +9486,18 @@ static void server_tests_model (const CerverHandlerType handler_type, const unsi
 	test_run (test_server_order_tunnel_rest);
 	test_run (test_server_order_updates);
 
+	test_run (test_server_drain_streams);
+	test_run (test_server_drain_other_ping);
+	test_run (test_server_drain_timeout);
+	test_run (test_server_drain_single);
+	test_run (test_server_drain_error);
+	test_run (test_server_drain_reject_gone);
+	test_run (test_server_drain_idle);
+	test_run (test_server_drain_idle_slow);
+	test_run (test_server_drain_tunnel);
+	test_run (test_server_drain_tunnel_handler);
+	test_run (test_server_drain_queue);
+	test_run (test_server_drain_upload);
 	test_run (test_server_response_interrupted);
 	test_run (test_server_heads);
 	test_run (test_server_response_guards);
