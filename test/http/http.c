@@ -709,6 +709,9 @@ static void http_tests_main (void) {
 // the handlers of the event loops run alone to be repeated, for each backend of the loops
 #define LOOP_ONLY_VARIABLE					"LOOP_ONLY"
 
+// the routes of each listener run alone to be repeated, for each backend of the loops
+#define LISTENERS_ONLY_VARIABLE				"LISTENERS_ONLY"
+
 // the parser runs alone, its units take a second
 #define PARSER_ONLY_VARIABLE				"PARSER_ONLY"
 
@@ -769,6 +772,11 @@ int main (void) {
 		return 0;
 	}
 
+	if (getenv (LISTENERS_ONLY_VARIABLE)) {
+		http_tests_listeners ();
+		return 0;
+	}
+
 	(void) printf ("Testing HTTP...\n");
 
 	http_tests_main ();
@@ -818,6 +826,9 @@ int main (void) {
 
 	// the handlers that run in the event loops, and the pipelines that a loop handles in a row
 	http_tests_loop ();
+
+	// the routes that are served in one listener of a cerver with more than one
+	http_tests_listeners ();
 
 	// the headers that cerver adds, entity tags, compression, streams and metrics
 	http_tests_features ();
