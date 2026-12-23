@@ -5116,6 +5116,58 @@ static void test_receive_loop_accept_ended (Cerver *cerver) {
 
 }
 
+// the backend of a loop gives the last connection of an accept after the loop stopped: the loop does not accept
+// from that socket anymore, so it is not asked again, now nor when a pause would have ended. Given over epoll,
+// like the accept that ended by itself
+static void test_receive_loop_accept_ended_stopped (Cerver *cerver) {
+
+	current_case = "loop: the accept that its backend ended by itself in a loop that stopped";
+	current_mode = "whole";
+
+	test_receive_loop_start (cerver);
+
+	if (receive_loop->backend->type == CERVER_EVENTS_BACKEND_EPOLL) {
+		manual_clock = TEST_RECEIVE_MANUAL_CLOCK_START;
+		event_loop_set_clock (receive_loop, test_receive_manual_clock);
+
+		struct sockaddr_in address;
+		const int listen_fd = test_receive_accept_listen (&address);
+
+		test_check_unsigned_eq (event_loop_listen (receive_loop, listen_fd, false, CERVER_LISTENER_MAIN), 0, NULL);
+
+		const EventLoopListen *listen = &receive_loop->listens[TEST_RECEIVE_LOOP_LISTEN];
+
+		test_receive_loop_listen_end ();
+		test_check_true (listen->ended);
+
+		int pair[2] = { -1, -1 };
+		test_check_int_eq (socketpair (AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, pair), 0, NULL);
+
+		receive_accept_last = pair[0];
+		receive_accept_wait = receive_loop->backend->wait;
+		receive_loop->backend->wait = test_receive_accept_wait_last;
+
+		(void) event_loop_step (receive_loop, 0);
+
+		test_check_unsigned_eq (listen->accept_resume, 0, NULL);
+
+		manual_clock += EVENT_LOOP_ACCEPT_BACKOFF;
+		(void) event_loop_step (receive_loop, 0);
+
+		test_check_unsigned_eq (listen->accept_resume, 0, NULL);
+		test_check_unsigned_eq (listen->handle.operations, EVENT_OPERATION_NONE, NULL);
+
+		(void) close (pair[1]);
+
+		test_receive_loop_step_until (test_receive_loop_connections_count, 0);
+
+		(void) close (listen_fd);
+	}
+
+	test_receive_loop_end ();
+
+}
+
 #pragma endregion
 
 #pragma region kept
@@ -6859,6 +6911,7 @@ void http_tests_receive (void) {
 	test_receive_loop_parked (cerver);
 	test_receive_loop_out_of_fds (cerver);
 	test_receive_loop_accept_ended (cerver);
+	test_receive_loop_accept_ended_stopped (cerver);
 	test_receive_loop_kept (cerver);
 	test_receive_reset (cerver);
 
