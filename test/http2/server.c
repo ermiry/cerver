@@ -137,10 +137,21 @@ static const char *server_test_http1_unfinished = {
 #define SERVER_TEST_HEADS_SERVER			"heads"
 #define SERVER_TEST_HEADS_RAW_FORMAT		\
 	"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: %zu\r\nX-Raw: yes\r\nSet-Cookie: raw=1\r\n\r\n"
-#define SERVER_TEST_HEADS_REQUEST_FORMAT	"GET %s HTTP/1.1\r\nHost: localhost\r\n\r\n"
-#define SERVER_TEST_N_HEADS					3
+#define SERVER_TEST_HEADS_REQUEST_FORMAT	"GET %s HTTP/1.1\r\nHost: localhost\r\n%s%s%s%s\r\n"
+#define SERVER_TEST_HEADS_ZIP_SIZE			(1 << 12)
+#define SERVER_TEST_HEADS_ZIP_BYTE			'z'
+#define SERVER_TEST_N_HEADS					5
 #define SERVER_TEST_N_HEADS_SKIPPED			4
-static const char *server_test_heads_paths[SERVER_TEST_N_HEADS] = { "/heads/own", "/heads/raw", "/json" };
+static const char *server_test_heads_paths[SERVER_TEST_N_HEADS] = {
+	"/heads/own", "/heads/raw", "/json", "/pieces/unread", "/heads/zip"
+};
+
+// the header that a request adds, the status of its response, and whether its body is text that is compared
+static const Http2TestField server_test_heads_fields[SERVER_TEST_N_HEADS] = {
+	{ NULL, NULL }, { NULL, NULL }, { NULL, NULL }, { "if-none-match", "*" }, { "accept-encoding", "gzip" }
+};
+static const unsigned int server_test_heads_statuses[SERVER_TEST_N_HEADS] = { 200, 200, 200, 304, 200 };
+static const bool server_test_heads_text[SERVER_TEST_N_HEADS] = { true, true, true, true, false };
 static const char *server_test_heads_skipped[SERVER_TEST_N_HEADS_SKIPPED] = {
 	"connection", "keep-alive", "transfer-encoding", "date"
 };
@@ -636,6 +647,18 @@ static void server_test_heads_own_handler (const HttpReceive *http_receive, cons
 
 }
 
+// GET /heads/zip, a response that its endpoint compresses for a client that takes it
+static void server_test_heads_zip_handler (const HttpReceive *http_receive, const HttpRequest *request) {
+
+	(void) request;
+
+	char text[SERVER_TEST_HEADS_ZIP_SIZE];
+	(void) memset (text, SERVER_TEST_HEADS_ZIP_BYTE, sizeof (text));
+
+	(void) http_response_render_text (http_receive, HTTP_STATUS_OK, text, sizeof (text));
+
+}
+
 // GET /heads/raw, a response whose header is the bytes that its handler wrote
 static void server_test_heads_raw_handler (const HttpReceive *http_receive, const HttpRequest *request) {
 
@@ -1054,6 +1077,10 @@ static void server_test_routes (HttpCerver *http_cerver) {
 	test_check_ptr (heads);
 	test_check_ptr (http_group_get (heads, "own", server_test_heads_own_handler));
 	test_check_ptr (http_group_get (heads, "raw", server_test_heads_raw_handler));
+
+	HttpEndpoint *zip = http_group_get (heads, "zip", server_test_heads_zip_handler);
+	test_check_ptr (zip);
+	http_endpoint_set_compression (zip, true);
 	http_cerver_route_register (http_cerver, http_route_create (REQUEST_METHOD_GET, "large", server_test_large_handler));
 	http_cerver_route_register (http_cerver, http_route_create (REQUEST_METHOD_GET, "block", server_test_block_handler));
 	http_cerver_route_register (http_cerver, http_route_create (REQUEST_METHOD_GET, "stream", server_test_stream_handler));
@@ -2290,7 +2317,7 @@ static void server_test_heads_compare (const char *path, const char *head, const
 
 // the head of a response is the same over both protocols: the headers that its handler set (one of any name, two
 // of the same name, one that replaces the one of cerver), the ones of a header that the handler wrote as bytes,
-// and the ones that cerver adds
+// the ones that cerver adds, the ones of a 304 and the ones of a response that was compressed
 static void test_server_heads (void) {
 
 	ServerTest *server = server_test_start (NULL);
@@ -2302,25 +2329,42 @@ static void test_server_heads (void) {
 	for (unsigned int index = 0; index < SERVER_TEST_N_HEADS; index++) {
 		const char *path = server_test_heads_paths[index];
 
-		char request[SERVER_TEST_DESCRIBED_SIZE] = { 0 };
-		(void) snprintf (request, sizeof (request), SERVER_TEST_HEADS_REQUEST_FORMAT, path);
+		const Http2TestField *field = &server_test_heads_fields[index];
+		const unsigned int status = server_test_heads_statuses[index];
 
+		char request[SERVER_TEST_DESCRIBED_SIZE] = { 0 };
+		(void) snprintf (
+			request, sizeof (request), SERVER_TEST_HEADS_REQUEST_FORMAT, path,
+			field->name ? field->name : "", field->name ? ": " : "",
+			field->name ? field->value : "", field->name ? "\r\n" : ""
+		);
+
+		// a 304 has no body to wait for
 		char buffer[SERVER_TEST_HTTP1_SIZE];
 		const char *body = NULL;
-		test_check_int_eq (server_test_http1_read (server->port, request, 1, buffer, &body), 200, NULL);
+		test_check_int_eq (
+			server_test_http1_read (server->port, request, (status == 200) ? 1 : 0, buffer, &body), (int) status, NULL
+		);
 		test_check_ptr (body);
 
-		http2_client_request (&client, stream_id, "GET", path, NULL, 0, true);
+		http2_client_request (&client, stream_id, "GET", path, field->name ? field : NULL, field->name ? 1 : 0, true);
 
 		Http2TestResponse response;
 		http2_client_response_init (&response, stream_id);
 		test_check (http2_client_collect (&client, &response, 1, HTTP2_TEST_CLIENT_TIMEOUT), "the response did not arrive");
-		test_check_unsigned_eq (response.status, 200, NULL);
+		test_check_unsigned_eq (response.status, status, NULL);
 
 		server_test_heads_compare (path, buffer, &response);
 
-		// the same body, too
-		server_test_check_body (&response, body, strlen (body));
+		// the same body, too: the one that was compressed has the length that both heads say
+		if (server_test_heads_text[index]) server_test_check_body (&response, body, strlen (body));
+
+		else {
+			const char *length = http2_client_response_field (&response, "content-length");
+			test_check_ptr (length);
+			test_check_unsigned_eq (response.body_size, (size_t) atoi (length), NULL);
+			test_check_ptr (http2_client_response_field (&response, "content-encoding"));
+		}
 
 		http2_client_response_end (&response);
 
