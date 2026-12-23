@@ -50,7 +50,8 @@ static void websocket_echo (
 }
 
 static const CerverHttpWebSocketHandlers websocket_echo_handlers = {
-	NULL, NULL, websocket_echo, NULL, NULL, NULL, NULL, NULL
+	NULL, NULL, websocket_echo, NULL, NULL, NULL, NULL, NULL,
+	NULL
 };
 
 // "join:room" joins a room, "say:room:message" sends the message to the others of the room,
@@ -71,17 +72,21 @@ static void websocket_chat (
 		}
 
 		else if ((sscanf (text, "say:%63[^:]:%n", room, &offset) == 1) && offset) {
-			(void) http_cerver_web_socket_broadcast (
-				cerver_http_web_socket_get_http_cerver (web_socket), room, web_socket,
+			CerverHttpWebSocketTarget target = { room, NULL, web_socket };
+
+			(void) cerver_http_web_socket_broadcast (
+				cerver_http_web_socket_get_http (web_socket), &target,
 				CERVER_HTTP_WEB_SOCKET_OPCODE_TEXT, text + offset, strlen (text + offset)
 			);
 		}
 
 		else if (sscanf (text, "count:%63s", room) == 1) {
+			CerverHttpWebSocketTarget target = { room, NULL, NULL };
+
 			char count[WEBSOCKET_ROOM_SIZE];
 			const int length = snprintf (
 				count, WEBSOCKET_ROOM_SIZE, "%u",
-				http_cerver_web_socket_count (cerver_http_web_socket_get_http_cerver (web_socket), room)
+				cerver_http_web_socket_count (cerver_http_web_socket_get_http (web_socket), &target)
 			);
 
 			(void) cerver_http_web_socket_send_text (web_socket, count, (size_t) length);
@@ -91,7 +96,8 @@ static void websocket_chat (
 }
 
 static const CerverHttpWebSocketHandlers websocket_chat_handlers = {
-	NULL, NULL, websocket_chat, NULL, NULL, NULL, NULL, NULL
+	NULL, NULL, websocket_chat, NULL, NULL, NULL, NULL, NULL,
+	NULL
 };
 
 static unsigned int websocket_authenticate (CerverHttpContext *context) {
@@ -107,7 +113,7 @@ static void websocket_configure (CerverHttp *http_cerver) {
 	CerverHttpGroup *ws = cerver_http_group_create (http_cerver, "ws");
 
 	CerverHttpEndpoint *echo = cerver_http_group_web_socket_add (ws, "echo", &websocket_echo_handlers);
-	cerver_http_endpoint_set_web_socket_compression (echo, true);
+	cerver_http_web_socket_settings_set_compression (cerver_http_endpoint_get_web_socket_settings (echo), true);
 
 	(void) cerver_http_group_web_socket_add (ws, "chat", &websocket_chat_handlers);
 
