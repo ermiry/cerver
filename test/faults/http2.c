@@ -15,11 +15,11 @@
 #include <cerver/core/end.h>
 #include <cerver/core/start.h>
 
+#include "cerver/http/clients/reader.h"
 #include <cerver/http/core/handler.h>
 #include <cerver/http/core/http.h>
 #include <cerver/http/core/routes.h>
 #include <cerver/http/headers/fields.h>
-#include <cerver/http/http2/bridge.h>
 #include <cerver/http/http2/frame.h>
 #include <cerver/http/http2/hpack.h>
 #include <cerver/http/http2/http2.h>
@@ -46,10 +46,10 @@
 #define FAULTS_HTTP2_ENTRY_SIZE				(3 * sizeof (size_t))
 #define FAULTS_HTTP2_TABLE_ENTRIES			(((HTTP2_HPACK_DEFAULT_TABLE_SIZE / HTTP2_HPACK_ENTRY_OVERHEAD) + 1) * FAULTS_HTTP2_ENTRY_SIZE)
 
-// the buffers of HPACK start with 2^10 bytes and double (hpack.c), the ones of the bridge with 2^9 (bridge.c):
-// a value of 2^10 + 2^9 bytes grows each one to 2^11 in one realloc ()
+// the buffers of HPACK start with 2^10 bytes and double (hpack.c), the ones of the reader of the client with 2^9
+// (reader.c): a value of 2^10 + 2^9 bytes grows each one to 2^11 in one realloc ()
 #define FAULTS_HTTP2_HPACK_INITIAL			(1 << 10)
-#define FAULTS_HTTP2_BRIDGE_INITIAL			(1 << 9)
+#define FAULTS_HTTP2_READER_INITIAL			(1 << 9)
 #define FAULTS_HTTP2_GROWN					(1 << 11)
 #define FAULTS_HTTP2_VALUE_SIZE				((1 << 10) + (1 << 9))
 
@@ -65,16 +65,13 @@
 #define FAULTS_HTTP2_RAW_CHARACTER			'#'
 #define FAULTS_HTTP2_VALUE_CHARACTER		'v'
 
-// a body that is not the size of any buffer of the request
-#define FAULTS_HTTP2_DATA_CHARACTER			'd'
-
 // the cerver of a real connection, after the ports of the WebSockets of the faults
 #define FAULTS_HTTP2_PORT					((1 << 14) + (1 << 10))
 #define FAULTS_HTTP2_THREADS				4
 
-// the value of the header of the response of the real connection, raw (FAULTS_HTTP2_RAW_CHARACTER): the reader of
-// the bridge keeps it in a buffer of 2^12 bytes, and the block of the encoder, that has the status and the name
-// before it, grows to 2^13 in one realloc () that nothing else of the path makes
+// the value of the header of the response of the real connection, raw (FAULTS_HTTP2_RAW_CHARACTER): the lists of
+// headers of the response keep it in buffers of malloc (), and the block of the encoder, that has the status and the
+// name before it, grows to 2^13 in one realloc () that nothing else of the path makes
 #define FAULTS_HTTP2_RESPONSE_VALUE_SIZE	((1 << 12) - (1 << 3))
 #define FAULTS_HTTP2_ENCODER_GROWN			(1 << 13)
 
@@ -409,136 +406,7 @@ static void faults_http2_hpack_encode (void) {
 
 #pragma endregion
 
-#pragma region bridge
-
-static bool faults_http2_writer_created (void) {
-
-	Http2RequestWriter *writer = http2_request_writer_create (0);
-	const bool created = (writer != NULL);
-
-	http2_request_writer_delete (writer);
-
-	return created;
-
-}
-
-// the pseudo-headers of a GET
-// returns the first error
-static Http2BridgeError faults_http2_writer_pseudo (Http2RequestWriter *writer) {
-
-	Http2BridgeError error = HTTP2_BRIDGE_ERROR_NONE;
-
-	for (unsigned int index = 0; (error == HTTP2_BRIDGE_ERROR_NONE) && (index < FAULTS_HTTP2_N_PSEUDO); index++) {
-		const Http2HpackField field = faults_http2_field (
-			faults_http2_pseudo[index].name, faults_http2_pseudo[index].value, strlen (faults_http2_pseudo[index].value)
-		);
-
-		error = http2_request_writer_field (writer, &field);
-	}
-
-	return error;
-
-}
-
-static Http2RequestWriter *faults_http2_writer (void) {
-
-	Http2RequestWriter *writer = http2_request_writer_create (0);
-	test_check_ptr (writer);
-
-	return writer;
-
-}
-
-// the buffer of the method, the first one that a request makes
-static void faults_http2_writer_method (void) {
-
-	Http2RequestWriter *writer = faults_http2_writer ();
-
-	const unsigned int before = faults_triggered (FAULTS_FUNCTION_REALLOC);
-	faults_arm (FAULTS_FUNCTION_REALLOC, true, FAULTS_HTTP2_BRIDGE_INITIAL);
-	const Http2BridgeError error = faults_http2_writer_pseudo (writer);
-	faults_disarm (FAULTS_FUNCTION_REALLOC);
-
-	faults_http2_check_triggered (FAULTS_FUNCTION_REALLOC, before);
-	test_check_unsigned_eq (error, HTTP2_BRIDGE_ERROR_MEMORY, NULL);
-
-	http2_request_writer_delete (writer);
-
-}
-
-// a regular field that grows the buffer of the lines of the head
-static void faults_http2_writer_field (void) {
-
-	char *value = faults_http2_value (FAULTS_HTTP2_VALUE_CHARACTER);
-	const Http2HpackField field = faults_http2_field (faults_http2_name, value, FAULTS_HTTP2_VALUE_SIZE);
-
-	faults_watch_start (FAULTS_HTTP2_BRIDGE_INITIAL);
-
-	Http2RequestWriter *writer = faults_http2_writer ();
-	test_check_unsigned_eq (faults_http2_writer_pseudo (writer), HTTP2_BRIDGE_ERROR_NONE, NULL);
-
-	const unsigned int before = faults_triggered (FAULTS_FUNCTION_REALLOC);
-	faults_arm (FAULTS_FUNCTION_REALLOC, true, FAULTS_HTTP2_GROWN);
-	const Http2BridgeError error = http2_request_writer_field (writer, &field);
-	faults_disarm (FAULTS_FUNCTION_REALLOC);
-
-	faults_watch_stop ();
-
-	faults_http2_check_triggered (FAULTS_FUNCTION_REALLOC, before);
-	test_check_unsigned_eq (error, HTTP2_BRIDGE_ERROR_MEMORY, NULL);
-
-	http2_request_writer_delete (writer);
-	test_check (faults_watch_allocated () > 0, "the buffers of the request were not watched");
-	test_check_unsigned_eq (faults_watch_alive (), 0, "the buffers of the request leaked");
-
-	free (value);
-
-}
-
-// the request of HTTP/1.1 is written when its head ends: its first buffer
-static void faults_http2_writer_head (void) {
-
-	Http2RequestWriter *writer = faults_http2_writer ();
-	test_check_unsigned_eq (faults_http2_writer_pseudo (writer), HTTP2_BRIDGE_ERROR_NONE, NULL);
-
-	const unsigned int before = faults_triggered (FAULTS_FUNCTION_REALLOC);
-	faults_arm (FAULTS_FUNCTION_REALLOC, true, FAULTS_HTTP2_BRIDGE_INITIAL);
-	const Http2BridgeError error = http2_request_writer_head_end (writer, true);
-	faults_disarm (FAULTS_FUNCTION_REALLOC);
-
-	faults_http2_check_triggered (FAULTS_FUNCTION_REALLOC, before);
-	test_check_unsigned_eq (error, HTTP2_BRIDGE_ERROR_MEMORY, NULL);
-
-	size_t length = 0;
-	test_check_null_ptr (http2_request_writer_bytes (writer, &length));
-	test_check_unsigned_eq (length, 0, NULL);
-
-	http2_request_writer_delete (writer);
-
-}
-
-// data that grows the request after its head
-static void faults_http2_writer_data (void) {
-
-	char *data = faults_http2_value (FAULTS_HTTP2_DATA_CHARACTER);
-
-	Http2RequestWriter *writer = faults_http2_writer ();
-	test_check_unsigned_eq (faults_http2_writer_pseudo (writer), HTTP2_BRIDGE_ERROR_NONE, NULL);
-	test_check_unsigned_eq (http2_request_writer_head_end (writer, false), HTTP2_BRIDGE_ERROR_NONE, NULL);
-
-	const unsigned int before = faults_triggered (FAULTS_FUNCTION_REALLOC);
-	faults_arm (FAULTS_FUNCTION_REALLOC, true, FAULTS_HTTP2_GROWN);
-	const Http2BridgeError error = http2_request_writer_data (writer, (const u8 *) data, FAULTS_HTTP2_VALUE_SIZE);
-	faults_disarm (FAULTS_FUNCTION_REALLOC);
-
-	faults_http2_check_triggered (FAULTS_FUNCTION_REALLOC, before);
-	test_check_unsigned_eq (error, HTTP2_BRIDGE_ERROR_MEMORY, NULL);
-
-	// the connection resets a stream whose writer failed: the writer is only deleted
-	http2_request_writer_delete (writer);
-	free (data);
-
-}
+#pragma region reader
 
 // the parts of the response that the sink got
 static unsigned int faults_http2_heads = 0;
@@ -583,16 +451,16 @@ static int faults_http2_on_end (void *data) {
 
 }
 
-static const Http2ResponseSink faults_http2_sink = {
+static const HttpRequestClientSink faults_http2_sink = {
 	NULL, faults_http2_on_head, faults_http2_on_data, faults_http2_on_trailers, faults_http2_on_end
 };
 
 static bool faults_http2_reader_created (void) {
 
-	Http2ResponseReader *reader = http2_response_reader_create (&faults_http2_sink, false);
+	HttpRequestClientReader *reader = http_request_client_reader_create (&faults_http2_sink, false);
 	const bool created = (reader != NULL);
 
-	http2_response_reader_delete (reader);
+	http_request_client_reader_delete (reader);
 
 	return created;
 
@@ -621,26 +489,26 @@ static void faults_http2_reader_feed_failed (const char *response, const size_t 
 
 	faults_http2_heads = 0;
 
-	faults_watch_start (FAULTS_HTTP2_BRIDGE_INITIAL);
+	faults_watch_start (FAULTS_HTTP2_READER_INITIAL);
 
-	Http2ResponseReader *reader = http2_response_reader_create (&faults_http2_sink, false);
+	HttpRequestClientReader *reader = http_request_client_reader_create (&faults_http2_sink, false);
 	test_check_ptr (reader);
 
 	const unsigned int before = faults_triggered (FAULTS_FUNCTION_REALLOC);
 	faults_arm (FAULTS_FUNCTION_REALLOC, true, failed);
-	const Http2BridgeError error = http2_response_reader_feed (reader, response, size);
+	const HttpRequestClientReaderError error = http_request_client_reader_feed (reader, response, size);
 	faults_disarm (FAULTS_FUNCTION_REALLOC);
 
 	faults_watch_stop ();
 
 	faults_http2_check_triggered (FAULTS_FUNCTION_REALLOC, before);
-	test_check_unsigned_eq (error, HTTP2_BRIDGE_ERROR_MEMORY, NULL);
+	test_check_unsigned_eq (error, HTTP_REQUEST_CLIENT_READER_ERROR_MEMORY, NULL);
 	test_check_unsigned_eq (faults_http2_heads, 0, NULL);
 
 	// a reader that failed keeps its error
-	test_check_unsigned_eq (http2_response_reader_finish (reader), HTTP2_BRIDGE_ERROR_MEMORY, NULL);
+	test_check_unsigned_eq (http_request_client_reader_finish (reader), HTTP_REQUEST_CLIENT_READER_ERROR_MEMORY, NULL);
 
-	http2_response_reader_delete (reader);
+	http_request_client_reader_delete (reader);
 	test_check_unsigned_eq (faults_watch_alive (), 0, "the buffers of the reader leaked");
 
 }
@@ -652,36 +520,21 @@ static void faults_http2_reader (void) {
 	char response[FAULTS_HTTP2_BLOCK_SIZE];
 	const size_t size = faults_http2_response (response, value);
 
-	faults_http2_reader_feed_failed (response, size, FAULTS_HTTP2_BRIDGE_INITIAL);
+	faults_http2_reader_feed_failed (response, size, FAULTS_HTTP2_READER_INITIAL);
 	faults_http2_reader_feed_failed (response, size, FAULTS_HTTP2_GROWN);
 
 	// with memory the response is complete
 	faults_http2_heads = 0;
-	Http2ResponseReader *reader = http2_response_reader_create (&faults_http2_sink, false);
+	HttpRequestClientReader *reader = http_request_client_reader_create (&faults_http2_sink, false);
 	test_check_ptr (reader);
-	test_check_unsigned_eq (http2_response_reader_feed (reader, response, size), HTTP2_BRIDGE_ERROR_NONE, NULL);
-	test_check_true (http2_response_reader_is_complete (reader));
+	test_check_unsigned_eq (
+		http_request_client_reader_feed (reader, response, size), HTTP_REQUEST_CLIENT_READER_ERROR_NONE, NULL
+	);
+	test_check_true (http_request_client_reader_is_complete (reader));
 	test_check_unsigned_eq (faults_http2_heads, 1, NULL);
-	http2_response_reader_delete (reader);
+	http_request_client_reader_delete (reader);
 
 	free (value);
-
-}
-
-static void faults_http2_bridge (void) {
-
-	faults_http2_create_failed (faults_http2_writer_created, FAULTS_FUNCTION_CALLOC, FAULTS_ANY_SIZE, FAULTS_ANY_SIZE);
-	test_check_true (faults_http2_writer_created ());
-
-	faults_http2_writer_method ();
-	faults_http2_writer_field ();
-	faults_http2_writer_head ();
-	faults_http2_writer_data ();
-
-	faults_http2_create_failed (faults_http2_reader_created, FAULTS_FUNCTION_CALLOC, FAULTS_ANY_SIZE, FAULTS_ANY_SIZE);
-	test_check_true (faults_http2_reader_created ());
-
-	faults_http2_reader ();
 
 }
 
@@ -1035,7 +888,10 @@ void faults_tests_http2 (void) {
 	faults_http2_hpack_decode ();
 	faults_http2_hpack_encode ();
 
-	faults_http2_bridge ();
+	faults_http2_create_failed (faults_http2_reader_created, FAULTS_FUNCTION_CALLOC, FAULTS_ANY_SIZE, FAULTS_ANY_SIZE);
+	test_check_true (faults_http2_reader_created ());
+
+	faults_http2_reader ();
 
 	faults_http2_encoder_connection ();
 
