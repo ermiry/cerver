@@ -1606,6 +1606,9 @@ static int event_loop_ready_look (EventLoop *loop) {
 
 		// a request that was completed meanwhile does not expire with its response already written
 		handled += event_loop_given_handle (loop);
+
+		// and one that waited for a place takes the one that is free, instead of a 503 at the end of its wait
+		event_loop_parked_retry (loop);
 	}
 
 	return handled;
