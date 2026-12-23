@@ -267,6 +267,12 @@ struct Http2Stream {
 	double send_deadline;
 	u64 send_framed;
 
+	// the WebSocket of the stream, that its loop has: what its client sent and it did not read, a write that waits
+	// for a place in the queue, and an abort of the WebSocket that resets the stream
+	Http2Bytes tunnel_input;
+	bool tunnel_blocked;
+	bool tunnel_aborted;
+
 };
 
 // how a connection without errors ends (RFC 9113 section 6.8)
@@ -451,6 +457,9 @@ struct Http2Connection {
 	u64 framed;
 	unsigned int n_senders;
 
+	// a write of a WebSocket waits for a place in the queue
+	bool tunnels_blocked;
+
 	// the requests that the threads of each pool have, a part of them at most
 	unsigned int lanes_running[EVENT_LOOP_LANES_SIZE];
 
@@ -564,6 +573,9 @@ CERVER_HIDDEN bool http2_connection_is_idle (const Http2Connection *connection);
 // a connection is idle since its last request ended, or since its client sent something after it
 CERVER_HIDDEN double http2_connection_idle_start (const Http2Connection *connection);
 
+// the small responses do not wait for the client to acknowledge the ones before them
+CERVER_HIDDEN void http2_connection_send_now (const Http2Connection *connection);
+
 CERVER_HIDDEN void http2_connection_count_error (Http2Connection *connection);
 
 CERVER_HIDDEN u32 http2_connection_send_timeout (const Http2Connection *connection);
@@ -636,6 +648,25 @@ CERVER_HIDDEN bool http2_loop_refuse_head (Http2Stream *stream);
 // a stream of a connection of a loop leaves the table: nothing of it waits in the queues of the connection anymore
 // called with the mutex of the connection
 CERVER_HIDDEN void http2_loop_stream_left (Http2Connection *connection, Http2Stream *stream);
+
+// the data of a stream is not kept anymore: its window goes back to its client, when the limit of the connection lets it
+// called with the mutex of the connection
+CERVER_HIDDEN void http2_stream_window_received (Http2Stream *stream, const u32 length);
+
+// the data of the stream of a WebSocket of a loop wait until the WebSocket reads them, its window bounds them
+// called with the mutex of the connection; returns 0 on success, 1 without memory
+CERVER_HIDDEN u8 http2_loop_tunnel_data (Http2Stream *stream, const u8 *data, const size_t length, const bool end);
+
+// the 101 of the WebSocket of a stream was sent: the loop of its connection adopts it
+// called by the thread that handles the request; returns true when the stream goes on after its request
+CERVER_HIDDEN bool http2_loop_tunnel_start (Http2Stream *stream, HttpReceive *http_receive);
+
+// a stream has no file descriptor, and none of its bytes wait in a transport
+CERVER_HIDDEN int http2_tunnel_fd (const HttpWebSocket *web_socket);
+
+CERVER_HIDDEN size_t http2_tunnel_waiting (const HttpWebSocket *web_socket);
+
+CERVER_HIDDEN ssize_t http2_tunnel_flush (HttpWebSocket *web_socket);
 
 #ifdef __cplusplus
 }

@@ -1645,11 +1645,9 @@ static void test_server_start (void) {
 		HTTP2_FRAME_DEFAULT_MAX_SIZE, HTTP2_DEFAULT_MAX_HEADER_LIST_SIZE, 1, 1
 	};
 
-	// the last one is not sent by an event loop
 	const unsigned int n_ids = sizeof (ids) / sizeof (ids[0]);
-	const unsigned int n_expected = (server_test_handler_type == CERVER_HANDLER_TYPE_EVENTS) ? (n_ids - 1) : n_ids;
 
-	test_check_unsigned_eq (client.n_settings, n_expected, NULL);
+	test_check_unsigned_eq (client.n_settings, n_ids, NULL);
 	for (unsigned int index = 0; index < client.n_settings; index++) {
 		test_check_unsigned_eq (client.setting_ids[index], ids[index], NULL);
 		test_check_unsigned_eq (client.setting_values[index], values[index], NULL);
@@ -5638,40 +5636,6 @@ static void test_server_tunnel_fields (void) {
 
 }
 
-// without the WebSockets over a stream a CONNECT is answered at once, what follows it does not run anything
-static void server_tunnel_check_unserved (const u16 port, const bool end_stream) {
-
-	static const Http2TestField web_socket[] = { { ":protocol", "websocket" }, { "sec-websocket-version", "13" } };
-	static const Http2TestField trailer = { "x-trailer", "value" };
-
-	server_tunnel_counters_reset ();
-
-	Http2TestClient client;
-	http2_client_connect (&client, port);
-
-	http2_client_request (&client, 1, "CONNECT", server_tunnel_path, web_socket, 2, false);
-	http2_client_send_headers (&client, 1, &trailer, 1, end_stream);
-	server_test_check_status (&client, 1, 501);
-
-	server_test_check_json (&client, 3);
-
-	test_check_unsigned_eq (__atomic_load_n (&server_tunnel_opens, __ATOMIC_SEQ_CST), 0, "a WebSocket opened");
-
-	http2_client_close (&client);
-
-}
-
-static void test_server_events_tunnel_fields (void) {
-
-	ServerTest *server = server_test_start (NULL);
-
-	server_tunnel_check_unserved (server->port, true);
-	server_tunnel_check_unserved (server->port, false);
-
-	server_test_stop (server);
-
-}
-
 // a CONNECT that is not the one of a WebSocket is answered with a 501, and a path without a WebSocket by its
 // handler, without a WebSocket
 static void test_server_tunnel_refused (void) {
@@ -6887,7 +6851,6 @@ static void server_tests_events (void) {
 	(void) alarm (SERVER_TEST_ALARM * test_time_scale ());
 
 	test_run (test_server_events_preface);
-	test_run (test_server_events_tunnel_fields);
 	test_run (test_server_events_output);
 	test_run (test_server_events_output_full);
 	test_run (test_server_events_output_timeout);

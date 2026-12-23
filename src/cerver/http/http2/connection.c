@@ -409,11 +409,8 @@ u8 http2_connection_send_settings (Http2Connection *connection) {
 	http2_frame_setting_write (next, HTTP2_SETTING_NO_RFC7540_PRIORITIES, HTTP2_CONNECTION_SETTING_ON);
 	next += HTTP2_FRAME_SETTING_SIZE;
 
-	// the WebSockets over a stream need a thread that reads their connection
-	if (!connection->loop) {
-		http2_frame_setting_write (next, HTTP2_SETTING_ENABLE_CONNECT_PROTOCOL, HTTP2_CONNECTION_SETTING_ON);
-		next += HTTP2_FRAME_SETTING_SIZE;
-	}
+	http2_frame_setting_write (next, HTTP2_SETTING_ENABLE_CONNECT_PROTOCOL, HTTP2_CONNECTION_SETTING_ON);
+	next += HTTP2_FRAME_SETTING_SIZE;
 
 	const Http2Frame frame = { (u32) (next - payload), HTTP2_FRAME_TYPE_SETTINGS, 0, 0 };
 
@@ -569,7 +566,7 @@ static void http2_connection_windows_resume (Http2Connection *connection) {
 }
 
 // called with the mutex of the connection
-static void http2_stream_window_received (Http2Stream *stream, const u32 length) {
+void http2_stream_window_received (Http2Stream *stream, const u32 length) {
 
 	Http2Connection *connection = stream->connection;
 
@@ -782,6 +779,7 @@ static void http2_stream_delete (Http2Stream *stream) {
 	free (stream->body.bytes);
 	free (stream->parts.bytes);
 	free (stream->tunnel_bytes);
+	http2_bytes_clear (&stream->tunnel_input);
 	(void) pthread_mutex_destroy (&stream->tunnel_mutex);
 
 	free (stream);
@@ -897,7 +895,7 @@ void http2_connection_remove (Http2Connection *connection, Http2Stream *stream, 
 		connection->closed_next = (connection->closed_next + 1) % HTTP2_CONNECTION_CLOSED_MEMORY;
 
 		// a stream whose request is still handled after its client reset it keeps its place
-		if (finished || !stream->dispatched || stream->job_ended) http2_stream_uncount (stream);
+		if (finished || !stream->dispatched || (stream->job_ended && !stream->web_socket)) http2_stream_uncount (stream);
 
 		http2_stream_release (stream);
 
@@ -1558,12 +1556,6 @@ static void http2_connection_request_select (
 	// the upgrade of a WebSocket is complete with its head, and its stream goes on
 	stream->tunnel = stream->request.tunnel;
 
-	// an event loop does not open them, and its settings said so
-	if (stream->tunnel && connection->loop) {
-		http2_actions_respond (connection, actions, stream, stream->id, HTTP2_STATUS_NOT_IMPLEMENTED);
-		return;
-	}
-
 	stream->received = stream->request.head_size;
 
 	stream->verdict = stream->request.verdict;
@@ -1715,9 +1707,8 @@ static void http2_connection_trailers (
 		http2_actions_reset (connection, actions, stream, stream->id, error);
 	}
 
-	// a tunnel only takes DATA after its request, which already runs
 	else if (
-		stream->tunnel || !connection->block_end_stream || connection->block_invalid
+		!connection->block_end_stream || connection->block_invalid
 		|| (fields->trailers_error != HTTP2_FIELDS_ERROR_NONE)
 	) {
 		http2_actions_reset (connection, actions, stream, stream->id, HTTP2_ERROR_PROTOCOL_ERROR);
@@ -1789,6 +1780,11 @@ static void http2_connection_block_complete (Http2Connection *connection, Http2A
 
 	if ((decoded != HTTP2_HPACK_ERROR_NONE) && !http2_hpack_error_keeps_table (decoded)) {
 		actions->error = HTTP2_ERROR_COMPRESSION_ERROR;
+	}
+
+	// a tunnel only takes DATA after its request, that was already answered or runs (RFC 9113 section 8.5)
+	else if (stream && !opened && stream->tunnel) {
+		http2_actions_reset (connection, actions, stream, id, HTTP2_ERROR_PROTOCOL_ERROR);
 	}
 
 	// the request of a stream that already has its thread is answered by it: its trailers that do not fit are
@@ -2101,6 +2097,18 @@ static void http2_connection_on_data (
 	}
 
 	stream->state = next;
+
+	if (stream->tunnel && connection->loop) {
+		const u32 padding = frame->length - (u32) length;
+
+		if (http2_loop_tunnel_data (stream, data, length, end)) {
+			http2_actions_reset (connection, actions, stream, stream->id, HTTP2_ERROR_INTERNAL_ERROR);
+		}
+
+		else if (!end && padding) http2_stream_window_received (stream, padding);
+
+		return;
+	}
 
 	if (stream->tunnel) {
 		http2_connection_tunnel_data (connection, actions, stream, data, length, end, frame->length);
@@ -3578,7 +3586,7 @@ static void http2_tunnel_shutdown (HttpWebSocket *web_socket) {
 }
 
 // a stream has no file descriptor to poll
-static int http2_tunnel_fd (const HttpWebSocket *web_socket) {
+int http2_tunnel_fd (const HttpWebSocket *web_socket) {
 
 	(void) web_socket;
 
@@ -3594,7 +3602,7 @@ static bool http2_tunnel_pending (const HttpWebSocket *web_socket) {
 
 }
 
-static size_t http2_tunnel_waiting (const HttpWebSocket *web_socket) {
+size_t http2_tunnel_waiting (const HttpWebSocket *web_socket) {
 
 	(void) web_socket;
 
@@ -3602,7 +3610,7 @@ static size_t http2_tunnel_waiting (const HttpWebSocket *web_socket) {
 
 }
 
-static ssize_t http2_tunnel_flush (HttpWebSocket *web_socket) {
+ssize_t http2_tunnel_flush (HttpWebSocket *web_socket) {
 
 	(void) web_socket;
 
@@ -3620,6 +3628,7 @@ static const HttpWebSocketTransport http2_tunnel_transport = {
 	http2_tunnel_pending,
 	http2_tunnel_waiting,
 	http2_tunnel_flush,
+	NULL,
 	NULL
 };
 
@@ -3937,7 +3946,10 @@ void http2_stream_handle (Http2Stream *stream) {
 		if (stream->streaming) http2_stream_body_release (stream);
 
 		opened = stream->tunnel && http_receive->upgraded && stream->head_sent;
-		tunneled = opened && http2_stream_tunnel_start (stream, http_receive);
+		tunneled = opened && (
+			stream->connection->loop ?
+				http2_loop_tunnel_start (stream, http_receive) : http2_stream_tunnel_start (stream, http_receive)
+		);
 	}
 
 	http_receive->received = (size_t) http2_stream_received (stream);
@@ -4629,7 +4641,7 @@ static void http2_connection_end (Http2Connection *connection, const bool presen
 
 // a small response leaves as soon as it is written, it does not wait until the client acknowledges the one before it;
 // a connection without the option is only slower, so an error is not the end of it
-static void http2_connection_send_now (const Http2Connection *connection) {
+void http2_connection_send_now (const Http2Connection *connection) {
 
 	const int enabled = 1;
 

@@ -6,8 +6,6 @@
 #include <time.h>
 
 #include <pthread.h>
-#include <netinet/in.h>
-#include <netinet/tcp.h>
 #include <sys/socket.h>
 #include <sys/types.h>
 #include <sys/uio.h>
@@ -41,6 +39,8 @@
 #include "cerver/http/http2/scheduler.h"
 #include "cerver/http/http2/stream.h"
 #include "cerver/http/routes/tree.h"
+#include "cerver/http/websockets/internal.h"
+#include "cerver/http/websockets/websocket.h"
 
 #include "cerver/tls/internal.h"
 
@@ -57,6 +57,8 @@
 #define HTTP2_LOOP_REQUEST_READ					(1u << 2)
 // nothing uses the connection anymore
 #define HTTP2_LOOP_REQUEST_RELEASE				(1u << 3)
+// a WebSocket was aborted: its stream is reset
+#define HTTP2_LOOP_REQUEST_CANCEL				(1u << 4)
 
 // the largest payload of the frames of a response, also for a client that takes larger ones: the other streams wait
 // for the whole frame of the one that has its turn
@@ -70,6 +72,9 @@
 
 // the part of the threads of a pool that the requests of a connection use, one at least
 #define HTTP2_LOOP_POOL_PART					2
+
+// the bytes of a WebSocket that wait in its stream, the rest waits in the queue of the WebSocket, that has its limits
+#define HTTP2_LOOP_TUNNEL_SIZE					(1 << 14)
 
 static void http2_loop_update (Http2Connection *connection);
 
@@ -206,6 +211,7 @@ void http2_loop_stream_urgency (Http2Stream *stream, const u8 previous) {
 
 	if (previous != stream->schedule.priority.urgency) {
 		if (connection->n_senders) (void) pthread_cond_broadcast (&connection->condition);
+		if (connection->tunnels_blocked) http2_loop_again (connection, HTTP2_LOOP_REQUEST_OUTPUT);
 	}
 
 }
@@ -362,6 +368,21 @@ static void http2_loop_waiter_leave (Http2Stream *stream) {
 
 }
 
+// the WebSocket of the stream has something to read, or a write that waited goes on; both also tell it that the
+// stream ended
+// called with the mutex of the connection
+static void http2_loop_tunnel_notify (Http2Stream *stream) {
+
+	if (stream->web_socket) {
+		const unsigned int requests = stream->tunnel_blocked ?
+			(HTTP_WEB_SOCKET_REQUEST_INPUT | HTTP_WEB_SOCKET_REQUEST_OUTPUT) : HTTP_WEB_SOCKET_REQUEST_INPUT;
+
+		stream->tunnel_blocked = false;
+		http_web_socket_loop_request (stream->web_socket, requests);
+	}
+
+}
+
 void http2_loop_stream_left (Http2Connection *connection, Http2Stream *stream) {
 
 	http2_loop_sending_remove (connection, stream);
@@ -369,6 +390,9 @@ void http2_loop_stream_left (Http2Connection *connection, Http2Stream *stream) {
 	http2_loop_bytes_clear (stream);
 
 	http2_loop_trailers_delete (stream);
+
+	// its WebSocket reads what it has, and then that the stream ended
+	http2_loop_tunnel_notify (stream);
 
 	// its job goes back to the queue of the connection, that ends it
 	if (stream->waiter.waiting) {
@@ -889,6 +913,309 @@ static void http2_loop_finished (Http2Stream *stream, const bool complete) {
 
 #pragma endregion
 
+#pragma region tunnels
+
+// the bytes that a WebSocket can leave in its stream now
+// called with the mutex of the connection
+static size_t http2_loop_tunnel_space (const Http2Stream *stream) {
+
+	const Http2Settings *settings = &stream->connection->settings;
+	const size_t max_stream = (settings->max_stream_output < HTTP2_LOOP_TUNNEL_SIZE) ?
+		settings->max_stream_output : HTTP2_LOOP_TUNNEL_SIZE;
+
+	return http2_queue_space (http2_loop_bytes_used (stream), &stream->queued, max_stream, settings->max_output);
+
+}
+
+// the writes of the WebSockets that found the queue full go on, once it has a place
+// called with the mutex of the connection
+static void http2_loop_tunnels_wake (Http2Connection *connection) {
+
+	connection->tunnels_blocked = false;
+
+	const unsigned int size = connection->settings.max_concurrent_streams;
+	for (unsigned int index = 0; index < size; index++) {
+		Http2Stream *stream = connection->streams[index];
+
+		if (stream && stream->tunnel_blocked) {
+			if (http2_loop_tunnel_space (stream)) http2_loop_tunnel_notify (stream);
+			else connection->tunnels_blocked = true;
+		}
+	}
+
+}
+
+u8 http2_loop_tunnel_data (Http2Stream *stream, const u8 *data, const size_t length, const bool end) {
+
+	const u8 failed = length ? http2_bytes_add (&stream->tunnel_input, data, length) : 0;
+
+	if (!failed) {
+		if (end) stream->tunnel_ended = true;
+		http2_loop_tunnel_notify (stream);
+	}
+
+	return failed;
+
+}
+
+// the window of what a WebSocket read goes back to its client
+// called with the mutex of the connection
+static void http2_loop_tunnel_consumed (Http2Stream *stream, const size_t length) {
+
+	Http2Connection *connection = stream->connection;
+
+	if (stream->in_table && !stream->tunnel_ended) {
+		http2_stream_window_received (stream, (u32) length);
+
+		if (connection->windows_due) http2_loop_again (connection, HTTP2_LOOP_REQUEST_OUTPUT);
+	}
+
+}
+
+// what the client sent before the stream ended is read first, whatever ended it
+static ssize_t http2_loop_tunnel_read (HttpWebSocket *web_socket, void *buffer, size_t size) {
+
+	Http2Stream *stream = (Http2Stream *) web_socket->transport_data;
+	Http2Bytes *input = &stream->tunnel_input;
+
+	int error = 0;
+	(void) pthread_mutex_lock (&stream->connection->mutex);
+
+	const size_t count = http2_bytes_count (input);
+	const size_t length = (count < size) ? count : size;
+
+	if (length) {
+		(void) memcpy (buffer, input->data + input->start, length);
+		http2_bytes_take (input, length);
+		http2_loop_tunnel_consumed (stream, length);
+	}
+
+	else if (!stream->tunnel_ended) error = http2_loop_is_gone (stream) ? ECONNRESET : EAGAIN;
+
+	(void) pthread_mutex_unlock (&stream->connection->mutex);
+
+	if (error) errno = error;
+
+	return error ? -1 : (ssize_t) length;
+
+}
+
+// called with the mutex of the connection; returns the bytes that were queued
+static size_t http2_loop_tunnel_queue (
+	Http2Stream *stream, const struct iovec *parts, const int n_parts, int *error
+) {
+
+	size_t space = http2_loop_tunnel_space (stream);
+	size_t written = 0;
+
+	for (int index = 0; space && !*error && (index < n_parts); index++) {
+		const size_t length = (parts[index].iov_len < space) ? parts[index].iov_len : space;
+
+		if (length && http2_loop_bytes_add (stream, parts[index].iov_base, length)) *error = ENOMEM;
+		else {
+			space -= length;
+			written += length;
+		}
+	}
+
+	return written;
+
+}
+
+static size_t http2_loop_parts_size (const struct iovec *parts, const int n_parts) {
+
+	size_t size = 0;
+	for (int index = 0; index < n_parts; index++) size += parts[index].iov_len;
+
+	return size;
+
+}
+
+// the frames of the WebSocket wait in the queue of its stream, from any thread; the ones that do not fit stay in the
+// queue of the WebSocket until the loop asks for them
+static ssize_t http2_loop_tunnel_write (HttpWebSocket *web_socket, const struct iovec *parts, int n_parts) {
+
+	Http2Stream *stream = (Http2Stream *) web_socket->transport_data;
+	Http2Connection *connection = stream->connection;
+
+	int error = 0;
+	size_t written = 0;
+	(void) pthread_mutex_lock (&connection->mutex);
+
+	if (http2_loop_is_gone (stream) || stream->ended) error = ECONNRESET;
+	else {
+		written = http2_loop_tunnel_queue (stream, parts, n_parts, &error);
+
+		if (written) {
+			http2_loop_sending_update (connection, stream);
+			http2_loop_again (connection, HTTP2_LOOP_REQUEST_OUTPUT);
+		}
+
+		if (!error && (written < http2_loop_parts_size (parts, n_parts))) {
+			stream->tunnel_blocked = true;
+			connection->tunnels_blocked = true;
+			if (!written) error = EAGAIN;
+		}
+	}
+
+	(void) pthread_mutex_unlock (&connection->mutex);
+
+	if (error) errno = error;
+
+	return error ? -1 : (ssize_t) written;
+
+}
+
+// the last messages leave before the end of the stream, that has the time of what is left of a response
+static void http2_loop_tunnel_end_writes (HttpWebSocket *web_socket) {
+
+	Http2Stream *stream = (Http2Stream *) web_socket->transport_data;
+	Http2Connection *connection = stream->connection;
+
+	(void) pthread_mutex_lock (&connection->mutex);
+
+	if (!http2_loop_is_gone (stream) && !stream->ended) {
+		stream->handled = true;
+		http2_loop_send_deadline_set (stream, http2_time ());
+		http2_loop_queue_end (stream);
+		http2_loop_again (connection, HTTP2_LOOP_REQUEST_OUTPUT);
+	}
+
+	(void) pthread_mutex_unlock (&connection->mutex);
+
+}
+
+// an aborted WebSocket resets its stream, in the thread of the loop; one that ended its writes has nothing to end
+// it can be called by any thread with the mutex of the WebSocket, also after the loop gave its stream back
+static void http2_loop_tunnel_shutdown (HttpWebSocket *web_socket) {
+
+	Http2Stream *stream = (Http2Stream *) web_socket->transport_data;
+
+	if (stream) {
+		Http2Connection *connection = stream->connection;
+
+		(void) pthread_mutex_lock (&connection->mutex);
+
+		const bool aborted = !stream->ended || __atomic_load_n (&web_socket->aborted, __ATOMIC_SEQ_CST);
+
+		if (aborted && !http2_loop_is_gone (stream)) {
+			stream->tunnel_aborted = true;
+			http2_loop_again (connection, HTTP2_LOOP_REQUEST_CANCEL);
+		}
+
+		(void) pthread_mutex_unlock (&connection->mutex);
+	}
+
+}
+
+// the end of the stream waits until the messages before it were given to a job, like the end of a socket, that is read
+// after them: their handler can still answer a client that only ended its side
+static bool http2_loop_tunnel_pending (const HttpWebSocket *web_socket) {
+
+	Http2Stream *stream = (Http2Stream *) web_socket->transport_data;
+
+	(void) pthread_mutex_lock (&stream->connection->mutex);
+
+	const bool ended = stream->tunnel_ended || http2_loop_is_gone (stream);
+	const bool pending = http2_bytes_count (&stream->tunnel_input) || (ended && !web_socket->batch.n_events);
+
+	(void) pthread_mutex_unlock (&stream->connection->mutex);
+
+	return pending;
+
+}
+
+// the WebSocket is not the one of the stream anymore; what is left of the stream leaves without it
+static void http2_loop_tunnel_release (HttpWebSocket *web_socket) {
+
+	Http2Stream *stream = (Http2Stream *) web_socket->transport_data;
+	Http2Connection *connection = stream->connection;
+
+	(void) pthread_mutex_lock (&web_socket->mutex);
+	web_socket->transport_data = NULL;
+	(void) pthread_mutex_unlock (&web_socket->mutex);
+
+	(void) pthread_mutex_lock (&connection->mutex);
+
+	stream->web_socket = NULL;
+	stream->tunnel_blocked = false;
+
+	if (!stream->in_table && stream->job_ended) http2_stream_uncount (stream);
+	http2_stream_release (stream);
+
+	connection->n_jobs -= 1;
+	http2_loop_again (connection, HTTP2_LOOP_REQUEST_JOB);
+
+	(void) pthread_mutex_unlock (&connection->mutex);
+
+}
+
+// a WebSocket over a stream (RFC 8441) of an event loop: the loop of its connection has it like the other ones,
+// without a file descriptor
+static const HttpWebSocketTransport http2_loop_tunnel_transport = {
+	http2_loop_tunnel_read,
+	http2_loop_tunnel_write,
+	http2_loop_tunnel_end_writes,
+	http2_loop_tunnel_shutdown,
+	http2_tunnel_fd,
+	http2_loop_tunnel_pending,
+	http2_tunnel_waiting,
+	http2_tunnel_flush,
+	NULL,
+	http2_loop_tunnel_release
+};
+
+bool http2_loop_tunnel_start (Http2Stream *stream, HttpReceive *http_receive) {
+
+	Http2Connection *connection = stream->connection;
+
+	HttpWebSocket *web_socket = http_web_socket_tunnel_prepare (
+		connection->cr, http_receive, &http2_loop_tunnel_transport, stream, connection->loop
+	);
+
+	if (web_socket) {
+		(void) pthread_mutex_lock (&connection->mutex);
+
+		// the connection waits for the WebSocket like for the job of a request
+		stream->references += 1;
+		connection->n_jobs += 1;
+		stream->web_socket = web_socket;
+
+		// what already arrived, or the end of a stream that its client reset, is read after its on_open ()
+		http_web_socket_loop_request (web_socket, HTTP_WEB_SOCKET_REQUEST_ADOPT | HTTP_WEB_SOCKET_REQUEST_INPUT);
+
+		(void) pthread_mutex_unlock (&connection->mutex);
+	}
+
+	return web_socket != NULL;
+
+}
+
+// called with the mutex of the connection
+static void http2_loop_stream_abort (Http2Connection *connection, Http2Stream *stream, const Http2Error error) {
+
+	http2_connection_remember_reset (connection, stream->id);
+	(void) http2_loop_queue_reset (connection, stream->id, error);
+	http2_stream_cancel (connection, stream);
+
+}
+
+static void http2_loop_tunnels_abort (Http2Connection *connection) {
+
+	(void) pthread_mutex_lock (&connection->mutex);
+
+	const unsigned int size = connection->settings.max_concurrent_streams;
+	for (unsigned int index = 0; index < size; index++) {
+		Http2Stream *stream = connection->streams[index];
+		if (stream && stream->tunnel_aborted) http2_loop_stream_abort (connection, stream, HTTP2_ERROR_CANCEL);
+	}
+
+	(void) pthread_mutex_unlock (&connection->mutex);
+
+}
+
+#pragma endregion
+
 #pragma region fill
 
 // called with the mutex of the connection
@@ -990,6 +1317,7 @@ static void http2_loop_fill (Http2Connection *connection) {
 	http2_queue_take_control (queue);
 
 	if (connection->n_senders) (void) pthread_cond_broadcast (&connection->condition);
+	if (connection->tunnels_blocked) http2_loop_tunnels_wake (connection);
 
 }
 
@@ -1137,7 +1465,7 @@ static void http2_loop_job_done (Http2Stream *stream) {
 	stream->job_ended = true;
 
 	// the rest of its response can still wait for a window
-	if (!stream->in_table) http2_stream_uncount (stream);
+	if (!stream->in_table && !stream->web_socket) http2_stream_uncount (stream);
 	http2_stream_release (stream);
 
 	connection->n_jobs -= 1;
@@ -1883,7 +2211,7 @@ static void http2_loop_unwatched (Http2Connection *connection) {
 
 	http2_loop_count (connection);
 
-	if (connection->detached) http2_connection_detached_delete (connection);
+	http2_connection_detached_delete (connection);
 
 }
 
@@ -1915,7 +2243,7 @@ static void http2_loop_update (Http2Connection *connection) {
 
 	http2_loop_count (connection);
 
-	if (connection->detached) http2_connection_detached_delete (connection);
+	http2_connection_detached_delete (connection);
 
 	if ((connection->loop_state != HTTP2_LOOP_STATE_ENDED) && !connection->writes_ended) http2_loop_late (connection);
 
@@ -1944,6 +2272,8 @@ static void http2_loop_run (EventTask *task) {
 	Http2Connection *connection = (Http2Connection *) task->owner;
 
 	const unsigned int requests = __atomic_exchange_n (&connection->requests, 0, __ATOMIC_ACQ_REL);
+
+	if (requests & HTTP2_LOOP_REQUEST_CANCEL) http2_loop_tunnels_abort (connection);
 
 	if ((requests & HTTP2_LOOP_REQUEST_READ) && http2_loop_reads (connection)) http2_loop_read (connection);
 
@@ -2035,10 +2365,10 @@ static void http2_loop_expire_response (Http2Connection *connection, Http2Stream
 	else {
 		CERVER_STATS_ADD (connection->server->stats.n_stream_errors, 1);
 
-		http2_connection_remember_reset (connection, stream->id);
-		(void) http2_loop_queue_reset (connection, stream->id, HTTP2_ERROR_INTERNAL_ERROR);
-
-		http2_stream_cancel (connection, stream);
+		// a tunnel that is cut is the reset of its connection (RFC 8441 section 5)
+		http2_loop_stream_abort (
+			connection, stream, stream->tunnel ? HTTP2_ERROR_CANCEL : HTTP2_ERROR_INTERNAL_ERROR
+		);
 	}
 
 }
@@ -2292,16 +2622,6 @@ static void http2_loop_link (Http2Connection *connection, EventLoop *loop) {
 
 }
 
-// the responses of a connection leave when they are ready, one after the other: without it a small one waits until
-// the client acknowledges the one before it. What is ready at once already leaves with one write
-static void http2_loop_send_now (const Http2Connection *connection) {
-
-	const int enabled = 1;
-
-	(void) setsockopt (connection->socket->sock_fd, IPPROTO_TCP, TCP_NODELAY, &enabled, sizeof (int));
-
-}
-
 bool http2_loop_adopt (
 	EventLoop *loop, Connection *peer, const char *bytes, const size_t length
 ) {
@@ -2322,7 +2642,7 @@ bool http2_loop_adopt (
 
 		http2_loop_link (connection, loop);
 
-		http2_loop_send_now (connection);
+		http2_connection_send_now (connection);
 
 		CERVER_STATS_ADD (connection->server->stats.n_connections, 1);
 		CERVER_STATS_ADD (connection->server->stats.n_active_connections, 1);
