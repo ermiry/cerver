@@ -3,6 +3,40 @@
 The changes of each version that can break code, binaries or peers built with the version before it, the newest first.
 Unlike `CHANGELOG.md`, which only has the current version, every entry stays here.
 
+## 3.0b-19 (from 3.0b-18)
+
+The drain of a cerver has one deadline, a loop that comes back late looks at its backend before its timers, and the
+HTTP client has a limit of connections by destination. What changes for code of the 3.0b-18:
+
+- **The drain of a cerver (`cerver_set_drain_timeout ()`) shares one deadline between all its steps** (the event
+  loops, the thpool, the named pools, the deferred responses and the threads of the connections). Each step took the
+  whole timeout before, and a busy cerver took several times its timeout. The second pass shares its
+  `CERVER_DRAIN_GRACE_TIMEOUT` between its steps in the same way.
+- **The drain rejects with 503 what its loops are reading before the end of its time:** the last 2 s of the
+  deadline are kept for the rejection, or the half of what is left when that is less than about 4 s (a
+  `drain_timeout` of 2 s rejects after 1 s). The rejection began when the timeout ended, with 2 s more; with the
+  default of 32 s it begins now near the second 30.
+- **A pool whose turn comes after the deadline** stops accepting, rejects what it had in its queue and is counted if
+  it was not idle (`thpool_drain_until ()`); the second of excess of the rounding is gone.
+- **A deferred verdict of an authentication that comes when the drain already closed the pools is answered with
+  503 when its loop finishes, at the latest:** its request does not keep its loop from ending anymore.
+- **A loop that comes back late serves what its backend already has** (up to 64 looks without sleeping) before its
+  timers expire: a request whose bytes had arrived, or that waited for a pool that has a place now, is not answered
+  with 408 nor with 503 anymore, even when its absolute deadline (`headers_timeout`, `request_timeout`) passed while
+  the loop was behind. A request that is still incomplete after the looks expires as before, and a deferred
+  response or verdict still expires with the `request_timeout` of its request.
+- **`CerverHttpClientError` has `CERVER_HTTP_CLIENT_ERROR_LIMIT` (10),** and `CERVER_HTTP_CLIENT_ERROR_MAX` goes
+  from 10 to 11.
+- **With a limit of connections (`cerver_http_client_set_max_connections ()`, none by default),** a request can end
+  with `CERVER_HTTP_CLIENT_ERROR_TIMEOUT` without having been sent (its time counts while it waits for a place), or
+  with `CERVER_HTTP_CLIENT_ERROR_LIMIT` at once when the queue of its destination is full
+  (`cerver_http_client_set_max_waiting ()`).
+- **The new connection of a request that was sent again** (the kept one was closed) is kept as any other, with a
+  limit or without it; it was closed when the end of the kept one had been read.
+- **New symbols:** `thpool_drain_until ()` (the one of the 1.9.6), `cerver_http_client_set_max_connections ()`,
+  `cerver_http_client_set_max_waiting ()`, `cerver_http_client_get_waited ()`, and two private
+  ones that are exported: `event_wheel_is_due ()` and, only for the tests, `event_backend_uring_complete ()`.
+
 ## 3.0b-18 (from 3.0b-17)
 
 L6b of `roadmap.md`: cerver has its own inflate, deflate and gzip (`cerver/compression/compression.h`), and the

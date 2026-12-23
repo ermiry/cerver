@@ -56,6 +56,18 @@ static const char faults_clients_long_character = 'v';
 
 #define FAULTS_CLIENTS_STATUS_OK			200
 
+// the requests that are sent: one to an address, so no thread looks for it, of a client with a limit of
+// connections; the secs that their handler is waited for, and the looks at the requests of their client
+#define FAULTS_CLIENTS_ADDRESS_URL			"http://127.0.0.1:1/"
+#define FAULTS_CLIENTS_MAX_CONNECTIONS		1
+// the requests of the destination with one place: the one that takes it, the one whose connection fails when
+// it is served and the one that the same pass serves after it
+#define FAULTS_CLIENTS_SERVED				3
+// the connections that are created before the one that fails
+#define FAULTS_CLIENTS_SERVED_PASSED		2
+#define FAULTS_CLIENTS_WAIT					16
+#define FAULTS_CLIENTS_QUIET_POLLS			4096
+
 #pragma region client
 
 // creates a client alone with a fault armed in one of its calls: there is no client
@@ -334,6 +346,201 @@ static void faults_clients_response_body (CerverHttpClient *client) {
 
 #pragma endregion
 
+#pragma region sent
+
+// the requests of these tests are sent: their loop makes the allocations that fail, in its own thread
+
+// what the handler of a request kept
+typedef struct FaultsClientsResult {
+
+	unsigned int done;
+	CerverHttpClientError error;
+
+} FaultsClientsResult;
+
+static void faults_clients_handler (const CerverHttpClientResponse *response, void *result_ptr) {
+
+	FaultsClientsResult *result = (FaultsClientsResult *) result_ptr;
+
+	result->error = cerver_http_client_response_error (response);
+
+	test_counter_add (&result->done);
+
+}
+
+// waits until a client has no requests: the loop left the ones that it had
+static unsigned int faults_clients_wait_quiet (const CerverHttpClient *client) {
+
+	const struct timespec interval = { 0, TEST_WAIT_POLL_NANOSECONDS };
+
+	unsigned int requests = __atomic_load_n (&client->n_requests, __ATOMIC_SEQ_CST);
+
+	for (unsigned int idx = 0; requests && (idx < FAULTS_CLIENTS_QUIET_POLLS); idx++) {
+		(void) nanosleep (&interval, NULL);
+
+		requests = __atomic_load_n (&client->n_requests, __ATOMIC_SEQ_CST);
+	}
+
+	return requests;
+
+}
+
+// sends a request with a fault armed in an allocation of the thread of its loop: it ends with the error
+static void faults_clients_send_failed (
+	CerverHttpClient *client, const char *url, const size_t size, const CerverHttpClientError error
+) {
+
+	FaultsClientsResult result = { 0, CERVER_HTTP_CLIENT_ERROR_NONE };
+
+	CerverHttpClientRequest *request = cerver_http_client_request_create (client, REQUEST_METHOD_GET, url);
+	test_check_ptr (request);
+
+	const unsigned int triggered = faults_triggered (FAULTS_FUNCTION_CALLOC);
+
+	faults_arm (FAULTS_FUNCTION_CALLOC, false, size);
+
+	test_check_unsigned_eq (cerver_http_client_request_send (request, faults_clients_handler, &result), 0, NULL);
+
+	test_check_unsigned_eq (
+		test_wait_counter (&result.done, 1, FAULTS_CLIENTS_WAIT * test_time_scale ()), 1, "the request did not end"
+	);
+
+	faults_disarm (FAULTS_FUNCTION_CALLOC);
+
+	test_check_unsigned_eq (faults_triggered (FAULTS_FUNCTION_CALLOC), triggered + 1, "the request did not fail");
+	test_check_unsigned_eq (result.error, error, NULL);
+
+	// the loop left the request: its client can end
+	test_check_unsigned_eq (faults_clients_wait_quiet (client), 0, "the request was not released");
+
+}
+
+// the destination of the request of a client with a limit of connections, that counts its places: the request
+// fails without it, instead of going out without a limit
+static void faults_clients_destination (void) {
+
+	CerverHttpClient *client = cerver_http_client_create_with_backend (CERVER_EVENTS_BACKEND_EPOLL);
+	test_check_ptr (client);
+
+	cerver_http_client_set_max_connections (client, FAULTS_CLIENTS_MAX_CONNECTIONS);
+
+	faults_clients_send_failed (
+		client, FAULTS_CLIENTS_ADDRESS_URL, sizeof (HttpClientDestination), CERVER_HTTP_CLIENT_ERROR_MEMORY
+	);
+
+	cerver_http_client_delete (client);
+
+}
+
+// the connection of the request that takes the place that another one left: it fails inside the pass that
+// serves the requests that wait for their destination, and leaves its place to that same pass, that goes on
+// with the destination when the request ended
+// the requests that the handler of another one sends together, in the loop of their client: the loop takes
+// all of them before the first one ends, so the others wait for its place
+typedef struct FaultsClientsServed {
+
+	CerverHttpClient *client;
+	unsigned int count;
+	FaultsClientsResult results[FAULTS_CLIENTS_SERVED];
+
+} FaultsClientsServed;
+
+static void faults_clients_served_handler (const CerverHttpClientResponse *response, void *served_ptr) {
+
+	FaultsClientsServed *served = (FaultsClientsServed *) served_ptr;
+
+	(void) response;
+
+	for (unsigned int idx = 0; idx < served->count; idx++) {
+		CerverHttpClientRequest *request = cerver_http_client_request_create (
+			served->client, REQUEST_METHOD_GET, FAULTS_CLIENTS_ADDRESS_URL
+		);
+		test_check_ptr (request);
+
+		test_check_unsigned_eq (
+			cerver_http_client_request_send (request, faults_clients_handler, &served->results[idx]), 0, NULL
+		);
+	}
+
+}
+
+static void faults_clients_served_some (const unsigned int count) {
+
+	CerverHttpClient *client = cerver_http_client_create_with_backend (CERVER_EVENTS_BACKEND_EPOLL);
+	test_check_ptr (client);
+
+	cerver_http_client_set_max_connections (client, FAULTS_CLIENTS_MAX_CONNECTIONS);
+
+	FaultsClientsServed served;
+	(void) memset (&served, 0, sizeof (served));
+	served.client = client;
+	served.count = count;
+
+	FaultsClientsResult *results = served.results;
+
+	const unsigned int triggered = faults_triggered (FAULTS_FUNCTION_CALLOC);
+
+	// the connection of the request that sends the others and the one of the first of them are created, the
+	// one of the second is not
+	faults_arm_after (FAULTS_FUNCTION_CALLOC, false, sizeof (HttpClientConnection), FAULTS_CLIENTS_SERVED_PASSED);
+
+	CerverHttpClientRequest *first = cerver_http_client_request_create (
+		client, REQUEST_METHOD_GET, FAULTS_CLIENTS_ADDRESS_URL
+	);
+	test_check_ptr (first);
+
+	test_check_unsigned_eq (cerver_http_client_request_send (first, faults_clients_served_handler, &served), 0, NULL);
+
+	for (unsigned int idx = 0; idx < count; idx++) {
+		test_check_unsigned_eq (
+			test_wait_counter (&results[idx].done, 1, FAULTS_CLIENTS_WAIT * test_time_scale ()), 1,
+			"the request did not end"
+		);
+	}
+
+	faults_disarm (FAULTS_FUNCTION_CALLOC);
+
+	test_check_unsigned_eq (faults_triggered (FAULTS_FUNCTION_CALLOC), triggered + 1, "no connection failed");
+
+	// nobody listens there: the ones that had a connection could not connect
+	for (unsigned int idx = 0; idx < count; idx++) {
+		test_check_unsigned_eq (
+			results[idx].error, (idx == 1) ? CERVER_HTTP_CLIENT_ERROR_STOPPED : CERVER_HTTP_CLIENT_ERROR_CONNECT, NULL
+		);
+	}
+
+	test_check_unsigned_eq (faults_clients_wait_quiet (client), 0, "a request was not released");
+
+	cerver_http_client_delete (client);
+
+}
+
+// with the request that fails as the last one of its destination, that nothing uses when it ends; and with
+// another one behind it, that the same pass serves
+static void faults_clients_served (void) {
+
+	faults_clients_served_some (FAULTS_CLIENTS_SERVED - 1);
+	faults_clients_served_some (FAULTS_CLIENTS_SERVED);
+
+}
+
+// the connection of a request whose host is a name, after a thread found its address: the request ends and its
+// loop leaves it (it stayed with its loop forever, and its client could not be deleted)
+static void faults_clients_connection (void) {
+
+	CerverHttpClient *client = cerver_http_client_create_with_backend (CERVER_EVENTS_BACKEND_EPOLL);
+	test_check_ptr (client);
+
+	faults_clients_send_failed (
+		client, FAULTS_CLIENTS_URL, sizeof (HttpClientConnection), CERVER_HTTP_CLIENT_ERROR_STOPPED
+	);
+
+	cerver_http_client_delete (client);
+
+}
+
+#pragma endregion
+
 void faults_tests_clients (void) {
 
 	(void) printf ("Testing FAULTS clients...\n");
@@ -351,6 +558,10 @@ void faults_tests_clients (void) {
 	faults_clients_response_body (client);
 
 	cerver_http_client_delete (client);
+
+	faults_clients_destination ();
+	faults_clients_served ();
+	faults_clients_connection ();
 
 	(void) printf ("Done!\n");
 

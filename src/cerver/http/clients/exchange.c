@@ -53,6 +53,8 @@ typedef enum HttpClientFeed {
 
 static void http_client_exchange_connect (CerverHttpClientRequest *request);
 static void http_client_exchange_open (CerverHttpClientRequest *request);
+static void http_client_exchange_begin (CerverHttpClientRequest *request);
+static HttpClientConnection *http_client_exchange_take (CerverHttpClientRequest *request);
 static void http_client_exchange_fail (
 	CerverHttpClientRequest *request, const CerverHttpClientError error, const int code
 );
@@ -60,7 +62,8 @@ static void http_client_exchange_fail (
 #pragma region pool
 
 // the pool of a loop of a client: the one of its own loop, or the one in the position of a loop of its cerver.
-// A cerver that started again with more loops than the first time keeps no connections in the new ones
+// A client only uses the loops of its own cerver, that starts once: its pools are created with its first
+// request, one for each of them, so every loop that gets here has its pool
 static HttpClientPool *http_client_pool_of (CerverHttpClient *client, EventLoop *loop) {
 
 	const unsigned int position = client->loop ? 0 : loop->id;
@@ -128,6 +131,223 @@ static unsigned int http_client_pool_count (const HttpClientPool *pool, const ch
 
 #pragma endregion
 
+#pragma region destination
+
+// a client with a limit of connections counts the places of each destination in each loop: a request takes one
+// before it opens a connection (before its address is looked for), its connection has it from then until its
+// socket is closed, and the requests that find none wait in their order
+
+static HttpClientDestination *http_client_destination_find (const HttpClientPool *pool, const char *destination) {
+
+	HttpClientDestination *entry = pool->destinations;
+
+	while (entry && strcmp (entry->destination, destination)) entry = entry->next;
+
+	return entry;
+
+}
+
+// the destination of a pool with a key, a new one when the pool has none; NULL without memory
+static HttpClientDestination *http_client_destination_get (HttpClientPool *pool, const char *destination) {
+
+	HttpClientDestination *entry = http_client_destination_find (pool, destination);
+
+	if (!entry) {
+		entry = (HttpClientDestination *) calloc (1, sizeof (HttpClientDestination));
+		if (entry) {
+			(void) snprintf (entry->destination, HTTP_CLIENT_DESTINATION_SIZE, "%s", destination);
+
+			entry->pool = pool;
+
+			entry->next = pool->destinations;
+			pool->destinations = entry;
+		}
+	}
+
+	return entry;
+
+}
+
+static void http_client_destination_remove (HttpClientDestination *entry) {
+
+	HttpClientDestination **link = &entry->pool->destinations;
+
+	while (*link && (*link != entry)) link = &(*link)->next;
+
+	if (*link) *link = entry->next;
+
+}
+
+// a destination that nothing uses is released: no place of it is taken, no request waits for it, and no pass
+// is serving its requests
+static void http_client_destination_settle (HttpClientDestination *entry) {
+
+	if (!entry->open && !entry->first && !entry->waking) {
+		http_client_destination_remove (entry);
+
+		free (entry);
+	}
+
+}
+
+// the limit is the one that the client has now: a place that was taken with a higher one stays taken
+static bool http_client_destination_has_place (const HttpClientDestination *entry) {
+
+	const unsigned int max_connections = entry->pool->client->max_connections;
+
+	return !max_connections || (entry->open < max_connections);
+
+}
+
+// a request waits for a place of a destination, after the ones that already do
+static void http_client_destination_enqueue (HttpClientDestination *entry, CerverHttpClientRequest *request) {
+
+	request->next_waiting = NULL;
+	request->previous_waiting = entry->last;
+
+	if (entry->last) entry->last->next_waiting = request;
+	else entry->first = request;
+
+	entry->last = request;
+
+	entry->n_waiting += 1;
+
+	request->queue = entry;
+	request->state = HTTP_CLIENT_STATE_WAIT;
+
+}
+
+// a request leaves the queue of its destination, from any position of it
+// returns the destination, NULL for a request that did not wait
+static HttpClientDestination *http_client_destination_dequeue (CerverHttpClientRequest *request) {
+
+	HttpClientDestination *entry = request->queue;
+
+	if (entry) {
+		if (request->previous_waiting) request->previous_waiting->next_waiting = request->next_waiting;
+		else entry->first = request->next_waiting;
+
+		if (request->next_waiting) request->next_waiting->previous_waiting = request->previous_waiting;
+		else entry->last = request->previous_waiting;
+
+		request->next_waiting = NULL;
+		request->previous_waiting = NULL;
+
+		entry->n_waiting -= 1;
+
+		request->queue = NULL;
+		request->state = HTTP_CLIENT_STATE_GIVEN;
+	}
+
+	return entry;
+
+}
+
+// a request takes a place of its destination, to open a connection
+static void http_client_place_take (HttpClientDestination *entry, CerverHttpClientRequest *request) {
+
+	entry->open += 1;
+
+	request->place = entry;
+
+}
+
+// the connection that a request opened has its place from now on
+static void http_client_place_pass (CerverHttpClientRequest *request, HttpClientConnection *connection) {
+
+	connection->place = request->place;
+
+	request->place = NULL;
+
+}
+
+// a request that is sent again in another connection takes back the place of the one that it had: the place
+// is not left, so no request that waits takes it
+static void http_client_place_back (HttpClientConnection *connection, CerverHttpClientRequest *request) {
+
+	request->place = connection->place;
+
+	connection->place = NULL;
+
+}
+
+// the first request of the queue of a destination can be served. One whose time already ended is not: its timer
+// tells it within a tick of the wheel, and then it ends with a timeout, is counted and leaves the queue to the
+// ones behind it, that wait for it until then. A loop that ends serves nobody: it tells each request that waits
+static bool http_client_destination_can_serve (const HttpClientDestination *entry) {
+
+	const CerverHttpClientRequest *request = entry->first;
+
+	bool can_serve = false;
+
+	if (request) {
+		const EventLoop *loop = request->source.loop;
+
+		can_serve = !__atomic_load_n (&loop->finishing, __ATOMIC_SEQ_CST)
+			&& (!request->deadline || (request->deadline > loop->now));
+	}
+
+	return can_serve;
+
+}
+
+// the requests that wait for a destination go out in their order, while there is a connection that was kept
+// for it or a place to open one. A request that fails at once leaves its place inside this pass, that gives it
+// to the next one: the passes do not nest, whatever the length of the queue
+static void http_client_destination_wake (HttpClientDestination *entry) {
+
+	if (!entry->waking) {
+		entry->waking = true;
+
+		bool served = true;
+		while (served && http_client_destination_can_serve (entry)) {
+			CerverHttpClientRequest *request = entry->first;
+
+			if (http_client_pool_find (entry->pool, entry->destination)) {
+				(void) http_client_destination_dequeue (request);
+
+				(void) http_client_exchange_take (request);
+
+				http_client_exchange_begin (request);
+			}
+
+			else if (http_client_destination_has_place (entry)) {
+				(void) http_client_destination_dequeue (request);
+
+				http_client_place_take (entry, request);
+
+				http_client_exchange_connect (request);
+			}
+
+			else {
+				served = false;
+			}
+		}
+
+		entry->waking = false;
+
+		http_client_destination_settle (entry);
+	}
+
+}
+
+// a place is left: the first request that waits for its destination takes it
+static void http_client_place_leave (HttpClientDestination **place) {
+
+	HttpClientDestination *entry = *place;
+
+	if (entry) {
+		*place = NULL;
+
+		entry->open -= 1;
+
+		http_client_destination_wake (entry);
+	}
+
+}
+
+#pragma endregion
+
 #pragma region connection
 
 static EventBackend *http_client_connection_backend (const HttpClientConnection *connection) {
@@ -136,10 +356,13 @@ static EventBackend *http_client_connection_backend (const HttpClientConnection 
 
 }
 
-// the socket of a connection has no operations: it leaves its loop
+// the socket of a connection has no operations: it leaves its loop, and the place that it had of its destination
+// is left now that its socket is closed
 static void http_client_connection_free (HttpClientConnection *connection) {
 
 	CerverHttpClient *client = connection->client;
+
+	HttpClientDestination *place = connection->place;
 
 	const int fd = connection->source.handle.fd;
 
@@ -148,6 +371,10 @@ static void http_client_connection_free (HttpClientConnection *connection) {
 	if (fd > -1) (void) close (fd);
 
 	free (connection);
+
+	// before the connection stops counting: the thread that deletes the client releases its pools, with their
+	// destinations, when it sees none of its connections
+	http_client_place_leave (&place);
 
 	(void) __atomic_sub_fetch (&client->n_alive, 1, __ATOMIC_SEQ_CST);
 
@@ -194,6 +421,15 @@ static bool http_client_connection_can_stay (const HttpClientConnection *connect
 
 }
 
+// a connection was kept: a request that waits for its destination takes it at once
+static void http_client_connection_kept (const HttpClientConnection *connection) {
+
+	HttpClientDestination *entry = http_client_destination_find (connection->pool, connection->destination);
+
+	if (entry) http_client_destination_wake (entry);
+
+}
+
 // the connection of a request that ended: it is kept for the next one of its destination, or closed
 static void http_client_connection_release (HttpClientConnection *connection, const bool reusable) {
 
@@ -205,6 +441,8 @@ static void http_client_connection_release (HttpClientConnection *connection, co
 		http_client_pool_add (connection->pool, connection);
 
 		event_loop_source_timer_set (&connection->source, connection->client->idle_timeout);
+
+		http_client_connection_kept (connection);
 	}
 
 	else {
@@ -653,30 +891,36 @@ static void http_client_exchange_done (CerverHttpClientRequest *request) {
 }
 
 // a request ends with an error. The one whose address a thread is looking for stays with that thread: who sent it
-// is told now, and the loop leaves the request when the thread gives it back
+// is told now, and the loop leaves the request when the thread gives it back. The one that waited for a place
+// leaves the queue to the ones behind it, and the one that had a place leaves it: both before the request stops
+// counting for its client, whose end releases the destinations with its pools
 static void http_client_exchange_fail (
 	CerverHttpClientRequest *request, const CerverHttpClientError error, const int code
 ) {
 
 	http_client_request_error (request, error, code);
 
+	HttpClientDestination *queue = http_client_destination_dequeue (request);
+
 	HttpClientConnection *connection = http_client_request_detach (request);
 	if (connection) http_client_connection_close (connection);
 
-	if (request->state == HTTP_CLIENT_STATE_RESOLVE) {
-		event_loop_source_timer_clear (&request->source);
+	const bool resolving = (request->state == HTTP_CLIENT_STATE_RESOLVE);
+	if (resolving) event_loop_source_timer_clear (&request->source);
 
-		http_client_request_complete (request);
-	}
+	http_client_request_complete (request);
 
-	else {
-		http_client_request_finish (request);
-	}
+	http_client_place_leave (&request->place);
+
+	if (queue) http_client_destination_wake (queue);
+
+	if (!resolving) http_client_request_release (request);
 
 }
 
 // a connection that was kept can have been closed by its server at any moment: a request that found it like
-// that, before any byte of its response, is sent again in a new connection, once
+// that, before any byte of its response, is sent again in a new connection, once, with the place of its
+// destination that the one that was kept had
 static void http_client_exchange_broken (
 	CerverHttpClientRequest *request, const CerverHttpClientError error, const int code
 ) {
@@ -687,7 +931,14 @@ static void http_client_exchange_broken (
 		request->retried = true;
 		request->sent = 0;
 
-		http_client_connection_close (http_client_request_detach (request));
+		// the end was the one of the connection that was kept: the new one can be kept after its response
+		request->response.ended = false;
+
+		HttpClientConnection *broken = http_client_request_detach (request);
+
+		http_client_place_back (broken, request);
+
+		http_client_connection_close (broken);
 
 		http_client_exchange_connect (request);
 	}
@@ -805,6 +1056,20 @@ static int http_client_socket_error (const int fd) {
 
 }
 
+// the connection of a request that tries another address of its host is closed, and its place goes on with
+// the request
+static void http_client_exchange_unconnected_close (CerverHttpClientRequest *request) {
+
+	HttpClientConnection *connection = http_client_request_detach (request);
+
+	if (connection) {
+		http_client_place_back (connection, request);
+
+		http_client_connection_close (connection);
+	}
+
+}
+
 // a connection could not connect to an address of the host of its request: the request tries the next one,
 // and fails when none is left
 static void http_client_exchange_unconnected (CerverHttpClientRequest *request, const int error) {
@@ -812,8 +1077,7 @@ static void http_client_exchange_unconnected (CerverHttpClientRequest *request, 
 	request->next_address += 1;
 
 	if (request->next_address < request->n_addresses) {
-		HttpClientConnection *connection = http_client_request_detach (request);
-		if (connection) http_client_connection_close (connection);
+		http_client_exchange_unconnected_close (request);
 
 		http_client_exchange_open (request);
 	}
@@ -902,6 +1166,8 @@ static void http_client_exchange_open (CerverHttpClientRequest *request) {
 
 		request->connection = connection;
 		connection->request = request;
+
+		http_client_place_pass (request, connection);
 
 		request->state = HTTP_CLIENT_STATE_CONNECT;
 
@@ -1120,6 +1386,9 @@ static void http_client_exchange_resolved (CerverHttpClientRequest *request) {
 	else if (request->n_addresses) {
 		http_client_dns_store (request);
 
+		// no thread has the request anymore: one that can not open its connection ends here
+		request->state = HTTP_CLIENT_STATE_CONNECT;
+
 		http_client_exchange_open (request);
 	}
 
@@ -1178,6 +1447,57 @@ static HttpClientConnection *http_client_exchange_take (CerverHttpClientRequest 
 
 }
 
+// a request finds no place in its destination: it waits for one, or fails at once when the queue is full
+static void http_client_exchange_wait (CerverHttpClientRequest *request, HttpClientDestination *entry) {
+
+	const unsigned int max_waiting = request->client->max_waiting;
+
+	if (max_waiting && (entry->n_waiting >= max_waiting)) {
+		http_client_exchange_fail (request, CERVER_HTTP_CLIENT_ERROR_LIMIT, 0);
+	}
+
+	else {
+		http_client_destination_enqueue (entry, request);
+	}
+
+}
+
+// a request of a client with a limit of connections goes behind the ones that wait for its destination. When
+// nobody does, it goes out in a connection that was kept, or in a new one when its destination has a place, that
+// it takes here: before its address is looked for and its connection connects
+static void http_client_exchange_limited (CerverHttpClientRequest *request) {
+
+	HttpClientPool *pool = http_client_pool_of (request->client, request->source.loop);
+
+	HttpClientDestination *entry = pool ? http_client_destination_get (pool, request->destination) : NULL;
+
+	if (!entry) {
+		http_client_exchange_fail (request, CERVER_HTTP_CLIENT_ERROR_MEMORY, 0);
+	}
+
+	else if (entry->first) {
+		http_client_exchange_wait (request, entry);
+	}
+
+	else if (http_client_exchange_take (request)) {
+		// the connection has its place, or none: a destination that was created for this request is not used
+		http_client_destination_settle (entry);
+
+		http_client_exchange_begin (request);
+	}
+
+	else if (http_client_destination_has_place (entry)) {
+		http_client_place_take (entry, request);
+
+		http_client_exchange_connect (request);
+	}
+
+	else {
+		http_client_exchange_wait (request, entry);
+	}
+
+}
+
 // the loop of a request took it: it goes out in a connection that was kept for its destination, or in a new one
 static void http_client_exchange_start (CerverHttpClientRequest *request) {
 
@@ -1185,7 +1505,8 @@ static void http_client_exchange_start (CerverHttpClientRequest *request) {
 
 	http_client_exchange_deadline (request);
 
-	if (http_client_exchange_take (request)) http_client_exchange_begin (request);
+	if (request->client->max_connections) http_client_exchange_limited (request);
+	else if (http_client_exchange_take (request)) http_client_exchange_begin (request);
 	else http_client_exchange_connect (request);
 
 }
@@ -1207,9 +1528,14 @@ static void http_client_request_given (EventSource *source) {
 
 }
 
+// the time of a request ended: the one that still waited for a place of its destination is counted
 static void http_client_request_expired (EventSource *source) {
 
-	http_client_exchange_fail ((CerverHttpClientRequest *) source, CERVER_HTTP_CLIENT_ERROR_TIMEOUT, ETIMEDOUT);
+	CerverHttpClientRequest *request = (CerverHttpClientRequest *) source;
+
+	if (request->queue) (void) __atomic_add_fetch (&request->client->n_waited, 1, __ATOMIC_SEQ_CST);
+
+	http_client_exchange_fail (request, CERVER_HTTP_CLIENT_ERROR_TIMEOUT, ETIMEDOUT);
 
 }
 

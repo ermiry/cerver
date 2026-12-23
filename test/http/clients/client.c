@@ -55,6 +55,22 @@
 // the requests that are sent together
 #define CLIENT_TEST_MANY					32
 
+// the requests of /hold/<number> that the server remembers, and the base of their numbers
+#define CLIENT_TEST_HELD					64
+#define CLIENT_TEST_HELD_BASE				10
+
+// the tests of the limit of connections: the limits, the requests that are sent together, and the long time of
+// a request that must not end by it
+#define CLIENT_LIMIT_ONE					1
+#define CLIENT_LIMIT_TWO					2
+#define CLIENT_LIMIT_REQUESTS				8
+#define CLIENT_LIMIT_LONG_TIMEOUT			60000
+
+// the milliseconds that a connection of those tests has to connect, and the sockets that fill the queue of the
+// listener that accepts nothing
+#define CLIENT_LIMIT_CONNECT_TIMEOUT		1000
+#define CLIENT_PENDING_FILLERS				4
+
 // a port that nobody listens to: the one of a socket that was bound and closed
 #define CLIENT_TEST_STATUS_OK				200
 #define CLIENT_TEST_STATUS_NOT_FOUND		404
@@ -128,8 +144,19 @@ typedef struct ClientServer {
 	unsigned int closed;
 	unsigned int requests;
 
+	// the connections that it has now, and the most that it had at the same time: one stops counting before the
+	// server closes it, so they only tell the truth in the tests whose client does not close its connections
+	unsigned int active;
+	unsigned int peak;
+
+	// the requests of /hold/<number> are answered once it is set
+	unsigned int gate;
+
 	pthread_mutex_t mutex;
 	char last_request[CLIENT_TEST_REQUEST_SIZE];
+	// the numbers of the requests of /hold/<number>, in the order that the server read them
+	unsigned int held[CLIENT_TEST_HELD];
+	unsigned int n_held;
 
 } ClientServer;
 
@@ -295,6 +322,48 @@ static void client_server_hold (ClientServerConnection *connection) {
 
 }
 
+static const char *client_hold_path = { "/hold/" };
+
+// the number of a request of /hold/<number>, 0 for another path
+static unsigned int client_server_hold_number (const char *request) {
+
+	const char *target = strchr (request, ' ');
+
+	const size_t length = strlen (client_hold_path);
+
+	return (target && !strncmp (target + 1, client_hold_path, length)) ?
+		(unsigned int) strtoul (target + 1 + length, NULL, CLIENT_TEST_HELD_BASE) : 0;
+
+}
+
+// a request of /hold/<number> is remembered when it is read, and answered when the test opens the gate
+// returns whether it was answered: the server stopped first when it was not
+static bool client_server_gate (ClientServerConnection *connection, const unsigned int number) {
+
+	ClientServer *server = connection->server;
+
+	(void) pthread_mutex_lock (&server->mutex);
+	if (server->n_held < CLIENT_TEST_HELD) server->held[server->n_held++] = number;
+	(void) pthread_mutex_unlock (&server->mutex);
+
+	while (!__atomic_load_n (&server->gate, __ATOMIC_SEQ_CST) && !client_server_is_stopping (server)) {
+		(void) poll (NULL, 0, CLIENT_TEST_SERVER_POLL);
+	}
+
+	const bool answered = !client_server_is_stopping (server);
+
+	if (answered) client_server_send (connection->fd, client_text_response);
+
+	return answered;
+
+}
+
+static void client_server_gate_open (ClientServer *server) {
+
+	__atomic_store_n (&server->gate, 1, __ATOMIC_SEQ_CST);
+
+}
+
 // answers a request with the script of its path; returns whether the connection goes on
 static bool client_server_answer (ClientServerConnection *connection, const char *request) {
 
@@ -303,6 +372,10 @@ static bool client_server_answer (ClientServerConnection *connection, const char
 	bool keep = true;
 
 	if (client_server_path_is (request, "/text")) client_server_send (fd, client_text_response);
+
+	else if (client_server_hold_number (request)) {
+		keep = client_server_gate (connection, client_server_hold_number (request));
+	}
 
 	else if (client_server_path_is (request, "/chunked")) client_server_send (fd, client_chunked_response);
 
@@ -369,6 +442,9 @@ static void *client_server_connection_thread (void *connection_ptr) {
 		keep = client_server_answer (connection, request);
 	}
 
+	// before its close: a client that sees it can connect again at once
+	(void) __atomic_sub_fetch (&server->active, 1, __ATOMIC_SEQ_CST);
+
 	(void) close (connection->fd);
 
 	free (request);
@@ -381,6 +457,17 @@ static void *client_server_connection_thread (void *connection_ptr) {
 
 }
 
+// only the thread of the server counts a connection in, so it is the only one that raises the peak
+static void client_server_count (ClientServer *server) {
+
+	const unsigned int active = __atomic_add_fetch (&server->active, 1, __ATOMIC_SEQ_CST);
+
+	if (active > __atomic_load_n (&server->peak, __ATOMIC_SEQ_CST)) {
+		__atomic_store_n (&server->peak, active, __ATOMIC_SEQ_CST);
+	}
+
+}
+
 static void client_server_accept (ClientServer *server) {
 
 	const int fd = accept (server->listen_fd, NULL, NULL);
@@ -390,6 +477,8 @@ static void client_server_accept (ClientServer *server) {
 
 		connection->server = server;
 		connection->fd = fd;
+
+		client_server_count (server);
 
 		test_counter_add (&server->accepted);
 
@@ -1084,8 +1173,20 @@ static void test_client_retry (void) {
 	test_check_unsigned_eq (cerver_http_client_get_reused (client), 1, NULL);
 	test_check_unsigned_eq (__atomic_load_n (&server->requests, __ATOMIC_SEQ_CST), 3, NULL);
 
-	// a request in a new connection that is closed without a response is not sent again
+	// the connection of the request that was sent again is kept as any other one: the next request takes it
+	client_test_get (
+		client, client_test_url (server, "/text"),
+		CERVER_HTTP_CLIENT_ERROR_NONE, CLIENT_TEST_STATUS_OK, client_text_body
+	);
+
+	test_check_unsigned_eq (cerver_http_client_get_connections (client), 2, NULL);
+	test_check_unsigned_eq (cerver_http_client_get_reused (client), 2, NULL);
+
+	// a request whose connection is closed without a response is sent again only once: in the one that was
+	// kept, and in a new one
 	client_test_get (client, client_test_url (server, "/drop"), CERVER_HTTP_CLIENT_ERROR_RECEIVE, 0, NULL);
+
+	test_check_unsigned_eq (cerver_http_client_get_connections (client), 3, NULL);
 
 	cerver_http_client_delete (client);
 
@@ -1271,6 +1372,1115 @@ static void test_client_delete (void) {
 
 #pragma endregion
 
+#pragma region limit
+
+// a client with a limit of connections to each destination: the requests that find no place wait in their order
+
+static void client_limit_send (
+	CerverHttpClient *client, const char *url, const u32 timeout, ClientResult *result
+) {
+
+	CerverHttpClientRequest *request = cerver_http_client_request_create (client, REQUEST_METHOD_GET, url);
+	test_check_ptr (request);
+
+	if (timeout) cerver_http_client_request_set_timeout (request, timeout);
+
+	test_check_unsigned_eq (cerver_http_client_request_send (request, client_test_handler, result), 0, NULL);
+
+}
+
+static const char *client_limit_hold_url (const ClientServer *server, const unsigned int number) {
+
+	char path[CLIENT_TEST_BODY_SIZE] = { 0 };
+	(void) snprintf (path, sizeof (path), "%s%u", client_hold_path, number);
+
+	return client_test_url (server, path);
+
+}
+
+// the request of a result ended as expected: with an error, or with the text of the server
+static void client_limit_check (ClientResult *result, const CerverHttpClientError error) {
+
+	test_check_unsigned_eq (client_test_wait (&result->done, 1), 1, NULL);
+	test_check_unsigned_eq (result->error, error, NULL);
+
+	if (error == CERVER_HTTP_CLIENT_ERROR_NONE) {
+		test_check_unsigned_eq (result->status, CLIENT_TEST_STATUS_OK, NULL);
+		test_check_str_eq (result->body, client_text_body, NULL);
+	}
+
+}
+
+static unsigned int client_limit_load (const unsigned int *counter) {
+
+	return __atomic_load_n (counter, __ATOMIC_SEQ_CST);
+
+}
+
+// requests that are sent together to a destination with a limit of two connections: the server never has more
+// than two, and every request is answered through them
+static void test_client_limit (void) {
+
+	ClientServer *server = client_server_start ();
+
+	CerverHttpClient *client = client_test_create ();
+	cerver_http_client_set_max_connections (client, CLIENT_LIMIT_TWO);
+
+	ClientResult results[CLIENT_LIMIT_REQUESTS];
+	(void) memset (results, 0, sizeof (results));
+
+	for (unsigned int idx = 0; idx < CLIENT_LIMIT_REQUESTS; idx++) {
+		client_limit_send (client, client_limit_hold_url (server, idx + 1), 0, &results[idx]);
+	}
+
+	// the first two have the places, and their requests are held by the server
+	test_check_unsigned_eq (client_test_wait (&server->requests, CLIENT_LIMIT_TWO), CLIENT_LIMIT_TWO, NULL);
+
+	client_server_gate_open (server);
+
+	for (unsigned int idx = 0; idx < CLIENT_LIMIT_REQUESTS; idx++) {
+		client_limit_check (&results[idx], CERVER_HTTP_CLIENT_ERROR_NONE);
+	}
+
+	test_check_unsigned_eq (client_limit_load (&server->peak), CLIENT_LIMIT_TWO, NULL);
+	test_check_unsigned_eq (client_limit_load (&server->accepted), CLIENT_LIMIT_TWO, NULL);
+	test_check_unsigned_eq (client_limit_load (&server->requests), CLIENT_LIMIT_REQUESTS, NULL);
+	test_check_unsigned_eq (cerver_http_client_get_connections (client), CLIENT_LIMIT_TWO, NULL);
+	test_check_unsigned_eq (cerver_http_client_get_waited (client), 0, NULL);
+
+	cerver_http_client_delete (client);
+
+	client_server_stop (server);
+
+}
+
+// a client without a limit, the default: each request that is sent together has its own connection
+static void test_client_limit_none (void) {
+
+	ClientServer *server = client_server_start ();
+
+	CerverHttpClient *client = client_test_create ();
+
+	ClientResult results[CLIENT_LIMIT_REQUESTS];
+	(void) memset (results, 0, sizeof (results));
+
+	for (unsigned int idx = 0; idx < CLIENT_LIMIT_REQUESTS; idx++) {
+		client_limit_send (client, client_limit_hold_url (server, idx + 1), 0, &results[idx]);
+	}
+
+	test_check_unsigned_eq (
+		client_test_wait (&server->requests, CLIENT_LIMIT_REQUESTS), CLIENT_LIMIT_REQUESTS, NULL
+	);
+
+	test_check_unsigned_eq (client_limit_load (&server->peak), CLIENT_LIMIT_REQUESTS, NULL);
+
+	client_server_gate_open (server);
+
+	for (unsigned int idx = 0; idx < CLIENT_LIMIT_REQUESTS; idx++) {
+		client_limit_check (&results[idx], CERVER_HTTP_CLIENT_ERROR_NONE);
+	}
+
+	cerver_http_client_delete (client);
+
+	client_server_stop (server);
+
+}
+
+// the requests that wait for the only connection of their destination go out in the order that they were sent
+static void test_client_limit_order (void) {
+
+	ClientServer *server = client_server_start ();
+
+	CerverHttpClient *client = client_test_create ();
+	cerver_http_client_set_max_connections (client, CLIENT_LIMIT_ONE);
+
+	ClientResult results[CLIENT_LIMIT_REQUESTS];
+	(void) memset (results, 0, sizeof (results));
+
+	for (unsigned int idx = 0; idx < CLIENT_LIMIT_REQUESTS; idx++) {
+		client_limit_send (client, client_limit_hold_url (server, idx + 1), 0, &results[idx]);
+	}
+
+	client_server_gate_open (server);
+
+	for (unsigned int idx = 0; idx < CLIENT_LIMIT_REQUESTS; idx++) {
+		client_limit_check (&results[idx], CERVER_HTTP_CLIENT_ERROR_NONE);
+	}
+
+	(void) pthread_mutex_lock (&server->mutex);
+
+	test_check_unsigned_eq (server->n_held, CLIENT_LIMIT_REQUESTS, NULL);
+	for (unsigned int idx = 0; idx < CLIENT_LIMIT_REQUESTS; idx++) {
+		test_check_unsigned_eq (server->held[idx], idx + 1, NULL);
+	}
+
+	(void) pthread_mutex_unlock (&server->mutex);
+
+	test_check_unsigned_eq (client_limit_load (&server->accepted), CLIENT_LIMIT_ONE, NULL);
+
+	cerver_http_client_delete (client);
+
+	client_server_stop (server);
+
+}
+
+// the time of a request counts while it waits for a place: the ones whose time ends there fail with a timeout,
+// are counted, and were never sent
+static void test_client_limit_timeout (void) {
+
+	ClientServer *server = client_server_start ();
+
+	CerverHttpClient *client = client_test_create ();
+	cerver_http_client_set_max_connections (client, CLIENT_LIMIT_ONE);
+
+	ClientResult results[CLIENT_LIMIT_REQUESTS];
+	(void) memset (results, 0, sizeof (results));
+
+	// the first one has the place, and is never answered
+	client_limit_send (client, client_test_url (server, "/slow"), CLIENT_LIMIT_LONG_TIMEOUT, &results[0]);
+
+	for (unsigned int idx = 1; idx < CLIENT_LIMIT_REQUESTS; idx++) {
+		client_limit_send (
+			client, client_test_url (server, "/text"), test_milliseconds (CLIENT_TEST_SHORT_TIMEOUT), &results[idx]
+		);
+	}
+
+	for (unsigned int idx = 1; idx < CLIENT_LIMIT_REQUESTS; idx++) {
+		client_limit_check (&results[idx], CERVER_HTTP_CLIENT_ERROR_TIMEOUT);
+	}
+
+	test_check_unsigned_eq (cerver_http_client_get_waited (client), CLIENT_LIMIT_REQUESTS - 1, NULL);
+	test_check_unsigned_eq (cerver_http_client_get_connections (client), CLIENT_LIMIT_ONE, NULL);
+
+	// the thread of the server can be behind the client
+	test_check_unsigned_eq (client_test_wait (&server->accepted, CLIENT_LIMIT_ONE), CLIENT_LIMIT_ONE, NULL);
+	test_check_unsigned_eq (client_test_wait (&server->requests, 1), 1, NULL);
+
+	cerver_http_client_delete (client);
+
+	client_limit_check (&results[0], CERVER_HTTP_CLIENT_ERROR_STOPPED);
+
+	client_server_stop (server);
+
+}
+
+// a queue with a limit: the request that finds it full fails at once, the ones that wait are answered
+static void test_client_limit_full (void) {
+
+	ClientServer *server = client_server_start ();
+
+	CerverHttpClient *client = client_test_create ();
+	cerver_http_client_set_max_connections (client, CLIENT_LIMIT_ONE);
+	cerver_http_client_set_max_waiting (client, CLIENT_LIMIT_TWO);
+
+	// one with the place, two that wait and the ones that find no room
+	const unsigned int taken = CLIENT_LIMIT_ONE + CLIENT_LIMIT_TWO;
+
+	ClientResult results[CLIENT_LIMIT_REQUESTS];
+	(void) memset (results, 0, sizeof (results));
+
+	for (unsigned int idx = 0; idx < CLIENT_LIMIT_REQUESTS; idx++) {
+		client_limit_send (client, client_limit_hold_url (server, idx + 1), 0, &results[idx]);
+	}
+
+	// the gate is closed: nothing was answered yet
+	for (unsigned int idx = taken; idx < CLIENT_LIMIT_REQUESTS; idx++) {
+		client_limit_check (&results[idx], CERVER_HTTP_CLIENT_ERROR_LIMIT);
+	}
+
+	for (unsigned int idx = 0; idx < taken; idx++) {
+		test_check_unsigned_eq (client_limit_load (&results[idx].done), 0, NULL);
+	}
+
+	client_server_gate_open (server);
+
+	for (unsigned int idx = 0; idx < taken; idx++) {
+		client_limit_check (&results[idx], CERVER_HTTP_CLIENT_ERROR_NONE);
+	}
+
+	test_check_unsigned_eq (client_limit_load (&server->requests), taken, NULL);
+	test_check_unsigned_eq (cerver_http_client_get_waited (client), 0, NULL);
+
+	test_check_str_eq (cerver_http_client_error_to_string (CERVER_HTTP_CLIENT_ERROR_LIMIT), "Limit", NULL);
+
+	cerver_http_client_delete (client);
+
+	client_server_stop (server);
+
+}
+
+// a client that is deleted with requests that wait for a place: each one fails as the one that has it
+static void test_client_limit_stop (void) {
+
+	ClientServer *server = client_server_start ();
+
+	CerverHttpClient *client = client_test_create ();
+	cerver_http_client_set_max_connections (client, CLIENT_LIMIT_ONE);
+
+	ClientResult results[CLIENT_LIMIT_REQUESTS];
+	(void) memset (results, 0, sizeof (results));
+
+	for (unsigned int idx = 0; idx < CLIENT_LIMIT_REQUESTS; idx++) {
+		client_limit_send (client, client_test_url (server, "/slow"), 0, &results[idx]);
+	}
+
+	test_check_unsigned_eq (client_test_wait (&server->requests, 1), 1, NULL);
+
+	cerver_http_client_delete (client);
+
+	for (unsigned int idx = 0; idx < CLIENT_LIMIT_REQUESTS; idx++) {
+		test_check_unsigned_eq (client_limit_load (&results[idx].done), 1, NULL);
+		test_check_unsigned_eq (results[idx].error, CERVER_HTTP_CLIENT_ERROR_STOPPED, NULL);
+	}
+
+	test_check_unsigned_eq (client_limit_load (&server->accepted), CLIENT_LIMIT_ONE, NULL);
+
+	client_server_stop (server);
+
+}
+
+// responses whose connection is not kept: each request that waits goes out in a new one when the one before it
+// was closed, one at a time
+static void test_client_limit_close (void) {
+
+	ClientServer *server = client_server_start ();
+
+	CerverHttpClient *client = client_test_create ();
+	cerver_http_client_set_max_connections (client, CLIENT_LIMIT_ONE);
+
+	ClientResult results[CLIENT_LIMIT_REQUESTS];
+	(void) memset (results, 0, sizeof (results));
+
+	for (unsigned int idx = 0; idx < CLIENT_LIMIT_REQUESTS; idx++) {
+		client_limit_send (client, client_test_url (server, "/close"), 0, &results[idx]);
+	}
+
+	for (unsigned int idx = 0; idx < CLIENT_LIMIT_REQUESTS; idx++) {
+		client_limit_check (&results[idx], CERVER_HTTP_CLIENT_ERROR_NONE);
+	}
+
+	test_check_unsigned_eq (client_limit_load (&server->peak), CLIENT_LIMIT_ONE, NULL);
+	test_check_unsigned_eq (client_limit_load (&server->accepted), CLIENT_LIMIT_REQUESTS, NULL);
+	test_check_unsigned_eq (cerver_http_client_get_connections (client), CLIENT_LIMIT_REQUESTS, NULL);
+
+	cerver_http_client_delete (client);
+
+	client_server_stop (server);
+
+}
+
+// requests that fail before they have a connection leave their place to the ones that wait: nobody listens in
+// the port of the first ones, and the name of the host of the others does not exist
+static void test_client_limit_failed (void) {
+
+	CerverHttpClient *client = client_test_create ();
+	cerver_http_client_set_max_connections (client, CLIENT_LIMIT_ONE);
+
+	char url[CLIENT_TEST_URL_SIZE] = { 0 };
+	(void) snprintf (
+		url, CLIENT_TEST_URL_SIZE, "http://%s:%u/text", client_test_address, (unsigned int) client_test_closed_port ()
+	);
+
+	ClientResult refused[CLIENT_LIMIT_REQUESTS];
+	(void) memset (refused, 0, sizeof (refused));
+
+	for (unsigned int idx = 0; idx < CLIENT_LIMIT_REQUESTS; idx++) {
+		client_limit_send (client, url, 0, &refused[idx]);
+	}
+
+	for (unsigned int idx = 0; idx < CLIENT_LIMIT_REQUESTS; idx++) {
+		client_limit_check (&refused[idx], CERVER_HTTP_CLIENT_ERROR_CONNECT);
+	}
+
+	ClientResult unresolved[CLIENT_LIMIT_TWO];
+	(void) memset (unresolved, 0, sizeof (unresolved));
+
+	for (unsigned int idx = 0; idx < CLIENT_LIMIT_TWO; idx++) {
+		client_limit_send (client, "http://cerver-client-test.invalid/text", 0, &unresolved[idx]);
+	}
+
+	for (unsigned int idx = 0; idx < CLIENT_LIMIT_TWO; idx++) {
+		client_limit_check (&unresolved[idx], CERVER_HTTP_CLIENT_ERROR_RESOLVE);
+	}
+
+	test_check_unsigned_eq (cerver_http_client_get_waited (client), 0, NULL);
+
+	cerver_http_client_delete (client);
+
+}
+
+// the limit is the one of each destination: one that is full does not hold the requests of another one
+static void test_client_limit_destinations (void) {
+
+	ClientServer *full = client_server_start ();
+	ClientServer *other = client_server_start ();
+
+	CerverHttpClient *client = client_test_create ();
+	cerver_http_client_set_max_connections (client, CLIENT_LIMIT_ONE);
+
+	ClientResult held[CLIENT_LIMIT_TWO];
+	(void) memset (held, 0, sizeof (held));
+
+	for (unsigned int idx = 0; idx < CLIENT_LIMIT_TWO; idx++) {
+		client_limit_send (client, client_limit_hold_url (full, idx + 1), 0, &held[idx]);
+	}
+
+	ClientResult answered[CLIENT_LIMIT_TWO];
+	(void) memset (answered, 0, sizeof (answered));
+
+	for (unsigned int idx = 0; idx < CLIENT_LIMIT_TWO; idx++) {
+		client_limit_send (client, client_test_url (other, "/text"), 0, &answered[idx]);
+	}
+
+	for (unsigned int idx = 0; idx < CLIENT_LIMIT_TWO; idx++) {
+		client_limit_check (&answered[idx], CERVER_HTTP_CLIENT_ERROR_NONE);
+	}
+
+	for (unsigned int idx = 0; idx < CLIENT_LIMIT_TWO; idx++) {
+		test_check_unsigned_eq (client_limit_load (&held[idx].done), 0, NULL);
+	}
+
+	client_server_gate_open (full);
+
+	for (unsigned int idx = 0; idx < CLIENT_LIMIT_TWO; idx++) {
+		client_limit_check (&held[idx], CERVER_HTTP_CLIENT_ERROR_NONE);
+	}
+
+	test_check_unsigned_eq (client_limit_load (&full->accepted), CLIENT_LIMIT_ONE, NULL);
+	test_check_unsigned_eq (client_limit_load (&other->accepted), CLIENT_LIMIT_ONE, NULL);
+
+	cerver_http_client_delete (client);
+
+	client_server_stop (other);
+	client_server_stop (full);
+
+}
+
+// requests whose caller waits for them: one waits for the place of a request that is never answered and goes
+// out when the time of that one ends, and another one ends its own time in the queue
+static void test_client_limit_perform (void) {
+
+	ClientServer *server = client_server_start ();
+
+	CerverHttpClient *client = client_test_create ();
+	cerver_http_client_set_max_connections (client, CLIENT_LIMIT_ONE);
+
+	ClientResult results[CLIENT_LIMIT_TWO];
+	(void) memset (results, 0, sizeof (results));
+
+	client_limit_send (
+		client, client_test_url (server, "/slow"), test_milliseconds (CLIENT_TEST_SHORT_TIMEOUT), &results[0]
+	);
+
+	client_test_get (
+		client, client_test_url (server, "/text"), CERVER_HTTP_CLIENT_ERROR_NONE, CLIENT_TEST_STATUS_OK, client_text_body
+	);
+
+	client_limit_check (&results[0], CERVER_HTTP_CLIENT_ERROR_TIMEOUT);
+
+	test_check_unsigned_eq (cerver_http_client_get_waited (client), 0, NULL);
+
+	// the connection of the text was kept, and has the place: it is taken by a request that is never answered
+	client_limit_send (client, client_test_url (server, "/slow"), CLIENT_LIMIT_LONG_TIMEOUT, &results[1]);
+
+	CerverHttpClientRequest *request = cerver_http_client_request_create (
+		client, REQUEST_METHOD_GET, client_test_url (server, "/text")
+	);
+	test_check_ptr (request);
+
+	cerver_http_client_request_set_timeout (request, test_milliseconds (CLIENT_TEST_SHORT_TIMEOUT));
+
+	test_check_unsigned_eq (cerver_http_client_request_perform (request), 0, NULL);
+	test_check_unsigned_eq (
+		cerver_http_client_response_error (cerver_http_client_request_response (request)),
+		CERVER_HTTP_CLIENT_ERROR_TIMEOUT, NULL
+	);
+
+	cerver_http_client_request_delete (request);
+
+	test_check_unsigned_eq (cerver_http_client_get_waited (client), 1, NULL);
+
+	cerver_http_client_delete (client);
+
+	client_limit_check (&results[1], CERVER_HTTP_CLIENT_ERROR_STOPPED);
+
+	client_server_stop (server);
+
+}
+
+// requests that are sent together from the loop of their client, by the handler of a request to another
+// server: they share the time of the loop, so the ones with the same timeout end in the same tick of its wheel
+typedef struct ClientLimitBatch {
+
+	CerverHttpClient *client;
+
+	unsigned int count;
+	char urls[CLIENT_LIMIT_REQUESTS][CLIENT_TEST_URL_SIZE];
+	u32 timeouts[CLIENT_LIMIT_REQUESTS];
+	ClientResult results[CLIENT_LIMIT_REQUESTS];
+
+	unsigned int sent;
+
+} ClientLimitBatch;
+
+static void client_limit_batch_add (ClientLimitBatch *batch, const char *url, const u32 timeout) {
+
+	test_check_true (batch->count < CLIENT_LIMIT_REQUESTS);
+
+	(void) snprintf (batch->urls[batch->count], CLIENT_TEST_URL_SIZE, "%s", url);
+	batch->timeouts[batch->count] = timeout;
+
+	batch->count += 1;
+
+}
+
+static void client_limit_batch_handler (const CerverHttpClientResponse *response, void *batch_ptr) {
+
+	ClientLimitBatch *batch = (ClientLimitBatch *) batch_ptr;
+
+	test_check_unsigned_eq (cerver_http_client_response_error (response), CERVER_HTTP_CLIENT_ERROR_NONE, NULL);
+
+	for (unsigned int idx = 0; idx < batch->count; idx++) {
+		client_limit_send (batch->client, batch->urls[idx], batch->timeouts[idx], &batch->results[idx]);
+	}
+
+	test_counter_add (&batch->sent);
+
+}
+
+static void client_limit_batch_send (ClientLimitBatch *batch, const ClientServer *trigger) {
+
+	CerverHttpClientRequest *request = cerver_http_client_request_create (
+		batch->client, REQUEST_METHOD_GET, client_test_url (trigger, "/text")
+	);
+	test_check_ptr (request);
+
+	test_check_unsigned_eq (cerver_http_client_request_send (request, client_limit_batch_handler, batch), 0, NULL);
+
+	test_check_unsigned_eq (client_test_wait (&batch->sent, 1), 1, NULL);
+
+}
+
+static ClientLimitBatch *client_limit_batch_new (CerverHttpClient *client) {
+
+	ClientLimitBatch *batch = (ClientLimitBatch *) calloc (1, sizeof (ClientLimitBatch));
+	test_check_ptr (batch);
+
+	batch->client = client;
+
+	return batch;
+
+}
+
+// requests with the same time, that ends for all of them in the same tick: the one that had the place and the
+// ones that waited fail with a timeout, no connection is opened for a request whose time ended, and every one
+// that waited is counted, whatever the order in which they are told
+static void test_client_limit_together (void) {
+
+	ClientServer *server = client_server_start ();
+	ClientServer *trigger = client_server_start ();
+
+	CerverHttpClient *client = client_test_create ();
+	cerver_http_client_set_max_connections (client, CLIENT_LIMIT_ONE);
+
+	ClientLimitBatch *batch = client_limit_batch_new (client);
+
+	for (unsigned int idx = 0; idx < CLIENT_LIMIT_REQUESTS; idx++) {
+		client_limit_batch_add (batch, client_test_url (server, "/slow"), test_milliseconds (CLIENT_TEST_SHORT_TIMEOUT));
+	}
+
+	client_limit_batch_send (batch, trigger);
+
+	for (unsigned int idx = 0; idx < CLIENT_LIMIT_REQUESTS; idx++) {
+		client_limit_check (&batch->results[idx], CERVER_HTTP_CLIENT_ERROR_TIMEOUT);
+	}
+
+	test_check_unsigned_eq (cerver_http_client_get_waited (client), CLIENT_LIMIT_REQUESTS - 1, NULL);
+	test_check_unsigned_eq (cerver_http_client_get_connections (client), CLIENT_LIMIT_TWO, NULL);
+	test_check_unsigned_eq (client_test_wait (&server->accepted, CLIENT_LIMIT_ONE), CLIENT_LIMIT_ONE, NULL);
+
+	cerver_http_client_delete (client);
+
+	free (batch);
+
+	client_server_stop (trigger);
+	client_server_stop (server);
+
+}
+
+// the request that waits behind one whose time ended in the queue goes out when that one leaves it: the place
+// was left while the first of the queue could not be served anymore
+static void test_client_limit_leave (void) {
+
+	ClientServer *server = client_server_start ();
+	ClientServer *trigger = client_server_start ();
+
+	CerverHttpClient *client = client_test_create ();
+	cerver_http_client_set_max_connections (client, CLIENT_LIMIT_ONE);
+
+	ClientLimitBatch *batch = client_limit_batch_new (client);
+
+	client_limit_batch_add (batch, client_test_url (server, "/slow"), test_milliseconds (CLIENT_TEST_SHORT_TIMEOUT));
+	client_limit_batch_add (batch, client_test_url (server, "/text"), test_milliseconds (CLIENT_TEST_SHORT_TIMEOUT));
+	client_limit_batch_add (batch, client_test_url (server, "/text"), CLIENT_LIMIT_LONG_TIMEOUT);
+
+	client_limit_batch_send (batch, trigger);
+
+	client_limit_check (&batch->results[0], CERVER_HTTP_CLIENT_ERROR_TIMEOUT);
+	client_limit_check (&batch->results[1], CERVER_HTTP_CLIENT_ERROR_TIMEOUT);
+	client_limit_check (&batch->results[2], CERVER_HTTP_CLIENT_ERROR_NONE);
+
+	test_check_unsigned_eq (cerver_http_client_get_waited (client), 1, NULL);
+
+	cerver_http_client_delete (client);
+
+	free (batch);
+
+	client_server_stop (trigger);
+	client_server_stop (server);
+
+}
+
+// a request that took a connection that its server had closed is sent again in a new one, with the same place:
+// the request that waits does not open another connection meanwhile
+static void test_client_limit_retry (void) {
+
+	ClientServer *server = client_server_start ();
+	ClientServer *trigger = client_server_start ();
+
+	client_server_gate_open (server);
+
+	CerverHttpClient *client = client_test_create ();
+	cerver_http_client_set_max_connections (client, CLIENT_LIMIT_ONE);
+
+	// its connection is kept, and its server closes it with its next request
+	client_test_get (
+		client, client_test_url (server, "/retry"), CERVER_HTTP_CLIENT_ERROR_NONE, CLIENT_TEST_STATUS_OK, client_text_body
+	);
+
+	ClientLimitBatch *batch = client_limit_batch_new (client);
+
+	client_limit_batch_add (batch, client_test_url (server, "/retry"), 0);
+	client_limit_batch_add (batch, client_limit_hold_url (server, 1), 0);
+
+	client_limit_batch_send (batch, trigger);
+
+	client_limit_check (&batch->results[0], CERVER_HTTP_CLIENT_ERROR_NONE);
+	client_limit_check (&batch->results[1], CERVER_HTTP_CLIENT_ERROR_NONE);
+
+	// one connection at a time: the one that was kept, that its server closed, and the one of the request that
+	// was sent again, that the request that waited took after it
+	test_check_unsigned_eq (client_limit_load (&server->peak), CLIENT_LIMIT_ONE, NULL);
+	test_check_unsigned_eq (client_limit_load (&server->accepted), CLIENT_LIMIT_TWO, NULL);
+	// and the one of the request that sent them together, to its own server
+	test_check_unsigned_eq (cerver_http_client_get_connections (client), CLIENT_LIMIT_TWO + 1, NULL);
+
+	cerver_http_client_delete (client);
+
+	free (batch);
+
+	client_server_stop (trigger);
+	client_server_stop (server);
+
+}
+
+// what the handler of a request saw of its client
+typedef struct ClientLimitAlive {
+
+	ClientResult result;
+	CerverHttpClient *client;
+	unsigned int alive;
+
+} ClientLimitAlive;
+
+static void client_limit_alive_handler (const CerverHttpClientResponse *response, void *alive_ptr) {
+
+	ClientLimitAlive *alive = (ClientLimitAlive *) alive_ptr;
+
+	alive->alive = __atomic_load_n (&alive->client->n_alive, __ATOMIC_SEQ_CST);
+
+	client_test_handler (response, &alive->result);
+
+}
+
+// a place is left when the socket of its connection is closed, not when its close starts: when the handler of a
+// request whose time ended runs, the client has one connection, the one that is being closed or the one that
+// the request that waited opened after it
+static void test_client_limit_closing (void) {
+
+	ClientServer *server = client_server_start ();
+
+	CerverHttpClient *client = client_test_create ();
+	cerver_http_client_set_max_connections (client, CLIENT_LIMIT_ONE);
+
+	ClientLimitAlive alive;
+	(void) memset (&alive, 0, sizeof (alive));
+	alive.client = client;
+
+	CerverHttpClientRequest *request = cerver_http_client_request_create (
+		client, REQUEST_METHOD_GET, client_test_url (server, "/slow")
+	);
+	test_check_ptr (request);
+
+	cerver_http_client_request_set_timeout (request, test_milliseconds (CLIENT_TEST_SHORT_TIMEOUT));
+
+	test_check_unsigned_eq (cerver_http_client_request_send (request, client_limit_alive_handler, &alive), 0, NULL);
+
+	ClientResult waited;
+	(void) memset (&waited, 0, sizeof (waited));
+
+	client_limit_send (client, client_test_url (server, "/text"), CLIENT_LIMIT_LONG_TIMEOUT, &waited);
+
+	client_limit_check (&alive.result, CERVER_HTTP_CLIENT_ERROR_TIMEOUT);
+	client_limit_check (&waited, CERVER_HTTP_CLIENT_ERROR_NONE);
+
+	test_check_unsigned_eq (alive.alive, CLIENT_LIMIT_ONE, NULL);
+
+	cerver_http_client_delete (client);
+
+	client_server_stop (server);
+
+}
+
+// sets the limit of its client from its loop, once it has a connection that was kept without one
+static void client_limit_set_handler (const CerverHttpClientResponse *response, void *alive_ptr) {
+
+	ClientLimitAlive *alive = (ClientLimitAlive *) alive_ptr;
+
+	cerver_http_client_set_max_connections (alive->client, CLIENT_LIMIT_ONE);
+
+	client_test_handler (response, &alive->result);
+
+}
+
+// a connection that was kept before its client had a limit has no place: the request that takes it leaves
+// nothing of its destination in the pool of its loop
+static void test_client_limit_before (void) {
+
+	ClientServer *server = client_server_start ();
+
+	CerverHttpClient *client = client_test_create ();
+
+	ClientLimitAlive alive;
+	(void) memset (&alive, 0, sizeof (alive));
+	alive.client = client;
+
+	CerverHttpClientRequest *request = cerver_http_client_request_create (
+		client, REQUEST_METHOD_GET, client_test_url (server, "/text")
+	);
+	test_check_ptr (request);
+
+	test_check_unsigned_eq (cerver_http_client_request_send (request, client_limit_set_handler, &alive), 0, NULL);
+
+	client_limit_check (&alive.result, CERVER_HTTP_CLIENT_ERROR_NONE);
+
+	// its response ends with its connection, that is not kept again: nothing else looks at its destination
+	client_test_get (
+		client, client_test_url (server, "/close"), CERVER_HTTP_CLIENT_ERROR_NONE, CLIENT_TEST_STATUS_OK, client_text_body
+	);
+
+	test_check_unsigned_eq (cerver_http_client_get_connections (client), CLIENT_LIMIT_ONE, NULL);
+	test_check_unsigned_eq (cerver_http_client_get_reused (client), 1, NULL);
+
+	// its caller was woken up after its loop left the request
+	test_check_null_ptr (client->pools[0].destinations);
+
+	cerver_http_client_delete (client);
+
+	client_server_stop (server);
+
+}
+
+// a handler that sends requests to the destination of its response, with other requests that wait for it
+typedef struct ClientLimitChain {
+
+	CerverHttpClient *client;
+	char url[CLIENT_TEST_URL_SIZE];
+	unsigned int left;
+	unsigned int failed;
+	unsigned int done;
+
+} ClientLimitChain;
+
+static void client_limit_chain_handler (const CerverHttpClientResponse *response, void *chain_ptr) {
+
+	ClientLimitChain *chain = (ClientLimitChain *) chain_ptr;
+
+	if (cerver_http_client_response_error (response) != CERVER_HTTP_CLIENT_ERROR_NONE) chain->failed += 1;
+
+	if (chain->left) {
+		chain->left -= 1;
+
+		CerverHttpClientRequest *request = cerver_http_client_request_create (
+			chain->client, REQUEST_METHOD_GET, chain->url
+		);
+		test_check_ptr (request);
+
+		test_check_unsigned_eq (cerver_http_client_request_send (request, client_limit_chain_handler, chain), 0, NULL);
+	}
+
+	else {
+		test_counter_add (&chain->done);
+	}
+
+}
+
+static void test_client_limit_chain (void) {
+
+	ClientServer *server = client_server_start ();
+
+	CerverHttpClient *client = client_test_create ();
+	cerver_http_client_set_max_connections (client, CLIENT_LIMIT_ONE);
+
+	ClientLimitChain chain;
+	(void) memset (&chain, 0, sizeof (chain));
+	chain.client = client;
+	chain.left = CLIENT_LIMIT_REQUESTS;
+	(void) snprintf (chain.url, CLIENT_TEST_URL_SIZE, "%s", client_test_url (server, "/text"));
+
+	CerverHttpClientRequest *request = cerver_http_client_request_create (client, REQUEST_METHOD_GET, chain.url);
+	test_check_ptr (request);
+
+	test_check_unsigned_eq (cerver_http_client_request_send (request, client_limit_chain_handler, &chain), 0, NULL);
+
+	ClientResult results[CLIENT_LIMIT_REQUESTS];
+	(void) memset (results, 0, sizeof (results));
+
+	for (unsigned int idx = 0; idx < CLIENT_LIMIT_REQUESTS; idx++) {
+		client_limit_send (client, client_test_url (server, "/chunked"), 0, &results[idx]);
+	}
+
+	test_check_unsigned_eq (client_test_wait (&chain.done, 1), 1, NULL);
+	test_check_unsigned_eq (chain.failed, 0, NULL);
+
+	for (unsigned int idx = 0; idx < CLIENT_LIMIT_REQUESTS; idx++) {
+		client_limit_check (&results[idx], CERVER_HTTP_CLIENT_ERROR_NONE);
+	}
+
+	test_check_unsigned_eq (client_limit_load (&server->accepted), CLIENT_LIMIT_ONE, NULL);
+	test_check_unsigned_eq (cerver_http_client_get_connections (client), CLIENT_LIMIT_ONE, NULL);
+
+	cerver_http_client_delete (client);
+
+	client_server_stop (server);
+
+}
+
+// a limit that is raised while requests wait: a new request does not go before them, it waits as they do
+typedef struct ClientLimitRaise {
+
+	CerverHttpClient *client;
+	char url[CLIENT_TEST_URL_SIZE];
+	char trigger[CLIENT_TEST_URL_SIZE];
+	CerverHttpClientRequest *request;
+	ClientResult result;
+	unsigned int state;
+	unsigned int waiting;
+	unsigned int checked;
+
+} ClientLimitRaise;
+
+// the loop took the new request before this handler: it is where it stays until a connection is released
+static void client_limit_raise_check (const CerverHttpClientResponse *response, void *raise_ptr) {
+
+	ClientLimitRaise *raise = (ClientLimitRaise *) raise_ptr;
+
+	(void) response;
+
+	raise->state = raise->request->state;
+	raise->waiting = raise->request->queue ? raise->request->queue->n_waiting : 0;
+
+	test_counter_add (&raise->checked);
+
+}
+
+static void client_limit_raise_handler (const CerverHttpClientResponse *response, void *raise_ptr) {
+
+	ClientLimitRaise *raise = (ClientLimitRaise *) raise_ptr;
+
+	(void) response;
+
+	cerver_http_client_set_max_connections (raise->client, CLIENT_LIMIT_REQUESTS);
+
+	raise->request = cerver_http_client_request_create (raise->client, REQUEST_METHOD_GET, raise->url);
+	test_check_ptr (raise->request);
+
+	test_check_unsigned_eq (
+		cerver_http_client_request_send (raise->request, client_test_handler, &raise->result), 0, NULL
+	);
+
+	CerverHttpClientRequest *check = cerver_http_client_request_create (
+		raise->client, REQUEST_METHOD_GET, raise->trigger
+	);
+	test_check_ptr (check);
+
+	test_check_unsigned_eq (cerver_http_client_request_send (check, client_limit_raise_check, raise), 0, NULL);
+
+}
+
+static void test_client_limit_raise (void) {
+
+	ClientServer *server = client_server_start ();
+	ClientServer *trigger = client_server_start ();
+
+	CerverHttpClient *client = client_test_create ();
+	cerver_http_client_set_max_connections (client, CLIENT_LIMIT_ONE);
+
+	ClientResult results[CLIENT_LIMIT_TWO + 1];
+	(void) memset (results, 0, sizeof (results));
+
+	// one with the place and two that wait
+	for (unsigned int idx = 0; idx < (CLIENT_LIMIT_TWO + 1); idx++) {
+		client_limit_send (client, client_limit_hold_url (server, idx + 1), 0, &results[idx]);
+	}
+
+	test_check_unsigned_eq (client_test_wait (&server->requests, 1), 1, NULL);
+
+	ClientLimitRaise raise;
+	(void) memset (&raise, 0, sizeof (raise));
+	raise.client = client;
+	(void) snprintf (raise.url, CLIENT_TEST_URL_SIZE, "%s", client_limit_hold_url (server, CLIENT_LIMIT_REQUESTS));
+	(void) snprintf (raise.trigger, CLIENT_TEST_URL_SIZE, "%s", client_test_url (trigger, "/text"));
+
+	CerverHttpClientRequest *request = cerver_http_client_request_create (client, REQUEST_METHOD_GET, raise.trigger);
+	test_check_ptr (request);
+
+	test_check_unsigned_eq (cerver_http_client_request_send (request, client_limit_raise_handler, &raise), 0, NULL);
+
+	test_check_unsigned_eq (client_test_wait (&raise.checked, 1), 1, NULL);
+	test_check_unsigned_eq (raise.state, HTTP_CLIENT_STATE_WAIT, NULL);
+	test_check_unsigned_eq (raise.waiting, CLIENT_LIMIT_TWO + 1, NULL);
+
+	test_check_unsigned_eq (client_limit_load (&server->accepted), CLIENT_LIMIT_ONE, NULL);
+
+	client_server_gate_open (server);
+
+	for (unsigned int idx = 0; idx < (CLIENT_LIMIT_TWO + 1); idx++) {
+		client_limit_check (&results[idx], CERVER_HTTP_CLIENT_ERROR_NONE);
+	}
+
+	client_limit_check (&raise.result, CERVER_HTTP_CLIENT_ERROR_NONE);
+
+	cerver_http_client_delete (client);
+
+	client_server_stop (trigger);
+	client_server_stop (server);
+
+}
+
+// the addresses of a host that the test writes in the cache of the loop of a client alone: nobody listens in
+// the first one, and the server of the test does in the second one
+static const char *client_limit_cached_host = { "cerver-limit.test" };
+
+static void client_limit_cache_address (HttpClientAddress *cached, const u16 port) {
+
+	struct sockaddr_in address;
+	(void) memset (&address, 0, sizeof (address));
+	address.sin_family = AF_INET;
+	address.sin_addr.s_addr = htonl (INADDR_LOOPBACK);
+	address.sin_port = htons (port);
+
+	(void) memcpy (&cached->address, &address, sizeof (address));
+	cached->length = sizeof (address);
+
+}
+
+static void client_limit_cache (CerverHttpClient *client, const ClientServer *server) {
+
+	HttpClientDnsEntry *entry = &client->pools[0].dns[0];
+
+	(void) snprintf (entry->host, HTTP_CLIENT_HOST_SIZE, "%s", client_limit_cached_host);
+	entry->port = server->port;
+	entry->expiry = UINT64_MAX;
+
+	client_limit_cache_address (&entry->addresses[0], client_test_closed_port ());
+	client_limit_cache_address (&entry->addresses[1], server->port);
+	entry->n_addresses = CLIENT_LIMIT_TWO;
+
+}
+
+// a request whose connection could not connect to the first address of its host tries the next one with the
+// same place: the request that waits does not open a connection meanwhile
+static void test_client_limit_addresses (void) {
+
+	ClientServer *server = client_server_start ();
+
+	client_server_gate_open (server);
+
+	CerverHttpClient *client = client_test_create ();
+	cerver_http_client_set_max_connections (client, CLIENT_LIMIT_ONE);
+
+	client_limit_cache (client, server);
+
+	char url[CLIENT_TEST_URL_SIZE] = { 0 };
+
+	ClientResult results[CLIENT_LIMIT_TWO];
+	(void) memset (results, 0, sizeof (results));
+
+	for (unsigned int idx = 0; idx < CLIENT_LIMIT_TWO; idx++) {
+		(void) snprintf (
+			url, CLIENT_TEST_URL_SIZE, "http://%s:%u%s%u",
+			client_limit_cached_host, (unsigned int) server->port, client_hold_path, idx + 1
+		);
+
+		client_limit_send (client, url, 0, &results[idx]);
+	}
+
+	for (unsigned int idx = 0; idx < CLIENT_LIMIT_TWO; idx++) {
+		client_limit_check (&results[idx], CERVER_HTTP_CLIENT_ERROR_NONE);
+	}
+
+	test_check_unsigned_eq (client_limit_load (&server->peak), CLIENT_LIMIT_ONE, NULL);
+	test_check_unsigned_eq (client_limit_load (&server->accepted), CLIENT_LIMIT_ONE, NULL);
+
+	cerver_http_client_delete (client);
+
+	client_server_stop (server);
+
+}
+
+// a listener that accepts nothing and whose queue is full: a connection to it does not end connecting
+typedef struct ClientPending {
+
+	int listen_fd;
+	int fillers[CLIENT_PENDING_FILLERS];
+	u16 port;
+
+} ClientPending;
+
+static void client_pending_start (ClientPending *pending) {
+
+	pending->listen_fd = socket (AF_INET, SOCK_STREAM, 0);
+	test_check_true (pending->listen_fd > -1);
+
+	struct sockaddr_in address;
+	(void) memset (&address, 0, sizeof (address));
+	address.sin_family = AF_INET;
+	address.sin_addr.s_addr = htonl (INADDR_LOOPBACK);
+
+	test_check_int_eq (bind (pending->listen_fd, (const struct sockaddr *) &address, sizeof (address)), 0, NULL);
+	test_check_int_eq (listen (pending->listen_fd, 0), 0, NULL);
+
+	socklen_t length = sizeof (address);
+	test_check_int_eq (getsockname (pending->listen_fd, (struct sockaddr *) &address, &length), 0, NULL);
+	pending->port = ntohs (address.sin_port);
+
+	// the first ones fill its queue, the others stay connecting as the ones of the client will
+	for (unsigned int idx = 0; idx < CLIENT_PENDING_FILLERS; idx++) {
+		pending->fillers[idx] = socket (AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
+		test_check_true (pending->fillers[idx] > -1);
+
+		(void) connect (pending->fillers[idx], (const struct sockaddr *) &address, sizeof (address));
+	}
+
+}
+
+static void client_pending_stop (ClientPending *pending) {
+
+	for (unsigned int idx = 0; idx < CLIENT_PENDING_FILLERS; idx++) (void) close (pending->fillers[idx]);
+
+	(void) close (pending->listen_fd);
+
+}
+
+static const char *client_pending_url (const ClientPending *pending) {
+
+	static char url[CLIENT_TEST_URL_SIZE];
+
+	(void) snprintf (
+		url, CLIENT_TEST_URL_SIZE, "http://%s:%u/text", client_test_address, (unsigned int) pending->port
+	);
+
+	return url;
+
+}
+
+// a connection that is connecting has a place: the request that waits for it opens none, and its time ends there
+static void test_client_limit_connecting (void) {
+
+	ClientPending pending;
+	client_pending_start (&pending);
+
+	CerverHttpClient *client = client_test_create ();
+	cerver_http_client_set_max_connections (client, CLIENT_LIMIT_ONE);
+	cerver_http_client_set_connect_timeout (client, test_milliseconds (CLIENT_LIMIT_CONNECT_TIMEOUT));
+
+	ClientResult results[CLIENT_LIMIT_TWO];
+	(void) memset (results, 0, sizeof (results));
+
+	client_limit_send (client, client_pending_url (&pending), 0, &results[0]);
+	client_limit_send (
+		client, client_pending_url (&pending), test_milliseconds (CLIENT_TEST_SHORT_TIMEOUT), &results[1]
+	);
+
+	client_limit_check (&results[1], CERVER_HTTP_CLIENT_ERROR_TIMEOUT);
+
+	test_check_unsigned_eq (cerver_http_client_get_waited (client), 1, NULL);
+	test_check_unsigned_eq (cerver_http_client_get_connections (client), CLIENT_LIMIT_ONE, NULL);
+
+	client_limit_check (&results[0], CERVER_HTTP_CLIENT_ERROR_CONNECT);
+
+	cerver_http_client_delete (client);
+
+	client_pending_stop (&pending);
+
+}
+
+// the time of a request and the one that its connection has to connect end in the same tick of the wheel of
+// their loop: the one that is told first releases the other one, that is not told. First a request with the time
+// of its connection; then one that waited and went out when it had left about the time to connect, so both
+// times end in the same tick most of the times: either error is right
+static void test_client_limit_late (void) {
+
+	ClientPending pending;
+	client_pending_start (&pending);
+
+	ClientServer *trigger = client_server_start ();
+
+	const u32 connect_timeout = test_milliseconds (CLIENT_LIMIT_CONNECT_TIMEOUT);
+
+	CerverHttpClient *client = client_test_create ();
+	cerver_http_client_set_max_connections (client, CLIENT_LIMIT_ONE);
+	cerver_http_client_set_connect_timeout (client, connect_timeout);
+
+	ClientResult result;
+	(void) memset (&result, 0, sizeof (result));
+
+	client_limit_send (client, client_pending_url (&pending), connect_timeout, &result);
+
+	test_check_unsigned_eq (client_test_wait (&result.done, 1), 1, NULL);
+	test_check_true (
+		(result.error == CERVER_HTTP_CLIENT_ERROR_TIMEOUT) || (result.error == CERVER_HTTP_CLIENT_ERROR_CONNECT)
+	);
+
+	ClientLimitBatch *batch = client_limit_batch_new (client);
+
+	// the first one connects for the whole time of a connection; the second one goes out then, with that time left
+	client_limit_batch_add (batch, client_pending_url (&pending), CLIENT_LIMIT_LONG_TIMEOUT);
+	client_limit_batch_add (batch, client_pending_url (&pending), connect_timeout * CLIENT_LIMIT_TWO);
+
+	client_limit_batch_send (batch, trigger);
+
+	client_limit_check (&batch->results[0], CERVER_HTTP_CLIENT_ERROR_CONNECT);
+
+	test_check_unsigned_eq (client_test_wait (&batch->results[1].done, 1), 1, NULL);
+	test_check_true (
+		(batch->results[1].error == CERVER_HTTP_CLIENT_ERROR_TIMEOUT)
+		|| (batch->results[1].error == CERVER_HTTP_CLIENT_ERROR_CONNECT)
+	);
+
+	cerver_http_client_delete (client);
+
+	free (batch);
+
+	client_server_stop (trigger);
+
+	client_pending_stop (&pending);
+
+}
+
+#pragma endregion
+
 static void client_tests_run (void) {
 
 	test_run (test_client_request);
@@ -1287,6 +2497,26 @@ static void client_tests_run (void) {
 	test_run (test_client_resolve);
 	test_run (test_client_many);
 	test_run (test_client_delete);
+	test_run (test_client_limit);
+	test_run (test_client_limit_none);
+	test_run (test_client_limit_order);
+	test_run (test_client_limit_timeout);
+	test_run (test_client_limit_full);
+	test_run (test_client_limit_stop);
+	test_run (test_client_limit_close);
+	test_run (test_client_limit_failed);
+	test_run (test_client_limit_destinations);
+	test_run (test_client_limit_perform);
+	test_run (test_client_limit_together);
+	test_run (test_client_limit_leave);
+	test_run (test_client_limit_retry);
+	test_run (test_client_limit_closing);
+	test_run (test_client_limit_before);
+	test_run (test_client_limit_chain);
+	test_run (test_client_limit_raise);
+	test_run (test_client_limit_addresses);
+	test_run (test_client_limit_connecting);
+	test_run (test_client_limit_late);
 
 }
 

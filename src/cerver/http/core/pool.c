@@ -26,10 +26,6 @@
 // the position of the default pool in the pools of its cerver
 #define HTTP_POOL_DEFAULT_INDEX				0
 
-// the least seconds that the drain of a pool gets when the time of the others ended:
-// 0 would wait until every job has finished
-#define HTTP_POOL_DRAIN_TIMEOUT_MINIMUM		1
-
 #pragma region pool
 
 static bool cerver_http_pool_name_is_valid (const char *name) {
@@ -373,37 +369,28 @@ unsigned int cerver_http_pools_start (struct _HttpCerver *http_cerver) {
 
 }
 
-// what is left of the time that the pools share
-static time_t cerver_http_pools_drain_timeout (const time_t timeout, const time_t deadline) {
+// a pool drains until the deadline that the pools share
+// returns 1 if it still had jobs queued or running at the end
+static unsigned int cerver_http_pool_drain (
+	Thpool *thpool, const bool run_queued, const u64 deadline
+) {
 
-	time_t left = timeout;
+	struct timespec until = { 0, 0 };
 
-	if (timeout != THPOOL_DRAIN_TIMEOUT_NONE) {
-		left = deadline - time (NULL);
-		if (left < HTTP_POOL_DRAIN_TIMEOUT_MINIMUM) left = HTTP_POOL_DRAIN_TIMEOUT_MINIMUM;
-	}
-
-	return left;
+	return thpool_drain_until (thpool, run_queued, event_clock_deadline_timespec (deadline, &until));
 
 }
 
 unsigned int cerver_http_pools_drain (
-	struct _HttpCerver *http_cerver, const bool run_queued, const time_t timeout
+	struct _HttpCerver *http_cerver, const bool run_queued, const u64 deadline
 ) {
 
 	unsigned int working = 0;
 
-	const time_t deadline = time (NULL) + timeout;
-
 	for (unsigned int idx = HTTP_POOL_DEFAULT_INDEX + 1; idx < http_cerver->n_pools; idx++) {
 		const HttpPool *pool = http_cerver->pools[idx];
 
-		if (
-			pool->owns_thpool
-			&& thpool_drain (pool->thpool, run_queued, cerver_http_pools_drain_timeout (timeout, deadline))
-		) {
-			working += 1;
-		}
+		if (pool->owns_thpool) working += cerver_http_pool_drain (pool->thpool, run_queued, deadline);
 	}
 
 	return working;

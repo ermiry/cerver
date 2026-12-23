@@ -244,6 +244,26 @@ CERVER_PRIVATE EventBackend *event_backend_uring_create (const EventBackendSetti
 
 /**
  * @internal
+ * @brief Gives a backend of io_uring the completion of an accept or of a stop of a handle, as if its kernel had
+ * given it: for the tests of the orders of completions that the kernel can not be made to give.
+ *
+ * @param[in,out] backend the backend, one of io_uring
+ * @param[in,out] handle the handle of the completion
+ * @param[in] operation #EVENT_OPERATION_STOP for the one of a stop, any other for the one of an accept
+ * @param[in] result the result of the operation: a socket or a negative errno for an accept
+ * @param[in] more the kernel has more completions of the operation to give (IORING_CQE_F_MORE)
+ * @param[in] handler called with the completion that the backend reports, if it reports one
+ * @param[in] args the argument of the handler
+ * @return the completions that were reported, -1 for a backend that is not of io_uring or a NULL argument
+ * @threadsafety Only from the thread of the backend.
+ */
+CERVER_PRIVATE int event_backend_uring_complete (
+	EventBackend *backend, EventHandle *handle, const unsigned int operation,
+	const int result, const bool more, const EventCompletionHandler handler, void *args
+);
+
+/**
+ * @internal
  * @brief Creates the backend of epoll.
  *
  * @param[in] settings its sizes, NULL for the defaults

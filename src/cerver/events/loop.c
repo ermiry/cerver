@@ -1234,6 +1234,20 @@ static void event_loop_accept_failed (EventLoop *loop, const int error) {
 
 }
 
+// the backend can end the accept by itself (io_uring, when its kernel has no more completions to come for it):
+// a socket that the loop still accepts from, and that has neither its accept nor a pause to ask for it again,
+// would not accept anymore. The accept is asked again with the next step
+static void event_loop_accept_keep (EventLoop *loop) {
+
+	if (
+		!loop->listen_ended && !loop->accept_resume
+		&& !(loop->listen.operations & EVENT_OPERATION_ACCEPT)
+	) {
+		loop->accept_resume = loop->now ? loop->now : 1;
+	}
+
+}
+
 static void event_loop_listen_completion (EventLoop *loop, const EventCompletion *completion) {
 
 	if (completion->operation == EVENT_OPERATION_ACCEPT) {
@@ -1245,6 +1259,8 @@ static void event_loop_listen_completion (EventLoop *loop, const EventCompletion
 	else {
 		event_loop_listen_close (loop);
 	}
+
+	event_loop_accept_keep (loop);
 
 }
 
@@ -1311,6 +1327,22 @@ static void event_loop_abandon_deferred (EventLoop *loop) {
 
 }
 
+// a loop that finishes after the pools of its cerver were closed: the connections that wait for a place in one of
+// them (a request that went back to its pool while the cerver was drained) would never get it, and the loop
+// would never end: their requests are answered with 503
+static void event_loop_unpark_closed (EventLoop *loop) {
+
+	HttpConnection *connection = loop->active;
+	while (connection) {
+		HttpConnection *next = connection->active_next;
+
+		if (connection->state == HTTP_CONNECTION_STATE_PARKED) http_connection_abort (connection);
+
+		connection = next;
+	}
+
+}
+
 static void event_loop_stop_check (EventLoop *loop) {
 
 	if (event_loop_is_stopping (loop)) {
@@ -1322,6 +1354,8 @@ static void event_loop_stop_check (EventLoop *loop) {
 	// the sources work while the loop only stops: the requests of its connections can wait for them
 	if (__atomic_load_n (&loop->finishing, __ATOMIC_SEQ_CST)) {
 		event_loop_sources_stop (loop);
+
+		if (event_loop_parked (loop)) event_loop_unpark_closed (loop);
 
 		if (event_loop_deferred (loop)) event_loop_abandon_deferred (loop);
 	}
@@ -1437,6 +1471,49 @@ static int event_loop_wait_time (EventLoop *loop, const int timeout) {
 
 }
 
+// what is ready goes before what expired. A loop that fell behind (its thread was not scheduled, or one of its
+// handlers took long) comes back with timers that are due, of connections whose bytes arrived meanwhile: the timer
+// of a connection that was just accepted can be due in the step that armed it, before its backend had a wait to
+// give its bytes. So before its timers expire the loop looks at its backend without sleeping, and handles what
+// it has: the owner that got its bytes clears or arms its timer again, and the one that got nothing expires in
+// this same step. It looks again while a look gives something, a backend gives its completions in batches (the
+// events of a wait of epoll, the task work that a kernel runs for an enter of io_uring), and at least twice: the
+// second look is margin for an operation that the first one only took. The looks have a limit, so a loop that
+// always has something ready still moves its timers: what is ready after the last look expires like before.
+// What a look arms counts from when it was handled, the handlers of the looks before it can have taken long
+// returns the completions that were handled
+static int event_loop_ready_look (EventLoop *loop) {
+
+	int handled = 0;
+
+	if (event_wheel_is_due (&loop->wheel, loop->now)) {
+		int completions = 0;
+
+		for (
+			unsigned int looks = 0;
+			(looks < EVENT_LOOP_READY_LOOKS) && ((looks < EVENT_LOOP_READY_LOOKS_LEAST) || (completions > 0));
+			looks++
+		) {
+			loop->now_read = false;
+
+			completions = event_backend_wait (loop->backend, EVENT_LOOP_READY_WAIT, event_loop_completion, loop);
+
+			if (completions > 0) handled += completions;
+		}
+
+		// what the looks gave to the loop goes before the timers too: a request that was completed in one of
+		// them would expire with its response already written
+		handled += event_loop_queue_handle (loop);
+
+		// and the places that the pools freed: a request that waited for one would be answered with 503 at
+		// the end of its wait, with its place free
+		event_loop_parked_retry (loop);
+	}
+
+	return handled;
+
+}
+
 int event_loop_step (EventLoop *loop, const int timeout) {
 
 	int handled = -1;
@@ -1459,7 +1536,14 @@ int event_loop_step (EventLoop *loop, const int timeout) {
 
 		handled += event_loop_queue_handle (loop);
 
-		handled += (int) event_wheel_advance (&loop->wheel, loop->now, event_loop_timer_expired, loop);
+		// the timers expire at the time that the loop read before it looked at what was ready: a timer that
+		// is armed by a look is never due in this step, and one that is due between the two times waits for
+		// the next step
+		const u64 now = loop->now;
+
+		handled += event_loop_ready_look (loop);
+
+		handled += (int) event_wheel_advance (&loop->wheel, now, event_loop_timer_expired, loop);
 
 		event_loop_accept_check (loop);
 

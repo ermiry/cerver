@@ -975,6 +975,65 @@ static void test_backend_accept (void) {
 
 }
 
+// io_uring: the completion of a stop arrives before the last connection of its accept, that has no more to come.
+// The handle is not stopped anymore once its accept is asked again: an error of that accept is given as what it
+// is. Until the 3.0b-16 the handle was still marked as stopped, so the error was given as the end of a stop, and
+// its owner never asked for the accept again
+static void test_backend_accept_after_stop (void) {
+
+	BackendTest test;
+	EventHandle handle;
+	struct sockaddr_in address;
+
+	backend_test_start (&test, NULL);
+
+	if (test.backend->type == CERVER_EVENTS_BACKEND_URING) {
+		const int listen_fd = backend_test_listen (&address);
+		event_handle_init (&handle, EVENT_HANDLE_TYPE_LISTEN, listen_fd, &test);
+
+		test_check_unsigned_eq (event_backend_accept (test.backend, &handle), 0, NULL);
+		test_check_unsigned_eq (event_backend_stop (test.backend, &handle), 1, NULL);
+
+		// the stop ends first: nothing is reported while the accept has not ended
+		test_check_int_eq (
+			event_backend_uring_complete (
+				test.backend, &handle, EVENT_OPERATION_STOP, 0, false, backend_test_handler, &test
+			), 0, NULL
+		);
+
+		// the last connection of the accept is given, and the handle has no operations left
+		const int accepted = dup (listen_fd);
+		test_check_int_eq (
+			event_backend_uring_complete (
+				test.backend, &handle, EVENT_OPERATION_ACCEPT, accepted, false, backend_test_handler, &test
+			), 1, NULL
+		);
+
+		test_check_unsigned_eq (test.completions[0].operation, EVENT_OPERATION_ACCEPT, NULL);
+		test_check_int_eq (test.completions[0].result, accepted, NULL);
+		test_check_unsigned_eq (handle.operations, EVENT_OPERATION_NONE, NULL);
+
+		(void) close (accepted);
+
+		// the accept is asked again, and it fails
+		test_check_unsigned_eq (event_backend_accept (test.backend, &handle), 0, NULL);
+
+		test_check_int_eq (
+			event_backend_uring_complete (
+				test.backend, &handle, EVENT_OPERATION_ACCEPT, -EMFILE, false, backend_test_handler, &test
+			), 1, NULL
+		);
+
+		test_check_unsigned_eq (test.completions[1].operation, EVENT_OPERATION_ACCEPT, NULL);
+		test_check_int_eq (test.completions[1].result, -EMFILE, NULL);
+
+		(void) close (listen_fd);
+	}
+
+	backend_test_end (&test);
+
+}
+
 // a peer that resets its connection is the error of the read
 static void test_backend_receive_reset (void) {
 
@@ -1244,6 +1303,7 @@ static void backend_tests_run (const char *name, const BackendTestCreate create,
 	test_run (test_backend_stop_released);
 	test_run (test_backend_stop_other);
 	test_run (test_backend_accept);
+	test_run (test_backend_accept_after_stop);
 	test_run (test_backend_receive_reset);
 	test_run (test_backend_many);
 	test_run (test_backend_many_small);

@@ -549,6 +549,22 @@ void cerver_http_client_set_max_response_size (
 
 }
 
+void cerver_http_client_set_max_connections (
+	CerverHttpClient *client, const unsigned int max_connections
+) {
+
+	if (client) client->max_connections = max_connections;
+
+}
+
+void cerver_http_client_set_max_waiting (
+	CerverHttpClient *client, const unsigned int max_waiting
+) {
+
+	if (client) client->max_waiting = max_waiting;
+
+}
+
 u64 cerver_http_client_get_connections (
 	const CerverHttpClient *client
 ) {
@@ -562,6 +578,14 @@ u64 cerver_http_client_get_reused (
 ) {
 
 	return client ? __atomic_load_n (&client->n_reused, __ATOMIC_SEQ_CST) : 0;
+
+}
+
+u64 cerver_http_client_get_waited (
+	const CerverHttpClient *client
+) {
+
+	return client ? __atomic_load_n (&client->n_waited, __ATOMIC_SEQ_CST) : 0;
 
 }
 

@@ -9,7 +9,7 @@
 > | **Fecha** | 2026-11-13 (L0, el plan de la línea) |
 > | **Rama base** | `nightly` en la 2.1b-13 (`b8217b7b`); `labs-beta` desde `nightly-beta` en el tag `2.1b-13` (`a6f32f14`) |
 > | **Ramas** | `labs` (desarrollo) y `labs-beta` (las betas 3.0b-N) |
-> | **Estado** | L0 a L0.4 hechas (de la 3.0b-1 a la 3.0b-5); L1, el JSON propio, hecha en dos betas: la 3.0b-6 (el módulo, §4.1) y la 3.0b-7 (HTTP sobre él, Jansson fuera de la API); L2, el JWT propio, hecha en la 3.0b-8 (§4.2, libjwt y Jansson borrados); L3, el parser HTTP/1.1 propio, hecha en la 3.0b-9 (§4.3, llhttp y multipart-parser-c fuera); L0.5, la sincronía con las otras líneas, en la 3.0b-10 (§4.0.5); L4, el I/O sobre io_uring (§4.4), hecha en la 3.0b-11 (el anillo, el respaldo de epoll, los loops por núcleo, la conexión y los handlers en el loop); L5, la API de aplicación (§4.5), en dos betas: la primera parte en la 3.0b-12 (un contexto por petición, las vistas, el escritor de la respuesta, solo grupos y endpoints, un web cerver siempre sobre los event loops) y la segunda en la 3.0b-13 (las respuestas y la autenticación diferidas, el cliente HTTP propio sobre el loop, multipart en streaming y sus bodies fuera del loop); L5.1, lo que L5 dejó, en la 3.0b-14 (§4.5.4: los settings por grupo, las diferidas que nadie completa, el paro sin resets, los headers instalados y el core de la 1.9.1); L5.2, la sincronía con el core de la 1.9.2 a la 1.9.4, en la 3.0b-15 (§4.5.5); L5.3, los arreglos, en la 3.0b-16 (§4.5.6: el core de la 1.9.5, el multipart sin truncar, los dos headers instalados que eran internos); L6a, el SHA-1, el SHA-256 y el base64 propios, en la 3.0b-17 (§4.6: sha-2 y fastbase64 fuera, cerrada por corrección); lo que L4 dejó para medir pasa a la beta de optimización (§4.5.3), con su número por definir, y L6b … L9 son las betas que siguen a la 3.0b-17 |
+> | **Estado** | L0 a L0.4 hechas (de la 3.0b-1 a la 3.0b-5); L1, el JSON propio, hecha en dos betas: la 3.0b-6 (el módulo, §4.1) y la 3.0b-7 (HTTP sobre él, Jansson fuera de la API); L2, el JWT propio, hecha en la 3.0b-8 (§4.2, libjwt y Jansson borrados); L3, el parser HTTP/1.1 propio, hecha en la 3.0b-9 (§4.3, llhttp y multipart-parser-c fuera); L0.5, la sincronía con las otras líneas, en la 3.0b-10 (§4.0.5); L4, el I/O sobre io_uring (§4.4), hecha en la 3.0b-11 (el anillo, el respaldo de epoll, los loops por núcleo, la conexión y los handlers en el loop); L5, la API de aplicación (§4.5), en dos betas: la primera parte en la 3.0b-12 (un contexto por petición, las vistas, el escritor de la respuesta, solo grupos y endpoints, un web cerver siempre sobre los event loops) y la segunda en la 3.0b-13 (las respuestas y la autenticación diferidas, el cliente HTTP propio sobre el loop, multipart en streaming y sus bodies fuera del loop); L5.1, lo que L5 dejó, en la 3.0b-14 (§4.5.4: los settings por grupo, las diferidas que nadie completa, el paro sin resets, los headers instalados y el core de la 1.9.1); L5.2, la sincronía con el core de la 1.9.2 a la 1.9.4, en la 3.0b-15 (§4.5.5); L5.3, los arreglos, en la 3.0b-16 (§4.5.6: el core de la 1.9.5, el multipart sin truncar, los dos headers instalados que eran internos); L6a, el SHA-1, el SHA-256 y el base64 propios, en la 3.0b-17 (§4.6: sha-2 y fastbase64 fuera, cerrada por corrección); lo que L4 dejó para medir pasa a la beta de optimización (§4.5.3), con su número por definir, y L6b … L9 son las betas que siguen a la 3.0b-17; el drenado con un solo deadline y el tope de conexiones del cliente HTTP, en la 3.0b-19 (§4.5.7) |
 
 **Las citas `archivo:línea`:**
 
@@ -166,12 +166,13 @@ puede ocupar varias.
 | **L5.1** | 3.0b-14 | Lo que L5 dejó: los settings por grupo y por endpoint que faltaban, las diferidas que nadie completa, el paro sin resets, la segunda pasada de los headers instalados; y el core de la 1.9.1 (§4.5.4) | L5 |
 | **L5.2** | 3.0b-15 | La sincronía con el core de la 1.9.2, la 1.9.3 y la 1.9.4 (el que la 2.0 lleva), los puertos de las suites de HTTP y la caché de DNS del cliente (§4.5.5) | L5.1 |
 | **L5.3** | 3.0b-16 | Los arreglos: el core de la 1.9.5, el multipart sin truncar, los headers instalados que eran internos (§4.5.6) | L5.2 |
+| **L5.4** | 3.0b-19 | El drenado con un solo deadline, la rueda de timers, el accept con io_uring, el loop que vuelve atrasado y el tope de conexiones del cliente HTTP (§4.5.7) | L5.3 |
 | **LO** | por definir | La optimización: lo que L4 y L5 dejaron para medir, y la decisión de la implementación de máximo rendimiento | L5.3 |
 | **L6a** | 3.0b-17 | SHA-1, SHA-256 y base64 propios, hecha (§4.6) | L0.2 |
 | **L6b** | 3.0b-18 | Inflate, deflate y gzip propios, hecha (§4.6) | L0.2 |
-| **L7** | 3.0b-19 | HPACK y HTTP/2 | L4, L5 |
-| **L8** | 3.0b-20 | TLS con el proveedor, sobre el ring | L4, LO |
-| **L9** | 3.0b-21 | WebSocket sobre el I/O nuevo | L4, L5 |
+| **L7** | por definir | HPACK y HTTP/2 | L4, L5 |
+| **L8** | por definir | TLS con el proveedor, sobre el ring | L4, LO |
+| **L9** | por definir | WebSocket sobre el I/O nuevo | L4, L5 |
 | **Release** | → 3.0 | §2 | 2.1 en `master` |
 
 **Fuera de la meta:** la implementación mayor de game (los `GameSettings` de la aplicación, un lobby sobre el loop)
@@ -852,8 +853,8 @@ Hecha (2026-12-02):
   del loop y de WebSocket).
 - **La caché de DNS del cliente** pone primero la dirección que conectó.
 
-**Queda pendiente:** en el drenado de `labs`, cada paso del event loop y de los pools toma el timeout entero; solo los
-hilos de las conexiones toman lo que queda (§4.5.6).
+**Quedó pendiente, y se hizo en la 3.0b-19 (§4.5.7):** en el drenado de `labs`, cada paso del event loop y de los
+pools tomaba el timeout entero; solo los hilos de las conexiones tomaban lo que quedaba.
 
 #### 4.5.6 L5.3 — Los arreglos (3.0b-16)
 
@@ -870,11 +871,44 @@ Hecha (2026-12-16):
 - **La prueba del corte de `disconnect.c` bajo valgrind** espera su respuesta tanto como el envío del cerver, como
   sus otros plazos; el rojo del CI de la 3.0b-14 y la 3.0b-15 en esa prueba no se reprodujo en local.
 
-**Queda pendiente** (el backlog, para una beta posterior): el drenado con un solo deadline para los pasos de los
-loops y de los pools (§4.5.5: dejaba a una diferida abandonada en la segunda pasada del drenado, donde a veces el
-loop no suelta su conexión), el límite de conexiones por destino del cliente HTTP y sus pools en los loops nuevos
-de un cerver que rearranca (§4.5.4), y el arnés de loop de prueba que quitaría el receive suelto (su piloto, el
-fuzzer `pipeline`).
+**Queda pendiente** (el backlog, para una beta posterior): los pools del cliente HTTP en los loops nuevos de
+un cerver que rearranca (§4.5.4; hoy no es alcanzable: un cerver arranca una sola vez), y el arnés de loop de prueba
+que quitaría el receive suelto (su piloto, el fuzzer `pipeline`). El drenado con un solo deadline y el límite de
+conexiones por destino del cliente HTTP se hicieron en la 3.0b-19 (§4.5.7).
+
+#### 4.5.7 L5.4 — El drenado y el tope del cliente (3.0b-19)
+
+Hecha (2026-12-22):
+
+- **`thpool_drain_until ()` de la 1.9.6 de `core`,** adelantada: sus dos commits, espejo de los de `core`. El resto
+  de la 1.9.6 se siembra en la beta siguiente.
+- **El drenado con un solo deadline:** `cerver_set_drain_timeout ()` reparte un plazo entre los event loops, el
+  thpool, los pools con nombre, las respuestas diferidas y los hilos de las conexiones; antes cada paso tomaba el
+  timeout entero. Los últimos 2 s del plazo son del rechazo con 503 de lo que los loops están leyendo (la mitad de
+  lo que queda, con un plazo de menos de unos 4 s): antes empezaba al vencer el timeout, con 2 s más. La segunda
+  pasada reparte igual su `CERVER_DRAIN_GRACE_TIMEOUT` entre sus pasos.
+- **Las peticiones estacionadas de un loop cuyos pools ya cerraron** terminan con 503 en lugar de esperar un lugar
+  que no llega: era la diferida abandonada de la segunda pasada (§4.5.5).
+- **La rueda de timers:** quitar, desde el callback de un timer, otro timer que venció en la misma pasada ya no deja
+  memoria liberada en la lista de la pasada (`EventTimer::expiring`, `EventWheel::expired`). El defecto estaba en la
+  3.0b-16.
+- **El accept con io_uring:** pedirlo otra vez limpia el `stopped` de su handle, y un accept que el backend terminó
+  solo (sin `IORING_CQE_F_MORE`) se vuelve a pedir (`event_loop_accept_keep ()`).
+- **Un loop que vuelve atrasado** mira su backend antes de vencer sus timers (hasta 64 miradas sin dormir,
+  `event_loop_ready_look ()`), y da antes los lugares que sus pools liberaron: una petición cuyos bytes ya habían
+  llegado, o que esperaba un pool con lugar, ya no recibe 408 ni 503, aunque su plazo absoluto haya
+  pasado con el loop atrasado; la que sigue incompleta después de las miradas vence como antes, y una respuesta o
+  un veredicto diferidos siguen venciendo con el `request_timeout` de su petición.
+- **El tope de conexiones por destino del cliente HTTP,** con su cola: `cerver_http_client_set_max_connections ()`,
+  `cerver_http_client_set_max_waiting ()`, `cerver_http_client_get_waited ()` y `CERVER_HTTP_CLIENT_ERROR_LIMIT`.
+  Por destino y por loop; el tiempo de la petición cuenta mientras espera su lugar.
+- **Dos arreglos del cliente HTTP:** una petición cuya conexión no se podía crear después de resolver su nombre no
+  se liberaba, y la conexión nueva de una petición reenviada no se conservaba cuando se
+  había leído el fin de la que estaba conservada.
+
+**Queda pendiente:** quitar el tope del cliente (volver a 0) con peticiones en cola deja pasar a las nuevas por
+delante, y el host del destino no se normaliza a minúsculas (los dos, documentados en el header); no hay prueba del
+lugar tomado durante una búsqueda de nombre que vence antes de que su hilo regrese.
 
 ### 4.6 L6 — SHA-1, SHA-256, base64 y deflate propios
 
