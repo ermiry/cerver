@@ -910,13 +910,13 @@ static void http_cerver_init_deprecated_routes (const HttpCerver *http_cerver) {
 
 }
 
-// a thread for each client of a web cerver is deprecated since the 2.1, the event loops replace it;
-// the WebSockets over HTTP/2 are still served only by the threads, so a cerver with HTTP/2 is not warned
+// a thread for each client of a web cerver is deprecated since the 2.1, the event loops replace it,
+// also for HTTP/2 and its WebSockets
 static void http_cerver_init_deprecated_threads (const HttpCerver *http_cerver) {
 
 	const bool threads = (http_cerver->cerver->handler_type == CERVER_HANDLER_TYPE_THREADS);
 
-	if (threads && !http_cerver->http2) {
+	if (threads) {
 		cerver_log_warning (
 			"Cerver %s handles its clients with CERVER_HANDLER_TYPE_THREADS, deprecated in the 2.1 for web cervers: "
 			"use CERVER_HANDLER_TYPE_EVENTS",
