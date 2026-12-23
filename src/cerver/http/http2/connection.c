@@ -1245,6 +1245,20 @@ static bool http2_connection_pump_stream (Http2Connection *connection, Http2Stre
 
 }
 
+// the pool has the request, or it waits again: until then its connection was busy, a pool that is drained waits for it
+static void http2_connection_submitted (Http2Connection *connection) {
+
+	(void) pthread_mutex_lock (&connection->mutex);
+
+	connection->n_submitting -= 1;
+	if (!connection->n_submitting && http2_connection_is_ended (connection)) {
+		(void) pthread_cond_broadcast (&connection->condition);
+	}
+
+	(void) pthread_mutex_unlock (&connection->mutex);
+
+}
+
 // the requests of the streams of a connection wait in their order, and only a part of the threads of the pool
 // handle them at once: a client with many streams does not take the pool from the other connections;
 // the ones that wait keep their place in the streams of the connection, so its client can not open more
@@ -1254,9 +1268,12 @@ static void http2_connection_pump (Http2Connection *connection) {
 	while (next) {
 		(void) pthread_mutex_lock (&connection->mutex);
 		Http2Stream *stream = http2_connection_pending_pop (connection);
+		if (stream) connection->n_submitting += 1;
 		(void) pthread_mutex_unlock (&connection->mutex);
 
 		next = stream && http2_connection_pump_stream (connection, stream);
+
+		if (stream) http2_connection_submitted (connection);
 	}
 
 }
@@ -4050,7 +4067,19 @@ bool http2_preface_peek (const int sock_fd, const unsigned int timeout) {
 
 #pragma region connection
 
+// the cerver that stops does not wait for the connection anymore
+static void http2_connection_leave (Http2Connection *connection) {
+
+	if (connection->busy) {
+		connection->busy = false;
+		(void) __atomic_sub_fetch (&connection->server->n_busy, 1, __ATOMIC_ACQ_REL);
+	}
+
+}
+
 void http2_connection_delete (Http2Connection *connection) {
+
+	http2_connection_leave (connection);
 
 	http2_connection_detached_delete (connection);
 
@@ -4300,6 +4329,38 @@ void http2_connection_drain (Http2Connection *connection, const double now) {
 
 }
 
+// a request of the connection still has to arrive
+// called with the mutex of the connection
+static bool http2_connection_is_receiving (const Http2Connection *connection) {
+
+	bool receiving = false;
+
+	const unsigned int size = connection->settings.max_concurrent_streams;
+	for (unsigned int index = 0; !receiving && (index < size); index++) {
+		receiving = connection->streams[index] && !connection->streams[index]->dispatched;
+	}
+
+	return receiving;
+
+}
+
+// the cerver that stops waits for the connections that are busy before it drains the pool
+static void http2_connection_check_busy (Http2Connection *connection) {
+
+	(void) pthread_mutex_lock (&connection->mutex);
+
+	const bool busy = !connection->closing || connection->pending_first
+		|| connection->n_submitting || http2_connection_is_receiving (connection);
+
+	(void) pthread_mutex_unlock (&connection->mutex);
+
+	if (connection->busy && !busy) (void) __atomic_sub_fetch (&connection->server->n_busy, 1, __ATOMIC_ACQ_REL);
+	if (!connection->busy && busy) (void) __atomic_add_fetch (&connection->server->n_busy, 1, __ATOMIC_ACQ_REL);
+
+	connection->busy = busy;
+
+}
+
 // what time does to the connection: its cerver stops, its client does not acknowledge the settings,
 // the request of a stream does not arrive, or nothing happens in it
 // returns true when the connection goes on
@@ -4345,6 +4406,8 @@ static bool http2_connection_tick (Http2Connection *connection) {
 
 	// the requests that the pool did not take are given again
 	http2_connection_pump (connection);
+
+	http2_connection_check_busy (connection);
 
 	http2_connection_tunnels_tick (connection, false);
 
@@ -4491,6 +4554,10 @@ static void http2_connection_end (Http2Connection *connection, const bool presen
 
 	(void) pthread_mutex_lock (&connection->mutex);
 
+	// it gives nothing else to the pool: a cerver that stops does not wait for its handlers before the pool rejects
+	while (connection->n_submitting) (void) pthread_cond_wait (&connection->condition, &connection->mutex);
+	http2_connection_leave (connection);
+
 	while (connection->n_jobs) (void) pthread_cond_wait (&connection->condition, &connection->mutex);
 
 	(void) pthread_mutex_unlock (&connection->mutex);
@@ -4557,6 +4624,9 @@ bool http2_connection_start (CerverReceive *cr) {
 
 	Http2Connection *connection = http2_connection_create (cr);
 	if (connection) {
+		connection->busy = true;
+		(void) __atomic_add_fetch (&connection->server->n_busy, 1, __ATOMIC_ACQ_REL);
+
 		started = !thread_group_create (&cr->cerver->connection_threads, http2_connection_thread, connection);
 
 		if (!started) http2_connection_delete (connection);

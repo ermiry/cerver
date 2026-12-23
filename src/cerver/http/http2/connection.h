@@ -387,6 +387,10 @@ struct Http2Connection {
 	double drain_deadline;
 	bool drain_acknowledged;
 
+	// the cerver that stops waits for the connection, and the requests that are on their way to the pool
+	bool busy;
+	unsigned int n_submitting;
+
 	// the connection is over: its streams are cancelled; read with __atomic
 	bool ended;
 

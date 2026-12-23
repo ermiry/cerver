@@ -46,6 +46,7 @@
 
 #include "cerver/http/core/http.h"
 #include "cerver/http/core/internal.h"
+#include "cerver/http/http2/internal.h"
 #include "cerver/http/websockets/internal.h"
 #include "cerver/http/websockets/registry.h"
 
@@ -433,6 +434,11 @@ static bool cerver_drain_wait (Cerver *cerver, const time_t timeout) {
 	// the requests that the event loops are reading go to the thpool or end first:
 	// a thpool that is being drained does not take them anymore
 	if (cerver->event_loops && !event_loop_group_quiesce (cerver->event_loops, !run_queued, deadline)) {
+		drained = false;
+	}
+
+	// and so do the requests that the connections of HTTP/2 with a thread of their own took
+	if (!http2_server_quiesce (cerver_http_data (cerver), !run_queued, deadline)) {
 		drained = false;
 	}
 

@@ -1457,6 +1457,16 @@ CERVER_HIDDEN u8 event_loop_group_run (struct _Cerver *cerver);
 
 /**
  * @internal
+ * @brief When a drain stops waiting for the requests that are arriving, to reject them in what is left of its deadline.
+ *
+ * @param[in] deadline the milliseconds of event_clock_milliseconds () when the drain ends
+ * @return a time before the deadline, or #EVENT_LOOP_GROUP_NO_DEADLINE when there is none
+ * @since 2.1b-33
+ */
+CERVER_HIDDEN u64 event_loop_group_quiet_deadline (const u64 deadline);
+
+/**
+ * @internal
  * @brief The first part of the drain of the loops, before the thpool is drained: they stop accepting and it waits
  * until every request that they are reading went to the thpool or ended.
  *

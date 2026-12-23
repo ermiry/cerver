@@ -2,8 +2,11 @@
 #include <stddef.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #include "cerver/types/types.h"
+
+#include "cerver/events/internal.h"
 
 #include "cerver/http/core/http.h"
 #include "cerver/http/http2/frame.h"
@@ -11,6 +14,9 @@
 #include "cerver/http/http2/http2.h"
 #include "cerver/http/http2/internal.h"
 #include "cerver/http/http2/stream.h"
+
+// the time between two looks at the connections of a cerver that stops
+#define HTTP2_SERVER_WAIT_NANOSECONDS			1000000L
 
 #pragma region settings
 
@@ -63,6 +69,49 @@ void http2_server_delete (HttpCerver *http_cerver) {
 		free (http_cerver->http2);
 		http_cerver->http2 = NULL;
 	}
+
+}
+
+static bool http2_server_is_quiet (const Http2Server *server) {
+
+	return !__atomic_load_n (&server->n_busy, __ATOMIC_ACQUIRE);
+
+}
+
+// returns true when the connections are done before the deadline, in the milliseconds of event_clock_milliseconds ()
+static bool http2_server_wait (const Http2Server *server, const u64 deadline) {
+
+	const struct timespec interval = { 0, HTTP2_SERVER_WAIT_NANOSECONDS };
+
+	while (
+		!http2_server_is_quiet (server)
+		&& ((deadline == EVENT_LOOP_GROUP_NO_DEADLINE) || (event_clock_milliseconds () < deadline))
+	) {
+		(void) nanosleep (&interval, NULL);
+	}
+
+	return http2_server_is_quiet (server);
+
+}
+
+bool http2_server_quiesce (
+	HttpCerver *http_cerver, const bool reject, const u64 deadline
+) {
+
+	bool quiet = true;
+
+	Http2Server *server = http_cerver ? http_cerver->http2 : NULL;
+	if (server) {
+		if (reject) __atomic_store_n (&server->rejecting, true, __ATOMIC_RELEASE);
+
+		quiet = http2_server_wait (server, event_loop_group_quiet_deadline (deadline));
+
+		// the time ended: what the thpool did not get is refused
+		__atomic_store_n (&server->rejecting, true, __ATOMIC_RELEASE);
+		if (!quiet) quiet = http2_server_wait (server, deadline);
+	}
+
+	return quiet;
 
 }
 
