@@ -6,6 +6,7 @@
 #include <time.h>
 
 #include <arpa/inet.h>
+#include <dirent.h>
 #include <fcntl.h>
 #include <netinet/in.h>
 #include <pthread.h>
@@ -84,6 +85,22 @@
 
 // secs of the drain timeout of the cerver that stops with deferred requests that nobody completes
 #define LOOP_ABANDONED_DRAIN_TIMEOUT		1
+
+// secs of the drain timeout of the cerver whose drain is measured, and the secs of the clock that the slower runs
+// scale
+#define LOOP_DEADLINE_DRAIN_TIMEOUT			3
+#define LOOP_DEADLINE_CLOCK					0.25
+
+// secs after the drain gave up a deferred request when it is completed: the first pass of the drain has ended by
+// then, and its grace (CERVER_DRAIN_GRACE_TIMEOUT) has not
+#define LOOP_SECOND_PASS_DELAY				1.5
+
+// the directory with the threads of the process, and the size of the path of the name of one of them
+#define LOOP_TASK_DIRECTORY					"/proc/self/task"
+#define LOOP_TASK_PATH_SIZE					64
+
+// secs that a thread that was joined can still be listed in that directory, scaled by the slower runs
+#define LOOP_THREAD_EXIT_WAIT				0.25
 
 // the deferred requests that are completed around their request timeout, and the secs after the first one was
 // sent when the first one is completed and over which they all are; the even ones run in the event loops
@@ -3486,6 +3503,65 @@ static unsigned int loop_abandoned_status (const bool verdict) {
 
 }
 
+// true for a thread of the process whose name is the one of the thread of an event loop
+static bool loop_task_is_event_loop (const char *task) {
+
+	char path[LOOP_TASK_PATH_SIZE] = { 0 };
+	(void) snprintf (path, LOOP_TASK_PATH_SIZE, LOOP_TASK_DIRECTORY "/%s/comm", task);
+
+	char name[LOOP_THREAD_NAME_SIZE] = { 0 };
+
+	FILE *file = fopen (path, "r");
+	if (file) {
+		if (!fgets (name, LOOP_THREAD_NAME_SIZE, file)) name[0] = '\0';
+
+		(void) fclose (file);
+	}
+
+	return !strncmp (name, loop_events_thread, strlen (loop_events_thread));
+
+}
+
+// the threads of the event loops that are alive in the process: the loops of a cerver that was not drained are
+// not joined, so they are still counted after its teardown
+static size_t loop_event_threads_alive (void) {
+
+	size_t count = 0;
+
+	DIR *directory = opendir (LOOP_TASK_DIRECTORY);
+	if (directory) {
+		const struct dirent *entry = readdir (directory);
+		while (entry) {
+			if ((entry->d_name[0] != '.') && loop_task_is_event_loop (entry->d_name)) count += 1;
+
+			entry = readdir (directory);
+		}
+
+		(void) closedir (directory);
+	}
+
+	return count;
+
+}
+
+// the teardown of a cerver that was drained joined the threads of its loops: the ones that were alive before
+// it started are the ones that are left
+static void loop_event_threads_expect (const size_t threads) {
+
+	// a thread that was joined can still be listed for a moment: its kernel removes it after it wakes who joins
+	// it. The wait is short: the loops of a cerver that was not drained end much later, if they do
+	const double deadline = test_wait_now () + (LOOP_THREAD_EXIT_WAIT * (double) test_time_scale ());
+	while ((loop_event_threads_alive () != threads) && (test_wait_now () < deadline)) loop_pause ();
+
+	const size_t alive = loop_event_threads_alive ();
+	if (alive != threads) {
+		(void) fprintf (stderr, "\t\tevent threads %zu before, %zu after the drain\n", threads, alive);
+	}
+
+	test_check (alive == threads, "the cerver was not drained");
+
+}
+
 // the teardown drains the cerver: it waits until the request that was given up is completed
 static void *loop_server_end_thread (void *server_ptr) {
 
@@ -3499,6 +3575,8 @@ static void *loop_server_end_thread (void *server_ptr) {
 // answered and its connection is shut down, and it ends when it is completed, late. The teardown waits for that,
 // and then it releases the cerver and the request
 static void loop_abandoned_drain_exchange (const char *request, const bool verdict) {
+
+	const size_t threads = loop_event_threads_alive ();
 
 	LoopServer *server = loop_server_start (true);
 
@@ -3527,6 +3605,9 @@ static void loop_abandoned_drain_exchange (const char *request, const bool verdi
 
 	loop_client_close (client);
 
+	// the request was completed in the grace of the drain: its loop ended
+	loop_event_threads_expect (threads);
+
 }
 
 // the deferred responses and the deferred verdicts that are still waiting when the drain of their cerver ends, in
@@ -3541,6 +3622,139 @@ static void test_loop_deferred_drained (void) {
 	loop_abandoned_drain_exchange (loop_pool_deferred_request, false);
 	loop_abandoned_drain_exchange (loop_verdict_request, true);
 	loop_abandoned_drain_exchange (loop_pool_verdict_request, true);
+
+	// the handler of the endpoint of the GET, that writes this, never ran
+	test_check_unsigned_eq (__atomic_load_n (&loop_verdict_refused, __ATOMIC_SEQ_CST), 0, NULL);
+
+	loop_drain_timeout = 0;
+
+}
+
+// the secs that the drain can take until it answers the deferred request: its timeout and the clock
+static double loop_deadline_drain_limit (void) {
+
+	return (double) LOOP_DEADLINE_DRAIN_TIMEOUT + (LOOP_DEADLINE_CLOCK * (double) test_time_scale ());
+
+}
+
+// a cerver that stops with a request of the pool that does not end and a deferred response that nobody completes:
+// every step of its drain waits until the deadline that they share, so the deferred request is answered when the
+// timeout ends. Until the 3.0b-16 each step took the whole timeout: the pool took it, and then the deferred
+// requests took it again, so the answer came after twice the timeout
+static void test_loop_drain_deadline (void) {
+
+	loop_drain_timeout = LOOP_DEADLINE_DRAIN_TIMEOUT;
+
+	loop_gate_reset ();
+
+	LoopServer *server = loop_server_start (true);
+
+	LoopClient *held = loop_client_connect (server);
+	loop_client_send (held, loop_pool_gate_request);
+	loop_gate_wait_for (1);
+
+	LoopClient *deferred = loop_client_connect (server);
+	const unsigned int handlers = loop_deferred_handlers ();
+	loop_client_send (deferred, loop_deferred_request);
+	CerverHttpContext *context = loop_deferred_take (handlers + 1);
+
+	// cerver_start () returns when its cerver is asked to stop: the drain is of its teardown
+	loop_server_shutdown (server);
+
+	const double start = test_wait_now ();
+
+	pthread_t thread;
+	test_check_int_eq (pthread_create (&thread, NULL, loop_server_end_thread, server), 0, NULL);
+
+	loop_client_expect_status (deferred, HTTP_STATUS_SERVICE_UNAVAILABLE);
+
+	const double answered = test_wait_now () - start;
+
+	loop_gate_open ();
+
+	test_check_unsigned_eq (cerver_http_context_complete (context), 1, NULL);
+
+	test_check_int_eq (pthread_join (thread, NULL), 0, NULL);
+
+	loop_client_close (deferred);
+	loop_client_close (held);
+
+	loop_drain_timeout = 0;
+
+	if (answered > loop_deadline_drain_limit ()) {
+		(void) fprintf (stderr, "\t\tthe drain answered after %.3f secs\n", answered);
+	}
+
+	test_check (answered <= loop_deadline_drain_limit (), "the drain took longer than its timeout");
+
+}
+
+static void loop_second_pass_wait (void) {
+
+	const double when = test_wait_now () + LOOP_SECOND_PASS_DELAY;
+	while (test_wait_now () < when) loop_pause ();
+
+}
+
+// a cerver that stops with a request of the pool that does not end and a deferred request that nobody completes:
+// the first pass of its drain gives the deferred request up and fails, because of the pool. The request is
+// completed late, in the grace of the drain: its connection goes back to its loop and ends there, so the loop
+// ends, the second pass drains the cerver and its teardown joins every thread that it started. Until the 3.0b-16
+// the request of a verdict of the pool went back to its pool, that the drain had closed, and waited there for a
+// place: its loop never ended
+static void loop_second_pass_exchange (const char *request, const bool verdict) {
+
+	loop_gate_reset ();
+
+	const size_t threads = loop_event_threads_alive ();
+
+	LoopServer *server = loop_server_start (true);
+
+	LoopClient *held = loop_client_connect (server);
+	loop_client_send (held, loop_pool_gate_request);
+	loop_gate_wait_for (1);
+
+	LoopClient *client = loop_client_connect (server);
+	const unsigned int handlers = loop_abandoned_handlers (verdict);
+	loop_client_send (client, request);
+	CerverHttpContext *context = loop_abandoned_take (verdict, handlers + 1);
+
+	// cerver_start () returns when its cerver is asked to stop: the drain is of its teardown
+	loop_server_shutdown (server);
+
+	pthread_t thread;
+	test_check_int_eq (pthread_create (&thread, NULL, loop_server_end_thread, server), 0, NULL);
+
+	loop_client_expect_status (client, loop_abandoned_status (verdict));
+	loop_client_expect_end (client);
+
+	loop_second_pass_wait ();
+
+	loop_gate_open ();
+
+	test_check_unsigned_eq (loop_abandoned_complete (context, verdict), 1, NULL);
+
+	test_check_int_eq (pthread_join (thread, NULL), 0, NULL);
+
+	loop_client_close (client);
+	loop_client_close (held);
+
+	loop_event_threads_expect (threads);
+
+}
+
+// the deferred responses and the deferred verdicts that are completed in the second pass of the drain of their
+// cerver, in the event loops and in the pool of threads
+static void test_loop_drain_second_pass (void) {
+
+	loop_drain_timeout = LOOP_ABANDONED_DRAIN_TIMEOUT;
+
+	__atomic_store_n (&loop_verdict_refused, 0, __ATOMIC_SEQ_CST);
+
+	loop_second_pass_exchange (loop_deferred_request, false);
+	loop_second_pass_exchange (loop_pool_deferred_request, false);
+	loop_second_pass_exchange (loop_verdict_request, true);
+	loop_second_pass_exchange (loop_pool_verdict_request, true);
 
 	// the handler of the endpoint of the GET, that writes this, never ran
 	test_check_unsigned_eq (__atomic_load_n (&loop_verdict_refused, __ATOMIC_SEQ_CST), 0, NULL);
@@ -3857,6 +4071,8 @@ void http_tests_loop (void) {
 	test_run (test_loop_deferred_stop);
 	test_run (test_loop_deferred_stream);
 	test_run (test_loop_deferred_drained);
+	test_run (test_loop_drain_deadline);
+	test_run (test_loop_drain_second_pass);
 	test_run (test_loop_deferred_started);
 	test_run (test_loop_deferred_raced);
 	test_run (test_loop_deferred_started_in_loop);
