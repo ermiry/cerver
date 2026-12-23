@@ -1661,8 +1661,15 @@ static ssize_t http_receive_send_continue (HttpReceive *http_receive) {
 
 	ssize_t sent = -1;
 
+	// the one of a stream of HTTP/2 is an interim head of its stream
+	if (http_receive->http2) {
+		if (!http_response_send_interim (http_receive, continue_response, continue_response_len)) {
+			sent = (ssize_t) continue_response_len;
+		}
+	}
+
 	// with TLS the interim response goes encrypted, through the socket
-	if (!http_receive->connection) {
+	else if (!http_receive->connection) {
 		const u8 failed = socket_send_buffer (
 			http_receive->cr->connection->socket,
 			continue_response, continue_response_len, 0, 0, NULL, NULL
@@ -1685,8 +1692,11 @@ static int http_receive_handle_expect_continue (HttpReceive *http_receive) {
 
 	int retval = 0;
 
-	// the request of a stream of HTTP/2 arrived whole: its client does not wait for anything
-	const String *expect = http_receive->http2 ? NULL : http_receive->request->headers[HTTP_HEADER_EXPECT];
+	// the request of a stream of HTTP/2 arrived whole, and its client does not wait for anything,
+	// unless its handler reads its body by pieces: then it was given to it with its head
+	const bool arrived = http_receive->http2 && !http_receive->body_streaming;
+
+	const String *expect = arrived ? NULL : http_receive->request->headers[HTTP_HEADER_EXPECT];
 	if (expect && !strcasecmp (expect->str, expect_continue_value)) {
 		const ssize_t sent = http_receive_send_continue (http_receive);
 

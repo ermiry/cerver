@@ -1274,9 +1274,32 @@ u8 http_response_send_pieces_status (
 
 }
 
+// the interim response of a request of HTTP/2 is a head of its stream that does not end it, with the status
+// of the bytes of HTTP/1.1 that it would be: only "100 Continue" is sent this way
+static u8 http_response_send_interim_stream (const HttpReceive *http_receive) {
+
+	const Http2ResponseHead head = { (unsigned int) HTTP_STATUS_CONTINUE, NULL };
+
+	// its own deadline: the one of the response starts with the first bytes of the final one
+	struct timespec deadline = { 0, 0 };
+	socket_deadline_create_milliseconds (&deadline, http_response_send_timeout (http_receive));
+
+	int error = 0;
+	const u8 retval = http2_stream_send_head (
+		http_receive->http2, &head, NULL, 0, false, &deadline, NULL, &error
+	);
+
+	if (retval) errno = error ? error : EPIPE;
+
+	return retval;
+
+}
+
 u8 http_response_send_interim (
 	const HttpReceive *http_receive, const char *data, const size_t length
 ) {
+
+	if (http_receive->http2) return http_response_send_interim_stream (http_receive);
 
 	struct iovec part = { (void *) data, length };
 
