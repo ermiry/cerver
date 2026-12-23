@@ -232,6 +232,20 @@ CERVER_EXPORT int cerver_http_context_socket (
 	const CerverHttpContext *context
 );
 
+/**
+ * @brief Returns the listener of the cerver that accepted the connection of a request: the address and the port
+ * where its client connected.
+ *
+ * @param[in] context the context of the request
+ * @return the id that cerver_listener_add () gave to the listener; #CERVER_LISTENER_MAIN for the main address of
+ * the cerver, the only one of a cerver without added listeners, and for a NULL context
+ * @note The listener is of the connection: it is the same in every request of a connection that is kept.
+ * @since 3.0b-20
+ */
+CERVER_EXPORT u32 cerver_http_context_listener (
+	const CerverHttpContext *context
+);
+
 /** @} */
 
 /**
