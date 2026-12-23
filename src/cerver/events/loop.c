@@ -1234,6 +1234,20 @@ static void event_loop_accept_failed (EventLoop *loop, const int error) {
 
 }
 
+// the backend can end the accept by itself (io_uring, when its kernel has no more completions to come for it):
+// a socket that the loop still accepts from, and that has neither its accept nor a pause to ask for it again,
+// would not accept anymore. The accept is asked again with the next step
+static void event_loop_accept_keep (EventLoop *loop) {
+
+	if (
+		!loop->listen_ended && !loop->accept_resume
+		&& !(loop->listen.operations & EVENT_OPERATION_ACCEPT)
+	) {
+		loop->accept_resume = loop->now ? loop->now : 1;
+	}
+
+}
+
 static void event_loop_listen_completion (EventLoop *loop, const EventCompletion *completion) {
 
 	if (completion->operation == EVENT_OPERATION_ACCEPT) {
@@ -1245,6 +1259,8 @@ static void event_loop_listen_completion (EventLoop *loop, const EventCompletion
 	else {
 		event_loop_listen_close (loop);
 	}
+
+	event_loop_accept_keep (loop);
 
 }
 
