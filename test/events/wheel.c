@@ -25,6 +25,9 @@
 // a deadline of the tests, in milliseconds after the start
 #define WHEEL_TEST_DELAY					1000
 
+// the timers that expire in the same tick, one of them removes the other
+#define WHEEL_TEST_PAIR						2
+
 typedef struct WheelTestExpired {
 
 	EventWheel *wheel;
@@ -36,7 +39,18 @@ typedef struct WheelTestExpired {
 	u64 rearm;
 	u64 now;
 
+	// when set, the first timer that is reported removes the other one of the pair: its owner ends the owner of
+	// the other timer, that is released
+	EventTimer *pair[WHEEL_TEST_PAIR];
+
 } WheelTestExpired;
+
+// the timer of the pair that is not the one that was reported
+static EventTimer *wheel_test_pair_other (const WheelTestExpired *expired, const EventTimer *timer) {
+
+	return (expired->pair[0] == timer) ? expired->pair[1] : expired->pair[0];
+
+}
 
 static void wheel_test_expired (EventTimer *timer, void *args) {
 
@@ -49,6 +63,10 @@ static void wheel_test_expired (EventTimer *timer, void *args) {
 	expired->last = timer;
 
 	if (expired->rearm) event_wheel_add (expired->wheel, timer, expired->now + expired->rearm);
+
+	if (expired->pair[0] && (expired->count == 1)) {
+		event_wheel_remove (expired->wheel, wheel_test_pair_other (expired, timer));
+	}
 
 }
 
@@ -374,6 +392,53 @@ static void test_wheel_rearm_in_callback (void) {
 
 }
 
+// two timers that expire in the same tick, and the owner of the first one that is reported ends the owner of the
+// other one, that removes its timer and is released: the timer that was removed is not reported, although the
+// wheel had taken it out of its slot with the first one. Until the 3.0b-16 it was reported after it was removed
+static void test_wheel_remove_in_callback (void) {
+
+	EventWheel wheel;
+	event_wheel_init (&wheel, WHEEL_TEST_START);
+
+	EventTimer timers[WHEEL_TEST_PAIR];
+	(void) memset (timers, 0, sizeof (timers));
+
+	WheelTestExpired expired = wheel_test_expired_create (&wheel);
+	for (unsigned int idx = 0; idx < WHEEL_TEST_PAIR; idx++) {
+		expired.pair[idx] = &timers[idx];
+
+		event_wheel_add (&wheel, &timers[idx], WHEEL_TEST_START + WHEEL_TEST_DELAY);
+	}
+
+	test_check_unsigned_eq (
+		event_wheel_advance (
+			&wheel, WHEEL_TEST_START + WHEEL_TEST_DELAY + EVENT_WHEEL_TICK, wheel_test_expired, &expired
+		), 1, NULL
+	);
+
+	test_check_unsigned_eq (expired.count, 1, NULL);
+
+	for (unsigned int idx = 0; idx < WHEEL_TEST_PAIR; idx++) test_check_false (timers[idx].armed);
+
+	test_check_unsigned_eq (wheel.armed, 0, NULL);
+
+	// the timer that was removed can be armed again, and it expires once
+	EventTimer *removed = wheel_test_pair_other (&expired, expired.last);
+
+	expired.pair[0] = NULL;
+	expired.pair[1] = NULL;
+
+	const u64 now = WHEEL_TEST_START + WHEEL_TEST_DELAY + EVENT_WHEEL_TICK;
+	event_wheel_add (&wheel, removed, now + WHEEL_TEST_DELAY);
+
+	test_check_unsigned_eq (
+		event_wheel_advance (&wheel, now + WHEEL_TEST_DELAY + EVENT_WHEEL_TICK, wheel_test_expired, &expired), 1, NULL
+	);
+
+	test_check_ptr_eq (expired.last, removed);
+
+}
+
 // the wait of a loop: nothing without timers, the rest of the tick with them
 static void test_wheel_next (void) {
 
@@ -425,6 +490,7 @@ void events_tests_wheel (void) {
 	test_run (test_wheel_longer_than_a_turn);
 	test_run (test_wheel_long_jump);
 	test_run (test_wheel_rearm_in_callback);
+	test_run (test_wheel_remove_in_callback);
 	test_run (test_wheel_next);
 	test_run (test_wheel_clock);
 
