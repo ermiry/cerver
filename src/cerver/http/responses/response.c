@@ -37,6 +37,7 @@
 #include "cerver/http/headers/buffer.h"
 #include "cerver/http/headers/fields.h"
 #include "cerver/http/http2/internal.h"
+#include "cerver/http/http2/priority.h"
 #include "cerver/http/json/json.h"
 #include "cerver/http/json/value.h"
 #include "cerver/http/requests/content.h"
@@ -56,6 +57,9 @@
 
 // the separators ", " and ": " of the json bodies, as they were written before
 #define HTTP_RESPONSE_JSON_DUMP_FLAGS		0
+
+// the header of the priority of a response (RFC 9218 section 5)
+static const char *http_response_priority_header = { "Priority" };
 
 typedef struct HttpResponseProducer {
 
@@ -434,6 +438,19 @@ const char *http_response_header_get_with_name (
 		) : NULL,
 		value_length
 	);
+
+}
+
+u8 http_response_set_priority (
+	HttpResponse *response, const u8 urgency, const bool incremental
+) {
+
+	const Http2Priority priority = { urgency, incremental };
+
+	char value[HTTP2_PRIORITY_VALUE_SIZE];
+
+	return http2_priority_write (&priority, value, HTTP2_PRIORITY_VALUE_SIZE) ?
+		http_response_header_set_with_name (response, http_response_priority_header, value) : 1;
 
 }
 

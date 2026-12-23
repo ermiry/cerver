@@ -378,6 +378,22 @@ CERVER_EXPORT const char *http_response_header_get_with_name (
 );
 
 /**
+ * @brief Sets the priority of a response with its `priority` header (RFC 9218): in a connection of HTTP/2 it is used
+ * instead of the one of its endpoint and the one that the client asked for. A proxy in front of the cerver can also
+ * use it.
+ *
+ * @param[in,out] response the response
+ * @param[in] urgency the urgency, from 0, the most urgent one, to 7
+ * @param[in] incremental true when the client uses the response as it arrives
+ * @retval 0 the header was set
+ * @retval 1 a NULL response or an urgency out of its range
+ * @since 2.1b-33
+ */
+CERVER_EXPORT u8 http_response_set_priority (
+	HttpResponse *response, const u8 urgency, const bool incremental
+);
+
+/**
  * @brief Sets a header of a response, like http_response_header_set ().
  *
  * @param[in,out] response the response
