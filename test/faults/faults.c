@@ -9,6 +9,8 @@
 #include <pthread.h>
 #include <sys/epoll.h>
 
+#include <cerver/threads/thpool.h>
+
 #include "faults.h"
 
 // the allocators of glibc, exported for the programs that replace malloc ()
@@ -47,6 +49,15 @@ typedef int (*FaultsEpollControl) (int epoll_fd, int operation, int fd, struct e
 
 // what epoll_ctl () returns when it fails
 #define FAULTS_EPOLL_FAILED				(-1)
+
+typedef int (*FaultsThpoolAdd) (Thpool *thpool, void (*work) (void *), void (*reject) (void *), void *args);
+
+// what thpool_add_work_with_reject () returns when it does not take the work, and the time between two looks at the hold
+#define FAULTS_THPOOL_REFUSED			1
+#define FAULTS_THPOOL_NANOSECONDS		1000000
+
+// read and written atomically
+static bool faults_thpool_held = false;
 
 // what poll () returns when it fails
 #define FAULTS_POLL_FAILED				(-1)
@@ -168,6 +179,49 @@ unsigned int faults_sweep (FaultsSweepWork work, void *data) {
 	}
 
 	return runs;
+
+}
+
+void faults_hold_thpool (const bool hold) {
+
+	__atomic_store_n (&faults_thpool_held, hold, __ATOMIC_RELEASE);
+
+}
+
+// the one of libcerver.so, the one after this program
+static FaultsThpoolAdd faults_thpool_add_next (void) {
+
+	static FaultsThpoolAdd next = NULL;
+
+	FaultsThpoolAdd found = __atomic_load_n (&next, __ATOMIC_ACQUIRE);
+	if (!found) {
+		void *symbol = dlsym (RTLD_NEXT, "thpool_add_work_with_reject");
+		(void) memcpy (&found, &symbol, sizeof (FaultsThpoolAdd));
+		__atomic_store_n (&next, found, __ATOMIC_RELEASE);
+	}
+
+	return found;
+
+}
+
+FAULTS_LINKAGE int thpool_add_work_with_reject (
+	Thpool *thpool, void (*work) (void *), void (*reject) (void *), void *args
+) {
+
+	static const struct timespec interval = { 0, FAULTS_THPOOL_NANOSECONDS };
+
+	int result = FAULTS_THPOOL_REFUSED;
+
+	if (faults_fails (FAULTS_FUNCTION_THPOOL, FAULTS_ANY_SIZE)) {
+		while (__atomic_load_n (&faults_thpool_held, __ATOMIC_ACQUIRE)) (void) nanosleep (&interval, NULL);
+	}
+
+	else {
+		FaultsThpoolAdd next = faults_thpool_add_next ();
+		if (next) result = next (thpool, work, reject, args);
+	}
+
+	return result;
 
 }
 
