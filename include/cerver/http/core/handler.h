@@ -174,6 +174,47 @@ typedef enum HttpReceivePause {
 } HttpReceivePause;
 
 /**
+ * @brief Where the bytes of a connection of HTTP/1.1 are, for the handler that reads the body of its request by
+ * pieces: the thread that reads the connection gives its buffer, and the handler parses what the buffer has and
+ * receives more into it while the body lasts.
+ *
+ * @since 2.1b-31
+ */
+typedef struct HttpReceiveSource {
+
+	/** @brief The buffer of the thread that reads the connection, NULL when the receive has none to read into. */
+	char *buffer;
+	/** @brief The bytes that the buffer takes. */
+	size_t size;
+	/** @brief The bytes that the buffer has. */
+	size_t length;
+	/** @brief The bytes of the buffer that were parsed. */
+	size_t position;
+
+	/** @brief The request was given to its handler with its headers, before its body. */
+	bool dispatched;
+	/** @brief The handler received more bytes into the buffer: what is left in it starts at the position. */
+	bool refilled;
+	/** @brief The parser stopped inside the body because the buffer of the reader was full. */
+	bool paused;
+	/** @brief The body ended. */
+	bool ended;
+
+	/** @brief The part of a piece of the body that did not fit in the buffer of the reader, inside the buffer. */
+	const char *carry;
+	/** @brief The bytes of the carry. */
+	size_t carry_length;
+
+	/** @brief Where the piece that is being read is copied. */
+	char *target;
+	/** @brief The bytes that the target takes. */
+	size_t target_size;
+	/** @brief The bytes that were copied to the target. */
+	size_t target_length;
+
+} HttpReceiveSource;
+
+/**
  * @brief What the parts of HTTP need to know of a request to handle it, set by the parser of its protocol when
  * its head is complete, so they do not read that parser.
  *
@@ -466,6 +507,13 @@ struct _HttpReceive {
 	 * @since 2.1b-31
 	 */
 	int body_error;
+	/**
+	 * @brief Where the handler of a request of HTTP/1.1 reads the body that it asked for by pieces; its buffer is
+	 * a value of the connection, the rest is of each request.
+	 *
+	 * @since 2.1b-31
+	 */
+	HttpReceiveSource source;
 
 	/**
 	 * @brief What the request says of itself, set when its head is complete; a value of each request.

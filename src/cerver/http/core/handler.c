@@ -210,6 +210,19 @@ static void http_receive_request_init (HttpReceive *http_receive) {
 	http_receive->body_streaming = false;
 	http_receive->body_error = 0;
 
+	// the buffer of the source stays with its connection
+	http_receive->source.length = 0;
+	http_receive->source.position = 0;
+	http_receive->source.dispatched = false;
+	http_receive->source.refilled = false;
+	http_receive->source.paused = false;
+	http_receive->source.ended = false;
+	http_receive->source.carry = NULL;
+	http_receive->source.carry_length = 0;
+	http_receive->source.target = NULL;
+	http_receive->source.target_size = 0;
+	http_receive->source.target_length = 0;
+
 	http_receive->protocol_length = 0;
 	http_receive->protocol_other = false;
 
@@ -312,6 +325,9 @@ static void http_receive_init (HttpReceive *http_receive) {
 
 		http_headers_init (&http_receive->trailers);
 		http_receive->trailers_dropped = false;
+
+		http_receive->source.buffer = NULL;
+		http_receive->source.size = 0;
 
 		http_receive_request_init (http_receive);
 	}
@@ -1955,6 +1971,20 @@ static bool http_receive_authorize_is_deferred (const HttpReceive *http_receive)
 
 }
 
+// the handler of the request reads its body by pieces: its endpoint asked for it, a body follows, and the
+// connection has a thread of its own that can wait for the body and a buffer to receive it into
+// (the request of an event loop and the one of a stream of HTTP/2 do not come here for their body)
+static bool http_receive_body_streams (const HttpReceive *http_receive) {
+
+	const HttpEndpoint *endpoint = http_receive->endpoint;
+
+	return endpoint && endpoint->resolved.body_streaming
+		&& !http_receive->connection && !http_receive->http2
+		&& http_receive->source.buffer && http_receive->source.size
+		&& http_receive_has_body (http_receive);
+
+}
+
 // the url and the headers are complete (each header was saved with its value):
 // the route is selected and the request is authenticated before its body is received,
 // so the files of a rejected request are never saved
@@ -1990,7 +2020,21 @@ static int http_receive_handle_headers_completed (llhttp_t *parser) {
 		return HPE_PAUSED;
 	}
 
-	return http_receive_headers_authorize (http_receive);
+	const int authorized = http_receive_headers_authorize (http_receive);
+
+	// a handler that reads the body by pieces gets its request now: the parser stops before the body,
+	// and the handler makes it go on with what it reads
+	if (!authorized && http_receive_body_streams (http_receive)) {
+		http_receive->body_streaming = true;
+
+		http_receive_parser_settings (http_receive)->on_body = http_receive_handle_body_piece;
+
+		http_receive->pause = HTTP_RECEIVE_PAUSE_HEADERS;
+
+		return HPE_PAUSED;
+	}
+
+	return authorized;
 
 }
 
@@ -2520,16 +2564,23 @@ static int http_receive_handle_message_completed (llhttp_t *parser) {
 
 	HttpReceive *http_receive = (HttpReceive *) parser->data;
 
+	// the trailers of a chunked body are all there
+	if (!http_receive->trailers_dropped && http_headers_get (&http_receive->trailers, 0)) {
+		http_receive->request->trailers = &http_receive->trailers;
+	}
+
+	// the handler of the request already runs, it read its body by pieces to this end
+	if (http_receive->source.dispatched) {
+		http_receive->source.ended = true;
+
+		return HPE_PAUSED;
+	}
+
 	http_receive->receive_status = HTTP_RECEIVE_STATUS_COMPLETED;
 	http_receive->stage = HTTP_STAGE_HANDLER;
 
 	// the parser knows it for sure now that the message is complete
 	http_receive->message.keep_alive = llhttp_should_keep_alive (parser) ? true : false;
-
-	// the trailers of a chunked body are all there
-	if (!http_receive->trailers_dropped && http_headers_get (&http_receive->trailers, 0)) {
-		http_receive->request->trailers = &http_receive->trailers;
-	}
 
 	http_receive_keep_alive_decide (http_receive);
 
@@ -2732,6 +2783,35 @@ void http_receive_resume (HttpReceive *http_receive) {
 
 }
 
+// the request of a handler that reads its body by pieces is handled with its headers: the handler parses the
+// body from the buffer of the connection, where it also receives what is still to come, and when it is done the
+// bytes that are left in the buffer are the ones of the next request
+static void http_receive_handle_streamed (
+	HttpReceive *http_receive, const size_t length, char *packet_buffer, const size_t n_parsed
+) {
+
+	HttpReceiveSource *source = &http_receive->source;
+
+	// the bytes that were handled can start after the ones of a request before this one
+	const size_t offset = (size_t) (packet_buffer - source->buffer);
+
+	source->length = offset + length;
+	source->position = offset + n_parsed;
+	source->dispatched = true;
+
+	http_receive->pause = HTTP_RECEIVE_PAUSE_NONE;
+
+	// what the client asked for its connection is known with the headers
+	http_receive_message_complete (http_receive);
+
+	http_receive->unparsed = source->length - source->position;
+
+	// a body that its handler did not read to its end leaves bytes that are not a request: the connection is
+	// closed, after reading for a while what its client is still sending
+	if (!http_receive_keeps_connection (http_receive)) http_receive_close (http_receive, !source->ended);
+
+}
+
 void http_receive_handle (
 	HttpReceive *http_receive,
 	ssize_t rc, char *packet_buffer
@@ -2750,6 +2830,12 @@ void http_receive_handle (
 		// the bytes after it (a pipelined request) were not parsed
 		case HPE_PAUSED:
 		case HPE_PAUSED_UPGRADE:
+			// the parser stopped after the headers of a request whose handler reads its body by pieces
+			if (http_receive->body_streaming && (http_receive->pause == HTTP_RECEIVE_PAUSE_HEADERS)) {
+				http_receive_handle_streamed (http_receive, (size_t) rc, packet_buffer, n_parsed);
+				break;
+			}
+
 			http_receive->unparsed = (size_t) rc - n_parsed;
 
 			// the connection belongs to its WebSocket now, with the bytes that followed the request

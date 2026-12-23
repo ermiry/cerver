@@ -2579,6 +2579,12 @@ static void http_response_message_extra (
 		((HttpReceive *) http_receive)->keep_alive = false;
 	}
 
+	// the handler answers before it read the body of its request to its end: what is left of the body in the
+	// connection of HTTP/1.1 is not a request, so the connection is closed after the response
+	if (http_receive->source.dispatched && !http_receive->source.ended) {
+		((HttpReceive *) http_receive)->keep_alive = false;
+	}
+
 	if (message->compressed) http_response_extra_compression (message);
 
 	if (message->etag_length && !message->etag_in_header) {

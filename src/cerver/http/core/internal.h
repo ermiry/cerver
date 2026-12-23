@@ -745,6 +745,23 @@ CERVER_HIDDEN HttpReceiveVerdict http_receive_body_count (HttpReceive *http_rece
 
 /**
  * @internal
+ * @brief The callback of the parser for the pieces of the body of a request whose handler reads it by pieces:
+ * they are copied to the buffer of the read that is waiting (HttpReceive::source), what does not fit stays for
+ * the next one, and the parser stops when the reader has what it asked for. A body over its limit sets the error
+ * of the body and stops the parser, without a response.
+ *
+ * @param[in] parser the parser, its data is the receive
+ * @param[in] at the piece
+ * @param[in] length the bytes of the piece
+ * @return 0, or HPE_PAUSED to stop the parser
+ * @since 2.1b-31
+ */
+CERVER_HIDDEN int http_receive_handle_body_piece (
+	llhttp_t *parser, const char *at, size_t length
+);
+
+/**
+ * @internal
  * @brief Adds bytes to the body that the request keeps for its handler, that it creates with the first ones.
  * They are not counted against the limit of the body, that is http_receive_body_count ().
  *
