@@ -275,7 +275,8 @@ static u8 file_receive_internal (
 		(void) close (pipefds[0]);
 		(void) close (pipefds[1]);
 
-		if (!len) retval = 0;
+		// a chunk that was received and not written, also the last one, is not a file that was saved
+		if (!failed && !len) retval = 0;
 	}
 
 	return retval;
