@@ -5227,6 +5227,21 @@ static void test_receive_loop_accept_ended_stopped (Cerver *cerver) {
 // one connection more than the ones that can wait in a loop at the limit of its cerver
 #define TEST_RECEIVE_HELD_OVERFLOW				(EVENT_LOOP_ACCEPT_BATCH + 1)
 
+// the times that places are freed in a loop at its limit, the places each time, the clients that wait in its
+// main socket at first (less than the ones that its socket keeps) and all the ones that it gets
+#define TEST_RECEIVE_TURNS						3
+#define TEST_RECEIVE_TURN_PLACES				2
+#define TEST_RECEIVE_TURN_FIRST					4
+#define TEST_RECEIVE_TURN_CLIENTS				(TEST_RECEIVE_TURN_FIRST + (TEST_RECEIVE_TURNS * TEST_RECEIVE_TURN_PLACES))
+
+// more than one pause that ends without a place before the first one is freed
+#define TEST_RECEIVE_TURN_PAUSES				2
+
+// the sockets of a loop whose listeners take turns: the main one first, then the one that was added, then more
+#define TEST_RECEIVE_TURN_ADDED					1
+#define TEST_RECEIVE_TURN_PAIR					2
+#define TEST_RECEIVE_TURN_SOCKETS				4
+
 // the connections that have bytes when their loop falls behind: more than the sockets that a wait of the backend
 // of epoll reports, and many times what a look of the one of io_uring can give
 #define TEST_RECEIVE_LATE_BATCH					(EVENT_BACKEND_EVENTS + (EVENT_BACKEND_EVENTS >> 2))
@@ -6035,6 +6050,242 @@ static void test_receive_loop_accept_held_listeners (Cerver *cerver) {
 
 }
 
+// a loop at the limit of connections of its cerver, with clients that always wait in its main socket and one
+// that waits in the socket of the listener that was added. Each time that places are freed the loop accepts
+// again from its sockets, and the first one that it asks takes them: with epoll the first connection that does
+// not fit stops the accept of them all, before the backend takes from the other socket. The loop asks first a
+// different socket each time, so the client of the listener that was added gets its place, also while the main
+// socket always has more clients
+static void test_receive_loop_accept_turn_listeners (Cerver *cerver) {
+
+	current_case = "loop: the socket that the loop asks first when places are freed, with two listeners";
+	current_mode = "whole";
+
+	const unsigned int max_connections = cerver->max_connections;
+
+	test_receive_listener_add (cerver);
+
+	test_receive_kept_start (cerver, TEST_RECEIVE_MANUAL_JOBS);
+
+	if (receive_loop->backend->type == CERVER_EVENTS_BACKEND_EPOLL) {
+		struct sockaddr_in main_address;
+		const int main_fd = test_receive_accept_listen (&main_address);
+		test_check_unsigned_eq (event_loop_listen (receive_loop, main_fd, false, CERVER_LISTENER_MAIN), 0, NULL);
+
+		struct sockaddr_in added_address;
+		const int added_fd = test_receive_accept_listen (&added_address);
+		test_check_unsigned_eq (event_loop_listen (receive_loop, added_fd, false, receive_added_listener), 0, NULL);
+
+		// the only connection that the cerver can have is being handled, it is not idle
+		int server_fd = -1;
+		const int client_fd = test_receive_manual_client (&server_fd);
+		cerver->max_connections = 1;
+
+		int main_client_fds[TEST_RECEIVE_TURN_CLIENTS];
+		unsigned int main_clients = 0;
+
+		// the two sockets have clients before the loop looks at them, the main one first: one of its clients is
+		// the one that waits in the loop
+		for (unsigned int idx = 0; idx < TEST_RECEIVE_TURN_FIRST; idx++) {
+			main_client_fds[main_clients++] = test_receive_accept_client (&main_address);
+		}
+
+		const int added_client_fd = test_receive_accept_client (&added_address);
+
+		test_receive_loop_step_until (test_receive_loop_held_count, 1);
+		test_check_unsigned_eq (receive_loop->held[0].listener, CERVER_LISTENER_MAIN, NULL);
+
+		// each time two places are freed: one for the connection that waited in the loop, one to accept
+		for (unsigned int turn = 0; turn < TEST_RECEIVE_TURNS; turn++) {
+			for (unsigned int idx = 0; idx < TEST_RECEIVE_TURN_PLACES; idx++) {
+				main_client_fds[main_clients++] = test_receive_accept_client (&main_address);
+			}
+
+			cerver->max_connections += TEST_RECEIVE_TURN_PLACES;
+
+			manual_clock += EVENT_LOOP_ACCEPT_BACKOFF;
+			(void) event_loop_step (receive_loop, 0);
+
+			// the places are taken, and another client of the main socket waits in the loop
+			test_receive_loop_step_until (test_receive_loop_held_count, 1);
+			test_check_unsigned_eq (event_loop_connections (receive_loop), cerver->max_connections, NULL);
+		}
+
+		test_check_unsigned_eq (
+			test_receive_loop_connections_of (receive_added_listener), 1,
+			"the client of the listener that was added never got a place"
+		);
+
+		// the one that still waits in the loop enters, and every client leaves
+		cerver->max_connections = max_connections;
+
+		manual_clock += EVENT_LOOP_ACCEPT_BACKOFF;
+		(void) event_loop_step (receive_loop, 0);
+		test_check_unsigned_eq (receive_loop->n_held, 0, NULL);
+
+		(void) close (added_client_fd);
+		for (unsigned int idx = 0; idx < main_clients; idx++) (void) close (main_client_fds[idx]);
+
+		test_receive_loop_step_until (test_receive_loop_connections_count, 1);
+
+		(void) close (client_fd);
+
+		test_receive_manual_work (0);
+		test_receive_manual_wait_ended ();
+
+		test_receive_loop_listen_end ();
+
+		(void) close (main_fd);
+		(void) close (added_fd);
+	}
+
+	test_receive_kept_end (cerver);
+
+}
+
+// the listeners of the cerver of the tests by the socket of the loop that is of each one: the main one, the one
+// that was added, and the ones that only the turns of more than two sockets use
+static u32 receive_listeners[TEST_RECEIVE_TURN_SOCKETS] = { CERVER_LISTENER_MAIN };
+
+static void test_receive_listeners_add (Cerver *cerver) {
+
+	test_receive_listener_add (cerver);
+
+	receive_listeners[TEST_RECEIVE_TURN_ADDED] = receive_added_listener;
+
+	for (unsigned int idx = TEST_RECEIVE_TURN_ADDED + 1; idx < TEST_RECEIVE_TURN_SOCKETS; idx++) {
+		if (receive_listeners[idx] == CERVER_LISTENER_MAIN) {
+			test_check_unsigned_eq (
+				cerver_listener_add (cerver, NULL, TEST_RECEIVE_PORT_ANY, &receive_listeners[idx]), 0, NULL
+			);
+		}
+	}
+
+}
+
+// the same loop when only one place is freed with each pause: the connection that waited in the loop takes the
+// first one and no socket is asked, and the loop accepts again with the next one. The socket that goes first
+// changes only when the loop did ask its sockets again, not with the pauses that end without asking any, so it
+// is another one each time that the loop accepts, the main one or an added one, and the client of the listener
+// that was added gets its place. It does not depend on the pauses that ended before the first place was freed,
+// and with more listeners each one of them gets its place: the one client of each enters with the turn of its
+// socket, or waiting in the loop when the socket that goes first has no clients left
+static void test_receive_loop_accept_turn_place (
+	Cerver *cerver, const unsigned int pauses, const unsigned int sockets
+) {
+
+	current_case = "loop: the socket that the loop asks first when one place is freed with each pause";
+	current_mode = pauses ? "pauses" : "whole";
+
+	const unsigned int max_connections = cerver->max_connections;
+
+	test_receive_listeners_add (cerver);
+
+	test_receive_kept_start (cerver, TEST_RECEIVE_MANUAL_JOBS);
+
+	if (receive_loop->backend->type == CERVER_EVENTS_BACKEND_EPOLL) {
+		struct sockaddr_in main_address;
+		const int main_fd = test_receive_accept_listen (&main_address);
+		test_check_unsigned_eq (event_loop_listen (receive_loop, main_fd, false, CERVER_LISTENER_MAIN), 0, NULL);
+
+		// the sockets of the listeners that were added, after the main one
+		struct sockaddr_in added_addresses[TEST_RECEIVE_TURN_SOCKETS];
+		int added_fds[TEST_RECEIVE_TURN_SOCKETS];
+		for (unsigned int idx = TEST_RECEIVE_TURN_ADDED; idx < sockets; idx++) {
+			added_fds[idx] = test_receive_accept_listen (&added_addresses[idx]);
+			test_check_unsigned_eq (
+				event_loop_listen (receive_loop, added_fds[idx], false, receive_listeners[idx]), 0, NULL
+			);
+		}
+
+		// the only connection that the cerver can have is being handled, it is not idle
+		int server_fd = -1;
+		const int client_fd = test_receive_manual_client (&server_fd);
+		cerver->max_connections = 1;
+
+		int main_client_fds[TEST_RECEIVE_TURN_CLIENTS];
+		unsigned int main_clients = 0;
+
+		for (unsigned int idx = 0; idx < TEST_RECEIVE_TURN_FIRST; idx++) {
+			main_client_fds[main_clients++] = test_receive_accept_client (&main_address);
+		}
+
+		// a client waits in the socket of each listener that was added
+		int added_client_fds[TEST_RECEIVE_TURN_SOCKETS];
+		for (unsigned int idx = TEST_RECEIVE_TURN_ADDED; idx < sockets; idx++) {
+			added_client_fds[idx] = test_receive_accept_client (&added_addresses[idx]);
+		}
+
+		test_receive_loop_step_until (test_receive_loop_held_count, 1);
+		test_check_unsigned_eq (receive_loop->held[0].listener, CERVER_LISTENER_MAIN, NULL);
+
+		// the pauses that end without a place: nothing enters and no socket is asked
+		for (unsigned int idx = 0; idx < pauses; idx++) {
+			manual_clock += EVENT_LOOP_ACCEPT_BACKOFF;
+			(void) event_loop_step (receive_loop, 0);
+
+			test_check_unsigned_eq (receive_loop->n_held, 1, NULL);
+		}
+
+		for (unsigned int turn = 0; turn < TEST_RECEIVE_TURNS; turn++) {
+			// a place for the connection that waited in the loop: the cerver is at its limit again
+			main_client_fds[main_clients++] = test_receive_accept_client (&main_address);
+
+			cerver->max_connections += 1;
+
+			manual_clock += EVENT_LOOP_ACCEPT_BACKOFF;
+			(void) event_loop_step (receive_loop, 0);
+
+			test_check_unsigned_eq (receive_loop->n_held, 0, NULL);
+			test_check_unsigned_eq (event_loop_connections (receive_loop), cerver->max_connections, NULL);
+
+			// a place to accept: the socket that goes first takes it, and the next client that the loop finds waits
+			main_client_fds[main_clients++] = test_receive_accept_client (&main_address);
+
+			cerver->max_connections += 1;
+
+			manual_clock += EVENT_LOOP_ACCEPT_BACKOFF;
+			(void) event_loop_step (receive_loop, 0);
+
+			test_receive_loop_step_until (test_receive_loop_held_count, 1);
+			test_check_unsigned_eq (event_loop_connections (receive_loop), cerver->max_connections, NULL);
+		}
+
+		// the one that still waits in the loop enters
+		cerver->max_connections = max_connections;
+
+		manual_clock += EVENT_LOOP_ACCEPT_BACKOFF;
+		(void) event_loop_step (receive_loop, 0);
+		test_check_unsigned_eq (receive_loop->n_held, 0, NULL);
+
+		for (unsigned int idx = TEST_RECEIVE_TURN_ADDED; idx < sockets; idx++) {
+			test_check_unsigned_eq (
+				test_receive_loop_connections_of (receive_listeners[idx]), 1,
+				"the client of a listener that was added never got a place"
+			);
+		}
+
+		// every client leaves
+		for (unsigned int idx = TEST_RECEIVE_TURN_ADDED; idx < sockets; idx++) (void) close (added_client_fds[idx]);
+		for (unsigned int idx = 0; idx < main_clients; idx++) (void) close (main_client_fds[idx]);
+
+		test_receive_loop_step_until (test_receive_loop_connections_count, 1);
+
+		(void) close (client_fd);
+
+		test_receive_manual_work (0);
+		test_receive_manual_wait_ended ();
+
+		test_receive_loop_listen_end ();
+
+		(void) close (main_fd);
+		for (unsigned int idx = TEST_RECEIVE_TURN_ADDED; idx < sockets; idx++) (void) close (added_fds[idx]);
+	}
+
+	test_receive_kept_end (cerver);
+
+}
+
 // the accept of a socket of the loop gives a connection, one step later
 static void test_receive_loop_accept_give (const unsigned int place, const int fd) {
 
@@ -6807,6 +7058,13 @@ static void test_receive_loop_kept (Cerver *cerver) {
 	test_receive_loop_accept_pause_listeners (cerver);
 	test_receive_loop_accept_held_listeners (cerver);
 	test_receive_loop_accept_held_overflow (cerver);
+	test_receive_loop_accept_turn_listeners (cerver);
+	// after the ones that count the places of a loop of two listeners: these add two more to the cerver, for good
+	test_receive_loop_accept_turn_place (cerver, 0, TEST_RECEIVE_TURN_PAIR);
+	test_receive_loop_accept_turn_place (cerver, 1, TEST_RECEIVE_TURN_PAIR);
+	test_receive_loop_accept_turn_place (cerver, TEST_RECEIVE_TURN_PAUSES, TEST_RECEIVE_TURN_PAIR);
+	test_receive_loop_accept_turn_place (cerver, 0, TEST_RECEIVE_TURN_SOCKETS);
+	test_receive_loop_accept_turn_place (cerver, 1, TEST_RECEIVE_TURN_SOCKETS);
 	test_receive_loop_stop_held_listeners (cerver);
 	test_receive_loop_out_of_fds_listeners (cerver);
 	test_receive_loop_accept_error_listeners (cerver);
