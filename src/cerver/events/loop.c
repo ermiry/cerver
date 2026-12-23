@@ -1504,6 +1504,10 @@ static int event_loop_ready_look (EventLoop *loop) {
 		// what the looks gave to the loop goes before the timers too: a request that was completed in one of
 		// them would expire with its response already written
 		handled += event_loop_queue_handle (loop);
+
+		// and the places that the pools freed: a request that waited for one would be answered with 503 at
+		// the end of its wait, with its place free
+		event_loop_parked_retry (loop);
 	}
 
 	return handled;
