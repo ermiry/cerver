@@ -132,6 +132,32 @@ CERVER_HIDDEN unsigned int http_cerver_pools_start (struct _HttpCerver *http_cer
 
 /**
  * @internal
+ * @brief The milliseconds that a handler waits for the body of its request before it looks again at whether the
+ * time that its cerver gave to its connections to end is over: well below the grace that follows that time
+ * (#CERVER_DRAIN_GRACE_TIMEOUT).
+ */
+#define HTTP_CERVER_DRAIN_WAIT_MILLISECONDS			256
+
+/**
+ * @internal
+ * @brief The time that a cerver that stops gave to its connections to end is over: the handlers that wait for the
+ * body of their request stop waiting, within #HTTP_CERVER_DRAIN_WAIT_MILLISECONDS.
+ *
+ * @param[in,out] http_cerver the HTTP cerver
+ */
+CERVER_HIDDEN void http_cerver_drain_expire (struct _HttpCerver *http_cerver);
+
+/**
+ * @internal
+ * @brief Whether the time that a cerver that stops gave to its connections to end is over.
+ *
+ * @param[in] http_cerver the HTTP cerver
+ * @return true once http_cerver_drain_expire () was called
+ */
+CERVER_HIDDEN bool http_cerver_drain_is_expired (const struct _HttpCerver *http_cerver);
+
+/**
+ * @internal
  * @brief Drains the named pools of an HTTP cerver, like the cerver drains its thpool (thpool_drain ()); the pools
  * share the deadline.
  *

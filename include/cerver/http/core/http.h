@@ -819,6 +819,15 @@ struct _HttpCerver {
 	 */
 	String *hsts;
 
+	/**
+	 * @brief True once the time that the cerver gave to its connections to end, when it stopped, is over: the
+	 * handlers that still wait for the body of their request are told (http_request_body_read ()); only cerver
+	 * writes it, with atomic operations.
+	 *
+	 * @since 2.1b-31
+	 */
+	bool drain_expired;
+
 };
 
 /** @brief The HTTP data of a web cerver, see struct _HttpCerver. */

@@ -529,8 +529,12 @@ static void cerver_drain (Cerver *cerver) {
 				cerver->info->name, cerver->drain_timeout, CERVER_DRAIN_GRACE_TIMEOUT
 			);
 
-			// the WebSocket connections that did not end are cut
-			if (cerver->type == CERVER_TYPE_WEB) cerver_drain_web_sockets (cerver, true);
+			// the WebSocket connections that did not end are cut, and the handlers that still wait for the body
+			// of their request stop waiting
+			if (cerver->type == CERVER_TYPE_WEB) {
+				cerver_drain_web_sockets (cerver, true);
+				http_cerver_drain_expire ((HttpCerver *) cerver->cerver_data);
+			}
 
 			cerver->drained = cerver_drain_wait (cerver, (time_t) CERVER_DRAIN_GRACE_TIMEOUT);
 		}
