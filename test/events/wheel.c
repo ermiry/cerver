@@ -466,6 +466,42 @@ static void test_wheel_next (void) {
 
 }
 
+// a wheel can expire a timer when it has one armed and the time of its next tick came: without timers, or in
+// the tick that it already went through, moving it expires nothing
+static void test_wheel_is_due (void) {
+
+	EventWheel wheel;
+	event_wheel_init (&wheel, WHEEL_TEST_START);
+
+	EventTimer timer;
+	(void) memset (&timer, 0, sizeof (EventTimer));
+
+	test_check_false (event_wheel_is_due (NULL, WHEEL_TEST_START + WHEEL_TEST_TURN));
+
+	// without timers, also when it is late
+	test_check_false (event_wheel_is_due (&wheel, WHEEL_TEST_START + WHEEL_TEST_TURN));
+
+	event_wheel_add (&wheel, &timer, WHEEL_TEST_START + WHEEL_TEST_DELAY);
+
+	// in its tick, and in its last millisecond
+	const u64 tick_end = ((WHEEL_TEST_START / EVENT_WHEEL_TICK) + 1) * EVENT_WHEEL_TICK;
+
+	test_check_false (event_wheel_is_due (&wheel, WHEEL_TEST_START));
+	test_check_false (event_wheel_is_due (&wheel, tick_end - 1));
+
+	// its next tick came, although the timer does not expire in it
+	test_check_true (event_wheel_is_due (&wheel, tick_end));
+
+	// the wheel went through that tick: it is not due until the next one
+	test_check_unsigned_eq (event_wheel_advance (&wheel, tick_end, NULL, NULL), 0, NULL);
+	test_check_false (event_wheel_is_due (&wheel, tick_end));
+	test_check_true (event_wheel_is_due (&wheel, tick_end + EVENT_WHEEL_TICK));
+
+	event_wheel_remove (&wheel, &timer);
+	test_check_false (event_wheel_is_due (&wheel, tick_end + EVENT_WHEEL_TICK));
+
+}
+
 // the clock never goes back
 static void test_wheel_clock (void) {
 
@@ -492,6 +528,7 @@ void events_tests_wheel (void) {
 	test_run (test_wheel_rearm_in_callback);
 	test_run (test_wheel_remove_in_callback);
 	test_run (test_wheel_next);
+	test_run (test_wheel_is_due);
 	test_run (test_wheel_clock);
 
 	(void) printf ("Done!\n");
