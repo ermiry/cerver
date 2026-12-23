@@ -1,5 +1,6 @@
 /**
- * @file cerver/http/websockets/text.h
+ * @file http/websockets/text.h
+ * @internal
  * @brief The incremental UTF-8 validation of the text messages (RFC 3629).
  */
 
@@ -48,7 +49,7 @@ typedef struct CerverHttpWebSocketText {
  *
  * @param[out] text the state, it can be NULL
  */
-CERVER_PUBLIC void cerver_http_web_socket_text_init (CerverHttpWebSocketText *text);
+CERVER_PRIVATE void cerver_http_web_socket_text_init (CerverHttpWebSocketText *text);
 
 /**
  * @brief Validates the next bytes of a text; a code point can continue in the next call.
@@ -59,7 +60,7 @@ CERVER_PUBLIC void cerver_http_web_socket_text_init (CerverHttpWebSocketText *te
  * @return false at the first byte that can not be part of valid UTF-8 (so a text fails as soon as it can not be
  * completed), or for a NULL argument
  */
-CERVER_PUBLIC bool cerver_http_web_socket_text_validate (
+CERVER_PRIVATE bool cerver_http_web_socket_text_validate (
 	CerverHttpWebSocketText *text, const void *data, const size_t size
 );
 
@@ -69,7 +70,7 @@ CERVER_PUBLIC bool cerver_http_web_socket_text_validate (
  * @param[in] text the state
  * @return true when no code point is waiting for its continuation bytes; false for a NULL state
  */
-CERVER_PUBLIC bool cerver_http_web_socket_text_complete (const CerverHttpWebSocketText *text);
+CERVER_PRIVATE bool cerver_http_web_socket_text_complete (const CerverHttpWebSocketText *text);
 
 /**
  * @brief Returns whether some bytes are a whole valid UTF-8 text.
@@ -78,7 +79,7 @@ CERVER_PUBLIC bool cerver_http_web_socket_text_complete (const CerverHttpWebSock
  * @param[in] size the number of bytes
  * @return true when they are valid and complete
  */
-CERVER_PUBLIC bool cerver_http_web_socket_text_check (const void *data, const size_t size);
+CERVER_PRIVATE bool cerver_http_web_socket_text_check (const void *data, const size_t size);
 
 /** @} */
 

@@ -335,7 +335,10 @@ static bool cerver_http_web_socket_deflate_parse_bits (const char *value, u8 *bi
 		valid = true;
 		for (size_t i = 0; i < length; i++) {
 			if (!isdigit ((unsigned char) value[i])) valid = false;
-			else number = (number * CERVER_HTTP_WEB_SOCKET_DEFLATE_DECIMAL_BASE) + (unsigned int) (value[i] - cerver_http_web_socket_deflate_zero);
+			else {
+				number = (number * CERVER_HTTP_WEB_SOCKET_DEFLATE_DECIMAL_BASE)
+					+ (unsigned int) (value[i] - cerver_http_web_socket_deflate_zero);
+			}
 		}
 
 		valid = valid && (value[0] != cerver_http_web_socket_deflate_zero)
@@ -768,7 +771,10 @@ static bool cerver_http_web_socket_deflate_append_parameter (
 
 	char parameter[CERVER_HTTP_WEB_SOCKET_DEFLATE_TOKEN_SIZE];
 	const int written = with_bits ?
-		snprintf (parameter, CERVER_HTTP_WEB_SOCKET_DEFLATE_TOKEN_SIZE, CERVER_HTTP_WEB_SOCKET_DEFLATE_BITS_FORMAT, name, (unsigned int) bits) :
+		snprintf (
+			parameter, CERVER_HTTP_WEB_SOCKET_DEFLATE_TOKEN_SIZE,
+			CERVER_HTTP_WEB_SOCKET_DEFLATE_BITS_FORMAT, name, (unsigned int) bits
+		) :
 		snprintf (parameter, CERVER_HTTP_WEB_SOCKET_DEFLATE_TOKEN_SIZE, CERVER_HTTP_WEB_SOCKET_DEFLATE_PARAMETER_FORMAT, name);
 
 	return (written > 0) && (written < CERVER_HTTP_WEB_SOCKET_DEFLATE_TOKEN_SIZE)

@@ -13,7 +13,7 @@
 #define CERVER_HTTP_WEB_SOCKET_MESSAGE_BITS_PER_BYTE		8
 
 // a method returned this to stop the parser
-#define CERVER_HTTP_WEB_SOCKET_MESSAGE_STOP				1
+#define CERVER_HTTP_WEB_SOCKET_MESSAGE_STOP					1
 
 // the payload of an empty message is never NULL, so a copy of its 0 bytes is valid
 static const u8 cerver_http_web_socket_message_empty[1] = { 0 };
@@ -410,6 +410,13 @@ static int cerver_http_web_socket_receiver_on_frame_end (
 		stop = cerver_http_web_socket_receiver_message_end (receiver);
 	}
 
+	// the frame is whole: its owner goes on with the bytes that follow it
+	if (!stop && receiver->yield) {
+		stop = cerver_http_web_socket_receiver_handled (receiver, CERVER_HTTP_WEB_SOCKET_MESSAGE_STOP);
+	}
+
+	receiver->yield = false;
+
 	return stop;
 
 }
@@ -480,6 +487,8 @@ CerverHttpWebSocketReceiveResult cerver_http_web_socket_receiver_execute (
 		if (receiver->result == CERVER_HTTP_WEB_SOCKET_RECEIVE_STOPPED) {
 			receiver->result = CERVER_HTTP_WEB_SOCKET_RECEIVE_CONTINUE;
 		}
+
+		receiver->yield = false;
 
 		if (receiver->result == CERVER_HTTP_WEB_SOCKET_RECEIVE_CONTINUE) {
 			taken = cerver_http_web_socket_parser_execute (&receiver->parser, data, size);

@@ -25,6 +25,7 @@
 #include "cerver/http/routes/tree.h"
 #include "cerver/http/routes/validator.h"
 #include "cerver/http/security/origin.h"
+#include "cerver/http/websockets/internal.h"
 #include "cerver/http/websockets/settings.h"
 
 #include "cerver/jwt/jwt.h"

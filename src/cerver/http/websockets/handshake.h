@@ -1,5 +1,6 @@
 /**
- * @file cerver/http/websockets/handshake.h
+ * @file http/websockets/handshake.h
+ * @internal
  * @brief The opening handshake of RFC 6455: the keys, the accept and the tokens of the headers.
  */
 
@@ -27,10 +28,10 @@
 #define CERVER_HTTP_WEB_SOCKET_UPGRADE_TOKEN				"websocket"
 
 /** @brief The token of the Connection header. */
-#define CERVER_HTTP_WEB_SOCKET_CONNECTION_TOKEN			"Upgrade"
+#define CERVER_HTTP_WEB_SOCKET_CONNECTION_TOKEN				"Upgrade"
 
 /** @brief Appended to the key of the client to compute the accept of the server. */
-#define CERVER_HTTP_WEB_SOCKET_GUID						"258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+#define CERVER_HTTP_WEB_SOCKET_GUID							"258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 
 /** @brief The random bytes of the key of the client. */
 #define CERVER_HTTP_WEB_SOCKET_KEY_BYTES					16
@@ -39,7 +40,7 @@
 #define CERVER_HTTP_WEB_SOCKET_KEY_LENGTH					24
 
 /** @brief The size of a key, with its terminator. */
-#define CERVER_HTTP_WEB_SOCKET_KEY_SIZE					(CERVER_HTTP_WEB_SOCKET_KEY_LENGTH + 1)
+#define CERVER_HTTP_WEB_SOCKET_KEY_SIZE						(CERVER_HTTP_WEB_SOCKET_KEY_LENGTH + 1)
 
 /** @brief The length of the accept: a SHA-1 (20 bytes) in base64. */
 #define CERVER_HTTP_WEB_SOCKET_ACCEPT_LENGTH				28
@@ -59,7 +60,7 @@ extern "C" {
  * @param[in] length the length of the key
  * @return true if it is valid
  */
-CERVER_PUBLIC bool cerver_http_web_socket_key_is_valid (
+CERVER_PRIVATE bool cerver_http_web_socket_key_is_valid (
 	const char *key, const size_t length
 );
 
@@ -69,7 +70,7 @@ CERVER_PUBLIC bool cerver_http_web_socket_key_is_valid (
  * @param[out] key where the key is written, #CERVER_HTTP_WEB_SOCKET_KEY_SIZE bytes
  * @return true on success
  */
-CERVER_PUBLIC bool cerver_http_web_socket_key_generate (char *key);
+CERVER_PRIVATE bool cerver_http_web_socket_key_generate (char *key);
 
 /**
  * @brief Writes the Sec-WebSocket-Accept of a key.
@@ -79,7 +80,7 @@ CERVER_PUBLIC bool cerver_http_web_socket_key_generate (char *key);
  * @param[out] accept where the accept is written, #CERVER_HTTP_WEB_SOCKET_ACCEPT_SIZE bytes
  * @return true on success
  */
-CERVER_PUBLIC bool cerver_http_web_socket_accept_compute (
+CERVER_PRIVATE bool cerver_http_web_socket_accept_compute (
 	const char *key, const size_t length, char *accept
 );
 
@@ -92,7 +93,7 @@ CERVER_PUBLIC bool cerver_http_web_socket_accept_compute (
  * @param[in] token the token
  * @return true if the list has the token
  */
-CERVER_PUBLIC bool cerver_http_web_socket_header_has_token (
+CERVER_PRIVATE bool cerver_http_web_socket_header_has_token (
 	const char *value, const size_t length, const char *token
 );
 
@@ -105,7 +106,7 @@ CERVER_PUBLIC bool cerver_http_web_socket_header_has_token (
  * @param[in] n_protocols the number of subprotocols
  * @return the subprotocol (one of protocols), NULL when there is none
  */
-CERVER_PUBLIC const char *cerver_http_web_socket_protocol_select (
+CERVER_PRIVATE const char *cerver_http_web_socket_protocol_select (
 	const char *offered, const size_t length,
 	const char * const *protocols, const unsigned int n_protocols
 );

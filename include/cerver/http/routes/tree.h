@@ -642,87 +642,17 @@ CERVER_EXPORT void cerver_http_endpoint_set_web_socket (
 );
 
 /**
- * @brief Sets the most bytes of a message (and of each frame); a larger one closes the connection with 1009.
+ * @brief Returns the settings of the WebSocket connections of an endpoint, to set them with the methods of
+ * cerver/http/websockets/settings.h.
+ *
+ * The ones that it does not set are the ones of its groups.
  *
  * @param[in,out] endpoint the endpoint
- * @param[in] max_message the bytes, 0 for #CERVER_HTTP_WEB_SOCKET_DEFAULT_MAX_MESSAGE (the default)
+ * @return the settings, NULL for a NULL endpoint
+ * @since 3.0b-21 (each setting had its own cerver_http_endpoint_set_web_socket_* method)
  */
-CERVER_EXPORT void cerver_http_endpoint_set_web_socket_max_message (
-	CerverHttpEndpoint *endpoint, const size_t max_message
-);
-
-/**
- * @brief Sets the subprotocols of an endpoint, in the order of preference of the server.
- *
- * @param[in,out] endpoint the endpoint
- * @param[in] protocols the subprotocols, copied
- * @param[in] n_protocols the number of subprotocols
- * @retval 0 the subprotocols were set
- * @retval 1 a NULL endpoint or they could not be set (see cerver_http_web_socket_settings_set_protocols ())
- */
-CERVER_EXPORT u8 cerver_http_endpoint_set_web_socket_protocols (
-	CerverHttpEndpoint *endpoint, const char * const *protocols, const unsigned int n_protocols
-);
-
-/**
- * @brief Enables or disables permessage-deflate (RFC 7692) with the default options.
- *
- * @param[in,out] endpoint the endpoint
- * @param[in] compression true to enable it
- */
-CERVER_EXPORT void cerver_http_endpoint_set_web_socket_compression (
-	CerverHttpEndpoint *endpoint, const bool compression
-);
-
-/**
- * @brief Sets the options of permessage-deflate of an endpoint.
- *
- * @param[in,out] endpoint the endpoint
- * @param[in] options the options, copied
- */
-CERVER_EXPORT void cerver_http_endpoint_set_web_socket_compression_options (
-	CerverHttpEndpoint *endpoint, const CerverHttpWebSocketDeflateOptions *options
-);
-
-/**
- * @brief Sets whether the Origin of the upgrade must be in the origins whitelist; 403 if it is not.
- *
- * @param[in,out] endpoint the endpoint
- * @param[in] origin_check true to check it
- */
-CERVER_EXPORT void cerver_http_endpoint_set_web_socket_origin_check (
-	CerverHttpEndpoint *endpoint, const bool origin_check
-);
-
-/**
- * @brief Sets the milliseconds without receiving anything before a ping, and the ones to wait for its pong.
- *
- * @param[in,out] endpoint the endpoint
- * @param[in] ping_interval the milliseconds before a ping, 0 disables them
- * @param[in] pong_timeout the milliseconds to wait for the pong
- */
-CERVER_EXPORT void cerver_http_endpoint_set_web_socket_ping_milliseconds (
-	CerverHttpEndpoint *endpoint, const unsigned int ping_interval, const unsigned int pong_timeout
-);
-
-/**
- * @brief Sets the milliseconds that the closing handshake waits for the peer.
- *
- * @param[in,out] endpoint the endpoint
- * @param[in] close_timeout the milliseconds
- */
-CERVER_EXPORT void cerver_http_endpoint_set_web_socket_close_timeout_milliseconds (
-	CerverHttpEndpoint *endpoint, const unsigned int close_timeout
-);
-
-/**
- * @brief Sets the milliseconds of each send of a WebSocket connection.
- *
- * @param[in,out] endpoint the endpoint
- * @param[in] send_timeout the milliseconds, 0 uses the send timeout of the HTTP cerver
- */
-CERVER_EXPORT void cerver_http_endpoint_set_web_socket_send_timeout_milliseconds (
-	CerverHttpEndpoint *endpoint, const unsigned int send_timeout
+CERVER_EXPORT CerverHttpWebSocketSettings *cerver_http_endpoint_get_web_socket_settings (
+	CerverHttpEndpoint *endpoint
 );
 
 /** @} */
@@ -1275,87 +1205,17 @@ CERVER_EXPORT void cerver_http_group_set_web_socket (
 );
 
 /**
- * @brief Sets the max message that the WebSocket endpoints of a group inherit.
+ * @brief Returns the settings of the WebSocket connections of a group, to set them with the methods of
+ * cerver/http/websockets/settings.h.
+ *
+ * The WebSocket endpoints of the group and of its subgroups inherit the ones that they do not set.
  *
  * @param[in,out] group the group
- * @param[in] max_message the bytes, 0 for #CERVER_HTTP_WEB_SOCKET_DEFAULT_MAX_MESSAGE
+ * @return the settings, NULL for a NULL group
+ * @since 3.0b-21 (each setting had its own cerver_http_group_set_web_socket_* method)
  */
-CERVER_EXPORT void cerver_http_group_set_web_socket_max_message (
-	CerverHttpGroup *group, const size_t max_message
-);
-
-/**
- * @brief Sets the subprotocols that the WebSocket endpoints of a group inherit.
- *
- * @param[in,out] group the group
- * @param[in] protocols the subprotocols, copied
- * @param[in] n_protocols the number of subprotocols
- * @retval 0 the subprotocols were set
- * @retval 1 a NULL group or they could not be set
- */
-CERVER_EXPORT u8 cerver_http_group_set_web_socket_protocols (
-	CerverHttpGroup *group, const char * const *protocols, const unsigned int n_protocols
-);
-
-/**
- * @brief Enables or disables permessage-deflate with the default options in the WebSocket endpoints of a group.
- *
- * @param[in,out] group the group
- * @param[in] compression true to enable it
- */
-CERVER_EXPORT void cerver_http_group_set_web_socket_compression (
-	CerverHttpGroup *group, const bool compression
-);
-
-/**
- * @brief Sets the options of permessage-deflate that the WebSocket endpoints of a group inherit.
- *
- * @param[in,out] group the group
- * @param[in] options the options, copied
- */
-CERVER_EXPORT void cerver_http_group_set_web_socket_compression_options (
-	CerverHttpGroup *group, const CerverHttpWebSocketDeflateOptions *options
-);
-
-/**
- * @brief Sets the check of the Origin that the WebSocket endpoints of a group inherit.
- *
- * @param[in,out] group the group
- * @param[in] origin_check true to check it
- */
-CERVER_EXPORT void cerver_http_group_set_web_socket_origin_check (
-	CerverHttpGroup *group, const bool origin_check
-);
-
-/**
- * @brief Sets the pings that the WebSocket endpoints of a group inherit.
- *
- * @param[in,out] group the group
- * @param[in] ping_interval the milliseconds before a ping, 0 disables them
- * @param[in] pong_timeout the milliseconds to wait for the pong
- */
-CERVER_EXPORT void cerver_http_group_set_web_socket_ping_milliseconds (
-	CerverHttpGroup *group, const unsigned int ping_interval, const unsigned int pong_timeout
-);
-
-/**
- * @brief Sets the close timeout that the WebSocket endpoints of a group inherit.
- *
- * @param[in,out] group the group
- * @param[in] close_timeout the milliseconds
- */
-CERVER_EXPORT void cerver_http_group_set_web_socket_close_timeout_milliseconds (
-	CerverHttpGroup *group, const unsigned int close_timeout
-);
-
-/**
- * @brief Sets the send timeout that the WebSocket endpoints of a group inherit.
- *
- * @param[in,out] group the group
- * @param[in] send_timeout the milliseconds, 0 uses the send timeout of the HTTP cerver
- */
-CERVER_EXPORT void cerver_http_group_set_web_socket_send_timeout_milliseconds (
-	CerverHttpGroup *group, const unsigned int send_timeout
+CERVER_EXPORT CerverHttpWebSocketSettings *cerver_http_group_get_web_socket_settings (
+	CerverHttpGroup *group
 );
 
 /** @} */

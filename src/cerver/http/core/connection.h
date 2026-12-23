@@ -762,6 +762,22 @@ CERVER_PRIVATE void http_connection_work_dropped (void *connection_ptr);
 
 /**
  * @internal
+ * @brief Returns the dispatcher of the pool that runs the requests of an endpoint in a loop: the handlers of
+ * its WebSockets run there too.
+ *
+ * @param[in] http_cerver the HTTP cerver
+ * @param[in] endpoint the endpoint
+ * @param[in] loop the loop
+ * @param[out] lane the lane of that pool in the loop, set only with a dispatcher
+ * @return the dispatcher, NULL when the requests of the endpoint run in the loop itself
+ */
+CERVER_HIDDEN EventDispatcher *http_connection_pool_dispatcher (
+	const struct _HttpCerver *http_cerver, const struct _HttpEndpoint *endpoint,
+	EventLoop *loop, unsigned int *lane
+);
+
+/**
+ * @internal
  * @brief The name of a state, for the logs and the tests.
  *
  * @param[in] state the state

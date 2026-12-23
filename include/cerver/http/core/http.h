@@ -235,7 +235,7 @@ struct _HttpRouteFileStats;
 struct _HttpReceive;
 struct _HttpResponse;
 
-struct _HttpWebSocketRegistry;
+struct CerverHttpWebSocketRegistry;
 struct CerverHttpWebSocketHandshake;
 
 /**

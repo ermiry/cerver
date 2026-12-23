@@ -961,12 +961,41 @@ typedef struct HttpMetricsWebSocket {
 static const HttpMetricsWebSocket http_metrics_web_socket_counters[] = {
 	{ "cerver_websocket_opened_total", "The WebSocket connections that were opened.", offsetof (CerverHttpWebSocketRegistry, n_opened) },
 	{ "cerver_websocket_closed_total", "The WebSocket connections that ended.", offsetof (CerverHttpWebSocketRegistry, n_closed) },
-	{ "cerver_websocket_messages_received_total", "The messages that the WebSocket connections received.", offsetof (CerverHttpWebSocketRegistry, n_messages_received) },
-	{ "cerver_websocket_messages_sent_total", "The messages that the WebSocket connections sent.", offsetof (CerverHttpWebSocketRegistry, n_messages_sent) },
-	{ "cerver_websocket_received_bytes_total", "The bytes of the messages that were received, after they were decompressed.", offsetof (CerverHttpWebSocketRegistry, n_bytes_received) },
-	{ "cerver_websocket_sent_bytes_total", "The bytes of the messages that were sent, before they were compressed.", offsetof (CerverHttpWebSocketRegistry, n_bytes_sent) },
-	{ "cerver_websocket_failed_sends_total", "The WebSocket connections that failed because a send did not end in time.", offsetof (CerverHttpWebSocketRegistry, n_slow) },
-	{ "cerver_websocket_errors_total", "The WebSocket connections that ended with an error.", offsetof (CerverHttpWebSocketRegistry, n_errors) }
+	{
+		"cerver_websocket_messages_received_total",
+		"The messages that the WebSocket connections received.",
+		offsetof (CerverHttpWebSocketRegistry, n_messages_received)
+	},
+	{
+		"cerver_websocket_messages_sent_total",
+		"The messages that the WebSocket connections sent.",
+		offsetof (CerverHttpWebSocketRegistry, n_messages_sent)
+	},
+	{
+		"cerver_websocket_received_bytes_total",
+		"The bytes of the messages that were received, after they were decompressed.",
+		offsetof (CerverHttpWebSocketRegistry, n_bytes_received)
+	},
+	{
+		"cerver_websocket_sent_bytes_total",
+		"The bytes of the messages that were sent, before they were compressed.",
+		offsetof (CerverHttpWebSocketRegistry, n_bytes_sent)
+	},
+	{
+		"cerver_websocket_failed_sends_total",
+		"The WebSocket connections that failed because a send did not end in time.",
+		offsetof (CerverHttpWebSocketRegistry, n_slow)
+	},
+	{
+		"cerver_websocket_overflows_total",
+		"The messages that the queue of their WebSocket connection did not take.",
+		offsetof (CerverHttpWebSocketRegistry, n_overflows)
+	},
+	{
+		"cerver_websocket_errors_total",
+		"The WebSocket connections that ended with an error.",
+		offsetof (CerverHttpWebSocketRegistry, n_errors)
+	}
 };
 
 #define HTTP_METRICS_WEB_SOCKET_COUNTERS		(sizeof (http_metrics_web_socket_counters) / sizeof (HttpMetricsWebSocket))
@@ -1037,7 +1066,7 @@ static void http_metrics_web_sockets (String *metrics, const HttpCerver *http_ce
 	CerverHttpWebSocketRegistry *registry = http_cerver->web_sockets;
 
 	(void) pthread_mutex_lock (&registry->mutex);
-	const size_t connections = registry->count;
+	const size_t connections = registry->open;
 	(void) pthread_mutex_unlock (&registry->mutex);
 
 	http_metrics_header (

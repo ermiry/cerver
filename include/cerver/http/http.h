@@ -45,13 +45,10 @@
 #include "cerver/http/security/origin.h"
 #include "cerver/http/security/proxy.h"
 #include "cerver/http/websockets/client.h"
+#include "cerver/http/websockets/codes.h"
 #include "cerver/http/websockets/deflate.h"
-#include "cerver/http/websockets/frame.h"
-#include "cerver/http/websockets/handshake.h"
-#include "cerver/http/websockets/message.h"
 #include "cerver/http/websockets/registry.h"
 #include "cerver/http/websockets/settings.h"
-#include "cerver/http/websockets/text.h"
 #include "cerver/http/websockets/websocket.h"
 
 /**

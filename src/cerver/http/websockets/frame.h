@@ -1,6 +1,7 @@
 /**
- * @file cerver/http/websockets/frame.h
- * @brief The frames of RFC 6455: the opcodes, the close codes, the headers, the masks and the incremental parser.
+ * @file http/websockets/frame.h
+ * @internal
+ * @brief The frames of RFC 6455: their errors, their headers, their masks and the incremental parser.
  */
 
 #ifndef _CERVER_HTTP_WEBSOCKETS_FRAME_H_
@@ -12,6 +13,8 @@
 #include "cerver/types/types.h"
 
 #include "cerver/config.h"
+
+#include "cerver/http/websockets/codes.h"
 
 /**
  * @defgroup http_websockets_frame Frames
@@ -29,129 +32,9 @@
 /** @brief The bytes of the mask of a frame. */
 #define CERVER_HTTP_WEB_SOCKET_MASK_SIZE					4
 
-/** @brief The most bytes of the payload of a control frame. */
-#define CERVER_HTTP_WEB_SOCKET_CONTROL_MAX_SIZE			125
-
-/** @brief The bytes of the code of a close frame. */
-#define CERVER_HTTP_WEB_SOCKET_CLOSE_CODE_SIZE				2
-
-/** @brief The most bytes of the reason of a close frame. */
-#define CERVER_HTTP_WEB_SOCKET_CLOSE_REASON_MAX_SIZE		(CERVER_HTTP_WEB_SOCKET_CONTROL_MAX_SIZE - CERVER_HTTP_WEB_SOCKET_CLOSE_CODE_SIZE)
-
 #ifdef __cplusplus
 extern "C" {
 #endif
-
-/**
- * @brief The X-macro table of the opcodes of RFC 6455: the number, the name and the string of each one.
- */
-#define CERVER_HTTP_WEB_SOCKET_OPCODE_MAP(XX)						\
-	XX(0x0,	CONTINUATION,	Continuation)					\
-	XX(0x1,	TEXT,			Text)							\
-	XX(0x2,	BINARY,			Binary)							\
-	XX(0x8,	CLOSE,			Close)							\
-	XX(0x9,	PING,			Ping)							\
-	XX(0xA,	PONG,			Pong)
-
-/**
- * @brief An opcode, one `CERVER_HTTP_WEB_SOCKET_OPCODE_<name>` for each row of #CERVER_HTTP_WEB_SOCKET_OPCODE_MAP.
- */
-typedef enum CerverHttpWebSocketOpcode {
-
-	#define XX(num, name, string) CERVER_HTTP_WEB_SOCKET_OPCODE_##name = num,
-	CERVER_HTTP_WEB_SOCKET_OPCODE_MAP (XX)
-	#undef XX
-
-} CerverHttpWebSocketOpcode;
-
-/**
- * @brief Returns the string of an opcode.
- *
- * @param[in] opcode the opcode
- * @return the string of its row in #CERVER_HTTP_WEB_SOCKET_OPCODE_MAP, or "Undefined" for a reserved opcode; a static
- * string that must not be freed
- */
-CERVER_PUBLIC const char *cerver_http_web_socket_opcode_to_string (
-	const CerverHttpWebSocketOpcode opcode
-);
-
-/**
- * @brief Returns whether an opcode is one of RFC 6455; the others are reserved.
- *
- * @param[in] opcode the opcode
- * @return true for a known opcode
- */
-CERVER_PUBLIC bool cerver_http_web_socket_opcode_is_known (const u8 opcode);
-
-/**
- * @brief Returns whether an opcode is of a control frame: close, ping and pong.
- *
- * @param[in] opcode the opcode
- * @return true for a control opcode
- */
-CERVER_PUBLIC bool cerver_http_web_socket_opcode_is_control (const u8 opcode);
-
-/**
- * @brief The X-macro table of the status codes of a close frame (RFC 6455 section 7.4.1 and the IANA registry):
- * the number, the name, the string and the description of each one.
- */
-#define CERVER_HTTP_WEB_SOCKET_CLOSE_MAP(XX)																			\
-	XX(1000,	NORMAL,					Normal,					The purpose of the connection was fulfilled)	\
-	XX(1001,	GOING_AWAY,				Going Away,				The endpoint is going away)					\
-	XX(1002,	PROTOCOL_ERROR,			Protocol Error,			The endpoint received a protocol error)		\
-	XX(1003,	UNSUPPORTED_DATA,		Unsupported Data,		The endpoint can not accept the type of data)	\
-	XX(1005,	NO_STATUS,				No Status,				The close frame had no status code)			\
-	XX(1006,	ABNORMAL,				Abnormal,				The connection was closed without a close frame)	\
-	XX(1007,	INVALID_PAYLOAD,		Invalid Payload,		The data was not consistent with its type)		\
-	XX(1008,	POLICY_VIOLATION,		Policy Violation,		The message violates a policy)					\
-	XX(1009,	MESSAGE_TOO_BIG,		Message Too Big,		The message is too big to process)				\
-	XX(1010,	MANDATORY_EXTENSION,	Mandatory Extension,	The server did not negotiate an extension)		\
-	XX(1011,	INTERNAL_ERROR,			Internal Error,			The server found an unexpected condition)		\
-	XX(1012,	SERVICE_RESTART,		Service Restart,		The service is restarted)						\
-	XX(1013,	TRY_AGAIN_LATER,		Try Again Later,		The service is overloaded)						\
-	XX(1014,	BAD_GATEWAY,			Bad Gateway,			The gateway received an invalid response)		\
-	XX(1015,	TLS_HANDSHAKE,			TLS Handshake,			The TLS handshake failed)
-
-/**
- * @brief A status code of a close frame, one `CERVER_HTTP_WEB_SOCKET_CLOSE_<name>` for each row of
- * #CERVER_HTTP_WEB_SOCKET_CLOSE_MAP.
- */
-typedef enum CerverHttpWebSocketCloseCode {
-
-	#define XX(num, name, string, description) CERVER_HTTP_WEB_SOCKET_CLOSE_##name = num,
-	CERVER_HTTP_WEB_SOCKET_CLOSE_MAP (XX)
-	#undef XX
-
-} CerverHttpWebSocketCloseCode;
-
-/**
- * @brief Returns the string of a close code.
- *
- * @param[in] code the code
- * @return the string of its row in #CERVER_HTTP_WEB_SOCKET_CLOSE_MAP, or "Undefined" for another code; a static string
- * that must not be freed
- */
-CERVER_PUBLIC const char *cerver_http_web_socket_close_code_to_string (const u16 code);
-
-/**
- * @brief Returns the description of a close code.
- *
- * @param[in] code the code
- * @return the description of its row in #CERVER_HTTP_WEB_SOCKET_CLOSE_MAP, or "Undefined" for another code; a static
- * string that must not be freed
- */
-CERVER_PUBLIC const char *cerver_http_web_socket_close_code_description (const u16 code);
-
-/**
- * @brief Returns whether a code can be sent in a close frame: 1000 to 1003, 1007 to 1014, and 3000 to 4999
- * (registered and private).
- *
- * 1005, 1006 and 1015 only report a close, they are never sent.
- *
- * @param[in] code the code
- * @return true for a code that can be sent
- */
-CERVER_PUBLIC bool cerver_http_web_socket_close_code_is_valid (const u16 code);
 
 /**
  * @brief The X-macro table of the errors of a frame: the number, the name, the string and the description of each
@@ -187,7 +70,7 @@ typedef enum CerverHttpWebSocketFrameError {
  * @return the string of its row in #CERVER_HTTP_WEB_SOCKET_FRAME_ERROR_MAP, or the one of CERVER_HTTP_WEB_SOCKET_FRAME_ERROR_NONE
  * for a value out of the table; a static string that must not be freed
  */
-CERVER_PUBLIC const char *cerver_http_web_socket_frame_error_to_string (
+CERVER_PRIVATE const char *cerver_http_web_socket_frame_error_to_string (
 	const CerverHttpWebSocketFrameError error
 );
 
@@ -198,7 +81,7 @@ CERVER_PUBLIC const char *cerver_http_web_socket_frame_error_to_string (
  * @return the description of its row in #CERVER_HTTP_WEB_SOCKET_FRAME_ERROR_MAP, or the one of
  * CERVER_HTTP_WEB_SOCKET_FRAME_ERROR_NONE for a value out of the table; a static string that must not be freed
  */
-CERVER_PUBLIC const char *cerver_http_web_socket_frame_error_description (
+CERVER_PRIVATE const char *cerver_http_web_socket_frame_error_description (
 	const CerverHttpWebSocketFrameError error
 );
 
@@ -208,21 +91,9 @@ CERVER_PUBLIC const char *cerver_http_web_socket_frame_error_description (
  * @param[in] error the error
  * @return 1009 for a frame that is too big, 1002 for the rest
  */
-CERVER_PUBLIC u16 cerver_http_web_socket_frame_error_close_code (
+CERVER_PRIVATE u16 cerver_http_web_socket_frame_error_close_code (
 	const CerverHttpWebSocketFrameError error
 );
-
-/**
- * @brief The side of a connection: a client masks its frames and a server never does.
- */
-typedef enum CerverHttpWebSocketRole {
-
-	/** @brief The server side, its frames are not masked. */
-	CERVER_HTTP_WEB_SOCKET_ROLE_SERVER = 0,
-	/** @brief The client side, its frames are masked. */
-	CERVER_HTTP_WEB_SOCKET_ROLE_CLIENT = 1
-
-} CerverHttpWebSocketRole;
 
 /**
  * @brief The header of a frame.
@@ -263,7 +134,7 @@ typedef struct CerverHttpWebSocketFrame {
  * @param[in] mask the mask, NULL for a frame without one (of a server)
  * @return the size of the header, 0 for a NULL header
  */
-CERVER_PUBLIC size_t cerver_http_web_socket_frame_header (
+CERVER_PRIVATE size_t cerver_http_web_socket_frame_header (
 	u8 *header,
 	const bool fin, const bool rsv1,
 	const u8 opcode, const u64 length,
@@ -278,7 +149,7 @@ CERVER_PUBLIC size_t cerver_http_web_socket_frame_header (
  * @param[in] mask the mask, #CERVER_HTTP_WEB_SOCKET_MASK_SIZE bytes
  * @param[in] offset where the bytes are from the start of the payload
  */
-CERVER_PUBLIC void cerver_http_web_socket_mask (
+CERVER_PRIVATE void cerver_http_web_socket_mask (
 	u8 *data, const size_t size,
 	const u8 *mask, const u64 offset
 );
@@ -297,7 +168,7 @@ typedef enum CerverHttpWebSocketParserState {
 
 } CerverHttpWebSocketParserState;
 
-struct _HttpWebSocketParser;
+struct _CerverHttpWebSocketParser;
 
 /**
  * @brief The methods of the parser; they return 0 to continue, any other value stops it.
@@ -305,13 +176,13 @@ struct _HttpWebSocketParser;
 typedef struct CerverHttpWebSocketParserSettings {
 
 	/** @brief A header was parsed, before its payload. */
-	int (*on_frame_begin)(struct _HttpWebSocketParser *parser, const CerverHttpWebSocketFrame *frame);
+	int (*on_frame_begin)(struct _CerverHttpWebSocketParser *parser, const CerverHttpWebSocketFrame *frame);
 
 	/** @brief A piece of the payload, already unmasked; a payload can arrive in many pieces. */
-	int (*on_frame_data)(struct _HttpWebSocketParser *parser, u8 *data, size_t size);
+	int (*on_frame_data)(struct _CerverHttpWebSocketParser *parser, u8 *data, size_t size);
 
 	/** @brief The whole payload was received. */
-	int (*on_frame_end)(struct _HttpWebSocketParser *parser, const CerverHttpWebSocketFrame *frame);
+	int (*on_frame_end)(struct _CerverHttpWebSocketParser *parser, const CerverHttpWebSocketFrame *frame);
 
 } CerverHttpWebSocketParserSettings;
 
@@ -319,7 +190,7 @@ typedef struct CerverHttpWebSocketParserSettings {
  * @brief An incremental parser of frames: the bytes of a frame can arrive in many calls, and a call can have many
  * frames.
  */
-typedef struct _HttpWebSocketParser {
+typedef struct _CerverHttpWebSocketParser {
 
 	/** @brief The role of this side: the frames that are parsed are the ones of the other side. */
 	CerverHttpWebSocketRole role;
@@ -366,7 +237,7 @@ typedef struct _HttpWebSocketParser {
  * @param[in] settings the methods, they must live as long as the parser
  * @param[in] data the data of the methods
  */
-CERVER_PUBLIC void cerver_http_web_socket_parser_init (
+CERVER_PRIVATE void cerver_http_web_socket_parser_init (
 	CerverHttpWebSocketParser *parser,
 	const CerverHttpWebSocketRole role, const u64 max_frame,
 	const CerverHttpWebSocketParserSettings *settings, void *data
@@ -384,7 +255,7 @@ CERVER_PUBLIC void cerver_http_web_socket_parser_init (
  * @return the bytes that were parsed: fewer than size when a method stopped it or when a frame was invalid (then
  * the state is CERVER_HTTP_WEB_SOCKET_PARSER_STATE_FAILED and error is set); 0 for a NULL parser or one without settings
  */
-CERVER_PUBLIC size_t cerver_http_web_socket_parser_execute (
+CERVER_PRIVATE size_t cerver_http_web_socket_parser_execute (
 	CerverHttpWebSocketParser *parser, u8 *data, const size_t size
 );
 

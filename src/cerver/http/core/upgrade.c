@@ -201,7 +201,7 @@ static int http_receive_web_socket_reject (
 
 // what the 101 says: its accept, the protocol of the server that the client offered and the compression
 static CerverHttpWebSocketHandshake *http_receive_web_socket_handshake (
-	const HttpRequest *request, const CerverHttpWebSocketSettings *settings
+	const HttpCerver *http_cerver, const HttpRequest *request, const CerverHttpWebSocketSettings *settings
 ) {
 
 	const String *key = request->headers[HTTP_HEADER_SEC_WEBSOCKET_KEY];
@@ -226,8 +226,12 @@ static CerverHttpWebSocketHandshake *http_receive_web_socket_handshake (
 		if (protocol) handshake->protocol = strdup (protocol);
 
 		const String *extensions = request->headers[HTTP_HEADER_SEC_WEBSOCKET_EXTENSIONS];
+		// the compressions of the cerver share its memory, when their endpoint gave them none of their own
+		CerverHttpWebSocketDeflateOptions compression;
+		cerver_http_web_sockets_compression_options (http_cerver, &settings->compression, &compression);
+
 		handshake->compression = extensions && cerver_http_web_socket_deflate_negotiate (
-			extensions->str, extensions->len, &settings->compression, &handshake->deflate
+			extensions->str, extensions->len, &compression, &handshake->deflate
 		);
 	}
 
@@ -264,7 +268,9 @@ static int http_receive_web_socket_prepare (
 	}
 
 	else {
-		http_receive->web_socket = http_receive_web_socket_handshake (request, &endpoint->resolved.web_socket);
+		http_receive->web_socket = http_receive_web_socket_handshake (
+			http_cerver, request, &endpoint->resolved.web_socket
+		);
 		if (!http_receive->web_socket) {
 			cerver_http_web_socket_registry_unreserve (http_cerver->web_sockets);
 			retval = http_receive_reject (http_receive, server_error, HTTP_RECEIVE_STATUS_REJECTED);

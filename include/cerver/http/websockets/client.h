@@ -1,6 +1,6 @@
 /**
  * @file cerver/http/websockets/client.h
- * @brief A WebSocket client: its url, its settings, its connection and its reconnections.
+ * @brief A WebSocket client: it connects to a server, keeps the connection and reconnects, in an event loop.
  */
 
 #ifndef _CERVER_HTTP_WEBSOCKETS_CLIENT_H_
@@ -8,54 +8,47 @@
 
 #include <stdbool.h>
 #include <stddef.h>
-#include <time.h>
 
-#include <pthread.h>
-
-#include "cerver/types/string.h"
 #include "cerver/types/types.h"
-
-#include "cerver/collections/dlist.h"
 
 #include "cerver/config.h"
 
-#include "cerver/network/network.h"
+#include "cerver/events/events.h"
 
-#include "cerver/http/websockets/deflate.h"
-#include "cerver/http/websockets/frame.h"
-#include "cerver/http/websockets/handshake.h"
+#include "cerver/http/websockets/codes.h"
 #include "cerver/http/websockets/settings.h"
 #include "cerver/http/websockets/websocket.h"
 
 /**
  * @defgroup http_websockets_client Client
  * @ingroup http_websockets
- * @brief A client that connects to a WebSocket server and can reconnect.
+ * @brief A client of a WebSocket server, without TLS.
  *
- * The setters take effect in the next connection and ignore a NULL client.
+ * A client has no thread: it lives in an event loop, one of its cerver or the one that every client without a
+ * cerver shares. Its methods run in that loop and must not wait.
  * @{
  */
 
-/** @brief The scheme of the URLs of the client. */
+/** @brief The scheme of the URLs of a client. */
 #define CERVER_HTTP_WEB_SOCKET_CLIENT_SCHEME				"ws://"
 
 /** @brief The scheme of the URLs with TLS, not supported yet. */
-#define CERVER_HTTP_WEB_SOCKET_CLIENT_SECURE_SCHEME		"wss://"
+#define CERVER_HTTP_WEB_SOCKET_CLIENT_SECURE_SCHEME			"wss://"
 
 /** @brief The port of a url without one. */
 #define CERVER_HTTP_WEB_SOCKET_CLIENT_DEFAULT_PORT			80
 
 /** @brief The size of the host of the url. */
-#define CERVER_HTTP_WEB_SOCKET_CLIENT_HOST_SIZE			(1 << 8)
+#define CERVER_HTTP_WEB_SOCKET_CLIENT_HOST_SIZE				(1 << 8)
 
 /** @brief The size of the path (and the query) of the url. */
-#define CERVER_HTTP_WEB_SOCKET_CLIENT_PATH_SIZE			(1 << 11)
+#define CERVER_HTTP_WEB_SOCKET_CLIENT_PATH_SIZE				(1 << 11)
 
 /** @brief The size of each value of the response that is checked. */
 #define CERVER_HTTP_WEB_SOCKET_CLIENT_VALUE_SIZE			(1 << 8)
 
 /** @brief The most bytes of the response of the handshake. */
-#define CERVER_HTTP_WEB_SOCKET_CLIENT_RESPONSE_SIZE		(1 << 13)
+#define CERVER_HTTP_WEB_SOCKET_CLIENT_RESPONSE_SIZE			(1 << 13)
 
 /** @brief The most bytes of the request of the handshake. */
 #define CERVER_HTTP_WEB_SOCKET_CLIENT_REQUEST_SIZE			(1 << 13)
@@ -64,176 +57,129 @@
 #define CERVER_HTTP_WEB_SOCKET_CLIENT_CONNECT_TIMEOUT		((1 << 3) * CERVER_HTTP_WEB_SOCKET_MILLISECONDS_PER_SECOND)
 
 /** @brief The default milliseconds of the handshake. */
-#define CERVER_HTTP_WEB_SOCKET_CLIENT_HANDSHAKE_TIMEOUT	((1 << 3) * CERVER_HTTP_WEB_SOCKET_MILLISECONDS_PER_SECOND)
+#define CERVER_HTTP_WEB_SOCKET_CLIENT_HANDSHAKE_TIMEOUT		((1 << 3) * CERVER_HTTP_WEB_SOCKET_MILLISECONDS_PER_SECOND)
 
 /** @brief The default milliseconds of the first wait between reconnections, doubled after each failure. */
-#define CERVER_HTTP_WEB_SOCKET_CLIENT_RECONNECT_MIN		(1 << 8)
+#define CERVER_HTTP_WEB_SOCKET_CLIENT_RECONNECT_MIN			(1 << 8)
 
 /** @brief The default milliseconds of the longest wait between reconnections. */
-#define CERVER_HTTP_WEB_SOCKET_CLIENT_RECONNECT_MAX		(1 << 15)
+#define CERVER_HTTP_WEB_SOCKET_CLIENT_RECONNECT_MAX			(1 << 15)
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
+struct _Cerver;
+
 /**
- * @brief A WebSocket client: its url, its settings and the connection that it has now.
+ * @brief A WebSocket client.
  *
- * Its fields are not part of the API, the methods of this header are the way to a client.
+ * Its fields are not part of the API.
+ *
+ * @since 3.0b-21 (it was HttpWebSocketClient, with a thread of its own)
  */
-typedef struct _HttpWebSocketClient CerverHttpWebSocketClient;
+typedef struct CerverHttpWebSocketClient CerverHttpWebSocketClient;
+
+/**
+ * @brief Sets the backend of the I/O of the event loop that the clients without a cerver share.
+ *
+ * @param[in] backend the backend, CERVER_EVENTS_BACKEND_AUTO by default: io_uring where it is available
+ * @note It is the one of the loop that the next first client starts: it changes nothing of a loop that runs.
+ * @since 3.0b-21
+ */
+CERVER_EXPORT void cerver_http_web_socket_clients_set_backend (const CerverEventsBackend backend);
 
 /**
  * @brief Creates a client, with the default settings and without reconnections.
  *
- * @return the new client, released with cerver_http_web_socket_client_delete (); NULL if it could not be created
+ * @param[in] cerver a cerver that started, whose event loops run the client; NULL for the event loop that the
+ * clients without a cerver share, that starts with the first one and ends with the last one
+ * @return the new client, NULL if it could not be created or for a cerver without event loops
+ * @since 3.0b-21 (it was http_web_socket_client_create (), without arguments)
  */
-CERVER_EXPORT CerverHttpWebSocketClient *cerver_http_web_socket_client_create (void);
+CERVER_EXPORT CerverHttpWebSocketClient *cerver_http_web_socket_client_create (struct _Cerver *cerver);
 
 /**
- * @brief Closes the connection with 1000, waits for its thread and releases the client.
- *
- * It is the last call of a client, from a thread that is not running one of its methods: a method (on_open,
- * on_message, on_close, on_error) that deletes its client only closes it.
+ * @brief Closes the connection with 1000, waits for it to end and releases the client.
  *
  * @param[in] client the client, it can be NULL
+ * @warning From a method of a WebSocket, or from a thread of an event loop, it does not wait and it does not
+ * release the client: it only closes it, and the client is deleted later from another thread. From a handler
+ * of a pool it waits: it must not be called while every thread of that pool does the same.
+ * @since 3.0b-21 (it was http_web_socket_client_delete ())
  */
 CERVER_EXPORT void cerver_http_web_socket_client_delete (CerverHttpWebSocketClient *client);
 
 /**
  * @brief Sets the url of the server: `ws://host[:port][/path][?query]`, the host can be an IPv6 in brackets.
  *
- * A url that is rejected in any of its parts does not change the client.
- *
  * @param[in,out] client the client
  * @param[in] url the url
  * @retval 0 the url was set
- * @retval 1 a NULL argument or a url that is not valid (wss:// is not supported yet)
+ * @retval 1 a NULL argument, a client that is connected, that connects or that was asked to, or a url that is
+ * not valid: a `wss://` one, a host or a path that does not fit
+ * @since 3.0b-21 (it was http_web_socket_client_set_url ())
  */
 CERVER_EXPORT u8 cerver_http_web_socket_client_set_url (
 	CerverHttpWebSocketClient *client, const char *url
 );
 
 /**
- * @brief Adds a header to the request of the handshake, like an Authorization.
+ * @brief Adds a header to the request of the handshake, like a cookie or an authorization.
  *
  * @param[in,out] client the client
- * @param[in] name the name, a token that is not one of the headers of the handshake
- * @param[in] value the value, without the end of a line
+ * @param[in] name the name, a token
+ * @param[in] value the value, it can not have the end of a line
  * @retval 0 the header was added
- * @retval 1 a NULL argument, a name or a value that is not valid, a header of the handshake, or no memory
+ * @retval 1 a NULL argument, a name or a value that is not valid, or the request has no place for it
+ * @since 3.0b-21 (it was http_web_socket_client_add_header ())
  */
 CERVER_EXPORT u8 cerver_http_web_socket_client_add_header (
 	CerverHttpWebSocketClient *client, const char *name, const char *value
 );
 
 /**
- * @brief Sets the subprotocols that are offered, in order of preference.
+ * @brief Returns the settings of the connections of a client, to set them with the methods of
+ * cerver/http/websockets/settings.h: its handlers, the subprotocols that it offers, its compression, its queue
+ * and its times.
  *
  * @param[in,out] client the client
- * @param[in] protocols the subprotocols, copied
- * @param[in] n_protocols the number of subprotocols, up to #CERVER_HTTP_WEB_SOCKET_MAX_PROTOCOLS
- * @retval 0 the subprotocols were set
- * @retval 1 a NULL client or a list that is not valid (then the settings do not change)
+ * @return the settings, NULL for a NULL client; they are set before the client connects
+ * @since 3.0b-21 (each setting had its own http_web_socket_client_set_* method)
  */
-CERVER_EXPORT u8 cerver_http_web_socket_client_set_protocols (
-	CerverHttpWebSocketClient *client, const char * const *protocols, const unsigned int n_protocols
+CERVER_EXPORT CerverHttpWebSocketSettings *cerver_http_web_socket_client_get_settings (
+	CerverHttpWebSocketClient *client
 );
 
 /**
- * @brief Sets the methods of the connections of the client (on_upgrade is not used).
+ * @brief Sets the data of a client; the previous one is deleted (unless it is the same data).
  *
  * @param[in,out] client the client
- * @param[in] handlers the handlers, copied; NULL changes nothing
+ * @param[in] data the data, the one of each of its connections when it opens (cerver_http_web_socket_get_data ())
+ * @param[in] delete_data releases the data when the client is deleted, NULL to keep it
+ * @since 3.0b-21 (it was http_web_socket_client_set_data (), without delete_data)
  */
-CERVER_EXPORT void cerver_http_web_socket_client_set_handlers (
-	CerverHttpWebSocketClient *client, const CerverHttpWebSocketHandlers *handlers
+CERVER_EXPORT void cerver_http_web_socket_client_set_data (
+	CerverHttpWebSocketClient *client, void *data, void (*delete_data)(void *)
 );
-
-/**
- * @brief Sets the data that every connection of the client has (cerver_http_web_socket_get_data ()), already before the
- * connection exists.
- *
- * @param[in,out] client the client
- * @param[in] data the data, the client does not own it
- */
-CERVER_EXPORT void cerver_http_web_socket_client_set_data (CerverHttpWebSocketClient *client, void *data);
 
 /**
  * @brief Returns the data of a client.
  *
  * @param[in] client the client
- * @return the data, NULL for a NULL client
+ * @return the data, NULL without one
+ * @since 3.0b-21 (it was http_web_socket_client_get_data ())
  */
 CERVER_EXPORT void *cerver_http_web_socket_client_get_data (const CerverHttpWebSocketClient *client);
 
 /**
- * @brief Offers permessage-deflate with the default options, or stops offering it.
+ * @brief Sets the milliseconds of the connect () of each address of the server, and the ones of the handshake.
  *
  * @param[in,out] client the client
- * @param[in] compression true to offer it
- */
-CERVER_EXPORT void cerver_http_web_socket_client_set_compression (
-	CerverHttpWebSocketClient *client, const bool compression
-);
-
-/**
- * @brief Sets the options of permessage-deflate of the client.
- *
- * @param[in,out] client the client
- * @param[in] options the options, copied
- */
-CERVER_EXPORT void cerver_http_web_socket_client_set_compression_options (
-	CerverHttpWebSocketClient *client, const CerverHttpWebSocketDeflateOptions *options
-);
-
-/**
- * @brief Sets the most bytes of a message (and of each frame) that the client receives.
- *
- * @param[in,out] client the client
- * @param[in] max_message the bytes, 0 for #CERVER_HTTP_WEB_SOCKET_DEFAULT_MAX_MESSAGE
- */
-CERVER_EXPORT void cerver_http_web_socket_client_set_max_message (
-	CerverHttpWebSocketClient *client, const size_t max_message
-);
-
-/**
- * @brief Sets the milliseconds without receiving anything before a ping, and the ones to wait for its pong.
- *
- * @param[in,out] client the client
- * @param[in] ping_interval the milliseconds before a ping, 0 disables them
- * @param[in] pong_timeout the milliseconds to wait for the pong
- */
-CERVER_EXPORT void cerver_http_web_socket_client_set_ping_milliseconds (
-	CerverHttpWebSocketClient *client, const unsigned int ping_interval, const unsigned int pong_timeout
-);
-
-/**
- * @brief Sets the milliseconds that the closing handshake waits for the server.
- *
- * @param[in,out] client the client
- * @param[in] close_timeout the milliseconds
- */
-CERVER_EXPORT void cerver_http_web_socket_client_set_close_timeout_milliseconds (
-	CerverHttpWebSocketClient *client, const unsigned int close_timeout
-);
-
-/**
- * @brief Sets the milliseconds of each send of the client.
- *
- * @param[in,out] client the client
- * @param[in] send_timeout the milliseconds
- */
-CERVER_EXPORT void cerver_http_web_socket_client_set_send_timeout_milliseconds (
-	CerverHttpWebSocketClient *client, const unsigned int send_timeout
-);
-
-/**
- * @brief Sets the milliseconds of the connect () of each address and of the handshake.
- *
- * @param[in,out] client the client
- * @param[in] connect_timeout the milliseconds of each connect (), 0 for #CERVER_HTTP_WEB_SOCKET_CLIENT_CONNECT_TIMEOUT
- * @param[in] handshake_timeout the milliseconds of the handshake, 0 for #CERVER_HTTP_WEB_SOCKET_CLIENT_HANDSHAKE_TIMEOUT
+ * @param[in] connect_timeout the milliseconds, 0 for #CERVER_HTTP_WEB_SOCKET_CLIENT_CONNECT_TIMEOUT
+ * @param[in] handshake_timeout the milliseconds, 0 for #CERVER_HTTP_WEB_SOCKET_CLIENT_HANDSHAKE_TIMEOUT
+ * @note They can end up to 256 milliseconds late, like the other times of an event loop.
+ * @since 3.0b-21 (it was http_web_socket_client_set_timeouts_milliseconds ())
  */
 CERVER_EXPORT void cerver_http_web_socket_client_set_timeouts_milliseconds (
 	CerverHttpWebSocketClient *client, const unsigned int connect_timeout, const unsigned int handshake_timeout
@@ -250,6 +196,7 @@ CERVER_EXPORT void cerver_http_web_socket_client_set_timeouts_milliseconds (
  * @param[in] reconnect true to reconnect
  * @param[in] min the first wait, 0 for #CERVER_HTTP_WEB_SOCKET_CLIENT_RECONNECT_MIN
  * @param[in] max the longest wait, a value below min is min
+ * @since 3.0b-21 (it was http_web_socket_client_set_reconnect_milliseconds ())
  */
 CERVER_EXPORT void cerver_http_web_socket_client_set_reconnect_milliseconds (
 	CerverHttpWebSocketClient *client, const bool reconnect,
@@ -257,31 +204,26 @@ CERVER_EXPORT void cerver_http_web_socket_client_set_reconnect_milliseconds (
 );
 
 /**
- * @brief Connects in the current thread and returns after the handshake; the connection runs in its own thread,
- * where every method is called.
+ * @brief Starts to connect, without waiting: the name of the server, its addresses and the handshake go on in the
+ * event loop of the client.
+ *
+ * on_open () tells that the connection opened; on_error () and on_close () that it could not, or that it ended.
  *
  * @param[in,out] client the client
- * @retval 0 the connection is open
- * @retval 1 it failed: on_error and on_close were called (also when the connection opened and its thread could not
- * be created)
+ * @retval 0 the client started to connect
+ * @retval 1 a NULL client, one without a url, one that is already connecting or connected, one whose event
+ * loop ended, or the client of a cerver that is draining
+ * @since 3.0b-21 (it was http_web_socket_client_connect_async (); the http_web_socket_client_connect () that
+ * waited for the handshake is gone)
  */
 CERVER_EXPORT u8 cerver_http_web_socket_client_connect (CerverHttpWebSocketClient *client);
 
 /**
- * @brief Connects in the thread of the connection; the methods report the result.
- *
- * @param[in,out] client the client
- * @retval 0 the thread started
- * @retval 1 a NULL client, a client whose thread is still running, or the thread could not be created
- */
-CERVER_EXPORT u8 cerver_http_web_socket_client_connect_async (CerverHttpWebSocketClient *client);
-
-/**
  * @brief Returns the connection of now, with a reference.
  *
- * @param[in] client the client
- * @return the connection, released with cerver_http_web_socket_release (); NULL between connections
- * @threadsafety Safe from any thread, with the mutex of the client.
+ * @param[in,out] client the client
+ * @return the connection, that the caller releases (cerver_http_web_socket_release ()); NULL without one
+ * @since 3.0b-21 (it was http_web_socket_client_get_web_socket ())
  */
 CERVER_EXPORT CerverHttpWebSocket *cerver_http_web_socket_client_get_web_socket (CerverHttpWebSocketClient *client);
 
@@ -292,10 +234,10 @@ CERVER_EXPORT CerverHttpWebSocket *cerver_http_web_socket_client_get_web_socket 
  * @param[in] type CERVER_HTTP_WEB_SOCKET_OPCODE_TEXT or CERVER_HTTP_WEB_SOCKET_OPCODE_BINARY
  * @param[in] data the payload
  * @param[in] size the bytes of the payload
- * @retval 0 the message was sent
- * @retval 1 there is no connection now, or it was not sent
+ * @return what the send did; CERVER_HTTP_WEB_SOCKET_SEND_CLOSED without a connection
+ * @since 3.0b-21 (it was http_web_socket_client_send (), that returned u8)
  */
-CERVER_EXPORT u8 cerver_http_web_socket_client_send (
+CERVER_EXPORT CerverHttpWebSocketSendResult cerver_http_web_socket_client_send (
 	CerverHttpWebSocketClient *client,
 	const CerverHttpWebSocketOpcode type, const void *data, const size_t size
 );
@@ -306,10 +248,10 @@ CERVER_EXPORT u8 cerver_http_web_socket_client_send (
  * @param[in,out] client the client
  * @param[in] text the text, in UTF-8
  * @param[in] length the bytes of the text
- * @retval 0 the message was sent
- * @retval 1 it was not sent
+ * @return what the send did
+ * @since 3.0b-21 (it was http_web_socket_client_send_text ())
  */
-CERVER_EXPORT u8 cerver_http_web_socket_client_send_text (
+CERVER_EXPORT CerverHttpWebSocketSendResult cerver_http_web_socket_client_send_text (
 	CerverHttpWebSocketClient *client, const char *text, const size_t length
 );
 
@@ -319,44 +261,50 @@ CERVER_EXPORT u8 cerver_http_web_socket_client_send_text (
  * @param[in,out] client the client
  * @param[in] data the payload
  * @param[in] size the bytes of the payload
- * @retval 0 the message was sent
- * @retval 1 it was not sent
+ * @return what the send did
+ * @since 3.0b-21 (it was http_web_socket_client_send_binary ())
  */
-CERVER_EXPORT u8 cerver_http_web_socket_client_send_binary (
+CERVER_EXPORT CerverHttpWebSocketSendResult cerver_http_web_socket_client_send_binary (
 	CerverHttpWebSocketClient *client, const void *data, const size_t size
 );
 
 /**
- * @brief Stops the reconnections and starts the closing handshake of the connection of now.
+ * @brief Stops the reconnections and starts the closing handshake of the connection of now; a client that is
+ * still connecting stops.
  *
  * A close that can not be sent (a code or a reason that is not valid) does not stop the client nor its
  * reconnections.
  *
  * @param[in,out] client the client
- * @param[in] code a code that can be sent
+ * @param[in] code a code that can be sent, or 0 for a close frame without a code
  * @param[in] reason the reason, NULL or up to #CERVER_HTTP_WEB_SOCKET_CLOSE_REASON_MAX_SIZE bytes in UTF-8
- * @retval 0 the client is stopping (and the close frame was sent if it had a connection)
- * @retval 1 a NULL client, a code or a reason that is not valid, or the close frame was not sent
+ * @retval 0 the client is stopping
+ * @retval 1 a NULL client, or a code or a reason that is not valid
+ * @since 3.0b-21 (it was http_web_socket_client_close ())
  */
 CERVER_EXPORT u8 cerver_http_web_socket_client_close (
 	CerverHttpWebSocketClient *client, const u16 code, const char *reason
 );
 
 /**
- * @brief Waits until the thread of the client ends, after a close or without reconnections.
- *
- * A method of the client does not wait: it runs in that thread.
+ * @brief Waits until the client has no connection and will not make another one: after a close, or after a
+ * connection that ended without reconnections.
  *
  * @param[in,out] client the client
- * @threadsafety Two threads can wait at once, only one of them joins the thread.
+ * @retval 0 the client stopped
+ * @retval 1 a NULL client; or the call came from a method of a WebSocket or from a thread of an event loop,
+ * that can not wait: nothing was waited for
+ * @threadsafety Many threads can wait at once.
+ * @since 3.0b-21 (it was http_web_socket_client_wait (), that returned nothing and joined the thread of the client)
  */
-CERVER_EXPORT void cerver_http_web_socket_client_wait (CerverHttpWebSocketClient *client);
+CERVER_EXPORT u8 cerver_http_web_socket_client_wait (CerverHttpWebSocketClient *client);
 
 /**
  * @brief Returns the connections that the client opened.
  *
  * @param[in] client the client
  * @return the number of connections, 0 for a NULL client
+ * @since 3.0b-21 (it was http_web_socket_client_get_connections ())
  */
 CERVER_EXPORT unsigned int cerver_http_web_socket_client_get_connections (const CerverHttpWebSocketClient *client);
 

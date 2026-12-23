@@ -376,7 +376,7 @@ static void cerver_http_admin_handler_web_socket_stats (
 ) {
 
 	CerverHttpWebSocketStats stats;
-	if (!http_cerver_web_socket_get_stats (http_cerver, &stats)) {
+	if (!cerver_http_web_sockets_get_stats (http_cerver, &stats)) {
 		cerver_http_admin_handler_web_socket_values (writer, &stats);
 	}
 

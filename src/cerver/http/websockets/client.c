@@ -1,42 +1,35 @@
 #include <ctype.h>
-#include <errno.h>
 #include <limits.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <time.h>
 
-#include <fcntl.h>
-#include <netinet/in.h>
-#include <netinet/tcp.h>
-#include <poll.h>
+#include <netdb.h>
 #include <pthread.h>
 #include <strings.h>
-#include <sys/eventfd.h>
-#include <sys/socket.h>
-#include <unistd.h>
 
 #include "cerver/types/string.h"
 #include "cerver/types/types.h"
 
 #include "cerver/collections/dlist.h"
 
-#include "cerver/network/network.h"
-#include "cerver/network/socket.h"
+#include "cerver/core/cerver.h"
+
+#include "cerver/events/internal.h"
 
 #include "cerver/http/headers/fields.h"
 #include "cerver/http/parser/head.h"
 #include "cerver/http/parser/parser.h"
 #include "cerver/http/websockets/client.h"
 #include "cerver/http/websockets/deflate.h"
+#include "cerver/http/websockets/events.h"
 #include "cerver/http/websockets/handshake.h"
 #include "cerver/http/websockets/internal.h"
 #include "cerver/http/websockets/settings.h"
 #include "cerver/http/websockets/websocket.h"
 
-#include "cerver/threads/thread.h"
 
 #include "cerver/utils/log.h"
 
@@ -98,20 +91,9 @@ static const char *cerver_http_web_socket_client_extensions_name = { "Sec-WebSoc
 // a fraction of the wait between reconnections is random, so many clients do not come back together
 #define CERVER_HTTP_WEB_SOCKET_CLIENT_JITTER_DIVISOR			4
 
-// the wait between reconnections is doubled after each failure, up to the timeout that a poll () takes
+// the wait between reconnections is doubled after each failure, up to the most milliseconds of a timer
 #define CERVER_HTTP_WEB_SOCKET_CLIENT_BACKOFF_FACTOR			2
 #define CERVER_HTTP_WEB_SOCKET_CLIENT_BACKOFF_LIMIT			((unsigned int) INT_MAX)
-
-// an attempt waits for its socket and for the wake up of a client that is stopping
-#define CERVER_HTTP_WEB_SOCKET_CLIENT_WAIT_FDS					2
-#define CERVER_HTTP_WEB_SOCKET_CLIENT_WAIT_SOCKET				0
-#define CERVER_HTTP_WEB_SOCKET_CLIENT_WAIT_WAKE				1
-
-// the client whose methods run in this thread: its own thread, or the one of its synchronous connect
-// that client can not be waited for nor deleted from here
-static __thread const CerverHttpWebSocketClient *cerver_http_web_socket_client_running = NULL;
-
-#define CERVER_HTTP_WEB_SOCKET_CLIENT_WAKE_VALUE				1
 
 #define CERVER_HTTP_WEB_SOCKET_CLIENT_HOST_FORMAT				"%s"
 
@@ -369,8 +351,12 @@ bool cerver_http_web_socket_client_response_check (
 		response && key && options && compression && parameters
 		&& response->complete && !response->invalid
 		&& (response->status == HTTP_STATUS_SWITCHING_PROTOCOLS)
-		&& cerver_http_web_socket_header_has_token (response->upgrade, strlen (response->upgrade), CERVER_HTTP_WEB_SOCKET_UPGRADE_TOKEN)
-		&& cerver_http_web_socket_header_has_token (response->connection, strlen (response->connection), CERVER_HTTP_WEB_SOCKET_CONNECTION_TOKEN)
+		&& cerver_http_web_socket_header_has_token (
+			response->upgrade, strlen (response->upgrade), CERVER_HTTP_WEB_SOCKET_UPGRADE_TOKEN
+		)
+		&& cerver_http_web_socket_header_has_token (
+			response->connection, strlen (response->connection), CERVER_HTTP_WEB_SOCKET_CONNECTION_TOKEN
+		)
 		&& cerver_http_web_socket_accept_compute (key, strlen (key), accept)
 		&& !strcmp (accept, response->accept)
 		&& cerver_http_web_socket_client_protocol_check (response, protocols, n_protocols, protocol)
@@ -390,78 +376,7 @@ bool cerver_http_web_socket_client_response_check (
 
 #pragma region client
 
-CerverHttpWebSocketClient *cerver_http_web_socket_client_create (void) {
 
-	CerverHttpWebSocketClient *client = (CerverHttpWebSocketClient *) calloc (1, sizeof (CerverHttpWebSocketClient));
-	if (client) {
-		client->port = CERVER_HTTP_WEB_SOCKET_CLIENT_DEFAULT_PORT;
-		(void) strcpy (client->path, cerver_http_web_socket_client_root_path);
-
-		client->headers = dlist_init (free, NULL);
-
-		cerver_http_web_socket_settings_init (&client->settings);
-
-		client->connect_timeout = CERVER_HTTP_WEB_SOCKET_CLIENT_CONNECT_TIMEOUT;
-		client->handshake_timeout = CERVER_HTTP_WEB_SOCKET_CLIENT_HANDSHAKE_TIMEOUT;
-
-		client->reconnect = false;
-		client->reconnect_min = CERVER_HTTP_WEB_SOCKET_CLIENT_RECONNECT_MIN;
-		client->reconnect_max = CERVER_HTTP_WEB_SOCKET_CLIENT_RECONNECT_MAX;
-
-		(void) pthread_mutex_init (&client->mutex, NULL);
-		(void) pthread_mutex_init (&client->join_mutex, NULL);
-
-		client->wake_fd = eventfd (0, EFD_CLOEXEC | EFD_NONBLOCK);
-
-		if (!client->headers || (client->wake_fd < 0)) {
-			cerver_http_web_socket_client_delete (client);
-			client = NULL;
-		}
-	}
-
-	return client;
-
-}
-
-// releases the client, its thread already ended
-static void cerver_http_web_socket_client_release (CerverHttpWebSocketClient *client) {
-
-	dlist_delete (client->headers);
-
-	cerver_http_web_socket_settings_end (&client->settings);
-
-	if (client->wake_fd >= 0) (void) close (client->wake_fd);
-
-	(void) pthread_mutex_destroy (&client->join_mutex);
-	(void) pthread_mutex_destroy (&client->mutex);
-
-	free (client);
-
-}
-
-void cerver_http_web_socket_client_delete (CerverHttpWebSocketClient *client) {
-
-	if (client) {
-		(void) cerver_http_web_socket_client_close (client, CERVER_HTTP_WEB_SOCKET_CLOSE_NORMAL, NULL);
-
-		// a method of the client runs in the thread that still uses the client:
-		// it is closed, and it is deleted from another thread
-		if (cerver_http_web_socket_client_running == client) {
-			cerver_log_error (
-				"cerver_http_web_socket_client_delete () - A client can not be deleted by one of its methods, it was only closed"
-			);
-		}
-
-		else {
-			cerver_http_web_socket_client_wait (client);
-			cerver_http_web_socket_client_release (client);
-		}
-	}
-
-}
-
-// the host, in brackets for an IPv6, until its port or its path
-// returns the position after it, 0 on error
 static size_t cerver_http_web_socket_client_url_host (
 	CerverHttpWebSocketClient *client, const char *url, size_t position, const size_t length
 ) {
@@ -609,15 +524,35 @@ static void cerver_http_web_socket_client_target_set (
 
 }
 
+// the url of a client changes at rest: not while it is connected or connects, and not with a connect that its
+// loop has not taken yet, that starts its attempt with the url that the client has then. Both are looked at in
+// one step: the loop takes the connect and starts the attempt between two looks
+static bool cerver_http_web_socket_client_is_at_rest (CerverHttpWebSocketClient *client) {
+
+	(void) pthread_mutex_lock (&client->mutex);
+
+	const bool rest = client->gone || (
+		(client->state == CERVER_HTTP_WEB_SOCKET_CLIENT_STATE_IDLE) && !client->web_socket
+		&& !(client->asked & CERVER_HTTP_WEB_SOCKET_CLIENT_ASK_CONNECT)
+	);
+
+	(void) pthread_mutex_unlock (&client->mutex);
+
+	return rest;
+
+}
+
 u8 cerver_http_web_socket_client_set_url (
 	CerverHttpWebSocketClient *client, const char *url
 ) {
 
 	u8 retval = 1;
 
+	// the url of a client that connects, or that is connected, is the one of its attempts: it changes at rest
 	if (
 		client && url && cerver_http_web_socket_client_url_is_visible (url)
 		&& !strncasecmp (url, CERVER_HTTP_WEB_SOCKET_CLIENT_SCHEME, CERVER_HTTP_WEB_SOCKET_CLIENT_SCHEME_LENGTH)
+		&& cerver_http_web_socket_client_is_at_rest (client)
 	) {
 		const size_t length = strlen (url);
 
@@ -686,236 +621,7 @@ u8 cerver_http_web_socket_client_add_header (
 
 }
 
-u8 cerver_http_web_socket_client_set_protocols (
-	CerverHttpWebSocketClient *client, const char * const *protocols, const unsigned int n_protocols
-) {
 
-	return client ? cerver_http_web_socket_settings_set_protocols (&client->settings, protocols, n_protocols) : 1;
-
-}
-
-void cerver_http_web_socket_client_set_handlers (
-	CerverHttpWebSocketClient *client, const CerverHttpWebSocketHandlers *handlers
-) {
-
-	if (client) cerver_http_web_socket_settings_set_handlers (&client->settings, handlers);
-
-}
-
-void cerver_http_web_socket_client_set_data (CerverHttpWebSocketClient *client, void *data) {
-
-	if (client) client->data = data;
-
-}
-
-void *cerver_http_web_socket_client_get_data (const CerverHttpWebSocketClient *client) {
-
-	return client ? client->data : NULL;
-
-}
-
-void cerver_http_web_socket_client_set_compression (
-	CerverHttpWebSocketClient *client, const bool compression
-) {
-
-	CerverHttpWebSocketDeflateOptions options;
-	cerver_http_web_socket_deflate_options_init (&options);
-	options.enabled = compression;
-
-	cerver_http_web_socket_client_set_compression_options (client, &options);
-
-}
-
-void cerver_http_web_socket_client_set_compression_options (
-	CerverHttpWebSocketClient *client, const CerverHttpWebSocketDeflateOptions *options
-) {
-
-	if (client) cerver_http_web_socket_settings_set_compression (&client->settings, options);
-
-}
-
-void cerver_http_web_socket_client_set_max_message (
-	CerverHttpWebSocketClient *client, const size_t max_message
-) {
-
-	if (client) cerver_http_web_socket_settings_set_max_message (&client->settings, max_message);
-
-}
-
-void cerver_http_web_socket_client_set_ping_milliseconds (
-	CerverHttpWebSocketClient *client, const unsigned int ping_interval, const unsigned int pong_timeout
-) {
-
-	if (client) cerver_http_web_socket_settings_set_ping_milliseconds (&client->settings, ping_interval, pong_timeout);
-
-}
-
-void cerver_http_web_socket_client_set_close_timeout_milliseconds (
-	CerverHttpWebSocketClient *client, const unsigned int close_timeout
-) {
-
-	if (client) cerver_http_web_socket_settings_set_close_timeout_milliseconds (&client->settings, close_timeout);
-
-}
-
-void cerver_http_web_socket_client_set_send_timeout_milliseconds (
-	CerverHttpWebSocketClient *client, const unsigned int send_timeout
-) {
-
-	if (client) cerver_http_web_socket_settings_set_send_timeout_milliseconds (&client->settings, send_timeout);
-
-}
-
-void cerver_http_web_socket_client_set_timeouts_milliseconds (
-	CerverHttpWebSocketClient *client, const unsigned int connect_timeout, const unsigned int handshake_timeout
-) {
-
-	if (client) {
-		client->connect_timeout = connect_timeout ? connect_timeout : CERVER_HTTP_WEB_SOCKET_CLIENT_CONNECT_TIMEOUT;
-		client->handshake_timeout = handshake_timeout ? handshake_timeout : CERVER_HTTP_WEB_SOCKET_CLIENT_HANDSHAKE_TIMEOUT;
-	}
-
-}
-
-void cerver_http_web_socket_client_set_reconnect_milliseconds (
-	CerverHttpWebSocketClient *client, const bool reconnect,
-	const unsigned int min, const unsigned int max
-) {
-
-	if (client) {
-		client->reconnect = reconnect;
-		client->reconnect_min = min ? min : CERVER_HTTP_WEB_SOCKET_CLIENT_RECONNECT_MIN;
-		client->reconnect_max = (max >= client->reconnect_min) ? max : client->reconnect_min;
-	}
-
-}
-
-unsigned int cerver_http_web_socket_client_get_connections (const CerverHttpWebSocketClient *client) {
-
-	return client ? __atomic_load_n (&client->n_connections, __ATOMIC_SEQ_CST) : 0;
-
-}
-
-#pragma endregion
-
-#pragma region connect
-
-static bool cerver_http_web_socket_client_is_stopping (CerverHttpWebSocketClient *client);
-
-// empties the eventfd that wakes up the client
-static void cerver_http_web_socket_client_wake_drain (const CerverHttpWebSocketClient *client) {
-
-	u64 value = 0;
-	while (read (client->wake_fd, &value, sizeof (u64)) > 0);
-
-}
-
-// waits until the socket of an attempt is ready for the events or its deadline ends
-// a signal does not end the wait, it continues with the time that is left;
-// a client that is closed or deleted ends it now, and a wake up of before is discarded
-// returns true when the socket is ready
-static bool cerver_http_web_socket_client_wait_socket (
-	CerverHttpWebSocketClient *client, const int fd, const short events,
-	const struct timespec *deadline
-) {
-
-	bool ready = false;
-	bool waiting = true;
-
-	while (waiting) {
-		struct pollfd fds[CERVER_HTTP_WEB_SOCKET_CLIENT_WAIT_FDS] = {
-			{ fd, events, 0 }, { client->wake_fd, POLLIN, 0 }
-		};
-
-		const int remaining = socket_deadline_remaining (deadline);
-		const int result = remaining ? poll (fds, CERVER_HTTP_WEB_SOCKET_CLIENT_WAIT_FDS, remaining) : 0;
-
-		if (result > 0) {
-			if (fds[CERVER_HTTP_WEB_SOCKET_CLIENT_WAIT_WAKE].revents) {
-				if (cerver_http_web_socket_client_is_stopping (client)) waiting = false;
-				else cerver_http_web_socket_client_wake_drain (client);
-			}
-
-			if (waiting && fds[CERVER_HTTP_WEB_SOCKET_CLIENT_WAIT_SOCKET].revents) {
-				ready = true;
-				waiting = false;
-			}
-		}
-
-		// the deadline ended, or poll () failed with something that is not a signal
-		else if (!result || (errno != EINTR)) {
-			waiting = false;
-		}
-	}
-
-	return ready;
-
-}
-
-// a non blocking connect () to the address that ends before the timeout
-// returns the fd of the connected socket, -1 on error
-static int cerver_http_web_socket_client_connect_address (
-	CerverHttpWebSocketClient *client,
-	const struct sockaddr_storage *address, const unsigned int timeout
-) {
-
-	int fd = socket (address->ss_family, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, IPPROTO_TCP);
-
-	if (fd >= 0) {
-		int result = connect (fd, (const struct sockaddr *) address, sock_address_size (address));
-		if (result && (errno == EINPROGRESS)) {
-			struct timespec deadline;
-			socket_deadline_create_milliseconds (&deadline, timeout);
-
-			int error = 0;
-			socklen_t error_length = sizeof (int);
-
-			result = (cerver_http_web_socket_client_wait_socket (client, fd, POLLOUT, &deadline)
-				&& !getsockopt (fd, SOL_SOCKET, SO_ERROR, &error, &error_length)
-				&& !error) ? 0 : -1;
-		}
-
-		if (result) {
-			(void) close (fd);
-			fd = -1;
-		}
-
-		else {
-			// the frames are small and they go out without waiting
-			const int enabled = 1;
-			(void) setsockopt (fd, IPPROTO_TCP, TCP_NODELAY, &enabled, sizeof (int));
-		}
-	}
-
-	return fd;
-
-}
-
-// tries every address of the host, in the order of the resolution
-static int cerver_http_web_socket_client_connect_host (CerverHttpWebSocketClient *client) {
-
-	int fd = -1;
-
-	NetworkAddresses addresses;
-	if (!network_resolve_addresses (client->host, client->port, false, IPPROTO_TCP, &addresses)) {
-		// a client that is stopping does not try the addresses that are left
-		for (
-			unsigned int i = 0;
-			(fd < 0) && (i < addresses.count) && !cerver_http_web_socket_client_is_stopping (client);
-			i++
-		) {
-			fd = cerver_http_web_socket_client_connect_address (client, &addresses.addresses[i], client->connect_timeout);
-			if (fd >= 0) {
-				(void) sock_ip_to_string_actual ((const struct sockaddr *) &addresses.addresses[i], client->ip);
-			}
-		}
-	}
-
-	return fd;
-
-}
-
-// the Host of the request, an IPv6 goes in brackets, the default port is not written
 static void cerver_http_web_socket_client_host_header (
 	const CerverHttpWebSocketClient *client, char *host, const size_t size
 ) {
@@ -984,10 +690,13 @@ static bool cerver_http_web_socket_client_request_extras (
 
 	if (fits && client->settings.compression.enabled && cerver_http_web_socket_deflate_available ()) {
 		char offer[CERVER_HTTP_WEB_SOCKET_DEFLATE_HEADER_SIZE];
-		fits = cerver_http_web_socket_deflate_offer (&client->settings.compression, offer, CERVER_HTTP_WEB_SOCKET_DEFLATE_HEADER_SIZE)
-			&& cerver_http_web_socket_client_request_append (request, length, cerver_http_web_socket_client_extensions_header)
-			&& cerver_http_web_socket_client_request_append (request, length, offer)
-			&& cerver_http_web_socket_client_request_append (request, length, cerver_http_web_socket_client_line_end);
+
+		// a client that can not offer the compression connects without it
+		if (cerver_http_web_socket_deflate_offer (&client->settings.compression, offer, CERVER_HTTP_WEB_SOCKET_DEFLATE_HEADER_SIZE)) {
+			fits = cerver_http_web_socket_client_request_append (request, length, cerver_http_web_socket_client_extensions_header)
+				&& cerver_http_web_socket_client_request_append (request, length, offer)
+				&& cerver_http_web_socket_client_request_append (request, length, cerver_http_web_socket_client_line_end);
+		}
 	}
 
 	for (ListElement *le = dlist_start (client->headers); fits && le; le = le->next) {
@@ -1001,7 +710,7 @@ static bool cerver_http_web_socket_client_request_extras (
 
 // writes the request of the handshake
 // returns its length, 0 when it does not fit
-static size_t cerver_http_web_socket_client_request (
+size_t cerver_http_web_socket_client_request (
 	const CerverHttpWebSocketClient *client, const char *key, char *request
 ) {
 
@@ -1021,39 +730,8 @@ static size_t cerver_http_web_socket_client_request (
 
 }
 
-// reads the response of the server until its empty line, before the deadline
-// returns 0 when it is complete, 1 on error
-static u8 cerver_http_web_socket_client_read_response (
-	CerverHttpWebSocketClient *client,
-	Socket *socket, const struct timespec *deadline,
-	char *response, size_t *size, CerverHttpWebSocketClientResponse *parsed
-) {
-
-	u8 result = CERVER_HTTP_WEB_SOCKET_CLIENT_RESPONSE_PARTIAL;
-
-	while (result == CERVER_HTTP_WEB_SOCKET_CLIENT_RESPONSE_PARTIAL) {
-		if (!cerver_http_web_socket_client_wait_socket (client, socket->sock_fd, POLLIN, deadline)) break;
-
-		const ssize_t received = recv (
-			socket->sock_fd, response + *size, CERVER_HTTP_WEB_SOCKET_CLIENT_RESPONSE_SIZE - *size, MSG_DONTWAIT
-		);
-
-		if (received > 0) {
-			*size += (size_t) received;
-			result = cerver_http_web_socket_client_response_parse (response, *size, parsed);
-		}
-
-		else if (!received || ((errno != EAGAIN) && (errno != EINTR))) {
-			break;
-		}
-	}
-
-	return (result == CERVER_HTTP_WEB_SOCKET_CLIENT_RESPONSE_COMPLETE) ? 0 : 1;
-
-}
-
-// the bytes that followed the response, the first frames of the server
-// returns 0 on success, 1 when there is no memory for them: they are never lost in silence
+// the frames that came with the response of the server are the first ones of the connection
+// returns 0 on success, 1 without memory for them
 static u8 cerver_http_web_socket_client_pending (
 	CerverHttpWebSocket *web_socket, const char *response, const size_t size,
 	const CerverHttpWebSocketClientResponse *parsed
@@ -1066,7 +744,8 @@ static u8 cerver_http_web_socket_client_pending (
 		u8 *bytes = (u8 *) malloc (pending);
 		if (bytes) {
 			(void) memcpy (bytes, response + parsed->size, pending);
-			cerver_http_web_socket_set_pending (web_socket, bytes, pending);
+			web_socket->pending = bytes;
+			web_socket->pending_size = pending;
 		}
 
 		else {
@@ -1081,7 +760,7 @@ static u8 cerver_http_web_socket_client_pending (
 // the connection takes what the response decided: its compression, its protocol and its first frames
 // returns CERVER_HTTP_WEB_SOCKET_ERROR_NONE on success, CERVER_HTTP_WEB_SOCKET_ERROR_MEMORY without memory for them
 static CerverHttpWebSocketError cerver_http_web_socket_client_accepted_take (
-	CerverHttpWebSocketClient *client, CerverHttpWebSocket *web_socket,
+	const CerverHttpWebSocketClient *client, CerverHttpWebSocket *web_socket,
 	const char *response, const size_t size, const CerverHttpWebSocketClientResponse *parsed,
 	const char *protocol, const CerverHttpWebSocketDeflateParameters *parameters
 ) {
@@ -1101,8 +780,8 @@ static CerverHttpWebSocketError cerver_http_web_socket_client_accepted_take (
 }
 
 // the response of the server is checked, and the connection takes what it decided
-static CerverHttpWebSocketError cerver_http_web_socket_client_accepted (
-	CerverHttpWebSocketClient *client, CerverHttpWebSocket *web_socket,
+CerverHttpWebSocketError cerver_http_web_socket_client_accepted (
+	const CerverHttpWebSocketClient *client, CerverHttpWebSocket *web_socket,
 	const char *response, const size_t size,
 	const CerverHttpWebSocketClientResponse *parsed, const char *key
 ) {
@@ -1128,164 +807,16 @@ static CerverHttpWebSocketError cerver_http_web_socket_client_accepted (
 
 }
 
-// sends the request and checks the response
-// returns CERVER_HTTP_WEB_SOCKET_ERROR_NONE on success
-static CerverHttpWebSocketError cerver_http_web_socket_client_handshake (
-	CerverHttpWebSocketClient *client, CerverHttpWebSocket *web_socket
-) {
+#pragma endregion
 
-	CerverHttpWebSocketError error = CERVER_HTTP_WEB_SOCKET_ERROR_HANDSHAKE;
-
-	struct timespec deadline;
-	socket_deadline_create_milliseconds (&deadline, client->handshake_timeout);
-
-	char key[CERVER_HTTP_WEB_SOCKET_KEY_SIZE];
-	char *request = (char *) malloc (CERVER_HTTP_WEB_SOCKET_CLIENT_REQUEST_SIZE);
-	char *response = (char *) malloc (CERVER_HTTP_WEB_SOCKET_CLIENT_RESPONSE_SIZE);
-
-	const size_t request_length = (request && cerver_http_web_socket_key_generate (key)) ?
-		cerver_http_web_socket_client_request (client, key, request) : 0;
-
-	if (!request || !response) {
-		error = CERVER_HTTP_WEB_SOCKET_ERROR_MEMORY;
-	}
-
-	else if (
-		request_length
-		&& !socket_send_buffer_until (web_socket->socket, request, request_length, 0, &deadline, NULL, NULL)
-	) {
-		size_t size = 0;
-		CerverHttpWebSocketClientResponse parsed;
-		if (!cerver_http_web_socket_client_read_response (client, web_socket->socket, &deadline, response, &size, &parsed)) {
-			error = cerver_http_web_socket_client_accepted (client, web_socket, response, size, &parsed, key);
-		}
-	}
-
-	free (request);
-	free (response);
-
-	return error;
-
-}
-
-// the connection could not start, its methods report it
-static void cerver_http_web_socket_client_failed (
-	CerverHttpWebSocket *web_socket, const CerverHttpWebSocketError error
-) {
-
-	if (web_socket->settings.handlers.on_error) web_socket->settings.handlers.on_error (web_socket, error);
-
-	if (web_socket->settings.handlers.on_close) {
-		web_socket->settings.handlers.on_close (web_socket, CERVER_HTTP_WEB_SOCKET_CLOSE_ABNORMAL, NULL, 0);
-	}
-
-}
-
-// releases the socket of a connection that ended
-static void cerver_http_web_socket_client_socket_end (CerverHttpWebSocket *web_socket) {
-
-	(void) pthread_mutex_lock (&web_socket->mutex);
-	Socket *socket = web_socket->socket;
-	web_socket->socket = NULL;
-	(void) pthread_mutex_unlock (&web_socket->mutex);
-
-	if (socket) {
-		(void) socket_close (socket);
-		socket_delete (socket);
-	}
-
-}
-
-// a new connection: the connect (), the handshake and its settings
-// returns the open connection, NULL on error (its methods reported it)
-static CerverHttpWebSocket *cerver_http_web_socket_client_attempt (CerverHttpWebSocketClient *client) {
-
-	CerverHttpWebSocket *web_socket = cerver_http_web_socket_create (CERVER_HTTP_WEB_SOCKET_ROLE_CLIENT, &client->settings);
-	if (web_socket) {
-		web_socket->client = client;
-
-		// the methods of a connection that failed also have it
-		web_socket->data = client->data;
-
-		CerverHttpWebSocketError error = CERVER_HTTP_WEB_SOCKET_ERROR_CONNECT;
-
-		const int fd = cerver_http_web_socket_client_connect_host (client);
-		if (fd >= 0) {
-			web_socket->socket = socket_create (fd);
-			if (!web_socket->socket) (void) close (fd);
-
-			(void) snprintf (web_socket->ip, CONNECTION_IP_SIZE, CERVER_HTTP_WEB_SOCKET_CLIENT_HOST_FORMAT, client->ip);
-			web_socket->path = str_new (client->path);
-
-			error = web_socket->socket ?
-				cerver_http_web_socket_client_handshake (client, web_socket) : CERVER_HTTP_WEB_SOCKET_ERROR_MEMORY;
-		}
-
-		if (error != CERVER_HTTP_WEB_SOCKET_ERROR_NONE) {
-			cerver_http_web_socket_client_socket_end (web_socket);
-			cerver_http_web_socket_client_failed (web_socket, error);
-			cerver_http_web_socket_release (web_socket);
-			web_socket = NULL;
-
-			client->n_failures += 1;
-		}
-
-		else {
-			// a synchronous connect () returns with an open connection
-			cerver_http_web_socket_opened (web_socket);
-
-			// the failures are forgotten when the connection lasts, not when it opens:
-			// a server that accepts and closes at once is not reconnected without a wait
-			socket_deadline_create_milliseconds (&client->stable_deadline, client->reconnect_max);
-			(void) __atomic_add_fetch (&client->n_connections, 1, __ATOMIC_SEQ_CST);
-
-			(void) pthread_mutex_lock (&client->mutex);
-			client->web_socket = web_socket;
-			(void) pthread_mutex_unlock (&client->mutex);
-		}
-	}
-
-	return web_socket;
-
-}
-
-static bool cerver_http_web_socket_client_is_stopping (CerverHttpWebSocketClient *client) {
-
-	return __atomic_load_n (&client->stopping, __ATOMIC_SEQ_CST);
-
-}
-
-// runs the connection until it ends, and releases it
-static void cerver_http_web_socket_client_run (CerverHttpWebSocketClient *client, CerverHttpWebSocket *web_socket) {
-
-	// a close of the client before the connection opened
-	if (cerver_http_web_socket_client_is_stopping (client)) {
-		(void) cerver_http_web_socket_close (web_socket, CERVER_HTTP_WEB_SOCKET_CLOSE_NORMAL, NULL);
-	}
-
-	cerver_http_web_socket_run (web_socket);
-
-	// a connection that lasted the longest wait between reconnections was stable,
-	// one that ended before is another failure for the wait of the next attempt
-	if (socket_deadline_remaining (&client->stable_deadline)) client->n_failures += 1;
-	else client->n_failures = 0;
-
-	cerver_http_web_socket_client_socket_end (web_socket);
-
-	(void) pthread_mutex_lock (&client->mutex);
-	client->web_socket = NULL;
-	(void) pthread_mutex_unlock (&client->mutex);
-
-	cerver_http_web_socket_release (web_socket);
-
-}
+#pragma region reconnect
 
 unsigned int cerver_http_web_socket_client_backoff_delay (
 	const unsigned int min, const unsigned int max,
 	const unsigned int n_failures, const unsigned int random
 ) {
 
-	// the wait is the timeout of a poll (), an int
+	// the wait is a time of the loop, that never is more than an int
 	const unsigned int limit = (max < CERVER_HTTP_WEB_SOCKET_CLIENT_BACKOFF_LIMIT) ? max : CERVER_HTTP_WEB_SOCKET_CLIENT_BACKOFF_LIMIT;
 
 	unsigned int delay = (min < limit) ? min : limit;
@@ -1303,132 +834,270 @@ unsigned int cerver_http_web_socket_client_backoff_delay (
 
 }
 
-// waits before the next attempt, doubled after each failure, with jitter
-// returns false when the client stopped while it waited
-static bool cerver_http_web_socket_client_backoff (CerverHttpWebSocketClient *client, unsigned int *seed) {
+#pragma endregion
 
-	const unsigned int delay = cerver_http_web_socket_client_backoff_delay (
-		client->reconnect_min, client->reconnect_max, client->n_failures, (unsigned int) rand_r (seed)
+#pragma region lifecycle
+
+// the event loop of a client of a cerver: each one of its loops in its turn
+static EventLoop *cerver_http_web_socket_client_cerver_loop (const Cerver *cerver) {
+
+	static unsigned int next = 0;
+
+	EventLoop *loop = NULL;
+
+	// its cerver publishes its loops when it starts, in another thread
+	const EventLoopGroup *group = __atomic_load_n (&cerver->event_loops, __ATOMIC_SEQ_CST);
+	if (group && group->n_loops) {
+		const unsigned int turn = __atomic_fetch_add (&next, 1, __ATOMIC_RELAXED);
+
+		loop = group->loops[turn % group->n_loops];
+	}
+
+	return loop;
+
+}
+
+static CerverHttpWebSocketClient *cerver_http_web_socket_client_new (void) {
+
+	CerverHttpWebSocketClient *client = (CerverHttpWebSocketClient *) calloc (1, sizeof (CerverHttpWebSocketClient));
+	if (client) {
+		cerver_http_web_socket_settings_init (&client->settings);
+
+		client->port = CERVER_HTTP_WEB_SOCKET_CLIENT_DEFAULT_PORT;
+
+		client->connect_timeout = CERVER_HTTP_WEB_SOCKET_CLIENT_CONNECT_TIMEOUT;
+		client->handshake_timeout = CERVER_HTTP_WEB_SOCKET_CLIENT_HANDSHAKE_TIMEOUT;
+
+		client->reconnect = false;
+		client->reconnect_min = CERVER_HTTP_WEB_SOCKET_CLIENT_RECONNECT_MIN;
+		client->reconnect_max = CERVER_HTTP_WEB_SOCKET_CLIENT_RECONNECT_MAX;
+
+		client->state = CERVER_HTTP_WEB_SOCKET_CLIENT_STATE_IDLE;
+
+		(void) pthread_mutex_init (&client->mutex, NULL);
+		(void) pthread_cond_init (&client->cond, NULL);
+
+		client->headers = dlist_init (free, NULL);
+		client->request = (char *) malloc (CERVER_HTTP_WEB_SOCKET_CLIENT_REQUEST_SIZE);
+		client->response = (char *) malloc (CERVER_HTTP_WEB_SOCKET_CLIENT_RESPONSE_SIZE);
+	}
+
+	return client;
+
+}
+
+// releases a client whose source is in no loop
+static void cerver_http_web_socket_client_free (CerverHttpWebSocketClient *client) {
+
+	if (client->addresses) freeaddrinfo (client->addresses);
+
+	dlist_delete (client->headers);
+
+	free (client->request);
+	free (client->response);
+
+	cerver_http_web_socket_settings_end (&client->settings);
+
+	if (client->data && client->delete_data) client->delete_data (client->data);
+
+	(void) pthread_cond_destroy (&client->cond);
+	(void) pthread_mutex_destroy (&client->mutex);
+
+	free (client);
+
+}
+
+CerverHttpWebSocketClient *cerver_http_web_socket_client_create (Cerver *cerver) {
+
+	CerverHttpWebSocketClient *client = cerver_http_web_socket_client_new ();
+	if (client) {
+		client->cerver = cerver;
+		client->loop = cerver ?
+			cerver_http_web_socket_client_cerver_loop (cerver) : cerver_http_web_socket_clients_loop_take ();
+
+		const bool created = client->headers && client->request && client->response
+			&& client->loop && cerver_http_web_socket_client_source_add (client);
+
+		if (!created) {
+			if (!cerver && client->loop) cerver_http_web_socket_clients_loop_give_back ();
+
+			cerver_http_web_socket_client_free (client);
+
+			client = NULL;
+		}
+
+		// its loop lists the source from its first turn: a loop that ends stops the ones of its list, also the
+		// client that never connected
+		else {
+			(void) cerver_http_web_socket_client_ask (client, CERVER_HTTP_WEB_SOCKET_CLIENT_ASK_NONE);
+		}
+
+		// its cerver closes it when it ends
+		if (client && cerver) {
+			cerver_http_web_socket_registry_client_add (cerver, client);
+		}
+	}
+
+	return client;
+
+}
+
+// a method of a WebSocket and a thread of an event loop can not wait for a client: its loop could be theirs
+static bool cerver_http_web_socket_client_can_wait (void) {
+
+	return !cerver_http_web_socket_events_in_handler () && event_loop_is_current (NULL);
+
+}
+
+// with the mutex of the client: it has no connection and it makes none, also when its loop ended
+static bool cerver_http_web_socket_client_is_stopped (const CerverHttpWebSocketClient *client) {
+
+	return client->gone || (
+		(client->state == CERVER_HTTP_WEB_SOCKET_CLIENT_STATE_IDLE) && !client->web_socket
+		&& !(client->asked & CERVER_HTTP_WEB_SOCKET_CLIENT_ASK_CONNECT)
 	);
 
-	struct pollfd pfd = { client->wake_fd, POLLIN, 0 };
-	(void) poll (&pfd, 1, (int) delay);
-
-	cerver_http_web_socket_client_wake_drain (client);
-
-	return !cerver_http_web_socket_client_is_stopping (client);
-
 }
 
-static void *cerver_http_web_socket_client_thread (void *client_ptr) {
+// the client stops: it does not connect again, and its loop closes its connection or leaves its attempt
+static void cerver_http_web_socket_client_stop (
+	CerverHttpWebSocketClient *client, const u16 code, const char *reason
+) {
 
-	CerverHttpWebSocketClient *client = (CerverHttpWebSocketClient *) client_ptr;
-
-	// the methods of the client run in this thread until it ends
-	cerver_http_web_socket_client_running = client;
-
-	unsigned int seed = (unsigned int) time (NULL) ^ (unsigned int) (uintptr_t) client;
-
-	// a connect () that was not synchronous starts here
-	(void) pthread_mutex_lock (&client->mutex);
-	CerverHttpWebSocket *web_socket = client->web_socket;
-	(void) pthread_mutex_unlock (&client->mutex);
-
-	if (!web_socket && !cerver_http_web_socket_client_is_stopping (client)) {
-		web_socket = cerver_http_web_socket_client_attempt (client);
-	}
-
-	bool running = true;
-	while (running) {
-		if (web_socket) cerver_http_web_socket_client_run (client, web_socket);
-
-		running = client->reconnect && !cerver_http_web_socket_client_is_stopping (client)
-			&& cerver_http_web_socket_client_backoff (client, &seed);
-
-		web_socket = running ? cerver_http_web_socket_client_attempt (client) : NULL;
-	}
-
-	cerver_http_web_socket_client_running = NULL;
-
-	return NULL;
-
-}
-
-// the connection of a synchronous connect () opened and its thread could not be created:
-// it ends like an attempt that failed, its methods report it and it is not one of the connections
-// that were opened; it is closed before its socket is released, another thread can be sending
-static void cerver_http_web_socket_client_abandon (CerverHttpWebSocketClient *client, CerverHttpWebSocket *web_socket) {
+	const size_t length = reason ? strlen (reason) : 0;
 
 	(void) pthread_mutex_lock (&client->mutex);
-	client->web_socket = NULL;
+
+	client->stopping = true;
+	client->asked &= ~((unsigned int) CERVER_HTTP_WEB_SOCKET_CLIENT_ASK_CONNECT);
+
+	client->close_code = code;
+	if (length) (void) memcpy (client->close_reason, reason, length);
+	client->close_reason[length] = '\0';
+
+	// a connect that was asked and that its loop had not taken is not in course anymore: who waits for the
+	// client knows it here
+	(void) pthread_cond_broadcast (&client->cond);
+
 	(void) pthread_mutex_unlock (&client->mutex);
 
-	cerver_http_web_socket_closed (web_socket);
-	cerver_http_web_socket_client_socket_end (web_socket);
-
-	(void) __atomic_sub_fetch (&client->n_connections, 1, __ATOMIC_SEQ_CST);
-	client->n_failures += 1;
-
-	cerver_http_web_socket_client_running = client;
-	cerver_http_web_socket_client_failed (web_socket, CERVER_HTTP_WEB_SOCKET_ERROR_MEMORY);
-	cerver_http_web_socket_client_running = NULL;
-
-	cerver_http_web_socket_release (web_socket);
+	(void) cerver_http_web_socket_client_ask (client, CERVER_HTTP_WEB_SOCKET_CLIENT_ASK_CLOSE);
 
 }
 
-// a client that connects again is not stopping, and the wake up of its last close is discarded:
-// it ended the first wait between the reconnections of the new connection
-static void cerver_http_web_socket_client_restart (CerverHttpWebSocketClient *client) {
+void cerver_http_web_socket_client_delete (CerverHttpWebSocketClient *client) {
 
-	__atomic_store_n (&client->stopping, false, __ATOMIC_SEQ_CST);
+	if (client) {
+		cerver_http_web_socket_client_stop (client, CERVER_HTTP_WEB_SOCKET_CLOSE_NORMAL, NULL);
 
-	cerver_http_web_socket_client_wake_drain (client);
+		if (cerver_http_web_socket_client_can_wait ()) {
+			(void) cerver_http_web_socket_client_ask (client, CERVER_HTTP_WEB_SOCKET_CLIENT_ASK_REMOVE);
+
+			// its source leaves its loop once it has no connection, no attempt and no thread that gives it
+			(void) pthread_mutex_lock (&client->mutex);
+
+			while (!client->removed) (void) pthread_cond_wait (&client->cond, &client->mutex);
+
+			(void) pthread_mutex_unlock (&client->mutex);
+
+			const bool shared = !client->cerver;
+
+			cerver_http_web_socket_registry_client_remove (client);
+
+			cerver_http_web_socket_client_free (client);
+
+			if (shared) cerver_http_web_socket_clients_loop_give_back ();
+		}
+
+		else {
+			cerver_log_error ("A WebSocket client can not be deleted from a method of a WebSocket or from an event loop!");
+		}
+	}
+
+}
+
+void cerver_http_web_socket_client_go_away (CerverHttpWebSocketClient *client) {
+
+	cerver_http_web_socket_client_stop (client, CERVER_HTTP_WEB_SOCKET_CLOSE_GOING_AWAY, NULL);
+
+}
+
+bool cerver_http_web_socket_client_is_busy (CerverHttpWebSocketClient *client) {
+
+	(void) pthread_mutex_lock (&client->mutex);
+
+	const bool busy = !client->gone
+		&& ((client->state != CERVER_HTTP_WEB_SOCKET_CLIENT_STATE_IDLE) || client->web_socket);
+
+	(void) pthread_mutex_unlock (&client->mutex);
+
+	return busy;
+
+}
+
+#pragma endregion
+
+#pragma region public
+
+CerverHttpWebSocketSettings *cerver_http_web_socket_client_get_settings (CerverHttpWebSocketClient *client) {
+
+	return client ? &client->settings : NULL;
+
+}
+
+void cerver_http_web_socket_client_set_data (
+	CerverHttpWebSocketClient *client, void *data, void (*delete_data)(void *)
+) {
+
+	if (client) {
+		if (client->data && client->delete_data && (client->data != data)) client->delete_data (client->data);
+
+		client->data = data;
+		client->delete_data = delete_data;
+	}
+
+}
+
+void *cerver_http_web_socket_client_get_data (const CerverHttpWebSocketClient *client) {
+
+	return client ? client->data : NULL;
+
+}
+
+void cerver_http_web_socket_client_set_timeouts_milliseconds (
+	CerverHttpWebSocketClient *client, const unsigned int connect_timeout, const unsigned int handshake_timeout
+) {
+
+	if (client) {
+		client->connect_timeout = connect_timeout ? connect_timeout : CERVER_HTTP_WEB_SOCKET_CLIENT_CONNECT_TIMEOUT;
+		client->handshake_timeout = handshake_timeout ?
+			handshake_timeout : CERVER_HTTP_WEB_SOCKET_CLIENT_HANDSHAKE_TIMEOUT;
+	}
+
+}
+
+void cerver_http_web_socket_client_set_reconnect_milliseconds (
+	CerverHttpWebSocketClient *client, const bool reconnect,
+	const unsigned int min, const unsigned int max
+) {
+
+	if (client) {
+		client->reconnect = reconnect;
+		client->reconnect_min = min ? min : CERVER_HTTP_WEB_SOCKET_CLIENT_RECONNECT_MIN;
+		client->reconnect_max = (max < client->reconnect_min) ? client->reconnect_min : max;
+	}
+
+}
+
+unsigned int cerver_http_web_socket_client_get_connections (const CerverHttpWebSocketClient *client) {
+
+	return client ? __atomic_load_n (&client->n_connections, __ATOMIC_SEQ_CST) : 0;
 
 }
 
 u8 cerver_http_web_socket_client_connect (CerverHttpWebSocketClient *client) {
 
-	u8 retval = 1;
-
-	if (client && !client->thread_started) {
-		cerver_http_web_socket_client_restart (client);
-
-		// the methods of an attempt that fails run here, in the thread of the caller
-		cerver_http_web_socket_client_running = client;
-		CerverHttpWebSocket *web_socket = cerver_http_web_socket_client_attempt (client);
-		cerver_http_web_socket_client_running = NULL;
-
-		if (web_socket) {
-			if (!thread_create_joinable (&client->thread, cerver_http_web_socket_client_thread, client)) {
-				client->thread_started = true;
-				retval = 0;
-			}
-
-			else {
-				cerver_http_web_socket_client_abandon (client, web_socket);
-			}
-		}
-	}
-
-	return retval;
-
-}
-
-u8 cerver_http_web_socket_client_connect_async (CerverHttpWebSocketClient *client) {
-
-	u8 retval = 1;
-
-	if (client && !client->thread_started) {
-		cerver_http_web_socket_client_restart (client);
-
-		if (!thread_create_joinable (&client->thread, cerver_http_web_socket_client_thread, client)) {
-			client->thread_started = true;
-			retval = 0;
-		}
-	}
-
-	return retval;
+	return (client && client->host[0] && cerver_http_web_socket_registry_client_connect (client)) ? 0 : 1;
 
 }
 
@@ -1438,7 +1107,9 @@ CerverHttpWebSocket *cerver_http_web_socket_client_get_web_socket (CerverHttpWeb
 
 	if (client) {
 		(void) pthread_mutex_lock (&client->mutex);
+
 		web_socket = cerver_http_web_socket_retain (client->web_socket);
+
 		(void) pthread_mutex_unlock (&client->mutex);
 	}
 
@@ -1446,24 +1117,26 @@ CerverHttpWebSocket *cerver_http_web_socket_client_get_web_socket (CerverHttpWeb
 
 }
 
-u8 cerver_http_web_socket_client_send (
+CerverHttpWebSocketSendResult cerver_http_web_socket_client_send (
 	CerverHttpWebSocketClient *client,
 	const CerverHttpWebSocketOpcode type, const void *data, const size_t size
 ) {
 
-	u8 retval = 1;
+	CerverHttpWebSocketSendResult result = client ?
+		CERVER_HTTP_WEB_SOCKET_SEND_CLOSED : CERVER_HTTP_WEB_SOCKET_SEND_FAILED;
 
 	CerverHttpWebSocket *web_socket = cerver_http_web_socket_client_get_web_socket (client);
 	if (web_socket) {
-		retval = cerver_http_web_socket_send (web_socket, type, data, size);
+		result = cerver_http_web_socket_send (web_socket, type, data, size);
+
 		cerver_http_web_socket_release (web_socket);
 	}
 
-	return retval;
+	return result;
 
 }
 
-u8 cerver_http_web_socket_client_send_text (
+CerverHttpWebSocketSendResult cerver_http_web_socket_client_send_text (
 	CerverHttpWebSocketClient *client, const char *text, const size_t length
 ) {
 
@@ -1471,7 +1144,7 @@ u8 cerver_http_web_socket_client_send_text (
 
 }
 
-u8 cerver_http_web_socket_client_send_binary (
+CerverHttpWebSocketSendResult cerver_http_web_socket_client_send_binary (
 	CerverHttpWebSocketClient *client, const void *data, const size_t size
 ) {
 
@@ -1486,37 +1159,33 @@ u8 cerver_http_web_socket_client_close (
 	u8 retval = 1;
 
 	// a close that can not be sent does not stop the client nor its reconnections
-	if (client && cerver_http_web_socket_close_is_valid (code, reason)) {
-		__atomic_store_n (&client->stopping, true, __ATOMIC_SEQ_CST);
+	if (client && (code ? cerver_http_web_socket_close_is_valid (code, reason) : (!reason || !reason[0]))) {
+		cerver_http_web_socket_client_stop (client, code, reason);
 
-		// the wait between reconnections ends now
-		const u64 value = CERVER_HTTP_WEB_SOCKET_CLIENT_WAKE_VALUE;
-		const ssize_t written = write (client->wake_fd, &value, sizeof (u64));
-		(void) written;
-
-		CerverHttpWebSocket *web_socket = cerver_http_web_socket_client_get_web_socket (client);
-		retval = web_socket ? cerver_http_web_socket_close (web_socket, code, reason) : 0;
-		cerver_http_web_socket_release (web_socket);
+		retval = 0;
 	}
 
 	return retval;
 
 }
 
-void cerver_http_web_socket_client_wait (CerverHttpWebSocketClient *client) {
+u8 cerver_http_web_socket_client_wait (CerverHttpWebSocketClient *client) {
 
-	// a method of the client runs in the thread of the client, that can not wait for itself
-	if (client && (cerver_http_web_socket_client_running != client)) {
-		// two threads that wait at once: only one of them joins the thread
-		(void) pthread_mutex_lock (&client->join_mutex);
+	u8 retval = 1;
 
-		if (client->thread_started) {
-			(void) pthread_join (client->thread, NULL);
-			client->thread_started = false;
+	if (client && cerver_http_web_socket_client_can_wait ()) {
+		(void) pthread_mutex_lock (&client->mutex);
+
+		while (!cerver_http_web_socket_client_is_stopped (client)) {
+			(void) pthread_cond_wait (&client->cond, &client->mutex);
 		}
 
-		(void) pthread_mutex_unlock (&client->join_mutex);
+		(void) pthread_mutex_unlock (&client->mutex);
+
+		retval = 0;
 	}
+
+	return retval;
 
 }
 

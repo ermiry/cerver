@@ -36,7 +36,7 @@ extern "C" {
 
 struct _Cerver;
 
-struct _HttpWebSocketRegistry;
+struct CerverHttpWebSocketRegistry;
 
 struct HttpPool;
 
@@ -229,7 +229,7 @@ struct _HttpCerver {
 	unsigned int send_timeout;
 
 	/** @brief The WebSocket connections, their limit and their stats. */
-	struct _HttpWebSocketRegistry *web_sockets;
+	struct CerverHttpWebSocketRegistry *web_sockets;
 
 	/**
 	 * @brief The event loops of the cerver exist: its HTTP clients (cerver/http/clients/client.h) can give them

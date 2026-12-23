@@ -12,7 +12,7 @@
 // the high bit of every byte of a word, set in any byte that is not ASCII
 #define CERVER_HTTP_WEB_SOCKET_TEXT_ASCII_MASK				0x8080808080808080ULL
 
-#define CERVER_HTTP_WEB_SOCKET_TEXT_ASCII_LIMIT			0x80
+#define CERVER_HTTP_WEB_SOCKET_TEXT_ASCII_LIMIT				0x80
 
 // the range of a continuation byte, 10xxxxxx
 #define CERVER_HTTP_WEB_SOCKET_TEXT_CONTINUATION_LOWER		0x80
@@ -23,8 +23,8 @@
 #define CERVER_HTTP_WEB_SOCKET_TEXT_TWO_UPPER				0xDF
 
 // the lead bytes of three bytes
-#define CERVER_HTTP_WEB_SOCKET_TEXT_THREE_LOWER			0xE0
-#define CERVER_HTTP_WEB_SOCKET_TEXT_THREE_UPPER			0xEF
+#define CERVER_HTTP_WEB_SOCKET_TEXT_THREE_LOWER				0xE0
+#define CERVER_HTTP_WEB_SOCKET_TEXT_THREE_UPPER				0xEF
 
 // E0 needs A0 or more next (smaller would be overlong)
 #define CERVER_HTTP_WEB_SOCKET_TEXT_THREE_OVERLONG			0xE0
@@ -39,13 +39,13 @@
 #define CERVER_HTTP_WEB_SOCKET_TEXT_FOUR_UPPER				0xF4
 
 // F0 needs 90 or more next (smaller would be overlong)
-#define CERVER_HTTP_WEB_SOCKET_TEXT_FOUR_OVERLONG_LOWER	0x90
+#define CERVER_HTTP_WEB_SOCKET_TEXT_FOUR_OVERLONG_LOWER		0x90
 
 // F4 needs 8F or less next (larger would be above U+10FFFF)
 #define CERVER_HTTP_WEB_SOCKET_TEXT_FOUR_LIMIT_UPPER		0x8F
 
 #define CERVER_HTTP_WEB_SOCKET_TEXT_TWO_CONTINUATIONS		1
-#define CERVER_HTTP_WEB_SOCKET_TEXT_THREE_CONTINUATIONS	2
+#define CERVER_HTTP_WEB_SOCKET_TEXT_THREE_CONTINUATIONS		2
 #define CERVER_HTTP_WEB_SOCKET_TEXT_FOUR_CONTINUATIONS		3
 
 void cerver_http_web_socket_text_init (CerverHttpWebSocketText *text) {

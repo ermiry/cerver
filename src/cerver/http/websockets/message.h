@@ -1,5 +1,6 @@
 /**
- * @file cerver/http/websockets/message.h
+ * @file http/websockets/message.h
+ * @internal
  * @brief The receiver of the messages of a WebSocket connection, on top of the parser of the frames.
  */
 
@@ -61,7 +62,7 @@ typedef enum CerverHttpWebSocketReceiveResult {
  * @return the string of its row in #CERVER_HTTP_WEB_SOCKET_RECEIVE_MAP, or the one of CERVER_HTTP_WEB_SOCKET_RECEIVE_CONTINUE for
  * a value out of the table; a static string that must not be freed
  */
-CERVER_PUBLIC const char *cerver_http_web_socket_receive_result_to_string (
+CERVER_PRIVATE const char *cerver_http_web_socket_receive_result_to_string (
 	const CerverHttpWebSocketReceiveResult result
 );
 
@@ -122,6 +123,12 @@ typedef struct CerverHttpWebSocketReceiver {
 	bool compressed;
 	/** @brief The next piece is the first one of the message. */
 	bool first_piece;
+	/**
+	 * @brief Its owner asks the receiver to stop where the frame in course ends, with the result
+	 * CERVER_HTTP_WEB_SOCKET_RECEIVE_STOPPED. A method that returns a stop in the middle of a frame loses the
+	 * rest of its payload: that is for an owner that ends, this is for one that goes on later.
+	 */
+	bool yield;
 	/** @brief The bytes of the message in progress that were received. */
 	size_t message_received;
 	/** @brief The UTF-8 validation of a text message in progress. */
@@ -159,7 +166,7 @@ typedef struct CerverHttpWebSocketReceiver {
  * @param[in] handlers the methods, they must live as long as the receiver
  * @param[in] data the data of the methods
  */
-CERVER_PUBLIC void cerver_http_web_socket_receiver_init (
+CERVER_PRIVATE void cerver_http_web_socket_receiver_init (
 	CerverHttpWebSocketReceiver *receiver,
 	const CerverHttpWebSocketRole role,
 	const u64 max_frame, const size_t max_message,
@@ -172,7 +179,7 @@ CERVER_PUBLIC void cerver_http_web_socket_receiver_init (
  *
  * @param[in,out] receiver the receiver, it can be NULL
  */
-CERVER_PUBLIC void cerver_http_web_socket_receiver_end (CerverHttpWebSocketReceiver *receiver);
+CERVER_PRIVATE void cerver_http_web_socket_receiver_end (CerverHttpWebSocketReceiver *receiver);
 
 /**
  * @brief Parses some bytes, that are unmasked in place, and calls the methods with the messages.
@@ -186,7 +193,7 @@ CERVER_PUBLIC void cerver_http_web_socket_receiver_end (CerverHttpWebSocketRecei
  * @param[out] parsed the bytes that were taken, it can be NULL
  * @return the result; CERVER_HTTP_WEB_SOCKET_RECEIVE_FAILED for a NULL receiver or one without methods
  */
-CERVER_PUBLIC CerverHttpWebSocketReceiveResult cerver_http_web_socket_receiver_execute (
+CERVER_PRIVATE CerverHttpWebSocketReceiveResult cerver_http_web_socket_receiver_execute (
 	CerverHttpWebSocketReceiver *receiver,
 	u8 *data, const size_t size, size_t *parsed
 );
