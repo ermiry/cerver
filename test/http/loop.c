@@ -11,6 +11,7 @@
 #include <netinet/in.h>
 #include <pthread.h>
 #include <sched.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -114,6 +115,19 @@
 
 // secs that a thread that was joined can still be listed in that directory, scaled by the slower runs
 #define LOOP_THREAD_EXIT_WAIT				0.25
+
+// the directory with the descriptors of the process
+#define LOOP_FD_DIRECTORY					"/proc/self/fd"
+
+// the descriptors that a cerver with two listeners and LOOP_LISTENERS_LOOPS event loops needs at least to start:
+// the sockets of its two listeners, the backend of each loop and the two sockets of each loop but the first.
+// With the first ones the sockets of its listeners fit, and nothing else
+// valgrind runs the binary with its preload
+#define LOOP_PRELOAD_VARIABLE				"LD_PRELOAD"
+#define LOOP_VALGRIND_PRELOAD				"vgpreload"
+
+#define LOOP_LISTENERS_FDS_FIRST			2
+#define LOOP_LISTENERS_FDS_LEAST			(2 + LOOP_LISTENERS_LOOPS + (2 * (LOOP_LISTENERS_LOOPS - 1)))
 
 // the deferred requests that are completed around their request timeout, and the secs after the first one was
 // sent when the first one is completed and over which they all are; the even ones run in the event loops
@@ -2398,6 +2412,210 @@ static void test_loop_listeners_stop (void) {
 
 }
 
+// the descriptors that the process has open; the directory has its own while it is read, the same each time
+static size_t loop_open_fds (void) {
+
+	size_t count = 0;
+
+	DIR *directory = opendir (LOOP_FD_DIRECTORY);
+	if (directory) {
+		const struct dirent *entry = readdir (directory);
+		while (entry) {
+			if (entry->d_name[0] != '.') count += 1;
+
+			entry = readdir (directory);
+		}
+
+		(void) closedir (directory);
+	}
+
+	return count;
+
+}
+
+// a socket that listens in a port without sharing it: nothing else can be bound to that port
+static int loop_port_take (const u16 port) {
+
+	const int fd = socket (AF_INET, SOCK_STREAM, 0);
+	test_check (fd > -1, "socket () failed");
+
+	struct sockaddr_in address;
+	(void) memset (&address, 0, sizeof (struct sockaddr_in));
+	address.sin_family = AF_INET;
+	address.sin_port = htons (port);
+	address.sin_addr.s_addr = htonl (INADDR_ANY);
+
+	test_check_int_eq (bind (fd, (const struct sockaddr *) &address, sizeof (struct sockaddr_in)), 0, NULL);
+	test_check_int_eq (listen (fd, SOMAXCONN), 0, NULL);
+
+	return fd;
+
+}
+
+// a cerver that is started in a thread of its own, and what its start returned
+typedef struct LoopStart {
+
+	Cerver *cerver;
+	unsigned int result;
+
+} LoopStart;
+
+static void *loop_start_thread (void *start_ptr) {
+
+	LoopStart *start = (LoopStart *) start_ptr;
+
+	start->result = cerver_start (start->cerver);
+
+	return NULL;
+
+}
+
+// the start of a cerver that can not start fails in time: one that starts would block its thread, so it has
+// a deadline and the cerver is stopped, and the test fails with its message instead of hanging
+static void loop_start_expect_failure (Cerver *cerver) {
+
+	LoopStart start = { cerver, 0 };
+	pthread_t thread;
+	test_check_int_eq (pthread_create (&thread, NULL, loop_start_thread, &start), 0, NULL);
+
+	struct timespec deadline;
+	(void) clock_gettime (CLOCK_REALTIME, &deadline);
+	deadline.tv_sec += (time_t) (LOOP_STOP_TIMEOUT * test_time_scale ());
+
+	const int result = pthread_timedjoin_np (thread, NULL, &deadline);
+	if (result) {
+		(void) cerver_shutdown (cerver);
+		(void) pthread_join (thread, NULL);
+	}
+
+	test_check_int_eq (result, 0, "the cerver started");
+
+	test_check_unsigned_eq (start.result, 1, NULL);
+
+}
+
+// the port of the listener that was added to a cerver is taken by another socket: the cerver does not start,
+// and the socket of its main listener, that was already bound, is closed with it. It starts with every listener
+// or with none: after its teardown the process has the descriptors and the threads that it had
+static void test_loop_listeners_busy_port (void) {
+
+	const size_t threads = loop_event_threads_alive ();
+
+	// the main listener takes the next port of the tests, and the one that is added the one after it
+	const u16 busy_port = (u16) (loop_port + 1);
+	const int busy_fd = loop_port_take (busy_port);
+
+	const size_t fds = loop_open_fds ();
+
+	loop_listeners = true;
+
+	Cerver *cerver = loop_cerver_create ();
+
+	loop_listeners = false;
+
+	test_check_unsigned_eq (loop_listener_port, busy_port, NULL);
+
+	loop_start_expect_failure (cerver);
+
+	test_check_unsigned_eq (cerver_teardown (cerver), 0, NULL);
+
+	test_check_unsigned_eq (loop_open_fds (), fds, NULL);
+
+	loop_event_threads_expect (threads);
+
+	(void) close (busy_fd);
+
+}
+
+// under valgrind the descriptors that the process gets are not the next ones, and valgrind keeps some of its
+// own: a limit that is counted from the ones that the process has open does not say what it can still open
+static bool loop_fds_limit_is_valid (void) {
+
+	const char *preload = getenv (LOOP_PRELOAD_VARIABLE);
+
+	return !(preload && strstr (preload, LOOP_VALGRIND_PRELOAD));
+
+}
+
+// the process can open this many descriptors more than the ones that it has
+// returns the limit that it had
+static rlim_t loop_fds_limit_set (const size_t fds, const unsigned int more) {
+
+	struct rlimit limit;
+	test_check_int_eq (getrlimit (RLIMIT_NOFILE, &limit), 0, NULL);
+
+	const rlim_t previous = limit.rlim_cur;
+
+	limit.rlim_cur = (rlim_t) (fds + more);
+	test_check_int_eq (setrlimit (RLIMIT_NOFILE, &limit), 0, NULL);
+
+	return previous;
+
+}
+
+static void loop_fds_limit_restore (const rlim_t previous) {
+
+	struct rlimit limit;
+	test_check_int_eq (getrlimit (RLIMIT_NOFILE, &limit), 0, NULL);
+
+	limit.rlim_cur = previous;
+	test_check_int_eq (setrlimit (RLIMIT_NOFILE, &limit), 0, NULL);
+
+}
+
+// a cerver with two listeners and more than one event loop that runs out of descriptors while it starts: after
+// the sockets of its listeners, in the backend of a loop or in the socket that a loop opens for a listener. With
+// each descriptor more that the process can open the start fails one step later, and it always fails whole: the
+// cerver does not start, and after its teardown the process has the descriptors and the threads that it had
+static void test_loop_listeners_no_fds (void) {
+
+	if (!loop_fds_limit_is_valid ()) return;
+
+	const size_t threads = loop_event_threads_alive ();
+	const size_t fds = loop_open_fds ();
+
+	for (unsigned int more = LOOP_LISTENERS_FDS_FIRST; more < LOOP_LISTENERS_FDS_LEAST; more++) {
+		loop_listeners = true;
+
+		Cerver *cerver = loop_cerver_create ();
+
+		loop_listeners = false;
+
+		const rlim_t limit = loop_fds_limit_set (fds, more);
+
+		// in its own thread, like every cerver of these tests: the kernel ends the rings of a start that failed
+		// with work for the thread that made them, that would interrupt a recv () of this one later
+		LoopStart start = { cerver, 0 };
+		pthread_t thread;
+		test_check_int_eq (pthread_create (&thread, NULL, loop_start_thread, &start), 0, NULL);
+
+		// a start that fails returns at once: a cerver that started instead is stopped, to say it
+		struct timespec deadline;
+		(void) clock_gettime (CLOCK_REALTIME, &deadline);
+		deadline.tv_sec += (time_t) (LOOP_STOP_TIMEOUT * test_time_scale ());
+
+		const int joined = pthread_timedjoin_np (thread, NULL, &deadline);
+
+		loop_fds_limit_restore (limit);
+
+		if (joined) {
+			(void) cerver_shutdown (cerver);
+			(void) pthread_join (thread, NULL);
+		}
+
+		test_check_int_eq (joined, 0, "the cerver started without the descriptors that it needs");
+
+		test_check_unsigned_eq (start.result, 1, NULL);
+
+		test_check_unsigned_eq (cerver_teardown (cerver), 0, NULL);
+
+		test_check_unsigned_eq (loop_open_fds (), fds, NULL);
+
+		loop_event_threads_expect (threads);
+	}
+
+}
+
 // the port that the kernel gave to a listener that asked for any: it is known once its cerver started
 static u16 loop_listener_port_wait (const Cerver *cerver, const u32 listener) {
 
@@ -4424,6 +4642,8 @@ void http_tests_loop (void) {
 	test_run (test_loop_listeners);
 	test_run (test_loop_listeners_ipv6);
 	test_run (test_loop_listeners_stop);
+	test_run (test_loop_listeners_busy_port);
+	test_run (test_loop_listeners_no_fds);
 	test_run (test_loop_listeners_any_port);
 	test_run (test_loop_big);
 
