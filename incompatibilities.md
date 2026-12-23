@@ -3,6 +3,141 @@
 The changes of each version that can break code, binaries or peers built with the version before it, the newest first.
 Unlike `CHANGELOG.md`, which only has the current version, every entry stays here.
 
+## 3.0b-21 (from 3.0b-20)
+
+The WebSockets over the event loops (L9 of the roadmap): a connection of the server and a client have no thread of
+their own, a send never waits for its peer, and every name of WebSocket starts with `cerver_http_`. There is no
+compatibility layer. What changes for code of the 3.0b-20:
+
+- **The names.** `http_web_socket_*` is `cerver_http_web_socket_*`, `HttpWebSocket*` is `CerverHttpWebSocket*` and
+  `HTTP_WEB_SOCKET_*` is `CERVER_HTTP_WEB_SOCKET_*`, in every type, method, enumerator and macro. The ones that
+  also changed their shape:
+
+  | Before | Now |
+  |---|---|
+  | `http_cerver_set_web_socket_max_connections ()` | `cerver_http_set_web_socket_max_connections ()` |
+  | `http_cerver_web_socket_get_stats ()` | `cerver_http_web_sockets_get_stats ()` |
+  | `http_cerver_web_socket_count (http, room)` | `cerver_http_web_socket_count (http, target)` |
+  | `http_cerver_web_socket_broadcast (http, room, except, …)`, `http_endpoint_web_socket_broadcast ()` | `cerver_http_web_socket_broadcast (http, target, …)` |
+  | `http_cerver_web_socket_for_each (http, room, …)` | `cerver_http_web_socket_for_each (http, target, …)` |
+  | `http_cerver_set_web_socket_broadcast_timeout_milliseconds ()` | gone: a broadcast waits for no one |
+  | `http_web_socket_get_http_cerver ()` | `cerver_http_web_socket_get_http ()` |
+  | `cerver_http_{endpoint,group}_set_web_socket_{max_message,protocols,compression,compression_options,origin_check,ping_milliseconds,close_timeout_milliseconds,send_timeout_milliseconds} ()` | `cerver_http_{endpoint,group}_get_web_socket_settings ()` and `cerver_http_web_socket_settings_set_* ()` |
+  | `http_web_socket_client_set_{handlers,protocols,compression,compression_options,max_message,ping_milliseconds,close_timeout_milliseconds,send_timeout_milliseconds} ()` | `cerver_http_web_socket_client_get_settings ()` and `cerver_http_web_socket_settings_set_* ()` |
+  | `http_web_socket_client_create ()` | `cerver_http_web_socket_client_create (cerver)`, NULL for a client without a cerver |
+  | `http_web_socket_client_connect ()` (it waited for the handshake), `http_web_socket_client_connect_async ()` | `cerver_http_web_socket_client_connect ()`, that never waits |
+  | `http_web_socket_client_set_data (client, data)` | `cerver_http_web_socket_client_set_data (client, data, delete_data)` |
+
+  `cerver_http_endpoint_set_web_socket ()`, `cerver_http_group_set_web_socket ()` and
+  `cerver_http_group_web_socket_add ()` only change the type of their handlers.
+
+  The compression of the connections (`cerver/http/websockets/deflate.h`) only takes the prefix:
+  `http_web_socket_deflate_*` is `cerver_http_web_socket_deflate_*` (the budget, `_cost ()` and `_bound ()` of the
+  3.0b-18 included), `HttpWebSocketDeflate*` is `CerverHttpWebSocketDeflate*`, and `HTTP_WEB_SOCKET_DEFLATE_*` and
+  `HTTP_WEB_SOCKET_INFLATE_*` are `CERVER_HTTP_WEB_SOCKET_DEFLATE_*` and `CERVER_HTTP_WEB_SOCKET_INFLATE_*`. The
+  header includes `cerver/http/websockets/codes.h` for the role, not `frame.h`.
+
+- **A send never waits for its peer.** `cerver_http_web_socket_send ()`, `_send_text ()`, `_send_binary ()`,
+  `_send_begin ()`, `_send_write ()` and `_send_end ()` (and the three of a client) put their message in the queue of
+  its connection, that its event loop sends, and return a `CerverHttpWebSocketSendResult` instead of a `u8`:
+  `QUEUED` (0, the old success), `BACKPRESSURE` (taken, with the queue over half of its size), `REJECTED` (the
+  queue had no place: not taken), `CLOSED`, `FAILED` and `BUSY`. Code that tested `!send ()` still works for a
+  message that was taken without pressure; `cerver_http_web_socket_send_result_taken ()` is the test of both.
+  A send of a connection that ended returns `CLOSED` (it was 1).
+- **The queue.** Each connection has `CERVER_HTTP_WEB_SOCKET_DEFAULT_QUEUE_SIZE` bytes (2^20) of data that waits
+  (`cerver_http_web_socket_settings_set_queue_size ()`), and `cerver_http_web_socket_settings_set_overflow ()` says
+  what a message that does not fit does: `CERVER_HTTP_WEB_SOCKET_OVERFLOW_REJECT` (the default) or
+  `CERVER_HTTP_WEB_SOCKET_OVERFLOW_CLOSE` (the connection is closed with 1008 and the data that waits is dropped).
+  `cerver_http_web_socket_get_buffered_size ()` returns what waits, and the new handler `on_drain ()`, **the last
+  field of `CerverHttpWebSocketHandlers`**, tells once that the queue has no data again after a send that met its
+  pressure. A table of handlers that is initialized by position needs one more value.
+- **`send_timeout` is the time of a frame at the front of the queue**, not the one of each send: the connection of
+  a peer that does not take a frame in that time fails with `CERVER_HTTP_WEB_SOCKET_ERROR_SEND` and 1006, also when
+  the peer reads slowly without stopping.
+- **A message is counted as sent when its last frame left the queue**, not when its send returned
+  (`n_messages_sent`, `n_bytes_sent`); `CerverHttpWebSocketStats` has `n_overflows`, the messages that a queue did not
+  take, and the metrics have `cerver_websocket_overflows_total`.
+- **A cerver that drains with `CERVER_DRAIN_POLICY_REJECT` closes its pools before it waits for its WebSockets**
+  (the requests that wait are answered with 503 right away, as before): the handlers of the connections of an
+  endpoint with a pool run in the event loop of their connection from then on. A client of a cerver does not
+  connect while its cerver drains (`cerver_http_web_socket_client_connect ()` returns 1).
+- **The jobs of the WebSockets of a pool let the requests that wait for it go first**, for at most 16 retries
+  (about four seconds of a pool that stays full): nothing of the connection is read meanwhile, and the times of its
+  pong and of its close do not run.
+- **New, off by default: the memory of the compressions of a cerver.**
+  `cerver_http_set_web_socket_compression_memory (http, limit)` limits the memory that the compressions of the
+  WebSocket connections of an HTTP cerver take, with a `CerverHttpWebSocketDeflateBudget` of the cerver that the
+  connections of every endpoint share (`cerver_http_get_web_socket_compression_memory ()` tells what they took); an
+  endpoint whose options have a budget of their own keeps it. A client takes only the budget of its own options,
+  also when it is the client of a cerver.
+- **`on_close ()` always gets a reason that is not NULL:** an empty string, with a length of 0, for a close
+  without one (it was NULL).
+- **The handlers of an endpoint with a pool and the close of the peer:** its close is answered by the event loop
+  when it arrives, before the handlers of the messages that came before it ran, so a send of one of those handlers
+  returns `CLOSED` (it was sent before the answer of the close).
+- **`CerverHttpWebSocketStats` grows** with `n_overflows` at its end: the fields before it are where they were.
+- **The time of a closing handshake and of a pong start when their frame was sent**, not when it was asked: the
+  messages that a connection took leave before its close, each frame with the time of a send.
+- **The end of a connection is in the stats before its `on_close ()`:** `n_connections`, `n_closed`, `n_closes`,
+  `n_errors` and their metrics. Its place of `max_connections` is free some steps later, when its socket was closed.
+- **A client takes the frames that came with the response of its server whatever their size** (before, the ones
+  that fit with the response in `CERVER_HTTP_WEB_SOCKET_CLIENT_RESPONSE_SIZE`), and a server that resets its socket
+  after the closing handshake is not an error of the connection.
+- **A handler that waits holds the other connections of its event loop.** Until the 3.0b-20 every connection had
+  a thread, so a handler could wait (a query, a sleep, a send to a slow peer) and only its connection waited. Now
+  the handlers of the connections of an endpoint run where its requests do: **in the event loop of the connection
+  by default**, and while one of them waits no other connection, request or timer of that loop moves. An
+  application whose handlers wait must ask for a pool: `cerver_http_endpoint_set_pool ()` (or the one of its group
+  or of its cerver) runs them in the threads of that pool, one job at a time for each connection and in order;
+  `on_close ()` can run in the event loop when that pool takes no more jobs. The ones of a client always run in its
+  event loop. Code that kept something of a connection in the variables of a thread breaks: no connection has one.
+  - What each one costs, measured with `benchmarks/messages` (a message and its echo; a container with 4 CPUs,
+    epoll, `TYPE=test`, 2 event loops) against the thread for each connection of the 3.0b-16: in the event loop,
+    40 to 50 % more messages per second with 64 connections (266 075 against 176 098 of 64 bytes, 149 004 against
+    103 963 of 16 KB) and no loss with one; **in a pool, 9 to 11 % fewer with 64 connections and 36 to 42 % fewer
+    with one** (27 322 against 46 822 of 64 bytes, 22 567 against 35 088 of 16 KB), the price of going from the
+    loop to a thread and back for each message.
+  - **The handlers of the event loop get 32 events of a read in a turn** (messages, fragments, pings and pongs);
+    the rest of what was read waits for the next turn of the connection, after the other ones of the loop had
+    theirs, and nothing more is read meanwhile. A job of a pool takes the events of a read up to 1 MB, and the rest
+    waits for it to end. A turn and a job end where a frame does, never in the middle of one, so they can have the
+    events of one frame more. Every message arrives, in its order. The times of the pong and of the close of the
+    peer do not run while what was read waits for its turn or for its job, but what is read after the close of
+    this side left does not hold the time of the closing handshake.
+  - **A close that a handler asks for leaves before the messages that were read and still wait for their turn**,
+    which are told all the same, as the ones that arrive until the peer answers; nothing is sent after it.
+- **A stream has no thread of its own.** The pieces and the end of a message that `cerver_http_web_socket_send_begin ()`
+  started can come from any thread; while it is open the other messages of its connection are not held, their sends
+  return `CERVER_HTTP_WEB_SOCKET_SEND_BUSY`. A piece that was rejected changed nothing and is written again after
+  `on_drain ()`.
+- **`on_open ()` runs before the others see the connection.** The counts, the broadcasts, the searches and
+  `cerver_http_web_socket_for_each ()` see a connection after its `on_open ()` returned; it can already send and join
+  rooms from it.
+- **The close.** `cerver_http_web_socket_close ()` takes a code of 0 for a close frame without a payload, returns 1
+  for a connection that is already closing (it returned 0), and its frame leaves after the messages that the
+  connection took. `on_close ()` reports the code of the answer of the peer, and 1006 when the peer never answers.
+- **The rooms** have no limit by connection (they were 16): `CERVER_HTTP_WEB_SOCKET_MAX_ROOMS` is gone,
+  `cerver_http_web_socket_leave_all ()` and `cerver_http_web_socket_get_rooms_count ()` are new, and a connection
+  leaves its rooms after its `on_close ()`. `CerverHttpWebSocketTarget { room, endpoint, except }` chooses the
+  connections of a count, a broadcast or a `for_each`; NULL is every one.
+- **The ids are of the process**, the ones of the server and of the clients from the same count;
+  `cerver_http_web_socket_get_with_id ()` returns a connection by its id, with a reference.
+- **The clients.** A client lives in an event loop of its cerver, or in the one that the clients without a cerver
+  share (`cerver_http_web_socket_clients_set_backend ()` chooses its backend before the first one). Its connect
+  only starts: `on_open ()`, or `on_error ()` and `on_close ()`, tell the result.
+  `cerver_http_web_socket_client_wait ()` returns a `u8`, and it and `cerver_http_web_socket_client_delete ()` do
+  not wait from a method of a WebSocket nor from a thread of an event loop. The clients of a cerver are closed with
+  1001 when it ends.
+- **The settings are opaque.** `CerverHttpWebSocketSettings` has no public fields, and its setters return a `u8`.
+- **Four headers are not installed anymore:** `cerver/http/websockets/frame.h`, `handshake.h`, `message.h` and
+  `text.h` only had what the library uses; the opcodes, the close codes and the role are in the new
+  `cerver/http/websockets/codes.h`, and the umbrella `cerver/http/http.h` includes it. Their methods are
+  `CERVER_PRIVATE` (they are still exported, with their new names).
+- **The drain of a web cerver** asks its WebSockets and its clients for their close with 1001 before it waits, and
+  waits for them as one more of its steps, while the event loops and the pools still work; the ones that are left
+  are cut in its second pass.
+- **`libcerver.so`** exports the names of this list instead of the old ones.
+
 ## 3.0b-20 (from 3.0b-19)
 
 The rest of the 1.9.6 of the core, the listeners of a cerver in its event loops and the routes that are served in only
