@@ -189,7 +189,8 @@ CERVER_EXPORT const void *cerver_http_context_http_custom_data (
 );
 
 /**
- * @brief Returns the methods that the path of a request handles, as the value of an Allow header.
+ * @brief Returns the methods that the path of a request handles, as the value of an Allow header: only the ones
+ * that the listener of the request serves (cerver_http_endpoint_set_listener ()).
  *
  * @param[in] context the context of the request
  * @return the methods separated with ", ", like "GET, HEAD, OPTIONS"; NULL when the path matched no route
