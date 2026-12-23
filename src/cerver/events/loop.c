@@ -1311,6 +1311,22 @@ static void event_loop_abandon_deferred (EventLoop *loop) {
 
 }
 
+// a loop that finishes after the pools of its cerver were closed: the connections that wait for a place in one of
+// them (a request that went back to its pool while the cerver was drained) would never get it, and the loop
+// would never end: their requests are answered with 503
+static void event_loop_unpark_closed (EventLoop *loop) {
+
+	HttpConnection *connection = loop->active;
+	while (connection) {
+		HttpConnection *next = connection->active_next;
+
+		if (connection->state == HTTP_CONNECTION_STATE_PARKED) http_connection_abort (connection);
+
+		connection = next;
+	}
+
+}
+
 static void event_loop_stop_check (EventLoop *loop) {
 
 	if (event_loop_is_stopping (loop)) {
@@ -1322,6 +1338,8 @@ static void event_loop_stop_check (EventLoop *loop) {
 	// the sources work while the loop only stops: the requests of its connections can wait for them
 	if (__atomic_load_n (&loop->finishing, __ATOMIC_SEQ_CST)) {
 		event_loop_sources_stop (loop);
+
+		if (event_loop_parked (loop)) event_loop_unpark_closed (loop);
 
 		if (event_loop_deferred (loop)) event_loop_abandon_deferred (loop);
 	}
