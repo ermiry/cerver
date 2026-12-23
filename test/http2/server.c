@@ -191,6 +191,13 @@ static const char *server_test_http1_hidden = { "GET /json HTTP/1.1\r\nHost: loc
 #define SERVER_TEST_MEMORY_BLOCKS			(1 << 9)
 #define SERVER_TEST_MEMORY_LIMIT			(1 << 13)
 
+// the frames of a body whose data is a few bytes with the most padding that a frame takes: together they are more
+// than the window of a stream, and their data much less
+#define SERVER_TEST_PADDED_FRAMES			300
+#define SERVER_TEST_PADDED_DATA				4
+#define SERVER_TEST_PADDED_PADDING			255
+#define SERVER_TEST_PADDED_BYTE				'p'
+
 // the responses that are cut in the middle of a send, and the window of their streams, that none of them fits in
 #define SERVER_TEST_N_CUT_PATHS				4
 #define SERVER_TEST_CUT_WINDOW				(1 << 3)
@@ -2363,7 +2370,11 @@ static void test_server_heads (void) {
 			const char *length = http2_client_response_field (&response, "content-length");
 			test_check_ptr (length);
 			test_check_unsigned_eq (response.body_size, (size_t) atoi (length), NULL);
+
+			// without zlib a cerver does not compress
+			#ifdef CERVER_ZLIB
 			test_check_ptr (http2_client_response_field (&response, "content-encoding"));
+			#endif
 		}
 
 		http2_client_response_end (&response);
@@ -3242,6 +3253,57 @@ static void test_server_body_memory (void) {
 	test_check_unsigned_eq (__atomic_load_n (&server_pieces_failed, __ATOMIC_SEQ_CST), 0, NULL);
 
 	free (block);
+
+	http2_client_close (&client);
+	server_test_stop (server);
+
+}
+
+// the padding of the data of a body that its handler reads by pieces is not a part of the body, and its window
+// goes back when it arrives: it is not what the handler reads, so nothing else would give it back
+static void test_server_body_padded (void) {
+
+	ServerTest *server = server_test_start (NULL);
+	__atomic_store_n (&server_pieces_failed, 0, __ATOMIC_SEQ_CST);
+
+	Http2TestClient client;
+	http2_client_connect (&client, server->port);
+
+	u8 payload[1 + SERVER_TEST_PADDED_DATA + SERVER_TEST_PADDED_PADDING] = { 0 };
+	payload[0] = SERVER_TEST_PADDED_PADDING;
+	(void) memset (payload + 1, SERVER_TEST_PADDED_BYTE, SERVER_TEST_PADDED_DATA);
+
+	http2_client_request (&client, 1, "POST", "/pieces/sum", NULL, 0, false);
+
+	// the client does not wait for a window: the one of the cerver is open if the padding went back
+	for (unsigned int index = 0; index < SERVER_TEST_PADDED_FRAMES; index++) {
+		const bool last = (index == (SERVER_TEST_PADDED_FRAMES - 1));
+
+		http2_client_send_frame (
+			&client, HTTP2_FRAME_TYPE_DATA, HTTP2_FRAME_FLAG_PADDED | (last ? HTTP2_FRAME_FLAG_END_STREAM : 0), 1,
+			payload, sizeof (payload)
+		);
+	}
+
+	Http2TestResponse response;
+	http2_client_response_init (&response, 1);
+	test_check (http2_client_collect (&client, &response, 1, HTTP2_TEST_CLIENT_TIMEOUT), "the response did not arrive");
+	test_check_unsigned_eq (response.status, 200, NULL);
+
+	const size_t size = (size_t) SERVER_TEST_PADDED_FRAMES * SERVER_TEST_PADDED_DATA;
+
+	char expected[SERVER_TEST_DESCRIBED_SIZE] = { 0 };
+	(void) snprintf (
+		expected, sizeof (expected), "%zu|%llu|0|0|1", size, (unsigned long long) size * SERVER_TEST_PADDED_BYTE
+	);
+
+	server_test_check_body (&response, expected, strlen (expected));
+
+	http2_client_response_end (&response);
+
+	test_check_unsigned_eq (__atomic_load_n (&server_pieces_failed, __ATOMIC_SEQ_CST), 0, NULL);
+
+	server_test_check_json (&client, 3);
 
 	http2_client_close (&client);
 	server_test_stop (server);
@@ -5067,6 +5129,7 @@ void http2_tests_server (void) {
 	test_run (test_server_body_backpressure);
 	test_run (test_server_body_interrupted);
 	test_run (test_server_body_memory);
+	test_run (test_server_body_padded);
 	test_run (test_server_trailers_held);
 	test_run (test_server_body_drain);
 	test_run (test_server_body_pieces_http1);
