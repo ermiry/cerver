@@ -110,7 +110,13 @@ int http_receive_reject (
 	HttpResponse *response, const HttpReceiveStatus status
 ) {
 
-	if (!http_receive->responded) {
+	// the handler that reads the body of its request by pieces is the one that answers it: what is wrong after
+	// its headers is the error of its read, and nothing is sent from under it
+	if (http_receive->source.dispatched) {
+		if (!http_receive->body_error) http_receive->body_error = EBADMSG;
+	}
+
+	else if (!http_receive->responded) {
 		http_receive->receive_status = status;
 
 		(void) http_response_send (response, http_receive);
