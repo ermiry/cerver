@@ -3,6 +3,19 @@
 The changes of each version that can break code, binaries or peers built with the version before it, the newest first.
 Unlike `CHANGELOG.md`, which only has the current version, every entry stays here.
 
+## 1.9.7 (from 1.9.6)
+
+The files that are received: a deadline for their next bytes, and what happens to the ones that fail. The ABI and the
+wire do not change, a 1.9.7 talks with a 1.9.6, and `libcerver.so` exports the same symbols.
+
+- **The next bytes of a received file have a deadline:** 4 times the receive timeout of its socket (`SO_RCVTIMEO`), or
+  20 seconds when the socket has none, as with `CERVER_HANDLER_TYPE_POLL` or in a client with an update timeout of 0. It
+  starts again with every byte that is received.
+- **A received file that fails with bytes still to come ends its connection,** in a cerver and in a client, and what the
+  connection already received is discarded, because what follows can not be told apart from the packets. A path that
+  `file_receive_actual ()` can not open leaves the connection as it was, so its caller can try another one.
+- **A received file whose last bytes can not be written is an error,** and the file is removed.
+
 ## 1.9.6 (from 1.9.5)
 
 More than one address where a cerver listens, the drain of a thpool with a deadline and a linear sanitize. The wire does
