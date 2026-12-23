@@ -389,6 +389,9 @@ static const char *server_test_small_length = { "3" };
 // the PING ACK that arrive before the GOAWAY of a flood: the SETTINGS of the client counts as one control frame
 #define SERVER_TEST_FLOOD_PINGS				SERVER_TEST_MAX_CONTROL
 #define SERVER_TEST_FLOOD_SETTINGS			(SERVER_TEST_MAX_CONTROL - 1)
+// the WINDOW_UPDATE frames that a client can send without any DATA, and the small responses whose updates pass them
+#define SERVER_TEST_UPDATES_GRACE			(1 << 6)
+#define SERVER_TEST_SMALL_RESPONSES			((1 << 6) + (1 << 4))
 
 // the size of the fragments of a header block that grows over its limit, and the CONTINUATION frames after its
 // HEADERS that pass the limit of an attack: four times the largest list with a frame
@@ -4947,6 +4950,56 @@ static void server_test_settings_flood (const u16 port) {
 
 }
 
+// the frames that ask for nothing are counted too: no answer comes before the GOAWAY
+static void server_test_silent_flood (
+	const u16 port, const u8 type, const u8 flags, const void *payload, const size_t length, const unsigned int count
+) {
+
+	Http2TestClient client;
+	http2_client_connect (&client, port);
+
+	for (unsigned int index = 0; index < count; index++) {
+		http2_client_send_frame (&client, type, flags, 0, payload, length);
+	}
+
+	http2_client_expect_goaway (&client, HTTP2_ERROR_ENHANCE_YOUR_CALM);
+	http2_client_close (&client);
+
+}
+
+static void server_test_silent_floods (const u16 port) {
+
+	u8 increment[HTTP2_FRAME_WORD_SIZE];
+	http2_frame_word_write (increment, 1);
+
+	server_test_silent_flood (
+		port, HTTP2_FRAME_TYPE_WINDOW_UPDATE, 0, increment, sizeof (increment), SERVER_TEST_UPDATES_GRACE + SERVER_TEST_FLOOD
+	);
+	server_test_silent_flood (
+		port, SERVER_TEST_UNKNOWN_TYPE, 0, server_test_ping_payload, HTTP2_FRAME_PING_SIZE, SERVER_TEST_FLOOD
+	);
+	server_test_silent_flood (port, HTTP2_FRAME_TYPE_SETTINGS, HTTP2_FRAME_FLAG_ACK, NULL, 0, SERVER_TEST_FLOOD);
+	server_test_silent_flood (
+		port, HTTP2_FRAME_TYPE_PING, HTTP2_FRAME_FLAG_ACK, server_test_ping_payload, HTTP2_FRAME_PING_SIZE, SERVER_TEST_FLOOD
+	);
+
+}
+
+// a client that gives back the window of each small DATA is not an attack
+static void server_test_small_updates (const u16 port) {
+
+	Http2TestClient client;
+	http2_client_connect (&client, port);
+	client.auto_window = true;
+
+	for (unsigned int index = 0; index < SERVER_TEST_SMALL_RESPONSES; index++) {
+		server_test_check_json (&client, (2 * index) + 1);
+	}
+
+	http2_client_close (&client);
+
+}
+
 // the fragments of a header block that never ends
 static void server_test_block_flood (const u16 port) {
 
@@ -5006,10 +5059,12 @@ static void test_server_defenses (void) {
 	server_test_empty_data_flood (server->port);
 	server_test_settings_flood (server->port);
 	server_test_block_flood (server->port);
+	server_test_silent_floods (server->port);
+	server_test_small_updates (server->port);
 	server_test_silent_settings (server->port);
 
 	test_check_unsigned_eq (server_test_wait_active (server, 0), 0, NULL);
-	test_check (server_test_stats (server).n_abuse_connections >= 5, "the attacks were not counted");
+	test_check (server_test_stats (server).n_abuse_connections >= 9, "the attacks were not counted");
 
 	server_test_stop (server);
 
