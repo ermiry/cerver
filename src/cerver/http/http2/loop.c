@@ -831,6 +831,7 @@ static u8 http2_loop_fill_data (Http2Connection *connection, Http2Stream *stream
 	if (!retval) {
 		stream->send_window -= (i64) length;
 		connection->send_window -= (i64) length;
+		http2_connection_updates_sent (connection, (u32) length);
 		connection->framed += length;
 
 		if (end) http2_loop_answered (stream, HTTP2_STREAM_EVENT_SEND_DATA_END);

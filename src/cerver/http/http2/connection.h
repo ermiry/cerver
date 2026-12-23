@@ -337,6 +337,10 @@ struct Http2Connection {
 	unsigned int n_resets;
 	unsigned int n_control_frames;
 
+	// the WINDOW_UPDATE frames that its client can still send, and the bytes of DATA that did not count for one yet
+	unsigned int updates_left;
+	u32 updates_bytes;
+
 	double last_activity;
 
 	// the requests that its streams handled
@@ -516,6 +520,10 @@ static inline bool http2_response_status_is_valid (const unsigned int status) {
 
 // the length that the head of a response says, for the end of its stream
 CERVER_HIDDEN void http2_stream_response_length (Http2Stream *stream, const HttpHeaders *fields);
+
+// a frame of DATA was sent: its client can give back its window
+// called with the mutex of the connection
+CERVER_HIDDEN void http2_connection_updates_sent (Http2Connection *connection, const u32 length);
 
 // deletes the receives that were detached; called without the mutex of the connection
 CERVER_HIDDEN void http2_connection_detached_delete (Http2Connection *connection);

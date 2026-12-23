@@ -65,7 +65,10 @@ struct _HttpCerver;
 /** @brief The streams that a client can reset in a window, by default (the rapid reset attack). */
 #define HTTP2_DEFAULT_MAX_RESETS					(1 << 9)
 
-/** @brief The control frames (PING, SETTINGS, PRIORITY, empty ones) that a client can send in a window, by default. */
+/**
+ * @brief The control frames that a client can send in a window, by default: PING, SETTINGS, PRIORITY,
+ * PRIORITY_UPDATE, the empty and unknown ones, and the WINDOW_UPDATE that no DATA explains.
+ */
 #define HTTP2_DEFAULT_MAX_CONTROL_FRAMES			(1 << 11)
 
 /** @brief The bytes of the requests that a connection keeps in memory, by default. */

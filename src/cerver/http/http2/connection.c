@@ -5,10 +5,10 @@
 #include <string.h>
 #include <time.h>
 
-#include <poll.h>
-#include <pthread.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#include <poll.h>
+#include <pthread.h>
 #include <sys/socket.h>
 #include <sys/types.h>
 #include <sys/uio.h>
@@ -103,6 +103,14 @@ static void http2_stream_rejected (void *stream_ptr);
 static void http2_connection_tunnel_feed (Http2Connection *connection, const Http2Actions *actions);
 static void http2_connection_tunnels_tick (Http2Connection *connection, const bool ending);
 
+// the WINDOW_UPDATE frames that a client can send before they count as the ones of an attack: some in each window of
+// time, the ones of each stream, the ones of each frame of DATA (its stream and the connection), one for each part of
+// the bytes, and the most that are kept
+#define HTTP2_ABUSE_UPDATE_GRACE				(1 << 6)
+#define HTTP2_ABUSE_UPDATE_PER_STREAM			2
+#define HTTP2_ABUSE_UPDATE_PER_FRAME			2
+#define HTTP2_ABUSE_UPDATE_BYTES				(1 << 10)
+#define HTTP2_ABUSE_UPDATE_MAX					(1 << 16)
 #pragma region time
 
 double http2_time (void) {
@@ -868,6 +876,15 @@ void http2_stream_cancel (Http2Connection *connection, Http2Stream *stream) {
 
 #pragma region abuse
 
+// called with the mutex of the connection
+static void http2_connection_updates_allow (Http2Connection *connection, const unsigned int updates) {
+
+	const unsigned int left = connection->updates_left + updates;
+
+	connection->updates_left = (left < HTTP2_ABUSE_UPDATE_MAX) ? left : HTTP2_ABUSE_UPDATE_MAX;
+
+}
+
 // the frames of an attack are counted in a window that starts again when it ends
 // called with the mutex of the connection
 static void http2_connection_abuse_window (Http2Connection *connection) {
@@ -878,6 +895,8 @@ static void http2_connection_abuse_window (Http2Connection *connection) {
 		connection->abuse_started = now;
 		connection->n_resets = 0;
 		connection->n_control_frames = 0;
+
+		http2_connection_updates_allow (connection, HTTP2_ABUSE_UPDATE_GRACE);
 	}
 
 }
@@ -903,6 +922,34 @@ static Http2Error http2_connection_count_control (Http2Connection *connection) {
 
 	return (connection->n_control_frames > connection->settings.max_control_frames) ?
 		HTTP2_ERROR_ENHANCE_YOUR_CALM : HTTP2_ERROR_NO_ERROR;
+
+}
+
+// the client can give back the window of the DATA that it gets, in small pieces too
+void http2_connection_updates_sent (Http2Connection *connection, const u32 length) {
+
+	// an empty one takes no window, there is nothing to give back
+	if (length) {
+		const u32 bytes = connection->updates_bytes + length;
+
+		connection->updates_bytes = bytes % HTTP2_ABUSE_UPDATE_BYTES;
+		http2_connection_updates_allow (connection, HTTP2_ABUSE_UPDATE_PER_FRAME + (bytes / HTTP2_ABUSE_UPDATE_BYTES));
+	}
+
+}
+
+// only the ones that no DATA explains are the ones of an attack
+// called with the mutex of the connection
+static Http2Error http2_connection_count_update (Http2Connection *connection) {
+
+	Http2Error error = HTTP2_ERROR_NO_ERROR;
+
+	http2_connection_abuse_window (connection);
+
+	if (connection->updates_left) connection->updates_left -= 1;
+	else error = http2_connection_count_control (connection);
+
+	return error;
 
 }
 
@@ -1426,6 +1473,8 @@ static Http2Stream *http2_connection_stream_open (
 	if (stream) {
 		stream->state = connection->block_end_stream ?
 			HTTP2_STREAM_STATE_HALF_CLOSED_REMOTE : HTTP2_STREAM_STATE_OPEN;
+
+		http2_connection_updates_allow (connection, HTTP2_ABUSE_UPDATE_PER_STREAM);
 	}
 
 	else {
@@ -2067,8 +2116,12 @@ static void http2_connection_on_settings (
 
 	if (frame->flags & HTTP2_FRAME_FLAG_ACK) {
 		// the first frame of a client is its settings, not the acknowledgement of the ones of the cerver
-		if (connection->settings_received) http2_connection_settings_acknowledged (connection);
-		else actions->error = HTTP2_ERROR_PROTOCOL_ERROR;
+		if (!connection->settings_received) actions->error = HTTP2_ERROR_PROTOCOL_ERROR;
+
+		// the cerver sends its settings once
+		else if (connection->settings_acknowledged) actions->error = http2_connection_count_control (connection);
+
+		else http2_connection_settings_acknowledged (connection);
 
 		return;
 	}
@@ -2103,6 +2156,8 @@ static void http2_connection_on_ping (
 		actions->ping = payload;
 	}
 
+	// the acknowledgement of a PING that the cerver did not send
+	else actions->error = http2_connection_count_control (connection);
 }
 
 static void http2_connection_on_window_update (
@@ -2110,6 +2165,9 @@ static void http2_connection_on_window_update (
 ) {
 
 	const u32 increment = http2_frame_word_read (payload) & HTTP2_FRAME_WORD_MASK;
+
+	actions->error = http2_connection_count_update (connection);
+	if (actions->error != HTTP2_ERROR_NO_ERROR) return;
 
 	if (!frame->stream_id) {
 		actions->error = http2_window_increase (&connection->send_window, increment);
@@ -2168,8 +2226,8 @@ static void http2_connection_on_frame_actual (
 		// its client takes no more responses than the ones of its streams
 		case HTTP2_FRAME_TYPE_GOAWAY: connection->closing = true; break;
 
-		// the priorities of RFC 9218 and the frames that the cerver does not know are ignored
-		default: break;
+		// the frames that the cerver does not know are ignored
+		default: actions->error = http2_connection_count_control (connection); break;
 	}
 
 }
@@ -2400,6 +2458,7 @@ static u32 http2_stream_window_take (Http2Stream *stream, const size_t length) {
 			taken = (u32) fits;
 			stream->send_window -= (i64) taken;
 			connection->send_window -= (i64) taken;
+			http2_connection_updates_sent (connection, taken);
 		}
 
 		// the socket is not kept while the stream waits: the frames that wait leave first
@@ -2952,6 +3011,7 @@ static u32 http2_tunnel_window_take (Http2Stream *stream, const size_t length, i
 		taken = (u32) fits;
 		stream->send_window -= (i64) taken;
 		connection->send_window -= (i64) taken;
+		http2_connection_updates_sent (connection, taken);
 	}
 
 	(void) pthread_mutex_unlock (&connection->mutex);
@@ -3637,6 +3697,8 @@ Http2Connection *http2_connection_create (CerverReceive *cr) {
 		connection->error = HTTP2_ERROR_NO_ERROR;
 
 		connection->abuse_started = http2_time ();
+		connection->updates_left = HTTP2_ABUSE_UPDATE_GRACE;
+
 		connection->last_activity = connection->abuse_started;
 
 		if (!connection->decoder || !connection->encoder || !connection->streams || !connection->reset_streams) {
