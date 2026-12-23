@@ -171,6 +171,8 @@ void cerver_stop_request (Cerver *cerver) {
 			(void) shutdown (sock, SHUT_RDWR);
 		}
 
+		cerver_listeners_shutdown (cerver);
+
 		// the other sockets of the event loops stop listening at the same time: a client that connects now is
 		// refused and tries another server, it is not left in a queue that is reset when its loop ends. Only the
 		// first stop: the loops close their sockets after it, and a later one could take another socket that
@@ -215,6 +217,8 @@ void cerver_close_socket (Cerver *cerver) {
 
 		cerver->sock = -1;
 	}
+
+	cerver_listeners_close (cerver);
 
 }
 
