@@ -36,7 +36,6 @@
 // the poll () of the thread that started the cerver has no timeout: the stop pipe of the cerver or a signal end it
 #define EVENT_LOOP_GROUP_WAIT_FOREVER			(-1)
 
-#define EVENT_LOOP_GROUP_MILLISECONDS_PER_SECOND		1000
 #define EVENT_LOOP_GROUP_NANOSECONDS_PER_MILLISECOND	1000000L
 
 #pragma region loops
@@ -588,16 +587,18 @@ static void event_loop_group_sleep (void) {
 }
 
 // checks the loops every EVENT_LOOP_GROUP_POLL milliseconds until the condition is true
-// returns false when the milliseconds ended first, 0 waits without a limit
+// returns false when the deadline came first: one that already passed only checks the condition once,
+// EVENT_LOOP_GROUP_NO_DEADLINE waits without a limit
 static bool event_loop_group_wait_until (
 	const EventLoopGroup *group,
-	bool (*condition) (const EventLoopGroup *group), const u64 milliseconds
+	bool (*condition) (const EventLoopGroup *group), const u64 deadline
 ) {
 
-	const u64 start = event_clock_milliseconds ();
-
 	bool done = condition (group);
-	while (!done && (!milliseconds || ((event_clock_milliseconds () - start) < milliseconds))) {
+	while (
+		!done
+		&& ((deadline == EVENT_LOOP_GROUP_NO_DEADLINE) || (event_clock_milliseconds () < deadline))
+	) {
 		event_loop_group_sleep ();
 
 		done = condition (group);
@@ -607,7 +608,25 @@ static bool event_loop_group_wait_until (
 
 }
 
-bool event_loop_group_quiesce (EventLoopGroup *group, const bool reject, const time_t timeout) {
+// the loops wait to be quiet until the part of the deadline that is kept for the rejection: the grace, or the
+// share of what is left when that is shorter, so a short drain still waits for the requests that are arriving
+static u64 event_loop_group_quiet_deadline (const u64 deadline) {
+
+	u64 quiet_deadline = deadline;
+
+	if (deadline != EVENT_LOOP_GROUP_NO_DEADLINE) {
+		const u64 now = event_clock_milliseconds ();
+		const u64 left = (deadline > now) ? (deadline - now) : 0;
+		const u64 share = left / EVENT_LOOP_GROUP_REJECT_SHARE;
+
+		quiet_deadline = deadline - ((share < EVENT_LOOP_GROUP_REJECT_GRACE) ? share : EVENT_LOOP_GROUP_REJECT_GRACE);
+	}
+
+	return quiet_deadline;
+
+}
+
+bool event_loop_group_quiesce (EventLoopGroup *group, const bool reject, const u64 deadline) {
 
 	bool quiet = true;
 
@@ -615,17 +634,14 @@ bool event_loop_group_quiesce (EventLoopGroup *group, const bool reject, const t
 		event_loop_group_stop (group, reject);
 
 		quiet = event_loop_group_wait_until (
-			group, event_loop_group_is_quiet,
-			(u64) timeout * EVENT_LOOP_GROUP_MILLISECONDS_PER_SECOND
+			group, event_loop_group_is_quiet, event_loop_group_quiet_deadline (deadline)
 		);
 
-		// the time ended: what the loops still read is answered with 503 or closed
+		// the time ended: what the loops still read is answered with 503 or closed in the grace
 		if (!quiet) {
 			event_loop_group_stop (group, true);
 
-			quiet = event_loop_group_wait_until (
-				group, event_loop_group_is_quiet, EVENT_LOOP_GROUP_REJECT_GRACE
-			);
+			quiet = event_loop_group_wait_until (group, event_loop_group_is_quiet, deadline);
 		}
 	}
 
@@ -646,12 +662,9 @@ static bool event_loop_group_is_settled (const EventLoopGroup *group) {
 
 }
 
-bool event_loop_group_settle (const EventLoopGroup *group, const time_t timeout) {
+bool event_loop_group_settle (const EventLoopGroup *group, const u64 deadline) {
 
-	return group ? event_loop_group_wait_until (
-		group, event_loop_group_is_settled,
-		(u64) timeout * EVENT_LOOP_GROUP_MILLISECONDS_PER_SECOND
-	) : true;
+	return group ? event_loop_group_wait_until (group, event_loop_group_is_settled, deadline) : true;
 
 }
 
@@ -670,7 +683,7 @@ static void event_loop_group_join (EventLoopGroup *group) {
 
 }
 
-bool event_loop_group_finish (EventLoopGroup *group, const time_t timeout) {
+bool event_loop_group_finish (EventLoopGroup *group, const u64 deadline) {
 
 	bool ended = true;
 
@@ -679,10 +692,7 @@ bool event_loop_group_finish (EventLoopGroup *group, const time_t timeout) {
 			event_loop_finish (group->loops[idx]);
 		}
 
-		ended = event_loop_group_wait_until (
-			group, event_loop_group_has_ended,
-			(u64) timeout * EVENT_LOOP_GROUP_MILLISECONDS_PER_SECOND
-		);
+		ended = event_loop_group_wait_until (group, event_loop_group_has_ended, deadline);
 
 		event_loop_group_join (group);
 	}

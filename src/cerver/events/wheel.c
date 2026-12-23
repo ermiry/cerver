@@ -12,6 +12,9 @@
 static const u64 event_clock_milliseconds_per_second = 1000;
 static const u64 event_clock_nanoseconds_per_millisecond = 1000000;
 
+// the deadline of a wait without a limit
+static const u64 event_clock_no_deadline = 0;
+
 #pragma region clock
 
 u64 event_clock_milliseconds (void) {
@@ -21,6 +24,30 @@ u64 event_clock_milliseconds (void) {
 
 	return ((u64) now.tv_sec * event_clock_milliseconds_per_second)
 		+ ((u64) now.tv_nsec / event_clock_nanoseconds_per_millisecond);
+
+}
+
+time_t event_clock_seconds_left (const u64 deadline) {
+
+	const u64 now = event_clock_milliseconds ();
+	const u64 left = (deadline > now) ? (deadline - now) : 0;
+
+	return (time_t) ((left + event_clock_milliseconds_per_second - 1) / event_clock_milliseconds_per_second);
+
+}
+
+const struct timespec *event_clock_deadline_timespec (const u64 deadline, struct timespec *value) {
+
+	const struct timespec *retval = NULL;
+
+	if (deadline != event_clock_no_deadline) {
+		value->tv_sec = (time_t) (deadline / event_clock_milliseconds_per_second);
+		value->tv_nsec = (long) ((deadline % event_clock_milliseconds_per_second) * event_clock_nanoseconds_per_millisecond);
+
+		retval = value;
+	}
+
+	return retval;
 
 }
 

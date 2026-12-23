@@ -221,15 +221,19 @@ CERVER_HIDDEN unsigned int cerver_http_pools_start (struct _HttpCerver *http_cer
 /**
  * @internal
  * @brief Drains the named pools of an HTTP cerver, like the cerver drains its thpool (thpool_drain ()); the pools
- * share the timeout.
+ * share the deadline.
+ *
+ * A pool whose turn comes when the deadline passed does not wait: it stops taking jobs, rejects the ones that it
+ * has queued and it is counted when it was not idle.
  *
  * @param[in,out] http_cerver the HTTP cerver
  * @param[in] run_queued true to run the jobs that wait in their queues, false to drop them
- * @param[in] timeout the seconds for all the pools, #THPOOL_DRAIN_TIMEOUT_NONE waits until every job has finished
- * @return the pools that still had threads working when the time ended, 0 when every pool was drained
+ * @param[in] deadline the milliseconds of event_clock_milliseconds () when the drain ends,
+ * #EVENT_LOOP_GROUP_NO_DEADLINE waits until every job has finished
+ * @return the pools that still had threads working or jobs queued when the time ended, 0 when every pool was drained
  */
 CERVER_HIDDEN unsigned int cerver_http_pools_drain (
-	struct _HttpCerver *http_cerver, const bool run_queued, const time_t timeout
+	struct _HttpCerver *http_cerver, const bool run_queued, const u64 deadline
 );
 
 /**
