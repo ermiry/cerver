@@ -39,6 +39,9 @@
 #define HTTP2_EXAMPLE_CONNECTION_QUEUE		16
 #define HTTP2_EXAMPLE_THREADS				4
 
+// the downloads leave after the other responses of their connection, in turns between them (RFC 9218)
+#define HTTP2_EXAMPLE_DOWNLOADS_URGENCY		6
+
 #define HTTP2_EXAMPLE_EVENTS_VARIABLE		"CERVER_HTTP2_EVENTS"
 #define HTTP2_EXAMPLE_TLS_VARIABLE			"CERVER_HTTP2_TLS"
 #define HTTP2_EXAMPLE_CERTIFICATE_VARIABLE	"CERVER_HTTP2_CERTIFICATE"
@@ -293,6 +296,16 @@ static void http2_route (
 
 }
 
+static void http2_downloads (HttpCerver *http_cerver) {
+
+	HttpGroup *downloads = http_cerver_group_create (http_cerver, "downloads");
+	if (downloads) {
+		http_group_set_priority (downloads, HTTP2_EXAMPLE_DOWNLOADS_URGENCY, true);
+		(void) http_group_get (downloads, "large", http2_large_handler);
+	}
+
+}
+
 static void http2_configure (HttpCerver *http_cerver) {
 
 	(void) http_cerver_set_http2 (http_cerver, true);
@@ -305,6 +318,8 @@ static void http2_configure (HttpCerver *http_cerver) {
 	http2_route (http_cerver, REQUEST_METHOD_GET, "large", http2_large_handler);
 	http2_route (http_cerver, REQUEST_METHOD_GET, "file", http2_file_handler);
 	http2_route (http_cerver, REQUEST_METHOD_GET, "stream", http2_stream_handler);
+
+	http2_downloads (http_cerver);
 
 	http2_web_sockets (http_cerver);
 
