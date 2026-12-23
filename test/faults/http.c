@@ -15,6 +15,7 @@
 #include <cerver/connection/end.h>
 #include <cerver/core/cerver.h>
 #include <cerver/core/end.h>
+#include <cerver/core/listener.h>
 #include <cerver/handler/handler.h>
 
 #include <cerver/http/core/context.h>
@@ -28,6 +29,7 @@
 #include <cerver/http/requests/request.h>
 #include <cerver/http/responses/response.h>
 #include "cerver/http/responses/prepared.h"
+#include "cerver/http/routes/internal.h"
 #include <cerver/http/routes/route.h>
 #include <cerver/http/routes/tree.h>
 #include <cerver/http/security/auth.h>
@@ -291,6 +293,59 @@ static void faults_http_bearer_arena (HttpCerver *http_cerver) {
 
 }
 
+// the listeners of the cerver of the routes that are served in one of them: the main one and one more
+#define FAULTS_HTTP_LISTENERS			2
+#define FAULTS_HTTP_LISTENER_ADDRESS	"127.0.0.1"
+#define FAULTS_HTTP_LISTENER_PORT		0
+#define FAULTS_HTTP_LISTENER_ERROR		"each listener"
+
+static void faults_http_listeners_handler (CerverHttpContext *context) {
+
+	(void) context;
+
+}
+
+// a node with an endpoint that is served in one listener keeps what each listener serves of it, the only
+// calloc () of its size: without it the routes do not compile, and the cerver does not start with routes
+// that every listener would serve
+static void faults_http_routes_listeners (void) {
+
+	Cerver *cerver = cerver_create_web (FAULTS_CERVER_HTTP_NAME, FAULTS_CERVER_HTTP_PORT, CERVER_DEFAULT_CONNECTION_QUEUE);
+	test_check_ptr (cerver);
+
+	u32 added = CERVER_LISTENER_MAIN;
+	test_check_unsigned_eq (
+		cerver_listener_add (cerver, FAULTS_HTTP_LISTENER_ADDRESS, FAULTS_HTTP_LISTENER_PORT, &added), 0, NULL
+	);
+
+	test_check_unsigned_eq (cerver_get_n_listeners (cerver), FAULTS_HTTP_LISTENERS, NULL);
+
+	CerverHttp *http_cerver = cerver_http_get (cerver);
+
+	CerverHttpGroup *group = cerver_http_group_create (http_cerver, "internal");
+	test_check_ptr (group);
+
+	cerver_http_group_set_listener (group, added);
+	test_check_ptr (cerver_http_group_get (group, "metrics", faults_http_listeners_handler));
+
+	const unsigned int triggered = faults_triggered (FAULTS_FUNCTION_CALLOC);
+
+	faults_arm (FAULTS_FUNCTION_CALLOC, true, FAULTS_HTTP_LISTENERS * sizeof (HttpRouteListener));
+	const u8 result = cerver_http_routes_compile (http_cerver);
+	faults_disarm (FAULTS_FUNCTION_CALLOC);
+
+	test_check_unsigned_eq (faults_triggered (FAULTS_FUNCTION_CALLOC), triggered + 1, "the listeners were not allocated");
+
+	test_check_unsigned_eq (result, 1, NULL);
+
+	const char *error = cerver_http_routes_error (http_cerver);
+	test_check_ptr (error);
+	test_check_ptr (strstr (error, FAULTS_HTTP_LISTENER_ERROR));
+
+	test_check_unsigned_eq (cerver_teardown (cerver), 0, NULL);
+
+}
+
 #pragma region parser
 
 #define FAULTS_HTTP_CONNECTIONS			2
@@ -450,6 +505,8 @@ void faults_tests_http (void) {
 	test_check_unsigned_eq (cerver_teardown (cerver), 0, NULL);
 
 	faults_http_fields_grow ();
+
+	faults_http_routes_listeners ();
 
 	(void) printf ("Done!\n");
 
