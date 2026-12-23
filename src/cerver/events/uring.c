@@ -78,6 +78,10 @@ static unsigned int uring_accept (EventBackend *backend, EventHandle *handle) {
 		submission->ioprio = IORING_ACCEPT_MULTISHOT;
 		submission->accept_flags = SOCK_NONBLOCK | SOCK_CLOEXEC;
 
+		// the accept of a stop that ended is of the past: the stop can end before the last connection of its
+		// accept, that leaves the handle marked, and an error of this accept would be taken as the end of a stop
+		handle->stopped = false;
+
 		handle->operations |= EVENT_OPERATION_ACCEPT;
 
 		retval = 0;
@@ -416,6 +420,26 @@ static int uring_wait (
 
 			count += uring_completed (uring, data, result, flags, handler, args);
 		}
+	}
+
+	return count;
+
+}
+
+int event_backend_uring_complete (
+	EventBackend *backend, EventHandle *handle, const unsigned int operation,
+	const int result, const bool more, const EventCompletionHandler handler, void *args
+) {
+
+	int count = -1;
+
+	if (backend && handle && handler && (backend->type == CERVER_EVENTS_BACKEND_URING)) {
+		const unsigned int tag = (operation == EVENT_OPERATION_STOP) ? URING_TAG_STOP : URING_TAG_ACCEPT;
+
+		count = uring_completed (
+			(EventBackendUring *) backend, (u64) (uintptr_t) handle | tag,
+			result, more ? IORING_CQE_F_MORE : 0, handler, args
+		);
 	}
 
 	return count;
