@@ -7,6 +7,8 @@
 #include <time.h>
 
 #include <arpa/inet.h>
+#include <dlfcn.h>
+#include <netdb.h>
 #include <netinet/in.h>
 #include <poll.h>
 #include <pthread.h>
@@ -42,6 +44,10 @@
 #define CLIENT_TEST_ALARM					(1 << 9)
 
 #define CLIENT_TEST_URL_SIZE				(1 << 8)
+
+// the attempt of a client is waited for in pauses of a millisecond, up to the seconds of the other waits
+#define CLIENT_TEST_CONNECT_PAUSE		1000000
+#define CLIENT_TEST_CONNECT_WAITS		(TEST_WAIT_SECONDS * 1000)
 #define CLIENT_TEST_MESSAGE_SIZE			(1 << 19)
 #define CLIENT_TEST_LARGE_MESSAGE			300000
 
@@ -82,6 +88,13 @@ typedef struct ClientTestState {
 	CerverHttpWebSocketClient *own_client;
 	unsigned int own_calls;
 
+	// the client that its own on_message deletes when it gets a message of a burst; the messages of the burst
+	// that came out of their order, the ones that came after on_close (), and the most events of a turn
+	CerverHttpWebSocketClient *burst_client;
+	unsigned int burst_disorder;
+	unsigned int burst_late;
+	unsigned int burst_turn;
+
 	pthread_mutex_t mutex;
 	u8 message[CLIENT_TEST_MESSAGE_SIZE];
 	size_t message_size;
@@ -108,7 +121,100 @@ static void client_test_state_reset (void) {
 	__atomic_store_n (&state.own_client, NULL, __ATOMIC_SEQ_CST);
 	__atomic_store_n (&state.own_calls, 0, __ATOMIC_SEQ_CST);
 
+	__atomic_store_n (&state.burst_client, NULL, __ATOMIC_SEQ_CST);
+	__atomic_store_n (&state.burst_disorder, 0, __ATOMIC_SEQ_CST);
+	__atomic_store_n (&state.burst_late, 0, __ATOMIC_SEQ_CST);
+	__atomic_store_n (&state.burst_turn, 0, __ATOMIC_SEQ_CST);
+
 }
+
+#pragma region lookup
+
+typedef int (*ClientTestLookup) (
+	const char *__restrict node, const char *__restrict service,
+	const struct addrinfo *__restrict hints, struct addrinfo **__restrict results
+);
+
+// the lookups of the addresses wait here while a test holds them
+static pthread_mutex_t client_test_lookup_mutex = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t client_test_lookup_cond = PTHREAD_COND_INITIALIZER;
+static bool client_test_lookup_held = false;
+
+// the lookups that started since the last hold, and the ones of them that found it
+static unsigned int client_test_lookups = 0;
+static unsigned int client_test_lookups_waiting = 0;
+
+static void client_test_lookup_hold (void) {
+
+	(void) pthread_mutex_lock (&client_test_lookup_mutex);
+
+	client_test_lookup_held = true;
+
+	__atomic_store_n (&client_test_lookups, 0, __ATOMIC_SEQ_CST);
+	__atomic_store_n (&client_test_lookups_waiting, 0, __ATOMIC_SEQ_CST);
+
+	(void) pthread_mutex_unlock (&client_test_lookup_mutex);
+
+}
+
+static void client_test_lookup_let_go (void) {
+
+	(void) pthread_mutex_lock (&client_test_lookup_mutex);
+
+	client_test_lookup_held = false;
+
+	(void) pthread_cond_broadcast (&client_test_lookup_cond);
+
+	(void) pthread_mutex_unlock (&client_test_lookup_mutex);
+
+}
+
+static void client_test_lookup_wait (void) {
+
+	(void) pthread_mutex_lock (&client_test_lookup_mutex);
+
+	test_counter_add (&client_test_lookups);
+
+	if (client_test_lookup_held) test_counter_add (&client_test_lookups_waiting);
+
+	while (client_test_lookup_held) (void) pthread_cond_wait (&client_test_lookup_cond, &client_test_lookup_mutex);
+
+	(void) pthread_mutex_unlock (&client_test_lookup_mutex);
+
+}
+
+// the getaddrinfo () of the system, the one after this program
+static ClientTestLookup client_test_lookup_next (void) {
+
+	static ClientTestLookup next = NULL;
+
+	ClientTestLookup found = __atomic_load_n (&next, __ATOMIC_ACQUIRE);
+	if (!found) {
+		// a function pointer can not be converted from a void * in ISO C, its bytes are copied
+		void *symbol = dlsym (RTLD_NEXT, "getaddrinfo");
+		(void) memcpy (&found, &symbol, sizeof (ClientTestLookup));
+		__atomic_store_n (&next, found, __ATOMIC_RELEASE);
+	}
+
+	return found;
+
+}
+
+// the library calls this one: the symbols of the program go before the ones of its libraries
+int getaddrinfo (
+	const char *__restrict node, const char *__restrict service,
+	const struct addrinfo *__restrict hints, struct addrinfo **__restrict results
+) {
+
+	client_test_lookup_wait ();
+
+	ClientTestLookup next = client_test_lookup_next ();
+
+	return next ? next (node, service, hints, results) : EAI_FAIL;
+
+}
+
+#pragma endregion
 
 #pragma region handlers
 
@@ -119,11 +225,43 @@ static void client_test_on_open (CerverHttpWebSocket *web_socket) {
 
 }
 
+// the messages of a burst, that came with the response of its server: each one is its place in it. The events
+// of a turn are the value of CERVER_HTTP_WEB_SOCKET_TURN_EVENTS, that only loop.c knows
+#define CLIENT_TEST_BURST_MESSAGES			1000
+#define CLIENT_TEST_BURST_DELETE_AT			100
+#define CLIENT_TEST_BURST_INDEX_SIZE		2
+#define CLIENT_TEST_BURST_BYTE_BITS			0xFF
+#define CLIENT_TEST_BURST_BYTE_SHIFT		8
+#define CLIENT_TEST_BURST_TURN_EVENTS		(1 << 5)
+
+// a message of a burst: its order, and the delete of its client from this method, that only closes it, with
+// the messages after it still waiting for their turn
+static void client_test_burst_message (
+	CerverHttpWebSocket *web_socket, CerverHttpWebSocketClient *client, const u8 *bytes, const size_t size
+) {
+
+	const unsigned int place = __atomic_load_n (&state.messages, __ATOMIC_SEQ_CST);
+	const unsigned int index = (size == CLIENT_TEST_BURST_INDEX_SIZE) ?
+		(((unsigned int) bytes[0] << CLIENT_TEST_BURST_BYTE_SHIFT) | bytes[1]) : CLIENT_TEST_BURST_MESSAGES;
+
+	if (index != place) test_counter_add (&state.burst_disorder);
+
+	if (__atomic_load_n (&state.closed, __ATOMIC_SEQ_CST)) test_counter_add (&state.burst_late);
+
+	if (web_socket->turn > __atomic_load_n (&state.burst_turn, __ATOMIC_SEQ_CST)) {
+		__atomic_store_n (&state.burst_turn, web_socket->turn, __ATOMIC_SEQ_CST);
+	}
+
+	if (index == CLIENT_TEST_BURST_DELETE_AT) cerver_http_web_socket_client_delete (client);
+
+}
+
 static void client_test_on_message (
 	CerverHttpWebSocket *web_socket, CerverHttpWebSocketOpcode type, const void *data, size_t size
 ) {
 
-	(void) web_socket;
+	CerverHttpWebSocketClient *burst_client = __atomic_load_n (&state.burst_client, __ATOMIC_SEQ_CST);
+	if (burst_client) client_test_burst_message (web_socket, burst_client, (const u8 *) data, size);
 
 	(void) pthread_mutex_lock (&state.mutex);
 	if (size <= CLIENT_TEST_MESSAGE_SIZE) {
@@ -171,7 +309,8 @@ static void client_test_on_error (CerverHttpWebSocket *web_socket, CerverHttpWeb
 
 static const CerverHttpWebSocketHandlers client_test_handlers = {
 	NULL, client_test_on_open, client_test_on_message, NULL,
-	NULL, NULL, client_test_on_close, client_test_on_error
+	NULL, NULL, client_test_on_close, client_test_on_error,
+	NULL
 };
 
 // the server echoes, and closes with 4002 when it receives "close"
@@ -185,7 +324,8 @@ static void client_test_server_message (
 }
 
 static const CerverHttpWebSocketHandlers client_test_server_handlers = {
-	NULL, NULL, client_test_server_message, NULL, NULL, NULL, NULL, NULL
+	NULL, NULL, client_test_server_message, NULL, NULL, NULL, NULL, NULL,
+	NULL
 };
 
 // the server closes the connection that it just accepted
@@ -196,7 +336,8 @@ static void client_test_server_leave (CerverHttpWebSocket *web_socket) {
 }
 
 static const CerverHttpWebSocketHandlers client_test_leaving_handlers = {
-	NULL, client_test_server_leave, NULL, NULL, NULL, NULL, NULL, NULL
+	NULL, client_test_server_leave, NULL, NULL, NULL, NULL, NULL, NULL,
+	NULL
 };
 
 static unsigned int client_test_authenticate (CerverHttpContext *context) {
@@ -251,14 +392,14 @@ static ClientTestServer *client_test_server_start (const u16 port) {
 
 	const char *protocols[] = { "chat.v2", "chat" };
 	CerverHttpEndpoint *with_protocols = cerver_http_group_web_socket_add (ws, "protocols", NULL);
-	test_check_unsigned_eq (cerver_http_endpoint_set_web_socket_protocols (with_protocols, protocols, 2), 0, NULL);
+	test_check_unsigned_eq (cerver_http_web_socket_settings_set_protocols (cerver_http_endpoint_get_web_socket_settings (with_protocols), protocols, 2), 0, NULL);
 
 	CerverHttpEndpoint *auth = cerver_http_group_web_socket_add (ws, "auth", NULL);
 	cerver_http_endpoint_set_auth (auth, HTTP_ROUTE_AUTH_TYPE_CUSTOM);
 	cerver_http_endpoint_set_authentication_handler (auth, client_test_authenticate);
 
 	CerverHttpEndpoint *compressed = cerver_http_group_web_socket_add (ws, "compressed", NULL);
-	cerver_http_endpoint_set_web_socket_compression (compressed, true);
+	cerver_http_web_socket_settings_set_compression (cerver_http_endpoint_get_web_socket_settings (compressed), true);
 
 	test_check_ptr (cerver_http_group_web_socket_add (ws, "leaving", &client_test_leaving_handlers));
 
@@ -294,19 +435,55 @@ static void client_test_url (char *url, const u16 port, const char *path) {
 
 }
 
-static CerverHttpWebSocketClient *client_test_create (const u16 port, const char *path) {
+// a client of a cerver runs in its event loops, one without a cerver in the loop that the clients share
+static CerverHttpWebSocketClient *client_test_create_of (Cerver *cerver, const u16 port, const char *path) {
 
-	CerverHttpWebSocketClient *client = cerver_http_web_socket_client_create ();
+	CerverHttpWebSocketClient *client = cerver_http_web_socket_client_create (cerver);
 	test_check_ptr (client);
 
 	char url[CLIENT_TEST_URL_SIZE];
 	client_test_url (url, port, path);
 	test_check_unsigned_eq (cerver_http_web_socket_client_set_url (client, url), 0, NULL);
 
-	cerver_http_web_socket_client_set_handlers (client, &client_test_handlers);
+	cerver_http_web_socket_settings_set_handlers (cerver_http_web_socket_client_get_settings (client), &client_test_handlers);
 	cerver_http_web_socket_client_set_timeouts_milliseconds (client, CLIENT_TEST_TIMEOUT, CLIENT_TEST_TIMEOUT);
 
 	return client;
+
+}
+
+static CerverHttpWebSocketClient *client_test_create (const u16 port, const char *path) {
+
+	return client_test_create_of (NULL, port, path);
+
+}
+
+// connects and waits for the result of the attempt, that the methods of the client report: 0 when its
+// connection opened, 1 when it could not start or its attempt failed
+static u8 client_test_connect (CerverHttpWebSocketClient *client) {
+
+	u8 retval = 1;
+
+	const unsigned int opened = __atomic_load_n (&state.opened, __ATOMIC_SEQ_CST);
+	const unsigned int closed = __atomic_load_n (&state.closed, __ATOMIC_SEQ_CST);
+
+	if (!cerver_http_web_socket_client_connect (client)) {
+		const struct timespec pause = { 0, CLIENT_TEST_CONNECT_PAUSE };
+
+		for (
+			unsigned int waits = 0;
+			(waits < CLIENT_TEST_CONNECT_WAITS)
+				&& (__atomic_load_n (&state.opened, __ATOMIC_SEQ_CST) == opened)
+				&& (__atomic_load_n (&state.closed, __ATOMIC_SEQ_CST) == closed);
+			waits++
+		) {
+			(void) nanosleep (&pause, NULL);
+		}
+
+		if (__atomic_load_n (&state.opened, __ATOMIC_SEQ_CST) != opened) retval = 0;
+	}
+
+	return retval;
 
 }
 
@@ -459,7 +636,7 @@ static void test_client_backoff (void) {
 
 static void test_client_urls (void) {
 
-	CerverHttpWebSocketClient *client = cerver_http_web_socket_client_create ();
+	CerverHttpWebSocketClient *client = cerver_http_web_socket_client_create (NULL);
 	test_check_ptr (client);
 
 	test_check_unsigned_eq (cerver_http_web_socket_client_set_url (client, "ws://example.com"), 0, NULL);
@@ -511,22 +688,22 @@ static void test_client_urls (void) {
 
 	// the subprotocols are tokens, and a list that is rejected leaves none
 	const char *injected[] = { "chat", "chat\r\nInjected: yes" };
-	test_check_unsigned_eq (cerver_http_web_socket_client_set_protocols (client, injected, 2), 1, NULL);
+	test_check_unsigned_eq (cerver_http_web_socket_settings_set_protocols (cerver_http_web_socket_client_get_settings (client), injected, 2), 1, NULL);
 	test_check_unsigned_eq (client->settings.n_protocols, 0, NULL);
 
 	const char *missing[] = { "chat", NULL };
-	test_check_unsigned_eq (cerver_http_web_socket_client_set_protocols (client, missing, 2), 1, NULL);
+	test_check_unsigned_eq (cerver_http_web_socket_settings_set_protocols (cerver_http_web_socket_client_get_settings (client), missing, 2), 1, NULL);
 	test_check_unsigned_eq (client->settings.n_protocols, 0, NULL);
 
 	const char *list[] = { "chat, other" };
-	test_check_unsigned_eq (cerver_http_web_socket_client_set_protocols (client, list, 1), 1, NULL);
+	test_check_unsigned_eq (cerver_http_web_socket_settings_set_protocols (cerver_http_web_socket_client_get_settings (client), list, 1), 1, NULL);
 
 	const char *empty[] = { "" };
-	test_check_unsigned_eq (cerver_http_web_socket_client_set_protocols (client, empty, 1), 1, NULL);
+	test_check_unsigned_eq (cerver_http_web_socket_settings_set_protocols (cerver_http_web_socket_client_get_settings (client), empty, 1), 1, NULL);
 	test_check_unsigned_eq (client->settings.n_protocols, 0, NULL);
 
 	const char *tokens[] = { "chat.v2", "chat" };
-	test_check_unsigned_eq (cerver_http_web_socket_client_set_protocols (client, tokens, 2), 0, NULL);
+	test_check_unsigned_eq (cerver_http_web_socket_settings_set_protocols (cerver_http_web_socket_client_get_settings (client), tokens, 2), 0, NULL);
 	test_check_unsigned_eq (client->settings.n_protocols, 2, NULL);
 
 	test_check_unsigned_eq (cerver_http_web_socket_client_add_header (client, "Bad", "a\r\nInjected: yes"), 1, NULL);
@@ -556,7 +733,7 @@ static void test_client_echo (void) {
 	ClientTestServer *server = client_test_server_start (client_test_port++);
 
 	CerverHttpWebSocketClient *client = client_test_create (server->port, "/ws/echo");
-	test_check_unsigned_eq (cerver_http_web_socket_client_connect (client), 0, NULL);
+	test_check_unsigned_eq (client_test_connect (client), 0, NULL);
 	test_check_unsigned_eq (test_wait_counter (&state.opened, 1, TEST_WAIT_SECONDS), 1, NULL);
 
 	test_check_unsigned_eq (cerver_http_web_socket_client_send_text (client, "hello", 5), 0, NULL);
@@ -585,19 +762,56 @@ static void test_client_echo (void) {
 	test_check_unsigned_eq (__atomic_load_n (&state.closed, __ATOMIC_SEQ_CST), 1, NULL);
 	test_check_unsigned_eq (__atomic_load_n (&state.last_code, __ATOMIC_SEQ_CST), 1000, NULL);
 	test_check_unsigned_eq (__atomic_load_n (&state.errors, __ATOMIC_SEQ_CST), 0, NULL);
-	test_check_unsigned_eq (cerver_http_web_socket_client_send_text (client, "late", 4), 1, NULL);
+	test_check_unsigned_eq (cerver_http_web_socket_client_send_text (client, "late", 4), CERVER_HTTP_WEB_SOCKET_SEND_CLOSED, NULL);
 
 	cerver_http_web_socket_client_delete (client);
 
 	// the server closes, the client answers and waits for the end of the TCP connection
 	client_test_state_reset ();
 	client = client_test_create (server->port, "/ws/echo");
-	test_check_unsigned_eq (cerver_http_web_socket_client_connect (client), 0, NULL);
+	test_check_unsigned_eq (client_test_connect (client), 0, NULL);
 	test_check_unsigned_eq (cerver_http_web_socket_client_send_text (client, "close", 5), 0, NULL);
 	cerver_http_web_socket_client_wait (client);
 	test_check_unsigned_eq (__atomic_load_n (&state.last_code, __ATOMIC_SEQ_CST), 4002, NULL);
 	cerver_http_web_socket_client_delete (client);
 
+	client_test_server_stop (server);
+
+}
+
+// a client of a cerver uses the event loops of its cerver, and it ends with it: the drain of its cerver closes
+// its connection with 1001, and it does not connect again after it, so nothing that an on_close () opens holds
+// the drain
+static void test_client_of_cerver (void) {
+
+	client_test_state_reset ();
+
+	ClientTestServer *server = client_test_server_start (client_test_port++);
+	ClientTestServer *owner = client_test_server_start (client_test_port++);
+
+	CerverHttpWebSocketClient *client = client_test_create_of (owner->cerver, server->port, "/ws/echo");
+	test_check_unsigned_eq (client_test_connect (client), 0, NULL);
+	test_check_true (cerver_http_web_sockets_alive (owner->cerver));
+	test_check_unsigned_eq (cerver_http_web_sockets_left (owner->cerver), 1, NULL);
+
+	test_check_unsigned_eq (cerver_http_web_socket_client_send_text (client, "hello", 5), 0, NULL);
+	client_test_expect_message (1, CERVER_HTTP_WEB_SOCKET_OPCODE_TEXT, "hello", 5);
+
+	// what the drain of the cerver of the client does first
+	cerver_http_web_sockets_go_away (owner->cerver);
+
+	cerver_http_web_socket_client_wait (client);
+	test_check_unsigned_eq (__atomic_load_n (&state.closed, __ATOMIC_SEQ_CST), 1, NULL);
+	test_check_unsigned_eq (__atomic_load_n (&state.going_away, __ATOMIC_SEQ_CST), 1, NULL);
+	test_check_unsigned_eq (cerver_http_web_sockets_left (owner->cerver), 0, NULL);
+
+	test_check_unsigned_eq (cerver_http_web_socket_client_connect (client), 1, NULL);
+	test_check_unsigned_eq (cerver_http_web_sockets_left (owner->cerver), 0, NULL);
+	test_check_unsigned_eq (__atomic_load_n (&state.opened, __ATOMIC_SEQ_CST), 1, NULL);
+
+	cerver_http_web_socket_client_delete (client);
+
+	client_test_server_stop (owner);
 	client_test_server_stop (server);
 
 }
@@ -610,8 +824,8 @@ static void test_client_handshake (void) {
 
 	CerverHttpWebSocketClient *client = client_test_create (server->port, "/ws/protocols");
 	const char *protocols[] = { "x-unknown", "chat" };
-	test_check_unsigned_eq (cerver_http_web_socket_client_set_protocols (client, protocols, 2), 0, NULL);
-	test_check_unsigned_eq (cerver_http_web_socket_client_connect (client), 0, NULL);
+	test_check_unsigned_eq (cerver_http_web_socket_settings_set_protocols (cerver_http_web_socket_client_get_settings (client), protocols, 2), 0, NULL);
+	test_check_unsigned_eq (client_test_connect (client), 0, NULL);
 
 	CerverHttpWebSocket *web_socket = cerver_http_web_socket_client_get_web_socket (client);
 	test_check_str_eq (cerver_http_web_socket_get_protocol (web_socket), "chat", NULL);
@@ -620,19 +834,19 @@ static void test_client_handshake (void) {
 
 	// the authentication of the endpoint with a header of the client
 	client = client_test_create (server->port, "/ws/auth");
-	test_check_unsigned_eq (cerver_http_web_socket_client_connect (client), 1, NULL);
+	test_check_unsigned_eq (client_test_connect (client), 1, NULL);
 	test_check_unsigned_eq (__atomic_load_n (&state.last_error, __ATOMIC_SEQ_CST), CERVER_HTTP_WEB_SOCKET_ERROR_HANDSHAKE, NULL);
 	test_check_unsigned_eq (__atomic_load_n (&state.last_code, __ATOMIC_SEQ_CST), CERVER_HTTP_WEB_SOCKET_CLOSE_ABNORMAL, NULL);
 
 	test_check_unsigned_eq (cerver_http_web_socket_client_add_header (client, "Authorization", client_test_secret), 0, NULL);
-	test_check_unsigned_eq (cerver_http_web_socket_client_connect (client), 0, NULL);
+	test_check_unsigned_eq (client_test_connect (client), 0, NULL);
 	cerver_http_web_socket_client_delete (client);
 
 	if (cerver_http_web_socket_deflate_available ()) {
 		client_test_state_reset ();
 		client = client_test_create (server->port, "/ws/compressed");
-		cerver_http_web_socket_client_set_compression (client, true);
-		test_check_unsigned_eq (cerver_http_web_socket_client_connect (client), 0, NULL);
+		cerver_http_web_socket_settings_set_compression (cerver_http_web_socket_client_get_settings (client), true);
+		test_check_unsigned_eq (client_test_connect (client), 0, NULL);
 
 		web_socket = cerver_http_web_socket_client_get_web_socket (client);
 		test_check_true (cerver_http_web_socket_is_compressed (web_socket));
@@ -649,8 +863,8 @@ static void test_client_handshake (void) {
 
 		// an endpoint without the extension ignores the offer
 		client = client_test_create (server->port, "/ws/echo");
-		cerver_http_web_socket_client_set_compression (client, true);
-		test_check_unsigned_eq (cerver_http_web_socket_client_connect (client), 0, NULL);
+		cerver_http_web_socket_settings_set_compression (cerver_http_web_socket_client_get_settings (client), true);
+		test_check_unsigned_eq (client_test_connect (client), 0, NULL);
 		web_socket = cerver_http_web_socket_client_get_web_socket (client);
 		test_check_false (cerver_http_web_socket_is_compressed (web_socket));
 		cerver_http_web_socket_release (web_socket);
@@ -736,7 +950,8 @@ static void client_test_on_echo (
 
 static const CerverHttpWebSocketHandlers client_test_echo_handlers = {
 	NULL, client_test_on_open, client_test_on_echo, NULL,
-	NULL, NULL, client_test_on_close, client_test_on_error
+	NULL, NULL, client_test_on_close, client_test_on_error,
+	NULL
 };
 
 // many threads send with the same client, the masks of their frames never mix:
@@ -750,8 +965,8 @@ static void test_client_concurrent (void) {
 	__atomic_store_n (&client_test_sender_mixed, 0, __ATOMIC_SEQ_CST);
 
 	CerverHttpWebSocketClient *client = client_test_create (server->port, "/ws/echo");
-	cerver_http_web_socket_client_set_handlers (client, &client_test_echo_handlers);
-	test_check_unsigned_eq (cerver_http_web_socket_client_connect (client), 0, NULL);
+	cerver_http_web_socket_settings_set_handlers (cerver_http_web_socket_client_get_settings (client), &client_test_echo_handlers);
+	test_check_unsigned_eq (client_test_connect (client), 0, NULL);
 
 	pthread_t threads[CLIENT_TEST_SENDERS];
 	ClientTestSender senders[CLIENT_TEST_SENDERS];
@@ -786,12 +1001,12 @@ static void client_test_server_wait_connections (const ClientTestServer *server,
 	CerverHttp *http_cerver = cerver_http_get (server->cerver);
 
 	const double deadline = test_wait_now () + (double) TEST_WAIT_SECONDS;
-	while ((http_cerver_web_socket_count (http_cerver, NULL) != expected) && (test_wait_now () < deadline)) {
+	while ((cerver_http_web_socket_count (http_cerver, NULL) != expected) && (test_wait_now () < deadline)) {
 		struct timespec interval = { 0, CLIENT_TEST_WAIT_INTERVAL };
 		(void) nanosleep (&interval, NULL);
 	}
 
-	test_check_unsigned_eq (http_cerver_web_socket_count (http_cerver, NULL), expected, NULL);
+	test_check_unsigned_eq (cerver_http_web_socket_count (http_cerver, NULL), expected, NULL);
 
 }
 
@@ -804,7 +1019,7 @@ static void test_client_reconnect (void) {
 
 	CerverHttpWebSocketClient *client = client_test_create (port, "/ws/echo");
 	cerver_http_web_socket_client_set_reconnect_milliseconds (client, true, CLIENT_TEST_RECONNECT_MIN, CLIENT_TEST_RECONNECT_MAX);
-	test_check_unsigned_eq (cerver_http_web_socket_client_connect (client), 0, NULL);
+	test_check_unsigned_eq (client_test_connect (client), 0, NULL);
 
 	client_test_server_wait_connections (server, 1);
 
@@ -846,7 +1061,7 @@ static void test_client_reconnect_ends (void) {
 
 	CerverHttpWebSocketClient *client = client_test_create (port, "/ws/echo");
 	cerver_http_web_socket_client_set_reconnect_milliseconds (client, true, CLIENT_TEST_RECONNECT_MIN, CLIENT_TEST_RECONNECT_MAX);
-	test_check_unsigned_eq (cerver_http_web_socket_client_connect (client), 0, NULL);
+	test_check_unsigned_eq (client_test_connect (client), 0, NULL);
 
 	// the thread of the client ends with its connection, it does not open another one
 	test_check_unsigned_eq (cerver_http_web_socket_client_close (client, CERVER_HTTP_WEB_SOCKET_CLOSE_NORMAL, NULL), 0, NULL);
@@ -864,7 +1079,7 @@ static void test_client_reconnect_ends (void) {
 	client_test_state_reset ();
 	client = client_test_create (port, "/ws/auth");
 	cerver_http_web_socket_client_set_reconnect_milliseconds (client, true, CLIENT_TEST_RECONNECT_MIN, CLIENT_TEST_RECONNECT_MAX);
-	test_check_unsigned_eq (cerver_http_web_socket_client_connect_async (client), 0, NULL);
+	test_check_unsigned_eq (cerver_http_web_socket_client_connect (client), 0, NULL);
 
 	test_check (
 		test_wait_counter (&state.errors, CLIENT_TEST_REJECTED_ATTEMPTS, TEST_WAIT_SECONDS) >= CLIENT_TEST_REJECTED_ATTEMPTS,
@@ -882,7 +1097,7 @@ static void test_client_reconnect_ends (void) {
 	client_test_state_reset ();
 	client = client_test_create (client_test_port++, "/");
 	cerver_http_web_socket_client_set_reconnect_milliseconds (client, true, CLIENT_TEST_LONG_BACKOFF, CLIENT_TEST_LONG_BACKOFF);
-	test_check_unsigned_eq (cerver_http_web_socket_client_connect_async (client), 0, NULL);
+	test_check_unsigned_eq (cerver_http_web_socket_client_connect (client), 0, NULL);
 	test_check_unsigned_eq (test_wait_counter (&state.errors, 1, TEST_WAIT_SECONDS), 1, NULL);
 	test_check_unsigned_eq (__atomic_load_n (&state.last_error, __ATOMIC_SEQ_CST), CERVER_HTTP_WEB_SOCKET_ERROR_CONNECT, NULL);
 
@@ -941,7 +1156,7 @@ static void test_client_reconnect_connect_timeout (void) {
 	cerver_http_web_socket_client_set_reconnect_milliseconds (client, true, CLIENT_TEST_RECONNECT_MIN, CLIENT_TEST_RECONNECT_MAX);
 
 	const double start = test_wait_now ();
-	test_check_unsigned_eq (cerver_http_web_socket_client_connect_async (client), 0, NULL);
+	test_check_unsigned_eq (cerver_http_web_socket_client_connect (client), 0, NULL);
 
 	// a refused connect ends in microseconds; the deadline of the client ends with less than a millisecond left,
 	// so the attempt that waits takes about its timeout, compared with half of it
@@ -982,7 +1197,7 @@ static void test_client_reconnect_unstable (void) {
 		client, true, CLIENT_TEST_UNSTABLE_RECONNECT_MIN, CLIENT_TEST_LONG_BACKOFF
 	);
 
-	test_check_unsigned_eq (cerver_http_web_socket_client_connect_async (client), 0, NULL);
+	test_check_unsigned_eq (cerver_http_web_socket_client_connect (client), 0, NULL);
 
 	test_check (
 		test_wait_counter (&state.closed, CLIENT_TEST_UNSTABLE_CONNECTIONS, TEST_WAIT_SECONDS)
@@ -1013,7 +1228,7 @@ static void test_client_own_thread (void) {
 	ClientTestServer *server = client_test_server_start (port);
 
 	CerverHttpWebSocketClient *client = client_test_create (port, "/ws/echo");
-	test_check_unsigned_eq (cerver_http_web_socket_client_connect (client), 0, NULL);
+	test_check_unsigned_eq (client_test_connect (client), 0, NULL);
 
 	__atomic_store_n (&state.own_client, client, __ATOMIC_SEQ_CST);
 
@@ -1035,7 +1250,7 @@ static void test_client_refused (void) {
 	client_test_state_reset ();
 
 	CerverHttpWebSocketClient *client = client_test_create (client_test_port++, "/");
-	test_check_unsigned_eq (cerver_http_web_socket_client_connect_async (client), 0, NULL);
+	test_check_unsigned_eq (cerver_http_web_socket_client_connect (client), 0, NULL);
 	cerver_http_web_socket_client_wait (client);
 
 	test_check_unsigned_eq (__atomic_load_n (&state.errors, __ATOMIC_SEQ_CST), 1, NULL);
@@ -1044,6 +1259,137 @@ static void test_client_refused (void) {
 	test_check_unsigned_eq (__atomic_load_n (&state.opened, __ATOMIC_SEQ_CST), 0, NULL);
 
 	cerver_http_web_socket_client_delete (client);
+
+}
+
+// milliseconds that a delete has to return before the lookup that it waits for is let go: it must not
+#define CLIENT_TEST_DELETE_PAUSE			(test_milliseconds (1 << 7))
+#define CLIENT_TEST_NANOSECONDS_PER_MILLISECOND	1000000L
+
+// the deletes that returned
+static unsigned int client_test_deletes = 0;
+
+static void *client_test_deleter (void *client_ptr) {
+
+	cerver_http_web_socket_client_delete ((CerverHttpWebSocketClient *) client_ptr);
+
+	test_counter_add (&client_test_deletes);
+
+	return NULL;
+
+}
+
+// connects a client whose lookup of the address of its server is held, and waits until it is
+static void client_test_connect_held (CerverHttpWebSocketClient *client) {
+
+	client_test_lookup_hold ();
+
+	test_check_unsigned_eq (cerver_http_web_socket_client_connect (client), 0, NULL);
+	test_check_unsigned_eq (test_wait_counter (&client_test_lookups_waiting, 1, TEST_WAIT_SECONDS), 1, NULL);
+
+}
+
+// a client that is deleted while a thread looks for the addresses of its server: the delete waits for that thread,
+// and the loop does not use the client after it told the delete that it can go on (that was a use after free,
+// that only a sanitizer sees)
+static void test_client_delete_resolving (void) {
+
+	client_test_state_reset ();
+	__atomic_store_n (&client_test_deletes, 0, __ATOMIC_SEQ_CST);
+
+	// nothing listens in its port: its attempt is left before it connects
+	CerverHttpWebSocketClient *client = client_test_create (client_test_port++, "/");
+	client_test_connect_held (client);
+
+	pthread_t deleter;
+	test_check_int_eq (pthread_create (&deleter, NULL, client_test_deleter, client), 0, NULL);
+
+	const unsigned int milliseconds = CLIENT_TEST_DELETE_PAUSE;
+	const struct timespec pause = {
+		milliseconds / CLIENT_TEST_MILLISECONDS_PER_SECOND,
+		(long) (milliseconds % CLIENT_TEST_MILLISECONDS_PER_SECOND) * CLIENT_TEST_NANOSECONDS_PER_MILLISECOND
+	};
+
+	(void) nanosleep (&pause, NULL);
+	test_check_unsigned_eq (
+		__atomic_load_n (&client_test_deletes, __ATOMIC_SEQ_CST), 0, "the delete did not wait for the lookup"
+	);
+
+	client_test_lookup_let_go ();
+
+	test_check_int_eq (pthread_join (deleter, NULL), 0, NULL);
+	test_check_unsigned_eq (__atomic_load_n (&client_test_deletes, __ATOMIC_SEQ_CST), 1, NULL);
+
+}
+
+// a client that is closed and connected again while a thread still looks for the addresses of its first attempt:
+// the second connect returns 0 and its attempt starts when that thread returns
+static void test_client_connect_resolving (void) {
+
+	client_test_state_reset ();
+	ClientTestServer *server = client_test_server_start (client_test_port++);
+
+	CerverHttpWebSocketClient *client = client_test_create (server->port, "/ws/echo");
+	client_test_connect_held (client);
+
+	// the attempt is left: the client is at rest before its lookup returns
+	test_check_unsigned_eq (cerver_http_web_socket_client_close (client, CERVER_HTTP_WEB_SOCKET_CLOSE_NORMAL, NULL), 0, NULL);
+	test_check_unsigned_eq (cerver_http_web_socket_client_wait (client), 0, NULL);
+
+	test_check_unsigned_eq (cerver_http_web_socket_client_connect (client), 0, NULL);
+
+	client_test_lookup_let_go ();
+
+	test_check_unsigned_eq (
+		test_wait_counter (&state.opened, 1, TEST_WAIT_SECONDS), 1, "the connect that waited for the lookup never opened"
+	);
+
+	// the one of the attempt that was left and the one of the second connect
+	test_check_unsigned_eq (__atomic_load_n (&client_test_lookups, __ATOMIC_SEQ_CST), 2, NULL);
+
+	test_check_unsigned_eq (cerver_http_web_socket_client_send_text (client, "hello", 5), 0, NULL);
+	client_test_expect_message (1, CERVER_HTTP_WEB_SOCKET_OPCODE_TEXT, "hello", 5);
+
+	test_check_unsigned_eq (cerver_http_web_socket_client_close (client, CERVER_HTTP_WEB_SOCKET_CLOSE_NORMAL, NULL), 0, NULL);
+	test_check_unsigned_eq (cerver_http_web_socket_client_wait (client), 0, NULL);
+
+	test_check_unsigned_eq (__atomic_load_n (&state.closed, __ATOMIC_SEQ_CST), 1, NULL);
+	test_check_unsigned_eq (__atomic_load_n (&state.errors, __ATOMIC_SEQ_CST), 0, NULL);
+
+	cerver_http_web_socket_client_delete (client);
+	client_test_server_stop (server);
+
+}
+
+// the most secs that the stop of a cerver with a client takes, a quarter of the default timeout of its drain
+#define CLIENT_TEST_DRAIN_SECONDS			(CERVER_DEFAULT_DRAIN_TIMEOUT / 4.0)
+
+// the drain of a cerver with a client that is connected to another one: its connection is closed with 1001 and
+// the cerver ends without its drain timeout; the client is still whole, it connects no more and it is deleted
+static void test_client_drained (void) {
+
+	client_test_state_reset ();
+
+	ClientTestServer *server = client_test_server_start (client_test_port++);
+	ClientTestServer *owner = client_test_server_start (client_test_port++);
+
+	CerverHttpWebSocketClient *client = client_test_create_of (owner->cerver, server->port, "/ws/echo");
+	test_check_unsigned_eq (client_test_connect (client), 0, NULL);
+	client_test_server_wait_connections (server, 1);
+
+	const double start = test_wait_now ();
+	client_test_server_stop (owner);
+	test_check ((test_wait_now () - start) < CLIENT_TEST_DRAIN_SECONDS, "the client held the drain of its cerver");
+
+	test_check_unsigned_eq (__atomic_load_n (&state.closed, __ATOMIC_SEQ_CST), 1, NULL);
+	test_check_unsigned_eq (__atomic_load_n (&state.going_away, __ATOMIC_SEQ_CST), 1, NULL);
+	test_check_unsigned_eq (__atomic_load_n (&state.errors, __ATOMIC_SEQ_CST), 0, NULL);
+
+	test_check_unsigned_eq (cerver_http_web_socket_client_connect (client), 1, NULL);
+
+	cerver_http_web_socket_client_delete (client);
+
+	client_test_server_stop (server);
 
 }
 
@@ -1065,9 +1411,21 @@ typedef enum ClientTestFake {
 	CLIENT_TEST_FAKE_SILENT = 9,
 
 	// a response whose headers never end
-	CLIENT_TEST_FAKE_ENDLESS = 10
+	CLIENT_TEST_FAKE_ENDLESS = 10,
+
+	// a message that follows the response in the same send, larger than the buffer of a response
+	CLIENT_TEST_FAKE_PENDING_LARGE = 11,
+	// the server closes, and it resets its socket when the client answered
+	CLIENT_TEST_FAKE_RESET = 12,
+
+	// many small messages follow the response in the same send
+	CLIENT_TEST_FAKE_BURST = 13
 
 } ClientTestFake;
+
+// the bytes of the message that follows a response, some times the ones that the client keeps of a response
+#define CLIENT_TEST_PENDING_LARGE_SIZE		(CERVER_HTTP_WEB_SOCKET_CLIENT_RESPONSE_SIZE << 2)
+#define CLIENT_TEST_PENDING_LARGE_BYTE		'p'
 
 // the bytes of the header without an end of the endless response, more than the client reads of a response
 #define CLIENT_TEST_ENDLESS_SIZE			(CERVER_HTTP_WEB_SOCKET_CLIENT_RESPONSE_SIZE << 1)
@@ -1159,6 +1517,59 @@ static void client_test_fake_endless (const int fd) {
 
 }
 
+// the response and a message of many times its size leave in one send: a read of the client can bring the end
+// of the response with more bytes than it keeps of one
+static void client_test_fake_respond_large (const int fd, const char *response, const size_t length) {
+
+	const size_t size = length + CERVER_HTTP_WEB_SOCKET_FRAME_HEADER_MAX_SIZE + CLIENT_TEST_PENDING_LARGE_SIZE;
+
+	u8 *bytes = (u8 *) malloc (size);
+	u8 *payload = (u8 *) malloc (CLIENT_TEST_PENDING_LARGE_SIZE);
+	test_check (bytes && payload, "no memory for the large message");
+
+	(void) memset (payload, CLIENT_TEST_PENDING_LARGE_BYTE, CLIENT_TEST_PENDING_LARGE_SIZE);
+	(void) memcpy (bytes, response, length);
+
+	const size_t frame = raw_frame (
+		bytes + length, true, false, CERVER_HTTP_WEB_SOCKET_OPCODE_BINARY, payload, CLIENT_TEST_PENDING_LARGE_SIZE, false
+	);
+
+	raw_send (fd, bytes, length + frame);
+
+	free (payload);
+	free (bytes);
+
+}
+
+// the response and a burst of small messages leave in one send: the client gets them with its response, many
+// times the events of a turn of its loop
+static void client_test_fake_respond_burst (const int fd, const char *response, const size_t length) {
+
+	const size_t frame_size = CERVER_HTTP_WEB_SOCKET_FRAME_HEADER_MAX_SIZE + CLIENT_TEST_BURST_INDEX_SIZE;
+
+	u8 *bytes = (u8 *) malloc (length + (CLIENT_TEST_BURST_MESSAGES * frame_size));
+	test_check_ptr (bytes);
+
+	(void) memcpy (bytes, response, length);
+
+	size_t size = length;
+	for (unsigned int index = 0; index < CLIENT_TEST_BURST_MESSAGES; index++) {
+		const u8 place[CLIENT_TEST_BURST_INDEX_SIZE] = {
+			(u8) ((index >> CLIENT_TEST_BURST_BYTE_SHIFT) & CLIENT_TEST_BURST_BYTE_BITS),
+			(u8) (index & CLIENT_TEST_BURST_BYTE_BITS)
+		};
+
+		size += raw_frame (
+			bytes + size, true, false, CERVER_HTTP_WEB_SOCKET_OPCODE_BINARY, place, CLIENT_TEST_BURST_INDEX_SIZE, false
+		);
+	}
+
+	raw_send (fd, bytes, size);
+
+	free (bytes);
+
+}
+
 // the response of each behavior, and what follows it
 static void client_test_fake_respond (ClientTestFakeServer *fake, const int fd, const char *accept) {
 
@@ -1188,6 +1599,14 @@ static void client_test_fake_respond (ClientTestFakeServer *fake, const int fd, 
 		for (int i = 0; i < length; i++) raw_send (fd, response + i, 1);
 	}
 
+	else if (fake->behavior == CLIENT_TEST_FAKE_PENDING_LARGE) {
+		client_test_fake_respond_large (fd, response, (size_t) length);
+	}
+
+	else if (fake->behavior == CLIENT_TEST_FAKE_BURST) {
+		client_test_fake_respond_burst (fd, response, (size_t) length);
+	}
+
 	else {
 		raw_send (fd, response, (size_t) length);
 	}
@@ -1208,7 +1627,7 @@ static void client_test_fake_after (ClientTestFakeServer *fake, const int fd) {
 		raw_send (fd, frame, raw_frame (frame, true, false, CERVER_HTTP_WEB_SOCKET_OPCODE_TEXT, "masked", 6, true));
 	}
 
-	else if (fake->behavior == CLIENT_TEST_FAKE_CLOSE) {
+	else if ((fake->behavior == CLIENT_TEST_FAKE_CLOSE) || (fake->behavior == CLIENT_TEST_FAKE_RESET)) {
 		raw_send (fd, frame, raw_frame (frame, true, false, CERVER_HTTP_WEB_SOCKET_OPCODE_CLOSE, "\x03\xE8", 2, false));
 	}
 
@@ -1236,6 +1655,12 @@ static void *client_test_fake_thread (void *fake_ptr) {
 			client_test_fake_request (fd, accept_value);
 			client_test_fake_respond (fake, fd, accept_value);
 			client_test_fake_after (fake, fd);
+
+			// a close that does not linger resets the connection
+			if (fake->behavior == CLIENT_TEST_FAKE_RESET) {
+				const struct linger reset = { 1, 0 };
+				(void) setsockopt (fd, SOL_SOCKET, SO_LINGER, &reset, sizeof (reset));
+			}
 		}
 
 		else {
@@ -1270,7 +1695,7 @@ static void test_client_cancel (void) {
 
 	CerverHttpWebSocketClient *client = client_test_create (fake.port, "/fake");
 	cerver_http_web_socket_client_set_timeouts_milliseconds (client, CLIENT_TEST_CANCEL_TIMEOUT, CLIENT_TEST_CANCEL_TIMEOUT);
-	test_check_unsigned_eq (cerver_http_web_socket_client_connect_async (client), 0, NULL);
+	test_check_unsigned_eq (cerver_http_web_socket_client_connect (client), 0, NULL);
 
 	// the server has the connection and it never answers the handshake
 	test_check_unsigned_eq (test_wait_counter (&fake.accepted, 1, TEST_WAIT_SECONDS), 1, NULL);
@@ -1298,18 +1723,23 @@ static u8 client_test_fake (const ClientTestFake behavior, ClientTestFakeServer 
 
 	CerverHttpWebSocketClient *client = client_test_create (fake->port, "/fake");
 
+	// the client of a burst is deleted by its own on_message ()
+	if (behavior == CLIENT_TEST_FAKE_BURST) __atomic_store_n (&state.burst_client, client, __ATOMIC_SEQ_CST);
+
 	// the endless response must be rejected long before the timeout of its handshake
 	if (behavior == CLIENT_TEST_FAKE_ENDLESS) {
 		cerver_http_web_socket_client_set_timeouts_milliseconds (client, CLIENT_TEST_CANCEL_TIMEOUT, CLIENT_TEST_CANCEL_TIMEOUT);
 	}
 
-	const u8 result = cerver_http_web_socket_client_connect (client);
+	const u8 result = client_test_connect (client);
 
-	if (!result && (behavior == CLIENT_TEST_FAKE_PENDING)) {
+	const bool pending = (behavior == CLIENT_TEST_FAKE_PENDING) || (behavior == CLIENT_TEST_FAKE_PENDING_LARGE);
+
+	if (!result && pending) {
 		test_check_unsigned_eq (test_wait_counter (&state.messages, 1, TEST_WAIT_SECONDS), 1, NULL);
 	}
 
-	if (!result && ((behavior == CLIENT_TEST_FAKE_PENDING) || (behavior == CLIENT_TEST_FAKE_SPLIT))) {
+	if (!result && (pending || (behavior == CLIENT_TEST_FAKE_SPLIT))) {
 		test_check_unsigned_eq (cerver_http_web_socket_client_close (client, 1000, NULL), 0, NULL);
 	}
 
@@ -1357,6 +1787,38 @@ static void test_client_fake_servers (void) {
 	test_check_unsigned_eq (client_test_fake (CLIENT_TEST_FAKE_PENDING, &fake), 0, NULL);
 	test_check_unsigned_eq (__atomic_load_n (&state.messages, __ATOMIC_SEQ_CST), 1, NULL);
 
+	// a message larger than the response, that came with it: the client keeps the bytes that its buffer of the
+	// response had no place for
+	test_check_unsigned_eq (client_test_fake (CLIENT_TEST_FAKE_PENDING_LARGE, &fake), 0, NULL);
+	test_check_unsigned_eq (__atomic_load_n (&state.messages, __ATOMIC_SEQ_CST), 1, NULL);
+	test_check_unsigned_eq (__atomic_load_n (&state.errors, __ATOMIC_SEQ_CST), 0, NULL);
+
+	(void) pthread_mutex_lock (&state.mutex);
+	test_check_unsigned_eq (state.message_size, CLIENT_TEST_PENDING_LARGE_SIZE, NULL);
+	test_check_unsigned_eq (state.message[0], CLIENT_TEST_PENDING_LARGE_BYTE, NULL);
+	test_check_unsigned_eq (state.message[CLIENT_TEST_PENDING_LARGE_SIZE - 1], CLIENT_TEST_PENDING_LARGE_BYTE, NULL);
+	(void) pthread_mutex_unlock (&state.mutex);
+
+	// a burst of messages that came with the response, and a method of the client that deletes it with most of
+	// them waiting for their turn: the delete only closes, so the ones that were read are all told, in their
+	// order and before on_close (), some in each turn; the client is deleted after, from this thread
+	test_check_unsigned_eq (client_test_fake (CLIENT_TEST_FAKE_BURST, &fake), 0, NULL);
+	test_check_unsigned_eq (fake.client_close, 1000, NULL);
+	test_check_unsigned_eq (__atomic_load_n (&state.messages, __ATOMIC_SEQ_CST), CLIENT_TEST_BURST_MESSAGES, NULL);
+	test_check_unsigned_eq (__atomic_load_n (&state.burst_disorder, __ATOMIC_SEQ_CST), 0, NULL);
+	test_check_unsigned_eq (__atomic_load_n (&state.burst_late, __ATOMIC_SEQ_CST), 0, NULL);
+	test_check_unsigned_eq (__atomic_load_n (&state.closed, __ATOMIC_SEQ_CST), 1, NULL);
+	test_check (
+		__atomic_load_n (&state.burst_turn, __ATOMIC_SEQ_CST) <= CLIENT_TEST_BURST_TURN_EVENTS,
+		"a turn of the loop told its handlers more events than it has"
+	);
+
+	// a server that resets its socket after the closing handshake ended its side: it is no error
+	test_check_unsigned_eq (client_test_fake (CLIENT_TEST_FAKE_RESET, &fake), 0, NULL);
+	test_check_unsigned_eq (fake.client_close, 1000, NULL);
+	test_check_unsigned_eq (__atomic_load_n (&state.last_code, __ATOMIC_SEQ_CST), 1000, NULL);
+	test_check_unsigned_eq (__atomic_load_n (&state.errors, __ATOMIC_SEQ_CST), 0, NULL);
+
 	// the close of the server is answered with its code
 	test_check_unsigned_eq (client_test_fake (CLIENT_TEST_FAKE_CLOSE, &fake), 0, NULL);
 	test_check_unsigned_eq (fake.client_close, 1000, NULL);
@@ -1382,6 +1844,7 @@ void web_socket_tests_client (void) {
 	test_run (test_client_backoff);
 	test_run (test_client_urls);
 	test_run (test_client_echo);
+	test_run (test_client_of_cerver);
 	test_run (test_client_handshake);
 	test_run (test_client_concurrent);
 	test_run (test_client_reconnect);
@@ -1390,6 +1853,9 @@ void web_socket_tests_client (void) {
 	test_run (test_client_reconnect_unstable);
 	test_run (test_client_own_thread);
 	test_run (test_client_refused);
+	test_run (test_client_delete_resolving);
+	test_run (test_client_connect_resolving);
+	test_run (test_client_drained);
 	test_run (test_client_cancel);
 	test_run (test_client_fake_servers);
 
