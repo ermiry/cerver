@@ -70,6 +70,12 @@ struct _HttpCerver;
 /** @brief The bytes of the requests that a connection keeps in memory, by default. */
 #define HTTP2_DEFAULT_MAX_BUFFERED_SIZE				(1 << 25)
 
+/** @brief The bytes of a response that wait in its stream before its handler waits, by default. */
+#define HTTP2_DEFAULT_MAX_STREAM_OUTPUT				(1 << 18)
+
+/** @brief The bytes of all the responses that wait in a connection before their handlers wait, by default. */
+#define HTTP2_DEFAULT_MAX_OUTPUT					(1 << 20)
+
 /**
  * @brief How a cerver serves HTTP/2: what it tells its clients in its SETTINGS frame, and its limits.
  *
@@ -107,6 +113,22 @@ typedef struct Http2Settings {
 	 * @since 2.1b-32
 	 */
 	size_t max_buffered_size;
+
+	/**
+	 * @brief The bytes of a response that wait in its stream, for its client, before its handler waits.
+	 *
+	 * Only a cerver with CERVER_HANDLER_TYPE_EVENTS uses it, like #max_output: with CERVER_HANDLER_TYPE_THREADS the
+	 * thread of the handler writes its response.
+	 *
+	 * @since 2.1b-32
+	 */
+	size_t max_stream_output;
+	/**
+	 * @brief The bytes of all the responses that wait in a connection before their handlers wait.
+	 *
+	 * @since 2.1b-32
+	 */
+	size_t max_output;
 
 } Http2Settings;
 
