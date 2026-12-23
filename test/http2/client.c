@@ -308,7 +308,8 @@ static void http2_client_wait_window (Http2TestClient *client, const u32 stream_
 
 	while (!http2_client_data_fits (client, stream_id, 1) && (test_wait_now () < deadline)) {
 		Http2TestFrame frame;
-		if (http2_client_next (client, &frame, HTTP2_TEST_CLIENT_QUIET)) {
+		// a short wait: an update of a window is handled inside, and the windows are looked at again after it
+		if (http2_client_next (client, &frame, HTTP2_TEST_CLIENT_WINDOW_STEP)) {
 			where;
 			(void) fprintf (
 				stderr, "frame %s of stream %u while the client sends\n",
