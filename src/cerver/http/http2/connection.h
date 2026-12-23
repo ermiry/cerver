@@ -1,0 +1,395 @@
+/**
+ * @file http/http2/connection.h
+ * @internal
+ * @brief A connection of HTTP/2 and its streams, for the files that run it: what its frames do (connection.c).
+ *
+ * This header is not installed.
+ */
+
+#ifndef _CERVER_HTTP_HTTP2_CONNECTION_H_
+#define _CERVER_HTTP_HTTP2_CONNECTION_H_
+
+#include <stdbool.h>
+#include <stddef.h>
+
+#include <pthread.h>
+#include <sys/uio.h>
+
+#include "cerver/types/types.h"
+
+#include "cerver/config.h"
+
+#include "cerver/core/cerver.h"
+#include "cerver/handler/handler.h"
+#include "cerver/network/socket.h"
+
+#include "cerver/http/core/handler.h"
+#include "cerver/http/core/http.h"
+#include "cerver/http/core/internal.h"
+#include "cerver/http/http2/frame.h"
+#include "cerver/http/http2/hpack.h"
+#include "cerver/http/http2/http2.h"
+#include "cerver/http/http2/internal.h"
+#include "cerver/http/http2/request.h"
+#include "cerver/http/http2/stream.h"
+#include "cerver/http/websockets/internal.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+// the streams that the connection reset whose late frames are ignored, at least: a connection remembers as many
+// as the streams that it takes at once, because each one of them can be answered before its request ended
+#define HTTP2_CONNECTION_RESET_MEMORY			(1 << 5)
+
+// the streams that were closed that the connection remembers, to tell them from the ones that were never opened
+#define HTTP2_CONNECTION_CLOSED_MEMORY			(1 << 6)
+
+// the frames of a response that leave in one send, each one with its header and its payload
+#define HTTP2_OUTPUT_FRAMES						(1 << 3)
+#define HTTP2_OUTPUT_PARTS						(HTTP2_OUTPUT_FRAMES * 2)
+
+// the milliseconds of a send of a connection whose cerver has no send timeout
+#define HTTP2_CONNECTION_SEND_MILLISECONDS		(CERVER_DEFAULT_SEND_TIMEOUT * SOCKET_MILLISECONDS_PER_SECOND)
+
+// how long the connection reads what its client sent after its last frame, and the bytes that it discards at once
+#define HTTP2_CONNECTION_LINGER_MILLISECONDS	(1 << 7)
+
+#define HTTP2_MILLISECONDS_PER_SECOND			1000.0
+
+typedef struct Http2Connection Http2Connection;
+
+typedef struct Http2Actions Http2Actions;
+
+// the frames of a response that wait to leave in one send, while the socket is locked for them
+typedef struct Http2Output {
+
+	Http2Connection *connection;
+
+	// the write mutex of the socket is held
+	bool locked;
+
+	u8 headers[HTTP2_OUTPUT_FRAMES][HTTP2_FRAME_HEADER_SIZE];
+	unsigned int n_frames;
+
+	struct iovec parts[HTTP2_OUTPUT_PARTS];
+	int n_parts;
+
+	// the header of the last frame of the stream that waits: the one that can still carry the end of the stream
+	u8 *last;
+
+	const struct timespec *deadline;
+
+	// the errno of the send that failed
+	int error;
+
+} Http2Output;
+
+struct Http2Stream {
+
+	Http2Connection *connection;
+
+	u32 id;
+
+	// the fields of a stream that the mutex of its connection protects
+	Http2StreamState state;
+	i64 send_window;
+	i64 receive_window;
+	u32 receive_pending;
+	unsigned int references;
+	bool in_table;
+	bool counted;
+	bool dispatched;
+
+	// its request waits for its turn in the pool, or it is there
+	struct Http2Stream *pending_next;
+	bool running;
+
+	// its client reset it or its connection ended, read with __atomic
+	bool cancelled;
+
+	// when its request started, for its timeout
+	double started;
+
+	// the request of the stream: its receive is filled by the thread of the connection until the request is
+	// dispatched, and from then on it belongs to the thread that handles it, that deletes it
+	HttpReceive *receive;
+	Http2Request request;
+
+	// what rejects the request, found by the thread of the connection and answered by the one that handles it
+	HttpReceiveVerdict verdict;
+
+	// the bytes that the body of the request can have, and the ones of the frames of the request so far
+	size_t max_body_size;
+	u64 received;
+
+	// the body of a request with parts, as it arrived: the thread that handles the request parses it
+	Http2RequestBuffer parts;
+	bool has_parts;
+
+	// the data of the stream is not kept anymore: its request was answered or it has no handler to read it
+	bool discards;
+
+	// the handler of the request reads its body by pieces: the request is dispatched with its head, and the
+	// thread of the connection leaves the data of the stream here for it; the mutex of the connection protects
+	// it. The bytes that wait were not given back to the window of the stream, so its client sends no more than
+	// that window while the handler does not read
+	bool streaming;
+	Http2RequestBuffer body;
+	size_t body_offset;
+	size_t buffered;
+	u64 body_total;
+	bool body_ended;
+	int body_error;
+
+	// the trailers of the request, with their own memory: the thread of the connection saves them here, never in
+	// a request that a handler can be using, and the thread that handles the request gives them to it
+	HttpHeaders trailers;
+	bool has_trailers;
+
+	// the response of the stream, used only by the thread that handles its request:
+	// the frames that wait to leave, its final head, the length that the head said and what left of its body
+	Http2Output batch;
+	Http2Output *output;
+	bool head_sent;
+	bool ended;
+	bool failed;
+	bool response_has_length;
+	u64 response_length;
+	u64 response_sent;
+
+	// the request was the extended CONNECT of a WebSocket (RFC 8441): the data of the stream are its frames
+	bool tunnel;
+
+	// serializes the data that the WebSocket of the stream parses; taken before the mutex of the connection
+	pthread_mutex_t tunnel_mutex;
+
+	// the WebSocket once it started, with a reference of the stream, and the next one of the connection;
+	// the mutex of the connection protects them, and only the thread of the connection ends the WebSocket
+	HttpWebSocket *web_socket;
+	struct Http2Stream *tunnel_next;
+
+	// the data that arrived before the WebSocket started, and the client ended its side then
+	u8 *tunnel_bytes;
+	size_t tunnel_size;
+	bool tunnel_ended;
+
+	// the WebSocket ended in the thread of the request: the thread of the connection ends it; read with __atomic
+	bool tunnel_finished;
+
+};
+
+struct Http2Connection {
+
+	CerverReceive *cr;
+	Cerver *cerver;
+	HttpCerver *http_cerver;
+	Http2Server *server;
+	Socket *socket;
+
+	Http2Settings settings;
+
+	// protects the streams, the windows and the state of the connection; a thread that holds the write mutex
+	// of the socket can take it, never the other way around
+	pthread_mutex_t mutex;
+	pthread_cond_t condition;
+
+	Http2FrameParser parser;
+	Http2HpackDecoder *decoder;
+
+	// used with the write mutex of the socket: the blocks leave in the order in which they are encoded
+	Http2HpackEncoder *encoder;
+
+	size_t preface_read;
+
+	// what its client said in its settings
+	u32 peer_max_frame_size;
+	u32 peer_initial_window_size;
+	bool settings_received;
+	bool settings_acknowledged;
+	double settings_deadline;
+
+	i64 send_window;
+	i64 receive_window;
+	u32 receive_pending;
+
+	Http2Stream **streams;
+	unsigned int n_counted;
+	unsigned int n_jobs;
+	u32 last_stream_id;
+
+	// the streams that have a WebSocket (RFC 8441)
+	Http2Stream *tunnels;
+
+	// the requests that wait for a thread of the pool, in their order, and the ones that are there
+	Http2Stream *pending_first;
+	Http2Stream *pending_last;
+	unsigned int n_running;
+	unsigned int max_running;
+
+	u32 *reset_streams;
+	unsigned int reset_size;
+	unsigned int reset_next;
+
+	// the last streams that were closed
+	u32 closed_streams[HTTP2_CONNECTION_CLOSED_MEMORY];
+	unsigned int closed_next;
+
+	// the header block that is being received
+	u8 *block;
+	size_t block_size;
+	size_t block_used;
+	u32 block_stream;
+	bool block_expected;
+
+	bool block_end_stream;
+	bool block_invalid;
+
+	// no more streams are taken, and the connection ends with the ones that it has
+	bool closing;
+	bool goaway_sent;
+
+	// the connection is over: its streams are cancelled; read with __atomic
+	bool ended;
+
+	// a send failed: the frames of the socket can not be trusted anymore; read with __atomic
+	bool broken;
+
+	// the encoder of the responses failed; read with __atomic
+	bool encoder_failed;
+
+	Http2Error error;
+
+	// the frames of an attack, counted in a window
+	double abuse_started;
+	unsigned int n_resets;
+	unsigned int n_control_frames;
+
+	double last_activity;
+
+	// the requests that its streams handled
+	unsigned int n_requests;
+
+	// how the responses of its streams reach its socket
+	const Http2Transport *transport;
+
+	// the receives of the streams that no thread handled, deleted by the thread of the connection without its mutex
+	HttpReceive *detached;
+
+};
+
+// what the thread of the connection does after a frame, without the mutex of the connection
+struct Http2Actions {
+
+	// an error of the connection
+	Http2Error error;
+
+	bool reset;
+	u32 reset_stream;
+	Http2Error reset_error;
+
+	// a response that the connection sends by itself
+	unsigned int respond_status;
+	u32 respond_stream;
+
+	u32 connection_increment;
+	u32 stream_increment;
+	u32 stream_increment_id;
+
+	Http2Stream *dispatch;
+
+	bool acknowledge_settings;
+	u32 peer_table_size;
+	bool peer_table_size_set;
+
+	const u8 *ping;
+
+	// the data of a stream that goes to its WebSocket, with a reference of the stream, and its client ended it
+	Http2Stream *tunnel;
+	const u8 *tunnel_data;
+	size_t tunnel_length;
+	bool tunnel_end;
+
+	// a window grew: the WebSockets write what waits in their queues
+	bool window_grew;
+
+};
+
+CERVER_HIDDEN double http2_time (void);
+
+CERVER_HIDDEN bool http2_connection_is_ended (const Http2Connection *connection);
+
+CERVER_HIDDEN bool http2_connection_is_broken (const Http2Connection *connection);
+
+// waits for the condition of the connection a part of the time that is left, so that a cerver whose time to end
+// is over is seen: nothing signals the condition for it
+// called with the mutex of the connection; returns the errno of what ended the wait, 0 to look again at what
+// was waited for
+CERVER_HIDDEN int http2_connection_wait_part (Http2Connection *connection, const struct timespec *deadline);
+
+CERVER_HIDDEN void http2_connection_encoder_failed (Http2Connection *connection);
+
+CERVER_HIDDEN void http2_stream_release (Http2Stream *stream);
+
+CERVER_HIDDEN void http2_connection_remember_reset (Http2Connection *connection, const u32 id);
+
+CERVER_HIDDEN void http2_stream_cancel (Http2Connection *connection, Http2Stream *stream);
+
+CERVER_HIDDEN void http2_connection_pending_push (Http2Connection *connection, Http2Stream *stream);
+
+CERVER_HIDDEN void http2_connection_pending_return (Http2Connection *connection, Http2Stream *stream);
+
+CERVER_HIDDEN Http2Stream *http2_connection_pending_pop (Http2Connection *connection);
+
+CERVER_HIDDEN void http2_stream_stopped (Http2Stream *stream);
+
+CERVER_HIDDEN void http2_connection_delete (Http2Connection *connection);
+
+CERVER_HIDDEN void http2_connection_received (Http2Connection *connection, const char *bytes, const size_t length);
+
+CERVER_HIDDEN u32 http2_connection_expired_stream (Http2Connection *connection, const double now);
+
+CERVER_HIDDEN bool http2_connection_is_idle (const Http2Connection *connection);
+
+CERVER_HIDDEN void http2_connection_count_error (Http2Connection *connection);
+
+CERVER_HIDDEN u32 http2_connection_send_timeout (const Http2Connection *connection);
+
+CERVER_HIDDEN Http2Connection *http2_connection_create (CerverReceive *cr);
+
+CERVER_HIDDEN void http2_connection_remove (
+	Http2Connection *connection, Http2Stream *stream, const bool finished
+);
+
+CERVER_HIDDEN void http2_stream_uncount (Http2Stream *stream);
+
+CERVER_HIDDEN void http2_stream_handle (Http2Stream *stream);
+
+// the status codes below it are the ones of interim responses (RFC 9110 section 15.2), the final response follows
+#define HTTP2_STATUS_FINAL_MIN					200
+
+// the statuses that the head of a response can carry: three digits
+#define HTTP2_STATUS_MIN						100
+#define HTTP2_STATUS_MAX						999
+
+static inline bool http2_response_status_is_valid (const unsigned int status) {
+
+	return (status >= HTTP2_STATUS_MIN) && (status <= HTTP2_STATUS_MAX);
+
+}
+
+// the length that the head of a response says, for the end of its stream
+CERVER_HIDDEN void http2_stream_response_length (Http2Stream *stream, const HttpHeaders *fields);
+
+// deletes the receives that were detached; called without the mutex of the connection
+CERVER_HIDDEN void http2_connection_detached_delete (Http2Connection *connection);
+
+CERVER_HIDDEN u8 http2_connection_send_goaway (Http2Connection *connection, const Http2Error error);
+
+CERVER_HIDDEN u8 http2_connection_send_settings (Http2Connection *connection);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif
