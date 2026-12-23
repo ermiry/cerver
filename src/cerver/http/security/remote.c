@@ -408,7 +408,10 @@ typedef struct HttpRemoteSocket {
 
 	curl_socket_t fd;
 
-	// the sockets of the loop that libcurl did not remove, released with it
+	// libcurl removed it, an event of the poller can still have its source
+	bool removed;
+
+	// the sockets of the loop that libcurl did not remove, released with it, or the removed ones
 	struct HttpRemoteSocket *next;
 	struct HttpRemoteSocket *previous;
 
@@ -426,6 +429,9 @@ struct HttpRemoteLoop {
 	u64 deadline;
 
 	HttpRemoteSocket *sockets;
+
+	// the sockets that were removed in this step: their events are handled before they are released
+	HttpRemoteSocket *removed;
 
 };
 
@@ -447,6 +453,7 @@ static void http_remote_socket_unlink (struct HttpRemoteLoop *remote, HttpRemote
 
 }
 
+// the action of a socket can remove other ones that the poller reported with it, so it is not released here
 static void http_remote_socket_remove (struct HttpRemoteLoop *remote, HttpRemoteSocket *socket) {
 
 	if (socket) {
@@ -454,8 +461,26 @@ static void http_remote_socket_remove (struct HttpRemoteLoop *remote, HttpRemote
 
 		http_remote_socket_unlink (remote, socket);
 
-		free (socket);
+		socket->removed = true;
+		socket->next = remote->removed;
+		remote->removed = socket;
 	}
+
+}
+
+// called when no event of the poller is left to handle
+static void http_remote_sockets_release (struct HttpRemoteLoop *remote) {
+
+	HttpRemoteSocket *socket = remote->removed;
+	while (socket) {
+		HttpRemoteSocket *next = socket->next;
+
+		free (socket);
+
+		socket = next;
+	}
+
+	remote->removed = NULL;
 
 }
 
@@ -552,6 +577,8 @@ void http_remote_loop_delete (EventLoop *loop) {
 		// the sockets that libcurl did not remove
 		while (remote->sockets) http_remote_socket_remove (remote, remote->sockets);
 
+		http_remote_sockets_release (remote);
+
 		free (remote);
 		loop->remote = NULL;
 	}
@@ -636,6 +663,8 @@ unsigned int http_remote_loop_step (EventLoop *loop) {
 		}
 
 		ended = http_remote_loop_done (remote);
+
+		http_remote_sockets_release (remote);
 	}
 
 	return ended;
@@ -646,17 +675,19 @@ void http_remote_loop_ready (EventLoop *loop, const EventSource *source, const u
 
 	struct HttpRemoteLoop *remote = loop->remote;
 
-	// the action can remove the socket
-	const curl_socket_t fd = ((const HttpRemoteSocket *) source->owner)->fd;
+	const HttpRemoteSocket *socket = (const HttpRemoteSocket *) source->owner;
 
-	const int flags = ((ready & EVENT_READY_READ) ? CURL_CSELECT_IN : 0)
-		| ((ready & EVENT_READY_WRITE) ? CURL_CSELECT_OUT : 0)
-		| ((ready & EVENT_READY_ERROR) ? CURL_CSELECT_ERR : 0);
+	// the action of another socket of the same look removed it
+	if (!socket->removed) {
+		const int flags = ((ready & EVENT_READY_READ) ? CURL_CSELECT_IN : 0)
+			| ((ready & EVENT_READY_WRITE) ? CURL_CSELECT_OUT : 0)
+			| ((ready & EVENT_READY_ERROR) ? CURL_CSELECT_ERR : 0);
 
-	int running = 0;
-	(void) curl_multi_socket_action (remote->multi, fd, flags, &running);
+		int running = 0;
+		(void) curl_multi_socket_action (remote->multi, socket->fd, flags, &running);
 
-	(void) http_remote_loop_done (remote);
+		(void) http_remote_loop_done (remote);
+	}
 
 }
 
