@@ -79,6 +79,20 @@ static const char *server_test_request_trailer = { "X-Checksum" };
 static const char *server_test_described_trailers = { "2|abc123|3|http" };
 static const char *server_test_described_plain = { "0||3|http" };
 
+// the sizes of the table of HPACK that a cerver announces, above and below the default one of 4096, the table
+// size updates that say them (RFC 7541 section 6.3: 001 and the size with a prefix of 5 bits), and the fields
+// of GET /json without indexing: :method GET, :scheme http, :path /json and :authority localhost
+#define SERVER_TEST_TABLE_LARGE				8192
+#define SERVER_TEST_TABLE_SMALL				1024
+#define SERVER_TEST_TABLE_BLOCK_SIZE		32
+static const u8 server_test_table_update_large[] = { 0x3F, 0xE1, 0x3F };
+static const u8 server_test_table_update_small[] = { 0x3F, 0xE1, 0x07 };
+static const u8 server_test_table_fields[] = {
+	0x82, 0x86,
+	0x04, 0x05, '/', 'j', 's', 'o', 'n',
+	0x01, 0x09, 'l', 'o', 'c', 'a', 'l', 'h', 'o', 's', 't'
+};
+
 // a body that its handler reads by pieces: larger than the window of a stream, so its client only sends all of
 // it when the handler reads; and the limit of the endpoint that takes a small one, with a body over it
 #define SERVER_TEST_PIECE_SIZE				4096
@@ -2208,6 +2222,79 @@ static void server_test_check_described (
 
 }
 
+// sends GET /json in a block that is written by hand, with a table size update before its fields or without it:
+// the fields are not indexed, so only the update changes the table of the server
+static void server_test_table_request (
+	Http2TestClient *client, const u32 stream_id, const u8 *update, const size_t update_size
+) {
+
+	u8 block[SERVER_TEST_TABLE_BLOCK_SIZE];
+
+	if (update_size) (void) memcpy (block, update, update_size);
+	(void) memcpy (block + update_size, server_test_table_fields, sizeof (server_test_table_fields));
+
+	http2_client_send_frame (
+		client, HTTP2_FRAME_TYPE_HEADERS, HTTP2_FRAME_FLAG_END_HEADERS | HTTP2_FRAME_FLAG_END_STREAM, stream_id,
+		block, update_size + sizeof (server_test_table_fields)
+	);
+
+}
+
+static void server_test_check_table_response (Http2TestClient *client, const u32 stream_id) {
+
+	Http2TestResponse response;
+	http2_client_response_init (&response, stream_id);
+	test_check (http2_client_collect (client, &response, 1, HTTP2_TEST_CLIENT_TIMEOUT), "the response did not arrive");
+
+	test_check_unsigned_eq (response.status, 200, NULL);
+
+	http2_client_response_end (&response);
+
+}
+
+// the table of HPACK of a client has the size that the cerver announced in its settings, once the client
+// acknowledged them: a larger one can be used whole, and a smaller one is the limit, that the client says it
+// follows with an update at the start of its next block (RFC 7541 section 4.2)
+static void test_server_table_size (void) {
+
+	Http2Settings settings;
+	server_test_settings (&settings);
+	settings.header_table_size = SERVER_TEST_TABLE_LARGE;
+
+	ServerTest *server = server_test_start (&settings);
+
+	Http2TestClient client;
+	http2_client_connect (&client, server->port);
+
+	server_test_table_request (&client, 1, server_test_table_update_large, sizeof (server_test_table_update_large));
+	server_test_check_table_response (&client, 1);
+
+	http2_client_close (&client);
+	server_test_stop (server);
+
+	server_test_settings (&settings);
+	settings.header_table_size = SERVER_TEST_TABLE_SMALL;
+
+	server = server_test_start (&settings);
+
+	http2_client_connect (&client, server->port);
+
+	server_test_table_request (&client, 1, server_test_table_update_small, sizeof (server_test_table_update_small));
+	server_test_check_table_response (&client, 1);
+
+	http2_client_close (&client);
+
+	// a client that goes on with the table of before the settings is one that the cerver can not follow
+	http2_client_connect (&client, server->port);
+
+	server_test_table_request (&client, 1, NULL, 0);
+	http2_client_expect_goaway (&client, HTTP2_ERROR_COMPRESSION_ERROR);
+
+	http2_client_close (&client);
+	server_test_stop (server);
+
+}
+
 // the trailers of a request reach its handler, that finds one by its name in any case; and the version of the
 // protocol of the request and its scheme
 static void test_server_request_trailers (void) {
@@ -3673,6 +3760,7 @@ void http2_tests_server (void) {
 	test_run (test_server_queue_timeout);
 	test_run (test_server_queue_timeouts);
 	test_run (test_server_queue_limit);
+	test_run (test_server_table_size);
 	test_run (test_server_request_trailers);
 	test_run (test_server_body_pieces);
 	test_run (test_server_trailers);
