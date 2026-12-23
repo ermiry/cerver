@@ -18,6 +18,7 @@
 #include "cerver/core/cerver.h"
 #include "cerver/core/end.h"
 #include "cerver/core/internal.h"
+#include "cerver/core/listener.h"
 #include "cerver/core/types.h"
 #include "cerver/events/internal.h"
 #include "cerver/handler/events.h"
@@ -80,28 +81,45 @@ static void *event_loop_group_thread (void *loop_ptr) {
 
 }
 
-// the first loop accepts from the socket of the cerver, that the cerver closes;
-// each one of the others has its own socket in the same address
+// a loop that is not the first one has its own socket in the address of each listener of its cerver
+// returns 0 on success, 1 on error
+static unsigned int event_loop_group_loop_listen_own (
+	const EventLoopGroup *group, EventLoop *loop, const u32 listener
+) {
+
+	unsigned int retval = 1;
+
+	const struct sockaddr_storage *address = cerver_listener_get_address (group->cerver, listener);
+
+	const i32 sock = address ? cerver_network_listen_socket_create (group->cerver, address) : -1;
+	if (sock >= 0) {
+		retval = event_loop_listen (loop, sock, true, listener);
+		if (retval) (void) close (sock);
+	}
+
+	return retval;
+
+}
+
+// the first loop accepts from the sockets of the cerver, that the cerver closes; each one of the others has its
+// own sockets in the same addresses. A loop accepts from every listener of its cerver or the group does not
+// start: the sockets that a loop already has are closed with it
 // returns 0 on success, 1 on error
 static unsigned int event_loop_group_loop_listen (
 	const EventLoopGroup *group, EventLoop *loop
 ) {
 
-	unsigned int retval = 1;
+	unsigned int errors = 0;
 
-	if (!loop->id) {
-		retval = event_loop_listen (loop, group->cerver->sock, false);
+	const u32 n_listeners = cerver_get_n_listeners (group->cerver);
+
+	for (u32 listener = CERVER_LISTENER_MAIN; (listener < n_listeners) && !errors; listener++) {
+		errors = loop->id ?
+			event_loop_group_loop_listen_own (group, loop, listener) :
+			event_loop_listen (loop, cerver_listener_get_sock (group->cerver, listener), false, listener);
 	}
 
-	else {
-		const i32 sock = cerver_network_listen_socket_create (group->cerver, &group->cerver->address);
-		if (sock >= 0) {
-			retval = event_loop_listen (loop, sock, true);
-			if (retval) (void) close (sock);
-		}
-	}
-
-	return retval;
+	return errors;
 
 }
 
@@ -296,6 +314,20 @@ unsigned int event_loop_group_deferred (const struct _Cerver *cerver) {
 
 }
 
+// the sockets that a loop opened to accept are shut down; the ones of the first loop are of its cerver.
+// A signal can call this: it takes no locks, the group was published with the sockets of its loops already set
+static void event_loop_group_loop_stop_listening (const EventLoop *loop) {
+
+	for (unsigned int idx = 0; idx < loop->n_listens; idx++) {
+		const EventLoopListen *listen = &loop->listens[idx];
+
+		const int listen_fd = listen->owned ? __atomic_load_n (&listen->fd, __ATOMIC_SEQ_CST) : -1;
+
+		if (listen_fd > -1) (void) shutdown (listen_fd, SHUT_RDWR);
+	}
+
+}
+
 // a loop that its group did not create yet has no socket of its own
 void event_loop_group_stop_listening (const struct _Cerver *cerver) {
 
@@ -304,9 +336,7 @@ void event_loop_group_stop_listening (const struct _Cerver *cerver) {
 	for (unsigned int idx = 0; group && (idx < group->n_loops); idx++) {
 		const EventLoop *loop = group->loops[idx];
 
-		const int listen_fd = (loop && loop->listen_owned) ? __atomic_load_n (&loop->listen_fd, __ATOMIC_SEQ_CST) : -1;
-
-		if (listen_fd > -1) (void) shutdown (listen_fd, SHUT_RDWR);
+		if (loop) event_loop_group_loop_stop_listening (loop);
 	}
 
 }
@@ -517,26 +547,18 @@ u8 event_loop_group_run (struct _Cerver *cerver) {
 	u8 retval = 1;
 
 	if (cerver && event_loop_group_can_run (cerver)) {
-		if (!listen (cerver->sock, cerver->connection_queue)) {
+		// every listener of the cerver listens or none does: one that fails closes them all
+		if (!cerver_listeners_listen (cerver)) {
 			EventLoopGroup *group = event_loop_group_create (cerver);
 
 			if (group && !event_loop_group_stop_pipe_check (cerver)) {
 				retval = event_loop_group_start (cerver, group);
 			}
 
+			// the sockets of the cerver stay open, and listening, until its teardown
 			else {
 				event_loop_group_free (group);
 			}
-		}
-
-		else {
-			cerver_log (
-				LOG_TYPE_ERROR, LOG_TYPE_CERVER,
-				"Failed to listen in cerver %s socket!",
-				cerver->info->name
-			);
-
-			cerver_close_socket (cerver);
 		}
 	}
 

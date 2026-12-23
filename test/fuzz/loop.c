@@ -8,6 +8,7 @@
 #include <unistd.h>
 
 #include <cerver/core/cerver.h>
+#include <cerver/core/listener.h>
 #include <cerver/events/events.h>
 #include "cerver/events/internal.h"
 
@@ -105,7 +106,7 @@ static void loop_feed (
 	struct sockaddr_storage address;
 	(void) memset (&address, 0, sizeof (struct sockaddr_storage));
 
-	if (event_loop_adopt (loop_events, fds[FUZZ_SERVER], &address)) abort ();
+	if (event_loop_adopt (loop_events, fds[FUZZ_SERVER], &address, CERVER_LISTENER_MAIN)) abort ();
 
 	const size_t step = piece_len ? piece_len : data_len;
 

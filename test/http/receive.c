@@ -20,6 +20,7 @@
 #include <cerver/connection/end.h>
 #include <cerver/core/cerver.h>
 #include <cerver/core/end.h>
+#include <cerver/core/listener.h>
 #include <cerver/handler/handler.h>
 
 #include "cerver/events/internal.h"
@@ -136,6 +137,9 @@ static bool receive_loop_skip = false;
 
 // the steps that the loop takes at most to end a connection, and the milliseconds that each one waits
 #define TEST_RECEIVE_LOOP_STEPS				256
+
+// the place of the socket where the loop of the tests accepts: it has one, the main listener of its cerver
+#define TEST_RECEIVE_LOOP_LISTEN			0
 #define TEST_RECEIVE_LOOP_WAIT				16
 
 static const char *public_file_content = { "<html>public</html>" };
@@ -1001,7 +1005,7 @@ static void test_receive_feed_loop (
 	struct sockaddr_storage address;
 	(void) memset (&address, 0, sizeof (struct sockaddr_storage));
 
-	test_check_unsigned_eq (event_loop_adopt (receive_loop, fds[TEST_RECEIVE_SERVER], &address), 0, NULL);
+	test_check_unsigned_eq (event_loop_adopt (receive_loop, fds[TEST_RECEIVE_SERVER], &address, CERVER_LISTENER_MAIN), 0, NULL);
 
 	size_t start = 0;
 	for (size_t i = 0; (i <= n_cuts) && event_loop_connections (receive_loop); i++) {
@@ -4089,7 +4093,7 @@ static int test_receive_loop_output_start (const char *request, const size_t req
 	struct sockaddr_storage address;
 	(void) memset (&address, 0, sizeof (struct sockaddr_storage));
 
-	test_check_unsigned_eq (event_loop_adopt (receive_loop, fds[TEST_RECEIVE_SERVER], &address), 0, NULL);
+	test_check_unsigned_eq (event_loop_adopt (receive_loop, fds[TEST_RECEIVE_SERVER], &address, CERVER_LISTENER_MAIN), 0, NULL);
 
 	test_check (
 		send (fds[TEST_RECEIVE_CLIENT], request, request_length, MSG_NOSIGNAL) == (ssize_t) request_length,
@@ -4443,7 +4447,7 @@ static int test_receive_manual_connect (const char *requests, int *server_fd) {
 
 	const unsigned int submitted = test_receive_manual_submitted ();
 
-	test_check_unsigned_eq (event_loop_adopt (receive_loop, fds[TEST_RECEIVE_SERVER], &address), 0, NULL);
+	test_check_unsigned_eq (event_loop_adopt (receive_loop, fds[TEST_RECEIVE_SERVER], &address, CERVER_LISTENER_MAIN), 0, NULL);
 
 	test_receive_loop_step_until (test_receive_manual_submitted, submitted + 1);
 
@@ -4917,19 +4921,32 @@ static bool test_receive_accept_is_closed (const int client_fd) {
 
 // a loop stops accepting before it is released, like the loops of a cerver that ends: its backend
 // can still have the accept of its listening socket
+// the operations that the backend of the loop still has of the sockets where it accepts
+static unsigned int test_receive_loop_listen_operations (void) {
+
+	unsigned int operations = EVENT_OPERATION_NONE;
+
+	for (unsigned int idx = 0; idx < receive_loop->n_listens; idx++) {
+		operations |= receive_loop->listens[idx].handle.operations;
+	}
+
+	return operations;
+
+}
+
 static void test_receive_loop_listen_end (void) {
 
 	event_loop_stop (receive_loop, false);
 
 	for (
 		unsigned int steps = 0;
-		receive_loop->listen.operations && (steps < TEST_RECEIVE_LOOP_STEPS);
+		test_receive_loop_listen_operations () && (steps < TEST_RECEIVE_LOOP_STEPS);
 		steps++
 	) {
 		(void) event_loop_step (receive_loop, TEST_RECEIVE_LOOP_WAIT);
 	}
 
-	test_check_unsigned_eq (receive_loop->listen.operations, EVENT_OPERATION_NONE, NULL);
+	test_check_unsigned_eq (test_receive_loop_listen_operations (), EVENT_OPERATION_NONE, NULL);
 
 }
 
@@ -4948,7 +4965,7 @@ static void test_receive_loop_out_of_fds (Cerver *cerver) {
 	struct sockaddr_in address;
 	const int listen_fd = test_receive_accept_listen (&address);
 
-	test_check_unsigned_eq (event_loop_listen (receive_loop, listen_fd, false), 0, NULL);
+	test_check_unsigned_eq (event_loop_listen (receive_loop, listen_fd, false, CERVER_LISTENER_MAIN), 0, NULL);
 
 	int client_fds[TEST_RECEIVE_ACCEPT_CLIENTS];
 	for (unsigned int idx = 0; idx < TEST_RECEIVE_ACCEPT_CLIENTS; idx++) {
@@ -5012,11 +5029,11 @@ static int test_receive_accept_wait_last (
 
 	backend->wait = receive_accept_wait;
 
-	receive_loop->listen.operations &= ~EVENT_OPERATION_ACCEPT;
+	receive_loop->listens[TEST_RECEIVE_LOOP_LISTEN].handle.operations &= ~EVENT_OPERATION_ACCEPT;
 
 	EventCompletion completion;
 	(void) memset (&completion, 0, sizeof (EventCompletion));
-	completion.handle = &receive_loop->listen;
+	completion.handle = &receive_loop->listens[TEST_RECEIVE_LOOP_LISTEN].handle;
 	completion.operation = EVENT_OPERATION_ACCEPT;
 	completion.result = receive_accept_last;
 
@@ -5041,7 +5058,7 @@ static void test_receive_loop_accept_ended (Cerver *cerver) {
 		struct sockaddr_in address;
 		const int listen_fd = test_receive_accept_listen (&address);
 
-		test_check_unsigned_eq (event_loop_listen (receive_loop, listen_fd, false), 0, NULL);
+		test_check_unsigned_eq (event_loop_listen (receive_loop, listen_fd, false, CERVER_LISTENER_MAIN), 0, NULL);
 
 		int pair[2] = { -1, -1 };
 		test_check_int_eq (socketpair (AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, pair), 0, NULL);
@@ -5057,13 +5074,13 @@ static void test_receive_loop_accept_ended (Cerver *cerver) {
 		// the accept is asked again
 		for (
 			unsigned int steps = 0;
-			!(receive_loop->listen.operations & EVENT_OPERATION_ACCEPT) && (steps < TEST_RECEIVE_LOOP_STEPS);
+			!(receive_loop->listens[TEST_RECEIVE_LOOP_LISTEN].handle.operations & EVENT_OPERATION_ACCEPT) && (steps < TEST_RECEIVE_LOOP_STEPS);
 			steps++
 		) {
 			(void) event_loop_step (receive_loop, TEST_RECEIVE_LOOP_WAIT);
 		}
 
-		test_check_true ((receive_loop->listen.operations & EVENT_OPERATION_ACCEPT) != 0);
+		test_check_true ((receive_loop->listens[TEST_RECEIVE_LOOP_LISTEN].handle.operations & EVENT_OPERATION_ACCEPT) != 0);
 
 		// and a client that connects now is accepted
 		const int client_fd = test_receive_accept_client (&address);
@@ -5656,7 +5673,7 @@ static void test_receive_loop_accept_pause (Cerver *cerver) {
 
 	struct sockaddr_in address;
 	const int listen_fd = test_receive_accept_listen (&address);
-	test_check_unsigned_eq (event_loop_listen (receive_loop, listen_fd, false), 0, NULL);
+	test_check_unsigned_eq (event_loop_listen (receive_loop, listen_fd, false, CERVER_LISTENER_MAIN), 0, NULL);
 
 	// the only connection that the cerver can have is being handled, it is not idle
 	int server_fd = -1;
@@ -5666,7 +5683,7 @@ static void test_receive_loop_accept_pause (Cerver *cerver) {
 	const int waiting_fd = test_receive_accept_client (&address);
 	test_receive_loop_step_until (test_receive_loop_held_count, 1);
 
-	test_check_unsigned_eq (receive_loop->accept_resume, manual_clock + EVENT_LOOP_ACCEPT_BACKOFF, NULL);
+	test_check_unsigned_eq (receive_loop->listens[TEST_RECEIVE_LOOP_LISTEN].accept_resume, manual_clock + EVENT_LOOP_ACCEPT_BACKOFF, NULL);
 	test_check_unsigned_eq (event_loop_connections (receive_loop), 1, NULL);
 
 	manual_clock += EVENT_LOOP_ACCEPT_BACKOFF - 1;
@@ -5681,7 +5698,7 @@ static void test_receive_loop_accept_pause (Cerver *cerver) {
 	test_check_unsigned_eq (receive_loop->n_held, 0, "the loop did not take its connection when its pause ended");
 	test_check_unsigned_eq (event_loop_connections (receive_loop), TEST_RECEIVE_MANUAL_PAIR, NULL);
 	test_check (
-		receive_loop->listen.operations & EVENT_OPERATION_ACCEPT, "the loop did not accept again when its pause ended"
+		receive_loop->listens[TEST_RECEIVE_LOOP_LISTEN].handle.operations & EVENT_OPERATION_ACCEPT, "the loop did not accept again when its pause ended"
 	);
 
 	(void) close (waiting_fd);
@@ -5726,7 +5743,7 @@ static void test_receive_loop_late_read (Cerver *cerver) {
 
 	struct sockaddr_in address;
 	const int listen_fd = test_receive_accept_listen (&address);
-	test_check_unsigned_eq (event_loop_listen (receive_loop, listen_fd, false), 0, NULL);
+	test_check_unsigned_eq (event_loop_listen (receive_loop, listen_fd, false, CERVER_LISTENER_MAIN), 0, NULL);
 
 	// the whole request waits in the socket before the loop accepts its connection
 	const int client_fd = test_receive_accept_client (&address);
@@ -5772,7 +5789,7 @@ static void test_receive_loop_late_silent (Cerver *cerver) {
 
 	struct sockaddr_in address;
 	const int listen_fd = test_receive_accept_listen (&address);
-	test_check_unsigned_eq (event_loop_listen (receive_loop, listen_fd, false), 0, NULL);
+	test_check_unsigned_eq (event_loop_listen (receive_loop, listen_fd, false, CERVER_LISTENER_MAIN), 0, NULL);
 
 	const int client_fd = test_receive_accept_client (&address);
 
@@ -5926,7 +5943,7 @@ static void test_receive_loop_late_head (Cerver *cerver) {
 
 	struct sockaddr_in address;
 	const int listen_fd = test_receive_accept_listen (&address);
-	test_check_unsigned_eq (event_loop_listen (receive_loop, listen_fd, false), 0, NULL);
+	test_check_unsigned_eq (event_loop_listen (receive_loop, listen_fd, false, CERVER_LISTENER_MAIN), 0, NULL);
 
 	const int client_fd = test_receive_accept_client (&address);
 	test_receive_kept_send (client_fd, manual_request_start);
@@ -5990,7 +6007,7 @@ static void test_receive_loop_late_drip (Cerver *cerver) {
 
 	struct sockaddr_in address;
 	const int listen_fd = test_receive_accept_listen (&address);
-	test_check_unsigned_eq (event_loop_listen (receive_loop, listen_fd, false), 0, NULL);
+	test_check_unsigned_eq (event_loop_listen (receive_loop, listen_fd, false, CERVER_LISTENER_MAIN), 0, NULL);
 
 	const int client_fd = test_receive_accept_client (&address);
 
@@ -6068,7 +6085,7 @@ static void test_receive_loop_late_batch (Cerver *cerver) {
 
 	struct sockaddr_in address;
 	const int listen_fd = test_receive_accept_listen (&address);
-	test_check_unsigned_eq (event_loop_listen (receive_loop, listen_fd, false), 0, NULL);
+	test_check_unsigned_eq (event_loop_listen (receive_loop, listen_fd, false, CERVER_LISTENER_MAIN), 0, NULL);
 
 	// the loop has them all before any of them sends
 	int client_fds[TEST_RECEIVE_LATE_BATCH];

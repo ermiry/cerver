@@ -19,6 +19,8 @@
 #include "cerver/connection/internal.h"
 #include "cerver/core/cerver.h"
 #include "cerver/core/data.h"
+#include "cerver/core/internal.h"
+#include "cerver/core/listener.h"
 #include "cerver/events/internal.h"
 #include "cerver/handler/internal.h"
 
@@ -72,10 +74,21 @@ static void event_loop_recycled_delete (EventLoop *loop) {
 static void event_loop_held_close (EventLoop *loop) {
 
 	for (unsigned int idx = 0; idx < loop->n_held; idx++) {
-		(void) close (loop->held[idx]);
+		(void) close (loop->held[idx].fd);
 	}
 
 	loop->n_held = 0;
+
+}
+
+// the sockets that the loop opened to accept and that it still has
+static void event_loop_listens_close (EventLoop *loop) {
+
+	for (unsigned int idx = 0; idx < loop->n_listens; idx++) {
+		const EventLoopListen *listen = &loop->listens[idx];
+
+		if (listen->owned && (listen->fd > -1)) (void) close (listen->fd);
+	}
 
 }
 
@@ -88,9 +101,12 @@ void event_loop_delete (EventLoop *loop) {
 
 		event_loop_held_close (loop);
 
-		if (loop->listen_owned && (loop->listen_fd > -1)) (void) close (loop->listen_fd);
+		event_loop_listens_close (loop);
 
 		event_backend_delete (loop->backend);
+
+		// the backend had the handles of the sockets that accept
+		free (loop->listens);
 
 		(void) pthread_cond_destroy (&loop->output_condition);
 		(void) pthread_mutex_destroy (&loop->output_mutex);
@@ -140,7 +156,7 @@ static void event_loop_backend_report (const EventLoop *loop, const int unavaila
 
 }
 
-// what every loop has before its backend: its clock, its timers and a socket that listens to nothing
+// what every loop has before its backend: its clock and its timers; it accepts from nothing
 static EventLoop *event_loop_new (void) {
 
 	EventLoop *loop = (EventLoop *) calloc (1, sizeof (EventLoop));
@@ -150,15 +166,48 @@ static EventLoop *event_loop_new (void) {
 
 		event_wheel_init (&loop->wheel, loop->now);
 
-		event_handle_init (&loop->listen, EVENT_HANDLE_TYPE_LISTEN, -1, loop);
-		loop->listen_fd = -1;
-
 		loop->recycle_limit = EVENT_LOOP_RECYCLE_LIMIT;
 
 		event_loop_output_init (loop);
 	}
 
 	return loop;
+
+}
+
+// a place to accept for each listener of the cerver, the main one and the ones that were added to it: they are
+// all there before the cerver starts, so the places of a loop never move
+// returns 0 on success, 1 on error
+static unsigned int event_loop_listens_reserve (EventLoop *loop, const unsigned int size) {
+
+	unsigned int retval = 1;
+
+	loop->listens = (EventLoopListen *) calloc (size, sizeof (EventLoopListen));
+	if (loop->listens) {
+		loop->listens_size = size;
+
+		for (unsigned int idx = 0; idx < size; idx++) {
+			EventLoopListen *listen = &loop->listens[idx];
+
+			event_handle_init (&listen->handle, EVENT_HANDLE_TYPE_LISTEN, -1, listen);
+			listen->fd = -1;
+		}
+
+		retval = 0;
+	}
+
+	return retval;
+
+}
+
+static void event_loop_backend_create (EventLoop *loop) {
+
+	int unavailable = 0;
+	loop->backend = event_backend_create (
+		(CerverEventsBackend) loop->cerver->events_backend, NULL, &unavailable
+	);
+
+	event_loop_backend_report (loop, unavailable);
 
 }
 
@@ -171,12 +220,10 @@ EventLoop *event_loop_create (struct _Cerver *cerver, EventDispatcher *dispatche
 		loop->lanes[EVENT_LOOP_LANE_DEFAULT].dispatcher = dispatcher;
 		loop->n_lanes = EVENT_LOOP_LANE_DEFAULT + 1;
 
-		int unavailable = 0;
-		loop->backend = event_backend_create (
-			(CerverEventsBackend) cerver->events_backend, NULL, &unavailable
-		);
-
-		event_loop_backend_report (loop, unavailable);
+		// before its backend, that keeps their handles
+		if (!event_loop_listens_reserve (loop, cerver_get_n_listeners (cerver))) {
+			event_loop_backend_create (loop);
+		}
 
 		if (!loop->backend) {
 			event_loop_delete (loop);
@@ -962,7 +1009,7 @@ static bool event_loop_accept_has_place (const EventLoop *loop) {
 }
 
 unsigned int event_loop_adopt (
-	EventLoop *loop, const int fd, const struct sockaddr_storage *address
+	EventLoop *loop, const int fd, const struct sockaddr_storage *address, const u32 listener
 ) {
 
 	unsigned int retval = 1;
@@ -982,6 +1029,9 @@ unsigned int event_loop_adopt (
 
 			connection_set_active (peer, true);
 
+			// before its requests: their routes can be of one listener
+			peer->listener = listener;
+
 			retval = http_connection_accepted (loop, peer);
 		}
 
@@ -996,54 +1046,71 @@ unsigned int event_loop_adopt (
 
 }
 
-// stops accepting for a while: the loop asks its backend again when its time comes,
-// a tick of its timers would be too long
-static void event_loop_accept_pause (EventLoop *loop) {
+// stops accepting from a socket for a while: the loop asks its backend again when its time comes, a tick of its
+// timers would be too long. A pause that the socket already had is not made shorter
+static void event_loop_accept_pause (EventLoop *loop, EventLoopListen *listen) {
 
-	(void) event_backend_stop (loop->backend, &loop->listen);
+	(void) event_backend_stop (loop->backend, &listen->handle);
 
-	loop->accept_resume = loop->now + EVENT_LOOP_ACCEPT_BACKOFF;
+	const u64 resume = loop->now + EVENT_LOOP_ACCEPT_BACKOFF;
+	if (listen->accept_resume < resume) listen->accept_resume = resume;
+
+}
+
+// the limit of connections is of the cerver, not of the socket that gave the last one: without a place, the loop
+// stops accepting from all of them
+static void event_loop_accept_pause_all (EventLoop *loop) {
+
+	for (unsigned int idx = 0; idx < loop->n_listens; idx++) {
+		EventLoopListen *listen = &loop->listens[idx];
+
+		if (!listen->ended) event_loop_accept_pause (loop, listen);
+	}
 
 }
 
 // a connection that the backend accepted while the cerver was at its limit waits for a place in the loop,
 // like the ones that wait in the socket that listens; one that does not fit there is taken over the limit
-static void event_loop_accept_hold (EventLoop *loop, const int fd) {
+static void event_loop_accept_hold (EventLoop *loop, const int fd, const u32 listener) {
 
 	if (loop->n_held < EVENT_LOOP_ACCEPT_BATCH) {
-		loop->held[loop->n_held] = fd;
+		loop->held[loop->n_held].fd = fd;
+		loop->held[loop->n_held].listener = listener;
 		loop->n_held += 1;
 	}
 
 	else {
-		(void) event_loop_adopt (loop, fd, NULL);
+		(void) event_loop_adopt (loop, fd, NULL, listener);
 	}
 
-	event_loop_accept_pause (loop);
+	event_loop_accept_pause_all (loop);
 
 }
 
 // at the limit of connections, the connection of the loop that has waited the longest for its next request is
 // closed to give its place to the new one: an idle connection is never closed for a client that is not there
 static void event_loop_accept_place (
-	EventLoop *loop, const int fd, const struct sockaddr_storage *address
+	EventLoop *loop, const int fd, const struct sockaddr_storage *address, const u32 listener
 ) {
 
 	if (event_loop_is_at_limit (loop)) event_loop_idle_evict (loop);
 
-	(void) event_loop_adopt (loop, fd, address);
+	(void) event_loop_adopt (loop, fd, address, listener);
 
 }
 
 // a loop that stops does not take the connections that were on their way: its cerver can not run their requests
-// anymore (they would wait for the drain to end and get a 503), so their clients try another one
+// anymore (they would wait for the drain to end and get a 503), so their clients try another one. Its listener
+// counts every connection that it accepted, also the ones that are closed here and the ones that wait for a place
 static void event_loop_accepted (
-	EventLoop *loop, const int fd, const struct sockaddr_storage *address
+	EventLoop *loop, const EventLoopListen *listen, const int fd, const struct sockaddr_storage *address
 ) {
 
+	cerver_listener_accepted_add (loop->cerver, listen->listener);
+
 	if (event_loop_is_stopping (loop)) (void) close (fd);
-	else if (event_loop_accept_has_place (loop)) event_loop_accept_place (loop, fd, address);
-	else event_loop_accept_hold (loop, fd);
+	else if (event_loop_accept_has_place (loop)) event_loop_accept_place (loop, fd, address, listen->listener);
+	else event_loop_accept_hold (loop, fd, listen->listener);
 
 }
 
@@ -1052,7 +1119,7 @@ static void event_loop_held_place (EventLoop *loop) {
 
 	unsigned int placed = 0;
 	while ((placed < loop->n_held) && event_loop_accept_has_place (loop)) {
-		event_loop_accept_place (loop, loop->held[placed], NULL);
+		event_loop_accept_place (loop, loop->held[placed].fd, NULL, loop->held[placed].listener);
 
 		placed += 1;
 	}
@@ -1060,64 +1127,105 @@ static void event_loop_held_place (EventLoop *loop) {
 	if (placed) {
 		loop->n_held -= placed;
 
-		(void) memmove (loop->held, loop->held + placed, (size_t) loop->n_held * sizeof (int));
+		(void) memmove (loop->held, loop->held + placed, (size_t) loop->n_held * sizeof (EventLoopHeld));
 	}
 
 }
 
-// accepts again: after its pause, once the connections that waited in the loop have their place
+// accepts again from a socket: after its pause, once the connections that waited in the loop have their place
 // and its backend ended the accept that was stopped
-static void event_loop_accept_resume (EventLoop *loop) {
+static void event_loop_accept_resume (EventLoop *loop, EventLoopListen *listen) {
 
-	loop->accept_resume = 0;
+	listen->accept_resume = 0;
 
-	if (!event_loop_is_stopping (loop) && (loop->listen_fd > -1)) {
-		event_loop_held_place (loop);
-
+	if (!event_loop_is_stopping (loop) && (listen->fd > -1)) {
 		if (
-			loop->n_held || loop->listen.operations || !event_loop_accept_has_place (loop)
-			|| event_backend_accept (loop->backend, &loop->listen)
+			loop->n_held || listen->handle.operations || !event_loop_accept_has_place (loop)
+			|| event_backend_accept (loop->backend, &listen->handle)
 		) {
-			loop->accept_resume = loop->now + EVENT_LOOP_ACCEPT_BACKOFF;
+			listen->accept_resume = loop->now + EVENT_LOOP_ACCEPT_BACKOFF;
 		}
 	}
 
 }
 
-// the pause of the accept ended
+// true when the pause of the accept of a socket of the loop ended
+static bool event_loop_listen_is_due (const EventLoop *loop, const EventLoopListen *listen) {
+
+	return listen->accept_resume && (loop->now >= listen->accept_resume);
+
+}
+
+// the pause of the accept ended in some socket of the loop: the connections that waited in the loop take their
+// places once, and then only the sockets whose pause ended are asked again. A socket that accepts is not
+// touched: it would get a pause that it never had
 static void event_loop_accept_check (EventLoop *loop) {
 
-	if (loop->accept_resume && (loop->now >= loop->accept_resume)) event_loop_accept_resume (loop);
+	bool due = false;
+	for (unsigned int idx = 0; (idx < loop->n_listens) && !due; idx++) {
+		due = event_loop_listen_is_due (loop, &loop->listens[idx]);
+	}
 
-}
+	if (due) {
+		if (!event_loop_is_stopping (loop)) event_loop_held_place (loop);
 
-// the listen fd is left when its accept ended in the backend, that still uses it until then
-static void event_loop_listen_close (EventLoop *loop) {
+		for (unsigned int idx = 0; idx < loop->n_listens; idx++) {
+			EventLoopListen *listen = &loop->listens[idx];
 
-	if (loop->listen_ended && !loop->listen.operations && (loop->listen_fd > -1)) {
-		// atomic: the thread that stops the cerver reads it (event_loop_group_stop_listening ())
-		const int listen_fd = loop->listen_fd;
-		__atomic_store_n (&loop->listen_fd, -1, __ATOMIC_SEQ_CST);
-
-		if (loop->listen_owned) (void) close (listen_fd);
+			if (event_loop_listen_is_due (loop, listen)) event_loop_accept_resume (loop, listen);
+		}
 	}
 
 }
 
-// a loop that stops does not accept anymore
+// the socket is left when its accept ended in the backend, that still uses it until then
+static void event_loop_listen_close (EventLoopListen *listen) {
+
+	if (listen->ended && !listen->handle.operations && (listen->fd > -1)) {
+		// atomic: the thread that stops the cerver reads it (event_loop_group_stop_listening ())
+		const int listen_fd = listen->fd;
+		__atomic_store_n (&listen->fd, -1, __ATOMIC_SEQ_CST);
+
+		if (listen->owned) (void) close (listen_fd);
+	}
+
+}
+
+static void event_loop_listen_end (EventLoop *loop, EventLoopListen *listen) {
+
+	if (!listen->ended) {
+		listen->ended = true;
+
+		listen->accept_resume = 0;
+
+		(void) event_backend_stop (loop->backend, &listen->handle);
+	}
+
+	event_loop_listen_close (listen);
+
+}
+
+// a loop that stops does not accept anymore, from any of its sockets
 static void event_loop_accept_end (EventLoop *loop) {
 
-	if (!loop->listen_ended) {
-		loop->listen_ended = true;
-
-		loop->accept_resume = 0;
-
-		(void) event_backend_stop (loop->backend, &loop->listen);
-
-		event_loop_held_close (loop);
+	for (unsigned int idx = 0; idx < loop->n_listens; idx++) {
+		event_loop_listen_end (loop, &loop->listens[idx]);
 	}
 
-	event_loop_listen_close (loop);
+	event_loop_held_close (loop);
+
+}
+
+// true while the backend still has an operation of any of the sockets where the loop accepts
+static bool event_loop_listens_busy (const EventLoop *loop) {
+
+	bool busy = false;
+
+	for (unsigned int idx = 0; (idx < loop->n_listens) && !busy; idx++) {
+		busy = loop->listens[idx].handle.operations != EVENT_OPERATION_NONE;
+	}
+
+	return busy;
 
 }
 
@@ -1133,22 +1241,35 @@ static void event_loop_listen_no_delay (const int listen_fd) {
 
 }
 
-unsigned int event_loop_listen (EventLoop *loop, const int listen_fd, const bool owned) {
+// the place of a socket counts as used only once its backend has its accept: one that failed is of its caller
+unsigned int event_loop_listen (
+	EventLoop *loop, const int listen_fd, const bool owned, const u32 listener
+) {
 
 	unsigned int retval = 1;
 
-	if (loop && (listen_fd > -1) && (loop->listen_fd < 0)) {
+	if (loop && (listen_fd > -1) && (loop->n_listens < loop->listens_size)) {
+		EventLoopListen *listen = &loop->listens[loop->n_listens];
+
 		event_loop_listen_no_delay (listen_fd);
 
-		event_handle_init (&loop->listen, EVENT_HANDLE_TYPE_LISTEN, listen_fd, loop);
+		event_handle_init (&listen->handle, EVENT_HANDLE_TYPE_LISTEN, listen_fd, listen);
 
-		retval = event_backend_accept (loop->backend, &loop->listen);
+		retval = event_backend_accept (loop->backend, &listen->handle);
 		if (!retval) {
-			loop->listen_fd = listen_fd;
-			loop->listen_owned = owned;
-			loop->listen_ended = false;
+			listen->fd = listen_fd;
+			listen->owned = owned;
+			listen->ended = false;
+			listen->listener = listener;
+			listen->accept_resume = 0;
+
+			loop->n_listens += 1;
 
 			cerver_accept_reserve_fd_open ();
+		}
+
+		else {
+			event_handle_init (&listen->handle, EVENT_HANDLE_TYPE_LISTEN, -1, listen);
 		}
 	}
 
@@ -1172,10 +1293,12 @@ static void event_loop_accept_rejected (EventLoop *loop, const int error) {
 
 // without fds the connections that wait are accepted with the reserve fd and closed, a batch of them:
 // with one for each pause the rest waited in the listen backlog for seconds
-static void event_loop_accept_out_of_fds (EventLoop *loop, const int error, const unsigned int most) {
+static void event_loop_accept_out_of_fds (
+	EventLoop *loop, const EventLoopListen *listen, const int error, const unsigned int most
+) {
 
 	unsigned int rejected = 0;
-	while ((rejected < most) && cerver_accept_reserve_fd_reject (loop->listen_fd)) {
+	while ((rejected < most) && cerver_accept_reserve_fd_reject (listen->fd)) {
 		event_loop_accept_rejected (loop, error);
 
 		rejected += 1;
@@ -1198,8 +1321,9 @@ static void event_loop_accept_failed_unknown (EventLoop *loop, const int error) 
 
 }
 
-// the accept of the backend ended with an error: the loop asks for it again, at once or after a pause
-static void event_loop_accept_failed (EventLoop *loop, const int error) {
+// the accept of a socket ended in the backend with an error: the loop asks for it again, at once or after a
+// pause, that is only of that socket
+static void event_loop_accept_failed (EventLoop *loop, EventLoopListen *listen, const int error) {
 
 	u64 resume = loop->now + EVENT_LOOP_ACCEPT_BACKOFF;
 
@@ -1217,12 +1341,12 @@ static void event_loop_accept_failed (EventLoop *loop, const int error) {
 
 		case EMFILE:
 		case ENFILE:
-			event_loop_accept_out_of_fds (loop, error, EVENT_LOOP_ACCEPT_BATCH);
+			event_loop_accept_out_of_fds (loop, listen, error, EVENT_LOOP_ACCEPT_BATCH);
 			break;
 
 		case ENOBUFS:
 		case ENOMEM:
-			event_loop_accept_out_of_fds (loop, error, 1);
+			event_loop_accept_out_of_fds (loop, listen, error, 1);
 			break;
 
 		default:
@@ -1230,37 +1354,40 @@ static void event_loop_accept_failed (EventLoop *loop, const int error) {
 			break;
 	}
 
-	if (!loop->listen_ended) loop->accept_resume = resume ? resume : 1;
+	if (!listen->ended) listen->accept_resume = resume ? resume : 1;
 
 }
 
 // the backend can end the accept by itself (io_uring, when its kernel has no more completions to come for it):
 // a socket that the loop still accepts from, and that has neither its accept nor a pause to ask for it again,
 // would not accept anymore. The accept is asked again with the next step
-static void event_loop_accept_keep (EventLoop *loop) {
+static void event_loop_accept_keep (const EventLoop *loop, EventLoopListen *listen) {
 
 	if (
-		!loop->listen_ended && !loop->accept_resume
-		&& !(loop->listen.operations & EVENT_OPERATION_ACCEPT)
+		!listen->ended && !listen->accept_resume
+		&& !(listen->handle.operations & EVENT_OPERATION_ACCEPT)
 	) {
-		loop->accept_resume = loop->now ? loop->now : 1;
+		listen->accept_resume = loop->now ? loop->now : 1;
 	}
 
 }
 
+// the socket of the completion is the owner of its handle
 static void event_loop_listen_completion (EventLoop *loop, const EventCompletion *completion) {
 
+	EventLoopListen *listen = (EventLoopListen *) completion->handle->owner;
+
 	if (completion->operation == EVENT_OPERATION_ACCEPT) {
-		if (completion->result >= 0) event_loop_accepted (loop, completion->result, completion->address);
-		else event_loop_accept_failed (loop, -completion->result);
+		if (completion->result >= 0) event_loop_accepted (loop, listen, completion->result, completion->address);
+		else event_loop_accept_failed (loop, listen, -completion->result);
 	}
 
 	// the accept that was stopped ended in the backend
 	else {
-		event_loop_listen_close (loop);
+		event_loop_listen_close (listen);
 	}
 
-	event_loop_accept_keep (loop);
+	event_loop_accept_keep (loop, listen);
 
 }
 
@@ -1430,13 +1557,13 @@ static bool event_loop_parked_has_place (const EventLoop *loop) {
 
 }
 
-// the milliseconds until the pause of the accept ends, EVENT_WHEEL_NEXT_NONE while the loop accepts
-static int event_loop_accept_wait (const EventLoop *loop) {
+// the milliseconds until the pause of the accept of a socket ends, EVENT_WHEEL_NEXT_NONE while it accepts
+static int event_loop_listen_wait (const EventLoop *loop, const EventLoopListen *listen) {
 
 	int wait = EVENT_WHEEL_NEXT_NONE;
 
-	if (loop->accept_resume) {
-		wait = (loop->accept_resume > loop->now) ? (int) (loop->accept_resume - loop->now) : 0;
+	if (listen->accept_resume) {
+		wait = (listen->accept_resume > loop->now) ? (int) (listen->accept_resume - loop->now) : 0;
 	}
 
 	return wait;
@@ -1447,6 +1574,20 @@ static int event_loop_accept_wait (const EventLoop *loop) {
 static int event_loop_wait_shortest (const int wait, const int due) {
 
 	return ((due != EVENT_WHEEL_NEXT_NONE) && ((wait < 0) || (due < wait))) ? due : wait;
+
+}
+
+// the milliseconds until the first pause of the accept of a socket of the loop ends,
+// EVENT_WHEEL_NEXT_NONE while it accepts from all of them
+static int event_loop_accept_wait (const EventLoop *loop) {
+
+	int wait = EVENT_WHEEL_NEXT_NONE;
+
+	for (unsigned int idx = 0; idx < loop->n_listens; idx++) {
+		wait = event_loop_wait_shortest (wait, event_loop_listen_wait (loop, &loop->listens[idx]));
+	}
+
+	return wait;
 
 }
 
@@ -1558,12 +1699,12 @@ int event_loop_step (EventLoop *loop, const int timeout) {
 
 }
 
-// a loop ends without connections and without sources, and once its backend ended the accept of its socket
+// a loop ends without connections and without sources, and once its backend ended the accept of its sockets
 static bool event_loop_is_finished (const EventLoop *loop) {
 
 	return __atomic_load_n (&loop->finishing, __ATOMIC_SEQ_CST)
 		&& !__atomic_load_n (&loop->n_connections, __ATOMIC_ACQUIRE)
-		&& !loop->n_ending && !loop->listen.operations
+		&& !loop->n_ending && !event_loop_listens_busy (loop)
 		&& !__atomic_load_n (&loop->n_sources, __ATOMIC_SEQ_CST);
 
 }
