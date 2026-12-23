@@ -164,7 +164,7 @@ static const u8 server_test_table_fields[] = {
 // only takes a part of a piece, that their client resets while the rest of the piece waits
 #define SERVER_TEST_FILE_TEMPLATE			"/tmp/cerver-http2-XXXXXX.json"
 #define SERVER_TEST_FILE_SUFFIX_LENGTH		5
-#define SERVER_TEST_FILE_SIZE				(1 << 16)
+#define SERVER_TEST_FILE_SIZE				(1 << 18)
 #define SERVER_TEST_FILE_BYTE				'f'
 #define SERVER_TEST_FILE_WINDOW				(1 << 10)
 #define SERVER_TEST_FILE_STREAMS			(1 << 6)

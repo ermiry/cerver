@@ -669,7 +669,7 @@ static size_t http2_loop_space_wait (Http2Stream *stream, const size_t wanted) {
 
 			connection->n_senders += 1;
 
-			const int waited = http2_connection_wait_part (connection, stream->send_until);
+			const int waited = http2_connection_wait_part (connection, &connection->condition, stream->send_until);
 
 			stream->send_error = (waited == ETIMEDOUT) ? EAGAIN : waited;
 

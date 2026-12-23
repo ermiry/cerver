@@ -83,8 +83,11 @@
 // the part of a window that is received before it is given back
 #define HTTP2_WINDOW_UPDATE_PART				2
 
+// the bytes that a thread sends before it gives its turn to the next stream of its urgency
+#define HTTP2_TURN_SIZE							(1 << 15)
+
 // the bytes of a file that are read at once to be sent as data
-#define HTTP2_FILE_BUFFER_SIZE					(1 << 14)
+#define HTTP2_FILE_BUFFER_SIZE					(1 << 16)
 
 // the part of the buffer of a body that its handler has to have read for it to be moved to its start
 #define HTTP2_BODY_COMPACT_PART					2
@@ -122,6 +125,31 @@ static void http2_connection_tunnels_tick (Http2Connection *connection, const bo
 static const char *http2_priority_header = { "priority" };
 
 #pragma region time
+
+// a condition that waits with the clock of the deadlines of the sends
+static void http2_connection_condition_init (pthread_cond_t *condition) {
+
+	pthread_condattr_t attributes;
+	(void) pthread_condattr_init (&attributes);
+	(void) pthread_condattr_setclock (&attributes, CLOCK_MONOTONIC);
+
+	(void) pthread_cond_init (condition, &attributes);
+
+	(void) pthread_condattr_destroy (&attributes);
+
+}
+
+// every thread that waits in the connection looks again at what it waits for
+// called with the mutex of the connection
+static void http2_connection_wake (Http2Connection *connection) {
+
+	for (Http2TurnWait *wait = connection->turn_waits; wait; wait = wait->next) {
+		(void) pthread_cond_signal (&wait->condition);
+	}
+
+	(void) pthread_cond_broadcast (&connection->condition);
+
+}
 
 double http2_time (void) {
 
@@ -664,7 +692,7 @@ static void http2_stream_priority_apply (Http2Stream *stream) {
 	http2_scheduler_update (&connection->scheduler, &stream->schedule, &priority);
 
 	if (connection->loop) http2_loop_stream_urgency (stream, previous);
-	else if (connection->scheduler.n_queued) (void) pthread_cond_broadcast (&connection->condition);
+	else if (connection->scheduler.n_queued) http2_connection_wake (connection);
 
 }
 
@@ -948,7 +976,7 @@ void http2_stream_cancel (Http2Connection *connection, Http2Stream *stream) {
 
 	http2_connection_remove (connection, stream, false);
 
-	(void) pthread_cond_broadcast (&connection->condition);
+	http2_connection_wake (connection);
 
 }
 
@@ -2390,7 +2418,7 @@ static void http2_connection_on_settings (
 
 	// the streams that waited for a window may have one now
 	connection->windows_changed = true;
-	(void) pthread_cond_broadcast (&connection->condition);
+	http2_connection_wake (connection);
 
 }
 
@@ -2449,7 +2477,7 @@ static void http2_connection_on_window_update (
 		&& (!connection->tunnel_served || (connection->send_window > (i64) HTTP2_FRAME_DEFAULT_MAX_SIZE));
 	connection->windows_changed = true;
 
-	(void) pthread_cond_broadcast (&connection->condition);
+	http2_connection_wake (connection);
 
 }
 
@@ -2669,7 +2697,9 @@ static int http2_threads_send_head (
 
 }
 
-int http2_connection_wait_part (Http2Connection *connection, const struct timespec *deadline) {
+int http2_connection_wait_part (
+	Http2Connection *connection, pthread_cond_t *condition, const struct timespec *deadline
+) {
 
 	int error = 0;
 
@@ -2686,10 +2716,59 @@ int http2_connection_wait_part (Http2Connection *connection, const struct timesp
 		struct timespec part = { 0, 0 };
 		socket_deadline_create_milliseconds (&part, wait);
 
-		(void) pthread_cond_timedwait (&connection->condition, &connection->mutex, &part);
+		(void) pthread_cond_timedwait (condition, &connection->mutex, &part);
 	}
 
 	return error;
+
+}
+
+// the thread of the stream that goes next wakes up, if it waits: the others would only wait again
+// called with the mutex of the connection
+static void http2_connection_turn_pass (Http2Connection *connection) {
+
+	const Http2ScheduleEntry *next = http2_scheduler_next (&connection->scheduler);
+
+	Http2TurnWait *wait = connection->turn_waits;
+	while (wait && (&wait->stream->schedule != next)) wait = wait->next;
+
+	if (wait) (void) pthread_cond_signal (&wait->condition);
+
+}
+
+// waits a part of the time of the send, or until the turn of the stream or what it depends on changes
+// called with the mutex of the connection
+static int http2_stream_turn_wait (Http2Stream *stream) {
+
+	Http2Connection *connection = stream->connection;
+
+	Http2TurnWait wait;
+	wait.stream = stream;
+	wait.next = connection->turn_waits;
+	http2_connection_condition_init (&wait.condition);
+
+	connection->turn_waits = &wait;
+
+	const int error = http2_connection_wait_part (connection, &wait.condition, stream->output->deadline);
+
+	Http2TurnWait **link = &connection->turn_waits;
+	while (*link != &wait) link = &(*link)->next;
+	*link = wait.next;
+
+	(void) pthread_cond_destroy (&wait.condition);
+
+	return error;
+
+}
+
+// the stream had its turn, also when it sent less than what fits in one: the others of its urgency go before it
+// called with the mutex of the connection
+static void http2_stream_turn_served (Http2Stream *stream) {
+
+	if (stream->turn_sent) {
+		stream->turn_sent = 0;
+		http2_scheduler_served (&stream->connection->scheduler, &stream->schedule);
+	}
 
 }
 
@@ -2702,7 +2781,7 @@ static void http2_stream_turn_end (Http2Stream *stream) {
 	if (connection->turn == stream) {
 		connection->turn = NULL;
 
-		if (connection->scheduler.n_queued) (void) pthread_cond_broadcast (&connection->condition);
+		http2_connection_turn_pass (connection);
 	}
 
 }
@@ -2713,9 +2792,10 @@ static void http2_stream_unschedule (Http2Stream *stream) {
 	Http2Connection *connection = stream->connection;
 
 	if (stream->schedule.queued) {
+		http2_stream_turn_served (stream);
 		http2_scheduler_remove (&connection->scheduler, &stream->schedule);
 
-		if (connection->scheduler.n_queued) (void) pthread_cond_broadcast (&connection->condition);
+		http2_connection_turn_pass (connection);
 	}
 
 }
@@ -2770,7 +2850,9 @@ static u32 http2_stream_turn_take (Http2Stream *stream, const size_t length) {
 
 	connection->turn = stream;
 	connection->tunnel_served = false;
-	http2_scheduler_served (&connection->scheduler, &stream->schedule);
+
+	stream->turn_sent += (u32) fits;
+	if (stream->turn_sent >= HTTP2_TURN_SIZE) http2_stream_turn_served (stream);
 
 	return (u32) fits;
 
@@ -2808,7 +2890,7 @@ static u32 http2_stream_window_take (Http2Stream *stream, const size_t length) {
 
 		// a window that did not open in the time of the send is the EAGAIN of a socket that is full
 		else {
-			const int waited = http2_connection_wait_part (connection, output->deadline);
+			const int waited = http2_stream_turn_wait (stream);
 
 			output->error = (waited == ETIMEDOUT) ? EAGAIN : waited;
 		}
@@ -2843,7 +2925,7 @@ static void http2_stream_window_return (Http2Stream *stream, const u32 taken) {
 	stream->send_window += (i64) taken;
 	connection->send_window += (i64) taken;
 
-	(void) pthread_cond_broadcast (&connection->condition);
+	http2_connection_wake (connection);
 
 	(void) pthread_mutex_unlock (&connection->mutex);
 
@@ -2886,10 +2968,6 @@ static int http2_threads_send_frames (Http2Stream *stream, const u8 *bytes, cons
 			stream->response_sent += taken;
 		}
 	}
-
-	(void) pthread_mutex_lock (&stream->connection->mutex);
-	http2_stream_turn_end (stream);
-	(void) pthread_mutex_unlock (&stream->connection->mutex);
 
 	return retval;
 
@@ -3004,6 +3082,19 @@ static int http2_threads_end (Http2Stream *stream) {
 
 }
 
+// the next stream does not wait while the next bytes are read. Its thread wakes up after the frames of this one
+// are in the socket: before that it would only wait again, for the socket
+static void http2_threads_turn_leave (Http2Stream *stream) {
+
+	(void) pthread_mutex_lock (&stream->connection->mutex);
+
+	http2_stream_turn_served (stream);
+	http2_stream_turn_end (stream);
+
+	(void) pthread_mutex_unlock (&stream->connection->mutex);
+
+}
+
 // a part of a file is read by pieces, and each one leaves before the next one is read
 static int http2_threads_send_file (
 	Http2Stream *stream, const int file, off_t *offset, const size_t length, size_t *sent
@@ -3013,12 +3104,15 @@ static int http2_threads_send_file (
 	bool ended = false;
 	size_t total = 0;
 
-	char *buffer = (char *) malloc (HTTP2_FILE_BUFFER_SIZE);
-	if (!buffer) return http2_stream_stop (stream, ENOMEM);
+	// a small file does not ask for all the memory of a piece
+	const size_t size = (length < HTTP2_FILE_BUFFER_SIZE) ? length : HTTP2_FILE_BUFFER_SIZE;
+
+	char *buffer = size ? (char *) malloc (size) : NULL;
+	if (size && !buffer) return http2_stream_stop (stream, ENOMEM);
 
 	while (!failed && !ended && (total < length)) {
 		const size_t left = length - total;
-		const size_t wanted = (left < HTTP2_FILE_BUFFER_SIZE) ? left : HTTP2_FILE_BUFFER_SIZE;
+		const size_t wanted = (left < size) ? left : size;
 
 		// without an offset the file is read from where it is
 		const ssize_t bytes = offset ? pread (file, buffer, wanted, *offset) : read (file, buffer, wanted);
@@ -3042,7 +3136,10 @@ static int http2_threads_send_file (
 			// the socket is not kept while the next piece is read: the thread of the connection, that answers
 			// the frames of its client, and the other responses of the connection write between two pieces;
 			// the last piece leaves it when the response ends, after its place
-			if (total < length) http2_output_unlock (stream->output);
+			if (total < length) {
+				http2_threads_turn_leave (stream);
+				http2_output_unlock (stream->output);
+			}
 		}
 	}
 
@@ -3164,7 +3261,7 @@ static int http2_stream_body_wait (Http2Stream *stream, const struct timespec *d
 
 		else if (http2_stream_is_cancelled (stream)) error = ECONNRESET;
 
-		else error = http2_connection_wait_part (connection, deadline);
+		else error = http2_connection_wait_part (connection, &connection->condition, deadline);
 	}
 
 	return error;
@@ -3428,7 +3525,7 @@ static void http2_tunnel_turn_end (Http2Connection *connection) {
 
 	if (connection->tunnel_first) {
 		connection->tunnel_first = false;
-		(void) pthread_cond_broadcast (&connection->condition);
+		http2_connection_wake (connection);
 	}
 
 }
@@ -3758,7 +3855,7 @@ static void http2_connection_tunnel_leave (Http2Connection *connection, Http2Str
 	// the reference of the WebSocket
 	http2_stream_release (stream);
 
-	(void) pthread_cond_broadcast (&connection->condition);
+	http2_connection_wake (connection);
 
 	(void) pthread_mutex_unlock (&connection->mutex);
 
@@ -4111,19 +4208,6 @@ void http2_connection_delete (Http2Connection *connection) {
 
 }
 
-// the condition of the connection waits with the clock of the deadlines of the sends
-static void http2_connection_condition_init (Http2Connection *connection) {
-
-	pthread_condattr_t attributes;
-	(void) pthread_condattr_init (&attributes);
-	(void) pthread_condattr_setclock (&attributes, CLOCK_MONOTONIC);
-
-	(void) pthread_cond_init (&connection->condition, &attributes);
-
-	(void) pthread_condattr_destroy (&attributes);
-
-}
-
 Http2Connection *http2_connection_create (CerverReceive *cr) {
 
 	HttpCerver *http_cerver = (HttpCerver *) cr->cerver->cerver_data;
@@ -4141,7 +4225,7 @@ Http2Connection *http2_connection_create (CerverReceive *cr) {
 		connection->transport = &http2_transport_threads;
 
 		(void) pthread_mutex_init (&connection->mutex, NULL);
-		http2_connection_condition_init (connection);
+		http2_connection_condition_init (&connection->condition);
 
 		http2_frame_parser_init (
 			&connection->parser, http2_connection_on_frame, connection, connection->settings.max_frame_size

@@ -149,6 +149,7 @@ struct Http2Stream {
 
 	// its place between the streams that send, and where its priority comes from
 	Http2ScheduleEntry schedule;
+	u32 turn_sent;
 	Http2Priority client_priority;
 	Http2PriorityOverride priority_override;
 
@@ -288,6 +289,15 @@ typedef enum Http2Drain {
 
 } Http2Drain;
 
+// a thread that waits for the turn of a stream, in the memory of its own stack
+typedef struct Http2TurnWait {
+
+	const Http2Stream *stream;
+	struct Http2TurnWait *next;
+	pthread_cond_t condition;
+
+} Http2TurnWait;
+
 struct Http2Connection {
 
 	CerverReceive *cr;
@@ -302,6 +312,9 @@ struct Http2Connection {
 	// of the socket can take it, never the other way around
 	pthread_mutex_t mutex;
 	pthread_cond_t condition;
+
+	// the threads that wait to send the data of a stream, each one in its own condition
+	Http2TurnWait *turn_waits;
 
 	Http2FrameParser parser;
 	Http2HpackDecoder *decoder;
@@ -535,7 +548,9 @@ CERVER_HIDDEN bool http2_connection_is_broken (const Http2Connection *connection
 // is over is seen: nothing signals the condition for it
 // called with the mutex of the connection; returns the errno of what ended the wait, 0 to look again at what
 // was waited for
-CERVER_HIDDEN int http2_connection_wait_part (Http2Connection *connection, const struct timespec *deadline);
+CERVER_HIDDEN int http2_connection_wait_part (
+	Http2Connection *connection, pthread_cond_t *condition, const struct timespec *deadline
+);
 
 CERVER_HIDDEN void http2_connection_encoder_failed (Http2Connection *connection);
 
