@@ -448,18 +448,33 @@ static unsigned int event_loop_group_stop_pipe_check (const Cerver *cerver) {
 
 }
 
-static void event_loop_group_log_ready (const EventLoopGroup *group) {
+// the address and the port where the loops accept for a listener: the port that it has after its bind, also
+// when it asked for any
+static void event_loop_group_log_ready_listener (const EventLoopGroup *group, const u32 listener) {
 
 	const Cerver *cerver = group->cerver;
 
 	char ip[NETWORK_ADDRESS_STRING_SIZE] = { 0 };
-	(void) sock_ip_to_string_actual ((const struct sockaddr *) &cerver->address, ip);
+	(void) sock_ip_to_string_actual (
+		(const struct sockaddr *) cerver_listener_get_address (cerver, listener), ip
+	);
 
 	cerver_log (
 		LOG_TYPE_SUCCESS, LOG_TYPE_CERVER,
 		"Cerver %s is ready in %s port %d with %u event loops (%s)!",
-		cerver->info->name, ip, cerver->port, group->n_loops, group->loops[0]->backend->name
+		cerver->info->name, ip, cerver_listener_get_port (cerver, listener),
+		group->n_loops, group->loops[0]->backend->name
 	);
+
+}
+
+// every listener of the cerver, the main one and the ones that were added to it
+static void event_loop_group_log_ready (const EventLoopGroup *group) {
+
+	const u32 n_listeners = cerver_get_n_listeners (group->cerver);
+	for (u32 listener = CERVER_LISTENER_MAIN; listener < n_listeners; listener++) {
+		event_loop_group_log_ready_listener (group, listener);
+	}
 
 }
 
