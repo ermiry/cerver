@@ -5,6 +5,7 @@
 #include <time.h>
 
 #include <poll.h>
+#include <sys/socket.h>
 #include <sys/types.h>
 
 #include "cerver/types/types.h"
@@ -173,23 +174,22 @@ static int http_receive_source_wait_part (
 		const int wait = (remaining < HTTP_CERVER_DRAIN_WAIT_MILLISECONDS) ?
 			remaining : HTTP_CERVER_DRAIN_WAIT_MILLISECONDS;
 
-		// an error of the socket is the one of the receive that follows
+		// an error of the socket is the one of the receive that follows, and one of the poll ends the read
 		const int polled = poll (&descriptor, 1, wait);
 
-		*ready = (polled > 0) || ((polled < 0) && (errno != EINTR));
+		*ready = (polled > 0);
+
+		if ((polled < 0) && (errno != EINTR)) error = errno;
 	}
 
 	return error;
 
 }
 
-// waits until the connection has bytes to read, or the time of the request ends, or the one that its cerver gave to
+// waits until the connection has bytes to read, or the time of the read ends, or the one that its cerver gave to
 // its connections when it stopped
 // returns the errno of what ended the wait without bytes, 0 otherwise
-static int http_receive_source_wait (const HttpReceive *http_receive) {
-
-	struct timespec time = { 0, 0 };
-	const struct timespec *deadline = http_receive_body_deadline (http_receive, &time);
+static int http_receive_source_wait (const HttpReceive *http_receive, const struct timespec *deadline) {
 
 	int error = 0;
 
@@ -202,15 +202,17 @@ static int http_receive_source_wait (const HttpReceive *http_receive) {
 
 // receives more bytes of the connection into its buffer, once it has them or what ended the wait for them
 // returns 0 on success, the errno of a client that left, that sent nothing in time, or of a cerver that stopped
-static int http_receive_source_receive (HttpReceive *http_receive) {
+static int http_receive_source_receive (HttpReceive *http_receive, const struct timespec *deadline) {
 
 	HttpReceiveSource *source = &http_receive->source;
 	CerverReceive *cr = http_receive->cr;
 
-	int error = http_receive_source_wait (http_receive);
+	int error = http_receive_source_wait (http_receive, deadline);
 	if (error) return error;
 
-	const ssize_t received = socket_receive (cr->socket, source->buffer, source->size, 0);
+	// it never waits here, where the time of the read and the end of the cerver are not seen: the bytes that came can
+	// be only a part of a record of TLS
+	const ssize_t received = socket_receive (cr->socket, source->buffer, source->size, MSG_DONTWAIT);
 
 	if (received > 0) {
 		source->length = (size_t) received;
@@ -229,9 +231,7 @@ static int http_receive_source_receive (HttpReceive *http_receive) {
 		error = ECONNRESET;
 	}
 
-	else if ((errno == EAGAIN) || (errno == EWOULDBLOCK)) error = ETIMEDOUT;
-
-	else if (errno != EINTR) {
+	else if ((errno != EAGAIN) && (errno != EWOULDBLOCK) && (errno != EINTR)) {
 		error = errno;
 
 		http_receive_client_left (http_receive, error);
@@ -255,13 +255,18 @@ static ssize_t http_receive_body_read_source (
 	source->target_size = size;
 	source->target_length = 0;
 
+	// one time for all the read: the bytes of a client that are not of its body, like the size of a chunk or a part of
+	// a record of TLS, do not give it more
+	struct timespec time = { 0, 0 };
+	const struct timespec *deadline = http_receive_body_deadline (http_receive, &time);
+
 	int error = 0;
 
 	while (!error && !source->target_length && !source->ended) {
 		// a parser that stopped in the body goes on, also when it has no more bytes: it has its end to give
 		if ((source->position < source->length) || source->paused) error = http_receive_source_parse (http_receive);
 
-		else error = http_receive_source_receive (http_receive);
+		else error = http_receive_source_receive (http_receive, deadline);
 	}
 
 	source->target = NULL;
