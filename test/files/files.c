@@ -1,3 +1,4 @@
+#include <signal.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -6,8 +7,10 @@
 
 #include <dirent.h>
 #include <pthread.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/time.h>
 #include <unistd.h>
 
 #include <cerver/client/client.h>
@@ -21,6 +24,7 @@
 #include <cerver/files/images.h>
 #include <cerver/files/receive.h>
 #include <cerver/files/send.h>
+#include <cerver/handler/receive.h>
 #include <cerver/network/network.h>
 #include <cerver/network/socket.h>
 #include <cerver/packets/packets.h>
@@ -727,6 +731,237 @@ static void test_files_receive_partial (void) {
 
 }
 
+// the timeouts of its socket that the next bytes of a file can take to come, the seconds of the timeout of a socket
+// that has none, and the seconds of the ones that a socket has in these tests: a short one, and one whose wait
+// does not fit in the milliseconds of an int (2^30 + 250 milliseconds: its 4 timeouts are a second in 32 bits)
+#define FILES_RECEIVE_STALL_TIMEOUTS	4
+#define FILES_RECEIVE_STALL_DEFAULT		5
+#define FILES_RECEIVE_STALL_OWN			1
+#define FILES_RECEIVE_STALL_HUGE		1073742
+#define FILES_RECEIVE_STALL_HUGE_MICRO	74000
+
+// the seconds that a wait can take over its deadline, the ones after it that a sender that never left goes away,
+// and the ones that the sender of the huge timeout takes to leave
+#define FILES_RECEIVE_STALL_MARGIN		3
+#define FILES_RECEIVE_STALL_LEFT		8
+#define FILES_RECEIVE_STALL_HUGE_LEFT	3
+
+#define FILES_RECEIVE_STALL_STEP		50000
+
+typedef struct FilesReceiveStalled {
+
+	int fd;
+	double leaves;
+	bool done;
+
+} FilesReceiveStalled;
+
+// the sender that stopped goes away much later than the wait for its bytes, or when the test ended
+static void *files_receive_stalled_sender (void *stalled_ptr) {
+
+	FilesReceiveStalled *stalled = (FilesReceiveStalled *) stalled_ptr;
+
+	while (!__atomic_load_n (&stalled->done, __ATOMIC_SEQ_CST) && (test_wait_now () < stalled->leaves)) {
+		(void) usleep (FILES_RECEIVE_STALL_STEP);
+	}
+
+	(void) close (stalled->fd);
+
+	return NULL;
+
+}
+
+// a sender that stops in the middle of its file, without closing, does not keep the thread that receives it
+// for more than some timeouts of its socket: the ones of a connection thread when the socket has none of its own,
+// like the one of a cerver that polls; the connection is ended, what comes later is not read as packets
+// left is the seconds that the sender takes to go away, 0 when it never does before the wait ends
+static void test_files_receive_stalled (const long timeout, const long microseconds, const unsigned int left) {
+
+	int fds[2] = { -1, -1 };
+	test_check_int_eq (socketpair (AF_UNIX, SOCK_STREAM, 0, fds), 0, NULL);
+
+	if (timeout) {
+		const struct timeval own = { (time_t) timeout, (suseconds_t) microseconds };
+		test_check_int_eq (setsockopt (fds[0], SOL_SOCKET, SO_RCVTIMEO, &own, sizeof (struct timeval)), 0, NULL);
+	}
+
+	// the wait ends when the sender leaves, or after the timeouts of the socket
+	const unsigned int wait = left ?
+		left : (unsigned int) (FILES_RECEIVE_STALL_TIMEOUTS * (timeout ? timeout : FILES_RECEIVE_STALL_DEFAULT));
+	const unsigned int margin = FILES_RECEIVE_STALL_MARGIN * test_time_scale ();
+
+	Connection *connection = connection_create_empty ();
+	test_check_ptr (connection);
+	connection->socket->sock_fd = fds[0];
+
+	char sent[FILES_RECEIVE_SENT];
+	(void) memset (sent, 'f', FILES_RECEIVE_SENT);
+	test_check_int_eq ((int) send (fds[1], sent, FILES_RECEIVE_SENT, 0), FILES_RECEIVE_SENT, NULL);
+
+	const double start = test_wait_now ();
+
+	const unsigned int leaves = left ? left : (wait + margin + (FILES_RECEIVE_STALL_LEFT * test_time_scale ()));
+
+	FilesReceiveStalled stalled = { fds[1], start + (double) leaves, false };
+
+	pthread_t sender;
+	test_check_int_eq (pthread_create (&sender, NULL, files_receive_stalled_sender, &stalled), 0, NULL);
+
+	char directory[FILES_RECEIVE_PATH_SIZE] = FILES_RECEIVE_TEMPLATE;
+	test_check_ptr (mkdtemp (directory));
+
+	char path[FILENAME_DEFAULT_SIZE] = { 0 };
+	(void) snprintf (path, FILENAME_DEFAULT_SIZE, "%s/%s", directory, FILES_RECEIVE_PARTIAL_NAME);
+
+	char *saved_filename = strdup (path);
+	test_check_ptr (saved_filename);
+
+	FileHeader header;
+	(void) memset (&header, 0, sizeof (FileHeader));
+	header.len = FILES_RECEIVE_LENGTH;
+
+	test_check_unsigned_eq (
+		file_receive_actual (
+			NULL, connection, &header, FILES_RECEIVE_FIRST, strlen (FILES_RECEIVE_FIRST), &saved_filename
+		), 1, NULL
+	);
+
+	const double elapsed = test_wait_now () - start;
+
+	test_check (elapsed >= (double) (wait - 1), "the file ended before the wait for its bytes");
+	test_check (elapsed < (double) (wait + margin), "the file waited for a sender that stopped");
+
+	test_check (saved_filename == NULL, NULL);
+	test_check_bool_eq (file_exists (path), false, "a partial file was left in its path");
+
+	// the bytes of the file that come late find no one: they are never read as packets
+	test_check_true (connection->shut_down);
+	test_check_int_eq (
+		(int) connection->receive_handle.state, (int) RECEIVE_HANDLE_STATE_LOST,
+		"what the connection of the file already received is not discarded"
+	);
+	if (!left) {
+		test_check (
+			send (fds[1], sent, FILES_RECEIVE_SENT, MSG_NOSIGNAL) < 0, "the connection of the file was left open"
+		);
+	}
+
+	__atomic_store_n (&stalled.done, true, __ATOMIC_SEQ_CST);
+	test_check_int_eq (pthread_join (sender, NULL), 0, NULL);
+
+	(void) unlink (path);
+	(void) rmdir (directory);
+	connection_delete (connection);
+	(void) close (fds[0]);
+
+}
+
+// the bytes that a file can have in this test, the ones of it that come with its packet and the ones that come
+// through its socket
+#define FILES_RECEIVE_DISK_LIMIT		300
+#define FILES_RECEIVE_DISK_FIRST		100
+#define FILES_RECEIVE_DISK_REST			1000
+
+// a file whose last bytes were received and could not be written is not a file that was saved: it is an error,
+// and nothing is left in its path
+static void test_files_receive_disk (void) {
+
+	int fds[2] = { -1, -1 };
+	test_check_int_eq (socketpair (AF_UNIX, SOCK_STREAM, 0, fds), 0, NULL);
+
+	Connection *connection = connection_create_empty ();
+	test_check_ptr (connection);
+	connection->socket->sock_fd = fds[0];
+
+	char sent[FILES_RECEIVE_DISK_REST];
+	(void) memset (sent, 'f', FILES_RECEIVE_DISK_REST);
+	test_check_int_eq ((int) send (fds[1], sent, FILES_RECEIVE_DISK_REST, 0), FILES_RECEIVE_DISK_REST, NULL);
+
+	char directory[FILES_RECEIVE_PATH_SIZE] = FILES_RECEIVE_TEMPLATE;
+	test_check_ptr (mkdtemp (directory));
+
+	char path[FILENAME_DEFAULT_SIZE] = { 0 };
+	(void) snprintf (path, FILENAME_DEFAULT_SIZE, "%s/%s", directory, FILES_RECEIVE_PARTIAL_NAME);
+
+	char *saved_filename = strdup (path);
+	test_check_ptr (saved_filename);
+
+	FileHeader header;
+	(void) memset (&header, 0, sizeof (FileHeader));
+	header.len = FILES_RECEIVE_DISK_FIRST + FILES_RECEIVE_DISK_REST;
+
+	// the file can not grow over its limit, and the signal of the limit does not end the test
+	// the limit is the one of the whole process: what any thread writes to a file meanwhile is lost
+	void (*previous) (int) = signal (SIGXFSZ, SIG_IGN);
+
+	struct rlimit whole = { 0, 0 };
+	test_check_int_eq (getrlimit (RLIMIT_FSIZE, &whole), 0, NULL);
+
+	const struct rlimit limit = { FILES_RECEIVE_DISK_LIMIT, whole.rlim_max };
+	test_check_int_eq (setrlimit (RLIMIT_FSIZE, &limit), 0, NULL);
+
+	const u8 result = file_receive_actual (
+		NULL, connection, &header, sent, FILES_RECEIVE_DISK_FIRST, &saved_filename
+	);
+
+	test_check_int_eq (setrlimit (RLIMIT_FSIZE, &whole), 0, NULL);
+	(void) signal (SIGXFSZ, previous);
+
+	test_check_unsigned_eq (result, 1, "a file that was not written whole was saved");
+
+	test_check (saved_filename == NULL, NULL);
+	test_check_bool_eq (file_exists (path), false, "a partial file was left in its path");
+
+	(void) unlink (path);
+	(void) rmdir (directory);
+	connection_delete (connection);
+	(void) close (fds[0]);
+	(void) close (fds[1]);
+
+}
+
+// the rest of a file is not waited for in a socket that was already closed
+static void test_files_receive_closed (void) {
+
+	Connection *connection = connection_create_empty ();
+	test_check_ptr (connection);
+
+	char directory[FILES_RECEIVE_PATH_SIZE] = FILES_RECEIVE_TEMPLATE;
+	test_check_ptr (mkdtemp (directory));
+
+	char path[FILENAME_DEFAULT_SIZE] = { 0 };
+	(void) snprintf (path, FILENAME_DEFAULT_SIZE, "%s/%s", directory, FILES_RECEIVE_PARTIAL_NAME);
+
+	char *saved_filename = strdup (path);
+	test_check_ptr (saved_filename);
+
+	FileHeader header;
+	(void) memset (&header, 0, sizeof (FileHeader));
+	header.len = FILES_RECEIVE_LENGTH;
+
+	const double start = test_wait_now ();
+
+	test_check_unsigned_eq (
+		file_receive_actual (
+			NULL, connection, &header, FILES_RECEIVE_FIRST, strlen (FILES_RECEIVE_FIRST), &saved_filename
+		), 1, NULL
+	);
+
+	test_check (
+		(test_wait_now () - start) < (double) (FILES_RECEIVE_STALL_MARGIN * test_time_scale ()),
+		"the file waited for a socket that was closed"
+	);
+
+	test_check (saved_filename == NULL, NULL);
+	test_check_bool_eq (file_exists (path), false, "a partial file was left in its path");
+
+	test_check_true (connection->shut_down);
+
+	(void) rmdir (directory);
+	connection_delete (connection);
+
+}
+
 #pragma region names
 
 #define FILES_UNIQUE_TEMPLATE			"/tmp/cerver-unique-XXXXXX"
@@ -1362,6 +1597,13 @@ int main (void) {
 	test_file_n_read ();
 	test_files_header_is_valid ();
 	test_files_receive_partial ();
+	test_files_receive_stalled (0, 0, 0);
+	test_files_receive_stalled (FILES_RECEIVE_STALL_OWN, 0, 0);
+	test_files_receive_stalled (
+		FILES_RECEIVE_STALL_HUGE, FILES_RECEIVE_STALL_HUGE_MICRO, FILES_RECEIVE_STALL_HUGE_LEFT
+	);
+	test_files_receive_closed ();
+	test_files_receive_disk ();
 	test_files_receive_names ();
 	test_files_header_get ();
 
