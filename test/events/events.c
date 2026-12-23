@@ -14,6 +14,8 @@ int main (void) {
 
 	events_tests_backend ();
 
+	events_tests_dispatch ();
+
 	events_tests_settings ();
 
 	events_tests_source ();

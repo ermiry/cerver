@@ -10,10 +10,12 @@ MODES=(${MODES:-server client})
 BACKEND=${BACKEND:-}
 NETWORK=${NETWORK:-cerver-autobahn}
 WAIT_SECONDS=${WAIT_SECONDS:-60}
+CERVER_LIMITS=(${CERVER_LIMITS:-})
+FUZZER_LIMITS=(${FUZZER_LIMITS:-})
 
 AUTOBAHN_PORT=9001
-SERVER=cerver-autobahn-server
-FUZZER=cerver-autobahn-fuzzer
+SERVER=${SERVER:-cerver-autobahn-server}
+FUZZER=${FUZZER:-cerver-autobahn-fuzzer}
 
 TAG=test
 if [ -n "$SANITIZER" ]; then
@@ -28,6 +30,7 @@ if [ "$BUILD" -ne 0 ]; then
 fi
 
 RUN_FLAGS=(
+	"${CERVER_LIMITS[@]}"
 	--network "$NETWORK"
 	--security-opt seccomp=unconfined
 	-e ASAN_OPTIONS="${ASAN_OPTIONS:-detect_leaks=1:abort_on_error=0}"
@@ -70,7 +73,7 @@ run_server () {
 
 	wait_listening "$SERVER" || { $DOCKER logs "$SERVER" | tail -n 64; return 1; }
 
-	$DOCKER run --name "$FUZZER" --platform linux/amd64 --network "$NETWORK" \
+	$DOCKER run --name "$FUZZER" --platform linux/amd64 "${FUZZER_LIMITS[@]}" --network "$NETWORK" \
 		-v "$(pwd)/test/autobahn:/config" -v "$(pwd)/$REPORTS:/reports" \
 		"$AUTOBAHN" wstest -m fuzzingclient -s /config/fuzzingclient.json > "$REPORTS/server.log" 2>&1
 	local result=$?
@@ -95,15 +98,16 @@ run_server () {
 }
 
 run_client () {
-	echo "Autobahn fuzzingserver against the client of cerver..."
+	echo "Autobahn fuzzingserver against the client of cerver with $BACKEND..."
 
-	$DOCKER run -d --name "$FUZZER" --platform linux/amd64 --network "$NETWORK" --network-alias autobahn \
+	$DOCKER run -d --name "$FUZZER" --platform linux/amd64 "${FUZZER_LIMITS[@]}" --network "$NETWORK" --network-alias autobahn \
 		-v "$(pwd)/test/autobahn:/config" -v "$(pwd)/$REPORTS:/reports" \
 		"$AUTOBAHN" wstest -m fuzzingserver -s /config/fuzzingserver.json > /dev/null || return 1
 
 	wait_listening "$FUZZER" || { $DOCKER logs "$FUZZER" | tail -n 64; return 1; }
 
 	$DOCKER run --rm "${RUN_FLAGS[@]}" -e AUTOBAHN_URL="ws://autobahn:$AUTOBAHN_PORT" \
+		-e CERVER_TEST_BACKEND="$BACKEND" \
 		"$IMAGE" ./test/bin/client/web/autobahn > "$REPORTS/client-cerver.log" 2>&1
 	local result=$?
 

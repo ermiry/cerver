@@ -63,8 +63,9 @@ static void fuzz_ok_handler (CerverHttpContext *context) {
 
 }
 
-static const HttpWebSocketHandlers fuzz_web_socket_handlers = {
-	NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL
+static const CerverHttpWebSocketHandlers fuzz_web_socket_handlers = {
+	NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL,
+	NULL
 };
 
 // a target whose connections would start their WebSocket (the ones of an event loop)
@@ -109,9 +110,9 @@ static void fuzz_routes_web_socket (HttpGroup *api) {
 
 	HttpEndpoint *socket = cerver_http_group_web_socket_add (api, "socket", &fuzz_web_socket_handlers);
 	const char *protocols[] = { "chat", "superchat" };
-	(void) cerver_http_endpoint_set_web_socket_protocols (socket, protocols, 2);
-	cerver_http_endpoint_set_web_socket_compression (socket, true);
-	cerver_http_endpoint_set_web_socket_origin_check (socket, true);
+	(void) cerver_http_web_socket_settings_set_protocols (cerver_http_endpoint_get_web_socket_settings (socket), protocols, 2);
+	cerver_http_web_socket_settings_set_compression (cerver_http_endpoint_get_web_socket_settings (socket), true);
+	cerver_http_web_socket_settings_set_origin_check (cerver_http_endpoint_get_web_socket_settings (socket), true);
 
 }
 

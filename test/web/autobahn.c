@@ -18,6 +18,7 @@
 
 #include "../address.h"
 #include "../handler.h"
+#include "../websockets/echo.h"
 
 // the echo server of autobahn-testsuite (fuzzingclient), ws://cerver:9001/ws/echo
 #define AUTOBAHN_PORT					9001
@@ -36,16 +37,10 @@ static void end (int dummy) {
 
 }
 
-static void autobahn_on_message (
-	HttpWebSocket *web_socket, HttpWebSocketOpcode type, const void *data, size_t size
-) {
-
-	(void) http_web_socket_send (web_socket, type, data, size);
-
-}
-
-static const HttpWebSocketHandlers autobahn_handlers = {
-	NULL, NULL, autobahn_on_message, NULL, NULL, NULL, NULL, NULL
+// every message goes back, with the pressure of the queue of its connection
+static const CerverHttpWebSocketHandlers autobahn_handlers = {
+	NULL, NULL, echo_message, NULL, NULL, NULL, NULL, NULL,
+	echo_drain
 };
 
 static void autobahn_configure (CerverHttp *http_cerver) {
@@ -53,11 +48,11 @@ static void autobahn_configure (CerverHttp *http_cerver) {
 	CerverHttpGroup *group = cerver_http_group_create (http_cerver, "ws");
 
 	CerverHttpEndpoint *echo = cerver_http_group_web_socket_add (group, "echo", &autobahn_handlers);
-	cerver_http_endpoint_set_web_socket_max_message (echo, AUTOBAHN_MAX_MESSAGE);
-	cerver_http_endpoint_set_web_socket_compression (echo, true);
+	cerver_http_web_socket_settings_set_max_message (cerver_http_endpoint_get_web_socket_settings (echo), AUTOBAHN_MAX_MESSAGE);
+	cerver_http_web_socket_settings_set_compression (cerver_http_endpoint_get_web_socket_settings (echo), true);
 
 	// autobahn never answers pings of the server
-	cerver_http_endpoint_set_web_socket_ping_milliseconds (echo, 0, 0);
+	cerver_http_web_socket_settings_set_ping_milliseconds (cerver_http_endpoint_get_web_socket_settings (echo), 0, 0);
 
 }
 

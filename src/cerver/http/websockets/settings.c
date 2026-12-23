@@ -10,32 +10,62 @@
 #include "cerver/http/websockets/internal.h"
 #include "cerver/http/websockets/settings.h"
 
-const char *http_web_socket_error_to_string (const HttpWebSocketError error) {
+#pragma region strings
+
+const char *cerver_http_web_socket_error_to_string (const CerverHttpWebSocketError error) {
 
 	switch (error) {
-		#define XX(num, name, string, description) case HTTP_WEB_SOCKET_ERROR_##name: return #string;
-		HTTP_WEB_SOCKET_ERROR_MAP(XX)
+		#define XX(num, name, string, description) case CERVER_HTTP_WEB_SOCKET_ERROR_##name: return #string;
+		CERVER_HTTP_WEB_SOCKET_ERROR_MAP(XX)
 		#undef XX
 	}
 
-	return http_web_socket_error_to_string (HTTP_WEB_SOCKET_ERROR_NONE);
+	return cerver_http_web_socket_error_to_string (CERVER_HTTP_WEB_SOCKET_ERROR_NONE);
 
 }
 
-const char *http_web_socket_error_description (const HttpWebSocketError error) {
+const char *cerver_http_web_socket_error_description (const CerverHttpWebSocketError error) {
 
 	switch (error) {
-		#define XX(num, name, string, description) case HTTP_WEB_SOCKET_ERROR_##name: return #description;
-		HTTP_WEB_SOCKET_ERROR_MAP(XX)
+		#define XX(num, name, string, description) case CERVER_HTTP_WEB_SOCKET_ERROR_##name: return #description;
+		CERVER_HTTP_WEB_SOCKET_ERROR_MAP(XX)
 		#undef XX
 	}
 
-	return http_web_socket_error_description (HTTP_WEB_SOCKET_ERROR_NONE);
+	return cerver_http_web_socket_error_description (CERVER_HTTP_WEB_SOCKET_ERROR_NONE);
 
 }
+
+const char *cerver_http_web_socket_overflow_to_string (const CerverHttpWebSocketOverflow overflow) {
+
+	switch (overflow) {
+		#define XX(num, name, string, description) case CERVER_HTTP_WEB_SOCKET_OVERFLOW_##name: return #string;
+		CERVER_HTTP_WEB_SOCKET_OVERFLOW_MAP(XX)
+		#undef XX
+	}
+
+	return "Undefined";
+
+}
+
+const char *cerver_http_web_socket_overflow_description (const CerverHttpWebSocketOverflow overflow) {
+
+	switch (overflow) {
+		#define XX(num, name, string, description) case CERVER_HTTP_WEB_SOCKET_OVERFLOW_##name: return #description;
+		CERVER_HTTP_WEB_SOCKET_OVERFLOW_MAP(XX)
+		#undef XX
+	}
+
+	return "Undefined";
+
+}
+
+#pragma endregion
+
+#pragma region upgrade
 
 // the headers that cerver writes in a 101, on_upgrade () can not add them again
-static bool http_web_socket_upgrade_header_is_reserved (const char *name) {
+static bool cerver_http_web_socket_upgrade_header_is_reserved (const char *name) {
 
 	bool reserved = false;
 
@@ -58,15 +88,15 @@ static bool http_web_socket_upgrade_header_is_reserved (const char *name) {
 
 }
 
-u8 http_web_socket_upgrade_add_header (
-	HttpWebSocketUpgrade *upgrade, const char *name, const char *value
+u8 cerver_http_web_socket_upgrade_add_header (
+	CerverHttpWebSocketUpgrade *upgrade, const char *name, const char *value
 ) {
 
 	u8 retval = 1;
 
 	if (
 		upgrade && upgrade->headers && name && value
-		&& !http_web_socket_upgrade_header_is_reserved (name)
+		&& !cerver_http_web_socket_upgrade_header_is_reserved (name)
 	) {
 		// the name must be a token and the value can not have the end of a line
 		retval = http_headers_add_with_name (
@@ -78,33 +108,40 @@ u8 http_web_socket_upgrade_add_header (
 
 }
 
-void http_web_socket_settings_init (HttpWebSocketSettings *settings) {
+#pragma endregion
+
+#pragma region main
+
+void cerver_http_web_socket_settings_init (CerverHttpWebSocketSettings *settings) {
 
 	if (settings) {
-		(void) memset (settings, 0, sizeof (HttpWebSocketSettings));
+		(void) memset (settings, 0, sizeof (CerverHttpWebSocketSettings));
 
 		settings->set = 0;
 
-		settings->max_message = HTTP_WEB_SOCKET_DEFAULT_MAX_MESSAGE;
+		settings->max_message = CERVER_HTTP_WEB_SOCKET_DEFAULT_MAX_MESSAGE;
+
+		settings->queue_size = CERVER_HTTP_WEB_SOCKET_DEFAULT_QUEUE_SIZE;
+		settings->overflow = CERVER_HTTP_WEB_SOCKET_OVERFLOW_REJECT;
 
 		settings->protocols = NULL;
 		settings->n_protocols = 0;
 
-		http_web_socket_deflate_options_init (&settings->compression);
+		cerver_http_web_socket_deflate_options_init (&settings->compression);
 
 		settings->origin_check = false;
 
-		settings->ping_interval = HTTP_WEB_SOCKET_DEFAULT_PING_INTERVAL;
-		settings->pong_timeout = HTTP_WEB_SOCKET_DEFAULT_PONG_TIMEOUT;
+		settings->ping_interval = CERVER_HTTP_WEB_SOCKET_DEFAULT_PING_INTERVAL;
+		settings->pong_timeout = CERVER_HTTP_WEB_SOCKET_DEFAULT_PONG_TIMEOUT;
 
-		settings->close_timeout = HTTP_WEB_SOCKET_DEFAULT_CLOSE_TIMEOUT;
+		settings->close_timeout = CERVER_HTTP_WEB_SOCKET_DEFAULT_CLOSE_TIMEOUT;
 
 		settings->send_timeout = 0;
 	}
 
 }
 
-static void http_web_socket_settings_protocols_delete (HttpWebSocketSettings *settings) {
+static void cerver_http_web_socket_settings_protocols_delete (CerverHttpWebSocketSettings *settings) {
 
 	if (settings->protocols) {
 		for (unsigned int i = 0; i < settings->n_protocols; i++) {
@@ -121,7 +158,7 @@ static void http_web_socket_settings_protocols_delete (HttpWebSocketSettings *se
 
 // a subprotocol is a token (RFC 6455 section 4.1): a name with a separator or with a line end
 // would be another element of the list or another line of the handshake
-static bool http_web_socket_settings_protocols_are_valid (
+static bool cerver_http_web_socket_settings_protocols_are_valid (
 	const char * const *protocols, const unsigned int n_protocols
 ) {
 
@@ -136,8 +173,8 @@ static bool http_web_socket_settings_protocols_are_valid (
 }
 
 // copies the whole list or nothing of it
-static u8 http_web_socket_settings_protocols_copy (
-	HttpWebSocketSettings *settings,
+static u8 cerver_http_web_socket_settings_protocols_copy (
+	CerverHttpWebSocketSettings *settings,
 	const char * const *protocols, const unsigned int n_protocols
 ) {
 
@@ -149,84 +186,153 @@ static u8 http_web_socket_settings_protocols_copy (
 
 		for (unsigned int i = 0; !retval && (i < n_protocols); i++) {
 			settings->protocols[i] = strdup (protocols[i]);
-
 			if (settings->protocols[i]) settings->n_protocols = i + 1;
 			else retval = 1;
 		}
 
-		if (retval) http_web_socket_settings_protocols_delete (settings);
+		if (retval) cerver_http_web_socket_settings_protocols_delete (settings);
 	}
 
 	return retval;
 
 }
 
-void http_web_socket_settings_end (HttpWebSocketSettings *settings) {
+void cerver_http_web_socket_settings_end (CerverHttpWebSocketSettings *settings) {
 
-	if (settings && (settings->set & HTTP_WEB_SOCKET_SETTING_PROTOCOLS)) {
-		http_web_socket_settings_protocols_delete (settings);
+	if (settings && (settings->set & CERVER_HTTP_WEB_SOCKET_SETTING_PROTOCOLS)) {
+		cerver_http_web_socket_settings_protocols_delete (settings);
 	}
 
 }
 
-void http_web_socket_settings_inherit (
-	HttpWebSocketSettings *resolved, const HttpWebSocketSettings *source
+void cerver_http_web_socket_settings_inherit (
+	CerverHttpWebSocketSettings *resolved, const CerverHttpWebSocketSettings *source
 ) {
 
 	if (resolved && source) {
 		const unsigned int missing = source->set & ~resolved->set;
 
-		if (missing & HTTP_WEB_SOCKET_SETTING_HANDLERS) resolved->handlers = source->handlers;
+		if (missing & CERVER_HTTP_WEB_SOCKET_SETTING_HANDLERS) resolved->handlers = source->handlers;
 
-		if (missing & HTTP_WEB_SOCKET_SETTING_MAX_MESSAGE) resolved->max_message = source->max_message;
+		if (missing & CERVER_HTTP_WEB_SOCKET_SETTING_MAX_MESSAGE) resolved->max_message = source->max_message;
 
-		if (missing & HTTP_WEB_SOCKET_SETTING_PROTOCOLS) {
+		if (missing & CERVER_HTTP_WEB_SOCKET_SETTING_QUEUE_SIZE) resolved->queue_size = source->queue_size;
+
+		if (missing & CERVER_HTTP_WEB_SOCKET_SETTING_OVERFLOW) resolved->overflow = source->overflow;
+
+		if (missing & CERVER_HTTP_WEB_SOCKET_SETTING_PROTOCOLS) {
 			resolved->protocols = source->protocols;
 			resolved->n_protocols = source->n_protocols;
 		}
 
-		if (missing & HTTP_WEB_SOCKET_SETTING_COMPRESSION) resolved->compression = source->compression;
+		if (missing & CERVER_HTTP_WEB_SOCKET_SETTING_COMPRESSION) resolved->compression = source->compression;
 
-		if (missing & HTTP_WEB_SOCKET_SETTING_ORIGIN) resolved->origin_check = source->origin_check;
+		if (missing & CERVER_HTTP_WEB_SOCKET_SETTING_ORIGIN) resolved->origin_check = source->origin_check;
 
-		if (missing & HTTP_WEB_SOCKET_SETTING_PING) {
+		if (missing & CERVER_HTTP_WEB_SOCKET_SETTING_PING) {
 			resolved->ping_interval = source->ping_interval;
 			resolved->pong_timeout = source->pong_timeout;
 		}
 
-		if (missing & HTTP_WEB_SOCKET_SETTING_CLOSE_TIMEOUT) resolved->close_timeout = source->close_timeout;
+		if (missing & CERVER_HTTP_WEB_SOCKET_SETTING_CLOSE_TIMEOUT) resolved->close_timeout = source->close_timeout;
 
-		if (missing & HTTP_WEB_SOCKET_SETTING_SEND_TIMEOUT) resolved->send_timeout = source->send_timeout;
+		if (missing & CERVER_HTTP_WEB_SOCKET_SETTING_SEND_TIMEOUT) resolved->send_timeout = source->send_timeout;
 
 		resolved->set |= missing;
 	}
 
 }
 
-void http_web_socket_settings_set_handlers (
-	HttpWebSocketSettings *settings, const HttpWebSocketHandlers *handlers
+#pragma endregion
+
+#pragma region setters
+
+u8 cerver_http_web_socket_settings_set_handlers (
+	CerverHttpWebSocketSettings *settings, const CerverHttpWebSocketHandlers *handlers
 ) {
+
+	u8 retval = 1;
 
 	if (settings && handlers) {
 		settings->handlers = *handlers;
-		settings->set |= HTTP_WEB_SOCKET_SETTING_HANDLERS;
+		settings->set |= CERVER_HTTP_WEB_SOCKET_SETTING_HANDLERS;
+
+		retval = 0;
 	}
+
+	return retval;
 
 }
 
-void http_web_socket_settings_set_max_message (
-	HttpWebSocketSettings *settings, const size_t max_message
+u8 cerver_http_web_socket_settings_set_max_message (
+	CerverHttpWebSocketSettings *settings, const size_t max_message
 ) {
 
+	u8 retval = 1;
+
 	if (settings) {
-		settings->max_message = max_message ? max_message : HTTP_WEB_SOCKET_DEFAULT_MAX_MESSAGE;
-		settings->set |= HTTP_WEB_SOCKET_SETTING_MAX_MESSAGE;
+		settings->max_message = max_message ? max_message : CERVER_HTTP_WEB_SOCKET_DEFAULT_MAX_MESSAGE;
+		settings->set |= CERVER_HTTP_WEB_SOCKET_SETTING_MAX_MESSAGE;
+
+		retval = 0;
 	}
+
+	return retval;
 
 }
 
-u8 http_web_socket_settings_set_protocols (
-	HttpWebSocketSettings *settings,
+u8 cerver_http_web_socket_settings_set_queue_size (
+	CerverHttpWebSocketSettings *settings, const size_t queue_size
+) {
+
+	u8 retval = 1;
+
+	if (settings && (!queue_size || (queue_size >= CERVER_HTTP_WEB_SOCKET_MIN_QUEUE_SIZE))) {
+		settings->queue_size = queue_size ? queue_size : CERVER_HTTP_WEB_SOCKET_DEFAULT_QUEUE_SIZE;
+		settings->set |= CERVER_HTTP_WEB_SOCKET_SETTING_QUEUE_SIZE;
+
+		retval = 0;
+	}
+
+	return retval;
+
+}
+
+static bool cerver_http_web_socket_overflow_is_known (const CerverHttpWebSocketOverflow overflow) {
+
+	bool known = false;
+
+	switch (overflow) {
+		#define XX(num, name, string, description) case CERVER_HTTP_WEB_SOCKET_OVERFLOW_##name: known = true; break;
+		CERVER_HTTP_WEB_SOCKET_OVERFLOW_MAP(XX)
+		#undef XX
+
+		default: break;
+	}
+
+	return known;
+
+}
+
+u8 cerver_http_web_socket_settings_set_overflow (
+	CerverHttpWebSocketSettings *settings, const CerverHttpWebSocketOverflow overflow
+) {
+
+	u8 retval = 1;
+
+	if (settings && cerver_http_web_socket_overflow_is_known (overflow)) {
+		settings->overflow = overflow;
+		settings->set |= CERVER_HTTP_WEB_SOCKET_SETTING_OVERFLOW;
+
+		retval = 0;
+	}
+
+	return retval;
+
+}
+
+u8 cerver_http_web_socket_settings_set_protocols (
+	CerverHttpWebSocketSettings *settings,
 	const char * const *protocols, const unsigned int n_protocols
 ) {
 
@@ -234,75 +340,119 @@ u8 http_web_socket_settings_set_protocols (
 
 	// a list that is rejected does not change the settings
 	if (
-		settings && (protocols || !n_protocols) && (n_protocols <= HTTP_WEB_SOCKET_MAX_PROTOCOLS)
-		&& http_web_socket_settings_protocols_are_valid (protocols, n_protocols)
+		settings && (protocols || !n_protocols) && (n_protocols <= CERVER_HTTP_WEB_SOCKET_MAX_PROTOCOLS)
+		&& cerver_http_web_socket_settings_protocols_are_valid (protocols, n_protocols)
 	) {
-		if (settings->set & HTTP_WEB_SOCKET_SETTING_PROTOCOLS) {
-			http_web_socket_settings_protocols_delete (settings);
+		if (settings->set & CERVER_HTTP_WEB_SOCKET_SETTING_PROTOCOLS) {
+			cerver_http_web_socket_settings_protocols_delete (settings);
 		}
 
-		settings->set |= HTTP_WEB_SOCKET_SETTING_PROTOCOLS;
+		settings->set |= CERVER_HTTP_WEB_SOCKET_SETTING_PROTOCOLS;
 
-		retval = n_protocols ? http_web_socket_settings_protocols_copy (settings, protocols, n_protocols) : 0;
+		retval = n_protocols ? cerver_http_web_socket_settings_protocols_copy (settings, protocols, n_protocols) : 0;
 	}
 
 	return retval;
 
 }
 
-void http_web_socket_settings_set_compression (
-	HttpWebSocketSettings *settings, const HttpWebSocketDeflateOptions *compression
+u8 cerver_http_web_socket_settings_set_compression_options (
+	CerverHttpWebSocketSettings *settings, const CerverHttpWebSocketDeflateOptions *options
 ) {
 
-	if (settings && compression) {
-		settings->compression = *compression;
-		settings->set |= HTTP_WEB_SOCKET_SETTING_COMPRESSION;
+	u8 retval = 1;
+
+	if (settings && options) {
+		settings->compression = *options;
+		settings->set |= CERVER_HTTP_WEB_SOCKET_SETTING_COMPRESSION;
+
+		retval = 0;
 	}
+
+	return retval;
 
 }
 
-void http_web_socket_settings_set_origin_check (
-	HttpWebSocketSettings *settings, const bool origin_check
+u8 cerver_http_web_socket_settings_set_compression (
+	CerverHttpWebSocketSettings *settings, const bool compression
 ) {
+
+	CerverHttpWebSocketDeflateOptions options;
+	cerver_http_web_socket_deflate_options_init (&options);
+	options.enabled = compression;
+
+	return cerver_http_web_socket_settings_set_compression_options (settings, &options);
+
+}
+
+u8 cerver_http_web_socket_settings_set_origin_check (
+	CerverHttpWebSocketSettings *settings, const bool origin_check
+) {
+
+	u8 retval = 1;
 
 	if (settings) {
 		settings->origin_check = origin_check;
-		settings->set |= HTTP_WEB_SOCKET_SETTING_ORIGIN;
+		settings->set |= CERVER_HTTP_WEB_SOCKET_SETTING_ORIGIN;
+
+		retval = 0;
 	}
+
+	return retval;
 
 }
 
-void http_web_socket_settings_set_ping_milliseconds (
-	HttpWebSocketSettings *settings,
+u8 cerver_http_web_socket_settings_set_ping_milliseconds (
+	CerverHttpWebSocketSettings *settings,
 	const unsigned int ping_interval, const unsigned int pong_timeout
 ) {
 
+	u8 retval = 1;
+
 	if (settings) {
 		settings->ping_interval = ping_interval;
-		settings->pong_timeout = pong_timeout ? pong_timeout : HTTP_WEB_SOCKET_DEFAULT_PONG_TIMEOUT;
-		settings->set |= HTTP_WEB_SOCKET_SETTING_PING;
+		settings->pong_timeout = pong_timeout ? pong_timeout : CERVER_HTTP_WEB_SOCKET_DEFAULT_PONG_TIMEOUT;
+		settings->set |= CERVER_HTTP_WEB_SOCKET_SETTING_PING;
+
+		retval = 0;
 	}
+
+	return retval;
 
 }
 
-void http_web_socket_settings_set_close_timeout_milliseconds (
-	HttpWebSocketSettings *settings, const unsigned int close_timeout
+u8 cerver_http_web_socket_settings_set_close_timeout_milliseconds (
+	CerverHttpWebSocketSettings *settings, const unsigned int close_timeout
 ) {
+
+	u8 retval = 1;
 
 	if (settings) {
-		settings->close_timeout = close_timeout ? close_timeout : HTTP_WEB_SOCKET_DEFAULT_CLOSE_TIMEOUT;
-		settings->set |= HTTP_WEB_SOCKET_SETTING_CLOSE_TIMEOUT;
+		settings->close_timeout = close_timeout ? close_timeout : CERVER_HTTP_WEB_SOCKET_DEFAULT_CLOSE_TIMEOUT;
+		settings->set |= CERVER_HTTP_WEB_SOCKET_SETTING_CLOSE_TIMEOUT;
+
+		retval = 0;
 	}
+
+	return retval;
 
 }
 
-void http_web_socket_settings_set_send_timeout_milliseconds (
-	HttpWebSocketSettings *settings, const unsigned int send_timeout
+u8 cerver_http_web_socket_settings_set_send_timeout_milliseconds (
+	CerverHttpWebSocketSettings *settings, const unsigned int send_timeout
 ) {
+
+	u8 retval = 1;
 
 	if (settings) {
 		settings->send_timeout = send_timeout;
-		settings->set |= HTTP_WEB_SOCKET_SETTING_SEND_TIMEOUT;
+		settings->set |= CERVER_HTTP_WEB_SOCKET_SETTING_SEND_TIMEOUT;
+
+		retval = 0;
 	}
 
+	return retval;
+
 }
+
+#pragma endregion

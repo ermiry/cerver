@@ -26,7 +26,7 @@
 
 #define RAW_BITS_PER_BYTE				8
 
-static const u8 raw_mask[HTTP_WEB_SOCKET_MASK_SIZE] = { 0x5A, 0xC3, 0x17, 0xE9 };
+static const u8 raw_mask[CERVER_HTTP_WEB_SOCKET_MASK_SIZE] = { 0x5A, 0xC3, 0x17, 0xE9 };
 
 static const char *raw_headers_end = { "\r\n\r\n" };
 
@@ -147,10 +147,10 @@ size_t raw_frame (
 	const void *payload, const size_t size, const bool masked
 ) {
 
-	const size_t header = http_web_socket_frame_header (buffer, fin, rsv1, opcode, size, masked ? raw_mask : NULL);
+	const size_t header = cerver_http_web_socket_frame_header (buffer, fin, rsv1, opcode, size, masked ? raw_mask : NULL);
 
 	if (size) (void) memcpy (buffer + header, payload, size);
-	if (masked) http_web_socket_mask (buffer + header, size, raw_mask, 0);
+	if (masked) cerver_http_web_socket_mask (buffer + header, size, raw_mask, 0);
 
 	return header + size;
 
@@ -161,7 +161,7 @@ void raw_send_frame (
 	const void *payload, const size_t size
 ) {
 
-	u8 *buffer = (u8 *) malloc (size + HTTP_WEB_SOCKET_FRAME_HEADER_MAX_SIZE);
+	u8 *buffer = (u8 *) malloc (size + CERVER_HTTP_WEB_SOCKET_FRAME_HEADER_MAX_SIZE);
 	test_check_ptr (buffer);
 
 	raw_send (fd, buffer, raw_frame (buffer, fin, false, opcode, payload, size, true));
@@ -172,18 +172,18 @@ void raw_send_frame (
 
 void raw_send_close (const int fd, const u16 code, const char *reason) {
 
-	u8 payload[HTTP_WEB_SOCKET_CONTROL_MAX_SIZE];
+	u8 payload[CERVER_HTTP_WEB_SOCKET_CONTROL_MAX_SIZE];
 	payload[0] = (u8) (code >> RAW_BITS_PER_BYTE);
 	payload[1] = (u8) code;
 
 	const size_t length = reason ? strlen (reason) : 0;
-	if (length) (void) memcpy (payload + HTTP_WEB_SOCKET_CLOSE_CODE_SIZE, reason, length);
+	if (length) (void) memcpy (payload + CERVER_HTTP_WEB_SOCKET_CLOSE_CODE_SIZE, reason, length);
 
-	raw_send_frame (fd, true, HTTP_WEB_SOCKET_OPCODE_CLOSE, payload, HTTP_WEB_SOCKET_CLOSE_CODE_SIZE + length);
+	raw_send_frame (fd, true, CERVER_HTTP_WEB_SOCKET_OPCODE_CLOSE, payload, CERVER_HTTP_WEB_SOCKET_CLOSE_CODE_SIZE + length);
 
 }
 
-static int raw_on_begin (HttpWebSocketParser *parser, const HttpWebSocketFrame *frame) {
+static int raw_on_begin (CerverHttpWebSocketParser *parser, const CerverHttpWebSocketFrame *frame) {
 
 	RawReader *reader = (RawReader *) parser->data;
 
@@ -198,7 +198,7 @@ static int raw_on_begin (HttpWebSocketParser *parser, const HttpWebSocketFrame *
 
 }
 
-static int raw_on_data (HttpWebSocketParser *parser, u8 *data, size_t size) {
+static int raw_on_data (CerverHttpWebSocketParser *parser, u8 *data, size_t size) {
 
 	RawReader *reader = (RawReader *) parser->data;
 
@@ -209,7 +209,7 @@ static int raw_on_data (HttpWebSocketParser *parser, u8 *data, size_t size) {
 
 }
 
-static int raw_on_end (HttpWebSocketParser *parser, const HttpWebSocketFrame *frame) {
+static int raw_on_end (CerverHttpWebSocketParser *parser, const CerverHttpWebSocketFrame *frame) {
 
 	(void) frame;
 
@@ -226,14 +226,14 @@ static int raw_on_end (HttpWebSocketParser *parser, const HttpWebSocketFrame *fr
 
 }
 
-static const HttpWebSocketParserSettings raw_settings = { raw_on_begin, raw_on_data, raw_on_end };
+static const CerverHttpWebSocketParserSettings raw_settings = { raw_on_begin, raw_on_data, raw_on_end };
 
 void raw_reader_init (RawReader *reader, const int fd) {
 
 	(void) memset (reader, 0, sizeof (RawReader));
 	reader->fd = fd;
 
-	http_web_socket_parser_init (&reader->parser, HTTP_WEB_SOCKET_ROLE_CLIENT, 0, &raw_settings, reader);
+	cerver_http_web_socket_parser_init (&reader->parser, CERVER_HTTP_WEB_SOCKET_ROLE_CLIENT, 0, &raw_settings, reader);
 
 }
 
@@ -256,8 +256,8 @@ void raw_reader_end (RawReader *reader) {
 // parses the pending bytes until the frames are full
 static void raw_parse_pending (RawReader *reader) {
 
-	const size_t parsed = http_web_socket_parser_execute (&reader->parser, reader->pending, reader->pending_size);
-	test_check (reader->parser.state != HTTP_WEB_SOCKET_PARSER_STATE_FAILED, "the server sent a frame that is not valid");
+	const size_t parsed = cerver_http_web_socket_parser_execute (&reader->parser, reader->pending, reader->pending_size);
+	test_check (reader->parser.state != CERVER_HTTP_WEB_SOCKET_PARSER_STATE_FAILED, "the server sent a frame that is not valid");
 
 	reader->pending_size -= parsed;
 	(void) memmove (reader->pending, reader->pending + parsed, reader->pending_size);
@@ -308,8 +308,8 @@ bool raw_read_frame (RawReader *reader, RawFrame *frame, const int timeout) {
 
 u16 raw_close_code (const RawFrame *frame) {
 
-	return (frame->size >= HTTP_WEB_SOCKET_CLOSE_CODE_SIZE) ?
-		(u16) ((frame->data[0] << RAW_BITS_PER_BYTE) | frame->data[1]) : HTTP_WEB_SOCKET_CLOSE_NO_STATUS;
+	return (frame->size >= CERVER_HTTP_WEB_SOCKET_CLOSE_CODE_SIZE) ?
+		(u16) ((frame->data[0] << RAW_BITS_PER_BYTE) | frame->data[1]) : CERVER_HTTP_WEB_SOCKET_CLOSE_NO_STATUS;
 
 }
 

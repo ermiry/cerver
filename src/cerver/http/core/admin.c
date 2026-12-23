@@ -338,7 +338,7 @@ static void cerver_http_admin_handler_gone_stats (
 
 // the WebSocket connections that are open, what they did and how they ended
 static void cerver_http_admin_handler_web_socket_values (
-	CerverJsonWriter *writer, const HttpWebSocketStats *stats
+	CerverJsonWriter *writer, const CerverHttpWebSocketStats *stats
 ) {
 
 	cerver_json_writer_key (writer, "websockets");
@@ -357,9 +357,9 @@ static void cerver_http_admin_handler_web_socket_values (
 	cerver_json_writer_key (writer, "n_rejected");
 	cerver_json_writer_object_begin (writer);
 
-	for (unsigned int rejection = 0; rejection < HTTP_WEB_SOCKET_REJECTIONS; rejection++) {
+	for (unsigned int rejection = 0; rejection < CERVER_HTTP_WEB_SOCKET_REJECTIONS; rejection++) {
 		http_json_member_integer (
-			writer, http_web_socket_rejection_to_string ((HttpWebSocketRejection) rejection),
+			writer, cerver_http_web_socket_rejection_to_string ((CerverHttpWebSocketRejection) rejection),
 			(i64) stats->n_rejected[rejection]
 		);
 	}
@@ -375,8 +375,8 @@ static void cerver_http_admin_handler_web_socket_stats (
 	CerverJsonWriter *writer, const HttpCerver *http_cerver
 ) {
 
-	HttpWebSocketStats stats;
-	if (!http_cerver_web_socket_get_stats (http_cerver, &stats)) {
+	CerverHttpWebSocketStats stats;
+	if (!cerver_http_web_sockets_get_stats (http_cerver, &stats)) {
 		cerver_http_admin_handler_web_socket_values (writer, &stats);
 	}
 

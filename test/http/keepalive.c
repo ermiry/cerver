@@ -283,8 +283,9 @@ static unsigned int keepalive_authentication_handler (CerverHttpContext *context
 
 }
 
-static const HttpWebSocketHandlers keepalive_web_socket_handlers = {
-	NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL
+static const CerverHttpWebSocketHandlers keepalive_web_socket_handlers = {
+	NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL,
+	NULL
 };
 
 static void keepalive_routes (CerverHttp *http_cerver) {

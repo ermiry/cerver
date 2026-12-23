@@ -42,56 +42,62 @@ static void end (int dummy) {
 }
 
 static void websocket_echo (
-	HttpWebSocket *web_socket, HttpWebSocketOpcode type, const void *data, size_t size
+	CerverHttpWebSocket *web_socket, CerverHttpWebSocketOpcode type, const void *data, size_t size
 ) {
 
-	(void) http_web_socket_send (web_socket, type, data, size);
+	(void) cerver_http_web_socket_send (web_socket, type, data, size);
 
 }
 
-static const HttpWebSocketHandlers websocket_echo_handlers = {
-	NULL, NULL, websocket_echo, NULL, NULL, NULL, NULL, NULL
+static const CerverHttpWebSocketHandlers websocket_echo_handlers = {
+	NULL, NULL, websocket_echo, NULL, NULL, NULL, NULL, NULL,
+	NULL
 };
 
 // "join:room" joins a room, "say:room:message" sends the message to the others of the room,
 // "count:room" answers with the connections of the room
 static void websocket_chat (
-	HttpWebSocket *web_socket, HttpWebSocketOpcode type, const void *data, size_t size
+	CerverHttpWebSocket *web_socket, CerverHttpWebSocketOpcode type, const void *data, size_t size
 ) {
 
 	char text[WEBSOCKET_TEXT_SIZE] = { 0 };
-	if ((type == HTTP_WEB_SOCKET_OPCODE_TEXT) && (size < WEBSOCKET_TEXT_SIZE)) {
+	if ((type == CERVER_HTTP_WEB_SOCKET_OPCODE_TEXT) && (size < WEBSOCKET_TEXT_SIZE)) {
 		(void) memcpy (text, data, size);
 
 		char room[WEBSOCKET_ROOM_SIZE] = { 0 };
 		int offset = 0;
 		if (sscanf (text, "join:%63s", room) == 1) {
-			(void) http_web_socket_join (web_socket, room);
-			(void) http_web_socket_send_text (web_socket, "joined", 6);
+			(void) cerver_http_web_socket_join (web_socket, room);
+			(void) cerver_http_web_socket_send_text (web_socket, "joined", 6);
 		}
 
 		else if ((sscanf (text, "say:%63[^:]:%n", room, &offset) == 1) && offset) {
-			(void) http_cerver_web_socket_broadcast (
-				http_web_socket_get_http_cerver (web_socket), room, web_socket,
-				HTTP_WEB_SOCKET_OPCODE_TEXT, text + offset, strlen (text + offset)
+			CerverHttpWebSocketTarget target = { room, NULL, web_socket };
+
+			(void) cerver_http_web_socket_broadcast (
+				cerver_http_web_socket_get_http (web_socket), &target,
+				CERVER_HTTP_WEB_SOCKET_OPCODE_TEXT, text + offset, strlen (text + offset)
 			);
 		}
 
 		else if (sscanf (text, "count:%63s", room) == 1) {
+			CerverHttpWebSocketTarget target = { room, NULL, NULL };
+
 			char count[WEBSOCKET_ROOM_SIZE];
 			const int length = snprintf (
 				count, WEBSOCKET_ROOM_SIZE, "%u",
-				http_cerver_web_socket_count (http_web_socket_get_http_cerver (web_socket), room)
+				cerver_http_web_socket_count (cerver_http_web_socket_get_http (web_socket), &target)
 			);
 
-			(void) http_web_socket_send_text (web_socket, count, (size_t) length);
+			(void) cerver_http_web_socket_send_text (web_socket, count, (size_t) length);
 		}
 	}
 
 }
 
-static const HttpWebSocketHandlers websocket_chat_handlers = {
-	NULL, NULL, websocket_chat, NULL, NULL, NULL, NULL, NULL
+static const CerverHttpWebSocketHandlers websocket_chat_handlers = {
+	NULL, NULL, websocket_chat, NULL, NULL, NULL, NULL, NULL,
+	NULL
 };
 
 static unsigned int websocket_authenticate (CerverHttpContext *context) {
@@ -107,7 +113,7 @@ static void websocket_configure (CerverHttp *http_cerver) {
 	CerverHttpGroup *ws = cerver_http_group_create (http_cerver, "ws");
 
 	CerverHttpEndpoint *echo = cerver_http_group_web_socket_add (ws, "echo", &websocket_echo_handlers);
-	cerver_http_endpoint_set_web_socket_compression (echo, true);
+	cerver_http_web_socket_settings_set_compression (cerver_http_endpoint_get_web_socket_settings (echo), true);
 
 	(void) cerver_http_group_web_socket_add (ws, "chat", &websocket_chat_handlers);
 

@@ -9,7 +9,7 @@ ARTIFACTS=${ARTIFACTS:-fuzz-artifacts}
 BACKENDS=${BACKENDS:-uring epoll}
 BACKEND_TARGETS=(loop)
 
-TARGETS=(request lenient pipeline loop multipart llhttp parts url json number writer scan jwt jwk differential hash differential-hash base64 differential-base64 inflate deflate gzip differential-deflate tree receive packet client file datagram address serializer game frame handshake response)
+TARGETS=(request lenient pipeline loop multipart llhttp parts url json number writer scan jwt jwk differential hash differential-hash base64 differential-base64 inflate deflate gzip differential-deflate tree receive packet client file datagram address serializer game frame handshake output response)
 
 if [ $# -gt 0 ]; then
 	TARGETS=("$@")

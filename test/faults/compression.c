@@ -162,34 +162,34 @@ static int faults_compression_sink (void *data, const u8 *bytes, size_t size) {
 // a message that is not valid
 static void test_faults_compression_message (void) {
 
-	HttpWebSocketDeflateOptions options;
-	http_web_socket_deflate_options_init (&options);
+	CerverHttpWebSocketDeflateOptions options;
+	cerver_http_web_socket_deflate_options_init (&options);
 	options.enabled = true;
 
-	HttpWebSocketDeflateParameters parameters;
-	(void) memset (&parameters, 0, sizeof (HttpWebSocketDeflateParameters));
-	parameters.server_max_window_bits = HTTP_WEB_SOCKET_DEFLATE_MAX_WINDOW_BITS;
-	parameters.client_max_window_bits = HTTP_WEB_SOCKET_DEFLATE_MAX_WINDOW_BITS;
+	CerverHttpWebSocketDeflateParameters parameters;
+	(void) memset (&parameters, 0, sizeof (CerverHttpWebSocketDeflateParameters));
+	parameters.server_max_window_bits = CERVER_HTTP_WEB_SOCKET_DEFLATE_MAX_WINDOW_BITS;
+	parameters.client_max_window_bits = CERVER_HTTP_WEB_SOCKET_DEFLATE_MAX_WINDOW_BITS;
 
-	HttpWebSocketDeflate *client = http_web_socket_deflate_create (HTTP_WEB_SOCKET_ROLE_CLIENT, &parameters, &options);
+	CerverHttpWebSocketDeflate *client = cerver_http_web_socket_deflate_create (CERVER_HTTP_WEB_SOCKET_ROLE_CLIENT, &parameters, &options);
 	test_check_ptr (client);
 
 	size_t received = 0;
 	faults_arm (FAULTS_FUNCTION_MALLOC, true, FAULTS_COMPRESSION_WINDOW_SIZE);
 	test_check_unsigned_eq (
-		http_web_socket_deflate_decompress (
+		cerver_http_web_socket_deflate_decompress (
 			client, faults_compression_message, sizeof (faults_compression_message), true,
 			faults_compression_sink, &received
 		),
-		HTTP_WEB_SOCKET_INFLATE_FAILED, NULL
+		CERVER_HTTP_WEB_SOCKET_INFLATE_FAILED, NULL
 	);
 	faults_disarm (FAULTS_FUNCTION_MALLOC);
 
-	http_web_socket_deflate_delete (client);
+	cerver_http_web_socket_deflate_delete (client);
 
 	// and the compression of a connection that is not created
 	faults_arm (FAULTS_FUNCTION_CALLOC, true, FAULTS_ANY_SIZE);
-	test_check_null_ptr (http_web_socket_deflate_create (HTTP_WEB_SOCKET_ROLE_CLIENT, &parameters, &options));
+	test_check_null_ptr (cerver_http_web_socket_deflate_create (CERVER_HTTP_WEB_SOCKET_ROLE_CLIENT, &parameters, &options));
 	faults_disarm (FAULTS_FUNCTION_CALLOC);
 
 }

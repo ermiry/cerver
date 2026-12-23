@@ -22,7 +22,7 @@
 #define MESSAGE_TEST_MAX_EVENTS			16
 #define MESSAGE_TEST_EVENT_SIZE			(1 << 13)
 
-static const u8 message_test_mask[HTTP_WEB_SOCKET_MASK_SIZE] = { 0x01, 0x02, 0x03, 0x04 };
+static const u8 message_test_mask[CERVER_HTTP_WEB_SOCKET_MASK_SIZE] = { 0x01, 0x02, 0x03, 0x04 };
 
 typedef enum MessageTestEventType {
 
@@ -37,7 +37,7 @@ typedef enum MessageTestEventType {
 typedef struct MessageTestEvent {
 
 	MessageTestEventType type;
-	HttpWebSocketOpcode opcode;
+	CerverHttpWebSocketOpcode opcode;
 
 	bool first;
 	bool last;
@@ -93,7 +93,7 @@ static int message_test_stop (MessageTestEvents *events) {
 
 }
 
-static int message_test_on_message (void *data, HttpWebSocketOpcode type, const u8 *payload, size_t size) {
+static int message_test_on_message (void *data, CerverHttpWebSocketOpcode type, const u8 *payload, size_t size) {
 
 	MessageTestEvents *events = (MessageTestEvents *) data;
 	MessageTestEvent *event = message_test_event (events, MESSAGE_TEST_EVENT_MESSAGE);
@@ -106,7 +106,7 @@ static int message_test_on_message (void *data, HttpWebSocketOpcode type, const 
 
 // the pieces of a message are joined in one event
 static int message_test_on_fragment (
-	void *data, HttpWebSocketOpcode type,
+	void *data, CerverHttpWebSocketOpcode type,
 	const u8 *payload, size_t size, bool first, bool last
 ) {
 
@@ -156,11 +156,11 @@ static int message_test_on_close (void *data, u16 code, const char *reason, size
 
 }
 
-static const HttpWebSocketReceiverHandlers message_test_handlers = {
+static const CerverHttpWebSocketReceiverHandlers message_test_handlers = {
 	message_test_on_message, NULL, message_test_on_ping, message_test_on_pong, message_test_on_close
 };
 
-static const HttpWebSocketReceiverHandlers message_test_stream_handlers = {
+static const CerverHttpWebSocketReceiverHandlers message_test_stream_handlers = {
 	message_test_on_message, message_test_on_fragment, message_test_on_ping, message_test_on_pong, message_test_on_close
 };
 
@@ -172,19 +172,19 @@ static size_t message_test_frame (
 ) {
 
 	u8 *start = buffer + position;
-	size_t length = http_web_socket_frame_header (start, fin, rsv1, opcode, size, message_test_mask);
+	size_t length = cerver_http_web_socket_frame_header (start, fin, rsv1, opcode, size, message_test_mask);
 
 	if (size) (void) memcpy (start + length, payload, size);
-	http_web_socket_mask (start + length, size, message_test_mask, 0);
+	cerver_http_web_socket_mask (start + length, size, message_test_mask, 0);
 
 	return position + length + size;
 
 }
 
 // receives the bytes split at offset (0 is whole) with a new receiver of the server
-static HttpWebSocketReceiveResult message_test_receive (
+static CerverHttpWebSocketReceiveResult message_test_receive (
 	const u8 *bytes, const size_t size, const size_t offset,
-	const bool streaming, HttpWebSocketDeflate *deflate,
+	const bool streaming, CerverHttpWebSocketDeflate *deflate,
 	MessageTestEvents *events, u16 *close_code, size_t *parsed
 ) {
 
@@ -194,30 +194,30 @@ static HttpWebSocketReceiveResult message_test_receive (
 	test_check_ptr (copy);
 	(void) memcpy (copy, bytes, size);
 
-	HttpWebSocketReceiver receiver;
-	http_web_socket_receiver_init (
-		&receiver, HTTP_WEB_SOCKET_ROLE_SERVER,
+	CerverHttpWebSocketReceiver receiver;
+	cerver_http_web_socket_receiver_init (
+		&receiver, CERVER_HTTP_WEB_SOCKET_ROLE_SERVER,
 		MESSAGE_TEST_MAX_MESSAGE, MESSAGE_TEST_MAX_MESSAGE, deflate,
 		streaming ? &message_test_stream_handlers : &message_test_handlers, events
 	);
 
 	size_t total = 0;
 	size_t taken = 0;
-	HttpWebSocketReceiveResult result = HTTP_WEB_SOCKET_RECEIVE_CONTINUE;
+	CerverHttpWebSocketReceiveResult result = CERVER_HTTP_WEB_SOCKET_RECEIVE_CONTINUE;
 	if (offset) {
-		result = http_web_socket_receiver_execute (&receiver, copy, offset, &taken);
+		result = cerver_http_web_socket_receiver_execute (&receiver, copy, offset, &taken);
 		total += taken;
 	}
 
-	if (result == HTTP_WEB_SOCKET_RECEIVE_CONTINUE) {
-		result = http_web_socket_receiver_execute (&receiver, copy + offset, size - offset, &taken);
+	if (result == CERVER_HTTP_WEB_SOCKET_RECEIVE_CONTINUE) {
+		result = cerver_http_web_socket_receiver_execute (&receiver, copy + offset, size - offset, &taken);
 		total += taken;
 	}
 
 	*close_code = receiver.close_code;
 	if (parsed) *parsed = total;
 
-	http_web_socket_receiver_end (&receiver);
+	cerver_http_web_socket_receiver_end (&receiver);
 	free (copy);
 
 	return result;
@@ -232,22 +232,22 @@ static void test_message_fragments (void) {
 
 	// "héllo €" with the é and the € split between the fragments
 	size_t size = 0;
-	size = message_test_frame (buffer, size, false, false, HTTP_WEB_SOCKET_OPCODE_TEXT, "h\xC3", 2);
-	size = message_test_frame (buffer, size, true, false, HTTP_WEB_SOCKET_OPCODE_PING, "ping", 4);
-	size = message_test_frame (buffer, size, false, false, HTTP_WEB_SOCKET_OPCODE_CONTINUATION, "\xA9llo \xE2", 6);
-	size = message_test_frame (buffer, size, true, false, HTTP_WEB_SOCKET_OPCODE_CONTINUATION, "\x82\xAC", 2);
-	size = message_test_frame (buffer, size, true, false, HTTP_WEB_SOCKET_OPCODE_BINARY, "\x00\xFF", 2);
-	size = message_test_frame (buffer, size, true, false, HTTP_WEB_SOCKET_OPCODE_CLOSE, "\x03\xE8" "bye", 5);
+	size = message_test_frame (buffer, size, false, false, CERVER_HTTP_WEB_SOCKET_OPCODE_TEXT, "h\xC3", 2);
+	size = message_test_frame (buffer, size, true, false, CERVER_HTTP_WEB_SOCKET_OPCODE_PING, "ping", 4);
+	size = message_test_frame (buffer, size, false, false, CERVER_HTTP_WEB_SOCKET_OPCODE_CONTINUATION, "\xA9llo \xE2", 6);
+	size = message_test_frame (buffer, size, true, false, CERVER_HTTP_WEB_SOCKET_OPCODE_CONTINUATION, "\x82\xAC", 2);
+	size = message_test_frame (buffer, size, true, false, CERVER_HTTP_WEB_SOCKET_OPCODE_BINARY, "\x00\xFF", 2);
+	size = message_test_frame (buffer, size, true, false, CERVER_HTTP_WEB_SOCKET_OPCODE_CLOSE, "\x03\xE8" "bye", 5);
 
 	for (size_t offset = 0; offset < size; offset++) {
 		for (int streaming = 0; streaming <= 1; streaming++) {
 			MessageTestEvents events;
 			u16 code = 0;
-			const HttpWebSocketReceiveResult result = message_test_receive (
+			const CerverHttpWebSocketReceiveResult result = message_test_receive (
 				buffer, size, offset, streaming, NULL, &events, &code, NULL
 			);
 
-			test_check_int_eq (result, HTTP_WEB_SOCKET_RECEIVE_CLOSED, NULL);
+			test_check_int_eq (result, CERVER_HTTP_WEB_SOCKET_RECEIVE_CLOSED, NULL);
 			test_check_unsigned_eq (code, 1000, NULL);
 			test_check_unsigned_eq (events.n_events, 4, NULL);
 
@@ -257,10 +257,10 @@ static void test_message_fragments (void) {
 
 			test_check_int_eq (events.events[ping].type, MESSAGE_TEST_EVENT_PING, NULL);
 			test_check (!memcmp (events.events[ping].data, "ping", 4), "the ping is wrong");
-			test_check_int_eq (events.events[text].opcode, HTTP_WEB_SOCKET_OPCODE_TEXT, NULL);
+			test_check_int_eq (events.events[text].opcode, CERVER_HTTP_WEB_SOCKET_OPCODE_TEXT, NULL);
 			test_check_unsigned_eq (events.events[text].size, 10, NULL);
 			test_check (!memcmp (events.events[text].data, "h\xC3\xA9llo \xE2\x82\xAC", 10), "the text is wrong");
-			test_check_int_eq (events.events[2].opcode, HTTP_WEB_SOCKET_OPCODE_BINARY, NULL);
+			test_check_int_eq (events.events[2].opcode, CERVER_HTTP_WEB_SOCKET_OPCODE_BINARY, NULL);
 			test_check_int_eq (events.events[3].type, MESSAGE_TEST_EVENT_CLOSE, NULL);
 			test_check (!memcmp (events.events[3].data, "bye", 3), "the reason is wrong");
 
@@ -278,19 +278,19 @@ static void test_message_fragments (void) {
 // the frames that fail the connection, each one with its close code
 static void message_test_failure (
 	const char *description, const u8 *bytes, const size_t size,
-	HttpWebSocketDeflate *deflate, const u16 expected
+	CerverHttpWebSocketDeflate *deflate, const u16 expected
 ) {
 
 	MessageTestEvents events;
 	u16 code = 0;
-	const HttpWebSocketReceiveResult result = message_test_receive (
+	const CerverHttpWebSocketReceiveResult result = message_test_receive (
 		bytes, size, 0, false, deflate, &events, &code, NULL
 	);
 
-	if ((result != HTTP_WEB_SOCKET_RECEIVE_FAILED) || (code != expected)) {
+	if ((result != CERVER_HTTP_WEB_SOCKET_RECEIVE_FAILED) || (code != expected)) {
 		(void) fprintf (
 			stderr, "%s: %s with %u, expected %u\n",
-			description, http_web_socket_receive_result_to_string (result), code, expected
+			description, cerver_http_web_socket_receive_result_to_string (result), code, expected
 		);
 
 		test_check (false, "a broken message did not fail as expected");
@@ -308,44 +308,44 @@ static void test_message_failures (void) {
 	u8 buffer[1 << 14];
 	size_t size = 0;
 
-	size = message_test_frame (buffer, 0, true, false, HTTP_WEB_SOCKET_OPCODE_CONTINUATION, "a", 1);
+	size = message_test_frame (buffer, 0, true, false, CERVER_HTTP_WEB_SOCKET_OPCODE_CONTINUATION, "a", 1);
 	message_test_failure ("a continuation without a message", buffer, size, NULL, 1002);
 
-	size = message_test_frame (buffer, 0, false, false, HTTP_WEB_SOCKET_OPCODE_TEXT, "a", 1);
-	size = message_test_frame (buffer, size, true, false, HTTP_WEB_SOCKET_OPCODE_TEXT, "b", 1);
+	size = message_test_frame (buffer, 0, false, false, CERVER_HTTP_WEB_SOCKET_OPCODE_TEXT, "a", 1);
+	size = message_test_frame (buffer, size, true, false, CERVER_HTTP_WEB_SOCKET_OPCODE_TEXT, "b", 1);
 	message_test_failure ("a text inside another one", buffer, size, NULL, 1002);
 
-	size = message_test_frame (buffer, 0, true, false, HTTP_WEB_SOCKET_OPCODE_TEXT, "a\xFF", 2);
+	size = message_test_frame (buffer, 0, true, false, CERVER_HTTP_WEB_SOCKET_OPCODE_TEXT, "a\xFF", 2);
 	message_test_failure ("a text that is not UTF-8", buffer, size, NULL, 1007);
 
-	size = message_test_frame (buffer, 0, false, false, HTTP_WEB_SOCKET_OPCODE_TEXT, "\xF4\x90", 2);
+	size = message_test_frame (buffer, 0, false, false, CERVER_HTTP_WEB_SOCKET_OPCODE_TEXT, "\xF4\x90", 2);
 	message_test_failure ("the first fragment fails before its message ends", buffer, size, NULL, 1007);
 
-	size = message_test_frame (buffer, 0, true, false, HTTP_WEB_SOCKET_OPCODE_TEXT, "\xE2\x82", 2);
+	size = message_test_frame (buffer, 0, true, false, CERVER_HTTP_WEB_SOCKET_OPCODE_TEXT, "\xE2\x82", 2);
 	message_test_failure ("a text that ends inside a code point", buffer, size, NULL, 1007);
 
-	size = message_test_frame (buffer, 0, true, false, HTTP_WEB_SOCKET_OPCODE_CLOSE, "\x03", 1);
+	size = message_test_frame (buffer, 0, true, false, CERVER_HTTP_WEB_SOCKET_OPCODE_CLOSE, "\x03", 1);
 	message_test_failure ("a close of one byte", buffer, size, NULL, 1002);
 
-	size = message_test_frame (buffer, 0, true, false, HTTP_WEB_SOCKET_OPCODE_CLOSE, "\x03\xED", 2);
+	size = message_test_frame (buffer, 0, true, false, CERVER_HTTP_WEB_SOCKET_OPCODE_CLOSE, "\x03\xED", 2);
 	message_test_failure ("a close with 1005", buffer, size, NULL, 1002);
 
-	size = message_test_frame (buffer, 0, true, false, HTTP_WEB_SOCKET_OPCODE_CLOSE, "\x03\xE7", 2);
+	size = message_test_frame (buffer, 0, true, false, CERVER_HTTP_WEB_SOCKET_OPCODE_CLOSE, "\x03\xE7", 2);
 	message_test_failure ("a close with 999", buffer, size, NULL, 1002);
 
-	size = message_test_frame (buffer, 0, true, false, HTTP_WEB_SOCKET_OPCODE_CLOSE, "\x03\xE8\xFF", 3);
+	size = message_test_frame (buffer, 0, true, false, CERVER_HTTP_WEB_SOCKET_OPCODE_CLOSE, "\x03\xE8\xFF", 3);
 	message_test_failure ("a close with a reason that is not UTF-8", buffer, size, NULL, 1007);
 
 	u8 large[MESSAGE_TEST_MAX_MESSAGE + 1];
 	(void) memset (large, 'a', sizeof (large));
-	size = message_test_frame (buffer, 0, false, false, HTTP_WEB_SOCKET_OPCODE_BINARY, large, MESSAGE_TEST_MAX_MESSAGE - 1);
-	size = message_test_frame (buffer, size, true, false, HTTP_WEB_SOCKET_OPCODE_CONTINUATION, large, 2);
+	size = message_test_frame (buffer, 0, false, false, CERVER_HTTP_WEB_SOCKET_OPCODE_BINARY, large, MESSAGE_TEST_MAX_MESSAGE - 1);
+	size = message_test_frame (buffer, size, true, false, CERVER_HTTP_WEB_SOCKET_OPCODE_CONTINUATION, large, 2);
 	message_test_failure ("a message larger than the limit", buffer, size, NULL, 1009);
 
-	size = http_web_socket_frame_header (buffer, true, false, HTTP_WEB_SOCKET_OPCODE_BINARY, MESSAGE_TEST_MAX_MESSAGE + 1, message_test_mask);
+	size = cerver_http_web_socket_frame_header (buffer, true, false, CERVER_HTTP_WEB_SOCKET_OPCODE_BINARY, MESSAGE_TEST_MAX_MESSAGE + 1, message_test_mask);
 	message_test_failure ("a frame larger than the limit", buffer, size, NULL, 1009);
 
-	size = message_test_frame (buffer, 0, true, true, HTTP_WEB_SOCKET_OPCODE_TEXT, "a", 1);
+	size = message_test_frame (buffer, 0, true, true, CERVER_HTTP_WEB_SOCKET_OPCODE_TEXT, "a", 1);
 	message_test_failure ("a compressed frame without the extension", buffer, size, NULL, 1002);
 
 }
@@ -380,10 +380,10 @@ static void message_test_inflater_free (voidpf opaque, voidpf address) {
 // a decompressor that fails for its memory is a failure of cerver, the connection ends with 1011:
 // only the bytes of the peer that are not a deflate stream are a 1007 (it was the code of both)
 static void message_test_inflater_without_memory (
-	const HttpWebSocketDeflateParameters *parameters, const HttpWebSocketDeflateOptions *options
+	const CerverHttpWebSocketDeflateParameters *parameters, const CerverHttpWebSocketDeflateOptions *options
 ) {
 
-	HttpWebSocketDeflate *deflate = http_web_socket_deflate_create (HTTP_WEB_SOCKET_ROLE_SERVER, parameters, options);
+	CerverHttpWebSocketDeflate *deflate = cerver_http_web_socket_deflate_create (CERVER_HTTP_WEB_SOCKET_ROLE_SERVER, parameters, options);
 	test_check_ptr (deflate);
 
 	z_stream *stream = (z_stream *) calloc (1, sizeof (z_stream));
@@ -392,7 +392,7 @@ static void message_test_inflater_without_memory (
 	stream->zfree = message_test_inflater_free;
 
 	message_test_inflater_exhausted = false;
-	test_check_int_eq (inflateInit2 (stream, -HTTP_WEB_SOCKET_DEFLATE_MAX_WINDOW_BITS), Z_OK, NULL);
+	test_check_int_eq (inflateInit2 (stream, -CERVER_HTTP_WEB_SOCKET_DEFLATE_MAX_WINDOW_BITS), Z_OK, NULL);
 	message_test_inflater_exhausted = true;
 
 	// the connection finds its decompressor already created
@@ -403,13 +403,13 @@ static void message_test_inflater_without_memory (
 
 	u8 buffer[1 << 8];
 	const size_t size = message_test_frame (
-		buffer, 0, true, true, HTTP_WEB_SOCKET_OPCODE_TEXT,
+		buffer, 0, true, true, CERVER_HTTP_WEB_SOCKET_OPCODE_TEXT,
 		message_test_compressed_hello, sizeof (message_test_compressed_hello)
 	);
 
 	message_test_failure ("a decompressor without memory", buffer, size, deflate, 1011);
 
-	http_web_socket_deflate_delete (deflate);
+	cerver_http_web_socket_deflate_delete (deflate);
 
 	message_test_inflater_exhausted = false;
 
@@ -420,32 +420,32 @@ static void message_test_inflater_without_memory (
 // the receiver of a connection with permessage-deflate rejects the reserved bit in the wrong frames
 static void test_message_compressed_failures (void) {
 
-	if (!http_web_socket_deflate_available ()) return;
+	if (!cerver_http_web_socket_deflate_available ()) return;
 
-	HttpWebSocketDeflateOptions options;
-	http_web_socket_deflate_options_init (&options);
+	CerverHttpWebSocketDeflateOptions options;
+	cerver_http_web_socket_deflate_options_init (&options);
 	options.enabled = true;
 
-	HttpWebSocketDeflateParameters parameters;
-	(void) memset (&parameters, 0, sizeof (HttpWebSocketDeflateParameters));
-	parameters.server_max_window_bits = HTTP_WEB_SOCKET_DEFLATE_MAX_WINDOW_BITS;
-	parameters.client_max_window_bits = HTTP_WEB_SOCKET_DEFLATE_MAX_WINDOW_BITS;
+	CerverHttpWebSocketDeflateParameters parameters;
+	(void) memset (&parameters, 0, sizeof (CerverHttpWebSocketDeflateParameters));
+	parameters.server_max_window_bits = CERVER_HTTP_WEB_SOCKET_DEFLATE_MAX_WINDOW_BITS;
+	parameters.client_max_window_bits = CERVER_HTTP_WEB_SOCKET_DEFLATE_MAX_WINDOW_BITS;
 
-	HttpWebSocketDeflate *deflate = http_web_socket_deflate_create (HTTP_WEB_SOCKET_ROLE_SERVER, &parameters, &options);
+	CerverHttpWebSocketDeflate *deflate = cerver_http_web_socket_deflate_create (CERVER_HTTP_WEB_SOCKET_ROLE_SERVER, &parameters, &options);
 	test_check_ptr (deflate);
 
 	u8 buffer[1 << 8];
-	size_t size = message_test_frame (buffer, 0, true, true, HTTP_WEB_SOCKET_OPCODE_PING, "a", 1);
+	size_t size = message_test_frame (buffer, 0, true, true, CERVER_HTTP_WEB_SOCKET_OPCODE_PING, "a", 1);
 	message_test_failure ("a compressed ping", buffer, size, deflate, 1002);
 
-	size = message_test_frame (buffer, 0, false, false, HTTP_WEB_SOCKET_OPCODE_TEXT, "a", 1);
-	size = message_test_frame (buffer, size, true, true, HTTP_WEB_SOCKET_OPCODE_CONTINUATION, "b", 1);
+	size = message_test_frame (buffer, 0, false, false, CERVER_HTTP_WEB_SOCKET_OPCODE_TEXT, "a", 1);
+	size = message_test_frame (buffer, size, true, true, CERVER_HTTP_WEB_SOCKET_OPCODE_CONTINUATION, "b", 1);
 	message_test_failure ("a compressed continuation", buffer, size, deflate, 1002);
 
-	size = message_test_frame (buffer, 0, true, true, HTTP_WEB_SOCKET_OPCODE_TEXT, "\xFF\xFF\xFF\xFF", 4);
+	size = message_test_frame (buffer, 0, true, true, CERVER_HTTP_WEB_SOCKET_OPCODE_TEXT, "\xFF\xFF\xFF\xFF", 4);
 	message_test_failure ("a stream that is not deflate", buffer, size, deflate, 1007);
 
-	http_web_socket_deflate_delete (deflate);
+	cerver_http_web_socket_deflate_delete (deflate);
 
 	#ifdef CERVER_ZLIB
 	message_test_inflater_without_memory (&parameters, &options);
@@ -457,16 +457,16 @@ static void test_message_compressed_failures (void) {
 static void test_message_close (void) {
 
 	u8 buffer[1 << 8];
-	size_t size = message_test_frame (buffer, 0, true, false, HTTP_WEB_SOCKET_OPCODE_CLOSE, NULL, 0);
+	size_t size = message_test_frame (buffer, 0, true, false, CERVER_HTTP_WEB_SOCKET_OPCODE_CLOSE, NULL, 0);
 	const size_t close_size = size;
-	size = message_test_frame (buffer, size, true, false, HTTP_WEB_SOCKET_OPCODE_TEXT, "ignored", 7);
+	size = message_test_frame (buffer, size, true, false, CERVER_HTTP_WEB_SOCKET_OPCODE_TEXT, "ignored", 7);
 
 	MessageTestEvents events;
 	u16 code = 0;
 	size_t parsed = 0;
 	test_check_int_eq (
 		message_test_receive (buffer, size, 0, false, NULL, &events, &code, &parsed),
-		HTTP_WEB_SOCKET_RECEIVE_CLOSED, NULL
+		CERVER_HTTP_WEB_SOCKET_RECEIVE_CLOSED, NULL
 	);
 
 	test_check_unsigned_eq (code, 1005, NULL);
@@ -480,33 +480,33 @@ static void test_message_close (void) {
 static void test_message_stop (void) {
 
 	u8 buffer[1 << 8];
-	size_t size = message_test_frame (buffer, 0, true, false, HTTP_WEB_SOCKET_OPCODE_TEXT, "one", 3);
-	size = message_test_frame (buffer, size, true, false, HTTP_WEB_SOCKET_OPCODE_TEXT, "two", 3);
+	size_t size = message_test_frame (buffer, 0, true, false, CERVER_HTTP_WEB_SOCKET_OPCODE_TEXT, "one", 3);
+	size = message_test_frame (buffer, size, true, false, CERVER_HTTP_WEB_SOCKET_OPCODE_TEXT, "two", 3);
 
 	MessageTestEvents events;
 	(void) memset (&events, 0, sizeof (MessageTestEvents));
 	events.stop_once = true;
 
-	HttpWebSocketReceiver receiver;
-	http_web_socket_receiver_init (
-		&receiver, HTTP_WEB_SOCKET_ROLE_SERVER, 0, 0, NULL, &message_test_handlers, &events
+	CerverHttpWebSocketReceiver receiver;
+	cerver_http_web_socket_receiver_init (
+		&receiver, CERVER_HTTP_WEB_SOCKET_ROLE_SERVER, 0, 0, NULL, &message_test_handlers, &events
 	);
 
 	size_t parsed = 0;
-	test_check_int_eq (http_web_socket_receiver_execute (&receiver, buffer, size, &parsed), HTTP_WEB_SOCKET_RECEIVE_STOPPED, NULL);
+	test_check_int_eq (cerver_http_web_socket_receiver_execute (&receiver, buffer, size, &parsed), CERVER_HTTP_WEB_SOCKET_RECEIVE_STOPPED, NULL);
 	test_check_unsigned_eq (events.n_events, 1, NULL);
 
 	size_t rest = 0;
 	test_check_int_eq (
-		http_web_socket_receiver_execute (&receiver, buffer + parsed, size - parsed, &rest),
-		HTTP_WEB_SOCKET_RECEIVE_CONTINUE, NULL
+		cerver_http_web_socket_receiver_execute (&receiver, buffer + parsed, size - parsed, &rest),
+		CERVER_HTTP_WEB_SOCKET_RECEIVE_CONTINUE, NULL
 	);
 
 	test_check_unsigned_eq (parsed + rest, size, NULL);
 	test_check_unsigned_eq (events.n_events, 2, NULL);
 	test_check (!memcmp (events.events[1].data, "two", 3), "the second message is wrong");
 
-	http_web_socket_receiver_end (&receiver);
+	cerver_http_web_socket_receiver_end (&receiver);
 
 }
 
@@ -521,23 +521,23 @@ static void test_message_buffer (void) {
 	MessageTestEvents events;
 	(void) memset (&events, 0, sizeof (MessageTestEvents));
 
-	HttpWebSocketReceiver receiver;
-	http_web_socket_receiver_init (
-		&receiver, HTTP_WEB_SOCKET_ROLE_SERVER, 0, MESSAGE_TEST_MAX_MESSAGE, NULL, &message_test_handlers, &events
+	CerverHttpWebSocketReceiver receiver;
+	cerver_http_web_socket_receiver_init (
+		&receiver, CERVER_HTTP_WEB_SOCKET_ROLE_SERVER, 0, MESSAGE_TEST_MAX_MESSAGE, NULL, &message_test_handlers, &events
 	);
 
-	size_t size = message_test_frame (buffer, 0, true, false, HTTP_WEB_SOCKET_OPCODE_BINARY, payload, sizeof (payload));
-	test_check_int_eq (http_web_socket_receiver_execute (&receiver, buffer, size, NULL), HTTP_WEB_SOCKET_RECEIVE_CONTINUE, NULL);
+	size_t size = message_test_frame (buffer, 0, true, false, CERVER_HTTP_WEB_SOCKET_OPCODE_BINARY, payload, sizeof (payload));
+	test_check_int_eq (cerver_http_web_socket_receiver_execute (&receiver, buffer, size, NULL), CERVER_HTTP_WEB_SOCKET_RECEIVE_CONTINUE, NULL);
 	test_check_unsigned_eq (receiver.message_capacity, MESSAGE_TEST_MAX_MESSAGE, NULL);
 
 	const u8 *message = receiver.message;
 	events.n_events = 0;
-	size = message_test_frame (buffer, 0, true, false, HTTP_WEB_SOCKET_OPCODE_BINARY, payload, 10);
-	test_check_int_eq (http_web_socket_receiver_execute (&receiver, buffer, size, NULL), HTTP_WEB_SOCKET_RECEIVE_CONTINUE, NULL);
+	size = message_test_frame (buffer, 0, true, false, CERVER_HTTP_WEB_SOCKET_OPCODE_BINARY, payload, 10);
+	test_check_int_eq (cerver_http_web_socket_receiver_execute (&receiver, buffer, size, NULL), CERVER_HTTP_WEB_SOCKET_RECEIVE_CONTINUE, NULL);
 	test_check_ptr_eq (receiver.message, message);
 	test_check_unsigned_eq (events.events[0].size, 10, NULL);
 
-	http_web_socket_receiver_end (&receiver);
+	cerver_http_web_socket_receiver_end (&receiver);
 	free (buffer);
 
 }
@@ -546,21 +546,21 @@ static void test_message_buffer (void) {
 static void test_message_empty (void) {
 
 	u8 buffer[1 << 6];
-	size_t size = message_test_frame (buffer, 0, true, false, HTTP_WEB_SOCKET_OPCODE_TEXT, NULL, 0);
-	size = message_test_frame (buffer, size, false, false, HTTP_WEB_SOCKET_OPCODE_BINARY, NULL, 0);
-	size = message_test_frame (buffer, size, true, false, HTTP_WEB_SOCKET_OPCODE_CONTINUATION, NULL, 0);
+	size_t size = message_test_frame (buffer, 0, true, false, CERVER_HTTP_WEB_SOCKET_OPCODE_TEXT, NULL, 0);
+	size = message_test_frame (buffer, size, false, false, CERVER_HTTP_WEB_SOCKET_OPCODE_BINARY, NULL, 0);
+	size = message_test_frame (buffer, size, true, false, CERVER_HTTP_WEB_SOCKET_OPCODE_CONTINUATION, NULL, 0);
 
 	for (int streaming = 0; streaming <= 1; streaming++) {
 		MessageTestEvents events;
 		u16 code = 0;
 		test_check_int_eq (
 			message_test_receive (buffer, size, 0, streaming, NULL, &events, &code, NULL),
-			HTTP_WEB_SOCKET_RECEIVE_CONTINUE, NULL
+			CERVER_HTTP_WEB_SOCKET_RECEIVE_CONTINUE, NULL
 		);
 
 		test_check_unsigned_eq (events.n_events, 2, NULL);
 		test_check_unsigned_eq (events.events[0].size, 0, NULL);
-		test_check_int_eq (events.events[1].opcode, HTTP_WEB_SOCKET_OPCODE_BINARY, NULL);
+		test_check_int_eq (events.events[1].opcode, CERVER_HTTP_WEB_SOCKET_OPCODE_BINARY, NULL);
 	}
 
 }

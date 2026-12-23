@@ -1,5 +1,6 @@
 /**
- * @file cerver/http/websockets/message.h
+ * @file http/websockets/message.h
+ * @internal
  * @brief The receiver of the messages of a WebSocket connection, on top of the parser of the frames.
  */
 
@@ -26,7 +27,7 @@
  */
 
 /** @brief The first size of the buffer of a message, that doubles until the most size of a message. */
-#define HTTP_WEB_SOCKET_MESSAGE_BUFFER_SIZE			(1 << 12)
+#define CERVER_HTTP_WEB_SOCKET_MESSAGE_BUFFER_SIZE			(1 << 12)
 
 #ifdef __cplusplus
 extern "C" {
@@ -36,49 +37,49 @@ extern "C" {
  * @brief The X-macro table of the results of a receive: the number, the name, the string and the description of
  * each one.
  */
-#define HTTP_WEB_SOCKET_RECEIVE_MAP(XX)																	\
+#define CERVER_HTTP_WEB_SOCKET_RECEIVE_MAP(XX)																	\
 	XX(0,	CONTINUE,	Continue,	Every byte was parsed and the connection goes on)					\
 	XX(1,	CLOSED,		Closed,		A close frame was received and the bytes after it were ignored)	\
 	XX(2,	FAILED,		Failed,		The peer broke the protocol and the connection must be closed)		\
 	XX(3,	STOPPED,	Stopped,	A method asked to stop)
 
 /**
- * @brief The result of a receive, one `HTTP_WEB_SOCKET_RECEIVE_<name>` for each row of
- * #HTTP_WEB_SOCKET_RECEIVE_MAP.
+ * @brief The result of a receive, one `CERVER_HTTP_WEB_SOCKET_RECEIVE_<name>` for each row of
+ * #CERVER_HTTP_WEB_SOCKET_RECEIVE_MAP.
  */
-typedef enum HttpWebSocketReceiveResult {
+typedef enum CerverHttpWebSocketReceiveResult {
 
-	#define XX(num, name, string, description) HTTP_WEB_SOCKET_RECEIVE_##name = num,
-	HTTP_WEB_SOCKET_RECEIVE_MAP (XX)
+	#define XX(num, name, string, description) CERVER_HTTP_WEB_SOCKET_RECEIVE_##name = num,
+	CERVER_HTTP_WEB_SOCKET_RECEIVE_MAP (XX)
 	#undef XX
 
-} HttpWebSocketReceiveResult;
+} CerverHttpWebSocketReceiveResult;
 
 /**
  * @brief Returns the string of a result.
  *
  * @param[in] result the result
- * @return the string of its row in #HTTP_WEB_SOCKET_RECEIVE_MAP, or the one of HTTP_WEB_SOCKET_RECEIVE_CONTINUE for
+ * @return the string of its row in #CERVER_HTTP_WEB_SOCKET_RECEIVE_MAP, or the one of CERVER_HTTP_WEB_SOCKET_RECEIVE_CONTINUE for
  * a value out of the table; a static string that must not be freed
  */
-CERVER_PUBLIC const char *http_web_socket_receive_result_to_string (
-	const HttpWebSocketReceiveResult result
+CERVER_PRIVATE const char *cerver_http_web_socket_receive_result_to_string (
+	const CerverHttpWebSocketReceiveResult result
 );
 
 /**
  * @brief The methods of a receiver; they return 0 to continue, any other value stops it.
  */
-typedef struct HttpWebSocketReceiverHandlers {
+typedef struct CerverHttpWebSocketReceiverHandlers {
 
 	/** @brief A whole message; its data is valid only during the call. */
-	int (*on_message)(void *data, HttpWebSocketOpcode type, const u8 *payload, size_t size);
+	int (*on_message)(void *data, CerverHttpWebSocketOpcode type, const u8 *payload, size_t size);
 
 	/**
 	 * @brief A piece of a message, instead of on_message when it is set; the last piece is always a call with last
 	 * as true and it can be empty.
 	 */
 	int (*on_fragment)(
-		void *data, HttpWebSocketOpcode type,
+		void *data, CerverHttpWebSocketOpcode type,
 		const u8 *payload, size_t size,
 		bool first, bool last
 	);
@@ -92,19 +93,19 @@ typedef struct HttpWebSocketReceiverHandlers {
 	/** @brief The close frame of the peer; the code is 1005 when it had none. */
 	int (*on_close)(void *data, u16 code, const char *reason, size_t length);
 
-} HttpWebSocketReceiverHandlers;
+} CerverHttpWebSocketReceiverHandlers;
 
 /**
  * @brief Takes the frames of the parser and checks the rules of the messages: the fragments, the UTF-8 of the
  * texts, the close frames, the size and the compression.
  */
-typedef struct HttpWebSocketReceiver {
+typedef struct CerverHttpWebSocketReceiver {
 
 	/** @brief The parser of the frames. */
-	HttpWebSocketParser parser;
+	CerverHttpWebSocketParser parser;
 
 	/** @brief The methods of the receiver. */
-	const HttpWebSocketReceiverHandlers *handlers;
+	const CerverHttpWebSocketReceiverHandlers *handlers;
 	/** @brief The data of the methods. */
 	void *data;
 
@@ -112,7 +113,7 @@ typedef struct HttpWebSocketReceiver {
 	size_t max_message;
 
 	/** @brief The compression of the connection, NULL when it was not negotiated; the receiver does not own it. */
-	HttpWebSocketDeflate *deflate;
+	CerverHttpWebSocketDeflate *deflate;
 
 	/** @brief A message is in progress. */
 	bool in_message;
@@ -122,10 +123,16 @@ typedef struct HttpWebSocketReceiver {
 	bool compressed;
 	/** @brief The next piece is the first one of the message. */
 	bool first_piece;
+	/**
+	 * @brief Its owner asks the receiver to stop where the frame in course ends, with the result
+	 * CERVER_HTTP_WEB_SOCKET_RECEIVE_STOPPED. A method that returns a stop in the middle of a frame loses the
+	 * rest of its payload: that is for an owner that ends, this is for one that goes on later.
+	 */
+	bool yield;
 	/** @brief The bytes of the message in progress that were received. */
 	size_t message_received;
 	/** @brief The UTF-8 validation of a text message in progress. */
-	HttpWebSocketText text;
+	CerverHttpWebSocketText text;
 
 	/** @brief The buffer of the message in progress. */
 	u8 *message;
@@ -135,7 +142,7 @@ typedef struct HttpWebSocketReceiver {
 	size_t message_capacity;
 
 	/** @brief The payload of the control frame in progress. */
-	u8 control[HTTP_WEB_SOCKET_CONTROL_MAX_SIZE];
+	u8 control[CERVER_HTTP_WEB_SOCKET_CONTROL_MAX_SIZE];
 	/** @brief The bytes of the control payload. */
 	size_t control_size;
 
@@ -143,9 +150,9 @@ typedef struct HttpWebSocketReceiver {
 	u16 close_code;
 
 	/** @brief The result of the last call. */
-	HttpWebSocketReceiveResult result;
+	CerverHttpWebSocketReceiveResult result;
 
-} HttpWebSocketReceiver;
+} CerverHttpWebSocketReceiver;
 
 /**
  * @brief Prepares a receiver for the frames of the other side of a role.
@@ -159,12 +166,12 @@ typedef struct HttpWebSocketReceiver {
  * @param[in] handlers the methods, they must live as long as the receiver
  * @param[in] data the data of the methods
  */
-CERVER_PUBLIC void http_web_socket_receiver_init (
-	HttpWebSocketReceiver *receiver,
-	const HttpWebSocketRole role,
+CERVER_PRIVATE void cerver_http_web_socket_receiver_init (
+	CerverHttpWebSocketReceiver *receiver,
+	const CerverHttpWebSocketRole role,
 	const u64 max_frame, const size_t max_message,
-	HttpWebSocketDeflate *deflate,
-	const HttpWebSocketReceiverHandlers *handlers, void *data
+	CerverHttpWebSocketDeflate *deflate,
+	const CerverHttpWebSocketReceiverHandlers *handlers, void *data
 );
 
 /**
@@ -172,7 +179,7 @@ CERVER_PUBLIC void http_web_socket_receiver_init (
  *
  * @param[in,out] receiver the receiver, it can be NULL
  */
-CERVER_PUBLIC void http_web_socket_receiver_end (HttpWebSocketReceiver *receiver);
+CERVER_PRIVATE void cerver_http_web_socket_receiver_end (CerverHttpWebSocketReceiver *receiver);
 
 /**
  * @brief Parses some bytes, that are unmasked in place, and calls the methods with the messages.
@@ -184,10 +191,10 @@ CERVER_PUBLIC void http_web_socket_receiver_end (HttpWebSocketReceiver *receiver
  * @param[in,out] data the bytes
  * @param[in] size the number of bytes
  * @param[out] parsed the bytes that were taken, it can be NULL
- * @return the result; HTTP_WEB_SOCKET_RECEIVE_FAILED for a NULL receiver or one without methods
+ * @return the result; CERVER_HTTP_WEB_SOCKET_RECEIVE_FAILED for a NULL receiver or one without methods
  */
-CERVER_PUBLIC HttpWebSocketReceiveResult http_web_socket_receiver_execute (
-	HttpWebSocketReceiver *receiver,
+CERVER_PRIVATE CerverHttpWebSocketReceiveResult cerver_http_web_socket_receiver_execute (
+	CerverHttpWebSocketReceiver *receiver,
 	u8 *data, const size_t size, size_t *parsed
 );
 

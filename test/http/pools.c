@@ -33,6 +33,8 @@
 #include <cerver/http/requests/request.h>
 #include <cerver/http/responses/response.h>
 #include <cerver/http/routes/tree.h>
+#include "cerver/http/websockets/internal.h"
+#include <cerver/http/websockets/settings.h>
 
 #include <cerver/threads/thpool.h>
 
@@ -132,6 +134,63 @@ static const char *pools_status_not_found = { "HTTP/1.1 404" };
 static const char *pools_status_unavailable = { "HTTP/1.1 503" };
 
 static const char *pools_header_end = { "\r\n\r\n" };
+
+static const char *pools_status_switching = { "HTTP/1.1 101" };
+
+// the upgrade of a WebSocket that its client never closes, with the key of the example of the RFC 6455
+static const char *pools_socket_request = {
+	"GET /pools/socket HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+	"Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+};
+
+// a WebSocket that tells nothing
+static const CerverHttpWebSocketHandlers pools_socket_handlers = {
+	NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL,
+	NULL
+};
+
+// the upgrade of a WebSocket of the slow pool: its handlers are jobs of that pool
+static const char *pools_slow_socket_request = {
+	"GET /pools/slow/socket HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+	"Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+};
+
+// the messages that the test sends through that WebSocket, a text of one byte each
+#define POOLS_SOCKET_MESSAGES				3
+#define POOLS_SOCKET_FIRST					'1'
+
+// a frame of a client with one byte: a final text, masked with a key of zeros that leaves its payload as it is
+#define POOLS_SOCKET_FRAME_SIZE				7
+#define POOLS_SOCKET_FRAME_TEXT				0x81
+#define POOLS_SOCKET_FRAME_MASKED_ONE		0x81
+#define POOLS_SOCKET_FRAME_PAYLOAD			6
+
+// the seconds that a request waits for a place in the test of the WebSocket: longer than the test
+#define POOLS_SOCKET_WAIT					(1 << 6)
+
+// the messages that the handlers of the slow WebSocket got, in their order
+static char pools_socket_received[POOLS_SOCKET_MESSAGES] = { 0 };
+static unsigned int pools_socket_messages = 0;
+
+static void pools_slow_socket_message (
+	CerverHttpWebSocket *web_socket, CerverHttpWebSocketOpcode type, const void *data, size_t size
+) {
+
+	(void) web_socket;
+	(void) type;
+
+	// the handlers of a connection never run at the same time
+	const unsigned int position = __atomic_load_n (&pools_socket_messages, __ATOMIC_SEQ_CST);
+	if (size && (position < POOLS_SOCKET_MESSAGES)) pools_socket_received[position] = ((const char *) data)[0];
+
+	test_counter_add (&pools_socket_messages);
+
+}
+
+static const CerverHttpWebSocketHandlers pools_slow_socket_handlers = {
+	NULL, NULL, pools_slow_socket_message, NULL, NULL, NULL, NULL, NULL,
+	NULL
+};
 static const char *pools_retry_after = { "Retry-After: 1\r\n" };
 static const char *pools_valid_authorization = { "valid" };
 
@@ -228,11 +287,25 @@ static pthread_cond_t pools_gate_cond = PTHREAD_COND_INITIALIZER;
 static bool pools_gate_is_open = false;
 static unsigned int pools_gate_waiting = 0;
 
+// the handlers that the gate lets through while it is closed, one for each
+static unsigned int pools_gate_passes = 0;
+
 static void pools_gate_reset (void) {
 
 	(void) pthread_mutex_lock (&pools_gate_mutex);
 	pools_gate_is_open = false;
 	pools_gate_waiting = 0;
+	pools_gate_passes = 0;
+	(void) pthread_mutex_unlock (&pools_gate_mutex);
+
+}
+
+// one of the handlers that wait goes on, the others still wait
+static void pools_gate_pass (void) {
+
+	(void) pthread_mutex_lock (&pools_gate_mutex);
+	pools_gate_passes += 1;
+	(void) pthread_cond_broadcast (&pools_gate_cond);
 	(void) pthread_mutex_unlock (&pools_gate_mutex);
 
 }
@@ -344,7 +417,8 @@ static void pools_block_handler (CerverHttpContext *context) {
 
 	(void) pthread_mutex_lock (&pools_gate_mutex);
 	pools_gate_waiting += 1;
-	while (!pools_gate_is_open) (void) pthread_cond_wait (&pools_gate_cond, &pools_gate_mutex);
+	while (!pools_gate_is_open && !pools_gate_passes) (void) pthread_cond_wait (&pools_gate_cond, &pools_gate_mutex);
+	if (!pools_gate_is_open) pools_gate_passes -= 1;
 	(void) pthread_mutex_unlock (&pools_gate_mutex);
 
 	(void) cerver_http_response_send_common (context, CERVER_HTTP_COMMON_RESPONSE_OK);
@@ -373,6 +447,7 @@ static void pools_routes (CerverHttp *http_cerver) {
 	test_check_ptr (cerver_http_group_get (group, "ok", pools_ok_handler));
 	test_check_ptr (cerver_http_group_get (group, "block", pools_block_handler));
 	test_check_ptr (cerver_http_group_get (group, "thread", pools_thread_handler));
+	test_check_ptr (cerver_http_group_web_socket_add (group, "socket", &pools_socket_handlers));
 
 	CerverHttpGroup *slow = cerver_http_group_subgroup_add (group, "slow");
 	test_check_ptr (slow);
@@ -381,6 +456,7 @@ static void pools_routes (CerverHttp *http_cerver) {
 	test_check_ptr (cerver_http_group_get (slow, "ok", pools_ok_handler));
 	test_check_ptr (cerver_http_group_get (slow, "block", pools_block_handler));
 	test_check_ptr (cerver_http_group_get (slow, "thread", pools_thread_handler));
+	test_check_ptr (cerver_http_group_web_socket_add (slow, "socket", &pools_slow_socket_handlers));
 
 	CerverHttpEndpoint *fast_endpoint = cerver_http_group_get (slow, "fast", pools_ok_handler);
 	test_check_ptr (fast_endpoint);
@@ -426,6 +502,9 @@ typedef struct PoolsOptions {
 	// CERVER_DRAIN_POLICY_NONE keeps the default one
 	CerverDrainPolicy drain_policy;
 
+	// the event loops of the cerver, 0 keeps the ones of the run of the tests
+	unsigned int io_threads;
+
 } PoolsOptions;
 
 typedef struct PoolsServer {
@@ -444,7 +523,8 @@ static PoolsOptions pools_options_default (void) {
 	PoolsOptions options = {
 		0, 0, CERVER_OVERLOAD_POLICY_NONE,
 		0, 0, CERVER_OVERLOAD_POLICY_NONE, POOLS_WAIT_NOT_SET,
-		CERVER_DRAIN_POLICY_NONE
+		CERVER_DRAIN_POLICY_NONE,
+		0
 	};
 
 	return options;
@@ -467,6 +547,7 @@ static Cerver *pools_cerver_create (const PoolsOptions *options) {
 	test_check_ptr (cerver);
 
 	cerver_set_events_backend (cerver, test_events_backend ());
+	if (options->io_threads) cerver_set_io_threads (cerver, options->io_threads);
 	cerver_set_reusable_address_flags (cerver, true);
 
 	cerver_set_thpool_n_threads (cerver, (u16) (options->threads ? options->threads : POOLS_THREADS));
@@ -1557,6 +1638,147 @@ static void test_pools_drain_reject (void) {
 
 }
 
+// a WebSocket of the cerver, open: its client reads the 101 and says nothing else
+static int pools_socket_open (const PoolsServer *server, const char *request) {
+
+	const int fd = pools_send (server, request);
+
+	char response[POOLS_RESPONSE_SIZE] = { 0 };
+	size_t length = 0;
+
+	ssize_t received = 0;
+	while (
+		!strstr (response, pools_header_end) && (length < (POOLS_RESPONSE_SIZE - 1))
+		&& ((received = recv (fd, response + length, POOLS_RESPONSE_SIZE - 1 - length, 0)) > 0)
+	) {
+		length += (size_t) received;
+		response[length] = '\0';
+	}
+
+	pools_expect_status (response, pools_status_switching);
+
+	return fd;
+
+}
+
+// the policy that rejects does it right away also with a WebSocket that is open: the drain waits for its
+// close after the requests that waited for a thread were answered, never before
+static void test_pools_drain_reject_web_socket (void) {
+
+	pools_gate_reset ();
+
+	PoolsOptions options = pools_options_default ();
+	options.drain_policy = CERVER_DRAIN_POLICY_REJECT;
+	PoolsServer *server = pools_server_start (&options);
+
+	// its client never answers the close of the drain
+	const int socket_fd = pools_socket_open (server, pools_socket_request);
+
+	int fds[POOLS_SLOW_THREADS];
+	pools_slow_fill_threads (server, fds, POOLS_SLOW_THREADS);
+
+	int queued_fd = -1;
+	pools_slow_fill_queue (server, &queued_fd, 1);
+
+	pthread_t thread_id;
+	test_check_int_eq (pthread_create (&thread_id, NULL, pools_stop_thread, server), 0, NULL);
+
+	pools_expect_answer (queued_fd, pools_status_unavailable);
+
+	// the order, without a clock: the WebSocket that the drain waits for is still there when the answer came
+	test_check (
+		cerver_http_web_sockets_left (server->cerver) >= 1,
+		"the request that waited was rejected after the wait for the WebSocket"
+	);
+
+	pools_gate_open ();
+
+	for (unsigned int idx = 0; idx < POOLS_SLOW_THREADS; idx++) pools_expect_answer (fds[idx], pools_status_ok);
+
+	(void) close (socket_fd);
+
+	test_check_int_eq (pthread_join (thread_id, NULL), 0, NULL);
+
+}
+
+static void pools_socket_send (const int fd, const char byte) {
+
+	const u8 frame[POOLS_SOCKET_FRAME_SIZE] = {
+		POOLS_SOCKET_FRAME_TEXT, POOLS_SOCKET_FRAME_MASKED_ONE, 0, 0, 0, 0, (u8) byte
+	};
+
+	test_check (send (fd, frame, POOLS_SOCKET_FRAME_SIZE, MSG_NOSIGNAL) == POOLS_SOCKET_FRAME_SIZE, "send () failed");
+
+}
+
+static unsigned int pools_socket_got (const PoolsServer *server) {
+
+	(void) server;
+
+	return __atomic_load_n (&pools_socket_messages, __ATOMIC_SEQ_CST);
+
+}
+
+// the handlers of a WebSocket of a pool are jobs of it, and they let the requests that already wait for the
+// pool go first: the place that the pool frees is of the request that waited, and the messages wait in their
+// order, none is lost, until the pool has a place that no request waits for
+static void test_pools_wait_web_socket (void) {
+
+	pools_gate_reset ();
+
+	__atomic_store_n (&pools_socket_messages, 0, __ATOMIC_SEQ_CST);
+	(void) memset (pools_socket_received, 0, POOLS_SOCKET_MESSAGES);
+
+	// one loop: the requests that wait and the WebSocket are of the same lane
+	PoolsOptions options = pools_options_default ();
+	options.policy = CERVER_OVERLOAD_POLICY_REJECT;
+	options.slow_threads = POOLS_SINGLE_THREADS;
+	options.slow_queue_size = POOLS_SINGLE_QUEUE_SIZE;
+	options.slow_policy = CERVER_OVERLOAD_POLICY_WAIT;
+	options.slow_wait = POOLS_SOCKET_WAIT;
+	options.io_threads = 1;
+	PoolsServer *server = pools_server_start (&options);
+
+	const int socket_fd = pools_socket_open (server, pools_slow_socket_request);
+
+	int fds[POOLS_SINGLE_PLACES];
+	pools_slow_fill_threads (server, fds, POOLS_SINGLE_THREADS);
+	pools_slow_fill_queue (server, fds + POOLS_SINGLE_THREADS, POOLS_SINGLE_QUEUE_SIZE);
+
+	const int late_fd = pools_send (server, pools_slow_block_request);
+	pools_server_wait (server, pools_slow_parked, 1);
+
+	for (unsigned int idx = 0; idx < POOLS_SOCKET_MESSAGES; idx++) {
+		pools_socket_send (socket_fd, (char) (POOLS_SOCKET_FIRST + (char) idx));
+	}
+
+	// the thread of the pool ends one request: its place is taken by the one that waited, not by the messages
+	pools_gate_pass ();
+
+	pools_server_wait (server, pools_slow_parked, 0);
+	pools_expect_answer (fds[0], pools_status_ok);
+	pools_gate_wait_for (POOLS_SINGLE_THREADS + 1);
+	pools_server_wait (server, pools_slow_queued, POOLS_SINGLE_QUEUE_SIZE);
+
+	test_check_unsigned_eq (pools_socket_got (server), 0, "a message took the place of the request that waited");
+
+	pools_gate_open ();
+
+	for (unsigned int idx = 1; idx < POOLS_SINGLE_PLACES; idx++) pools_expect_answer (fds[idx], pools_status_ok);
+	pools_expect_answer (late_fd, pools_status_ok);
+
+	// every message arrives, in its order
+	pools_server_wait (server, pools_socket_got, POOLS_SOCKET_MESSAGES);
+	for (unsigned int idx = 0; idx < POOLS_SOCKET_MESSAGES; idx++) {
+		test_check_int_eq (pools_socket_received[idx], POOLS_SOCKET_FIRST + (int) idx, NULL);
+	}
+
+	(void) close (socket_fd);
+
+	pools_server_stop (server);
+
+}
+
 // the health and the ready routes: a GET or a HEAD of their exact path, answered by cerver
 static void test_pools_health (void) {
 
@@ -1703,6 +1925,8 @@ static void pools_tests_events (void) {
 	test_run (test_pools_drain_short);
 	test_run (test_pools_ready_stopping);
 	test_run (test_pools_drain_reject);
+	test_run (test_pools_drain_reject_web_socket);
+	test_run (test_pools_wait_web_socket);
 	test_run (test_pools_health_busy);
 
 	(void) alarm (0);

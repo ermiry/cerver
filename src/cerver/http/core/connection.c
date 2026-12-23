@@ -626,8 +626,24 @@ static void http_connection_linger (HttpConnection *connection) {
 
 }
 
-// the 101 of an upgrade was sent: its WebSocket takes the socket to its own thread, and the bytes that
-// followed the request are its first ones. The backend of the loop does not watch the socket anymore
+// the backend has no operation of the connection: its socket and the connection of its peer are of its
+// WebSocket, a source of the same loop
+static void http_connection_upgraded (HttpConnection *connection) {
+
+	EventLoop *loop = connection->loop;
+
+	if (!cerver_http_web_socket_start (loop, &connection->cerver_receive, &connection->receive)) {
+		connection_drop (loop->cerver, connection->peer);
+	}
+
+	http_connection_request_release (connection);
+
+	http_connection_recycle (connection);
+
+}
+
+// the 101 of an upgrade was sent: its WebSocket takes the socket in the same loop, and the bytes that
+// followed the request are its first ones
 static void http_connection_upgrade (HttpConnection *connection) {
 
 	EventLoop *loop = connection->loop;
@@ -645,15 +661,19 @@ static void http_connection_upgrade (HttpConnection *connection) {
 
 	event_loop_connection_gone (loop);
 
-	(void) event_backend_stop (loop->backend, &connection->handle);
+	// the socket goes to its WebSocket only without operations of the backend: a read that was still asked
+	// would lose its bytes, the connection is closed instead
+	if (event_backend_stop (loop->backend, &connection->handle)) {
+		http_connection_request_release (connection);
 
-	if (!http_web_socket_start (&connection->cerver_receive, receive)) {
-		connection_drop (loop->cerver, connection->peer);
+		http_connection_set_state (connection, HTTP_CONNECTION_STATE_ENDING);
+
+		loop->n_ending += 1;
 	}
 
-	http_connection_request_release (connection);
-
-	http_connection_recycle (connection);
+	else {
+		http_connection_upgraded (connection);
+	}
 
 }
 
@@ -1409,9 +1429,7 @@ static bool http_connection_loop_has_lane (const EventLoop *loop, const unsigned
 
 }
 
-static struct HttpPool *http_connection_pool_default (const HttpConnection *connection) {
-
-	const HttpCerver *http_cerver = connection->receive.http_cerver;
+static struct HttpPool *http_connection_pool_default (const HttpCerver *http_cerver) {
 
 	return (http_cerver && http_cerver->n_pools) ? http_cerver->pools[EVENT_LOOP_LANE_DEFAULT] : NULL;
 
@@ -1436,26 +1454,57 @@ static bool http_connection_reads_disk (const HttpConnection *connection) {
 // the job of a request runs in the pool that its endpoint or one of its groups chose, or in the one that its
 // cerver set for the others (the event loops, until it chooses another one); the default pool of threads runs
 // what reads the disk, and the requests of a pool that the loop has no lane for
-static void http_connection_pool_select (HttpConnection *connection) {
-
-	const HttpCerver *http_cerver = connection->receive.http_cerver;
-	const HttpEndpoint *endpoint = connection->receive.endpoint;
+static struct HttpPool *http_connection_pool_choose (
+	const HttpCerver *http_cerver, const HttpEndpoint *endpoint, const EventLoop *loop, const bool reads_disk
+) {
 
 	struct HttpPool *pool = endpoint ? endpoint->resolved.pool : NULL;
 
-	if (!pool && http_cerver && !http_connection_reads_disk (connection)) {
+	if (!pool && http_cerver && !reads_disk) {
 		pool = http_cerver->handlers_pool;
 	}
 
 	if (
 		!pool
-		|| (!http_connection_pool_is_loop (pool) && !http_connection_loop_has_lane (connection->loop, pool->index))
+		|| (!http_connection_pool_is_loop (pool) && !http_connection_loop_has_lane (loop, pool->index))
 	) {
-		pool = http_connection_pool_default (connection);
+		pool = http_connection_pool_default (http_cerver);
 	}
+
+	return pool;
+
+}
+
+static void http_connection_pool_select (HttpConnection *connection) {
+
+	struct HttpPool *pool = http_connection_pool_choose (
+		connection->receive.http_cerver, connection->receive.endpoint,
+		connection->loop, http_connection_reads_disk (connection)
+	);
 
 	connection->pool = pool;
 	connection->lane = (pool && !pool->in_loop) ? pool->index : EVENT_LOOP_LANE_DEFAULT;
+
+}
+
+// the handlers of the WebSockets of an endpoint run where its requests do: the dispatcher of its pool in a
+// loop, NULL when that is the loop itself
+EventDispatcher *http_connection_pool_dispatcher (
+	const HttpCerver *http_cerver, const HttpEndpoint *endpoint, EventLoop *loop, unsigned int *lane
+) {
+
+	EventDispatcher *dispatcher = NULL;
+
+	const struct HttpPool *pool = http_connection_pool_choose (http_cerver, endpoint, loop, false);
+
+	if (pool && !pool->in_loop && http_connection_loop_has_lane (loop, pool->index)) {
+		dispatcher = loop->lanes[pool->index].dispatcher;
+
+		if (dispatcher->in_loop) dispatcher = NULL;
+		else *lane = pool->index;
+	}
+
+	return dispatcher;
 
 }
 

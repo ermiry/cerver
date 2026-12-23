@@ -46,7 +46,7 @@ typedef struct RawReader {
 
 	int fd;
 
-	HttpWebSocketParser parser;
+	CerverHttpWebSocketParser parser;
 
 	RawFrame current;
 

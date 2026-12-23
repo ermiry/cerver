@@ -487,13 +487,32 @@ static int epoll_reported (
 
 }
 
-// the operations that were asked since the last wait, and the ones that their handlers ask
+// the handles that wait are counted, the list is not set apart: the handler of one of them can take another
+// out of the list in the middle of a pass, and a list that was set apart would keep its pointer. With the count
+// the worst case is to try one that was just asked, and the pass is still bounded by the ones that there were
+static unsigned int epoll_tries_count (const EventBackendEpoll *epoll) {
+
+	unsigned int count = 0;
+
+	for (const EventHandle *handle = epoll->tries_head; handle; handle = handle->next) count += 1;
+
+	return count;
+
+}
+
+// the operations that were asked since the last wait. The ones that their handlers ask wait for the next
+// pass: a handle whose read is always full (a peer that sends faster than its handler works) asks for another
+// read each time, and it would keep its loop here without its wait, its queue or its timers
 static int epoll_tries (EventBackendEpoll *epoll, const EventCompletionHandler handler, void *args) {
 
 	int count = 0;
 
 	EventHandle *handle = NULL;
-	while ((handle = epoll_tries_pop (epoll)) != NULL) {
+	for (
+		unsigned int left = epoll_tries_count (epoll);
+		left && ((handle = epoll_tries_pop (epoll)) != NULL);
+		left--
+	) {
 		epoll->current = handle;
 
 		if ((handle->operations & EVENT_OPERATION_RECEIVE) && !(handle->interest & EPOLLIN)) {
@@ -553,7 +572,8 @@ static int epoll_backend_wait (
 
 	const int tried = epoll_tries (epoll, handler, args);
 
-	const int waited = epoll_wait_events (epoll, tried ? 0 : timeout, handler, args);
+	// the operations that the handlers of the pass asked are tried in the next one, without a sleep before it
+	const int waited = epoll_wait_events (epoll, (tried || epoll->tries_head) ? 0 : timeout, handler, args);
 
 	return (waited < 0) ? -1 : (tried + waited);
 

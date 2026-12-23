@@ -959,14 +959,43 @@ typedef struct HttpMetricsWebSocket {
 } HttpMetricsWebSocket;
 
 static const HttpMetricsWebSocket http_metrics_web_socket_counters[] = {
-	{ "cerver_websocket_opened_total", "The WebSocket connections that were opened.", offsetof (HttpWebSocketRegistry, n_opened) },
-	{ "cerver_websocket_closed_total", "The WebSocket connections that ended.", offsetof (HttpWebSocketRegistry, n_closed) },
-	{ "cerver_websocket_messages_received_total", "The messages that the WebSocket connections received.", offsetof (HttpWebSocketRegistry, n_messages_received) },
-	{ "cerver_websocket_messages_sent_total", "The messages that the WebSocket connections sent.", offsetof (HttpWebSocketRegistry, n_messages_sent) },
-	{ "cerver_websocket_received_bytes_total", "The bytes of the messages that were received, after they were decompressed.", offsetof (HttpWebSocketRegistry, n_bytes_received) },
-	{ "cerver_websocket_sent_bytes_total", "The bytes of the messages that were sent, before they were compressed.", offsetof (HttpWebSocketRegistry, n_bytes_sent) },
-	{ "cerver_websocket_failed_sends_total", "The WebSocket connections that failed because a send did not end in time.", offsetof (HttpWebSocketRegistry, n_slow) },
-	{ "cerver_websocket_errors_total", "The WebSocket connections that ended with an error.", offsetof (HttpWebSocketRegistry, n_errors) }
+	{ "cerver_websocket_opened_total", "The WebSocket connections that were opened.", offsetof (CerverHttpWebSocketRegistry, n_opened) },
+	{ "cerver_websocket_closed_total", "The WebSocket connections that ended.", offsetof (CerverHttpWebSocketRegistry, n_closed) },
+	{
+		"cerver_websocket_messages_received_total",
+		"The messages that the WebSocket connections received.",
+		offsetof (CerverHttpWebSocketRegistry, n_messages_received)
+	},
+	{
+		"cerver_websocket_messages_sent_total",
+		"The messages that the WebSocket connections sent.",
+		offsetof (CerverHttpWebSocketRegistry, n_messages_sent)
+	},
+	{
+		"cerver_websocket_received_bytes_total",
+		"The bytes of the messages that were received, after they were decompressed.",
+		offsetof (CerverHttpWebSocketRegistry, n_bytes_received)
+	},
+	{
+		"cerver_websocket_sent_bytes_total",
+		"The bytes of the messages that were sent, before they were compressed.",
+		offsetof (CerverHttpWebSocketRegistry, n_bytes_sent)
+	},
+	{
+		"cerver_websocket_failed_sends_total",
+		"The WebSocket connections that failed because a send did not end in time.",
+		offsetof (CerverHttpWebSocketRegistry, n_slow)
+	},
+	{
+		"cerver_websocket_overflows_total",
+		"The messages that the queue of their WebSocket connection did not take.",
+		offsetof (CerverHttpWebSocketRegistry, n_overflows)
+	},
+	{
+		"cerver_websocket_errors_total",
+		"The WebSocket connections that ended with an error.",
+		offsetof (CerverHttpWebSocketRegistry, n_errors)
+	}
 };
 
 #define HTTP_METRICS_WEB_SOCKET_COUNTERS		(sizeof (http_metrics_web_socket_counters) / sizeof (HttpMetricsWebSocket))
@@ -980,7 +1009,7 @@ static const HttpMetricsWebSocket http_metrics_web_socket_counters[] = {
 #define HTTP_METRICS_WEB_SOCKET_CLOSES_FORMAT			HTTP_METRICS_WEB_SOCKET_CLOSES_NAME "{code=\"%u\"} %zu\n"
 #define HTTP_METRICS_WEB_SOCKET_CLOSES_OTHER_FORMAT		HTTP_METRICS_WEB_SOCKET_CLOSES_NAME "{code=\"other\"} %zu\n"
 
-static void http_metrics_web_socket_rejected (String *metrics, const HttpWebSocketRegistry *registry) {
+static void http_metrics_web_socket_rejected (String *metrics, const CerverHttpWebSocketRegistry *registry) {
 
 	char line[HTTP_METRICS_LINE_SIZE] = { 0 };
 
@@ -989,12 +1018,12 @@ static void http_metrics_web_socket_rejected (String *metrics, const HttpWebSock
 		"The upgrades to WebSocket that were rejected, by their reason.", http_metrics_type_counter
 	);
 
-	for (unsigned int rejection = 0; rejection < HTTP_WEB_SOCKET_REJECTIONS; rejection++) {
+	for (unsigned int rejection = 0; rejection < CERVER_HTTP_WEB_SOCKET_REJECTIONS; rejection++) {
 		http_metrics_append (
 			metrics, line,
 			snprintf (
 				line, HTTP_METRICS_LINE_SIZE, HTTP_METRICS_WEB_SOCKET_REJECTED_FORMAT,
-				http_web_socket_rejection_to_string ((HttpWebSocketRejection) rejection),
+				cerver_http_web_socket_rejection_to_string ((CerverHttpWebSocketRejection) rejection),
 				(size_t) CERVER_STATS_GET (registry->n_rejected[rejection])
 			)
 		);
@@ -1002,7 +1031,7 @@ static void http_metrics_web_socket_rejected (String *metrics, const HttpWebSock
 
 }
 
-static void http_metrics_web_socket_closes (String *metrics, const HttpWebSocketRegistry *registry) {
+static void http_metrics_web_socket_closes (String *metrics, const CerverHttpWebSocketRegistry *registry) {
 
 	char line[HTTP_METRICS_LINE_SIZE] = { 0 };
 
@@ -1011,12 +1040,12 @@ static void http_metrics_web_socket_closes (String *metrics, const HttpWebSocket
 		"The WebSocket connections that ended, by the code of their close (1006 without it).", http_metrics_type_counter
 	);
 
-	for (unsigned int i = 0; i < HTTP_WEB_SOCKET_CLOSE_CODES_SIZE; i++) {
+	for (unsigned int i = 0; i < CERVER_HTTP_WEB_SOCKET_CLOSE_CODES_SIZE; i++) {
 		http_metrics_append (
 			metrics, line,
 			snprintf (
 				line, HTTP_METRICS_LINE_SIZE, HTTP_METRICS_WEB_SOCKET_CLOSES_FORMAT,
-				HTTP_WEB_SOCKET_CLOSE_CODES_FIRST + i, (size_t) CERVER_STATS_GET (registry->n_closes[i])
+				CERVER_HTTP_WEB_SOCKET_CLOSE_CODES_FIRST + i, (size_t) CERVER_STATS_GET (registry->n_closes[i])
 			)
 		);
 	}
@@ -1034,10 +1063,10 @@ static void http_metrics_web_socket_closes (String *metrics, const HttpWebSocket
 // the WebSocket connections that are open and what they did
 static void http_metrics_web_sockets (String *metrics, const HttpCerver *http_cerver) {
 
-	HttpWebSocketRegistry *registry = http_cerver->web_sockets;
+	CerverHttpWebSocketRegistry *registry = http_cerver->web_sockets;
 
 	(void) pthread_mutex_lock (&registry->mutex);
-	const size_t connections = registry->count;
+	const size_t connections = registry->open;
 	(void) pthread_mutex_unlock (&registry->mutex);
 
 	http_metrics_header (

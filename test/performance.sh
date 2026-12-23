@@ -40,7 +40,11 @@ AUTH_MAX_ALLOCATIONS=10
 WEB_SOCKET_PATH=/ws/echo
 WEB_SOCKET_SIZE=64
 WEB_SOCKET_ALLOCATION_CONNECTIONS=8
-WEB_SOCKET_ALLOCATION_MESSAGES=1024
+# the handlers of the endpoint run in a pool: the thread of the pool takes the buffer of each frame and the event
+# loop gives it back, so the caches of the threads of the recycler fill first (about a hundred allocations, the same
+# with a thousand messages or with sixty thousand). The messages are enough for that warm up to stay under the
+# maximum, and an allocation for every hundred messages is still over it
+WEB_SOCKET_ALLOCATION_MESSAGES=8192
 WEB_SOCKET_MAX_ALLOCATIONS=0.01
 
 source test/process.sh

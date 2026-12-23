@@ -13,6 +13,8 @@ extern void web_socket_tests_handshake (void);
 
 extern void web_socket_tests_deflate (void);
 
+extern void web_socket_tests_events (void);
+
 /*** integration ***/
 
 extern void web_socket_tests_server (void);

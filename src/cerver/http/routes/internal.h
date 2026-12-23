@@ -25,6 +25,7 @@
 #include "cerver/http/routes/tree.h"
 #include "cerver/http/routes/validator.h"
 #include "cerver/http/security/origin.h"
+#include "cerver/http/websockets/internal.h"
 #include "cerver/http/websockets/settings.h"
 
 #include "cerver/jwt/jwt.h"
@@ -388,7 +389,7 @@ struct _HttpRouteSettings {
 	HttpMiddlewares middlewares;
 
 	/** @brief The settings of the connections of a WebSocket endpoint (HTTP_ROUTE_MODIFIER_WEB_SOCKET), each one inherited on its own. */
-	HttpWebSocketSettings web_socket;
+	CerverHttpWebSocketSettings web_socket;
 
 };
 

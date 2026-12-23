@@ -142,12 +142,12 @@ static bool text_test_reference (const u8 *bytes, const size_t length) {
 // validates the bytes split at the offset, the state continues between the two calls
 static bool text_test_split (const u8 *bytes, const size_t length, const size_t offset) {
 
-	HttpWebSocketText text;
-	http_web_socket_text_init (&text);
+	CerverHttpWebSocketText text;
+	cerver_http_web_socket_text_init (&text);
 
-	return http_web_socket_text_validate (&text, bytes, offset)
-		&& http_web_socket_text_validate (&text, bytes + offset, length - offset)
-		&& http_web_socket_text_complete (&text);
+	return cerver_http_web_socket_text_validate (&text, bytes, offset)
+		&& cerver_http_web_socket_text_validate (&text, bytes + offset, length - offset)
+		&& cerver_http_web_socket_text_complete (&text);
 
 }
 
@@ -159,7 +159,7 @@ static void test_text_code_points (void) {
 		const size_t length = text_test_encode (code_point, bytes);
 		const bool surrogate = (code_point >= TEXT_TEST_SURROGATES_FIRST) && (code_point <= TEXT_TEST_SURROGATES_LAST);
 
-		if (http_web_socket_text_check (bytes, length) == surrogate) {
+		if (cerver_http_web_socket_text_check (bytes, length) == surrogate) {
 			(void) fprintf (stderr, "code point U+%04X\n", code_point);
 			test_check (false, "a code point was not validated as expected");
 		}
@@ -173,7 +173,7 @@ static void test_text_code_points (void) {
 
 static void text_test_invalid (const char *bytes, const char *description) {
 
-	if (http_web_socket_text_check (bytes, strlen (bytes))) {
+	if (cerver_http_web_socket_text_check (bytes, strlen (bytes))) {
 		(void) fprintf (stderr, "%s\n", description);
 		test_check (false, "an invalid text was accepted");
 	}
@@ -204,18 +204,18 @@ static void test_text_invalid (void) {
 // an incomplete code point is valid until the text ends
 static void test_text_incomplete (void) {
 
-	HttpWebSocketText text;
-	http_web_socket_text_init (&text);
+	CerverHttpWebSocketText text;
+	cerver_http_web_socket_text_init (&text);
 
-	test_check_true (http_web_socket_text_validate (&text, "\xE2\x82", 2));
-	test_check_false (http_web_socket_text_complete (&text));
-	test_check_true (http_web_socket_text_validate (&text, "\xAC", 1));
-	test_check_true (http_web_socket_text_complete (&text));
+	test_check_true (cerver_http_web_socket_text_validate (&text, "\xE2\x82", 2));
+	test_check_false (cerver_http_web_socket_text_complete (&text));
+	test_check_true (cerver_http_web_socket_text_validate (&text, "\xAC", 1));
+	test_check_true (cerver_http_web_socket_text_complete (&text));
 
-	test_check_false (http_web_socket_text_check ("\xF0\x9F\x98", 3));
-	test_check_true (http_web_socket_text_check ("", 0));
-	test_check_true (http_web_socket_text_check (NULL, 0));
-	test_check_false (http_web_socket_text_validate (NULL, "a", 1));
+	test_check_false (cerver_http_web_socket_text_check ("\xF0\x9F\x98", 3));
+	test_check_true (cerver_http_web_socket_text_check ("", 0));
+	test_check_true (cerver_http_web_socket_text_check (NULL, 0));
+	test_check_false (cerver_http_web_socket_text_validate (NULL, "a", 1));
 
 }
 
@@ -226,14 +226,14 @@ static void test_text_fail_fast (void) {
 	const char *bytes = "\xce\xba\xe1\xbd\xb9\xcf\x83\xce\xbc\xce\xb5\xf4\x90\x80\x80\x65\x64\x69\x74\x65\x64";
 	const size_t failing = 12;
 
-	HttpWebSocketText text;
-	http_web_socket_text_init (&text);
+	CerverHttpWebSocketText text;
+	cerver_http_web_socket_text_init (&text);
 
 	for (size_t i = 0; i < failing; i++) {
-		test_check_true (http_web_socket_text_validate (&text, bytes + i, 1));
+		test_check_true (cerver_http_web_socket_text_validate (&text, bytes + i, 1));
 	}
 
-	test_check_false (http_web_socket_text_validate (&text, bytes + failing, 1));
+	test_check_false (cerver_http_web_socket_text_validate (&text, bytes + failing, 1));
 
 }
 
@@ -247,11 +247,11 @@ static void test_text_ascii (void) {
 		(void) memset (bytes, 'a', sizeof (bytes));
 
 		bytes[position] = 0x80;
-		test_check_false (http_web_socket_text_check (bytes, TEXT_TEST_ASCII_LENGTH));
+		test_check_false (cerver_http_web_socket_text_check (bytes, TEXT_TEST_ASCII_LENGTH));
 
 		(void) memset (bytes, 'a', sizeof (bytes));
 		const size_t length = text_test_encode (0x1F600, bytes + position);
-		test_check_true (http_web_socket_text_check (bytes, TEXT_TEST_ASCII_LENGTH + length));
+		test_check_true (cerver_http_web_socket_text_check (bytes, TEXT_TEST_ASCII_LENGTH + length));
 	}
 
 }
@@ -275,7 +275,7 @@ static void test_text_random (void) {
 		}
 
 		const bool expected = text_test_reference (bytes, length);
-		if (http_web_socket_text_check (bytes, length) != expected) {
+		if (cerver_http_web_socket_text_check (bytes, length) != expected) {
 			(void) fprintf (stderr, "random text %u of %zu bytes\n", n, length);
 			test_check (false, "the validator does not agree with the reference");
 		}

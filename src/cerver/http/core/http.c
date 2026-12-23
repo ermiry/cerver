@@ -344,7 +344,7 @@ void cerver_http_delete (void *cerver_http_ptr) {
 
 		thread_mutex_delete (http_cerver->mutex);
 
-		http_web_socket_registry_delete (http_cerver->web_sockets);
+		cerver_http_web_socket_registry_delete (http_cerver->web_sockets);
 
 		cerver_http_pools_delete (http_cerver);
 
@@ -392,7 +392,7 @@ HttpCerver *cerver_http_create (Cerver *cerver) {
 
 		http_cerver->mutex = thread_mutex_new ();
 
-		http_cerver->web_sockets = http_web_socket_registry_create ();
+		http_cerver->web_sockets = cerver_http_web_socket_registry_create ();
 
 		(void) cerver_http_pools_create (http_cerver);
 	}
@@ -415,7 +415,7 @@ static HttpResponse *cerver_http_web_socket_response (
 		const size_t json_len = strlen (json);
 		(void) http_response_add_content_type_header (response, HTTP_CONTENT_TYPE_JSON);
 		(void) http_response_add_content_length_header (response, json_len);
-		(void) http_response_add_header (response, HTTP_HEADER_UPGRADE, HTTP_WEB_SOCKET_UPGRADE_TOKEN);
+		(void) http_response_add_header (response, HTTP_HEADER_UPGRADE, CERVER_HTTP_WEB_SOCKET_UPGRADE_TOKEN);
 		if (type != HTTP_HEADER_UNDEFINED) (void) http_response_add_header (response, type, value);
 
 		// the json is a static string
@@ -517,7 +517,7 @@ static unsigned int cerver_http_init_responses (void) {
 	);
 
 	upgrade_required_error = cerver_http_web_socket_response (
-		HTTP_STATUS_UPGRADE_REQUIRED, upgrade_required_json, HTTP_HEADER_SEC_WEBSOCKET_VERSION, HTTP_WEB_SOCKET_VERSION
+		HTTP_STATUS_UPGRADE_REQUIRED, upgrade_required_json, HTTP_HEADER_SEC_WEBSOCKET_VERSION, CERVER_HTTP_WEB_SOCKET_VERSION
 	);
 
 	forbidden_error = http_response_create_json_key_value (
