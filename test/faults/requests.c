@@ -20,6 +20,7 @@
 
 #include <cerver/http/core/handler.h>
 #include <cerver/http/core/http.h>
+#include <cerver/http/core/pairs.h>
 #include <cerver/http/core/settings.h>
 #include <cerver/http/core/uploads.h>
 #include <cerver/http/json/internal.h>
@@ -43,6 +44,7 @@
 #define REQUESTS_CONNECTION_QUEUE		2
 
 #define REQUESTS_UPLOADS_PATH			"/tmp/cerver-faults-uploads"
+#define REQUESTS_UNSAVED_UPLOADS_PATH	"/tmp/cerver-faults-unsaved-uploads"
 #define REQUESTS_DIRECTORY_MODE			0755
 
 #define REQUESTS_PRIVATE_KEY			"./test/http/keys/key.key"
@@ -62,6 +64,73 @@ static const char *requests_get = {
 	"Host: localhost\r\n"
 	"\r\n"
 };
+
+static const char *requests_query = {
+	"GET /api/query?name=cerver&empty=&alone&value=64 HTTP/1.1\r\n"
+	"Host: localhost\r\n"
+	"\r\n"
+};
+
+static const char *requests_form = {
+	"POST /api/form HTTP/1.1\r\n"
+	"Host: localhost\r\n"
+	"Content-Type: application/x-www-form-urlencoded\r\n"
+	"Content-Length: 20\r\n"
+	"\r\n"
+	"name=cerver&value=64"
+};
+
+// a pair without a name, a piece without a pair and a separator at the end
+static const char *requests_separators = {
+	"GET /api/separators?=unnamed&&name=cerver& HTTP/1.1\r\n"
+	"Host: localhost\r\n"
+	"\r\n"
+};
+
+#define REQUESTS_SEPARATORS_PAIRS		2
+
+static const char *requests_empty_query = {
+	"GET /api/empty? HTTP/1.1\r\n"
+	"Host: localhost\r\n"
+	"\r\n"
+};
+
+// the name of this parameter is the only calloc () of its size, with its characters and the null byte
+#define REQUESTS_UNSAVED_NAME			"a_parameter_whose_name_has_its_own_size"
+
+static const char *requests_unsaved_query = {
+	"GET /api/query?name=cerver&" REQUESTS_UNSAVED_NAME "=64 HTTP/1.1\r\n"
+	"Host: localhost\r\n"
+	"\r\n"
+};
+
+// its query is saved, and the values of its body are not
+static const char *requests_unsaved_form = {
+	"POST /api/form?name=cerver HTTP/1.1\r\n"
+	"Host: localhost\r\n"
+	"Content-Type: application/x-www-form-urlencoded\r\n"
+	"Content-Length: 54\r\n"
+	"\r\n"
+	"name=cerver&" REQUESTS_UNSAVED_NAME "=64"
+};
+
+static const char *requests_unsaved_upload = {
+	"POST /api/upload?" REQUESTS_UNSAVED_NAME "=64 HTTP/1.1\r\n"
+	"Host: localhost\r\n"
+	"Content-Type: multipart/form-data; boundary=sweep\r\n"
+	"Content-Length: 97\r\n"
+	"\r\n"
+	"--sweep\r\n"
+	"Content-Disposition: form-data; name=\"file\"; filename=\"sweep.txt\"\r\n"
+	"\r\n"
+	"cerver\r\n"
+	"--sweep--\r\n"
+};
+
+// the requests whose handlers check their values
+#define REQUESTS_HANDLED				4
+
+#define REQUESTS_UNSAVED_STATUS			"HTTP/1.1 500"
 
 static const char *requests_json = {
 	"POST /api/json HTTP/1.1\r\n"
@@ -116,6 +185,12 @@ static const char *requests_forged = {
 
 static Cerver *requests_cerver = NULL;
 
+// the requests with values that their handlers got
+static unsigned int requests_handled = 0;
+
+// the start of the last response
+static char requests_response[REQUESTS_RESPONSE_SIZE] = { 0 };
+
 // the request with the bearer of the cerver
 static char requests_private[REQUESTS_REQUEST_SIZE] = { 0 };
 
@@ -142,6 +217,67 @@ static void requests_header_handler (
 	const String *accept = http_request_get_header (request, HTTP_HEADER_ACCEPT);
 	test_check_ptr (accept);
 	test_check_unsigned_eq (accept->len, REQUESTS_LONG_HEADER_SIZE - 1, NULL);
+
+	(void) http_response_send (oki_doki, http_receive);
+
+}
+
+static void requests_check_value (const String *value, const char *expected) {
+
+	test_check_ptr (value);
+	test_check_str_eq (value->str, expected, NULL);
+
+}
+
+// the request is only handled with all the values of its query
+static void requests_query_handler (
+	const HttpReceive *http_receive, const HttpRequest *request
+) {
+
+	requests_check_value (http_request_query_params_get_value (request, "name"), "cerver");
+	requests_check_value (http_request_query_params_get_value (request, "empty"), "");
+	requests_check_value (http_request_query_params_get_value (request, "value"), "64");
+	requests_handled += 1;
+
+	(void) http_response_send (oki_doki, http_receive);
+
+}
+
+static void requests_separators_handler (
+	const HttpReceive *http_receive, const HttpRequest *request
+) {
+
+	test_check_unsigned_eq (
+		(unsigned int) dlist_size (http_request_get_query_params (request)), REQUESTS_SEPARATORS_PAIRS, NULL
+	);
+
+	requests_check_value (http_request_query_params_get_value (request, ""), "unnamed");
+	requests_check_value (http_request_query_params_get_value (request, "name"), "cerver");
+	requests_handled += 1;
+
+	(void) http_response_send (oki_doki, http_receive);
+
+}
+
+static void requests_empty_query_handler (
+	const HttpReceive *http_receive, const HttpRequest *request
+) {
+
+	test_check_unsigned_eq ((unsigned int) dlist_size (http_request_get_query_params (request)), 0, NULL);
+	requests_handled += 1;
+
+	(void) http_response_send (oki_doki, http_receive);
+
+}
+
+// the request is only handled with all the values of its body
+static void requests_form_handler (
+	const HttpReceive *http_receive, const HttpRequest *request
+) {
+
+	requests_check_value (key_value_pairs_get_value (http_request_get_body_values (request), "name"), "cerver");
+	requests_check_value (key_value_pairs_get_value (http_request_get_body_values (request), "value"), "64");
+	requests_handled += 1;
 
 	(void) http_response_send (oki_doki, http_receive);
 
@@ -177,6 +313,10 @@ static void requests_routes (HttpCerver *http_cerver) {
 
 	(void) http_group_get (api, "ok", requests_ok_handler);
 	(void) http_group_get (api, "header", requests_header_handler);
+	(void) http_group_get (api, "query", requests_query_handler);
+	(void) http_group_get (api, "separators", requests_separators_handler);
+	(void) http_group_get (api, "empty", requests_empty_query_handler);
+	(void) http_group_post (api, "form", requests_form_handler);
 	(void) http_group_post (api, "json", requests_json_handler);
 
 	HttpEndpoint *upload = http_group_post (api, "upload", requests_ok_handler);
@@ -243,6 +383,9 @@ static void requests_cerver_create (void) {
 #pragma region feed
 
 static void requests_drain (const int fd) {
+
+	(void) memset (requests_response, 0, REQUESTS_RESPONSE_SIZE);
+	(void) read (fd, requests_response, REQUESTS_RESPONSE_SIZE - 1);
 
 	char response[REQUESTS_RESPONSE_SIZE];
 	while (read (fd, response, REQUESTS_RESPONSE_SIZE) > 0);
@@ -318,6 +461,40 @@ static void requests_feed (void *request_ptr) {
 
 }
 
+// a request without memory for one of its values is answered with a 500 and its handler does not run
+static void requests_unsaved (const char *request) {
+
+	const unsigned int triggered = faults_triggered (FAULTS_FUNCTION_CALLOC);
+
+	faults_arm (FAULTS_FUNCTION_CALLOC, true, sizeof (REQUESTS_UNSAVED_NAME));
+	requests_feed ((void *) request);
+	faults_disarm (FAULTS_FUNCTION_CALLOC);
+
+	test_check_unsigned_eq (faults_triggered (FAULTS_FUNCTION_CALLOC), triggered + 1, NULL);
+	test_check_int_eq (
+		strncmp (requests_response, REQUESTS_UNSAVED_STATUS, strlen (REQUESTS_UNSAVED_STATUS)), 0,
+		"a request without one of its values was not answered with a 500"
+	);
+
+}
+
+// the files of a request that its handler never got are removed, also when the cerver keeps them
+static void requests_unsaved_files (void) {
+
+	HttpCerver *http_cerver = (HttpCerver *) requests_cerver->cerver_data;
+
+	(void) mkdir (REQUESTS_UNSAVED_UPLOADS_PATH, REQUESTS_DIRECTORY_MODE);
+	http_cerver_set_uploads_path (http_cerver, REQUESTS_UNSAVED_UPLOADS_PATH);
+	http_cerver_set_uploads_delete_when_done (http_cerver, false);
+
+	requests_unsaved (requests_unsaved_upload);
+	test_check_int_eq (rmdir (REQUESTS_UNSAVED_UPLOADS_PATH), 0, "the files of the request were kept");
+
+	http_cerver_set_uploads_path (http_cerver, REQUESTS_UPLOADS_PATH);
+	http_cerver_set_uploads_delete_when_done (http_cerver, true);
+
+}
+
 #pragma endregion
 
 void faults_tests_requests (void) {
@@ -329,6 +506,19 @@ void faults_tests_requests (void) {
 
 	faults_sweep_path ("request get", requests_feed, (void *) requests_get);
 	faults_sweep_path ("request header", requests_feed, (void *) requests_header);
+	requests_feed ((void *) requests_query);
+	requests_feed ((void *) requests_form);
+	requests_feed ((void *) requests_separators);
+	requests_feed ((void *) requests_empty_query);
+	test_check_unsigned_eq (requests_handled, REQUESTS_HANDLED, "a request with all of its values was not handled");
+
+	requests_unsaved (requests_unsaved_query);
+	requests_unsaved (requests_unsaved_form);
+	requests_unsaved_files ();
+	test_check_unsigned_eq (requests_handled, REQUESTS_HANDLED, "a request without one of its values was handled");
+
+	faults_sweep_path ("request query", requests_feed, (void *) requests_query);
+	faults_sweep_path ("request form", requests_feed, (void *) requests_form);
 	faults_sweep_path ("request json", requests_feed, (void *) requests_json);
 	faults_sweep_path ("request multipart", requests_feed, (void *) requests_multipart);
 
