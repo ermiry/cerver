@@ -145,6 +145,17 @@ CERVER_PRIVATE int event_wheel_next (const EventWheel *wheel, const u64 now);
 
 /**
  * @internal
+ * @brief Returns whether moving the wheel to a time can expire a timer: it has timers armed and its next tick
+ * came.
+ *
+ * @param[in] wheel the wheel
+ * @param[in] now the current milliseconds of the clock
+ * @return true when event_wheel_advance () with that time goes through a slot of a wheel with timers
+ */
+CERVER_PRIVATE bool event_wheel_is_due (const EventWheel *wheel, const u64 now);
+
+/**
+ * @internal
  * @brief The milliseconds of the monotonic clock, the default clock of a loop.
  *
  * @return the milliseconds
@@ -308,6 +319,21 @@ static inline EventNode *event_queue_take (EventQueue *queue) {
  * not a timer of the wheel: the loop waits in its backend until then at most, like THREADS waits after a failed accept.
  */
 #define EVENT_LOOP_ACCEPT_BACKOFF			(1u << 4)
+
+/**
+ * @internal
+ * @brief The most times that a loop looks at its backend, without sleeping, before its timers expire: what is
+ * ready is handled first. It looks again while a look gives completions, because a backend gives them in batches:
+ * the events of one wait of epoll (#EVENT_BACKEND_EVENTS), and the completions that a kernel runs for one enter of
+ * io_uring, that can be as few as 20. What is still ready after the last look expires as if it had not arrived.
+ */
+#define EVENT_LOOP_READY_LOOKS				(1u << 6)
+
+/** @internal @brief The least of those looks: the second one is margin for what the first one only took. */
+#define EVENT_LOOP_READY_LOOKS_LEAST		2
+
+/** @internal @brief The milliseconds that one of those looks waits: none. */
+#define EVENT_LOOP_READY_WAIT				0
 
 /** @internal @brief The connections without use that a loop keeps to be used again. */
 #define EVENT_LOOP_RECYCLE_LIMIT			FREELIST_RECYCLE_LIMIT (1 << 10)
