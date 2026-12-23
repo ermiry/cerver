@@ -24,12 +24,14 @@
 #include "cerver/config.h"
 
 #include "cerver/client/client.h"
+#include "cerver/connection/end.h"
 #include "cerver/core/cerver.h"
 #include "cerver/files/files.h"
 #include "cerver/files/internal.h"
 #include "cerver/files/receive.h"
 #include "cerver/files/send.h"
 #include "cerver/handler/errors.h"
+#include "cerver/handler/receive.h"
 #include "cerver/network/network.h"
 #include "cerver/network/socket.h"
 #include "cerver/packets/packets.h"
@@ -232,6 +234,20 @@ static bool file_receive_wait (Connection *connection, const struct timespec *de
 
 }
 
+// a file that failed with bytes still to come leaves them in its socket, where they would be read as packets:
+// its connection is ended, like the one of a file that no one receives, and what it already received is discarded
+static void file_receive_failed (
+	Connection *connection, const FileHeader *file_header, const size_t file_data_len
+) {
+
+	if (connection && (file_data_len < file_header->len)) {
+		connection->receive_handle.state = RECEIVE_HANDLE_STATE_LOST;
+
+		(void) connection_drop_request (connection);
+	}
+
+}
+
 // receives the rest of the file from the socket,
 // it counts the bytes that were received, not the ones that were requested
 static u8 file_receive_internal (
@@ -378,7 +394,11 @@ static u8 file_receive_with_fd (
 
 	(void) close (file_fd);
 
-	if (retval) file_receive_discard (saved_filename);
+	if (retval) {
+		file_receive_discard (saved_filename);
+
+		file_receive_failed (connection, file_header, file_data_len);
+	}
 
 	return retval;
 
@@ -503,6 +523,8 @@ u8 file_receive_unique (
 
 	else {
 		file_receive_unique_open_failed (file_header->filename, taken);
+
+		file_receive_failed (connection, file_header, file_data_len);
 	}
 
 	return retval;
