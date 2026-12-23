@@ -32,8 +32,10 @@
 #include "cerver/http/http2/hpack.h"
 #include "cerver/http/http2/http2.h"
 #include "cerver/http/http2/internal.h"
+#include "cerver/http/http2/priority.h"
 #include "cerver/http/http2/queue.h"
 #include "cerver/http/http2/request.h"
+#include "cerver/http/http2/scheduler.h"
 #include "cerver/http/http2/stream.h"
 #include "cerver/http/websockets/internal.h"
 
@@ -103,6 +105,28 @@ typedef struct Http2Output {
 
 } Http2Output;
 
+// the PRIORITY_UPDATE frames of streams that are not open yet that the connection remembers
+#define HTTP2_CONNECTION_UPDATES_MEMORY			(1 << 5)
+
+// what the application says of the priority of a response: it is over what its client asked for
+typedef struct Http2PriorityOverride {
+
+	Http2Priority priority;
+
+	// the members that the application set
+	bool urgency;
+	bool incremental;
+
+} Http2PriorityOverride;
+
+// a PRIORITY_UPDATE of a stream that is not open yet
+typedef struct Http2PriorityUpdate {
+
+	u32 stream_id;
+	Http2Priority priority;
+
+} Http2PriorityUpdate;
+
 struct Http2Stream {
 
 	Http2Connection *connection;
@@ -122,6 +146,11 @@ struct Http2Stream {
 	// its request waits for its turn in the pool, or it is there
 	struct Http2Stream *pending_next;
 	bool running;
+
+	// its place between the streams that send, and where its priority comes from
+	Http2ScheduleEntry schedule;
+	Http2Priority client_priority;
+	Http2PriorityOverride priority_override;
 
 	// its client reset it or its connection ended, read with __atomic
 	bool cancelled;
@@ -282,6 +311,15 @@ struct Http2Connection {
 
 	// the streams that have a WebSocket (RFC 8441)
 	Http2Stream *tunnels;
+
+	// the streams that have data and a window
+	Http2Scheduler scheduler;
+
+	// its client sent a priority: the streams of one that never does take turns
+	bool prioritized;
+
+	Http2PriorityUpdate updates[HTTP2_CONNECTION_UPDATES_MEMORY];
+	unsigned int update_next;
 
 	// the requests that wait for a thread of the pool, in their order, and the ones that are there
 	Http2Stream *pending_first;

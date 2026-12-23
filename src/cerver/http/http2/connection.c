@@ -40,8 +40,11 @@
 #include "cerver/http/http2/hpack.h"
 #include "cerver/http/http2/http2.h"
 #include "cerver/http/http2/internal.h"
+#include "cerver/http/http2/priority.h"
 #include "cerver/http/http2/request.h"
+#include "cerver/http/http2/scheduler.h"
 #include "cerver/http/http2/stream.h"
+#include "cerver/http/routes/tree.h"
 #include "cerver/http/websockets/internal.h"
 
 #include "cerver/utils/log.h"
@@ -111,6 +114,10 @@ static void http2_connection_tunnels_tick (Http2Connection *connection, const bo
 #define HTTP2_ABUSE_UPDATE_PER_FRAME			2
 #define HTTP2_ABUSE_UPDATE_BYTES				(1 << 10)
 #define HTTP2_ABUSE_UPDATE_MAX					(1 << 16)
+
+// the header of the priority of a request and of its response (RFC 9218 section 5)
+static const char *http2_priority_header = { "priority" };
+
 #pragma region time
 
 double http2_time (void) {
@@ -625,6 +632,39 @@ u32 http2_connection_window_next (Http2Connection *connection, u32 *stream_id) {
 
 #pragma region streams
 
+// the priority of a stream: what the application set, then what its client asked for; the streams of a client
+// that never sends a priority take turns, and so does the one of a WebSocket, that never ends
+// called with the mutex of the connection
+static void http2_stream_priority_apply (Http2Stream *stream) {
+
+	Http2Connection *connection = stream->connection;
+	const Http2PriorityOverride *override = &stream->priority_override;
+
+	Http2Priority priority = stream->client_priority;
+	if (!connection->prioritized || stream->tunnel) priority.incremental = true;
+
+	if (override->urgency) priority.urgency = override->priority.urgency;
+	if (override->incremental) priority.incremental = override->priority.incremental;
+
+	http2_scheduler_update (&connection->scheduler, &stream->schedule, &priority);
+
+}
+
+// the first priority of a client changes the default of every stream
+// called with the mutex of the connection
+static void http2_connection_prioritized (Http2Connection *connection) {
+
+	if (!connection->prioritized) {
+		connection->prioritized = true;
+
+		const unsigned int size = connection->settings.max_concurrent_streams;
+		for (unsigned int index = 0; index < size; index++) {
+			if (connection->streams[index]) http2_stream_priority_apply (connection->streams[index]);
+		}
+	}
+
+}
+
 static Http2Stream *http2_stream_create (Http2Connection *connection, const u32 id) {
 
 	Http2Stream *stream = (Http2Stream *) calloc (1, sizeof (Http2Stream));
@@ -639,6 +679,10 @@ static Http2Stream *http2_stream_create (Http2Connection *connection, const u32 
 		if (!connection->settings_acknowledged && (stream->receive_window < HTTP2_WINDOW_DEFAULT_SIZE)) {
 			stream->receive_window = HTTP2_WINDOW_DEFAULT_SIZE;
 		}
+
+		stream->schedule.stream_id = id;
+		http2_priority_init (&stream->client_priority);
+		http2_stream_priority_apply (stream);
 
 		stream->references = 1;
 		stream->started = http2_time ();
@@ -1286,7 +1330,8 @@ static bool http2_connection_block_append (
 // how the fields of a header block are taken
 typedef struct Http2BlockFields {
 
-	// the request of a new stream, NULL for the trailers of one and for a block that is only decoded
+	// the new stream and its request, NULL for the trailers of one and for a block that is only decoded
+	Http2Stream *stream;
 	Http2Request *request;
 	bool trailers;
 
@@ -1311,10 +1356,24 @@ static void http2_connection_trailer_keep (Http2BlockFields *fields, const Http2
 
 }
 
+static void http2_block_priority (const Http2BlockFields *fields, const Http2HpackField *field) {
+
+	if (
+		(field->name_length == strlen (http2_priority_header))
+		&& !memcmp (field->name, http2_priority_header, field->name_length)
+		&& http2_priority_parse (&fields->stream->client_priority, field->value, field->value_length)
+	) {
+		http2_connection_prioritized (fields->stream->connection);
+	}
+
+}
+
 // every field is decoded, so the table of the connection follows the one of its client: the first error is kept
 static int http2_connection_block_field (void *data, const Http2HpackField *field) {
 
 	Http2BlockFields *fields = (Http2BlockFields *) data;
+
+	if (fields->stream) http2_block_priority (fields, field);
 
 	if (fields->request && (fields->request_error == HTTP2_REQUEST_ERROR_NONE)) {
 		fields->request_error = http2_request_field (fields->request, field);
@@ -1345,6 +1404,55 @@ static void http2_connection_request_end (
 	}
 
 	else http2_actions_dispatch (connection, actions, stream);
+
+}
+
+// called with the mutex of the connection
+static void http2_connection_update_take (Http2Connection *connection, Http2Stream *stream) {
+
+	for (unsigned int index = 0; index < HTTP2_CONNECTION_UPDATES_MEMORY; index++) {
+		if (connection->updates[index].stream_id == stream->id) {
+			stream->client_priority = connection->updates[index].priority;
+			connection->updates[index].stream_id = 0;
+		}
+	}
+
+}
+
+// only the last ones are kept, a stream has one
+// called with the mutex of the connection
+static void http2_connection_update_remember (
+	Http2Connection *connection, const u32 stream_id, const Http2Priority *priority
+) {
+
+	Http2PriorityUpdate *update = NULL;
+	for (unsigned int index = 0; !update && (index < HTTP2_CONNECTION_UPDATES_MEMORY); index++) {
+		if (connection->updates[index].stream_id == stream_id) update = &connection->updates[index];
+	}
+
+	if (!update) {
+		update = &connection->updates[connection->update_next];
+		connection->update_next = (connection->update_next + 1) % HTTP2_CONNECTION_UPDATES_MEMORY;
+	}
+
+	update->stream_id = stream_id;
+	update->priority = *priority;
+
+}
+
+// the priority of the route is known before its request waits for the pool, and a PRIORITY_UPDATE that came before
+// the request is over its header (RFC 9218 section 7)
+// called with the mutex of the connection
+static void http2_stream_priority_route (Http2Stream *stream, const HttpEndpoint *endpoint) {
+
+	if (endpoint && (endpoint->resolved.set & HTTP_ROUTE_SETTING_PRIORITY)) {
+		stream->priority_override.priority = endpoint->resolved.priority;
+		stream->priority_override.urgency = true;
+		stream->priority_override.incremental = true;
+	}
+
+	http2_connection_update_take (stream->connection, stream);
+	http2_stream_priority_apply (stream);
 
 }
 
@@ -1380,6 +1488,8 @@ static void http2_connection_request_select (
 
 	stream->verdict = stream->request.verdict;
 	if (stream->verdict == HTTP_RECEIVE_VERDICT_NONE) stream->verdict = http_receive_head_select (receive);
+
+	http2_stream_priority_route (stream, receive->endpoint);
 
 	stream->max_body_size = receive->max_body_size;
 
@@ -1560,13 +1670,16 @@ static void http2_connection_block_complete (Http2Connection *connection, Http2A
 
 	Http2Stream *stream = http2_connection_find (connection, id);
 
-	Http2BlockFields fields = { NULL, false, HTTP2_REQUEST_ERROR_NONE, HTTP2_FIELDS_ERROR_NONE, NULL, false };
+	Http2BlockFields fields = { NULL, NULL, false, HTTP2_REQUEST_ERROR_NONE, HTTP2_FIELDS_ERROR_NONE, NULL, false };
 
 	const bool opened = !stream && (id > connection->last_stream_id);
 
 	if (opened) {
 		stream = http2_connection_stream_open (connection, actions, id);
-		if (stream) fields.request = &stream->request;
+		if (stream) {
+			fields.stream = stream;
+			fields.request = &stream->request;
+		}
 	}
 
 	// the trailers of a request that is already with the thread that answers it are only checked
@@ -1997,6 +2110,50 @@ static void http2_connection_on_continuation (
 
 }
 
+static void http2_connection_reprioritize (
+	Http2Connection *connection, const u32 stream_id, const Http2Priority *priority
+) {
+
+	Http2Stream *stream = http2_connection_find (connection, stream_id);
+
+	if (stream) {
+		stream->client_priority = *priority;
+		http2_stream_priority_apply (stream);
+
+	}
+
+	// the one of a stream that ended is ignored
+	else if (stream_id > connection->last_stream_id) http2_connection_update_remember (connection, stream_id, priority);
+
+}
+
+// the priority of a stream, that has every member: the ones that it does not have are the default ones
+// (RFC 9218 section 7.1)
+static void http2_connection_on_priority_update (
+	Http2Connection *connection, const Http2Frame *frame, const u8 *payload, Http2Actions *actions
+) {
+
+	actions->error = http2_connection_count_control (connection);
+
+	const u32 stream_id = http2_frame_word_read (payload) & HTTP2_FRAME_WORD_MASK;
+
+	// the cerver never pushes, so the streams of a client are the odd ones
+	if (!(stream_id % 2)) actions->error = HTTP2_ERROR_PROTOCOL_ERROR;
+
+	else {
+		Http2Priority priority;
+		http2_priority_init (&priority);
+
+		if (http2_priority_parse (
+			&priority, (const char *) payload + HTTP2_FRAME_WORD_SIZE, frame->length - HTTP2_FRAME_WORD_SIZE
+		)) {
+			http2_connection_prioritized (connection);
+			http2_connection_reprioritize (connection, stream_id, &priority);
+		}
+	}
+
+}
+
 static void http2_connection_on_priority (
 	Http2Connection *connection, const Http2Frame *frame, const u8 *payload, Http2Actions *actions
 ) {
@@ -2075,8 +2232,9 @@ static Http2Error http2_connection_setting (
 			actions->peer_table_size_set = true;
 		} break;
 
-		// a client can only turn the push off or on, and the cerver never pushes
+		// a client can only turn them off or on: the cerver never pushes, and it never takes the priorities of RFC 7540
 		case HTTP2_SETTING_ENABLE_PUSH:
+		case HTTP2_SETTING_NO_RFC7540_PRIORITIES:
 			if (value > 1) error = HTTP2_ERROR_PROTOCOL_ERROR;
 			break;
 
@@ -2225,6 +2383,8 @@ static void http2_connection_on_frame_actual (
 
 		// its client takes no more responses than the ones of its streams
 		case HTTP2_FRAME_TYPE_GOAWAY: connection->closing = true; break;
+
+		case HTTP2_FRAME_TYPE_PRIORITY_UPDATE: http2_connection_on_priority_update (connection, frame, payload, actions); break;
 
 		// the frames that the cerver does not know are ignored
 		default: actions->error = http2_connection_count_control (connection); break;
@@ -2863,6 +3023,47 @@ static u8 http2_stream_sent (Http2Stream *stream, const int failed, int *error) 
 
 }
 
+// the members of a value are the ones that do not depend on the priority that they change
+static void http2_priority_override (Http2PriorityOverride *override, const char *value, const size_t length) {
+
+	Http2Priority low = { 0, false };
+	Http2Priority high = { HTTP2_PRIORITY_URGENCIES - 1, true };
+
+	if (http2_priority_parse (&low, value, length) && http2_priority_parse (&high, value, length)) {
+		if (low.urgency == high.urgency) {
+			override->priority.urgency = low.urgency;
+			override->urgency = true;
+		}
+
+		if (low.incremental == high.incremental) {
+			override->priority.incremental = low.incremental;
+			override->incremental = true;
+		}
+	}
+
+}
+
+// the header of a response changes the priority of its route and the one of its client (RFC 9218 section 8)
+static void http2_stream_priority_respond (Http2Stream *stream, const HttpHeaders *fields) {
+
+	const HttpHeaderField *field = fields ? http_headers_find_with_name (
+		fields, http2_priority_header, strlen (http2_priority_header), 0
+	) : NULL;
+
+	if (field) {
+		size_t length = 0;
+		const char *value = http_headers_field_value (fields, field, &length);
+
+		(void) pthread_mutex_lock (&stream->connection->mutex);
+
+		http2_priority_override (&stream->priority_override, value, length);
+		http2_stream_priority_apply (stream);
+
+		(void) pthread_mutex_unlock (&stream->connection->mutex);
+	}
+
+}
+
 u8 http2_stream_send_head (
 	Http2Stream *stream, const Http2ResponseHead *head,
 	const struct iovec *parts, const int n_parts, const bool end_stream,
@@ -2872,6 +3073,8 @@ u8 http2_stream_send_head (
 	const Http2Transport *transport = stream->connection->transport;
 
 	transport->begin (stream, deadline);
+
+	if (head->status >= HTTP2_STATUS_FINAL_MIN) http2_stream_priority_respond (stream, head->fields);
 
 	// an interim head has no body: data before the final head of a response is not a response
 	const int n_data = (head->status < HTTP2_STATUS_FINAL_MIN) ? 0 : n_parts;
@@ -3698,6 +3901,8 @@ Http2Connection *http2_connection_create (CerverReceive *cr) {
 
 		connection->abuse_started = http2_time ();
 		connection->updates_left = HTTP2_ABUSE_UPDATE_GRACE;
+
+		http2_scheduler_init (&connection->scheduler);
 
 		connection->last_activity = connection->abuse_started;
 
