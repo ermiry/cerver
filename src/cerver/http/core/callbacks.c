@@ -867,6 +867,40 @@ int http_receive_handle_discarded (
 
 }
 
+// a piece of the name or of the value of a trailer of a chunked body: its bytes count for the size of the
+// headers, a body can not be followed by trailers without an end, and it is kept for the handler of its request
+static int http_receive_trailer_piece (
+	HttpReceive *http_receive, String **buffer, const char *at, const size_t length
+) {
+
+	if (http_receive_check_header_size (http_receive, length)) return HTTP_RECEIVE_PARSER_STOP;
+
+	return http_receive_parser_result (
+		http_receive_buffer_append (buffer, at, length) ?
+			http_receive_reject (http_receive, server_error, HTTP_RECEIVE_STATUS_PARSER_ERROR) : 0
+	);
+
+}
+
+// a trailer is complete: it is kept in the list that its request gives to its handler; a trailer that does not
+// fit in the list or that is not valid is not an error of the request, that has none of its trailers then
+static void http_receive_trailer_keep (HttpReceive *http_receive) {
+
+	const String *field = http_receive->field_buffer;
+	const String *value_buffer = http_receive->value_buffer;
+
+	const char *value = (value_buffer && value_buffer->str) ? value_buffer->str : "";
+	const size_t value_length = http_header_value_length (value, value_buffer ? value_buffer->len : 0);
+
+	if (
+		!http_receive->trailers_dropped && field && field->len
+		&& http_headers_add_with_name (&http_receive->trailers, field->str, field->len, value, value_length)
+	) {
+		http_receive->trailers_dropped = true;
+	}
+
+}
+
 // a header field can arrive in many pieces, it is closed with its value
 int http_receive_handle_header_field (
 	llhttp_t *parser, const char *at, size_t length
@@ -875,7 +909,7 @@ int http_receive_handle_header_field (
 	HttpReceive *http_receive = (HttpReceive *) parser->data;
 
 	if (http_receive_headers_are_complete (http_receive)) {
-		return http_receive_handle_discarded (parser, at, length);
+		return http_receive_trailer_piece (http_receive, &http_receive->field_buffer, at, length);
 	}
 
 	// the first field ends the request line
@@ -910,7 +944,7 @@ int http_receive_handle_header_value (
 	HttpReceive *http_receive = (HttpReceive *) parser->data;
 
 	if (http_receive_headers_are_complete (http_receive)) {
-		return http_receive_handle_discarded (parser, at, length);
+		return http_receive_trailer_piece (http_receive, &http_receive->value_buffer, at, length);
 	}
 
 	if (http_receive_check_header_size (http_receive, length)) return HTTP_RECEIVE_PARSER_STOP;
@@ -936,10 +970,12 @@ int http_receive_handle_header_value_complete (llhttp_t *parser) {
 
 	int rejected = 0;
 	if (http_receive_headers_are_complete (http_receive)) {
+		http_receive_trailer_keep (http_receive);
+
 		http_receive_buffer_reset (http_receive->field_buffer);
 		http_receive_buffer_reset (http_receive->value_buffer);
 
-		// a trailer is not kept, but it counts like a header
+		// a trailer counts like a header
 		rejected = http_receive_head_reject (
 			http_receive,
 			http_receive_count_header (http_receive) ?

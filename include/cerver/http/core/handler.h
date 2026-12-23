@@ -439,6 +439,20 @@ struct _HttpReceive {
 	struct _HttpReceive *detached_next;
 
 	/**
+	 * @brief The trailers of the chunked body of a request of HTTP/1.1, the ones that its request gives to its
+	 * handler; a value of each request. The ones of a request of HTTP/2 belong to its stream.
+	 *
+	 * @since 2.1b-31
+	 */
+	HttpHeaders trailers;
+	/**
+	 * @brief A trailer did not fit or is not valid: the request has none of its trailers.
+	 *
+	 * @since 2.1b-31
+	 */
+	bool trailers_dropped;
+
+	/**
 	 * @brief What the request says of itself, set when its head is complete; a value of each request.
 	 *
 	 * @since 2.1b-31

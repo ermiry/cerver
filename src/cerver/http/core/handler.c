@@ -307,6 +307,9 @@ static void http_receive_init (HttpReceive *http_receive) {
 		http_receive->http2 = NULL;
 		http_receive->detached_next = NULL;
 
+		http_headers_init (&http_receive->trailers);
+		http_receive->trailers_dropped = false;
+
 		http_receive_request_init (http_receive);
 	}
 
@@ -578,6 +581,10 @@ static void http_receive_request_end (HttpReceive *http_receive) {
 
 	http_request_delete (http_receive->request);
 	http_receive->request = NULL;
+
+	// the trailers that the request gave to its handler
+	http_headers_reset (&http_receive->trailers);
+	http_receive->trailers_dropped = false;
 
 	http_receive->node = NULL;
 	http_receive->endpoint = NULL;
@@ -2484,6 +2491,11 @@ static int http_receive_handle_message_completed (llhttp_t *parser) {
 
 	// the parser knows it for sure now that the message is complete
 	http_receive->message.keep_alive = llhttp_should_keep_alive (parser) ? true : false;
+
+	// the trailers of a chunked body are all there
+	if (!http_receive->trailers_dropped && http_headers_get (&http_receive->trailers, 0)) {
+		http_receive->request->trailers = &http_receive->trailers;
+	}
 
 	http_receive_keep_alive_decide (http_receive);
 
