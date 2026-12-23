@@ -2311,23 +2311,53 @@ static void http_receive_handle_method_not_allowed (HttpReceive *http_receive) {
 
 }
 
-// a path with a trailing slash is redirected with 308 (that keeps the method and the body)
-static void http_receive_handle_redirect (HttpReceive *http_receive) {
+// the Location of a redirected trailing slash: the path without it and the query of the request, in memory of
+// their real size, so it has the whole path and the whole query of a url of any length
+// returns 0 on success, 1 on error
+static u8 http_receive_redirect_location (
+	const HttpRequest *request, HttpResponse *response
+) {
 
-	const HttpRequest *request = http_receive->request;
+	u8 retval = 1;
+
+	const size_t path_len = request->url->len - 1;
+	const size_t separator_len = request->query ? strlen (query_separator) : 0;
+	const size_t query_len = request->query ? request->query->len : 0;
+
+	char *location = (char *) malloc (path_len + separator_len + query_len + 1);
+	if (location) {
+		(void) memcpy (location, request->url->str, path_len);
+
+		if (request->query) {
+			(void) memcpy (location + path_len, query_separator, separator_len);
+			(void) memcpy (location + path_len + separator_len, request->query->str, query_len);
+		}
+
+		location[path_len + separator_len + query_len] = '\0';
+
+		retval = http_response_header_set (response, HTTP_HEADER_LOCATION, location);
+
+		free (location);
+	}
+
+	return retval;
+
+}
+
+// a path with a trailing slash is redirected with 308 (that keeps the method and the body)
+// a redirect without its Location tells its client nothing: it is an error of the cerver instead
+static void http_receive_handle_redirect (HttpReceive *http_receive) {
 
 	HttpResponse *response = http_response_create (HTTP_STATUS_PERMANENT_REDIRECT, NULL, 0);
 	if (response) {
-		(void) http_response_add_custom_header (
-			response, HTTP_HEADER_LOCATION, "%.*s%s%s",
-			(int) (request->url->len - 1), request->url->str,
-			request->query ? query_separator : "",
-			request->query ? request->query->str : ""
-		);
+		if (!http_receive_redirect_location (http_receive->request, response)) {
+			(void) http_response_add_content_length_header (response, 0);
 
-		(void) http_response_add_content_length_header (response, 0);
+			(void) http_response_send (response, http_receive);
+		}
 
-		(void) http_response_send (response, http_receive);
+		else (void) http_response_send (server_error, http_receive);
+
 		http_response_delete (response);
 	}
 
