@@ -795,6 +795,13 @@ typedef struct EventLoop {
 	u32 n_listeners;
 	/**
 	 * @internal
+	 * @brief The position of the listener that accepts first: the one after the last one that got a connection.
+	 *
+	 * @since 2.1b-33
+	 */
+	u32 accept_first;
+	/**
+	 * @internal
 	 * @brief When the loop arms its #listeners again after a backoff, in the milliseconds of its clock; 0 while it accepts.
 	 *
 	 * @since 2.1b-19

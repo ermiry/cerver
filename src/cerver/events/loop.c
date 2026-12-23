@@ -1104,6 +1104,7 @@ static unsigned int event_loop_listener_add (EventLoop *loop, EventListener *lis
 
 }
 
+// from the listener that accepts first: the poller reports only some of its sources in each wait
 static void event_loop_accept_resume (EventLoop *loop) {
 
 	loop->accept_resume = 0;
@@ -1111,8 +1112,10 @@ static void event_loop_accept_resume (EventLoop *loop) {
 	unsigned int errors = 0;
 
 	if (!event_loop_is_stopping (loop)) {
-		for (u32 id = 0; id < loop->n_listeners; id++) {
-			errors |= event_loop_listener_add (loop, &loop->listeners[id]);
+		for (u32 count = 0; count < loop->n_listeners; count++) {
+			errors |= event_loop_listener_add (
+				loop, &loop->listeners[(loop->accept_first + count) % loop->n_listeners]
+			);
 		}
 	}
 
@@ -1313,6 +1316,8 @@ static bool event_loop_accept_next (
 
 		cerver_listener_accepted_add (loop->cerver, listener->id);
 
+		loop->accept_first = (listener->id + 1) % loop->n_listeners;
+
 		(void) event_loop_adopt (loop, fd, &address, listener->id);
 	}
 
@@ -1349,13 +1354,16 @@ static bool event_loop_accept_listener (EventLoop *loop, const EventListener *li
 
 }
 
-// each listener that was reported has its own batch, so one with many connections never keeps the others out
+// each listener that was reported has its own batch, so one with many connections does not keep the others out;
+// at the limit of connections of the cerver the first one can take every place of a pass, so the next pass starts
+// after the last one that got a connection
 static void event_loop_accept (EventLoop *loop) {
 
 	bool pause = false;
 
-	for (u32 id = 0; id < loop->n_listeners; id++) {
-		EventListener *listener = &loop->listeners[id];
+	const u32 first = loop->accept_first;
+	for (u32 count = 0; count < loop->n_listeners; count++) {
+		EventListener *listener = &loop->listeners[(first + count) % loop->n_listeners];
 
 		if (listener->ready) {
 			listener->ready = false;
