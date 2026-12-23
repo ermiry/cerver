@@ -100,6 +100,9 @@ static const u8 server_test_table_fields[] = {
 #define SERVER_TEST_PIECES_LIMIT			1000
 #define SERVER_TEST_PIECES_OVER				5000
 
+// the frames of a response with an interim head: the 100 Continue, the head of the response and its data
+#define SERVER_TEST_INTERIM_FRAMES			2
+
 // the bodies that a handler could not read to their end
 static unsigned int server_pieces_failed = 0;
 
@@ -2744,12 +2747,26 @@ static void test_server_body_pieces (void) {
 
 	server_test_check_json (&client, 7);
 
-	// over the limit of its endpoint: the handler gets an error and does not answer, cerver does
-	http2_client_request (&client, 9, "POST", "/pieces/small", NULL, 0, false);
-	http2_client_send_data (&client, 9, body, SERVER_TEST_PIECES_OVER, true);
-
 	Http2TestResponse response;
+
+	// a client that waits for it gets a 100 Continue, an interim head of its stream, before the response
+	static const Http2TestField expect = { "expect", "100-continue" };
+	http2_client_request (&client, 9, "POST", "/pieces/sum", &expect, 1, false);
+	http2_client_send_data (&client, 9, body, SERVER_TEST_SHORT_BODY, true);
+
 	http2_client_response_init (&response, 9);
+	test_check (http2_client_collect (&client, &response, 1, HTTP2_TEST_CLIENT_TIMEOUT), "the response did not arrive");
+	test_check_unsigned_eq (response.status, 200, NULL);
+	test_check (response.n_recorded > SERVER_TEST_INTERIM_FRAMES, "the response has no interim head");
+	test_check_unsigned_eq (response.types[0], HTTP2_FRAME_TYPE_HEADERS, NULL);
+	test_check_unsigned_eq (response.types[1], HTTP2_FRAME_TYPE_HEADERS, "the 100 Continue did not come before the response");
+	http2_client_response_end (&response);
+
+	// over the limit of its endpoint: the handler gets an error and does not answer, cerver does
+	http2_client_request (&client, 11, "POST", "/pieces/small", NULL, 0, false);
+	http2_client_send_data (&client, 11, body, SERVER_TEST_PIECES_OVER, true);
+
+	http2_client_response_init (&response, 11);
 	test_check (http2_client_collect (&client, &response, 1, HTTP2_TEST_CLIENT_TIMEOUT), "the response did not arrive");
 	test_check_unsigned_eq (response.status, 413, NULL);
 	http2_client_response_end (&response);
