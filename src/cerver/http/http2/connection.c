@@ -2432,6 +2432,23 @@ static u32 http2_stream_window_take (Http2Stream *stream, const size_t length) {
 
 // the bytes of the body of a response are the DATA frames of its stream; the ones that complete the length
 // that its head said end the stream, and more than them are not a part of the response
+// gives back the window that was taken for data that does not leave: the one of the connection is of every
+// stream of it, that can wait for it
+static void http2_stream_window_return (Http2Stream *stream, const u32 taken) {
+
+	Http2Connection *connection = stream->connection;
+
+	(void) pthread_mutex_lock (&connection->mutex);
+
+	stream->send_window += (i64) taken;
+	connection->send_window += (i64) taken;
+
+	(void) pthread_cond_broadcast (&connection->condition);
+
+	(void) pthread_mutex_unlock (&connection->mutex);
+
+}
+
 static int http2_threads_send_data (
 	Http2Stream *stream, const void *data, const size_t length, const bool end_stream
 ) {
@@ -2448,6 +2465,16 @@ static int http2_threads_send_data (
 	while (sent < length) {
 		const u32 taken = http2_stream_window_take (stream, length - sent);
 		if (!taken) return 1;
+
+		// the socket is taken before the stream is looked at again: the reset of a stream that is cancelled
+		// after that waits for the socket, and leaves after the data, never before it
+		http2_output_lock (stream->output);
+
+		if (http2_stream_is_cancelled (stream)) {
+			http2_stream_window_return (stream, taken);
+
+			return http2_stream_stop (stream, ECONNRESET);
+		}
 
 		const Http2Frame frame = { taken, HTTP2_FRAME_TYPE_DATA, 0, stream->id };
 		if (http2_output_frame (stream->output, &frame, bytes + sent)) return 1;
@@ -2468,12 +2495,14 @@ static int http2_threads_send_trailers (Http2Stream *stream, const HttpHeaders *
 	Http2Connection *connection = stream->connection;
 	Http2Output *output = stream->output;
 
+	// the socket is taken before the stream is looked at, like for its head
+	http2_output_lock (output);
+
 	if (!http2_stream_send_event (stream, HTTP2_STREAM_EVENT_SEND_HEADERS_END)) {
 		return http2_stream_stop (stream, ECONNRESET);
 	}
 
 	// the data that waits leaves before the block is encoded, like before the one of the head
-	http2_output_lock (output);
 	if (http2_output_flush (output)) return 1;
 
 	http2_hpack_encoder_begin (connection->encoder);
@@ -2501,6 +2530,9 @@ static int http2_stream_end (Http2Stream *stream) {
 	if (stream->ended) return 0;
 
 	stream->ended = true;
+
+	// the socket is taken before the stream is looked at, like for its head
+	http2_output_lock (output);
 
 	if (!http2_stream_send_event (stream, HTTP2_STREAM_EVENT_SEND_DATA_END)) {
 		return http2_stream_stop (stream, ECONNRESET);
