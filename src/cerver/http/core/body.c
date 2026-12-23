@@ -149,8 +149,6 @@ static int http_receive_source_parse (HttpReceive *http_receive) {
 
 }
 
-// receives more bytes of the connection into its buffer, waiting for them like the thread that reads it does
-// returns 0 on success, the errno of a client that left or that sent nothing in time
 // waits a part of the time that is left for the bytes of the connection, so that a cerver whose time to end is
 // over is seen: nothing wakes a receive for it
 // returns the errno of what ended the wait, 0 to look again
@@ -202,6 +200,8 @@ static int http_receive_source_wait (const HttpReceive *http_receive) {
 
 }
 
+// receives more bytes of the connection into its buffer, once it has them or what ended the wait for them
+// returns 0 on success, the errno of a client that left, that sent nothing in time, or of a cerver that stopped
 static int http_receive_source_receive (HttpReceive *http_receive) {
 
 	HttpReceiveSource *source = &http_receive->source;

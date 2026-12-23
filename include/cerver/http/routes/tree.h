@@ -505,6 +505,10 @@ CERVER_EXPORT void http_endpoint_set_max_body_size (
  * the limit of what the handler can read. The body of a streamed request is not parsed: http_request_get_body ()
  * returns NULL, and its parts and its values are not there.
  *
+ * The time of a request (http_cerver_set_request_timeout ()) is the one of each read, not the one of the whole
+ * body: a body has no total time, so that a long upload is not cut, and a client that sends it slowly keeps its
+ * handler and its thread for as long as it sends. A handler that needs a total time measures it between its reads.
+ *
  * It applies to the requests of HTTP/2 and to the ones of HTTP/1.1 of a cerver whose connections have a thread;
  * in an event loop the requests of HTTP/1.1 keep their body like without it (http_request_body_is_streaming ()).
  *
