@@ -115,6 +115,40 @@ static const char *server_test_http1_pieces_chunked = {
 static const char *server_test_http1_pieces_plain = { "5|560|0|0|1" };
 static const char *server_test_http1_pieces_trailer = { "5|560|0|1|1" };
 
+// the body of a request of HTTP/1.1 that arrives after its headers, in several pieces, larger than the buffer
+// of its reader and than what a connection receives at once
+#define SERVER_TEST_HTTP1_BODY				((1 << 16) + 333)
+#define SERVER_TEST_HTTP1_BODY_PIECES		7
+#define SERVER_TEST_HTTP1_HEAD_FORMAT		\
+	"POST %s HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Length: %zu\r\n%s\r\n"
+static const char *server_test_http1_ok = { "HTTP/1.1 200" };
+static const char *server_test_http1_too_large = { "HTTP/1.1 413" };
+static const char *server_test_http1_expect = { "Expect: 100-continue\r\n" };
+static const char *server_test_http1_continue = { "HTTP/1.1 100 Continue" };
+
+// a request whose body is read by pieces and the one that follows it in the same bytes: the connection is
+// kept after a body that its handler read to its end
+static const char *server_test_http1_pipelined = {
+	"POST /pieces/sum HTTP/1.1\r\nHost: localhost\r\nContent-Length: 5\r\n\r\nshort"
+	"GET /json HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+};
+
+// a chunked body over the limit of its endpoint, that the handler finds while it reads
+static const char *server_test_http1_over = {
+	"POST /pieces/small HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n"
+};
+#define SERVER_TEST_HTTP1_CHUNK				2048
+static const char *server_test_http1_chunk_head = { "800\r\n" };
+static const char *server_test_http1_chunk_end = { "\r\n0\r\n\r\n" };
+
+// the handler that reads the first bytes of a body and answers: its connection is closed, and its response says it
+#define SERVER_TEST_PIECES_FIRST			4
+static const char *server_test_http1_first = {
+	"POST /pieces/first HTTP/1.1\r\nHost: localhost\r\nContent-Length: 4096\r\n\r\nfirst bytes of a body that never ends"
+};
+static const char *server_test_http1_first_body = { "firs" };
+static const char *server_test_http1_close = { "Connection: close" };
+
 // the same request over HTTP/1.1, with a chunked body and its trailers after the last chunk
 static const char *server_test_http1_described = {
 	"POST /described HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n"
@@ -401,6 +435,19 @@ static void server_test_described_handler (
 	);
 
 	(void) http_response_render_text (http_receive, HTTP_STATUS_OK, described, (written > 0) ? (size_t) written : 0);
+
+}
+
+// POST /pieces/first, the first bytes of the body, and the handler answers without reading the rest
+static void server_test_pieces_first_handler (
+	const HttpReceive *http_receive, const HttpRequest *request
+) {
+
+	char first[SERVER_TEST_PIECES_FIRST + 1] = { 0 };
+
+	const ssize_t bytes = http_request_body_read ((HttpRequest *) request, first, SERVER_TEST_PIECES_FIRST);
+
+	(void) http_response_render_text (http_receive, HTTP_STATUS_OK, first, (bytes > 0) ? (size_t) bytes : 0);
 
 }
 
@@ -724,6 +771,7 @@ static void server_pieces_routes (HttpCerver *http_cerver) {
 	http_group_set_body_streaming (pieces, true);
 
 	test_check_ptr (http_group_post (pieces, "sum", server_test_pieces_handler));
+	test_check_ptr (http_group_post (pieces, "first", server_test_pieces_first_handler));
 
 	HttpEndpoint *small = http_group_post (pieces, "small", server_test_pieces_handler);
 	test_check_ptr (small);
@@ -2403,6 +2451,167 @@ static void server_test_check_http1_pieces (const u16 port, const char *request,
 
 }
 
+// reads what a server of HTTP/1.1 sends, after what the buffer already has, until the buffer has a text (NULL
+// waits for the end of the connection) or the time of the test ends
+// returns true when the text arrived, or the connection ended when no text is waited for
+static bool server_test_http1_receive (const int fd, char *buffer, size_t *used, const char *text) {
+
+	const double deadline = test_wait_now () + ((double) HTTP2_TEST_CLIENT_TIMEOUT / SERVER_TEST_MILLISECONDS_PER_SECOND);
+
+	bool found = text && strstr (buffer, text);
+	bool ended = false;
+
+	while (!found && !ended && (*used < (SERVER_TEST_HTTP1_SIZE - 1)) && (test_wait_now () < deadline)) {
+		struct pollfd descriptor = { fd, POLLIN, 0 };
+		if (poll (&descriptor, 1, (int) HTTP2_TEST_CLIENT_QUIET) != 1) continue;
+
+		const ssize_t received = recv (fd, buffer + *used, SERVER_TEST_HTTP1_SIZE - 1 - *used, 0);
+		if (received <= 0) ended = true;
+
+		else {
+			*used += (size_t) received;
+			buffer[*used] = '\0';
+
+			found = text && strstr (buffer, text);
+		}
+	}
+
+	return text ? found : ended;
+
+}
+
+// the times that a text is in another one
+static unsigned int server_test_count (const char *text, const char *wanted) {
+
+	unsigned int count = 0;
+
+	for (const char *found = strstr (text, wanted); found; found = strstr (found + 1, wanted)) count += 1;
+
+	return count;
+
+}
+
+// a body of HTTP/1.1 that arrives after its headers, in pieces: the handler reads it while it arrives, from the
+// bytes that came with the headers and from the ones that it receives; with Expect, the client waits for the
+// 100 Continue before it sends the body
+static void server_test_http1_body_pieces (const u16 port, const bool expect) {
+
+	const struct timespec interval = { 0, SERVER_TEST_RETRY_NANOSECONDS };
+
+	u8 *body = server_test_body (SERVER_TEST_HTTP1_BODY);
+
+	u64 sum = 0;
+	for (size_t index = 0; index < SERVER_TEST_HTTP1_BODY; index++) sum += body[index];
+
+	char expected[SERVER_TEST_DESCRIBED_SIZE] = { 0 };
+	(void) snprintf (
+		expected, sizeof (expected), "%zu|%llu|0|0|1", (size_t) SERVER_TEST_HTTP1_BODY, (unsigned long long) sum
+	);
+
+	char head[SERVER_TEST_HTTP1_SIZE] = { 0 };
+	(void) snprintf (
+		head, sizeof (head), SERVER_TEST_HTTP1_HEAD_FORMAT,
+		"/pieces/sum", (size_t) SERVER_TEST_HTTP1_BODY, expect ? server_test_http1_expect : ""
+	);
+
+	char buffer[SERVER_TEST_HTTP1_SIZE] = { 0 };
+	size_t used = 0;
+
+	const int fd = raw_connect (port);
+	raw_send (fd, head, strlen (head));
+
+	if (expect) {
+		test_check (
+			server_test_http1_receive (fd, buffer, &used, server_test_http1_continue),
+			"the 100 Continue did not arrive before the body"
+		);
+	}
+
+	const size_t piece = SERVER_TEST_HTTP1_BODY / SERVER_TEST_HTTP1_BODY_PIECES;
+	for (size_t offset = 0; offset < SERVER_TEST_HTTP1_BODY; offset += piece) {
+		const size_t left = SERVER_TEST_HTTP1_BODY - offset;
+
+		raw_send (fd, body + offset, (left < piece) ? left : piece);
+
+		(void) nanosleep (&interval, NULL);
+	}
+
+	test_check (server_test_http1_receive (fd, buffer, &used, NULL), "the connection did not end");
+
+	(void) close (fd);
+
+	if (!strstr (buffer, expected)) (void) fprintf (stderr, "the response of HTTP/1.1 was:\n%s\n", buffer);
+	test_check_ptr (strstr (buffer, server_test_http1_ok));
+	test_check_ptr (strstr (buffer, expected));
+
+	free (body);
+
+}
+
+// sends the bytes of some requests of HTTP/1.1 and reads until their connection ends
+static void server_test_http1_exchange (const u16 port, const char *request, char *buffer) {
+
+	size_t used = 0;
+	buffer[0] = '\0';
+
+	const int fd = raw_connect (port);
+	raw_send (fd, request, strlen (request));
+
+	test_check (server_test_http1_receive (fd, buffer, &used, NULL), "the connection did not end");
+
+	(void) close (fd);
+
+}
+
+// the body of a request of HTTP/1.1 read by pieces: one that arrives after its headers, with and without
+// Expect; a request that follows it in the same bytes, in the connection that is kept; a chunked one over the
+// limit of its endpoint; and a handler that answers before the end of the body, that closes its connection
+static void test_server_body_pieces_http1 (void) {
+
+	// a cerver whose connections have a thread only keeps them when it is told to
+	ServerTest *server = server_test_create (NULL, NULL);
+	http_cerver_set_keep_alive (server->http_cerver, true);
+	server_test_run (server);
+
+	__atomic_store_n (&server_pieces_failed, 0, __ATOMIC_SEQ_CST);
+
+	server_test_http1_body_pieces (server->port, false);
+	server_test_http1_body_pieces (server->port, true);
+
+	char buffer[SERVER_TEST_HTTP1_SIZE];
+
+	server_test_http1_exchange (server->port, server_test_http1_pipelined, buffer);
+	if (server_test_count (buffer, server_test_http1_ok) != 2) (void) fprintf (stderr, "the responses of HTTP/1.1 were:\n%s\n", buffer);
+	test_check_unsigned_eq (server_test_count (buffer, server_test_http1_ok), 2, "the request that followed was not answered");
+	test_check_ptr (strstr (buffer, server_test_http1_pieces_plain));
+	test_check_ptr (strstr (buffer, server_test_json));
+
+	test_check_unsigned_eq (__atomic_load_n (&server_pieces_failed, __ATOMIC_SEQ_CST), 0, NULL);
+
+	// a chunk of 2048 bytes for an endpoint that takes 1000
+	char *over = (char *) calloc (SERVER_TEST_HTTP1_SIZE, sizeof (char));
+	test_check_ptr (over);
+
+	size_t length = (size_t) snprintf (over, SERVER_TEST_HTTP1_SIZE, "%s%s", server_test_http1_over, server_test_http1_chunk_head);
+	(void) memset (over + length, 'v', SERVER_TEST_HTTP1_CHUNK);
+	length += SERVER_TEST_HTTP1_CHUNK;
+	(void) snprintf (over + length, SERVER_TEST_HTTP1_SIZE - length, "%s", server_test_http1_chunk_end);
+
+	server_test_http1_exchange (server->port, over, buffer);
+	test_check_ptr (strstr (buffer, server_test_http1_too_large));
+	test_check_unsigned_eq (test_wait_counter (&server_pieces_failed, 1, TEST_WAIT_SECONDS), 1, NULL);
+
+	free (over);
+
+	server_test_http1_exchange (server->port, server_test_http1_first, buffer);
+	test_check_ptr (strstr (buffer, server_test_http1_ok));
+	test_check_ptr (strstr (buffer, server_test_http1_close));
+	test_check_ptr (strstr (buffer, server_test_http1_first_body));
+
+	server_test_stop (server);
+
+}
+
 // the handler of an endpoint reads the body of its request by pieces while it arrives: a body larger than the
 // window of its stream arrives whole, because what the handler reads goes back to the window; its trailers are
 // there after its end; and a body over the limit of its endpoint is answered with a 413 by cerver
@@ -3792,6 +4001,7 @@ void http2_tests_server (void) {
 	test_run (test_server_table_size);
 	test_run (test_server_request_trailers);
 	test_run (test_server_body_pieces);
+	test_run (test_server_body_pieces_http1);
 	test_run (test_server_trailers);
 	test_run (test_server_client_gone);
 	test_run (test_server_tunnel_settings);
