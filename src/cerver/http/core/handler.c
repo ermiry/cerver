@@ -2816,8 +2816,11 @@ static void http_receive_handle_streamed (
 
 	http_receive->unparsed = source->length - source->position;
 
-	// a body that its handler did not read to its end leaves bytes that are not a request: the connection is
-	// closed, after reading for a while what its client is still sending
+	// a body that its handler did not read to its end leaves bytes that are not a request, whatever the handler
+	// answered with (a response that it compiled, a 304): the connection is closed, after reading for a while
+	// what its client is still sending
+	if (!source->ended) http_receive->keep_alive = false;
+
 	if (!http_receive_keeps_connection (http_receive)) http_receive_close (http_receive, !source->ended);
 
 }

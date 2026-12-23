@@ -1766,6 +1766,12 @@ static void http_response_extra_common (
 	const HttpReceive *http_receive, HttpResponseMessage *message
 ) {
 
+	// the handler answers before it read the body of its request to its end: what is left of the body in the
+	// connection of HTTP/1.1 is not a request, so the connection is closed after the response, that says it
+	if (http_receive->source.dispatched && !http_receive->source.ended) {
+		((HttpReceive *) http_receive)->keep_alive = false;
+	}
+
 	http_response_extra_connection (http_receive, message);
 
 	http_response_extra_date (http_receive, message);
@@ -2599,12 +2605,6 @@ static void http_response_message_extra (
 
 	// the connection is closed after it anyway, so the response says it with its Connection header
 	if (http_response_message_ends_with_close (http_receive, message, options)) {
-		((HttpReceive *) http_receive)->keep_alive = false;
-	}
-
-	// the handler answers before it read the body of its request to its end: what is left of the body in the
-	// connection of HTTP/1.1 is not a request, so the connection is closed after the response
-	if (http_receive->source.dispatched && !http_receive->source.ended) {
 		((HttpReceive *) http_receive)->keep_alive = false;
 	}
 
