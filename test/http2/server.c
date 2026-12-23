@@ -3237,6 +3237,11 @@ static void test_server_tunnel_refused (void) {
 	http2_client_response_init (&response, 3);
 	test_check (http2_client_collect (&client, &response, 1, HTTP2_TEST_CLIENT_TIMEOUT), "the response did not arrive");
 	test_check (response.ended || response.reset, "the stream without a WebSocket did not end");
+
+	// the response is complete and the client did not end its side: the rest of its request is not wanted
+	// (RFC 9113 section 8.1), and the stream leaves its place
+	if (!response.reset) http2_client_expect_reset (&client, 3, HTTP2_ERROR_NO_ERROR);
+
 	http2_client_response_end (&response);
 
 	test_check_unsigned_eq (__atomic_load_n (&server_tunnel_opens, __ATOMIC_SEQ_CST), 0, "a WebSocket opened");
