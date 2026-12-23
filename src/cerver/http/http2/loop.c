@@ -1100,12 +1100,27 @@ static void http2_loop_job_dropped (void *stream_ptr) {
 
 }
 
+static bool http2_loop_has_lane (const EventLoop *loop, const unsigned int lane) {
+
+	return (lane < loop->n_lanes) && loop->lanes[lane].dispatcher;
+
+}
+
+// the job of a request runs in the pool that its endpoint or one of its groups chose; the default one runs the ones
+// without an endpoint, and the ones of a pool that the loop has no lane for
 static void http2_loop_pool_select (Http2Stream *stream) {
 
 	const HttpCerver *http_cerver = stream->connection->http_cerver;
+	const HttpEndpoint *endpoint = stream->receive->endpoint;
 
-	stream->pool = http_cerver->n_pools ? http_cerver->pools[EVENT_LOOP_LANE_DEFAULT] : NULL;
-	stream->lane = EVENT_LOOP_LANE_DEFAULT;
+	struct HttpPool *pool = endpoint ? endpoint->resolved.pool : NULL;
+
+	if (!pool || !http2_loop_has_lane (stream->connection->loop, pool->index)) {
+		pool = http_cerver->n_pools ? http_cerver->pools[EVENT_LOOP_LANE_DEFAULT] : NULL;
+	}
+
+	stream->pool = pool;
+	stream->lane = pool ? pool->index : EVENT_LOOP_LANE_DEFAULT;
 
 }
 
