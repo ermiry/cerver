@@ -3,6 +3,79 @@
 The changes of each version that can break code, binaries or peers built with the version before it, the newest first.
 Unlike `CHANGELOG.md`, which only has the current version, every entry stays here.
 
+## 3.0b-20 (from 3.0b-19)
+
+The rest of the 1.9.6 of the core, the listeners of a cerver in its event loops and the routes that are served in only
+one of them. A cerver without listeners and without routes of a listener works as before. What changes for code of
+the 3.0b-19:
+
+- **`Cerver` and `Connection` have new fields at their end** (`listeners`, `n_listeners`, `listening_port` and
+  `accepted_connections`; `listener`), as in the 1.9.6: the offsets of the others do not change, their sizes do, so a
+  binary that allocates or embeds them, and a binding with their layouts, has to be built again.
+- **A cerver can listen in more than one address:** `cerver_listener_add ()`, before `cerver_start ()` and only with
+  TCP; `cerver_get_n_listeners ()`, `cerver_listener_get_port ()`, `cerver_listener_get_accepted ()` and
+  `connection_get_listener ()`, the ones of the 1.9.6, and `cerver_http_context_listener ()` for the listener of a
+  request. With them the start is all or nothing: a listener that can not be opened keeps the cerver from starting.
+- **In a cerver with more than one event loop, or with one for each processor (the default of a web cerver, also in a
+  machine with only one), each loop opens its own socket in the address of every listener,** and the kernel shares the
+  connections of a port among them: the sockets of the listeners that were added have `SO_REUSEPORT` then, like the
+  main one, also when the cerver did not ask for it with `cerver_set_reusable_port ()`; in the 1.9.6 they only have it
+  with that setter. With it two listeners can bind addresses that overlap in the same port. The cerver logs that it is
+  ready once for each listener, with its port.
+- **At the limit of connections of the cerver the listeners take turns in each event loop:** when places are
+  freed, the socket that a loop asks first is another one each time that the limit stopped its sockets.
+- **The report that a client gets has the port of the cerver** (`Cerver::port`, the one of its main listener), also
+  when it connected to another listener; it is 0 for a cerver that asked for any port.
+- **A cerver with the port 0 logs the port that the kernel gave it,** and `Cerver::address` has it; `Cerver::port`
+  keeps the 0.
+- **`files_sanitize_filename ()` and `files_sanitize_complete_filename ()` take a linear time,** with the same
+  results.
+- **The routes of a listener:** `cerver_http_group_set_listener ()` and `cerver_http_endpoint_set_listener ()` serve
+  the endpoints of a group, or one endpoint, only in one listener of the cerver; by default they are served in all,
+  as before. An id that no listener of the cerver has when the routes are compiled is an error of the routes: the
+  cerver does not start. The error is kept, like every error of the routes: the listeners are added before a call of
+  `cerver_http_routes_compile ()`.
+- **In any other listener those routes do not exist,** and they are not answered with the catch all handler (only a
+  request without memory for its params is, because its path is not matched with the routes): a
+  param or a wildcard behind them that the listener serves answers; if not, an OPTIONS is answered with 204 and any
+  other method with 405 (with cerver_http_set_method_not_allowed ()) when the listener serves another method of the
+  path; and anything else with the 404 of the not found handler (cerver_http_set_not_found_route ()), before the
+  authentication of the endpoint and counted with the unhandled requests.
+- **The Allow header, the CORS preflights and `cerver_http_context_allow ()` are of the listener of the request:**
+  they only have the methods of the endpoints that it serves, and a preflight for a method of another listener is
+  answered like the one of a method that nobody registered, with the origins of the cerver and never with the ones
+  of that endpoint. In a cerver without routes of a listener they do not change.
+- **With static paths, the file of a path is not served in a listener that does not serve the endpoint without
+  params of that path and of the method of the request** (a GET of "/report.json" of another listener is answered as
+  above, also when the file exists; its HEAD too, without an endpoint of its own). An endpoint of another method
+  does not hide the file, and neither does a param or a wildcard of another listener, nor a literal after a param.
+- **The access log of a request that was looked for as a file and answered without one has its url:** it had the
+  served file, that was NULL.
+- **The Location of the redirect of a trailing slash is allocated with the size of its url and its query.** When it can
+  not be allocated, or it does not fit in the 16 KiB of the headers of a response (only with a larger
+  cerver_http_set_max_url_size ()), the request is answered with 500.
+- **The json of the routes has `"listener"`** in the endpoints that are served in only one, and the print of the
+  routes a `Listener:` line in the paths that have one.
+- **New symbols:** the ones of the 1.9.6 (`cerver_listener_add ()`, `cerver_get_n_listeners ()`,
+  `cerver_listener_get_port ()`, `cerver_listener_get_accepted ()`, `connection_get_listener ()`),
+  `cerver_http_group_set_listener ()`, `cerver_http_endpoint_set_listener ()`, `cerver_http_context_listener ()`
+  and the private `cerver_http_endpoint_is_served ()`, `http_tree_match_listener ()` and
+  `http_receive_get_listener ()`, that the tests call. None was removed. The private `event_loop_listen ()` and
+  `event_loop_adopt ()` take the listener of their socket as a new last argument.
+  `HTTP_ROUTE_SETTING_LISTENER` is the bit 22 of the settings of a route, and `HTTP_RECEIVE_DISPATCH_NOT_FOUND` the
+  value 8 of the dispatches (`HTTP_RECEIVE_DISPATCH_MAX` is 9).
+
+For code that moves between this line and the one of HTTP (2.0b-83), that has the same routes of a listener:
+
+| 2.0b-83 | 3.0b-20 |
+|---|---|
+| `http_group_set_listener ()` | `cerver_http_group_set_listener ()` |
+| no setter for one route | `cerver_http_endpoint_set_listener ()` |
+| `http_tree_match_listener ()` with `hidden` | the same with `hidden` and `literal`, the skipped node of a path without params |
+| `HTTP_ROUTE_SETTING_LISTENER` is `1 << 10` | it is `1 << 22` (the bit 10 is the one of the pool) |
+| `HTTP_RECEIVE_DISPATCH_NOT_FOUND` is 6 | it is 8 (6 and 7 are the health and the ready routes) |
+| a file that exists is served in every listener | the file of a GET without params of another listener is not served |
+
 ## 3.0b-19 (from 3.0b-18)
 
 The drain of a cerver has one deadline, a loop that comes back late looks at its backend before its timers, and the
