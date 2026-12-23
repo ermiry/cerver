@@ -13,6 +13,8 @@ extern void http2_tests_stream (void);
 
 extern void http2_tests_headers (void);
 
+extern void http2_tests_request (void);
+
 /*** server ***/
 
 extern void http2_tests_server (void);

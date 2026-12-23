@@ -139,7 +139,7 @@ typedef struct Http2Request {
  * @param[in] length the number of bytes
  * @return true when they were added, false without memory
  */
-CERVER_HIDDEN bool http2_request_buffer_append (
+CERVER_PRIVATE bool http2_request_buffer_append (
 	Http2RequestBuffer *buffer, const char *bytes, const size_t length
 );
 
@@ -150,7 +150,7 @@ CERVER_HIDDEN bool http2_request_buffer_append (
  * @param[in] error the error
  * @return the name of its row in #HTTP2_REQUEST_ERROR_MAP, or "Undefined"; a static string
  */
-CERVER_HIDDEN const char *http2_request_error_to_string (const Http2RequestError error);
+CERVER_PRIVATE const char *http2_request_error_to_string (const Http2RequestError error);
 
 /**
  * @internal
@@ -160,7 +160,7 @@ CERVER_HIDDEN const char *http2_request_error_to_string (const Http2RequestError
  * @param[in,out] receive the receive of the stream, with its request created
  * @param[in] max_head_size the bytes that the names and the values of the head can have, 0 is no limit
  */
-CERVER_HIDDEN void http2_request_init (
+CERVER_PRIVATE void http2_request_init (
 	Http2Request *request, HttpReceive *receive, const size_t max_head_size
 );
 
@@ -170,7 +170,7 @@ CERVER_HIDDEN void http2_request_init (
  *
  * @param[in,out] request the request
  */
-CERVER_HIDDEN void http2_request_release (Http2Request *request);
+CERVER_PRIVATE void http2_request_release (Http2Request *request);
 
 /**
  * @internal
@@ -183,7 +183,7 @@ CERVER_HIDDEN void http2_request_release (Http2Request *request);
  * @return #HTTP2_REQUEST_ERROR_NONE, or what the request could not take; a field that a limit of the cerver
  * rejects is not an error, it sets the verdict of the request
  */
-CERVER_HIDDEN Http2RequestError http2_request_field (Http2Request *request, const Http2HpackField *field);
+CERVER_PRIVATE Http2RequestError http2_request_field (Http2Request *request, const Http2HpackField *field);
 
 /**
  * @internal
@@ -195,7 +195,7 @@ CERVER_HIDDEN Http2RequestError http2_request_field (Http2Request *request, cons
  * @param[in] end_stream the head ends its stream: the request has no data
  * @return #HTTP2_REQUEST_ERROR_NONE, or what the request could not take
  */
-CERVER_HIDDEN Http2RequestError http2_request_head_end (Http2Request *request, const bool end_stream);
+CERVER_PRIVATE Http2RequestError http2_request_head_end (Http2Request *request, const bool end_stream);
 
 /**
  * @internal
@@ -205,7 +205,7 @@ CERVER_HIDDEN Http2RequestError http2_request_head_end (Http2Request *request, c
  * @param[in] length the bytes
  * @return #HTTP2_REQUEST_ERROR_NONE, or #HTTP2_REQUEST_ERROR_LENGTH for more bytes than the content-length
  */
-CERVER_HIDDEN Http2RequestError http2_request_data (Http2Request *request, const size_t length);
+CERVER_PRIVATE Http2RequestError http2_request_data (Http2Request *request, const size_t length);
 
 /**
  * @internal
@@ -214,7 +214,7 @@ CERVER_HIDDEN Http2RequestError http2_request_data (Http2Request *request, const
  * @param[in,out] request the request
  * @return #HTTP2_REQUEST_ERROR_NONE, or #HTTP2_REQUEST_ERROR_LENGTH for less bytes than the content-length
  */
-CERVER_HIDDEN Http2RequestError http2_request_end (Http2Request *request);
+CERVER_PRIVATE Http2RequestError http2_request_end (Http2Request *request);
 
 #ifdef __cplusplus
 }

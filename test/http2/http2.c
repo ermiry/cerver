@@ -27,6 +27,8 @@ int main (int argc, char **argv) {
 
 	http2_tests_headers ();
 
+	http2_tests_request ();
+
 	http2_tests_server ();
 
 	(void) printf ("\nDone with HTTP/2 tests!\n\n");
