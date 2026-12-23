@@ -25,7 +25,8 @@
  *
  * @warning Only a cerver with CERVER_HANDLER_TYPE_THREADS serves HTTP/2: with CERVER_HANDLER_TYPE_EVENTS the cerver
  * does not start.
- * The body of a request has the limit of its endpoint, like in HTTP/1.1 (http_endpoint_set_max_body_size ()); a
+ *
+ * @warning The body of a request has the limit of its endpoint, like in HTTP/1.1 (http_endpoint_set_max_body_size ()); a
  * larger one is answered with 413. A body that is kept in memory for its handler takes 2^24 bytes at most, whatever
  * the limit of its endpoint: a handler that reads the body by pieces (http_endpoint_set_body_streaming ()) takes a
  * larger one, without keeping it. The parts of an upload are kept in memory until the request ends, and then

@@ -358,10 +358,6 @@ static void http_web_socket_response_part (
 
 }
 
-// sends the 101, it never has a Content-Length nor a Connection: close:
-// the headers of the handshake, the ones that on_upgrade () added (each one is already its line)
-// and the empty line
-// returns 0 on success, 1 on error
 // adds the fields of a list to another one
 // returns 0 on success, 1 when the list is full
 static u8 http_web_socket_fields_add_list (HttpHeaders *fields, const HttpHeaders *headers) {
@@ -438,6 +434,10 @@ static u8 http_receive_web_socket_switch_stream (
 
 }
 
+// sends the 101, it never has a Content-Length nor a Connection: close:
+// the headers of the handshake, the ones that on_upgrade () added (each one is already its line)
+// and the empty line
+// returns 0 on success, 1 on error
 static u8 http_receive_web_socket_switch (
 	HttpReceive *http_receive, const HttpWebSocketHandshake *handshake,
 	const HttpHeaders *headers
