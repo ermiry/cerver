@@ -69,7 +69,8 @@ static void echo_on_message (
 }
 
 static const CerverHttpWebSocketHandlers echo_handlers = {
-	NULL, NULL, echo_on_message, NULL, NULL, NULL, NULL, NULL
+	NULL, NULL, echo_on_message, NULL, NULL, NULL, NULL, NULL,
+	NULL
 };
 
 #pragma endregion
@@ -124,8 +125,11 @@ static void chat_say (CerverHttpWebSocket *web_socket, const ChatMember *member,
 	char text[WEBSOCKET_TEXT_SIZE];
 	const int written = snprintf (text, WEBSOCKET_TEXT_SIZE, "%lu: %s", cerver_http_web_socket_get_id (web_socket), message);
 
-	(void) http_cerver_web_socket_broadcast (
-		cerver_http_web_socket_get_http_cerver (web_socket), member->room, web_socket,
+	// the connections of the room but the sender: each one takes the text in its own queue, none is waited for
+	CerverHttpWebSocketTarget target = { member->room, NULL, web_socket };
+
+	(void) cerver_http_web_socket_broadcast (
+		cerver_http_web_socket_get_http (web_socket), &target,
 		CERVER_HTTP_WEB_SOCKET_OPCODE_TEXT, text, chat_text_length (written)
 	);
 
@@ -162,7 +166,8 @@ static void chat_on_close (CerverHttpWebSocket *web_socket, u16 code, const char
 }
 
 static const CerverHttpWebSocketHandlers chat_handlers = {
-	NULL, chat_on_open, chat_on_message, NULL, NULL, NULL, chat_on_close, NULL
+	NULL, chat_on_open, chat_on_message, NULL, NULL, NULL, chat_on_close, NULL,
+	NULL
 };
 
 #pragma endregion
@@ -191,7 +196,8 @@ static void private_on_open (CerverHttpWebSocket *web_socket) {
 }
 
 static const CerverHttpWebSocketHandlers private_handlers = {
-	private_on_upgrade, private_on_open, echo_on_message, NULL, NULL, NULL, NULL, NULL
+	private_on_upgrade, private_on_open, echo_on_message, NULL, NULL, NULL, NULL, NULL,
+	NULL
 };
 
 #pragma endregion
@@ -216,7 +222,7 @@ static void websocket_routes (CerverHttp *http_cerver) {
 	CerverHttpGroup *ws = cerver_http_group_create (http_cerver, "ws");
 
 	CerverHttpEndpoint *echo = cerver_http_group_web_socket_add (ws, "echo", &echo_handlers);
-	cerver_http_endpoint_set_web_socket_compression (echo, true);
+	cerver_http_web_socket_settings_set_compression (cerver_http_endpoint_get_web_socket_settings (echo), true);
 
 	(void) cerver_http_group_web_socket_add (ws, "chat", &chat_handlers);
 
