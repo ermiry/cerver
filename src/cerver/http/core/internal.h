@@ -260,7 +260,7 @@ struct KeyValuePair;
  * @param[in] first the first character of the query
  * @param[in] last the character after the last one of the query
  * @param[out] n_pairs the pairs
- * @return the pairs, NULL without them or without memory
+ * @return the pairs, also when there are none; NULL when one of them could not be allocated
  * @since 2.1b-19
  */
 CERVER_HIDDEN struct KeyValuePair *http_query_pairs_arena (

@@ -1047,14 +1047,20 @@ static KeyValuePair *http_query_pairs_decoded (
 }
 
 // parses the query of the request into its query params
-static void http_receive_parse_query (HttpRequest *request) {
+// returns 0 on success, 1 if they could not be allocated
+static u8 http_receive_parse_query (HttpRequest *request) {
 
 	request->query_pairs = http_query_pairs_decoded (request, request->query, &request->n_query_pairs);
+
+	return request->query_pairs ? 0 : 1;
 
 }
 
 // a x-www-form-urlencoded body is parsed into the request's body values
-static void http_receive_parse_body_values (HttpRequest *request) {
+// returns 0 on success, 1 if they could not be allocated
+static u8 http_receive_parse_body_values (HttpRequest *request) {
+
+	u8 retval = 0;
 
 	const String *content_type = request->headers[HTTP_HEADER_CONTENT_TYPE];
 	if (
@@ -1062,7 +1068,18 @@ static void http_receive_parse_body_values (HttpRequest *request) {
 		&& !strncmp (form_urlencoded_value, content_type->str, form_urlencoded_value_len)
 	) {
 		request->body_pairs = http_query_pairs_decoded (request, request->body, &request->n_body_pairs);
+		if (!request->body_pairs) retval = 1;
 	}
+
+	return retval;
+
+}
+
+// returns 0 when the request has all the values of its query and its body
+static u8 http_receive_parse_values (HttpRequest *request) {
+
+	return (request->query && http_receive_parse_query (request))
+		|| (request->body && http_receive_parse_body_values (request));
 
 }
 
@@ -1114,9 +1131,14 @@ static void http_receive_handle_match (
 	const HttpEndpoint *endpoint
 ) {
 
-	if (request->query) http_receive_parse_query (request);
+	// the handler never gets a request without some of its values
+	if (http_receive_parse_values (request)) {
+		// its files are removed with it, no handler got them
+		request->keep_files = false;
 
-	if (request->body) http_receive_parse_body_values (request);
+		(void) http_response_send (server_error, http_receive);
+		return;
+	}
 
 	switch (endpoint->resolved.modifier) {
 		case HTTP_ROUTE_MODIFIER_WEB_SOCKET:
@@ -1491,7 +1513,8 @@ static bool http_receive_select_own (HttpReceive *http_receive) {
 }
 
 // selects how the request will be answered with the routes tree
-static void http_receive_select_tree (HttpReceive *http_receive) {
+// returns 0 on success, 1 without memory for the params of its route
+static u8 http_receive_select_tree (HttpReceive *http_receive) {
 
 	HttpRequest *request = http_receive->request;
 	const HttpTree *tree = http_receive->http_cerver->tree;
@@ -1503,11 +1526,12 @@ static void http_receive_select_tree (HttpReceive *http_receive) {
 	HttpRequestParam *params = arena ? (HttpRequestParam *) arena_alloc (
 		arena, tree->max_params * sizeof (HttpRequestParam)
 	) : NULL;
+	if (!params) return 1;
 
 	bool redirect = false;
 	bool hidden = false;
 	HttpRouteMatch match = { NULL, 0 };
-	if (params && http_receive_select_node (tree, request, listener, params, &match, &redirect, &hidden)) {
+	if (http_receive_select_node (tree, request, listener, params, &match, &redirect, &hidden)) {
 		http_receive->node = match.node;
 
 		if (redirect) {
@@ -1525,12 +1549,15 @@ static void http_receive_select_tree (HttpReceive *http_receive) {
 
 	else if (hidden) http_receive->dispatch = HTTP_RECEIVE_DISPATCH_NOT_FOUND;
 
+	return 0;
+
 }
 
 // selects how the request will be answered: by cerver, or with the routes tree
-static void http_receive_select (HttpReceive *http_receive) {
+// returns 0 on success, 1 without memory
+static u8 http_receive_select (HttpReceive *http_receive) {
 
-	if (!http_receive_select_own (http_receive)) http_receive_select_tree (http_receive);
+	return http_receive_select_own (http_receive) ? 0 : http_receive_select_tree (http_receive);
 
 }
 
@@ -1864,7 +1891,7 @@ HttpReceiveVerdict http_receive_head_select (HttpReceive *http_receive) {
 	// the redirect is the answer of the thread that handles the request, like every other one of a verdict
 	if (http_receive_select_https (http_receive)) return HTTP_RECEIVE_VERDICT_REDIRECT;
 
-	http_receive_select (http_receive);
+	if (http_receive_select (http_receive)) return HTTP_RECEIVE_VERDICT_FAILED;
 
 	const HttpEndpoint *endpoint = http_receive->endpoint;
 

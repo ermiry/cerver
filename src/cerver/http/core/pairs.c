@@ -288,6 +288,9 @@ typedef struct HttpQueryArena {
 	size_t n_pairs;
 	size_t size;
 
+	// one of the pairs could not be allocated
+	bool failed;
+
 } HttpQueryArena;
 
 // the pieces of a query, one more than its '&'
@@ -324,6 +327,7 @@ static void http_query_arena_insert (
 		pair->value = http_query_arena_piece (query->arena, value_first, value_after);
 
 		if (pair->key && pair->value) query->n_pairs += 1;
+		else query->failed = true;
 	}
 
 }
@@ -340,14 +344,16 @@ KeyValuePair *http_query_pairs_arena (
 		const size_t size = http_query_pieces_count (first, last);
 
 		HttpQueryArena query = {
-			arena, (KeyValuePair *) arena_alloc (arena, size * sizeof (KeyValuePair)), 0, size
+			arena, (KeyValuePair *) arena_alloc (arena, size * sizeof (KeyValuePair)), 0, size, false
 		};
 
 		if (query.pairs) {
 			http_query_split (first, last, http_query_arena_insert, &query);
 
-			pairs = query.pairs;
-			*n_pairs = query.n_pairs;
+			if (!query.failed) {
+				pairs = query.pairs;
+				*n_pairs = query.n_pairs;
+			}
 		}
 	}
 
@@ -381,6 +387,12 @@ DoubleList *http_query_pairs_list (const KeyValuePair *pairs, const size_t n_pai
 			const String *value = pairs[idx].value;
 
 			http_query_pairs_insert (list, key->str, key->str + key->len, value->str, value->str + value->len);
+		}
+
+		// a list without one of the pairs is not returned
+		if (dlist_size (list) != n_pairs) {
+			dlist_delete (list);
+			list = NULL;
 		}
 	}
 
