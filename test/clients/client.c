@@ -1118,7 +1118,11 @@ static void client_test_left (const bool http2) {
 		test_check_unsigned_eq (test_wait_counter (&left.left, 1, TEST_WAIT_SECONDS * test_time_scale ()), 1, NULL);
 	}
 
-	test_check_unsigned_eq (__atomic_load_n (&left.answered, __ATOMIC_SEQ_CST), CLIENT_TEST_LEFT_CONNECTIONS, NULL);
+	// the server counts a connection after it sent its response, that its client can already have
+	test_check_unsigned_eq (
+		test_wait_counter (&left.answered, CLIENT_TEST_LEFT_CONNECTIONS, TEST_WAIT_SECONDS * test_time_scale ()),
+		CLIENT_TEST_LEFT_CONNECTIONS, NULL
+	);
 
 	http_request_client_delete (client);
 
