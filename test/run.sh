@@ -71,6 +71,8 @@ fi
 
 run_backends ./test/bin/http
 
+run_backends ./test/bin/http2
+
 run_backends ./test/bin/websockets
 
 run ./test/bin/compression
