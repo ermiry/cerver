@@ -783,6 +783,9 @@ static CerverHandlerError cerver_client_packet_handler (
 				packet->cerver,
 				NULL, NULL
 			);
+
+			// the connection was deleted with its client, so the rest of its buffer is not handled
+			error = CERVER_HANDLER_ERROR_DROPPED;
 		} break;
 
 		default: {
