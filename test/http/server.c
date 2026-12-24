@@ -85,13 +85,6 @@
 #define SERVER_TEST_POLL_TIMEOUT			256
 
 #define SERVER_TEST_HEADERS_TIMEOUT			1
-
-// the bytes of the size of a chunk that a client sends one by one, and the milliseconds between them: all of them take
-// several times the timeout of the request
-#define SERVER_TEST_PIECES_DRIPS			(1 << 5)
-#define SERVER_TEST_PIECES_DRIP				(1 << 7)
-#define SERVER_TEST_PIECE_SIZE				(1 << 10)
-#define SERVER_TEST_PIECES_TEXT_SIZE		(1 << 7)
 #define SERVER_TEST_REQUEST_TIMEOUT			2
 #define SERVER_TEST_SEND_TIMEOUT			1
 #define SERVER_TEST_DRAIN_TIMEOUT			8
@@ -180,6 +173,19 @@
 // the requests that a cerver with two event loops gets: both loops accept some of them
 #define SERVER_TEST_LOOPS_REQUESTS			(1 << 6)
 
+// what the handler that reads a body by pieces asks for each time, and the bytes of the largest body
+#define SERVER_TEST_PIECE_SIZE				1000
+#define SERVER_TEST_PIECES_BODY_SIZE		(1 << 20)
+#define SERVER_TEST_PIECES_TEXT_SIZE		(1 << 7)
+
+// the bytes of the size of a chunk that a client sends one by one, and the milliseconds between them:
+// all of them take four times the timeout of a request
+#define SERVER_TEST_PIECES_DRIPS			(1 << 5)
+#define SERVER_TEST_PIECES_DRIP				(1 << 7)
+
+// the clients that leave before the end of their body, more than the threads of the server
+#define SERVER_TEST_PIECES_CLIENTS			(1 << 5)
+
 #define SERVER_TEST_UPLOADS_PATH			"/tmp/cerver-server-uploads"
 #define SERVER_TEST_UPLOADS_MODE			0755
 
@@ -243,14 +249,6 @@ static const char *oversized_request = {
 	"Host: localhost\r\n"
 	"Content-Length: 1073741824\r\n"
 	"\r\n"
-};
-
-static const char *whole_request = {
-	"POST /pieces/read HTTP/1.1\r\n"
-	"Host: localhost\r\n"
-	"Content-Length: 5\r\n"
-	"\r\n"
-	"short"
 };
 
 static const char *unread_request = {
@@ -833,6 +831,9 @@ typedef struct ServerTestOptions {
 	unsigned int io_threads;
 	unsigned int max_connections;
 
+	// the connections are kept for more requests
+	bool keep_alive;
+
 } ServerTestOptions;
 
 typedef struct ServerTest {
@@ -862,7 +863,8 @@ static ServerTestOptions server_test_options_default (void) {
 		0,
 		NULL, 0,
 		false,
-		SERVER_TEST_DEFAULT_WAIT_TIMEOUT, 0, 0
+		SERVER_TEST_DEFAULT_WAIT_TIMEOUT, 0, 0,
+		false
 	};
 
 	return options;
@@ -1009,21 +1011,33 @@ static void server_test_upload_handler (
 
 }
 
-// POST /pieces/read, reads the body of its request by pieces and answers its bytes and the errno that ended it
+// reads the body of its request by pieces and answers what it read: its bytes, their sum, the errno that ended it
+// and whether the request has the trailer that the clients send
 static void server_test_pieces_handler (
 	const HttpReceive *http_receive, const HttpRequest *request
 ) {
 
 	char piece[SERVER_TEST_PIECE_SIZE];
+
 	size_t total = 0;
+	unsigned long sum = 0;
 
 	ssize_t bytes = 0;
-	while ((bytes = http_request_body_read ((HttpRequest *) request, piece, sizeof (piece))) > 0) total += (size_t) bytes;
+	while ((bytes = http_request_body_read ((HttpRequest *) request, piece, sizeof (piece))) > 0) {
+		total += (size_t) bytes;
+
+		for (ssize_t idx = 0; idx < bytes; idx++) sum += (unsigned char) piece[idx];
+	}
 
 	const int error = (bytes < 0) ? errno : 0;
 
+	size_t length = 0;
+	const bool trailer = http_request_get_trailer (request, "X-Checksum", &length) ? true : false;
+
 	char text[SERVER_TEST_PIECES_TEXT_SIZE];
-	(void) snprintf (text, sizeof (text), "read %zu %s", total, (error == ETIMEDOUT) ? "timed out" : strerror (error));
+	(void) snprintf (
+		text, sizeof (text), "read %zu sum %lu error %d trailer %d end", total, sum, error, trailer ? 1 : 0
+	);
 
 	(void) http_response_render_text (http_receive, HTTP_STATUS_OK, text, strlen (text));
 
@@ -1040,7 +1054,33 @@ static void server_test_unread_handler (
 
 }
 
+static void server_test_pieces_routes (HttpCerver *http_cerver) {
+
+	HttpGroup *pieces = http_cerver_group_create (http_cerver, "pieces");
+	http_group_set_body_streaming (pieces, true);
+
+	HttpEndpoint *sum = http_group_post (pieces, "sum", server_test_pieces_handler);
+	test_check_ptr (sum);
+	http_endpoint_set_max_body_size (sum, SERVER_TEST_PIECES_BODY_SIZE);
+
+	HttpEndpoint *limited = http_group_post (pieces, "limited", server_test_pieces_handler);
+	test_check_ptr (limited);
+	http_endpoint_set_max_body_size (limited, SERVER_TEST_LIMITED_BODY_SIZE);
+
+	HttpEndpoint *unread = http_group_post (pieces, "unread", server_test_unread_handler);
+	test_check_ptr (unread);
+	http_endpoint_set_max_body_size (unread, SERVER_TEST_PIECES_BODY_SIZE);
+
+	HttpEndpoint *secure = http_group_post (pieces, "secure", server_test_pieces_handler);
+	test_check_ptr (secure);
+	http_endpoint_set_auth (secure, HTTP_ROUTE_AUTH_TYPE_CUSTOM);
+	http_endpoint_set_authentication_handler (secure, server_test_authentication);
+
+}
+
 static void server_test_routes (HttpCerver *http_cerver) {
+
+	server_test_pieces_routes (http_cerver);
 
 	HttpRoute *ok_route = http_route_create (REQUEST_METHOD_GET, "ok", server_test_ok_handler);
 	http_cerver_route_register (http_cerver, ok_route);
@@ -1050,11 +1090,6 @@ static void server_test_routes (HttpCerver *http_cerver) {
 	http_group_set_authentication_handler (secure, server_test_authentication);
 	test_check_ptr (http_group_get (secure, "ok", server_test_secure_handler));
 	test_check_ptr (http_group_post (secure, "echo", server_test_echo_handler));
-
-	HttpGroup *pieces = http_cerver_group_create (http_cerver, "pieces");
-	http_group_set_body_streaming (pieces, true);
-	test_check_ptr (http_group_post (pieces, "read", server_test_pieces_handler));
-	test_check_ptr (http_group_post (pieces, "unread", server_test_unread_handler));
 
 	HttpGroup *files = http_cerver_group_create (http_cerver, "files");
 	HttpEndpoint *upload = http_group_post (files, "upload", server_test_upload_handler);
@@ -1147,7 +1182,7 @@ static Cerver *server_test_cerver_create (
 
 	// the clients of these tests read each response until the cerver closes its connection,
 	// the connections that are kept have their own tests (keepalive.c)
-	http_cerver_set_keep_alive (http_cerver, false);
+	http_cerver_set_keep_alive (http_cerver, options->keep_alive);
 
 	server_test_routes (http_cerver);
 
@@ -1196,6 +1231,8 @@ static int server_test_connect (const u16 port) {
 static void server_test_send (const int fd, const char *data);
 
 static size_t server_test_read (const int fd, char *response);
+
+static void server_test_send_all (const int fd, const char *data, const size_t size);
 
 static ServerTest *server_test_start (const ServerTestOptions *options) {
 
@@ -1374,6 +1411,290 @@ static size_t server_test_read_large (const int fd, char *response, const size_t
 	}
 
 	return total;
+
+}
+
+// sends a request in a new connection and checks a part of its response
+static void server_test_request_contains (const u16 port, const char *request, const char *text) {
+
+	int fd = server_test_connect (port);
+	server_test_send (fd, request);
+
+	char response[SERVER_TEST_RESPONSE_SIZE];
+	(void) server_test_read (fd, response);
+	(void) close (fd);
+
+	if (!strstr (response, text)) (void) fprintf (stderr, "expected %s - received: %s\n", text, response);
+	test_check_ptr (strstr (response, text));
+
+}
+
+static const char *server_test_pieces_chunked = {
+	"POST /pieces/sum HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n"
+	"2\r\nsh\r\n3\r\nort\r\n0\r\nX-Checksum: abc123\r\n\r\n"
+};
+
+// the handler reads the body of a request of HTTP/1.1 by pieces, with a length and with chunks
+static void test_server_pieces (void) {
+
+	const ServerTestOptions options = server_test_options_default ();
+	ServerTest *server = server_test_start (&options);
+
+	server_test_request_contains (
+		server->port,
+		"POST /pieces/sum HTTP/1.1\r\nHost: localhost\r\nContent-Length: 5\r\n\r\nshort",
+		"read 5 sum 560 error 0 trailer 0 end"
+	);
+
+	server_test_request_contains (server->port, server_test_pieces_chunked, "read 5 sum 560 error 0 trailer 1 end");
+
+	// chunks that are not valid
+	server_test_request_contains (
+		server->port,
+		"POST /pieces/sum HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nsh\r\nzz\r\n",
+		"error 74 trailer 0 end"
+	);
+
+	server_test_stop (server);
+
+}
+
+// what follows a body that was read by pieces is the next request of its connection
+static void test_server_pieces_kept (void) {
+
+	ServerTestOptions options = server_test_options_default ();
+	options.keep_alive = true;
+	ServerTest *server = server_test_start (&options);
+
+	int fd = server_test_connect (server->port);
+	server_test_send (fd, server_test_pieces_chunked);
+	server_test_send (
+		fd,
+		"POST /pieces/sum HTTP/1.1\r\nHost: localhost\r\nContent-Length: 5\r\n\r\nshort"
+		"POST /pieces/sum HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\n\r\nsh"
+		"GET /ok HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+	);
+
+	char response[SERVER_TEST_RESPONSE_SIZE];
+	(void) server_test_read (fd, response);
+	(void) close (fd);
+
+	const char *next = strstr (response, "read 5 sum 560 error 0 trailer 1 end");
+	test_check_ptr (next);
+	next = strstr (next, "read 5 sum 560 error 0 trailer 0 end");
+	test_check_ptr (next);
+	next = strstr (next, "read 2 sum 219 error 0 trailer 0 end");
+	test_check_ptr (next);
+	test_check_ptr (strstr (next, "HTTP/1.1 200"));
+
+	server_test_stop (server);
+
+}
+
+// a body larger than every buffer, that arrives while its handler reads it
+static void test_server_pieces_large (void) {
+
+	const ServerTestOptions options = server_test_options_default ();
+	ServerTest *server = server_test_start (&options);
+
+	char *body = (char *) malloc (SERVER_TEST_PIECES_BODY_SIZE);
+	test_check_ptr (body);
+	(void) memset (body, 'a', SERVER_TEST_PIECES_BODY_SIZE);
+
+	char request[SERVER_TEST_RESPONSE_SIZE];
+	(void) snprintf (
+		request, sizeof (request),
+		"POST /pieces/sum HTTP/1.1\r\nHost: localhost\r\nContent-Length: %d\r\n\r\n", SERVER_TEST_PIECES_BODY_SIZE
+	);
+
+	int fd = server_test_connect (server->port);
+	server_test_send (fd, request);
+	server_test_send_all (fd, body, SERVER_TEST_PIECES_BODY_SIZE / 2);
+	server_test_sleep (SERVER_TEST_SHORT_SLEEP);
+	server_test_send_all (fd, body, SERVER_TEST_PIECES_BODY_SIZE / 2);
+
+	char response[SERVER_TEST_RESPONSE_SIZE];
+	(void) server_test_read (fd, response);
+	(void) close (fd);
+
+	char expected[SERVER_TEST_PIECES_TEXT_SIZE];
+	(void) snprintf (
+		expected, sizeof (expected), "read %d sum %lu error 0",
+		SERVER_TEST_PIECES_BODY_SIZE, (unsigned long) SERVER_TEST_PIECES_BODY_SIZE * 'a'
+	);
+	test_check_ptr (strstr (response, expected));
+
+	free (body);
+
+	server_test_stop (server);
+
+}
+
+// the client sends the body only once it was told to continue
+static void test_server_pieces_continue (void) {
+
+	const ServerTestOptions options = server_test_options_default ();
+	ServerTest *server = server_test_start (&options);
+
+	int fd = server_test_connect (server->port);
+	server_test_send (
+		fd, "POST /pieces/sum HTTP/1.1\r\nHost: localhost\r\nExpect: 100-continue\r\nContent-Length: 5\r\n\r\n"
+	);
+
+	char interim[SERVER_TEST_RESPONSE_SIZE] = { 0 };
+	test_check (recv (fd, interim, sizeof (interim) - 1, 0) > 0, "no 100 Continue");
+	test_check (server_test_starts_with (interim, "HTTP/1.1 100"), "unexpected interim response");
+
+	server_test_send (fd, "short");
+
+	char response[SERVER_TEST_RESPONSE_SIZE];
+	(void) server_test_read (fd, response);
+	test_check_ptr (strstr (response, "read 5 sum 560 error 0"));
+	(void) close (fd);
+
+	server_test_stop (server);
+
+}
+
+// a method of the application authenticates the request before its handler reads the body
+static void test_server_pieces_authentication (void) {
+
+	const ServerTestOptions options = server_test_options_default ();
+	ServerTest *server = server_test_start (&options);
+
+	server_test_request_contains (
+		server->port,
+		"POST /pieces/secure HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer server-test\r\n"
+		"Content-Length: 5\r\n\r\nshort",
+		"read 5 sum 560 error 0 trailer 0 end"
+	);
+
+	server_test_request (
+		server->port,
+		"POST /pieces/secure HTTP/1.1\r\nHost: localhost\r\nContent-Length: 5\r\n\r\nshort", "HTTP/1.1 401"
+	);
+
+	server_test_stop (server);
+
+}
+
+// a chunked body over the limit of its endpoint ends for its handler
+static void test_server_pieces_limited (void) {
+
+	const ServerTestOptions options = server_test_options_default ();
+	ServerTest *server = server_test_start (&options);
+
+	server_test_request_contains (
+		server->port,
+		"POST /pieces/limited HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nshort\r\n0\r\n\r\n",
+		"error 27 trailer 0 end"
+	);
+
+	server_test_stop (server);
+
+}
+
+// the client gets the whole response of a handler that did not read its body, and its connection ends:
+// what is left of the body is not a request
+static void test_server_pieces_unfinished (void) {
+
+	ServerTestOptions options = server_test_options_default ();
+	options.keep_alive = true;
+	ServerTest *server = server_test_start (&options);
+
+	char request[SERVER_TEST_RESPONSE_SIZE];
+	(void) snprintf (
+		request, sizeof (request),
+		"POST /pieces/unread HTTP/1.1\r\nHost: localhost\r\nContent-Length: %d\r\n\r\nshort", SERVER_TEST_PIECES_BODY_SIZE
+	);
+
+	int fd = server_test_connect (server->port);
+	server_test_send (fd, request);
+	server_test_sleep (SERVER_TEST_SHORT_SLEEP);
+	server_test_send (fd, "GET /ok HTTP/1.1\r\nHost: localhost\r\n\r\n");
+
+	char response[SERVER_TEST_RESPONSE_SIZE];
+	(void) server_test_read (fd, response);
+	(void) close (fd);
+
+	test_check (server_test_starts_with (response, "HTTP/1.1 200"), "the response did not arrive");
+	test_check_null_ptr (strstr (response + 1, "HTTP/1.1"));
+
+	// the thread of the handler is free
+	server_test_request (server->port, ok_request, "HTTP/1.1 200");
+
+	server_test_stop (server);
+
+}
+
+// the bytes of a client that are not of its body do not give more time to the read of its handler
+static void test_server_pieces_drip (void) {
+
+	ServerTestOptions options = server_test_options_default ();
+	options.request_timeout = SERVER_TEST_HEADERS_TIMEOUT;
+	ServerTest *server = server_test_start (&options);
+
+	const int fd = server_test_connect (server->port);
+	server_test_send (
+		fd, "POST /pieces/sum HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nshort\r\n"
+	);
+
+	struct pollfd descriptor = { fd, POLLIN, 0 };
+
+	bool answered = false;
+	for (unsigned int index = 0; (index < SERVER_TEST_PIECES_DRIPS) && !answered; index++) {
+		server_test_send (fd, "0");
+
+		answered = (poll (&descriptor, 1, SERVER_TEST_PIECES_DRIP) > 0);
+	}
+
+	test_check_true (answered);
+
+	char response[SERVER_TEST_RESPONSE_SIZE];
+	(void) server_test_read (fd, response);
+	(void) close (fd);
+
+	test_check_ptr (strstr (response, "read 5 sum 560 error 110"));
+
+	server_test_stop (server);
+
+}
+
+// clients that leave before the end of their body give back the threads of their handlers
+static void test_server_pieces_gone (void) {
+
+	ServerTestOptions options = server_test_options_default ();
+	ServerTest *server = server_test_start (&options);
+
+	int fds[SERVER_TEST_PIECES_CLIENTS];
+	for (unsigned int index = 0; index < SERVER_TEST_PIECES_CLIENTS; index++) {
+		fds[index] = server_test_connect (server->port);
+		server_test_send (fds[index], "POST /pieces/sum HTTP/1.1\r\nHost: localhost\r\nContent-Length: 50\r\n\r\nshort");
+	}
+
+	server_test_sleep (SERVER_TEST_SHORT_SLEEP);
+
+	for (unsigned int index = 0; index < SERVER_TEST_PIECES_CLIENTS; index++) (void) close (fds[index]);
+
+	server_test_request (server->port, ok_request, "HTTP/1.1 200");
+
+	server_test_stop (server);
+
+}
+
+// a client that does not send its body ends the read of the handler, not its thread
+static void test_server_pieces_timeout (void) {
+
+	ServerTestOptions options = server_test_options_default ();
+	options.request_timeout = SERVER_TEST_HEADERS_TIMEOUT;
+	ServerTest *server = server_test_start (&options);
+
+	server_test_request_contains (
+		server->port,
+		"POST /pieces/sum HTTP/1.1\r\nHost: localhost\r\nContent-Length: 50\r\n\r\nshort", "read 5 sum 560 error 110"
+	);
+
+	server_test_stop (server);
 
 }
 
@@ -1766,39 +2087,6 @@ static void test_server_request_timeout (void) {
 	// read without the mutex of the cerver, like the stats and the metrics do
 	HttpCerver *http_cerver = (HttpCerver *) server->cerver->cerver_data;
 	test_check_unsigned_eq ((unsigned int) CERVER_STATS_GET (http_cerver->n_timeout_requests), 1, NULL);
-
-	server_test_stop (server);
-
-}
-
-// the bytes of a client that are not of its body do not give more time to the read of its handler
-static void test_server_pieces_drip (void) {
-
-	ServerTestOptions options = server_test_options_default ();
-	options.request_timeout = SERVER_TEST_HEADERS_TIMEOUT;
-	ServerTest *server = server_test_start (&options);
-
-	const int fd = server_test_connect (server->port);
-	server_test_send (
-		fd, "POST /pieces/read HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nshort\r\n"
-	);
-
-	struct pollfd descriptor = { fd, POLLIN, 0 };
-
-	bool answered = false;
-	for (unsigned int index = 0; (index < SERVER_TEST_PIECES_DRIPS) && !answered; index++) {
-		server_test_send (fd, "0");
-
-		answered = (poll (&descriptor, 1, SERVER_TEST_PIECES_DRIP) > 0);
-	}
-
-	test_check_true (answered);
-
-	char response[SERVER_TEST_RESPONSE_SIZE];
-	(void) server_test_read (fd, response);
-	(void) close (fd);
-
-	test_check_ptr (strstr (response, "read 5 timed out"));
 
 	server_test_stop (server);
 
@@ -3335,29 +3623,6 @@ static void test_server_events_wait_disabled (void) {
 
 }
 
-// the event loops read the whole body before the handler, so there are no pieces of it to read
-static void test_server_events_pieces_whole (void) {
-
-	ServerTestOptions options = server_test_options_default ();
-	ServerTest *server = server_test_start (&options);
-
-	const int fd = server_test_connect (server->port);
-	server_test_send (fd, whole_request);
-
-	char response[SERVER_TEST_RESPONSE_SIZE];
-	(void) server_test_read (fd, response);
-	(void) close (fd);
-
-	test_check (server_test_starts_with (response, status_ok), "unexpected response status");
-
-	char text[SERVER_TEST_PIECES_TEXT_SIZE];
-	(void) snprintf (text, sizeof (text), "read 0 %s", strerror (EINVAL));
-	test_check_ptr (strstr (response, text));
-
-	server_test_stop (server);
-
-}
-
 // with the reject policy and a full thpool, a request with a body is rejected with its headers:
 // its 503 arrives before its body is sent
 static void test_server_events_reject_before_body (void) {
@@ -3667,7 +3932,6 @@ static void server_tests_events (void) {
 	test_run (test_server_events_parked);
 	test_run (test_server_events_wait_timeout);
 	test_run (test_server_events_wait_disabled);
-	test_run (test_server_events_pieces_whole);
 	test_run (test_server_events_reject_before_body);
 	test_run (test_server_events_rejected_uploads);
 	test_run (test_server_events_max_connections);
@@ -3706,16 +3970,21 @@ static void server_tests_model (const CerverHandlerType handler_type) {
 	test_run (test_server_rejected_large);
 	test_run (test_server_rejected_upload);
 	test_run (test_server_request_timeout);
-
-	// the event loops read the whole body before the handler
-	if (server_test_handler_type == CERVER_HANDLER_TYPE_THREADS) {
-		test_run (test_server_pieces_drip);
-		test_run (test_server_pieces_unread);
-	}
-
 	test_run (test_server_counters);
 	test_run (test_server_send_timeout);
 	test_run (test_server_send_timeout_ends);
+
+	test_run (test_server_pieces);
+	test_run (test_server_pieces_kept);
+	test_run (test_server_pieces_large);
+	test_run (test_server_pieces_continue);
+	test_run (test_server_pieces_authentication);
+	test_run (test_server_pieces_limited);
+	test_run (test_server_pieces_unfinished);
+	test_run (test_server_pieces_unread);
+	test_run (test_server_pieces_timeout);
+	test_run (test_server_pieces_drip);
+	test_run (test_server_pieces_gone);
 
 	test_run (test_server_unanswered);
 	test_run (test_server_unanswered_gone);
