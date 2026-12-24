@@ -720,12 +720,14 @@ ifneq ($(REFERENCES),)
 		-o ./$(FUZZTARGET)/$(basename $(notdir $(fuzzer))) $(FUZZLIBS) || exit 1;)
 endif
 
-# the target that gives every token to the JWT of cerver and to the libjwt of the system,
-# built only where it is installed: make TYPE=test CC=clang differential
+# the target that gives every token to the JWT of cerver and to the libjwt of the system, and the one that
+# gives every header block to the HPACK of cerver and to the nghttp2 of the system,
+# built only where they are installed: make TYPE=test CC=clang differential
 # the one of the hashes compares them with OpenSSL, the one of deflate compares the compression with zlib,
 # and the one of base64 also with the base64 of the 3.0b-16, so it is built only with its code (REFERENCES)
 DIFFERENTIALDIR	:= $(FUZZDIR)/differential
 DIFFERENTIALLIBS	:= -l jwt
+DIFFERENTIALHPACKLIBS	:= -l nghttp2
 
 OLDBASE64INC	:= -I $(REFERENCES)/cerver/include -I $(INCDIR)
 OLDBASE64SRC	:= $(REFERENCES)/cerver/src/cerver/utils/base64.c
@@ -734,6 +736,7 @@ OLDBASE64OBJ	:= ./$(FUZZBUILD)/old/base64.$(OBJEXT)
 differential: $(FUZZLIBOBJS)
 	@mkdir -p ./$(FUZZTARGET)
 	$(CC) $(FUZZFLAGS) $(FUZZINC) $(DIFFERENTIALDIR)/jwt.$(SRCEXT) $(FUZZLIBOBJS) -o ./$(FUZZTARGET)/differential $(FUZZLIBS) $(DIFFERENTIALLIBS)
+	$(CC) $(FUZZFLAGS) $(FUZZINC) $(DIFFERENTIALDIR)/hpack.$(SRCEXT) $(FUZZLIBOBJS) -o ./$(FUZZTARGET)/nghttp2 $(FUZZLIBS) $(DIFFERENTIALHPACKLIBS)
 	$(CC) $(FUZZFLAGS) $(FUZZINC) $(DIFFERENTIALDIR)/hash.$(SRCEXT) $(FUZZLIBOBJS) -o ./$(FUZZTARGET)/differential-hash $(FUZZLIBS)
 	$(CC) $(FUZZFLAGS) $(FUZZINC) $(DIFFERENTIALDIR)/deflate.$(SRCEXT) $(FUZZLIBOBJS) -o ./$(FUZZTARGET)/differential-deflate $(FUZZLIBS) $(ZLIBLIB)
 ifneq ($(REFERENCES),)
