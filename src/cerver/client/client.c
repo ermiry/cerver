@@ -673,13 +673,44 @@ void client_drop (Cerver *cerver, Client *client) {
 
 }
 
+// the connect () of the connection asks its client for the TLS,
+// it is set before the connection can be seen in the list
+// returns 0 on success, 1 on error
+static int client_connection_insert (Client *client, Connection *connection) {
+
+	Client *previous = connection->client;
+	__atomic_store_n (&connection->client, client, __ATOMIC_RELEASE);
+
+	const int retval = dlist_insert_at_end (client->connections, connection);
+	if (retval) __atomic_store_n (&connection->client, previous, __ATOMIC_RELEASE);
+
+	return retval;
+
+}
+
+// a connection that is taken out of its client can outlive it
+static void client_connection_forget (const Client *client, Connection *connection) {
+
+	// the thread of the connection can be reading it, and another client can be taking the connection
+	Client *expected = (Client *) client;
+	(void) __atomic_compare_exchange_n (
+		&connection->client, &expected, (Client *) NULL, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE
+	);
+
+}
+
 // adds a new connection to the end of the client to the client's connection list
 // without adding it to any other structure
 // returns 0 on success, 1 on error
 u8 client_connection_add (Client *client, Connection *connection) {
 
-	return (client && connection) ?
-		(u8) dlist_insert_at_end (client->connections, connection) : 1;
+	u8 retval = 1;
+
+	if (client && connection) {
+		retval = (u8) client_connection_insert (client, connection);
+	}
+
+	return retval;
 
 }
 
@@ -695,6 +726,8 @@ u8 client_connection_remove (
 		retval = dlist_remove (
 			client->connections, connection, NULL
 		) ? 0 : 1;
+
+	if (!retval) client_connection_forget (client, connection);
 
 	return retval;
 
@@ -1456,7 +1489,7 @@ int client_connection_register (
 	int retval = 1;
 
 	if (client && connection) {
-		retval = dlist_insert_at_end (client->connections, connection);
+		retval = client_connection_insert (client, connection);
 	}
 
 	return retval;
@@ -1473,6 +1506,8 @@ int client_connection_unregister (
 
 	if (client && connection) {
 		if (dlist_remove (client->connections, connection, NULL)) {
+			client_connection_forget (client, connection);
+
 			retval = 0;
 		}
 	}
