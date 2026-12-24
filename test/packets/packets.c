@@ -22,6 +22,8 @@
 #define SEND_PIECE_SIZE			1000
 #define ROUTE_BODY_SIZE			((4096 * 3) + 123)
 #define ROUTE_TLS_BODY_SIZE		(1 << 8)
+#define ROUTE_THREAD_PACKETS	64
+#define ROUTE_WAIT_MICROSECONDS	(1 << 17)
 
 // what marks a socket with TLS for the route, never read
 static char route_tls_mark = 0;
@@ -1085,6 +1087,137 @@ static void test_packets_route_refuses_tls (void) {
 
 }
 
+typedef struct RouteThread {
+
+	Connection *from, *to;
+	PacketHeader header;
+	size_t sent;
+	unsigned int failed;
+	unsigned int started;
+
+} RouteThread;
+
+static void *route_thread (void *route_ptr) {
+
+	RouteThread *route = (RouteThread *) route_ptr;
+
+	test_counter_add (&route->started);
+
+	for (unsigned int i = 0; i < ROUTE_THREAD_PACKETS; i++) {
+		size_t sent = 0;
+		route->failed += packet_route_between_connections (route->from, route->to, &route->header, &sent);
+		route->sent += sent;
+	}
+
+	return NULL;
+
+}
+
+static void route_thread_init (RouteThread *route, const SendPair *from, const SendPair *to) {
+
+	(void) memset (route, 0, sizeof (RouteThread));
+	route->from = from->connection;
+	route->to = to->connection;
+	route->header.packet_type = PACKET_TYPE_APP;
+	route->header.request_type = SEND_REQUEST_TYPE;
+	route->header.packet_size = PACKET_HEADER_SIZE + ROUTE_TLS_BODY_SIZE;
+	route->header.version = packet_version_local ();
+
+}
+
+// a route that waits for the socket refuses the TLS that it gets meanwhile
+static void test_packets_route_waits_tls (void) {
+
+	SendPair from = send_pair_create ();
+	SendPair to = send_pair_create ();
+
+	RouteThread route;
+	route_thread_init (&route, &from, &to);
+
+	(void) pthread_mutex_lock (to.connection->socket->write_mutex);
+
+	pthread_t thread;
+	test_check_int_eq (pthread_create (&thread, NULL, route_thread, &route), 0, NULL);
+	test_check_unsigned_eq (test_wait_counter (&route.started, 1, TEST_WAIT_SECONDS), 1, NULL);
+	(void) usleep (ROUTE_WAIT_MICROSECONDS);
+
+	to.connection->socket->tls = (struct _TlsConnection *) &route_tls_mark;
+	(void) pthread_mutex_unlock (to.connection->socket->write_mutex);
+
+	// a route that sends its header waits for a body that never comes
+	(void) shutdown (from.fds[1], SHUT_WR);
+	test_check_int_eq (pthread_join (thread, NULL), 0, NULL);
+
+	to.connection->socket->tls = NULL;
+
+	test_check_unsigned_eq (route.failed, ROUTE_THREAD_PACKETS, NULL);
+	test_check_unsigned_eq (route.sent, 0, NULL);
+
+	char byte = 0;
+	test_check (recv (to.fds[1], &byte, sizeof (byte), MSG_DONTWAIT) < 0, "a header was sent in the clear");
+
+	send_pair_delete (&to);
+	send_pair_delete (&from);
+
+}
+
+static void *route_send_thread (void *connection_ptr) {
+
+	Connection *connection = (Connection *) connection_ptr;
+
+	for (unsigned int i = 0; i < ROUTE_THREAD_PACKETS; i++) {
+		test_check_unsigned_eq (
+			packet_send_request (PACKET_TYPE_CUSTOM, SEND_REQUEST_TYPE, NULL, NULL, connection, NULL), 0, NULL
+		);
+	}
+
+	return NULL;
+
+}
+
+// the routes & the packets of other threads take turns in both of the connections
+static void test_packets_route_with_traffic (void) {
+
+	SendPair from = send_pair_create ();
+	SendPair to = send_pair_create ();
+
+	char body[ROUTE_TLS_BODY_SIZE];
+	send_fill (body, ROUTE_TLS_BODY_SIZE, 'w');
+	for (unsigned int i = 0; i < ROUTE_THREAD_PACKETS; i++) {
+		test_check (send (from.fds[1], body, ROUTE_TLS_BODY_SIZE, 0) == (ssize_t) ROUTE_TLS_BODY_SIZE, NULL);
+	}
+
+	RouteThread route;
+	route_thread_init (&route, &from, &to);
+
+	pthread_t threads[3];
+	test_check_int_eq (pthread_create (&threads[0], NULL, route_thread, &route), 0, NULL);
+	test_check_int_eq (pthread_create (&threads[1], NULL, route_send_thread, to.connection), 0, NULL);
+	test_check_int_eq (pthread_create (&threads[2], NULL, route_send_thread, from.connection), 0, NULL);
+
+	unsigned int routed = 0;
+	char received[ROUTE_TLS_BODY_SIZE];
+	for (unsigned int i = 0; i < (2 * ROUTE_THREAD_PACKETS); i++) {
+		const PacketHeader header = send_read_header (to.fds[1]);
+		if (header.packet_type == PACKET_TYPE_APP) {
+			send_read (to.fds[1], received, ROUTE_TLS_BODY_SIZE);
+			test_check_int_eq (memcmp (received, body, ROUTE_TLS_BODY_SIZE), 0, NULL);
+			routed += 1;
+		}
+
+		else send_check_header (&header, PACKET_TYPE_CUSTOM, SEND_REQUEST_TYPE, PACKET_HEADER_SIZE);
+	}
+
+	for (unsigned int i = 0; i < 3; i++) test_check_int_eq (pthread_join (threads[i], NULL), 0, NULL);
+
+	test_check_unsigned_eq (routed, ROUTE_THREAD_PACKETS, NULL);
+	test_check_unsigned_eq (route.failed, 0, NULL);
+
+	send_pair_delete (&to);
+	send_pair_delete (&from);
+
+}
+
 // the same protocol id and major with a minor that is not newer passes,
 // it used to accept older majors and reject older minors
 static void test_packets_check (void) {
@@ -1357,6 +1490,8 @@ int main (void) {
 	test_packets_send_request ();
 	test_packets_route_between_connections ();
 	test_packets_route_refuses_tls ();
+	test_packets_route_waits_tls ();
+	test_packets_route_with_traffic ();
 	test_packets_check ();
 
 	// errors
