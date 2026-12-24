@@ -376,6 +376,16 @@ struct _HttpReceive {
 	unsigned int n_parts;
 
 	/**
+	 * @brief The request of a stream of HTTP/2 chose how its body is handled: what its arena takes from then on
+	 * (the text of the parts of a multipart) counts as memory of its body, its head does not.
+	 *
+	 * @since 3.0b-22
+	 */
+	bool buffered_counts;
+	/** @brief The bytes that the arena of the request used when #buffered_counts was set. */
+	size_t buffered_start;
+
+	/**
 	 * @brief cerver already tried to send a response, even if it failed.
 	 *
 	 * Before the request was completed, the rest of the request is not handled; after its handler, a request
@@ -474,6 +484,14 @@ struct _HttpReceive {
 	 * @since 3.0b-5
 	 */
 	struct HttpConnection *connection;
+
+	/**
+	 * @brief The request came in a stream of a connection of HTTP/2: its connection has no socket of its own and
+	 * never decides if the one that carries it is kept, and its response is sent as frames.
+	 *
+	 * @since 3.0b-22
+	 */
+	bool multiplexed;
 
 	/**
 	 * @brief The handler of the endpoint of the request is running, in #handler_thread: only there the response
@@ -790,6 +808,19 @@ CERVER_PRIVATE CerverHttpStage http_receive_get_stage (
  * @note For the internal methods of cerver.
  */
 CERVER_PRIVATE CerverHttpClientState http_receive_get_client_state (
+	const HttpReceive *http_receive
+);
+
+/**
+ * @internal
+ * @brief Checks the socket of a request, without waiting and without reading its data, to know if its client is
+ * still connected: what http_receive_get_client_state () does for a request whose bytes come through its socket.
+ *
+ * @param[in] http_receive the receive
+ * @return HTTP_CLIENT_STATE_CONNECTED, HTTP_CLIENT_STATE_CLOSED or HTTP_CLIENT_STATE_RESET, also without a socket
+ * @since 3.0b-22
+ */
+CERVER_HIDDEN CerverHttpClientState http_receive_client_state_socket (
 	const HttpReceive *http_receive
 );
 

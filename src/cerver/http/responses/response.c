@@ -36,6 +36,7 @@
 #include "cerver/http/core/utils.h"
 #include "cerver/http/headers/buffer.h"
 #include "cerver/http/headers/fields.h"
+#include "cerver/http/http2/internal.h"
 #include "cerver/http/requests/content.h"
 #include "cerver/http/requests/request.h"
 #include "cerver/http/responses/compression.h"
@@ -61,6 +62,16 @@
 // the version of the clients that close their connection unless its response says "keep-alive": HTTP/1.0
 #define HTTP_RESPONSE_KEEP_ALIVE_VERSION_MAJOR		1
 #define HTTP_RESPONSE_KEEP_ALIVE_VERSION_MINOR		0
+
+// the memory of the fields of the head of a response of HTTP/2, and how much it grows
+#define HTTP_RESPONSE_HEAD_MIN_SIZE					(1 << 9)
+#define HTTP_RESPONSE_HEAD_GROWTH					2
+
+#define HTTP_RESPONSE_DECIMAL_BASE					10
+
+// the Server header that every response of cerver has, as the field of a head of HTTP/2
+static const char http_response_server_name[] = "Server";
+static const char http_response_server_value[] = "Cerver/" CERVER_VERSION;
 
 // the responses that the HTTP cervers of the process share, it exists while one of them does;
 // a response belongs to no cerver: the headers and the origins of a cerver are the ones of the request that sends it
@@ -723,6 +734,9 @@ HttpResponse *http_response_create (
 static const char http_response_header_end[] = { "\r\n" };
 static const size_t http_response_header_end_length = 2;
 
+// the end of the last line of a head and its empty line
+static const char http_response_head_end[] = { "\r\n\r\n" };
+
 // the status line and the Server header, the start of the header that HTTP/1.1 sends
 // returns the length that was written
 static size_t http_response_main_header (
@@ -1114,6 +1128,16 @@ static void http_response_sent (
 
 }
 
+static u8 http_response_text_send_stream (
+	const HttpReceive *http_receive,
+	const char *header, const size_t header_length,
+	const void *body, const size_t body_length, const bool interim
+);
+
+static u8 http_response_text_send_whole (
+	const HttpReceive *http_receive, const char *text, const size_t length
+);
+
 u8 http_response_send_pieces (
 	const HttpReceive *http_receive, struct iovec *parts, const int n_parts
 ) {
@@ -1137,7 +1161,12 @@ u8 http_response_send_pieces_status (
 	size_t total = 0;
 	for (int i = 0; i < n_parts; i++) total += parts[i].iov_len;
 
-	const u8 retval = http_response_send_vector (http_receive, parts, n_parts);
+	// a complete response in one piece is the only one that a stream of HTTP/2 takes as text
+	const u8 retval = http_receive->multiplexed ?
+		((n_parts == 1) ? http_response_text_send_whole (
+			http_receive, (const char *) parts[0].iov_base, parts[0].iov_len
+		) : 1) :
+		http_response_send_vector (http_receive, parts, n_parts);
 
 	if (!retval) http_response_sent (http_receive, status, total);
 
@@ -1148,6 +1177,11 @@ u8 http_response_send_pieces_status (
 u8 http_response_send_interim (
 	const HttpReceive *http_receive, const char *data, const size_t length
 ) {
+
+	// the interim response of a stream of HTTP/2 is a head of its own, before the one of its response
+	if (http_receive->multiplexed) {
+		return http_response_text_send_stream (http_receive, data, length, NULL, 0, true);
+	}
 
 	struct iovec part = { (void *) data, length };
 
@@ -1861,6 +1895,305 @@ static void http_response_body_sent (
 
 }
 
+// the head of the response of a stream of HTTP/2, as its fields: no text of HTTP/1.1 is written for it. The
+// loop of its connection encodes them when the head leaves (http_connection_send_head ())
+typedef struct HttpResponseHead {
+
+	char *bytes;
+	size_t size;
+	size_t used;
+
+	// a field did not fit: without memory
+	bool failed;
+
+	// what its Content-Length says of its body
+	Http2ResponseLength length;
+
+} HttpResponseHead;
+
+static bool http_response_head_reserve (HttpResponseHead *head, const size_t more) {
+
+	const size_t needed = head->used + more;
+
+	if (!head->failed && (needed > head->size)) {
+		size_t size = head->size ? head->size : HTTP_RESPONSE_HEAD_MIN_SIZE;
+		while (size < needed) size *= HTTP_RESPONSE_HEAD_GROWTH;
+
+		char *bytes = (char *) realloc (head->bytes, size);
+		if (bytes) {
+			head->bytes = bytes;
+			head->size = size;
+		}
+
+		else {
+			head->failed = true;
+		}
+	}
+
+	return !head->failed;
+
+}
+
+static void http_response_head_start (HttpResponseHead *head, const CerverHttpStatus status) {
+
+	(void) memset (head, 0, sizeof (HttpResponseHead));
+
+	if (http_response_head_reserve (head, HTTP_CONNECTION_HEAD_SIZE)) {
+		const u32 value = (u32) status;
+		(void) memcpy (head->bytes, &value, sizeof (u32));
+
+		head->bytes[sizeof (u32)] = 0;
+
+		head->used = HTTP_CONNECTION_HEAD_SIZE;
+	}
+
+}
+
+// the length of the body that the head announces, when its value is a number
+static void http_response_head_length (HttpResponseHead *head, const char *value, const size_t value_length) {
+
+	u64 length = 0;
+	bool valid = value_length > 0;
+
+	for (size_t idx = 0; valid && (idx < value_length); idx++) {
+		valid = (value[idx] >= '0') && (value[idx] <= '9');
+
+		if (valid) length = (length * HTTP_RESPONSE_DECIMAL_BASE) + (u64) (value[idx] - '0');
+	}
+
+	if (valid) {
+		head->length.known = true;
+		head->length.left = length;
+	}
+
+}
+
+static void http_response_head_field (
+	HttpResponseHead *head, const CerverHttpHeader type,
+	const char *name, const size_t name_length,
+	const char *value, const size_t value_length
+) {
+
+	if (http_response_head_reserve (head, HTTP_CONNECTION_HEAD_FIELD_SIZE + name_length + value_length)) {
+		const u16 name_size = (u16) name_length;
+		const u32 value_size = (u32) value_length;
+
+		char *end = head->bytes + head->used;
+
+		(void) memcpy (end, &name_size, sizeof (u16));
+		(void) memcpy (end + sizeof (u16), &value_size, sizeof (u32));
+		end += HTTP_CONNECTION_HEAD_FIELD_SIZE;
+
+		(void) memcpy (end, name, name_length);
+		if (value_length) (void) memcpy (end + name_length, value, value_length);
+
+		head->used += HTTP_CONNECTION_HEAD_FIELD_SIZE + name_length + value_length;
+
+		if (type == HTTP_HEADER_CONTENT_LENGTH) http_response_head_length (head, value, value_length);
+	}
+
+}
+
+// the fields of one of the lists of a message that it sends, chosen as the lines of its header of HTTP/1.1
+// are (http_response_message_lines ()); the ones that only its request adds are all sent
+static void http_response_head_list (
+	HttpResponseHead *head, const HttpResponseMessage *message,
+	const HttpHeaders *owner, const bool filtered
+) {
+
+	const bool defaults = filtered && (owner == message->defaults);
+
+	const HttpHeaderField *field = NULL;
+	for (unsigned int idx = 0; (field = http_headers_get (owner, idx)) != NULL; idx++) {
+		if (
+			!filtered || (
+				(!defaults || http_response_default_applies (message->headers, owner, field))
+				&& http_response_message_keeps (message, owner, field)
+			)
+		) {
+			size_t name_length = 0;
+			const char *name = http_headers_field_name (owner, field, &name_length);
+
+			size_t value_length = 0;
+			const char *value = http_headers_field_value (owner, field, &value_length);
+
+			http_response_head_field (head, field->type, name, name_length, value, value_length);
+		}
+	}
+
+}
+
+// the head and the bytes of the body of the response of a stream of HTTP/2 go to its output; a head after
+// which no body can come ends its stream, and the bytes of a body that it does not have are not sent
+// returns 0 on success, 1 on error
+static u8 http_response_stream_send (
+	const HttpReceive *http_receive, HttpResponseHead *head,
+	const CerverHttpStatus status, const void *body, const size_t body_length, const bool more
+) {
+
+	u8 retval = 1;
+
+	http_response_mark_responded (http_receive);
+
+	int error = head->failed ? ENOMEM : 0;
+	size_t sent = 0;
+
+	if (!error) {
+		const bool ends = http2_response_head_ends (
+			http_response_is_head (http_receive), (unsigned int) status, &head->length, body_length, more
+		);
+
+		if (ends) head->bytes[sizeof (u32)] = (char) HTTP_CONNECTION_HEAD_FLAG_END;
+
+		retval = http_connection_send_head (http_receive->connection, head->bytes, head->used, &error);
+
+		if (!retval && !ends && body_length) {
+			struct iovec part = { (void *) body, body_length };
+
+			retval = http_response_transport_send (http_receive, &part, 1, &sent, &error);
+		}
+	}
+
+	if (retval) {
+		http_response_sent_bytes (http_receive, sent);
+
+		http_response_send_failed (http_receive, "http2", error ? error : EPIPE, body_length - sent);
+	}
+
+	free (head->bytes);
+
+	return retval;
+
+}
+
+// a response of a stream of HTTP/2 that only exists as the bytes of HTTP/1.1 (a header that was set as bytes, a
+// response that cerver keeps compiled): its head is read line by line, and it always ends its stream. An
+// interim one (a "100 Continue") is only its head, and its request goes on
+// returns 0 on success, 1 on error
+static u8 http_response_text_send_stream (
+	const HttpReceive *http_receive,
+	const char *header, const size_t header_length,
+	const void *body, const size_t body_length, const bool interim
+) {
+
+	u8 retval = 1;
+
+	HttpHeaders fields;
+	http_headers_init (&fields);
+
+	unsigned int status = 0;
+	if (http2_response_text_fields (header, header_length, &status, &fields)) {
+		errno = EPROTO;
+	}
+
+	else {
+		HttpResponseHead head;
+		http_response_head_start (&head, (CerverHttpStatus) status);
+
+		http_response_head_list (&head, NULL, &fields, false);
+
+		if (interim) {
+			int error = head.failed ? ENOMEM : 0;
+
+			if (!error) retval = http_connection_send_head (http_receive->connection, head.bytes, head.used, &error);
+
+			if (retval) errno = error ? error : EPIPE;
+
+			free (head.bytes);
+		}
+
+		else {
+			retval = http_response_stream_send (
+				http_receive, &head, (CerverHttpStatus) status, body, body_length, false
+			);
+		}
+	}
+
+	http_headers_reset (&fields);
+
+	return retval;
+
+}
+
+// a whole response as the bytes of HTTP/1.1, for a stream of HTTP/2: its head ends with its empty line, and
+// its body follows it
+static u8 http_response_text_send_whole (
+	const HttpReceive *http_receive, const char *text, const size_t length
+) {
+
+	size_t header_length = length;
+	const char *body = NULL;
+	size_t body_length = 0;
+
+	const size_t end_length = http_response_header_end_length * 2;
+
+	for (size_t idx = 0; !body && ((idx + end_length) <= length); idx++) {
+		if (!memcmp (text + idx, http_response_head_end, end_length)) {
+			header_length = idx + http_response_header_end_length;
+
+			body = text + idx + end_length;
+			body_length = length - idx - end_length;
+		}
+	}
+
+	return http_response_text_send_stream (
+		http_receive, text, header_length,
+		body, http_response_is_head (http_receive) ? 0 : body_length, false
+	);
+
+}
+
+// the response of a stream of HTTP/2: the fields of its head are the ones that the header of HTTP/1.1 of the
+// message has, in their order, and one whose header is only known as bytes (it was set as them) is read line by line
+static u8 http_response_message_send_stream (
+	const HttpReceive *http_receive, const HttpResponseMessage *message,
+	const bool with_body, const size_t body_length
+) {
+
+	HttpResponseHead head;
+	http_response_head_start (&head, message->status);
+
+	HttpHeaders compiled;
+	http_headers_init (&compiled);
+
+	if (message->headers) {
+		http_response_head_field (
+			&head, HTTP_HEADER_SERVER,
+			http_response_server_name, sizeof (http_response_server_name) - 1,
+			http_response_server_value, sizeof (http_response_server_value) - 1
+		);
+
+		http_response_head_list (&head, message, message->headers, true);
+
+		if (message->defaults_in_header && message->defaults) {
+			http_response_head_list (&head, message, message->defaults, true);
+		}
+	}
+
+	else {
+		unsigned int status = 0;
+		if (http2_response_text_fields (message->header, message->header_length, &status, &compiled)) {
+			head.failed = true;
+		}
+
+		else {
+			http_response_head_list (&head, message, &compiled, false);
+		}
+	}
+
+	http_response_head_list (&head, message, &message->extra, false);
+
+	http_headers_reset (&compiled);
+
+	// the body of a response comes after this send when only its header is sent (a file), or in pieces
+	const bool more = !with_body || (http_receive->stream.state == HTTP_STREAM_STATE_STARTED);
+
+	return http_response_stream_send (
+		http_receive, &head, message->status, message->body, body_length, more
+	);
+
+}
+
 static u8 http_response_message_send (
 	const HttpReceive *http_receive, const HttpResponseMessage *message,
 	const bool with_body
@@ -1884,7 +2217,9 @@ static u8 http_response_message_send (
 
 	const int n_parts = body_length ? HTTP_RESPONSE_MESSAGE_PARTS : HTTP_RESPONSE_MESSAGE_PARTS - 1;
 
-	const u8 retval = http_response_send_vector (http_receive, parts, n_parts);
+	const u8 retval = http_receive->multiplexed ?
+		http_response_message_send_stream (http_receive, message, with_body, body_length) :
+		http_response_send_vector (http_receive, parts, n_parts);
 
 	if (!retval) {
 		http_response_sent (
@@ -2105,6 +2440,17 @@ static u8 http_response_send_raw (
 ) {
 
 	const size_t body_len = (http_response_is_head (http_receive) || !data) ? 0 : data_len;
+
+	if (http_receive->multiplexed) {
+		const u8 sent = http_response_text_send_stream (
+			http_receive, (const char *) header, header_len, data, body_len, false
+		);
+
+		if (!sent) http_response_sent (http_receive, status, header_len + body_len);
+		else ((HttpReceive *) http_receive)->status = status;
+
+		return sent;
+	}
 
 	struct iovec parts[HTTP_RESPONSE_PARTS];
 	parts[0].iov_base = (void *) header;

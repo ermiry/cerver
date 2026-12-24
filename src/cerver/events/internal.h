@@ -562,6 +562,16 @@ typedef struct EventLoop {
 	/** @internal @brief The most connections that #recycled keeps, #EVENT_LOOP_RECYCLE_LIMIT. */
 	unsigned int recycle_limit;
 
+	/**
+	 * @internal
+	 * @brief The connections that carry streams of HTTP/2 and have something to settle: streams that can send,
+	 * that sent everything or that ended. The loop settles them at the end of each of its entries.
+	 */
+	struct HttpConnection *settling;
+
+	/** @internal @brief The ones that the loop took from the ones above and is settling now, in their order. */
+	struct HttpConnection *settled;
+
 	/** @internal @brief Every connection that the loop has taken; atomic. */
 	u64 n_accepted;
 	/** @internal @brief Every connection of the loop that ended; atomic. */
@@ -824,6 +834,36 @@ CERVER_HIDDEN void event_loop_idle_closed (EventLoop *loop);
  * @return the connection, NULL on error
  */
 CERVER_HIDDEN struct HttpConnection *event_loop_connection_take (EventLoop *loop);
+
+/**
+ * @internal
+ * @brief Gives the memory of a connection for a stream of a connection of HTTP/2: one that was kept or a new
+ * one. It is not counted by the loop nor is one of its connections, and it goes back with
+ * event_loop_connection_recycle ().
+ *
+ * @param[in,out] loop the loop, the caller is its thread
+ * @return the connection, NULL on error
+ */
+CERVER_HIDDEN struct HttpConnection *event_loop_stream_take (EventLoop *loop);
+
+/**
+ * @internal
+ * @brief Adds a connection that carries streams of HTTP/2 to the ones that the loop settles at the end of the
+ * entry that it is handling; one that is already there stays where it is.
+ *
+ * @param[in,out] loop the loop, the caller is its thread
+ * @param[in,out] carrier the connection
+ */
+CERVER_HIDDEN void event_loop_settle_add (EventLoop *loop, struct HttpConnection *carrier);
+
+/**
+ * @internal
+ * @brief Takes a connection from the ones that the loop settles: it ended.
+ *
+ * @param[in,out] loop the loop, the caller is its thread
+ * @param[in,out] carrier the connection
+ */
+CERVER_HIDDEN void event_loop_settle_remove (EventLoop *loop, struct HttpConnection *carrier);
 
 /**
  * @internal

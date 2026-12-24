@@ -24,6 +24,7 @@
 #include "cerver/handler/handler.h"
 
 #include "cerver/http/core/handler.h"
+#include "cerver/http/http2/internal.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -74,6 +75,9 @@ struct EventLoop;
 /** @internal @brief The milliseconds in a second, the timeouts of a connection are deadlines in milliseconds. */
 #define HTTP_CONNECTION_MILLISECONDS_PER_SECOND		1000
 
+/** @internal @brief The timeout of a poll () that only asks the state of a socket, without waiting. */
+#define HTTP_CONNECTION_POLL_NOW					0
+
 /**
  * @internal
  * @brief Where a connection of an event loop is. Only the thread of its loop changes it.
@@ -97,9 +101,34 @@ typedef enum HttpConnectionState {
 	/** @internal @brief It was kept after a request and its client has not sent the next one. */
 	HTTP_CONNECTION_STATE_IDLE				= 7,
 	/** @internal @brief It ended, and the backend of its loop still ends its operations: its socket is closed after them. */
-	HTTP_CONNECTION_STATE_ENDING			= 8
+	HTTP_CONNECTION_STATE_ENDING			= 8,
+	/**
+	 * @internal
+	 * @brief It carries the streams of a connection of HTTP/2 and has no request of its own: it always reads, and
+	 * each of its streams is a connection without a socket with its own state.
+	 *
+	 * @since 3.0b-22
+	 */
+	HTTP_CONNECTION_STATE_MULTIPLEXED		= 9
 
 } HttpConnectionState;
+
+/**
+ * @internal
+ * @brief The protocol of the bytes of a connection, decided with its first ones.
+ *
+ * @since 3.0b-22
+ */
+typedef enum HttpConnectionProtocol {
+
+	/** @internal @brief Nothing arrived yet, or only bytes that can be the start of the preface of HTTP/2. */
+	HTTP_CONNECTION_PROTOCOL_UNDECIDED		= 0,
+	/** @internal @brief HTTP/1.1: its bytes are the text of its requests. */
+	HTTP_CONNECTION_PROTOCOL_HTTP1			= 1,
+	/** @internal @brief HTTP/2: its bytes are frames. */
+	HTTP_CONNECTION_PROTOCOL_HTTP2			= 2
+
+} HttpConnectionProtocol;
 
 /** @internal @brief What a thread of the pool does for a connection. */
 typedef enum HttpConnectionJob {
@@ -227,6 +256,34 @@ struct HttpConnection;
 
 /**
  * @internal
+ * @brief What the bytes of a part of the output of a connection are.
+ *
+ * @since 3.0b-22
+ */
+typedef enum HttpConnectionOutputKind {
+
+	/** @internal @brief Bytes that are sent as they are, followed by the ones of a file when the part has one. */
+	HTTP_CONNECTION_OUTPUT_KIND_BYTES		= 0,
+	/**
+	 * @internal
+	 * @brief The head of a response of a stream of HTTP/2 that is not encoded yet (http_connection_send_head ()):
+	 * its loop encodes it when it leaves, in the order of the blocks of its connection.
+	 */
+	HTTP_CONNECTION_OUTPUT_KIND_HEAD		= 1
+
+} HttpConnectionOutputKind;
+
+/** @internal @brief The bytes before the fields of the head of a response of a stream: its status and its flags. */
+#define HTTP_CONNECTION_HEAD_SIZE				(sizeof (u32) + sizeof (u8))
+
+/** @internal @brief The bytes before the name and the value of each field of that head: their lengths. */
+#define HTTP_CONNECTION_HEAD_FIELD_SIZE			(sizeof (u16) + sizeof (u32))
+
+/** @internal @brief The flag of that head that ends its stream: no body follows it. */
+#define HTTP_CONNECTION_HEAD_FLAG_END			0x01
+
+/**
+ * @internal
  * @brief A part of the output of a connection: bytes of a response, followed by the bytes of a file when it has
  * one. Its bytes are in the same memory, after it.
  *
@@ -243,6 +300,9 @@ typedef struct HttpConnectionOutput {
 	/** @internal @brief Its connection. */
 	struct HttpConnection *connection;
 
+	/** @internal @brief What its bytes are. */
+	HttpConnectionOutputKind kind;
+
 	/** @internal @brief The capacity of the memory that holds it, to give it back. */
 	size_t capacity;
 	/** @internal @brief Its bytes. */
@@ -257,7 +317,52 @@ typedef struct HttpConnectionOutput {
 	/** @internal @brief The bytes of the file that are left to send. */
 	size_t file_length;
 
+	/** @internal @brief Its file is the payload of a frame of a carrier, that counts the ones that it holds. */
+	bool framed;
+
 } HttpConnectionOutput;
+
+/**
+ * @internal
+ * @brief What a connection does with what carries its bytes: the one of HTTP/1.1 reads, sends and closes its
+ * socket. Every use of the socket of a connection goes through its transport, so a connection that has none (a
+ * stream of HTTP/2, whose bytes are frames of the connection that has the socket) handles its request with the
+ * same states. Its methods are called by the loop of the connection, except HttpConnectionTransport::execute,
+ * called by who owns the request, and HttpConnectionTransport::client_state, called by its handler.
+ *
+ * @since 3.0b-22
+ */
+typedef struct HttpConnectionTransport {
+
+	/** @internal @brief Asks for more bytes of the request, until a deadline; returns 0 on success, 1 when the connection ended. */
+	unsigned int (*read_ask) (struct HttpConnection *connection, const u64 deadline);
+
+	/** @internal @brief Gives bytes of the request to its receive, as http_receive_execute () does; returns a value of HttpReceiveParse. */
+	unsigned int (*execute) (
+		struct HttpConnection *connection, const char *bytes, const size_t length, size_t *parsed
+	);
+
+	/** @internal @brief Sends what the output of the connection has; returns false when the send failed and the connection can have ended. */
+	bool (*output_send) (struct HttpConnection *connection);
+
+	/** @internal @brief The response of the request was sent whole: the connection is kept for another request, lingers or closes. */
+	void (*proceed) (struct HttpConnection *connection, const HttpConnectionNext next);
+
+	/**
+	 * @internal
+	 * @brief A deferred request that nobody completed in time: its client is answered with a status when the loop
+	 * holds its output (nothing was written of its response), and is cut either way. The request is still of
+	 * who completes it.
+	 */
+	void (*abandon) (struct HttpConnection *connection, const CerverHttpStatus status, const bool claimed);
+
+	/** @internal @brief Leaves its loop: its place is free and its bytes are not handled anymore. */
+	void (*leave) (struct HttpConnection *connection);
+
+	/** @internal @brief Whether its client is still there, for the handler that asks. */
+	CerverHttpClientState (*client_state) (struct HttpConnection *connection);
+
+} HttpConnectionTransport;
 
 /**
  * @internal
@@ -308,6 +413,70 @@ struct HttpConnection {
 	/** @internal @brief The connection of the cerver: its socket, its address and its stats. */
 	Connection *peer;
 
+	/**
+	 * @internal
+	 * @brief What it does with what carries its bytes, never NULL: the transport of a socket, until it is another.
+	 *
+	 * @since 3.0b-22
+	 */
+	const HttpConnectionTransport *transport;
+
+	/**
+	 * @internal
+	 * @brief The protocol of its bytes, and what it received of the preface of HTTP/2 while it is not decided.
+	 *
+	 * @since 3.0b-22
+	 */
+	HttpConnectionProtocol protocol;
+	Http2Preface preface;
+
+	/**
+	 * @internal
+	 * @brief Of a connection that carries streams (#HTTP_CONNECTION_STATE_MULTIPLEXED): its connection of HTTP/2,
+	 * that only its loop uses. NULL in any other.
+	 *
+	 * @since 3.0b-22
+	 */
+	struct Http2Connection *http2;
+
+	/**
+	 * @internal
+	 * @brief Of a stream: the connection that has its socket, and what it is in it. NULL in a connection with a
+	 * socket.
+	 *
+	 * @since 3.0b-22
+	 */
+	struct HttpConnection *carrier;
+	struct Http2Stream *stream;
+
+	/**
+	 * @internal
+	 * @brief Of a stream: its client reset it. Atomic: its loop sets it, the handler that asks for its client
+	 * reads it.
+	 *
+	 * @since 3.0b-22
+	 */
+	bool client_left;
+
+	/**
+	 * @internal
+	 * @brief Of a connection that carries streams and ended: the backend of its loop still ends its operations.
+	 * It is released once it did and none of its streams is left.
+	 *
+	 * @since 3.0b-22
+	 */
+	bool stop_waits;
+
+	/**
+	 * @internal
+	 * @brief Of a connection that carries streams: it is in the ones of its loop that have something to settle
+	 * (streams that can send, that sent everything or that ended), and the one after it.
+	 *
+	 * @since 3.0b-22
+	 */
+	bool settling;
+	struct HttpConnection *settling_next;
+
 	/** @internal @brief The cerver receive that its receive and the WebSocket use, never deleted by itself. */
 	CerverReceive cerver_receive;
 
@@ -322,12 +491,35 @@ struct HttpConnection {
 	/** @internal @brief The bytes that followed a paused request in the buffer of the backend. */
 	HttpConnectionBuffer pending;
 
+	/**
+	 * @internal
+	 * @brief Of a stream: its client ended it after the bytes that #pending has, or that were given to its
+	 * receive. Of who owns its request, like #pending.
+	 *
+	 * @since 3.0b-22
+	 */
+	bool pending_ended;
+
+	/**
+	 * @internal
+	 * @brief Of a stream: the bytes of the body of its request that arrived while its loop could not give them
+	 * to its receive (a thread authorizes it or parses its body, or it waits for a place), and whether its client
+	 * ended the stream after them. Only of its loop, that exchanges them with #pending when the request is its
+	 * own again.
+	 *
+	 * @since 3.0b-22
+	 */
+	HttpConnectionBuffer incoming;
+	bool incoming_ended;
+
 	/** @internal @brief The first part of its output that has bytes to send; of its loop. */
 	HttpConnectionOutput *output_head;
 	/** @internal @brief The last part of its output. */
 	HttpConnectionOutput *output_tail;
 	/** @internal @brief The bytes of its responses that were written and not sent; atomic: the thread that writes adds, its loop takes. */
 	size_t output_queued;
+	/** @internal @brief The frames of its output whose payload is a file, each one with a descriptor of its own; atomic. */
+	size_t output_files;
 	/** @internal @brief A send failed, nothing more is sent and the connection ends; atomic: its loop sets it, the thread that writes reads it. */
 	bool output_failed;
 	/**
@@ -346,6 +538,8 @@ struct HttpConnection {
 	 * request starts, less the time that its output has waited for its client since then.
 	 */
 	u64 output_budget;
+	/** @internal @brief The whole send timeout of the response of its request, the one of its endpoint when it has one: a stream whose response moves gets it again. */
+	u64 send_timeout;
 	/** @internal @brief The milliseconds of the loop when its output started to wait for its client, while #output_waits. */
 	u64 output_since;
 	/** @internal @brief Its output waits for its client: that time is taken from #output_budget when it is sent. */
@@ -606,6 +800,16 @@ CERVER_HIDDEN bool http_connection_output_is_failed (const HttpConnection *conne
 
 /**
  * @internal
+ * @brief Asks what carries the bytes of a connection whether its client is still there, without waiting.
+ *
+ * @param[in,out] connection the connection
+ * @return the state of its client
+ * @since 3.0b-22
+ */
+CERVER_HIDDEN CerverHttpClientState http_connection_client_state (HttpConnection *connection);
+
+/**
+ * @internal
  * @brief Returns whether the calling thread is the one of the event loop of a connection.
  *
  * @param[in] connection the connection
@@ -707,6 +911,29 @@ CERVER_HIDDEN bool http_connection_refuse (HttpConnection *connection);
 
 /**
  * @internal
+ * @brief Where the output of a connection is: the bytes that were written to it since its request started,
+ * the ones that its client took and the ones that still wait.
+ *
+ * @param[in] connection the connection
+ * @param[out] sent the bytes that its client took
+ * @return the bytes that were written: where the last one of them ends
+ * @threadsafety The loop of the connection.
+ */
+CERVER_HIDDEN u64 http_connection_output_position (const HttpConnection *connection, u64 *sent);
+
+/**
+ * @internal
+ * @brief Asks the socket of a connection, without waiting, if it takes no more bytes: what waits in its output
+ * waits for its client then, and not for a send of its loop that is on its way.
+ *
+ * @param[in] connection the connection
+ * @return true when its socket can not be written now
+ * @threadsafety The loop of the connection.
+ */
+CERVER_HIDDEN bool http_connection_output_is_stalled (const HttpConnection *connection);
+
+/**
+ * @internal
  * @brief Takes the parts of a response to be sent by the loop of the connection, without waiting for its socket:
  * their bytes are copied, so they only have to be valid during the call.
  *
@@ -744,6 +971,241 @@ CERVER_HIDDEN u8 http_connection_send (
 CERVER_HIDDEN u8 http_connection_send_file (
 	HttpConnection *connection, const int file, const off_t offset, const size_t length, int *error
 );
+
+/**
+ * @internal
+ * @brief Queues the head of the response of a stream of HTTP/2 in its output, without encoding it: the loop of
+ * its connection encodes it when it leaves. Any thread that writes the response of its request can call it.
+ *
+ * @param[in,out] connection the stream
+ * @param[in] head the head: its status (4 bytes) and its flags (1 byte), then each field as the length of its
+ * name (2 bytes), the one of its value (4 bytes), its name and its value, all in the order of the machine
+ * @param[in] length its size
+ * @param[out] error the errno of a head that was not taken, 0 on success
+ * @retval 0 the head waits in the output of the stream
+ * @retval 1 it was not taken: the response of the request is of its loop, its output failed, or without memory
+ * @since 3.0b-22
+ */
+CERVER_HIDDEN u8 http_connection_send_head (
+	HttpConnection *connection, const char *head, const size_t length, int *error
+);
+
+/**
+ * @internal
+ * @brief Starts a stream of a connection of HTTP/2 with the memory of a connection, taken with
+ * event_loop_stream_take (): it has no socket, the peer of its carrier, and its own request.
+ *
+ * @param[in,out] stream the connection of the stream
+ * @param[in,out] carrier the connection that has the socket
+ * @param[in] http2 what the stream is in the connection of HTTP/2
+ * @retval 0 on success, the stream reads its request
+ * @retval 1 on error, its memory was given back to its loop
+ * @since 3.0b-22
+ */
+CERVER_HIDDEN unsigned int http_connection_stream_start (
+	HttpConnection *stream, HttpConnection *carrier, struct Http2Stream *http2
+);
+
+/**
+ * @internal
+ * @brief The head of the request of a stream is in the head of its parser: its request goes on as one whose
+ * head was read, in its loop.
+ *
+ * @param[in,out] stream the connection of the stream
+ * @param[in] ended its client ended the stream with its headers: the request is complete
+ * @since 3.0b-22
+ */
+CERVER_HIDDEN void http_connection_stream_head (HttpConnection *stream, const bool ended);
+
+/**
+ * @internal
+ * @brief The head of the request of a stream can not be one of a request: it is answered as the request of
+ * HTTP/1.1 that its parser rejects for the same reason.
+ *
+ * @param[in,out] stream the connection of the stream
+ * @param[in] error why a parser would reject it
+ * @since 3.0b-22
+ */
+CERVER_HIDDEN void http_connection_stream_reject (HttpConnection *stream, const CerverHttpParserError error);
+
+/**
+ * @internal
+ * @brief Bytes of the body of the request of a stream arrived, or its end: its loop gives them to its receive
+ * when the request is its own, keeps them when a thread has it, and drops them when the request was answered.
+ *
+ * @param[in,out] stream the connection of the stream
+ * @param[in] bytes the bytes
+ * @param[in] length their size
+ * @param[in] ended its client ended the stream after them
+ * @return the bytes that the stream consumed now: the window of the stream gets them back. The ones that it
+ * keeps are consumed later (http2_stream_consumed ())
+ * @since 3.0b-22
+ */
+CERVER_HIDDEN size_t http_connection_stream_data (
+	HttpConnection *stream, const char *bytes, const size_t length, const bool ended
+);
+
+/**
+ * @internal
+ * @brief The client of a stream reset it, or its carrier ended: a request that its loop has ends, and the
+ * output of one that a thread handles fails, so it ends when the thread gives it back.
+ *
+ * @param[in,out] stream the connection of the stream
+ * @since 3.0b-22
+ */
+CERVER_HIDDEN void http_connection_stream_reset (HttpConnection *stream);
+
+/**
+ * @internal
+ * @brief Whether the loop of a stream reads the body of its request: it does, or it will once what it sends
+ * (a "100 Continue") left.
+ *
+ * @param[in] stream the connection of the stream
+ * @return false for a request that waits for a thread or for its authentication, that a thread handles, or that ended
+ */
+CERVER_HIDDEN bool http_connection_stream_reads (const HttpConnection *stream);
+
+/**
+ * @internal
+ * @brief The window of a stream was held back, or given back: the deadline of the read of its request is the
+ * one of a client that can not send, or the one of a client that can.
+ *
+ * @param[in,out] stream the connection of the stream; nothing changes when its loop does not read its request
+ */
+CERVER_HIDDEN void http_connection_stream_read_again (HttpConnection *stream);
+
+/**
+ * @internal
+ * @brief The memory that the body of the request of a stream keeps: the capacity of its buffer, that grows by
+ * more than the bytes that it has.
+ *
+ * @param[in] stream the connection of the stream
+ * @param[in] counted what was counted last
+ * @return the bytes; the ones that were counted last while its loop does not read the request
+ */
+CERVER_HIDDEN size_t http_connection_stream_buffered (const HttpConnection *stream, const size_t counted);
+
+/**
+ * @internal
+ * @brief The output of a stream has nothing left: what waited for it goes on (the end of its response, or the
+ * next piece of the one of a deferred request).
+ *
+ * @param[in,out] stream the connection of the stream
+ * @since 3.0b-22
+ */
+CERVER_HIDDEN void http_connection_stream_flushed (HttpConnection *stream);
+
+/**
+ * @internal
+ * @brief The first part of the output of a stream, for the loop that moves it to its carrier as frames.
+ *
+ * @param[in] stream the connection of the stream
+ * @return the part, NULL when the output is empty
+ * @since 3.0b-22
+ */
+CERVER_HIDDEN HttpConnectionOutput *http_connection_stream_output (const HttpConnection *stream);
+
+/**
+ * @internal
+ * @brief The bytes of a part of the output of a stream (http_connection_stream_output ()).
+ *
+ * @param[in] output the part
+ * @return its bytes
+ * @since 3.0b-22
+ */
+CERVER_HIDDEN const char *http_connection_stream_output_bytes (HttpConnectionOutput *output);
+
+/**
+ * @internal
+ * @brief Bytes of the first part of the output of a stream were moved to its carrier, or dropped: they are not
+ * of its output anymore, and a part without bytes left is released.
+ *
+ * @param[in,out] stream the connection of the stream
+ * @param[in] bytes the bytes of the part, or of its file
+ * @since 3.0b-22
+ */
+CERVER_HIDDEN void http_connection_stream_output_taken (HttpConnection *stream, const size_t bytes);
+
+/**
+ * @internal
+ * @brief The output of a stream can not go on (its response broke the rules of its stream): what it has is
+ * dropped and what its handler writes from now on fails.
+ *
+ * @param[in,out] stream the connection of the stream
+ * @param[in] error the errno of the writes that fail
+ * @since 3.0b-22
+ */
+CERVER_HIDDEN void http_connection_stream_output_fail (HttpConnection *stream, const int error);
+
+/**
+ * @internal
+ * @brief A stream that ended gives its memory back to its loop.
+ *
+ * @param[in,out] stream the connection of the stream, in #HTTP_CONNECTION_STATE_ENDING
+ * @since 3.0b-22
+ */
+CERVER_HIDDEN void http_connection_stream_recycle (HttpConnection *stream);
+
+/**
+ * @internal
+ * @brief The frames whose payload is a file that wait in the output of a carrier: each one holds a descriptor.
+ *
+ * @param[in] carrier the connection that has the socket
+ * @return the frames that were queued with http_connection_send_frame_file () and did not leave yet
+ * @since 3.0b-22
+ */
+CERVER_HIDDEN size_t http_connection_output_files (const HttpConnection *carrier);
+
+/**
+ * @internal
+ * @brief Queues a frame whose payload is a range of a file (a DATA frame) in the output of a carrier: its header
+ * and the range leave together.
+ *
+ * @param[in,out] carrier the connection that has the socket
+ * @param[in] header the header of the frame
+ * @param[in] header_length its size
+ * @param[in] file the file, that the carrier duplicates
+ * @param[in] offset where the range starts
+ * @param[in] length its size
+ * @retval 0 on success
+ * @retval 1 the output of the carrier failed, or without memory
+ * @since 3.0b-22
+ */
+CERVER_HIDDEN u8 http_connection_send_frame_file (
+	HttpConnection *carrier, const u8 *header, const size_t header_length,
+	const int file, const off_t offset, const size_t length
+);
+
+/**
+ * @internal
+ * @brief The pools of the cerver of a loop that finishes are closed: the streams of a connection that wait for
+ * a place in one of them are answered with 503, they would never get it.
+ *
+ * @param[in,out] carrier the connection that has the socket, in #HTTP_CONNECTION_STATE_MULTIPLEXED
+ * @since 3.0b-22
+ */
+CERVER_HIDDEN void http_connection_carrier_unpark_closed (HttpConnection *carrier);
+
+/**
+ * @internal
+ * @brief A loop that finishes takes back the deferred requests of the streams of a connection that nobody
+ * completed: their clients are answered, as http_connection_abandon () does with each one.
+ *
+ * @param[in,out] carrier the connection that has the socket, in #HTTP_CONNECTION_STATE_MULTIPLEXED
+ * @since 3.0b-22
+ */
+CERVER_HIDDEN void http_connection_carrier_abandon (HttpConnection *carrier);
+
+/**
+ * @internal
+ * @brief Settles a connection that carries streams at the end of an entry of its loop: its streams send what
+ * they can, the ones that sent everything go on, the ones that ended give their memory back, and the carrier
+ * sends its frames and reads again.
+ *
+ * @param[in,out] carrier the connection that has the socket
+ * @since 3.0b-22
+ */
+CERVER_HIDDEN void http_connection_carrier_settle (HttpConnection *carrier);
 
 /**
  * @internal

@@ -216,7 +216,8 @@ bool cerver_http_parser_has_body (const CerverHttpParser *parser) {
 
 	const CerverHttpHead *head = &parser->head;
 
-	return (head->flags & CERVER_HTTP_HEAD_CHUNKED) || (head->content_length > 0) || http_parser_needs_end (parser);
+	return (head->flags & (CERVER_HTTP_HEAD_CHUNKED | CERVER_HTTP_HEAD_STREAMED))
+		|| (head->content_length > 0) || http_parser_needs_end (parser);
 
 }
 

@@ -107,6 +107,11 @@ CERVER_EXPORT void cerver_http_set_max_file_size (
  * @brief Sets the seconds to receive the headers of a request; a client that is slower (like a slowloris) is
  * answered with 408.
  *
+ * It is also the time that a header block of a connection of HTTP/2 has to end, counted from its first frame:
+ * the frames that continue it do not renew it, and a connection whose block does not end in time ends with a
+ * GOAWAY frame with CANCEL. With this timeout disabled, the one of the request (cerver_http_set_request_timeout ())
+ * is used.
+ *
  * @param[in,out] http_cerver the CerverHttp
  * @param[in] headers_timeout the seconds, 0 disables the timeout; the default is
  * #CERVER_HTTP_DEFAULT_HEADERS_TIMEOUT

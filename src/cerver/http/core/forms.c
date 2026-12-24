@@ -493,11 +493,18 @@ static int http_receive_mpart_no_memory (HttpReceive *http_receive) {
 }
 
 // adds bytes to a header value, the filename or the value of the part, in the arena of the request:
-// only the max request size limits them
+// the max request size limits them, and in a stream of HTTP/2 the memory that its cerver gives to the bodies of
+// a connection too
 static int http_receive_mpart_text_append (
 	HttpReceive *http_receive, char **text, int *len, int *size,
 	const char *at, const size_t length
 ) {
+
+	if (http_receive_arena_is_over_buffer (http_receive, length)) {
+		return http_receive_reject (
+			http_receive, payload_too_large_error, HTTP_RECEIVE_STATUS_LIMIT
+		);
+	}
 
 	return http_multi_part_text_append (
 		http_request_get_arena (http_receive->request), text, len, size, at, length
