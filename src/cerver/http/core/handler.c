@@ -1982,17 +1982,31 @@ static bool http_receive_authorize_is_deferred (const HttpReceive *http_receive)
 
 }
 
-// the handler of the request reads its body by pieces: its endpoint asked for it, a body follows, and the
-// connection has a thread of its own that can wait for the body and a buffer to receive it into
-// (the request of an event loop and the one of a stream of HTTP/2 do not come here for their body)
+// the handler of the request reads its body by pieces: its endpoint asked for it, a body follows, and there is a
+// buffer to receive it into: the one of the thread of the connection, or the one of the thread of the pool that
+// handles the request of an event loop (the one of a stream of HTTP/2 does not come here for its body)
 static bool http_receive_body_streams (const HttpReceive *http_receive) {
 
 	const HttpEndpoint *endpoint = http_receive->endpoint;
 
 	return endpoint && endpoint->resolved.body_streaming
-		&& !http_receive->connection && !http_receive->http2
-		&& http_receive->source.buffer && http_receive->source.size
+		&& !http_receive->http2
+		&& (http_receive->connection || (http_receive->source.buffer && http_receive->source.size))
 		&& http_receive_has_body (http_receive);
+
+}
+
+bool http_receive_body_stream (HttpReceive *http_receive) {
+
+	const bool streams = http_receive_body_streams (http_receive);
+
+	if (streams) {
+		http_receive->body_streaming = true;
+
+		http_receive_parser_settings (http_receive)->on_body = http_receive_handle_body_piece;
+	}
+
+	return streams;
 
 }
 
@@ -2035,11 +2049,7 @@ static int http_receive_handle_headers_completed (llhttp_t *parser) {
 
 	// a handler that reads the body by pieces gets its request now: the parser stops before the body,
 	// and the handler makes it go on with what it reads
-	if (!authorized && http_receive_body_streams (http_receive)) {
-		http_receive->body_streaming = true;
-
-		http_receive_parser_settings (http_receive)->on_body = http_receive_handle_body_piece;
-
+	if (!authorized && http_receive_body_stream (http_receive)) {
 		http_receive->pause = HTTP_RECEIVE_PAUSE_HEADERS;
 
 		return HPE_PAUSED;
@@ -2382,6 +2392,7 @@ static HttpResponse *http_receive_body_error_response (const int error) {
 		case EFBIG: response = payload_too_large_error; break;
 		case EBADMSG: response = bad_request_error; break;
 		case ETIMEDOUT: response = request_timeout_error; break;
+		case ENOMEM: response = server_error; break;
 
 		default: break;
 	}
@@ -2807,20 +2818,14 @@ void http_receive_resume (HttpReceive *http_receive) {
 
 }
 
-// the request of a handler that reads its body by pieces is handled with its headers: the handler parses the
-// body from the buffer of the connection, where it also receives what is still to come, and when it is done the
-// bytes that are left in the buffer are the ones of the next request
-static void http_receive_handle_streamed (
-	HttpReceive *http_receive, const size_t length, char *packet_buffer, const size_t n_parsed
+void http_receive_dispatch_streamed (
+	HttpReceive *http_receive, const size_t length, const size_t position
 ) {
 
 	HttpReceiveSource *source = &http_receive->source;
 
-	// the bytes that were handled can start after the ones of a request before this one
-	const size_t offset = (size_t) (packet_buffer - source->buffer);
-
-	source->length = offset + length;
-	source->position = offset + n_parsed;
+	source->length = length;
+	source->position = position;
 	source->dispatched = true;
 
 	http_receive->pause = HTTP_RECEIVE_PAUSE_NONE;
@@ -2834,6 +2839,22 @@ static void http_receive_handle_streamed (
 	// answered with (a response that it compiled, a 304): the connection is closed, after reading for a while
 	// what its client is still sending
 	if (!source->ended) http_receive->keep_alive = false;
+
+}
+
+// the request of a handler that reads its body by pieces is handled with its headers: the handler parses the
+// body from the buffer of the connection, where it also receives what is still to come, and when it is done the
+// bytes that are left in the buffer are the ones of the next request
+static void http_receive_handle_streamed (
+	HttpReceive *http_receive, const size_t length, char *packet_buffer, const size_t n_parsed
+) {
+
+	const HttpReceiveSource *source = &http_receive->source;
+
+	// the bytes that were handled can start after the ones of a request before this one
+	const size_t offset = (size_t) (packet_buffer - source->buffer);
+
+	http_receive_dispatch_streamed (http_receive, offset + length, offset + n_parsed);
 
 	if (!http_receive_keeps_connection (http_receive)) http_receive_close (http_receive, !source->ended);
 

@@ -1270,6 +1270,31 @@ CERVER_HIDDEN void http_receive_dispatch (HttpReceive *http_receive);
 
 /**
  * @internal
+ * @brief Sets the body of an authorized request to be read by pieces by its handler, when its endpoint asked for it
+ * and a body follows: its parser stays before the body, and the request is handled with
+ * http_receive_dispatch_streamed ().
+ *
+ * @param[in,out] http_receive the receive
+ * @return true when the handler reads the body by pieces
+ * @since 2.1b-34
+ */
+CERVER_HIDDEN bool http_receive_body_stream (HttpReceive *http_receive);
+
+/**
+ * @internal
+ * @brief Handles a request whose handler reads its body by pieces, from the buffer of its HttpReceive::source.
+ *
+ * @param[in,out] http_receive the receive
+ * @param[in] length the bytes that the buffer has
+ * @param[in] position where the ones that were not parsed start
+ * @since 2.1b-34
+ */
+CERVER_HIDDEN void http_receive_dispatch_streamed (
+	HttpReceive *http_receive, const size_t length, const size_t position
+);
+
+/**
+ * @internal
  * @brief Returns whether cerver answers the complete request by itself with a short response (a redirect, an
  * OPTIONS, a 405 or the default routes of a request without an endpoint), so an event loop can answer it
  * without the pool.
