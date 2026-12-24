@@ -647,6 +647,38 @@ static void test_features_admin_preflight (void) {
 
 }
 
+#define FEATURES_TEST_REJECTED_BODY			((1 << 15) + (1 << 14))
+
+// a client that already sent all its body reads the whole 415, and then the end of the connection
+static void test_features_rejected_multi_part (void) {
+
+	static const char *header = {
+		"POST /features/echo HTTP/1.1\r\nHost: localhost\r\n"
+		"Content-Type: multipart/form-data; boundary=features\r\n"
+	};
+
+	char *request = (char *) malloc (FEATURES_TEST_REJECTED_BODY << 1);
+	test_check_ptr (request);
+
+	const int length = snprintf (
+		request, FEATURES_TEST_REJECTED_BODY, "%sContent-Length: %d\r\n\r\n", header, FEATURES_TEST_REJECTED_BODY
+	);
+
+	(void) memset (request + length, 'b', FEATURES_TEST_REJECTED_BODY);
+
+	FeaturesResponse response;
+	features_request (request, (size_t) length + FEATURES_TEST_REJECTED_BODY, &response);
+	features_expect_status (&response, "HTTP/1.1 415");
+	test_check_unsigned_eq (response.body_length, features_content_length (&response), NULL);
+
+	free (request);
+
+	// the next request is answered
+	features_get ("/features/small", NULL, &response);
+	features_expect_status (&response, "HTTP/1.1 200");
+
+}
+
 static void test_features_etag (void) {
 
 	FeaturesResponse response;
@@ -928,6 +960,7 @@ void http_tests_features (void) {
 	test_features_client_ip ();
 	test_features_cors ();
 	test_features_admin_preflight ();
+	test_features_rejected_multi_part ();
 	test_features_etag ();
 	test_features_static_files ();
 	test_features_compression ();

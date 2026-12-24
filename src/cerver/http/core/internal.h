@@ -205,6 +205,9 @@ CERVER_HIDDEN HttpResponse *catch_all;
 /** @internal @brief The 413 of a body, a header or a part that is too large. */
 CERVER_HIDDEN HttpResponse *payload_too_large_error;
 
+/** @internal @brief The 415 of a multi-part request to a route without the modifier for it. */
+CERVER_HIDDEN HttpResponse *unsupported_media_type_error;
+
 /** @internal @brief The 414 of a url that is too long. */
 CERVER_HIDDEN HttpResponse *uri_too_long_error;
 

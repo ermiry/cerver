@@ -13,6 +13,10 @@ The functions, their signatures and the ABI are the same.
   found, so an app that handles the values with parameters by itself receives them now as their type.
 - **The body of a form and a multi-part body are also parsed when their type is in uppercase,** and a type that only
   starts with `application/x-www-form-urlencoded` is not the one of a form.
+- **A multi-part request to a route without `HTTP_ROUTE_MODIFIER_MULTI_PART` is answered with 415,** after its
+  authentication and before its body, so its files are not saved. Set the modifier in every route that receives them, with
+  `http_route_set_modifier ()`, `http_endpoint_set_modifier ()` or `http_group_set_modifier ()`. The children of a route do
+  not take its modifier, and the endpoints of a group do. In a route that authenticates with the body, the 415 goes first.
 - **The preflight of an admin route has the headers that it asks for** in `Access-Control-Allow-Headers`, when CORS is
   enabled in the admin routes and the origin is allowed. One that asks for more headers than the ones that fit in a
   response is answered with 431.
