@@ -24,6 +24,16 @@ The functions, their signatures and the ABI are the same.
   enabled in the admin routes and the origin is allowed. One that asks for more headers than the ones that fit in a
   response is answered with 431. With authentication in the admin routes, that preflight is answered without it, only with
   the headers of CORS; every other request still needs it.
+- **A multi-part body has to end with its last boundary** (`--boundary--`): one that ends before it is answered with 400,
+  its handler is not called and its files are not kept. The line break after the last boundary is optional, and what
+  follows it is ignored. A request with an empty body is still handled without parts.
+- **`multipart/form-data` without parameters, or with spaces before them, is also the type of a multi-part request:** it
+  is answered with 415 in a route without the modifier, and with 400 when it has no boundary.
+- **`http_response_send_file ()` and `http_response_handle_video ()` return 1 before they send anything when the path is
+  not a regular file or it can not be opened,** so the handler can send its own response. A `HEAD` of a video only
+  receives the header.
+- **The copy of a JWT that was decoded with a `JwtKey` keeps its algorithm:** `jwt_dup ()` does not copy a key that the
+  token does not have, so the copy is encoded with `jwt_encode_with_key ()`.
 
 ## 2.0b-88 (from 2.0b-87)
 
