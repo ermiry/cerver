@@ -31,7 +31,8 @@ extern "C" {
  * @param[in,out] client the client
  * @param[in,out] connection the connection
  * @retval 0 the connection was established
- * @retval 1 a NULL argument or it failed to connect
+ * @retval 1 a NULL argument, a TCP connection of another client (or of none) when any of the two has TLS, or it failed to
+ * connect
  */
 CERVER_EXPORT unsigned int client_connect (
 	Client *client, struct _Connection *connection
@@ -100,7 +101,8 @@ CERVER_EXPORT unsigned int client_connect_to_cerver_async (
  * @param[in,out] client the client
  * @param[in,out] connection the connection, it must be active
  * @retval 0 the connection was started
- * @retval 1 a NULL argument, an inactive connection, or the client, the connection or the thread failed to start
+ * @retval 1 a NULL argument, an inactive connection, a connection with TLS and a client without it, or the client, the
+ * connection or the thread failed to start
  */
 CERVER_EXPORT int client_connection_start (
 	Client *client, struct _Connection *connection

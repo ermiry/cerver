@@ -40,6 +40,8 @@
 #include "cerver/threads/jobs.h"
 #include "cerver/threads/thread.h"
 
+#include "cerver/tls/internal.h"
+
 #include "cerver/utils/log.h"
 #include "cerver/utils/utils.h"
 
@@ -227,8 +229,14 @@ static bool connection_update_reconnect_attempt (
 	if (!connection_init (connection)) {
 		connection_set_state (connection, CONNECTION_STATE_CONNECTING);
 
+		// the TLS is the one of the client of the thread, also when the connection was taken out of it
+		ClientTls *client_tls = connection_client_tls_take (client, connection);
+
 		// the host is resolved again, so a cerver that moved to another address is found
-		if (!connection_connect_round (connection, true)) {
+		if (
+			!connection_connect_round (connection, client_tls, true)
+			&& !connection_connect_handshake (connection, client_tls)
+		) {
 			connection_set_active (connection, true);
 			(void) time (&connection->connected_timestamp);
 
@@ -248,6 +256,8 @@ static bool connection_update_reconnect_attempt (
 
 			connection_set_state (connection, CONNECTION_STATE_UNAVAILABLE);
 		}
+
+		client_tls_delete (client_tls);
 	}
 
 	if (!connected) {

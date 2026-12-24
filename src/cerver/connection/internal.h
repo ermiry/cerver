@@ -64,14 +64,59 @@ CERVER_HIDDEN void connection_synchronization_delete (Connection *connection);
 
 /**
  * @internal
- * @brief Tries once every resolved address of the cerver until one connects.
+ * @brief The TLS of the TCP connections of a client: a connect takes it once, for all of its steps.
+ *
+ * @param[in] client the client, it can be NULL
+ * @param[in] connection the connection
+ * @return the TLS, released with client_tls_delete (), NULL in the clear
+ */
+CERVER_HIDDEN struct _ClientTls *connection_client_tls_take (const struct _Client *client, const Connection *connection);
+
+/**
+ * @internal
+ * @brief A connection that had TLS never connects in the clear, also when it was taken out of its client.
+ *
+ * @param[in] connection the connection
+ * @param[in] client_tls the one of connection_client_tls_take (), NULL in the clear
+ * @return true when the connection needs TLS and there is none, so no attempt can connect
+ */
+CERVER_HIDDEN bool connection_connect_lacks_tls (const Connection *connection, const struct _ClientTls *client_tls);
+
+/**
+ * @internal
+ * @brief Tries once every resolved address of the cerver until one connects, with the TLS set in the socket, see
+ * connection_connect_handshake ().
  *
  * @param[in,out] connection the connection
+ * @param[in,out] client_tls the one of connection_client_tls_take (), NULL in the clear
  * @param[in] fresh true in the first round, when the socket of connection_init () can be used
  * @retval 0 an address connected
  * @retval 1 every address failed, or the connection was ended
  */
-CERVER_HIDDEN u8 connection_connect_round (Connection *connection, const bool fresh);
+CERVER_HIDDEN u8 connection_connect_round (Connection *connection, struct _ClientTls *client_tls, const bool fresh);
+
+/**
+ * @internal
+ * @brief Runs the handshake of a connection that connection_connect_round () connected with TLS: its sends fail until
+ * it ends.
+ *
+ * @param[in,out] connection the connection
+ * @param[in] client_tls the one of connection_connect_round ()
+ * @retval 0 the handshake ended, or there is no TLS
+ * @retval 1 the handshake failed or the connection was ended, its socket must be closed
+ */
+CERVER_HIDDEN u8 connection_connect_handshake (Connection *connection, const struct _ClientTls *client_tls);
+
+/**
+ * @internal
+ * @brief Connects like connection_connect (), with the TLS of the client that the caller already checked.
+ *
+ * @param[in,out] connection the connection
+ * @param[in] client the client, it can be NULL
+ * @retval 0 the connection was established
+ * @retval 1 it failed to connect
+ */
+CERVER_HIDDEN int connection_connect_with_client (Connection *connection, const struct _Client *client);
 
 /**
  * @internal

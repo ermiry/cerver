@@ -261,6 +261,12 @@ struct _Connection {
 	/** @brief The bad packets that the connection sent. */
 	u8 bad_packets;
 
+	/**
+	 * @brief The connection connects with TLS or it does not connect, set with __atomic by the first connect () for a
+	 * client with TLS and never cleared.
+	 */
+	bool tls_required;
+
 	/** @brief The flags that are passed to recv (). */
 	int receive_flags;
 	/** @brief The size in bytes of the buffer that the update thread receives into. */

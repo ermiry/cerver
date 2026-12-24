@@ -21,6 +21,7 @@ ClientTls *client_tls_create (TlsSettings *settings) {
 
 	ClientTls *client_tls = (ClientTls *) calloc (1, sizeof (ClientTls));
 	if (client_tls) {
+		client_tls->references = 1;
 		client_tls->settings = settings;
 		(void) pthread_mutex_init (&client_tls->mutex, NULL);
 	}
@@ -32,7 +33,7 @@ ClientTls *client_tls_create (TlsSettings *settings) {
 void client_tls_delete (void *client_tls_ptr) {
 
 	ClientTls *client_tls = (ClientTls *) client_tls_ptr;
-	if (client_tls) {
+	if (client_tls && !__atomic_sub_fetch (&client_tls->references, 1, __ATOMIC_ACQ_REL)) {
 		cerver_crypto_provider_tls_context_release (client_tls->context);
 		tls_settings_delete (client_tls->settings);
 
@@ -40,6 +41,22 @@ void client_tls_delete (void *client_tls_ptr) {
 
 		free (client_tls);
 	}
+
+}
+
+// a client in the clear does not take the lock
+ClientTls *client_tls_take (const struct _Client *client) {
+
+	if (!__atomic_load_n (&client->tls, __ATOMIC_ACQUIRE)) return NULL;
+
+	if (client->lock) (void) pthread_mutex_lock (client->lock);
+
+	ClientTls *client_tls = client->tls;
+	if (client_tls) (void) __atomic_add_fetch (&client_tls->references, 1, __ATOMIC_RELAXED);
+
+	if (client->lock) (void) pthread_mutex_unlock (client->lock);
+
+	return client_tls;
 
 }
 
@@ -80,9 +97,8 @@ static unsigned int client_tls_handshake_timeout (const TlsSettings *settings, c
 
 }
 
-TlsConnection *client_tls_connect (
-	ClientTls *client_tls, const int fd, const char *host, const u16 port,
-	const struct timespec *deadline, TlsFailure *failure
+TlsConnection *client_tls_connection_create (
+	ClientTls *client_tls, const int fd, const char *host, const u16 port, TlsFailure *failure
 ) {
 
 	*failure = TLS_FAILURE_NONE;
@@ -102,21 +118,57 @@ TlsConnection *client_tls_connect (
 
 		cerver_crypto_provider_tls_context_release (context);
 
-		if (!connection) {
-			*failure = TLS_FAILURE_MEMORY;
+		// the counters outlive the client
+		if (connection) {
+			(void) __atomic_add_fetch (&client_tls->references, 1, __ATOMIC_RELAXED);
+			connection->client_tls = client_tls;
 		}
 
-		else {
-			*failure = tls_connection_handshake (connection, client_tls_handshake_timeout (client_tls->settings, deadline));
+		else *failure = TLS_FAILURE_MEMORY;
+	}
 
-			if (*failure != TLS_FAILURE_NONE) {
-				tls_connection_delete (connection);
-				connection = NULL;
-			}
+	return connection;
+
+}
+
+TlsFailure client_tls_handshake (
+	const ClientTls *client_tls, TlsConnection *connection, const struct timespec *deadline
+) {
+
+	return tls_connection_handshake (connection, client_tls_handshake_timeout (client_tls->settings, deadline));
+
+}
+
+TlsConnection *client_tls_connect (
+	ClientTls *client_tls, const int fd, const char *host, const u16 port,
+	const struct timespec *deadline, TlsFailure *failure
+) {
+
+	TlsConnection *connection = client_tls_connection_create (client_tls, fd, host, port, failure);
+	if (connection) {
+		*failure = client_tls_handshake (client_tls, connection, deadline);
+
+		if (*failure != TLS_FAILURE_NONE) {
+			tls_connection_delete (connection);
+			connection = NULL;
 		}
 	}
 
 	return connection;
+
+}
+
+// a connect () that is running keeps the TLS that it took
+static ClientTls *client_tls_replace (Client *client, ClientTls *client_tls) {
+
+	if (client->lock) (void) pthread_mutex_lock (client->lock);
+
+	ClientTls *replaced = client->tls;
+	__atomic_store_n (&client->tls, client_tls, __ATOMIC_RELEASE);
+
+	if (client->lock) (void) pthread_mutex_unlock (client->lock);
+
+	return replaced;
 
 }
 
@@ -126,8 +178,7 @@ u8 client_set_tls (struct _Client *client, TlsSettings *settings) {
 
 	ClientTls *client_tls = (client && settings) ? client_tls_create (settings) : NULL;
 	if (client_tls) {
-		client_tls_delete (client->tls);
-		client->tls = client_tls;
+		client_tls_delete (client_tls_replace (client, client_tls));
 		retval = 0;
 	}
 
@@ -143,8 +194,11 @@ u8 client_tls_get_stats (const struct _Client *client, TlsStats *stats) {
 
 	u8 retval = 1;
 
-	if (client && client->tls && stats) {
-		tls_counters_copy (&client->tls->counters, stats);
+	ClientTls *client_tls = (client && stats) ? client_tls_take (client) : NULL;
+	if (client_tls) {
+		tls_counters_copy (&client_tls->counters, stats);
+		client_tls_delete (client_tls);
+
 		retval = 0;
 	}
 

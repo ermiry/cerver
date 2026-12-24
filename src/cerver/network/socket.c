@@ -222,6 +222,20 @@ void socket_replace (Socket *socket, const int fd) {
 
 }
 
+void socket_set_tls (Socket *socket, struct _TlsConnection *tls) {
+
+	// a send that saw the socket without TLS ends first
+	if (socket->write_mutex) (void) pthread_mutex_lock (socket->write_mutex);
+	(void) pthread_mutex_lock (&socket->close_mutex);
+
+	tls_connection_delete (socket->tls);
+	socket->tls = tls;
+
+	(void) pthread_mutex_unlock (&socket->close_mutex);
+	if (socket->write_mutex) (void) pthread_mutex_unlock (socket->write_mutex);
+
+}
+
 void socket_end_writes (Socket *socket) {
 
 	if (socket) {
