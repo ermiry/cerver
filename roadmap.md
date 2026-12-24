@@ -1602,6 +1602,22 @@ Un cerver con `CERVER_HANDLER_TYPE_EVENTS` sirve HTTP/2 sin un hilo por conexió
 - **La autenticación** (propia, y la remota que espera en el loop) corre antes del handler, como con el body en memoria.
 - **Lo que retiene un hilo:** el handler, mientras su cliente manda. Las subidas lentas van en un pool propio.
 
+#### 4.9.12 Rutas, archivos, cliente y autenticación (2.1b-35)
+
+Sin funciones nuevas, salvo un ajuste del cliente. El detalle de lo que cambia para el código está en
+`incompatibilities.md`.
+
+- **Las rutas deciden antes que los archivos de los static paths:** un archivo no se entrega cuando una ruta del
+  listener cubre su ruta, la de la url o la real, con un endpoint del método de la petición.
+- **Los archivos que se reciben después de su paquete:** cada espera por sus siguientes bytes dura unos timeouts del
+  socket, también en un cerver que hace poll; el que falla con bytes por llegar termina su conexión.
+- **El cliente HTTP:** un body que termina con su conexión solo está completo si el servidor la terminó en orden; con
+  TLS, con su close_notify, salvo que el cliente lo tolere (`http_request_client_set_unclean_close ()`).
+- **La autenticación remota:** un handler que deja una consulta esperando regresa `HTTP_AUTHENTICATION_PENDING`.
+- **Sin memoria:** una petición sin su url, su query o un header conocido se responde con 500, y una conexión sin
+  todo lo que su TLS necesita no se crea.
+- **El redirect del slash final** lleva la url completa en su `Location`.
+
 ### 4.10 Deprecación (2.1)
 
 - `http_route_*`, la capa de compatibilidad y THREADS para web registran un warning de obsoleto.
