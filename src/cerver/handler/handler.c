@@ -3121,14 +3121,15 @@ static u8 cerver_register_new_connection_auth_required (
 }
 
 #ifdef HANDLER_DEBUG
+// takes the sock fd and not the connection, a worker can delete it as soon as it is queued
 static void cerver_register_new_connection_log_queued (
-	const Cerver *cerver, const Connection *connection
+	const Cerver *cerver, const i32 sock_fd
 ) {
 
 	cerver_log (
 		LOG_TYPE_DEBUG, LOG_TYPE_HANDLER,
 		"Cerver %s queued sock fd <%d> connection - %u working - %u queued",
-		cerver->info->name, connection->socket->sock_fd,
+		cerver->info->name, sock_fd,
 		thpool_get_num_threads_working (cerver->thpool),
 		thpool_get_queued (cerver->thpool)
 	);
@@ -3153,13 +3154,17 @@ static u8 cerver_register_new_connection_normal_web (
 	);
 
 	if (cr) {
+		#ifdef HANDLER_DEBUG
+		const i32 sock_fd = connection->socket->sock_fd;
+		#endif
+
 		if (!thpool_add_work_with_reject (
 			cerver->thpool,
 			cerver_receive_http_work, cerver_receive_http_reject,
 			cr
 		)) {
 			#ifdef HANDLER_DEBUG
-			cerver_register_new_connection_log_queued (cerver, connection);
+			cerver_register_new_connection_log_queued (cerver, sock_fd);
 			#endif
 		}
 
@@ -3182,6 +3187,11 @@ static u8 cerver_register_new_connection_normal_default_create_detachable (
 
 	u8 retval = 1;
 
+	#ifdef HANDLER_DEBUG
+	// the thread can delete the connection as soon as it starts
+	const i32 sock_fd = cr->connection->socket->sock_fd;
+	#endif
+
 	// counted in the cerver, so its drain waits for the thread
 	if (!thread_group_create (
 		&cr->cerver->connection_threads,
@@ -3192,7 +3202,7 @@ static u8 cerver_register_new_connection_normal_default_create_detachable (
 		cerver_log (
 			LOG_TYPE_DEBUG, LOG_TYPE_HANDLER,
 			"Created detachable thread for sock fd <%d> connection",
-			cr->connection->socket->sock_fd
+			sock_fd
 		);
 		#endif
 
@@ -3219,13 +3229,17 @@ static u8 cerver_register_new_connection_normal_default_thpool (
 	Cerver *cerver, CerverReceive *cr
 ) {
 
+	#ifdef HANDLER_DEBUG
+	const i32 sock_fd = cr->connection->socket->sock_fd;
+	#endif
+
 	if (!thpool_add_work_with_reject (
 		cerver->thpool,
 		cerver_receive_threads_work, cerver_receive_threads_reject,
 		cr
 	)) {
 		#ifdef HANDLER_DEBUG
-		cerver_register_new_connection_log_queued (cerver, cr->connection);
+		cerver_register_new_connection_log_queued (cerver, sock_fd);
 		#endif
 	}
 
