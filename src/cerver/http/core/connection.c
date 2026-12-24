@@ -52,6 +52,7 @@ static void http_connection_kept (HttpConnection *connection);
 static void http_connection_idle (HttpConnection *connection);
 static void http_connection_parked_count (const HttpConnection *connection);
 static void http_connection_read (HttpConnection *connection);
+static void http_connection_submit (HttpConnection *connection, const HttpConnectionJob job);
 
 #pragma region buffers
 
@@ -105,6 +106,14 @@ static void http_connection_buffer_clear (HttpConnectionBuffer *buffer) {
 
 }
 
+static void http_connection_buffer_release (HttpConnectionBuffer *buffer) {
+
+	free (buffer->data);
+
+	(void) memset (buffer, 0, sizeof (HttpConnectionBuffer));
+
+}
+
 static bool http_connection_buffer_contains (
 	const HttpConnectionBuffer *buffer, const char *data
 ) {
@@ -146,10 +155,8 @@ void http_connection_strip (HttpConnection *connection) {
 	str_delete (connection->value_buffer);
 	connection->value_buffer = NULL;
 
-	free (connection->pending.data);
-	(void) memset (&connection->pending, 0, sizeof (HttpConnectionBuffer));
-	free (connection->output.data);
-	(void) memset (&connection->output, 0, sizeof (HttpConnectionBuffer));
+	http_connection_buffer_release (&connection->pending);
+	http_connection_buffer_release (&connection->output);
 
 }
 
@@ -488,6 +495,7 @@ static void http_connection_recycle (HttpConnection *connection) {
 	connection->next = HTTP_CONNECTION_NEXT_NONE;
 
 	connection->drained = 0;
+	connection->unread = false;
 
 	connection->preface_expected = false;
 	connection->preface_length = 0;
@@ -537,8 +545,9 @@ static void http_connection_end (HttpConnection *connection) {
 	if (connection->parked) http_connection_parked_count (connection);
 	event_loop_unpark (loop, connection);
 
-	if (http_receive_is_between_requests (&connection->receive)) event_loop_idle_closed (loop);
-	else http_access_request (&connection->receive);
+	// the thread that handled the last request of one that is unread logged it and released it: it was not idle
+	if (!http_receive_is_between_requests (&connection->receive)) http_access_request (&connection->receive);
+	else if (!connection->unread) event_loop_idle_closed (loop);
 
 	// the close of the socket would wait for a full socket to take the close_notify
 	http_connection_tls_close (connection);
@@ -765,6 +774,10 @@ static void http_connection_proceed (
 			http_connection_kept (connection);
 			break;
 
+		case HTTP_CONNECTION_NEXT_DISPATCH:
+			http_connection_submit (connection, HTTP_CONNECTION_JOB_DISPATCH);
+			break;
+
 		default:
 			http_connection_close (connection);
 			break;
@@ -930,7 +943,7 @@ static void http_connection_unavailable (HttpConnection *connection) {
 	// the body of a request that only has its headers is still arriving
 	http_connection_settle (
 		connection,
-		(connection->job == HTTP_CONNECTION_JOB_DISPATCH) ?
+		((connection->job == HTTP_CONNECTION_JOB_DISPATCH) && !connection->receive.body_streaming) ?
 			HTTP_CONNECTION_NEXT_CLOSE : HTTP_CONNECTION_NEXT_LINGER
 	);
 
@@ -1163,12 +1176,14 @@ static void http_connection_message (HttpConnection *connection) {
 
 }
 
-// the job that the parser stopped for: the authentication of the request before its body, or the complete request
+// the job that the parser stopped for: the authentication of the request before its body, the complete request, or
+// the one whose handler reads its body by pieces, once its "100 Continue" was written
 static void http_connection_pause (HttpConnection *connection) {
 
 	switch (connection->receive.pause) {
 		case HTTP_RECEIVE_PAUSE_HEADERS:
-			http_connection_submit (connection, HTTP_CONNECTION_JOB_AUTHORIZE);
+			if (connection->receive.body_streaming) http_connection_settle (connection, HTTP_CONNECTION_NEXT_DISPATCH);
+			else http_connection_submit (connection, HTTP_CONNECTION_JOB_AUTHORIZE);
 			break;
 
 		case HTTP_RECEIVE_PAUSE_MESSAGE:
@@ -2024,8 +2039,10 @@ static HttpConnectionFollow http_connection_follow_paused (
 		return http_connection_follow_give (connection, HTTP_CONNECTION_OUTCOME_PAUSED);
 	}
 
-	return (connection->receive.pause == HTTP_RECEIVE_PAUSE_MESSAGE) ?
-		HTTP_CONNECTION_FOLLOW_HANDLE : http_connection_follow_authorize (connection, lane);
+	const bool handles = (connection->receive.pause == HTTP_RECEIVE_PAUSE_MESSAGE) || connection->receive.body_streaming;
+
+	return handles ? HTTP_CONNECTION_FOLLOW_HANDLE :
+		http_connection_follow_authorize (connection, lane);
 
 }
 
@@ -2074,6 +2091,8 @@ static HttpConnectionFollow http_connection_follow_authorize (
 		return http_remote_is_waiting (receive) ?
 			http_connection_follow_remote (connection) : http_connection_follow_give (connection, HTTP_CONNECTION_OUTCOME_FAILED);
 	}
+
+	if (http_receive_body_stream (receive)) return HTTP_CONNECTION_FOLLOW_HANDLE;
 
 	http_receive_resume (receive);
 
@@ -2206,12 +2225,36 @@ static bool http_connection_work_keep (HttpConnection *connection) {
 
 }
 
+// the handler answered before it read the body of its request to its end: the thread logs the request and releases
+// its data, and the loop reads what the client still sends before it closes the connection
+static void http_connection_work_unread (HttpConnection *connection) {
+
+	HttpReceive *receive = &connection->receive;
+	const EventLoop *loop = connection->loop;
+
+	http_access_request (receive);
+
+	if (loop->observer) loop->observer (receive, loop->observer_args);
+
+	if (http_receive_reset (receive)) http_connection_work_abandon (connection);
+
+	else {
+		connection->outcome = HTTP_CONNECTION_OUTCOME_UNREAD;
+
+		event_loop_complete (connection->loop, connection);
+	}
+
+}
+
 // returns true when the thread has the next request of the connection to handle it
 static bool http_connection_work_end (HttpConnection *connection) {
+
+	const HttpReceiveSource *source = &connection->receive.source;
 
 	bool handles = false;
 
 	if (http_receive_keeps_connection (&connection->receive)) handles = http_connection_work_keep (connection);
+	else if (source->dispatched && !source->ended) http_connection_work_unread (connection);
 	else http_connection_work_close (connection);
 
 	return handles;
@@ -2243,11 +2286,46 @@ static bool http_connection_work_handled (HttpConnection *connection) {
 
 }
 
+// the handler reads the body of its request by pieces, from the connection that its thread owns meanwhile: the rest
+// of the body is received where the bytes that came with the headers are; what is left there after the body is the
+// next request
+static void http_connection_work_streamed (HttpConnection *connection) {
+
+	HttpReceive *receive = &connection->receive;
+	HttpReceiveSource *source = &receive->source;
+	HttpConnectionBuffer *pending = &connection->pending;
+
+	// without memory the body is received in what the buffer has, and the read of one without a buffer is an ENOMEM
+	(void) http_connection_buffer_reserve (pending, HTTP_CONNECTION_BODY_BUFFER_SIZE, HTTP_CONNECTION_PENDING_MAX_SIZE);
+
+	source->buffer = pending->data;
+	source->size = pending->size;
+
+	http_receive_dispatch_streamed (receive, pending->length, 0);
+
+	const size_t left = source->ended ? receive->unparsed : 0;
+
+	if (left) (void) http_connection_pending_keep (connection, pending->data + source->position, left);
+	else http_connection_buffer_release (pending);
+
+	source->buffer = NULL;
+	source->size = 0;
+
+}
+
+// handles the request that the connection has
+static void http_connection_work_request (HttpConnection *connection) {
+
+	if (connection->receive.body_streaming) http_connection_work_streamed (connection);
+	else http_receive_dispatch (&connection->receive);
+
+}
+
 // the requests that the thread finds while it follows the connection
 static void http_connection_work_next_requests (HttpConnection *connection, bool handles) {
 
 	while (handles) {
-		http_receive_dispatch (&connection->receive);
+		http_connection_work_request (connection);
 
 		handles = http_connection_work_handled (connection);
 	}
@@ -2450,10 +2528,16 @@ void http_connection_remote_answered (HttpConnection *connection) {
 }
 
 // the request was authorized: the parser continues with the bytes of the body that arrived with the headers,
-// without them it still has to be told to continue
+// without them it still has to be told to continue; a handler that reads the body by pieces gets its request now
 static void http_connection_resume (HttpConnection *connection) {
 
 	http_connection_set_state (connection, HTTP_CONNECTION_STATE_READ);
+
+	if (http_receive_body_stream (&connection->receive)) {
+		http_connection_settle (connection, HTTP_CONNECTION_NEXT_DISPATCH);
+
+		return;
+	}
 
 	http_receive_resume (&connection->receive);
 
@@ -2516,6 +2600,23 @@ static void http_connection_followed (HttpConnection *connection) {
 
 }
 
+// the handler of the last request of the connection did not read its body to its end: the request was logged and
+// released, and what its client is still sending is read for a short time before the close
+static void http_connection_unread (HttpConnection *connection) {
+
+	connection->unread = true;
+
+	connection->job = HTTP_CONNECTION_JOB_NONE;
+	connection->outcome = HTTP_CONNECTION_OUTCOME_NONE;
+
+	event_loop_connection_attach (connection->loop, connection);
+
+	http_connection_set_state (connection, HTTP_CONNECTION_STATE_READ);
+
+	http_connection_settle (connection, HTTP_CONNECTION_NEXT_LINGER);
+
+}
+
 void http_connection_completed (HttpConnection *connection) {
 
 	switch (connection->outcome) {
@@ -2566,6 +2667,11 @@ void http_connection_completed (HttpConnection *connection) {
 		// its authentication sent a remote request, the loop runs it
 		case HTTP_CONNECTION_OUTCOME_REMOTE:
 			http_connection_remote_wait (connection);
+			break;
+
+		// its request was handled before its body was read to its end
+		case HTTP_CONNECTION_OUTCOME_UNREAD:
+			http_connection_unread (connection);
 			break;
 
 		default:
