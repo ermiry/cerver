@@ -667,7 +667,7 @@ CERVER_EXPORT u8 http_response_create_and_send (
 );
 
 /**
- * @brief Sends a file whose status is already known, with its Content-Type, its Content-Length and its validators
+ * @brief Opens a regular file and sends it with its Content-Type, its Content-Length and its validators
  * (ETag, Last-Modified).
  *
  * A 200 to a request whose validators match is answered with 304 Not Modified; a HEAD request only gets the header.
@@ -675,7 +675,7 @@ CERVER_EXPORT u8 http_response_create_and_send (
  * @param[in] http_receive the receive of the request
  * @param[in] status the status
  * @param[in] filename the path of the file
- * @param[in] filestatus the status of the file
+ * @param[out] filestatus the status of the file that was opened
  * @retval 0 the file was sent
  * @retval 1 it was not sent
  * @note For the internal methods of cerver.
@@ -696,7 +696,8 @@ CERVER_PRIVATE u8 http_response_send_file_internal (
  * @param[in] filename the path of the file
  * @retval 0 the file was sent
  * @retval 1 the file was not found, it is not a regular file, it could not be opened, or it was not sent
- * @note When the file can not be opened nothing was sent, so the handler can send another response.
+ * @note When it returns 1, http_receive->responded is false if nothing was sent: only then the handler can send another
+ * response.
  */
 CERVER_EXPORT u8 http_response_send_file (
 	const struct _HttpReceive *http_receive,
@@ -779,12 +780,15 @@ CERVER_EXPORT u8 http_response_render_json (
  * (http_cerver_set_video_chunk_size (), #HTTP_RESPONSE_VIDEO_CHUNK_SIZE by default) bytes, and `bytes=-N` the
  * last N; a range that starts after the end of the video gets 416 with a Content-Range of the unsatisfied range
  * (`bytes`, an asterisk, a slash and the size of the video). The content type comes from the extension of the file
- * (MP4 without one).
+ * (MP4 without one). A HEAD request only gets the header of the whole video, without its Range.
  *
  * @param[in] http_receive the receive of the request
  * @param[in] filename the path of the video
  * @retval 0 the response was sent
- * @retval 1 the video was not found, it could not be opened, or the response could not be created or sent
+ * @retval 1 the video was not found, it is not a regular file, it could not be opened, or the response could not be
+ * created or sent
+ * @note When it returns 1, http_receive->responded is false if nothing was sent: only then the handler can send another
+ * response.
  * @since 2.0b-75 (the 200 and the 416)
  */
 CERVER_EXPORT u8 http_response_handle_video (
