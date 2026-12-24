@@ -59,6 +59,7 @@
 #define POLLS_FPS						32
 #define POLLS_NO_TIMEOUT				0
 #define POLLS_PLAYER_TIMEOUT			1
+#define POLLS_SLOW_SECONDS				3
 
 #define POLLS_SEND_SIZE					2048
 #define POLLS_DATA_SIZE					8192
@@ -155,6 +156,9 @@ static unsigned int polls_end_callbacks = 0;
 
 // the end of the game waits to see if another thread ends a connection of the client
 static bool polls_end_waits = false;
+static bool polls_update_waits = false;
+static unsigned int polls_slow_updates = 0;
+static unsigned int polls_teardowns = 0;
 
 static PollsBroadcast polls_broadcast = POLLS_BROADCAST_NONE;
 static unsigned int polls_updates = 0;
@@ -189,6 +193,9 @@ static void polls_reset (void) {
 	polls_custom_handlers = 0;
 	polls_end_callbacks = 0;
 	polls_end_waits = false;
+	polls_update_waits = false;
+	polls_slow_updates = 0;
+	polls_teardowns = 0;
 
 	polls_broadcast = POLLS_BROADCAST_NONE;
 	polls_updates = 0;
@@ -358,12 +365,25 @@ static void polls_game_update (void *cerver_lobby_ptr) {
 
 }
 
+// a frame that takes longer than the timeout of the players
+static void polls_game_update_slow (void *lobby_ptr) {
+
+	(void) lobby_ptr;
+
+	if (__atomic_exchange_n (&polls_update_waits, false, __ATOMIC_SEQ_CST)) {
+		test_counter_add (&polls_slow_updates);
+		(void) sleep (POLLS_SLOW_SECONDS);
+	}
+
+}
+
 static void *polls_game_start (void *lobby_ptr) {
 
 	Lobby *lobby = (Lobby *) lobby_ptr;
 
 	lobby_set_packet_handler (lobby, polls_lobby_handler);
 	if (polls_broadcasts_from (POLLS_BROADCAST_UPDATE)) lobby_set_update (lobby, polls_game_update);
+	if (__atomic_load_n (&polls_update_waits, __ATOMIC_SEQ_CST)) lobby_set_update (lobby, polls_game_update_slow);
 	polls_lobby_set (lobby_reference (lobby));
 
 	return NULL;
@@ -1637,6 +1657,67 @@ static void polls_late_lobby (const CerverHandlerType handler_type) {
 
 }
 
+static void *polls_teardown_thread (void *lobby_ptr) {
+
+	(void) lobby_teardown (NULL, (Lobby *) lobby_ptr);
+	test_counter_add (&polls_teardowns);
+
+	return NULL;
+
+}
+
+// the players stop sending while another thread ends their lobby, that waits for its update
+static void polls_teardown_inactive (const CerverHandlerType handler_type) {
+
+	const PollsConfig config = { handler_type, false, false, POLLS_PLAYER_TIMEOUT };
+	PollsCerver polls;
+	polls_cerver_start (&polls, &config);
+
+	__atomic_store_n (&polls_update_waits, true, __ATOMIC_SEQ_CST);
+
+	PollsPlayer first, second;
+	polls_connect (&first, &polls);
+	polls_connect (&second, &polls);
+	polls_create (&first);
+	polls_join (&second, first.summary.id);
+	polls_start (&first);
+
+	test_check_unsigned_eq (test_wait_counter (&polls_slow_updates, 1, TEST_WAIT_SECONDS), 1, NULL);
+
+	pthread_t thread;
+	test_check_int_eq (
+		pthread_create (&thread, NULL, polls_teardown_thread, __atomic_load_n (&polls_lobby, __ATOMIC_SEQ_CST)), 0, NULL
+	);
+	test_check_unsigned_eq (test_wait_counter (&polls_teardowns, 1, TEST_WAIT_SECONDS), 1, NULL);
+	test_check_int_eq (pthread_join (thread, NULL), 0, NULL);
+
+	polls_check_event (CERVER_EVENT_LOBBY_DESTROY, 1);
+	test_check_unsigned_eq (polls_read (&polls_end_callbacks), 1, NULL);
+
+	// the clients are of the cerver again
+	polls_ping (&first, POLLS_APP_LAST, polls_cerver_packets);
+	polls_ping (&second, POLLS_APP_LAST, polls_cerver_packets);
+
+	polls_go (&first, POLLS_GONE_CLOSE);
+	polls_go (&second, POLLS_GONE_CLOSE);
+	polls_check_event (CERVER_EVENT_CLIENT_DROPPED, 2);
+
+	polls_cerver_stop (&polls);
+
+}
+
+static void test_polls_teardown_inactive_poll (void) {
+
+	polls_teardown_inactive (CERVER_HANDLER_TYPE_POLL);
+
+}
+
+static void test_polls_teardown_inactive_threads (void) {
+
+	polls_teardown_inactive (CERVER_HANDLER_TYPE_THREADS);
+
+}
+
 static void test_polls_late_lobby_poll (void) {
 
 	polls_late_lobby (CERVER_HANDLER_TYPE_POLL);
@@ -1681,6 +1762,8 @@ void game_tests_polls (void) {
 	test_run (test_polls_late_gone_threads);
 	test_run (test_polls_late_lobby_poll);
 	test_run (test_polls_late_lobby_threads);
+	test_run (test_polls_teardown_inactive_poll);
+	test_run (test_polls_teardown_inactive_threads);
 
 	(void) printf ("Done with GAME polls tests!\n\n");
 
