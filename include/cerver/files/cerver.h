@@ -117,7 +117,8 @@ CERVER_PRIVATE FileCerver *file_cerver_new (void);
  * @brief Releases a files cerver: its paths, its uploads path and its stats.
  *
  * @param[in] file_cerver_ptr the files cerver, it can be NULL
- * @note For the internal methods of cerver.
+ * @note For the internal methods of cerver, and for cerver_set_cerver_data () in a CERVER_TYPE_CUSTOM that handles files:
+ * its data is a FileCerver only with this delete.
  */
 CERVER_PRIVATE void file_cerver_delete (void *file_cerver_ptr);
 
