@@ -906,6 +906,8 @@ void http_response_compile_header_with_cerver (
 	HttpResponse *response, const HttpCerver *http_cerver
 ) {
 
+	if (!response) return;
+
 	http_response_header_release (response);
 
 	if (response->incomplete) return;
@@ -949,15 +951,15 @@ u8 http_response_compile_with_cerver (
 			response->res_len = 0;
 		}
 
-		if (response->incomplete) return retval;
+		// a response is never sent with only its data
+		if (response->incomplete || !response->header) return retval;
 
 		response->res_len = response->header_len + response->data_len;
 		response->res = malloc (response->res_len);
 		if (response->res) {
 			char *end = (char *) response->res;
 
-			// a response without its header yet has only its data (memcpy () does not take a NULL source)
-			if (response->header) (void) memcpy (end, response->header, response->header_len);
+			(void) memcpy (end, response->header, response->header_len);
 
 			if (response->data) {
 				end += response->header_len;
@@ -1918,7 +1920,12 @@ u8 http_response_send_message (
 
 	u8 retval = 1;
 
-	if (
+	// the request is still not answered, so the client gets a 500
+	if (!header) {
+		cerver_log_error ("http_response_send () - The response does not have a header");
+	}
+
+	else if (
 		!(options & HTTP_RESPONSE_SEND_OPTION_STREAM)
 		&& (http_receive->stream.state != HTTP_STREAM_STATE_NONE)
 	) {
