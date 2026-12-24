@@ -715,7 +715,24 @@ u8 client_connection_drop (
 
 }
 
-// removes the connection from the client referred to by the sock fd by calling client_connection_drop ()
+// the threads of a game cerver go through the connections of its clients with its lock,
+// so the one that ends leaves the list with that lock, and it is deleted after the unlock
+// returns 0 on success, 1 on error
+static u8 client_connection_drop_from_cerver (
+	Cerver *cerver, Client *client, Connection *connection
+) {
+
+	game_cerver_lock (cerver);
+	const bool removed = (dlist_remove (client->connections, connection, NULL) != NULL);
+	game_cerver_unlock (cerver);
+
+	if (removed) connection_drop (cerver, connection);
+
+	return removed ? 0 : 1;
+
+}
+
+// removes the connection from the client referred to by the sock fd
 // and also remove the client & connection from the cerver's structures when needed
 // also checks if there is another active connection in the client, if not it will be dropped
 // returns the resulting status after the operation
@@ -760,11 +777,7 @@ ClientConnectionsStatus client_remove_connection_with_sock_fd (
 				(void) connection_remove_from_cerver (cerver, connection);
 
 				// remove, close & delete the connection
-				if (!client_connection_drop (
-					cerver,
-					client,
-					connection
-				)) {
+				if (!client_connection_drop_from_cerver (cerver, client, connection)) {
 					cerver_event_trigger (
 						CERVER_EVENT_CLIENT_CLOSE_CONNECTION,
 						cerver,
@@ -804,11 +817,7 @@ ClientConnectionsStatus client_remove_connection_with_sock_fd (
 					// remove the connection from cerver structures & poll array
 					(void) connection_remove_from_cerver (cerver, connection);
 
-					if (!client_connection_drop (
-						cerver,
-						client,
-						connection
-					)) {
+					if (!client_connection_drop_from_cerver (cerver, client, connection)) {
 						cerver_event_trigger (
 							CERVER_EVENT_CLIENT_CLOSE_CONNECTION,
 							cerver,
