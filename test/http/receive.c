@@ -2615,6 +2615,103 @@ static void test_receive_static_case (
 
 }
 
+#define TEST_RECEIVE_VIDEO_FILE				TEST_RECEIVE_ROOT_PATH "/video.webm"
+#define TEST_RECEIVE_SOCKET_FILE			TEST_RECEIVE_ROOT_PATH "/socket.webm"
+#define TEST_RECEIVE_UNREADABLE_FILE		TEST_RECEIVE_ROOT_PATH "/unreadable.webm"
+
+static const char *video_file_content = { "0123456789" };
+
+// the path that the handlers of /file and /video send, and what they returned
+static const char *sent_path = NULL;
+static u8 sent_result = 0;
+
+static void test_receive_file_handler (const HttpReceive *http_receive, const HttpRequest *request) {
+
+	(void) request;
+
+	sent_result = http_response_send_file (http_receive, HTTP_STATUS_OK, sent_path);
+	if (sent_result) (void) http_response_send (not_found_error, http_receive);
+
+}
+
+static void test_receive_video_handler (const HttpReceive *http_receive, const HttpRequest *request) {
+
+	(void) request;
+
+	sent_result = http_response_handle_video (http_receive, sent_path);
+	if (sent_result) (void) http_response_send (not_found_error, http_receive);
+
+}
+
+static void test_receive_sent_case (
+	Cerver *cerver, const char *method, const char *url, const char *headers,
+	const char *path, const char *status, const char *body
+) {
+
+	char request[TEST_RECEIVE_BEARER_REQUEST_SIZE];
+	(void) snprintf (
+		request, TEST_RECEIVE_BEARER_REQUEST_SIZE,
+		"%s %s HTTP/1.1\r\nHost: localhost:8080\r\n%s\r\n", method, url, headers
+	);
+
+	sent_path = path;
+	test_receive_whole_case (cerver, path, request);
+
+	test_receive_expect (test_receive_status_is (status));
+	test_receive_expect (test_receive_count_responses () == 1);
+
+	if (body) {
+		const char *end = strstr (result.response, "\r\n\r\n");
+		test_receive_expect (end && !strcmp (end + strlen ("\r\n\r\n"), body));
+	}
+
+}
+
+// a file that can not be sent never gets a 200
+static void test_receive_sent_files (void) {
+
+	Cerver *cerver = cerver_create_web ("test-receive-sent", 8080, 2);
+	test_check_ptr (cerver);
+	HttpCerver *http_cerver = http_cerver_get (cerver);
+
+	HttpGroup *files = http_cerver_group_create (http_cerver, "/");
+	test_check_ptr (http_group_get (files, "file", test_receive_file_handler));
+	test_check_ptr (http_group_get (files, "video", test_receive_video_handler));
+	test_check_unsigned_eq (http_cerver_init (http_cerver), 0, NULL);
+
+	// a run that failed could leave them
+	(void) unlink (TEST_RECEIVE_UNREADABLE_FILE);
+	(void) unlink (TEST_RECEIVE_SOCKET_FILE);
+
+	test_receive_write_file (TEST_RECEIVE_VIDEO_FILE, video_file_content);
+	test_receive_write_file (TEST_RECEIVE_UNREADABLE_FILE, video_file_content);
+	test_check_int_eq (chmod (TEST_RECEIVE_UNREADABLE_FILE, 0), 0, NULL);
+
+	// it exists but it can not be opened, also by root
+	test_check_int_eq (mknod (TEST_RECEIVE_SOCKET_FILE, S_IFSOCK | S_IRUSR | S_IWUSR, 0), 0, NULL);
+
+	static const char *urls[] = { "/file", "/video" };
+	for (size_t i = 0; i < (sizeof (urls) / sizeof (const char *)); i++) {
+		test_receive_sent_case (cerver, "GET", urls[i], "", TEST_RECEIVE_VIDEO_FILE, "200", video_file_content);
+		test_receive_expect (sent_result == 0);
+
+		test_receive_sent_case (cerver, "GET", urls[i], "", TEST_RECEIVE_UPLOADS_PATH, "404", NULL);
+		test_receive_sent_case (cerver, "GET", urls[i], "", TEST_RECEIVE_SOCKET_FILE, "404", NULL);
+		test_receive_sent_case (cerver, "GET", urls[i], "", TEST_RECEIVE_ROOT_PATH "/nothing", "404", NULL);
+
+		if (geteuid ()) test_receive_sent_case (cerver, "GET", urls[i], "", TEST_RECEIVE_UNREADABLE_FILE, "404", NULL);
+	}
+
+	test_receive_sent_case (cerver, "GET", "/video", "Range: bytes=2-4\r\n", TEST_RECEIVE_VIDEO_FILE, "206", "234");
+
+	(void) unlink (TEST_RECEIVE_VIDEO_FILE);
+	(void) unlink (TEST_RECEIVE_UNREADABLE_FILE);
+	(void) unlink (TEST_RECEIVE_SOCKET_FILE);
+
+	(void) cerver_teardown (cerver);
+
+}
+
 // a public static path and a private one, with its authentication
 static Cerver *test_receive_static_cerver_create (
 	const HttpRouteAuthType auth_type, HttpStaticPath **private_path
@@ -4727,6 +4824,7 @@ void http_tests_receive (void) {
 	test_receive_static_custom_authentication ();
 	test_receive_static_bearer_authentication ();
 	test_receive_route_files ();
+	test_receive_sent_files ();
 
 	test_receive_admin ();
 	test_receive_admin_preflight ();

@@ -695,7 +695,8 @@ CERVER_PRIVATE u8 http_response_send_file_internal (
  * @param[in] status the status
  * @param[in] filename the path of the file
  * @retval 0 the file was sent
- * @retval 1 the file was not found or it was not sent
+ * @retval 1 the file was not found, it is not a regular file, it could not be opened, or it was not sent
+ * @note When the file can not be opened nothing was sent, so the handler can send another response.
  */
 CERVER_EXPORT u8 http_response_send_file (
 	const struct _HttpReceive *http_receive,
