@@ -358,6 +358,15 @@ CERVER_HIDDEN bool http_content_type_has_mime (const char *value, const char *mi
 
 /**
  * @internal
+ * @brief Gets the name of a part as a text that can be printed.
+ *
+ * @param[in] mpart the part
+ * @return its name, or "NULL" when it arrived without one
+ */
+CERVER_HIDDEN const char *http_multi_part_name_text (const MultiPart *mpart);
+
+/**
+ * @internal
  * @brief Returns whether a content type is a multipart form.
  *
  * @param[in] content the value of the Content-Type header, it must not be NULL
