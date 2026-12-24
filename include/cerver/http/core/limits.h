@@ -49,8 +49,10 @@ CERVER_EXPORT void http_cerver_set_max_url_size (
  * @brief Sets the max size in bytes of all the headers of a request; bigger headers are answered with 431.
  *
  * @param[in,out] http_cerver the HttpCerver
- * @param[in] max_header_size the size, 0 disables the limit of cerver (http_parser keeps its own); the default is
+ * @param[in] max_header_size the size, 0 disables the limit of cerver; the default is
  * #HTTP_CERVER_DEFAULT_MAX_HEADER_SIZE
+ * @note The parser has its own limit, #HTTP_MAX_HEADER_SIZE (80 KB), for the first line and the headers together. It
+ * is also there with 0 or with a bigger size.
  * @note Since 2.0b-83 it also limits the names and the values of all the headers of each part of a multipart body,
  * its filename included; the count starts again in each part.
  */

@@ -220,7 +220,7 @@ CERVER_PUBLIC const char *jwt_get_grant (
  * Return the value of an integer grant.
  *
  * Returns the int value for a grant (e.g. "exp"). If it does not exist,
- * 0 will be returned.
+ * -1 will be returned, so compare the value: -1 is also true in a condition.
  *
  * @param jwt Pointer to a JWT object.
  * @param grant String containing the name of the grant to return a value
@@ -240,7 +240,7 @@ CERVER_PUBLIC long jwt_get_grant_int (
  * Return the value of an boolean grant.
  *
  * Returns the int value for a grant (e.g. "exp"). If it does not exist,
- * 0 will be returned.
+ * -1 will be returned, so compare the value: -1 is also true in a condition.
  *
  * @param jwt Pointer to a JWT object.
  * @param grant String containing the name of the grant to return a value
@@ -402,7 +402,7 @@ CERVER_PUBLIC const char *jwt_get_header (
  * Return the value of an integer header.
  *
  * Returns the int value for a header (e.g. ""). If it does not exist,
- * 0 will be returned.
+ * -1 will be returned, so compare the value: -1 is also true in a condition.
  *
  * @param jwt Pointer to a JWT object.
  * @param header String containing the name of the header to return a value
@@ -422,7 +422,7 @@ CERVER_PUBLIC long jwt_get_header_int (
  * Return the value of an boolean header.
  *
  * Returns the int value for a header (e.g. ""). If it does not exist,
- * 0 will be returned.
+ * -1 will be returned, so compare the value: -1 is also true in a condition.
  *
  * @param jwt Pointer to a JWT object.
  * @param header String containing the name of the header to return a value
@@ -808,7 +808,7 @@ CERVER_PUBLIC int jwt_valid_add_grant_int (
  * Return the value of an integer required grant.
  *
  * Returns the int value for a grant (e.g. "exp"). If it does not exist,
- * 0 will be returned.
+ * -1 will be returned, so compare the value: -1 is also true in a condition.
  *
  * @param jwt_valid Pointer to a JWT validation object.
  * @param grant String containing the name of the grant to return a value
@@ -849,7 +849,7 @@ CERVER_PUBLIC int jwt_valid_add_grant_bool (
  * Return the value of an boolean required grant.
  *
  * Returns the int value for a grant (e.g. "exp"). If it does not exist,
- * 0 will be returned.
+ * -1 will be returned, so compare the value: -1 is also true in a condition.
  *
  * @param jwt_valid Pointer to a JWT validation object.
  * @param grant String containing the name of the grant to return a value
