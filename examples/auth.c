@@ -279,8 +279,7 @@ static void *on_client_failed_auth (void *event_data_ptr) {
 		printf ("\n");
 		cerver_log (
 			LOG_TYPE_EVENT, LOG_TYPE_CLIENT,
-			"Client failed to authenticate connection with sock fd %d to cerver %s!\n",
-			event_data->connection->socket->sock_fd, 
+			"Client failed to authenticate to cerver %s!\n",
 			event_data->cerver->info->name
 		);
 
