@@ -1591,6 +1591,17 @@ Un cerver con `CERVER_HANDLER_TYPE_EVENTS` sirve HTTP/2 sin un hilo por conexió
   corren en el pool, y en el loop solo con `loop_callbacks` o cuando el loop ya se detiene.
 - **Lo que no se hizo:** reiniciar el orden de los frames que ya están en la salida cuando cambia una prioridad.
 
+#### 4.9.11 El body por partes de HTTP/1.1 en el loop (2.1b-34)
+
+- **La misma API que en los hilos** (`http_endpoint_set_body_streaming ()`): el loop lee la cabeza, y el hilo del pool
+  que corre el handler lee el body de la conexión, como ya hacía al seguir una conexión keep-alive. El loop no lee la
+  conexión mientras tanto.
+- **Lo que llegó con la cabeza** y lo que sobra del body (la petición siguiente) pasan por `HttpConnection::pending`.
+- **Un handler que no lee su body hasta el fin** cierra la conexión después de su respuesta; el loop descarta por un
+  tiempo lo que el cliente todavía manda, para que reciba la respuesta y no un reset.
+- **La autenticación** (propia, y la remota que espera en el loop) corre antes del handler, como con el body en memoria.
+- **Lo que retiene un hilo:** el handler, mientras su cliente manda. Las subidas lentas van en un pool propio.
+
 ### 4.10 Deprecación (2.1)
 
 - `http_route_*`, la capa de compatibilidad y THREADS para web registran un warning de obsoleto.
