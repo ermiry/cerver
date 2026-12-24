@@ -3,6 +3,20 @@
 The changes of each version that can break code, binaries or peers built with the version before it, the newest first.
 Unlike `CHANGELOG.md`, which only has the current version, every entry stays here.
 
+## 2.0b-89 (from 2.0b-88)
+
+The functions, their signatures and the ABI are the same.
+
+- **The type of a request is compared without case and without its parameters:** `http_request_get_content_type ()`,
+  `http_request_content_type_is_json ()`, `http_content_type_with_mime ()` and `http_content_type_is_json ()` find
+  `application/json; charset=utf-8`, `Application/JSON` and `text/html`. Before, only the exact value of the table was
+  found, so an app that handles the values with parameters by itself receives them now as their type.
+- **The body of a form and a multi-part body are also parsed when their type is in uppercase,** and a type that only
+  starts with `application/x-www-form-urlencoded` is not the one of a form.
+- **The preflight of an admin route has the headers that it asks for** in `Access-Control-Allow-Headers`, when CORS is
+  enabled in the admin routes and the origin is allowed. One that asks for more headers than the ones that fit in a
+  response is answered with 431.
+
 ## 2.0b-88 (from 2.0b-87)
 
 The functions, their signatures and the ABI are the same.
