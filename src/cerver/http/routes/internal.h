@@ -765,6 +765,39 @@ CERVER_PRIVATE bool http_tree_match (
 );
 
 /**
+ * @brief Takes a route that has a path.
+ *
+ * @param[in,out] args the ones of the visit
+ * @param[in] node the node of the route, with endpoints
+ * @param[in] literal whether the path of the route has no params
+ * @param[in] path the path, with the upper and lower case letters of the literals of the route
+ * @param[in] path_len the length of the path
+ * @return true to stop the visit
+ */
+typedef bool (*HttpTreeNodeVisit)(
+	void *args, const HttpRouteNode *node, const bool literal, const char *path, const size_t path_len
+);
+
+/**
+ * @brief Visits every route that has a path, without its upper and lower case (ASCII): all of its literals, its
+ * params and its wildcards, whatever their methods and their listeners, not only the one that a request uses. The path
+ * "/" is never visited, no file has it.
+ *
+ * @param[in] tree the compiled tree
+ * @param[in] original a copy of the path
+ * @param[in,out] path the path, that is written as each route has it and is restored after its visit
+ * @param[in] path_len the length of the path
+ * @param[in] visit takes each route
+ * @param[in,out] args the ones of the visit
+ * @return true if a visit stopped it
+ * @note For the internal methods of cerver.
+ */
+CERVER_PRIVATE bool http_tree_visit_path (
+	const HttpTree *tree, const char *original, char *path, const size_t path_len,
+	const HttpTreeNodeVisit visit, void *args
+);
+
+/**
  * @brief Matches a path with the routes that a listener serves, like http_tree_match () does with all of them: a
  * node that the listener does not serve is skipped, and the match continues with the params and the wildcard.
  *

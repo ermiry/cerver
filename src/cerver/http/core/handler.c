@@ -2073,10 +2073,135 @@ static int http_receive_handle_headers_completed (HttpReceive *http_receive) {
 
 }
 
+// a file that was found in a static path, and what its request needs to know if a route has its path
+typedef struct HttpReceiveFile {
+
+	CerverHttpMethod method;
+	u32 listener;
+
+	// the name that is compared with the routes, it has the path inside the static path at its end
+	const char *filename;
+	const char *original;
+	const struct stat *status;
+
+} HttpReceiveFile;
+
+// an endpoint that the listener serves, or one of another listener when its path has no params
+static bool http_receive_file_is_endpoint (
+	const HttpReceiveFile *file, const HttpRouteNode *node, const CerverHttpMethod method, const bool literal
+) {
+
+	const HttpEndpoint *endpoint = node->endpoints[method];
+
+	return endpoint && (literal || cerver_http_endpoint_is_served (endpoint, file->listener));
+
+}
+
+// the disk can have the same file with other upper and lower case letters: the one of the route is the file
+// when both names are the same one in the disk
+static bool http_receive_file_is_same (
+	const HttpReceiveFile *file, const char *path, const size_t path_len
+) {
+
+	if (!memcmp (path, file->original, path_len)) return true;
+
+	struct stat status = CERVER_ZERO_INITIALIZER;
+
+	return !stat (file->filename, &status)
+		&& (status.st_dev == file->status->st_dev) && (status.st_ino == file->status->st_ino);
+
+}
+
+// a HEAD also takes the GET
+static bool http_receive_file_is_route (
+	void *args, const HttpRouteNode *node, const bool literal, const char *path, const size_t path_len
+) {
+
+	const HttpReceiveFile *file = (const HttpReceiveFile *) args;
+
+	const bool is_endpoint = http_receive_file_is_endpoint (file, node, file->method, literal)
+		|| ((file->method == REQUEST_METHOD_HEAD)
+			&& http_receive_file_is_endpoint (file, node, REQUEST_METHOD_GET, literal));
+
+	return is_endpoint && http_receive_file_is_same (file, path, path_len);
+
+}
+
+// the path inside a static path is the one of a route, as it is written or as the disk also takes it
+static bool http_receive_file_name_is_route (
+	const HttpTree *tree, const HttpReceiveFile *request_file, char *filename, const size_t static_path_len
+) {
+
+	char *path = filename + static_path_len;
+	const size_t path_len = strlen (path);
+
+	char original[PATH_MAX] = { 0 };
+	(void) memcpy (original, path, path_len + 1);
+
+	HttpReceiveFile file = *request_file;
+	file.filename = filename;
+	file.original = original;
+
+	return http_tree_visit_path (tree, original, path, path_len, http_receive_file_is_route, &file);
+
+}
+
+// the file of a route is only answered by its route: any route of its path with the method of the request decides,
+// also when the request was for another route, of another method, that has the same path. The path is the one of the
+// url and the real one of the file, that is another one with a symbolic link or in a disk that does not distinguish
+// the case of the letters. A request without its file is answered as one of a file that does not exist
+static bool http_receive_file_is_hidden (
+	const HttpReceive *http_receive, const HttpStaticPath *static_path,
+	char *real_filename, const size_t real_static_path_len, const struct stat *filestatus
+) {
+
+	const HttpTree *tree = http_receive->http_cerver->tree;
+
+	const HttpReceiveFile file = {
+		http_receive->request->method, http_receive_get_listener (http_receive), NULL, NULL, filestatus
+	};
+
+	char filename[CERVER_HTTP_STATIC_FILE_SIZE] = { 0 };
+	const int written = snprintf (
+		filename, CERVER_HTTP_STATIC_FILE_SIZE,
+		"%s%s", static_path->path->str, http_receive->request->url->str
+	);
+
+	return (written < 0) || (written >= CERVER_HTTP_STATIC_FILE_SIZE)
+		|| http_receive_file_name_is_route (tree, &file, filename, static_path->path->len)
+		|| http_receive_file_name_is_route (tree, &file, real_filename, real_static_path_len);
+
+}
+
+// the disk takes a path with an empty segment, "." or ".." as another one, that is not the one that the routes had
+static bool http_receive_file_url_is_canonical (const char *url) {
+
+	bool is_canonical = (*url == '/');
+
+	const char *segment = url;
+	while (is_canonical && segment) {
+		segment += 1;
+
+		const char *end = strchr (segment, '/');
+		const size_t length = end ? (size_t) (end - segment) : strlen (segment);
+
+		is_canonical = length
+			&& !((length == 1) && (segment[0] == '.'))
+			&& !((length == 2) && (segment[0] == '.') && (segment[1] == '.'));
+
+		segment = end;
+	}
+
+	return is_canonical;
+
+}
+
 // sets in real_filename (PATH_MAX bytes) the real path of the url inside the static path
+// and in real_static_path_len where its path inside the static path starts
 // returns false if the path does not fit or if it is outside the static path ("..", symbolic links)
 static bool cerver_http_static_path_resolve (
-	const HttpStaticPath *static_path, const char *url, char *real_filename
+	const HttpStaticPath *static_path, const char *url,
+	char *real_filename, size_t *real_static_path_len
 ) {
 
 	char filename[CERVER_HTTP_STATIC_FILE_SIZE] = { 0 };
@@ -2093,30 +2218,35 @@ static bool cerver_http_static_path_resolve (
 	if (!realpath (filename, real_filename)) return false;
 	if (!realpath (static_path->path->str, real_static_path)) return false;
 
-	const size_t real_static_path_len = strlen (real_static_path);
+	*real_static_path_len = strlen (real_static_path);
 
-	return !strncmp (real_filename, real_static_path, real_static_path_len)
-		&& (real_filename[real_static_path_len] == '/');
+	return !strncmp (real_filename, real_static_path, *real_static_path_len)
+		&& (real_filename[*real_static_path_len] == '/');
 
 }
 
 // the first static path that has the file of the url, with its real path and its status,
-// only regular files are served
-// returns NULL if none has it
+// only regular files are served, and never the one of a route
+// returns NULL if none has it, or if the url has an empty segment, "." or ".."
 static const HttpStaticPath *cerver_http_static_path_find (
-	const HttpCerver *http_cerver, const char *url,
+	const HttpReceive *http_receive,
 	char *real_filename, struct stat *filestatus
 ) {
 
 	const HttpStaticPath *found = NULL;
 
-	for (ListElement *le = dlist_start (http_cerver->static_paths); le && !found; le = le->next) {
+	const char *url = http_receive->request->url->str;
+	if (!http_receive_file_url_is_canonical (url)) return NULL;
+
+	for (ListElement *le = dlist_start (http_receive->http_cerver->static_paths); le && !found; le = le->next) {
 		const HttpStaticPath *static_path = (const HttpStaticPath *) le->data;
+		size_t real_static_path_len = 0;
 
 		(void) memset (filestatus, 0, sizeof (struct stat));
 		if (
-			cerver_http_static_path_resolve (static_path, url, real_filename)
+			cerver_http_static_path_resolve (static_path, url, real_filename, &real_static_path_len)
 			&& !stat (real_filename, filestatus) && S_ISREG (filestatus->st_mode)
+			&& !http_receive_file_is_hidden (http_receive, static_path, real_filename, real_static_path_len, filestatus)
 		) {
 			found = static_path;
 		}
@@ -2154,7 +2284,7 @@ static bool http_receive_handle_static_authenticate (
 	struct stat filestatus = CERVER_ZERO_INITIALIZER;
 
 	const HttpStaticPath *static_path = cerver_http_static_path_find (
-		http_receive->http_cerver, request->url->str, real_filename, &filestatus
+		http_receive, real_filename, &filestatus
 	);
 
 	if (!static_path) static_path = cerver_http_static_path_first_protected (http_receive->http_cerver);
@@ -2195,7 +2325,7 @@ static void http_receive_handle_serve_file (HttpReceive *http_receive) {
 	struct stat filestatus = CERVER_ZERO_INITIALIZER;
 
 	const bool found = cerver_http_static_path_find (
-		http_receive->http_cerver, http_receive->request->url->str, real_filename, &filestatus
+		http_receive, real_filename, &filestatus
 	) != NULL;
 
 	if (found) {
