@@ -1,5 +1,7 @@
 #include <errno.h>
+#include <limits.h>
 #include <stdbool.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -2759,6 +2761,14 @@ static void test_receive_sent_files (void) {
 	test_receive_sent_case (cerver, "GET", "/video", "Range: bytes=9223372036854775807-\r\n", TEST_RECEIVE_VIDEO_FILE, "416", NULL);
 	test_receive_sent_case (cerver, "GET", "/video", "Range: bytes=10-\r\n", TEST_RECEIVE_VIDEO_FILE, "416", NULL);
 	test_receive_sent_case (cerver, "GET", "/video", "Range: bytes=9-\r\n", TEST_RECEIVE_VIDEO_FILE, "206", "9");
+
+	// a chunk without a limit sends the rest of the video
+	static const size_t chunk_sizes[] = { SIZE_MAX, (size_t) LONG_MAX, 8, 9 };
+	for (size_t i = 0; i < (sizeof (chunk_sizes) / sizeof (size_t)); i++) {
+		http_cerver_set_video_chunk_size (http_cerver, chunk_sizes[i]);
+		test_receive_sent_case (cerver, "GET", "/video", "Range: bytes=2-\r\n", TEST_RECEIVE_VIDEO_FILE, "206", "23456789");
+		test_receive_expect (test_receive_has_header ("Content-Range: bytes 2-9/10\r\n"));
+	}
 
 	(void) unlink (TEST_RECEIVE_VIDEO_FILE);
 	(void) unlink (TEST_RECEIVE_UNREADABLE_FILE);
