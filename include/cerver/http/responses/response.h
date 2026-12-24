@@ -696,8 +696,8 @@ CERVER_PRIVATE u8 http_response_send_file_internal (
  * @param[in] filename the path of the file
  * @retval 0 the file was sent
  * @retval 1 the file was not found, it is not a regular file, it could not be opened, or it was not sent
- * @note When it returns 1, http_receive->responded is false if nothing was sent: only then the handler can send another
- * response.
+ * @note When it returns 1, http_receive->responded is false if it did not try to send a response: only then the handler
+ * can send another one.
  */
 CERVER_EXPORT u8 http_response_send_file (
 	const struct _HttpReceive *http_receive,
@@ -713,7 +713,8 @@ CERVER_EXPORT u8 http_response_send_file (
  * @param[in] format the printf () format of the path, truncated to FILENAME_DEFAULT_SIZE - 1 characters
  * @param[in] ... the arguments of the format
  * @retval 0 the file was sent
- * @retval 1 the file was not found or it was not sent
+ * @retval 1 the same as http_response_send_file (), whose note about
+ * http_receive->responded is also true here
  */
 CERVER_EXPORT u8 http_response_send_file_generate (
 	const struct _HttpReceive *http_receive,
@@ -787,8 +788,8 @@ CERVER_EXPORT u8 http_response_render_json (
  * @retval 0 the response was sent
  * @retval 1 the video was not found, it is not a regular file, it could not be opened, or the response could not be
  * created or sent
- * @note When it returns 1, http_receive->responded is false if nothing was sent: only then the handler can send another
- * response.
+ * @note When it returns 1, http_receive->responded is false if it did not try to send a response: only then the handler
+ * can send another one.
  * @since 2.0b-75 (the 200 and the 416)
  */
 CERVER_EXPORT u8 http_response_handle_video (
@@ -803,7 +804,8 @@ CERVER_EXPORT u8 http_response_handle_video (
  * @param[in] format the printf () format of the path, truncated to FILENAME_DEFAULT_SIZE - 1 characters
  * @param[in] ... the arguments of the format
  * @retval 0 the piece was sent
- * @retval 1 the video was not found, it could not be opened or the piece was not sent
+ * @retval 1 the same as http_response_handle_video (), whose note about
+ * http_receive->responded is also true here
  */
 CERVER_EXPORT u8 http_response_handle_video_generate (
 	const struct _HttpReceive *http_receive,
