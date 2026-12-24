@@ -9,13 +9,13 @@ Unlike `CHANGELOG.md`, which only has the current version, every entry stays her
 
 - **The files and the values of a request are counted with an `unsigned int`:** `n_files` and `n_values` of `HttpRequest`,
   and what `http_request_get_n_files ()` and `http_request_get_n_values ()` return. A binding of another language has to
-  declare the new type of both functions.
+  declare the new type of both functions, and of both fields if it reads the struct.
 - **New:** `cerver_version_get ()` returns the id of the version of the library that is loaded. `CERVER_VERSION` is the one
   of the headers of the program.
 - **The type of a request is compared without case and without its parameters:** `http_request_get_content_type ()`,
   `http_request_content_type_is_json ()`, `http_content_type_with_mime ()` and `http_content_type_is_json ()` find
-  `application/json; charset=utf-8`, `Application/JSON` and `text/html`. Before, only the exact value of the table was
-  found, so an app that handles the values with parameters by itself receives them now as their type.
+  `application/json; charset=utf-8`, `Application/JSON` and `text/html`. An app that handles the values with parameters
+  by itself receives them as their type.
 - **The body of a form and a multi-part body are also parsed when their type is in uppercase,** and a type that only
   starts with `application/x-www-form-urlencoded` is not the one of a form.
 - **A multi-part request to a route without `HTTP_ROUTE_MODIFIER_MULTI_PART` is answered with 415,** after its
