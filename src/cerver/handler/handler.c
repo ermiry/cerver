@@ -1971,6 +1971,24 @@ static inline bool cerver_receive_should_retry (const int error) {
 
 }
 
+// a connection that is on hold is read up to the end of its packet: what follows an authentication
+// stays in the socket, for the one that receives from the connection next
+static size_t cerver_receive_size (const CerverReceive *cr, const size_t packet_buffer_size) {
+
+	size_t size = packet_buffer_size;
+
+	if (
+		(cr->type == RECEIVE_TYPE_ON_HOLD)
+		&& (cr->cerver->handle_received_buffer == cerver_receive_handle_buffer)
+	) {
+		const size_t missing = receive_handle_missing (&cr->connection->receive_handle);
+		if (missing < size) size = missing;
+	}
+
+	return size;
+
+}
+
 void cerver_receive_internal (
 	CerverReceive *cr,
 	char *packet_buffer, const size_t packet_buffer_size
@@ -1982,7 +2000,7 @@ void cerver_receive_internal (
 
 	ssize_t rc = recv (
 		cr->socket->sock_fd,
-		packet_buffer, packet_buffer_size,
+		packet_buffer, cerver_receive_size (cr, packet_buffer_size),
 		0
 	);
 
@@ -3688,15 +3706,44 @@ i32 cerver_poll_get_idx_with_sock_fd (Cerver *cerver, i32 sock_fd) {
 
 }
 
-static u8 cerver_poll_register_connection_internal (
-	Cerver *cerver, Connection *connection
-) {
+// the smallest fd is 0, and its reserved slot can not have the -1 of a free one
+#define CERVER_POLL_RESERVED_OFFSET					2
+
+// a slot that is reserved has the fd as a negative that poll () ignores, and that is not the -1 of a free one
+static inline i32 cerver_poll_reserved_fd (const i32 sock_fd) {
+
+	return -sock_fd - CERVER_POLL_RESERVED_OFFSET;
+
+}
+
+// the slot of the sock fd, also when it is only reserved, -1 without one
+static i32 cerver_poll_get_slot (Cerver *cerver, const i32 sock_fd) {
+
+	i32 idx = -1;
+
+	// only a cerver that polls its connections has the fds, and a closed socket has the fd of the free slots
+	if (cerver->fds && (sock_fd > -1)) {
+		idx = cerver_poll_get_idx_with_sock_fd (cerver, sock_fd);
+		if (idx < 0) idx = cerver_poll_get_idx_with_sock_fd (cerver, cerver_poll_reserved_fd (sock_fd));
+	}
+
+	return idx;
+
+}
+
+static bool cerver_poll_slot_is_reserved (const Cerver *cerver, const i32 idx) {
+
+	return (idx > -1) && (cerver->fds[idx].fd < 0);
+
+}
+
+static u8 cerver_poll_register_fd (Cerver *cerver, const i32 fd) {
 
 	u8 retval = 1;
 
 	i32 idx = cerver_poll_get_free_idx (cerver);
 	if (idx > -1) {
-		cerver->fds[idx].fd = connection->socket->sock_fd;
+		cerver->fds[idx].fd = fd;
 		cerver->fds[idx].events = POLLIN;
 		cerver->fds[idx].revents = 0;
 		cerver->current_n_fds++;
@@ -3707,7 +3754,7 @@ static u8 cerver_poll_register_connection_internal (
 		cerver_log (
 			LOG_TYPE_DEBUG, LOG_TYPE_CERVER,
 			"Added sock fd <%d> to cerver %s MAIN poll, idx: %i",
-			connection->socket->sock_fd, cerver->info->name, idx
+			fd, cerver->info->name, idx
 		);
 		#endif
 
@@ -3751,29 +3798,15 @@ static bool cerver_poll_reached_max (Cerver *cerver) {
 
 }
 
-// regsiters a client connection to the cerver's mains poll structure
-// and maps the sock fd to the client
-// returns 0 on success, 1 on error
-u8 cerver_poll_register_connection (
-	Cerver *cerver, Connection *connection
-) {
+// takes a new slot for the fd, called with the poll lock
+static u8 cerver_poll_add (Cerver *cerver, const i32 fd) {
 
 	u8 retval = 1;
 
-	if (cerver && connection) {
-		pthread_mutex_lock (cerver->poll_lock);
+	if (!cerver_poll_reached_max (cerver)) {
+		retval = cerver_poll_register_fd (cerver, fd);
 
-		if (cerver_poll_reached_max (cerver)) {
-			retval = 1;
-		}
-
-		else if (!cerver_poll_register_connection_internal (
-			cerver, connection
-		)) {
-			retval = 0;
-		}
-
-		else {
+		if (retval) {
 			#ifdef CERVER_DEBUG
 			cerver_log (
 				LOG_TYPE_WARNING, LOG_TYPE_NONE,
@@ -3791,17 +3824,72 @@ u8 cerver_poll_register_connection (
 			}
 
 			// try again to register the connection
-			else {
-				retval = cerver_poll_register_connection_internal (
-					cerver, connection
-				);
-			}
+			else retval = cerver_poll_register_fd (cerver, fd);
 		}
-
-		pthread_mutex_unlock (cerver->poll_lock);
 	}
 
 	return retval;
+
+}
+
+// regsiters a client connection to the cerver's mains poll structure
+// and maps the sock fd to the client, one that has a reserved slot starts to be polled in it
+// returns 0 on success, 1 on error
+u8 cerver_poll_register_connection (
+	Cerver *cerver, Connection *connection
+) {
+
+	u8 retval = 1;
+
+	if (cerver && connection) {
+		const i32 sock_fd = connection->socket->sock_fd;
+
+		(void) pthread_mutex_lock (cerver->poll_lock);
+
+		const i32 idx = cerver_poll_get_slot (cerver, sock_fd);
+		if (cerver_poll_slot_is_reserved (cerver, idx)) {
+			cerver->fds[idx].fd = sock_fd;
+			cerver->fds[idx].revents = 0;
+
+			retval = 0;
+		}
+
+		else retval = cerver_poll_add (cerver, sock_fd);
+
+		(void) pthread_mutex_unlock (cerver->poll_lock);
+	}
+
+	return retval;
+
+}
+
+u8 cerver_poll_reserve_connection (Cerver *cerver, Connection *connection) {
+
+	(void) pthread_mutex_lock (cerver->poll_lock);
+
+	const u8 retval = cerver_poll_add (cerver, cerver_poll_reserved_fd (connection->socket->sock_fd));
+
+	(void) pthread_mutex_unlock (cerver->poll_lock);
+
+	return retval;
+
+}
+
+bool cerver_poll_is_reserved (Cerver *cerver, const i32 sock_fd) {
+
+	(void) pthread_mutex_lock (cerver->poll_lock);
+
+	const bool reserved = cerver_poll_slot_is_reserved (cerver, cerver_poll_get_slot (cerver, sock_fd));
+
+	(void) pthread_mutex_unlock (cerver->poll_lock);
+
+	return reserved;
+
+}
+
+void cerver_poll_release_reserved (Cerver *cerver, const i32 sock_fd) {
+
+	if (cerver_poll_is_reserved (cerver, sock_fd)) (void) cerver_poll_unregister_sock_fd (cerver, sock_fd);
 
 }
 
@@ -3814,10 +3902,7 @@ u8 cerver_poll_unregister_sock_fd (Cerver *cerver, const i32 sock_fd) {
 	if (cerver) {
 		pthread_mutex_lock (cerver->poll_lock);
 
-		// get the idx of the sock fd in the cerver poll fds,
-		// only a cerver that polls its connections has them
-		// and a closed socket has the fd of the free slots
-		i32 idx = (cerver->fds && (sock_fd > -1)) ? cerver_poll_get_idx_with_sock_fd (cerver, sock_fd) : -1;
+		const i32 idx = cerver_poll_get_slot (cerver, sock_fd);
 		if (idx > -1) {
 			cerver->fds[idx].fd = -1;
 			cerver->fds[idx].events = 0;

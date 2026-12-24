@@ -311,6 +311,18 @@ CERVER_HIDDEN ReceiveError client_receive_data (
 	size_t requested_data
 );
 
+/**
+ * @internal
+ * @brief Registers a client with its only connection as client_register_to_cerver (), but the connection only takes
+ * its place in the poll: cerver_handler_register_connection () starts to receive from it.
+ *
+ * @param[in,out] cerver the cerver
+ * @param[in,out] client the client
+ * @retval 0 the client is registered
+ * @retval 1 it could not be registered, or the poll is full
+ */
+CERVER_HIDDEN u8 client_register_to_cerver_reserved (struct _Cerver *cerver, Client *client);
+
 #ifdef __cplusplus
 }
 #endif
