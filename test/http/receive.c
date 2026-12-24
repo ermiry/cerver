@@ -3007,6 +3007,297 @@ static void test_receive_static_bearer_authentication (void) {
 
 }
 
+#define TEST_RECEIVE_ROUTES_PATH			TEST_RECEIVE_ROOT_PATH "/routes"
+#define TEST_RECEIVE_ROUTE_FILE_BODY		(1 << 4)
+
+static const char *route_file_content = { "route-file-content" };
+static const char *free_file_content = { "free-file-content" };
+
+// the handler of a route is never needed: its answer says that the route was used
+static void test_receive_route_file_handler (const HttpReceive *http_receive, const HttpRequest *request) {
+
+	(void) http_receive;
+	(void) request;
+
+}
+
+static unsigned int test_receive_route_file_authentication (
+	const HttpReceive *http_receive, const HttpRequest *request
+) {
+
+	(void) http_receive;
+	(void) request;
+
+	return 1;
+
+}
+
+static const char *route_files_directories[] = {
+	"", "/dir", "/docs", "/files", "/FILES", "/data", "/v2", "/sub",
+	"/partner", "/users", "/users/0123456789abcdef01234567", "/users/free"
+};
+
+static const char *route_files[] = {
+	"/report.txt", "/admin", "/docs/b.txt", "/files/a.txt", "/other.txt", "/methods.txt", "/limited.txt",
+	"/files/post.txt", "/docs/post.txt", "/sub/post.txt", "/files/other.txt",
+	"/users/0123456789abcdef01234567/x.txt", "/data/real.txt", "/v2/c.txt"
+};
+
+// the same file with other names in its disk, like in one that does not distinguish the case of the letters
+static const char *route_files_links[][2] = {
+	{ "/report.txt", "/REPORT.txt" }, { "/files/a.txt", "/FILES/a.txt" }, { "/files/post.txt", "/FILES/post.txt" },
+	{ "/other.txt", "/OTHER.txt" },
+	{ "/methods.txt", "/METHODS.txt" }
+};
+
+static const char *free_files[] = {
+	"/free.txt", "/Report.txt", "/post.txt", "/users/free/x.txt", "/partner/x.txt"
+};
+
+static void test_receive_route_files_path (const char *name, char *path) {
+
+	(void) snprintf (path, TEST_RECEIVE_PATH_SIZE, "%s%s", TEST_RECEIVE_ROUTES_PATH, name);
+
+}
+
+static void test_receive_route_files_create (void) {
+
+	char path[TEST_RECEIVE_PATH_SIZE] = { 0 };
+	char link_path[TEST_RECEIVE_PATH_SIZE] = { 0 };
+
+	for (size_t idx = 0; idx < sizeof (route_files_directories) / sizeof (route_files_directories[0]); idx++) {
+		test_receive_route_files_path (route_files_directories[idx], path);
+		(void) mkdir (path, TEST_RECEIVE_DIRECTORY_MODE);
+	}
+
+	for (size_t idx = 0; idx < sizeof (route_files) / sizeof (route_files[0]); idx++) {
+		test_receive_route_files_path (route_files[idx], path);
+		test_receive_write_file (path, route_file_content);
+	}
+
+	for (size_t idx = 0; idx < sizeof (free_files) / sizeof (free_files[0]); idx++) {
+		test_receive_route_files_path (free_files[idx], path);
+		test_receive_write_file (path, free_file_content);
+	}
+
+	for (size_t idx = 0; idx < sizeof (route_files_links) / sizeof (route_files_links[0]); idx++) {
+		test_receive_route_files_path (route_files_links[idx][0], path);
+		test_receive_route_files_path (route_files_links[idx][1], link_path);
+		test_check_int_eq (link (path, link_path), 0, NULL);
+	}
+
+	test_check_int_eq (symlink ("report.txt", TEST_RECEIVE_ROUTES_PATH "/link.txt"), 0, NULL);
+	test_check_int_eq (symlink ("limited.txt", TEST_RECEIVE_ROUTES_PATH "/link-limited.txt"), 0, NULL);
+	test_check_int_eq (symlink ("free.txt", TEST_RECEIVE_ROUTES_PATH "/link-free.txt"), 0, NULL);
+	test_check_int_eq (symlink ("files", TEST_RECEIVE_ROUTES_PATH "/linkdir"), 0, NULL);
+
+	// the file of a route is a link, and its directory is another one
+	test_check_int_eq (symlink ("data/real.txt", TEST_RECEIVE_ROUTES_PATH "/linked.txt"), 0, NULL);
+	test_check_int_eq (symlink ("data/real.txt", TEST_RECEIVE_ROUTES_PATH "/LINKED.txt"), 0, NULL);
+	test_check_int_eq (symlink ("v2", TEST_RECEIVE_ROUTES_PATH "/current"), 0, NULL);
+	test_check_int_eq (symlink ("data/real.txt", TEST_RECEIVE_ROUTES_PATH "/other-linked.txt"), 0, NULL);
+
+}
+
+static void test_receive_route_files_delete (void) {
+
+	static const char *links[] = {
+		"/link.txt", "/link-free.txt", "/linkdir", "/linked.txt", "/LINKED.txt", "/current",
+		"/other-linked.txt", "/link-limited.txt"
+	};
+
+	char path[TEST_RECEIVE_PATH_SIZE] = { 0 };
+
+	for (size_t idx = 0; idx < sizeof (links) / sizeof (links[0]); idx++) {
+		test_receive_route_files_path (links[idx], path);
+		(void) remove (path);
+	}
+
+	for (size_t idx = 0; idx < sizeof (route_files_links) / sizeof (route_files_links[0]); idx++) {
+		test_receive_route_files_path (route_files_links[idx][1], path);
+		(void) remove (path);
+	}
+
+	for (size_t idx = 0; idx < sizeof (route_files) / sizeof (route_files[0]); idx++) {
+		test_receive_route_files_path (route_files[idx], path);
+		(void) remove (path);
+	}
+
+	for (size_t idx = 0; idx < sizeof (free_files) / sizeof (free_files[0]); idx++) {
+		test_receive_route_files_path (free_files[idx], path);
+		(void) remove (path);
+	}
+
+	for (size_t idx = sizeof (route_files_directories) / sizeof (route_files_directories[0]); idx > 0; idx--) {
+		test_receive_route_files_path (route_files_directories[idx - 1], path);
+		(void) rmdir (path);
+	}
+
+}
+
+static void test_receive_route_file_case (
+	Cerver *cerver, const char *method, const char *url, const char *status, const char *content
+) {
+
+	char request[TEST_RECEIVE_BEARER_REQUEST_SIZE] = { 0 };
+	(void) snprintf (
+		request, TEST_RECEIVE_BEARER_REQUEST_SIZE,
+		"%s %s HTTP/1.1\r\nHost: localhost:8080\r\n\r\n", method, url
+	);
+
+	test_receive_whole_case (cerver, url, request);
+
+	test_receive_expect (test_receive_status_is (status));
+	test_receive_expect (strstr (result.response, route_file_content) == NULL);
+
+	// a HEAD has no body, the length tells whose it is
+	const bool head = !strcmp (method, "HEAD");
+
+	char length[TEST_RECEIVE_PATH_SIZE] = { 0 };
+	(void) snprintf (length, TEST_RECEIVE_PATH_SIZE, "\r\nContent-Length: %zu\r\n", strlen (route_file_content));
+	test_receive_expect (strstr (result.response, length) == NULL);
+
+	if (content && head) {
+		(void) snprintf (length, TEST_RECEIVE_PATH_SIZE, "\r\nContent-Length: %zu\r\n", strlen (content));
+		test_receive_expect (strstr (result.response, length) != NULL);
+	}
+
+	else if (content) test_receive_expect (strstr (result.response, content) != NULL);
+
+}
+
+// the body is longer than the one that the endpoint takes, and the one of the cerver is larger
+static void test_receive_route_file_limit_case (Cerver *cerver, const char *url, const char *status) {
+
+	char request[TEST_RECEIVE_BEARER_REQUEST_SIZE] = { 0 };
+	(void) snprintf (
+		request, TEST_RECEIVE_BEARER_REQUEST_SIZE,
+		"GET %s HTTP/1.1\r\nHost: localhost:8080\r\nContent-Length: 20\r\n\r\n01234567890123456789", url
+	);
+
+	test_receive_whole_case (cerver, url, request);
+
+	test_receive_expect (test_receive_status_is (status));
+	test_receive_expect (strstr (result.response, route_file_content) == NULL);
+
+}
+
+// the file of a route is only answered by its route, with any path that the disk takes for it
+static void test_receive_route_files (void) {
+
+	static const char *routes[] = { "report.txt", "admin", "docs/:name", "files/*rest", "linked.txt", "current/:name" };
+
+	static const char *protected_urls[] = {
+		"/report.txt", "/admin", "/docs/b.txt", "/files/a.txt", "/files/./a.txt",
+		"/linked.txt", "/current/c.txt", "/files/other.txt"
+	};
+
+	static const char *other_urls[] = {
+		"//report.txt", "///report.txt", "/./report.txt", "/dir/../report.txt", "//report.txt?x=1",
+		"http://localhost//report.txt", "/./admin", "/dir/../admin",
+		"//docs/b.txt", "/docs//b.txt", "/docs/./b.txt", "//files/a.txt", "/files//a.txt", "/dir/../files/a.txt",
+		"/link.txt", "/linkdir/a.txt", "/REPORT.txt", "//REPORT.txt", "/FILES/a.txt",
+		"//linked.txt", "/./linked.txt", "/LINKED.txt", "//current/c.txt", "/current//c.txt",
+		"//other.txt", "/./other.txt", "/OTHER.txt", "/METHODS.txt",
+		"/files/post.txt", "/docs/post.txt", "/sub/post.txt", "/FILES/post.txt",
+		"/users/0123456789abcdef01234567/x.txt",
+		"//free.txt", "/./free.txt", "/dir/../free.txt"
+	};
+
+	static const char *free_urls[] = { "/free.txt", "/link-free.txt", "/Report.txt", "/post.txt", "/users/free/x.txt",
+		"/partner/x.txt" };
+
+	Cerver *cerver = cerver_create (CERVER_TYPE_WEB, "test-receive-routes", 8080, PROTOCOL_TCP, false, 2);
+	test_check_ptr (cerver);
+
+	u32 second = 0;
+	test_check_unsigned_eq (cerver_listener_add (cerver, NULL, 8081, &second), 0, NULL);
+
+	HttpCerver *http_cerver = (HttpCerver *) cerver->cerver_data;
+	test_check_ptr (http_cerver_static_path_add (http_cerver, TEST_RECEIVE_ROUTES_PATH));
+
+	HttpGroup *group = http_cerver_group_create (http_cerver, "/");
+	for (size_t idx = 0; idx < sizeof (routes) / sizeof (routes[0]); idx++) {
+		HttpEndpoint *endpoint = http_group_get (group, routes[idx], test_receive_route_file_handler);
+		http_endpoint_set_auth (endpoint, HTTP_ROUTE_AUTH_TYPE_CUSTOM);
+		http_endpoint_set_authentication_handler (endpoint, test_receive_route_file_authentication);
+	}
+
+	// a more specific route has the path with another method, the last one has the authentication of its group
+	HttpGroup *sub = http_cerver_group_create (http_cerver, "sub");
+	http_group_set_auth (sub, HTTP_ROUTE_AUTH_TYPE_CUSTOM);
+	http_group_set_authentication_handler (sub, test_receive_route_file_authentication);
+	(void) http_group_get (sub, ":name", test_receive_route_file_handler);
+	(void) http_group_post (sub, "post.txt", test_receive_route_file_handler);
+	(void) http_group_post (group, "files/post.txt", test_receive_route_file_handler);
+	(void) http_group_post (group, "docs/post.txt", test_receive_route_file_handler);
+
+	// the validator of a param in the middle takes a file and it does not take the other one, that has another param
+	HttpEndpoint *user = http_group_get (
+		group, "users/:id<objectid>/x.txt", test_receive_route_file_handler
+	);
+	http_endpoint_set_auth (user, HTTP_ROUTE_AUTH_TYPE_CUSTOM);
+	http_endpoint_set_authentication_handler (user, test_receive_route_file_authentication);
+	(void) http_group_post (group, "users/0123456789abcdef01234567/x.txt", test_receive_route_file_handler);
+	(void) http_group_post (group, "users/:name/x.txt", test_receive_route_file_handler);
+
+	// without authentication, only with a limit
+	HttpEndpoint *limited = http_group_get (group, "limited.txt", test_receive_route_file_handler);
+	http_endpoint_set_max_body_size (limited, TEST_RECEIVE_ROUTE_FILE_BODY);
+
+	HttpGroup *other = http_cerver_group_create (http_cerver, "/");
+	http_group_set_listener (other, second);
+	(void) http_group_get (other, "other.txt", test_receive_route_file_handler);
+	(void) http_group_get (other, "other-linked.txt", test_receive_route_file_handler);
+	(void) http_group_post (other, "files/other.txt", test_receive_route_file_handler);
+
+	// a param that this listener does not serve does not hide the file
+	(void) http_group_get (other, "partner/:name", test_receive_route_file_handler);
+
+	(void) http_group_get (other, "methods.txt", test_receive_route_file_handler);
+	(void) http_group_post (group, "methods.txt", test_receive_route_file_handler);
+	(void) http_group_post (group, "post.txt", test_receive_route_file_handler);
+
+	test_check_unsigned_eq (http_cerver_init (http_cerver), 0, NULL);
+
+	// the ones of a test that did not end
+	test_receive_route_files_delete ();
+	test_receive_route_files_create ();
+
+	test_receive_route_file_limit_case (cerver, "/limited.txt", "413");
+	test_receive_route_file_limit_case (cerver, "//limited.txt", "200");
+	test_receive_route_file_limit_case (cerver, "/link-limited.txt", "200");
+
+	static const char *methods[] = { "GET", "HEAD" };
+	for (size_t method = 0; method < sizeof (methods) / sizeof (methods[0]); method++) {
+		for (size_t idx = 0; idx < sizeof (protected_urls) / sizeof (protected_urls[0]); idx++) {
+			test_receive_route_file_case (cerver, methods[method], protected_urls[idx], "401", NULL);
+		}
+
+		for (size_t idx = 0; idx < sizeof (other_urls) / sizeof (other_urls[0]); idx++) {
+			test_receive_route_file_case (
+				cerver, methods[method], other_urls[idx], "200", method ? NULL : catch_all_message
+			);
+		}
+
+		for (size_t idx = 0; idx < sizeof (free_urls) / sizeof (free_urls[0]); idx++) {
+			test_receive_route_file_case (
+				cerver, methods[method], free_urls[idx], "200", free_file_content
+			);
+		}
+
+		// the routes of another listener: a file, a link and one with another method in this one
+		test_receive_route_file_case (cerver, methods[method], "/other.txt", "404", NULL);
+		test_receive_route_file_case (cerver, methods[method], "/other-linked.txt", "404", NULL);
+		test_receive_route_file_case (cerver, methods[method], "/methods.txt", "404", NULL);
+	}
+
+	test_receive_route_files_delete ();
+
+	(void) cerver_teardown (cerver);
+
+}
+
 static void test_receive_upload_error (Cerver *cerver) {
 
 	http_cerver_set_uploads_path ((HttpCerver *) cerver->cerver_data, TEST_RECEIVE_MISSING_PATH);
@@ -8027,6 +8318,7 @@ void http_tests_receive (void) {
 
 	test_receive_static_custom_authentication ();
 	test_receive_static_bearer_authentication ();
+	test_receive_route_files ();
 
 	test_receive_listeners ();
 
