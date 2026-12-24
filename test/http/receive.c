@@ -81,6 +81,7 @@
 
 #define TEST_RECEIVE_DIRECTORY_MODE			0755
 #define TEST_RECEIVE_MODE_MASK				0777
+#define TEST_RECEIVE_REUSED_PATH			TEST_RECEIVE_ROOT_PATH "/reused"
 #define TEST_RECEIVE_MOVED_PATH				TEST_RECEIVE_ROOT_PATH "/moved"
 
 #define TEST_RECEIVE_ROUTE_TOKENS			(HTTP_TREE_DEFAULT_MAX_PARAMS + 4)
@@ -479,6 +480,8 @@ static void test_receive_upload_handler (
 
 }
 
+static void test_receive_write_file (const char *filename, const char *content);
+
 // POST /test/print, prints the parts with the two functions
 static void test_receive_print_handler (
 	const HttpReceive *http_receive, const HttpRequest *request
@@ -486,6 +489,21 @@ static void test_receive_print_handler (
 
 	http_request_multi_parts_print (request);
 	http_request_multi_parts_files_print (request);
+
+	test_receive_upload_handler (http_receive, request);
+
+}
+
+// POST /test/reuse, the path of the file that was moved is taken by another one before the request ends
+static void test_receive_reuse_handler (
+	const HttpReceive *http_receive, const HttpRequest *request
+) {
+
+	MultiPart *multi_part = (MultiPart *) http_request_multi_parts_get (request, "first");
+	test_check_ptr (multi_part);
+
+	test_check_unsigned_eq (http_multi_part_move_file (multi_part, TEST_RECEIVE_REUSED_PATH), 0, NULL);
+	test_receive_write_file (http_multi_part_get_saved_filename (multi_part), "another");
 
 	test_receive_upload_handler (http_receive, request);
 
@@ -681,6 +699,23 @@ static void test_receive_groups_create (HttpCerver *http_cerver) {
 
 }
 
+static void test_receive_uploads_clean (void) {
+
+	char path[TEST_RECEIVE_PATH_SIZE << 1] = { 0 };
+
+	DIR *directory = opendir (TEST_RECEIVE_UPLOADS_PATH);
+	test_check_ptr (directory);
+
+	const struct dirent *entry = NULL;
+	while ((entry = readdir (directory))) {
+		(void) snprintf (path, sizeof (path), "%s/%s", TEST_RECEIVE_UPLOADS_PATH, entry->d_name);
+		(void) unlink (path);
+	}
+
+	(void) closedir (directory);
+
+}
+
 static Cerver *test_receive_cerver_create (void) {
 
 	Cerver *cerver = cerver_create (
@@ -705,6 +740,9 @@ static Cerver *test_receive_cerver_create (void) {
 
 	HttpRoute *print_route = test_receive_child_route (main_route, "print", test_receive_print_handler);
 	http_route_set_modifier (print_route, HTTP_ROUTE_MODIFIER_MULTI_PART);
+
+	HttpRoute *reuse_route = test_receive_child_route (main_route, "reuse", test_receive_reuse_handler);
+	http_route_set_modifier (reuse_route, HTTP_ROUTE_MODIFIER_MULTI_PART);
 
 	HttpRoute *private_route = test_receive_child_route (main_route, "private", test_receive_upload_handler);
 	http_route_set_auth (private_route, HTTP_ROUTE_AUTH_TYPE_CUSTOM);
@@ -3844,6 +3882,21 @@ static void test_receive_multi_part_last_boundary (Cerver *cerver) {
 
 }
 
+// the file that took the path of a moved one is not removed when the request ends
+static void test_receive_reused_path (Cerver *cerver) {
+
+	test_receive_multi_part_body (
+		cerver, "the path of a moved file", "/test/reuse", part_type, TEST_RECEIVE_PART_FILE "\r\n--part--\r\n", "200"
+	);
+
+	test_receive_expect (test_receive_uploads_count () == 1);
+	test_receive_expect (access (TEST_RECEIVE_REUSED_PATH, F_OK) == 0);
+
+	test_receive_uploads_clean ();
+	(void) unlink (TEST_RECEIVE_REUSED_PATH);
+
+}
+
 // the target of a CONNECT is not a path, so it is answered by the catch all route (#341)
 static void test_receive_connect (Cerver *cerver) {
 
@@ -4630,6 +4683,7 @@ void http_tests_receive (void) {
 	test_receive_empty_multi_part (cerver);
 	test_receive_parts_without_name (cerver);
 	test_receive_multi_part_last_boundary (cerver);
+	test_receive_reused_path (cerver);
 	test_receive_connect (cerver);
 	test_receive_multi_part_modifier (cerver);
 	test_receive_cors_preflight (cerver);
