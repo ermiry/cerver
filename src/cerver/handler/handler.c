@@ -798,6 +798,33 @@ CerverHandlerError cerver_client_packet_handle (Packet *packet) {
 
 }
 
+// only the data of a files cerver is a FileCerver, the one of a custom cerver belongs to the application
+static bool cerver_has_files (const Cerver *cerver) {
+
+	return cerver->cerver_data && (
+		(cerver->type == CERVER_TYPE_FILES)
+		|| ((cerver->type == CERVER_TYPE_CUSTOM) && (cerver->delete_cerver_data == file_cerver_delete))
+	);
+
+}
+
+// answers a request for a file to a cerver that does not have them
+static void cerver_request_files_unable (const Packet *packet) {
+
+	#ifdef HANDLER_DEBUG
+	cerver_log_warning (
+		"Cerver %s is not able to handle requests for files",
+		packet->cerver->info->name
+	);
+	#endif
+
+	(void) error_packet_generate_and_send (
+		CERVER_ERROR_GET_FILE, "Unable to process request",
+		packet->cerver, packet->client, packet->connection
+	);
+
+}
+
 static inline void cerver_request_get_file_actual (Packet *packet) {
 
 	FileCerver *file_cerver = (FileCerver *) packet->cerver->cerver_data;
@@ -888,26 +915,8 @@ static inline void cerver_request_get_file_actual (Packet *packet) {
 // handles a request from a client to get a file
 void cerver_request_get_file (Packet *packet) {
 
-	switch (packet->cerver->type) {
-		case CERVER_TYPE_CUSTOM:
-		case CERVER_TYPE_FILES: {
-			cerver_request_get_file_actual (packet);
-		} break;
-
-		default: {
-			#ifdef HANDLER_DEBUG
-			cerver_log_warning (
-				"Cerver %s is not able to handle REQUEST_PACKET_TYPE_GET_FILE requests",
-				packet->cerver->info->name
-			);
-			#endif
-
-			(void) error_packet_generate_and_send (
-				CERVER_ERROR_GET_FILE, "Unable to process request",
-				packet->cerver, packet->client, packet->connection
-			);
-		} break;
-	}
+	if (cerver_has_files (packet->cerver)) cerver_request_get_file_actual (packet);
+	else cerver_request_files_unable (packet);
 
 }
 
@@ -975,26 +984,8 @@ static inline void cerver_request_send_file_actual (Packet *packet) {
 // handles a request from a client to upload a file
 void cerver_request_send_file (Packet *packet) {
 
-	switch (packet->cerver->type) {
-		case CERVER_TYPE_CUSTOM:
-		case CERVER_TYPE_FILES: {
-			cerver_request_send_file_actual (packet);
-		} break;
-
-		default: {
-			#ifdef HANDLER_DEBUG
-			cerver_log_warning (
-				"Cerver %s is not able to handle REQUEST_PACKET_TYPE_SEND_FILE requests",
-				packet->cerver->info->name
-			);
-			#endif
-
-			(void) error_packet_generate_and_send (
-				CERVER_ERROR_GET_FILE, "Unable to process request",
-				packet->cerver, packet->client, packet->connection
-			);
-		} break;
-	}	
+	if (cerver_has_files (packet->cerver)) cerver_request_send_file_actual (packet);
+	else cerver_request_files_unable (packet);
 
 }
 
