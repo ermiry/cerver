@@ -24,6 +24,12 @@
 #include "cerver/http/headers/buffer.h"
 #include "cerver/http/headers/fields.h"
 #include "cerver/http/headers/types.h"
+#include "cerver/http/http2/frame.h"
+#include "cerver/http/http2/headers.h"
+#include "cerver/http/http2/hpack.h"
+#include "cerver/http/http2/http2.h"
+#include "cerver/http/http2/huffman.h"
+#include "cerver/http/http2/stream.h"
 #include "cerver/http/parser/body.h"
 #include "cerver/http/parser/head.h"
 #include "cerver/http/parser/multipart.h"
@@ -53,7 +59,7 @@
 
 /**
  * @defgroup http HTTP
- * @brief The HTTP/1.1 server of cerver: the CerverHttp of a cerver of type CERVER_TYPE_WEB, its routes, its
+ * @brief The HTTP/1.1 and HTTP/2 server of cerver: the CerverHttp of a cerver of type CERVER_TYPE_WEB, its routes, its
  * requests, its responses, its security and its WebSocket connections.
  *
  * A web cerver is created with cerver_create_web (), its CerverHttp is taken with cerver_http_get (), configured

@@ -231,6 +231,9 @@ struct _HttpCerver {
 	/** @brief The WebSocket connections, their limit and their stats. */
 	struct CerverHttpWebSocketRegistry *web_sockets;
 
+	/** @brief The settings and the stats of HTTP/2, NULL in a cerver that does not serve it. */
+	struct Http2Server *http2;
+
 	/**
 	 * @brief The event loops of the cerver exist: its HTTP clients (cerver/http/clients/client.h) can give them
 	 * their requests; atomic.

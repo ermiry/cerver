@@ -1,45 +1,53 @@
 ## General
-- Added the WebSockets queue fuzzer to the scheduled job
-- Updated the roadmap and the CLAUDE.md for the 3.0b-21
-- Added the changes of this 3.0b-21 to the incompatibilities
+- Running the fuzzers of HTTP/2 in the script & in scheduled
+- Added a Dockerfile with h2spec & nghttp2 for the h2 tests
+- Updated the roadmap and the CLAUDE.md to the 3.0b-22
+- Added the changes of this 3.0b-22 to the incompatibilities
+
+## Core
+- Handling the events of the failed auths with no connection
+- Ending the handling of the buffer of a dropped connection
 
 ## Events
-- Sharing a pass of epoll between handles that keep reading
-- Added works with an owner to the event loops dispatchers
+- Limiting the looks of a late event loop by their time as well
+
+## Files
+- Handling the end of each file that is received by its pieces
 
 ## HTTP
-- Renamed the HTTP WebSockets with a cerver_http_ prefix
-- Added a new public header with the codes of WebSockets
-- Moved the HTTP WebSockets to the event loops of cerver
+- Checking the routes of a cerver before the ones of its files
+- Ending the connections whose file is shorter than its head
+- Added the Huffman code of HPACK with its decode tables
+- Added the HPACK encoder & decoder with dynamic tables
+- Added the frames of HTTP/2 with their readers and writers
+- Added the states & the windows of the streams of HTTP/2
+- Added the checks of the headers of the HTTP/2 messages
+- Added the settings and the stats of HTTP/2 in web cervers
+- Added the connections of HTTP/2 that the event loops run
 
 ## Examples
-- Updated the WebSockets example with queues & on_drain
-
-## Benchmarks
-- Using the WebSockets on event loops in the bench server
+- Added an example of a web cerver that serves HTTP/2 too
 
 ## Tests
-- Added a test of the backend with handles that always read
-- Added unit tests of the works with owner in the dispatcher
-- Registering the tests of the dispatchers in the events tests
-- Added the echo handlers that the WebSockets tests share
-- Updated the WebSockets server tests with queues & turns
-- Updated the WebSockets client tests with async connects
-- Using a cerver memory budget in WebSocket deflate tests
-- Updated the faults of the WebSockets that own no threads
-- Added tests of the WebSockets of a pool that gets drained
-- Giving the new WebSockets handlers to the listeners tests
-- Using the event loops WebSockets in the receive unit tests
-- Using the WebSockets settings in the keep alive unit tests
-- Updated the routes tree tests without WebSockets setters
-- Using the WebSockets queue in the web integration server
-- Updated the autobahn server for WebSockets of the loops
-- Using the async WebSockets client of the web tests client
-- Updated the autobahn client with the client of event loops
-- Added the unit tests of the events of WebSockets in a pool
-- Registering the events tests in the WebSockets tests main
-- Added a fuzzer of the queue of the frames of WebSockets
-- Running the WebSockets queue fuzzer with the fuzz script
-- Counting more WebSockets messages in allocations guard
-- Running autobahn with backends for the WebSocket client
-- Updated the valgrind suppressions with WebSockets tests
+- Added a new test of the looks of a loop with a slow source
+- Added tests of the files that a client leaves without its end
+- Added a test of the packets that are left after a disconnect
+- Added a client of the HTTP/2 frames for the tests of cerver
+- Added the unit tests of the Huffman code in HPACK blocks
+- Added the unit tests of the HPACK encoder & the decoder
+- Added the unit tests of the frames of HTTP/2 connections
+- Added the unit tests of the windows of all HTTP/2 streams
+- Added the unit tests of the headers of an HTTP/2 message
+- Added the unit tests of the settings of the HTTP/2 cervers
+- Added the unit tests of the limits of an HTTP/2 connection
+- Added the unit tests of the preface of HTTP/2 connections
+- Added the unit tests of the requests of all HTTP/2 streams
+- Added the unit tests of the responses of an HTTP/2 cerver
+- Added the unit tests of the output of every HTTP/2 stream
+- Added the tests of the server of HTTP/2 in the event loops
+- Registering the tests of HTTP/2 in the makefile & its script
+- Added the faults tests of the HTTP/2 connections in a loop
+- Added a fuzzer of the blocks of HPACK with a seed corpus
+- Added a fuzzer of the HTTP/2 frames with its seed corpus
+- Added a differential fuzzer of HPACK against nghttp2 now
+- Added the script that runs h2spec & the probes of HTTP/2

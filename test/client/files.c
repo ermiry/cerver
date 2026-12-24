@@ -1,11 +1,18 @@
+#include <errno.h>
+#include <signal.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
 
+#include <arpa/inet.h>
+#include <netinet/in.h>
 #include <pthread.h>
+#include <sys/resource.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/time.h>
 #include <unistd.h>
 
 #include <cerver/client/client.h>
@@ -18,6 +25,7 @@
 #include <cerver/core/start.h>
 #include <cerver/files/cerver.h>
 #include <cerver/files/files.h>
+#include <cerver/files/send.h>
 #include <cerver/handler/events.h>
 #include <cerver/handler/handler.h>
 #include <cerver/packets/packets.h>
@@ -563,6 +571,192 @@ static void test_files_send_concurrent (Client *client) {
 
 #pragma endregion
 
+// the seconds that a cerver that polls waits for the next bytes of a file (4 timeouts of 5 seconds), the ones over
+// them that its answer to another client or the end of the connection of the file can take, the bytes of the file
+// that are sent, and the seconds that the cerver has to start to receive it
+#define FILES_STALLED_WAIT_SECONDS		20
+#define FILES_STALLED_MARGIN_SECONDS	8
+#define FILES_STALLED_SENT				128
+#define FILES_STALLED_START_SECONDS		1
+
+// a connection without a client of cerver: nothing reads what the cerver answers but the test
+static int files_stalled_connect (const u16 port) {
+
+	struct sockaddr_in address;
+	(void) memset (&address, 0, sizeof (struct sockaddr_in));
+	address.sin_family = AF_INET;
+	address.sin_port = htons (port);
+	address.sin_addr.s_addr = htonl (INADDR_LOOPBACK);
+
+	const int fd = socket (AF_INET, SOCK_STREAM, 0);
+	test_check (fd >= 0, NULL);
+	test_check_int_eq (connect (fd, (const struct sockaddr *) &address, sizeof (struct sockaddr_in)), 0, NULL);
+
+	// the cerver can start to receive the file late: the connection is found closed after a whole wait at most
+	const struct timeval timeout = {
+		(time_t) (FILES_STALLED_WAIT_SECONDS + (FILES_STALLED_MARGIN_SECONDS * test_time_scale ())), 0
+	};
+	test_check_int_eq (setsockopt (fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof (struct timeval)), 0, NULL);
+
+	return fd;
+
+}
+
+// the packet of a request of a file; returns whether all of it was sent
+static bool files_stalled_request (const int fd, const u32 request_type, const char *filename, const u64 length) {
+
+	Packet *packet = file_header_packet_create (request_type, filename, length);
+	test_check_ptr (packet);
+
+	const bool sent = (send (fd, packet->packet, packet->packet_size, MSG_NOSIGNAL) == (ssize_t) packet->packet_size);
+
+	packet_delete (packet);
+
+	return sent;
+
+}
+
+// a client that stops in the middle of its file, without closing, does not keep a cerver that polls: the cerver
+// receives the file in the thread that polls, so another client is answered once the wait for the next bytes
+// ends; the connection of the file is ended, and a request that comes later in it is never answered
+// only with a cerver that polls: the one of the threads of a connection would take that request as bytes of the file
+static void test_files_send_stalled (Client *client, Connection *connection) {
+
+	const unsigned int errors = __atomic_load_n (&not_found_errors, __ATOMIC_SEQ_CST);
+	const unsigned int uploads = __atomic_load_n (&cerver_uploads, __ATOMIC_SEQ_CST);
+
+	const int fd = files_stalled_connect (FILES_PORT);
+
+	test_check_true (files_stalled_request (fd, REQUEST_PACKET_TYPE_SEND_FILE, FILES_SENT_NAME, FILES_SIZE));
+
+	char bytes[FILES_STALLED_SENT];
+	(void) memset (bytes, 'f', FILES_STALLED_SENT);
+	test_check_int_eq ((int) send (fd, bytes, FILES_STALLED_SENT, MSG_NOSIGNAL), FILES_STALLED_SENT, NULL);
+
+	// the cerver is already receiving the file when the other client asks
+	(void) sleep (FILES_STALLED_START_SECONDS * test_time_scale ());
+
+	test_check_unsigned_eq (client_file_get (client, connection, FILES_MISSING_NAME), 0, NULL);
+
+	test_check_unsigned_eq (
+		test_wait_counter (
+			&not_found_errors, errors + 1,
+			FILES_STALLED_WAIT_SECONDS + (FILES_STALLED_MARGIN_SECONDS * test_time_scale ())
+		),
+		errors + 1, "the cerver waited for a client that stopped in the middle of its file"
+	);
+
+	// what the cerver sent before, the packet with its information that every new connection gets, is not an answer
+	ssize_t before = 1;
+	while (before > 0) {
+		before = recv (fd, bytes, FILES_STALLED_SENT, MSG_DONTWAIT);
+	}
+
+	// what comes later in the connection of the file is not read as packets: the cerver ended it
+	(void) files_stalled_request (fd, REQUEST_PACKET_TYPE_GET_FILE, FILES_MISSING_NAME, 0);
+
+	size_t answered = 0;
+	ssize_t received = 1;
+	while (received > 0) {
+		received = recv (fd, bytes, FILES_STALLED_SENT, 0);
+		if (received > 0) answered += (size_t) received;
+	}
+
+	// a connection that ended is reset by a request that comes later
+	test_check (!received || (errno == ECONNRESET), "the connection of the file was left open");
+	test_check_unsigned_eq ((unsigned int) answered, 0, "a request after the file was answered");
+
+	test_check_unsigned_eq (
+		__atomic_load_n (&cerver_uploads, __ATOMIC_SEQ_CST), uploads, "a file that stopped was saved"
+	);
+
+	(void) close (fd);
+
+}
+
+// the bytes that a file can have in this test, the ones of the first chunk that a cerver receives of a file, the
+// requests that follow them as the rest of the file, and the seconds that the cerver has to read them
+#define FILES_FAILED_LIMIT				16
+#define FILES_FAILED_CHUNK				4096
+#define FILES_FAILED_REQUESTS			8
+#define FILES_FAILED_SETTLE_SECONDS		1
+
+// a file that can not be written ends its connection, and the bytes of it that its socket already has are not read
+// as packets: the ones of this file are requests, and the cerver handles none of them
+static void test_files_send_failed (const FilesCerver *files_cerver, const u16 port) {
+
+	const FileCerver *file_cerver = (const FileCerver *) files_cerver->cerver->cerver_data;
+
+	const u64 requests = __atomic_load_n (&file_cerver->stats->n_files_requests, __ATOMIC_SEQ_CST);
+	const unsigned int uploads = __atomic_load_n (&cerver_uploads, __ATOMIC_SEQ_CST);
+
+	Packet *request = file_header_packet_create (REQUEST_PACKET_TYPE_GET_FILE, FILES_MISSING_NAME, 0);
+	test_check_ptr (request);
+
+	const size_t size = FILES_FAILED_CHUNK + (FILES_FAILED_REQUESTS * request->packet_size);
+	char *bytes = (char *) malloc (size);
+	test_check_ptr (bytes);
+
+	(void) memset (bytes, 'f', FILES_FAILED_CHUNK);
+	for (unsigned int idx = 0; idx < FILES_FAILED_REQUESTS; idx++) {
+		(void) memcpy (
+			bytes + FILES_FAILED_CHUNK + (idx * request->packet_size), request->packet, request->packet_size
+		);
+	}
+
+	packet_delete (request);
+
+	const int fd = files_stalled_connect (port);
+
+	// the file can not grow over its limit, and the signal of the limit does not end the test
+	// the limit is the one of the whole process: what any thread writes to a file meanwhile is lost
+	void (*previous) (int) = signal (SIGXFSZ, SIG_IGN);
+
+	struct rlimit whole = { 0, 0 };
+	test_check_int_eq (getrlimit (RLIMIT_FSIZE, &whole), 0, NULL);
+
+	const struct rlimit limit = { FILES_FAILED_LIMIT, whole.rlim_max };
+	test_check_int_eq (setrlimit (RLIMIT_FSIZE, &limit), 0, NULL);
+
+	const bool asked = files_stalled_request (fd, REQUEST_PACKET_TYPE_SEND_FILE, FILES_SENT_NAME, (u64) size);
+
+	// the cerver already waits for the file when all of it comes at once
+	(void) sleep (FILES_STALLED_START_SECONDS * test_time_scale ());
+
+	const ssize_t sent = send (fd, bytes, size, MSG_NOSIGNAL);
+
+	char answer[FILES_STALLED_SENT];
+	ssize_t received = 1;
+	while (received > 0) received = recv (fd, answer, FILES_STALLED_SENT, 0);
+
+	// a connection that ends with bytes that no one read is reset
+	const bool ended = !received || (errno == ECONNRESET);
+
+	// the cerver read what its socket had before it ended the connection
+	(void) sleep (FILES_FAILED_SETTLE_SECONDS * test_time_scale ());
+
+	test_check_int_eq (setrlimit (RLIMIT_FSIZE, &whole), 0, NULL);
+	(void) signal (SIGXFSZ, previous);
+
+	test_check_true (asked);
+	test_check (sent == (ssize_t) size, "the file was not sent");
+	test_check (ended, "the connection of the file was left open");
+
+	test_check (
+		__atomic_load_n (&file_cerver->stats->n_files_requests, __ATOMIC_SEQ_CST) == requests,
+		"the bytes of a file that failed were read as packets"
+	);
+
+	test_check_unsigned_eq (
+		__atomic_load_n (&cerver_uploads, __ATOMIC_SEQ_CST), uploads, "a file that was not written was saved"
+	);
+
+	free (bytes);
+
+	(void) close (fd);
+
+}
+
 int main (int argc, char **argv) {
 
 	(void) argc;
@@ -601,8 +795,12 @@ int main (int argc, char **argv) {
 	test_files_get_outside (client, connection);
 	test_files_send (client, connection);
 	test_files_send_without_directory (client, connection);
+	// before the concurrent connections take every thread of this cerver until the client ends
+	test_files_send_failed (&threads_cerver, FILES_THREADS_PORT);
 	test_files_get_concurrent (client, &threads_cerver);
 	test_files_send_concurrent (client);
+	test_files_send_stalled (client, connection);
+	test_files_send_failed (&files_cerver, FILES_PORT);
 	test_files_send_without_uploads_path (client, &without_uploads);
 
 	test_check_unsigned_eq (client_teardown (client), 0, NULL);

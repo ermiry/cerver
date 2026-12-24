@@ -29,6 +29,8 @@ run ./test/bin/cerver/lobby
 
 run ./test/bin/cerver/peers
 
+run ./test/bin/cerver/stream
+
 run ./test/bin/client/test
 
 run ./test/bin/client/lifecycle
@@ -68,6 +70,8 @@ if [ -z "$RUNNER" ] && [ -x ./test/bin/faults ]; then
 fi
 
 run_backends ./test/bin/http
+
+run_backends ./test/bin/http2
 
 run_backends ./test/bin/websockets
 

@@ -609,6 +609,27 @@ CERVER_HIDDEN int http_receive_reject (
 
 /**
  * @internal
+ * @brief The bytes that the body of the request of a stream of HTTP/2 took in the arena of its request: the text
+ * of the parts of a multipart. Every allocation counts, also the ones that a text left behind when it grew.
+ *
+ * @param[in] http_receive the receive
+ * @return the bytes, 0 for a request that did not choose how its body is handled yet
+ */
+CERVER_HIDDEN size_t http_receive_buffered_arena (const HttpReceive *http_receive);
+
+/**
+ * @internal
+ * @brief Checks if more bytes in the arena of the request of a stream of HTTP/2 pass the limit of its cerver for
+ * the memory of the bodies of a connection (Http2Settings::max_buffered_size).
+ *
+ * @param[in] http_receive the receive
+ * @param[in] length the bytes to add
+ * @return true when they pass it, false for a request that did not come in a stream or without a limit
+ */
+CERVER_HIDDEN bool http_receive_arena_is_over_buffer (const HttpReceive *http_receive, const size_t length);
+
+/**
+ * @internal
  * @brief Adds bytes to the body of the request and rejects it with 413 when it exceeds its limit.
  *
  * @param[in,out] http_receive the receive
@@ -854,6 +875,40 @@ CERVER_HIDDEN void http_receive_handle (
 CERVER_HIDDEN HttpReceiveParse http_receive_execute (
 	HttpReceive *http_receive,
 	const char *buffer, const size_t length, size_t *n_parsed
+);
+
+/**
+ * @internal
+ * @brief Takes the head of a request that did not come as text, the fields of a header block of HTTP/2: what
+ * http_receive_execute () does when its parser completes a head. The head of the parser of the receive
+ * (CerverHttpParser::head) has it, with its base, its method, its target, its fields, its flags, its
+ * Content-Length and its version; its bytes are copied to the memory of the request.
+ *
+ * @param[in,out] http_receive the receive of an event loop (HttpReceive::connection)
+ * @param[in] ended the request has no body: its stream ended with its headers
+ * @return #HTTP_RECEIVE_PARSE_MORE when its body follows, #HTTP_RECEIVE_PARSE_PAUSED with HttpReceive::pause
+ * telling why (its authorization before its body, or its complete message), #HTTP_RECEIVE_PARSE_ERROR when the
+ * request was rejected and answered
+ * @since 3.0b-22
+ */
+CERVER_HIDDEN HttpReceiveParse http_receive_head_given (HttpReceive *http_receive, const bool ended);
+
+/**
+ * @internal
+ * @brief Takes bytes of the body of a request that did not come as text, the DATA of a stream of HTTP/2: they
+ * go to the handler of the body of the receive (its body in memory, or its multipart parts), and the end of the
+ * stream completes its message. The thread that owns the request calls it.
+ *
+ * @param[in,out] http_receive the receive of a stream, after http_receive_head_given ()
+ * @param[in] bytes the bytes; they can be none when the stream only ended
+ * @param[in] length their size
+ * @param[in] ended its client ended the stream after these bytes: the request is complete
+ * @return #HTTP_RECEIVE_PARSE_MORE when more of its body follows, #HTTP_RECEIVE_PARSE_PAUSED with its complete
+ * message, #HTTP_RECEIVE_PARSE_ERROR when the request was rejected and answered
+ * @since 3.0b-22
+ */
+CERVER_HIDDEN HttpReceiveParse http_receive_body_given (
+	HttpReceive *http_receive, const char *bytes, const size_t length, const bool ended
 );
 
 /**

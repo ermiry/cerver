@@ -475,6 +475,86 @@ struct HttpConnection *event_loop_connection_take (EventLoop *loop) {
 
 }
 
+// a stream of a connection of HTTP/2 handles its request with the memory of a connection, taken from the ones
+// that the loop keeps: it has no socket, so it is not one of the connections of the loop nor takes a place of them
+struct HttpConnection *event_loop_stream_take (EventLoop *loop) {
+
+	HttpConnection *connection = event_loop_recycled_pop (loop);
+	if (!connection) connection = http_connection_new ();
+
+	if (connection) connection->loop = loop;
+
+	return connection;
+
+}
+
+void event_loop_settle_add (EventLoop *loop, struct HttpConnection *carrier) {
+
+	if (!carrier->settling) {
+		carrier->settling = true;
+		carrier->settling_next = loop->settling;
+
+		loop->settling = carrier;
+	}
+
+}
+
+// takes a connection out of a list of the ones that are settled, returns whether it was there
+static bool event_loop_settle_unlink (HttpConnection **list, const HttpConnection *carrier) {
+
+	HttpConnection **link = list;
+	while (*link && (*link != carrier)) link = &(*link)->settling_next;
+
+	const bool found = (*link != NULL);
+
+	if (found) *link = carrier->settling_next;
+
+	return found;
+
+}
+
+void event_loop_settle_remove (EventLoop *loop, struct HttpConnection *carrier) {
+
+	if (carrier->settling) {
+		// it waits to be settled, or it is one of the ones that are being settled now
+		if (!event_loop_settle_unlink (&loop->settling, carrier)) {
+			(void) event_loop_settle_unlink (&loop->settled, carrier);
+		}
+
+		carrier->settling = false;
+		carrier->settling_next = NULL;
+	}
+
+}
+
+// what an entry of the loop left to settle in the connections that carry streams: a stream never ends nor
+// moves its bytes while its connection handles a frame or a handler of the loop runs, it only asks for this.
+// Only the ones that waited when it started are settled: settling one can ask for another (a response that
+// ends writes the end of its stream), or for itself again, and those wait for the next time, so a connection
+// that always has something to settle does not keep the loop from its other connections. The loop does not
+// sleep while one waits
+static void event_loop_settle (EventLoop *loop) {
+
+	// a call from inside another one would take the list that the outer one still walks: what it asks for
+	// waits for the next time
+	if (loop->settled) return;
+
+	loop->settled = loop->settling;
+	loop->settling = NULL;
+
+	while (loop->settled) {
+		HttpConnection *carrier = loop->settled;
+
+		loop->settled = carrier->settling_next;
+
+		carrier->settling = false;
+		carrier->settling_next = NULL;
+
+		http_connection_carrier_settle (carrier);
+	}
+
+}
+
 // a connection is counted out when it ends, also while its backend still ends its operations:
 // its place is of the next connection from then on
 void event_loop_connection_gone (EventLoop *loop) {
@@ -975,6 +1055,8 @@ static int event_loop_queue_handle (EventLoop *loop) {
 
 		event_loop_node_handle (node);
 
+		event_loop_settle (loop);
+
 		handled += 1;
 
 		node = next;
@@ -1453,7 +1535,8 @@ void event_loop_finish (EventLoop *loop) {
 // a loop that stops does not keep the connections that wait for their next request: each one is closed once
 // its client closes it too, a proxy takes it out of the ones that it reuses. One that rejects also ends what
 // it owns: the requests that have not gone to a pool are answered with 503 (the ones that come back from a
-// pool later are answered when they are submitted again)
+// pool later are answered when they are submitted again). A connection that carries streams never waits idle:
+// its client is told that it takes no more of them
 static void event_loop_stop_connections (EventLoop *loop) {
 
 	const bool rejecting = __atomic_load_n (&loop->rejecting, __ATOMIC_ACQUIRE);
@@ -1462,7 +1545,9 @@ static void event_loop_stop_connections (EventLoop *loop) {
 	while (connection) {
 		HttpConnection *next = connection->active_next;
 
-		if (rejecting || connection->idle) http_connection_abort (connection);
+		const bool carries = (connection->state == HTTP_CONNECTION_STATE_MULTIPLEXED);
+
+		if (rejecting || connection->idle || carries) http_connection_abort (connection);
 
 		connection = next;
 	}
@@ -1477,7 +1562,9 @@ static void event_loop_abandon_deferred (EventLoop *loop) {
 	while (connection) {
 		HttpConnection *next = connection->active_next;
 
-		(void) http_connection_abandon (connection);
+		// the requests of a connection that carries streams are the ones of its streams
+		if (connection->state == HTTP_CONNECTION_STATE_MULTIPLEXED) http_connection_carrier_abandon (connection);
+		else (void) http_connection_abandon (connection);
 
 		connection = next;
 	}
@@ -1494,6 +1581,11 @@ static void event_loop_unpark_closed (EventLoop *loop) {
 		HttpConnection *next = connection->active_next;
 
 		if (connection->state == HTTP_CONNECTION_STATE_PARKED) http_connection_abort (connection);
+
+		// the streams of a connection are not connections of the loop: the one that carries them finds its parked
+		// ones. It is a defense, as the one of the connections above: a loop that finishes lets no request wait
+		// for a place anymore (http_connection_can_wait ()), so none is parked after its pools were closed
+		else if (connection->state == HTTP_CONNECTION_STATE_MULTIPLEXED) http_connection_carrier_unpark_closed (connection);
 
 		connection = next;
 	}
@@ -1566,6 +1658,8 @@ static void event_loop_completion (const EventCompletion *completion, void *loop
 			break;
 	}
 
+	event_loop_settle (loop);
+
 }
 
 // a place of the dispatcher that was freed after the loop gave its parked connections their places
@@ -1630,7 +1724,8 @@ static int event_loop_wait_time (EventLoop *loop, const int timeout) {
 
 	__atomic_store_n (&loop->sleeping, true, __ATOMIC_SEQ_CST);
 
-	if (!event_queue_has_nodes (&loop->queue) && !event_loop_parked_has_place (loop)) {
+	// a connection that asked to be settled while the last ones of the step were is settled in the next one
+	if (!event_queue_has_nodes (&loop->queue) && !event_loop_parked_has_place (loop) && !loop->settling) {
 		wait = event_loop_wait_shortest (timeout, event_wheel_next (&loop->wheel, loop->now));
 		wait = event_loop_wait_shortest (wait, event_loop_accept_wait (loop));
 	}
@@ -1642,6 +1737,25 @@ static int event_loop_wait_time (EventLoop *loop, const int timeout) {
 
 }
 
+// whether a loop looks at its backend again before its timers expire: the least looks always, and then while the
+// last one gave something, they are less than their limit and they have not taken their time. The time of the
+// loop is read again with the first completion of each wait, so it is the time of the last look that gave
+// something: a look that gave nothing ends them by itself, and nothing else has to read the clock
+// now is the time of the loop before the first look
+static bool event_loop_ready_looks_on (
+	const EventLoop *loop, const u64 now, const unsigned int looks, const int completions
+) {
+
+	bool on = (looks < EVENT_LOOP_READY_LOOKS);
+
+	if (on && (looks >= EVENT_LOOP_READY_LOOKS_LEAST)) {
+		on = (completions > 0) && ((loop->now - now) < EVENT_LOOP_READY_TIME);
+	}
+
+	return on;
+
+}
+
 // what is ready goes before what expired. A loop that fell behind (its thread was not scheduled, or one of its
 // handlers took long) comes back with timers that are due, of connections whose bytes arrived meanwhile: the timer
 // of a connection that was just accepted can be due in the step that armed it, before its backend had a wait to
@@ -1649,8 +1763,10 @@ static int event_loop_wait_time (EventLoop *loop, const int timeout) {
 // it has: the owner that got its bytes clears or arms its timer again, and the one that got nothing expires in
 // this same step. It looks again while a look gives something, a backend gives its completions in batches (the
 // events of a wait of epoll, the task work that a kernel runs for an enter of io_uring), and at least twice: the
-// second look is margin for an operation that the first one only took. The looks have a limit, so a loop that
-// always has something ready still moves its timers: what is ready after the last look expires like before.
+// second look is margin for an operation that the first one only took. The looks have two limits, so a loop that
+// always has something ready still moves its timers: how many they are, and the time that they take, because a
+// look is as long as what its completions ask for (the records of TLS of its connections, a handler that takes
+// long in its loop) and a few of them can be many ticks. What is ready after the last look expires like before.
 // What a look arms counts from when it was handled, the handlers of the looks before it can have taken long
 // returns the completions that were handled
 static int event_loop_ready_look (EventLoop *loop) {
@@ -1658,13 +1774,11 @@ static int event_loop_ready_look (EventLoop *loop) {
 	int handled = 0;
 
 	if (event_wheel_is_due (&loop->wheel, loop->now)) {
+		const u64 now = loop->now;
+
 		int completions = 0;
 
-		for (
-			unsigned int looks = 0;
-			(looks < EVENT_LOOP_READY_LOOKS) && ((looks < EVENT_LOOP_READY_LOOKS_LEAST) || (completions > 0));
-			looks++
-		) {
+		for (unsigned int looks = 0; event_loop_ready_looks_on (loop, now, looks, completions); looks++) {
 			loop->now_read = false;
 
 			completions = event_backend_wait (loop->backend, EVENT_LOOP_READY_WAIT, event_loop_completion, loop);
@@ -1679,6 +1793,9 @@ static int event_loop_ready_look (EventLoop *loop) {
 		// and the places that the pools freed: a request that waited for one would be answered with 503 at
 		// the end of its wait, with its place free
 		event_loop_parked_retry (loop);
+
+		// and what a stream that found its place left to settle, before a timer of its connection expires
+		event_loop_settle (loop);
 	}
 
 	return handled;
@@ -1716,11 +1833,16 @@ int event_loop_step (EventLoop *loop, const int timeout) {
 
 		handled += (int) event_wheel_advance (&loop->wheel, now, event_loop_timer_expired, loop);
 
+		event_loop_settle (loop);
+
 		event_loop_accept_check (loop);
 
 		event_loop_stop_check (loop);
 
 		event_loop_parked_retry (loop);
+
+		// whatever the end of the step left: a stop that aborted, a parked request that found its place
+		event_loop_settle (loop);
 
 		if (completions < 0) handled = -1;
 	}

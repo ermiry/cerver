@@ -9,7 +9,7 @@
 > | **Fecha** | 2026-11-13 (L0, el plan de la línea) |
 > | **Rama base** | `nightly` en la 2.1b-13 (`b8217b7b`); `labs-beta` desde `nightly-beta` en el tag `2.1b-13` (`a6f32f14`) |
 > | **Ramas** | `labs` (desarrollo) y `labs-beta` (las betas 3.0b-N) |
-> | **Estado** | L0 a L0.4 hechas (de la 3.0b-1 a la 3.0b-5); L1, el JSON propio, hecha en dos betas: la 3.0b-6 (el módulo, §4.1) y la 3.0b-7 (HTTP sobre él, Jansson fuera de la API); L2, el JWT propio, hecha en la 3.0b-8 (§4.2, libjwt y Jansson borrados); L3, el parser HTTP/1.1 propio, hecha en la 3.0b-9 (§4.3, llhttp y multipart-parser-c fuera); L0.5, la sincronía con las otras líneas, en la 3.0b-10 (§4.0.5); L4, el I/O sobre io_uring (§4.4), hecha en la 3.0b-11 (el anillo, el respaldo de epoll, los loops por núcleo, la conexión y los handlers en el loop); L5, la API de aplicación (§4.5), en dos betas: la primera parte en la 3.0b-12 (un contexto por petición, las vistas, el escritor de la respuesta, solo grupos y endpoints, un web cerver siempre sobre los event loops) y la segunda en la 3.0b-13 (las respuestas y la autenticación diferidas, el cliente HTTP propio sobre el loop, multipart en streaming y sus bodies fuera del loop); L5.1, lo que L5 dejó, en la 3.0b-14 (§4.5.4: los settings por grupo, las diferidas que nadie completa, el paro sin resets, los headers instalados y el core de la 1.9.1); L5.2, la sincronía con el core de la 1.9.2 a la 1.9.4, en la 3.0b-15 (§4.5.5); L5.3, los arreglos, en la 3.0b-16 (§4.5.6: el core de la 1.9.5, el multipart sin truncar, los dos headers instalados que eran internos); L6a, el SHA-1, el SHA-256 y el base64 propios, en la 3.0b-17 (§4.6: sha-2 y fastbase64 fuera, cerrada por corrección); lo que L4 dejó para medir pasa a la beta de optimización (§4.5.3), con su número por definir, y L6b … L9 son las betas que siguen a la 3.0b-17; el drenado con un solo deadline y el tope de conexiones del cliente HTTP, en la 3.0b-19 (§4.5.7); el resto del core de la 1.9.6, los listeners en los event loops y las rutas por puerto, en la 3.0b-20 (§4.5.8); L9, los WebSockets en los event loops, en la 3.0b-21 (§4.9) |
+> | **Estado** | L0 a L0.4 hechas (de la 3.0b-1 a la 3.0b-5); L1, el JSON propio, hecha en dos betas: la 3.0b-6 (el módulo, §4.1) y la 3.0b-7 (HTTP sobre él, Jansson fuera de la API); L2, el JWT propio, hecha en la 3.0b-8 (§4.2, libjwt y Jansson borrados); L3, el parser HTTP/1.1 propio, hecha en la 3.0b-9 (§4.3, llhttp y multipart-parser-c fuera); L0.5, la sincronía con las otras líneas, en la 3.0b-10 (§4.0.5); L4, el I/O sobre io_uring (§4.4), hecha en la 3.0b-11 (el anillo, el respaldo de epoll, los loops por núcleo, la conexión y los handlers en el loop); L5, la API de aplicación (§4.5), en dos betas: la primera parte en la 3.0b-12 (un contexto por petición, las vistas, el escritor de la respuesta, solo grupos y endpoints, un web cerver siempre sobre los event loops) y la segunda en la 3.0b-13 (las respuestas y la autenticación diferidas, el cliente HTTP propio sobre el loop, multipart en streaming y sus bodies fuera del loop); L5.1, lo que L5 dejó, en la 3.0b-14 (§4.5.4: los settings por grupo, las diferidas que nadie completa, el paro sin resets, los headers instalados y el core de la 1.9.1); L5.2, la sincronía con el core de la 1.9.2 a la 1.9.4, en la 3.0b-15 (§4.5.5); L5.3, los arreglos, en la 3.0b-16 (§4.5.6: el core de la 1.9.5, el multipart sin truncar, los dos headers instalados que eran internos); L6a, el SHA-1, el SHA-256 y el base64 propios, en la 3.0b-17 (§4.6: sha-2 y fastbase64 fuera, cerrada por corrección); lo que L4 dejó para medir pasa a la beta de optimización (§4.5.3), con su número por definir, y L6b … L9 son las betas que siguen a la 3.0b-17; el drenado con un solo deadline y el tope de conexiones del cliente HTTP, en la 3.0b-19 (§4.5.7); el resto del core de la 1.9.6, los listeners en los event loops y las rutas por puerto, en la 3.0b-20 (§4.5.8); L9, los WebSockets en los event loops, en la 3.0b-21 (§4.9); L7a, el servidor de HTTP/2 en los event loops, en la 3.0b-22 (§4.7) |
 
 **Las citas `archivo:línea`:**
 
@@ -171,7 +171,7 @@ puede ocupar varias.
 | **LO** | por definir | La optimización: lo que L4 y L5 dejaron para medir, y la decisión de la implementación de máximo rendimiento | L5.3 |
 | **L6a** | 3.0b-17 | SHA-1, SHA-256 y base64 propios, hecha (§4.6) | L0.2 |
 | **L6b** | 3.0b-18 | Inflate, deflate y gzip propios, hecha (§4.6) | L0.2 |
-| **L7** | L7a, 3.0b-22 (prevista); L7b y L7c, las siguientes | HPACK y HTTP/2 | L4, L5 |
+| **L7** | L7a, 3.0b-22, hecha (§4.7); L7b y L7c, las siguientes | HPACK y HTTP/2 | L4, L5 |
 | **L8** | L8a, hacia la 3.0b-25 (prevista) | TLS con el proveedor, sobre el ring | L4, LO |
 | **L9** | 3.0b-21 | WebSocket sobre el I/O nuevo, hecha (§4.9) | L4, L5 |
 | **Release** | → 3.0 | §2 | 2.1 en `master` |
@@ -984,6 +984,26 @@ contestar 500.
 - **Las defensas:** rapid reset, CONTINUATION flood, la bomba de HPACK, los floods de PING y SETTINGS.
 - Lo que `nightly` haga en F9a se reusa si ya está publicado.
 - **Las pruebas:** h2spec, fuzz de frames y de HPACK, fuzz diferencial de HPACK contra nghttp2 en la imagen de fuzz.
+
+**Entregado en la 3.0b-22 (L7a), el servidor de HTTP/2 en los event loops:**
+
+- `http/http2/` es propio, sin nada de un puente a HTTP/1.1: Huffman (`huffman.c`), HPACK (`hpack.c`), los frames
+  (`frame.c`), los estados y las ventanas de un stream (`stream.c`), las reglas de los campos (`headers.c`), la
+  petición y la respuesta (`request.c`, `response.c`), los turnos de la salida (`output.c`), los límites (`abuse.c`)
+  y la conexión (`connection.c`).
+- Se pide con `cerver_http_set_http2 ()`, apagado por default: texto claro con prior knowledge, en el mismo puerto que
+  HTTP/1.1. Sus ajustes y sus contadores son `Http2Settings` y `Http2Stats`.
+- Un stream es un `HttpConnection` sin socket, con los estados, los plazos, los pools y las respuestas (diferidas,
+  por piezas y de archivos) de una conexión; la que lo lleva solo lee, reparte y manda. Los handlers no cambian.
+- El apagado avisa con un GOAWAY, espera la respuesta de un PING y manda el último stream que atendió.
+- Las defensas se cuentan por ventana de tiempo: los streams reseteados, los frames de control, los frames vacíos y
+  los WINDOW_UPDATE de más. El bloque de cabeceras tiene un límite de bytes y uno de tiempo.
+- Las pruebas: `test/bin/http2`, los faults, los fuzzers `hpack`, `http2` y `nghttp2` (el diferencial de HPACK), y
+  `test/http2/run.sh`, que corre h2spec, nghttp, h2load, curl y el `h2` de Python en la imagen de `Dockerfile.http2`.
+  h2spec pasa completo salvo el caso 2 de la 3.5, a propósito (`incompatibilities.md`).
+
+**Lo que queda:** L7b, las prioridades de RFC 9218, WebSocket sobre un stream (RFC 8441), el fuzzer de una conexión
+entera y las pruebas de corte por stream; L7c, el cliente de HTTP/2. HTTP/2 sobre TLS llega con L8.
 
 ### 4.8 L8 — TLS
 

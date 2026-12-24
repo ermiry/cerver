@@ -1,6 +1,6 @@
 FROM debian:trixie
 
-RUN apt-get update && apt-get install -y clang libclang-rt-dev libssl-dev zlib1g-dev libjwt-dev make curl ca-certificates && apt-get clean
+RUN apt-get update && apt-get install -y clang libclang-rt-dev libssl-dev zlib1g-dev libjwt-dev libnghttp2-dev make curl ca-certificates && apt-get clean
 
 ARG WERROR=1
 

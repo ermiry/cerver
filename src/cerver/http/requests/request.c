@@ -162,7 +162,7 @@ static size_t http_request_body_capacity (const String *body) {
 
 // the buffer of the body goes back to the ones that the thread reuses,
 // its string lives in the arena of the request when it has one
-static void http_request_body_release (HttpRequest *http_request) {
+void http_request_body_release (HttpRequest *http_request) {
 
 	String *body = http_request->body;
 	if (body) {

@@ -423,8 +423,8 @@ CERVER_EXPORT void cerver_http_endpoint_set_pool (
  * every error of the routes, and the cerver does not start even if the listener is added after
  * it.
  * @warning Without memory for the params of a request, its path is not matched with the routes:
- * it is answered with the catch all handler, or with its file, also when its route is of another
- * listener.
+ * it is answered with the catch all handler, also when its route is of another listener, and never
+ * with a file that a route hides.
  * @warning With HTTP_TRAILING_SLASH_REDIRECT, a path with a trailing slash of a route that has
  * another method that the listener serves is answered with 308, and the redirected request with
  * 404 or 405.

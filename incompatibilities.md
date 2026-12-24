@@ -3,6 +3,52 @@
 The changes of each version that can break code, binaries or peers built with the version before it, the newest first.
 Unlike `CHANGELOG.md`, which only has the current version, every entry stays here.
 
+## 3.0b-22 (from 3.0b-21)
+
+HTTP/2 in the event loops (L7a of the roadmap, RFC 9113 with HPACK, RFC 7541), written by cerver: the requests of its
+streams go to the same handlers as the ones of HTTP/1.1. A cerver only serves it when it is asked to, so one that does
+not call `cerver_http_set_http2 ()` keeps its protocol. `libcerver.so` only adds symbols. What changes for code of the
+3.0b-21:
+
+- **New, off by default: HTTP/2.** `cerver_http_set_http2 (http, true)` before the cerver starts takes as HTTP/2 the
+  connections that begin with its preface (prior knowledge, in clear text); the other ones of the same port are of
+  HTTP/1.1. `cerver_http_set_http2_settings ()` with `Http2Settings` sets what the clients are told and the limits, and
+  `cerver_http_get_http2_stats ()` copies the `Http2Stats`. There is no upgrade from HTTP/1.1 (`Upgrade: h2c`, that
+  RFC 9113 deprecates), no HTTP/2 over TLS, no push and no WebSocket over a stream.
+- **A connection whose first bytes are not the preface of HTTP/2 is one of HTTP/1.1:** an invalid preface is answered
+  as a request of HTTP/1.1 (400, 501 or 505) and not with a GOAWAY frame. It is the one case of h2spec that does not
+  pass (3.5, case 2, in clear text: h2c), and it is on purpose: the port serves both protocols.
+- **The limits of a request are the ones of HTTP/1.1, and `Http2Settings::max_buffered_size` too** (2^25 bytes by
+  default): the bodies of a connection that are kept in memory have it as their limit, and a larger one is answered with
+  413 also when its endpoint takes it with HTTP/1.1. The files of a multipart that are saved to the disk do not count.
+- **The headers timeout also limits a header block of HTTP/2,** counted from its first frame: the frames that continue
+  it do not renew it, and a connection whose block does not end in time ends with a GOAWAY frame with CANCEL. When it
+  is disabled, the timeout of the request is used.
+- **The send timeout limits a response of HTTP/2 as one of HTTP/1.1:** it is the time of all of its sends together, so
+  a long download needs a longer one (`cerver_http_set_send_timeout_milliseconds ()`). A stream gets it again when its
+  windows are open and at least 16 KB of its body left meanwhile, because it shares its connection with others.
+- **The DATA frames that a cerver sends have at most 16 KiB,** also for a client with a larger SETTINGS_MAX_FRAME_SIZE:
+  the streams of a connection take turns, one frame each.
+- **The routes decide before the files of the static paths:** a file is not served when its path inside its static
+  path, the one of the url or the real one of a symbolic link, is the one of any route that the listener serves with an
+  endpoint for the method of the request, also a param or a wildcard when a more specific route has the path with other
+  methods, whatever the case of its letters (ASCII) in a disk that does not distinguish it; a HEAD also takes the GET.
+  The path of an endpoint without params is not the one of a file in any listener, also when only another one serves it. A
+  url that only the disk takes as the one of the endpoint is answered as one without a file.
+- **A url with an empty segment, "." or ".." is never the one of a file** (`//app.js`, `/./app.js`), also without a
+  route for it.
+- **A connection ends when the file of its response is shorter than the length that its head said:** the bytes that the
+  file has are sent, and no other response goes after them.
+- **The failed auth events have no connection when it was dropped:** `CERVER_EVENT_CLIENT_FAILED_AUTH` and
+  `CERVER_EVENT_ADMIN_FAILED_AUTH` have a NULL `connection` after the last try of `max_auth_tries`, with credentials and
+  with session tokens, so an action has to check it before it uses it.
+- **The next bytes of a received file have a deadline,** as in the 1.9.7: 4 times the receive timeout of its socket, or
+  20 seconds when the socket has none. It starts again with every byte that is received.
+- **A received file that fails with bytes still to come ends its connection,** in a cerver and in a client, and what the
+  connection already received is discarded, because what follows can not be told apart from the packets. A path that
+  `file_receive_actual ()` can not open leaves the connection as it was. A file whose last bytes can not be written is
+  an error, and it is removed.
+
 ## 3.0b-21 (from 3.0b-20)
 
 The WebSockets over the event loops (L9 of the roadmap): a connection of the server and a client have no thread of

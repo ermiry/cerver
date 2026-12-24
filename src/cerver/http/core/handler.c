@@ -227,6 +227,9 @@ static void http_receive_request_init (HttpReceive *http_receive) {
 	http_receive->body_size = 0;
 	http_receive->n_parts = 0;
 
+	http_receive->buffered_counts = false;
+	http_receive->buffered_start = 0;
+
 	http_receive->responded = false;
 	http_receive->framed = false;
 
@@ -300,6 +303,7 @@ static void http_receive_init (HttpReceive *http_receive) {
 		http_receive->client_state = HTTP_CLIENT_STATE_CONNECTED;
 
 		http_receive->connection = NULL;
+		http_receive->multiplexed = false;
 
 		http_receive->n_requests = 0;
 
@@ -852,7 +856,8 @@ void http_receive_response_bytes (HttpReceive *http_receive, const size_t bytes)
 		CERVER_STATS_ADD (http_receive->cr->cerver->stats->total_bytes_sent, bytes);
 	}
 
-	http_receive->cr->connection->stats->total_bytes_sent += bytes;
+	// the streams of a connection of HTTP/2 share it: the threads that handle two of them count at the same time
+	CERVER_STATS_ADD (http_receive->cr->connection->stats->total_bytes_sent, bytes);
 
 	http_receive->sent += bytes;
 
@@ -922,8 +927,8 @@ static CerverHttpClientState http_receive_client_state_from_events (
 
 }
 
-// a gone client never comes back, a closed one can still reset its connection
-static CerverHttpClientState http_receive_client_state_check (const HttpReceive *http_receive) {
+// what the socket of a request says of its client, without waiting and without reading its data
+CerverHttpClientState http_receive_client_state_socket (const HttpReceive *http_receive) {
 
 	CerverHttpClientState state = HTTP_CLIENT_STATE_RESET;
 
@@ -939,6 +944,15 @@ static CerverHttpClientState http_receive_client_state_check (const HttpReceive 
 	}
 
 	return state;
+
+}
+
+// a gone client never comes back, a closed one can still reset its connection.
+// The request of a loop asks what carries the bytes of its connection, that is not always a socket
+static CerverHttpClientState http_receive_client_state_check (const HttpReceive *http_receive) {
+
+	return http_receive->connection ?
+		http_connection_client_state (http_receive->connection) : http_receive_client_state_socket (http_receive);
 
 }
 
@@ -1953,6 +1967,59 @@ static int http_receive_authorize_stopped (HttpReceive *http_receive) {
 
 }
 
+// the limit of a cerver for the memory of the bodies of the requests of a connection of HTTP/2, 0 without one
+static size_t http_receive_buffered_limit (const HttpReceive *http_receive) {
+
+	const Http2Server *http2 = http_receive->http_cerver->http2;
+
+	return http2 ? http2->settings.max_buffered_size : 0;
+
+}
+
+size_t http_receive_buffered_arena (const HttpReceive *http_receive) {
+
+	const HttpRequest *request = http_receive->buffered_counts ? http_receive->request : NULL;
+	const Arena *arena = request ? request->arena : NULL;
+
+	return (arena && (arena->used > http_receive->buffered_start)) ? (arena->used - http_receive->buffered_start) : 0;
+
+}
+
+bool http_receive_arena_is_over_buffer (const HttpReceive *http_receive, const size_t length) {
+
+	const size_t limit = http_receive->multiplexed ? http_receive_buffered_limit (http_receive) : 0;
+
+	return limit && ((http_receive_buffered_arena (http_receive) + length) > limit);
+
+}
+
+// a connection of HTTP/2 carries many requests at once: the body of each one that is kept in memory has the
+// limit of its cerver for them, when it is smaller than the one of its endpoint. It is known here, once the
+// request chose how its body is handled (one that is saved to the disk, or dropped, keeps no memory), and before
+// its client is told to send it
+// returns true for a body that says a length over that limit: it is rejected before it is received
+static bool http_receive_body_is_over_buffer (HttpReceive *http_receive, const CerverHttpParser *parser) {
+
+	if (!http_receive->multiplexed) return false;
+
+	// the text of the parts of a multipart is kept in the arena of its request, after its head
+	const Arena *arena = http_receive->request->arena;
+
+	http_receive->buffered_start = arena ? arena->used : 0;
+	http_receive->buffered_counts = true;
+
+	if (http_receive->body_handler != http_receive_handle_body) return false;
+
+	const size_t buffered = http_receive_buffered_limit (http_receive);
+
+	if (buffered && (!http_receive->max_body_size || (buffered < http_receive->max_body_size))) {
+		http_receive->max_body_size = buffered;
+	}
+
+	return http_receive_body_too_large (http_receive, parser);
+
+}
+
 // the second part of the complete headers, the one that can wait or run methods of the application:
 // the authentication, the upgrade, the directory of the uploads, the static path and "100 Continue"
 // it runs in the parser, or in a thread of the pool when the request is of an event loop
@@ -1997,6 +2064,12 @@ int http_receive_headers_authorize (HttpReceive *http_receive) {
 		}
 
 		http_receive->body_handler = http_receive_handle_body_discard;
+	}
+
+	if (http_receive_body_is_over_buffer (http_receive, parser)) {
+		(void) http_receive_reject (http_receive, payload_too_large_error, HTTP_RECEIVE_STATUS_LIMIT);
+
+		return HTTP_RECEIVE_PARSER_STOP;
 	}
 
 	// a client that is gone stops the parser, without a response
@@ -2073,10 +2146,135 @@ static int http_receive_handle_headers_completed (HttpReceive *http_receive) {
 
 }
 
+// a file that was found in a static path, and what its request needs to know if a route has its path
+typedef struct HttpReceiveFile {
+
+	CerverHttpMethod method;
+	u32 listener;
+
+	// the name that is compared with the routes, it has the path inside the static path at its end
+	const char *filename;
+	const char *original;
+	const struct stat *status;
+
+} HttpReceiveFile;
+
+// an endpoint that the listener serves, or one of another listener when its path has no params
+static bool http_receive_file_is_endpoint (
+	const HttpReceiveFile *file, const HttpRouteNode *node, const CerverHttpMethod method, const bool literal
+) {
+
+	const HttpEndpoint *endpoint = node->endpoints[method];
+
+	return endpoint && (literal || cerver_http_endpoint_is_served (endpoint, file->listener));
+
+}
+
+// the disk can have the same file with other upper and lower case letters: the one of the route is the file
+// when both names are the same one in the disk
+static bool http_receive_file_is_same (
+	const HttpReceiveFile *file, const char *path, const size_t path_len
+) {
+
+	if (!memcmp (path, file->original, path_len)) return true;
+
+	struct stat status = CERVER_ZERO_INITIALIZER;
+
+	return !stat (file->filename, &status)
+		&& (status.st_dev == file->status->st_dev) && (status.st_ino == file->status->st_ino);
+
+}
+
+// a HEAD also takes the GET
+static bool http_receive_file_is_route (
+	void *args, const HttpRouteNode *node, const bool literal, const char *path, const size_t path_len
+) {
+
+	const HttpReceiveFile *file = (const HttpReceiveFile *) args;
+
+	const bool is_endpoint = http_receive_file_is_endpoint (file, node, file->method, literal)
+		|| ((file->method == REQUEST_METHOD_HEAD)
+			&& http_receive_file_is_endpoint (file, node, REQUEST_METHOD_GET, literal));
+
+	return is_endpoint && http_receive_file_is_same (file, path, path_len);
+
+}
+
+// the path inside a static path is the one of a route, as it is written or as the disk also takes it
+static bool http_receive_file_name_is_route (
+	const HttpTree *tree, const HttpReceiveFile *request_file, char *filename, const size_t static_path_len
+) {
+
+	char *path = filename + static_path_len;
+	const size_t path_len = strlen (path);
+
+	char original[PATH_MAX] = { 0 };
+	(void) memcpy (original, path, path_len + 1);
+
+	HttpReceiveFile file = *request_file;
+	file.filename = filename;
+	file.original = original;
+
+	return http_tree_visit_path (tree, original, path, path_len, http_receive_file_is_route, &file);
+
+}
+
+// the file of a route is only answered by its route: any route of its path with the method of the request decides,
+// also when the request was for another route, of another method, that has the same path. The path is the one of the
+// url and the real one of the file, that is another one with a symbolic link or in a disk that does not distinguish
+// the case of the letters. A request without its file is answered as one of a file that does not exist
+static bool http_receive_file_is_hidden (
+	const HttpReceive *http_receive, const HttpStaticPath *static_path,
+	char *real_filename, const size_t real_static_path_len, const struct stat *filestatus
+) {
+
+	const HttpTree *tree = http_receive->http_cerver->tree;
+
+	const HttpReceiveFile file = {
+		http_receive->request->method, http_receive_get_listener (http_receive), NULL, NULL, filestatus
+	};
+
+	char filename[CERVER_HTTP_STATIC_FILE_SIZE] = { 0 };
+	const int written = snprintf (
+		filename, CERVER_HTTP_STATIC_FILE_SIZE,
+		"%s%s", static_path->path->str, http_receive->request->url->str
+	);
+
+	return (written < 0) || (written >= CERVER_HTTP_STATIC_FILE_SIZE)
+		|| http_receive_file_name_is_route (tree, &file, filename, static_path->path->len)
+		|| http_receive_file_name_is_route (tree, &file, real_filename, real_static_path_len);
+
+}
+
+// the disk takes a path with an empty segment, "." or ".." as another one, that is not the one that the routes had
+static bool http_receive_file_url_is_canonical (const char *url) {
+
+	bool is_canonical = (*url == '/');
+
+	const char *segment = url;
+	while (is_canonical && segment) {
+		segment += 1;
+
+		const char *end = strchr (segment, '/');
+		const size_t length = end ? (size_t) (end - segment) : strlen (segment);
+
+		is_canonical = length
+			&& !((length == 1) && (segment[0] == '.'))
+			&& !((length == 2) && (segment[0] == '.') && (segment[1] == '.'));
+
+		segment = end;
+	}
+
+	return is_canonical;
+
+}
+
 // sets in real_filename (PATH_MAX bytes) the real path of the url inside the static path
+// and in real_static_path_len where its path inside the static path starts
 // returns false if the path does not fit or if it is outside the static path ("..", symbolic links)
 static bool cerver_http_static_path_resolve (
-	const HttpStaticPath *static_path, const char *url, char *real_filename
+	const HttpStaticPath *static_path, const char *url,
+	char *real_filename, size_t *real_static_path_len
 ) {
 
 	char filename[CERVER_HTTP_STATIC_FILE_SIZE] = { 0 };
@@ -2093,30 +2291,35 @@ static bool cerver_http_static_path_resolve (
 	if (!realpath (filename, real_filename)) return false;
 	if (!realpath (static_path->path->str, real_static_path)) return false;
 
-	const size_t real_static_path_len = strlen (real_static_path);
+	*real_static_path_len = strlen (real_static_path);
 
-	return !strncmp (real_filename, real_static_path, real_static_path_len)
-		&& (real_filename[real_static_path_len] == '/');
+	return !strncmp (real_filename, real_static_path, *real_static_path_len)
+		&& (real_filename[*real_static_path_len] == '/');
 
 }
 
 // the first static path that has the file of the url, with its real path and its status,
-// only regular files are served
-// returns NULL if none has it
+// only regular files are served, and never the one of a route
+// returns NULL if none has it, or if the url has an empty segment, "." or ".."
 static const HttpStaticPath *cerver_http_static_path_find (
-	const HttpCerver *http_cerver, const char *url,
+	const HttpReceive *http_receive,
 	char *real_filename, struct stat *filestatus
 ) {
 
 	const HttpStaticPath *found = NULL;
 
-	for (ListElement *le = dlist_start (http_cerver->static_paths); le && !found; le = le->next) {
+	const char *url = http_receive->request->url->str;
+	if (!http_receive_file_url_is_canonical (url)) return NULL;
+
+	for (ListElement *le = dlist_start (http_receive->http_cerver->static_paths); le && !found; le = le->next) {
 		const HttpStaticPath *static_path = (const HttpStaticPath *) le->data;
+		size_t real_static_path_len = 0;
 
 		(void) memset (filestatus, 0, sizeof (struct stat));
 		if (
-			cerver_http_static_path_resolve (static_path, url, real_filename)
+			cerver_http_static_path_resolve (static_path, url, real_filename, &real_static_path_len)
 			&& !stat (real_filename, filestatus) && S_ISREG (filestatus->st_mode)
+			&& !http_receive_file_is_hidden (http_receive, static_path, real_filename, real_static_path_len, filestatus)
 		) {
 			found = static_path;
 		}
@@ -2154,7 +2357,7 @@ static bool http_receive_handle_static_authenticate (
 	struct stat filestatus = CERVER_ZERO_INITIALIZER;
 
 	const HttpStaticPath *static_path = cerver_http_static_path_find (
-		http_receive->http_cerver, request->url->str, real_filename, &filestatus
+		http_receive, real_filename, &filestatus
 	);
 
 	if (!static_path) static_path = cerver_http_static_path_first_protected (http_receive->http_cerver);
@@ -2195,7 +2398,7 @@ static void http_receive_handle_serve_file (HttpReceive *http_receive) {
 	struct stat filestatus = CERVER_ZERO_INITIALIZER;
 
 	const bool found = cerver_http_static_path_find (
-		http_receive->http_cerver, http_receive->request->url->str, real_filename, &filestatus
+		http_receive, real_filename, &filestatus
 	) != NULL;
 
 	if (found) {
@@ -2592,6 +2795,12 @@ static void http_receive_keep_alive_decide (HttpReceive *http_receive) {
 
 	http_receive->n_requests += 1;
 
+	// the requests of the streams of a connection are counted once, with it, when it ends
+	if (http_receive->multiplexed) {
+		http_receive->keep_alive = false;
+		return;
+	}
+
 	if (http_receive->n_requests > 1) {
 		CERVER_STATS_ADD (http_receive->http_cerver->n_reused_connections, 1);
 	}
@@ -2610,6 +2819,9 @@ bool http_receive_was_handled (const HttpReceive *http_receive) {
 }
 
 bool http_receive_keeps_connection (HttpReceive *http_receive) {
+
+	// a stream ends with its response: the connection that carries it is not its own to keep
+	if (http_receive->multiplexed) http_receive->keep_alive = false;
 
 	if (http_receive->keep_alive) {
 		http_receive->keep_alive = http_receive->responded && http_receive->framed
@@ -2971,6 +3183,43 @@ HttpReceiveParse http_receive_execute (
 	*n_parsed = offset;
 
 	return result;
+
+}
+
+// the head of a request that did not come as text: the fields of a header block of HTTP/2, already in the head
+// of its parser. It is the head of the request from here on, as the one that the parser reads; a stream that
+// ended with its headers has a complete request
+HttpReceiveParse http_receive_head_given (HttpReceive *http_receive, const bool ended) {
+
+	if (http_receive->stage == HTTP_STAGE_QUEUED) {
+		http_receive->stage = HTTP_STAGE_REQUEST_LINE;
+	}
+
+	HttpReceiveParse result = http_receive_head_read (http_receive);
+
+	if ((result == HTTP_RECEIVE_PARSE_MORE) && ended) {
+		(void) http_receive_handle_message_completed (http_receive);
+
+		result = HTTP_RECEIVE_PARSE_PAUSED;
+	}
+
+	return result;
+
+}
+
+// the bytes of the body of a request that did not come as text: the DATA of a stream of HTTP/2, that says by
+// itself where its body ends. They go to the body of the request as the ones that the parser finds
+HttpReceiveParse http_receive_body_given (
+	HttpReceive *http_receive, const char *bytes, const size_t length, const bool ended
+) {
+
+	if (length && http_receive->body_handler (http_receive, bytes, length)) return HTTP_RECEIVE_PARSE_ERROR;
+
+	if (!ended) return HTTP_RECEIVE_PARSE_MORE;
+
+	(void) http_receive_handle_message_completed (http_receive);
+
+	return HTTP_RECEIVE_PARSE_PAUSED;
 
 }
 

@@ -231,6 +231,9 @@
 #define LOOP_FILE_SIZE						LOOP_BIG_LETTERS
 #define LOOP_FILE_PATH_SIZE					(1 << 6)
 
+// what is left of the file whose handler cuts it after it wrote the head of its response
+#define LOOP_FILE_SHORT_SIZE				(LOOP_FILE_SIZE / 2)
+
 #define LOOP_STATUS_BASE					10
 
 // the connections for each event loop of the cerver that has one for each processor
@@ -491,6 +494,8 @@ static const char *loop_missing_close_request = {
 static const char *loop_big_request = { "GET /loop/big HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n" };
 
 static const char *loop_file_request = { "GET /loop/file HTTP/1.1\r\nHost: localhost\r\n\r\n" };
+
+static const char *loop_short_request = { "GET /loop/short HTTP/1.1\r\nHost: localhost\r\n\r\n" };
 
 // a request in two pieces
 static const char *loop_count_start = { "GET /loop/count HTTP/1.1\r\nHo" };
@@ -984,6 +989,16 @@ static void loop_file_handler (CerverHttpContext *context) {
 
 }
 
+// the head of its response says the length of the file, that is cut before the loop sends it: the handler runs
+// in the loop, so no byte of the file left yet
+static void loop_short_handler (CerverHttpContext *context) {
+
+	(void) cerver_http_response_send_file (context, loop_file_path);
+
+	(void) truncate (loop_file_path, LOOP_FILE_SHORT_SIZE);
+
+}
+
 // only with the valid authorization, and tells which thread checked it
 static unsigned int loop_authentication_handler (CerverHttpContext *context) {
 
@@ -1367,6 +1382,7 @@ static void loop_routes (CerverHttp *http_cerver) {
 	test_check_ptr (cerver_http_group_get (group, "gate", loop_gate_handler));
 	test_check_ptr (cerver_http_group_get (group, "big", loop_big_handler));
 	test_check_ptr (cerver_http_group_get (group, "file", loop_file_handler));
+	test_check_ptr (cerver_http_group_get (group, "short", loop_short_handler));
 	test_check_ptr (cerver_http_group_get (group, "processors", loop_processors_handler));
 
 	CerverHttpEndpoint *private_endpoint = cerver_http_group_get (group, "private", loop_thread_handler);
@@ -4399,6 +4415,59 @@ static void loop_client_expect_one_status (const LoopClient *client) {
 
 }
 
+// the client of a file that ended before the length that its head said: the response can not be completed, so
+// the connection ends after the bytes that the file had, and no other response is sent in it
+static void loop_file_short_check (const char *requests, const size_t length) {
+
+	loop_file_create ();
+
+	LoopServer *server = loop_server_start (true);
+
+	LoopClient *client = loop_client_connect (server);
+
+	loop_client_send_bytes (client, requests, length);
+
+	loop_client_read_end (client);
+
+	loop_client_expect_one_status (client);
+
+	const char *head_end = (const char *) memmem (
+		client->buffer, client->length, loop_header_end, strlen (loop_header_end)
+	);
+
+	test_check_ptr (head_end);
+
+	const size_t head_size = (size_t) (head_end - client->buffer) + strlen (loop_header_end);
+
+	test_check_true ((client->length - head_size) == LOOP_FILE_SHORT_SIZE);
+	test_check_int_eq (memcmp (client->buffer + head_size, loop_big_body, LOOP_FILE_SHORT_SIZE), 0, NULL);
+
+	loop_client_close (client);
+
+	loop_server_stop (server);
+
+	test_check_int_eq (unlink (loop_file_path), 0, NULL);
+
+}
+
+// the connection that is kept alive does not wait for another request
+static void test_loop_file_short (void) {
+
+	loop_file_short_check (loop_short_request, strlen (loop_short_request));
+
+}
+
+// the request behind it in a pipeline is not answered: its response would be read as bytes of the file
+static void test_loop_pipeline_file_short (void) {
+
+	char pipeline[LOOP_PIPELINE_SIZE];
+
+	loop_file_short_check (
+		pipeline, loop_pipeline_write (pipeline, loop_short_request, 1, loop_count_close_request)
+	);
+
+}
+
 // a deferred response whose start was written before its handler returned, and that nobody completes before the
 // request timeout: its client has what was written, and then its connection ends, without a 503 after it. What
 // is written of it fails, and the request ends when it is completed, late
@@ -4654,6 +4723,8 @@ void http_tests_loop (void) {
 	test_run (test_loop_pipeline_again);
 	test_run (test_loop_pipeline_short);
 	test_run (test_loop_pipeline_file);
+	test_run (test_loop_file_short);
+	test_run (test_loop_pipeline_file_short);
 	test_run (test_loop_pipeline_closed);
 	test_run (test_loop_pipeline_partial);
 	test_run (test_loop_pipeline_reset);

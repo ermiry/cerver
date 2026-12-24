@@ -269,6 +269,15 @@ CERVER_PRIVATE HttpRequest *http_request_new (void);
 CERVER_PRIVATE HttpRequest *http_request_new_arena (struct Arena *arena);
 
 /**
+ * @brief Releases the body of a request before the request itself, once nothing reads it anymore: its buffer
+ * goes back to the ones that are used again. A request without a body is not changed.
+ *
+ * @param[in,out] http_request the request
+ * @note For the internal methods of cerver.
+ */
+CERVER_PRIVATE void http_request_body_release (HttpRequest *http_request);
+
+/**
  * @brief Releases a request: its strings, its lists, its data with their delete methods and its own arena.
  *
  * @param[in] http_request the request, it can be NULL

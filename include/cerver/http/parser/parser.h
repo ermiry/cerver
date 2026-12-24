@@ -320,6 +320,14 @@ typedef struct CerverHttpField {
 #define CERVER_HTTP_HEAD_CONNECTION_UPGRADE		0x20u
 /** @brief The head has an Upgrade with a value. */
 #define CERVER_HTTP_HEAD_UPGRADE				0x40u
+/**
+ * @brief A body follows the head without a length of its own: the one of a request of HTTP/2 whose stream did
+ * not end with its headers, that ends with its stream. The parser never sets it, it only reads it in
+ * cerver_http_parser_has_body ().
+ *
+ * @since 3.0b-22
+ */
+#define CERVER_HTTP_HEAD_STREAMED				0x80u
 
 /** @brief The method of the preface of HTTP/2 (RFC 9113 section 3.4), PRI, that #REQUEST_METHOD_MAP does not have. */
 #define CERVER_HTTP_PARSER_METHOD_PRI			34

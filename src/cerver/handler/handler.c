@@ -780,6 +780,9 @@ static CerverHandlerError cerver_client_packet_handler (
 				packet->cerver,
 				NULL, NULL
 			);
+
+			// the connection was deleted with its client, so the rest of its buffer is not handled
+			error = CERVER_HANDLER_ERROR_DROPPED;
 		} break;
 
 		default: {
@@ -3046,8 +3049,9 @@ u8 cerver_poll_unregister_sock_fd (Cerver *cerver, const i32 sock_fd) {
 	if (cerver) {
 		pthread_mutex_lock (cerver->poll_lock);
 
-		// get the idx of the sock fd in the cerver poll fds
-		i32 idx = cerver_poll_get_idx_with_sock_fd (cerver, sock_fd);
+		// get the idx of the sock fd in the cerver poll fds,
+		// only a cerver that polls its connections has them
+		i32 idx = cerver->fds ? cerver_poll_get_idx_with_sock_fd (cerver, sock_fd) : -1;
 		if (idx > -1) {
 			cerver->fds[idx].fd = -1;
 			cerver->fds[idx].events = 0;
@@ -3076,7 +3080,7 @@ u8 cerver_poll_unregister_sock_fd (Cerver *cerver, const i32 sock_fd) {
 			retval = 0;     // removed the sock fd form the cerver poll
 		}
 
-		else {
+		else if (cerver->fds) {
 			// #ifdef CERVER_DEBUG
 			cerver_log (
 				LOG_TYPE_WARNING, LOG_TYPE_CERVER,

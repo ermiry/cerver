@@ -3,6 +3,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 
 #include "cerver/types/string.h"
 #include "cerver/types/types.h"
@@ -2312,6 +2313,85 @@ bool http_tree_match_listener (
 	if (state.literal) *literal = state.literal;
 
 	return found;
+
+}
+
+// the visit of every route that has a path
+typedef struct HttpTreeVisit {
+
+	// the path as it was, to restore each segment
+	const char *original;
+	char *path;
+	size_t path_len;
+
+	HttpTreeNodeVisit visit;
+	void *args;
+
+} HttpTreeVisit;
+
+static bool http_tree_visit_node (
+	const HttpRouteNode *node, char *rest, const size_t rest_len, const bool literal, const HttpTreeVisit *visit
+);
+
+static bool http_tree_visit_next (
+	const HttpRouteNode *child, char *next, const size_t next_len, const bool literal, const HttpTreeVisit *visit
+) {
+
+	if (next) return next_len && http_tree_visit_node (child, next, next_len, literal, visit);
+
+	return child->n_endpoints && visit->visit (visit->args, child, literal, visit->path, visit->path_len);
+
+}
+
+// each node is visited once at most, so the visits are never more than the nodes of the tree
+static bool http_tree_visit_node (
+	const HttpRouteNode *node, char *rest, const size_t rest_len, const bool literal, const HttpTreeVisit *visit
+) {
+
+	char *end = (char *) memchr (rest, HTTP_TREE_PATH_SEPARATOR, rest_len);
+	const size_t segment_len = end ? (size_t) (end - rest) : rest_len;
+
+	// an empty segment ("//") never matches
+	if (!segment_len) return false;
+
+	char *next = end ? end + 1 : NULL;
+	const size_t next_len = end ? rest_len - segment_len - 1 : 0;
+
+	bool stop = false;
+
+	for (size_t idx = 0; !stop && (idx < node->n_statics); idx++) {
+		const String *segment = node->statics[idx]->segment;
+		if ((segment->len == segment_len) && !strncasecmp (segment->str, rest, segment_len)) {
+			(void) memcpy (rest, segment->str, segment_len);
+			stop = http_tree_visit_next (node->statics[idx], next, next_len, literal, visit);
+			(void) memcpy (rest, visit->original + (rest - visit->path), segment_len);
+		}
+	}
+
+	for (size_t idx = 0; !stop && (idx < node->n_params); idx++) {
+		const HttpRouteNode *param = node->params[idx];
+		if (!param->validator || param->validator->validate (rest, segment_len)) {
+			stop = http_tree_visit_next (param, next, next_len, false, visit);
+		}
+	}
+
+	if (!stop && node->wildcard) {
+		stop = http_tree_visit_next (node->wildcard, NULL, 0, false, visit);
+	}
+
+	return stop;
+
+}
+
+bool http_tree_visit_path (
+	const HttpTree *tree, const char *original, char *path, const size_t path_len,
+	const HttpTreeNodeVisit visit, void *args
+) {
+
+	const HttpTreeVisit state = { original, path, path_len, visit, args };
+
+	return tree->root && (path_len > 1) && (*path == HTTP_TREE_PATH_SEPARATOR)
+		&& http_tree_visit_node (tree->root, path + 1, path_len - 1, true, &state);
 
 }
 
