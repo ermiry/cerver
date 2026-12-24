@@ -745,11 +745,21 @@ int http_receive_handle_url (
 }
 
 // the url is complete, it is split into the request's path and query
+// without memory for one of them the request is not handled
 int http_receive_handle_url_complete (llhttp_t *parser) {
 
-	http_receive_close_url ((HttpReceive *) parser->data);
+	HttpReceive *http_receive = (HttpReceive *) parser->data;
 
-	return 0;
+	http_receive_close_url (http_receive);
+
+	const String *url = http_receive->url_buffer;
+	const bool whole = http_receive_url_is_whole (
+		http_receive->request, (url && url->str) ? url->str : "", url ? url->len : 0
+	);
+
+	return http_receive_parser_result (
+		whole ? 0 : http_receive_reject (http_receive, server_error, HTTP_RECEIVE_STATUS_PARSER_ERROR)
+	);
 
 }
 
