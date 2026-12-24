@@ -3,6 +3,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #include <pthread.h>
 #include <sys/socket.h>
@@ -33,6 +34,14 @@
 
 // the milliseconds of a step that only looks
 #define SOURCE_TEST_NO_WAIT					0
+
+// a source whose socket always has a byte and whose handler takes these nanoseconds each time, the steps that its
+// loop takes at most while the timer of another source is due, and the most seconds that the timer is late: a
+// few ticks of the wheel, and much less than the looks of a step take when each one is that long
+#define SOURCE_TEST_LOOK_COST				((long) 3 << 24)
+#define SOURCE_TEST_LOOK_STEPS				(1 << 10)
+#define SOURCE_TEST_LOOK_LATE				1.5
+#define SOURCE_TEST_NANOSECONDS				1000000000.0
 
 static const char *source_test_message = { "source" };
 
@@ -307,11 +316,165 @@ static void test_source_current (const CerverEventsBackend backend) {
 
 }
 
+// a source with a timer, and when it was armed and how late it expired
+typedef struct SourceLate {
+
+	SourceTest test;
+
+	struct timespec armed;
+	double late;
+
+} SourceLate;
+
+static double source_test_seconds_since (const struct timespec *start) {
+
+	struct timespec now;
+	(void) clock_gettime (CLOCK_MONOTONIC, &now);
+
+	return (double) (now.tv_sec - start->tv_sec)
+		+ ((double) (now.tv_nsec - start->tv_nsec) / SOURCE_TEST_NANOSECONDS);
+
+}
+
+static void source_late_given (EventSource *source) {
+
+	SourceLate *late = (SourceLate *) source;
+
+	event_loop_source_attach (source);
+
+	(void) clock_gettime (CLOCK_MONOTONIC, &late->armed);
+
+	event_loop_source_timer_set (source, SOURCE_TEST_SHORT_TIMER);
+
+	test_counter_add (&late->test.given);
+
+}
+
+static void source_late_expired (EventSource *source) {
+
+	SourceLate *late = (SourceLate *) source;
+
+	late->late = source_test_seconds_since (&late->armed);
+
+	test_counter_add (&late->test.expired);
+
+}
+
+static const EventSourceMethods source_late_methods = {
+	.completed = source_test_completed,
+	.expired = source_late_expired,
+	.given = source_late_given,
+	.stopped = source_test_stopped
+};
+
+static void source_busy_given (EventSource *source) {
+
+	SourceTest *test = (SourceTest *) source;
+
+	event_loop_source_attach (source);
+
+	event_handle_init (&source->handle, EVENT_HANDLE_TYPE_SOURCE, test->fds[0], source);
+
+	test_check_unsigned_eq (event_backend_receive (source->loop->backend, &source->handle), 0, NULL);
+
+	test_counter_add (&test->given);
+
+}
+
+// what its socket received takes long to handle, and its socket has another byte before it reads again: its loop
+// always finds it ready
+static void source_busy_completed (EventSource *source, const EventCompletion *completion) {
+
+	SourceTest *test = (SourceTest *) source;
+
+	if (completion->operation == EVENT_OPERATION_STOP) source_test_remove (test);
+
+	else if ((completion->operation == EVENT_OPERATION_RECEIVE) && !test->stopped) {
+		const struct timespec cost = { 0, SOURCE_TEST_LOOK_COST };
+		(void) nanosleep (&cost, NULL);
+
+		test_counter_add (&test->received);
+
+		test_check_true (write (test->fds[1], source_test_message, 1) == 1);
+
+		test_check_unsigned_eq (event_backend_receive (source->loop->backend, &source->handle), 0, NULL);
+	}
+
+}
+
+static const EventSourceMethods source_busy_methods = {
+	.completed = source_busy_completed,
+	.expired = source_test_expired,
+	.given = source_busy_given,
+	.stopped = source_test_stopped
+};
+
+// a loop with a source that is always ready and takes long each time, and the timer of another source: the
+// loop looks at what is ready before its timers expire, and stops looking when that has taken a tick, so the timer
+// is a few ticks late and not as many as the looks of a step would take
+static void test_source_looks (const CerverEventsBackend backend) {
+
+	EventLoop *loop = source_test_loop (backend);
+	if (loop) {
+		SourceTest busy;
+		source_test_init (&busy, true);
+		busy.source.methods = &source_busy_methods;
+
+		SourceLate late;
+		(void) memset (&late, 0, sizeof (SourceLate));
+		source_test_init (&late.test, false);
+		late.test.source.methods = &source_late_methods;
+
+		test_check_unsigned_eq (event_loop_source_add (loop, &busy.source), 0, NULL);
+		test_check_unsigned_eq (event_loop_source_add (loop, &late.test.source), 0, NULL);
+
+		test_check_true (write (busy.fds[1], source_test_message, 1) == 1);
+
+		event_loop_source_give (&busy.source);
+		event_loop_source_give (&late.test.source);
+
+		for (
+			unsigned int steps = 0;
+			!__atomic_load_n (&late.test.expired, __ATOMIC_SEQ_CST) && (steps < SOURCE_TEST_LOOK_STEPS);
+			steps++
+		) {
+			test_check_true (event_loop_step (loop, SOURCE_TEST_NO_WAIT) >= 0);
+		}
+
+		(void) printf (
+			"\t\tthe timer of %u milliseconds expired after %.3f seconds, with %u looks of its loop\n",
+			(unsigned int) SOURCE_TEST_SHORT_TIMER, late.late, __atomic_load_n (&busy.received, __ATOMIC_SEQ_CST)
+		);
+
+		test_check_unsigned_eq (__atomic_load_n (&late.test.expired, __ATOMIC_SEQ_CST), 1, NULL);
+		test_check_true (__atomic_load_n (&busy.received, __ATOMIC_SEQ_CST) > 1);
+		test_check (late.late < SOURCE_TEST_LOOK_LATE, "a timer waited for the looks of its loop");
+
+		event_loop_finish (loop);
+
+		for (
+			unsigned int steps = 0;
+			event_loop_sources (loop) && (steps < SOURCE_TEST_LOOK_STEPS);
+			steps++
+		) {
+			test_check_true (event_loop_step (loop, SOURCE_TEST_NO_WAIT) >= 0);
+		}
+
+		test_check_unsigned_eq (event_loop_sources (loop), 0, NULL);
+
+		source_test_end (&busy);
+
+		event_loop_delete (loop);
+	}
+
+}
+
 static void source_tests_backend (const CerverEventsBackend backend) {
 
 	test_source_lifecycle (backend);
 	test_source_many (backend);
 	test_source_current (backend);
+	test_source_looks (backend);
 
 }
 
