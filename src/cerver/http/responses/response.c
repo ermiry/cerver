@@ -2671,7 +2671,10 @@ u8 http_response_handle_video (
 			.chunk_size = 0
 		};
 
-		(void) http_request_get_bytes_range (http_receive->request, &bytes_range);
+		// RFC 9110: only a GET has a range
+		if (!http_response_is_head (http_receive)) {
+			(void) http_request_get_bytes_range (http_receive->request, &bytes_range);
+		}
 
 		http_response_video_range_check (&bytes_range);
 		http_response_video_range_resolve (&bytes_range, http_receive->http_cerver->video_chunk_size);
