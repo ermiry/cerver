@@ -609,6 +609,8 @@ static void test_receive_files_create (void) {
 	(void) mkdir (TEST_RECEIVE_PUBLIC_DIRECTORY, TEST_RECEIVE_DIRECTORY_MODE);
 	(void) mkdir (TEST_RECEIVE_PRIVATE_PATH, TEST_RECEIVE_DIRECTORY_MODE);
 
+	// a run that failed could leave it without its permissions
+	(void) unlink (TEST_RECEIVE_PUBLIC_FILE);
 	test_receive_write_file (TEST_RECEIVE_PUBLIC_FILE, public_file_content);
 	test_receive_write_file (TEST_RECEIVE_SECRET_FILE, secret_file_content);
 	test_receive_write_file (TEST_RECEIVE_PRIVATE_FILE, private_file_content);
@@ -2662,6 +2664,7 @@ static void test_receive_static_unreadable (Cerver *cerver) {
 
 #define TEST_RECEIVE_VIDEO_FILE				TEST_RECEIVE_ROOT_PATH "/video.webm"
 #define TEST_RECEIVE_SOCKET_FILE			TEST_RECEIVE_ROOT_PATH "/socket.webm"
+#define TEST_RECEIVE_FIFO_TIMEOUT			10
 #define TEST_RECEIVE_FIFO_FILE				TEST_RECEIVE_ROOT_PATH "/fifo.webm"
 #define TEST_RECEIVE_UNREADABLE_FILE		TEST_RECEIVE_ROOT_PATH "/unreadable.webm"
 
@@ -2753,7 +2756,12 @@ static void test_receive_sent_files (void) {
 
 		test_receive_sent_case (cerver, "GET", urls[i], "", TEST_RECEIVE_UPLOADS_PATH, "404", NULL);
 		test_receive_sent_case (cerver, "GET", urls[i], "", TEST_RECEIVE_SOCKET_FILE, "404", NULL);
+
+		// a test that blocks fails
+		(void) alarm (TEST_RECEIVE_FIFO_TIMEOUT);
 		test_receive_sent_case (cerver, "GET", urls[i], "", TEST_RECEIVE_FIFO_FILE, "404", NULL);
+		(void) alarm (0);
+
 		test_receive_sent_case (cerver, "GET", urls[i], "", TEST_RECEIVE_ROOT_PATH "/nothing", "404", NULL);
 
 		if (geteuid ()) test_receive_sent_case (cerver, "GET", urls[i], "", TEST_RECEIVE_UNREADABLE_FILE, "404", NULL);
@@ -4027,6 +4035,7 @@ typedef struct TestReceiveCounters {
 
 	size_t n_responses_by_status[HTTP_CERVER_RESPONSES_STATUS_SIZE];
 	size_t n_aborted_requests[HTTP_STAGES][HTTP_ABORT_REASONS];
+	size_t n_vanished_requests[HTTP_STAGES];
 	size_t n_limited_requests;
 	size_t n_timeout_requests;
 	size_t n_unanswered_requests;
@@ -4043,6 +4052,7 @@ static void test_receive_counters_take (Cerver *cerver, TestReceiveCounters *cou
 
 	(void) memcpy (counters->n_responses_by_status, http_cerver->n_responses_by_status, sizeof (http_cerver->n_responses_by_status));
 	(void) memcpy (counters->n_aborted_requests, http_cerver->n_aborted_requests, sizeof (http_cerver->n_aborted_requests));
+	(void) memcpy (counters->n_vanished_requests, http_cerver->n_vanished_requests, sizeof (http_cerver->n_vanished_requests));
 	counters->n_limited_requests = http_cerver->n_limited_requests;
 	counters->n_timeout_requests = http_cerver->n_timeout_requests;
 	counters->n_unanswered_requests = http_cerver->n_unanswered_requests;
@@ -4050,6 +4060,7 @@ static void test_receive_counters_take (Cerver *cerver, TestReceiveCounters *cou
 
 	(void) memset (http_cerver->n_responses_by_status, 0, sizeof (http_cerver->n_responses_by_status));
 	(void) memset (http_cerver->n_aborted_requests, 0, sizeof (http_cerver->n_aborted_requests));
+	(void) memset (http_cerver->n_vanished_requests, 0, sizeof (http_cerver->n_vanished_requests));
 	http_cerver->n_limited_requests = 0;
 	http_cerver->n_timeout_requests = 0;
 	http_cerver->n_unanswered_requests = 0;
@@ -4109,10 +4120,11 @@ static void test_receive_multi_part_chunked (
 // a body that was cut never gets to the handler, and its files are not kept
 static void test_receive_multi_part_last_boundary (Cerver *cerver) {
 
+	// the one that only has the last boundary has no parts
 	static const char *cut_bodies[] = {
 		"-", "--part", "--part\r\n", "--part\r\nContent-Disposition: form-data; name=\"value\"\r\n\r\n",
 		TEST_RECEIVE_PART_FILE, TEST_RECEIVE_PART_FILE "\r\n", TEST_RECEIVE_PART_FILE "\r\n--par",
-		TEST_RECEIVE_PART_FILE "\r\n--part", TEST_RECEIVE_PART_FILE "\r\n--part-", TEST_RECEIVE_PART_FILE "\r\n--part\r\n"
+		"--part--\r\n", TEST_RECEIVE_PART_FILE "\r\n--part", TEST_RECEIVE_PART_FILE "\r\n--part-", TEST_RECEIVE_PART_FILE "\r\n--part\r\n"
 	};
 
 	TestReceiveCounters expected;

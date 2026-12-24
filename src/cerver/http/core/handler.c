@@ -1712,7 +1712,7 @@ static void http_receive_handle_serve_file (HttpReceive *http_receive) {
 			real_filename, &filestatus
 		);
 
-		// the file could not be opened, so nothing was sent
+		// nothing was sent, like when the file can not be opened
 		if (errors && !http_receive->responded) (void) http_response_send (server_error, http_receive);
 	}
 
