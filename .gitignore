@@ -8,6 +8,7 @@ data
 
 autobahn-reports
 fuzz-artifacts
+http2-reports
 repeat-artifacts
 
 keys
