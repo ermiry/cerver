@@ -26,7 +26,8 @@ The functions, their signatures and the ABI are the same.
   the headers of CORS; every other request still needs it.
 - **A multi-part body has to end with its last boundary** (`--boundary--`): one that ends before it is answered with
   400, its handler is not called and its files are not kept. The line break after the last boundary is optional, and
-  what follows it is ignored. A request with a boundary and an empty body is still handled without parts.
+  what follows it is ignored. A request with a boundary and an empty body is still handled without parts, and a body
+  that only has the last boundary, without any part, is answered with 400.
 - **`multipart/form-data` without parameters, or with spaces before them, is also the type of a multi-part request:** it
   is answered with 415 in a route without the modifier, and with 400 when it has no boundary.
 - **`http_response_send_file ()` and `http_response_handle_video ()` return 1 before they send anything when the path is
@@ -35,10 +36,11 @@ The functions, their signatures and the ABI are the same.
   tells both cases apart.
 - **A file of a static path that can not be opened is answered with 500.**
 - **A `HEAD` of a video only receives the header of the whole video,** with 200 and without its `Range`.
-- **A video chunk size bigger than the video** (`http_cerver_set_video_chunk_size ()`), up to `SIZE_MAX`, sends the rest
-  of it.
+- **The chunk size of the videos can be any size, up to `SIZE_MAX`** (`http_cerver_set_video_chunk_size ()`): one that
+  is bigger than the video sends the rest of it.
 - **An uploaded file that was moved is not removed from its first path:** when a handler moves it and writes another
-  file there, that file stays, also with `http_cerver_set_uploads_delete_when_done ()`.
+  file there, that file stays, also with `http_cerver_set_uploads_delete_when_done ()`. A file that is moved to its own
+  directory counts as moved, so it also stays.
 - **The copy of a JWT that was decoded with a `JwtKey` keeps its algorithm:** without its key, `jwt_encode_str ()` and
   `jwt_encode_fp ()` fail with `EINVAL` for that copy, like they do for the token. Use `jwt_encode_with_key ()`.
 
