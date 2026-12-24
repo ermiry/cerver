@@ -14,6 +14,15 @@ NETWORK=${NETWORK:-cerver-autobahn}
 WAIT_SECONDS=${WAIT_SECONDS:-60}
 CERTIFICATES=${CERTIFICATES:-autobahn-certificates}
 
+# the runs of wstest against the server, name=cases: the first one has every case but the ones of the others
+SERVER_APART='"12.*", "13.*"'
+SERVER_PARTS=(
+	'server="*"'
+	'server-12-1="12.1.*"' 'server-12-2="12.2.*"' 'server-12-3="12.3.*"' 'server-12-4="12.4.*"' 'server-12-5="12.5.*"'
+	'server-13-1="13.1.*"' 'server-13-2="13.2.*"' 'server-13-3="13.3.*"' 'server-13-4="13.4.*"'
+	'server-13-5="13.5.*"' 'server-13-6="13.6.*"' 'server-13-7="13.7.*"'
+)
+
 AUTOBAHN_PORT=9001
 RELAY_PORT=9002
 SERVER=cerver-autobahn-server
@@ -122,23 +131,40 @@ run_server () {
 		relay_start || return 1
 	fi
 
-	$DOCKER run --name "$FUZZER" --platform linux/amd64 --network "$NETWORK" \
-		-v "$(pwd)/test/autobahn:/config" -v "$(pwd)/$REPORTS:/reports" \
-		"$AUTOBAHN" wstest -m fuzzingclient -s "/config/fuzzingclient$SUFFIX.json" > "$REPORTS/server.log" 2>&1
-	local result=$?
+	# the compressed cases (12.x & 13.x) are the ones that take the memory of wstest: each group of them runs
+	# in a wstest of its own, against the same server, with the configuration of the first one & its own cases
+	local result=0 status part name cases exclude
+	for part in "${SERVER_PARTS[@]}"; do
+		name=${part%%=*}
+		cases=${part#*=}
+		exclude=""
+		if [ "$cases" = '"*"' ]; then
+			exclude=$SERVER_APART
+		fi
 
-	if [ "$result" -ne 0 ]; then
-		fuzzer_report
-	fi
+		sed -e "s#\"outdir\": \"/reports/server\"#\"outdir\": \"/reports/$name\"#" \
+			-e "s#\"cases\": \\[\"\\*\"\\]#\"cases\": [$cases]#" \
+			-e "s#\"exclude-cases\": \\[\\]#\"exclude-cases\": [$exclude]#" \
+			"test/autobahn/fuzzingclient$SUFFIX.json" > "$REPORTS/$name.json"
 
-	$DOCKER rm -f "$FUZZER" > /dev/null
+		$DOCKER run --name "$FUZZER" --platform linux/amd64 --network "$NETWORK" \
+			-v "$(pwd)/$REPORTS:/reports" \
+			"$AUTOBAHN" wstest -m fuzzingclient -s "/reports/$name.json" > "$REPORTS/$name.log" 2>&1
+		status=$?
+
+		if [ "$status" -ne 0 ]; then
+			fuzzer_report
+			result=$status
+		fi
+
+		$DOCKER rm -f "$FUZZER" > /dev/null
+	done
 
 	if [ "$TRANSPORT" = "h2" ]; then
 		relay_stop
 	fi
 
 	$DOCKER stop -t 30 "$SERVER" > /dev/null
-	local status
 	status=$($DOCKER wait "$SERVER")
 	$DOCKER logs "$SERVER" > "$REPORTS/server-cerver.log" 2>&1
 	$DOCKER rm "$SERVER" > /dev/null
@@ -194,7 +220,11 @@ FAILED=()
 INDEXES=()
 for mode in "${MODES[@]}"; do
 	if "run_$mode"; then
-		INDEXES+=("$REPORTS/$mode/index.json")
+		if [ "$mode" = "server" ]; then
+			INDEXES+=("$(printf "$REPORTS/%s/index.json," "${SERVER_PARTS[@]%%=*}" | sed 's/,$//')")
+		else
+			INDEXES+=("$REPORTS/$mode/index.json")
+		fi
 	else
 		FAILED+=("$mode")
 	fi
