@@ -20,6 +20,7 @@
 #include <cerver/files/files.h>
 #include <cerver/handler/handler.h>
 
+#include <cerver/http/core/admin.h>
 #include <cerver/http/core/handler.h>
 #include <cerver/http/core/http.h>
 #include <cerver/http/core/limits.h>
@@ -36,6 +37,8 @@
 #include <cerver/http/responses/response.h>
 #include <cerver/http/routes/route.h>
 #include <cerver/http/security/auth.h>
+#include <cerver/version.h>
+#include <cerver/threads/worker.h>
 
 #include "../test.h"
 #include "http.h"
@@ -3875,6 +3878,106 @@ static void test_receive_preflight_long_headers (Cerver *cerver) {
 
 #pragma endregion
 
+#pragma region admin
+
+static const char *admin_worker_name = { "test-admin-worker" };
+static const char *admin_header = { "Test Admin" };
+
+static Cerver *test_receive_admin_cerver_create (const bool info) {
+
+	Cerver *cerver = cerver_create (CERVER_TYPE_WEB, "test-receive-admin", 8080, PROTOCOL_TCP, false, 2);
+	test_check_ptr (cerver);
+
+	HttpCerver *http_cerver = (HttpCerver *) cerver->cerver_data;
+
+	http_cerver_route_register (http_cerver, http_route_create (REQUEST_METHOD_POST, "api", test_receive_echo_handler));
+
+	test_check_unsigned_eq (http_cerver_add_responses_header (http_cerver, HTTP_HEADER_SERVER, admin_header), 0, NULL);
+	test_check_unsigned_eq (http_cerver_add_origin_to_whitelist (http_cerver, TEST_RECEIVE_ALLOWED_ORIGIN), 0, NULL);
+
+	http_cerver_enable_admin_routes (http_cerver, true);
+	http_cerver_enable_admin_info_route (http_cerver, info);
+	http_cerver_enable_admin_cors_headers (http_cerver, true);
+	http_cerver_enable_admin_routes_authentication (http_cerver, HTTP_ROUTE_AUTH_TYPE_CUSTOM);
+	http_cerver_admin_routes_set_authentication_handler (http_cerver, test_receive_authentication_handler);
+
+	return cerver;
+
+}
+
+static void test_receive_admin_get (Cerver *cerver, const char *path, const char *authorization) {
+
+	char request[TEST_RECEIVE_VALUE_SIZE] = { 0 };
+	(void) snprintf (
+		request, TEST_RECEIVE_VALUE_SIZE,
+		"GET %s HTTP/1.1\r\nHost: localhost:8080\r\nOrigin: " TEST_RECEIVE_ALLOWED_ORIGIN "\r\nAuthorization: %s\r\n\r\n",
+		path, authorization
+	);
+
+	test_receive_whole_case (cerver, path, request);
+
+}
+
+// the admin routes with a custom authentication (#336), with the headers of every response and CORS (#338),
+// the info of the cerver (#348) and the state of its workers (#355)
+static void test_receive_admin (void) {
+
+	Cerver *cerver = test_receive_admin_cerver_create (true);
+	HttpCerver *http_cerver = (HttpCerver *) cerver->cerver_data;
+
+	Worker *worker = worker_create ();
+	test_check_ptr (worker);
+	worker_set_name (worker, admin_worker_name);
+	http_cerver_register_admin_worker (http_cerver, worker);
+
+	test_check_unsigned_eq (http_cerver_init (http_cerver), 0, NULL);
+
+	static const char *paths[] = {
+		"/api/cerver/info", "/api/cerver/stats", "/api/cerver/stats/filesystems", "/api/cerver/stats/workers"
+	};
+
+	for (size_t i = 0; i < (sizeof (paths) / sizeof (const char *)); i++) {
+		test_receive_admin_get (cerver, paths[i], "bad");
+		test_receive_expect (test_receive_status_is ("401"));
+		test_receive_expect (observed.n_authentications == 1);
+
+		test_receive_admin_get (cerver, paths[i], valid_authorization);
+		test_receive_expect (test_receive_status_is ("200"));
+		test_receive_expect (observed.n_authentications == 1);
+		test_receive_expect (test_receive_has_header ("Server: Test Admin\r\n"));
+		test_receive_expect (test_receive_has_header ("Access-Control-Allow-Origin: " TEST_RECEIVE_ALLOWED_ORIGIN "\r\n"));
+		test_receive_expect (test_receive_has_header ("Access-Control-Allow-Credentials: true\r\n"));
+	}
+
+	test_receive_expect (strstr (result.response, admin_worker_name) != NULL);
+	test_receive_expect (strstr (result.response, worker_state_to_string (worker_get_state (worker))) != NULL);
+
+	test_receive_admin_get (cerver, "/api/cerver/info", valid_authorization);
+	test_receive_expect (strstr (result.response, "\"name\": \"test-receive-admin\"") != NULL);
+	test_receive_expect (strstr (result.response, "\"name\": \"" CERVER_VERSION_NAME "\"") != NULL);
+	test_receive_expect (strstr (result.response, "\"time_started\": ") != NULL);
+	test_receive_expect (strstr (result.response, "\"uptime\": ") != NULL);
+
+	(void) cerver_teardown (cerver);
+	worker_delete (worker);
+
+	// without its info route
+	cerver = test_receive_admin_cerver_create (false);
+	test_check_unsigned_eq (http_cerver_init ((HttpCerver *) cerver->cerver_data), 0, NULL);
+
+	test_receive_admin_get (cerver, "/api/cerver/info", valid_authorization);
+	test_receive_expect (observed.n_authentications == 0);
+	test_receive_expect (strstr (result.response, "time_started") == NULL);
+
+	test_receive_admin_get (cerver, "/api/cerver/stats", valid_authorization);
+	test_receive_expect (test_receive_status_is ("200"));
+
+	(void) cerver_teardown (cerver);
+
+}
+
+#pragma endregion
+
 #pragma region listeners
 
 #define TEST_RECEIVE_LISTENER_NOT_FOUND		"custom not found"
@@ -4190,6 +4293,8 @@ void http_tests_receive (void) {
 	test_receive_static_custom_authentication ();
 	test_receive_static_bearer_authentication ();
 	test_receive_route_files ();
+
+	test_receive_admin ();
 
 	test_receive_listeners ();
 
