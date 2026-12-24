@@ -400,7 +400,15 @@ CERVER_EXPORT Lobby *lobby_search_with_id_reference (struct _Cerver *cerver, con
  * @brief Tears down a lobby: stops its threads, returns the connections of its players to the cerver, ends its game,
  * triggers CERVER_EVENT_LOBBY_DESTROY, releases its game data and the reference of the game cerver.
  *
+ * A player whose client ends meanwhile leaves the lobby, so the end of its game type and the event read the players
+ * with the lock of the game cerver (game_cerver_lock ()). The players are released with its game data:
+ * a pointer to a player is not valid after it, a reference to the lobby does not keep its players.
+ *
  * The lobby is released when its last reference is; a lobby that already ended is not torn down again.
+ *
+ * It waits for the threads of the lobby, that take the lock of the game cerver: it is not called with that lock, nor
+ * in the init and the start of the game type, nor in the actions that it runs when a player joins or leaves the lobby.
+ * A thread of the application that calls it must have returned from it before cerver_teardown ().
  *
  * @param[in] game_cerver the game cerver, NULL for the one of the cerver of the lobby
  * @param[in,out] lobby the lobby
@@ -532,7 +540,7 @@ CERVER_PRIVATE bool lobby_client_is_player (const struct _Client *client);
  *
  * @param[in,out] lobby the lobby
  * @param[in] player the player
- * @return true if the lobby is empty after it
+ * @return true if the lobby is empty after it, or if it already ended
  * @note For the internal methods of cerver, it takes the lock of the game cerver.
  */
 CERVER_PRIVATE bool lobby_player_remove (Lobby *lobby, struct _Player *player);

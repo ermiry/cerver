@@ -7,4 +7,7 @@ extern void game_tests_lobbies (void);
 // the game requests of clients to a game cerver in the same process, with poll and threads
 extern void game_tests_requests (void);
 
+// the connections of the players between the cerver poll and the poll of their lobby
+extern void game_tests_polls (void);
+
 #endif

@@ -3,6 +3,24 @@
 The changes of each version that can break code, binaries or peers built with the version before it, the newest first.
 Unlike `CHANGELOG.md`, which only has the current version, every entry stays here.
 
+## 1.9.9 (from 1.9.8)
+
+The requests for files of a custom cerver, the events that run once and the players of the lobbies. The ABI and the wire
+do not change, a 1.9.9 talks with a 1.9.8, and `libcerver.so` exports the same symbols.
+
+- **A `CERVER_TYPE_CUSTOM` handles the requests for files only with a `FileCerver`:** its data is a `FileCerver` that was
+  set with `cerver_set_cerver_data ()` and `file_cerver_delete ()`. With any other data, or without it, the request is
+  answered with `CERVER_ERROR_GET_FILE`, as in the types of cerver that do not have files.
+- **An event with `drop_after_trigger` is unregistered before its action runs,** also the error events: the action runs
+  once with any number of threads, and it can register another one for the same type, that is kept.
+- An action can unregister or replace its own event, and other threads can do it while it runs: its arguments are
+  deleted when the last trigger that uses them ends.
+- **All the connections of a player are of its lobby,** also the ones that its client adds after it joined: with
+  `CERVER_HANDLER_TYPE_POLL` the thread of the lobby receives from them, and with both handler types the player leaves
+  the lobby when any of them ends.
+- **The players of a lobby are released when `lobby_teardown ()` ends,** a reference to the lobby does not keep them.
+  The end of the game type and `CERVER_EVENT_LOBBY_DESTROY` read them with `game_cerver_lock ()`.
+
 ## 1.9.8 (from 1.9.7)
 
 The connection of the failed authentication events. The ABI and the wire do not change, a 1.9.8 talks with a 1.9.7, and
