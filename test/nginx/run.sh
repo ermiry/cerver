@@ -161,7 +161,11 @@ nginx_restart () {
 	resets=$($COMPOSE logs nginx 2>&1 | grep -c "Connection reset by peer")
 	closed=$($COMPOSE logs nginx 2>&1 | grep -c "upstream prematurely closed")
 	echo "$NGINX_IMAGE: $loads loads of $requests requests while the cervers restarted - upstream resets: $resets - upstream closes before a response: $closed"
-	[ "$resets" -eq 0 ] || failed=1
+	if ! [ "$resets" -eq 0 ]; then
+		# the line of each reset: the log that follows a failure is too short to reach it
+		$COMPOSE logs nginx 2>&1 | grep "Connection reset by peer"
+		failed=1
+	fi
 
 	return $failed
 }
@@ -256,7 +260,11 @@ nginx_direct () {
 
 	resets=$($COMPOSE logs nginx 2>&1 | grep -c -E "Connection reset by peer|upstream prematurely closed")
 	echo "$NGINX_IMAGE: upstream errors: $resets"
-	[ "$resets" -eq 0 ] || failed=1
+	if ! [ "$resets" -eq 0 ]; then
+		# the line of each error: the log that follows a failure is too short to reach it
+		$COMPOSE logs nginx 2>&1 | grep -E "Connection reset by peer|upstream prematurely closed"
+		failed=1
+	fi
 
 	return $failed
 }
@@ -304,7 +312,7 @@ nginx_run () {
 			nginx_http2 || { echo "$NGINX_IMAGE - $CONFIG: the cerver behind HTTP/2 failed"; failed=1; }
 			;;
 		restart)
-			nginx_restart || { echo "$NGINX_IMAGE - $CONFIG: a request failed while the cervers restarted"; failed=1; }
+			nginx_restart || { echo "$NGINX_IMAGE - $CONFIG: a request failed or nginx logged an upstream reset while the cervers restarted"; failed=1; }
 			;;
 		*)
 			nginx_disconnect || { echo "$NGINX_IMAGE - $CONFIG: the disconnect client failed"; failed=1; }
