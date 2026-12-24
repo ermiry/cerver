@@ -2662,6 +2662,7 @@ static void test_receive_static_unreadable (Cerver *cerver) {
 
 #define TEST_RECEIVE_VIDEO_FILE				TEST_RECEIVE_ROOT_PATH "/video.webm"
 #define TEST_RECEIVE_SOCKET_FILE			TEST_RECEIVE_ROOT_PATH "/socket.webm"
+#define TEST_RECEIVE_FIFO_FILE				TEST_RECEIVE_ROOT_PATH "/fifo.webm"
 #define TEST_RECEIVE_UNREADABLE_FILE		TEST_RECEIVE_ROOT_PATH "/unreadable.webm"
 
 static const char *video_file_content = { "0123456789" };
@@ -2729,6 +2730,7 @@ static void test_receive_sent_files (void) {
 	// a run that failed could leave them
 	(void) unlink (TEST_RECEIVE_UNREADABLE_FILE);
 	(void) unlink (TEST_RECEIVE_SOCKET_FILE);
+	(void) unlink (TEST_RECEIVE_FIFO_FILE);
 
 	test_receive_write_file (TEST_RECEIVE_VIDEO_FILE, video_file_content);
 	test_receive_write_file (TEST_RECEIVE_UNREADABLE_FILE, video_file_content);
@@ -2736,6 +2738,9 @@ static void test_receive_sent_files (void) {
 
 	// it exists but it can not be opened, also by root
 	test_check_int_eq (mknod (TEST_RECEIVE_SOCKET_FILE, S_IFSOCK | S_IRUSR | S_IWUSR, 0), 0, NULL);
+
+	// without a writer, to open it would block
+	test_check_int_eq (mkfifo (TEST_RECEIVE_FIFO_FILE, S_IRUSR | S_IWUSR), 0, NULL);
 
 	static const char *urls[] = { "/file", "/video" };
 	for (size_t i = 0; i < (sizeof (urls) / sizeof (const char *)); i++) {
@@ -2748,6 +2753,7 @@ static void test_receive_sent_files (void) {
 
 		test_receive_sent_case (cerver, "GET", urls[i], "", TEST_RECEIVE_UPLOADS_PATH, "404", NULL);
 		test_receive_sent_case (cerver, "GET", urls[i], "", TEST_RECEIVE_SOCKET_FILE, "404", NULL);
+		test_receive_sent_case (cerver, "GET", urls[i], "", TEST_RECEIVE_FIFO_FILE, "404", NULL);
 		test_receive_sent_case (cerver, "GET", urls[i], "", TEST_RECEIVE_ROOT_PATH "/nothing", "404", NULL);
 
 		if (geteuid ()) test_receive_sent_case (cerver, "GET", urls[i], "", TEST_RECEIVE_UNREADABLE_FILE, "404", NULL);
@@ -2773,6 +2779,7 @@ static void test_receive_sent_files (void) {
 	(void) unlink (TEST_RECEIVE_VIDEO_FILE);
 	(void) unlink (TEST_RECEIVE_UNREADABLE_FILE);
 	(void) unlink (TEST_RECEIVE_SOCKET_FILE);
+	(void) unlink (TEST_RECEIVE_FIFO_FILE);
 
 	(void) cerver_teardown (cerver);
 

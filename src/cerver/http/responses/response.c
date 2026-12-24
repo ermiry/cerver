@@ -2162,16 +2162,25 @@ static size_t http_response_file_validators (
 static int http_response_file_open (const char *filename, struct stat *filestatus) {
 
 	int file_fd = open (filename, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
-	if (file_fd > -1) {
-		if (fstat (file_fd, filestatus) || !S_ISREG (filestatus->st_mode)) {
-			(void) close (file_fd);
-			file_fd = -1;
-		}
+
+	if ((file_fd < 0) || fstat (file_fd, filestatus)) {
+		const int error = errno;
+		char error_description[CERVER_ERRNO_DESCRIPTION_SIZE] = { 0 };
+		cerver_log_error (
+			"Failed to open %s to send it - errno %d (%s)", filename, error,
+			strerror_r (error, error_description, sizeof (error_description))
+		);
 	}
 
-	if (file_fd < 0) cerver_log_error ("Failed to open %s to send it, or it is not a file", filename);
+	else if (!S_ISREG (filestatus->st_mode)) {
+		cerver_log_error ("Failed to send %s - it is not a regular file", filename);
+	}
 
-	return file_fd;
+	else return file_fd;
+
+	if (file_fd > -1) (void) close (file_fd);
+
+	return -1;
 
 }
 
