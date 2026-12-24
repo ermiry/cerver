@@ -2,6 +2,8 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include <pthread.h>
+
 #include "cerver/types/types.h"
 
 #include "cerver/collections/dlist.h"
@@ -17,6 +19,9 @@
 #include "cerver/threads/thread.h"
 
 u8 cerver_event_unregister (Cerver *cerver, const CerverEventType event_type);
+
+// taken only to change the event of a type or to copy it for a trigger, no action runs with it
+static pthread_mutex_t cerver_events_mutex = PTHREAD_MUTEX_INITIALIZER;
 
 #pragma region types
 
@@ -108,7 +113,7 @@ void cerver_event_data_delete (CerverEventData *event_data) {
 static CerverEventData *cerver_event_data_create (
 	const Cerver *cerver,
 	const Client *client, const Connection *connection,
-	Lobby *lobby, CerverEvent *event
+	Lobby *lobby, const CerverEvent *event
 ) {
 
 	CerverEventData *event_data = cerver_event_data_new ();
@@ -172,6 +177,59 @@ static inline bool cerver_event_type_is_valid (const CerverEventType event_type)
 
 }
 
+// changes the event of a type, NULL for none
+// returns the one that it had, that its caller deletes
+static CerverEvent *cerver_event_replace (
+	Cerver *cerver, const CerverEventType event_type, CerverEvent *event
+) {
+
+	(void) pthread_mutex_lock (&cerver_events_mutex);
+
+	CerverEvent *previous = cerver->events[event_type];
+	__atomic_store_n (&cerver->events[event_type], event, __ATOMIC_RELEASE);
+
+	(void) pthread_mutex_unlock (&cerver_events_mutex);
+
+	return previous;
+
+}
+
+// copies the event of a type for a trigger, with a reference to its arguments that the trigger releases,
+// so its action or another thread can change the event while the trigger runs
+// an event that is dropped after its trigger leaves the cerver here, a single trigger runs it
+// returns true when the type has an event with an action
+static bool cerver_event_take (
+	Cerver *cerver, const CerverEventType event_type, CerverEvent *taken
+) {
+
+	CerverEvent *dropped = NULL;
+
+	(void) pthread_mutex_lock (&cerver_events_mutex);
+
+	CerverEvent *event = cerver->events[event_type];
+	const bool found = event && event->work;
+	if (found) {
+		*taken = *event;
+
+		// the one that is dropped gives its reference to the trigger
+		if (event->drop_after_trigger) {
+			dropped = event;
+			__atomic_store_n (&cerver->events[event_type], NULL, __ATOMIC_RELEASE);
+		}
+
+		else {
+			(void) cerver_action_args_reference (taken->shared_args);
+		}
+	}
+
+	(void) pthread_mutex_unlock (&cerver_events_mutex);
+
+	free (dropped);
+
+	return found;
+
+}
+
 // registers an action to be triggered when the specified event occurs
 // if there is an existing action registered to an event, it will be overrided
 // a newly allocated CerverEventData structure will be passed to your method
@@ -205,10 +263,8 @@ u8 cerver_event_register (
 				return retval;
 			}
 
-			// search if there is an action already registred for that event and remove it
-			(void) cerver_event_unregister (cerver, event_type);
-
-			cerver->events[event_type] = event;
+			// an action that was already registered for that event is removed
+			cerver_event_delete (cerver_event_replace (cerver, event_type, event));
 
 			retval = 0;
 		}
@@ -228,15 +284,50 @@ u8 cerver_event_unregister (
 	u8 retval = 1;
 
 	if (cerver && cerver_event_type_is_valid (event_type)) {
-		if (cerver->events[event_type]) {
-			cerver_event_delete (cerver->events[event_type]);
-			cerver->events[event_type] = NULL;
+		CerverEvent *event = cerver_event_replace (cerver, event_type, NULL);
+		if (event) {
+			cerver_event_delete (event);
 
 			retval = 0;
 		}
 	}
 
 	return retval;
+
+}
+
+// runs the action of an event that was taken from its cerver
+static void cerver_event_run (
+	const CerverEvent *event,
+	const Cerver *cerver,
+	const Client *client, const Connection *connection,
+	Lobby *lobby
+) {
+
+	CerverEventData *event_data = cerver_event_data_create (
+		cerver, client, connection, lobby, event
+	);
+
+	// the event was dropped while its action can still run in its thread:
+	// the reference of this trigger is the last one to the arguments
+	if (event_data && event->drop_after_trigger) {
+		event_data->owns_action_args = true;
+	}
+
+	// the thread is counted, so the cerver teardown waits for it;
+	// a thread that could not be created leaves its data to be released here
+	if (event->create_thread) {
+		if (thread_group_create (
+			(ThreadGroup *) &cerver->event_threads,
+			event->work, event_data
+		)) {
+			cerver_event_data_delete (event_data);
+		}
+	}
+
+	else {
+		(void) event->work (event_data);
+	}
 
 }
 
@@ -260,39 +351,15 @@ void cerver_event_trigger_lobby (
 ) {
 
 	if (cerver && cerver_event_type_is_valid (event_type)) {
-		CerverEvent *event = cerver->events[event_type];
-		if (event) {
-			// trigger the action
-			if (event->work) {
-				CerverEventData *event_data = cerver_event_data_create (
-					cerver, client, connection, lobby, event
-				);
+		// most of the types do not have an event, they are not locked
+		CerverEvent event;
+		if (
+			__atomic_load_n (&cerver->events[event_type], __ATOMIC_ACQUIRE)
+			&& cerver_event_take ((Cerver *) cerver, event_type, &event)
+		) {
+			cerver_event_run (&event, cerver, client, connection, lobby);
 
-				// the event is dropped while its action can still run in its thread:
-				// the reference of this trigger is the last one to the arguments
-				if (event_data && event->drop_after_trigger) {
-					event_data->owns_action_args = true;
-				}
-
-				// the thread is counted, so the cerver teardown waits for it;
-				// a thread that could not be created leaves its data to be released here
-				if (event->create_thread) {
-					if (thread_group_create (
-						(ThreadGroup *) &cerver->event_threads,
-						event->work, event_data
-					)) {
-						cerver_event_data_delete (event_data);
-					}
-				}
-
-				else {
-					(void) event->work (event_data);
-				}
-
-				if (event->drop_after_trigger) {
-					(void) cerver_event_unregister ((Cerver *) cerver, event_type);
-				}
-			}
+			cerver_action_args_release (event.shared_args);
 		}
 	}
 
