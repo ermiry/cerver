@@ -24,16 +24,15 @@ The functions, their signatures and the ABI are the same.
   enabled in the admin routes and the origin is allowed. One that asks for more headers than the ones that fit in a
   response is answered with 431. With authentication in the admin routes, that preflight is answered without it, only with
   the headers of CORS; every other request still needs it.
-- **A multi-part body has to end with its last boundary** (`--boundary--`): one that ends before it is answered with 400,
-  its handler is not called and its files are not kept. The line break after the last boundary is optional, and what
-  follows it is ignored. A request with a boundary and an empty body is still handled without
-  parts.
+- **A multi-part body has to end with its last boundary** (`--boundary--`): one that ends before it is answered with
+  400, its handler is not called and its files are not kept. The line break after the last boundary is optional, and
+  what follows it is ignored. A request with a boundary and an empty body is still handled without parts.
 - **`multipart/form-data` without parameters, or with spaces before them, is also the type of a multi-part request:** it
   is answered with 415 in a route without the modifier, and with 400 when it has no boundary.
 - **`http_response_send_file ()` and `http_response_handle_video ()` return 1 before they send anything when the path is
-  not a regular file or it can not be opened,** so the handler can send its own response; one that does not check the value is
-  answered with 500. They also return 1 when the header was sent and the rest failed: `http_receive->responded` tells
-  both cases apart.
+  not a regular file or it can not be opened,** so the handler can send its own response; one that does not check the
+  value is answered with 500. They also return 1 when the header was sent and the rest failed: `http_receive->responded`
+  tells both cases apart.
 - **A file of a static path that can not be opened is answered with 500.**
 - **A `HEAD` of a video only receives the header of the whole video,** with 200 and without its `Range`.
 - **A video chunk size bigger than the video** (`http_cerver_set_video_chunk_size ()`), up to `SIZE_MAX`, sends the rest
