@@ -733,15 +733,23 @@ static void *cervers_balancer_thread (void *balancer_ptr) {
 
 }
 
+static void cervers_balancer_service_start (
+	CerversBalancer *balancer, const TestCertificates *certificates, const unsigned int index
+) {
+
+	CerversCerver *service = &balancer->services[index];
+	Cerver *cerver = cervers_echo_cerver_create (
+		service, "tls-service", balancer->service_ports[index], CERVER_HANDLER_TYPE_THREADS
+	);
+
+	cervers_cerver_start (service, cerver, cervers_server_settings (certificates));
+
+}
+
 static void cervers_balancer_services_start (CerversBalancer *balancer, const TestCertificates *certificates) {
 
 	for (unsigned int index = 0; index < CERVERS_SERVICES; index++) {
-		CerversCerver *service = &balancer->services[index];
-		Cerver *cerver = cervers_echo_cerver_create (
-			service, "tls-service", balancer->service_ports[index], CERVER_HANDLER_TYPE_THREADS
-		);
-
-		cervers_cerver_start (service, cerver, cervers_server_settings (certificates));
+		cervers_balancer_service_start (balancer, certificates, index);
 	}
 
 }
@@ -851,6 +859,63 @@ static void test_cervers_balancer (const TestCertificates *certificates) {
 	test_check_unsigned_eq ((unsigned int) cervers_client_stats (&client).handshakes, 1, NULL);
 	test_check_true (cervers_cerver_stats (balancer.balancer->cerver).handshakes >= 1);
 
+	cervers_client_end (&client);
+
+	cervers_balancer_stop (&balancer);
+
+}
+
+// the service can go on to the unavailable status before it is seen as disconnected
+static bool cervers_wait_service_lost (const Service *service) {
+
+	const time_t deadline = time (NULL) + TEST_WAIT_SECONDS;
+	ServiceStatus status = balancer_service_get_status (service);
+	while ((status != SERVICE_STATUS_DISCONNECTED) && (status != SERVICE_STATUS_UNAVAILABLE) && (time (NULL) < deadline)) {
+		(void) usleep (1 << 12);
+		status = balancer_service_get_status (service);
+	}
+
+	return (status == SERVICE_STATUS_DISCONNECTED) || (status == SERVICE_STATUS_UNAVAILABLE);
+
+}
+
+static bool cervers_wait_service (const Service *service, const ServiceStatus status) {
+
+	const time_t deadline = time (NULL) + TEST_WAIT_SECONDS;
+	while ((balancer_service_get_status (service) != status) && (time (NULL) < deadline)) (void) usleep (1 << 12);
+
+	return (balancer_service_get_status (service) == status);
+
+}
+
+// a service that comes back has a new handshake before it is working again
+static void test_cervers_balancer_reconnect (const TestCertificates *certificates) {
+
+	cervers_counters_reset ();
+
+	CerversBalancer balancer;
+	(void) memset (&balancer, 0, sizeof (CerversBalancer));
+	cervers_balancer_start (&balancer, certificates);
+
+	TlsStats before;
+	test_check_unsigned_eq (client_tls_get_stats (balancer.balancer->client, &before), 0, NULL);
+
+	Service *service = balancer.balancer->services[0];
+	cervers_cerver_stop (&balancer.services[0]);
+	test_check_true (cervers_wait_service_lost (service));
+
+	cervers_balancer_service_start (&balancer, certificates, 0);
+	test_check (cervers_wait_service (service, SERVICE_STATUS_WORKING), "the service is not working again");
+
+	TlsStats after;
+	test_check_unsigned_eq (client_tls_get_stats (balancer.balancer->client, &after), 0, NULL);
+	test_check_unsigned_eq (
+		(unsigned int) after.handshakes, (unsigned int) before.handshakes + 1, "the service connected without a handshake"
+	);
+
+	CerversClient client = cervers_client_connect (certificates, balancer.port);
+	cervers_client_check_echoes (&client, CERVERS_PACKETS);
+	test_check_unsigned_gt (__atomic_load_n (&balancer.services[0].packets, __ATOMIC_SEQ_CST), 0);
 	cervers_client_end (&client);
 
 	cervers_balancer_stop (&balancer);
@@ -1382,6 +1447,7 @@ void tls_tests_cervers (const TestCertificates *certificates) {
 
 	(void) printf ("\ttest_cervers_balancer\n");
 	test_cervers_balancer (certificates);
+	test_cervers_balancer_reconnect (certificates);
 
 	(void) printf ("\ttest_cervers_auth_poll\n");
 	test_cervers_auth_poll (certificates);
