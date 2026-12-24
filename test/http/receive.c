@@ -3961,6 +3961,90 @@ static void test_receive_parts_without_name (Cerver *cerver) {
 
 }
 
+// what the cerver counted
+typedef struct TestReceiveCounters {
+
+	size_t n_responses_by_status[HTTP_CERVER_RESPONSES_STATUS_SIZE];
+	size_t n_aborted_requests[HTTP_STAGES][HTTP_ABORT_REASONS];
+	size_t n_limited_requests;
+	size_t n_timeout_requests;
+	size_t n_unanswered_requests;
+	size_t n_failed_responses;
+
+} TestReceiveCounters;
+
+// starts the counters again after they are read
+static void test_receive_counters_take (Cerver *cerver, TestReceiveCounters *counters) {
+
+	HttpCerver *http_cerver = http_cerver_get (cerver);
+
+	(void) memset (counters, 0, sizeof (TestReceiveCounters));
+
+	(void) memcpy (counters->n_responses_by_status, http_cerver->n_responses_by_status, sizeof (http_cerver->n_responses_by_status));
+	(void) memcpy (counters->n_aborted_requests, http_cerver->n_aborted_requests, sizeof (http_cerver->n_aborted_requests));
+	counters->n_limited_requests = http_cerver->n_limited_requests;
+	counters->n_timeout_requests = http_cerver->n_timeout_requests;
+	counters->n_unanswered_requests = http_cerver->n_unanswered_requests;
+	counters->n_failed_responses = http_cerver->n_failed_responses;
+
+	(void) memset (http_cerver->n_responses_by_status, 0, sizeof (http_cerver->n_responses_by_status));
+	(void) memset (http_cerver->n_aborted_requests, 0, sizeof (http_cerver->n_aborted_requests));
+	http_cerver->n_limited_requests = 0;
+	http_cerver->n_timeout_requests = 0;
+	http_cerver->n_unanswered_requests = 0;
+	http_cerver->n_failed_responses = 0;
+
+}
+
+// the counters of a body that the parser of the parts rejects after a file
+static void test_receive_malformed_counters (Cerver *cerver, TestReceiveCounters *counters) {
+
+	test_receive_counters_take (cerver, counters);
+
+	test_receive_multi_part_body (
+		cerver, "a malformed multi-part body", "/test/upload", part_type, TEST_RECEIVE_PART_FILE "\r\n--partX", "400"
+	);
+	test_receive_expect (result.status == HTTP_RECEIVE_STATUS_PARSER_ERROR);
+	test_receive_expect (test_receive_uploads_count () == 0);
+
+	test_receive_counters_take (cerver, counters);
+
+}
+
+// the end of a chunked body is known with its last chunk, in one or in many pieces
+static void test_receive_multi_part_chunked (
+	Cerver *cerver, const char *body, const TestReceiveCounters *expected
+) {
+
+	char request[TEST_RECEIVE_BEARER_REQUEST_SIZE];
+	const int request_len = snprintf (
+		request, TEST_RECEIVE_BEARER_REQUEST_SIZE,
+		"POST /test/upload HTTP/1.1\r\nHost: localhost:8080\r\nContent-Type: %s\r\nTransfer-Encoding: chunked\r\n\r\n"
+		"%zX\r\n%s\r\n0\r\n\r\n", part_type, strlen (body), body
+	);
+
+	current_case = "a chunked multi-part body that was cut";
+
+	TestReceiveCounters counters;
+	for (unsigned int i = 0; i < 2; i++) {
+		test_receive_counters_take (cerver, &counters);
+
+		if (i) test_receive_feed_bytes (cerver, request, (size_t) request_len);
+		else test_receive_feed_whole (cerver, request, (size_t) request_len);
+
+		test_receive_expect (test_receive_status_is ("400"));
+		test_receive_expect (observed.n_handled == 0);
+		test_receive_expect (result.status == HTTP_RECEIVE_STATUS_PARSER_ERROR);
+		test_receive_expect (test_receive_count_responses () == 1);
+		test_receive_expect (test_receive_uploads_count () == 0);
+
+		// it is counted like the other bodies that are rejected
+		test_receive_counters_take (cerver, &counters);
+		test_receive_expect (!memcmp (&counters, expected, sizeof (TestReceiveCounters)));
+	}
+
+}
+
 // a body that was cut never gets to the handler, and its files are not kept
 static void test_receive_multi_part_last_boundary (Cerver *cerver) {
 
@@ -3970,7 +4054,12 @@ static void test_receive_multi_part_last_boundary (Cerver *cerver) {
 		TEST_RECEIVE_PART_FILE "\r\n--part", TEST_RECEIVE_PART_FILE "\r\n--part-", TEST_RECEIVE_PART_FILE "\r\n--part\r\n"
 	};
 
+	TestReceiveCounters expected;
+	test_receive_malformed_counters (cerver, &expected);
+
 	for (size_t i = 0; i < (sizeof (cut_bodies) / sizeof (const char *)); i++) {
+		test_receive_multi_part_chunked (cerver, cut_bodies[i], &expected);
+
 		test_receive_multi_part_body (cerver, "a multi-part body that was cut", "/test/upload", part_type, cut_bodies[i], "400");
 		test_receive_expect (observed.n_handled == 0);
 		test_receive_expect (result.status == HTTP_RECEIVE_STATUS_PARSER_ERROR);
