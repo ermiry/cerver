@@ -76,7 +76,7 @@ struct jwt_valid {
 	jwt_alg_t alg;
 	time_t now;
 
-	// the claims that are in the header and in the payload are compared
+	// set by jwt_valid_set_headers (), jwt_validate () does not read it
 	int headers;
 
 	struct json_t *required_grants;
@@ -926,13 +926,14 @@ CERVER_PUBLIC int jwt_valid_set_now (
 );
 
 /**
- * Set validation for replicated claims in headers.
+ * Keeps a value for the validation of the replicated claims in headers.
  *
- * When set, validation tests for presence of iss, sub, aud in jwt headers and
- * tests match for same claims in body.
+ * jwt_validate() always tests that iss, sub and aud match when they are in
+ * the header and in the body, with any value or without calling this
+ * function, which is kept for compatibility.
  *
  * @param jwt_valid Pointer to a JWT validation object.
- * @param headers When true, test header claims
+ * @param headers The value to keep, it does not change the validation
  * @return Returns 0 on success, valid errno otherwise.
  *
  * @remark jwt_validate() will not fail if iss, sub, aud are not present in JWT
