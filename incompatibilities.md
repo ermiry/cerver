@@ -22,7 +22,8 @@ The functions, their signatures and the ABI are the same.
   reads the response.
 - **The preflight of an admin route has the headers that it asks for** in `Access-Control-Allow-Headers`, when CORS is
   enabled in the admin routes and the origin is allowed. One that asks for more headers than the ones that fit in a
-  response is answered with 431.
+  response is answered with 431. With authentication in the admin routes, that preflight is answered without it, only with
+  the headers of CORS; every other request still needs it.
 
 ## 2.0b-88 (from 2.0b-87)
 

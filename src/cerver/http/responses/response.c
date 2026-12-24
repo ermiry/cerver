@@ -1310,7 +1310,7 @@ static void http_response_extra_request_id (
 
 }
 
-static bool http_response_origin_is_whitelisted (
+bool http_response_origin_is_whitelisted (
 	const HttpCerver *http_cerver, const String *origin
 ) {
 
