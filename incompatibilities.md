@@ -3,6 +3,23 @@
 The changes of each version that can break code, binaries or peers built with the version before it, the newest first.
 Unlike `CHANGELOG.md`, which only has the current version, every entry stays here.
 
+## 2.1b-36 (from 2.1b-35)
+
+The functions, their signatures and the ABI are the same.
+
+- **A `CERVER_TYPE_CUSTOM` handles the requests for files only with a `FileCerver`:** its data is a `FileCerver` that was
+  set with `cerver_set_cerver_data ()` and `file_cerver_delete ()`. With any other data, or without it, the request is
+  answered with `CERVER_ERROR_GET_FILE`, as in the types of cerver that do not have files.
+- **An event with `drop_after_trigger` is unregistered before its action runs,** also the error events: the action runs
+  once with any number of threads, and it can register another one for the same type, that is kept.
+- An action can unregister or replace its own event, and other threads can do it while it runs: its arguments are
+  deleted when the last trigger that uses them ends.
+- **`client_connect ()` returns 1 with a TCP connection that is not of the client, when one of them has TLS.** A
+  connection that connected with TLS always connects with it: `connection_connect ()` returns 1 without a client that
+  has it.
+- **A request without memory for its params, its query or a part of its body is answered with a 500,** and its handler
+  does not run. An attribute without a value, or with an empty one, is not an error.
+
 ## 2.1b-35 (from 2.1b-34)
 
 The files of the static paths, the files that a cerver or a client receives, the HTTP client and the remote
