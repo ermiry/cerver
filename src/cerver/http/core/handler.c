@@ -1182,16 +1182,18 @@ static bool http_receive_handle_select_auth_bearer (
 }
 
 // what the custom authentication handler returned: a request that it left to wait in the loop, with
-// HTTP_AUTHENTICATION_PENDING, is not accepted nor answered yet; one that it left with another value is never sent
+// HTTP_AUTHENTICATION_PENDING, is not accepted nor answered yet; one that it left with another value is never sent,
+// and its request is rejected: the handler asked for an answer that it did not wait for
 // returns true when the handler accepted the request
 static bool http_receive_handle_auth_custom_result (HttpReceive *http_receive, const unsigned int result) {
 
 	bool authenticated = false;
 
-	const bool waits = (result == HTTP_AUTHENTICATION_PENDING) && http_remote_is_waiting (http_receive);
+	const bool asked = http_remote_is_waiting (http_receive);
+	const bool waits = asked && (result == HTTP_AUTHENTICATION_PENDING);
 	if (!waits) http_remote_discard (http_receive);
 
-	if (!result) {
+	if (!result && !asked) {
 		#ifdef HTTP_AUTH_DEBUG
 		cerver_log_success ("Success authentication with custom method!");
 		#endif
@@ -1200,6 +1202,15 @@ static bool http_receive_handle_auth_custom_result (HttpReceive *http_receive, c
 	}
 
 	else if (!waits) {
+		if (asked) {
+			cerver_log_with_date (
+				LOG_TYPE_ERROR, LOG_TYPE_HTTP,
+				"http_receive_handle_auth_custom_result () - the authentication handler left a remote request waiting "
+				"without HTTP_AUTHENTICATION_PENDING (it returned %u), the request is rejected",
+				result
+			);
+		}
+
 		#ifdef HTTP_AUTH_DEBUG
 		cerver_log_error ("Failed authentication with custom method!");
 		#endif
