@@ -2625,6 +2625,8 @@ static const char *video_file_content = { "0123456789" };
 static const char *sent_path = NULL;
 static u8 sent_result = 0;
 
+static bool test_receive_has_header (const char *header);
+
 static void test_receive_file_handler (const HttpReceive *http_receive, const HttpRequest *request) {
 
 	(void) request;
@@ -2667,7 +2669,7 @@ static void test_receive_sent_case (
 
 }
 
-// a file that can not be sent never gets a 200
+// a file that can not be sent never gets a 200, and a HEAD never gets a body
 static void test_receive_sent_files (void) {
 
 	Cerver *cerver = cerver_create_web ("test-receive-sent", 8080, 2);
@@ -2695,6 +2697,10 @@ static void test_receive_sent_files (void) {
 		test_receive_sent_case (cerver, "GET", urls[i], "", TEST_RECEIVE_VIDEO_FILE, "200", video_file_content);
 		test_receive_expect (sent_result == 0);
 
+		test_receive_sent_case (cerver, "HEAD", urls[i], "", TEST_RECEIVE_VIDEO_FILE, "200", "");
+		test_receive_expect (sent_result == 0);
+		test_receive_expect (test_receive_has_header ("Content-Length: 10\r\n"));
+
 		test_receive_sent_case (cerver, "GET", urls[i], "", TEST_RECEIVE_UPLOADS_PATH, "404", NULL);
 		test_receive_sent_case (cerver, "GET", urls[i], "", TEST_RECEIVE_SOCKET_FILE, "404", NULL);
 		test_receive_sent_case (cerver, "GET", urls[i], "", TEST_RECEIVE_ROOT_PATH "/nothing", "404", NULL);
@@ -2703,6 +2709,8 @@ static void test_receive_sent_files (void) {
 	}
 
 	test_receive_sent_case (cerver, "GET", "/video", "Range: bytes=2-4\r\n", TEST_RECEIVE_VIDEO_FILE, "206", "234");
+	test_receive_sent_case (cerver, "HEAD", "/video", "Range: bytes=2-4\r\n", TEST_RECEIVE_VIDEO_FILE, "206", "");
+	test_receive_expect (test_receive_has_header ("Content-Length: 3\r\n"));
 
 	(void) unlink (TEST_RECEIVE_VIDEO_FILE);
 	(void) unlink (TEST_RECEIVE_UNREADABLE_FILE);

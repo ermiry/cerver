@@ -2512,8 +2512,8 @@ static u8 http_response_handle_video_internal (
 			http_receive, response->status, response->header, response->header_len, NULL, 0,
 			HTTP_RESPONSE_SEND_OPTION_HEADER_ONLY
 		)) {
-			// an empty video has no bytes to pipe
-			retval = bytes_range->chunk_size ?
+			// an empty video has no bytes to pipe, and a HEAD request only receives the header
+			retval = (bytes_range->chunk_size && !http_response_is_head (http_receive)) ?
 				http_response_handle_video_pipe (http_receive, video_fd, bytes_range) : 0;
 		}
 
