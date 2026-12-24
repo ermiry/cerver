@@ -11,6 +11,7 @@
 #include "crypto.h"
 #include "events.h"
 #include "http.h"
+#include "http2.h"
 #include "json.h"
 #include "jwt.h"
 #include "sweep.h"
@@ -35,6 +36,7 @@ int main (void) {
 	faults_tests_jwt ();
 	faults_tests_compression ();
 	faults_tests_websockets ();
+	faults_tests_http2 ();
 
 	faults_tests_clock ();
 
