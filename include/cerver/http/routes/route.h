@@ -464,7 +464,7 @@ CERVER_EXPORT void http_route_child_add (
  *
  * @param[in,out] route the route
  * @param[in] modifier the modifier
- * @note A multi-part request to a route without #HTTP_ROUTE_MODIFIER_MULTI_PART is answered with 415, before its body.
+ * @note A multi-part request to a route without HTTP_ROUTE_MODIFIER_MULTI_PART is answered with 415, before its body.
  */
 CERVER_EXPORT void http_route_set_modifier (
 	HttpRoute *route, const HttpRouteModifier modifier
