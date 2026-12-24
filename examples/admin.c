@@ -260,8 +260,7 @@ static void *on_admin_failed_auth (void *event_data_ptr) {
 		printf ("\n");
 		cerver_log (
 			LOG_TYPE_EVENT, LOG_TYPE_ADMIN,
-			"Admin failed to authenticate connection with sock fd %d to cerver %s!\n",
-			event_data->connection->socket->sock_fd, 
+			"Admin failed to authenticate to cerver %s!\n",
 			event_data->cerver->info->name
 		);
 
