@@ -3,6 +3,47 @@
 The changes of each version that can break code, binaries or peers built with the version before it, the newest first.
 Unlike `CHANGELOG.md`, which only has the current version, every entry stays here.
 
+## 2.1b-35 (from 2.1b-34)
+
+The files of the static paths, the files that a cerver or a client receives, the HTTP client and the remote
+authentication. What changes for code of the 2.1b-34:
+
+- **The routes decide before the files of the static paths:** a file is not served when its path inside its static
+  path, the one of the url or the real one of a symbolic link, is the one of any route that the listener serves with an
+  endpoint for the method of the request, also a param or a wildcard when a more specific route has the path with
+  other methods, whatever the case of its letters (ASCII) in a disk that does not distinguish it; a HEAD also takes the
+  GET. A url that only the disk takes as the one of the endpoint is answered as one without a file. To protect a file
+  with all of its names, the authentication goes in every static path that has it (`http_static_path_set_auth ()`).
+- **A url with an empty segment, "." or ".." is never the one of a file** ("//app.js", "/./app.js"), also without a
+  route for it.
+- **The file of a path without params that has an endpoint for the method of the request in another listener is not
+  served.**
+- **Each wait for the next bytes of a file that is received uses `poll ()`** and lasts 4 timeouts of its socket (its
+  `SO_RCVTIMEO`), or 4 times `CERVER_DEFAULT_SOCKET_RECEIVE_TIMEOUT` in a socket without one, like the one of a cerver
+  with `CERVER_HANDLER_TYPE_POLL`. The wait starts again with every byte, so it is not a limit of the time of the
+  whole file. `file_receive_actual ()`, the uploads of a file cerver and the files that a client gets.
+- **A file that fails with bytes still to come ends its connection** (`connection_drop_request ()`), in a cerver and in
+  a client, and what the connection already received is discarded: a file whose sender stopped, one that could not be
+  written, or an upload without a free name. A path that `file_receive_actual ()` could not open leaves the connection
+  as it was, so a handler can try another name; one that does not must end the connection.
+- **A file whose bytes could not be written is an error, also in its last bytes:** the call returns 1 and nothing is
+  left in its path.
+- **The HTTP client fails a response whose body ends with a connection of TLS that its server closed without a
+  close_notify** (`HTTP_REQUEST_CLIENT_ERROR_RECEIVE`): only the body of a response without Content-Length nor chunks
+  ends with its connection, and without the close_notify nothing tells that it is whole.
+  `http_request_client_set_unclean_close (client, true)` takes it as complete, for the servers that never send one. A
+  connection that failed (a reset, a record that is not valid) never completes a response, with or without TLS.
+- **An authentication handler that leaves a request of `http_auth_request ()` waiting in an event loop returns
+  `HTTP_AUTHENTICATION_PENDING`:** with any other value its request is rejected with 401, the remote request is never
+  sent, and the cerver logs an error.
+- **A request of HTTP/1.1 without memory for its url, its query or the first value of a header that cerver knows is
+  answered with 500.**
+- **The redirect of a trailing slash has the whole url in its Location;** one that does not fit in the headers of a
+  response is answered with 500.
+- **`CERVER_EVENT_CLIENT_FAILED_AUTH` and `CERVER_EVENT_ADMIN_FAILED_AUTH` do not have a connection when it used the
+  last of its tries (`max_auth_tries`):** it was dropped before the event, also with a session id that is not valid.
+  An action that uses `event_data->connection` checks it first; the ones of the examples only use the cerver.
+
 ## 2.1b-34 (from 2.1b-33)
 
 The bodies of the requests of HTTP/1.1 that are read by pieces, in the event loops (`roadmap.md` §4.9.11). What
