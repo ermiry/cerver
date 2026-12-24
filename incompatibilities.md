@@ -18,6 +18,8 @@ The functions, their signatures and the ABI are the same.
   one of `curl -F`. Set the modifier in every route that receives them, with
   `http_route_set_modifier ()`, `http_endpoint_set_modifier ()` or `http_group_set_modifier ()`. The children of a route do
   not take its modifier, and the endpoints of a group do. In a route that authenticates with the body, the 415 goes first.
+  The connection is closed after the 415. A client that is still sending a big body can see the connection closed before it
+  reads the response.
 - **The preflight of an admin route has the headers that it asks for** in `Access-Control-Allow-Headers`, when CORS is
   enabled in the admin routes and the origin is allowed. One that asks for more headers than the ones that fit in a
   response is answered with 431.
