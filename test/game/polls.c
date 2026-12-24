@@ -6,6 +6,7 @@
 #include <time.h>
 
 #include <arpa/inet.h>
+#include <dlfcn.h>
 #include <netinet/in.h>
 #include <pthread.h>
 #include <sys/socket.h>
@@ -14,6 +15,8 @@
 
 #include <cerver/auth/auth.h>
 #include <cerver/auth/sessions.h>
+#include <cerver/client/client.h>
+#include <cerver/collections/dlist.h>
 #include <cerver/core/cerver.h>
 #include <cerver/core/end.h>
 #include <cerver/core/start.h>
@@ -76,6 +79,10 @@
 
 #define POLLS_CERVER_EVENTS				(CERVER_EVENT_UNKNOWN + 1)
 #define POLLS_GAME_TYPES				(GAME_PACKET_TYPE_LOBBY_DESTROY + 1)
+
+typedef void (*PollsLock)(const Cerver *);
+typedef int (*PollsInsert)(DoubleList *, const void *);
+typedef void *(*PollsRemove)(DoubleList *, const void *, int (*)(const void *, const void *));
 
 typedef struct PollsConfig {
 
@@ -167,6 +174,16 @@ static unsigned int polls_broadcast_dropped = 0;
 // the last lobby that started, the test has a reference
 static Lobby *polls_lobby = NULL;
 
+// the connections of a client, that change only with the lock of the game cerver
+static const DoubleList *polls_connections = NULL;
+static bool polls_connections_checked = false;
+static unsigned int polls_connections_added = 0;
+static unsigned int polls_connections_removed = 0;
+static unsigned int polls_connections_unlocked = 0;
+
+// the times that the thread has the lock of its game cerver
+static __thread int polls_locks = 0;
+
 static pthread_mutex_t polls_gate_mutex = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t polls_gate_cond = PTHREAD_COND_INITIALIZER;
 static bool polls_gate_is_open = false;
@@ -203,6 +220,12 @@ static void polls_reset (void) {
 
 	polls_gate_is_open = false;
 	polls_gate_entered = 0;
+
+	polls_connections = NULL;
+	polls_connections_checked = false;
+	polls_connections_added = 0;
+	polls_connections_removed = 0;
+	polls_connections_unlocked = 0;
 
 }
 
@@ -1730,6 +1753,159 @@ static void test_polls_late_lobby_threads (void) {
 
 }
 
+// the method of the library that the one of the tests replaces
+static void polls_symbol_next (const char *name, void *method, const size_t size) {
+
+	// a function pointer can not be converted from a void * in ISO C, its bytes are copied
+	void *symbol = dlsym (RTLD_NEXT, name);
+	(void) memcpy (method, &symbol, size);
+
+}
+
+// the thread has the lock of its game cerver once more
+static void polls_lock_taken (void) { polls_locks += 1; }
+
+void game_cerver_lock (const Cerver *cerver) {
+
+	static PollsLock next = NULL;
+
+	PollsLock found = __atomic_load_n (&next, __ATOMIC_ACQUIRE);
+	if (!found) {
+		polls_symbol_next ("game_cerver_lock", &found, sizeof (PollsLock));
+		__atomic_store_n (&next, found, __ATOMIC_RELEASE);
+	}
+
+	found (cerver);
+
+	polls_lock_taken ();
+
+}
+
+void game_cerver_unlock (const Cerver *cerver) {
+
+	static PollsLock next = NULL;
+
+	PollsLock found = __atomic_load_n (&next, __ATOMIC_ACQUIRE);
+	if (!found) {
+		polls_symbol_next ("game_cerver_unlock", &found, sizeof (PollsLock));
+		__atomic_store_n (&next, found, __ATOMIC_RELEASE);
+	}
+
+	polls_locks -= 1;
+
+	found (cerver);
+
+}
+
+static void polls_connections_change (const DoubleList *dlist, unsigned int *counter) {
+
+	if (
+		__atomic_load_n (&polls_connections_checked, __ATOMIC_SEQ_CST)
+		&& (dlist == __atomic_load_n (&polls_connections, __ATOMIC_SEQ_CST))
+	) {
+		if (polls_locks < 1) test_counter_add (&polls_connections_unlocked);
+		test_counter_add (counter);
+	}
+
+}
+
+int dlist_insert_at_end (DoubleList *dlist, const void *data) {
+
+	static PollsInsert next = NULL;
+
+	PollsInsert found = __atomic_load_n (&next, __ATOMIC_ACQUIRE);
+	if (!found) {
+		polls_symbol_next ("dlist_insert_at_end", &found, sizeof (PollsInsert));
+		__atomic_store_n (&next, found, __ATOMIC_RELEASE);
+	}
+
+	polls_connections_change (dlist, &polls_connections_added);
+
+	return found (dlist, data);
+
+}
+
+void *dlist_remove (
+	DoubleList *dlist, const void *query, int (*compare)(const void *one, const void *two)
+) {
+
+	static PollsRemove next = NULL;
+
+	PollsRemove found = __atomic_load_n (&next, __ATOMIC_ACQUIRE);
+	if (!found) {
+		polls_symbol_next ("dlist_remove", &found, sizeof (PollsRemove));
+		__atomic_store_n (&next, found, __ATOMIC_RELEASE);
+	}
+
+	polls_connections_change (dlist, &polls_connections_removed);
+
+	return found (dlist, query, compare);
+
+}
+
+// the event of a client with another connection
+static void *polls_connections_event (void *event_data_ptr) {
+
+	CerverEventData *event_data = (CerverEventData *) event_data_ptr;
+
+	__atomic_store_n (&polls_connections, event_data->client->connections, __ATOMIC_SEQ_CST);
+
+	cerver_event_data_delete (event_data);
+
+	return NULL;
+
+}
+
+// the connections of a client that come and end while it stays in the cerver
+static void polls_session_connections (const CerverHandlerType type) {
+
+	const PollsConfig config = { type, false, true, POLLS_NO_TIMEOUT };
+
+	PollsCerver polls;
+	PollsPlayer first, second, third;
+	polls_cerver_start (&polls, &config);
+	test_check_unsigned_eq (cerver_event_register (
+		polls.cerver, CERVER_EVENT_CLIENT_NEW_CONNECTION, polls_connections_event, NULL, NULL, false, false
+	), 0, NULL);
+
+	polls_login (&first, &polls);
+	polls_login_with_token (&second, &polls, &first);
+	__atomic_store_n (&polls_connections_checked, true, __ATOMIC_SEQ_CST);
+
+	polls_login_with_token (&third, &polls, &first);
+	test_check_unsigned_eq (polls_read (&polls_connections_added), 1, "the connection was not added once");
+
+	polls_go (&first, POLLS_GONE_SHUTDOWN);
+	polls_check_event (CERVER_EVENT_CLIENT_CLOSE_CONNECTION, 1);
+	polls_go (&second, POLLS_GONE_CLOSE);
+	polls_check_event (CERVER_EVENT_CLIENT_CLOSE_CONNECTION, 2);
+	test_check_unsigned_eq (polls_read (&polls_connections_removed), 2, "the connections were not removed once");
+
+	polls_go (&third, POLLS_GONE_SHUTDOWN);
+	polls_check_event (CERVER_EVENT_CLIENT_DROPPED, 1);
+	test_check_unsigned_eq (polls_read (&polls_connections_removed), 3, "the last connection was not removed once");
+
+	__atomic_store_n (&polls_connections_checked, false, __ATOMIC_SEQ_CST);
+	test_check_unsigned_eq (
+		polls_read (&polls_connections_unlocked), 0, "the connections of a client changed without the lock of the game"
+	);
+
+	polls_cerver_stop (&polls);
+
+}
+
+static void test_polls_session_connections_poll (void) {
+
+	polls_session_connections (CERVER_HANDLER_TYPE_POLL);
+
+}
+
+static void test_polls_session_connections_threads (void) {
+
+	polls_session_connections (CERVER_HANDLER_TYPE_THREADS);
+
+}
+
 #pragma endregion
 
 void game_tests_polls (void) {
@@ -1743,6 +1919,8 @@ void game_tests_polls (void) {
 	test_run (test_polls_session_both_shutdown);
 	test_run (test_polls_session_both_close);
 	test_run (test_polls_session_both_disconnect);
+	test_run (test_polls_session_connections_poll);
+	test_run (test_polls_session_connections_threads);
 	test_run (test_polls_end_application);
 	test_run (test_polls_end_itself);
 	test_run (test_polls_end_owner);
