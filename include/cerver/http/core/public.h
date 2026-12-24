@@ -84,6 +84,21 @@ CERVER_EXPORT void http_static_path_set_authentication_handler (
 /**
  * @brief Adds a directory whose files are served when they are requested.
  *
+ * The routes are first: a file is not served when its path inside the directory, the one of the url or the real one of
+ * a symbolic link, is the one of any route that the listener serves with an endpoint for the method of the request (a
+ * HEAD also takes the GET). It is also so for a param or a wildcard when a more specific route has the path with other
+ * methods. In a disk that does not distinguish upper and lower case letters, the path is compared without the case of
+ * its letters (ASCII). The request is answered as one without a file.
+ *
+ * In another listener, only an endpoint without params has its file: a param or a wildcard that the listener of the
+ * request does not serve does not hide the files there.
+ *
+ * A url with an empty segment, "." or ".." is never the one of a file.
+ *
+ * @note A file can have more names than the ones that are compared, like a hard link or its path inside another static
+ * path that also has it: to protect it with all of them, set the authentication in every static path that has it
+ * (http_static_path_set_auth ()).
+ *
  * @param[in,out] http_cerver the HttpCerver
  * @param[in] static_path the path, copied; an absolute path is recommended
  * @return the new static path, that the HttpCerver owns; NULL for a NULL argument or if it could not be allocated
