@@ -104,7 +104,7 @@ void connection_reset (Connection *connection) {
 
 		if (connection->mutex) (void) pthread_mutex_lock (connection->mutex);
 		connection->updating = false;
-		connection->ending = false;
+		__atomic_store_n (&connection->ending, false, __ATOMIC_RELEASE);
 		connection->end_deferred = false;
 		if (connection->mutex) (void) pthread_mutex_unlock (connection->mutex);
 

@@ -26,6 +26,7 @@
 #include "cerver/packets/serializer.h"
 
 #include "cerver/game/game.h"
+#include "cerver/game/internal.h"
 #include "cerver/game/lobby.h"
 #include "cerver/game/player.h"
 #include "cerver/game/types.h"
@@ -57,6 +58,39 @@ SERIALIZER_DEFINE (LobbyRequest, lobby_request, LOBBY_OBJECTS_VERSION, LOBBY_REQ
 SERIALIZER_DEFINE (LobbyPlayerSummary, lobby_player_summary, LOBBY_OBJECTS_VERSION, LOBBY_PLAYER_SUMMARY_FIELDS)
 SERIALIZER_DEFINE (LobbySettingsSummary, lobby_settings_summary, LOBBY_OBJECTS_VERSION, LOBBY_SETTINGS_SUMMARY_FIELDS)
 SERIALIZER_DEFINE (LobbySummary, lobby_summary, LOBBY_OBJECTS_VERSION, LOBBY_SUMMARY_FIELDS)
+
+// a lobby in its teardown
+typedef struct LobbyEnding {
+
+	Lobby *lobby;
+	struct LobbyEnding *next;
+
+} LobbyEnding;
+
+// what lobby_new () creates: the lobby, that is the first field, with what its end needs
+// all is used with the lock of the game cerver
+typedef struct LobbyData {
+
+	Lobby lobby;
+
+	// the threads of the lobby that did not reach their end
+	bool handler_alive;
+	bool update_alive;
+
+	// the last thread of the lobby ends it
+	bool deferred;
+	bool was_in_game;
+
+	LobbyEnding ending;
+
+} LobbyData;
+
+// the threads that receive from the connections of the game cervers
+static LobbyReceive *lobby_receives = NULL;
+static pthread_mutex_t lobby_receives_mutex = PTHREAD_MUTEX_INITIALIZER;
+
+static LobbyEnding *lobby_endings = NULL;
+static pthread_mutex_t lobby_endings_mutex = PTHREAD_MUTEX_INITIALIZER;
 
 static unsigned long lobby_id_counter = 0;
 
@@ -183,10 +217,9 @@ void lobby_stats_print (Lobby *lobby) {
 // lobby constructor
 Lobby *lobby_new (void) {
 
-	Lobby *lobby = (Lobby *) malloc (sizeof (Lobby));
+	LobbyData *data = (LobbyData *) calloc (1, sizeof (LobbyData));
+	Lobby *lobby = data ? &data->lobby : NULL;
 	if (lobby) {
-		(void) memset (lobby, 0, sizeof (Lobby));
-
 		lobby->cerver = NULL;
 
 		lobby->id = NULL;
@@ -232,6 +265,8 @@ Lobby *lobby_new (void) {
 	return lobby;
 
 }
+
+static LobbyData *lobby_data (Lobby *lobby) { return (LobbyData *) lobby; }
 
 static void lobby_wake_close (Lobby *lobby) {
 
@@ -410,7 +445,7 @@ static Lobby *lobby_get_internal (GameCerver *game_cerver, Lobby *query, const b
 	Lobby *found = NULL;
 
 	if (game_cerver && query) {
-		(void) pthread_mutex_lock (&game_cerver->lock);
+		game_lock_take (game_cerver);
 
 		for (ListElement *le = dlist_start (game_cerver->current_lobbys); le && !found; le = le->next) {
 			if (!lobby_comparator (le->data, query)) found = (Lobby *) le->data;
@@ -418,7 +453,7 @@ static Lobby *lobby_get_internal (GameCerver *game_cerver, Lobby *query, const b
 
 		if (found && reference) (void) lobby_reference (found);
 
-		(void) pthread_mutex_unlock (&game_cerver->lock);
+		game_lock_release (game_cerver);
 	}
 
 	return found;
@@ -473,14 +508,195 @@ Lobby *lobby_search_with_id_reference (Cerver *cerver, const char *id) {
 
 }
 
-// the connections of the player in the lobby poll go back to the cerver poll
+static void lobby_wake (const Lobby *lobby) {
+
+	if (lobby->wake_fds[LOBBY_WAKE_WRITE] > -1) {
+		const char byte = LOBBY_WAKE_BYTE;
+		(void) !write (lobby->wake_fds[LOBBY_WAKE_WRITE], &byte, sizeof (byte));
+	}
+
+}
+
+static LobbyReceive *lobby_receive_search (const Cerver *cerver, const Client *client) {
+
+	(void) pthread_mutex_lock (&lobby_receives_mutex);
+
+	LobbyReceive *found = lobby_receives;
+	while (found && ((found->cerver != cerver) || (found->client != client))) found = found->next;
+
+	(void) pthread_mutex_unlock (&lobby_receives_mutex);
+
+	return found;
+
+}
+
+// the socket is compared, a deleted connection can be reused while its socket still has the reference of the move
+static bool lobby_receive_has (const LobbyReceive *receive, const Connection *connection) {
+
+	const LobbyMove *move = receive->moves;
+	while (move && (move->socket != connection->socket)) move = move->next;
+
+	return (move != NULL);
+
+}
+
+// returns false if the connection can not wait
+static bool lobby_receive_add (LobbyReceive *receive, Connection *connection) {
+
+	bool waits = lobby_receive_has (receive, connection);
+	if (!waits) {
+		LobbyMove *move = receive->moves ? (LobbyMove *) malloc (sizeof (LobbyMove)) : &receive->first;
+		if (move) {
+			move->connection = connection;
+			move->socket = socket_reference (connection->socket);
+			move->next = receive->moves;
+			receive->moves = move;
+
+			waits = true;
+		}
+	}
+
+	return waits;
+
+}
+
+// the lobby whose poll has the connection, NULL when it is of the cerver poll
+static Lobby *lobby_of_poll (const Connection *connection) {
+
+	return (connection->lobby && connection->lobby->poll_connections) ? connection->lobby : NULL;
+
+}
+
+static u8 lobby_connection_place (Cerver *cerver, Connection *connection) {
+
+	u8 retval = 1;
+
+	Lobby *lobby = lobby_of_poll (connection);
+	if (lobby) {
+		Player *player = lobby_player_of_client (lobby, connection->client);
+		retval = lobby_poll_register_connection (lobby, player, connection);
+		lobby_wake (lobby);
+	}
+
+	else {
+		retval = connection_register_to_cerver_poll (cerver, connection);
+	}
+
+	return retval;
+
+}
+
+// the connection is already out of its last poll
+static u8 lobby_connection_move (Cerver *cerver, const Client *client, Connection *connection) {
+
+	LobbyReceive *receive = lobby_receive_search (cerver, client);
+
+	return (receive && lobby_receive_add (receive, connection)) ? 0 : lobby_connection_place (cerver, connection);
+
+}
+
+bool lobby_receive_start (
+	LobbyReceive *receive, Cerver *cerver,
+	const Client *client, const Connection *connection, const Lobby *lobby
+) {
+
+	game_cerver_lock (cerver);
+
+	const bool started = (lobby_of_poll (connection) == lobby);
+	if (started) {
+		receive->cerver = cerver;
+		receive->client = client;
+		receive->moves = NULL;
+
+		(void) pthread_mutex_lock (&lobby_receives_mutex);
+		receive->next = lobby_receives;
+		lobby_receives = receive;
+		(void) pthread_mutex_unlock (&lobby_receives_mutex);
+	}
+
+	game_cerver_unlock (cerver);
+
+	return started;
+
+}
+
+void lobby_receive_end (LobbyReceive *receive) {
+
+	game_cerver_lock (receive->cerver);
+
+	(void) pthread_mutex_lock (&lobby_receives_mutex);
+	LobbyReceive **link = &lobby_receives;
+	while (*link != receive) link = &(*link)->next;
+	*link = receive->next;
+	(void) pthread_mutex_unlock (&lobby_receives_mutex);
+
+	LobbyMove *move = receive->moves;
+	while (move) {
+		LobbyMove *next = move->next;
+
+		// a connection that ended was deleted, only its socket can be read
+		if (move->socket->sock_fd > -1) (void) lobby_connection_place (receive->cerver, move->connection);
+
+		socket_delete (move->socket);
+		if (move != &receive->first) free (move);
+
+		move = next;
+	}
+
+	game_cerver_unlock (receive->cerver);
+
+}
+
+bool lobby_connection_is_moving (const Cerver *cerver, const Connection *connection) {
+
+	bool moving = false;
+
+	if (cerver->type == CERVER_TYPE_GAME) {
+		game_cerver_lock (cerver);
+
+		(void) pthread_mutex_lock (&lobby_receives_mutex);
+		for (const LobbyReceive *receive = lobby_receives; receive && !moving; receive = receive->next) {
+			moving = (receive->cerver == cerver) && lobby_receive_has (receive, connection);
+		}
+		(void) pthread_mutex_unlock (&lobby_receives_mutex);
+
+		game_cerver_unlock (cerver);
+	}
+
+	return moving;
+
+}
+
+u8 lobby_connection_added (Cerver *cerver, const Client *client, Connection *connection) {
+
+	u8 retval = 0;
+
+	game_cerver_lock (cerver);
+
+	for (ListElement *le = dlist_start (client->connections); le && !connection->lobby; le = le->next) {
+		connection->lobby = ((Connection *) le->data)->lobby;
+	}
+
+	if (cerver->handler_type == CERVER_HANDLER_TYPE_POLL) {
+		retval = lobby_connection_move (cerver, client, connection);
+	}
+
+	game_cerver_unlock (cerver);
+
+	return retval;
+
+}
+
+// the connections of the player in the lobby poll go back to the cerver poll,
+// one that is not in the lobby poll already has its place
 static void lobby_player_connections_return (Lobby *lobby, Player *player) {
 
 	for (ListElement *le = dlist_start (player->client->connections); le; le = le->next) {
 		Connection *connection = (Connection *) le->data;
 
-		(void) lobby_poll_unregister_connection (lobby, player, connection);
-		(void) connection_register_to_cerver_poll (lobby->cerver, connection);
+		if (!lobby_poll_unregister_connection (lobby, player, connection)) {
+			(void) lobby_connection_move (lobby->cerver, player->client, connection);
+		}
 	}
 
 }
@@ -491,21 +707,26 @@ static void lobby_player_connections_take (Lobby *lobby, Player *player) {
 	for (ListElement *le = dlist_start (player->client->connections); le; le = le->next) {
 		Connection *connection = (Connection *) le->data;
 
-		(void) connection_unregister_from_cerver_poll (lobby->cerver, connection);
-		(void) lobby_poll_register_connection (lobby, player, connection);
+		if (!connection_unregister_from_cerver_poll (lobby->cerver, connection)) {
+			(void) lobby_connection_move (lobby->cerver, player->client, connection);
+		}
 	}
 
 }
 
-static void lobby_players_connections_clear (Lobby *lobby) {
+static void lobby_player_connections_clear (const Lobby *lobby, const Player *player) {
+
+	for (ListElement *le = dlist_start (player->client->connections); le; le = le->next) {
+		Connection *connection = (Connection *) le->data;
+		if (connection->lobby == lobby) connection->lobby = NULL;
+	}
+
+}
+
+static void lobby_players_connections_clear (const Lobby *lobby) {
 
 	for (ListElement *le = dlist_start (lobby->players); le; le = le->next) {
-		Player *player = (Player *) le->data;
-
-		for (ListElement *le_sub = dlist_start (player->client->connections); le_sub; le_sub = le_sub->next) {
-			Connection *connection = (Connection *) le_sub->data;
-			if (connection->lobby == lobby) connection->lobby = NULL;
-		}
+		lobby_player_connections_clear (lobby, (Player *) le->data);
 	}
 
 }
@@ -513,11 +734,11 @@ static void lobby_players_connections_clear (Lobby *lobby) {
 static void lobby_players_connections_return (Lobby *lobby) {
 
 	if (lobby->poll_connections) {
+		lobby->poll_connections = false;
+
 		for (ListElement *le = dlist_start (lobby->players); le; le = le->next) {
 			lobby_player_connections_return (lobby, (Player *) le->data);
 		}
-
-		lobby->poll_connections = false;
 	}
 
 }
@@ -525,10 +746,7 @@ static void lobby_players_connections_return (Lobby *lobby) {
 // wakes up the lobby poll and the update thread, so they see that the lobby stopped
 static void lobby_stop_signal (Lobby *lobby) {
 
-	if (lobby->wake_fds[LOBBY_WAKE_WRITE] > -1) {
-		const char byte = LOBBY_WAKE_BYTE;
-		(void) !write (lobby->wake_fds[LOBBY_WAKE_WRITE], &byte, sizeof (char));
-	}
+	lobby_wake (lobby);
 
 	(void) pthread_mutex_lock (&lobby->stop_mutex);
 	(void) pthread_cond_broadcast (&lobby->stop_cond);
@@ -558,6 +776,148 @@ static void lobby_game_data_release (Lobby *lobby) {
 
 }
 
+static void lobby_ending_start (LobbyEnding *ending, Lobby *lobby) {
+
+	ending->lobby = lobby;
+
+	(void) pthread_mutex_lock (&lobby_endings_mutex);
+	ending->next = lobby_endings;
+	lobby_endings = ending;
+	(void) pthread_mutex_unlock (&lobby_endings_mutex);
+
+}
+
+// with the lock of the game cerver, that lobby_ending_client_end () holds while it uses the lobby
+static void lobby_ending_end (LobbyEnding *ending) {
+
+	Cerver *cerver = ending->lobby->cerver;
+
+	game_cerver_lock (cerver);
+	(void) pthread_mutex_lock (&lobby_endings_mutex);
+
+	LobbyEnding **link = &lobby_endings;
+	while (*link != ending) link = &(*link)->next;
+	*link = ending->next;
+
+	(void) pthread_mutex_unlock (&lobby_endings_mutex);
+
+	// a thread that still has a reference to the lobby does not find the clients that end from now on
+	Player *player = NULL;
+	while ((player = (Player *) dlist_remove_start (ending->lobby->players))) player_delete (player);
+	ending->lobby->n_current_players = 0;
+	ending->lobby->owner = NULL;
+
+	game_cerver_unlock (cerver);
+
+}
+
+// a thread of the lobby other than the current one did not reach its end, with the lock of the game cerver
+static bool lobby_has_other_threads (Lobby *lobby) {
+
+	const LobbyData *data = lobby_data (lobby);
+	const pthread_t self = pthread_self ();
+
+	return (data->handler_alive && !pthread_equal (self, lobby->handler_thread_id))
+		|| (data->update_alive && !pthread_equal (self, lobby->update_thread_id));
+
+}
+
+static void lobby_threads_detach (const Lobby *lobby) {
+
+	if (lobby->handler_started) (void) pthread_detach (lobby->handler_thread_id);
+	if (lobby->update_started) (void) pthread_detach (lobby->update_thread_id);
+
+}
+
+// the first half of a teardown, with the lock of the game cerver: nothing finds the lobby after it
+static void lobby_end_start (GameCerver *game_cerver, Lobby *lobby) {
+
+	Cerver *cerver = lobby->cerver;
+
+	#ifdef CERVER_DEBUG
+	cerver_log (
+		LOG_TYPE_DEBUG, LOG_TYPE_GAME,
+		"Starting lobby %s teardown...", lobby->id->str
+	);
+	#endif
+
+	lobby_data (lobby)->was_in_game = lobby->in_game;
+
+	lobby->ended = true;
+	__atomic_store_n (&lobby->running, false, __ATOMIC_SEQ_CST);
+	lobby->in_game = false;
+
+	// the packets of its players are not of the lobby anymore
+	lobby_players_connections_clear (lobby);
+
+	lobby_ending_start (&lobby_data (lobby)->ending, lobby);
+
+	// the teardown of the cerver waits for this one, even when a thread of the application runs it
+	game_cerver_lobby_thread_start (cerver);
+
+	game_cerver_unregister_lobby (
+		game_cerver ? game_cerver : (GameCerver *) cerver->cerver_data,
+		lobby
+	);
+
+}
+
+// the second half of a teardown, when no other thread of the lobby uses it
+static void lobby_end_finish (Lobby *lobby) {
+
+	Cerver *cerver = lobby->cerver;
+
+	GameWork work;
+	game_work_start (&work, cerver);
+
+	game_cerver_lock (cerver);
+	const bool was_in_game = lobby_data (lobby)->was_in_game;
+	lobby_players_connections_return (lobby);
+	game_cerver_unlock (cerver);
+
+	// the end of the game type only runs for a game that started, a lobby can have no game type
+	if (was_in_game && lobby->game_type && lobby->game_type->end) (void) lobby->game_type->end (lobby);
+
+	cerver_event_trigger_lobby (CERVER_EVENT_LOBBY_DESTROY, cerver, NULL, NULL, lobby);
+
+	lobby_game_data_release (lobby);
+
+	lobby_ending_end (&lobby_data (lobby)->ending);
+
+	#ifdef CERVER_DEBUG
+	cerver_log (
+		LOG_TYPE_SUCCESS, LOG_TYPE_GAME,
+		"Lobby %s teardown was successfull!", lobby->id->str
+	);
+	#endif
+
+	lobby_release (lobby);
+
+	game_work_end (&work);
+
+	game_cerver_lobby_thread_end (cerver);
+
+}
+
+// a thread of the lobby reached its end, the last one ends a lobby whose teardown could not wait for it
+static void lobby_thread_done (Cerver *cerver, Lobby *lobby, bool *alive) {
+
+	game_cerver_lock (cerver);
+
+	const LobbyData *data = lobby_data (lobby);
+	*alive = false;
+	const bool last = data->deferred && !data->handler_alive && !data->update_alive;
+
+	game_cerver_unlock (cerver);
+
+	if (last) lobby_end_finish (lobby);
+
+	lobby_release (lobby);
+
+	game_cerver_lobby_thread_end (cerver);
+
+}
+
 // stops the lobby, disconnects clinets (players) if any, destroys lobby game data,
 // and releases the reference of its creator at the end
 int lobby_teardown (GameCerver *game_cerver, Lobby *lobby) {
@@ -567,61 +927,31 @@ int lobby_teardown (GameCerver *game_cerver, Lobby *lobby) {
 	if (lobby) {
 		Cerver *cerver = lobby->cerver;
 
+		// the threads of the lobby take this lock, so who has it can not wait for them
+		const bool locked = game_lock_is_taken ();
+
 		game_cerver_lock (cerver);
 
 		const bool ended = lobby->ended;
-		const bool in_game = lobby->in_game;
-		const bool handler_started = lobby->handler_started;
-		const bool update_started = lobby->update_started;
+		const bool deferred = !ended && locked && lobby_has_other_threads (lobby);
 
-		if (!ended) {
-			#ifdef CERVER_DEBUG
-			cerver_log (
-				LOG_TYPE_DEBUG, LOG_TYPE_GAME,
-				"Starting lobby %s teardown...", lobby->id->str
-			);
-			#endif
+		if (!ended) lobby_end_start (game_cerver, lobby);
 
-			lobby->ended = true;
-			__atomic_store_n (&lobby->running, false, __ATOMIC_SEQ_CST);
-			lobby->in_game = false;
-
-			// the packets of its players are not of the lobby anymore
-			lobby_players_connections_clear (lobby);
-
-			game_cerver_unregister_lobby (
-				game_cerver ? game_cerver : (GameCerver *) cerver->cerver_data,
-				lobby
-			);
+		if (deferred) {
+			lobby_data (lobby)->deferred = true;
+			lobby_threads_detach (lobby);
+			lobby_stop_signal (lobby);
 		}
 
 		game_cerver_unlock (cerver);
 
-		if (!ended) {
+		if (!ended && !deferred) {
 			lobby_stop_signal (lobby);
 
-			lobby_thread_end (handler_started, lobby->handler_thread_id);
-			lobby_thread_end (update_started, lobby->update_thread_id);
+			lobby_thread_end (lobby->handler_started, lobby->handler_thread_id);
+			lobby_thread_end (lobby->update_started, lobby->update_thread_id);
 
-			game_cerver_lock (cerver);
-			lobby_players_connections_return (lobby);
-			game_cerver_unlock (cerver);
-
-			// the end of the game type only runs for a game that started, a lobby can have no game type
-			if (in_game && lobby->game_type && lobby->game_type->end) (void) lobby->game_type->end (lobby);
-
-			cerver_event_trigger_lobby (CERVER_EVENT_LOBBY_DESTROY, cerver, NULL, NULL, lobby);
-
-			lobby_game_data_release (lobby);
-
-			#ifdef CERVER_DEBUG
-			cerver_log (
-				LOG_TYPE_SUCCESS, LOG_TYPE_GAME,
-				"Lobby %s teardown was successfull!", lobby->id->str
-			);
-			#endif
-
-			lobby_release (lobby);
+			lobby_end_finish (lobby);
 		}
 
 		retval = 0;
@@ -834,6 +1164,28 @@ static struct pollfd *lobby_poll_copy_fds (
 
 }
 
+// a player that left after the poll returned is not of the lobby anymore
+static CerverReceive *lobby_poll_receive_create (Lobby *lobby, const i32 sock_fd, LobbyReceive *receive) {
+
+	CerverReceive *cr = NULL;
+
+	game_cerver_lock (lobby->cerver);
+
+	if (lobby_poll_get_idx_with_sock_fd (lobby, sock_fd) >= 0) {
+		cr = cerver_receive_create (RECEIVE_TYPE_NORMAL, lobby->cerver, sock_fd);
+
+		if (cr && (!cr->socket || !lobby_receive_start (receive, lobby->cerver, cr->client, cr->connection, lobby))) {
+			cerver_receive_delete (cr);
+			cr = NULL;
+		}
+	}
+
+	game_cerver_unlock (lobby->cerver);
+
+	return cr;
+
+}
+
 // receives a fd of a player with the receive of the cerver,
 // the packets get the lobby from the connection
 static void lobby_poll_handle (
@@ -841,22 +1193,23 @@ static void lobby_poll_handle (
 	char *buffer, const size_t buffer_size
 ) {
 
-	CerverReceive *cr = cerver_receive_create (RECEIVE_TYPE_NORMAL, lobby->cerver, polled->fd);
+	LobbyReceive receive;
+	CerverReceive *cr = lobby_poll_receive_create (lobby, polled->fd, &receive);
 	if (cr) {
-		if (cr->socket) {
-			cr->lobby = lobby;
+		cr->lobby = lobby;
 
-			// the data that arrived is read first, even if the connection was also closed
-			if (polled->revents & POLLIN) {
-				cerver_receive_internal (cr, buffer, buffer_size);
-			}
+		// the data that arrived is read first, even if the connection was also closed
+		if (polled->revents & POLLIN) {
+			cerver_receive_internal (cr, buffer, buffer_size);
+		}
 
-			else if (polled->revents & (POLLHUP | POLLERR | POLLNVAL)) {
-				cerver_receive_handle_failed (cr);
-			}
+		else if (polled->revents & (POLLHUP | POLLERR | POLLNVAL)) {
+			cerver_receive_handle_failed (cr);
 		}
 
 		cerver_receive_delete (cr);
+
+		lobby_receive_end (&receive);
 	}
 
 }
@@ -1093,6 +1446,53 @@ static void lobby_player_on_leave (Lobby *lobby, Player *player) {
 
 }
 
+static void lobby_player_take_out (Lobby *lobby, Player *player) {
+
+	lobby_player_connections_clear (lobby, player);
+	if (lobby->poll_connections) lobby_player_connections_return (lobby, player);
+
+	(void) player_unregister_from_lobby (lobby, player);
+
+}
+
+// the ending lobby is valid while the lock of the game cerver is held, see lobby_ending_end ()
+static Player *lobby_ending_player_search (const Cerver *cerver, const Client *client, Lobby **lobby) {
+
+	Player *player = NULL;
+
+	(void) pthread_mutex_lock (&lobby_endings_mutex);
+
+	for (const LobbyEnding *ending = lobby_endings; ending && !player; ending = ending->next) {
+		if (ending->lobby->cerver == cerver) {
+			player = lobby_player_of_client (ending->lobby, client);
+			*lobby = ending->lobby;
+		}
+	}
+
+	(void) pthread_mutex_unlock (&lobby_endings_mutex);
+
+	return player;
+
+}
+
+void lobby_ending_client_end (Cerver *cerver, const Client *client) {
+
+	Lobby *lobby = NULL;
+
+	game_cerver_lock (cerver);
+
+	Player *player = lobby_ending_player_search (cerver, client, &lobby);
+	while (player) {
+		lobby_player_take_out (lobby, player);
+		player_delete (player);
+
+		player = lobby_ending_player_search (cerver, client, &lobby);
+	}
+
+	game_cerver_unlock (cerver);
+
+}
+
 // a player of the lobby that left, ended its connection or stopped sending
 // returns true if the lobby is empty after it
 bool lobby_player_remove (Lobby *lobby, Player *player) {
@@ -1103,24 +1503,22 @@ bool lobby_player_remove (Lobby *lobby, Player *player) {
 		game_cerver_lock (lobby->cerver);
 
 		if (!lobby->ended && lobby_has_player (lobby, player)) {
-			const bool poll_connections = lobby->poll_connections;
-
 			lobby_player_on_leave (lobby, player);
 
-			(void) player_unregister_from_lobby (lobby, player);
+			// the action can end the lobby, that releases its players
+			if (lobby_has_player (lobby, player)) {
+				lobby_player_take_out (lobby, player);
 
-			if (poll_connections) {
-				for (ListElement *le = dlist_start (player->client->connections); le; le = le->next) {
-					(void) connection_register_to_cerver_poll (lobby->cerver, (Connection *) le->data);
-				}
+				cerver_event_trigger_lobby (CERVER_EVENT_LOBBY_LEAVE, lobby->cerver, player->client, NULL, lobby);
+
+				player_delete (player);
 			}
-
-			cerver_event_trigger_lobby (CERVER_EVENT_LOBBY_LEAVE, lobby->cerver, player->client, NULL, lobby);
-
-			player_delete (player);
 
 			empty = (lobby->n_current_players == 0);
 		}
+
+		// the players of a lobby that ended stay in its list until its teardown releases them
+		if (lobby->ended) empty = true;
 
 		game_cerver_unlock (lobby->cerver);
 	}
@@ -1205,12 +1603,16 @@ static void *lobby_handler_thread (void *cerver_lobby_ptr) {
 	Cerver *cerver = cerver_lobby->cerver;
 	Lobby *lobby = cerver_lobby->lobby;
 
+	GameWork work;
+	game_work_start (&work, cerver);
+
 	lobby->handler (cerver_lobby);
 
 	cerver_lobby_delete (cerver_lobby);
-	lobby_release (lobby);
 
-	game_cerver_lobby_thread_end (cerver);
+	game_work_end (&work);
+
+	lobby_thread_done (cerver, lobby, &lobby_data (lobby)->handler_alive);
 
 	return NULL;
 
@@ -1246,6 +1648,9 @@ static void *lobby_update_thread (void *cerver_lobby_ptr) {
 
 	const u32 fps = (lobby->game_type && lobby->game_type->fps) ? lobby->game_type->fps : GAME_TYPE_DEFAULT_FPS;
 
+	GameWork work;
+	game_work_start (&work, cerver);
+
 	while (lobby_is_running (lobby)) {
 		if (lobby->update) lobby->update (cerver_lobby);
 
@@ -1259,9 +1664,10 @@ static void *lobby_update_thread (void *cerver_lobby_ptr) {
 	}
 
 	cerver_lobby_delete (cerver_lobby);
-	lobby_release (lobby);
 
-	game_cerver_lobby_thread_end (cerver);
+	game_work_end (&work);
+
+	lobby_thread_done (cerver, lobby, &lobby_data (lobby)->update_alive);
 
 	return NULL;
 
@@ -1274,12 +1680,16 @@ static void *lobby_poll_thread (void *cerver_lobby_ptr) {
 	Cerver *cerver = cerver_lobby->cerver;
 	Lobby *lobby = cerver_lobby->lobby;
 
+	GameWork work;
+	game_work_start (&work, cerver);
+
 	lobby_poll (cerver_lobby);
 
 	cerver_lobby_delete (cerver_lobby);
-	lobby_release (lobby);
 
-	game_cerver_lobby_thread_end (cerver);
+	game_work_end (&work);
+
+	lobby_thread_done (cerver, lobby, &lobby_data (lobby)->handler_alive);
 
 	return NULL;
 
@@ -1323,15 +1733,16 @@ static bool lobby_uses_poll (const Cerver *cerver, const Lobby *lobby) {
 static void lobby_start_poll (Cerver *cerver, Lobby *lobby) {
 
 	if (!lobby_poll_init (lobby, lobby->max_players) && !lobby_wake_open (lobby)) {
+		lobby->poll_connections = true;
+
 		for (ListElement *le = dlist_start (lobby->players); le; le = le->next) {
 			lobby_player_connections_take (lobby, (Player *) le->data);
 		}
 
-		lobby->poll_connections = true;
-
 		lobby->handler_started = lobby_thread_create (
 			cerver, lobby, &lobby->handler_thread_id, lobby_poll_thread
 		);
+		lobby_data (lobby)->handler_alive = lobby->handler_started;
 	}
 
 	if (!lobby->handler_started) {
@@ -1368,12 +1779,14 @@ u8 lobby_start (Cerver *cerver, Lobby *lobby) {
 				lobby->handler_started = lobby_thread_create (
 					cerver, lobby, &lobby->handler_thread_id, lobby_handler_thread
 				);
+				lobby_data (lobby)->handler_alive = lobby->handler_started;
 			}
 
 			if (lobby_needs_update (lobby)) {
 				lobby->update_started = lobby_thread_create (
 					cerver, lobby, &lobby->update_thread_id, lobby_update_thread
 				);
+				lobby_data (lobby)->update_alive = lobby->update_started;
 			}
 
 			retval = 0;

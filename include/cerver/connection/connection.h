@@ -345,6 +345,11 @@ struct _Connection {
 	 * seconds between each attempt.
 	 */
 	bool attempt_reconnect;
+	/**
+	 * @brief The connection was deleted from its update thread, that does it when it ends, also when it was taken out
+	 * of its client; protected by #mutex.
+	 */
+	bool delete_deferred;
 	/** @brief The seconds between two reconnection attempts. */
 	unsigned int reconnect_wait_time;
 	/** @brief The attempts since the connection was lost. */
@@ -397,7 +402,14 @@ CERVER_PUBLIC Connection *connection_new (void);
  *
  * The connection is kept to be reused, up to #CONNECTION_RECYCLE_LIMIT.
  *
- * @param[in] connection_ptr the connection, it can be NULL
+ * It is the way to delete a connection that was taken out of its client with client_connection_remove () or
+ * client_connection_unregister (). When the thread that receives from it is still running, it is woken up, it does
+ * not connect again, and the call waits for it; from that thread (a handler, or an event without its own thread) the
+ * call returns at once and the thread deletes the connection when it ends, after its close event; from any other one
+ * there is no close event. It does not wait for a connect () that another thread is running, nor for the events with
+ * their own thread. A connection that its client has is ended with client_connection_end ().
+ *
+ * @param[in] connection_ptr the connection, it can be NULL, it must not be used after the call
  */
 CERVER_PUBLIC void connection_delete (void *connection_ptr);
 

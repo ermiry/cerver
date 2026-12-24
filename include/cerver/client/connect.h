@@ -165,11 +165,12 @@ CERVER_PUBLIC int client_connection_close (
  *
  * The end belongs to the first thread that asks for it: from the update thread of the connection (a handler) the
  * end is deferred until its receive loop ends; from another thread it waits for the update thread before the
- * connection is deleted.
+ * connection is deleted. One that was taken out of the client is not deleted: from its update thread it is closed, and
+ * from any other one nothing is done.
  *
  * @param[in,out] client the client
- * @param[in] connection the connection, it must not be used after the call
- * @retval 0 the connection was ended, or another thread is ending it
+ * @param[in] connection the connection, it must not be used after the call, unless it was taken out of the client
+ * @retval 0 the connection was ended, or another thread is ending it; always from its update thread
  * @retval 1 a NULL argument or the connection does not belong to the client
  */
 CERVER_PUBLIC int client_connection_end (

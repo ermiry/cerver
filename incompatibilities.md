@@ -3,6 +3,29 @@
 The changes of each version that can break code, binaries or peers built with the version before it, the newest first.
 Unlike `CHANGELOG.md`, which only has the current version, every entry stays here.
 
+## 2.0b-88 (from 2.0b-87)
+
+The functions, their signatures and the ABI are the same.
+
+- **All the connections of a player are of its lobby,** also the ones that its client adds after it joined: with
+  `CERVER_HANDLER_TYPE_POLL` the thread of the lobby receives from them, and with both handler types the player leaves
+  the lobby when any of them ends.
+- **The players of a lobby are released when the lobby ends,** a reference to the lobby does not keep them.
+  The end of the game type and `CERVER_EVENT_LOBBY_DESTROY` read them with `game_cerver_lock ()`.
+- **A lobby can be torn down with the lock of the game cerver,** as in the actions of its game type. When a thread of
+  the lobby still runs, `lobby_teardown ()` returns 0 before the lobby ended: that thread runs the end of the game type
+  and `CERVER_EVENT_LOBBY_DESTROY`, and releases the game data, so what they use must not be released when it returns.
+- **The action of a player that joins, or the init of the game type, can end the lobby:** the request is answered with
+  an error, and `CERVER_EVENT_LOBBY_CREATE` or `CERVER_EVENT_LOBBY_JOIN` is not triggered, only
+  `CERVER_EVENT_LOBBY_DESTROY`.
+- **`cerver_teardown ()` waits for the lobbies that are ending in any thread,** without a timeout. It returns 1, without
+  a teardown, in a thread that has the lock of the game cerver, or that runs one of its lobbies or the end of one.
+- Only `lobby_new ()` and `lobby_create ()` create a `Lobby`: the library keeps data next to it.
+- **A connection that is taken out of its client belongs to who took it out** (`client_connection_unregister ()`,
+  `client_connection_remove ()`), or to who started it without a client that has it. The end of its thread only closes
+  it, and it is deleted with `connection_delete ()`, that waits for that thread. Both methods find it by its address,
+  and return 1 for one that is already ending: the client deletes it.
+
 ## 2.0b-87 (from 2.0b-86)
 
 The functions, their signatures and the ABI are the same.
