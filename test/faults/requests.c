@@ -214,10 +214,33 @@ static const char *requests_forged = {
 	"Accept: %s\r\n"					\
 	"\r\n"
 
+// a response whose header does not fit in its own buffer
+#define REQUESTS_LONG_VALUE_SIZE		(HTTP_RESPONSE_HEADER_BUFFER_SIZE << 1)
+
+#define REQUESTS_RESPONSE_START			"HTTP/1.1 "
+#define REQUESTS_RESPONSE_ERROR			"HTTP/1.1 500"
+
+static const char *requests_compiled = {
+	"GET /api/compiled HTTP/1.1\r\n"
+	"Host: localhost\r\n"
+	"\r\n"
+};
+
+static const char *requests_file = {
+	"GET /api/file HTTP/1.1\r\n"
+	"Host: localhost\r\n"
+	"\r\n"
+};
+
+static char requests_long_value[REQUESTS_LONG_VALUE_SIZE] = { 0 };
+
 static Cerver *requests_cerver = NULL;
 
 // the requests with values that their handlers got
 static unsigned int requests_handled = 0;
+
+// the requests whose handlers sent a response with a header that can fail
+static unsigned int requests_with_header = 0;
 
 // the start of the last response
 static char requests_response[REQUESTS_RESPONSE_SIZE] = { 0 };
@@ -250,6 +273,38 @@ static void requests_header_handler (
 	test_check_unsigned_eq (accept->len, REQUESTS_LONG_HEADER_SIZE - 1, NULL);
 
 	(void) http_response_send (oki_doki, http_receive);
+
+}
+
+static void requests_compiled_handler (
+	const HttpReceive *http_receive, const HttpRequest *request
+) {
+
+	(void) request;
+
+	requests_with_header += 1;
+
+	HttpResponse *response = http_response_create (HTTP_STATUS_OK, REQUESTS_NAME, strlen (REQUESTS_NAME));
+	if (response) {
+		(void) http_response_add_header (response, HTTP_HEADER_LOCATION, requests_long_value);
+
+		(void) http_response_compile (response);
+		(void) http_response_send (response, http_receive);
+
+		http_response_delete (response);
+	}
+
+}
+
+static void requests_file_handler (
+	const HttpReceive *http_receive, const HttpRequest *request
+) {
+
+	(void) request;
+
+	requests_with_header += 1;
+
+	(void) http_response_send_file (http_receive, HTTP_STATUS_OK, REQUESTS_PUBLIC_KEY);
 
 }
 
@@ -358,6 +413,8 @@ static void requests_routes (HttpCerver *http_cerver) {
 	(void) http_group_get (api, "ok", requests_ok_handler);
 	(void) http_group_get (api, "header", requests_header_handler);
 	(void) http_group_get (api, "query", requests_query_handler);
+	(void) http_group_get (api, "compiled", requests_compiled_handler);
+	(void) http_group_get (api, "file", requests_file_handler);
 	(void) http_group_get (api, "separators", requests_separators_handler);
 	(void) http_group_get (api, "empty", requests_empty_query_handler);
 	(void) http_group_post (api, "form", requests_form_handler);
@@ -525,6 +582,66 @@ static void requests_unsaved (const char *request) {
 
 }
 
+// each allocation of the response fails in its own run: the client gets a header first, or nothing
+// returns how many of them were answered with an error after their handler ran: a compiler can also use calloc ()
+// for the values of the request, whose failures are answered before it
+static unsigned int requests_response_header (const char *request) {
+
+	unsigned int triggered = 0;
+	unsigned int calls = 0;
+	unsigned int errors = 0;
+
+	do {
+		triggered = faults_triggered (FAULTS_FUNCTION_CALLOC);
+
+		const unsigned int handled = requests_with_header;
+
+		faults_arm_after (FAULTS_FUNCTION_CALLOC, true, FAULTS_ANY_SIZE, calls);
+		requests_feed ((void *) request);
+		faults_disarm (FAULTS_FUNCTION_CALLOC);
+
+		test_check (
+			!requests_response[0]
+				|| !strncmp (requests_response, REQUESTS_RESPONSE_START, strlen (REQUESTS_RESPONSE_START)),
+			"a response was sent without its header"
+		);
+
+		if ((requests_with_header > handled)
+			&& !strncmp (requests_response, REQUESTS_RESPONSE_ERROR, strlen (REQUESTS_RESPONSE_ERROR))
+		) {
+			errors += 1;
+		}
+
+		calls += 1;
+	} while (faults_triggered (FAULTS_FUNCTION_CALLOC) > triggered);
+
+	// the last run did not fail
+	test_check_ptr (strstr (requests_response, requests_long_value));
+
+	return errors;
+
+}
+
+static void requests_responses_header (void) {
+
+	(void) memset (requests_long_value, 'v', REQUESTS_LONG_VALUE_SIZE - 1);
+
+	// the header that failed is compiled again when the response is sent
+	test_check_unsigned_eq (requests_response_header (requests_compiled), 0, NULL);
+
+	HttpCerver *http_cerver = (HttpCerver *) requests_cerver->cerver_data;
+	test_check_unsigned_eq (
+		http_headers_set (
+			&http_cerver->response_headers, HTTP_HEADER_LOCATION, requests_long_value, strlen (requests_long_value)
+		), 0, NULL
+	);
+
+	test_check (
+		requests_response_header (requests_file), "a response without its header was not answered with an error"
+	);
+
+}
+
 // the files of a request that its handler never got are removed, also when the cerver keeps them
 static void requests_unsaved_files (void) {
 
@@ -605,6 +722,8 @@ void faults_tests_requests (void) {
 
 	requests_feed ((void *) requests_forged);
 	requests_sweep ("request jwt", requests_private);
+
+	requests_responses_header ();
 
 	test_check_unsigned_eq (cerver_teardown (requests_cerver), 0, NULL);
 	requests_cerver = NULL;
