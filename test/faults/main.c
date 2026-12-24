@@ -9,6 +9,7 @@
 #include "http.h"
 #include "http2.h"
 #include "sweep.h"
+#include "tls.h"
 #include "websockets.h"
 
 int main (void) {
@@ -24,6 +25,7 @@ int main (void) {
 	faults_tests_client ();
 	faults_tests_http ();
 	faults_tests_http2 ();
+	faults_tests_tls ();
 	faults_tests_websockets ();
 
 	faults_tests_clock ();
