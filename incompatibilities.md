@@ -5,8 +5,11 @@ Unlike `CHANGELOG.md`, which only has the current version, every entry stays her
 
 ## 2.0b-89 (from 2.0b-88)
 
-The functions, their signatures and the ABI are the same.
+`struct _HttpRequest` changes: build the applications again.
 
+- **The files and the values of a request are counted with an `unsigned int`:** `n_files` and `n_values` of `HttpRequest`,
+  and what `http_request_get_n_files ()` and `http_request_get_n_values ()` return. A binding of another language has to
+  declare the new type of both functions.
 - **The type of a request is compared without case and without its parameters:** `http_request_get_content_type ()`,
   `http_request_content_type_is_json ()`, `http_content_type_with_mime ()` and `http_content_type_is_json ()` find
   `application/json; charset=utf-8`, `Application/JSON` and `text/html`. Before, only the exact value of the table was

@@ -184,9 +184,9 @@ struct _HttpRequest {
 	ListElement *next_part;
 
 	/** @brief The parts that are files. */
-	u8 n_files;
+	unsigned int n_files;
 	/** @brief The parts that are values. */
-	u8 n_values;
+	unsigned int n_values;
 
 	/** @brief The length that the directory of its uploads needed, see http_request_set_dirname (). */
 	int dirname_len;
@@ -622,7 +622,7 @@ CERVER_EXPORT const MultiPart *http_request_get_current_mpart (
  * @param[in] http_request the request
  * @return the files
  */
-CERVER_EXPORT u8 http_request_get_n_files (
+CERVER_EXPORT unsigned int http_request_get_n_files (
 	const HttpRequest *http_request
 );
 
@@ -632,7 +632,7 @@ CERVER_EXPORT u8 http_request_get_n_files (
  * @param[in] http_request the request
  * @return the values
  */
-CERVER_EXPORT u8 http_request_get_n_values (
+CERVER_EXPORT unsigned int http_request_get_n_values (
 	const HttpRequest *http_request
 );
 
