@@ -198,6 +198,21 @@ CERVER_EXPORT void http_request_client_set_redirects (HttpRequestClient *client,
 CERVER_EXPORT void http_request_client_set_max_body_size (HttpRequestClient *client, const size_t max_body_size);
 
 /**
+ * @brief Sets whether a client takes as complete a response that ends with a connection of TLS that its server
+ * closed without a close_notify.
+ *
+ * Only the body of a response without Content-Length nor chunks ends with its connection. With TLS the close_notify
+ * tells that the server sent all of it: without one nothing tells that the body is whole, and the request fails with
+ * `HTTP_REQUEST_CLIENT_ERROR_RECEIVE`. Some servers never send it. A connection that failed never ends a response.
+ *
+ * @param[in,out] client the client
+ * @param[in] tolerated true takes the response as complete; false, the default, fails the request
+ * @note It is set before the client sends its requests, like its other settings.
+ * @since 2.1b-35
+ */
+CERVER_EXPORT void http_request_client_set_unclean_close (HttpRequestClient *client, const bool tolerated);
+
+/**
  * @brief Sets how a client uses HTTP/2.
  *
  * @param[in,out] client the client

@@ -966,6 +966,7 @@ ssize_t tls_connection_receive (
 			if (!received) {
 				(void) pthread_mutex_lock (&connection->mutex);
 				connection->received_close = true;
+				connection->truncated = true;
 				(void) pthread_mutex_unlock (&connection->mutex);
 
 				retval = 0;
@@ -979,6 +980,16 @@ ssize_t tls_connection_receive (
 	}
 
 	return retval;
+
+}
+
+bool tls_connection_is_truncated (TlsConnection *connection) {
+
+	(void) pthread_mutex_lock (&connection->mutex);
+	const bool truncated = connection->truncated;
+	(void) pthread_mutex_unlock (&connection->mutex);
+
+	return truncated;
 
 }
 

@@ -179,12 +179,15 @@ static int http_request_client_on_end (void *data) {
 
 }
 
-// a response that ends with its connection is complete at its end
+// a response that ends with its connection is complete at its end, when its server ended the connection whole:
+// the one of a connection that failed is not, nor the one of a connection of TLS that ended without its
+// close_notify, that nothing tells whole, unless its client takes it
 static void http_request_client_response_ended (
-	HttpRequestClientReader *reader, HttpRequestClientResponse *response, const HttpRequestClientError error
+	HttpRequestClientReader *reader, HttpRequestClientResponse *response,
+	const HttpRequestClientError error, const bool whole
 ) {
 
-	if (!response->complete && (error == HTTP_REQUEST_CLIENT_ERROR_RECEIVE)) {
+	if (!response->complete && whole) {
 		(void) http_request_client_reader_finish (reader);
 	}
 
@@ -195,7 +198,7 @@ static void http_request_client_response_ended (
 // reads the response until it is complete, it fails or its connection ends
 // returns true when the connection can take another request
 static bool http_request_client_response_read (
-	HttpRequestClientConnection *connection, HttpRequestClientReader *reader,
+	const HttpRequestClient *client, HttpRequestClientConnection *connection, HttpRequestClientReader *reader,
 	HttpRequestClientResponse *response, const struct timespec *deadline
 ) {
 
@@ -206,10 +209,16 @@ static bool http_request_client_response_read (
 	bool reading = true;
 	while (reading && !response->complete) {
 		HttpRequestClientError error = HTTP_REQUEST_CLIENT_ERROR_NONE;
-		const size_t read = http_request_client_connection_read (connection, buffer, sizeof (buffer), deadline, &error);
+		bool ended = false;
+		const size_t read = http_request_client_connection_read (
+			connection, buffer, sizeof (buffer), deadline, &error, &ended
+		);
 
 		if (!read) {
-			http_request_client_response_ended (reader, response, error);
+			const bool whole = ended
+				&& (client->unclean_close || !http_request_client_connection_is_truncated (connection));
+
+			http_request_client_response_ended (reader, response, error, whole);
 			reading = false;
 			usable = false;
 		}
@@ -264,7 +273,7 @@ bool http_request_client_exchange (
 	}
 
 	// a body that ended with its connection leaves nothing to use again
-	else usable = http_request_client_response_read (connection, reader, response, deadline);
+	else usable = http_request_client_response_read (client, connection, reader, response, deadline);
 
 	http_request_client_reader_delete (reader);
 

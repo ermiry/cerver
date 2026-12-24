@@ -599,7 +599,9 @@ static u8 http_request_client_http2_pump (
 	u8 buffer[HTTP_REQUEST_CLIENT_BUFFER_SIZE];
 
 	HttpRequestClientError error = HTTP_REQUEST_CLIENT_ERROR_NONE;
-	const size_t read = http_request_client_connection_read (connection, buffer, sizeof (buffer), deadline, &error);
+	const size_t read = http_request_client_connection_read (
+		connection, buffer, sizeof (buffer), deadline, &error, NULL
+	);
 
 	if (!read) {
 		if (response->error == HTTP_REQUEST_CLIENT_ERROR_NONE) response->error = error;

@@ -234,6 +234,8 @@ struct _TlsConnection {
 	bool established;
 	/** @internal @brief The peer sent its close_notify or closed the socket. */
 	bool received_close;
+	/** @internal @brief The peer closed the socket without its close_notify: what it sent may not be whole. */
+	bool truncated;
 	/** @internal @brief The close_notify was written. */
 	bool sent_close;
 	/** @internal @brief The session failed, nothing more can be read or sent. */
@@ -507,6 +509,16 @@ CERVER_HIDDEN void tls_connection_handshake_expired (TlsConnection *connection);
 CERVER_HIDDEN ssize_t tls_connection_receive (
 	TlsConnection *connection, void *buffer, const size_t size, const int flags
 );
+
+/**
+ * @internal
+ * @brief Returns whether the peer closed the socket without its close_notify: tls_connection_receive () returned 0
+ * for it like for an orderly close, but nothing tells that what the peer sent is whole.
+ *
+ * @param[in] connection the connection
+ * @return true when the stream ended without a close_notify
+ */
+CERVER_HIDDEN bool tls_connection_is_truncated (TlsConnection *connection);
 
 /**
  * @internal
