@@ -86,6 +86,9 @@
 // what a receive counts in the first request of its connection
 #define REMOTE_FIRST_REQUEST				1
 
+// what a handler reads of a body each time, less than the body of the tests
+#define REMOTE_PIECE_SIZE					(1 << 2)
+
 #define REMOTE_URL_SIZE						(1 << 7)
 #define REMOTE_HEADER_SIZE					(1 << 7)
 #define REMOTE_REQUEST_SIZE					(1 << 9)
@@ -100,6 +103,9 @@ static const char *remote_good_token = "good";
 static const char *remote_bad_token = "bad";
 
 static const char *remote_body = "{\"user\": \"test\"}";
+
+// the requests whose handler read their body by pieces
+static unsigned int remote_pieces_handled = 0;
 
 static u16 remote_port = REMOTE_PORT_BASE;
 
@@ -262,6 +268,25 @@ static void remote_open (const HttpReceive *receive, const HttpRequest *request)
 
 }
 
+// reads the body of its request by pieces, 400 without the whole one
+static void remote_pieces (const HttpReceive *receive, const HttpRequest *request) {
+
+	(void) __atomic_add_fetch (&remote_pieces_handled, 1, __ATOMIC_SEQ_CST);
+
+	char body[REMOTE_REQUEST_SIZE] = { 0 };
+	size_t length = 0;
+
+	ssize_t bytes = 0;
+	while ((bytes = http_request_body_read ((HttpRequest *) request, body + length, REMOTE_PIECE_SIZE)) > 0) {
+		length += (size_t) bytes;
+	}
+
+	const bool whole = http_request_body_is_streaming (request) && !bytes && !strcmp (body, remote_body);
+
+	(void) http_response_json_msg_send (receive, whole ? HTTP_STATUS_OK : HTTP_STATUS_BAD_REQUEST, "pieces");
+
+}
+
 static void remote_sleep (const unsigned int milliseconds) {
 
 	(void) usleep ((useconds_t) (test_milliseconds (milliseconds) * REMOTE_MICROSECONDS_PER_MILLISECOND));
@@ -362,6 +387,9 @@ static void remote_cerver_prepare (RemoteServer *server, const CerverHandlerType
 	(void) http_group_get (secret, "timeout", remote_secret);
 	(void) http_group_get (secret, "tight", remote_secret);
 	(void) http_group_get (secret, "down", remote_secret);
+
+	HttpEndpoint *pieces = http_group_post (secret, "pieces", remote_pieces);
+	http_endpoint_set_body_streaming (pieces, true);
 
 	HttpGroup *ignored = http_cerver_group_create (http_cerver, "ignored");
 	http_group_set_auth (ignored, HTTP_ROUTE_AUTH_TYPE_CUSTOM);
@@ -514,6 +542,36 @@ static void remote_check_continue (const u16 port) {
 
 }
 
+// a handler that reads its body by pieces runs with the answer of the authentication, before the body is whole;
+// without a good answer it does not run
+static void remote_check_pieces (const u16 port) {
+
+	(void) __atomic_store_n (&remote_pieces_handled, 0, __ATOMIC_SEQ_CST);
+
+	test_check_unsigned_eq (remote_status (port, "POST", "/secret/pieces", remote_bad_token, remote_body), 401, NULL);
+	test_check_unsigned_eq (__atomic_load_n (&remote_pieces_handled, __ATOMIC_SEQ_CST), 0, NULL);
+
+	const int fd = remote_connect (port);
+	const size_t half = strlen (remote_body) / 2;
+
+	char request[REMOTE_REQUEST_SIZE];
+	const int length = snprintf (
+		request, sizeof (request),
+		"POST /secret/pieces HTTP/1.1\r\nHost: localhost\r\nAuthorization: %s\r\nContent-Length: %zu\r\n\r\n%.*s",
+		remote_good_token, strlen (remote_body), (int) half, remote_body
+	);
+	test_check_int_eq ((int) send (fd, request, (size_t) length, MSG_NOSIGNAL), length, NULL);
+
+	test_check_unsigned_eq (test_wait_counter (&remote_pieces_handled, 1, TEST_WAIT_SECONDS), 1, NULL);
+
+	const size_t left = strlen (remote_body) - half;
+	test_check_int_eq ((int) send (fd, remote_body + half, left, MSG_NOSIGNAL), (int) left, NULL);
+	test_check_unsigned_eq (remote_read (fd), 200, NULL);
+
+	(void) close (fd);
+
+}
+
 // the timers of libcurl are deadlines of the loop: a fast service answers long before a tick of the wheel of the loop
 static void remote_check_latency (const u16 port) {
 
@@ -613,6 +671,7 @@ static void remote_check_model (const CerverHandlerType type) {
 	);
 
 	remote_check_continue (server.port);
+	remote_check_pieces (server.port);
 
 	// a cerver with threads does not keep its connections by default
 	if (type == CERVER_HANDLER_TYPE_EVENTS) {

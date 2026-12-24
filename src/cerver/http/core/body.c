@@ -207,6 +207,9 @@ static int http_receive_source_receive (HttpReceive *http_receive, const struct 
 	HttpReceiveSource *source = &http_receive->source;
 	CerverReceive *cr = http_receive->cr;
 
+	// a thread of the pool that had no memory for its buffer: a receive without space looks like a client that left
+	if (!source->size) return ENOMEM;
+
 	int error = http_receive_source_wait (http_receive, deadline);
 	if (error) return error;
 

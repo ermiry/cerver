@@ -41,6 +41,14 @@ struct EventLoop;
 /** @internal @brief The most bytes of the short responses of cerver that a connection keeps to be written. */
 #define HTTP_CONNECTION_OUTPUT_MAX_SIZE				(1 << 16)
 
+/**
+ * @internal
+ * @brief The bytes that a handler that reads the body of its request by pieces receives at once.
+ *
+ * @since 2.1b-34
+ */
+#define HTTP_CONNECTION_BODY_BUFFER_SIZE			(1 << 14)
+
 /** @internal @brief The milliseconds in a second, the timeouts of a connection are deadlines in milliseconds. */
 #define HTTP_CONNECTION_MILLISECONDS_PER_SECOND		1000
 
@@ -160,7 +168,15 @@ typedef enum HttpConnectionOutcome {
 	 *
 	 * @since 2.1b-24
 	 */
-	HTTP_CONNECTION_OUTCOME_REMOTE			= 9
+	HTTP_CONNECTION_OUTCOME_REMOTE			= 9,
+	/**
+	 * @internal
+	 * @brief Its request was handled, logged and released before its body was read to its end: the loop reads what
+	 * its client still sends for a short time, and closes it.
+	 *
+	 * @since 2.1b-34
+	 */
+	HTTP_CONNECTION_OUTCOME_UNREAD			= 10
 
 } HttpConnectionOutcome;
 
@@ -176,7 +192,14 @@ typedef enum HttpConnectionNext {
 	/** @internal @brief Keep reading its request (a "100 Continue" was written). */
 	HTTP_CONNECTION_NEXT_READ				= 3,
 	/** @internal @brief Keep it for its next request: the loop answered its complete request. */
-	HTTP_CONNECTION_NEXT_KEEP				= 4
+	HTTP_CONNECTION_NEXT_KEEP				= 4,
+	/**
+	 * @internal
+	 * @brief Give its request to the pool with its headers: its handler reads its body by pieces.
+	 *
+	 * @since 2.1b-34
+	 */
+	HTTP_CONNECTION_NEXT_DISPATCH			= 5
 
 } HttpConnectionNext;
 
@@ -271,6 +294,14 @@ struct HttpConnection {
 
 	/** @internal @brief The bytes that were read from a connection that is closing. */
 	size_t drained;
+	/**
+	 * @internal
+	 * @brief It is closing because the handler of its last request did not read the body to its end: the request was
+	 * already logged and released, and the connection does not count as an idle one.
+	 *
+	 * @since 2.1b-34
+	 */
+	bool unread;
 
 	/**
 	 * @internal

@@ -518,11 +518,12 @@ CERVER_EXPORT void http_endpoint_set_max_body_size (
  * the body with http_request_body_read () while it arrives: the body is never kept whole, so it can be larger
  * than the memory, and its client only sends as fast as the handler reads. The max body size of the endpoint is
  * the limit of what the handler can read. The body of a streamed request is not parsed: http_request_get_body ()
- * returns NULL, and its parts and its values are not there.
+ * returns NULL, and its parts and its values are not there. The authentication of its endpoint runs before the body,
+ * also with http_endpoint_set_authentication_with_body ().
  *
- *
- * It applies to the requests of HTTP/2 and to the ones of HTTP/1.1 of a cerver whose connections have a thread;
- * in an event loop the requests of HTTP/1.1 keep their body like without it (http_request_body_is_streaming ()).
+ * It applies to the requests of HTTP/2 and of HTTP/1.1. The handler keeps its thread while it waits for its client,
+ * also in a cerver with event loops. A connection of HTTP/1.1 is closed after the response of a handler that did not
+ * read the body to its end.
  *
  * @param[in,out] endpoint the endpoint
  * @param[in] streaming true to read the body by pieces

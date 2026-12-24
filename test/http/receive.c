@@ -819,6 +819,8 @@ static void test_receive_groups_create (HttpCerver *http_cerver) {
 	HttpEndpoint *limited = http_group_post (v2, "limited", test_receive_echo_handler);
 	http_endpoint_set_max_body_size (limited, TEST_RECEIVE_ENDPOINT_MAX_BODY);
 
+	http_endpoint_set_body_streaming (http_group_post (v2, "unread", test_receive_render_handler), true);
+
 	// a request without an upgrade goes to its handler
 	HttpEndpoint *socket = http_group_get (v2, "socket", test_receive_echo_handler);
 	http_endpoint_set_web_socket_handlers (socket, &test_receive_web_socket_handlers);
@@ -5597,6 +5599,8 @@ static void test_receive_loop_kept_timeout (Cerver *cerver) {
 	test_check_unsigned_eq (event_loop_idle (receive_loop), 1, NULL);
 	test_receive_kept_expect_open (client_fd);
 
+	const u64 idle_closed = event_loop_idle_closed_total (receive_loop);
+
 	// the loop checks its idle connections every few milliseconds, with a timer that expires
 	// at most a tick after its deadline
 	manual_clock += 1 + EVENT_LOOP_IDLE_SWEEP + EVENT_WHEEL_TICK;
@@ -5612,6 +5616,43 @@ static void test_receive_loop_kept_timeout (Cerver *cerver) {
 	(void) event_loop_step (receive_loop, 0);
 
 	test_check_unsigned_eq (event_loop_connections (receive_loop), 0, NULL);
+	test_check_unsigned_eq (event_loop_idle_closed_total (receive_loop), idle_closed + 1, NULL);
+
+	test_receive_kept_end (cerver);
+
+}
+
+// the handler answers before it reads the body of its request: its connection is closed, but it was never idle
+static void test_receive_loop_kept_unread (Cerver *cerver) {
+
+	current_case = "loop: a connection whose body was not read";
+	current_mode = "whole";
+
+	test_receive_kept_start (cerver, TEST_RECEIVE_MANUAL_JOBS);
+
+	const u64 idle_closed = event_loop_idle_closed_total (receive_loop);
+
+	const char *render = manual_request;
+	manual_request = "POST /v2/unread HTTP/1.1\r\nHost: localhost:8080\r\nContent-Length: 50\r\n\r\nshort";
+
+	int server_fd = -1;
+	const int client_fd = test_receive_manual_client (&server_fd);
+
+	manual_request = render;
+
+	test_receive_manual_work (0);
+	(void) event_loop_step (receive_loop, 0);
+
+	test_receive_manual_response (client_fd, "200");
+
+	// the client left after its response, and the loop did not see it yet
+	test_check_unsigned_eq (event_loop_connections (receive_loop), 1, NULL);
+	test_check_unsigned_eq (event_loop_idle (receive_loop), 0, NULL);
+
+	(void) event_loop_step (receive_loop, 0);
+
+	test_check_unsigned_eq (event_loop_connections (receive_loop), 0, NULL);
+	test_check_unsigned_eq (event_loop_idle_closed_total (receive_loop), idle_closed, NULL);
 
 	test_receive_kept_end (cerver);
 
@@ -5942,6 +5983,8 @@ static void test_receive_loop_kept_stop (Cerver *cerver) {
 
 	test_check_unsigned_eq (event_loop_idle (receive_loop), 1, NULL);
 
+	const u64 idle_closed = event_loop_idle_closed_total (receive_loop);
+
 	event_loop_stop (receive_loop, false);
 	(void) event_loop_step (receive_loop, 0);
 
@@ -5952,6 +5995,7 @@ static void test_receive_loop_kept_stop (Cerver *cerver) {
 	(void) event_loop_step (receive_loop, 0);
 
 	test_check_unsigned_eq (event_loop_connections (receive_loop), 1, NULL);
+	test_check_unsigned_eq (event_loop_idle_closed_total (receive_loop), idle_closed + 1, NULL);
 
 	// its response is complete, and its connection is closed when it comes back
 	test_receive_manual_work (1);
@@ -6962,6 +7006,7 @@ static void test_receive_loop_kept (Cerver *cerver) {
 
 	test_receive_loop_kept_idle (cerver);
 	test_receive_loop_kept_timeout (cerver);
+	test_receive_loop_kept_unread (cerver);
 	test_receive_loop_late (cerver);
 	test_receive_loop_late_batch (cerver);
 	test_receive_loop_late_slow (cerver);

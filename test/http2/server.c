@@ -292,8 +292,6 @@ static const char *server_test_http1_pieces_chunked = {
 };
 static const char *server_test_http1_pieces_plain = { "5|560|0|0|1" };
 static const char *server_test_http1_pieces_trailer = { "5|560|0|1|1" };
-static const char *server_test_http1_whole_plain = { "5|560|1|0|0" };
-static const char *server_test_http1_whole_trailer = { "5|560|1|1|0" };
 
 // the body of a request of HTTP/1.1 that arrives after its headers, in several pieces, larger than the buffer
 // of its reader and than what a connection receives at once
@@ -4738,22 +4736,16 @@ static void test_server_body_drain (void) {
 	http2_client_close (&client);
 	server_test_check_fds (server);
 
-	unsigned int failed = 1;
+	server = server_test_drain_start ();
 
-	// an event loop gives the body of a request of HTTP/1.1 whole
-	if (server_test_handler_type != CERVER_HANDLER_TYPE_EVENTS) {
-		server = server_test_drain_start ();
+	const int fd = raw_connect (server->port);
+	raw_send (fd, server_test_http1_unfinished, strlen (server_test_http1_unfinished));
+	test_check_unsigned_eq (test_wait_counter (&server_pieces_reading, 2, TEST_WAIT_SECONDS), 2, NULL);
 
-		const int fd = raw_connect (server->port);
-		raw_send (fd, server_test_http1_unfinished, strlen (server_test_http1_unfinished));
-		test_check_unsigned_eq (test_wait_counter (&server_pieces_reading, 2, TEST_WAIT_SECONDS), 2, NULL);
+	server_test_drain_end (server, 2);
 
-		failed += 1;
-		server_test_drain_end (server, failed);
-
-		(void) close (fd);
-		server_test_check_fds (server);
-	}
+	(void) close (fd);
+	server_test_check_fds (server);
 
 	// and the handler of a response that waits for the window of its stream, that its client does not open
 	server = server_test_drain_start ();
@@ -4761,7 +4753,7 @@ static void test_server_body_drain (void) {
 	server_test_cut_connect (&client, server);
 	server_test_cut_request (&client, 1, server_test_cut_paths[0]);
 
-	server_test_drain_end (server, failed);
+	server_test_drain_end (server, 2);
 
 	http2_client_close (&client);
 	server_test_check_fds (server);
@@ -4934,9 +4926,6 @@ static void server_test_http1_trailers_check (const u16 port) {
 // limit of its endpoint; and a handler that answers before the end of the body, that closes its connection
 static void test_server_body_pieces_http1 (void) {
 
-	// an event loop gives the body whole
-	if (server_test_handler_type == CERVER_HANDLER_TYPE_EVENTS) return;
-
 	// a cerver whose connections have a thread only keeps them when it is told to
 	ServerTest *server = server_test_create (NULL, NULL);
 	http_cerver_set_keep_alive (server->http_cerver, true);
@@ -5053,16 +5042,9 @@ static void test_server_body_pieces (void) {
 	http2_client_close (&client);
 
 	// the body of a request of HTTP/1.1, with its length and in chunks with a trailer
-	// an event loop gives it whole, in memory
-	const bool events = (server_test_handler_type == CERVER_HANDLER_TYPE_EVENTS);
+	server_test_check_http1_pieces (server->port, server_test_http1_pieces_length, server_test_http1_pieces_plain);
 
-	server_test_check_http1_pieces (
-		server->port, server_test_http1_pieces_length, events ? server_test_http1_whole_plain : server_test_http1_pieces_plain
-	);
-
-	server_test_check_http1_pieces (
-		server->port, server_test_http1_pieces_chunked, events ? server_test_http1_whole_trailer : server_test_http1_pieces_trailer
-	);
+	server_test_check_http1_pieces (server->port, server_test_http1_pieces_chunked, server_test_http1_pieces_trailer);
 
 	server_test_stop (server);
 

@@ -3,6 +3,21 @@
 The changes of each version that can break code, binaries or peers built with the version before it, the newest first.
 Unlike `CHANGELOG.md`, which only has the current version, every entry stays here.
 
+## 2.1b-34 (from 2.1b-33)
+
+The bodies of the requests of HTTP/1.1 that are read by pieces, in the event loops (`roadmap.md` §4.9.11). What
+changes for code of the 2.1b-33:
+
+- **The setting of `http_endpoint_set_body_streaming ()` is not ignored in an event loop anymore** for the requests of
+  HTTP/1.1: the handler of such an endpoint runs when the headers of its request are complete,
+  `http_request_body_is_streaming ()` is true and `http_request_body_read ()` receives the body from its client. A
+  handler that used the whole body of the request (`HttpRequest::body`) when it was not streamed has none in it, like
+  the authentication of an endpoint that also has `http_endpoint_set_authentication_with_body ()`.
+- **Such a handler keeps its thread of the pool while its client sends**, up to the request timeout in each read, as in
+  HTTP/2 and in a cerver whose connections have a thread. The endpoints with slow uploads go in a pool of their own.
+- **A connection whose handler did not read the body to its end is closed after the response**, that says it
+  (`Connection: close`).
+
 ## 2.1b-33 (from 2.1b-32)
 
 The last part of F9b (`roadmap.md` §4.9.3): the priorities of the responses (RFC 9218), a shutdown of HTTP/2 that does

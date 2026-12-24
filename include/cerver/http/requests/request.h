@@ -445,7 +445,8 @@ CERVER_EXPORT bool http_request_body_is_streaming (
  * body is not streamed or a NULL argument, ETIMEDOUT when no bytes arrived in time, ECONNRESET for a client that
  * left or reset its request, EFBIG for a body over the max body size of its endpoint, EBADMSG for a body that is
  * not valid (it does not match its Content-Length, or its chunks are not valid), ECANCELED when its cerver stopped
- * and the time that it gave to its connections to end (cerver_set_drain_timeout ()) is over
+ * and the time that it gave to its connections to end (cerver_set_drain_timeout ()) is over,
+ * ENOMEM without memory to receive it
  * @threadsafety Only the thread that handles the request reads its body.
  * @since 2.1b-31
  */

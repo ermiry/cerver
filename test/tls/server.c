@@ -116,6 +116,9 @@
 
 #define SERVER_BODY_SIZE					(1 << 10)
 
+// a body of several records of TLS, and what its handler reads each time: not a divisor of a record
+#define SERVER_PIECES_SIZE					(1 << 18)
+
 // a body in one record that arrives byte by byte, the milliseconds between them, and the ones of the timeout of its
 // request: all the record takes several times that timeout
 #define SERVER_DRIP_BODY					"0123456789012345678901234567890123456789012345678901234567890123"
@@ -1051,6 +1054,134 @@ static void test_server_large (const TestCertificates *certificates, const bool 
 
 }
 
+static void server_drip_send (const RawTls *raw, const unsigned char *bytes, const size_t length) {
+
+	test_check_true (send (SSL_get_fd (raw->ssl), bytes, length, MSG_NOSIGNAL) == (ssize_t) length);
+
+}
+
+// sends the head of a request, and gives the record of its body without sending it
+static size_t server_drip_start (RawTls *raw, unsigned char *record, const size_t size) {
+
+	static const char *head = { "POST /pieces HTTP/1.1\r\nHost: localhost\r\nContent-Length: 64\r\n\r\n" };
+
+	size_t written = 0;
+	test_check_int_eq (SSL_write_ex (raw->ssl, head, strlen (head), &written), 1, NULL);
+
+	BIO *output = BIO_new (BIO_s_mem ());
+	test_check_ptr (output);
+	SSL_set0_wbio (raw->ssl, output);
+
+	test_check_int_eq (SSL_write_ex (raw->ssl, SERVER_DRIP_BODY, strlen (SERVER_DRIP_BODY), &written), 1, NULL);
+
+	const int length = BIO_read (output, record, (int) size);
+	test_check_int_gt (length, (int) strlen (SERVER_DRIP_BODY));
+
+	return (size_t) length;
+
+}
+
+static void server_drip_tickets (const RawTls *raw) {
+
+	const int fd = SSL_get_fd (raw->ssl);
+	const int flags = fcntl (fd, F_GETFL);
+
+	(void) fcntl (fd, F_SETFL, flags | O_NONBLOCK);
+
+	char peeked = 0;
+	test_check_int_eq (SSL_peek (raw->ssl, &peeked, 1), -1, NULL);
+	ERR_clear_error ();
+
+	(void) fcntl (fd, F_SETFL, flags);
+
+}
+
+// a record of the body that arrives in two parts is waited for, and one whose bytes do not end has the time of a read
+static void test_server_pieces_record (const TestCertificates *certificates) {
+
+	TlsServer *server = (TlsServer *) calloc (1, sizeof (TlsServer));
+	test_check_ptr (server);
+
+	server->port = server_port++;
+	server->cerver = server_create (server->port, server_settings (certificates));
+	http_cerver_set_request_timeout_milliseconds ((HttpCerver *) server->cerver->cerver_data, test_milliseconds (SERVER_DRIP_TIMEOUT));
+
+	test_check_int_eq (pthread_create (&server->thread, NULL, server_thread, server), 0, NULL);
+	server_wait_listen (server->port);
+
+	const RawTlsOptions options = server_options (certificates);
+
+	unsigned char record[SERVER_DRIP_RECORD_SIZE];
+	char body[SERVER_BODY_SIZE] = { 0 };
+
+	RawTls *raw = raw_tls_connect (server->port, &options);
+	size_t length = server_drip_start (raw, record, sizeof (record));
+
+	server_drip_send (raw, record, length / 2);
+	(void) usleep ((useconds_t) (test_milliseconds (SERVER_DRIP_MILLISECONDS) * SERVER_MICROSECONDS_PER_MILLISECOND));
+	server_drip_send (raw, record + (length / 2), length - (length / 2));
+
+	test_check_unsigned_eq (raw_tls_response (raw, body, sizeof (body)), HTTP_STATUS_OK, NULL);
+	test_check_ptr (strstr (body, "pieces 64"));
+	raw_tls_close (raw);
+
+	raw = raw_tls_connect (server->port, &options);
+	length = server_drip_start (raw, record, sizeof (record));
+
+	// the last byte is never sent
+	struct pollfd descriptor = { SSL_get_fd (raw->ssl), POLLIN, 0 };
+
+	// the tickets of the session are read now: after them, only the response makes the socket readable
+	(void) poll (&descriptor, 1, (int) test_milliseconds (SERVER_DRIP_MILLISECONDS));
+	server_drip_tickets (raw);
+
+	bool answered = false;
+	for (size_t index = 0; (index < (length - 1)) && !answered; index++) {
+		server_drip_send (raw, record + index, 1);
+
+		answered = (poll (&descriptor, 1, (int) test_milliseconds (SERVER_DRIP_MILLISECONDS)) > 0);
+	}
+
+	test_check_true (answered);
+	test_check_unsigned_eq (raw_tls_response (raw, body, sizeof (body)), HTTP_STATUS_BAD_REQUEST, NULL);
+	raw_tls_close (raw);
+
+	server_stop (server);
+
+}
+
+// a handler reads the body of its request by pieces over TLS, and the connection is kept for the next one
+static void test_server_pieces (const TestCertificates *certificates) {
+
+	TlsServer *server = server_start_kept (server_settings (certificates), true);
+
+	char *request = (char *) calloc (SERVER_PIECES_SIZE + SERVER_BODY_SIZE, sizeof (char));
+	test_check_ptr (request);
+
+	const int head = snprintf (
+		request, SERVER_BODY_SIZE, "POST /pieces HTTP/1.1\r\nHost: localhost\r\nContent-Length: %d\r\n\r\n", SERVER_PIECES_SIZE
+	);
+	(void) memset (request + head, 'a', SERVER_PIECES_SIZE);
+
+	char expected[SERVER_BODY_SIZE];
+	(void) snprintf (expected, sizeof (expected), "pieces %d", SERVER_PIECES_SIZE);
+
+	const RawTlsOptions options = server_options (certificates);
+	RawTls *raw = raw_tls_connect (server->port, &options);
+
+	for (unsigned int index = 0; index < 2; index++) {
+		char body[SERVER_BODY_SIZE] = { 0 };
+		test_check_unsigned_eq (raw_tls_request (raw, request, body, sizeof (body)), HTTP_STATUS_OK, NULL);
+		test_check_ptr (strstr (body, expected));
+	}
+
+	raw_tls_close (raw);
+	free (request);
+
+	server_stop (server);
+
+}
+
 static void test_server_close_notify (const TestCertificates *certificates) {
 
 	TlsServer *server = server_start (server_settings (certificates));
@@ -1369,102 +1500,6 @@ static void test_server_flush_mark (const TestCertificates *certificates) {
 static double server_records_limit (void) {
 
 	return test_wait_now () + (double) (TEST_WAIT_SECONDS * test_time_scale ());
-
-}
-
-static void server_drip_send (const RawTls *raw, const unsigned char *bytes, const size_t length) {
-
-	test_check_true (send (SSL_get_fd (raw->ssl), bytes, length, MSG_NOSIGNAL) == (ssize_t) length);
-
-}
-
-// sends the head of a request, and gives the record of its body without sending it
-static size_t server_drip_start (RawTls *raw, unsigned char *record, const size_t size) {
-
-	static const char *head = { "POST /pieces HTTP/1.1\r\nHost: localhost\r\nContent-Length: 64\r\n\r\n" };
-
-	size_t written = 0;
-	test_check_int_eq (SSL_write_ex (raw->ssl, head, strlen (head), &written), 1, NULL);
-
-	BIO *output = BIO_new (BIO_s_mem ());
-	test_check_ptr (output);
-	SSL_set0_wbio (raw->ssl, output);
-
-	test_check_int_eq (SSL_write_ex (raw->ssl, SERVER_DRIP_BODY, strlen (SERVER_DRIP_BODY), &written), 1, NULL);
-
-	const int length = BIO_read (output, record, (int) size);
-	test_check_int_gt (length, (int) strlen (SERVER_DRIP_BODY));
-
-	return (size_t) length;
-
-}
-
-static void server_drip_tickets (const RawTls *raw) {
-
-	const int fd = SSL_get_fd (raw->ssl);
-	const int flags = fcntl (fd, F_GETFL);
-
-	(void) fcntl (fd, F_SETFL, flags | O_NONBLOCK);
-
-	char peeked = 0;
-	test_check_int_eq (SSL_peek (raw->ssl, &peeked, 1), -1, NULL);
-	ERR_clear_error ();
-
-	(void) fcntl (fd, F_SETFL, flags);
-
-}
-
-// a record of the body that arrives in two parts is waited for, and one whose bytes do not end has the time of a read
-static void test_server_pieces_record (const TestCertificates *certificates) {
-
-	TlsServer *server = (TlsServer *) calloc (1, sizeof (TlsServer));
-	test_check_ptr (server);
-
-	server->port = server_port++;
-	server->cerver = server_create (server->port, server_settings (certificates));
-	http_cerver_set_request_timeout_milliseconds ((HttpCerver *) server->cerver->cerver_data, test_milliseconds (SERVER_DRIP_TIMEOUT));
-
-	test_check_int_eq (pthread_create (&server->thread, NULL, server_thread, server), 0, NULL);
-	server_wait_listen (server->port);
-
-	const RawTlsOptions options = server_options (certificates);
-
-	unsigned char record[SERVER_DRIP_RECORD_SIZE];
-	char body[SERVER_BODY_SIZE] = { 0 };
-
-	RawTls *raw = raw_tls_connect (server->port, &options);
-	size_t length = server_drip_start (raw, record, sizeof (record));
-
-	server_drip_send (raw, record, length / 2);
-	(void) usleep ((useconds_t) (test_milliseconds (SERVER_DRIP_MILLISECONDS) * SERVER_MICROSECONDS_PER_MILLISECOND));
-	server_drip_send (raw, record + (length / 2), length - (length / 2));
-
-	test_check_unsigned_eq (raw_tls_response (raw, body, sizeof (body)), HTTP_STATUS_OK, NULL);
-	test_check_ptr (strstr (body, "pieces 64"));
-	raw_tls_close (raw);
-
-	raw = raw_tls_connect (server->port, &options);
-	length = server_drip_start (raw, record, sizeof (record));
-
-	// the last byte is never sent
-	struct pollfd descriptor = { SSL_get_fd (raw->ssl), POLLIN, 0 };
-
-	// the tickets of the session are read now: after them, only the response makes the socket readable
-	(void) poll (&descriptor, 1, (int) test_milliseconds (SERVER_DRIP_MILLISECONDS));
-	server_drip_tickets (raw);
-
-	bool answered = false;
-	for (size_t index = 0; (index < (length - 1)) && !answered; index++) {
-		server_drip_send (raw, record + index, 1);
-
-		answered = (poll (&descriptor, 1, (int) test_milliseconds (SERVER_DRIP_MILLISECONDS)) > 0);
-	}
-
-	test_check_true (answered);
-	test_check_unsigned_eq (raw_tls_response (raw, body, sizeof (body)), HTTP_STATUS_BAD_REQUEST, NULL);
-	raw_tls_close (raw);
-
-	server_stop (server);
 
 }
 
@@ -2319,6 +2354,8 @@ static void server_tests (const TestCertificates *certificates) {
 	test_server_start_errors (certificates);
 	test_server_large (certificates, false);
 	test_server_large (certificates, true);
+	test_server_pieces (certificates);
+	test_server_pieces_record (certificates);
 	test_server_close_notify (certificates);
 	test_server_handshake_timeout (certificates);
 	test_server_burst (certificates);
@@ -2329,9 +2366,6 @@ static void server_tests (const TestCertificates *certificates) {
 
 	// an event loop stops accepting at its limit of connections, it never rejects one
 	if (server_handler_type == CERVER_HANDLER_TYPE_THREADS) test_server_full (certificates);
-
-	// the event loops read the whole body before the handler
-	if (server_handler_type == CERVER_HANDLER_TYPE_THREADS) test_server_pieces_record (certificates);
 
 	test_server_expiry_warning (certificates);
 	test_server_key_error (certificates);
