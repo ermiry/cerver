@@ -698,6 +698,9 @@ CERVER_EXPORT void cerver_set_receive_resync (
  * @param[in] delete_data releases the data in the teardown, NULL to release it with free ()
  * @warning A different data releases the one it replaces, with its delete or with free (), also the data of the
  * type of the cerver (a game, the files cerver); the same data again is kept.
+ * @note Set it before cerver_start (), and only in a CERVER_TYPE_CUSTOM: the other types use the data that
+ * cerver_create () made for them. A custom cerver handles the requests for files only when its data is a FileCerver
+ * and delete_data is file_cerver_delete ().
  */
 CERVER_EXPORT void cerver_set_cerver_data (
 	Cerver *cerver, void *data, Action delete_data

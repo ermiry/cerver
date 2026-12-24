@@ -127,8 +127,34 @@ static const char *requests_unsaved_upload = {
 	"--sweep--\r\n"
 };
 
+static const char *requests_unsaved_part_name = {
+	"POST /api/parts HTTP/1.1\r\n"
+	"Host: localhost\r\n"
+	"Content-Type: multipart/form-data; boundary=sweep\r\n"
+	"Content-Length: 110\r\n"
+	"\r\n"
+	"--sweep\r\n"
+	"Content-Disposition: form-data; name=\"" REQUESTS_UNSAVED_NAME "\"\r\n"
+	"\r\n"
+	"cerver\r\n"
+	"--sweep--\r\n"
+};
+
+static const char *requests_unsaved_part_filename = {
+	"POST /api/parts HTTP/1.1\r\n"
+	"Host: localhost\r\n"
+	"Content-Type: multipart/form-data; boundary=sweep\r\n"
+	"Content-Length: 127\r\n"
+	"\r\n"
+	"--sweep\r\n"
+	"Content-Disposition: form-data; name=\"file\"; filename=\"" REQUESTS_UNSAVED_NAME "\"\r\n"
+	"\r\n"
+	"cerver\r\n"
+	"--sweep--\r\n"
+};
+
 // the requests whose handlers check their values
-#define REQUESTS_HANDLED				4
+#define REQUESTS_HANDLED				6
 
 #define REQUESTS_UNSAVED_STATUS			"HTTP/1.1 500"
 
@@ -283,6 +309,19 @@ static void requests_form_handler (
 
 }
 
+// the request is only handled with all the attributes of its parts
+static void requests_parts_handler (
+	const HttpReceive *http_receive, const HttpRequest *request
+) {
+
+	(void) request;
+
+	requests_handled += 1;
+
+	(void) http_response_send (oki_doki, http_receive);
+
+}
+
 // the body is parsed and its value is answered
 static void requests_json_handler (
 	const HttpReceive *http_receive, const HttpRequest *request
@@ -321,6 +360,9 @@ static void requests_routes (HttpCerver *http_cerver) {
 
 	HttpEndpoint *upload = http_group_post (api, "upload", requests_ok_handler);
 	http_endpoint_set_modifier (upload, HTTP_ROUTE_MODIFIER_MULTI_PART);
+
+	HttpEndpoint *parts = http_group_post (api, "parts", requests_parts_handler);
+	http_endpoint_set_modifier (parts, HTTP_ROUTE_MODIFIER_MULTI_PART);
 
 	HttpEndpoint *private_endpoint = http_group_get (api, "private", requests_ok_handler);
 	http_endpoint_set_auth (private_endpoint, HTTP_ROUTE_AUTH_TYPE_BEARER);
@@ -510,11 +552,15 @@ void faults_tests_requests (void) {
 	requests_feed ((void *) requests_form);
 	requests_feed ((void *) requests_separators);
 	requests_feed ((void *) requests_empty_query);
+	requests_feed ((void *) requests_unsaved_part_name);
+	requests_feed ((void *) requests_unsaved_part_filename);
 	test_check_unsigned_eq (requests_handled, REQUESTS_HANDLED, "a request with all of its values was not handled");
 
 	requests_unsaved (requests_unsaved_query);
 	requests_unsaved (requests_unsaved_form);
 	requests_unsaved_files ();
+	requests_unsaved (requests_unsaved_part_name);
+	requests_unsaved (requests_unsaved_part_filename);
 	test_check_unsigned_eq (requests_handled, REQUESTS_HANDLED, "a request without one of its values was handled");
 
 	faults_sweep_path ("request query", requests_feed, (void *) requests_query);

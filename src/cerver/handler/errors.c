@@ -3,6 +3,8 @@
 #include <string.h>
 #include <time.h>
 
+#include <pthread.h>
+
 #include "cerver/types/string.h"
 #include "cerver/types/types.h"
 
@@ -15,7 +17,8 @@
 
 #include "cerver/threads/thread.h"
 
-u8 cerver_error_event_unregister (Cerver *cerver, const CerverErrorType error_type);
+// protects the error events of every cerver, no action and no delete of its arguments runs with it
+static pthread_mutex_t cerver_errors_mutex = PTHREAD_MUTEX_INITIALIZER;
 
 #pragma region types
 
@@ -72,7 +75,7 @@ void cerver_error_event_data_delete (CerverErrorEventData *error_event_data) {
 static CerverErrorEventData *cerver_error_event_data_create (
 	const Cerver *cerver,
 	const Client *client, const Connection *connection,
-	CerverErrorEvent *error,
+	const CerverErrorEvent *error,
 	const char *error_message
 ) {
 
@@ -137,6 +140,59 @@ static inline bool cerver_error_type_is_valid (const CerverErrorType error_type)
 
 }
 
+// changes the error event of a type, NULL for none
+// returns the one that it had, that its caller deletes
+static CerverErrorEvent *cerver_error_event_replace (
+	Cerver *cerver, const CerverErrorType error_type, CerverErrorEvent *error
+) {
+
+	(void) pthread_mutex_lock (&cerver_errors_mutex);
+
+	CerverErrorEvent *previous = cerver->errors[error_type];
+	__atomic_store_n (&cerver->errors[error_type], error, __ATOMIC_RELEASE);
+
+	(void) pthread_mutex_unlock (&cerver_errors_mutex);
+
+	return previous;
+
+}
+
+// copies the error event of a type for a trigger, with a reference to its arguments that the trigger releases,
+// so its action or another thread can change the error event while the trigger runs
+// an error event that is dropped after its trigger leaves the cerver here, a single trigger runs it
+// returns true when the type has an error event with an action
+static bool cerver_error_event_take (
+	Cerver *cerver, const CerverErrorType error_type, CerverErrorEvent *taken
+) {
+
+	CerverErrorEvent *dropped = NULL;
+
+	(void) pthread_mutex_lock (&cerver_errors_mutex);
+
+	CerverErrorEvent *error = cerver->errors[error_type];
+	const bool found = error && error->work;
+	if (found) {
+		*taken = *error;
+
+		// the one that is dropped gives its reference to the trigger
+		if (error->drop_after_trigger) {
+			dropped = error;
+			__atomic_store_n (&cerver->errors[error_type], NULL, __ATOMIC_RELEASE);
+		}
+
+		else {
+			(void) cerver_action_args_reference (taken->shared_args);
+		}
+	}
+
+	(void) pthread_mutex_unlock (&cerver_errors_mutex);
+
+	free (dropped);
+
+	return found;
+
+}
+
 // registers an action to be triggered when the specified error event occurs
 // if there is an existing action registered to an error event, it will be overrided
 // a newly allocated CerverErrorEventData structure will be passed to your method
@@ -169,10 +225,8 @@ u8 cerver_error_event_register (
 				return retval;
 			}
 
-			// search if there is an action already registred for that error and remove it
-			(void) cerver_error_event_unregister (cerver, error_type);
-
-			cerver->errors[error_type] = error;
+			// an action that was already registered for that error is removed
+			cerver_error_event_delete (cerver_error_event_replace (cerver, error_type, error));
 
 			retval = 0;
 		}
@@ -192,15 +246,50 @@ u8 cerver_error_event_unregister (
 	u8 retval = 1;
 
 	if (cerver && cerver_error_type_is_valid (error_type)) {
-		if (cerver->errors[error_type]) {
-			cerver_error_event_delete (cerver->errors[error_type]);
-			cerver->errors[error_type] = NULL;
+		CerverErrorEvent *error = cerver_error_event_replace (cerver, error_type, NULL);
+		if (error) {
+			cerver_error_event_delete (error);
 
 			retval = 0;
 		}
 	}
 
 	return retval;
+
+}
+
+// runs the action of an error event that was taken from its cerver
+static void cerver_error_event_run (
+	const CerverErrorEvent *error,
+	const Cerver *cerver,
+	const Client *client, const Connection *connection,
+	const char *error_message
+) {
+
+	CerverErrorEventData *error_event_data = cerver_error_event_data_create (
+		cerver, client, connection, error, error_message
+	);
+
+	// the error was dropped while its action can still run in its thread:
+	// the reference of this trigger is the last one to the arguments
+	if (error_event_data && error->drop_after_trigger) {
+		error_event_data->owns_action_args = true;
+	}
+
+	// the thread is counted, so the cerver teardown waits for it;
+	// a thread that could not be created leaves its data to be released here
+	if (error->create_thread) {
+		if (thread_group_create (
+			(ThreadGroup *) &cerver->event_threads,
+			error->work, error_event_data
+		)) {
+			cerver_error_event_data_delete (error_event_data);
+		}
+	}
+
+	else {
+		(void) error->work (error_event_data);
+	}
 
 }
 
@@ -213,39 +302,15 @@ void cerver_error_event_trigger (
 ) {
 
 	if (cerver && cerver_error_type_is_valid (error_type)) {
-		CerverErrorEvent *error = cerver->errors[error_type];
-		if (error) {
-			// trigger the action
-			if (error->work) {
-				CerverErrorEventData *error_event_data = cerver_error_event_data_create (
-					cerver, client, connection, error, error_message
-				);
+		// most of the types do not have an error event, they are not locked
+		CerverErrorEvent error;
+		if (
+			__atomic_load_n (&cerver->errors[error_type], __ATOMIC_ACQUIRE)
+			&& cerver_error_event_take ((Cerver *) cerver, error_type, &error)
+		) {
+			cerver_error_event_run (&error, cerver, client, connection, error_message);
 
-				// the error is dropped while its action can still run in its thread:
-				// the reference of this trigger is the last one to the arguments
-				if (error_event_data && error->drop_after_trigger) {
-					error_event_data->owns_action_args = true;
-				}
-
-				// the thread is counted, so the cerver teardown waits for it;
-				// a thread that could not be created leaves its data to be released here
-				if (error->create_thread) {
-					if (thread_group_create (
-						(ThreadGroup *) &cerver->event_threads,
-						error->work, error_event_data
-					)) {
-						cerver_error_event_data_delete (error_event_data);
-					}
-				}
-
-				else {
-					(void) error->work (error_event_data);
-				}
-
-				if (error->drop_after_trigger) {
-					(void) cerver_error_event_unregister ((Cerver *) cerver, error_type);
-				}
-			}
+			cerver_action_args_release (error.shared_args);
 		}
 	}
 

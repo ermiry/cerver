@@ -3,6 +3,20 @@
 The changes of each version that can break code, binaries or peers built with the version before it, the newest first.
 Unlike `CHANGELOG.md`, which only has the current version, every entry stays here.
 
+## 2.0b-87 (from 2.0b-86)
+
+The functions, their signatures and the ABI are the same.
+
+- **A `CERVER_TYPE_CUSTOM` handles the requests for files only with a `FileCerver`:** its data is a `FileCerver` that was
+  set with `cerver_set_cerver_data ()` and `file_cerver_delete ()`. With any other data, or without it, the request is
+  answered with `CERVER_ERROR_GET_FILE`, as in the types of cerver that do not have files.
+- **An event with `drop_after_trigger` is unregistered before its action runs,** also the error events: the action runs
+  once with any number of threads, and it can register another one for the same type, that is kept.
+- An action can unregister or replace its own event, and other threads can do it while it runs: its arguments are
+  deleted when the last trigger that uses them ends.
+- **A multipart request with an attribute that could not be allocated is answered with a 500,** and its handler does not
+  run. An attribute without a value, or with an empty one, is not an error.
+
 ## 2.0b-86 (from 2.0b-85)
 
 The functions, their signatures and the ABI are the same.
