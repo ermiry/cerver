@@ -41,6 +41,7 @@
 #include "cerver/http/core/recycle.h"
 #include "cerver/http/core/settings.h"
 #include "cerver/http/headers/fields.h"
+#include "cerver/http/http2/internal.h"
 #include "cerver/http/parser/parser.h"
 #include "cerver/http/requests/method.h"
 #include "cerver/http/requests/multipart.h"
@@ -210,6 +211,8 @@ HttpCerver *cerver_http_new (void) {
 
 		http_cerver->web_sockets = NULL;
 
+		http_cerver->http2 = NULL;
+
 		http_cerver->clients_open = false;
 		http_cerver->clients_sending = 0;
 
@@ -345,6 +348,8 @@ void cerver_http_delete (void *cerver_http_ptr) {
 		thread_mutex_delete (http_cerver->mutex);
 
 		cerver_http_web_socket_registry_delete (http_cerver->web_sockets);
+
+		http2_server_delete (http_cerver);
 
 		cerver_http_pools_delete (http_cerver);
 
