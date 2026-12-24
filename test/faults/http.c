@@ -3,11 +3,21 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include <sys/socket.h>
+#include <unistd.h>
+
 #include <cerver/types/string.h>
 
 #include <cerver/collections/dlist.h>
 
+#include <cerver/connection/connection.h>
+#include <cerver/connection/end.h>
+
+#include <cerver/core/cerver.h>
+#include <cerver/core/end.h>
 #include <cerver/core/listener.h>
+
+#include <cerver/handler/handler.h>
 
 #include <cerver/http/core/handler.h>
 #include <cerver/http/core/http.h>
@@ -15,6 +25,7 @@
 #include <cerver/http/core/public.h>
 #include <cerver/http/core/routes.h>
 #include <cerver/http/requests/request.h>
+#include <cerver/http/responses/response.h>
 #include <cerver/http/routes/tree.h>
 
 #include "../test.h"
@@ -124,6 +135,122 @@ static void faults_http_route_listeners (void) {
 
 }
 
+// the request of the faults of a receive: its path and its query, a header that must be unique and one that can repeat
+#define FAULTS_HTTP_REQUEST_CERVER		"faults-http-request"
+#define FAULTS_HTTP_REQUEST_PORT		7480
+#define FAULTS_HTTP_REQUEST_ROUTE		"faults"
+#define FAULTS_HTTP_REQUEST_QUERY		"first=1"
+#define FAULTS_HTTP_REQUEST				\
+	"GET /" FAULTS_HTTP_REQUEST_ROUTE "?" FAULTS_HTTP_REQUEST_QUERY " HTTP/1.1\r\n"	\
+	"Host: localhost\r\nAccept: text/plain\r\n\r\n"
+
+static const FaultsFunction faults_http_allocators[] = {
+	FAULTS_FUNCTION_MALLOC, FAULTS_FUNCTION_CALLOC, FAULTS_FUNCTION_REALLOC
+};
+
+#define FAULTS_HTTP_N_ALLOCATORS		(sizeof (faults_http_allocators) / sizeof (faults_http_allocators[0]))
+
+// the requests that their handler got whole, and the ones that came to it without a part of them
+static unsigned int faults_http_request_whole = 0;
+static unsigned int faults_http_request_partial = 0;
+
+static void faults_http_request_handler (
+	const HttpReceive *http_receive, const HttpRequest *request
+) {
+
+	const bool whole = request->url && request->query
+		&& !strcmp (request->query->str, FAULTS_HTTP_REQUEST_QUERY)
+		&& http_request_get_header (request, HTTP_HEADER_HOST)
+		&& http_request_get_header (request, HTTP_HEADER_ACCEPT);
+
+	if (whole) faults_http_request_whole += 1;
+	else faults_http_request_partial += 1;
+
+	(void) http_response_json_msg_send (http_receive, HTTP_STATUS_OK, FAULTS_HTTP_REQUEST_ROUTE);
+
+}
+
+// a request of HTTP/1.1 is parsed and handled with the allocation after the passed ones failing
+// returns true if that allocation was reached, and failed
+static bool faults_http_request_failed (
+	Cerver *cerver, const FaultsFunction function, const unsigned int passed
+) {
+
+	int fds[2] = { -1, -1 };
+	test_check_int_eq (socketpair (AF_UNIX, SOCK_STREAM, 0, fds), 0, NULL);
+
+	Connection *connection = connection_create_empty ();
+	test_check_ptr (connection);
+	connection->socket->sock_fd = fds[0];
+	connection->active = true;
+
+	CerverReceive cerver_receive;
+	(void) memset (&cerver_receive, 0, sizeof (CerverReceive));
+	cerver_receive.cerver = cerver;
+	cerver_receive.socket = connection->socket;
+	cerver_receive.connection = connection;
+
+	HttpReceive *http_receive = http_receive_create (&cerver_receive);
+	test_check_ptr (http_receive);
+
+	char *bytes = strdup (FAULTS_HTTP_REQUEST);
+	test_check_ptr (bytes);
+
+	const unsigned int before = faults_triggered (function);
+	faults_arm_after (function, true, FAULTS_ANY_SIZE, passed);
+	http_receive->handler (http_receive, (ssize_t) strlen (bytes), bytes);
+	faults_disarm (function);
+
+	const bool failed = (faults_triggered (function) != before);
+
+	free (bytes);
+
+	if (connection->socket->sock_fd != -1) connection_end (connection);
+
+	http_receive_delete (http_receive);
+
+	connection_delete (connection);
+
+	(void) close (fds[1]);
+
+	return failed;
+
+}
+
+// every allocation of a request of HTTP/1.1 fails once: a request that lost its url, its query or one of its headers
+// is never handled, it would be another one
+static void faults_http_request (void) {
+
+	Cerver *cerver = cerver_create_web (
+		FAULTS_HTTP_REQUEST_CERVER, FAULTS_HTTP_REQUEST_PORT, CERVER_DEFAULT_CONNECTION_QUEUE
+	);
+
+	test_check_ptr (cerver);
+
+	HttpCerver *http_cerver = (HttpCerver *) cerver->cerver_data;
+
+	HttpGroup *root = http_cerver_group_create (http_cerver, "");
+	test_check_ptr (http_group_get (root, FAULTS_HTTP_REQUEST_ROUTE, faults_http_request_handler));
+
+	test_check_unsigned_eq (http_cerver_init (http_cerver), 0, NULL);
+
+	faults_http_request_whole = 0;
+	faults_http_request_partial = 0;
+
+	for (size_t index = 0; index < FAULTS_HTTP_N_ALLOCATORS; index++) {
+		unsigned int passed = 0;
+		while (faults_http_request_failed (cerver, faults_http_allocators[index], passed)) passed++;
+	}
+
+	test_check_unsigned_gt (faults_http_request_whole, 0);
+	test_check_unsigned_eq (
+		faults_http_request_partial, 0, "a request was handled without a part of it that could not be saved"
+	);
+
+	test_check_unsigned_eq (cerver_teardown (cerver), 0, NULL);
+
+}
+
 void faults_tests_http (void) {
 
 	(void) printf ("Testing FAULTS http...\n");
@@ -133,6 +260,8 @@ void faults_tests_http (void) {
 	faults_http_static_path ();
 
 	faults_http_route_listeners ();
+
+	faults_http_request ();
 
 	(void) printf ("Done!\n");
 
