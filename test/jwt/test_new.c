@@ -6,6 +6,7 @@
 #include <time.h>
 
 #include <cerver/http/jwt/jwt.h>
+#include <cerver/http/jwt/key.h>
 
 #include "../test.h"
 #include "jwt.h"
@@ -96,6 +97,47 @@ static void test_jwt_dup_signed (void) {
 
 }
 
+// the copy of a token that was decoded with a JwtKey is not an unsigned one:
+// without its key none of them can be encoded
+static void test_jwt_dup_decoded_with_key (void) {
+
+	static const unsigned char secret[] = "012345678901234567890123456789XY";
+
+	JwtKey *key = jwt_key_create (JWT_ALG_HS256, JWT_KEY_TYPE_PRIVATE, secret, sizeof (secret) - 1, NULL);
+	test_check_ptr (key);
+
+	jwt_t *jwt = NULL;
+	test_check_int_eq (jwt_new (&jwt), 0, NULL);
+	test_check_int_eq (jwt_add_grant (jwt, "iss", "test"), 0, NULL);
+
+	char *token = jwt_encode_with_key (jwt, key);
+	test_check_ptr (token);
+	jwt_free (jwt);
+
+	jwt_t *decoded = NULL;
+	test_check_int_eq (jwt_decode_with_key (&decoded, token, strlen (token), key), 0, NULL);
+	test_check_int_eq (jwt_get_alg (decoded), JWT_ALG_HS256, NULL);
+
+	jwt_t *copy = jwt_dup (decoded);
+	test_check_ptr (copy);
+	test_check_int_eq (jwt_get_alg (copy), JWT_ALG_HS256, NULL);
+
+	test_check_null_ptr (jwt_encode_str (decoded));
+	test_check_null_ptr (jwt_encode_str (copy));
+
+	// with the key the copy is the same token
+	char *encoded = jwt_encode_with_key (copy, key);
+	test_check_ptr (encoded);
+	test_check_str_eq (encoded, token, NULL);
+
+	jwt_free_str (encoded);
+	jwt_free_str (token);
+	jwt_free (copy);
+	jwt_free (decoded);
+	jwt_key_delete (key);
+
+}
+
 void jwt_tests_new (void) {
 
 	(void) printf ("Testing JWT new_jwt...\n");
@@ -103,6 +145,7 @@ void jwt_tests_new (void) {
 	test_jwt_new ();
 	test_jwt_dup ();
 	test_jwt_dup_signed ();
+	test_jwt_dup_decoded_with_key ();
 
 	(void) printf ("Done!\n");
 
