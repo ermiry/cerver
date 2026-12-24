@@ -20,6 +20,7 @@
 
 #include "cerver/admin/admin.h"
 #include "cerver/admin/handler.h"
+#include "cerver/admin/internal.h"
 #include "cerver/admin/poll.h"
 #include "cerver/auth/auth.h"
 #include "cerver/auth/hold.h"
@@ -1946,7 +1947,7 @@ static void cerver_receive_success (
 // what is left in the socket of a connection that was asked to end is not handled
 static inline bool cerver_receive_is_ending (const CerverReceive *cr) {
 
-	return (cr->type == RECEIVE_TYPE_NORMAL) && cr->connection
+	return (cr->type != RECEIVE_TYPE_ON_HOLD) && cr->connection
 		&& __atomic_load_n (&cr->connection->shut_down, __ATOMIC_ACQUIRE);
 
 }
@@ -1959,6 +1960,10 @@ void cerver_receive_remove_closed (CerverReceive *cr, const i32 sock_fd) {
 		if (client_get_with_sock_fd (cr->cerver, sock_fd) == cr->client) {
 			client_remove_closed_connection (cr->cerver, cr->client, cr->connection, cr->socket, sock_fd);
 		}
+	}
+
+	else if ((cr->type == RECEIVE_TYPE_ADMIN) && cr->admin && cr->socket && (cr->socket->sock_fd < 0)) {
+		admin_remove_closed_connection (cr->cerver->admin, cr->admin, cr->connection, cr->socket, sock_fd);
 	}
 
 }

@@ -9,7 +9,9 @@
 
 #include "cerver/collections/htab.h"
 
+#include "cerver/admin/admin.h"
 #include "cerver/admin/cerver.h"
+#include "cerver/admin/internal.h"
 #include "cerver/admin/poll.h"
 #include "cerver/auth/auth.h"
 #include "cerver/auth/hold.h"
@@ -491,13 +493,11 @@ static CerverAuthError auth_with_token_admin (
 
 	CerverAuthError error = CERVER_AUTH_ERROR_NONE;
 
-	// if we get a token, we search for an admin with the same token
-	Admin *admin = admin_get_with_session_id (
-		packet->cerver->admin, auth_data->token->str
-	);
-
-	// if we found a client, register the new connection to him
-	if (admin) {
+	// the connection is added to the admin with the same token
+	bool found = false;
+	if (admin_connection_add_with_session_id (
+		packet->cerver->admin, auth_data->token->str, packet->connection, &found
+	)) {
 		#ifdef AUTH_DEBUG
 		cerver_log (
 			LOG_TYPE_DEBUG, LOG_TYPE_CLIENT,
@@ -505,20 +505,15 @@ static CerverAuthError auth_with_token_admin (
 			auth_data->token->str, packet->cerver->info->name
 		);
 		#endif
-
-		(void) connection_register_to_client (
-			admin->client, packet->connection
-		);
 	}
 
 	else {
 		cerver_log_error (
-			"Failed to get ADMIN with matching session id <%s> in cerver %s",
+			"Failed to add a connection to the ADMIN with session id <%s> in cerver %s",
 			auth_data->token->str, packet->cerver->info->name
 		);
 
-		// if not, the token is invalid!
-		error = auth_failed_with_event (packet, true, auth_invalid_session);
+		error = auth_failed_with_event (packet, true, found ? auth_internal_error : auth_invalid_session);
 	}
 
 	return error;
@@ -849,6 +844,65 @@ CerverAuthError auth_try (Packet *packet) {
 
 }
 
+// the on hold thread gives the authenticated connection to the admin poll as its last step,
+// from there on another thread can delete it
+static CerverAuthError auth_admin_start (
+	const Packet *packet, Admin *admin, const bool created
+) {
+
+	CerverAuthError error = CERVER_AUTH_ERROR_SUCCESS;
+
+	Cerver *cerver = packet->cerver;
+	Connection *connection = packet->connection;
+
+	Socket *socket = socket_reference (connection->socket);
+	const i32 sock_fd = socket->sock_fd;
+
+	auth_send_success_packet (cerver, admin->client, connection, created && cerver->use_sessions);
+
+	if (auth_event_trigger (
+		created ? CERVER_EVENT_ADMIN_CONNECTED : CERVER_EVENT_ADMIN_NEW_CONNECTION,
+		cerver, admin->client, connection, socket
+	)) {
+		(void) admin_cerver_poll_register_connection (cerver->admin, connection);
+	}
+
+	else {
+		admin_remove_closed_connection (cerver->admin, admin, connection, socket, sock_fd);
+
+		error = CERVER_AUTH_ERROR_DROPPED;
+	}
+
+	socket_delete (socket);
+
+	return error;
+
+}
+
+// creates a new admin with the client and registers it to the admin cerver
+static CerverAuthError auth_admin_create (const Packet *packet, Client *client) {
+
+	CerverAuthError error = CERVER_AUTH_ERROR_DROPPED;
+
+	Admin *admin = admin_create_with_client (client);
+	if (!admin_cerver_register_admin_reserved (packet->cerver->admin, admin)) {
+		error = auth_admin_start (packet, admin, true);
+	}
+
+	else {
+		error = auth_client_reject (packet, client);
+
+		// the client was already deleted
+		if (admin) {
+			admin->client = NULL;
+			admin_delete (admin);
+		}
+	}
+
+	return error;
+
+}
+
 CerverAuthError admin_auth_try (Packet *packet) {
 
 	CerverAuthError error = CERVER_AUTH_ERROR_NONE;
@@ -856,82 +910,19 @@ CerverAuthError admin_auth_try (Packet *packet) {
 	if (packet->cerver->admin) {
 		if (packet->cerver->admin->authenticate) {
 			Client *client = NULL;
-			if (!auth_try_common (
-				packet, packet->cerver->admin->authenticate, &client, true)
-			) {
+			error = auth_try_common (packet, packet->cerver->admin->authenticate, &client, true);
+			if (error == CERVER_AUTH_ERROR_NONE) {
 				// remove from on hold structures & poll array
 				(void) on_hold_connection_remove (packet->cerver, packet->connection);
 
 				// reset connection's bad packets counter
 				packet->connection->bad_packets = 0;
 
-				if (client) {
-					// create a new admin with client and register it to the admin
-					Admin *admin = admin_create_with_client (client);
-					if (!admin_cerver_register_admin (packet->cerver->admin, admin)) {
-						// if we are successfull, send success packet
-						auth_send_success_packet (
-							packet->cerver,
-							client, packet->connection,
-							packet->cerver->use_sessions
-						);
-
-						cerver_event_trigger (
-							CERVER_EVENT_ADMIN_CONNECTED,
-							packet->cerver,
-							client, packet->connection
-						);
-					}
-
-					else {
-						cerver_log (
-							LOG_TYPE_ERROR, LOG_TYPE_ADMIN,
-							"admin_auth_try () - failed to register a new admin to cerver %s",
-							packet->cerver->info->name
-						);
-
-						// send an error packet to the client
-						(void) error_packet_generate_and_send (
-							CERVER_ERROR_CERVER_ERROR, "Internal cerver error!",
-							packet->cerver, client, packet->connection
-						);
-
-						// close the admin's client only connection and delete the admin
-						client_connection_drop (
-							packet->cerver,
-							admin->client,
-							(Connection *) admin->client->connections->start->data
-						);
-
-						admin_delete (admin);
-					}
-				}
-
-				// added connection to client with matching id (token)
-				else {
-					Admin *admin = admin_get_with_sock_fd (
-						packet->cerver->admin, packet->connection->socket->sock_fd
-					);
-
-					if (admin) {
-						admin_cerver_poll_register_connection (
-							packet->cerver->admin, packet->connection
-						);
-
-						// send success auth packet to client
-						auth_send_success_packet (
-							packet->cerver,
-							admin->client, packet->connection,
-							false
-						);
-
-						cerver_event_trigger (
-							CERVER_EVENT_ADMIN_NEW_CONNECTION,
-							packet->cerver,
-							client, packet->connection
-						);
-					}
-				}
+				// a connection with a token was added to its admin when it was found
+				error = client ? auth_admin_create (packet, client) : auth_admin_start (
+					packet,
+					admin_get_with_sock_fd (packet->cerver->admin, packet->connection->socket->sock_fd), false
+				);
 			}
 		}
 

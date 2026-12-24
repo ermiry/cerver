@@ -18,12 +18,17 @@
 #include "cerver/admin/admin.h"
 #include "cerver/admin/cerver.h"
 #include "cerver/admin/internal.h"
+#include "cerver/admin/poll.h"
 #include "cerver/client/client.h"
+#include "cerver/client/internal.h"
 #include "cerver/connection/connection.h"
+#include "cerver/connection/end.h"
+#include "cerver/connection/registry.h"
 #include "cerver/core/cerver.h"
 #include "cerver/handler/errors.h"
 #include "cerver/handler/events.h"
 #include "cerver/handler/handler.h"
+#include "cerver/network/socket.h"
 #include "cerver/packets/packets.h"
 
 #include "cerver/threads/bsem.h"
@@ -233,6 +238,95 @@ Admin *admin_get_with_session_id (
 
 }
 
+// the admin of the session id gets the connection in the same step that finds it, with its place in the poll
+Admin *admin_connection_add_with_session_id (
+	AdminCerver *admin_cerver, const char *session_id, Connection *connection, bool *found
+) {
+
+	Admin *retval = NULL;
+
+	(void) pthread_mutex_lock (admin_cerver->admins->mutex);
+
+	Admin *admin = admin_get_with_session_id (admin_cerver, session_id);
+
+	// one that asked to disconnect does not get more connections
+	*found = admin && !admin->client->drop_client;
+	if (*found && !admin_cerver_poll_reserve_connection (admin_cerver, connection)) {
+		if (!connection_register_to_client (admin->client, connection)) retval = admin;
+		else (void) admin_cerver_poll_unregister_connection (admin_cerver, connection);
+	}
+
+	(void) pthread_mutex_unlock (admin_cerver->admins->mutex);
+
+	return retval;
+
+}
+
+// what the admin poll thread finds when it takes a connection out of its admin
+typedef struct AdminConnectionTaken {
+
+	bool taken;					// the admin had the connection
+	bool last;					// the admin has no more connections, and it was unregistered
+	bool disconnected;			// the admin asked to disconnect, its events are the ones of the request
+
+} AdminConnectionTaken;
+
+// an admin without connections leaves the list in the same step,
+// so the ones that send to the admins or search them always find a connection
+static AdminConnectionTaken admin_connection_take (
+	AdminCerver *admin_cerver, Admin *admin, const Connection *connection
+) {
+
+	AdminConnectionTaken result = { false, false, false };
+
+	(void) pthread_mutex_lock (admin_cerver->admins->mutex);
+
+	result.taken = (dlist_remove (admin->client->connections, connection, client_connection_same) != NULL);
+	result.disconnected = admin->client->drop_client;
+
+	result.last = dlist_is_empty (admin->client->connections);
+	if (result.last) (void) admin_cerver_unregister_admin (admin_cerver, admin);
+
+	(void) pthread_mutex_unlock (admin_cerver->admins->mutex);
+
+	return result;
+
+}
+
+AdminConnectionsStatus admin_remove_connection (
+	AdminCerver *admin_cerver, Admin *admin, Connection *connection
+) {
+
+	AdminConnectionsStatus status = ADMIN_CONNECTIONS_STATUS_ERROR;
+
+	const AdminConnectionTaken result = admin_connection_take (admin_cerver, admin, connection);
+	const bool events = result.taken && !result.disconnected;
+
+	if (result.taken) {
+		// out of the poll while its sock fd is still open, so no other connection has it
+		if (connection->socket->sock_fd > -1) {
+			(void) admin_cerver_poll_unregister_connection (admin_cerver, connection);
+		}
+
+		connection_drop (admin_cerver->cerver, connection);
+
+		status = ADMIN_CONNECTIONS_STATUS_NONE;
+	}
+
+	if (events) cerver_event_trigger (CERVER_EVENT_ADMIN_CLOSE_CONNECTION, admin_cerver->cerver, NULL, NULL);
+
+	if (result.last) {
+		admin_delete (admin);
+
+		if (events) cerver_event_trigger (CERVER_EVENT_ADMIN_DROPPED, admin_cerver->cerver, NULL, NULL);
+
+		status = ADMIN_CONNECTIONS_STATUS_DROPPED;
+	}
+
+	return status;
+
+}
+
 // removes the connection from the admin referred to by the sock fd
 // checks if there is another active connection in the admin, if not it will be dropped
 // returns the resulting status after the operation
@@ -244,94 +338,64 @@ AdminConnectionsStatus admin_remove_connection_with_sock_fd (
 	AdminConnectionsStatus status = ADMIN_CONNECTIONS_STATUS_ERROR;
 
 	if (admin_cerver && admin) {
-		Connection *connection = NULL;
-		switch (admin->client->connections->size) {
-			case 0: {
-				#ifdef ADMIN_DEBUG
-				cerver_log (
-					LOG_TYPE_WARNING, LOG_TYPE_ADMIN,
-					"admin_remove_connection_with_sock_fd () - Admin client with id "
-					"%lu does not have ANY connection - removing him from cerver...",
-					admin->client->id
-				);
-				#endif
+		(void) pthread_mutex_lock (admin_cerver->admins->mutex);
 
-				(void) admin_cerver_unregister_admin (admin_cerver, admin);
-				admin_delete (admin);
+		Connection *connection = admin_connection_get_with_sock_fd (admin, sock_fd);
+		const bool empty = dlist_is_empty (admin->client->connections);
 
-				status = ADMIN_CONNECTIONS_STATUS_DROPPED;
-			} break;
+		(void) pthread_mutex_unlock (admin_cerver->admins->mutex);
 
-			// the only connection is removed when it has the socket (any one was removed)
-			case 1: {
-				connection = admin_connection_get_with_sock_fd (admin, sock_fd);
-				if (connection && !admin_cerver_poll_unregister_connection (
-					admin_cerver, connection
-				)) {
-					// remove, close & delete the connection
-					if (!client_connection_drop (
-						admin_cerver->cerver,
-						admin->client,
-						connection
-					)) {
-						cerver_event_trigger (
-							CERVER_EVENT_ADMIN_CLOSE_CONNECTION,
-							admin_cerver->cerver,
-							NULL, NULL
-						);
-
-						// no connections left in admin, just remove and delete
-						(void) admin_cerver_unregister_admin (admin_cerver, admin);
-						admin_delete (admin);
-
-						cerver_event_trigger (
-							CERVER_EVENT_ADMIN_DROPPED,
-							admin_cerver->cerver,
-							NULL, NULL
-						);
-
-						status = ADMIN_CONNECTIONS_STATUS_DROPPED;
-					}
-				}
-			} break;
-
-			default: {
-				connection = admin_connection_get_with_sock_fd (admin, sock_fd);
-				if (connection) {
-					if (!admin_cerver_poll_unregister_connection (
-						admin_cerver, connection
-					)) {
-						if (!client_connection_drop (
-							admin_cerver->cerver,
-							admin->client,
-							connection
-						)) {
-							cerver_event_trigger (
-								CERVER_EVENT_ADMIN_CLOSE_CONNECTION,
-								admin_cerver->cerver,
-								NULL, NULL
-							);
-
-							status = ADMIN_CONNECTIONS_STATUS_NONE;
-						}
-					}
-				}
-
-				else {
-					#ifdef ADMIN_DEBUG
-					cerver_log (
-						LOG_TYPE_WARNING, LOG_TYPE_ADMIN,
-						"admin_remove_connection_with_sock_fd () - Admin client with id "
-						"%lu does not have a connection related to sock fd %d",
-						admin->client->id, sock_fd
-					);
-					#endif
-				}
-			} break;
-		}
+		if (connection || empty) status = admin_remove_connection (admin_cerver, admin, connection);
 	}
 
 	return status;
+
+}
+
+// the connection is only in its admin when the application did not drop it,
+// and the socket tells the connection from a new one with the same address
+void admin_remove_closed_connection (
+	AdminCerver *admin_cerver, Admin *admin, Connection *connection, const Socket *socket, const i32 sock_fd
+) {
+
+	(void) pthread_mutex_lock (admin_cerver->admins->mutex);
+
+	bool registered = false;
+	for (ListElement *le = dlist_start (admin_cerver->admins); le && !registered; le = le->next) {
+		registered = (le->data == admin);
+	}
+
+	const bool closed = registered
+		&& client_connection_is_registered (admin->client, connection) && (connection->socket == socket);
+
+	(void) pthread_mutex_unlock (admin_cerver->admins->mutex);
+
+	if (closed) {
+		(void) admin_cerver_poll_unregister_sock_fd (admin_cerver, sock_fd);
+
+		(void) admin_remove_connection (admin_cerver, admin, connection);
+	}
+
+}
+
+// the authentication of another connection can still use it,
+// so the other ones of the admin are only asked to end, and the poll removes them
+void admin_disconnect (AdminCerver *admin_cerver, Admin *admin, Connection *connection) {
+
+	(void) pthread_mutex_lock (admin_cerver->admins->mutex);
+
+	const bool first = !admin->client->drop_client;
+	admin->client->drop_client = true;
+
+	for (ListElement *le = dlist_start (admin->client->connections); le; le = le->next) {
+		if (le->data != connection) (void) connection_drop_request ((Connection *) le->data);
+	}
+
+	(void) pthread_mutex_unlock (admin_cerver->admins->mutex);
+
+	(void) admin_remove_connection (admin_cerver, admin, connection);
+
+	if (first) cerver_event_trigger (CERVER_EVENT_ADMIN_DISCONNECTED, admin_cerver->cerver, NULL, NULL);
 
 }
 

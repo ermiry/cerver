@@ -7,6 +7,8 @@
 #ifndef _CERVER_ADMIN_INTERNAL_H_
 #define _CERVER_ADMIN_INTERNAL_H_
 
+#include <stdbool.h>
+
 #include "cerver/types/types.h"
 
 #include "cerver/config.h"
@@ -69,6 +71,84 @@ CERVER_HIDDEN u8 admin_cerver_poll_unregister_connection (
  * @return NULL
  */
 CERVER_HIDDEN void *admin_poll (void *cerver_ptr);
+
+/**
+ * @internal
+ * @brief Takes a slot of the admin poll for a connection that is not polled yet.
+ * admin_cerver_poll_register_connection () starts to poll it.
+ *
+ * @param[in,out] admin_cerver the admin cerver
+ * @param[in] connection the connection
+ * @retval 0 the slot is reserved
+ * @retval 1 the poll is full
+ */
+CERVER_HIDDEN u8 admin_cerver_poll_reserve_connection (
+	AdminCerver *admin_cerver, const Connection *connection
+);
+
+/**
+ * @internal
+ * @brief Registers an admin as admin_cerver_register_admin (), but its connection only takes its place in the poll.
+ *
+ * @param[in,out] admin_cerver the admin cerver
+ * @param[in,out] admin the admin, it can be NULL
+ * @retval 0 the admin was registered
+ * @retval 1 it could not be registered
+ */
+CERVER_HIDDEN u8 admin_cerver_register_admin_reserved (AdminCerver *admin_cerver, Admin *admin);
+
+/**
+ * @internal
+ * @brief Searches the admin of a session id and adds the connection to it, with its place in the poll.
+ *
+ * @param[in,out] admin_cerver the admin cerver
+ * @param[in] session_id the session id
+ * @param[in,out] connection the connection
+ * @param[out] found true if there is an admin with the session id
+ * @return the admin, NULL when it was not found or the connection could not be added
+ */
+CERVER_HIDDEN Admin *admin_connection_add_with_session_id (
+	AdminCerver *admin_cerver, const char *session_id, Connection *connection, bool *found
+);
+
+/**
+ * @internal
+ * @brief Removes a connection from its admin, closes it and deletes it. An admin without more connections is also
+ * unregistered and deleted.
+ *
+ * @param[in,out] admin_cerver the admin cerver
+ * @param[in,out] admin the admin, invalid when it had no more connections
+ * @param[in] connection the connection, compared by its address
+ * @return the same status as admin_remove_connection_with_sock_fd ()
+ */
+CERVER_HIDDEN AdminConnectionsStatus admin_remove_connection (
+	AdminCerver *admin_cerver, Admin *admin, Connection *connection
+);
+
+/**
+ * @internal
+ * @brief Removes a connection that was closed by an action of the application, as admin_remove_connection (). It does
+ * nothing when the admin does not have it anymore.
+ *
+ * @param[in,out] admin_cerver the admin cerver
+ * @param[in] admin the admin, it can be a deleted one
+ * @param[in] connection the connection, it can be a deleted one
+ * @param[in] socket the socket of the connection, with a reference
+ * @param[in] sock_fd the fd that the socket had
+ */
+CERVER_HIDDEN void admin_remove_closed_connection (
+	AdminCerver *admin_cerver, Admin *admin, Connection *connection, const struct _Socket *socket, const i32 sock_fd
+);
+
+/**
+ * @internal
+ * @brief Removes the connection of an admin that asked to disconnect, and asks its other connections to end.
+ *
+ * @param[in,out] admin_cerver the admin cerver
+ * @param[in,out] admin the admin, invalid when it had no more connections
+ * @param[in] connection the connection of the request
+ */
+CERVER_HIDDEN void admin_disconnect (AdminCerver *admin_cerver, Admin *admin, Connection *connection);
 
 #ifdef __cplusplus
 }
