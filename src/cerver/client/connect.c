@@ -99,6 +99,27 @@ void client_connect_datagram (Client *client, Connection *connection) {
 
 }
 
+// a client with TLS never connects in the clear: a TCP connection that is not of this client is refused
+// when any of the two has TLS
+static bool client_connect_is_refused (const Client *client, const Connection *connection) {
+
+	const Client *owner = __atomic_load_n (&connection->client, __ATOMIC_ACQUIRE);
+	const bool refused = (owner != client) && (connection->protocol == PROTOCOL_TCP)
+		&& (
+			__atomic_load_n (&client->tls, __ATOMIC_ACQUIRE)
+			|| (owner && __atomic_load_n (&owner->tls, __ATOMIC_ACQUIRE))
+		);
+	if (refused) {
+		cerver_log_error (
+			"client_connect () - connection %s does not belong to the client %s, and one of them has TLS",
+			connection->name, client->name
+		);
+	}
+
+	return refused;
+
+}
+
 // connects a client to the host with the specified values in the connection
 // it can be a cerver or not
 // this is a blocking method, as it will wait until the connection has been successfull or a timeout
@@ -111,7 +132,7 @@ unsigned int client_connect (
 	unsigned int retval = 1;
 
 	if (client && connection) {
-		if (!connection_connect (connection)) {
+		if (!client_connect_is_refused (client, connection) && !connection_connect_with_client (connection, client)) {
 			connection_set_active (connection, true);
 			(void) time (&connection->connected_timestamp);
 
@@ -358,7 +379,11 @@ int client_connection_start (Client *client, Connection *connection) {
 	int retval = 1;
 
 	if (client && connection) {
-		if (connection_is_active (connection)) {
+		// its thread connects again with the TLS of this client
+		if (
+			connection_is_active (connection)
+			&& (!connection->socket->tls || __atomic_load_n (&client->tls, __ATOMIC_ACQUIRE))
+		) {
 			if (!client_start (client) && !connection_start (connection)) {
 				retval = client_connection_start_update (client, connection);
 
@@ -620,7 +645,8 @@ static ClientConnectionEnd client_connection_claim_end (
 	ClientConnectionEnd end = CLIENT_CONNECTION_END_OTHER;
 
 	if (!connection->ending) {
-		connection->ending = true;
+		// a connect reads it without the mutex
+		__atomic_store_n (&connection->ending, true, __ATOMIC_RELEASE);
 		connection->end_deferred = deferred;
 		end = CLIENT_CONNECTION_END_OWNER;
 

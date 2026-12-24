@@ -221,6 +221,8 @@ void tls_connection_delete (void *connection_ptr) {
 
 		tls_certificate_delete (connection->peer);
 
+		client_tls_delete (connection->client_tls);
+
 		(void) pthread_mutex_destroy (&connection->mutex);
 
 		free (connection);
@@ -667,7 +669,6 @@ static CryptoTlsResult tls_connection_handshake_step (
 // the handshake ended: the counters and what the session tells
 static TlsFailure tls_connection_established (TlsConnection *connection) {
 
-	connection->established = true;
 	connection->early_data = cerver_crypto_provider_tls_session_early_data_accepted (connection->session)
 		&& tls_buffer_used (&connection->early);
 
@@ -678,6 +679,9 @@ static TlsFailure tls_connection_established (TlsConnection *connection) {
 			tls_counter_add (&connection->counters->stats.resumed, 1);
 		}
 	}
+
+	// the last one: from here the sends of other threads use the session, see tls_connection_can_send ()
+	__atomic_store_n (&connection->established, true, __ATOMIC_RELEASE);
 
 	return TLS_FAILURE_NONE;
 
@@ -1127,10 +1131,24 @@ static void tls_send_parts (TlsSend *send, const struct iovec *parts, const int 
 
 }
 
+// the socket of a client has its TLS before its connect (), another thread can not send until the handshake ends
+static bool tls_connection_can_send (const TlsConnection *connection) {
+
+	return connection->server || __atomic_load_n (&connection->established, __ATOMIC_ACQUIRE);
+
+}
+
 u8 tls_connection_send_vector_until (
 	TlsConnection *connection, const struct iovec *parts, const int n_parts,
 	const struct timespec *deadline, size_t *sent, int *error
 ) {
+
+	if (!tls_connection_can_send (connection)) {
+		if (sent) *sent = 0;
+		if (error) *error = ENOTCONN;
+
+		return 1;
+	}
 
 	TlsSend send = { connection, deadline, 0, 0, true, 0, false };
 	tls_send_parts (&send, parts, n_parts);
@@ -1231,7 +1249,13 @@ u8 tls_connection_send_file_until (
 
 	u8 retval = 0;
 
-	if (connection->ktls_send) {
+	if (!tls_connection_can_send (connection)) {
+		if (sent) *sent = 0;
+		if (error) *error = ENOTCONN;
+		retval = 1;
+	}
+
+	else if (connection->ktls_send) {
 		retval = tls_connection_send_file_ktls (connection, file_fd, offset, size, deadline, sent, error);
 	}
 

@@ -258,6 +258,9 @@ struct _TlsConnection {
 	/** @internal @brief The counters to update, NULL without them. */
 	TlsCounters *counters;
 
+	/** @internal @brief The TLS of its client, that has the counters, with a reference; NULL in a cerver. */
+	struct _ClientTls *client_tls;
+
 };
 
 /** @internal @brief The TLS of a connection, see struct _TlsConnection. */
@@ -341,6 +344,9 @@ typedef struct _CerverTls {
  * @brief The TLS of a client: its settings and its context, made with the first connection.
  */
 typedef struct _ClientTls {
+
+	/** @internal @brief The references: the one of the client, of each connection and of the connects that run. */
+	unsigned int references;
 
 	/** @internal @brief The settings, owned. */
 	TlsSettings *settings;
@@ -718,6 +724,7 @@ CERVER_HIDDEN ssize_t tls_connection_ktls_send (
 
 #pragma region cerver
 
+struct _Client;
 struct _Cerver;
 struct _Connection;
 struct _Socket;
@@ -843,11 +850,58 @@ CERVER_HIDDEN ClientTls *client_tls_create (TlsSettings *settings);
 
 /**
  * @internal
- * @brief Deletes the TLS of a client.
+ * @brief Releases a reference to the TLS of a client, that is deleted with the last one.
  *
  * @param[in] client_tls_ptr the TLS of a client, it can be NULL
  */
 CERVER_HIDDEN void client_tls_delete (void *client_tls_ptr);
+
+/**
+ * @internal
+ * @brief Takes a reference to the TLS that a client has now, client_set_tls () does not delete it meanwhile.
+ *
+ * @param[in] client the client, without its lock
+ * @return the TLS, released with client_tls_delete (), NULL for a client in the clear
+ */
+CERVER_HIDDEN ClientTls *client_tls_take (const struct _Client *client);
+
+/**
+ * @internal
+ * @brief Creates the TLS of a connection of a client without its handshake: its sends fail until it ends.
+ *
+ * @param[in,out] client_tls the TLS of the client
+ * @param[in] fd the socket, it can still be not connected
+ * @param[in] host the host that it connects to, the name that is verified when the settings have none
+ * @param[in] port the port, for the cache of sessions
+ * @param[out] failure the reason when it fails
+ * @return the TLS of the connection, NULL when it failed
+ */
+CERVER_HIDDEN TlsConnection *client_tls_connection_create (
+	ClientTls *client_tls, const int fd, const char *host, const u16 port, TlsFailure *failure
+);
+
+/**
+ * @internal
+ * @brief Sets the TLS of the socket, once the sends that saw it without one ended.
+ *
+ * @param[in,out] socket the socket, still not connected
+ * @param[in] tls the TLS, the socket owns it from now on
+ */
+CERVER_HIDDEN void socket_set_tls (struct _Socket *socket, TlsConnection *tls);
+
+/**
+ * @internal
+ * @brief Runs the handshake of a connection of client_tls_connection_create (), once its fd is connected.
+ *
+ * @param[in] client_tls the TLS of the client
+ * @param[in,out] connection the TLS of the connection
+ * @param[in] deadline when the handshake ends if its timeout in the settings did not end before; NULL only for that
+ * timeout
+ * @return TLS_FAILURE_NONE when it ended, the reason otherwise
+ */
+CERVER_HIDDEN TlsFailure client_tls_handshake (
+	const ClientTls *client_tls, TlsConnection *connection, const struct timespec *deadline
+);
 
 /**
  * @internal

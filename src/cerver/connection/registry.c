@@ -126,6 +126,8 @@ u8 connection_register_to_client (Client *client, Connection *connection) {
 	u8 retval = 1;
 
 	if (client && connection) {
+		// restored when the client does not take it
+		Client *previous = connection->client;
 		connection->client = client;
 
 		if (!dlist_insert_at_end (client->connections, connection)) {
@@ -149,6 +151,8 @@ u8 connection_register_to_client (Client *client, Connection *connection) {
 
 			retval = 0;
 		}
+
+		else connection->client = previous;
 	}
 
 	return retval;

@@ -27,11 +27,19 @@ struct _Client;
  * and verifies the certificate of its cerver against the store of the system or the authorities of
  * tls_settings_set_ca (), with its name in the subject alternative name (RFC 9525); the verification is never off.
  * The sessions are kept by their destination and resumed in the next connections.
+ *
+ * Nothing of a TCP connection is sent nor read in the clear: a send while the handshake runs fails at once, and a
+ * connection that is taken out of its client (client_connection_remove (), client_connection_unregister ()) connects
+ * again with the TLS of the client that started it, or it does not connect. The UDP connections of the client have no
+ * TLS: their packets go in the clear.
  * @{
  */
 
 /**
  * @brief Sets the TLS of the TCP connections of a client; the client takes the settings.
+ *
+ * It can be called while the connections of the client run: they keep the TLS that they started with, and a connect in
+ * progress keeps the one that it took. The next ones use the new settings, and the stats of the client start at zero.
  *
  * @param[in,out] client the client
  * @param[in] settings the settings, owned by the client even when it fails

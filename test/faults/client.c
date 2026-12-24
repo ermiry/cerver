@@ -8,6 +8,8 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+#include <cerver/collections/dlist.h>
+
 #include <cerver/client/client.h>
 #include <cerver/client/connect.h>
 #include <cerver/connection/connection.h>
@@ -82,11 +84,66 @@ static void faults_client_connection_start (void) {
 
 }
 
+// the element of a list, that a compiler can take with calloc () because its fields start with zeros
+static void faults_client_element_arm (void) {
+
+	faults_arm (FAULTS_FUNCTION_MALLOC, true, sizeof (ListElement));
+	faults_arm (FAULTS_FUNCTION_CALLOC, true, sizeof (ListElement));
+
+}
+
+static void faults_client_element_disarm (void) {
+
+	faults_disarm (FAULTS_FUNCTION_MALLOC);
+	faults_disarm (FAULTS_FUNCTION_CALLOC);
+
+}
+
+// a connection that could not be added stays with the client that it had
+static void faults_client_connection_register (void) {
+
+	Client *client = client_create ();
+	test_check_ptr (client);
+
+	Connection *connection = connection_create_complete ();
+	test_check_ptr (connection);
+
+	faults_client_element_arm ();
+	const int registered = client_connection_register (client, connection);
+	faults_client_element_disarm ();
+	test_check_int_eq (registered, 1, NULL);
+	test_check_null_ptr (connection->client);
+
+	faults_client_element_arm ();
+	const u8 added = client_connection_add (client, connection);
+	faults_client_element_disarm ();
+	test_check_unsigned_eq (added, 1, NULL);
+	test_check_null_ptr (connection->client);
+
+	// a connection that was already of another client stays with it
+	Client *owner = client_create ();
+	test_check_ptr (owner);
+	test_check_int_eq (client_connection_register (owner, connection), 0, NULL);
+
+	faults_client_element_arm ();
+	const int taken = client_connection_register (client, connection);
+	faults_client_element_disarm ();
+	test_check_int_eq (taken, 1, NULL);
+	test_check (connection->client == owner, "the connection lost its client");
+	test_check_int_eq (client_connection_unregister (owner, connection), 0, NULL);
+	client_delete (owner);
+
+	connection_delete (connection);
+	client_delete (client);
+
+}
+
 void faults_tests_client (void) {
 
 	(void) printf ("Testing FAULTS client...\n");
 
 	faults_client_connection_start ();
+	faults_client_connection_register ();
 
 	(void) printf ("Done!\n");
 

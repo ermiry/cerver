@@ -131,7 +131,7 @@ CERVER_PUBLIC void cerver_event_delete (void *event_ptr);
  * @param[in] work_args the arguments of the action
  * @param[in] delete_action_args releases the arguments, NULL to keep them
  * @param[in] create_thread true to run the action in its own thread, false to run it in the thread of the event
- * @param[in] drop_after_trigger true to unregister the action after its first trigger
+ * @param[in] drop_after_trigger true to run the action only once: its first trigger unregisters it before it runs
  * @retval 0 the action was registered
  * @retval 1 a NULL cerver, an event out of range or it could not be allocated
  * @note The arguments are shared by the event and the data of each trigger: replacing or unregistering the action

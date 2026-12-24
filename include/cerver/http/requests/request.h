@@ -520,7 +520,7 @@ CERVER_EXPORT const String *http_request_get_query (
  * @brief Returns the query params of a request.
  *
  * @param[in] http_request the request
- * @return the list of KeyValuePair, NULL if it has none
+ * @return the list of KeyValuePair, NULL if it has none or if one of its pairs could not be allocated
  * @note The list is created the first time that it is asked for, with a copy of each pair: a handler that only
  * reads some values reads them with http_request_query_params_get_value (), that does not allocate.
  */
@@ -836,7 +836,7 @@ CERVER_PUBLIC void http_request_set_dirname (
  * @brief Returns the values of a x-www-form-urlencoded body.
  *
  * @param[in] http_request the request
- * @return the list of KeyValuePair, NULL if it has none
+ * @return the list of KeyValuePair, NULL if it has none or if one of its pairs could not be allocated
  * @note The list is created the first time that it is asked for, like the one of http_request_get_query_params ();
  * http_request_body_get_value () does not allocate.
  */

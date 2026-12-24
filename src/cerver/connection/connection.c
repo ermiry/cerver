@@ -105,6 +105,7 @@ Connection *connection_new (void) {
 		connection->ending = false;
 		connection->end_deferred = false;
 		connection->shut_down = false;
+		connection->tls_required = false;
 
 		connection->auth_tries = CONNECTION_DEFAULT_MAX_AUTH_TRIES;
 		connection->bad_packets = 0;

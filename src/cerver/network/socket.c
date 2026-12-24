@@ -200,6 +200,9 @@ int socket_close (Socket *socket) {
 void socket_replace (Socket *socket, const int fd) {
 
 	if (socket) {
+		// a send can still use the TLS that is deleted here
+		socket_close_wait_sends (socket);
+
 		(void) pthread_mutex_lock (&socket->close_mutex);
 
 		if (socket->sock_fd >= 0) {
@@ -213,7 +216,23 @@ void socket_replace (Socket *socket, const int fd) {
 		socket->tls = NULL;
 
 		(void) pthread_mutex_unlock (&socket->close_mutex);
+
+		if (socket->write_mutex) (void) pthread_mutex_unlock (socket->write_mutex);
 	}
+
+}
+
+void socket_set_tls (Socket *socket, struct _TlsConnection *tls) {
+
+	// a send that saw the socket without TLS ends first
+	if (socket->write_mutex) (void) pthread_mutex_lock (socket->write_mutex);
+	(void) pthread_mutex_lock (&socket->close_mutex);
+
+	tls_connection_delete (socket->tls);
+	socket->tls = tls;
+
+	(void) pthread_mutex_unlock (&socket->close_mutex);
+	if (socket->write_mutex) (void) pthread_mutex_unlock (socket->write_mutex);
 
 }
 
