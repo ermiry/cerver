@@ -3714,6 +3714,39 @@ static void test_receive_trailing_slash (Cerver *cerver) {
 
 }
 
+#define TEST_RECEIVE_REDIRECT_QUERY_SIZE		(HTTP_RESPONSE_HEADER_FORMAT_SIZE + (1 << 9))
+#define TEST_RECEIVE_REDIRECT_REQUEST_SIZE		(TEST_RECEIVE_REDIRECT_QUERY_SIZE + (1 << 8))
+
+// the Location of a redirect has the whole url, also when it is longer than the buffer of a formatted header
+static void test_receive_trailing_slash_long (Cerver *cerver) {
+
+	HttpCerver *http_cerver = (HttpCerver *) cerver->cerver_data;
+
+	char query[TEST_RECEIVE_REDIRECT_QUERY_SIZE + 1] = { 0 };
+	(void) memset (query, 'x', TEST_RECEIVE_REDIRECT_QUERY_SIZE);
+
+	char request[TEST_RECEIVE_REDIRECT_REQUEST_SIZE] = { 0 };
+	(void) snprintf (
+		request, TEST_RECEIVE_REDIRECT_REQUEST_SIZE,
+		"GET /v2/items/abc/?q=%s HTTP/1.1\r\nHost: localhost:8080\r\n\r\n", query
+	);
+
+	char location[TEST_RECEIVE_REDIRECT_REQUEST_SIZE] = { 0 };
+	(void) snprintf (
+		location, TEST_RECEIVE_REDIRECT_REQUEST_SIZE, "Location: /v2/items/abc?q=%s\r\n", query
+	);
+
+	http_cerver_set_trailing_slash (http_cerver, HTTP_TRAILING_SLASH_REDIRECT);
+
+	test_receive_whole_case (cerver, "a redirected trailing slash of a long url", request);
+	test_receive_expect (test_receive_status_is ("308"));
+	test_receive_expect (test_receive_has_header (location));
+	test_receive_expect (observed.n_handled == 0);
+
+	http_cerver_set_trailing_slash (http_cerver, HTTP_TRAILING_SLASH_TOLERANT);
+
+}
+
 #define TEST_RECEIVE_REPEATED_HEADERS			100
 #define TEST_RECEIVE_REPEATED_VALUE_SIZE		64
 #define TEST_RECEIVE_REPEATED_LINE_SIZE			128
@@ -8290,6 +8323,7 @@ void http_tests_receive (void) {
 	test_receive_method_not_allowed (cerver);
 	test_receive_static_missing (cerver);
 	test_receive_trailing_slash (cerver);
+	test_receive_trailing_slash_long (cerver);
 	test_receive_repeated_header (cerver);
 	test_receive_header_values (cerver);
 	test_receive_targets (cerver);
