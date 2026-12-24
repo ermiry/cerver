@@ -6,6 +6,7 @@
 #include <time.h>
 
 #include <dirent.h>
+#include <sys/prctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -81,6 +82,7 @@
 
 #define TEST_RECEIVE_DIRECTORY_MODE			0755
 #define TEST_RECEIVE_MODE_MASK				0777
+#define TEST_RECEIVE_OTHER_USER				65534
 #define TEST_RECEIVE_REUSED_PATH			TEST_RECEIVE_ROOT_PATH "/reused"
 #define TEST_RECEIVE_MOVED_PATH				TEST_RECEIVE_ROOT_PATH "/moved"
 
@@ -2615,6 +2617,47 @@ static void test_receive_static_case (
 
 }
 
+// a static file that exists but that can not be opened is answered once, with 500
+static void test_receive_static_unreadable (Cerver *cerver) {
+
+	HttpCerver *http_cerver = http_cerver_get (cerver);
+	const size_t n_unanswered = http_cerver->n_unanswered_requests;
+
+	test_check_int_eq (chmod (TEST_RECEIVE_PUBLIC_FILE, 0), 0, NULL);
+
+	// root can open it, so the request is handled by another user
+	const uid_t user = geteuid ();
+	if (!user) test_check_int_eq (seteuid (TEST_RECEIVE_OTHER_USER), 0, NULL);
+
+	static const char *methods[] = { "GET", "HEAD" };
+	for (size_t i = 0; i < (sizeof (methods) / sizeof (const char *)); i++) {
+		char request[TEST_RECEIVE_BEARER_REQUEST_SIZE];
+		(void) snprintf (
+			request, TEST_RECEIVE_BEARER_REQUEST_SIZE,
+			"%s %s HTTP/1.1\r\nHost: localhost:8080\r\nConnection: keep-alive\r\n\r\n"
+			"GET /test/echo HTTP/1.1\r\nHost: localhost:8080\r\n\r\n", methods[i], public_file_url
+		);
+
+		test_receive_whole_case (cerver, "a static file that can not be opened", request);
+
+		test_receive_expect (test_receive_status_is ("500"));
+		test_receive_expect (test_receive_count_responses () == 1);
+		test_receive_expect (observed.n_handled == 0);
+		test_receive_expect (strstr (result.response, public_file_content) == NULL);
+		test_receive_expect (http_cerver->n_unanswered_requests == n_unanswered);
+	}
+
+	if (!user) {
+		test_check_int_eq (seteuid (user), 0, NULL);
+
+		// the change of user leaves the process as one that others can not trace, and the check of the leaks traces it
+		test_check_int_eq (prctl (PR_SET_DUMPABLE, 1), 0, NULL);
+	}
+
+	test_check_int_eq (chmod (TEST_RECEIVE_PUBLIC_FILE, S_IRUSR | S_IWUSR), 0, NULL);
+
+}
+
 #define TEST_RECEIVE_VIDEO_FILE				TEST_RECEIVE_ROOT_PATH "/video.webm"
 #define TEST_RECEIVE_SOCKET_FILE			TEST_RECEIVE_ROOT_PATH "/socket.webm"
 #define TEST_RECEIVE_UNREADABLE_FILE		TEST_RECEIVE_ROOT_PATH "/unreadable.webm"
@@ -2765,6 +2808,7 @@ static void test_receive_static_custom_authentication (void) {
 
 	test_receive_static_case (cerver, "a public file next to a private path", public_file_url, NULL, "200");
 	test_receive_expect (strstr (result.response, public_file_content) != NULL);
+	test_receive_static_unreadable (cerver);
 
 	// a missing file is answered like a protected one, its existence is not told
 	test_receive_static_case (cerver, "a missing file without authentication", missing_file_url, NULL, "401");
