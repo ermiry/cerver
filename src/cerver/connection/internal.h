@@ -111,6 +111,20 @@ CERVER_HIDDEN void connection_set_active (Connection *connection, const bool act
  */
 CERVER_HIDDEN bool connection_take_end (Connection *connection);
 
+/**
+ * @internal
+ * @brief Removes a connection that was closed from the poll and the maps of the cerver, by the fd that it had.
+ *
+ * @param[in,out] cerver the cerver
+ * @param[in] connection the connection
+ * @param[in] sock_fd the fd that its socket had
+ * @retval 0 it was removed
+ * @retval 1 the poll or the maps did not have the fd
+ */
+CERVER_HIDDEN u8 connection_remove_sock_fd_from_cerver (
+	struct _Cerver *cerver, const Connection *connection, const i32 sock_fd
+);
+
 #ifdef __cplusplus
 }
 #endif

@@ -11,6 +11,8 @@
 
 #include "cerver/config.h"
 
+#include "cerver/handler/handler.h"
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -61,6 +63,15 @@ CERVER_HIDDEN CerverActionArgs *cerver_action_args_reference (CerverActionArgs *
  * @param[in,out] action_args the shared arguments, it can be NULL
  */
 CERVER_HIDDEN void cerver_action_args_release (CerverActionArgs *action_args);
+
+/**
+ * @internal
+ * @brief Removes the connection of a receive from the cerver when a handler closed it while it was received.
+ *
+ * @param[in] cr the receive
+ * @param[in] sock_fd the fd that was received
+ */
+CERVER_HIDDEN void cerver_receive_remove_closed (CerverReceive *cr, const i32 sock_fd);
 
 #ifdef __cplusplus
 }

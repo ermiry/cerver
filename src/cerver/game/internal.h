@@ -211,6 +211,19 @@ CERVER_HIDDEN u8 lobby_connection_added (
  */
 CERVER_HIDDEN void lobby_ending_client_end (struct _Cerver *cerver, const struct _Client *client);
 
+/**
+ * @internal
+ * @brief Removes a connection that was closed from the poll of its lobby.
+ *
+ * @param[in] cerver the cerver
+ * @param[in] connection the connection
+ * @param[in] sock_fd the fd that its socket had
+ * @return true if it was in the poll of a lobby
+ */
+CERVER_HIDDEN bool lobby_connection_closed (
+	const struct _Cerver *cerver, const Connection *connection, const i32 sock_fd
+);
+
 #ifdef __cplusplus
 }
 #endif

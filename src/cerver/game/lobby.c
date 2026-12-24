@@ -21,6 +21,7 @@
 #include "cerver/core/cerver.h"
 #include "cerver/handler/events.h"
 #include "cerver/handler/handler.h"
+#include "cerver/handler/internal.h"
 #include "cerver/network/socket.h"
 #include "cerver/packets/packets.h"
 #include "cerver/packets/serializer.h"
@@ -1079,22 +1080,47 @@ u8 lobby_poll_register_connection (Lobby *lobby, Player *player, Connection *con
 
 }
 
+// a closed socket has the fd of the free slots
+static u8 lobby_poll_unregister_sock_fd (Lobby *lobby, const i32 sock_fd) {
+
+	u8 retval = 1;
+
+	const i32 idx = (lobby->players_fds && (sock_fd > -1)) ? lobby_poll_get_idx_with_sock_fd (lobby, sock_fd) : -1;
+	if (idx >= 0) {
+		lobby->players_fds[idx].fd = -1;
+		lobby->players_fds[idx].events = 0;
+		lobby->players_fds[idx].revents = 0;
+		lobby->current_players_fds--;
+
+		retval = 0;
+	}
+
+	return retval;
+
+}
+
+// returns true if the closed connection was in the poll of a lobby
+bool lobby_connection_closed (const Cerver *cerver, const Connection *connection, const i32 sock_fd) {
+
+	game_cerver_lock (cerver);
+
+	Lobby *lobby = lobby_of_poll (connection);
+	const bool removed = lobby && !lobby_poll_unregister_sock_fd (lobby, sock_fd);
+
+	game_cerver_unlock (cerver);
+
+	return removed;
+
+}
+
 // unregisters a player's client connection from the lobby poll structure
 // returns 0 on success, 1 on error
 u8 lobby_poll_unregister_connection (Lobby *lobby, Player *player, Connection *connection) {
 
 	u8 retval = 1;
 
-	if (lobby && player && connection && lobby->players_fds) {
-		const i32 idx = lobby_poll_get_idx_with_sock_fd (lobby, connection->socket->sock_fd);
-		if (idx >= 0) {
-			lobby->players_fds[idx].fd = -1;
-			lobby->players_fds[idx].events = 0;
-			lobby->players_fds[idx].revents = 0;
-			lobby->current_players_fds--;
-
-			retval = 0;
-		}
+	if (lobby && player && connection) {
+		retval = lobby_poll_unregister_sock_fd (lobby, connection->socket->sock_fd);
 	}
 
 	return retval;
@@ -1206,6 +1232,8 @@ static void lobby_poll_handle (
 		else if (polled->revents & (POLLHUP | POLLERR | POLLNVAL)) {
 			cerver_receive_handle_failed (cr);
 		}
+
+		cerver_receive_remove_closed (cr, polled->fd);
 
 		cerver_receive_delete (cr);
 
