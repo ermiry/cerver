@@ -212,6 +212,9 @@ struct HttpRequestClient {
 	/** @internal @brief The idle connections of the pool. */
 	HttpRequestClientConnection *idle;
 
+	/** @internal @brief Takes as complete a response that ends with a connection of TLS without a close_notify. */
+	bool unclean_close;
+
 };
 
 /**
@@ -413,12 +416,23 @@ CERVER_HIDDEN u8 http_request_client_connection_send (
  * @param[in] size the bytes of the buffer
  * @param[in] deadline the deadline
  * @param[out] error why nothing was read: HTTP_REQUEST_CLIENT_ERROR_RECEIVE or HTTP_REQUEST_CLIENT_ERROR_TIMEOUT
+ * @param[out] ended whether nothing was read because the server ended the connection, and not because it failed;
+ * it can be NULL
  * @return the bytes that were read, 0 on error
  */
 CERVER_HIDDEN size_t http_request_client_connection_read (
 	const HttpRequestClientConnection *connection, void *buffer, const size_t size,
-	const struct timespec *deadline, HttpRequestClientError *error
+	const struct timespec *deadline, HttpRequestClientError *error, bool *ended
 );
+
+/**
+ * @internal
+ * @brief Returns whether a connection with TLS was ended by its server without a close_notify.
+ *
+ * @param[in] connection the connection
+ * @return true when what the server sent can have been cut, always false without TLS
+ */
+CERVER_HIDDEN bool http_request_client_connection_is_truncated (const HttpRequestClientConnection *connection);
 
 #ifdef __cplusplus
 }

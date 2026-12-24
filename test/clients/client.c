@@ -994,7 +994,8 @@ static void client_test_left_frame (SSL *ssl, const u8 type, const u8 flags, con
 
 }
 
-static void client_test_left_http1 (SSL *ssl) {
+// reads the head of a request
+static void client_test_left_http1_request (SSL *ssl) {
 
 	char request[CLIENT_TEST_LEFT_BUFFER_SIZE] = { 0 };
 	size_t total = 0;
@@ -1002,6 +1003,12 @@ static void client_test_left_http1 (SSL *ssl) {
 	while (!strstr (request, "\r\n\r\n") && (SSL_read_ex (ssl, request + total, sizeof (request) - 1 - total, &read) == 1)) {
 		total += read;
 	}
+
+}
+
+static void client_test_left_http1 (SSL *ssl) {
+
+	client_test_left_http1_request (ssl);
 
 	client_test_left_write (ssl, client_test_left_response, strlen (client_test_left_response));
 
@@ -1118,7 +1125,11 @@ static void client_test_left (const bool http2) {
 		test_check_unsigned_eq (test_wait_counter (&left.left, 1, TEST_WAIT_SECONDS * test_time_scale ()), 1, NULL);
 	}
 
-	test_check_unsigned_eq (__atomic_load_n (&left.answered, __ATOMIC_SEQ_CST), CLIENT_TEST_LEFT_CONNECTIONS, NULL);
+	// the server counts a connection after it sent its response, that its client can already have
+	test_check_unsigned_eq (
+		test_wait_counter (&left.answered, CLIENT_TEST_LEFT_CONNECTIONS, TEST_WAIT_SECONDS * test_time_scale ()),
+		CLIENT_TEST_LEFT_CONNECTIONS, NULL
+	);
 
 	http_request_client_delete (client);
 
@@ -1132,6 +1143,166 @@ static void test_client_left (void) {
 
 	client_test_left (false);
 	client_test_left (true);
+
+}
+
+// how a server with TLS ends the connection of a response whose body ends with it
+typedef enum ClientTestCutMode {
+
+	// with its close_notify: the response is whole
+	CLIENT_TEST_CUT_NOTIFY			= 0,
+	// the end of the socket without a close_notify: nothing tells that the body is whole
+	CLIENT_TEST_CUT_SILENT			= 1,
+	// a reset: the connection failed
+	CLIENT_TEST_CUT_RESET			= 2
+
+} ClientTestCutMode;
+
+typedef struct ClientTestCut {
+
+	int listen_fd;
+	u16 port;
+	ClientTestCutMode mode;
+	bool tls;
+	SSL_CTX *context;
+	pthread_t thread;
+
+} ClientTestCut;
+
+// a response without Content-Length nor chunks: its body ends with its connection
+static const char *client_test_cut_response = { "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\r\nhalf of the body" };
+static const char *client_test_cut_body = { "half of the body" };
+
+static void *client_test_cut_thread (void *cut_ptr) {
+
+	const ClientTestCut *cut = (const ClientTestCut *) cut_ptr;
+
+	const int fd = accept (cut->listen_fd, NULL, NULL);
+	test_check (fd >= 0, "the server did not accept its client");
+
+	SSL *ssl = NULL;
+
+	if (cut->tls) {
+		ssl = SSL_new (cut->context);
+		test_check_ptr (ssl);
+		test_check_int_eq (SSL_set_fd (ssl, fd), 1, NULL);
+		test_check_int_eq (SSL_accept (ssl), 1, NULL);
+
+		client_test_left_http1_request (ssl);
+
+		client_test_left_write (ssl, client_test_cut_response, strlen (client_test_cut_response));
+	}
+
+	// without TLS the server only resets: the head of the request is all that a GET sends
+	else {
+		char request[CLIENT_TEST_LEFT_BUFFER_SIZE] = { 0 };
+		size_t total = 0;
+		ssize_t received = 1;
+		while (!strstr (request, "\r\n\r\n") && (received > 0)) {
+			received = recv (fd, request + total, sizeof (request) - 1 - total, 0);
+			if (received > 0) total += (size_t) received;
+		}
+
+		const size_t length = strlen (client_test_cut_response);
+		test_check (send (fd, client_test_cut_response, length, MSG_NOSIGNAL) == (ssize_t) length, NULL);
+	}
+
+	if (cut->mode == CLIENT_TEST_CUT_RESET) {
+		// the client reads the response first, the reset would take it from its socket
+		client_test_sleep (test_milliseconds (CLIENT_TEST_SHORT_TIMEOUT));
+
+		const struct linger reset = { 1, 0 };
+		test_check_int_eq (setsockopt (fd, SOL_SOCKET, SO_LINGER, &reset, sizeof (struct linger)), 0, NULL);
+	}
+
+	else {
+		if (cut->mode == CLIENT_TEST_CUT_NOTIFY) (void) SSL_shutdown (ssl);
+
+		test_check_int_eq (shutdown (fd, SHUT_WR), 0, NULL);
+
+		// until the client closes its side, so its bytes are never answered with a reset
+		u8 byte = 0;
+		while (client_test_left_read (ssl, &byte, sizeof (u8)));
+	}
+
+	(void) close (fd);
+	SSL_free (ssl);
+
+	return NULL;
+
+}
+
+// a body that ends with its connection is whole when its server ended the connection with a close_notify; without
+// one the request fails, unless the client takes it; a connection that was reset never ends a response
+static void client_test_cut (
+	const ClientTestCutMode mode, const bool tls, const bool tolerated, const bool whole
+) {
+
+	ClientTestCut cut;
+	(void) memset (&cut, 0, sizeof (ClientTestCut));
+	cut.mode = mode;
+	cut.tls = tls;
+	cut.port = client_test_port++;
+	cut.listen_fd = client_test_raw_listen (cut.port);
+
+	cut.context = SSL_CTX_new (TLS_server_method ());
+	test_check_ptr (cut.context);
+	test_check_int_eq (
+		SSL_CTX_use_certificate_chain_file (cut.context, client_test_certificates.server_chain), 1, NULL
+	);
+	test_check_int_eq (
+		SSL_CTX_use_PrivateKey_file (cut.context, client_test_certificates.server_key, SSL_FILETYPE_PEM), 1, NULL
+	);
+
+	test_check_int_eq (pthread_create (&cut.thread, NULL, client_test_cut_thread, &cut), 0, NULL);
+
+	HttpRequestClient *client = http_request_client_create ();
+	test_check_ptr (client);
+	test_check_unsigned_eq (http_request_client_set_tls (client, client_test_client_tls ()), 0, NULL);
+	http_request_client_set_http2 (client, HTTP_REQUEST_CLIENT_HTTP2_NEVER);
+	http_request_client_set_unclean_close (client, tolerated);
+
+	char url[CLIENT_TEST_URL_SIZE];
+	client_test_url (url, tls ? "https" : "http", test_address (), cut.port, "/");
+
+	if (whole) {
+		HttpRequestClientResponse *response = client_test_send (client, REQUEST_METHOD_GET, url, NULL, 0);
+		test_check_unsigned_eq (http_request_client_response_status (response), 200, NULL);
+
+		size_t length = 0;
+		const char *body = http_request_client_response_body (response, &length);
+		test_check_unsigned_eq ((unsigned int) length, (unsigned int) strlen (client_test_cut_body), NULL);
+		test_check (body && !memcmp (body, client_test_cut_body, length), "the body is different");
+
+		http_request_client_response_delete (response);
+	}
+
+	else client_test_fails (client, REQUEST_METHOD_GET, url, HTTP_REQUEST_CLIENT_ERROR_RECEIVE);
+
+	http_request_client_delete (client);
+
+	test_check_int_eq (pthread_join (cut.thread, NULL), 0, NULL);
+	(void) close (cut.listen_fd);
+	SSL_CTX_free (cut.context);
+
+}
+
+static void test_client_cut (void) {
+
+	client_test_cut (CLIENT_TEST_CUT_NOTIFY, true, false, true);
+
+	client_test_cut (CLIENT_TEST_CUT_SILENT, true, false, false);
+	client_test_cut (CLIENT_TEST_CUT_SILENT, true, true, true);
+
+	client_test_cut (CLIENT_TEST_CUT_RESET, true, false, false);
+	client_test_cut (CLIENT_TEST_CUT_RESET, true, true, false);
+
+	// without TLS too
+	client_test_cut (CLIENT_TEST_CUT_RESET, false, false, false);
+	client_test_cut (CLIENT_TEST_CUT_RESET, false, true, false);
+
+	// a NULL client is ignored
+	http_request_client_set_unclean_close (NULL, true);
 
 }
 
@@ -1352,6 +1523,7 @@ void clients_tests_client (void) {
 	test_run (test_client_errors);
 	test_run (test_client_idle);
 	test_run (test_client_left);
+	test_run (test_client_cut);
 	test_run (test_client_http2_responses);
 	test_run (test_client_http2_settings);
 	test_run (test_client_http2_fields);

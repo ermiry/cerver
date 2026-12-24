@@ -102,6 +102,7 @@
 #define CRYPTO_TLS_TICKET_DIGEST		"SHA256"
 
 // what the callback of the tickets returns
+#define CRYPTO_TLS_TICKET_FAILED			(-1)
 #define CRYPTO_TLS_TICKET_NONE			0
 #define CRYPTO_TLS_TICKET_CURRENT		1
 #define CRYPTO_TLS_TICKET_RENEW			2
@@ -659,6 +660,8 @@ static int crypto_tls_ticket_callback (
 ) {
 
 	CryptoTlsSession *session = (CryptoTlsSession *) SSL_get_app_data (ssl);
+	if (!session) return CRYPTO_TLS_TICKET_FAILED;
+
 	CryptoTlsContext *context = session->context;
 
 	(void) pthread_mutex_lock (&context->mutex);
@@ -2025,8 +2028,12 @@ CryptoTlsSession *cerver_crypto_provider_tls_session_create (
 		if (created) {
 			BIO_set_data (session->bio, session);
 			SSL_set_bio (session->ssl, session->bio, session->bio);
-			(void) SSL_set_app_data (session->ssl, session);
 
+			// its callbacks find the session in the SSL: without it there is no session
+			created = (SSL_set_app_data (session->ssl, session) == 1);
+		}
+
+		if (created) {
 			if (context->server) SSL_set_accept_state (session->ssl);
 			else created = crypto_tls_session_client (session, server_name, destination);
 		}

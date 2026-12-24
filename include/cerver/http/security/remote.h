@@ -120,6 +120,8 @@ typedef unsigned int (*HttpAuthResponseHandler)(
  * @retval 0 the answer authenticated the request (threads, or an authentication with the body)
  * @retval 1 it did not, or a NULL argument, or no memory, or a cerver built without `CURL=1`
  * @warning Only an authentication handler calls it; with an event loop, the handler returns at once with its value.
+ * A handler that leaves a request waiting and returns any other value has its request rejected, and the remote
+ * request is never sent.
  * @since 2.1b-24
  */
 CERVER_EXPORT unsigned int http_auth_request (

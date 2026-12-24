@@ -1018,7 +1018,10 @@ CERVER_EXPORT void http_group_set_pool (
  * @param[in] listener_id the listener, the id that cerver_listener_add () set or CERVER_LISTENER_MAIN; the cerver does
  * not start if it does not exist
  * @note There is only one tree of routes: the same method of a path can not have a handler in each listener.
- * @note The static paths and the routes of the first routes API are served in every listener, but a route of the first
+ * @note The files of the static paths are served in every listener, but the one of a path without params that has an
+ * endpoint for the method of the request in another listener is not served; a param or a wildcard that a listener does
+ * not serve does not hide the files there.
+ * @note The routes of the first routes API are served in every listener, but a route of the first
  * API is not added when a group has its same method and path.
  * @note Add the listener before http_cerver_routes_compile (): its errors are not removed by another call.
  * @note A path without any route is answered by the catch all route, so a client can tell it from a hidden one; with

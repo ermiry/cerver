@@ -210,7 +210,12 @@ typedef struct CerverEventData {
 
 	/** @brief The client of the event, NULL if it does not have one. */
 	const struct _Client *client;
-	/** @brief The connection of the event, NULL if it does not have one. */
+	/**
+	 * @brief The connection of the event, NULL if it does not have one.
+	 *
+	 * @note CERVER_EVENT_CLIENT_FAILED_AUTH and CERVER_EVENT_ADMIN_FAILED_AUTH do not have it when the connection used
+	 * the last of its tries (`max_auth_tries`): it was dropped before the event.
+	 */
 	const struct _Connection *connection;
 
 	/**

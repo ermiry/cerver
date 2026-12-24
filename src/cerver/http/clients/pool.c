@@ -72,10 +72,12 @@ u8 http_request_client_connection_send (
 
 size_t http_request_client_connection_read (
 	const HttpRequestClientConnection *connection, void *buffer, const size_t size,
-	const struct timespec *deadline, HttpRequestClientError *error
+	const struct timespec *deadline, HttpRequestClientError *error, bool *ended
 ) {
 
 	size_t read = 0;
+
+	if (ended) *ended = false;
 
 	bool waiting = true;
 	while (waiting) {
@@ -95,12 +97,19 @@ size_t http_request_client_connection_read (
 			// a TLS record that is not complete yet waits for its bytes
 			else if (!received || ((errno != EAGAIN) && (errno != EWOULDBLOCK) && (errno != EINTR))) {
 				*error = HTTP_REQUEST_CLIENT_ERROR_RECEIVE;
+				if (ended) *ended = !received;
 				waiting = false;
 			}
 		}
 	}
 
 	return read;
+
+}
+
+bool http_request_client_connection_is_truncated (const HttpRequestClientConnection *connection) {
+
+	return connection->socket->tls && tls_connection_is_truncated (connection->socket->tls);
 
 }
 

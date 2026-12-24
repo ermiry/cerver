@@ -254,6 +254,16 @@ static unsigned int remote_authenticate_ignored (const HttpReceive *receive, con
 
 }
 
+// an authentication that leaves a remote request and accepts by itself, without what http_auth_request () returned:
+// with an event loop its request is rejected, the answer that it asked for never came
+static unsigned int remote_authenticate_accepted (const HttpReceive *receive, const HttpRequest *request) {
+
+	(void) remote_authenticate (receive, request);
+
+	return 0;
+
+}
+
 static void remote_secret (const HttpReceive *receive, const HttpRequest *request) {
 
 	(void) request;
@@ -395,6 +405,11 @@ static void remote_cerver_prepare (RemoteServer *server, const CerverHandlerType
 	http_group_set_auth (ignored, HTTP_ROUTE_AUTH_TYPE_CUSTOM);
 	http_group_set_authentication_handler (ignored, remote_authenticate_ignored);
 	(void) http_group_get (ignored, "fast", remote_secret);
+
+	HttpGroup *accepted = http_cerver_group_create (http_cerver, "accepted");
+	http_group_set_auth (accepted, HTTP_ROUTE_AUTH_TYPE_CUSTOM);
+	http_group_set_authentication_handler (accepted, remote_authenticate_accepted);
+	(void) http_group_get (accepted, "fast", remote_secret);
 
 	HttpGroup *late = http_cerver_group_create (http_cerver, "late");
 	http_group_set_auth (late, HTTP_ROUTE_AUTH_TYPE_CUSTOM);
@@ -669,6 +684,19 @@ static void remote_check_model (const CerverHandlerType type) {
 	test_check_unsigned_eq (
 		__atomic_load_n (&remote_answers, __ATOMIC_SEQ_CST), (type == CERVER_HANDLER_TYPE_EVENTS) ? 6 : 7, NULL
 	);
+
+	// a handler that accepts with a remote request left waiting is not believed: with an event loop its request is
+	// rejected and its remote request is never sent; with threads the answer came inside the call, and the handler
+	// decides
+	const bool loop = (type == CERVER_HANDLER_TYPE_EVENTS);
+	const unsigned int answers = __atomic_load_n (&remote_answers, __ATOMIC_SEQ_CST);
+
+	test_check_unsigned_eq (
+		remote_status (server.port, "GET", "/accepted/fast", remote_bad_token, NULL), loop ? 401 : 200, NULL
+	);
+
+	(void) usleep ((useconds_t) (test_milliseconds (REMOTE_SETTLE_MILLISECONDS) * REMOTE_MICROSECONDS_PER_MILLISECOND));
+	test_check_unsigned_eq (__atomic_load_n (&remote_answers, __ATOMIC_SEQ_CST), loop ? answers : (answers + 1), NULL);
 
 	remote_check_continue (server.port);
 	remote_check_pieces (server.port);

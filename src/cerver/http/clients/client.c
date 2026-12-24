@@ -154,6 +154,12 @@ void http_request_client_set_max_body_size (HttpRequestClient *client, const siz
 
 }
 
+void http_request_client_set_unclean_close (HttpRequestClient *client, const bool tolerated) {
+
+	if (client) client->unclean_close = tolerated;
+
+}
+
 void http_request_client_set_http2 (HttpRequestClient *client, const HttpRequestClientHttp2 http2) {
 
 	if (client) client->http2 = http2;

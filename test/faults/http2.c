@@ -73,6 +73,10 @@
 // the path of the requests without a connection (faults_http2_pseudo)
 #define FAULTS_HTTP2_REQUEST_PATH			"/faults"
 
+// its query: a request that lost it would be another one
+#define FAULTS_HTTP2_REQUEST_QUERY			"first=1"
+#define FAULTS_HTTP2_REQUEST_TARGET			FAULTS_HTTP2_REQUEST_PATH "?" FAULTS_HTTP2_REQUEST_QUERY
+
 // the cerver of the requests without a connection, that never starts
 #define FAULTS_HTTP2_REQUEST_CERVER			"faults-http2-request"
 
@@ -136,7 +140,7 @@ typedef struct FaultsHttp2Pseudo {
 } FaultsHttp2Pseudo;
 
 static const FaultsHttp2Pseudo faults_http2_pseudo[] = {
-	{ ":method", "GET" }, { ":scheme", "http" }, { ":path", "/faults" }, { ":authority", "localhost" }
+	{ ":method", "GET" }, { ":scheme", "http" }, { ":path", FAULTS_HTTP2_REQUEST_TARGET }, { ":authority", "localhost" }
 };
 
 #define FAULTS_HTTP2_N_PSEUDO				(sizeof (faults_http2_pseudo) / sizeof (faults_http2_pseudo[0]))
@@ -687,9 +691,15 @@ static void faults_http2_request_header_failed (
 }
 
 // the header that is repeated can not grow, and the arena of the custom ones can not be created
+// the first value of a header that cerver knows can not be saved: a request without it would be another one
 static void faults_http2_request_headers (void) {
 
 	FaultsHttp2Stream stream;
+	faults_http2_stream_open (&stream);
+	faults_http2_request_header_failed (&stream, FAULTS_FUNCTION_MALLOC, faults_http2_accept, faults_http2_small_value);
+	test_check_unsigned_eq (stream.request.verdict, HTTP_RECEIVE_VERDICT_FAILED, NULL);
+	faults_http2_stream_end (&stream);
+
 	faults_http2_stream_open (&stream);
 	test_check_unsigned_eq (
 		faults_http2_stream_field (&stream, faults_http2_accept, faults_http2_small_value), HTTP2_REQUEST_ERROR_NONE, NULL
@@ -706,14 +716,19 @@ static void faults_http2_request_headers (void) {
 
 }
 
-// a request without its url is rejected and saves nothing more; any other has its whole url
+// a request without its url or without its query is rejected and saves nothing more; any other has its whole target
 // the value of Host is saved after the url, and it is not checked here
 static void faults_http2_request_head_check (const FaultsHttp2Stream *stream, unsigned int *rejected) {
 
 	const HttpRequest *request = stream->receive->request;
 
-	if (request->url) {
+	// a request that is not rejected has the path and the query of its target
+	if (stream->request.verdict == HTTP_RECEIVE_VERDICT_NONE) {
+		test_check_ptr (request->url);
 		test_check_str_eq (request->url->str, FAULTS_HTTP2_REQUEST_PATH, NULL);
+
+		test_check_ptr (request->query);
+		test_check_str_eq (request->query->str, FAULTS_HTTP2_REQUEST_QUERY, NULL);
 	}
 
 	else {
