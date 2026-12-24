@@ -1,11 +1,14 @@
 #include <errno.h>
+#include <limits.h>
 #include <stdbool.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
 
 #include <dirent.h>
+#include <sys/prctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -20,6 +23,7 @@
 #include <cerver/files/files.h>
 #include <cerver/handler/handler.h>
 
+#include <cerver/http/core/admin.h>
 #include <cerver/http/core/handler.h>
 #include <cerver/http/core/http.h>
 #include <cerver/http/core/limits.h>
@@ -36,6 +40,8 @@
 #include <cerver/http/responses/response.h>
 #include <cerver/http/routes/route.h>
 #include <cerver/http/security/auth.h>
+#include <cerver/version.h>
+#include <cerver/threads/worker.h>
 
 #include "../test.h"
 #include "http.h"
@@ -77,6 +83,10 @@
 #define TEST_RECEIVE_PRIVATE_FILE			TEST_RECEIVE_PRIVATE_PATH "/report.txt"
 
 #define TEST_RECEIVE_DIRECTORY_MODE			0755
+#define TEST_RECEIVE_MODE_MASK				0777
+#define TEST_RECEIVE_OTHER_USER				65534
+#define TEST_RECEIVE_REUSED_PATH			TEST_RECEIVE_ROOT_PATH "/reused"
+#define TEST_RECEIVE_MOVED_PATH				TEST_RECEIVE_ROOT_PATH "/moved"
 
 #define TEST_RECEIVE_ROUTE_TOKENS			(HTTP_TREE_DEFAULT_MAX_PARAMS + 4)
 
@@ -111,6 +121,8 @@ typedef struct TestReceiveFile {
 	char content[TEST_RECEIVE_VALUE_SIZE];
 	char original_filename[TEST_RECEIVE_VALUE_SIZE];
 	char filename[TEST_RECEIVE_VALUE_SIZE];
+	unsigned int mode;
+	unsigned int directory_mode;
 	char saved_filename[TEST_RECEIVE_PATH_SIZE];
 
 } TestReceiveFile;
@@ -148,6 +160,11 @@ typedef struct TestReceiveObserved {
 	char param[TEST_RECEIVE_VALUE_SIZE];
 
 	unsigned int n_parts;
+
+	// what the request says of its parts
+	unsigned int n_request_files;
+	unsigned int n_request_values;
+
 	char part_name[TEST_RECEIVE_VALUE_SIZE];
 	char part_value[TEST_RECEIVE_VALUE_SIZE];
 
@@ -167,6 +184,9 @@ static TestReceiveObserved observed;
 typedef struct TestReceiveResult {
 
 	HttpReceiveStatus status;
+
+	// the status of the response that the receive keeps for its log
+	http_status sent_status;
 
 	size_t response_len;
 	char response[TEST_RECEIVE_RESPONSE_SIZE];
@@ -334,6 +354,25 @@ static void test_receive_render_handler (
 
 }
 
+// GET /v2/render/:type, the render methods with a status that is not the default one
+static void test_receive_render_status_handler (
+	const HttpReceive *http_receive, const HttpRequest *request
+) {
+
+	const String *type = http_request_get_param (request, "type");
+
+	if (type && !strcmp (type->str, "text")) {
+		(void) http_response_render_text (http_receive, HTTP_STATUS_ACCEPTED, "text", strlen ("text"));
+	}
+
+	else {
+		(void) http_response_render_json (
+			http_receive, HTTP_STATUS_ACCEPTED, render_json_body, strlen (render_json_body)
+		);
+	}
+
+}
+
 static unsigned int observed_before = 0;
 static unsigned int observed_after = 0;
 
@@ -407,6 +446,16 @@ static void test_receive_observe_file (const MultiPart *multi_part) {
 			file->size = fread (file->content, 1, TEST_RECEIVE_VALUE_SIZE - 1, saved);
 			(void) fclose (saved);
 		}
+
+		struct stat status;
+		if (!stat (file->saved_filename, &status)) file->mode = (unsigned int) status.st_mode & TEST_RECEIVE_MODE_MASK;
+
+		char directory[TEST_RECEIVE_PATH_SIZE] = { 0 };
+		(void) snprintf (directory, TEST_RECEIVE_PATH_SIZE, "%s", file->saved_filename);
+
+		char *name = strrchr (directory, '/');
+		if (name) *name = '\0';
+		if (!stat (directory, &status)) file->directory_mode = (unsigned int) status.st_mode & TEST_RECEIVE_MODE_MASK;
 	}
 
 }
@@ -417,6 +466,9 @@ static void test_receive_upload_handler (
 ) {
 
 	observed.n_handled += 1;
+
+	observed.n_request_files = http_request_get_n_files (request);
+	observed.n_request_values = http_request_get_n_values (request);
 
 	if (http_request_multi_parts_iter_start (request)) {
 		const MultiPart *multi_part = http_request_multi_parts_iter_get_next (request);
@@ -435,6 +487,61 @@ static void test_receive_upload_handler (
 	observed.min_file_size = http_receive->file_stats->min_file_size;
 	observed.max_file_size = http_receive->file_stats->max_file_size;
 	observed.sum_file_size = http_receive->file_stats->sum_file_size;
+
+	(void) http_response_send (oki_doki, http_receive);
+
+}
+
+static void test_receive_write_file (const char *filename, const char *content);
+
+// POST /test/print, prints the parts with the two functions
+static void test_receive_print_handler (
+	const HttpReceive *http_receive, const HttpRequest *request
+) {
+
+	http_request_multi_parts_print (request);
+	http_request_multi_parts_files_print (request);
+
+	test_receive_upload_handler (http_receive, request);
+
+}
+
+// POST /test/reuse, the path of the file that was moved is taken by another one before the request ends
+static void test_receive_reuse_handler (
+	const HttpReceive *http_receive, const HttpRequest *request
+) {
+
+	MultiPart *multi_part = (MultiPart *) http_request_multi_parts_get (request, "first");
+	test_check_ptr (multi_part);
+
+	test_check_unsigned_eq (http_multi_part_move_file (multi_part, TEST_RECEIVE_REUSED_PATH), 0, NULL);
+	test_receive_write_file (http_multi_part_get_saved_filename (multi_part), "another");
+
+	test_receive_upload_handler (http_receive, request);
+
+}
+
+static unsigned int n_moved_files = 0;
+
+// POST /test/move, moves each file with one of the two functions
+static void test_receive_move_handler (
+	const HttpReceive *http_receive, const HttpRequest *request
+) {
+
+	if (http_request_multi_parts_iter_start (request)) {
+		MultiPart *multi_part = (MultiPart *) http_request_multi_parts_iter_get_next (request);
+		while (multi_part) {
+			if (http_multi_part_is_file (multi_part)) {
+				const unsigned int failed = n_moved_files ?
+					http_multi_part_move_file_generate_destination (multi_part, "%s-%u", TEST_RECEIVE_MOVED_PATH, n_moved_files) :
+					http_multi_part_move_file (multi_part, TEST_RECEIVE_MOVED_PATH "-0");
+
+				if (!failed && http_multi_part_get_moved_file (multi_part)) n_moved_files += 1;
+			}
+
+			multi_part = (MultiPart *) http_request_multi_parts_iter_get_next (request);
+		}
+	}
 
 	(void) http_response_send (oki_doki, http_receive);
 
@@ -510,6 +617,8 @@ static void test_receive_files_create (void) {
 	(void) mkdir (TEST_RECEIVE_PUBLIC_DIRECTORY, TEST_RECEIVE_DIRECTORY_MODE);
 	(void) mkdir (TEST_RECEIVE_PRIVATE_PATH, TEST_RECEIVE_DIRECTORY_MODE);
 
+	// a run that failed could leave it without its permissions
+	(void) unlink (TEST_RECEIVE_PUBLIC_FILE);
 	test_receive_write_file (TEST_RECEIVE_PUBLIC_FILE, public_file_content);
 	test_receive_write_file (TEST_RECEIVE_SECRET_FILE, secret_file_content);
 	test_receive_write_file (TEST_RECEIVE_PRIVATE_FILE, private_file_content);
@@ -573,6 +682,7 @@ static void test_receive_groups_create (HttpCerver *http_cerver) {
 	test_check_ptr (http_group_patch (v2, "items/:id", test_receive_patch_handler));
 	test_check_ptr (http_group_get (v2, "users/:name", test_receive_named_param_handler));
 	test_check_ptr (http_group_get (v2, "render", test_receive_render_handler));
+	test_check_ptr (http_group_get (v2, "render/:type", test_receive_render_status_handler));
 
 	HttpEndpoint *forbidden = http_group_post (v2, "items/:id", test_receive_echo_handler);
 	test_check_unsigned_eq (http_endpoint_add_before (forbidden, test_receive_forbid_before), 0, NULL);
@@ -588,11 +698,35 @@ static void test_receive_groups_create (HttpCerver *http_cerver) {
 	HttpEndpoint *socket = http_group_get (v2, "socket", test_receive_echo_handler);
 	http_endpoint_set_modifier (socket, HTTP_ROUTE_MODIFIER_WEB_SOCKET);
 
+	// a wildcard, like the one of a proxy, and the same with the modifier of its group
+	test_check_ptr (http_group_post (v2, "forward/*path", test_receive_upload_handler));
+
+	HttpGroup *proxy = http_group_create (v2, "proxy");
+	http_group_set_modifier (proxy, HTTP_ROUTE_MODIFIER_MULTI_PART);
+	test_check_ptr (http_group_post (proxy, "*path", test_receive_upload_handler));
+
 	HttpGroup *cors = http_group_create (v2, "cors");
 	http_group_set_cors (cors, true);
 	test_check_ptr (http_group_get (cors, "resource", test_receive_echo_handler));
 
 	test_check_unsigned_eq (http_cerver_add_origin_to_whitelist (http_cerver, TEST_RECEIVE_ALLOWED_ORIGIN), 0, NULL);
+
+}
+
+static void test_receive_uploads_clean (void) {
+
+	char path[TEST_RECEIVE_PATH_SIZE << 1] = { 0 };
+
+	DIR *directory = opendir (TEST_RECEIVE_UPLOADS_PATH);
+	test_check_ptr (directory);
+
+	const struct dirent *entry = NULL;
+	while ((entry = readdir (directory))) {
+		(void) snprintf (path, sizeof (path), "%s/%s", TEST_RECEIVE_UPLOADS_PATH, entry->d_name);
+		(void) unlink (path);
+	}
+
+	(void) closedir (directory);
 
 }
 
@@ -615,9 +749,19 @@ static Cerver *test_receive_cerver_create (void) {
 	HttpRoute *upload_route = test_receive_child_route (main_route, "upload", test_receive_upload_handler);
 	http_route_set_modifier (upload_route, HTTP_ROUTE_MODIFIER_MULTI_PART);
 
+	HttpRoute *move_route = test_receive_child_route (main_route, "move", test_receive_move_handler);
+	http_route_set_modifier (move_route, HTTP_ROUTE_MODIFIER_MULTI_PART);
+
+	HttpRoute *print_route = test_receive_child_route (main_route, "print", test_receive_print_handler);
+	http_route_set_modifier (print_route, HTTP_ROUTE_MODIFIER_MULTI_PART);
+
+	HttpRoute *reuse_route = test_receive_child_route (main_route, "reuse", test_receive_reuse_handler);
+	http_route_set_modifier (reuse_route, HTTP_ROUTE_MODIFIER_MULTI_PART);
+
 	HttpRoute *private_route = test_receive_child_route (main_route, "private", test_receive_upload_handler);
 	http_route_set_auth (private_route, HTTP_ROUTE_AUTH_TYPE_CUSTOM);
 	http_route_set_authentication_handler (private_route, test_receive_authentication_handler);
+	http_route_set_modifier (private_route, HTTP_ROUTE_MODIFIER_MULTI_PART);
 
 	HttpRoute *bearer_route = test_receive_child_route (main_route, "bearer", test_receive_echo_handler);
 	http_route_set_auth (bearer_route, HTTP_ROUTE_AUTH_TYPE_BEARER);
@@ -626,6 +770,14 @@ static Cerver *test_receive_cerver_create (void) {
 	http_route_set_auth (body_route, HTTP_ROUTE_AUTH_TYPE_CUSTOM);
 	http_route_set_authentication_handler (body_route, test_receive_body_authentication_handler);
 	http_route_set_authentication_with_body (body_route, true);
+	http_route_set_modifier (body_route, HTTP_ROUTE_MODIFIER_MULTI_PART);
+
+	// a route does not take the modifier of its parent, and its parent does not take the one of its children
+	(void) test_receive_child_route (upload_route, "child", test_receive_upload_handler);
+
+	HttpRoute *protected_route = test_receive_child_route (main_route, "protected", test_receive_upload_handler);
+	http_route_set_auth (protected_route, HTTP_ROUTE_AUTH_TYPE_CUSTOM);
+	http_route_set_authentication_handler (protected_route, test_receive_authentication_handler);
 
 	http_cerver_route_register (http_cerver, main_route);
 
@@ -747,6 +899,7 @@ static void test_receive_feed (
 	}
 
 	result.status = http_receive->receive_status;
+	result.sent_status = http_receive->status;
 
 	// a request that was not completed is closed like the receive loop does
 	if (connection->socket->sock_fd != -1) connection_end (connection);
@@ -1895,6 +2048,82 @@ static void test_receive_part_name_case (
 
 }
 
+#define TEST_RECEIVE_COUNT_PARTS		4
+
+#define TEST_RECEIVE_COUNT_FILES		300
+#define TEST_RECEIVE_COUNT_VALUES		400
+
+// the last one is the most parts that a request has by default
+static const unsigned int count_parts[TEST_RECEIVE_COUNT_PARTS] = {
+	255, 256, 257, HTTP_CERVER_DEFAULT_MAX_MULTIPART_PARTS
+};
+
+// a request with that number of files and that number of values, all with the same name
+static char *test_receive_count_request (const unsigned int n_files, const unsigned int n_values) {
+
+	const size_t size = ((size_t) (n_files + n_values) + 1) * TEST_RECEIVE_PART_REQUEST_SIZE;
+
+	char *body = (char *) calloc (size, sizeof (char));
+	char *request = (char *) calloc (size, sizeof (char));
+	test_check_ptr (body);
+	test_check_ptr (request);
+
+	int body_len = 0;
+	for (unsigned int i = 0; i < (n_files + n_values); i++) {
+		body_len += snprintf (
+			body + body_len, size - (size_t) body_len,
+			"--" TEST_RECEIVE_PART_BOUNDARY "\r\n"
+			"Content-Disposition: form-data; name=\"part\"%s\r\n"
+			"\r\n"
+			"%s\r\n",
+			(i < n_files) ? "; filename=\"part.txt\"" : "", TEST_RECEIVE_PART_CONTENT
+		);
+	}
+
+	body_len += snprintf (
+		body + body_len, size - (size_t) body_len, "--" TEST_RECEIVE_PART_BOUNDARY "--\r\n"
+	);
+
+	(void) snprintf (request, size, TEST_RECEIVE_PART_REQUEST_FORMAT, body_len, body);
+
+	free (body);
+
+	return request;
+
+}
+
+static void test_receive_count_case (
+	Cerver *cerver, const char *case_name, const unsigned int n_files, const unsigned int n_values
+) {
+
+	char *request = test_receive_count_request (n_files, n_values);
+
+	test_receive_whole_case (cerver, case_name, request);
+
+	test_receive_expect (test_receive_status_is ("200"));
+	test_receive_expect (observed.n_parts == (n_files + n_values));
+	test_receive_expect (observed.n_request_files == n_files);
+	test_receive_expect (observed.n_request_values == n_values);
+	test_receive_expect (test_receive_uploads_count () == 0);
+
+	free (request);
+
+}
+
+// a request counts every one of its files and of its values, up to the most parts that it can have
+static void test_receive_parts_count (Cerver *cerver) {
+
+	for (unsigned int i = 0; i < TEST_RECEIVE_COUNT_PARTS; i++) {
+		test_receive_count_case (cerver, "the count of the values of a request", 0, count_parts[i]);
+		test_receive_count_case (cerver, "the count of the files of a request", count_parts[i], 0);
+	}
+
+	// both counts in the same request
+	test_receive_count_case (cerver, "the count of the files and the values of a request",
+		TEST_RECEIVE_COUNT_FILES, TEST_RECEIVE_COUNT_VALUES);
+
+}
+
 // the header of a part was cut at 255 bytes in silence, so a long name arrived cut;
 // a name in UTF-8 arrives byte by byte, without a normalization (NFC and NFD stay different)
 static void test_receive_part_headers (Cerver *cerver) {
@@ -2476,6 +2705,178 @@ static void test_receive_static_case (
 
 }
 
+// a static file that exists but that can not be opened is answered once, with 500
+static void test_receive_static_unreadable (Cerver *cerver) {
+
+	HttpCerver *http_cerver = http_cerver_get (cerver);
+	const size_t n_unanswered = http_cerver->n_unanswered_requests;
+
+	test_check_int_eq (chmod (TEST_RECEIVE_PUBLIC_FILE, 0), 0, NULL);
+
+	// root can open it, so the request is handled by another user
+	const uid_t user = geteuid ();
+	if (!user) test_check_int_eq (seteuid (TEST_RECEIVE_OTHER_USER), 0, NULL);
+
+	static const char *methods[] = { "GET", "HEAD" };
+	for (size_t i = 0; i < (sizeof (methods) / sizeof (const char *)); i++) {
+		char request[TEST_RECEIVE_BEARER_REQUEST_SIZE];
+		(void) snprintf (
+			request, TEST_RECEIVE_BEARER_REQUEST_SIZE,
+			"%s %s HTTP/1.1\r\nHost: localhost:8080\r\nConnection: keep-alive\r\n\r\n"
+			"GET /test/echo HTTP/1.1\r\nHost: localhost:8080\r\n\r\n", methods[i], public_file_url
+		);
+
+		test_receive_whole_case (cerver, "a static file that can not be opened", request);
+
+		test_receive_expect (test_receive_status_is ("500"));
+		test_receive_expect (test_receive_count_responses () == 1);
+		test_receive_expect (observed.n_handled == 0);
+		test_receive_expect (strstr (result.response, public_file_content) == NULL);
+		test_receive_expect (http_cerver->n_unanswered_requests == n_unanswered);
+	}
+
+	if (!user) {
+		test_check_int_eq (seteuid (user), 0, NULL);
+
+		// the change of user leaves the process as one that others can not trace, and the check of the leaks traces it
+		test_check_int_eq (prctl (PR_SET_DUMPABLE, 1), 0, NULL);
+	}
+
+	test_check_int_eq (chmod (TEST_RECEIVE_PUBLIC_FILE, S_IRUSR | S_IWUSR), 0, NULL);
+
+}
+
+#define TEST_RECEIVE_VIDEO_FILE				TEST_RECEIVE_ROOT_PATH "/video.webm"
+#define TEST_RECEIVE_SOCKET_FILE			TEST_RECEIVE_ROOT_PATH "/socket.webm"
+#define TEST_RECEIVE_FIFO_TIMEOUT			10
+#define TEST_RECEIVE_FIFO_FILE				TEST_RECEIVE_ROOT_PATH "/fifo.webm"
+#define TEST_RECEIVE_UNREADABLE_FILE		TEST_RECEIVE_ROOT_PATH "/unreadable.webm"
+
+static const char *video_file_content = { "0123456789" };
+
+// the path that the handlers of /file and /video send, and what they returned
+static const char *sent_path = NULL;
+static u8 sent_result = 0;
+
+static bool test_receive_has_header (const char *header);
+
+static void test_receive_file_handler (const HttpReceive *http_receive, const HttpRequest *request) {
+
+	(void) request;
+
+	sent_result = http_response_send_file (http_receive, HTTP_STATUS_OK, sent_path);
+	if (sent_result) (void) http_response_send (not_found_error, http_receive);
+
+}
+
+static void test_receive_video_handler (const HttpReceive *http_receive, const HttpRequest *request) {
+
+	(void) request;
+
+	sent_result = http_response_handle_video (http_receive, sent_path);
+	if (sent_result) (void) http_response_send (not_found_error, http_receive);
+
+}
+
+static void test_receive_sent_case (
+	Cerver *cerver, const char *method, const char *url, const char *headers,
+	const char *path, const char *status, const char *body
+) {
+
+	char request[TEST_RECEIVE_BEARER_REQUEST_SIZE];
+	(void) snprintf (
+		request, TEST_RECEIVE_BEARER_REQUEST_SIZE,
+		"%s %s HTTP/1.1\r\nHost: localhost:8080\r\n%s\r\n", method, url, headers
+	);
+
+	sent_path = path;
+	test_receive_whole_case (cerver, path, request);
+
+	test_receive_expect (test_receive_status_is (status));
+	test_receive_expect (test_receive_count_responses () == 1);
+
+	if (body) {
+		const char *end = strstr (result.response, "\r\n\r\n");
+		test_receive_expect (end && !strcmp (end + strlen ("\r\n\r\n"), body));
+	}
+
+}
+
+// a file that can not be sent never gets a 200, and a HEAD never gets a body
+static void test_receive_sent_files (void) {
+
+	Cerver *cerver = cerver_create_web ("test-receive-sent", 8080, 2);
+	test_check_ptr (cerver);
+	HttpCerver *http_cerver = http_cerver_get (cerver);
+
+	HttpGroup *files = http_cerver_group_create (http_cerver, "/");
+	test_check_ptr (http_group_get (files, "file", test_receive_file_handler));
+	test_check_ptr (http_group_get (files, "video", test_receive_video_handler));
+	test_check_unsigned_eq (http_cerver_init (http_cerver), 0, NULL);
+
+	// a run that failed could leave them
+	(void) unlink (TEST_RECEIVE_UNREADABLE_FILE);
+	(void) unlink (TEST_RECEIVE_SOCKET_FILE);
+	(void) unlink (TEST_RECEIVE_FIFO_FILE);
+
+	test_receive_write_file (TEST_RECEIVE_VIDEO_FILE, video_file_content);
+	test_receive_write_file (TEST_RECEIVE_UNREADABLE_FILE, video_file_content);
+	test_check_int_eq (chmod (TEST_RECEIVE_UNREADABLE_FILE, 0), 0, NULL);
+
+	// it exists but it can not be opened, also by root
+	test_check_int_eq (mknod (TEST_RECEIVE_SOCKET_FILE, S_IFSOCK | S_IRUSR | S_IWUSR, 0), 0, NULL);
+
+	// without a writer, to open it would block
+	test_check_int_eq (mkfifo (TEST_RECEIVE_FIFO_FILE, S_IRUSR | S_IWUSR), 0, NULL);
+
+	static const char *urls[] = { "/file", "/video" };
+	for (size_t i = 0; i < (sizeof (urls) / sizeof (const char *)); i++) {
+		test_receive_sent_case (cerver, "GET", urls[i], "", TEST_RECEIVE_VIDEO_FILE, "200", video_file_content);
+		test_receive_expect (sent_result == 0);
+
+		test_receive_sent_case (cerver, "HEAD", urls[i], "", TEST_RECEIVE_VIDEO_FILE, "200", "");
+		test_receive_expect (sent_result == 0);
+		test_receive_expect (test_receive_has_header ("Content-Length: 10\r\n"));
+
+		test_receive_sent_case (cerver, "GET", urls[i], "", TEST_RECEIVE_UPLOADS_PATH, "404", NULL);
+		test_receive_sent_case (cerver, "GET", urls[i], "", TEST_RECEIVE_SOCKET_FILE, "404", NULL);
+
+		// a test that blocks fails
+		(void) alarm (TEST_RECEIVE_FIFO_TIMEOUT);
+		test_receive_sent_case (cerver, "GET", urls[i], "", TEST_RECEIVE_FIFO_FILE, "404", NULL);
+		(void) alarm (0);
+
+		test_receive_sent_case (cerver, "GET", urls[i], "", TEST_RECEIVE_ROOT_PATH "/nothing", "404", NULL);
+
+		if (geteuid ()) test_receive_sent_case (cerver, "GET", urls[i], "", TEST_RECEIVE_UNREADABLE_FILE, "404", NULL);
+	}
+
+	test_receive_sent_case (cerver, "GET", "/video", "Range: bytes=2-4\r\n", TEST_RECEIVE_VIDEO_FILE, "206", "234");
+	test_receive_sent_case (cerver, "HEAD", "/video", "Range: bytes=2-4\r\n", TEST_RECEIVE_VIDEO_FILE, "200", "");
+	test_receive_expect (test_receive_has_header ("Content-Length: 10\r\n"));
+
+	// the biggest start and the last byte
+	test_receive_sent_case (cerver, "GET", "/video", "Range: bytes=9223372036854775807-\r\n", TEST_RECEIVE_VIDEO_FILE, "416", NULL);
+	test_receive_sent_case (cerver, "GET", "/video", "Range: bytes=10-\r\n", TEST_RECEIVE_VIDEO_FILE, "416", NULL);
+	test_receive_sent_case (cerver, "GET", "/video", "Range: bytes=9-\r\n", TEST_RECEIVE_VIDEO_FILE, "206", "9");
+
+	// a chunk without a limit sends the rest of the video
+	static const size_t chunk_sizes[] = { SIZE_MAX, (size_t) LONG_MAX, 8, 9 };
+	for (size_t i = 0; i < (sizeof (chunk_sizes) / sizeof (size_t)); i++) {
+		http_cerver_set_video_chunk_size (http_cerver, chunk_sizes[i]);
+		test_receive_sent_case (cerver, "GET", "/video", "Range: bytes=2-\r\n", TEST_RECEIVE_VIDEO_FILE, "206", "23456789");
+		test_receive_expect (test_receive_has_header ("Content-Range: bytes 2-9/10\r\n"));
+	}
+
+	(void) unlink (TEST_RECEIVE_VIDEO_FILE);
+	(void) unlink (TEST_RECEIVE_UNREADABLE_FILE);
+	(void) unlink (TEST_RECEIVE_SOCKET_FILE);
+	(void) unlink (TEST_RECEIVE_FIFO_FILE);
+
+	(void) cerver_teardown (cerver);
+
+}
+
 // a public static path and a private one, with its authentication
 static Cerver *test_receive_static_cerver_create (
 	const HttpRouteAuthType auth_type, HttpStaticPath **private_path
@@ -2516,6 +2917,7 @@ static void test_receive_static_custom_authentication (void) {
 
 	test_receive_static_case (cerver, "a public file next to a private path", public_file_url, NULL, "200");
 	test_receive_expect (strstr (result.response, public_file_content) != NULL);
+	test_receive_static_unreadable (cerver);
 
 	// a missing file is answered like a protected one, its existence is not told
 	test_receive_static_case (cerver, "a missing file without authentication", missing_file_url, NULL, "401");
@@ -3500,6 +3902,452 @@ static void test_receive_escaped_separators (Cerver *cerver) {
 
 }
 
+static void test_receive_multi_part_to (
+	Cerver *cerver, const char *path, const char *headers
+) {
+
+	const char *body = strstr (multipart_request, "\r\n\r\n") + strlen ("\r\n\r\n");
+
+	char request[TEST_RECEIVE_VALUE_SIZE] = { 0 };
+	(void) snprintf (
+		request, TEST_RECEIVE_VALUE_SIZE,
+		"POST %s HTTP/1.1\r\nHost: localhost:8080\r\n%s"
+		"Content-Type: multipart/form-data; boundary=----CerverBoundary7MA4YWxk\r\n"
+		"Content-Length: %zu\r\n\r\n%s",
+		path, headers, strlen (body), body
+	);
+
+	test_receive_whole_case (cerver, path, request);
+
+}
+
+// the type of a form has no case and it can have parameters (#296)
+static void test_receive_form_content_types (Cerver *cerver) {
+
+	static const char *form_types[] = {
+		"application/x-www-form-urlencoded; charset=utf-8",
+		"Application/X-WWW-Form-Urlencoded",
+		"APPLICATION/X-WWW-FORM-URLENCODED ;charset=UTF-8"
+	};
+
+	char request[TEST_RECEIVE_VALUE_SIZE] = { 0 };
+
+	for (size_t i = 0; i < (sizeof (form_types) / sizeof (const char *)); i++) {
+		(void) snprintf (
+			request, TEST_RECEIVE_VALUE_SIZE,
+			"POST /test/echo HTTP/1.1\r\nHost: localhost:8080\r\n"
+			"Content-Type: %s\r\nContent-Length: 19\r\n\r\n"
+			"a=1&b=hello%%20world",
+			form_types[i]
+		);
+
+		test_receive_whole_case (cerver, form_types[i], request);
+		test_receive_check_urlencoded ();
+	}
+
+	// another type that starts with the one of a form
+	test_receive_whole_case (
+		cerver, "a type that is not the one of a form",
+		"POST /test/echo HTTP/1.1\r\nHost: localhost:8080\r\n"
+		"Content-Type: application/x-www-form-urlencoded-other\r\nContent-Length: 19\r\n\r\n"
+		"a=1&b=hello%20world"
+	);
+
+	test_receive_expect (test_receive_status_is ("200"));
+	test_receive_expect (!strcmp (observed.body_value, ""));
+
+	// the boundary keeps its case
+	const char *body = strstr (multipart_request, "\r\n\r\n") + strlen ("\r\n\r\n");
+
+	(void) snprintf (
+		request, TEST_RECEIVE_VALUE_SIZE,
+		"POST /test/upload HTTP/1.1\r\nHost: localhost:8080\r\n"
+		"Content-Type: Multipart/Form-Data; boundary=----CerverBoundary7MA4YWxk\r\n"
+		"Content-Length: %zu\r\n\r\n%s",
+		strlen (body), body
+	);
+
+	test_receive_whole_case (cerver, "a multi-part type in uppercase", request);
+
+	test_receive_expect (test_receive_status_is ("200"));
+	test_receive_expect (observed.n_files == 2);
+
+}
+
+// the receive keeps the status of a rendered response, its log had a 0 (#294)
+static void test_receive_render_status (Cerver *cerver) {
+
+	static const char *render_requests[] = {
+		"GET /v2/render/text HTTP/1.1\r\nHost: localhost:8080\r\n\r\n",
+		"GET /v2/render/json HTTP/1.1\r\nHost: localhost:8080\r\n\r\n"
+	};
+
+	for (size_t i = 0; i < (sizeof (render_requests) / sizeof (const char *)); i++) {
+		test_receive_whole_case (cerver, render_requests[i], render_requests[i]);
+		test_receive_expect (test_receive_status_is ("202"));
+		test_receive_expect (result.sent_status == HTTP_STATUS_ACCEPTED);
+	}
+
+}
+
+// the modes of the files and the directories of the uploads are the ones that were set (#326)
+static void test_receive_uploads_modes (Cerver *cerver) {
+
+	HttpCerver *http_cerver = (HttpCerver *) cerver->cerver_data;
+
+	const unsigned int file_mode = 0640;
+	const unsigned int dir_mode = 0750;
+
+	http_cerver_set_uploads_file_mode (http_cerver, file_mode);
+	http_cerver_set_uploads_dir_mode (http_cerver, dir_mode);
+	http_cerver_set_uploads_dirname_generator (http_cerver, test_receive_counting_dirname_generator);
+
+	test_receive_whole_case (cerver, "the modes of the uploads", multipart_request);
+
+	http_cerver_set_uploads_dirname_generator (http_cerver, NULL);
+	http_cerver_set_uploads_file_mode (http_cerver, HTTP_CERVER_DEFAULT_UPLOADS_FILE_MODE);
+	http_cerver_set_uploads_dir_mode (http_cerver, HTTP_CERVER_DEFAULT_UPLOADS_DIR_MODE);
+
+	test_receive_expect (test_receive_status_is ("200"));
+	test_receive_expect (observed.n_files == 2);
+	test_receive_expect (observed.files[0].mode == file_mode);
+	test_receive_expect (observed.files[1].mode == file_mode);
+	test_receive_expect (observed.files[0].directory_mode == dir_mode);
+
+}
+
+static void test_receive_check_moved (const unsigned int number, const char *expected) {
+
+	char path[TEST_RECEIVE_PATH_SIZE] = { 0 };
+	(void) snprintf (path, TEST_RECEIVE_PATH_SIZE, "%s-%u", TEST_RECEIVE_MOVED_PATH, number);
+
+	char content[TEST_RECEIVE_PATH_SIZE] = { 0 };
+	FILE *moved = fopen (path, "rb");
+	test_receive_expect (moved != NULL);
+	(void) fread (content, 1, TEST_RECEIVE_PATH_SIZE - 1, moved);
+	(void) fclose (moved);
+
+	test_receive_expect (!strcmp (content, expected));
+
+	(void) unlink (path);
+
+}
+
+// a file that its handler moved is kept when the uploads of the request are deleted (#340)
+static void test_receive_moved_files (Cerver *cerver) {
+
+	n_moved_files = 0;
+	test_receive_multi_part_to (cerver, "/test/move", "");
+
+	test_receive_expect (test_receive_status_is ("200"));
+	test_receive_expect (n_moved_files == 2);
+	test_receive_expect (test_receive_uploads_count () == 0);
+
+	test_receive_check_moved (0, multipart_first_file);
+	test_receive_check_moved (1, multipart_second_file);
+
+}
+
+// a multi-part request without its content is handled without parts, it ended the process (#120)
+static void test_receive_empty_multi_part (Cerver *cerver) {
+
+	test_receive_whole_case (
+		cerver, "a multi-part request without content",
+		"POST /test/upload HTTP/1.1\r\nHost: localhost:8080\r\n"
+		"Content-Type: multipart/form-data; boundary=empty\r\nContent-Length: 0\r\n\r\n"
+	);
+
+	test_receive_expect (test_receive_status_is ("200"));
+	test_receive_expect (observed.n_handled == 1);
+	test_receive_expect (observed.n_parts == 0);
+
+	test_receive_whole_case (
+		cerver, "a multi-part request without its length",
+		"POST /test/upload HTTP/1.1\r\nHost: localhost:8080\r\n"
+		"Content-Type: multipart/form-data; boundary=empty\r\n\r\n"
+	);
+
+	test_receive_expect (test_receive_status_is ("200"));
+	test_receive_expect (observed.n_handled == 1);
+	test_receive_expect (observed.n_parts == 0);
+
+}
+
+static void test_receive_multi_part_body (
+	Cerver *cerver, const char *name, const char *path,
+	const char *content_type, const char *body, const char *status
+) {
+
+	char request[TEST_RECEIVE_BEARER_REQUEST_SIZE];
+	(void) snprintf (
+		request, TEST_RECEIVE_BEARER_REQUEST_SIZE,
+		"POST %s HTTP/1.1\r\nHost: localhost:8080\r\nContent-Type: %s\r\nContent-Length: %zu\r\n\r\n%s",
+		path, content_type, strlen (body), body
+	);
+
+	test_receive_whole_case (cerver, name, request);
+
+	test_receive_expect (test_receive_status_is (status));
+
+}
+
+static const char *part_type = { "multipart/form-data; boundary=part" };
+
+#define TEST_RECEIVE_PART_FILE		\
+	"--part\r\nContent-Disposition: form-data; name=\"first\"; filename=\"a.txt\"\r\n\r\ncontent"
+
+// a file and a value without a name, or with an empty one, that are printed
+static void test_receive_parts_without_name (Cerver *cerver) {
+
+	test_receive_multi_part_body (
+		cerver, "parts without a name", "/test/print", part_type,
+		"--part\r\nContent-Disposition: form-data; filename=\"a.txt\"\r\n\r\ncontent\r\n"
+		"--part\r\nContent-Disposition: form-data; other=\"value\"\r\n\r\nvalue\r\n"
+		"--part\r\nContent-Disposition: form-data; name=\"\"\r\n\r\nvalue\r\n"
+		"--part\r\nContent-Type: text/plain\r\n\r\nvalue\r\n"
+		"--part--\r\n", "200"
+	);
+
+	test_receive_expect (observed.n_handled == 1);
+	test_receive_expect (observed.n_parts == 4);
+	test_receive_expect (test_receive_uploads_count () == 0);
+
+}
+
+// what the cerver counted
+typedef struct TestReceiveCounters {
+
+	size_t n_responses_by_status[HTTP_CERVER_RESPONSES_STATUS_SIZE];
+	size_t n_aborted_requests[HTTP_STAGES][HTTP_ABORT_REASONS];
+	size_t n_vanished_requests[HTTP_STAGES];
+	size_t n_limited_requests;
+	size_t n_timeout_requests;
+	size_t n_unanswered_requests;
+	size_t n_failed_responses;
+
+} TestReceiveCounters;
+
+// starts the counters again after they are read
+static void test_receive_counters_take (Cerver *cerver, TestReceiveCounters *counters) {
+
+	HttpCerver *http_cerver = http_cerver_get (cerver);
+
+	(void) memset (counters, 0, sizeof (TestReceiveCounters));
+
+	(void) memcpy (counters->n_responses_by_status, http_cerver->n_responses_by_status, sizeof (http_cerver->n_responses_by_status));
+	(void) memcpy (counters->n_aborted_requests, http_cerver->n_aborted_requests, sizeof (http_cerver->n_aborted_requests));
+	(void) memcpy (counters->n_vanished_requests, http_cerver->n_vanished_requests, sizeof (http_cerver->n_vanished_requests));
+	counters->n_limited_requests = http_cerver->n_limited_requests;
+	counters->n_timeout_requests = http_cerver->n_timeout_requests;
+	counters->n_unanswered_requests = http_cerver->n_unanswered_requests;
+	counters->n_failed_responses = http_cerver->n_failed_responses;
+
+	(void) memset (http_cerver->n_responses_by_status, 0, sizeof (http_cerver->n_responses_by_status));
+	(void) memset (http_cerver->n_aborted_requests, 0, sizeof (http_cerver->n_aborted_requests));
+	(void) memset (http_cerver->n_vanished_requests, 0, sizeof (http_cerver->n_vanished_requests));
+	http_cerver->n_limited_requests = 0;
+	http_cerver->n_timeout_requests = 0;
+	http_cerver->n_unanswered_requests = 0;
+	http_cerver->n_failed_responses = 0;
+
+}
+
+// the counters of a body that the parser of the parts rejects after a file
+static void test_receive_malformed_counters (Cerver *cerver, TestReceiveCounters *counters) {
+
+	test_receive_counters_take (cerver, counters);
+
+	test_receive_multi_part_body (
+		cerver, "a malformed multi-part body", "/test/upload", part_type, TEST_RECEIVE_PART_FILE "\r\n--partX", "400"
+	);
+	test_receive_expect (result.status == HTTP_RECEIVE_STATUS_PARSER_ERROR);
+	test_receive_expect (test_receive_uploads_count () == 0);
+
+	test_receive_counters_take (cerver, counters);
+
+}
+
+// the end of a chunked body is known with its last chunk, in one or in many pieces
+static void test_receive_multi_part_chunked (
+	Cerver *cerver, const char *body, const TestReceiveCounters *expected
+) {
+
+	char request[TEST_RECEIVE_BEARER_REQUEST_SIZE];
+	const int request_len = snprintf (
+		request, TEST_RECEIVE_BEARER_REQUEST_SIZE,
+		"POST /test/upload HTTP/1.1\r\nHost: localhost:8080\r\nContent-Type: %s\r\nTransfer-Encoding: chunked\r\n\r\n"
+		"%zX\r\n%s\r\n0\r\n\r\n", part_type, strlen (body), body
+	);
+
+	current_case = "a chunked multi-part body that was cut";
+
+	TestReceiveCounters counters;
+	for (unsigned int i = 0; i < 2; i++) {
+		test_receive_counters_take (cerver, &counters);
+
+		if (i) test_receive_feed_bytes (cerver, request, (size_t) request_len);
+		else test_receive_feed_whole (cerver, request, (size_t) request_len);
+
+		test_receive_expect (test_receive_status_is ("400"));
+		test_receive_expect (observed.n_handled == 0);
+		test_receive_expect (result.status == HTTP_RECEIVE_STATUS_PARSER_ERROR);
+		test_receive_expect (test_receive_count_responses () == 1);
+		test_receive_expect (test_receive_uploads_count () == 0);
+
+		// it is counted like the other bodies that are rejected
+		test_receive_counters_take (cerver, &counters);
+		test_receive_expect (!memcmp (&counters, expected, sizeof (TestReceiveCounters)));
+	}
+
+}
+
+// a body that was cut never gets to the handler, and its files are not kept
+static void test_receive_multi_part_last_boundary (Cerver *cerver) {
+
+	// the one that only has the last boundary has no parts
+	static const char *cut_bodies[] = {
+		"-", "--part", "--part\r\n", "--part\r\nContent-Disposition: form-data; name=\"value\"\r\n\r\n",
+		TEST_RECEIVE_PART_FILE, TEST_RECEIVE_PART_FILE "\r\n", TEST_RECEIVE_PART_FILE "\r\n--par",
+		"--part--\r\n", TEST_RECEIVE_PART_FILE "\r\n--part", TEST_RECEIVE_PART_FILE "\r\n--part-", TEST_RECEIVE_PART_FILE "\r\n--part\r\n"
+	};
+
+	TestReceiveCounters expected;
+	test_receive_malformed_counters (cerver, &expected);
+
+	for (size_t i = 0; i < (sizeof (cut_bodies) / sizeof (const char *)); i++) {
+		test_receive_multi_part_chunked (cerver, cut_bodies[i], &expected);
+
+		test_receive_multi_part_body (cerver, "a multi-part body that was cut", "/test/upload", part_type, cut_bodies[i], "400");
+		test_receive_expect (observed.n_handled == 0);
+		test_receive_expect (result.status == HTTP_RECEIVE_STATUS_PARSER_ERROR);
+		test_receive_expect (test_receive_count_responses () == 1);
+		test_receive_expect (test_receive_uploads_count () == 0);
+	}
+
+	// the line break of the last boundary and what follows it are optional
+	static const char *whole_bodies[] = {
+		TEST_RECEIVE_PART_FILE "\r\n--part--", TEST_RECEIVE_PART_FILE "\r\n--part--\r\n",
+		TEST_RECEIVE_PART_FILE "\r\n--part--\r\nthe epilogue\r\n--part"
+	};
+
+	for (size_t i = 0; i < (sizeof (whole_bodies) / sizeof (const char *)); i++) {
+		test_receive_multi_part_body (cerver, "a whole multi-part body", "/test/upload", part_type, whole_bodies[i], "200");
+		test_receive_expect (observed.n_handled == 1);
+		test_receive_expect (observed.n_files == 1);
+	}
+
+}
+
+// the type without its params, or with spaces before them, is also the one of a multi-part request
+static void test_receive_multi_part_types (Cerver *cerver) {
+
+	static const char *whole = { TEST_RECEIVE_PART_FILE "\r\n--part--\r\n" };
+	static const char *without_boundary[] = {
+		"multipart/form-data", "Multipart/Form-Data", "multipart/form-data;", "multipart/form-data ; charset=utf-8"
+	};
+
+	for (size_t i = 0; i < (sizeof (without_boundary) / sizeof (const char *)); i++) {
+		test_receive_multi_part_body (cerver, "a type without a boundary", "/test/upload", without_boundary[i], whole, "400");
+		test_receive_expect (observed.n_handled == 0);
+
+		test_receive_multi_part_body (cerver, "a type that is not taken", "/test/echo", without_boundary[i], whole, "415");
+		test_receive_expect (observed.n_handled == 0);
+	}
+
+	test_receive_multi_part_body (
+		cerver, "a type with spaces", "/test/upload", "multipart/form-data \t; boundary=part", whole, "200"
+	);
+	test_receive_expect (observed.n_files == 1);
+
+	test_receive_multi_part_body (
+		cerver, "a type with spaces that is not taken", "/test/echo", "multipart/form-data ; boundary=part", whole, "415"
+	);
+
+	// another type that starts like it
+	test_receive_multi_part_body (cerver, "another type", "/test/echo", "multipart/form-data-other", whole, "200");
+
+}
+
+// the file that took the path of a moved one is not removed when the request ends
+static void test_receive_reused_path (Cerver *cerver) {
+
+	test_receive_multi_part_body (
+		cerver, "the path of a moved file", "/test/reuse", part_type, TEST_RECEIVE_PART_FILE "\r\n--part--\r\n", "200"
+	);
+
+	test_receive_expect (test_receive_uploads_count () == 1);
+	test_receive_expect (access (TEST_RECEIVE_REUSED_PATH, F_OK) == 0);
+
+	test_receive_uploads_clean ();
+	(void) unlink (TEST_RECEIVE_REUSED_PATH);
+
+}
+
+// the target of a CONNECT is not a path, so it is answered by the catch all route (#341)
+static void test_receive_connect (Cerver *cerver) {
+
+	test_receive_whole_case (
+		cerver, "a CONNECT", "CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n"
+	);
+
+	test_receive_expect (test_receive_status_is ("200"));
+	test_receive_expect (observed.n_handled == 0);
+	test_receive_expect (strstr (result.response, catch_all_message) != NULL);
+
+}
+
+static void test_receive_modifier_case (
+	Cerver *cerver, const char *path, const char *headers, const bool taken
+) {
+
+	test_receive_multi_part_to (cerver, path, headers);
+
+	if (taken) {
+		test_receive_expect (observed.n_handled == 1);
+		test_receive_expect (observed.n_files == 2);
+	}
+
+	else {
+		// the first bytes are the ones of the 415, without a 100 before them
+		test_receive_expect (test_receive_status_is ("415"));
+		test_receive_expect (result.status == HTTP_RECEIVE_STATUS_REJECTED);
+		test_receive_expect (observed.n_handled == 0);
+	}
+
+	test_receive_expect (test_receive_uploads_count () == 0);
+
+}
+
+// only the routes with the modifier receive files,
+// the others saved them although their handlers did not expect them (#112)
+static void test_receive_multi_part_modifier (Cerver *cerver) {
+
+	test_receive_modifier_case (cerver, "/test/upload", "", true);
+	test_receive_modifier_case (cerver, "/test/upload", "Expect: 100-continue\r\n", true);
+	test_receive_modifier_case (cerver, "/v2/proxy/api/images/create", "", true);
+
+	test_receive_modifier_case (cerver, "/test/echo", "", false);
+	test_receive_modifier_case (cerver, "/test", "", false);
+	test_receive_modifier_case (cerver, "/test/upload/child", "", false);
+	test_receive_modifier_case (cerver, "/v2/forward/api/images/create", "", false);
+	test_receive_modifier_case (cerver, "/test/echo", "Expect: 100-continue\r\n", false);
+
+	// the authentication goes first, so nothing says what the route receives
+	char authorization[TEST_RECEIVE_VALUE_SIZE] = { 0 };
+	(void) snprintf (authorization, TEST_RECEIVE_VALUE_SIZE, "Authorization: %s\r\n", valid_authorization);
+	test_receive_modifier_case (cerver, "/test/protected", authorization, false);
+	test_receive_expect (observed.n_authentications == 1);
+
+	test_receive_whole_case (
+		cerver, "a multi-part request without authentication",
+		"POST /test/protected HTTP/1.1\r\nHost: localhost:8080\r\n"
+		"Content-Type: multipart/form-data; boundary=protected\r\nContent-Length: 4\r\n\r\ndata"
+	);
+
+	test_receive_expect (test_receive_status_is ("401"));
+
+}
+
 // a preflight from a whitelisted origin gets the CORS headers
 static void test_receive_cors_preflight (Cerver *cerver) {
 
@@ -3621,6 +4469,295 @@ static void test_receive_preflight_long_headers (Cerver *cerver) {
 		cerver, "a preflight that asks for more headers than the ones of a response",
 		HTTP_CERVER_DEFAULT_MAX_RESPONSE_HEADERS_SIZE, false
 	);
+
+}
+
+#pragma endregion
+
+#pragma region admin
+
+static const char *admin_worker_name = { "test-admin-worker" };
+static const char *admin_header = { "Test Admin" };
+
+static Cerver *test_receive_admin_cerver_create (const bool info) {
+
+	Cerver *cerver = cerver_create (CERVER_TYPE_WEB, "test-receive-admin", 8080, PROTOCOL_TCP, false, 2);
+	test_check_ptr (cerver);
+
+	HttpCerver *http_cerver = (HttpCerver *) cerver->cerver_data;
+
+	http_cerver_route_register (http_cerver, http_route_create (REQUEST_METHOD_POST, "api", test_receive_echo_handler));
+
+	test_check_unsigned_eq (http_cerver_add_responses_header (http_cerver, HTTP_HEADER_SERVER, admin_header), 0, NULL);
+	test_check_unsigned_eq (http_cerver_add_origin_to_whitelist (http_cerver, TEST_RECEIVE_ALLOWED_ORIGIN), 0, NULL);
+
+	http_cerver_enable_admin_routes (http_cerver, true);
+	http_cerver_enable_admin_info_route (http_cerver, info);
+	http_cerver_enable_admin_cors_headers (http_cerver, true);
+	http_cerver_enable_admin_routes_authentication (http_cerver, HTTP_ROUTE_AUTH_TYPE_CUSTOM);
+	http_cerver_admin_routes_set_authentication_handler (http_cerver, test_receive_authentication_handler);
+
+	return cerver;
+
+}
+
+static void test_receive_admin_get (Cerver *cerver, const char *path, const char *authorization) {
+
+	char request[TEST_RECEIVE_VALUE_SIZE] = { 0 };
+	(void) snprintf (
+		request, TEST_RECEIVE_VALUE_SIZE,
+		"GET %s HTTP/1.1\r\nHost: localhost:8080\r\nOrigin: " TEST_RECEIVE_ALLOWED_ORIGIN "\r\nAuthorization: %s\r\n\r\n",
+		path, authorization
+	);
+
+	test_receive_whole_case (cerver, path, request);
+
+}
+
+// the admin routes with a custom authentication (#336), with the headers of every response and CORS (#338),
+// the info of the cerver (#348) and the state of its workers (#355)
+static void test_receive_admin (void) {
+
+	Cerver *cerver = test_receive_admin_cerver_create (true);
+	HttpCerver *http_cerver = (HttpCerver *) cerver->cerver_data;
+
+	Worker *worker = worker_create ();
+	test_check_ptr (worker);
+	worker_set_name (worker, admin_worker_name);
+	http_cerver_register_admin_worker (http_cerver, worker);
+
+	test_check_unsigned_eq (http_cerver_init (http_cerver), 0, NULL);
+
+	static const char *paths[] = {
+		"/api/cerver/info", "/api/cerver/stats", "/api/cerver/stats/filesystems", "/api/cerver/stats/workers"
+	};
+
+	for (size_t i = 0; i < (sizeof (paths) / sizeof (const char *)); i++) {
+		test_receive_admin_get (cerver, paths[i], "bad");
+		test_receive_expect (test_receive_status_is ("401"));
+		test_receive_expect (observed.n_authentications == 1);
+
+		test_receive_admin_get (cerver, paths[i], valid_authorization);
+		test_receive_expect (test_receive_status_is ("200"));
+		test_receive_expect (observed.n_authentications == 1);
+		test_receive_expect (test_receive_has_header ("Server: Test Admin\r\n"));
+		test_receive_expect (test_receive_has_header ("Access-Control-Allow-Origin: " TEST_RECEIVE_ALLOWED_ORIGIN "\r\n"));
+		test_receive_expect (test_receive_has_header ("Access-Control-Allow-Credentials: true\r\n"));
+	}
+
+	test_receive_expect (strstr (result.response, admin_worker_name) != NULL);
+	test_receive_expect (strstr (result.response, worker_state_to_string (worker_get_state (worker))) != NULL);
+
+	test_receive_admin_get (cerver, "/api/cerver/info", valid_authorization);
+	test_receive_expect (strstr (result.response, "\"name\": \"test-receive-admin\"") != NULL);
+	test_receive_expect (strstr (result.response, "\"name\": \"" CERVER_VERSION_NAME "\"") != NULL);
+	test_receive_expect (strstr (result.response, "\"time_started\": ") != NULL);
+	test_receive_expect (strstr (result.response, "\"uptime\": ") != NULL);
+
+	(void) cerver_teardown (cerver);
+	worker_delete (worker);
+
+	// without its info route
+	cerver = test_receive_admin_cerver_create (false);
+	test_check_unsigned_eq (http_cerver_init ((HttpCerver *) cerver->cerver_data), 0, NULL);
+
+	test_receive_admin_get (cerver, "/api/cerver/info", valid_authorization);
+	test_receive_expect (observed.n_authentications == 0);
+	test_receive_expect (strstr (result.response, "time_started") == NULL);
+
+	test_receive_admin_get (cerver, "/api/cerver/stats", valid_authorization);
+	test_receive_expect (test_receive_status_is ("200"));
+
+	(void) cerver_teardown (cerver);
+
+}
+
+// a literal, so the compiler checks its arguments
+#define TEST_RECEIVE_ADMIN_REQUEST_FORMAT		\
+	"%s /api/cerver/stats HTTP/1.1\r\n"			\
+	"Host: localhost:8080\r\n"					\
+	"%s"										\
+	"\r\n"
+
+#define TEST_RECEIVE_ADMIN_PREFLIGHT_METHOD		"Access-Control-Request-Method: GET\r\n"
+#define TEST_RECEIVE_ADMIN_PREFLIGHT_HEADERS	"Access-Control-Request-Headers: authorization\r\n"
+#define TEST_RECEIVE_ADMIN_ORIGIN				"http://admin.com"
+
+static const char *admin_allowed_origin_header = { "Origin: " TEST_RECEIVE_ALLOWED_ORIGIN "\r\n" };
+static const char *admin_other_origin_header = { "Origin: http://other.com\r\n" };
+static const char *admin_origin_header = { "Origin: " TEST_RECEIVE_ADMIN_ORIGIN "\r\n" };
+
+// the admin routes as children of a route or as endpoints of a group that takes multi-part requests
+static Cerver *test_receive_admin_preflight_cerver_create (const HttpRouteAuthType auth_type, const bool groups) {
+
+	Cerver *cerver = cerver_create (CERVER_TYPE_WEB, "test-receive-preflight", 8080, PROTOCOL_TCP, false, 2);
+	test_check_ptr (cerver);
+
+	HttpCerver *http_cerver = (HttpCerver *) cerver->cerver_data;
+
+	http_cerver_enable_admin_routes (http_cerver, true);
+	http_cerver_enable_admin_head_handlers (http_cerver, true);
+	http_cerver_enable_admin_options_handlers (http_cerver, true);
+	http_cerver_enable_admin_cors_headers (http_cerver, true);
+	http_cerver_enable_admin_routes_authentication (http_cerver, auth_type);
+	http_cerver_admin_routes_set_authentication_handler (http_cerver, test_receive_authentication_handler);
+	test_check_unsigned_eq (http_cerver_add_origin_to_whitelist (http_cerver, TEST_RECEIVE_ALLOWED_ORIGIN), 0, NULL);
+
+	http_cerver_set_uploads_path (http_cerver, TEST_RECEIVE_UPLOADS_PATH);
+	http_cerver_set_default_uploads_filename_generator (http_cerver);
+
+	http_cerver_auth_set_jwt_algorithm (http_cerver, JWT_ALG_RS256);
+	http_cerver_auth_set_jwt_priv_key_filename (http_cerver, private_key);
+	http_cerver_auth_set_jwt_pub_key_filename (http_cerver, public_key);
+
+	if (groups) {
+		HttpGroup *api = http_cerver_group_create (http_cerver, "api");
+		http_group_set_modifier (api, HTTP_ROUTE_MODIFIER_MULTI_PART);
+		test_check_ptr (http_group_get (api, "echo", test_receive_echo_handler));
+	}
+
+	else {
+		http_cerver_route_register (
+			http_cerver, http_route_create (REQUEST_METHOD_GET, "api", test_receive_echo_handler)
+		);
+	}
+
+	test_check_unsigned_eq (http_cerver_init (http_cerver), 0, NULL);
+
+	return cerver;
+
+}
+
+static void test_receive_admin_case (
+	Cerver *cerver, const char *name, const char *method,
+	const char *origin, const char *headers, const char *status
+) {
+
+	char all_headers[TEST_RECEIVE_BEARER_REQUEST_SIZE >> 1];
+	(void) snprintf (all_headers, sizeof (all_headers), "%s%s", origin, headers);
+
+	char request[TEST_RECEIVE_BEARER_REQUEST_SIZE];
+	(void) snprintf (request, TEST_RECEIVE_BEARER_REQUEST_SIZE, TEST_RECEIVE_ADMIN_REQUEST_FORMAT, method, all_headers);
+
+	test_receive_whole_case (cerver, name, request);
+
+	test_receive_expect (test_receive_status_is (status));
+
+}
+
+// only the headers of CORS, without the authentication and without a body
+static void test_receive_admin_preflight_answered (const char *origin) {
+
+	char header[TEST_RECEIVE_PATH_SIZE];
+	(void) snprintf (header, sizeof (header), "Access-Control-Allow-Origin: %s\r\n", origin);
+
+	test_receive_expect (observed.n_authentications == 0);
+	test_receive_expect (test_receive_has_header (header));
+	test_receive_expect (test_receive_has_header ("Access-Control-Allow-Methods: GET, HEAD, OPTIONS\r\n"));
+	test_receive_expect (test_receive_has_header ("Access-Control-Allow-Headers: authorization\r\n"));
+
+	const char *end = strstr (result.response, "\r\n\r\n");
+	test_receive_expect (end && !strcmp (end, "\r\n\r\n"));
+
+}
+
+// the body of a preflight is never saved, although its group takes the files of a multi-part request
+static void test_receive_admin_preflight_body (Cerver *cerver) {
+
+	static const char *body = {
+		"--preflight\r\n"
+		"Content-Disposition: form-data; name=\"file\"; filename=\"photo.jpg\"\r\n"
+		"\r\n"
+		"content\r\n"
+		"--preflight--\r\n"
+	};
+
+	char request[TEST_RECEIVE_BEARER_REQUEST_SIZE];
+	(void) snprintf (
+		request, TEST_RECEIVE_BEARER_REQUEST_SIZE,
+		"OPTIONS /api/cerver/stats HTTP/1.1\r\nHost: localhost:8080\r\n%s%s%s"
+		"Content-Type: multipart/form-data; boundary=preflight\r\nContent-Length: %zu\r\n\r\n%s",
+		admin_allowed_origin_header, TEST_RECEIVE_ADMIN_PREFLIGHT_METHOD, TEST_RECEIVE_ADMIN_PREFLIGHT_HEADERS,
+		strlen (body), body
+	);
+
+	const unsigned int uploads = test_receive_uploads_count ();
+
+	test_receive_whole_case (cerver, "an admin preflight with a file", request);
+
+	test_receive_expect (test_receive_status_is ("204"));
+	test_receive_admin_preflight_answered (TEST_RECEIVE_ALLOWED_ORIGIN);
+	test_receive_expect (test_receive_uploads_count () == uploads);
+
+}
+
+static void test_receive_admin_preflight_auth (const HttpRouteAuthType auth_type, const bool groups) {
+
+	static const char *preflight = { TEST_RECEIVE_ADMIN_PREFLIGHT_METHOD TEST_RECEIVE_ADMIN_PREFLIGHT_HEADERS };
+
+	Cerver *cerver = test_receive_admin_preflight_cerver_create (auth_type, groups);
+	HttpCerver *http_cerver = (HttpCerver *) cerver->cerver_data;
+
+	char bearer[HTTP_JWT_BEARER_SIZE];
+	test_receive_bearer_token (http_cerver, time (NULL) + TEST_RECEIVE_JWT_VALID_SECONDS, bearer);
+
+	char authorization[HTTP_JWT_BEARER_SIZE + TEST_RECEIVE_PATH_SIZE];
+	(void) snprintf (
+		authorization, sizeof (authorization), "Authorization: %s\r\n",
+		(auth_type == HTTP_ROUTE_AUTH_TYPE_BEARER) ? bearer : valid_authorization
+	);
+
+	test_receive_admin_case (cerver, "an admin preflight", "OPTIONS", admin_allowed_origin_header, preflight, "204");
+	test_receive_admin_preflight_answered (TEST_RECEIVE_ALLOWED_ORIGIN);
+
+	test_receive_admin_preflight_body (cerver);
+
+	test_receive_admin_case (cerver, "an admin preflight of another origin", "OPTIONS", admin_other_origin_header, preflight, "401");
+	test_receive_expect (!test_receive_has_header ("Access-Control-Allow-Origin"));
+
+	test_receive_admin_case (cerver, "an admin preflight without an origin", "OPTIONS", "", preflight, "401");
+	test_receive_expect (!test_receive_has_header ("Access-Control-Allow-Origin"));
+
+	// an OPTIONS that does not ask for a method is not a preflight
+	test_receive_admin_case (cerver, "an admin OPTIONS", "OPTIONS", admin_allowed_origin_header, "", "401");
+	test_receive_admin_case (
+		cerver, "an admin OPTIONS with its token", "OPTIONS", admin_allowed_origin_header, authorization, "204"
+	);
+
+	// the other methods always need the token, also with the headers of a preflight
+	test_receive_admin_case (cerver, "an admin GET", "GET", admin_allowed_origin_header, "", "401");
+	test_receive_admin_case (cerver, "an admin GET like a preflight", "GET", admin_allowed_origin_header, preflight, "401");
+	test_receive_admin_case (cerver, "an admin HEAD like a preflight", "HEAD", admin_allowed_origin_header, preflight, "401");
+	test_receive_admin_case (
+		cerver, "an admin GET with its token", "GET", admin_allowed_origin_header, authorization, "200"
+	);
+
+	// the origin of the admin routes is the only one that they allow
+	http_cerver_admin_set_origin (http_cerver, TEST_RECEIVE_ADMIN_ORIGIN);
+	test_receive_admin_case (cerver, "an admin preflight of the admin origin", "OPTIONS", admin_origin_header, preflight, "204");
+	test_receive_admin_preflight_answered (TEST_RECEIVE_ADMIN_ORIGIN);
+	test_receive_admin_case (
+		cerver, "an admin preflight of an origin that is not the admin one", "OPTIONS", admin_allowed_origin_header, preflight, "401"
+	);
+
+	http_cerver_admin_set_origin (http_cerver, "*");
+	test_receive_admin_case (cerver, "an admin preflight of any origin", "OPTIONS", admin_other_origin_header, preflight, "204");
+	test_receive_admin_preflight_answered ("*");
+
+	http_cerver_enable_admin_cors_headers (http_cerver, false);
+	test_receive_admin_case (cerver, "an admin preflight without CORS", "OPTIONS", admin_origin_header, preflight, "401");
+
+	(void) cerver_teardown (cerver);
+
+}
+
+// a browser sends no credentials in a preflight (#345)
+static void test_receive_admin_preflight (void) {
+
+	test_receive_admin_preflight_auth (HTTP_ROUTE_AUTH_TYPE_BEARER, false);
+	test_receive_admin_preflight_auth (HTTP_ROUTE_AUTH_TYPE_BEARER, true);
+	test_receive_admin_preflight_auth (HTTP_ROUTE_AUTH_TYPE_CUSTOM, false);
+	test_receive_admin_preflight_auth (HTTP_ROUTE_AUTH_TYPE_CUSTOM, true);
 
 }
 
@@ -3903,6 +5040,7 @@ void http_tests_receive (void) {
 	test_receive_default_dirnames (cerver);
 	test_receive_attribute_without_value (cerver);
 	test_receive_part_headers (cerver);
+	test_receive_parts_count (cerver);
 	test_receive_part_long_value (cerver);
 	test_receive_part_long_filename (cerver);
 	test_receive_part_original_filename (cerver);
@@ -3925,6 +5063,17 @@ void http_tests_receive (void) {
 	test_receive_header_values (cerver);
 	test_receive_targets (cerver);
 	test_receive_escaped_separators (cerver);
+	test_receive_form_content_types (cerver);
+	test_receive_render_status (cerver);
+	test_receive_uploads_modes (cerver);
+	test_receive_moved_files (cerver);
+	test_receive_empty_multi_part (cerver);
+	test_receive_parts_without_name (cerver);
+	test_receive_multi_part_last_boundary (cerver);
+	test_receive_multi_part_types (cerver);
+	test_receive_reused_path (cerver);
+	test_receive_connect (cerver);
+	test_receive_multi_part_modifier (cerver);
 	test_receive_cors_preflight (cerver);
 	test_receive_preflight_long_headers (cerver);
 
@@ -3935,6 +5084,10 @@ void http_tests_receive (void) {
 	test_receive_static_custom_authentication ();
 	test_receive_static_bearer_authentication ();
 	test_receive_route_files ();
+	test_receive_sent_files ();
+
+	test_receive_admin ();
+	test_receive_admin_preflight ();
 
 	test_receive_listeners ();
 

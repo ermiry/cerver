@@ -642,6 +642,17 @@ CERVER_PRIVATE size_t multipart_parser_execute (
 	multipart_parser *p, const char *buf, size_t len
 );
 
+/**
+ * @brief Checks if the body ended with its last boundary, when all of it was parsed.
+ *
+ * @param[in] p the parser
+ * @return true when it did, or when the body was empty
+ * @note For the internal methods of cerver.
+ */
+CERVER_PRIVATE bool multipart_parser_is_complete (
+	const multipart_parser *p
+);
+
 /** @} */
 
 #ifdef __cplusplus

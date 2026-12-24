@@ -181,9 +181,10 @@ void jwt_free (jwt_t *jwt) {
 // returns 0 on success, ENOMEM on error
 static int jwt_dup_values (jwt_t *copy, const jwt_t *jwt) {
 
-	if (jwt->key_length) {
-		copy->alg = jwt->alg;
+	// a token that was decoded with a JwtKey has its algorithm without a key
+	copy->alg = jwt->alg;
 
+	if (jwt->key_length) {
 		copy->key = (unsigned char *) malloc (jwt->key_length);
 		if (!copy->key) return ENOMEM;
 

@@ -25,6 +25,7 @@
 #include <cerver/http/core/uploads.h>
 #include <cerver/http/json/internal.h>
 #include <cerver/http/json/json.h>
+#include <cerver/http/requests/multipart.h>
 #include <cerver/http/requests/request.h>
 #include <cerver/http/responses/response.h>
 #include <cerver/http/routes/tree.h>
@@ -58,6 +59,9 @@
 #define REQUESTS_REQUEST_SIZE			(1 << 12)
 
 #define REQUESTS_ADDRESS				"127.0.0.1"
+
+// more requests than the parts that the pool starts with
+#define REQUESTS_POOL_ROUNDS			(HTTP_CERVER_MULTI_PARTS_POOL_INIT * 2)
 
 static const char *requests_get = {
 	"GET /api/ok HTTP/1.1\r\n"
@@ -156,6 +160,7 @@ static const char *requests_unsaved_part_filename = {
 // the requests whose handlers check their values
 #define REQUESTS_HANDLED				6
 
+#define REQUESTS_HANDLED_STATUS			"HTTP/1.1 200"
 #define REQUESTS_UNSAVED_STATUS			"HTTP/1.1 500"
 
 static const char *requests_json = {
@@ -171,7 +176,7 @@ static const char *requests_multipart = {
 	"POST /api/upload HTTP/1.1\r\n"
 	"Host: localhost\r\n"
 	"Content-Type: multipart/form-data; boundary=sweep\r\n"
-	"Content-Length: 182\r\n"
+	"Content-Length: 185\r\n"
 	"\r\n"
 	"--sweep\r\n"
 	"Content-Disposition: form-data; name=\"key\"\r\n"
@@ -537,6 +542,34 @@ static void requests_unsaved_files (void) {
 
 }
 
+// a request that is rejected would only sweep a part of its path
+static void requests_sweep (const char *name, const char *request) {
+
+	requests_feed ((void *) request);
+	test_check_int_eq (
+		strncmp (requests_response, REQUESTS_HANDLED_STATUS, strlen (REQUESTS_HANDLED_STATUS)), 0,
+		"a request of the sweep was not answered with a 200"
+	);
+
+	faults_sweep_path (name, requests_feed, (void *) request);
+
+}
+
+// the parts of a request come from the pool and go back to it, so no request allocates one
+static void requests_parts_pool (void) {
+
+	faults_watch_start (sizeof (MultiPart));
+
+	for (unsigned int i = 0; i < REQUESTS_POOL_ROUNDS; i++) {
+		requests_feed ((void *) requests_multipart);
+	}
+
+	faults_watch_stop ();
+
+	test_check_unsigned_eq (faults_watch_allocated (), 0, "a request allocated one of its parts");
+
+}
+
 #pragma endregion
 
 void faults_tests_requests (void) {
@@ -546,8 +579,8 @@ void faults_tests_requests (void) {
 	requests_cerver_create ();
 	requests_header_create ();
 
-	faults_sweep_path ("request get", requests_feed, (void *) requests_get);
-	faults_sweep_path ("request header", requests_feed, (void *) requests_header);
+	requests_sweep ("request get", requests_get);
+	requests_sweep ("request header", requests_header);
 	requests_feed ((void *) requests_query);
 	requests_feed ((void *) requests_form);
 	requests_feed ((void *) requests_separators);
@@ -563,13 +596,15 @@ void faults_tests_requests (void) {
 	requests_unsaved (requests_unsaved_part_filename);
 	test_check_unsigned_eq (requests_handled, REQUESTS_HANDLED, "a request without one of its values was handled");
 
-	faults_sweep_path ("request query", requests_feed, (void *) requests_query);
-	faults_sweep_path ("request form", requests_feed, (void *) requests_form);
-	faults_sweep_path ("request json", requests_feed, (void *) requests_json);
-	faults_sweep_path ("request multipart", requests_feed, (void *) requests_multipart);
+	requests_sweep ("request query", requests_query);
+	requests_sweep ("request form", requests_form);
+	requests_sweep ("request json", requests_json);
+	requests_sweep ("request multipart", requests_multipart);
+
+	requests_parts_pool ();
 
 	requests_feed ((void *) requests_forged);
-	faults_sweep_path ("request jwt", requests_feed, (void *) requests_private);
+	requests_sweep ("request jwt", requests_private);
 
 	test_check_unsigned_eq (cerver_teardown (requests_cerver), 0, NULL);
 	requests_cerver = NULL;

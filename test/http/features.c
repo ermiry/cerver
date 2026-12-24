@@ -325,6 +325,8 @@ static void features_cerver_start (void) {
 
 	http_cerver_enable_admin_routes (http_cerver, true);
 	http_cerver_enable_admin_head_handlers (http_cerver, true);
+	http_cerver_enable_admin_options_handlers (http_cerver, true);
+	http_cerver_enable_admin_cors_headers (http_cerver, true);
 
 	features_routes (http_cerver);
 
@@ -573,6 +575,107 @@ static void test_features_cors (void) {
 	features_get ("/plain/small", "Origin: https://ermiry.com\r\n", &response);
 	features_expect_no_header (&response, "Access-Control-Allow-Origin");
 	features_expect_no_header (&response, "Vary");
+
+}
+
+#define FEATURES_TEST_PREFLIGHT_SIZE		(1 << 15)
+
+static void features_admin_preflight (
+	const char *origin, const char *headers, FeaturesResponse *response
+) {
+
+	char *request = (char *) malloc (FEATURES_TEST_PREFLIGHT_SIZE);
+	test_check_ptr (request);
+
+	const int length = snprintf (
+		request, FEATURES_TEST_PREFLIGHT_SIZE,
+		"OPTIONS /features/cerver/info HTTP/1.1\r\nHost: localhost\r\nOrigin: %s\r\n"
+		"Access-Control-Request-Method: GET\r\n%s%s%s\r\n",
+		origin,
+		headers ? "Access-Control-Request-Headers: " : "", headers ? headers : "", headers ? "\r\n" : ""
+	);
+
+	test_check ((length > 0) && (length < FEATURES_TEST_PREFLIGHT_SIZE), NULL);
+
+	features_request (request, (size_t) length, response);
+
+	free (request);
+
+}
+
+// the preflight of an admin route did not allow the headers that it asked for,
+// so a browser never sent the request with its token (#345)
+static void test_features_admin_preflight (void) {
+
+	FeaturesResponse response;
+
+	features_admin_preflight (features_origin, "authorization, x-request-id", &response);
+	features_expect_status (&response, "HTTP/1.1 204");
+	features_expect_header (&response, "Access-Control-Allow-Origin", features_origin);
+	features_expect_header (&response, "Access-Control-Allow-Methods", "GET, HEAD, OPTIONS");
+	features_expect_header (&response, "Access-Control-Allow-Headers", "authorization, x-request-id");
+
+	features_admin_preflight (features_origin, NULL, &response);
+	features_expect_status (&response, "HTTP/1.1 204");
+	features_expect_header (&response, "Access-Control-Allow-Origin", features_origin);
+	features_expect_no_header (&response, "Access-Control-Allow-Headers");
+
+	features_admin_preflight (features_other_origin, "authorization", &response);
+	features_expect_status (&response, "HTTP/1.1 204");
+	features_expect_no_header (&response, "Access-Control-Allow-Origin");
+	features_expect_no_header (&response, "Access-Control-Allow-Headers");
+
+	// only the preflight has them
+	features_get (
+		"/features/cerver/info",
+		"Origin: https://ermiry.com\r\nAccess-Control-Request-Headers: authorization\r\n", &response
+	);
+	features_expect_status (&response, "HTTP/1.1 200");
+	features_expect_no_header (&response, "Access-Control-Allow-Headers");
+
+	// more headers than the ones that a response can have
+	char *headers = (char *) malloc (HTTP_CERVER_DEFAULT_MAX_RESPONSE_HEADERS_SIZE + 1);
+	test_check_ptr (headers);
+	(void) memset (headers, 'h', HTTP_CERVER_DEFAULT_MAX_RESPONSE_HEADERS_SIZE);
+	headers[HTTP_CERVER_DEFAULT_MAX_RESPONSE_HEADERS_SIZE] = '\0';
+
+	features_admin_preflight (features_origin, headers, &response);
+	features_expect_status (&response, "HTTP/1.1 431");
+	features_expect_no_header (&response, "Access-Control-Allow-Headers");
+
+	free (headers);
+
+}
+
+#define FEATURES_TEST_REJECTED_BODY			((1 << 15) + (1 << 14))
+
+// a client that already sent all its body reads the whole 415, and then the end of the connection
+static void test_features_rejected_multi_part (void) {
+
+	static const char *header = {
+		"POST /features/echo HTTP/1.1\r\nHost: localhost\r\n"
+		"Content-Type: multipart/form-data; boundary=features\r\n"
+	};
+
+	char *request = (char *) malloc (FEATURES_TEST_REJECTED_BODY << 1);
+	test_check_ptr (request);
+
+	const int length = snprintf (
+		request, FEATURES_TEST_REJECTED_BODY, "%sContent-Length: %d\r\n\r\n", header, FEATURES_TEST_REJECTED_BODY
+	);
+
+	(void) memset (request + length, 'b', FEATURES_TEST_REJECTED_BODY);
+
+	FeaturesResponse response;
+	features_request (request, (size_t) length + FEATURES_TEST_REJECTED_BODY, &response);
+	features_expect_status (&response, "HTTP/1.1 415");
+	test_check_unsigned_eq (response.body_length, features_content_length (&response), NULL);
+
+	free (request);
+
+	// the next request is answered
+	features_get ("/features/small", NULL, &response);
+	features_expect_status (&response, "HTTP/1.1 200");
 
 }
 
@@ -856,6 +959,8 @@ void http_tests_features (void) {
 	test_features_request_id ();
 	test_features_client_ip ();
 	test_features_cors ();
+	test_features_admin_preflight ();
+	test_features_rejected_multi_part ();
 	test_features_etag ();
 	test_features_static_files ();
 	test_features_compression ();

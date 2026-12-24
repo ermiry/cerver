@@ -2,6 +2,13 @@
 
 #include "cerver/utils/log.h"
 
+// the version of the library that is loaded, a static string
+const char *cerver_version_get (void) {
+
+	return CERVER_VERSION;
+
+}
+
 // print full cerver version information
 void cerver_version_print_full (void) {
 

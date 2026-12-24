@@ -269,6 +269,27 @@ static void test_tree_build_path (
 
 }
 
+// a main route of the first API can have params, with and without children (#318)
+static void test_tree_main_route_params (void) {
+
+	HttpCerver *http_cerver = test_tree_cerver ();
+
+	HttpRoute *main_route = http_route_create (REQUEST_METHOD_GET, ":tenant", test_tree_handler);
+	http_route_child_add (main_route, http_route_create (REQUEST_METHOD_GET, "users/:id", test_tree_handler));
+	http_cerver_route_register (http_cerver, main_route);
+	http_cerver_route_register (http_cerver, http_route_create (REQUEST_METHOD_GET, "items/:id/info", test_tree_handler));
+
+	test_check_unsigned_eq (http_cerver_routes_compile (http_cerver), 0, NULL);
+
+	test_tree_expect_path (http_cerver, REQUEST_METHOD_GET, "/acme", "/:tenant");
+	test_tree_expect_path (http_cerver, REQUEST_METHOD_GET, "/acme/users/64", "/:tenant/users/:id");
+	test_tree_expect_path (http_cerver, REQUEST_METHOD_GET, "/items/64/info", "/items/:id/info");
+	test_tree_expect_path (http_cerver, REQUEST_METHOD_GET, "/acme/users", NULL);
+
+	http_cerver_delete (http_cerver);
+
+}
+
 // any number of segments, params in any level and grandchildren
 static void test_tree_depth (void) {
 
@@ -1313,6 +1334,7 @@ void http_tests_tree (void) {
 	test_tree_backtracking ();
 	test_tree_boundaries ();
 	test_tree_depth ();
+	test_tree_main_route_params ();
 	test_tree_max_params ();
 	test_tree_validators ();
 	test_tree_params_names ();

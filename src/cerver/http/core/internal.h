@@ -155,6 +155,32 @@ CERVER_PRIVATE u8 http_cerver_admin_group_init (
 );
 
 /**
+ * @internal
+ * @brief Checks if a request is the CORS preflight of an admin route from an allowed origin.
+ *
+ * It is answered without authentication, because a browser sends no credentials in it, and its body is not used.
+ *
+ * @param[in] http_receive the receive, with its endpoint and its headers
+ * @return true for a preflight, with the admin CORS headers enabled, from the admin origin or, without it, from one
+ * of the whitelist
+ */
+CERVER_PRIVATE bool http_cerver_admin_is_preflight (
+	const struct _HttpReceive *http_receive
+);
+
+/**
+ * @internal
+ * @brief Checks if an origin is in the whitelist of the cerver.
+ *
+ * @param[in] http_cerver the HttpCerver
+ * @param[in] origin the origin of a request
+ * @return true when it is
+ */
+CERVER_PRIVATE bool http_response_origin_is_whitelisted (
+	const struct _HttpCerver *http_cerver, const String *origin
+);
+
+/**
  * @brief Takes a route that has a path.
  *
  * @param[in,out] args the ones of the visit
@@ -204,6 +230,9 @@ CERVER_HIDDEN HttpResponse *catch_all;
 
 /** @internal @brief The 413 of a body, a header or a part that is too large. */
 CERVER_HIDDEN HttpResponse *payload_too_large_error;
+
+/** @internal @brief The 415 of a multi-part request to a route without the modifier for it. */
+CERVER_HIDDEN HttpResponse *unsupported_media_type_error;
 
 /** @internal @brief The 414 of a url that is too long. */
 CERVER_HIDDEN HttpResponse *uri_too_long_error;
@@ -319,10 +348,29 @@ CERVER_HIDDEN int http_receive_check_body_size (
 
 /**
  * @internal
+ * @brief Returns whether the value of a Content-Type has a mime, compared without case and without its parameters.
+ *
+ * @param[in] value the value of the Content-Type, it must not be NULL
+ * @param[in] mime the mime, its parameters are not compared, it must not be NULL
+ * @return true for the mime alone or followed by its parameters
+ */
+CERVER_HIDDEN bool http_content_type_has_mime (const char *value, const char *mime);
+
+/**
+ * @internal
+ * @brief Gets the name of a part as a text that can be printed.
+ *
+ * @param[in] mpart the part
+ * @return its name, or "NULL" when it arrived without one
+ */
+CERVER_HIDDEN const char *http_multi_part_name_text (const MultiPart *mpart);
+
+/**
+ * @internal
  * @brief Returns whether a content type is a multipart form.
  *
  * @param[in] content the value of the Content-Type header, it must not be NULL
- * @return true if it starts with `multipart/form-data;`
+ * @return true if it starts with `multipart/form-data;`, compared without case
  */
 CERVER_HIDDEN bool is_multipart (const char *content);
 
