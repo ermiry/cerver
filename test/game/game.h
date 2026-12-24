@@ -10,4 +10,7 @@ extern void game_tests_requests (void);
 // the connections of the players between the cerver poll and the poll of their lobby
 extern void game_tests_polls (void);
 
+// the lobbies that end while their threads run, with the lock of the game cerver and with its cerver
+extern void game_tests_ending (void);
+
 #endif
