@@ -158,6 +158,7 @@ CERVER_PUBLIC int socket_close (Socket *socket);
  *
  * @param[in,out] socket the socket, it can be NULL
  * @param[in] fd the new fd, the socket owns it from now on
+ * @warning The caller must not hold the write mutex.
  */
 CERVER_PUBLIC void socket_replace (Socket *socket, const int fd);
 

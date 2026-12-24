@@ -200,6 +200,9 @@ int socket_close (Socket *socket) {
 void socket_replace (Socket *socket, const int fd) {
 
 	if (socket) {
+		// a send can still use the TLS that is deleted here
+		socket_close_wait_sends (socket);
+
 		(void) pthread_mutex_lock (&socket->close_mutex);
 
 		if (socket->sock_fd >= 0) {
@@ -213,6 +216,8 @@ void socket_replace (Socket *socket, const int fd) {
 		socket->tls = NULL;
 
 		(void) pthread_mutex_unlock (&socket->close_mutex);
+
+		if (socket->write_mutex) (void) pthread_mutex_unlock (socket->write_mutex);
 	}
 
 }
