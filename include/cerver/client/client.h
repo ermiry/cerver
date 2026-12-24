@@ -279,7 +279,7 @@ struct _Client {
 	/** @brief The last time the client sent or received data. */
 	time_t last_activity;
 
-	/** @brief The client failed to authenticate. */
+	/** @brief The client is being ended by a thread of the cerver, and it does not get more connections. */
 	bool drop_client;
 
 	/** @brief The data of the application. */
