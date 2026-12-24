@@ -25,6 +25,7 @@
 #include <cerver/http/core/uploads.h>
 #include <cerver/http/json/internal.h>
 #include <cerver/http/json/json.h>
+#include <cerver/http/requests/multipart.h>
 #include <cerver/http/requests/request.h>
 #include <cerver/http/responses/response.h>
 #include <cerver/http/routes/tree.h>
@@ -58,6 +59,9 @@
 #define REQUESTS_REQUEST_SIZE			(1 << 12)
 
 #define REQUESTS_ADDRESS				"127.0.0.1"
+
+// more requests than the parts that the pool starts with
+#define REQUESTS_POOL_ROUNDS			(HTTP_CERVER_MULTI_PARTS_POOL_INIT * 2)
 
 static const char *requests_get = {
 	"GET /api/ok HTTP/1.1\r\n"
@@ -537,6 +541,21 @@ static void requests_unsaved_files (void) {
 
 }
 
+// the parts of a request come from the pool and go back to it, so no request allocates one
+static void requests_parts_pool (void) {
+
+	faults_watch_start (sizeof (MultiPart));
+
+	for (unsigned int i = 0; i < REQUESTS_POOL_ROUNDS; i++) {
+		requests_feed ((void *) requests_multipart);
+	}
+
+	faults_watch_stop ();
+
+	test_check_unsigned_eq (faults_watch_allocated (), 0, "a request allocated one of its parts");
+
+}
+
 #pragma endregion
 
 void faults_tests_requests (void) {
@@ -567,6 +586,8 @@ void faults_tests_requests (void) {
 	faults_sweep_path ("request form", requests_feed, (void *) requests_form);
 	faults_sweep_path ("request json", requests_feed, (void *) requests_json);
 	faults_sweep_path ("request multipart", requests_feed, (void *) requests_multipart);
+
+	requests_parts_pool ();
 
 	requests_feed ((void *) requests_forged);
 	faults_sweep_path ("request jwt", requests_feed, (void *) requests_private);
