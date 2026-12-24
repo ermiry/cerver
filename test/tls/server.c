@@ -345,6 +345,11 @@ static Cerver *server_create (const u16 port, TlsSettings *settings) {
 		(HttpCerver *) cerver->cerver_data, HTTP_CERVER_DEFAULT_HEADERS_TIMEOUT * test_time_scale ()
 	);
 
+	// with little CPU the records without data of a test take longer than the time that a connection can be idle
+	http_cerver_set_idle_timeout_milliseconds (
+		(HttpCerver *) cerver->cerver_data, test_milliseconds (HTTP_CERVER_DEFAULT_IDLE_TIMEOUT_MILLISECONDS)
+	);
+
 	server_routes ((HttpCerver *) cerver->cerver_data);
 
 	if (settings) test_check_unsigned_eq (cerver_set_tls (cerver, settings), 0, NULL);
