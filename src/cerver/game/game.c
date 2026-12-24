@@ -42,9 +42,29 @@
 #define GAME_ERROR_IN_GAME				"The game already started!"
 #define GAME_ERROR_START				"Failed to start game in lobby!"
 
+// the game cervers whose locks a thread can have at the same time and are told apart
+#define GAME_LOCKS_MAX					8
+
 /*** Game Cerver */
 
 #pragma region Game Cerver
+
+// the lock of a game cerver that a thread has
+typedef struct GameLock {
+
+	const GameCerver *game;
+	unsigned int levels;
+
+} GameLock;
+
+// the levels of all the locks that the current thread has, and the ones of each game cerver
+static __thread unsigned int game_lock_levels = 0;
+static __thread GameLock game_locks[GAME_LOCKS_MAX] = { { NULL, 0 } };
+
+static __thread GameWork *game_work = NULL;
+
+// changes with each lobby that is registered to any game cerver
+static u64 game_lobbys_generation = 0;
 
 static GameCerverStats *game_cerver_stats_new (void) {
 
@@ -157,11 +177,87 @@ static GameCerver *game_cerver_of (const Cerver *cerver) {
 
 }
 
+// the levels of the lock of the game cerver that the current thread has, NULL without them
+static GameLock *game_lock_find (const GameCerver *game) {
+
+	GameLock *found = NULL;
+
+	for (unsigned int i = 0; (i < GAME_LOCKS_MAX) && !found; i++) {
+		if (game_locks[i].levels && (game_locks[i].game == game)) found = &game_locks[i];
+	}
+
+	return found;
+
+}
+
+static GameLock *game_lock_find_free (void) {
+
+	GameLock *found = NULL;
+
+	for (unsigned int i = 0; (i < GAME_LOCKS_MAX) && !found; i++) {
+		if (!game_locks[i].levels) found = &game_locks[i];
+	}
+
+	return found;
+
+}
+
+void game_lock_take (GameCerver *game) {
+
+	(void) pthread_mutex_lock (&game->lock);
+
+	game_lock_levels += 1;
+
+	GameLock *lock = game_lock_find (game);
+	if (!lock) lock = game_lock_find_free ();
+	if (lock) {
+		lock->game = game;
+		lock->levels += 1;
+	}
+
+}
+
+void game_lock_release (GameCerver *game) {
+
+	if (game_lock_levels) game_lock_levels -= 1;
+
+	GameLock *lock = game_lock_find (game);
+	if (lock) lock->levels -= 1;
+
+	(void) pthread_mutex_unlock (&game->lock);
+
+}
+
+bool game_lock_is_taken (void) { return (game_lock_levels > 0); }
+
+void game_work_start (GameWork *work, const Cerver *cerver) {
+
+	work->game = game_cerver_of (cerver);
+	work->previous = game_work;
+	game_work = work;
+
+}
+
+void game_work_end (const GameWork *work) { game_work = work->previous; }
+
+bool game_thread_is_of_cerver (const Cerver *cerver) {
+
+	const GameCerver *game = game_cerver_of (cerver);
+	bool found = game && game_lock_find (game);
+
+	for (const GameWork *work = game_work; game && work && !found; work = work->previous) {
+		found = (work->game == game);
+	}
+
+	return found;
+
+}
+
 // takes the lock of the game cerver of the cerver, NULL is safe
 void game_cerver_lock (const Cerver *cerver) {
 
 	GameCerver *game = game_cerver_of (cerver);
-	if (game) (void) pthread_mutex_lock (&game->lock);
+	if (game) game_lock_take (game);
 
 }
 
@@ -169,7 +265,7 @@ void game_cerver_lock (const Cerver *cerver) {
 void game_cerver_unlock (const Cerver *cerver) {
 
 	GameCerver *game = game_cerver_of (cerver);
-	if (game) (void) pthread_mutex_unlock (&game->lock);
+	if (game) game_lock_release (game);
 
 }
 
@@ -227,12 +323,18 @@ void game_set_final_action (
 void game_cerver_register_lobby (GameCerver *game_cerver, Lobby *lobby) {
 
 	if (game_cerver && lobby) {
-		(void) pthread_mutex_lock (&game_cerver->lock);
+		game_lock_take (game_cerver);
 
 		// check if the lobby is already registered to the game cerver
 		if (!dlist_search (game_cerver->current_lobbys, lobby, NULL)) {
 			(void) dlist_insert_at_end (game_cerver->current_lobbys, lobby);
 			game_cerver->stats->current_active_lobbys += 1;
+
+			// a teardown of the cerver that waits for the others also ends this one
+			(void) pthread_mutex_lock (&game_cerver->lobby_threads_mutex);
+			(void) __atomic_add_fetch (&game_lobbys_generation, 1, __ATOMIC_SEQ_CST);
+			(void) pthread_cond_broadcast (&game_cerver->lobby_threads_cond);
+			(void) pthread_mutex_unlock (&game_cerver->lobby_threads_mutex);
 		}
 
 		else {
@@ -243,7 +345,7 @@ void game_cerver_register_lobby (GameCerver *game_cerver, Lobby *lobby) {
 			);
 		}
 
-		(void) pthread_mutex_unlock (&game_cerver->lock);
+		game_lock_release (game_cerver);
 	}
 
 }
@@ -252,7 +354,7 @@ void game_cerver_register_lobby (GameCerver *game_cerver, Lobby *lobby) {
 void game_cerver_unregister_lobby (GameCerver *game_cerver, Lobby *lobby) {
 
 	if (game_cerver && lobby) {
-		(void) pthread_mutex_lock (&game_cerver->lock);
+		game_lock_take (game_cerver);
 
 		// dlist_remove_element () with a NULL element removes the start of the list
 		ListElement *lobby_element = dlist_get_element (
@@ -264,7 +366,7 @@ void game_cerver_unregister_lobby (GameCerver *game_cerver, Lobby *lobby) {
 			game_cerver->stats->current_active_lobbys -= 1;
 		}
 
-		(void) pthread_mutex_unlock (&game_cerver->lock);
+		game_lock_release (game_cerver);
 	}
 
 }
@@ -294,15 +396,44 @@ void game_cerver_lobby_thread_end (const Cerver *cerver) {
 
 }
 
-static void game_cerver_lobby_threads_wait (GameCerver *game) {
+static bool game_lobbys_changed (const u64 generation) {
+
+	return (__atomic_load_n (&game_lobbys_generation, __ATOMIC_SEQ_CST) != generation);
+
+}
+
+// waits for the threads of the lobbies, or for a lobby that was registered after the generation
+// returns true when no thread is left and no lobby was registered
+static bool game_cerver_lobby_threads_wait (GameCerver *game, const u64 generation) {
 
 	(void) pthread_mutex_lock (&game->lobby_threads_mutex);
 
-	while (game->lobby_threads) {
+	while (game->lobby_threads && !game_lobbys_changed (generation)) {
 		(void) pthread_cond_wait (&game->lobby_threads_cond, &game->lobby_threads_mutex);
 	}
 
+	const bool done = !game_lobbys_changed (generation);
+
 	(void) pthread_mutex_unlock (&game->lobby_threads_mutex);
+
+	return done;
+
+}
+
+static void game_cerver_lobbys_teardown (GameCerver *game) {
+
+	Lobby *lobby = NULL;
+	do {
+		game_lock_take (game);
+		ListElement *start = dlist_start (game->current_lobbys);
+		lobby = start ? lobby_reference ((Lobby *) start->data) : NULL;
+		game_lock_release (game);
+
+		if (lobby) {
+			(void) lobby_teardown (game, lobby);
+			lobby_release (lobby);
+		}
+	} while (lobby);
 
 }
 
@@ -311,22 +442,35 @@ void game_cerver_stop (Cerver *cerver) {
 
 	GameCerver *game = game_cerver_of (cerver);
 	if (game) {
-		Lobby *lobby = NULL;
+		u64 generation = 0;
 		do {
-			(void) pthread_mutex_lock (&game->lock);
-			ListElement *start = dlist_start (game->current_lobbys);
-			lobby = start ? lobby_reference ((Lobby *) start->data) : NULL;
-			(void) pthread_mutex_unlock (&game->lock);
+			generation = __atomic_load_n (&game_lobbys_generation, __ATOMIC_SEQ_CST);
+			game_cerver_lobbys_teardown (game);
 
-			if (lobby) {
-				(void) lobby_teardown (game, lobby);
-				lobby_release (lobby);
-			}
-		} while (lobby);
-
-		// the threads that ended their own lobbies are detached
-		game_cerver_lobby_threads_wait (game);
+			// the threads that ended their own lobbies are detached, and the end of a lobby can start another one
+		} while (!game_cerver_lobby_threads_wait (game, generation));
 	}
+
+}
+
+static bool game_cerver_has_lobby_threads (GameCerver *game) {
+
+	(void) pthread_mutex_lock (&game->lobby_threads_mutex);
+	const bool threads = (game->lobby_threads > 0);
+	(void) pthread_mutex_unlock (&game->lobby_threads_mutex);
+
+	return threads;
+
+}
+
+void game_cerver_end_lobbys (Cerver *cerver) {
+
+	u64 generation = 0;
+	do {
+		generation = __atomic_load_n (&game_lobbys_generation, __ATOMIC_SEQ_CST);
+		game_cerver_stop (cerver);
+		(void) thread_group_wait (&cerver->event_threads, THREAD_GROUP_WAIT_FOREVER);
+	} while (game_lobbys_changed (generation) || game_cerver_has_lobby_threads ((GameCerver *) cerver->cerver_data));
 
 }
 
@@ -445,14 +589,14 @@ static void game_lobby_create (const Packet *packet) {
 
 	LobbyCreate request;
 	if (game_request_decode (packet, &lobby_create_request_schema, &request)) {
-		(void) pthread_mutex_lock (&game->lock);
+		game_lock_take (game);
 
 		GameType *game_type = game_type_get_with_name (game->game_types, request.game_type);
 		const bool player = lobby_client_is_player (packet->client);
 		Lobby *lobby = (game_type && !player) ?
 			lobby_reference (game_lobby_create_of_type (game, packet, game_type)) : NULL;
 
-		(void) pthread_mutex_unlock (&game->lock);
+		game_lock_release (game);
 
 		if (lobby) {
 			game_lobby_created (packet, lobby);
@@ -487,7 +631,7 @@ static void game_lobby_join_specific (const Packet *packet, const LobbyJoin *req
 
 	GameCerver *game = (GameCerver *) packet->cerver->cerver_data;
 
-	(void) pthread_mutex_lock (&game->lock);
+	game_lock_take (game);
 
 	Lobby *lobby = game_lobby_find (game, request->lobby_id);
 	const bool found = (lobby != NULL);
@@ -496,7 +640,7 @@ static void game_lobby_join_specific (const Packet *packet, const LobbyJoin *req
 
 	if (joined) (void) lobby_reference (lobby);
 
-	(void) pthread_mutex_unlock (&game->lock);
+	game_lock_release (game);
 
 	if (joined) {
 		game_lobby_joined (packet, lobby);
@@ -537,7 +681,7 @@ static void game_lobby_join_search (const Packet *packet, const LobbyJoin *reque
 
 	GameCerver *game = (GameCerver *) packet->cerver->cerver_data;
 
-	(void) pthread_mutex_lock (&game->lock);
+	game_lock_take (game);
 
 	GameType *game_type = game_type_get_with_name (game->game_types, request->game_type);
 
@@ -553,7 +697,7 @@ static void game_lobby_join_search (const Packet *packet, const LobbyJoin *reque
 		created = (lobby != NULL);
 	}
 
-	(void) pthread_mutex_unlock (&game->lock);
+	game_lock_release (game);
 
 	if (lobby) {
 		if (created) game_lobby_created (packet, lobby);
@@ -594,9 +738,9 @@ static Lobby *game_request_lobby (const Packet *packet, const CerverErrorType er
 
 	LobbyRequest request;
 	if (game_request_decode (packet, &lobby_request_schema, &request)) {
-		(void) pthread_mutex_lock (&game->lock);
+		game_lock_take (game);
 		lobby = lobby_reference (game_lobby_find (game, request.lobby_id));
-		(void) pthread_mutex_unlock (&game->lock);
+		game_lock_release (game);
 
 		if (!lobby) game_error_send (packet, error_type, GAME_ERROR_LOBBY_NOT_FOUND);
 	}

@@ -406,13 +406,24 @@ CERVER_EXPORT Lobby *lobby_search_with_id_reference (struct _Cerver *cerver, con
  *
  * The lobby is released when its last reference is; a lobby that already ended is not torn down again.
  *
- * It waits for the threads of the lobby, that take the lock of the game cerver: it is not called with that lock, nor
- * in the init and the start of the game type, nor in the actions that it runs when a player joins or leaves the lobby.
- * A thread of the application that calls it must have returned from it before cerver_teardown ().
+ * It waits for the threads of the lobby and returns when the lobby ended. A thread that has the lock of a game cerver,
+ * like the one that runs the actions of the game type, can not wait for them: when any of them still runs, the lobby
+ * stops, it returns 0, and the last of those threads ends the lobby. Then the end of the game type,
+ * CERVER_EVENT_LOBBY_DESTROY and the release of the game data can run after it returns, so what they use is released
+ * in them. This only sees the locks of game_cerver_lock (), not the ones of the mutex of the game cerver.
+ * Without other threads the lobby ends before it returns, so the end of the game type and the event can run with the
+ * lock, and an action that a player left triggers CERVER_EVENT_LOBBY_LEAVE only when a thread still runs.
+ *
+ * Two lobbies whose threads can tear down each other do it with the lock of the game cerver of the one that ends, and
+ * no other one, so none waits for the other.
+ *
+ * cerver_teardown () waits for the lobbies that started to end, in any thread, but not for a call that did not start:
+ * a thread of the application does not call it when the cerver can already be released, even with a reference to the
+ * lobby.
  *
  * @param[in] game_cerver the game cerver, NULL for the one of the cerver of the lobby
  * @param[in,out] lobby the lobby
- * @retval 0 the lobby was torn down, or it had already ended
+ * @retval 0 the lobby was torn down, its last thread ends it, or it had already ended
  * @retval 1 a NULL lobby
  */
 CERVER_EXPORT int lobby_teardown (struct _GameCerver *game_cerver, Lobby *lobby);
