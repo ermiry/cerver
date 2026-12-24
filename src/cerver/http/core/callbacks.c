@@ -498,6 +498,9 @@ static HttpReceiveVerdict http_receive_close_known_header (
 
 	if (!request->headers[type]) {
 		request->headers[type] = http_receive_string_create (http_receive, value, value_len);
+
+		// without memory for it the request is not handled: it would be another one, the one without that header
+		if (!request->headers[type]) verdict = HTTP_RECEIVE_VERDICT_FAILED;
 	}
 
 	else if (http_header_is_unique (type)) {
