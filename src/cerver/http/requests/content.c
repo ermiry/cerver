@@ -1,9 +1,14 @@
 #include <stdbool.h>
 #include <string.h>
+#include <strings.h>
 
 #include "cerver/files/files.h"
 
+#include "cerver/http/core/internal.h"
 #include "cerver/http/requests/content.h"
+
+// the spaces that can be between a type and its parameters
+static const char *const content_type_spaces = { " \t" };
 
 const char *http_content_type_extension (
 	const ContentType content_type
@@ -47,13 +52,31 @@ const char *http_content_type_mime (
 
 }
 
+// the type has no case and it ends with the value, or where its parameters start
+bool http_content_type_has_mime (const char *value, const char *mime) {
+
+	const size_t mime_len = strlen (mime);
+
+	bool result = false;
+
+	if (!strncasecmp (value, mime, mime_len)) {
+		const char *end = value + mime_len;
+		end += strspn (end, content_type_spaces);
+
+		result = (*end == '\0') || (*end == ';');
+	}
+
+	return result;
+
+}
+
 // a NULL mime is not found
 ContentType http_content_type_with_mime (
 	const char *mime_string
 ) {
 
 	if (mime_string) {
-		#define XX(num, name, extension, description, mime) if (!strcmp (#mime, mime_string)) return HTTP_CONTENT_TYPE_##name;
+		#define XX(num, name, extension, description, mime) if (http_content_type_has_mime (mime_string, #mime)) return HTTP_CONTENT_TYPE_##name;
 		HTTP_CONTENT_TYPE_MAP(XX)
 		#undef XX
 	}
@@ -97,7 +120,7 @@ bool http_content_type_is_json (
 	const char *description
 ) {
 
-	return description && !strcasecmp ("application/json", description);
+	return description && http_content_type_has_mime (description, "application/json");
 
 }
 

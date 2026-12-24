@@ -477,7 +477,7 @@ CERVER_EXPORT const char *http_request_get_custom_header (
 );
 
 /**
- * @brief Returns the content type of a request from its Content-Type, compared exactly with the mimes.
+ * @brief Returns the content type of a request from its Content-Type, like http_content_type_with_mime ().
  *
  * @param[in] http_request the request
  * @return the content type, HTTP_CONTENT_TYPE_NONE without a Content-Type or with an unknown one

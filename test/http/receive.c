@@ -3500,6 +3500,59 @@ static void test_receive_escaped_separators (Cerver *cerver) {
 
 }
 
+// the type of a form has no case and it can have parameters (#296)
+static void test_receive_form_content_types (Cerver *cerver) {
+
+	static const char *form_types[] = {
+		"application/x-www-form-urlencoded; charset=utf-8",
+		"Application/X-WWW-Form-Urlencoded",
+		"APPLICATION/X-WWW-FORM-URLENCODED ;charset=UTF-8"
+	};
+
+	char request[TEST_RECEIVE_VALUE_SIZE] = { 0 };
+
+	for (size_t i = 0; i < (sizeof (form_types) / sizeof (const char *)); i++) {
+		(void) snprintf (
+			request, TEST_RECEIVE_VALUE_SIZE,
+			"POST /test/echo HTTP/1.1\r\nHost: localhost:8080\r\n"
+			"Content-Type: %s\r\nContent-Length: 19\r\n\r\n"
+			"a=1&b=hello%%20world",
+			form_types[i]
+		);
+
+		test_receive_whole_case (cerver, form_types[i], request);
+		test_receive_check_urlencoded ();
+	}
+
+	// another type that starts with the one of a form
+	test_receive_whole_case (
+		cerver, "a type that is not the one of a form",
+		"POST /test/echo HTTP/1.1\r\nHost: localhost:8080\r\n"
+		"Content-Type: application/x-www-form-urlencoded-other\r\nContent-Length: 19\r\n\r\n"
+		"a=1&b=hello%20world"
+	);
+
+	test_receive_expect (test_receive_status_is ("200"));
+	test_receive_expect (!strcmp (observed.body_value, ""));
+
+	// the boundary keeps its case
+	const char *body = strstr (multipart_request, "\r\n\r\n") + strlen ("\r\n\r\n");
+
+	(void) snprintf (
+		request, TEST_RECEIVE_VALUE_SIZE,
+		"POST /test/upload HTTP/1.1\r\nHost: localhost:8080\r\n"
+		"Content-Type: Multipart/Form-Data; boundary=----CerverBoundary7MA4YWxk\r\n"
+		"Content-Length: %zu\r\n\r\n%s",
+		strlen (body), body
+	);
+
+	test_receive_whole_case (cerver, "a multi-part type in uppercase", request);
+
+	test_receive_expect (test_receive_status_is ("200"));
+	test_receive_expect (observed.n_files == 2);
+
+}
+
 // a preflight from a whitelisted origin gets the CORS headers
 static void test_receive_cors_preflight (Cerver *cerver) {
 
@@ -3925,6 +3978,7 @@ void http_tests_receive (void) {
 	test_receive_header_values (cerver);
 	test_receive_targets (cerver);
 	test_receive_escaped_separators (cerver);
+	test_receive_form_content_types (cerver);
 	test_receive_cors_preflight (cerver);
 	test_receive_preflight_long_headers (cerver);
 

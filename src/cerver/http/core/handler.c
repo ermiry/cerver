@@ -65,7 +65,6 @@
 #include "cerver/utils/utils.h"
 
 static const char *const form_urlencoded_value = { "application/x-www-form-urlencoded" };
-static const size_t form_urlencoded_value_len = 33;
 
 static const char *const query_separator = { "?" };
 
@@ -823,7 +822,7 @@ static u8 http_receive_parse_body_values (HttpRequest *request) {
 	const String *content_type = request->headers[HTTP_HEADER_CONTENT_TYPE];
 	if (
 		content_type
-		&& !strncmp (form_urlencoded_value, content_type->str, form_urlencoded_value_len)
+		&& http_content_type_has_mime (content_type->str, form_urlencoded_value)
 	) {
 		retval = http_query_pairs_decoded (request->body->str, &request->body_values);
 	}

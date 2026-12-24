@@ -319,10 +319,20 @@ CERVER_HIDDEN int http_receive_check_body_size (
 
 /**
  * @internal
+ * @brief Returns whether the value of a Content-Type has a mime, compared without case and without its parameters.
+ *
+ * @param[in] value the value of the Content-Type, it must not be NULL
+ * @param[in] mime the mime, without parameters, it must not be NULL
+ * @return true for the mime alone or followed by its parameters
+ */
+CERVER_HIDDEN bool http_content_type_has_mime (const char *value, const char *mime);
+
+/**
+ * @internal
  * @brief Returns whether a content type is a multipart form.
  *
  * @param[in] content the value of the Content-Type header, it must not be NULL
- * @return true if it starts with `multipart/form-data;`
+ * @return true if it starts with `multipart/form-data;`, compared without case
  */
 CERVER_HIDDEN bool is_multipart (const char *content);
 
