@@ -329,6 +329,15 @@ static inline EventNode *event_queue_take (EventQueue *queue) {
  */
 #define EVENT_LOOP_READY_LOOKS				(1u << 6)
 
+/**
+ * @internal
+ * @brief The most milliseconds that those looks take in one step: a tick of the wheel. A look is as long as what
+ * its completions ask for (the records of TLS of its connections, a handler that takes long in its loop), and the
+ * timers of the loop wait for all of them: the looks of a step end when they have taken this long, however many
+ * of them were left.
+ */
+#define EVENT_LOOP_READY_TIME				EVENT_WHEEL_TICK
+
 /** @internal @brief The least of those looks: the second one is margin for what the first one only took. */
 #define EVENT_LOOP_READY_LOOKS_LEAST		2
 

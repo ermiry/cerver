@@ -1642,6 +1642,25 @@ static int event_loop_wait_time (EventLoop *loop, const int timeout) {
 
 }
 
+// whether a loop looks at its backend again before its timers expire: the least looks always, and then while the
+// last one gave something, they are less than their limit and they have not taken their time. The time of the
+// loop is read again with the first completion of each wait, so it is the time of the last look that gave
+// something: a look that gave nothing ends them by itself, and nothing else has to read the clock
+// now is the time of the loop before the first look
+static bool event_loop_ready_looks_on (
+	const EventLoop *loop, const u64 now, const unsigned int looks, const int completions
+) {
+
+	bool on = (looks < EVENT_LOOP_READY_LOOKS);
+
+	if (on && (looks >= EVENT_LOOP_READY_LOOKS_LEAST)) {
+		on = (completions > 0) && ((loop->now - now) < EVENT_LOOP_READY_TIME);
+	}
+
+	return on;
+
+}
+
 // what is ready goes before what expired. A loop that fell behind (its thread was not scheduled, or one of its
 // handlers took long) comes back with timers that are due, of connections whose bytes arrived meanwhile: the timer
 // of a connection that was just accepted can be due in the step that armed it, before its backend had a wait to
@@ -1649,8 +1668,10 @@ static int event_loop_wait_time (EventLoop *loop, const int timeout) {
 // it has: the owner that got its bytes clears or arms its timer again, and the one that got nothing expires in
 // this same step. It looks again while a look gives something, a backend gives its completions in batches (the
 // events of a wait of epoll, the task work that a kernel runs for an enter of io_uring), and at least twice: the
-// second look is margin for an operation that the first one only took. The looks have a limit, so a loop that
-// always has something ready still moves its timers: what is ready after the last look expires like before.
+// second look is margin for an operation that the first one only took. The looks have two limits, so a loop that
+// always has something ready still moves its timers: how many they are, and the time that they take, because a
+// look is as long as what its completions ask for (the records of TLS of its connections, a handler that takes
+// long in its loop) and a few of them can be many ticks. What is ready after the last look expires like before.
 // What a look arms counts from when it was handled, the handlers of the looks before it can have taken long
 // returns the completions that were handled
 static int event_loop_ready_look (EventLoop *loop) {
@@ -1658,13 +1679,11 @@ static int event_loop_ready_look (EventLoop *loop) {
 	int handled = 0;
 
 	if (event_wheel_is_due (&loop->wheel, loop->now)) {
+		const u64 now = loop->now;
+
 		int completions = 0;
 
-		for (
-			unsigned int looks = 0;
-			(looks < EVENT_LOOP_READY_LOOKS) && ((looks < EVENT_LOOP_READY_LOOKS_LEAST) || (completions > 0));
-			looks++
-		) {
+		for (unsigned int looks = 0; event_loop_ready_looks_on (loop, now, looks, completions); looks++) {
 			loop->now_read = false;
 
 			completions = event_backend_wait (loop->backend, EVENT_LOOP_READY_WAIT, event_loop_completion, loop);
