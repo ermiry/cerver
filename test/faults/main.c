@@ -8,6 +8,7 @@
 #include "core.h"
 #include "http.h"
 #include "http2.h"
+#include "requests.h"
 #include "sweep.h"
 #include "tls.h"
 #include "websockets.h"
@@ -31,6 +32,8 @@ int main (void) {
 	faults_tests_clock ();
 
 	faults_tests_sweep ();
+
+	faults_tests_requests ();
 
 	(void) printf ("\nDone with FAULTS tests!\n\n");
 
