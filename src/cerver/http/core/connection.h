@@ -68,6 +68,9 @@ struct EventLoop;
 /** @internal @brief The most bytes of a file that the loop gives to the socket of a connection each time. */
 #define HTTP_CONNECTION_FILE_CHUNK					(1 << 20)
 
+/** @internal @brief The error of an output whose file ended before the length that its head said. */
+#define HTTP_CONNECTION_FILE_SHORT_ERROR			EIO
+
 /** @internal @brief The milliseconds in a second, the timeouts of a connection are deadlines in milliseconds. */
 #define HTTP_CONNECTION_MILLISECONDS_PER_SECOND		1000
 

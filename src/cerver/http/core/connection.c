@@ -1149,7 +1149,20 @@ static void http_connection_output_fail (HttpConnection *connection, const int e
 
 }
 
-// gives the next bytes of a file to the socket; a file that ends before its length has no more
+static void http_connection_output_file_short_log (
+	const HttpConnection *connection, const HttpConnectionOutput *output
+) {
+
+	cerver_log_with_date (
+		LOG_TYPE_WARNING, LOG_TYPE_HTTP,
+		"http_connection_output_file () - the file ended before its length - fd %d - missing %zu",
+		http_connection_fd (connection), output->file_length
+	);
+
+}
+
+// gives the next bytes of a file to the socket; a file that ends before the length that its head said can not
+// complete its response: the output fails, so nothing else is sent and the connection ends
 static HttpConnectionProgress http_connection_output_file_once (
 	HttpConnection *connection, HttpConnectionOutput *output
 ) {
@@ -1168,9 +1181,11 @@ static HttpConnectionProgress http_connection_output_file_once (
 	}
 
 	else if (!sent) {
-		http_connection_output_count (connection, output->file_length);
+		http_connection_output_file_short_log (connection, output);
 
-		output->file_length = 0;
+		http_connection_output_fail (connection, HTTP_CONNECTION_FILE_SHORT_ERROR);
+
+		progress = HTTP_CONNECTION_PROGRESS_FAILED;
 	}
 
 	else if ((errno == EAGAIN) || (errno == EWOULDBLOCK)) {
