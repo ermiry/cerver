@@ -1937,6 +1937,11 @@ static int http_receive_handle_message_completed (http_parser *parser) {
 
 	HttpReceive *http_receive = (HttpReceive *) parser->data;
 
+	// a multi-part body without its last boundary is not complete: its last part can be cut
+	if (http_receive->mpart_parser && !multipart_parser_is_complete (http_receive->mpart_parser)) {
+		return http_receive_reject (http_receive, bad_request_error, HTTP_RECEIVE_STATUS_PARSER_ERROR);
+	}
+
 	http_receive->receive_status = HTTP_RECEIVE_STATUS_COMPLETED;
 	http_receive->stage = HTTP_STAGE_HANDLER;
 
