@@ -2559,9 +2559,11 @@ static u8 http_response_handle_video_unsatisfiable (
 static void http_response_video_range_open (BytesRange *bytes_range, const size_t chunk_size) {
 
 	const long last = bytes_range->file_size - 1;
-	const long end = bytes_range->start + (long) chunk_size - 1;
 
-	bytes_range->end = (end < last) ? end : last;
+	// a start after the end of the video is answered with 416, it can be the biggest number
+	const bool cut = (bytes_range->start <= last) && (chunk_size <= (size_t) (last - bytes_range->start));
+
+	bytes_range->end = cut ? (bytes_range->start + (long) chunk_size - 1) : last;
 
 }
 

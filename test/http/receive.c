@@ -2712,6 +2712,11 @@ static void test_receive_sent_files (void) {
 	test_receive_sent_case (cerver, "HEAD", "/video", "Range: bytes=2-4\r\n", TEST_RECEIVE_VIDEO_FILE, "206", "");
 	test_receive_expect (test_receive_has_header ("Content-Length: 3\r\n"));
 
+	// the biggest start and the last byte
+	test_receive_sent_case (cerver, "GET", "/video", "Range: bytes=9223372036854775807-\r\n", TEST_RECEIVE_VIDEO_FILE, "416", NULL);
+	test_receive_sent_case (cerver, "GET", "/video", "Range: bytes=10-\r\n", TEST_RECEIVE_VIDEO_FILE, "416", NULL);
+	test_receive_sent_case (cerver, "GET", "/video", "Range: bytes=9-\r\n", TEST_RECEIVE_VIDEO_FILE, "206", "9");
+
 	(void) unlink (TEST_RECEIVE_VIDEO_FILE);
 	(void) unlink (TEST_RECEIVE_UNREADABLE_FILE);
 	(void) unlink (TEST_RECEIVE_SOCKET_FILE);
