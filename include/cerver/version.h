@@ -10,7 +10,7 @@
 
 /**
  * @defgroup version Version
- * @brief The values of the version and the functions that print them.
+ * @brief The values of the version and the functions that get and print them.
  * @{
  */
 
@@ -32,6 +32,15 @@
 #ifdef __cplusplus
 extern "C" {
 #endif
+
+/**
+ * @brief Gets the id of the version of the library that is loaded (#CERVER_VERSION when it was compiled).
+ *
+ * The macro is the one of the headers of the program, so they are different when the library was changed.
+ *
+ * @return the id, a static string that is never released
+ */
+CERVER_EXPORT const char *cerver_version_get (void);
 
 /**
  * @brief Prints the name, the date and the time, and the author of the version.
