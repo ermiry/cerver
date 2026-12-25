@@ -949,7 +949,7 @@ CERVER_HIDDEN bool http_connection_output_is_stalled (const HttpConnection *conn
  * @threadsafety The thread that owns the request of the connection: its loop, or the thread of a pool that runs
  * its job.
  */
-CERVER_HIDDEN u8 http_connection_send (
+CERVER_PRIVATE u8 http_connection_send (
 	HttpConnection *connection, const struct iovec *parts, const int n_parts,
 	size_t *sent, int *error
 );
@@ -968,7 +968,7 @@ CERVER_HIDDEN u8 http_connection_send (
  * @warning The loop reads the file as it sends it: a file that is not in the memory of the system keeps the
  * loop until it is read.
  */
-CERVER_HIDDEN u8 http_connection_send_file (
+CERVER_PRIVATE u8 http_connection_send_file (
 	HttpConnection *connection, const int file, const off_t offset, const size_t length, int *error
 );
 
@@ -986,7 +986,7 @@ CERVER_HIDDEN u8 http_connection_send_file (
  * @retval 1 it was not taken: the response of the request is of its loop, its output failed, or without memory
  * @since 3.0b-22
  */
-CERVER_HIDDEN u8 http_connection_send_head (
+CERVER_PRIVATE u8 http_connection_send_head (
 	HttpConnection *connection, const char *head, const size_t length, int *error
 );
 
