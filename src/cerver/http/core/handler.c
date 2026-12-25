@@ -1382,6 +1382,11 @@ static bool http_receive_handle_authenticate (
 			authenticated = http_receive_handle_select_auth_custom (http_receive, found);
 		} break;
 
+		// the client has a certificate that its TLS verified: an endpoint already asked for it with its headers
+		case HTTP_ROUTE_AUTH_TYPE_CERTIFICATE: {
+			authenticated = !http_receive_certificate_rejected (http_receive);
+		} break;
+
 		default: {
 			http_receive_handle_select_failed_auth (http_receive);
 		} break;
@@ -1971,6 +1976,14 @@ static int http_receive_headers_select (HttpReceive *http_receive, const CerverH
 	http_receive_select (http_receive);
 
 	const HttpEndpoint *endpoint = http_receive->endpoint;
+
+	// it does not wait for the body of an authentication that needs it, nor for a thread of a pool
+	if (
+		endpoint && http_route_settings_ask_certificate (&endpoint->resolved)
+		&& http_receive_certificate_rejected (http_receive)
+	) {
+		return 1;
+	}
 
 	// an endpoint can have its own body limit, and its own request and send timeouts
 	http_receive->max_body_size = (endpoint && endpoint->resolved.max_body_size) ?

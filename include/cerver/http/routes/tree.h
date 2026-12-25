@@ -200,6 +200,24 @@ CERVER_EXPORT void cerver_http_endpoint_set_auth (
 );
 
 /**
+ * @brief Sets what an endpoint asks of the certificate of the client (mTLS), whatever its authentication type is.
+ *
+ * With HTTP_CLIENT_CERTIFICATE_REQUIRED a request without a certificate that the TLS of its connection verified, or
+ * whose certificate is not valid at the time of the request, is answered with a 403 before its body is received. The
+ * connection of a certificate that expired is closed.
+ *
+ * @param[in,out] endpoint the endpoint
+ * @param[in] certificate what is asked; the TLS of the cerver must ask its clients for a certificate
+ * (tls_settings_set_client_verify ())
+ * @note The routes that cerver answers by itself (a 404, a 405, an automatic OPTIONS, the redirect of a trailing
+ * slash) do not ask for it.
+ * @since 3.0b-24
+ */
+CERVER_EXPORT void cerver_http_endpoint_set_client_certificate (
+	CerverHttpEndpoint *endpoint, const CerverHttpClientCertificate certificate
+);
+
+/**
  * @brief Sets the methods that decode the data of the JWT of a request and release it.
  *
  * @param[in,out] endpoint the endpoint
@@ -811,6 +829,20 @@ CERVER_EXPORT void cerver_http_group_set_modifier (
  */
 CERVER_EXPORT void cerver_http_group_set_auth (
 	CerverHttpGroup *group, const CerverHttpRouteAuthType auth_type
+);
+
+/**
+ * @brief Sets what the endpoints of a group ask of the certificate of the client, like
+ * cerver_http_endpoint_set_client_certificate ().
+ *
+ * An endpoint with its own authentication type still inherits it.
+ *
+ * @param[in,out] group the group
+ * @param[in] certificate what is asked
+ * @since 3.0b-24
+ */
+CERVER_EXPORT void cerver_http_group_set_client_certificate (
+	CerverHttpGroup *group, const CerverHttpClientCertificate certificate
 );
 
 /**

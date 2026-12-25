@@ -61,6 +61,25 @@ CERVER_HIDDEN bool http_receive_misdirected_rejected (HttpReceive *http_receive)
  */
 CERVER_HIDDEN bool http_receive_early_rejected (HttpReceive *http_receive, const bool has_body);
 
+/**
+ * @internal
+ * @brief Whether a route asks for the certificate of the client: with its own setting, or as its authentication.
+ *
+ * @param[in] settings the settings of the route
+ * @return true if a request without a valid certificate is rejected
+ */
+CERVER_HIDDEN bool http_route_settings_ask_certificate (const HttpRouteSettings *settings);
+
+/**
+ * @internal
+ * @brief Rejects a request with a 403 when its client has no certificate that its TLS verified, or when the one that
+ * it has is not valid now: a connection can live longer than the certificate of its client.
+ *
+ * @param[in,out] http_receive the receive of the request
+ * @return true if the request was rejected and answered
+ */
+CERVER_HIDDEN bool http_receive_certificate_rejected (HttpReceive *http_receive);
+
 #ifdef __cplusplus
 }
 #endif

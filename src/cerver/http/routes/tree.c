@@ -106,6 +106,7 @@ static void http_route_settings_init (HttpRouteSettings *settings) {
 	settings->modifier = HTTP_ROUTE_MODIFIER_NONE;
 
 	settings->auth_type = HTTP_ROUTE_AUTH_TYPE_NONE;
+	settings->client_certificate = HTTP_CLIENT_CERTIFICATE_NONE;
 
 	settings->decode_data = NULL;
 	settings->delete_decoded_data = NULL;
@@ -217,6 +218,8 @@ static void http_route_settings_inherit (
 	if (missing & HTTP_ROUTE_SETTING_MODIFIER) resolved->modifier = source->modifier;
 
 	if (missing & HTTP_ROUTE_SETTING_AUTH_TYPE) resolved->auth_type = source->auth_type;
+
+	if (missing & HTTP_ROUTE_SETTING_CLIENT_CERTIFICATE) resolved->client_certificate = source->client_certificate;
 
 	if (missing & HTTP_ROUTE_SETTING_DECODE_DATA) {
 		resolved->decode_data = source->decode_data;
@@ -457,6 +460,17 @@ void cerver_http_endpoint_set_auth (
 	if (endpoint) {
 		endpoint->settings.auth_type = auth_type;
 		endpoint->settings.set |= HTTP_ROUTE_SETTING_AUTH_TYPE;
+	}
+
+}
+
+void cerver_http_endpoint_set_client_certificate (
+	HttpEndpoint *endpoint, const CerverHttpClientCertificate certificate
+) {
+
+	if (endpoint) {
+		endpoint->settings.client_certificate = certificate;
+		endpoint->settings.set |= HTTP_ROUTE_SETTING_CLIENT_CERTIFICATE;
 	}
 
 }
@@ -1101,6 +1115,17 @@ void cerver_http_group_set_auth (
 	if (group) {
 		group->settings.auth_type = auth_type;
 		group->settings.set |= HTTP_ROUTE_SETTING_AUTH_TYPE;
+	}
+
+}
+
+void cerver_http_group_set_client_certificate (
+	HttpGroup *group, const CerverHttpClientCertificate certificate
+) {
+
+	if (group) {
+		group->settings.client_certificate = certificate;
+		group->settings.set |= HTTP_ROUTE_SETTING_CLIENT_CERTIFICATE;
 	}
 
 }

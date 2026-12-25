@@ -156,3 +156,40 @@ bool http_receive_early_rejected (HttpReceive *http_receive, const bool has_body
 }
 
 #pragma endregion
+
+#pragma region certificate
+
+bool http_route_settings_ask_certificate (const HttpRouteSettings *settings) {
+
+	return (settings->client_certificate == HTTP_CLIENT_CERTIFICATE_REQUIRED)
+		|| (settings->auth_type == HTTP_ROUTE_AUTH_TYPE_CERTIFICATE);
+
+}
+
+static bool http_receive_certificate_is_valid (const TlsCertificate *certificate) {
+
+	const time_t now = time (NULL);
+
+	return (certificate->not_before <= now) && (now <= certificate->not_after);
+
+}
+
+bool http_receive_certificate_rejected (HttpReceive *http_receive) {
+
+	const TlsCertificate *certificate = http_receive->request->tls.client_certificate;
+
+	const bool valid = certificate && http_receive_certificate_is_valid (certificate);
+	if (!valid) {
+		// the certificate of a connection never changes: its client needs another connection to show another one
+		if (certificate) http_receive->ends_connection = true;
+
+		(void) http_receive_reject (http_receive, forbidden_error, HTTP_RECEIVE_STATUS_REJECTED);
+
+		CERVER_STATS_ADD (http_receive->http_cerver->n_failed_auth_requests, 1);
+	}
+
+	return !valid;
+
+}
+
+#pragma endregion

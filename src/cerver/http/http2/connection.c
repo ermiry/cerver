@@ -548,6 +548,9 @@ static void http2_connection_stream_close (Http2Connection *connection, Http2Str
 
 	free (stream);
 
+	// the request of a stream can end the connection: the other streams end by themselves
+	if (request->receive.ends_connection) http2_connection_shutdown (connection, false);
+
 	http_connection_stream_recycle (request);
 
 }
