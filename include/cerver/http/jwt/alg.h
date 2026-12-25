@@ -38,8 +38,8 @@ typedef enum jwt_alg_t {
  * Returns a string that matches the alg type provided.
  *
  * @param alg A valid jwt_alg_t specifier.
- * @returns Returns a string (e.g. "RS256") matching the alg or NULL for
- *     invalid alg.
+ * @returns Returns a string (e.g. "RS256") matching the alg or the one of
+ *     JWT_ALG_INVAL for an invalid alg, never NULL.
  */
 CERVER_PUBLIC const char *jwt_alg_str (const jwt_alg_t alg);
 
