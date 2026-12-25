@@ -37,6 +37,7 @@
 #include "cerver/http/websockets/output.h"
 #include "cerver/http/websockets/registry.h"
 #include "cerver/http/websockets/settings.h"
+#include "cerver/http/websockets/transport.h"
 #include "cerver/http/websockets/websocket.h"
 
 #ifdef __cplusplus
@@ -306,6 +307,11 @@ struct CerverHttpWebSocket {
 
 	/** @internal @brief The source of the loop, first: the loop gives it back as the connection. */
 	EventSource source;
+
+	/** @internal @brief What carries its bytes, never NULL. */
+	const CerverHttpWebSocketTransport *transport;
+	/** @internal @brief The stream of HTTP/2 that carries it, NULL for one with its own socket; only of the loop. */
+	struct HttpConnection *tunnel;
 
 	/** @internal @brief The id, that no other connection of the process has. */
 	u64 id;

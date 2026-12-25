@@ -4,8 +4,6 @@
 #include <string.h>
 
 #include <pthread.h>
-#include <sys/socket.h>
-#include <unistd.h>
 
 #include "cerver/types/types.h"
 
@@ -366,7 +364,7 @@ static void cerver_http_web_socket_loop_shutdown (CerverHttpWebSocket *web_socke
 	// the close of this side left whole: it was its last frame
 	cerver_http_web_socket_loop_secure_close (web_socket, true);
 
-	(void) shutdown (web_socket->source.handle.fd, SHUT_WR);
+	web_socket->transport->end_writes (web_socket);
 
 	if (web_socket->close_received && (web_socket->role == CERVER_HTTP_WEB_SOCKET_ROLE_SERVER)) {
 		web_socket->ending = true;
@@ -812,12 +810,12 @@ static void cerver_http_web_socket_loop_secure_fed (
 
 }
 
-// the backend reads one time for each time that it is asked: nothing is read while the handlers of the
+// its transport reads one time for each time that it is asked: nothing is read while the handlers of the
 // connection have what was already read
 static void cerver_http_web_socket_loop_read (CerverHttpWebSocket *web_socket) {
 
 	if (!web_socket->reading) {
-		if (event_backend_receive (cerver_http_web_socket_loop_get (web_socket)->backend, &web_socket->source.handle)) {
+		if (web_socket->transport->receive (web_socket)) {
 			cerver_http_web_socket_loop_failed (web_socket, CERVER_HTTP_WEB_SOCKET_ERROR_RECEIVE);
 		}
 
@@ -864,8 +862,7 @@ static void cerver_http_web_socket_loop_read_completed (
 
 #pragma region end
 
-// the socket of a connection of the server is the one of the connection of its peer; a client has only its fd
-static void cerver_http_web_socket_loop_socket_close (CerverHttpWebSocket *web_socket) {
+static void cerver_http_web_socket_loop_transport_close (CerverHttpWebSocket *web_socket) {
 
 	// the backend has nothing of the connection: its TLS ends here, in its loop, with its socket. A connection
 	// that was cut says its close_notify now, and one whose session failed, what its socket takes of its alert;
@@ -882,17 +879,7 @@ static void cerver_http_web_socket_loop_socket_close (CerverHttpWebSocket *web_s
 		web_socket->tls = NULL;
 	}
 
-	if (web_socket->peer) {
-		connection_drop (web_socket->cerver, web_socket->peer);
-
-		web_socket->peer = NULL;
-	}
-
-	else if (web_socket->source.handle.fd >= 0) {
-		(void) close (web_socket->source.handle.fd);
-	}
-
-	web_socket->source.handle.fd = -1;
+	web_socket->transport->close (web_socket);
 
 }
 
@@ -915,9 +902,7 @@ static void cerver_http_web_socket_loop_finish (CerverHttpWebSocket *web_socket)
 	// read before its frames are released: one that was half sent is a truncation
 	if (web_socket->tls) web_socket->secure.whole = cerver_http_web_socket_output_is_whole (web_socket);
 
-	const bool stopping = event_backend_stop (
-		cerver_http_web_socket_loop_get (web_socket)->backend, &web_socket->source.handle
-	) != 0;
+	const bool stopping = web_socket->transport->stop (web_socket);
 
 	// a backend with nothing to end has no send of the connection: none of the block that it had left since its
 	// last completion, so its TLS can still say how it ends
@@ -1004,7 +989,7 @@ static bool cerver_http_web_socket_loop_settle (CerverHttpWebSocket *web_socket)
 
 			cerver_http_web_socket_registry_leave (web_socket);
 
-			cerver_http_web_socket_loop_socket_close (web_socket);
+			cerver_http_web_socket_loop_transport_close (web_socket);
 			break;
 
 		case CERVER_HTTP_WEB_SOCKET_END_REMOVE:

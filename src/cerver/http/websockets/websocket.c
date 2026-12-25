@@ -213,6 +213,8 @@ CerverHttpWebSocket *cerver_http_web_socket_create (
 
 		web_socket->source.handle.fd = -1;
 
+		web_socket->transport = cerver_http_web_socket_transport_socket ();
+
 		// a queue that could not be made has nothing to release: the connection is freed as it is
 		if (pthread_mutex_init (&web_socket->message_mutex, NULL)) {
 			free (web_socket);
