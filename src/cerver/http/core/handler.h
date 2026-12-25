@@ -242,6 +242,14 @@ struct _HttpReceive {
 	 */
 	bool keep_alive;
 
+	/**
+	 * @brief The connection takes no more requests after this one, also one that carries the requests of others: the
+	 * certificate of its client is not valid anymore.
+	 *
+	 * @since 3.0b-24
+	 */
+	bool ends_connection;
+
 	/** @brief Handles each buffer that the connection receives. */
 	void (*handler)(
 		struct _HttpReceive *, ssize_t, char *

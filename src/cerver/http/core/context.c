@@ -14,6 +14,7 @@
 #include "cerver/http/core/context.h"
 #include "cerver/http/core/handler.h"
 #include "cerver/http/core/http.h"
+#include "cerver/http/requests/internal.h"
 #include "cerver/http/routes/tree.h"
 
 #pragma region views
@@ -95,6 +96,34 @@ int cerver_http_context_socket (const CerverHttpContext *context) {
 u32 cerver_http_context_listener (const CerverHttpContext *context) {
 
 	return context ? connection_get_listener (context->cr->connection) : CERVER_LISTENER_MAIN;
+
+}
+
+#pragma endregion
+
+#pragma region tls
+
+bool cerver_http_context_is_secure (const CerverHttpContext *context) {
+
+	return context && context->request && context->request->tls.secure;
+
+}
+
+bool cerver_http_context_is_early_data (const CerverHttpContext *context) {
+
+	return context && context->request && context->request->tls.early_data;
+
+}
+
+const char *cerver_http_context_server_name (const CerverHttpContext *context) {
+
+	return (context && context->request) ? context->request->tls.server_name : NULL;
+
+}
+
+const struct TlsCertificate *cerver_http_context_client_certificate (const CerverHttpContext *context) {
+
+	return (context && context->request) ? context->request->tls.client_certificate : NULL;
 
 }
 

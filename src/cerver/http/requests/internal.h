@@ -93,6 +93,28 @@ typedef struct HttpRequestParam {
 } HttpRequestParam;
 
 /**
+ * @brief What the TLS of the connection of a request knows of it, set by the loop of the connection before the
+ * request is handled; its pointers belong to the connection.
+ *
+ * @since 3.0b-24
+ */
+typedef struct HttpRequestTls {
+
+	/** @brief The request came in a connection with TLS. */
+	bool secure;
+
+	/** @brief The request started in the early data of its client (0-RTT), that someone could have sent again. */
+	bool early_data;
+
+	/** @brief The name that the client asked for (SNI), NULL without one. */
+	const char *server_name;
+
+	/** @brief The certificate of the client that its TLS verified, NULL without one. */
+	struct TlsCertificate *client_certificate;
+
+} HttpRequestTls;
+
+/**
  * @brief A request.
  */
 struct _HttpRequest {
@@ -234,6 +256,13 @@ struct _HttpRequest {
 	 * @since 3.0b-10
 	 */
 	size_t n_body_pairs;
+
+	/**
+	 * @brief What its TLS knows, all empty for a request in the clear.
+	 *
+	 * @since 3.0b-24
+	 */
+	HttpRequestTls tls;
 
 };
 

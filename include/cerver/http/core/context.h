@@ -23,6 +23,8 @@ struct _HttpEndpoint;
 struct _HttpGroup;
 struct _HttpReceive;
 
+struct TlsCertificate;
+
 /**
  * @defgroup http_context Context
  * @ingroup http_core
@@ -244,6 +246,57 @@ CERVER_EXPORT int cerver_http_context_socket (
  * @since 3.0b-20
  */
 CERVER_EXPORT u32 cerver_http_context_listener (
+	const CerverHttpContext *context
+);
+
+/**
+ * @brief Whether a request came in a connection with the TLS of the cerver.
+ *
+ * @param[in] context the context of the request
+ * @return true with TLS; false in the clear, also when a proxy in front of the cerver ended the TLS of the client
+ * @since 3.0b-24
+ */
+CERVER_EXPORT bool cerver_http_context_is_secure (
+	const CerverHttpContext *context
+);
+
+/**
+ * @brief Whether a request started in the early data of its client (0-RTT, tls_settings_set_early_data ()).
+ *
+ * Only a GET, a HEAD or an OPTIONS without a body and without an upgrade gets to its handler from early data, any
+ * other one is answered with a 425 (RFC 8470).
+ *
+ * @param[in] context the context of the request
+ * @return true for a request that its client, or who recorded it, could send again
+ * @since 3.0b-24
+ */
+CERVER_EXPORT bool cerver_http_context_is_early_data (
+	const CerverHttpContext *context
+);
+
+/**
+ * @brief Returns the name of the cerver that the client asked for in its handshake (SNI).
+ *
+ * @param[in] context the context of the request
+ * @return the name, valid until the request ends; NULL without TLS or when the client asked for none
+ * @warning It is what the client wrote, like its Host: it proves nothing about the client.
+ * @since 3.0b-24
+ */
+CERVER_EXPORT const char *cerver_http_context_server_name (
+	const CerverHttpContext *context
+);
+
+/**
+ * @brief Returns the certificate that the client of a request showed (mTLS), that its TLS verified.
+ *
+ * @param[in] context the context of the request
+ * @return the certificate, with its PEM already made, valid until the request ends and never changed; NULL without
+ * TLS or when the client showed none
+ * @note It was valid when the connection started: only a route that asks for it
+ * (cerver_http_endpoint_set_client_certificate ()) also checks its dates in each request.
+ * @since 3.0b-24
+ */
+CERVER_EXPORT const struct TlsCertificate *cerver_http_context_client_certificate (
 	const CerverHttpContext *context
 );
 

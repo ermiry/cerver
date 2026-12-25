@@ -40,6 +40,7 @@
 #include "cerver/http/core/custom.h"
 #include "cerver/http/core/handler.h"
 #include "cerver/http/core/http.h"
+#include "cerver/http/core/https.h"
 #include "cerver/http/core/internal.h"
 #include "cerver/http/core/pairs.h"
 #include "cerver/http/core/public.h"
@@ -193,6 +194,7 @@ static void http_receive_request_init (HttpReceive *http_receive) {
 
 	// decided when the request is complete, the response of a request that is rejected before closes
 	http_receive->keep_alive = false;
+	http_receive->ends_connection = false;
 
 	http_receive->keep_alive_requested = false;
 	http_receive->unparsed = 0;
@@ -1933,6 +1935,8 @@ static int http_receive_headers_select (HttpReceive *http_receive, const CerverH
 	request->method = (CerverHttpMethod) parser->head.method;
 
 	http_receive_identify (http_receive);
+
+	http_receive_tls_request (http_receive);
 
 	if (http_receive_body_has_no_end (parser)) {
 		return http_receive_reject (

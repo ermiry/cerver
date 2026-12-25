@@ -36,6 +36,7 @@
 #include "cerver/http/core/custom.h"
 #include "cerver/http/core/handler.h"
 #include "cerver/http/core/http.h"
+#include "cerver/http/core/https.h"
 #include "cerver/http/core/internal.h"
 #include "cerver/http/core/recycle.h"
 #include "cerver/http/core/settings.h"
@@ -109,6 +110,9 @@ int http_receive_reject (
 // 15.6.6), a method that it does not implement with 501 (RFC 9110 section 9.1), and anything else that the parser
 // rejects with 400
 void http_receive_parser_rejected (HttpReceive *http_receive) {
+
+	// a request that is rejected before its headers end came over the TLS of its connection too
+	if (!http_receive->request->tls.secure) http_receive_tls_request (http_receive);
 
 	switch (cerver_http_parser_get_error (&http_receive->parser)) {
 		case CERVER_HTTP_PARSER_ERROR_TARGET_SIZE:
