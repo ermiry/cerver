@@ -179,6 +179,8 @@ extern bool raw_tls_is_refused (const u16 port, const void *bytes, const size_t 
 // the common name of the certificate of the cerver
 extern void raw_tls_peer_name (const RawTls *raw, char *name, size_t size);
 
+extern void tls_tests_configuration (const TestCertificates *certificates);
+
 extern void tls_tests_settings (void);
 
 extern void tls_tests_server (const TestCertificates *certificates);

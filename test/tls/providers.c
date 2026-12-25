@@ -1091,11 +1091,21 @@ static void test_providers_pkcs11 (const TestCertificates *certificates, const u
 
 #pragma endregion
 
+// the configuration of the SSL of a process, in another one
+void tls_tests_configuration (const TestCertificates *certificates) {
+
+	(void) printf ("Testing TLS configuration...\n");
+
+	test_providers_configuration (certificates, (u16) (PROVIDERS_PORT_BASE + (1 << 5) + (1 << 4)));
+
+	(void) printf ("Done!\n");
+
+}
+
 void tls_tests_providers (const TestCertificates *certificates) {
 
 	(void) printf ("Testing TLS providers...\n");
 
-	test_providers_configuration (certificates, (u16) (PROVIDERS_PORT_BASE + (1 << 5) + (1 << 4)));
 	test_providers_shared (certificates, (u16) (PROVIDERS_PORT_BASE + (1 << 5)));
 	test_providers_ocsp (certificates, PROVIDERS_PORT_BASE);
 	test_providers_ocsp_expired (certificates, (u16) (PROVIDERS_PORT_BASE + (1 << 4)));
