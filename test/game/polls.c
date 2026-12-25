@@ -17,6 +17,8 @@
 #include <cerver/auth/sessions.h>
 #include <cerver/client/client.h>
 #include <cerver/collections/dlist.h>
+#include <cerver/connection/connection.h>
+#include <cerver/connection/end.h>
 #include <cerver/core/cerver.h>
 #include <cerver/core/end.h>
 #include <cerver/core/start.h>
@@ -137,6 +139,16 @@ typedef enum PollsGone {
 
 } PollsGone;
 
+// what takes a player out of its lobby
+typedef enum PollsLeave {
+
+	POLLS_LEAVE_LOBBY		= 0,
+	POLLS_LEAVE_CLOSE		= 1,
+	POLLS_LEAVE_DISCONNECT	= 2,
+	POLLS_LEAVE_SHUTDOWN	= 3
+
+} PollsLeave;
+
 // how the two connections of a client end at once
 typedef enum PollsBoth {
 
@@ -172,6 +184,9 @@ static unsigned int polls_teardowns = 0;
 
 static bool polls_join_ends = false;
 static unsigned int polls_final_ends = 0;
+
+// the leave method of the game type closes the connection of the player
+static bool polls_leave_ends = false;
 
 static PollsBroadcast polls_broadcast = POLLS_BROADCAST_NONE;
 static unsigned int polls_updates = 0;
@@ -222,6 +237,7 @@ static void polls_reset (void) {
 
 	polls_join_ends = false;
 	polls_final_ends = 0;
+	polls_leave_ends = false;
 
 	polls_broadcast = POLLS_BROADCAST_NONE;
 	polls_updates = 0;
@@ -472,6 +488,16 @@ static void polls_on_join (void *lobby_player_ptr) {
 
 }
 
+static void polls_on_leave (void *lobby_player_ptr) {
+
+	const LobbyPlayer *lobby_player = (const LobbyPlayer *) lobby_player_ptr;
+
+	if (__atomic_load_n (&polls_leave_ends, __ATOMIC_SEQ_CST)) {
+		connection_end ((Connection *) dlist_start (lobby_player->player->client->connections)->data);
+	}
+
+}
+
 // the init of the game type gets the owner
 static void polls_on_init (void *lobby_player_ptr) { polls_on_join (lobby_player_ptr); }
 
@@ -496,6 +522,7 @@ static void polls_game_type_register (const Cerver *cerver, const PollsConfig *c
 	game_type_set_player_timeout (game_type, config->player_timeout);
 	game_type_set_fps (game_type, POLLS_FPS);
 	game_type_set_on_lobby_join (game_type, polls_on_join);
+	game_type_set_on_lobby_leave (game_type, polls_on_leave);
 	game_type_set_init (game_type, polls_on_init);
 
 	test_check_int_eq (game_type_register (((GameCerver *) cerver->cerver_data)->game_types, game_type), 0, NULL);
@@ -985,6 +1012,73 @@ static void test_polls_leave_others (void) {
 	polls_leave (false);
 
 }
+
+static Packet *polls_leave_packet (const PollsPlayer *player, const PollsLeave leave) {
+
+	return (leave == POLLS_LEAVE_LOBBY) ? polls_lobby_packet (GAME_PACKET_TYPE_LOBBY_LEAVE, player->summary.id) :
+		polls_client_packet (
+			(leave == POLLS_LEAVE_CLOSE) ? CLIENT_PACKET_TYPE_CLOSE_CONNECTION : CLIENT_PACKET_TYPE_DISCONNECT
+		);
+
+}
+
+// the connection of the player is closed by the leave method of the game type, and its client leaves the cerver;
+// the other player stays in the lobby, and the next one gets the same fd
+static void polls_leave_closed (const PollsConfig *config, const PollsLeave leave) {
+
+	PollsCerver polls;
+	polls_cerver_start (&polls, config);
+
+	PollsPlayer other;
+	polls_connect (&other, &polls);
+	polls_create (&other);
+
+	PollsPlayer player;
+	polls_connect (&player, &polls);
+	polls_join (&player, other.summary.id);
+	polls_start (&other);
+
+	__atomic_store_n (&polls_leave_ends, true, __ATOMIC_SEQ_CST);
+
+	const bool shutdown_first = (leave == POLLS_LEAVE_SHUTDOWN);
+	if (shutdown_first) polls_go (&player, POLLS_GONE_SHUTDOWN);
+	else polls_send_one (&player, polls_leave_packet (&player, leave));
+
+	const bool disconnected = (leave == POLLS_LEAVE_DISCONNECT);
+	polls_check_event (disconnected ? CERVER_EVENT_CLIENT_DISCONNECTED : CERVER_EVENT_CLIENT_DROPPED, 1);
+	polls_check_event (CERVER_EVENT_LOBBY_LEAVE, 1);
+	if (!shutdown_first) polls_close (&player);
+
+	__atomic_store_n (&polls_leave_ends, false, __ATOMIC_SEQ_CST);
+
+	PollsPlayer next;
+	polls_connect (&next, &polls);
+	polls_ping (&next, POLLS_APP_LAST, polls_cerver_packets);
+	polls_ping (&other, POLLS_APP_LAST, polls_lobby_packets);
+
+	polls_go (&next, POLLS_GONE_CLOSE);
+	polls_go (&other, POLLS_GONE_CLOSE);
+	polls_check_event (CERVER_EVENT_CLIENT_DROPPED, disconnected ? 2 : 3);
+	polls_check_event (CERVER_EVENT_LOBBY_DESTROY, 1);
+
+	polls_cerver_stop (&polls);
+
+	polls_check_totals (2, 1, disconnected ? 2 : 3, disconnected ? 1 : 0);
+
+}
+
+static void polls_leave_closed_all (const PollsConfig *config) {
+
+	polls_leave_closed (config, POLLS_LEAVE_LOBBY);
+	polls_leave_closed (config, POLLS_LEAVE_CLOSE);
+	polls_leave_closed (config, POLLS_LEAVE_DISCONNECT);
+	polls_leave_closed (config, POLLS_LEAVE_SHUTDOWN);
+
+}
+
+static void test_polls_leave_closed_poll (void) { polls_leave_closed_all (&polls_config); }
+
+static void test_polls_leave_closed_threads (void) { polls_leave_closed_all (&polls_config_threads); }
 
 // a client with two connections in the poll of its lobby
 static void polls_session_start (PollsCerver *polls, PollsPlayer *first, PollsPlayer *second) {
@@ -2079,6 +2173,8 @@ void game_tests_polls (void) {
 
 	test_run (test_polls_leave_alone);
 	test_run (test_polls_leave_others);
+	test_run (test_polls_leave_closed_poll);
+	test_run (test_polls_leave_closed_threads);
 	test_run (test_polls_session_one_close);
 	test_run (test_polls_session_one_shutdown);
 	test_run (test_polls_session_both_shutdown);
