@@ -29,8 +29,8 @@ extern "C" {
 #endif
 
 /**
- * @brief The X-macro table of what makes the fields of a request malformed (RFC 9113 section 8.1.1): the number,
- * the name, the string and the description of each error. A malformed request is a PROTOCOL_ERROR of its stream.
+ * @brief The X-macro table of what makes the fields of a message malformed (RFC 9113 section 8.1.1): the number,
+ * the name, the string and the description of each error. A malformed message is a PROTOCOL_ERROR of its stream.
  *
  * @since 3.0b-22
  */
@@ -38,14 +38,15 @@ extern "C" {
 	XX(0,	NONE,				None,				No error)															\
 	XX(1,	NAME,				Name,				A name is empty or has an upper case letter or a byte that is not valid)	\
 	XX(2,	VALUE,				Value,				A value has a CR or LF or NUL or starts or ends with a space)		\
-	XX(3,	PSEUDO_UNKNOWN,		Pseudo Unknown,		A pseudo-header is not one of a request)							\
+	XX(3,	PSEUDO_UNKNOWN,		Pseudo Unknown,		A pseudo-header is not one of its message)							\
 	XX(4,	PSEUDO_REPEATED,	Pseudo Repeated,	A pseudo-header is repeated)										\
 	XX(5,	PSEUDO_LATE,		Pseudo Late,		A pseudo-header comes after a regular field)						\
-	XX(6,	PSEUDO_MISSING,		Pseudo Missing,		A pseudo-header that the request needs is missing or empty)		\
+	XX(6,	PSEUDO_MISSING,		Pseudo Missing,		A pseudo-header that the message needs is missing or empty)		\
 	XX(7,	PSEUDO_FORBIDDEN,	Pseudo Forbidden,	A pseudo-header that the method does not take is present)			\
 	XX(8,	CONNECTION,			Connection,			A field of a connection of HTTP/1.1 is present)						\
 	XX(9,	TE,					TE,					The TE field has a value other than trailers)						\
-	XX(10,	CONTENT_LENGTH,		Content Length,		The content-length is not a number or is repeated with another value)
+	XX(10,	CONTENT_LENGTH,		Content Length,		The content-length is not a number or is repeated with another value)	\
+	XX(11,	STATUS,				Status,				The status is not a number of three digits from 100)
 
 /**
  * @brief An error of the fields of a request, one `HTTP2_FIELDS_ERROR_<name>` for each row of
@@ -195,6 +196,85 @@ CERVER_PUBLIC Http2FieldsError http2_request_fields_end (
  */
 CERVER_PUBLIC Http2FieldsError http2_trailer_field_check (
 	const Http2HpackField *field
+);
+
+/**
+ * @brief What the fields of the head of a response said so far, to check each one against the ones before it.
+ *
+ * @since 3.0b-25
+ */
+typedef struct Http2ResponseFields {
+
+	/** @brief The value of its `:status`, 0 until it is found. */
+	unsigned int status;
+
+	/** @brief A regular field was found: the `:status` can not follow. */
+	bool regular;
+
+	/** @brief The response has a content-length. */
+	bool has_content_length;
+	/** @brief The value of its content-length. */
+	u64 content_length;
+
+	/** @brief The fields that were checked. */
+	unsigned int count;
+
+} Http2ResponseFields;
+
+/**
+ * @brief Starts the check of the fields of the head of a response.
+ *
+ * @param[out] fields the state of the check
+ * @since 3.0b-25
+ */
+CERVER_PUBLIC void http2_response_fields_init (Http2ResponseFields *fields);
+
+/**
+ * @brief Checks the next field of the head of a response, in the order of its header block (RFC 9113 sections 8.2
+ * and 8.3.2): its `:status` once and before the regular fields, with three digits from 100, no other pseudo-header,
+ * and the regular fields with the rules of http2_request_fields_check ().
+ *
+ * @param[in,out] fields the state of the check
+ * @param[in] field the field, as its decoder gave it
+ * @return HTTP2_FIELDS_ERROR_NONE for a field that is valid, its error otherwise: the response is malformed
+ * @since 3.0b-25
+ */
+CERVER_PUBLIC Http2FieldsError http2_response_fields_check (
+	Http2ResponseFields *fields, const Http2HpackField *field
+);
+
+/**
+ * @brief Ends the check of the fields of the head of a response: it has its `:status`.
+ *
+ * @param[in] fields the state of the check, after its last field
+ * @retval HTTP2_FIELDS_ERROR_NONE the response has its `:status`
+ * @retval HTTP2_FIELDS_ERROR_PSEUDO_MISSING it does not
+ * @since 3.0b-25
+ */
+CERVER_PUBLIC Http2FieldsError http2_response_fields_end (
+	const Http2ResponseFields *fields
+);
+
+/**
+ * @brief Adds a header of a request to the block of an encoder, with its name in lower case.
+ *
+ * The fields of a connection of HTTP/1.1 are left out, like in http2_response_head_encode (), and so is a `TE` that
+ * asks for more than the trailers (RFC 9113 section 8.2.2). A header whose value should not be in a table of the
+ * connection is never indexed (RFC 7541 section 7.1.3): `Authorization`, `Proxy-Authorization` and `Cookie`.
+ *
+ * @param[in,out] encoder the encoder of the connection, after http2_hpack_encoder_begin ()
+ * @param[in] name the name of the header, up to #HTTP_HEADER_NAME_MAX bytes
+ * @param[in] name_length its length
+ * @param[in] value the value of the header; NULL only with a length of 0
+ * @param[in] value_length its length
+ * @retval 0 the header was added, or it is one that is left out
+ * @retval 1 a NULL encoder, a name that is empty or too long, a NULL value with a length, or the block could not
+ * grow
+ * @since 3.0b-25
+ */
+CERVER_PUBLIC u8 http2_request_field_encode (
+	Http2HpackEncoder *encoder,
+	const char *name, const size_t name_length, const char *value, const size_t value_length
 );
 
 /**
