@@ -172,7 +172,7 @@ puede ocupar varias.
 | **L6a** | 3.0b-17 | SHA-1, SHA-256 y base64 propios, hecha (§4.6) | L0.2 |
 | **L6b** | 3.0b-18 | Inflate, deflate y gzip propios, hecha (§4.6) | L0.2 |
 | **L7** | L7a, 3.0b-22, hecha, con sus arreglos en la 3.0b-23 (§4.7); L7b y L7c, las siguientes | HPACK y HTTP/2 | L4, L5 |
-| **L8** | L8a, hacia la 3.0b-25 (prevista) | TLS con el proveedor, sobre el ring | L4, LO |
+| **L8** | L8a, 3.0b-24, hecha (§4.8); L8b, la siguiente | TLS con el proveedor, sobre el ring | L4, LO |
 | **L9** | 3.0b-21 | WebSocket sobre el I/O nuevo, hecha (§4.9) | L4, L5 |
 | **Release** | → 3.0 | §2 | 2.1 en `master` |
 
@@ -1014,7 +1014,7 @@ contestar 500.
 - `scheduled.yml` corre `test/http2/run.sh`.
 
 **Lo que queda:** L7b, las prioridades de RFC 9218, WebSocket sobre un stream (RFC 8441) y la cuota del pool por
-conexión; L7c, el cliente de HTTP/2. HTTP/2 sobre TLS llega con L8.
+conexión; L7c, el cliente de HTTP/2. HTTP/2 sobre TLS llegó con L8a.
 
 ### 4.8 L8 — TLS
 
@@ -1022,6 +1022,21 @@ conexión; L7c, el cliente de HTTP/2. HTTP/2 sobre TLS llega con L8.
 - Sobre el ring: los handshakes en el loop, y kTLS para que el kernel cifre los envíos y `send` zero-copy siga
   funcionando.
 - Lo que `nightly` diseñó en F8 se reusa.
+
+**Entregado en la 3.0b-24, L8a:**
+
+- TLS en los event loops de un web cerver, con epoll y con io_uring, para HTTP/1.1, HTTP/2 (`h2` por ALPN) y
+  WebSocket (`wss`). El loop hace el handshake y cifra; la sesión lee y escribe en la memoria de cerver
+  (`src/cerver/tls/`), y el proveedor nunca toca el socket.
+- Los settings, la recarga de los certificados sin reinicio (por llamada, señal o inotify), OCSP, las llaves en un
+  key store, y el TLS propio de cada listener.
+- Lo que HTTP ve: `HttpRequest.tls`, el certificado del cliente por grupo y por endpoint, el 425 del early data, el
+  421 de HTTP/2, el redirect a https y HSTS.
+- Las pruebas: `test/bin/tls`, `test/http/secure.c` y `test/http/tls.c`, los faults, los fuzzers `tls` y `secure`, y
+  Autobahn sobre `wss`.
+
+**Lo que queda, L8b:** kTLS, el TLS de los cervers que no son web, el de los clientes (TCP, HTTP y `wss://`), y cortar
+al terminar las conexiones que no han mandado nada.
 
 ### 4.9 L9 — WebSocket sobre el I/O nuevo
 
