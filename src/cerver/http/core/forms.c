@@ -6,6 +6,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <time.h>
 
 #include <fcntl.h>
@@ -67,8 +68,8 @@
 
 static Pool *multi_parts_pool = NULL;
 
-static const char *multi_part_header_value = { "multipart/form-data;" };
-static const size_t multi_part_header_value_len = 20;
+static const char *multi_part_header_value = { "multipart/form-data" };
+static const size_t multi_part_header_value_len = 19;
 
 // the last status that a method of the application can reject a request with
 #define HTTP_MPART_REJECTION_LAST_STATUS		599
@@ -133,10 +134,13 @@ void http_multi_parts_return (void *multi_part_ptr) {
 
 bool is_multipart (const char *content) {
 
-	return !strncmp (
-		content,
-		multi_part_header_value, multi_part_header_value_len
-	) ? true : false;
+	if (strncasecmp (content, multi_part_header_value, multi_part_header_value_len)) return false;
+
+	// its type ends there, or its params follow
+	const char *next = content + multi_part_header_value_len;
+	while ((*next == ' ') || (*next == '\t')) next += 1;
+
+	return (*next == '\0') || (*next == ';');
 
 }
 
@@ -194,6 +198,20 @@ static DoubleList *http_mpart_attributes_parse (const char *str) {
 
 }
 
+// the names of the params of a type are the same with any case (RFC 9110 section 5.6.6)
+static const String *http_mpart_attribute_value (const DoubleList *attributes, const char *name) {
+
+	const String *value = NULL;
+
+	for (ListElement *le = dlist_start (attributes); le && !value; le = le->next) {
+		const KeyValuePair *pair = (const KeyValuePair *) le->data;
+		if (pair->key && !strcasecmp (pair->key->str, name)) value = pair->value;
+	}
+
+	return value;
+
+}
+
 unsigned int http_mpart_get_boundary (
 	char *boundary,
 	const char *content_type, const unsigned int content_type_len
@@ -201,16 +219,14 @@ unsigned int http_mpart_get_boundary (
 
 	unsigned int retval = 1;
 
-	if (content_type_len > multi_part_header_value_len) {
-		char *end = (char *) content_type;
-		// end += strlen ("multipart/form-data;");
-		end += multi_part_header_value_len;
-
-		DoubleList *attributes = http_mpart_attributes_parse (end);
+	// the params start after the first separator
+	const size_t type_len = strcspn (content_type, ";");
+	if (content_type_len > type_len) {
+		DoubleList *attributes = http_mpart_attributes_parse (content_type + type_len + 1);
 		if (attributes) {
 			// key_value_pairs_print (attributes);
 
-			const String *original_boundary = cerver_http_query_pairs_get_value (attributes, "boundary");
+			const String *original_boundary = http_mpart_attribute_value (attributes, "boundary");
 			if (original_boundary) {
 				(void) snprintf (
 					boundary, HTTP_MULTI_PART_BOUNDARY_MAX_SIZE - 1,
