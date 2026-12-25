@@ -329,6 +329,8 @@ CERVER_EXPORT void lobby_set_game_settings (
  * @param[in] game_data_delete releases it, NULL to release it with free ()
  * @warning A different data releases the one it replaces, with its delete or with free (); the same data again is
  * kept.
+ * @note The data is released when the lobby ends. When its packet handler is still running, the last one that returns
+ * releases it, in its thread.
  */
 CERVER_EXPORT void lobby_set_game_data (Lobby *lobby, void *game_data, Action game_data_delete);
 
@@ -401,8 +403,9 @@ CERVER_EXPORT Lobby *lobby_search_with_id_reference (struct _Cerver *cerver, con
  * triggers CERVER_EVENT_LOBBY_DESTROY, releases its game data and the reference of the game cerver.
  *
  * A player whose client ends meanwhile leaves the lobby, so the end of its game type and the event read the players
- * with the lock of the game cerver (game_cerver_lock ()). The players are released with its game data:
- * a pointer to a player is not valid after it, a reference to the lobby does not keep its players.
+ * with the lock of the game cerver (game_cerver_lock ()). The players are released after the event:
+ * a pointer to a player is not valid after it, a reference to the lobby does not keep its players. The game data stays
+ * until the packet handlers of the lobby that still run return, and the last one releases it.
  *
  * The lobby is released when its last reference is; a lobby that already ended is not torn down again.
  *
