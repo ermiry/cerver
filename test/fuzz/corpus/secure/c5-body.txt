@@ -1,0 +1,7 @@
+c5POST /secure/items HTTP/1.1
+Host: localhost
+Authorization: a-token
+Content-Type: text/plain
+Content-Length: 5
+
+hello

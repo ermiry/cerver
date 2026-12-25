@@ -1,0 +1,9 @@
+c5GET /api/users/16 HTTP/1.1
+Host: localhost
+
+GET /api/users/cerver HTTP/1.1
+Host: localhost
+
+GET /api/users/32 HTTP/1.1
+Host: localhost
+
