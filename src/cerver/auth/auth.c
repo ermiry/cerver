@@ -23,6 +23,7 @@
 #include "cerver/connection/internal.h"
 #include "cerver/connection/registry.h"
 #include "cerver/core/cerver.h"
+#include "cerver/game/internal.h"
 #include "cerver/handler/errors.h"
 #include "cerver/handler/events.h"
 #include "cerver/handler/handler.h"
@@ -447,6 +448,9 @@ static CerverAuthError auth_client_start (
 	if (open && has) {
 		// one that nobody receives from is removed here
 		if (cerver_handler_register_connection (cerver, client, connection)) {
+			// the action of an event could join its client to a lobby
+			game_connection_end (cerver, client, connection);
+
 			(void) client_remove_connection (cerver, client, connection);
 
 			error = CERVER_AUTH_ERROR_DROPPED;
