@@ -991,7 +991,7 @@ CERVER_EXPORT void http_request_multi_part_keep_files (
 );
 
 /**
- * @brief Removes every saved file of the parts of a request.
+ * @brief Removes every saved file of the parts of a request, except the ones that were moved.
  *
  * @param[in] http_request the request, NULL is ignored
  */
