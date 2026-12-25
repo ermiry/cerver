@@ -267,6 +267,12 @@ check_nghttp () {
 	verdict $? "nghttp $STREAMS concurrent streams on one connection ($completed answered with 200)"
 }
 
+check_tunnel () {
+	local output
+	output=$(timeout "$TOOL_SECONDS" python3 test/http2/tunnel.py --host "$HOST" --port "$PORT" 2>&1)
+	verdict $? "WebSocket /socket in a stream, with the h2 of Python: $(echo "$output" | tail -n 1)"
+}
+
 probe_continue () {
 	local answer
 	answer=$(h2curl -o "$WORK/continue-answer" -w '%{http_code}' -H 'Expect: 100-continue' \
@@ -389,6 +395,7 @@ run_mode () {
 	check_large
 	check_h2load
 	check_nghttp
+	check_tunnel
 
 	probe_continue
 	probe_head
