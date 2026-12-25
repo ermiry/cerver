@@ -3,6 +3,48 @@
 The changes of each version that can break code, binaries or peers built with the version before it, the newest first.
 Unlike `CHANGELOG.md`, which only has the current version, every entry stays here.
 
+## 3.0b-25 (from 3.0b-24)
+
+- **New: the priorities of HTTP/2** (RFC 9218). The responses of a connection are sent by their urgency, with the
+  `priority` header of their requests and the PRIORITY_UPDATE frames of their client; the ones of a client that sends
+  neither take turns, as before. `cerver_http_endpoint_set_priority ()`, `cerver_http_group_set_priority ()` and
+  `cerver_http_response_set_priority ()` are used instead of what the client asked for, and so is a `priority` header
+  that a response already had. The SETTINGS frame of the cerver has `SETTINGS_NO_RFC7540_PRIORITIES`.
+- **New: WebSocket over HTTP/2** (RFC 8441). A cerver that serves HTTP/2 takes the connections of its WebSocket
+  endpoints also in a stream, without a change in the application: its SETTINGS frame has
+  `SETTINGS_ENABLE_CONNECT_PROTOCOL`, and a CONNECT with the protocol `websocket` is answered with 200. It was
+  answered with 501 before, as any other CONNECT still is. A tunnel is one of the streams of `max_concurrent_streams`,
+  and a connection has up to 32 of them at once: the next one gets a 503. The new `Http2Settings::max_web_sockets`
+  changes it, and 0 leaves only the limit of the streams. Its `on_upgrade ()` sees a GET without `Sec-WebSocket-Key`;
+  an answer with 2xx that the application sends there by itself is sent as 403, because it would open the tunnel.
+- **The connections of HTTP/2 share the pools:** when the requests of many connections wait for a place in a pool, the
+  connections take turns, and one that already has its part of the threads, half of them by default, goes after the
+  others. Before, a place was of the request that arrived first. A connection that is alone still uses the whole pool.
+  The new `Http2Settings::pool_share` is the part, in percentage: 100 is the order of before, and 0 is not valid, so
+  the settings are filled with `cerver_http_http2_settings_init ()` first.
+- **A response of HTTP/2 that is not sent in its send timeout is reset with `CANCEL`** (it was `INTERNAL_ERROR`). It
+  counts in the new `Http2Stats::n_timeout_streams`; it counted in `n_stream_errors` before. `Http2Stats` is larger: what uses it
+  is compiled again.
+- **A response of HTTP/2 that waits for its turn gets its send timeout again** when the other responses of its
+  connection were sent meanwhile: up to four times in a row, and once in the whole response while its handler runs. A
+  thread waits for its client up to two send timeouts there.
+- **`cerver_http_context_complete ()` returns 1 for every request of HTTP/2 whose client left**, also when its handler has
+  not returned: it could return 0 before.
+- **All the connections of a player are of its lobby,** also the ones that its client adds after it joined: with
+  `CERVER_HANDLER_TYPE_POLL` the thread of the lobby receives from them, and with both handler types the player leaves
+  the lobby when any of them ends.
+- **The players of a lobby are released when the lobby ends,** a reference to the lobby does not keep them.
+  The end of the game type and `CERVER_EVENT_LOBBY_DESTROY` read them with `game_cerver_lock ()`.
+- **A lobby can be torn down with the lock of the game cerver,** as in the actions of its game type. When a thread of
+  the lobby still runs, `lobby_teardown ()` returns 0 before the lobby ended: that thread runs the end of the game type
+  and `CERVER_EVENT_LOBBY_DESTROY`, and releases the game data, so what they use must not be released when it returns.
+- **The action of a player that joins, or the init of the game type, can end the lobby:** the request is answered with
+  an error, and `CERVER_EVENT_LOBBY_CREATE` or `CERVER_EVENT_LOBBY_JOIN` is not triggered, only
+  `CERVER_EVENT_LOBBY_DESTROY`.
+- **`cerver_teardown ()` waits for the lobbies that are ending in any thread,** without a timeout. It returns 1, without
+  a teardown, in a thread that has the lock of the game cerver, or that runs one of its lobbies or the end of one.
+- Only `lobby_new ()` and `lobby_create ()` create a `Lobby`: the library keeps data next to it.
+
 ## 3.0b-24 (from 3.0b-23)
 
 TLS in the server (L8a of the roadmap): a web cerver with `CERVER_HANDLER_TYPE_EVENTS` serves TLS in its event
@@ -69,7 +111,7 @@ What changes for the code of the 3.0b-23:
 - **New fields (ABI), so build again what uses the headers:** `Cerver.tls`, `Cerver.listener_tls`,
   `CerverListener.tls`, `HttpRequest.tls`, and the ones of `HttpConnection`, `EventLoop` and `CerverHttpWebSocket`.
 - Tests: `test/autobahn/run.sh` has the mode `secure` (`MODES=secure`: the fuzzingclient over `wss://`), that the CI
-  runs in its own job of `scheduled.yml`; the four tests of `test/http/secure.c` that measure a busy loop do not
+  runs in its own job of `scheduled.yml`; the three tests of `test/http/secure.c` that measure a busy loop do not
   run when `TEST_TIME_SCALE` is set (under valgrind).
 
 ## 3.0b-23 (from 3.0b-22)
