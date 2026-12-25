@@ -56,9 +56,10 @@ Zero warnings with gcc, g++ and clang, unit and integration tests in IPv4 and IP
 
 | Line | Branch | What it is |
 |---|---|---|
-| **1.x** | `master` (releases), `core` (development), `beta` | The core of cerver, without HTTP |
-| **2.0** | `http` (development), `http-beta` | Everything in the core, plus the HTTP server. It reaches `master` with the release 2.0 |
+| **2.0** | `master` (releases), `http` (development), `http-beta` | The core of cerver and its HTTP server. Its fixes are 2.0.N releases |
 | **2.1** | `nightly` (development), `nightly-beta` | Experimental: an event loop, real keep alive and WebSocket |
+| **3.0** | `labs` (development), `labs-beta` | Experimental: cerver with its own code only, and an I/O over io_uring as its goal |
+| **1.x** | `core` | The core without HTTP. The 1.9.10 is its last release, also for security fixes |
 
 The changes between versions are in [CHANGELOG.md](./CHANGELOG.md) and [incompatibilities.md](./incompatibilities.md).
 
@@ -222,7 +223,7 @@ To install a released version, `cerver-install.sh` downloads it, builds it and i
 
 ## Documentation
 
-The [wiki](https://github.com/ermiry/cerver/wiki) has the guides of every module of the core and the reference of its whole API: the concepts, the lifecycle of a cerver, the protocol, building, the examples and the tests. The HTTP server is documented in its headers, in [include/cerver/http](./include/cerver/http), until its pages arrive to the wiki with the release 2.0.
+The [wiki](https://github.com/ermiry/cerver/wiki) has the guides of every module of the core and the reference of its whole API: the concepts, the lifecycle of a cerver, the protocol, building, the examples and the tests. It also has the pages of the HTTP server, and the [migration](https://github.com/ermiry/cerver/wiki/Migration) from the 1.9 to the 2.0.
 
 ## Examples
 
