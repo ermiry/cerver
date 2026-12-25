@@ -832,12 +832,33 @@ void http_client_response_start (CerverHttpClientRequest *request) {
 
 }
 
+// the protocol of a client does not change since its first request
+static bool http_client_request_takes_http2 (CerverHttpClient *client) {
+
+	unsigned int http2 = __atomic_load_n (&client->http2, __ATOMIC_SEQ_CST);
+
+	if (!(http2 & HTTP_CLIENT_HTTP2_FIXED)) {
+		http2 = __atomic_fetch_or (&client->http2, HTTP_CLIENT_HTTP2_FIXED, __ATOMIC_SEQ_CST);
+	}
+
+	return (http2 & ~HTTP_CLIENT_HTTP2_FIXED) == CERVER_HTTP_CLIENT_HTTP2_PRIOR_KNOWLEDGE;
+
+}
+
 static u8 http_client_request_start (CerverHttpClientRequest *request) {
 
 	u8 retval = 1;
 
-	if (!http_client_request_write (request)) {
+	// the header block of HTTP/2 depends on the ones before it in its connection: it is written by its loop
+	const bool http2 = http_client_request_takes_http2 (request->client);
+
+	if (http2 || !http_client_request_write (request)) {
 		http_client_response_start (request);
+
+		if (http2) {
+			request->response.protocol = CERVER_HTTP_CLIENT_PROTOCOL_HTTP2;
+			request->source.methods = &http_client_multiplex_request_methods;
+		}
 
 		retval = http_client_request_give (request);
 	}
