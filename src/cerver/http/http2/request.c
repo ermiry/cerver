@@ -34,6 +34,9 @@ static const char http2_request_host[] = { "host" };
 static const char http2_request_cookie[] = { "cookie" };
 static const char http2_request_content_length[] = { "content-length" };
 
+// the only protocol of a CONNECT that cerver takes (RFC 8441 section 5)
+static const char http2_request_web_socket[] = { "websocket" };
+
 // what joins the cookie fields of a request in one (RFC 9113 section 8.2.3)
 static const char http2_request_cookie_separator[] = { "; " };
 
@@ -301,19 +304,27 @@ static unsigned int http2_request_method_find (const char *name, const size_t le
 
 }
 
-// a method that is not a token is not a method; a token that cerver does not implement is answered, and so is
-// CONNECT: a stream is not a tunnel
+// a method that is not a token is not a method; a token that cerver does not implement is answered. A CONNECT is
+// known with its protocol, when the head ends
 static Http2RequestError http2_request_head_method (Http2RequestHead *head, const Http2HpackField *field) {
 
 	if (!http2_request_is_token (field->value, field->value_length)) return HTTP2_REQUEST_ERROR_TARGET;
 
 	const unsigned int method = http2_request_method_find (field->value, field->value_length);
-	if ((method == REQUEST_METHOD_UNDEFINED) || (method == REQUEST_METHOD_CONNECT)) return HTTP2_REQUEST_ERROR_METHOD;
+	if (method == REQUEST_METHOD_UNDEFINED) return HTTP2_REQUEST_ERROR_METHOD;
 
 	head->method = method;
 	head->has_method = true;
 
 	return HTTP2_REQUEST_ERROR_NONE;
+
+}
+
+static void http2_request_head_protocol (Http2RequestHead *head, const Http2HpackField *field) {
+
+	head->tunnel = http2_request_equal_without_case (
+		field->value, field->value_length, http2_request_web_socket, HTTP2_REQUEST_LENGTH (http2_request_web_socket)
+	);
 
 }
 
@@ -496,6 +507,8 @@ void http2_request_head_begin (Http2RequestHead *head) {
 	head->method = REQUEST_METHOD_UNDEFINED;
 	head->has_method = false;
 
+	head->tunnel = false;
+
 	head->path.offset = 0;
 	head->path.length = 0;
 
@@ -521,7 +534,9 @@ static Http2RequestError http2_request_head_kind (
 		case HTTP2_FIELD_KIND_AUTHORITY: error = http2_request_head_authority (head, field); break;
 		case HTTP2_FIELD_KIND_REGULAR: error = http2_request_head_regular (head, field); break;
 
-		// the scheme and the protocol were checked, and say nothing to the request
+		case HTTP2_FIELD_KIND_PROTOCOL: http2_request_head_protocol (head, field); break;
+
+		// the scheme was checked, and says nothing to the request
 		default: break;
 	}
 
@@ -602,13 +617,27 @@ static void http2_request_head_parsed (const Http2RequestHead *head, CerverHttpH
 		parsed->flags |= CERVER_HTTP_HEAD_CONTENT_LENGTH;
 	}
 
+	// the request of a tunnel is the one of an upgrade of HTTP/1.1: a GET without a body, that its handshake checks
+	if (head->tunnel) {
+		parsed->method = REQUEST_METHOD_GET;
+		parsed->content_length = 0;
+		parsed->flags |= CERVER_HTTP_HEAD_UPGRADE;
+	}
+
 }
 
 Http2RequestError http2_request_head_complete (Http2RequestHead *head, CerverHttpHead *parsed) {
 
 	if (head->error != HTTP2_REQUEST_ERROR_NONE) return head->error;
 
-	head->fields_error = http2_request_fields_end (&head->fields, false);
+	// a CONNECT that does not ask for a WebSocket is a method that cerver does not implement
+	if ((head->method == REQUEST_METHOD_CONNECT) && !head->tunnel) {
+		head->error = HTTP2_REQUEST_ERROR_METHOD;
+
+		return head->error;
+	}
+
+	head->fields_error = http2_request_fields_end (&head->fields, true);
 	if (head->fields_error != HTTP2_FIELDS_ERROR_NONE) head->error = HTTP2_REQUEST_ERROR_FIELDS;
 
 	if (head->error == HTTP2_REQUEST_ERROR_NONE) head->error = http2_request_head_complete_host (head);

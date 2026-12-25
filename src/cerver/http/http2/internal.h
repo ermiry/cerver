@@ -260,7 +260,7 @@ typedef enum Http2RequestError {
 	/** @internal @brief The host is not the one of the authority: the stream is reset with PROTOCOL_ERROR. */
 	HTTP2_REQUEST_ERROR_HOST			= 3,
 
-	/** @internal @brief The method is a token that cerver does not implement, or CONNECT: answered with 501. */
+	/** @internal @brief The method is a token that cerver does not implement, or a CONNECT that does not ask for a WebSocket: answered with 501. */
 	HTTP2_REQUEST_ERROR_METHOD			= 4,
 
 	/** @internal @brief The path is longer than the limit of the request target: answered with 414. */
@@ -322,6 +322,9 @@ typedef struct Http2RequestHead {
 	/** @internal @brief The method, a value of #REQUEST_METHOD_MAP, and whether it was found. */
 	unsigned int method;
 	bool has_method;
+
+	/** @internal @brief Its :protocol is websocket: its CONNECT asks for a tunnel (RFC 8441). */
+	bool tunnel;
 
 	/** @internal @brief The path, the authority and the host, in the bytes. */
 	CerverHttpSpan path;
