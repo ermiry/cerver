@@ -50,6 +50,8 @@
 #include "cerver/threads/thpool.h"
 #include "cerver/threads/thread.h"
 
+#include "cerver/tls/internal.h"
+
 #include "cerver/utils/log.h"
 #include "cerver/utils/utils.h"
 
@@ -235,6 +237,9 @@ void cerver_delete (void *ptr) {
 			if (cerver->delete_cerver_data) cerver->delete_cerver_data (cerver->cerver_data);
 			else free (cerver->cerver_data);
 		}
+
+		cerver_tls_delete (cerver->tls);
+		cerver_tls_delete (cerver->listener_tls.own);
 
 		cerver_stop_pipe_close (cerver);
 

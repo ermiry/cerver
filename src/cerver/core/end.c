@@ -52,6 +52,8 @@
 #include "cerver/threads/thpool.h"
 #include "cerver/threads/thread.h"
 
+#include "cerver/tls/internal.h"
+
 #include "cerver/utils/log.h"
 #include "cerver/utils/utils.h"
 
@@ -675,6 +677,9 @@ static void cerver_clean (Cerver *cerver) {
 		game_cerver_stop (cerver);
 
 		cerver_stop_threads (cerver);
+
+		// the maintenance of TLS ends before the drain: no reload runs while the connections end
+		cerver_tls_end (cerver);
 
 		cerver_drain (cerver);
 
