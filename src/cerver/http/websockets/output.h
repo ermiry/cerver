@@ -223,6 +223,16 @@ CERVER_HIDDEN void cerver_http_web_socket_output_discard (struct CerverHttpWebSo
 
 /**
  * @internal
+ * @brief Returns whether no frame of the output was half sent: a connection that ends then did not cut a frame.
+ *
+ * @param[in,out] web_socket the connection
+ * @return true when the backend has no frame, or none of the bytes of the one that it has left
+ * @threadsafety Only the thread of the event loop of the connection.
+ */
+CERVER_HIDDEN bool cerver_http_web_socket_output_is_whole (struct CerverHttpWebSocket *web_socket);
+
+/**
+ * @internal
  * @brief The connection ended: nothing more is taken and its frames are released, but the one that the
  * backend still has.
  *

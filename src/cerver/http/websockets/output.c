@@ -19,6 +19,8 @@
 #include "cerver/http/websockets/settings.h"
 #include "cerver/http/websockets/websocket.h"
 
+#include "cerver/tls/internal.h"
+
 // the random bytes that a client keeps for the masks of its frames
 #define CERVER_HTTP_WEB_SOCKET_MASKS_SIZE				256
 
@@ -530,10 +532,69 @@ static void cerver_http_web_socket_output_failed (CerverHttpWebSocket *web_socke
 
 }
 
+// the backend sends the next bytes of its TLS, a block of it that stays as it is until that send ends
+// returns false when its TLS had nothing, or the backend did not take it
+static bool cerver_http_web_socket_output_secure_send (CerverHttpWebSocket *web_socket) {
+
+	size_t length = 0;
+	const char *data = tls_connection_output_peek (web_socket->tls, &length);
+
+	const bool sent = data && !event_backend_send (
+		web_socket->source.loop->backend, &web_socket->source.handle, data, length
+	);
+
+	if (sent) web_socket->secure.lent = true;
+
+	return sent;
+
+}
+
+// with TLS its session takes what is left of the frame, while its output has room for more records, and the
+// backend sends what its session has: the frame, and before it what the session wrote by itself. Without a
+// frame, only that. What its session took of a frame is counted as sent when nothing waits in it anymore
+static void cerver_http_web_socket_output_secure_ask (
+	CerverHttpWebSocket *web_socket, CerverHttpWebSocketOutputFrame *frame
+) {
+
+	CerverHttpWebSocketSecure *secure = &web_socket->secure;
+
+	bool failed = secure->failed;
+	bool room = true;
+
+	while (!failed && room && frame && ((frame->offset + secure->written) < frame->length)) {
+		size_t written = 0;
+		const TlsStep step = tls_connection_write (
+			web_socket->tls,
+			(const char *) cerver_http_web_socket_frame_data (frame) + frame->offset + secure->written,
+			frame->length - frame->offset - secure->written, &written
+		);
+
+		if ((step == TLS_STEP_DONE) && written) secure->written += written;
+
+		// its output has enough to send: the rest of the frame follows when it left
+		else if (step == TLS_STEP_WRITE) room = false;
+
+		else failed = true;
+	}
+
+	if (failed || !cerver_http_web_socket_output_secure_send (web_socket)) {
+		secure->failed = secure->failed || failed;
+
+		cerver_http_web_socket_output_failed (web_socket);
+	}
+
+}
+
 // asks the backend for what is left of a frame, that stays the first one of the queue until it was sent whole
 static void cerver_http_web_socket_output_ask (
 	CerverHttpWebSocket *web_socket, CerverHttpWebSocketOutputFrame *frame
 ) {
+
+	if (web_socket->tls) {
+		cerver_http_web_socket_output_secure_ask (web_socket, frame);
+
+		return;
+	}
 
 	size_t length = frame->length - frame->offset;
 	if (length > CERVER_HTTP_WEB_SOCKET_SEND_MAX_SIZE) length = CERVER_HTTP_WEB_SOCKET_SEND_MAX_SIZE;
@@ -553,7 +614,13 @@ void cerver_http_web_socket_output_send (CerverHttpWebSocket *web_socket) {
 
 	CerverHttpWebSocketOutputFrame *frame = NULL;
 
+	// the backend has a block of its TLS, of a frame or of what its session wrote by itself: what follows starts
+	// when that send ends
+	if (web_socket->tls && web_socket->secure.lent) return;
+
 	(void) pthread_mutex_lock (&output->mutex);
+
+	const bool closed = output->closed;
 
 	if (!output->sending && !output->closed && output->first) {
 		output->sending = true;
@@ -568,6 +635,20 @@ void cerver_http_web_socket_output_send (CerverHttpWebSocket *web_socket) {
 		if (!frame->offset) cerver_http_web_socket_loop_output_started (web_socket);
 
 		cerver_http_web_socket_output_ask (web_socket, frame);
+	}
+
+	// no frame waits, and its session wrote something by itself (its alert for a renegotiation that it refuses):
+	// it leaves with the time that a frame has, and no frame is the one that the backend has meanwhile
+	// Never after its close_notify: the writes of its socket are shut down, what did not fit is not sent
+	else if (
+		web_socket->tls && !closed && !web_socket->secure.failed && !web_socket->secure.closed
+		&& tls_connection_output_waiting (web_socket->tls)
+	) {
+		web_socket->secure.flushing = true;
+
+		cerver_http_web_socket_loop_output_started (web_socket);
+
+		cerver_http_web_socket_output_secure_ask (web_socket, NULL);
 	}
 
 }
@@ -595,15 +676,59 @@ static void cerver_http_web_socket_output_frame_sent (
 
 }
 
+// a send of its TLS ended: what is left of that block, or of the ones after it, goes on by itself. When nothing
+// waits in its session, what it had of a frame left whole
+// returns true when the frame of the output goes on, with the bytes of it that left
+static bool cerver_http_web_socket_output_secure_sent (
+	CerverHttpWebSocket *web_socket, const size_t result, size_t *sent
+) {
+
+	CerverHttpWebSocketSecure *secure = &web_socket->secure;
+
+	bool frame = false;
+
+	(void) tls_connection_output_sent (web_socket->tls, result);
+
+	secure->lent = false;
+
+	if (tls_connection_output_waiting (web_socket->tls)) {
+		if (!cerver_http_web_socket_output_secure_send (web_socket)) cerver_http_web_socket_output_failed (web_socket);
+	}
+
+	// what its session wrote by itself left: the frames that came meanwhile start now, with their own time
+	else if (secure->flushing) {
+		secure->flushing = false;
+
+		cerver_http_web_socket_loop_output_rested (web_socket);
+
+		cerver_http_web_socket_output_send (web_socket);
+	}
+
+	else {
+		*sent = secure->written;
+
+		secure->written = 0;
+
+		frame = true;
+	}
+
+	return frame;
+
+}
+
 void cerver_http_web_socket_output_sent (CerverHttpWebSocket *web_socket, const int result) {
 
 	CerverHttpWebSocketOutput *output = &web_socket->output;
+
+	// the bytes of the first frame that left
+	size_t sent = (result > 0) ? (size_t) result : 0;
 
 	if (result < 0) {
 		cerver_http_web_socket_output_failed (web_socket);
 	}
 
-	else {
+	// with TLS the bytes that left are of its session: the frame goes on only when nothing of it waits there
+	else if (!web_socket->tls || cerver_http_web_socket_output_secure_sent (web_socket, (size_t) result, &sent)) {
 		CerverHttpWebSocketOutputFrame *frame = NULL;
 		bool whole = false;
 		bool drained = false;
@@ -614,7 +739,7 @@ void cerver_http_web_socket_output_sent (CerverHttpWebSocket *web_socket, const 
 		// a connection that ended has no frame that waits for its completion
 		if (output->sending) frame = output->first;
 
-		if (frame) frame->offset += (size_t) result;
+		if (frame) frame->offset += sent;
 
 		if (frame && (frame->offset >= frame->length)) {
 			whole = true;
@@ -703,6 +828,24 @@ void cerver_http_web_socket_output_discard (CerverHttpWebSocket *web_socket) {
 	(void) pthread_mutex_unlock (&output->mutex);
 
 	cerver_http_web_socket_frames_release (detached);
+
+}
+
+bool cerver_http_web_socket_output_is_whole (CerverHttpWebSocket *web_socket) {
+
+	CerverHttpWebSocketOutput *output = &web_socket->output;
+
+	(void) pthread_mutex_lock (&output->mutex);
+
+	// the first frame is the only one that starts, also when the send that had it failed
+	const CerverHttpWebSocketOutputFrame *frame = output->first;
+
+	// what its TLS took of a frame and did not leave whole counts as a half of it
+	const bool whole = !web_socket->secure.written && (!frame || !frame->offset);
+
+	(void) pthread_mutex_unlock (&output->mutex);
+
+	return whole;
 
 }
 

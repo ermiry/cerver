@@ -801,7 +801,16 @@ static void http_connection_upgraded (HttpConnection *connection) {
 
 	EventLoop *loop = connection->loop;
 
-	if (!cerver_http_web_socket_start (loop, &connection->cerver_receive, &connection->receive)) {
+	// its TLS goes with its socket: the WebSocket deletes it in this loop, and a connection that did not start
+	// keeps it until it is recycled
+	if (cerver_http_web_socket_start (loop, &connection->cerver_receive, &connection->receive, connection->tls)) {
+		connection->tls = NULL;
+
+		// nobody gives its plaintext to this connection anymore
+		if (loop->secure_delivering == connection) loop->secure_delivering = NULL;
+	}
+
+	else {
 		connection_drop (loop->cerver, connection->peer);
 	}
 
@@ -817,6 +826,14 @@ static void http_connection_upgrade (HttpConnection *connection) {
 
 	EventLoop *loop = connection->loop;
 	HttpReceive *receive = &connection->receive;
+
+	// a TLS whose session failed carries no frames, and one whose node waits in the queue of its loop is still of
+	// this connection when the node runs: the connection is closed, as one whose backend has operations left
+	if (connection->tls && (connection->secure.failed || connection->secure.queued)) {
+		http_connection_close (connection);
+
+		return;
+	}
 
 	http_connection_deadline_clear (connection);
 

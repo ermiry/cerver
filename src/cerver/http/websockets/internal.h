@@ -275,6 +275,31 @@ typedef struct CerverHttpWebSocketStream {
 
 /**
  * @internal
+ * @brief The transport of a connection whose socket carries the records of a TLS (`wss`). Its loop gives its TLS
+ * what its socket read, one read of its plaintext in each turn, and sends what its TLS wrote: a frame left when
+ * nothing of it waits in its TLS anymore. Only the loop of the connection uses it.
+ */
+typedef struct CerverHttpWebSocketSecure {
+
+	/** @internal @brief The bytes of the first frame of the output that its TLS took and that were not counted as sent yet. */
+	size_t written;
+	/** @internal @brief The backend has a block of its TLS: nothing else of it goes to its socket until that send ends. */
+	bool lent;
+	/** @internal @brief The send of the backend has only what its TLS wrote by itself, no frame. */
+	bool flushing;
+	/** @internal @brief Its TLS has no whole record to read: its socket is asked, not its TLS again. */
+	bool starved;
+	/** @internal @brief No frame was half sent when the connection ended: a close_notify would not hide a truncation. */
+	bool whole;
+	/** @internal @brief Its close_notify was written, once. */
+	bool closed;
+	/** @internal @brief Its session failed: nothing is read or written anymore, only its alert is left. */
+	bool failed;
+
+} CerverHttpWebSocketSecure;
+
+/**
+ * @internal
  * @brief A WebSocket connection, of the server or of a client: a source of its event loop.
  */
 struct CerverHttpWebSocket {
@@ -303,6 +328,14 @@ struct CerverHttpWebSocket {
 	struct CerverHttpWebSocketClient *client;
 	/** @internal @brief The connection of the peer of a connection of the server, dropped when it ends. */
 	Connection *peer;
+
+	/**
+	 * @internal @brief The TLS of a connection of the server whose upgrade came through one (`wss`), NULL without it:
+	 * the one of its HTTP connection, that gave it with its socket. Only its loop uses it, and deletes it.
+	 */
+	struct _TlsConnection *tls;
+	/** @internal @brief The state of its transport with TLS, only of the loop. */
+	CerverHttpWebSocketSecure secure;
 
 	/** @internal @brief A copy of the settings that the connection started with. */
 	CerverHttpWebSocketSettings settings;
@@ -617,11 +650,13 @@ CERVER_HIDDEN CerverHttpWebSocket *cerver_http_web_socket_server_create (
  * @param[in,out] loop the loop of the request, the current one
  * @param[in,out] cr the receive of the connection
  * @param[in,out] http_receive the receive of the request
+ * @param[in,out] tls the TLS that the socket of the request carries, NULL without one: it is of the connection
+ * when it started, that deletes it in its loop, and still of the caller when it did not
  * @return true when it started, also when the connection already ended: the caller must not drop the connection
  * of the peer
  */
 CERVER_PRIVATE bool cerver_http_web_socket_start (
-	EventLoop *loop, struct CerverReceive *cr, struct _HttpReceive *http_receive
+	EventLoop *loop, struct CerverReceive *cr, struct _HttpReceive *http_receive, struct _TlsConnection *tls
 );
 
 /**
