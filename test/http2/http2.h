@@ -37,6 +37,8 @@ extern void http2_tests_loop (void);
 
 extern void http2_tests_server (void);
 
+extern void http2_tests_tunnel (void);
+
 extern void http2_tests_disconnect (void);
 
 #endif
