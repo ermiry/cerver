@@ -284,8 +284,12 @@ CERVER_EXPORT u8 tls_settings_set_alpn (TlsSettings *settings, const char *proto
  * ca_file, and the names and the content of the files of ca_path. They are read when it starts and in each reload, so
  * an authority that is added, changed or removed ends the sessions of before in the reload that follows.
  *
- * @warning A change of ca_path without a reload is not complete: an authority that was already used stays in memory. To
- * stop trusting one, remove its file and reload (cerver_tls_reload ()): until then its clients can still connect.
+ * @note The certificates revocation lists (CRL) of ca_file are not used: the certificate of a client is not rejected
+ * because one of them has it.
+ * @warning Only a reload takes an authority out: one that was already used stays in memory. To stop trusting one,
+ * remove its file and reload (cerver_tls_reload (), or cerver_tls_set_reload_watch (), that also reloads when a file of
+ * the folder is removed): until then its clients can still connect. One that is added to the folder is trusted at once
+ * only when no other one with its name was used.
  * @warning A cerver that verifies its clients does not start when it can not read the folder of ca_path. A file of it
  * that can not be read is only compared by its name.
  *

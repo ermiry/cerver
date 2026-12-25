@@ -49,6 +49,9 @@
 // the events of the folders of the certificates that a renewal makes
 #define CERVER_TLS_WATCH_EVENTS				(IN_CLOSE_WRITE | IN_MOVED_TO | IN_CREATE)
 
+// and the ones of the folder of the authorities, where a file that is removed is a change too
+#define CERVER_TLS_WATCH_AUTHORITIES_EVENTS	(CERVER_TLS_WATCH_EVENTS | IN_DELETE | IN_MOVED_FROM)
+
 // the bytes of the events of inotify that are read at once
 #define CERVER_TLS_WATCH_BUFFER_SIZE		4096
 
@@ -676,7 +679,18 @@ static void cerver_tls_signal_unregister (const int fd) {
 
 #pragma region watch
 
-// the folders of the certificates and of the keys, a renewal replaces their files
+// a file is watched in its folder, a renewal replaces it with rename ()
+static void cerver_tls_watch_file (const int fd, const char *path) {
+
+	char *copy = path ? strdup (path) : NULL;
+	if (copy) {
+		(void) inotify_add_watch (fd, dirname (copy), CERVER_TLS_WATCH_EVENTS);
+		free (copy);
+	}
+
+}
+
+// the files of the certificates, of the keys and of the authorities
 static int cerver_tls_watch_create (const TlsSettings *settings) {
 
 	int fd = inotify_init1 (IN_NONBLOCK | IN_CLOEXEC);
@@ -686,13 +700,16 @@ static int cerver_tls_watch_create (const TlsSettings *settings) {
 		const char *files[] = { paths->chain, paths->key };
 
 		for (unsigned int file = 0; file < (sizeof (files) / sizeof (files[0])); file++) {
-			if (!tls_settings_key_is_uri (files[file])) {
-				char *copy = strdup (files[file]);
-				if (copy) {
-					(void) inotify_add_watch (fd, dirname (copy), CERVER_TLS_WATCH_EVENTS);
-					free (copy);
-				}
-			}
+			if (!tls_settings_key_is_uri (files[file])) cerver_tls_watch_file (fd, files[file]);
+		}
+	}
+
+	if (fd >= 0) {
+		cerver_tls_watch_file (fd, settings->ca_file);
+
+		// the last one: its events replace the ones of the same folder
+		if (settings->ca_path) {
+			(void) inotify_add_watch (fd, settings->ca_path, CERVER_TLS_WATCH_AUTHORITIES_EVENTS);
 		}
 	}
 

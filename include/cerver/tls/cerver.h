@@ -87,6 +87,9 @@ CERVER_EXPORT void cerver_tls_set_reload_signal (struct _Cerver *cerver, const i
 /**
  * @brief Reloads the certificates when their files change (inotify, Linux), off by default.
  *
+ * The files of the authorities are watched too (tls_settings_set_ca ()): ca_file, and the ones of ca_path also when one
+ * of them is removed.
+ *
  * The folders of the files are watched, because a renewal replaces them with rename (); the reload waits until no
  * file changed for the debounce.
  *
