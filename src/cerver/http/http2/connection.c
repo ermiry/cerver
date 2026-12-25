@@ -24,7 +24,10 @@
 #define HTTP2_CONNECTION_MILLISECONDS_PER_SECOND		1000
 
 // the settings that a cerver tells its clients
-#define HTTP2_CONNECTION_SETTINGS						5
+#define HTTP2_CONNECTION_SETTINGS						7
+
+// the value of a setting that is on
+#define HTTP2_CONNECTION_SETTING_ON						1
 
 // the bits of a word of a frame without its reserved one
 #define HTTP2_CONNECTION_WORD_MASK						0x7FFFFFFFU
@@ -241,6 +244,10 @@ static void http2_connection_settings_send (Http2Connection *connection) {
 	http2_frame_setting_write (next, HTTP2_SETTING_HEADER_TABLE_SIZE, settings->header_table_size);
 	next += HTTP2_FRAME_SETTING_SIZE;
 	http2_frame_setting_write (next, HTTP2_SETTING_MAX_HEADER_LIST_SIZE, settings->max_header_list_size);
+	next += HTTP2_FRAME_SETTING_SIZE;
+	http2_frame_setting_write (next, HTTP2_SETTING_ENABLE_CONNECT_PROTOCOL, HTTP2_CONNECTION_SETTING_ON);
+	next += HTTP2_FRAME_SETTING_SIZE;
+	http2_frame_setting_write (next, HTTP2_SETTING_NO_RFC7540_PRIORITIES, HTTP2_CONNECTION_SETTING_ON);
 
 	http2_connection_frame (connection, HTTP2_FRAME_TYPE_SETTINGS, 0, 0, payload, sizeof (payload));
 
