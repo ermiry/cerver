@@ -205,6 +205,8 @@ typedef struct _ClientStart {
 	struct _Cerver *cerver;
 	/** @internal @brief The client. */
 	Client *client;
+	/** @internal @brief The connection of the events, only compared: it can be a deleted one. */
+	const Connection *connection;
 	/** @internal @brief The next client whose event runs. */
 	struct _ClientStart *next;
 
@@ -217,8 +219,23 @@ typedef struct _ClientStart {
  * @param[out] start the start, that must be alive until client_start_end ()
  * @param[in] cerver the cerver
  * @param[in] client the client, that has the connection
+ * @param[in] connection the connection
  */
-CERVER_HIDDEN void client_start_begin (ClientStart *start, struct _Cerver *cerver, Client *client);
+CERVER_HIDDEN void client_start_begin (
+	ClientStart *start, struct _Cerver *cerver, Client *client, const Connection *connection
+);
+
+/**
+ * @internal
+ * @brief Removes the connection from the client, without deleting it, also when a thread of the cerver receives from
+ * it. It is for the threads that own the connection, the application uses client_connection_remove ().
+ *
+ * @param[in,out] client the client
+ * @param[in] connection the connection
+ * @retval 0 the connection was removed
+ * @retval 1 the client does not have it, or it is ending
+ */
+CERVER_HIDDEN u8 client_connection_remove_owned (Client *client, Connection *connection);
 
 /**
  * @internal
