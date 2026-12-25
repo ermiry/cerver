@@ -117,6 +117,8 @@ void game_cerver_lock (const Cerver *cerver) {
 	const EndingLock next = ending_lock_next ();
 	next (cerver);
 
+	polls_lock_taken ();
+
 }
 
 static Lobby *ending_pair[ENDING_LOBBIES] = { NULL };
