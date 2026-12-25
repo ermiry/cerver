@@ -785,6 +785,8 @@ typedef struct Http2Connection {
 
 	/** @internal @brief The milliseconds of the loop when the header block that is being received has to end; 0 without a timeout. */
 	u64 block_deadline;
+	/** @internal @brief The same for a frame that did not arrive whole, that is not one of a body that is being received; 0 without one. */
+	u64 frame_deadline;
 
 	/** @internal @brief The window of the streams of its client and the largest payload of a frame that it takes. */
 	u32 peer_initial_window_size;

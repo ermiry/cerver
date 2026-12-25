@@ -45,6 +45,9 @@ static const u8 http2_connection_drain_ping[HTTP2_FRAME_PING_SIZE] = { 'c', 'e',
 // the pad length of a padded frame comes before the dependency of its stream
 #define HTTP2_CONNECTION_PAD_LENGTH_SIZE				1
 
+// the bytes of the header of a frame up to its type
+#define HTTP2_CONNECTION_FRAME_TYPE_SIZE				4
+
 static const char http2_connection_preface[] = HTTP2_CLIENT_PREFACE;
 
 #pragma region preface
@@ -982,9 +985,55 @@ static u64 http2_connection_block_until (const Http2Connection *connection) {
 
 }
 
-static bool http2_connection_block_waits (const Http2Connection *connection) {
+// the body of the request of a stream is being received, with the times of its request: one that was already
+// answered, that can still wait for its application, has none
+static bool http2_stream_receives (const Http2Stream *stream) {
 
-	return connection->block.expected && connection->block_deadline;
+	return !stream->request_ended && !stream->end_sent && !stream->reset && !stream->ended;
+
+}
+
+// a frame of a body that is being received: its stream has the times of its request. While its header did not
+// arrive whole it can be of any of the streams that receive one
+static bool http2_connection_frame_is_of_body (const Http2Connection *connection) {
+
+	const Http2FrameParser *parser = &connection->parser;
+
+	if (parser->header_read < HTTP2_CONNECTION_FRAME_TYPE_SIZE) return false;
+
+	if (parser->header[HTTP2_CONNECTION_FRAME_TYPE_SIZE - 1] != HTTP2_FRAME_TYPE_DATA) return false;
+
+	const bool whole = parser->header_read == HTTP2_FRAME_HEADER_SIZE;
+
+	const Http2Stream *stream = connection->opened_first;
+	while (stream && ((whole && (stream->id != parser->frame.stream_id)) || !http2_stream_receives (stream))) {
+		stream = stream->opened_next;
+	}
+
+	return stream != NULL;
+
+}
+
+// a frame that did not arrive whole and that has no other time
+static bool http2_connection_frame_waits (const Http2Connection *connection) {
+
+	return connection->parser.header_read && !http2_connection_frame_is_of_body (connection);
+
+}
+
+// the time of a frame counts from its first bytes, and the one of a header block from the ones of its HEADERS frame
+static void http2_connection_frame_watch (Http2Connection *connection) {
+
+	if (!http2_connection_frame_waits (connection)) connection->frame_deadline = 0;
+
+	else if (!connection->frame_deadline) connection->frame_deadline = http2_connection_block_until (connection);
+
+}
+
+// the milliseconds of the loop when the header block or the frame that is being received has to end, 0 without one
+static u64 http2_connection_block_ends (const Http2Connection *connection) {
+
+	return connection->block.expected ? connection->block_deadline : connection->frame_deadline;
 
 }
 
@@ -1097,7 +1146,8 @@ static Http2Error http2_connection_on_headers (
 
 	http2_abuse_block_started (&connection->abuse);
 
-	connection->block_deadline = http2_connection_block_until (connection);
+	connection->block_deadline = connection->frame_deadline ?
+		connection->frame_deadline : http2_connection_block_until (connection);
 
 	Http2Error error = http2_connection_block_append (connection, fragment, length);
 
@@ -1507,6 +1557,9 @@ static int http2_connection_on_frame (
 			http2_connection_on_frame_actual (connection, frame, payload);
 	}
 
+	// the frame that follows has its own time
+	connection->frame_deadline = 0;
+
 	if (error != HTTP2_ERROR_NO_ERROR) http2_connection_fail (connection, error);
 
 	return connection->failed ? 1 : 0;
@@ -1602,6 +1655,9 @@ u64 http2_connection_deadline (Http2Connection *connection, const u64 idle) {
 
 	connection->idle_deadline = idle;
 
+	// after what was read, and after the end of a stream, that can be the one of the frame that is arriving
+	http2_connection_frame_watch (connection);
+
 	const u64 settings = connection->settings_acknowledged ? 0 : connection->settings_deadline;
 
 	// a connection is idle since what happens last: the end of its last request, or the last bytes of its
@@ -1619,7 +1675,7 @@ u64 http2_connection_deadline (Http2Connection *connection, const u64 idle) {
 	const u64 sooner = (output && (!first || (output < first))) ? output : first;
 
 	// and the one of a header block that did not end yet
-	const u64 block = http2_connection_block_waits (connection) ? connection->block_deadline : 0;
+	const u64 block = http2_connection_block_ends (connection);
 
 	return (block && (!sooner || (block < sooner))) ? block : sooner;
 
@@ -1705,12 +1761,14 @@ void http2_connection_expired (Http2Connection *connection) {
 	const bool settings = !connection->settings_acknowledged
 		&& connection->settings_deadline && (now >= connection->settings_deadline);
 
+	const u64 block = http2_connection_block_ends (connection);
+
 	if (settings) {
 		http2_connection_fail (connection, HTTP2_ERROR_SETTINGS_TIMEOUT);
 	}
 
 	// its client did not end a header block in time: nothing else of the connection can be taken meanwhile
-	else if (http2_connection_block_waits (connection) && (now >= connection->block_deadline)) {
+	else if (block && (now >= block)) {
 		http2_connection_fail (connection, HTTP2_ERROR_CANCEL);
 	}
 
