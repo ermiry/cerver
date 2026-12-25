@@ -173,8 +173,14 @@ static bool fuzz_tls_step (TlsConnection *connection, bool *established, bool *e
 
 	else {
 		CryptoTlsResult result = CRYPTO_TLS_RESULT_DONE;
-		while (result == CRYPTO_TLS_RESULT_DONE) {
+		bool reading = true;
+
+		// the read also comes back after each record without data
+		while (reading) {
 			result = cerver_crypto_provider_tls_session_read (connection->session, buffer, sizeof (buffer), &read);
+
+			reading = (result == CRYPTO_TLS_RESULT_DONE)
+				|| ((result == CRYPTO_TLS_RESULT_WANT_READ) && (connection->input.end > connection->input.start));
 		}
 
 		going = (result == CRYPTO_TLS_RESULT_WANT_READ);
