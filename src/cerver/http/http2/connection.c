@@ -17,12 +17,17 @@
 #include "cerver/http/http2/hpack.h"
 #include "cerver/http/http2/http2.h"
 #include "cerver/http/http2/internal.h"
+#include "cerver/http/http2/priority.h"
+#include "cerver/http/http2/scheduler.h"
 #include "cerver/http/http2/stream.h"
 
 #define HTTP2_CONNECTION_MILLISECONDS_PER_SECOND		1000
 
 // the settings that a cerver tells its clients
-#define HTTP2_CONNECTION_SETTINGS						5
+#define HTTP2_CONNECTION_SETTINGS						7
+
+// the value of a setting that is on
+#define HTTP2_CONNECTION_SETTING_ON						1
 
 // the bits of a word of a frame without its reserved one
 #define HTTP2_CONNECTION_WORD_MASK						0x7FFFFFFFU
@@ -239,6 +244,10 @@ static void http2_connection_settings_send (Http2Connection *connection) {
 	http2_frame_setting_write (next, HTTP2_SETTING_HEADER_TABLE_SIZE, settings->header_table_size);
 	next += HTTP2_FRAME_SETTING_SIZE;
 	http2_frame_setting_write (next, HTTP2_SETTING_MAX_HEADER_LIST_SIZE, settings->max_header_list_size);
+	next += HTTP2_FRAME_SETTING_SIZE;
+	http2_frame_setting_write (next, HTTP2_SETTING_ENABLE_CONNECT_PROTOCOL, HTTP2_CONNECTION_SETTING_ON);
+	next += HTTP2_FRAME_SETTING_SIZE;
+	http2_frame_setting_write (next, HTTP2_SETTING_NO_RFC7540_PRIORITIES, HTTP2_CONNECTION_SETTING_ON);
 
 	http2_connection_frame (connection, HTTP2_FRAME_TYPE_SETTINGS, 0, 0, payload, sizeof (payload));
 
@@ -495,6 +504,72 @@ static void http2_connection_windows_run (Http2Connection *connection) {
 
 }
 
+// the first priority of a client changes the default one of all its streams
+static void http2_connection_prioritized (Http2Connection *connection) {
+
+	if (!connection->prioritized) {
+		connection->prioritized = true;
+
+		for (Http2Stream *stream = connection->opened_first; stream; stream = stream->opened_next) {
+			http2_stream_priority_apply (connection, stream);
+		}
+	}
+
+}
+
+// the last one that came is the last one of the list
+static void http2_connection_update_remove (Http2Connection *connection, const unsigned int index) {
+
+	connection->n_updates -= 1;
+
+	(void) memmove (
+		&connection->updates[index], &connection->updates[index + 1],
+		(connection->n_updates - index) * sizeof (Http2PriorityUpdate)
+	);
+
+}
+
+// the position of the priority of a stream that is not open yet, the end of the list without one
+static unsigned int http2_connection_update_find (const Http2Connection *connection, const u32 stream_id) {
+
+	unsigned int index = 0;
+	while ((index < connection->n_updates) && (connection->updates[index].stream_id != stream_id)) index++;
+
+	return index;
+
+}
+
+// the priority of a stream that is not open yet is kept until it opens: a stream has one, and only the last ones are
+static void http2_connection_update_remember (
+	Http2Connection *connection, const u32 stream_id, const Http2Priority *priority
+) {
+
+	const unsigned int index = http2_connection_update_find (connection, stream_id);
+
+	if (index < connection->n_updates) http2_connection_update_remove (connection, index);
+	else if (connection->n_updates == HTTP2_CONNECTION_UPDATES) http2_connection_update_remove (connection, 0);
+
+	Http2PriorityUpdate *update = &connection->updates[connection->n_updates];
+	update->stream_id = stream_id;
+	update->priority = *priority;
+
+	connection->n_updates += 1;
+
+}
+
+// the priority that came before the request of a stream is used instead of the one of its header (RFC 9218 section 7)
+static void http2_connection_update_take (Http2Connection *connection, Http2Stream *stream) {
+
+	const unsigned int index = http2_connection_update_find (connection, stream->id);
+
+	if (index < connection->n_updates) {
+		stream->client_priority = connection->updates[index].priority;
+
+		http2_connection_update_remove (connection, index);
+	}
+
+}
+
 // a stream that its client opens: its request is handled by a connection without a socket, with the memory of
 // one of its loop. It counts against the limit of concurrent streams until that memory goes back
 static Http2Stream *http2_connection_stream_open (Http2Connection *connection, const u32 stream_id) {
@@ -507,6 +582,11 @@ static Http2Stream *http2_connection_stream_open (Http2Connection *connection, c
 	stream->id = stream_id;
 	stream->send_window = (i64) connection->peer_initial_window_size;
 	stream->receive_window = (i64) connection->local.initial_window_size;
+
+	stream->schedule.stream_id = stream_id;
+	stream->client_priority = connection->block_priority;
+	http2_connection_update_take (connection, stream);
+	http2_stream_priority_apply (connection, stream);
 
 	stream->connection = event_loop_stream_take (carrier->loop);
 
@@ -529,18 +609,31 @@ static Http2Stream *http2_connection_stream_open (Http2Connection *connection, c
 
 }
 
+// a stream that asks for a WebSocket takes one of the places of its connection, or its handshake is rejected
+static void http2_connection_tunnel_count (Http2Connection *connection, Http2Stream *stream) {
+
+	const unsigned int limit = connection->server->settings.max_web_sockets;
+
+	stream->tunnel_counted = !limit || (connection->n_tunnels < limit);
+	stream->connection->receive.tunnel_exceeds = !stream->tunnel_counted;
+
+	if (stream->tunnel_counted) connection->n_tunnels += 1;
+
+}
+
 // the memory of a stream that ended goes back: its id is remembered and its place is free
 static void http2_connection_stream_close (Http2Connection *connection, Http2Stream *stream) {
 
 	HttpConnection *request = stream->connection;
 
-	http2_stream_list_remove (stream);
+	http2_stream_output_remove (connection, stream);
 
 	http2_connection_opened_remove (connection, stream);
 
 	http2_connection_closed_remember (connection, stream->id, http2_stream_closed_how (stream), stream->end_sent);
 
 	connection->n_streams -= 1;
+	if (stream->tunnel_counted) connection->n_tunnels -= 1;
 
 	http2_stream_buffered_set (connection, stream, 0);
 
@@ -667,6 +760,16 @@ void http2_stream_reset_send (Http2Connection *connection, Http2Stream *stream, 
 
 }
 
+void http2_stream_timeout_send (Http2Connection *connection, Http2Stream *stream) {
+
+	if (!stream->reset) CERVER_STATS_ADD (connection->server->stats.n_timeout_streams, 1);
+
+	http2_stream_reset_send (connection, stream, HTTP2_ERROR_CANCEL);
+
+	http2_connection_settle_ask (connection);
+
+}
+
 bool http2_connection_end_given (const Http2Connection *connection, const u32 stream_id) {
 
 	const Http2Stream *stream = http2_connection_stream_find (connection, stream_id);
@@ -713,8 +816,9 @@ void http2_stream_consumed (Http2Connection *connection, Http2Stream *stream, co
 
 	stream->unacknowledged += bytes;
 
-	// what it consumed waits, and is given back when its connection keeps less
-	if (http2_connection_window_holds (connection, stream)) {
+	// what it consumed waits, and is given back when its connection keeps less. The one of a WebSocket never does:
+	// what it keeps has its window as its limit, and its pongs would not arrive
+	if (!stream->tunnels && http2_connection_window_holds (connection, stream)) {
 		if (!stream->held) {
 			stream->held = true;
 			connection->n_held += 1;
@@ -742,11 +846,33 @@ void http2_stream_consumed (Http2Connection *connection, Http2Stream *stream, co
 
 void http2_stream_output_ready (Http2Connection *connection, Http2Stream *stream) {
 
-	if (!stream->ended && (stream->list != &connection->blocked)) {
-		if (!stream->list) http2_stream_list_add (&connection->ready, stream);
+	// one that waits for a window or for a file of its connection to leave goes on waiting
+	if (!stream->ended && !stream->list) {
+		if (!stream->files_waits) http2_stream_output_schedule (connection, stream);
 
 		http2_connection_settle_ask (connection);
 	}
+
+}
+
+EventTurn *http2_connection_turn (Http2Connection *connection, const unsigned int lane) {
+
+	const unsigned int share = connection->server->settings.pool_share;
+	if (share == HTTP2_MAX_POOL_SHARE) return NULL;
+
+	EventTurn *turn = &connection->turns[lane];
+	if (!turn->limit) {
+		turn->lane = lane;
+		turn->limit = event_turn_limit (connection->carrier->loop->lanes[lane].dispatcher->n_threads, share);
+	}
+
+	return turn;
+
+}
+
+void http2_connection_file_left (Http2Connection *connection) {
+
+	if (connection->files.n_queued) http2_connection_settle_ask (connection);
 
 }
 
@@ -789,7 +915,7 @@ void http2_stream_left (Http2Connection *connection, Http2Stream *stream, const 
 		http2_stream_reset_send (connection, stream, HTTP2_ERROR_NO_ERROR);
 	}
 
-	http2_stream_list_remove (stream);
+	http2_stream_output_remove (connection, stream);
 
 	stream->ended = true;
 
@@ -837,9 +963,7 @@ static Http2Error http2_connection_frame_stream_error (
 static void http2_connection_blocked_release (Http2Connection *connection) {
 
 	Http2Stream *stream = NULL;
-	while ((stream = connection->blocked.first) != NULL) {
-		http2_stream_list_add (&connection->ready, stream);
-	}
+	while ((stream = connection->blocked.first) != NULL) http2_stream_output_schedule (connection, stream);
 
 	http2_connection_settle_ask (connection);
 
@@ -901,11 +1025,28 @@ static Http2Error http2_connection_block_append (
 
 }
 
+// the priority of a request comes in its header (RFC 9218 section 5); a value that is not valid is ignored
+static void http2_connection_block_priority (Http2Connection *connection, const Http2HpackField *field) {
+
+	if (
+		(field->name_length == strlen (HTTP2_PRIORITY_HEADER))
+		&& !memcmp (field->name, HTTP2_PRIORITY_HEADER, field->name_length)
+		&& http2_priority_parse (&connection->block_priority, field->value, field->value_length)
+	) {
+		connection->block_prioritized = true;
+	}
+
+}
+
 // each field of a block is one of the head of its request: the first one that breaks a rule stays in the head,
 // and the block is decoded to its end
 static int http2_connection_block_field (void *data, const Http2HpackField *field) {
 
-	(void) http2_request_head_add ((Http2RequestHead *) data, field);
+	Http2Connection *connection = (Http2Connection *) data;
+
+	(void) http2_request_head_add (&connection->head, field);
+
+	http2_connection_block_priority (connection, field);
 
 	return 0;
 
@@ -976,12 +1117,26 @@ static Http2Error http2_connection_request (Http2Connection *connection, const b
 		return http2_connection_refuse (connection, stream_id);
 	}
 
+	if (connection->block_prioritized) http2_connection_prioritized (connection);
+
 	Http2Stream *stream = http2_connection_stream_open (connection, stream_id);
 	if (!stream) return http2_connection_refuse (connection, stream_id);
 
 	stream->request_ended = block->end_stream;
 
-	if (parsed.flags & CERVER_HTTP_HEAD_CONTENT_LENGTH) {
+	stream->tunnels = (parsed.flags & CERVER_HTTP_HEAD_UPGRADE) != 0;
+
+	// the request of a tunnel is complete with its head: the frames that follow it are of its WebSocket
+	if (stream->tunnels) {
+		http2_connection_tunnel_count (connection, stream);
+
+		stream->connection->receive.tunnel = true;
+		stream->connection->receive.parser.upgrade = true;
+
+		stream->connection->incoming_ended = block->end_stream;
+	}
+
+	else if (parsed.flags & CERVER_HTTP_HEAD_CONTENT_LENGTH) {
 		stream->body_known = true;
 		stream->body_left = parsed.content_length;
 	}
@@ -994,7 +1149,7 @@ static Http2Error http2_connection_request (Http2Connection *connection, const b
 	if (error == HTTP2_REQUEST_ERROR_NONE) {
 		stream->connection->receive.parser.head = parsed;
 
-		http_connection_stream_head (stream->connection, block->end_stream);
+		http_connection_stream_head (stream->connection, block->end_stream || stream->tunnels);
 	}
 
 	else {
@@ -1031,7 +1186,8 @@ static Http2Error http2_connection_trailers (
 
 	const bool whole = !stream->body_known || !stream->body_left;
 
-	if (!connection->block.end_stream || !valid || !whole) {
+	// the frames of a WebSocket have no trailers
+	if (!connection->block.end_stream || !valid || !whole || stream->tunnels) {
 		return http2_connection_stream_error (connection, stream, HTTP2_ERROR_PROTOCOL_ERROR);
 	}
 
@@ -1059,7 +1215,7 @@ static u64 http2_connection_block_until (const Http2Connection *connection) {
 // answered, that can still wait for its application, has none
 static bool http2_stream_receives (const Http2Stream *stream) {
 
-	return !stream->request_ended && !stream->end_sent && !stream->reset && !stream->ended;
+	return !stream->request_ended && !stream->end_sent && !stream->reset && !stream->ended && !stream->tunnels;
 
 }
 
@@ -1122,7 +1278,12 @@ static Http2Error http2_connection_block_complete (Http2Connection *connection) 
 	// only the block that opens a stream is the head of a request
 	const bool head = block->opens && !stream;
 
-	if (head) http2_request_head_begin (&connection->head);
+	if (head) {
+		http2_request_head_begin (&connection->head);
+
+		http2_priority_init (&connection->block_priority);
+		connection->block_prioritized = false;
+	}
 
 	const Http2HpackError decoded = !head ?
 		http2_hpack_decode (
@@ -1131,7 +1292,7 @@ static Http2Error http2_connection_block_complete (Http2Connection *connection) 
 		) :
 		http2_hpack_decode (
 			connection->decoder, block->bytes, block->used, connection->local.max_header_list_size,
-			http2_connection_block_field, &connection->head
+			http2_connection_block_field, connection
 		);
 
 	block->used = 0;
@@ -1334,6 +1495,41 @@ static Http2Error http2_connection_on_priority (
 	}
 
 	return error;
+
+}
+
+// the priority of a stream, that has every member: the ones that its value does not have are the default ones
+// (RFC 9218 section 7.1). A client can ask for it before the stream is open
+static Http2Error http2_connection_on_priority_update (
+	Http2Connection *connection, const Http2Frame *frame, const u8 *payload
+) {
+
+	const u32 stream_id = http2_frame_word_read (payload) & HTTP2_CONNECTION_WORD_MASK;
+
+	// a cerver never pushes: the only streams are the ones of its client, that are odd
+	if (!(stream_id & 1)) return HTTP2_ERROR_PROTOCOL_ERROR;
+
+	Http2Priority priority;
+	http2_priority_init (&priority);
+
+	if (http2_priority_parse (
+		&priority, (const char *) payload + HTTP2_FRAME_WORD_SIZE, frame->length - HTTP2_FRAME_WORD_SIZE
+	)) {
+		http2_connection_prioritized (connection);
+
+		Http2Stream *stream = http2_connection_stream_find (connection, stream_id);
+		if (stream) {
+			stream->client_priority = priority;
+			http2_stream_priority_apply (connection, stream);
+		}
+
+		// the one of a stream that ended is ignored
+		else if (stream_id > connection->last_stream_id) {
+			http2_connection_update_remember (connection, stream_id, &priority);
+		}
+	}
+
+	return http2_abuse_control (&connection->abuse, http2_connection_now (connection));
 
 }
 
@@ -1540,7 +1736,7 @@ static Http2Error http2_connection_on_window_update (
 	}
 
 	if (stream->list == &connection->blocked) {
-		http2_stream_list_add (&connection->ready, stream);
+		http2_stream_output_schedule (connection, stream);
 
 		http2_connection_settle_ask (connection);
 	}
@@ -1568,6 +1764,7 @@ static Http2Error http2_connection_on_frame_actual (
 		case HTTP2_FRAME_TYPE_DATA: error = http2_connection_on_data (connection, frame, payload); break;
 		case HTTP2_FRAME_TYPE_HEADERS: error = http2_connection_on_headers (connection, frame, payload); break;
 		case HTTP2_FRAME_TYPE_PRIORITY: error = http2_connection_on_priority (connection, frame, payload); break;
+		case HTTP2_FRAME_TYPE_PRIORITY_UPDATE: error = http2_connection_on_priority_update (connection, frame, payload); break;
 		case HTTP2_FRAME_TYPE_RST_STREAM: error = http2_connection_on_reset (connection, frame); break;
 		case HTTP2_FRAME_TYPE_SETTINGS: error = http2_connection_on_settings (connection, frame, payload); break;
 		case HTTP2_FRAME_TYPE_PING: error = http2_connection_on_ping (connection, frame, payload); break;

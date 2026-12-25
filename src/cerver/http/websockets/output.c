@@ -539,9 +539,7 @@ static bool cerver_http_web_socket_output_secure_send (CerverHttpWebSocket *web_
 	size_t length = 0;
 	const char *data = tls_connection_output_peek (web_socket->tls, &length);
 
-	const bool sent = data && !event_backend_send (
-		web_socket->source.loop->backend, &web_socket->source.handle, data, length
-	);
+	const bool sent = data && !web_socket->transport->send (web_socket, data, length);
 
 	if (sent) web_socket->secure.lent = true;
 
@@ -599,9 +597,8 @@ static void cerver_http_web_socket_output_ask (
 	size_t length = frame->length - frame->offset;
 	if (length > CERVER_HTTP_WEB_SOCKET_SEND_MAX_SIZE) length = CERVER_HTTP_WEB_SOCKET_SEND_MAX_SIZE;
 
-	if (event_backend_send (
-		web_socket->source.loop->backend, &web_socket->source.handle,
-		(const char *) cerver_http_web_socket_frame_data (frame) + frame->offset, length
+	if (web_socket->transport->send (
+		web_socket, (const char *) cerver_http_web_socket_frame_data (frame) + frame->offset, length
 	)) {
 		cerver_http_web_socket_output_failed (web_socket);
 	}

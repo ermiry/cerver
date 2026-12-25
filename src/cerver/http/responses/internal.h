@@ -24,6 +24,21 @@ struct _HttpReceive;
 
 /**
  * @internal
+ * @brief Sends the response of the handshake of a tunnel of HTTP/2 (RFC 8441): a 200 without a length that does not end its
+ * stream, and counts it.
+ *
+ * @param[in] http_receive the receive of the request, of a stream
+ * @param[in] agreed the headers of what the handshake agreed
+ * @param[in] headers the ones that the application added
+ * @retval 0 the response was sent
+ * @retval 1 it was not sent
+ */
+CERVER_HIDDEN u8 http_response_tunnel_send (
+	const struct _HttpReceive *http_receive, const HttpHeaders *agreed, const HttpHeaders *headers
+);
+
+/**
+ * @internal
  * @brief Works as http_response_send_pieces () for a complete response that is not compiled, and counts it with
  * its status, like the 101 of an upgrade.
  *

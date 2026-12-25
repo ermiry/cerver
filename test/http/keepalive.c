@@ -1660,7 +1660,7 @@ static void test_keepalive_events_rejecting (void) {
 
 	keepalive_server_wait_idle (server, 1);
 
-	EventLoop *loop = server->cerver->event_loops->loops[0];
+	EventLoop *loop = __atomic_load_n (&server->cerver->event_loops, __ATOMIC_SEQ_CST)->loops[0];
 	__atomic_store_n (&loop->rejecting, true, __ATOMIC_RELEASE);
 
 	keepalive_client_send (&client, keepalive_ok_request);

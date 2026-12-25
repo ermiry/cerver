@@ -17,6 +17,10 @@ extern void http2_tests_settings (void);
 
 extern void http2_tests_abuse (void);
 
+extern void http2_tests_priority (void);
+
+extern void http2_tests_scheduler (void);
+
 extern void http2_tests_request (void);
 
 extern void http2_tests_output (void);
@@ -32,6 +36,8 @@ extern void http2_tests_loop (void);
 /*** server ***/
 
 extern void http2_tests_server (void);
+
+extern void http2_tests_tunnel (void);
 
 extern void http2_tests_disconnect (void);
 

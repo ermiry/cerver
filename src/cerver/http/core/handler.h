@@ -502,6 +502,21 @@ struct _HttpReceive {
 	bool multiplexed;
 
 	/**
+	 * @brief The request asks for a WebSocket in a stream of a connection of HTTP/2 (RFC 8441): it is only taken by the
+	 * endpoint of a WebSocket, and its handshake has no key.
+	 *
+	 * @since 3.0b-25
+	 */
+	bool tunnel;
+
+	/**
+	 * @brief The connection of the tunnel already has all the WebSockets that it can: its handshake is rejected.
+	 *
+	 * @since 3.0b-25
+	 */
+	bool tunnel_exceeds;
+
+	/**
 	 * @brief The handler of the endpoint of the request is running, in #handler_thread: only there the response
 	 * of the request can be deferred.
 	 *

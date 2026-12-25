@@ -99,6 +99,7 @@ static bool http_connection_stream_incoming_take (HttpConnection *connection);
 static bool http_connection_stream_output_rearm (HttpConnection *connection);
 static void http_connection_carrier_abort (HttpConnection *carrier);
 static void http_connection_secure_reset (HttpConnection *connection);
+static void http_connection_tunnel_start (HttpConnection *connection);
 static void http_connection_secure_start (HttpConnection *connection, struct _CerverTls *tls);
 static bool http_connection_secure_expired (HttpConnection *connection);
 static bool http_connection_secure_aborted (HttpConnection *connection);
@@ -239,6 +240,7 @@ const char *http_connection_state_string (const HttpConnectionState state) {
 		case HTTP_CONNECTION_STATE_ENDING: name = "Ending"; break;
 		case HTTP_CONNECTION_STATE_MULTIPLEXED: name = "Multiplexed"; break;
 		case HTTP_CONNECTION_STATE_HANDSHAKE: name = "Handshake"; break;
+		case HTTP_CONNECTION_STATE_TUNNEL: name = "Tunnel"; break;
 		default: break;
 	}
 
@@ -259,7 +261,8 @@ static bool http_connection_state_is_pending (const HttpConnectionState state) {
 		&& (state != HTTP_CONNECTION_STATE_DISPATCHED)
 		&& (state != HTTP_CONNECTION_STATE_IDLE)
 		&& (state != HTTP_CONNECTION_STATE_ENDING)
-		&& (state != HTTP_CONNECTION_STATE_MULTIPLEXED);
+		&& (state != HTTP_CONNECTION_STATE_MULTIPLEXED)
+		&& (state != HTTP_CONNECTION_STATE_TUNNEL);
 
 }
 
@@ -410,7 +413,7 @@ static u64 http_connection_send_timeout (const HttpConnection *connection) {
 
 }
 
-void http_connection_endpoint_timeouts (
+void http_connection_endpoint_settings (
 	HttpConnection *connection, const HttpEndpoint *endpoint
 ) {
 
@@ -425,6 +428,10 @@ void http_connection_endpoint_timeouts (
 	if (resolved->send_timeout) {
 		connection->send_timeout = resolved->send_timeout;
 		connection->output_budget = resolved->send_timeout;
+	}
+
+	if ((resolved->set & HTTP_ROUTE_SETTING_PRIORITY) && connection->stream) {
+		http2_stream_priority_route (connection->carrier->http2, connection->stream, &resolved->priority);
 	}
 
 }
@@ -516,7 +523,13 @@ static void http_connection_output_delete (HttpConnectionOutput *output) {
 
 	if (output->file >= 0) (void) close (output->file);
 
-	if (output->framed) (void) __atomic_sub_fetch (&output->connection->output_files, 1, __ATOMIC_SEQ_CST);
+	if (output->framed) {
+		HttpConnection *carrier = output->connection;
+
+		(void) __atomic_sub_fetch (&carrier->output_files, 1, __ATOMIC_SEQ_CST);
+
+		if (carrier->http2) http2_connection_file_left (carrier->http2);
+	}
 
 	http_recycle_buffer_give_back (output, output->capacity);
 
@@ -1023,6 +1036,24 @@ static bool http_connection_output_can_wait (const HttpConnection *connection) {
 
 }
 
+// a thread waits for the client of its response to read. The loop decides when the one of a stream did not in time,
+// and wakes the thread up; the time of the thread itself is longer, and after it nothing else is written
+static void http_connection_output_wait (HttpConnection *connection) {
+
+	const u64 timeout = connection->stream ?
+		(connection->send_timeout * HTTP_CONNECTION_STREAM_WAIT_TIMEOUTS) : http_connection_send_timeout (connection);
+
+	if (
+		!event_loop_output_wait (
+			connection->loop, &connection->output_queued, HTTP_CONNECTION_OUTPUT_RESUME,
+			&connection->output_failed, timeout
+		) && connection->stream && !http_connection_output_is_failed (connection)
+	) {
+		http_connection_output_refuse (connection, EAGAIN);
+	}
+
+}
+
 // a part of the output that a thread wrote for the loop to send: a thread of a pool gives it through the
 // queue of the loop, and waits when its client has too much to read; the loop adds it to its output itself
 static void http_connection_output_give (HttpConnection *connection, HttpConnectionOutput *output, const size_t bytes) {
@@ -1040,10 +1071,7 @@ static void http_connection_output_give (HttpConnection *connection, HttpConnect
 			http_connection_output_can_wait (connection)
 			&& (__atomic_load_n (&connection->output_queued, __ATOMIC_SEQ_CST) > HTTP_CONNECTION_OUTPUT_LIMIT)
 		) {
-			(void) event_loop_output_wait (
-				connection->loop, &connection->output_queued, HTTP_CONNECTION_OUTPUT_RESUME,
-				&connection->output_failed, http_connection_send_timeout (connection)
-			);
+			http_connection_output_wait (connection);
 		}
 	}
 
@@ -1734,6 +1762,9 @@ static void http_connection_output_deadline (HttpConnection *connection) {
 	if (!connection->output_waits) {
 		connection->output_waits = true;
 		connection->output_since = connection->loop->now;
+
+		// its progress counts from when its wait starts
+		if (connection->stream) http2_output_deadline_armed (connection->carrier->http2, connection->stream);
 	}
 
 	const u64 deadline = connection->output_since + connection->output_budget;
@@ -1857,6 +1888,57 @@ void http_connection_output_given (EventNode *node) {
 
 #pragma region dispatch
 
+EventTurn *http_connection_turn (HttpConnection *connection) {
+
+	EventTurn *shared = connection->stream ?
+		http2_connection_turn (connection->carrier->http2, connection->lane) : NULL;
+
+	connection->turn.lane = connection->lane;
+
+	return shared ? shared : &connection->turn;
+
+}
+
+u8 http_connection_urgency (const HttpConnection *connection) {
+
+	return connection->stream ? connection->stream->schedule.priority.urgency : HTTP2_PRIORITY_DEFAULT_URGENCY;
+
+}
+
+// a job is counted before its pool has it: a thread can run it at once. Only the ones of a connection that can have
+// many are
+static void http_connection_job_count (HttpConnection *connection) {
+
+	EventTurn *turn = connection->stream ? http_connection_turn (connection) : NULL;
+
+	if (turn && turn->limit) {
+		turn->n_running += 1;
+
+		connection->job_turn = turn;
+	}
+
+}
+
+static void http_connection_job_uncount (HttpConnection *connection) {
+
+	if (connection->job_turn) connection->job_turn->n_running -= 1;
+
+	connection->job_turn = NULL;
+
+}
+
+void http_connection_job_returned (HttpConnection *connection) {
+
+	EventTurn *turn = connection->job_turn;
+
+	if (turn) {
+		http_connection_job_uncount (connection);
+
+		event_loop_turn_update (connection->loop, turn);
+	}
+
+}
+
 // gives the job of the connection to the dispatcher
 // the state changes first: the thread that takes the job can run it and give it back at once
 // returns 0 when it was taken (the loop does not use its request until it comes back), 1 when there is no place
@@ -1873,8 +1955,14 @@ static unsigned int http_connection_dispatch (HttpConnection *connection) {
 			HTTP_CONNECTION_STATE_DISPATCHED : HTTP_CONNECTION_STATE_AUTH
 	);
 
+	http_connection_job_count (connection);
+
 	const unsigned int retval = dispatcher->submit (dispatcher, connection);
-	if (retval) http_connection_set_state (connection, previous);
+	if (retval) {
+		http_connection_job_uncount (connection);
+
+		http_connection_set_state (connection, previous);
+	}
 
 	return retval;
 
@@ -2357,6 +2445,11 @@ u8 http_connection_complete (HttpConnection *connection) {
 
 	u8 retval = 1;
 
+	// read before its request ends: who saw that the client of a stream left is always told that it was late
+	const bool gone = connection->stream && (
+		__atomic_load_n (&connection->client_left, __ATOMIC_SEQ_CST) || http_connection_output_is_failed (connection)
+	);
+
 	// the handler can return between the two exchanges: they are tried again while the response is deferred
 	bool done = false;
 	while (!done) {
@@ -2365,7 +2458,7 @@ u8 http_connection_complete (HttpConnection *connection) {
 		)) {
 			http_connection_complete_waiting (connection);
 
-			retval = 0;
+			retval = gone ? 1 : 0;
 			done = true;
 		}
 
@@ -2373,7 +2466,7 @@ u8 http_connection_complete (HttpConnection *connection) {
 		else if (http_connection_deferred_exchange (
 			connection, HTTP_CONNECTION_DEFERRED_ASKED, HTTP_CONNECTION_DEFERRED_COMPLETED
 		)) {
-			retval = 0;
+			retval = gone ? 1 : 0;
 			done = true;
 		}
 
@@ -2512,6 +2605,17 @@ static void http_connection_deferred_expired (HttpConnection *connection) {
 
 }
 
+// the output of a response was not taken in its send timeout: a stream is canceled, its connection goes on
+static void http_connection_output_expired (HttpConnection *connection) {
+
+	if (!http_connection_stream_output_rearm (connection)) {
+		if (connection->stream) http2_stream_timeout_send (connection->carrier->http2, connection->stream);
+
+		http_connection_output_fail (connection, EAGAIN);
+	}
+
+}
+
 // the deadline of a connection whose request is of a thread of a pool, or of who completes it: the one of a
 // deferred response that nobody completed, or the one of a client that does not read what was written
 static void http_connection_dispatched_expired (HttpConnection *connection) {
@@ -2519,7 +2623,7 @@ static void http_connection_dispatched_expired (HttpConnection *connection) {
 	const u64 deferred = connection->deferred_deadline;
 
 	if (deferred && (connection->loop->now >= deferred)) http_connection_deferred_expired (connection);
-	else http_connection_output_fail (connection, EAGAIN);
+	else http_connection_output_expired (connection);
 
 }
 
@@ -3478,6 +3582,10 @@ void http_connection_completed (HttpConnection *connection) {
 			http_connection_answered (connection);
 			break;
 
+		case HTTP_CONNECTION_OUTCOME_TUNNEL:
+			http_connection_tunnel_start (connection);
+			break;
+
 		// its request ended in the loop, that continues with the bytes that followed it in a new step
 		case HTTP_CONNECTION_OUTCOME_KEPT:
 			connection->batch = 0;
@@ -3553,7 +3661,7 @@ static void http_connection_expired (HttpConnection *connection) {
 
 		// a client that does not read its response
 		case HTTP_CONNECTION_STATE_WRITE:
-			if (!http_connection_stream_output_rearm (connection)) http_connection_output_fail (connection, EAGAIN);
+			http_connection_output_expired (connection);
 			break;
 
 		// also while its handler still runs; or a response, or the verdict of an authentication, that was
@@ -3800,12 +3908,7 @@ static unsigned int http_connection_stream_execute (
 // by itself, so its frames keep the order of the ones of its connection
 static bool http_connection_stream_output_send (HttpConnection *connection) {
 
-	// its progress counts from when its deadline starts
-	if (!connection->deadline) {
-		http_connection_output_deadline (connection);
-
-		http2_output_deadline_armed (connection->stream);
-	}
+	if (!connection->deadline) http_connection_output_deadline (connection);
 
 	http2_stream_output_ready (connection->carrier->http2, connection->stream);
 
@@ -3815,26 +3918,39 @@ static bool http_connection_stream_output_send (HttpConnection *connection) {
 
 // the deadline to send of a connection in the middle of its response ended. The response of a stream whose
 // client takes it, with its windows open and bytes of it in frames since the deadline started, gets its whole
-// send timeout again: it shares its connection with other streams, and each one sends a frame in its turn
+// send timeout again: it shares its connection with other streams, and each one sends a frame in its turn.
+// One that waits for its turn while the other ones send also gets it, but only a few times
 // returns false when nothing moved, or for a connection with a socket: its output fails
 static bool http_connection_stream_output_rearm (HttpConnection *connection) {
 
 	bool rearmed = false;
 
 	if (connection->stream && (http2_output_deadline_expired (
-		connection->stream, connection->carrier->http2->send_window
+		connection->carrier->http2, connection->stream, (connection->state != HTTP_CONNECTION_STATE_WRITE)
 	) == HTTP2_OUTPUT_EXPIRED_REARM)) {
 		connection->output_budget = connection->send_timeout;
 		connection->output_waits = false;
 
 		http_connection_output_deadline (connection);
 
-		http2_output_deadline_armed (connection->stream);
-
 		rearmed = true;
 	}
 
 	return rearmed;
+
+}
+
+// the response of a handshake left: its WebSocket starts from the queue of the loop, because its connection can be
+// reading its frames or sending the ones of its streams now
+static void http_connection_tunnel_ask (HttpConnection *connection) {
+
+	http_connection_deadline_clear (connection);
+
+	http_connection_set_state (connection, HTTP_CONNECTION_STATE_TUNNEL);
+
+	connection->outcome = HTTP_CONNECTION_OUTCOME_TUNNEL;
+
+	event_loop_give (connection->loop, &connection->node);
 
 }
 
@@ -3846,9 +3962,15 @@ static void http_connection_stream_proceed (
 
 	(void) next;
 
-	http2_stream_response_ended (connection->carrier->http2, connection->stream);
+	if (connection->receive.upgraded) {
+		http_connection_tunnel_ask (connection);
+	}
 
-	http_connection_end (connection);
+	else {
+		http2_stream_response_ended (connection->carrier->http2, connection->stream);
+
+		http_connection_end (connection);
+	}
 
 }
 
@@ -3880,6 +4002,78 @@ static void http_connection_stream_leave (HttpConnection *connection) {
 	http2_stream_left (
 		connection->carrier->http2, connection->stream, http_connection_output_is_failed (connection)
 	);
+
+}
+
+// the WebSocket of a stream starts, unless its client already left. Its request ends here: a tunnel can be open for
+// hours, and keeps none of its memory
+static void http_connection_tunnel_start (HttpConnection *connection) {
+
+	Http2Connection *http2 = connection->carrier->http2;
+
+	http_access_request (&connection->receive);
+
+	const bool started = !connection->stream->reset && cerver_http_web_socket_start_tunnel (connection);
+
+	const bool ends_connection = connection->receive.ends_connection;
+
+	http_connection_request_release (connection);
+	connection->receive.ends_connection = false;
+
+	http_connection_arena_reset (connection);
+
+	if (ends_connection) http2_connection_shutdown (http2, false);
+
+	if (!started) {
+		http2_stream_reset_send (http2, connection->stream, HTTP2_ERROR_INTERNAL_ERROR);
+
+		http_connection_stream_leave (connection);
+	}
+
+}
+
+size_t http_connection_tunnel_take (HttpConnection *stream, const char **bytes) {
+
+	const HttpConnectionBuffer pending = stream->pending;
+
+	stream->pending = stream->incoming;
+	stream->incoming = pending;
+
+	http_connection_buffer_clear (&stream->incoming);
+
+	*bytes = stream->pending.data;
+
+	http2_stream_buffered_refresh (stream->carrier->http2, stream->stream);
+
+	http2_stream_consumed (stream->carrier->http2, stream->stream, stream->pending.length);
+
+	return stream->pending.length;
+
+}
+
+// a large message leaves a large buffer: a tunnel can wait for hours for the next one
+static void http_connection_buffer_rest (HttpConnectionBuffer *buffer) {
+
+	if (buffer->size > HTTP_CONNECTION_REST_SIZE) {
+		free (buffer->data);
+
+		(void) memset (buffer, 0, sizeof (HttpConnectionBuffer));
+	}
+
+	else http_connection_buffer_clear (buffer);
+
+}
+
+void http_connection_tunnel_rest (HttpConnection *stream) {
+
+	http_connection_buffer_rest (&stream->pending);
+	http_connection_buffer_rest (&stream->incoming);
+
+}
+
+void http_connection_tunnel_end (HttpConnection *stream) {
+
+	http_connection_stream_leave (stream);
 
 }
 
@@ -3968,9 +4162,38 @@ static bool http_connection_stream_keeps_data (const HttpConnection *stream) {
 
 }
 
+// the frames of a WebSocket wait for it since the head of its request arrived, also while a thread has the request:
+// their window is their limit. The ones of a request that was rejected are dropped
+// returns the bytes that nobody waits for
+static size_t http_connection_tunnel_data (
+	HttpConnection *stream, const char *bytes, const size_t length, const bool ended
+) {
+
+	const bool rejected = (stream->state == HTTP_CONNECTION_STATE_WRITE) && !stream->receive.upgraded;
+
+	if (rejected || (stream->state == HTTP_CONNECTION_STATE_ENDING)) return length;
+
+	if (length && http_connection_buffer_append (&stream->incoming, bytes, length, HTTP_CONNECTION_PENDING_MAX_SIZE)) {
+		http2_stream_reset_send (stream->carrier->http2, stream->stream, HTTP2_ERROR_INTERNAL_ERROR);
+
+		http_connection_stream_reset (stream);
+
+		return length;
+	}
+
+	if (ended) stream->incoming_ended = true;
+
+	http2_tunnel_received (stream->stream);
+
+	return 0;
+
+}
+
 size_t http_connection_stream_data (
 	HttpConnection *stream, const char *bytes, const size_t length, const bool ended
 ) {
+
+	if (stream->stream->tunnels) return http_connection_tunnel_data (stream, bytes, length, ended);
 
 	size_t consumed = length;
 
@@ -4016,6 +4239,8 @@ bool http_connection_stream_reads (const HttpConnection *stream) {
 // only its loop writes the body of a request, and only while it reads it: the one of a request that a thread
 // has, or that ended, is not looked at. The text of the parts of a multipart is in the arena of the request
 size_t http_connection_stream_buffered (const HttpConnection *stream, const size_t counted) {
+
+	if (stream->stream->tunnels) return stream->incoming.length;
 
 	if (stream->state != HTTP_CONNECTION_STATE_READ) return counted;
 
@@ -4071,6 +4296,13 @@ void http_connection_stream_reset (HttpConnection *stream) {
 			http_connection_stream_gone (stream);
 			break;
 
+		// one whose WebSocket did not start yet sees it when it does
+		case HTTP_CONNECTION_STATE_TUNNEL:
+			http2_stream_output_remove (stream->carrier->http2, stream->stream);
+
+			http2_tunnel_received (stream->stream);
+			break;
+
 		default: break;
 	}
 
@@ -4080,6 +4312,7 @@ void http_connection_stream_flushed (HttpConnection *stream) {
 
 	if (
 		(stream->state != HTTP_CONNECTION_STATE_ENDING) && (stream->state != HTTP_CONNECTION_STATE_NONE)
+		&& (stream->state != HTTP_CONNECTION_STATE_TUNNEL)
 		&& !http_connection_output_is_failed (stream)
 	) {
 		http_connection_output_flushed (stream);

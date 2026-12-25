@@ -21,6 +21,8 @@
 #include <cerver/http/requests/request.h>
 #include <cerver/http/responses/response.h>
 #include <cerver/http/routes/tree.h>
+#include <cerver/http/websockets/registry.h>
+#include <cerver/http/websockets/websocket.h>
 
 #include <cerver/utils/log.h>
 #include <cerver/utils/utils.h>
@@ -177,6 +179,15 @@ void stream_handler (CerverHttpContext *context) {
 
 }
 
+// WS /socket
+static void socket_message (
+	CerverHttpWebSocket *web_socket, CerverHttpWebSocketOpcode type, const void *data, size_t size
+) {
+
+	(void) cerver_http_web_socket_send (web_socket, type, data, size);
+
+}
+
 #pragma endregion
 
 #pragma region start
@@ -221,6 +232,15 @@ static void http2_routes (CerverHttp *http_cerver) {
 	// POST /echo
 	CerverHttpEndpoint *echo = cerver_http_group_post (group, "echo", echo_handler);
 	cerver_http_endpoint_set_max_body_size (echo, HTTP2_ECHO_MAX_BODY_SIZE);
+
+	// a WebSocket that returns its messages, over HTTP/1.1 or in a stream of HTTP/2 (RFC 8441)
+	// WS /socket
+	const CerverHttpWebSocketHandlers socket_handlers = {
+		NULL, NULL, socket_message, NULL, NULL, NULL, NULL, NULL,
+		NULL
+	};
+
+	(void) cerver_http_group_web_socket_add (group, "socket", &socket_handlers);
 
 	// POST /upload
 	CerverHttpEndpoint *upload = cerver_http_group_post (group, "upload", upload_handler);

@@ -481,6 +481,23 @@ CERVER_EXPORT void cerver_http_endpoint_set_send_timeout_milliseconds (
 );
 
 /**
+ * @brief Sets the priority of the responses of an endpoint in a connection of HTTP/2 (RFC 9218): it is used instead
+ * of the one that the client asked for, and cerver_http_response_set_priority () changes it in one response.
+ *
+ * Without it a client decides the order of the responses of its own connection. In a connection that a proxy shares
+ * between many clients, one priority for all the endpoints, with cerver_http_group_set_priority (), keeps a client
+ * from sending its responses before the ones of the others.
+ *
+ * @param[in,out] endpoint the endpoint
+ * @param[in] urgency the urgency, from 0, the most urgent one, to 7; another value is not set
+ * @param[in] incremental true when the client uses the response as it arrives, like a video or an image
+ * @since 3.0b-25
+ */
+CERVER_EXPORT void cerver_http_endpoint_set_priority (
+	CerverHttpEndpoint *endpoint, const u8 urgency, const bool incremental
+);
+
+/**
  * @brief Adds an origin that an endpoint accepts: the first one replaces the whitelist of the cerver
  * (cerver_http_add_origin_to_whitelist ()) for its CORS and for the Origin check of a WebSocket endpoint.
  *
@@ -1059,6 +1076,18 @@ CERVER_EXPORT void cerver_http_group_set_request_timeout_milliseconds (
  */
 CERVER_EXPORT void cerver_http_group_set_send_timeout_milliseconds (
 	CerverHttpGroup *group, const unsigned int send_timeout
+);
+
+/**
+ * @brief Sets the priority that the endpoints of a group inherit, like cerver_http_endpoint_set_priority ().
+ *
+ * @param[in,out] group the group
+ * @param[in] urgency the urgency, from 0, the most urgent one, to 7; another value is not set
+ * @param[in] incremental true when the client uses the responses as they arrive
+ * @since 3.0b-25
+ */
+CERVER_EXPORT void cerver_http_group_set_priority (
+	CerverHttpGroup *group, const u8 urgency, const bool incremental
 );
 
 /**

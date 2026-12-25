@@ -1713,7 +1713,7 @@ static void *server_test_stop_set (void *event_data_ptr) {
 
 	CerverEventData *event_data = (CerverEventData *) event_data_ptr;
 
-	const EventLoopGroup *group = event_data->cerver->event_loops;
+	const EventLoopGroup *group = __atomic_load_n (&event_data->cerver->event_loops, __ATOMIC_SEQ_CST);
 	for (unsigned int idx = 0; group && (idx < group->n_loops); idx++) {
 		EventBackend *backend = group->loops[idx]->backend;
 

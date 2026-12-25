@@ -281,8 +281,9 @@ static void test_request_method (void) {
 	test_check_unsigned_eq (request_test_method (&head, "get"), HTTP2_REQUEST_ERROR_METHOD, NULL);
 	test_check_unsigned_eq (request_test_method (&head, "GETS"), HTTP2_REQUEST_ERROR_METHOD, NULL);
 
-	// a stream is not a tunnel
-	test_check_unsigned_eq (request_test_method (&head, "CONNECT"), HTTP2_REQUEST_ERROR_METHOD, NULL);
+	// what a CONNECT asks for is known when its head ends
+	test_check_unsigned_eq (request_test_method (&head, "CONNECT"), HTTP2_REQUEST_ERROR_NONE, NULL);
+	test_check_unsigned_eq (head.method, REQUEST_METHOD_CONNECT, NULL);
 
 	// what is not a token is not a method
 	test_check_unsigned_eq (request_test_method (&head, "G ET"), HTTP2_REQUEST_ERROR_TARGET, NULL);
@@ -405,6 +406,39 @@ static void test_request_limits (void) {
 
 }
 
+// the CONNECT of a WebSocket is the GET of an upgrade; any other one is a method that is not implemented
+static void test_request_tunnel (void) {
+
+	static const struct { const char *protocol; Http2RequestError error; } cases[] = {
+		{ "websocket", HTTP2_REQUEST_ERROR_NONE },
+		{ "WebSocket", HTTP2_REQUEST_ERROR_NONE },
+		{ "websockets", HTTP2_REQUEST_ERROR_METHOD },
+		{ "connect-udp", HTTP2_REQUEST_ERROR_METHOD },
+		{ NULL, HTTP2_REQUEST_ERROR_METHOD }
+	};
+
+	Http2RequestHead head;
+	http2_request_head_init (&head, &request_test_no_limits);
+
+	for (size_t index = 0; index < (sizeof (cases) / sizeof (cases[0])); index++) {
+		request_test_start (&head, "CONNECT", "/chat", "localhost");
+		if (cases[index].protocol) (void) request_test_add (&head, ":protocol", cases[index].protocol);
+
+		CerverHttpHead parsed;
+		(void) memset (&parsed, 0, sizeof (CerverHttpHead));
+
+		test_check_unsigned_eq (http2_request_head_complete (&head, &parsed), cases[index].error, NULL);
+		test_check_bool_eq (
+			(parsed.flags & CERVER_HTTP_HEAD_UPGRADE) != 0, cases[index].error == HTTP2_REQUEST_ERROR_NONE, NULL
+		);
+
+		if (cases[index].error == HTTP2_REQUEST_ERROR_NONE) test_check_unsigned_eq (parsed.method, REQUEST_METHOD_GET, NULL);
+	}
+
+	http2_request_head_end (&head);
+
+}
+
 // the first error is the one of the head: the fields after it are taken and not kept
 static void test_request_error_stays (void) {
 
@@ -511,6 +545,7 @@ void http2_tests_request (void) {
 	test_run (test_request_fields);
 
 	test_run (test_request_limits);
+	test_run (test_request_tunnel);
 	test_run (test_request_error_stays);
 	test_run (test_request_again);
 

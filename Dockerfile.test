@@ -6,7 +6,7 @@ ARG ZLIB=0
 ARG ORACLE=zlib
 ARG WERROR=1
 
-RUN apt-get update && apt-get install -y libssl-dev libcurl4-openssl-dev zlib1g-dev gdb && apt-get clean
+RUN apt-get update && apt-get install -y libssl-dev libcurl4-openssl-dev zlib1g-dev gdb python3-h2 && apt-get clean
 
 WORKDIR /opt/cerver
 

@@ -176,7 +176,9 @@ CERVER_EXPORT void cerver_http_set_idle_timeout_milliseconds (
  * total and not in each send; each piece of a stream has its own deadline.
  *
  * A response of HTTP/2 shares its connection with others, so once its handler returned it gets the whole time again
- * while its client takes it. While its handler runs the time is a total, as in HTTP/1.1.
+ * while its client takes it. While its handler runs the time is a total, as in HTTP/1.1. One that waited for its turn
+ * while the other ones of its connection were sent gets it again too, at most four times in a row, and only once in the
+ * whole response while its handler runs: a client keeps a thread that writes to it for two of these times at most.
  *
  * @param[in,out] http_cerver the CerverHttp
  * @param[in] send_timeout the milliseconds; the default is 0, that uses the send timeout of the cerver

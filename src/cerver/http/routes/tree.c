@@ -2684,6 +2684,18 @@ static void http_tree_web_socket_json (
 
 }
 
+// the priority of the responses of an endpoint, as the value of their header
+static void http_tree_priority_json (
+	CerverJsonWriter *writer, const HttpEndpoint *endpoint
+) {
+
+	char value[HTTP2_PRIORITY_VALUE_SIZE] = { 0 };
+	(void) http2_priority_write (&endpoint->resolved.priority, value, HTTP2_PRIORITY_VALUE_SIZE);
+
+	http_json_member_string (writer, "priority", value);
+
+}
+
 static void http_tree_endpoint_json (
 	CerverJsonWriter *writer, const HttpEndpoint *endpoint
 ) {
@@ -2698,6 +2710,8 @@ static void http_tree_endpoint_json (
 	http_json_member_boolean (writer, "cors", endpoint->resolved.cors);
 	http_json_member_boolean (writer, "etag", endpoint->resolved.etag);
 	http_json_member_boolean (writer, "compression", endpoint->resolved.compression);
+
+	if (endpoint->resolved.set & HTTP_ROUTE_SETTING_PRIORITY) http_tree_priority_json (writer, endpoint);
 
 	// only the endpoints that are served in one listener have it
 	if (cerver_http_endpoint_is_limited (endpoint)) {

@@ -26,6 +26,7 @@
 
 #include "cerver/events/backend.h"
 #include "cerver/events/events.h"
+#include "cerver/events/turns.h"
 
 #include "cerver/http/core/http.h"
 
@@ -407,6 +408,9 @@ struct EventDispatcher {
 	/** @internal @brief The data of the dispatcher. */
 	void *data;
 
+	/** @internal @brief The threads that run its jobs, 0 when they run in the one of the loop. */
+	unsigned int n_threads;
+
 	/**
 	 * @internal
 	 * @brief Its jobs run inside submit, in the thread of the loop (event_dispatcher_inline ()): what a job writes
@@ -435,10 +439,8 @@ typedef struct EventLane {
 	/** @internal @brief Who runs the jobs of its connections, NULL for a lane that the loop does not have. */
 	EventDispatcher *dispatcher;
 
-	/** @internal @brief The first connection that waits for a place in its dispatcher. */
-	struct HttpConnection *parked_head;
-	/** @internal @brief The last one. */
-	struct HttpConnection *parked_tail;
+	/** @internal @brief The connections whose requests wait for a place in its dispatcher. */
+	EventTurns turns;
 	/** @internal @brief The connections that wait, atomic: the threads of its pool read it to wake the loop up. */
 	unsigned int n_parked;
 
@@ -794,7 +796,7 @@ CERVER_PRIVATE void event_loop_wake (EventLoop *loop);
  * @param[in] lane the lane of the job
  * @threadsafety Safe from any thread.
  */
-CERVER_HIDDEN void event_loop_space (EventLoop *loop, const unsigned int lane);
+CERVER_PRIVATE void event_loop_space (EventLoop *loop, const unsigned int lane);
 
 /**
  * @internal
@@ -813,6 +815,15 @@ CERVER_HIDDEN void event_loop_park (EventLoop *loop, struct HttpConnection *conn
  * @param[in,out] connection the connection
  */
 CERVER_HIDDEN void event_loop_unpark (EventLoop *loop, struct HttpConnection *connection);
+
+/**
+ * @internal
+ * @brief The jobs of a connection that a pool has changed: the requests of it that wait can have another turn.
+ *
+ * @param[in,out] loop the loop
+ * @param[in,out] turn the turn of the connection in the lane of the pool
+ */
+CERVER_HIDDEN void event_loop_turn_update (EventLoop *loop, EventTurn *turn);
 
 /**
  * @internal

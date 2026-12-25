@@ -41,6 +41,9 @@ struct _TlsConnection;
 /** @internal @brief The most bytes that a connection keeps of what follows a paused request. */
 #define HTTP_CONNECTION_PENDING_MAX_SIZE			(1 << 16)
 
+/** @internal @brief The largest buffer that a tunnel keeps while it waits for its client. */
+#define HTTP_CONNECTION_REST_SIZE					(1 << 12)
+
 /**
  * @internal
  * @brief The bytes of its responses that a connection keeps to be sent before the thread of a pool that writes
@@ -50,6 +53,13 @@ struct _TlsConnection;
 
 /** @internal @brief The bytes to be sent that a thread that waited for the client of its connection goes on with. */
 #define HTTP_CONNECTION_OUTPUT_RESUME				(1 << 19)
+
+/**
+ * @internal
+ * @brief The send timeouts that a thread waits for the client of a stream: the two that its loop gives it at most, and
+ * one more, so its loop is always the one that decides.
+ */
+#define HTTP_CONNECTION_STREAM_WAIT_TIMEOUTS		3
 
 /**
  * @internal
@@ -119,7 +129,16 @@ typedef enum HttpConnectionState {
 	 *
 	 * @since 3.0b-24
 	 */
-	HTTP_CONNECTION_STATE_HANDSHAKE			= 10
+	HTTP_CONNECTION_STATE_HANDSHAKE			= 10,
+
+	/**
+	 * @internal
+	 * @brief A stream of HTTP/2 whose handshake of WebSocket ended: its request was answered, and the stream is of its
+	 * WebSocket, a source of the same loop, until it ends.
+	 *
+	 * @since 3.0b-25
+	 */
+	HTTP_CONNECTION_STATE_TUNNEL			= 11
 
 } HttpConnectionState;
 
@@ -192,7 +211,14 @@ typedef enum HttpConnectionOutcome {
 	 * @brief A thread of a pool parsed the bytes of the body that the loop gave it: the loop goes on with what
 	 * the parser said (HttpConnection::parse_result), like after it parses by itself.
 	 */
-	HTTP_CONNECTION_OUTCOME_PARSED			= 7
+	HTTP_CONNECTION_OUTCOME_PARSED			= 7,
+
+	/**
+	 * @internal
+	 * @brief The response of the handshake of a tunnel was sent, and the loop gave the stream to itself: its WebSocket
+	 * starts in the next step of the loop, never while the connection of the stream handles its frames.
+	 */
+	HTTP_CONNECTION_OUTCOME_TUNNEL			= 8
 
 } HttpConnectionOutcome;
 
@@ -291,6 +317,9 @@ typedef enum HttpConnectionOutputKind {
 
 /** @internal @brief The flag of that head that ends its stream: no body follows it. */
 #define HTTP_CONNECTION_HEAD_FLAG_END			0x01
+
+/** @internal @brief The flag of that head that opens a tunnel: the one of a handshake of WebSocket. */
+#define HTTP_CONNECTION_HEAD_FLAG_TUNNEL		0x02
 
 /**
  * @internal
@@ -756,6 +785,10 @@ struct HttpConnection {
 
 	/** @internal @brief The next connection of the list where it is: the parked ones or the recycled ones. */
 	struct HttpConnection *list_next;
+	/** @internal @brief Its turn for a place in a pool, when it does not share the one of its connection of HTTP/2. */
+	EventTurn turn;
+	/** @internal @brief The turn where its job is counted while a pool has it, NULL without one. */
+	EventTurn *job_turn;
 
 	/** @internal @brief The connection is one of the ones that its loop owns. */
 	bool attached;
@@ -863,15 +896,70 @@ CERVER_HIDDEN void http_connection_timeout (HttpConnection *connection);
  * @internal
  * @brief The request of a connection was matched with an endpoint: its request timeout counts from the start of the
  * request with the one of the endpoint, and its response has the send timeout of the endpoint; the ones that the
- * endpoint and its groups did not set stay the ones of the cerver.
+ * endpoint and its groups did not set stay the ones of the cerver. The one of a stream also has the priority of the
+ * endpoint.
  *
  * @param[in,out] connection the connection, in its loop, before any byte of the response was sent
  * @param[in] endpoint the endpoint, with its resolved settings
  * @since 3.0b-14
  */
-CERVER_HIDDEN void http_connection_endpoint_timeouts (
+CERVER_HIDDEN void http_connection_endpoint_settings (
 	HttpConnection *connection, const struct _HttpEndpoint *endpoint
 );
+
+/**
+ * @internal
+ * @brief Takes the bytes that arrived for the WebSocket of a stream, whose client gets their window back.
+ *
+ * @param[in,out] stream the stream, in #HTTP_CONNECTION_STATE_TUNNEL
+ * @param[out] bytes the bytes, valid until the next call
+ * @return how many
+ */
+CERVER_HIDDEN size_t http_connection_tunnel_take (HttpConnection *stream, const char **bytes);
+
+/**
+ * @internal
+ * @brief The WebSocket of a stream read everything that arrived: the large buffers of what it read are released.
+ *
+ * @param[in,out] stream the stream, in #HTTP_CONNECTION_STATE_TUNNEL, without bytes that wait
+ */
+CERVER_HIDDEN void http_connection_tunnel_rest (HttpConnection *stream);
+
+/**
+ * @internal
+ * @brief The WebSocket of a stream left it: the stream ends, with a reset when it did not end its writes.
+ *
+ * @param[in,out] stream the stream, in #HTTP_CONNECTION_STATE_TUNNEL
+ */
+CERVER_HIDDEN void http_connection_tunnel_end (HttpConnection *stream);
+
+/**
+ * @internal
+ * @brief The turn of a request for a place in the pool of its lane: the streams of a connection of HTTP/2 share one in
+ * each lane, unless the settings of the cerver give each one of them the whole pool.
+ *
+ * @param[in,out] connection the connection, or the stream, with its lane
+ * @return the turn
+ */
+CERVER_HIDDEN EventTurn *http_connection_turn (HttpConnection *connection);
+
+/**
+ * @internal
+ * @brief The urgency of a request, that orders the ones of the same connection that wait for a place in a pool.
+ *
+ * @param[in] connection the connection, or the stream
+ * @return the urgency, lower goes first
+ */
+CERVER_HIDDEN u8 http_connection_urgency (const HttpConnection *connection);
+
+/**
+ * @internal
+ * @brief The thread that ran the job of a request left it: the job is not counted anymore. Nothing is done for one that
+ * is not counted.
+ *
+ * @param[in,out] connection the connection, in its loop
+ */
+CERVER_HIDDEN void http_connection_job_returned (HttpConnection *connection);
 
 /**
  * @internal

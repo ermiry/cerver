@@ -171,7 +171,7 @@ puede ocupar varias.
 | **LO** | por definir | La optimización: lo que L4 y L5 dejaron para medir, y la decisión de la implementación de máximo rendimiento | L5.3 |
 | **L6a** | 3.0b-17 | SHA-1, SHA-256 y base64 propios, hecha (§4.6) | L0.2 |
 | **L6b** | 3.0b-18 | Inflate, deflate y gzip propios, hecha (§4.6) | L0.2 |
-| **L7** | L7a, 3.0b-22, hecha, con sus arreglos en la 3.0b-23 (§4.7); L7b y L7c, las siguientes | HPACK y HTTP/2 | L4, L5 |
+| **L7** | L7a, 3.0b-22, hecha, con sus arreglos en la 3.0b-23; L7b, 3.0b-25, hecha (§4.7); L7c, la siguiente | HPACK y HTTP/2 | L4, L5 |
 | **L8** | L8a, 3.0b-24, hecha (§4.8); L8b, la siguiente | TLS con el proveedor, sobre el ring | L4, LO |
 | **L9** | 3.0b-21 | WebSocket sobre el I/O nuevo, hecha (§4.9) | L4, L5 |
 | **Release** | → 3.0 | §2 | 2.1 en `master` |
@@ -1013,8 +1013,19 @@ contestar 500.
   mueve el reloj del loop; las pruebas de los eventos y errores de un cerver, y las de memoria de una petición.
 - `scheduled.yml` corre `test/http2/run.sh`.
 
-**Lo que queda:** L7b, las prioridades de RFC 9218, WebSocket sobre un stream (RFC 8441) y la cuota del pool por
-conexión; L7c, el cliente de HTTP/2. HTTP/2 sobre TLS llegó con L8a.
+**Entregado en la 3.0b-25 (L7b), las prioridades, los WebSockets de un stream y la parte del pool:**
+
+- Las respuestas de una conexión salen por su prioridad (RFC 9218): el header `priority`, los frames PRIORITY_UPDATE y
+  lo que decidan el endpoint, su grupo o la respuesta. Una conexión sin ninguna señal conserva los turnos de un frame.
+- Un WebSocket también es un stream (RFC 8441), con los mismos handlers y ajustes. Lo que el WebSocket hacía con su
+  socket pasa por una tabla de operaciones (`websockets/transport.h`), y un stream es la otra implementación.
+- Las conexiones que esperan un lugar en un pool toman turnos, y la que ya tiene su parte de los hilos
+  (`Http2Settings::pool_share`, la mitad por default) va después de las demás.
+- Una respuesta que espera su turno tiene otra vez su send timeout, con un tope; la que no sale se resetea con `CANCEL`.
+- Las pruebas: `priority.c`, `scheduler.c`, `tunnel.c` y `events/turns.c`; el fuzzer `priority`, y el de conexiones con
+  túneles; autobahn sobre HTTP/2, 517 de 517; y un cliente ajeno, el `h2` de Python.
+
+**Lo que queda:** L7c, el cliente de HTTP/2. HTTP/2 sobre TLS llegó con L8a.
 
 ### 4.8 L8 — TLS
 

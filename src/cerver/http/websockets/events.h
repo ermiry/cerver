@@ -76,6 +76,8 @@ typedef struct CerverHttpWebSocketEvents {
 	CerverHttpWebSocketBatch running;
 	/** @internal @brief A job has the connection: no other one is given and nothing is read, only of the loop. */
 	bool job_running;
+	/** @internal @brief The turn of the connection of HTTP/2 that counts the job, NULL without it; only of the loop. */
+	struct EventTurn *job_turn;
 	/** @internal @brief The job that runs gives on_error () and on_close (), after its events. */
 	bool last;
 

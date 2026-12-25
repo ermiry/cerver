@@ -39,6 +39,8 @@ void http_route_settings_limits_init (HttpRouteSettings *settings) {
 	settings->request_timeout = 0;
 	settings->send_timeout = 0;
 
+	http2_priority_init (&settings->priority);
+
 	settings->origins = NULL;
 
 	http_route_jwt_init (&settings->jwt);
@@ -108,6 +110,8 @@ void http_route_settings_limits_inherit (
 
 	if (missing & HTTP_ROUTE_SETTING_SEND_TIMEOUT) resolved->send_timeout = source->send_timeout;
 
+	if (missing & HTTP_ROUTE_SETTING_PRIORITY) resolved->priority = source->priority;
+
 	if (missing & HTTP_ROUTE_SETTING_ORIGINS) resolved->origins = source->origins;
 
 	http_route_jwt_inherit (&resolved->jwt, &source->jwt);
@@ -139,6 +143,19 @@ static void http_route_settings_set_send_timeout (HttpRouteSettings *settings, c
 
 	settings->send_timeout = timeout;
 	settings->set |= HTTP_ROUTE_SETTING_SEND_TIMEOUT;
+
+}
+
+// an urgency out of its range changes nothing
+static void http_route_settings_set_priority (
+	HttpRouteSettings *settings, const u8 urgency, const bool incremental
+) {
+
+	if (urgency < HTTP2_PRIORITY_URGENCIES) {
+		settings->priority.urgency = urgency;
+		settings->priority.incremental = incremental;
+		settings->set |= HTTP_ROUTE_SETTING_PRIORITY;
+	}
 
 }
 
@@ -253,6 +270,14 @@ void cerver_http_endpoint_set_send_timeout_milliseconds (
 ) {
 
 	if (endpoint) http_route_settings_set_send_timeout (&endpoint->settings, send_timeout);
+
+}
+
+void cerver_http_endpoint_set_priority (
+	CerverHttpEndpoint *endpoint, const u8 urgency, const bool incremental
+) {
+
+	if (endpoint) http_route_settings_set_priority (&endpoint->settings, urgency, incremental);
 
 }
 
@@ -374,6 +399,14 @@ void cerver_http_group_set_send_timeout_milliseconds (
 ) {
 
 	if (group) http_route_settings_set_send_timeout (&group->settings, send_timeout);
+
+}
+
+void cerver_http_group_set_priority (
+	CerverHttpGroup *group, const u8 urgency, const bool incremental
+) {
+
+	if (group) http_route_settings_set_priority (&group->settings, urgency, incremental);
 
 }
 

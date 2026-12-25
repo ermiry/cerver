@@ -307,6 +307,8 @@ static void http_receive_init (HttpReceive *http_receive) {
 
 		http_receive->connection = NULL;
 		http_receive->multiplexed = false;
+		http_receive->tunnel = false;
+		http_receive->tunnel_exceeds = false;
 
 		http_receive->n_requests = 0;
 
@@ -1924,6 +1926,34 @@ static bool http_receive_handle_static_authenticate (
 	HttpReceive *http_receive, HttpRequest *request
 );
 
+// the request of a tunnel only goes on to the endpoint of a WebSocket, or to the redirect of its path: no other method
+// of the application runs for it, because its answer could tell the client that the tunnel is open
+// returns true when it was rejected
+static bool http_receive_tunnel_rejected (HttpReceive *http_receive) {
+
+	HttpResponse *response = NULL;
+
+	switch (http_receive->dispatch) {
+		case HTTP_RECEIVE_DISPATCH_ENDPOINT:
+			if (!http_endpoint_is_web_socket (http_receive->endpoint)) response = not_implemented_error;
+			break;
+
+		case HTTP_RECEIVE_DISPATCH_REDIRECT: break;
+
+		case HTTP_RECEIVE_DISPATCH_NOT_FOUND:
+		case HTTP_RECEIVE_DISPATCH_CATCH_ALL:
+			response = not_found_error;
+			break;
+
+		default: response = not_implemented_error; break;
+	}
+
+	if (response) (void) http_receive_reject (http_receive, response, HTTP_RECEIVE_STATUS_REJECTED);
+
+	return response != NULL;
+
+}
+
 // the first part of the complete headers, only CPU: the method, the request's id and its client,
 // the route that answers it and the limit of its body
 // returns 0 on success, 1 if the request was rejected
@@ -1984,6 +2014,8 @@ static int http_receive_headers_select (HttpReceive *http_receive, const CerverH
 
 	const HttpEndpoint *endpoint = http_receive->endpoint;
 
+	if (http_receive->tunnel && http_receive_tunnel_rejected (http_receive)) return 1;
+
 	// it does not wait for the body of an authentication that needs it, nor for a thread of a pool
 	if (
 		endpoint && http_route_settings_ask_certificate (&endpoint->resolved)
@@ -1992,12 +2024,12 @@ static int http_receive_headers_select (HttpReceive *http_receive, const CerverH
 		return 1;
 	}
 
-	// an endpoint can have its own body limit, and its own request and send timeouts
+	// an endpoint can have its own body limit, its own request and send timeouts and its own priority
 	http_receive->max_body_size = (endpoint && endpoint->resolved.max_body_size) ?
 		endpoint->resolved.max_body_size : http_cerver->max_body_size;
 
 	if (endpoint && http_receive->connection) {
-		http_connection_endpoint_timeouts (http_receive->connection, endpoint);
+		http_connection_endpoint_settings (http_receive->connection, endpoint);
 	}
 
 	if (http_receive_body_too_large (http_receive, parser)) {

@@ -27,6 +27,7 @@
 // - a client is only once in a lobby, and only in one lobby
 // - the owner that leaves gives the lobby to the next player, the last one destroys it
 // - a reference keeps a lobby that was torn down until it is released
+// - the action of a player that leaves can end the lobby
 // - the players that stop sending leave the lobby, the last one empties it
 // - the summary of a lobby has its players, its owner and its settings
 // - the players of a lobby with an id are added to a scoreboard
@@ -292,6 +293,46 @@ static void test_lobbies_owner (void) {
 
 }
 
+static void lobbies_leave_teardown (void *lobby_player_ptr) {
+
+	const LobbyPlayer *lobby_player = (const LobbyPlayer *) lobby_player_ptr;
+	test_check_unsigned_eq (lobby_teardown (NULL, lobby_player->lobby), 0, NULL);
+
+	test_counter_add (&leave_callbacks);
+
+}
+
+// the action of a player that leaves ends the lobby, that releases all its players
+static void test_lobbies_leave_teardown (void) {
+
+	Cerver *cerver = lobbies_cerver_create ();
+	GameType *game_type = lobbies_game_type ();
+	game_type_set_on_lobby_leave (game_type, lobbies_leave_teardown);
+
+	Client *clients[LOBBIES_CLIENTS] = { NULL };
+	lobbies_clients_create (clients, LOBBIES_CLIENTS);
+
+	Lobby *lobby = lobby_create (cerver, clients[0], true, NULL, LOBBIES_CLIENTS);
+	test_check_ptr (lobby);
+	lobby->game_type = game_type;
+	test_check_unsigned_eq (lobby_join (cerver, clients[1], lobby), 0, NULL);
+
+	(void) lobby_reference (lobby);
+
+	test_check_unsigned_eq (lobby_leave (cerver, lobby, lobby->owner), 0, NULL);
+	test_check_bool_eq (lobby->ended, true, NULL);
+	test_check_unsigned_eq (lobby->n_current_players, 0, NULL);
+	test_check_null_ptr (lobby->owner);
+	test_check_unsigned_eq (leave_callbacks, 1, NULL);
+	test_check_unsigned_eq (lobby_destroy_events, 1, NULL);
+
+	lobby_release (lobby);
+
+	lobbies_clients_delete (clients, LOBBIES_CLIENTS);
+	lobbies_cerver_delete (cerver, game_type);
+
+}
+
 // the players that stop sending leave the lobby, the last one empties it
 static void test_lobbies_timeouts (void) {
 
@@ -422,6 +463,7 @@ void game_tests_lobbies (void) {
 	test_run (test_lobbies_max_players);
 	test_run (test_lobbies_duplicated_players);
 	test_run (test_lobbies_owner);
+	test_run (test_lobbies_leave_teardown);
 	test_run (test_lobbies_timeouts);
 	test_run (test_lobbies_summary);
 

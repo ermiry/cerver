@@ -19,6 +19,7 @@
 #include "cerver/config.h"
 
 #include "cerver/http/core/context.h"
+#include "cerver/http/http2/priority.h"
 #include "cerver/http/requests/method.h"
 #include "cerver/http/routes/middleware.h"
 #include "cerver/http/routes/route.h"
@@ -152,6 +153,12 @@ struct HttpPool;
  * @since 3.0b-24
  */
 #define HTTP_ROUTE_SETTING_CLIENT_CERTIFICATE		(1 << 23)
+/**
+ * @brief The priority of the responses was set.
+ *
+ * @since 3.0b-25
+ */
+#define HTTP_ROUTE_SETTING_PRIORITY					(1 << 24)
 
 /**
  * @brief The public key of the JWT was set.
@@ -335,6 +342,12 @@ struct _HttpRouteSettings {
 	 * @since 3.0b-14
 	 */
 	u64 send_timeout;
+	/**
+	 * @brief The priority of the responses in a connection of HTTP/2, only when it was set.
+	 *
+	 * @since 3.0b-25
+	 */
+	Http2Priority priority;
 
 	/**
 	 * @brief The origins of the CORS and of the Origin check of WebSocket, instead of the whitelist of the cerver;

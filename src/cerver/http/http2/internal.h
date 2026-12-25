@@ -18,10 +18,14 @@
 
 #include "cerver/config.h"
 
+#include "cerver/events/internal.h"
+
 #include "cerver/http/http2/frame.h"
 #include "cerver/http/http2/headers.h"
 #include "cerver/http/http2/hpack.h"
 #include "cerver/http/http2/http2.h"
+#include "cerver/http/http2/priority.h"
+#include "cerver/http/http2/scheduler.h"
 #include "cerver/http/http2/stream.h"
 #include "cerver/http/parser/parser.h"
 
@@ -256,7 +260,7 @@ typedef enum Http2RequestError {
 	/** @internal @brief The host is not the one of the authority: the stream is reset with PROTOCOL_ERROR. */
 	HTTP2_REQUEST_ERROR_HOST			= 3,
 
-	/** @internal @brief The method is a token that cerver does not implement, or CONNECT: answered with 501. */
+	/** @internal @brief The method is a token that cerver does not implement, or a CONNECT that does not ask for a WebSocket: answered with 501. */
 	HTTP2_REQUEST_ERROR_METHOD			= 4,
 
 	/** @internal @brief The path is longer than the limit of the request target: answered with 414. */
@@ -318,6 +322,9 @@ typedef struct Http2RequestHead {
 	/** @internal @brief The method, a value of #REQUEST_METHOD_MAP, and whether it was found. */
 	unsigned int method;
 	bool has_method;
+
+	/** @internal @brief Its :protocol is websocket: its CONNECT asks for a tunnel (RFC 8441). */
+	bool tunnel;
 
 	/** @internal @brief The path, the authority and the host, in the bytes. */
 	CerverHttpSpan path;
@@ -441,6 +448,30 @@ CERVER_PRIVATE Http2PrefaceMatch http2_preface_match (
 /** @internal @brief The window of a connection that a cerver announces when it starts, so it does not limit the uploads. */
 #define HTTP2_CONNECTION_WINDOW					(1 << 20)
 
+/** @internal @brief The PRIORITY_UPDATE frames of streams that are not open yet that a connection remembers, the last ones. */
+#define HTTP2_CONNECTION_UPDATES				(1 << 5)
+
+/** @internal @brief What the application says of the priority of a response: it is used instead of what its client asked for. */
+typedef struct Http2PriorityOverride {
+
+	/** @internal @brief The values of the members that were set. */
+	Http2Priority priority;
+	/** @internal @brief The members that were set. */
+	bool urgency;
+	bool incremental;
+
+} Http2PriorityOverride;
+
+/** @internal @brief The PRIORITY_UPDATE frame of a stream that is not open yet. */
+typedef struct Http2PriorityUpdate {
+
+	/** @internal @brief The stream. */
+	u32 stream_id;
+	/** @internal @brief The priority that its client asked for. */
+	Http2Priority priority;
+
+} Http2PriorityUpdate;
+
 /** @internal @brief Streams in the order in which they entered; a zeroed one is empty. A stream is in one list at most. */
 typedef struct Http2StreamList {
 
@@ -462,6 +493,24 @@ typedef struct Http2ResponseLength {
 	u64 left;
 
 } Http2ResponseLength;
+
+struct CerverHttpWebSocket;
+
+/** @internal @brief What the WebSocket of a stream asked of it, only of its loop; a zeroed one has no WebSocket. */
+typedef struct Http2Tunnel {
+
+	/** @internal @brief The WebSocket, NULL before it starts and once it left its stream. */
+	struct CerverHttpWebSocket *web_socket;
+
+	/** @internal @brief It asked for a read. */
+	bool reads;
+
+	/** @internal @brief The bytes that it sends, that are of the WebSocket, NULL without them, and the ones that are in frames. */
+	const char *data;
+	size_t length;
+	size_t taken;
+
+} Http2Tunnel;
 
 /**
  * @internal
@@ -493,14 +542,37 @@ typedef struct Http2Stream {
 	/** @internal @brief The bytes of DATA of its response that are in frames, and the ones that were when its deadline was armed. */
 	u64 framed;
 	u64 framed_armed;
+	/** @internal @brief The ones of the whole connection when its deadline was armed. */
+	u64 framed_connection;
+	/** @internal @brief The deadlines in a row that it got only because the other streams of its connection had the turns. */
+	unsigned int yielded;
 
-	/** @internal @brief The list where it is (the streams that can send, or the ones that wait for a window), NULL in none. */
+	/**
+	 * @internal
+	 * @brief Its place between the streams that send. A stream with something to send is in one place: between the
+	 * ones that send, between the ones that wait for a file of its connection to leave, or in the list of the ones
+	 * that wait for a window. http2_stream_output_remove () takes it from the one where it is.
+	 */
+	Http2ScheduleEntry schedule;
+	/** @internal @brief It waits for a file of its connection to leave: its entry is in Http2Connection::files. */
+	bool files_waits;
+	/** @internal @brief The priority that its client asked for, and what the application says instead. */
+	Http2Priority client_priority;
+	Http2PriorityOverride priority_override;
+
+	/** @internal @brief The list where it is, the one of the streams that wait for a window; NULL in none. */
 	Http2StreamList *list;
 	struct Http2Stream *list_next;
 	struct Http2Stream *list_previous;
 
 	/** @internal @brief Its client ended it: its request is complete. */
 	bool request_ended;
+
+	/** @internal @brief Its request asked for a WebSocket: its DATA frames are never the body of a request. */
+	bool tunnels;
+	/** @internal @brief It has one of the places of the WebSockets of its connection, until its memory goes back. */
+	bool tunnel_counted;
+	Http2Tunnel tunnel;
 
 	/** @internal @brief Its request said the length of its body, and the bytes of it that did not arrive yet. */
 	bool body_known;
@@ -640,25 +712,6 @@ typedef enum Http2OutputExpired {
 	HTTP2_OUTPUT_EXPIRED_REARM			= 1
 
 } Http2OutputExpired;
-
-/**
- * @internal
- * @brief The deadline to send of a stream starts: its progress counts from here.
- *
- * @param[in,out] stream the stream
- */
-CERVER_PRIVATE void http2_output_deadline_armed (Http2Stream *stream);
-
-/**
- * @internal
- * @brief Decides what happens with a stream whose deadline to send ended: it gets another one only with its
- * window and the one of its connection open and #HTTP2_OUTPUT_PROGRESS_BYTES of DATA in frames since it was armed.
- *
- * @param[in] stream the stream
- * @param[in] connection_window the window of its connection
- * @return what happens with the stream
- */
-CERVER_PRIVATE Http2OutputExpired http2_output_deadline_expired (const Http2Stream *stream, const i64 connection_window);
 
 /**
  * @internal
@@ -806,6 +859,8 @@ typedef struct Http2Connection {
 	u32 last_stream_id;
 	/** @internal @brief The streams that count against the limit of concurrent ones. */
 	unsigned int n_streams;
+	/** @internal @brief The ones that asked for a WebSocket and got one of its places. */
+	unsigned int n_tunnels;
 	/** @internal @brief The streams that it opened since it started: each one is a request of the connection. */
 	size_t n_requests;
 
@@ -830,9 +885,30 @@ typedef struct Http2Connection {
 	/** @internal @brief The head of the request of the block that was decoded last, used again for each block. */
 	Http2RequestHead head;
 
-	/** @internal @brief The streams that have something to send, and the ones that wait for a window. */
-	Http2StreamList ready;
+	/** @internal @brief The bytes of DATA of all its streams that are in frames. */
+	u64 framed;
+	/** @internal @brief The streams that have something to send, by their priorities. */
+	Http2Scheduler ready;
+	/** @internal @brief The ones whose next part is a file, while the output of the carrier has all the files that it takes. */
+	Http2Scheduler files;
+	/** @internal @brief The ones that wait for a window. */
 	Http2StreamList blocked;
+
+	/**
+	 * @internal
+	 * @brief The turns of its streams for a place in each pool, only of a cerver whose connections of HTTP/2 have a
+	 * part of it (Http2Settings::pool_share).
+	 */
+	EventTurn turns[EVENT_LOOP_LANES_SIZE];
+
+	/** @internal @brief Its client sent a priority: the streams of one that never does take turns. */
+	bool prioritized;
+	/** @internal @brief The priority of the header block that is being decoded, and whether the block has one. */
+	Http2Priority block_priority;
+	bool block_prioritized;
+	/** @internal @brief The last priorities of streams that are not open yet, in the order in which they came. */
+	Http2PriorityUpdate updates[HTTP2_CONNECTION_UPDATES];
+	unsigned int n_updates;
 
 	/** @internal @brief What is counted of its client against the known attacks. */
 	Http2Abuse abuse;
@@ -856,6 +932,36 @@ typedef struct Http2Connection {
 	bool failed;
 
 } Http2Connection;
+
+/**
+ * @internal
+ * @brief The deadline to send of a stream starts: its progress counts from here.
+ *
+ * @param[in] connection the connection
+ * @param[in,out] stream the stream
+ */
+CERVER_PRIVATE void http2_output_deadline_armed (const Http2Connection *connection, Http2Stream *stream);
+
+/** @internal @brief The most deadlines in a row that a stream gets while the other ones of its connection have the turns. */
+#define HTTP2_OUTPUT_YIELDED_LIMIT				4
+
+/** @internal @brief The ones that it gets in its whole response while a thread writes it: its client never keeps it longer. */
+#define HTTP2_OUTPUT_YIELDED_THREAD_LIMIT		1
+
+/**
+ * @internal
+ * @brief Decides what happens with a stream whose deadline to send ended. It gets another one only with its window
+ * and the one of its connection open, and with #HTTP2_OUTPUT_PROGRESS_BYTES of DATA in frames since it was armed:
+ * its own ones, or the ones of the other streams of its connection while it waits for its turn, a few times in a row.
+ *
+ * @param[in] connection the connection
+ * @param[in,out] stream the stream, that counts the deadlines that it got without a turn
+ * @param[in] thread a thread can wait for the stream: its own bytes do not give it another deadline
+ * @return what happens with the stream
+ */
+CERVER_PRIVATE Http2OutputExpired http2_output_deadline_expired (
+	const Http2Connection *connection, Http2Stream *stream, const bool thread
+);
 
 /**
  * @internal
@@ -1104,6 +1210,15 @@ CERVER_HIDDEN void http2_stream_reset_send (Http2Connection *connection, Http2St
 
 /**
  * @internal
+ * @brief Cancels a stream whose response was not taken in its send timeout: it is not an error of the cerver.
+ *
+ * @param[in,out] connection the connection
+ * @param[in,out] stream the stream
+ */
+CERVER_HIDDEN void http2_stream_timeout_send (Http2Connection *connection, Http2Stream *stream);
+
+/**
+ * @internal
  * @brief Bytes of the body of the request of a stream left the buffers of its connection (its receive took
  * them): its client can send as many again, with a WINDOW_UPDATE frame once they are enough.
  *
@@ -1154,6 +1269,102 @@ CERVER_HIDDEN void http2_connection_windows_resume (Http2Connection *connection)
  * @param[in,out] stream the stream
  */
 CERVER_HIDDEN void http2_stream_output_ready (Http2Connection *connection, Http2Stream *stream);
+
+/**
+ * @internal
+ * @brief Puts a stream between the ones that send, from wherever it waited; one that is already there keeps its turn.
+ *
+ * @param[in,out] connection the connection
+ * @param[in,out] stream the stream
+ */
+CERVER_HIDDEN void http2_stream_output_schedule (Http2Connection *connection, Http2Stream *stream);
+
+/**
+ * @internal
+ * @brief Takes a stream from the only place where its output waits; nothing happens when it is in none.
+ *
+ * @param[in,out] connection the connection
+ * @param[in,out] stream the stream
+ */
+CERVER_HIDDEN void http2_stream_output_remove (Http2Connection *connection, Http2Stream *stream);
+
+/**
+ * @internal
+ * @brief The transport of a WebSocket that is a stream of a connection of HTTP/2: CerverHttpWebSocket::tunnel is its
+ * stream. It has no operation in a backend: what its connection reads and sends is told in the next turn of the WebSocket.
+ *
+ * @return the transport, never NULL
+ */
+CERVER_HIDDEN const struct CerverHttpWebSocketTransport *http2_tunnel_transport (void);
+
+/**
+ * @internal
+ * @brief The bytes that the WebSocket of a stream sends and that are not in frames yet.
+ *
+ * @param[in] stream the stream, with its WebSocket
+ * @param[out] available how many
+ * @return the bytes, NULL without them
+ */
+CERVER_HIDDEN const char *http2_tunnel_bytes (const Http2Stream *stream, size_t *available);
+
+/**
+ * @internal
+ * @brief Some of those bytes are in a frame of the connection. The WebSocket is told in its next turn when they all are.
+ *
+ * @param[in,out] stream the stream
+ * @param[in] bytes how many
+ */
+CERVER_HIDDEN void http2_tunnel_taken (Http2Stream *stream, const size_t bytes);
+
+/**
+ * @internal
+ * @brief Something came for the WebSocket of a stream: bytes, the end of its client or a reset. It sees it in its
+ * next turn, never while its connection reads its frames; nothing is done before the WebSocket starts.
+ *
+ * @param[in,out] stream the stream
+ */
+CERVER_HIDDEN void http2_tunnel_received (Http2Stream *stream);
+
+/**
+ * @internal
+ * @brief The turn that the streams of a connection share for a place in a pool.
+ *
+ * @param[in,out] connection the connection
+ * @param[in] lane the lane of the pool in its loop
+ * @return the turn, NULL when each stream has its own
+ */
+CERVER_HIDDEN EventTurn *http2_connection_turn (Http2Connection *connection, const unsigned int lane);
+
+/**
+ * @internal
+ * @brief The frame of a file left the output of the carrier: the streams that waited for its place go on when their
+ * connection is settled.
+ *
+ * @param[in,out] connection the connection
+ */
+CERVER_HIDDEN void http2_connection_file_left (Http2Connection *connection);
+
+/**
+ * @internal
+ * @brief Decides the priority of a stream again: each member is the one that the application set, then the one that
+ * its client asked for. The streams of a client that never sent a priority take turns.
+ *
+ * @param[in,out] connection the connection
+ * @param[in,out] stream the stream
+ */
+CERVER_HIDDEN void http2_stream_priority_apply (Http2Connection *connection, Http2Stream *stream);
+
+/**
+ * @internal
+ * @brief The request of a stream has its endpoint: the priority that its responses have is used from now on.
+ *
+ * @param[in,out] connection the connection
+ * @param[in,out] stream the stream
+ * @param[in] priority the priority of the endpoint
+ */
+CERVER_HIDDEN void http2_stream_priority_route (
+	Http2Connection *connection, Http2Stream *stream, const Http2Priority *priority
+);
 
 /**
  * @internal

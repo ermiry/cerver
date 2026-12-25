@@ -361,8 +361,8 @@ CERVER_EXPORT u8 cerver_http_context_defer (CerverHttpContext *context);
  * @retval 0 the request was completed; when its handler has not returned yet, it ends when it does
  * @retval 1 a NULL context, or a request whose response is not deferred or that was already completed; also a
  * request that waits for the verdict of its authentication (cerver_http_context_authentication_complete ()), and
- * one that its event loop gave up on (cerver_http_context_defer ()), that ends now: what was written for it is not
- * sent
+ * one that its event loop gave up on (cerver_http_context_defer ()) or, in HTTP/2, whose client left or whose response
+ * could not be kept without memory, that ends now: what was written for it is not sent
  * @threadsafety Any thread, also the handler of the request before it returns; one call for each deferred response.
  * A response is written by one thread at a time.
  * @since 3.0b-13

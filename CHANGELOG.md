@@ -1,34 +1,62 @@
-## General
-- Added the suppressions of the TLS copies for the analyzer
-- Updated the roadmap and the CLAUDE.md to the 3.0b-24
-- Added the changes of this 3.0b-24 to the incompatibilities
-
 ## Core
-- Added an interface of TLS to the crypto provider of cerver
-- Added the blocks of the records that a TLS reads & writes
-- Added the sessions of TLS with OpenSSL as their provider
-- Added the TLS settings of each cerver & all of its listeners
-- Validating the TLS of every cerver before it starts listening
+- Removing the player of each connection thread that ended
+- Changing the connections of a client with the game's lock
+- Finding the client's connections with the mutex of their list
+- Receiving in every one of the polls without waiting for data
+
+## Game
+- Changing the poll of the players after handling their buffer
+- Ending the check of the timeouts when a lobby has ended
+- Ending the lobbies also with the lock of their game cervers
+- Answering with an error when the action ended their lobby
+
+## Events
+- Giving the places of a pool to its connections in their turns
+
+## HTTP/2
+- Checking all the fields of the responses of HTTP/2 servers
+- Added the priorities of the HTTP/2 streams from RFC 9218
+- Added the scheduler of the HTTP/2 streams with a priority
+- Sending the responses of a connection with their priorities
+- Handling the PRIORITY_UPDATE frames that a client sends
+- Giving more time to the responses that wait for their turns
+- Taking every CONNECT request that asks for a WebSocket
+- Sending the settings of the priorities and of all the tunnels
+
+## WebSockets
+- Added the transport of the connections and their methods
+- Added the WebSockets that have a stream of a connection
 
 ## HTTP
-- Counting the zeros of a file that was cut short in its frames
-- Added the steps of a TLS to the transports of connections
-- Handling the TLS of web connections in all the event loops
-- Running WebSockets over TLS in their loops without waits
-- Added what the TLS of a connection knows to its requests
-- Rejecting the early data & the misdirected requests of TLS
-- Added the client certificates to the routes and their groups
-- Added a redirect to https for the listeners without any TLS
-- Added the Strict-Transport-Security of the TLS responses
+- Added a priority to the endpoints and to all of their groups
+- Added a method that sets the priority of a single response
+- Telling the deferred requests that the clients had left them
+
+## Examples
+- Added an echo WebSocket to the web example of HTTP/2
 
 ## Tests
-- Added the certificates & raw clients used by the TLS tests
-- Added the unit tests of all TLS blocks, settings & contexts
-- Added the tests of TLS sessions with OpenSSL as its peer
-- Added the tests of TLS reloads for cervers & their listeners
-- Added the faults tests of the memory & files that TLS uses
-- Added a test of the sources that wake a loop that is awake
-- Added the tests of HTTP/1.1, HTTP/2 & WebSockets in TLS
-- Added the tests of listeners with TLS contexts of their own
-- Added the fuzzers of TLS & HTTP over TLS & their corpus
-- Running the autobahn cases over wss in the scheduled CIs
+- Added the tests of the last player that leaves its own lobby
+- Added the tests of the polls that receive the lobby players
+- Added the tests of players that end with their own threads
+- Added the tests of the lobbies that end with a slow update
+- Added the tests of the lobbies that end inside their actions
+- Added the test of connections that end while others come
+- Added the test of the players that come back to a poll slot
+- Added more tests of the fields in the responses of HTTP/2
+- Added the unit tests of the priorities and of their scheduler
+- Added all the tests of the WebSockets that are in a stream
+- Added the tests of the priorities inside the HTTP/2 cervers
+- Added all the tests of the deadlines and turns with a clock
+- Changing the tests to read all the event loops with atomics
+- Waiting for the client and its place in the WebSocket faults
+- Running the h2 client in Python with its WebSocket stream
+- Running the WebSocket conformance suite in HTTP/2 also
+
+## Fuzz
+- Added a fuzzer of the values of the HTTP/2 priority header
+- Opening also WebSockets in the fuzzer of the connections
+
+## General
+- Updated the roadmap and the CLAUDE.md to the 3.0b-25
+- Added the changes of this 3.0b-25 to the incompatibilities

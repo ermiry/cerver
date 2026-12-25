@@ -647,93 +647,77 @@ static void event_loop_idle_evict (EventLoop *loop) {
 
 void event_loop_park (EventLoop *loop, struct HttpConnection *connection) {
 
-	EventLane *lane = &loop->lanes[connection->lane];
-
 	connection->parked = true;
-	connection->list_next = NULL;
 
-	if (lane->parked_tail) lane->parked_tail->list_next = connection;
-	else lane->parked_head = connection;
-
-	lane->parked_tail = connection;
+	event_turns_add (&loop->lanes[connection->lane].turns, http_connection_turn (connection), connection);
 
 	event_loop_parked_add (loop, connection->lane);
-
-}
-
-// a connection that found no place when its turn came goes back to the front, it keeps its turn
-static void event_loop_park_front (EventLoop *loop, HttpConnection *connection) {
-
-	EventLane *lane = &loop->lanes[connection->lane];
-
-	connection->parked = true;
-	connection->list_next = lane->parked_head;
-
-	lane->parked_head = connection;
-	if (!lane->parked_tail) lane->parked_tail = connection;
-
-	event_loop_parked_add (loop, connection->lane);
-
-}
-
-// takes the connection out of the parked ones of its lane, returns whether it was there
-static bool event_loop_lane_remove (EventLane *lane, const HttpConnection *connection) {
-
-	HttpConnection *previous = NULL;
-	HttpConnection *current = lane->parked_head;
-	while (current && (current != connection)) {
-		previous = current;
-		current = current->list_next;
-	}
-
-	if (current) {
-		if (previous) previous->list_next = connection->list_next;
-		else lane->parked_head = connection->list_next;
-
-		if (lane->parked_tail == connection) lane->parked_tail = previous;
-	}
-
-	return current != NULL;
 
 }
 
 void event_loop_unpark (EventLoop *loop, struct HttpConnection *connection) {
 
 	if (connection->parked) {
-		if (event_loop_lane_remove (&loop->lanes[connection->lane], connection)) {
+		EventTurn *turn = http_connection_turn (connection);
+
+		HttpConnection *previous = NULL;
+		if (event_turn_take (turn, connection, &previous)) {
+			event_turns_update (&loop->lanes[connection->lane].turns, turn);
+
 			event_loop_parked_remove (loop, connection->lane);
 		}
 
-		connection->list_next = NULL;
 		connection->parked = false;
 	}
 
 }
 
-bool event_loop_lane_has_parked (const EventLoop *loop, const unsigned int lane) {
+void event_loop_turn_update (EventLoop *loop, EventTurn *turn) {
 
-	return loop->lanes[lane].parked_head != NULL;
+	event_turns_update (&loop->lanes[turn->lane].turns, turn);
 
 }
 
-// the parked connections of a lane take the places of its dispatcher in the order that they arrived
+bool event_loop_lane_has_parked (const EventLoop *loop, const unsigned int lane) {
+
+	return event_turns_next (&loop->lanes[lane].turns) != NULL;
+
+}
+
+// gives a parked request a place in the dispatcher of its lane. It leaves the ones that wait before the thread that
+// takes its job can use it; one that found no place, because another loop took it first, keeps its turn
+static bool event_loop_lane_place (EventLoop *loop, EventLane *lane, HttpConnection *connection) {
+
+	EventTurn *turn = http_connection_turn (connection);
+
+	HttpConnection *previous = NULL;
+	(void) event_turn_take (turn, connection, &previous);
+	connection->parked = false;
+
+	const bool placed = !http_connection_unpark (connection);
+	if (placed) {
+		event_turns_pass (&lane->turns, turn);
+
+		event_loop_parked_remove (loop, turn->lane);
+	}
+
+	else {
+		connection->parked = true;
+		event_turn_return (turn, connection, previous);
+	}
+
+	return placed;
+
+}
+
+// the parked requests of a lane take the places of its dispatcher in the turns of their connections
 static void event_loop_lane_retry (EventLoop *loop, EventLane *lane) {
 
-	EventDispatcher *dispatcher = lane->dispatcher;
+	const EventDispatcher *dispatcher = lane->dispatcher;
 
-	bool has_place = true;
-
-	while (lane->parked_head && has_place && !dispatcher->is_full (dispatcher)) {
-		HttpConnection *connection = lane->parked_head;
-
-		event_loop_unpark (loop, connection);
-
-		// another loop took the place first
-		if (http_connection_unpark (connection)) {
-			event_loop_park_front (loop, connection);
-
-			has_place = false;
-		}
+	HttpConnection *connection = event_turns_next (&lane->turns);
+	while (connection && !dispatcher->is_full (dispatcher) && event_loop_lane_place (loop, lane, connection)) {
+		connection = event_turns_next (&lane->turns);
 	}
 
 }
@@ -742,7 +726,7 @@ static void event_loop_lane_retry (EventLoop *loop, EventLane *lane) {
 static void event_loop_parked_retry (EventLoop *loop) {
 
 	for (unsigned int idx = 0; idx < loop->n_lanes; idx++) {
-		if (loop->lanes[idx].parked_head) event_loop_lane_retry (loop, &loop->lanes[idx]);
+		if (event_loop_lane_has_parked (loop, idx)) event_loop_lane_retry (loop, &loop->lanes[idx]);
 	}
 
 }
@@ -1026,6 +1010,7 @@ static void event_loop_node_handle (EventNode *node) {
 
 	switch (node->type) {
 		case EVENT_NODE_TYPE_CONNECTION:
+			http_connection_job_returned (http_connection_of_node (node));
 			http_connection_completed (http_connection_of_node (node));
 			break;
 
@@ -1034,6 +1019,7 @@ static void event_loop_node_handle (EventNode *node) {
 			break;
 
 		case EVENT_NODE_TYPE_DEFERRED:
+			http_connection_job_returned (http_connection_of_deferred_node (node));
 			http_connection_deferred (http_connection_of_deferred_node (node));
 			break;
 
@@ -1682,7 +1668,7 @@ static void event_loop_completion (const EventCompletion *completion, void *loop
 // a place of the dispatcher that was freed after the loop gave its parked connections their places
 static bool event_loop_lane_has_place (const EventLane *lane) {
 
-	return lane->parked_head && !lane->dispatcher->is_full (lane->dispatcher);
+	return event_turns_next (&lane->turns) && !lane->dispatcher->is_full (lane->dispatcher);
 
 }
 

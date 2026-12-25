@@ -48,6 +48,7 @@ void event_dispatcher_thpool (EventDispatcher *dispatcher, Thpool *thpool) {
 		dispatcher->submit_owner = event_dispatcher_thpool_submit_owner;
 		dispatcher->is_full = event_dispatcher_thpool_is_full;
 		dispatcher->data = thpool;
+		dispatcher->n_threads = thpool ? thpool->n_threads : 0;
 		dispatcher->in_loop = false;
 	}
 
@@ -98,6 +99,7 @@ void event_dispatcher_inline (EventDispatcher *dispatcher) {
 		dispatcher->submit_owner = event_dispatcher_inline_submit_owner;
 		dispatcher->is_full = event_dispatcher_inline_is_full;
 		dispatcher->data = NULL;
+		dispatcher->n_threads = 0;
 		dispatcher->in_loop = true;
 	}
 

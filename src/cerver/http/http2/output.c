@@ -3,6 +3,7 @@
 #include <stddef.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 
 #include <sys/uio.h>
 
@@ -14,6 +15,8 @@
 #include "cerver/http/http2/headers.h"
 #include "cerver/http/http2/hpack.h"
 #include "cerver/http/http2/internal.h"
+#include "cerver/http/http2/priority.h"
+#include "cerver/http/http2/scheduler.h"
 #include "cerver/http/http2/stream.h"
 
 // a window is given back when the part of it that was received and consumed is one of these
@@ -28,6 +31,8 @@
 // the status of a response, and the first one that is not interim
 #define HTTP2_OUTPUT_STATUS_MIN						100
 #define HTTP2_OUTPUT_STATUS_FINAL_MIN				200
+#define HTTP2_OUTPUT_STATUS_SUCCESS_END			300
+#define HTTP2_OUTPUT_STATUS_FORBIDDEN			403
 #define HTTP2_OUTPUT_STATUS_MAX						999
 
 #define HTTP2_OUTPUT_DECIMAL_BASE					10
@@ -65,6 +70,127 @@ void http2_stream_list_add (Http2StreamList *list, Http2Stream *stream) {
 
 	list->last = stream;
 	list->count += 1;
+
+}
+
+static Http2Scheduler *http2_stream_scheduler (Http2Connection *connection, const Http2Stream *stream) {
+
+	return stream->files_waits ? &connection->files : &connection->ready;
+
+}
+
+void http2_stream_output_remove (Http2Connection *connection, Http2Stream *stream) {
+
+	http2_scheduler_remove (http2_stream_scheduler (connection, stream), &stream->schedule);
+	stream->files_waits = false;
+
+	http2_stream_list_remove (stream);
+
+}
+
+void http2_stream_output_schedule (Http2Connection *connection, Http2Stream *stream) {
+
+	if (!stream->schedule.queued || stream->files_waits) {
+		http2_stream_output_remove (connection, stream);
+
+		http2_scheduler_add (&connection->ready, &stream->schedule);
+	}
+
+}
+
+static Http2Stream *http2_stream_of_entry (Http2ScheduleEntry *entry) {
+
+	return entry ? (Http2Stream *) (void *) ((char *) entry - offsetof (Http2Stream, schedule)) : NULL;
+
+}
+
+#pragma endregion
+
+#pragma region priorities
+
+void http2_stream_priority_apply (Http2Connection *connection, Http2Stream *stream) {
+
+	const Http2PriorityOverride *override = &stream->priority_override;
+
+	Http2Priority priority = stream->client_priority;
+	if (!connection->prioritized) priority.incremental = true;
+
+	if (override->urgency) priority.urgency = override->priority.urgency;
+	if (override->incremental) priority.incremental = override->priority.incremental;
+
+	http2_scheduler_update (http2_stream_scheduler (connection, stream), &stream->schedule, &priority);
+
+}
+
+void http2_stream_priority_route (
+	Http2Connection *connection, Http2Stream *stream, const Http2Priority *priority
+) {
+
+	stream->priority_override.priority = *priority;
+	stream->priority_override.urgency = true;
+	stream->priority_override.incremental = true;
+
+	http2_stream_priority_apply (connection, stream);
+
+}
+
+// only the members that a value has are set: one that it does not have keeps each of two different priorities
+static void http2_priority_override (Http2PriorityOverride *override, const char *value, const size_t length) {
+
+	Http2Priority first = { 0, false };
+	Http2Priority second = { HTTP2_PRIORITY_URGENCIES - 1, true };
+
+	if (http2_priority_parse (&first, value, length) && http2_priority_parse (&second, value, length)) {
+		if (first.urgency == second.urgency) {
+			override->priority.urgency = first.urgency;
+			override->urgency = true;
+		}
+
+		if (first.incremental == second.incremental) {
+			override->priority.incremental = first.incremental;
+			override->incremental = true;
+		}
+	}
+
+}
+
+// almost no response has this header: the length of the names is enough to discard them
+static const HttpHeaderField *http2_output_priority_header (const HttpHeaders *headers) {
+
+	const size_t length = strlen (HTTP2_PRIORITY_HEADER);
+
+	for (unsigned int index = 0; index < headers->count; index++) {
+		const HttpHeaderField *field = http_headers_get (headers, index);
+
+		if (
+			(field->name_length == length)
+			&& !strncasecmp (http_headers_field_name (headers, field, NULL), HTTP2_PRIORITY_HEADER, length)
+		) {
+			return field;
+		}
+	}
+
+	return NULL;
+
+}
+
+// the header of a response changes the priority of its endpoint and the one of its client (RFC 9218 section 8)
+static void http2_output_head_priority (
+	Http2Connection *connection, Http2Stream *stream, const HttpHeaders *lists, const unsigned int used
+) {
+
+	for (unsigned int index = 0; index < used; index++) {
+		const HttpHeaderField *field = http2_output_priority_header (&lists[index]);
+		if (field) {
+			size_t length = 0;
+			const char *value = http_headers_field_value (&lists[index], field, &length);
+
+			http2_priority_override (&stream->priority_override, value, length);
+			http2_stream_priority_apply (connection, stream);
+
+			return;
+		}
+	}
 
 }
 
@@ -198,18 +324,46 @@ u32 http2_output_window_update (const i64 window, const size_t unacknowledged, c
 
 #pragma region deadlines
 
-void http2_output_deadline_armed (Http2Stream *stream) {
+void http2_output_deadline_armed (const Http2Connection *connection, Http2Stream *stream) {
 
 	stream->framed_armed = stream->framed;
+	stream->framed_connection = connection->framed;
 
 }
 
-Http2OutputExpired http2_output_deadline_expired (const Http2Stream *stream, const i64 connection_window) {
+// it has something to send and the frames were of the other streams: its client is not the one that holds it
+static bool http2_output_deadline_yields (const Http2Connection *connection, const Http2Stream *stream) {
 
-	const bool open = (stream->send_window > 0) && (connection_window > 0);
-	const bool moved = (stream->framed - stream->framed_armed) >= HTTP2_OUTPUT_PROGRESS_BYTES;
+	const u64 own = stream->framed - stream->framed_armed;
+	const u64 all = connection->framed - stream->framed_connection;
 
-	return (open && moved) ? HTTP2_OUTPUT_EXPIRED_REARM : HTTP2_OUTPUT_EXPIRED_CANCEL;
+	return stream->schedule.queued && ((all - own) >= HTTP2_OUTPUT_PROGRESS_BYTES);
+
+}
+
+Http2OutputExpired http2_output_deadline_expired (
+	const Http2Connection *connection, Http2Stream *stream, const bool thread
+) {
+
+	Http2OutputExpired expired = HTTP2_OUTPUT_EXPIRED_CANCEL;
+
+	if ((stream->send_window > 0) && (connection->send_window > 0)) {
+		const unsigned int limit = thread ? HTTP2_OUTPUT_YIELDED_THREAD_LIMIT : HTTP2_OUTPUT_YIELDED_LIMIT;
+
+		if (!thread && ((stream->framed - stream->framed_armed) >= HTTP2_OUTPUT_PROGRESS_BYTES)) {
+			stream->yielded = 0;
+
+			expired = HTTP2_OUTPUT_EXPIRED_REARM;
+		}
+
+		else if ((stream->yielded < limit) && http2_output_deadline_yields (connection, stream)) {
+			stream->yielded += 1;
+
+			expired = HTTP2_OUTPUT_EXPIRED_REARM;
+		}
+	}
+
+	return expired;
 
 }
 
@@ -380,6 +534,21 @@ static void http2_output_block_send (
 
 }
 
+// the status of a head, 0 when it is not valid. Only the handshake of a tunnel answers it with success: any other
+// one, of a middleware or of a handler, would tell its client that the tunnel is open (RFC 8441 section 5)
+static unsigned int http2_output_head_status (const Http2Stream *stream, const char *bytes, const size_t size) {
+
+	if (size < HTTP_CONNECTION_HEAD_SIZE) return 0;
+
+	const unsigned int status = http2_output_head_word (bytes);
+
+	const bool opens = (((u8) bytes[sizeof (u32)]) & HTTP_CONNECTION_HEAD_FLAG_TUNNEL) != 0;
+	const bool success = (status >= HTTP2_OUTPUT_STATUS_FINAL_MIN) && (status < HTTP2_OUTPUT_STATUS_SUCCESS_END);
+
+	return (stream->tunnels && success && !opens) ? HTTP2_OUTPUT_STATUS_FORBIDDEN : status;
+
+}
+
 // the head of a response is encoded when it leaves, in the order of the blocks of its connection; one whose
 // status is not valid is never given to the encoder, so nothing of it stays in the table of the client
 static Http2OutputTurn http2_output_head (
@@ -397,7 +566,7 @@ static Http2OutputTurn http2_output_head (
 		encoded[index] = &lists[index];
 	}
 
-	const unsigned int status = (size >= HTTP_CONNECTION_HEAD_SIZE) ? http2_output_head_word (bytes) : 0;
+	const unsigned int status = http2_output_head_status (stream, bytes, size);
 	const bool end = (size >= HTTP_CONNECTION_HEAD_SIZE)
 		&& (((u8) bytes[sizeof (u32)]) & HTTP_CONNECTION_HEAD_FLAG_END);
 	const bool interim = status < HTTP2_OUTPUT_STATUS_FINAL_MIN;
@@ -425,6 +594,8 @@ static Http2OutputTurn http2_output_head (
 				stream->end_sent = end;
 
 				http2_output_head_length (stream, lists, used);
+
+				http2_output_head_priority (connection, stream, lists, used);
 			}
 		}
 	}
@@ -434,6 +605,16 @@ static Http2OutputTurn http2_output_head (
 	if (http_connection_stream_output (stream->connection) == output) http2_output_part_drop (stream, output);
 
 	return HTTP2_OUTPUT_TURN_MOVED;
+
+}
+
+// a DATA frame was given to the carrier: its bytes count for the windows, for the deadlines and for its client
+static void http2_output_data_sent (Http2Connection *connection, Http2Stream *stream, const u32 size) {
+
+	http2_output_data_framed (stream, &connection->send_window, size);
+	connection->framed += size;
+
+	http2_abuse_data_sent (&connection->abuse, size);
 
 }
 
@@ -496,9 +677,7 @@ static Http2OutputTurn http2_output_data (
 		http2_connection_frame_send (connection, &frame, &payload, 1);
 	}
 
-	http2_output_data_framed (stream, &connection->send_window, size);
-
-	http2_abuse_data_sent (&connection->abuse, size);
+	http2_output_data_sent (connection, stream, size);
 
 	if (end) stream->end_sent = true;
 
@@ -508,7 +687,37 @@ static Http2OutputTurn http2_output_data (
 
 }
 
+// the next bytes that the WebSocket of a stream sends leave as one DATA frame
+static Http2OutputTurn http2_output_tunnel (Http2Connection *connection, Http2Stream *stream) {
+
+	size_t available = 0;
+	const char *bytes = http2_tunnel_bytes (stream, &available);
+
+	if (!bytes || stream->reset || stream->end_sent) return HTTP2_OUTPUT_TURN_EMPTY;
+
+	const u32 size = http2_output_data_size (
+		stream, connection->send_window,
+		(u32) http2_output_least (connection->peer_max_frame_size, HTTP2_OUTPUT_FRAME_LIMIT), available
+	);
+
+	if (!size) return HTTP2_OUTPUT_TURN_BLOCKED;
+
+	const Http2Frame frame = { size, HTTP2_FRAME_TYPE_DATA, 0, stream->id };
+	const struct iovec payload = { (void *) bytes, size };
+
+	http2_connection_frame_send (connection, &frame, &payload, 1);
+
+	http2_output_data_sent (connection, stream, size);
+
+	http2_tunnel_taken (stream, size);
+
+	return HTTP2_OUTPUT_TURN_MOVED;
+
+}
+
 static Http2OutputTurn http2_output_turn (Http2Connection *connection, Http2Stream *stream) {
+
+	if (stream->tunnel.web_socket) return http2_output_tunnel (connection, stream);
 
 	HttpConnectionOutput *output = http_connection_stream_output (stream->connection);
 	if (!output) return HTTP2_OUTPUT_TURN_EMPTY;
@@ -535,16 +744,74 @@ static Http2OutputTurn http2_output_turn (Http2Connection *connection, Http2Stre
 
 }
 
+// the next part of a stream is a file, that keeps its descriptor until its frame leaves
+static bool http2_output_has_file (const Http2Stream *stream) {
+
+	const HttpConnectionOutput *output = http_connection_stream_output (stream->connection);
+
+	return output && output->file_length && (output->offset >= output->length) && !stream->reset && !stream->end_sent;
+
+}
+
+static bool http2_output_files_full (const Http2Connection *connection) {
+
+	return http_connection_output_files (connection->carrier) >= HTTP2_OUTPUT_CARRIER_FILES;
+
+}
+
+// as many of the streams that waited for a file to leave as places there are send again, the most urgent ones first
+static void http2_output_files_release (Http2Connection *connection) {
+
+	if (!connection->files.n_queued) return;
+
+	const size_t files = http_connection_output_files (connection->carrier);
+
+	Http2Stream *stream = NULL;
+	for (
+		size_t places = (files < HTTP2_OUTPUT_CARRIER_FILES) ? (HTTP2_OUTPUT_CARRIER_FILES - files) : 0;
+		places && ((stream = http2_stream_of_entry (http2_scheduler_next (&connection->files))) != NULL);
+		places--
+	) {
+		http2_stream_output_schedule (connection, stream);
+	}
+
+}
+
+// a stream whose next part is a file waits while its connection has all the files that it takes: the other ones go on
+static void http2_output_files_wait (Http2Connection *connection, Http2Stream *stream) {
+
+	http2_stream_output_remove (connection, stream);
+
+	stream->files_waits = true;
+	http2_scheduler_add (&connection->files, &stream->schedule);
+
+}
+
+// a stream that waited for a file to leave can find its window closed: the ones after it take its place
+static Http2Stream *http2_output_next (Http2Connection *connection) {
+
+	if (!connection->ready.n_queued) http2_output_files_release (connection);
+
+	return http2_stream_of_entry (http2_scheduler_next (&connection->ready));
+
+}
+
 void http2_output_run (Http2Connection *connection) {
 
 	const HttpConnection *carrier = connection->carrier;
 
+	http2_output_files_release (connection);
+
 	Http2Stream *stream = NULL;
 	while (
-		!connection->failed && ((stream = connection->ready.first) != NULL)
+		!connection->failed && ((stream = http2_output_next (connection)) != NULL)
 		&& http2_output_carrier_takes (__atomic_load_n (&carrier->output_queued, __ATOMIC_SEQ_CST))
-		&& (http_connection_output_files (carrier) < HTTP2_OUTPUT_CARRIER_FILES)
 	) {
+		if (http2_output_has_file (stream) && http2_output_files_full (connection)) {
+			http2_output_files_wait (connection, stream);
+			continue;
+		}
+
 		const Http2OutputTurn turn = http2_output_turn (connection, stream);
 
 		// a stream whose response failed in its turn can have left its loop
@@ -552,15 +819,16 @@ void http2_output_run (Http2Connection *connection) {
 
 		switch (turn) {
 			case HTTP2_OUTPUT_TURN_MOVED:
-				http2_stream_list_add (&connection->ready, stream);
+				http2_scheduler_served (&connection->ready, &stream->schedule);
 				break;
 
 			case HTTP2_OUTPUT_TURN_BLOCKED:
+				http2_stream_output_remove (connection, stream);
 				http2_stream_list_add (&connection->blocked, stream);
 				break;
 
 			default:
-				http2_stream_list_remove (stream);
+				http2_stream_output_remove (connection, stream);
 
 				stream->flushed = true;
 				break;

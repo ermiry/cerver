@@ -32,6 +32,10 @@ void cerver_http_http2_settings_init (Http2Settings *settings) {
 		settings->max_control_frames = HTTP2_DEFAULT_MAX_CONTROL_FRAMES;
 
 		settings->max_buffered_size = HTTP2_DEFAULT_MAX_BUFFERED_SIZE;
+
+		settings->pool_share = HTTP2_DEFAULT_POOL_SHARE;
+
+		settings->max_web_sockets = HTTP2_DEFAULT_MAX_WEB_SOCKETS;
 	}
 
 }
@@ -47,7 +51,9 @@ static bool http2_settings_are_valid (const Http2Settings *settings) {
 		&& (settings->max_frame_size >= HTTP2_FRAME_DEFAULT_MAX_SIZE)
 		&& (settings->max_frame_size <= HTTP2_FRAME_MAX_SIZE)
 		&& (settings->header_table_size <= HTTP2_HPACK_MAX_TABLE_SIZE)
-		&& (settings->abuse_window > 0);
+		&& (settings->abuse_window > 0)
+		&& (settings->pool_share > 0)
+		&& (settings->pool_share <= HTTP2_MAX_POOL_SHARE);
 
 }
 
@@ -141,6 +147,7 @@ static void http2_stats_copy (Http2Stats *stats, const Http2Stats *source) {
 	stats->n_stream_errors = CERVER_STATS_GET (source->n_stream_errors);
 	stats->n_connection_errors = CERVER_STATS_GET (source->n_connection_errors);
 	stats->n_abuse_connections = CERVER_STATS_GET (source->n_abuse_connections);
+	stats->n_timeout_streams = CERVER_STATS_GET (source->n_timeout_streams);
 
 }
 

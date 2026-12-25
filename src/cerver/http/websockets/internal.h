@@ -37,6 +37,7 @@
 #include "cerver/http/websockets/output.h"
 #include "cerver/http/websockets/registry.h"
 #include "cerver/http/websockets/settings.h"
+#include "cerver/http/websockets/transport.h"
 #include "cerver/http/websockets/websocket.h"
 
 #ifdef __cplusplus
@@ -219,6 +220,9 @@ CERVER_HIDDEN void cerver_http_web_socket_handshake_delete (CerverHttpWebSocketH
 /** @internal @brief Something asked of the loop of a connection: another turn for the bytes that it has not parsed. */
 #define CERVER_HTTP_WEB_SOCKET_ASK_PENDING				(1 << 8)
 
+/** @internal @brief Something asked of the loop of a connection: a turn for its transport, that has something to tell. */
+#define CERVER_HTTP_WEB_SOCKET_ASK_TRANSPORT			(1 << 9)
+
 /** @internal @brief What an application asks: nothing of it is taken once the connection ended. */
 #define CERVER_HTTP_WEB_SOCKET_ASK_APPLICATION			(									\
 	CERVER_HTTP_WEB_SOCKET_ASK_OUTPUT | CERVER_HTTP_WEB_SOCKET_ASK_CLOSE							\
@@ -306,6 +310,11 @@ struct CerverHttpWebSocket {
 
 	/** @internal @brief The source of the loop, first: the loop gives it back as the connection. */
 	EventSource source;
+
+	/** @internal @brief What carries its bytes, never NULL. */
+	const CerverHttpWebSocketTransport *transport;
+	/** @internal @brief The stream of HTTP/2 that carries it, NULL for one with its own socket; only of the loop. */
+	struct HttpConnection *tunnel;
 
 	/** @internal @brief The id, that no other connection of the process has. */
 	u64 id;
@@ -661,11 +670,32 @@ CERVER_PRIVATE bool cerver_http_web_socket_start (
 
 /**
  * @internal
+ * @brief Starts the connection of the server of a request that asked for a WebSocket in a stream of HTTP/2, once its
+ * response was sent: it takes the stream, whose client can go on with others.
+ *
+ * @param[in,out] tunnel the stream, in its loop, with the request
+ * @return true when it started, also when the connection already ended: the stream ends with it
+ */
+CERVER_HIDDEN bool cerver_http_web_socket_start_tunnel (struct HttpConnection *tunnel);
+
+/**
+ * @internal
+ * @brief An operation of a transport without a backend ended, in the turn of the transport.
+ *
+ * @param[in,out] web_socket the connection
+ * @param[in] completion the completion
+ */
+CERVER_HIDDEN void cerver_http_web_socket_loop_transport_completed (
+	CerverHttpWebSocket *web_socket, const EventCompletion *completion
+);
+
+/**
+ * @internal
  * @brief Adds an open connection to a loop, as a source with its socket, and tells its application that it opened.
  *
  * @param[in,out] loop the loop, the current one
  * @param[in,out] web_socket the connection, with its reference of the loop
- * @param[in] fd its socket, that no source of the backend has
+ * @param[in] fd its socket, that no source of the backend has, -1 for a stream of HTTP/2
  * @return true when it was added; false for a loop that ends: the caller still owns the connection and its socket
  * @threadsafety Only the thread of the loop.
  */

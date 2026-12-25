@@ -885,6 +885,12 @@ static bool http2_client_all_ended (const Http2TestResponse *responses, const un
 
 }
 
+void http2_client_response_frame (Http2TestClient *client, Http2TestResponse *response, const Http2TestFrame *frame) {
+
+	test_check_true (http2_client_on_frame (client, response, 1, frame));
+
+}
+
 bool http2_client_collect (Http2TestClient *client, Http2TestResponse *responses, const unsigned int count, const int timeout) {
 
 	const double deadline = test_wait_now () + ((double) timeout / HTTP2_TEST_CLIENT_MILLISECONDS_PER_SECOND);

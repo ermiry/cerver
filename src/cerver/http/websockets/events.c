@@ -7,6 +7,8 @@
 
 #include "cerver/events/internal.h"
 
+#include "cerver/http/core/connection.h"
+#include "cerver/http/http2/internal.h"
 #include "cerver/http/websockets/codes.h"
 #include "cerver/http/websockets/events.h"
 #include "cerver/http/websockets/internal.h"
@@ -420,6 +422,36 @@ static bool cerver_http_web_socket_events_yields (const CerverHttpWebSocket *web
 
 }
 
+// the jobs of the streams of a connection of HTTP/2 are of its part of the pool, as the ones of its requests
+static void cerver_http_web_socket_events_job_count (CerverHttpWebSocket *web_socket) {
+
+	EventTurn *turn = web_socket->tunnel ?
+		http2_connection_turn (web_socket->tunnel->carrier->http2, web_socket->events.lane) : NULL;
+
+	if (turn) {
+		turn->n_running += 1;
+
+		web_socket->events.job_turn = turn;
+
+		event_loop_turn_update (web_socket->source.loop, turn);
+	}
+
+}
+
+static void cerver_http_web_socket_events_job_uncount (CerverHttpWebSocket *web_socket) {
+
+	EventTurn *turn = web_socket->events.job_turn;
+
+	if (turn) {
+		turn->n_running -= 1;
+
+		web_socket->events.job_turn = NULL;
+
+		event_loop_turn_update (web_socket->source.loop, turn);
+	}
+
+}
+
 // gives the pool the events of the job; returns whether it took them
 static bool cerver_http_web_socket_events_submit (CerverHttpWebSocket *web_socket) {
 
@@ -442,6 +474,7 @@ static bool cerver_http_web_socket_events_submit (CerverHttpWebSocket *web_socke
 	else {
 		// the job can run, and end, before its submit returns
 		events->job_running = true;
+		cerver_http_web_socket_events_job_count (web_socket);
 
 		taken = !events->dispatcher->submit_owner (
 			events->dispatcher, web_socket,
@@ -455,6 +488,7 @@ static bool cerver_http_web_socket_events_submit (CerverHttpWebSocket *web_socke
 
 		else {
 			events->job_running = false;
+			cerver_http_web_socket_events_job_uncount (web_socket);
 		}
 	}
 
@@ -518,6 +552,7 @@ void cerver_http_web_socket_events_returned (CerverHttpWebSocket *web_socket, co
 	CerverHttpWebSocketEvents *events = &web_socket->events;
 
 	events->job_running = false;
+	cerver_http_web_socket_events_job_uncount (web_socket);
 
 	if (dropped) {
 		events->inline_only = true;

@@ -3846,7 +3846,7 @@ static void test_server_events_loops (void) {
 
 	server_test_wait_connections (server->cerver, 0);
 
-	const EventLoopGroup *group = server->cerver->event_loops;
+	const EventLoopGroup *group = __atomic_load_n (&server->cerver->event_loops, __ATOMIC_SEQ_CST);
 	test_check_ptr (group);
 	test_check_unsigned_eq (group->n_loops, 2, NULL);
 

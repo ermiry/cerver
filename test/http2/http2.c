@@ -39,6 +39,10 @@ int main (int argc, char **argv) {
 
 	http2_tests_abuse ();
 
+	http2_tests_priority ();
+
+	http2_tests_scheduler ();
+
 	http2_tests_request ();
 
 	http2_tests_output ();
@@ -50,6 +54,8 @@ int main (int argc, char **argv) {
 	http2_tests_loop ();
 
 	http2_tests_server ();
+
+	http2_tests_tunnel ();
 
 	(void) printf ("\nDone with HTTP/2 tests!\n\n");
 

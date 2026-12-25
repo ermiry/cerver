@@ -10,6 +10,7 @@
 #include <cerver/core/start.h>
 
 #include <cerver/http/core/http.h>
+#include <cerver/http/http2/http2.h>
 #include <cerver/http/routes/tree.h>
 #include <cerver/http/websockets/registry.h>
 #include <cerver/http/websockets/websocket.h>
@@ -27,6 +28,10 @@
 // the echo server of autobahn-testsuite (fuzzingclient), ws://cerver:9001/ws/echo; with the variable set it has
 // the certificate of the tests, and its connections are WebSockets over TLS: wss://cerver:9001/ws/echo
 #define AUTOBAHN_TLS_VARIABLE			"CERVER_TEST_TLS"
+
+// with this one its connections can also be streams of HTTP/2
+#define AUTOBAHN_HTTP2_VARIABLE			"CERVER_TEST_HTTP2"
+
 #define AUTOBAHN_PORT					9001
 #define AUTOBAHN_THREADS				4
 
@@ -102,6 +107,8 @@ int main (int argc, char **argv) {
 		cerver_set_reusable_address_flags (autobahn_cerver, true);
 
 		autobahn_configure (cerver_http_get (autobahn_cerver));
+
+		if (getenv (AUTOBAHN_HTTP2_VARIABLE)) (void) cerver_http_set_http2 (cerver_http_get (autobahn_cerver), true);
 
 		const bool secure = (getenv (AUTOBAHN_TLS_VARIABLE) != NULL);
 		if (secure) autobahn_secure (autobahn_cerver);

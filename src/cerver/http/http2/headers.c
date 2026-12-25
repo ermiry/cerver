@@ -69,6 +69,7 @@ static const Http2FieldsName http2_fields_trailers = HTTP2_FIELDS_NAME ("trailer
 static const Http2FieldsName http2_fields_content_length = HTTP2_FIELDS_NAME ("content-length");
 static const Http2FieldsName http2_fields_connect = HTTP2_FIELDS_NAME ("CONNECT");
 static const Http2FieldsName http2_fields_status = HTTP2_FIELDS_NAME (":status");
+static const Http2FieldsName http2_fields_cookie = HTTP2_FIELDS_NAME ("cookie");
 
 #pragma region strings
 
@@ -324,22 +325,22 @@ static bool http2_fields_content_length_read (
 
 }
 
-// a content-length that is repeated says the same number
-static Http2FieldsError http2_request_fields_content_length (
-	Http2RequestFields *fields, const Http2HpackField *field
+// the content-length of a message: one that is repeated says the same number
+static Http2FieldsError http2_fields_content_length_take (
+	const Http2HpackField *field, bool *has_content_length, u64 *content_length
 ) {
 
-	u64 content_length = 0;
-	if (!http2_fields_content_length_read (field->value, field->value_length, &content_length)) {
+	u64 value = 0;
+	if (!http2_fields_content_length_read (field->value, field->value_length, &value)) {
 		return HTTP2_FIELDS_ERROR_CONTENT_LENGTH;
 	}
 
-	if (fields->has_content_length && (fields->content_length != content_length)) {
+	if (*has_content_length && (*content_length != value)) {
 		return HTTP2_FIELDS_ERROR_CONTENT_LENGTH;
 	}
 
-	fields->has_content_length = true;
-	fields->content_length = content_length;
+	*has_content_length = true;
+	*content_length = value;
 
 	return HTTP2_FIELDS_ERROR_NONE;
 
@@ -366,11 +367,10 @@ static Http2FieldsError http2_fields_check_regular (const Http2HpackField *field
 
 }
 
-static Http2FieldsError http2_request_fields_regular (
-	Http2RequestFields *fields, const Http2HpackField *field
+// a regular field of a message, whose content-length is kept
+static Http2FieldsError http2_fields_regular_take (
+	const Http2HpackField *field, bool *has_content_length, u64 *content_length
 ) {
-
-	fields->regular = true;
 
 	Http2FieldsError error = http2_fields_check_regular (field);
 
@@ -378,10 +378,20 @@ static Http2FieldsError http2_request_fields_regular (
 		(error == HTTP2_FIELDS_ERROR_NONE)
 		&& http2_fields_equal (field->name, field->name_length, &http2_fields_content_length)
 	) {
-		error = http2_request_fields_content_length (fields, field);
+		error = http2_fields_content_length_take (field, has_content_length, content_length);
 	}
 
 	return error;
+
+}
+
+static Http2FieldsError http2_request_fields_regular (
+	Http2RequestFields *fields, const Http2HpackField *field
+) {
+
+	fields->regular = true;
+
+	return http2_fields_regular_take (field, &fields->has_content_length, &fields->content_length);
 
 }
 
@@ -469,6 +479,81 @@ Http2FieldsError http2_trailer_field_check (
 
 #pragma region response
 
+void http2_response_fields_init (Http2ResponseFields *fields) {
+
+	(void) memset (fields, 0, sizeof (Http2ResponseFields));
+
+}
+
+// the value of a status, 0 for one that is not three digits from 100
+static unsigned int http2_response_status_read (const char *value, const size_t length) {
+
+	bool valid = (length == HTTP2_FIELDS_STATUS_SIZE);
+
+	unsigned int status = 0;
+	for (size_t index = 0; valid && (index < length); index++) {
+		valid = http2_fields_is_digit (value[index]);
+
+		status = (status * HTTP2_FIELDS_DECIMAL_BASE) + (unsigned int) (value[index] - '0');
+	}
+
+	return (valid && (status >= HTTP2_FIELDS_STATUS_MIN)) ? status : 0;
+
+}
+
+// the only pseudo-header of a response is its status: once, and before the regular fields
+static Http2FieldsError http2_response_fields_pseudo (
+	Http2ResponseFields *fields, const Http2HpackField *field
+) {
+
+	if (!http2_fields_equal (field->name, field->name_length, &http2_fields_status)) return HTTP2_FIELDS_ERROR_PSEUDO_UNKNOWN;
+
+	if (fields->regular) return HTTP2_FIELDS_ERROR_PSEUDO_LATE;
+
+	if (fields->status) return HTTP2_FIELDS_ERROR_PSEUDO_REPEATED;
+
+	fields->status = http2_response_status_read (field->value, field->value_length);
+
+	return fields->status ? HTTP2_FIELDS_ERROR_NONE : HTTP2_FIELDS_ERROR_STATUS;
+
+}
+
+static Http2FieldsError http2_response_fields_regular (
+	Http2ResponseFields *fields, const Http2HpackField *field
+) {
+
+	fields->regular = true;
+
+	return http2_fields_regular_take (field, &fields->has_content_length, &fields->content_length);
+
+}
+
+Http2FieldsError http2_response_fields_check (
+	Http2ResponseFields *fields, const Http2HpackField *field
+) {
+
+	Http2FieldsError error = http2_fields_check_bytes (field);
+
+	if (error == HTTP2_FIELDS_ERROR_NONE) {
+		error = (field->name[0] == HTTP2_FIELDS_PSEUDO_PREFIX) ?
+			http2_response_fields_pseudo (fields, field) :
+			http2_response_fields_regular (fields, field);
+	}
+
+	if (error == HTTP2_FIELDS_ERROR_NONE) fields->count += 1;
+
+	return error;
+
+}
+
+Http2FieldsError http2_response_fields_end (
+	const Http2ResponseFields *fields
+) {
+
+	return fields->status ? HTTP2_FIELDS_ERROR_NONE : HTTP2_FIELDS_ERROR_PSEUDO_MISSING;
+
+}
+
 // the three digits of a status
 static void http2_response_status_write (const unsigned int status, char *digits) {
 
@@ -502,7 +587,28 @@ static void http2_response_name_lower (const char *name, const size_t length, ch
 
 }
 
-// a header of a list: its name in lower case; the ones of a connection are not sent
+// a header with its name in lower case; the ones of a connection are not sent
+static u8 http2_field_encode (
+	Http2HpackEncoder *encoder,
+	const char *lower, const size_t name_length, const char *value, const size_t value_length, const bool sensitive
+) {
+
+	u8 retval = 0;
+
+	if (!http2_fields_is_one_of (lower, name_length, http2_fields_connection, HTTP2_FIELDS_CONNECTION_NAMES)) {
+		const Http2HpackField field = {
+			lower, name_length, value, value_length,
+			sensitive || http2_fields_is_one_of (lower, name_length, http2_fields_sensitive, HTTP2_FIELDS_SENSITIVE_NAMES)
+		};
+
+		retval = http2_hpack_encoder_add (encoder, &field);
+	}
+
+	return retval;
+
+}
+
+// a header of a list
 static u8 http2_response_header_encode (
 	Http2HpackEncoder *encoder, const HttpHeaders *headers, const HttpHeaderField *header
 ) {
@@ -519,18 +625,7 @@ static u8 http2_response_header_encode (
 	char lower[HTTP_HEADER_NAME_MAX];
 	http2_response_name_lower (name, name_length, lower);
 
-	u8 retval = 0;
-
-	if (!http2_fields_is_one_of (lower, name_length, http2_fields_connection, HTTP2_FIELDS_CONNECTION_NAMES)) {
-		const Http2HpackField field = {
-			lower, name_length, value, value_length,
-			http2_fields_is_one_of (lower, name_length, http2_fields_sensitive, HTTP2_FIELDS_SENSITIVE_NAMES)
-		};
-
-		retval = http2_hpack_encoder_add (encoder, &field);
-	}
-
-	return retval;
+	return http2_field_encode (encoder, lower, name_length, value, value_length, false);
 
 }
 
@@ -544,6 +639,31 @@ static u8 http2_response_headers_encode (Http2HpackEncoder *encoder, const HttpH
 	}
 
 	return retval;
+
+}
+
+u8 http2_request_field_encode (
+	Http2HpackEncoder *encoder,
+	const char *name, const size_t name_length, const char *value, const size_t value_length
+) {
+
+	if (!encoder || !name || !name_length || (name_length > HTTP_HEADER_NAME_MAX)) return 1;
+
+	if (!value && value_length) return 1;
+
+	char lower[HTTP_HEADER_NAME_MAX];
+	http2_response_name_lower (name, name_length, lower);
+
+	// the only TE of HTTP/2 is the one of the trailers
+	if (
+		http2_fields_equal (lower, name_length, &http2_fields_te)
+		&& !http2_fields_equal_without_case (value, value_length, &http2_fields_trailers)
+	) return 0;
+
+	return http2_field_encode (
+		encoder, lower, name_length, value, value_length,
+		http2_fields_equal (lower, name_length, &http2_fields_cookie)
+	);
 
 }
 

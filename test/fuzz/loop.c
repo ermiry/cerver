@@ -147,7 +147,7 @@ int LLVMFuzzerTestOneInput (const uint8_t *data, size_t size) {
 	// each input chooses where its handlers run: the cerver reads its pool with each request
 	(void) cerver_http_set_handlers_pool (
 		(HttpCerver *) fuzz_cerver->cerver_data,
-		(data[0] & LOOP_HANDLERS_BIT) ? HTTP_POOL_LOOP_NAME : NULL
+		(data[0] & LOOP_HANDLERS_BIT) ? HTTP_POOL_LOOP_NAME : HTTP_POOL_DEFAULT_NAME
 	);
 
 	loop_feed (data + 1, size - 1, (size_t) (data[0] & LOOP_PIECE_MASK));

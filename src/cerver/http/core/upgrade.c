@@ -128,10 +128,11 @@ static bool http_request_web_socket_requested (const HttpRequest *request) {
 }
 
 // the request of an upgrade (RFC 6455 section 4.2.1): HTTP/1.1 or newer,
-// a key of 16 bytes, the version 13 and no body
+// a key of 16 bytes, the version 13 and no body. The one of a tunnel of HTTP/2 has no key (RFC 8441 section 5), and its
+// frames follow its head: a length says nothing of them
 // returns true when it is valid, and sets the rejection when it is not
 static bool http_receive_web_socket_validate (
-	const CerverHttpParser *parser, const HttpRequest *request,
+	const CerverHttpParser *parser, const HttpRequest *request, const bool tunnel,
 	CerverHttpWebSocketRejection *rejection
 ) {
 
@@ -147,7 +148,7 @@ static bool http_receive_web_socket_validate (
 		*rejection = CERVER_HTTP_WEB_SOCKET_REJECTION_BAD_REQUEST;
 	}
 
-	else if (!key || !cerver_http_web_socket_key_is_valid (key->str, key->len)) {
+	else if (!tunnel && (!key || !cerver_http_web_socket_key_is_valid (key->str, key->len))) {
 		*rejection = CERVER_HTTP_WEB_SOCKET_REJECTION_BAD_REQUEST;
 	}
 
@@ -156,7 +157,7 @@ static bool http_receive_web_socket_validate (
 	}
 
 	else if (
-		((parser->head.flags & CERVER_HTTP_HEAD_CONTENT_LENGTH) && parser->head.content_length)
+		((parser->head.flags & CERVER_HTTP_HEAD_CONTENT_LENGTH) && (tunnel || parser->head.content_length))
 		|| (parser->head.flags & CERVER_HTTP_HEAD_CHUNKED)
 	) {
 		*rejection = CERVER_HTTP_WEB_SOCKET_REJECTION_BAD_REQUEST;
@@ -200,9 +201,9 @@ static int http_receive_web_socket_reject (
 
 }
 
-// what the 101 says: its accept, the protocol of the server that the client offered and the compression
+// what the response says: the accept of a 101, the protocol of the server that the client offered and the compression
 static CerverHttpWebSocketHandshake *http_receive_web_socket_handshake (
-	const HttpCerver *http_cerver, const HttpRequest *request, const CerverHttpWebSocketSettings *settings
+	const HttpReceive *http_receive, const HttpRequest *request, const CerverHttpWebSocketSettings *settings
 ) {
 
 	const String *key = request->headers[HTTP_HEADER_SEC_WEBSOCKET_KEY];
@@ -210,7 +211,10 @@ static CerverHttpWebSocketHandshake *http_receive_web_socket_handshake (
 	CerverHttpWebSocketHandshake *handshake = (CerverHttpWebSocketHandshake *) calloc (1, sizeof (CerverHttpWebSocketHandshake));
 
 	// without its accept there is no 101: the request is answered with a 500
-	if (handshake && !cerver_http_web_socket_accept_compute (key->str, key->len, handshake->accept)) {
+	if (
+		handshake && !http_receive->tunnel
+		&& !cerver_http_web_socket_accept_compute (key->str, key->len, handshake->accept)
+	) {
 		free (handshake);
 		handshake = NULL;
 	}
@@ -229,7 +233,9 @@ static CerverHttpWebSocketHandshake *http_receive_web_socket_handshake (
 		const String *extensions = request->headers[HTTP_HEADER_SEC_WEBSOCKET_EXTENSIONS];
 		// the compressions of the cerver share its memory, when their endpoint gave them none of their own
 		CerverHttpWebSocketDeflateOptions compression;
-		cerver_http_web_sockets_compression_options (http_cerver, &settings->compression, &compression);
+		cerver_http_web_sockets_compression_options (
+			http_receive->http_cerver, &settings->compression, &compression
+		);
 
 		handshake->compression = extensions && cerver_http_web_socket_deflate_negotiate (
 			extensions->str, extensions->len, &compression, &handshake->deflate
@@ -252,7 +258,7 @@ static int http_receive_web_socket_prepare (
 	const HttpRequest *request = http_receive->request;
 	CerverHttpWebSocketRejection rejection = CERVER_HTTP_WEB_SOCKET_REJECTION_BAD_REQUEST;
 
-	if (!http_receive_web_socket_validate (parser, request, &rejection)) {
+	if (!http_receive_web_socket_validate (parser, request, http_receive->tunnel, &rejection)) {
 		retval = http_receive_web_socket_reject (
 			http_receive,
 			(rejection == CERVER_HTTP_WEB_SOCKET_REJECTION_VERSION) ? upgrade_required_error : bad_request_error,
@@ -264,13 +270,13 @@ static int http_receive_web_socket_prepare (
 		retval = http_receive_web_socket_reject (http_receive, forbidden_error, CERVER_HTTP_WEB_SOCKET_REJECTION_ORIGIN);
 	}
 
-	else if (!cerver_http_web_socket_registry_reserve (http_cerver->web_sockets)) {
+	else if (http_receive->tunnel_exceeds || !cerver_http_web_socket_registry_reserve (http_cerver->web_sockets)) {
 		retval = http_receive_web_socket_reject (http_receive, web_socket_unavailable_error, CERVER_HTTP_WEB_SOCKET_REJECTION_LIMIT);
 	}
 
 	else {
 		http_receive->web_socket = http_receive_web_socket_handshake (
-			http_cerver, request, &endpoint->resolved.web_socket
+			http_receive, request, &endpoint->resolved.web_socket
 		);
 		if (!http_receive->web_socket) {
 			cerver_http_web_socket_registry_unreserve (http_cerver->web_sockets);
@@ -293,7 +299,7 @@ int http_receive_handle_headers_web_socket (
 
 	const HttpEndpoint *endpoint = http_receive->endpoint;
 	if (endpoint && http_endpoint_is_web_socket (endpoint)) {
-		if (parser->upgrade && http_request_web_socket_requested (http_receive->request)) {
+		if (http_receive->tunnel || (parser->upgrade && http_request_web_socket_requested (http_receive->request))) {
 			retval = http_receive_web_socket_prepare (http_receive, parser, endpoint);
 		}
 
@@ -389,6 +395,44 @@ static u8 http_receive_web_socket_switch (
 
 	return fits ?
 		http_response_send_pieces_status (http_receive, HTTP_STATUS_SWITCHING_PROTOCOLS, parts, n_parts) : 1;
+
+}
+
+// the 200 of a tunnel, that does not end its stream: the protocol and the compression that were agreed, and the headers
+// that on_upgrade () added
+// returns 0 on success, 1 on error
+static u8 http_receive_web_socket_open (
+	HttpReceive *http_receive, const CerverHttpWebSocketHandshake *handshake, HttpHeaders *headers
+) {
+
+	HttpHeaders agreed;
+	http_headers_init (&agreed);
+
+	u8 errors = 0;
+
+	if (handshake->protocol) {
+		errors |= http_headers_add (
+			&agreed, HTTP_HEADER_SEC_WEBSOCKET_PROTOCOL, handshake->protocol, strlen (handshake->protocol)
+		);
+	}
+
+	if (handshake->compression) {
+		char extensions[CERVER_HTTP_WEB_SOCKET_DEFLATE_HEADER_SIZE];
+		const size_t length = cerver_http_web_socket_deflate_response (
+			&handshake->deflate, extensions, CERVER_HTTP_WEB_SOCKET_DEFLATE_HEADER_SIZE
+		);
+
+		errors |= length ? http_headers_add (&agreed, HTTP_HEADER_SEC_WEBSOCKET_EXTENSIONS, extensions, length) : 1;
+	}
+
+	// a tunnel has no length
+	(void) http_headers_remove (headers, HTTP_HEADER_CONTENT_LENGTH);
+
+	const u8 retval = errors ? 1 : http_response_tunnel_send (http_receive, &agreed, headers);
+
+	http_headers_reset (&agreed);
+
+	return retval;
 
 }
 
@@ -499,7 +543,9 @@ void http_receive_web_socket_upgrade (
 	if (
 		http_middlewares_run_before (&endpoint->resolved.middlewares, http_receive)
 		&& http_receive_web_socket_accept (http_receive, request, endpoint, handshake, &headers)
-		&& !http_receive_web_socket_switch (http_receive, handshake, &headers)
+		&& !(http_receive->tunnel ?
+			http_receive_web_socket_open (http_receive, handshake, &headers) :
+			http_receive_web_socket_switch (http_receive, handshake, &headers))
 	) {
 		http_receive->upgraded = true;
 	}

@@ -4,8 +4,6 @@
 #include <string.h>
 
 #include <pthread.h>
-#include <sys/socket.h>
-#include <unistd.h>
 
 #include "cerver/types/types.h"
 
@@ -21,6 +19,7 @@
 #include "cerver/http/core/handler.h"
 #include "cerver/http/core/http.h"
 #include "cerver/http/core/secure.h"
+#include "cerver/http/http2/internal.h"
 #include "cerver/http/websockets/client.h"
 #include "cerver/http/websockets/codes.h"
 #include "cerver/http/websockets/events.h"
@@ -191,7 +190,7 @@ static bool cerver_http_web_socket_time_passed (const u64 time, const u64 now) {
 
 }
 
-void cerver_http_web_socket_loop_output_started (CerverHttpWebSocket *web_socket) {
+static void cerver_http_web_socket_loop_output_until (CerverHttpWebSocket *web_socket) {
 
 	const unsigned int timeout = web_socket->settings.send_timeout;
 
@@ -199,6 +198,29 @@ void cerver_http_web_socket_loop_output_started (CerverHttpWebSocket *web_socket
 		(cerver_http_web_socket_loop_now (web_socket) + timeout) : CERVER_HTTP_WEB_SOCKET_NO_TIME;
 
 	cerver_http_web_socket_times_update (web_socket);
+
+}
+
+void cerver_http_web_socket_loop_output_started (CerverHttpWebSocket *web_socket) {
+
+	if (web_socket->transport->output_started) web_socket->transport->output_started (web_socket);
+
+	cerver_http_web_socket_loop_output_until (web_socket);
+
+}
+
+// the time of a frame ended: its peer did not take it, or the transport had to wait for others
+static void cerver_http_web_socket_loop_output_expired (CerverHttpWebSocket *web_socket) {
+
+	const CerverHttpWebSocketTransport *transport = web_socket->transport;
+
+	if (transport->output_waits && transport->output_waits (web_socket)) {
+		cerver_http_web_socket_loop_output_until (web_socket);
+	}
+
+	else {
+		cerver_http_web_socket_loop_failed (web_socket, CERVER_HTTP_WEB_SOCKET_ERROR_SEND);
+	}
 
 }
 
@@ -366,7 +388,7 @@ static void cerver_http_web_socket_loop_shutdown (CerverHttpWebSocket *web_socke
 	// the close of this side left whole: it was its last frame
 	cerver_http_web_socket_loop_secure_close (web_socket, true);
 
-	(void) shutdown (web_socket->source.handle.fd, SHUT_WR);
+	web_socket->transport->end_writes (web_socket);
 
 	if (web_socket->close_received && (web_socket->role == CERVER_HTTP_WEB_SOCKET_ROLE_SERVER)) {
 		web_socket->ending = true;
@@ -812,12 +834,12 @@ static void cerver_http_web_socket_loop_secure_fed (
 
 }
 
-// the backend reads one time for each time that it is asked: nothing is read while the handlers of the
+// its transport reads one time for each time that it is asked: nothing is read while the handlers of the
 // connection have what was already read
 static void cerver_http_web_socket_loop_read (CerverHttpWebSocket *web_socket) {
 
 	if (!web_socket->reading) {
-		if (event_backend_receive (cerver_http_web_socket_loop_get (web_socket)->backend, &web_socket->source.handle)) {
+		if (web_socket->transport->receive (web_socket)) {
 			cerver_http_web_socket_loop_failed (web_socket, CERVER_HTTP_WEB_SOCKET_ERROR_RECEIVE);
 		}
 
@@ -864,8 +886,7 @@ static void cerver_http_web_socket_loop_read_completed (
 
 #pragma region end
 
-// the socket of a connection of the server is the one of the connection of its peer; a client has only its fd
-static void cerver_http_web_socket_loop_socket_close (CerverHttpWebSocket *web_socket) {
+static void cerver_http_web_socket_loop_transport_close (CerverHttpWebSocket *web_socket) {
 
 	// the backend has nothing of the connection: its TLS ends here, in its loop, with its socket. A connection
 	// that was cut says its close_notify now, and one whose session failed, what its socket takes of its alert;
@@ -882,17 +903,7 @@ static void cerver_http_web_socket_loop_socket_close (CerverHttpWebSocket *web_s
 		web_socket->tls = NULL;
 	}
 
-	if (web_socket->peer) {
-		connection_drop (web_socket->cerver, web_socket->peer);
-
-		web_socket->peer = NULL;
-	}
-
-	else if (web_socket->source.handle.fd >= 0) {
-		(void) close (web_socket->source.handle.fd);
-	}
-
-	web_socket->source.handle.fd = -1;
+	web_socket->transport->close (web_socket);
 
 }
 
@@ -915,11 +926,9 @@ static void cerver_http_web_socket_loop_finish (CerverHttpWebSocket *web_socket)
 	// read before its frames are released: one that was half sent is a truncation
 	if (web_socket->tls) web_socket->secure.whole = cerver_http_web_socket_output_is_whole (web_socket);
 
-	const bool stopping = event_backend_stop (
-		cerver_http_web_socket_loop_get (web_socket)->backend, &web_socket->source.handle
-	) != 0;
+	const bool stopping = web_socket->transport->stop (web_socket);
 
-	// a backend with nothing to end has no send of the connection: none of the block that it had left since its
+	// a transport with nothing to end has no send of the connection: none of the block that it had left since its
 	// last completion, so its TLS can still say how it ends
 	if (!stopping) web_socket->secure.lent = false;
 
@@ -1004,7 +1013,7 @@ static bool cerver_http_web_socket_loop_settle (CerverHttpWebSocket *web_socket)
 
 			cerver_http_web_socket_registry_leave (web_socket);
 
-			cerver_http_web_socket_loop_socket_close (web_socket);
+			cerver_http_web_socket_loop_transport_close (web_socket);
 			break;
 
 		case CERVER_HTTP_WEB_SOCKET_END_REMOVE:
@@ -1064,8 +1073,13 @@ static void cerver_http_web_socket_loop_goes_on (CerverHttpWebSocket *web_socket
 			if (!busy) (void) cerver_http_web_socket_loop_ask (web_socket, CERVER_HTTP_WEB_SOCKET_ASK_PENDING);
 		}
 
-		else if (!busy && !cerver_http_web_socket_loop_answers (web_socket)) {
-			cerver_http_web_socket_loop_read (web_socket);
+		else if (!busy) {
+			if (!cerver_http_web_socket_loop_answers (web_socket)) cerver_http_web_socket_loop_read (web_socket);
+
+			// what it answers has no one to take it: it does not read either, so nothing else would end it
+			else if (web_socket->transport->has_left && web_socket->transport->has_left (web_socket)) {
+				cerver_http_web_socket_loop_peer_ended (web_socket);
+			}
 		}
 	}
 
@@ -1152,7 +1166,7 @@ static void cerver_http_web_socket_loop_expired (EventSource *source) {
 		const u64 now = cerver_http_web_socket_loop_now (web_socket);
 
 		if (cerver_http_web_socket_time_passed (web_socket->output_until, now)) {
-			cerver_http_web_socket_loop_failed (web_socket, CERVER_HTTP_WEB_SOCKET_ERROR_SEND);
+			cerver_http_web_socket_loop_output_expired (web_socket);
 		}
 
 		else if (cerver_http_web_socket_time_passed (web_socket->close_until, now)) {
@@ -1299,10 +1313,25 @@ static void cerver_http_web_socket_loop_given (EventSource *source) {
 	}
 
 	if (web_socket->end == CERVER_HTTP_WEB_SOCKET_END_NONE) {
+		if ((asked & CERVER_HTTP_WEB_SOCKET_ASK_TRANSPORT) && !web_socket->ending) web_socket->transport->turn (web_socket);
+
 		cerver_http_web_socket_loop_asked (web_socket, asked);
 	}
 
 	cerver_http_web_socket_loop_leave (web_socket);
+
+}
+
+void cerver_http_web_socket_loop_transport_completed (
+	CerverHttpWebSocket *web_socket, const EventCompletion *completion
+) {
+
+	switch (completion->operation) {
+		case EVENT_OPERATION_RECEIVE: cerver_http_web_socket_loop_read_completed (web_socket, completion); break;
+		case EVENT_OPERATION_SEND: cerver_http_web_socket_output_sent (web_socket, completion->result); break;
+
+		default: break;
+	}
 
 }
 
@@ -1320,12 +1349,7 @@ static void cerver_http_web_socket_loop_completed (EventSource *source, const Ev
 	}
 
 	else if (web_socket->end == CERVER_HTTP_WEB_SOCKET_END_NONE) {
-		switch (completion->operation) {
-			case EVENT_OPERATION_RECEIVE: cerver_http_web_socket_loop_read_completed (web_socket, completion); break;
-			case EVENT_OPERATION_SEND: cerver_http_web_socket_output_sent (web_socket, completion->result); break;
-
-			default: break;
-		}
+		cerver_http_web_socket_loop_transport_completed (web_socket, completion);
 	}
 
 	cerver_http_web_socket_loop_leave (web_socket);
@@ -1408,44 +1432,97 @@ bool cerver_http_web_socket_loop_add (EventLoop *loop, CerverHttpWebSocket *web_
 
 }
 
+// the connection of a request whose handshake ended, that is not of its loop yet: the place that the upgrade reserved
+// is still the one of its handshake
+static CerverHttpWebSocket *cerver_http_web_socket_start_create (
+	EventLoop *loop, CerverReceive *cr, HttpReceive *http_receive
+) {
+
+	CerverHttpWebSocketHandshake *handshake = http_receive->web_socket;
+
+	CerverHttpWebSocket *web_socket = (cr->connection && handshake && http_receive->upgraded) ?
+		cerver_http_web_socket_server_create (cr, http_receive, handshake) : NULL;
+
+	if (web_socket) {
+		unsigned int lane = EVENT_LOOP_LANE_DEFAULT;
+		EventDispatcher *dispatcher = http_connection_pool_dispatcher (
+			http_receive->http_cerver, http_receive->endpoint, loop, &lane
+		);
+
+		cerver_http_web_socket_events_init (web_socket, dispatcher, lane);
+	}
+
+	return web_socket;
+
+}
+
+// the place that the upgrade reserved is the one of the connection once its loop has it
+static bool cerver_http_web_socket_start_add (
+	EventLoop *loop, CerverHttpWebSocket *web_socket, CerverHttpWebSocketHandshake *handshake, const int fd
+) {
+
+	const bool reserved = handshake->reserved;
+	handshake->reserved = false;
+
+	const bool added = cerver_http_web_socket_loop_add (loop, web_socket, fd);
+	if (!added) handshake->reserved = reserved;
+
+	return added;
+
+}
+
 bool cerver_http_web_socket_start (
 	EventLoop *loop, CerverReceive *cr, HttpReceive *http_receive, TlsConnection *tls
 ) {
 
+	CerverHttpWebSocket *web_socket = (loop && cr && http_receive) ?
+		cerver_http_web_socket_start_create (loop, cr, http_receive) : NULL;
+
 	bool started = false;
+	if (web_socket) {
+		web_socket->peer = cr->connection;
 
-	CerverHttpWebSocketHandshake *handshake = http_receive ? http_receive->web_socket : NULL;
-	if (loop && cr && cr->connection && handshake && http_receive->upgraded) {
-		CerverHttpWebSocket *web_socket = cerver_http_web_socket_server_create (cr, http_receive, handshake);
-		if (web_socket) {
-			unsigned int lane = EVENT_LOOP_LANE_DEFAULT;
-			EventDispatcher *dispatcher = http_connection_pool_dispatcher (
-				http_receive->http_cerver, http_receive->endpoint, loop, &lane
-			);
+		// the records of its socket are of the TLS of its request, that goes on with the connection
+		web_socket->tls = tls;
 
-			cerver_http_web_socket_events_init (web_socket, dispatcher, lane);
+		started = cerver_http_web_socket_start_add (
+			loop, web_socket, http_receive->web_socket, cr->connection->socket->sock_fd
+		);
 
-			// the place that the upgrade reserved is the one of the connection from here
-			const bool reserved = handshake->reserved;
-			handshake->reserved = false;
+		if (!started) {
+			web_socket->peer = NULL;
 
-			web_socket->peer = cr->connection;
+			// who called still has it
+			web_socket->tls = NULL;
 
-			// the records of its socket are of the TLS of its request, that goes on with the connection
-			web_socket->tls = tls;
+			cerver_http_web_socket_release (web_socket);
+		}
+	}
 
-			started = cerver_http_web_socket_loop_add (loop, web_socket, cr->connection->socket->sock_fd);
+	return started;
 
-			if (!started) {
-				handshake->reserved = reserved;
+}
 
-				web_socket->peer = NULL;
+bool cerver_http_web_socket_start_tunnel (HttpConnection *tunnel) {
 
-				// who called still has it
-				web_socket->tls = NULL;
+	CerverHttpWebSocket *web_socket = cerver_http_web_socket_start_create (
+		tunnel->loop, &tunnel->cerver_receive, &tunnel->receive
+	);
 
-				cerver_http_web_socket_release (web_socket);
-			}
+	bool started = false;
+	if (web_socket) {
+		// its on_open () can already send
+		web_socket->transport = http2_tunnel_transport ();
+		web_socket->tunnel = tunnel;
+		tunnel->stream->tunnel.web_socket = web_socket;
+
+		started = cerver_http_web_socket_start_add (tunnel->loop, web_socket, tunnel->receive.web_socket, -1);
+
+		if (!started) {
+			tunnel->stream->tunnel.web_socket = NULL;
+			web_socket->tunnel = NULL;
+
+			cerver_http_web_socket_release (web_socket);
 		}
 	}
 

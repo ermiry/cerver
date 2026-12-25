@@ -37,6 +37,7 @@
 #include "cerver/http/headers/buffer.h"
 #include "cerver/http/headers/fields.h"
 #include "cerver/http/http2/internal.h"
+#include "cerver/http/http2/priority.h"
 #include "cerver/http/requests/content.h"
 #include "cerver/http/requests/request.h"
 #include "cerver/http/responses/compression.h"
@@ -2093,6 +2094,42 @@ static u8 http_response_stream_send (
 	}
 
 	free (head->bytes);
+
+	return retval;
+
+}
+
+u8 http_response_tunnel_send (
+	const HttpReceive *http_receive, const HttpHeaders *agreed, const HttpHeaders *headers
+) {
+
+	u8 retval = 1;
+
+	HttpResponseHead head;
+	http_response_head_start (&head, HTTP_STATUS_OK);
+
+	http_response_head_field (
+		&head, HTTP_HEADER_SERVER,
+		http_response_server_name, sizeof (http_response_server_name) - 1,
+		http_response_server_value, sizeof (http_response_server_value) - 1
+	);
+
+	http_response_head_list (&head, NULL, agreed, false);
+	http_response_head_list (&head, NULL, headers, false);
+
+	http_response_mark_responded (http_receive);
+
+	int error = ENOMEM;
+	if (!head.failed) {
+		head.bytes[sizeof (u32)] = (char) HTTP_CONNECTION_HEAD_FLAG_TUNNEL;
+
+		retval = http_connection_send_head (http_receive->connection, head.bytes, head.used, &error);
+	}
+
+	if (retval) http_response_send_failed (http_receive, "http2", error ? error : EPIPE, head.used);
+	else http_response_sent (http_receive, HTTP_STATUS_OK, head.used);
+
+	free (head.bytes);
 
 	return retval;
 
@@ -4327,6 +4364,19 @@ u8 cerver_http_response_add_header_with_name (
 	HttpResponse *writer = context ? http_response_writer_get (context) : NULL;
 
 	return writer ? http_response_header_add_with_name (writer, name, value) : 1;
+
+}
+
+u8 cerver_http_response_set_priority (
+	CerverHttpContext *context, const u8 urgency, const bool incremental
+) {
+
+	const Http2Priority priority = { urgency, incremental };
+
+	char value[HTTP2_PRIORITY_VALUE_SIZE] = { 0 };
+
+	return http2_priority_write (&priority, value, HTTP2_PRIORITY_VALUE_SIZE) ?
+		cerver_http_response_set_header_with_name (context, HTTP2_PRIORITY_HEADER, value) : 1;
 
 }
 

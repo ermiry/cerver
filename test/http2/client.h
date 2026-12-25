@@ -216,6 +216,9 @@ extern void http2_client_response_end (Http2TestResponse *response);
 // the value of a field of a response, NULL without it
 extern const char *http2_client_response_field (const Http2TestResponse *response, const char *name);
 
+// takes a frame that http2_client_next () gave as one of a response, whose DATA is given back with auto_window
+extern void http2_client_response_frame (Http2TestClient *client, Http2TestResponse *response, const Http2TestFrame *frame);
+
 // reads frames until every response ended (their END_STREAM or their RST_STREAM)
 // returns false on a timeout, a GOAWAY or when the connection ended before
 extern bool http2_client_collect (Http2TestClient *client, Http2TestResponse *responses, const unsigned int count, const int timeout);
