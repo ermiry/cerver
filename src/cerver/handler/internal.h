@@ -14,6 +14,8 @@
 
 #include "cerver/config.h"
 
+#include "cerver/handler/handler.h"
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -100,6 +102,15 @@ struct _Connection;
  * @since 2.1b-22
  */
 CERVER_HIDDEN void cerver_register_new_connection_ready (struct _Cerver *cerver, struct _Connection *connection);
+
+/**
+ * @internal
+ * @brief Removes the connection of a receive from the cerver when a handler closed it while it was received.
+ *
+ * @param[in] cr the receive
+ * @param[in] sock_fd the fd that was received
+ */
+CERVER_HIDDEN void cerver_receive_remove_closed (CerverReceive *cr, const i32 sock_fd);
 
 #ifdef __cplusplus
 }

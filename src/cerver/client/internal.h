@@ -136,6 +136,37 @@ CERVER_HIDDEN ClientConnectionsStatus client_remove_connection (
 
 /**
  * @internal
+ * @brief Marks a client that asked to disconnect and asks its other connections to end. The thread that receives from
+ * each connection removes it with client_remove_connection (), and the last one deletes the client.
+ *
+ * @param[in,out] cerver the cerver
+ * @param[in,out] client the client, it is still valid after the call
+ * @param[in] connection the connection of the request, that its thread removes next
+ * @return true if the client was not disconnecting, so the caller triggers CERVER_EVENT_CLIENT_DISCONNECTED
+ */
+CERVER_HIDDEN bool client_disconnect_request (
+	struct _Cerver *cerver, Client *client, const Connection *connection
+);
+
+/**
+ * @internal
+ * @brief Removes a connection that was closed while its thread received from it, as client_remove_connection (). It
+ * does nothing when the client does not have it anymore.
+ *
+ * @param[in,out] cerver the cerver
+ * @param[in,out] client the client that the map of the cerver has for the sock fd, invalid when it had no more
+ * connections
+ * @param[in] connection the connection, it can be a deleted one
+ * @param[in] socket the socket that was received, with a reference
+ * @param[in] sock_fd the fd that the socket had
+ */
+CERVER_HIDDEN void client_remove_closed_connection (
+	struct _Cerver *cerver, Client *client, Connection *connection,
+	const struct _Socket *socket, const i32 sock_fd
+);
+
+/**
+ * @internal
  * @brief Searches the client of a session id and adds the connection to it, in a single step.
  *
  * @param[in,out] cerver the cerver, with sessions

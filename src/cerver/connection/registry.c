@@ -270,6 +270,27 @@ u8 connection_add_to_cerver (
 
 }
 
+// removes a connection by the sock fd that it had before it was closed
+u8 connection_remove_sock_fd_from_cerver (
+	Cerver *cerver, const Connection *connection, const i32 sock_fd
+) {
+
+	u8 errors = 0;
+
+	if (
+		(cerver->handler_type == CERVER_HANDLER_TYPE_POLL)
+		&& !lobby_connection_is_moving (cerver, connection)
+		&& !lobby_connection_closed (cerver, connection, sock_fd)
+	) {
+		errors |= cerver_poll_unregister_sock_fd (cerver, sock_fd);
+	}
+
+	if (!htab_remove (cerver->client_sock_fd_map, &sock_fd, sizeof (i32))) errors |= 1;
+
+	return errors;
+
+}
+
 // removes the connection's sock fd from the cerver's poll array and then removes the connection
 // from the cerver's structures
 // this method is equivalent to call connection_unregister_from_cerver_poll () & connection_unregister_from_cerver ()

@@ -17,6 +17,7 @@
 #include "cerver/client/internal.h"
 #include "cerver/connection/connection.h"
 #include "cerver/connection/end.h"
+#include "cerver/connection/internal.h"
 #include "cerver/connection/lifecycle.h"
 #include "cerver/connection/registry.h"
 #include "cerver/core/cerver.h"
@@ -31,6 +32,7 @@
 #include "cerver/packets/packets.h"
 
 #include "cerver/game/game.h"
+#include "cerver/game/internal.h"
 
 #include "cerver/threads/thread.h"
 
@@ -790,35 +792,38 @@ u8 client_connection_drop (
 
 }
 
-// only one thread ends a client: the first one that finds it without connections,
-// and a client that ends does not get more of them
-static bool client_end_is_mine (Client *client) {
+// what a thread finds when it takes its connection out of the client
+typedef struct ClientConnectionTaken {
 
-	const bool mine = !client->drop_client && dlist_is_empty (client->connections);
-	if (mine) client->drop_client = true;
+	bool taken;					// the client had the connection
+	bool last;					// the client has no more connections, and this thread ends it
+	bool disconnected;			// the client asked to disconnect, its events are the ones of the request
 
-	return mine;
+} ClientConnectionTaken;
 
-}
-
-// takes the connection of a thread out of its client,
-// and sets last in the same step when that thread is the one that ends the client
+// takes the connection of a thread out of its client, in a single step that also tells who ends the client:
+// a client that is ending, or without connections, does not get more of them, so only one thread is the last
 // the threads of a game cerver go through the connections of its clients with its lock
-// returns true if the client had the connection
-static bool client_connection_take_from_cerver (
-	Cerver *cerver, Client *client, const Connection *connection, bool *last
+static ClientConnectionTaken client_connection_take_from_cerver (
+	Cerver *cerver, Client *client, const Connection *connection
 ) {
+
+	ClientConnectionTaken result = { false, false, false };
 
 	game_cerver_lock (cerver);
 	(void) pthread_mutex_lock (client->connections->mutex);
 
-	const bool taken = (dlist_remove (client->connections, connection, client_connection_same) != NULL);
-	*last = client_end_is_mine (client);
+	result.taken = (dlist_remove (client->connections, connection, client_connection_same) != NULL);
+	result.disconnected = client->drop_client;
+
+	// the application can take the connections out before their threads end
+	result.last = dlist_is_empty (client->connections) && (result.taken || !client->drop_client);
+	if (result.last) client->drop_client = true;
 
 	(void) pthread_mutex_unlock (client->connections->mutex);
 	game_cerver_unlock (cerver);
 
-	return taken;
+	return result;
 
 }
 
@@ -833,9 +838,13 @@ static bool client_connection_has (Client *client, const Connection *connection)
 
 }
 
-static void client_end_from_cerver (Cerver *cerver, Client *client) {
+// with a thread for each connection, a client that asked to disconnect already left the cerver
+static void client_end_from_cerver (Cerver *cerver, Client *client, const bool disconnected) {
 
-	(void) client_remove_from_cerver (cerver, client);
+	if (!disconnected || (cerver->handler_type != CERVER_HANDLER_TYPE_THREADS)) {
+		(void) client_remove_from_cerver (cerver, client);
+	}
+
 	client_delete (client);
 
 }
@@ -847,25 +856,24 @@ ClientConnectionsStatus client_remove_connection (
 ) {
 
 	// out of the poll & the maps while its sock fd is still open, so no other connection has it
-	if (client_connection_has (client, connection)) {
+	if (client_connection_has (client, connection) && (connection->socket->sock_fd > -1)) {
 		(void) connection_remove_from_cerver (cerver, connection);
 	}
 
-	bool last = false;
-	const bool taken = client_connection_take_from_cerver (cerver, client, connection, &last);
-	if (taken) {
-		connection_drop (cerver, connection);
+	const ClientConnectionTaken result = client_connection_take_from_cerver (cerver, client, connection);
+	const bool events = result.taken && !result.disconnected;
 
-		cerver_event_trigger (CERVER_EVENT_CLIENT_CLOSE_CONNECTION, cerver, NULL, NULL);
+	if (result.taken) connection_drop (cerver, connection);
+
+	if (events) cerver_event_trigger (CERVER_EVENT_CLIENT_CLOSE_CONNECTION, cerver, NULL, NULL);
+
+	if (result.last) {
+		client_end_from_cerver (cerver, client, result.disconnected);
+
+		if (events) cerver_event_trigger (CERVER_EVENT_CLIENT_DROPPED, cerver, NULL, NULL);
 	}
 
-	if (last) {
-		client_end_from_cerver (cerver, client);
-
-		if (taken) cerver_event_trigger (CERVER_EVENT_CLIENT_DROPPED, cerver, NULL, NULL);
-	}
-
-	return (taken || last) ? CLIENT_CONNECTIONS_STATUS_DROPPED : CLIENT_CONNECTIONS_STATUS_ERROR;
+	return (result.taken || result.last) ? CLIENT_CONNECTIONS_STATUS_DROPPED : CLIENT_CONNECTIONS_STATUS_ERROR;
 
 }
 
@@ -874,10 +882,62 @@ void client_connection_give_back (
 	Cerver *cerver, Client *client, Connection *connection
 ) {
 
-	bool last = false;
-	if (client_connection_take_from_cerver (cerver, client, connection, &last)) connection->client = NULL;
+	const ClientConnectionTaken result = client_connection_take_from_cerver (cerver, client, connection);
+	if (result.taken) connection->client = NULL;
 
-	if (last) client_end_from_cerver (cerver, client);
+	if (result.last) client_end_from_cerver (cerver, client, result.disconnected);
+
+}
+
+// each connection is removed by the thread that receives from it,
+// so the other ones of the client are only asked to end
+// returns true if the client was not disconnecting
+bool client_disconnect_request (
+	Cerver *cerver, Client *client, const Connection *connection
+) {
+
+	(void) pthread_mutex_lock (client->connections->mutex);
+
+	// the application could have taken the connection out, then its thread ends the client without the mark
+	const bool first = !client->drop_client;
+	const bool marked = first && dlist_is_not_empty (client->connections);
+	if (marked) client->drop_client = true;
+
+	for (ListElement *le = dlist_start (client->connections); le; le = le->next) {
+		if (le->data != connection) (void) connection_drop_request ((Connection *) le->data);
+	}
+
+	(void) pthread_mutex_unlock (client->connections->mutex);
+
+	// its session id can be the one of a new client before the last thread ends,
+	// a poll keeps it because the teardown of the cerver releases the clients that it has
+	if (marked && (cerver->handler_type == CERVER_HANDLER_TYPE_THREADS)) {
+		(void) client_remove_from_cerver (cerver, client);
+	}
+
+	return first;
+
+}
+
+// a handler of the application can end the connection that is received, and it stays in the client
+// the client is the one that the map has for the sock fd that the connection had,
+// and the socket tells the connection from a new one with the same address
+void client_remove_closed_connection (
+	Cerver *cerver, Client *client, Connection *connection, const Socket *socket, const i32 sock_fd
+) {
+
+	(void) pthread_mutex_lock (client->connections->mutex);
+	const bool closed = client_connection_is_registered (client, connection) && (connection->socket == socket);
+	(void) pthread_mutex_unlock (client->connections->mutex);
+
+	if (closed) {
+		(void) connection_remove_sock_fd_from_cerver (cerver, connection, sock_fd);
+
+		// the player of the client leaves its lobby
+		game_connection_end (cerver, client, connection);
+
+		(void) client_remove_connection (cerver, client, connection);
+	}
 
 }
 
