@@ -1008,6 +1008,22 @@ void game_connection_end (Cerver *cerver, Client *client, Connection *connection
 
 }
 
+// nobody received from the connection: the player stays while its client has another one
+void game_connection_reject (Cerver *cerver, Client *client, Connection *connection) {
+
+	if (game_cerver_of (cerver) && client && connection) {
+		game_cerver_lock (cerver);
+
+		connection->leaving = true;
+		const bool ending = player_client_is_ending (client);
+
+		game_cerver_unlock (cerver);
+
+		if (ending) game_connection_end (cerver, client, connection);
+	}
+
+}
+
 #pragma endregion
 
 /*** Game Client ***/

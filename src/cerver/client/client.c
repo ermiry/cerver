@@ -714,6 +714,14 @@ u8 client_connection_drop (
 
 }
 
+void client_set_dropped (Client *client) {
+
+	(void) pthread_mutex_lock (client->connections->mutex);
+	client->drop_client = true;
+	(void) pthread_mutex_unlock (client->connections->mutex);
+
+}
+
 // the threads of a game cerver go through the connections of its clients with its lock,
 // so the one that ends leaves the list with that lock, and it is deleted after the unlock
 // returns 0 on success, 1 on error
@@ -723,8 +731,6 @@ static u8 client_connection_drop_from_cerver (
 
 	game_cerver_lock (cerver);
 	const bool removed = (dlist_remove (client->connections, connection, NULL) != NULL);
-	// the client is deleted without its last connection, it does not get another player
-	if (removed && dlist_is_empty (client->connections)) client->drop_client = true;
 	game_cerver_unlock (cerver);
 
 	if (removed) connection_drop (cerver, connection);
@@ -778,6 +784,7 @@ ClientConnectionsStatus client_remove_connection_with_sock_fd (
 				(void) connection_remove_from_cerver (cerver, connection);
 
 				// remove, close & delete the connection
+				client_set_dropped (client);
 				if (!client_connection_drop_from_cerver (cerver, client, connection)) {
 					cerver_event_trigger (
 						CERVER_EVENT_CLIENT_CLOSE_CONNECTION,

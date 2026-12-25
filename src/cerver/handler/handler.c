@@ -24,6 +24,7 @@
 #include "cerver/auth/auth.h"
 #include "cerver/auth/hold.h"
 #include "cerver/client/client.h"
+#include "cerver/client/internal.h"
 #include "cerver/connection/connection.h"
 #include "cerver/connection/data.h"
 #include "cerver/connection/end.h"
@@ -2193,7 +2194,7 @@ static void cerver_receive_threads_reject (void *cerver_receive_ptr) {
 
 	if (cr->socket->sock_fd > -1) {
 		// the action of an event could join its client to a lobby
-		game_connection_end (cr->cerver, cr->client, cr->connection);
+		game_connection_reject (cr->cerver, cr->client, cr->connection);
 
 		client_remove_connection_with_sock_fd (
 			cr->cerver, cr->client, cr->socket->sock_fd
@@ -2393,6 +2394,8 @@ void cerver_new_connection_release (
 		"Cerver %s failed to start the handler of the connection with sock fd <%d>",
 		cerver->info->name, connection->socket->sock_fd
 	);
+
+	client_set_dropped (client);
 
 	// the action of an event could join its client to a lobby
 	game_connection_end (cerver, client, connection);
