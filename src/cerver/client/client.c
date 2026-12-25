@@ -949,6 +949,9 @@ void client_connection_give_back (
 	}
 
 	if (result.last) {
+		// the action of an event could join its client to a lobby again
+		game_client_end (cerver, client);
+
 		client_end_from_cerver (cerver, client, result.disconnected);
 
 		if (!result.disconnected) cerver_event_trigger (CERVER_EVENT_CLIENT_DROPPED, cerver, NULL, NULL);

@@ -1013,6 +1013,7 @@ void game_connection_end (Cerver *cerver, Client *client, Connection *connection
 	if (game_cerver_of (cerver) && client && connection) {
 		game_cerver_lock (cerver);
 		Lobby *lobby = lobby_reference (connection->lobby);
+		connection->leaving = true;
 		game_cerver_unlock (cerver);
 
 		if (lobby) game_lobby_client_leave (cerver, client, lobby);
