@@ -1,40 +1,6 @@
 ## General
-- Removing each connection of a client in only a single step
-- Removing the connections of a client that is disconnecting
-- Leaving in the socket the data that follows authentications
-- Reserving the place of every admin before accepting them
-- Answering an error for the responses without their header
-- Added internal methods to find the data of the collections
-- Removing closed connections of the clients from the maps
-- Closing the sockets without holding the mutex of the close
-- Closing each connection in the thread that receives from it
-- Asking the received connections of dropped clients to end
-- Removing from the polls fds that do not have a connection
-- Adding the connections of admins with their client's mutex
-- Releasing the places of connections taken by applications
-- Releasing the place of the connections taken in their event
-- Taking the player of a rejected connection out of the lobby
-- Denying another player to the clients that are being ended
-- Receiving in every one of the polls without waiting for data
-- Keeping the player when one of its connections is rejected
-- Added the changes of the 2.0b-90 to the incompatibilities
+- Leaving the received connections of clients to their thread
+- Adding the changes of the 2.0b-91 to the incompatibilities
 
 ## Tests
-- Added the test of connections removed by a single thread
-- Added the tests of the clients that disconnect while in use
-- Added the tests of the packets behind the authentications
-- Added the tests of the packets behind an admin credential
-- Added faults in the headers of the responses and the files
-- Added more tests of events that end their own connection
-- Added the test of a socket whose close waits for the linger
-- Added the tests of the connections that other threads end
-- Added the tests of clients dropped by many other threads
-- Added the tests of the fds that remain without connection
-- Added the tests of connections dropped by their handlers
-- Added the tests of split packets and of teardowns on hold
-- Added the tests of the balancer with authenticated clients
-- Added the tests of the connections taken by event actions
-- Added the test of a player whose connection was rejected
-- Added the tests of the clients that join lobbies as they end
-- Added the test of the players that come back to a poll slot
-- Added the tests of players that have a rejected connection
+- Added the tests of the received connections of the clients

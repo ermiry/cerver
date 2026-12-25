@@ -3,6 +3,15 @@
 The changes of each version that can break code, binaries or peers built with the version before it, the newest first.
 Unlike `CHANGELOG.md`, which only has the current version, every entry stays here.
 
+## 2.0b-91 (from 2.0b-90)
+
+The functions, their signatures and the ABI are the same.
+
+- **`client_connection_remove ()` and `client_connection_unregister ()` return 1 for a connection that a thread of the
+  cerver already receives from,** like in the handler of its packet, and it stays in its client. End it with
+  `client_connection_drop ()`. The actions of `CERVER_EVENT_CLIENT_SUCCESS_AUTH`, `CERVER_EVENT_CLIENT_CONNECTED` and
+  `CERVER_EVENT_CLIENT_NEW_CONNECTION` take connections out as before, and so does a client that connects to a cerver.
+
 ## 2.0b-90 (from 2.0b-89)
 
 The functions, their signatures and the ABI are the same.

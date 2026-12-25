@@ -65,6 +65,20 @@ static Cerver *client_start_cerver (const Client *client) {
 
 static bool client_is_starting (const Client *client) { return (client_start_cerver (client) != NULL); }
 
+// the events of the connection run, and its handler has not started
+static bool client_connection_is_starting (const Client *client, const Connection *connection) {
+
+	(void) pthread_mutex_lock (&client_starts_mutex);
+
+	const ClientStart *start = client_starts;
+	while (start && ((start->client != client) || (start->connection != connection))) start = start->next;
+
+	(void) pthread_mutex_unlock (&client_starts_mutex);
+
+	return (start != NULL);
+
+}
+
 #pragma region aux
 
 ClientConnection *client_connection_aux_new (
@@ -742,7 +756,7 @@ static bool client_connection_is_ending (Connection *connection) {
 // takes a connection out of the list of its client; from then on it belongs to who took it out
 // the thread that ends a connection deletes it, so one that is ending stays in the client
 // returns 0 on success, 1 when the client does not have it or it is ending
-static u8 client_connection_take_out (Client *client, Connection *connection) {
+static u8 client_connection_take_out (Client *client, Connection *connection, const bool owner) {
 
 	u8 retval = 1;
 
@@ -756,7 +770,13 @@ static u8 client_connection_take_out (Client *client, Connection *connection) {
 	(void) pthread_mutex_lock (client->connections->mutex);
 
 	// one that is not in the list can be a deleted one
-	if (client_connection_is_registered (client, connection) && !client_connection_is_ending (connection)) {
+	const bool found = client_connection_is_registered (client, connection) && !client_connection_is_ending (connection);
+
+	// the thread of the cerver that receives from it uses its client until it ends
+	if (
+		found
+		&& (owner || !connection_is_received (connection) || client_connection_is_starting (client, connection))
+	) {
 		(void) dlist_remove (client->connections, connection, client_connection_same);
 
 		connection_release (connection);
@@ -771,6 +791,12 @@ static u8 client_connection_take_out (Client *client, Connection *connection) {
 	if (cerver) game_cerver_unlock (cerver);
 
 	return retval;
+
+}
+
+u8 client_connection_remove_owned (Client *client, Connection *connection) {
+
+	return client_connection_take_out (client, connection, true);
 
 }
 
@@ -791,7 +817,7 @@ u8 client_connection_remove (
 
 	u8 retval = 1;
 
-	if (client && connection) retval = client_connection_take_out (client, connection);
+	if (client && connection) retval = client_connection_take_out (client, connection, false);
 
 	return retval;
 
@@ -1028,10 +1054,13 @@ void client_remove_closed_connection (
 
 }
 
-void client_start_begin (ClientStart *start, Cerver *cerver, Client *client) {
+void client_start_begin (
+	ClientStart *start, Cerver *cerver, Client *client, const Connection *connection
+) {
 
 	start->cerver = cerver;
 	start->client = client;
+	start->connection = connection;
 
 	(void) pthread_mutex_lock (&client_starts_mutex);
 	start->next = client_starts;
@@ -1862,7 +1891,7 @@ int client_connection_unregister (
 	int retval = 1;
 
 	if (client && connection) {
-		retval = client_connection_take_out (client, connection);
+		retval = client_connection_take_out (client, connection, false);
 	}
 
 	return retval;
