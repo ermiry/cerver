@@ -48,6 +48,7 @@
 #include "cerver/http/headers/fields.h"
 #include "cerver/http/parser/body.h"
 #include "cerver/http/parser/head.h"
+#include "cerver/http/parser/internal.h"
 #include "cerver/http/parser/parser.h"
 #include "cerver/http/requests/method.h"
 #include "cerver/http/requests/multipart.h"
@@ -2863,7 +2864,13 @@ bool http_receive_keeps_connection (HttpReceive *http_receive) {
 // the request of an event loop is not handled in the parse: its loop answers it or gives it to the pool
 // one request is handled at a time: the parse stops here, and the owner of the connection
 // starts the next request (a pipelined one in the same buffer) once this one was answered
+// returns 0 on success, 1 if the request was rejected
 static int http_receive_handle_message_completed (HttpReceive *http_receive) {
+
+	// a multi-part body without its last boundary is not complete
+	if (http_receive->mpart_parser && http_multipart_is_cut (http_receive->mpart_parser)) {
+		return http_receive_reject (http_receive, bad_request_error, HTTP_RECEIVE_STATUS_PARSER_ERROR);
+	}
 
 	http_receive->receive_status = HTTP_RECEIVE_STATUS_COMPLETED;
 	http_receive->stage = HTTP_STAGE_HANDLER;
@@ -3169,7 +3176,8 @@ static HttpReceiveParse http_receive_parse_body (
 			case CERVER_HTTP_PARSER_RESULT_MORE: return HTTP_RECEIVE_PARSE_MORE;
 
 			case CERVER_HTTP_PARSER_RESULT_COMPLETE:
-				(void) http_receive_handle_message_completed (http_receive);
+				if (http_receive_handle_message_completed (http_receive)) return HTTP_RECEIVE_PARSE_ERROR;
+
 				return parser->upgrade ? HTTP_RECEIVE_PARSE_UPGRADE : HTTP_RECEIVE_PARSE_PAUSED;
 
 			default:
@@ -3220,9 +3228,8 @@ HttpReceiveParse http_receive_head_given (HttpReceive *http_receive, const bool 
 	HttpReceiveParse result = http_receive_head_read (http_receive);
 
 	if ((result == HTTP_RECEIVE_PARSE_MORE) && ended) {
-		(void) http_receive_handle_message_completed (http_receive);
-
-		result = HTTP_RECEIVE_PARSE_PAUSED;
+		result = http_receive_handle_message_completed (http_receive) ?
+			HTTP_RECEIVE_PARSE_ERROR : HTTP_RECEIVE_PARSE_PAUSED;
 	}
 
 	return result;
@@ -3239,9 +3246,8 @@ HttpReceiveParse http_receive_body_given (
 
 	if (!ended) return HTTP_RECEIVE_PARSE_MORE;
 
-	(void) http_receive_handle_message_completed (http_receive);
-
-	return HTTP_RECEIVE_PARSE_PAUSED;
+	return http_receive_handle_message_completed (http_receive) ?
+		HTTP_RECEIVE_PARSE_ERROR : HTTP_RECEIVE_PARSE_PAUSED;
 
 }
 

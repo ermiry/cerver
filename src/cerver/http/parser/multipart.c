@@ -2,6 +2,7 @@
 #include <stddef.h>
 #include <string.h>
 
+#include "cerver/http/parser/internal.h"
 #include "cerver/http/parser/multipart.h"
 
 #define HTTP_MULTIPART_CR				'\r'
@@ -75,6 +76,12 @@ bool cerver_http_multipart_init (
 bool cerver_http_multipart_complete (const CerverHttpMultipart *multipart) {
 
 	return multipart->state == HTTP_MULTIPART_STATE_END;
+
+}
+
+bool http_multipart_is_cut (const CerverHttpMultipart *multipart) {
+
+	return (multipart->state != HTTP_MULTIPART_STATE_START) && !cerver_http_multipart_complete (multipart);
 
 }
 
