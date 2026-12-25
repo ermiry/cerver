@@ -205,6 +205,8 @@ Cerver *cerver_new (void) {
 		cerver->n_listeners = 0;
 		cerver->listening_port = 0;
 		cerver->accepted_connections = 0;
+
+		cerver->start_failed = false;
 	}
 
 	return cerver;

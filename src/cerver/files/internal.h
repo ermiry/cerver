@@ -102,6 +102,9 @@ u8 file_receive_actual (
 	char **saved_filename
 );
 
+/** @internal @brief The sender of a file can be as slow as it wants. */
+#define FILE_RECEIVE_NO_MIN_RATE		0
+
 /**
  * @internal
  * @brief Saves a file in a new path, "<path>/<time>-<random>-<filename>": while the name already exists it tries
@@ -113,6 +116,8 @@ u8 file_receive_actual (
  * @param[in] file_data the first bytes of the file that came in the buffer of the packet, it can be NULL
  * @param[in] file_data_len the bytes of file_data
  * @param[in] path the directory where the file is saved
+ * @param[in] min_rate the bytes per second that the sender has to keep, #FILE_RECEIVE_NO_MIN_RATE for none; see
+ * file_cerver_set_min_receive_rate ()
  * @param[out] saved_filename the path where the file was saved, allocated with malloc (); NULL on error
  * @retval 0 the whole file was saved
  * @retval 1 every name already existed, or the file could not be opened, written or received; a file that was
@@ -126,7 +131,7 @@ CERVER_HIDDEN u8 file_receive_unique (
 	Connection *connection,
 	FileHeader *file_header,
 	const char *file_data, size_t file_data_len,
-	const char *path, char **saved_filename
+	const char *path, const u32 min_rate, char **saved_filename
 );
 
 #ifdef __cplusplus

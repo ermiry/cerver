@@ -619,6 +619,9 @@ CERVER_EXPORT void client_got_disconnected (Client *client);
  * The packets that were already received with the one of the handler are still handled.
  * The delete_data of its data then runs after the call and in another thread, so what it uses must not be released yet.
  *
+ * In an UDP cerver the call does not wait either: the thread that receives the datagrams removes the peers of the
+ * client after the one that it handles, or when its poll ends (cerver_set_poll_time_out ()).
+ *
  * @param[in,out] cerver the cerver
  * @param[in] client the client, it can not be used after the call; a NULL argument does nothing
  * @note The cerver deletes a client that disconnects: another thread can only call it once, and with a client that is
@@ -651,9 +654,10 @@ CERVER_EXPORT u8 client_connection_add (
  *
  * In a TCP cerver, the actions of CERVER_EVENT_CLIENT_SUCCESS_AUTH, CERVER_EVENT_CLIENT_CONNECTED and
  * CERVER_EVENT_CLIENT_NEW_CONNECTION that run without their own thread can do it with the connection of their event,
- * unless they created a lobby with its client or joined it to one. It waits for the threads that send to the lobbies
- * of a game cerver, so it must not be called with a mutex that the methods of their game types take. A client without
- * more connections is deleted when the actions return, so it must not be used after them.
+ * unless they created a lobby with its client or joined it to one. It waits for the lock of a game cerver, so it must
+ * not be called with a mutex that the methods of its game types take. A thread that already sends to the lobby of the
+ * client can still send its packet to the connection, and end it if the send times out. A client without more
+ * connections is deleted when the actions return, so it must not be used after them.
  *
  * @param[in,out] client the client
  * @param[in] connection the connection
@@ -948,9 +952,10 @@ CERVER_EXPORT int client_connection_register (
  *
  * In a TCP cerver, the actions of CERVER_EVENT_CLIENT_SUCCESS_AUTH, CERVER_EVENT_CLIENT_CONNECTED and
  * CERVER_EVENT_CLIENT_NEW_CONNECTION that run without their own thread can do it with the connection of their event,
- * unless they created a lobby with its client or joined it to one. It waits for the threads that send to the lobbies
- * of a game cerver, so it must not be called with a mutex that the methods of their game types take. A client without
- * more connections is deleted when the actions return, so it must not be used after them.
+ * unless they created a lobby with its client or joined it to one. It waits for the lock of a game cerver, so it must
+ * not be called with a mutex that the methods of its game types take. A thread that already sends to the lobby of the
+ * client can still send its packet to the connection, and end it if the send times out. A client without more
+ * connections is deleted when the actions return, so it must not be used after them.
  *
  * @param[in,out] client the client
  * @param[in] connection the connection

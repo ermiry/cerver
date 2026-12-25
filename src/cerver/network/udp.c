@@ -19,6 +19,7 @@
 #include "cerver/auth/auth.h"
 #include "cerver/auth/sessions.h"
 #include "cerver/client/client.h"
+#include "cerver/client/internal.h"
 #include "cerver/connection/connection.h"
 #include "cerver/connection/data.h"
 #include "cerver/connection/registry.h"
@@ -29,6 +30,7 @@
 #include "cerver/handler/errors.h"
 #include "cerver/handler/events.h"
 #include "cerver/handler/handler.h"
+#include "cerver/network/internal.h"
 #include "cerver/network/network.h"
 #include "cerver/network/udp.h"
 #include "cerver/packets/packets.h"
@@ -194,7 +196,18 @@ static u8 udp_client_register (
 
 }
 
+static bool udp_client_is_dropped (const Client *client) {
+
+	(void) pthread_mutex_lock (client->connections->mutex);
+	const bool dropped = client->drop_client;
+	(void) pthread_mutex_unlock (client->connections->mutex);
+
+	return dropped;
+
+}
+
 // the connection joins the client of the session id, the client can not be released meanwhile
+// a client that was dropped stays until the last packet that a handler has, without more connections
 // returns the client, or NULL if there is not a client with the session id
 static Client *udp_client_join_session (
 	Cerver *cerver, Connection *connection, const String *session_id
@@ -208,7 +221,7 @@ static Client *udp_client_join_session (
 		cerver->udp->sessions, session_id->str, (size_t) session_id->len
 	);
 
-	if (found && !connection_register_to_client (found, connection)) {
+	if (found && !udp_client_is_dropped (found) && !connection_register_to_client (found, connection)) {
 		client = found;
 	}
 
@@ -428,6 +441,38 @@ static void udp_peers_check (Cerver *cerver, const time_t now) {
 
 		element = next;
 	}
+
+}
+
+// removes the peers of the clients that were dropped, only called by the receive loop between two datagrams
+static void udp_peers_drop (Cerver *cerver) {
+
+	if (__atomic_exchange_n (&cerver->udp->drops, false, __ATOMIC_ACQ_REL)) {
+		ListElement *element = dlist_start (cerver->udp->peers);
+		while (element) {
+			ListElement *next = element->next;
+
+			const Client *client = ((const UdpPeer *) element->data)->client;
+			if (client && udp_client_is_dropped (client)) {
+				udp_peer_remove (cerver, element, CERVER_EVENT_NONE);
+			}
+
+			element = next;
+		}
+	}
+
+}
+
+bool udp_client_drop (Cerver *cerver, Client *client) {
+
+	const bool found = cerver->udp && dlist_is_not_empty (client->connections);
+	if (found) {
+		client_set_dropped (client);
+
+		__atomic_store_n (&cerver->udp->drops, true, __ATOMIC_RELEASE);
+	}
+
+	return found;
 
 }
 
@@ -1138,6 +1183,9 @@ static bool udp_receive (Cerver *cerver, char *buffer, const size_t buffer_size)
 		);
 
 		if ((received >= 0) && address_size && cerver_is_running (cerver)) {
+			// a client that another thread dropped does not get the datagram
+			udp_peers_drop (cerver);
+
 			udp_datagram_handle (cerver, &address, buffer, (size_t) received);
 		}
 
@@ -1165,6 +1213,8 @@ static CerverUdp *udp_create (void) {
 
 		udp->pending = 0;
 
+		udp->drops = false;
+
 		(void) pthread_mutex_init (&udp->lock, NULL);
 	}
 
@@ -1184,6 +1234,8 @@ static void udp_receive_loop (Cerver *cerver, char *buffer, bool *proceed) {
 
 	while (*proceed && cerver_is_running (cerver)) {
 		*proceed = udp_receive (cerver, buffer, MAX_UDP_PACKET_SIZE);
+
+		udp_peers_drop (cerver);
 
 		const time_t now = time (NULL);
 		if ((now - last_check) >= CERVER_UDP_PEERS_CHECK_INTERVAL) {

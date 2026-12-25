@@ -631,6 +631,8 @@ CERVER_PRIVATE u8 http_response_send_pieces (
  * @param[in] http_receive the receive of the request
  * @retval 0 the response was sent
  * @retval 1 a NULL argument, a receive without a connection, or it was not sent
+ * @warning The send of a response without its header changes it. A response that is sent by many requests at the same
+ * time must be compiled before the cerver starts, with http_response_compile (), and not be changed after it.
  */
 CERVER_EXPORT u8 http_response_send (
 	HttpResponse *response,

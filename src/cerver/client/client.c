@@ -30,6 +30,7 @@
 #include "cerver/handler/internal.h"
 #include "cerver/handler/receive.h"
 #include "cerver/network/network.h"
+#include "cerver/network/internal.h"
 #include "cerver/network/udp.h"
 #include "cerver/packets/packets.h"
 
@@ -716,11 +717,18 @@ static bool client_is_received (Client *client) {
 void client_drop (Cerver *cerver, Client *client) {
 
 	if (cerver && client) {
+		// the receive loop removes its peers, and the last one deletes the client
+		if (udp_client_drop (cerver, client)) return;
+
 		// the threads that receive from its connections remove them, and the last one deletes the client
 		if (client_is_received (client) || client_is_starting (client)) {
 			(void) client_disconnect_request (cerver, client, NULL);
 			return;
 		}
+
+		// nobody receives from it, so its player leaves its lobby here, and it does not get another one
+		client_set_dropped (client);
+		game_client_end (cerver, client);
 
 		client_unregister_from_cerver (cerver, client);
 		client_delete (client);
@@ -760,7 +768,7 @@ static u8 client_connection_take_out (Client *client, Connection *connection, co
 
 	u8 retval = 1;
 
-	// the action of an event waits for the threads that send to the lobby of the client
+	// the threads that send to the lobby of the client take its connections with this lock
 	Cerver *cerver = client_start_cerver (client);
 	if (cerver) game_cerver_lock (cerver);
 

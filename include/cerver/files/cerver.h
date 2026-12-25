@@ -28,6 +28,13 @@ extern "C" {
 #define FILE_CERVER_MAX_PATHS           32
 
 /**
+ * @brief The default bytes per second that a client that sends a file has to keep.
+ *
+ * @since 2.0.1
+ */
+#define FILE_CERVER_DEFAULT_MIN_RECEIVE_RATE	1024
+
+/**
  * @brief The stats of a files cerver.
  */
 typedef struct FileCerverStats {
@@ -99,6 +106,13 @@ struct _FileCerver {
 
 	/** @brief The stats of the files cerver. */
 	FileCerverStats *stats;
+
+	/**
+	 * @brief The bytes per second that a client that sends a file has to keep, 0 for none.
+	 *
+	 * @since 2.0.1
+	 */
+	u32 min_receive_rate;
 
 };
 
@@ -185,6 +199,25 @@ CERVER_EXPORT void file_cerver_set_file_upload_cb (
 		struct _Cerver *, struct _Client *, struct _Connection *,
 		const char *saved_filename
 	)
+);
+
+/**
+ * @brief Sets the bytes per second that a client that sends a file has to keep, before the cerver starts.
+ *
+ * The default upload handler ends the connection of a file that is slower. Only the time that the cerver waits for the
+ * client counts, not the one of the disk: the waits of a file can take 4 receive timeouts of its connection (20 seconds
+ * by default), and one second more for each min_receive_rate bytes that came. The next bytes of a file also have to
+ * come in those 4 timeouts, with any rate.
+ *
+ * @param[in,out] file_cerver the files cerver
+ * @param[in] min_receive_rate the bytes per second, 0 does not limit how long a file takes; the default is
+ * #FILE_CERVER_DEFAULT_MIN_RECEIVE_RATE
+ * @note A cerver with CERVER_HANDLER_TYPE_POLL receives each file in the thread that polls, so its other clients wait
+ * for it, also with a rate: CERVER_HANDLER_TYPE_THREADS receives each one in the thread of its connection.
+ * @since 2.0.1
+ */
+CERVER_EXPORT void file_cerver_set_min_receive_rate (
+	FileCerver *file_cerver, const u32 min_receive_rate
 );
 
 /**

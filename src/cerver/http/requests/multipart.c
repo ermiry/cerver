@@ -62,6 +62,8 @@ void *http_multi_part_new (void) {
 		(void) memset (&multi_part->value, 0, sizeof (MultiPartText));
 
 		multi_part->error = 0;
+
+		multi_part->saved_size = 0;
 	}
 
 	return multi_part;
@@ -121,6 +123,8 @@ void http_multi_part_reset (MultiPart *multi_part) {
 		(void) memset (&multi_part->value, 0, sizeof (MultiPartText));
 
 		multi_part->error = 0;
+
+		multi_part->saved_size = 0;
 	}
 
 }
@@ -289,6 +293,14 @@ u32 http_multi_part_get_total_wrote (
 
 }
 
+u64 http_multi_part_get_saved_size (
+	const MultiPart *multi_part
+) {
+
+	return multi_part->saved_size;
+
+}
+
 int http_multi_part_get_error (
 	const MultiPart *multi_part
 ) {
@@ -337,6 +349,22 @@ int http_multi_part_get_value_len (
 
 }
 
+// a file that was moved is not in its path anymore, another one can have it
+// returns 0 on success, 1 on error
+static unsigned int http_multi_part_move_file_actual (MultiPart *mpart, const char *destination_path) {
+
+	unsigned int retval = 1;
+
+	if (!mpart->moved_file && !file_move_to (mpart->saved_filename, destination_path)) {
+		mpart->moved_file = true;
+
+		retval = 0;
+	}
+
+	return retval;
+
+}
+
 // moves multi-part's saved file to the destination path
 // returns 0 on success, 1 on error
 unsigned int http_multi_part_move_file (
@@ -345,13 +373,7 @@ unsigned int http_multi_part_move_file (
 
 	unsigned int retval = 1;
 
-	if (mpart && destination_path) {
-		if (!file_move_to (mpart->saved_filename, destination_path)) {
-			mpart->moved_file = true;
-
-			retval = 0;
-		}
-	}
+	if (mpart && destination_path) retval = http_multi_part_move_file_actual (mpart, destination_path);
 
 	return retval;
 
@@ -376,11 +398,7 @@ unsigned int http_multi_part_move_file_generate_destination (
 			format, args
 		);
 
-		if (!file_move_to (mpart->saved_filename, destination)) {
-			mpart->moved_file = true;
-
-			retval = 0;
-		}
+		retval = http_multi_part_move_file_actual (mpart, destination);
 
 		va_end (args);
 	}
@@ -578,6 +596,11 @@ size_t multipart_parser_execute (
 			case s_start_boundary:
 				// multipart_log("s_start_boundary");
 				if (p->index == p->boundary_length) {
+					// the body of a form without parts only has its last boundary
+					if (c == '-') {
+						p->state = s_part_data_final_hyphen;
+						break;
+					}
 					if (c != CR) {
 						return i;
 					}

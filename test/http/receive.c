@@ -8,6 +8,7 @@
 #include <time.h>
 
 #include <dirent.h>
+#include <dlfcn.h>
 #include <sys/prctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -516,6 +517,13 @@ static void test_receive_reuse_handler (
 
 	test_check_unsigned_eq (http_multi_part_move_file (multi_part, TEST_RECEIVE_REUSED_PATH), 0, NULL);
 	test_receive_write_file (http_multi_part_get_saved_filename (multi_part), "another");
+
+	// the file of the part is not there anymore, and the one with its name is not of the part
+	test_check_unsigned_eq (http_multi_part_move_file (multi_part, TEST_RECEIVE_MOVED_PATH), 1, NULL);
+	test_check_unsigned_eq (
+		http_multi_part_move_file_generate_destination (multi_part, "%s", TEST_RECEIVE_MOVED_PATH), 1, NULL
+	);
+	test_check_true (http_multi_part_get_moved_file (multi_part));
 
 	test_receive_upload_handler (http_receive, request);
 
@@ -2877,6 +2885,67 @@ static void test_receive_sent_files (void) {
 
 }
 
+// the file that grows once the header of its response is sent
+static const char *growing_path = NULL;
+
+typedef ssize_t (*TestReceiveSendMessage)(int, const struct msghdr *, int);
+
+// the header is sent with the one of the C library, and then the file grows
+ssize_t sendmsg (int sock_fd, const struct msghdr *message, int flags) {
+
+	static TestReceiveSendMessage next = NULL;
+
+	TestReceiveSendMessage found = __atomic_load_n (&next, __ATOMIC_ACQUIRE);
+	if (!found) {
+		// a function pointer can not be converted from a void * in ISO C, its bytes are copied
+		void *symbol = dlsym (RTLD_NEXT, "sendmsg");
+		(void) memcpy (&found, &symbol, sizeof (TestReceiveSendMessage));
+		__atomic_store_n (&next, found, __ATOMIC_RELEASE);
+	}
+
+	const ssize_t sent = found (sock_fd, message, flags);
+
+	if (growing_path) {
+		FILE *file = fopen (growing_path, "ab");
+		test_check_ptr (file);
+		(void) fwrite (video_file_content, 1, strlen (video_file_content), file);
+		(void) fclose (file);
+
+		growing_path = NULL;
+	}
+
+	return sent;
+
+}
+
+// a file that grows while it is sent does not send more bytes than its Content-Length
+static void test_receive_sent_growing (void) {
+
+	Cerver *cerver = cerver_create_web ("test-receive-growing", 8080, 2);
+	test_check_ptr (cerver);
+	HttpCerver *http_cerver = http_cerver_get (cerver);
+
+	HttpGroup *files = http_cerver_group_create (http_cerver, "/");
+	test_check_ptr (http_group_get (files, "file", test_receive_file_handler));
+	test_check_ptr (http_group_get (files, "video", test_receive_video_handler));
+	test_check_unsigned_eq (http_cerver_init (http_cerver), 0, NULL);
+
+	static const char *urls[] = { "/file", "/video" };
+	for (size_t i = 0; i < (sizeof (urls) / sizeof (const char *)); i++) {
+		test_receive_write_file (TEST_RECEIVE_VIDEO_FILE, video_file_content);
+		growing_path = TEST_RECEIVE_VIDEO_FILE;
+
+		test_receive_sent_case (cerver, "GET", urls[i], "", TEST_RECEIVE_VIDEO_FILE, "200", video_file_content);
+		test_receive_expect (test_receive_has_header ("Content-Length: 10\r\n"));
+		test_receive_expect (growing_path == NULL);
+	}
+
+	(void) unlink (TEST_RECEIVE_VIDEO_FILE);
+
+	(void) cerver_teardown (cerver);
+
+}
+
 // a public static path and a private one, with its authentication
 static Cerver *test_receive_static_cerver_create (
 	const HttpRouteAuthType auth_type, HttpStaticPath **private_path
@@ -4204,11 +4273,10 @@ static void test_receive_multi_part_chunked (
 // a body that was cut never gets to the handler, and its files are not kept
 static void test_receive_multi_part_last_boundary (Cerver *cerver) {
 
-	// the one that only has the last boundary has no parts
 	static const char *cut_bodies[] = {
 		"-", "--part", "--part\r\n", "--part\r\nContent-Disposition: form-data; name=\"value\"\r\n\r\n",
 		TEST_RECEIVE_PART_FILE, TEST_RECEIVE_PART_FILE "\r\n", TEST_RECEIVE_PART_FILE "\r\n--par",
-		"--part--\r\n", TEST_RECEIVE_PART_FILE "\r\n--part", TEST_RECEIVE_PART_FILE "\r\n--part-", TEST_RECEIVE_PART_FILE "\r\n--part\r\n"
+		"--part-", "--partX", "--part-X", TEST_RECEIVE_PART_FILE "\r\n--part", TEST_RECEIVE_PART_FILE "\r\n--part-", TEST_RECEIVE_PART_FILE "\r\n--part\r\n"
 	};
 
 	TestReceiveCounters expected;
@@ -4235,6 +4303,78 @@ static void test_receive_multi_part_last_boundary (Cerver *cerver) {
 		test_receive_expect (observed.n_handled == 1);
 		test_receive_expect (observed.n_files == 1);
 	}
+
+}
+
+static void test_receive_check_without_parts (void) {
+
+	test_receive_expect (test_receive_status_is ("200"));
+	test_receive_expect (observed.n_handled == 1);
+	test_receive_expect (observed.n_parts == 0);
+
+}
+
+// the body of a form without fields only has its last boundary
+static void test_receive_multi_part_without_parts (Cerver *cerver) {
+
+	static const char *bodies[] = { "--part--", "--part--\r\n", "--part--\r\nthe epilogue\r\n--part" };
+
+	for (size_t i = 0; i < (sizeof (bodies) / sizeof (const char *)); i++) {
+		char request[TEST_RECEIVE_BEARER_REQUEST_SIZE];
+		const int request_len = snprintf (
+			request, TEST_RECEIVE_BEARER_REQUEST_SIZE,
+			"POST /test/upload HTTP/1.1\r\nHost: localhost:8080\r\nContent-Type: %s\r\nContent-Length: %zu\r\n\r\n%s",
+			part_type, strlen (bodies[i]), bodies[i]
+		);
+
+		test_receive_every_split (
+			cerver, "a form without parts", request, (size_t) request_len, test_receive_check_without_parts
+		);
+	}
+
+}
+
+// a file that already has the most bytes that 32 bits count
+static void test_receive_huge_file_generator (
+	const HttpReceive *http_receive, const HttpRequest *request
+) {
+
+	test_receive_fixed_filename_generator (http_receive, request);
+
+	((MultiPart *) http_request_get_current_mpart (request))->saved_size = UINT32_MAX;
+
+}
+
+// the bytes of a file of more than 4 GB are all counted for its limit and for the stats of its request
+static void test_receive_huge_file (Cerver *cerver) {
+
+	HttpCerver *http_cerver = (HttpCerver *) cerver->cerver_data;
+	const char *body = { TEST_RECEIVE_PART_FILE "\r\n--part--\r\n" };
+
+	http_cerver_set_uploads_filename_generator (http_cerver, test_receive_huge_file_generator);
+
+	http_cerver_set_max_file_size (http_cerver, 0);
+	test_receive_multi_part_body (cerver, "a huge file without a limit", "/test/upload", part_type, body, "200");
+	test_receive_expect (observed.max_file_size == ((size_t) UINT32_MAX + strlen ("content")));
+
+	// a counter that starts again never gets to the limit
+	http_cerver_set_max_file_size (http_cerver, (size_t) UINT32_MAX + 1);
+	current_case = "a huge file over its limit";
+
+	char request[TEST_RECEIVE_BEARER_REQUEST_SIZE];
+	const int request_len = snprintf (
+		request, TEST_RECEIVE_BEARER_REQUEST_SIZE,
+		"POST /test/upload HTTP/1.1\r\nHost: localhost:8080\r\nContent-Type: %s\r\nContent-Length: %zu\r\n\r\n%s",
+		part_type, strlen (body), body
+	);
+
+	test_receive_feed_bytes (cerver, request, (size_t) request_len);
+	test_receive_expect (test_receive_status_is ("413"));
+	test_receive_expect (observed.n_handled == 0);
+
+	http_cerver_set_default_uploads_filename_generator (http_cerver);
+	test_receive_limits_reset (http_cerver);
+	test_receive_uploads_clean ();
 
 }
 
@@ -5070,6 +5210,8 @@ void http_tests_receive (void) {
 	test_receive_empty_multi_part (cerver);
 	test_receive_parts_without_name (cerver);
 	test_receive_multi_part_last_boundary (cerver);
+	test_receive_multi_part_without_parts (cerver);
+	test_receive_huge_file (cerver);
 	test_receive_multi_part_types (cerver);
 	test_receive_reused_path (cerver);
 	test_receive_connect (cerver);
@@ -5085,6 +5227,7 @@ void http_tests_receive (void) {
 	test_receive_static_bearer_authentication ();
 	test_receive_route_files ();
 	test_receive_sent_files ();
+	test_receive_sent_growing ();
 
 	test_receive_admin ();
 	test_receive_admin_preflight ();

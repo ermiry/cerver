@@ -84,6 +84,8 @@ FileCerver *file_cerver_new (void) {
 		file_cerver->file_upload_cb = NULL;
 
 		file_cerver->stats = NULL;
+
+		file_cerver->min_receive_rate = FILE_CERVER_DEFAULT_MIN_RECEIVE_RATE;
 	}
 
 	return file_cerver;
@@ -152,6 +154,14 @@ void file_cerver_set_uploads_path (
 		str_delete (file_cerver->uploads_path);
 		file_cerver->uploads_path = str_new (uploads_path);
 	}
+
+}
+
+void file_cerver_set_min_receive_rate (
+	FileCerver *file_cerver, const u32 min_receive_rate
+) {
+
+	if (file_cerver) file_cerver->min_receive_rate = min_receive_rate;
 
 }
 
@@ -292,7 +302,7 @@ u8 file_cerver_receive (
 		connection,
 		file_header,
 		file_data, file_data_len,
-		file_cerver->uploads_path->str, saved_filename
+		file_cerver->uploads_path->str, file_cerver->min_receive_rate, saved_filename
 	);
 
 }

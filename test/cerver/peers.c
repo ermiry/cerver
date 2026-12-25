@@ -42,6 +42,7 @@
 // - every datagram of an authenticated peer has its token, a wrong one is a bad packet
 // - an auth packet of an authenticated peer gets its success again
 // - a peer with its token moves to a new address
+// - a client that the action of its event drops
 // - a session token joins the client of the session from another address
 // - the cerver does not answer an unproven address with more than it sent
 
@@ -297,6 +298,22 @@ static void peers_cerver_stop (PeersCerver *peers) {
 	test_check_unsigned_eq (peers->start_result, 0, NULL);
 
 	test_check_unsigned_eq (cerver_teardown (peers->cerver), 0, NULL);
+
+}
+
+// the action of the event of a client drops it
+static void *peers_event_drop (void *event_data_ptr) {
+
+	CerverEventData *event_data = (CerverEventData *) event_data_ptr;
+
+	client_drop ((Cerver *) event_data->cerver, (Client *) event_data->client);
+
+	// it takes the place of the action that counts
+	test_counter_add ((unsigned int *) event_data->action_args);
+
+	cerver_event_data_delete (event_data);
+
+	return NULL;
 
 }
 
@@ -982,6 +999,43 @@ static void test_peers_auth_failed (void) {
 
 }
 
+// a client that is dropped by the action of one of its events is removed with its peer once the event ends
+static void peers_drop (const CerverEventType type, const bool auth) {
+
+	peers_counters_reset ();
+
+	const u16 port = peers_port++;
+	Cerver *cerver = auth ? peers_auth_cerver_create (port, PEERS_AUTH_MAX_TRIES) : peers_cerver_create (port);
+	test_check_unsigned_eq (
+		cerver_event_register (cerver, type, peers_event_drop, &events[type], NULL, false, false), 0, NULL
+	);
+
+	PeersCerver peers;
+	peers_cerver_start (&peers, cerver);
+
+	PeersSocket raw = peers_socket_open (PEERS_IPV4_LOOPBACK, port);
+	if (auth) peers_socket_send_credentials (&raw, PEERS_PASSWORD);
+	else peers_socket_send (&raw, PACKET_TYPE_APP, PEERS_REQUEST_ECHO, NULL, 0, NULL);
+
+	test_check_unsigned_eq (
+		test_wait_counter (&events[CERVER_EVENT_CLIENT_CONNECTED], 1, TEST_WAIT_SECONDS), 1, NULL
+	);
+	test_check_unsigned_eq (peers_wait_count (cerver, 0), 0, "the peer of a client that was dropped was not removed");
+	test_check_unsigned_eq (peers_wait_stat (&cerver->stats->current_n_connected_clients, 0), 0, NULL);
+	test_check_unsigned_eq (peers_wait_stat (&cerver->stats->current_active_client_connections, 0), 0, NULL);
+
+	peers_socket_close (&raw);
+
+	peers_cerver_stop (&peers);
+
+}
+
+static void test_peers_drop_success (void) { peers_drop (CERVER_EVENT_CLIENT_SUCCESS_AUTH, true); }
+
+static void test_peers_drop_connected (void) { peers_drop (CERVER_EVENT_CLIENT_CONNECTED, true); }
+
+static void test_peers_drop_open (void) { peers_drop (CERVER_EVENT_CLIENT_CONNECTED, false); }
+
 // a pending peer is only created by auth, test and cerver packets,
 // any other packet of it is a bad one, and it expires after the on hold timeout
 static void test_peers_pending (void) {
@@ -1156,6 +1210,68 @@ static void test_peers_sessions (void) {
 
 }
 
+static unsigned int peers_dropped = 0;
+static unsigned int peers_drop_released = 0;
+
+// a handler with its own thread that drops the client, and that still has its packet
+static void peers_drop_handler (void *handler_data_ptr) {
+
+	const Packet *packet = ((const HandlerData *) handler_data_ptr)->packet;
+
+	client_drop (packet->cerver, packet->client);
+	test_counter_add (&peers_dropped);
+
+	(void) test_wait_counter (&peers_drop_released, 1, TEST_WAIT_SECONDS);
+
+	// the last packet keeps the client
+	test_check_true (packet->client->drop_client);
+
+}
+
+// a client that was dropped does not get the connections of its session, even while a handler has its packet
+static void test_peers_drop_session (void) {
+
+	peers_counters_reset ();
+	peers_dropped = 0;
+	peers_drop_released = 0;
+
+	const u16 port = peers_port++;
+	Cerver *cerver = peers_auth_cerver_create (port, PEERS_AUTH_MAX_TRIES);
+	test_check_unsigned_eq (cerver_set_sessions (cerver, session_default_generate_id), 0, NULL);
+	cerver_set_app_handlers (cerver, handler_create (peers_drop_handler), NULL);
+
+	PeersCerver peers;
+	peers_cerver_start (&peers, cerver);
+
+	PeersSocket first = peers_socket_authenticate (port, true);
+	peers_socket_send (&first, PACKET_TYPE_APP, 0, NULL, 0, first.token);
+	test_check_unsigned_eq (test_wait_counter (&peers_dropped, 1, TEST_WAIT_SECONDS), 1, NULL);
+	test_check_unsigned_eq (peers_wait_count (cerver, 0), 0, "the peer of a client that was dropped was not removed");
+
+	PeersSocket second = peers_socket_open (PEERS_IPV4_LOOPBACK, port);
+	peers_socket_send_packet (
+		&second,
+		packet_create_serialized (PACKET_TYPE_AUTH, AUTH_PACKET_TYPE_CLIENT_TOKEN, &session_token_schema, &first.session),
+		NULL
+	);
+
+	char buffer[MAX_UDP_PACKET_SIZE];
+	test_check (
+		peers_socket_receive_packet (&second, buffer, sizeof (buffer), PACKET_TYPE_AUTH, AUTH_PACKET_TYPE_SUCCESS) < 0,
+		"a connection joined a client that was dropped"
+	);
+	test_check_unsigned_eq (peers_event_count (CERVER_EVENT_CLIENT_NEW_CONNECTION), 0, NULL);
+
+	test_counter_add (&peers_drop_released);
+	test_check_unsigned_eq (peers_wait_stat (&cerver->stats->current_n_connected_clients, 0), 0, NULL);
+
+	peers_socket_close (&first);
+	peers_socket_close (&second);
+
+	peers_cerver_stop (&peers);
+
+}
+
 // an unproven address only gets the cerver info when it sent enough bytes for it,
 // the welcome makes the info bigger than the answer that a request with only its header can get
 static void test_peers_amplification (void) {
@@ -1223,6 +1339,10 @@ int main (int argc, char **argv) {
 	test_run (test_peers_auth_success);
 	test_run (test_peers_auth_failed);
 	test_run (test_peers_pending);
+	test_run (test_peers_drop_success);
+	test_run (test_peers_drop_connected);
+	test_run (test_peers_drop_open);
+	test_run (test_peers_drop_session);
 	test_run (test_peers_token);
 	test_run (test_peers_migration);
 	test_run (test_peers_sessions);
