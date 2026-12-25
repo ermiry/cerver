@@ -749,15 +749,21 @@ static Http2Error http2_connection_stream_error (
 }
 
 // an error of a stream that a frame of its client has: one that is open ends as with any other error of its
-// own, nothing more of it is taken nor sent; one that is not is only answered
+// own, nothing more of it is taken nor sent. One that the cerver already reset is not reset again (RFC 9113
+// section 5.4.2), its frame is only counted; any other one is answered
 static Http2Error http2_connection_frame_stream_error (
 	Http2Connection *connection, const u32 stream_id, const Http2Error error
 ) {
 
 	Http2Stream *stream = http2_connection_stream_find (connection, stream_id);
 
-	return (stream && !stream->reset && !stream->ended) ?
-		http2_connection_stream_error (connection, stream, error) :
+	if (stream && !stream->reset && !stream->ended) return http2_connection_stream_error (connection, stream, error);
+
+	const Http2Closed how = stream ?
+		http2_stream_closed_how (stream) : http2_connection_closed_how (connection, stream_id);
+
+	return (how == HTTP2_CLOSED_RESET_SENT) ?
+		http2_abuse_reset (&connection->abuse, http2_connection_now (connection)) :
 		http2_connection_reset (connection, stream_id, error);
 
 }
@@ -1453,14 +1459,12 @@ static Http2Error http2_connection_on_window_update (
 	// the window of a stream that was never opened
 	if (frame->stream_id > connection->last_stream_id) return HTTP2_ERROR_PROTOCOL_ERROR;
 
-	Http2Stream *stream = http2_connection_stream_find (connection, frame->stream_id);
-
 	// an increment of nothing is an error of its stream, that only ends it
 	if (!increment) {
-		return stream ?
-			http2_connection_stream_error (connection, stream, HTTP2_ERROR_PROTOCOL_ERROR) :
-			http2_connection_reset (connection, frame->stream_id, HTTP2_ERROR_PROTOCOL_ERROR);
+		return http2_connection_frame_stream_error (connection, frame->stream_id, HTTP2_ERROR_PROTOCOL_ERROR);
 	}
+
+	Http2Stream *stream = http2_connection_stream_find (connection, frame->stream_id);
 
 	// the window of a stream that ended is of nothing
 	if (!stream || stream->reset || stream->ended) return HTTP2_ERROR_NO_ERROR;
