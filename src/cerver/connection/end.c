@@ -65,7 +65,21 @@ void connection_receiving_deleted (const Connection *connection) {
 
 }
 
+bool connection_is_received (Connection *connection) {
+
+	if (!connection->socket) return false;
+
+	(void) pthread_mutex_lock (&connection->socket->close_mutex);
+	const bool received = connection->received;
+	(void) pthread_mutex_unlock (&connection->socket->close_mutex);
+
+	return received;
+
+}
+
 void connection_release (Connection *connection) {
+
+	if (!connection->socket) return;
 
 	(void) pthread_mutex_lock (&connection->socket->close_mutex);
 	connection->received = false;
@@ -75,6 +89,8 @@ void connection_release (Connection *connection) {
 
 // returns true when another thread receives from the connection, that is asked to end
 static bool connection_end_request (Connection *connection) {
+
+	if (!connection->socket) return false;
 
 	// the thread that receives from the connection can delete it as soon as the shutdown wakes it up
 	Socket *socket = socket_reference (connection->socket);

@@ -87,7 +87,7 @@ bool connection_is_update_thread (const Connection *connection) {
 }
 
 // wakes up the update thread of the connection that is blocked in recv (),
-// the socket is shut down but it is only closed by connection_end (),
+// the socket is shut down but it is only closed by connection_close (),
 // so its fd can not be reused while the update thread uses it
 // the connection's mutex must be held
 void connection_wake_update (Connection *connection) {
