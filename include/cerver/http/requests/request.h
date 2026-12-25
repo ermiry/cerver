@@ -675,7 +675,8 @@ CERVER_EXPORT size_t cerver_http_part_size (
  *
  * @param[in,out] part the part, of the request that is being handled
  * @param[in] destination the new path of the file
- * @retval 0 the file was moved, and the saved filename of the part is the new path
+ * @retval 0 the file was moved: it is not removed when the request ends, and what takes its first path, that
+ * cerver_http_part_saved_filename () still returns, is not either
  * @retval 1 the part is not a saved file, or the file could not be moved
  * @since 3.0b-12 it replaces http_multi_part_move_file ().
  */
