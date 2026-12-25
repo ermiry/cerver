@@ -540,7 +540,7 @@ CERVER_PRIVATE bool lobby_client_is_player (const struct _Client *client);
  *
  * @param[in,out] lobby the lobby
  * @param[in] player the player
- * @return true if the lobby is empty after it
+ * @return true if the lobby is empty after it, or if it already ended
  * @note For the internal methods of cerver, it takes the lock of the game cerver.
  */
 CERVER_PRIVATE bool lobby_player_remove (Lobby *lobby, struct _Player *player);
