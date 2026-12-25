@@ -53,9 +53,10 @@ const char *http_content_type_mime (
 }
 
 // the type has no case and it ends with the value, or where its parameters start
+// a mime of the table can also have parameters, like the one of html
 bool http_content_type_has_mime (const char *value, const char *mime) {
 
-	const size_t mime_len = strlen (mime);
+	const size_t mime_len = strcspn (mime, ";");
 
 	bool result = false;
 
