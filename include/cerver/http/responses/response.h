@@ -638,7 +638,7 @@ CERVER_EXPORT HttpResponse *http_response_create (
  * @brief Compiles the status and the headers of a response into its header, as HTTP/1.1 sends them, with the
  * default headers of the HTTP cerver that the response does not have.
  *
- * @param[in,out] response the response, it must not be NULL
+ * @param[in,out] response the response, a NULL one does nothing
  * @warning A response compiled before it is sent has the default headers of the HTTP cerver of the responses (the
  * first one that is alive in the process), not the ones of the cerver that sends it. A response that
  * http_response_send () or http_response_stream_begin () compiles takes the ones of the cerver of its request.
@@ -653,7 +653,8 @@ CERVER_PUBLIC void http_response_compile_header (
  *
  * @param[in,out] response the response
  * @retval 0 the response was compiled
- * @retval 1 a NULL response or the buffer could not be allocated
+ * @retval 1 a NULL response, or its header or the buffer could not be allocated: a response without its header is not
+ * compiled with only its body
  * @warning Its header takes the default headers of the HTTP cerver of the responses, like
  * http_response_compile_header (): with more than one HTTP cerver in a process, send the response without
  * compiling it, so it takes the ones of the cerver of its request.
