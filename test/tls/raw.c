@@ -109,10 +109,11 @@ static void raw_tls_configure (SSL_CTX *ctx, const RawTlsOptions *options) {
 }
 
 // the early data goes before the handshake ends
-static void raw_tls_write_early (RawTls *raw, const char *early_data) {
+static void raw_tls_write_early (RawTls *raw, const RawTlsOptions *options) {
 
 	size_t written = 0;
-	if (SSL_write_early_data (raw->ssl, early_data, strlen (early_data), &written) != 1) ERR_clear_error ();
+	const size_t size = options->early_size ? options->early_size : strlen (options->early_data);
+	if (SSL_write_early_data (raw->ssl, options->early_data, size, &written) != 1) ERR_clear_error ();
 
 }
 
@@ -197,7 +198,7 @@ RawTls *raw_tls_connect (const u16 port, const RawTlsOptions *options) {
 	if (options->server_name) (void) SSL_set_tlsext_host_name (raw->ssl, options->server_name);
 	if (options->session) (void) SSL_set_session (raw->ssl, options->session);
 
-	if (options->early_data && options->session) raw_tls_write_early (raw, options->early_data);
+	if (options->early_data && options->session) raw_tls_write_early (raw, options);
 
 	// TLS 1.3 tells a failed certificate of the client after the handshake: the first read of a request sees it
 	raw->connected = options->first ? raw_tls_connect_first (raw, options) : (SSL_connect (raw->ssl) == 1);

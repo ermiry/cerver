@@ -144,7 +144,7 @@ typedef struct StreamBuffer {
 
 } StreamBuffer;
 
-typedef unsigned int (*StreamDrain)(Thpool *, bool, time_t);
+typedef unsigned int (*StreamDrain)(Thpool *, bool, const struct timespec *);
 
 typedef struct StreamTest {
 
@@ -394,16 +394,16 @@ static void stream_cerver_stop (StreamCerver *stream) {
 }
 
 // the drain of the library, counted when it starts
-unsigned int thpool_drain (Thpool *thpool, bool run_queued, time_t timeout) {
+unsigned int thpool_drain_until (Thpool *thpool, bool run_queued, const struct timespec *deadline) {
 
 	// a function pointer can not be converted from a void * in ISO C, its bytes are copied
-	void *symbol = dlsym (RTLD_NEXT, "thpool_drain");
+	void *symbol = dlsym (RTLD_NEXT, "thpool_drain_until");
 	StreamDrain next = NULL;
 	(void) memcpy (&next, &symbol, sizeof (StreamDrain));
 
 	test_counter_add (&stream_drains);
 
-	return next (thpool, run_queued, timeout);
+	return next (thpool, run_queued, deadline);
 
 }
 

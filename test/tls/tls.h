@@ -113,6 +113,9 @@ typedef struct RawTlsOptions {
 	// the bytes of each write of the handshake and of first, 0 for whole flights
 	size_t piece_size;
 
+	// the one of early_data, 0 for the length of its string
+	size_t early_size;
+
 } RawTlsOptions;
 
 // the bytes of the largest secret of a cipher of TLS

@@ -657,7 +657,10 @@ static void test_socket_close_linger (void) {
 	struct timespec start = { 0, 0 };
 	(void) clock_gettime (CLOCK_MONOTONIC, &start);
 	test_check_unsigned_eq (socket_shutdown (socket), 1, "the socket was already closed");
-	test_check (socket_test_elapsed (&start) <= SOCKET_TEST_LINGER_TOLERANCE, "the end of a connection waited for its close");
+	test_check (
+		socket_test_elapsed (&start) <= SOCKET_TEST_LINGER_TOLERANCE,
+		"the end of a connection waited for its close"
+	);
 
 	test_check_int_eq (pthread_join (thread, NULL), 0, NULL);
 	test_check (socket_test_elapsed (&closing) > SOCKET_TEST_LINGER_TOLERANCE, "the close did not wait");
