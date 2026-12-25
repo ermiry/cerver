@@ -2215,6 +2215,9 @@ static void cerver_receive_threads_reject (void *cerver_receive_ptr) {
 	CERVER_STATS_ADD (cr->cerver->stats->total_rejected_connections, 1);
 
 	if (cr->socket->sock_fd > -1) {
+		// the action of an event could join its client to a lobby
+		game_connection_end (cr->cerver, cr->client, cr->connection);
+
 		(void) client_remove_connection (cr->cerver, cr->client, cr->connection);
 	}
 
@@ -3187,6 +3190,9 @@ void cerver_new_connection_release (
 		"Cerver %s failed to start the handler of the connection with sock fd <%d>",
 		cerver->info->name, connection->socket->sock_fd
 	);
+
+	// the action of an event could join its client to a lobby
+	game_connection_end (cerver, client, connection);
 
 	(void) client_unregister_from_cerver (cerver, client);
 	(void) client_connection_remove (client, connection);
