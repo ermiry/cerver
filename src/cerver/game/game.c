@@ -21,6 +21,7 @@
 #include "cerver/packets/serializer.h"
 
 #include "cerver/game/game.h"
+#include "cerver/game/internal.h"
 #include "cerver/game/lobby.h"
 #include "cerver/game/player.h"
 #include "cerver/game/types.h"
@@ -840,6 +841,8 @@ void game_connection_end (Cerver *cerver, Client *client, Connection *connection
 
 			lobby_release (lobby);
 		}
+
+		lobby_ending_client_end (cerver, client);
 	}
 
 }

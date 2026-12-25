@@ -86,6 +86,8 @@ CERVER_EXPORT GameType *game_type_new (void);
 /**
  * @brief Creates a game type that uses the default handler.
  *
+ * The start runs with the lock of the game cerver, so it does not tear down the lobby: see lobby_teardown ().
+ *
  * @param[in] name the name, required
  * @param[in] data the data, the game type owns it
  * @param[in] delete_data releases the data, NULL to release it with free ()
@@ -123,6 +125,8 @@ CERVER_EXPORT int game_type_add_lobby_config (
 /**
  * @brief Sets the action that is called when a player joins a lobby of the game type.
  *
+ * It runs with the lock of the game cerver, so it does not tear down the lobby: see lobby_teardown ().
+ *
  * @param[in,out] game_type the game type
  * @param[in] on_lobby_join gets a reference to the player and to the lobby
  */
@@ -131,6 +135,8 @@ CERVER_EXPORT void game_type_set_on_lobby_join (GameType *game_type, Action on_l
 /**
  * @brief Sets the action that is called when a player leaves a lobby of the game type.
  *
+ * It runs with the lock of the game cerver, so it does not tear down the lobby: see lobby_teardown ().
+ *
  * @param[in,out] game_type the game type
  * @param[in] on_lobby_leave gets a reference to the player and to the lobby
  */
@@ -138,6 +144,8 @@ CERVER_EXPORT void game_type_set_on_lobby_leave (GameType *game_type, Action on_
 
 /**
  * @brief Sets the action that is called when the owner of a lobby requests GAME_INIT.
+ *
+ * It runs with the lock of the game cerver, so it does not tear down the lobby: see lobby_teardown ().
  *
  * @param[in,out] game_type the game type
  * @param[in] init gets a LobbyPlayer with the owner and the lobby
