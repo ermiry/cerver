@@ -4,8 +4,10 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <unistd.h>
 
 #include <pthread.h>
+#include <sys/socket.h>
 
 #include <cerver/client/client.h>
 #include <cerver/client/connect.h>
@@ -16,6 +18,7 @@
 #include <cerver/core/start.h>
 #include <cerver/handler/events.h>
 #include <cerver/handler/handler.h>
+#include <cerver/network/socket.h>
 #include <cerver/packets/packets.h>
 
 #include <cerver/game/game.h>
@@ -59,6 +62,8 @@
 
 #define REQUESTS_PLAYER_TIMEOUT			1
 #define REQUESTS_FAST_FPS				32
+#define REQUESTS_END_WAIT_SECONDS		1
+#define REQUESTS_RAW_SIZE				1024
 #define REQUESTS_KEEP_ALIVE_NANOSECONDS	100000000L
 #define REQUESTS_KEEP_ALIVE_ROUNDS		48
 
@@ -76,6 +81,17 @@ typedef struct RequestsCerver {
 	u8 start_result;
 
 } RequestsCerver;
+
+// how the last player of a lobby goes away
+typedef enum RequestsGone {
+
+	REQUESTS_GONE_CLOSE			= 0,
+	REQUESTS_GONE_SHUTDOWN		= 1,
+	REQUESTS_GONE_LEAVE_CLOSE	= 2,
+	REQUESTS_GONE_DISCONNECT	= 3,
+	REQUESTS_GONE_START_CLOSE	= 4
+
+} RequestsGone;
 
 typedef struct RequestsClient {
 
@@ -95,6 +111,10 @@ static unsigned int end_callbacks = 0;
 static unsigned int join_callbacks = 0;
 static unsigned int leave_callbacks = 0;
 static unsigned int update_calls = 0;
+
+// the end of the game waits to see if another thread ends the connection of the player
+static bool end_waits = false;
+static unsigned int end_closed = 0;
 
 static unsigned int lobby_app_packets = 0;
 static unsigned int cerver_app_packets = 0;
@@ -120,6 +140,7 @@ static void requests_counters_reset (void) {
 	init_callbacks = 0;
 	start_callbacks = 0;
 	end_callbacks = 0;
+	end_closed = 0;
 	join_callbacks = 0;
 	leave_callbacks = 0;
 	update_calls = 0;
@@ -153,7 +174,8 @@ static void requests_cerver_events_register (Cerver *cerver) {
 	const CerverEventType types[] = {
 		CERVER_EVENT_STARTED,
 		CERVER_EVENT_LOBBY_CREATE, CERVER_EVENT_LOBBY_JOIN, CERVER_EVENT_LOBBY_LEAVE,
-		CERVER_EVENT_LOBBY_START, CERVER_EVENT_LOBBY_DESTROY
+		CERVER_EVENT_LOBBY_START, CERVER_EVENT_LOBBY_DESTROY,
+		CERVER_EVENT_CLIENT_CLOSE_CONNECTION, CERVER_EVENT_CLIENT_DROPPED, CERVER_EVENT_CLIENT_DISCONNECTED
 	};
 
 	for (unsigned int i = 0; i < (sizeof (types) / sizeof (CerverEventType)); i++) {
@@ -219,6 +241,14 @@ static void *requests_game_start (void *lobby_ptr) {
 static void *requests_game_end (void *lobby_ptr) {
 
 	(void) lobby_ptr;
+
+	if (__atomic_load_n (&end_waits, __ATOMIC_SEQ_CST)) {
+		const unsigned int closed = test_wait_counter (
+			&cerver_events[CERVER_EVENT_CLIENT_CLOSE_CONNECTION], 1, REQUESTS_END_WAIT_SECONDS
+		);
+
+		(void) __atomic_add_fetch (&end_closed, closed, __ATOMIC_SEQ_CST);
+	}
 
 	test_counter_add (&end_callbacks);
 
@@ -776,6 +806,148 @@ static void test_requests_owner_disconnects_threads (void) {
 
 }
 
+static void requests_send_raw (const int fd, Packet *packets[], const unsigned int n_packets) {
+
+	char buffer[REQUESTS_RAW_SIZE];
+	size_t size = 0;
+	for (unsigned int i = 0; i < n_packets; i++) {
+		test_check_ptr (packets[i]);
+		test_check_unsigned_eq (packet_generate (packets[i]), 0, NULL);
+		test_check ((size + packets[i]->packet_size) <= REQUESTS_RAW_SIZE, NULL);
+		(void) memcpy (buffer + size, packets[i]->packet, packets[i]->packet_size);
+		size += packets[i]->packet_size;
+		packet_delete (packets[i]);
+	}
+
+	// the cerver gets all of them in the same read
+	test_check (send (fd, buffer, size, MSG_NOSIGNAL) == (ssize_t) size, NULL);
+
+}
+
+static void requests_go (RequestsClient *requests, const char *lobby_id, const RequestsGone gone) {
+
+	Packet *packets[2] = { NULL, NULL };
+
+	// the thread of the client can release its connection as soon as the cerver closes it
+	Socket *socket = requests->connection->socket;
+	(void) pthread_mutex_lock (&socket->close_mutex);
+	const int fd = dup (socket->sock_fd);
+	(void) pthread_mutex_unlock (&socket->close_mutex);
+	test_check_int_gt (fd, -1);
+
+	switch (gone) {
+		case REQUESTS_GONE_START_CLOSE:
+		case REQUESTS_GONE_LEAVE_CLOSE: {
+			LobbyRequest request;
+			serializer_object_init (&lobby_request_schema, &request);
+			(void) snprintf (request.lobby_id, LOBBY_ID_SIZE, "%s", lobby_id);
+
+			packets[0] = packet_create_serialized (
+				PACKET_TYPE_GAME,
+				(gone == REQUESTS_GONE_START_CLOSE) ? GAME_PACKET_TYPE_GAME_START : GAME_PACKET_TYPE_LOBBY_LEAVE,
+				&lobby_request_schema, &request
+			);
+			packets[1] = packet_create_request (PACKET_TYPE_CLIENT, CLIENT_PACKET_TYPE_CLOSE_CONNECTION);
+			requests_send_raw (fd, packets, 2);
+		} break;
+
+		case REQUESTS_GONE_DISCONNECT:
+			packets[0] = packet_create_request (PACKET_TYPE_CLIENT, CLIENT_PACKET_TYPE_DISCONNECT);
+			requests_send_raw (fd, packets, 1);
+			break;
+
+		default: break;
+	}
+
+	if (gone != REQUESTS_GONE_CLOSE) (void) shutdown (fd, SHUT_RDWR);
+	(void) close (fd);
+
+	requests_client_end (requests);
+
+}
+
+// the client of the last player of a lobby in a game is dropped only once,
+// also when the cerver sees the end of its connection before the lobby ends
+static void requests_last_player (const CerverHandlerType handler_type, const RequestsGone gone) {
+
+	requests_counters_reset ();
+
+	const u16 port = requests_port++;
+	RequestsCerver requests;
+	requests_cerver_start (&requests, CERVER_TYPE_GAME, handler_type, port, 0);
+
+	RequestsClient client = requests_client_connect (port, REQUESTS_FIRST);
+
+	LobbySummary *summary = (LobbySummary *) malloc (sizeof (LobbySummary));
+	test_check_ptr (summary);
+
+	requests_create (&client, REQUESTS_GAME_TYPE);
+	requests_wait_event (REQUESTS_FIRST, CLIENT_EVENT_LOBBY_CREATE, 1, summary);
+
+	if (gone != REQUESTS_GONE_START_CLOSE) {
+		requests_lobby (&client, GAME_PACKET_TYPE_GAME_START, summary->id);
+		requests_wait_event (REQUESTS_FIRST, CLIENT_EVENT_LOBBY_START, 1, NULL);
+	}
+
+	__atomic_store_n (&end_waits, true, __ATOMIC_SEQ_CST);
+	requests_go (&client, summary->id, gone);
+
+	const unsigned int event = (gone == REQUESTS_GONE_DISCONNECT) ?
+		CERVER_EVENT_CLIENT_DISCONNECTED : CERVER_EVENT_CLIENT_DROPPED;
+	test_check_unsigned_eq (test_wait_counter (&cerver_events[event], 1, TEST_WAIT_SECONDS), 1, NULL);
+	test_check_unsigned_eq (test_wait_counter (&end_callbacks, 1, TEST_WAIT_SECONDS), 1, NULL);
+
+	requests_cerver_stop (&requests);
+	__atomic_store_n (&end_waits, false, __ATOMIC_SEQ_CST);
+
+	test_check_unsigned_eq (requests_read (&end_closed), 0, "another thread ended the connection of the player");
+	test_check_unsigned_eq (
+		requests_read (&cerver_events[CERVER_EVENT_CLIENT_DISCONNECTED])
+			+ requests_read (&cerver_events[CERVER_EVENT_CLIENT_DROPPED]),
+		1, "the client was not dropped only once"
+	);
+	test_check_unsigned_eq (requests_read (&cerver_events[CERVER_EVENT_LOBBY_DESTROY]), 1, NULL);
+	test_check_unsigned_eq (requests_read (&leave_callbacks), 1, NULL);
+
+	free (summary);
+
+}
+
+static void test_requests_last_player_close (void) {
+
+	requests_last_player (CERVER_HANDLER_TYPE_POLL, REQUESTS_GONE_CLOSE);
+	requests_last_player (CERVER_HANDLER_TYPE_THREADS, REQUESTS_GONE_CLOSE);
+
+}
+
+static void test_requests_last_player_shutdown (void) {
+
+	requests_last_player (CERVER_HANDLER_TYPE_POLL, REQUESTS_GONE_SHUTDOWN);
+	requests_last_player (CERVER_HANDLER_TYPE_THREADS, REQUESTS_GONE_SHUTDOWN);
+
+}
+
+static void test_requests_last_player_leave_close (void) {
+
+	requests_last_player (CERVER_HANDLER_TYPE_POLL, REQUESTS_GONE_LEAVE_CLOSE);
+	requests_last_player (CERVER_HANDLER_TYPE_THREADS, REQUESTS_GONE_LEAVE_CLOSE);
+
+}
+
+static void test_requests_last_player_start_close (void) {
+
+	requests_last_player (CERVER_HANDLER_TYPE_POLL, REQUESTS_GONE_START_CLOSE);
+	requests_last_player (CERVER_HANDLER_TYPE_THREADS, REQUESTS_GONE_START_CLOSE);
+
+}
+
+static void test_requests_last_player_disconnect (void) {
+
+	requests_last_player (CERVER_HANDLER_TYPE_POLL, REQUESTS_GONE_DISCONNECT);
+	requests_last_player (CERVER_HANDLER_TYPE_THREADS, REQUESTS_GONE_DISCONNECT);
+
+}
+
 // a player that stops sending leaves the lobby after the player timeout
 static void requests_player_timeout (const CerverHandlerType handler_type) {
 
@@ -883,6 +1055,11 @@ void game_tests_requests (void) {
 	test_run (test_requests_flow_threads);
 	test_run (test_requests_owner_disconnects_poll);
 	test_run (test_requests_owner_disconnects_threads);
+	test_run (test_requests_last_player_close);
+	test_run (test_requests_last_player_shutdown);
+	test_run (test_requests_last_player_leave_close);
+	test_run (test_requests_last_player_start_close);
+	test_run (test_requests_last_player_disconnect);
 	test_run (test_requests_player_timeout_poll);
 	test_run (test_requests_player_timeout_threads);
 

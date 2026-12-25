@@ -6,6 +6,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <time.h>
 
 #include <fcntl.h>
@@ -76,8 +77,7 @@
 
 static Pool *multi_parts_pool = NULL;
 
-static const char *multi_part_header_value = { "multipart/form-data;" };
-static const size_t multi_part_header_value_len = 20;
+static const char *multi_part_header_value = { "multipart/form-data" };
 
 static const char *multi_part_form_data = { "form-data;" };
 static const size_t multi_part_form_data_len = 10;
@@ -139,10 +139,7 @@ void http_multi_parts_return (void *multi_part_ptr) {
 
 bool is_multipart (const char *content) {
 
-	return !strncmp (
-		content,
-		multi_part_header_value, multi_part_header_value_len
-	) ? true : false;
+	return http_content_type_has_mime (content, multi_part_header_value);
 
 }
 
@@ -238,7 +235,7 @@ static u8 http_mpart_attributes_parse_copy (DoubleList *attributes, char *header
 }
 
 // returns all the attributes, NULL if one of them could not be allocated
-static DoubleList *http_mpart_attributes_parse (char *str) {
+static DoubleList *http_mpart_attributes_parse (const char *str) {
 
 	DoubleList *attributes = dlist_init (key_value_pair_delete, NULL);
 
@@ -261,12 +258,10 @@ unsigned int http_mpart_get_boundary (
 
 	unsigned int retval = 1;
 
-	if (content_type_len > multi_part_header_value_len) {
-		char *end = (char *) content_type;
-		// end += strlen ("multipart/form-data;");
-		end += multi_part_header_value_len;
-
-		DoubleList *attributes = http_mpart_attributes_parse (end);
+	// the params start after the first separator
+	const size_t type_len = strcspn (content_type, ";");
+	if (content_type_len > type_len) {
+		DoubleList *attributes = http_mpart_attributes_parse (content_type + type_len);
 		if (attributes) {
 			// key_value_pairs_print (attributes);
 
@@ -962,6 +957,14 @@ int http_receive_parts_execute (
 
 	// a callback rejected the request, or the multi-part body is not valid
 	return (parsed != length) ?
+		http_receive_reject (http_receive, bad_request_error, HTTP_RECEIVE_STATUS_PARSER_ERROR) : 0;
+
+}
+
+// a multi-part body without its last boundary is not complete: its last part can be cut
+int http_receive_parts_end (HttpReceive *http_receive) {
+
+	return (http_receive->mpart_parser && !multipart_parser_is_complete (http_receive->mpart_parser)) ?
 		http_receive_reject (http_receive, bad_request_error, HTTP_RECEIVE_STATUS_PARSER_ERROR) : 0;
 
 }

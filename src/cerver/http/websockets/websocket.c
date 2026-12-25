@@ -1074,6 +1074,50 @@ static const HttpWebSocketReceiverHandlers http_web_socket_receiver_fragment_han
 	http_web_socket_on_close
 };
 
+bool http_web_socket_answer_waits (const HttpWebSocket *web_socket) {
+
+	return __atomic_load_n (&web_socket->answer_waits, __ATOMIC_SEQ_CST)
+		&& !http_web_socket_close_was_sent (web_socket) && !http_web_socket_is_aborted (web_socket);
+
+}
+
+void http_web_socket_answer (HttpWebSocket *web_socket) {
+
+	// the flag is taken away once the state says that it closes: a thread of the pool that ends its job at the same
+	// time looks at one or at the other, and never parks the connection
+	if (__atomic_load_n (&web_socket->answer_waits, __ATOMIC_SEQ_CST)) {
+		(void) http_web_socket_send_close_frame (web_socket, web_socket->answer_code, NULL, 0);
+		__atomic_store_n (&web_socket->answer_waits, false, __ATOMIC_SEQ_CST);
+	}
+
+}
+
+// a loop gives the messages of a read to a job once it read all of them: the close that follows them waits for
+// their methods, up to the close timeout, because what they send goes before it
+static void http_web_socket_answer_later (HttpWebSocket *web_socket, const u16 code) {
+
+	web_socket->answer_code = code;
+	socket_deadline_create_milliseconds (&web_socket->answer_deadline, web_socket->settings.close_timeout);
+	__atomic_store_n (&web_socket->answer_waits, true, __ATOMIC_SEQ_CST);
+
+	// a thread of the pool read them: the loop has the timer of the connection
+	if (web_socket->job) http_web_socket_loop_request (web_socket, HTTP_WEB_SOCKET_REQUEST_TIMERS);
+
+}
+
+// the answer to the end of the peer, a close or an error
+static void http_web_socket_answer_end (HttpWebSocket *web_socket, const u16 code) {
+
+	if (web_socket->loop && web_socket->batch.n_events && !http_web_socket_close_was_sent (web_socket)) {
+		http_web_socket_answer_later (web_socket, code);
+	}
+
+	else {
+		(void) http_web_socket_send_close_frame (web_socket, code, NULL, 0);
+	}
+
+}
+
 // the peer sent its close frame, it is answered with the same code
 // returns true when the connection ends now
 static bool http_web_socket_peer_closed (HttpWebSocket *web_socket) {
@@ -1081,7 +1125,7 @@ static bool http_web_socket_peer_closed (HttpWebSocket *web_socket) {
 	web_socket->close_received = true;
 
 	// a close without a code is answered with an empty one
-	(void) http_web_socket_send_close_frame (web_socket, web_socket->close_code, NULL, 0);
+	http_web_socket_answer_end (web_socket, web_socket->close_code);
 
 	// the server closes the TCP connection first, a client waits for it
 	return web_socket->role == HTTP_WEB_SOCKET_ROLE_SERVER;
@@ -1093,7 +1137,7 @@ static void http_web_socket_peer_failed (HttpWebSocket *web_socket) {
 
 	const u16 code = web_socket->receiver.close_code;
 
-	(void) http_web_socket_send_close_frame (web_socket, code, NULL, 0);
+	http_web_socket_answer_end (web_socket, code);
 
 	http_web_socket_set_close (web_socket, code, NULL, 0);
 	http_web_socket_set_error (web_socket, HTTP_WEB_SOCKET_ERROR_PROTOCOL);
@@ -1206,6 +1250,10 @@ int http_web_socket_next_timeout (const HttpWebSocket *web_socket, const bool pi
 		timeout = socket_deadline_remaining (&close_deadline);
 	}
 
+	else if (http_web_socket_answer_waits (web_socket)) {
+		timeout = socket_deadline_remaining (&web_socket->answer_deadline);
+	}
+
 	else if (pings && web_socket->settings.ping_interval) {
 		// the pong deadline is also the time of the next ping
 		timeout = socket_deadline_remaining (&web_socket->pong_deadline);
@@ -1283,6 +1331,14 @@ bool http_web_socket_timers (HttpWebSocket *web_socket, const bool pings) {
 
 	else if (close_sent) {
 		if (!socket_deadline_remaining (&close_deadline)) finished = http_web_socket_close_expired (web_socket);
+	}
+
+	// the methods of its last messages take too long: the close goes first, what they send later is not taken
+	else if (http_web_socket_answer_waits (web_socket)) {
+		if (!socket_deadline_remaining (&web_socket->answer_deadline)) {
+			http_web_socket_answer (web_socket);
+			finished = true;
+		}
 	}
 
 	else if (pings && web_socket->settings.ping_interval && !socket_deadline_remaining (&web_socket->pong_deadline)) {

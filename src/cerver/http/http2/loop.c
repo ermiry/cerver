@@ -393,6 +393,7 @@ void http2_loop_stream_left (Http2Connection *connection, Http2Stream *stream) {
 
 	// its WebSocket reads what it has, and then that the stream ended
 	http2_loop_tunnel_notify (stream);
+	if (stream->web_socket) http_web_socket_loop_request (stream->web_socket, HTTP_WEB_SOCKET_REQUEST_LEFT);
 
 	// its job goes back to the queue of the connection, that ends it
 	if (stream->waiter.waiting) {
@@ -1182,7 +1183,8 @@ bool http2_loop_tunnel_start (Http2Stream *stream, HttpReceive *http_receive) {
 		stream->web_socket = web_socket;
 
 		// what already arrived, or the end of a stream that its client reset, is read after its on_open ()
-		http_web_socket_loop_request (web_socket, HTTP_WEB_SOCKET_REQUEST_ADOPT | HTTP_WEB_SOCKET_REQUEST_INPUT);
+		const unsigned int left = http2_loop_is_gone (stream) ? HTTP_WEB_SOCKET_REQUEST_LEFT : 0;
+		http_web_socket_loop_request (web_socket, HTTP_WEB_SOCKET_REQUEST_ADOPT | HTTP_WEB_SOCKET_REQUEST_INPUT | left);
 
 		(void) pthread_mutex_unlock (&connection->mutex);
 	}

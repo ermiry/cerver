@@ -199,6 +199,7 @@ int main (void) {
 
 		// GET /auth/custom
 		HttpRoute *auth_custom_route = http_route_create (REQUEST_METHOD_POST, "auth/custom", auth_custom_handler);
+		http_route_set_modifier (auth_custom_route, HTTP_ROUTE_MODIFIER_MULTI_PART);
 		http_route_set_auth (auth_custom_route, HTTP_ROUTE_AUTH_TYPE_CUSTOM);
 		http_route_set_authentication_handler (auth_custom_route, custom_authentication_handler);
 

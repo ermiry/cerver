@@ -38,6 +38,8 @@
 #include <cerver/tls/client.h>
 #include <cerver/tls/tls.h>
 
+#include "cerver/tls/internal.h"
+
 #include "../test.h"
 #include "tls.h"
 
@@ -1337,7 +1339,8 @@ static void test_cervers_flood (const TestCertificates *certificates) {
 	test_check_unsigned_eq (packet_generate (packet), 0, NULL);
 
 	const unsigned int n_records = tls_test_flood_records (test_time_scale ());
-	const size_t every = (n_records / packet->packet_size) + 1;
+	const size_t share = (n_records / packet->packet_size) + 1;
+	const size_t every = (share < TLS_CONTROL_MESSAGES_MAX) ? share : TLS_CONTROL_MESSAGES_MAX;
 	for (size_t index = 0; index < packet->packet_size; index++) {
 		for (size_t record = 0; record < every; record++) {
 			test_check_int_eq (SSL_key_update (raw->ssl, SSL_KEY_UPDATE_NOT_REQUESTED), 1, NULL);

@@ -83,7 +83,6 @@
 #include "cerver/utils/utils.h"
 
 static const char *form_urlencoded_value = { "application/x-www-form-urlencoded" };
-static const size_t form_urlencoded_value_len = 33;
 
 static const char *query_separator = { "?" };
 
@@ -1065,7 +1064,7 @@ static u8 http_receive_parse_body_values (HttpRequest *request) {
 	const String *content_type = request->headers[HTTP_HEADER_CONTENT_TYPE];
 	if (
 		content_type
-		&& !strncmp (form_urlencoded_value, content_type->str, form_urlencoded_value_len)
+		&& http_content_type_has_mime (content_type->str, form_urlencoded_value)
 	) {
 		request->body_pairs = http_query_pairs_decoded (request, request->body, &request->n_body_pairs);
 		if (!request->body_pairs) retval = 1;
@@ -1757,7 +1756,42 @@ bool http_receive_has_parts (const HttpReceive *http_receive) {
 
 }
 
-// prepares the multi-part parser of an authenticated request to a route
+// creates the multi-part parser with the boundary of the request
+// returns 0 on success, 1 if the request was rejected
+static int http_receive_handle_headers_boundary (
+	HttpReceive *http_receive, const String *content_type
+) {
+
+	int retval = 0;
+
+	http_receive->is_multi_part = true;
+
+	char boundary[HTTP_MULTI_PART_BOUNDARY_MAX_SIZE] = { 0 };
+	if (!http_mpart_get_boundary (
+		boundary, content_type->str, (unsigned int) content_type->len
+	)) {
+		http_receive_parser_settings (http_receive)->on_body = http_receive_handle_mpart_body;
+
+		if (http_receive_init_mpart_parser (http_receive, boundary)) {
+			retval = http_receive->responded ? 1 : http_receive_reject (
+				http_receive, server_error, HTTP_RECEIVE_STATUS_UPLOAD_ERROR
+			);
+		}
+	}
+
+	// a multi-part request without a boundary can not be parsed
+	else {
+		retval = http_receive_reject (
+			http_receive, bad_request_error, HTTP_RECEIVE_STATUS_PARSER_ERROR
+		);
+	}
+
+	return retval;
+
+}
+
+// prepares a multi-part request to a route that takes them,
+// any other route rejects it before its body is received
 // returns 0 on success, 1 if the request was rejected
 static int http_receive_handle_headers_multi_part (HttpReceive *http_receive) {
 
@@ -1765,27 +1799,9 @@ static int http_receive_handle_headers_multi_part (HttpReceive *http_receive) {
 
 	const String *content_type = http_receive->request->headers[HTTP_HEADER_CONTENT_TYPE];
 	if (content_type && is_multipart (content_type->str)) {
-		http_receive->is_multi_part = true;
-
-		char boundary[HTTP_MULTI_PART_BOUNDARY_MAX_SIZE] = { 0 };
-		if (!http_mpart_get_boundary (
-			boundary, content_type->str, (unsigned int) content_type->len
-		)) {
-			http_receive_parser_settings (http_receive)->on_body = http_receive_handle_mpart_body;
-
-			if (http_receive_init_mpart_parser (http_receive, boundary)) {
-				retval = http_receive->responded ? 1 : http_receive_reject (
-					http_receive, server_error, HTTP_RECEIVE_STATUS_UPLOAD_ERROR
-				);
-			}
-		}
-
-		// a multi-part request without a boundary can not be parsed
-		else {
-			retval = http_receive_reject (
-				http_receive, bad_request_error, HTTP_RECEIVE_STATUS_PARSER_ERROR
-			);
-		}
+		retval = (http_receive->endpoint->resolved.modifier == HTTP_ROUTE_MODIFIER_MULTI_PART) ?
+			http_receive_handle_headers_boundary (http_receive, content_type) :
+			http_receive_reject (http_receive, unsupported_media_type_error, HTTP_RECEIVE_STATUS_REJECTED);
 	}
 
 	return retval;
@@ -1968,6 +1984,13 @@ int http_receive_headers_authorize (HttpReceive *http_receive) {
 	if (endpoint) {
 		if (http_receive_client_certificate_missing (endpoint, request)) {
 			return http_receive_reject (http_receive, forbidden_error, HTTP_RECEIVE_STATUS_REJECTED);
+		}
+
+		// the preflight of an admin route has no credentials: it is not authenticated, and its body is never saved
+		if (http_cerver_admin_is_preflight (http_receive)) {
+			http_receive_parser_settings (http_receive)->on_body = http_receive_handle_body_discard;
+
+			return http_receive_parser_result (http_receive_handle_expect_continue (http_receive));
 		}
 
 		// the authentication handler can use the request's endpoint
@@ -2346,10 +2369,13 @@ static void http_receive_handle_serve_file (HttpReceive *http_receive) {
 	if (found) {
 		http_receive->served_file = http_receive->request->url->str;
 
-		(void) http_response_send_file_internal (
+		const u8 errors = http_response_send_file_internal (
 			http_receive, HTTP_STATUS_OK,
 			real_filename, &filestatus
 		);
+
+		// nothing was sent, like when the file can not be opened
+		if (errors && !http_receive->responded) (void) http_response_send (server_error, http_receive);
 	}
 
 	else {
@@ -2373,6 +2399,7 @@ static void http_receive_handle_route (HttpReceive *http_receive) {
 
 	if (
 		endpoint->resolved.authentication_with_body
+		&& !http_cerver_admin_is_preflight (http_receive)
 		&& !http_receive_handle_authenticate (
 			http_receive->http_cerver, http_receive, &endpoint->resolved, http_receive->request
 		)
@@ -2797,6 +2824,8 @@ static int http_receive_handle_message_completed (llhttp_t *parser) {
 
 		return HPE_PAUSED;
 	}
+
+	if (http_receive_parts_end (http_receive)) return HTTP_RECEIVE_PARSER_STOP;
 
 	http_receive->receive_status = HTTP_RECEIVE_STATUS_COMPLETED;
 	http_receive->stage = HTTP_STAGE_HANDLER;

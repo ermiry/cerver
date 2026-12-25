@@ -316,7 +316,7 @@ static bool http_url_target (HttpUrl *url, const char *text, const size_t positi
 		valid = true;
 	}
 
-	else if (target_length < HTTP_URL_TARGET_SIZE) {
+	else if ((target[0] == http_url_path_start) && (target_length < HTTP_URL_TARGET_SIZE)) {
 		(void) memcpy (url->target, target, target_length);
 		url->target[target_length] = '\0';
 		valid = true;

@@ -24,6 +24,7 @@
 #include "cerver/connection/internal.h"
 #include "cerver/connection/registry.h"
 #include "cerver/core/cerver.h"
+#include "cerver/game/internal.h"
 #include "cerver/handler/handler.h"
 #include "cerver/handler/receive.h"
 #include "cerver/network/network.h"
@@ -68,6 +69,9 @@ Connection *connection_get_with_sock_fd_from_client (
 	Connection *retval = NULL;
 
 	if (client) {
+		// the thread of another connection of the client can remove its own meanwhile
+		(void) pthread_mutex_lock (client->connections->mutex);
+
 		Connection *con = NULL;
 		for (ListElement *le = dlist_start (client->connections); le; le = le->next) {
 			con = (Connection *) le->data;
@@ -76,6 +80,8 @@ Connection *connection_get_with_sock_fd_from_client (
 				break;
 			}
 		}
+
+		(void) pthread_mutex_unlock (client->connections->mutex);
 	}
 
 	return retval;
@@ -232,8 +238,15 @@ u8 connection_unregister_from_cerver_poll (
 	Cerver *cerver, Connection *connection
 ) {
 
-	return (cerver && connection) ?
-		cerver_poll_unregister_connection (cerver, connection) : 1;
+	u8 retval = 1;
+
+	if (cerver && connection) {
+		// a connection that goes from a poll to another is in none of them
+		retval = lobby_connection_is_moving (cerver, connection) ?
+			0 : cerver_poll_unregister_connection (cerver, connection);
+	}
+
+	return retval;
 
 }
 

@@ -36,6 +36,8 @@
 // the decimal status code, the key of the responses by status
 #define HTTP_ADMIN_STATUS_CODE_SIZE				8
 
+static const char *any_origin = { "*" };
+
 HttpAdminFileSystemStats *http_admin_file_system_stats_new (void) {
 
 	HttpAdminFileSystemStats *stats = (HttpAdminFileSystemStats *) malloc (sizeof (HttpAdminFileSystemStats));
@@ -876,22 +878,18 @@ char *http_cerver_admin_generate_workers_json (
 #pragma GCC diagnostic ignored "-Wunused-parameter"
 
 // sets "Access-Control-Allow-Origin" header
-static inline void http_cerver_admin_response_set_allow_origin_header (
+// returns 0 when the origin was set, 1 when the request has none that is allowed
+static inline u8 http_cerver_admin_response_set_allow_origin_header (
 	const HttpReceive *http_receive, HttpResponse *response
 ) {
 
-	if (http_receive->http_cerver->admin_origin.len) {
-		(void) http_response_add_cors_header (
+	return http_receive->http_cerver->admin_origin.len ?
+		http_response_add_cors_header (
 			response,
 			http_receive->http_cerver->admin_origin.value
-		);
-	}
-
-	else {
-		(void) http_response_add_whitelist_cors_header_from_request (
+		) : http_response_add_whitelist_cors_header_from_request (
 			http_receive, response
 		);
-	}
 
 }
 
@@ -934,13 +932,16 @@ static inline void http_cerver_admin_response_set_allow_credentials (
 }
 
 // set CORS related headers based on HTTP config
-static inline void http_cerver_admin_response_set_cors_headers (
+// returns 0 when the origin of the request is allowed, 1 if not
+static inline u8 http_cerver_admin_response_set_cors_headers (
 	const HttpReceive *http_receive, HttpResponse *response
 ) {
 
+	u8 retval = 1;
+
 	if (http_receive->http_cerver->enable_admin_cors_headers) {
 		// set "Access-Control-Allow-Origin" header
-		http_cerver_admin_response_set_allow_origin_header (
+		retval = http_cerver_admin_response_set_allow_origin_header (
 			http_receive, response
 		);
 
@@ -954,6 +955,22 @@ static inline void http_cerver_admin_response_set_cors_headers (
 			http_receive, response
 		);
 	}
+
+	return retval;
+
+}
+
+// allows the headers that a preflight asks for, like the one of the token
+// returns 1 without memory for them: a response that does not have them makes the browser block the request
+static inline u8 http_cerver_admin_response_set_allow_headers (
+	const HttpReceive *http_receive, HttpResponse *response
+) {
+
+	const String *headers = http_receive->request->headers[HTTP_HEADER_ACCESS_CONTROL_REQUEST_HEADERS];
+
+	return headers ? http_response_add_header (
+		response, HTTP_HEADER_ACCESS_CONTROL_ALLOW_HEADERS, headers->str
+	) : 0;
 
 }
 
@@ -969,13 +986,19 @@ static inline void http_cerver_admin_send_options (
 		http_response_set_status (response, HTTP_STATUS_NO_CONTENT);
 
 		// set CORS related headers based on HTTP config
-		http_cerver_admin_response_set_cors_headers (
+		const u8 origin_error = http_cerver_admin_response_set_cors_headers (
 			http_receive, response
 		);
 
-		(void) http_response_compile_with_cerver (response, http_receive->http_cerver);
+		if (!origin_error && http_cerver_admin_response_set_allow_headers (http_receive, response)) {
+			(void) http_response_send (server_error, http_receive);
+		}
 
-		(void) http_response_send (response, http_receive);
+		else {
+			(void) http_response_compile_with_cerver (response, http_receive->http_cerver);
+
+			(void) http_response_send (response, http_receive);
+		}
 
 		http_response_return (response);
 	}
@@ -996,7 +1019,7 @@ static inline void http_cerver_admin_send_head (
 		http_response_add_json_headers (response, json_len);
 
 		// set CORS related headers based on HTTP config
-		http_cerver_admin_response_set_cors_headers (
+		(void) http_cerver_admin_response_set_cors_headers (
 			http_receive, response
 		);
 
@@ -1021,7 +1044,7 @@ static inline void http_cerver_admin_send_response (
 		http_response_add_json_headers (response, json_len);
 
 		// set CORS related headers based on HTTP config
-		http_cerver_admin_response_set_cors_headers (
+		(void) http_cerver_admin_response_set_cors_headers (
 			http_receive, response
 		);
 
@@ -1048,6 +1071,32 @@ static void http_cerver_admin_options_handler (
 ) {
 
 	http_cerver_admin_send_options (http_receive);
+
+}
+
+// the only origins that the admin CORS headers allow: the one of the admin or the ones of the whitelist
+static bool http_cerver_admin_origin_is_allowed (
+	const HttpCerver *http_cerver, const String *origin
+) {
+
+	const HttpOrigin *admin_origin = &http_cerver->admin_origin;
+
+	return admin_origin->len ?
+		(!strcmp (admin_origin->value, any_origin) || !strcmp (admin_origin->value, origin->str)) :
+		http_response_origin_is_whitelisted (http_cerver, origin);
+
+}
+
+bool http_cerver_admin_is_preflight (const HttpReceive *http_receive) {
+
+	const HttpEndpoint *endpoint = http_receive->endpoint;
+	const HttpRequest *request = http_receive->request;
+	const String *origin = request->headers[HTTP_HEADER_ORIGIN];
+
+	return endpoint && (endpoint->handler == http_cerver_admin_options_handler)
+		&& http_receive->http_cerver->enable_admin_cors_headers
+		&& request->headers[HTTP_HEADER_ACCESS_CONTROL_REQUEST_METHOD]
+		&& origin && http_cerver_admin_origin_is_allowed (http_receive->http_cerver, origin);
 
 }
 
@@ -1273,7 +1322,7 @@ static void http_cerver_admin_send_metrics (
 		(void) http_response_add_header (response, HTTP_HEADER_CONTENT_TYPE, HTTP_METRICS_CONTENT_TYPE);
 		(void) http_response_add_content_length_header (response, metrics->len);
 
-		http_cerver_admin_response_set_cors_headers (http_receive, response);
+		(void) http_cerver_admin_response_set_cors_headers (http_receive, response);
 
 		(void) http_response_set_data_ref (response, metrics->str, metrics->len);
 

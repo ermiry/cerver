@@ -51,6 +51,7 @@
 #include "cerver/system/timer.h"
 
 #include "cerver/game/game.h"
+#include "cerver/game/internal.h"
 #include "cerver/game/lobby.h"
 
 #include "cerver/http/core/access.h"
@@ -2181,6 +2182,9 @@ static void *cerver_receive_threads (void *cerver_receive_ptr) {
 
 	// check if the connection has already ended
 	if (cr->socket->sock_fd > -1) {
+		// the player of the client leaves its lobby
+		game_connection_end (cr->cerver, cr->client, cr->connection);
+
 		client_remove_connection_with_sock_fd (
 			cr->cerver, cr->client, cr->socket->sock_fd
 		);
@@ -3755,13 +3759,15 @@ u8 cerver_handler_register_connection (
 
 			// handle connection using the cerver's poll
 			case CERVER_HANDLER_TYPE_POLL: {
-				retval = cerver_poll_register_connection (
-					cerver, connection
-				);
+				retval = (cerver->type == CERVER_TYPE_GAME) ?
+					lobby_connection_added (cerver, client, connection) :
+					cerver_poll_register_connection (cerver, connection);
 			} break;
 
 			// handle connection in dedicated thread
 			case CERVER_HANDLER_TYPE_THREADS: {
+				if (cerver->type == CERVER_TYPE_GAME) (void) lobby_connection_added (cerver, client, connection);
+
 				retval = cerver_register_new_connection_normal_default_select_handler_threads (
 					cerver, client, connection
 				);
@@ -4059,6 +4065,69 @@ static inline void cerver_poll_handle_actual_accept (
 
 }
 
+static inline void cerver_poll_receive (
+	Cerver *cerver, CerverReceive *cr,
+	const short revents, char *packet_buffer
+) {
+
+	// the data that arrived is read first, even if the connection was also closed
+	if (revents & POLLIN) {
+		cerver_receive_internal (
+			cr,
+			packet_buffer, cerver->receive_buffer_size
+		);
+	}
+
+	// the other end closed the connection, or an error occurred
+	else if (revents & (POLLHUP | POLLERR | POLLNVAL)) {
+		cerver_receive_handle_failed (cr);
+	}
+
+}
+
+// checks that the polled fd is still registered in the same slot
+static bool cerver_poll_is_registered (
+	Cerver *cerver, const u32 idx, const i32 sock_fd
+) {
+
+	(void) pthread_mutex_lock (cerver->poll_lock);
+
+	const bool registered = (idx < cerver->max_n_fds) && (cerver->fds[idx].fd == sock_fd);
+
+	(void) pthread_mutex_unlock (cerver->poll_lock);
+
+	return registered;
+
+}
+
+// the poll of a lobby can also have the connections of the clients of a game cerver
+static void cerver_poll_handle_game_receive (
+	Cerver *cerver,
+	const u32 idx, const i32 sock_fd, const short revents,
+	char *packet_buffer
+) {
+
+	LobbyReceive receive;
+	bool started = false;
+
+	// the connection does not change of poll until it is received
+	game_cerver_lock (cerver);
+
+	CerverReceive *cr = cerver_poll_is_registered (cerver, idx, sock_fd) ?
+		cerver_receive_create (RECEIVE_TYPE_NORMAL, cerver, sock_fd) : NULL;
+	if (cr && cr->socket) started = lobby_receive_start (&receive, cerver, cr->client, cr->connection, NULL);
+
+	game_cerver_unlock (cerver);
+
+	if (started) {
+		cerver_poll_receive (cerver, cr, revents, packet_buffer);
+		lobby_receive_end (&receive);
+	}
+
+	if (cr) cerver_receive_delete (cr);
+
+}
+
 static inline void cerver_poll_handle_actual_receive (
 	Cerver *cerver,
 	const i32 sock_fd, const short revents,
@@ -4070,18 +4139,7 @@ static inline void cerver_poll_handle_actual_receive (
 	);
 
 	if (cr) {
-		// the data that arrived is read first, even if the connection was also closed
-		if (revents & POLLIN) {
-			cerver_receive_internal (
-				cr,
-				packet_buffer, cerver->receive_buffer_size
-			);
-		}
-
-		// the other end closed the connection, or an error occurred
-		else if (revents & (POLLHUP | POLLERR | POLLNVAL)) {
-			cerver_receive_handle_failed (cr);
-		}
+		cerver_poll_receive (cerver, cr, revents, packet_buffer);
 
 		cerver_receive_delete (cr);
 	}
@@ -4123,30 +4181,21 @@ static struct pollfd *cerver_poll_copy_fds (
 
 }
 
-// checks that the polled fd is still registered in the same slot
-static bool cerver_poll_is_registered (
-	Cerver *cerver, const u32 idx, const i32 sock_fd
-) {
-
-	(void) pthread_mutex_lock (cerver->poll_lock);
-
-	const bool registered = (idx < cerver->max_n_fds) && (cerver->fds[idx].fd == sock_fd);
-
-	(void) pthread_mutex_unlock (cerver->poll_lock);
-
-	return registered;
-
-}
-
 static inline void cerver_poll_handle_fd (
 	Cerver *cerver, char *packet_buffer,
-	const i32 sock_fd, const short revents
+	const u32 idx, const i32 sock_fd, const short revents
 ) {
 
 	const CerverListener *listener = cerver_listener_with_sock (cerver, sock_fd);
 
 	if (listener) {
 		cerver_poll_handle_actual_accept (cerver, sock_fd, listener->id, revents);
+	}
+
+	else if (cerver->type == CERVER_TYPE_GAME) {
+		cerver_poll_handle_game_receive (
+			cerver, idx, sock_fd, revents, packet_buffer
+		);
 	}
 
 	else {
@@ -4173,7 +4222,7 @@ static inline void cerver_poll_handle (
 			}
 
 			else {
-				cerver_poll_handle_fd (cerver, packet_buffer, sock_fd, revents);
+				cerver_poll_handle_fd (cerver, packet_buffer, idx, sock_fd, revents);
 			}
 		}
 	}

@@ -10,6 +10,7 @@
 #include "cerver/files/files.h"
 
 #include "cerver/http/core/http.h"
+#include "cerver/http/core/internal.h"
 #include "cerver/http/core/pairs.h"
 #include "cerver/http/headers/header.h"
 #include "cerver/http/requests/multipart.h"
@@ -415,20 +416,27 @@ void http_multi_part_headers_print (const MultiPart *mpart) {
 
 }
 
+// a part can arrive without its name
+const char *http_multi_part_name_text (const MultiPart *mpart) {
+
+	return (mpart->name && mpart->name->str) ? mpart->name->str : "NULL";
+
+}
+
 void http_multi_part_print (const MultiPart *mpart) {
 
 	if (mpart) {
 		if (mpart->type == MULTI_PART_TYPE_FILE) {
 			(void) printf (
 				"FILE: %s - %s -> %s\n",
-				mpart->name->str, http_multi_part_text (&mpart->filename), mpart->saved_filename
+				http_multi_part_name_text (mpart), http_multi_part_text (&mpart->filename), mpart->saved_filename
 			);
 		}
 
 		else if (mpart->type == MULTI_PART_TYPE_VALUE) {
 			(void) printf (
 				"VALUE: %s - %s\n",
-				mpart->name->str, http_multi_part_text (&mpart->value)
+				http_multi_part_name_text (mpart), http_multi_part_text (&mpart->value)
 			);
 		}
 	}
@@ -533,6 +541,13 @@ multipart_parser *multipart_parser_init (
 	}
 
 	return p;
+
+}
+
+// nothing was parsed, or the last boundary was found
+bool multipart_parser_is_complete (const multipart_parser *p) {
+
+	return (p->state == s_start) || (p->state == s_end);
 
 }
 

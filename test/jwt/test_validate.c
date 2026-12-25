@@ -466,6 +466,45 @@ static void test_jwt_valid_headers (void) {
 
 }
 
+/* a claim that is in the header and in the body has to match */
+static void test_jwt_valid_replicated_claims (jwt_valid_t *jwt_valid) {
+
+	jwt_add_header (jwt, "iss", "wrong");
+	__VAL_EQ (jwt_valid, JWT_VALIDATION_ISS_MISMATCH);
+	jwt_del_headers (jwt, "iss");
+
+	jwt_add_header (jwt, "sub", "wrong");
+	__VAL_EQ (jwt_valid, JWT_VALIDATION_SUB_MISMATCH);
+	jwt_del_headers (jwt, "sub");
+
+	jwt_add_headers_json (jwt, "{\"aud\": [\"svc1\",\"svc2\",\"svc3\"]}");
+	__VAL_EQ (jwt_valid, JWT_VALIDATION_AUD_MISMATCH);
+	jwt_del_headers (jwt, "aud");
+
+	__VAL_EQ (jwt_valid, JWT_VALIDATION_SUCCESS);
+
+}
+
+/* the replicated claims are tested without jwt_valid_set_headers () and with a false value */
+static void test_jwt_valid_headers_always (void) {
+
+	jwt_valid_t *jwt_valid = NULL;
+
+	__setup_jwt ();
+
+	test_check_int_eq (jwt_valid_new (&jwt_valid, JWT_ALG_NONE), 0, NULL);
+	test_check (jwt_valid != NULL, NULL);
+
+	test_jwt_valid_replicated_claims (jwt_valid);
+
+	test_check_int_eq (jwt_valid_set_headers (jwt_valid, 0), 0, NULL);
+	test_jwt_valid_replicated_claims (jwt_valid);
+
+	jwt_valid_free (jwt_valid);
+	__teardown_jwt ();
+
+}
+
 static void test_jwt_valid_grants_json (void) {
 
 	const char *json = "{\"id\":\"FVvGYTr3FhiURCFebsBOpBqTbzHdX/DvImiA2yheXr8=\","
@@ -525,6 +564,7 @@ void jwt_tests_validate (void) {
 	test_jwt_valid_not_before ();
 	test_jwt_valid_expires ();
 	test_jwt_valid_headers ();
+	test_jwt_valid_headers_always ();
 
 	(void) printf ("Done!\n");
 

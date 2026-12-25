@@ -3981,7 +3981,10 @@ static void http2_connection_tunnels_tick (Http2Connection *connection, const bo
 static bool http2_stream_parts_parse (Http2Stream *stream, HttpReceive *http_receive) {
 
 	return !stream->has_parts || !http_receive->mpart_parser
-		|| !http_receive_parts_execute (http_receive, stream->parts.bytes, stream->parts.used);
+		|| (
+			!http_receive_parts_execute (http_receive, stream->parts.bytes, stream->parts.used)
+			&& !http_receive_parts_end (http_receive)
+		);
 
 }
 

@@ -170,6 +170,51 @@ static void test_http_content_type_null (void) {
 
 }
 
+typedef struct TestContentTypeValue {
+
+	const char *value;
+	ContentType type;
+
+} TestContentTypeValue;
+
+// the values that clients send: the type has no case and it ends where its parameters start
+static const TestContentTypeValue content_type_values[] = {
+	{ "application/json; charset=utf-8", HTTP_CONTENT_TYPE_JSON },
+	{ "application/json;charset=utf-8", HTTP_CONTENT_TYPE_JSON },
+	{ "application/json ; charset=utf-8", HTTP_CONTENT_TYPE_JSON },
+	{ "application/json\t;charset=utf-8", HTTP_CONTENT_TYPE_JSON },
+	{ "application/json ", HTTP_CONTENT_TYPE_JSON },
+	{ "application/json;", HTTP_CONTENT_TYPE_JSON },
+	{ "Application/JSON", HTTP_CONTENT_TYPE_JSON },
+	{ "APPLICATION/JSON; charset=UTF-8", HTTP_CONTENT_TYPE_JSON },
+	{ "text/html", HTTP_CONTENT_TYPE_HTML },
+	{ "text/html; charset=utf-8", HTTP_CONTENT_TYPE_HTML },
+	{ "text/html; charset=iso-8859-1", HTTP_CONTENT_TYPE_HTML },
+	{ "Text/CSS", HTTP_CONTENT_TYPE_CSS },
+	{ "IMAGE/PNG", HTTP_CONTENT_TYPE_PNG },
+	{ "application/jsonp", HTTP_CONTENT_TYPE_NONE },
+	{ "application/jso", HTTP_CONTENT_TYPE_NONE },
+	{ "application/json charset=utf-8", HTTP_CONTENT_TYPE_NONE },
+	{ "text/x-other; type=application/json", HTTP_CONTENT_TYPE_NONE },
+	{ "; charset=utf-8", HTTP_CONTENT_TYPE_NONE },
+	{ "", HTTP_CONTENT_TYPE_NONE }
+};
+
+// a type with parameters or in uppercase was not found (#296)
+static void test_http_content_type_values (void) {
+
+	for (size_t i = 0; i < (sizeof (content_type_values) / sizeof (TestContentTypeValue)); i++) {
+		const TestContentTypeValue *expected = &content_type_values[i];
+
+		test_check_unsigned_eq (http_content_type_with_mime (expected->value), expected->type, expected->value);
+
+		test_check_bool_eq (
+			http_content_type_is_json (expected->value), expected->type == HTTP_CONTENT_TYPE_JSON, expected->value
+		);
+	}
+
+}
+
 void http_tests_contents (void) {
 
 	(void) printf ("Testing HTTP contents...\n");
@@ -182,6 +227,7 @@ void http_tests_contents (void) {
 	test_http_content_type_is_json ();
 	test_http_content_type_videos ();
 	test_http_content_type_null ();
+	test_http_content_type_values ();
 
 	(void) printf ("Done!\n");
 

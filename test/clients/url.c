@@ -88,6 +88,43 @@ static void test_url_rejected (void) {
 
 }
 
+// the target of a url without a path: its query, of a length with its '?'
+static void url_test_query_fill (char *text, const size_t length) {
+
+	(void) strcpy (text, "http://h?");
+
+	const size_t start = strlen (text);
+	(void) memset (text + start, 'q', length - 1);
+	text[start + length - 1] = '\0';
+
+}
+
+// a query without a path has a '/' before it in the target, that also has to fit
+static void test_url_query_limits (void) {
+
+	static char text[URL_TEST_LONG_SIZE + HTTP_URL_HOST_SIZE];
+
+	url_test_query_fill (text, HTTP_URL_TARGET_SIZE - 2);
+
+	HttpUrl url;
+	test_check_unsigned_eq (http_url_parse (&url, text), 0, NULL);
+	test_check_unsigned_eq (strlen (url.target), HTTP_URL_TARGET_SIZE - 1, NULL);
+	test_check (!strncmp (url.target, "/?q", strlen ("/?q")), "the target starts with its path");
+
+	for (size_t length = HTTP_URL_TARGET_SIZE - 1; length <= HTTP_URL_TARGET_SIZE; length++) {
+		url_test_query_fill (text, length);
+		url_test_rejected (text);
+	}
+
+	// a url with a fragment is rejected with any length
+	for (size_t length = HTTP_URL_TARGET_SIZE - 2; length <= HTTP_URL_TARGET_SIZE; length++) {
+		url_test_query_fill (text, length);
+		(void) strcat (text, "#f");
+		url_test_rejected (text);
+	}
+
+}
+
 static void test_url_limits (void) {
 
 	static char text[URL_TEST_LONG_SIZE + HTTP_URL_HOST_SIZE];
@@ -163,6 +200,7 @@ void clients_tests_url (void) {
 	test_run (test_url_parse);
 	test_run (test_url_rejected);
 	test_run (test_url_limits);
+	test_run (test_url_query_limits);
 	test_run (test_url_authority);
 	test_run (test_url_scheme_strings);
 

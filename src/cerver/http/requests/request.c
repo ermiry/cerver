@@ -849,7 +849,7 @@ const MultiPart *http_request_get_current_mpart (
 
 }
 
-u8 http_request_get_n_files (
+unsigned int http_request_get_n_files (
 	const HttpRequest *http_request
 ) {
 
@@ -857,7 +857,7 @@ u8 http_request_get_n_files (
 
 }
 
-u8 http_request_get_n_values (
+unsigned int http_request_get_n_values (
 	const HttpRequest *http_request
 ) {
 
@@ -1185,6 +1185,7 @@ void http_request_multi_part_keep_files (
 }
 
 // discards all the saved files from the multipart request
+// a file that was moved is not there: its path can already be the one of another request
 void http_request_multi_part_discard_files (
 	const HttpRequest *http_request
 ) {
@@ -1198,7 +1199,7 @@ void http_request_multi_part_discard_files (
 			) {
 				mpart = (MultiPart *) le->data;
 
-				if (mpart->saved_filename_len > 0) {
+				if ((mpart->saved_filename_len > 0) && !mpart->moved_file) {
 					(void) remove (mpart->saved_filename);
 				}
 			}
@@ -1213,8 +1214,8 @@ void http_request_multi_parts_print (
 
 	if (http_request) {
 		(void) printf ("HTTP request multi part values: \n");
-		(void) printf ("n files: %d\n", http_request->n_files);
-		(void) printf ("n values: %d\n", http_request->n_values);
+		(void) printf ("n files: %u\n", http_request->n_files);
+		(void) printf ("n values: %u\n", http_request->n_values);
 
 		if (http_request->multi_parts) {
 			for (ListElement *le = dlist_start (http_request->multi_parts); le; le = le->next) {
@@ -1246,14 +1247,16 @@ void http_request_multi_parts_files_print (
 					if (mpart->moved_file) {
 						(void) printf (
 							"MOVED %s - %s -> %s\n",
-							mpart->name->str, http_multi_part_get_filename (mpart), mpart->saved_filename
+							http_multi_part_name_text (mpart),
+							http_multi_part_get_filename (mpart), mpart->saved_filename
 						);
 					}
 
 					else {
 						(void) printf (
 							"%s - %s -> %s\n",
-							mpart->name->str, http_multi_part_get_filename (mpart), mpart->saved_filename
+							http_multi_part_name_text (mpart),
+							http_multi_part_get_filename (mpart), mpart->saved_filename
 						);
 					}
 				}
