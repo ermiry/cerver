@@ -491,7 +491,7 @@ bool tls_connection_ktls_start (
 
 // a record of a type with kTLS: its type goes in a control message
 static ssize_t tls_connection_ktls_send_record (
-	TlsConnection *connection, const int record_type, const void *data, const size_t size
+	TlsConnection *connection, const int record_type, const void *data, const size_t size, const int flags
 ) {
 
 	char control[CMSG_SPACE (sizeof (unsigned char))];
@@ -512,7 +512,7 @@ static ssize_t tls_connection_ktls_send_record (
 	header->cmsg_len = CMSG_LEN (sizeof (unsigned char));
 	*CMSG_DATA (header) = (unsigned char) record_type;
 
-	return sendmsg (connection->fd, &message, MSG_NOSIGNAL);
+	return sendmsg (connection->fd, &message, flags);
 
 }
 
@@ -523,15 +523,18 @@ ssize_t tls_connection_ktls_send (
 	struct timespec deadline;
 	socket_deadline_create_milliseconds (&deadline, TLS_CLOSE_TIMEOUT_MILLISECONDS);
 
+	const int flags = connection->closing_now ? (MSG_DONTWAIT | MSG_NOSIGNAL) : MSG_NOSIGNAL;
+
 	ssize_t sent = -1;
 	bool sending = true;
 	while (sending) {
 		sent = record_type ?
-			tls_connection_ktls_send_record (connection, record_type, data, size) :
-			send (connection->fd, data, size, MSG_NOSIGNAL);
+			tls_connection_ktls_send_record (connection, record_type, data, size, flags) :
+			send (connection->fd, data, size, flags);
 
 		sending = (sent < 0) && ((errno == EINTR) || (
-			tls_connection_would_block (errno) && tls_connection_wait (connection->fd, POLLOUT, &deadline)
+			!connection->closing_now && tls_connection_would_block (errno)
+				&& tls_connection_wait (connection->fd, POLLOUT, &deadline)
 		));
 	}
 
@@ -1367,20 +1370,35 @@ static void tls_connection_close_notify_now (TlsConnection *connection) {
 
 }
 
-void tls_connection_close_now (TlsConnection *connection) {
-
-	(void) pthread_mutex_lock (&connection->mutex);
+static void tls_connection_close_now_locked (TlsConnection *connection) {
 
 	const bool closing = connection->established && !connection->sent_close && !connection->failed;
 	if (closing) {
 		connection->sent_close = true;
 
+		connection->closing_now = true;
 		tls_connection_close_notify_now (connection);
+		connection->closing_now = false;
 	}
 
 	(void) tls_connection_output_send_once (connection);
 
+}
+
+void tls_connection_close_now (TlsConnection *connection) {
+
+	(void) pthread_mutex_lock (&connection->mutex);
+	tls_connection_close_now_locked (connection);
 	(void) pthread_mutex_unlock (&connection->mutex);
+
+}
+
+void tls_connection_close_try (TlsConnection *connection) {
+
+	if (!pthread_mutex_trylock (&connection->mutex)) {
+		tls_connection_close_now_locked (connection);
+		(void) pthread_mutex_unlock (&connection->mutex);
+	}
 
 }
 

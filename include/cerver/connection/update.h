@@ -47,7 +47,7 @@ CERVER_PRIVATE bool connection_is_update_thread (
 /**
  * @brief Wakes up the update thread of the connection that is blocked in recv (), or that waits to reconnect.
  *
- * The socket is shut down but it is only closed by connection_end (), so its fd can not be reused while the
+ * The socket is shut down but it is only closed by connection_close (), so its fd can not be reused while the
  * update thread uses it.
  *
  * @param[in,out] connection the connection, its mutex must be held
