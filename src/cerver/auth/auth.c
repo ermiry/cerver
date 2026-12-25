@@ -19,6 +19,7 @@
 #include "cerver/connection/end.h"
 #include "cerver/connection/registry.h"
 #include "cerver/core/cerver.h"
+#include "cerver/game/game.h"
 #include "cerver/handler/errors.h"
 #include "cerver/handler/events.h"
 #include "cerver/handler/handler.h"
@@ -468,7 +469,12 @@ static CerverAuthError auth_with_token_normal (
 			);
 			#endif
 
-			if (!connection_register_to_client (client, packet->connection)) {
+			// the threads of a game cerver go through the connections of the client with its lock
+			game_cerver_lock (packet->cerver);
+			const u8 failed = connection_register_to_client (client, packet->connection);
+			game_cerver_unlock (packet->cerver);
+
+			if (!failed) {
 				(void) connection_register_to_cerver (
 					packet->cerver, client, packet->connection
 				);
