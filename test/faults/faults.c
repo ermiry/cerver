@@ -76,13 +76,16 @@ typedef struct FaultsArm {
 
 	// the calls that match and are left to pass before the one that fails
 	unsigned int passed;
+	// the calls that fail after them
+	unsigned int times;
 
 } FaultsArm;
 
 static FaultsArm faults_arms[FAULTS_FUNCTION_COUNT];
 
-void faults_arm_after (
-	const FaultsFunction function, const bool this_thread, const size_t size, const unsigned int passed
+void faults_arm_times (
+	const FaultsFunction function, const bool this_thread, const size_t size, const unsigned int passed,
+	const unsigned int times
 ) {
 
 	FaultsArm *arm = &faults_arms[function];
@@ -92,7 +95,16 @@ void faults_arm_after (
 	arm->size = size;
 
 	__atomic_store_n (&arm->passed, passed, __ATOMIC_RELEASE);
+	__atomic_store_n (&arm->times, times, __ATOMIC_RELEASE);
 	__atomic_store_n (&arm->armed, true, __ATOMIC_RELEASE);
+
+}
+
+void faults_arm_after (
+	const FaultsFunction function, const bool this_thread, const size_t size, const unsigned int passed
+) {
+
+	faults_arm_times (function, this_thread, size, passed, 1);
 
 }
 
@@ -142,15 +154,32 @@ static bool faults_passes (FaultsArm *arm) {
 
 }
 
-// the call fails when its function is armed and it matches: the first one that takes the arm,
+// takes one of the failures of an arm: the last one disarms it
+static bool faults_takes (FaultsArm *arm) {
+
+	unsigned int times = __atomic_load_n (&arm->times, __ATOMIC_ACQUIRE);
+
+	bool taken = false;
+	while (times && !taken) {
+		taken = __atomic_compare_exchange_n (
+			&arm->times, &times, times - 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE
+		);
+	}
+
+	if (taken && (times == 1)) __atomic_store_n (&arm->armed, false, __ATOMIC_RELEASE);
+
+	return taken;
+
+}
+
+// the call fails when its function is armed and it matches: the first ones that take the arm,
 // after the calls that the arm leaves to pass
 static bool faults_fails (const FaultsFunction function, const size_t size) {
 
 	FaultsArm *arm = &faults_arms[function];
 
-	bool armed = __atomic_load_n (&arm->armed, __ATOMIC_ACQUIRE);
-	const bool fails = armed && faults_matches (arm, size) && !faults_passes (arm)
-		&& __atomic_compare_exchange_n (&arm->armed, &armed, false, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+	const bool armed = __atomic_load_n (&arm->armed, __ATOMIC_ACQUIRE);
+	const bool fails = armed && faults_matches (arm, size) && !faults_passes (arm) && faults_takes (arm);
 
 	if (fails) (void) __atomic_add_fetch (&arm->triggered, 1, __ATOMIC_ACQ_REL);
 

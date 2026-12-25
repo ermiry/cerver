@@ -565,6 +565,24 @@ void cerver_http_client_set_max_waiting (
 
 }
 
+void cerver_http_client_set_http2 (
+	CerverHttpClient *client, const CerverHttpClientHttp2 http2
+) {
+
+	if (client && ((unsigned int) http2 < CERVER_HTTP_CLIENT_HTTP2_MAX)) {
+		unsigned int current = __atomic_load_n (&client->http2, __ATOMIC_SEQ_CST);
+
+		// the first request can be sent at the same time: after it nothing changes
+		bool done = false;
+		while (!done) {
+			done = (current & HTTP_CLIENT_HTTP2_FIXED) || __atomic_compare_exchange_n (
+				&client->http2, &current, (unsigned int) http2, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST
+			);
+		}
+	}
+
+}
+
 u64 cerver_http_client_get_connections (
 	const CerverHttpClient *client
 ) {

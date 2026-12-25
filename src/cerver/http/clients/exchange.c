@@ -54,6 +54,13 @@ typedef enum HttpClientFeed {
 static void http_client_exchange_connect (CerverHttpClientRequest *request);
 static void http_client_exchange_open (CerverHttpClientRequest *request);
 static void http_client_exchange_begin (CerverHttpClientRequest *request);
+static bool http_client_multiplex_serve (HttpClientDestination *entry);
+static bool http_client_speaks_http2 (const CerverHttpClient *client);
+static void http_client_multiplex_start (CerverHttpClientRequest *request);
+static void http_client_multiplex_remove (HttpClientConnection *connection);
+static void http_client_multiplex_leave (HttpClientConnection *connection, CerverHttpClientRequest *request);
+static void http_client_multiplex_be_careful (HttpClientConnection *connection);
+static void http_client_multiplex_begin (HttpClientConnection *connection, CerverHttpClientRequest *request);
 static HttpClientConnection *http_client_exchange_take (CerverHttpClientRequest *request);
 static void http_client_exchange_fail (
 	CerverHttpClientRequest *request, const CerverHttpClientError error, const int code
@@ -217,6 +224,40 @@ static void http_client_destination_enqueue (HttpClientDestination *entry, Cerve
 
 }
 
+// a request that is sent again goes before the ones that arrived after it: behind them, a server that ends each
+// connection after a few requests would never process it
+static void http_client_destination_enqueue_back (HttpClientDestination *entry, CerverHttpClientRequest *request) {
+
+	const bool newest = !entry->last || (entry->last->arrival < request->arrival);
+
+	// the ones of a connection come back in their order: each one goes after the one before it
+	const bool follows = entry->back && (entry->back->arrival < request->arrival);
+
+	CerverHttpClientRequest *next = follows ? entry->back->next_waiting : entry->first;
+	if (newest) next = NULL;
+
+	while (next && (next->arrival < request->arrival)) next = next->next_waiting;
+
+	http_client_destination_enqueue (entry, request);
+
+	if (next) {
+		// it is the last one now, and there is at least one before it
+		entry->last = request->previous_waiting;
+		entry->last->next_waiting = NULL;
+
+		request->next_waiting = next;
+		request->previous_waiting = next->previous_waiting;
+
+		if (next->previous_waiting) next->previous_waiting->next_waiting = request;
+		else entry->first = request;
+
+		next->previous_waiting = request;
+
+		entry->back = request;
+	}
+
+}
+
 // a request leaves the queue of its destination, from any position of it
 // returns the destination, NULL for a request that did not wait
 static HttpClientDestination *http_client_destination_dequeue (CerverHttpClientRequest *request) {
@@ -229,6 +270,8 @@ static HttpClientDestination *http_client_destination_dequeue (CerverHttpClientR
 
 		if (request->next_waiting) request->next_waiting->previous_waiting = request->previous_waiting;
 		else entry->last = request->previous_waiting;
+
+		if (entry->back == request) entry->back = request->previous_waiting;
 
 		request->next_waiting = NULL;
 		request->previous_waiting = NULL;
@@ -259,6 +302,9 @@ static void http_client_place_pass (CerverHttpClientRequest *request, HttpClient
 
 	request->place = NULL;
 
+	connection->starting = request->starting;
+	request->starting = false;
+
 }
 
 // a request that is sent again in another connection takes back the place of the one that it had: the place
@@ -268,6 +314,9 @@ static void http_client_place_back (HttpClientConnection *connection, CerverHttp
 	request->place = connection->place;
 
 	connection->place = NULL;
+
+	request->starting = connection->starting;
+	connection->starting = false;
 
 }
 
@@ -303,7 +352,11 @@ static void http_client_destination_wake (HttpClientDestination *entry) {
 		while (served && http_client_destination_can_serve (entry)) {
 			CerverHttpClientRequest *request = entry->first;
 
-			if (http_client_pool_find (entry->pool, entry->destination)) {
+			if (http_client_speaks_http2 (entry->pool->client)) {
+				served = http_client_multiplex_serve (entry);
+			}
+
+			else if (http_client_pool_find (entry->pool, entry->destination)) {
 				(void) http_client_destination_dequeue (request);
 
 				(void) http_client_exchange_take (request);
@@ -331,8 +384,18 @@ static void http_client_destination_wake (HttpClientDestination *entry) {
 
 }
 
+// a connection is not being opened anymore, see HttpClientDestination#n_starting
+static void http_client_starting_leave (HttpClientDestination *entry, bool *starting) {
+
+	if (*starting) {
+		*starting = false;
+		entry->n_starting -= 1;
+	}
+
+}
+
 // a place is left: the first request that waits for its destination takes it
-static void http_client_place_leave (HttpClientDestination **place) {
+static void http_client_place_leave (HttpClientDestination **place, bool *starting) {
 
 	HttpClientDestination *entry = *place;
 
@@ -340,6 +403,8 @@ static void http_client_place_leave (HttpClientDestination **place) {
 		*place = NULL;
 
 		entry->open -= 1;
+
+		http_client_starting_leave (entry, starting);
 
 		http_client_destination_wake (entry);
 	}
@@ -363,6 +428,7 @@ static void http_client_connection_free (HttpClientConnection *connection) {
 	CerverHttpClient *client = connection->client;
 
 	HttpClientDestination *place = connection->place;
+	bool starting = connection->starting;
 
 	const int fd = connection->source.handle.fd;
 
@@ -370,11 +436,14 @@ static void http_client_connection_free (HttpClientConnection *connection) {
 
 	if (fd > -1) (void) close (fd);
 
+	// its backend had its output until now
+	http_client_session_delete (connection->session);
+
 	free (connection);
 
 	// before the connection stops counting: the thread that deletes the client releases its pools, with their
 	// destinations, when it sees none of its connections
-	http_client_place_leave (&place);
+	http_client_place_leave (&place, &starting);
 
 	(void) __atomic_sub_fetch (&client->n_alive, 1, __ATOMIC_SEQ_CST);
 
@@ -388,6 +457,8 @@ static void http_client_connection_close (HttpClientConnection *connection) {
 		connection->closing = true;
 
 		if (connection->idle) http_client_pool_remove (connection->pool, connection);
+
+		if (connection->session) http_client_multiplex_remove (connection);
 
 		connection->request = NULL;
 
@@ -458,7 +529,11 @@ static HttpClientConnection *http_client_connection_new (CerverHttpClientRequest
 
 	HttpClientConnection *connection = (HttpClientConnection *) calloc (1, sizeof (HttpClientConnection));
 	if (connection) {
-		event_source_init (&connection->source, &http_client_connection_methods);
+		const bool http2 = (request->response.protocol == CERVER_HTTP_CLIENT_PROTOCOL_HTTP2);
+
+		event_source_init (
+			&connection->source, http2 ? &http_client_multiplex_connection_methods : &http_client_connection_methods
+		);
 
 		// a loop that ends takes no more connections
 		if (!event_loop_source_add (loop, &connection->source)) {
@@ -559,10 +634,208 @@ static void http_client_request_error (
 
 #pragma endregion
 
+#pragma region http2 destination
+
+// the connections of a client that speaks HTTP/2 always have a place of their destination, also without a limit of
+// connections: it is where the requests find them, and where they wait for one that is being opened
+
+static bool http_client_speaks_http2 (const CerverHttpClient *client) {
+
+	const unsigned int http2 = __atomic_load_n (&client->http2, __ATOMIC_RELAXED);
+
+	return (http2 & ~HTTP_CLIENT_HTTP2_FIXED) == CERVER_HTTP_CLIENT_HTTP2_PRIOR_KNOWLEDGE;
+
+}
+
+// a connection has something to be looked at when the call of the loop ends
+static void http_client_multiplex_touch (HttpClientConnection *connection) {
+
+	if (!connection->dirty && !connection->closing) {
+		connection->dirty = true;
+
+		connection->next_dirty = connection->pool->dirty;
+		connection->pool->dirty = connection;
+	}
+
+}
+
+static void http_client_multiplex_untouch (HttpClientConnection *connection) {
+
+	if (connection->dirty) {
+		HttpClientConnection **link = &connection->pool->dirty;
+		while (*link != connection) link = &(*link)->next_dirty;
+
+		*link = connection->next_dirty;
+
+		connection->next_dirty = NULL;
+		connection->dirty = false;
+	}
+
+}
+
+static bool http_client_multiplex_takes (const HttpClientConnection *connection) {
+
+	return !connection->suspect && !connection->mute && !connection->flushing && !connection->over;
+
+}
+
+static HttpClientConnection *http_client_multiplex_find (const HttpClientDestination *entry) {
+
+	HttpClientConnection *connection = entry->sessions;
+	while (connection && (!http_client_multiplex_takes (connection) || !http_client_session_room (connection->session))) {
+		connection = connection->next;
+	}
+
+	return connection;
+
+}
+
+// a server that takes no streams now does not get more connections: the one that it has says when it takes them
+static bool http_client_multiplex_is_shut (const HttpClientDestination *entry) {
+
+	bool shut = false;
+
+	for (const HttpClientConnection *connection = entry->sessions; connection && !shut; connection = connection->next) {
+		const HttpClientSession *session = connection->session;
+
+		shut = http_client_multiplex_takes (connection)
+			&& session->settings_received && !session->draining && !session->max_streams;
+	}
+
+	return shut;
+
+}
+
+// the requests that a connection of a destination has at once
+static u32 http_client_multiplex_streams (const HttpClientDestination *entry) {
+
+	return (entry->streams_known && entry->known_streams) ? entry->known_streams : HTTP_CLIENT_SESSION_STREAMS;
+
+}
+
+// the requests that the connections that are being opened are expected to take
+static u64 http_client_multiplex_expected (const HttpClientDestination *entry) {
+
+	return (u64) entry->n_starting * http_client_multiplex_streams (entry);
+
+}
+
+// the requests that the connections that started with a few take once their server answers, or in a while
+static u64 http_client_multiplex_promised (const HttpClientDestination *entry) {
+
+	const u32 streams = http_client_multiplex_streams (entry);
+
+	u64 promised = 0;
+
+	for (const HttpClientConnection *connection = entry->sessions; connection; connection = connection->next) {
+		const HttpClientSession *session = connection->session;
+
+		// the others do not get more room by themselves, and the ones that are being opened are already expected
+		const bool grows = session->careful && !connection->starting
+			&& http_client_multiplex_takes (connection) && !session->draining;
+
+		if (grows && (session->streams.count < streams)) promised += streams - session->streams.count;
+	}
+
+	return promised;
+
+}
+
+// a request that waits needs one more connection: one that is being opened is enough until its server says how many
+// streams it takes
+static bool http_client_multiplex_can_open (const HttpClientDestination *entry) {
+
+	const bool known = entry->streams_known && entry->known_streams;
+	const u64 expected = http_client_multiplex_expected (entry);
+
+	return (!entry->n_starting || (known && (entry->n_waiting > expected)))
+		&& http_client_destination_has_place (entry) && !http_client_multiplex_is_shut (entry)
+		&& (!entry->processed || (entry->n_waiting > (expected + http_client_multiplex_promised (entry))));
+
+}
+
+// a request is a stream of a connection from now on
+static void http_client_multiplex_assign (HttpClientConnection *connection, CerverHttpClientRequest *request) {
+
+	request->state = HTTP_CLIENT_STATE_EXCHANGE;
+	request->connection = connection;
+
+	if (connection->reused) (void) __atomic_add_fetch (&connection->client->n_reused, 1, __ATOMIC_SEQ_CST);
+	connection->reused = true;
+
+	connection->deadlines[HTTP_CLIENT_DEADLINE_IDLE] = 0;
+
+	http_client_session_add (connection->session, request, connection->source.loop->now);
+
+	http_client_multiplex_touch (connection);
+
+}
+
+static void http_client_multiplex_open (HttpClientDestination *entry, CerverHttpClientRequest *request) {
+
+	http_client_place_take (entry, request);
+
+	request->starting = true;
+	entry->n_starting += 1;
+
+	http_client_exchange_connect (request);
+
+}
+
+// the requests that wait go to the connections that have room, in their order, and then to new ones
+static bool http_client_multiplex_serve (HttpClientDestination *entry) {
+
+	CerverHttpClientRequest *request = entry->first;
+
+	HttpClientConnection *connection = http_client_multiplex_find (entry);
+
+	const bool served = connection || http_client_multiplex_can_open (entry);
+	if (served) {
+		(void) http_client_destination_dequeue (request);
+
+		if (connection) http_client_multiplex_assign (connection, request);
+		else http_client_multiplex_open (entry, request);
+	}
+
+	return served;
+
+}
+
+// every request that waits fails like the one that opened their connection: none of them could be sent either, and
+// each one would find it out by itself, one after the other
+static void http_client_multiplex_waiting_fail (
+	HttpClientDestination *entry, const CerverHttpClientError error, const int code
+) {
+
+	const bool waking = entry->waking;
+
+	entry->waking = true;
+
+	while (entry->first) {
+		CerverHttpClientRequest *request = entry->first;
+
+		(void) http_client_destination_dequeue (request);
+
+		http_client_exchange_fail (request, error, code);
+	}
+
+	entry->waking = waking;
+
+}
+
+// the requests that wait for a destination depend on the only connection that was being opened
+static bool http_client_multiplex_is_only (const HttpClientDestination *entry) {
+
+	return !entry->streams_known && (entry->n_starting <= 1);
+
+}
+
+#pragma endregion
+
 #pragma region response
 
 // makes room for more bytes in a buffer of a response, with their end; false without memory
-static bool http_client_buffer_reserve (char **buffer, size_t *capacity, const size_t needed) {
+bool http_client_buffer_reserve (char **buffer, size_t *capacity, const size_t needed) {
 
 	bool reserved = true;
 
@@ -585,7 +858,7 @@ static bool http_client_buffer_reserve (char **buffer, size_t *capacity, const s
 
 }
 
-static bool http_client_response_body_add (
+bool http_client_response_body_add (
 	CerverHttpClientRequest *request, const char *piece, const size_t length
 ) {
 
@@ -890,6 +1163,45 @@ static void http_client_exchange_done (CerverHttpClientRequest *request) {
 
 }
 
+// the request that was opening a connection ends by its time: the connection goes on with the first request that
+// waits for it, that takes its addresses. HTTP/1.1 closes it, its requests open their own ones
+static bool http_client_connection_hand (HttpClientConnection *connection, const CerverHttpClientRequest *from) {
+
+	HttpClientDestination *entry = connection->place;
+
+	const bool handed = http_client_speaks_http2 (connection->client) && !connection->connected
+		&& entry && http_client_destination_can_serve (entry);
+
+	if (handed) {
+		CerverHttpClientRequest *request = entry->first;
+		(void) http_client_destination_dequeue (request);
+
+		(void) memcpy (request->addresses, from->addresses, sizeof (request->addresses));
+		request->n_addresses = from->n_addresses;
+		request->next_address = from->next_address;
+
+		request->state = HTTP_CLIENT_STATE_CONNECT;
+		request->connection = connection;
+		connection->request = request;
+	}
+
+	return handed;
+
+}
+
+// the connection of a request that ends with an error
+static void http_client_exchange_abandon (
+	CerverHttpClientRequest *request, HttpClientConnection *connection, const CerverHttpClientError error
+) {
+
+	if (connection->session) http_client_multiplex_leave (connection, request);
+
+	else if ((error != CERVER_HTTP_CLIENT_ERROR_TIMEOUT) || !http_client_connection_hand (connection, request)) {
+		http_client_connection_close (connection);
+	}
+
+}
+
 // a request ends with an error. The one whose address a thread is looking for stays with that thread: who sent it
 // is told now, and the loop leaves the request when the thread gives it back. The one that waited for a place
 // leaves the queue to the ones behind it, and the one that had a place leaves it: both before the request stops
@@ -903,14 +1215,14 @@ static void http_client_exchange_fail (
 	HttpClientDestination *queue = http_client_destination_dequeue (request);
 
 	HttpClientConnection *connection = http_client_request_detach (request);
-	if (connection) http_client_connection_close (connection);
+	if (connection) http_client_exchange_abandon (request, connection, error);
 
 	const bool resolving = (request->state == HTTP_CLIENT_STATE_RESOLVE);
 	if (resolving) event_loop_source_timer_clear (&request->source);
 
 	http_client_request_complete (request);
 
-	http_client_place_leave (&request->place);
+	http_client_place_leave (&request->place, &request->starting);
 
 	if (queue) http_client_destination_wake (queue);
 
@@ -1070,6 +1382,38 @@ static void http_client_exchange_unconnected_close (CerverHttpClientRequest *req
 
 }
 
+// a destination has a connection that takes requests, now or when one of its streams ends
+static bool http_client_multiplex_is_served (const HttpClientDestination *entry) {
+
+	const HttpClientConnection *connection = entry->sessions;
+	while (connection && (!http_client_multiplex_takes (connection) || connection->session->draining)) {
+		connection = connection->next;
+	}
+
+	return connection != NULL;
+
+}
+
+// the connection of a request could not be opened: in HTTP/2, the requests that waited for it fail with it
+static void http_client_exchange_unopened (
+	CerverHttpClientRequest *request, const CerverHttpClientError error, const int code
+) {
+
+	HttpClientDestination *entry = request->connection ? request->connection->place : request->place;
+
+	const bool alone = entry && http_client_speaks_http2 (request->client) && !http_client_multiplex_is_served (entry);
+
+	// its server is not there: what it took before does not open more connections, and the last one fails for all
+	if (alone) entry->streams_known = false;
+
+	const bool shared = alone && http_client_multiplex_is_only (entry);
+
+	if (shared) http_client_multiplex_waiting_fail (entry, error, code);
+
+	http_client_exchange_fail (request, error, code);
+
+}
+
 // a connection could not connect to an address of the host of its request: the request tries the next one,
 // and fails when none is left
 static void http_client_exchange_unconnected (CerverHttpClientRequest *request, const int error) {
@@ -1083,12 +1427,22 @@ static void http_client_exchange_unconnected (CerverHttpClientRequest *request, 
 	}
 
 	else {
-		http_client_exchange_fail (request, CERVER_HTTP_CLIENT_ERROR_CONNECT, error);
+		http_client_exchange_unopened (request, CERVER_HTTP_CLIENT_ERROR_CONNECT, error);
 	}
 
 }
 
 static void http_client_dns_prefer (const CerverHttpClientRequest *request);
+
+// the only place that chooses the protocol of a connection, that can carry bytes from now on
+static void http_client_connection_start (
+	HttpClientConnection *connection, CerverHttpClientRequest *request, const CerverHttpClientProtocol protocol
+) {
+
+	if (protocol == CERVER_HTTP_CLIENT_PROTOCOL_HTTP2) http_client_multiplex_begin (connection, request);
+	else http_client_exchange_begin (request);
+
+}
 
 // the connection of a request connected to its address: the cache of its loop tries that one first from now on
 static void http_client_exchange_connected (CerverHttpClientRequest *request, HttpClientConnection *connection) {
@@ -1097,7 +1451,7 @@ static void http_client_exchange_connected (CerverHttpClientRequest *request, Ht
 
 	http_client_dns_prefer (request);
 
-	http_client_exchange_begin (request);
+	http_client_connection_start (connection, request, request->response.protocol);
 
 }
 
@@ -1180,7 +1534,7 @@ static void http_client_exchange_open (CerverHttpClientRequest *request) {
 		if (fd > -1) (void) close (fd);
 
 		// without a socket the system said why; with one, its loop ends or there is no memory
-		http_client_exchange_fail (
+		http_client_exchange_unopened (
 			request, (fd > -1) ? CERVER_HTTP_CLIENT_ERROR_STOPPED : CERVER_HTTP_CLIENT_ERROR_CONNECT, error
 		);
 	}
@@ -1285,7 +1639,7 @@ static void http_client_exchange_resolve (CerverHttpClientRequest *request) {
 		// no thread has the request
 		request->state = HTTP_CLIENT_STATE_CONNECT;
 
-		http_client_exchange_fail (request, CERVER_HTTP_CLIENT_ERROR_RESOLVE, EAGAIN);
+		http_client_exchange_unopened (request, CERVER_HTTP_CLIENT_ERROR_RESOLVE, EAGAIN);
 	}
 
 }
@@ -1395,7 +1749,7 @@ static void http_client_exchange_resolved (CerverHttpClientRequest *request) {
 	else {
 		request->state = HTTP_CLIENT_STATE_CONNECT;
 
-		http_client_exchange_fail (request, CERVER_HTTP_CLIENT_ERROR_RESOLVE, request->resolve_code);
+		http_client_exchange_unopened (request, CERVER_HTTP_CLIENT_ERROR_RESOLVE, request->resolve_code);
 	}
 
 }
@@ -1505,9 +1859,607 @@ static void http_client_exchange_start (CerverHttpClientRequest *request) {
 
 	http_client_exchange_deadline (request);
 
-	if (request->client->max_connections) http_client_exchange_limited (request);
+	if (http_client_speaks_http2 (request->client)) http_client_multiplex_start (request);
+
+	else if (request->client->max_connections) http_client_exchange_limited (request);
 	else if (http_client_exchange_take (request)) http_client_exchange_begin (request);
 	else http_client_exchange_connect (request);
+
+}
+
+#pragma endregion
+
+#pragma region http2
+
+// a connection of HTTP/2 has many requests: what happens to it is only written down when it happens, and it is
+// settled when the call of the loop ends. The requests that ended are told there, the frames that wait go out, the
+// ones that wait for its destination are served, and it is closed when nothing is left for it
+
+// the milliseconds that a connection with a limit waits before it takes twice as many requests
+#define HTTP_CLIENT_CAREFUL_TIMEOUT				1000
+
+// the milliseconds that a server has to send its SETTINGS and to take the ones of the client
+#define HTTP_CLIENT_SETTINGS_TIMEOUT			8000
+
+// the milliseconds for the last frames of a connection, and for what is left to read of one that can not send
+#define HTTP_CLIENT_END_TIMEOUT					1000
+
+// the least milliseconds that a server has to answer the PING of a connection that can be dead
+#define HTTP_CLIENT_ANSWER_MIN_TIMEOUT			1000
+
+// the times that a request is sent again, and the milliseconds before it when its server refused it
+#define HTTP_CLIENT_REFUSALS					3
+#define HTTP_CLIENT_REPEAT_PAUSE				100
+
+static void http_client_multiplex_deadline (
+	HttpClientConnection *connection, const HttpClientDeadline deadline, const u64 milliseconds
+) {
+
+	connection->deadlines[deadline] = connection->source.loop->now + milliseconds;
+
+}
+
+static void http_client_multiplex_timer (HttpClientConnection *connection) {
+
+	const u64 now = connection->source.loop->now;
+
+	u64 first = 0;
+	for (unsigned int idx = 0; idx < HTTP_CLIENT_DEADLINES; idx++) {
+		const u64 deadline = connection->deadlines[idx];
+		if (deadline && (!first || (deadline < first))) first = deadline;
+	}
+
+	if (first) event_loop_source_timer_set (&connection->source, (first > now) ? (first - now) : 0);
+	else event_loop_source_timer_clear (&connection->source);
+
+}
+
+// its socket ended, or its server does not answer: the requests that it has end with it
+static void http_client_multiplex_end (HttpClientConnection *connection, const int code) {
+
+	connection->over = true;
+
+	http_client_session_closed (connection->session, code ? code : connection->mute_code);
+
+	http_client_multiplex_touch (connection);
+
+}
+
+// a send that failed does not say what its server did: a GOAWAY can be waiting to be read
+static void http_client_multiplex_mute (HttpClientConnection *connection, const int code) {
+
+	if (!connection->mute) {
+		connection->mute = true;
+		connection->mute_code = code;
+
+		http_client_multiplex_deadline (connection, HTTP_CLIENT_DEADLINE_READ, HTTP_CLIENT_END_TIMEOUT);
+	}
+
+	http_client_multiplex_touch (connection);
+
+}
+
+static void http_client_multiplex_send (HttpClientConnection *connection) {
+
+	const bool can_send = !connection->mute && !(connection->source.handle.operations & EVENT_OPERATION_SEND);
+
+	size_t length = 0;
+	const u8 *bytes = can_send ? http_client_session_output (connection->session, &length) : NULL;
+
+	if (bytes) {
+		if (event_backend_send (
+			http_client_connection_backend (connection), &connection->source.handle, (const char *) bytes, length
+		)) {
+			http_client_multiplex_mute (connection, errno);
+		}
+
+		else {
+			http_client_session_delivered (connection->session);
+		}
+	}
+
+}
+
+// the connection of a request that ended before its response: only its stream is cancelled. When nothing arrived
+// since the request was sent the connection can be dead, so no other request goes in it until something does
+static void http_client_multiplex_leave (HttpClientConnection *connection, CerverHttpClientRequest *request) {
+
+	if (!http_client_session_cancel (connection->session, request) && http_client_multiplex_takes (connection)) {
+		const u64 timeout = connection->client->connect_timeout;
+
+		connection->suspect = true;
+
+		http_client_session_ping (connection->session);
+
+		http_client_multiplex_deadline (
+			connection, HTTP_CLIENT_DEADLINE_ANSWER,
+			(timeout > HTTP_CLIENT_ANSWER_MIN_TIMEOUT) ? timeout : HTTP_CLIENT_ANSWER_MIN_TIMEOUT
+		);
+
+		http_client_starting_leave (connection->place, &connection->starting);
+	}
+
+	http_client_multiplex_touch (connection);
+
+}
+
+// a connection connected: its protocol starts, with the request that opened it as its first stream
+static void http_client_multiplex_begin (HttpClientConnection *connection, CerverHttpClientRequest *request) {
+
+	HttpClientSession *session = http_client_session_create (connection->source.loop->now);
+
+	if (!session) {
+		http_client_exchange_fail (request, CERVER_HTTP_CLIENT_ERROR_MEMORY, 0);
+	}
+
+	else {
+		HttpClientDestination *entry = connection->place;
+
+		event_loop_source_timer_clear (&connection->source);
+
+		connection->session = session;
+		connection->request = NULL;
+
+		connection->next = entry->sessions;
+		if (entry->sessions) entry->sessions->previous = connection;
+		entry->sessions = connection;
+
+		http_client_multiplex_deadline (connection, HTTP_CLIENT_DEADLINE_SETTINGS, HTTP_CLIENT_SETTINGS_TIMEOUT);
+		http_client_multiplex_be_careful (connection);
+
+		http_client_multiplex_assign (connection, request);
+
+		if (!http_client_connection_listens (connection)) http_client_multiplex_end (connection, errno);
+	}
+
+}
+
+// a connection that is closed leaves its destination: its place is left when its socket is closed
+static void http_client_multiplex_remove (HttpClientConnection *connection) {
+
+	if (connection->previous) connection->previous->next = connection->next;
+	else connection->place->sessions = connection->next;
+
+	if (connection->next) connection->next->previous = connection->previous;
+
+	connection->next = NULL;
+	connection->previous = NULL;
+
+	http_client_multiplex_untouch (connection);
+
+}
+
+// a request goes to the queue of its destination, and out of it at once when a connection can take it. One that
+// is sent again was already taken: the limit of the queue is not for it
+static void http_client_multiplex_start (CerverHttpClientRequest *request) {
+
+	const CerverHttpClient *client = request->client;
+
+	HttpClientPool *pool = http_client_pool_of (request->client, request->source.loop);
+
+	HttpClientDestination *entry = pool ? http_client_destination_get (pool, request->destination) : NULL;
+	if (!entry) {
+		http_client_exchange_fail (request, CERVER_HTTP_CLIENT_ERROR_MEMORY, 0);
+	}
+
+	else {
+		const bool limited = client->max_connections && client->max_waiting && !request->n_repeats;
+
+		const bool full = limited
+			&& (entry->n_waiting >= (
+				client->max_waiting + http_client_multiplex_expected (entry) + http_client_multiplex_promised (entry)
+			))
+			&& (entry->first || (!http_client_multiplex_find (entry) && !http_client_multiplex_can_open (entry)));
+
+		if (full) {
+			http_client_exchange_fail (request, CERVER_HTTP_CLIENT_ERROR_LIMIT, 0);
+		}
+
+		else {
+			if (!request->arrival) request->arrival = ++pool->n_arrivals;
+
+			http_client_destination_enqueue_back (entry, request);
+			http_client_destination_wake (entry);
+		}
+	}
+
+}
+
+// the milliseconds that a request still has, 0 for one without a limit
+static void http_client_multiplex_request_timer (CerverHttpClientRequest *request, const u64 most) {
+
+	const u64 now = request->source.loop->now;
+
+	u64 left = request->deadline ? ((request->deadline > now) ? (request->deadline - now) : 0) : most;
+	if (most && (most < left)) left = most;
+
+	if (request->deadline || most) event_loop_source_timer_set (&request->source, left);
+	else event_loop_source_timer_clear (&request->source);
+
+}
+
+// the server of a request did not process it: it is sent again, in another connection when its own one ends
+static void http_client_multiplex_repeat (CerverHttpClientRequest *request, const bool refused, const bool pause) {
+
+	if (request->source.stopped) {
+		http_client_exchange_fail (request, CERVER_HTTP_CLIENT_ERROR_STOPPED, 0);
+	}
+
+	else if ((request->n_repeats >= HTTP_CLIENT_REPEATS) || (refused && (request->n_refusals >= HTTP_CLIENT_REFUSALS))) {
+		http_client_exchange_fail (request, CERVER_HTTP_CLIENT_ERROR_REFUSED, 0);
+	}
+
+	else {
+		request->n_repeats += 1;
+		if (refused) request->n_refusals += 1;
+		request->next_address = 0;
+
+		if (pause) {
+			request->state = HTTP_CLIENT_STATE_PAUSE;
+
+			http_client_multiplex_request_timer (request, HTTP_CLIENT_REPEAT_PAUSE);
+		}
+
+		else {
+			http_client_multiplex_start (request);
+		}
+	}
+
+}
+
+static bool http_client_multiplex_resumes (const CerverHttpClientRequest *request) {
+
+	return (request->state == HTTP_CLIENT_STATE_PAUSE)
+		&& (!request->deadline || (request->deadline > request->source.loop->now));
+
+}
+
+static void http_client_multiplex_resume (CerverHttpClientRequest *request) {
+
+	request->state = HTTP_CLIENT_STATE_GIVEN;
+
+	http_client_multiplex_request_timer (request, 0);
+
+	http_client_multiplex_start (request);
+
+}
+
+// a connection starts with twice the requests that its server processed in the one that it ended
+static void http_client_multiplex_be_careful (HttpClientConnection *connection) {
+
+	HttpClientSession *session = connection->session;
+
+	const u32 processed = connection->place->processed;
+
+	if (processed && !session->careful) {
+		// the requests that it already has are not in the way of the next ones
+		session->careful = (processed * 2) + http_client_session_unanswered (session);
+
+		http_client_multiplex_deadline (connection, HTTP_CLIENT_DEADLINE_CAREFUL, HTTP_CLIENT_CAREFUL_TIMEOUT);
+		http_client_multiplex_touch (connection);
+	}
+
+}
+
+// a server ended a connection and left some of its requests: the others of its destination do not get many at once
+static void http_client_multiplex_remember (HttpClientConnection *connection) {
+
+	HttpClientDestination *entry = connection->place;
+
+	const u32 processed = (connection->session->goaway_last_id / 2) + 1;
+
+	entry->processed = ((processed * 2) < http_client_multiplex_streams (entry)) ? processed : 0;
+
+	for (HttpClientConnection *other = entry->sessions; other; other = other->next) {
+		if (http_client_multiplex_takes (other) && !other->session->draining) http_client_multiplex_be_careful (other);
+	}
+
+}
+
+// its server went on with as many requests as a connection has at once
+static void http_client_multiplex_forget (HttpClientConnection *connection) {
+
+	if (connection->session->n_done >= http_client_multiplex_streams (connection->place)) connection->place->processed = 0;
+
+}
+
+// a request whose stream ended is told, or sent again
+static void http_client_multiplex_request_end (HttpClientConnection *connection, CerverHttpClientRequest *request) {
+
+	HttpClientDestination *entry = connection->place;
+
+	const CerverHttpClientError error = request->response.error;
+	const int code = request->response.error_code;
+
+	request->connection = NULL;
+
+	switch (request->stream.end) {
+		case HTTP_CLIENT_STREAM_END_DONE:
+			connection->session->n_done += 1;
+			if (entry->processed) http_client_multiplex_forget (connection);
+			http_client_request_finish (request);
+			break;
+
+		case HTTP_CLIENT_STREAM_END_REFUSED: http_client_multiplex_repeat (request, true, true); break;
+
+		// a GOAWAY goes before the responses of the streams that it says that were processed
+		case HTTP_CLIENT_STREAM_END_UNPROCESSED:
+			// its connection can also end, without a word, before it was sent
+			if (connection->session->goaway) http_client_multiplex_remember (connection);
+			http_client_multiplex_repeat (request, !connection->session->goaway_last_id, false);
+			break;
+
+		default:
+			// a server that never spoke HTTP/2 fails every request in the same way
+			if (
+				connection->session->failed && !connection->session->settings_received
+				&& http_client_multiplex_is_only (entry)
+			) {
+				http_client_multiplex_waiting_fail (entry, error, code);
+			}
+
+			http_client_exchange_fail (request, error, code);
+			break;
+	}
+
+}
+
+// what the SETTINGS of its server say is known by its destination
+static void http_client_multiplex_learn (HttpClientConnection *connection) {
+
+	const HttpClientSession *session = connection->session;
+	HttpClientDestination *entry = connection->place;
+
+	if (session->settings_received) {
+		// one that ends says nothing of the next ones
+		if (!session->draining) {
+			entry->streams_known = true;
+			entry->known_streams = session->max_streams;
+		}
+
+		http_client_starting_leave (entry, &connection->starting);
+
+		if (session->settings_acknowledged) connection->deadlines[HTTP_CLIENT_DEADLINE_SETTINGS] = 0;
+	}
+
+}
+
+// the connections of a destination that have no requests
+static unsigned int http_client_multiplex_idle_count (const HttpClientDestination *entry) {
+
+	unsigned int count = 0;
+
+	for (const HttpClientConnection *connection = entry->sessions; connection; connection = connection->next) {
+		if (http_client_multiplex_takes (connection) && !connection->session->streams.count) count += 1;
+	}
+
+	return count;
+
+}
+
+static void http_client_multiplex_flush (HttpClientConnection *connection) {
+
+	connection->flushing = true;
+
+	(void) memset (connection->deadlines, 0, sizeof (connection->deadlines));
+	http_client_multiplex_deadline (connection, HTTP_CLIENT_DEADLINE_FLUSH, HTTP_CLIENT_END_TIMEOUT);
+
+	http_client_session_goaway (connection->session);
+
+}
+
+// a connection without requests is kept for the next ones, up to the limit of its client
+static void http_client_multiplex_rest (HttpClientConnection *connection) {
+
+	const HttpClientDestination *entry = connection->place;
+
+	if (!entry->first && (http_client_multiplex_idle_count (entry) > connection->client->max_idle)) {
+		http_client_multiplex_flush (connection);
+	}
+
+	else if (!connection->deadlines[HTTP_CLIENT_DEADLINE_IDLE]) {
+		http_client_multiplex_deadline (connection, HTTP_CLIENT_DEADLINE_IDLE, connection->client->idle_timeout);
+	}
+
+}
+
+// nothing else is done with a connection: its socket ended, it can not send its last frames, or it sent them
+static bool http_client_multiplex_is_done (const HttpClientConnection *connection) {
+
+	const HttpClientSession *session = connection->session;
+
+	const bool stopped = connection->source.stopped || __atomic_load_n (&connection->client->deleting, __ATOMIC_SEQ_CST);
+
+	const bool sent = connection->flushing && !(connection->source.handle.operations & EVENT_OPERATION_SEND)
+		&& !session->waiting.length && (session->sent == session->sending.length);
+
+	// a request that ended while its frames were written is told before its connection is closed
+	return !session->ended.count
+		&& (connection->over || sent || (!session->streams.count && (stopped || connection->mute)));
+
+}
+
+static void http_client_multiplex_settle (HttpClientConnection *connection) {
+
+	HttpClientSession *session = connection->session;
+	HttpClientDestination *entry = connection->place;
+
+	// the destination is served once, at the end, and it is not released before it
+	entry->waking = true;
+
+	http_client_multiplex_learn (connection);
+
+	CerverHttpClientRequest *request = http_client_session_take (session);
+	while (request) {
+		http_client_multiplex_request_end (connection, request);
+		request = http_client_session_take (session);
+	}
+
+	if (!connection->flushing && !connection->over && !connection->mute) {
+		if (session->failed || (session->draining && !session->streams.count)) http_client_multiplex_flush (connection);
+		else if (!session->streams.count) http_client_multiplex_rest (connection);
+	}
+
+	http_client_multiplex_send (connection);
+
+	if (http_client_multiplex_is_done (connection)) {
+		http_client_connection_close (connection);
+	}
+
+	else {
+		http_client_multiplex_timer (connection);
+
+		// without memory for its frames the session ended, and its requests with it
+		if (session->ended.count) http_client_multiplex_touch (connection);
+	}
+
+	entry->waking = false;
+	http_client_destination_wake (entry);
+
+}
+
+// the calls of a loop to a client of HTTP/2 start and end here: the thread that deletes the client waits for them,
+// so the pool is there until the last connection is settled
+static void http_client_multiplex_enter (CerverHttpClient *client) {
+
+	(void) __atomic_add_fetch (&client->n_alive, 1, __ATOMIC_SEQ_CST);
+
+}
+
+static void http_client_multiplex_exit (CerverHttpClient *client, HttpClientPool *pool) {
+
+	while (pool && pool->dirty) {
+		HttpClientConnection *connection = pool->dirty;
+
+		// it is the first one: it leaves the list before anything can release it
+		pool->dirty = connection->next_dirty;
+		connection->next_dirty = NULL;
+		connection->dirty = false;
+
+		http_client_multiplex_settle (connection);
+	}
+
+	// the client can be released from here on
+	(void) __atomic_sub_fetch (&client->n_alive, 1, __ATOMIC_SEQ_CST);
+
+}
+
+static void http_client_multiplex_received (HttpClientConnection *connection, const EventCompletion *completion) {
+
+	if (completion->result <= 0) {
+		http_client_multiplex_end (connection, -completion->result);
+	}
+
+	else {
+		connection->suspect = false;
+		connection->deadlines[HTTP_CLIENT_DEADLINE_ANSWER] = 0;
+
+		http_client_session_received (
+			connection->session, (const u8 *) completion->data, (size_t) completion->result,
+			connection->source.loop->now
+		);
+
+		if (!http_client_connection_listens (connection)) http_client_multiplex_end (connection, errno);
+
+		http_client_multiplex_touch (connection);
+	}
+
+}
+
+static void http_client_multiplex_completed (HttpClientConnection *connection, const EventCompletion *completion) {
+
+	if (!connection->closing) {
+		if (completion->operation == EVENT_OPERATION_RECEIVE) {
+			http_client_multiplex_received (connection, completion);
+		}
+
+		else if ((completion->operation == EVENT_OPERATION_SEND) && (completion->result < 0)) {
+			http_client_multiplex_mute (connection, -completion->result);
+		}
+
+		else if (completion->operation == EVENT_OPERATION_SEND) {
+			http_client_session_sent (connection->session, (size_t) completion->result);
+			http_client_multiplex_touch (connection);
+		}
+	}
+
+}
+
+static bool http_client_multiplex_is_due (HttpClientConnection *connection, const HttpClientDeadline deadline) {
+
+	const bool due = connection->deadlines[deadline]
+		&& (connection->deadlines[deadline] <= connection->source.loop->now);
+
+	if (due) connection->deadlines[deadline] = 0;
+
+	return due;
+
+}
+
+// a server that answers slowly did not end the connection yet: it takes twice as many, until it has no limit
+static void http_client_multiplex_be_bolder (HttpClientConnection *connection) {
+
+	HttpClientSession *session = connection->session;
+
+	session->careful *= 2;
+
+	if (session->careful >= http_client_multiplex_streams (connection->place)) {
+		session->careful = 0;
+		connection->place->processed = 0;
+	}
+
+	else {
+		http_client_multiplex_deadline (connection, HTTP_CLIENT_DEADLINE_CAREFUL, HTTP_CLIENT_CAREFUL_TIMEOUT);
+	}
+
+}
+
+static void http_client_multiplex_expired (HttpClientConnection *connection) {
+
+	const bool silent = http_client_multiplex_is_due (connection, HTTP_CLIENT_DEADLINE_SETTINGS)
+		|| http_client_multiplex_is_due (connection, HTTP_CLIENT_DEADLINE_ANSWER);
+
+	const bool ended = http_client_multiplex_is_due (connection, HTTP_CLIENT_DEADLINE_READ)
+		|| http_client_multiplex_is_due (connection, HTTP_CLIENT_DEADLINE_FLUSH);
+
+	if (silent) http_client_multiplex_end (connection, ETIMEDOUT);
+	else if (ended) http_client_multiplex_end (connection, 0);
+	else if (http_client_multiplex_is_due (connection, HTTP_CLIENT_DEADLINE_IDLE)) http_client_multiplex_flush (connection);
+
+	else if (http_client_multiplex_is_due (connection, HTTP_CLIENT_DEADLINE_CAREFUL)) {
+		// a server that ended it, and still answers, did not change
+		if (!connection->session->draining) http_client_multiplex_be_bolder (connection);
+	}
+
+	http_client_multiplex_touch (connection);
+
+}
+
+// the client of a pool is being deleted: the connections of its destinations are closed
+static void http_client_multiplex_pool_close (HttpClientPool *pool) {
+
+	HttpClientDestination *entry = pool->destinations;
+	while (entry) {
+		HttpClientDestination *next = entry->next;
+
+		entry->waking = true;
+
+		// as in the ones that are kept: the next one is read first
+		HttpClientConnection *connection = entry->sessions;
+		while (connection) {
+			HttpClientConnection *following = connection->next;
+
+			http_client_connection_close (connection);
+
+			connection = following;
+		}
+
+		entry->waking = false;
+
+		http_client_destination_settle (entry);
+
+		entry = next;
+	}
 
 }
 
@@ -1639,9 +2591,21 @@ static void http_client_pool_close (EventSource *source) {
 		connection = next;
 	}
 
+	CerverHttpClient *client = pool->client;
+
+	const bool http2 = http_client_speaks_http2 (client);
+
+	if (http2) {
+		http_client_multiplex_enter (client);
+		http_client_multiplex_pool_close (pool);
+	}
+
 	event_loop_source_remove (source);
 
+	// a client that does not speak HTTP/2 can be released from here on
 	__atomic_store_n (&pool->state, HTTP_CLIENT_POOL_STATE_CLOSED, __ATOMIC_SEQ_CST);
+
+	if (http2) http_client_multiplex_exit (client, pool);
 
 }
 
@@ -1650,6 +2614,132 @@ const EventSourceMethods http_client_pool_methods = {
 	.expired = NULL,
 	.given = http_client_pool_close,
 	.stopped = http_client_pool_close
+};
+
+#pragma endregion
+
+#pragma region http2 sources
+
+// the sources of a client of HTTP/2 have their own methods: the ones of HTTP/1.1 do not look at the protocol
+static void http_client_multiplex_request_call (EventSource *source, void (*method) (EventSource *source)) {
+
+	const CerverHttpClientRequest *request = (const CerverHttpClientRequest *) source;
+
+	CerverHttpClient *client = request->client;
+	HttpClientPool *pool = http_client_pool_of (client, source->loop);
+
+	http_client_multiplex_enter (client);
+
+	method (source);
+
+	http_client_multiplex_exit (client, pool);
+
+}
+
+static void http_client_multiplex_request_given (EventSource *source) {
+
+	http_client_multiplex_request_call (source, http_client_request_given);
+
+}
+
+static void http_client_multiplex_request_timeout (EventSource *source) {
+
+	CerverHttpClientRequest *request = (CerverHttpClientRequest *) source;
+
+	if (http_client_multiplex_resumes (request)) {
+		http_client_multiplex_resume (request);
+	}
+
+	else {
+		// without a limit it did not wait for a place, only for a connection that was being opened
+		if (request->queue && request->client->max_connections) {
+			(void) __atomic_add_fetch (&request->client->n_waited, 1, __ATOMIC_SEQ_CST);
+		}
+
+		http_client_exchange_fail (request, CERVER_HTTP_CLIENT_ERROR_TIMEOUT, ETIMEDOUT);
+	}
+
+}
+
+static void http_client_multiplex_request_expired (EventSource *source) {
+
+	http_client_multiplex_request_call (source, http_client_multiplex_request_timeout);
+
+}
+
+static void http_client_multiplex_request_stopped (EventSource *source) {
+
+	http_client_multiplex_request_call (source, http_client_request_stopped);
+
+}
+
+const EventSourceMethods http_client_multiplex_request_methods = {
+	.completed = NULL,
+	.expired = http_client_multiplex_request_expired,
+	.given = http_client_multiplex_request_given,
+	.stopped = http_client_multiplex_request_stopped
+};
+
+// a connection has no session until it connects: before it, it is the one of a request, like in HTTP/1.1
+static void http_client_multiplex_connection_completed (EventSource *source, const EventCompletion *completion) {
+
+	HttpClientConnection *connection = (HttpClientConnection *) source;
+
+	CerverHttpClient *client = connection->client;
+	HttpClientPool *pool = connection->pool;
+
+	http_client_multiplex_enter (client);
+
+	if (connection->session && (completion->operation != EVENT_OPERATION_STOP)) {
+		http_client_multiplex_completed (connection, completion);
+	}
+
+	else {
+		http_client_connection_completed (source, completion);
+	}
+
+	http_client_multiplex_exit (client, pool);
+
+}
+
+static void http_client_multiplex_connection_expired (EventSource *source) {
+
+	HttpClientConnection *connection = (HttpClientConnection *) source;
+
+	CerverHttpClient *client = connection->client;
+	HttpClientPool *pool = connection->pool;
+
+	http_client_multiplex_enter (client);
+
+	if (connection->session) http_client_multiplex_expired (connection);
+	else http_client_connection_expired (source);
+
+	http_client_multiplex_exit (client, pool);
+
+}
+
+// the requests of a session are told by themselves: the connection is closed when none is left
+static void http_client_multiplex_connection_stopped (EventSource *source) {
+
+	HttpClientConnection *connection = (HttpClientConnection *) source;
+
+	CerverHttpClient *client = connection->client;
+	HttpClientPool *pool = connection->pool;
+
+	http_client_multiplex_enter (client);
+
+	if (connection->session) http_client_multiplex_touch (connection);
+	else http_client_connection_stopped (source);
+
+	http_client_multiplex_exit (client, pool);
+
+}
+
+const EventSourceMethods http_client_multiplex_connection_methods = {
+	.completed = http_client_multiplex_connection_completed,
+	.expired = http_client_multiplex_connection_expired,
+	.given = NULL,
+	.stopped = http_client_multiplex_connection_stopped
 };
 
 #pragma endregion

@@ -82,4 +82,8 @@ extern void http_tests_disconnect (void);
 
 extern void http_tests_client (void);
 
+extern void http_tests_client_stream (void);
+
+extern void http_tests_client_multiplex (void);
+
 #endif

@@ -171,7 +171,7 @@ puede ocupar varias.
 | **LO** | por definir | La optimización: lo que L4 y L5 dejaron para medir, y la decisión de la implementación de máximo rendimiento | L5.3 |
 | **L6a** | 3.0b-17 | SHA-1, SHA-256 y base64 propios, hecha (§4.6) | L0.2 |
 | **L6b** | 3.0b-18 | Inflate, deflate y gzip propios, hecha (§4.6) | L0.2 |
-| **L7** | L7a, 3.0b-22, hecha, con sus arreglos en la 3.0b-23; L7b, 3.0b-25, hecha (§4.7); L7c, la siguiente | HPACK y HTTP/2 | L4, L5 |
+| **L7** | L7a, 3.0b-22, hecha, con sus arreglos en la 3.0b-23; L7b, 3.0b-25, hecha (§4.7); L7c, 3.0b-26, hecha | HPACK y HTTP/2 | L4, L5 |
 | **L8** | L8a, 3.0b-24, hecha (§4.8); L8b, la siguiente | TLS con el proveedor, sobre el ring | L4, LO |
 | **L9** | 3.0b-21 | WebSocket sobre el I/O nuevo, hecha (§4.9) | L4, L5 |
 | **Release** | → 3.0 | §2 | 2.1 en `master` |
@@ -1025,7 +1025,19 @@ contestar 500.
 - Las pruebas: `priority.c`, `scheduler.c`, `tunnel.c` y `events/turns.c`; el fuzzer `priority`, y el de conexiones con
   túneles; autobahn sobre HTTP/2, 517 de 517; y un cliente ajeno, el `h2` de Python.
 
-**Lo que queda:** L7c, el cliente de HTTP/2. HTTP/2 sobre TLS llegó con L8a.
+**Entregado en la 3.0b-26 (L7c), el cliente de HTTP/2 en texto claro:**
+
+- `cerver_http_client_set_http2 ()`, por cliente y apagado por default, con prior knowledge: muchas peticiones por
+  conexión, con su control de flujo, sus plazos y sus topes de siempre. Con la conexión llena abre otra, hasta
+  `cerver_http_client_set_max_connections ()`; después, las peticiones esperan.
+- Lo que el servidor dice que no procesó (GOAWAY o `REFUSED_STREAM`) se repite solo, hasta 3 veces, o hasta 128 si
+  cada conexión procesa algo, y también lo que no llegó a salir del cliente; lo demás no se repite nunca. Tras un
+  cierre temprano, las conexiones siguientes empiezan con pocas peticiones y suben con cada respuesta.
+- El fuzzer `session`, los bytes que un servidor le manda a una sesión con peticiones abiertas.
+- Quedan: HTTP/2 sobre TLS en el cliente (con el TLS del cliente), y la cancelación pública de una petición. Con
+  varios servidores detrás de un balanceador, lo aprendido de uno que cierra pronto lo borra una respuesta de otro.
+
+HTTP/2 sobre TLS llegó en el servidor con L8a.
 
 ### 4.8 L8 — TLS
 

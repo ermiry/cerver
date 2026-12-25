@@ -1,4 +1,5 @@
 clang-tidy src/cerver/http/core/callbacks.c bugprone-not-null-terminated-result
+clang-tidy src/cerver/http/clients/stream.c bugprone-not-null-terminated-result
 clang-tidy src/cerver/http/http2/output.c bugprone-casting-through-void
 clang-tidy src/cerver/http/responses/compression.c bugprone-macro-parentheses
 clang-tidy src/cerver/http/responses/response.c bugprone-macro-parentheses

@@ -745,6 +745,19 @@ static void test_client_request (void) {
 		cerver_http_client_error_description (CERVER_HTTP_CLIENT_ERROR_NONE), "The response is complete", NULL
 	);
 
+	test_check_str_eq (cerver_http_client_error_to_string (CERVER_HTTP_CLIENT_ERROR_REFUSED), "Refused", NULL);
+
+	// a client speaks HTTP/1.1 until it is told, and a value out of the table changes nothing
+	test_check_unsigned_eq (client->http2, CERVER_HTTP_CLIENT_HTTP2_NEVER, NULL);
+	cerver_http_client_set_http2 (client, CERVER_HTTP_CLIENT_HTTP2_PRIOR_KNOWLEDGE);
+	cerver_http_client_set_http2 (client, CERVER_HTTP_CLIENT_HTTP2_MAX);
+	cerver_http_client_set_http2 (NULL, CERVER_HTTP_CLIENT_HTTP2_NEVER);
+	test_check_unsigned_eq (client->http2, CERVER_HTTP_CLIENT_HTTP2_PRIOR_KNOWLEDGE, NULL);
+
+	test_check_unsigned_eq (cerver_http_client_response_protocol (NULL), CERVER_HTTP_CLIENT_PROTOCOL_HTTP1, NULL);
+	test_check_str_eq (cerver_http_client_protocol_to_string (CERVER_HTTP_CLIENT_PROTOCOL_HTTP1), "HTTP/1.1", NULL);
+	test_check_str_eq (cerver_http_client_protocol_to_string (CERVER_HTTP_CLIENT_PROTOCOL_HTTP2), "HTTP/2", NULL);
+
 	cerver_http_client_delete (client);
 	cerver_http_client_delete (NULL);
 
