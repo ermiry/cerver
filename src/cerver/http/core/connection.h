@@ -362,6 +362,41 @@ typedef struct HttpConnectionTransport {
 	/** @internal @brief Whether its client is still there, for the handler that asks. */
 	CerverHttpClientState (*client_state) (struct HttpConnection *connection);
 
+	/**
+	 * @internal
+	 * @brief A read of its socket completed: its bytes, 0 when its client ended, or its negative errno. NULL in a
+	 * transport without a socket.
+	 *
+	 * @since 3.0b-24
+	 */
+	void (*received) (struct HttpConnection *connection, const char *bytes, const int received);
+
+	/**
+	 * @internal
+	 * @brief A send of its socket completed: the bytes that it took, or its negative errno. NULL in a transport
+	 * without a socket.
+	 *
+	 * @since 3.0b-24
+	 */
+	void (*output_sent) (struct HttpConnection *connection, const int result);
+
+	/**
+	 * @internal
+	 * @brief Its socket can be written again, or the negative errno of the wait. NULL in a transport without a
+	 * socket.
+	 *
+	 * @since 3.0b-24
+	 */
+	void (*output_writable) (struct HttpConnection *connection, const int result);
+
+	/**
+	 * @internal
+	 * @brief Before the writes of its socket are shut down: what the transport says last, without waiting.
+	 *
+	 * @since 3.0b-24
+	 */
+	void (*shutdown) (struct HttpConnection *connection);
+
 } HttpConnectionTransport;
 
 /**

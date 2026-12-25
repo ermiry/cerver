@@ -688,6 +688,8 @@ static void http_connection_close (HttpConnection *connection) {
 
 	const int sock_fd = http_connection_fd (connection);
 
+	connection->transport->shutdown (connection);
+
 	(void) shutdown (sock_fd, SHUT_WR);
 
 	if (!(connection->handle.operations & EVENT_OPERATION_RECEIVE)) {
@@ -717,6 +719,8 @@ static void http_connection_drained (HttpConnection *connection, const int recei
 // closes a connection whose request was rejected before it was complete: its client can still be
 // sending it, so its writes are shut down and the rest is read for a short time before the close
 static void http_connection_linger (HttpConnection *connection) {
+
+	connection->transport->shutdown (connection);
 
 	(void) shutdown (http_connection_fd (connection), SHUT_WR);
 
@@ -2359,6 +2363,8 @@ static void http_connection_abandoned_cut (HttpConnection *connection) {
 	// loop (not this one, that is of who completes it), so the socket is the one that was read before
 	const int fd = http_connection_fd (connection);
 
+	connection->transport->shutdown (connection);
+
 	http_connection_output_fail (connection, ETIMEDOUT);
 
 	(void) shutdown (fd, SHUT_RDWR);
@@ -3403,15 +3409,15 @@ void http_connection_completion (HttpConnection *connection, const EventCompleti
 
 	switch (completion->operation) {
 		case EVENT_OPERATION_RECEIVE:
-			http_connection_received (connection, completion->data, completion->result);
+			connection->transport->received (connection, completion->data, completion->result);
 			break;
 
 		case EVENT_OPERATION_SEND:
-			http_connection_output_sent (connection, completion->result);
+			connection->transport->output_sent (connection, completion->result);
 			break;
 
 		case EVENT_OPERATION_WRITABLE:
-			http_connection_output_writable (connection, completion->result);
+			connection->transport->output_writable (connection, completion->result);
 			break;
 
 		case EVENT_OPERATION_STOP:
@@ -3566,6 +3572,13 @@ static CerverHttpClientState http_connection_socket_client_state (HttpConnection
 
 }
 
+// a transport with nothing to say before the writes of its socket are shut down, or without a socket
+static void http_connection_transport_nothing (HttpConnection *connection) {
+
+	(void) connection;
+
+}
+
 // what a connection of HTTP/1.1 does with its socket
 static const HttpConnectionTransport http_connection_socket_transport = {
 	http_connection_socket_read_ask,
@@ -3574,7 +3587,11 @@ static const HttpConnectionTransport http_connection_socket_transport = {
 	http_connection_socket_proceed,
 	http_connection_socket_abandon,
 	http_connection_socket_leave,
-	http_connection_socket_client_state
+	http_connection_socket_client_state,
+	http_connection_received,
+	http_connection_output_sent,
+	http_connection_output_writable,
+	http_connection_transport_nothing
 };
 
 static const HttpConnectionTransport *http_connection_transport_socket (void) {
@@ -3785,7 +3802,11 @@ static const HttpConnectionTransport http_connection_stream_transport = {
 	http_connection_stream_proceed,
 	http_connection_stream_abandon,
 	http_connection_stream_leave,
-	http_connection_stream_client_state
+	http_connection_stream_client_state,
+	NULL,
+	NULL,
+	NULL,
+	http_connection_transport_nothing
 };
 
 unsigned int http_connection_stream_start (
