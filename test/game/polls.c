@@ -36,6 +36,7 @@
 // without a packet. The players are sockets that the test reads and writes in its own thread, and a packet can hold
 // the thread that handles it until the test opens the gate:
 // - the packets that come after a LEAVE in the same buffer are handled once, and then the client still works
+// - a player that comes back to its slot of the poll of the cerver when it has nothing to read
 // - a client with two connections of the same session loses one, or both at once
 // - a lobby that ends while its thread handles a packet of a player: from the application, by its owner and with
 //   the cerver
@@ -194,6 +195,8 @@ static pthread_mutex_t polls_gate_mutex = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t polls_gate_cond = PTHREAD_COND_INITIALIZER;
 static bool polls_gate_is_open = false;
 static unsigned int polls_gate_entered = 0;
+// the packets that go through the closed gate
+static unsigned int polls_gate_passes = 0;
 
 static unsigned int polls_read (const unsigned int *counter) {
 
@@ -229,6 +232,7 @@ static void polls_reset (void) {
 
 	polls_gate_is_open = false;
 	polls_gate_entered = 0;
+	polls_gate_passes = 0;
 
 	polls_connections = NULL;
 	polls_connections_checked = false;
@@ -245,7 +249,8 @@ static void polls_gate_wait (void) {
 	test_counter_add (&polls_gate_entered);
 
 	(void) pthread_mutex_lock (&polls_gate_mutex);
-	while (!polls_gate_is_open) (void) pthread_cond_wait (&polls_gate_cond, &polls_gate_mutex);
+	while (!polls_gate_is_open && !polls_gate_passes) (void) pthread_cond_wait (&polls_gate_cond, &polls_gate_mutex);
+	if (!polls_gate_is_open) polls_gate_passes--;
 	(void) pthread_mutex_unlock (&polls_gate_mutex);
 
 }
@@ -254,6 +259,15 @@ static void polls_gate_open (void) {
 
 	(void) pthread_mutex_lock (&polls_gate_mutex);
 	polls_gate_is_open = true;
+	(void) pthread_cond_broadcast (&polls_gate_cond);
+	(void) pthread_mutex_unlock (&polls_gate_mutex);
+
+}
+
+static void polls_gate_pass_one (void) {
+
+	(void) pthread_mutex_lock (&polls_gate_mutex);
+	polls_gate_passes++;
 	(void) pthread_cond_broadcast (&polls_gate_cond);
 	(void) pthread_mutex_unlock (&polls_gate_mutex);
 
@@ -983,6 +997,111 @@ static void test_polls_leave_alone (void) {
 static void test_polls_leave_others (void) {
 
 	polls_leave (false);
+
+}
+
+static unsigned int polls_count_fds (const Cerver *cerver) {
+
+	unsigned int count = 0;
+
+	(void) pthread_mutex_lock (cerver->poll_lock);
+	for (u32 idx = 0; idx < cerver->max_n_fds; idx++) {
+		if (cerver->fds[idx].fd > -1) count++;
+	}
+
+	(void) pthread_mutex_unlock (cerver->poll_lock);
+
+	return count;
+
+}
+
+static void polls_wait_fds (const Cerver *cerver, const unsigned int expected) {
+
+	const struct timespec interval = { 0, POLLS_INTERVAL_NANOSECONDS };
+	const double deadline = test_wait_now () + (double) TEST_WAIT_SECONDS;
+
+	while ((polls_count_fds (cerver) != expected) && (test_wait_now () < deadline)) (void) nanosleep (&interval, NULL);
+
+	test_check_unsigned_eq (polls_count_fds (cerver), expected, "the connection is not in the poll of the cerver");
+
+}
+
+static i32 polls_slot_fd (const Cerver *cerver, const u32 idx) {
+
+	(void) pthread_mutex_lock (cerver->poll_lock);
+	const i32 sock_fd = (idx < cerver->max_n_fds) ? cerver->fds[idx].fd : -1;
+	(void) pthread_mutex_unlock (cerver->poll_lock);
+
+	return sock_fd;
+
+}
+
+// a player goes to the poll of its lobby, that reads its LEAVE, and comes back to its slot of the poll of the cerver
+// while the cerver handles the ones that a single poll () reported: its slot has nothing to read
+static void test_polls_leave_reported (void) {
+
+	PollsCerver polls;
+	polls_cerver_start (&polls, &polls_config);
+
+	PollsPlayer owner, player, second, other;
+	polls_connect (&owner, &polls);
+	polls_ping (&owner, POLLS_APP_LAST, polls_cerver_packets);
+
+	const u32 slot = polls_count_fds (polls.cerver);
+	polls_connect (&player, &polls);
+	polls_ping (&player, POLLS_APP_LAST, polls_cerver_packets);
+	const i32 sock_fd = polls_slot_fd (polls.cerver, slot);
+	test_check (sock_fd > -1, "the player is not in the slot after the one of the owner");
+
+	polls_connect (&second, &polls);
+	polls_ping (&second, POLLS_APP_LAST, polls_cerver_packets);
+	polls_connect (&other, &polls);
+	polls_ping (&other, POLLS_APP_LAST, polls_cerver_packets);
+
+	// the lobby reads the second player first, and it takes the slot of the owner
+	polls_create (&owner);
+	polls_join (&second, owner.summary.id);
+	polls_join (&player, owner.summary.id);
+	const unsigned int n_fds = polls_count_fds (polls.cerver);
+
+	// the thread of the cerver is held until all of them have something to read
+	polls_send_one (&other, polls_app_packet (POLLS_APP_WAIT));
+	polls_gate_check_entered ();
+
+	Packet *packets[POLLS_MAX_PACKETS];
+	packets[0] = polls_lobby_packet (GAME_PACKET_TYPE_GAME_START, owner.summary.id);
+	packets[1] = polls_app_packet (POLLS_APP_WAIT);
+	polls_send (&owner, packets, 2);
+	polls_send_one (&second, polls_lobby_packet (GAME_PACKET_TYPE_LOBBY_LEAVE, owner.summary.id));
+	polls_send_one (&player, polls_lobby_packet (GAME_PACKET_TYPE_LOBBY_LEAVE, owner.summary.id));
+
+	// and it is held again after the start, until only the owner is in the poll of the lobby
+	polls_gate_pass_one ();
+	test_check_unsigned_eq (
+		test_wait_counter (&polls_gate_entered, 2, TEST_WAIT_SECONDS), 2, "the packet after the start was not handled"
+	);
+
+	polls_check_event (CERVER_EVENT_LOBBY_LEAVE, 2);
+	polls_wait_fds (polls.cerver, n_fds - 1);
+	test_check_int_eq (
+		polls_slot_fd (polls.cerver, slot), sock_fd, "the player did not come back to its slot"
+	);
+
+	polls_gate_open ();
+
+	polls_ping (&other, POLLS_APP_LAST, polls_cerver_packets);
+	polls_ping (&player, POLLS_APP_LAST, polls_cerver_packets);
+	polls_ping (&second, POLLS_APP_LAST, polls_cerver_packets);
+
+	polls_go (&owner, POLLS_GONE_CLOSE);
+	polls_check_event (CERVER_EVENT_LOBBY_DESTROY, 1);
+	polls_go (&player, POLLS_GONE_CLOSE);
+	polls_go (&second, POLLS_GONE_CLOSE);
+	polls_ping (&other, POLLS_APP_LAST, polls_cerver_packets);
+	polls_go (&other, POLLS_GONE_CLOSE);
+	polls_check_event (CERVER_EVENT_CLIENT_DROPPED, 4);
+
+	polls_cerver_stop (&polls);
 
 }
 
@@ -2079,6 +2198,7 @@ void game_tests_polls (void) {
 
 	test_run (test_polls_leave_alone);
 	test_run (test_polls_leave_others);
+	test_run (test_polls_leave_reported);
 	test_run (test_polls_session_one_close);
 	test_run (test_polls_session_one_shutdown);
 	test_run (test_polls_session_both_shutdown);
