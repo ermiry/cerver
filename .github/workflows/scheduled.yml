@@ -1,14 +1,35 @@
 name: Cerver Scheduled
 
 on:
+  schedule:
+    - cron: '0 3 * * *'
   workflow_dispatch:
+
+permissions:
+  actions: write
+  contents: read
 
 env:
   WERROR: 1
 
 jobs:
+  dispatch:
+    name: Dispatch the scheduled tests of each line
+    if: github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        ref: [http, nightly]
+    steps:
+      - name: Dispatch
+        run: gh workflow run scheduled.yml --repo "${{ github.repository }}" --ref "${{ matrix.ref }}"
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
   integration-thread:
     name: Cerver integration tests with thread sanitizer
+    if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -24,6 +45,7 @@ jobs:
 
   units-thread:
     name: Cerver in process tests with thread sanitizer
+    if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -78,6 +100,7 @@ jobs:
 
   repeat:
     name: Cerver flaky hunter
+    if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -143,6 +166,7 @@ jobs:
 
   fuzz:
     name: Cerver long fuzzing of ${{ matrix.target }}
+    if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     timeout-minutes: 60
     strategy:
@@ -169,6 +193,7 @@ jobs:
 
   performance:
     name: Cerver performance
+    if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -185,6 +210,7 @@ jobs:
 
   stress:
     name: Cerver protocol stress with concurrent clients
+    if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -195,6 +221,7 @@ jobs:
 
   nginx:
     name: Cerver behind nginx
+    if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -205,6 +232,7 @@ jobs:
 
   disconnect:
     name: Cerver clients that disconnect
+    if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
