@@ -78,7 +78,11 @@
 #define POLLS_APP_TEARDOWN				11
 #define POLLS_APP_BROADCAST				12
 #define POLLS_APP_LOBBY					13
-#define POLLS_APP_TYPES					14
+#define POLLS_APP_CLOSE_OTHERS			14
+#define POLLS_APP_CLOSE_PLAYERS			15
+#define POLLS_APP_TYPES					16
+
+#define POLLS_CLOSED_ROUNDS				4
 
 #define POLLS_CERVER_EVENTS				(CERVER_EVENT_UNKNOWN + 1)
 #define POLLS_GAME_TYPES				(GAME_PACKET_TYPE_LOBBY_DESTROY + 1)
@@ -365,6 +369,29 @@ static void polls_app_lobby (const Packet *packet) {
 
 }
 
+// the poll that receives from the connections closes them
+static void polls_app_close_others (const Packet *packet) {
+
+	for (ListElement *le = dlist_start (packet->client->connections); le; le = le->next) {
+		if (le->data != packet->connection) connection_end ((Connection *) le->data);
+	}
+
+}
+
+static void polls_app_close_players (const Packet *packet) {
+
+	// the cerver poll removes the players that were closed
+	game_cerver_lock (packet->cerver);
+
+	for (ListElement *le = dlist_start (packet->lobby->players); le; le = le->next) {
+		const Client *client = ((const Player *) le->data)->client;
+		if (client != packet->client) connection_end ((Connection *) dlist_start (client->connections)->data);
+	}
+
+	game_cerver_unlock (packet->cerver);
+
+}
+
 static void polls_app_handle (const Packet *packet, unsigned int counters[POLLS_APP_TYPES]) {
 
 	const u32 type = packet->header.request_type;
@@ -373,6 +400,10 @@ static void polls_app_handle (const Packet *packet, unsigned int counters[POLLS_
 	if (type == POLLS_APP_WAIT) polls_gate_wait ();
 
 	else if (type == POLLS_APP_LOBBY) polls_app_lobby (packet);
+
+	else if (type == POLLS_APP_CLOSE_OTHERS) polls_app_close_others (packet);
+
+	else if (type == POLLS_APP_CLOSE_PLAYERS) polls_app_close_players (packet);
 
 	else if (type == POLLS_APP_TEARDOWN) {
 		(void) lobby_teardown ((GameCerver *) packet->cerver->cerver_data, packet->lobby);
@@ -711,7 +742,7 @@ static void polls_wait (PollsPlayer *player, const unsigned int *counter, const 
 
 }
 
-static void polls_connect (PollsPlayer *player, const PollsCerver *polls) {
+static void polls_socket (PollsPlayer *player) {
 
 	(void) memset (player, 0, sizeof (PollsPlayer));
 
@@ -721,6 +752,10 @@ static void polls_connect (PollsPlayer *player, const PollsCerver *polls) {
 	const struct timeval timeout = { TEST_WAIT_SECONDS, 0 };
 	test_check_int_eq (setsockopt (player->fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof (timeout)), 0, NULL);
 
+}
+
+static void polls_connect_socket (const PollsPlayer *player, const PollsCerver *polls) {
+
 	struct sockaddr_in address;
 	(void) memset (&address, 0, sizeof (address));
 	address.sin_family = AF_INET;
@@ -728,6 +763,24 @@ static void polls_connect (PollsPlayer *player, const PollsCerver *polls) {
 	test_check_int_eq (inet_pton (AF_INET, POLLS_ADDRESS, &address.sin_addr), 1, NULL);
 
 	test_check_int_eq (connect (player->fd, (const struct sockaddr *) &address, sizeof (address)), 0, NULL);
+
+}
+
+static void polls_connect (PollsPlayer *player, const PollsCerver *polls) {
+
+	polls_socket (player);
+	polls_connect_socket (player, polls);
+
+}
+
+// reads what is left until the cerver closes the connection
+static void polls_wait_closed (const PollsPlayer *player) {
+
+	char buffer[POLLS_SEND_SIZE];
+	ssize_t received = 0;
+	do received = recv (player->fd, buffer, POLLS_SEND_SIZE, 0); while (received > 0);
+
+	test_check_int_eq ((int) received, 0, NULL);
 
 }
 
@@ -1139,6 +1192,114 @@ static void polls_session_one (const PollsGone gone, const bool alone) {
 
 	if (alone) polls_check_totals (2, 2, 1, 0);
 	else polls_check_totals (3, 2, 2, 0);
+
+}
+
+// a connection of the player closes the other one in the poll of the lobby, that removes it:
+// the player leaves the lobby, and the next connection can have the fd
+static void polls_session_closed (const bool disconnect) {
+
+	PollsCerver polls;
+	PollsPlayer first, second;
+	polls_session_start (&polls, &first, &second);
+	polls_start (&first);
+
+	Packet *packets[] = {
+		polls_app_packet (POLLS_APP_CLOSE_OTHERS), polls_client_packet (CLIENT_PACKET_TYPE_DISCONNECT)
+	};
+
+	if (disconnect) polls_send (&first, packets, 2);
+
+	else {
+		packet_delete (packets[1]);
+		polls_send_one (&first, packets[0]);
+	}
+
+	polls_check_event (
+		disconnect ? CERVER_EVENT_CLIENT_DISCONNECTED : CERVER_EVENT_CLIENT_CLOSE_CONNECTION, 1
+	);
+	polls_check_event (CERVER_EVENT_LOBBY_LEAVE, 1);
+	polls_check_event (CERVER_EVENT_LOBBY_DESTROY, 1);
+	polls_close (&second);
+
+	PollsPlayer next;
+	polls_login (&next, &polls);
+	polls_ping (&next, POLLS_APP_LAST, polls_cerver_packets);
+
+	if (!disconnect) {
+		polls_ping (&first, POLLS_APP_LAST, polls_cerver_packets);
+		polls_send_one (&first, polls_client_packet (CLIENT_PACKET_TYPE_CLOSE_CONNECTION));
+		polls_check_event (CERVER_EVENT_CLIENT_DROPPED, 1);
+	}
+
+	polls_close (&first);
+	polls_go (&next, POLLS_GONE_CLOSE);
+	polls_check_event (CERVER_EVENT_CLIENT_DROPPED, disconnect ? 1 : 2);
+
+	// the client left the cerver, also when it did not trigger an event
+	test_check_unsigned_eq (
+		__atomic_load_n (&polls.cerver->stats->current_n_connected_clients, __ATOMIC_SEQ_CST), 0,
+		"a client was not removed"
+	);
+
+	polls_cerver_stop (&polls);
+
+	polls_check_totals (1, 1, disconnect ? 1 : 2, disconnect ? 1 : 0);
+
+}
+
+// a player closes the only connection of another one, and the cerver poll accepts a connection with the same fd
+// while the poll of the lobby finds the one that was closed: a single thread removes the player
+static void polls_player_closed (void) {
+
+	PollsCerver polls;
+	polls_cerver_start (&polls, &polls_config);
+
+	PollsPlayer player, other;
+	polls_connect (&player, &polls);
+	polls_create (&player);
+
+	polls_connect (&other, &polls);
+	polls_join (&other, player.summary.id);
+	polls_start (&player);
+
+	// it has its own fd before the one of the cerver is released, that is the first one for the accept
+	PollsPlayer next;
+	polls_socket (&next);
+
+	polls_send_one (&player, polls_app_packet (POLLS_APP_CLOSE_PLAYERS));
+	polls_wait_closed (&other);
+
+	polls_connect_socket (&next, &polls);
+
+	polls_check_event (CERVER_EVENT_CLIENT_DROPPED, 1);
+	polls_check_event (CERVER_EVENT_LOBBY_LEAVE, 1);
+	polls_close (&other);
+
+	polls_ping (&next, POLLS_APP_LAST, polls_cerver_packets);
+	polls_ping (&player, POLLS_APP_LAST, polls_lobby_packets);
+
+	polls_go (&next, POLLS_GONE_CLOSE);
+	polls_go (&player, POLLS_GONE_CLOSE);
+	polls_check_event (CERVER_EVENT_CLIENT_DROPPED, 3);
+	polls_check_event (CERVER_EVENT_LOBBY_DESTROY, 1);
+
+	polls_cerver_stop (&polls);
+
+	polls_check_totals (2, 1, 3, 0);
+
+}
+
+static void test_polls_player_closed (void) {
+
+	for (unsigned int i = 0; i < POLLS_CLOSED_ROUNDS; i++) polls_player_closed ();
+
+}
+
+static void test_polls_session_closed (void) {
+
+	polls_session_closed (false);
+	polls_session_closed (true);
 
 }
 
@@ -2175,6 +2336,8 @@ void game_tests_polls (void) {
 	test_run (test_polls_leave_others);
 	test_run (test_polls_leave_closed_poll);
 	test_run (test_polls_leave_closed_threads);
+	test_run (test_polls_session_closed);
+	test_run (test_polls_player_closed);
 	test_run (test_polls_session_one_close);
 	test_run (test_polls_session_one_shutdown);
 	test_run (test_polls_session_both_shutdown);
