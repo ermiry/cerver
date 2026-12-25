@@ -63,6 +63,9 @@ struct _Lobby;
 
 /**
  * @brief An event of a cerver, one `CERVER_EVENT_<name>` for each row of #CERVER_EVENT_MAP.
+ *
+ * The action of `CERVER_EVENT_LOBBY_LEAVE` can join the client to another lobby or create one for it. The client can be
+ * leaving because it is ending: then lobby_join () returns 1 and lobby_create () returns NULL.
  */
 typedef enum CerverEventType {
 

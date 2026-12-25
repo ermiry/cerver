@@ -337,6 +337,14 @@ struct _Connection {
 	 * seconds between each attempt.
 	 */
 	bool attempt_reconnect;
+
+	/**
+	 * @brief The connection is ending and its player leaves the lobby: a client that only has connections like this
+	 * one does not get another player.
+	 *
+	 * Protected by the lock of the game cerver.
+	 */
+	bool leaving;
 	/** @brief The seconds between two reconnection attempts. */
 	unsigned int reconnect_wait_time;
 	/** @brief The attempts since the connection was lost. */

@@ -723,6 +723,8 @@ static u8 client_connection_drop_from_cerver (
 
 	game_cerver_lock (cerver);
 	const bool removed = (dlist_remove (client->connections, connection, NULL) != NULL);
+	// the client is deleted without its last connection, it does not get another player
+	if (removed && dlist_is_empty (client->connections)) client->drop_client = true;
 	game_cerver_unlock (cerver);
 
 	if (removed) connection_drop (cerver, connection);
