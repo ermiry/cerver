@@ -40,6 +40,7 @@
 #define GAME_ERROR_NOT_PLAYER			"The client is not in the lobby!"
 #define GAME_ERROR_NOT_OWNER			"You are not the lobby owner!"
 #define GAME_ERROR_IN_GAME				"The game already started!"
+#define GAME_ERROR_INIT					"Failed to init game in lobby!"
 #define GAME_ERROR_START				"Failed to start game in lobby!"
 
 // the game cervers whose locks a thread can have at the same time and are told apart
@@ -529,7 +530,13 @@ static bool game_lobby_is_type (const Lobby *lobby, const char *game_type) {
 
 static bool game_client_is_owner (const Lobby *lobby, const Client *client) {
 
-	return lobby->owner && (lobby->owner->client == client);
+	return !lobby->ended && lobby->owner && (lobby->owner->client == client);
+
+}
+
+static const char *game_owner_error (const Lobby *lobby) {
+
+	return lobby->ended ? GAME_ERROR_LOBBY_NOT_FOUND : GAME_ERROR_NOT_OWNER;
 
 }
 
@@ -542,7 +549,22 @@ static void game_lobby_on_join (Lobby *lobby, Player *player) {
 
 }
 
+// runs the action of the player that joined, that can end the lobby, with the lock of the game cerver
+// returns a reference to the lobby, NULL when it ended
+static Lobby *game_lobby_join_action (Lobby *lobby, Player *player) {
+
+	(void) lobby_reference (lobby);
+	game_lobby_on_join (lobby, player);
+
+	const bool ended = lobby->ended;
+	if (ended) lobby_release (lobby);
+
+	return ended ? NULL : lobby;
+
+}
+
 // creates a lobby of the game type with the client as its owner, with the lock of the game cerver
+// returns a reference, NULL when it was not created or the action of the player ended it
 static Lobby *game_lobby_create_of_type (GameCerver *game, const Packet *packet, GameType *game_type) {
 
 	Lobby *lobby = lobby_create (
@@ -556,7 +578,7 @@ static Lobby *game_lobby_create_of_type (GameCerver *game, const Packet *packet,
 		game_cerver_register_lobby (game, lobby);
 		CERVER_STATS_ADD (game->stats->lobbys_created, 1);
 
-		game_lobby_on_join (lobby, lobby->owner);
+		lobby = game_lobby_join_action (lobby, lobby->owner);
 	}
 
 	return lobby;
@@ -593,8 +615,7 @@ static void game_lobby_create (const Packet *packet) {
 
 		GameType *game_type = game_type_get_with_name (game->game_types, request.game_type);
 		const bool player = lobby_client_is_player (packet->client);
-		Lobby *lobby = (game_type && !player) ?
-			lobby_reference (game_lobby_create_of_type (game, packet, game_type)) : NULL;
+		Lobby *lobby = (game_type && !player) ? game_lobby_create_of_type (game, packet, game_type) : NULL;
 
 		game_lock_release (game);
 
@@ -617,13 +638,13 @@ static void game_lobby_create (const Packet *packet) {
 
 }
 
-// joins the lobby with the lock of the game cerver, returns true on success
-static bool game_lobby_join_locked (const Packet *packet, Lobby *lobby) {
+// joins the lobby with the lock of the game cerver
+// returns a reference, NULL when it did not join or the action of the player ended the lobby
+static Lobby *game_lobby_join_locked (const Packet *packet, Lobby *lobby) {
 
 	const bool joined = !lobby_join (packet->cerver, packet->client, lobby);
-	if (joined) game_lobby_on_join (lobby, lobby_player_of_client (lobby, packet->client));
 
-	return joined;
+	return joined ? game_lobby_join_action (lobby, lobby_player_of_client (lobby, packet->client)) : NULL;
 
 }
 
@@ -635,14 +656,12 @@ static void game_lobby_join_specific (const Packet *packet, const LobbyJoin *req
 
 	Lobby *lobby = game_lobby_find (game, request->lobby_id);
 	const bool found = (lobby != NULL);
-	const bool joined = found && game_lobby_is_type (lobby, request->game_type)
-		&& game_lobby_join_locked (packet, lobby);
-
-	if (joined) (void) lobby_reference (lobby);
+	const bool is_type = found && game_lobby_is_type (lobby, request->game_type);
+	lobby = is_type ? game_lobby_join_locked (packet, lobby) : NULL;
 
 	game_lock_release (game);
 
-	if (joined) {
+	if (lobby) {
 		game_lobby_joined (packet, lobby);
 		lobby_release (lobby);
 	}
@@ -689,11 +708,11 @@ static void game_lobby_join_search (const Packet *packet, const LobbyJoin *reque
 	bool created = false;
 
 	if (lobby) {
-		lobby = game_lobby_join_locked (packet, lobby) ? lobby_reference (lobby) : NULL;
+		lobby = game_lobby_join_locked (packet, lobby);
 	}
 
 	else if (game_type && !lobby_client_is_player (packet->client)) {
-		lobby = lobby_reference (game_lobby_create_of_type (game, packet, game_type));
+		lobby = game_lobby_create_of_type (game, packet, game_type);
 		created = (lobby != NULL);
 	}
 
@@ -782,37 +801,40 @@ static void game_lobby_leave (const Packet *packet) {
 
 }
 
-// prepares the game of the lobby with the init of its game type, only the owner
+// the owner prepares the game with the init of its game type, that can end the lobby
+// returns NULL on success, or the message of the error
+static const char *game_lobby_init_locked (const Packet *packet, Lobby *lobby) {
+
+	const char *message = NULL;
+
+	if (!game_client_is_owner (lobby, packet->client)) message = game_owner_error (lobby);
+
+	else if (lobby->in_game) message = GAME_ERROR_IN_GAME;
+
+	else {
+		if (lobby->game_type && lobby->game_type->init) {
+			LobbyPlayer lobby_player = { lobby, lobby->owner };
+			lobby->game_type->init (&lobby_player);
+		}
+
+		if (lobby->ended) message = GAME_ERROR_INIT;
+		else lobby->initialized = true;
+	}
+
+	return message;
+
+}
+
 static void game_lobby_init (const Packet *packet) {
 
 	Lobby *lobby = game_request_lobby (packet, CERVER_ERROR_GAME_INIT);
 	if (lobby) {
 		game_cerver_lock (packet->cerver);
-
-		const bool owner = game_client_is_owner (lobby, packet->client);
-		const bool in_game = lobby->in_game;
-
-		if (owner && !in_game) {
-			if (lobby->game_type && lobby->game_type->init) {
-				LobbyPlayer lobby_player = { lobby, lobby->owner };
-				lobby->game_type->init (&lobby_player);
-			}
-
-			lobby->initialized = true;
-		}
-
+		const char *message = game_lobby_init_locked (packet, lobby);
 		game_cerver_unlock (packet->cerver);
 
-		if (owner && !in_game) {
-			game_packet_send (packet, lobby_summary_packet_create (lobby, GAME_PACKET_TYPE_GAME_INIT, false));
-		}
-
-		else {
-			game_error_send (
-				packet, CERVER_ERROR_GAME_INIT,
-				owner ? GAME_ERROR_IN_GAME : GAME_ERROR_NOT_OWNER
-			);
-		}
+		if (message) game_error_send (packet, CERVER_ERROR_GAME_INIT, message);
+		else game_packet_send (packet, lobby_summary_packet_create (lobby, GAME_PACKET_TYPE_GAME_INIT, false));
 
 		lobby_release (lobby);
 	}
@@ -826,7 +848,7 @@ static CerverErrorType game_lobby_start_locked (const Packet *packet, Lobby *lob
 
 	if (!game_client_is_owner (lobby, packet->client)) {
 		error = CERVER_ERROR_GAME_START;
-		*message = GAME_ERROR_NOT_OWNER;
+		*message = game_owner_error (lobby);
 	}
 
 	else if (lobby->in_game) {
@@ -904,6 +926,7 @@ static void game_lobby_destroy (const Packet *packet) {
 	if (lobby) {
 		game_cerver_lock (packet->cerver);
 		const bool owner = game_client_is_owner (lobby, packet->client);
+		const char *message = game_owner_error (lobby);
 		game_cerver_unlock (packet->cerver);
 
 		if (owner) {
@@ -912,7 +935,7 @@ static void game_lobby_destroy (const Packet *packet) {
 		}
 
 		else {
-			game_error_send (packet, CERVER_ERROR_DESTROY_LOBBY, GAME_ERROR_NOT_OWNER);
+			game_error_send (packet, CERVER_ERROR_DESTROY_LOBBY, message);
 		}
 
 		lobby_release (lobby);
