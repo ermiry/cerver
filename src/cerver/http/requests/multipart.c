@@ -12,6 +12,7 @@
 #include "cerver/files/files.h"
 
 #include "cerver/http/core/http.h"
+#include "cerver/http/core/internal.h"
 #include "cerver/http/core/pairs.h"
 #include "cerver/http/headers/header.h"
 #include "cerver/http/requests/multipart.h"
@@ -436,20 +437,27 @@ void http_multi_part_headers_print (const MultiPart *mpart) {
 
 }
 
+// a part can arrive without its name
+const char *http_multi_part_name_text (const MultiPart *mpart) {
+
+	return (mpart->name && mpart->name->str) ? mpart->name->str : "NULL";
+
+}
+
 void http_multi_part_print (const MultiPart *mpart) {
 
 	if (mpart) {
 		if (mpart->type == MULTI_PART_TYPE_FILE) {
 			(void) printf (
 				"FILE: %s - %s -> %s\n",
-				mpart->name->str, http_multi_part_get_filename (mpart), mpart->saved_filename
+				http_multi_part_name_text (mpart), http_multi_part_get_filename (mpart), mpart->saved_filename
 			);
 		}
 
 		else if (mpart->type == MULTI_PART_TYPE_VALUE) {
 			(void) printf (
 				"VALUE: %s - %s\n",
-				mpart->name->str, http_multi_part_get_value (mpart)
+				http_multi_part_name_text (mpart), http_multi_part_get_value (mpart)
 			);
 		}
 	}

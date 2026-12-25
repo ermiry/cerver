@@ -683,6 +683,15 @@ CERVER_HIDDEN bool is_multipart (const char *content);
 
 /**
  * @internal
+ * @brief Gets the name of a part as a text that can be printed.
+ *
+ * @param[in] mpart the part
+ * @return its name, or "NULL" when it arrived without one
+ */
+CERVER_HIDDEN const char *http_multi_part_name_text (const MultiPart *mpart);
+
+/**
+ * @internal
  * @brief Creates the pool of the multi-parts that every HTTP cerver of the process shares, with
  * #CERVER_HTTP_MULTI_PARTS_POOL_INIT multi-parts.
  *
