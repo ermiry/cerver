@@ -24,6 +24,7 @@
 #include "cerver/auth/auth.h"
 #include "cerver/auth/hold.h"
 #include "cerver/client/client.h"
+#include "cerver/client/internal.h"
 #include "cerver/connection/connection.h"
 #include "cerver/connection/data.h"
 #include "cerver/connection/end.h"
@@ -758,9 +759,8 @@ static CerverHandlerError cerver_client_packet_handler (
 			// the player of the client leaves its lobby
 			game_connection_end (packet->cerver, packet->client, packet->connection);
 
-			switch (client_remove_connection_with_sock_fd (
-				packet->cerver,
-				packet->client, packet->connection->socket->sock_fd
+			switch (client_remove_connection (
+				packet->cerver, packet->client, packet->connection
 			)) {
 				case CLIENT_CONNECTIONS_STATUS_DROPPED:
 					error = CERVER_HANDLER_ERROR_DROPPED;
@@ -1835,9 +1835,7 @@ void cerver_receive_handle_failed (CerverReceive *cr) {
 		if (cr->socket->sock_fd > -1) {
 			switch (cr->type) {
 				case RECEIVE_TYPE_NORMAL: {
-					(void) client_remove_connection_with_sock_fd (
-						cr->cerver, cr->client, cr->socket->sock_fd
-					);
+					(void) client_remove_connection (cr->cerver, cr->client, cr->connection);
 				} break;
 
 				case RECEIVE_TYPE_ON_HOLD: {
@@ -2185,9 +2183,7 @@ static void *cerver_receive_threads (void *cerver_receive_ptr) {
 		// the player of the client leaves its lobby
 		game_connection_end (cr->cerver, cr->client, cr->connection);
 
-		client_remove_connection_with_sock_fd (
-			cr->cerver, cr->client, cr->socket->sock_fd
-		);
+		(void) client_remove_connection (cr->cerver, cr->client, cr->connection);
 	}
 
 	cerver_receive_delete (cr);
@@ -2220,9 +2216,7 @@ static void cerver_receive_threads_reject (void *cerver_receive_ptr) {
 	CERVER_STATS_ADD (cr->cerver->stats->total_rejected_connections, 1);
 
 	if (cr->socket->sock_fd > -1) {
-		client_remove_connection_with_sock_fd (
-			cr->cerver, cr->client, cr->socket->sock_fd
-		);
+		(void) client_remove_connection (cr->cerver, cr->client, cr->connection);
 	}
 
 	cerver_receive_delete (cr);
