@@ -53,23 +53,27 @@ jobs:
           path: ./autobahn-reports/
           retention-days: 7
 
-  autobahn-secure:
-    name: Cerver WebSocket conformance over TLS
+  autobahn-transports:
+    name: Cerver WebSocket conformance over TLS and HTTP/2
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [secure, http2]
     steps:
       - name: Checkout
         uses: actions/checkout@v6
 
       - name: Autobahn
         env:
-          MODES: secure
+          MODES: ${{ matrix.mode }}
         run: bash test/autobahn/run.sh
 
       - name: Upload reports
         if: failure()
         uses: actions/upload-artifact@v7
         with:
-          name: autobahn-reports-secure
+          name: autobahn-reports-${{ matrix.mode }}
           path: ./autobahn-reports/
           retention-days: 7
 
@@ -265,7 +269,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [request, lenient, pipeline, loop, secure, stream, multipart, llhttp, parts, url, json, number, writer, scan, jwt, jwk, differential, hash, differential-hash, base64, differential-base64, inflate, deflate, gzip, differential-deflate, tree, receive, packet, client, file, datagram, address, serializer, game, frame, handshake, output, hpack, http2, nghttp2]
+        target: [request, lenient, pipeline, loop, secure, stream, multipart, llhttp, parts, url, json, number, writer, scan, jwt, jwk, differential, hash, differential-hash, base64, differential-base64, inflate, deflate, gzip, differential-deflate, tree, receive, packet, client, file, datagram, address, serializer, game, frame, handshake, output, hpack, http2, priority, nghttp2]
     steps:
       - name: Checkout
         uses: actions/checkout@v6

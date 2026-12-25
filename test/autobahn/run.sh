@@ -16,6 +16,7 @@ FUZZER_LIMITS=(${FUZZER_LIMITS:-})
 AUTOBAHN_PORT=9001
 SERVER=${SERVER:-cerver-autobahn-server}
 FUZZER=${FUZZER:-cerver-autobahn-fuzzer}
+BRIDGE=${BRIDGE:-cerver-autobahn-bridge}
 
 TAG=test
 if [ -n "$SANITIZER" ]; then
@@ -39,7 +40,7 @@ RUN_FLAGS=(
 )
 
 cleanup () {
-	$DOCKER rm -f "$SERVER" "$FUZZER" > /dev/null 2>&1
+	$DOCKER rm -f "$SERVER" "$FUZZER" "$BRIDGE" > /dev/null 2>&1
 	$DOCKER network rm "$NETWORK" > /dev/null 2>&1
 }
 
@@ -66,12 +67,12 @@ fuzzer_report () {
 # the fuzzingclient against the server of cerver: its mode (server, or secure for the one with TLS), its
 # configuration, and the variables of its server
 run_fuzzingclient () {
-	local mode=$1 config=$2
-	shift 2
+	local mode=$1 config=$2 alias=$3
+	shift 3
 
 	echo "Autobahn fuzzingclient against the $mode server of cerver with $BACKEND..."
 
-	$DOCKER run -d --name "$SERVER" --network-alias cerver "${RUN_FLAGS[@]}" "$@" \
+	$DOCKER run -d --name "$SERVER" --network-alias "$alias" "${RUN_FLAGS[@]}" "$@" \
 		-e CERVER_TEST_ADDRESS=0.0.0.0 -e CERVER_TEST_BACKEND="$BACKEND" \
 		-w /opt/cerver/test/web \
 		"$IMAGE" ../bin/web/autobahn > /dev/null || return 1
@@ -103,12 +104,28 @@ run_fuzzingclient () {
 }
 
 run_server () {
-	run_fuzzingclient server fuzzingclient.json
+	run_fuzzingclient server fuzzingclient.json cerver
 }
 
 # the same cases over TLS (wss): the server has the certificate of the tests, that the fuzzingclient does not check
 run_secure () {
-	run_fuzzingclient secure fuzzingclient-secure.json -e CERVER_TEST_TLS=1
+	run_fuzzingclient secure fuzzingclient-secure.json cerver -e CERVER_TEST_TLS=1
+}
+
+# the same cases over HTTP/2: the fuzzingclient connects to the bridge, that opens a stream for each connection
+run_http2 () {
+	$DOCKER run -d --name "$BRIDGE" --network "$NETWORK" --network-alias cerver \
+		"$IMAGE" python3 test/autobahn/bridge.py --server cerver-http2 > /dev/null || return 1
+
+	wait_listening "$BRIDGE" || { $DOCKER logs "$BRIDGE" | tail -n 64; return 1; }
+
+	run_fuzzingclient http2 fuzzingclient-http2.json cerver-http2 -e CERVER_TEST_HTTP2=1
+	local result=$?
+
+	$DOCKER logs "$BRIDGE" > "$REPORTS/http2-bridge.log" 2>&1
+	$DOCKER rm -f "$BRIDGE" > /dev/null
+
+	return "$result"
 }
 
 run_client () {
