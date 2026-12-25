@@ -65,6 +65,7 @@ static void http_connection_resume (HttpConnection *connection);
 static void http_connection_continue (HttpConnection *connection);
 static void http_connection_submit (HttpConnection *connection, const HttpConnectionJob job);
 static bool http_connection_output_send (HttpConnection *connection);
+static void http_connection_output_continue (HttpConnection *connection);
 static void http_connection_output_fail (HttpConnection *connection, const int error);
 static void http_connection_multiplexed_settle (HttpConnection *connection);
 static int http_connection_output_error (const HttpConnection *connection);
@@ -1334,7 +1335,8 @@ static void http_connection_settle (
 			);
 		}
 
-		(void) http_connection_output_send (connection);
+		// an output with only empty parts has no operation whose end would go on
+		http_connection_output_continue (connection);
 	}
 
 	else {
@@ -1668,7 +1670,7 @@ void http_connection_output_given (EventNode *node) {
 
 		http_connection_output_deadline (connection);
 
-		(void) http_connection_output_send (connection);
+		http_connection_output_continue (connection);
 	}
 
 }
