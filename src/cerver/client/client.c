@@ -848,6 +848,14 @@ u8 client_connection_drop (
 
 }
 
+void client_set_dropped (Client *client) {
+
+	(void) pthread_mutex_lock (client->connections->mutex);
+	client->drop_client = true;
+	(void) pthread_mutex_unlock (client->connections->mutex);
+
+}
+
 // what a thread finds when it takes its connection out of the client
 typedef struct ClientConnectionTaken {
 
@@ -940,11 +948,15 @@ void client_connection_give_back (
 	Cerver *cerver, Client *client, Connection *connection
 ) {
 
+	// the thread of a connection that is ending can have checked the player before it joined again
+	game_connection_reject (cerver, client, connection);
+
 	const ClientConnectionTaken result = client_connection_take_from_cerver (cerver, client, connection);
 	if (result.taken) {
 		game_cerver_lock (cerver);
 		connection->client = NULL;
 		connection->lobby = NULL;
+		connection->leaving = false;
 		game_cerver_unlock (cerver);
 	}
 
@@ -991,7 +1003,8 @@ bool client_disconnect_request (
 // the client is the one that the map has for the sock fd that the connection had,
 // and the socket tells the connection from a new one with the same address
 void client_remove_closed_connection (
-	Cerver *cerver, Client *client, Connection *connection, const Socket *socket, const i32 sock_fd
+	Cerver *cerver, Client *client, Connection *connection, const Socket *socket, const i32 sock_fd,
+	const bool handled
 ) {
 
 	bool closed = false;
@@ -1007,7 +1020,8 @@ void client_remove_closed_connection (
 		(void) connection_remove_sock_fd_from_cerver (cerver, connection, sock_fd);
 
 		// the player of the client leaves its lobby
-		game_connection_end (cerver, client, connection);
+		if (handled) game_connection_end (cerver, client, connection);
+		else game_connection_reject (cerver, client, connection);
 
 		(void) client_remove_connection (cerver, client, connection);
 	}
@@ -1040,6 +1054,19 @@ static void client_start_remove (const ClientStart *start) {
 
 }
 
+// the threads of the connections that remain can have checked the player before it joined again
+// the client is alive while it has the start
+static void client_start_player_end (Cerver *cerver, const Client *client) {
+
+	game_cerver_lock (cerver);
+	const bool ending = player_client_is_ending (client);
+	game_cerver_unlock (cerver);
+
+	// only once: without connections its player could join again, until the client is marked as ending
+	if (ending) (void) game_client_leave (cerver, client);
+
+}
+
 // the connection is of the application, that can have deleted it: only the sock fd that it had is used
 static void client_start_release (const ClientStart *start, const i32 sock_fd) {
 
@@ -1051,6 +1078,8 @@ static void client_start_release (const ClientStart *start, const i32 sock_fd) {
 
 		(void) htab_remove (cerver->client_sock_fd_map, &sock_fd, sizeof (i32));
 	}
+
+	client_start_player_end (cerver, client);
 
 	(void) pthread_mutex_lock (client->connections->mutex);
 

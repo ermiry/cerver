@@ -174,10 +174,13 @@ CERVER_HIDDEN bool client_disconnect_request (
  * @param[in] connection the connection, it can be a deleted one
  * @param[in] socket the socket that was received, with a reference
  * @param[in] sock_fd the fd that the socket had
+ * @param[in] handled if its handler received from it: the player of the client leaves its lobby with it. If not, the
+ * player stays while the client has another connection
  */
 CERVER_HIDDEN void client_remove_closed_connection (
 	struct _Cerver *cerver, Client *client, Connection *connection,
-	const struct _Socket *socket, const i32 sock_fd
+	const struct _Socket *socket, const i32 sock_fd,
+	const bool handled
 );
 
 /**
@@ -388,6 +391,14 @@ CERVER_HIDDEN ReceiveError client_receive_data (
  * @retval 1 it could not be registered, or the poll is full
  */
 CERVER_HIDDEN u8 client_register_to_cerver_reserved (struct _Cerver *cerver, Client *client);
+
+/**
+ * @internal
+ * @brief The client is ending: it does not get another player, not even with its other connections.
+ *
+ * @param[in,out] client the client
+ */
+CERVER_HIDDEN void client_set_dropped (Client *client);
 
 #ifdef __cplusplus
 }

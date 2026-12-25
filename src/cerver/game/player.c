@@ -14,6 +14,7 @@
 #include "cerver/game/game.h"
 #include "cerver/game/lobby.h"
 #include "cerver/game/player.h"
+#include "cerver/game/internal.h"
 
 #include "cerver/utils/log.h"
 #include "cerver/utils/utils.h"
@@ -153,7 +154,7 @@ static void player_connections_set_lobby (const Player *player, Lobby *current, 
 
 // a client that is ending, or whose connections are all ending, would be deleted with its new player
 // the client of an application can have no connections
-static bool player_client_is_ending (const Client *client) {
+bool player_client_is_ending (const Client *client) {
 
 	(void) pthread_mutex_lock (client->connections->mutex);
 
