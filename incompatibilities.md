@@ -3,6 +3,27 @@
 The changes of each version that can break code, binaries or peers built with the version before it, the newest first.
 Unlike `CHANGELOG.md`, which only has the current version, every entry stays here.
 
+## 3.0b-26 (from 3.0b-25)
+
+HTTP/2 in the HTTP client (L7c of the roadmap), in clear text with prior knowledge: many requests at once in each
+connection. A client only speaks it when it is asked to, so one that does not call `cerver_http_client_set_http2 ()`
+keeps HTTP/1.1. `libcerver.so` only adds symbols. What changes for code of the 3.0b-25:
+
+- **New, off by default: HTTP/2 in a client.** `cerver_http_client_set_http2 ()` with
+  `CERVER_HTTP_CLIENT_HTTP2_PRIOR_KNOWLEDGE`, before the first request of the client, and
+  `cerver_http_client_response_protocol ()` tells what a request was sent with. A server that does not speak HTTP/2
+  fails every request: the client does not go back to HTTP/1.1. There is no HTTP/2 over TLS in the client.
+- **`CERVER_HTTP_CLIENT_ERROR_REFUSED` (11) is a new value of `CerverHttpClientError`,** only for HTTP/2: the server
+  said that it did not process the request, so it is safe to send it again. A `switch` over every error needs its case.
+- **A request that its server did not process is sent again by the client,** in the time that it has: up to 3 times
+  when it was refused or when its connection processed nothing, and up to 128 in total. One whose connection ended
+  without a GOAWAY frame, after it was sent, fails with `CERVER_HTTP_CLIENT_ERROR_RECEIVE` and is never sent again,
+  whatever its method; HTTP/1.1 still sends once more a request that found closed a connection that was kept.
+- **The limit of `cerver_http_client_set_max_connections ()` counts connections, not requests:** with HTTP/2 each one
+  carries up to what its server takes, 128 at most, and the requests wait only when all of them are full. After a
+  server ends a connection with requests that it did not process, the next ones start with fewer requests.
+- **`cerver_http_client_get_reused ()` also counts, in HTTP/2,** the requests of a connection that already served others.
+
 ## 3.0b-25 (from 3.0b-24)
 
 - **New: the priorities of HTTP/2** (RFC 9218). The responses of a connection are sent by their urgency, with the
