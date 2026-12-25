@@ -69,6 +69,9 @@
 // a poll () of the maintenance that waits forever
 #define CERVER_TLS_WAIT_FOREVER				(-1)
 
+// wakes up the maintenance only for the time of the OCSP answers: a reload and the stop add 1 to its eventfd
+#define CERVER_TLS_WAKE_OCSP				((u64) 1 << 32)
+
 // the fds of the maintenance: its eventfd, and the one of inotify when it watches the files
 #define CERVER_TLS_MAINTENANCE_FDS			2
 #define CERVER_TLS_MAINTENANCE_WAKE_FDS		1
@@ -440,16 +443,45 @@ static CryptoTlsContext *cerver_tls_context_build (const Cerver *cerver, CerverT
 
 }
 
-// asks for the OCSP answers of a context, it can take the seconds of the responder
-// returns the seconds until the next time, 0 when there is none
-static time_t cerver_tls_ocsp_refresh (CerverTls *tls, CryptoTlsContext *context) {
+// asks for the OCSP answers of a context, it can take the seconds of the responder; the next time is the one of the
+// current context: another one that a reload replaced meanwhile does not move it
+static void cerver_tls_ocsp_refresh (CerverTls *tls, CryptoTlsContext *context) {
 
 	time_t next = 0;
 	const u8 result = cerver_crypto_provider_tls_context_refresh_ocsp (context, &next);
+
+	(void) pthread_mutex_lock (&tls->mutex);
+
+	if (tls->context == context) {
+		tls->ocsp_at = next ? (time (NULL) + next) : 0;
+
+		// the maintenance waits again, until the new time
+		const u64 wake = CERVER_TLS_WAKE_OCSP;
+		if (tls->wake_fd >= 0) (void) !write (tls->wake_fd, &wake, sizeof (wake));
+	}
+
+	(void) pthread_mutex_unlock (&tls->mutex);
+
 	if (!result) tls_counter_add (&tls->counters.stats.ocsp_refreshes, 1);
 	else if (result == 1) tls_counter_add (&tls->counters.stats.ocsp_failures, 1);
 
-	return next;
+}
+
+static time_t cerver_tls_ocsp_at_get (CerverTls *tls) {
+
+	(void) pthread_mutex_lock (&tls->mutex);
+	const time_t at = tls->ocsp_at;
+	(void) pthread_mutex_unlock (&tls->mutex);
+
+	return at;
+
+}
+
+static void cerver_tls_ocsp_at_set (CerverTls *tls, const time_t at) {
+
+	(void) pthread_mutex_lock (&tls->mutex);
+	tls->ocsp_at = at;
+	(void) pthread_mutex_unlock (&tls->mutex);
 
 }
 
@@ -478,7 +510,7 @@ static u8 cerver_tls_context_reload (Cerver *cerver, CerverTls *tls) {
 	CryptoTlsContext *context = cerver_tls_context_replace (cerver, tls);
 	if (context) {
 		// without the mutex: another reload does not wait for the responder
-		(void) cerver_tls_ocsp_refresh (tls, context);
+		if (tls->settings->ocsp_stapling) cerver_tls_ocsp_refresh (tls, context);
 		cerver_crypto_provider_tls_context_release (context);
 
 		cerver_log_success ("Cerver %s%s reloaded its certificates", cerver->info->name, tls->label);
@@ -741,7 +773,6 @@ typedef struct CerverTlsMaintenance {
 	int watch_fd;
 	bool reload_pending;
 	struct timespec reload_at;
-	time_t ocsp_at;
 
 } CerverTlsMaintenance;
 
@@ -767,8 +798,9 @@ static int cerver_tls_maintenance_timeout (const CerverTlsMaintenance *maintenan
 		waits = true;
 	}
 
-	if (maintenance->ocsp_at) {
-		const i64 ocsp = ((i64) (maintenance->ocsp_at - time (NULL))) * CERVER_TLS_MILLISECONDS_PER_SECOND;
+	const time_t ocsp_at = cerver_tls_ocsp_at_get (maintenance->tls);
+	if (ocsp_at) {
+		const i64 ocsp = ((i64) (ocsp_at - time (NULL))) * CERVER_TLS_MILLISECONDS_PER_SECOND;
 		if (!waits || (ocsp < timeout)) timeout = ocsp;
 		waits = true;
 	}
@@ -780,16 +812,13 @@ static int cerver_tls_maintenance_timeout (const CerverTlsMaintenance *maintenan
 
 }
 
-static void cerver_tls_maintenance_ocsp (CerverTlsMaintenance *maintenance) {
+static void cerver_tls_maintenance_ocsp (CerverTls *tls) {
 
-	CerverTls *tls = maintenance->tls;
+	// a reload that replaces the context meanwhile asks for its own answers, and sets their next time
+	cerver_tls_ocsp_at_set (tls, 0);
 
 	CryptoTlsContext *context = cerver_tls_context_get (tls);
-
-	const time_t next = cerver_tls_ocsp_refresh (tls, context);
-
-	maintenance->ocsp_at = next ? (time (NULL) + next) : 0;
-
+	cerver_tls_ocsp_refresh (tls, context);
 	cerver_crypto_provider_tls_context_release (context);
 
 }
@@ -811,9 +840,8 @@ static void cerver_tls_maintenance_due (CerverTlsMaintenance *maintenance) {
 		(void) cerver_tls_context_reload (maintenance->cerver, maintenance->tls);
 	}
 
-	if (maintenance->ocsp_at && (time (NULL) >= maintenance->ocsp_at)) {
-		cerver_tls_maintenance_ocsp (maintenance);
-	}
+	const time_t ocsp_at = cerver_tls_ocsp_at_get (maintenance->tls);
+	if (ocsp_at && (time (NULL) >= ocsp_at)) cerver_tls_maintenance_ocsp (maintenance->tls);
 
 }
 
@@ -826,7 +854,7 @@ static void cerver_tls_maintenance_events (CerverTlsMaintenance *maintenance, co
 		(void) !read (tls->wake_fd, &value, sizeof (value));
 
 		// a signal reloads at once
-		if (!__atomic_load_n (&tls->stopping, __ATOMIC_ACQUIRE)) {
+		if ((value % CERVER_TLS_WAKE_OCSP) && !__atomic_load_n (&tls->stopping, __ATOMIC_ACQUIRE)) {
 			(void) cerver_tls_context_reload (maintenance->cerver, tls);
 		}
 	}
@@ -884,7 +912,7 @@ static u8 cerver_tls_maintenance_start (Cerver *cerver, CerverTls *tls) {
 
 		// the first OCSP answer is asked for at once by the thread: a responder that does not answer never holds the
 		// start, and the first handshakes go without a staple
-		if (tls->settings->ocsp_stapling) maintenance->ocsp_at = time (NULL);
+		cerver_tls_ocsp_at_set (tls, tls->settings->ocsp_stapling ? time (NULL) : 0);
 
 		if (tls->reload_signal && !cerver_tls_signal_register (tls->wake_fd, tls->reload_signal)) {
 			cerver_log_warning ("Cerver %s%s TLS - the reload signal could not be set", cerver->info->name, tls->label);
@@ -918,8 +946,11 @@ static void cerver_tls_maintenance_stop (CerverTls *tls) {
 		if (tls->maintenance_running) (void) pthread_join (tls->maintenance, NULL);
 		tls->maintenance_running = false;
 
+		// a reload of the application can still end, and it wakes up the maintenance
+		(void) pthread_mutex_lock (&tls->mutex);
 		(void) close (tls->wake_fd);
 		tls->wake_fd = -1;
+		(void) pthread_mutex_unlock (&tls->mutex);
 	}
 
 }

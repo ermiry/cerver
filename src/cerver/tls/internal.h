@@ -350,6 +350,12 @@ typedef struct _CerverTls {
 	bool maintenance_running;
 	/** @internal @brief The eventfd that wakes the maintenance: a reload or the stop. */
 	int wake_fd;
+	/**
+	 * @internal
+	 * @brief When the OCSP answers of the current context are asked for again, in the seconds of the wall clock, 0
+	 * without them. Guarded by the mutex.
+	 */
+	time_t ocsp_at;
 	/** @internal @brief The maintenance must end; read and written with __atomic. */
 	bool stopping;
 

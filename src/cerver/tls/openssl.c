@@ -184,6 +184,8 @@ typedef struct CryptoTlsCertificate {
 	u8 *ocsp;
 	size_t ocsp_size;
 	time_t ocsp_next_update;
+	// when its answer is asked for again, 0 the first time; guarded by the mutex of its context
+	time_t ocsp_at;
 
 } CryptoTlsCertificate;
 
@@ -864,7 +866,9 @@ static bool crypto_tls_ocsp_verify (
 		ASN1_GENERALIZEDTIME *this_update = NULL;
 		ASN1_GENERALIZEDTIME *next = NULL;
 
-		retval = (OCSP_basic_verify (basic, chain, store, OCSP_TRUSTOTHER) > 0)
+		// the issuer is trusted by itself, also when it is not a root: it can sign with a certificate of its own
+		// for its answers (RFC 6960 section 4.2.2.2)
+		retval = (OCSP_basic_verify (basic, chain, store, OCSP_TRUSTOTHER | OCSP_PARTIAL_CHAIN) > 0)
 			&& OCSP_resp_find_status (basic, id, &status, &reason, &revoked, &this_update, &next)
 			&& (status == V_OCSP_CERTSTATUS_GOOD)
 			&& OCSP_check_validity (this_update, next, CRYPTO_TLS_OCSP_SLACK_SECONDS, -1);
@@ -960,6 +964,45 @@ static time_t crypto_tls_ocsp_renew_seconds (
 
 }
 
+// a certificate without its issuer or without a responder is never asked for: it has no answer to wait for
+static bool crypto_tls_ocsp_has_responder (const CryptoTlsContext *context, const CryptoTlsCertificate *certificate) {
+
+	char *url = certificate->issuer ? crypto_tls_ocsp_url (context, certificate->leaf) : NULL;
+	const bool has_responder = (url != NULL);
+	free (url);
+
+	return has_responder;
+
+}
+
+// asks for the answer of a certificate only when its time came, so one that fails does not ask again for the others
+// returns the seconds until its answer is asked for again
+static time_t crypto_tls_ocsp_refresh_due (
+	CryptoTlsContext *context, CryptoTlsCertificate *certificate, const time_t now, u8 *result
+) {
+
+	(void) pthread_mutex_lock (&context->mutex);
+	time_t seconds = certificate->ocsp_at - now;
+	(void) pthread_mutex_unlock (&context->mutex);
+
+	if (seconds <= 0) {
+		const bool refreshed = crypto_tls_ocsp_refresh_certificate (context, certificate);
+
+		seconds = refreshed ?
+			crypto_tls_ocsp_renew_seconds (context, certificate, now) : CRYPTO_TLS_OCSP_RETRY_SECONDS;
+
+		(void) pthread_mutex_lock (&context->mutex);
+		certificate->ocsp_at = now + seconds;
+		(void) pthread_mutex_unlock (&context->mutex);
+
+		if (!refreshed) *result = 1;
+		else if (*result == CRYPTO_TLS_OCSP_NOT_STAPLED) *result = 0;
+	}
+
+	return seconds;
+
+}
+
 u8 cerver_crypto_provider_tls_context_refresh_ocsp (
 	CryptoTlsContext *context, time_t *next_seconds
 ) {
@@ -968,20 +1011,17 @@ u8 cerver_crypto_provider_tls_context_refresh_ocsp (
 	*next_seconds = 0;
 
 	if (context && context->server && context->ocsp_stapling) {
-		retval = 0;
 		time_t next = 0;
 		const time_t now = time (NULL);
 
 		for (size_t index = 0; index < context->n_certificates; index++) {
 			CryptoTlsCertificate *certificate = &context->certificates[index];
 
-			const bool refreshed = crypto_tls_ocsp_refresh_certificate (context, certificate);
-			if (!refreshed) retval = 1;
+			if (crypto_tls_ocsp_has_responder (context, certificate)) {
+				const time_t seconds = crypto_tls_ocsp_refresh_due (context, certificate, now, &retval);
 
-			const time_t seconds = refreshed ?
-				crypto_tls_ocsp_renew_seconds (context, certificate, now) : CRYPTO_TLS_OCSP_RETRY_SECONDS;
-
-			if (!next || (seconds < next)) next = seconds;
+				if (!next || (seconds < next)) next = seconds;
+			}
 		}
 
 		*next_seconds = next;

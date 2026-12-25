@@ -82,7 +82,7 @@ typedef enum CryptoTlsResult {
  * @param[in] error_size the size of error
  * @return the context with one reference, NULL on an error
  */
-CERVER_HIDDEN CryptoTlsContext *cerver_crypto_provider_tls_context_create (
+CERVER_PRIVATE CryptoTlsContext *cerver_crypto_provider_tls_context_create (
 	const TlsSettings *settings, const bool server, const bool web,
 	char *error, const size_t error_size
 );
@@ -102,7 +102,7 @@ CERVER_HIDDEN CryptoTlsContext *cerver_crypto_provider_tls_context_reference (Cr
  *
  * @param[in] context the context, it can be NULL
  */
-CERVER_HIDDEN void cerver_crypto_provider_tls_context_release (CryptoTlsContext *context);
+CERVER_PRIVATE void cerver_crypto_provider_tls_context_release (CryptoTlsContext *context);
 
 /**
  * @internal
@@ -125,16 +125,16 @@ CERVER_HIDDEN i64 cerver_crypto_provider_tls_context_expiry_seconds (const Crypt
 
 /**
  * @internal
- * @brief Asks the OCSP responder for the status of each certificate of a context that staples, and keeps the
- * answers that verified.
+ * @brief Asks the OCSP responder for the status of each certificate of a context that staples and whose time came, and
+ * keeps the answers that verified. A certificate without a responder is never asked for.
  *
  * @param[in,out] context the context of a cerver
- * @param[out] next_seconds the seconds until the next refresh
- * @retval 0 every answer was refreshed
+ * @param[out] next_seconds the seconds until the next refresh, 0 when there is none
+ * @retval 0 every answer that was asked for was refreshed
  * @retval 1 at least one failed (the previous answer stays while it is valid)
- * @retval 2 the context does not staple
+ * @retval 2 nothing was asked for: the context does not staple, or no answer is due
  */
-CERVER_HIDDEN u8 cerver_crypto_provider_tls_context_refresh_ocsp (
+CERVER_PRIVATE u8 cerver_crypto_provider_tls_context_refresh_ocsp (
 	CryptoTlsContext *context, time_t *next_seconds
 );
 
