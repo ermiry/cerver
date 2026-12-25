@@ -562,7 +562,7 @@ static void http_client_request_error (
 #pragma region response
 
 // makes room for more bytes in a buffer of a response, with their end; false without memory
-static bool http_client_buffer_reserve (char **buffer, size_t *capacity, const size_t needed) {
+bool http_client_buffer_reserve (char **buffer, size_t *capacity, const size_t needed) {
 
 	bool reserved = true;
 
@@ -585,7 +585,7 @@ static bool http_client_buffer_reserve (char **buffer, size_t *capacity, const s
 
 }
 
-static bool http_client_response_body_add (
+bool http_client_response_body_add (
 	CerverHttpClientRequest *request, const char *piece, const size_t length
 ) {
 

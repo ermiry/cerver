@@ -24,6 +24,11 @@
 
 #include "cerver/http/clients/client.h"
 #include "cerver/http/core/http.h"
+#include "cerver/http/http2/frame.h"
+#include "cerver/http/http2/headers.h"
+#include "cerver/http/http2/hpack.h"
+#include "cerver/http/http2/internal.h"
+#include "cerver/http/http2/stream.h"
 #include "cerver/http/parser/parser.h"
 #include "cerver/http/requests/method.h"
 
@@ -111,6 +116,214 @@ typedef struct HttpClientDnsEntry {
 /** @internal @brief A connection of a client, see struct HttpClientConnection. */
 typedef struct HttpClientConnection HttpClientConnection;
 
+/** @internal @brief The streams that a connection has at once, whatever its server takes. */
+#define HTTP_CLIENT_SESSION_STREAMS				(1 << 7)
+/** @internal @brief The window of each stream, from its start; never under the default one of HTTP/2. */
+#define HTTP_CLIENT_SESSION_STREAM_WINDOW		(1 << 20)
+/** @internal @brief The window of a connection. */
+#define HTTP_CLIENT_SESSION_WINDOW				(1 << 22)
+/** @internal @brief The bytes of a header block that arrives in many frames, at most. */
+#define HTTP_CLIENT_SESSION_BLOCK_SIZE			(1 << 17)
+/** @internal @brief The bytes of the frames that wait before more DATA is not written. */
+#define HTTP_CLIENT_SESSION_OUTPUT_LIMIT		HTTP2_OUTPUT_CARRIER_LIMIT
+/** @internal @brief The informational responses that a stream has before they count as control frames. */
+#define HTTP_CLIENT_SESSION_INFORMATIONAL		2
+
+typedef struct HttpClientSession HttpClientSession;
+
+/**
+ * @internal
+ * @brief How the stream of a request ended.
+ *
+ * @since 3.0b-26
+ */
+typedef enum HttpClientStreamEnd {
+
+	/** @internal @brief It goes on. */
+	HTTP_CLIENT_STREAM_END_NONE			= 0,
+	/** @internal @brief Its response is complete. */
+	HTTP_CLIENT_STREAM_END_DONE			= 1,
+	/** @internal @brief Its response has the error. */
+	HTTP_CLIENT_STREAM_END_FAILED		= 2,
+	/** @internal @brief Its server refused it without processing it: it can be sent again after a while. */
+	HTTP_CLIENT_STREAM_END_REFUSED		= 3,
+	/** @internal @brief Its server did not process it: it can be sent again at once. */
+	HTTP_CLIENT_STREAM_END_UNPROCESSED	= 4
+
+} HttpClientStreamEnd;
+
+/**
+ * @internal
+ * @brief The stream of a request in an HTTP/2 connection. An active one is one that its server did not end.
+ *
+ * @since 3.0b-26
+ */
+typedef struct HttpClientStream {
+
+	/** @internal @brief The session that has it, active or ended; NULL without one. */
+	HttpClientSession *session;
+	/** @internal @brief Its id, 0 before its HEADERS frame is written. */
+	u32 id;
+	/** @internal @brief How it ended. */
+	HttpClientStreamEnd end;
+
+	/** @internal @brief Its HEADERS frame was in bytes that the backend took: its server can have processed it. */
+	bool delivered;
+	/** @internal @brief Its server started to answer it, also with an informational response. */
+	bool answered;
+
+	/** @internal @brief The bytes of DATA that its server takes. */
+	i64 send_window;
+	/** @internal @brief The bytes of the body of the request that are in frames. */
+	size_t framed;
+
+	/** @internal @brief The bytes of DATA that its server can send. */
+	i64 receive_window;
+	/** @internal @brief The bytes that arrived and that no WINDOW_UPDATE gave back. */
+	size_t unacknowledged;
+	/** @internal @brief The bytes of the body of the response that arrived. */
+	u64 received;
+
+	/** @internal @brief The checks of the head that is being read. */
+	Http2ResponseFields fields;
+	/** @internal @brief The error of the block that is being read. */
+	CerverHttpClientError block_error;
+	/** @internal @brief The informational responses that arrived. */
+	unsigned int n_informational;
+
+	/** @internal @brief The bytes that its session had received when it was assigned. */
+	u64 mark;
+
+	/** @internal @brief The next one of its list. */
+	struct _CerverHttpClientRequest *next;
+	/** @internal @brief The previous one of its list. */
+	struct _CerverHttpClientRequest *previous;
+
+} HttpClientStream;
+
+/**
+ * @internal
+ * @brief A list of the requests of a session.
+ *
+ * @since 3.0b-26
+ */
+typedef struct HttpClientStreams {
+
+	/** @internal @brief The first one. */
+	struct _CerverHttpClientRequest *first;
+	/** @internal @brief The last one. */
+	struct _CerverHttpClientRequest *last;
+	/** @internal @brief How many. */
+	unsigned int count;
+
+} HttpClientStreams;
+
+/**
+ * @internal
+ * @brief Bytes that grow.
+ *
+ * @since 3.0b-26
+ */
+typedef struct HttpClientBytes {
+
+	/** @internal @brief The bytes. */
+	u8 *bytes;
+	/** @internal @brief The ones that are used. */
+	size_t length;
+	/** @internal @brief The ones that it has. */
+	size_t capacity;
+
+} HttpClientBytes;
+
+/**
+ * @internal
+ * @brief The HTTP/2 of a connection of a client: it takes the bytes that arrive, gives the ones to send, and leaves
+ * in #ended each request whose stream ended. It knows nothing of sockets, loops or other connections.
+ *
+ * @since 3.0b-26
+ */
+struct HttpClientSession {
+
+	/** @internal @brief The parser of the frames. */
+	Http2FrameParser parser;
+	/** @internal @brief The table of the headers that arrive. */
+	Http2HpackDecoder *decoder;
+	/** @internal @brief The table of the headers that are sent. */
+	Http2HpackEncoder *encoder;
+	/** @internal @brief The counts of what its server sends without need. */
+	Http2Abuse abuse;
+	/** @internal @brief The milliseconds of the loop, of the last call that has them. */
+	u64 now;
+
+	/** @internal @brief The requests whose streams are active. */
+	HttpClientStreams streams;
+	/** @internal @brief The requests whose streams ended, until they are taken. */
+	HttpClientStreams ended;
+	/** @internal @brief The id of the next stream. */
+	u32 next_stream_id;
+
+	/** @internal @brief The streams that its server takes, never more than #HTTP_CLIENT_SESSION_STREAMS. */
+	u32 max_streams;
+	/** @internal @brief The window that its server gives to each new stream. */
+	u32 peer_initial_window_size;
+	/** @internal @brief The largest frame that its server takes. */
+	u32 peer_max_frame_size;
+	/** @internal @brief The largest header list that its server takes. */
+	u32 peer_max_header_list_size;
+
+	/** @internal @brief The bytes of DATA that its server takes. */
+	i64 send_window;
+	/** @internal @brief The bytes of DATA that its server can send. */
+	i64 receive_window;
+	/** @internal @brief The bytes that arrived and that no WINDOW_UPDATE gave back. */
+	size_t unacknowledged;
+
+	/** @internal @brief The header block that did not end. */
+	HttpClientBytes block;
+	/** @internal @brief The stream of the block, 0 without one. */
+	u32 block_stream_id;
+	/** @internal @brief The block ends its stream. */
+	bool block_ends;
+
+	/** @internal @brief The header blocks that can still arrive for streams that were cancelled. */
+	u64 late_blocks;
+	/** @internal @brief The bytes of DATA that can still arrive for them. */
+	u64 late_data;
+	/** @internal @brief The empty DATA frames that can still end them. */
+	u64 late_ends;
+	/** @internal @brief The RST_STREAM frames that do not count: one for each stream. */
+	u64 free_resets;
+
+	/** @internal @brief The bytes that the backend has: they do not change until all of them were sent. */
+	HttpClientBytes sending;
+	/** @internal @brief The bytes of #sending that were sent. */
+	size_t sent;
+	/** @internal @brief The frames that go next. */
+	HttpClientBytes waiting;
+	/** @internal @brief Every byte that was written. */
+	u64 n_written;
+	/** @internal @brief Every byte that was sent. */
+	u64 n_sent;
+	/** @internal @brief Every byte that arrived. */
+	u64 n_received;
+
+	/** @internal @brief The SETTINGS of its server arrived. */
+	bool settings_received;
+	/** @internal @brief Its server took the SETTINGS of the client. */
+	bool settings_acknowledged;
+	/** @internal @brief It takes no more requests: a GOAWAY arrived, or no ids are left. */
+	bool draining;
+	/** @internal @brief A GOAWAY arrived. */
+	bool goaway;
+	/** @internal @brief The last stream of the last GOAWAY. */
+	u32 goaway_last_id;
+	/** @internal @brief It ended, by an error of its server or without memory: only its last frames are left. */
+	bool failed;
+	/** @internal @brief The error that it ended with. */
+	Http2Error error;
+
+};
+
 /**
  * @internal
  * @brief A destination of the requests of a loop of a client with a limit of connections
@@ -138,6 +351,13 @@ typedef struct HttpClientDestination {
 	struct _CerverHttpClientRequest *first;
 	/** @internal @brief The request that waited last, NULL without one. */
 	struct _CerverHttpClientRequest *last;
+	/**
+	 * @internal
+	 * @brief The last one that went back to its place between the ones that wait, NULL without one.
+	 *
+	 * @since 3.0b-26
+	 */
+	struct _CerverHttpClientRequest *back;
 	/** @internal @brief The requests that wait. */
 	unsigned int n_waiting;
 	/**
@@ -146,10 +366,47 @@ typedef struct HttpClientDestination {
 	 * destination is not released until it ends.
 	 */
 	bool waking;
+	/**
+	 * @internal
+	 * @brief Its connections that speak HTTP/2.
+	 *
+	 * @since 3.0b-26
+	 */
+	HttpClientConnection *sessions;
+	/**
+	 * @internal
+	 * @brief The connections of HTTP/2 that are being opened, until the SETTINGS of their server arrive.
+	 *
+	 * @since 3.0b-26
+	 */
+	unsigned int n_starting;
+	/**
+	 * @internal
+	 * @brief Its server sent its SETTINGS once: #known_streams has a value.
+	 *
+	 * @since 3.0b-26
+	 */
+	bool streams_known;
+	/**
+	 * @internal
+	 * @brief The streams that a connection of it took the last time, 0 for a server that takes none.
+	 *
+	 * @since 3.0b-26
+	 */
+	u32 known_streams;
+
 	/** @internal @brief The next destination of its pool. */
 	struct HttpClientDestination *next;
 
 } HttpClientDestination;
+
+/**
+ * @internal
+ * @brief The times that a request is sent again at most, whatever its servers say.
+ *
+ * @since 3.0b-26
+ */
+#define HTTP_CLIENT_REPEATS						128
 
 /**
  * @internal
@@ -190,6 +447,21 @@ typedef struct HttpClientPool {
 	 * @since 3.0b-19
 	 */
 	HttpClientDestination *destinations;
+
+	/**
+	 * @internal
+	 * @brief The connections of HTTP/2 that something happened to: they are settled when the call of the loop ends.
+	 *
+	 * @since 3.0b-26
+	 */
+	HttpClientConnection *dirty;
+	/**
+	 * @internal
+	 * @brief The requests of HTTP/2 that the loop took: each one has its number, that is its place when it waits.
+	 *
+	 * @since 3.0b-26
+	 */
+	u64 n_arrivals;
 	/**
 	 * @internal
 	 * @brief Whether the pool was given to its loop to be closed, a value of HttpClientPoolState; atomic: the
@@ -232,7 +504,14 @@ typedef enum HttpClientState {
 	 *
 	 * @since 3.0b-19
 	 */
-	HTTP_CLIENT_STATE_WAIT				= 6
+	HTTP_CLIENT_STATE_WAIT				= 6,
+	/**
+	 * @internal
+	 * @brief Its server refused it: it waits a moment to be sent again.
+	 *
+	 * @since 3.0b-26
+	 */
+	HTTP_CLIENT_STATE_PAUSE				= 7
 
 } HttpClientState;
 
@@ -246,6 +525,9 @@ struct _CerverHttpClientResponse {
 	CerverHttpClientError error;
 	/** @internal @brief The errno of the system call that failed, or the code of getaddrinfo (); 0 without one. */
 	int error_code;
+
+	/** @internal @brief The protocol of its request. */
+	CerverHttpClientProtocol protocol;
 
 	/** @internal @brief The parser of the response. */
 	CerverHttpParser parser;
@@ -390,10 +672,70 @@ struct _CerverHttpClientRequest {
 	 */
 	struct _CerverHttpClientRequest *previous_waiting;
 
+	/**
+	 * @internal
+	 * @brief Its stream, in an HTTP/2 connection.
+	 *
+	 * @since 3.0b-26
+	 */
+	HttpClientStream stream;
+	/**
+	 * @internal
+	 * @brief It has the mark of a connection that is being opened, see HttpClientDestination#n_starting.
+	 *
+	 * @since 3.0b-26
+	 */
+	bool starting;
+	/**
+	 * @internal
+	 * @brief The times that it was sent again because its server did not process it.
+	 *
+	 * @since 3.0b-26
+	 */
+	unsigned int n_repeats;
+	/**
+	 * @internal
+	 * @brief Its number between the requests of HTTP/2 of its loop, from 1; it keeps it when it is sent again.
+	 *
+	 * @since 3.0b-26
+	 */
+	u64 arrival;
+	/**
+	 * @internal
+	 * @brief The ones of #n_repeats after a server that refused it, or that processed nothing in its connection.
+	 *
+	 * @since 3.0b-26
+	 */
+	unsigned int n_refusals;
+
 	/** @internal @brief Its response. */
 	struct _CerverHttpClientResponse response;
 
 };
+
+/**
+ * @internal
+ * @brief The times of a connection that speaks HTTP/2: its timer has the first one.
+ *
+ * @since 3.0b-26
+ */
+typedef enum HttpClientDeadline {
+
+	/** @internal @brief The SETTINGS of its server, and its answer to the ones of the client. */
+	HTTP_CLIENT_DEADLINE_SETTINGS	= 0,
+	/** @internal @brief The answer to a PING, of a connection that can be dead. */
+	HTTP_CLIENT_DEADLINE_ANSWER		= 1,
+	/** @internal @brief What is left to read after it could not send. */
+	HTTP_CLIENT_DEADLINE_READ		= 2,
+	/** @internal @brief Its last frames. */
+	HTTP_CLIENT_DEADLINE_FLUSH		= 3,
+	/** @internal @brief The time that it is kept without requests. */
+	HTTP_CLIENT_DEADLINE_IDLE		= 4,
+
+	/** @internal @brief How many. */
+	HTTP_CLIENT_DEADLINES			= 5
+
+} HttpClientDeadline;
 
 /**
  * @internal
@@ -434,7 +776,42 @@ struct HttpClientConnection {
 	/** @internal @brief It is in the list of its pool. */
 	bool idle;
 
+	/**
+	 * @internal
+	 * @brief Its HTTP/2, NULL for HTTP/1.1 and before it connects. #next and #previous are then the ones of
+	 * HttpClientDestination#sessions.
+	 *
+	 * @since 3.0b-26
+	 */
+	HttpClientSession *session;
+	/** @internal @brief See HttpClientDestination#n_starting. @since 3.0b-26 */
+	bool starting;
+	/** @internal @brief It is in HttpClientPool#dirty. @since 3.0b-26 */
+	bool dirty;
+	/** @internal @brief The next one of HttpClientPool#dirty. @since 3.0b-26 */
+	HttpClientConnection *next_dirty;
+	/** @internal @brief Nothing arrived for a request whose time ended: it takes no more until something does. @since 3.0b-26 */
+	bool suspect;
+	/** @internal @brief It could not send: it only reads what its server already sent. @since 3.0b-26 */
+	bool mute;
+	/** @internal @brief The error of the send that failed. @since 3.0b-26 */
+	int mute_code;
+	/** @internal @brief Its socket ended, or its server does not answer: it is closed at once. @since 3.0b-26 */
+	bool over;
+	/** @internal @brief It is closed when its last frames were sent. @since 3.0b-26 */
+	bool flushing;
+	/** @internal @brief The milliseconds of the loop of each time, 0 without it. @since 3.0b-26 */
+	u64 deadlines[HTTP_CLIENT_DEADLINES];
+
 };
+
+/**
+ * @internal
+ * @brief The bit of _CerverHttpClient::http2 of a client that had a request: its protocol does not change anymore.
+ *
+ * @since 3.0b-26
+ */
+#define HTTP_CLIENT_HTTP2_FIXED					(1U << 8)
 
 /**
  * @internal
@@ -484,6 +861,13 @@ struct _CerverHttpClient {
 	unsigned int max_waiting;
 	/** @internal @brief The bytes that the body of a response has at most. */
 	size_t max_response_size;
+	/**
+	 * @internal
+	 * @brief How its connections use HTTP/2, with #HTTP_CLIENT_HTTP2_FIXED since its first request; atomic.
+	 *
+	 * @since 3.0b-26
+	 */
+	unsigned int http2;
 
 	/** @internal @brief The pools of its loops, each one in the position of its loop; atomic until it is set. */
 	HttpClientPool *pools;
@@ -574,15 +958,154 @@ CERVER_HIDDEN void http_client_request_free (struct _CerverHttpClientRequest *re
 
 /**
  * @internal
+ * @brief Makes room for more bytes in a buffer of a response, with their end.
+ *
+ * @return false without memory
+ */
+CERVER_HIDDEN bool http_client_buffer_reserve (char **buffer, size_t *capacity, const size_t needed);
+
+/**
+ * @internal
+ * @brief Adds a piece to the body of the response of a request.
+ *
+ * @return false when it does not fit or without memory, with the error in the response
+ */
+CERVER_HIDDEN bool http_client_response_body_add (
+	struct _CerverHttpClientRequest *request, const char *piece, const size_t length
+);
+
+/**
+ * @internal
+ * @brief Checks that a request can be sent in HTTP/2 to a server that takes header lists up to a size, before its
+ * header block starts: a block that fails in the middle ends its connection.
+ *
+ * The headers of a connection of HTTP/1.1, that are not sent, are also counted: a request that has them can be
+ * refused when it would fit, never the other way.
+ *
+ * @since 3.0b-26
+ */
+CERVER_HIDDEN bool http_client_request_is_encodable (
+	const struct _CerverHttpClientRequest *request, const size_t max_list_size
+);
+
+/**
+ * @internal
+ * @brief Writes the header block of a request in an encoder.
+ *
+ * @return 0 on success, 1 without memory: the encoder can not be used anymore
+ * @since 3.0b-26
+ */
+CERVER_HIDDEN u8 http_client_request_encode (
+	const struct _CerverHttpClientRequest *request, Http2HpackEncoder *encoder
+);
+
+/**
+ * @defgroup http_clients_session Session
+ * @internal
+ * @brief The HTTP/2 of a connection (stream.c). Only the thread of its loop uses it.
+ * @{
+ */
+
+/** @internal @brief Creates a session with its first frames written, NULL without memory. @since 3.0b-26 */
+CERVER_PRIVATE HttpClientSession *http_client_session_create (const u64 now);
+
+/** @internal @brief Releases a session that has no requests. @since 3.0b-26 */
+CERVER_PRIVATE void http_client_session_delete (HttpClientSession *session);
+
+/**
+ * @internal
+ * @brief Returns the requests that a session takes now: only one before the SETTINGS of its server.
+ *
+ * @since 3.0b-26
+ */
+CERVER_PRIVATE unsigned int http_client_session_room (const HttpClientSession *session);
+
+/**
+ * @internal
+ * @brief Opens the stream of a request, in a session with room. One that can not be sent is left in the ended ones.
+ *
+ * @since 3.0b-26
+ */
+CERVER_PRIVATE void http_client_session_add (
+	HttpClientSession *session, struct _CerverHttpClientRequest *request, const u64 now
+);
+
+/**
+ * @internal
+ * @brief Cancels the stream of a request, active or ended: the request leaves its session at once.
+ *
+ * @return false when nothing arrived since the request was assigned: its connection can be dead
+ * @since 3.0b-26
+ */
+CERVER_PRIVATE bool http_client_session_cancel (HttpClientSession *session, struct _CerverHttpClientRequest *request);
+
+/** @internal @brief Takes the bytes that arrived. @since 3.0b-26 */
+CERVER_PRIVATE void http_client_session_received (
+	HttpClientSession *session, const u8 *bytes, const size_t length, const u64 now
+);
+
+/**
+ * @internal
+ * @brief Returns the bytes to send, NULL without any. They do not change until http_client_session_sent () was
+ * called for all of them.
+ *
+ * @since 3.0b-26
+ */
+CERVER_PRIVATE const u8 *http_client_session_output (HttpClientSession *session, size_t *length);
+
+/** @internal @brief The backend took the bytes of http_client_session_output (). @since 3.0b-26 */
+CERVER_PRIVATE void http_client_session_delivered (HttpClientSession *session);
+
+/** @internal @brief The backend sent some of the bytes that it took. @since 3.0b-26 */
+CERVER_PRIVATE void http_client_session_sent (HttpClientSession *session, const size_t length);
+
+/** @internal @brief Writes a PING, whose answer says that the connection is alive. @since 3.0b-26 */
+CERVER_PRIVATE void http_client_session_ping (HttpClientSession *session);
+
+/** @internal @brief Writes the GOAWAY of a session that the client ends. @since 3.0b-26 */
+CERVER_PRIVATE void http_client_session_goaway (HttpClientSession *session);
+
+/**
+ * @internal
+ * @brief The connection of a session ended: each stream that was not delivered can be sent again, and the others
+ * fail with CERVER_HTTP_CLIENT_ERROR_RECEIVE.
+ *
+ * @since 3.0b-26
+ */
+CERVER_PRIVATE void http_client_session_closed (HttpClientSession *session, const int code);
+
+/** @internal @brief Takes a request whose stream ended, NULL without one. @since 3.0b-26 */
+CERVER_PRIVATE struct _CerverHttpClientRequest *http_client_session_take (HttpClientSession *session);
+
+/** @} */
+
+/**
+ * @internal
  * @brief The methods of a request as a source of its loop.
  */
 CERVER_HIDDEN const EventSourceMethods http_client_request_methods;
 
 /**
  * @internal
+ * @brief The methods of a request of a client of HTTP/2 as a source of its loop.
+ *
+ * @since 3.0b-26
+ */
+CERVER_HIDDEN const EventSourceMethods http_client_multiplex_request_methods;
+
+/**
+ * @internal
  * @brief The methods of a connection as a source of its loop.
  */
 CERVER_HIDDEN const EventSourceMethods http_client_connection_methods;
+
+/**
+ * @internal
+ * @brief The methods of the connections that speak HTTP/2.
+ *
+ * @since 3.0b-26
+ */
+CERVER_HIDDEN const EventSourceMethods http_client_multiplex_connection_methods;
 
 /**
  * @internal

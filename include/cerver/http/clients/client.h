@@ -1,6 +1,6 @@
 /**
  * @file cerver/http/clients/client.h
- * @brief The HTTP client of cerver: requests of HTTP/1.1 that the event loops send, inside and outside a cerver.
+ * @brief The HTTP client of cerver: requests of HTTP/1.1 and of HTTP/2 that the event loops send, inside and outside a cerver.
  */
 
 #ifndef _CERVER_HTTP_CLIENTS_CLIENT_H_
@@ -26,7 +26,7 @@ extern "C" {
 /**
  * @defgroup http_clients Client
  * @ingroup http
- * @brief An HTTP/1.1 client that the event loops drive: its requests wait in no thread.
+ * @brief A client of HTTP/1.1 and HTTP/2 that the event loops drive: its requests wait in no thread.
  *
  * A client of a cerver (cerver_http_client_create ()) sends its requests through the event loops of that cerver:
  * a request that a handler of a loop sends is sent by that same loop, and its handler runs there. A client alone
@@ -35,6 +35,9 @@ extern "C" {
  * A request is created, gets its headers and its body, and is sent once: with a handler that takes its response
  * (cerver_http_client_request_send ()), or by a thread that waits for it (cerver_http_client_request_perform ()).
  * The connections are kept for the next requests of the same destination, in each loop.
+ *
+ * It speaks HTTP/1.1, or HTTP/2 when it was told that its servers take it (cerver_http_client_set_http2 ()): many
+ * requests at once in each connection.
  *
  * It speaks `http://` only: TLS is not part of it yet.
  * @{
@@ -76,7 +79,8 @@ extern "C" {
 	XX(7,	TIMEOUT,		Timeout,		The response was not complete in time)									\
 	XX(8,	STOPPED,		Stopped,		The event loop of the request ended before its response)				\
 	XX(9,	MEMORY,			Memory,			The memory for the response could not be allocated)						\
-	XX(10,	LIMIT,			Limit,			The destination has no connection nor place to wait for one)
+	XX(10,	LIMIT,			Limit,			The destination has no connection nor place to wait for one)			\
+	XX(11,	REFUSED,		Refused,		The server did not process the request)
 
 /**
  * @brief The error of a request of a client, one `CERVER_HTTP_CLIENT_ERROR_<name>` for each row of
@@ -117,6 +121,68 @@ CERVER_EXPORT const char *cerver_http_client_error_to_string (
  */
 CERVER_EXPORT const char *cerver_http_client_error_description (
 	const CerverHttpClientError error
+);
+
+/**
+ * @brief The X-macro table of how a client uses HTTP/2: the number, the name, the string and the description of
+ * each way.
+ *
+ * @since 3.0b-26
+ */
+#define CERVER_HTTP_CLIENT_HTTP2_MAP(XX)																			\
+	XX(0,	NEVER,				Never,				HTTP/1.1 only)													\
+	XX(1,	PRIOR_KNOWLEDGE,	Prior Knowledge,	HTTP/2 without asking because its servers take it)
+
+/**
+ * @brief How a client uses HTTP/2, one `CERVER_HTTP_CLIENT_HTTP2_<name>` for each row of
+ * #CERVER_HTTP_CLIENT_HTTP2_MAP.
+ *
+ * @since 3.0b-26
+ */
+typedef enum CerverHttpClientHttp2 {
+
+	#define XX(num, name, string, description) CERVER_HTTP_CLIENT_HTTP2_##name = num,
+	CERVER_HTTP_CLIENT_HTTP2_MAP (XX)
+	#undef XX
+
+	/** @brief The number of ways, the first value that is not valid. */
+	CERVER_HTTP_CLIENT_HTTP2_MAX
+
+} CerverHttpClientHttp2;
+
+/**
+ * @brief The X-macro table of the protocols of a response: the number, the name and the string of each one.
+ *
+ * @since 3.0b-26
+ */
+#define CERVER_HTTP_CLIENT_PROTOCOL_MAP(XX)			\
+	XX(0,	HTTP1,	HTTP/1.1)						\
+	XX(1,	HTTP2,	HTTP/2)
+
+/**
+ * @brief The protocol of a response, one `CERVER_HTTP_CLIENT_PROTOCOL_<name>` for each row of
+ * #CERVER_HTTP_CLIENT_PROTOCOL_MAP.
+ *
+ * @since 3.0b-26
+ */
+typedef enum CerverHttpClientProtocol {
+
+	#define XX(num, name, string) CERVER_HTTP_CLIENT_PROTOCOL_##name = num,
+	CERVER_HTTP_CLIENT_PROTOCOL_MAP (XX)
+	#undef XX
+
+} CerverHttpClientProtocol;
+
+/**
+ * @brief Returns the string of a protocol.
+ *
+ * @param[in] protocol the protocol
+ * @return the string of its row in #CERVER_HTTP_CLIENT_PROTOCOL_MAP, or the one of
+ * CERVER_HTTP_CLIENT_PROTOCOL_HTTP1 for a value out of the table; a static string that must not be freed
+ * @since 3.0b-26
+ */
+CERVER_EXPORT const char *cerver_http_client_protocol_to_string (
+	const CerverHttpClientProtocol protocol
 );
 
 /** @brief An HTTP client; its fields are internal. */
@@ -296,6 +362,42 @@ CERVER_EXPORT void cerver_http_client_set_max_waiting (
 );
 
 /**
+ * @brief Sets how a client uses HTTP/2; by default it never does.
+ *
+ * With CERVER_HTTP_CLIENT_HTTP2_PRIOR_KNOWLEDGE its connections speak HTTP/2 from their first byte (RFC 9113
+ * section 3.3), and each one carries many requests at once: up to what its server takes, and never more than 128.
+ * A request goes in a connection that has room for it. When none has, it opens another one, up to the limit of
+ * cerver_http_client_set_max_connections (), and after it the request waits.
+ *
+ * A request that its server says that it did not process (a GOAWAY frame, or a stream that was refused) is sent
+ * again in the time that it has: up to 3 times when it was refused or its connection processed nothing, and up to
+ * 128 in total, for the servers that end each connection after a number of requests. After them it fails with
+ * CERVER_HTTP_CLIENT_ERROR_REFUSED, and it is safe to send it again.
+ *
+ * After a connection that its server ended with requests that it did not process, the next ones start with a few
+ * requests and take more with each response, up to what the server takes.
+ *
+ * @param[in,out] client the client, before its first request: after it nothing changes, also when that request could
+ * not be sent
+ * @param[in] http2 one of #CERVER_HTTP_CLIENT_HTTP2_MAP; any other value changes nothing
+ * @warning A server that does not speak HTTP/2 fails every request: the client does not go back to HTTP/1.1.
+ * @warning A request whose connection ends without a GOAWAY frame, after it was sent, fails with
+ * CERVER_HTTP_CLIENT_ERROR_RECEIVE and is never sent again, whatever its method: the server could have processed
+ * it. HTTP/1.1 sends once more a request that found closed a connection that was kept.
+ * @note A request whose headers are more than what its server takes (SETTINGS_MAX_HEADER_LIST_SIZE) is not sent: it
+ * fails with CERVER_HTTP_CLIENT_ERROR_SEND, and it is safe to send it again with less. The ones that HTTP/2 does not
+ * send (Connection, Keep-Alive, Proxy-Connection, Upgrade and a TE without trailers) are also counted.
+ * @warning With a limit of connections, one whose server stopped answering keeps its place until it is found out
+ * (up to the time that the client has to connect) and the requests behind it wait: with a limit of 1, all of them.
+ * @warning Without a limit of connections, a server that takes one request at a time in each connection gets as
+ * many connections as requests are sent at once.
+ * @since 3.0b-26
+ */
+CERVER_EXPORT void cerver_http_client_set_http2 (
+	CerverHttpClient *client, const CerverHttpClientHttp2 http2
+);
+
+/**
  * @brief Returns every connection that a client has created.
  *
  * @param[in] client the client
@@ -308,7 +410,8 @@ CERVER_EXPORT u64 cerver_http_client_get_connections (
 );
 
 /**
- * @brief Returns every request of a client that took a connection that was kept, instead of a new one.
+ * @brief Returns every request of a client that took a connection that was kept, instead of a new one; in HTTP/2,
+ * also one that already served other requests.
  *
  * @param[in] client the client
  * @return the count, 0 for a NULL client
@@ -530,6 +633,17 @@ CERVER_EXPORT CerverHttpClientError cerver_http_client_response_error (
  * @since 3.0b-13
  */
 CERVER_EXPORT unsigned int cerver_http_client_response_status (
+	const CerverHttpClientResponse *response
+);
+
+/**
+ * @brief Returns the protocol that the request of a response was sent with.
+ *
+ * @param[in] response the response
+ * @return the protocol, CERVER_HTTP_CLIENT_PROTOCOL_HTTP1 for a NULL response
+ * @since 3.0b-26
+ */
+CERVER_EXPORT CerverHttpClientProtocol cerver_http_client_response_protocol (
 	const CerverHttpClientResponse *response
 );
 

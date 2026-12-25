@@ -45,6 +45,16 @@
 #define HTTP_CLIENT_CONTENT_TYPE_FORMAT			"Content-Type: %s\r\n"
 #define HTTP_CLIENT_CONTENT_LENGTH_FORMAT		"Content-Length: %zu\r\n"
 
+// the names of the fields of HTTP/2 that a request always has, and the ones of its body
+#define HTTP_CLIENT_METHOD_NAME					":method"
+#define HTTP_CLIENT_SCHEME_NAME					":scheme"
+#define HTTP_CLIENT_SCHEME_VALUE				"http"
+#define HTTP_CLIENT_AUTHORITY_NAME				":authority"
+#define HTTP_CLIENT_PATH_NAME					":path"
+#define HTTP_CLIENT_CONTENT_TYPE_NAME			"content-type"
+#define HTTP_CLIENT_CONTENT_LENGTH_NAME			"content-length"
+#define HTTP_CLIENT_LENGTH_FORMAT				"%zu"
+
 // the longest Content-Type and Content-Length lines without their values, and the digits of a length
 #define HTTP_CLIENT_CONTENT_LINES_SIZE			64
 
@@ -71,6 +81,23 @@ static const char *http_client_reserved_headers[] = {
 };
 
 #define HTTP_CLIENT_RESERVED_HEADERS			(sizeof (http_client_reserved_headers) / sizeof (const char *))
+
+// a header that a request was given
+typedef struct HttpClientHeader {
+
+	const char *name;
+	size_t name_length;
+
+	const char *value;
+	size_t value_length;
+
+} HttpClientHeader;
+
+static bool http_client_is_blank (const char character) {
+
+	return (character == ' ') || (character == '\t');
+
+}
 
 #pragma region errors
 
@@ -103,6 +130,22 @@ const char *cerver_http_client_error_description (
 	}
 
 	return cerver_http_client_error_description (CERVER_HTTP_CLIENT_ERROR_NONE);
+
+}
+
+const char *cerver_http_client_protocol_to_string (
+	const CerverHttpClientProtocol protocol
+) {
+
+	switch (protocol) {
+		#define XX(num, name, string) case CERVER_HTTP_CLIENT_PROTOCOL_##name: return #string;
+		CERVER_HTTP_CLIENT_PROTOCOL_MAP(XX)
+		#undef XX
+
+		default: break;
+	}
+
+	return cerver_http_client_protocol_to_string (CERVER_HTTP_CLIENT_PROTOCOL_HTTP1);
 
 }
 
@@ -637,6 +680,144 @@ static u8 http_client_request_write (CerverHttpClientRequest *request) {
 
 #pragma region send
 
+// the next line of the headers of a request, whose bytes were checked when it was added
+static bool http_client_request_header_next (
+	const CerverHttpClientRequest *request, size_t *offset, HttpClientHeader *header
+) {
+
+	const bool found = *offset < request->headers_length;
+
+	if (found) {
+		const char *line = request->headers + *offset;
+		const char *end = (const char *) memchr (line, '\r', request->headers_length - *offset);
+		const char *separator = (const char *) memchr (line, ':', (size_t) (end - line));
+
+		header->name = line;
+		header->name_length = (size_t) (separator - line);
+
+		header->value = separator + 1;
+		while ((header->value < end) && http_client_is_blank (*header->value)) header->value += 1;
+
+		const char *last = end;
+		while ((last > header->value) && http_client_is_blank (last[-1])) last -= 1;
+
+		header->value_length = (size_t) (last - header->value);
+
+		*offset += (size_t) (end - line) + HTTP_CLIENT_LINE_END_LENGTH;
+	}
+
+	return found;
+
+}
+
+static size_t http_client_request_field_size (const char *name, const char *value) {
+
+	return http2_hpack_field_size (strlen (name), strlen (value));
+
+}
+
+// the size in the list of the fields that are not headers
+static size_t http_client_request_list_start (const CerverHttpClientRequest *request) {
+
+	char host[HTTP_CLIENT_HOST_HEADER_SIZE] = { 0 };
+	http_client_request_host_header (request, host);
+
+	size_t size = http_client_request_field_size (
+		HTTP_CLIENT_METHOD_NAME, cerver_http_method_to_string (request->method)
+	);
+
+	size += http_client_request_field_size (HTTP_CLIENT_SCHEME_NAME, HTTP_CLIENT_SCHEME_VALUE);
+	size += http_client_request_field_size (HTTP_CLIENT_AUTHORITY_NAME, host);
+	size += http_client_request_field_size (HTTP_CLIENT_PATH_NAME, request->target);
+
+	if (request->content_type) size += http_client_request_field_size (HTTP_CLIENT_CONTENT_TYPE_NAME, request->content_type);
+
+	if (http_client_request_sends_length (request)) {
+		const int digits = snprintf (NULL, 0, HTTP_CLIENT_LENGTH_FORMAT, request->body_length);
+
+		size += http2_hpack_field_size (strlen (HTTP_CLIENT_CONTENT_LENGTH_NAME), (size_t) digits);
+	}
+
+	return size;
+
+}
+
+bool http_client_request_is_encodable (const CerverHttpClientRequest *request, const size_t max_list_size) {
+
+	// the tunnel of a CONNECT is not a request with a response
+	bool encodable = (request->method != REQUEST_METHOD_CONNECT);
+
+	size_t size = http_client_request_list_start (request);
+
+	size_t offset = 0;
+	HttpClientHeader header = { NULL, 0, NULL, 0 };
+
+	while (encodable && http_client_request_header_next (request, &offset, &header)) {
+		encodable = (header.name_length <= HTTP_HEADER_NAME_MAX);
+
+		size += http2_hpack_field_size (header.name_length, header.value_length);
+	}
+
+	return encodable && (size <= max_list_size);
+
+}
+
+static u8 http_client_request_encode_text (Http2HpackEncoder *encoder, const char *name, const char *value) {
+
+	return http2_request_field_encode (encoder, name, strlen (name), value, strlen (value));
+
+}
+
+static u8 http_client_request_encode_content (const CerverHttpClientRequest *request, Http2HpackEncoder *encoder) {
+
+	u8 errors = 0;
+
+	if (request->content_type) {
+		errors |= http_client_request_encode_text (encoder, HTTP_CLIENT_CONTENT_TYPE_NAME, request->content_type);
+	}
+
+	if (http_client_request_sends_length (request)) {
+		char length[HTTP_CLIENT_CONTENT_LINES_SIZE] = { 0 };
+		(void) snprintf (length, HTTP_CLIENT_CONTENT_LINES_SIZE, HTTP_CLIENT_LENGTH_FORMAT, request->body_length);
+
+		errors |= http_client_request_encode_text (encoder, HTTP_CLIENT_CONTENT_LENGTH_NAME, length);
+	}
+
+	return errors;
+
+}
+
+u8 http_client_request_encode (const CerverHttpClientRequest *request, Http2HpackEncoder *encoder) {
+
+	u8 errors = 0;
+
+	char host[HTTP_CLIENT_HOST_HEADER_SIZE] = { 0 };
+	http_client_request_host_header (request, host);
+
+	http2_hpack_encoder_begin (encoder);
+
+	errors |= http_client_request_encode_text (
+		encoder, HTTP_CLIENT_METHOD_NAME, cerver_http_method_to_string (request->method)
+	);
+	errors |= http_client_request_encode_text (encoder, HTTP_CLIENT_SCHEME_NAME, HTTP_CLIENT_SCHEME_VALUE);
+	errors |= http_client_request_encode_text (encoder, HTTP_CLIENT_AUTHORITY_NAME, host);
+	errors |= http_client_request_encode_text (encoder, HTTP_CLIENT_PATH_NAME, request->target);
+
+	size_t offset = 0;
+	HttpClientHeader header = { NULL, 0, NULL, 0 };
+
+	while (!errors && http_client_request_header_next (request, &offset, &header)) {
+		errors |= http2_request_field_encode (
+			encoder, header.name, header.name_length, header.value, header.value_length
+		);
+	}
+
+	if (!errors) errors |= http_client_request_encode_content (request, encoder);
+
+	return errors;
+
+}
+
 // the response of a request starts with its parser: one of a HEAD has no body, whatever its head says
 void http_client_response_start (CerverHttpClientRequest *request) {
 
@@ -750,6 +931,14 @@ unsigned int cerver_http_client_response_status (
 ) {
 
 	return (response && response->head_complete) ? response->parser.head.status : 0;
+
+}
+
+CerverHttpClientProtocol cerver_http_client_response_protocol (
+	const CerverHttpClientResponse *response
+) {
+
+	return response ? response->protocol : CERVER_HTTP_CLIENT_PROTOCOL_HTTP1;
 
 }
 
