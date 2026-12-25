@@ -91,6 +91,8 @@ HttpResponse *http_version_not_supported_error = NULL;
 // the rejections of an upgrade to a WebSocket endpoint
 HttpResponse *upgrade_required_error = NULL;
 HttpResponse *forbidden_error = NULL;
+HttpResponse *too_early_error = NULL;
+HttpResponse *misdirected_error = NULL;
 HttpResponse *web_socket_unavailable_error = NULL;
 
 // the answer of the ready route of a cerver that can not take a request
@@ -529,6 +531,14 @@ static unsigned int cerver_http_init_responses (void) {
 		HTTP_STATUS_FORBIDDEN, "error", "Forbidden!"
 	);
 
+	too_early_error = http_response_create_json_key_value (
+		HTTP_STATUS_TOO_EARLY, "error", "Too early!"
+	);
+
+	misdirected_error = http_response_create_json_key_value (
+		HTTP_STATUS_MISDIRECTED_REQUEST, "error", "Misdirected request!"
+	);
+
 	web_socket_unavailable_error = cerver_http_web_socket_response (
 		HTTP_STATUS_SERVICE_UNAVAILABLE, web_socket_unavailable_json, HTTP_HEADER_UNDEFINED, NULL
 	);
@@ -547,6 +557,7 @@ static unsigned int cerver_http_init_responses (void) {
 		&& method_not_allowed_error && not_implemented_error
 		&& http_version_not_supported_error
 		&& upgrade_required_error && forbidden_error && web_socket_unavailable_error
+		&& too_early_error && misdirected_error
 		&& not_ready_error
 	) retval = 0;
 
@@ -734,6 +745,10 @@ static void cerver_http_end_responses (void) {
 	upgrade_required_error = NULL;
 	http_response_delete (forbidden_error);
 	forbidden_error = NULL;
+	http_response_delete (too_early_error);
+	too_early_error = NULL;
+	http_response_delete (misdirected_error);
+	misdirected_error = NULL;
 	http_response_delete (web_socket_unavailable_error);
 	web_socket_unavailable_error = NULL;
 

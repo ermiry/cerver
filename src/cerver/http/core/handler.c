@@ -1951,6 +1951,13 @@ static int http_receive_headers_select (HttpReceive *http_receive, const CerverH
 		);
 	}
 
+	if (
+		http_receive_misdirected_rejected (http_receive)
+		|| http_receive_early_rejected (http_receive, cerver_http_parser_has_body (parser))
+	) {
+		return 1;
+	}
+
 	#ifdef HTTP_DEBUG
 	cerver_log (
 		LOG_TYPE_DEBUG, LOG_TYPE_HTTP,

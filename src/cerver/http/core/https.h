@@ -35,6 +35,32 @@ extern "C" {
  */
 CERVER_HIDDEN void http_receive_tls_request (HttpReceive *http_receive);
 
+/**
+ * @internal
+ * @brief Rejects a request of HTTP/2 with a 421 (RFC 9110 section 15.5.20) when the certificate of its connection
+ * does not have its host: a client can send the requests of many hosts in one connection, and this one never
+ * verified that the cerver is that host.
+ *
+ * A client that asked for no name in its handshake (SNI), like the check of a balancer, a request without a host
+ * and a host that is an IP are not judged.
+ *
+ * @param[in,out] http_receive the receive of the request
+ * @return true if the request was rejected and answered
+ */
+CERVER_HIDDEN bool http_receive_misdirected_rejected (HttpReceive *http_receive);
+
+/**
+ * @internal
+ * @brief Rejects a request that came in early data with a 425 (RFC 8470), unless it is a GET, a HEAD or an OPTIONS
+ * without a body and without an upgrade: early data can be sent again by who recorded it. Both are counted in the
+ * stats of the TLS.
+ *
+ * @param[in,out] http_receive the receive of the request, after http_receive_tls_request ()
+ * @param[in] has_body the request has a body
+ * @return true if the request was rejected and answered
+ */
+CERVER_HIDDEN bool http_receive_early_rejected (HttpReceive *http_receive, const bool has_body);
+
 #ifdef __cplusplus
 }
 #endif
