@@ -532,6 +532,24 @@ static unsigned int http2_connection_update_find (const Http2Connection *connect
 
 }
 
+// the priority of a stream that is not open yet is kept until it opens: a stream has one, and only the last ones are
+static void http2_connection_update_remember (
+	Http2Connection *connection, const u32 stream_id, const Http2Priority *priority
+) {
+
+	const unsigned int index = http2_connection_update_find (connection, stream_id);
+
+	if (index < connection->n_updates) http2_connection_update_remove (connection, index);
+	else if (connection->n_updates == HTTP2_CONNECTION_UPDATES) http2_connection_update_remove (connection, 0);
+
+	Http2PriorityUpdate *update = &connection->updates[connection->n_updates];
+	update->stream_id = stream_id;
+	update->priority = *priority;
+
+	connection->n_updates += 1;
+
+}
+
 // the priority that came before the request of a stream is used instead of the one of its header (RFC 9218 section 7)
 static void http2_connection_update_take (Http2Connection *connection, Http2Stream *stream) {
 
@@ -1421,6 +1439,41 @@ static Http2Error http2_connection_on_priority (
 
 }
 
+// the priority of a stream, that has every member: the ones that its value does not have are the default ones
+// (RFC 9218 section 7.1). A client can ask for it before the stream is open
+static Http2Error http2_connection_on_priority_update (
+	Http2Connection *connection, const Http2Frame *frame, const u8 *payload
+) {
+
+	const u32 stream_id = http2_frame_word_read (payload) & HTTP2_CONNECTION_WORD_MASK;
+
+	// a cerver never pushes: the only streams are the ones of its client, that are odd
+	if (!(stream_id & 1)) return HTTP2_ERROR_PROTOCOL_ERROR;
+
+	Http2Priority priority;
+	http2_priority_init (&priority);
+
+	if (http2_priority_parse (
+		&priority, (const char *) payload + HTTP2_FRAME_WORD_SIZE, frame->length - HTTP2_FRAME_WORD_SIZE
+	)) {
+		http2_connection_prioritized (connection);
+
+		Http2Stream *stream = http2_connection_stream_find (connection, stream_id);
+		if (stream) {
+			stream->client_priority = priority;
+			http2_stream_priority_apply (connection, stream);
+		}
+
+		// the one of a stream that ended is ignored
+		else if (stream_id > connection->last_stream_id) {
+			http2_connection_update_remember (connection, stream_id, &priority);
+		}
+	}
+
+	return http2_abuse_control (&connection->abuse, http2_connection_now (connection));
+
+}
+
 static Http2Error http2_connection_on_reset (Http2Connection *connection, const Http2Frame *frame) {
 
 	// a stream that was never opened can not be reset
@@ -1652,6 +1705,7 @@ static Http2Error http2_connection_on_frame_actual (
 		case HTTP2_FRAME_TYPE_DATA: error = http2_connection_on_data (connection, frame, payload); break;
 		case HTTP2_FRAME_TYPE_HEADERS: error = http2_connection_on_headers (connection, frame, payload); break;
 		case HTTP2_FRAME_TYPE_PRIORITY: error = http2_connection_on_priority (connection, frame, payload); break;
+		case HTTP2_FRAME_TYPE_PRIORITY_UPDATE: error = http2_connection_on_priority_update (connection, frame, payload); break;
 		case HTTP2_FRAME_TYPE_RST_STREAM: error = http2_connection_on_reset (connection, frame); break;
 		case HTTP2_FRAME_TYPE_SETTINGS: error = http2_connection_on_settings (connection, frame, payload); break;
 		case HTTP2_FRAME_TYPE_PING: error = http2_connection_on_ping (connection, frame, payload); break;
