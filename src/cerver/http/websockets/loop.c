@@ -246,7 +246,18 @@ static void http_web_socket_event_run (HttpWebSocket *web_socket, const HttpWebS
 // the payload of an empty message is never NULL, like the one of a thread
 static const u8 http_web_socket_loop_empty[1] = { 0 };
 
-// the methods of the events of the job, in order; a connection that was aborted only has its last methods
+// a connection that was aborted only has its last methods; the messages that arrived before the close of a peer that
+// is gone still have theirs, unless its cerver goes away
+static bool http_web_socket_loop_skips (const HttpWebSocket *web_socket) {
+
+	return http_web_socket_loop_is_aborted (web_socket) && (
+		!__atomic_load_n (&web_socket->answer_waits, __ATOMIC_SEQ_CST)
+		|| __atomic_load_n (&web_socket->going_away, __ATOMIC_SEQ_CST)
+	);
+
+}
+
+// the methods of the events of the job, in order
 static void http_web_socket_events_run (HttpWebSocket *web_socket) {
 
 	const HttpWebSocketBatch *batch = &web_socket->running;
@@ -255,7 +266,7 @@ static void http_web_socket_events_run (HttpWebSocket *web_socket) {
 		const HttpWebSocketEvent *event = &batch->events[idx];
 
 		const bool runs = (event->type == HTTP_WEB_SOCKET_EVENT_END)
-			|| (event->type == HTTP_WEB_SOCKET_EVENT_OPEN) || !http_web_socket_loop_is_aborted (web_socket);
+			|| (event->type == HTTP_WEB_SOCKET_EVENT_OPEN) || !http_web_socket_loop_skips (web_socket);
 
 		const u8 *data = batch->data ? (batch->data + event->offset) : http_web_socket_loop_empty;
 
@@ -329,10 +340,16 @@ static bool http_web_socket_loop_runs_inline (const HttpWebSocket *web_socket) {
 
 }
 
+static bool http_web_socket_loop_has_job (const HttpWebSocket *web_socket) {
+
+	return !web_socket->job && !web_socket->waiting && web_socket->batch.n_events;
+
+}
+
 // the job of the events that the loop has: one at a time, the pool of the endpoint runs it
 static void http_web_socket_loop_dispatch (HttpWebSocket *web_socket) {
 
-	if (!web_socket->job && !web_socket->waiting && web_socket->batch.n_events) {
+	if (http_web_socket_loop_has_job (web_socket)) {
 		http_web_socket_batch_swap (web_socket);
 		web_socket->job = true;
 
@@ -402,7 +419,10 @@ static void http_web_socket_loop_watch (HttpWebSocket *web_socket) {
 	const unsigned int interest = http_web_socket_loop_has_fd (web_socket) ?
 		http_web_socket_loop_interest (web_socket) : EVENT_INTEREST_NONE;
 
-	if (interest == EVENT_INTEREST_NONE) (void) event_poller_remove (loop->poller, &web_socket->source);
+	// a close that waits for the methods is of no use to a peer that reset the connection: only its hang up is reported
+	const bool waits = http_web_socket_loop_has_fd (web_socket) && http_web_socket_answer_waits (web_socket);
+
+	if ((interest == EVENT_INTEREST_NONE) && !waits) (void) event_poller_remove (loop->poller, &web_socket->source);
 	else if (web_socket->source.registered) (void) event_poller_modify (loop->poller, &web_socket->source, interest);
 	else (void) event_poller_add (loop->poller, &web_socket->source, web_socket->transport->fd (web_socket), interest);
 
@@ -527,9 +547,22 @@ static void http_web_socket_loop_end_writes (HttpWebSocket *web_socket) {
 static void http_web_socket_loop_end_progress (HttpWebSocket *web_socket) {
 
 	if (web_socket->ending && !web_socket->finished) {
+		// nothing more can be sent in a stream that is gone, a close that waits for the methods is of no use to it
+		if (web_socket->stream_left && http_web_socket_answer_waits (web_socket)) {
+			__atomic_store_n (&web_socket->aborted, true, __ATOMIC_SEQ_CST);
+		}
+
 		const bool aborted = http_web_socket_loop_is_aborted (web_socket);
 
-		if (!aborted && !http_web_socket_queue_is_empty (web_socket)) {
+		// the methods of the messages that arrived before the end of the peer already sent what they had to
+		const bool methods = web_socket->job || web_socket->batch.n_events;
+		if (!aborted && !methods) http_web_socket_answer (web_socket);
+
+		if (http_web_socket_answer_waits (web_socket)) {
+			// the end of the job, or the close timeout, sends the close
+		}
+
+		else if (!aborted && !http_web_socket_queue_is_empty (web_socket)) {
 			// the owner writes it with EPOLLOUT, until it is empty or its send timeout fails it
 		}
 
@@ -686,6 +719,11 @@ void http_web_socket_loop_ready (HttpWebSocket *web_socket, const unsigned int r
 		if (readable && !http_web_socket_loop_is_aborted (web_socket)) http_web_socket_loop_read (web_socket);
 	}
 
+	// the peer reset the connection while its close waited: nothing more can be written to it
+	if (!web_socket->finished && (ready & EVENT_READY_ERROR) && http_web_socket_answer_waits (web_socket)) {
+		__atomic_store_n (&web_socket->aborted, true, __ATOMIC_SEQ_CST);
+	}
+
 	// a write or a read that failed aborted the connection
 	if (!web_socket->finished && http_web_socket_loop_is_aborted (web_socket)) http_web_socket_loop_end (web_socket);
 
@@ -747,8 +785,13 @@ static void http_web_socket_loop_update (HttpWebSocket *web_socket) {
 		}
 
 		if (!web_socket->released) {
-			http_web_socket_loop_dispatch (web_socket);
+			// an on_open () that ran in the loop leaves the frames that came with the request
+			while (!web_socket->released && http_web_socket_loop_has_job (web_socket)) {
+				http_web_socket_loop_dispatch (web_socket);
+			}
+		}
 
+		if (!web_socket->released) {
 			// the methods ran in the loop, and the end of the stream waited for them
 			if (http_web_socket_loop_reads (web_socket) && web_socket->transport->pending (web_socket)) {
 				http_web_socket_loop_request (web_socket, HTTP_WEB_SOCKET_REQUEST_INPUT);
@@ -825,6 +868,9 @@ static void http_web_socket_loop_owned (HttpWebSocket *web_socket) {
 
 	http_web_socket_loop_read_ended (web_socket);
 
+	// its close waited for the job, that can be one that ran in the loop
+	if (http_web_socket_answer_waits (web_socket)) http_web_socket_loop_end_progress (web_socket);
+
 }
 
 static void http_web_socket_loop_job_done (HttpWebSocket *web_socket) {
@@ -861,6 +907,8 @@ void http_web_socket_loop_requests (HttpWebSocket *web_socket) {
 
 	const unsigned int requests = __atomic_exchange_n (&web_socket->loop_requests, 0, __ATOMIC_SEQ_CST);
 
+	if (requests & HTTP_WEB_SOCKET_REQUEST_LEFT) web_socket->stream_left = true;
+
 	// a connection that ends, or whose cerver goes away, comes back from its park
 	const bool recalled = (requests & (HTTP_WEB_SOCKET_REQUEST_ABORT | HTTP_WEB_SOCKET_REQUEST_GO_AWAY))
 		|| http_web_socket_loop_is_aborted (web_socket);
@@ -878,7 +926,8 @@ void http_web_socket_loop_requests (HttpWebSocket *web_socket) {
 	if (!web_socket->released && !web_socket->finished) {
 		if (requests & HTTP_WEB_SOCKET_REQUEST_OUTPUT) http_web_socket_loop_flush (web_socket);
 
-		if ((requests & HTTP_WEB_SOCKET_REQUEST_GO_AWAY) && !web_socket->ending) http_web_socket_loop_go_away (web_socket);
+		const bool goes_away = !web_socket->ending && !http_web_socket_answer_waits (web_socket);
+		if ((requests & HTTP_WEB_SOCKET_REQUEST_GO_AWAY) && goes_away) http_web_socket_loop_go_away (web_socket);
 
 		if ((requests & HTTP_WEB_SOCKET_REQUEST_ABORT) || http_web_socket_loop_is_aborted (web_socket)) {
 			http_web_socket_loop_end (web_socket);
@@ -1076,7 +1125,7 @@ static bool http_web_socket_park_recalled (const HttpWebSocket *web_socket) {
 }
 
 // the connection can wait for its next frames in the poller of its pool: it is open and nothing of it is left for
-// its loop (its on_open (), an end that was read, the events of the loop)
+// its loop (its on_open (), an end that was read, a close that waited for the job, the events of the loop)
 static bool http_web_socket_park_allowed (const HttpWebSocket *web_socket) {
 
 	const EventLane *lane = &web_socket->loop->lanes[web_socket->lane];
@@ -1084,6 +1133,7 @@ static bool http_web_socket_park_allowed (const HttpWebSocket *web_socket) {
 	return web_socket->park && lane->idle && web_socket->opened
 		&& (web_socket->read_end == HTTP_WEB_SOCKET_READ_END_NONE)
 		&& !web_socket->batch.n_events
+		&& !__atomic_load_n (&web_socket->answer_waits, __ATOMIC_SEQ_CST)
 		&& (http_web_socket_get_state (web_socket) == HTTP_WEB_SOCKET_STATE_OPEN)
 		&& !http_web_socket_park_recalled (web_socket);
 

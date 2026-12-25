@@ -515,6 +515,9 @@ CERVER_EXPORT void http_web_socket_settings_set_ping_milliseconds (
 /**
  * @brief Sets the milliseconds that the closing handshake waits for the peer.
  *
+ * With the event loop they are also the ones that the answer to a close, or to a frame that is not valid, waits for the
+ * methods of the messages that arrived before it.
+ *
  * @param[in,out] settings the settings
  * @param[in] close_timeout the milliseconds
  * @since 2.1b-21 (it was internal)
