@@ -527,6 +527,12 @@ struct _Cerver {
 	 */
 	u64 accepted_connections;
 
+	/**
+	 * @brief cerver_start () failed, so the cerver can not be started again; only cerver_start () uses it.
+	 * @since 2.0.1
+	 */
+	bool start_failed;
+
 };
 
 /** @brief A cerver, see struct _Cerver. */
