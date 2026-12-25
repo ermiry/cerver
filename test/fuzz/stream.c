@@ -16,13 +16,15 @@
 #include <cerver/http/core/pool.h>
 #include <cerver/http/http2/frame.h>
 #include <cerver/http/http2/http2.h>
+#include <cerver/http/websockets/registry.h>
 
 #include "../handler.h"
 #include "fuzz.h"
 
 // the frames of a client of HTTP/2 to a connection of an event loop, after its preface: the streams that they
 // open go through their whole life (their heads, their bodies with their windows, the pool, their responses
-// with a file or without one, their resets and the errors of their connection), as in a cerver
+// with a file or without one, their resets and the errors of their connection), as in a cerver. The ones of a
+// WebSocket start it, and it ends with its stream
 // the bytes are read from the socket of the connection in pieces, and the jobs run in the same thread, so every
 // run is the same
 // the first byte selects the size of the pieces and where the handlers run, as in the target of the loop; the
@@ -55,9 +57,6 @@ static EventLoop *stream_events = NULL;
 static void stream_create (void) {
 
 	if (stream_events) return;
-
-	// an upgraded connection of an event loop starts its WebSocket
-	fuzz_web_sockets = false;
 
 	fuzz_cerver_create ();
 
@@ -93,9 +92,16 @@ static void stream_settings (const bool small) {
 
 }
 
+// a WebSocket of a stream can end one step after its connection
+static bool stream_web_sockets (void) {
+
+	return cerver_http_web_socket_count ((HttpCerver *) fuzz_cerver->cerver_data, NULL) > 0;
+
+}
+
 static bool stream_is_open (void) {
 
-	return event_loop_connections (stream_events) > 0;
+	return (event_loop_connections (stream_events) > 0) || stream_web_sockets ();
 
 }
 
@@ -172,7 +178,7 @@ int LLVMFuzzerTestOneInput (const uint8_t *data, size_t size) {
 
 	(void) cerver_http_set_handlers_pool (
 		(HttpCerver *) fuzz_cerver->cerver_data,
-		(data[0] & STREAM_HANDLERS_BIT) ? HTTP_POOL_LOOP_NAME : NULL
+		(data[0] & STREAM_HANDLERS_BIT) ? HTTP_POOL_LOOP_NAME : HTTP_POOL_DEFAULT_NAME
 	);
 
 	stream_feed (
