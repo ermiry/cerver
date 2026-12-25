@@ -16,6 +16,7 @@
 #include "cerver/client/client.h"
 #include "cerver/connection/connection.h"
 #include "cerver/connection/end.h"
+#include "cerver/connection/internal.h"
 #include "cerver/connection/registry.h"
 #include "cerver/core/cerver.h"
 #include "cerver/core/end.h"
@@ -324,7 +325,7 @@ static void on_hold_connection_close (
 		on_hold_connection_remove (cerver, connection);
 
 		// close the connection socket
-		connection_end (connection);
+		connection_close (connection);
 
 		// we can now safely delete the connection
 		connection_delete (connection);

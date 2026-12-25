@@ -279,7 +279,7 @@ static void connection_update_reconnect_close (
 
 	if (connection_is_active (connection)) {
 		client_event_trigger (CLIENT_EVENT_CONNECTION_CLOSE, client, connection);
-		connection_end (connection);
+		connection_close (connection);
 	}
 
 	// the cerver sends its info again

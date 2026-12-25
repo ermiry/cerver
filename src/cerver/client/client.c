@@ -630,7 +630,7 @@ static void client_connections_close (Client *client) {
 	for (ListElement *le = dlist_start (client->connections); le; le = le->next) {
 		Connection *connection = (Connection *) le->data;
 
-		if (!client_connection_end_request (connection)) connection_end (connection);
+		if (!client_connection_end_request (connection)) connection_close (connection);
 	}
 
 	if (client->lock) (void) pthread_mutex_unlock (client->lock);
@@ -733,6 +733,8 @@ static u8 client_connection_take_out (Client *client, Connection *connection) {
 	if (client_connection_is_registered (client, connection) && !client_connection_is_ending (connection)) {
 		(void) dlist_remove (client->connections, connection, client_connection_same);
 		client_connection_forget (client, connection);
+
+		connection_release (connection);
 
 		retval = 0;
 	}

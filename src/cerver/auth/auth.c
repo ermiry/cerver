@@ -20,6 +20,7 @@
 #include "cerver/client/internal.h"
 #include "cerver/connection/connection.h"
 #include "cerver/connection/end.h"
+#include "cerver/connection/internal.h"
 #include "cerver/connection/registry.h"
 #include "cerver/core/cerver.h"
 #include "cerver/handler/errors.h"
@@ -391,7 +392,8 @@ static bool auth_event_trigger (
 
 	cerver_event_trigger (event_type, cerver, client, connection);
 
-	return (socket->sock_fd > -1);
+	// a connection whose socket was closed can be a deleted one
+	return (socket->sock_fd > -1) && !__atomic_load_n (&connection->shut_down, __ATOMIC_ACQUIRE);
 
 }
 
