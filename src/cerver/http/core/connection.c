@@ -2687,7 +2687,11 @@ static void http_connection_multiplexed_settle (HttpConnection *connection) {
 		http_connection_end (connection);
 	}
 
+	// its streams end now: what their handlers write from here on fails, and only what the connection already has
+	// for its client is waited for
 	else if (http2_connection_is_failed (connection->http2)) {
+		http2_connection_carrier_ended (connection->http2);
+
 		http_connection_settle (connection, HTTP_CONNECTION_NEXT_LINGER);
 	}
 
