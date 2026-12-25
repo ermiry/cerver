@@ -42,6 +42,12 @@ extern "C" {
 /** @brief The seconds between the rotations of the keys of the session tickets: 2^12. */
 #define TLS_TICKET_KEYS_ROTATION_SECONDS				4096
 
+/** @brief The most keys of a file of keys of tickets that are used: 2^3. */
+#define TLS_TICKET_KEYS_MAX								8
+
+/** @brief The most bytes of early data that a cerver can take of a connection: 2^16. */
+#define TLS_EARLY_DATA_MAX_SIZE							65536
+
 /** @brief The sessions of TLS 1.2 without tickets that a cerver keeps: 2^12. */
 #define TLS_SESSION_CACHE_SIZE							4096
 
@@ -340,8 +346,9 @@ CERVER_EXPORT void tls_settings_set_tickets (TlsSettings *settings, const bool t
 /**
  * @brief Sets a file with the keys of the tickets, to share them between processes behind a balancer.
  *
- * Each key has 80 bytes: 16 of its name, 32 of the HMAC and 32 of AES-256; the first one encrypts and every key of
- * the file decrypts. The application rotates the file and reloads the cerver.
+ * Each key has 80 bytes: 16 of its name, 32 of the HMAC and 32 of AES-256; the first one encrypts and the first
+ * #TLS_TICKET_KEYS_MAX of the file decrypt: the ones after them are not read, and a warning is logged. The
+ * application rotates the file and reloads the cerver.
  *
  * @param[in,out] settings the settings
  * @param[in] keys_file the path of the file
@@ -360,11 +367,16 @@ CERVER_EXPORT u8 tls_settings_set_ticket_keys (TlsSettings *settings, const char
  * can wait until the client sends more bytes, because the poll does not report what the handshake already read.
  *
  * @param[in,out] settings the settings
- * @param[in] max_bytes the most bytes of early data, 0 turns it off
+ * @param[in] max_bytes the most bytes of early data, at most #TLS_EARLY_DATA_MAX_SIZE; 0 turns it off
+ * @retval 0 kept
+ * @retval 1 a NULL settings, or more bytes than the most: nothing changed
+ * @note With early data the cerver keeps the sessions of TLS 1.3 in its memory, so each one is used only once: they
+ * are not resumed after a reload, nor by another process that shares the keys of the tickets
+ * (tls_settings_set_ticket_keys ()), and their clients have a whole handshake.
  * @warning Early data can be replayed by an attacker (RFC 8446 section 8): a handler that runs from it must be
  * idempotent.
  */
-CERVER_EXPORT void tls_settings_set_early_data (TlsSettings *settings, const u32 max_bytes);
+CERVER_EXPORT u8 tls_settings_set_early_data (TlsSettings *settings, const u32 max_bytes);
 
 /**
  * @brief Turns on the OCSP stapling (RFC 6960, RFC 6066 section 8), off by default.

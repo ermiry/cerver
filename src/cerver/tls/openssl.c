@@ -90,7 +90,7 @@
 #define CRYPTO_TLS_CLIENT_CACHE_SIZE	64
 
 // the keys of the tickets: the current one and the previous ones that still decrypt
-#define CRYPTO_TLS_TICKET_KEYS_MAX		8
+#define CRYPTO_TLS_TICKET_KEYS_MAX		TLS_TICKET_KEYS_MAX
 // the keys of cerver that are kept: the current one and the previous one
 #define CRYPTO_TLS_TICKET_KEYS_KEPT		2
 #define CRYPTO_TLS_TICKET_NAME_SIZE		16
@@ -118,6 +118,10 @@
 #define CRYPTO_TLS_OCSP_RENEW_DIVISOR	2
 // what a refresh returns for a context that does not staple
 #define CRYPTO_TLS_OCSP_NOT_STAPLED		2
+
+// what the library takes as a password that could not be read
+#define CRYPTO_TLS_KEY_NO_PASSWORD		(-1)
+
 // the request to a responder: its content types, its deadline (2^2 s) and the most bytes of its answer (2^16)
 #define CRYPTO_TLS_OCSP_REQUEST_TYPE	"application/ocsp-request"
 #define CRYPTO_TLS_OCSP_RESPONSE_TYPE	"application/ocsp-response"
@@ -698,6 +702,16 @@ static bool crypto_tls_ticket_keys_read (
 			);
 		}
 
+		if (
+			(context->n_ticket_keys == CRYPTO_TLS_TICKET_KEYS_MAX)
+			&& (fread (bytes, 1, sizeof (bytes), file) == sizeof (bytes))
+		) {
+			cerver_log_warning (
+				"The file of the keys of the tickets has more than %d keys, the ones after them are not used: %s",
+				CRYPTO_TLS_TICKET_KEYS_MAX, path
+			);
+		}
+
 		(void) fclose (file);
 
 		retval = (context->n_ticket_keys > 0);
@@ -1124,6 +1138,19 @@ static void crypto_tls_key_release (EVP_PKEY *key) {
 
 }
 
+// a key with a password can not be used: without this method the library asks for it in the terminal of the process,
+// and the start or the reload of a cerver would wait for who answers
+static int crypto_tls_key_password (char *buffer, int size, int writes, void *data) {
+
+	(void) buffer;
+	(void) size;
+	(void) writes;
+	(void) data;
+
+	return CRYPTO_TLS_KEY_NO_PASSWORD;
+
+}
+
 static bool crypto_tls_use_key (
 	const CryptoTlsContext *context, SSL_CTX *ctx, const char *key_path, char *error, const size_t error_size
 ) {
@@ -1137,6 +1164,7 @@ static bool crypto_tls_use_key (
 	}
 
 	else {
+		SSL_CTX_set_default_passwd_cb (ctx, crypto_tls_key_password);
 		retval = (SSL_CTX_use_PrivateKey_file (ctx, key_path, SSL_FILETYPE_PEM) == 1);
 	}
 

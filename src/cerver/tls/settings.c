@@ -331,9 +331,16 @@ u8 tls_settings_set_ticket_keys (TlsSettings *settings, const char *keys_file) {
 
 }
 
-void tls_settings_set_early_data (TlsSettings *settings, const u32 max_bytes) {
+u8 tls_settings_set_early_data (TlsSettings *settings, const u32 max_bytes) {
 
-	if (settings) settings->early_data = max_bytes;
+	u8 retval = 1;
+
+	if (settings && (max_bytes <= TLS_EARLY_DATA_MAX_SIZE)) {
+		settings->early_data = max_bytes;
+		retval = 0;
+	}
+
+	return retval;
 
 }
 
