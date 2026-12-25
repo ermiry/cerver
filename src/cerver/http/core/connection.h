@@ -53,6 +53,13 @@ struct _TlsConnection;
 
 /**
  * @internal
+ * @brief The send timeouts that a thread waits for the client of a stream: the two that its loop gives it at most, and
+ * one more, so its loop is always the one that decides.
+ */
+#define HTTP_CONNECTION_STREAM_WAIT_TIMEOUTS		3
+
+/**
+ * @internal
  * @brief The requests of a pipeline that a loop handles in a row, with their responses sent together, before it
  * handles its other connections.
  */

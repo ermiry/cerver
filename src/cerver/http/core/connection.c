@@ -1033,6 +1033,24 @@ static bool http_connection_output_can_wait (const HttpConnection *connection) {
 
 }
 
+// a thread waits for the client of its response to read. The loop decides when the one of a stream did not in time,
+// and wakes the thread up; the time of the thread itself is longer, and after it nothing else is written
+static void http_connection_output_wait (HttpConnection *connection) {
+
+	const u64 timeout = connection->stream ?
+		(connection->send_timeout * HTTP_CONNECTION_STREAM_WAIT_TIMEOUTS) : http_connection_send_timeout (connection);
+
+	if (
+		!event_loop_output_wait (
+			connection->loop, &connection->output_queued, HTTP_CONNECTION_OUTPUT_RESUME,
+			&connection->output_failed, timeout
+		) && connection->stream && !http_connection_output_is_failed (connection)
+	) {
+		http_connection_output_refuse (connection, EAGAIN);
+	}
+
+}
+
 // a part of the output that a thread wrote for the loop to send: a thread of a pool gives it through the
 // queue of the loop, and waits when its client has too much to read; the loop adds it to its output itself
 static void http_connection_output_give (HttpConnection *connection, HttpConnectionOutput *output, const size_t bytes) {
@@ -1050,10 +1068,7 @@ static void http_connection_output_give (HttpConnection *connection, HttpConnect
 			http_connection_output_can_wait (connection)
 			&& (__atomic_load_n (&connection->output_queued, __ATOMIC_SEQ_CST) > HTTP_CONNECTION_OUTPUT_LIMIT)
 		) {
-			(void) event_loop_output_wait (
-				connection->loop, &connection->output_queued, HTTP_CONNECTION_OUTPUT_RESUME,
-				&connection->output_failed, http_connection_send_timeout (connection)
-			);
+			http_connection_output_wait (connection);
 		}
 	}
 
@@ -1744,6 +1759,9 @@ static void http_connection_output_deadline (HttpConnection *connection) {
 	if (!connection->output_waits) {
 		connection->output_waits = true;
 		connection->output_since = connection->loop->now;
+
+		// its progress counts from when its wait starts
+		if (connection->stream) http2_output_deadline_armed (connection->carrier->http2, connection->stream);
 	}
 
 	const u64 deadline = connection->output_since + connection->output_budget;
@@ -2522,6 +2540,17 @@ static void http_connection_deferred_expired (HttpConnection *connection) {
 
 }
 
+// the output of a response was not taken in its send timeout: a stream is canceled, its connection goes on
+static void http_connection_output_expired (HttpConnection *connection) {
+
+	if (!http_connection_stream_output_rearm (connection)) {
+		if (connection->stream) http2_stream_timeout_send (connection->carrier->http2, connection->stream);
+
+		http_connection_output_fail (connection, EAGAIN);
+	}
+
+}
+
 // the deadline of a connection whose request is of a thread of a pool, or of who completes it: the one of a
 // deferred response that nobody completed, or the one of a client that does not read what was written
 static void http_connection_dispatched_expired (HttpConnection *connection) {
@@ -2529,7 +2558,7 @@ static void http_connection_dispatched_expired (HttpConnection *connection) {
 	const u64 deferred = connection->deferred_deadline;
 
 	if (deferred && (connection->loop->now >= deferred)) http_connection_deferred_expired (connection);
-	else http_connection_output_fail (connection, EAGAIN);
+	else http_connection_output_expired (connection);
 
 }
 
@@ -3563,7 +3592,7 @@ static void http_connection_expired (HttpConnection *connection) {
 
 		// a client that does not read its response
 		case HTTP_CONNECTION_STATE_WRITE:
-			if (!http_connection_stream_output_rearm (connection)) http_connection_output_fail (connection, EAGAIN);
+			http_connection_output_expired (connection);
 			break;
 
 		// also while its handler still runs; or a response, or the verdict of an authentication, that was
@@ -3810,12 +3839,7 @@ static unsigned int http_connection_stream_execute (
 // by itself, so its frames keep the order of the ones of its connection
 static bool http_connection_stream_output_send (HttpConnection *connection) {
 
-	// its progress counts from when its deadline starts
-	if (!connection->deadline) {
-		http_connection_output_deadline (connection);
-
-		http2_output_deadline_armed (connection->stream);
-	}
+	if (!connection->deadline) http_connection_output_deadline (connection);
 
 	http2_stream_output_ready (connection->carrier->http2, connection->stream);
 
@@ -3825,21 +3849,20 @@ static bool http_connection_stream_output_send (HttpConnection *connection) {
 
 // the deadline to send of a connection in the middle of its response ended. The response of a stream whose
 // client takes it, with its windows open and bytes of it in frames since the deadline started, gets its whole
-// send timeout again: it shares its connection with other streams, and each one sends a frame in its turn
+// send timeout again: it shares its connection with other streams, and each one sends a frame in its turn.
+// One that waits for its turn while the other ones send also gets it, but only a few times
 // returns false when nothing moved, or for a connection with a socket: its output fails
 static bool http_connection_stream_output_rearm (HttpConnection *connection) {
 
 	bool rearmed = false;
 
 	if (connection->stream && (http2_output_deadline_expired (
-		connection->stream, connection->carrier->http2->send_window
+		connection->carrier->http2, connection->stream, (connection->state != HTTP_CONNECTION_STATE_WRITE)
 	) == HTTP2_OUTPUT_EXPIRED_REARM)) {
 		connection->output_budget = connection->send_timeout;
 		connection->output_waits = false;
 
 		http_connection_output_deadline (connection);
-
-		http2_output_deadline_armed (connection->stream);
 
 		rearmed = true;
 	}

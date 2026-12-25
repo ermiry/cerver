@@ -686,25 +686,6 @@ typedef enum Http2OutputExpired {
 
 /**
  * @internal
- * @brief The deadline to send of a stream starts: its progress counts from here.
- *
- * @param[in,out] stream the stream
- */
-CERVER_PRIVATE void http2_output_deadline_armed (Http2Stream *stream);
-
-/**
- * @internal
- * @brief Decides what happens with a stream whose deadline to send ended: it gets another one only with its
- * window and the one of its connection open and #HTTP2_OUTPUT_PROGRESS_BYTES of DATA in frames since it was armed.
- *
- * @param[in] stream the stream
- * @param[in] connection_window the window of its connection
- * @return what happens with the stream
- */
-CERVER_PRIVATE Http2OutputExpired http2_output_deadline_expired (const Http2Stream *stream, const i64 connection_window);
-
-/**
- * @internal
  * @brief The deadline of the output of a carrier is the one of what it had when it was armed, never the one of
  * an empty output: with streams that keep writing it is never empty. A zeroed one is not armed.
  */
@@ -913,6 +894,36 @@ typedef struct Http2Connection {
 	bool failed;
 
 } Http2Connection;
+
+/**
+ * @internal
+ * @brief The deadline to send of a stream starts: its progress counts from here.
+ *
+ * @param[in] connection the connection
+ * @param[in,out] stream the stream
+ */
+CERVER_PRIVATE void http2_output_deadline_armed (const Http2Connection *connection, Http2Stream *stream);
+
+/** @internal @brief The most deadlines in a row that a stream gets while the other ones of its connection have the turns. */
+#define HTTP2_OUTPUT_YIELDED_LIMIT				4
+
+/** @internal @brief The ones that it gets in its whole response while a thread writes it: its client never keeps it longer. */
+#define HTTP2_OUTPUT_YIELDED_THREAD_LIMIT		1
+
+/**
+ * @internal
+ * @brief Decides what happens with a stream whose deadline to send ended. It gets another one only with its window
+ * and the one of its connection open, and with #HTTP2_OUTPUT_PROGRESS_BYTES of DATA in frames since it was armed:
+ * its own ones, or the ones of the other streams of its connection while it waits for its turn, a few times in a row.
+ *
+ * @param[in] connection the connection
+ * @param[in,out] stream the stream, that counts the deadlines that it got without a turn
+ * @param[in] thread a thread can wait for the stream: its own bytes do not give it another deadline
+ * @return what happens with the stream
+ */
+CERVER_PRIVATE Http2OutputExpired http2_output_deadline_expired (
+	const Http2Connection *connection, Http2Stream *stream, const bool thread
+);
 
 /**
  * @internal
@@ -1158,6 +1169,15 @@ CERVER_HIDDEN void http2_connection_error (Http2Connection *connection, const Ht
  * @param[in] error the error of the frame
  */
 CERVER_HIDDEN void http2_stream_reset_send (Http2Connection *connection, Http2Stream *stream, const Http2Error error);
+
+/**
+ * @internal
+ * @brief Cancels a stream whose response was not taken in its send timeout: it is not an error of the cerver.
+ *
+ * @param[in,out] connection the connection
+ * @param[in,out] stream the stream
+ */
+CERVER_HIDDEN void http2_stream_timeout_send (Http2Connection *connection, Http2Stream *stream);
 
 /**
  * @internal

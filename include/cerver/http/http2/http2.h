@@ -162,6 +162,13 @@ typedef struct Http2Stats {
 	/** @brief The connections that the cerver ended because of the frames of an attack. */
 	u64 n_abuse_connections;
 
+	/**
+	 * @brief The streams that the cerver canceled because their response was not sent in its send timeout.
+	 *
+	 * @since 3.0b-25
+	 */
+	u64 n_timeout_streams;
+
 } Http2Stats;
 
 /**

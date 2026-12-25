@@ -141,6 +141,7 @@ static void http2_stats_copy (Http2Stats *stats, const Http2Stats *source) {
 	stats->n_stream_errors = CERVER_STATS_GET (source->n_stream_errors);
 	stats->n_connection_errors = CERVER_STATS_GET (source->n_connection_errors);
 	stats->n_abuse_connections = CERVER_STATS_GET (source->n_abuse_connections);
+	stats->n_timeout_streams = CERVER_STATS_GET (source->n_timeout_streams);
 
 }
 

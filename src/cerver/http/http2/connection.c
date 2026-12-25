@@ -740,6 +740,16 @@ void http2_stream_reset_send (Http2Connection *connection, Http2Stream *stream, 
 
 }
 
+void http2_stream_timeout_send (Http2Connection *connection, Http2Stream *stream) {
+
+	if (!stream->reset) CERVER_STATS_ADD (connection->server->stats.n_timeout_streams, 1);
+
+	http2_stream_reset_send (connection, stream, HTTP2_ERROR_CANCEL);
+
+	http2_connection_settle_ask (connection);
+
+}
+
 bool http2_connection_end_given (const Http2Connection *connection, const u32 stream_id) {
 
 	const Http2Stream *stream = http2_connection_stream_find (connection, stream_id);
