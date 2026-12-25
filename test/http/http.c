@@ -732,6 +732,11 @@ int main (void) {
 
 	if (getenv (CLIENT_ONLY_VARIABLE)) {
 		http_tests_client ();
+
+		http_tests_client_stream ();
+
+		http_tests_client_multiplex ();
+
 		return 0;
 	}
 
@@ -850,6 +855,10 @@ int main (void) {
 
 	// the HTTP client, against a server of the test
 	http_tests_client ();
+
+	http_tests_client_stream ();
+
+	http_tests_client_multiplex ();
 
 	(void) printf ("\nDone with HTTP tests!\n\n");
 
