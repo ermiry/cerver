@@ -1,22 +1,26 @@
-Cerver 2.0 adds an HTTP server to the core. An application of the core builds without changes: the 2.0 keeps every function, macro and structure of the 1.9.
+Cerver 2.0.1 fixes the HTTP server, the files, the lobbies and the UDP cervers of the 2.0. An application builds without changes.
 
 ## HTTP
-- An HTTP/1.1 server with keep alive, pipelining and limits
-- Routes in a tree, with groups, params, wildcards & middlewares
-- JSON to read the bodies and to build the responses
-- Uploads of multi-part forms, with their own limits
-- JWT authentication with HMAC, RSA & ECDSA keys
-- Responses with files, streams, ETag, chunks & gzip (with `ZLIB=1`)
-- CORS by origin, trusted proxies & the id of each request
-- Metrics and admin routes to inspect a running cerver
+- Saved files of more than 4 GB, with `http_multi_part_get_saved_size ()`
+- A form with only its last boundary is an empty form
+- A saved file of a form is moved only once
+- A file that grows while it is sent keeps its `Content-Length`
 
-## To update from the 1.9
-- OpenSSL is required to build and to run
+## Files
+- Uploads have a minimum rate, 1024 bytes per second by default
+- `file_cerver_set_min_receive_rate ()` changes it, and 0 turns it off
+
+## Lobbies
+- A player that does not read does not stop the other lobbies
+- The data of a game stays until the packet handlers return
+- A lobby whose poll fails ends, and its players go back to the cerver
+- A client without connections that is dropped leaves its lobby
+
+## Cerver
+- `client_drop ()` can be used in the events of an UDP cerver
+- `cerver_start ()` returns 1 again after a start that failed
+
+## To update from the 2.0
 - Build the applications again with the new headers
-- A cerver of type `CERVER_TYPE_WEB` is now an HTTP server
-- Connections, clients and lobbies can end after the call that ends them returns: check what your code releases after it
-- The guide is in the wiki, in Migration: From 1.9 to 2.0
-
-## The 1.9
-- The 1.9.10 is its last release, also for security fixes
-- The next releases and fixes are only in the 2.0
+- Check the uploads of slow clients, and the forms that can come without parts
+- Every change is in `incompatibilities.md`
