@@ -136,12 +136,27 @@ CERVER_HIDDEN ClientConnectionsStatus client_remove_connection (
 
 /**
  * @internal
+ * @brief Removes a connection from its client, closes it and deletes it. It must be called by the thread that receives
+ * from the connection, or when no thread does.
+ *
+ * @param[in] cerver the cerver
+ * @param[in,out] client the client
+ * @param[in] connection the connection, compared by its address, invalid after a successful call
+ * @retval 0 the connection was dropped
+ * @retval 1 the client does not have it
+ */
+CERVER_HIDDEN u8 client_connection_drop_received (
+	struct _Cerver *cerver, Client *client, Connection *connection
+);
+
+/**
+ * @internal
  * @brief Marks a client that asked to disconnect and asks its other connections to end. The thread that receives from
  * each connection removes it with client_remove_connection (), and the last one deletes the client.
  *
  * @param[in,out] cerver the cerver
- * @param[in,out] client the client, it is still valid after the call
- * @param[in] connection the connection of the request, that its thread removes next
+ * @param[in,out] client the client, only valid after the call while the thread of connection does not remove it
+ * @param[in] connection the connection of the request, that its thread removes next, NULL to ask all of them
  * @return true if the client was not disconnecting, so the caller triggers CERVER_EVENT_CLIENT_DISCONNECTED
  */
 CERVER_HIDDEN bool client_disconnect_request (

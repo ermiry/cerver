@@ -614,10 +614,15 @@ CERVER_EXPORT void client_got_disconnected (Client *client);
 /**
  * @brief Drops a client from the cerver: it unregisters it from the cerver and deletes it.
  *
+ * While a thread of the cerver receives from its connections they are asked to end, like with
+ * connection_drop_request (): the call does not wait, and the last of those threads deletes the client.
+ * The packets that were already received with the one of the handler are still handled.
+ * The delete_data of its data then runs after the call and in another thread, so what it uses must not be released yet.
+ *
  * @param[in,out] cerver the cerver
- * @param[in] client the client, invalid after the call; a NULL argument does nothing
- * @note A packet handler can not call it with the client of its packet: the cerver still uses the connection after the
- * handler returns. It asks its connections to end with connection_drop_request ().
+ * @param[in] client the client, it can not be used after the call; a NULL argument does nothing
+ * @note The cerver deletes a client that disconnects: another thread can only call it once, and with a client that is
+ * still in the cerver.
  */
 CERVER_EXPORT void client_drop (
 	struct _Cerver *cerver, Client *client
@@ -656,10 +661,13 @@ CERVER_EXPORT u8 client_connection_remove (
 /**
  * @brief Removes the connection from the client, ends it and deletes it.
  *
+ * While a thread of the cerver receives from the connection it is asked to end, like with connection_drop_request ():
+ * the call does not wait, and that thread removes it, and the client with its last connection.
+ *
  * @param[in] cerver the cerver
  * @param[in,out] client the client
- * @param[in] connection the connection, invalid after a successful call
- * @retval 0 the connection was dropped
+ * @param[in] connection the connection, it can not be used after a successful call
+ * @retval 0 the connection was dropped or asked to end
  * @retval 1 a NULL argument or the client does not have it
  */
 CERVER_EXPORT u8 client_connection_drop (
