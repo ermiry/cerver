@@ -115,6 +115,8 @@ struct _LobbyMove {
 	struct _Connection *connection;
 	/** @internal @brief The socket of the connection, with a reference. */
 	struct _Socket *socket;
+	/** @internal @brief The connection is a new one of its client, that the max of the main poll can reject. */
+	bool added;
 	/** @internal @brief The next connection that waits. */
 	struct _LobbyMove *next;
 

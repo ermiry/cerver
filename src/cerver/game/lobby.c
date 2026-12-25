@@ -542,7 +542,7 @@ static bool lobby_receive_has (const LobbyReceive *receive, const Connection *co
 }
 
 // returns false if the connection can not wait
-static bool lobby_receive_add (LobbyReceive *receive, Connection *connection) {
+static bool lobby_receive_add (LobbyReceive *receive, Connection *connection, const bool added) {
 
 	bool waits = lobby_receive_has (receive, connection);
 	if (!waits) {
@@ -550,6 +550,7 @@ static bool lobby_receive_add (LobbyReceive *receive, Connection *connection) {
 		if (move) {
 			move->connection = connection;
 			move->socket = socket_reference (connection->socket);
+			move->added = added;
 			move->next = receive->moves;
 			receive->moves = move;
 
@@ -568,7 +569,8 @@ static Lobby *lobby_of_poll (const Connection *connection) {
 
 }
 
-static u8 lobby_connection_place (Cerver *cerver, Connection *connection) {
+// only a connection that was added to its client is new for the cerver poll, the others come back to it
+static u8 lobby_connection_place (Cerver *cerver, Connection *connection, const bool added) {
 
 	u8 retval = 1;
 
@@ -581,7 +583,9 @@ static u8 lobby_connection_place (Cerver *cerver, Connection *connection) {
 	}
 
 	else {
-		retval = connection_register_to_cerver_poll (cerver, connection);
+		retval = added ?
+			connection_register_to_cerver_poll (cerver, connection) :
+			cerver_poll_return_connection (cerver, connection);
 	}
 
 	return retval;
@@ -589,11 +593,14 @@ static u8 lobby_connection_place (Cerver *cerver, Connection *connection) {
 }
 
 // the connection is already out of its last poll
-static u8 lobby_connection_move (Cerver *cerver, const Client *client, Connection *connection) {
+static u8 lobby_connection_move (
+	Cerver *cerver, const Client *client, Connection *connection, const bool added
+) {
 
 	LobbyReceive *receive = lobby_receive_search (cerver, client);
 
-	return (receive && lobby_receive_add (receive, connection)) ? 0 : lobby_connection_place (cerver, connection);
+	return (receive && lobby_receive_add (receive, connection, added)) ?
+		0 : lobby_connection_place (cerver, connection, added);
 
 }
 
@@ -637,7 +644,9 @@ void lobby_receive_end (LobbyReceive *receive) {
 		LobbyMove *next = move->next;
 
 		// a connection that ended was deleted, only its socket can be read
-		if (move->socket->sock_fd > -1) (void) lobby_connection_place (receive->cerver, move->connection);
+		if (move->socket->sock_fd > -1) {
+			(void) lobby_connection_place (receive->cerver, move->connection, move->added);
+		}
 
 		socket_delete (move->socket);
 		if (move != &receive->first) free (move);
@@ -680,7 +689,7 @@ u8 lobby_connection_added (Cerver *cerver, const Client *client, Connection *con
 	}
 
 	if (cerver->handler_type == CERVER_HANDLER_TYPE_POLL) {
-		retval = lobby_connection_move (cerver, client, connection);
+		retval = lobby_connection_move (cerver, client, connection, true);
 	}
 
 	game_cerver_unlock (cerver);
@@ -697,7 +706,7 @@ static void lobby_player_connections_return (Lobby *lobby, Player *player) {
 		Connection *connection = (Connection *) le->data;
 
 		if (!lobby_poll_unregister_connection (lobby, player, connection)) {
-			(void) lobby_connection_move (lobby->cerver, player->client, connection);
+			(void) lobby_connection_move (lobby->cerver, player->client, connection, false);
 		}
 	}
 
@@ -714,7 +723,7 @@ static void lobby_player_connections_take (Lobby *lobby, Player *player) {
 			!cerver_poll_is_reserved (lobby->cerver, connection->socket->sock_fd)
 			&& !connection_unregister_from_cerver_poll (lobby->cerver, connection)
 		) {
-			(void) lobby_connection_move (lobby->cerver, player->client, connection);
+			(void) lobby_connection_move (lobby->cerver, player->client, connection, false);
 		}
 	}
 
@@ -1160,7 +1169,8 @@ static void lobby_wake_drain (const Lobby *lobby) {
 
 }
 
-// the poll works on its own copy of the fds, with the pipe that wakes it up at the end
+// the poll works on its own copy of the fds that are in use, with the pipe that wakes it up at the end:
+// poll () fails with more fds than the ones that the process can open, and a lobby can have more places than them
 // returns the copy, that grows with the fds of the lobby, or NULL on error
 static struct pollfd *lobby_poll_copy_fds (
 	Lobby *lobby, struct pollfd *polled, u32 *polled_size, u32 *n_fds
@@ -1175,18 +1185,24 @@ static struct pollfd *lobby_poll_copy_fds (
 			polled = bigger;
 			*polled_size = size;
 		}
+
+		else {
+			free (polled);
+			polled = NULL;
+		}
 	}
 
-	if (polled && (size <= *polled_size)) {
-		if (lobby->max_players_fds) {
-			(void) memcpy (polled, lobby->players_fds, lobby->max_players_fds * sizeof (struct pollfd));
+	if (polled) {
+		u32 count = 0;
+		for (u32 i = 0; i < lobby->max_players_fds; i++) {
+			if (lobby->players_fds[i].fd > -1) polled[count++] = lobby->players_fds[i];
 		}
 
-		polled[lobby->max_players_fds].fd = lobby->wake_fds[LOBBY_WAKE_READ];
-		polled[lobby->max_players_fds].events = POLLIN;
-		polled[lobby->max_players_fds].revents = 0;
+		polled[count].fd = lobby->wake_fds[LOBBY_WAKE_READ];
+		polled[count].events = POLLIN;
+		polled[count].revents = 0;
 
-		*n_fds = lobby->max_players_fds;
+		*n_fds = count;
 	}
 
 	game_cerver_unlock (lobby->cerver);
@@ -1294,11 +1310,8 @@ void lobby_poll (void *ptr) {
 
 			if (polled[n_fds].revents) lobby_wake_drain (lobby);
 
-			// every slot is checked, the players that left leave holes
 			for (u32 i = 0; (i < n_fds) && lobby_is_running (lobby); i++) {
-				if ((polled[i].fd > -1) && polled[i].revents) {
-					lobby_poll_handle (lobby, &polled[i], buffer, buffer_size);
-				}
+				if (polled[i].revents) lobby_poll_handle (lobby, &polled[i], buffer, buffer_size);
 			}
 		}
 
@@ -1724,6 +1737,9 @@ static void *lobby_poll_thread (void *cerver_lobby_ptr) {
 	game_work_start (&work, cerver);
 
 	lobby_poll (cerver_lobby);
+
+	// without its poll nothing receives from the players: the lobby ends, and they go back to the cerver
+	if (lobby_is_running (lobby)) (void) lobby_teardown ((GameCerver *) cerver->cerver_data, lobby);
 
 	cerver_lobby_delete (cerver_lobby);
 
