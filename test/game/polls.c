@@ -72,7 +72,8 @@
 #define POLLS_APP_WAIT					10
 #define POLLS_APP_TEARDOWN				11
 #define POLLS_APP_BROADCAST				12
-#define POLLS_APP_TYPES					13
+#define POLLS_APP_LOBBY					13
+#define POLLS_APP_TYPES					14
 
 #define POLLS_CERVER_EVENTS				(CERVER_EVENT_UNKNOWN + 1)
 #define POLLS_GAME_TYPES				(GAME_PACKET_TYPE_LOBBY_DESTROY + 1)
@@ -104,6 +105,8 @@ typedef struct PollsPlayer {
 	unsigned int game[POLLS_GAME_TYPES];
 	unsigned int authenticated;
 	unsigned int teardown;
+	unsigned int errors;
+	bool gets_errors;
 
 	LobbySummary summary;
 	SessionToken token;
@@ -160,6 +163,9 @@ static bool polls_update_waits = false;
 static unsigned int polls_slow_updates = 0;
 static unsigned int polls_teardowns = 0;
 
+static bool polls_join_ends = false;
+static unsigned int polls_final_ends = 0;
+
 static PollsBroadcast polls_broadcast = POLLS_BROADCAST_NONE;
 static unsigned int polls_updates = 0;
 static unsigned int polls_broadcast_dropped = 0;
@@ -196,6 +202,9 @@ static void polls_reset (void) {
 	polls_update_waits = false;
 	polls_slow_updates = 0;
 	polls_teardowns = 0;
+
+	polls_join_ends = false;
+	polls_final_ends = 0;
 
 	polls_broadcast = POLLS_BROADCAST_NONE;
 	polls_updates = 0;
@@ -256,6 +265,7 @@ static void polls_events_register (Cerver *cerver) {
 
 	const CerverEventType types[] = {
 		CERVER_EVENT_STARTED,
+		CERVER_EVENT_LOBBY_CREATE, CERVER_EVENT_LOBBY_JOIN,
 		CERVER_EVENT_LOBBY_LEAVE, CERVER_EVENT_LOBBY_DESTROY,
 		CERVER_EVENT_CLIENT_CLOSE_CONNECTION, CERVER_EVENT_CLIENT_DROPPED, CERVER_EVENT_CLIENT_DISCONNECTED
 	};
@@ -281,12 +291,49 @@ static void polls_answer (const Packet *packet, const u32 type) {
 
 }
 
+// a frame that takes longer than the timeout of the players
+static void polls_game_update_slow (void *lobby_ptr) {
+
+	(void) lobby_ptr;
+
+	if (__atomic_exchange_n (&polls_update_waits, false, __ATOMIC_SEQ_CST)) {
+		test_counter_add (&polls_slow_updates);
+		(void) sleep (POLLS_SLOW_SECONDS);
+	}
+
+}
+
+// a game that starts and ends in the handler of a packet, that has the lock, so the thread of the lobby ends it
+static void polls_app_lobby (const Packet *packet) {
+
+	GameCerver *game = (GameCerver *) packet->cerver->cerver_data;
+
+	Lobby *lobby = lobby_create (packet->cerver, packet->client, true, NULL, POLLS_MAX_PLAYERS);
+	test_check_ptr (lobby);
+
+	game_cerver_lock (packet->cerver);
+
+	lobby->game_type = game_type_get_with_name (game->game_types, POLLS_GAME_TYPE);
+	test_check_ptr (lobby->game_type);
+	lobby_set_update (lobby, polls_game_update_slow);
+	game_cerver_register_lobby (game, lobby);
+
+	test_check_unsigned_eq (lobby_start (packet->cerver, lobby), 0, NULL);
+	lobby->in_game = true;
+	test_check_int_eq (lobby_teardown (game, lobby), 0, NULL);
+
+	game_cerver_unlock (packet->cerver);
+
+}
+
 static void polls_app_handle (const Packet *packet, unsigned int counters[POLLS_APP_TYPES]) {
 
 	const u32 type = packet->header.request_type;
 	test_check (type < POLLS_APP_TYPES, "got an unknown app packet");
 
 	if (type == POLLS_APP_WAIT) polls_gate_wait ();
+
+	else if (type == POLLS_APP_LOBBY) polls_app_lobby (packet);
 
 	else if (type == POLLS_APP_TEARDOWN) {
 		(void) lobby_teardown ((GameCerver *) packet->cerver->cerver_data, packet->lobby);
@@ -365,18 +412,6 @@ static void polls_game_update (void *cerver_lobby_ptr) {
 
 }
 
-// a frame that takes longer than the timeout of the players
-static void polls_game_update_slow (void *lobby_ptr) {
-
-	(void) lobby_ptr;
-
-	if (__atomic_exchange_n (&polls_update_waits, false, __ATOMIC_SEQ_CST)) {
-		test_counter_add (&polls_slow_updates);
-		(void) sleep (POLLS_SLOW_SECONDS);
-	}
-
-}
-
 static void *polls_game_start (void *lobby_ptr) {
 
 	Lobby *lobby = (Lobby *) lobby_ptr;
@@ -404,6 +439,28 @@ static void *polls_game_end (void *lobby_ptr) {
 
 }
 
+static void polls_on_join (void *lobby_player_ptr) {
+
+	const LobbyPlayer *lobby_player = (const LobbyPlayer *) lobby_player_ptr;
+
+	if (__atomic_load_n (&polls_join_ends, __ATOMIC_SEQ_CST)) {
+		test_check_int_eq (lobby_teardown (NULL, lobby_player->lobby), 0, NULL);
+	}
+
+}
+
+// the init of the game type gets the owner
+static void polls_on_init (void *lobby_player_ptr) { polls_on_join (lobby_player_ptr); }
+
+// what ended before the cerver releases its data
+static void polls_final_action (void *args) {
+
+	(void) args;
+
+	__atomic_store_n (&polls_final_ends, polls_read (&polls_end_callbacks), __ATOMIC_SEQ_CST);
+
+}
+
 static void polls_game_type_register (const Cerver *cerver, const PollsConfig *config) {
 
 	GameType *game_type = game_type_create (POLLS_GAME_TYPE, NULL, NULL, polls_game_start, polls_game_end);
@@ -415,6 +472,8 @@ static void polls_game_type_register (const Cerver *cerver, const PollsConfig *c
 
 	game_type_set_player_timeout (game_type, config->player_timeout);
 	game_type_set_fps (game_type, POLLS_FPS);
+	game_type_set_on_lobby_join (game_type, polls_on_join);
+	game_type_set_init (game_type, polls_on_init);
 
 	test_check_int_eq (game_type_register (((GameCerver *) cerver->cerver_data)->game_types, game_type), 0, NULL);
 
@@ -468,6 +527,7 @@ static void polls_cerver_start (PollsCerver *polls, const PollsConfig *config) {
 
 	polls_events_register (polls->cerver);
 	polls_game_type_register (polls->cerver, config);
+	game_set_final_action ((GameCerver *) polls->cerver->cerver_data, polls_final_action, NULL);
 
 	test_check_int_eq (pthread_create (&polls->thread, NULL, polls_cerver_thread, polls), 0, NULL);
 	polls_check_event (CERVER_EVENT_STARTED, 1);
@@ -582,7 +642,10 @@ static void polls_receive_packet (PollsPlayer *player) {
 			if (header.request_type == CERVER_PACKET_TYPE_TEARDOWN) player->teardown += 1;
 			break;
 
-		case PACKET_TYPE_ERROR: fail ("the cerver answered with an error"); break;
+		case PACKET_TYPE_ERROR:
+			test_check (player->gets_errors, "the cerver answered with an error");
+			player->errors += 1;
+			break;
 
 		default: break;
 	}
@@ -712,9 +775,7 @@ static void polls_login_with_token (PollsPlayer *player, const PollsCerver *poll
 
 }
 
-static void polls_create (PollsPlayer *player) {
-
-	const unsigned int created = player->game[GAME_PACKET_TYPE_LOBBY_CREATE];
+static void polls_create_send (PollsPlayer *player) {
 
 	LobbyCreate request;
 	serializer_object_init (&lobby_create_request_schema, &request);
@@ -724,11 +785,18 @@ static void polls_create (PollsPlayer *player) {
 		PACKET_TYPE_GAME, GAME_PACKET_TYPE_LOBBY_CREATE, &lobby_create_request_schema, &request
 	));
 
+}
+
+static void polls_create (PollsPlayer *player) {
+
+	const unsigned int created = player->game[GAME_PACKET_TYPE_LOBBY_CREATE];
+
+	polls_create_send (player);
 	polls_wait (player, &player->game[GAME_PACKET_TYPE_LOBBY_CREATE], created + 1);
 
 }
 
-static void polls_join (PollsPlayer *player, const char *lobby_id) {
+static void polls_join_send (PollsPlayer *player, const char *lobby_id) {
 
 	LobbyJoin request;
 	serializer_object_init (&lobby_join_request_schema, &request);
@@ -739,6 +807,11 @@ static void polls_join (PollsPlayer *player, const char *lobby_id) {
 		PACKET_TYPE_GAME, GAME_PACKET_TYPE_LOBBY_JOIN, &lobby_join_request_schema, &request
 	));
 
+}
+
+static void polls_join (PollsPlayer *player, const char *lobby_id) {
+
+	polls_join_send (player, lobby_id);
 	polls_wait (player, &player->game[GAME_PACKET_TYPE_LOBBY_JOIN], 1);
 
 }
@@ -1730,6 +1803,114 @@ static void test_polls_late_lobby_threads (void) {
 
 }
 
+// waits for the answer of a request whose action ended the lobby
+static void polls_check_refused (PollsPlayer *player, const unsigned int destroys) {
+
+	polls_wait (player, &player->errors, 1);
+	player->errors = 0;
+
+	polls_check_event (CERVER_EVENT_LOBBY_DESTROY, destroys);
+
+}
+
+// the action of a player that joins, or the init of the game, ends the lobby
+static void polls_join_ending (const CerverHandlerType handler_type, const bool search) {
+
+	const PollsConfig config = { handler_type, false, false, POLLS_NO_TIMEOUT };
+	PollsCerver polls;
+	polls_cerver_start (&polls, &config);
+
+	PollsPlayer owner, player;
+	polls_connect (&owner, &polls);
+	polls_connect (&player, &polls);
+	owner.gets_errors = player.gets_errors = true;
+
+	// the lobby that the player created
+	__atomic_store_n (&polls_join_ends, true, __ATOMIC_SEQ_CST);
+	polls_create_send (&owner);
+	polls_check_refused (&owner, 1);
+
+	// the one of another player
+	__atomic_store_n (&polls_join_ends, false, __ATOMIC_SEQ_CST);
+	polls_create (&owner);
+	__atomic_store_n (&polls_join_ends, true, __ATOMIC_SEQ_CST);
+	polls_join_send (&player, search ? "" : owner.summary.id);
+	polls_check_refused (&player, 2);
+
+	// the one that the owner prepares
+	__atomic_store_n (&polls_join_ends, false, __ATOMIC_SEQ_CST);
+	polls_create (&owner);
+	__atomic_store_n (&polls_join_ends, true, __ATOMIC_SEQ_CST);
+	polls_send_one (&owner, polls_lobby_packet (GAME_PACKET_TYPE_GAME_INIT, owner.summary.id));
+	polls_check_refused (&owner, 3);
+
+	// the clients can play again
+	__atomic_store_n (&polls_join_ends, false, __ATOMIC_SEQ_CST);
+	owner.gets_errors = player.gets_errors = false;
+	polls_play_again (&owner);
+	polls_play_again (&player);
+
+	polls_go (&owner, POLLS_GONE_CLOSE);
+	polls_go (&player, POLLS_GONE_CLOSE);
+	polls_check_event (CERVER_EVENT_CLIENT_DROPPED, 2);
+	polls_check_event (CERVER_EVENT_LOBBY_DESTROY, 5);
+
+	polls_cerver_stop (&polls);
+	polls_check_totals (2, 5, 2, 0);
+
+	// only the lobbies that a player could use
+	test_check_unsigned_eq (polls_read (&polls_events[CERVER_EVENT_LOBBY_CREATE]), 4, "LOBBY_CREATE");
+	test_check_unsigned_eq (polls_read (&polls_events[CERVER_EVENT_LOBBY_JOIN]), 0, "LOBBY_JOIN");
+
+}
+
+static void test_polls_join_ending_poll (void) {
+
+	polls_join_ending (CERVER_HANDLER_TYPE_POLL, false);
+	polls_join_ending (CERVER_HANDLER_TYPE_POLL, true);
+
+}
+
+static void test_polls_join_ending_threads (void) {
+
+	polls_join_ending (CERVER_HANDLER_TYPE_THREADS, false);
+	polls_join_ending (CERVER_HANDLER_TYPE_THREADS, true);
+
+}
+
+// a request that the cerver handles while it is drained ends a lobby, before the cerver releases what it uses
+static void test_polls_drain_ending (void) {
+
+	PollsCerver polls;
+	polls_cerver_start (&polls, &polls_config_threads);
+
+	PollsPlayer player;
+	polls_connect (&player, &polls);
+
+	Packet *packets[POLLS_MAX_PACKETS];
+	unsigned int n_packets = 0;
+	packets[n_packets++] = polls_app_packet (POLLS_APP_WAIT);
+	packets[n_packets++] = polls_app_packet (POLLS_APP_LOBBY);
+	polls_send (&player, packets, n_packets);
+	polls_gate_check_entered ();
+
+	__atomic_store_n (&polls_end_waits, true, __ATOMIC_SEQ_CST);
+
+	polls_cerver_shutdown (&polls);
+	pthread_t thread;
+	test_check_int_eq (pthread_create (&thread, NULL, polls_cerver_teardown_thread, polls.cerver), 0, NULL);
+	polls_wait (&player, &player.teardown, 1);
+
+	polls_gate_open ();
+	polls_thread_join (thread, "cerver_teardown () did not return");
+
+	test_check_unsigned_eq (polls_read (&polls_end_callbacks), 1, NULL);
+	test_check_unsigned_eq (polls_read (&polls_final_ends), 1, "the lobby ended after the handlers of the cerver");
+
+	polls_close (&player);
+
+}
+
 #pragma endregion
 
 void game_tests_polls (void) {
@@ -1764,6 +1945,9 @@ void game_tests_polls (void) {
 	test_run (test_polls_late_lobby_threads);
 	test_run (test_polls_teardown_inactive_poll);
 	test_run (test_polls_teardown_inactive_threads);
+	test_run (test_polls_join_ending_poll);
+	test_run (test_polls_join_ending_threads);
+	test_run (test_polls_drain_ending);
 
 	(void) printf ("Done with GAME polls tests!\n\n");
 
