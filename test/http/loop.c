@@ -1578,7 +1578,7 @@ static void *loop_observer_set (void *event_data_ptr) {
 
 	CerverEventData *event_data = (CerverEventData *) event_data_ptr;
 
-	const EventLoopGroup *group = event_data->cerver->event_loops;
+	const EventLoopGroup *group = __atomic_load_n (&event_data->cerver->event_loops, __ATOMIC_SEQ_CST);
 	for (unsigned int idx = 0; group && (idx < group->n_loops); idx++) {
 		group->loops[idx]->observer = loop_observe;
 	}
@@ -1702,7 +1702,7 @@ static void loop_server_wait (
 // the connections that the loops of a cerver still have: a loop counts one out after its last send
 static unsigned int loop_server_connections (const LoopServer *server) {
 
-	const EventLoopGroup *group = server->cerver->event_loops;
+	const EventLoopGroup *group = __atomic_load_n (&server->cerver->event_loops, __ATOMIC_SEQ_CST);
 	test_check_ptr (group);
 
 	unsigned int connections = 0;
@@ -1717,7 +1717,7 @@ static unsigned int loop_server_connections (const LoopServer *server) {
 // the sends that the loops of a cerver that stopped asked their backends for
 static u64 loop_server_sends (const LoopServer *server) {
 
-	const EventLoopGroup *group = server->cerver->event_loops;
+	const EventLoopGroup *group = __atomic_load_n (&server->cerver->event_loops, __ATOMIC_SEQ_CST);
 	test_check_ptr (group);
 
 	u64 sends = 0;
@@ -2237,8 +2237,9 @@ static void test_loop_per_core (void) {
 
 	loop_server_shutdown (server);
 
-	test_check_ptr (server->cerver->event_loops);
-	test_check_unsigned_eq (server->cerver->event_loops->n_loops, processors, NULL);
+	const EventLoopGroup *group = __atomic_load_n (&server->cerver->event_loops, __ATOMIC_SEQ_CST);
+	test_check_ptr (group);
+	test_check_unsigned_eq (group->n_loops, processors, NULL);
 
 	loop_server_end (server);
 
@@ -2314,8 +2315,9 @@ static void test_loop_listeners (void) {
 
 	loop_server_shutdown (server);
 
-	test_check_ptr (server->cerver->event_loops);
-	test_check_unsigned_eq (server->cerver->event_loops->n_loops, LOOP_LISTENERS_LOOPS, NULL);
+	const EventLoopGroup *group = __atomic_load_n (&server->cerver->event_loops, __ATOMIC_SEQ_CST);
+	test_check_ptr (group);
+	test_check_unsigned_eq (group->n_loops, LOOP_LISTENERS_LOOPS, NULL);
 
 	loop_server_end (server);
 
