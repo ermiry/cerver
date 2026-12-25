@@ -21,8 +21,89 @@ struct _Cerver;
 struct _Client;
 struct _Connection;
 
+struct _GameCerver;
 struct _Lobby;
 struct _Socket;
+
+/**
+ * @internal
+ * @brief Takes the lock of a game cerver, as game_cerver_lock ().
+ *
+ * Every lock of the library is taken here, so a thread knows if it already has one.
+ *
+ * @param[in,out] game the game cerver
+ */
+CERVER_HIDDEN void game_lock_take (struct _GameCerver *game);
+
+/**
+ * @internal
+ * @brief Releases the lock of a game cerver, as game_cerver_unlock ().
+ *
+ * @param[in,out] game the game cerver
+ */
+CERVER_HIDDEN void game_lock_release (struct _GameCerver *game);
+
+/**
+ * @internal
+ * @brief The current thread has the lock of any game cerver.
+ *
+ * @return true when it has it
+ */
+CERVER_HIDDEN bool game_lock_is_taken (void);
+
+/**
+ * @internal
+ * @brief What the current thread does for a lobby, that the teardown of its cerver waits for.
+ *
+ * It lives in the stack of the thread, that can have more than one: the end of a lobby can end another one.
+ */
+struct _GameWork {
+
+	/** @internal @brief The game cerver of the lobby. */
+	const struct _GameCerver *game;
+	/** @internal @brief What the thread was already doing. */
+	struct _GameWork *previous;
+
+};
+
+/** @internal @brief What the current thread does for a lobby, see struct _GameWork. */
+typedef struct _GameWork GameWork;
+
+/**
+ * @internal
+ * @brief The current thread starts to run a lobby, or its end.
+ *
+ * @param[out] work the work, that must be alive until game_work_end ()
+ * @param[in] cerver the cerver of the lobby
+ */
+CERVER_HIDDEN void game_work_start (GameWork *work, const struct _Cerver *cerver);
+
+/**
+ * @internal
+ * @brief The current thread ends the last work that it started.
+ *
+ * @param[in] work the work
+ */
+CERVER_HIDDEN void game_work_end (const GameWork *work);
+
+/**
+ * @internal
+ * @brief The teardown of a cerver would wait for the current thread: it has the lock of its game cerver, or it runs
+ * one of its lobbies or the end of one.
+ *
+ * @param[in] cerver the cerver, of any type
+ * @return true when the thread can not wait for the lobbies of the cerver
+ */
+CERVER_HIDDEN bool game_thread_is_of_cerver (const struct _Cerver *cerver);
+
+/**
+ * @internal
+ * @brief Tears down every lobby and waits for the threads of the events, that can use the game cerver,
+ * until none of them is left.
+ *
+ * @param[in,out] cerver the cerver, whose connections and handlers ended
+ */
+CERVER_HIDDEN void game_cerver_end_lobbys (struct _Cerver *cerver);
 
 /**
  * @internal

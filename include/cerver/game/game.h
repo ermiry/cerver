@@ -255,6 +255,9 @@ CERVER_PRIVATE void game_cerver_lobby_thread_end (const struct _Cerver *cerver);
 /**
  * @brief Registers a lobby in the game cerver; a lobby that is already registered is logged and ignored.
  *
+ * From then on cerver_teardown () can end it: an application that starts it after this does both with the lock of the
+ * game cerver (game_cerver_lock ()), or takes its own reference before.
+ *
  * @param[in,out] game_cerver the game cerver
  * @param[in] lobby the lobby, the game cerver keeps its reference
  */
