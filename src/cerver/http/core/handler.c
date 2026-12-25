@@ -2814,6 +2814,8 @@ static int http_receive_handle_message_completed (llhttp_t *parser) {
 		return HPE_PAUSED;
 	}
 
+	if (http_receive_parts_end (http_receive)) return HTTP_RECEIVE_PARSER_STOP;
+
 	http_receive->receive_status = HTTP_RECEIVE_STATUS_COMPLETED;
 	http_receive->stage = HTTP_STAGE_HANDLER;
 

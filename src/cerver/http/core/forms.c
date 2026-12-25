@@ -967,4 +967,12 @@ int http_receive_parts_execute (
 
 }
 
+// a multi-part body without its last boundary is not complete: its last part can be cut
+int http_receive_parts_end (HttpReceive *http_receive) {
+
+	return (http_receive->mpart_parser && !multipart_parser_is_complete (http_receive->mpart_parser)) ?
+		http_receive_reject (http_receive, bad_request_error, HTTP_RECEIVE_STATUS_PARSER_ERROR) : 0;
+
+}
+
 #pragma endregion
