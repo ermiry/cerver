@@ -1337,6 +1337,7 @@ static void server_test_watch_handler (
 static unsigned int server_tunnel_opens = 0;
 static unsigned int server_tunnel_messages = 0;
 static unsigned int server_tunnel_closes = 0;
+static unsigned int server_tunnel_errors = 0;
 static unsigned int server_tunnel_close_code = 0;
 
 static void server_tunnel_counters_reset (void) {
@@ -1397,9 +1398,18 @@ static void server_tunnel_count_on_message (
 
 }
 
+static void server_tunnel_count_on_error (HttpWebSocket *web_socket, const HttpWebSocketError error) {
+
+	(void) web_socket;
+	(void) error;
+
+	test_counter_add (&server_tunnel_errors);
+
+}
+
 static const HttpWebSocketHandlers server_tunnel_count_handlers = {
 	NULL, server_tunnel_on_open, server_tunnel_count_on_message, NULL,
-	NULL, NULL, server_tunnel_on_close, NULL, NULL
+	NULL, NULL, server_tunnel_on_close, server_tunnel_count_on_error, NULL
 };
 
 // a WebSocket that answers some times and closes: its last messages are still in its queue when it does
@@ -6753,6 +6763,52 @@ static void test_server_tunnel_bye (void) {
 
 }
 
+// the answers of the messages that came in the same DATA as the close of the client go before the one of its close
+static void test_server_tunnel_last_answers (void) {
+
+	ServerTest *server = server_test_start (NULL);
+	server_tunnel_counters_reset ();
+
+	Http2TestClient client;
+	http2_client_connect (&client, server->port);
+
+	server_tunnel_open (&client, 1);
+	server_tunnel_send_messages (&client, 1, SERVER_TUNNEL_BYE_MESSAGES, true);
+	server_tunnel_expect_bye (&client, 1);
+	server_tunnel_expect_end (&client, 1);
+
+	server_tunnel_wait_close (SERVER_TUNNEL_NORMAL);
+
+	http2_client_close (&client);
+	server_test_stop (server);
+
+}
+
+// a stream that is reset while the close of its client waits for the methods: all of them run, and the WebSocket ends
+// with the code of its client, without an error
+static void test_server_tunnel_last_reset (void) {
+
+	if (server_test_handler_type == CERVER_HANDLER_TYPE_EVENTS) {
+		ServerTest *server = server_test_start (NULL);
+		server_tunnel_counters_reset ();
+		__atomic_store_n (&server_tunnel_errors, 0, __ATOMIC_SEQ_CST);
+
+		Http2TestClient client;
+		http2_client_connect (&client, server->port);
+		server_tunnel_open_path (&client, 1, server_tunnel_count_path);
+		server_tunnel_send_messages (&client, 1, SERVER_TUNNEL_LAST_MESSAGES, true);
+		(void) test_wait_counter (&server_tunnel_messages, 1, TEST_WAIT_SECONDS);
+		http2_client_send_word (&client, HTTP2_FRAME_TYPE_RST_STREAM, 1, HTTP2_ERROR_CANCEL);
+
+		server_tunnel_check_messages (SERVER_TUNNEL_NORMAL);
+		test_check_unsigned_eq (__atomic_load_n (&server_tunnel_errors, __ATOMIC_SEQ_CST), 0, NULL);
+
+		http2_client_close (&client);
+		server_test_stop (server);
+	}
+
+}
+
 // the last messages of a WebSocket wait for the window of the connection, that another response used, and leave in
 // their order when it opens
 static void test_server_tunnel_closed_connection (void) {
@@ -9552,6 +9608,8 @@ static void server_tests_model (const CerverHandlerType handler_type, const unsi
 	test_run (test_server_tunnel_fields);
 	test_run (test_server_tunnel_last_messages);
 	test_run (test_server_tunnel_bye);
+	test_run (test_server_tunnel_last_answers);
+	test_run (test_server_tunnel_last_reset);
 	test_run (test_server_tunnel_refused);
 	test_run (test_server_tunnel_peer_end);
 	test_run (test_server_tunnel_early_end);

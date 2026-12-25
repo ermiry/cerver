@@ -1930,6 +1930,52 @@ static void server_flood_create (ServerFlood *flood) {
 
 }
 
+// the seconds of a close that only waits for a method that already ended: less than its close timeout
+#define SERVER_LAST_SECONDS					2
+
+// the answer of a message goes before the one of the close that came with it, in the same record (wss)
+static void test_server_last_answer (const TestCertificates *certificates) {
+
+	// a text and a close with 1000, with masks of zeros, and what the cerver sends for them
+	static const unsigned char sent[] = {
+		0x81, 0x84, 0, 0, 0, 0, 'l', 'a', 's', 't',
+		0x88, 0x82, 0, 0, 0, 0, 0x03, 0xe8
+	};
+
+	static const unsigned char expected[] = { 0x81, 0x04, 'l', 'a', 's', 't', 0x88, 0x02, 0x03, 0xe8 };
+
+	TlsServer *server = server_start (server_settings (certificates));
+
+	RawTlsOptions options = server_options (certificates);
+	RawTls *raw = raw_tls_connect (server->port, &options);
+	test_check_true (raw->connected);
+	server_read_timeout (raw);
+	test_check_unsigned_eq (raw_tls_request (raw, server_flood_socket_request, NULL, 0), 101, NULL);
+
+	const double start = test_wait_now ();
+	size_t written = 0;
+	test_check_int_eq (SSL_write_ex (raw->ssl, sent, sizeof (sent), &written), 1, NULL);
+
+	unsigned char received[sizeof (expected)];
+	size_t length = 0;
+	size_t last = 1;
+	while ((length < sizeof (received)) && last) {
+		last = 0;
+		(void) SSL_read_ex (raw->ssl, received + length, sizeof (received) - length, &last);
+		length += last;
+	}
+
+	test_check_unsigned_eq (length, sizeof (expected), "the answers did not arrive");
+	test_check (!memcmp (received, expected, sizeof (expected)), "the answer of the message is not before the close");
+	if (!tls_test_under_valgrind ()) {
+		test_check ((test_wait_now () - start) < (double) SERVER_LAST_SECONDS, "the close waited for its timeout");
+	}
+
+	raw_tls_close (raw);
+	server_stop (server);
+
+}
+
 // the other clients of an event loop have their turn while a client sends records without data: a new one is answered
 // before what comes at the end of those records, that is answered too
 static void test_server_flood (const TestCertificates *certificates, const ServerFloodType type) {
@@ -2377,6 +2423,7 @@ static void server_tests (const TestCertificates *certificates) {
 	test_server_flush_mark (certificates);
 	test_server_records (certificates);
 	test_server_answers (certificates);
+	test_server_last_answer (certificates);
 
 	test_server_slow_types (certificates);
 	test_server_slow_body (certificates, false);

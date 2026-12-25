@@ -59,6 +59,18 @@
 #define SERVER_TEST_TEXT_SIZE				(1 << 7)
 #define SERVER_TEST_CODE_SIZE				(1 << 6)
 
+// the messages that a client sends together with its close, and the bytes of all of them
+#define SERVER_TEST_LAST_MESSAGES			5
+#define SERVER_TEST_LAST_SIZE				(1 << 9)
+
+// the time that a connection takes to wait for its next frames, and the milliseconds without a frame
+#define SERVER_TEST_LAST_MICROSECONDS		(1 << 17)
+#define SERVER_TEST_LAST_QUIET				(1 << 8)
+
+// a queue of the pool that some connections fill, and the connections that end while it is full
+#define SERVER_TEST_FULL_QUEUE				2
+#define SERVER_TEST_FULL_CONNECTIONS		8
+
 // the senders of the test of the concurrent sends, and the messages of each one
 #define SERVER_TEST_SENDERS					8
 #define SERVER_TEST_SENDER_MESSAGES			(1 << 7)
@@ -189,6 +201,9 @@ static ServerTestCounters counters;
 
 // the blocked methods go on
 static unsigned int server_test_released = 0;
+
+// the size of the queue of the pool, 0 for the default
+static unsigned int server_test_queue_size = 0;
 
 // the connections join a room in their on_open ()
 static unsigned int server_test_join_on_open = 0;
@@ -459,6 +474,10 @@ static bool server_test_command (HttpWebSocket *web_socket, const char *text) {
 	else if (!strcmp (text, "fill")) server_test_fill (web_socket);
 	else if (!strcmp (text, "fill-wait")) server_test_fill_wait (web_socket);
 	else if (!strcmp (text, "close")) (void) http_web_socket_close (web_socket, 4001, "asked");
+	else if (!strcmp (text, "close-block")) {
+		(void) http_web_socket_close (web_socket, 4001, "asked");
+		server_test_block (web_socket);
+	}
 	else command = false;
 
 	return command;
@@ -843,6 +862,11 @@ static void server_test_routes (HttpCerver *http_cerver) {
 	test_check_ptr (loop);
 	http_web_socket_settings_set_loop_callbacks (http_endpoint_get_web_socket_settings (loop), true);
 
+	// a close that waits for a method that already ended would be late
+	http_web_socket_settings_set_close_timeout_milliseconds (
+		http_endpoint_get_web_socket_settings (loop), SERVER_TEST_PATIENT_CLOSE_TIMEOUT
+	);
+
 	HttpEndpoint *plain = http_group_get (ws, "plain", server_test_plain_handler);
 	http_endpoint_set_web_socket_handlers (plain, &server_test_echo_handlers);
 
@@ -959,6 +983,7 @@ static ServerTest *server_test_start (const unsigned int max_connections) {
 	cerver_set_reusable_address_flags (cerver, true);
 	test_check_unsigned_eq (cerver_set_bind_address (cerver, test_address ()), 0, NULL);
 	cerver_set_thpool_n_threads (cerver, SERVER_TEST_THREADS);
+	cerver_set_thpool_queue_size (cerver, server_test_queue_size);
 
 	HttpCerver *http_cerver = (HttpCerver *) cerver->cerver_data;
 	if (max_connections) http_cerver_set_web_socket_max_connections (http_cerver, max_connections);
@@ -2215,6 +2240,471 @@ static void *server_test_stopper (void *stop_ptr) {
 
 }
 
+// sends some texts and the end of the client in one write: the loop reads all of them at once
+static void server_test_send_last (
+	const int fd, const char *text, const unsigned int count, const void *end, const size_t end_size
+) {
+
+	u8 bytes[SERVER_TEST_LAST_SIZE];
+	size_t length = 0;
+	for (unsigned int i = 0; i < count; i++) {
+		length += raw_frame (bytes + length, true, false, HTTP_WEB_SOCKET_OPCODE_TEXT, text, strlen (text), true);
+	}
+
+	(void) memcpy (bytes + length, end, end_size);
+
+	raw_send (fd, bytes, length + end_size);
+
+}
+
+static void server_test_send_last_close (const int fd, const char *text, const unsigned int count) {
+
+	static const u8 code[] = { 0x03, 0xe8 };
+
+	u8 end[SERVER_TEST_CODE_SIZE];
+	const size_t size = raw_frame (end, true, false, HTTP_WEB_SOCKET_OPCODE_CLOSE, code, sizeof (code), true);
+
+	server_test_send_last (fd, text, count, end, size);
+
+}
+
+// waits until a thread of the pool, or the loop, is ready to read the connection: its last method ended
+static int server_test_last_open (const ServerTest *server, const char *path, RawReader *reader, const bool used) {
+
+	const int fd = raw_open (server->port, path, NULL);
+	raw_reader_init (reader, fd);
+
+	// after a message a thread of the pool reads the next ones, without the loop
+	if (used) {
+		raw_send_frame (fd, true, HTTP_WEB_SOCKET_OPCODE_TEXT, "first", 5);
+		server_test_expect_frame (reader, HTTP_WEB_SOCKET_OPCODE_TEXT, "first", 5);
+		(void) usleep (SERVER_TEST_LAST_MICROSECONDS);
+	}
+
+	return fd;
+
+}
+
+static void server_test_last_end (RawReader *reader, const int fd) {
+
+	raw_reader_end (reader);
+	(void) close (fd);
+
+	server_test_wait_closed (1);
+	__atomic_store_n (&counters.closed, 0, __ATOMIC_SEQ_CST);
+
+}
+
+static void server_test_last_replies (const ServerTest *server, const char *path, const bool used) {
+
+	// a reserved bit without an extension: 1002
+	static const u8 broken[] = { 0xc1, 0x80, 0, 0, 0, 0 };
+
+	for (unsigned int count = 1; count <= SERVER_TEST_LAST_MESSAGES; count++) {
+		RawReader reader;
+		int fd = server_test_last_open (server, path, &reader, used);
+		server_test_send_last_close (fd, "last", count);
+		for (unsigned int i = 0; i < count; i++) server_test_expect_frame (&reader, HTTP_WEB_SOCKET_OPCODE_TEXT, "last", 4);
+		server_test_expect_close (&reader, HTTP_WEB_SOCKET_CLOSE_CODE_NORMAL);
+		server_test_last_end (&reader, fd);
+		test_check_unsigned_eq (__atomic_load_n (&counters.last_code, __ATOMIC_SEQ_CST), HTTP_WEB_SOCKET_CLOSE_CODE_NORMAL, NULL);
+
+		fd = server_test_last_open (server, path, &reader, used);
+		server_test_send_last (fd, "last", count, broken, sizeof (broken));
+		for (unsigned int i = 0; i < count; i++) server_test_expect_frame (&reader, HTTP_WEB_SOCKET_OPCODE_TEXT, "last", 4);
+		server_test_expect_close (&reader, HTTP_WEB_SOCKET_CLOSE_CODE_PROTOCOL_ERROR);
+		server_test_last_end (&reader, fd);
+		test_check_unsigned_eq (__atomic_load_n (&counters.last_code, __ATOMIC_SEQ_CST), HTTP_WEB_SOCKET_CLOSE_CODE_PROTOCOL_ERROR, NULL);
+	}
+
+}
+
+// a client that sends its last messages and its close together gets their answers before the close, in the two
+// models; also when what follows its messages is an error
+static void test_server_last_messages (void) {
+
+	ServerTest *server = server_test_start (0);
+
+	server_test_last_replies (server, "/ws/echo", false);
+	server_test_last_replies (server, "/ws/echo", true);
+	// a close that waits for more than its methods arrives after the timeout of the reader
+	server_test_last_replies (server, "/ws/patient", false);
+	server_test_last_replies (server, "/ws/patient", true);
+	server_test_last_replies (server, "/ws/loop", false);
+	server_test_last_replies (server, "/ws/loop", true);
+
+	server_test_stop (server);
+
+}
+
+// the last messages of a client that came with its request
+static void server_test_last_upgrade (const ServerTest *server, const char *path, const bool closes) {
+
+	static const u8 code[] = { 0x03, 0xe8 };
+
+	const int fd = raw_connect (server->port);
+
+	char request[RAW_RESPONSE_SIZE];
+	size_t length = (size_t) snprintf (request, RAW_RESPONSE_SIZE, RAW_UPGRADE_FORMAT, path, "");
+	for (unsigned int i = 0; i < SERVER_TEST_LAST_MESSAGES; i++) {
+		length += raw_frame ((u8 *) request + length, true, false, HTTP_WEB_SOCKET_OPCODE_TEXT, "last", 4, true);
+	}
+	if (closes) length += raw_frame ((u8 *) request + length, true, false, HTTP_WEB_SOCKET_OPCODE_CLOSE, code, sizeof (code), true);
+	raw_send (fd, request, length);
+
+	char response[RAW_RESPONSE_SIZE] = { 0 };
+	size_t received = 0;
+	while (!strstr (response, "\r\n\r\n") && (received < (RAW_RESPONSE_SIZE - 1))) {
+		test_check (recv (fd, response + received, 1, 0) == 1, "the response did not arrive");
+		received += 1;
+	}
+
+	RawReader reader;
+	raw_reader_init (&reader, fd);
+	for (unsigned int i = 0; i < SERVER_TEST_LAST_MESSAGES; i++) {
+		server_test_expect_frame (&reader, HTTP_WEB_SOCKET_OPCODE_TEXT, "last", 4);
+	}
+	if (!closes) raw_send_close (fd, HTTP_WEB_SOCKET_CLOSE_CODE_NORMAL, NULL);
+	server_test_expect_close (&reader, HTTP_WEB_SOCKET_CLOSE_CODE_NORMAL);
+	server_test_last_end (&reader, fd);
+
+}
+
+static void test_server_last_upgrade (void) {
+
+	ServerTest *server = server_test_start (0);
+
+	server_test_last_upgrade (server, "/ws/patient", true);
+	server_test_last_upgrade (server, "/ws/patient", false);
+	server_test_last_upgrade (server, "/ws/loop", true);
+	server_test_last_upgrade (server, "/ws/loop", false);
+
+	server_test_stop (server);
+
+}
+
+// the end of the TCP connection behind a frame that is not valid does not change the code of its close
+static void test_server_last_broken (void) {
+
+	static const u8 broken[] = { 0xc1, 0x80, 0, 0, 0, 0 };
+
+	ServerTest *server = server_test_start (0);
+
+	RawReader reader;
+	const int fd = server_test_last_open (server, "/ws/patient", &reader, false);
+	server_test_send_last (fd, "last", 1, broken, sizeof (broken));
+	(void) shutdown (fd, SHUT_WR);
+	server_test_expect_frame (&reader, HTTP_WEB_SOCKET_OPCODE_TEXT, "last", 4);
+	server_test_expect_close (&reader, HTTP_WEB_SOCKET_CLOSE_CODE_PROTOCOL_ERROR);
+	server_test_last_end (&reader, fd);
+	test_check_unsigned_eq (__atomic_load_n (&counters.last_code, __ATOMIC_SEQ_CST), HTTP_WEB_SOCKET_CLOSE_CODE_PROTOCOL_ERROR, NULL);
+
+	server_test_stop (server);
+
+}
+
+static void server_test_block_start (const int fd) {
+
+	__atomic_store_n (&counters.blocked, 0, __ATOMIC_SEQ_CST);
+	__atomic_store_n (&server_test_released, 0, __ATOMIC_SEQ_CST);
+	__atomic_store_n (&server_test_unblocked, 0, __ATOMIC_SEQ_CST);
+
+	server_test_send_last_close (fd, "block", 1);
+
+	test_check_unsigned_eq (test_wait_counter (&counters.blocked, 1, TEST_WAIT_SECONDS), 1, NULL);
+
+}
+
+// the close waits for a method that is slow, also when the client already ended its side of the TCP connection
+static void server_test_last_slow (const ServerTest *server, const bool used) {
+
+	RawReader reader;
+	const int fd = server_test_last_open (server, "/ws/patient", &reader, used);
+	server_test_block_start (fd);
+	(void) shutdown (fd, SHUT_WR);
+
+	RawFrame frame;
+	test_check (!raw_read_frame (&reader, &frame, SERVER_TEST_LAST_QUIET), "the close did not wait for the method");
+	test_check_false (reader.closed);
+
+	__atomic_store_n (&server_test_released, 1, __ATOMIC_SEQ_CST);
+	server_test_expect_frame (&reader, HTTP_WEB_SOCKET_OPCODE_TEXT, "unblocked", 9);
+	server_test_expect_close (&reader, HTTP_WEB_SOCKET_CLOSE_CODE_NORMAL);
+	server_test_last_end (&reader, fd);
+
+}
+
+static void test_server_last_slow (void) {
+
+	ServerTest *server = server_test_start (0);
+
+	server_test_last_slow (server, false);
+	server_test_last_slow (server, true);
+
+	server_test_stop (server);
+
+}
+
+// with the event loop the close waits at most the close timeout: what the method sends later is not taken
+static void server_test_last_expired (const ServerTest *server, const bool used) {
+
+	RawReader reader;
+	const int fd = server_test_last_open (server, "/ws/echo", &reader, used);
+
+	const double start = test_wait_now ();
+	server_test_block_start (fd);
+	server_test_expect_close (&reader, HTTP_WEB_SOCKET_CLOSE_CODE_NORMAL);
+
+	// the time of the loop is the one of its last step, a tick of its wheel before
+	const double waited = (test_wait_now () - start) * 1000.0;
+	test_check (waited >= (double) (SERVER_TEST_CLOSE_TIMEOUT >> 1), "the close did not wait");
+
+	test_check_unsigned_eq (__atomic_load_n (&server_test_unblocked, __ATOMIC_SEQ_CST), 0, NULL);
+	__atomic_store_n (&server_test_released, 1, __ATOMIC_SEQ_CST);
+	test_check_unsigned_eq (
+		test_wait_counter (&server_test_unblocked, HTTP_WEB_SOCKET_SEND_CLOSED + 1, TEST_WAIT_SECONDS), HTTP_WEB_SOCKET_SEND_CLOSED + 1, NULL
+	);
+
+	server_test_last_end (&reader, fd);
+	test_check_unsigned_eq (__atomic_load_n (&counters.last_code, __ATOMIC_SEQ_CST), HTTP_WEB_SOCKET_CLOSE_CODE_NORMAL, NULL);
+
+}
+
+static void test_server_last_expired (void) {
+
+	if (test_handler_type () == CERVER_HANDLER_TYPE_EVENTS) {
+		ServerTest *server = server_test_start (0);
+
+		server_test_last_expired (server, false);
+		server_test_last_expired (server, true);
+
+		server_test_stop (server);
+	}
+
+}
+
+// every thread of the pool has a method that waits for the test, and then more clients than the places of its queue
+// send their last message with their close
+static void server_test_last_full (const char *path, const bool expires) {
+
+	ServerTest *server = server_test_start (0);
+
+	__atomic_store_n (&server_test_released, 0, __ATOMIC_SEQ_CST);
+
+	RawReader readers[SERVER_TEST_FULL_CONNECTIONS];
+	int fds[SERVER_TEST_FULL_CONNECTIONS];
+	for (unsigned int i = 0; i < SERVER_TEST_FULL_CONNECTIONS; i++) {
+		fds[i] = server_test_last_open (server, path, &readers[i], false);
+	}
+
+	RawReader blocked_readers[SERVER_TEST_THREADS];
+	int blocked[SERVER_TEST_THREADS];
+	for (unsigned int i = 0; i < SERVER_TEST_THREADS; i++) {
+		blocked[i] = server_test_last_open (server, "/ws/patient", &blocked_readers[i], false);
+	}
+
+	// after the on_open () of all of them, that needs a thread
+	server_test_wait_registered (server, SERVER_TEST_FULL_CONNECTIONS + SERVER_TEST_THREADS);
+	for (unsigned int i = 0; i < SERVER_TEST_THREADS; i++) {
+		raw_send_frame (blocked[i], true, HTTP_WEB_SOCKET_OPCODE_TEXT, "block", 5);
+	}
+	test_check_unsigned_eq (test_wait_counter (&counters.blocked, SERVER_TEST_THREADS, TEST_WAIT_SECONDS), SERVER_TEST_THREADS, NULL);
+
+	const double start = test_wait_now ();
+	for (unsigned int i = 0; i < SERVER_TEST_FULL_CONNECTIONS; i++) server_test_send_last_close (fds[i], "last", 1);
+
+	// the close leaves at its timeout, nothing follows it, and the messages have their methods later
+	if (expires) {
+		for (unsigned int i = 0; i < SERVER_TEST_FULL_CONNECTIONS; i++) {
+			server_test_expect_close (&readers[i], HTTP_WEB_SOCKET_CLOSE_CODE_NORMAL);
+		}
+		const double waited = (test_wait_now () - start) * 1000.0;
+		test_check (waited >= (double) (SERVER_TEST_CLOSE_TIMEOUT >> 1), "the close did not wait");
+		test_check_unsigned_eq (__atomic_load_n (&counters.messages, __ATOMIC_SEQ_CST), SERVER_TEST_THREADS, NULL);
+		test_check_true (thpool_is_full (server->cerver->thpool));
+	}
+
+	else {
+		RawFrame frame;
+		test_check (!raw_read_frame (&readers[0], &frame, SERVER_TEST_LAST_QUIET), "the close did not wait for the method");
+		test_check_true (thpool_is_full (server->cerver->thpool));
+	}
+
+	__atomic_store_n (&server_test_released, 1, __ATOMIC_SEQ_CST);
+
+	for (unsigned int i = 0; i < SERVER_TEST_FULL_CONNECTIONS; i++) {
+		if (!expires) {
+			server_test_expect_frame (&readers[i], HTTP_WEB_SOCKET_OPCODE_TEXT, "last", 4);
+			server_test_expect_close (&readers[i], HTTP_WEB_SOCKET_CLOSE_CODE_NORMAL);
+		}
+		raw_reader_end (&readers[i]);
+		(void) close (fds[i]);
+	}
+
+	server_test_wait_closed (SERVER_TEST_FULL_CONNECTIONS);
+	test_check_unsigned_eq (
+		__atomic_load_n (&counters.messages, __ATOMIC_SEQ_CST), SERVER_TEST_FULL_CONNECTIONS + SERVER_TEST_THREADS, NULL
+	);
+
+	for (unsigned int i = 0; i < SERVER_TEST_THREADS; i++) {
+		server_test_expect_frame (&blocked_readers[i], HTTP_WEB_SOCKET_OPCODE_TEXT, "unblocked", 9);
+		raw_reader_end (&blocked_readers[i]);
+		(void) close (blocked[i]);
+	}
+
+	server_test_stop (server);
+
+}
+
+static void test_server_last_full (void) {
+
+	if (test_handler_type () == CERVER_HANDLER_TYPE_EVENTS) {
+		server_test_queue_size = SERVER_TEST_FULL_QUEUE;
+
+		server_test_last_full ("/ws/patient", false);
+		server_test_last_full ("/ws/echo", true);
+
+		server_test_queue_size = 0;
+	}
+
+}
+
+// a client that resets its connection while its close waits: the loop does not wait more, it does not spin, and
+// the messages that arrived before the close still have their methods
+static void test_server_last_reset (void) {
+
+	if (test_handler_type () == CERVER_HANDLER_TYPE_EVENTS) {
+		ServerTest *server = server_test_start (0);
+
+		RawReader reader;
+		const int fd = server_test_last_open (server, "/ws/patient", &reader, false);
+		server_test_wait_registered (server, 1);
+
+		HttpWebSocket *web_socket = NULL;
+		http_cerver_web_socket_for_each (server->http_cerver, NULL, server_test_take, &web_socket);
+		test_check_ptr (web_socket);
+
+		__atomic_store_n (&server_test_released, 0, __ATOMIC_SEQ_CST);
+		__atomic_store_n (&server_test_unblocked, 0, __ATOMIC_SEQ_CST);
+
+		u8 end[SERVER_TEST_LAST_SIZE];
+		static const u8 code[] = { 0x03, 0xe8 };
+		size_t size = raw_frame (end, true, false, HTTP_WEB_SOCKET_OPCODE_TEXT, "last", 4, true);
+		size += raw_frame (end + size, true, false, HTTP_WEB_SOCKET_OPCODE_CLOSE, code, sizeof (code), true);
+		server_test_send_last (fd, "block", 1, end, size);
+		test_check_unsigned_eq (test_wait_counter (&counters.blocked, 1, TEST_WAIT_SECONDS), 1, NULL);
+
+		// the loop registered the connection for its hang up once it dispatched the job
+		(void) usleep (SERVER_TEST_LAST_MICROSECONDS);
+		raw_reset (fd);
+
+		// before the method stops waiting for the test, and its send finds it
+		const struct timespec interval = { 0, TEST_WAIT_POLL_NANOSECONDS };
+		const double deadline = test_wait_now () + (double) (TEST_WAIT_SECONDS >> 1);
+		while (!__atomic_load_n (&web_socket->aborted, __ATOMIC_SEQ_CST) && (test_wait_now () < deadline)) (void) nanosleep (&interval, NULL);
+		test_check_true (__atomic_load_n (&web_socket->aborted, __ATOMIC_SEQ_CST));
+		test_check_unsigned_eq (__atomic_load_n (&server_test_unblocked, __ATOMIC_SEQ_CST), 0, NULL);
+
+		struct timespec before, after;
+		test_check_int_eq (clock_gettime (CLOCK_PROCESS_CPUTIME_ID, &before), 0, NULL);
+		(void) usleep (SERVER_TEST_LAST_MICROSECONDS);
+		test_check_int_eq (clock_gettime (CLOCK_PROCESS_CPUTIME_ID, &after), 0, NULL);
+		const double used = ((double) (after.tv_sec - before.tv_sec) * 1e6) + ((double) (after.tv_nsec - before.tv_nsec) / 1e3);
+		test_check (used < (double) (SERVER_TEST_LAST_MICROSECONDS >> 1), "the loop spins with a connection that was reset");
+
+		__atomic_store_n (&server_test_released, 1, __ATOMIC_SEQ_CST);
+		server_test_wait_closed (1);
+		test_check_unsigned_eq (__atomic_load_n (&counters.messages, __ATOMIC_SEQ_CST), 2, NULL);
+
+		http_web_socket_release (web_socket);
+		raw_reader_end (&reader);
+
+		server_test_stop (server);
+	}
+
+}
+
+// the messages of two jobs before the close: the second ones arrive with it while the method of the first one runs
+static void test_server_last_jobs (void) {
+
+	ServerTest *server = server_test_start (0);
+
+	__atomic_store_n (&counters.blocked, 0, __ATOMIC_SEQ_CST);
+	__atomic_store_n (&server_test_released, 0, __ATOMIC_SEQ_CST);
+
+	RawReader reader;
+	const int fd = server_test_last_open (server, "/ws/patient", &reader, false);
+	raw_send_frame (fd, true, HTTP_WEB_SOCKET_OPCODE_TEXT, "block", 5);
+	test_check_unsigned_eq (test_wait_counter (&counters.blocked, 1, TEST_WAIT_SECONDS), 1, NULL);
+
+	server_test_send_last_close (fd, "last", SERVER_TEST_LAST_MESSAGES);
+	(void) usleep (SERVER_TEST_LAST_MICROSECONDS);
+	__atomic_store_n (&server_test_released, 1, __ATOMIC_SEQ_CST);
+
+	server_test_expect_frame (&reader, HTTP_WEB_SOCKET_OPCODE_TEXT, "unblocked", 9);
+	for (unsigned int i = 0; i < SERVER_TEST_LAST_MESSAGES; i++) {
+		server_test_expect_frame (&reader, HTTP_WEB_SOCKET_OPCODE_TEXT, "last", 4);
+	}
+	server_test_expect_close (&reader, HTTP_WEB_SOCKET_CLOSE_CODE_NORMAL);
+	server_test_last_end (&reader, fd);
+
+	server_test_stop (server);
+
+}
+
+// a client that leaves without reading after its messages and its close: with the event loop all of them have their
+// methods, and its connection ends with its code
+static void test_server_last_left (void) {
+
+	if (test_handler_type () == CERVER_HANDLER_TYPE_EVENTS) {
+		ServerTest *server = server_test_start (0);
+
+		for (unsigned int used = 0; used < 2; used++) {
+			RawReader reader;
+			const int fd = server_test_last_open (server, "/ws/patient", &reader, used);
+			__atomic_store_n (&counters.messages, 0, __ATOMIC_SEQ_CST);
+
+			server_test_send_last_close (fd, "last", SERVER_TEST_LAST_MESSAGES);
+			server_test_last_end (&reader, fd);
+
+			test_check_unsigned_eq (__atomic_load_n (&counters.messages, __ATOMIC_SEQ_CST), SERVER_TEST_LAST_MESSAGES, NULL);
+			test_check_unsigned_eq (__atomic_load_n (&counters.last_code, __ATOMIC_SEQ_CST), HTTP_WEB_SOCKET_CLOSE_CODE_NORMAL, NULL);
+		}
+
+		server_test_stop (server);
+	}
+
+}
+
+// the close of the application in one of the last methods is the only one, and with the event loop the connection
+// does not wait for the rest of that method
+static void test_server_last_closed (void) {
+
+	ServerTest *server = server_test_start (0);
+
+	RawReader reader;
+	int fd = server_test_last_open (server, "/ws/patient", &reader, false);
+	server_test_send_last_close (fd, "close", 1);
+	server_test_expect_close (&reader, 4001);
+	server_test_last_end (&reader, fd);
+
+	if (test_handler_type () == CERVER_HANDLER_TYPE_EVENTS) {
+		__atomic_store_n (&server_test_released, 0, __ATOMIC_SEQ_CST);
+		__atomic_store_n (&server_test_unblocked, 0, __ATOMIC_SEQ_CST);
+
+		fd = server_test_last_open (server, "/ws/patient", &reader, false);
+		server_test_send_last_close (fd, "close-block", 1);
+		server_test_expect_close (&reader, 4001);
+		test_check_unsigned_eq (__atomic_load_n (&server_test_unblocked, __ATOMIC_SEQ_CST), 0, NULL);
+
+		__atomic_store_n (&server_test_released, 1, __ATOMIC_SEQ_CST);
+		server_test_last_end (&reader, fd);
+	}
+
+	server_test_stop (server);
+
+}
+
 // the teardown closes the connections with 1001, they answer and the cerver ends
 static void test_server_shutdown (void) {
 
@@ -2266,6 +2756,35 @@ static void test_server_shutdown (void) {
 	test_check_unsigned_eq (__atomic_load_n (&counters.last_code, __ATOMIC_SEQ_CST), HTTP_WEB_SOCKET_CLOSE_CODE_GOING_AWAY, NULL);
 
 	test_check_unsigned_eq (raw_open_fds (), server->fds, NULL);
+	free (server);
+
+}
+
+// a cerver that ends while a close waits does not send another one: the answers of the last messages go first
+static void test_server_last_shutdown (void) {
+
+	ServerTest *server = server_test_start (0);
+
+	RawReader reader;
+	const int fd = server_test_last_open (server, "/ws/patient", &reader, true);
+	server_test_wait_registered (server, 1);
+	server_test_block_start (fd);
+
+	ServerTestStop stop = { server };
+	pthread_t stopper;
+	test_check_int_eq (pthread_create (&stopper, NULL, server_test_stopper, &stop), 0, NULL);
+
+	RawFrame frame;
+	const bool events = (test_handler_type () == CERVER_HANDLER_TYPE_EVENTS);
+	if (events) test_check (!raw_read_frame (&reader, &frame, SERVER_TEST_LAST_QUIET), "the close did not wait for the method");
+
+	__atomic_store_n (&server_test_released, 1, __ATOMIC_SEQ_CST);
+	server_test_expect_frame (&reader, HTTP_WEB_SOCKET_OPCODE_TEXT, "unblocked", 9);
+	if (events) server_test_expect_close (&reader, HTTP_WEB_SOCKET_CLOSE_CODE_NORMAL);
+
+	raw_reader_end (&reader);
+	(void) close (fd);
+	test_check_int_eq (pthread_join (stopper, NULL), 0, NULL);
 	free (server);
 
 }
@@ -3070,6 +3589,17 @@ void web_socket_tests_server (void) {
 	test_run (test_server_rooms);
 	test_run (test_server_slow_reader);
 	test_run (test_server_limit);
+	test_run (test_server_last_messages);
+	test_run (test_server_last_upgrade);
+	test_run (test_server_last_broken);
+	test_run (test_server_last_slow);
+	test_run (test_server_last_expired);
+	test_run (test_server_last_full);
+	test_run (test_server_last_reset);
+	test_run (test_server_last_jobs);
+	test_run (test_server_last_left);
+	test_run (test_server_last_closed);
+	test_run (test_server_last_shutdown);
 	test_run (test_server_shutdown);
 	test_run (test_server_shutdown_silent);
 	test_run (test_server_streaming);
