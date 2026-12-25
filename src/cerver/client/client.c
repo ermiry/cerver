@@ -681,7 +681,11 @@ static int client_connection_insert (Client *client, Connection *connection) {
 	Client *previous = connection->client;
 	__atomic_store_n (&connection->client, client, __ATOMIC_RELEASE);
 
+	// the threads of its connections go through the list with the lock
+	if (client->lock) (void) pthread_mutex_lock (client->lock);
 	const int retval = dlist_insert_at_end (client->connections, connection);
+	if (client->lock) (void) pthread_mutex_unlock (client->lock);
+
 	if (retval) __atomic_store_n (&connection->client, previous, __ATOMIC_RELEASE);
 
 	return retval;
@@ -696,6 +700,42 @@ static void client_connection_forget (const Client *client, Connection *connecti
 	(void) __atomic_compare_exchange_n (
 		&connection->client, &expected, (Client *) NULL, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE
 	);
+
+}
+
+// a connection without a mutex never connected, and nobody ends it
+static bool client_connection_is_ending (Connection *connection) {
+
+	if (!connection->mutex) return false;
+
+	(void) pthread_mutex_lock (connection->mutex);
+	const bool ending = connection->ending;
+	(void) pthread_mutex_unlock (connection->mutex);
+
+	return ending;
+
+}
+
+// takes a connection out of the list of its client; from then on it belongs to who took it out
+// the thread that ends a connection deletes it, so one that is ending stays in the client
+// returns 0 on success, 1 when the client does not have it or it is ending
+static u8 client_connection_take_out (Client *client, Connection *connection) {
+
+	u8 retval = 1;
+
+	if (client->lock) (void) pthread_mutex_lock (client->lock);
+
+	// one that is not in the list can be a deleted one
+	if (client_connection_is_registered (client, connection) && !client_connection_is_ending (connection)) {
+		(void) dlist_remove (client->connections, connection, client_connection_same);
+		client_connection_forget (client, connection);
+
+		retval = 0;
+	}
+
+	if (client->lock) (void) pthread_mutex_unlock (client->lock);
+
+	return retval;
 
 }
 
@@ -722,12 +762,7 @@ u8 client_connection_remove (
 
 	u8 retval = 1;
 
-	if (client && connection)
-		retval = dlist_remove (
-			client->connections, connection, NULL
-		) ? 0 : 1;
-
-	if (!retval) client_connection_forget (client, connection);
+	if (client && connection) retval = client_connection_take_out (client, connection);
 
 	return retval;
 
@@ -1505,11 +1540,7 @@ int client_connection_unregister (
 	int retval = 1;
 
 	if (client && connection) {
-		if (dlist_remove (client->connections, connection, NULL)) {
-			client_connection_forget (client, connection);
-
-			retval = 0;
-		}
+		retval = client_connection_take_out (client, connection);
 	}
 
 	return retval;

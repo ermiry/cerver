@@ -102,19 +102,10 @@ void connection_wake_update (Connection *connection) {
 
 }
 
-// the receive loop has ended: the thread that waits for it is woken up,
-// and a deferred end (the cerver closed the connection) is completed here
+// the receive loop has ended, the connection must not be used after its end
 static void connection_update_end (Client *client, Connection *connection) {
 
-	(void) pthread_mutex_lock (connection->mutex);
-	connection->updating = false;
-	const bool deferred = connection->end_deferred;
-	(void) pthread_cond_broadcast (connection->cond);
-	(void) pthread_mutex_unlock (connection->mutex);
-
-	// any other thread that ends the connection waits for updating, so it must not be used after it,
-	// unless this thread owns its end
-	if (deferred) client_connection_end_deferred (client, connection);
+	client_connection_end_deferred (client, connection);
 
 	connection_update_current = NULL;
 
@@ -218,6 +209,18 @@ static bool connection_update_reconnect_wait (
 
 }
 
+// an end that was asked for before the new socket was in place shut down the previous one,
+// and nothing would wake up the receive of this one
+static bool connection_update_is_ending (Connection *connection) {
+
+	(void) pthread_mutex_lock (connection->mutex);
+	const bool ending = connection->ending;
+	(void) pthread_mutex_unlock (connection->mutex);
+
+	return ending;
+
+}
+
 // a single attempt with a new socket, so the end of the connection
 // never waits for an exponential backoff
 static bool connection_update_reconnect_attempt (
@@ -236,6 +239,7 @@ static bool connection_update_reconnect_attempt (
 		if (
 			!connection_connect_round (connection, client_tls, true)
 			&& !connection_connect_handshake (connection, client_tls)
+			&& !connection_update_is_ending (connection)
 		) {
 			connection_set_active (connection, true);
 			(void) time (&connection->connected_timestamp);

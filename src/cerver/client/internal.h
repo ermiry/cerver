@@ -98,6 +98,28 @@ CERVER_HIDDEN unsigned int client_async_thread_create (
 
 /**
  * @internal
+ * @brief The comparator that finds a connection by its address, and not by its fd.
+ *
+ * @param[in] a a connection
+ * @param[in] b another connection
+ * @return 0 if they are the same one, otherwise 1
+ */
+CERVER_HIDDEN int client_connection_same (const void *a, const void *b);
+
+/**
+ * @internal
+ * @brief Returns whether the client has the connection, without reading the connection.
+ *
+ * @param[in] client the client, with its lock held
+ * @param[in] connection the connection, it can be a deleted one
+ * @return true if it is in the list of the client
+ */
+CERVER_HIDDEN bool client_connection_is_registered (
+	const Client *client, const Connection *connection
+);
+
+/**
+ * @internal
  * @brief Asks the update thread of the connection to end it, when it has one.
  *
  * @param[in,out] connection the connection
