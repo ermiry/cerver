@@ -405,7 +405,13 @@ static const char *zero_video_request = {
 };
 
 static const char *end_request = { "GET /end HTTP/1.1\r\nHost: localhost\r\n\r\n" };
+
+// the second request waits behind the one that ends its connection
+static const char *end_pipelined_request = {
+	"GET /sent/end HTTP/1.1\r\nHost: localhost\r\n\r\n" "GET /behind HTTP/1.1\r\nHost: localhost\r\n\r\n"
+};
 static const char *block_end_request = { "GET /block/end HTTP/1.1\r\nHost: localhost\r\n\r\n" };
+static const char *block_sent_request = { "GET /block/sent HTTP/1.1\r\nHost: localhost\r\n\r\n" };
 
 static const char *null_device = { "/dev/null" };
 
@@ -527,7 +533,37 @@ static void server_test_end_handler (
 
 	Connection *connection = http_receive->cr->connection;
 	connection_end (connection);
-	test_check_int_eq (connection->socket->sock_fd, -1, NULL);
+
+	// an event loop closes it after the handler
+	const bool closed = (connection->socket->sock_fd < 0);
+	test_check_true (closed == (http_receive->cr->cerver->handler_type != CERVER_HANDLER_TYPE_EVENTS));
+
+}
+
+// GET /sent/end, the handler ends the connection after its response
+static void server_test_sent_end_handler (
+	const HttpReceive *http_receive, const HttpRequest *request
+) {
+
+	(void) request;
+
+	(void) http_response_send (oki_doki, http_receive);
+
+	connection_end (http_receive->cr->connection);
+
+}
+
+static unsigned int server_test_behind = 0;
+
+// GET /behind
+static void server_test_behind_handler (
+	const HttpReceive *http_receive, const HttpRequest *request
+) {
+
+	(void) http_receive;
+	(void) request;
+
+	test_counter_add (&server_test_behind);
 
 }
 
@@ -542,6 +578,24 @@ static void server_test_block_end_handler (
 	__atomic_store_n (&server_test_blocked, http_receive->cr->connection, __ATOMIC_RELEASE);
 
 	server_test_block_handler (http_receive, request);
+
+}
+
+// GET /block/sent, its handler waits for the gate after its response
+static void server_test_block_sent_handler (
+	const HttpReceive *http_receive, const HttpRequest *request
+) {
+
+	(void) request;
+
+	__atomic_store_n (&server_test_blocked, http_receive->cr->connection, __ATOMIC_RELEASE);
+
+	(void) http_response_send (oki_doki, http_receive);
+
+	(void) pthread_mutex_lock (&gate_mutex);
+	gate_waiting += 1;
+	while (!gate_open) (void) pthread_cond_wait (&gate_cond, &gate_mutex);
+	(void) pthread_mutex_unlock (&gate_mutex);
 
 }
 
@@ -1144,8 +1198,17 @@ static void server_test_routes (HttpCerver *http_cerver) {
 	HttpRoute *end_route = http_route_create (REQUEST_METHOD_GET, "end", server_test_end_handler);
 	http_cerver_route_register (http_cerver, end_route);
 
+	HttpRoute *sent_end_route = http_route_create (REQUEST_METHOD_GET, "sent/end", server_test_sent_end_handler);
+	http_cerver_route_register (http_cerver, sent_end_route);
+
+	HttpRoute *behind_route = http_route_create (REQUEST_METHOD_GET, "behind", server_test_behind_handler);
+	http_cerver_route_register (http_cerver, behind_route);
+
 	HttpRoute *block_end_route = http_route_create (REQUEST_METHOD_GET, "block/end", server_test_block_end_handler);
 	http_cerver_route_register (http_cerver, block_end_route);
+
+	HttpRoute *block_sent_route = http_route_create (REQUEST_METHOD_GET, "block/sent", server_test_block_sent_handler);
+	http_cerver_route_register (http_cerver, block_sent_route);
 
 	HttpRoute *big_route = http_route_create (REQUEST_METHOD_GET, "big", server_test_big_handler);
 	http_cerver_route_register (http_cerver, big_route);
@@ -1442,8 +1505,6 @@ static void server_test_connection_ends (const CerverHandlerType handler_type) {
 	test_check_unsigned_eq (server_test_read (fd, response), 0, NULL);
 	(void) close (fd);
 
-	server_test_request (server->port, ok_request, status_ok);
-
 	// by another thread while the request is handled: the client sees it at once, and the handler keeps its connection
 	server_test_gate_reset ();
 	fd = server_test_connect (server->port);
@@ -1465,10 +1526,40 @@ static void server_test_connection_ends (const CerverHandlerType handler_type) {
 
 }
 
+// a request that waits behind the one that ended its connection after its response is not handled
+static void server_test_connection_ends_behind (const CerverHandlerType handler_type) {
+
+	ServerTestOptions options = server_test_options_default ();
+	options.handler_type = handler_type;
+	options.keep_alive = true;
+	ServerTest *server = server_test_start (&options);
+
+	const int fd = server_test_connect (server->port);
+	server_test_send (fd, end_pipelined_request);
+
+	char response[SERVER_TEST_RESPONSE_SIZE];
+	test_check (server_test_read (fd, response) > 0, "no response before the end");
+	test_check (server_test_starts_with (response, status_ok), "unexpected response status");
+	(void) close (fd);
+
+	// the cerver waits for its connections
+	server_test_stop (server);
+
+	test_check_unsigned_eq (
+		__atomic_load_n (&server_test_behind, __ATOMIC_SEQ_CST), 0, "the request behind was handled"
+	);
+
+}
+
 static void test_server_connection_ends (void) {
 
 	server_test_connection_ends (CERVER_HANDLER_TYPE_THREADS);
 	server_test_connection_ends (CERVER_HANDLER_TYPE_POLL);
+	server_test_connection_ends (CERVER_HANDLER_TYPE_EVENTS);
+
+	server_test_connection_ends_behind (CERVER_HANDLER_TYPE_THREADS);
+	server_test_connection_ends_behind (CERVER_HANDLER_TYPE_POLL);
+	server_test_connection_ends_behind (CERVER_HANDLER_TYPE_EVENTS);
 
 }
 
@@ -3998,6 +4089,78 @@ static void test_server_events_stop_from_signal (void) {
 
 }
 
+// connects a socket that already has its fd, the one that the cerver accepts takes the lowest fd that is free
+static void server_test_connect_socket (const int fd, const u16 port) {
+
+	struct sockaddr_in address;
+	(void) memset (&address, 0, sizeof (struct sockaddr_in));
+	address.sin_family = AF_INET;
+	address.sin_port = htons (port);
+	(void) inet_pton (AF_INET, SERVER_TEST_ADDRESS, &address.sin_addr);
+
+	test_check_int_eq (connect (fd, (const struct sockaddr *) &address, sizeof (struct sockaddr_in)), 0, NULL);
+	(void) sock_set_timeout (fd, SERVER_TEST_RECEIVE_TIMEOUT);
+
+}
+
+// a response of a connection that is kept
+static void server_test_receive_kept (const int fd, const char *lost) {
+
+	char response[SERVER_TEST_RESPONSE_SIZE] = { 0 };
+
+	server_test_sleep (SERVER_TEST_SHORT_SLEEP);
+	test_check (recv (fd, response, sizeof (response) - 1, 0) > 0, lost);
+	test_check (server_test_starts_with (response, status_ok), "unexpected response status");
+	test_check_null_ptr (strstr (response + strlen (status_ok), "HTTP/1.1"));
+
+}
+
+// the loop has the fd of a connection that another thread ends until its handler returns:
+// a client that comes meanwhile does not get that fd, so the loop does not take its bytes as the ones of the other
+static void test_server_events_end_other_thread (void) {
+
+	server_test_gate_reset ();
+
+	ServerTestOptions options = server_test_options_default ();
+	options.threads = 2;
+	options.io_threads = 1;
+	options.keep_alive = true;
+	ServerTest *server = server_test_start (&options);
+	server_test_sleep (SERVER_TEST_SHORT_SLEEP);
+
+	const int next = socket (AF_INET, SOCK_STREAM, 0);
+	test_check (next > -1, "socket () failed");
+
+	// it is kept once, and its second request already has its response when its handler waits
+	const int ended = server_test_connect (server->port);
+	server_test_send (ended, ok_request);
+	server_test_receive_kept (ended, "no response before the end");
+	server_test_send (ended, block_sent_request);
+	server_test_gate_wait_for (1);
+	server_test_receive_kept (ended, "no response before the end");
+
+	connection_end (__atomic_load_n (&server_test_blocked, __ATOMIC_ACQUIRE));
+
+	server_test_connect_socket (next, server->port);
+	server_test_send (next, ok_request);
+	server_test_receive_kept (next, "no response of the new connection");
+
+	server_test_gate_open ();
+	server_test_sleep (SERVER_TEST_SHORT_SLEEP);
+
+	server_test_send (next, ok_request);
+	server_test_receive_kept (next, "the loop lost the new connection when the other one ended");
+
+	char response[SERVER_TEST_RESPONSE_SIZE];
+	test_check_unsigned_eq (server_test_read (ended, response), 0, NULL);
+
+	(void) close (next);
+	(void) close (ended);
+
+	server_test_stop (server);
+
+}
+
 // what only a cerver with event loops does
 static void server_tests_events (void) {
 
@@ -4008,6 +4171,7 @@ static void server_tests_events (void) {
 	(void) alarm (SERVER_TEST_ALARM);
 
 	test_run (test_server_events_requirements);
+	test_run (test_server_events_end_other_thread);
 	test_run (test_server_events_threads);
 	test_run (test_server_events_authentication_body);
 	test_run (test_server_events_inline);
