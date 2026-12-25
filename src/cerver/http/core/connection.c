@@ -33,6 +33,8 @@
 #include "cerver/http/core/http.h"
 #include "cerver/http/core/internal.h"
 #include "cerver/http/core/recycle.h"
+#include "cerver/http/http2/frame.h"
+#include "cerver/http/http2/internal.h"
 #include "cerver/http/parser/parser.h"
 #include "cerver/http/responses/internal.h"
 #include "cerver/http/responses/response.h"
@@ -1444,8 +1446,104 @@ static void http_connection_output_file_short_log (
 
 }
 
+static Http2Frame http_connection_output_frame (HttpConnectionOutput *output) {
+
+	Http2Frame frame = { 0, 0, 0, 0 };
+	http2_frame_header_read ((const u8 *) http_connection_output_data (output), &frame);
+
+	return frame;
+
+}
+
+// the frame that ends a stream is one of the ones with a file that wait after a part of the output
+static bool http_connection_output_frames_end (HttpConnectionOutput *previous, const u32 stream_id) {
+
+	bool ends = false;
+
+	for (HttpConnectionOutput *output = previous->next; !ends && output; output = output->next) {
+		if (output->framed) {
+			const Http2Frame frame = http_connection_output_frame (output);
+
+			ends = (frame.stream_id == stream_id) && (frame.flags & HTTP2_FRAME_FLAG_END_STREAM);
+		}
+	}
+
+	return ends;
+
+}
+
+// the frames with a file of a stream that wait after a part of the output did not start, and are not sent
+// returns the bytes of their payloads
+static size_t http_connection_output_frames_drop (
+	HttpConnection *connection, HttpConnectionOutput *previous, const u32 stream_id
+) {
+
+	size_t dropped = 0;
+
+	HttpConnectionOutput *output = previous->next;
+	while (output) {
+		HttpConnectionOutput *next = output->next;
+
+		if (output->framed && (http_connection_output_frame (output).stream_id == stream_id)) {
+			previous->next = next;
+			if (connection->output_tail == output) connection->output_tail = previous;
+
+			dropped += output->file_length;
+
+			http_connection_output_count (connection, output->length + output->file_length);
+
+			http_connection_output_delete (output);
+		}
+
+		else previous = output;
+
+		output = next;
+	}
+
+	return dropped;
+
+}
+
+// a file ended before the length of the frame that has it, whose header already left: the frame is completed
+// with zeros and its stream is reset after them, so the other streams of the connection go on
+// returns false when its client would take the zeros as a whole response, because the end of the stream left or
+// is in a part that stays, or without memory
+static bool http_connection_output_frame_fill (HttpConnection *connection, HttpConnectionOutput *output) {
+
+	const Http2Frame frame = http_connection_output_frame (output);
+
+	if (
+		(frame.flags & HTTP2_FRAME_FLAG_END_STREAM)
+		|| (
+			http2_connection_end_given (connection->http2, frame.stream_id)
+			&& !http_connection_output_frames_end (output, frame.stream_id)
+		)
+	) {
+		return false;
+	}
+
+	HttpConnectionOutput *zeros = http_connection_output_new (connection, output->file_length, 0);
+	if (!zeros) return false;
+
+	(void) memset (http_connection_output_data (zeros), 0, output->file_length);
+
+	zeros->next = output->next;
+	output->next = zeros;
+	if (connection->output_tail == output) connection->output_tail = zeros;
+
+	output->file_length = 0;
+
+	const size_t dropped = http_connection_output_frames_drop (connection, zeros, frame.stream_id);
+
+	http2_connection_file_short (connection->http2, frame.stream_id, dropped);
+
+	return true;
+
+}
+
 // gives the next bytes of a file to the socket; a file that ends before the length that its head said can not
-// complete its response: the output fails, so nothing else is sent and the connection ends
+// complete its response: only its stream ends when a frame has it; without one the output fails, so nothing else
+// is sent and the connection ends
 static HttpConnectionProgress http_connection_output_file_once (
 	HttpConnection *connection, HttpConnectionOutput *output
 ) {
@@ -1466,9 +1564,11 @@ static HttpConnectionProgress http_connection_output_file_once (
 	else if (!sent) {
 		http_connection_output_file_short_log (connection, output);
 
-		http_connection_output_fail (connection, HTTP_CONNECTION_FILE_SHORT_ERROR);
+		if (!output->framed || !http_connection_output_frame_fill (connection, output)) {
+			http_connection_output_fail (connection, HTTP_CONNECTION_FILE_SHORT_ERROR);
 
-		progress = HTTP_CONNECTION_PROGRESS_FAILED;
+			progress = HTTP_CONNECTION_PROGRESS_FAILED;
+		}
 	}
 
 	else if ((errno == EAGAIN) || (errno == EWOULDBLOCK)) {

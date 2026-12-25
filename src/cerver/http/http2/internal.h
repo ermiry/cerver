@@ -816,6 +816,8 @@ typedef struct Http2Connection {
 	/** @internal @brief The last streams that ended and how each one did (a Http2Closed), to answer their late frames. */
 	u32 *closed;
 	u8 *closed_how;
+	/** @internal @brief The end of its response was given to the connection. */
+	bool *closed_end_sent;
 	unsigned int closed_size;
 	unsigned int closed_next;
 
@@ -1028,6 +1030,28 @@ CERVER_HIDDEN void http2_connection_carrier_ended (Http2Connection *connection);
  * @param[in,out] connection the connection
  */
 CERVER_HIDDEN void http2_connection_settle (Http2Connection *connection);
+
+/**
+ * @internal
+ * @brief Whether the frame that ends the response of a stream was given to its carrier, also when the memory of
+ * the stream went back; false for one that was reset.
+ *
+ * @param[in] connection the connection
+ * @param[in] stream_id the stream
+ * @return true when its end was given
+ */
+CERVER_HIDDEN bool http2_connection_end_given (const Http2Connection *connection, const u32 stream_id);
+
+/**
+ * @internal
+ * @brief A file ended before the length of a frame of a stream that its carrier was sending: the stream is reset,
+ * because its response can not be completed, and the other ones go on.
+ *
+ * @param[in,out] connection the connection
+ * @param[in] stream_id the stream of the frame
+ * @param[in] dropped the bytes of DATA of its next frames that were taken from the output of its carrier
+ */
+CERVER_HIDDEN void http2_connection_file_short (Http2Connection *connection, const u32 stream_id, const size_t dropped);
 
 /**
  * @internal

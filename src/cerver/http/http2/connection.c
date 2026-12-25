@@ -1,3 +1,4 @@
+#include <errno.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdlib.h>
@@ -284,6 +285,7 @@ static void http2_connection_window_give (Http2Connection *connection, const siz
 
 #pragma region streams
 
+static void http2_connection_blocked_release (Http2Connection *connection);
 static void http2_connection_drain_last (Http2Connection *connection);
 static void http2_connection_drain_check (Http2Connection *connection);
 
@@ -305,11 +307,12 @@ static Http2Stream *http2_connection_stream_find (const Http2Connection *connect
 // a stream that ended is remembered for a while, with how it ended: a frame of one that the cerver reset can
 // have been sent before its client knew, and a frame of one whose client knew that it ended is an error
 static void http2_connection_closed_remember (
-	Http2Connection *connection, const u32 stream_id, const Http2Closed how
+	Http2Connection *connection, const u32 stream_id, const Http2Closed how, const bool end_sent
 ) {
 
 	connection->closed[connection->closed_next] = stream_id;
 	connection->closed_how[connection->closed_next] = (u8) how;
+	connection->closed_end_sent[connection->closed_next] = end_sent;
 
 	connection->closed_next = (connection->closed_next + 1) % connection->closed_size;
 
@@ -319,11 +322,30 @@ static Http2Closed http2_connection_closed_how (const Http2Connection *connectio
 
 	Http2Closed how = HTTP2_CLOSED_UNKNOWN;
 
-	for (unsigned int index = 0; (how == HTTP2_CLOSED_UNKNOWN) && (index < connection->closed_size); index++) {
+	// a reset that the cerver sent after the end of a stream is remembered too, and it is the one that counts
+	for (unsigned int index = 0; (how != HTTP2_CLOSED_RESET_SENT) && (index < connection->closed_size); index++) {
 		if (connection->closed[index] == stream_id) how = (Http2Closed) connection->closed_how[index];
 	}
 
 	return how;
+
+}
+
+// the end of the response of a stream that is remembered was given to its connection. One that is not remembered
+// anymore ended as most of them do, with it
+static bool http2_connection_closed_end_sent (const Http2Connection *connection, const u32 stream_id) {
+
+	bool remembered = false;
+	bool end_sent = false;
+
+	for (unsigned int index = 0; !end_sent && (index < connection->closed_size); index++) {
+		if (connection->closed[index] == stream_id) {
+			remembered = true;
+			end_sent = connection->closed_end_sent[index];
+		}
+	}
+
+	return end_sent || !remembered;
 
 }
 
@@ -516,7 +538,7 @@ static void http2_connection_stream_close (Http2Connection *connection, Http2Str
 
 	http2_connection_opened_remove (connection, stream);
 
-	http2_connection_closed_remember (connection, stream->id, http2_stream_closed_how (stream));
+	http2_connection_closed_remember (connection, stream->id, http2_stream_closed_how (stream), stream->end_sent);
 
 	connection->n_streams -= 1;
 
@@ -639,6 +661,45 @@ void http2_stream_reset_send (Http2Connection *connection, Http2Stream *stream, 
 	http2_connection_frame_word (connection, HTTP2_FRAME_TYPE_RST_STREAM, stream->id, (u32) error);
 
 	if (error == HTTP2_ERROR_INTERNAL_ERROR) CERVER_STATS_ADD (connection->server->stats.n_stream_errors, 1);
+
+}
+
+bool http2_connection_end_given (const Http2Connection *connection, const u32 stream_id) {
+
+	const Http2Stream *stream = http2_connection_stream_find (connection, stream_id);
+	if (stream) return stream->end_sent;
+
+	// a client that reset its stream takes nothing else of it
+	return (http2_connection_closed_how (connection, stream_id) != HTTP2_CLOSED_RESET_RECEIVED)
+		&& http2_connection_closed_end_sent (connection, stream_id);
+
+}
+
+void http2_connection_file_short (Http2Connection *connection, const u32 stream_id, const size_t dropped) {
+
+	// what was not sent takes nothing from the window of its client
+	connection->send_window += (i64) dropped;
+
+	if (dropped) http2_connection_blocked_release (connection);
+
+	Http2Stream *stream = http2_connection_stream_find (connection, stream_id);
+	if (stream) {
+		http2_stream_reset_send (connection, stream, HTTP2_ERROR_INTERNAL_ERROR);
+
+		if (!stream->ended) http_connection_stream_output_fail (stream->connection, EIO);
+	}
+
+	// all its frames were in the output of its carrier and its memory went back, but its client did not see its end
+	else if (http2_connection_end_given (connection, stream_id)) {
+		http2_connection_frame_word (connection, HTTP2_FRAME_TYPE_RST_STREAM, stream_id, (u32) HTTP2_ERROR_INTERNAL_ERROR);
+
+		http2_connection_closed_remember (connection, stream_id, HTTP2_CLOSED_RESET_SENT, true);
+
+		CERVER_STATS_ADD (connection->server->stats.n_stream_errors, 1);
+	}
+
+	// the output of its carrier can have failed here, without another step that finds it
+	http2_connection_settle_ask (connection);
 
 }
 
@@ -861,7 +922,7 @@ static Http2Error http2_connection_refuse (Http2Connection *connection, const u3
 
 	CERVER_STATS_ADD (connection->server->stats.n_refused_streams, 1);
 
-	http2_connection_closed_remember (connection, stream_id, HTTP2_CLOSED_RESET_SENT);
+	http2_connection_closed_remember (connection, stream_id, HTTP2_CLOSED_RESET_SENT, false);
 
 	return http2_connection_reset (connection, stream_id, HTTP2_ERROR_REFUSED_STREAM);
 
@@ -903,7 +964,7 @@ static Http2Error http2_connection_request (Http2Connection *connection, const b
 		HTTP2_REQUEST_ERROR_FIELDS_SIZE : http2_request_head_complete (&connection->head, &parsed);
 
 	if (http2_connection_request_is_malformed (error)) {
-		http2_connection_closed_remember (connection, stream_id, HTTP2_CLOSED_RESET_SENT);
+		http2_connection_closed_remember (connection, stream_id, HTTP2_CLOSED_RESET_SENT, false);
 
 		return http2_connection_reset (connection, stream_id, HTTP2_ERROR_PROTOCOL_ERROR);
 	}
@@ -1588,6 +1649,7 @@ void http2_connection_delete (Http2Connection *connection) {
 
 	free (connection->closed);
 	free (connection->closed_how);
+	free (connection->closed_end_sent);
 
 	CERVER_STATS_SUBTRACT (connection->server->stats.n_active_connections, 1);
 
@@ -1621,12 +1683,16 @@ static Http2Connection *http2_connection_create (HttpConnection *carrier) {
 		connection->local.max_concurrent_streams : HTTP2_CONNECTION_CLOSED_MIN;
 	connection->closed = (u32 *) calloc (connection->closed_size, sizeof (u32));
 	connection->closed_how = (u8 *) calloc (connection->closed_size, sizeof (u8));
+	connection->closed_end_sent = (bool *) calloc (connection->closed_size, sizeof (bool));
 
 	// counted before anything can fail, the delete counts it out
 	CERVER_STATS_ADD (connection->server->stats.n_connections, 1);
 	CERVER_STATS_ADD (connection->server->stats.n_active_connections, 1);
 
-	if (!connection->decoder || !connection->encoder || !connection->closed || !connection->closed_how) {
+	if (
+		!connection->decoder || !connection->encoder
+		|| !connection->closed || !connection->closed_how || !connection->closed_end_sent
+	) {
 		http2_connection_delete (connection);
 		return NULL;
 	}
