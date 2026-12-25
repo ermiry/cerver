@@ -895,6 +895,13 @@ static void test_receive_groups_create (HttpCerver *http_cerver) {
 	test_check_ptr (http_group_route_add (v2, REQUEST_METHOD_PROPFIND, "dav", test_receive_echo_handler));
 	test_check_ptr (http_group_route_add (v2, REQUEST_METHOD_QUERY, "search", test_receive_echo_handler));
 
+	// a wildcard, like the one of a proxy, and the same with the modifier of its group
+	test_check_ptr (http_group_post (v2, "forward/*path", test_receive_upload_handler));
+
+	HttpGroup *proxy = http_group_create (v2, "proxy");
+	http_group_set_modifier (proxy, HTTP_ROUTE_MODIFIER_MULTI_PART);
+	test_check_ptr (http_group_post (proxy, "*path", test_receive_upload_handler));
+
 	HttpGroup *cors = http_group_create (v2, "cors");
 	http_group_set_cors (cors, true);
 	test_check_ptr (http_group_get (cors, "resource", test_receive_echo_handler));
@@ -938,6 +945,7 @@ static Cerver *test_receive_cerver_create (void) {
 	HttpRoute *private_route = test_receive_child_route (main_route, "private", test_receive_upload_handler);
 	http_route_set_auth (private_route, HTTP_ROUTE_AUTH_TYPE_CUSTOM);
 	http_route_set_authentication_handler (private_route, test_receive_authentication_handler);
+	http_route_set_modifier (private_route, HTTP_ROUTE_MODIFIER_MULTI_PART);
 
 	HttpRoute *bearer_route = test_receive_child_route (main_route, "bearer", test_receive_echo_handler);
 	http_route_set_auth (bearer_route, HTTP_ROUTE_AUTH_TYPE_BEARER);
@@ -950,6 +958,14 @@ static Cerver *test_receive_cerver_create (void) {
 	http_route_set_auth (body_route, HTTP_ROUTE_AUTH_TYPE_CUSTOM);
 	http_route_set_authentication_handler (body_route, test_receive_body_authentication_handler);
 	http_route_set_authentication_with_body (body_route, true);
+	http_route_set_modifier (body_route, HTTP_ROUTE_MODIFIER_MULTI_PART);
+
+	// a route does not take the modifier of its parent, and its parent does not take the one of its children
+	(void) test_receive_child_route (upload_route, "child", test_receive_upload_handler);
+
+	HttpRoute *protected_route = test_receive_child_route (main_route, "protected", test_receive_upload_handler);
+	http_route_set_auth (protected_route, HTTP_ROUTE_AUTH_TYPE_CUSTOM);
+	http_route_set_authentication_handler (protected_route, test_receive_authentication_handler);
 
 	http_cerver_route_register (http_cerver, main_route);
 
@@ -4003,17 +4019,19 @@ static void test_receive_escaped_separators (Cerver *cerver) {
 
 }
 
-static void test_receive_multi_part_to (Cerver *cerver, const char *path) {
+static void test_receive_multi_part_to (
+	Cerver *cerver, const char *path, const char *headers
+) {
 
 	const char *body = strstr (multipart_request, "\r\n\r\n") + strlen ("\r\n\r\n");
 
 	char request[TEST_RECEIVE_VALUE_SIZE] = { 0 };
 	(void) snprintf (
 		request, TEST_RECEIVE_VALUE_SIZE,
-		"POST %s HTTP/1.1\r\nHost: localhost:8080\r\n"
+		"POST %s HTTP/1.1\r\nHost: localhost:8080\r\n%s"
 		"Content-Type: multipart/form-data; boundary=----CerverBoundary7MA4YWxk\r\n"
 		"Content-Length: %zu\r\n\r\n%s",
-		path, strlen (body), body
+		path, headers, strlen (body), body
 	);
 
 	test_receive_whole_case (cerver, path, request);
@@ -4136,7 +4154,7 @@ static void test_receive_check_moved (const unsigned int number, const char *exp
 static void test_receive_moved_files (Cerver *cerver) {
 
 	n_moved_files = 0;
-	test_receive_multi_part_to (cerver, "/test/move");
+	test_receive_multi_part_to (cerver, "/test/move", "");
 
 	test_receive_expect (test_receive_status_is ("200"));
 	test_receive_expect (n_moved_files == 2);
@@ -4182,6 +4200,58 @@ static void test_receive_connect (Cerver *cerver) {
 	test_receive_expect (test_receive_status_is ("200"));
 	test_receive_expect (observed.n_handled == 0);
 	test_receive_expect (strstr (result.response, catch_all_message) != NULL);
+
+}
+
+static void test_receive_modifier_case (
+	Cerver *cerver, const char *path, const char *headers, const bool taken
+) {
+
+	test_receive_multi_part_to (cerver, path, headers);
+
+	if (taken) {
+		test_receive_expect (observed.n_handled == 1);
+		test_receive_expect (observed.n_files == 2);
+	}
+
+	else {
+		// the first bytes are the ones of the 415, without a 100 before them
+		test_receive_expect (test_receive_status_is ("415"));
+		test_receive_expect (result.status == HTTP_RECEIVE_STATUS_REJECTED);
+		test_receive_expect (observed.n_handled == 0);
+	}
+
+	test_receive_expect (test_receive_uploads_count () == 0);
+
+}
+
+// only the routes with the modifier receive files,
+// the others saved them although their handlers did not expect them (#112)
+static void test_receive_multi_part_modifier (Cerver *cerver) {
+
+	test_receive_modifier_case (cerver, "/test/upload", "", true);
+	test_receive_modifier_case (cerver, "/test/upload", "Expect: 100-continue\r\n", true);
+	test_receive_modifier_case (cerver, "/v2/proxy/api/images/create", "", true);
+
+	test_receive_modifier_case (cerver, "/test/echo", "", false);
+	test_receive_modifier_case (cerver, "/test", "", false);
+	test_receive_modifier_case (cerver, "/test/upload/child", "", false);
+	test_receive_modifier_case (cerver, "/v2/forward/api/images/create", "", false);
+	test_receive_modifier_case (cerver, "/test/echo", "Expect: 100-continue\r\n", false);
+
+	// the authentication goes first, so nothing says what the route receives
+	char authorization[TEST_RECEIVE_VALUE_SIZE] = { 0 };
+	(void) snprintf (authorization, TEST_RECEIVE_VALUE_SIZE, "Authorization: %s\r\n", valid_authorization);
+	test_receive_modifier_case (cerver, "/test/protected", authorization, false);
+	test_receive_expect (observed.n_authentications == 1);
+
+	test_receive_whole_case (
+		cerver, "a multi-part request without authentication",
+		"POST /test/protected HTTP/1.1\r\nHost: localhost:8080\r\n"
+		"Content-Type: multipart/form-data; boundary=protected\r\nContent-Length: 4\r\n\r\ndata"
+	);
+
+	test_receive_expect (test_receive_status_is ("401"));
 
 }
 
@@ -8583,6 +8653,7 @@ void http_tests_receive (void) {
 	test_receive_moved_files (cerver);
 	test_receive_empty_multi_part (cerver);
 	test_receive_connect (cerver);
+	test_receive_multi_part_modifier (cerver);
 	test_receive_cors_preflight (cerver);
 
 	test_receive_parser_methods (cerver);
