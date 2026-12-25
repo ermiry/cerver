@@ -45,6 +45,28 @@
 
 static u64 next_client_id = 0;
 
+// the clients whose event runs before the handler of their connection starts
+static ClientStart *client_starts = NULL;
+static pthread_mutex_t client_starts_mutex = PTHREAD_MUTEX_INITIALIZER;
+
+// returns the cerver whose event runs, NULL if the client is not in an event
+static Cerver *client_start_cerver (const Client *client) {
+
+	(void) pthread_mutex_lock (&client_starts_mutex);
+
+	const ClientStart *start = client_starts;
+	while (start && (start->client != client)) start = start->next;
+
+	Cerver *cerver = start ? start->cerver : NULL;
+
+	(void) pthread_mutex_unlock (&client_starts_mutex);
+
+	return cerver;
+
+}
+
+static bool client_is_starting (const Client *client) { return (client_start_cerver (client) != NULL); }
+
 #pragma region aux
 
 ClientConnection *client_connection_aux_new (
@@ -688,7 +710,7 @@ void client_drop (Cerver *cerver, Client *client) {
 
 	if (cerver && client) {
 		// the threads that receive from its connections remove them, and the last one deletes the client
-		if (client_is_received (client)) {
+		if (client_is_received (client) || client_is_starting (client)) {
 			(void) client_disconnect_request (cerver, client, NULL);
 			return;
 		}
@@ -749,6 +771,10 @@ static u8 client_connection_take_out (Client *client, Connection *connection) {
 
 	u8 retval = 1;
 
+	// the action of an event waits for the threads that send to the lobby of the client
+	Cerver *cerver = client_start_cerver (client);
+	if (cerver) game_cerver_lock (cerver);
+
 	if (client->lock) (void) pthread_mutex_lock (client->lock);
 
 	// the thread that receives from it can not remove it meanwhile
@@ -767,6 +793,8 @@ static u8 client_connection_take_out (Client *client, Connection *connection) {
 	(void) pthread_mutex_unlock (client->connections->mutex);
 
 	if (client->lock) (void) pthread_mutex_unlock (client->lock);
+
+	if (cerver) game_cerver_unlock (cerver);
 
 	return retval;
 
@@ -876,8 +904,10 @@ static ClientConnectionTaken client_connection_take_from_cerver (
 	result.taken = (dlist_remove (client->connections, connection, client_connection_same) != NULL);
 	result.disconnected = client->drop_client;
 
-	// the application can take the connections out before their threads end
-	result.last = dlist_is_empty (client->connections) && (result.taken || !client->drop_client);
+	// the application can take the connections out before their threads end,
+	// and the thread that runs an event of the client ends it after the action
+	result.last = dlist_is_empty (client->connections) && (result.taken || !client->drop_client)
+		&& !client_is_starting (client);
 	if (result.last) client->drop_client = true;
 
 	(void) pthread_mutex_unlock (client->connections->mutex);
@@ -888,7 +918,7 @@ static ClientConnectionTaken client_connection_take_from_cerver (
 }
 
 // the connection can be compared even when it was deleted
-static bool client_connection_has (Client *client, const Connection *connection) {
+bool client_connection_has (Client *client, const Connection *connection) {
 
 	(void) pthread_mutex_lock (client->connections->mutex);
 	const bool has = client_connection_is_registered (client, connection);
@@ -1010,6 +1040,80 @@ void client_remove_closed_connection (
 
 		(void) client_remove_connection (cerver, client, connection);
 	}
+
+}
+
+void client_start_begin (ClientStart *start, Cerver *cerver, Client *client) {
+
+	start->cerver = cerver;
+	start->client = client;
+
+	(void) pthread_mutex_lock (&client_starts_mutex);
+	start->next = client_starts;
+	client_starts = start;
+	(void) pthread_mutex_unlock (&client_starts_mutex);
+
+}
+
+// with the mutex of the connections when the client has more, so the thread that removes the last one sees it
+// before or after
+static void client_start_remove (const ClientStart *start) {
+
+	(void) pthread_mutex_lock (&client_starts_mutex);
+
+	ClientStart **link = &client_starts;
+	while (*link != start) link = &(*link)->next;
+	*link = start->next;
+
+	(void) pthread_mutex_unlock (&client_starts_mutex);
+
+}
+
+// the connection is of the application, that can have deleted it: only the sock fd that it had is used
+static void client_start_release (const ClientStart *start, const i32 sock_fd) {
+
+	Cerver *cerver = start->cerver;
+	Client *client = start->client;
+
+	if (client_get_with_sock_fd (cerver, sock_fd) == client) {
+		if (cerver->handler_type == CERVER_HANDLER_TYPE_POLL) (void) cerver_poll_unregister_sock_fd (cerver, sock_fd);
+
+		(void) htab_remove (cerver->client_sock_fd_map, &sock_fd, sizeof (i32));
+	}
+
+	(void) pthread_mutex_lock (client->connections->mutex);
+
+	const bool last = dlist_is_empty (client->connections);
+	const bool disconnected = client->drop_client;
+
+	if (last) client->drop_client = true;
+	else client_start_remove (start);
+
+	(void) pthread_mutex_unlock (client->connections->mutex);
+
+	// the client of a player is alive until it left its lobby
+	if (last) {
+		game_client_end (cerver, client);
+		client_start_remove (start);
+		client_end_from_cerver (cerver, client, disconnected);
+	}
+
+}
+
+bool client_start_end (const ClientStart *start, const Connection *connection, const i32 sock_fd) {
+
+	Client *client = start->client;
+
+	(void) pthread_mutex_lock (client->connections->mutex);
+
+	const bool has = client_connection_is_registered (client, connection);
+	if (has) client_start_remove (start);
+
+	(void) pthread_mutex_unlock (client->connections->mutex);
+
+	if (!has) client_start_release (start, sock_fd);
+
+	return has;
 
 }
 

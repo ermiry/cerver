@@ -213,6 +213,15 @@ CERVER_HIDDEN void lobby_ending_client_end (struct _Cerver *cerver, const struct
 
 /**
  * @internal
+ * @brief The player of a client without connections leaves its lobbies, before the client is deleted.
+ *
+ * @param[in,out] cerver the cerver, it does nothing if it is not a game one
+ * @param[in] client the client, it must be alive
+ */
+CERVER_HIDDEN void game_client_end (struct _Cerver *cerver, const struct _Client *client);
+
+/**
+ * @internal
  * @brief Removes a connection that was closed from the poll of its lobby.
  *
  * @param[in] cerver the cerver

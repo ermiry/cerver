@@ -182,6 +182,57 @@ CERVER_HIDDEN void client_remove_closed_connection (
 
 /**
  * @internal
+ * @brief Checks if a client has a connection.
+ *
+ * @param[in] client the client, it must be alive
+ * @param[in] connection the connection, it is only compared: it can be a deleted one
+ */
+CERVER_HIDDEN bool client_connection_has (Client *client, const Connection *connection);
+
+/**
+ * @internal
+ * @brief A client whose event runs before the handler of its connection starts.
+ *
+ * The action can take the connection out of the client while other threads end the rest of its connections, so the
+ * client is not deleted until client_start_end (). It lives in the stack of the thread that runs the event.
+ */
+typedef struct _ClientStart {
+
+	/** @internal @brief The cerver. */
+	struct _Cerver *cerver;
+	/** @internal @brief The client. */
+	Client *client;
+	/** @internal @brief The next client whose event runs. */
+	struct _ClientStart *next;
+
+} ClientStart;
+
+/**
+ * @internal
+ * @brief The current thread starts to run the events of a connection of the client.
+ *
+ * @param[out] start the start, that must be alive until client_start_end ()
+ * @param[in] cerver the cerver
+ * @param[in] client the client, that has the connection
+ */
+CERVER_HIDDEN void client_start_begin (ClientStart *start, struct _Cerver *cerver, Client *client);
+
+/**
+ * @internal
+ * @brief The actions of the events returned.
+ *
+ * When one of them took the connection out of the client, the place and the sock fd that it had in the cerver are
+ * released, and a client without more connections leaves its lobby and is deleted.
+ *
+ * @param[in] start a start that began
+ * @param[in] connection the connection, it is only compared: it can be a deleted one
+ * @param[in] sock_fd the sock fd that the connection had before the events
+ * @return true if the client still has the connection, false when the client must not be used anymore
+ */
+CERVER_HIDDEN bool client_start_end (const ClientStart *start, const Connection *connection, const i32 sock_fd);
+
+/**
+ * @internal
  * @brief Searches the client of a session id and adds the connection to it, in a single step.
  *
  * @param[in,out] cerver the cerver, with sessions
