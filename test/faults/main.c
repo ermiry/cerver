@@ -14,6 +14,7 @@
 #include "http2.h"
 #include "json.h"
 #include "jwt.h"
+#include "multiplex.h"
 #include "requests.h"
 #include "sweep.h"
 #include "tls.h"
@@ -27,6 +28,8 @@ int main (void) {
 	(void) signal (SIGPIPE, SIG_IGN);
 
 	(void) printf ("Testing FAULTS...\n");
+
+	faults_tests_multiplex ();
 
 	faults_tests_core ();
 	faults_tests_client ();

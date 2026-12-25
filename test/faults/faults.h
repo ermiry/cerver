@@ -37,6 +37,12 @@ extern void faults_arm_after (
 	const FaultsFunction function, const bool this_thread, const size_t size, const unsigned int passed
 );
 
+// the same with some calls that fail, one after the other: what a path does without memory for its error either
+extern void faults_arm_times (
+	const FaultsFunction function, const bool this_thread, const size_t size, const unsigned int passed,
+	const unsigned int times
+);
+
 // the next call of syscall () with a number fails once with an errno, after some calls with that number were
 // left to pass: cerver makes the system calls of io_uring with syscall (), no other one
 extern void faults_arm_syscall (const long number, const int error, const unsigned int passed);
