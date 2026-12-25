@@ -14,13 +14,19 @@
 #include <cerver/http/websockets/registry.h>
 #include <cerver/http/websockets/websocket.h>
 
+#include <cerver/tls/cerver.h>
+#include <cerver/tls/tls.h>
+
 #include <cerver/utils/log.h>
 
 #include "../address.h"
 #include "../handler.h"
+#include "../tls/tls.h"
 #include "../websockets/echo.h"
 
-// the echo server of autobahn-testsuite (fuzzingclient), ws://cerver:9001/ws/echo
+// the echo server of autobahn-testsuite (fuzzingclient), ws://cerver:9001/ws/echo; with the variable set it has
+// the certificate of the tests, and its connections are WebSockets over TLS: wss://cerver:9001/ws/echo
+#define AUTOBAHN_TLS_VARIABLE			"CERVER_TEST_TLS"
 #define AUTOBAHN_PORT					9001
 #define AUTOBAHN_THREADS				4
 
@@ -28,6 +34,8 @@
 #define AUTOBAHN_MAX_MESSAGE			(1 << 25)
 
 static Cerver *autobahn_cerver = NULL;
+
+static TestCertificates autobahn_certificates;
 
 static void end (int dummy) {
 
@@ -56,6 +64,22 @@ static void autobahn_configure (CerverHttp *http_cerver) {
 
 }
 
+// the TLS of the cerver, with the certificate of the tests: its client does not check whose it is
+static void autobahn_secure (Cerver *cerver) {
+
+	test_certificates_create (&autobahn_certificates);
+
+	TlsSettings *settings = tls_settings_create ();
+	if (
+		!settings
+		|| tls_settings_add_certificate (settings, autobahn_certificates.server_chain, autobahn_certificates.server_key)
+		|| cerver_set_tls (cerver, settings)
+	) {
+		cerver_log_error ("Failed to set the TLS of %s!", cerver->info->name);
+	}
+
+}
+
 int main (int argc, char **argv) {
 
 	(void) argc;
@@ -79,6 +103,9 @@ int main (int argc, char **argv) {
 
 		autobahn_configure (cerver_http_get (autobahn_cerver));
 
+		const bool secure = (getenv (AUTOBAHN_TLS_VARIABLE) != NULL);
+		if (secure) autobahn_secure (autobahn_cerver);
+
 		if (!cerver_start (autobahn_cerver)) {
 			(void) cerver_teardown (autobahn_cerver);
 		}
@@ -92,6 +119,8 @@ int main (int argc, char **argv) {
 	else {
 		cerver_log_error ("Failed to create cerver!");
 	}
+
+	if (getenv (AUTOBAHN_TLS_VARIABLE)) test_certificates_delete (&autobahn_certificates);
 
 	cerver_end ();
 

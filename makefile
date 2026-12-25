@@ -521,7 +521,7 @@ integration-web:
 	@mkdir -p ./$(TESTTARGET)/web
 	$(CC) $(TESTINC) $(INTWEBIN)/admin.o -o $(INTWEBOUT)/admin $(INTWEBLIBS)
 	$(CC) $(TESTINC) $(INTWEBIN)/api.o -o $(INTWEBOUT)/api $(INTWEBLIBS)
-	$(CC) $(TESTINC) $(INTWEBIN)/autobahn.o -o $(INTWEBOUT)/autobahn $(INTWEBLIBS)
+	$(CC) $(TESTINC) $(INTWEBIN)/autobahn.o ./$(TESTBUILD)/tls/certificates.o -o $(INTWEBOUT)/autobahn $(INTWEBLIBS) $(OPENSSL)
 	$(CC) $(TESTINC) $(INTWEBIN)/auth.o -o $(INTWEBOUT)/auth $(INTWEBLIBS)
 	$(CC) $(TESTINC) $(INTWEBIN)/disconnect.o -o $(INTWEBOUT)/disconnect $(INTWEBLIBS)
 	$(CC) $(TESTINC) $(INTWEBIN)/features.o -o $(INTWEBOUT)/features $(INTWEBLIBS)

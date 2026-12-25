@@ -53,6 +53,26 @@ jobs:
           path: ./autobahn-reports/
           retention-days: 7
 
+  autobahn-secure:
+    name: Cerver WebSocket conformance over TLS
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Autobahn
+        env:
+          MODES: secure
+        run: bash test/autobahn/run.sh
+
+      - name: Upload reports
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: autobahn-reports-secure
+          path: ./autobahn-reports/
+          retention-days: 7
+
   http2-sanitizers:
     name: Cerver HTTP/2 conformance with the sanitizers
     runs-on: ubuntu-latest
