@@ -527,6 +527,144 @@ static void test_headers_response (void) {
 
 #pragma endregion
 
+// checks the fields of the head of a response in their order; returns the first error
+static Http2FieldsError headers_test_answer (
+	Http2ResponseFields *fields, const HeadersTestField *list, const unsigned int count
+) {
+
+	http2_response_fields_init (fields);
+
+	Http2FieldsError error = HTTP2_FIELDS_ERROR_NONE;
+	for (unsigned int index = 0; (error == HTTP2_FIELDS_ERROR_NONE) && (index < count); index++) {
+		const Http2HpackField field = headers_test_field (list[index].name, list[index].value);
+
+		error = http2_response_fields_check (fields, &field);
+	}
+
+	return error;
+
+}
+
+// the error of a head with only a status
+static Http2FieldsError headers_test_status (const char *status) {
+
+	const HeadersTestField list[] = { { ":status", status } };
+
+	Http2ResponseFields fields;
+
+	return headers_test_answer (&fields, list, 1);
+
+}
+
+// the head of a response that is received
+static void test_headers_response_fields (void) {
+
+	Http2ResponseFields fields;
+
+	const HeadersTestField list[] = {
+		{ ":status", "200" }, { "content-type", "text/plain" }, { "content-length", "17" }, { "content-length", "17" }
+	};
+
+	test_check_unsigned_eq (headers_test_answer (&fields, list, 4), HTTP2_FIELDS_ERROR_NONE, NULL);
+	test_check_unsigned_eq (http2_response_fields_end (&fields), HTTP2_FIELDS_ERROR_NONE, NULL);
+	test_check_unsigned_eq (fields.status, 200, NULL);
+	test_check_unsigned_eq (fields.count, 4, NULL);
+	test_check_true (fields.has_content_length);
+	test_check_true (fields.content_length == 17);
+
+	// a status has three digits, from 100
+	test_check_unsigned_eq (headers_test_status ("100"), HTTP2_FIELDS_ERROR_NONE, NULL);
+	test_check_unsigned_eq (headers_test_status ("999"), HTTP2_FIELDS_ERROR_NONE, NULL);
+	test_check_unsigned_eq (headers_test_status (""), HTTP2_FIELDS_ERROR_STATUS, NULL);
+	test_check_unsigned_eq (headers_test_status ("099"), HTTP2_FIELDS_ERROR_STATUS, NULL);
+	test_check_unsigned_eq (headers_test_status ("20"), HTTP2_FIELDS_ERROR_STATUS, NULL);
+	test_check_unsigned_eq (headers_test_status ("2000"), HTTP2_FIELDS_ERROR_STATUS, NULL);
+	test_check_unsigned_eq (headers_test_status ("2x0"), HTTP2_FIELDS_ERROR_STATUS, NULL);
+
+	// it comes once, before the regular fields, and it is the only pseudo-header
+	const HeadersTestField repeated[] = { { ":status", "200" }, { ":status", "200" } };
+	test_check_unsigned_eq (headers_test_answer (&fields, repeated, 2), HTTP2_FIELDS_ERROR_PSEUDO_REPEATED, NULL);
+
+	const HeadersTestField late[] = { { "server", "cerver" }, { ":status", "200" } };
+	test_check_unsigned_eq (headers_test_answer (&fields, late, 2), HTTP2_FIELDS_ERROR_PSEUDO_LATE, NULL);
+
+	const HeadersTestField unknown[] = { { ":status", "200" }, { ":path", "/" } };
+	test_check_unsigned_eq (headers_test_answer (&fields, unknown, 2), HTTP2_FIELDS_ERROR_PSEUDO_UNKNOWN, NULL);
+
+	test_check_unsigned_eq (headers_test_answer (&fields, late, 1), HTTP2_FIELDS_ERROR_NONE, NULL);
+	test_check_unsigned_eq (http2_response_fields_end (&fields), HTTP2_FIELDS_ERROR_PSEUDO_MISSING, NULL);
+
+	// the regular fields have the rules of the ones of a request
+	const HeadersTestField upper[] = { { ":status", "200" }, { "Server", "cerver" } };
+	test_check_unsigned_eq (headers_test_answer (&fields, upper, 2), HTTP2_FIELDS_ERROR_NAME, NULL);
+
+	const HeadersTestField connection[] = { { ":status", "200" }, { "connection", "close" } };
+	test_check_unsigned_eq (headers_test_answer (&fields, connection, 2), HTTP2_FIELDS_ERROR_CONNECTION, NULL);
+
+	const HeadersTestField lengths[] = { { ":status", "200" }, { "content-length", "1" }, { "content-length", "2" } };
+	test_check_unsigned_eq (headers_test_answer (&fields, lengths, 3), HTTP2_FIELDS_ERROR_CONTENT_LENGTH, NULL);
+
+	test_check_str_eq (http2_fields_error_to_string (HTTP2_FIELDS_ERROR_STATUS), "Status", NULL);
+
+}
+
+static u8 headers_test_request_field (Http2HpackEncoder *encoder, const char *name, const char *value) {
+
+	return http2_request_field_encode (encoder, name, strlen (name), value, strlen (value));
+
+}
+
+// the headers of a request that is sent
+static void test_headers_request_encode (void) {
+
+	Http2HpackEncoder *encoder = http2_hpack_encoder_create (HTTP2_HPACK_DEFAULT_TABLE_SIZE);
+	Http2HpackDecoder *decoder = http2_hpack_decoder_create (HTTP2_HPACK_DEFAULT_TABLE_SIZE);
+	test_check_ptr (encoder);
+	test_check_ptr (decoder);
+
+	http2_hpack_encoder_begin (encoder);
+
+	test_check_unsigned_eq (headers_test_request_field (encoder, "X-Custom", "One Two"), 0, NULL);
+	test_check_unsigned_eq (headers_test_request_field (encoder, "Authorization", "Bearer abc"), 0, NULL);
+	test_check_unsigned_eq (headers_test_request_field (encoder, "Cookie", "session=abc"), 0, NULL);
+	test_check_unsigned_eq (headers_test_request_field (encoder, "TE", "Trailers"), 0, NULL);
+	test_check_unsigned_eq (http2_request_field_encode (encoder, "x-empty", 7, NULL, 0), 0, NULL);
+
+	// the ones that HTTP/2 does not have are left out
+	test_check_unsigned_eq (headers_test_request_field (encoder, "Connection", "close"), 0, NULL);
+	test_check_unsigned_eq (headers_test_request_field (encoder, "Upgrade", "websocket"), 0, NULL);
+	test_check_unsigned_eq (headers_test_request_field (encoder, "TE", "gzip"), 0, NULL);
+
+	size_t size = 0;
+	const u8 *block = http2_hpack_encoder_block (encoder, &size);
+	test_check_ptr (block);
+
+	HeadersTestDecoded decoded;
+	(void) memset (&decoded, 0, sizeof (HeadersTestDecoded));
+	test_check_unsigned_eq (
+		http2_hpack_decode (decoder, block, size, 0, headers_test_on_field, &decoded), HTTP2_HPACK_ERROR_NONE, NULL
+	);
+
+	test_check_unsigned_eq (decoded.n_fields, 5, NULL);
+	headers_test_check_decoded (&decoded, 0, "x-custom", "One Two", false);
+	headers_test_check_decoded (&decoded, 1, "authorization", "Bearer abc", true);
+	headers_test_check_decoded (&decoded, 2, "cookie", "session=abc", true);
+	headers_test_check_decoded (&decoded, 3, "te", "Trailers", false);
+	headers_test_check_decoded (&decoded, 4, "x-empty", "", false);
+
+	char longest[HTTP_HEADER_NAME_MAX + 1];
+	(void) memset (longest, 'a', sizeof (longest));
+	test_check_unsigned_eq (http2_request_field_encode (encoder, longest, HTTP_HEADER_NAME_MAX, "1", 1), 0, NULL);
+	test_check_unsigned_eq (http2_request_field_encode (encoder, longest, HTTP_HEADER_NAME_MAX + 1, "1", 1), 1, NULL);
+	test_check_unsigned_eq (http2_request_field_encode (encoder, "", 0, "1", 1), 1, NULL);
+	test_check_unsigned_eq (http2_request_field_encode (encoder, "a", 1, NULL, 1), 1, NULL);
+	test_check_unsigned_eq (http2_request_field_encode (NULL, "a", 1, "1", 1), 1, NULL);
+
+	http2_hpack_encoder_delete (encoder);
+	http2_hpack_decoder_delete (decoder);
+
+}
+
 void http2_tests_headers (void) {
 
 	(void) printf ("\nTesting HTTP/2 headers...\n");
@@ -543,6 +681,8 @@ void http2_tests_headers (void) {
 	test_run (test_headers_trailers);
 
 	test_run (test_headers_response);
+	test_run (test_headers_response_fields);
+	test_run (test_headers_request_encode);
 
 	(void) printf ("Done!\n");
 
