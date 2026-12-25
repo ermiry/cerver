@@ -49,6 +49,8 @@
 #define HTTP_HTTPS_ROOT					"/"
 #define HTTP_HTTPS_QUERY				"?"
 
+#define HTTP_HSTS_VALUE_SIZE			64
+
 #pragma region request
 
 // the connection whose TLS a request came in: a stream has none of its own
@@ -420,6 +422,34 @@ void http_receive_https_reject (HttpReceive *http_receive, const HttpsRedirect *
 	);
 
 	if (response) http_response_delete (response);
+
+}
+
+#pragma endregion
+
+#pragma region hsts
+
+u8 cerver_http_set_hsts (
+	HttpCerver *http_cerver, const u32 max_age, const bool include_subdomains, const bool preload
+) {
+
+	if (!http_cerver || cerver_is_running (http_cerver->cerver)) return 1;
+
+	if (preload && (!include_subdomains || (max_age < CERVER_HTTP_HSTS_PRELOAD_MAX_AGE))) return 1;
+
+	char value[HTTP_HSTS_VALUE_SIZE] = { 0 };
+	(void) snprintf (
+		value, sizeof (value), "max-age=%u%s%s",
+		max_age, include_subdomains ? "; includeSubDomains" : "", preload ? "; preload" : ""
+	);
+
+	String *hsts = str_new (value);
+	if (!hsts) return 1;
+
+	str_delete (http_cerver->hsts);
+	http_cerver->hsts = hsts;
+
+	return 0;
 
 }
 

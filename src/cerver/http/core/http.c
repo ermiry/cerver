@@ -362,6 +362,9 @@ void cerver_http_delete (void *cerver_http_ptr) {
 		str_delete (http_cerver->health_route);
 		str_delete (http_cerver->ready_route);
 
+		cerver_http_https_redirects_delete (http_cerver);
+		str_delete (http_cerver->hsts);
+
 		str_delete (http_cerver->admin_path);
 
 		free (cerver_http_ptr);

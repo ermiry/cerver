@@ -1211,6 +1211,8 @@ static const char http_response_vary_origin_and_encoding[] = { "Origin, Accept-E
 
 static const char http_response_vary_name[] = { "Vary" };
 
+static const char http_response_hsts_name[] = { "Strict-Transport-Security" };
+
 // the headers of a response that a 304 keeps (RFC 9110 section 15.4.5)
 static const CerverHttpHeader http_response_not_modified_headers[] = {
 	HTTP_HEADER_CACHE_CONTROL,
@@ -1303,13 +1305,19 @@ static void http_response_extra_add_header (
 
 }
 
-// a 304 keeps the headers of its list and the Vary of the response, that has no type
+// a 304 keeps the headers of its list, and the Vary and the Strict-Transport-Security of the response, that have no
+// type: without its own, it would get the one of the cerver
 static bool http_response_not_modified_keeps_header (
 	const CerverHttpHeader type, const char *name, const size_t name_length
 ) {
 
-	bool keeps = (name_length == (sizeof (http_response_vary_name) - 1))
-		&& !strncasecmp (name, http_response_vary_name, name_length);
+	bool keeps = (
+		(name_length == (sizeof (http_response_vary_name) - 1))
+		&& !strncasecmp (name, http_response_vary_name, name_length)
+	) || (
+		(name_length == (sizeof (http_response_hsts_name) - 1))
+		&& !strncasecmp (name, http_response_hsts_name, name_length)
+	);
 
 	for (size_t i = 0; !keeps && (i < http_response_n_not_modified_headers); i++) {
 		keeps = (type == http_response_not_modified_headers[i]);
@@ -1573,6 +1581,28 @@ static void http_response_extra_connection (
 
 }
 
+// a response in the clear never has it (RFC 6797 section 7.2)
+static void http_response_extra_hsts (
+	const HttpReceive *http_receive, HttpResponseMessage *message
+) {
+
+	const String *hsts = http_receive->http_cerver->hsts;
+
+	if (
+		hsts && http_receive->request && http_receive->request->tls.secure
+		&& !http_response_message_find (
+			message, HTTP_HEADER_UNDEFINED,
+			http_response_hsts_name, sizeof (http_response_hsts_name) - 1, NULL, NULL
+		)
+	) {
+		http_response_extra_add_with_name (
+			&message->extra,
+			http_response_hsts_name, sizeof (http_response_hsts_name) - 1, hsts->str, hsts->len
+		);
+	}
+
+}
+
 // the headers that every response of the request has
 static void http_response_extra_common (
 	const HttpReceive *http_receive, HttpResponseMessage *message
@@ -1583,6 +1613,8 @@ static void http_response_extra_common (
 	http_response_extra_date (http_receive, message);
 
 	http_response_extra_request_id (http_receive, message);
+
+	http_response_extra_hsts (http_receive, message);
 
 	const HttpEndpoint *endpoint = http_receive->endpoint;
 	const bool cors = endpoint && endpoint->resolved.cors;

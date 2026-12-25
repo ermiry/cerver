@@ -212,6 +212,27 @@ CERVER_EXPORT u8 cerver_http_set_https_redirect (
 	CerverHttp *http_cerver, const u32 listener, const char *host, const u16 port
 );
 
+/**
+ * @brief Adds Strict-Transport-Security (RFC 6797) to the responses that are sent over TLS; it is off by default.
+ *
+ * The browsers that receive it only use https with the host, until its max age ends: there is no way back before it
+ * for the ones that do not visit it again, so start with a short one. A response that already has the header keeps
+ * its own. The X-Forwarded-Proto of a proxy is not used: the proxy that ends the TLS is the one that adds it. The
+ * responses without the common headers never have it, like the 101 of a WebSocket.
+ *
+ * @param[in,out] http_cerver the CerverHttp of a cerver that has not started
+ * @param[in] max_age the seconds, 0 tells the browsers to forget it
+ * @param[in] include_subdomains it is also for every subdomain of the host
+ * @param[in] preload the owner of the host accepts to be in the preload lists of the browsers; it needs the
+ * subdomains and at least #CERVER_HTTP_HSTS_PRELOAD_MAX_AGE
+ * @retval 0 set
+ * @retval 1 a NULL CerverHttp, a preload without what it needs, no memory or a cerver that is running
+ * @since 3.0b-24
+ */
+CERVER_EXPORT u8 cerver_http_set_hsts (
+	CerverHttp *http_cerver, const u32 max_age, const bool include_subdomains, const bool preload
+);
+
 /** @} */
 
 #ifdef __cplusplus
