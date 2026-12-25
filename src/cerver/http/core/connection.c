@@ -516,7 +516,13 @@ static void http_connection_output_delete (HttpConnectionOutput *output) {
 
 	if (output->file >= 0) (void) close (output->file);
 
-	if (output->framed) (void) __atomic_sub_fetch (&output->connection->output_files, 1, __ATOMIC_SEQ_CST);
+	if (output->framed) {
+		HttpConnection *carrier = output->connection;
+
+		(void) __atomic_sub_fetch (&carrier->output_files, 1, __ATOMIC_SEQ_CST);
+
+		if (carrier->http2) http2_connection_file_left (carrier->http2);
+	}
 
 	http_recycle_buffer_give_back (output, output->capacity);
 

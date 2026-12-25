@@ -22,6 +22,8 @@
 #include "cerver/http/http2/headers.h"
 #include "cerver/http/http2/hpack.h"
 #include "cerver/http/http2/http2.h"
+#include "cerver/http/http2/priority.h"
+#include "cerver/http/http2/scheduler.h"
 #include "cerver/http/http2/stream.h"
 #include "cerver/http/parser/parser.h"
 
@@ -441,6 +443,30 @@ CERVER_PRIVATE Http2PrefaceMatch http2_preface_match (
 /** @internal @brief The window of a connection that a cerver announces when it starts, so it does not limit the uploads. */
 #define HTTP2_CONNECTION_WINDOW					(1 << 20)
 
+/** @internal @brief The PRIORITY_UPDATE frames of streams that are not open yet that a connection remembers, the last ones. */
+#define HTTP2_CONNECTION_UPDATES				(1 << 5)
+
+/** @internal @brief What the application says of the priority of a response: it is used instead of what its client asked for. */
+typedef struct Http2PriorityOverride {
+
+	/** @internal @brief The values of the members that were set. */
+	Http2Priority priority;
+	/** @internal @brief The members that were set. */
+	bool urgency;
+	bool incremental;
+
+} Http2PriorityOverride;
+
+/** @internal @brief The PRIORITY_UPDATE frame of a stream that is not open yet. */
+typedef struct Http2PriorityUpdate {
+
+	/** @internal @brief The stream. */
+	u32 stream_id;
+	/** @internal @brief The priority that its client asked for. */
+	Http2Priority priority;
+
+} Http2PriorityUpdate;
+
 /** @internal @brief Streams in the order in which they entered; a zeroed one is empty. A stream is in one list at most. */
 typedef struct Http2StreamList {
 
@@ -493,8 +519,25 @@ typedef struct Http2Stream {
 	/** @internal @brief The bytes of DATA of its response that are in frames, and the ones that were when its deadline was armed. */
 	u64 framed;
 	u64 framed_armed;
+	/** @internal @brief The ones of the whole connection when its deadline was armed. */
+	u64 framed_connection;
+	/** @internal @brief The deadlines in a row that it got only because the other streams of its connection had the turns. */
+	unsigned int yielded;
 
-	/** @internal @brief The list where it is (the streams that can send, or the ones that wait for a window), NULL in none. */
+	/**
+	 * @internal
+	 * @brief Its place between the streams that send. A stream with something to send is in one place: between the
+	 * ones that send, between the ones that wait for a file of its connection to leave, or in the list of the ones
+	 * that wait for a window. http2_stream_output_remove () takes it from the one where it is.
+	 */
+	Http2ScheduleEntry schedule;
+	/** @internal @brief It waits for a file of its connection to leave: its entry is in Http2Connection::files. */
+	bool files_waits;
+	/** @internal @brief The priority that its client asked for, and what the application says instead. */
+	Http2Priority client_priority;
+	Http2PriorityOverride priority_override;
+
+	/** @internal @brief The list where it is, the one of the streams that wait for a window; NULL in none. */
 	Http2StreamList *list;
 	struct Http2Stream *list_next;
 	struct Http2Stream *list_previous;
@@ -830,9 +873,23 @@ typedef struct Http2Connection {
 	/** @internal @brief The head of the request of the block that was decoded last, used again for each block. */
 	Http2RequestHead head;
 
-	/** @internal @brief The streams that have something to send, and the ones that wait for a window. */
-	Http2StreamList ready;
+	/** @internal @brief The bytes of DATA of all its streams that are in frames. */
+	u64 framed;
+	/** @internal @brief The streams that have something to send, by their priorities. */
+	Http2Scheduler ready;
+	/** @internal @brief The ones whose next part is a file, while the output of the carrier has all the files that it takes. */
+	Http2Scheduler files;
+	/** @internal @brief The ones that wait for a window. */
 	Http2StreamList blocked;
+
+	/** @internal @brief Its client sent a priority: the streams of one that never does take turns. */
+	bool prioritized;
+	/** @internal @brief The priority of the header block that is being decoded, and whether the block has one. */
+	Http2Priority block_priority;
+	bool block_prioritized;
+	/** @internal @brief The last priorities of streams that are not open yet, in the order in which they came. */
+	Http2PriorityUpdate updates[HTTP2_CONNECTION_UPDATES];
+	unsigned int n_updates;
 
 	/** @internal @brief What is counted of its client against the known attacks. */
 	Http2Abuse abuse;
@@ -1154,6 +1211,55 @@ CERVER_HIDDEN void http2_connection_windows_resume (Http2Connection *connection)
  * @param[in,out] stream the stream
  */
 CERVER_HIDDEN void http2_stream_output_ready (Http2Connection *connection, Http2Stream *stream);
+
+/**
+ * @internal
+ * @brief Puts a stream between the ones that send, from wherever it waited; one that is already there keeps its turn.
+ *
+ * @param[in,out] connection the connection
+ * @param[in,out] stream the stream
+ */
+CERVER_HIDDEN void http2_stream_output_schedule (Http2Connection *connection, Http2Stream *stream);
+
+/**
+ * @internal
+ * @brief Takes a stream from the only place where its output waits; nothing happens when it is in none.
+ *
+ * @param[in,out] connection the connection
+ * @param[in,out] stream the stream
+ */
+CERVER_HIDDEN void http2_stream_output_remove (Http2Connection *connection, Http2Stream *stream);
+
+/**
+ * @internal
+ * @brief The frame of a file left the output of the carrier: the streams that waited for its place go on when their
+ * connection is settled.
+ *
+ * @param[in,out] connection the connection
+ */
+CERVER_HIDDEN void http2_connection_file_left (Http2Connection *connection);
+
+/**
+ * @internal
+ * @brief Decides the priority of a stream again: each member is the one that the application set, then the one that
+ * its client asked for. The streams of a client that never sent a priority take turns.
+ *
+ * @param[in,out] connection the connection
+ * @param[in,out] stream the stream
+ */
+CERVER_HIDDEN void http2_stream_priority_apply (Http2Connection *connection, Http2Stream *stream);
+
+/**
+ * @internal
+ * @brief The request of a stream has its endpoint: the priority that its responses have is used from now on.
+ *
+ * @param[in,out] connection the connection
+ * @param[in,out] stream the stream
+ * @param[in] priority the priority of the endpoint
+ */
+CERVER_HIDDEN void http2_stream_priority_route (
+	Http2Connection *connection, Http2Stream *stream, const Http2Priority *priority
+);
 
 /**
  * @internal
