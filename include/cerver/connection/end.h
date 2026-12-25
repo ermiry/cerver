@@ -43,6 +43,8 @@ CERVER_PRIVATE void connection_reset (Connection *connection);
  *
  * @param[in,out] connection the connection
  * @note For the internal methods of cerver.
+ * @note A packet handler can only call it with the connection that it handles. Another one is asked to end with
+ * connection_drop_request (), so the one that receives from it removes it.
  */
 CERVER_PRIVATE void connection_end (Connection *connection);
 

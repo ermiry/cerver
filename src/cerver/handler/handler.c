@@ -738,6 +738,19 @@ const char *cerver_handler_error_description (
 
 }
 
+// removes the connection that asked to end
+static ClientConnectionsStatus cerver_client_packet_remove (const Packet *packet) {
+
+	// the player of the client leaves its lobby
+	game_connection_end (packet->cerver, packet->client, packet->connection);
+
+	// the leave method of the lobby can close it, and the one that receives from it removes it
+	return (packet->connection->socket->sock_fd > -1) ?
+		client_remove_connection (packet->cerver, packet->client, packet->connection) :
+		CLIENT_CONNECTIONS_STATUS_DROPPED;
+
+}
+
 // handles a packet of type PACKET_TYPE_CLIENT
 static CerverHandlerError cerver_client_packet_handler (
 	Packet *packet
@@ -757,17 +770,8 @@ static CerverHandlerError cerver_client_packet_handler (
 			);
 			#endif
 
-			// the player of the client leaves its lobby
-			game_connection_end (packet->cerver, packet->client, packet->connection);
-
-			switch (client_remove_connection (
-				packet->cerver, packet->client, packet->connection
-			)) {
-				case CLIENT_CONNECTIONS_STATUS_DROPPED:
-					error = CERVER_HANDLER_ERROR_DROPPED;
-					break;
-
-				default: break;
+			if (cerver_client_packet_remove (packet) == CLIENT_CONNECTIONS_STATUS_DROPPED) {
+				error = CERVER_HANDLER_ERROR_DROPPED;
 			}
 		} break;
 
@@ -775,11 +779,8 @@ static CerverHandlerError cerver_client_packet_handler (
 		// and will close all of its active connections
 		// so drop it from the server
 		case CLIENT_PACKET_TYPE_DISCONNECT: {
-			// the player of the client leaves its lobby
-			game_connection_end (packet->cerver, packet->client, packet->connection);
-
 			const bool first = client_disconnect_request (packet->cerver, packet->client, packet->connection);
-			(void) client_remove_connection (packet->cerver, packet->client, packet->connection);
+			(void) cerver_client_packet_remove (packet);
 
 			if (first) cerver_event_trigger (CERVER_EVENT_CLIENT_DISCONNECTED, packet->cerver, NULL, NULL);
 
@@ -1967,9 +1968,7 @@ static inline bool cerver_receive_is_ending (const CerverReceive *cr) {
 void cerver_receive_remove_closed (CerverReceive *cr, const i32 sock_fd) {
 
 	if ((cr->type == RECEIVE_TYPE_NORMAL) && cr->client && cr->socket && (cr->socket->sock_fd < 0)) {
-		if (client_get_with_sock_fd (cr->cerver, sock_fd) == cr->client) {
-			client_remove_closed_connection (cr->cerver, cr->client, cr->connection, cr->socket, sock_fd);
-		}
+		client_remove_closed_connection (cr->cerver, cr->client, cr->connection, cr->socket, sock_fd);
 	}
 
 	else if ((cr->type == RECEIVE_TYPE_ADMIN) && cr->admin && cr->socket && (cr->socket->sock_fd < 0)) {
@@ -2165,6 +2164,7 @@ static void cerver_receive_threads_balancer (CerverReceive *cr) {
 		route_id
 		&& (cr->socket->sock_fd > -1)
 		&& cerver_is_running (cr->cerver)
+		&& !cerver_receive_is_ending (cr)
 		&& !balancer_receive (cr)
 	);
 
@@ -2215,13 +2215,10 @@ static void *cerver_receive_threads (void *cerver_receive_ptr) {
 		);
 	}
 
-	// check if the connection has already ended
-	if (cr->socket->sock_fd > -1) {
-		// the player of the client leaves its lobby
-		game_connection_end (cr->cerver, cr->client, cr->connection);
+	// the player of the client leaves its lobby, if the connection has not already ended
+	if (cr->socket->sock_fd > -1) game_connection_end (cr->cerver, cr->client, cr->connection);
 
-		(void) client_remove_connection (cr->cerver, cr->client, cr->connection);
-	}
+	if (cr->socket->sock_fd > -1) (void) client_remove_connection (cr->cerver, cr->client, cr->connection);
 
 	else cerver_receive_remove_closed (cr, sock_fd);
 
@@ -3369,6 +3366,33 @@ u8 cerver_register_new_connection_normal_default_select_handler (
 
 }
 
+// the event runs before the handler owns the connection, the receive thread can delete it as soon as it starts
+static u8 cerver_register_new_connection_normal_default_start (
+	Cerver *cerver, Client *client, Connection *connection
+) {
+
+	u8 retval = 0;
+
+	Socket *socket = socket_reference (connection->socket);
+	const i32 sock_fd = socket->sock_fd;
+
+	cerver_event_trigger (CERVER_EVENT_CLIENT_CONNECTED, cerver, client, connection);
+
+	if (socket->sock_fd > -1) {
+		// a connection that no handler took is dropped by the caller, without its client
+		retval = cerver_register_new_connection_normal_default_select_handler (cerver, client, connection);
+		if (retval) cerver_new_connection_release (cerver, client, connection);
+	}
+
+	// the action of the event ended the connection, or dropped its client
+	else client_remove_closed_connection (cerver, client, connection, socket, sock_fd);
+
+	socket_delete (socket);
+
+	return retval;
+
+}
+
 static u8 cerver_register_new_connection_normal_default (
 	Cerver *cerver, Connection *connection
 ) {
@@ -3384,20 +3408,7 @@ static u8 cerver_register_new_connection_normal_default (
 
 			(void) cerver_info_send_info_packet (cerver, client, connection);
 
-			// the event runs before the handler owns the connection,
-			// the receive thread can delete it as soon as it starts
-			cerver_event_trigger (
-				CERVER_EVENT_CLIENT_CONNECTED,
-				cerver,
-				client, connection
-			);
-
-			// a connection that no handler took is dropped by the caller, without its client
-			retval = cerver_register_new_connection_normal_default_select_handler (
-				cerver, client, connection
-			);
-
-			if (retval) cerver_new_connection_release (cerver, client, connection);
+			retval = cerver_register_new_connection_normal_default_start (cerver, client, connection);
 		}
 
 		// the poll is full or it failed, the caller drops the connection

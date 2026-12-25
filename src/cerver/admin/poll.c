@@ -157,8 +157,12 @@ u8 admin_cerver_poll_register_connection (
 
 		(void) pthread_mutex_lock (admin_cerver->poll_lock);
 
-		const i32 idx = admin_cerver_poll_get_slot (admin_cerver, sock_fd);
-		if ((idx > -1) && (admin_cerver->fds[idx].fd < 0)) {
+		// the place of a closed connection that had the same fd can still be there
+		const i32 idx = (sock_fd > -1) ? admin_cerver_poll_get_idx_with_sock_fd (
+			admin_cerver, admin_cerver_poll_reserved_fd (sock_fd)
+		) : -1;
+
+		if (idx > -1) {
 			admin_cerver->fds[idx].fd = sock_fd;
 
 			retval = 0;

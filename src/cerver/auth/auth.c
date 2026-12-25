@@ -432,10 +432,7 @@ static CerverAuthError auth_client_start (
 	}
 
 	else {
-		// the client is only in the map when the action did not drop it
-		if (client_get_with_sock_fd (cerver, sock_fd) == client) {
-			client_remove_closed_connection (cerver, client, connection, socket, sock_fd);
-		}
+		client_remove_closed_connection (cerver, client, connection, socket, sock_fd);
 
 		error = CERVER_AUTH_ERROR_DROPPED;
 	}
@@ -526,7 +523,11 @@ static u8 auth_connection_register (Cerver *cerver, Client *client, Connection *
 	u8 retval = connection_register_to_cerver (cerver, client, connection);
 
 	if (!retval && (cerver->handler_type == CERVER_HANDLER_TYPE_POLL)) {
+		// a lobby that takes the connections of its players finds this one with its place or without it
+		game_cerver_lock (cerver);
 		retval = cerver_poll_reserve_connection (cerver, connection);
+		game_cerver_unlock (cerver);
+
 		if (retval) (void) connection_unregister_from_cerver (cerver, connection);
 	}
 

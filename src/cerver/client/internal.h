@@ -154,8 +154,8 @@ CERVER_HIDDEN bool client_disconnect_request (
  * does nothing when the client does not have it anymore.
  *
  * @param[in,out] cerver the cerver
- * @param[in,out] client the client that the map of the cerver has for the sock fd, invalid when it had no more
- * connections
+ * @param[in,out] client the client that the connection had; it can be a deleted one, that the map of the cerver does
+ * not have for the sock fd
  * @param[in] connection the connection, it can be a deleted one
  * @param[in] socket the socket that was received, with a reference
  * @param[in] sock_fd the fd that the socket had

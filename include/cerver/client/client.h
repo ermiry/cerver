@@ -279,7 +279,10 @@ struct _Client {
 	/** @brief The last time the client sent or received data. */
 	time_t last_activity;
 
-	/** @brief The client is being ended by a thread of the cerver, and it does not get more connections. */
+	/**
+	 * @brief The client is being ended by a thread of the cerver, and it does not get more connections. Only the
+	 * cerver sets it.
+	 */
 	bool drop_client;
 
 	/** @brief The data of the application. */
@@ -620,6 +623,8 @@ CERVER_EXPORT void client_got_disconnected (Client *client);
  *
  * @param[in,out] cerver the cerver
  * @param[in] client the client, invalid after the call; a NULL argument does nothing
+ * @note A packet handler can not call it with the client of its packet: the cerver still uses the connection after the
+ * handler returns. It asks its connections to end with connection_drop_request ().
  */
 CERVER_EXPORT void client_drop (
 	struct _Cerver *cerver, Client *client
