@@ -1226,7 +1226,7 @@ Lobby *lobby_create (
 
 				if (!owner) {
 					cerver_log (
-						LOG_TYPE_ERROR, LOG_TYPE_PLAYER,
+						LOG_TYPE_WARNING, LOG_TYPE_PLAYER,
 						"Failed to register owner to the lobby %s.",
 						lobby->id->str
 					);

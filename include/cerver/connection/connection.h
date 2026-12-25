@@ -260,6 +260,13 @@ struct _Connection {
 	u8 auth_tries;
 	/** @brief The bad packets that the connection sent. */
 	u8 bad_packets;
+	/**
+	 * @brief The connection is ending and its player leaves the lobby: a client that only has connections like this
+	 * one does not get another player.
+	 *
+	 * Protected by the lock of the game cerver.
+	 */
+	bool leaving;
 
 	/** @brief The flags that are passed to recv (). */
 	int receive_flags;

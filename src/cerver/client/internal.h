@@ -216,6 +216,14 @@ CERVER_HIDDEN ReceiveError client_receive_data (
 	size_t requested_data
 );
 
+/**
+ * @internal
+ * @brief The client is ending: it does not get another player, not even with its other connections.
+ *
+ * @param[in,out] client the client
+ */
+CERVER_HIDDEN void client_set_dropped (Client *client);
+
 #ifdef __cplusplus
 }
 #endif

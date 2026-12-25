@@ -137,6 +137,9 @@ CERVER_EXPORT void game_type_set_on_lobby_join (GameType *game_type, Action on_l
  *
  * It runs with the lock of the game cerver, so it does not tear down the lobby: see lobby_teardown ().
  *
+ * The player is still in its lobby, so here its client can not join another one with lobby_join () nor get one from
+ * lobby_create (). The action of CERVER_EVENT_LOBBY_LEAVE can do it, except when the client is ending.
+ *
  * @param[in,out] game_type the game type
  * @param[in] on_lobby_leave gets a reference to the player and to the lobby
  */

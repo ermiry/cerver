@@ -279,7 +279,12 @@ struct _Client {
 	/** @brief The last time the client sent or received data. */
 	time_t last_activity;
 
-	/** @brief The client failed to authenticate. */
+	/**
+	 * @brief The client is ending: it asked to disconnect or it lost its last connection, and it does not get another
+	 * player.
+	 *
+	 * Protected by the mutex of #connections.
+	 */
 	bool drop_client;
 
 	/** @brief The data of the application. */

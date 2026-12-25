@@ -14,6 +14,7 @@
 #include "cerver/game/game.h"
 #include "cerver/game/lobby.h"
 #include "cerver/game/player.h"
+#include "cerver/game/internal.h"
 
 #include "cerver/utils/log.h"
 #include "cerver/utils/utils.h"
@@ -151,12 +152,34 @@ static void player_connections_set_lobby (const Player *player, Lobby *current, 
 
 }
 
+// a client that is ending, or whose connections are all ending, would be deleted with its new player
+// the client of an application can have no connections
+bool player_client_is_ending (const Client *client) {
+
+	(void) pthread_mutex_lock (client->connections->mutex);
+
+	bool ending = dlist_is_not_empty (client->connections);
+	for (ListElement *le = dlist_start (client->connections); le && ending; le = le->next) {
+		ending = ((const Connection *) le->data)->leaving;
+	}
+
+	if (client->drop_client) ending = true;
+
+	(void) pthread_mutex_unlock (client->connections->mutex);
+
+	return ending;
+
+}
+
 // registers a player to the lobby --> add him to lobby's structures
 u8 player_register_to_lobby (Lobby *lobby, Player *player) {
 
 	u8 retval = 1;
 
-	if (lobby && player && player->client) {
+	const bool valid = lobby && player && player->client
+		&& !lobby_client_is_player (player->client) && !player_client_is_ending (player->client);
+
+	if (valid) {
 		if (!dlist_insert_at_end (lobby->players, player)) {
 			lobby->n_current_players++;
 

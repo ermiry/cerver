@@ -3,6 +3,18 @@
 The changes of each version that can break code, binaries or peers built with the version before it, the newest first.
 Unlike `CHANGELOG.md`, which only has the current version, every entry stays here.
 
+## 1.9.10 (from 1.9.9)
+
+The players of the clients that end. The ABI and the wire do not change, a 1.9.10 talks with a 1.9.9, and
+`libcerver.so` exports the same symbols.
+
+- **A client that is ending does not get a player:** `lobby_join ()` returns 1 and `lobby_create ()` returns NULL. The
+  action of `CERVER_EVENT_LOBBY_LEAVE` can still join a client that is not ending to another lobby, or create one for it.
+- **A client with a connection in a lobby does not create another one:** `lobby_create ()` returns NULL.
+- When the cerver rejects a connection and its client has no other one, its player leaves the lobby, with
+  `CERVER_EVENT_LOBBY_LEAVE`.
+- `drop_client` of a `Client` is only set by the cerver, when the client is ending.
+
 ## 1.9.9 (from 1.9.8)
 
 The requests for files of a custom cerver, the events that run once and the players of the lobbies. The ABI and the wire
