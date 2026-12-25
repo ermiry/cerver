@@ -43,6 +43,7 @@
 #include "cerver/packets/packets.h"
 
 #include "cerver/game/game.h"
+#include "cerver/game/internal.h"
 
 #include "cerver/http/core/http.h"
 #include "cerver/http/core/internal.h"
@@ -665,6 +666,9 @@ static void cerver_clean (Cerver *cerver) {
 		cerver_drain (cerver);
 
 		if (cerver->drained) {
+			// the lobbies that a request ended while the cerver was drained
+			game_cerver_stop (cerver);
+
 			// stop any app / custom handler
 			if (!cerver_handlers_destroy (cerver)) {
 				cerver_log_success (
@@ -701,8 +705,8 @@ static void cerver_clean_data (Cerver *cerver) {
 					if (game_cerver->final_game_action)
 						game_cerver->final_game_action (game_cerver->final_action_args);
 
-					// the lobbies were torn down when the cerver stopped
-					game_cerver_stop (cerver);
+					// the lobbies ended when the cerver stopped, but the threads of the events can use them
+					game_cerver_end_lobbys (cerver);
 
 					game_delete (game_cerver);      // delete game cerver data
 					cerver->cerver_data = NULL;
@@ -748,7 +752,15 @@ u8 cerver_teardown (Cerver *cerver) {
 
 	u8 retval = 1;
 
-	if (cerver) {
+	// the lobbies end before the cerver, and they would wait for this thread
+	if (game_thread_is_of_cerver (cerver)) {
+		cerver_log_error (
+			"Cerver %s can not be torn down by a thread of its lobbies or with the lock of its game cerver!",
+			cerver->info->name
+		);
+	}
+
+	else if (cerver) {
 		#ifdef CERVER_DEBUG
 		cerver_log (
 			LOG_TYPE_CERVER, LOG_TYPE_NONE,
