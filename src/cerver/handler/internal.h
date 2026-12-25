@@ -10,11 +10,14 @@
 
 #include <stdbool.h>
 
+#include <poll.h>
+
 #include "cerver/types/types.h"
 
 #include "cerver/config.h"
 
 #include "cerver/handler/handler.h"
+#include "cerver/network/socket.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -120,6 +123,26 @@ CERVER_HIDDEN void cerver_receive_remove_closed (CerverReceive *cr, const i32 so
  * @return the bytes, at least one
  */
 CERVER_HIDDEN size_t receive_handle_missing (const ReceiveHandle *receive_handle);
+
+/**
+ * @internal
+ * @brief Starts a place of a poll for a connection, marked when the TLS of its socket already has data: the thread that
+ * received from the connection before took it out of the fd, that does not wake up a poll () for it.
+ *
+ * @param[out] fd the place, protected by the lock of its poll
+ * @param[in] socket the socket of the connection
+ */
+CERVER_HIDDEN void cerver_poll_fd_start (struct pollfd *fd, Socket *socket);
+
+/**
+ * @internal
+ * @brief Clears the marks of the places of a poll that its thread copied.
+ *
+ * @param[in,out] fds the places, protected by the lock of the poll
+ * @param[in] count the number of places
+ * @return the number of marked ones: the copy has them as ready, without a poll ()
+ */
+CERVER_HIDDEN int cerver_poll_fds_take_marks (struct pollfd *fds, const u32 count);
 
 /**
  * @internal

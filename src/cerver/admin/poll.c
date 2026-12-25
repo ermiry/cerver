@@ -163,12 +163,18 @@ u8 admin_cerver_poll_register_connection (
 		) : -1;
 
 		if (idx > -1) {
-			admin_cerver->fds[idx].fd = sock_fd;
+			cerver_poll_fd_start (&admin_cerver->fds[idx], connection->socket);
 
 			retval = 0;
 		}
 
-		else retval = admin_cerver_poll_add (admin_cerver, sock_fd);
+		else {
+			retval = admin_cerver_poll_add (admin_cerver, sock_fd);
+			if (!retval && (sock_fd > -1)) {
+				const i32 added = admin_cerver_poll_get_idx_with_sock_fd (admin_cerver, sock_fd);
+				cerver_poll_fd_start (&admin_cerver->fds[added], connection->socket);
+			}
+		}
 
 		(void) pthread_mutex_unlock (admin_cerver->poll_lock);
 	}
@@ -265,7 +271,8 @@ u8 admin_cerver_poll_unregister_connection (
 
 // the poll thread polls its own copy of the fds,
 // because the on hold poll registers the admins while it polls
-static void admin_poll_copy_fds (
+// returns the number of connections that have data without a poll ()
+static int admin_poll_copy_fds (
 	AdminCerver *admin_cerver, struct pollfd *polled_fds
 ) {
 
@@ -276,7 +283,11 @@ static void admin_poll_copy_fds (
 		sizeof (struct pollfd) * admin_cerver->max_n_fds
 	);
 
+	const int ready = cerver_poll_fds_take_marks (admin_cerver->fds, admin_cerver->max_n_fds);
+
 	(void) pthread_mutex_unlock (admin_cerver->poll_lock);
+
+	return ready;
 
 }
 
@@ -367,13 +378,9 @@ void *admin_poll (void *cerver_ptr) {
 
 			int poll_retval = 0;
 			while (cerver_is_running (cerver)) {
-				admin_poll_copy_fds (admin_cerver, polled_fds);
+				poll_retval = admin_poll_copy_fds (admin_cerver, polled_fds);
 
-				poll_retval = poll (
-					polled_fds,
-					admin_cerver->max_n_fds,
-					admin_cerver->poll_timeout
-				);
+				if (!poll_retval) poll_retval = poll (polled_fds, admin_cerver->max_n_fds, admin_cerver->poll_timeout);
 
 				switch (poll_retval) {
 					case -1: {

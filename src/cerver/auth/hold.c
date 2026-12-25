@@ -23,6 +23,7 @@
 #include "cerver/handler/errors.h"
 #include "cerver/handler/events.h"
 #include "cerver/handler/handler.h"
+#include "cerver/handler/internal.h"
 #include "cerver/network/network.h"
 #include "cerver/network/socket.h"
 #include "cerver/packets/packets.h"
@@ -394,8 +395,7 @@ u8 on_hold_poll_register_connection (
 
 		i32 idx = on_hold_get_free_idx (cerver);
 		if (idx >= 0) {
-			cerver->hold_fds[idx].fd = connection->socket->sock_fd;
-			cerver->hold_fds[idx].events = POLLIN;
+			cerver_poll_fd_start (&cerver->hold_fds[idx], connection->socket);
 			cerver->current_on_hold_nfds++;
 
 			CERVER_STATS_ADD (cerver->stats->current_n_hold_connections, 1);
@@ -450,8 +450,8 @@ u8 on_hold_poll_unregister_sock_fd (
 		i32 idx = on_hold_poll_get_idx_with_sock_fd (cerver, sock_fd);
 		if (idx >= 0) {
 			cerver->hold_fds[idx].fd = -1;
-			cerver->hold_fds[idx].events = -1;
-			cerver->hold_fds[idx].revents = -1;
+			cerver->hold_fds[idx].events = 0;
+			cerver->hold_fds[idx].revents = 0;
 			cerver->current_on_hold_nfds--;
 
 			CERVER_STATS_SUBTRACT (cerver->stats->current_n_hold_connections, 1);
@@ -506,7 +506,8 @@ u8 on_hold_poll_unregister_connection (
 
 // the poll thread works with its own copy of the fds,
 // because the accept thread registers new connections while it polls
-static void on_hold_poll_copy_fds (
+// returns the number of connections that have data without a poll ()
+static int on_hold_poll_copy_fds (
 	Cerver *cerver, struct pollfd *polled_fds
 ) {
 
@@ -517,7 +518,11 @@ static void on_hold_poll_copy_fds (
 		sizeof (struct pollfd) * cerver->max_on_hold_connections
 	);
 
+	const int ready = cerver_poll_fds_take_marks (cerver->hold_fds, cerver->max_on_hold_connections);
+
 	(void) pthread_mutex_unlock (cerver->on_hold_poll_lock);
+
+	return ready;
 
 }
 
@@ -630,13 +635,11 @@ void *on_hold_poll (void *cerver_ptr) {
 
 			int poll_retval = 0;
 			while (cerver_is_running (cerver)) {
-				on_hold_poll_copy_fds (cerver, polled_fds);
+				poll_retval = on_hold_poll_copy_fds (cerver, polled_fds);
 
-				poll_retval = poll (
-					polled_fds,
-					cerver->max_on_hold_connections,
-					cerver->on_hold_poll_timeout
-				);
+				if (!poll_retval) {
+					poll_retval = poll (polled_fds, cerver->max_on_hold_connections, cerver->on_hold_poll_timeout);
+				}
 
 				switch (poll_retval) {
 					case -1: {

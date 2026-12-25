@@ -2064,6 +2064,18 @@ static ssize_t cerver_receive_internal_once (
 
 }
 
+// a connection that authenticated is received by another thread, that can delete it
+static bool cerver_receive_is_owner (const CerverReceive *cr, const i32 sock_fd) {
+
+	if (
+		(cr->type == RECEIVE_TYPE_ON_HOLD)
+		&& (connection_get_with_sock_fd_from_on_hold (cr->cerver, sock_fd) != cr->connection)
+	) return false;
+
+	return (cr->socket->sock_fd > -1);
+
+}
+
 // with TLS the records that were decrypted already never wake the poll () again, they are received now
 void cerver_receive_internal (
 	CerverReceive *cr,
@@ -2074,9 +2086,10 @@ void cerver_receive_internal (
 	// already closed) has no socket to read: the polls called it anyway, and it read from a NULL socket
 	if (!cr->socket) return;
 
+	const i32 sock_fd = cr->socket->sock_fd;
 	ssize_t rc = cerver_receive_internal_once (cr, packet_buffer, packet_buffer_size);
 
-	while ((rc > 0) && (cr->socket->sock_fd > -1) && socket_pending (cr->socket)) {
+	while ((rc > 0) && cerver_receive_is_owner (cr, sock_fd) && socket_pending (cr->socket)) {
 		rc = cerver_receive_internal_once (cr, packet_buffer, packet_buffer_size);
 	}
 
@@ -3948,6 +3961,29 @@ static i32 cerver_poll_get_slot (Cerver *cerver, const i32 sock_fd) {
 
 }
 
+void cerver_poll_fd_start (struct pollfd *fd, Socket *socket) {
+
+	fd->fd = socket->sock_fd;
+	fd->events = POLLIN;
+	fd->revents = socket_pending (socket) ? POLLIN : 0;
+
+}
+
+int cerver_poll_fds_take_marks (struct pollfd *fds, const u32 count) {
+
+	int marks = 0;
+
+	for (u32 idx = 0; idx < count; idx++) {
+		if (fds[idx].revents) {
+			fds[idx].revents = 0;
+			marks += 1;
+		}
+	}
+
+	return marks;
+
+}
+
 static bool cerver_poll_slot_is_reserved (const Cerver *cerver, const i32 idx) {
 
 	return (idx > -1) && (cerver->fds[idx].fd < 0);
@@ -4063,15 +4099,11 @@ u8 cerver_poll_register_connection (
 
 		(void) pthread_mutex_lock (cerver->poll_lock);
 
-		const i32 idx = cerver_poll_get_slot (cerver, sock_fd);
-		if (cerver_poll_slot_is_reserved (cerver, idx)) {
-			cerver->fds[idx].fd = sock_fd;
-			cerver->fds[idx].revents = 0;
+		retval = cerver_poll_slot_is_reserved (cerver, cerver_poll_get_slot (cerver, sock_fd)) ?
+			0 : cerver_poll_add (cerver, sock_fd);
 
-			retval = 0;
-		}
-
-		else retval = cerver_poll_add (cerver, sock_fd);
+		const i32 idx = retval ? -1 : cerver_poll_get_slot (cerver, sock_fd);
+		if (idx > -1) cerver_poll_fd_start (&cerver->fds[idx], connection->socket);
 
 		(void) pthread_mutex_unlock (cerver->poll_lock);
 	}
@@ -4274,7 +4306,7 @@ static inline void cerver_poll_handle_actual_receive (
 // because other threads register connections (and realloc the array) while it polls
 // returns the copy, that grows with the registered fds, or NULL on error
 static struct pollfd *cerver_poll_copy_fds (
-	Cerver *cerver, struct pollfd *polled_fds, u32 *polled_size
+	Cerver *cerver, struct pollfd *polled_fds, u32 *polled_size, int *ready
 ) {
 
 	(void) pthread_mutex_lock (cerver->poll_lock);
@@ -4293,6 +4325,7 @@ static struct pollfd *cerver_poll_copy_fds (
 	const u32 count = (cerver->max_n_fds < *polled_size) ? cerver->max_n_fds : *polled_size;
 	// a first copy that could not be allocated has nothing to copy into
 	if (polled_fds) (void) memcpy (polled_fds, cerver->fds, sizeof (struct pollfd) * count);
+	*ready = polled_fds ? cerver_poll_fds_take_marks (cerver->fds, count) : 0;
 
 	for (u32 idx = count; idx < *polled_size; idx++) {
 		polled_fds[idx].fd = -1;
@@ -4404,13 +4437,9 @@ u8 cerver_poll (Cerver *cerver) {
 
 			int poll_retval = 0;
 			while (cerver_is_running (cerver)) {
-				polled_fds = cerver_poll_copy_fds (cerver, polled_fds, &polled_size);
+				polled_fds = cerver_poll_copy_fds (cerver, polled_fds, &polled_size, &poll_retval);
 
-				poll_retval = poll (
-					polled_fds,
-					polled_size,
-					cerver->poll_timeout
-				);
+				if (!poll_retval) poll_retval = poll (polled_fds, polled_size, cerver->poll_timeout);
 
 				switch (poll_retval) {
 					case -1: {
