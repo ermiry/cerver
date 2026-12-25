@@ -66,13 +66,16 @@
 #define SERVER_RECORDS_BUFFER_SIZE			(1 << 6)
 
 // the sends of SERVER_RECORDS_MANY records that ask for an answer: with their answers read, more than the limit of the
-// ones that wait, and without reading them, more than what the sockets keep
+// ones that wait
 #define SERVER_ANSWERS_READ					(1 << 3)
-#define SERVER_ANSWERS_UNREAD				(1 << 4)
+// the records whose answers are not read, more than the limit, and the buffer where all of them fit
+#define SERVER_ANSWERS_UNREAD				(5 << 10)
+#define SERVER_ANSWERS_RECEIVE_SIZE			(1 << 18)
+// the milliseconds that the socket of the cerver stays full
+#define SERVER_ANSWERS_FULL					(1 << 7)
 #define SERVER_ANSWERS_BUFFER_SIZE			(1 << 12)
 
 // the records without data between two bytes of a body or of a frame, the frame always has a length of 16 bits
-#define SERVER_FLOOD_RECORDS_BYTE			(1 << 5)
 #define SERVER_FLOOD_BUFFER_SIZE			(1 << 12)
 #define SERVER_FLOOD_BODY_REQUEST			"POST /echo HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Type: text/plain\r\nContent-Length: %u\r\n\r\n"
 // what a client that sends its records without a pause has sent before another one comes
@@ -1535,6 +1538,19 @@ static void server_records_data (RawTls *raw, const char *data) {
 
 }
 
+// a byte after each group of updates, the ones that a client can send in a row; returns how many bytes there are
+static unsigned int server_records_parts (RawTls *raw, const unsigned int n_updates, const int type) {
+
+	const unsigned int n_parts = n_updates / TLS_CONTROL_MESSAGES_MAX;
+	for (unsigned int index = 0; index < n_parts; index++) {
+		server_records_updates (raw, TLS_CONTROL_MESSAGES_MAX, type);
+		server_records_data (raw, "a");
+	}
+
+	return n_parts;
+
+}
+
 static size_t server_records_queued (const int fd) {
 
 	int queued = 0;
@@ -1588,22 +1604,33 @@ static void server_records_check_none (Socket *socket) {
 
 }
 
-// each read that does not wait takes from the socket once, until the socket has less than what is left
-static void server_records_check_turns (Socket *socket, const int server_fd, const size_t left) {
+// a read that does not wait takes from the socket once at most, and none when it starts with records
+// every part comes, whatever number of records is between them
+static void server_records_check_turns (Socket *socket, const int server_fd, const unsigned int n_parts) {
 
+	unsigned int parts = 0;
 	unsigned int turns = 0;
-	size_t queued = server_records_queued (server_fd);
-	while (queued > left) {
-		server_records_check_none (socket);
+	bool left = true;
+	const double limit = server_records_limit ();
+	while (left && (test_wait_now () < limit)) {
+		const bool pending = socket_pending (socket);
+		const size_t queued = server_records_queued (server_fd);
 
-		const size_t now = server_records_queued (server_fd);
-		test_check_true (now < queued);
-		test_check_true ((queued - now) <= TLS_INPUT_SIZE);
+		char buffer[SERVER_RECORDS_BUFFER_SIZE] = { 0 };
+		const ssize_t received = socket_receive (socket, buffer, sizeof (buffer), MSG_DONTWAIT);
+		const int error = errno;
+		test_check_true ((received == 1) || ((received == -1) && (error == EAGAIN)));
+		if (received > 0) parts += 1;
 
-		queued = now;
-		turns += 1;
+		const size_t taken = queued - server_records_queued (server_fd);
+		test_check_true (taken <= TLS_INPUT_SIZE);
+		if (pending) test_check_unsigned_eq (taken, 0, NULL);
+		if (taken) turns += 1;
+
+		left = (server_records_queued (server_fd) > 0) || socket_pending (socket);
 	}
 
+	test_check_unsigned_eq (parts, n_parts, NULL);
 	test_check_true (turns > 1);
 
 }
@@ -1646,11 +1673,11 @@ static void test_server_records (const TestCertificates *certificates) {
 
 	BIO *records = server_records_start (raw);
 
-	// only records without data, more than a read takes
-	server_records_updates (raw, SERVER_RECORDS_MANY, SSL_KEY_UPDATE_NOT_REQUESTED);
-	test_check_true (server_records_send (raw, records, server_fd, SIZE_MAX) > TLS_INPUT_SIZE);
-	server_records_check_turns (socket, server_fd, 0);
+	// only records without data, as many as a client can send in a row
+	server_records_updates (raw, TLS_CONTROL_MESSAGES_MAX - SERVER_RECORDS_FEW, SSL_KEY_UPDATE_NOT_REQUESTED);
+	(void) server_records_send (raw, records, server_fd, SIZE_MAX);
 	server_records_check_none (socket);
+	test_check_unsigned_eq (server_records_queued (server_fd), 0, NULL);
 
 	// records without data and then data, in the same read
 	server_records_updates (raw, SERVER_RECORDS_FEW, SSL_KEY_UPDATE_NOT_REQUESTED);
@@ -1671,18 +1698,10 @@ static void test_server_records (const TestCertificates *certificates) {
 	server_records_check_data (socket, MSG_DONTWAIT, "third");
 	server_records_check_none (socket);
 
-	// a read that starts with records never takes from the socket: the bytes that come between them would keep it reading
-	server_records_data (raw, "first");
-	server_records_updates (raw, SERVER_RECORDS_MANY, SSL_KEY_UPDATE_NOT_REQUESTED);
-	(void) server_records_send (raw, records, server_fd, SIZE_MAX);
-	server_records_check_data (socket, MSG_DONTWAIT, "first");
-	test_check_true (socket_pending (socket));
-	const size_t queued = server_records_queued (server_fd);
-	test_check_true (queued > 0);
-	server_records_check_none (socket);
-	test_check_unsigned_eq (server_records_queued (server_fd), queued, NULL);
-	server_records_check_none (socket);
-	test_check_unsigned_eq (server_records_queued (server_fd), 0, NULL);
+	// more records than the ones that a read takes, with data between them
+	const unsigned int n_parts = server_records_parts (raw, SERVER_RECORDS_MANY, SSL_KEY_UPDATE_NOT_REQUESTED);
+	test_check_true (server_records_send (raw, records, server_fd, SIZE_MAX) > TLS_INPUT_SIZE);
+	server_records_check_turns (socket, server_fd, n_parts);
 
 	// a record that arrives in two parts
 	server_records_data (raw, "first");
@@ -1692,7 +1711,7 @@ static void test_server_records (const TestCertificates *certificates) {
 	server_records_check_data (socket, MSG_DONTWAIT, "first");
 
 	// a read that waits returns with the data, whatever comes before it
-	server_records_updates (raw, SERVER_RECORDS_MANY, SSL_KEY_UPDATE_NOT_REQUESTED);
+	server_records_updates (raw, TLS_CONTROL_MESSAGES_MAX, SSL_KEY_UPDATE_NOT_REQUESTED);
 	server_records_data (raw, "first");
 	(void) server_records_send (raw, records, server_fd, SIZE_MAX);
 	server_records_check_data (socket, 0, "first");
@@ -1706,20 +1725,122 @@ static void test_server_records (const TestCertificates *certificates) {
 
 }
 
-// sends records that ask for an answer and reads them in the cerver until none is left, the client can read the answers
-// meanwhile; returns the errno of the last read, and the most bytes that waited for the client
-static int server_answers_send (RawTls *raw, BIO *records, Socket *socket, const bool reads, size_t *most) {
+// one record without data more than the ones that a client can send in a row fails its connection, also when its data
+// came with it: in the same read, or after the ones of another one
+static void test_server_records_limit (const TestCertificates *certificates, const int type, const bool apart) {
 
-	server_records_updates (raw, SERVER_RECORDS_MANY, SSL_KEY_UPDATE_REQUESTED);
+	TlsServer *server = server_start (server_settings (certificates));
+
+	RawTls *raw = NULL;
+	Socket *socket = server_records_connect (server, certificates, &raw);
+
+	BIO *records = server_records_start (raw);
+
+	server_records_updates (raw, TLS_CONTROL_MESSAGES_MAX, type);
+	if (apart) {
+		(void) server_records_send (raw, records, socket->sock_fd, SIZE_MAX);
+		server_records_check_none (socket);
+	}
+
+	server_records_updates (raw, 1, type);
+	server_records_data (raw, "first");
 	(void) server_records_send (raw, records, socket->sock_fd, SIZE_MAX);
+
+	char buffer[SERVER_RECORDS_BUFFER_SIZE] = { 0 };
+	const ssize_t received = socket_receive (socket, buffer, sizeof (buffer), MSG_DONTWAIT);
+	const int error = errno;
+	test_check_int_eq ((int) received, -1, NULL);
+	test_check_int_eq (error, ECONNRESET, NULL);
+
+	__atomic_store_n (&server_held_released, true, __ATOMIC_SEQ_CST);
+
+	raw_tls_close (raw);
+
+	server_stop (server);
+
+}
+
+// after as many records without data as a client can send in a row, one of the application without bytes does not start
+// their count again: the one that follows fails the connection. With one byte it does
+static void test_server_records_empty (const TestCertificates *certificates, const size_t size) {
+
+	static const unsigned char update[] = RAW_TLS_KEY_UPDATE;
+
+	TlsServer *server = server_start (server_settings (certificates));
+
+	RawTls *raw = NULL;
+	Socket *socket = server_records_connect (server, certificates, &raw);
+
+	BIO *records = server_records_start (raw);
+	server_records_updates (raw, TLS_CONTROL_MESSAGES_MAX, SSL_KEY_UPDATE_NOT_REQUESTED);
+
+	unsigned char record[SERVER_RECORDS_BUFFER_SIZE];
+	size_t length = raw_tls_forge (
+		raw, TLS_CONTROL_MESSAGES_MAX, 0, RAW_TLS_RECORD_APPLICATION, "a", size, record, sizeof (record)
+	);
+	test_check_true (length > 0);
+	test_check_int_eq (BIO_write (records, record, (int) length), (int) length, NULL);
+
+	length = raw_tls_forge (
+		raw, TLS_CONTROL_MESSAGES_MAX, 1, RAW_TLS_RECORD_HANDSHAKE, update, sizeof (update), record, sizeof (record)
+	);
+	test_check_true (length > 0);
+	test_check_int_eq (BIO_write (records, record, (int) length), (int) length, NULL);
+
+	(void) server_records_send (raw, records, socket->sock_fd, SIZE_MAX);
+
+	if (size) {
+		server_records_check_data (socket, MSG_DONTWAIT, "a");
+		server_records_check_none (socket);
+	}
+
+	else {
+		char buffer[SERVER_RECORDS_BUFFER_SIZE] = { 0 };
+		const ssize_t received = socket_receive (socket, buffer, sizeof (buffer), MSG_DONTWAIT);
+		const int error = errno;
+		test_check_int_eq ((int) received, -1, NULL);
+		test_check_int_eq (error, ECONNRESET, NULL);
+	}
+
+	__atomic_store_n (&server_held_released, true, __ATOMIC_SEQ_CST);
+
+	raw_tls_close (raw);
+
+	server_stop (server);
+
+}
+
+// bytes that the client never reads take all of the socket of the cerver, the answers that come after them wait in the
+// output. It is full when nothing fits in it for a while
+static void server_answers_fill (const int fd) {
+
+	static const char bytes[SERVER_ANSWERS_BUFFER_SIZE] = { 0 };
+
+	unsigned int turns = 0;
+	const double limit = server_records_limit ();
+	while ((turns < SERVER_ANSWERS_FULL) && (test_wait_now () < limit)) {
+		if (send (fd, bytes, sizeof (bytes), MSG_DONTWAIT | MSG_NOSIGNAL) > 0) turns = 0;
+
+		else {
+			turns += 1;
+			(void) usleep (1 << 10);
+		}
+	}
+
+	test_check_unsigned_eq (turns, SERVER_ANSWERS_FULL, NULL);
+
+}
+
+// reads in the cerver the records that ask for an answer until none is left, the client can read the answers
+// meanwhile; returns the errno of the last read, and the most bytes that waited for the client
+static int server_answers_read (const RawTls *raw, Socket *socket, const bool reads, size_t *most) {
 
 	int error = EAGAIN;
 	bool left = true;
 	const double limit = server_records_limit ();
 	while ((error == EAGAIN) && left && (test_wait_now () < limit)) {
 		char buffer[SERVER_ANSWERS_BUFFER_SIZE];
-		test_check_int_eq ((int) socket_receive (socket, buffer, sizeof (buffer), MSG_DONTWAIT), -1, NULL);
-		error = errno;
+		error = (socket_receive (socket, buffer, sizeof (buffer), MSG_DONTWAIT) > 0) ? EAGAIN : errno;
 
 		const size_t waiting = server_tls_waiting (socket->tls);
 		if (waiting > *most) *most = waiting;
@@ -1728,7 +1849,7 @@ static int server_answers_send (RawTls *raw, BIO *records, Socket *socket, const
 			while (recv (raw->fd, buffer, sizeof (buffer), MSG_DONTWAIT) > 0);
 		}
 
-		left = (server_records_queued (socket->sock_fd) > 0) || (reads && waiting);
+		left = (server_records_queued (socket->sock_fd) > 0) || socket_pending (socket) || (reads && waiting);
 	}
 
 	return error;
@@ -1741,6 +1862,10 @@ static void test_server_answers (const TestCertificates *certificates) {
 
 	TlsServer *server = server_start (server_settings (certificates));
 
+	// the connections take the buffer of the socket that listens
+	const int room = SERVER_ANSWERS_RECEIVE_SIZE;
+	test_check_int_eq (setsockopt (server->cerver->sock, SOL_SOCKET, SO_RCVBUF, &room, sizeof (room)), 0, NULL);
+
 	RawTls *raw = NULL;
 	Socket *socket = server_records_connect (server, certificates, &raw);
 
@@ -1748,21 +1873,22 @@ static void test_server_answers (const TestCertificates *certificates) {
 
 	size_t most = 0;
 	for (unsigned int index = 0; index < SERVER_ANSWERS_READ; index++) {
-		test_check_int_eq (server_answers_send (raw, records, socket, true, &most), EAGAIN, NULL);
+		(void) server_records_parts (raw, SERVER_RECORDS_MANY, SSL_KEY_UPDATE_REQUESTED);
+		(void) server_records_send (raw, records, socket->sock_fd, SIZE_MAX);
+		test_check_int_eq (server_answers_read (raw, socket, true, &most), EAGAIN, NULL);
 		test_check_unsigned_eq (server_tls_waiting (socket->tls), 0, NULL);
 	}
 
+	// the client sends everything before, one whose socket is full may not send more
+	(void) server_records_parts (raw, SERVER_ANSWERS_UNREAD, SSL_KEY_UPDATE_REQUESTED);
+	test_check_true (server_records_send (raw, records, socket->sock_fd, SIZE_MAX) > TLS_OUTPUT_ANSWERS_MAX);
+
 	const int buffer = SERVER_ANSWERS_BUFFER_SIZE;
-	test_check_int_eq (setsockopt (raw->fd, SOL_SOCKET, SO_RCVBUF, &buffer, sizeof (buffer)), 0, NULL);
 	test_check_int_eq (setsockopt (socket->sock_fd, SOL_SOCKET, SO_SNDBUF, &buffer, sizeof (buffer)), 0, NULL);
+	server_answers_fill (socket->sock_fd);
 
 	most = 0;
-	int error = EAGAIN;
-	for (unsigned int index = 0; (error == EAGAIN) && (index < SERVER_ANSWERS_UNREAD); index++) {
-		error = server_answers_send (raw, records, socket, false, &most);
-	}
-
-	test_check_int_eq (error, ECONNRESET, NULL);
+	test_check_int_eq (server_answers_read (raw, socket, false, &most), ECONNRESET, NULL);
 	test_check_true (most > 0);
 	test_check_true (most <= (TLS_OUTPUT_ANSWERS_MAX + TLS_INPUT_SIZE));
 
@@ -1777,14 +1903,13 @@ static void test_server_answers (const TestCertificates *certificates) {
 // what a client sends with its records without data
 typedef enum ServerFloodType {
 
-	SERVER_FLOOD_NONE			= 0,
-	// the records ask for the ones of the cerver, that the client reads
-	SERVER_FLOOD_REQUESTED		= 1,
 	// the bytes of the body of a request between them
-	SERVER_FLOOD_BODY			= 2,
+	SERVER_FLOOD_BODY			= 0,
+	// the same, and the records ask for the ones of the cerver, that the client reads
+	SERVER_FLOOD_REQUESTED		= 1,
 	// the bytes of a frame of a WebSocket between them
-	SERVER_FLOOD_FRAME			= 3,
-	SERVER_FLOOD_TYPES			= 4
+	SERVER_FLOOD_FRAME			= 2,
+	SERVER_FLOOD_TYPES			= 3
 
 } ServerFloodType;
 
@@ -1872,22 +1997,13 @@ static void *server_flood_thread (void *flood_ptr) {
 
 }
 
-static void server_flood_bytes (const ServerFlood *flood, const unsigned int n_records) {
-
-	for (unsigned int index = 0; index < (n_records / SERVER_FLOOD_RECORDS_BYTE); index++) {
-		server_records_updates (flood->raw, SERVER_FLOOD_RECORDS_BYTE, SSL_KEY_UPDATE_NOT_REQUESTED);
-		server_records_data (flood->raw, "a");
-	}
-
-}
-
 // makes everything that the client sends, a WebSocket is opened before
 static void server_flood_create (ServerFlood *flood) {
 
 	RawTls *raw = flood->raw;
 
 	const unsigned int n_records = tls_test_flood_records (test_time_scale ());
-	const unsigned int n_bytes = n_records / SERVER_FLOOD_RECORDS_BYTE;
+	const unsigned int n_bytes = n_records / TLS_CONTROL_MESSAGES_MAX;
 
 	if (flood->type == SERVER_FLOOD_FRAME) {
 		test_check_unsigned_eq (raw_tls_request (raw, server_flood_socket_request, NULL, 0), 101, NULL);
@@ -1904,29 +2020,24 @@ static void server_flood_create (ServerFlood *flood) {
 		test_check_int_eq (setsockopt (raw->fd, SOL_SOCKET, SO_RCVBUF, &buffer, sizeof (buffer)), 0, NULL);
 	}
 
-	if (flood->type == SERVER_FLOOD_BODY) {
-		char head[SERVER_FLOOD_BUFFER_SIZE];
-		(void) snprintf (head, sizeof (head), SERVER_FLOOD_BODY_REQUEST, n_bytes);
-		server_records_data (raw, head);
-		server_flood_bytes (flood, n_records);
-	}
-
-	else if (flood->type == SERVER_FLOOD_FRAME) {
+	if (flood->type == SERVER_FLOOD_FRAME) {
 		const unsigned char length[] = { (unsigned char) (n_bytes >> 8), (unsigned char) (n_bytes & 0xff) };
 		size_t written = 0;
 		test_check_int_eq (SSL_write_ex (raw->ssl, server_flood_frame_head, sizeof (server_flood_frame_head), &written), 1, NULL);
 		test_check_int_eq (SSL_write_ex (raw->ssl, length, sizeof (length), &written), 1, NULL);
 		test_check_int_eq (SSL_write_ex (raw->ssl, server_flood_frame_mask, sizeof (server_flood_frame_mask), &written), 1, NULL);
-		server_flood_bytes (flood, n_records);
 	}
 
 	else {
-		server_records_updates (
-			raw, n_records,
-			(flood->type == SERVER_FLOOD_REQUESTED) ? SSL_KEY_UPDATE_REQUESTED : SSL_KEY_UPDATE_NOT_REQUESTED
-		);
-		server_records_data (raw, server_close_request);
+		char head[SERVER_FLOOD_BUFFER_SIZE];
+		(void) snprintf (head, sizeof (head), SERVER_FLOOD_BODY_REQUEST, n_bytes);
+		server_records_data (raw, head);
 	}
+
+	(void) server_records_parts (
+		raw, n_records,
+		(flood->type == SERVER_FLOOD_REQUESTED) ? SSL_KEY_UPDATE_REQUESTED : SSL_KEY_UPDATE_NOT_REQUESTED
+	);
 
 }
 
@@ -2115,7 +2226,7 @@ static void server_slow_start (
 			server_records_data (slow->raw, data);
 		}
 
-		else server_records_updates (slow->raw, SERVER_RECORDS_MANY, SSL_KEY_UPDATE_NOT_REQUESTED);
+		else server_records_updates (slow->raw, TLS_CONTROL_MESSAGES_MAX, SSL_KEY_UPDATE_NOT_REQUESTED);
 	}
 
 	test_check_int_eq (pthread_create (&slow->thread, NULL, server_slow_thread, slow), 0, NULL);
@@ -2422,6 +2533,11 @@ static void server_tests (const TestCertificates *certificates) {
 	test_server_key_error (certificates);
 	test_server_flush_mark (certificates);
 	test_server_records (certificates);
+	test_server_records_limit (certificates, SSL_KEY_UPDATE_NOT_REQUESTED, false);
+	test_server_records_limit (certificates, SSL_KEY_UPDATE_NOT_REQUESTED, true);
+	test_server_records_limit (certificates, SSL_KEY_UPDATE_REQUESTED, false);
+	test_server_records_empty (certificates, 0);
+	test_server_records_empty (certificates, 1);
 	test_server_answers (certificates);
 	test_server_last_answer (certificates);
 

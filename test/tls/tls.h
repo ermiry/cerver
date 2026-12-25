@@ -115,6 +115,9 @@ typedef struct RawTlsOptions {
 
 } RawTlsOptions;
 
+// the bytes of the largest secret of a cipher of TLS
+#define RAW_TLS_SECRET_SIZE					64
+
 typedef struct RawTls {
 
 	int fd;
@@ -122,6 +125,10 @@ typedef struct RawTls {
 	struct ssl_st *ssl;
 	bool connected;
 	bool early_accepted;
+
+	// the one of the bytes that the client writes after its handshake with TLS 1.3
+	unsigned char secret[RAW_TLS_SECRET_SIZE];
+	size_t secret_size;
 
 } RawTls;
 
@@ -132,6 +139,21 @@ extern unsigned int raw_tls_request (RawTls *raw, const char *request, char *bod
 
 // the status of the response to the early data that was sent with the handshake
 extern unsigned int raw_tls_response (RawTls *raw, char *body, size_t body_size);
+
+// the types of the records that a test writes by itself, and the message of a key update that asks for nothing
+#define RAW_TLS_RECORD_HANDSHAKE			22
+#define RAW_TLS_RECORD_APPLICATION			23
+#define RAW_TLS_KEY_UPDATE					{ 24, 0, 0, 1, 0 }
+
+// writes a record of TLS 1.3 that OpenSSL does not write (one without bytes of the application), with the keys of the
+// client after these updates of them, and with its place among the records of those keys. The session of the client
+// does not know about it: nothing else of it is read by its peer after
+// returns the size of the record, 0 when it could not be written
+extern size_t raw_tls_forge (
+	const RawTls *raw, const unsigned int updates, const unsigned char place,
+	const unsigned char type, const void *data, const size_t size,
+	unsigned char *record, const size_t record_size
+);
 
 extern void raw_tls_close (RawTls *raw);
 
