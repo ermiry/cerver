@@ -1185,6 +1185,7 @@ void http_request_multi_part_keep_files (
 }
 
 // discards all the saved files from the multipart request
+// a file that was moved is not there: its path can already be the one of another request
 void http_request_multi_part_discard_files (
 	const HttpRequest *http_request
 ) {
@@ -1198,7 +1199,7 @@ void http_request_multi_part_discard_files (
 			) {
 				mpart = (MultiPart *) le->data;
 
-				if (mpart->saved_filename_len > 0) {
+				if ((mpart->saved_filename_len > 0) && !mpart->moved_file) {
 					(void) remove (mpart->saved_filename);
 				}
 			}
