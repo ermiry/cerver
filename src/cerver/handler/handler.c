@@ -1982,13 +1982,6 @@ static inline bool cerver_receive_should_retry (const int error) {
 
 }
 
-// a poll thread never waits for the rest of a record of TLS, it waits for the next poll ()
-static inline int cerver_receive_internal_flags (const CerverReceive *cr) {
-
-	return cr->socket->tls ? MSG_DONTWAIT : 0;
-
-}
-
 // a connection that is on hold is read up to the end of its packet: what follows an authentication
 // stays in the socket, for the one that receives from the connection next
 static size_t cerver_receive_size (const CerverReceive *cr, const size_t packet_buffer_size) {
@@ -2012,10 +2005,12 @@ static ssize_t cerver_receive_internal_once (
 	char *packet_buffer, const size_t packet_buffer_size
 ) {
 
+	// only the polls receive here, and they never wait for data, nor for the rest of a record of TLS:
+	// the next poll () reports it
 	ssize_t rc = socket_receive (
 		cr->socket,
 		packet_buffer, cerver_receive_size (cr, packet_buffer_size),
-		cerver_receive_internal_flags (cr)
+		MSG_DONTWAIT
 	);
 
 	switch (rc) {
