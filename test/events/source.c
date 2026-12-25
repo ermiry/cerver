@@ -6,6 +6,7 @@
 #include <time.h>
 
 #include <pthread.h>
+#include <sched.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -31,6 +32,12 @@
 
 // the sources of the loop that ends with many of them
 #define SOURCE_TEST_MANY					8
+
+// the times that a thread gives a source to a loop right after it made a socket of the loop complete, the most
+// turns that it spins between the two, and the seconds that the loop has to take what it was given
+#define SOURCE_TEST_WAKE_ROUNDS				(1 << 14)
+#define SOURCE_TEST_WAKE_SPINS				(1 << 6)
+#define SOURCE_TEST_WAKE_WAIT				4
 
 // the milliseconds of a step that only looks
 #define SOURCE_TEST_NO_WAIT					0
@@ -316,6 +323,174 @@ static void test_source_current (const CerverEventsBackend backend) {
 
 }
 
+// a source that asks for the bytes of its socket again each time that they arrive, and that can be given many
+// times: only its loop reads whether it took its socket already
+typedef struct SourceWake {
+
+	EventSource source;
+
+	int fds[2];
+
+	bool started;
+
+	unsigned int given;
+	unsigned int received;
+	unsigned int removed;
+
+} SourceWake;
+
+static void source_wake_remove (SourceWake *wake) {
+
+	event_loop_source_remove (&wake->source);
+
+	test_counter_add (&wake->removed);
+
+}
+
+static void source_wake_given (EventSource *source) {
+
+	SourceWake *wake = (SourceWake *) source;
+
+	if (!wake->started) {
+		wake->started = true;
+
+		event_loop_source_attach (source);
+
+		if (wake->fds[0] > -1) {
+			event_handle_init (&source->handle, EVENT_HANDLE_TYPE_SOURCE, wake->fds[0], source);
+
+			test_check_unsigned_eq (event_backend_receive (source->loop->backend, &source->handle), 0, NULL);
+		}
+	}
+
+	test_counter_add (&wake->given);
+
+}
+
+static void source_wake_expired (EventSource *source) {
+
+	(void) source;
+
+}
+
+static void source_wake_completed (EventSource *source, const EventCompletion *completion) {
+
+	SourceWake *wake = (SourceWake *) source;
+
+	if (completion->operation == EVENT_OPERATION_STOP) {
+		source_wake_remove (wake);
+	}
+
+	else if ((completion->operation == EVENT_OPERATION_RECEIVE) && (completion->result > 0)) {
+		for (int idx = 0; idx < completion->result; idx++) test_counter_add (&wake->received);
+
+		if (!source->stopped) {
+			test_check_unsigned_eq (event_backend_receive (source->loop->backend, &source->handle), 0, NULL);
+		}
+	}
+
+}
+
+static void source_wake_stopped (EventSource *source) {
+
+	SourceWake *wake = (SourceWake *) source;
+
+	if (!event_backend_stop (source->loop->backend, &source->handle)) source_wake_remove (wake);
+
+}
+
+static const EventSourceMethods source_wake_methods = {
+	.completed = source_wake_completed,
+	.expired = source_wake_expired,
+	.given = source_wake_given,
+	.stopped = source_wake_stopped
+};
+
+static void source_wake_init (SourceWake *wake, const bool with_sockets) {
+
+	(void) memset (wake, 0, sizeof (SourceWake));
+
+	event_source_init (&wake->source, &source_wake_methods);
+
+	wake->fds[0] = -1;
+	wake->fds[1] = -1;
+
+	if (with_sockets) test_check_int_eq (socketpair (AF_UNIX, SOCK_STREAM, 0, wake->fds), 0, NULL);
+
+}
+
+// waits without sleeping, the loop answers in much less than a turn of the clock of a sleep
+static unsigned int source_wake_wait (const unsigned int *counter, const unsigned int expected) {
+
+	const double deadline = test_wait_now () + (double) (SOURCE_TEST_WAKE_WAIT * test_time_scale ());
+
+	unsigned int value = __atomic_load_n (counter, __ATOMIC_SEQ_CST);
+	while ((value < expected) && (test_wait_now () < deadline)) {
+		(void) sched_yield ();
+
+		value = __atomic_load_n (counter, __ATOMIC_SEQ_CST);
+	}
+
+	return value;
+
+}
+
+// a loop is awake from the first completion of a wait, so what the handler of a completion gives to it does not
+// wake its backend up. What another thread gives right then is never lost: a byte makes a socket of the loop
+// complete, and a source is given a moment later, sooner or later than the handler of the byte; the loop has no
+// timer and nothing else arrives, so one that went back to sleep with the source in its queue would never take it
+static void test_source_wakes (const CerverEventsBackend backend) {
+
+	EventLoop *loop = source_test_loop (backend);
+	if (loop) {
+		pthread_t thread = 0;
+		test_check_int_eq (pthread_create (&thread, NULL, source_test_thread, loop), 0, NULL);
+
+		SourceWake reader;
+		source_wake_init (&reader, true);
+
+		SourceWake given;
+		source_wake_init (&given, false);
+
+		test_check_unsigned_eq (event_loop_source_add (loop, &reader.source), 0, NULL);
+		test_check_unsigned_eq (event_loop_source_add (loop, &given.source), 0, NULL);
+
+		event_loop_source_give (&reader.source);
+		test_check_unsigned_eq (source_wake_wait (&reader.given, 1), 1, NULL);
+
+		unsigned int lost = 0;
+		for (unsigned int round = 1; !lost && (round <= SOURCE_TEST_WAKE_ROUNDS); round++) {
+			const char byte = 'w';
+			test_check_true (write (reader.fds[1], &byte, sizeof (byte)) == (ssize_t) sizeof (byte));
+
+			// a read of the clock is a short turn
+			for (unsigned int spin = 0; spin < (round % SOURCE_TEST_WAKE_SPINS); spin++) (void) test_wait_now ();
+
+			event_loop_source_give (&given.source);
+
+			if (source_wake_wait (&given.given, round) != round) lost = round;
+			if (source_wake_wait (&reader.received, round) != round) lost = round;
+		}
+
+		if (lost) (void) fprintf (stderr, "\t\tthe loop did not take what it was given in round %u\n", lost);
+
+		test_check_unsigned_eq (lost, 0, "a loop lost what a thread gave to it");
+
+		event_loop_finish (loop);
+
+		test_check_int_eq (pthread_join (thread, NULL), 0, NULL);
+
+		test_check_unsigned_eq (__atomic_load_n (&reader.removed, __ATOMIC_SEQ_CST), 1, NULL);
+		test_check_unsigned_eq (__atomic_load_n (&given.removed, __ATOMIC_SEQ_CST), 1, NULL);
+
+		(void) close (reader.fds[0]);
+		(void) close (reader.fds[1]);
+
+		event_loop_delete (loop);
+	}
+
+}
+
 // a source with a timer, and when it was armed and how late it expired
 typedef struct SourceLate {
 
@@ -474,6 +649,7 @@ static void source_tests_backend (const CerverEventsBackend backend) {
 	test_source_lifecycle (backend);
 	test_source_many (backend);
 	test_source_current (backend);
+	test_source_wakes (backend);
 	test_source_looks (backend);
 
 }
