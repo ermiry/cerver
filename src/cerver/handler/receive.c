@@ -9,6 +9,7 @@
 #include "cerver/core/cerver.h"
 #include "cerver/handler/errors.h"
 #include "cerver/handler/handler.h"
+#include "cerver/handler/internal.h"
 #include "cerver/handler/receive.h"
 #include "cerver/network/socket.h"
 #include "cerver/packets/packets.h"
@@ -590,6 +591,22 @@ void receive_handle_buffer (
 			}
 		}
 	}
+
+}
+
+size_t receive_handle_missing (const ReceiveHandle *receive_handle) {
+
+	size_t missing = PACKET_HEADER_SIZE;
+
+	switch (receive_handle->state) {
+		case RECEIVE_HANDLE_STATE_SPLIT_HEADER: missing = receive_handle->remaining_header; break;
+
+		case RECEIVE_HANDLE_STATE_SPLIT_PACKET: missing = receive_handle->spare_packet->remaining_data; break;
+
+		default: break;
+	}
+
+	return missing;
 
 }
 
