@@ -1998,10 +1998,11 @@ void cerver_receive_internal (
 	// a fd without its client or its connection, that another thread removed, has no socket to read
 	if (!cr->socket) return;
 
+	// only the polls receive here, and they never wait for data: the next poll () reports it
 	ssize_t rc = recv (
 		cr->socket->sock_fd,
 		packet_buffer, cerver_receive_size (cr, packet_buffer_size),
-		0
+		MSG_DONTWAIT
 	);
 
 	switch (rc) {
