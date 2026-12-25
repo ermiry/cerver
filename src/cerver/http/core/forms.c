@@ -6,6 +6,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <time.h>
 
 #include <fcntl.h>
@@ -139,7 +140,7 @@ void http_multi_parts_return (void *multi_part_ptr) {
 
 bool is_multipart (const char *content) {
 
-	return !strncmp (
+	return !strncasecmp (
 		content,
 		multi_part_header_value, multi_part_header_value_len
 	) ? true : false;
