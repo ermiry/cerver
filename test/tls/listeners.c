@@ -673,10 +673,11 @@ static bool listeners_offer (
 }
 
 static void listeners_check_isolation (
-	const ListenersServer *server, const TestCertificates *certificates, const int version
+	const ListenersServer *server, const TestCertificates *certificates, const int version, const char *name
 ) {
 
 	RawTlsOptions options = listeners_options (certificates);
+	options.server_name = name;
 	options.min_version = version;
 	options.max_version = version;
 
@@ -999,7 +1000,7 @@ static void test_listeners_early_data (const TestCertificates *certificates) {
 
 	TlsSettings *settings = listeners_settings (certificates->server_chain, certificates->server_key);
 	test_check_unsigned_eq (tls_settings_set_ticket_keys (settings, keys), 0, NULL);
-	tls_settings_set_early_data (settings, LISTENERS_EARLY_DATA_SIZE);
+	test_check_unsigned_eq (tls_settings_set_early_data (settings, LISTENERS_EARLY_DATA_SIZE), 0, NULL);
 	test_check_unsigned_eq (cerver_set_tls (server->cerver, settings), 0, NULL);
 
 	settings = listeners_settings (certificates->server_chain, certificates->server_key);
@@ -1051,8 +1052,10 @@ static void test_listeners_sessions (const TestCertificates *certificates) {
 
 	listeners_start (server);
 
-	listeners_check_isolation (server, certificates, TLS1_3_VERSION);
-	listeners_check_isolation (server, certificates, TLS1_2_VERSION);
+	listeners_check_isolation (server, certificates, TLS1_3_VERSION, NULL);
+	listeners_check_isolation (server, certificates, TLS1_3_VERSION, "localhost");
+	listeners_check_isolation (server, certificates, TLS1_2_VERSION, NULL);
+	listeners_check_isolation (server, certificates, TLS1_2_VERSION, "localhost");
 
 	listeners_stop (server);
 

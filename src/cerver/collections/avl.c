@@ -6,6 +6,7 @@
 #include "cerver/types/types.h"
 
 #include "cerver/collections/avl.h"
+#include "cerver/collections/internal.h"
 
 static void *avl_internal_get_node_data (
 	AVLTree *tree, void *id, Comparator comparator
@@ -263,6 +264,37 @@ void *avl_remove_node (
 	}
 
 	return retval;
+
+}
+
+// the ones that are equal to the data are taken out until it is found, and they go back
+static bool avl_remove_data_actual (AVLTree *tree, void *data) {
+
+	char flag = 0;
+	void *removed = avl_remove_node_r (tree, &tree->root, tree->comparator, data, &flag);
+
+	bool found = (removed == data);
+	if (removed && !found) {
+		found = avl_remove_data_actual (tree, data);
+
+		flag = 0;
+		if (avl_insert_node_r (&tree->root, tree->comparator, removed, &flag)) tree->size--;
+	}
+
+	return found;
+
+}
+
+bool avl_remove_data (AVLTree *tree, void *data) {
+
+	(void) pthread_mutex_lock (tree->mutex);
+
+	const bool removed = avl_remove_data_actual (tree, data);
+	if (removed) tree->size--;
+
+	(void) pthread_mutex_unlock (tree->mutex);
+
+	return removed;
 
 }
 

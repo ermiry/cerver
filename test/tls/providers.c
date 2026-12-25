@@ -8,6 +8,7 @@
 
 #include <fcntl.h>
 #include <netinet/in.h>
+#include <poll.h>
 #include <pthread.h>
 #include <sys/prctl.h>
 #include <sys/socket.h>
@@ -34,6 +35,9 @@
 #include <cerver/tls/cerver.h>
 #include <cerver/tls/tls.h>
 
+#include "cerver/crypto/provider.h"
+#include "cerver/tls/internal.h"
+
 #include "../test.h"
 #include "tls.h"
 
@@ -59,6 +63,11 @@
 
 // the requests that wait in the responder of the test
 #define PROVIDERS_ANSWER_QUEUE			4
+
+// more seconds than the ones that a cerver waits to ask again a responder that failed, and less than half of an answer
+#define PROVIDERS_RETRY_AHEAD			(1L << 8)
+
+#define PROVIDERS_KEY_PASSWORD			"password"
 
 // the tools that a part of the test needs, it is skipped without them
 #define PROVIDERS_OPENSSL				"/usr/bin/openssl"
@@ -183,6 +192,62 @@ static bool providers_has (const char *path) {
 	return !access (path, X_OK) || !access (path, R_OK);
 
 }
+
+#pragma region keys
+
+static void providers_key_encrypt (const char *key_path, const char *encrypted) {
+
+	BIO *file = BIO_new_file (key_path, "r");
+	EVP_PKEY *key = file ? PEM_read_bio_PrivateKey (file, NULL, NULL, NULL) : NULL;
+	test_check_ptr (key);
+	BIO_free (file);
+
+	file = BIO_new_file (encrypted, "w");
+	test_check_ptr (file);
+	test_check_int_eq (PEM_write_bio_PKCS8PrivateKey (
+		file, key, EVP_aes_256_cbc (), PROVIDERS_KEY_PASSWORD, (int) strlen (PROVIDERS_KEY_PASSWORD), NULL, NULL
+	), 1, NULL);
+
+	BIO_free (file);
+	EVP_PKEY_free (key);
+
+}
+
+// a key with a password is not loaded, and nobody is asked for it: the standard input has it here
+static void test_providers_key_password (const TestCertificates *certificates) {
+
+	char path[PROVIDERS_PATH_SIZE];
+	(void) snprintf (path, sizeof (path), "%s/password.key", certificates->directory);
+	providers_key_encrypt (certificates->server_key, path);
+
+	int ends[2];
+	test_check_int_eq (pipe (ends), 0, NULL);
+	static const char answer[] = PROVIDERS_KEY_PASSWORD "\n";
+	test_check_int_eq ((int) write (ends[1], answer, sizeof (answer) - 1), (int) sizeof (answer) - 1, NULL);
+	(void) close (ends[1]);
+
+	const int previous = dup (STDIN_FILENO);
+	test_check_int_eq (dup2 (ends[0], STDIN_FILENO), STDIN_FILENO, NULL);
+	(void) close (ends[0]);
+
+	TlsSettings *settings = tls_settings_create ();
+	test_check_unsigned_eq (tls_settings_add_certificate (settings, certificates->server_chain, path), 0, NULL);
+
+	char error[TLS_ERROR_SIZE] = { 0 };
+	test_check_null_ptr (cerver_crypto_provider_tls_context_create (settings, true, true, error, sizeof (error)));
+	test_check_ptr (strstr (error, path));
+
+	tls_settings_delete (settings);
+	(void) unlink (path);
+
+	if (previous >= 0) {
+		(void) dup2 (previous, STDIN_FILENO);
+		(void) close (previous);
+	}
+
+}
+
+#pragma endregion
 
 #pragma region ocsp
 
@@ -353,13 +418,37 @@ static X509 *providers_certificate (const char *path) {
 
 }
 
-// the DER of a good answer for the server, signed by its authority, that ends these seconds from now
-static int providers_answer_create (const TestCertificates *certificates, const long seconds, unsigned char **der) {
+// the certificate of an answer with its key and its issuer, and who signs the answer
+typedef struct ProvidersSigner {
 
-	X509 *leaf = providers_certificate (certificates->server_chain);
-	X509 *authority = providers_certificate (certificates->authority);
+	const char *chain;
+	const char *key;
+	const char *issuer;
+	const char *signer;
+	const char *signer_key;
 
-	BIO *file = BIO_new_file (certificates->authority_key, "r");
+} ProvidersSigner;
+
+// the authority signs the answers for the server
+static ProvidersSigner providers_signer (const TestCertificates *certificates) {
+
+	const ProvidersSigner signer = {
+		certificates->server_chain, certificates->server_key, certificates->authority,
+		certificates->authority, certificates->authority_key
+	};
+
+	return signer;
+
+}
+
+// the DER of a good answer that ends these seconds from now
+static int providers_answer_create (const ProvidersSigner *paths, const long seconds, unsigned char **der) {
+
+	X509 *leaf = providers_certificate (paths->chain);
+	X509 *authority = providers_certificate (paths->issuer);
+	X509 *signer = providers_certificate (paths->signer);
+
+	BIO *file = BIO_new_file (paths->signer_key, "r");
 	EVP_PKEY *key = file ? PEM_read_bio_PrivateKey (file, NULL, NULL, NULL) : NULL;
 	test_check_ptr (key);
 	BIO_free (file);
@@ -370,7 +459,7 @@ static int providers_answer_create (const TestCertificates *certificates, const 
 	ASN1_TIME *after = X509_gmtime_adj (NULL, seconds);
 
 	test_check_ptr (OCSP_basic_add1_status (basic, id, V_OCSP_CERTSTATUS_GOOD, 0, NULL, before, after));
-	test_check_int_eq (OCSP_basic_sign (basic, authority, key, EVP_sha256 (), NULL, 0), 1, NULL);
+	test_check_int_eq (OCSP_basic_sign (basic, signer, key, EVP_sha256 (), NULL, 0), 1, NULL);
 
 	OCSP_RESPONSE *response = OCSP_response_create (OCSP_RESPONSE_STATUS_SUCCESSFUL, basic);
 	const int size = i2d_OCSP_RESPONSE (response, der);
@@ -382,6 +471,7 @@ static int providers_answer_create (const TestCertificates *certificates, const 
 	OCSP_CERTID_free (id);
 	OCSP_BASICRESP_free (basic);
 	EVP_PKEY_free (key);
+	X509_free (signer);
 	X509_free (authority);
 	X509_free (leaf);
 
@@ -399,12 +489,12 @@ typedef struct ProvidersAnswer {
 
 } ProvidersAnswer;
 
-static ProvidersAnswer providers_answer_listen (const TestCertificates *certificates, const long seconds) {
+static ProvidersAnswer providers_answer_listen (const ProvidersSigner *signer, const long seconds) {
 
 	ProvidersAnswer answer;
 	(void) memset (&answer, 0, sizeof (ProvidersAnswer));
 	answer.fd = socket (AF_INET, SOCK_STREAM, 0);
-	answer.size = providers_answer_create (certificates, seconds, &answer.der);
+	answer.size = providers_answer_create (signer, seconds, &answer.der);
 
 	struct sockaddr_in address;
 	(void) memset (&address, 0, sizeof (address));
@@ -463,13 +553,13 @@ static void providers_answer_end (ProvidersAnswer *answer) {
 
 }
 
-// a cerver that staples the answers of the responder, after its first one
+// a cerver that staples the answers of the responder, after the first one, that is good or is refused
 static ProvidersServer providers_answer_start (
-	const TestCertificates *certificates, const ProvidersAnswer *answer, const u16 port
+	const ProvidersSigner *signer, const ProvidersAnswer *answer, const u16 port, const bool good
 ) {
 
 	TlsSettings *settings = tls_settings_create ();
-	test_check_unsigned_eq (tls_settings_add_certificate (settings, certificates->server_chain, certificates->server_key), 0, NULL);
+	test_check_unsigned_eq (tls_settings_add_certificate (settings, signer->chain, signer->key), 0, NULL);
 	tls_settings_set_ocsp_stapling (settings, true);
 	test_check_unsigned_eq (tls_settings_set_ocsp_responder (settings, answer->url), 0, NULL);
 
@@ -477,18 +567,21 @@ static ProvidersServer providers_answer_start (
 	providers_answer_send (answer, providers_answer_accept (answer));
 
 	// the cerver takes it, also one that ended: the clocks of both can differ
-	const TlsStats stats = providers_wait_ocsp (&server, true);
-	test_check_true (stats.ocsp_refreshes >= 1);
+	const TlsStats stats = providers_wait_ocsp (&server, good);
+	test_check_true ((good ? stats.ocsp_refreshes : stats.ocsp_failures) >= 1);
 
 	return server;
 
 }
 
 // returns whether a cerver staples an answer that ends these seconds from now
-static bool providers_staples (const TestCertificates *certificates, const u16 port, const long seconds) {
+static bool providers_staples (
+	const TestCertificates *certificates, const ProvidersSigner *signer,
+	const u16 port, const long seconds, const bool good
+) {
 
-	ProvidersAnswer answer = providers_answer_listen (certificates, seconds);
-	ProvidersServer server = providers_answer_start (certificates, &answer, port);
+	ProvidersAnswer answer = providers_answer_listen (signer, seconds);
+	ProvidersServer server = providers_answer_start (signer, &answer, port, good);
 
 	const bool stapled = providers_stapled (port, certificates);
 
@@ -502,8 +595,51 @@ static bool providers_staples (const TestCertificates *certificates, const u16 p
 // an answer that passed its next update is never stapled
 static void test_providers_ocsp_expired (const TestCertificates *certificates, const u16 port) {
 
-	test_check_true (providers_staples (certificates, port, PROVIDERS_ANSWER_AGE));
-	test_check_false (providers_staples (certificates, (u16) (port + 1), -PROVIDERS_ANSWER_EXPIRED));
+	const ProvidersSigner signer = providers_signer (certificates);
+
+	test_check_true (providers_staples (certificates, &signer, port, PROVIDERS_ANSWER_AGE, true));
+	test_check_false (providers_staples (certificates, &signer, (u16) (port + 1), -PROVIDERS_ANSWER_EXPIRED, true));
+
+}
+
+// returns whether a cerver staples an answer for a certificate of an authority that is not a root, by who signed it
+static bool providers_staples_signed (
+	const TestCertificates *certificates, const u16 port, const char *signer, const char *signer_key, const bool good
+) {
+
+	const ProvidersSigner paths = {
+		certificates->issued_chain, certificates->issued_key, certificates->issuer_chain, signer, signer_key
+	};
+
+	return providers_staples (certificates, &paths, port, PROVIDERS_ANSWER_AGE, good);
+
+}
+
+// the issuer of a certificate signs its answers, or a certificate that it signed for them (RFC 6960 section
+// 4.2.2.2); no other one does, also when the same issuer or the root signed it
+static void test_providers_ocsp_signer (const TestCertificates *files, const u16 port) {
+
+	test_check (
+		providers_staples_signed (files, port, files->issuer_chain, files->issuer_key, true),
+		"the issuer was not taken"
+	);
+
+	test_check (
+		providers_staples_signed (files, (u16) (port + 1), files->delegate_chain, files->delegate_key, true),
+		"its delegate was not taken"
+	);
+
+	test_check_false (
+		providers_staples_signed (files, (u16) (port + 2), files->undelegated_chain, files->undelegated_key, false)
+	);
+
+	test_check_false (providers_staples_signed (
+		files, (u16) (port + 3), files->server_chain, files->server_key, false
+	));
+
+	test_check_false (
+		providers_staples_signed (files, (u16) (port + 4), files->stranger_chain, files->stranger_key, false)
+	);
 
 }
 
@@ -517,8 +653,9 @@ static void *providers_reload_thread (void *cerver_ptr) {
 // the first one still has them when its answer comes
 static void test_providers_ocsp_reloads (const TestCertificates *certificates, const u16 port) {
 
-	ProvidersAnswer answer = providers_answer_listen (certificates, PROVIDERS_ANSWER_AGE);
-	ProvidersServer server = providers_answer_start (certificates, &answer, port);
+	const ProvidersSigner signer = providers_signer (certificates);
+	ProvidersAnswer answer = providers_answer_listen (&signer, PROVIDERS_ANSWER_AGE);
+	ProvidersServer server = providers_answer_start (&signer, &answer, port, true);
 
 	pthread_t first;
 	test_check_int_eq (pthread_create (&first, NULL, providers_reload_thread, server.cerver), 0, NULL);
@@ -547,6 +684,153 @@ static void test_providers_ocsp_reloads (const TestCertificates *certificates, c
 
 	providers_stop (&server);
 	providers_answer_end (&answer);
+
+}
+
+static time_t providers_ocsp_at (const ProvidersServer *server) {
+
+	CerverTls *tls = server->cerver->tls;
+
+	(void) pthread_mutex_lock (&tls->mutex);
+	const time_t at = tls->ocsp_at;
+	(void) pthread_mutex_unlock (&tls->mutex);
+
+	return at;
+
+}
+
+// the next time of the answers is the one of the certificates of the last reload, also when their responder failed
+static void test_providers_ocsp_schedule (const TestCertificates *certificates, const u16 port) {
+
+	const ProvidersSigner signer = providers_signer (certificates);
+	ProvidersAnswer answer = providers_answer_listen (&signer, PROVIDERS_ANSWER_AGE);
+	ProvidersServer server = providers_answer_start (&signer, &answer, port, true);
+
+	test_check_true (providers_ocsp_at (&server) > (time (NULL) + PROVIDERS_RETRY_AHEAD));
+
+	pthread_t reload;
+	test_check_int_eq (pthread_create (&reload, NULL, providers_reload_thread, server.cerver), 0, NULL);
+	(void) close (providers_answer_accept (&answer));
+
+	void *failed = NULL;
+	test_check_int_eq (pthread_join (reload, &failed), 0, NULL);
+	test_check_null_ptr (failed);
+
+	const time_t at = providers_ocsp_at (&server);
+	test_check_true (at && (at < (time (NULL) + PROVIDERS_RETRY_AHEAD)));
+
+	// a reload that another one replaced fails after it: the time is still the one of the certificates in use
+	pthread_t replaced;
+	test_check_int_eq (pthread_create (&replaced, NULL, providers_reload_thread, server.cerver), 0, NULL);
+	const int replaced_fd = providers_answer_accept (&answer);
+
+	test_check_int_eq (pthread_create (&reload, NULL, providers_reload_thread, server.cerver), 0, NULL);
+	providers_answer_send (&answer, providers_answer_accept (&answer));
+	test_check_int_eq (pthread_join (reload, &failed), 0, NULL);
+	test_check_null_ptr (failed);
+
+	(void) close (replaced_fd);
+	test_check_int_eq (pthread_join (replaced, &failed), 0, NULL);
+	test_check_null_ptr (failed);
+
+	test_check_true (providers_ocsp_at (&server) > (time (NULL) + PROVIDERS_RETRY_AHEAD));
+
+	providers_stop (&server);
+	providers_answer_end (&answer);
+
+}
+
+// returns whether someone waits for the responder
+static bool providers_answer_asked (const ProvidersAnswer *answer) {
+
+	struct pollfd readable = { answer->fd, POLLIN, 0 };
+
+	return (poll (&readable, 1, 0) > 0);
+
+}
+
+typedef struct ProvidersRefresh {
+
+	CryptoTlsContext *context;
+	u8 result;
+	time_t next;
+
+} ProvidersRefresh;
+
+static void *providers_refresh_thread (void *refresh_ptr) {
+
+	ProvidersRefresh *refresh = (ProvidersRefresh *) refresh_ptr;
+	refresh->result = cerver_crypto_provider_tls_context_refresh_ocsp (refresh->context, &refresh->next);
+
+	return NULL;
+
+}
+
+// a certificate whose answer failed does not ask again for the one of the other, nor before its own time
+static void test_providers_ocsp_due (const TestCertificates *certificates) {
+
+	const ProvidersSigner signer = providers_signer (certificates);
+	ProvidersAnswer answer = providers_answer_listen (&signer, PROVIDERS_ANSWER_AGE);
+
+	TlsSettings *settings = tls_settings_create ();
+	test_check_unsigned_eq (
+		tls_settings_add_certificate (settings, certificates->server_chain, certificates->server_key), 0, NULL
+	);
+	test_check_unsigned_eq (
+		tls_settings_add_certificate (settings, certificates->other_chain, certificates->other_key), 0, NULL
+	);
+	tls_settings_set_ocsp_stapling (settings, true);
+	test_check_unsigned_eq (tls_settings_set_ocsp_responder (settings, answer.url), 0, NULL);
+
+	char error[TLS_ERROR_SIZE] = { 0 };
+	ProvidersRefresh refresh = {
+		cerver_crypto_provider_tls_context_create (settings, true, true, error, sizeof (error)), 0, 0
+	};
+	test_check_ptr (refresh.context);
+
+	// the answer is only of the first certificate
+	pthread_t thread;
+	test_check_int_eq (pthread_create (&thread, NULL, providers_refresh_thread, &refresh), 0, NULL);
+	providers_answer_send (&answer, providers_answer_accept (&answer));
+	providers_answer_send (&answer, providers_answer_accept (&answer));
+	test_check_int_eq (pthread_join (thread, NULL), 0, NULL);
+
+	test_check_unsigned_eq (refresh.result, 1, NULL);
+	test_check_true (refresh.next && (refresh.next < PROVIDERS_RETRY_AHEAD));
+
+	(void) providers_refresh_thread (&refresh);
+	test_check_false (providers_answer_asked (&answer));
+	test_check_unsigned_ne (refresh.result, 1);
+	test_check_true (refresh.next && (refresh.next < PROVIDERS_RETRY_AHEAD));
+
+	cerver_crypto_provider_tls_context_release (refresh.context);
+	tls_settings_delete (settings);
+	providers_answer_end (&answer);
+
+}
+
+// certificates that have no responder are not counted as a failure, and are not asked for again
+static void test_providers_ocsp_none (const TestCertificates *certificates) {
+
+	TlsSettings *settings = tls_settings_create ();
+	test_check_unsigned_eq (
+		tls_settings_add_certificate (settings, certificates->server_chain, certificates->server_key), 0, NULL
+	);
+	tls_settings_set_ocsp_stapling (settings, true);
+
+	char error[TLS_ERROR_SIZE] = { 0 };
+	ProvidersRefresh refresh = {
+		cerver_crypto_provider_tls_context_create (settings, true, true, error, sizeof (error)), 0, 0
+	};
+	test_check_ptr (refresh.context);
+
+	(void) providers_refresh_thread (&refresh);
+	test_check_unsigned_ne (refresh.result, 0);
+	test_check_unsigned_ne (refresh.result, 1);
+	test_check_true (!refresh.next);
+
+	cerver_crypto_provider_tls_context_release (refresh.context);
+	tls_settings_delete (settings);
 
 }
 
@@ -807,15 +1091,30 @@ static void test_providers_pkcs11 (const TestCertificates *certificates, const u
 
 #pragma endregion
 
+// the configuration of the SSL of a process, in another one
+void tls_tests_configuration (const TestCertificates *certificates) {
+
+	(void) printf ("Testing TLS configuration...\n");
+
+	test_providers_configuration (certificates, (u16) (PROVIDERS_PORT_BASE + (1 << 5) + (1 << 4)));
+
+	(void) printf ("Done!\n");
+
+}
+
 void tls_tests_providers (const TestCertificates *certificates) {
 
 	(void) printf ("Testing TLS providers...\n");
 
-	test_providers_configuration (certificates, (u16) (PROVIDERS_PORT_BASE + (1 << 5) + (1 << 4)));
 	test_providers_shared (certificates, (u16) (PROVIDERS_PORT_BASE + (1 << 5)));
 	test_providers_ocsp (certificates, PROVIDERS_PORT_BASE);
 	test_providers_ocsp_expired (certificates, (u16) (PROVIDERS_PORT_BASE + (1 << 4)));
 	test_providers_ocsp_reloads (certificates, (u16) (PROVIDERS_PORT_BASE + (1 << 4) + 2));
+	test_providers_ocsp_signer (certificates, (u16) (PROVIDERS_PORT_BASE + (1 << 4) + 3));
+	test_providers_ocsp_schedule (certificates, (u16) (PROVIDERS_PORT_BASE + (1 << 4) + 8));
+	test_providers_ocsp_due (certificates);
+	test_providers_ocsp_none (certificates);
+	test_providers_key_password (certificates);
 	test_providers_builtin (certificates, (u16) (PROVIDERS_PORT_BASE + (1 << 2)));
 	test_providers_pkcs11 (certificates, (u16) (PROVIDERS_PORT_BASE + (1 << 3)));
 

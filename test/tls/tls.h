@@ -83,6 +83,18 @@ typedef struct TestCertificates {
 	char large_chain[TEST_CERTIFICATE_PATH_SIZE];
 	char large_key[TEST_CERTIFICATE_PATH_SIZE];
 
+	// an authority that is not a root, signed by the one of the tests, and a server that it signed
+	char issuer_chain[TEST_CERTIFICATE_PATH_SIZE];
+	char issuer_key[TEST_CERTIFICATE_PATH_SIZE];
+	char issued_chain[TEST_CERTIFICATE_PATH_SIZE];
+	char issued_key[TEST_CERTIFICATE_PATH_SIZE];
+
+	// the ones that it signed for its answers of OCSP: the second one does not say that it can sign them
+	char delegate_chain[TEST_CERTIFICATE_PATH_SIZE];
+	char delegate_key[TEST_CERTIFICATE_PATH_SIZE];
+	char undelegated_chain[TEST_CERTIFICATE_PATH_SIZE];
+	char undelegated_key[TEST_CERTIFICATE_PATH_SIZE];
+
 } TestCertificates;
 
 extern void test_certificates_create (TestCertificates *certificates);
@@ -112,6 +124,9 @@ typedef struct RawTlsOptions {
 
 	// the bytes of each write of the handshake and of first, 0 for whole flights
 	size_t piece_size;
+
+	// the one of early_data, 0 for the length of its string
+	size_t early_size;
 
 } RawTlsOptions;
 
@@ -163,6 +178,8 @@ extern bool raw_tls_is_refused (const u16 port, const void *bytes, const size_t 
 
 // the common name of the certificate of the cerver
 extern void raw_tls_peer_name (const RawTls *raw, char *name, size_t size);
+
+extern void tls_tests_configuration (const TestCertificates *certificates);
 
 extern void tls_tests_settings (void);
 

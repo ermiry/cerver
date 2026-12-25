@@ -150,6 +150,66 @@ static void certificates_leaf (
 
 }
 
+// a certificate that an authority signed for its answers of OCSP, with the usage that lets it sign them or without it
+static void certificates_delegate (
+	const TestCertificates *certificates, X509 *issuer, EVP_PKEY *issuer_key,
+	char *chain, char *key_path, const char *name, const bool delegated
+) {
+
+	char chain_name[TEST_CERTIFICATE_PATH_SIZE];
+	char key_name[TEST_CERTIFICATE_PATH_SIZE];
+	(void) snprintf (chain_name, sizeof (chain_name), "%s.pem", name);
+	(void) snprintf (key_name, sizeof (key_name), "%s.key", name);
+
+	certificates_path (chain, certificates->directory, chain_name);
+	certificates_path (key_path, certificates->directory, key_name);
+
+	const CertificateRequest request = { name, NULL, false, -1, CERTIFICATES_VALID_DAYS, delegated ? 23 : 24 };
+	EVP_PKEY *key = certificates_key ();
+	X509 *certificate = certificates_make (&request, key, issuer, issuer_key);
+
+	certificates_extension (certificate, issuer, NID_ext_key_usage, delegated ? "OCSPSigning" : "serverAuth");
+	test_check (X509_sign (certificate, issuer_key, EVP_sha256 ()) > 0, NULL);
+
+	certificates_write_chain (chain, certificate, NULL);
+	certificates_write_key (key_path, key);
+
+	X509_free (certificate);
+	EVP_PKEY_free (key);
+
+}
+
+// an authority that is not a root, with a server and the certificates of its answers of OCSP
+static void certificates_issuer (TestCertificates *certificates, X509 *authority, EVP_PKEY *authority_key) {
+
+	const CertificateRequest request = { "cerver test issuer", NULL, true, -1, CERTIFICATES_VALID_DAYS, 21 };
+	EVP_PKEY *issuer_key = certificates_key ();
+	X509 *issuer = certificates_make (&request, issuer_key, authority, authority_key);
+
+	certificates_path (certificates->issuer_chain, certificates->directory, "issuer.pem");
+	certificates_path (certificates->issuer_key, certificates->directory, "issuer.key");
+	certificates_write_chain (certificates->issuer_chain, issuer, NULL);
+	certificates_write_key (certificates->issuer_key, issuer_key);
+
+	const CertificateRequest issued = { "issued.test", "DNS:issued.test", false, -1, CERTIFICATES_VALID_DAYS, 22 };
+	certificates_leaf (
+		certificates, &issued, issuer, issuer_key, certificates->issued_chain, certificates->issued_key, "issued"
+	);
+
+	certificates_delegate (
+		certificates, issuer, issuer_key, certificates->delegate_chain, certificates->delegate_key, "delegate", true
+	);
+
+	certificates_delegate (
+		certificates, issuer, issuer_key,
+		certificates->undelegated_chain, certificates->undelegated_key, "undelegated", false
+	);
+
+	X509_free (issuer);
+	EVP_PKEY_free (issuer_key);
+
+}
+
 // the certificate of the server with a large comment, signed again with it
 static void certificates_large (
 	TestCertificates *certificates, const CertificateRequest *request, X509 *authority, EVP_PKEY *authority_key
@@ -217,6 +277,8 @@ void test_certificates_create (TestCertificates *certificates) {
 	const CertificateRequest unnamed = { "unnamed.test", NULL, false, -1, CERTIFICATES_VALID_DAYS, 9 };
 	certificates_leaf (certificates, &unnamed, authority, authority_key, certificates->unnamed_chain, certificates->unnamed_key, "unnamed");
 
+	certificates_issuer (certificates, authority, authority_key);
+
 	// a key that is not the one of the server
 	certificates_path (certificates->mismatch_key, certificates->directory, "mismatch.key");
 	EVP_PKEY *mismatch = certificates_key ();
@@ -260,7 +322,11 @@ void test_certificates_delete (TestCertificates *certificates) {
 		certificates->unnamed_chain, certificates->unnamed_key,
 		certificates->mismatch_key,
 		certificates->stranger_chain, certificates->stranger_key,
-		certificates->large_chain, certificates->large_key
+		certificates->large_chain, certificates->large_key,
+		certificates->issuer_chain, certificates->issuer_key,
+		certificates->issued_chain, certificates->issued_key,
+		certificates->delegate_chain, certificates->delegate_key,
+		certificates->undelegated_chain, certificates->undelegated_key
 	};
 
 	for (size_t index = 0; index < (sizeof (files) / sizeof (files[0])); index++) certificates_unlink (files[index]);

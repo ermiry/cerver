@@ -60,6 +60,11 @@
 // the milliseconds that a file to a TCP socket can end after its deadline
 #define SOCKET_TEST_TCP_TOLERANCE			256
 
+// the seconds that the close of a socket with data to send waits, and when it is already in it
+#define SOCKET_TEST_LINGER					2
+#define SOCKET_TEST_LINGER_DELAY			(1L << 28)
+#define SOCKET_TEST_LINGER_TOLERANCE		512
+
 typedef struct SocketTestReader {
 
 	int fd;
@@ -617,6 +622,55 @@ static void test_socket_send_file_tcp_deadline (void) {
 
 }
 
+static void *socket_test_close_thread (void *socket_ptr) {
+
+	test_check_int_eq (socket_close ((Socket *) socket_ptr), 0, NULL);
+
+	return NULL;
+
+}
+
+// the close of a socket that waits for its SO_LINGER does not block the ones that end the same connection
+static void test_socket_close_linger (void) {
+
+	int fds[2];
+	socket_test_tcp_pair (fds);
+
+	// the other side does not read, so there is always data to send
+	test_check_int_eq (fcntl (fds[0], F_SETFL, O_NONBLOCK), 0, NULL);
+	char *buffer = socket_test_buffer_create (SOCKET_TEST_LARGE_SIZE);
+	while (send (fds[0], buffer, SOCKET_TEST_LARGE_SIZE, MSG_NOSIGNAL) > 0);
+	test_check_int_eq (fcntl (fds[0], F_SETFL, 0), 0, NULL);
+
+	const struct linger linger = { 1, SOCKET_TEST_LINGER };
+	test_check_int_eq (setsockopt (fds[0], SOL_SOCKET, SO_LINGER, &linger, sizeof (struct linger)), 0, NULL);
+
+	Socket *socket = socket_create (fds[0]);
+
+	struct timespec closing = { 0, 0 };
+	(void) clock_gettime (CLOCK_MONOTONIC, &closing);
+
+	pthread_t thread;
+	test_check_int_eq (pthread_create (&thread, NULL, socket_test_close_thread, socket), 0, NULL);
+	socket_test_sleep (SOCKET_TEST_LINGER_DELAY);
+
+	struct timespec start = { 0, 0 };
+	(void) clock_gettime (CLOCK_MONOTONIC, &start);
+	test_check_unsigned_eq (socket_shutdown (socket), 1, "the socket was already closed");
+	test_check (
+		socket_test_elapsed (&start) <= SOCKET_TEST_LINGER_TOLERANCE,
+		"the end of a connection waited for its close"
+	);
+
+	test_check_int_eq (pthread_join (thread, NULL), 0, NULL);
+	test_check (socket_test_elapsed (&closing) > SOCKET_TEST_LINGER_TOLERANCE, "the close did not wait");
+
+	free (buffer);
+	(void) close (fds[1]);
+	socket_delete (socket);
+
+}
+
 void socket_tests (void) {
 
 	(void) printf ("Testing SOCKET...\n");
@@ -640,6 +694,8 @@ void socket_tests (void) {
 	test_socket_send_until_shared ();
 
 	test_socket_send_file_tcp_deadline ();
+
+	test_socket_close_linger ();
 
 	(void) printf ("\nDone with SOCKET tests!\n\n");
 

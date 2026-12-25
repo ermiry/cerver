@@ -80,6 +80,9 @@
 // the context of the session ids of the cache of a cerver
 #define CRYPTO_TLS_SESSION_ID_CONTEXT	"cerver"
 
+// what the context of each session starts with, with its end
+#define CRYPTO_TLS_SESSION_LABEL		"cerver tls session v1"
+
 // the bytes that are read at once of a file: of the authorities, for the identity of the sessions, or of a configuration
 #define CRYPTO_TLS_FILE_READ_SIZE	(1 << 12)
 
@@ -90,7 +93,7 @@
 #define CRYPTO_TLS_CLIENT_CACHE_SIZE	64
 
 // the keys of the tickets: the current one and the previous ones that still decrypt
-#define CRYPTO_TLS_TICKET_KEYS_MAX		8
+#define CRYPTO_TLS_TICKET_KEYS_MAX		TLS_TICKET_KEYS_MAX
 // the keys of cerver that are kept: the current one and the previous one
 #define CRYPTO_TLS_TICKET_KEYS_KEPT		2
 #define CRYPTO_TLS_TICKET_NAME_SIZE		16
@@ -118,6 +121,10 @@
 #define CRYPTO_TLS_OCSP_RENEW_DIVISOR	2
 // what a refresh returns for a context that does not staple
 #define CRYPTO_TLS_OCSP_NOT_STAPLED		2
+
+// what the library takes as a password that could not be read
+#define CRYPTO_TLS_KEY_NO_PASSWORD		(-1)
+
 // the request to a responder: its content types, its deadline (2^2 s) and the most bytes of its answer (2^16)
 #define CRYPTO_TLS_OCSP_REQUEST_TYPE	"application/ocsp-request"
 #define CRYPTO_TLS_OCSP_RESPONSE_TYPE	"application/ocsp-response"
@@ -177,8 +184,18 @@ typedef struct CryptoTlsCertificate {
 	u8 *ocsp;
 	size_t ocsp_size;
 	time_t ocsp_next_update;
+	// when its answer is asked for again, 0 the first time; guarded by the mutex of its context
+	time_t ocsp_at;
 
 } CryptoTlsCertificate;
+
+// what identifies the sessions of a cerver, before the name that each client asks for
+typedef struct CryptoTlsIdentity {
+
+	unsigned char value[EVP_MAX_MD_SIZE];
+	unsigned int size;
+
+} CryptoTlsIdentity;
 
 struct CryptoTlsContext {
 
@@ -201,6 +218,8 @@ struct CryptoTlsContext {
 
 	TlsClientVerify verify;
 	u32 early_data;
+
+	CryptoTlsIdentity identity;
 
 	bool tickets;
 	bool shared_ticket_keys;
@@ -516,13 +535,18 @@ static int crypto_tls_server_name_callback (SSL *ssl, int *alert, void *argument
 
 	CryptoTlsContext *context = (CryptoTlsContext *) argument;
 
+	const CryptoTlsCertificate *certificate = NULL;
+
 	const char *name = SSL_get_servername (ssl, TLSEXT_NAMETYPE_host_name);
 	if (name) {
-		CryptoTlsCertificate *certificate = crypto_tls_certificate_with_name (context, name, false);
+		certificate = crypto_tls_certificate_with_name (context, name, false);
 		if (!certificate) certificate = crypto_tls_certificate_with_name (context, name, true);
-
-		if (certificate && (certificate->ctx != SSL_get_SSL_CTX (ssl))) (void) SSL_set_SSL_CTX (ssl, certificate->ctx);
 	}
+
+	// also the default one: the first hello of a client that was asked for another could have chosen a certificate
+	if (!certificate) certificate = &context->certificates[0];
+
+	if (certificate->ctx != SSL_get_SSL_CTX (ssl)) (void) SSL_set_SSL_CTX (ssl, certificate->ctx);
 
 	return SSL_TLSEXT_ERR_OK;
 
@@ -698,6 +722,16 @@ static bool crypto_tls_ticket_keys_read (
 			);
 		}
 
+		if (
+			(context->n_ticket_keys == CRYPTO_TLS_TICKET_KEYS_MAX)
+			&& (fread (bytes, 1, sizeof (bytes), file) == sizeof (bytes))
+		) {
+			cerver_log_warning (
+				"The file of the keys of the tickets has more than %d keys, the ones after them are not used: %s",
+				CRYPTO_TLS_TICKET_KEYS_MAX, path
+			);
+		}
+
 		(void) fclose (file);
 
 		retval = (context->n_ticket_keys > 0);
@@ -832,7 +866,9 @@ static bool crypto_tls_ocsp_verify (
 		ASN1_GENERALIZEDTIME *this_update = NULL;
 		ASN1_GENERALIZEDTIME *next = NULL;
 
-		retval = (OCSP_basic_verify (basic, chain, store, OCSP_TRUSTOTHER) > 0)
+		// the issuer is trusted by itself, also when it is not a root: it can sign with a certificate of its own
+		// for its answers (RFC 6960 section 4.2.2.2)
+		retval = (OCSP_basic_verify (basic, chain, store, OCSP_TRUSTOTHER | OCSP_PARTIAL_CHAIN) > 0)
 			&& OCSP_resp_find_status (basic, id, &status, &reason, &revoked, &this_update, &next)
 			&& (status == V_OCSP_CERTSTATUS_GOOD)
 			&& OCSP_check_validity (this_update, next, CRYPTO_TLS_OCSP_SLACK_SECONDS, -1);
@@ -928,6 +964,45 @@ static time_t crypto_tls_ocsp_renew_seconds (
 
 }
 
+// a certificate without its issuer or without a responder is never asked for: it has no answer to wait for
+static bool crypto_tls_ocsp_has_responder (const CryptoTlsContext *context, const CryptoTlsCertificate *certificate) {
+
+	char *url = certificate->issuer ? crypto_tls_ocsp_url (context, certificate->leaf) : NULL;
+	const bool has_responder = (url != NULL);
+	free (url);
+
+	return has_responder;
+
+}
+
+// asks for the answer of a certificate only when its time came, so one that fails does not ask again for the others
+// returns the seconds until its answer is asked for again
+static time_t crypto_tls_ocsp_refresh_due (
+	CryptoTlsContext *context, CryptoTlsCertificate *certificate, const time_t now, u8 *result
+) {
+
+	(void) pthread_mutex_lock (&context->mutex);
+	time_t seconds = certificate->ocsp_at - now;
+	(void) pthread_mutex_unlock (&context->mutex);
+
+	if (seconds <= 0) {
+		const bool refreshed = crypto_tls_ocsp_refresh_certificate (context, certificate);
+
+		seconds = refreshed ?
+			crypto_tls_ocsp_renew_seconds (context, certificate, now) : CRYPTO_TLS_OCSP_RETRY_SECONDS;
+
+		(void) pthread_mutex_lock (&context->mutex);
+		certificate->ocsp_at = now + seconds;
+		(void) pthread_mutex_unlock (&context->mutex);
+
+		if (!refreshed) *result = 1;
+		else if (*result == CRYPTO_TLS_OCSP_NOT_STAPLED) *result = 0;
+	}
+
+	return seconds;
+
+}
+
 u8 cerver_crypto_provider_tls_context_refresh_ocsp (
 	CryptoTlsContext *context, time_t *next_seconds
 ) {
@@ -936,20 +1011,17 @@ u8 cerver_crypto_provider_tls_context_refresh_ocsp (
 	*next_seconds = 0;
 
 	if (context && context->server && context->ocsp_stapling) {
-		retval = 0;
 		time_t next = 0;
 		const time_t now = time (NULL);
 
 		for (size_t index = 0; index < context->n_certificates; index++) {
 			CryptoTlsCertificate *certificate = &context->certificates[index];
 
-			const bool refreshed = crypto_tls_ocsp_refresh_certificate (context, certificate);
-			if (!refreshed) retval = 1;
+			if (crypto_tls_ocsp_has_responder (context, certificate)) {
+				const time_t seconds = crypto_tls_ocsp_refresh_due (context, certificate, now, &retval);
 
-			const time_t seconds = refreshed ?
-				crypto_tls_ocsp_renew_seconds (context, certificate, now) : CRYPTO_TLS_OCSP_RETRY_SECONDS;
-
-			if (!next || (seconds < next)) next = seconds;
+				if (!next || (seconds < next)) next = seconds;
+			}
 		}
 
 		*next_seconds = next;
@@ -1124,6 +1196,19 @@ static void crypto_tls_key_release (EVP_PKEY *key) {
 
 }
 
+// a key with a password can not be used: without this method the library asks for it in the terminal of the process,
+// and the start or the reload of a cerver would wait for who answers
+static int crypto_tls_key_password (char *buffer, int size, int writes, void *data) {
+
+	(void) buffer;
+	(void) size;
+	(void) writes;
+	(void) data;
+
+	return CRYPTO_TLS_KEY_NO_PASSWORD;
+
+}
+
 static bool crypto_tls_use_key (
 	const CryptoTlsContext *context, SSL_CTX *ctx, const char *key_path, char *error, const size_t error_size
 ) {
@@ -1137,6 +1222,7 @@ static bool crypto_tls_use_key (
 	}
 
 	else {
+		SSL_CTX_set_default_passwd_cb (ctx, crypto_tls_key_password);
 		retval = (SSL_CTX_use_PrivateKey_file (ctx, key_path, SSL_FILETYPE_PEM) == 1);
 	}
 
@@ -1584,14 +1670,6 @@ static bool crypto_tls_digest_clients (
 
 }
 
-// what identifies the sessions of a cerver
-typedef struct CryptoTlsIdentity {
-
-	unsigned char value[EVP_MAX_MD_SIZE];
-	unsigned int size;
-
-} CryptoTlsIdentity;
-
 // a resumed session does not verify the client again: one is only resumed by a cerver that asks the same of its
 // clients, also when the cervers share the keys of their tickets
 // returns false when the authorities can not be read
@@ -1634,11 +1712,66 @@ static bool crypto_tls_context_identify (
 	CryptoTlsIdentity identity;
 	bool retval = crypto_tls_identity_read (settings, &identity) && crypto_tls_identity_check (before, &identity);
 
+	context->identity = identity;
+
 	for (size_t index = 0; retval && (index < context->n_certificates); index++) {
 		retval = (SSL_CTX_set_session_id_context (context->certificates[index].ctx, identity.value, identity.size) == 1);
 	}
 
 	return retval;
+
+}
+
+// the digest of the identity of a cerver and of the name that a client asks for, as it came: the bytes are not read
+// here, the provider validates them later. The label, the size of the identity and whether there is a name keep a
+// client from choosing bytes that are the digest of another identity
+static bool crypto_tls_digest_server_name (
+	const CryptoTlsIdentity *identity, const unsigned char *extension, const size_t extension_size,
+	CryptoTlsIdentity *named
+) {
+
+	const unsigned char identity_size = (unsigned char) identity->size;
+	const unsigned char has_name = extension ? 1 : 0;
+
+	EVP_MD_CTX *digest = EVP_MD_CTX_new ();
+
+	const bool retval = digest
+		&& (EVP_DigestInit_ex (digest, EVP_sha256 (), NULL) == 1)
+		&& (EVP_DigestUpdate (digest, CRYPTO_TLS_SESSION_LABEL, sizeof (CRYPTO_TLS_SESSION_LABEL)) == 1)
+		&& (EVP_DigestUpdate (digest, &identity_size, sizeof (identity_size)) == 1)
+		&& (EVP_DigestUpdate (digest, identity->value, identity->size) == 1)
+		&& (EVP_DigestUpdate (digest, &has_name, sizeof (has_name)) == 1)
+		&& (!extension || (EVP_DigestUpdate (digest, extension, extension_size) == 1))
+		&& (EVP_DigestFinal_ex (digest, named->value, &named->size) == 1);
+
+	EVP_MD_CTX_free (digest);
+
+	return retval;
+
+}
+
+// a session is only resumed by a client that asks for the same name (RFC 6066 section 3): the provider does not
+// check it in TLS 1.2, and the resumed session would have the name and the certificate of the first one.
+// It runs before the session is looked for, and again with the second hello of a client that is asked for one
+static int crypto_tls_client_hello_callback (SSL *ssl, int *alert, void *argument) {
+
+	const CryptoTlsContext *context = (const CryptoTlsContext *) argument;
+
+	const unsigned char *extension = NULL;
+	size_t extension_size = 0;
+
+	// a client without a name has its own identity too
+	if (SSL_client_hello_get0_ext (ssl, TLSEXT_TYPE_server_name, &extension, &extension_size) != 1) extension = NULL;
+
+	CryptoTlsIdentity named;
+	(void) memset (&named, 0, sizeof (CryptoTlsIdentity));
+
+	const bool done = crypto_tls_digest_server_name (&context->identity, extension, extension_size, &named)
+		&& (SSL_set_session_id_context (ssl, named.value, named.size) == 1);
+
+	if (!done) *alert = SSL_AD_INTERNAL_ERROR;
+
+	return done ? SSL_CLIENT_HELLO_SUCCESS : SSL_CLIENT_HELLO_ERROR;
 
 }
 
@@ -1657,6 +1790,7 @@ static void crypto_tls_ctx_server_sessions (CryptoTlsContext *context, SSL_CTX *
 	// limit of OpenSSL; a limit of 0 fails its handshake
 	if (settings->early_data) (void) SSL_CTX_set_recv_max_early_data (ctx, settings->early_data);
 
+	SSL_CTX_set_client_hello_cb (ctx, crypto_tls_client_hello_callback, context);
 	crypto_tls_ctx_set_server_name_callback (ctx, context);
 
 	if (context->alpn_size) SSL_CTX_set_alpn_select_cb (ctx, crypto_tls_alpn_select_callback, context);

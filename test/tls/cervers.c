@@ -20,6 +20,7 @@
 #include <cerver/client/requests.h>
 #include <cerver/connection/connection.h>
 #include <cerver/connection/data.h>
+#include <cerver/connection/end.h>
 #include <cerver/core/cerver.h>
 #include <cerver/core/listener.h>
 #include <cerver/core/end.h>
@@ -90,12 +91,20 @@
 #define CERVERS_SENT_SEED				7
 
 #define CERVERS_REQUEST_ECHO			1
+#define CERVERS_REQUEST_COUNT			2
 #define CERVERS_PACKETS					32
 #define CERVERS_BODY_SIZE				(1 << 10)
 #define CERVERS_MAX_PACKET_SIZE			(1 << 16)
 
 // smaller than the header of a record
 #define CERVERS_PIECE_SIZE				3
+
+// the packets that follow the credentials in their record
+#define CERVERS_FIRST_PACKETS			3
+#define CERVERS_FIRST_SIZE				(1 << 13)
+
+// the seconds that a packet has to be handled before the event of its client ends, that is an error
+#define CERVERS_EARLY_SECONDS			1
 
 // what a client that sends records without data has sent before another one sends its packet
 #define CERVERS_FLOOD_STARTED			(1 << 16)
@@ -107,6 +116,8 @@
 #define CERVERS_AUTH_TOKEN				"tls-on-hold-token"
 #define CERVERS_AUTH_WRONG_TOKEN		"tls-wrong-token"
 #define CERVERS_AUTH_MAX_TRIES			1
+// the thread that receives can have the session when an end is asked for, and then it has no close_notify
+#define CERVERS_ENDED_TRIES				16
 
 typedef struct CerversCerver {
 
@@ -157,6 +168,16 @@ static unsigned int on_hold_connections = 0;
 static unsigned int success_auths = 0;
 static unsigned int connected_admins = 0;
 static unsigned int failed_auths = 0;
+static unsigned int admin_packets = 0;
+
+// the packets that were handled before the action of the event of their client returned
+static unsigned int early_packets = 0;
+
+// the one of the last client that connected
+static Client *connected_client = NULL;
+static Connection *connected_connection = NULL;
+static unsigned int connected_clients = 0;
+static size_t connected_connections = 0;
 
 static char cerver_saved_filename[CERVERS_PATH_SIZE] = { 0 };
 static char client_saved_filename[CERVERS_PATH_SIZE] = { 0 };
@@ -173,6 +194,10 @@ static void cervers_counters_reset (void) {
 	__atomic_store_n (&success_auths, 0, __ATOMIC_SEQ_CST);
 	__atomic_store_n (&connected_admins, 0, __ATOMIC_SEQ_CST);
 	__atomic_store_n (&failed_auths, 0, __ATOMIC_SEQ_CST);
+	__atomic_store_n (&admin_packets, 0, __ATOMIC_SEQ_CST);
+
+	__atomic_store_n (&early_packets, 0, __ATOMIC_SEQ_CST);
+	__atomic_store_n (&connected_clients, 0, __ATOMIC_SEQ_CST);
 
 }
 
@@ -954,10 +979,18 @@ static CerversToken *cervers_token_new (const char *value) {
 
 }
 
+static void cervers_admin_handler (void *packet_ptr) {
+
+	(void) packet_ptr;
+
+	test_counter_add (&admin_packets);
+
+}
+
 // the admins authenticate with the token of the clients
 static void cervers_auth_cerver_start (
 	CerversCerver *server, const TestCertificates *certificates,
-	const u16 port, const CerverHandlerType handler_type
+	const u16 port, const CerverHandlerType handler_type, const u32 early_data
 ) {
 
 	Cerver *cerver = cervers_echo_cerver_create (server, "tls-auth", port, handler_type);
@@ -966,6 +999,10 @@ static void cervers_auth_cerver_start (
 
 	test_check_unsigned_eq (cerver_set_admin_enable (cerver), 0, NULL);
 	admin_cerver_set_authenticate (cerver->admin, cervers_auth_method);
+
+	Handler *admin_handler = handler_create (cervers_admin_handler);
+	handler_set_direct_handle (admin_handler, true);
+	admin_cerver_set_app_handlers (cerver->admin, admin_handler, NULL);
 
 	(void) cerver_event_register (
 		cerver, CERVER_EVENT_ADMIN_CONNECTED, cervers_count_event, &connected_admins, NULL, false, false
@@ -983,7 +1020,9 @@ static void cervers_auth_cerver_start (
 		cerver, CERVER_EVENT_CLIENT_FAILED_AUTH, cervers_count_event, &failed_auths, NULL, false, false
 	);
 
-	cervers_cerver_start (server, cerver, cervers_server_settings (certificates));
+	TlsSettings *settings = cervers_server_settings (certificates);
+	test_check_unsigned_eq (tls_settings_set_early_data (settings, early_data), 0, NULL);
+	cervers_cerver_start (server, cerver, settings);
 
 }
 
@@ -1009,7 +1048,7 @@ static void cervers_auth_check (const TestCertificates *certificates, const Cerv
 	const u16 port = cervers_port++;
 
 	CerversCerver server;
-	cervers_auth_cerver_start (&server, certificates, port, handler_type);
+	cervers_auth_cerver_start (&server, certificates, port, handler_type, 0);
 
 	// the token goes encrypted to the on hold poll, and then the packets to the handler of the cerver
 	CerversClient client = cervers_auth_client_create (certificates, port, CERVERS_AUTH_TOKEN);
@@ -1231,9 +1270,10 @@ static void test_cervers_first_listener (const TestCertificates *certificates) {
 
 	u32 listener_id = 0;
 	test_check_unsigned_eq (cerver_listener_add (cerver, CERVERS_ADDRESS, 0, &listener_id), 0, NULL);
-	test_check_unsigned_eq (
-		cerver_listener_set_tls (cerver, listener_id, cervers_server_settings (certificates)), 0, NULL
-	);
+
+	TlsSettings *settings = cervers_server_settings (certificates);
+	tls_settings_set_handshake_timeout_milliseconds (settings, test_milliseconds (CERVERS_PIECES_TIMEOUT));
+	test_check_unsigned_eq (cerver_listener_set_tls (cerver, listener_id, settings), 0, NULL);
 
 	cervers_cerver_run (&server, cerver);
 
@@ -1267,7 +1307,7 @@ static void cervers_first_auth_check (const TestCertificates *certificates, cons
 	const u16 port = cervers_port++;
 
 	CerversCerver server;
-	cervers_auth_cerver_start (&server, certificates, port, handler_type);
+	cervers_auth_cerver_start (&server, certificates, port, handler_type, 0);
 
 	cervers_first_auth_send (certificates, port, AUTH_PACKET_TYPE_CLIENT_AUTH, &success_auths);
 	cervers_first_auth_send (certificates, port, AUTH_PACKET_TYPE_ADMIN_AUTH, &connected_admins);
@@ -1280,6 +1320,323 @@ static void test_cervers_first_auth (const TestCertificates *certificates) {
 
 	cervers_first_auth_check (certificates, CERVER_HANDLER_TYPE_POLL);
 	cervers_first_auth_check (certificates, CERVER_HANDLER_TYPE_THREADS);
+
+}
+
+// the credentials and the packets that follow them, returns their size
+static size_t cervers_first_packets_create (char *first, const AuthPacketType type) {
+
+	CerversToken *token = cervers_token_new (CERVERS_AUTH_TOKEN);
+
+	Packet *packets[CERVERS_FIRST_PACKETS + 1] = { NULL };
+	packets[0] = packet_create (PACKET_TYPE_AUTH, type, token, sizeof (CerversToken));
+
+	char body[CERVERS_BODY_SIZE];
+	cervers_body_fill (body, CERVERS_BODY_SIZE);
+	for (unsigned int i = 1; i <= CERVERS_FIRST_PACKETS; i++) {
+		packets[i] = packet_create (PACKET_TYPE_APP, CERVERS_REQUEST_COUNT, body, CERVERS_BODY_SIZE);
+	}
+
+	size_t first_size = 0;
+	for (unsigned int i = 0; i <= CERVERS_FIRST_PACKETS; i++) {
+		test_check_ptr (packets[i]);
+		test_check_unsigned_eq (packet_generate (packets[i]), 0, NULL);
+		test_check_true (first_size + packets[i]->packet_size <= CERVERS_FIRST_SIZE);
+
+		(void) memcpy (first + first_size, packets[i]->packet, packets[i]->packet_size);
+		first_size += packets[i]->packet_size;
+
+		packet_delete (packets[i]);
+	}
+
+	free (token);
+
+	return first_size;
+
+}
+
+static RawTls *cervers_first_packets_connect (const u16 port, const RawTlsOptions *options, unsigned int *handled) {
+
+	const unsigned int expected = __atomic_load_n (handled, __ATOMIC_SEQ_CST) + CERVERS_FIRST_PACKETS;
+
+	RawTls *raw = raw_tls_connect (port, options);
+	test_check_true (raw->connected);
+	test_check_unsigned_eq (
+		test_wait_counter (handled, expected, TEST_WAIT_SECONDS),
+		expected, "the packets that came with the credentials were not handled"
+	);
+
+	return raw;
+
+}
+
+// the credentials and the packets that follow them are in the same record: the on hold thread takes only
+// the first ones, and nothing else arrives to wake up the poll of the others
+static void cervers_first_packets_send (
+	const TestCertificates *certificates, const u16 port, const AuthPacketType type, unsigned int *handled
+) {
+
+	char first[CERVERS_FIRST_SIZE];
+
+	RawTlsOptions options = cervers_first_options (certificates);
+	options.first = first;
+	options.first_size = cervers_first_packets_create (first, type);
+
+	raw_tls_close (cervers_first_packets_connect (port, &options, handled));
+
+}
+
+static void cervers_first_packets_check (const TestCertificates *certificates, const CerverHandlerType handler_type) {
+
+	cervers_counters_reset ();
+
+	const u16 port = cervers_port++;
+
+	CerversCerver server;
+	cervers_auth_cerver_start (&server, certificates, port, handler_type, 0);
+
+	cervers_first_packets_send (certificates, port, AUTH_PACKET_TYPE_CLIENT_AUTH, &server.packets);
+	test_check_unsigned_eq (__atomic_load_n (&success_auths, __ATOMIC_SEQ_CST), 1, NULL);
+
+	cervers_first_packets_send (certificates, port, AUTH_PACKET_TYPE_ADMIN_AUTH, &admin_packets);
+	test_check_unsigned_eq (__atomic_load_n (&connected_admins, __ATOMIC_SEQ_CST), 1, NULL);
+
+	cervers_cerver_stop (&server);
+
+}
+
+static void test_cervers_first_packets (const TestCertificates *certificates) {
+
+	cervers_first_packets_check (certificates, CERVER_HANDLER_TYPE_POLL);
+	cervers_first_packets_check (certificates, CERVER_HANDLER_TYPE_THREADS);
+
+}
+
+// the packet already came with the handshake: it has this time to be handled where it must not
+static void *cervers_connected_event (void *event_data_ptr) {
+
+	CerverEventData *event_data = (CerverEventData *) event_data_ptr;
+
+	const CerversCerver *server = (const CerversCerver *) event_data->action_args;
+	__atomic_store_n (&early_packets, test_wait_counter (&server->packets, 1, CERVERS_EARLY_SECONDS), __ATOMIC_SEQ_CST);
+
+	connected_connections = event_data->client->connections->size;
+	connected_client = (Client *) event_data->client;
+	connected_connection = (Connection *) event_data->connection;
+	test_counter_add (&connected_clients);
+
+	cerver_event_data_delete (event_data);
+
+	return NULL;
+
+}
+
+static void cervers_connected_start (
+	CerversCerver *server, const TestCertificates *certificates, const u16 port, const CerverHandlerType handler_type
+) {
+
+	cervers_counters_reset ();
+
+	Cerver *cerver = cervers_echo_cerver_create (server, "tls-connected", port, handler_type);
+	test_check_unsigned_eq (cerver_event_register (
+		cerver, CERVER_EVENT_CLIENT_CONNECTED, cervers_connected_event, server, NULL, false, false
+	), 0, NULL);
+
+	cervers_cerver_start (server, cerver, cervers_server_settings (certificates));
+
+}
+
+// the handshakes run out of the thread of the poll: nothing is received from a client before its event ends
+static void cervers_connected_check (const TestCertificates *certificates, const CerverHandlerType handler_type) {
+
+	const u16 port = cervers_port++;
+
+	CerversCerver server;
+	cervers_connected_start (&server, certificates, port, handler_type);
+
+	const RawTlsOptions options = cervers_first_options (certificates);
+	SSL_SESSION_free (cervers_first_send (&server, port, &options));
+
+	test_check_unsigned_eq (__atomic_load_n (&connected_clients, __ATOMIC_SEQ_CST), 1, NULL);
+	test_check_unsigned_eq (
+		__atomic_load_n (&early_packets, __ATOMIC_SEQ_CST), 0, "a packet was handled before the event of its client"
+	);
+
+	cervers_cerver_stop (&server);
+
+}
+
+// the client that left before its event ended is still whole for the event, and it is removed after it
+static void cervers_connected_gone_check (const TestCertificates *certificates, const CerverHandlerType handler_type) {
+
+	const u16 port = cervers_port++;
+
+	CerversCerver server;
+	cervers_connected_start (&server, certificates, port, handler_type);
+
+	const RawTlsOptions options = cervers_first_options (certificates);
+	RawTls *raw = raw_tls_connect (port, &options);
+	test_check_true (raw->connected);
+	raw_tls_close (raw);
+
+	test_check_unsigned_eq (test_wait_counter (&connected_clients, 1, TEST_WAIT_SECONDS), 1, NULL);
+	test_check_unsigned_eq (connected_connections, 1, "the connection left its client before the event ended");
+
+	cervers_cerver_stop (&server);
+
+}
+
+static void test_cervers_connected (const TestCertificates *certificates) {
+
+	cervers_connected_check (certificates, CERVER_HANDLER_TYPE_POLL);
+	cervers_connected_check (certificates, CERVER_HANDLER_TYPE_THREADS);
+
+	cervers_connected_gone_check (certificates, CERVER_HANDLER_TYPE_POLL);
+	cervers_connected_gone_check (certificates, CERVER_HANDLER_TYPE_THREADS);
+
+}
+
+// reads to the end of the connection, returns whether it came with its close_notify
+static bool cervers_reads_close (const RawTls *raw) {
+
+	char buffer[CERVERS_BODY_SIZE];
+	int received = 0;
+	do {
+		received = SSL_read (raw->ssl, buffer, sizeof (buffer));
+	} while (received > 0);
+
+	return (SSL_get_error (raw->ssl, received) == SSL_ERROR_ZERO_RETURN);
+
+}
+
+// returns whether the end of a connection that another thread ends came with its close_notify
+static bool cervers_ended_try (
+	const TestCertificates *certificates, const CerverHandlerType handler_type, const bool drop
+) {
+
+	const u16 port = cervers_port++;
+
+	CerversCerver server;
+	cervers_connected_start (&server, certificates, port, handler_type);
+
+	const RawTlsOptions options = cervers_first_options (certificates);
+	RawTls *raw = raw_tls_connect (port, &options);
+	test_check_true (raw->connected);
+	test_check_unsigned_eq (test_wait_counter (&connected_clients, 1, TEST_WAIT_SECONDS), 1, NULL);
+
+	if (drop) client_drop (server.cerver, connected_client);
+	else connection_end (connected_connection);
+
+	const bool closed = cervers_reads_close (raw);
+
+	raw_tls_close (raw);
+	cervers_cerver_stop (&server);
+
+	return closed;
+
+}
+
+static void cervers_ended_check (
+	const TestCertificates *certificates, const CerverHandlerType handler_type, const bool drop
+) {
+
+	bool closed = false;
+	for (unsigned int i = 0; (i < CERVERS_ENDED_TRIES) && !closed; i++) {
+		closed = cervers_ended_try (certificates, handler_type, drop);
+	}
+
+	test_check (closed, "the end of the connection had no close_notify");
+
+}
+
+static void *cervers_end_thread (void *connection_ptr) {
+
+	connection_end ((Connection *) connection_ptr);
+
+	return NULL;
+
+}
+
+// a thread that sends keeps the session of the connection: its end is asked for without waiting for it
+static void cervers_ended_busy_check (const TestCertificates *certificates, const CerverHandlerType handler_type) {
+
+	const u16 port = cervers_port++;
+
+	CerversCerver server;
+	cervers_connected_start (&server, certificates, port, handler_type);
+
+	const RawTlsOptions options = cervers_first_options (certificates);
+	RawTls *raw = raw_tls_connect (port, &options);
+	test_check_true (raw->connected);
+	test_check_unsigned_eq (test_wait_counter (&connected_clients, 1, TEST_WAIT_SECONDS), 1, NULL);
+
+	// the thread that receives from the connection waits for the mutex too, so nobody releases it meanwhile
+	Socket *socket = socket_reference (connected_connection->socket);
+	(void) pthread_mutex_lock (&socket->tls->mutex);
+
+	pthread_t thread;
+	test_check_int_eq (pthread_create (&thread, NULL, cervers_end_thread, connected_connection), 0, NULL);
+	cervers_join (thread);
+
+	(void) pthread_mutex_unlock (&socket->tls->mutex);
+	socket_delete (socket);
+
+	(void) cervers_reads_close (raw);
+
+	raw_tls_close (raw);
+	cervers_cerver_stop (&server);
+
+}
+
+static void test_cervers_ended (const TestCertificates *certificates) {
+
+	cervers_ended_check (certificates, CERVER_HANDLER_TYPE_POLL, false);
+	cervers_ended_check (certificates, CERVER_HANDLER_TYPE_POLL, true);
+	cervers_ended_check (certificates, CERVER_HANDLER_TYPE_THREADS, false);
+	cervers_ended_check (certificates, CERVER_HANDLER_TYPE_THREADS, true);
+
+	cervers_ended_busy_check (certificates, CERVER_HANDLER_TYPE_POLL);
+	cervers_ended_busy_check (certificates, CERVER_HANDLER_TYPE_THREADS);
+
+}
+
+// the credentials and their packets are read by the handshake, the poll of the connections on hold never reports them
+static void cervers_early_check (const TestCertificates *certificates, const CerverHandlerType handler_type) {
+
+	cervers_counters_reset ();
+
+	const u16 port = cervers_port++;
+
+	CerversCerver server;
+	cervers_auth_cerver_start (&server, certificates, port, handler_type, TLS_EARLY_DATA_MAX_SIZE);
+
+	// the ticket comes before the info packet
+	RawTlsOptions options = cervers_first_options (certificates);
+	RawTls *raw = raw_tls_connect (port, &options);
+	test_check_true (raw->connected);
+	char info[CERVERS_BODY_SIZE];
+	test_check_int_gt (SSL_read (raw->ssl, info, sizeof (info)), 0);
+	SSL_SESSION *session = SSL_get1_session (raw->ssl);
+	raw_tls_close (raw);
+
+	char early[CERVERS_FIRST_SIZE];
+	options.session = session;
+	options.early_data = early;
+	options.early_size = cervers_first_packets_create (early, AUTH_PACKET_TYPE_CLIENT_AUTH);
+
+	raw = cervers_first_packets_connect (port, &options, &server.packets);
+	test_check_true (raw->early_accepted);
+	raw_tls_close (raw);
+
+	SSL_SESSION_free (session);
+	cervers_cerver_stop (&server);
+
+}
+
+static void test_cervers_early (const TestCertificates *certificates) {
+
+	cervers_early_check (certificates, CERVER_HANDLER_TYPE_POLL);
+	cervers_early_check (certificates, CERVER_HANDLER_TYPE_THREADS);
 
 }
 
@@ -1442,6 +1799,14 @@ void tls_tests_cervers (const TestCertificates *certificates) {
 	test_cervers_first_listener (certificates);
 	(void) printf ("\ttest_cervers_first_auth\n");
 	test_cervers_first_auth (certificates);
+	(void) printf ("\ttest_cervers_first_packets\n");
+	test_cervers_first_packets (certificates);
+	(void) printf ("\ttest_cervers_early\n");
+	test_cervers_early (certificates);
+	(void) printf ("\ttest_cervers_connected\n");
+	test_cervers_connected (certificates);
+	(void) printf ("\ttest_cervers_ended\n");
+	test_cervers_ended (certificates);
 	(void) printf ("\ttest_cervers_refused\n");
 	test_cervers_refused (certificates);
 

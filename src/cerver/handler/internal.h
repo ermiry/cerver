@@ -10,9 +10,14 @@
 
 #include <stdbool.h>
 
+#include <poll.h>
+
 #include "cerver/types/types.h"
 
 #include "cerver/config.h"
+
+#include "cerver/handler/handler.h"
+#include "cerver/network/socket.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -100,6 +105,75 @@ struct _Connection;
  * @since 2.1b-22
  */
 CERVER_HIDDEN void cerver_register_new_connection_ready (struct _Cerver *cerver, struct _Connection *connection);
+
+/**
+ * @internal
+ * @brief Removes the connection of a receive from the cerver when a handler closed it while it was received.
+ *
+ * @param[in] cr the receive
+ * @param[in] sock_fd the fd that was received
+ */
+CERVER_HIDDEN void cerver_receive_remove_closed (CerverReceive *cr, const i32 sock_fd);
+
+/**
+ * @internal
+ * @brief Gets the bytes that complete what the receive handle is assembling: a header, or the packet of one.
+ *
+ * @param[in] receive_handle the receive handle
+ * @return the bytes, at least one
+ */
+CERVER_HIDDEN size_t receive_handle_missing (const ReceiveHandle *receive_handle);
+
+/**
+ * @internal
+ * @brief Starts a place of a poll for a connection, marked when the TLS of its socket already has data: the thread that
+ * received from the connection before took it out of the fd, that does not wake up a poll () for it.
+ *
+ * @param[out] fd the place, protected by the lock of its poll
+ * @param[in] socket the socket of the connection
+ */
+CERVER_HIDDEN void cerver_poll_fd_start (struct pollfd *fd, Socket *socket);
+
+/**
+ * @internal
+ * @brief Clears the marks of the places of a poll that its thread copied.
+ *
+ * @param[in,out] fds the places, protected by the lock of the poll
+ * @param[in] count the number of places
+ * @return the number of marked ones: the copy has them as ready, without a poll ()
+ */
+CERVER_HIDDEN int cerver_poll_fds_take_marks (struct pollfd *fds, const u32 count);
+
+/**
+ * @internal
+ * @brief Takes a slot of the main poll for a connection that is not polled yet. It counts as one of its connections,
+ * cerver_poll_register_connection () starts to poll it and cerver_poll_unregister_sock_fd () releases it.
+ *
+ * @param[in,out] cerver the cerver
+ * @param[in] connection the connection
+ * @retval 0 the slot is reserved
+ * @retval 1 the poll is full
+ */
+CERVER_HIDDEN u8 cerver_poll_reserve_connection (struct _Cerver *cerver, struct _Connection *connection);
+
+/**
+ * @internal
+ * @brief Checks if a connection has a slot of the main poll and it is not polled yet.
+ *
+ * @param[in] cerver the cerver
+ * @param[in] sock_fd the fd of the connection
+ * @return true if its slot is reserved
+ */
+CERVER_HIDDEN bool cerver_poll_is_reserved (struct _Cerver *cerver, const i32 sock_fd);
+
+/**
+ * @internal
+ * @brief Releases the slot of a connection when it is only reserved.
+ *
+ * @param[in,out] cerver the cerver
+ * @param[in] sock_fd the fd of the connection
+ */
+CERVER_HIDDEN void cerver_poll_release_reserved (struct _Cerver *cerver, const i32 sock_fd);
 
 #ifdef __cplusplus
 }

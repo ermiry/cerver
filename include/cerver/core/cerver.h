@@ -746,6 +746,7 @@ CERVER_EXPORT void cerver_set_stats_requests (
  * decodes and has a valid size, from the byte after the start of the bad one, and the packets continue from it;
  * the bad bytes are counted as one bad packet (so the check of the bad packets still drops the connection), and the
  * connection is closed when the buffer has no valid header. The search does not cross to the next buffer.
+ * A connection that has not authenticated yet does not resync: its stream is read one packet at a time.
  *
  * @param[in,out] cerver the cerver
  * @param[in] value true to resync, the default is #CERVER_DEFAULT_RECEIVE_RESYNC

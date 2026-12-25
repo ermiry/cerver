@@ -1173,6 +1173,9 @@ unsigned int event_loop_adopt (
 		if (peer) {
 			peer->listener = listener_id;
 
+			// only its loop closes it: connection_end () from any other thread asks for its end
+			peer->received = true;
+
 			connection_set_send_timeout (peer, loop->cerver->send_timeout);
 
 			connection_set_active (peer, true);

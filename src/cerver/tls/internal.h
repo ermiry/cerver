@@ -260,6 +260,8 @@ struct _TlsConnection {
 	bool ktls_allowed;
 	/** @internal @brief An event loop advances the handshake: nothing waits for the socket meanwhile. */
 	bool advancing;
+	/** @internal @brief Its close leaves now: with kTLS nothing waits for the socket meanwhile. */
+	bool closing_now;
 
 	/** @internal @brief The deadline of the handshake, NULL out of it. */
 	const struct timespec *deadline;
@@ -348,6 +350,12 @@ typedef struct _CerverTls {
 	bool maintenance_running;
 	/** @internal @brief The eventfd that wakes the maintenance: a reload or the stop. */
 	int wake_fd;
+	/**
+	 * @internal
+	 * @brief When the OCSP answers of the current context are asked for again, in the seconds of the wall clock, 0
+	 * without them. Guarded by the mutex.
+	 */
+	time_t ocsp_at;
 	/** @internal @brief The maintenance must end; read and written with __atomic. */
 	bool stopping;
 
@@ -635,6 +643,16 @@ CERVER_HIDDEN void tls_connection_close (TlsConnection *connection);
  * @since 2.1b-23
  */
 CERVER_HIDDEN void tls_connection_close_now (TlsConnection *connection);
+
+/**
+ * @internal
+ * @brief The same as tls_connection_close_now (), but it does nothing while another thread uses the session: with kTLS
+ * a thread can send a whole file meanwhile. For a connection whose socket is shut down after it.
+ *
+ * @param[in,out] connection the connection
+ * @since 2.1b-38
+ */
+CERVER_HIDDEN void tls_connection_close_try (TlsConnection *connection);
 
 /**
  * @internal

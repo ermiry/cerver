@@ -30,6 +30,9 @@ int main (int argc, char **argv) {
 	TestCertificates certificates;
 	test_certificates_create (&certificates);
 
+	// it stays first: it creates a process, & the other tests can leave threads that are still ending
+	tls_tests_configuration (&certificates);
+
 	tls_tests_settings ();
 	tls_tests_server (&certificates);
 	tls_tests_websocket (&certificates);
