@@ -1,53 +1,41 @@
 ## General
-- Running the fuzzers of HTTP/2 in the script & in scheduled
-- Added a Dockerfile with h2spec & nghttp2 for the h2 tests
-- Updated the roadmap and the CLAUDE.md to the 3.0b-22
-- Added the changes of this 3.0b-22 to the incompatibilities
+- Running the HTTP/2 script with the sanitizers in scheduled
+- Updated the roadmap and the CLAUDE.md to the 3.0b-23
+- Added the changes of this 3.0b-23 to the incompatibilities
 
 ## Core
-- Handling the events of the failed auths with no connection
-- Ending the handling of the buffer of a dropped connection
-
-## Events
-- Limiting the looks of a late event loop by their time as well
-
-## Files
-- Handling the end of each file that is received by its pieces
+- Handling the actions that end their own cerver event types
+- Handling the actions that end their own cerver error types
+- Checking whether the data of a custom cerver has its files
 
 ## HTTP
-- Checking the routes of a cerver before the ones of its files
-- Ending the connections whose file is shorter than its head
-- Added the Huffman code of HPACK with its decode tables
-- Added the HPACK encoder & decoder with dynamic tables
-- Added the frames of HTTP/2 with their readers and writers
-- Added the states & the windows of the streams of HTTP/2
-- Added the checks of the headers of the HTTP/2 messages
-- Added the settings and the stats of HTTP/2 in web cervers
-- Added the connections of HTTP/2 that the event loops run
-
-## Examples
-- Added an example of a web cerver that serves HTTP/2 too
+- Answering all the requests without memory for their values
+- Checking the multi-part type with any case and its spaces
+- Rejecting the multi-part bodies without their last boundary
+- Printing the parts of the HTTP requests that have no name
+- Keeping the files of the parts that the handlers had moved
+- Opening the files of the responses before all their headers
+- Handling the ranges & the HEAD requests of all the videos
+- Continuing the outputs whose parts are all empty in a loop
+- Answering a WebSocket close after its previous messages
+- Checking the initial windows of the settings of HTTP/2 too
+- Checking the idle times of HTTP/2 connections that expire
+- Ending the streams of every HTTP/2 connection that failed
+- Limiting the times of the HTTP/2 frames that are not whole
+- Handling the frames of the streams that were reset before
+- Resetting only the HTTP/2 stream whose file was cut short
+- Added the time of HTTP/2 responses to their send timeout
 
 ## Tests
-- Added a new test of the looks of a loop with a slow source
-- Added tests of the files that a client leaves without its end
-- Added a test of the packets that are left after a disconnect
-- Added a client of the HTTP/2 frames for the tests of cerver
-- Added the unit tests of the Huffman code in HPACK blocks
-- Added the unit tests of the HPACK encoder & the decoder
-- Added the unit tests of the frames of HTTP/2 connections
-- Added the unit tests of the windows of all HTTP/2 streams
-- Added the unit tests of the headers of an HTTP/2 message
-- Added the unit tests of the settings of the HTTP/2 cervers
-- Added the unit tests of the limits of an HTTP/2 connection
-- Added the unit tests of the preface of HTTP/2 connections
-- Added the unit tests of the requests of all HTTP/2 streams
-- Added the unit tests of the responses of an HTTP/2 cerver
-- Added the unit tests of the output of every HTTP/2 stream
-- Added the tests of the server of HTTP/2 in the event loops
-- Registering the tests of HTTP/2 in the makefile & its script
-- Added the faults tests of the HTTP/2 connections in a loop
-- Added a fuzzer of the blocks of HPACK with a seed corpus
-- Added a fuzzer of the HTTP/2 frames with its seed corpus
-- Added a differential fuzzer of HPACK against nghttp2 now
-- Added the script that runs h2spec & the probes of HTTP/2
+- Added the tests of the events and of the errors of a cerver
+- Added new tests of the file requests in the custom cervers
+- Added the faults tests of the values of each HTTP request
+- Added more tests of the parts and the files of the requests
+- Added tests of the close with messages in all the handlers
+- Updated the unit test of the ranges of the HTTP/2 settings
+- Added the steps of the server to the client of HTTP/2 tests
+- Added more tests of the HTTP/2 servers in the event loops
+- Added the tests of HTTP/2 that move the clock of the loop
+- Waiting for the last queued request in the test of the drain
+- Running the cuts of the HTTP/2 streams in the disconnect
+- Added a fuzzer of the HTTP/2 connections with its corpus
