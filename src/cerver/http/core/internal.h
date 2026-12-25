@@ -486,6 +486,9 @@ CERVER_HIDDEN HttpResponse *catch_all;
 
 /** @internal @brief The 413 response. */
 CERVER_HIDDEN HttpResponse *payload_too_large_error;
+/** @internal @brief The 415 of a multi-part request to a route without the modifier for it. */
+CERVER_HIDDEN HttpResponse *unsupported_media_type_error;
+
 /** @internal @brief The 414 response. */
 CERVER_HIDDEN HttpResponse *uri_too_long_error;
 /** @internal @brief The 431 response. */
