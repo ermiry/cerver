@@ -29,6 +29,7 @@ run ./test/bin/cerver/lobby
 
 run ./test/bin/cerver/peers
 
+run ./test/bin/cerver/events
 run ./test/bin/cerver/stream
 
 run ./test/bin/client/test
