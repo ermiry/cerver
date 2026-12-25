@@ -18,6 +18,8 @@
 
 #include <cerver/types/string.h>
 
+#include <cerver/connection/connection.h>
+#include <cerver/connection/end.h>
 #include <cerver/core/cerver.h>
 #include <cerver/core/end.h>
 #include <cerver/core/start.h>
@@ -346,6 +348,9 @@ static const char *zero_video_request = {
 	"\r\n"
 };
 
+static const char *end_request = { "GET /end HTTP/1.1\r\nHost: localhost\r\n\r\n" };
+static const char *block_end_request = { "GET /block/end HTTP/1.1\r\nHost: localhost\r\n\r\n" };
+
 static const char *null_device = { "/dev/null" };
 
 static const char *unanswered_metric = { "cerver_http_requests_unanswered_total 1\n" };
@@ -454,6 +459,33 @@ static void server_test_block_handler (
 	(void) pthread_mutex_unlock (&gate_mutex);
 
 	(void) http_response_send (oki_doki, http_receive);
+
+}
+
+// GET /end, the handler ends the connection of its request
+static void server_test_end_handler (
+	const HttpReceive *http_receive, const HttpRequest *request
+) {
+
+	(void) request;
+
+	Connection *connection = http_receive->cr->connection;
+	connection_end (connection);
+	test_check_int_eq (connection->socket->sock_fd, -1, NULL);
+
+}
+
+// the connection of the request of GET /block/end, that waits for the gate
+static Connection *server_test_blocked = NULL;
+
+// GET /block/end
+static void server_test_block_end_handler (
+	const HttpReceive *http_receive, const HttpRequest *request
+) {
+
+	__atomic_store_n (&server_test_blocked, http_receive->cr->connection, __ATOMIC_RELEASE);
+
+	server_test_block_handler (http_receive, request);
 
 }
 
@@ -861,6 +893,12 @@ static void server_test_routes (HttpCerver *http_cerver) {
 	HttpRoute *block_route = http_route_create (REQUEST_METHOD_GET, "block", server_test_block_handler);
 	http_cerver_route_register (http_cerver, block_route);
 
+	HttpRoute *end_route = http_route_create (REQUEST_METHOD_GET, "end", server_test_end_handler);
+	http_cerver_route_register (http_cerver, end_route);
+
+	HttpRoute *block_end_route = http_route_create (REQUEST_METHOD_GET, "block/end", server_test_block_end_handler);
+	http_cerver_route_register (http_cerver, block_end_route);
+
 	HttpRoute *big_route = http_route_create (REQUEST_METHOD_GET, "big", server_test_big_handler);
 	http_cerver_route_register (http_cerver, big_route);
 
@@ -1126,6 +1164,50 @@ static double server_test_now (void) {
 #pragma endregion
 
 #pragma region deadlines
+
+static void server_test_connection_ends (const CerverHandlerType handler_type) {
+
+	ServerTestOptions options = server_test_options_default ();
+	options.handler_type = handler_type;
+	ServerTest *server = server_test_start (&options);
+
+	char response[SERVER_TEST_RESPONSE_SIZE];
+
+	// by its own handler
+	int fd = server_test_connect (server->port);
+	server_test_send (fd, end_request);
+	test_check_unsigned_eq (server_test_read (fd, response), 0, NULL);
+	(void) close (fd);
+
+	server_test_request (server->port, ok_request, status_ok);
+
+	// by another thread while the request is handled: the client sees it at once, and the handler keeps its connection
+	server_test_gate_reset ();
+	fd = server_test_connect (server->port);
+	server_test_send (fd, block_end_request);
+	server_test_gate_wait_for (1);
+
+	Connection *connection = __atomic_load_n (&server_test_blocked, __ATOMIC_ACQUIRE);
+	connection_end (connection);
+	connection_end (connection);
+	test_check (connection->socket->sock_fd > -1, "only the thread of the request closes it");
+	test_check_unsigned_eq (server_test_read (fd, response), 0, NULL);
+
+	server_test_gate_open ();
+	(void) close (fd);
+
+	server_test_request (server->port, ok_request, status_ok);
+
+	server_test_stop (server);
+
+}
+
+static void test_server_connection_ends (void) {
+
+	server_test_connection_ends (CERVER_HANDLER_TYPE_THREADS);
+	server_test_connection_ends (CERVER_HANDLER_TYPE_POLL);
+
+}
 
 static void test_server_ok (void) {
 
@@ -2660,6 +2742,7 @@ void http_tests_server (void) {
 	test_run (test_server_policies_strings);
 
 	test_run (test_server_ok);
+	test_run (test_server_connection_ends);
 	test_run (test_server_routes_error);
 	test_run (test_server_large_response);
 	test_run (test_server_poll);
