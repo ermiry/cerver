@@ -7,6 +7,7 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+#include <cerver/client/client.h>
 #include <cerver/connection/connection.h>
 #include <cerver/connection/end.h>
 #include <cerver/connection/send.h>
@@ -232,6 +233,27 @@ static void test_connection_end_concurrent (void) {
 
 }
 
+// a new connection does not have a socket until it is initialized
+static void test_connection_without_socket (void) {
+
+	Client *client = client_create ();
+	test_check_ptr (client);
+
+	Connection *connection = connection_new ();
+	test_check_ptr (connection);
+	test_check (!connection->socket, NULL);
+
+	connection_end (connection);
+
+	test_check_unsigned_eq (client_connection_add (client, connection), 0, NULL);
+	test_check_unsigned_eq (client_connection_remove (client, connection), 0, NULL);
+	test_check_unsigned_eq (client_connection_remove (client, connection), 1, NULL);
+
+	connection_delete (connection);
+	client_delete (client);
+
+}
+
 int main (void) {
 
 	test_output_init ();
@@ -251,6 +273,8 @@ int main (void) {
 	test_connection_recycle ();
 
 	test_connection_end_concurrent ();
+
+	test_connection_without_socket ();
 
 	(void) printf ("\nDone with CONNECTION tests!\n\n");
 
