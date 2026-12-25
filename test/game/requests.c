@@ -923,6 +923,7 @@ static void test_requests_last_player_close (void) {
 static void test_requests_last_player_shutdown (void) {
 
 	requests_last_player (CERVER_HANDLER_TYPE_POLL, REQUESTS_GONE_SHUTDOWN);
+	requests_last_player (CERVER_HANDLER_TYPE_THREADS, REQUESTS_GONE_SHUTDOWN);
 
 }
 
