@@ -1270,9 +1270,10 @@ static void test_cervers_first_listener (const TestCertificates *certificates) {
 
 	u32 listener_id = 0;
 	test_check_unsigned_eq (cerver_listener_add (cerver, CERVERS_ADDRESS, 0, &listener_id), 0, NULL);
-	test_check_unsigned_eq (
-		cerver_listener_set_tls (cerver, listener_id, cervers_server_settings (certificates)), 0, NULL
-	);
+
+	TlsSettings *settings = cervers_server_settings (certificates);
+	tls_settings_set_handshake_timeout_milliseconds (settings, test_milliseconds (CERVERS_PIECES_TIMEOUT));
+	test_check_unsigned_eq (cerver_listener_set_tls (cerver, listener_id, settings), 0, NULL);
 
 	cervers_cerver_run (&server, cerver);
 

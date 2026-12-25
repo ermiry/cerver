@@ -126,6 +126,8 @@ static TlsSettings *disconnect_tls_settings (const TestCertificates *certificate
 
 static void disconnect_tls_wait_listen (const u16 port);
 
+static void disconnect_tls_wait_failures (const DisconnectTlsServer *server, const u64 expected);
+
 static void disconnect_tls_server_start (DisconnectTlsServer *server, const TestCertificates *certificates) {
 
 	server->port = disconnect_tls_port++;
@@ -147,6 +149,9 @@ static void disconnect_tls_server_start (DisconnectTlsServer *server, const Test
 
 	test_check_int_eq (pthread_create (&server->thread, NULL, disconnect_tls_server_thread, server), 0, NULL);
 	disconnect_tls_wait_listen (server->port);
+
+	// the connection of that wait leaves without a handshake: its failure is counted before the ones of the test
+	disconnect_tls_wait_failures (server, 1);
 
 }
 

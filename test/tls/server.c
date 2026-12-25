@@ -463,6 +463,10 @@ static u64 server_timeouts (const TlsStats *stats) { return stats->failures[TLS_
 
 static u64 server_protocol_failures (const TlsStats *stats) { return stats->failures[TLS_FAILURE_PROTOCOL]; }
 
+static u64 server_alpn_failures (const TlsStats *stats) { return stats->failures[TLS_FAILURE_ALPN]; }
+
+static u64 server_certificate_failures (const TlsStats *stats) { return stats->failures[TLS_FAILURE_CERTIFICATE]; }
+
 // waits until a stat of the cerver reaches the expected value
 static u64 server_wait_stat (const TlsServer *server, u64 (*field) (const TlsStats *), const u64 expected) {
 
@@ -626,7 +630,7 @@ static void test_server_alpn (const TestCertificates *certificates) {
 
 	raw_tls_close (raw);
 
-	test_check_true (server_stats (server).failures[TLS_FAILURE_ALPN] >= 1);
+	test_check_true (server_wait_stat (server, server_alpn_failures, 1) >= 1);
 
 	server_stop (server);
 
@@ -655,7 +659,7 @@ static void test_server_mtls_required (const TestCertificates *certificates) {
 	test_check_unsigned_eq (server_status (server, &options, "GET /certificate HTTP/1.1\r\nHost: localhost\r\n\r\n", body), 200, NULL);
 	test_check_ptr (strstr (body, "cerver test client"));
 
-	test_check_true (server_stats (server).failures[TLS_FAILURE_CERTIFICATE] >= 2);
+	test_check_true (server_wait_stat (server, server_certificate_failures, 2) >= 2);
 
 	server_stop (server);
 
