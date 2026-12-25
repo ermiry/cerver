@@ -261,6 +261,13 @@ struct HttpClientSession {
 	HttpClientStreams ended;
 	/** @internal @brief The id of the next stream. */
 	u32 next_stream_id;
+	/**
+	 * @internal
+	 * @brief The streams that it opens before its server answers one, 0 for no limit: each answer gives two more.
+	 */
+	u32 careful;
+	/** @internal @brief The streams that got their response. */
+	u32 n_done;
 
 	/** @internal @brief The streams that its server takes, never more than #HTTP_CLIENT_SESSION_STREAMS. */
 	u32 max_streams;
@@ -394,6 +401,14 @@ typedef struct HttpClientDestination {
 	 * @since 3.0b-26
 	 */
 	u32 known_streams;
+	/**
+	 * @internal
+	 * @brief The requests that its server processed in the last connection that it ended with others left, at least 1;
+	 * 0 when it ended none, or when another one went on.
+	 *
+	 * @since 3.0b-26
+	 */
+	u32 processed;
 
 	/** @internal @brief The next destination of its pool. */
 	struct HttpClientDestination *next;
@@ -732,8 +747,11 @@ typedef enum HttpClientDeadline {
 	/** @internal @brief The time that it is kept without requests. */
 	HTTP_CLIENT_DEADLINE_IDLE		= 4,
 
+	/** @internal @brief It has a limit because its server ended another one early, and it did not end this one. */
+	HTTP_CLIENT_DEADLINE_CAREFUL	= 5,
+
 	/** @internal @brief How many. */
-	HTTP_CLIENT_DEADLINES			= 5
+	HTTP_CLIENT_DEADLINES			= 6
 
 } HttpClientDeadline;
 
@@ -1011,6 +1029,15 @@ CERVER_PRIVATE HttpClientSession *http_client_session_create (const u64 now);
 
 /** @internal @brief Releases a session that has no requests. @since 3.0b-26 */
 CERVER_PRIVATE void http_client_session_delete (HttpClientSession *session);
+
+/**
+ * @internal
+ * @brief The streams that a session opened, without two for each one that got its response: what its limit counts
+ * after its server ended another connection early.
+ *
+ * @since 3.0b-26
+ */
+CERVER_HIDDEN u32 http_client_session_unanswered (const HttpClientSession *session);
 
 /**
  * @internal

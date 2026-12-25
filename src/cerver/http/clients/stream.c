@@ -1418,6 +1418,25 @@ void http_client_session_delete (HttpClientSession *session) {
 
 }
 
+u32 http_client_session_unanswered (const HttpClientSession *session) {
+
+	const u32 opened = session->next_stream_id / HTTP_CLIENT_SESSION_ID_STEP;
+	const u64 answered = (u64) session->n_done * 2;
+
+	return (opened > answered) ? (u32) (opened - answered) : 0;
+
+}
+
+// a server that ended a connection after a few requests can do it again: each response makes room for two more
+static u32 http_client_session_careful_room (const HttpClientSession *session, const u32 room) {
+
+	const u32 unanswered = http_client_session_unanswered (session);
+	const u64 left = (session->careful > unanswered) ? (session->careful - unanswered) : 0;
+
+	return (left < room) ? (u32) left : room;
+
+}
+
 unsigned int http_client_session_room (const HttpClientSession *session) {
 
 	const u32 limit = session->settings_received ? session->max_streams : 1;
@@ -1425,7 +1444,9 @@ unsigned int http_client_session_room (const HttpClientSession *session) {
 	// a server that does not read gets no more requests: their frames would only grow
 	const bool takes = !session->draining && (session->waiting.length < HTTP_CLIENT_SESSION_OUTPUT_LIMIT);
 
-	return (takes && (session->streams.count < limit)) ? (limit - session->streams.count) : 0;
+	const u32 room = (takes && (session->streams.count < limit)) ? (limit - session->streams.count) : 0;
+
+	return session->careful ? http_client_session_careful_room (session, room) : room;
 
 }
 
