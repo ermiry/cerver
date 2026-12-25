@@ -3234,16 +3234,21 @@ static u8 cerver_register_new_connection_normal_default_start (
 	Socket *socket = socket_reference (connection->socket);
 	const i32 sock_fd = socket->sock_fd;
 
+	ClientStart start;
+	client_start_begin (&start, cerver, client);
+
 	cerver_event_trigger (CERVER_EVENT_CLIENT_CONNECTED, cerver, client, connection);
 
-	if (socket->sock_fd > -1) {
+	const bool has = client_start_end (&start, connection, sock_fd);
+
+	if (has && (socket->sock_fd > -1)) {
 		// a connection that no handler took is dropped by the caller, without its client
 		retval = cerver_register_new_connection_normal_default_select_handler (cerver, client, connection);
 		if (retval) cerver_new_connection_release (cerver, client, connection);
 	}
 
 	// the action of the event ended the connection, or dropped its client
-	else client_remove_closed_connection (cerver, client, connection, socket, sock_fd);
+	else if (has) client_remove_closed_connection (cerver, client, connection, socket, sock_fd);
 
 	socket_delete (socket);
 
