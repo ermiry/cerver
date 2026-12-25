@@ -25,6 +25,7 @@
 #include "cerver/config.h"
 
 #include "cerver/http/headers/types.h"
+#include "cerver/http/parser/multipart.h"
 #include "cerver/http/parser/parser.h"
 
 #ifdef __cplusplus
@@ -641,6 +642,14 @@ CERVER_HIDDEN CerverHttpParserResult http_parser_fail (
 CERVER_HIDDEN CerverHttpParserResult http_parser_head_complete (
 	CerverHttpParser *parser
 );
+
+/**
+ * @brief Whether a multipart body started and its last boundary did not arrive: its last part can be cut.
+ *
+ * @param[in] multipart the parser of the body
+ * @return true when it is cut, false for one that is complete or that has no bytes
+ */
+CERVER_HIDDEN bool http_multipart_is_cut (const CerverHttpMultipart *multipart);
 
 #ifdef __cplusplus
 }

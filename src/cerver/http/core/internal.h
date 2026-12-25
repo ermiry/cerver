@@ -322,7 +322,7 @@ struct KeyValuePair;
  * @param[in] first the first character of the query
  * @param[in] last the character after the last one of the query
  * @param[out] n_pairs the pairs
- * @return the pairs, NULL without them or without memory
+ * @return the pairs, also when there are none; NULL when one of them could not be allocated
  * @since 3.0b-10
  */
 CERVER_HIDDEN struct KeyValuePair *cerver_http_query_pairs_arena (
@@ -680,6 +680,15 @@ CERVER_HIDDEN int http_receive_handle_body (
  * @return true for a multipart form
  */
 CERVER_HIDDEN bool is_multipart (const char *content);
+
+/**
+ * @internal
+ * @brief Gets the name of a part as a text that can be printed.
+ *
+ * @param[in] mpart the part
+ * @return its name, or "NULL" when it arrived without one
+ */
+CERVER_HIDDEN const char *http_multi_part_name_text (const MultiPart *mpart);
 
 /**
  * @internal

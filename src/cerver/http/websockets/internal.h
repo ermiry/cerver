@@ -364,6 +364,13 @@ struct CerverHttpWebSocket {
 	bool ping_sending;
 	/** @internal @brief The close frame of the peer arrived, only of the loop. */
 	bool close_received;
+	/**
+	 * @internal @brief The close frame that answers the peer waits for the handlers of the messages that came before
+	 * it, so what they send leaves first, only of the loop.
+	 */
+	bool close_waits;
+	/** @internal @brief The code of that close frame, 0 for one without a code. */
+	u16 close_waits_code;
 	/** @internal @brief The cerver ends: the connection is closed with 1001. */
 	bool going_away;
 	/** @internal @brief The code that on_close () reports. */
@@ -398,8 +405,8 @@ struct CerverHttpWebSocket {
 	 */
 	bool held;
 	/**
-	 * @internal @brief Something was read after the close frame left: the reads that wait do not hold the time
-	 * of the closing handshake anymore.
+	 * @internal @brief Something was read after the close frame left, or the one that answers the peer waits for the
+	 * handlers: the reads that wait do not hold the time of the closing handshake anymore.
 	 */
 	bool unheld;
 

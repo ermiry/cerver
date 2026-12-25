@@ -2845,46 +2845,59 @@ static size_t http_response_file_validators (
 
 }
 
+// opens the file before its header is sent, so one that can not be read is not answered as if it could.
+// Only a regular file has contents to send, and a pipe does not block the thread
+// returns the fd and the status of the file, -1 on error
+static int http_response_file_open (const char *filename, struct stat *filestatus) {
+
+	int file_fd = open (filename, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+
+	if ((file_fd < 0) || fstat (file_fd, filestatus)) {
+		const int error = errno;
+		char error_description[CERVER_ERRNO_DESCRIPTION_SIZE] = { 0 };
+		cerver_log_error (
+			"Failed to open %s to send it - errno %d (%s)", filename, error,
+			strerror_r (error, error_description, sizeof (error_description))
+		);
+	}
+
+	else if (!S_ISREG (filestatus->st_mode)) {
+		cerver_log_error ("Failed to send %s - it is not a regular file", filename);
+	}
+
+	else return file_fd;
+
+	if (file_fd > -1) (void) close (file_fd);
+
+	return -1;
+
+}
+
 // the header was already sent, so only the bytes of the file are added to the stats,
 // the response ends where its header said when the file still has the expected bytes
 static u8 http_response_send_file_actual (
-	const HttpReceive *http_receive,
-	const char *filename, const size_t expected
+	const HttpReceive *http_receive, const int file_fd, const size_t expected
 ) {
 
-	u8 retval = 1;
+	size_t total_sent = 0;
 
-	int file_fd = open (filename, O_RDONLY);
-	if (file_fd > -1) {
-		size_t total_sent = 0;
+	const u8 retval = http_response_send_file_pipe (
+		http_receive, file_fd, NULL, http_response_pipe_whole_file, &total_sent
+	);
 
-		retval = http_response_send_file_pipe (
-			http_receive, file_fd, NULL, http_response_pipe_whole_file, &total_sent
-		);
+	http_response_sent_bytes (http_receive, total_sent);
 
-		http_response_sent_bytes (http_receive, total_sent);
-
-		if (!retval) http_response_body_sent (http_receive, total_sent, expected);
-
-		(void) close (file_fd);
-	}
-
-	else {
-		cerver_log_error (
-			"http_response_send_file () - Failed to open %s",
-			filename
-		);
-	}
+	if (!retval) http_response_body_sent (http_receive, total_sent, expected);
 
 	return retval;
 
 }
 
-u8 http_response_send_file_internal (
+static u8 http_response_send_file_opened (
 	const HttpReceive *http_receive,
 	const CerverHttpStatus status,
-	const char *filename,
-	struct stat *filestatus
+	const char *filename, const int file_fd,
+	const struct stat *filestatus
 ) {
 
 	u8 retval = 1;
@@ -2938,13 +2951,33 @@ u8 http_response_send_file_internal (
 		HTTP_RESPONSE_SEND_OPTION_HEADER_ONLY
 	)) {
 		retval = http_response_send_file_actual (
-			http_receive, filename, (size_t) filestatus->st_size
+			http_receive, file_fd, (size_t) filestatus->st_size
 		);
 	}
 
 	// a written response goes back to the cache of its thread, the other one to its pool
 	if (written) http_response_delete (written);
 	else http_response_return (response);
+
+	return retval;
+
+}
+
+u8 http_response_send_file_internal (
+	const HttpReceive *http_receive,
+	const CerverHttpStatus status,
+	const char *filename,
+	struct stat *filestatus
+) {
+
+	u8 retval = 1;
+
+	const int file_fd = http_response_file_open (filename, filestatus);
+	if (file_fd > -1) {
+		retval = http_response_send_file_opened (http_receive, status, filename, file_fd, filestatus);
+
+		(void) close (file_fd);
+	}
 
 	return retval;
 
@@ -3135,38 +3168,23 @@ static void http_response_add_video_whole_headers (
 
 // pipes the bytes of the range after the header was sent
 static u8 http_response_handle_video_pipe (
-	const HttpReceive *http_receive,
-	const char *filename,
+	const HttpReceive *http_receive, const int video_fd,
 	CerverHttpBytesRange *bytes_range
 ) {
 
-	u8 retval = 1;
+	size_t total_sent = 0;
+	const u8 retval = http_response_send_file_pipe (
+		http_receive, video_fd,
+		&bytes_range->start, (size_t) bytes_range->chunk_size,
+		&total_sent
+	);
 
-	int video_fd = open (filename, O_RDONLY);
-	if (video_fd > -1) {
-		size_t total_sent = 0;
-		retval = http_response_send_file_pipe (
-			http_receive, video_fd,
-			&bytes_range->start, (size_t) bytes_range->chunk_size,
-			&total_sent
-		);
+	// the header was already added to the stats
+	http_response_sent_bytes (http_receive, total_sent);
 
-		// the header was already added to the stats
-		http_response_sent_bytes (http_receive, total_sent);
-
-		if (!retval) {
-			http_response_body_sent (
-				http_receive, total_sent, (size_t) bytes_range->chunk_size
-			);
-		}
-
-		(void) close (video_fd);
-	}
-
-	else {
-		cerver_log_error (
-			"http_response_handle_video () - Failed to open %s",
-			filename
+	if (!retval) {
+		http_response_body_sent (
+			http_receive, total_sent, (size_t) bytes_range->chunk_size
 		);
 	}
 
@@ -3177,7 +3195,7 @@ static u8 http_response_handle_video_pipe (
 // a 206 with the range, or a 200 with the whole video
 static u8 http_response_handle_video_internal (
 	const HttpReceive *http_receive,
-	const char *filename,
+	const char *filename, const int video_fd,
 	CerverHttpBytesRange *bytes_range,
 	const CerverHttpStatus status
 ) {
@@ -3199,9 +3217,9 @@ static u8 http_response_handle_video_internal (
 			response->header, response->header_len, NULL, 0,
 			HTTP_RESPONSE_SEND_OPTION_HEADER_ONLY
 		)) {
-			// an empty video has no bytes to pipe
-			retval = bytes_range->chunk_size ?
-				http_response_handle_video_pipe (http_receive, filename, bytes_range) : 0;
+			// an empty video has no bytes to pipe, and a HEAD request only receives the header
+			retval = (bytes_range->chunk_size && !http_response_is_head (http_receive)) ?
+				http_response_handle_video_pipe (http_receive, video_fd, bytes_range) : 0;
 		}
 
 		http_response_return (response);
@@ -3247,9 +3265,11 @@ static u8 http_response_handle_video_unsatisfiable (
 static void http_response_video_range_open (CerverHttpBytesRange *bytes_range) {
 
 	const long last = bytes_range->file_size - 1;
-	const long end = bytes_range->start + HTTP_RESPONSE_VIDEO_CHUNK_SIZE - 1;
 
-	bytes_range->end = (end < last) ? end : last;
+	// a start after the end of the video is answered with 416, it can be the biggest number
+	const bool cut = (bytes_range->start <= last) && ((last - bytes_range->start) >= HTTP_RESPONSE_VIDEO_CHUNK_SIZE);
+
+	bytes_range->end = cut ? (bytes_range->start + HTTP_RESPONSE_VIDEO_CHUNK_SIZE - 1) : last;
 
 }
 
@@ -3305,19 +3325,19 @@ static void http_response_video_range_resolve (CerverHttpBytesRange *bytes_range
 // and one that starts after its end with 416 (it sent a 206 for everything)
 static u8 http_response_handle_video_answer (
 	const HttpReceive *http_receive,
-	const char *filename,
+	const char *filename, const int video_fd,
 	CerverHttpBytesRange *bytes_range
 ) {
 
 	u8 retval = 1;
 
 	if (bytes_range->type == HTTP_RANGE_TYPE_NONE) {
-		retval = http_response_handle_video_internal (http_receive, filename, bytes_range, HTTP_STATUS_OK);
+		retval = http_response_handle_video_internal (http_receive, filename, video_fd, bytes_range, HTTP_STATUS_OK);
 	}
 
 	else if (bytes_range->start < bytes_range->file_size) {
 		retval = http_response_handle_video_internal (
-			http_receive, filename, bytes_range, HTTP_STATUS_PARTIAL_CONTENT
+			http_receive, filename, video_fd, bytes_range, HTTP_STATUS_PARTIAL_CONTENT
 		);
 	}
 
@@ -3347,9 +3367,9 @@ u8 http_response_handle_video (
 
 	u8 retval = 1;
 
-	// check that video exists
 	struct stat filestats = CERVER_ZERO_INITIALIZER;
-	if (!stat (filename, &filestats)) {
+	const int video_fd = http_response_file_open (filename, &filestats);
+	if (video_fd > -1) {
 		CerverHttpBytesRange bytes_range = {
 			.file_size = filestats.st_size,
 			.type = HTTP_RANGE_TYPE_NONE,
@@ -3357,19 +3377,17 @@ u8 http_response_handle_video (
 			.chunk_size = 0
 		};
 
-		(void) http_request_get_bytes_range (http_receive->request, &bytes_range);
+		// RFC 9110: only a GET has a range
+		if (!http_response_is_head (http_receive)) {
+			(void) http_request_get_bytes_range (http_receive->request, &bytes_range);
+		}
 
 		http_response_video_range_check (&bytes_range);
 		http_response_video_range_resolve (&bytes_range);
 
-		retval = http_response_handle_video_answer (http_receive, filename, &bytes_range);
-	}
+		retval = http_response_handle_video_answer (http_receive, filename, video_fd, &bytes_range);
 
-	else {
-		cerver_log_error (
-			"http_response_handle_video () - Video %s not found!",
-			filename
-		);
+		(void) close (video_fd);
 	}
 
 	return retval;

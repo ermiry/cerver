@@ -48,6 +48,7 @@
 #include "cerver/http/headers/fields.h"
 #include "cerver/http/parser/body.h"
 #include "cerver/http/parser/head.h"
+#include "cerver/http/parser/internal.h"
 #include "cerver/http/parser/parser.h"
 #include "cerver/http/requests/method.h"
 #include "cerver/http/requests/multipart.h"
@@ -1080,14 +1081,20 @@ static KeyValuePair *cerver_http_query_pairs_decoded (
 }
 
 // parses the query of the request into its query params
-static void http_receive_parse_query (HttpRequest *request) {
+// returns 0 on success, 1 if they could not be allocated
+static u8 http_receive_parse_query (HttpRequest *request) {
 
 	request->query_pairs = cerver_http_query_pairs_decoded (request, request->query, &request->n_query_pairs);
+
+	return request->query_pairs ? 0 : 1;
 
 }
 
 // a x-www-form-urlencoded body is parsed into the request's body values
-static void http_receive_parse_body_values (HttpRequest *request) {
+// returns 0 on success, 1 if they could not be allocated
+static u8 http_receive_parse_body_values (HttpRequest *request) {
+
+	u8 retval = 0;
 
 	const String *content_type = request->headers[HTTP_HEADER_CONTENT_TYPE];
 	if (
@@ -1095,7 +1102,18 @@ static void http_receive_parse_body_values (HttpRequest *request) {
 		&& !strncmp (form_urlencoded_value, content_type->str, form_urlencoded_value_len)
 	) {
 		request->body_pairs = cerver_http_query_pairs_decoded (request, request->body, &request->n_body_pairs);
+		if (!request->body_pairs) retval = 1;
 	}
+
+	return retval;
+
+}
+
+// returns 0 when the request has all the values of its query and its body
+static u8 http_receive_parse_values (HttpRequest *request) {
+
+	return (request->query && http_receive_parse_query (request))
+		|| (request->body && http_receive_parse_body_values (request));
 
 }
 
@@ -1179,9 +1197,14 @@ static void http_receive_handle_match (
 	const HttpEndpoint *endpoint
 ) {
 
-	if (request->query) http_receive_parse_query (request);
+	// the handler never gets a request without some of its values
+	if (http_receive_parse_values (request)) {
+		// its files are removed with it, no handler got them
+		request->keep_files = false;
 
-	if (request->body) http_receive_parse_body_values (request);
+		(void) http_response_send (server_error, http_receive);
+		return;
+	}
 
 	switch (endpoint->resolved.modifier) {
 		case HTTP_ROUTE_MODIFIER_WEB_SOCKET:
@@ -2404,10 +2427,13 @@ static void http_receive_handle_serve_file (HttpReceive *http_receive) {
 	if (found) {
 		http_receive->served_file = http_receive->request->url->str;
 
-		(void) http_response_send_file_internal (
+		const u8 errors = http_response_send_file_internal (
 			http_receive, HTTP_STATUS_OK,
 			real_filename, &filestatus
 		);
+
+		// nothing was sent, like when the file can not be opened
+		if (errors && !http_receive->responded) (void) http_response_send (server_error, http_receive);
 	}
 
 	else {
@@ -2841,7 +2867,13 @@ bool http_receive_keeps_connection (HttpReceive *http_receive) {
 // the request of an event loop is not handled in the parse: its loop answers it or gives it to the pool
 // one request is handled at a time: the parse stops here, and the owner of the connection
 // starts the next request (a pipelined one in the same buffer) once this one was answered
+// returns 0 on success, 1 if the request was rejected
 static int http_receive_handle_message_completed (HttpReceive *http_receive) {
+
+	// a multi-part body without its last boundary is not complete
+	if (http_receive->mpart_parser && http_multipart_is_cut (http_receive->mpart_parser)) {
+		return http_receive_reject (http_receive, bad_request_error, HTTP_RECEIVE_STATUS_PARSER_ERROR);
+	}
 
 	http_receive->receive_status = HTTP_RECEIVE_STATUS_COMPLETED;
 	http_receive->stage = HTTP_STAGE_HANDLER;
@@ -3147,7 +3179,8 @@ static HttpReceiveParse http_receive_parse_body (
 			case CERVER_HTTP_PARSER_RESULT_MORE: return HTTP_RECEIVE_PARSE_MORE;
 
 			case CERVER_HTTP_PARSER_RESULT_COMPLETE:
-				(void) http_receive_handle_message_completed (http_receive);
+				if (http_receive_handle_message_completed (http_receive)) return HTTP_RECEIVE_PARSE_ERROR;
+
 				return parser->upgrade ? HTTP_RECEIVE_PARSE_UPGRADE : HTTP_RECEIVE_PARSE_PAUSED;
 
 			default:
@@ -3198,9 +3231,8 @@ HttpReceiveParse http_receive_head_given (HttpReceive *http_receive, const bool 
 	HttpReceiveParse result = http_receive_head_read (http_receive);
 
 	if ((result == HTTP_RECEIVE_PARSE_MORE) && ended) {
-		(void) http_receive_handle_message_completed (http_receive);
-
-		result = HTTP_RECEIVE_PARSE_PAUSED;
+		result = http_receive_handle_message_completed (http_receive) ?
+			HTTP_RECEIVE_PARSE_ERROR : HTTP_RECEIVE_PARSE_PAUSED;
 	}
 
 	return result;
@@ -3217,9 +3249,8 @@ HttpReceiveParse http_receive_body_given (
 
 	if (!ended) return HTTP_RECEIVE_PARSE_MORE;
 
-	(void) http_receive_handle_message_completed (http_receive);
-
-	return HTTP_RECEIVE_PARSE_PAUSED;
+	return http_receive_handle_message_completed (http_receive) ?
+		HTTP_RECEIVE_PARSE_ERROR : HTTP_RECEIVE_PARSE_PAUSED;
 
 }
 

@@ -9,6 +9,7 @@
 #include <netinet/in.h>
 #include <poll.h>
 #include <pthread.h>
+#include <sys/prctl.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -100,6 +101,17 @@
 #define TEST_RECEIVE_PRIVATE_FILE			TEST_RECEIVE_PRIVATE_PATH "/report.txt"
 
 #define TEST_RECEIVE_DIRECTORY_MODE			0755
+
+// the user that handles a request whose file can not be opened: root opens any file
+#define TEST_RECEIVE_OTHER_USER				65534
+
+#define TEST_RECEIVE_REUSED_PATH			TEST_RECEIVE_ROOT_PATH "/reused"
+#define TEST_RECEIVE_VIDEO_FILE				TEST_RECEIVE_ROOT_PATH "/video.webm"
+#define TEST_RECEIVE_SOCKET_FILE			TEST_RECEIVE_ROOT_PATH "/socket.webm"
+#define TEST_RECEIVE_FIFO_FILE				TEST_RECEIVE_ROOT_PATH "/fifo.webm"
+
+// the seconds that a test has to open a pipe that nobody writes
+#define TEST_RECEIVE_FIFO_TIMEOUT			10
 
 #define TEST_RECEIVE_ROUTE_TOKENS			(HTTP_TREE_DEFAULT_MAX_PARAMS + 4)
 
@@ -625,6 +637,52 @@ static void test_receive_upload_handler (CerverHttpContext *context) {
 
 }
 
+static void test_receive_write_file (const char *filename, const char *content);
+
+// POST /test/print, prints the parts with the two functions
+static void test_receive_print_handler (CerverHttpContext *context) {
+
+	http_request_multi_parts_print (context->request);
+	http_request_multi_parts_files_print (context->request);
+
+	test_receive_upload_handler (context);
+
+}
+
+// POST /test/reuse, the path of the file that was moved is taken by another one before the request ends
+static void test_receive_reuse_handler (CerverHttpContext *context) {
+
+	const CerverHttpPart *part = cerver_http_request_part_next (context, NULL);
+	test_check_ptr (part);
+
+	test_check_unsigned_eq (cerver_http_part_move_file (part, TEST_RECEIVE_REUSED_PATH), 0, NULL);
+
+	test_receive_write_file (cerver_http_part_saved_filename (part).data, "another");
+
+	test_receive_upload_handler (context);
+
+}
+
+// the path that the handlers of /test/file and /test/video send, and what they returned
+static const char *sent_path = NULL;
+static u8 sent_result = 0;
+
+static void test_receive_file_handler (CerverHttpContext *context) {
+
+	sent_result = cerver_http_response_send_file (context, sent_path);
+	if (sent_result) (void) cerver_http_response_send_common (context, CERVER_HTTP_COMMON_RESPONSE_NOT_FOUND);
+
+}
+
+static void test_receive_video_handler (CerverHttpContext *context) {
+
+	sent_result = cerver_http_response_send_video (context, sent_path);
+	if (sent_result) (void) cerver_http_response_send_common (context, CERVER_HTTP_COMMON_RESPONSE_NOT_FOUND);
+
+}
+
+static void test_receive_empty_part_handler (CerverHttpContext *context);
+
 // the authentication runs before the body is received
 static unsigned int test_receive_authentication_handler (CerverHttpContext *context) {
 
@@ -818,6 +876,16 @@ static Cerver *test_receive_cerver_create (void) {
 
 	HttpEndpoint *upload = test_receive_test_endpoint (test, "upload", test_receive_upload_handler);
 	cerver_http_endpoint_set_modifier (upload, HTTP_ROUTE_MODIFIER_MULTI_PART);
+
+	HttpEndpoint *print = test_receive_test_endpoint (test, "print", test_receive_print_handler);
+	cerver_http_endpoint_set_modifier (print, HTTP_ROUTE_MODIFIER_MULTI_PART);
+
+	HttpEndpoint *reuse = test_receive_test_endpoint (test, "reuse", test_receive_reuse_handler);
+	cerver_http_endpoint_set_modifier (reuse, HTTP_ROUTE_MODIFIER_MULTI_PART);
+
+	test_check_ptr (cerver_http_group_get (test, "empty", test_receive_empty_part_handler));
+	test_check_ptr (cerver_http_group_get (test, "file", test_receive_file_handler));
+	test_check_ptr (cerver_http_group_get (test, "video", test_receive_video_handler));
 
 	// the same upload, with the limits of its endpoint
 	HttpEndpoint *parts = test_receive_test_endpoint (test, "parts", test_receive_upload_handler);
@@ -1581,6 +1649,145 @@ static void test_receive_whole_case (
 
 	current_case = name;
 	test_receive_feed_whole (cerver, request, strlen (request));
+
+}
+
+#define TEST_RECEIVE_PART_REQUEST_SIZE		(1 << 12)
+
+#define TEST_RECEIVE_PART_FILE				\
+	"--part\r\nContent-Disposition: form-data; name=\"first\"; filename=\"a.txt\"\r\n\r\ncontent"
+
+static const char *part_type = { "multipart/form-data; boundary=part" };
+
+static void test_receive_part_case (
+	Cerver *cerver, const char *name, const char *path,
+	const char *content_type, const char *body, const char *status
+) {
+
+	char request[TEST_RECEIVE_PART_REQUEST_SIZE];
+	(void) snprintf (
+		request, TEST_RECEIVE_PART_REQUEST_SIZE,
+		"POST %s HTTP/1.1\r\nHost: localhost:8080\r\nContent-Type: %s\r\nContent-Length: %zu\r\n\r\n%s",
+		path, content_type, strlen (body), body
+	);
+
+	test_receive_whole_case (cerver, name, request);
+
+	test_receive_expect (test_receive_status_is (status));
+	test_receive_expect (test_receive_count_responses () == 1);
+
+}
+
+// a file and a value without a name, or with an empty one, that are printed
+static void test_receive_parts_without_name (Cerver *cerver) {
+
+	test_receive_part_case (
+		cerver, "parts without a name", "/test/print", part_type,
+		"--part\r\nContent-Disposition: form-data; filename=\"a.txt\"\r\n\r\ncontent\r\n"
+		"--part\r\nContent-Disposition: form-data; other=\"value\"\r\n\r\nvalue\r\n"
+		"--part\r\nContent-Disposition: form-data; name=\"\"\r\n\r\nvalue\r\n"
+		"--part\r\nContent-Type: text/plain\r\n\r\nvalue\r\n"
+		"--part--\r\n", "200"
+	);
+
+	test_receive_expect (observed.n_handled == 1);
+	test_receive_expect (observed.n_parts == 4);
+	test_receive_expect (test_receive_uploads_count () == 0);
+
+}
+
+// a body that was cut never gets to its handler, and its files are not kept
+static void test_receive_part_cut_check (void) {
+
+	test_receive_expect (test_receive_status_is ("400"));
+	test_receive_expect (observed.n_handled == 0);
+	test_receive_expect (result.status == HTTP_RECEIVE_STATUS_PARSER_ERROR);
+	test_receive_expect (test_receive_uploads_count () == 0);
+
+}
+
+static void test_receive_parts_last_boundary (Cerver *cerver) {
+
+	static const char *cut_bodies[] = {
+		"--part\r\n", "--part\r\nContent-Disposition: form-data; name=\"value\"\r\n\r\n",
+		TEST_RECEIVE_PART_FILE, TEST_RECEIVE_PART_FILE "\r\n", TEST_RECEIVE_PART_FILE "\r\n--par",
+		TEST_RECEIVE_PART_FILE "\r\n--part", TEST_RECEIVE_PART_FILE "\r\n--part-", TEST_RECEIVE_PART_FILE "\r\n--part\r\n"
+	};
+
+	for (size_t index = 0; index < (sizeof (cut_bodies) / sizeof (cut_bodies[0])); index++) {
+		test_receive_part_case (
+			cerver, "a multi-part body that was cut", "/test/upload", part_type, cut_bodies[index], "400"
+		);
+		test_receive_part_cut_check ();
+
+		// the end of a chunked body is known with its last chunk
+		char request[TEST_RECEIVE_PART_REQUEST_SIZE];
+		const int length = snprintf (
+			request, TEST_RECEIVE_PART_REQUEST_SIZE,
+			"POST /test/upload HTTP/1.1\r\nHost: localhost:8080\r\nContent-Type: %s\r\n"
+			"Transfer-Encoding: chunked\r\n\r\n%zX\r\n%s\r\n0\r\n\r\n",
+			part_type, strlen (cut_bodies[index]), cut_bodies[index]
+		);
+
+		current_case = "a chunked multi-part body that was cut";
+		test_receive_feed_bytes (cerver, request, (size_t) length);
+		test_receive_part_cut_check ();
+	}
+
+	// the line break of the last boundary and what follows it are optional
+	static const char *whole_bodies[] = {
+		TEST_RECEIVE_PART_FILE "\r\n--part--", TEST_RECEIVE_PART_FILE "\r\n--part--\r\n",
+		TEST_RECEIVE_PART_FILE "\r\n--part--\r\nthe epilogue\r\n--part"
+	};
+
+	for (size_t index = 0; index < (sizeof (whole_bodies) / sizeof (whole_bodies[0])); index++) {
+		test_receive_part_case (
+			cerver, "a whole multi-part body", "/test/upload", part_type, whole_bodies[index], "200"
+		);
+		test_receive_expect (observed.n_handled == 1);
+		test_receive_expect (observed.n_files == 1);
+	}
+
+}
+
+// the type without its params, or with spaces before them, is also the one of a multi-part request
+static void test_receive_parts_types (Cerver *cerver) {
+
+	static const char *whole = { TEST_RECEIVE_PART_FILE "\r\n--part--\r\n" };
+	static const char *without_boundary[] = {
+		"multipart/form-data", "Multipart/Form-Data", "multipart/form-data;", "multipart/form-data ; charset=utf-8"
+	};
+
+	for (size_t index = 0; index < (sizeof (without_boundary) / sizeof (without_boundary[0])); index++) {
+		test_receive_part_case (
+			cerver, "a type without a boundary", "/test/upload", without_boundary[index], whole, "400"
+		);
+		test_receive_expect (observed.n_handled == 0);
+	}
+
+	test_receive_part_case (
+		cerver, "a type with spaces", "/test/upload", "Multipart/Form-Data \t; Boundary=part", whole, "200"
+	);
+	test_receive_expect (observed.n_files == 1);
+
+	// another type that starts like it has a body, not parts
+	test_receive_part_case (cerver, "another type", "/test/upload", "multipart/form-data-other", whole, "200");
+	test_receive_expect (observed.n_parts == 0);
+
+}
+
+// the file that took the path of a moved one is not removed when the request ends
+static void test_receive_parts_reused_path (Cerver *cerver) {
+
+	test_receive_part_case (
+		cerver, "the path of a moved file", "/test/reuse", part_type, TEST_RECEIVE_PART_FILE "\r\n--part--\r\n", "200"
+	);
+
+	test_receive_expect (test_receive_uploads_count () == 1);
+	test_receive_expect (!access (TEST_RECEIVE_REUSED_PATH, F_OK));
+
+	(void) unlink (observed.files[0].saved_filename);
+	(void) unlink (TEST_RECEIVE_REUSED_PATH);
 
 }
 
@@ -2499,6 +2706,109 @@ static Cerver *test_receive_static_cerver_create (
 
 }
 
+// a static file that exists but that can not be opened is answered once, with 500
+static void test_receive_static_unreadable (Cerver *cerver) {
+
+	test_check_int_eq (chmod (TEST_RECEIVE_PUBLIC_FILE, 0), 0, NULL);
+
+	const uid_t user = geteuid ();
+	if (!user) test_check_int_eq (seteuid (TEST_RECEIVE_OTHER_USER), 0, NULL);
+
+	test_receive_static_case (cerver, "a static file that can not be opened", public_file_url, NULL, "500");
+	test_receive_expect (test_receive_count_responses () == 1);
+
+	if (!user) {
+		test_check_int_eq (seteuid (user), 0, NULL);
+
+		// the change of user leaves the process as one that others can not trace, and the check of the leaks traces it
+		test_check_int_eq (prctl (PR_SET_DUMPABLE, 1), 0, NULL);
+	}
+
+	test_check_int_eq (chmod (TEST_RECEIVE_PUBLIC_FILE, S_IRUSR | S_IWUSR), 0, NULL);
+
+}
+
+static const char *video_file_content = { "0123456789" };
+
+static bool test_receive_has_header (const char *header);
+
+static void test_receive_sent_case (
+	Cerver *cerver, const char *method, const char *url, const char *headers,
+	const char *path, const char *status, const char *body
+) {
+
+	char request[TEST_RECEIVE_BEARER_REQUEST_SIZE];
+	(void) snprintf (
+		request, TEST_RECEIVE_BEARER_REQUEST_SIZE,
+		"%s %s HTTP/1.1\r\nHost: localhost:8080\r\n%s\r\n", method, url, headers
+	);
+
+	sent_path = path;
+	test_receive_whole_case (cerver, path, request);
+
+	test_receive_expect (test_receive_status_is (status));
+	test_receive_expect (test_receive_count_responses () == 1);
+
+	if (body) {
+		const char *end = strstr (result.response, "\r\n\r\n");
+		test_receive_expect (end && !strcmp (end + strlen ("\r\n\r\n"), body));
+	}
+
+}
+
+// a file that can not be sent never gets a 200, and a HEAD never gets a body
+static void test_receive_sent_files (Cerver *cerver) {
+
+	(void) unlink (TEST_RECEIVE_SOCKET_FILE);
+	(void) unlink (TEST_RECEIVE_FIFO_FILE);
+
+	test_receive_write_file (TEST_RECEIVE_VIDEO_FILE, video_file_content);
+
+	// it exists and it can not be opened, also by root
+	test_check_int_eq (mknod (TEST_RECEIVE_SOCKET_FILE, S_IFSOCK | S_IRUSR | S_IWUSR, 0), 0, NULL);
+
+	// without a writer, to open it would block
+	test_check_int_eq (mkfifo (TEST_RECEIVE_FIFO_FILE, S_IRUSR | S_IWUSR), 0, NULL);
+
+	static const char *unsent[] = {
+		TEST_RECEIVE_UPLOADS_PATH, TEST_RECEIVE_SOCKET_FILE, TEST_RECEIVE_FIFO_FILE, TEST_RECEIVE_ROOT_PATH "/nothing"
+	};
+
+	static const char *urls[] = { "/test/file", "/test/video" };
+	for (size_t url = 0; url < (sizeof (urls) / sizeof (urls[0])); url++) {
+		test_receive_sent_case (cerver, "GET", urls[url], "", TEST_RECEIVE_VIDEO_FILE, "200", video_file_content);
+		test_receive_expect (sent_result == 0);
+
+		test_receive_sent_case (cerver, "HEAD", urls[url], "", TEST_RECEIVE_VIDEO_FILE, "200", "");
+		test_receive_expect (sent_result == 0);
+		test_receive_expect (test_receive_has_header ("Content-Length: 10\r\n"));
+
+		// a test that blocks fails
+		(void) alarm (TEST_RECEIVE_FIFO_TIMEOUT * test_time_scale ());
+		for (size_t index = 0; index < (sizeof (unsent) / sizeof (unsent[0])); index++) {
+			test_receive_sent_case (cerver, "GET", urls[url], "", unsent[index], "404", NULL);
+			test_receive_expect (sent_result == 1);
+		}
+		(void) alarm (0);
+	}
+
+	test_receive_sent_case (cerver, "GET", "/test/video", "Range: bytes=2-4\r\n", TEST_RECEIVE_VIDEO_FILE, "206", "234");
+	test_receive_sent_case (cerver, "HEAD", "/test/video", "Range: bytes=2-4\r\n", TEST_RECEIVE_VIDEO_FILE, "200", "");
+	test_receive_expect (test_receive_has_header ("Content-Length: 10\r\n"));
+
+	// the biggest start and the last byte
+	test_receive_sent_case (
+		cerver, "GET", "/test/video", "Range: bytes=9223372036854775807-\r\n", TEST_RECEIVE_VIDEO_FILE, "416", NULL
+	);
+	test_receive_sent_case (cerver, "GET", "/test/video", "Range: bytes=10-\r\n", TEST_RECEIVE_VIDEO_FILE, "416", NULL);
+	test_receive_sent_case (cerver, "GET", "/test/video", "Range: bytes=9-\r\n", TEST_RECEIVE_VIDEO_FILE, "206", "9");
+
+	(void) unlink (TEST_RECEIVE_VIDEO_FILE);
+	(void) unlink (TEST_RECEIVE_SOCKET_FILE);
+	(void) unlink (TEST_RECEIVE_FIFO_FILE);
+
+}
+
 // the files of a static path with a custom authentication
 static void test_receive_static_custom_authentication (void) {
 
@@ -2516,6 +2826,8 @@ static void test_receive_static_custom_authentication (void) {
 
 	test_receive_static_case (cerver, "a public file next to a private path", public_file_url, NULL, "200");
 	test_receive_expect (strstr (result.response, public_file_content) != NULL);
+
+	test_receive_static_unreadable (cerver);
 
 	// a missing file is answered like a protected one, its existence is not told
 	test_receive_static_case (cerver, "a missing file without authentication", missing_file_url, NULL, "401");
@@ -5650,6 +5962,76 @@ static void test_receive_kept_response (const int client_fd, const char *status)
 
 }
 
+static const char *empty_part_request = { "GET /test/empty HTTP/1.1\r\nHost: localhost:8080\r\n\r\n" };
+
+static const char *empty_part_piece = { "a piece" };
+
+// the loop sends everything that it was given
+static void test_receive_loop_steps (void) {
+
+	for (unsigned int steps = 0; steps < TEST_RECEIVE_LOOP_STEPS; steps++) (void) event_loop_step (receive_loop, 0);
+
+}
+
+// GET /test/empty, its job is not in the loop: a part without bytes comes when all the others left, and the
+// handler goes on for longer than the time that its response has to be sent
+static void test_receive_empty_part_handler (CerverHttpContext *context) {
+
+	HttpConnection *connection = context->connection;
+
+	test_check_unsigned_eq (cerver_http_response_stream_begin (context), 0, NULL);
+	test_check_unsigned_eq (cerver_http_response_stream_write (context, empty_part_piece, strlen (empty_part_piece)), 0, NULL);
+
+	test_receive_loop_steps ();
+	test_check_ptr_eq (connection->output_head, NULL);
+
+	const u64 deadline = connection->deadline;
+
+	const int file = open ("/dev/null", O_RDONLY);
+	test_check_int_ne (file, -1);
+
+	int error = 0;
+	test_check_unsigned_eq (http_connection_send_file (connection, file, 0, 0, &error), 0, NULL);
+	(void) close (file);
+
+	test_receive_loop_steps ();
+	test_check_ptr_eq (connection->output_head, NULL);
+
+	// nothing waits to be sent: the connection has the time that it had
+	test_receive_expect (connection->deadline == deadline);
+
+	manual_clock += (2 * connection->send_timeout);
+	test_receive_loop_steps ();
+
+	test_receive_expect (!cerver_http_response_stream_end (context));
+
+}
+
+static void test_receive_loop_empty_part (Cerver *cerver) {
+
+	current_case = "loop: a part without bytes after the others left";
+	current_mode = "whole";
+
+	test_receive_kept_start (cerver, 1);
+
+	int server_fd = -1;
+	const int client_fd = test_receive_manual_connect (empty_part_request, &server_fd);
+
+	test_receive_manual_work (0);
+
+	test_receive_kept_response (client_fd, "200");
+	test_receive_expect (strstr (result.response, empty_part_piece) != NULL);
+
+	// it ended with its last chunk, and the connection is kept for the next request
+	test_receive_loop_step_until (test_receive_loop_idle_count, 1);
+
+	(void) close (client_fd);
+	test_receive_loop_step_until (test_receive_loop_connections_count, 0);
+
+	test_receive_kept_end (cerver);
+
+}
+
 // the cerver closed its side of the connection, and it sent nothing before that
 static void test_receive_kept_expect_closed (const int client_fd) {
 
@@ -7414,6 +7796,7 @@ static void test_receive_loop_kept (Cerver *cerver) {
 	test_receive_loop_kept_authorized (cerver);
 	test_receive_loop_kept_failed (cerver);
 	test_receive_loop_kept_no_place (cerver);
+	test_receive_loop_empty_part (cerver);
 
 }
 
@@ -8081,6 +8464,12 @@ void http_tests_receive (void) {
 	Cerver *cerver = test_receive_cerver_create ();
 
 	test_receive_splits (cerver);
+
+	test_receive_parts_without_name (cerver);
+	test_receive_parts_last_boundary (cerver);
+	test_receive_parts_types (cerver);
+	test_receive_parts_reused_path (cerver);
+	test_receive_sent_files (cerver);
 
 	test_receive_rejected_authentication (cerver);
 	test_receive_bad_requests (cerver);

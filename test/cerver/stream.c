@@ -5,6 +5,7 @@
 #include <time.h>
 
 #include <arpa/inet.h>
+#include <fcntl.h>
 #include <netinet/in.h>
 #include <poll.h>
 #include <pthread.h>
@@ -21,6 +22,8 @@
 #include <cerver/core/end.h>
 #include <cerver/core/handler.h>
 #include <cerver/core/start.h>
+#include <cerver/files/cerver.h>
+#include <cerver/files/send.h>
 #include <cerver/handler/events.h>
 #include <cerver/handler/handler.h>
 #include <cerver/packets/packets.h>
@@ -32,6 +35,7 @@
 // - the packets behind a disconnect are not handled, with POLL and THREADS
 // - the failed auth event of a connection that was dropped has no connection
 // - the packets behind the close of one of the connections of an admin are not handled
+// - only a cerver with a files cerver as its data handles the requests for files
 
 #define STREAM_ADDRESS				"127.0.0.1"
 #define STREAM_PORT_BASE			7400
@@ -53,6 +57,32 @@
 #define STREAM_REPLY_WAIT_MS		8000
 #define STREAM_PACKETS				8
 #define STREAM_ROUNDS				8
+
+#define STREAM_FILE_PATH			"/tmp"
+#define STREAM_FILE_NAME_SIZE		(1 << 6)
+#define STREAM_FILE_MODE			0644
+
+// the file of this process: more than one can run in the same system
+static char stream_file_name[STREAM_FILE_NAME_SIZE] = { 0 };
+static char stream_file[STREAM_FILE_NAME_SIZE] = { 0 };
+
+// the data of the cerver: none, one of the application, or its own files cerver
+typedef enum StreamFilesData {
+
+	STREAM_FILES_DATA_NONE = 0,
+	STREAM_FILES_DATA_APP = 1,
+	STREAM_FILES_DATA_OWN = 2
+
+} StreamFilesData;
+
+// who sends the request
+typedef enum StreamFilesAccess {
+
+	STREAM_FILES_ACCESS_NONE = 0,
+	STREAM_FILES_ACCESS_AUTH = 1,
+	STREAM_FILES_ACCESS_ADMIN = 2
+
+} StreamFilesAccess;
 
 typedef struct StreamCerver {
 
@@ -258,6 +288,19 @@ static void stream_add_token (
 
 }
 
+static void stream_add_file (StreamBuffer *buffer, const u32 request_type) {
+
+	Packet *packet = file_header_packet_create (request_type, stream_file_name, 0);
+	test_check_ptr (packet);
+	test_check ((buffer->length + packet->packet_size) <= STREAM_BUFFER_SIZE, "the buffer is full");
+
+	(void) memcpy (buffer->bytes + buffer->length, packet->packet, packet->packet_size);
+	buffer->length += packet->packet_size;
+
+	packet_delete (packet);
+
+}
+
 static void stream_send (const int fd, const StreamBuffer *buffer) {
 
 	test_check_int_eq ((int) send (fd, buffer->bytes, buffer->length, MSG_NOSIGNAL), (int) buffer->length, NULL);
@@ -342,11 +385,14 @@ static void stream_disconnect (
 		test_wait_counter (&stream_app_packets, 1, TEST_WAIT_SECONDS), 1, "the other client was not handled"
 	);
 
+	test_check_unsigned_eq (
+		test_wait_counter (&stream_events[CERVER_EVENT_CLIENT_DISCONNECTED], STREAM_ROUNDS, TEST_WAIT_SECONDS),
+		STREAM_ROUNDS, NULL
+	);
+
 	(void) close (other);
 
 	stream_cerver_stop (&stream);
-
-	test_check_unsigned_eq (stream_events[CERVER_EVENT_CLIENT_DISCONNECTED], STREAM_ROUNDS, NULL);
 
 }
 
@@ -516,9 +562,180 @@ static void test_stream_admin_close (void) {
 
 }
 
+static void stream_file_create (void) {
+
+	const int fd = open (stream_file, O_CREAT | O_WRONLY | O_TRUNC, STREAM_FILE_MODE);
+	test_check (fd > -1, "the file was not created");
+	test_check_int_eq ((int) write (fd, STREAM_NAME, strlen (STREAM_NAME)), (int) strlen (STREAM_NAME), NULL);
+	(void) close (fd);
+
+}
+
+static void stream_files_data_set (Cerver *cerver, const StreamFilesData data) {
+
+	switch (data) {
+		case STREAM_FILES_DATA_APP: {
+			void *app_data = calloc (1, sizeof (FileCerver));
+			test_check_ptr (app_data);
+			cerver_set_cerver_data (cerver, app_data, free);
+		} break;
+
+		case STREAM_FILES_DATA_OWN: {
+			FileCerver *file_cerver = file_cerver_create (cerver);
+			test_check_ptr (file_cerver);
+			test_check_unsigned_eq (file_cerver_add_path (file_cerver, STREAM_FILE_PATH), 0, NULL);
+			cerver_set_cerver_data (cerver, file_cerver, file_cerver_delete);
+		} break;
+
+		default: break;
+	}
+
+}
+
+static Cerver *stream_files_cerver_create (
+	const u16 port, const CerverHandlerType handler_type, const StreamFilesAccess access
+) {
+
+	if (access == STREAM_FILES_ACCESS_ADMIN) return stream_admin_cerver_create (port, STREAM_AUTH_TRIES);
+
+	Cerver *cerver = stream_cerver_create (port, handler_type);
+	if (access == STREAM_FILES_ACCESS_AUTH) {
+		test_check_unsigned_eq (cerver_set_auth (cerver, STREAM_AUTH_TRIES, app_auth_method), 0, NULL);
+	}
+
+	return cerver;
+
+}
+
+static void stream_files_access (const int fd, const StreamFilesAccess access) {
+
+	if (access == STREAM_FILES_ACCESS_NONE) return;
+
+	const bool admin = (access == STREAM_FILES_ACCESS_ADMIN);
+	const CerverEventType event = admin ? CERVER_EVENT_ADMIN_CONNECTED : CERVER_EVENT_CLIENT_CONNECTED;
+
+	StreamBuffer credentials = { { 0 }, 0 };
+	stream_add_auth (&credentials, admin ? AUTH_PACKET_TYPE_ADMIN_AUTH : AUTH_PACKET_TYPE_CLIENT_AUTH);
+	stream_send (fd, &credentials);
+	test_check_unsigned_eq (test_wait_counter (&stream_events[event], 1, TEST_WAIT_SECONDS), 1, NULL);
+
+}
+
+static void stream_receive (const int fd, void *bytes, const size_t length) {
+
+	struct pollfd peer = { fd, POLLIN, 0 };
+	size_t received = 0;
+
+	while (received < length) {
+		test_check_int_eq (poll (&peer, 1, STREAM_REPLY_WAIT_MS), 1, "the cerver did not answer");
+
+		const ssize_t result = recv (fd, (u8 *) bytes + received, length - received, 0);
+		test_check (result > 0, "the cerver closed the connection");
+		received += (size_t) result;
+	}
+
+}
+
+// reads the packets of the cerver until one of the type
+static void stream_wait_packet (const int fd, const PacketType packet_type) {
+
+	PacketHeader header;
+	(void) memset (&header, 0, sizeof (header));
+
+	while (header.packet_type != packet_type) {
+		u8 bytes[STREAM_BUFFER_SIZE];
+
+		stream_receive (fd, bytes, PACKET_HEADER_SIZE);
+		test_check_int_eq ((int) packet_header_decode (bytes, &header), PACKET_HEADER_RESULT_NONE, NULL);
+
+		const size_t data_size = header.packet_size - PACKET_HEADER_SIZE;
+		test_check (data_size <= STREAM_BUFFER_SIZE, "the packet does not fit");
+		stream_receive (fd, bytes, data_size);
+	}
+
+}
+
+// only a cerver with a files cerver as its data handles the requests for files:
+// the others answer with an error, and the connection goes on
+static void stream_files_request (
+	const CerverHandlerType handler_type, const u32 request_type,
+	const StreamFilesData data, const StreamFilesAccess access
+) {
+
+	const u16 port = stream_port++;
+	Cerver *cerver = stream_files_cerver_create (port, handler_type, access);
+	stream_files_data_set (cerver, data);
+
+	StreamCerver stream;
+	stream_cerver_start (&stream, cerver, port);
+
+	const int fd = stream_connect (port);
+	stream_files_access (fd, access);
+
+	StreamBuffer buffer = { { 0 }, 0 };
+	stream_add_file (&buffer, request_type);
+	stream_add_app (&buffer, 1);
+	stream_send (fd, &buffer);
+
+	test_check_unsigned_eq (
+		test_wait_counter (&stream_app_packets, 1, TEST_WAIT_SECONDS), 1, "the packet behind the request was not handled"
+	);
+
+	stream_wait_packet (fd, (data == STREAM_FILES_DATA_OWN) ? PACKET_TYPE_REQUEST : PACKET_TYPE_ERROR);
+
+	(void) close (fd);
+
+	if ((data == STREAM_FILES_DATA_OWN) && (request_type == REQUEST_PACKET_TYPE_GET_FILE)) {
+		const FileCerver *file_cerver = (const FileCerver *) cerver->cerver_data;
+		test_check_unsigned_eq ((unsigned int) file_cerver->stats->n_success_files_requests, 1, "the file was not sent");
+	}
+
+	stream_cerver_stop (&stream);
+
+}
+
+static void stream_files_requests (
+	const CerverHandlerType handler_type, const StreamFilesData data, const StreamFilesAccess access
+) {
+
+	stream_files_request (handler_type, REQUEST_PACKET_TYPE_GET_FILE, data, access);
+	if (data != STREAM_FILES_DATA_OWN) stream_files_request (handler_type, REQUEST_PACKET_TYPE_SEND_FILE, data, access);
+
+}
+
+// the connections of the admins are always handled with poll ()
+static void stream_files (const StreamFilesData data, const StreamFilesAccess access) {
+
+	stream_file_create ();
+
+	stream_files_requests (CERVER_HANDLER_TYPE_POLL, data, access);
+	if (access != STREAM_FILES_ACCESS_ADMIN) stream_files_requests (CERVER_HANDLER_TYPE_THREADS, data, access);
+
+	(void) unlink (stream_file);
+
+}
+
+static void test_stream_files_none (void) { stream_files (STREAM_FILES_DATA_NONE, STREAM_FILES_ACCESS_NONE); }
+
+static void test_stream_files_app_data (void) { stream_files (STREAM_FILES_DATA_APP, STREAM_FILES_ACCESS_NONE); }
+
+static void test_stream_files_own_data (void) { stream_files (STREAM_FILES_DATA_OWN, STREAM_FILES_ACCESS_NONE); }
+
+static void test_stream_files_auth (void) { stream_files (STREAM_FILES_DATA_NONE, STREAM_FILES_ACCESS_AUTH); }
+
+static void test_stream_files_admin (void) { stream_files (STREAM_FILES_DATA_NONE, STREAM_FILES_ACCESS_ADMIN); }
+
+static void test_stream_files_admin_app_data (void) { stream_files (STREAM_FILES_DATA_APP, STREAM_FILES_ACCESS_ADMIN); }
+
 #pragma endregion
 
 static const StreamTest stream_tests[] = {
+	{ "files-none", test_stream_files_none },
+	{ "files-app-data", test_stream_files_app_data },
+	{ "files-own-data", test_stream_files_own_data },
+	{ "files-auth", test_stream_files_auth },
+	{ "files-admin", test_stream_files_admin },
+	{ "files-admin-app-data", test_stream_files_admin_app_data },
 	{ "disconnect-poll", test_stream_disconnect_poll },
 	{ "disconnect-threads", test_stream_disconnect_threads },
 	{ "disconnect-auth", test_stream_disconnect_auth },
@@ -534,6 +751,9 @@ static const StreamTest stream_tests[] = {
 int main (int argc, const char **argv) {
 
 	(void) printf ("Testing STREAM...\n");
+
+	(void) snprintf (stream_file_name, STREAM_FILE_NAME_SIZE, "cerver-stream-%d.txt", (int) getpid ());
+	(void) snprintf (stream_file, STREAM_FILE_NAME_SIZE, "%s/cerver-stream-%d.txt", STREAM_FILE_PATH, (int) getpid ());
 
 	for (size_t i = 0; i < (sizeof (stream_tests) / sizeof (stream_tests[0])); i++) {
 		if ((argc < 2) || !strcmp (argv[1], stream_tests[i].name)) {

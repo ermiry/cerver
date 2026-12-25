@@ -171,7 +171,7 @@ puede ocupar varias.
 | **LO** | por definir | La optimización: lo que L4 y L5 dejaron para medir, y la decisión de la implementación de máximo rendimiento | L5.3 |
 | **L6a** | 3.0b-17 | SHA-1, SHA-256 y base64 propios, hecha (§4.6) | L0.2 |
 | **L6b** | 3.0b-18 | Inflate, deflate y gzip propios, hecha (§4.6) | L0.2 |
-| **L7** | L7a, 3.0b-22, hecha (§4.7); L7b y L7c, las siguientes | HPACK y HTTP/2 | L4, L5 |
+| **L7** | L7a, 3.0b-22, hecha, con sus arreglos en la 3.0b-23 (§4.7); L7b y L7c, las siguientes | HPACK y HTTP/2 | L4, L5 |
 | **L8** | L8a, hacia la 3.0b-25 (prevista) | TLS con el proveedor, sobre el ring | L4, LO |
 | **L9** | 3.0b-21 | WebSocket sobre el I/O nuevo, hecha (§4.9) | L4, L5 |
 | **Release** | → 3.0 | §2 | 2.1 en `master` |
@@ -1002,8 +1002,19 @@ contestar 500.
   `test/http2/run.sh`, que corre h2spec, nghttp, h2load, curl y el `h2` de Python en la imagen de `Dockerfile.http2`.
   h2spec pasa completo salvo el caso 2 de la 3.5, a propósito (`incompatibilities.md`).
 
-**Lo que queda:** L7b, las prioridades de RFC 9218, WebSocket sobre un stream (RFC 8441), el fuzzer de una conexión
-entera y las pruebas de corte por stream; L7c, el cliente de HTTP/2. HTTP/2 sobre TLS llega con L8.
+**Entregado en la 3.0b-23, los arreglos de L7a y lo que sus pruebas no cubrían:**
+
+- Un archivo que se acorta mientras se manda solo resetea su stream: el frame que ya salió se completa con ceros.
+- El plazo de las cabeceras también cubre un frame que no llegó completo, salvo el DATA de un body que se está
+  recibiendo, que tiene los plazos de su petición. Los streams de una conexión que falla terminan en ese momento.
+- El Close de un WebSocket se contesta después de que sus handlers toman los mensajes que llegaron antes.
+- Un multipart sin su último boundary recibe 400, y una petición sin memoria para sus valores recibe 500.
+- El fuzzer `stream`, que alimenta una conexión entera; los cortes por stream en `test/disconnect.sh`; `loop.c`, que
+  mueve el reloj del loop; las pruebas de los eventos y errores de un cerver, y las de memoria de una petición.
+- `scheduled.yml` corre `test/http2/run.sh`.
+
+**Lo que queda:** L7b, las prioridades de RFC 9218, WebSocket sobre un stream (RFC 8441) y la cuota del pool por
+conexión; L7c, el cliente de HTTP/2. HTTP/2 sobre TLS llega con L8.
 
 ### 4.8 L8 — TLS
 

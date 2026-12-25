@@ -78,7 +78,7 @@ typedef struct Http2Settings {
 
 	/**
 	 * @brief SETTINGS_INITIAL_WINDOW_SIZE: the bytes of data that a client can send in a stream before an update,
-	 * up to #HTTP2_MAX_INITIAL_WINDOW_SIZE.
+	 * from 1 up to #HTTP2_MAX_INITIAL_WINDOW_SIZE.
 	 */
 	u32 initial_window_size;
 
@@ -205,8 +205,8 @@ CERVER_EXPORT bool cerver_http_get_http2 (
  * @param[in,out] http_cerver the CerverHttp, after cerver_http_set_http2 ()
  * @param[in] settings the settings, copied
  * @retval 0 on success
- * @retval 1 a NULL argument, a cerver that does not serve HTTP/2, or a value out of its range: a window above
- * #HTTP2_MAX_INITIAL_WINDOW_SIZE, a frame size out of 2^14 to 2^24 - 1, a table above the largest one that cerver
+ * @retval 1 a NULL argument, a cerver that does not serve HTTP/2, or a value out of its range: a window of 0 or
+ * above #HTTP2_MAX_INITIAL_WINDOW_SIZE, a frame size out of 2^14 to 2^24 - 1, a table above the largest one that cerver
  * keeps, no streams, or no window for the frames of an attack
  * @since 3.0b-22
  */

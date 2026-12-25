@@ -1,3 +1,4 @@
+#include <errno.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdlib.h>
@@ -44,6 +45,9 @@ static const u8 http2_connection_drain_ping[HTTP2_FRAME_PING_SIZE] = { 'c', 'e',
 
 // the pad length of a padded frame comes before the dependency of its stream
 #define HTTP2_CONNECTION_PAD_LENGTH_SIZE				1
+
+// the bytes of the header of a frame up to its type
+#define HTTP2_CONNECTION_FRAME_TYPE_SIZE				4
 
 static const char http2_connection_preface[] = HTTP2_CLIENT_PREFACE;
 
@@ -281,6 +285,7 @@ static void http2_connection_window_give (Http2Connection *connection, const siz
 
 #pragma region streams
 
+static void http2_connection_blocked_release (Http2Connection *connection);
 static void http2_connection_drain_last (Http2Connection *connection);
 static void http2_connection_drain_check (Http2Connection *connection);
 
@@ -302,11 +307,12 @@ static Http2Stream *http2_connection_stream_find (const Http2Connection *connect
 // a stream that ended is remembered for a while, with how it ended: a frame of one that the cerver reset can
 // have been sent before its client knew, and a frame of one whose client knew that it ended is an error
 static void http2_connection_closed_remember (
-	Http2Connection *connection, const u32 stream_id, const Http2Closed how
+	Http2Connection *connection, const u32 stream_id, const Http2Closed how, const bool end_sent
 ) {
 
 	connection->closed[connection->closed_next] = stream_id;
 	connection->closed_how[connection->closed_next] = (u8) how;
+	connection->closed_end_sent[connection->closed_next] = end_sent;
 
 	connection->closed_next = (connection->closed_next + 1) % connection->closed_size;
 
@@ -316,11 +322,30 @@ static Http2Closed http2_connection_closed_how (const Http2Connection *connectio
 
 	Http2Closed how = HTTP2_CLOSED_UNKNOWN;
 
-	for (unsigned int index = 0; (how == HTTP2_CLOSED_UNKNOWN) && (index < connection->closed_size); index++) {
+	// a reset that the cerver sent after the end of a stream is remembered too, and it is the one that counts
+	for (unsigned int index = 0; (how != HTTP2_CLOSED_RESET_SENT) && (index < connection->closed_size); index++) {
 		if (connection->closed[index] == stream_id) how = (Http2Closed) connection->closed_how[index];
 	}
 
 	return how;
+
+}
+
+// the end of the response of a stream that is remembered was given to its connection. One that is not remembered
+// anymore ended as most of them do, with it
+static bool http2_connection_closed_end_sent (const Http2Connection *connection, const u32 stream_id) {
+
+	bool remembered = false;
+	bool end_sent = false;
+
+	for (unsigned int index = 0; !end_sent && (index < connection->closed_size); index++) {
+		if (connection->closed[index] == stream_id) {
+			remembered = true;
+			end_sent = connection->closed_end_sent[index];
+		}
+	}
+
+	return end_sent || !remembered;
 
 }
 
@@ -513,7 +538,7 @@ static void http2_connection_stream_close (Http2Connection *connection, Http2Str
 
 	http2_connection_opened_remove (connection, stream);
 
-	http2_connection_closed_remember (connection, stream->id, http2_stream_closed_how (stream));
+	http2_connection_closed_remember (connection, stream->id, http2_stream_closed_how (stream), stream->end_sent);
 
 	connection->n_streams -= 1;
 
@@ -639,6 +664,45 @@ void http2_stream_reset_send (Http2Connection *connection, Http2Stream *stream, 
 
 }
 
+bool http2_connection_end_given (const Http2Connection *connection, const u32 stream_id) {
+
+	const Http2Stream *stream = http2_connection_stream_find (connection, stream_id);
+	if (stream) return stream->end_sent;
+
+	// a client that reset its stream takes nothing else of it
+	return (http2_connection_closed_how (connection, stream_id) != HTTP2_CLOSED_RESET_RECEIVED)
+		&& http2_connection_closed_end_sent (connection, stream_id);
+
+}
+
+void http2_connection_file_short (Http2Connection *connection, const u32 stream_id, const size_t dropped) {
+
+	// what was not sent takes nothing from the window of its client
+	connection->send_window += (i64) dropped;
+
+	if (dropped) http2_connection_blocked_release (connection);
+
+	Http2Stream *stream = http2_connection_stream_find (connection, stream_id);
+	if (stream) {
+		http2_stream_reset_send (connection, stream, HTTP2_ERROR_INTERNAL_ERROR);
+
+		if (!stream->ended) http_connection_stream_output_fail (stream->connection, EIO);
+	}
+
+	// all its frames were in the output of its carrier and its memory went back, but its client did not see its end
+	else if (http2_connection_end_given (connection, stream_id)) {
+		http2_connection_frame_word (connection, HTTP2_FRAME_TYPE_RST_STREAM, stream_id, (u32) HTTP2_ERROR_INTERNAL_ERROR);
+
+		http2_connection_closed_remember (connection, stream_id, HTTP2_CLOSED_RESET_SENT, true);
+
+		CERVER_STATS_ADD (connection->server->stats.n_stream_errors, 1);
+	}
+
+	// the output of its carrier can have failed here, without another step that finds it
+	http2_connection_settle_ask (connection);
+
+}
+
 void http2_stream_consumed (Http2Connection *connection, Http2Stream *stream, const size_t bytes) {
 
 	// the window of a stream that ended is of nothing
@@ -746,15 +810,21 @@ static Http2Error http2_connection_stream_error (
 }
 
 // an error of a stream that a frame of its client has: one that is open ends as with any other error of its
-// own, nothing more of it is taken nor sent; one that is not is only answered
+// own, nothing more of it is taken nor sent. One that the cerver already reset is not reset again (RFC 9113
+// section 5.4.2), its frame is only counted; any other one is answered
 static Http2Error http2_connection_frame_stream_error (
 	Http2Connection *connection, const u32 stream_id, const Http2Error error
 ) {
 
 	Http2Stream *stream = http2_connection_stream_find (connection, stream_id);
 
-	return (stream && !stream->reset && !stream->ended) ?
-		http2_connection_stream_error (connection, stream, error) :
+	if (stream && !stream->reset && !stream->ended) return http2_connection_stream_error (connection, stream, error);
+
+	const Http2Closed how = stream ?
+		http2_stream_closed_how (stream) : http2_connection_closed_how (connection, stream_id);
+
+	return (how == HTTP2_CLOSED_RESET_SENT) ?
+		http2_abuse_reset (&connection->abuse, http2_connection_now (connection)) :
 		http2_connection_reset (connection, stream_id, error);
 
 }
@@ -852,7 +922,7 @@ static Http2Error http2_connection_refuse (Http2Connection *connection, const u3
 
 	CERVER_STATS_ADD (connection->server->stats.n_refused_streams, 1);
 
-	http2_connection_closed_remember (connection, stream_id, HTTP2_CLOSED_RESET_SENT);
+	http2_connection_closed_remember (connection, stream_id, HTTP2_CLOSED_RESET_SENT, false);
 
 	return http2_connection_reset (connection, stream_id, HTTP2_ERROR_REFUSED_STREAM);
 
@@ -894,7 +964,7 @@ static Http2Error http2_connection_request (Http2Connection *connection, const b
 		HTTP2_REQUEST_ERROR_FIELDS_SIZE : http2_request_head_complete (&connection->head, &parsed);
 
 	if (http2_connection_request_is_malformed (error)) {
-		http2_connection_closed_remember (connection, stream_id, HTTP2_CLOSED_RESET_SENT);
+		http2_connection_closed_remember (connection, stream_id, HTTP2_CLOSED_RESET_SENT, false);
 
 		return http2_connection_reset (connection, stream_id, HTTP2_ERROR_PROTOCOL_ERROR);
 	}
@@ -982,9 +1052,55 @@ static u64 http2_connection_block_until (const Http2Connection *connection) {
 
 }
 
-static bool http2_connection_block_waits (const Http2Connection *connection) {
+// the body of the request of a stream is being received, with the times of its request: one that was already
+// answered, that can still wait for its application, has none
+static bool http2_stream_receives (const Http2Stream *stream) {
 
-	return connection->block.expected && connection->block_deadline;
+	return !stream->request_ended && !stream->end_sent && !stream->reset && !stream->ended;
+
+}
+
+// a frame of a body that is being received: its stream has the times of its request. While its header did not
+// arrive whole it can be of any of the streams that receive one
+static bool http2_connection_frame_is_of_body (const Http2Connection *connection) {
+
+	const Http2FrameParser *parser = &connection->parser;
+
+	if (parser->header_read < HTTP2_CONNECTION_FRAME_TYPE_SIZE) return false;
+
+	if (parser->header[HTTP2_CONNECTION_FRAME_TYPE_SIZE - 1] != HTTP2_FRAME_TYPE_DATA) return false;
+
+	const bool whole = parser->header_read == HTTP2_FRAME_HEADER_SIZE;
+
+	const Http2Stream *stream = connection->opened_first;
+	while (stream && ((whole && (stream->id != parser->frame.stream_id)) || !http2_stream_receives (stream))) {
+		stream = stream->opened_next;
+	}
+
+	return stream != NULL;
+
+}
+
+// a frame that did not arrive whole and that has no other time
+static bool http2_connection_frame_waits (const Http2Connection *connection) {
+
+	return connection->parser.header_read && !http2_connection_frame_is_of_body (connection);
+
+}
+
+// the time of a frame counts from its first bytes, and the one of a header block from the ones of its HEADERS frame
+static void http2_connection_frame_watch (Http2Connection *connection) {
+
+	if (!http2_connection_frame_waits (connection)) connection->frame_deadline = 0;
+
+	else if (!connection->frame_deadline) connection->frame_deadline = http2_connection_block_until (connection);
+
+}
+
+// the milliseconds of the loop when the header block or the frame that is being received has to end, 0 without one
+static u64 http2_connection_block_ends (const Http2Connection *connection) {
+
+	return connection->block.expected ? connection->block_deadline : connection->frame_deadline;
 
 }
 
@@ -1097,7 +1213,8 @@ static Http2Error http2_connection_on_headers (
 
 	http2_abuse_block_started (&connection->abuse);
 
-	connection->block_deadline = http2_connection_block_until (connection);
+	connection->block_deadline = connection->frame_deadline ?
+		connection->frame_deadline : http2_connection_block_until (connection);
 
 	Http2Error error = http2_connection_block_append (connection, fragment, length);
 
@@ -1403,14 +1520,12 @@ static Http2Error http2_connection_on_window_update (
 	// the window of a stream that was never opened
 	if (frame->stream_id > connection->last_stream_id) return HTTP2_ERROR_PROTOCOL_ERROR;
 
-	Http2Stream *stream = http2_connection_stream_find (connection, frame->stream_id);
-
 	// an increment of nothing is an error of its stream, that only ends it
 	if (!increment) {
-		return stream ?
-			http2_connection_stream_error (connection, stream, HTTP2_ERROR_PROTOCOL_ERROR) :
-			http2_connection_reset (connection, frame->stream_id, HTTP2_ERROR_PROTOCOL_ERROR);
+		return http2_connection_frame_stream_error (connection, frame->stream_id, HTTP2_ERROR_PROTOCOL_ERROR);
 	}
+
+	Http2Stream *stream = http2_connection_stream_find (connection, frame->stream_id);
 
 	// the window of a stream that ended is of nothing
 	if (!stream || stream->reset || stream->ended) return HTTP2_ERROR_NO_ERROR;
@@ -1507,6 +1622,9 @@ static int http2_connection_on_frame (
 			http2_connection_on_frame_actual (connection, frame, payload);
 	}
 
+	// the frame that follows has its own time
+	connection->frame_deadline = 0;
+
 	if (error != HTTP2_ERROR_NO_ERROR) http2_connection_fail (connection, error);
 
 	return connection->failed ? 1 : 0;
@@ -1531,6 +1649,7 @@ void http2_connection_delete (Http2Connection *connection) {
 
 	free (connection->closed);
 	free (connection->closed_how);
+	free (connection->closed_end_sent);
 
 	CERVER_STATS_SUBTRACT (connection->server->stats.n_active_connections, 1);
 
@@ -1564,12 +1683,16 @@ static Http2Connection *http2_connection_create (HttpConnection *carrier) {
 		connection->local.max_concurrent_streams : HTTP2_CONNECTION_CLOSED_MIN;
 	connection->closed = (u32 *) calloc (connection->closed_size, sizeof (u32));
 	connection->closed_how = (u8 *) calloc (connection->closed_size, sizeof (u8));
+	connection->closed_end_sent = (bool *) calloc (connection->closed_size, sizeof (bool));
 
 	// counted before anything can fail, the delete counts it out
 	CERVER_STATS_ADD (connection->server->stats.n_connections, 1);
 	CERVER_STATS_ADD (connection->server->stats.n_active_connections, 1);
 
-	if (!connection->decoder || !connection->encoder || !connection->closed || !connection->closed_how) {
+	if (
+		!connection->decoder || !connection->encoder
+		|| !connection->closed || !connection->closed_how || !connection->closed_end_sent
+	) {
 		http2_connection_delete (connection);
 		return NULL;
 	}
@@ -1598,7 +1721,12 @@ bool http2_connection_is_failed (const Http2Connection *connection) {
 
 }
 
-u64 http2_connection_deadline (const Http2Connection *connection, const u64 idle) {
+u64 http2_connection_deadline (Http2Connection *connection, const u64 idle) {
+
+	connection->idle_deadline = idle;
+
+	// after what was read, and after the end of a stream, that can be the one of the frame that is arriving
+	http2_connection_frame_watch (connection);
 
 	const u64 settings = connection->settings_acknowledged ? 0 : connection->settings_deadline;
 
@@ -1617,7 +1745,7 @@ u64 http2_connection_deadline (const Http2Connection *connection, const u64 idle
 	const u64 sooner = (output && (!first || (output < first))) ? output : first;
 
 	// and the one of a header block that did not end yet
-	const u64 block = http2_connection_block_waits (connection) ? connection->block_deadline : 0;
+	const u64 block = http2_connection_block_ends (connection);
 
 	return (block && (!sooner || (block < sooner))) ? block : sooner;
 
@@ -1703,12 +1831,14 @@ void http2_connection_expired (Http2Connection *connection) {
 	const bool settings = !connection->settings_acknowledged
 		&& connection->settings_deadline && (now >= connection->settings_deadline);
 
+	const u64 block = http2_connection_block_ends (connection);
+
 	if (settings) {
 		http2_connection_fail (connection, HTTP2_ERROR_SETTINGS_TIMEOUT);
 	}
 
 	// its client did not end a header block in time: nothing else of the connection can be taken meanwhile
-	else if (http2_connection_block_waits (connection) && (now >= connection->block_deadline)) {
+	else if (block && (now >= block)) {
 		http2_connection_fail (connection, HTTP2_ERROR_CANCEL);
 	}
 
@@ -1717,8 +1847,8 @@ void http2_connection_expired (Http2Connection *connection) {
 		if (now >= connection->drain_deadline) http2_connection_drain_last (connection);
 	}
 
-	// its client opened no stream in time
-	else if (!connection->opened_first) {
+	// its client opened no stream in time; the timer can also be the one of an output that already left
+	else if (!connection->opened_first && (now >= connection->idle_deadline)) {
 		http2_connection_shutdown (connection, false);
 	}
 

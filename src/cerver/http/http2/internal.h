@@ -785,6 +785,8 @@ typedef struct Http2Connection {
 
 	/** @internal @brief The milliseconds of the loop when the header block that is being received has to end; 0 without a timeout. */
 	u64 block_deadline;
+	/** @internal @brief The same for a frame that did not arrive whole, that is not one of a body that is being received; 0 without one. */
+	u64 frame_deadline;
 
 	/** @internal @brief The window of the streams of its client and the largest payload of a frame that it takes. */
 	u32 peer_initial_window_size;
@@ -814,6 +816,8 @@ typedef struct Http2Connection {
 	/** @internal @brief The last streams that ended and how each one did (a Http2Closed), to answer their late frames. */
 	u32 *closed;
 	u8 *closed_how;
+	/** @internal @brief The end of its response was given to the connection. */
+	bool *closed_end_sent;
 	unsigned int closed_size;
 	unsigned int closed_next;
 
@@ -832,6 +836,9 @@ typedef struct Http2Connection {
 	/** @internal @brief The deadline of what waits in the output of its carrier, and the milliseconds of the loop when it ends while it runs. */
 	Http2OutputProgress progress;
 	u64 output_deadline;
+
+	/** @internal @brief The milliseconds of the loop when it is closed if it has no streams, set each time that it is settled. */
+	u64 idle_deadline;
 
 	/** @internal @brief Its client sent a GOAWAY frame: it opens no more streams. */
 	bool closing;
@@ -883,11 +890,11 @@ CERVER_HIDDEN bool http2_connection_is_failed (const Http2Connection *connection
  * @internal
  * @brief The deadline of the carrier of a connection of HTTP/2: the first one of the ones that it has.
  *
- * @param[in] connection the connection
+ * @param[in,out] connection the connection, that keeps when it is idle
  * @param[in] idle the milliseconds of the loop when a connection without streams is closed
  * @return the milliseconds of the loop of its deadline, 0 when it has none: its streams have their own
  */
-CERVER_HIDDEN u64 http2_connection_deadline (const Http2Connection *connection, const u64 idle);
+CERVER_HIDDEN u64 http2_connection_deadline (Http2Connection *connection, const u64 idle);
 
 /**
  * @internal
@@ -1023,6 +1030,28 @@ CERVER_HIDDEN void http2_connection_carrier_ended (Http2Connection *connection);
  * @param[in,out] connection the connection
  */
 CERVER_HIDDEN void http2_connection_settle (Http2Connection *connection);
+
+/**
+ * @internal
+ * @brief Whether the frame that ends the response of a stream was given to its carrier, also when the memory of
+ * the stream went back; false for one that was reset.
+ *
+ * @param[in] connection the connection
+ * @param[in] stream_id the stream
+ * @return true when its end was given
+ */
+CERVER_HIDDEN bool http2_connection_end_given (const Http2Connection *connection, const u32 stream_id);
+
+/**
+ * @internal
+ * @brief A file ended before the length of a frame of a stream that its carrier was sending: the stream is reset,
+ * because its response can not be completed, and the other ones go on.
+ *
+ * @param[in,out] connection the connection
+ * @param[in] stream_id the stream of the frame
+ * @param[in] dropped the bytes of DATA of its next frames that were taken from the output of its carrier
+ */
+CERVER_HIDDEN void http2_connection_file_short (Http2Connection *connection, const u32 stream_id, const size_t dropped);
 
 /**
  * @internal

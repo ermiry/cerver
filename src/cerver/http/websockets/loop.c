@@ -380,6 +380,44 @@ void cerver_http_web_socket_loop_close_sent (CerverHttpWebSocket *web_socket) {
 
 }
 
+// the close frame that waited for the handlers is sent, or another one in its place
+static void cerver_http_web_socket_loop_close_release (
+	CerverHttpWebSocket *web_socket, const u16 code, const char *reason, const size_t length
+) {
+
+	web_socket->close_waits = false;
+
+	// the time of the closing handshake starts when the frame leaves
+	web_socket->close_until = CERVER_HTTP_WEB_SOCKET_NO_TIME;
+
+	if (!cerver_http_web_socket_send_close (web_socket, code, reason, length)) web_socket->ending = true;
+
+}
+
+// the close frame that answers the peer is sent after what the handlers of its messages send: while a pool has
+// them, or they wait for it, it waits for them, up to the time of a closing handshake. The peer has nothing else
+// to say, so no ping asks for it, and its bytes that wait do not stop that time
+static void cerver_http_web_socket_loop_close_answer (CerverHttpWebSocket *web_socket, const u16 code) {
+
+	if (cerver_http_web_socket_events_hold (web_socket)) {
+		web_socket->close_waits = true;
+		web_socket->close_waits_code = code;
+
+		web_socket->unheld = true;
+		web_socket->close_until = cerver_http_web_socket_loop_now (web_socket) + web_socket->settings.close_timeout;
+
+		web_socket->ping_at = CERVER_HTTP_WEB_SOCKET_NO_TIME;
+		web_socket->pong_until = CERVER_HTTP_WEB_SOCKET_NO_TIME;
+		web_socket->pong_left = CERVER_HTTP_WEB_SOCKET_NO_TIME;
+		web_socket->ping_sending = false;
+	}
+
+	else if (!cerver_http_web_socket_send_close (web_socket, code, NULL, 0)) {
+		web_socket->ending = true;
+	}
+
+}
+
 // the close frame of the peer: it is answered with its code when this side did not start the handshake
 static void cerver_http_web_socket_loop_peer_closed (CerverHttpWebSocket *web_socket) {
 
@@ -394,7 +432,7 @@ static void cerver_http_web_socket_loop_peer_closed (CerverHttpWebSocket *web_so
 		// a close without a code is answered with an empty one
 		const u16 code = (web_socket->close_code == CERVER_HTTP_WEB_SOCKET_CLOSE_NO_STATUS) ? 0 : web_socket->close_code;
 
-		if (!cerver_http_web_socket_send_close (web_socket, code, NULL, 0)) web_socket->ending = true;
+		cerver_http_web_socket_loop_close_answer (web_socket, code);
 	}
 
 }
@@ -415,8 +453,8 @@ static void cerver_http_web_socket_loop_peer_failed (CerverHttpWebSocket *web_so
 		cerver_http_web_socket_loop_shutdown (web_socket);
 	}
 
-	else if (!web_socket->closing && !cerver_http_web_socket_send_close (web_socket, code, NULL, 0)) {
-		web_socket->ending = true;
+	else if (!web_socket->closing) {
+		cerver_http_web_socket_loop_close_answer (web_socket, code);
 	}
 
 }
@@ -848,11 +886,24 @@ static void cerver_http_web_socket_loop_enter (CerverHttpWebSocket *web_socket) 
 
 }
 
+// the peer has nothing else to say and what answers it did not leave: the end of its side, that can be behind its
+// close, does not cut the messages that wait. A peer that is gone is found by the send of them, or by its time
+static bool cerver_http_web_socket_loop_answers (const CerverHttpWebSocket *web_socket) {
+
+	return (web_socket->close_received || web_socket->discarding) && !web_socket->close_sent;
+
+}
+
 // a connection that goes on gives its handlers what was read, reads again when they have nothing, and waits
 // for the soonest of its times
 static void cerver_http_web_socket_loop_goes_on (CerverHttpWebSocket *web_socket) {
 
 	cerver_http_web_socket_events_flush (web_socket);
+
+	// the handlers of what came before the close of the peer returned
+	if (web_socket->close_waits && !web_socket->ending && !cerver_http_web_socket_events_hold (web_socket)) {
+		cerver_http_web_socket_loop_close_release (web_socket, web_socket->close_waits_code, NULL, 0);
+	}
 
 	if (!web_socket->ending) {
 		const bool busy = cerver_http_web_socket_events_hold (web_socket);
@@ -865,7 +916,7 @@ static void cerver_http_web_socket_loop_goes_on (CerverHttpWebSocket *web_socket
 			if (!busy) (void) cerver_http_web_socket_loop_ask (web_socket, CERVER_HTTP_WEB_SOCKET_ASK_PENDING);
 		}
 
-		else if (!busy) {
+		else if (!busy && !cerver_http_web_socket_loop_answers (web_socket)) {
 			cerver_http_web_socket_loop_read (web_socket);
 		}
 	}
@@ -957,7 +1008,12 @@ static void cerver_http_web_socket_loop_expired (EventSource *source) {
 		}
 
 		else if (cerver_http_web_socket_time_passed (web_socket->close_until, now)) {
-			cerver_http_web_socket_loop_close_expired (web_socket);
+			// a handler that takes longer does not hold the close of its peer: what it sends later is not taken
+			if (web_socket->close_waits) {
+				cerver_http_web_socket_loop_close_release (web_socket, web_socket->close_waits_code, NULL, 0);
+			}
+
+			else cerver_http_web_socket_loop_close_expired (web_socket);
 		}
 
 		else if (cerver_http_web_socket_time_passed (web_socket->pong_until, now)) {
@@ -986,8 +1042,18 @@ static void cerver_http_web_socket_loop_asked_close (CerverHttpWebSocket *web_so
 
 	(void) pthread_mutex_unlock (&web_socket->output.mutex);
 
+	// a handler that closes has nothing else to send: its close is the answer to the one of the peer, and the one
+	// of a failure is kept
+	if (web_socket->close_waits) {
+		if (web_socket->discarding) {
+			cerver_http_web_socket_loop_close_release (web_socket, web_socket->close_waits_code, NULL, 0);
+		}
+
+		else cerver_http_web_socket_loop_close_release (web_socket, code, reason, length);
+	}
+
 	// a connection that already closes keeps its close: the one of the peer, or the one of a failure
-	if (!web_socket->closing && !web_socket->close_received && !web_socket->discarding) {
+	else if (!web_socket->closing && !web_socket->close_received && !web_socket->discarding) {
 		// on_close () reports the code of the answer of the peer, or 1006 when it never answers
 		if (!cerver_http_web_socket_send_close (web_socket, code, reason, length)) web_socket->ending = true;
 	}
@@ -1019,7 +1085,15 @@ void cerver_http_web_socket_loop_overflowed (CerverHttpWebSocket *web_socket) {
 	else {
 		cerver_http_web_socket_output_discard (web_socket);
 
-		cerver_http_web_socket_loop_close_with (web_socket, CERVER_HTTP_WEB_SOCKET_CLOSE_POLICY_VIOLATION);
+		if (web_socket->close_waits) {
+			cerver_http_web_socket_loop_close_release (
+				web_socket, CERVER_HTTP_WEB_SOCKET_CLOSE_POLICY_VIOLATION, NULL, 0
+			);
+		}
+
+		else {
+			cerver_http_web_socket_loop_close_with (web_socket, CERVER_HTTP_WEB_SOCKET_CLOSE_POLICY_VIOLATION);
+		}
 	}
 
 }

@@ -1,0 +1,343 @@
+#include <stdbool.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include <sys/socket.h>
+#include <unistd.h>
+
+#include <cerver/types/string.h>
+
+#include <cerver/collections/dlist.h>
+
+#include <cerver/connection/connection.h>
+#include <cerver/connection/end.h>
+#include <cerver/core/cerver.h>
+#include <cerver/core/end.h>
+#include <cerver/handler/handler.h>
+
+#include <cerver/http/core/context.h>
+#include "cerver/http/core/handler.h"
+#include <cerver/http/core/http.h>
+#include "cerver/http/requests/multipart.h"
+#include <cerver/http/requests/request.h>
+#include <cerver/http/responses/response.h>
+#include <cerver/http/routes/route.h>
+#include <cerver/http/routes/tree.h>
+
+#include "../test.h"
+#include "faults.h"
+#include "requests.h"
+#include "sweep.h"
+
+// the requests with values with each one of their allocations failing, one in each run, fed to the receive of a
+// cerver that is never started: a handler only runs with all the values of its request,
+// and a run with a failure leaves alive only what a run without one leaves
+
+#define REQUESTS_NAME					"faults-requests"
+#define REQUESTS_PORT					8090
+#define REQUESTS_CONNECTION_QUEUE		2
+
+#define REQUESTS_SERVER					0
+#define REQUESTS_CLIENT					1
+
+#define REQUESTS_REQUEST_SIZE			(1 << 14)
+#define REQUESTS_RESPONSE_SIZE			(1 << 12)
+
+#define REQUESTS_BOUNDARY				"sweep"
+
+// the pairs of a query do not fit in the first piece of the arena of its request
+#define REQUESTS_LONG_VALUES			4
+#define REQUESTS_LONG_VALUE_SIZE		700
+
+// more parts than the ones that the pool has when it is created
+#define REQUESTS_PARTS					(CERVER_HTTP_MULTI_PARTS_POOL_INIT + 4)
+
+#define REQUESTS_NAME_SIZE				32
+// its length is not the one of another value of the request
+#define REQUESTS_FILENAME				"the-file-of-the-request-that-is-not-saved-without-memory.txt"
+
+#define REQUESTS_STATUS_FAILED			"HTTP/1.1 500"
+#define REQUESTS_STATUS_OK				"HTTP/1.1 200"
+
+static Cerver *requests_cerver = NULL;
+
+static char requests_long_value[REQUESTS_LONG_VALUE_SIZE] = { 0 };
+
+static char requests_query[REQUESTS_REQUEST_SIZE] = { 0 };
+static char requests_form[REQUESTS_REQUEST_SIZE] = { 0 };
+static char requests_parts[REQUESTS_REQUEST_SIZE] = { 0 };
+
+// the runs of a handler
+static unsigned int requests_handled = 0;
+
+// the requests that were answered with a 500
+static unsigned int requests_failed = 0;
+
+#pragma region cerver
+
+static void requests_check_value (const CerverHttpView value) {
+
+	test_check_ptr (value.data);
+	test_check_str_eq (value.data, requests_long_value, NULL);
+
+}
+
+static void requests_handled_send (CerverHttpContext *context) {
+
+	requests_handled += 1;
+
+	(void) cerver_http_response_send_json_message (context, HTTP_STATUS_OK, "handled");
+
+}
+
+static void requests_query_handler (CerverHttpContext *context) {
+
+	for (unsigned int i = 0; i < REQUESTS_LONG_VALUES; i++) {
+		char name[REQUESTS_NAME_SIZE];
+		(void) snprintf (name, sizeof (name), "value-%u", i);
+		requests_check_value (cerver_http_request_query_value (context, name));
+	}
+
+	requests_handled_send (context);
+
+}
+
+static void requests_form_handler (CerverHttpContext *context) {
+
+	for (unsigned int i = 0; i < REQUESTS_LONG_VALUES; i++) {
+		char name[REQUESTS_NAME_SIZE];
+		(void) snprintf (name, sizeof (name), "value-%u", i);
+		requests_check_value (cerver_http_request_form_value (context, name));
+	}
+
+	requests_handled_send (context);
+
+}
+
+static void requests_parts_handler (CerverHttpContext *context) {
+
+	for (unsigned int i = 0; i < REQUESTS_PARTS; i++) {
+		char name[REQUESTS_NAME_SIZE];
+		(void) snprintf (name, sizeof (name), "part-%u", i);
+		test_check_ptr (cerver_http_request_part_value (context, name).data);
+	}
+
+	const CerverHttpPart *file = cerver_http_request_part (context, "file");
+	test_check_ptr (file);
+	test_check_ptr (cerver_http_part_filename (file).data);
+
+	requests_handled_send (context);
+
+}
+
+static void requests_cerver_create (void) {
+
+	requests_cerver = cerver_create (
+		CERVER_TYPE_WEB, REQUESTS_NAME, REQUESTS_PORT, PROTOCOL_TCP, false, REQUESTS_CONNECTION_QUEUE
+	);
+
+	test_check_ptr (requests_cerver);
+
+	CerverHttp *http_cerver = cerver_http_get (requests_cerver);
+	CerverHttpGroup *api = cerver_http_group_create (http_cerver, "api");
+
+	(void) cerver_http_group_get (api, "query", requests_query_handler);
+	(void) cerver_http_group_post (api, "form", requests_form_handler);
+
+	CerverHttpEndpoint *parts = cerver_http_group_post (api, "parts", requests_parts_handler);
+	cerver_http_endpoint_set_modifier (parts, HTTP_ROUTE_MODIFIER_MULTI_PART);
+
+	test_check_unsigned_eq (cerver_http_init (http_cerver), 0, NULL);
+
+}
+
+#pragma endregion
+
+#pragma region feed
+
+// the values are "value-<n>", with their long value
+static size_t requests_values (char *text, const size_t size) {
+
+	size_t length = 0;
+	for (unsigned int i = 0; i < REQUESTS_LONG_VALUES; i++) {
+		length += (size_t) snprintf (text + length, size - length, "%svalue-%u=%s", i ? "&" : "", i, requests_long_value);
+	}
+
+	return length;
+
+}
+
+// each part has its name, and the last one is a file
+static size_t requests_parts_body (char *text, const size_t size) {
+
+	size_t length = 0;
+	for (unsigned int i = 0; i < REQUESTS_PARTS; i++) {
+		length += (size_t) snprintf (
+			text + length, size - length,
+			"--" REQUESTS_BOUNDARY "\r\nContent-Disposition: form-data; name=\"part-%u\"\r\n\r\n%u\r\n", i, i
+		);
+	}
+
+	length += (size_t) snprintf (
+		text + length, size - length,
+		"--" REQUESTS_BOUNDARY "\r\nContent-Disposition: form-data; name=\"file\"; filename=\"" REQUESTS_FILENAME "\"\r\n\r\n"
+		"cerver\r\n--" REQUESTS_BOUNDARY "--\r\n"
+	);
+
+	return length;
+
+}
+
+static void requests_create (void) {
+
+	(void) memset (requests_long_value, 'a', REQUESTS_LONG_VALUE_SIZE - 1);
+
+	static char body[REQUESTS_REQUEST_SIZE / 2];
+
+	size_t length = requests_values (body, sizeof (body));
+	(void) snprintf (
+		requests_query, REQUESTS_REQUEST_SIZE,
+		"GET /api/query?%s HTTP/1.1\r\nHost: localhost\r\n\r\n", body
+	);
+
+	(void) snprintf (
+		requests_form, REQUESTS_REQUEST_SIZE,
+		"POST /api/form HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/x-www-form-urlencoded\r\n"
+		"Content-Length: %zu\r\n\r\n%s", length, body
+	);
+
+	length = requests_parts_body (body, sizeof (body));
+	(void) snprintf (
+		requests_parts, REQUESTS_REQUEST_SIZE,
+		"POST /api/parts HTTP/1.1\r\nHost: localhost\r\nContent-Type: multipart/form-data; boundary=" REQUESTS_BOUNDARY "\r\n"
+		"Content-Length: %zu\r\n\r\n%s", length, body
+	);
+
+}
+
+static void requests_feed_connection (Connection *connection, const char *request) {
+
+	CerverReceive cerver_receive;
+	(void) memset (&cerver_receive, 0, sizeof (CerverReceive));
+	cerver_receive.cerver = requests_cerver;
+	cerver_receive.socket = connection->socket;
+	cerver_receive.connection = connection;
+
+	HttpReceive *http_receive = http_receive_create (&cerver_receive);
+	if (http_receive) {
+		const size_t length = strlen (request);
+		char *buffer = (char *) malloc (length);
+		if (buffer) {
+			(void) memcpy (buffer, request, length);
+			http_receive->handler (http_receive, (ssize_t) length, buffer);
+			free (buffer);
+		}
+
+		http_receive_delete (http_receive);
+	}
+
+}
+
+static bool requests_has_status (const char *response, const char *status) {
+
+	return !strncmp (response, status, strlen (status));
+
+}
+
+// a request that was not handled is answered with an error, or its connection ended
+static void requests_check_response (const int fd, const bool handled) {
+
+	char response[REQUESTS_RESPONSE_SIZE] = { 0 };
+	const ssize_t length = read (fd, response, REQUESTS_RESPONSE_SIZE - 1);
+
+	if ((length > 0) && !handled) {
+		test_check (!requests_has_status (response, REQUESTS_STATUS_OK), "a request that was not handled has a 200");
+
+		if (requests_has_status (response, REQUESTS_STATUS_FAILED)) requests_failed += 1;
+	}
+
+	while (read (fd, response, REQUESTS_RESPONSE_SIZE) > 0);
+
+}
+
+static void requests_feed (void *request_ptr) {
+
+	const unsigned int handled = requests_handled;
+
+	int fds[2] = { -1, -1 };
+	test_check_int_eq (socketpair (AF_UNIX, SOCK_STREAM, 0, fds), 0, NULL);
+	(void) shutdown (fds[REQUESTS_CLIENT], SHUT_WR);
+
+	Connection *connection = connection_create_empty ();
+	if (connection) {
+		connection->socket->sock_fd = fds[REQUESTS_SERVER];
+		connection->active = true;
+
+		requests_feed_connection (connection, (const char *) request_ptr);
+
+		if (connection->socket->sock_fd != -1) connection_end (connection);
+		connection_delete (connection);
+	}
+
+	else {
+		(void) close (fds[REQUESTS_SERVER]);
+	}
+
+	requests_check_response (fds[REQUESTS_CLIENT], requests_handled != handled);
+	(void) close (fds[REQUESTS_CLIENT]);
+
+}
+
+// the request is answered with a 500, and its handler does not run, without the allocation of size bytes
+static void requests_unsaved (char *request, const FaultsFunction function, const size_t size) {
+
+	const unsigned int handled = requests_handled;
+	const unsigned int failed = requests_failed;
+	const unsigned int triggered = faults_triggered (function);
+
+	faults_arm (function, true, size);
+	requests_feed (request);
+	faults_disarm (function);
+
+	test_check_unsigned_eq (faults_triggered (function), triggered + 1, "the allocation did not fail");
+	test_check_unsigned_eq (requests_handled, handled, "a request without one of its values was handled");
+	test_check_unsigned_eq (requests_failed, failed + 1, "a request without one of its values was not answered");
+
+}
+
+static void requests_sweep (const char *name, char *request) {
+
+	const unsigned int handled = requests_handled;
+	requests_feed (request);
+	test_check_unsigned_eq (requests_handled, handled + 1, "a request with all of its values was not handled");
+
+	const unsigned int failed = requests_failed;
+	faults_sweep_path (name, requests_feed, request);
+	test_check (requests_failed > failed, "no request without memory was answered");
+
+}
+
+#pragma endregion
+
+void faults_tests_requests (void) {
+
+	(void) printf ("Testing FAULTS requests...\n");
+
+	requests_cerver_create ();
+	requests_create ();
+
+	// the first request with parts creates the ones that the pool does not have
+	requests_unsaved (requests_parts, FAULTS_FUNCTION_MALLOC, sizeof (MultiPart));
+	requests_unsaved (requests_parts, FAULTS_FUNCTION_CALLOC, sizeof (REQUESTS_FILENAME));
+
+	requests_sweep ("request query", requests_query);
+	requests_sweep ("request form", requests_form);
+	requests_sweep ("request parts", requests_parts);
+
+	test_check_unsigned_eq (cerver_teardown (requests_cerver), 0, NULL);
+	requests_cerver = NULL;
+
+	(void) printf ("Done!\n");
+
+}

@@ -1194,7 +1194,8 @@ void http_request_multi_part_discard_files (
 			) {
 				mpart = (MultiPart *) le->data;
 
-				if (mpart->saved_filename_len > 0) {
+				// a file that was moved is not there: its path can already be the one of another request
+				if ((mpart->saved_filename_len > 0) && !mpart->moved_file) {
 					(void) remove (mpart->saved_filename);
 				}
 			}
@@ -1242,14 +1243,14 @@ void http_request_multi_parts_files_print (
 					if (mpart->moved_file) {
 						(void) printf (
 							"MOVED %s - %s -> %s\n",
-							mpart->name->str, http_multi_part_get_filename (mpart), mpart->saved_filename
+							http_multi_part_name_text (mpart), http_multi_part_get_filename (mpart), mpart->saved_filename
 						);
 					}
 
 					else {
 						(void) printf (
 							"%s - %s -> %s\n",
-							mpart->name->str, http_multi_part_get_filename (mpart), mpart->saved_filename
+							http_multi_part_name_text (mpart), http_multi_part_get_filename (mpart), mpart->saved_filename
 						);
 					}
 				}

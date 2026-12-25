@@ -256,8 +256,9 @@ typedef struct CerverHttpWebSocketHandlers {
 	void (*on_pong)(struct CerverHttpWebSocket *web_socket, const void *data, size_t size);
 
 	/**
-	 * @brief The connection ended, always once and last, with the code of the close frames (1006 when it ended
-	 * without them).
+	 * @brief The connection ended, always once and last, with the code of the close frame of the peer, also when a
+	 * handler answers it with another one; the one of the failure when the peer broke the protocol, and 1006 when
+	 * it ended without them.
 	 *
 	 * The one of an endpoint with a pool runs in the event loop of the connection when its pool does not take it:
 	 * a pool that is full or drained, a cerver that ends.
@@ -446,6 +447,9 @@ CERVER_EXPORT u8 cerver_http_web_socket_settings_set_ping_milliseconds (
  * @note The time does not run while what was read before the close left waits for its handlers. What is read
  * after it does not hold it: a peer that answers in time, behind messages that it sent before it got the close
  * and whose handlers take longer than this time, ends with CERVER_HTTP_WEB_SOCKET_ERROR_CLOSE_TIMEOUT.
+ * @note The close frame that answers the one of the peer waits for the handlers of the messages that came before
+ * it, up to this time. After it, the frame has the send timeout to leave: a connection whose send timeouts are all
+ * disabled waits for a peer that does not read.
  * @since 3.0b-21
  */
 CERVER_EXPORT u8 cerver_http_web_socket_settings_set_close_timeout_milliseconds (

@@ -72,7 +72,8 @@ variant_run () {
 	local address=$2
 	local backend=$3
 	local image=$(variant_image "$variant")
-	local command="timeout $VARIANT_SECONDS $(variant_runner "$variant") ./test/bin/http"
+	local runner="timeout $VARIANT_SECONDS $(variant_runner "$variant")"
+	local command="$runner ./test/bin/http && $runner ./test/bin/http2"
 
 	if [ "$variant" = "valgrind" ]; then
 		command="$(variant_install) && $command"

@@ -53,6 +53,29 @@ jobs:
           path: ./autobahn-reports/
           retention-days: 7
 
+  http2-sanitizers:
+    name: Cerver HTTP/2 conformance with the sanitizers
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: address
+            sanitizer: address,undefined
+          - name: thread
+            sanitizer: thread
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Disable address randomization
+        run: sudo sysctl vm.mmap_rnd_bits=28
+
+      - name: HTTP/2
+        env:
+          SANITIZER: ${{ matrix.sanitizer }}
+        run: bash test/http2/run.sh
+
   conformance-sanitizers:
     name: Cerver JSON, JWT, hash & base64 conformance with the sanitizers
     runs-on: ubuntu-latest
@@ -222,7 +245,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [request, lenient, pipeline, loop, multipart, llhttp, parts, url, json, number, writer, scan, jwt, jwk, differential, hash, differential-hash, base64, differential-base64, inflate, deflate, gzip, differential-deflate, tree, receive, packet, client, file, datagram, address, serializer, game, frame, handshake, output, hpack, http2, nghttp2]
+        target: [request, lenient, pipeline, loop, stream, multipart, llhttp, parts, url, json, number, writer, scan, jwt, jwk, differential, hash, differential-hash, base64, differential-base64, inflate, deflate, gzip, differential-deflate, tree, receive, packet, client, file, datagram, address, serializer, game, frame, handshake, output, hpack, http2, nghttp2]
     steps:
       - name: Checkout
         uses: actions/checkout@v6

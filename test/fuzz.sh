@@ -7,9 +7,9 @@ SECONDS_PER_TARGET=${SECONDS_PER_TARGET:-30}
 MAX_LENGTH=${MAX_LENGTH:-16384}
 ARTIFACTS=${ARTIFACTS:-fuzz-artifacts}
 BACKENDS=${BACKENDS:-uring epoll}
-BACKEND_TARGETS=(loop)
+BACKEND_TARGETS=(loop stream)
 
-TARGETS=(request lenient pipeline loop multipart llhttp parts url json number writer scan jwt jwk differential hash differential-hash base64 differential-base64 inflate deflate gzip differential-deflate tree receive packet client file datagram address serializer game frame handshake output response hpack http2 nghttp2)
+TARGETS=(request lenient pipeline loop stream multipart llhttp parts url json number writer scan jwt jwk differential hash differential-hash base64 differential-base64 inflate deflate gzip differential-deflate tree receive packet client file datagram address serializer game frame handshake output response hpack http2 nghttp2)
 
 if [ $# -gt 0 ]; then
 	TARGETS=("$@")

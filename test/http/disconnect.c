@@ -2966,6 +2966,9 @@ static void test_disconnect_drain (void) {
 		disconnect_case_leave (&cases[i]);
 	}
 
+	// a cerver that stops only answers the requests that its event loops took before
+	disconnect_wait_queued (server, 1);
+
 	pthread_t shutdown_thread;
 	test_check_int_eq (pthread_create (&shutdown_thread, NULL, disconnect_shutdown_thread, server->cerver), 0, NULL);
 

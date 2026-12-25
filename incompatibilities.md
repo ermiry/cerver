@@ -3,6 +3,35 @@
 The changes of each version that can break code, binaries or peers built with the version before it, the newest first.
 Unlike `CHANGELOG.md`, which only has the current version, every entry stays here.
 
+## 3.0b-23 (from 3.0b-22)
+
+Only behavior changes, no name does:
+
+- **`cerver_http_set_http2_settings ()` does not take an `initial_window_size` of 0**: it returns 1 and keeps the
+  settings that the cerver had. A stream needs a window to receive the body of its request.
+- **The headers timeout of HTTP/2 also covers a frame that did not arrive whole**: its time counts from its first bytes,
+  and it ends the connection with a GOAWAY frame with `CANCEL`, as a header block without its last frame. The DATA frames
+  of a body that is being received have the times of its request.
+- **The streams of an HTTP/2 connection that fails end at that moment**: their requests do not wait for its GOAWAY frame.
+- **A file that is cut while it is sent over HTTP/2 only resets its stream** with `INTERNAL_ERROR`, when what is left of
+  its response is more than the frame that found it short. The other streams of the connection go on.
+- **The Close of a WebSocket is answered after its handlers took the messages that came before it**, up to its close
+  timeout: `cerver_http_web_socket_send ()` still works in those handlers.
+- **A multi-part body without its last boundary is answered with 400** and its handler does not run; the files that it had
+  saved are removed. A multi-part `Content-Type` without a boundary is also answered with 400, whatever its case and
+  its spaces.
+- **`cerver_http_response_send_file ()` and `cerver_http_response_send_video ()` open their file before they write the
+  head**: one that is not a regular file, or that can not be opened, returns 1 and the request is not answered. A static
+  file that can not be opened is answered with 500. `cerver_http_response_send_video ()` answers a HEAD request with
+  the head of the whole file.
+- **A request without memory for the values of its query or of its body is answered with 500** and its handler does not run.
+- **An event or an error of a cerver with `drop_after_trigger` is unregistered before its action runs**: the action can
+  register another one of the same type, that stays.
+- **A `CERVER_TYPE_CUSTOM` cerver only answers the requests for files when its data is a files cerver**, the one whose
+  delete method is `file_cerver_delete ()`: the others answer them with an error.
+- **A file that `cerver_http_part_move_file ()` moved is not removed with its request**, and neither is what took its
+  first path.
+
 ## 3.0b-22 (from 3.0b-21)
 
 HTTP/2 in the event loops (L7a of the roadmap, RFC 9113 with HPACK, RFC 7541), written by cerver: the requests of its

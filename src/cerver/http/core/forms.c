@@ -6,6 +6,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <time.h>
 
 #include <fcntl.h>
@@ -67,8 +68,8 @@
 
 static Pool *multi_parts_pool = NULL;
 
-static const char *multi_part_header_value = { "multipart/form-data;" };
-static const size_t multi_part_header_value_len = 20;
+static const char *multi_part_header_value = { "multipart/form-data" };
+static const size_t multi_part_header_value_len = 19;
 
 // the last status that a method of the application can reject a request with
 #define HTTP_MPART_REJECTION_LAST_STATUS		599
@@ -133,15 +134,32 @@ void http_multi_parts_return (void *multi_part_ptr) {
 
 bool is_multipart (const char *content) {
 
-	return !strncmp (
-		content,
-		multi_part_header_value, multi_part_header_value_len
-	) ? true : false;
+	if (strncasecmp (content, multi_part_header_value, multi_part_header_value_len)) return false;
+
+	// its type ends there, or its params follow
+	const char *next = content + multi_part_header_value_len;
+	while ((*next == ' ') || (*next == '\t')) next += 1;
+
+	return (*next == '\0') || (*next == ';');
+
+}
+
+// a pair that is not complete, or that the list does not take, is deleted
+// returns 0 on success, 1 if the attribute could not be allocated
+static u8 http_mpart_attribute_add (DoubleList *attributes, const char *name, const char *value) {
+
+	KeyValuePair *pair = key_value_pair_create (name, value);
+	if (pair && pair->key && pair->value && !dlist_insert_at_end (attributes, pair)) return 0;
+
+	key_value_pair_delete (pair);
+
+	return 1;
 
 }
 
 // the attributes of a copy of the header, that is changed
-static void http_mpart_attributes_parse_copy (DoubleList *attributes, char *header_str) {
+// returns 0 on success, 1 if one of the attributes could not be allocated
+static u8 http_mpart_attributes_parse_copy (DoubleList *attributes, char *header_str) {
 
 	char *pair = NULL, *name = NULL, *value = NULL;
 
@@ -154,28 +172,43 @@ static void http_mpart_attributes_parse_copy (DoubleList *attributes, char *head
 		// an attribute without a value ("form-data; name") is ignored
 		if (!value) continue;
 
-		(void) dlist_insert_at_end (
-			attributes,
-			key_value_pair_create (
-				c_string_trim (name),
-				c_string_trim (c_string_strip_quotes (value))
-			)
-		);
+		if (http_mpart_attribute_add (
+			attributes, c_string_trim (name), c_string_trim (c_string_strip_quotes (value))
+		)) return 1;
 	}
+
+	return 0;
 
 }
 
-// without memory for the copy of the header there are no attributes (it read a NULL copy)
-static DoubleList *http_mpart_attributes_parse (char *str) {
+// returns all the attributes, NULL if one of them could not be allocated
+static DoubleList *http_mpart_attributes_parse (const char *str) {
 
 	DoubleList *attributes = dlist_init (key_value_pair_delete, NULL);
 
 	char *header_str = strdup (str);
-	if (attributes && header_str) http_mpart_attributes_parse_copy (attributes, header_str);
+	if (!attributes || !header_str || http_mpart_attributes_parse_copy (attributes, header_str)) {
+		dlist_delete (attributes);
+		attributes = NULL;
+	}
 
 	free (header_str);
 
 	return attributes;
+
+}
+
+// the names of the params of a type are the same with any case (RFC 9110 section 5.6.6)
+static const String *http_mpart_attribute_value (const DoubleList *attributes, const char *name) {
+
+	const String *value = NULL;
+
+	for (ListElement *le = dlist_start (attributes); le && !value; le = le->next) {
+		const KeyValuePair *pair = (const KeyValuePair *) le->data;
+		if (pair->key && !strcasecmp (pair->key->str, name)) value = pair->value;
+	}
+
+	return value;
 
 }
 
@@ -186,16 +219,14 @@ unsigned int http_mpart_get_boundary (
 
 	unsigned int retval = 1;
 
-	if (content_type_len > multi_part_header_value_len) {
-		char *end = (char *) content_type;
-		// end += strlen ("multipart/form-data;");
-		end += multi_part_header_value_len;
-
-		DoubleList *attributes = http_mpart_attributes_parse (end);
+	// the params start after the first separator
+	const size_t type_len = strcspn (content_type, ";");
+	if (content_type_len > type_len) {
+		DoubleList *attributes = http_mpart_attributes_parse (content_type + type_len + 1);
 		if (attributes) {
 			// key_value_pairs_print (attributes);
 
-			const String *original_boundary = cerver_http_query_pairs_get_value (attributes, "boundary");
+			const String *original_boundary = http_mpart_attribute_value (attributes, "boundary");
 			if (original_boundary) {
 				(void) snprintf (
 					boundary, HTTP_MULTI_PART_BOUNDARY_MAX_SIZE - 1,
@@ -539,11 +570,18 @@ int http_receive_handle_mpart_part_data_begin (
 		);
 	}
 
-	// create a new multipart structure to handle new data
-	request->current_part = http_multi_parts_get ();
-	(void) dlist_insert_at_end_unsafe (
-		request->multi_parts, request->current_part
-	);
+	// create a new multipart structure to handle new data,
+	// the callbacks of the part use it without a check and the end of the request releases it from the list
+	MultiPart *part = http_multi_parts_get ();
+	if (!part || dlist_insert_at_end_unsafe (request->multi_parts, part)) {
+		if (part) http_multi_parts_return (part);
+
+		request->current_part = NULL;
+
+		return http_receive_reject (http_receive, server_error, HTTP_RECEIVE_STATUS_UPLOAD_ERROR);
+	}
+
+	request->current_part = part;
 
 	return 0;
 
@@ -773,6 +811,7 @@ int http_receive_handle_mpart_headers_completed (CerverHttpMultipart *parser) {
 			// the part already has an empty list from http_multi_part_new ()
 			dlist_delete (multi_part->params);
 			multi_part->params = http_mpart_attributes_parse (end);
+			if (!multi_part->params) return http_receive_mpart_no_memory (http_receive);
 
 			multi_part->name = key_value_pairs_get_value (multi_part->params, "name");
 			// multi_part->filename = key_value_pairs_get_value (multi_part->params, "filename");

@@ -37,10 +37,12 @@ void cerver_http_http2_settings_init (Http2Settings *settings) {
 }
 
 // the values that a SETTINGS frame can carry, and the ones that a connection can work with: the bytes of a stream
-// that wait for its request are kept in a buffer of the size of the largest window
+// that wait for its request are kept in a buffer of the size of the largest window, and a window of nothing would
+// never let a body start
 static bool http2_settings_are_valid (const Http2Settings *settings) {
 
 	return (settings->max_concurrent_streams > 0)
+		&& (settings->initial_window_size > 0)
 		&& (settings->initial_window_size <= HTTP2_MAX_INITIAL_WINDOW_SIZE)
 		&& (settings->max_frame_size >= HTTP2_FRAME_DEFAULT_MAX_SIZE)
 		&& (settings->max_frame_size <= HTTP2_FRAME_MAX_SIZE)
