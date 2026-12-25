@@ -25,8 +25,14 @@ extern void http2_tests_response (void);
 
 extern void http2_tests_connection (void);
 
+/*** loop ***/
+
+extern void http2_tests_loop (void);
+
 /*** server ***/
 
 extern void http2_tests_server (void);
+
+extern void http2_tests_disconnect (void);
 
 #endif

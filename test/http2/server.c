@@ -1,7 +1,9 @@
+#include <ctype.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <time.h>
 
 #include <dirent.h>
@@ -21,12 +23,14 @@
 
 #include <cerver/http/core/context.h>
 #include <cerver/http/core/http.h>
+#include "cerver/http/core/connection.h"
 #include "cerver/http/core/internal.h"
 #include <cerver/http/core/limits.h>
 #include <cerver/http/core/pool.h>
 #include <cerver/http/core/routes.h>
 #include <cerver/http/http2/frame.h>
 #include <cerver/http/http2/http2.h>
+#include "cerver/http/http2/internal.h"
 #include <cerver/http/http2/stream.h>
 #include <cerver/http/responses/response.h>
 #include <cerver/http/routes/tree.h>
@@ -57,7 +61,7 @@
 #define SERVER_TEST_THREAD_NAME_SIZE		(1 << 5)
 
 // the seconds that a thread that was joined can still be listed
-#define SERVER_TEST_THREAD_EXIT_WAIT		0.25
+#define SERVER_TEST_THREAD_EXIT_WAIT		1.0
 
 // the seconds after the first pass of a drain when a request that it gave up is completed
 #define SERVER_TEST_SECOND_PASS_DELAY		1.5
@@ -67,8 +71,8 @@
 
 // the stream that was parked in a drain of SERVER_TEST_DRAIN_SHORT has its answer when the first pass of the drain
 // ends. The grace of the drain rejects the requests that still wait when its share of its time passed, and the
-// test asks for the answer this many seconds before that: the times of a drain are not scaled
-#define SERVER_TEST_DRAIN_PARKED_MARGIN		1.0
+// test asks for the answer this many seconds before that: the times of that drain are not scaled
+#define SERVER_TEST_DRAIN_PARKED_MARGIN		0.25
 #define SERVER_TEST_DRAIN_PARKED_LIMIT		\
 	((double) SERVER_TEST_DRAIN_SHORT + ((double) CERVER_DRAIN_GRACE_TIMEOUT / (double) EVENT_LOOP_GROUP_REJECT_SHARE) \
 		- SERVER_TEST_DRAIN_PARKED_MARGIN)
@@ -81,13 +85,15 @@
 // connection, and the milliseconds that a response of its cerver has to leave
 #define SERVER_TEST_SLOW_STREAMS			(1 << 6)
 #define SERVER_TEST_SLOW_WINDOW				(1 << 30)
-#define SERVER_TEST_SLOW_SEND_TIMEOUT		1000
+#define SERVER_TEST_SLOW_SEND_TIMEOUT		2000
 
-// the seconds that a client reads nothing, longer than that time; the nanoseconds that a slow one waits after
-// each frame, and the seconds that it takes at least to read everything
-#define SERVER_TEST_SLOW_QUIET				2.5
+// a client that reads slowly: the nanoseconds that it waits after each frame and the milliseconds that a response of
+// its cerver has to leave, both for the scale of the times, and the buffer of its socket. The socket of the cerver
+// takes nothing until a part of its buffer is free, a few hundred milliseconds of this client: the time to send is
+// several times that, and less than what the client takes to read everything
 #define SERVER_TEST_SLOW_FRAME_PAUSE		(4 * 1000 * 1000)
-#define SERVER_TEST_SLOW_LEAST				2.0
+#define SERVER_TEST_SLOW_READ_TIMEOUT		2000
+#define SERVER_TEST_SLOW_READ_BUFFER		(1 << 16)
 
 // the cervers that the test of the second pass of the drain starts
 #define SERVER_TEST_SECOND_PASSES			8
@@ -97,7 +103,7 @@
 
 // the milliseconds that a request has when its response is deferred and nobody completes it, with the scale of
 // the run
-#define SERVER_TEST_DEFERRED_TIMEOUT		1000
+#define SERVER_TEST_DEFERRED_TIMEOUT		2000
 
 // a guard for a test that hangs
 #define SERVER_TEST_ALARM					(1 << 9)
@@ -167,17 +173,34 @@
 // the GOAWAY frames of a cerver that stops: the one that tells it, and the one with its last stream
 #define SERVER_TEST_STOP_GOAWAYS			2
 
-// a send timeout, in milliseconds, longer than a drain of SERVER_TEST_DRAIN_SHORT and that ends in its grace, and
-// the seconds that the teardown of that drain can take over them
-#define SERVER_TEST_FAILED_DRAIN_SEND		3000
+// the seconds that a send timeout has over a drain, so it ends in the grace of that drain, and the seconds that its
+// teardown can take over them
+#define SERVER_TEST_FAILED_DRAIN_OVER		2
 #define SERVER_TEST_FAILED_DRAIN_MARGIN	1.0
 
 // a header block that does not end: the milliseconds that it has, the ones between its frames, the frames that
 // continue it before its time ends and the bytes of each one
 #define SERVER_TEST_BLOCK_TIMEOUT			1200
 #define SERVER_TEST_BLOCK_PAUSE			400
+#define SERVER_TEST_BLOCK_IDLE_TIMEOUT		(1 << 14)
 #define SERVER_TEST_BLOCK_CONTINUATIONS		2
 #define SERVER_TEST_BLOCK_FRAGMENT			(1 << 4)
+#define SERVER_TEST_FRAME_STREAM			3
+#define SERVER_TEST_FRAME_PINGS				4
+#define SERVER_TEST_FRAME_REQUEST_TIMEOUT	(1 << 16)
+
+// the rounds of the cuts of a stream: the ones of the full matrix of test/disconnect.sh, and the ones of any other run
+#define SERVER_TEST_CUT_ROUNDS				(1 << 4)
+#define SERVER_TEST_CUT_LEVEL_VARIABLE		"DISCONNECT_LEVEL"
+#define SERVER_TEST_CUT_LEVEL_FULL			"full"
+
+// the stream that asks for something after another one was cut
+#define SERVER_TEST_CUT_NEXT_STREAM		9
+#define SERVER_TEST_CUT_RESPONSES			3
+
+// the bytes of a request of HTTP/1.1, and of a line of the head of its response
+#define SERVER_TEST_PLAIN_SIZE				(1 << 8)
+#define SERVER_TEST_LINE_SIZE				(1 << 9)
 
 // a setting that a frame has more than once
 #define SERVER_TEST_SETTINGS_TWICE			2
@@ -191,6 +214,7 @@
 // a client that gives back the bytes of each DATA frame at once: the window of its streams, so the frames of a
 // large response are of that size, and the only control frame that it can send, its settings
 #define SERVER_TEST_UPDATE_WINDOW			(1 << 10)
+#define SERVER_TEST_UPDATE_WINDOW_SHORT		(1 << 8)
 #define SERVER_TEST_UPDATE_CONTROL_FRAMES	1
 
 // the frames that a header block in pieces is sent in, and the full frames that take one to the most bytes that
@@ -201,6 +225,9 @@
 
 // a type of frame that RFC 9113 does not have
 #define SERVER_TEST_UNKNOWN_TYPE			0xFA
+
+// the send timeout of a connection that fails, in times of the longest wait of the test
+#define SERVER_TEST_FAILED_SEND_WAITS		3
 
 #define SERVER_TEST_STATUS_OK				200
 #define SERVER_TEST_STATUS_NOT_FOUND		404
@@ -234,8 +261,8 @@
 // the seconds that a stream is held back: more than the ones that a read waits for its client
 #define SERVER_TEST_HOLD_ROUNDS				(CERVER_HTTP_DEFAULT_IDLE_TIMEOUT + 1)
 
-// the milliseconds that the frames of the cerver are waited for before a window is looked at
-#define SERVER_TEST_HOLD_QUIET				200
+// the milliseconds without frames of the cerver before a window is looked at, with the scale of the run
+#define SERVER_TEST_HOLD_QUIET				(test_milliseconds (200))
 
 // the most milliseconds that a stream that is late takes to be answered: some times the ones that a read waits
 // for its client, and far less than the ones that a whole request has
@@ -261,9 +288,11 @@
 #define SERVER_TEST_TABLE_UPDATE_MASK		0xE0
 
 // the milliseconds that a response has to leave when its client never opens the window of its stream, with the
-// scale of the run, and the part of them when its stream is still open
-#define SERVER_TEST_CUT_TIMEOUT				1000
-#define SERVER_TEST_CUT_OPEN_PARTS			2
+// scale of the run
+#define SERVER_TEST_CUT_TIMEOUT				2000
+
+// the part of a time that the clock of a loop, that it reads once in each turn, can be behind the one of a test
+#define SERVER_TEST_LASTED_PARTS			(1 << 3)
 
 #define SERVER_TEST_STATUS_TIMEOUT			408
 
@@ -302,6 +331,9 @@
 
 // what is left of the file whose handler cuts it after it wrote the head of its response: less than a frame
 #define SERVER_TEST_FILE_SHORT_SIZE			(1 << 10)
+#define SERVER_TEST_FILE_SHORT_WINDOW		(1 << 20)
+#define SERVER_TEST_FILE_SHORT_WHOLE		(3 << 15)
+#define SERVER_TEST_FILE_SHORT_RESPONSES	2
 #define SERVER_TEST_BODY_LETTERS			23
 
 #define SERVER_TEST_PIECES					3
@@ -347,6 +379,7 @@ static unsigned int server_test_send_timeout = 0;
 
 // the milliseconds of the headers timeout of the next cerver that starts; 0 keeps the default
 static unsigned int server_test_headers_timeout = 0;
+static unsigned int server_test_idle_timeout = 0;
 
 // the milliseconds of the request timeout of the next cerver that starts; 0 keeps the default
 static unsigned int server_test_request_timeout = 0;
@@ -749,8 +782,14 @@ static ServerTest *server_test_start_with (const Http2Settings *settings, const 
 
 	if (server_test_headers_timeout) {
 		cerver_http_set_headers_timeout_milliseconds (http_cerver, server_test_headers_timeout);
+
+		// the body of a request that waits meanwhile does not end before
+		cerver_http_set_idle_timeout_milliseconds (
+			http_cerver, server_test_idle_timeout ? server_test_idle_timeout : test_milliseconds (SERVER_TEST_BLOCK_IDLE_TIMEOUT)
+		);
 	}
 	server_test_headers_timeout = 0;
+	server_test_idle_timeout = 0;
 
 	if (server_test_request_timeout) {
 		cerver_http_set_request_timeout_milliseconds (http_cerver, server_test_request_timeout);
@@ -818,10 +857,12 @@ static void server_test_client_begin (Http2TestClient *client, const ServerTest 
 }
 
 // the cerver answers a PING with its payload: the frames that are not its answer are skipped
-static void server_test_check_ping (Http2TestClient *client) {
+// returns the streams whose response ended before it
+static unsigned int server_test_ping_ended (Http2TestClient *client) {
 
 	http2_client_send_frame (client, HTTP2_FRAME_TYPE_PING, 0, 0, server_test_ping, HTTP2_FRAME_PING_SIZE);
 
+	unsigned int ended = 0;
 	bool answered = false;
 
 	Http2TestFrame frame;
@@ -834,10 +875,22 @@ static void server_test_check_ping (Http2TestClient *client) {
 			answered = true;
 		}
 
+		else if ((frame.header.type == HTTP2_FRAME_TYPE_DATA) && (frame.header.flags & HTTP2_FRAME_FLAG_END_STREAM)) {
+			ended += 1;
+		}
+
 		http2_client_frame_delete (&frame);
 	}
 
 	test_check_true (answered);
+
+	return ended;
+
+}
+
+static void server_test_check_ping (Http2TestClient *client) {
+
+	(void) server_test_ping_ended (client);
 
 }
 
@@ -937,6 +990,18 @@ static void test_server_preface_split (void) {
 
 }
 
+// a pause can take more than a second with the scale of the run, and one that is not valid would not wait at all
+static void server_test_wait_milliseconds (const unsigned int milliseconds) {
+
+	const struct timespec pause = {
+		(time_t) (milliseconds / SERVER_TEST_MILLISECONDS),
+		(long) (milliseconds % SERVER_TEST_MILLISECONDS) * SERVER_TEST_NANOSECONDS_PER_MILLISECOND
+	};
+
+	test_check_int_eq (nanosleep (&pause, NULL), 0, NULL);
+
+}
+
 // a cerver that serves HTTP/2 serves the requests of HTTP/1.1 as before, also one whose first byte is the one
 // of the preface and arrives alone: its parser gets the byte that matched with the ones that follow
 static void test_server_text (void) {
@@ -949,8 +1014,7 @@ static void test_server_text (void) {
 
 	raw_send (fd, server_test_post_first, strlen (server_test_post_first));
 
-	const struct timespec pause = { 0, (long) test_milliseconds (1 << 6) * 1000000L };
-	(void) nanosleep (&pause, NULL);
+	server_test_wait_milliseconds (test_milliseconds (1 << 6));
 
 	char response[RAW_RESPONSE_SIZE];
 	test_check_int_eq (
@@ -1575,7 +1639,8 @@ static void server_test_unread_full (const Http2TestClient *client) {
 }
 
 // a client that takes all that the cerver can send it, and that reads nothing: its socket fills
-static void server_test_unread_start (Http2TestClient *client, const u16 port) {
+// returns the streams that ended while the last requests arrived: a cerver can have the time for some
+static unsigned int server_test_unread_start (Http2TestClient *client, const u16 port) {
 
 	const u16 setting = HTTP2_SETTING_INITIAL_WINDOW_SIZE;
 	const u32 whole = HTTP2_WINDOW_MAX_SIZE;
@@ -1593,7 +1658,7 @@ static void server_test_unread_start (Http2TestClient *client, const u16 port) {
 	}
 
 	// the cerver handled them all: the answer to a PING comes after them, and it is the last thing that is read
-	server_test_check_ping (client);
+	return server_test_ping_ended (client);
 
 }
 
@@ -1641,20 +1706,18 @@ static void test_server_answers_unread (void) {
 	ServerTest *server = server_test_start (&settings);
 
 	Http2TestClient client;
-	server_test_unread_start (&client, server->port);
+	(void) server_test_unread_start (&client, server->port);
 
 	// only a socket that takes no more tells that its client does not read
 	server_test_unread_full (&client);
 
-	const struct timespec pause = { 0, (long) test_milliseconds (SERVER_TEST_UNREAD_PAUSE) * 1000000L };
-
 	for (unsigned int round = 0; round < SERVER_TEST_ANSWERS_ROUNDS; round++) {
-		(void) nanosleep (&pause, NULL);
+		server_test_wait_milliseconds (test_milliseconds (SERVER_TEST_UNREAD_PAUSE));
 
 		server_test_pings_send (&client, SERVER_TEST_ANSWERS_BATCH);
 	}
 
-	(void) nanosleep (&pause, NULL);
+	server_test_wait_milliseconds (test_milliseconds (SERVER_TEST_UNREAD_PAUSE));
 
 	test_check_unsigned_eq (server_test_unread_goaway (&client), HTTP2_ERROR_ENHANCE_YOUR_CALM, NULL);
 
@@ -1683,13 +1746,12 @@ static void test_server_answers_slow (void) {
 	ServerTest *server = server_test_start (&settings);
 
 	Http2TestClient client;
-	server_test_unread_start (&client, server->port);
+	unsigned int ended = server_test_unread_start (&client, server->port);
 
 	server_test_unread_full (&client);
 
 	const struct timespec pause = { 0, (long) SERVER_TEST_SLOW_READ_PAUSE * 1000000L };
 
-	unsigned int ended = 0;
 	unsigned int frames = 0;
 	unsigned int asked = 0;
 	unsigned int answers = 0;
@@ -1765,10 +1827,8 @@ static void test_server_block_slow (void) {
 		&client, HTTP2_FRAME_TYPE_HEADERS, HTTP2_FRAME_FLAG_END_STREAM, 1, fragment, SERVER_TEST_BLOCK_FRAGMENT
 	);
 
-	const struct timespec pause = { 0, (long) test_milliseconds (SERVER_TEST_BLOCK_PAUSE) * 1000000L };
-
 	for (unsigned int index = 0; index < SERVER_TEST_BLOCK_CONTINUATIONS; index++) {
-		(void) nanosleep (&pause, NULL);
+		server_test_wait_milliseconds (test_milliseconds (SERVER_TEST_BLOCK_PAUSE));
 
 		http2_client_send_frame (&client, HTTP2_FRAME_TYPE_CONTINUATION, 0, 1, fragment, SERVER_TEST_BLOCK_FRAGMENT);
 	}
@@ -1779,6 +1839,177 @@ static void test_server_block_slow (void) {
 	const Http2Stats stats = server_test_stats (server);
 	test_check_true (stats.n_connection_errors == 1);
 	test_check_true (stats.n_abuse_connections == 0);
+
+	http2_client_close (&client);
+
+	server_test_stop (server);
+
+}
+
+// a frame that comes little by little, a part of its header or a part of its payload, has a time to end, also while
+// a stream of its connection is open
+static void server_test_frame_slow (const u8 type, const u32 length, const size_t first) {
+
+	server_test_headers_timeout = test_milliseconds (SERVER_TEST_BLOCK_TIMEOUT);
+
+	ServerTest *server = server_test_start (NULL);
+
+	u8 bytes[HTTP2_FRAME_HEADER_SIZE + SERVER_TEST_BLOCK_FRAGMENT] = { 0 };
+	const Http2Frame frame = {
+		length, type, 0, (u32) ((type == HTTP2_FRAME_TYPE_HEADERS) ? SERVER_TEST_FRAME_STREAM : 0)
+	};
+	http2_frame_header_write (bytes, &frame);
+
+	Http2TestClient client;
+	http2_client_connect (&client, server->port);
+
+	// its request waits for its body
+	http2_client_request (&client, 1, "POST", "/http2/echo", NULL, 0, false);
+	server_test_expect_ping (&client);
+
+	http2_client_send_raw (&client, bytes, first);
+
+	for (size_t index = 0; index < SERVER_TEST_BLOCK_CONTINUATIONS; index++) {
+		server_test_wait_milliseconds (test_milliseconds (SERVER_TEST_BLOCK_PAUSE));
+
+		http2_client_send_raw (&client, bytes + first + index, 1);
+	}
+
+	http2_client_expect_goaway (&client, HTTP2_ERROR_CANCEL);
+
+	http2_client_close (&client);
+
+	server_test_stop (server);
+
+}
+
+static void test_server_frame_slow (void) {
+
+	server_test_frame_slow (HTTP2_FRAME_TYPE_HEADERS, SERVER_TEST_BLOCK_FRAGMENT, 1);
+	server_test_frame_slow (HTTP2_FRAME_TYPE_HEADERS, SERVER_TEST_BLOCK_FRAGMENT, HTTP2_FRAME_HEADER_SIZE + 1);
+	server_test_frame_slow (HTTP2_FRAME_TYPE_PING, HTTP2_FRAME_PING_SIZE, HTTP2_FRAME_HEADER_SIZE + 1);
+
+}
+
+// the connection ends because a frame did not arrive in time, after what its streams are answered
+static void server_test_expect_late (Http2TestClient *client) {
+
+	bool ended = false;
+	while (!ended) {
+		Http2TestFrame answer;
+		http2_client_expect (client, &answer);
+
+		ended = answer.header.type == HTTP2_FRAME_TYPE_GOAWAY;
+		if (ended) {
+			test_check_unsigned_eq (
+				http2_frame_word_read (answer.payload + HTTP2_FRAME_WORD_SIZE), HTTP2_ERROR_CANCEL, NULL
+			);
+		}
+
+		http2_client_frame_delete (&answer);
+	}
+
+}
+
+// a DATA frame that did not arrive whole and that is not of a body that is being received has that time too: without
+// its stream, or with one that ended while it came, also when its request still waits for its application
+static void server_test_data_slow (
+	const char *path, const u32 stream_id, const size_t first, const bool receives
+) {
+
+	server_test_headers_timeout = test_milliseconds (SERVER_TEST_BLOCK_TIMEOUT);
+	server_test_request_timeout = receives ?
+		test_milliseconds (SERVER_TEST_BLOCK_TIMEOUT) : test_milliseconds (SERVER_TEST_FRAME_REQUEST_TIMEOUT);
+
+	ServerTest *server = server_test_start (NULL);
+
+	Http2TestClient client;
+	http2_client_connect (&client, server->port);
+
+	const unsigned int deferred = __atomic_load_n (&server_test_deferred_count, __ATOMIC_SEQ_CST);
+
+	http2_client_request (&client, 1, "POST", path, NULL, 0, false);
+	http2_client_request (&client, SERVER_TEST_FRAME_STREAM, "POST", "/http2/echo", NULL, 0, false);
+	http2_client_send_word (
+		&client, HTTP2_FRAME_TYPE_RST_STREAM, receives ? SERVER_TEST_FRAME_STREAM : stream_id, HTTP2_ERROR_CANCEL
+	);
+	server_test_expect_ping (&client);
+
+	u8 bytes[HTTP2_FRAME_HEADER_SIZE + SERVER_TEST_BLOCK_FRAGMENT] = { 0 };
+	const Http2Frame frame = { SERVER_TEST_BLOCK_FRAGMENT, HTTP2_FRAME_TYPE_DATA, 0, stream_id };
+	http2_frame_header_write (bytes, &frame);
+	http2_client_send_raw (&client, bytes, first);
+
+	server_test_expect_late (&client);
+
+	if (__atomic_load_n (&server_test_deferred_count, __ATOMIC_SEQ_CST) != deferred) {
+		(void) cerver_http_context_authentication_complete (
+			__atomic_load_n (&server_test_deferred_context, __ATOMIC_SEQ_CST), true
+		);
+	}
+
+	http2_client_close (&client);
+
+	server_test_stop (server);
+
+}
+
+static void test_server_data_slow (void) {
+
+	server_test_data_slow ("/http2/echo", SERVER_TEST_FRAME_STREAM, HTTP2_FRAME_HEADER_SIZE + 1, false);
+	server_test_data_slow ("/http2/echo", 1, HTTP2_FRAME_HEADER_SIZE + 1, true);
+	server_test_data_slow ("/http2/echo", 1, HTTP2_FRAME_HEADER_SIZE - 1, true);
+	server_test_data_slow ("/http2/verdict/echo", 1, HTTP2_FRAME_HEADER_SIZE + 1, true);
+
+}
+
+// a frame that comes little by little and ends in time is taken, and the ones of a body only have the times of
+// their request
+static void test_server_frame_pieces (void) {
+
+	server_test_headers_timeout = test_milliseconds (SERVER_TEST_BLOCK_TIMEOUT);
+
+	ServerTest *server = server_test_start (NULL);
+
+	Http2TestClient client;
+	http2_client_connect (&client, server->port);
+
+	http2_client_request (&client, 1, "POST", "/http2/echo", NULL, 0, false);
+
+	// all of them take longer than the time of one
+	u8 bytes[HTTP2_FRAME_HEADER_SIZE + SERVER_TEST_BLOCK_FRAGMENT] = { 0 };
+	Http2Frame frame = { HTTP2_FRAME_PING_SIZE, HTTP2_FRAME_TYPE_PING, 0, 0 };
+	http2_frame_header_write (bytes, &frame);
+
+	for (unsigned int index = 0; index < SERVER_TEST_FRAME_PINGS; index++) {
+		http2_client_send_raw (&client, bytes, HTTP2_FRAME_HEADER_SIZE + 1);
+		server_test_wait_milliseconds (test_milliseconds (SERVER_TEST_BLOCK_TIMEOUT / 3));
+		http2_client_send_raw (&client, bytes + HTTP2_FRAME_HEADER_SIZE + 1, HTTP2_FRAME_PING_SIZE - 1);
+
+		Http2TestFrame answer;
+		http2_client_expect (&client, &answer);
+		test_check_unsigned_eq (answer.header.type, HTTP2_FRAME_TYPE_PING, NULL);
+		test_check_unsigned_eq (answer.header.flags, HTTP2_FRAME_FLAG_ACK, NULL);
+		http2_client_frame_delete (&answer);
+	}
+
+	frame.length = SERVER_TEST_BLOCK_FRAGMENT;
+	frame.type = HTTP2_FRAME_TYPE_DATA;
+	frame.flags = HTTP2_FRAME_FLAG_END_STREAM;
+	frame.stream_id = 1;
+	http2_frame_header_write (bytes, &frame);
+	(void) memset (bytes + HTTP2_FRAME_HEADER_SIZE, 'a', SERVER_TEST_BLOCK_FRAGMENT);
+
+	http2_client_send_raw (&client, bytes, HTTP2_FRAME_HEADER_SIZE + 1);
+	server_test_wait_milliseconds (test_milliseconds (SERVER_TEST_BLOCK_TIMEOUT * 2));
+	http2_client_send_raw (&client, bytes + HTTP2_FRAME_HEADER_SIZE + 1, SERVER_TEST_BLOCK_FRAGMENT - 1);
+
+	Http2TestResponse response;
+	http2_client_response_init (&response, 1);
+	test_check_true (http2_client_collect (&client, &response, 1, HTTP2_TEST_CLIENT_TIMEOUT));
+	test_check_unsigned_eq (response.status, 200, NULL);
+	test_check_true (response.body_size == SERVER_TEST_BLOCK_FRAGMENT);
+	http2_client_response_end (&response);
 
 	http2_client_close (&client);
 
@@ -1820,8 +2051,9 @@ static void test_server_block_flood (void) {
 }
 
 // the DATA that a client was sent pays for its WINDOW_UPDATE frames: one that answers each frame with two of them,
-// of the stream and of the connection, gets a large response whole without sending any control frame
-static void test_server_small_updates (void) {
+// of the stream and of the connection, gets a large response whole without sending any control frame. Also with
+// frames that have less bytes than the ones that pay for an update
+static void server_test_small_updates (const u32 window) {
 
 	Http2Settings settings;
 	cerver_http_http2_settings_init (&settings);
@@ -1830,7 +2062,6 @@ static void test_server_small_updates (void) {
 	ServerTest *server = server_test_start (&settings);
 
 	const u16 setting = HTTP2_SETTING_INITIAL_WINDOW_SIZE;
-	const u32 window = SERVER_TEST_UPDATE_WINDOW;
 
 	Http2TestClient client;
 	http2_client_open (&client, server->port);
@@ -1845,7 +2076,7 @@ static void test_server_small_updates (void) {
 
 	test_check_false (response.reset);
 	test_check_unsigned_eq (response.status, SERVER_TEST_STATUS_OK, NULL);
-	test_check_true (response.max_data_frame <= SERVER_TEST_UPDATE_WINDOW);
+	test_check_true (response.max_data_frame <= window);
 	test_check_true (response.body_size == SERVER_TEST_LARGE_SIZE);
 	test_check_true (server_test_body_check (response.body, response.body_size));
 
@@ -1856,6 +2087,44 @@ static void test_server_small_updates (void) {
 
 	const Http2Stats stats = server_test_stats (server);
 	test_check_true (stats.n_connection_errors == 0);
+
+	http2_client_close (&client);
+
+	server_test_stop (server);
+
+}
+
+static void test_server_small_updates (void) {
+
+	server_test_small_updates (SERVER_TEST_UPDATE_WINDOW);
+
+	server_test_small_updates (SERVER_TEST_UPDATE_WINDOW_SHORT);
+
+}
+
+// the ones that nothing paid for are control frames once the grace of the connection ended
+static void test_server_updates_flood (void) {
+
+	Http2Settings settings;
+	cerver_http_http2_settings_init (&settings);
+	settings.max_control_frames = SERVER_TEST_CONTROL_FRAMES;
+
+	ServerTest *server = server_test_start (&settings);
+
+	Http2TestClient client;
+	http2_client_connect (&client, server->port);
+
+	for (unsigned int index = 0; index < HTTP2_ABUSE_UPDATE_GRACE; index++) {
+		http2_client_send_word (&client, HTTP2_FRAME_TYPE_WINDOW_UPDATE, 0, 1);
+	}
+
+	server_test_check_ping (&client);
+
+	for (unsigned int index = 0; index < (SERVER_TEST_CONTROL_FRAMES * 2); index++) {
+		http2_client_send_word (&client, HTTP2_FRAME_TYPE_WINDOW_UPDATE, 0, 1);
+	}
+
+	server_test_check_goaway (&client, HTTP2_ERROR_ENHANCE_YOUR_CALM);
 
 	http2_client_close (&client);
 
@@ -2136,15 +2405,15 @@ static void test_server_pieces (void) {
 }
 
 // the file of the tests, with the bytes of the large body
-static void server_test_file_create (void) {
+static void server_test_file_create (const size_t size) {
 
-	char *body = (char *) malloc (SERVER_TEST_LARGE_SIZE);
+	char *body = (char *) malloc (size);
 	test_check_ptr (body);
-	server_test_body_fill (body, SERVER_TEST_LARGE_SIZE);
+	server_test_body_fill (body, size);
 
 	FILE *file = fopen (server_test_file_name, "w");
 	test_check_ptr (file);
-	test_check_true (fwrite (body, 1, SERVER_TEST_LARGE_SIZE, file) == SERVER_TEST_LARGE_SIZE);
+	test_check_true (fwrite (body, 1, size, file) == size);
 	(void) fclose (file);
 
 	free (body);
@@ -2154,7 +2423,7 @@ static void server_test_file_create (void) {
 // the bytes of a file leave as DATA frames, the header of each one with its range of the file
 static void test_server_file (void) {
 
-	server_test_file_create ();
+	server_test_file_create (SERVER_TEST_LARGE_SIZE);
 
 	ServerTest *server = server_test_start (NULL);
 
@@ -2185,43 +2454,116 @@ static void test_server_file (void) {
 
 }
 
-// a file that ends before the length that its head said: the frame that took its bytes can not be completed,
-// and a GOAWAY after them would be read as bytes of the file, so the connection ends without one
-static void test_server_file_short (void) {
+// a response takes the whole window of its stream, and of its connection, and waits for the one of its stream, that its
+// client never gives back
+static void server_test_window_take (Http2TestClient *client, const u32 stream_id, const char *path) {
 
-	server_test_file_create ();
+	client->auto_window = false;
+
+	http2_client_request (client, stream_id, "GET", path, NULL, 0, true);
+
+	size_t received = 0;
+
+	Http2TestFrame frame;
+	while (received < HTTP2_WINDOW_DEFAULT_SIZE) {
+		http2_client_expect (client, &frame);
+
+		if (frame.header.type == HTTP2_FRAME_TYPE_DATA) received += frame.header.length;
+
+		// the table of its decoder follows every header block, for the responses that come next
+		if (frame.header.type == HTTP2_FRAME_TYPE_HEADERS) {
+			test_check_unsigned_eq (
+				http2_hpack_decode (client->decoder, frame.payload, frame.header.length, 0, NULL, NULL),
+				HTTP2_HPACK_ERROR_NONE, NULL
+			);
+		}
+
+		http2_client_frame_delete (&frame);
+	}
+
+	// its connection takes the other responses, only its stream stays closed
+	http2_client_send_word (client, HTTP2_FRAME_TYPE_WINDOW_UPDATE, 0, (u32) received);
+
+	client->auto_window = true;
+
+}
+
+// a file that ends before the length that its head said: its stream is reset after the frame that took its bytes,
+// and the other ones of its connection go on
+static void server_test_file_short (const u32 window, const size_t size) {
+
+	server_test_file_create (size);
 
 	ServerTest *server = server_test_start (NULL);
 
 	Http2TestClient client;
-	http2_client_connect (&client, server->port);
+	http2_client_open (&client, server->port);
+
+	const u16 setting = HTTP2_SETTING_INITIAL_WINDOW_SIZE;
+	http2_client_start (&client, &setting, &window, 1);
+
+	const bool whole = window > size;
+	if (whole) http2_client_send_word (&client, HTTP2_FRAME_TYPE_WINDOW_UPDATE, 0, window);
+
 	client.auto_window = true;
 
 	http2_client_request (&client, 1, "GET", "/http2/file/short", NULL, 0, true);
 	http2_client_request (&client, 3, "GET", "/http2/ok", NULL, 0, true);
 
-	bool goaway = false;
-	unsigned int n_data = 0;
+	Http2TestResponse responses[SERVER_TEST_FILE_SHORT_RESPONSES];
+	http2_client_response_init (&responses[0], 1);
+	http2_client_response_init (&responses[1], 3);
+	test_check_true (http2_client_collect (
+		&client, responses, SERVER_TEST_FILE_SHORT_RESPONSES, HTTP2_TEST_CLIENT_TIMEOUT
+	));
 
-	Http2TestFrame frame;
-	while (http2_client_next (&client, &frame, HTTP2_TEST_CLIENT_TIMEOUT)) {
-		if (frame.header.type == HTTP2_FRAME_TYPE_GOAWAY) goaway = true;
-		if ((frame.header.type == HTTP2_FRAME_TYPE_DATA) && (frame.header.stream_id == 1)) n_data += 1;
-
-		http2_client_frame_delete (&frame);
+	// its client never takes it as a whole response
+	test_check_true (responses[0].reset);
+	test_check_unsigned_eq (responses[0].reset_error, HTTP2_ERROR_INTERNAL_ERROR, NULL);
+	test_check_true (responses[0].body_size < size);
+	for (unsigned int index = 0; index < responses[0].n_recorded; index++) {
+		test_check_false (responses[0].flags[index] & HTTP2_FRAME_FLAG_END_STREAM);
 	}
 
-	// the frame of the file never arrived whole, and the connection ended behind its bytes
-	test_check_false (goaway);
-	test_check_unsigned_eq (n_data, 0, NULL);
+	server_test_check_ok (&responses[1]);
 
-	test_check_true (client.closed);
+	http2_client_response_end (&responses[0]);
+	http2_client_response_end (&responses[1]);
+
+	// nothing else of the file comes, and the bytes that were not sent took nothing from the connection
+	server_test_expect_ping (&client);
+
+	// its stream was reset, whatever it was before: the error of a late frame of it is only counted
+	http2_client_send_word (&client, HTTP2_FRAME_TYPE_WINDOW_UPDATE, 1, 0);
+	server_test_expect_ping (&client);
+
+	Http2TestResponse response;
+	http2_client_get (&client, 5, "/http2/large", &response);
+	test_check_true (server_test_body_check (response.body, response.body_size));
+	test_check_true (response.body_size == SERVER_TEST_LARGE_SIZE);
+	http2_client_response_end (&response);
+
+	if (!whole) server_test_window_take (&client, 7, "/http2/large");
+
+	const Http2Stats stats = server_test_stats (server);
+	test_check_true (stats.n_stream_errors == 1);
+	test_check_true (stats.n_connection_errors == 0);
 
 	http2_client_close (&client);
 
 	server_test_stop (server);
 
 	(void) remove (server_test_file_name);
+
+}
+
+// while its frames wait for the window of its client, or for a place in the output, and with all of them there: its
+// stream already ended for the cerver
+static void test_server_file_short (void) {
+
+	server_test_file_short (HTTP2_WINDOW_DEFAULT_SIZE, SERVER_TEST_LARGE_SIZE);
+	server_test_file_short (SERVER_TEST_FILE_SHORT_WINDOW, SERVER_TEST_LARGE_SIZE);
+	server_test_file_short (SERVER_TEST_FILE_SHORT_WINDOW, SERVER_TEST_FILE_SHORT_WHOLE);
 
 }
 
@@ -2567,6 +2909,24 @@ static void server_test_event_threads_expect (const size_t threads) {
 
 }
 
+// waits until the deferred response of a request is not in a state anymore, returns the one that it has
+static unsigned int server_test_deferred_leaves (
+	const CerverHttpContext *context, const HttpConnectionDeferred state
+) {
+
+	const double deadline = test_wait_now () + ((double) TEST_WAIT_SECONDS * (double) test_time_scale ());
+
+	unsigned int current = __atomic_load_n (&context->connection->deferred, __ATOMIC_SEQ_CST);
+	while ((current == (unsigned int) state) && (test_wait_now () < deadline)) {
+		server_test_pause ();
+
+		current = __atomic_load_n (&context->connection->deferred, __ATOMIC_SEQ_CST);
+	}
+
+	return current;
+
+}
+
 // a request whose handler defers its response and returns: returns its context once the request waits for
 // who completes it
 static CerverHttpContext *server_test_deferred_request (
@@ -2581,20 +2941,26 @@ static CerverHttpContext *server_test_deferred_request (
 		test_wait_counter (&server_test_deferred_count, deferred + 1, TEST_WAIT_SECONDS), deferred + 1, NULL
 	);
 
-	// the handler counted itself right before it returned
-	server_test_pause ();
+	CerverHttpContext *context = __atomic_load_n (&server_test_deferred_context, __ATOMIC_SEQ_CST);
 
-	return __atomic_load_n (&server_test_deferred_context, __ATOMIC_SEQ_CST);
+	// the handler counted itself before it returned: until then its request is not given up
+	test_check_true (
+		server_test_deferred_leaves (context, HTTP_CONNECTION_DEFERRED_ASKED) != HTTP_CONNECTION_DEFERRED_ASKED
+	);
+
+	return context;
 
 }
 
-// waits until the cerver tells the owner of a deferred request that its client is gone
+// waits until the cerver tells the owner of a deferred request that its client is gone, and until its loop gave the
+// request up: it tells the first one before the second one, and who completes the request between them is not late
 static bool server_test_client_gone (CerverHttpContext *context) {
 
 	const double deadline = test_wait_now () + ((double) TEST_WAIT_SECONDS * (double) test_time_scale ());
 	while (!cerver_http_context_client_is_gone (context) && (test_wait_now () < deadline)) server_test_pause ();
 
-	return cerver_http_context_client_is_gone (context);
+	return cerver_http_context_client_is_gone (context)
+		&& (server_test_deferred_leaves (context, HTTP_CONNECTION_DEFERRED_WAITING) == HTTP_CONNECTION_DEFERRED_ABANDONED);
 
 }
 
@@ -2629,10 +2995,246 @@ static void server_test_close_deferred_path (const char *path) {
 
 }
 
+// what a stream is doing when it is cut
+typedef enum ServerTestCutState {
+
+	SERVER_TEST_CUT_HEAD,
+	SERVER_TEST_CUT_BODY,
+	SERVER_TEST_CUT_POOL,
+	SERVER_TEST_CUT_PARKED,
+	SERVER_TEST_CUT_DEFERRED,
+	SERVER_TEST_CUT_DEFERRED_POOL,
+	SERVER_TEST_CUT_WRITING,
+	SERVER_TEST_CUT_WRITING_POOL,
+
+	SERVER_TEST_CUT_STATES
+
+} ServerTestCutState;
+
+// how it is cut: its client ends its connection, resets it, or resets only the stream
+typedef enum ServerTestCutForm {
+
+	SERVER_TEST_CUT_END,
+	SERVER_TEST_CUT_CONNECTION_RESET,
+	SERVER_TEST_CUT_STREAM_RESET,
+
+	SERVER_TEST_CUT_FORMS
+
+} ServerTestCutForm;
+
+// a request that is being read: its head without its last frame, or its body without its end
+static void server_test_cut_reading (Http2TestClient *client, const bool head) {
+
+	const Http2TestField length = { "content-length", server_test_read_length };
+
+	if (head) {
+		const Http2TestField fields[] = { { ":method", "GET" }, { ":scheme", "http" }, { ":path", "/http2/ok" } };
+
+		size_t size = 0;
+		const u8 *block = http2_client_block (client, fields, sizeof (fields) / sizeof (fields[0]), &size);
+
+		http2_client_send_frame (
+			client, HTTP2_FRAME_TYPE_HEADERS, HTTP2_FRAME_FLAG_END_STREAM, 1, block, size
+		);
+	}
+
+	else {
+		http2_client_request (client, 1, "POST", "/http2/echo", &length, 1, false);
+		http2_client_send_data (client, 1, server_test_piece, sizeof (server_test_piece) - 1, false);
+	}
+
+}
+
+// takes a stream to its state, returns its id; the handlers that a test holds are counted
+static u32 server_test_cut_reach (
+	Http2TestClient *client, const ServerTestCutState state, unsigned int *held, CerverHttpContext **context
+) {
+
+	u32 stream_id = 1;
+
+	switch (state) {
+		case SERVER_TEST_CUT_POOL:
+			server_test_held_request (client, stream_id, "/http2/held");
+			*held = 1;
+			break;
+
+		case SERVER_TEST_CUT_PARKED:
+			server_test_narrow_fill (client);
+			stream_id = SERVER_TEST_PARKED_STREAM;
+			*held = 2;
+			break;
+
+		case SERVER_TEST_CUT_DEFERRED:
+			*context = server_test_deferred_request (client, stream_id, "/http2/deferred");
+			break;
+
+		case SERVER_TEST_CUT_DEFERRED_POOL:
+			*context = server_test_deferred_request (client, stream_id, "/http2/deferred/pool");
+			break;
+
+		case SERVER_TEST_CUT_WRITING: server_test_window_take (client, 1, "/http2/large"); break;
+		case SERVER_TEST_CUT_WRITING_POOL: server_test_window_take (client, 1, "/http2/large/pool"); break;
+
+		default: server_test_cut_reading (client, state == SERVER_TEST_CUT_HEAD); break;
+	}
+
+	return stream_id;
+
+}
+
+// the connection of a stream that was reset goes on; the one of any other cut is over for its client
+static void server_test_cut_apply (Http2TestClient *client, const u32 stream_id, const ServerTestCutForm form) {
+
+	if (form == SERVER_TEST_CUT_STREAM_RESET) {
+		http2_client_send_word (client, HTTP2_FRAME_TYPE_RST_STREAM, stream_id, HTTP2_ERROR_CANCEL);
+
+		server_test_check_ping (client);
+	}
+
+	else {
+		// a close that does not wait resets the connection
+		const struct linger reset = { 1, 0 };
+		if (form == SERVER_TEST_CUT_CONNECTION_RESET) {
+			test_check_int_eq (setsockopt (client->fd, SOL_SOCKET, SO_LINGER, &reset, sizeof (struct linger)), 0, NULL);
+		}
+
+		http2_client_close (client);
+	}
+
+}
+
+// the connection of a stream that was reset answers the next one, and the two that had the pool of a parked one
+static void server_test_cut_next (Http2TestClient *client, const bool parked) {
+
+	Http2TestResponse responses[SERVER_TEST_CUT_RESPONSES];
+	http2_client_response_init (&responses[0], SERVER_TEST_CUT_NEXT_STREAM);
+	http2_client_response_init (&responses[1], 1);
+	http2_client_response_init (&responses[2], 3);
+
+	const unsigned int count = parked ? SERVER_TEST_CUT_RESPONSES : 1;
+
+	http2_client_request (client, SERVER_TEST_CUT_NEXT_STREAM, "GET", "/http2/ok", NULL, 0, true);
+	test_check_true (http2_client_collect (client, responses, count, HTTP2_TEST_CLIENT_TIMEOUT));
+
+	for (unsigned int index = 0; index < count; index++) server_test_check_ok (&responses[index]);
+
+	for (unsigned int index = 0; index < SERVER_TEST_CUT_RESPONSES; index++) {
+		http2_client_response_end (&responses[index]);
+	}
+
+}
+
+static void server_test_cut (const ServerTest *server, const ServerTestCutState state, const ServerTestCutForm form) {
+
+	const unsigned int handled = __atomic_load_n (&server_test_handled, __ATOMIC_SEQ_CST);
+
+	Http2TestClient client;
+	http2_client_connect (&client, server->port);
+
+	unsigned int held = 0;
+	CerverHttpContext *context = NULL;
+	const u32 stream_id = server_test_cut_reach (&client, state, &held, &context);
+
+	server_test_cut_apply (&client, stream_id, form);
+
+	// who completes a request whose stream was cut is told that it is late
+	if (context) {
+		test_check_true (server_test_client_gone (context));
+		test_check_unsigned_eq (cerver_http_context_complete (context), 1, NULL);
+	}
+
+	// the cerver answers others before the handlers that are held go on, and once they ended
+	server_test_request_ok (server);
+
+	__atomic_store_n (&server_test_released, 1, __ATOMIC_SEQ_CST);
+
+	test_check_unsigned_eq (
+		test_wait_counter (&server_test_handled, handled + held + 1, TEST_WAIT_SECONDS), handled + held + 1, NULL
+	);
+
+	if (form == SERVER_TEST_CUT_STREAM_RESET) {
+		server_test_cut_next (&client, state == SERVER_TEST_CUT_PARKED);
+
+		http2_client_close (&client);
+	}
+
+}
+
+static unsigned int server_test_cut_rounds (void) {
+
+	const char *level = getenv (SERVER_TEST_CUT_LEVEL_VARIABLE);
+
+	return (level && !strcmp (level, SERVER_TEST_CUT_LEVEL_FULL)) ? SERVER_TEST_CUT_ROUNDS : 1;
+
+}
+
+// a stream that is cut in each of its states: its cerver goes on with the others, and nothing is left when it is
+// drained. A head whose last frame did not arrive only takes the frames that end it, so its stream is not reset
+static void test_server_cuts (void) {
+
+	const size_t threads = server_test_event_threads_alive ();
+	const unsigned int rounds = server_test_cut_rounds ();
+
+	ServerTest *server = server_test_start (NULL);
+
+	for (unsigned int round = 0; round < rounds; round++) {
+		for (unsigned int state = 0; state < SERVER_TEST_CUT_STATES; state++) {
+			for (unsigned int form = 0; form < SERVER_TEST_CUT_FORMS; form++) {
+				if ((state != SERVER_TEST_CUT_HEAD) || (form != SERVER_TEST_CUT_STREAM_RESET)) {
+					server_test_cut (server, (ServerTestCutState) state, (ServerTestCutForm) form);
+				}
+			}
+		}
+	}
+
+	server_test_stop (server);
+
+	server_test_event_threads_expect (threads);
+
+}
+
 static void test_server_close_deferred (void) {
 
 	server_test_close_deferred_path ("/http2/deferred");
 	server_test_close_deferred_path ("/http2/deferred/pool");
+
+}
+
+// the time of a frame whose stream ends while it comes counts from that end, also with another stream that stays
+// open and that receives no body
+static void test_server_data_orphan (void) {
+
+	const unsigned int timeout = test_milliseconds (SERVER_TEST_BLOCK_TIMEOUT);
+	server_test_headers_timeout = timeout;
+	server_test_idle_timeout = timeout;
+	server_test_request_timeout = test_milliseconds (SERVER_TEST_FRAME_REQUEST_TIMEOUT);
+
+	ServerTest *server = server_test_start (NULL);
+
+	Http2TestClient client;
+	http2_client_connect (&client, server->port);
+
+	CerverHttpContext *context = server_test_deferred_request (&client, 1, "/http2/deferred");
+
+	const double start = test_wait_now ();
+
+	http2_client_request (&client, SERVER_TEST_FRAME_STREAM, "POST", "/http2/echo", NULL, 0, false);
+
+	u8 bytes[HTTP2_FRAME_HEADER_SIZE + SERVER_TEST_BLOCK_FRAGMENT] = { 0 };
+	const Http2Frame frame = { SERVER_TEST_BLOCK_FRAGMENT, HTTP2_FRAME_TYPE_DATA, 0, SERVER_TEST_FRAME_STREAM };
+	http2_frame_header_write (bytes, &frame);
+	http2_client_send_raw (&client, bytes, HTTP2_FRAME_HEADER_SIZE + 1);
+
+	server_test_expect_late (&client);
+
+	// the time of the body, and then the one of the frame
+	test_check_true ((test_wait_now () - start) >= ((2.0 * timeout) / SERVER_TEST_MILLISECONDS));
+
+	(void) cerver_http_context_complete (context);
+
+	http2_client_close (&client);
+
+	server_test_stop (server);
 
 }
 
@@ -2862,15 +3464,27 @@ static void test_server_settle_shared (void) {
 
 }
 
-// a cerver whose responses have a second to leave, and a client that takes as much as the cerver has for it:
+// every connection that the loops of a cerver accepted ended: none of them is still being ended by its backend
+static void server_test_wait_ended (const Cerver *cerver) {
+
+	const double deadline = test_wait_now () + ((double) TEST_WAIT_SECONDS * (double) test_time_scale ());
+	while (
+		(event_loop_group_ended (cerver) != event_loop_group_accepted (cerver)) && (test_wait_now () < deadline)
+	) {
+		server_test_pause ();
+	}
+
+}
+
+// a cerver whose responses have a time to leave, and a client that takes as much as the cerver has for it:
 // only its socket limits what it gets. It asks for more than its socket and the one of the cerver keep
-static ServerTest *server_test_slow_start (Http2TestClient *client) {
+static ServerTest *server_test_slow_start (Http2TestClient *client, const unsigned int send_timeout) {
 
 	Http2Settings settings;
 	cerver_http_http2_settings_init (&settings);
 	settings.max_concurrent_streams = SERVER_TEST_SLOW_STREAMS;
 
-	server_test_send_timeout = SERVER_TEST_SLOW_SEND_TIMEOUT;
+	server_test_send_timeout = send_timeout;
 
 	ServerTest *server = server_test_start (&settings);
 
@@ -2894,11 +3508,11 @@ static ServerTest *server_test_slow_start (Http2TestClient *client) {
 static void test_server_send_timeout (void) {
 
 	Http2TestClient client;
-	ServerTest *server = server_test_slow_start (&client);
+	ServerTest *server = server_test_slow_start (&client, SERVER_TEST_SLOW_SEND_TIMEOUT);
 
-	// longer than the time to send, without reading
-	const double when = test_wait_now () + SERVER_TEST_SLOW_QUIET;
-	while (test_wait_now () < when) server_test_pause ();
+	// its client reads nothing until the cerver ended it, however long a slow one takes to fill the sockets
+	server_test_wait_ended (server->cerver);
+	test_check_true (event_loop_group_ended (server->cerver) == event_loop_group_accepted (server->cerver));
 
 	// what its socket kept is read, and nothing follows it
 	test_check_true (http2_client_wait_end (&client, TEST_WAIT_SECONDS * SERVER_TEST_MILLISECONDS));
@@ -2917,8 +3531,13 @@ static void test_server_send_timeout (void) {
 // response arrives whole
 static void test_server_send_slow (void) {
 
+	const unsigned int send_timeout = SERVER_TEST_SLOW_READ_TIMEOUT * test_time_scale ();
+
 	Http2TestClient client;
-	ServerTest *server = server_test_slow_start (&client);
+	ServerTest *server = server_test_slow_start (&client, send_timeout);
+
+	const int buffer = SERVER_TEST_SLOW_READ_BUFFER;
+	test_check_int_eq (setsockopt (client.fd, SOL_SOCKET, SO_RCVBUF, &buffer, sizeof (buffer)), 0, NULL);
 
 	const double started = test_wait_now ();
 
@@ -2938,7 +3557,7 @@ static void test_server_send_slow (void) {
 
 			if (frame.header.flags & HTTP2_FRAME_FLAG_END_STREAM) ended += 1;
 
-			server_test_pause_for (SERVER_TEST_SLOW_FRAME_PAUSE);
+			server_test_pause_for ((long) SERVER_TEST_SLOW_FRAME_PAUSE * (long) test_time_scale ());
 		}
 
 		http2_client_frame_delete (&frame);
@@ -2949,7 +3568,7 @@ static void test_server_send_slow (void) {
 	test_check_true (received == ((size_t) SERVER_TEST_SLOW_STREAMS * SERVER_TEST_LARGE_SIZE));
 
 	// it took longer than the time that a response has to leave
-	test_check_true ((test_wait_now () - started) > SERVER_TEST_SLOW_LEAST);
+	test_check_true ((test_wait_now () - started) > ((double) send_timeout / SERVER_TEST_MILLISECONDS));
 
 	http2_client_close (&client);
 
@@ -3115,7 +3734,7 @@ static void server_test_files_fill (ServerTestFiles *files) {
 // their descriptors are closed when it leaves
 static void test_server_files_unread (void) {
 
-	server_test_file_create ();
+	server_test_file_create (SERVER_TEST_LARGE_SIZE);
 
 	server_test_send_timeout = SERVER_TEST_FILES_SEND_WAITS
 		* TEST_WAIT_SECONDS * SERVER_TEST_MILLISECONDS * test_time_scale ();
@@ -3252,23 +3871,11 @@ static void test_server_connection_requests (void) {
 
 }
 
-// every connection that the loops of a cerver accepted ended: none of them is still being ended by its backend
-static void server_test_wait_ended (const Cerver *cerver) {
-
-	const double deadline = test_wait_now () + ((double) TEST_WAIT_SECONDS * (double) test_time_scale ());
-	while (
-		(event_loop_group_ended (cerver) != event_loop_group_accepted (cerver)) && (test_wait_now () < deadline)
-	) {
-		server_test_pause ();
-	}
-
-}
-
 // a connection that ends because of an error still has to send what it wrote and the frame that tells why:
 // a client that does not read them is waited for the send timeout of the cerver, and its connection ends
 static void test_server_failed_unread (void) {
 
-	server_test_send_timeout = SERVER_TEST_SLOW_SEND_TIMEOUT;
+	server_test_send_timeout = test_milliseconds (SERVER_TEST_SLOW_SEND_TIMEOUT);
 
 	ServerTest *server = server_test_start (NULL);
 	const Cerver *cerver = server->cerver;
@@ -3279,7 +3886,7 @@ static void test_server_failed_unread (void) {
 	const u64 ended = event_loop_group_ended (cerver);
 
 	Http2TestClient client;
-	server_test_unread_start (&client, server->port);
+	(void) server_test_unread_start (&client, server->port);
 
 	// its socket is full before the send timeout of what waits in it ends
 	const struct timespec pause = { 0, (long) SERVER_TEST_UNREAD_PAUSE * 1000000L };
@@ -3302,6 +3909,36 @@ static void test_server_failed_unread (void) {
 
 }
 
+// the streams of a connection that ends because of an error end with it, not when its client took what it wrote:
+// who still handles a request is told at once
+static void test_server_failed_streams (void) {
+
+	// longer than the wait for the request
+	server_test_send_timeout = SERVER_TEST_FAILED_SEND_WAITS
+		* TEST_WAIT_SECONDS * SERVER_TEST_MILLISECONDS * test_time_scale ();
+
+	ServerTest *server = server_test_start (NULL);
+
+	Http2TestClient client;
+	(void) server_test_unread_start (&client, server->port);
+
+	CerverHttpContext *context = server_test_deferred_request (
+		&client, (SERVER_TEST_UNREAD_STREAMS * 2) + 1, "/http2/deferred"
+	);
+
+	test_check_false (cerver_http_context_client_is_gone (context));
+
+	http2_client_send_frame (&client, HTTP2_FRAME_TYPE_PING, 0, 0, server_test_ping, HTTP2_FRAME_WORD_SIZE);
+
+	test_check_true (server_test_client_gone (context));
+	test_check_unsigned_eq (cerver_http_context_complete (context), 1, NULL);
+
+	http2_client_close (&client);
+
+	server_test_stop (server);
+
+}
+
 // a cerver that stops with a connection that ended because of an error and whose client does not read, with
 // the milliseconds of its send timeout and the seconds of its drain: it is torn down before a limit of seconds
 static void server_test_failed_drain_with (
@@ -3316,7 +3953,7 @@ static void server_test_failed_drain_with (
 	ServerTest *server = server_test_start (NULL);
 
 	Http2TestClient client;
-	server_test_unread_start (&client, server->port);
+	(void) server_test_unread_start (&client, server->port);
 
 	const struct timespec pause = { 0, (long) SERVER_TEST_UNREAD_PAUSE * 1000000L };
 	(void) nanosleep (&pause, NULL);
@@ -3358,8 +3995,8 @@ static void server_test_failed_drain_with (
 static void test_server_failed_drain (void) {
 
 	server_test_failed_drain_with (
-		SERVER_TEST_SLOW_SEND_TIMEOUT, SERVER_TEST_DRAIN_TIMEOUT,
-		(double) SERVER_TEST_DRAIN_TIMEOUT / SERVER_TEST_FAILED_DRAIN_SHARE
+		test_milliseconds (SERVER_TEST_SLOW_SEND_TIMEOUT), SERVER_TEST_DRAIN_TIMEOUT * test_time_scale (),
+		(double) (SERVER_TEST_DRAIN_TIMEOUT * test_time_scale ()) / SERVER_TEST_FAILED_DRAIN_SHARE
 	);
 
 }
@@ -3368,9 +4005,12 @@ static void test_server_failed_drain (void) {
 // the drain ends: it ends in its grace, so the cerver is drained and its loops end
 static void test_server_failed_drain_short (void) {
 
+	const unsigned int drain = SERVER_TEST_DRAIN_SHORT * test_time_scale ();
+
 	server_test_failed_drain_with (
-		SERVER_TEST_FAILED_DRAIN_SEND, SERVER_TEST_DRAIN_SHORT,
-		(double) (SERVER_TEST_DRAIN_SHORT + CERVER_DRAIN_GRACE_TIMEOUT) + SERVER_TEST_FAILED_DRAIN_MARGIN
+		(drain + SERVER_TEST_FAILED_DRAIN_OVER) * SERVER_TEST_MILLISECONDS, drain,
+		(double) (drain + CERVER_DRAIN_GRACE_TIMEOUT)
+			+ (SERVER_TEST_FAILED_DRAIN_MARGIN * (double) test_time_scale ())
 	);
 
 }
@@ -3941,7 +4581,7 @@ static void test_server_window_settings (void) {
 // the body of a response that waits for the window of its stream gets to a size, and nothing follows it
 static void server_test_window_body (Http2TestClient *client, Http2TestResponse *response, const size_t size) {
 
-	const double deadline = test_wait_now () + (double) TEST_WAIT_SECONDS;
+	const double deadline = test_wait_now () + ((double) TEST_WAIT_SECONDS * (double) test_time_scale ());
 	while ((response->body_size < size) && !client->closed && (test_wait_now () < deadline)) {
 		(void) http2_client_collect (client, response, 1, HTTP2_TEST_CLIENT_QUIET);
 	}
@@ -4044,6 +4684,15 @@ static void test_server_table_empty (void) {
 
 }
 
+// what ends with a time never ends before it: a slow machine only makes it longer
+static void server_test_check_lasted (const double started, const unsigned int milliseconds) {
+
+	const double lasted = (test_wait_now () - started) * (double) SERVER_TEST_MILLISECONDS;
+
+	test_check_true (lasted >= (double) (milliseconds - (milliseconds / SERVER_TEST_LASTED_PARTS)));
+
+}
+
 // a client that reads its connection and never opens the window of a stream: its response has the time to send
 // to leave, and then only its stream ends, with the error of a response that was cut. Its connection goes on
 static void test_server_window_timeout (void) {
@@ -4061,6 +4710,8 @@ static void test_server_window_timeout (void) {
 	http2_client_open (&client, server->port);
 	http2_client_start (&client, &setting, &small, 1);
 
+	const double started = test_wait_now ();
+
 	http2_client_request (&client, 1, "GET", "/http2/large", NULL, 0, true);
 
 	Http2TestFrame frame;
@@ -4076,11 +4727,11 @@ static void test_server_window_timeout (void) {
 	test_check_unsigned_eq (frame.header.length, SERVER_TEST_WINDOW_SMALL, NULL);
 	http2_client_frame_delete (&frame);
 
-	// the connection is read, and its stream is still open
+	// the connection is read, and its stream ends when its response had its whole time
 	server_test_check_ping (&client);
-	test_check_true (http2_client_quiet (&client, (int) (timeout / SERVER_TEST_CUT_OPEN_PARTS)));
 
 	http2_client_expect_reset (&client, 1, HTTP2_ERROR_INTERNAL_ERROR);
+	server_test_check_lasted (started, timeout);
 
 	// no GOAWAY follows it, and the next stream is answered
 	Http2TestResponse response;
@@ -4280,7 +4931,7 @@ static void test_server_body_padded (void) {
 // the window of a stream that its client filled opens again, nothing else arrives before
 static void server_test_window_wait (Http2TestClient *client, const u32 stream_id) {
 
-	const double deadline = test_wait_now () + (double) TEST_WAIT_SECONDS;
+	const double deadline = test_wait_now () + ((double) TEST_WAIT_SECONDS * (double) test_time_scale ());
 	while ((client->stream_windows[stream_id] <= 0) && (test_wait_now () < deadline)) {
 		test_check_true (http2_client_quiet (client, SERVER_TEST_HOLD_QUIET));
 		test_check_false (client->closed);
@@ -4568,12 +5219,15 @@ static void server_test_hold_open (
 
 }
 
-// what the client can still send in a stream, once the cerver said all that it had to
-static i64 server_test_hold_window (Http2TestClient *client, const u32 stream_id) {
+// what the client can still send in a stream gets to a size, and it stays there while the cerver says nothing
+static void server_test_hold_window (Http2TestClient *client, const u32 stream_id, const i64 size) {
 
-	test_check_true (http2_client_quiet (client, SERVER_TEST_HOLD_QUIET));
+	const double deadline = test_wait_now () + ((double) TEST_WAIT_SECONDS * (double) test_time_scale ());
+	do {
+		test_check_true (http2_client_quiet (client, SERVER_TEST_HOLD_QUIET));
+	} while ((client->stream_windows[stream_id] != size) && (test_wait_now () < deadline));
 
-	return client->stream_windows[stream_id];
+	test_check_true (client->stream_windows[stream_id] == size);
 
 }
 
@@ -4615,14 +5269,14 @@ static void test_server_buffered_hold (void) {
 	// the first two streams, under the limit
 	server_test_hold_open (&client, 1, "3000", body);
 	server_test_hold_open (&client, 3, "3000", body);
-	test_check_true (server_test_hold_window (&client, 1) == whole);
+	server_test_hold_window (&client, 1, whole);
 	test_check_true (client.stream_windows[3] == whole);
 
 	// the next ones pass it: what they sent is not given back
 	server_test_hold_open (&client, 5, "3000", body);
 	server_test_hold_open (&client, 7, "3000", body);
 	server_test_hold_open (&client, 9, "3000", body);
-	test_check_true (server_test_hold_window (&client, 5) == held);
+	server_test_hold_window (&client, 5, held);
 	test_check_true (client.stream_windows[7] == held);
 	test_check_true (client.stream_windows[9] == held);
 
@@ -4630,13 +5284,13 @@ static void test_server_buffered_hold (void) {
 	// that is left goes on over it
 	http2_client_send_word (&client, HTTP2_FRAME_TYPE_RST_STREAM, 1, HTTP2_ERROR_CANCEL);
 	http2_client_send_word (&client, HTTP2_FRAME_TYPE_RST_STREAM, 3, HTTP2_ERROR_CANCEL);
-	test_check_true (server_test_hold_window (&client, 5) == whole);
+	server_test_hold_window (&client, 5, whole);
 	test_check_true (client.stream_windows[7] == held);
 	test_check_true (client.stream_windows[9] == held);
 
 	// it ends and its request leaves: the two that are left are under the limit
 	server_test_hold_finish (&client, 5, body, SERVER_TEST_HOLD_PART, SERVER_TEST_HOLD_SMALL);
-	test_check_true (server_test_hold_window (&client, 7) == whole);
+	server_test_hold_window (&client, 7, whole);
 	test_check_true (client.stream_windows[9] == whole);
 
 	server_test_hold_finish (&client, 7, body, SERVER_TEST_HOLD_PART, SERVER_TEST_HOLD_SMALL);
@@ -4645,7 +5299,7 @@ static void test_server_buffered_hold (void) {
 	// nothing is counted of the streams that ended: two bodies fit again
 	server_test_hold_open (&client, 11, "3000", body);
 	server_test_hold_open (&client, 13, "3000", body);
-	test_check_true (server_test_hold_window (&client, 11) == whole);
+	server_test_hold_window (&client, 11, whole);
 	test_check_true (client.stream_windows[13] == whole);
 
 	server_test_hold_finish (&client, 11, body, SERVER_TEST_HOLD_PART, SERVER_TEST_HOLD_SMALL);
@@ -4691,23 +5345,23 @@ static void test_server_form_hold (void) {
 	server_test_form_send (&client, 1, SERVER_TEST_FORM_PART, false);
 	server_test_form_send (&client, 3, SERVER_TEST_FORM_PART, false);
 	server_test_form_send (&client, 5, SERVER_TEST_FORM_PART, false);
-	test_check_true (server_test_hold_window (&client, 1) == whole);
+	server_test_hold_window (&client, 1, whole);
 
 	// a body that alone is under the limit: with the forms the connection keeps more
 	server_test_hold_open (&client, 7, "3000", body);
-	test_check_true (server_test_hold_window (&client, 7) == held);
+	server_test_hold_window (&client, 7, held);
 
 	http2_client_send_word (&client, HTTP2_FRAME_TYPE_RST_STREAM, 1, HTTP2_ERROR_CANCEL);
 	http2_client_send_word (&client, HTTP2_FRAME_TYPE_RST_STREAM, 3, HTTP2_ERROR_CANCEL);
 	http2_client_send_word (&client, HTTP2_FRAME_TYPE_RST_STREAM, 5, HTTP2_ERROR_CANCEL);
-	test_check_true (server_test_hold_window (&client, 7) == whole);
+	server_test_hold_window (&client, 7, whole);
 
 	server_test_hold_finish (&client, 7, body, SERVER_TEST_HOLD_PART, SERVER_TEST_HOLD_SMALL);
 
 	// nothing is counted of the forms that left: two bodies fit again
 	server_test_hold_open (&client, 9, "3000", body);
 	server_test_hold_open (&client, 11, "3000", body);
-	test_check_true (server_test_hold_window (&client, 9) == whole);
+	server_test_hold_window (&client, 9, whole);
 	test_check_true (client.stream_windows[11] == whole);
 
 	server_test_hold_finish (&client, 9, body, SERVER_TEST_HOLD_PART, SERVER_TEST_HOLD_SMALL);
@@ -4756,7 +5410,7 @@ static void test_server_buffered_release (void) {
 	server_test_hold_open (&client, 1, "3000", body);
 	server_test_hold_open (&client, 3, "3000", body);
 	server_test_hold_open (&client, 5, "3000", body);
-	test_check_true (server_test_hold_window (&client, 1) == whole);
+	server_test_hold_window (&client, 1, whole);
 	test_check_true (client.stream_windows[3] == whole);
 	test_check_true (client.stream_windows[5] == held);
 
@@ -4824,7 +5478,7 @@ static void test_server_buffered_idle (void) {
 	server_test_hold_open (&client, 1, "3000", body);
 	server_test_hold_open (&client, 3, "3000", body);
 	server_test_hold_open (&client, 5, "3000", body);
-	test_check_true (server_test_hold_window (&client, 5) == held);
+	server_test_hold_window (&client, 5, held);
 
 	// the first two send a byte in each second, for longer than a read waits: the last one can send nothing
 	size_t sent = SERVER_TEST_HOLD_PART;
@@ -4839,7 +5493,7 @@ static void test_server_buffered_idle (void) {
 	test_check_true (client.stream_windows[5] == held);
 
 	server_test_hold_finish (&client, 1, body, sent, SERVER_TEST_HOLD_SMALL);
-	test_check_true (server_test_hold_window (&client, 5) == whole);
+	server_test_hold_window (&client, 5, whole);
 
 	server_test_hold_finish (&client, 3, body, sent, SERVER_TEST_HOLD_SMALL);
 	server_test_hold_finish (&client, 5, body, SERVER_TEST_HOLD_PART, SERVER_TEST_HOLD_SMALL);
@@ -4879,12 +5533,12 @@ static void test_server_buffered_late (void) {
 	server_test_hold_open (&client, 1, "3000", body);
 	server_test_hold_open (&client, 3, "3000", body);
 	server_test_hold_open (&client, 5, "3000", body);
-	test_check_true (server_test_hold_window (&client, 5) == held);
+	server_test_hold_window (&client, 5, held);
 
 	// the streams before it end, and it gets its window
 	server_test_hold_finish (&client, 1, body, SERVER_TEST_HOLD_PART, SERVER_TEST_HOLD_SMALL);
 	server_test_hold_finish (&client, 3, body, SERVER_TEST_HOLD_PART, SERVER_TEST_HOLD_SMALL);
-	test_check_true (server_test_hold_window (&client, 5) == whole);
+	server_test_hold_window (&client, 5, whole);
 
 	Http2TestResponse response;
 	http2_client_response_init (&response, 5);
@@ -5192,6 +5846,38 @@ static void test_server_update_overflow (void) {
 
 }
 
+// a stream that the cerver reset is not reset again by the frames that its client sent before it knew (RFC 9113
+// section 5.4.2)
+static void test_server_update_repeated (void) {
+
+	ServerTest *server = server_test_start (NULL);
+
+	Http2TestClient client;
+	http2_client_connect (&client, server->port);
+
+	server_test_held_request (&client, 1, "/http2/held");
+
+	http2_client_send_word (&client, HTTP2_FRAME_TYPE_WINDOW_UPDATE, 1, 0);
+	http2_client_send_word (&client, HTTP2_FRAME_TYPE_WINDOW_UPDATE, 1, 0);
+	http2_client_expect_reset (&client, 1, HTTP2_ERROR_PROTOCOL_ERROR);
+
+	// a second reset would come before the answer of its PING frame
+	server_test_held_dropped (&client, 3);
+
+	// also when the memory of the stream went back
+	http2_client_send_word (&client, HTTP2_FRAME_TYPE_WINDOW_UPDATE, 1, 0);
+	server_test_expect_ping (&client);
+
+	const Http2Stats stats = server_test_stats (server);
+	test_check_true (stats.n_stream_errors == 1);
+	test_check_true (stats.n_connection_errors == 0);
+
+	http2_client_close (&client);
+
+	server_test_stop (server);
+
+}
+
 static ServerTest *server_test_start_streams (void) {
 
 	Http2Settings settings;
@@ -5400,6 +6086,8 @@ static void test_server_idle_slow (void) {
 	};
 	(void) nanosleep (&held, NULL);
 
+	const double started = test_wait_now ();
+
 	server_test_held_release (handled);
 
 	Http2TestResponse response;
@@ -5408,15 +6096,121 @@ static void test_server_idle_slow (void) {
 	server_test_check_ok (&response);
 	http2_client_response_end (&response);
 
-	// nothing comes for most of a whole time after its response
-	test_check_true (http2_client_quiet (&client, (int) ((idle / 4) * 3)));
+	// the cerver tells that the connection ends, without an error, a whole time after the response
+	http2_client_expect_goaway (&client, HTTP2_ERROR_NO_ERROR);
+	server_test_check_lasted (started, idle);
 
-	// and then the cerver tells that the connection ends, without an error
-	server_test_check_goaway (&client, HTTP2_ERROR_NO_ERROR);
+	test_check_true (http2_client_wait_end (&client, HTTP2_TEST_CLIENT_TIMEOUT));
 
 	http2_client_close (&client);
 
 	server_test_stop (server);
+
+}
+
+// the fields of a head of HTTP/1.1 that say how its message is sent, that HTTP/2 does not have, and the one that
+// changes with the time
+static bool server_test_field_differs (const char *name) {
+
+	return !strcasecmp (name, "connection") || !strcasecmp (name, "keep-alive")
+		|| !strcasecmp (name, "transfer-encoding") || !strcasecmp (name, "date");
+
+}
+
+// each field of a head of HTTP/1.1 is in the one of HTTP/2 with the same value, and that one has no others
+static void server_test_same_head (char *head, const Http2TestResponse *response) {
+
+	unsigned int fields = 0;
+
+	char *saved = NULL;
+	(void) strtok_r (head, "\r\n", &saved);
+
+	for (char *line = strtok_r (NULL, "\r\n", &saved); line; line = strtok_r (NULL, "\r\n", &saved)) {
+		char name[SERVER_TEST_LINE_SIZE] = { 0 };
+		(void) snprintf (name, SERVER_TEST_LINE_SIZE, "%s", line);
+
+		char *value = strstr (name, ": ");
+		test_check_ptr (value);
+		*value = '\0';
+		value += strlen (": ");
+
+		if (!server_test_field_differs (name)) {
+			for (char *letter = name; *letter; letter++) *letter = (char) tolower ((unsigned char) *letter);
+
+			const char *same = http2_client_response_field (response, name);
+			if (!same || strcmp (same, value)) {
+				(void) fprintf (stderr, "\t\t%s: %s in HTTP/1.1, %s in HTTP/2\n", name, value, same ? same : "nothing");
+			}
+
+			test_check_true (same && !strcmp (same, value));
+
+			fields += 1;
+		}
+	}
+
+	// the status is a field of HTTP/2
+	unsigned int others = 0;
+	for (unsigned int index = 0; index < response->n_fields; index++) {
+		if (!server_test_field_differs (response->names[index]) && strcmp (response->names[index], server_test_status_name)) {
+			others += 1;
+		}
+	}
+
+	test_check_unsigned_eq (others, fields, NULL);
+
+}
+
+// the same request has the same head in the two versions of the protocol
+static void test_server_same_heads (void) {
+
+	server_test_file_create (SERVER_TEST_LARGE_SIZE);
+
+	ServerTest *server = server_test_start (NULL);
+
+	static const char *methods[] = { "GET", "HEAD", "POST" };
+	static const char *paths[] = { "/http2/ok", "/http2/large", "/http2/empty", "/http2/pieces", "/http2/file", "/http2/none" };
+
+	Http2TestClient client;
+	http2_client_connect (&client, server->port);
+	client.auto_window = true;
+
+	u32 stream_id = 1;
+	for (size_t method = 0; method < (sizeof (methods) / sizeof (methods[0])); method++) {
+		for (size_t path = 0; path < (sizeof (paths) / sizeof (paths[0])); path++) {
+			char request[SERVER_TEST_PLAIN_SIZE];
+			const int length = snprintf (
+				request, SERVER_TEST_PLAIN_SIZE,
+				"%s %s HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+				methods[method], paths[path]
+			);
+
+			char head[RAW_RESPONSE_SIZE];
+			const int fd = raw_connect (server->port);
+			const int status = raw_request (fd, request, (size_t) length, head);
+			(void) close (fd);
+
+			const Http2TestField empty = { "content-length", "0" };
+			http2_client_request (&client, stream_id, methods[method], paths[path], &empty, 1, true);
+
+			Http2TestResponse response;
+			http2_client_response_init (&response, stream_id);
+			test_check_true (http2_client_collect (&client, &response, 1, TEST_WAIT_SECONDS * SERVER_TEST_MILLISECONDS));
+
+			test_check_false (response.reset);
+			test_check_unsigned_eq (response.status, (unsigned int) status, NULL);
+			server_test_same_head (head, &response);
+
+			http2_client_response_end (&response);
+
+			stream_id += 2;
+		}
+	}
+
+	http2_client_close (&client);
+
+	server_test_stop (server);
+
+	(void) remove (server_test_file_name);
 
 }
 
@@ -5610,6 +6404,24 @@ static void test_server_stop_mixed (void) {
 
 #pragma endregion
 
+// the cuts of the streams alone, for the matrix of test/disconnect.sh
+void http2_tests_disconnect (void) {
+
+	(void) printf ("\nTesting HTTP/2 disconnections...\n");
+
+	(void) alarm (SERVER_TEST_ALARM * test_time_scale ());
+
+	test_run (test_server_close_pool);
+	test_run (test_server_close_parked);
+	test_run (test_server_close_deferred);
+	test_run (test_server_cuts);
+
+	(void) alarm (0);
+
+	(void) printf ("Done!\n");
+
+}
+
 void http2_tests_server (void) {
 
 	(void) printf ("\nTesting HTTP/2 server...\n");
@@ -5645,13 +6457,19 @@ void http2_tests_server (void) {
 	test_run (test_server_settings_wait);
 	test_run (test_server_frame_limit);
 	test_run (test_server_block_slow);
+	test_run (test_server_frame_slow);
+	test_run (test_server_frame_pieces);
+	test_run (test_server_data_slow);
+	test_run (test_server_data_orphan);
 	test_run (test_server_block_flood);
 	test_run (test_server_small_updates);
+	test_run (test_server_updates_flood);
 
 	test_run (test_server_get);
 	test_run (test_server_get_pool);
 	test_run (test_server_head);
 	test_run (test_server_not_found);
+	test_run (test_server_same_heads);
 	test_run (test_server_large);
 	test_run (test_server_large_pool);
 	test_run (test_server_concurrent_pool);
@@ -5672,6 +6490,7 @@ void http2_tests_server (void) {
 	test_run (test_server_trailers_reset);
 	test_run (test_server_held_frames);
 	test_run (test_server_update_zero);
+	test_run (test_server_update_repeated);
 	test_run (test_server_update_overflow);
 	test_run (test_server_streams_reused);
 	test_run (test_server_max_streams);
@@ -5699,10 +6518,12 @@ void http2_tests_server (void) {
 
 	test_run (test_server_close_parked);
 	test_run (test_server_close_deferred);
+	test_run (test_server_cuts);
 	test_run (test_server_expired_deferred);
 	test_run (test_server_drain_second_pass);
 	test_run (test_server_stream_counters);
 	test_run (test_server_failed_unread);
+	test_run (test_server_failed_streams);
 	test_run (test_server_failed_drain);
 	test_run (test_server_failed_drain_short);
 	test_run (test_server_connection_requests);
