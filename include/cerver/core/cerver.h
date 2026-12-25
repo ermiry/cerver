@@ -35,6 +35,8 @@
 #include "cerver/threads/thpool.h"
 #include "cerver/threads/thread.h"
 
+#include "cerver/tls/cerver.h"
+
 #include "cerver/utils/histogram.h"
 
 /**
@@ -222,6 +224,7 @@ extern "C" {
 struct _Balancer;
 struct _Cerver;
 struct _CerverListener;
+struct _CerverTls;
 struct _AdminCerver;
 struct _Client;
 struct _Connection;
@@ -507,6 +510,9 @@ struct _Cerver {
 	/** @brief The load balancer that the cerver belongs to, NULL if it does not belong to one. */
 	struct _Balancer *balancer;
 
+	/** @brief The TLS of the cerver, NULL without it (see cerver_set_tls ()). */
+	struct _CerverTls *tls;
+
 	/**
 	 * @brief The I/O threads of a cerver with CERVER_HANDLER_TYPE_EVENTS.
 	 *
@@ -586,6 +592,12 @@ struct _Cerver {
 	 * @since 1.9.6
 	 */
 	u64 accepted_connections;
+
+	/**
+	 * @brief What the main listener does with TLS, see cerver_listener_set_tls ().
+	 * @since 3.0b-24
+	 */
+	CerverListenerTls listener_tls;
 
 };
 

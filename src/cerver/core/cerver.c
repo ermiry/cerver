@@ -208,6 +208,8 @@ Cerver *cerver_new (void) {
 
 		cerver->balancer = NULL;
 
+		cerver->tls = NULL;
+
 		cerver->stats_requests = CERVER_DEFAULT_STATS_REQUESTS;
 		cerver->receive_resync = CERVER_DEFAULT_RECEIVE_RESYNC;
 
@@ -215,6 +217,9 @@ Cerver *cerver_new (void) {
 		cerver->n_listeners = 0;
 		cerver->listening_port = 0;
 		cerver->accepted_connections = 0;
+
+		cerver->listener_tls.own = NULL;
+		cerver->listener_tls.disabled = false;
 	}
 
 	return cerver;
