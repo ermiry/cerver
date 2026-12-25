@@ -5167,9 +5167,10 @@ static void test_receive_manual_parked_forever (void) {
 	test_check_unsigned_eq (event_loop_parked (receive_loop), 1, NULL);
 	const EventLane *lane = &receive_loop->lanes[EVENT_LOOP_LANE_DEFAULT];
 
-	test_check_ptr (lane->parked_head);
+	HttpConnection *parked = event_turns_next (&lane->turns);
+	test_check_ptr (parked);
 
-	event_wheel_remove (&receive_loop->wheel, &lane->parked_head->timer);
+	event_wheel_remove (&receive_loop->wheel, &parked->timer);
 
 }
 

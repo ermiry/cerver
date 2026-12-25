@@ -63,6 +63,12 @@ extern "C" {
 /** @brief The bytes of the bodies of the requests of a connection that are kept in memory, by default. */
 #define HTTP2_DEFAULT_MAX_BUFFERED_SIZE				(1 << 25)
 
+/** @brief The part of the threads of a pool of a connection while other ones wait, by default. @since 3.0b-25 */
+#define HTTP2_DEFAULT_POOL_SHARE					50
+
+/** @brief The part of a connection that has the whole pool. @since 3.0b-25 */
+#define HTTP2_MAX_POOL_SHARE						100
+
 /** @brief The largest SETTINGS_INITIAL_WINDOW_SIZE of a cerver: the bytes of a stream that wait for its request. */
 #define HTTP2_MAX_INITIAL_WINDOW_SIZE				((1 << 16) - 1)
 
@@ -128,6 +134,25 @@ typedef struct Http2Settings {
 	 * @since 3.0b-22
 	 */
 	size_t max_buffered_size;
+
+	/**
+	 * @brief The part of the threads of a pool that a connection has while other connections wait for it, in
+	 * percentage, from 1 to #HTTP2_MAX_POOL_SHARE; it is one thread at least.
+	 *
+	 * It only decides which request gets a place that is free: the connections with requests that wait take turns, and
+	 * the ones that already have their part go after the others. A connection that is alone uses the whole pool. Between
+	 * the requests of a connection, the most urgent one goes first. The jobs of its WebSockets are of its part too.
+	 *
+	 * A request that the pool took, in its queue or in a thread, keeps its place: with a queue much larger than the
+	 * default one (cerver_set_thpool_queue_size ()) the requests wait there, in their order, and not for their turn. Each
+	 * I/O thread orders the requests of its own connections.
+	 *
+	 * #HTTP2_MAX_POOL_SHARE turns it off: the requests of all the connections get their places in the order in which they
+	 * arrived.
+	 *
+	 * @since 3.0b-25
+	 */
+	unsigned int pool_share;
 
 } Http2Settings;
 

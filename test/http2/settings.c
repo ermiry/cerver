@@ -159,6 +159,9 @@ static void test_settings_table_above (Http2Settings *settings) {
 static void test_settings_table_none (Http2Settings *settings) { settings->header_table_size = 0; }
 
 static void test_settings_no_window (Http2Settings *settings) { settings->abuse_window = 0; }
+static void test_settings_no_share (Http2Settings *settings) { settings->pool_share = 0; }
+static void test_settings_large_share (Http2Settings *settings) { settings->pool_share = HTTP2_MAX_POOL_SHARE + 1; }
+
 
 static void test_settings_no_timeout (Http2Settings *settings) { settings->settings_timeout = 0; }
 
@@ -185,6 +188,8 @@ static void test_settings_ranges (void) {
 	test_check_unsigned_eq (test_settings_try (http_cerver, test_settings_table_none), 0, NULL);
 
 	test_check_unsigned_eq (test_settings_try (http_cerver, test_settings_no_window), 1, NULL);
+	test_check_unsigned_eq (test_settings_try (http_cerver, test_settings_no_share), 1, NULL);
+	test_check_unsigned_eq (test_settings_try (http_cerver, test_settings_large_share), 1, NULL);
 	test_check_unsigned_eq (test_settings_try (http_cerver, test_settings_no_timeout), 0, NULL);
 
 	// a refused value leaves the settings that the cerver had: the last ones that were taken

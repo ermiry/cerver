@@ -18,6 +18,8 @@
 
 #include "cerver/config.h"
 
+#include "cerver/events/internal.h"
+
 #include "cerver/http/http2/frame.h"
 #include "cerver/http/http2/headers.h"
 #include "cerver/http/http2/hpack.h"
@@ -863,6 +865,13 @@ typedef struct Http2Connection {
 	/** @internal @brief The ones that wait for a window. */
 	Http2StreamList blocked;
 
+	/**
+	 * @internal
+	 * @brief The turns of its streams for a place in each pool, only of a cerver whose connections of HTTP/2 have a
+	 * part of it (Http2Settings::pool_share).
+	 */
+	EventTurn turns[EVENT_LOOP_LANES_SIZE];
+
 	/** @internal @brief Its client sent a priority: the streams of one that never does take turns. */
 	bool prioritized;
 	/** @internal @brief The priority of the header block that is being decoded, and whether the block has one. */
@@ -1249,6 +1258,16 @@ CERVER_HIDDEN void http2_stream_output_schedule (Http2Connection *connection, Ht
  * @param[in,out] stream the stream
  */
 CERVER_HIDDEN void http2_stream_output_remove (Http2Connection *connection, Http2Stream *stream);
+
+/**
+ * @internal
+ * @brief The turn that the streams of a connection share for a place in a pool.
+ *
+ * @param[in,out] connection the connection
+ * @param[in] lane the lane of the pool in its loop
+ * @return the turn, NULL when each stream has its own
+ */
+CERVER_HIDDEN EventTurn *http2_connection_turn (Http2Connection *connection, const unsigned int lane);
 
 /**
  * @internal

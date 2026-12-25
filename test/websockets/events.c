@@ -66,6 +66,7 @@ static EventsTest events_test;
 
 // a request that waits for the pool, nothing looks inside of it
 static HttpConnection events_test_parked;
+static EventTurn events_test_turn;
 
 // the loop never takes a step, so it calls none of them
 static const EventSourceMethods events_test_methods = { NULL, NULL, NULL, NULL };
@@ -357,8 +358,12 @@ static void events_test_park (EventsTest *test, const bool parked) {
 
 	EventLane *lane = &test->loop.lanes[EVENTS_TEST_LANE];
 
-	lane->parked_head = parked ? &events_test_parked : NULL;
-	lane->parked_tail = lane->parked_head;
+	// each test has its own loop
+	if (parked) (void) memset (&events_test_turn, 0, sizeof (EventTurn));
+
+	events_test_turn.first = parked ? &events_test_parked : NULL;
+
+	event_turns_update (&lane->turns, &events_test_turn);
 	lane->n_parked = parked ? 1 : 0;
 
 }

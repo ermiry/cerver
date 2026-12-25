@@ -32,6 +32,8 @@ void cerver_http_http2_settings_init (Http2Settings *settings) {
 		settings->max_control_frames = HTTP2_DEFAULT_MAX_CONTROL_FRAMES;
 
 		settings->max_buffered_size = HTTP2_DEFAULT_MAX_BUFFERED_SIZE;
+
+		settings->pool_share = HTTP2_DEFAULT_POOL_SHARE;
 	}
 
 }
@@ -47,7 +49,9 @@ static bool http2_settings_are_valid (const Http2Settings *settings) {
 		&& (settings->max_frame_size >= HTTP2_FRAME_DEFAULT_MAX_SIZE)
 		&& (settings->max_frame_size <= HTTP2_FRAME_MAX_SIZE)
 		&& (settings->header_table_size <= HTTP2_HPACK_MAX_TABLE_SIZE)
-		&& (settings->abuse_window > 0);
+		&& (settings->abuse_window > 0)
+		&& (settings->pool_share > 0)
+		&& (settings->pool_share <= HTTP2_MAX_POOL_SHARE);
 
 }
 

@@ -763,6 +763,10 @@ struct HttpConnection {
 
 	/** @internal @brief The next connection of the list where it is: the parked ones or the recycled ones. */
 	struct HttpConnection *list_next;
+	/** @internal @brief Its turn for a place in a pool, when it does not share the one of its connection of HTTP/2. */
+	EventTurn turn;
+	/** @internal @brief The turn where its job is counted while a pool has it, NULL without one. */
+	EventTurn *job_turn;
 
 	/** @internal @brief The connection is one of the ones that its loop owns. */
 	bool attached;
@@ -880,6 +884,34 @@ CERVER_HIDDEN void http_connection_timeout (HttpConnection *connection);
 CERVER_HIDDEN void http_connection_endpoint_settings (
 	HttpConnection *connection, const struct _HttpEndpoint *endpoint
 );
+
+/**
+ * @internal
+ * @brief The turn of a request for a place in the pool of its lane: the streams of a connection of HTTP/2 share one in
+ * each lane, unless the settings of the cerver give each one of them the whole pool.
+ *
+ * @param[in,out] connection the connection, or the stream, with its lane
+ * @return the turn
+ */
+CERVER_HIDDEN EventTurn *http_connection_turn (HttpConnection *connection);
+
+/**
+ * @internal
+ * @brief The urgency of a request, that orders the ones of the same connection that wait for a place in a pool.
+ *
+ * @param[in] connection the connection, or the stream
+ * @return the urgency, lower goes first
+ */
+CERVER_HIDDEN u8 http_connection_urgency (const HttpConnection *connection);
+
+/**
+ * @internal
+ * @brief The thread that ran the job of a request left it: the job is not counted anymore. Nothing is done for one that
+ * is not counted.
+ *
+ * @param[in,out] connection the connection, in its loop
+ */
+CERVER_HIDDEN void http_connection_job_returned (HttpConnection *connection);
 
 /**
  * @internal

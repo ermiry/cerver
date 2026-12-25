@@ -20,6 +20,8 @@ int main (void) {
 
 	events_tests_source ();
 
+	events_tests_turns ();
+
 	events_tests_wheel ();
 
 	(void) printf ("\nDone with EVENTS tests!\n\n");

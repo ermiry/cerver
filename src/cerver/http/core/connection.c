@@ -1885,6 +1885,57 @@ void http_connection_output_given (EventNode *node) {
 
 #pragma region dispatch
 
+EventTurn *http_connection_turn (HttpConnection *connection) {
+
+	EventTurn *shared = connection->stream ?
+		http2_connection_turn (connection->carrier->http2, connection->lane) : NULL;
+
+	connection->turn.lane = connection->lane;
+
+	return shared ? shared : &connection->turn;
+
+}
+
+u8 http_connection_urgency (const HttpConnection *connection) {
+
+	return connection->stream ? connection->stream->schedule.priority.urgency : HTTP2_PRIORITY_DEFAULT_URGENCY;
+
+}
+
+// a job is counted before its pool has it: a thread can run it at once. Only the ones of a connection that can have
+// many are
+static void http_connection_job_count (HttpConnection *connection) {
+
+	EventTurn *turn = connection->stream ? http_connection_turn (connection) : NULL;
+
+	if (turn && turn->limit) {
+		turn->n_running += 1;
+
+		connection->job_turn = turn;
+	}
+
+}
+
+static void http_connection_job_uncount (HttpConnection *connection) {
+
+	if (connection->job_turn) connection->job_turn->n_running -= 1;
+
+	connection->job_turn = NULL;
+
+}
+
+void http_connection_job_returned (HttpConnection *connection) {
+
+	EventTurn *turn = connection->job_turn;
+
+	if (turn) {
+		http_connection_job_uncount (connection);
+
+		event_loop_turn_update (connection->loop, turn);
+	}
+
+}
+
 // gives the job of the connection to the dispatcher
 // the state changes first: the thread that takes the job can run it and give it back at once
 // returns 0 when it was taken (the loop does not use its request until it comes back), 1 when there is no place
@@ -1901,8 +1952,14 @@ static unsigned int http_connection_dispatch (HttpConnection *connection) {
 			HTTP_CONNECTION_STATE_DISPATCHED : HTTP_CONNECTION_STATE_AUTH
 	);
 
+	http_connection_job_count (connection);
+
 	const unsigned int retval = dispatcher->submit (dispatcher, connection);
-	if (retval) http_connection_set_state (connection, previous);
+	if (retval) {
+		http_connection_job_uncount (connection);
+
+		http_connection_set_state (connection, previous);
+	}
 
 	return retval;
 

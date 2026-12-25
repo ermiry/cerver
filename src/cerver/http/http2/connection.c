@@ -834,6 +834,21 @@ void http2_stream_output_ready (Http2Connection *connection, Http2Stream *stream
 
 }
 
+EventTurn *http2_connection_turn (Http2Connection *connection, const unsigned int lane) {
+
+	const unsigned int share = connection->server->settings.pool_share;
+	if (share == HTTP2_MAX_POOL_SHARE) return NULL;
+
+	EventTurn *turn = &connection->turns[lane];
+	if (!turn->limit) {
+		turn->lane = lane;
+		turn->limit = event_turn_limit (connection->carrier->loop->lanes[lane].dispatcher->n_threads, share);
+	}
+
+	return turn;
+
+}
+
 void http2_connection_file_left (Http2Connection *connection) {
 
 	if (connection->files.n_queued) http2_connection_settle_ask (connection);
