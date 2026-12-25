@@ -446,6 +446,7 @@ units: testout $(TESTOBJS)
 	$(CC) $(TESTINC) ./$(TESTBUILD)/collections/*.o -o ./$(TESTTARGET)/collections $(TESTLIBS)
 	$(CC) $(TESTINC) ./$(TESTBUILD)/crypto/*.o -o ./$(TESTTARGET)/crypto $(TESTLIBS)
 	$(CC) $(TESTINC) ./$(TESTBUILD)/events/*.o -o ./$(TESTTARGET)/events $(TESTLIBS)
+	$(CC) $(TESTINC) ./$(TESTBUILD)/tls/*.o -o ./$(TESTTARGET)/tls $(TESTLIBS) $(OPENSSL)
 ifeq ($(SANITIZER),)
 	$(CC) $(TESTINC) ./$(TESTBUILD)/faults/*.o ./$(TESTBUILD)/http2/client.o ./$(TESTBUILD)/websockets/raw.o -o ./$(TESTTARGET)/faults $(TESTLIBS)
 endif

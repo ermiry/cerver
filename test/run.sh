@@ -66,6 +66,8 @@ run ./test/bin/crypto
 
 run ./test/bin/events
 
+run ./test/bin/tls
+
 if [ -z "$RUNNER" ] && [ -x ./test/bin/faults ]; then
 	run_backends ./test/bin/faults
 fi
