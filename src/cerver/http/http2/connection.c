@@ -602,6 +602,18 @@ static Http2Stream *http2_connection_stream_open (Http2Connection *connection, c
 
 }
 
+// a stream that asks for a WebSocket takes one of the places of its connection, or its handshake is rejected
+static void http2_connection_tunnel_count (Http2Connection *connection, Http2Stream *stream) {
+
+	const unsigned int limit = connection->server->settings.max_web_sockets;
+
+	stream->tunnel_counted = !limit || (connection->n_tunnels < limit);
+	stream->connection->receive.tunnel_exceeds = !stream->tunnel_counted;
+
+	if (stream->tunnel_counted) connection->n_tunnels += 1;
+
+}
+
 // the memory of a stream that ended goes back: its id is remembered and its place is free
 static void http2_connection_stream_close (Http2Connection *connection, Http2Stream *stream) {
 
@@ -614,6 +626,7 @@ static void http2_connection_stream_close (Http2Connection *connection, Http2Str
 	http2_connection_closed_remember (connection, stream->id, http2_stream_closed_how (stream), stream->end_sent);
 
 	connection->n_streams -= 1;
+	if (stream->tunnel_counted) connection->n_tunnels -= 1;
 
 	http2_stream_buffered_set (connection, stream, 0);
 
@@ -796,8 +809,9 @@ void http2_stream_consumed (Http2Connection *connection, Http2Stream *stream, co
 
 	stream->unacknowledged += bytes;
 
-	// what it consumed waits, and is given back when its connection keeps less
-	if (http2_connection_window_holds (connection, stream)) {
+	// what it consumed waits, and is given back when its connection keeps less. The one of a WebSocket never does:
+	// what it keeps has its window as its limit, and its pongs would not arrive
+	if (!stream->tunnels && http2_connection_window_holds (connection, stream)) {
 		if (!stream->held) {
 			stream->held = true;
 			connection->n_held += 1;
@@ -1103,7 +1117,19 @@ static Http2Error http2_connection_request (Http2Connection *connection, const b
 
 	stream->request_ended = block->end_stream;
 
-	if (parsed.flags & CERVER_HTTP_HEAD_CONTENT_LENGTH) {
+	stream->tunnels = (parsed.flags & CERVER_HTTP_HEAD_UPGRADE) != 0;
+
+	// the request of a tunnel is complete with its head: the frames that follow it are of its WebSocket
+	if (stream->tunnels) {
+		http2_connection_tunnel_count (connection, stream);
+
+		stream->connection->receive.tunnel = true;
+		stream->connection->receive.parser.upgrade = true;
+
+		stream->connection->incoming_ended = block->end_stream;
+	}
+
+	else if (parsed.flags & CERVER_HTTP_HEAD_CONTENT_LENGTH) {
 		stream->body_known = true;
 		stream->body_left = parsed.content_length;
 	}
@@ -1116,7 +1142,7 @@ static Http2Error http2_connection_request (Http2Connection *connection, const b
 	if (error == HTTP2_REQUEST_ERROR_NONE) {
 		stream->connection->receive.parser.head = parsed;
 
-		http_connection_stream_head (stream->connection, block->end_stream);
+		http_connection_stream_head (stream->connection, block->end_stream || stream->tunnels);
 	}
 
 	else {
@@ -1153,7 +1179,8 @@ static Http2Error http2_connection_trailers (
 
 	const bool whole = !stream->body_known || !stream->body_left;
 
-	if (!connection->block.end_stream || !valid || !whole) {
+	// the frames of a WebSocket have no trailers
+	if (!connection->block.end_stream || !valid || !whole || stream->tunnels) {
 		return http2_connection_stream_error (connection, stream, HTTP2_ERROR_PROTOCOL_ERROR);
 	}
 
@@ -1181,7 +1208,7 @@ static u64 http2_connection_block_until (const Http2Connection *connection) {
 // answered, that can still wait for its application, has none
 static bool http2_stream_receives (const Http2Stream *stream) {
 
-	return !stream->request_ended && !stream->end_sent && !stream->reset && !stream->ended;
+	return !stream->request_ended && !stream->end_sent && !stream->reset && !stream->ended && !stream->tunnels;
 
 }
 

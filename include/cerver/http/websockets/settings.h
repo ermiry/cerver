@@ -219,6 +219,13 @@ typedef struct CerverHttpWebSocketHandlers {
 	 * middlewares; it returns true to accept the connection, false to reject it with the status of the upgrade.
 	 *
 	 * It can answer the request itself and return false.
+	 *
+	 * A connection that it accepted can end before it opens, when its client already left or without memory: neither
+	 * on_open () nor on_close () run for it, so what they use is better created in on_open ().
+	 *
+	 * The certificate of a client is only checked with its request: a connection that is open goes on when it
+	 * expires, over HTTP/1.1 and over HTTP/2. An application that wants its end keeps the time here and closes it
+	 * with its own code.
 	 */
 	bool (*on_upgrade)(
 		CerverHttpContext *context,

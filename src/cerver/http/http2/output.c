@@ -31,6 +31,8 @@
 // the status of a response, and the first one that is not interim
 #define HTTP2_OUTPUT_STATUS_MIN						100
 #define HTTP2_OUTPUT_STATUS_FINAL_MIN				200
+#define HTTP2_OUTPUT_STATUS_SUCCESS_END			300
+#define HTTP2_OUTPUT_STATUS_FORBIDDEN			403
 #define HTTP2_OUTPUT_STATUS_MAX						999
 
 #define HTTP2_OUTPUT_DECIMAL_BASE					10
@@ -532,6 +534,21 @@ static void http2_output_block_send (
 
 }
 
+// the status of a head, 0 when it is not valid. Only the handshake of a tunnel answers it with success: any other
+// one, of a middleware or of a handler, would tell its client that the tunnel is open (RFC 8441 section 5)
+static unsigned int http2_output_head_status (const Http2Stream *stream, const char *bytes, const size_t size) {
+
+	if (size < HTTP_CONNECTION_HEAD_SIZE) return 0;
+
+	const unsigned int status = http2_output_head_word (bytes);
+
+	const bool opens = (((u8) bytes[sizeof (u32)]) & HTTP_CONNECTION_HEAD_FLAG_TUNNEL) != 0;
+	const bool success = (status >= HTTP2_OUTPUT_STATUS_FINAL_MIN) && (status < HTTP2_OUTPUT_STATUS_SUCCESS_END);
+
+	return (stream->tunnels && success && !opens) ? HTTP2_OUTPUT_STATUS_FORBIDDEN : status;
+
+}
+
 // the head of a response is encoded when it leaves, in the order of the blocks of its connection; one whose
 // status is not valid is never given to the encoder, so nothing of it stays in the table of the client
 static Http2OutputTurn http2_output_head (
@@ -549,7 +566,7 @@ static Http2OutputTurn http2_output_head (
 		encoded[index] = &lists[index];
 	}
 
-	const unsigned int status = (size >= HTTP_CONNECTION_HEAD_SIZE) ? http2_output_head_word (bytes) : 0;
+	const unsigned int status = http2_output_head_status (stream, bytes, size);
 	const bool end = (size >= HTTP_CONNECTION_HEAD_SIZE)
 		&& (((u8) bytes[sizeof (u32)]) & HTTP_CONNECTION_HEAD_FLAG_END);
 	const bool interim = status < HTTP2_OUTPUT_STATUS_FINAL_MIN;
@@ -670,7 +687,37 @@ static Http2OutputTurn http2_output_data (
 
 }
 
+// the next bytes that the WebSocket of a stream sends leave as one DATA frame
+static Http2OutputTurn http2_output_tunnel (Http2Connection *connection, Http2Stream *stream) {
+
+	size_t available = 0;
+	const char *bytes = http2_tunnel_bytes (stream, &available);
+
+	if (!bytes || stream->reset || stream->end_sent) return HTTP2_OUTPUT_TURN_EMPTY;
+
+	const u32 size = http2_output_data_size (
+		stream, connection->send_window,
+		(u32) http2_output_least (connection->peer_max_frame_size, HTTP2_OUTPUT_FRAME_LIMIT), available
+	);
+
+	if (!size) return HTTP2_OUTPUT_TURN_BLOCKED;
+
+	const Http2Frame frame = { size, HTTP2_FRAME_TYPE_DATA, 0, stream->id };
+	const struct iovec payload = { (void *) bytes, size };
+
+	http2_connection_frame_send (connection, &frame, &payload, 1);
+
+	http2_output_data_sent (connection, stream, size);
+
+	http2_tunnel_taken (stream, size);
+
+	return HTTP2_OUTPUT_TURN_MOVED;
+
+}
+
 static Http2OutputTurn http2_output_turn (Http2Connection *connection, Http2Stream *stream) {
+
+	if (stream->tunnel.web_socket) return http2_output_tunnel (connection, stream);
 
 	HttpConnectionOutput *output = http_connection_stream_output (stream->connection);
 	if (!output) return HTTP2_OUTPUT_TURN_EMPTY;

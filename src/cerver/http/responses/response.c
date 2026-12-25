@@ -2099,6 +2099,42 @@ static u8 http_response_stream_send (
 
 }
 
+u8 http_response_tunnel_send (
+	const HttpReceive *http_receive, const HttpHeaders *agreed, const HttpHeaders *headers
+) {
+
+	u8 retval = 1;
+
+	HttpResponseHead head;
+	http_response_head_start (&head, HTTP_STATUS_OK);
+
+	http_response_head_field (
+		&head, HTTP_HEADER_SERVER,
+		http_response_server_name, sizeof (http_response_server_name) - 1,
+		http_response_server_value, sizeof (http_response_server_value) - 1
+	);
+
+	http_response_head_list (&head, NULL, agreed, false);
+	http_response_head_list (&head, NULL, headers, false);
+
+	http_response_mark_responded (http_receive);
+
+	int error = ENOMEM;
+	if (!head.failed) {
+		head.bytes[sizeof (u32)] = (char) HTTP_CONNECTION_HEAD_FLAG_TUNNEL;
+
+		retval = http_connection_send_head (http_receive->connection, head.bytes, head.used, &error);
+	}
+
+	if (retval) http_response_send_failed (http_receive, "http2", error ? error : EPIPE, head.used);
+	else http_response_sent (http_receive, HTTP_STATUS_OK, head.used);
+
+	free (head.bytes);
+
+	return retval;
+
+}
+
 // a response of a stream of HTTP/2 that only exists as the bytes of HTTP/1.1 (a header that was set as bytes, a
 // response that cerver keeps compiled): its head is read line by line, and it always ends its stream. An
 // interim one (a "100 Continue") is only its head, and its request goes on

@@ -494,6 +494,24 @@ typedef struct Http2ResponseLength {
 
 } Http2ResponseLength;
 
+struct CerverHttpWebSocket;
+
+/** @internal @brief What the WebSocket of a stream asked of it, only of its loop; a zeroed one has no WebSocket. */
+typedef struct Http2Tunnel {
+
+	/** @internal @brief The WebSocket, NULL before it starts and once it left its stream. */
+	struct CerverHttpWebSocket *web_socket;
+
+	/** @internal @brief It asked for a read. */
+	bool reads;
+
+	/** @internal @brief The bytes that it sends, that are of the WebSocket, NULL without them, and the ones that are in frames. */
+	const char *data;
+	size_t length;
+	size_t taken;
+
+} Http2Tunnel;
+
 /**
  * @internal
  * @brief A stream of a connection of HTTP/2: its windows and what it sent. It belongs to the thread of the loop
@@ -549,6 +567,12 @@ typedef struct Http2Stream {
 
 	/** @internal @brief Its client ended it: its request is complete. */
 	bool request_ended;
+
+	/** @internal @brief Its request asked for a WebSocket: its DATA frames are never the body of a request. */
+	bool tunnels;
+	/** @internal @brief It has one of the places of the WebSockets of its connection, until its memory goes back. */
+	bool tunnel_counted;
+	Http2Tunnel tunnel;
 
 	/** @internal @brief Its request said the length of its body, and the bytes of it that did not arrive yet. */
 	bool body_known;
@@ -835,6 +859,8 @@ typedef struct Http2Connection {
 	u32 last_stream_id;
 	/** @internal @brief The streams that count against the limit of concurrent ones. */
 	unsigned int n_streams;
+	/** @internal @brief The ones that asked for a WebSocket and got one of its places. */
+	unsigned int n_tunnels;
 	/** @internal @brief The streams that it opened since it started: each one is a request of the connection. */
 	size_t n_requests;
 
@@ -1261,6 +1287,43 @@ CERVER_HIDDEN void http2_stream_output_schedule (Http2Connection *connection, Ht
  * @param[in,out] stream the stream
  */
 CERVER_HIDDEN void http2_stream_output_remove (Http2Connection *connection, Http2Stream *stream);
+
+/**
+ * @internal
+ * @brief The transport of a WebSocket that is a stream of a connection of HTTP/2: CerverHttpWebSocket::tunnel is its
+ * stream. It has no operation in a backend: what its connection reads and sends is told in the next turn of the WebSocket.
+ *
+ * @return the transport, never NULL
+ */
+CERVER_HIDDEN const struct CerverHttpWebSocketTransport *http2_tunnel_transport (void);
+
+/**
+ * @internal
+ * @brief The bytes that the WebSocket of a stream sends and that are not in frames yet.
+ *
+ * @param[in] stream the stream, with its WebSocket
+ * @param[out] available how many
+ * @return the bytes, NULL without them
+ */
+CERVER_HIDDEN const char *http2_tunnel_bytes (const Http2Stream *stream, size_t *available);
+
+/**
+ * @internal
+ * @brief Some of those bytes are in a frame of the connection. The WebSocket is told in its next turn when they all are.
+ *
+ * @param[in,out] stream the stream
+ * @param[in] bytes how many
+ */
+CERVER_HIDDEN void http2_tunnel_taken (Http2Stream *stream, const size_t bytes);
+
+/**
+ * @internal
+ * @brief Something came for the WebSocket of a stream: bytes, the end of its client or a reset. It sees it in its
+ * next turn, never while its connection reads its frames; nothing is done before the WebSocket starts.
+ *
+ * @param[in,out] stream the stream
+ */
+CERVER_HIDDEN void http2_tunnel_received (Http2Stream *stream);
 
 /**
  * @internal

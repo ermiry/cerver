@@ -99,6 +99,7 @@ static bool http_connection_stream_incoming_take (HttpConnection *connection);
 static bool http_connection_stream_output_rearm (HttpConnection *connection);
 static void http_connection_carrier_abort (HttpConnection *carrier);
 static void http_connection_secure_reset (HttpConnection *connection);
+static void http_connection_tunnel_start (HttpConnection *connection);
 static void http_connection_secure_start (HttpConnection *connection, struct _CerverTls *tls);
 static bool http_connection_secure_expired (HttpConnection *connection);
 static bool http_connection_secure_aborted (HttpConnection *connection);
@@ -239,6 +240,7 @@ const char *http_connection_state_string (const HttpConnectionState state) {
 		case HTTP_CONNECTION_STATE_ENDING: name = "Ending"; break;
 		case HTTP_CONNECTION_STATE_MULTIPLEXED: name = "Multiplexed"; break;
 		case HTTP_CONNECTION_STATE_HANDSHAKE: name = "Handshake"; break;
+		case HTTP_CONNECTION_STATE_TUNNEL: name = "Tunnel"; break;
 		default: break;
 	}
 
@@ -259,7 +261,8 @@ static bool http_connection_state_is_pending (const HttpConnectionState state) {
 		&& (state != HTTP_CONNECTION_STATE_DISPATCHED)
 		&& (state != HTTP_CONNECTION_STATE_IDLE)
 		&& (state != HTTP_CONNECTION_STATE_ENDING)
-		&& (state != HTTP_CONNECTION_STATE_MULTIPLEXED);
+		&& (state != HTTP_CONNECTION_STATE_MULTIPLEXED)
+		&& (state != HTTP_CONNECTION_STATE_TUNNEL);
 
 }
 
@@ -3579,6 +3582,10 @@ void http_connection_completed (HttpConnection *connection) {
 			http_connection_answered (connection);
 			break;
 
+		case HTTP_CONNECTION_OUTCOME_TUNNEL:
+			http_connection_tunnel_start (connection);
+			break;
+
 		// its request ended in the loop, that continues with the bytes that followed it in a new step
 		case HTTP_CONNECTION_OUTCOME_KEPT:
 			connection->batch = 0;
@@ -3933,6 +3940,20 @@ static bool http_connection_stream_output_rearm (HttpConnection *connection) {
 
 }
 
+// the response of a handshake left: its WebSocket starts from the queue of the loop, because its connection can be
+// reading its frames or sending the ones of its streams now
+static void http_connection_tunnel_ask (HttpConnection *connection) {
+
+	http_connection_deadline_clear (connection);
+
+	http_connection_set_state (connection, HTTP_CONNECTION_STATE_TUNNEL);
+
+	connection->outcome = HTTP_CONNECTION_OUTCOME_TUNNEL;
+
+	event_loop_give (connection->loop, &connection->node);
+
+}
+
 // the response of the request of a stream was given whole to its carrier: its stream ends, whatever follows
 // the response of a connection with a socket, and its request ends with it
 static void http_connection_stream_proceed (
@@ -3941,9 +3962,15 @@ static void http_connection_stream_proceed (
 
 	(void) next;
 
-	http2_stream_response_ended (connection->carrier->http2, connection->stream);
+	if (connection->receive.upgraded) {
+		http_connection_tunnel_ask (connection);
+	}
 
-	http_connection_end (connection);
+	else {
+		http2_stream_response_ended (connection->carrier->http2, connection->stream);
+
+		http_connection_end (connection);
+	}
 
 }
 
@@ -3975,6 +4002,78 @@ static void http_connection_stream_leave (HttpConnection *connection) {
 	http2_stream_left (
 		connection->carrier->http2, connection->stream, http_connection_output_is_failed (connection)
 	);
+
+}
+
+// the WebSocket of a stream starts, unless its client already left. Its request ends here: a tunnel can be open for
+// hours, and keeps none of its memory
+static void http_connection_tunnel_start (HttpConnection *connection) {
+
+	Http2Connection *http2 = connection->carrier->http2;
+
+	http_access_request (&connection->receive);
+
+	const bool started = !connection->stream->reset && cerver_http_web_socket_start_tunnel (connection);
+
+	const bool ends_connection = connection->receive.ends_connection;
+
+	http_connection_request_release (connection);
+	connection->receive.ends_connection = false;
+
+	http_connection_arena_reset (connection);
+
+	if (ends_connection) http2_connection_shutdown (http2, false);
+
+	if (!started) {
+		http2_stream_reset_send (http2, connection->stream, HTTP2_ERROR_INTERNAL_ERROR);
+
+		http_connection_stream_leave (connection);
+	}
+
+}
+
+size_t http_connection_tunnel_take (HttpConnection *stream, const char **bytes) {
+
+	const HttpConnectionBuffer pending = stream->pending;
+
+	stream->pending = stream->incoming;
+	stream->incoming = pending;
+
+	http_connection_buffer_clear (&stream->incoming);
+
+	*bytes = stream->pending.data;
+
+	http2_stream_buffered_refresh (stream->carrier->http2, stream->stream);
+
+	http2_stream_consumed (stream->carrier->http2, stream->stream, stream->pending.length);
+
+	return stream->pending.length;
+
+}
+
+// a large message leaves a large buffer: a tunnel can wait for hours for the next one
+static void http_connection_buffer_rest (HttpConnectionBuffer *buffer) {
+
+	if (buffer->size > HTTP_CONNECTION_REST_SIZE) {
+		free (buffer->data);
+
+		(void) memset (buffer, 0, sizeof (HttpConnectionBuffer));
+	}
+
+	else http_connection_buffer_clear (buffer);
+
+}
+
+void http_connection_tunnel_rest (HttpConnection *stream) {
+
+	http_connection_buffer_rest (&stream->pending);
+	http_connection_buffer_rest (&stream->incoming);
+
+}
+
+void http_connection_tunnel_end (HttpConnection *stream) {
+
+	http_connection_stream_leave (stream);
 
 }
 
@@ -4063,9 +4162,38 @@ static bool http_connection_stream_keeps_data (const HttpConnection *stream) {
 
 }
 
+// the frames of a WebSocket wait for it since the head of its request arrived, also while a thread has the request:
+// their window is their limit. The ones of a request that was rejected are dropped
+// returns the bytes that nobody waits for
+static size_t http_connection_tunnel_data (
+	HttpConnection *stream, const char *bytes, const size_t length, const bool ended
+) {
+
+	const bool rejected = (stream->state == HTTP_CONNECTION_STATE_WRITE) && !stream->receive.upgraded;
+
+	if (rejected || (stream->state == HTTP_CONNECTION_STATE_ENDING)) return length;
+
+	if (length && http_connection_buffer_append (&stream->incoming, bytes, length, HTTP_CONNECTION_PENDING_MAX_SIZE)) {
+		http2_stream_reset_send (stream->carrier->http2, stream->stream, HTTP2_ERROR_INTERNAL_ERROR);
+
+		http_connection_stream_reset (stream);
+
+		return length;
+	}
+
+	if (ended) stream->incoming_ended = true;
+
+	http2_tunnel_received (stream->stream);
+
+	return 0;
+
+}
+
 size_t http_connection_stream_data (
 	HttpConnection *stream, const char *bytes, const size_t length, const bool ended
 ) {
+
+	if (stream->stream->tunnels) return http_connection_tunnel_data (stream, bytes, length, ended);
 
 	size_t consumed = length;
 
@@ -4111,6 +4239,8 @@ bool http_connection_stream_reads (const HttpConnection *stream) {
 // only its loop writes the body of a request, and only while it reads it: the one of a request that a thread
 // has, or that ended, is not looked at. The text of the parts of a multipart is in the arena of the request
 size_t http_connection_stream_buffered (const HttpConnection *stream, const size_t counted) {
+
+	if (stream->stream->tunnels) return stream->incoming.length;
 
 	if (stream->state != HTTP_CONNECTION_STATE_READ) return counted;
 
@@ -4166,6 +4296,13 @@ void http_connection_stream_reset (HttpConnection *stream) {
 			http_connection_stream_gone (stream);
 			break;
 
+		// one whose WebSocket did not start yet sees it when it does
+		case HTTP_CONNECTION_STATE_TUNNEL:
+			http2_stream_output_remove (stream->carrier->http2, stream->stream);
+
+			http2_tunnel_received (stream->stream);
+			break;
+
 		default: break;
 	}
 
@@ -4175,6 +4312,7 @@ void http_connection_stream_flushed (HttpConnection *stream) {
 
 	if (
 		(stream->state != HTTP_CONNECTION_STATE_ENDING) && (stream->state != HTTP_CONNECTION_STATE_NONE)
+		&& (stream->state != HTTP_CONNECTION_STATE_TUNNEL)
 		&& !http_connection_output_is_failed (stream)
 	) {
 		http_connection_output_flushed (stream);

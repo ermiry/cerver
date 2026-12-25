@@ -34,6 +34,8 @@ void cerver_http_http2_settings_init (Http2Settings *settings) {
 		settings->max_buffered_size = HTTP2_DEFAULT_MAX_BUFFERED_SIZE;
 
 		settings->pool_share = HTTP2_DEFAULT_POOL_SHARE;
+
+		settings->max_web_sockets = HTTP2_DEFAULT_MAX_WEB_SOCKETS;
 	}
 
 }

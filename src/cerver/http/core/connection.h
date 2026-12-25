@@ -41,6 +41,9 @@ struct _TlsConnection;
 /** @internal @brief The most bytes that a connection keeps of what follows a paused request. */
 #define HTTP_CONNECTION_PENDING_MAX_SIZE			(1 << 16)
 
+/** @internal @brief The largest buffer that a tunnel keeps while it waits for its client. */
+#define HTTP_CONNECTION_REST_SIZE					(1 << 12)
+
 /**
  * @internal
  * @brief The bytes of its responses that a connection keeps to be sent before the thread of a pool that writes
@@ -126,7 +129,16 @@ typedef enum HttpConnectionState {
 	 *
 	 * @since 3.0b-24
 	 */
-	HTTP_CONNECTION_STATE_HANDSHAKE			= 10
+	HTTP_CONNECTION_STATE_HANDSHAKE			= 10,
+
+	/**
+	 * @internal
+	 * @brief A stream of HTTP/2 whose handshake of WebSocket ended: its request was answered, and the stream is of its
+	 * WebSocket, a source of the same loop, until it ends.
+	 *
+	 * @since 3.0b-25
+	 */
+	HTTP_CONNECTION_STATE_TUNNEL			= 11
 
 } HttpConnectionState;
 
@@ -199,7 +211,14 @@ typedef enum HttpConnectionOutcome {
 	 * @brief A thread of a pool parsed the bytes of the body that the loop gave it: the loop goes on with what
 	 * the parser said (HttpConnection::parse_result), like after it parses by itself.
 	 */
-	HTTP_CONNECTION_OUTCOME_PARSED			= 7
+	HTTP_CONNECTION_OUTCOME_PARSED			= 7,
+
+	/**
+	 * @internal
+	 * @brief The response of the handshake of a tunnel was sent, and the loop gave the stream to itself: its WebSocket
+	 * starts in the next step of the loop, never while the connection of the stream handles its frames.
+	 */
+	HTTP_CONNECTION_OUTCOME_TUNNEL			= 8
 
 } HttpConnectionOutcome;
 
@@ -298,6 +317,9 @@ typedef enum HttpConnectionOutputKind {
 
 /** @internal @brief The flag of that head that ends its stream: no body follows it. */
 #define HTTP_CONNECTION_HEAD_FLAG_END			0x01
+
+/** @internal @brief The flag of that head that opens a tunnel: the one of a handshake of WebSocket. */
+#define HTTP_CONNECTION_HEAD_FLAG_TUNNEL		0x02
 
 /**
  * @internal
@@ -884,6 +906,32 @@ CERVER_HIDDEN void http_connection_timeout (HttpConnection *connection);
 CERVER_HIDDEN void http_connection_endpoint_settings (
 	HttpConnection *connection, const struct _HttpEndpoint *endpoint
 );
+
+/**
+ * @internal
+ * @brief Takes the bytes that arrived for the WebSocket of a stream, whose client gets their window back.
+ *
+ * @param[in,out] stream the stream, in #HTTP_CONNECTION_STATE_TUNNEL
+ * @param[out] bytes the bytes, valid until the next call
+ * @return how many
+ */
+CERVER_HIDDEN size_t http_connection_tunnel_take (HttpConnection *stream, const char **bytes);
+
+/**
+ * @internal
+ * @brief The WebSocket of a stream read everything that arrived: the large buffers of what it read are released.
+ *
+ * @param[in,out] stream the stream, in #HTTP_CONNECTION_STATE_TUNNEL, without bytes that wait
+ */
+CERVER_HIDDEN void http_connection_tunnel_rest (HttpConnection *stream);
+
+/**
+ * @internal
+ * @brief The WebSocket of a stream left it: the stream ends, with a reset when it did not end its writes.
+ *
+ * @param[in,out] stream the stream, in #HTTP_CONNECTION_STATE_TUNNEL
+ */
+CERVER_HIDDEN void http_connection_tunnel_end (HttpConnection *stream);
 
 /**
  * @internal
