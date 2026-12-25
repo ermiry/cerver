@@ -16,6 +16,7 @@
 #include "jwt.h"
 #include "requests.h"
 #include "sweep.h"
+#include "tls.h"
 #include "websockets.h"
 
 int main (void) {
@@ -36,6 +37,7 @@ int main (void) {
 	faults_tests_json ();
 	faults_tests_jwt ();
 	faults_tests_compression ();
+	faults_tests_tls ();
 	faults_tests_websockets ();
 	faults_tests_http2 ();
 
