@@ -175,6 +175,9 @@ CERVER_EXPORT void cerver_http_set_idle_timeout_milliseconds (
  * It applies also in a blocking socket with a longer SO_SNDTIMEO, so a client that stops reading costs that time in
  * total and not in each send; each piece of a stream has its own deadline.
  *
+ * A response of HTTP/2 shares its connection with others, so once its handler returned it gets the whole time again
+ * while its client takes it. While its handler runs the time is a total, as in HTTP/1.1.
+ *
  * @param[in,out] http_cerver the CerverHttp
  * @param[in] send_timeout the milliseconds; the default is 0, that uses the send timeout of the cerver
  * (cerver_set_send_timeout (), in seconds)
