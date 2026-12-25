@@ -1391,6 +1391,9 @@ bool lobby_player_remove (Lobby *lobby, Player *player) {
 			empty = (lobby->n_current_players == 0);
 		}
 
+		// the players of a lobby that ended stay in its list until its teardown releases them
+		if (lobby->ended) empty = true;
+
 		game_cerver_unlock (lobby->cerver);
 	}
 
