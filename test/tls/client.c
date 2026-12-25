@@ -896,9 +896,17 @@ static int client_listen_silent (const u16 port) {
 
 }
 
+typedef enum ClientSilentEnd {
+
+	CLIENT_SILENT_END_CONNECTION,
+	CLIENT_SILENT_END_TEARDOWN,
+	CLIENT_SILENT_END_TAKEN_OUT
+
+} ClientSilentEnd;
+
 // a peer that accepts the connection and never answers its handshake: another thread can not send meanwhile,
 // and the end of the connection does not wait for the deadline of the handshake
-static void client_check_reconnect_silent (const TestCertificates *certificates, const bool teardown) {
+static void client_check_reconnect_silent (const TestCertificates *certificates, const ClientSilentEnd end) {
 
 	const u16 port = client_port++;
 
@@ -935,7 +943,15 @@ static void client_check_reconnect_silent (const TestCertificates *certificates,
 	client_set_test_tls (client, certificates, NULL, CLIENT_SILENT_HANDSHAKE_MILLISECONDS);
 
 	const u64 started = client_milliseconds ();
-	if (!teardown) test_check_int_eq (client_connection_end (client, connection), 0, NULL);
+	if (end == CLIENT_SILENT_END_CONNECTION) {
+		test_check_int_eq (client_connection_end (client, connection), 0, NULL);
+	}
+
+	else if (end == CLIENT_SILENT_END_TAKEN_OUT) {
+		test_check_int_eq (client_connection_unregister (client, connection), 0, NULL);
+		connection_delete (connection);
+	}
+
 	test_check_unsigned_eq (client_teardown (client), 0, NULL);
 	test_check (
 		(client_milliseconds () - started) < (CLIENT_SILENT_HANDSHAKE_MILLISECONDS / 2),
@@ -951,8 +967,9 @@ static void client_check_reconnect_silent (const TestCertificates *certificates,
 
 static void test_client_reconnect_silent (const TestCertificates *certificates) {
 
-	client_check_reconnect_silent (certificates, false);
-	client_check_reconnect_silent (certificates, true);
+	client_check_reconnect_silent (certificates, CLIENT_SILENT_END_CONNECTION);
+	client_check_reconnect_silent (certificates, CLIENT_SILENT_END_TEARDOWN);
+	client_check_reconnect_silent (certificates, CLIENT_SILENT_END_TAKEN_OUT);
 
 }
 
