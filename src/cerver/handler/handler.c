@@ -1969,10 +1969,11 @@ void cerver_receive_internal (
 	// already closed) has no socket to read: the polls called it anyway, and it read from a NULL socket
 	if (!cr->socket) return;
 
+	// only the polls receive here, and they never wait for data: the next poll () reports it
 	ssize_t rc = recv (
 		cr->socket->sock_fd,
 		packet_buffer, packet_buffer_size,
-		0
+		MSG_DONTWAIT
 	);
 
 	switch (rc) {
