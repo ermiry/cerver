@@ -203,8 +203,8 @@ CERVER_EXPORT u8 cerver_http_response_send_json (
  * @param[in,out] context the context of the request
  * @param[in] filename the path of the file
  * @retval 0 the file was given to the connection
- * @retval 1 the file was not found (the request is not answered: its handler answers it, for example with
- * CERVER_HTTP_COMMON_RESPONSE_NOT_FOUND), or the connection failed
+ * @retval 1 the file was not found, it is not a regular file or it can not be opened (the request is not answered: its
+ * handler answers it, for example with CERVER_HTTP_COMMON_RESPONSE_NOT_FOUND), or the connection failed
  * @since 3.0b-12 it replaces http_response_send_file () and http_response_send_file_generate ().
  */
 CERVER_EXPORT u8 cerver_http_response_send_file (
@@ -219,8 +219,8 @@ CERVER_EXPORT u8 cerver_http_response_send_file (
  * @param[in] filename the path of the video
  * @retval 0 the video was given to the connection, or its range can not be served and the request was answered
  * with 416
- * @retval 1 the file was not found (the request is not answered: its handler answers it), or the connection
- * failed
+ * @retval 1 the file was not found, it is not a regular file or it can not be opened (the request is not answered: its
+ * handler answers it), or the connection failed
  * @since 3.0b-12 it replaces http_response_handle_video () and http_response_handle_video_generate ().
  */
 CERVER_EXPORT u8 cerver_http_response_send_video (
