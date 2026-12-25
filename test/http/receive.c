@@ -208,6 +208,11 @@ typedef struct TestReceiveObserved {
 	char param[TEST_RECEIVE_VALUE_SIZE];
 
 	unsigned int n_parts;
+
+	// what the request says of its parts
+	unsigned int n_request_files;
+	unsigned int n_request_values;
+
 	char part_name[TEST_RECEIVE_VALUE_SIZE];
 	char part_value[TEST_RECEIVE_VALUE_SIZE];
 
@@ -688,6 +693,9 @@ static void test_receive_upload_handler (
 ) {
 
 	observed.n_handled += 1;
+
+	observed.n_request_files = http_request_get_n_files (request);
+	observed.n_request_values = http_request_get_n_values (request);
 
 	if (http_request_multi_parts_iter_start (request)) {
 		const MultiPart *multi_part = http_request_multi_parts_iter_get_next (request);
@@ -2485,6 +2493,82 @@ static void test_receive_part_name_case (
 ) {
 
 	test_receive_part_value_case (cerver, case_name, name, TEST_RECEIVE_PART_CONTENT);
+
+}
+
+#define TEST_RECEIVE_COUNT_PARTS		4
+
+#define TEST_RECEIVE_COUNT_FILES		300
+#define TEST_RECEIVE_COUNT_VALUES		400
+
+// the last one is the most parts that a request has by default
+static const unsigned int count_parts[TEST_RECEIVE_COUNT_PARTS] = {
+	255, 256, 257, HTTP_CERVER_DEFAULT_MAX_MULTIPART_PARTS
+};
+
+// a request with that number of files and that number of values, all with the same name
+static char *test_receive_count_request (const unsigned int n_files, const unsigned int n_values) {
+
+	const size_t size = ((size_t) (n_files + n_values) + 1) * TEST_RECEIVE_PART_REQUEST_SIZE;
+
+	char *body = (char *) calloc (size, sizeof (char));
+	char *request = (char *) calloc (size, sizeof (char));
+	test_check_ptr (body);
+	test_check_ptr (request);
+
+	int body_len = 0;
+	for (unsigned int i = 0; i < (n_files + n_values); i++) {
+		body_len += snprintf (
+			body + body_len, size - (size_t) body_len,
+			"--" TEST_RECEIVE_PART_BOUNDARY "\r\n"
+			"Content-Disposition: form-data; name=\"part\"%s\r\n"
+			"\r\n"
+			"%s\r\n",
+			(i < n_files) ? "; filename=\"part.txt\"" : "", TEST_RECEIVE_PART_CONTENT
+		);
+	}
+
+	body_len += snprintf (
+		body + body_len, size - (size_t) body_len, "--" TEST_RECEIVE_PART_BOUNDARY "--\r\n"
+	);
+
+	(void) snprintf (request, size, TEST_RECEIVE_PART_REQUEST_FORMAT, body_len, body);
+
+	free (body);
+
+	return request;
+
+}
+
+static void test_receive_count_case (
+	Cerver *cerver, const char *case_name, const unsigned int n_files, const unsigned int n_values
+) {
+
+	char *request = test_receive_count_request (n_files, n_values);
+
+	test_receive_whole_case (cerver, case_name, request);
+
+	test_receive_expect (test_receive_status_is ("200"));
+	test_receive_expect (observed.n_parts == (n_files + n_values));
+	test_receive_expect (observed.n_request_files == n_files);
+	test_receive_expect (observed.n_request_values == n_values);
+	test_receive_expect (test_receive_uploads_count () == 0);
+
+	free (request);
+
+}
+
+// a request counts every one of its files and of its values, up to the most parts that it can have
+static void test_receive_parts_count (Cerver *cerver) {
+
+	for (unsigned int i = 0; i < TEST_RECEIVE_COUNT_PARTS; i++) {
+		test_receive_count_case (cerver, "the count of the values of a request", 0, count_parts[i]);
+		test_receive_count_case (cerver, "the count of the files of a request", count_parts[i], 0);
+	}
+
+	// both counts in the same request
+	test_receive_count_case (cerver, "the count of the files and the values of a request",
+		TEST_RECEIVE_COUNT_FILES, TEST_RECEIVE_COUNT_VALUES);
 
 }
 
@@ -9068,6 +9152,7 @@ void http_tests_receive (void) {
 	test_receive_default_dirnames (cerver);
 	test_receive_attribute_without_value (cerver);
 	test_receive_part_headers (cerver);
+	test_receive_parts_count (cerver);
 	test_receive_part_long_value (cerver);
 	test_receive_part_long_filename (cerver);
 	test_receive_part_original_filename (cerver);
