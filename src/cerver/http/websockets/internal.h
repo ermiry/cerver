@@ -329,6 +329,8 @@ typedef struct HttpWebSocketBatch {
 #define HTTP_WEB_SOCKET_REQUEST_ABORT				(1u << 6)
 /** @internal @brief A transport without a file descriptor has something to read, its end too. */
 #define HTTP_WEB_SOCKET_REQUEST_INPUT				(1u << 7)
+/** @internal @brief The stream of HTTP/2 is gone, it is told once. */
+#define HTTP_WEB_SOCKET_REQUEST_LEFT				(1u << 8)
 
 /** @internal @brief A park whose connection is owned by its loop or by a thread of its pool. */
 #define HTTP_WEB_SOCKET_PARK_TAKEN					0
@@ -596,6 +598,18 @@ struct _HttpWebSocket {
 	bool drain_pending;
 	/** @internal @brief What a thread of the pool read that ends it, a `HTTP_WEB_SOCKET_READ_END_*`. */
 	unsigned int read_end;
+
+	/**
+	 * @internal @brief The answer to the close of the peer, or to its error, waits for the methods of the messages
+	 * that arrived before it (loop), atomic: a thread of the pool can read them.
+	 */
+	bool answer_waits;
+	/** @internal @brief The code of the close that waits, written before #answer_waits. */
+	u16 answer_code;
+	/** @internal @brief When the close stops waiting: its close timeout, written before #answer_waits. */
+	struct timespec answer_deadline;
+	/** @internal @brief Its stream of HTTP/2 is gone, only the loop uses it. */
+	bool stream_left;
 
 	/** @internal @brief The rooms, protected by the mutex of the registry; kept while on_close () runs. */
 	HttpWebSocketMembership *rooms;
@@ -910,6 +924,23 @@ CERVER_HIDDEN void http_web_socket_stream_end (HttpWebSocket *web_socket);
  * @return true when the connection drains its peer after its writes ended
  */
 CERVER_HIDDEN bool http_web_socket_drain_needed (const HttpWebSocket *web_socket);
+
+/**
+ * @internal
+ * @brief Returns whether the answer to the end of the peer still waits for the methods of its messages.
+ *
+ * @param[in] web_socket the connection
+ * @return true while it waits: a close that the application sent takes its place, and an abort ends it
+ */
+CERVER_HIDDEN bool http_web_socket_answer_waits (const HttpWebSocket *web_socket);
+
+/**
+ * @internal
+ * @brief Sends the close that waited, once.
+ *
+ * @param[in,out] web_socket the connection
+ */
+CERVER_HIDDEN void http_web_socket_answer (HttpWebSocket *web_socket);
 
 /**
  * @internal
