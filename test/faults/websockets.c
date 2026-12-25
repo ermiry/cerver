@@ -41,6 +41,9 @@
 // milliseconds of the handshakes of the clients and of the waits of the fake server
 #define FAULTS_TEST_TIMEOUT					(test_milliseconds (1 << 10))
 
+// the microseconds between two tries that wait for the place of a connection, or for a client
+#define FAULTS_TEST_OPEN_RETRY				(1 << 13)
+
 // the payload of the frame that the fake server sends in the same packet as its 101:
 // its frame has a size that no other allocation of an attempt has, so a fault of that size
 // is the one of the bytes that followed the response
@@ -299,6 +302,23 @@ static void test_client_early_frames_without_memory (void) {
 
 }
 
+// asks for a connection until the client takes it: its on_close () runs before the client is at rest, so the first
+// ones can come before that
+static u8 faults_test_client_connect (CerverHttpWebSocketClient *client) {
+
+	const double deadline = test_wait_now () + TEST_WAIT_SECONDS;
+
+	u8 result = cerver_http_web_socket_client_connect (client);
+	while (result && (test_wait_now () < deadline)) {
+		(void) usleep (FAULTS_TEST_OPEN_RETRY);
+
+		result = cerver_http_web_socket_client_connect (client);
+	}
+
+	return result;
+
+}
+
 // C8: a client without a cerver looks for the addresses of its server in a thread of its own: when that thread
 // can not be created its attempt fails, its methods report it, and no connection is counted
 static void test_client_thread_not_created (void) {
@@ -326,7 +346,7 @@ static void test_client_thread_not_created (void) {
 	test_check_unsigned_eq (__atomic_load_n (&state.opened, __ATOMIC_SEQ_CST), 0, NULL);
 
 	// the client is whole after it: its next attempt reaches its server, that waits for its connection
-	test_check_unsigned_eq (cerver_http_web_socket_client_connect (client), 0, NULL);
+	test_check_unsigned_eq (faults_test_client_connect (client), 0, "the client was not given back");
 	test_check_unsigned_eq (test_wait_counter (&state.opened, 1, TEST_WAIT_SECONDS), 1, NULL);
 	test_check_unsigned_eq (cerver_http_web_socket_client_get_connections (client), 1, NULL);
 
@@ -436,6 +456,30 @@ static u64 faults_test_server_wait_connections (const FaultsTestServer *server, 
 
 }
 
+// asks for the upgrade until it is accepted: the place of a connection that ended is given back after its client sees
+// the end, so the first ones can come before it
+static int faults_test_server_open (const FaultsTestServer *server) {
+
+	const double deadline = test_wait_now () + TEST_WAIT_SECONDS;
+
+	char response[RAW_RESPONSE_SIZE];
+
+	int fd = raw_connect (server->port);
+	int status = raw_upgrade (fd, "/ws/echo", "", response);
+	while ((status != HTTP_STATUS_SWITCHING_PROTOCOLS) && (test_wait_now () < deadline)) {
+		(void) close (fd);
+		(void) usleep (FAULTS_TEST_OPEN_RETRY);
+
+		fd = raw_connect (server->port);
+		status = raw_upgrade (fd, "/ws/echo", "", response);
+	}
+
+	test_check_int_eq (status, HTTP_STATUS_SWITCHING_PROTOCOLS, "the place of the connection was not given back");
+
+	return fd;
+
+}
+
 // S4: a connection that can not be created after its 101 ends: it is not left open in the registry,
 // its place goes back, its socket goes back to its connection, and the cerver takes the next one
 static void test_server_connection_not_created (void) {
@@ -470,7 +514,7 @@ static void test_server_connection_not_created (void) {
 	test_check_unsigned_eq (__atomic_load_n (&state.opened, __ATOMIC_SEQ_CST), 0, NULL);
 
 	// the only place of the cerver was given back
-	const int next = raw_open (server.port, "/ws/echo", "");
+	const int next = faults_test_server_open (&server);
 	test_check_unsigned_eq (test_wait_counter (&state.opened, 1, TEST_WAIT_SECONDS), 1, NULL);
 	test_check_unsigned_eq (faults_test_server_wait_connections (&server, 1), 1, NULL);
 
