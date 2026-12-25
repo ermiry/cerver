@@ -2093,24 +2093,6 @@ u8 http_response_create_and_send (
 
 }
 
-// the bytes that a pipe copies until the end of the file
-static const size_t http_response_pipe_whole_file = SIZE_MAX;
-
-// the bytes from the current offset of the file until its end
-static size_t http_response_pipe_file_remaining (const int file_fd) {
-
-	size_t remaining = 0;
-
-	struct stat filestatus = CERVER_ZERO_INITIALIZER;
-	const off_t current = lseek (file_fd, 0, SEEK_CUR);
-	if (!fstat (file_fd, &filestatus) && (current > -1) && (filestatus.st_size > current)) {
-		remaining = (size_t) (filestatus.st_size - current);
-	}
-
-	return remaining;
-
-}
-
 // copies the bytes of the file to the socket, from its offset (NULL for the file's current offset),
 // until remaining is sent or the file ends, and adds the bytes that were sent to total_sent,
 // with the deadline of the response
@@ -2118,12 +2100,8 @@ static size_t http_response_pipe_file_remaining (const int file_fd) {
 // returns 0 on success, 1 if the file was not sent completely
 static u8 http_response_send_file_pipe (
 	const HttpReceive *http_receive, const int file_fd,
-	off_t *offset, size_t remaining, size_t *total_sent
+	off_t *offset, const size_t remaining, size_t *total_sent
 ) {
-
-	if (remaining == http_response_pipe_whole_file) {
-		remaining = http_response_pipe_file_remaining (file_fd);
-	}
 
 	size_t sent = 0;
 	int error = 0;
@@ -2192,14 +2170,15 @@ static int http_response_file_open (const char *filename, struct stat *filestatu
 }
 
 // the header was already sent, so only the bytes of the file are added to the stats
+// a file that grew meanwhile is sent up to the size that the header has
 static u8 http_response_send_file_actual (
-	const HttpReceive *http_receive, const int file_fd
+	const HttpReceive *http_receive, const int file_fd, const size_t size
 ) {
 
 	size_t total_sent = 0;
 
 	const u8 retval = http_response_send_file_pipe (
-		http_receive, file_fd, NULL, http_response_pipe_whole_file, &total_sent
+		http_receive, file_fd, NULL, size, &total_sent
 	);
 
 	http_response_sent_bytes (http_receive, total_sent);
@@ -2261,7 +2240,7 @@ static u8 http_response_send_file_opened (
 		http_receive, status, response->header, response->header_len, NULL, 0,
 		HTTP_RESPONSE_SEND_OPTION_HEADER_ONLY
 	)) {
-		retval = http_response_send_file_actual (http_receive, file_fd);
+		retval = http_response_send_file_actual (http_receive, file_fd, (size_t) filestatus->st_size);
 	}
 
 	http_response_return (response);
