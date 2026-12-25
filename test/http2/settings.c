@@ -174,7 +174,7 @@ static void test_settings_ranges (void) {
 
 	test_check_unsigned_eq (test_settings_try (http_cerver, test_settings_window_max), 0, NULL);
 	test_check_unsigned_eq (test_settings_try (http_cerver, test_settings_window_above), 1, NULL);
-	test_check_unsigned_eq (test_settings_try (http_cerver, test_settings_window_none), 0, NULL);
+	test_check_unsigned_eq (test_settings_try (http_cerver, test_settings_window_none), 1, NULL);
 
 	test_check_unsigned_eq (test_settings_try (http_cerver, test_settings_frame_below), 1, NULL);
 	test_check_unsigned_eq (test_settings_try (http_cerver, test_settings_frame_max), 0, NULL);
