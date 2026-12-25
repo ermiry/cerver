@@ -873,6 +873,23 @@ static void *stream_event_closed (void *event_data_ptr) {
 
 }
 
+// the action stays with the client & the connection until the gate opens
+static void *stream_event_busy (void *event_data_ptr) {
+
+	CerverEventData *event_data = (CerverEventData *) event_data_ptr;
+
+	test_counter_add (&stream_event_waits);
+
+	(void) test_wait_counter (&stream_gate, 1, TEST_WAIT_SECONDS);
+
+	if (event_data->connection->socket && event_data->client->connections) test_counter_add (&stream_waited);
+
+	cerver_event_data_delete (event_data);
+
+	return NULL;
+
+}
+
 static void test_stream_event_closed (void) {
 
 	const u16 port = stream_port++;
@@ -938,6 +955,7 @@ static Cerver *stream_admin_cerver_create (const u16 port, const u8 auth_tries) 
 	test_check_unsigned_eq (cerver_set_sessions (cerver, stream_session_id), 0, NULL);
 	test_check_unsigned_eq (cerver_set_admin_enable (cerver), 0, NULL);
 	admin_cerver_set_authenticate (cerver->admin, app_auth_method);
+	admin_cerver_set_poll_timeout (cerver->admin, STREAM_POLL_TIMEOUT);
 
 	Handler *admin_handler = handler_create (stream_app_handler);
 	handler_set_direct_handle (admin_handler, true);
@@ -946,8 +964,177 @@ static Cerver *stream_admin_cerver_create (const u16 port, const u8 auth_tries) 
 	stream_event_register (cerver, CERVER_EVENT_ADMIN_CONNECTED);
 	stream_event_register (cerver, CERVER_EVENT_ADMIN_NEW_CONNECTION);
 	stream_event_register (cerver, CERVER_EVENT_ADMIN_FAILED_AUTH);
+	stream_event_register (cerver, CERVER_EVENT_ADMIN_CLOSE_CONNECTION);
+	stream_event_register (cerver, CERVER_EVENT_ADMIN_DISCONNECTED);
+	stream_event_register (cerver, CERVER_EVENT_ADMIN_DROPPED);
 
 	return cerver;
+
+}
+
+// connects an admin with its credentials, or adds a connection to it with its token
+static int stream_admin_connect (const u16 port, const bool token, const unsigned int behind) {
+
+	const int fd = stream_connect (port);
+
+	StreamBuffer buffer = { { 0 }, 0 };
+	if (token) stream_add_token (&buffer, AUTH_PACKET_TYPE_ADMIN_TOKEN, STREAM_TOKEN);
+	else stream_add_auth (&buffer, AUTH_PACKET_TYPE_ADMIN_AUTH);
+
+	stream_add_app (&buffer, behind);
+	stream_send (fd, &buffer);
+
+	return fd;
+
+}
+
+static void stream_admin_expect_empty (const Cerver *cerver) {
+
+	test_check_unsigned_eq (cerver->admin->stats->current_connections, 0, "a place in the admin poll was not released");
+	test_check_unsigned_eq (cerver->admin->stats->current_connected_admins, 0, "an admin was not removed");
+
+}
+
+static void stream_admin_behind (const bool token) {
+
+	const u16 port = stream_port++;
+	Cerver *cerver = stream_admin_cerver_create (port, STREAM_AUTH_TRIES);
+
+	StreamCerver stream;
+	stream_cerver_start (&stream, cerver, port);
+
+	int first = -1;
+	if (token) {
+		first = stream_admin_connect (port, false, 0);
+		stream_event_expect (CERVER_EVENT_ADMIN_CONNECTED, 1);
+	}
+
+	const int fd = stream_admin_connect (port, token, STREAM_PACKETS);
+	stream_expect_in_order (STREAM_PACKETS);
+
+	(void) close (fd);
+	if (token) (void) close (first);
+
+	stream_event_expect (CERVER_EVENT_ADMIN_DROPPED, 1);
+
+	stream_cerver_stop (&stream);
+
+}
+
+static void test_stream_admin_behind (void) { stream_admin_behind (false); }
+
+static void test_stream_admin_token_behind (void) { stream_admin_behind (true); }
+
+// the admin disconnects while the event of its new connection runs
+static void test_stream_admin_disconnect_busy (void) {
+
+	const u16 port = stream_port++;
+	Cerver *cerver = stream_admin_cerver_create (port, STREAM_AUTH_TRIES);
+	test_check_unsigned_eq (cerver_event_register (
+		cerver, CERVER_EVENT_ADMIN_NEW_CONNECTION, stream_event_busy, NULL, NULL, false, false
+	), 0, NULL);
+
+	StreamCerver stream;
+	stream_cerver_start (&stream, cerver, port);
+
+	const int first = stream_admin_connect (port, false, 0);
+	stream_event_expect (CERVER_EVENT_ADMIN_CONNECTED, 1);
+
+	const int second = stream_admin_connect (port, true, STREAM_PACKETS);
+	test_check_unsigned_eq (test_wait_counter (&stream_event_waits, 1, TEST_WAIT_SECONDS), 1, NULL);
+
+	stream_send_packet (first, PACKET_TYPE_CLIENT, CLIENT_PACKET_TYPE_DISCONNECT);
+	stream_wait_close (first);
+	stream_event_expect (CERVER_EVENT_ADMIN_DISCONNECTED, 1);
+
+	test_counter_add (&stream_gate);
+	stream_wait_close (second);
+
+	stream_cerver_stop (&stream);
+
+	test_check_unsigned_eq (stream_waited, 1, "the admin was deleted while its event used it");
+	test_check_unsigned_eq (stream_app_packets, 0, "a packet behind the disconnect was handled");
+	test_check_unsigned_eq (stream_events[CERVER_EVENT_ADMIN_DISCONNECTED], 1, NULL);
+	test_check_unsigned_eq (stream_events[CERVER_EVENT_ADMIN_DROPPED], 0, NULL);
+
+}
+
+static void test_stream_admin_event_end (void) {
+
+	const u16 port = stream_port++;
+	Cerver *cerver = stream_admin_cerver_create (port, STREAM_AUTH_TRIES);
+	test_check_unsigned_eq (cerver_event_register (
+		cerver, CERVER_EVENT_ADMIN_CONNECTED, stream_event_connection_end, NULL, NULL, false, false
+	), 0, NULL);
+
+	StreamCerver stream;
+	stream_cerver_start (&stream, cerver, port);
+
+	for (unsigned int i = 1; i <= STREAM_ROUNDS; i++) {
+		const int fd = stream_admin_connect (port, false, STREAM_PACKETS);
+		stream_wait_close (fd);
+		stream_event_expect (CERVER_EVENT_ADMIN_DROPPED, i);
+	}
+
+	stream_admin_expect_empty (cerver);
+
+	stream_cerver_stop (&stream);
+
+	test_check_unsigned_eq (stream_app_packets, 0, "a packet of a connection that ended was handled");
+
+}
+
+// the handler closes the connection of its packet, and the admin leaves with it
+static void test_stream_admin_closed_in_handler (void) {
+
+	const u16 port = stream_port++;
+	Cerver *cerver = stream_admin_cerver_create (port, STREAM_AUTH_TRIES);
+
+	StreamCerver stream;
+	stream_cerver_start (&stream, cerver, port);
+
+	for (unsigned int i = 1; i <= STREAM_ROUNDS; i++) {
+		const int fd = stream_admin_connect (port, false, 0);
+		stream_event_expect (CERVER_EVENT_ADMIN_CONNECTED, i);
+
+		stream_send_packet (fd, PACKET_TYPE_APP, STREAM_REQUEST_CLOSE);
+		stream_wait_close (fd);
+		stream_event_expect (CERVER_EVENT_ADMIN_DROPPED, i);
+	}
+
+	stream_admin_expect_empty (cerver);
+
+	stream_cerver_stop (&stream);
+
+}
+
+static void test_stream_admin_token_full (void) {
+
+	const u16 port = stream_port++;
+	Cerver *cerver = stream_admin_cerver_create (port, STREAM_AUTH_TRIES);
+	admin_cerver_set_max_fds (cerver->admin, STREAM_POLL_CONNECTIONS);
+
+	StreamCerver stream;
+	stream_cerver_start (&stream, cerver, port);
+
+	const int first = stream_admin_connect (port, false, 0);
+	stream_event_expect (CERVER_EVENT_ADMIN_CONNECTED, 1);
+
+	const int second = stream_admin_connect (port, true, 0);
+	stream_event_expect (CERVER_EVENT_ADMIN_FAILED_AUTH, 1);
+	test_check_unsigned_eq (stream_events[CERVER_EVENT_ADMIN_NEW_CONNECTION], 0, NULL);
+
+	(void) close (first);
+	stream_event_expect (CERVER_EVENT_ADMIN_DROPPED, 1);
+
+	StreamBuffer credentials = { { 0 }, 0 };
+	stream_add_auth (&credentials, AUTH_PACKET_TYPE_ADMIN_AUTH);
+	stream_send (second, &credentials);
+	stream_event_expect (CERVER_EVENT_ADMIN_CONNECTED, 2);
+
+	(void) close (second);
+
+	stream_cerver_stop (&stream);
 
 }
 
@@ -1235,7 +1422,13 @@ static const StreamTest stream_tests[] = {
 	{ "token-ending-poll", test_stream_token_ending_poll },
 	{ "token-ending-threads", test_stream_token_ending_threads },
 	{ "admin-token-failed", test_stream_admin_token_failed },
-	{ "admin-close", test_stream_admin_close }
+	{ "admin-close", test_stream_admin_close },
+	{ "admin-behind", test_stream_admin_behind },
+	{ "admin-token-behind", test_stream_admin_token_behind },
+	{ "admin-disconnect-busy", test_stream_admin_disconnect_busy },
+	{ "admin-event-end", test_stream_admin_event_end },
+	{ "admin-closed-in-handler", test_stream_admin_closed_in_handler },
+	{ "admin-token-full", test_stream_admin_token_full }
 };
 
 // runs every test, or the one of its name
