@@ -1080,14 +1080,20 @@ static KeyValuePair *cerver_http_query_pairs_decoded (
 }
 
 // parses the query of the request into its query params
-static void http_receive_parse_query (HttpRequest *request) {
+// returns 0 on success, 1 if they could not be allocated
+static u8 http_receive_parse_query (HttpRequest *request) {
 
 	request->query_pairs = cerver_http_query_pairs_decoded (request, request->query, &request->n_query_pairs);
+
+	return request->query_pairs ? 0 : 1;
 
 }
 
 // a x-www-form-urlencoded body is parsed into the request's body values
-static void http_receive_parse_body_values (HttpRequest *request) {
+// returns 0 on success, 1 if they could not be allocated
+static u8 http_receive_parse_body_values (HttpRequest *request) {
+
+	u8 retval = 0;
 
 	const String *content_type = request->headers[HTTP_HEADER_CONTENT_TYPE];
 	if (
@@ -1095,7 +1101,18 @@ static void http_receive_parse_body_values (HttpRequest *request) {
 		&& !strncmp (form_urlencoded_value, content_type->str, form_urlencoded_value_len)
 	) {
 		request->body_pairs = cerver_http_query_pairs_decoded (request, request->body, &request->n_body_pairs);
+		if (!request->body_pairs) retval = 1;
 	}
+
+	return retval;
+
+}
+
+// returns 0 when the request has all the values of its query and its body
+static u8 http_receive_parse_values (HttpRequest *request) {
+
+	return (request->query && http_receive_parse_query (request))
+		|| (request->body && http_receive_parse_body_values (request));
 
 }
 
@@ -1179,9 +1196,14 @@ static void http_receive_handle_match (
 	const HttpEndpoint *endpoint
 ) {
 
-	if (request->query) http_receive_parse_query (request);
+	// the handler never gets a request without some of its values
+	if (http_receive_parse_values (request)) {
+		// its files are removed with it, no handler got them
+		request->keep_files = false;
 
-	if (request->body) http_receive_parse_body_values (request);
+		(void) http_response_send (server_error, http_receive);
+		return;
+	}
 
 	switch (endpoint->resolved.modifier) {
 		case HTTP_ROUTE_MODIFIER_WEB_SOCKET:
