@@ -207,6 +207,14 @@ static const char *ok_request = {
 	"\r\n"
 };
 
+// a cerver that keeps its connections ends this one after its response, the client does not wait for its own timeout
+static const char *last_request = {
+	"GET /ok HTTP/1.1\r\n"
+	"Host: localhost\r\n"
+	"Connection: close\r\n"
+	"\r\n"
+};
+
 static const char *block_request = {
 	"GET /block HTTP/1.1\r\n"
 	"Host: localhost\r\n"
@@ -1348,7 +1356,7 @@ static ServerTest *server_test_start (const ServerTestOptions *options) {
 
 	// waits until the cerver is listening and has handled a complete request
 	int fd = server_test_connect (server->port);
-	server_test_send (fd, ok_request);
+	server_test_send (fd, last_request);
 	char response[SERVER_TEST_RESPONSE_SIZE];
 	(void) server_test_read (fd, response);
 	(void) close (fd);
@@ -1794,7 +1802,7 @@ static void test_server_pieces_unfinished (void) {
 	test_check_null_ptr (strstr (response + 1, "HTTP/1.1"));
 
 	// the thread of the handler is free
-	server_test_request (server->port, ok_request, "HTTP/1.1 200");
+	server_test_request (server->port, last_request, "HTTP/1.1 200");
 
 	server_test_stop (server);
 
