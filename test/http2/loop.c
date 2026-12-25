@@ -23,11 +23,15 @@
 #include <cerver/http/http2/http2.h>
 #include <cerver/http/responses/response.h>
 #include <cerver/http/routes/route.h>
+#include <cerver/http/websockets/settings.h>
+#include <cerver/http/websockets/websocket.h>
 
 #include "cerver/http/http2/internal.h"
+#include "cerver/http/websockets/internal.h"
 
 #include "../handler.h"
 #include "../test.h"
+#include "../websockets/raw.h"
 #include "client.h"
 #include "http2.h"
 
@@ -56,6 +60,12 @@
 #define LOOP_TEST_KEEP_ALIVE_SHORT			1
 #define LOOP_TEST_MILLISECONDS				1000
 
+// a message of a WebSocket that leaves a large buffer, in one frame
+#define LOOP_TEST_SOCKET_MESSAGE			((1 << 14) - CERVER_HTTP_WEB_SOCKET_FRAME_HEADER_MAX_SIZE)
+
+// a response that is deferred has less time to be sent than its connection
+#define LOOP_TEST_DEFERRED_TIMEOUT			2000
+
 // the times of the test of the stream that is starved, inside the first and the second send timeouts of its response
 #define LOOP_TEST_STARVED_FIRST_READ		4000
 #define LOOP_TEST_STARVED_FIRST_OPEN		5000
@@ -78,7 +88,7 @@
 // fewer bytes than the ones that a PING has
 #define LOOP_TEST_PING_SHORT				4
 
-#define LOOP_TEST_LARGE_SIZE				(1 << 23)
+#define LOOP_TEST_LARGE_SIZE				(1 << 24)
 #define LOOP_TEST_HEAD_SIZE					(1 << 6)
 
 // two responses that fit in the output of their connection, whose socket takes few bytes; what the client reads first
@@ -97,6 +107,7 @@
 
 #define LOOP_TEST_STATUS_OK					200
 #define LOOP_TEST_STATUS_TIMEOUT			408
+#define LOOP_TEST_STATUS_UNAVAILABLE		503
 
 static const char loop_test_text[] = "the body of a response";
 
@@ -239,6 +250,41 @@ static void loop_test_deferred_handler (CerverHttpContext *context) {
 
 }
 
+// the handlers of a WebSocket that ran
+static unsigned int loop_test_socket_events = 0;
+
+static void loop_test_on_open (CerverHttpWebSocket *web_socket) {
+
+	(void) web_socket;
+
+	loop_test_socket_events += 1;
+
+}
+
+static void loop_test_on_message (
+	CerverHttpWebSocket *web_socket, CerverHttpWebSocketOpcode type, const void *message, size_t length
+) {
+
+	(void) web_socket;
+	(void) type;
+	(void) message;
+	(void) length;
+
+	loop_test_socket_events += 1;
+
+}
+
+static void loop_test_on_close (CerverHttpWebSocket *web_socket, u16 code, const char *reason, size_t length) {
+
+	(void) web_socket;
+	(void) code;
+	(void) reason;
+	(void) length;
+
+	loop_test_socket_events += 1;
+
+}
+
 static void loop_test_routes (CerverHttp *http_cerver) {
 
 	CerverHttpGroup *group = cerver_http_group_create (http_cerver, "loop");
@@ -248,7 +294,21 @@ static void loop_test_routes (CerverHttp *http_cerver) {
 	test_check_ptr (cerver_http_group_post (group, "text", loop_test_text_handler));
 	test_check_ptr (cerver_http_group_get (group, "large", loop_test_large_handler));
 	test_check_ptr (cerver_http_group_get (group, "waits", loop_test_waits_handler));
-	test_check_ptr (cerver_http_group_get (group, "deferred", loop_test_deferred_handler));
+
+	CerverHttpEndpoint *deferred = cerver_http_group_get (group, "deferred", loop_test_deferred_handler);
+	test_check_ptr (deferred);
+	cerver_http_endpoint_set_send_timeout_milliseconds (deferred, LOOP_TEST_DEFERRED_TIMEOUT);
+
+	CerverHttpWebSocketHandlers handlers;
+	(void) memset (&handlers, 0, sizeof (CerverHttpWebSocketHandlers));
+	handlers.on_open = loop_test_on_open;
+	handlers.on_message = loop_test_on_message;
+	handlers.on_close = loop_test_on_close;
+
+	CerverHttpEndpoint *web_socket = cerver_http_group_web_socket_add (group, "socket", &handlers);
+	test_check_ptr (web_socket);
+	cerver_http_endpoint_set_pool (web_socket, HTTP_POOL_DEFAULT_NAME);
+
 	test_check_ptr (cerver_http_group_get (group, "after", loop_test_after_handler));
 	test_check_ptr (cerver_http_group_get (group, "longer", loop_test_longer_handler));
 
@@ -358,7 +418,7 @@ static bool loop_test_read (Http2TestClient *client, const size_t bytes, const u
 		if (frame.header.type == HTTP2_FRAME_TYPE_DATA) received += frame.header.length;
 
 		if ((frame.header.type == HTTP2_FRAME_TYPE_RST_STREAM) && (frame.header.stream_id == stream_id)) {
-			test_check_unsigned_eq (http2_frame_word_read (frame.payload), HTTP2_ERROR_INTERNAL_ERROR, NULL);
+			test_check_unsigned_eq (http2_frame_word_read (frame.payload), HTTP2_ERROR_CANCEL, NULL);
 
 			reset = true;
 		}
@@ -383,7 +443,7 @@ static void test_loop_idle_output (void) {
 	cerver_http_set_keep_alive_timeout (http_cerver, LOOP_TEST_KEEP_ALIVE);
 
 	const u16 ids[] = { HTTP2_SETTING_INITIAL_WINDOW_SIZE };
-	const u32 values[] = { LOOP_TEST_STARVED_OPEN };
+	const u32 values[] = { LOOP_TEST_STARVED_READ };
 
 	Http2TestClient client;
 	loop_test_start (http_cerver, &client, ids, values, 1);
@@ -479,8 +539,12 @@ static void loop_test_starved_open (Http2TestClient *client, const u64 when) {
 
 }
 
-// the response of a stream gets its whole time to be sent again when it moved since that time started, not since
-// its response did: one that moved in its first time and is starved in the second one is cancelled at its end
+// the times of a stream that is starved: the one in which it moved, the ones that it gets because the other stream of
+// its connection has the turns, and the one at whose end it is cancelled
+#define LOOP_TEST_STARVED_TIMES				(HTTP2_OUTPUT_YIELDED_LIMIT + 2)
+
+// the response of a stream gets its whole time to be sent again when it moved since that time started. One that is
+// starved by the other stream of its connection also gets it, a few times in a row, and then it is cancelled
 static void test_loop_output_starved (void) {
 
 	CerverHttp *http_cerver = loop_test_cerver_create ();
@@ -509,18 +573,417 @@ static void test_loop_output_starved (void) {
 	// it moved in its first time: it gets another one
 	loop_test_clock_move (LOOP_TEST_SEND_TIMEOUT + LOOP_TEST_LATE);
 
-	// the few bytes of its window are all that it sends in the second one
-	loop_test_clock_move (LOOP_TEST_STARVED_SECOND_READ);
-	test_check_false (loop_test_read (&client, LOOP_TEST_STARVED_READ, 1));
+	// the few bytes of its window are all that it sends in each one of the next ones
+	for (u64 times = 2; times <= LOOP_TEST_STARVED_TIMES; times++) {
+		const u64 passed = (times - 2) * (LOOP_TEST_SEND_TIMEOUT + LOOP_TEST_LATE);
 
-	loop_test_starved_open (&client, LOOP_TEST_STARVED_SECOND_OPEN);
+		loop_test_clock_move (passed + LOOP_TEST_STARVED_SECOND_READ);
+		test_check_false (loop_test_read (&client, LOOP_TEST_STARVED_READ, 1));
+		test_check_true (loop_test_stats ().n_timeout_streams == 0);
 
-	loop_test_clock_move ((2 * LOOP_TEST_SEND_TIMEOUT) + (2 * LOOP_TEST_LATE));
+		// it also reads later: its connection has its own time
+		loop_test_clock_move (passed + LOOP_TEST_STARVED_SECOND_OPEN);
+		test_check_false (loop_test_read (&client, LOOP_TEST_STARVED_READ, 1));
+
+		loop_test_starved_open (&client, passed + LOOP_TEST_STARVED_SECOND_OPEN);
+
+		loop_test_clock_move (times * (LOOP_TEST_SEND_TIMEOUT + LOOP_TEST_LATE));
+	}
 
 	test_check_true (loop_test_read (&client, LOOP_TEST_STARVED_READ, 1));
 
 	const Http2Stats stats = loop_test_stats ();
+	test_check_true (stats.n_timeout_streams == 1);
+	test_check_true (stats.n_stream_errors == 0);
 	test_check_true (stats.n_connection_errors == 0);
+
+	loop_test_end (&client);
+
+}
+
+// what the other responses sent before a deferred one started to wait is not a turn that it gave: it is cancelled at the
+// end of its first time
+static void test_loop_output_deferred (void) {
+
+	CerverHttp *http_cerver = loop_test_cerver_create ();
+	cerver_http_set_send_timeout_milliseconds (http_cerver, LOOP_TEST_SEND_TIMEOUT);
+
+	const u16 ids[] = { HTTP2_SETTING_INITIAL_WINDOW_SIZE };
+	const u32 values[] = { LOOP_TEST_STARVED_READ };
+
+	Http2TestClient client;
+	loop_test_start (http_cerver, &client, ids, values, 1);
+	http2_client_send_word (&client, HTTP2_FRAME_TYPE_WINDOW_UPDATE, 0, LOOP_TEST_STARVED_OPEN);
+
+	http2_client_request (&client, 1, "GET", "/loop/deferred", NULL, 0, true);
+	loop_test_settle ();
+	test_check_ptr (loop_context);
+
+	// the output of the connection is full, and its client does not read it
+	http2_client_request (&client, 3, "GET", "/loop/large", NULL, 0, true);
+	loop_test_settle ();
+
+	// what was left of the output is taken with the next frame of the connection
+	http2_client_send_word (&client, HTTP2_FRAME_TYPE_WINDOW_UPDATE, 3, LOOP_TEST_STARVED_FEW);
+	loop_test_settle ();
+
+	loop_test_waits_handler (loop_context);
+	loop_test_settle ();
+	test_check_true (loop_test_stats ().n_timeout_streams == 0);
+
+	loop_test_clock_move (LOOP_TEST_DEFERRED_TIMEOUT + LOOP_TEST_LATE);
+
+	const Http2Stats stats = loop_test_stats ();
+	test_check_true (stats.n_timeout_streams == 1);
+	test_check_true (stats.n_connection_errors == 0);
+
+	test_check_unsigned_eq (cerver_http_context_complete (loop_context), 1, NULL);
+	loop_context = NULL;
+	loop_test_settle ();
+
+	loop_test_end (&client);
+
+}
+
+// what the pool of a test does with the next job that it gets, and then it is the inline one again
+typedef enum LoopTestPlace {
+
+	LOOP_TEST_PLACE_RUNS		= 0,
+	// it has no place for it
+	LOOP_TEST_PLACE_FULL		= 1,
+	// it takes it, and it never runs: it was drained
+	LOOP_TEST_PLACE_DROPS		= 2
+
+} LoopTestPlace;
+
+static LoopTestPlace loop_test_place = LOOP_TEST_PLACE_RUNS;
+
+static unsigned int loop_test_submit (EventDispatcher *dispatcher, HttpConnection *connection) {
+
+	(void) dispatcher;
+
+	const LoopTestPlace place = loop_test_place;
+	loop_test_place = LOOP_TEST_PLACE_RUNS;
+
+	switch (place) {
+		case LOOP_TEST_PLACE_RUNS: http_connection_work (connection); break;
+		case LOOP_TEST_PLACE_DROPS: http_connection_work_dropped (connection); break;
+
+		default: break;
+	}
+
+	return (place == LOOP_TEST_PLACE_FULL) ? 1 : 0;
+
+}
+
+static void loop_test_status_check (Http2TestClient *client, const u32 stream_id, const unsigned int status) {
+
+	Http2TestResponse response;
+	http2_client_response_init (&response, stream_id);
+	test_check_true (http2_client_collect (client, &response, 1, HTTP2_TEST_CLIENT_QUIET));
+	test_check_unsigned_eq (response.status, status, NULL);
+	http2_client_response_end (&response);
+
+}
+
+// a request that ended, whatever its pool did with it, left the part of its connection
+static void loop_test_place_check (
+	Http2TestClient *client, const Http2Connection *connection, const u32 stream_id,
+	const LoopTestPlace place, const unsigned int status
+) {
+
+	loop_test_place = place;
+
+	http2_client_request (client, stream_id, "GET", "/loop/text", NULL, 0, true);
+	loop_test_settle ();
+
+	// the pool has a place again for the one that waits
+	event_loop_space (loop_events, EVENT_LOOP_LANE_DEFAULT);
+	loop_test_settle ();
+
+	loop_test_status_check (client, stream_id, status);
+
+	test_check_unsigned_eq (connection->turns[EVENT_LOOP_LANE_DEFAULT].n_running, 0, NULL);
+
+}
+
+// the job of a WebSocket that the pool has, until the test runs it
+static void *loop_test_job_owner = NULL;
+static void (*loop_test_job_work) (void *owner) = NULL;
+
+static unsigned int loop_test_submit_owner (
+	EventDispatcher *dispatcher, void *owner, void (*work) (void *owner), void (*dropped) (void *owner)
+) {
+
+	(void) dispatcher;
+	(void) dropped;
+
+	const unsigned int retval = loop_test_job_owner ? 1 : 0;
+	if (!retval) {
+		loop_test_job_owner = owner;
+		loop_test_job_work = work;
+	}
+
+	return retval;
+
+}
+
+// the pool has one job of the connection until it runs, and then none
+static const EventTurn *loop_test_job_check (void) {
+
+	loop_test_settle ();
+	test_check_ptr (loop_test_job_owner);
+
+	const CerverHttpWebSocket *web_socket = (const CerverHttpWebSocket *) loop_test_job_owner;
+	const EventTurn *turn = &web_socket->tunnel->carrier->http2->turns[EVENT_LOOP_LANE_DEFAULT];
+	test_check_unsigned_eq (turn->n_running, 1, NULL);
+
+	void *owner = loop_test_job_owner;
+	loop_test_job_owner = NULL;
+	loop_test_job_work (owner);
+
+	loop_test_settle ();
+	test_check_unsigned_eq (turn->n_running, 0, NULL);
+
+	return turn;
+
+}
+
+// opens a WebSocket in the first stream of the client, whose handlers run when the test runs the jobs of the pool
+static Http2Stream *loop_test_socket_open (Http2TestClient *client) {
+
+	loop_dispatcher.submit = loop_test_submit;
+	loop_dispatcher.submit_owner = loop_test_submit_owner;
+	loop_dispatcher.n_threads = 1;
+	loop_dispatcher.in_loop = false;
+
+	loop_test_socket_events = 0;
+
+	const Http2TestField fields[] = {
+		{ ":method", "CONNECT" }, { ":scheme", "http" }, { ":path", "/loop/socket" }, { ":authority", "localhost" },
+		{ ":protocol", "websocket" }, { "sec-websocket-version", "13" }
+	};
+	http2_client_send_headers (client, 1, fields, sizeof (fields) / sizeof (Http2TestField), false);
+
+	loop_test_settle ();
+
+	Http2TestResponse response;
+	http2_client_response_init (&response, 1);
+	Http2TestFrame frame;
+	http2_client_expect (client, &frame);
+	http2_client_response_frame (client, &response, &frame);
+	http2_client_frame_delete (&frame);
+	test_check_unsigned_eq (response.status, LOOP_TEST_STATUS_OK, NULL);
+	http2_client_response_end (&response);
+
+	test_check_ptr (loop_test_job_owner);
+	Http2Stream *stream = ((const CerverHttpWebSocket *) loop_test_job_owner)->tunnel->stream;
+
+	// its on_open ()
+	(void) loop_test_job_check ();
+	test_check_unsigned_eq (loop_test_socket_events, 1, NULL);
+
+	return stream;
+
+}
+
+static void loop_test_socket_send (
+	Http2TestClient *client, const CerverHttpWebSocketOpcode opcode, const void *payload, const size_t size
+) {
+
+	u8 *bytes = (u8 *) malloc (CERVER_HTTP_WEB_SOCKET_FRAME_HEADER_MAX_SIZE + size);
+	test_check_ptr (bytes);
+
+	http2_client_send_data (client, 1, bytes, raw_frame (bytes, true, false, opcode, payload, size, true), false);
+
+	free (bytes);
+
+}
+
+// its client leaves, and its on_close () runs
+static const EventTurn *loop_test_socket_end (Http2TestClient *client) {
+
+	const unsigned int events = loop_test_socket_events;
+
+	http2_client_send_word (client, HTTP2_FRAME_TYPE_RST_STREAM, 1, HTTP2_ERROR_CANCEL);
+
+	const EventTurn *turn = loop_test_job_check ();
+	test_check_unsigned_eq (loop_test_socket_events, events + 1, NULL);
+
+	return turn;
+
+}
+
+// the handlers of a WebSocket of a stream are of the part of its connection while they run in a pool
+static void test_loop_turns_tunnel (void) {
+
+	CerverHttp *http_cerver = loop_test_cerver_create ();
+
+	Http2TestClient client;
+	loop_test_start (http_cerver, &client, NULL, NULL, 0);
+
+	(void) loop_test_socket_open (&client);
+
+	loop_test_socket_send (&client, CERVER_HTTP_WEB_SOCKET_OPCODE_TEXT, loop_test_text, sizeof (loop_test_text) - 1);
+	(void) loop_test_job_check ();
+	test_check_unsigned_eq (loop_test_socket_events, 2, NULL);
+
+	// its on_close (), and the connection goes on without it
+	const EventTurn *turn = loop_test_socket_end (&client);
+
+	http2_client_request (&client, 3, "GET", "/loop/text", NULL, 0, true);
+	loop_test_settle ();
+	loop_test_status_check (&client, 3, LOOP_TEST_STATUS_OK);
+	test_check_unsigned_eq (turn->n_running, 0, NULL);
+
+	loop_test_end (&client);
+
+}
+
+// each output of a WebSocket of a stream counts its own progress and the turns that it gives up
+static void test_loop_tunnel_output (void) {
+
+	CerverHttp *http_cerver = loop_test_cerver_create ();
+
+	Http2TestClient client;
+	loop_test_start (http_cerver, &client, NULL, NULL, 0);
+
+	Http2Stream *stream = loop_test_socket_open (&client);
+	CerverHttpWebSocket *web_socket = stream->tunnel.web_socket;
+
+	stream->yielded = HTTP2_OUTPUT_YIELDED_LIMIT;
+	stream->framed_armed = stream->framed + HTTP2_OUTPUT_PROGRESS_BYTES;
+
+	loop_test_socket_send (&client, CERVER_HTTP_WEB_SOCKET_OPCODE_PING, NULL, 0);
+	loop_test_settle ();
+
+	Http2TestFrame frame;
+	http2_client_expect (&client, &frame);
+	test_check_unsigned_eq (frame.header.type, HTTP2_FRAME_TYPE_DATA, NULL);
+	http2_client_frame_delete (&frame);
+
+	test_check_unsigned_eq (stream->yielded, 0, NULL);
+	test_check_true (stream->framed_armed < stream->framed);
+
+	// a deadline that ends after its progress starts again, and counts from there
+	stream->framed = stream->framed_armed + HTTP2_OUTPUT_PROGRESS_BYTES;
+	test_check_true (web_socket->transport->output_waits (web_socket));
+	test_check_unsigned_eq (stream->framed_armed, stream->framed, NULL);
+	test_check_false (web_socket->transport->output_waits (web_socket));
+
+	// the end of a client that left is told by its stream, never by the deadline
+	stream->reset = true;
+	test_check_true (web_socket->transport->output_waits (web_socket));
+	stream->reset = false;
+
+	// the event of the PING
+	(void) loop_test_job_check ();
+
+	(void) loop_test_socket_end (&client);
+
+	loop_test_end (&client);
+
+}
+
+// a WebSocket of a stream that waits for its client keeps no memory of a large message
+static void test_loop_tunnel_rest (void) {
+
+	CerverHttp *http_cerver = loop_test_cerver_create ();
+
+	Http2TestClient client;
+	loop_test_start (http_cerver, &client, NULL, NULL, 0);
+
+	const HttpConnection *connection = loop_test_socket_open (&client)->connection;
+
+	u8 *message = (u8 *) calloc (LOOP_TEST_SOCKET_MESSAGE, sizeof (u8));
+	test_check_ptr (message);
+	loop_test_socket_send (&client, CERVER_HTTP_WEB_SOCKET_OPCODE_BINARY, message, LOOP_TEST_SOCKET_MESSAGE);
+	free (message);
+
+	(void) loop_test_job_check ();
+	test_check_unsigned_eq (loop_test_socket_events, 2, NULL);
+
+	test_check_true (connection->pending.size < LOOP_TEST_SOCKET_MESSAGE);
+	test_check_true (connection->incoming.size < LOOP_TEST_SOCKET_MESSAGE);
+
+	(void) loop_test_socket_end (&client);
+
+	loop_test_end (&client);
+
+}
+
+// a client that sends its close frame and leaves is not waited for, also when a handler still had a message of it
+static void test_loop_tunnel_left (void) {
+
+	CerverHttp *http_cerver = loop_test_cerver_create ();
+
+	Http2TestClient client;
+	loop_test_start (http_cerver, &client, NULL, NULL, 0);
+
+	const Http2Connection *connection = loop_test_socket_open (&client)->connection->carrier->http2;
+
+	// both were read together: the close waits for the handler of the message
+	u8 bytes[(2 * CERVER_HTTP_WEB_SOCKET_FRAME_HEADER_MAX_SIZE) + sizeof (loop_test_text)];
+	size_t length = raw_frame (
+		bytes, true, false, CERVER_HTTP_WEB_SOCKET_OPCODE_TEXT, loop_test_text, sizeof (loop_test_text) - 1, true
+	);
+	length += raw_frame (bytes + length, true, false, CERVER_HTTP_WEB_SOCKET_OPCODE_CLOSE, NULL, 0, true);
+	http2_client_send_data (&client, 1, bytes, length, false);
+	loop_test_settle ();
+	test_check_ptr (loop_test_job_owner);
+
+	// it ends at once, before that handler returns
+	http2_client_send_word (&client, HTTP2_FRAME_TYPE_RST_STREAM, 1, HTTP2_ERROR_CANCEL);
+	loop_test_settle ();
+	test_check_true (((const CerverHttpWebSocket *) loop_test_job_owner)->ending);
+
+	void *owner = loop_test_job_owner;
+	loop_test_job_owner = NULL;
+	loop_test_job_work (owner);
+	(void) loop_test_job_check ();
+
+	test_check_unsigned_eq (loop_test_socket_events, 3, NULL);
+	test_check_unsigned_eq (connection->n_streams, 0, NULL);
+
+	loop_test_end (&client);
+
+}
+
+static void test_loop_turns_count (void) {
+
+	CerverHttp *http_cerver = loop_test_cerver_create ();
+	test_check_unsigned_eq (cerver_http_set_handlers_pool (http_cerver, HTTP_POOL_DEFAULT_NAME), 0, NULL);
+
+	Http2TestClient client;
+	loop_test_start (http_cerver, &client, NULL, NULL, 0);
+
+	// the jobs go through the pool of the test, that has a thread for the loop
+	loop_dispatcher.submit = loop_test_submit;
+	loop_dispatcher.n_threads = 1;
+	loop_dispatcher.in_loop = false;
+
+	client.auto_window = true;
+
+	// a deferred request leaves the pool when its handler returns, and it is not counted again when it is completed
+	http2_client_request (&client, 1, "GET", "/loop/deferred", NULL, 0, true);
+	loop_test_settle ();
+	test_check_ptr (loop_context);
+
+	const Http2Connection *connection = loop_context->connection->carrier->http2;
+	const EventTurn *turn = &connection->turns[EVENT_LOOP_LANE_DEFAULT];
+	test_check_unsigned_gt (turn->limit, 0);
+	test_check_unsigned_eq (turn->n_running, 0, NULL);
+
+	loop_test_text_handler (loop_context);
+	test_check_unsigned_eq (cerver_http_context_complete (loop_context), 0, NULL);
+	loop_context = NULL;
+	loop_test_settle ();
+	loop_test_status_check (&client, 1, LOOP_TEST_STATUS_OK);
+	test_check_unsigned_eq (turn->n_running, 0, NULL);
+
+	loop_test_place_check (&client, connection, 3, LOOP_TEST_PLACE_RUNS, LOOP_TEST_STATUS_OK);
+	loop_test_place_check (&client, connection, 5, LOOP_TEST_PLACE_FULL, LOOP_TEST_STATUS_OK);
+	loop_test_place_check (&client, connection, 7, LOOP_TEST_PLACE_DROPS, LOOP_TEST_STATUS_UNAVAILABLE);
 
 	loop_test_end (&client);
 
@@ -653,7 +1116,7 @@ static void test_loop_failed_streams (void) {
 	CerverHttp *http_cerver = loop_test_cerver_create ();
 
 	const u16 ids[] = { HTTP2_SETTING_INITIAL_WINDOW_SIZE };
-	const u32 values[] = { LOOP_TEST_STARVED_OPEN };
+	const u32 values[] = { LOOP_TEST_STARVED_READ };
 
 	Http2TestClient client;
 	loop_test_start (http_cerver, &client, ids, values, 1);
@@ -850,6 +1313,12 @@ void http2_tests_loop (void) {
 	test_run (test_loop_output_starved);
 	test_run (test_loop_output_unread);
 	test_run (test_loop_failed_unread);
+	test_run (test_loop_output_deferred);
+	test_run (test_loop_turns_count);
+	test_run (test_loop_turns_tunnel);
+	test_run (test_loop_tunnel_output);
+	test_run (test_loop_tunnel_rest);
+	test_run (test_loop_tunnel_left);
 	test_run (test_loop_buffered_hold);
 	test_run (test_loop_body_pieces);
 	test_run (test_loop_block_pieces);
