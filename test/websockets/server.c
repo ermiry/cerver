@@ -85,6 +85,19 @@ static const char *server_test_pool_name = { "sockets" };
 #define SERVER_TEST_POOL_THREADS			2
 #define SERVER_TEST_POOLED_MESSAGES			32
 #define SERVER_TEST_POOLED_WAIT				(test_milliseconds (1 << 9))
+#define SERVER_TEST_POOLED_HOLD				(test_milliseconds (1 << 10))
+
+// the code of the close of a handler of that pool, and the part of that wait that a short closing handshake has
+#define SERVER_TEST_POOLED_CODE				4001
+#define SERVER_TEST_POOLED_BRIEF			4
+
+// the time of the closing handshake of the others, far more than what their handlers take: an answer that waited for
+// it is late
+#define SERVER_TEST_POOLED_CLOSE_TIMEOUT	(test_milliseconds (1 << 13))
+#define SERVER_TEST_POOLED_CLOSE_LATE		(((double) SERVER_TEST_POOLED_CLOSE_TIMEOUT) / (2 * SERVER_TEST_MILLISECONDS))
+
+// the most bytes that a client of that pool sends in its last write
+#define SERVER_TEST_POOLED_LAST_SIZE		(1 << 7)
 
 // the times of a pong that a handler of the pool waits while its peer answers the pings
 #define SERVER_TEST_HELD_TIMES				6
@@ -185,6 +198,7 @@ typedef struct ServerTestCounters {
 
 	unsigned int opened;
 	unsigned int closed;
+	unsigned int waits;
 	unsigned int errors;
 	unsigned int messages;
 	unsigned int floods;
@@ -894,14 +908,21 @@ static void server_test_pooled_message (
 	CerverHttpWebSocketOpcode type, const void *data, size_t size
 ) {
 
-	if ((size == 4) && !memcmp (data, "wait", 4)) {
-		const struct timespec wait = {
-			SERVER_TEST_POOLED_WAIT / 1000, (long) (SERVER_TEST_POOLED_WAIT % 1000) * 1000000L
-		};
+	const bool holds = (size == 4) && !memcmp (data, "hold", 4);
+
+	if (holds || ((size == 4) && !memcmp (data, "wait", 4))) {
+		test_counter_add (&counters.waits);
+
+		const unsigned int milliseconds = holds ? SERVER_TEST_POOLED_HOLD : SERVER_TEST_POOLED_WAIT;
+		const struct timespec wait = { milliseconds / 1000, (long) (milliseconds % 1000) * 1000000L };
 
 		(void) nanosleep (&wait, NULL);
 
 		(void) cerver_http_web_socket_send_text (web_socket, "waited", 6);
+	}
+
+	else if ((size == 5) && !memcmp (data, "leave", 5)) {
+		(void) cerver_http_web_socket_close (web_socket, SERVER_TEST_POOLED_CODE, NULL);
 	}
 
 	else {
@@ -1557,6 +1578,16 @@ static void server_test_routes (CerverHttp *http_cerver) {
 	test_check_ptr (cerver_http_pool_create (http_cerver, server_test_pool_name, SERVER_TEST_POOL_THREADS));
 	CerverHttpEndpoint *pooled = cerver_http_group_web_socket_add (ws, "pooled", &server_test_pooled_handlers);
 	cerver_http_endpoint_set_pool (pooled, server_test_pool_name);
+	cerver_http_web_socket_settings_set_close_timeout_milliseconds (
+		cerver_http_endpoint_get_web_socket_settings (pooled), SERVER_TEST_POOLED_CLOSE_TIMEOUT
+	);
+
+	// the same with a closing handshake shorter than the wait of its handler
+	CerverHttpEndpoint *brief = cerver_http_group_web_socket_add (ws, "brief", &server_test_pooled_handlers);
+	cerver_http_endpoint_set_pool (brief, server_test_pool_name);
+	cerver_http_web_socket_settings_set_close_timeout_milliseconds (
+		cerver_http_endpoint_get_web_socket_settings (brief), SERVER_TEST_POOLED_WAIT / SERVER_TEST_POOLED_BRIEF
+	);
 
 	// messages in pieces, compressed or not: with its handlers in the loop, and in the pool
 	CerverHttpEndpoint *pieces = cerver_http_group_web_socket_add (ws, "pieces", &server_test_pieces_handlers);
@@ -2699,6 +2730,206 @@ static void test_server_late (void) {
 	(void) close (fd);
 	(void) close (staller);
 	server_test_wait_closed (2);
+
+	server_test_stop (server);
+
+}
+
+// a client sends messages and what ends its connection in one write, so they come in the same read
+static void server_test_pooled_send (
+	const int fd,
+	const char *const *messages, const unsigned int n_messages, const u8 *last, const size_t last_size
+) {
+
+	u8 bytes[SERVER_TEST_POOLED_LAST_SIZE];
+	size_t size = 0;
+	for (unsigned int index = 0; index < n_messages; index++) {
+		size += raw_frame (
+			bytes + size, true, false, CERVER_HTTP_WEB_SOCKET_OPCODE_TEXT, messages[index], strlen (messages[index]), true
+		);
+	}
+
+	(void) memcpy (bytes + size, last, last_size);
+
+	raw_send (fd, bytes, size + last_size);
+
+}
+
+static int server_test_pooled_last (
+	const ServerTest *server, RawReader *reader, const char *path,
+	const char *const *messages, const unsigned int n_messages, const u8 *last, const size_t last_size
+) {
+
+	const int fd = raw_open (server->port, path, NULL);
+	raw_reader_init (reader, fd);
+
+	server_test_pooled_send (fd, messages, n_messages, last, last_size);
+
+	return fd;
+
+}
+
+static void server_test_pooled_ended (RawReader *reader, const int fd, const unsigned int closed) {
+
+	raw_reader_end (reader);
+	(void) close (fd);
+
+	server_test_wait_closed (closed);
+
+}
+
+// the messages that came before the close of a client are answered before it is, also when their handlers run in
+// a pool: the close frame waits for what they send, and not more than the time of a closing handshake
+static void test_server_pooled_close (void) {
+
+	ServerTest *server = server_test_start (0);
+
+	static const char *const messages[] = { "wait", "one", "two" };
+	static const char *const leaving[] = { "wait", "leave" };
+	static const char *const holding[] = { "hold" };
+
+	const u8 normal[] = { 0x03, 0xE8 };
+	u8 last[SERVER_TEST_POOLED_LAST_SIZE];
+	const size_t last_size = raw_frame (
+		last, true, false, CERVER_HTTP_WEB_SOCKET_OPCODE_CLOSE, normal, sizeof (normal), true
+	);
+
+	RawReader reader;
+
+	const double start = test_wait_now ();
+
+	// a client that ends its side behind its close still reads the answers
+	int fd = server_test_pooled_last (server, &reader, "/ws/pooled", messages, 3, last, last_size);
+	(void) shutdown (fd, SHUT_WR);
+	server_test_expect_frame (&reader, CERVER_HTTP_WEB_SOCKET_OPCODE_TEXT, "waited", 6);
+	server_test_expect_frame (&reader, CERVER_HTTP_WEB_SOCKET_OPCODE_TEXT, "one", 3);
+	server_test_expect_frame (&reader, CERVER_HTTP_WEB_SOCKET_OPCODE_TEXT, "two", 3);
+	server_test_expect_close (&reader, CERVER_HTTP_WEB_SOCKET_CLOSE_NORMAL);
+	server_test_pooled_ended (&reader, fd, 1);
+	test_check_unsigned_eq (__atomic_load_n (&counters.last_code, __ATOMIC_SEQ_CST), CERVER_HTTP_WEB_SOCKET_CLOSE_NORMAL, NULL);
+
+	// a handler that closes answers with its own code
+	fd = server_test_pooled_last (server, &reader, "/ws/pooled", leaving, 2, last, last_size);
+	server_test_expect_frame (&reader, CERVER_HTTP_WEB_SOCKET_OPCODE_TEXT, "waited", 6);
+	server_test_expect_close (&reader, SERVER_TEST_POOLED_CODE);
+	server_test_pooled_ended (&reader, fd, 2);
+
+	// none of them waited for the time of the closing handshake
+	test_check_true ((test_wait_now () - start) < SERVER_TEST_POOLED_CLOSE_LATE);
+
+	// a handler that takes longer than the closing handshake does not hold it
+	fd = server_test_pooled_last (server, &reader, "/ws/brief", holding, 1, last, last_size);
+	server_test_expect_close (&reader, CERVER_HTTP_WEB_SOCKET_CLOSE_NORMAL);
+	server_test_pooled_ended (&reader, fd, 3);
+	test_check_unsigned_eq (__atomic_load_n (&counters.errors, __ATOMIC_SEQ_CST), 0, NULL);
+
+	// and the same for a client that breaks the protocol
+	const size_t broken_size = raw_frame (
+		last, true, true, CERVER_HTTP_WEB_SOCKET_OPCODE_TEXT, "bad", 3, true
+	);
+	fd = server_test_pooled_last (server, &reader, "/ws/pooled", messages, 2, last, broken_size);
+	server_test_expect_frame (&reader, CERVER_HTTP_WEB_SOCKET_OPCODE_TEXT, "waited", 6);
+	server_test_expect_frame (&reader, CERVER_HTTP_WEB_SOCKET_OPCODE_TEXT, "one", 3);
+
+	RawFrame frame;
+	test_check (raw_read_frame (&reader, &frame, RAW_TIMEOUT), "the close frame did not arrive");
+	test_check_int_eq (frame.opcode, CERVER_HTTP_WEB_SOCKET_OPCODE_CLOSE, NULL);
+	test_check_unsigned_eq (raw_close_code (&frame), CERVER_HTTP_WEB_SOCKET_CLOSE_PROTOCOL_ERROR, NULL);
+	raw_frame_delete (&frame);
+
+	server_test_pooled_ended (&reader, fd, 4);
+	test_check_unsigned_eq (__atomic_load_n (&counters.errors, __ATOMIC_SEQ_CST), 1, NULL);
+
+	server_test_stop (server);
+
+}
+
+// the close of a client whose messages have no thread leaves at the end of the closing handshake, and nothing
+// follows it
+static void test_server_pooled_close_full (void) {
+
+	ServerTest *server = server_test_start (0);
+
+	RawReader reader;
+	const int fd = raw_open (server->port, "/ws/brief", NULL);
+	raw_reader_init (&reader, fd);
+
+	int fds[SERVER_TEST_POOL_THREADS];
+	RawReader readers[SERVER_TEST_POOL_THREADS];
+	for (unsigned int index = 0; index < SERVER_TEST_POOL_THREADS; index++) {
+		fds[index] = raw_open (server->port, "/ws/pooled", NULL);
+		raw_reader_init (&readers[index], fds[index]);
+	}
+
+	test_check_unsigned_eq (
+		test_wait_counter (&counters.opened, SERVER_TEST_POOL_THREADS + 1, TEST_WAIT_SECONDS),
+		SERVER_TEST_POOL_THREADS + 1, NULL
+	);
+
+	for (unsigned int index = 0; index < SERVER_TEST_POOL_THREADS; index++) {
+		raw_send_frame (fds[index], true, CERVER_HTTP_WEB_SOCKET_OPCODE_TEXT, "hold", 4);
+	}
+
+	test_check_unsigned_eq (
+		test_wait_counter (&counters.waits, SERVER_TEST_POOL_THREADS, TEST_WAIT_SECONDS), SERVER_TEST_POOL_THREADS, NULL
+	);
+
+	static const char *const messages[] = { "one" };
+
+	const u8 normal[] = { 0x03, 0xE8 };
+	u8 last[SERVER_TEST_POOLED_LAST_SIZE];
+	const size_t last_size = raw_frame (
+		last, true, false, CERVER_HTTP_WEB_SOCKET_OPCODE_CLOSE, normal, sizeof (normal), true
+	);
+
+	server_test_pooled_send (fd, messages, 1, last, last_size);
+	server_test_expect_close (&reader, CERVER_HTTP_WEB_SOCKET_CLOSE_NORMAL);
+	server_test_pooled_ended (&reader, fd, 1);
+
+	for (unsigned int index = 0; index < SERVER_TEST_POOL_THREADS; index++) {
+		server_test_expect_frame (&readers[index], CERVER_HTTP_WEB_SOCKET_OPCODE_TEXT, "waited", 6);
+		raw_send_close (fds[index], CERVER_HTTP_WEB_SOCKET_CLOSE_NORMAL, NULL);
+		server_test_expect_close (&readers[index], CERVER_HTTP_WEB_SOCKET_CLOSE_NORMAL);
+		server_test_pooled_ended (&readers[index], fds[index], index + 2);
+	}
+
+	server_test_stop (server);
+
+}
+
+// messages and a close that arrive with the request of the handshake are answered in their order, with the handlers in
+// the pool or in the loop
+static void test_server_close_early (void) {
+
+	static const char *const paths[] = { "/ws/pooled", "/ws/echo" };
+
+	ServerTest *server = server_test_start (0);
+
+	for (unsigned int index = 0; index < (sizeof (paths) / sizeof (paths[0])); index++) {
+		char request[RAW_RESPONSE_SIZE];
+		size_t size = (size_t) snprintf (request, sizeof (request), RAW_UPGRADE_FORMAT, paths[index], "");
+
+		const u8 normal[] = { 0x03, 0xE8 };
+		u8 *frames = (u8 *) request;
+		size += raw_frame (frames + size, true, false, CERVER_HTTP_WEB_SOCKET_OPCODE_TEXT, "one", 3, true);
+		size += raw_frame (frames + size, true, false, CERVER_HTTP_WEB_SOCKET_OPCODE_TEXT, "two", 3, true);
+		size += raw_frame (frames + size, true, false, CERVER_HTTP_WEB_SOCKET_OPCODE_CLOSE, normal, sizeof (normal), true);
+
+		const int fd = raw_connect (server->port);
+		const double start = test_wait_now ();
+
+		char response[RAW_RESPONSE_SIZE];
+		test_check_int_eq (raw_request (fd, request, size, response), 101, NULL);
+
+		RawReader reader;
+		raw_reader_init (&reader, fd);
+		server_test_expect_frame (&reader, CERVER_HTTP_WEB_SOCKET_OPCODE_TEXT, "one", 3);
+		server_test_expect_frame (&reader, CERVER_HTTP_WEB_SOCKET_OPCODE_TEXT, "two", 3);
+		server_test_expect_close (&reader, CERVER_HTTP_WEB_SOCKET_CLOSE_NORMAL);
+		server_test_pooled_ended (&reader, fd, index + 1);
+
+		test_check_true ((test_wait_now () - start) < SERVER_TEST_POOLED_CLOSE_LATE);
+	}
 
 	server_test_stop (server);
 
@@ -4880,6 +5111,9 @@ void web_socket_tests_server (void) {
 	test_run (test_server_open_hidden);
 	test_run (test_server_release_in_close);
 	test_run (test_server_pooled);
+	test_run (test_server_pooled_close);
+	test_run (test_server_pooled_close_full);
+	test_run (test_server_close_early);
 	test_run (test_server_control_reserve);
 	test_run (test_server_held_pong);
 	test_run (test_server_late);
