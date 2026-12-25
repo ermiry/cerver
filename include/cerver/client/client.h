@@ -654,9 +654,10 @@ CERVER_EXPORT u8 client_connection_add (
  *
  * In a TCP cerver, the actions of CERVER_EVENT_CLIENT_SUCCESS_AUTH, CERVER_EVENT_CLIENT_CONNECTED and
  * CERVER_EVENT_CLIENT_NEW_CONNECTION that run without their own thread can do it with the connection of their event,
- * unless they created a lobby with its client or joined it to one. It waits for the threads that send to the lobbies
- * of a game cerver, so it must not be called with a mutex that the methods of their game types take. A client without
- * more connections is deleted when the actions return, so it must not be used after them.
+ * unless they created a lobby with its client or joined it to one. It waits for the lock of a game cerver, so it must
+ * not be called with a mutex that the methods of its game types take. A thread that already sends to the lobby of the
+ * client can still send its packet to the connection, and end it if the send times out. A client without more
+ * connections is deleted when the actions return, so it must not be used after them.
  *
  * @param[in,out] client the client
  * @param[in] connection the connection
@@ -951,9 +952,10 @@ CERVER_EXPORT int client_connection_register (
  *
  * In a TCP cerver, the actions of CERVER_EVENT_CLIENT_SUCCESS_AUTH, CERVER_EVENT_CLIENT_CONNECTED and
  * CERVER_EVENT_CLIENT_NEW_CONNECTION that run without their own thread can do it with the connection of their event,
- * unless they created a lobby with its client or joined it to one. It waits for the threads that send to the lobbies
- * of a game cerver, so it must not be called with a mutex that the methods of their game types take. A client without
- * more connections is deleted when the actions return, so it must not be used after them.
+ * unless they created a lobby with its client or joined it to one. It waits for the lock of a game cerver, so it must
+ * not be called with a mutex that the methods of its game types take. A thread that already sends to the lobby of the
+ * client can still send its packet to the connection, and end it if the send times out. A client without more
+ * connections is deleted when the actions return, so it must not be used after them.
  *
  * @param[in,out] client the client
  * @param[in] connection the connection

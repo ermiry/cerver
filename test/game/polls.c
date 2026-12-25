@@ -2178,14 +2178,14 @@ static void polls_flood_take (const CerverHandlerType handler_type) {
 	polls_flood_wait ();
 	__atomic_store_n (&polls_flood_ends, true, __ATOMIC_SEQ_CST);
 
+	// the send has its own reference to the socket, so the connection does not wait for it: its end stops the send
 	polls_gate_open ();
 	test_check_unsigned_eq (
-		test_wait_counter (&polls_flood_taken, 1, POLLS_HELD_SECONDS), 0, "it was taken while a thread sent to it"
+		test_wait_counter (&polls_flood_taken, 1, TEST_WAIT_SECONDS), 1, "it waited for the thread that sent to it"
 	);
 
 	polls_wait_closed (&second);
 	polls_thread_join (thread, "the thread that sends did not end");
-	test_check_unsigned_eq (test_wait_counter (&polls_flood_taken, 1, TEST_WAIT_SECONDS), 1, NULL);
 
 	(void) close (second.fd);
 

@@ -768,7 +768,7 @@ static u8 client_connection_take_out (Client *client, Connection *connection, co
 
 	u8 retval = 1;
 
-	// the action of an event waits for the threads that send to the lobby of the client
+	// the threads that send to the lobby of the client take its connections with this lock
 	Cerver *cerver = client_start_cerver (client);
 	if (cerver) game_cerver_lock (cerver);
 

@@ -9,6 +9,8 @@
 
 #include "cerver/client/client.h"
 #include "cerver/connection/connection.h"
+#include "cerver/network/socket.h"
+#include "cerver/packets/internal.h"
 #include "cerver/packets/packets.h"
 
 #include "cerver/game/game.h"
@@ -307,6 +309,123 @@ Player *player_get_with_sock_fd_list (Lobby *lobby, i32 sock_fd) {
 
 }
 
+// the connections of the players of the lobby, with the lock of the game cerver
+static size_t player_connections_count (const Lobby *lobby) {
+
+	size_t count = 0;
+	for (ListElement *le = dlist_start (lobby->players); le; le = le->next) {
+		count += dlist_size (((const Player *) le->data)->client->connections);
+	}
+
+	return count;
+
+}
+
+// with the lock of the game cerver, sends the packet to the connections of the players
+// the TCP ones, that can wait for a player that does not read, are only added to the targets when there are targets,
+// up to size: one that the application adds without the lock can be left out
+// returns the number of targets
+static size_t player_broadcast_connections (
+	Cerver *cerver, Lobby *lobby, Packet *packet, const int flags, PacketTarget *targets, const size_t size
+) {
+
+	size_t count = 0;
+
+	for (ListElement *le = dlist_start (lobby->players); le; le = le->next) {
+		Client *client = ((Player *) le->data)->client;
+
+		for (ListElement *le_sub = dlist_start (client->connections); le_sub; le_sub = le_sub->next) {
+			Connection *connection = (Connection *) le_sub->data;
+
+			if (targets && (connection->protocol == PROTOCOL_TCP)) {
+				if (count < size) {
+					targets[count].socket = socket_reference (connection->socket);
+					targets[count].send_timeout = (time_t) connection->send_timeout;
+					count += 1;
+				}
+			}
+
+			else {
+				packet_set_network_values (packet, cerver, client, connection, lobby);
+				(void) packet_send (packet, flags, NULL, false);
+			}
+		}
+	}
+
+	return count;
+
+}
+
+#if defined (CLIENT_STATS) || defined (CONNECTION_STATS)
+
+// the connections that are still of the lobby count what they got, they keep the order of the targets
+static void player_broadcast_count (
+	const Lobby *lobby, const Packet *packet, const PacketTarget *targets, const size_t count
+) {
+
+	size_t next = 0;
+
+	game_cerver_lock (lobby->cerver);
+
+	for (ListElement *le = dlist_start (lobby->players); le; le = le->next) {
+		Client *client = ((Player *) le->data)->client;
+
+		for (ListElement *le_sub = dlist_start (client->connections); le_sub; le_sub = le_sub->next) {
+			Connection *connection = (Connection *) le_sub->data;
+
+			size_t idx = next;
+			while ((idx < count) && (targets[idx].socket != connection->socket)) idx += 1;
+
+			if (idx < count) {
+				packet_target_count (packet, &targets[idx], client, connection);
+				next = idx + 1;
+			}
+		}
+	}
+
+	game_cerver_unlock (lobby->cerver);
+
+}
+
+#endif
+
+// a player that does not read only keeps the ones that send to its lobby, the lock is not held while it is waited
+static void player_broadcast_to_targets (
+	Cerver *cerver, Lobby *lobby, Packet *packet, const int flags
+) {
+
+	(void) lobby_reference (lobby);
+	lobby_send_lock (lobby);
+
+	game_cerver_lock (lobby->cerver);
+
+	const size_t size = player_connections_count (lobby);
+	PacketTarget *targets = size ? (PacketTarget *) malloc (size * sizeof (PacketTarget)) : NULL;
+	const size_t count = targets ?
+		player_broadcast_connections (cerver, lobby, packet, flags, targets, size) : 0;
+
+	packet_set_network_values (packet, cerver, NULL, NULL, lobby);
+
+	game_cerver_unlock (lobby->cerver);
+
+	if (size && !targets) {
+		cerver_log_error ("player_broadcast_to_all () - no memory to send to lobby %s", lobby->id->str);
+	}
+
+	for (size_t i = 0; i < count; i++) packet_target_send (packet, &targets[i], flags, cerver, lobby);
+
+	#if defined (CLIENT_STATS) || defined (CONNECTION_STATS)
+	player_broadcast_count (lobby, packet, targets, count);
+	#endif
+
+	for (size_t i = 0; i < count; i++) socket_delete (targets[i].socket);
+	free (targets);
+
+	lobby_send_unlock (lobby);
+	lobby_release (lobby);
+
+}
+
 // broadcasts a packet to all the players in the lobby
 void player_broadcast_to_all (
 	Cerver *cerver, const Lobby *lobby, Packet *packet,
@@ -317,19 +436,16 @@ void player_broadcast_to_all (
 	(void) protocol;
 
 	if (lobby && packet) {
-		game_cerver_lock (lobby->cerver);
-
-		for (ListElement *le = dlist_start (lobby->players); le; le = le->next) {
-			Player *player = (Player *) le->data;
-
-			for (ListElement *le_sub = dlist_start (player->client->connections); le_sub; le_sub = le_sub->next) {
-				Connection *connection = (Connection *) le_sub->data;
-				packet_set_network_values (packet, cerver, player->client, connection, (Lobby *) lobby);
-				(void) packet_send (packet, flags, NULL, false);
-			}
+		// who has the lock can not wait for the turn of the lobby, that is taken before it
+		if (game_lock_is_taken ()) {
+			game_cerver_lock (lobby->cerver);
+			(void) player_broadcast_connections (cerver, (Lobby *) lobby, packet, flags, NULL, 0);
+			game_cerver_unlock (lobby->cerver);
 		}
 
-		game_cerver_unlock (lobby->cerver);
+		else {
+			player_broadcast_to_targets (cerver, (Lobby *) lobby, packet, flags);
+		}
 	}
 
 }
