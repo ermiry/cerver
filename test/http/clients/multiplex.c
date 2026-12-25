@@ -61,8 +61,8 @@
 // the times that the client sends a request that is always refused: once, and three more
 #define MULTIPLEX_SENT_TIMES				4
 
-// the times that a request is sent again at most by a server that processes 2 of the 128 of each connection
-#define MULTIPLEX_MOST_REPEATS				64
+// the times that a request is sent again at most by a server that processes 2 of each connection
+#define MULTIPLEX_MOST_REPEATS				8
 
 #define MULTIPLEX_SHORT_TIMEOUT				200
 #define MULTIPLEX_LONG_TIMEOUT				1000
@@ -81,6 +81,8 @@
 #define MULTIPLEX_CERVER_PORT				7391
 #define MULTIPLEX_CERVER_URL				"http://127.0.0.1:7391/"
 #define MULTIPLEX_CERVER_DELETES			200
+// the loops of the cerver: with more connections than them, one loop has many
+#define MULTIPLEX_CERVER_LOOPS				4
 #define MULTIPLEX_LOOKS						16000
 
 // the header block of a response of status 200, of the static table
@@ -118,6 +120,9 @@ typedef struct MultiplexScript {
 	// the connections after these ones get nothing, 0 for none
 	unsigned int silent_after;
 
+	// the requests that a connection that does not end has at once before its first answer, 0 for any
+	unsigned int together;
+
 	// it accepts and says nothing, or only its SETTINGS
 	bool silent;
 	bool unanswered;
@@ -149,6 +154,7 @@ typedef struct MultiplexPeer {
 	unsigned int polls;
 	// the streams that it processes before its GOAWAY, 0 for never
 	unsigned int most;
+	bool together;
 	bool raised;
 	bool shut;
 	bool reset;
@@ -182,6 +188,9 @@ typedef struct MultiplexServer {
 	unsigned int n_cut;
 	unsigned int n_goaways;
 	unsigned int n_over_limit;
+	// the requests that arrived until a connection that does not end had as many at once as it takes
+	unsigned int n_until_full;
+	unsigned int polls_until_full;
 
 } MultiplexServer;
 
@@ -337,6 +346,9 @@ static void multiplex_peer_answer (MultiplexPeer *peer) {
 
 	const u8 status = MULTIPLEX_STATUS_OK;
 
+	peer->together = peer->together || peer->most || (peer->n_pending >= script->together);
+	if (!peer->together) return;
+
 	const bool gathered = !script->gathers || (peer->n_streams > peer->most)
 		|| (peer->polls >= test_milliseconds (MULTIPLEX_RAISE_AFTER));
 
@@ -349,6 +361,11 @@ static void multiplex_peer_answer (MultiplexPeer *peer) {
 	}
 
 	if (ends) multiplex_goaway (peer, (u32) (peer->most * 2) - 1);
+
+	if (!peer->most && !server->n_until_full && (peer->n_pending >= script->limit)) {
+		__atomic_store_n (&server->polls_until_full, peer->polls, __ATOMIC_SEQ_CST);
+		__atomic_store_n (&server->n_until_full, server->n_requests, __ATOMIC_SEQ_CST);
+	}
 
 	for (unsigned int idx = 0; (idx < peer->n_pending) && !script->unanswered; idx++) {
 		multiplex_count (&server->n_answered);
@@ -553,6 +570,8 @@ typedef struct MultiplexResults {
 	unsigned int good;
 	// the times that one of them was sent again; its loop counts them
 	unsigned int most;
+	// what its destination remembered of a connection that ended early, with the last response
+	unsigned int processed;
 	unsigned int errors[CERVER_HTTP_CLIENT_ERROR_MAX];
 
 } MultiplexResults;
@@ -570,6 +589,10 @@ static void multiplex_handler (const CerverHttpClientResponse *response, void *d
 	if (request->n_repeats > multiplex_value (&results->most)) {
 		__atomic_store_n (&results->most, request->n_repeats, __ATOMIC_SEQ_CST);
 	}
+
+	const HttpClientPool *pool = request->client->loop ? request->client->pools : NULL;
+	const HttpClientDestination *entry = pool ? pool->destinations : NULL;
+	__atomic_store_n (&results->processed, entry ? entry->processed : 0, __ATOMIC_SEQ_CST);
 
 	multiplex_count (&results->errors[error]);
 
@@ -899,7 +922,7 @@ static void test_multiplex_goaway_other (void) {
 
 	MultiplexServer *server = multiplex_server_start ((MultiplexScript) {
 		.has_limit = true, .limit = MULTIPLEX_LIMIT,
-		.streams_per_connection = MULTIPLEX_LIMIT / 2, .endings = 1, .gathers = true
+		.streams_per_connection = 2, .endings = 1, .gathers = true
 	});
 	CerverHttpClient *client = multiplex_client ();
 	cerver_http_client_set_max_connections (client, 2);
@@ -912,6 +935,9 @@ static void test_multiplex_goaway_other (void) {
 	test_check (multiplex_value (&server->n_connections) > 1, "there was only one connection");
 	test_check (multiplex_value (&server->n_connections) <= 3, "the requests opened more connections");
 	test_check (multiplex_value (&server->n_requests) > MULTIPLEX_MANY, "no request was sent again");
+
+	// the other connection went on: its destination has no limit anymore
+	test_check_unsigned_eq (multiplex_value (&results.processed), 0, NULL);
 
 	cerver_http_client_delete (client);
 	multiplex_server_end (server);
@@ -956,21 +982,23 @@ static void test_multiplex_goaway_many (void) {
 // the oldest ones go first in each connection: none is left behind by the ones that arrived after it
 static void test_multiplex_goaway_order (void) {
 
-	MultiplexServer *server = multiplex_server_start (
-		(MultiplexScript) { .streams_per_connection = 2, .gathers = true }
-	);
-	CerverHttpClient *client = multiplex_client ();
-	cerver_http_client_set_max_connections (client, 1);
-	MultiplexResults results = { 0 };
+	for (unsigned int processed = 1; processed <= 2; processed++) {
+		MultiplexServer *server = multiplex_server_start (
+			(MultiplexScript) { .streams_per_connection = processed, .gathers = true }
+		);
+		CerverHttpClient *client = multiplex_client ();
+		cerver_http_client_set_max_connections (client, 1);
+		MultiplexResults results = { 0 };
+		const unsigned int count = (processed == 1) ? (MULTIPLEX_MANY / 4) : MULTIPLEX_MANY;
 
-	multiplex_send (client, server->port, MULTIPLEX_MANY, &results);
-	multiplex_all_good (server, &results, MULTIPLEX_MANY);
+		multiplex_send (client, server->port, count, &results);
+		multiplex_all_good (server, &results, count);
+		test_check (multiplex_value (&results.most) > 0, "no request was sent again");
+		test_check (multiplex_value (&results.most) <= MULTIPLEX_MOST_REPEATS, "a request was left behind");
 
-	test_check (multiplex_value (&results.most) > 0, "no request was sent again");
-	test_check (multiplex_value (&results.most) <= MULTIPLEX_MOST_REPEATS, "a request was left behind");
-
-	cerver_http_client_delete (client);
-	multiplex_server_end (server);
+		cerver_http_client_delete (client);
+		multiplex_server_end (server);
+	}
 
 }
 
@@ -1023,6 +1051,71 @@ static void test_multiplex_first_fails (void) {
 
 }
 
+// a server ended a connection early once, and the next one answers when it has many requests: it gets them after a while
+static void test_multiplex_goaway_once (void) {
+
+	MultiplexServer *server = multiplex_server_start ((MultiplexScript) {
+		.streams_per_connection = 1, .endings = 1, .gathers = true, .together = MULTIPLEX_SOME / 2
+	});
+	CerverHttpClient *client = multiplex_client ();
+	MultiplexResults results = { 0 };
+
+	multiplex_send (client, server->port, MULTIPLEX_SOME, &results);
+	multiplex_all_good (server, &results, MULTIPLEX_SOME);
+	test_check_unsigned_eq (multiplex_value (&server->n_connections), 2, NULL);
+
+	cerver_http_client_delete (client);
+	multiplex_server_end (server);
+
+}
+
+// after a connection that ended early, each response makes room for more requests: the next one gets all that it takes
+static void test_multiplex_goaway_grows (void) {
+
+	MultiplexServer *server = multiplex_server_start ((MultiplexScript) {
+		.has_limit = true, .limit = MULTIPLEX_LIMIT, .streams_per_connection = 1, .endings = 1, .gathers = true
+	});
+	CerverHttpClient *client = multiplex_client ();
+	cerver_http_client_set_max_connections (client, 1);
+	MultiplexResults results = { 0 };
+
+	multiplex_send (client, server->port, MULTIPLEX_MANY, &results);
+	multiplex_all_good (server, &results, MULTIPLEX_MANY);
+	test_check_unsigned_eq (multiplex_value (&server->n_connections), 2, NULL);
+	// by its responses, long before the time that also makes room
+	test_check (multiplex_value (&server->n_until_full) > 0, "the next connection never got all that it takes");
+	test_check (multiplex_value (&server->n_until_full) <= (MULTIPLEX_MANY / 4), "the responses made no room");
+	test_check (
+		multiplex_value (&server->polls_until_full) < test_milliseconds (MULTIPLEX_LONG_TIMEOUT), "only the time made room"
+	);
+
+	cerver_http_client_delete (client);
+	multiplex_server_end (server);
+
+}
+
+// a connection that starts with a few requests takes the others soon: they do not count in the limit of the ones that wait
+static void test_multiplex_goaway_waiting (void) {
+
+	MultiplexServer *server = multiplex_server_start ((MultiplexScript) {
+		.streams_per_connection = 1, .endings = 1, .gathers = true, .together = 4
+	});
+	CerverHttpClient *client = multiplex_client ();
+	cerver_http_client_set_max_connections (client, 1);
+	cerver_http_client_set_max_waiting (client, MULTIPLEX_LIMIT);
+	MultiplexResults results = { 0 };
+
+	multiplex_send (client, server->port, 2, &results);
+	multiplex_wait (&server->n_requests, 3);
+
+	multiplex_send (client, server->port, MULTIPLEX_SOME, &results);
+	multiplex_all_good (server, &results, MULTIPLEX_SOME + 2);
+
+	cerver_http_client_delete (client);
+	multiplex_server_end (server);
+
+}
+
 // a request that was sent again as many times as it can be is not sent once more
 static void test_multiplex_goaway_most (void) {
 
@@ -1042,6 +1135,8 @@ static void test_multiplex_goaway_most (void) {
 
 		CerverHttpClientRequest *request = cerver_http_client_request_create (client, REQUEST_METHOD_POST, url);
 		request->n_repeats = HTTP_CLIENT_REPEATS - left;
+		// a connection that processed others did not refuse it
+		request->n_refusals = MULTIPLEX_SENT_TIMES - 1;
 		test_check_unsigned_eq (cerver_http_client_request_send (request, multiplex_handler, &second), 0, NULL);
 
 		multiplex_wait (&first.good, 1);
@@ -1128,6 +1223,65 @@ static void test_multiplex_left (void) {
 	cerver_http_client_delete (client);
 	test_check_unsigned_eq (multiplex_value (&results.errors[CERVER_HTTP_CLIENT_ERROR_STOPPED]), 1, NULL);
 
+	multiplex_server_end (server);
+
+}
+
+typedef struct MultiplexAgain {
+
+	CerverHttpClient *client;
+	u16 port;
+
+	MultiplexResults failed;
+	MultiplexResults results;
+	u64 n_connections;
+
+} MultiplexAgain;
+
+// its loop takes all of these requests before it knows that their connection failed
+static void multiplex_again_handler (const CerverHttpClientResponse *response, void *data) {
+
+	MultiplexAgain *again = (MultiplexAgain *) data;
+
+	again->n_connections = cerver_http_client_get_connections (again->client);
+
+	multiplex_send (again->client, again->port, MULTIPLEX_SOME, &again->results);
+
+	multiplex_handler (response, &again->failed);
+
+}
+
+// a connection that ends says nothing of the next ones, also when something happens to it later: a server that is not
+// there gets one connection for all the requests that wait
+static void test_multiplex_left_again (void) {
+
+	MultiplexServer *server = multiplex_server_start ((MultiplexScript) {
+		.has_limit = true, .limit = MULTIPLEX_LIMIT,
+		.streams_per_connection = 2, .gathers = true, .leaves = true, .unanswered = true
+	});
+	CerverHttpClient *client = multiplex_client ();
+	cerver_http_client_set_request_timeout (client, 0);
+	MultiplexResults first = { 0 };
+	MultiplexAgain again = { .client = client, .port = server->port };
+
+	char url[MULTIPLEX_URL_SIZE] = { 0 };
+	(void) snprintf (url, MULTIPLEX_URL_SIZE, "http://127.0.0.1:%u/", (unsigned int) server->port);
+
+	// its server processes these two, and it answers none
+	multiplex_send (client, server->port, 1, &first);
+	CerverHttpClientRequest *request = cerver_http_client_request_create (client, REQUEST_METHOD_POST, url);
+	cerver_http_client_request_set_timeout (request, test_milliseconds (MULTIPLEX_LONG_TIMEOUT));
+	test_check_unsigned_eq (cerver_http_client_request_send (request, multiplex_again_handler, &again), 0, NULL);
+
+	// all of them have a place in that connection, so its server never gets another one
+	multiplex_send (client, server->port, MULTIPLEX_LIMIT - 2, &first);
+	multiplex_all_failed (&first, CERVER_HTTP_CLIENT_ERROR_CONNECT, MULTIPLEX_LIMIT - 2);
+
+	multiplex_all_failed (&again.failed, CERVER_HTTP_CLIENT_ERROR_TIMEOUT, 1);
+	multiplex_all_failed (&again.results, CERVER_HTTP_CLIENT_ERROR_CONNECT, MULTIPLEX_SOME);
+	test_check_unsigned_eq (cerver_http_client_get_connections (client), again.n_connections + 1, NULL);
+
+	cerver_http_client_delete (client);
 	multiplex_server_end (server);
 
 }
@@ -1354,6 +1508,7 @@ static void test_multiplex_cerver (void) {
 	test_check_ptr (cerver);
 
 	cerver_set_events_backend (cerver, multiplex_backend);
+	cerver_set_io_threads (cerver, MULTIPLEX_CERVER_LOOPS);
 	cerver_set_reusable_address_flags (cerver, true);
 
 	CerverHttp *http_cerver = cerver_http_get (cerver);
@@ -1390,13 +1545,16 @@ static void test_multiplex_cerver (void) {
 		test_check_unsigned_eq (multiplex_value (&results.errors[CERVER_HTTP_CLIENT_ERROR_NONE]), MULTIPLEX_LIMIT, NULL);
 	}
 
-	// and with many connections for the same server, that each loop closes together
-	MultiplexServer *limited = multiplex_server_start ((MultiplexScript) { .has_limit = true, .limit = 1 });
+	// and with many connections for the same server, that a loop closes together
+	MultiplexServer *limited = multiplex_server_start (
+		(MultiplexScript) { .has_limit = true, .limit = 1, .slow = MULTIPLEX_SLOW }
+	);
 	CerverHttpClient *many = cerver_http_client_create (http_cerver);
 	cerver_http_client_set_http2 (many, CERVER_HTTP_CLIENT_HTTP2_PRIOR_KNOWLEDGE);
 	MultiplexResults answered = { 0 };
 	multiplex_send (many, limited->port, MULTIPLEX_SOME, &answered);
 	multiplex_all_good (limited, &answered, MULTIPLEX_SOME);
+	test_check (multiplex_value (&limited->n_connections) > MULTIPLEX_CERVER_LOOPS, "no loop had many connections");
 	cerver_http_client_delete (many);
 	multiplex_server_end (limited);
 
@@ -1449,11 +1607,15 @@ static void multiplex_tests_run (void) {
 	test_run (test_multiplex_goaway_over);
 	test_run (test_multiplex_goaway_many);
 	test_run (test_multiplex_goaway_order);
+	test_run (test_multiplex_goaway_once);
+	test_run (test_multiplex_goaway_grows);
+	test_run (test_multiplex_goaway_waiting);
 	test_run (test_multiplex_goaway_most);
 	test_run (test_multiplex_first_fails);
 	test_run (test_multiplex_goaway_timeout);
 	test_run (test_multiplex_gone);
 	test_run (test_multiplex_left);
+	test_run (test_multiplex_left_again);
 	test_run (test_multiplex_cut);
 	test_run (test_multiplex_never);
 	test_run (test_multiplex_timeout);
