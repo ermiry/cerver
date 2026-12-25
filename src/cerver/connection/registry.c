@@ -69,6 +69,9 @@ Connection *connection_get_with_sock_fd_from_client (
 	Connection *retval = NULL;
 
 	if (client) {
+		// the thread of another connection of the client can remove its own meanwhile
+		(void) pthread_mutex_lock (client->connections->mutex);
+
 		Connection *con = NULL;
 		for (ListElement *le = dlist_start (client->connections); le; le = le->next) {
 			con = (Connection *) le->data;
@@ -77,6 +80,8 @@ Connection *connection_get_with_sock_fd_from_client (
 				break;
 			}
 		}
+
+		(void) pthread_mutex_unlock (client->connections->mutex);
 	}
 
 	return retval;
