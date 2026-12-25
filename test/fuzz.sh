@@ -9,7 +9,7 @@ ARTIFACTS=${ARTIFACTS:-fuzz-artifacts}
 BACKENDS=${BACKENDS:-uring epoll}
 BACKEND_TARGETS=(loop secure stream)
 
-TARGETS=(request lenient pipeline loop secure stream multipart llhttp parts url json number writer scan jwt jwk differential hash differential-hash base64 differential-base64 inflate deflate gzip differential-deflate tree receive packet client file datagram address serializer game frame handshake output response hpack http2 priority nghttp2 tls)
+TARGETS=(request lenient pipeline loop secure stream multipart llhttp parts url json number writer scan jwt jwk differential hash differential-hash base64 differential-base64 inflate deflate gzip differential-deflate tree receive packet client file datagram address serializer game frame handshake output response hpack http2 priority nghttp2 session tls)
 
 if [ $# -gt 0 ]; then
 	TARGETS=("$@")
