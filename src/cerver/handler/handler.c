@@ -3212,7 +3212,7 @@ static inline void cerver_poll_handle_actual_receive (
 // because other threads register connections (and realloc the array) while it polls
 // returns the copy, that grows with the registered fds, or NULL on error
 static struct pollfd *cerver_poll_copy_fds (
-	Cerver *cerver, struct pollfd *polled_fds, u32 *polled_size
+	Cerver *cerver, struct pollfd *polled_fds, u32 *polled_size, u32 *n_fds
 ) {
 
 	(void) pthread_mutex_lock (cerver->poll_lock);
@@ -3228,14 +3228,15 @@ static struct pollfd *cerver_poll_copy_fds (
 		}
 	}
 
-	const u32 count = (cerver->max_n_fds < *polled_size) ? cerver->max_n_fds : *polled_size;
+	// the first free slot is always taken, so up to the last used one there are never more than the fds that the
+	// process can open, and poll () fails with more
+	u32 count = (cerver->max_n_fds < *polled_size) ? cerver->max_n_fds : *polled_size;
+	while (count && (cerver->fds[count - 1].fd < 0)) count--;
+
 	// a first copy that could not be allocated has nothing to copy into
 	if (polled_fds) (void) memcpy (polled_fds, cerver->fds, sizeof (struct pollfd) * count);
 
-	for (u32 idx = count; idx < *polled_size; idx++) {
-		polled_fds[idx].fd = -1;
-		polled_fds[idx].revents = 0;
-	}
+	*n_fds = count;
 
 	(void) pthread_mutex_unlock (cerver->poll_lock);
 
@@ -3270,11 +3271,11 @@ static inline void cerver_poll_handle_fd (
 
 static inline void cerver_poll_handle (
 	Cerver *cerver, char *packet_buffer,
-	const struct pollfd *polled_fds, const u32 polled_size
+	const struct pollfd *polled_fds, const u32 n_fds
 ) {
 
 	// one or more fd(s) are readable, need to determine which ones they are
-	for (u32 idx = 0; idx < polled_size; idx++) {
+	for (u32 idx = 0; idx < n_fds; idx++) {
 		const i32 sock_fd = polled_fds[idx].fd;
 		const short revents = polled_fds[idx].revents;
 
@@ -3336,17 +3337,18 @@ u8 cerver_poll (Cerver *cerver) {
 
 		struct pollfd *polled_fds = NULL;
 		u32 polled_size = 0;
+		u32 n_fds = 0;
 
 		if (packet_buffer) {
 			cerver_accept_reserve_fd_open ();
 
 			int poll_retval = 0;
 			while (cerver_is_running (cerver)) {
-				polled_fds = cerver_poll_copy_fds (cerver, polled_fds, &polled_size);
+				polled_fds = cerver_poll_copy_fds (cerver, polled_fds, &polled_size, &n_fds);
 
 				poll_retval = poll (
 					polled_fds,
-					polled_size,
+					n_fds,
 					cerver->poll_timeout
 				);
 
@@ -3365,7 +3367,7 @@ u8 cerver_poll (Cerver *cerver) {
 					} break;
 
 					default: {
-						cerver_poll_handle (cerver, packet_buffer, polled_fds, polled_size);
+						cerver_poll_handle (cerver, packet_buffer, polled_fds, n_fds);
 					} break;
 				}
 			}
