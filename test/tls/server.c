@@ -13,6 +13,7 @@
 #include <pthread.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/time.h>
 
 #include <openssl/err.h>
@@ -131,6 +132,10 @@
 #define SERVER_PIECE_SIZE					1000
 
 #define SERVER_NAME_SIZE					(1 << 7)
+
+// the folders inside the one of the certificates, and the files of them
+#define SERVER_FOLDER_SIZE					(TEST_CERTIFICATE_PATH_SIZE + 16)
+#define SERVER_FILE_SIZE					(SERVER_FOLDER_SIZE + 16)
 
 // the milliseconds that a reload waits for the files to settle
 #define SERVER_WATCH_DEBOUNCE				(1 << 7)
@@ -744,6 +749,82 @@ static void test_server_resumption (const TestCertificates *certificates) {
 
 }
 
+// a session of a name that is offered with another one is not resumed (RFC 6066 section 3), so the certificate and
+// the name of the request are the ones of its own handshake, and it is still good for its own name
+static void server_check_session_name (
+	const TlsServer *server, const RawTlsOptions *base, const char *first, const char *second, const char *certificate
+) {
+
+	static const char *request = "GET /name HTTP/1.1\r\nHost: localhost\r\n\r\n";
+
+	RawTlsOptions options = *base;
+	options.server_name = first;
+	SSL_SESSION *session = server_session (server, &options);
+	SSL_SESSION *again = SSL_SESSION_dup (session);
+	test_check_ptr (again);
+
+	options.server_name = second;
+	options.session = session;
+	RawTls *raw = raw_tls_connect (server->port, &options);
+	test_check_true (raw->connected);
+	test_check_int_eq (SSL_session_reused (raw->ssl), 0, "a session was resumed with another name");
+
+	char value[SERVER_BODY_SIZE] = { 0 };
+	raw_tls_peer_name (raw, value, SERVER_NAME_SIZE);
+	test_check_str_eq (value, certificate, NULL);
+	test_check_unsigned_eq (raw_tls_request (raw, request, value, sizeof (value)), 200, NULL);
+	test_check_ptr (strstr (value, second ? second : "none"));
+	raw_tls_close (raw);
+
+	options.server_name = first;
+	options.session = again;
+	raw = raw_tls_connect (server->port, &options);
+	test_check_true (raw->connected);
+	test_check_int_eq (SSL_session_reused (raw->ssl), 1, "a session was not resumed with its own name");
+	test_check_unsigned_eq (raw_tls_request (raw, request, value, sizeof (value)), 200, NULL);
+	test_check_ptr (strstr (value, first ? first : "none"));
+	raw_tls_close (raw);
+
+	SSL_SESSION_free (again);
+	SSL_SESSION_free (session);
+
+}
+
+static void server_check_session_names (const TestCertificates *certificates, const bool tickets, const int version) {
+
+	TlsSettings *settings = server_settings (certificates);
+	test_check_unsigned_eq (
+		tls_settings_add_certificate (settings, certificates->other_chain, certificates->other_key), 0, NULL
+	);
+	test_check_unsigned_eq (
+		tls_settings_add_certificate (settings, certificates->wildcard_chain, certificates->wildcard_key), 0, NULL
+	);
+	tls_settings_set_tickets (settings, tickets);
+
+	TlsServer *server = server_start (settings);
+
+	RawTlsOptions options = server_options (certificates);
+	options.authority = NULL;
+	options.max_version = version;
+
+	server_check_session_name (server, &options, "other.test", "a.wild.test", "wild.test");
+	server_check_session_name (server, &options, "other.test", "unknown.test", "localhost");
+	server_check_session_name (server, &options, "a.wild.test", "b.wild.test", "wild.test");
+	server_check_session_name (server, &options, "other.test", NULL, "localhost");
+	server_check_session_name (server, &options, NULL, "other.test", "other.test");
+
+	server_stop (server);
+
+}
+
+static void test_server_session_names (const TestCertificates *certificates) {
+
+	server_check_session_names (certificates, true, TLS1_2_VERSION);
+	server_check_session_names (certificates, false, TLS1_2_VERSION);
+	server_check_session_names (certificates, true, TLS1_3_VERSION);
+
+}
+
 // returns whether a connection with the session resumed it
 static bool server_resumes (const TlsServer *server, const RawTlsOptions *base, SSL_SESSION *session) {
 
@@ -968,6 +1049,73 @@ static void test_server_reload_signal_and_watch (const TestCertificates *certifi
 
 	(void) unlink (chain);
 	(void) unlink (key);
+
+}
+
+static void server_authority (const TestCertificates *certificates, const char *folder, const char *name, char *path) {
+
+	(void) snprintf (path, SERVER_FILE_SIZE, "%s/%s", folder, name);
+	test_certificates_replace (certificates->authority, path);
+
+}
+
+// the watch also reloads when an authority is added to its folder, removed from it, or taken to another one,
+// and when the file of the authorities changes
+static void test_server_reload_watch_authorities (const TestCertificates *certificates) {
+
+	char folder[SERVER_FOLDER_SIZE];
+	char aside[SERVER_FOLDER_SIZE];
+	char away[SERVER_FOLDER_SIZE];
+	(void) snprintf (folder, sizeof (folder), "%s/watched", certificates->directory);
+	(void) snprintf (aside, sizeof (aside), "%s/aside", certificates->directory);
+	(void) snprintf (away, sizeof (away), "%s/away", certificates->directory);
+	test_check_int_eq (mkdir (folder, S_IRWXU), 0, NULL);
+	test_check_int_eq (mkdir (aside, S_IRWXU), 0, NULL);
+	test_check_int_eq (mkdir (away, S_IRWXU), 0, NULL);
+
+	char removed[SERVER_FILE_SIZE];
+	char taken[SERVER_FILE_SIZE];
+	char added[SERVER_FILE_SIZE];
+	char target[SERVER_FILE_SIZE];
+	char file[SERVER_FILE_SIZE];
+	server_authority (certificates, folder, "removed.pem", removed);
+	server_authority (certificates, folder, "taken.pem", taken);
+	server_authority (certificates, aside, "file.pem", file);
+	(void) snprintf (target, sizeof (target), "%s/taken.pem", away);
+
+	TlsSettings *settings = server_settings (certificates);
+	test_check_unsigned_eq (tls_settings_set_ca (settings, file, folder), 0, NULL);
+	tls_settings_set_client_verify (settings, TLS_CLIENT_VERIFY_OPTIONAL);
+
+	TlsServer *server = (TlsServer *) calloc (1, sizeof (TlsServer));
+	test_check_ptr (server);
+	server->port = server_port++;
+	server->cerver = server_create (server->port, settings);
+	cerver_tls_set_reload_watch (server->cerver, true, test_milliseconds (SERVER_WATCH_DEBOUNCE));
+	test_check_int_eq (pthread_create (&server->thread, NULL, server_thread, server), 0, NULL);
+	server_wait_listen (server->port);
+
+	test_check_int_eq (unlink (removed), 0, NULL);
+	test_check (server_wait_stat (server, server_reloads, 1) >= 1, "a removed authority was not reloaded");
+
+	// to a folder that is not watched
+	test_check_int_eq (rename (taken, target), 0, NULL);
+	test_check (server_wait_stat (server, server_reloads, 2) >= 2, "a taken authority was not reloaded");
+
+	server_authority (certificates, folder, "added.pem", added);
+	test_check (server_wait_stat (server, server_reloads, 3) >= 3, "an added authority was not reloaded");
+
+	test_certificates_replace (certificates->authority, file);
+	test_check (server_wait_stat (server, server_reloads, 4) >= 4, "the file of the authorities was not reloaded");
+
+	server_stop (server);
+
+	(void) unlink (added);
+	(void) unlink (target);
+	(void) unlink (file);
+	(void) rmdir (away);
+	(void) rmdir (aside);
+	(void) rmdir (folder);
 
 }
 
@@ -2509,10 +2657,12 @@ static void server_tests (const TestCertificates *certificates) {
 	test_server_mtls_required (certificates);
 	test_server_mtls_optional (certificates);
 	test_server_resumption (certificates);
+	test_server_session_names (certificates);
 	test_server_ticket_rotation (certificates);
 	test_server_early_data (certificates);
 	test_server_reload (certificates);
 	test_server_reload_signal_and_watch (certificates);
+	test_server_reload_watch_authorities (certificates);
 	test_server_start_errors (certificates);
 	test_server_large (certificates, false);
 	test_server_large (certificates, true);
