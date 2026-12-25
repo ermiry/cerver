@@ -26,6 +26,8 @@ jobs:
         run: make TYPE=test COVERAGE=1 ORACLE=zlib test
 
       - name: Unit Tests
+        env:
+          TEST_TIME_SCALE: 4
         run: bash test/run.sh
 
       - name: Coverage

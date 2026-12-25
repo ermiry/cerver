@@ -9,6 +9,7 @@
 #include "cerver/http/core/handler.h"
 #include <cerver/http/core/http.h>
 #include <cerver/http/core/routes.h>
+#include <cerver/http/http2/priority.h>
 #include "cerver/http/requests/internal.h"
 #include <cerver/http/requests/request.h>
 #include <cerver/http/responses/compression.h>
@@ -944,6 +945,7 @@ static void test_tree_json (void) {
 	cerver_http_group_set_authentication_handler (api, test_tree_authentication);
 	cerver_http_group_set_etag (api, true);
 	cerver_http_group_set_compression (api, true);
+	cerver_http_group_set_priority (api, 5, true);
 	test_check_ptr (cerver_http_group_root_add (api, REQUEST_METHOD_GET, test_tree_handler));
 
 	HttpEndpoint *upload = cerver_http_group_post (api, "upload", test_tree_handler);
@@ -952,6 +954,10 @@ static void test_tree_json (void) {
 	cerver_http_endpoint_set_compression (upload, false);
 	cerver_http_endpoint_set_cors (upload, true);
 	cerver_http_endpoint_set_etag (upload, false);
+	cerver_http_endpoint_set_priority (upload, 1, false);
+
+	// an urgency out of its range is not set
+	cerver_http_endpoint_set_priority (upload, HTTP2_PRIORITY_URGENCIES, true);
 
 	HttpEndpoint *internal = cerver_http_group_post (api, "internal", test_tree_handler);
 	test_check_ptr (internal);
@@ -990,15 +996,15 @@ static void test_tree_json (void) {
 		"{\"method\": \"GET\", \"path\": \"/api/main\", \"auth\": \"None\", \"modifier\": \"None\", "
 		"\"cors\": false, \"etag\": false, \"compression\": false}, "
 		"{\"method\": \"GET\", \"path\": \"/api/service\", \"auth\": \"Custom\", \"modifier\": \"None\", "
-		"\"cors\": false, \"etag\": true, \"compression\": true}, "
+		"\"cors\": false, \"etag\": true, \"compression\": true, \"priority\": \"u=5, i\"}, "
 		"{\"method\": \"POST\", \"path\": \"/api/service/internal\", \"auth\": \"None\", \"modifier\": \"None\", "
-		"\"cors\": false, \"etag\": true, \"compression\": true}, "
+		"\"cors\": false, \"etag\": true, \"compression\": true, \"priority\": \"u=5, i\"}, "
 		"{\"method\": \"GET\", \"path\": \"/api/service/socket\", \"auth\": \"Custom\", \"modifier\": \"WebSocket\", "
-		"\"cors\": false, \"etag\": true, \"compression\": true, "
+		"\"cors\": false, \"etag\": true, \"compression\": true, \"priority\": \"u=5, i\", "
 		"\"websocket\": {\"protocols\": [\"chat\", \"the.second\"], \"compression\": false, "
 		"\"origin_check\": true, \"max_message\": 1024, \"ping_interval\": 500}}, "
 		"{\"method\": \"POST\", \"path\": \"/api/service/upload\", \"auth\": \"Custom\", \"modifier\": \"Multi-Part\", "
-		"\"cors\": true, \"etag\": false, \"compression\": false}"
+		"\"cors\": true, \"etag\": false, \"compression\": false, \"priority\": \"u=1, i=?0\"}"
 		"]}",
 		NULL
 	);
