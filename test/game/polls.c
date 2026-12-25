@@ -1396,6 +1396,20 @@ static void test_polls_silent_poll_custom (void) {
 
 }
 
+static void test_polls_silent_threads (void) {
+
+	polls_silent (CERVER_HANDLER_TYPE_THREADS, false, POLLS_GONE_SHUTDOWN);
+	polls_silent (CERVER_HANDLER_TYPE_THREADS, false, POLLS_GONE_RESET);
+
+}
+
+static void test_polls_silent_threads_custom (void) {
+
+	polls_silent (CERVER_HANDLER_TYPE_THREADS, true, POLLS_GONE_SHUTDOWN);
+	polls_silent (CERVER_HANDLER_TYPE_THREADS, true, POLLS_GONE_RESET);
+
+}
+
 // the owner destroys the lobby and the other player goes away while the update or the end sends to the players
 static void polls_destroy (const CerverHandlerType handler_type, const PollsBroadcast broadcast, const PollsGone gone) {
 
@@ -1446,10 +1460,24 @@ static void test_polls_destroy_update_poll (void) {
 
 }
 
+static void test_polls_destroy_update_threads (void) {
+
+	polls_destroy (CERVER_HANDLER_TYPE_THREADS, POLLS_BROADCAST_UPDATE, POLLS_GONE_CLOSE);
+	polls_destroy (CERVER_HANDLER_TYPE_THREADS, POLLS_BROADCAST_UPDATE, POLLS_GONE_SHUTDOWN);
+
+}
+
 static void test_polls_destroy_end_poll (void) {
 
 	polls_destroy (CERVER_HANDLER_TYPE_POLL, POLLS_BROADCAST_END, POLLS_GONE_CLOSE);
 	polls_destroy (CERVER_HANDLER_TYPE_POLL, POLLS_BROADCAST_END, POLLS_GONE_SHUTDOWN);
+
+}
+
+static void test_polls_destroy_end_threads (void) {
+
+	polls_destroy (CERVER_HANDLER_TYPE_THREADS, POLLS_BROADCAST_END, POLLS_GONE_CLOSE);
+	polls_destroy (CERVER_HANDLER_TYPE_THREADS, POLLS_BROADCAST_END, POLLS_GONE_SHUTDOWN);
 
 }
 
@@ -1577,6 +1605,13 @@ static void test_polls_late_gone_poll (void) {
 
 }
 
+static void test_polls_late_gone_threads (void) {
+
+	polls_late_gone (CERVER_HANDLER_TYPE_THREADS, POLLS_GONE_CLOSE);
+	polls_late_gone (CERVER_HANDLER_TYPE_THREADS, POLLS_GONE_SHUTDOWN);
+
+}
+
 // the lobby handles the packets of the two connections
 static void polls_late_lobby (const CerverHandlerType handler_type) {
 
@@ -1634,11 +1669,16 @@ void game_tests_polls (void) {
 	test_run (test_polls_timeout);
 	test_run (test_polls_silent_poll);
 	test_run (test_polls_silent_poll_custom);
+	test_run (test_polls_silent_threads);
+	test_run (test_polls_silent_threads_custom);
 	test_run (test_polls_destroy_update_poll);
+	test_run (test_polls_destroy_update_threads);
 	test_run (test_polls_destroy_end_poll);
+	test_run (test_polls_destroy_end_threads);
 	test_run (test_polls_late_leave);
 	test_run (test_polls_late_disconnect);
 	test_run (test_polls_late_gone_poll);
+	test_run (test_polls_late_gone_threads);
 	test_run (test_polls_late_lobby_poll);
 	test_run (test_polls_late_lobby_threads);
 
