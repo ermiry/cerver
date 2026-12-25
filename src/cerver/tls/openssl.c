@@ -1415,6 +1415,10 @@ static bool crypto_tls_ctx_common (
 
 	(void) SSL_CTX_set_mode (ctx, SSL_MODE_RELEASE_BUFFERS);
 
+	// a read ends after a message of the handshake instead of going on by itself (the default of the library, that
+	// is only turned off by clearing it): who reads decides how many of them it takes in a row
+	(void) SSL_CTX_clear_mode (ctx, SSL_MODE_AUTO_RETRY);
+
 	return crypto_tls_set_ciphers (ctx, settings, error, error_size);
 
 }
@@ -2010,6 +2014,22 @@ static bool crypto_tls_session_client (CryptoTlsSession *session, const char *se
 
 }
 
+// a message of the session of a cerver: the ones of the handshake that its client sends after it ended are counted
+static void crypto_tls_message_callback (
+	int written, int version, int type, const void *bytes, size_t length, SSL *ssl, void *argument
+) {
+
+	(void) version;
+	(void) bytes;
+	(void) length;
+	(void) ssl;
+
+	TlsConnection *connection = ((CryptoTlsSession *) argument)->connection;
+
+	if (!written && (type == SSL3_RT_HANDSHAKE) && connection->established) connection->control_messages += 1;
+
+}
+
 CryptoTlsSession *cerver_crypto_provider_tls_session_create (
 	CryptoTlsContext *context, TlsConnection *connection,
 	const char *server_name, const char *destination
@@ -2034,7 +2054,13 @@ CryptoTlsSession *cerver_crypto_provider_tls_session_create (
 		}
 
 		if (created) {
-			if (context->server) SSL_set_accept_state (session->ssl);
+			if (context->server) {
+				SSL_set_accept_state (session->ssl);
+
+				SSL_set_msg_callback (session->ssl, crypto_tls_message_callback);
+				(void) SSL_set_msg_callback_arg (session->ssl, session);
+			}
+
 			else created = crypto_tls_session_client (session, server_name, destination);
 		}
 
