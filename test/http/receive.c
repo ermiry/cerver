@@ -4315,6 +4315,36 @@ static void test_receive_multi_part_last_boundary (Cerver *cerver) {
 
 }
 
+// the type without its params, or with spaces before them, is also the one of a multi-part request
+static void test_receive_multi_part_types (Cerver *cerver) {
+
+	static const char *whole = { TEST_RECEIVE_PART_FILE "\r\n--part--\r\n" };
+	static const char *without_boundary[] = {
+		"multipart/form-data", "Multipart/Form-Data", "multipart/form-data;", "multipart/form-data ; charset=utf-8"
+	};
+
+	for (size_t i = 0; i < (sizeof (without_boundary) / sizeof (const char *)); i++) {
+		test_receive_multi_part_body (cerver, "a type without a boundary", "/test/upload", without_boundary[i], whole, "400");
+		test_receive_expect (observed.n_handled == 0);
+
+		test_receive_multi_part_body (cerver, "a type that is not taken", "/test/echo", without_boundary[i], whole, "415");
+		test_receive_expect (observed.n_handled == 0);
+	}
+
+	test_receive_multi_part_body (
+		cerver, "a type with spaces", "/test/upload", "multipart/form-data \t; boundary=part", whole, "200"
+	);
+	test_receive_expect (observed.n_files == 1);
+
+	test_receive_multi_part_body (
+		cerver, "a type with spaces that is not taken", "/test/echo", "multipart/form-data ; boundary=part", whole, "415"
+	);
+
+	// another type that starts like it
+	test_receive_multi_part_body (cerver, "another type", "/test/echo", "multipart/form-data-other", whole, "200");
+
+}
+
 // the file that took the path of a moved one is not removed when the request ends
 static void test_receive_reused_path (Cerver *cerver) {
 
@@ -8794,6 +8824,7 @@ void http_tests_receive (void) {
 	test_receive_empty_multi_part (cerver);
 	test_receive_parts_without_name (cerver);
 	test_receive_multi_part_last_boundary (cerver);
+	test_receive_multi_part_types (cerver);
 	test_receive_reused_path (cerver);
 	test_receive_connect (cerver);
 	test_receive_multi_part_modifier (cerver);

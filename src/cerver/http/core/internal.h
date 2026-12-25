@@ -1055,7 +1055,7 @@ CERVER_HIDDEN const char *http_multi_part_name_text (const MultiPart *mpart);
 
 /**
  * @internal
- * @brief Returns whether a content type starts with the one of a multipart form, compared without case.
+ * @brief Returns whether a content type is the one of a multipart form, compared without case or its parameters.
  *
  * @param[in] content the value of the Content-Type, it must not be NULL
  * @return true for a multipart form
