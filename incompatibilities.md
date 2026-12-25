@@ -3,6 +3,83 @@
 The changes of each version that can break code, binaries or peers built with the version before it, the newest first.
 Unlike `CHANGELOG.md`, which only has the current version, every entry stays here.
 
+## 2.1b-37 (from 2.1b-36)
+
+`struct _HttpRequest` changes: build the applications again.
+
+- **The files and the values of a request are counted with an `unsigned int`:** `n_files` and `n_values` of
+  `HttpRequest`, and what `http_request_get_n_files ()` and `http_request_get_n_values ()` return. A binding of
+  another language has to declare the new type of both functions, and of both fields if it reads the struct.
+- **New:** `cerver_version_get ()` returns the id of the version of the library that is loaded. `CERVER_VERSION` is
+  the one of the headers of the program.
+- **The type of a request is compared without case and without its parameters:** `http_request_get_content_type ()`,
+  `http_request_content_type_is_json ()`, `http_content_type_with_mime ()` and `http_content_type_is_json ()` find
+  `application/json; charset=utf-8`, `Application/JSON` and `text/html`. An app that handles the values with
+  parameters by itself receives them as their type.
+- **The body of a form and a multi-part body are also parsed when their type is in uppercase,** and a type that only
+  starts with `application/x-www-form-urlencoded` is not the one of a form.
+- **A multi-part request to a route without `HTTP_ROUTE_MODIFIER_MULTI_PART` is answered with 415,** after its
+  authentication and before its body, so its files are not saved. It is also so for a form that only has values, like
+  the one of `curl -F`. Set the modifier in every route that receives them, with `http_route_set_modifier ()`,
+  `http_endpoint_set_modifier ()` or `http_group_set_modifier ()`. The children of a route do not take its modifier,
+  and the endpoints of a group do. In a route that authenticates with the body, the 415 goes first. With HTTP/1.1 the
+  connection is closed after the 415: a client that is still sending a big body can see it closed before it reads the
+  response. With HTTP/2 only its stream ends, and the 415 can come after its body.
+- **The preflight of an admin route has the headers that it asks for** in `Access-Control-Allow-Headers`, when CORS is
+  enabled in the admin routes and the origin is allowed. With authentication in the admin routes, that preflight is
+  answered without it, only with the headers of CORS; every other request still needs it.
+- **A multi-part body has to end with its last boundary** (`--boundary--`): one that ends before it is answered with
+  400, its handler is not called and its files are not kept. The line break after the last boundary is optional, and
+  what follows it is ignored. A request with a boundary and an empty body is still handled without parts, and a body
+  that only has the last boundary, without any part, is answered with 400.
+- **`multipart/form-data` without parameters, or with spaces before them, is also the type of a multi-part request:**
+  it is answered with 415 in a route without the modifier, and with 400 when it has no boundary.
+- **`http_response_send_file ()` and `http_response_handle_video ()` return 1 before they send anything when the path
+  is not a regular file or it can not be opened,** so the handler can send its own response; one that does not check
+  the value is answered with 500. They also return 1 when the header was sent and the rest failed:
+  `http_receive->responded` tells both cases apart.
+- **A file of a static path that can not be opened is answered with 500.**
+- **A `HEAD` of a video only receives the header of the whole video,** with 200 and without its `Range`.
+- **The chunk size of the videos can be any size, up to `SIZE_MAX`** (`http_cerver_set_video_chunk_size ()`): one that
+  is bigger than the video sends the rest of it.
+- **An uploaded file that was moved is not removed from its first path:** when a handler moves it and writes another
+  file there, that file stays, also with `http_cerver_set_uploads_delete_when_done ()`. A file that is moved to its
+  own directory counts as moved, so it also stays.
+- **The copy of a JWT that was decoded with a `JwtKey` keeps its algorithm:** without its key, `jwt_encode_str ()` and
+  `jwt_encode_fp ()` fail with `EINVAL` for that copy, like they do for the token. Use `jwt_encode_with_key ()`.
+- **The answer to the close of a client, or to a frame that is not valid, goes after the methods of the messages that
+  arrived before it, also in an event loop:** what they send reaches the client before the close, as with
+  `CERVER_HANDLER_TYPE_THREADS`. In an event loop it waits for them up to the close timeout
+  (`http_web_socket_settings_set_close_timeout_milliseconds ()`); after it the close leaves, and what a method still
+  sends returns `HTTP_WEB_SOCKET_SEND_CLOSED`.
+- **In an event loop, `on_error ()` can be called with `HTTP_WEB_SOCKET_ERROR_SEND` for a client that sent its close
+  with its last messages and left without reading the answers,** as with `CERVER_HANDLER_TYPE_THREADS`. It also counts
+  in the errors and the slow connections of the metrics. `on_close ()` still has the code of the client.
+- **`http_url_parse ()` rejects a URL without a path whose query does not fit in `HTTP_URL_TARGET_SIZE`** with the `/`
+  that goes before it, so the longest one has 2046 bytes with its `?`.
+- **A cerver with TLS takes 32 messages of the handshake in a row from a client that is already connected** (the
+  KeyUpdate of TLS 1.3), without data between them: one more ends its connection. The clients of cerver have no limit.
+- **All the connections of a player are of its lobby,** also the ones that its client adds after it joined: with
+  `CERVER_HANDLER_TYPE_POLL` the thread of the lobby receives from them, and with both handler types the player leaves
+  the lobby when any of them ends.
+- **The players of a lobby are released when the lobby ends,** a reference to the lobby does not keep them. The end of
+  the game type and `CERVER_EVENT_LOBBY_DESTROY` read them with `game_cerver_lock ()`.
+- **A lobby can be torn down with the lock of the game cerver,** as in the actions of its game type. When a thread of
+  the lobby still runs, `lobby_teardown ()` returns 0 before the lobby ended: that thread runs the end of the game
+  type and `CERVER_EVENT_LOBBY_DESTROY`, and releases the game data, so what they use must not be released when it
+  returns.
+- **The action of a player that joins, or the init of the game type, can end the lobby:** the request is answered with
+  an error, and `CERVER_EVENT_LOBBY_CREATE` or `CERVER_EVENT_LOBBY_JOIN` is not triggered, only
+  `CERVER_EVENT_LOBBY_DESTROY`.
+- **`cerver_teardown ()` waits for the lobbies that are ending in any thread,** without a timeout. It returns 1,
+  without a teardown, in a thread that has the lock of the game cerver, or that runs one of its lobbies or the end of
+  one.
+- Only `lobby_new ()` and `lobby_create ()` create a `Lobby`: the library keeps data next to it.
+- **A connection that is taken out of its client belongs to who took it out** (`client_connection_unregister ()`,
+  `client_connection_remove ()`), or to who started it without a client that has it. The end of its thread only closes
+  it, and it is deleted with `connection_delete ()`, that waits for that thread. Both methods find it by its address,
+  and return 1 for one that is already ending: the client deletes it.
+
 ## 2.1b-36 (from 2.1b-35)
 
 The functions, their signatures and the ABI are the same.
