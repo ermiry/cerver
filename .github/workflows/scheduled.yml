@@ -158,10 +158,25 @@ jobs:
           CERVER_TEST_ADDRESS: '::1'
         run: bash test/repeat.sh balancer/reconnect 50
 
+      - name: Upload artifacts
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: repeat-artifacts
+          path: ./repeat-artifacts/
+          if-no-files-found: ignore
+          retention-days: 7
+
+  repeat-web:
+    name: Cerver flaky hunter of HTTP & WebSocket
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
       # the longest suite, a run of it takes more than the default of repeat.sh
       - name: HTTP
         env:
-          BUILD: 0
           RUN_SECONDS: 480
         run: bash test/repeat.sh test/bin/http 50
 
@@ -169,6 +184,22 @@ jobs:
         env:
           BUILD: 0
         run: bash test/repeat.sh test/bin/websockets 200
+
+      - name: Upload artifacts
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: repeat-web-artifacts
+          path: ./repeat-artifacts/
+          if-no-files-found: ignore
+          retention-days: 7
+
+  repeat-web-thread:
+    name: Cerver flaky hunter of WebSocket with the thread sanitizer
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
 
       - name: Disable address randomization
         run: sudo sysctl vm.mmap_rnd_bits=28
@@ -182,7 +213,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: repeat-artifacts
+          name: repeat-web-thread-artifacts
           path: ./repeat-artifacts/
           if-no-files-found: ignore
           retention-days: 7
