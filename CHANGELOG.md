@@ -1,49 +1,60 @@
 ## General
-- Changing the poll of the players after handling their buffer
-- Removing the player of each connection thread that ended
-- Ending the check of the timeouts when a lobby has ended
-- Ending the lobbies also with the lock of their game cervers
-- Answering with an error when the action ended their lobby
-- Keeping the connections taken out of a client for its owner
-- Changing the connections of a client with the game's lock
-- Finding the client's connections with the mutex of their list
-- Added the function to get the version of the loaded library
-- Fixing the links that doxygen could not find in the headers
-- Limiting the messages of TLS without data that go in a row
-- Added the new changes of 2.1b-37 to the incompatibilities
+- Removing each connection of a client in only a single step
+- Removing the connections of a client that is disconnecting
+- Leaving in the socket the data that follows authentications
+- Reserving the place of every admin before accepting them
+- Added internal methods to find the data of the collections
+- Removing closed connections of the clients from the maps
+- Closing the sockets without holding the mutex of the close
+- Closing each connection in the thread that receives from it
+- Asking the received connections of dropped clients to end
+- Removing from the polls fds that do not have a connection
+- Adding the connections of admins with their client's mutex
+- Releasing the places of connections taken by applications
+- Releasing the place of the connections taken in their event
+- Taking the player of a rejected connection out of the lobby
+- Denying another player to the clients that are being ended
+- Receiving in every one of the polls without waiting for data
+- Keeping the player when one of its connections is rejected
+- Checking the limits and the passwords of the TLS settings
+- Handling in all the polls the data that TLS already received
+- Receiving from the connections of TLS only after an event
+- Sending the close_notify when other threads end sessions
+- Resuming the sessions of TLS only with their server name
+- Reloading the certificates when the authorities change too
+- Asking for the OCSP answer of every certificate in its time
+- Added the new changes of 2.1b-38 to the incompatibilities
 
 ## HTTP
-- Sending the answers of the last messages before its close
-- Comparing content types without their case & parameters
-- Finding the types of html with parameters or without them
-- Answering with 415 the multi-parts of routes without them
-- Using the multi-part modifier in the custom auth examples
-- Printing the parts of requests that arrive without any name
-- Answering with 400 a multi-part without the last boundary
-- Keeping a file that has the path of the one that was moved
-- Taking multi-part types without their params as multi-part
-- Opening the files & the videos before sending the headers
-- Keeping the algorithm in the copy of a JWT without its key
-- Documented the limit of the parser and of the JWT getters
-- Counting the files & the values of requests as unsigned int
-- Documented that the claims of a header are always tested
-- Answering the preflight of admin routes without their auth
-- Allowing the headers that a preflight of the admin asks for
-- Rejecting the queries of a URL that do not fit after its path
+- Answering an error for the responses without their header
+- Ending the connections of the event loops in their threads
 
 ## Tests
-- Added the tests of the last player that leaves its own lobby
-- Added the tests of the polls that receive the lobby players
-- Added the tests of players that end with their own threads
-- Added the tests of the lobbies that end with a slow update
-- Added the tests of the lobbies that end inside their actions
-- Added the tests of connections taken away from the client
-- Added the test of connections that end while others come
-- Added the tests of the last messages before a close frame
-- Added tests of upload modes, moved files & render status
-- Testing the counters of the chunked bodies with no ending
-- Added a test of the count of the files & values of a request
-- Added the tests of the main routes with params in the path
-- Added the tests of the admin routes with auth and workers
-- Added the tests of the limit of TLS messages without data
-- Added the tests of the longest query of URLs without path
+- Added the test of connections removed by a single thread
+- Added the tests of the clients that disconnect while in use
+- Added the tests of the packets behind the authentications
+- Added the tests of the packets behind an admin credential
+- Added faults in the headers of the responses and the files
+- Added more tests of events that end their own connection
+- Added the test of a socket whose close waits for the linger
+- Added the tests of the connections that other threads end
+- Added the tests of clients dropped by many other threads
+- Added the tests of the fds that remain without connection
+- Added the tests of connections dropped by their handlers
+- Added the tests of split packets and of teardowns on hold
+- Added the tests of the balancer with authenticated clients
+- Added the tests of the connections taken by event actions
+- Added the test of a player whose connection was rejected
+- Added the tests of the clients that join lobbies as they end
+- Added the test of the players that come back to a poll slot
+- Added the tests of players that have a rejected connection
+- Added the tests of the connections of TLS that others end
+- Added the tests of event loop connections that others end
+- Added the tests of the session names and the TLS reloads
+- Added the tests of the OCSP answers and the keys of TLS
+- Added a client with records of its own to the fuzzer of TLS
+- Running the test of the configuration of TLS before others
+- Waiting for counters and slow handshakes in the TLS tests
+- Closing the kept connections that HTTP tests do not need
+- Giving more seconds to each HTTP run of the flaky hunter
+- Running HTTP & WebSocket in two other flaky hunter jobs
