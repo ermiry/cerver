@@ -865,6 +865,17 @@ CERVER_HIDDEN int http_receive_parts_execute (
 
 /**
  * @internal
+ * @brief Checks the end of the body of a request with parts, when all of it was given to its parser; the request is
+ * rejected with a 400 without its last boundary.
+ *
+ * @param[in,out] http_receive the receive, also one without parts
+ * @return 0 on success, 1 when the request was rejected
+ * @since 2.1b-37
+ */
+CERVER_HIDDEN int http_receive_parts_end (HttpReceive *http_receive);
+
+/**
+ * @internal
  * @brief Handles a request whose body is complete and that was not read by a parser of HTTP/1.x, like the one of
  * a stream of HTTP/2: what its connection does after it is decided and its handler answers it.
  *

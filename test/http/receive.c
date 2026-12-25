@@ -4225,6 +4225,9 @@ static void test_receive_multi_part_body (
 
 static const char *part_type = { "multipart/form-data; boundary=part" };
 
+#define TEST_RECEIVE_PART_FILE		\
+	"--part\r\nContent-Disposition: form-data; name=\"first\"; filename=\"a.txt\"\r\n\r\ncontent"
+
 // a file and a value without a name, or with an empty one, that are printed
 static void test_receive_parts_without_name (Cerver *cerver) {
 
@@ -4240,6 +4243,37 @@ static void test_receive_parts_without_name (Cerver *cerver) {
 	test_receive_expect (observed.n_handled == 1);
 	test_receive_expect (observed.n_parts == 4);
 	test_receive_expect (test_receive_uploads_count () == 0);
+
+}
+
+// a body that was cut never gets to the handler, and its files are not kept
+static void test_receive_multi_part_last_boundary (Cerver *cerver) {
+
+	static const char *cut_bodies[] = {
+		"-", "--part", "--part\r\n", "--part\r\nContent-Disposition: form-data; name=\"value\"\r\n\r\n",
+		TEST_RECEIVE_PART_FILE, TEST_RECEIVE_PART_FILE "\r\n", TEST_RECEIVE_PART_FILE "\r\n--par",
+		TEST_RECEIVE_PART_FILE "\r\n--part", TEST_RECEIVE_PART_FILE "\r\n--part-", TEST_RECEIVE_PART_FILE "\r\n--part\r\n"
+	};
+
+	for (size_t i = 0; i < (sizeof (cut_bodies) / sizeof (const char *)); i++) {
+		test_receive_multi_part_body (cerver, "a multi-part body that was cut", "/test/upload", part_type, cut_bodies[i], "400");
+		test_receive_expect (observed.n_handled == 0);
+		test_receive_expect (result.status == HTTP_RECEIVE_STATUS_PARSER_ERROR);
+		test_receive_expect (test_receive_count_responses () == 1);
+		test_receive_expect (test_receive_uploads_count () == 0);
+	}
+
+	// the line break of the last boundary and what follows it are optional
+	static const char *whole_bodies[] = {
+		TEST_RECEIVE_PART_FILE "\r\n--part--", TEST_RECEIVE_PART_FILE "\r\n--part--\r\n",
+		TEST_RECEIVE_PART_FILE "\r\n--part--\r\nthe epilogue\r\n--part"
+	};
+
+	for (size_t i = 0; i < (sizeof (whole_bodies) / sizeof (const char *)); i++) {
+		test_receive_multi_part_body (cerver, "a whole multi-part body", "/test/upload", part_type, whole_bodies[i], "200");
+		test_receive_expect (observed.n_handled == 1);
+		test_receive_expect (observed.n_files == 1);
+	}
 
 }
 
@@ -8706,6 +8740,7 @@ void http_tests_receive (void) {
 	test_receive_moved_files (cerver);
 	test_receive_empty_multi_part (cerver);
 	test_receive_parts_without_name (cerver);
+	test_receive_multi_part_last_boundary (cerver);
 	test_receive_connect (cerver);
 	test_receive_multi_part_modifier (cerver);
 	test_receive_cors_preflight (cerver);

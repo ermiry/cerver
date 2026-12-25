@@ -544,6 +544,13 @@ multipart_parser *multipart_parser_init (
 
 }
 
+// nothing was parsed, or the last boundary was found
+bool multipart_parser_is_complete (const multipart_parser *p) {
+
+	return (p->state == s_start) || (p->state == s_end);
+
+}
+
 void multipart_parser_free (multipart_parser *p) {
 
 	if (p) free (p);
