@@ -2153,6 +2153,9 @@ static void *cerver_receive_threads (void *cerver_receive_ptr) {
 
 	// check if the connection has already ended
 	if (cr->socket->sock_fd > -1) {
+		// the player of the client leaves its lobby
+		game_connection_end (cr->cerver, cr->client, cr->connection);
+
 		client_remove_connection_with_sock_fd (
 			cr->cerver, cr->client, cr->socket->sock_fd
 		);
