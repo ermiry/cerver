@@ -253,7 +253,11 @@ Admin *admin_connection_add_with_session_id (
 	*found = admin && !admin->client->drop_client;
 	if (*found && !admin_cerver_poll_reserve_connection (admin_cerver, connection)) {
 		if (!connection_register_to_client (admin->client, connection)) retval = admin;
-		else (void) admin_cerver_poll_unregister_connection (admin_cerver, connection);
+
+		else {
+			connection->client = NULL;
+			(void) admin_cerver_poll_unregister_connection (admin_cerver, connection);
+		}
 	}
 
 	(void) pthread_mutex_unlock (admin_cerver->admins->mutex);
@@ -274,12 +278,18 @@ typedef struct AdminConnectionTaken {
 // an admin without connections leaves the list in the same step,
 // so the ones that send to the admins or search them always find a connection
 static AdminConnectionTaken admin_connection_take (
-	AdminCerver *admin_cerver, Admin *admin, const Connection *connection
+	AdminCerver *admin_cerver, Admin *admin, Connection *connection
 ) {
 
 	AdminConnectionTaken result = { false, false, false };
 
 	(void) pthread_mutex_lock (admin_cerver->admins->mutex);
+
+	// out of the poll while its sock fd is still open, so no other connection has it,
+	// and before it leaves its admin, that the poll searches
+	if (client_connection_is_registered (admin->client, connection) && (connection->socket->sock_fd > -1)) {
+		(void) admin_cerver_poll_unregister_connection (admin_cerver, connection);
+	}
 
 	result.taken = (dlist_remove (admin->client->connections, connection, client_connection_same) != NULL);
 	result.disconnected = admin->client->drop_client;
@@ -303,11 +313,6 @@ AdminConnectionsStatus admin_remove_connection (
 	const bool events = result.taken && !result.disconnected;
 
 	if (result.taken) {
-		// out of the poll while its sock fd is still open, so no other connection has it
-		if (connection->socket->sock_fd > -1) {
-			(void) admin_cerver_poll_unregister_connection (admin_cerver, connection);
-		}
-
 		connection_drop (admin_cerver->cerver, connection);
 
 		status = ADMIN_CONNECTIONS_STATUS_NONE;
