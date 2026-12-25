@@ -5,6 +5,9 @@
 #include "../test.h"
 #include "http2.h"
 
+// the matrix of test/disconnect.sh runs alone, without the other tests
+#define DISCONNECT_ONLY_VARIABLE			"DISCONNECT_ONLY"
+
 int main (int argc, char **argv) {
 
 	(void) argc;
@@ -14,6 +17,11 @@ int main (int argc, char **argv) {
 
 	// a peer that leaves is a failed send, never a signal
 	(void) signal (SIGPIPE, SIG_IGN);
+
+	if (getenv (DISCONNECT_ONLY_VARIABLE)) {
+		http2_tests_disconnect ();
+		return 0;
+	}
 
 	(void) printf ("Testing HTTP/2...\n");
 
@@ -38,6 +46,8 @@ int main (int argc, char **argv) {
 	http2_tests_response ();
 
 	http2_tests_connection ();
+
+	http2_tests_loop ();
 
 	http2_tests_server ();
 
