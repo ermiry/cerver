@@ -1662,16 +1662,15 @@ static inline void cerver_receive_create_normal (
 	cr->client = client_get_with_sock_fd (cerver, sock_fd);
 	if (cr->client) {
 		cr->connection = connection_get_with_sock_fd_from_client (cr->client, sock_fd);
-		if (cr->connection) {
-			cr->socket = socket_reference (cr->connection->socket);
-		}
 	}
+
+	if (cr->connection) cr->socket = socket_reference (cr->connection->socket);
 
 	// its connection was removed by another thread, the fd is not of this one anymore
 	else {
 		// #ifdef CERVER_DEBUG
 		cerver_log_error (
-			"cerver_receive_create () - RECEIVE_TYPE_NORMAL - no client with sock fd <%d>",
+			"cerver_receive_create () - RECEIVE_TYPE_NORMAL - no connection with sock fd <%d>",
 			sock_fd
 		);
 		// #endif
@@ -1720,16 +1719,15 @@ static inline void cerver_receive_create_admin (
 	if (cr->admin) {
 		cr->client = cr->admin->client;
 		cr->connection = connection_get_with_sock_fd_from_client (cr->client, sock_fd);
-		if (cr->connection) {
-			cr->socket = socket_reference (cr->connection->socket);
-		}
 	}
+
+	if (cr->connection) cr->socket = socket_reference (cr->connection->socket);
 
 	// its connection was removed by another thread, the fd is not of this one anymore
 	else {
 		// #ifdef ADMIN_DEBUG
 		cerver_log_error (
-			"cerver_receive_create () - RECEIVE_TYPE_ADMIN - no admin with sock fd <%d>",
+			"cerver_receive_create () - RECEIVE_TYPE_ADMIN - no connection with sock fd <%d>",
 			sock_fd
 		);
 		// #endif
