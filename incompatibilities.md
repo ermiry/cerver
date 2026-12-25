@@ -3,6 +3,37 @@
 The changes of each version that can break code, binaries or peers built with the version before it, the newest first.
 Unlike `CHANGELOG.md`, which only has the current version, every entry stays here.
 
+## 2.0.1 (from 2.0)
+
+An application builds without changes. `FileCerver`, `MultiPart` and `CerverUdp` have a new field at their end,
+`min_receive_rate`, `saved_size` and `drops`, and `Cerver` has `start_failed`.
+
+- **An upload to a files cerver has a minimum rate,** of 1024 bytes per second by default. The waits for the client can
+  take 4 receive timeouts of its connection, 20 seconds by default, and one second more for each 1024 bytes that came;
+  then the connection ends. The time of the disk does not count. Use `file_cerver_set_min_receive_rate ()` to change it,
+  and 0 for no minimum. A custom upload handler and the files that a client receives have no minimum.
+- **A multi-part body with only its last boundary is an empty form:** its handler runs, without parts. It was a 400.
+  Check in the handler the parts that it needs.
+- **A saved file of a form can only be moved once.** The next `http_multi_part_move_file ()` and
+  `http_multi_part_move_file_generate_destination ()` of the same part return 1.
+- **`cerver_start ()` returns 1 after a start that failed.** It returned 0 without starting. Create another cerver to try
+  again. After a `cerver_shutdown ()` it returns 0, as before.
+- **`client_drop ()` in an UDP cerver does not wait:** the thread that receives the datagrams removes the peers of the
+  client after the one that it handles, or when its poll ends. The `delete_data` of the client runs in that thread, or in
+  the one of the last handler that still has a packet of the client.
+- **`client_drop ()` takes the player of a client without connections out of its lobby,** with a
+  `CERVER_EVENT_LOBBY_LEAVE`.
+- **`player_broadcast_to_all ()` sends without the lock of the game cerver.** A player that leaves while a packet is sent
+  can still get it. Its connection can be taken out of its client meanwhile: it can still get that packet, and it ends
+  if that send times out. A thread that calls it with `game_cerver_lock ()` keeps the lock, as before.
+- **The data of a game is released after the packet handlers of its lobby return,** when one of them is running at the
+  end of the lobby: `lobby_teardown ()` can return before its delete method runs.
+- **A lobby whose poll fails ends,** with its `CERVER_EVENT_LOBBY_DESTROY`, and its players go back to the cerver. They
+  also go back when the poll of the cerver has the max of `cerver_set_poll_fds ()`, that is only for new connections.
+- The size of a saved file of more than 4 GB is in `http_multi_part_get_saved_size ()`; `total_wrote` stays in
+  `UINT32_MAX`.
+- A file that grows while it is sent is sent up to the size of its `Content-Length`.
+
 ## 2.0 (from 1.9.10)
 
 Every function, macro and structure of the core of the 1.9 is still there. `Connection` has three new fields,
