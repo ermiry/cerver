@@ -37,6 +37,7 @@
 #include "cerver/http/headers/buffer.h"
 #include "cerver/http/headers/fields.h"
 #include "cerver/http/http2/internal.h"
+#include "cerver/http/http2/priority.h"
 #include "cerver/http/requests/content.h"
 #include "cerver/http/requests/request.h"
 #include "cerver/http/responses/compression.h"
@@ -4327,6 +4328,19 @@ u8 cerver_http_response_add_header_with_name (
 	HttpResponse *writer = context ? http_response_writer_get (context) : NULL;
 
 	return writer ? http_response_header_add_with_name (writer, name, value) : 1;
+
+}
+
+u8 cerver_http_response_set_priority (
+	CerverHttpContext *context, const u8 urgency, const bool incremental
+) {
+
+	const Http2Priority priority = { urgency, incremental };
+
+	char value[HTTP2_PRIORITY_VALUE_SIZE] = { 0 };
+
+	return http2_priority_write (&priority, value, HTTP2_PRIORITY_VALUE_SIZE) ?
+		cerver_http_response_set_header_with_name (context, HTTP2_PRIORITY_HEADER, value) : 1;
 
 }
 
