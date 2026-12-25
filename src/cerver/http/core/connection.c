@@ -1434,14 +1434,12 @@ static void http_connection_output_fail (HttpConnection *connection, const int e
 
 }
 
-static void http_connection_output_file_short_log (
-	const HttpConnection *connection, const HttpConnectionOutput *output
-) {
+static void http_connection_output_file_short_log (const HttpConnection *connection, const size_t missing) {
 
 	cerver_log_with_date (
 		LOG_TYPE_WARNING, LOG_TYPE_HTTP,
 		"http_connection_output_file () - the file ended before its length - fd %d - missing %zu",
-		http_connection_fd (connection), output->file_length
+		http_connection_fd (connection), missing
 	);
 
 }
@@ -1508,7 +1506,10 @@ static size_t http_connection_output_frames_drop (
 // with zeros and its stream is reset after them, so the other streams of the connection go on
 // returns false when its client would take the zeros as a whole response, because the end of the stream left or
 // is in a part that stays, or without memory
-static bool http_connection_output_frame_fill (HttpConnection *connection, HttpConnectionOutput *output) {
+// the bytes of the file that its TLS already encrypted stay in its part, until they leave
+static bool http_connection_output_frame_fill (
+	HttpConnection *connection, HttpConnectionOutput *output, const size_t encrypted
+) {
 
 	const Http2Frame frame = http_connection_output_frame (output);
 
@@ -1522,16 +1523,18 @@ static bool http_connection_output_frame_fill (HttpConnection *connection, HttpC
 		return false;
 	}
 
-	HttpConnectionOutput *zeros = http_connection_output_new (connection, output->file_length, 0);
+	const size_t missing = output->file_length - encrypted;
+
+	HttpConnectionOutput *zeros = http_connection_output_new (connection, missing, 0);
 	if (!zeros) return false;
 
-	(void) memset (http_connection_output_data (zeros), 0, output->file_length);
+	(void) memset (http_connection_output_data (zeros), 0, missing);
 
 	zeros->next = output->next;
 	output->next = zeros;
 	if (connection->output_tail == output) connection->output_tail = zeros;
 
-	output->file_length = 0;
+	output->file_length = encrypted;
 
 	const size_t dropped = http_connection_output_frames_drop (connection, zeros, frame.stream_id);
 
@@ -1562,9 +1565,9 @@ static HttpConnectionProgress http_connection_output_file_once (
 	}
 
 	else if (!sent) {
-		http_connection_output_file_short_log (connection, output);
+		http_connection_output_file_short_log (connection, output->file_length);
 
-		if (!output->framed || !http_connection_output_frame_fill (connection, output)) {
+		if (!output->framed || !http_connection_output_frame_fill (connection, output, 0)) {
 			http_connection_output_fail (connection, HTTP_CONNECTION_FILE_SHORT_ERROR);
 
 			progress = HTTP_CONNECTION_PROGRESS_FAILED;
