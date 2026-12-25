@@ -2781,6 +2781,17 @@ bool http_receive_was_handled (const HttpReceive *http_receive) {
 
 }
 
+// the handler of the request closed its connection, or connection_end () asked for its end:
+// the requests behind it are not handled
+static bool http_receive_is_ending (const HttpReceive *http_receive) {
+
+	const CerverReceive *cr = http_receive->cr;
+
+	return (cr->socket && (cr->socket->sock_fd < 0))
+		|| (cr->connection && __atomic_load_n (&cr->connection->shut_down, __ATOMIC_ACQUIRE));
+
+}
+
 bool http_receive_keeps_connection (HttpReceive *http_receive) {
 
 	if (http_receive->keep_alive) {
@@ -2789,6 +2800,7 @@ bool http_receive_keeps_connection (HttpReceive *http_receive) {
 			&& http_receive_was_handled (http_receive)
 			&& !http_receive->upgraded
 			&& (http_receive->client_state == HTTP_CLIENT_STATE_CONNECTED)
+			&& !http_receive_is_ending (http_receive)
 			&& !cerver_is_stopping (http_receive->cr->cerver);
 	}
 

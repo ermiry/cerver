@@ -260,6 +260,15 @@ static bool http_connection_loop_is_stopping (const HttpConnection *connection) 
 
 }
 
+// connection_end () asked for its end, what it already received is not handled
+static bool http_connection_is_ending (const HttpConnection *connection) {
+
+	const Connection *received = connection->cerver_receive.connection;
+
+	return received && __atomic_load_n (&received->shut_down, __ATOMIC_ACQUIRE);
+
+}
+
 #pragma endregion
 
 #pragma region deadlines
@@ -1569,13 +1578,16 @@ static void http_connection_tls_next (HttpConnection *connection) {
 
 // the next request of a connection that is kept, once the one that ended was logged and released:
 // the bytes that followed it are a pipelined request, without them the connection waits idle
-// a loop that stops does not keep its connections
+// a loop that stops does not keep its connections, nor one that was asked to end
 static void http_connection_next (HttpConnection *connection) {
 
 	connection->job = HTTP_CONNECTION_JOB_NONE;
 	connection->outcome = HTTP_CONNECTION_OUTCOME_NONE;
 
-	if (http_connection_loop_is_stopping (connection)) http_connection_close (connection);
+	if (http_connection_loop_is_stopping (connection) || http_connection_is_ending (connection)) {
+		http_connection_close (connection);
+	}
+
 	else if (connection->pending.length) http_connection_continue (connection);
 	else if (http_connection_tls_pending (connection)) http_connection_tls_next (connection);
 	else http_connection_idle (connection);
@@ -2218,7 +2230,14 @@ static bool http_connection_work_keep (HttpConnection *connection) {
 	if (loop->observer) loop->observer (receive, loop->observer_args);
 
 	if (http_receive_reset (receive)) http_connection_work_abandon (connection);
-	else if (connection->pending.length || http_connection_loop_is_stopping (connection)) http_connection_work_return (connection);
+	else if (
+		connection->pending.length
+		|| http_connection_loop_is_stopping (connection)
+		|| http_connection_is_ending (connection)
+	) {
+		http_connection_work_return (connection);
+	}
+
 	else handles = http_connection_work_next (connection);
 
 	return handles;
