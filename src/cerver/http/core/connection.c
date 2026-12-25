@@ -33,6 +33,7 @@
 #include "cerver/http/core/http.h"
 #include "cerver/http/core/internal.h"
 #include "cerver/http/core/recycle.h"
+#include "cerver/http/core/secure.h"
 #include "cerver/http/http2/frame.h"
 #include "cerver/http/http2/internal.h"
 #include "cerver/http/parser/parser.h"
@@ -47,6 +48,26 @@
 
 // the parts of a file that the loop gives to a socket before it handles its other connections
 #define HTTP_CONNECTION_FILE_ROUNDS			4
+
+// the blocks of its TLS that a connection sends in a row before its loop handles its other connections: 2^4,
+// the bytes of four reads of a socket
+#define HTTP_CONNECTION_SECURE_ROUNDS		16
+
+// the reads of its TLS that a connection takes in a row before its loop handles its other connections, with
+// plaintext or without it: 2^6, a read of its socket has four records of the largest size
+#define HTTP_CONNECTION_SECURE_READS		64
+
+#ifdef __cplusplus
+	#define HTTP_CONNECTION_STATIC_ASSERT(condition, message)	static_assert (condition, message)
+#else
+	#define HTTP_CONNECTION_STATIC_ASSERT(condition, message)	_Static_assert (condition, message)
+#endif
+
+// a turn never ends with only messages of control: http_connection_secure_read_more () gives no time to a
+// connection that waits for its next turn, its plaintext already did
+HTTP_CONNECTION_STATIC_ASSERT (
+	HTTP_CONNECTION_SECURE_READS > TLS_CONTROL_MESSAGES_MAX, "a turn can end without plaintext"
+);
 
 // a valid pointer for the parser when a request continues without bytes
 static const char http_connection_no_bytes[] = "";
@@ -77,6 +98,11 @@ static const HttpConnectionTransport *http_connection_transport_socket (void);
 static bool http_connection_stream_incoming_take (HttpConnection *connection);
 static bool http_connection_stream_output_rearm (HttpConnection *connection);
 static void http_connection_carrier_abort (HttpConnection *carrier);
+static void http_connection_secure_reset (HttpConnection *connection);
+static void http_connection_secure_start (HttpConnection *connection, struct _CerverTls *tls);
+static bool http_connection_secure_expired (HttpConnection *connection);
+static bool http_connection_secure_aborted (HttpConnection *connection);
+static void http_connection_secure_peer_closed (HttpConnection *connection);
 static bool http_connection_deferred_exchange (
 	HttpConnection *connection, const HttpConnectionDeferred from, const HttpConnectionDeferred to
 );
@@ -180,6 +206,7 @@ HttpConnection *http_connection_new (void) {
 		connection->timer.owner = connection;
 		connection->node.type = EVENT_NODE_TYPE_CONNECTION;
 		connection->deferred_node.type = EVENT_NODE_TYPE_DEFERRED;
+		http_connection_secure_reset (connection);
 
 		connection->transport = http_connection_transport_socket ();
 
@@ -211,6 +238,7 @@ const char *http_connection_state_string (const HttpConnectionState state) {
 		case HTTP_CONNECTION_STATE_IDLE: name = "Idle"; break;
 		case HTTP_CONNECTION_STATE_ENDING: name = "Ending"; break;
 		case HTTP_CONNECTION_STATE_MULTIPLEXED: name = "Multiplexed"; break;
+		case HTTP_CONNECTION_STATE_HANDSHAKE: name = "Handshake"; break;
 		default: break;
 	}
 
@@ -498,8 +526,13 @@ static void http_connection_output_delete (HttpConnectionOutput *output) {
 // The part whose bytes the backend is sending stays until that send ends: the kernel reads its memory
 static void http_connection_output_drop (HttpConnection *connection) {
 
-	HttpConnectionOutput *sending = (connection->handle.operations & EVENT_OPERATION_SEND) ?
+	// with TLS what a send has are bytes of its TLS, never of a part: no part is kept, and nothing of them is
+	// encrypted anymore
+	HttpConnectionOutput *sending = (!connection->tls && (connection->handle.operations & EVENT_OPERATION_SEND)) ?
 		connection->output_head : NULL;
+
+	connection->secure.cipher_unsent = 0;
+	connection->secure.flushing = false;
 
 	HttpConnectionOutput *output = sending ? sending->next : connection->output_head;
 	while (output) {
@@ -551,6 +584,14 @@ static void http_connection_recycle (HttpConnection *connection) {
 
 	connection->transport = http_connection_transport_socket ();
 
+	// the backend ended its operations: no send has a block of its TLS anymore
+	tls_connection_delete (connection->tls);
+	connection->tls = NULL;
+
+	free (connection->secure.server_name);
+
+	http_connection_secure_reset (connection);
+
 	connection->protocol = HTTP_CONNECTION_PROTOCOL_UNDECIDED;
 	connection->preface.matched = 0;
 
@@ -583,6 +624,18 @@ static void http_connection_recycle (HttpConnection *connection) {
 
 // the socket of a connection that ended is closed once the backend has none of its operations
 static void http_connection_finalize (HttpConnection *connection) {
+
+	// the node of a connection with TLS can not be taken out of the queue of its loop: the node ends it when it
+	// runs, and until then the connection is one that ended and that is in no list
+	if (connection->secure.queued) {
+		connection->secure.ending = HTTP_CONNECTION_SECURE_END_FINALIZE;
+
+		event_loop_settle_remove (connection->loop, connection);
+
+		http_connection_set_state (connection, HTTP_CONNECTION_STATE_ENDING);
+
+		return;
+	}
 
 	connection_drop (connection->loop->cerver, connection->peer);
 
@@ -667,7 +720,8 @@ static void http_connection_end (HttpConnection *connection) {
 	http_connection_output_drop (connection);
 
 	// a connection that carries streams has no request to log: each of its streams logs its own
-	if (http_connection_has_request (connection)) {
+	// neither has one in its handshake of TLS: it never had a request, and it did not wait idle for one
+	if (http_connection_has_request (connection) && (connection->state != HTTP_CONNECTION_STATE_HANDSHAKE)) {
 		if (http_receive_is_between_requests (&connection->receive)) event_loop_idle_closed (loop);
 		else http_access_request (&connection->receive);
 	}
@@ -687,6 +741,8 @@ static void http_connection_end (HttpConnection *connection) {
 static void http_connection_close (HttpConnection *connection) {
 
 	const int sock_fd = http_connection_fd (connection);
+
+	connection->transport->shutdown (connection);
 
 	(void) shutdown (sock_fd, SHUT_WR);
 
@@ -718,6 +774,8 @@ static void http_connection_drained (HttpConnection *connection, const int recei
 // sending it, so its writes are shut down and the rest is read for a short time before the close
 static void http_connection_linger (HttpConnection *connection) {
 
+	connection->transport->shutdown (connection);
+
 	(void) shutdown (http_connection_fd (connection), SHUT_WR);
 
 	event_loop_idle_remove (connection->loop, connection);
@@ -743,7 +801,16 @@ static void http_connection_upgraded (HttpConnection *connection) {
 
 	EventLoop *loop = connection->loop;
 
-	if (!cerver_http_web_socket_start (loop, &connection->cerver_receive, &connection->receive)) {
+	// its TLS goes with its socket: the WebSocket deletes it in this loop, and a connection that did not start
+	// keeps it until it is recycled
+	if (cerver_http_web_socket_start (loop, &connection->cerver_receive, &connection->receive, connection->tls)) {
+		connection->tls = NULL;
+
+		// nobody gives its plaintext to this connection anymore
+		if (loop->secure_delivering == connection) loop->secure_delivering = NULL;
+	}
+
+	else {
 		connection_drop (loop->cerver, connection->peer);
 	}
 
@@ -759,6 +826,14 @@ static void http_connection_upgrade (HttpConnection *connection) {
 
 	EventLoop *loop = connection->loop;
 	HttpReceive *receive = &connection->receive;
+
+	// a TLS whose session failed carries no frames, and one whose node waits in the queue of its loop is still of
+	// this connection when the node runs: the connection is closed, as one whose backend has operations left
+	if (connection->tls && (connection->secure.failed || connection->secure.queued)) {
+		http_connection_close (connection);
+
+		return;
+	}
 
 	http_connection_deadline_clear (connection);
 
@@ -1434,14 +1509,12 @@ static void http_connection_output_fail (HttpConnection *connection, const int e
 
 }
 
-static void http_connection_output_file_short_log (
-	const HttpConnection *connection, const HttpConnectionOutput *output
-) {
+static void http_connection_output_file_short_log (const HttpConnection *connection, const size_t missing) {
 
 	cerver_log_with_date (
 		LOG_TYPE_WARNING, LOG_TYPE_HTTP,
 		"http_connection_output_file () - the file ended before its length - fd %d - missing %zu",
-		http_connection_fd (connection), output->file_length
+		http_connection_fd (connection), missing
 	);
 
 }
@@ -1508,7 +1581,10 @@ static size_t http_connection_output_frames_drop (
 // with zeros and its stream is reset after them, so the other streams of the connection go on
 // returns false when its client would take the zeros as a whole response, because the end of the stream left or
 // is in a part that stays, or without memory
-static bool http_connection_output_frame_fill (HttpConnection *connection, HttpConnectionOutput *output) {
+// the bytes of the file that its TLS already encrypted stay in its part, until they leave
+static bool http_connection_output_frame_fill (
+	HttpConnection *connection, HttpConnectionOutput *output, const size_t encrypted
+) {
 
 	const Http2Frame frame = http_connection_output_frame (output);
 
@@ -1522,16 +1598,18 @@ static bool http_connection_output_frame_fill (HttpConnection *connection, HttpC
 		return false;
 	}
 
-	HttpConnectionOutput *zeros = http_connection_output_new (connection, output->file_length, 0);
+	const size_t missing = output->file_length - encrypted;
+
+	HttpConnectionOutput *zeros = http_connection_output_new (connection, missing, 0);
 	if (!zeros) return false;
 
-	(void) memset (http_connection_output_data (zeros), 0, output->file_length);
+	(void) memset (http_connection_output_data (zeros), 0, missing);
 
 	zeros->next = output->next;
 	output->next = zeros;
 	if (connection->output_tail == output) connection->output_tail = zeros;
 
-	output->file_length = 0;
+	output->file_length = encrypted;
 
 	const size_t dropped = http_connection_output_frames_drop (connection, zeros, frame.stream_id);
 
@@ -1562,9 +1640,9 @@ static HttpConnectionProgress http_connection_output_file_once (
 	}
 
 	else if (!sent) {
-		http_connection_output_file_short_log (connection, output);
+		http_connection_output_file_short_log (connection, output->file_length);
 
-		if (!output->framed || !http_connection_output_frame_fill (connection, output)) {
+		if (!output->framed || !http_connection_output_frame_fill (connection, output, 0)) {
 			http_connection_output_fail (connection, HTTP_CONNECTION_FILE_SHORT_ERROR);
 
 			progress = HTTP_CONNECTION_PROGRESS_FAILED;
@@ -2356,6 +2434,8 @@ static void http_connection_abandoned_cut (HttpConnection *connection) {
 	// loop (not this one, that is of who completes it), so the socket is the one that was read before
 	const int fd = http_connection_fd (connection);
 
+	connection->transport->shutdown (connection);
+
 	http_connection_output_fail (connection, ETIMEDOUT);
 
 	(void) shutdown (fd, SHUT_RDWR);
@@ -2506,6 +2586,8 @@ static void http_connection_kept_batch (HttpConnection *connection) {
 
 	if (loop->observer) loop->observer (receive, loop->observer_args);
 
+	connection->secure.request_start = connection->secure.parsed;
+
 	if (http_receive_reset (receive)) http_connection_settle (connection, HTTP_CONNECTION_NEXT_CLOSE);
 	else http_connection_continue (connection);
 
@@ -2653,6 +2735,8 @@ static void http_connection_parse_result (
 
 	HttpReceive *receive = &connection->receive;
 
+	connection->secure.parsed += n_parsed;
+
 	switch (result) {
 		// the request is not complete; a "100 Continue" can be waiting to be sent
 		// the bytes that were kept from the request before were all parsed
@@ -2792,10 +2876,19 @@ static void http_connection_multiplexed_settle (HttpConnection *connection) {
 	else if (http2_connection_is_failed (connection->http2)) {
 		http2_connection_carrier_ended (connection->http2);
 
+		// it reads no more: it ends with what it has to send, also when its client already ended its session
+		connection->secure.peer_closed = false;
+
 		http_connection_settle (connection, HTTP_CONNECTION_NEXT_LINGER);
 	}
 
 	else if (!http_connection_output_is_pending (connection) || http_connection_output_send (connection)) {
+		// its client ended its session while something was being sent to it, that already left
+		if (connection->secure.peer_closed && !(connection->handle.operations & EVENT_OPERATION_SEND)) {
+			http_connection_secure_peer_closed (connection);
+			return;
+		}
+
 		const u64 idle = connection->loop->now + connection->receive.http_cerver->keep_alive_timeout;
 
 		// what still waits for its client has the send timeout of the cerver to leave, counted from the first
@@ -2889,7 +2982,8 @@ static bool http_connection_preface (
 
 static bool http_connection_protocol_is_undecided (const HttpConnection *connection) {
 
-	return (connection->protocol == HTTP_CONNECTION_PROTOCOL_UNDECIDED)
+	// over TLS its handshake chose it: it is never guessed from its first bytes
+	return (connection->protocol == HTTP_CONNECTION_PROTOCOL_UNDECIDED) && !connection->tls
 		&& cerver_http_get_http2 (connection->receive.http_cerver);
 
 }
@@ -3076,6 +3170,8 @@ static void http_connection_kept (HttpConnection *connection) {
 
 	if (loop->observer) loop->observer (receive, loop->observer_args);
 
+	connection->secure.request_start = connection->secure.parsed;
+
 	if (http_receive_reset (receive)) http_connection_close (connection);
 	else if (connection->pending.length) http_connection_requeue (connection);
 	else http_connection_next (connection);
@@ -3151,8 +3247,12 @@ unsigned int http_connection_accepted (EventLoop *loop, Connection *peer) {
 
 	HttpConnection *connection = event_loop_connection_take (loop);
 	if (connection && !http_connection_start (connection, peer)) {
-		// what the client sent with its connection is asked for now
-		(void) http_connection_read_ask (connection, http_connection_read_deadline (connection));
+		struct _CerverTls *tls = cerver_connection_tls (loop->cerver, peer);
+
+		// the connection of a listener with TLS starts with its handshake; of any other one, what the client
+		// sent with its connection is asked for now
+		if (tls) http_connection_secure_start (connection, tls);
+		else (void) http_connection_read_ask (connection, http_connection_read_deadline (connection));
 
 		retval = 0;
 	}
@@ -3400,15 +3500,15 @@ void http_connection_completion (HttpConnection *connection, const EventCompleti
 
 	switch (completion->operation) {
 		case EVENT_OPERATION_RECEIVE:
-			http_connection_received (connection, completion->data, completion->result);
+			connection->transport->received (connection, completion->data, completion->result);
 			break;
 
 		case EVENT_OPERATION_SEND:
-			http_connection_output_sent (connection, completion->result);
+			connection->transport->output_sent (connection, completion->result);
 			break;
 
 		case EVENT_OPERATION_WRITABLE:
-			http_connection_output_writable (connection, completion->result);
+			connection->transport->output_writable (connection, completion->result);
 			break;
 
 		case EVENT_OPERATION_STOP:
@@ -3434,6 +3534,9 @@ static void http_connection_read_timeout (HttpConnection *connection) {
 }
 
 static void http_connection_expired (HttpConnection *connection) {
+
+	// a connection whose session of TLS failed, or whose handshake did not end in time, is answered nothing
+	if (http_connection_secure_expired (connection)) return;
 
 	switch (connection->state) {
 		case HTTP_CONNECTION_STATE_READ:
@@ -3508,6 +3611,9 @@ void http_connection_timeout (HttpConnection *connection) {
 
 void http_connection_abort (HttpConnection *connection) {
 
+	// neither is one that the cerver ends: it is only cut
+	if (http_connection_secure_aborted (connection)) return;
+
 	switch (connection->state) {
 		// a request that started is answered, a client that sent nothing is only closed
 		case HTTP_CONNECTION_STATE_READ:
@@ -3563,6 +3669,13 @@ static CerverHttpClientState http_connection_socket_client_state (HttpConnection
 
 }
 
+// a transport with nothing to say before the writes of its socket are shut down, or without a socket
+static void http_connection_transport_nothing (HttpConnection *connection) {
+
+	(void) connection;
+
+}
+
 // what a connection of HTTP/1.1 does with its socket
 static const HttpConnectionTransport http_connection_socket_transport = {
 	http_connection_socket_read_ask,
@@ -3571,7 +3684,11 @@ static const HttpConnectionTransport http_connection_socket_transport = {
 	http_connection_socket_proceed,
 	http_connection_socket_abandon,
 	http_connection_socket_leave,
-	http_connection_socket_client_state
+	http_connection_socket_client_state,
+	http_connection_received,
+	http_connection_output_sent,
+	http_connection_output_writable,
+	http_connection_transport_nothing
 };
 
 static const HttpConnectionTransport *http_connection_transport_socket (void) {
@@ -3782,7 +3899,11 @@ static const HttpConnectionTransport http_connection_stream_transport = {
 	http_connection_stream_proceed,
 	http_connection_stream_abandon,
 	http_connection_stream_leave,
-	http_connection_stream_client_state
+	http_connection_stream_client_state,
+	NULL,
+	NULL,
+	NULL,
+	http_connection_transport_nothing
 };
 
 unsigned int http_connection_stream_start (
@@ -4073,8 +4194,984 @@ void http_connection_carrier_settle (HttpConnection *carrier) {
 		http_connection_ending_check (carrier);
 	}
 
-	else if (carrier->state == HTTP_CONNECTION_STATE_MULTIPLEXED) {
+	// one whose session of TLS failed does no more steps: it only waits for its alert to leave
+	else if ((carrier->state == HTTP_CONNECTION_STATE_MULTIPLEXED) && !carrier->secure.failed) {
 		http_connection_multiplexed_settle (carrier);
+	}
+
+}
+
+#pragma endregion
+
+#pragma region secure
+
+// The transport of a connection with TLS. Its loop gives its TLS what its socket read and sends what its TLS wrote,
+// and nobody else uses its TLS: a thread of a pool writes its response to the output of the connection, as without
+// TLS, and the loop encrypts it from there. The output keeps counting plaintext: a part leaves it when the records
+// with its bytes left the socket whole.
+
+static bool http_connection_secure_output_send (HttpConnection *connection);
+static void http_connection_secure_deliver (HttpConnection *connection);
+static bool http_connection_secure_is_closing (const HttpConnection *connection);
+static void http_connection_secure_closed_sent (HttpConnection *connection);
+
+// the state of the transport of a connection that starts, or whose memory goes back to its loop; never with its
+// node in the queue
+static void http_connection_secure_reset (HttpConnection *connection) {
+
+	(void) memset (&connection->secure, 0, sizeof (HttpConnectionSecure));
+
+	connection->secure.node.type = EVENT_NODE_TYPE_SECURE;
+	connection->secure.whole = true;
+
+}
+
+bool http_connection_is_secure (const HttpConnection *connection) {
+
+	return connection->tls != NULL;
+
+}
+
+// the buffers of a loop for its connections with TLS, asked for with the first one
+static bool http_connection_secure_buffers (EventLoop *loop) {
+
+	if (!loop->secure_buffer) loop->secure_buffer = (char *) malloc (TLS_RECORD_PLAINTEXT_SIZE);
+	if (!loop->secure_file_buffer) loop->secure_file_buffer = (char *) malloc (TLS_RECORD_PLAINTEXT_SIZE);
+
+	return loop->secure_buffer && loop->secure_file_buffer;
+
+}
+
+// the states in which a connection takes the plaintext of its client: with its request in a thread of a pool, or
+// while its response is sent, what its client sends stays in its TLS
+static bool http_connection_secure_state_reads (const HttpConnectionState state) {
+
+	return (state == HTTP_CONNECTION_STATE_READ)
+		|| (state == HTTP_CONNECTION_STATE_IDLE)
+		|| (state == HTTP_CONNECTION_STATE_MULTIPLEXED);
+
+}
+
+// the states whose output is the one of a response: only in them something follows an output that was sent
+static bool http_connection_secure_state_flushes (const HttpConnectionState state) {
+
+	return (state == HTTP_CONNECTION_STATE_WRITE)
+		|| (state == HTTP_CONNECTION_STATE_MULTIPLEXED)
+		|| (state == HTTP_CONNECTION_STATE_AUTH)
+		|| (state == HTTP_CONNECTION_STATE_DISPATCHED);
+
+}
+
+// what follows a response closes the connection: it closes or lingers
+static bool http_connection_secure_next_closes (const HttpConnectionNext next) {
+
+	return (next == HTTP_CONNECTION_NEXT_CLOSE) || (next == HTTP_CONNECTION_NEXT_LINGER);
+
+}
+
+// a connection that ends is not the one whose plaintext is being given anymore: who gives it sees that in its
+// loop, without reading the memory of the connection, that can be of another one already
+static void http_connection_secure_leave (HttpConnection *connection) {
+
+	EventLoop *loop = connection->loop;
+
+	if (loop->secure_delivering == connection) loop->secure_delivering = NULL;
+
+	http_connection_socket_leave (connection);
+
+}
+
+// the output failed: a connection whose request is of a thread of a pool goes on until its thread gives it back,
+// any other one ends here. Its state is read before: the failure can end the connection, and its memory is not
+// read after that
+// returns false when the connection ended
+static bool http_connection_secure_output_fail (HttpConnection *connection, const int error) {
+
+	const HttpConnectionState state = connection->state;
+
+	const bool is_of_thread = (state == HTTP_CONNECTION_STATE_AUTH) || (state == HTTP_CONNECTION_STATE_DISPATCHED);
+	// http_connection_output_fail () ends these ones by itself
+	const bool ends = (state == HTTP_CONNECTION_STATE_WRITE) || (state == HTTP_CONNECTION_STATE_MULTIPLEXED);
+
+	// the client of a request that was being read, or that waited for a place, left
+	if ((state == HTTP_CONNECTION_STATE_READ) || (state == HTTP_CONNECTION_STATE_PARKED)) {
+		http_receive_client_left (&connection->receive, error);
+	}
+
+	// a handshake that ends because its flight could not be sent is counted, once
+	else if (state == HTTP_CONNECTION_STATE_HANDSHAKE) {
+		tls_connection_handshake_fail (connection->tls, TLS_FAILURE_SYSTEM);
+	}
+
+	http_connection_output_fail (connection, error);
+
+	if (!ends && !is_of_thread) http_connection_end (connection);
+
+	return is_of_thread;
+
+}
+
+// only a request that was being read has a client that left: an idle connection, one in its handshake and one that
+// carries streams have no request to count
+static void http_connection_secure_failed_close (HttpConnection *connection) {
+
+	if (connection->state == HTTP_CONNECTION_STATE_READ) http_receive_client_left (&connection->receive, EPROTO);
+
+	http_connection_close (connection);
+
+}
+
+// the session failed: nothing more is read or answered. Its alert leaves if its socket takes it in a short time,
+// and the connection closes as one whose response was sent does (its writes are shut down and what its client
+// sent is read), so the alert is not lost to a reset
+static void http_connection_secure_fail (HttpConnection *connection) {
+
+	EventLoop *loop = connection->loop;
+
+	connection->secure.failed = true;
+	connection->secure.whole = false;
+
+	// what was queued of a response is never encrypted; a connection that carries streams does no more steps
+	http_connection_output_drop (connection);
+
+	event_loop_settle_remove (loop, connection);
+
+	connection->deferred_deadline = 0;
+
+	http_connection_deadline_clear (connection);
+
+	http_connection_deadline_set (
+		connection, loop->now + ((u64) HTTP_RECEIVE_DRAIN_TIMEOUT * HTTP_CONNECTION_MILLISECONDS_PER_SECOND)
+	);
+
+	if (
+		http_connection_secure_output_send (connection)
+		&& !(connection->handle.operations & EVENT_OPERATION_SEND)
+	) {
+		http_connection_secure_failed_close (connection);
+	}
+
+}
+
+// a connection whose session failed, or whose handshake did not end before its deadline, ends without an answer
+// returns true when the deadline was of one of them
+static bool http_connection_secure_expired (HttpConnection *connection) {
+
+	bool expired = true;
+
+	if (connection->state == HTTP_CONNECTION_STATE_HANDSHAKE) {
+		if (!connection->secure.failed) tls_connection_handshake_fail (connection->tls, TLS_FAILURE_TIMEOUT);
+
+		http_connection_end (connection);
+	}
+
+	else if (connection->secure.failed) {
+		if (connection->state == HTTP_CONNECTION_STATE_READ) {
+			http_receive_client_left (&connection->receive, EPROTO);
+		}
+
+		http_connection_end (connection);
+	}
+
+	// its client ended its session and what was being sent to it did not leave in time: it is not answered. A
+	// connection that does not read anymore has the deadline of its state, that ends it
+	else if (
+		connection->secure.peer_closed
+		&& (
+			http_connection_secure_state_reads (connection->state)
+			|| (connection->state == HTTP_CONNECTION_STATE_CLOSING)
+		)
+	) {
+		connection->secure.peer_closed = false;
+
+		http_connection_received (connection, NULL, 0);
+	}
+
+	// a response that left whole is one that was sent, also when the close_notify after it did not fit in the
+	// socket of its client in time
+	else if (connection->tls && http_connection_secure_is_closing (connection)) {
+		http_connection_secure_closed_sent (connection);
+	}
+
+	else {
+		expired = false;
+	}
+
+	return expired;
+
+}
+
+// a cerver that stops cuts a connection in its handshake, that is counted as one that was refused, and one whose
+// session failed, as its deadline does
+// returns true when the connection was one of them
+static bool http_connection_secure_aborted (HttpConnection *connection) {
+
+	bool aborted = true;
+
+	if ((connection->state == HTTP_CONNECTION_STATE_HANDSHAKE) && !connection->secure.failed) {
+		tls_connection_handshake_fail (connection->tls, TLS_FAILURE_REJECTED);
+
+		http_connection_end (connection);
+	}
+
+	else {
+		aborted = http_connection_secure_expired (connection);
+	}
+
+	return aborted;
+
+}
+
+// the part whose bytes are the next ones to encrypt has a file that ended before its length: a frame is completed
+// as without TLS, and only its stream is reset
+// returns false when the connection can not go on
+static bool http_connection_secure_file_short (HttpConnection *connection) {
+
+	size_t done = 0;
+	HttpConnectionOutput *output = http_secure_cipher_part (
+		connection->output_head, connection->secure.cipher_unsent, &done
+	);
+
+	// its own bytes go before the ones of its file, and all of them were encrypted
+	const size_t encrypted = done - (output->length - output->offset);
+
+	http_connection_output_file_short_log (connection, output->file_length - encrypted);
+
+	return output->framed && http_connection_output_frame_fill (connection, output, encrypted);
+
+}
+
+// encrypts the output from where it was left, while its TLS takes more. The parts at the head with nothing left
+// go out first: no send will complete for them. When all of it was encrypted and the connection closes after its
+// response, its close_notify goes right after its last part, so its client reads it before the end of the socket;
+// never after the 101 of an upgrade
+// returns 0 on success, the errno of a file or of a session that failed
+static int http_connection_secure_fill (HttpConnection *connection) {
+
+	HttpConnectionSecure *secure = &connection->secure;
+
+	while (connection->output_head && !http_secure_part_left (connection->output_head)) {
+		http_connection_output_pop (connection);
+	}
+
+	const size_t unsent = secure->cipher_unsent;
+	bool whole = false;
+
+	int error = 0;
+	do {
+		error = http_secure_fill (
+			connection->tls, connection->output_head, connection->loop->secure_file_buffer, &secure->cipher_unsent, &whole
+		);
+	} while ((error == HTTP_SECURE_FILE_SHORT) && http_connection_secure_file_short (connection));
+
+	if (error == HTTP_SECURE_FILE_SHORT) error = HTTP_CONNECTION_FILE_SHORT_ERROR;
+
+	if (secure->cipher_unsent > unsent) {
+		secure->flushing = true;
+		secure->whole = false;
+	}
+
+	if (
+		!error && whole
+		&& (connection->state == HTTP_CONNECTION_STATE_WRITE)
+		&& http_connection_secure_next_closes (connection->next)
+		&& !connection->receive.upgraded
+	) {
+		const size_t waiting = tls_connection_output_waiting (connection->tls);
+
+		(void) tls_connection_close (connection->tls);
+
+		// only the first time: its session writes one close_notify
+		if (!secure->close_size) secure->close_size = tls_connection_output_waiting (connection->tls) - waiting;
+	}
+
+	return error;
+
+}
+
+// sends what its TLS has, after encrypting what its output has; one send of the backend at a time, and the one
+// that follows starts when it completes. Here is where an output ends: with no send, no part and no record left
+// returns false when the connection can have ended: the caller does not use it anymore
+static bool http_connection_secure_output_send (HttpConnection *connection) {
+
+	HttpConnectionSecure *secure = &connection->secure;
+
+	// a send is in the backend: what a response waits for has the deadline of its send, also when what the
+	// socket has now is a flight of the handshake or a ticket. A connection that carries streams has the deadline
+	// of its streams, never the time of the response of a request
+	if (connection->handle.operations & EVENT_OPERATION_SEND) {
+		if ((secure->flushing || connection->output_head) && !connection->deadline && !connection->http2) {
+			http_connection_output_deadline (connection);
+		}
+
+		return true;
+	}
+
+	// an output that failed sends nothing more, also what was already encrypted
+	if (http_connection_output_is_failed (connection)) return true;
+
+	// a session that failed only has its alert to send
+	const int error = secure->failed ? 0 : http_connection_secure_fill (connection);
+	if (error) return http_connection_secure_output_fail (connection, error);
+
+	size_t length = 0;
+	const char *data = tls_connection_output_peek (connection->tls, &length);
+
+	if (data) {
+		if (event_backend_send (connection->loop->backend, &connection->handle, data, length)) {
+			return http_connection_secure_output_fail (connection, errno ? errno : EIO);
+		}
+
+		// what the handshake or the session wrote by itself has the deadline of the state of the connection
+		if (
+			(secure->flushing || (connection->state == HTTP_CONNECTION_STATE_WRITE)) && !connection->deadline
+			&& !connection->http2
+		) {
+			http_connection_output_deadline (connection);
+		}
+
+		return true;
+	}
+
+	secure->sends = 0;
+
+	// the alert of a session that failed left: who called closes the connection
+	if (secure->failed) return true;
+
+	// nothing is left: parts were sent, or parts with nothing to send were taken out while the deadline of their
+	// send was armed, or the connection waits for its output to go on
+	const bool flushed = secure->flushing || connection->output_waits
+		|| (connection->state == HTTP_CONNECTION_STATE_WRITE);
+
+	secure->flushing = false;
+
+	// a connection that closes, that reads or that is in its handshake keeps its deadline
+	if (flushed && http_connection_secure_state_flushes (connection->state)) {
+		http_connection_output_flushed (connection);
+
+		return false;
+	}
+
+	return true;
+
+}
+
+// plaintext bytes left the socket whole: the parts of the head of the output that they were of are counted and
+// taken out, with the empty ones behind them
+static void http_connection_secure_output_advance (HttpConnection *connection, size_t plain) {
+
+	HttpConnectionSecure *secure = &connection->secure;
+
+	// never more than what was encrypted of the output
+	if (plain > secure->cipher_unsent) plain = secure->cipher_unsent;
+
+	secure->cipher_unsent -= plain;
+
+	http_connection_output_count (connection, plain);
+
+	while (connection->output_head) {
+		plain -= http_secure_part_advance (connection->output_head, plain);
+
+		if (http_secure_part_left (connection->output_head)) break;
+
+		http_connection_output_pop (connection);
+	}
+
+}
+
+// the next block of its output, or its end; the alert of a session that failed was the last thing that it sent,
+// and a client that ended its session while a send was in the backend is answered now
+static void http_connection_secure_output_continue (HttpConnection *connection) {
+
+	if (!http_connection_secure_output_send (connection)) return;
+
+	if (connection->handle.operations & EVENT_OPERATION_SEND) return;
+
+	if (connection->secure.failed) http_connection_secure_failed_close (connection);
+
+	else if (connection->secure.peer_closed) http_connection_secure_peer_closed (connection);
+
+}
+
+// the response of its request left whole and only the close_notify after it, or a part of it, was left to send.
+// The bytes of a response are counted as sent when the block of its TLS that has them left whole, and its
+// close_notify is in that block: what waits in its TLS says it
+static bool http_connection_secure_is_closing (const HttpConnection *connection) {
+
+	return (connection->state == HTTP_CONNECTION_STATE_WRITE)
+		&& http_connection_secure_next_closes (connection->next)
+		&& connection->secure.close_size
+		&& (tls_connection_output_waiting (connection->tls) <= connection->secure.close_size);
+
+}
+
+// the response of a connection that closes left whole and its close_notify did not: what was not counted of it
+// is, and what follows it is done
+static void http_connection_secure_closed_sent (HttpConnection *connection) {
+
+	HttpConnectionSecure *secure = &connection->secure;
+
+	if (secure->cipher_unsent) http_connection_secure_output_advance (connection, secure->cipher_unsent);
+
+	secure->flushing = false;
+
+	http_connection_output_flushed (connection);
+
+}
+
+// a send of its socket completed. A connection that failed while its send was in the backend has nothing to go
+// on with; what a session that failed had in its send was already dropped from its output
+static void http_connection_secure_output_sent (HttpConnection *connection, const int result) {
+
+	HttpConnectionSecure *secure = &connection->secure;
+
+	if (http_connection_output_is_failed (connection)) {
+		http_connection_output_drop (connection);
+	}
+
+	// a response that left whole is one that was sent, also when its client was gone before the close_notify
+	// that followed it
+	else if ((result < 0) && http_connection_secure_is_closing (connection)) {
+		http_connection_secure_closed_sent (connection);
+	}
+
+	else if (result < 0) {
+		(void) http_connection_secure_output_fail (connection, -result);
+	}
+
+	else {
+		const size_t plain = tls_connection_output_sent (connection->tls, (size_t) result);
+
+		if (plain && !secure->failed) http_connection_secure_output_advance (connection, plain);
+
+		secure->sends += 1;
+
+		// a client that reads as fast as its bytes are encrypted would keep its loop: after some blocks in a row
+		// the loop goes on with its other connections, and comes back when the socket can be written
+		if (
+			(secure->sends >= HTTP_CONNECTION_SECURE_ROUNDS)
+			&& (connection->output_head || tls_connection_output_waiting (connection->tls))
+		) {
+			secure->sends = 0;
+
+			// the one that was already asked for goes on with the output: a backend takes one at a time
+			if (
+				!(connection->handle.operations & EVENT_OPERATION_WRITABLE)
+				&& event_backend_writable (connection->loop->backend, &connection->handle)
+			) {
+				(void) http_connection_secure_output_fail (connection, errno ? errno : EIO);
+			}
+		}
+
+		else {
+			http_connection_secure_output_continue (connection);
+		}
+	}
+
+}
+
+// its socket can be written again: its output goes on from where its loop left it
+static void http_connection_secure_output_writable (HttpConnection *connection, const int result) {
+
+	if (!http_connection_output_is_failed (connection)) {
+		if (result < 0) (void) http_connection_secure_output_fail (connection, -result);
+		else http_connection_secure_output_continue (connection);
+	}
+
+}
+
+// the response of its request was sent whole: a close_notify after it hides no truncation
+static void http_connection_secure_proceed (HttpConnection *connection, const HttpConnectionNext next) {
+
+	connection->secure.whole = true;
+
+	http_connection_socket_proceed (connection, next);
+
+}
+
+// before the writes of its socket are shut down: its close_notify, when no response is half sent, its session did
+// not fail and no send has its output; what its socket does not take now is not sent
+static void http_connection_secure_shutdown (HttpConnection *connection) {
+
+	const HttpConnectionSecure *secure = &connection->secure;
+
+	if (
+		secure->whole && !secure->failed
+		&& tls_connection_established (connection->tls)
+		&& !(connection->handle.operations & EVENT_OPERATION_SEND)
+		&& (tls_connection_close (connection->tls) == TLS_STEP_DONE)
+	) {
+		http_secure_send_now (connection->tls, http_connection_fd (connection));
+	}
+
+}
+
+// the client of a deferred request that nobody completed in time: it is answered when nobody wrote its response
+// and its TLS can take the answer whole now, with its close_notify after it; never in plaintext. Its socket is
+// shut down either way, and the request is still of who completes it
+static void http_connection_secure_abandon (
+	HttpConnection *connection, const CerverHttpStatus status, const bool claimed
+) {
+
+	connection->secure.whole = false;
+
+	if (
+		claimed && !connection->secure.failed
+		&& tls_connection_established (connection->tls)
+		&& !(connection->handle.operations & EVENT_OPERATION_SEND)
+		&& !tls_connection_output_waiting (connection->tls)
+	) {
+		size_t length = 0;
+		size_t written = 0;
+		const char *answer = http_response_abandoned_bytes (status, &length);
+
+		connection->secure.whole = (tls_connection_write (connection->tls, answer, length, &written) == TLS_STEP_DONE)
+			&& (written == length);
+	}
+
+	http_connection_abandoned_cut (connection);
+
+}
+
+// its client ended its session: it is answered with the close_notify of the cerver when no response is half sent
+// (RFC 8446 section 6.1), and the connection ends as one whose client closed its socket does
+static void http_connection_secure_peer_closed (HttpConnection *connection) {
+
+	connection->secure.peer_closed = false;
+
+	// a connection that carries streams has no response of a request that can be half sent: what it sends are
+	// frames, and all of them left whole when nothing of its output waits
+	if (connection->state == HTTP_CONNECTION_STATE_MULTIPLEXED) {
+		connection->secure.whole = !connection->secure.cipher_unsent && !connection->output_head;
+	}
+
+	http_connection_secure_shutdown (connection);
+
+	http_connection_received (connection, NULL, 0);
+
+}
+
+// the close_notify of its client arrived. With a send in the backend (the tickets of a client that ends right
+// after its handshake) the answer waits for it, for a short time: its close_notify goes after what is being sent
+static void http_connection_secure_peer_ended (HttpConnection *connection) {
+
+	if (connection->handle.operations & EVENT_OPERATION_SEND) {
+		connection->secure.peer_closed = true;
+
+		http_connection_deadline_clear (connection);
+
+		http_connection_deadline_set (
+			connection,
+			connection->loop->now + ((u64) HTTP_RECEIVE_DRAIN_TIMEOUT * HTTP_CONNECTION_MILLISECONDS_PER_SECOND)
+		);
+	}
+
+	else {
+		http_connection_secure_peer_closed (connection);
+	}
+
+}
+
+// the read of its socket failed
+static void http_connection_secure_read_error (HttpConnection *connection, const int error) {
+
+	if (connection->state == HTTP_CONNECTION_STATE_HANDSHAKE) {
+		tls_connection_handshake_fail (connection->tls, TLS_FAILURE_SYSTEM);
+
+		http_connection_end (connection);
+	}
+
+	else {
+		http_connection_received (connection, NULL, -error);
+	}
+
+}
+
+// what the TLS of a connection holds is given when its node runs, that is in the queue of its loop once
+static void http_connection_secure_queue (HttpConnection *connection) {
+
+	EventLoop *loop = connection->loop;
+
+	if (!connection->secure.queued) {
+		connection->secure.queued = true;
+		loop->n_secure_nodes += 1;
+
+		event_loop_give (loop, &connection->secure.node);
+	}
+
+}
+
+// a connection goes on reading: what its TLS still holds waits for its next turn, and without anything there the
+// next bytes of its socket are asked for. The plaintext of a request already gave it more time when it was parsed;
+// here a read of its socket without plaintext (a part of a record) gives it too, as each read does without TLS. An
+// idle connection never has more, so records without plaintext do not keep it open
+static void http_connection_secure_read_more (HttpConnection *connection) {
+
+	HttpConnectionSecure *secure = &connection->secure;
+
+	u64 deadline = 0;
+	if (secure->fed && !secure->read_wanted && (connection->state == HTTP_CONNECTION_STATE_READ)) {
+		deadline = http_connection_read_deadline (connection);
+	}
+
+	secure->fed = false;
+	secure->read_wanted = false;
+
+	// what its session wrote while it read (its alert for a renegotiation that it refuses) leaves now
+	if (!http_connection_secure_output_send (connection)) return;
+
+	if (tls_connection_pending (connection->tls)) http_connection_secure_queue (connection);
+	else (void) http_connection_socket_read_ask (connection, deadline);
+
+}
+
+// the first bytes of a client that chose HTTP/2 in its handshake are its preface (RFC 9113 section 3.4), and the
+// ones after it are its frames. A client that sends anything else is told why and closed: it is never one of
+// HTTP/1.1
+// returns how many of the bytes were of the preface
+static size_t http_connection_secure_preface (HttpConnection *connection, const char *bytes, const size_t length) {
+
+	size_t consumed = 0;
+
+	switch (http2_preface_match (&connection->preface, bytes, length, &consumed)) {
+		case HTTP2_PREFACE_MATCH_YES:
+			connection->secure.preface = false;
+			break;
+
+		case HTTP2_PREFACE_MATCH_MORE:
+			consumed = length;
+			break;
+
+		default:
+			connection->secure.preface = false;
+
+			http2_connection_error (connection->http2, HTTP2_ERROR_PROTOCOL_ERROR);
+
+			event_loop_settle_add (connection->loop, connection);
+
+			consumed = length;
+			break;
+	}
+
+	return consumed;
+
+}
+
+// plaintext of its client, as its TLS gave it
+static void http_connection_secure_plain (HttpConnection *connection, const char *bytes, const size_t length) {
+
+	size_t skipped = 0;
+	if (connection->secure.preface && (connection->state == HTTP_CONNECTION_STATE_MULTIPLEXED)) {
+		skipped = http_connection_secure_preface (connection, bytes, length);
+	}
+
+	// the bytes of its preface are bytes of its client, as without TLS; a read that only had them is counted too
+	if (skipped) {
+		CerverStats *stats = connection->loop->cerver->stats;
+
+		CERVER_STATS_ADD (stats->total_bytes_received, (u64) skipped);
+
+		if (length == skipped) CERVER_STATS_ADD (stats->total_n_receives_done, 1);
+	}
+
+	if (length > skipped) http_connection_received (connection, bytes + skipped, (int) (length - skipped));
+
+}
+
+// gives its plaintext to the connection while it takes it; called with the connection as the one of its loop
+// whose plaintext is given. It never reads its socket: what a step decrypts is what its TLS already had, a read
+// of a socket and a record at most, and when its TLS needs more the socket is asked and the loop goes on with its
+// other connections. So it does after some reads in a row, also when there is more to read: a client whose records
+// are small has thousands of them in one read of its socket
+static void http_connection_secure_deliver (HttpConnection *connection) {
+
+	EventLoop *loop = connection->loop;
+	char *buffer = loop->secure_buffer;
+
+	connection->secure.read_wanted = false;
+
+	unsigned int reads = 0;
+
+	// the connection can end in each step: only its loop is asked
+	while ((loop->secure_delivering == connection) && http_connection_secure_state_reads (connection->state)) {
+		if (reads == HTTP_CONNECTION_SECURE_READS) {
+			http_connection_secure_read_more (connection);
+			return;
+		}
+
+		reads += 1;
+
+		size_t read = 0;
+
+		switch (tls_connection_read (connection->tls, buffer, TLS_RECORD_PLAINTEXT_SIZE, &read)) {
+			case TLS_STEP_DONE:
+				http_connection_secure_plain (connection, buffer, read);
+				break;
+
+			// a record without plaintext, with more bytes after it
+			case TLS_STEP_AGAIN:
+				break;
+
+			case TLS_STEP_READ:
+				http_connection_secure_read_more (connection);
+				return;
+
+			// its client ended with its close_notify
+			case TLS_STEP_CLOSED:
+				http_connection_secure_peer_ended (connection);
+				return;
+
+			// or without it: the end of a request that was cut
+			case TLS_STEP_TRUNCATED:
+				http_connection_received (connection, buffer, -ECONNRESET);
+				return;
+
+			default:
+				http_connection_secure_fail (connection);
+				return;
+		}
+	}
+
+}
+
+// its handshake ended: it is a connection that was just accepted, with the protocol that its handshake chose.
+// Over TLS the protocol is never guessed from its first bytes
+static void http_connection_secure_established (HttpConnection *connection) {
+
+	if (tls_connection_alpn_is_missing (connection->tls)) {
+		http_connection_secure_fail (connection);
+		return;
+	}
+
+	connection->secure.early_size = tls_connection_early_size (connection->tls);
+
+	const char *server_name = tls_connection_server_name (connection->tls);
+	if (server_name) {
+		connection->secure.server_name = strdup (server_name);
+		if (!connection->secure.server_name) {
+			http_connection_secure_fail (connection);
+			return;
+		}
+	}
+
+	http_connection_deadline_clear (connection);
+
+	http_connection_set_state (connection, HTTP_CONNECTION_STATE_READ);
+
+	// the clock of its first request starts now, its handshake is not part of it
+	http_receive_request_arrived (&connection->receive);
+
+	http_connection_request_deadlines (connection);
+
+	// the settings of the cerver leave now, and the first bytes of its client are matched against its preface
+	if (tls_connection_alpn_is (connection->tls, TLS_ALPN_HTTP2)) {
+		// a cerver that offers HTTP/2 in its handshake and does not serve it: its client is never one of HTTP/1.1
+		if (!cerver_http_get_http2 (connection->receive.http_cerver)) {
+			http_connection_secure_fail (connection);
+			return;
+		}
+
+		connection->secure.preface = true;
+
+		http_connection_multiplex (connection, http_connection_no_bytes, 0);
+
+		if (connection->loop->secure_delivering != connection) return;
+	}
+
+	else {
+		connection->protocol = HTTP_CONNECTION_PROTOCOL_HTTP1;
+	}
+
+	// its tickets leave before its first response, and what came with the end of its handshake is given now: its
+	// client can be waiting for the answer without sending anything else
+	if (http_connection_secure_output_send (connection)) http_connection_secure_deliver (connection);
+
+}
+
+static void http_connection_secure_handshake (HttpConnection *connection) {
+
+	switch (tls_connection_handshake (connection->tls)) {
+		case TLS_STEP_DONE:
+			http_connection_secure_established (connection);
+			break;
+
+		// its flight leaves, and the next one of its client is asked for until the same deadline
+		case TLS_STEP_READ:
+			if (http_connection_secure_output_send (connection)) {
+				(void) http_connection_socket_read_ask (connection, connection->secure.handshake_deadline);
+			}
+			break;
+
+		default:
+			http_connection_secure_fail (connection);
+			break;
+	}
+
+}
+
+// a read of its socket completed: its TLS takes the records, and what they decrypt to is given to the connection
+static void http_connection_secure_received (
+	HttpConnection *connection, const char *bytes, const int received
+) {
+
+	EventLoop *loop = connection->loop;
+	HttpConnectionSecure *secure = &connection->secure;
+
+	// what a closing connection reads is only counted, as its bytes arrive
+	if (connection->state == HTTP_CONNECTION_STATE_CLOSING) {
+		http_connection_drained (connection, received);
+		return;
+	}
+
+	const bool reads = (connection->state == HTTP_CONNECTION_STATE_HANDSHAKE)
+		|| http_connection_secure_state_reads (connection->state);
+
+	// a session that failed takes nothing more, and a connection in another state asked for no read
+	if (secure->failed || !reads) return;
+
+	if (received < 0) {
+		http_connection_secure_read_error (connection, -received);
+		return;
+	}
+
+	secure->fed = (received > 0);
+
+	if (!received) tls_connection_feed_end (connection->tls);
+
+	else if (!tls_connection_feed (connection->tls, bytes, (size_t) received)) {
+		if (connection->state == HTTP_CONNECTION_STATE_HANDSHAKE) {
+			tls_connection_handshake_fail (connection->tls, TLS_FAILURE_MEMORY);
+		}
+
+		http_connection_secure_fail (connection);
+		return;
+	}
+
+	loop->secure_delivering = connection;
+
+	if (connection->state == HTTP_CONNECTION_STATE_HANDSHAKE) http_connection_secure_handshake (connection);
+	else http_connection_secure_deliver (connection);
+
+	if (loop->secure_delivering == connection) loop->secure_delivering = NULL;
+
+}
+
+// asks for the next bytes of its client. What its TLS holds is never given from here, who asks is inside a step
+// of the connection: its loop gives it, with the node of the connection, that is queued once. The node is the
+// only thing that this function queues, and it is only called by a connection that reads again: a node that runs
+// while the connection does not read does nothing and is not queued again
+static unsigned int http_connection_secure_read_ask (HttpConnection *connection, const u64 deadline) {
+
+	EventLoop *loop = connection->loop;
+	HttpConnectionSecure *secure = &connection->secure;
+
+	// a closing connection and one in its handshake read their socket, whatever its TLS holds
+	if (
+		(connection->state == HTTP_CONNECTION_STATE_CLOSING)
+		|| (connection->state == HTTP_CONNECTION_STATE_HANDSHAKE)
+	) {
+		return http_connection_socket_read_ask (connection, deadline);
+	}
+
+	if (deadline) http_connection_deadline_set (connection, deadline);
+
+	// its plaintext is being given: that goes on with what its TLS holds, and reads its socket at its end
+	if (loop->secure_delivering == connection) {
+		secure->read_wanted = true;
+	}
+
+	else if (tls_connection_pending (connection->tls)) {
+		http_connection_secure_queue (connection);
+	}
+
+	else {
+		return http_connection_socket_read_ask (connection, 0);
+	}
+
+	return 0;
+
+}
+
+void http_connection_secure_node (EventNode *node) {
+
+	HttpConnection *connection = http_connection_of_secure_node (node);
+	EventLoop *loop = connection->loop;
+
+	const HttpConnectionSecureEnd ending = connection->secure.ending;
+
+	connection->secure.queued = false;
+	connection->secure.ending = HTTP_CONNECTION_SECURE_END_NONE;
+	loop->n_secure_nodes -= 1;
+
+	switch (ending) {
+		case HTTP_CONNECTION_SECURE_END_FINALIZE:
+			http_connection_finalize (connection);
+			break;
+
+		case HTTP_CONNECTION_SECURE_END_RECYCLE:
+			http_connection_recycle (connection);
+			break;
+
+		// also in a loop that finishes: the node does not decide the end of a connection
+		default:
+			if (!connection->secure.failed && http_connection_secure_state_reads (connection->state)) {
+				connection->secure.fed = false;
+
+				loop->secure_delivering = connection;
+
+				http_connection_secure_deliver (connection);
+
+				if (loop->secure_delivering == connection) loop->secure_delivering = NULL;
+			}
+			break;
+	}
+
+}
+
+// what a connection with TLS does with its socket: the bytes of its requests are the text of HTTP/1.1, or the
+// frames of HTTP/2 when its handshake chose it
+static const HttpConnectionTransport http_connection_secure_transport = {
+	http_connection_secure_read_ask,
+	http_connection_socket_execute,
+	http_connection_secure_output_send,
+	http_connection_secure_proceed,
+	http_connection_secure_abandon,
+	http_connection_secure_leave,
+	http_connection_socket_client_state,
+	http_connection_secure_received,
+	http_connection_secure_output_sent,
+	http_connection_secure_output_writable,
+	http_connection_secure_shutdown
+};
+
+// the connection of a listener with TLS starts with its handshake, bound from its accept; without memory for its
+// TLS it never spoke: it is counted and ended as one that was refused
+static void http_connection_secure_start (HttpConnection *connection, struct _CerverTls *tls) {
+
+	EventLoop *loop = connection->loop;
+
+	CryptoTlsContext *context = http_connection_secure_buffers (loop) ? cerver_tls_context_get (tls) : NULL;
+	if (context) {
+		connection->tls = tls_connection_create (context, true, NULL, NULL, cerver_tls_counters (tls));
+
+		cerver_crypto_provider_tls_context_release (context);
+	}
+
+	http_connection_set_state (connection, HTTP_CONNECTION_STATE_HANDSHAKE);
+
+	if (connection->tls) {
+		connection->transport = &http_connection_secure_transport;
+
+		connection->secure.handshake_deadline = loop->now
+			+ cerver_tls_settings (tls)->handshake_timeout_milliseconds;
+
+		(void) http_connection_socket_read_ask (connection, connection->secure.handshake_deadline);
+	}
+
+	else {
+		cerver_tls_reject (tls);
+
+		http_connection_end (connection);
 	}
 
 }

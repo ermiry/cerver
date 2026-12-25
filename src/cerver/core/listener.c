@@ -18,6 +18,8 @@
 #include "cerver/core/listener.h"
 #include "cerver/network/network.h"
 
+#include "cerver/tls/internal.h"
+
 #include "cerver/utils/log.h"
 
 #pragma region main
@@ -122,6 +124,7 @@ void cerver_listeners_delete (Cerver *cerver) {
 
 	while (listener) {
 		CerverListener *next = listener->next;
+		cerver_tls_delete (listener->tls.own);
 		free (listener);
 		listener = next;
 	}

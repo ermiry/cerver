@@ -81,7 +81,8 @@ CERVER_PUBLIC const char *cerver_http_route_modifier_description (
 #define HTTP_ROUTE_AUTH_TYPE_MAP(XX)																\
 	XX(0,	NONE, 			None,		Undefined)													\
 	XX(1,	BEARER, 		Bearer,		A bearer token is expected in the authorization header)		\
-	XX(2,	CUSTOM, 		Custom,		A custom method is used to handle authentication)
+	XX(2,	CUSTOM, 		Custom,		A custom method is used to handle authentication)			\
+	XX(3,	CERTIFICATE,	Certificate,	A certificate of the client that its TLS verified is expected)
 
 /**
  * @brief The authentication type of a route, one `HTTP_ROUTE_AUTH_TYPE_<name>` for each row of
@@ -116,6 +117,20 @@ CERVER_PUBLIC const char *cerver_http_route_auth_type_to_string (
 CERVER_PUBLIC const char *cerver_http_route_auth_type_description (
 	const CerverHttpRouteAuthType type
 );
+
+/**
+ * @brief What a route asks of the certificate of its client (mTLS), next to its authentication type.
+ *
+ * @since 3.0b-24
+ */
+typedef enum CerverHttpClientCertificate {
+
+	/** @brief Nothing. */
+	HTTP_CLIENT_CERTIFICATE_NONE		= 0,
+	/** @brief One that the TLS of its connection verified and that is valid now: a request without it gets a 403. */
+	HTTP_CLIENT_CERTIFICATE_REQUIRED	= 1
+
+} CerverHttpClientCertificate;
 
 /** @brief The size of a table with a handler for each request method. */
 #define HTTP_HANDLERS_COUNT					REQUEST_METHOD_SIZE

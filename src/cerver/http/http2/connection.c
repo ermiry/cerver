@@ -548,6 +548,9 @@ static void http2_connection_stream_close (Http2Connection *connection, Http2Str
 
 	free (stream);
 
+	// the request of a stream can end the connection: the other streams end by themselves
+	if (request->receive.ends_connection) http2_connection_shutdown (connection, false);
+
 	http_connection_stream_recycle (request);
 
 }
@@ -1210,6 +1213,7 @@ static Http2Error http2_connection_on_headers (
 	block->expected = true;
 	block->end_stream = (frame->flags & HTTP2_FRAME_FLAG_END_STREAM) != 0;
 	block->opens = opens;
+	block->start = connection->received;
 
 	http2_abuse_block_started (&connection->abuse);
 
@@ -1622,6 +1626,8 @@ static int http2_connection_on_frame (
 			http2_connection_on_frame_actual (connection, frame, payload);
 	}
 
+	connection->received += HTTP2_FRAME_HEADER_SIZE + frame->length;
+
 	// the frame that follows has its own time
 	connection->frame_deadline = 0;
 
@@ -1665,6 +1671,7 @@ static Http2Connection *http2_connection_create (HttpConnection *carrier) {
 	connection->carrier = carrier;
 	connection->server = carrier->receive.http_cerver->http2;
 	connection->local = connection->server->settings;
+	connection->received = HTTP2_CLIENT_PREFACE_SIZE;
 
 	// the limits of the head of a request are the ones of the requests of HTTP/1.1 of its cerver
 	const HttpCerver *http_cerver = carrier->receive.http_cerver;

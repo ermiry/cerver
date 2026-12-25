@@ -986,8 +986,10 @@ static void cerver_http_admin_endpoint_set_auth (
 				);
 			} break;
 
+			// a type that has no more settings, like the certificate of the client; one that is not known rejects
+			// every request, it never leaves the admin routes open
 			default: {
-				cerver_http_endpoint_set_auth (endpoint, HTTP_ROUTE_AUTH_TYPE_NONE);
+				cerver_http_endpoint_set_auth (endpoint, http_cerver->admin_auth_type);
 			} break;
 		}
 	}

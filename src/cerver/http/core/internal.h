@@ -506,6 +506,10 @@ CERVER_HIDDEN HttpResponse *http_version_not_supported_error;
 CERVER_HIDDEN HttpResponse *upgrade_required_error;
 /** @internal @brief The 403 response. */
 CERVER_HIDDEN HttpResponse *forbidden_error;
+/** @internal @brief The 425 response of a request that came in the early data of its client. */
+CERVER_HIDDEN HttpResponse *too_early_error;
+/** @internal @brief The 421 response of a request for a host that the certificate of its connection does not have. */
+CERVER_HIDDEN HttpResponse *misdirected_error;
 /** @internal @brief The 503 response of a WebSocket that the cerver can not take. */
 CERVER_HIDDEN HttpResponse *web_socket_unavailable_error;
 

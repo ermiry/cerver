@@ -33,6 +33,7 @@
 
 #include "cerver/crypto/memory.h"
 
+#include "cerver/http/core/connection.h"
 #include "cerver/http/core/custom.h"
 #include "cerver/http/core/handler.h"
 #include "cerver/http/core/http.h"

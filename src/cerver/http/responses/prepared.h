@@ -1322,6 +1322,21 @@ CERVER_HIDDEN u8 http_response_send_gateway_timeout (
 	const int sock_fd
 );
 
+/**
+ * @brief Returns the bytes of the response to the client of a deferred request that nobody completed in time:
+ * #HTTP_RESPONSE_GATEWAY_TIMEOUT for a verdict that nobody gave, #HTTP_RESPONSE_SERVICE_UNAVAILABLE for any other.
+ * A connection with TLS encrypts them, the others send them as they are.
+ *
+ * @param[in] status #HTTP_STATUS_GATEWAY_TIMEOUT or #HTTP_STATUS_SERVICE_UNAVAILABLE
+ * @param[out] length the bytes of the response
+ * @return the response, a constant of cerver
+ * @note For the internal methods of cerver.
+ * @since 3.0b-24
+ */
+CERVER_HIDDEN const char *http_response_abandoned_bytes (
+	const CerverHttpStatus status, size_t *length
+);
+
 /** @} */
 
 #ifdef __cplusplus

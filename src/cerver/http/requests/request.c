@@ -136,6 +136,11 @@ static void http_request_init (HttpRequest *http_request) {
 
 		http_request->body_pairs = NULL;
 		http_request->n_body_pairs = 0;
+
+		http_request->tls.secure = false;
+		http_request->tls.early_data = false;
+		http_request->tls.server_name = NULL;
+		http_request->tls.client_certificate = NULL;
 	}
 
 }

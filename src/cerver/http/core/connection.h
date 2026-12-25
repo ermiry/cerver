@@ -32,6 +32,8 @@ extern "C" {
 
 struct Arena;
 struct EventLoop;
+struct _CerverTls;
+struct _TlsConnection;
 
 /** @internal @brief The bytes that the buffer of the pending bytes of a connection starts with. */
 #define HTTP_CONNECTION_BUFFER_SIZE					(1 << 10)
@@ -109,7 +111,15 @@ typedef enum HttpConnectionState {
 	 *
 	 * @since 3.0b-22
 	 */
-	HTTP_CONNECTION_STATE_MULTIPLEXED		= 9
+	HTTP_CONNECTION_STATE_MULTIPLEXED		= 9,
+	/**
+	 * @internal
+	 * @brief Its handshake of TLS is running: it has no request yet, and it only reads and sends the records of
+	 * its handshake until it ends or its deadline passes.
+	 *
+	 * @since 3.0b-24
+	 */
+	HTTP_CONNECTION_STATE_HANDSHAKE			= 10
 
 } HttpConnectionState;
 
@@ -362,7 +372,121 @@ typedef struct HttpConnectionTransport {
 	/** @internal @brief Whether its client is still there, for the handler that asks. */
 	CerverHttpClientState (*client_state) (struct HttpConnection *connection);
 
+	/**
+	 * @internal
+	 * @brief A read of its socket completed: its bytes, 0 when its client ended, or its negative errno. NULL in a
+	 * transport without a socket.
+	 *
+	 * @since 3.0b-24
+	 */
+	void (*received) (struct HttpConnection *connection, const char *bytes, const int received);
+
+	/**
+	 * @internal
+	 * @brief A send of its socket completed: the bytes that it took, or its negative errno. NULL in a transport
+	 * without a socket.
+	 *
+	 * @since 3.0b-24
+	 */
+	void (*output_sent) (struct HttpConnection *connection, const int result);
+
+	/**
+	 * @internal
+	 * @brief Its socket can be written again, or the negative errno of the wait. NULL in a transport without a
+	 * socket.
+	 *
+	 * @since 3.0b-24
+	 */
+	void (*output_writable) (struct HttpConnection *connection, const int result);
+
+	/**
+	 * @internal
+	 * @brief Before the writes of its socket are shut down: what the transport says last, without waiting.
+	 *
+	 * @since 3.0b-24
+	 */
+	void (*shutdown) (struct HttpConnection *connection);
+
 } HttpConnectionTransport;
+
+/**
+ * @internal
+ * @brief What the node of a connection with TLS finishes when the connection ended while the node was in the
+ * queue of its loop, where a node can not be taken out.
+ *
+ * @since 3.0b-24
+ */
+typedef enum HttpConnectionSecureEnd {
+
+	/** @internal @brief Nothing waits for the node. */
+	HTTP_CONNECTION_SECURE_END_NONE			= 0,
+	/** @internal @brief http_connection_finalize () waits: the connection is dropped and recycled. */
+	HTTP_CONNECTION_SECURE_END_FINALIZE		= 1,
+	/** @internal @brief An upgrade waits: its socket is of its WebSocket now, the connection is only recycled. */
+	HTTP_CONNECTION_SECURE_END_RECYCLE		= 2
+
+} HttpConnectionSecureEnd;
+
+/**
+ * @internal
+ * @brief What the transport of TLS keeps of a connection, see http_connection_secure_start ().
+ *
+ * Only the loop of the connection uses its TLS: a thread of a pool writes its response to the output of the
+ * connection, as without TLS, and the loop encrypts it. What was encrypted is always the start of what the output
+ * has left, so the place of the next byte to encrypt is found from the head of the output.
+ *
+ * @since 3.0b-24
+ */
+typedef struct HttpConnectionSecure {
+
+	/** @internal @brief The node of the loop that gives the plaintext that its TLS held (#EVENT_NODE_TYPE_SECURE). */
+	EventNode node;
+	/** @internal @brief The node is in the queue of the loop: the connection is not recycled before it runs. */
+	bool queued;
+	/** @internal @brief What the node finishes when the connection ended while it was queued. */
+	HttpConnectionSecureEnd ending;
+
+	/** @internal @brief A read was asked for while its plaintext was given to it: its socket is asked at the end. */
+	bool read_wanted;
+	/** @internal @brief The last read of its socket gave bytes: a request that is being read has more time. */
+	bool fed;
+
+	/** @internal @brief The plaintext bytes of its output that were encrypted and not counted as sent yet. */
+	size_t cipher_unsent;
+	/** @internal @brief Parts of its output are being sent: the output is flushed when the last one left. */
+	bool flushing;
+	/** @internal @brief The sends that completed in a row since its loop went on with its other connections. */
+	unsigned int sends;
+
+	/** @internal @brief The bytes of the close_notify that follows its last response: when no more than them wait in its TLS, the response left whole. */
+	size_t close_size;
+
+	/** @internal @brief No response is half sent: a close_notify would not hide a truncation. */
+	bool whole;
+	/** @internal @brief Its session failed: only its alert is left to send, nothing is answered. */
+	bool failed;
+	/** @internal @brief Its handshake chose HTTP/2 and the preface of its client did not arrive whole yet. */
+	bool preface;
+	/** @internal @brief Its client ended its session while a send was in the backend: it is answered after it. */
+	bool peer_closed;
+
+	/** @internal @brief When its handshake ends, in the milliseconds of the loop, from its accept. */
+	u64 handshake_deadline;
+
+	/**
+	 * @internal
+	 * @brief The name that its client asked for (SNI), NULL without one: a copy, that the threads that handle its
+	 * requests read without its session.
+	 */
+	char *server_name;
+
+	/** @internal @brief How many of the first plaintext bytes of its client were early data (0-RTT), 0 without it. */
+	size_t early_size;
+	/** @internal @brief The plaintext bytes that were parsed as HTTP/1.1, and how many of them were before its request. */
+	u64 parsed;
+	u64 request_start;
+
+} HttpConnectionSecure;
 
 /**
  * @internal
@@ -420,6 +544,22 @@ struct HttpConnection {
 	 * @since 3.0b-22
 	 */
 	const HttpConnectionTransport *transport;
+
+	/**
+	 * @internal
+	 * @brief Its TLS, NULL for a connection in the clear; released with the memory of the connection, after the
+	 * backend ended its operations: a send can have a block of its output until then.
+	 *
+	 * @since 3.0b-24
+	 */
+	struct _TlsConnection *tls;
+	/**
+	 * @internal
+	 * @brief What the transport of TLS keeps, used only with #tls.
+	 *
+	 * @since 3.0b-24
+	 */
+	HttpConnectionSecure secure;
 
 	/**
 	 * @internal
@@ -664,6 +804,19 @@ static inline HttpConnection *http_connection_of_deferred_node (EventNode *node)
 
 /**
  * @internal
+ * @brief The connection of the node of its TLS, that a turn of its loop left for the next one.
+ *
+ * @param[in] node the node of the TLS of a connection
+ * @return its connection
+ */
+static inline HttpConnection *http_connection_of_secure_node (EventNode *node) {
+
+	return (HttpConnection *) (void *) ((char *) node - offsetof (HttpConnection, secure.node));
+
+}
+
+/**
+ * @internal
  * @brief Allocates a connection with its arena and its buffers.
  *
  * @return the connection, NULL on error
@@ -839,6 +992,26 @@ CERVER_HIDDEN u8 http_connection_complete (HttpConnection *connection);
  * @param[in,out] connection the connection
  */
 CERVER_HIDDEN void http_connection_deferred (HttpConnection *connection);
+
+/**
+ * @internal
+ * @brief Returns whether the bytes of a connection of an event loop go through TLS.
+ *
+ * @param[in] connection the connection
+ * @return true when its socket carries the records of TLS
+ * @since 3.0b-24
+ */
+CERVER_HIDDEN bool http_connection_is_secure (const HttpConnection *connection);
+
+/**
+ * @internal
+ * @brief The node of a connection with TLS ran: its loop gives the connection the plaintext that its TLS held, or
+ * finishes what was left when the connection ended with its node in the queue.
+ *
+ * @param[in,out] node the node, of type #EVENT_NODE_TYPE_SECURE
+ * @since 3.0b-24
+ */
+CERVER_HIDDEN void http_connection_secure_node (EventNode *node);
 
 /**
  * @internal

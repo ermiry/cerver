@@ -1,0 +1,10 @@
+c5GET /api/users/16 HTTP/1.1
+Host: localhost
+
+GET /api/users/16 HTTP/1.1
+Host: localhost
+Connection: close
+
+GET /api/users/16 HTTP/1.1
+Host: localhost
+

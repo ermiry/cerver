@@ -70,6 +70,20 @@ extern void *faults_watch_alive_first (void);
 // of the clock of the system: a deadline that cerver takes from it moves with it, the waits of glibc do not
 extern void faults_shift_realtime (const time_t seconds);
 
+// the next send () of a thread that is not this one, whose bytes have the last ones at their offset before its
+// end, takes all but the left ones, and the send () that follows it fails with the error; one that has no more
+// than the left ones fails itself. A client that is gone before the last bytes of what it was sent, between two
+// sends, that real sockets do not give in order. Only epoll sends with send ()
+extern void faults_arm_send (
+	const unsigned char *last, const size_t size, const size_t offset, const size_t left, const int error
+);
+
+// no send () is cut or fails anymore
+extern void faults_disarm_send (void);
+
+// true when a send () was cut and the one after it failed
+extern bool faults_send_failed (void);
+
 // a method that a sweep runs with one of its allocations failing; it checks what it leaves
 typedef void (*FaultsSweepWork) (void *data);
 

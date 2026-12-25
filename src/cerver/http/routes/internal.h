@@ -146,6 +146,12 @@ struct HttpPool;
  * @since 3.0b-20
  */
 #define HTTP_ROUTE_SETTING_LISTENER					(1 << 22)
+/**
+ * @brief What is asked of the certificate of the client was set.
+ *
+ * @since 3.0b-24
+ */
+#define HTTP_ROUTE_SETTING_CLIENT_CERTIFICATE		(1 << 23)
 
 /**
  * @brief The public key of the JWT was set.
@@ -384,6 +390,13 @@ struct _HttpRouteSettings {
 	 * @since 3.0b-20
 	 */
 	u32 listener;
+
+	/**
+	 * @brief What is asked of the certificate of the client.
+	 *
+	 * @since 3.0b-24
+	 */
+	CerverHttpClientCertificate client_certificate;
 
 	/** @brief The middlewares. */
 	HttpMiddlewares middlewares;

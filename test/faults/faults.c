@@ -494,3 +494,114 @@ FAULTS_LINKAGE int clock_gettime (clockid_t clock, struct timespec *time) FAULTS
 	return result;
 
 }
+
+typedef ssize_t (*FaultsSend) (int fd, const void *data, size_t length, int flags);
+
+// what a send () that fails returns
+#define FAULTS_SEND_FAILED				(-1)
+
+// the steps of a send that is cut: nothing, the next send is cut, the one after it fails, both happened
+#define FAULTS_SEND_IDLE				0
+#define FAULTS_SEND_ARMED				1
+#define FAULTS_SEND_CUT					2
+#define FAULTS_SEND_DONE				3
+
+// read and written atomically
+static int faults_send_step = FAULTS_SEND_IDLE;
+
+static size_t faults_send_left = 0;
+static int faults_send_error = 0;
+static pthread_t faults_send_thread;
+
+// the bytes that what is sent has before its end
+static const unsigned char *faults_send_last = NULL;
+static size_t faults_send_last_size = 0;
+static size_t faults_send_last_offset = 0;
+
+void faults_arm_send (
+	const unsigned char *last, const size_t size, const size_t offset, const size_t left, const int error
+) {
+
+	faults_send_last = last;
+	faults_send_last_size = size;
+	faults_send_last_offset = offset;
+
+	faults_send_left = left;
+	faults_send_error = error;
+	faults_send_thread = pthread_self ();
+
+	__atomic_store_n (&faults_send_step, FAULTS_SEND_ARMED, __ATOMIC_RELEASE);
+
+}
+
+void faults_disarm_send (void) {
+
+	__atomic_store_n (&faults_send_step, FAULTS_SEND_IDLE, __ATOMIC_RELEASE);
+
+}
+
+bool faults_send_failed (void) {
+
+	return __atomic_load_n (&faults_send_step, __ATOMIC_ACQUIRE) == FAULTS_SEND_DONE;
+
+}
+
+// the send () of the system, the one after this program
+static FaultsSend faults_send_next (void) {
+
+	static FaultsSend next = NULL;
+
+	FaultsSend found = __atomic_load_n (&next, __ATOMIC_ACQUIRE);
+	if (!found) {
+		void *symbol = dlsym (RTLD_NEXT, "send");
+		(void) memcpy (&found, &symbol, sizeof (FaultsSend));
+		__atomic_store_n (&next, found, __ATOMIC_RELEASE);
+	}
+
+	return found;
+
+}
+
+// what is sent has the bytes of the arm at their place before its end, and all that is left
+static bool faults_send_matches (const void *data, const size_t length) {
+
+	return (length >= faults_send_left) && (length >= faults_send_last_offset)
+		&& (faults_send_last_size <= faults_send_last_offset)
+		&& !memcmp (
+			((const unsigned char *) data) + (length - faults_send_last_offset), faults_send_last, faults_send_last_size
+		);
+
+}
+
+FAULTS_LINKAGE ssize_t send (int fd, const void *data, size_t length, int flags) {
+
+	ssize_t result = FAULTS_SEND_FAILED;
+
+	FaultsSend next = faults_send_next ();
+
+	const int step = __atomic_load_n (&faults_send_step, __ATOMIC_ACQUIRE);
+	const bool other = (step != FAULTS_SEND_IDLE) && !pthread_equal (faults_send_thread, pthread_self ());
+
+	// the socket takes all but the last bytes
+	if (other && (step == FAULTS_SEND_ARMED) && faults_send_matches (data, length) && (length > faults_send_left)) {
+		__atomic_store_n (&faults_send_step, FAULTS_SEND_CUT, __ATOMIC_RELEASE);
+
+		if (next) result = next (fd, data, length - faults_send_left, flags);
+	}
+
+	// the client is gone before the bytes that were left, also when they are all that is sent
+	else if (
+		other && ((step == FAULTS_SEND_CUT) || ((step == FAULTS_SEND_ARMED) && faults_send_matches (data, length)))
+	) {
+		__atomic_store_n (&faults_send_step, FAULTS_SEND_DONE, __ATOMIC_RELEASE);
+
+		errno = faults_send_error;
+	}
+
+	else if (next) {
+		result = next (fd, data, length, flags);
+	}
+
+	return result;
+
+}

@@ -3,6 +3,75 @@
 The changes of each version that can break code, binaries or peers built with the version before it, the newest first.
 Unlike `CHANGELOG.md`, which only has the current version, every entry stays here.
 
+## 3.0b-24 (from 3.0b-23)
+
+TLS in the server (L8a of the roadmap): a web cerver with `CERVER_HANDLER_TYPE_EVENTS` serves TLS in its event
+loops, with HTTP/1.1, HTTP/2 and WebSockets over it. The names of `cerver/tls/` are new; a cerver without
+`cerver_set_tls ()` nor `cerver_listener_set_tls ()` works as before. What to know to use it:
+
+- **Only a web cerver with event loops serves TLS.** `cerver_set_tls ()` succeeds in any TCP cerver, but
+  `cerver_start ()` returns 1 without listening when the cerver is not a web one with `CERVER_HANDLER_TYPE_EVENTS`,
+  or when it has admins: their connections would not use it. A custom, game, files or balancer cerver and the clients
+  get TLS in a later version.
+- **The protocol of a connection with TLS is the one of its handshake (ALPN), never guessed.** A port with TLS
+  does not speak HTTP/2 in clear text nor takes the preface of HTTP/2 from a client that did not choose `h2`: that
+  client gets the response of HTTP/1.1 for a request that is not valid. A cerver that serves HTTP/2
+  (`cerver_http_set_http2 ()`) offers `h2` before `http/1.1` when its settings have no protocols; a cerver that does
+  not serve it and whose settings offer `h2` starts without it, with a warning, and does not start when `h2` was its
+  only protocol. `cerver_http_set_http2 ()` is read when the cerver starts: turning HTTP/2 off afterwards fails the
+  session of each client that chooses `h2`.
+- **A cerver whose settings only offer `h2` rejects a client that does not use ALPN** (`TlsStats.alpn_missing`).
+- **HTTP/2 over TLS follows RFC 9113 section 9.2:** TLS 1.2 is the oldest version that a cerver takes, without
+  compression nor renegotiation, and `h2` is not chosen over a cipher of TLS 1.2 without forward secrecy or without
+  AEAD, also when the settings of the cerver take that cipher; the connection is then one of `http/1.1`, or its
+  handshake fails when `h2` was the only protocol of its client.
+- **WebSockets over TLS (`wss`) are only in the server:** the client of WebSocket still takes only `ws://`. Each turn
+  of a connection gives its handlers one record of TLS, 16 384 bytes at most, where a connection without TLS gives one
+  read of its socket, 65 536. The counters of a connection (`total_bytes_received`, `_sent`) and the ones of its
+  messages count plaintext, as the ones of HTTP over TLS.
+- **Each listener can have its own TLS or none:** `cerver_listener_set_tls ()`, `cerver_listener_disable_tls ()`,
+  `cerver_listener_has_tls ()`, `cerver_listener_tls_get_stats ()`, `cerver_listener_tls_set_reload_signal ()` and
+  `cerver_listener_tls_set_reload_watch ()`. The signal and the watch of the cerver do not reload the TLS of a
+  listener; `cerver_tls_reload ()` reloads all of them, and returns 1 when one kept its previous certificates.
+- **`cerver_set_tls ()` returns 1 for a cerver whose TLS started and has not ended** (after `cerver_shutdown ()`
+  without `cerver_teardown ()`). **`cerver_tls_reload ()` returns 1 once the TLS of the cerver ended,** and the end of
+  a cerver waits for the reloads that the application asked for from other threads and that still run.
+- **A key with a password does not start a cerver,** and nobody is asked for it in the terminal.
+- **The sessions of TLS are of a name (SNI) and of a listener with its own TLS:** a client that offers a session with
+  another name has a whole handshake. Replicas that share the keys of their tickets resume the sessions of each other
+  when they add their listeners in the same order; their ports do not matter. With early data
+  (`tls_settings_set_early_data ()`) the sessions of TLS 1.3 are kept in the memory of the cerver, each one for one use:
+  they are not resumed by another replica nor after a reload.
+- **`tls_settings_set_early_data ()` returns if it kept its value:** 1 with more than `TLS_EARLY_DATA_MAX_SIZE` bytes
+  (65536), and nothing changes.
+- **A request with bytes in the early data (0-RTT) of its connection is marked,** each one and not only the first, and
+  the ones that are not safe to repeat get a 425.
+- **A request of HTTP/2 for a host that its connection does not have gets a 421:** when its client sent SNI, and the
+  host is not the name of the SNI nor one of the certificate of the connection. HTTP/1.1, a client without SNI and a
+  host that is an IP are not judged.
+- **The certificate of a client is checked in each request where a route requires it:** once it expires it counts as
+  absent, the request gets a 403 and its connection ends. A reload that changes the authorities does not end the
+  connections that are open.
+- **`cerver_http_set_https_redirect ()` and `cerver_http_set_hsts ()`** are off unless they are called.
+- **`cerver_http_context_client_state ()` looks at the socket of the client, also with TLS:** a client that ended
+  its session (its close_notify) and did not close its socket yet is still `HTTP_CLIENT_STATE_CONNECTED`.
+- **The end of a cerver waits for the connections that did not end their handshake,** as it waits in clear text for the
+  ones that sent nothing yet: until the timeout of the handshake
+  (`tls_settings_set_handshake_timeout_milliseconds ()`), or the drain timeout when it is shorter. The default is about
+  8 seconds, and `docker stop` gives 10 by default: with a longer timeout, give the container more time.
+- **A connection that takes TLS records of 256 bytes costs about 3 % more** than with a turn without a limit of reads:
+  the limit leaves time for the other connections of its loop.
+
+What changes for the code of the 3.0b-23:
+
+- **`HTTP_ROUTE_AUTH_TYPE_CERTIFICATE` and `HTTP_STATUS_TOO_EARLY` are new values** of their types: a `switch` that
+  handles all of them without a `default` warns.
+- **New fields (ABI), so build again what uses the headers:** `Cerver.tls`, `Cerver.listener_tls`,
+  `CerverListener.tls`, `HttpRequest.tls`, and the ones of `HttpConnection`, `EventLoop` and `CerverHttpWebSocket`.
+- Tests: `test/autobahn/run.sh` has the mode `secure` (`MODES=secure`: the fuzzingclient over `wss://`), that the CI
+  runs in its own job of `scheduled.yml`; the four tests of `test/http/secure.c` that measure a busy loop do not
+  run when `TEST_TIME_SCALE` is set (under valgrind).
+
 ## 3.0b-23 (from 3.0b-22)
 
 Only behavior changes, no name does:

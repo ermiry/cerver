@@ -63,10 +63,15 @@ fuzzer_report () {
 	(sudo -n dmesg 2> /dev/null || dmesg 2> /dev/null) | grep -i "out of memory\|killed process\|oom-kill" | tail -n 8
 }
 
-run_server () {
-	echo "Autobahn fuzzingclient against the server of cerver with $BACKEND..."
+# the fuzzingclient against the server of cerver: its mode (server, or secure for the one with TLS), its
+# configuration, and the variables of its server
+run_fuzzingclient () {
+	local mode=$1 config=$2
+	shift 2
 
-	$DOCKER run -d --name "$SERVER" --network-alias cerver "${RUN_FLAGS[@]}" \
+	echo "Autobahn fuzzingclient against the $mode server of cerver with $BACKEND..."
+
+	$DOCKER run -d --name "$SERVER" --network-alias cerver "${RUN_FLAGS[@]}" "$@" \
 		-e CERVER_TEST_ADDRESS=0.0.0.0 -e CERVER_TEST_BACKEND="$BACKEND" \
 		-w /opt/cerver/test/web \
 		"$IMAGE" ../bin/web/autobahn > /dev/null || return 1
@@ -75,7 +80,7 @@ run_server () {
 
 	$DOCKER run --name "$FUZZER" --platform linux/amd64 "${FUZZER_LIMITS[@]}" --network "$NETWORK" \
 		-v "$(pwd)/test/autobahn:/config" -v "$(pwd)/$REPORTS:/reports" \
-		"$AUTOBAHN" wstest -m fuzzingclient -s /config/fuzzingclient.json > "$REPORTS/server.log" 2>&1
+		"$AUTOBAHN" wstest -m fuzzingclient -s "/config/$config" > "$REPORTS/$mode.log" 2>&1
 	local result=$?
 
 	if [ "$result" -ne 0 ]; then
@@ -87,14 +92,23 @@ run_server () {
 	$DOCKER stop -t 30 "$SERVER" > /dev/null
 	local status
 	status=$($DOCKER wait "$SERVER")
-	$DOCKER logs "$SERVER" > "$REPORTS/server-cerver.log" 2>&1
+	$DOCKER logs "$SERVER" > "$REPORTS/$mode-cerver.log" 2>&1
 	$DOCKER rm "$SERVER" > /dev/null
 
 	if [ "$result" -ne 0 ] || [ "$status" -ne 0 ]; then
-		echo "the server failed: wstest $result, cerver $status"
-		tail -n 64 "$REPORTS/server-cerver.log"
+		echo "the $mode server failed: wstest $result, cerver $status"
+		tail -n 64 "$REPORTS/$mode-cerver.log"
 		return 1
 	fi
+}
+
+run_server () {
+	run_fuzzingclient server fuzzingclient.json
+}
+
+# the same cases over TLS (wss): the server has the certificate of the tests, that the fuzzingclient does not check
+run_secure () {
+	run_fuzzingclient secure fuzzingclient-secure.json -e CERVER_TEST_TLS=1
 }
 
 run_client () {

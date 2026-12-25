@@ -37,6 +37,7 @@
 
 #include "cerver/http/core/custom.h"
 #include "cerver/http/core/http.h"
+#include "cerver/http/core/https.h"
 #include "cerver/http/core/internal.h"
 #include "cerver/http/core/recycle.h"
 #include "cerver/http/core/settings.h"
@@ -91,6 +92,8 @@ HttpResponse *http_version_not_supported_error = NULL;
 // the rejections of an upgrade to a WebSocket endpoint
 HttpResponse *upgrade_required_error = NULL;
 HttpResponse *forbidden_error = NULL;
+HttpResponse *too_early_error = NULL;
+HttpResponse *misdirected_error = NULL;
 HttpResponse *web_socket_unavailable_error = NULL;
 
 // the answer of the ready route of a cerver that can not take a request
@@ -262,6 +265,9 @@ HttpCerver *cerver_http_new (void) {
 		http_cerver->health_route = NULL;
 		http_cerver->ready_route = NULL;
 
+		http_cerver->https_redirects = NULL;
+		http_cerver->hsts = NULL;
+
 		http_cerver->n_health_requests = 0;
 		http_cerver->n_ready_requests = 0;
 		http_cerver->n_not_ready_requests = 0;
@@ -355,6 +361,9 @@ void cerver_http_delete (void *cerver_http_ptr) {
 
 		str_delete (http_cerver->health_route);
 		str_delete (http_cerver->ready_route);
+
+		cerver_http_https_redirects_delete (http_cerver);
+		str_delete (http_cerver->hsts);
 
 		str_delete (http_cerver->admin_path);
 
@@ -529,6 +538,14 @@ static unsigned int cerver_http_init_responses (void) {
 		HTTP_STATUS_FORBIDDEN, "error", "Forbidden!"
 	);
 
+	too_early_error = http_response_create_json_key_value (
+		HTTP_STATUS_TOO_EARLY, "error", "Too early!"
+	);
+
+	misdirected_error = http_response_create_json_key_value (
+		HTTP_STATUS_MISDIRECTED_REQUEST, "error", "Misdirected request!"
+	);
+
 	web_socket_unavailable_error = cerver_http_web_socket_response (
 		HTTP_STATUS_SERVICE_UNAVAILABLE, web_socket_unavailable_json, HTTP_HEADER_UNDEFINED, NULL
 	);
@@ -547,6 +564,7 @@ static unsigned int cerver_http_init_responses (void) {
 		&& method_not_allowed_error && not_implemented_error
 		&& http_version_not_supported_error
 		&& upgrade_required_error && forbidden_error && web_socket_unavailable_error
+		&& too_early_error && misdirected_error
 		&& not_ready_error
 	) retval = 0;
 
@@ -734,6 +752,10 @@ static void cerver_http_end_responses (void) {
 	upgrade_required_error = NULL;
 	http_response_delete (forbidden_error);
 	forbidden_error = NULL;
+	http_response_delete (too_early_error);
+	too_early_error = NULL;
+	http_response_delete (misdirected_error);
+	misdirected_error = NULL;
 	http_response_delete (web_socket_unavailable_error);
 	web_socket_unavailable_error = NULL;
 
@@ -888,6 +910,8 @@ static unsigned int cerver_http_init_internal (
 	errors |= cerver_http_pools_start (http_cerver);
 
 	cerver_http_init_health (http_cerver);
+
+	errors |= cerver_http_init_https (http_cerver);
 
 	// the jwt pool, the responses and the multi-parts pool
 	if (!http_cerver->global_reference) errors |= http_cervers_add (http_cerver);

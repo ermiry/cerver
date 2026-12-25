@@ -63,6 +63,12 @@ struct _CerverListener {
 	/** @brief The next listener, NULL in the last one; read and written with __atomic. */
 	struct _CerverListener *next;
 
+	/**
+	 * @brief What the listener does with TLS, see cerver_listener_set_tls ().
+	 * @since 3.0b-24
+	 */
+	CerverListenerTls tls;
+
 };
 
 /** @brief A listener that was added to a cerver, see struct _CerverListener. */

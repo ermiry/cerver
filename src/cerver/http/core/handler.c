@@ -40,6 +40,7 @@
 #include "cerver/http/core/custom.h"
 #include "cerver/http/core/handler.h"
 #include "cerver/http/core/http.h"
+#include "cerver/http/core/https.h"
 #include "cerver/http/core/internal.h"
 #include "cerver/http/core/pairs.h"
 #include "cerver/http/core/public.h"
@@ -193,6 +194,7 @@ static void http_receive_request_init (HttpReceive *http_receive) {
 
 	// decided when the request is complete, the response of a request that is rejected before closes
 	http_receive->keep_alive = false;
+	http_receive->ends_connection = false;
 
 	http_receive->keep_alive_requested = false;
 	http_receive->unparsed = 0;
@@ -1380,6 +1382,11 @@ static bool http_receive_handle_authenticate (
 			authenticated = http_receive_handle_select_auth_custom (http_receive, found);
 		} break;
 
+		// the client has a certificate that its TLS verified: an endpoint already asked for it with its headers
+		case HTTP_ROUTE_AUTH_TYPE_CERTIFICATE: {
+			authenticated = !http_receive_certificate_rejected (http_receive);
+		} break;
+
 		default: {
 			http_receive_handle_select_failed_auth (http_receive);
 		} break;
@@ -1934,6 +1941,8 @@ static int http_receive_headers_select (HttpReceive *http_receive, const CerverH
 
 	http_receive_identify (http_receive);
 
+	http_receive_tls_request (http_receive);
+
 	if (http_receive_body_has_no_end (parser)) {
 		return http_receive_reject (
 			http_receive, bad_request_error, HTTP_RECEIVE_STATUS_PARSER_ERROR
@@ -1947,6 +1956,13 @@ static int http_receive_headers_select (HttpReceive *http_receive, const CerverH
 		);
 	}
 
+	if (
+		http_receive_misdirected_rejected (http_receive)
+		|| http_receive_early_rejected (http_receive, cerver_http_parser_has_body (parser))
+	) {
+		return 1;
+	}
+
 	#ifdef HTTP_DEBUG
 	cerver_log (
 		LOG_TYPE_DEBUG, LOG_TYPE_HTTP,
@@ -1956,10 +1972,25 @@ static int http_receive_headers_select (HttpReceive *http_receive, const CerverH
 	);
 	#endif
 
+	// a listener that redirects to https only answers its health and its ready routes
+	const HttpsRedirect *redirect = http_receive_https_redirect (http_receive);
+	if (redirect && !http_receive_select_own (http_receive)) {
+		http_receive_https_reject (http_receive, redirect);
+		return 1;
+	}
+
 	http_receive->type = HTTP_RECEIVE_TYPE_ROUTE;
 	http_receive_select (http_receive);
 
 	const HttpEndpoint *endpoint = http_receive->endpoint;
+
+	// it does not wait for the body of an authentication that needs it, nor for a thread of a pool
+	if (
+		endpoint && http_route_settings_ask_certificate (&endpoint->resolved)
+		&& http_receive_certificate_rejected (http_receive)
+	) {
+		return 1;
+	}
 
 	// an endpoint can have its own body limit, and its own request and send timeouts
 	http_receive->max_body_size = (endpoint && endpoint->resolved.max_body_size) ?
