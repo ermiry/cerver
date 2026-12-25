@@ -1598,7 +1598,9 @@ bool http2_connection_is_failed (const Http2Connection *connection) {
 
 }
 
-u64 http2_connection_deadline (const Http2Connection *connection, const u64 idle) {
+u64 http2_connection_deadline (Http2Connection *connection, const u64 idle) {
+
+	connection->idle_deadline = idle;
 
 	const u64 settings = connection->settings_acknowledged ? 0 : connection->settings_deadline;
 
@@ -1717,8 +1719,8 @@ void http2_connection_expired (Http2Connection *connection) {
 		if (now >= connection->drain_deadline) http2_connection_drain_last (connection);
 	}
 
-	// its client opened no stream in time
-	else if (!connection->opened_first) {
+	// its client opened no stream in time; the timer can also be the one of an output that already left
+	else if (!connection->opened_first && (now >= connection->idle_deadline)) {
 		http2_connection_shutdown (connection, false);
 	}
 

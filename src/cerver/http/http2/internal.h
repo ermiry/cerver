@@ -833,6 +833,9 @@ typedef struct Http2Connection {
 	Http2OutputProgress progress;
 	u64 output_deadline;
 
+	/** @internal @brief The milliseconds of the loop when it is closed if it has no streams, set each time that it is settled. */
+	u64 idle_deadline;
+
 	/** @internal @brief Its client sent a GOAWAY frame: it opens no more streams. */
 	bool closing;
 
@@ -883,11 +886,11 @@ CERVER_HIDDEN bool http2_connection_is_failed (const Http2Connection *connection
  * @internal
  * @brief The deadline of the carrier of a connection of HTTP/2: the first one of the ones that it has.
  *
- * @param[in] connection the connection
+ * @param[in,out] connection the connection, that keeps when it is idle
  * @param[in] idle the milliseconds of the loop when a connection without streams is closed
  * @return the milliseconds of the loop of its deadline, 0 when it has none: its streams have their own
  */
-CERVER_HIDDEN u64 http2_connection_deadline (const Http2Connection *connection, const u64 idle);
+CERVER_HIDDEN u64 http2_connection_deadline (Http2Connection *connection, const u64 idle);
 
 /**
  * @internal
