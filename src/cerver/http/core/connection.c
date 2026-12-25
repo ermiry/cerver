@@ -2385,6 +2385,11 @@ u8 http_connection_complete (HttpConnection *connection) {
 
 	u8 retval = 1;
 
+	// read before its request ends: who saw that the client of a stream left is always told that it was late
+	const bool gone = connection->stream && (
+		__atomic_load_n (&connection->client_left, __ATOMIC_SEQ_CST) || http_connection_output_is_failed (connection)
+	);
+
 	// the handler can return between the two exchanges: they are tried again while the response is deferred
 	bool done = false;
 	while (!done) {
@@ -2393,7 +2398,7 @@ u8 http_connection_complete (HttpConnection *connection) {
 		)) {
 			http_connection_complete_waiting (connection);
 
-			retval = 0;
+			retval = gone ? 1 : 0;
 			done = true;
 		}
 
@@ -2401,7 +2406,7 @@ u8 http_connection_complete (HttpConnection *connection) {
 		else if (http_connection_deferred_exchange (
 			connection, HTTP_CONNECTION_DEFERRED_ASKED, HTTP_CONNECTION_DEFERRED_COMPLETED
 		)) {
-			retval = 0;
+			retval = gone ? 1 : 0;
 			done = true;
 		}
 
