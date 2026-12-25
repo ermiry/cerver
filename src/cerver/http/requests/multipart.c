@@ -62,6 +62,8 @@ void *http_multi_part_new (void) {
 		(void) memset (&multi_part->value, 0, sizeof (MultiPartText));
 
 		multi_part->error = 0;
+
+		multi_part->saved_size = 0;
 	}
 
 	return multi_part;
@@ -121,6 +123,8 @@ void http_multi_part_reset (MultiPart *multi_part) {
 		(void) memset (&multi_part->value, 0, sizeof (MultiPartText));
 
 		multi_part->error = 0;
+
+		multi_part->saved_size = 0;
 	}
 
 }
@@ -286,6 +290,14 @@ u32 http_multi_part_get_total_wrote (
 ) {
 
 	return multi_part->total_wrote;
+
+}
+
+u64 http_multi_part_get_saved_size (
+	const MultiPart *multi_part
+) {
+
+	return multi_part->saved_size;
 
 }
 
