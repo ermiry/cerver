@@ -337,6 +337,7 @@ int main (int argc, char **argv) {
 
 	game_tests_lobbies ();
 	game_tests_requests ();
+	game_tests_polls ();
 
 	cerver_end ();
 
