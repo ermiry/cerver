@@ -105,6 +105,7 @@ Connection *connection_new (void) {
 		connection->ending = false;
 		connection->end_deferred = false;
 		connection->delete_deferred = false;
+		connection->leaving = false;
 		connection->shut_down = false;
 		connection->tls_required = false;
 		connection->received = false;
