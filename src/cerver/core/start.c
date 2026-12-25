@@ -52,6 +52,8 @@
 #include "cerver/threads/thpool.h"
 #include "cerver/threads/thread.h"
 
+#include "cerver/tls/internal.h"
+
 #include "cerver/utils/log.h"
 #include "cerver/utils/utils.h"
 
@@ -662,6 +664,10 @@ static u8 cerver_one_time_init (Cerver *cerver) {
 
 			// init the cerver thpool
 			errors |= cerver_one_time_init_thpool (cerver);
+
+			// the certificates and the settings of TLS are validated before the cerver listens, and a cerver
+			// whose connections would not use its TLS does not start
+			if (cerver_tls_any (cerver)) errors |= cerver_tls_is_served (cerver) ? cerver_tls_start (cerver) : 1;
 
 			// perform one time init methods by cerver type
 			switch (cerver->type) {
