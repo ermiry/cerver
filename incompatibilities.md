@@ -3,6 +3,51 @@
 The changes of each version that can break code, binaries or peers built with the version before it, the newest first.
 Unlike `CHANGELOG.md`, which only has the current version, every entry stays here.
 
+## 2.0b-90 (from 2.0b-89)
+
+The functions, their signatures and the ABI are the same.
+
+- **The packets that follow an authentication are handled,** in order, by the one that receives from the connection
+  next: they stay in its socket. A connection on hold is read up to the end of its packet, so
+  `on_hold_receives_done` counts more receives. A `handle_received_buffer` of the application still gets whole buffers.
+- **A connection has its place in the poll before its client knows that it was accepted.** Without one, the token is
+  answered with an error, `CERVER_EVENT_CLIENT_FAILED_AUTH` or `CERVER_EVENT_ADMIN_FAILED_AUTH` is triggered, and it
+  counts as a try.
+- **In a TCP cerver, the actions of `CERVER_EVENT_CLIENT_SUCCESS_AUTH`, `CERVER_EVENT_CLIENT_CONNECTED` and
+  `CERVER_EVENT_CLIENT_NEW_CONNECTION` that run without their own thread can end their connection or drop their
+  client:** nothing else is done with it, and the events that follow are not triggered. They can also take it out of its
+  client, unless they created a lobby with the client or joined it to one: the connection is then of the application,
+  and the cerver releases its place. A client without more connections is deleted when the actions return, without
+  `CERVER_EVENT_CLIENT_CLOSE_CONNECTION` or `CERVER_EVENT_CLIENT_DROPPED`, so it must not be used after them.
+- **A disconnect removes each connection in the thread that receives from it.** The client does not get more
+  connections, `CERVER_EVENT_CLIENT_DISCONNECTED` is triggered once, and the client is deleted with its last connection:
+  the `delete_data` of its data can run after the event, and in another thread. It is the same for the admins.
+- **A client leaves the cerver when a packet handler ends its connection with `connection_end ()`,** with
+  `CERVER_EVENT_CLIENT_CLOSE_CONNECTION` and `CERVER_EVENT_CLIENT_DROPPED`.
+- **The thread that receives from a connection is the only one that closes it.** Out of the handler of its packet or
+  request, as in any other thread, event or authentication method, `connection_end ()` asks for its end and does not
+  wait: the `sock_fd` of its socket is valid until that thread closes it. A connection that the application took out of
+  its client is closed at once.
+- The events of the admins and `CERVER_EVENT_ON_HOLD_CONNECTED` can end their connection too.
+- `client_connection_drop ()` asks for the end of a connection that the cerver receives from, and returns 0: its thread
+  triggers `CERVER_EVENT_CLIENT_CLOSE_CONNECTION`, and `CERVER_EVENT_CLIENT_DROPPED` with the last one of the client.
+- **A connection that has not authenticated does not resync,** with `cerver_set_receive_resync ()`: it is closed.
+- **`client_drop ()` asks the connections of a client to end** while the cerver receives from them, and the last of their
+  threads deletes the client. It can return before that: the `delete_data` of its data runs later and in another thread,
+  so what it uses must not be released after the call.
+- A poll stops watching a fd that has no connection in the cerver, and does not close it.
+- A connection whose handler does not start after its authentication triggers `CERVER_EVENT_CLIENT_CLOSE_CONNECTION`,
+  and `CERVER_EVENT_CLIENT_DROPPED` when its client has no more connections. While it has another one, its player stays
+  in the lobby.
+- `client_remove_connection_with_sock_fd ()` returns `CLIENT_CONNECTIONS_STATUS_ERROR` for a sock fd that the client
+  does not have.
+- `CERVER_EVENT_ADMIN_NEW_CONNECTION` has the client of the admin.
+- `drop_client` of a `Client` is only set by the cerver.
+- **A client that is ending does not get a player:** `lobby_join ()` returns 1 and `lobby_create ()` returns NULL. A
+  client that is in a lobby does not create another one either: `lobby_create ()` returns NULL.
+- **A response is not compiled without its header:** `http_response_compile ()` returns 1 when it could not be allocated,
+  and a request whose response has no header is answered with a 500.
+
 ## 2.0b-89 (from 2.0b-88)
 
 `struct _HttpRequest` changes: build the applications again.

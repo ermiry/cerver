@@ -5,6 +5,8 @@
 #include <time.h>
 
 #include <arpa/inet.h>
+#include <dirent.h>
+#include <dlfcn.h>
 #include <fcntl.h>
 #include <netinet/in.h>
 #include <poll.h>
@@ -12,12 +14,18 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+#include <cerver/types/string.h>
+#include <cerver/types/types.h>
+
+#include <cerver/collections/dlist.h>
+
 #include <cerver/admin/admin.h>
 #include <cerver/admin/cerver.h>
 #include <cerver/auth/auth.h>
 #include <cerver/auth/sessions.h>
 #include <cerver/client/client.h>
 #include <cerver/connection/connection.h>
+#include <cerver/connection/end.h>
 #include <cerver/core/cerver.h>
 #include <cerver/core/end.h>
 #include <cerver/core/handler.h>
@@ -28,6 +36,8 @@
 #include <cerver/handler/handler.h>
 #include <cerver/packets/packets.h>
 
+#include <cerver/threads/thpool.h>
+
 #include "../test.h"
 #include <app/auth.h>
 
@@ -36,10 +46,20 @@
 // - the failed auth event of a connection that was dropped has no connection
 // - the packets behind the close of one of the connections of an admin are not handled
 // - only a cerver with a files cerver as its data handles the requests for files
+// - the packets behind an authentication are handled by the one that receives from the connection next
+// - the poll does not receive from a connection until the events of its authentication ran
+// - a disconnect does not delete the connections that other threads receive from
+// - a connection that is closed by its handler leaves the cerver
+// - a connection that is closed by the handler of another one of its client leaves it, once, and a new connection can
+//   have its fd
+// - the token of a client whose last connection ended is not valid, even when the client has not been deleted
+// - the packets around the end of the buffer of the on hold connections, and an authentication that does not fit in it
+// - a teardown waits for the handler of a client that disconnected, and for the event of a new connection
 
 #define STREAM_ADDRESS				"127.0.0.1"
 #define STREAM_PORT_BASE			7400
 #define STREAM_NAME					"stream-cerver"
+#define STREAM_FD_DIRECTORY			"/proc/self/fd"
 
 #define STREAM_THREADS				4
 #define STREAM_POLL_TIMEOUT			200
@@ -57,6 +77,33 @@
 #define STREAM_REPLY_WAIT_MS		8000
 #define STREAM_PACKETS				8
 #define STREAM_ROUNDS				8
+#define STREAM_DROP_ROUNDS			64
+#define STREAM_DROP_PACKETS			512
+
+// the bytes of the last packet that are sent later
+#define STREAM_SPLIT_SIZE			10
+
+#define STREAM_POLL_CONNECTIONS		1
+#define STREAM_ADMINS				2
+#define STREAM_EVENT_SECONDS		2
+
+// the requests that the app handler treats in another way
+#define STREAM_REQUEST_WAIT			1000
+#define STREAM_REQUEST_CLOSE		1001
+#define STREAM_REQUEST_CLOSE_WAIT	1002
+#define STREAM_REQUEST_CLOSE_OTHERS	1003
+#define STREAM_REQUEST_DROP			1004
+#define STREAM_REQUEST_DROP_OWN		1005
+
+// the authentication fits in the first buffer of the on hold connections, and not even a header in the second one
+#define STREAM_HOLD_SIZE			1024
+#define STREAM_HOLD_SMALL_SIZE		24
+
+#define STREAM_BIG_SIZE				3072
+#define STREAM_BIG_PATTERN			0xFF
+
+// the clients with the same session id
+#define STREAM_TWINS				3
 
 #define STREAM_FILE_PATH			"/tmp"
 #define STREAM_FILE_NAME			"cerver-stream.txt"
@@ -97,6 +144,8 @@ typedef struct StreamBuffer {
 
 } StreamBuffer;
 
+typedef unsigned int (*StreamDrain)(Thpool *, bool, time_t);
+
 typedef struct StreamTest {
 
 	const char *name;
@@ -107,16 +156,115 @@ typedef struct StreamTest {
 static u16 stream_port = STREAM_PORT_BASE;
 
 static unsigned int stream_app_packets = 0;
+static unsigned int stream_in_order = 0;
 static unsigned int stream_events[CERVER_EVENT_UNKNOWN + 1] = { 0 };
 static unsigned int stream_event_connections = 0;
 
+// the actions that wait return when it is not 0
+static unsigned int stream_gate = 0;
+
+// the handlers that waited and found their client
+static unsigned int stream_waited = 0;
+
+static unsigned int stream_event_waits = 0;
+
+// the packets with all the bytes of stream_add_big ()
+static unsigned int stream_big_packets = 0;
+
+static unsigned int stream_drains = 0;
+static unsigned int stream_teardowns = 0;
+
 #pragma region cerver
+
+// the connections are asked to end twice, the thread that receives from them closes and removes them once
+static void stream_close_others (const Packet *packet) {
+
+	// it keeps the connections in the list, and alive
+	(void) pthread_mutex_lock (packet->client->connections->mutex);
+
+	for (ListElement *le = dlist_start (packet->client->connections); le; le = le->next) {
+		Connection *connection = (Connection *) le->data;
+		if (connection != packet->connection) {
+			connection_end (connection);
+			connection_end (connection);
+			test_check (connection->socket->sock_fd > -1, "only its thread closes it");
+		}
+	}
+
+	(void) pthread_mutex_unlock (packet->client->connections->mutex);
+
+	(void) test_wait_counter (&stream_gate, 1, TEST_WAIT_SECONDS);
+
+}
+
+static void stream_big_fill (u8 bytes[STREAM_BIG_SIZE]) {
+
+	for (size_t i = 0; i < STREAM_BIG_SIZE; i++) bytes[i] = (u8) (i & STREAM_BIG_PATTERN);
+
+}
+
+static void stream_big_check (const Packet *packet) {
+
+	u8 expected[STREAM_BIG_SIZE];
+	stream_big_fill (expected);
+
+	if ((packet->data_size == STREAM_BIG_SIZE) && !memcmp (packet->data, expected, STREAM_BIG_SIZE)) {
+		test_counter_add (&stream_big_packets);
+	}
+
+}
 
 static void stream_app_handler (void *packet_ptr) {
 
-	(void) packet_ptr;
+	Packet *packet = (Packet *) packet_ptr;
 
-	test_counter_add (&stream_app_packets);
+	if (packet->data_size) stream_big_check (packet);
+
+	// the packets that come together have their position as their request type
+	const unsigned int position = __atomic_fetch_add (&stream_app_packets, 1, __ATOMIC_SEQ_CST);
+	if (packet->header.request_type == position) test_counter_add (&stream_in_order);
+
+	switch (packet->header.request_type) {
+		// the client & the connection of the packet must be alive until the handler returns
+		case STREAM_REQUEST_WAIT: {
+			(void) test_wait_counter (&stream_gate, 1, TEST_WAIT_SECONDS);
+
+			if (packet->connection->socket && packet->client->connections) test_counter_add (&stream_waited);
+		} break;
+
+		case STREAM_REQUEST_CLOSE: connection_end (packet->connection); break;
+
+		// others can use its fd while the handler has not returned
+		case STREAM_REQUEST_CLOSE_WAIT: {
+			connection_end (packet->connection);
+
+			(void) test_wait_counter (&stream_gate, 1, TEST_WAIT_SECONDS);
+
+			if (packet->client->connections) test_counter_add (&stream_waited);
+		} break;
+
+		case STREAM_REQUEST_CLOSE_OTHERS: stream_close_others (packet); break;
+
+		// the client and the connection are alive until the handler returns
+		case STREAM_REQUEST_DROP: {
+			(void) test_wait_counter (&stream_gate, 1, TEST_WAIT_SECONDS);
+
+			client_drop (packet->cerver, packet->client);
+			client_drop (packet->cerver, packet->client);
+
+			if (packet->connection->socket && packet->client->connections) test_counter_add (&stream_waited);
+		} break;
+
+		case STREAM_REQUEST_DROP_OWN: {
+			test_check_unsigned_eq (
+				client_connection_drop (packet->cerver, packet->client, packet->connection), 0, NULL
+			);
+
+			if (packet->connection->socket && packet->client->connections) test_counter_add (&stream_waited);
+		} break;
+
+		default: break;
+	}
 
 }
 
@@ -139,6 +287,17 @@ static void *stream_event (void *event_data_ptr) {
 
 }
 
+// the thread that triggers the event stays in the action until the gate opens
+static void *stream_event_wait (void *event_data_ptr) {
+
+	(void) stream_event (event_data_ptr);
+
+	(void) test_wait_counter (&stream_gate, 1, TEST_WAIT_SECONDS);
+
+	return NULL;
+
+}
+
 static void stream_event_register (Cerver *cerver, const CerverEventType type) {
 
 	test_check_unsigned_eq (
@@ -150,7 +309,14 @@ static void stream_event_register (Cerver *cerver, const CerverEventType type) {
 static Cerver *stream_cerver_create (const u16 port, const CerverHandlerType handler_type) {
 
 	__atomic_store_n (&stream_app_packets, 0, __ATOMIC_SEQ_CST);
+	__atomic_store_n (&stream_in_order, 0, __ATOMIC_SEQ_CST);
 	__atomic_store_n (&stream_event_connections, 0, __ATOMIC_SEQ_CST);
+	__atomic_store_n (&stream_gate, 0, __ATOMIC_SEQ_CST);
+	__atomic_store_n (&stream_waited, 0, __ATOMIC_SEQ_CST);
+	__atomic_store_n (&stream_event_waits, 0, __ATOMIC_SEQ_CST);
+	__atomic_store_n (&stream_big_packets, 0, __ATOMIC_SEQ_CST);
+	__atomic_store_n (&stream_drains, 0, __ATOMIC_SEQ_CST);
+	__atomic_store_n (&stream_teardowns, 0, __ATOMIC_SEQ_CST);
 	(void) memset (stream_events, 0, sizeof (stream_events));
 
 	Cerver *cerver = cerver_create (
@@ -200,17 +366,77 @@ static void stream_cerver_start (StreamCerver *stream, Cerver *cerver, const u16
 
 }
 
-static void stream_cerver_stop (StreamCerver *stream) {
-
-	test_check (cerver_is_running (stream->cerver), "the cerver stopped");
-	test_check_unsigned_eq (cerver_shutdown (stream->cerver), 0, NULL);
+static void stream_thread_join (const pthread_t thread, const char *message) {
 
 	struct timespec deadline = { 0, 0 };
 	(void) clock_gettime (CLOCK_REALTIME, &deadline);
 	deadline.tv_sec += STREAM_JOIN_SECONDS;
 
-	test_check_int_eq (pthread_timedjoin_np (stream->thread, NULL, &deadline), 0, "cerver_start () did not return");
+	test_check_int_eq (pthread_timedjoin_np (thread, NULL, &deadline), 0, message);
+
+}
+
+static void stream_cerver_join (StreamCerver *stream) {
+
+	test_check (cerver_is_running (stream->cerver), "the cerver stopped");
+	test_check_unsigned_eq (cerver_shutdown (stream->cerver), 0, NULL);
+
+	stream_thread_join (stream->thread, "cerver_start () did not return");
+
+}
+
+static void stream_cerver_stop (StreamCerver *stream) {
+
+	stream_cerver_join (stream);
+
 	test_check_unsigned_eq (cerver_teardown (stream->cerver), 0, NULL);
+
+}
+
+// the drain of the library, counted when it starts
+unsigned int thpool_drain (Thpool *thpool, bool run_queued, time_t timeout) {
+
+	// a function pointer can not be converted from a void * in ISO C, its bytes are copied
+	void *symbol = dlsym (RTLD_NEXT, "thpool_drain");
+	StreamDrain next = NULL;
+	(void) memcpy (&next, &symbol, sizeof (StreamDrain));
+
+	test_counter_add (&stream_drains);
+
+	return next (thpool, run_queued, timeout);
+
+}
+
+static void *stream_teardown_thread (void *cerver_ptr) {
+
+	if (!cerver_teardown ((Cerver *) cerver_ptr)) test_counter_add (&stream_teardowns);
+
+	return NULL;
+
+}
+
+// the teardown of a cerver whose handler, or whose event, waits for the gate
+static pthread_t stream_teardown_start (StreamCerver *stream) {
+
+	stream_cerver_join (stream);
+
+	pthread_t thread;
+	test_check_int_eq (pthread_create (&thread, NULL, stream_teardown_thread, stream->cerver), 0, NULL);
+
+	return thread;
+
+}
+
+static void stream_teardown_end (const pthread_t thread) {
+
+	test_check_unsigned_eq (
+		__atomic_load_n (&stream_teardowns, __ATOMIC_SEQ_CST), 0, "the teardown did not wait for the thread at the gate"
+	);
+
+	test_counter_add (&stream_gate);
+
+	stream_thread_join (thread, "cerver_teardown () did not return");
+	test_check_unsigned_eq (stream_teardowns, 1, "cerver_teardown () failed");
 
 }
 
@@ -218,10 +444,16 @@ static void stream_cerver_stop (StreamCerver *stream) {
 
 #pragma region client
 
-static int stream_connect (const u16 port) {
+static int stream_socket (void) {
 
 	const int fd = socket (AF_INET, SOCK_STREAM, 0);
 	test_check (fd > -1, "socket () failed");
+
+	return fd;
+
+}
+
+static void stream_socket_connect (const int fd, const u16 port) {
 
 	struct sockaddr_in address;
 	(void) memset (&address, 0, sizeof (address));
@@ -229,6 +461,13 @@ static int stream_connect (const u16 port) {
 	address.sin_port = htons (port);
 	test_check_int_eq (inet_pton (AF_INET, STREAM_ADDRESS, &address.sin_addr), 1, NULL);
 	test_check_int_eq (connect (fd, (const struct sockaddr *) &address, sizeof (address)), 0, NULL);
+
+}
+
+static int stream_connect (const u16 port) {
+
+	const int fd = stream_socket ();
+	stream_socket_connect (fd, port);
 
 	return fd;
 
@@ -262,6 +501,14 @@ static void stream_add (
 static void stream_add_app (StreamBuffer *buffer, const unsigned int count) {
 
 	for (unsigned int i = 0; i < count; i++) stream_add (buffer, PACKET_TYPE_APP, i, 0, NULL, 0);
+
+}
+
+static void stream_add_big (StreamBuffer *buffer, const u32 request_type) {
+
+	u8 bytes[STREAM_BIG_SIZE];
+	stream_big_fill (bytes);
+	stream_add (buffer, PACKET_TYPE_APP, request_type, 0, bytes, STREAM_BIG_SIZE);
 
 }
 
@@ -305,7 +552,7 @@ static void stream_send (const int fd, const StreamBuffer *buffer) {
 }
 
 // reads what the cerver sends until it closes the connection
-static void stream_wait_close (const int fd) {
+static void stream_wait_end (const int fd) {
 
 	char reply[STREAM_REPLY_SIZE];
 	struct pollfd peer = { fd, POLLIN, 0 };
@@ -316,7 +563,55 @@ static void stream_wait_close (const int fd) {
 		received = recv (fd, reply, STREAM_REPLY_SIZE, 0);
 	}
 
+}
+
+static void stream_wait_close (const int fd) {
+
+	stream_wait_end (fd);
+
 	(void) close (fd);
+
+}
+
+static void stream_receive (const int fd, void *bytes, const size_t length) {
+
+	struct pollfd peer = { fd, POLLIN, 0 };
+	size_t received = 0;
+
+	while (received < length) {
+		test_check_int_eq (poll (&peer, 1, STREAM_REPLY_WAIT_MS), 1, "the cerver did not answer");
+
+		const ssize_t result = recv (fd, (u8 *) bytes + received, length - received, 0);
+		test_check (result > 0, "the cerver closed the connection");
+		received += (size_t) result;
+	}
+
+}
+
+// reads the next packet of the cerver, without its data
+static PacketHeader stream_receive_packet (const int fd) {
+
+	u8 bytes[STREAM_BUFFER_SIZE];
+	stream_receive (fd, bytes, PACKET_HEADER_SIZE);
+
+	PacketHeader header;
+	test_check_int_eq ((int) packet_header_decode (bytes, &header), PACKET_HEADER_RESULT_NONE, NULL);
+
+	const size_t data_size = header.packet_size - PACKET_HEADER_SIZE;
+	test_check (data_size <= STREAM_BUFFER_SIZE, "the packet does not fit");
+	stream_receive (fd, bytes, data_size);
+
+	return header;
+
+}
+
+// reads the packets of the cerver until the one of its teardown
+static void stream_wait_teardown (const int fd) {
+
+	PacketHeader header = stream_receive_packet (fd);
+	while ((header.packet_type != PACKET_TYPE_CERVER) || (header.request_type != CERVER_PACKET_TYPE_TEARDOWN)) {
+		header = stream_receive_packet (fd);
+	}
 
 }
 
@@ -395,7 +690,11 @@ static void stream_disconnect (
 
 static void test_stream_disconnect_poll (void) { stream_disconnect (CERVER_HANDLER_TYPE_POLL, false, STREAM_PACKETS); }
 
-static void test_stream_disconnect_threads (void) { stream_disconnect (CERVER_HANDLER_TYPE_THREADS, false, STREAM_PACKETS); }
+static void test_stream_disconnect_threads (void) {
+
+	stream_disconnect (CERVER_HANDLER_TYPE_THREADS, false, STREAM_PACKETS);
+
+}
 
 static void test_stream_disconnect_only_poll (void) { stream_disconnect (CERVER_HANDLER_TYPE_POLL, false, 0); }
 
@@ -420,6 +719,8 @@ static void test_stream_disconnect_many_poll (void) {
 	test_check_unsigned_eq (cerver_set_auth (cerver, STREAM_AUTH_TRIES, app_auth_method), 0, NULL);
 	test_check_unsigned_eq (cerver_set_sessions (cerver, stream_session_id), 0, NULL);
 	stream_event_register (cerver, CERVER_EVENT_CLIENT_NEW_CONNECTION);
+	stream_event_register (cerver, CERVER_EVENT_CLIENT_CLOSE_CONNECTION);
+	stream_event_register (cerver, CERVER_EVENT_CLIENT_DROPPED);
 
 	StreamCerver stream;
 	stream_cerver_start (&stream, cerver, port);
@@ -449,6 +750,1688 @@ static void test_stream_disconnect_many_poll (void) {
 	stream_cerver_stop (&stream);
 
 	test_check_unsigned_eq (stream_app_packets, 0, "a packet behind the disconnect was handled");
+	test_check_unsigned_eq (stream_events[CERVER_EVENT_CLIENT_DISCONNECTED], 1, NULL);
+	test_check_unsigned_eq (stream_events[CERVER_EVENT_CLIENT_CLOSE_CONNECTION], 0, NULL);
+	test_check_unsigned_eq (stream_events[CERVER_EVENT_CLIENT_DROPPED], 0, NULL);
+
+}
+
+static void stream_send_token (const int fd) {
+
+	StreamBuffer token = { { 0 }, 0 };
+	stream_add_token (&token, AUTH_PACKET_TYPE_CLIENT_TOKEN, STREAM_TOKEN);
+	stream_send (fd, &token);
+
+}
+
+static void stream_event_expect (const CerverEventType type, const unsigned int count) {
+
+	test_check_unsigned_eq (
+		test_wait_counter (&stream_events[type], count, TEST_WAIT_SECONDS), count,
+		cerver_event_type_description (type)
+	);
+
+}
+
+// the last connection of the client ends, and a token arrives before the client is deleted
+static void stream_token_ending (const CerverHandlerType handler_type) {
+
+	const u16 port = stream_port++;
+	Cerver *cerver = stream_cerver_create (port, handler_type);
+	test_check_unsigned_eq (cerver_set_auth (cerver, STREAM_AUTH_TRIES, app_auth_method), 0, NULL);
+	test_check_unsigned_eq (cerver_set_sessions (cerver, stream_session_id), 0, NULL);
+	stream_event_register (cerver, CERVER_EVENT_CLIENT_NEW_CONNECTION);
+	stream_event_register (cerver, CERVER_EVENT_CLIENT_DROPPED);
+	test_check_unsigned_eq (
+		cerver_event_register (
+			cerver, CERVER_EVENT_CLIENT_CLOSE_CONNECTION,
+			stream_event_wait, &stream_events[CERVER_EVENT_CLIENT_CLOSE_CONNECTION], NULL, false, false
+		), 0, NULL
+	);
+
+	StreamCerver stream;
+	stream_cerver_start (&stream, cerver, port);
+
+	const int first = stream_connect (port);
+	stream_authenticate (first);
+	stream_event_expect (CERVER_EVENT_CLIENT_CONNECTED, 1);
+
+	const int second = stream_connect (port);
+
+	(void) close (first);
+	stream_event_expect (CERVER_EVENT_CLIENT_CLOSE_CONNECTION, 1);
+
+	// the client has no connections and it is still in the cerver
+	stream_send_token (second);
+	stream_event_expect (CERVER_EVENT_CLIENT_FAILED_AUTH, 1);
+
+	test_counter_add (&stream_gate);
+	stream_event_expect (CERVER_EVENT_CLIENT_DROPPED, 1);
+
+	// the connection of the token can still authenticate
+	stream_authenticate (second);
+	stream_event_expect (CERVER_EVENT_CLIENT_CONNECTED, 2);
+
+	(void) close (second);
+	stream_event_expect (CERVER_EVENT_CLIENT_DROPPED, 2);
+
+	stream_cerver_stop (&stream);
+
+	test_check_unsigned_eq (
+		stream_events[CERVER_EVENT_CLIENT_NEW_CONNECTION], 0, "a client that was ending got a connection"
+	);
+
+}
+
+static void stream_expect_stat (const u64 *stat, const u64 count, const char *message) {
+
+	const double deadline = test_wait_now () + (double) TEST_WAIT_SECONDS;
+	const struct timespec interval = { 0, TEST_WAIT_POLL_NANOSECONDS };
+
+	while ((__atomic_load_n (stat, __ATOMIC_SEQ_CST) != count) && (test_wait_now () < deadline)) {
+		(void) nanosleep (&interval, NULL);
+	}
+
+	test_check (__atomic_load_n (stat, __ATOMIC_SEQ_CST) == count, message);
+
+}
+
+static void stream_expect_clients (const Cerver *cerver, const u64 count) {
+
+	stream_expect_stat (&cerver->stats->current_n_connected_clients, count, "the cerver has other clients");
+
+}
+
+static void stream_event_register_all (Cerver *cerver) {
+
+	stream_event_register (cerver, CERVER_EVENT_CLIENT_NEW_CONNECTION);
+	stream_event_register (cerver, CERVER_EVENT_CLIENT_CLOSE_CONNECTION);
+	stream_event_register (cerver, CERVER_EVENT_CLIENT_DROPPED);
+
+}
+
+static void stream_send_packet (const int fd, const PacketType packet_type, const u32 request_type) {
+
+	StreamBuffer buffer = { { 0 }, 0 };
+	stream_add (&buffer, packet_type, request_type, 0, NULL, 0);
+	stream_send (fd, &buffer);
+
+}
+
+// a connection of the client disconnects it while the handler of the other one has a packet
+static void test_stream_disconnect_busy (void) {
+
+	const u16 port = stream_port++;
+	Cerver *cerver = stream_cerver_create (port, CERVER_HANDLER_TYPE_THREADS);
+	test_check_unsigned_eq (cerver_set_auth (cerver, STREAM_AUTH_TRIES, app_auth_method), 0, NULL);
+	test_check_unsigned_eq (cerver_set_sessions (cerver, stream_session_id), 0, NULL);
+	stream_event_register_all (cerver);
+
+	StreamCerver stream;
+	stream_cerver_start (&stream, cerver, port);
+
+	const int first = stream_connect (port);
+	stream_authenticate (first);
+	stream_event_expect (CERVER_EVENT_CLIENT_CONNECTED, 1);
+
+	const int second = stream_connect (port);
+	stream_send_token (second);
+	stream_event_expect (CERVER_EVENT_CLIENT_NEW_CONNECTION, 1);
+
+	const int third = stream_connect (port);
+
+	// the packet behind the one that waits stays in the socket
+	stream_send_packet (first, PACKET_TYPE_APP, STREAM_REQUEST_WAIT);
+	test_check_unsigned_eq (test_wait_counter (&stream_app_packets, 1, TEST_WAIT_SECONDS), 1, NULL);
+	stream_send_packet (first, PACKET_TYPE_APP, 0);
+
+	stream_send_packet (second, PACKET_TYPE_CLIENT, CLIENT_PACKET_TYPE_DISCONNECT);
+	stream_wait_close (second);
+	stream_event_expect (CERVER_EVENT_CLIENT_DISCONNECTED, 1);
+	stream_expect_clients (cerver, 0);
+
+	// the client that is ending does not get another connection
+	stream_send_token (third);
+	stream_event_expect (CERVER_EVENT_CLIENT_FAILED_AUTH, 1);
+
+	test_counter_add (&stream_gate);
+	stream_wait_close (first);
+
+	(void) close (third);
+
+	stream_cerver_stop (&stream);
+
+	test_check_unsigned_eq (stream_waited, 1, "the client was deleted while a handler used it");
+	test_check_unsigned_eq (stream_app_packets, 1, "a packet behind the disconnect was handled");
+	test_check_unsigned_eq (stream_events[CERVER_EVENT_CLIENT_DISCONNECTED], 1, NULL);
+	test_check_unsigned_eq (stream_events[CERVER_EVENT_CLIENT_CLOSE_CONNECTION], 0, NULL);
+	test_check_unsigned_eq (stream_events[CERVER_EVENT_CLIENT_DROPPED], 0, NULL);
+
+}
+
+// the handler closes the connection of its packet, and the client leaves with it
+static void stream_closed_in_handler (const CerverHandlerType handler_type) {
+
+	const u16 port = stream_port++;
+	Cerver *cerver = stream_cerver_create (port, handler_type);
+	stream_event_register_all (cerver);
+
+	StreamCerver stream;
+	stream_cerver_start (&stream, cerver, port);
+
+	for (unsigned int i = 1; i <= STREAM_ROUNDS; i++) {
+		const int fd = stream_connect (port);
+		stream_event_expect (CERVER_EVENT_CLIENT_CONNECTED, i);
+
+		stream_send_packet (fd, PACKET_TYPE_APP, STREAM_REQUEST_CLOSE);
+		stream_wait_close (fd);
+
+		stream_event_expect (CERVER_EVENT_CLIENT_DROPPED, i);
+		stream_expect_clients (cerver, 0);
+	}
+
+	stream_cerver_stop (&stream);
+
+	test_check_unsigned_eq (stream_events[CERVER_EVENT_CLIENT_CLOSE_CONNECTION], STREAM_ROUNDS, NULL);
+
+}
+
+static void test_stream_closed_in_handler_poll (void) { stream_closed_in_handler (CERVER_HANDLER_TYPE_POLL); }
+
+static void test_stream_closed_in_handler_threads (void) { stream_closed_in_handler (CERVER_HANDLER_TYPE_THREADS); }
+
+// a connection of the client ends the other one, and a new connection arrives before the handler returns
+static void stream_closed_by_other (const CerverHandlerType handler_type, const bool disconnect) {
+
+	const u16 port = stream_port++;
+	Cerver *cerver = stream_cerver_create (port, handler_type);
+	test_check_unsigned_eq (cerver_set_auth (cerver, STREAM_AUTH_TRIES, app_auth_method), 0, NULL);
+	test_check_unsigned_eq (cerver_set_sessions (cerver, stream_session_id), 0, NULL);
+	stream_event_register_all (cerver);
+
+	StreamCerver stream;
+	stream_cerver_start (&stream, cerver, port);
+
+	const int first = stream_connect (port);
+	stream_authenticate (first);
+	stream_event_expect (CERVER_EVENT_CLIENT_CONNECTED, 1);
+
+	const int second = stream_connect (port);
+	stream_send_token (second);
+	stream_event_expect (CERVER_EVENT_CLIENT_NEW_CONNECTION, 1);
+
+	// it takes its own fd before the cerver releases the one of the connection
+	const int third = stream_socket ();
+
+	StreamBuffer buffer = { { 0 }, 0 };
+	stream_add (&buffer, PACKET_TYPE_APP, STREAM_REQUEST_CLOSE_OTHERS, 0, NULL, 0);
+	if (disconnect) stream_add (&buffer, PACKET_TYPE_CLIENT, CLIENT_PACKET_TYPE_DISCONNECT, 0, NULL, 0);
+	stream_send (first, &buffer);
+	stream_wait_end (second);
+
+	// it waits to be accepted while the handler has not returned
+	stream_socket_connect (third, port);
+	test_counter_add (&stream_gate);
+
+	if (disconnect) {
+		stream_wait_close (first);
+		stream_event_expect (CERVER_EVENT_CLIENT_DISCONNECTED, 1);
+	}
+
+	else stream_event_expect (CERVER_EVENT_CLIENT_CLOSE_CONNECTION, 1);
+
+	// the new connection is received, with a client of its own
+	stream_expect_clients (cerver, disconnect ? 0 : 1);
+	stream_authenticate (third);
+	stream_event_expect (CERVER_EVENT_CLIENT_CONNECTED, 2);
+	stream_send_packet (third, PACKET_TYPE_APP, 0);
+	test_check_unsigned_eq (test_wait_counter (&stream_app_packets, 2, TEST_WAIT_SECONDS), 2, NULL);
+
+	if (!disconnect) (void) close (first);
+	(void) close (second);
+	(void) close (third);
+	stream_expect_clients (cerver, 0);
+	stream_expect_stat (
+		&cerver->stats->current_active_client_connections, 0, "a place in the poll was not released"
+	);
+
+	stream_cerver_stop (&stream);
+
+	test_check_unsigned_eq (stream_events[CERVER_EVENT_CLIENT_DISCONNECTED], disconnect ? 1 : 0, NULL);
+	test_check_unsigned_eq (stream_events[CERVER_EVENT_CLIENT_DROPPED], disconnect ? 1 : 2, NULL);
+
+	// with its own thread, the one that was asked to end can be removed before the client disconnects
+	const unsigned int closed = stream_events[CERVER_EVENT_CLIENT_CLOSE_CONNECTION];
+	if (disconnect && (handler_type == CERVER_HANDLER_TYPE_THREADS)) test_check ((closed == 1) || (closed == 2), NULL);
+	else test_check_unsigned_eq (closed, disconnect ? 1 : 3, NULL);
+
+}
+
+static void test_stream_closed_by_other (void) { stream_closed_by_other (CERVER_HANDLER_TYPE_POLL, false); }
+
+static void test_stream_closed_by_other_disconnect (void) {
+
+	stream_closed_by_other (CERVER_HANDLER_TYPE_POLL, true);
+
+}
+
+static void test_stream_closed_by_other_threads (void) {
+
+	stream_closed_by_other (CERVER_HANDLER_TYPE_THREADS, false);
+	stream_closed_by_other (CERVER_HANDLER_TYPE_THREADS, true);
+
+}
+
+static void test_stream_token_ending_poll (void) { stream_token_ending (CERVER_HANDLER_TYPE_POLL); }
+
+static void test_stream_token_ending_threads (void) { stream_token_ending (CERVER_HANDLER_TYPE_THREADS); }
+
+static Cerver *stream_auth_cerver_create (const u16 port, const CerverHandlerType handler_type) {
+
+	Cerver *cerver = stream_cerver_create (port, handler_type);
+	test_check_unsigned_eq (cerver_set_auth (cerver, STREAM_AUTH_TRIES, app_auth_method), 0, NULL);
+	test_check_unsigned_eq (cerver_set_sessions (cerver, stream_session_id), 0, NULL);
+	stream_event_register_all (cerver);
+
+	return cerver;
+
+}
+
+static void stream_expect_in_order (const unsigned int count) {
+
+	test_check_unsigned_eq (
+		test_wait_counter (&stream_in_order, count, TEST_WAIT_SECONDS), count,
+		"the packets behind the authentication were not handled in order"
+	);
+
+}
+
+// the packets come in the same buffer as the authentication, and the last one is sent in two parts
+static void stream_auth_behind (const CerverHandlerType handler_type, const bool token) {
+
+	const u16 port = stream_port++;
+	Cerver *cerver = stream_auth_cerver_create (port, handler_type);
+
+	StreamCerver stream;
+	stream_cerver_start (&stream, cerver, port);
+
+	const int first = stream_connect (port);
+	if (token) {
+		stream_authenticate (first);
+		stream_event_expect (CERVER_EVENT_CLIENT_CONNECTED, 1);
+	}
+
+	const int fd = token ? stream_connect (port) : first;
+
+	StreamBuffer buffer = { { 0 }, 0 };
+	if (token) stream_add_token (&buffer, AUTH_PACKET_TYPE_CLIENT_TOKEN, STREAM_TOKEN);
+	else stream_add_auth (&buffer, AUTH_PACKET_TYPE_CLIENT_AUTH);
+
+	stream_add_app (&buffer, STREAM_PACKETS);
+
+	StreamBuffer rest = { { 0 }, STREAM_SPLIT_SIZE };
+	buffer.length -= STREAM_SPLIT_SIZE;
+	(void) memcpy (rest.bytes, buffer.bytes + buffer.length, STREAM_SPLIT_SIZE);
+
+	stream_send (fd, &buffer);
+	stream_expect_in_order (STREAM_PACKETS - 1);
+
+	stream_send (fd, &rest);
+	stream_expect_in_order (STREAM_PACKETS);
+
+	(void) close (fd);
+	if (token) (void) close (first);
+
+	stream_event_expect (CERVER_EVENT_CLIENT_DROPPED, 1);
+
+	stream_cerver_stop (&stream);
+
+	test_check_unsigned_eq (stream_events[CERVER_EVENT_ON_HOLD_DROPPED], 0, NULL);
+
+}
+
+static void test_stream_auth_behind_poll (void) { stream_auth_behind (CERVER_HANDLER_TYPE_POLL, false); }
+
+static void test_stream_auth_behind_threads (void) { stream_auth_behind (CERVER_HANDLER_TYPE_THREADS, false); }
+
+static void test_stream_token_behind_poll (void) { stream_auth_behind (CERVER_HANDLER_TYPE_POLL, true); }
+
+static void test_stream_token_behind_threads (void) { stream_auth_behind (CERVER_HANDLER_TYPE_THREADS, true); }
+
+// a big packet and others come behind the authentication, that is received in buffers of the size
+static void stream_auth_buffer (const CerverHandlerType handler_type, const size_t hold_size) {
+
+	const u16 port = stream_port++;
+	Cerver *cerver = stream_auth_cerver_create (port, handler_type);
+	cerver_set_on_hold_receive_buffer_size (cerver, hold_size);
+
+	StreamCerver stream;
+	stream_cerver_start (&stream, cerver, port);
+
+	StreamBuffer buffer = { { 0 }, 0 };
+	stream_add_auth (&buffer, AUTH_PACKET_TYPE_CLIENT_AUTH);
+	const size_t auth_size = buffer.length;
+
+	stream_add_big (&buffer, 0);
+	for (u32 i = 1; i < STREAM_PACKETS; i++) stream_add (&buffer, PACKET_TYPE_APP, i, 0, NULL, 0);
+
+	const int fd = stream_connect (port);
+	stream_send (fd, &buffer);
+	stream_expect_in_order (STREAM_PACKETS);
+	test_check_unsigned_eq (
+		__atomic_load_n (&stream_big_packets, __ATOMIC_SEQ_CST), 1, "the big packet did not have its bytes"
+	);
+
+	// the on hold thread leaves in the socket all that is behind the authentication
+	test_check_unsigned_eq (CERVER_STATS_GET (cerver->stats->on_hold_bytes_received), auth_size, NULL);
+	test_check (
+		CERVER_STATS_GET (cerver->stats->on_hold_receives_done) >= (auth_size / hold_size),
+		"the authentication was received in a bigger buffer"
+	);
+
+	(void) close (fd);
+	stream_event_expect (CERVER_EVENT_CLIENT_DROPPED, 1);
+
+	stream_cerver_stop (&stream);
+
+	test_check_unsigned_eq (stream_app_packets, STREAM_PACKETS, "a packet was handled twice");
+	test_check_unsigned_eq (stream_events[CERVER_EVENT_CLIENT_CONNECTED], 1, NULL);
+	test_check_unsigned_eq (stream_events[CERVER_EVENT_CLIENT_FAILED_AUTH], 0, NULL);
+	test_check_unsigned_eq (stream_events[CERVER_EVENT_ON_HOLD_DROPPED], 0, NULL);
+
+}
+
+static void test_stream_auth_behind_big_poll (void) { stream_auth_buffer (CERVER_HANDLER_TYPE_POLL, STREAM_HOLD_SIZE); }
+
+static void test_stream_auth_behind_big_threads (void) {
+
+	stream_auth_buffer (CERVER_HANDLER_TYPE_THREADS, STREAM_HOLD_SIZE);
+
+}
+
+static void test_stream_auth_big_poll (void) { stream_auth_buffer (CERVER_HANDLER_TYPE_POLL, STREAM_HOLD_SMALL_SIZE); }
+
+static void test_stream_auth_big_threads (void) {
+
+	stream_auth_buffer (CERVER_HANDLER_TYPE_THREADS, STREAM_HOLD_SMALL_SIZE);
+
+}
+
+// the application does not accept a client that authenticated
+static void *stream_event_client_drop (void *event_data_ptr) {
+
+	CerverEventData *event_data = (CerverEventData *) event_data_ptr;
+
+	client_drop ((Cerver *) event_data->cerver, (Client *) event_data->client);
+
+	cerver_event_data_delete (event_data);
+
+	return NULL;
+
+}
+
+static void *stream_event_connection_drop_count (void *event_data_ptr) {
+
+	CerverEventData *event_data = (CerverEventData *) event_data_ptr;
+
+	test_check_unsigned_eq (
+		client_connection_drop (
+			(Cerver *) event_data->cerver, (Client *) event_data->client, (Connection *) event_data->connection
+		), 0, NULL
+	);
+
+	cerver_event_data_delete (event_data);
+	test_counter_add (&stream_gate);
+
+	return NULL;
+
+}
+
+static void *stream_event_client_drop_count (void *event_data_ptr) {
+
+	(void) stream_event_client_drop (event_data_ptr);
+	test_counter_add (&stream_gate);
+
+	return NULL;
+
+}
+
+static void *stream_event_connection_end (void *event_data_ptr) {
+
+	CerverEventData *event_data = (CerverEventData *) event_data_ptr;
+
+	connection_end ((Connection *) event_data->connection);
+
+	cerver_event_data_delete (event_data);
+
+	return NULL;
+
+}
+
+static void *stream_event_end_drop (void *event_data_ptr) {
+
+	CerverEventData *event_data = (CerverEventData *) event_data_ptr;
+
+	connection_end ((Connection *) event_data->connection);
+	client_drop ((Cerver *) event_data->cerver, (Client *) event_data->client);
+
+	cerver_event_data_delete (event_data);
+
+	return NULL;
+
+}
+
+typedef struct StreamTake {
+
+	// the connections whose events ran, the second one is taken
+	unsigned int events;
+
+	// the next connection comes while the action has not returned
+	bool early;
+
+	// the action also drops the client, that has no more connections
+	bool drop;
+
+	// the connection is deleted after the action, not by it
+	bool keep;
+	Connection *kept;
+
+	// the sockets that connect after it, in order; without the first one it is -1
+	int spare;
+	int next;
+	u16 port;
+
+	// the fds of the connection that was taken and of the one that came after it
+	i32 taken_fd;
+	i32 next_fd;
+
+} StreamTake;
+
+static void stream_take_next (const Cerver *cerver, const StreamTake *take) {
+
+	// an accept () that waits already has the fd of its connection, the one after it has the fd that was released
+	if (take->spare > -1) {
+		stream_socket_connect (take->spare, take->port);
+		stream_expect_stat (&cerver->stats->current_n_hold_connections, 1, "the spare connection was not accepted");
+	}
+
+	stream_socket_connect (take->next, take->port);
+
+}
+
+// the connection is of the application from here: when the action deletes it, its fd is free before it returns
+static void stream_take (const CerverEventData *event_data, StreamTake *take) {
+
+	Cerver *cerver = (Cerver *) event_data->cerver;
+	Client *client = (Client *) event_data->client;
+	Connection *connection = (Connection *) event_data->connection;
+	take->taken_fd = connection->socket->sock_fd;
+
+	test_check_unsigned_eq (client_connection_remove (client, connection), 0, NULL);
+	if (take->drop) client_drop (cerver, client);
+
+	if (take->keep) take->kept = connection;
+	else connection_delete (connection);
+
+	if (take->early) {
+		stream_take_next (cerver, take);
+		stream_expect_stat (
+			&cerver->stats->current_n_hold_connections, (take->spare > -1) ? 2 : 1,
+			"the connection with the same fd was not accepted"
+		);
+	}
+
+}
+
+static void *stream_event_take (void *event_data_ptr) {
+
+	CerverEventData *event_data = (CerverEventData *) event_data_ptr;
+	StreamTake *take = (StreamTake *) event_data->action_args;
+
+	const unsigned int count = __atomic_load_n (&take->events, __ATOMIC_SEQ_CST);
+	if (count == 1) stream_take (event_data, take);
+	else if (count == 2) take->next_fd = event_data->connection->socket->sock_fd;
+
+	test_counter_add (&take->events);
+	cerver_event_data_delete (event_data);
+
+	return NULL;
+
+}
+
+static void stream_check_answer (const int fd) {
+
+	stream_send_packet (fd, PACKET_TYPE_TEST, 0);
+
+	PacketHeader header = stream_receive_packet (fd);
+	while (header.packet_type != PACKET_TYPE_TEST) header = stream_receive_packet (fd);
+
+}
+
+static void stream_take_expect (const StreamTake *take, const unsigned int count) {
+
+	test_check_unsigned_eq (
+		test_wait_counter (&take->events, count, TEST_WAIT_SECONDS), count, "the connection was not accepted"
+	);
+
+}
+
+// the application takes a connection out of its client in the event of the connection, and deletes it:
+// the next one with its fd is accepted and answered, and the one of another client keeps its place
+static void stream_event_takes (
+	const CerverHandlerType handler_type, const bool auth, const bool early, const bool drop
+) {
+
+	const u16 port = stream_port++;
+	Cerver *cerver = auth ?
+		stream_auth_cerver_create (port, handler_type) : stream_cerver_create (port, handler_type);
+
+	const bool keep = drop && auth && !early;
+	StreamTake take = { 0, early, drop, keep, NULL, -1, -1, port, -1, -1 };
+	const CerverEventType type = auth ? CERVER_EVENT_CLIENT_SUCCESS_AUTH : CERVER_EVENT_CLIENT_CONNECTED;
+	test_check_unsigned_eq (
+		cerver_event_register (cerver, type, stream_event_take, &take, NULL, false, false), 0, NULL
+	);
+
+	StreamCerver stream;
+	stream_cerver_start (&stream, cerver, port);
+
+	const int other = stream_connect (port);
+	if (auth) stream_authenticate (other);
+	stream_take_expect (&take, 1);
+	stream_check_answer (other);
+
+	// the sockets of the clients have their fds before the cerver releases one
+	const bool waits = auth && (handler_type == CERVER_HANDLER_TYPE_THREADS);
+	take.spare = waits ? stream_socket () : -1;
+	take.next = stream_socket ();
+
+	const int taken = stream_connect (port);
+	if (auth) stream_authenticate (taken);
+	stream_take_expect (&take, 2);
+
+	if (keep) connection_delete (take.kept);
+	stream_wait_end (taken);
+
+	if (!early) stream_take_next (cerver, &take);
+	if (auth) stream_authenticate (take.next);
+	stream_check_answer (take.next);
+	stream_take_expect (&take, 3);
+	test_check_int_eq (take.next_fd, take.taken_fd, "the new connection does not have the same fd");
+
+	stream_check_answer (other);
+
+	// a place that was released twice, or one that was not, changes the counts
+	stream_expect_clients (cerver, 2);
+	if (handler_type == CERVER_HANDLER_TYPE_POLL) {
+		stream_expect_stat (
+			&cerver->stats->current_active_client_connections, 2, "the places of the poll are not the ones in use"
+		);
+	}
+	test_check_unsigned_eq (htab_size (cerver->client_sock_fd_map), 2, "the map has other connections");
+
+	(void) close (taken);
+	(void) close (take.next);
+	(void) close (other);
+	if (waits) (void) close (take.spare);
+	stream_expect_clients (cerver, 0);
+	stream_expect_stat (
+		&cerver->stats->current_active_client_connections, 0, "a place in the poll was not released"
+	);
+
+	stream_cerver_stop (&stream);
+
+}
+
+// how the other connection of the client ends, against the action that takes the new one
+typedef enum StreamOther {
+
+	STREAM_OTHER_CLOSES,
+	STREAM_OTHER_DISCONNECTS,
+	STREAM_OTHER_DROPPED
+
+} StreamOther;
+
+typedef struct StreamNewTake {
+
+	StreamOther other;
+
+	// the other connection ends before the new one is taken
+	bool before;
+
+	unsigned int entered;
+	unsigned int taken;
+	unsigned int deleted;
+
+	unsigned int take_gate;
+	unsigned int return_gate;
+
+} StreamNewTake;
+
+static StreamNewTake stream_new_take;
+
+static void stream_new_take_delete (void *data) {
+
+	(void) data;
+
+	test_counter_add (&stream_new_take.deleted);
+
+}
+
+static void *stream_event_new_take (void *event_data_ptr) {
+
+	CerverEventData *event_data = (CerverEventData *) event_data_ptr;
+	Client *client = (Client *) event_data->client;
+	Connection *connection = (Connection *) event_data->connection;
+
+	client_set_data (client, &stream_new_take, stream_new_take_delete);
+	test_counter_add (&stream_new_take.entered);
+	(void) test_wait_counter (&stream_new_take.take_gate, 1, TEST_WAIT_SECONDS);
+
+	test_check_unsigned_eq (client_connection_remove (client, connection), 0, NULL);
+	connection_delete (connection);
+	if (stream_new_take.other == STREAM_OTHER_DROPPED) client_drop ((Cerver *) event_data->cerver, client);
+
+	test_counter_add (&stream_new_take.taken);
+	(void) test_wait_counter (&stream_new_take.return_gate, 1, TEST_WAIT_SECONDS);
+
+	cerver_event_data_delete (event_data);
+
+	return NULL;
+
+}
+
+static void stream_new_take_wait (const unsigned int *counter, const char *message) {
+
+	test_check_unsigned_eq (test_wait_counter (counter, 1, TEST_WAIT_SECONDS), 1, message);
+
+}
+
+static void stream_other_end (const int fd) {
+
+	if (stream_new_take.other == STREAM_OTHER_CLOSES) {
+		(void) close (fd);
+		stream_event_expect (CERVER_EVENT_CLIENT_CLOSE_CONNECTION, 1);
+	}
+
+	else {
+		if (stream_new_take.other == STREAM_OTHER_DISCONNECTS) {
+			stream_send_packet (fd, PACKET_TYPE_CLIENT, CLIENT_PACKET_TYPE_DISCONNECT);
+		}
+
+		stream_wait_end (fd);
+		(void) close (fd);
+	}
+
+}
+
+// the action takes the second connection of a client while the first one ends in its own thread:
+// the client is deleted once, after the action, and the cerver keeps nothing of it
+static void stream_new_takes (const CerverHandlerType handler_type, const StreamOther other, const bool before) {
+
+	(void) memset (&stream_new_take, 0, sizeof (StreamNewTake));
+	stream_new_take.other = other;
+	stream_new_take.before = before;
+
+	const u16 port = stream_port++;
+	Cerver *cerver = stream_auth_cerver_create (port, handler_type);
+	(void) cerver_event_unregister (cerver, CERVER_EVENT_CLIENT_NEW_CONNECTION);
+	test_check_unsigned_eq (cerver_event_register (
+		cerver, CERVER_EVENT_CLIENT_NEW_CONNECTION, stream_event_new_take, NULL, NULL, false, false
+	), 0, NULL);
+
+	StreamCerver stream;
+	stream_cerver_start (&stream, cerver, port);
+
+	const int first = stream_connect (port);
+	stream_authenticate (first);
+	stream_event_expect (CERVER_EVENT_CLIENT_CONNECTED, 1);
+
+	const int second = stream_connect (port);
+	stream_send_token (second);
+	stream_new_take_wait (&stream_new_take.entered, "the new connection was not accepted");
+
+	if (before) stream_other_end (first);
+	test_counter_add (&stream_new_take.take_gate);
+	stream_new_take_wait (&stream_new_take.taken, "the new connection was not taken");
+	if (!before) stream_other_end (first);
+
+	test_check_unsigned_eq (
+		__atomic_load_n (&stream_new_take.deleted, __ATOMIC_SEQ_CST), 0, "the client was deleted in its event"
+	);
+
+	test_counter_add (&stream_new_take.return_gate);
+	stream_new_take_wait (&stream_new_take.deleted, "the client was not deleted");
+	stream_wait_end (second);
+	(void) close (second);
+
+	stream_expect_clients (cerver, 0);
+	test_check_unsigned_eq (htab_size (cerver->client_sock_fd_map), 0, "the map has a connection that ended");
+
+	// the thread that ran the event, and the fds of the connections, are for the next client
+	const int last = stream_connect (port);
+	stream_authenticate (last);
+	stream_event_expect (CERVER_EVENT_CLIENT_CONNECTED, 2);
+	stream_check_answer (last);
+
+	(void) close (last);
+	stream_expect_clients (cerver, 0);
+	stream_expect_stat (
+		&cerver->stats->current_active_client_connections, 0, "a place in the poll was not released"
+	);
+
+	stream_cerver_stop (&stream);
+
+	test_check_unsigned_eq (stream_new_take.deleted, 1, "the client was not deleted once");
+
+}
+
+// nothing else is done with a connection that an event ended, and the next one with its fd is accepted
+static void stream_event_ends (const CerverHandlerType handler_type, const bool auth, Work action) {
+
+	const u16 port = stream_port++;
+	Cerver *cerver = auth ?
+		stream_auth_cerver_create (port, handler_type) : stream_cerver_create (port, handler_type);
+
+	const CerverEventType type = auth ? CERVER_EVENT_CLIENT_SUCCESS_AUTH : CERVER_EVENT_CLIENT_CONNECTED;
+	test_check_unsigned_eq (cerver_event_register (cerver, type, action, NULL, NULL, false, false), 0, NULL);
+
+	StreamCerver stream;
+	stream_cerver_start (&stream, cerver, port);
+
+	for (unsigned int i = 0; i < STREAM_ROUNDS; i++) {
+		const int fd = stream_connect (port);
+		if (auth) stream_authenticate (fd);
+
+		stream_wait_close (fd);
+		stream_expect_clients (cerver, 0);
+	}
+
+	stream_expect_stat (
+		&cerver->stats->current_active_client_connections, 0, "a place in the poll was not released"
+	);
+
+	stream_event_register (cerver, type);
+	const int last = stream_connect (port);
+	if (auth) stream_authenticate (last);
+	stream_event_expect (CERVER_EVENT_CLIENT_CONNECTED, 1);
+
+	stream_send_packet (last, PACKET_TYPE_APP, 0);
+	stream_expect_in_order (1);
+	(void) close (last);
+
+	stream_cerver_stop (&stream);
+
+	test_check_unsigned_eq (stream_events[CERVER_EVENT_CLIENT_CONNECTED], 1, "a client that ended was connected");
+
+}
+
+// the methods of the application that run before a client has the connection
+typedef enum StreamEnd {
+
+	STREAM_END_HOLD,
+	STREAM_END_METHOD_ACCEPTS,
+	STREAM_END_METHOD_REJECTS,
+	STREAM_END_FAILED
+
+} StreamEnd;
+
+static u8 stream_reject (void *auth_ptr) {
+
+	(void) auth_ptr;
+
+	return 1;
+
+}
+
+static u8 stream_end_accepts (void *auth_ptr) {
+
+	connection_end (((AuthMethod *) auth_ptr)->packet->connection);
+
+	return 0;
+
+}
+
+static u8 stream_end_rejects (void *auth_ptr) {
+
+	(void) stream_end_accepts (auth_ptr);
+
+	return 1;
+
+}
+
+// a connection that is ended while it is on hold leaves the cerver, and the next one with its fd is on hold
+static void stream_hold_ends (const StreamEnd end) {
+
+	const u16 port = stream_port++;
+	Cerver *cerver = stream_auth_cerver_create (port, CERVER_HANDLER_TYPE_POLL);
+
+	if (end == STREAM_END_METHOD_ACCEPTS) (void) cerver_set_auth (cerver, STREAM_AUTH_TRIES, stream_end_accepts);
+	else if (end == STREAM_END_METHOD_REJECTS) (void) cerver_set_auth (cerver, STREAM_AUTH_TRIES, stream_end_rejects);
+	else {
+		const CerverEventType type = (end == STREAM_END_HOLD) ?
+			CERVER_EVENT_ON_HOLD_CONNECTED : CERVER_EVENT_CLIENT_FAILED_AUTH;
+		test_check_unsigned_eq (
+			cerver_event_register (cerver, type, stream_event_connection_end, NULL, NULL, false, false), 0, NULL
+		);
+
+		if (end == STREAM_END_FAILED) (void) cerver_set_auth (cerver, STREAM_AUTH_TRIES, stream_reject);
+	}
+
+	StreamCerver stream;
+	stream_cerver_start (&stream, cerver, port);
+
+	for (unsigned int i = 0; i < STREAM_ROUNDS; i++) {
+		const int fd = stream_connect (port);
+		if (end != STREAM_END_HOLD) stream_authenticate (fd);
+
+		stream_wait_close (fd);
+		stream_expect_stat (
+			&cerver->stats->current_n_hold_connections, 0, "a connection on hold was not removed"
+		);
+		stream_expect_clients (cerver, 0);
+	}
+
+	stream_expect_stat (
+		&cerver->stats->current_active_client_connections, 0, "a place in the poll was not released"
+	);
+
+	stream_cerver_stop (&stream);
+
+	test_check_unsigned_eq (stream_events[CERVER_EVENT_CLIENT_CONNECTED], 0, "a client that ended was connected");
+
+}
+
+static void test_stream_hold_end (void) { stream_hold_ends (STREAM_END_HOLD); }
+
+static void test_stream_method_end_accepts (void) { stream_hold_ends (STREAM_END_METHOD_ACCEPTS); }
+
+static void test_stream_method_end_rejects (void) { stream_hold_ends (STREAM_END_METHOD_REJECTS); }
+
+static void test_stream_failed_end (void) { stream_hold_ends (STREAM_END_FAILED); }
+
+// an event with its own thread ends the connection that another thread receives from
+static void stream_event_thread_end (const CerverHandlerType handler_type, const bool auth) {
+
+	const u16 port = stream_port++;
+	Cerver *cerver = auth ?
+		stream_auth_cerver_create (port, handler_type) : stream_cerver_create (port, handler_type);
+	test_check_unsigned_eq (cerver_event_register (
+		cerver, CERVER_EVENT_CLIENT_CONNECTED, stream_event_connection_end, NULL, NULL, true, false
+	), 0, NULL);
+
+	StreamCerver stream;
+	stream_cerver_start (&stream, cerver, port);
+
+	for (unsigned int i = 0; i < STREAM_ROUNDS; i++) {
+		const int fd = stream_connect (port);
+		if (auth) stream_authenticate (fd);
+
+		stream_wait_close (fd);
+		stream_expect_clients (cerver, 0);
+	}
+
+	stream_expect_stat (
+		&cerver->stats->current_active_client_connections, 0, "a place in the poll was not released"
+	);
+
+	stream_cerver_stop (&stream);
+
+}
+
+static void test_stream_event_thread_end_poll (void) {
+
+	stream_event_thread_end (CERVER_HANDLER_TYPE_POLL, false);
+	stream_event_thread_end (CERVER_HANDLER_TYPE_POLL, true);
+
+}
+
+static void test_stream_event_thread_end_threads (void) {
+
+	stream_event_thread_end (CERVER_HANDLER_TYPE_THREADS, false);
+	stream_event_thread_end (CERVER_HANDLER_TYPE_THREADS, true);
+
+}
+
+static unsigned int stream_open_fds (void) {
+
+	unsigned int count = 0;
+
+	DIR *directory = opendir (STREAM_FD_DIRECTORY);
+	test_check_ptr (directory);
+	while (readdir (directory)) count += 1;
+	(void) closedir (directory);
+
+	return count;
+
+}
+
+static Connection *stream_kept = NULL;
+
+static void *stream_event_connection_keep (void *event_data_ptr) {
+
+	CerverEventData *event_data = (CerverEventData *) event_data_ptr;
+
+	__atomic_store_n (&stream_kept, (Connection *) event_data->connection, __ATOMIC_RELEASE);
+	test_counter_add (&stream_gate);
+
+	cerver_event_data_delete (event_data);
+
+	return NULL;
+
+}
+
+// a connection that is ended after its cerver stopped is closed by the teardown
+static unsigned int stream_stopped_end (const CerverEventType type, const bool drop) {
+
+	const u16 port = stream_port++;
+	Cerver *cerver = (type == CERVER_EVENT_ON_HOLD_CONNECTED) ?
+		stream_auth_cerver_create (port, CERVER_HANDLER_TYPE_POLL) :
+		stream_cerver_create (port, CERVER_HANDLER_TYPE_POLL);
+	test_check_unsigned_eq (
+		cerver_event_register (cerver, type, stream_event_connection_keep, NULL, NULL, false, false), 0, NULL
+	);
+
+	StreamCerver stream;
+	stream_cerver_start (&stream, cerver, port);
+
+	const unsigned int kept = stream_gate + 1;
+	const int fd = stream_connect (port);
+	test_check_unsigned_eq (test_wait_counter (&stream_gate, kept, TEST_WAIT_SECONDS), kept, NULL);
+
+	stream_cerver_join (&stream);
+	Connection *connection = __atomic_load_n (&stream_kept, __ATOMIC_ACQUIRE);
+	if (drop) client_drop (cerver, connection->client);
+	else connection_end (connection);
+	stream_wait_close (fd);
+
+	test_check_unsigned_eq (cerver_teardown (cerver), 0, NULL);
+
+	return stream_open_fds ();
+
+}
+
+static void test_stream_stopped_end (void) {
+
+	// the first cerver opens what the library keeps for the whole process
+	const unsigned int opened = stream_stopped_end (CERVER_EVENT_CLIENT_CONNECTED, false);
+
+	for (unsigned int i = 0; i < STREAM_ROUNDS; i++) {
+		test_check_unsigned_eq (
+			stream_stopped_end (CERVER_EVENT_CLIENT_CONNECTED, false), opened, "a fd is still open"
+		);
+		test_check_unsigned_eq (
+			stream_stopped_end (CERVER_EVENT_CLIENT_CONNECTED, true), opened, "a fd is still open"
+		);
+		test_check_unsigned_eq (
+			stream_stopped_end (CERVER_EVENT_ON_HOLD_CONNECTED, false), opened, "a fd is still open"
+		);
+	}
+
+}
+
+// another thread drops the clients while their packets are received
+static void stream_drop_receiving (const CerverHandlerType handler_type, Work action) {
+
+	const u16 port = stream_port++;
+	Cerver *cerver = stream_cerver_create (port, handler_type);
+	test_check_unsigned_eq (cerver_event_register (
+		cerver, CERVER_EVENT_CLIENT_CONNECTED, action, NULL, NULL, true, false
+	), 0, NULL);
+
+	StreamCerver stream;
+	stream_cerver_start (&stream, cerver, port);
+
+	for (unsigned int i = 0; i < STREAM_DROP_ROUNDS; i++) {
+		const unsigned int dropped = stream_gate + 1;
+		const int fd = stream_connect (port);
+
+		Packet *packet = packet_create_request (PACKET_TYPE_APP, 0);
+		test_check_unsigned_eq (packet_generate (packet), 0, NULL);
+
+		ssize_t sent = 1;
+		for (unsigned int n = 0; (n < STREAM_DROP_PACKETS) && (sent > 0); n++) {
+			sent = send (fd, packet->packet, packet->packet_size, MSG_NOSIGNAL);
+		}
+
+		packet_delete (packet);
+
+		// the client is in the cerver until it is dropped
+		test_check_unsigned_eq (test_wait_counter (&stream_gate, dropped, TEST_WAIT_SECONDS), dropped, NULL);
+		(void) close (fd);
+	}
+
+	stream_expect_clients (cerver, 0);
+	stream_expect_stat (
+		&cerver->stats->current_active_client_connections, 0, "a place in the poll was not released"
+	);
+
+	stream_cerver_stop (&stream);
+
+}
+
+static void test_stream_drop_receiving_poll (void) {
+
+	stream_drop_receiving (CERVER_HANDLER_TYPE_POLL, stream_event_client_drop_count);
+
+}
+
+static void test_stream_drop_receiving_threads (void) {
+
+	stream_drop_receiving (CERVER_HANDLER_TYPE_THREADS, stream_event_client_drop_count);
+
+}
+
+static void test_stream_drop_connection_poll (void) {
+
+	stream_drop_receiving (CERVER_HANDLER_TYPE_POLL, stream_event_connection_drop_count);
+
+}
+
+static void test_stream_drop_connection_threads (void) {
+
+	stream_drop_receiving (CERVER_HANDLER_TYPE_THREADS, stream_event_connection_drop_count);
+
+}
+
+// the handlers of the two connections of a client drop it, at the same time when each one has its thread
+static void stream_handler_drop (const CerverHandlerType handler_type) {
+
+	const u16 port = stream_port++;
+	Cerver *cerver = stream_auth_cerver_create (port, handler_type);
+
+	StreamCerver stream;
+	stream_cerver_start (&stream, cerver, port);
+
+	const int first = stream_connect (port);
+	stream_authenticate (first);
+	stream_event_expect (CERVER_EVENT_CLIENT_CONNECTED, 1);
+
+	const int second = stream_connect (port);
+	stream_send_token (second);
+	stream_event_expect (CERVER_EVENT_CLIENT_NEW_CONNECTION, 1);
+
+	stream_send_packet (first, PACKET_TYPE_APP, STREAM_REQUEST_DROP);
+	stream_send_packet (second, PACKET_TYPE_APP, STREAM_REQUEST_DROP);
+
+	const unsigned int handlers = (handler_type == CERVER_HANDLER_TYPE_THREADS) ? 2 : 1;
+	test_check_unsigned_eq (test_wait_counter (&stream_app_packets, handlers, TEST_WAIT_SECONDS), handlers, NULL);
+	test_counter_add (&stream_gate);
+
+	stream_wait_close (first);
+	stream_wait_close (second);
+	stream_expect_clients (cerver, 0);
+	stream_expect_stat (
+		&cerver->stats->current_active_client_connections, 0, "a place in the poll was not released"
+	);
+
+	stream_cerver_stop (&stream);
+
+	test_check_unsigned_eq (stream_waited, handlers, NULL);
+
+}
+
+static void test_stream_handler_drop_poll (void) { stream_handler_drop (CERVER_HANDLER_TYPE_POLL); }
+
+static void test_stream_handler_drop_threads (void) { stream_handler_drop (CERVER_HANDLER_TYPE_THREADS); }
+
+static void stream_handler_drop_own (const CerverHandlerType handler_type) {
+
+	const u16 port = stream_port++;
+	Cerver *cerver = stream_cerver_create (port, handler_type);
+	stream_event_register_all (cerver);
+
+	StreamCerver stream;
+	stream_cerver_start (&stream, cerver, port);
+
+	for (unsigned int i = 1; i <= STREAM_ROUNDS; i++) {
+		const int fd = stream_connect (port);
+		stream_send_packet (fd, PACKET_TYPE_APP, STREAM_REQUEST_DROP_OWN);
+		stream_wait_close (fd);
+		stream_event_expect (CERVER_EVENT_CLIENT_DROPPED, i);
+	}
+
+	stream_expect_clients (cerver, 0);
+	stream_cerver_stop (&stream);
+
+	test_check_unsigned_eq (stream_app_packets, STREAM_ROUNDS, NULL);
+	test_check_unsigned_eq (stream_waited, STREAM_ROUNDS, NULL);
+
+}
+
+static void test_stream_handler_drop_own_poll (void) { stream_handler_drop_own (CERVER_HANDLER_TYPE_POLL); }
+
+static void test_stream_handler_drop_own_threads (void) { stream_handler_drop_own (CERVER_HANDLER_TYPE_THREADS); }
+
+static void stream_hold_receives (const Cerver *cerver, const u64 count) {
+
+	stream_expect_stat (&cerver->stats->on_hold_receives_done, count, "the on hold thread did not receive the bytes");
+
+}
+
+// the header and the data of a packet are received apart, and a packet can be only its header
+static void test_stream_hold_split (void) {
+
+	const u16 port = stream_port++;
+	Cerver *cerver = stream_auth_cerver_create (port, CERVER_HANDLER_TYPE_POLL);
+
+	StreamCerver stream;
+	stream_cerver_start (&stream, cerver, port);
+
+	const int fd = stream_connect (port);
+
+	// without credentials it is a bad packet, and the connection stays on hold
+	StreamBuffer empty = { { 0 }, 0 };
+	stream_add (&empty, PACKET_TYPE_AUTH, AUTH_PACKET_TYPE_CLIENT_AUTH, 0, NULL, 0);
+	stream_send (fd, &empty);
+	stream_hold_receives (cerver, 1);
+
+	StreamBuffer credentials = { { 0 }, 0 };
+	stream_add_auth (&credentials, AUTH_PACKET_TYPE_CLIENT_AUTH);
+	const size_t length = credentials.length - PACKET_HEADER_SIZE;
+
+	test_check_int_eq (
+		(int) send (fd, credentials.bytes, PACKET_HEADER_SIZE, MSG_NOSIGNAL), (int) PACKET_HEADER_SIZE, NULL
+	);
+	stream_hold_receives (cerver, 2);
+
+	test_check_int_eq (
+		(int) send (fd, credentials.bytes + PACKET_HEADER_SIZE, length, MSG_NOSIGNAL), (int) length, NULL
+	);
+	stream_event_expect (CERVER_EVENT_CLIENT_CONNECTED, 1);
+	stream_hold_receives (cerver, 3);
+
+	stream_send_packet (fd, PACKET_TYPE_APP, 0);
+	test_check_unsigned_eq (test_wait_counter (&stream_app_packets, 1, TEST_WAIT_SECONDS), 1, NULL);
+
+	(void) close (fd);
+	stream_expect_clients (cerver, 0);
+	stream_cerver_stop (&stream);
+
+}
+
+// a corrupted header before the authentication ends the connection, also with the resync
+static void test_stream_hold_resync (void) {
+
+	const u16 port = stream_port++;
+	Cerver *cerver = stream_auth_cerver_create (port, CERVER_HANDLER_TYPE_POLL);
+	cerver_set_receive_resync (cerver, true);
+
+	StreamCerver stream;
+	stream_cerver_start (&stream, cerver, port);
+
+	const int fd = stream_connect (port);
+	StreamBuffer buffer = { { 0 }, 0 };
+	(void) memset (buffer.bytes, STREAM_BIG_PATTERN, PACKET_HEADER_SIZE);
+	buffer.length = PACKET_HEADER_SIZE;
+	stream_add_auth (&buffer, AUTH_PACKET_TYPE_CLIENT_AUTH);
+	stream_send (fd, &buffer);
+	stream_wait_close (fd);
+	stream_expect_clients (cerver, 0);
+
+	stream_cerver_stop (&stream);
+
+}
+
+static void test_stream_event_drop_poll (void) {
+
+	stream_event_ends (CERVER_HANDLER_TYPE_POLL, true, stream_event_client_drop);
+
+}
+
+static void test_stream_event_drop_threads (void) {
+
+	stream_event_ends (CERVER_HANDLER_TYPE_THREADS, true, stream_event_client_drop);
+
+}
+
+static void test_stream_event_end_poll (void) {
+
+	stream_event_ends (CERVER_HANDLER_TYPE_POLL, true, stream_event_connection_end);
+
+}
+
+static void test_stream_event_end_threads (void) {
+
+	stream_event_ends (CERVER_HANDLER_TYPE_THREADS, true, stream_event_connection_end);
+
+}
+
+static void test_stream_event_end_drop_poll (void) {
+
+	stream_event_ends (CERVER_HANDLER_TYPE_POLL, true, stream_event_end_drop);
+
+}
+
+static void test_stream_event_end_drop_threads (void) {
+
+	stream_event_ends (CERVER_HANDLER_TYPE_THREADS, true, stream_event_end_drop);
+
+}
+
+static void test_stream_event_take_poll (void) {
+
+	stream_event_takes (CERVER_HANDLER_TYPE_POLL, true, false, false);
+
+}
+
+static void test_stream_event_take_threads (void) {
+
+	stream_event_takes (CERVER_HANDLER_TYPE_THREADS, true, false, false);
+
+}
+
+static void test_stream_connected_take_poll (void) {
+
+	stream_event_takes (CERVER_HANDLER_TYPE_POLL, false, false, false);
+
+}
+
+static void test_stream_connected_take_threads (void) {
+
+	stream_event_takes (CERVER_HANDLER_TYPE_THREADS, false, false, false);
+
+}
+
+// the next connection already has the fd when the action returns
+static void test_stream_event_take_early_poll (void) {
+
+	stream_event_takes (CERVER_HANDLER_TYPE_POLL, true, true, false);
+
+}
+
+// the next connection already has the fd when the action returns
+static void test_stream_event_take_early_threads (void) {
+
+	stream_event_takes (CERVER_HANDLER_TYPE_THREADS, true, true, false);
+
+}
+
+static void test_stream_event_take_drop_poll (void) {
+
+	stream_event_takes (CERVER_HANDLER_TYPE_POLL, true, false, true);
+	stream_event_takes (CERVER_HANDLER_TYPE_POLL, true, true, true);
+	stream_event_takes (CERVER_HANDLER_TYPE_POLL, false, false, true);
+
+}
+
+static void test_stream_event_take_drop_threads (void) {
+
+	stream_event_takes (CERVER_HANDLER_TYPE_THREADS, true, false, true);
+	stream_event_takes (CERVER_HANDLER_TYPE_THREADS, true, true, true);
+	stream_event_takes (CERVER_HANDLER_TYPE_THREADS, false, false, true);
+
+}
+
+static void test_stream_new_take_poll (void) {
+
+	stream_new_takes (CERVER_HANDLER_TYPE_POLL, STREAM_OTHER_CLOSES, false);
+	stream_new_takes (CERVER_HANDLER_TYPE_POLL, STREAM_OTHER_DISCONNECTS, false);
+	stream_new_takes (CERVER_HANDLER_TYPE_POLL, STREAM_OTHER_DROPPED, false);
+
+}
+
+static void test_stream_new_take_threads (void) {
+
+	stream_new_takes (CERVER_HANDLER_TYPE_THREADS, STREAM_OTHER_CLOSES, false);
+	stream_new_takes (CERVER_HANDLER_TYPE_THREADS, STREAM_OTHER_DISCONNECTS, false);
+	stream_new_takes (CERVER_HANDLER_TYPE_THREADS, STREAM_OTHER_DROPPED, false);
+
+}
+
+// the client is already ending when its last connection is taken
+static void test_stream_new_take_ending_poll (void) {
+
+	stream_new_takes (CERVER_HANDLER_TYPE_POLL, STREAM_OTHER_CLOSES, true);
+	stream_new_takes (CERVER_HANDLER_TYPE_POLL, STREAM_OTHER_DISCONNECTS, true);
+
+}
+
+static void test_stream_new_take_ending_threads (void) {
+
+	stream_new_takes (CERVER_HANDLER_TYPE_THREADS, STREAM_OTHER_CLOSES, true);
+	stream_new_takes (CERVER_HANDLER_TYPE_THREADS, STREAM_OTHER_DISCONNECTS, true);
+
+}
+
+static void test_stream_connected_drop_poll (void) {
+
+	stream_event_ends (CERVER_HANDLER_TYPE_POLL, false, stream_event_client_drop);
+
+}
+
+static void test_stream_connected_drop_threads (void) {
+
+	stream_event_ends (CERVER_HANDLER_TYPE_THREADS, false, stream_event_client_drop);
+
+}
+
+static void test_stream_connected_end_poll (void) {
+
+	stream_event_ends (CERVER_HANDLER_TYPE_POLL, false, stream_event_connection_end);
+
+}
+
+static void test_stream_connected_end_threads (void) {
+
+	stream_event_ends (CERVER_HANDLER_TYPE_THREADS, false, stream_event_connection_end);
+
+}
+
+static void test_stream_connected_end_drop_poll (void) {
+
+	stream_event_ends (CERVER_HANDLER_TYPE_POLL, false, stream_event_end_drop);
+
+}
+
+static void test_stream_connected_end_drop_threads (void) {
+
+	stream_event_ends (CERVER_HANDLER_TYPE_THREADS, false, stream_event_end_drop);
+
+}
+
+// the peer closes while the event of its authentication runs, and the poll only sees it when the event returned
+static void *stream_event_closed (void *event_data_ptr) {
+
+	CerverEventData *event_data = (CerverEventData *) event_data_ptr;
+
+	test_counter_add (&stream_event_waits);
+
+	const unsigned int dropped = test_wait_counter (
+		&stream_events[CERVER_EVENT_CLIENT_DROPPED], 1, STREAM_EVENT_SECONDS
+	);
+
+	if (!dropped && event_data->connection->socket && event_data->client->connections) {
+		test_counter_add (&stream_waited);
+	}
+
+	cerver_event_data_delete (event_data);
+
+	return NULL;
+
+}
+
+// the action stays with the client & the connection until the gate opens
+static void *stream_event_busy (void *event_data_ptr) {
+
+	CerverEventData *event_data = (CerverEventData *) event_data_ptr;
+
+	test_counter_add (&stream_event_waits);
+
+	(void) test_wait_counter (&stream_gate, 1, TEST_WAIT_SECONDS);
+
+	if (event_data->connection->socket && event_data->client->connections) test_counter_add (&stream_waited);
+
+	cerver_event_data_delete (event_data);
+
+	return NULL;
+
+}
+
+static void test_stream_event_closed (void) {
+
+	const u16 port = stream_port++;
+	Cerver *cerver = stream_auth_cerver_create (port, CERVER_HANDLER_TYPE_POLL);
+	test_check_unsigned_eq (cerver_event_register (
+		cerver, CERVER_EVENT_CLIENT_SUCCESS_AUTH, stream_event_closed, NULL, NULL, false, false
+	), 0, NULL);
+
+	StreamCerver stream;
+	stream_cerver_start (&stream, cerver, port);
+
+	const int fd = stream_connect (port);
+	stream_authenticate (fd);
+	test_check_unsigned_eq (test_wait_counter (&stream_event_waits, 1, TEST_WAIT_SECONDS), 1, NULL);
+	(void) close (fd);
+
+	stream_event_expect (CERVER_EVENT_CLIENT_DROPPED, 1);
+	stream_expect_clients (cerver, 0);
+
+	stream_cerver_stop (&stream);
+
+	test_check_unsigned_eq (stream_waited, 1, "the client was deleted while its event used it");
+	test_check_unsigned_eq (stream_events[CERVER_EVENT_CLIENT_CONNECTED], 1, NULL);
+	test_check_unsigned_eq (stream_events[CERVER_EVENT_CLIENT_DROPPED], 1, NULL);
+
+}
+
+// a client disconnects with the poll while the event of its new connection runs
+static void test_stream_event_disconnect (void) {
+
+	const u16 port = stream_port++;
+	Cerver *cerver = stream_auth_cerver_create (port, CERVER_HANDLER_TYPE_POLL);
+	test_check_unsigned_eq (cerver_event_register (
+		cerver, CERVER_EVENT_CLIENT_NEW_CONNECTION, stream_event_busy, NULL, NULL, false, false
+	), 0, NULL);
+
+	StreamCerver stream;
+	stream_cerver_start (&stream, cerver, port);
+
+	const int first = stream_connect (port);
+	stream_authenticate (first);
+	stream_event_expect (CERVER_EVENT_CLIENT_CONNECTED, 1);
+
+	const int second = stream_connect (port);
+	StreamBuffer buffer = { { 0 }, 0 };
+	stream_add_token (&buffer, AUTH_PACKET_TYPE_CLIENT_TOKEN, STREAM_TOKEN);
+	stream_add_app (&buffer, STREAM_PACKETS);
+	stream_send (second, &buffer);
+	test_check_unsigned_eq (test_wait_counter (&stream_event_waits, 1, TEST_WAIT_SECONDS), 1, NULL);
+
+	stream_send_packet (first, PACKET_TYPE_CLIENT, CLIENT_PACKET_TYPE_DISCONNECT);
+	stream_wait_close (first);
+	stream_event_expect (CERVER_EVENT_CLIENT_DISCONNECTED, 1);
+
+	test_counter_add (&stream_gate);
+	stream_wait_close (second);
+	stream_expect_clients (cerver, 0);
+	stream_expect_stat (
+		&cerver->stats->current_active_client_connections, 0, "a place in the poll was not released"
+	);
+
+	stream_cerver_stop (&stream);
+
+	test_check_unsigned_eq (stream_waited, 1, "the client was deleted while its event used it");
+	test_check_unsigned_eq (stream_app_packets, 0, "a packet behind the disconnect was handled");
+	test_check_unsigned_eq (stream_events[CERVER_EVENT_CLIENT_DISCONNECTED], 1, NULL);
+	test_check_unsigned_eq (stream_events[CERVER_EVENT_CLIENT_DROPPED], 0, NULL);
+
+}
+
+// the handler closed its connection, and another one of the client disconnects it before the handler returns
+static void test_stream_closed_disconnect (void) {
+
+	const u16 port = stream_port++;
+	Cerver *cerver = stream_auth_cerver_create (port, CERVER_HANDLER_TYPE_THREADS);
+
+	StreamCerver stream;
+	stream_cerver_start (&stream, cerver, port);
+
+	const int first = stream_connect (port);
+	stream_authenticate (first);
+	stream_event_expect (CERVER_EVENT_CLIENT_CONNECTED, 1);
+
+	const int second = stream_connect (port);
+	stream_send_token (second);
+	stream_event_expect (CERVER_EVENT_CLIENT_NEW_CONNECTION, 1);
+
+	stream_send_packet (first, PACKET_TYPE_APP, STREAM_REQUEST_CLOSE_WAIT);
+	stream_wait_close (first);
+
+	stream_send_packet (second, PACKET_TYPE_CLIENT, CLIENT_PACKET_TYPE_DISCONNECT);
+	stream_wait_close (second);
+	stream_event_expect (CERVER_EVENT_CLIENT_DISCONNECTED, 1);
+
+	test_counter_add (&stream_gate);
+
+	stream_cerver_stop (&stream);
+
+	test_check_unsigned_eq (stream_waited, 1, "the client was deleted while a handler used it");
+	test_check_unsigned_eq (stream_events[CERVER_EVENT_CLIENT_DROPPED], 0, NULL);
+
+}
+
+// the cerver ends while a client that disconnected has a handler that did not return
+static void test_stream_teardown_disconnect (void) {
+
+	const u16 port = stream_port++;
+	Cerver *cerver = stream_auth_cerver_create (port, CERVER_HANDLER_TYPE_THREADS);
+
+	StreamCerver stream;
+	stream_cerver_start (&stream, cerver, port);
+
+	const int first = stream_connect (port);
+	stream_authenticate (first);
+	stream_event_expect (CERVER_EVENT_CLIENT_CONNECTED, 1);
+
+	const int second = stream_connect (port);
+	stream_send_token (second);
+	stream_event_expect (CERVER_EVENT_CLIENT_NEW_CONNECTION, 1);
+
+	stream_send_packet (first, PACKET_TYPE_APP, STREAM_REQUEST_WAIT);
+	test_check_unsigned_eq (test_wait_counter (&stream_app_packets, 1, TEST_WAIT_SECONDS), 1, NULL);
+	stream_send_packet (first, PACKET_TYPE_APP, 0);
+
+	stream_send_packet (second, PACKET_TYPE_CLIENT, CLIENT_PACKET_TYPE_DISCONNECT);
+	stream_wait_close (second);
+	stream_event_expect (CERVER_EVENT_CLIENT_DISCONNECTED, 1);
+	stream_expect_clients (cerver, 0);
+
+	const pthread_t thread = stream_teardown_start (&stream);
+	test_check_unsigned_eq (test_wait_counter (&stream_drains, 1, TEST_WAIT_SECONDS), 1, "the cerver was not drained");
+	stream_teardown_end (thread);
+
+	stream_wait_close (first);
+
+	test_check_unsigned_eq (stream_waited, 1, "the client was deleted while a handler used it");
+	test_check_unsigned_eq (stream_app_packets, 1, "a packet behind the disconnect was handled");
+	test_check_unsigned_eq (stream_events[CERVER_EVENT_CLIENT_DISCONNECTED], 1, NULL);
+	test_check_unsigned_eq (stream_events[CERVER_EVENT_CLIENT_CLOSE_CONNECTION], 0, NULL);
+	test_check_unsigned_eq (stream_events[CERVER_EVENT_CLIENT_DROPPED], 0, NULL);
+
+}
+
+// the cerver ends while the event of a new connection runs, that only has its place in the poll reserved
+static void stream_teardown_event (const bool token) {
+
+	const u16 port = stream_port++;
+	Cerver *cerver = stream_auth_cerver_create (port, CERVER_HANDLER_TYPE_POLL);
+	test_check_unsigned_eq (cerver_event_register (
+		cerver, token ? CERVER_EVENT_CLIENT_NEW_CONNECTION : CERVER_EVENT_CLIENT_SUCCESS_AUTH,
+		stream_event_busy, NULL, NULL, false, false
+	), 0, NULL);
+
+	StreamCerver stream;
+	stream_cerver_start (&stream, cerver, port);
+
+	const int first = stream_connect (port);
+	if (token) {
+		stream_authenticate (first);
+		stream_event_expect (CERVER_EVENT_CLIENT_CONNECTED, 1);
+	}
+
+	const int fd = token ? stream_connect (port) : first;
+
+	StreamBuffer buffer = { { 0 }, 0 };
+	if (token) stream_add_token (&buffer, AUTH_PACKET_TYPE_CLIENT_TOKEN, STREAM_TOKEN);
+	else stream_add_auth (&buffer, AUTH_PACKET_TYPE_CLIENT_AUTH);
+
+	stream_add_app (&buffer, STREAM_PACKETS);
+	stream_send (fd, &buffer);
+	test_check_unsigned_eq (test_wait_counter (&stream_event_waits, 1, TEST_WAIT_SECONDS), 1, NULL);
+	stream_expect_stat (
+		&cerver->stats->current_active_client_connections, token ? 2 : 1, "the connection did not reserve its place"
+	);
+
+	const pthread_t thread = stream_teardown_start (&stream);
+	stream_wait_teardown (fd);
+	stream_teardown_end (thread);
+
+	stream_wait_close (fd);
+	if (token) stream_wait_close (first);
+
+	test_check_unsigned_eq (stream_waited, 1, "the client was deleted while its event used it");
+	test_check_unsigned_eq (stream_app_packets, 0, "a packet was handled after the end of the poll");
+	test_check_unsigned_eq (stream_events[CERVER_EVENT_CLIENT_CONNECTED], 1, NULL);
+
+}
+
+static void test_stream_teardown_event (void) { stream_teardown_event (false); }
+
+static void test_stream_teardown_event_token (void) { stream_teardown_event (true); }
+
+// the client that leaves is the one that is removed, when others have its session id
+static void stream_twin_leaves (const unsigned int leaves) {
+
+	const u16 port = stream_port++;
+	Cerver *cerver = stream_auth_cerver_create (port, CERVER_HANDLER_TYPE_POLL);
+
+	StreamCerver stream;
+	stream_cerver_start (&stream, cerver, port);
+
+	int fds[STREAM_TWINS] = { 0 };
+	for (unsigned int i = 0; i < STREAM_TWINS; i++) {
+		fds[i] = stream_connect (port);
+		stream_authenticate (fds[i]);
+		stream_event_expect (CERVER_EVENT_CLIENT_CONNECTED, i + 1);
+	}
+
+	(void) close (fds[leaves]);
+	stream_event_expect (CERVER_EVENT_CLIENT_DROPPED, 1);
+
+	// the token adds the connection to one of the clients that are left
+	const int fd = stream_connect (port);
+	stream_send_token (fd);
+	stream_event_expect (CERVER_EVENT_CLIENT_NEW_CONNECTION, 1);
+	stream_send_packet (fd, PACKET_TYPE_APP, 0);
+	stream_expect_in_order (1);
+	(void) close (fd);
+
+	for (unsigned int i = 0; i < STREAM_TWINS; i++) {
+		if (i != leaves) (void) close (fds[i]);
+	}
+
+	stream_event_expect (CERVER_EVENT_CLIENT_DROPPED, STREAM_TWINS);
+	stream_expect_clients (cerver, 0);
+
+	stream_cerver_stop (&stream);
+
+}
+
+static void test_stream_twins (void) {
+
+	for (unsigned int leaves = 0; leaves < STREAM_TWINS; leaves++) stream_twin_leaves (leaves);
+
+}
+
+// a token is not accepted when the poll has no place for its connection, that can try again later
+static void test_stream_token_full (void) {
+
+	const u16 port = stream_port++;
+	Cerver *cerver = stream_auth_cerver_create (port, CERVER_HANDLER_TYPE_POLL);
+	test_check_unsigned_eq (cerver_set_poll_fds (cerver, CERVER_POLL_MIN_FDS, STREAM_POLL_CONNECTIONS), 0, NULL);
+
+	StreamCerver stream;
+	stream_cerver_start (&stream, cerver, port);
+
+	const int first = stream_connect (port);
+	stream_authenticate (first);
+	stream_event_expect (CERVER_EVENT_CLIENT_CONNECTED, 1);
+
+	const int second = stream_connect (port);
+	stream_send_token (second);
+	stream_event_expect (CERVER_EVENT_CLIENT_FAILED_AUTH, 1);
+	test_check_unsigned_eq (stream_events[CERVER_EVENT_CLIENT_NEW_CONNECTION], 0, NULL);
+
+	(void) close (first);
+	stream_event_expect (CERVER_EVENT_CLIENT_DROPPED, 1);
+
+	stream_authenticate (second);
+	stream_event_expect (CERVER_EVENT_CLIENT_CONNECTED, 2);
+
+	(void) close (second);
+
+	stream_cerver_stop (&stream);
 
 }
 
@@ -459,6 +2442,7 @@ static Cerver *stream_admin_cerver_create (const u16 port, const u8 auth_tries) 
 	test_check_unsigned_eq (cerver_set_sessions (cerver, stream_session_id), 0, NULL);
 	test_check_unsigned_eq (cerver_set_admin_enable (cerver), 0, NULL);
 	admin_cerver_set_authenticate (cerver->admin, app_auth_method);
+	admin_cerver_set_poll_timeout (cerver->admin, STREAM_POLL_TIMEOUT);
 
 	Handler *admin_handler = handler_create (stream_app_handler);
 	handler_set_direct_handle (admin_handler, true);
@@ -467,8 +2451,365 @@ static Cerver *stream_admin_cerver_create (const u16 port, const u8 auth_tries) 
 	stream_event_register (cerver, CERVER_EVENT_ADMIN_CONNECTED);
 	stream_event_register (cerver, CERVER_EVENT_ADMIN_NEW_CONNECTION);
 	stream_event_register (cerver, CERVER_EVENT_ADMIN_FAILED_AUTH);
+	stream_event_register (cerver, CERVER_EVENT_ADMIN_CLOSE_CONNECTION);
+	stream_event_register (cerver, CERVER_EVENT_ADMIN_DISCONNECTED);
+	stream_event_register (cerver, CERVER_EVENT_ADMIN_DROPPED);
 
 	return cerver;
+
+}
+
+// connects an admin with its credentials, or adds a connection to it with its token
+static int stream_admin_connect (const u16 port, const bool token, const unsigned int behind) {
+
+	const int fd = stream_connect (port);
+
+	StreamBuffer buffer = { { 0 }, 0 };
+	if (token) stream_add_token (&buffer, AUTH_PACKET_TYPE_ADMIN_TOKEN, STREAM_TOKEN);
+	else stream_add_auth (&buffer, AUTH_PACKET_TYPE_ADMIN_AUTH);
+
+	stream_add_app (&buffer, behind);
+	stream_send (fd, &buffer);
+
+	return fd;
+
+}
+
+static void stream_admin_expect_empty (const Cerver *cerver) {
+
+	const AdminCerverStats *stats = cerver->admin->stats;
+
+	stream_expect_stat (&stats->current_connections, 0, "a place in the admin poll was not released");
+	stream_expect_stat (&stats->current_connected_admins, 0, "an admin was not removed");
+
+}
+
+static void stream_admin_behind (const bool token) {
+
+	const u16 port = stream_port++;
+	Cerver *cerver = stream_admin_cerver_create (port, STREAM_AUTH_TRIES);
+
+	StreamCerver stream;
+	stream_cerver_start (&stream, cerver, port);
+
+	int first = -1;
+	if (token) {
+		first = stream_admin_connect (port, false, 0);
+		stream_event_expect (CERVER_EVENT_ADMIN_CONNECTED, 1);
+	}
+
+	const int fd = stream_admin_connect (port, token, STREAM_PACKETS);
+	stream_expect_in_order (STREAM_PACKETS);
+
+	(void) close (fd);
+	if (token) (void) close (first);
+
+	stream_event_expect (CERVER_EVENT_ADMIN_DROPPED, 1);
+
+	stream_cerver_stop (&stream);
+
+}
+
+static void test_stream_admin_behind (void) { stream_admin_behind (false); }
+
+static void test_stream_admin_token_behind (void) { stream_admin_behind (true); }
+
+// the admin disconnects while the event of its new connection runs
+static void test_stream_admin_disconnect_busy (void) {
+
+	const u16 port = stream_port++;
+	Cerver *cerver = stream_admin_cerver_create (port, STREAM_AUTH_TRIES);
+	test_check_unsigned_eq (cerver_event_register (
+		cerver, CERVER_EVENT_ADMIN_NEW_CONNECTION, stream_event_busy, NULL, NULL, false, false
+	), 0, NULL);
+
+	StreamCerver stream;
+	stream_cerver_start (&stream, cerver, port);
+
+	const int first = stream_admin_connect (port, false, 0);
+	stream_event_expect (CERVER_EVENT_ADMIN_CONNECTED, 1);
+
+	const int second = stream_admin_connect (port, true, STREAM_PACKETS);
+	test_check_unsigned_eq (test_wait_counter (&stream_event_waits, 1, TEST_WAIT_SECONDS), 1, NULL);
+
+	stream_send_packet (first, PACKET_TYPE_CLIENT, CLIENT_PACKET_TYPE_DISCONNECT);
+	stream_wait_close (first);
+	stream_event_expect (CERVER_EVENT_ADMIN_DISCONNECTED, 1);
+
+	test_counter_add (&stream_gate);
+	stream_wait_close (second);
+	stream_admin_expect_empty (cerver);
+
+	stream_cerver_stop (&stream);
+
+	test_check_unsigned_eq (stream_waited, 1, "the admin was deleted while its event used it");
+	test_check_unsigned_eq (stream_app_packets, 0, "a packet behind the disconnect was handled");
+	test_check_unsigned_eq (stream_events[CERVER_EVENT_ADMIN_DISCONNECTED], 1, NULL);
+	test_check_unsigned_eq (stream_events[CERVER_EVENT_ADMIN_DROPPED], 0, NULL);
+
+}
+
+static void test_stream_admin_event_end (void) {
+
+	const u16 port = stream_port++;
+	Cerver *cerver = stream_admin_cerver_create (port, STREAM_AUTH_TRIES);
+	test_check_unsigned_eq (cerver_event_register (
+		cerver, CERVER_EVENT_ADMIN_CONNECTED, stream_event_connection_end, NULL, NULL, false, false
+	), 0, NULL);
+
+	StreamCerver stream;
+	stream_cerver_start (&stream, cerver, port);
+
+	for (unsigned int i = 1; i <= STREAM_ROUNDS; i++) {
+		const int fd = stream_admin_connect (port, false, STREAM_PACKETS);
+		stream_wait_close (fd);
+		stream_event_expect (CERVER_EVENT_ADMIN_DROPPED, i);
+	}
+
+	stream_admin_expect_empty (cerver);
+
+	stream_cerver_stop (&stream);
+
+	test_check_unsigned_eq (stream_app_packets, 0, "a packet of a connection that ended was handled");
+
+}
+
+// an admin that its own handler drops loses all of its connections
+static void test_stream_admin_drop (void) {
+
+	const u16 port = stream_port++;
+	Cerver *cerver = stream_admin_cerver_create (port, STREAM_AUTH_TRIES);
+
+	StreamCerver stream;
+	stream_cerver_start (&stream, cerver, port);
+
+	const int first = stream_admin_connect (port, false, 0);
+	stream_event_expect (CERVER_EVENT_ADMIN_CONNECTED, 1);
+
+	const int second = stream_admin_connect (port, true, 0);
+	stream_event_expect (CERVER_EVENT_ADMIN_NEW_CONNECTION, 1);
+
+	stream_send_packet (first, PACKET_TYPE_APP, STREAM_REQUEST_DROP);
+	test_counter_add (&stream_gate);
+	stream_wait_close (first);
+	stream_wait_close (second);
+	stream_admin_expect_empty (cerver);
+
+	stream_cerver_stop (&stream);
+
+	test_check_unsigned_eq (stream_app_packets, 1, NULL);
+	test_check_unsigned_eq (stream_waited, 1, NULL);
+
+}
+
+// the handler closes the connection of its packet, and the admin leaves with it
+static void test_stream_admin_closed_in_handler (void) {
+
+	const u16 port = stream_port++;
+	Cerver *cerver = stream_admin_cerver_create (port, STREAM_AUTH_TRIES);
+
+	StreamCerver stream;
+	stream_cerver_start (&stream, cerver, port);
+
+	for (unsigned int i = 1; i <= STREAM_ROUNDS; i++) {
+		const int fd = stream_admin_connect (port, false, 0);
+		stream_event_expect (CERVER_EVENT_ADMIN_CONNECTED, i);
+
+		stream_send_packet (fd, PACKET_TYPE_APP, STREAM_REQUEST_CLOSE);
+		stream_wait_close (fd);
+		stream_event_expect (CERVER_EVENT_ADMIN_DROPPED, i);
+	}
+
+	stream_admin_expect_empty (cerver);
+
+	stream_cerver_stop (&stream);
+
+}
+
+// a connection of the admin ends the other one, and a new admin arrives before the handler returns
+static void stream_admin_closed_by_other (const bool disconnect) {
+
+	const u16 port = stream_port++;
+	Cerver *cerver = stream_admin_cerver_create (port, STREAM_AUTH_TRIES);
+	admin_cerver_set_max_admins (cerver->admin, STREAM_ADMINS);
+
+	StreamCerver stream;
+	stream_cerver_start (&stream, cerver, port);
+
+	const int first = stream_admin_connect (port, false, 0);
+	stream_event_expect (CERVER_EVENT_ADMIN_CONNECTED, 1);
+
+	const int second = stream_admin_connect (port, true, 0);
+	stream_event_expect (CERVER_EVENT_ADMIN_NEW_CONNECTION, 1);
+
+	// they take their fds before the cerver releases the one of the connection
+	const int third = stream_socket ();
+	const int fourth = stream_socket ();
+
+	StreamBuffer buffer = { { 0 }, 0 };
+	stream_add (&buffer, PACKET_TYPE_APP, STREAM_REQUEST_CLOSE_OTHERS, 0, NULL, 0);
+	if (disconnect) stream_add (&buffer, PACKET_TYPE_CLIENT, CLIENT_PACKET_TYPE_DISCONNECT, 0, NULL, 0);
+	stream_send (first, &buffer);
+	stream_wait_end (second);
+
+	stream_socket_connect (third, port);
+	StreamBuffer credentials = { { 0 }, 0 };
+	stream_add_auth (&credentials, AUTH_PACKET_TYPE_ADMIN_AUTH);
+	stream_send (third, &credentials);
+	stream_event_expect (CERVER_EVENT_ADMIN_CONNECTED, 2);
+
+	test_counter_add (&stream_gate);
+
+	if (disconnect) {
+		stream_wait_close (first);
+		stream_event_expect (CERVER_EVENT_ADMIN_DISCONNECTED, 1);
+	}
+
+	else stream_event_expect (CERVER_EVENT_ADMIN_CLOSE_CONNECTION, 1);
+
+	stream_send_packet (third, PACKET_TYPE_APP, 0);
+	test_check_unsigned_eq (test_wait_counter (&stream_app_packets, 2, TEST_WAIT_SECONDS), 2, NULL);
+	stream_expect_stat (
+		&cerver->admin->stats->current_connections, disconnect ? 1 : 2, "a place in the admin poll was not released"
+	);
+
+	// the admin that disconnected does not count for the max of admins
+	if (disconnect) {
+		stream_socket_connect (fourth, port);
+		stream_send (fourth, &credentials);
+		stream_event_expect (CERVER_EVENT_ADMIN_CONNECTED, 3);
+	}
+
+	(void) close (first);
+	(void) close (second);
+	(void) close (third);
+	(void) close (fourth);
+	stream_admin_expect_empty (cerver);
+
+	stream_cerver_stop (&stream);
+
+	test_check_unsigned_eq (stream_events[CERVER_EVENT_ADMIN_DISCONNECTED], disconnect ? 1 : 0, NULL);
+	test_check_unsigned_eq (stream_events[CERVER_EVENT_ADMIN_DROPPED], 2, NULL);
+
+}
+
+static void test_stream_admin_closed_by_other (void) { stream_admin_closed_by_other (false); }
+
+static void test_stream_admin_closed_by_other_disconnect (void) { stream_admin_closed_by_other (true); }
+
+// a new admin has the fd of a connection whose handler has not returned
+static void test_stream_admin_same_fd (void) {
+
+	const u16 port = stream_port++;
+	Cerver *cerver = stream_admin_cerver_create (port, STREAM_AUTH_TRIES);
+	admin_cerver_set_max_admins (cerver->admin, STREAM_ADMINS);
+
+	StreamCerver stream;
+	stream_cerver_start (&stream, cerver, port);
+
+	const int first = stream_admin_connect (port, false, 0);
+	stream_event_expect (CERVER_EVENT_ADMIN_CONNECTED, 1);
+
+	// they take their fds before the cerver releases the one of the connection
+	const int second = stream_socket ();
+	const int unknown = stream_connect (port);
+
+	stream_send_packet (first, PACKET_TYPE_APP, STREAM_REQUEST_CLOSE_WAIT);
+	stream_wait_end (first);
+
+	stream_socket_connect (second, port);
+	StreamBuffer credentials = { { 0 }, 0 };
+	stream_add_auth (&credentials, AUTH_PACKET_TYPE_ADMIN_AUTH);
+	stream_send (second, &credentials);
+	stream_event_expect (CERVER_EVENT_ADMIN_CONNECTED, 2);
+
+	// the thread that authenticates is done with the admin when it fails this one
+	StreamBuffer token = { { 0 }, 0 };
+	stream_add_token (&token, AUTH_PACKET_TYPE_ADMIN_TOKEN, STREAM_UNKNOWN_TOKEN);
+	stream_send (unknown, &token);
+	stream_event_expect (CERVER_EVENT_ADMIN_FAILED_AUTH, 1);
+
+	test_counter_add (&stream_gate);
+	stream_event_expect (CERVER_EVENT_ADMIN_DROPPED, 1);
+
+	stream_send_packet (second, PACKET_TYPE_APP, 0);
+	test_check_unsigned_eq (test_wait_counter (&stream_app_packets, 2, TEST_WAIT_SECONDS), 2, NULL);
+
+	(void) close (first);
+	(void) close (second);
+	(void) close (unknown);
+	stream_event_expect (CERVER_EVENT_ADMIN_DROPPED, 2);
+	stream_admin_expect_empty (cerver);
+
+	stream_cerver_stop (&stream);
+
+}
+
+// the admin that leaves is the one that is removed, when another has its id
+static void test_stream_admin_twins (void) {
+
+	const u16 port = stream_port++;
+	Cerver *cerver = stream_admin_cerver_create (port, STREAM_AUTH_TRIES);
+	admin_cerver_set_max_admins (cerver->admin, STREAM_ADMINS);
+
+	StreamCerver stream;
+	stream_cerver_start (&stream, cerver, port);
+
+	const int first = stream_admin_connect (port, false, 0);
+	stream_event_expect (CERVER_EVENT_ADMIN_CONNECTED, 1);
+
+	const int second = stream_admin_connect (port, false, 0);
+	stream_event_expect (CERVER_EVENT_ADMIN_CONNECTED, 2);
+
+	(void) pthread_mutex_lock (cerver->admin->admins->mutex);
+	for (ListElement *le = dlist_start (cerver->admin->admins); le; le = le->next) {
+		Admin *admin = (Admin *) le->data;
+		str_delete (admin->id);
+		admin->id = str_new (STREAM_NAME);
+	}
+	(void) pthread_mutex_unlock (cerver->admin->admins->mutex);
+
+	(void) close (second);
+	stream_event_expect (CERVER_EVENT_ADMIN_DROPPED, 1);
+
+	stream_send_packet (first, PACKET_TYPE_APP, 0);
+	stream_expect_in_order (1);
+
+	(void) close (first);
+	stream_event_expect (CERVER_EVENT_ADMIN_DROPPED, 2);
+	stream_admin_expect_empty (cerver);
+
+	stream_cerver_stop (&stream);
+
+}
+
+static void test_stream_admin_token_full (void) {
+
+	const u16 port = stream_port++;
+	Cerver *cerver = stream_admin_cerver_create (port, STREAM_AUTH_TRIES);
+	admin_cerver_set_max_fds (cerver->admin, STREAM_POLL_CONNECTIONS);
+
+	StreamCerver stream;
+	stream_cerver_start (&stream, cerver, port);
+
+	const int first = stream_admin_connect (port, false, 0);
+	stream_event_expect (CERVER_EVENT_ADMIN_CONNECTED, 1);
+
+	const int second = stream_admin_connect (port, true, 0);
+	stream_event_expect (CERVER_EVENT_ADMIN_FAILED_AUTH, 1);
+	test_check_unsigned_eq (stream_events[CERVER_EVENT_ADMIN_NEW_CONNECTION], 0, NULL);
+
+	(void) close (first);
+	stream_event_expect (CERVER_EVENT_ADMIN_DROPPED, 1);
+
+	StreamBuffer credentials = { { 0 }, 0 };
+	stream_add_auth (&credentials, AUTH_PACKET_TYPE_ADMIN_AUTH);
+	stream_send (second, &credentials);
+	stream_event_expect (CERVER_EVENT_ADMIN_CONNECTED, 2);
+
+	(void) close (second);
+
+	stream_cerver_stop (&stream);
 
 }
 
@@ -618,37 +2959,10 @@ static void stream_files_access (const int fd, const StreamFilesAccess access) {
 
 }
 
-static void stream_receive (const int fd, void *bytes, const size_t length) {
-
-	struct pollfd peer = { fd, POLLIN, 0 };
-	size_t received = 0;
-
-	while (received < length) {
-		test_check_int_eq (poll (&peer, 1, STREAM_REPLY_WAIT_MS), 1, "the cerver did not answer");
-
-		const ssize_t result = recv (fd, (u8 *) bytes + received, length - received, 0);
-		test_check (result > 0, "the cerver closed the connection");
-		received += (size_t) result;
-	}
-
-}
-
 // reads the packets of the cerver until one of the type
 static void stream_wait_packet (const int fd, const PacketType packet_type) {
 
-	PacketHeader header;
-	(void) memset (&header, 0, sizeof (header));
-
-	while (header.packet_type != packet_type) {
-		u8 bytes[STREAM_BUFFER_SIZE];
-
-		stream_receive (fd, bytes, PACKET_HEADER_SIZE);
-		test_check_int_eq ((int) packet_header_decode (bytes, &header), PACKET_HEADER_RESULT_NONE, NULL);
-
-		const size_t data_size = header.packet_size - PACKET_HEADER_SIZE;
-		test_check (data_size <= STREAM_BUFFER_SIZE, "the packet does not fit");
-		stream_receive (fd, bytes, data_size);
-	}
+	while (stream_receive_packet (fd).packet_type != packet_type) {}
 
 }
 
@@ -739,9 +3053,85 @@ static const StreamTest stream_tests[] = {
 	{ "disconnect-only-poll", test_stream_disconnect_only_poll },
 	{ "disconnect-only-threads", test_stream_disconnect_only_threads },
 	{ "disconnect-many-poll", test_stream_disconnect_many_poll },
+	{ "disconnect-busy", test_stream_disconnect_busy },
+	{ "closed-in-handler-poll", test_stream_closed_in_handler_poll },
+	{ "closed-in-handler-threads", test_stream_closed_in_handler_threads },
+	{ "closed-by-other", test_stream_closed_by_other },
+	{ "closed-by-other-disconnect", test_stream_closed_by_other_disconnect },
+	{ "closed-by-other-threads", test_stream_closed_by_other_threads },
+	{ "auth-behind-poll", test_stream_auth_behind_poll },
+	{ "auth-behind-threads", test_stream_auth_behind_threads },
+	{ "token-behind-poll", test_stream_token_behind_poll },
+	{ "token-behind-threads", test_stream_token_behind_threads },
+	{ "auth-behind-big-poll", test_stream_auth_behind_big_poll },
+	{ "auth-behind-big-threads", test_stream_auth_behind_big_threads },
+	{ "auth-big-poll", test_stream_auth_big_poll },
+	{ "auth-big-threads", test_stream_auth_big_threads },
+	{ "event-take-poll", test_stream_event_take_poll },
+	{ "event-take-threads", test_stream_event_take_threads },
+	{ "connected-take-poll", test_stream_connected_take_poll },
+	{ "connected-take-threads", test_stream_connected_take_threads },
+	{ "event-take-early-poll", test_stream_event_take_early_poll },
+	{ "event-take-early-threads", test_stream_event_take_early_threads },
+	{ "event-take-drop-poll", test_stream_event_take_drop_poll },
+	{ "event-take-drop-threads", test_stream_event_take_drop_threads },
+	{ "new-take-poll", test_stream_new_take_poll },
+	{ "new-take-threads", test_stream_new_take_threads },
+	{ "new-take-ending-poll", test_stream_new_take_ending_poll },
+	{ "new-take-ending-threads", test_stream_new_take_ending_threads },
+	{ "event-drop-poll", test_stream_event_drop_poll },
+	{ "event-drop-threads", test_stream_event_drop_threads },
+	{ "event-end-poll", test_stream_event_end_poll },
+	{ "hold-end", test_stream_hold_end },
+	{ "stopped-end", test_stream_stopped_end },
+	{ "drop-receiving-poll", test_stream_drop_receiving_poll },
+	{ "drop-receiving-threads", test_stream_drop_receiving_threads },
+	{ "drop-connection-poll", test_stream_drop_connection_poll },
+	{ "drop-connection-threads", test_stream_drop_connection_threads },
+	{ "handler-drop-poll", test_stream_handler_drop_poll },
+	{ "handler-drop-threads", test_stream_handler_drop_threads },
+	{ "handler-drop-own-poll", test_stream_handler_drop_own_poll },
+	{ "handler-drop-own-threads", test_stream_handler_drop_own_threads },
+	{ "hold-resync", test_stream_hold_resync },
+	{ "hold-split", test_stream_hold_split },
+	{ "method-end-accepts", test_stream_method_end_accepts },
+	{ "method-end-rejects", test_stream_method_end_rejects },
+	{ "failed-end", test_stream_failed_end },
+	{ "event-thread-end-poll", test_stream_event_thread_end_poll },
+	{ "event-thread-end-threads", test_stream_event_thread_end_threads },
+	{ "event-end-threads", test_stream_event_end_threads },
+	{ "event-end-drop-poll", test_stream_event_end_drop_poll },
+	{ "event-end-drop-threads", test_stream_event_end_drop_threads },
+	{ "connected-drop-poll", test_stream_connected_drop_poll },
+	{ "connected-drop-threads", test_stream_connected_drop_threads },
+	{ "connected-end-poll", test_stream_connected_end_poll },
+	{ "connected-end-threads", test_stream_connected_end_threads },
+	{ "connected-end-drop-poll", test_stream_connected_end_drop_poll },
+	{ "connected-end-drop-threads", test_stream_connected_end_drop_threads },
+	{ "event-closed", test_stream_event_closed },
+	{ "event-disconnect", test_stream_event_disconnect },
+	{ "closed-disconnect", test_stream_closed_disconnect },
+	{ "teardown-disconnect", test_stream_teardown_disconnect },
+	{ "teardown-event", test_stream_teardown_event },
+	{ "teardown-event-token", test_stream_teardown_event_token },
+	{ "twins", test_stream_twins },
+	{ "token-full", test_stream_token_full },
 	{ "token-failed", test_stream_token_failed },
+	{ "token-ending-poll", test_stream_token_ending_poll },
+	{ "token-ending-threads", test_stream_token_ending_threads },
 	{ "admin-token-failed", test_stream_admin_token_failed },
-	{ "admin-close", test_stream_admin_close }
+	{ "admin-close", test_stream_admin_close },
+	{ "admin-behind", test_stream_admin_behind },
+	{ "admin-token-behind", test_stream_admin_token_behind },
+	{ "admin-disconnect-busy", test_stream_admin_disconnect_busy },
+	{ "admin-event-end", test_stream_admin_event_end },
+	{ "admin-drop", test_stream_admin_drop },
+	{ "admin-closed-in-handler", test_stream_admin_closed_in_handler },
+	{ "admin-closed-by-other", test_stream_admin_closed_by_other },
+	{ "admin-closed-by-other-disconnect", test_stream_admin_closed_by_other_disconnect },
+	{ "admin-same-fd", test_stream_admin_same_fd },
+	{ "admin-twins", test_stream_admin_twins },
+	{ "admin-token-full", test_stream_admin_token_full }
 };
 
 // runs every test, or the one of its name

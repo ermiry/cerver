@@ -529,7 +529,7 @@ CERVER_EXPORT HttpResponse *http_response_create (
  * The header has no default headers of an HTTP cerver: when the response is sent, the cerver of the request adds
  * the ones that the header does not have.
  *
- * @param[in,out] response the response, it must not be NULL
+ * @param[in,out] response the response, a NULL one does nothing
  */
 CERVER_PUBLIC void http_response_compile_header (
 	HttpResponse *response
@@ -541,7 +541,8 @@ CERVER_PUBLIC void http_response_compile_header (
  *
  * @param[in,out] response the response
  * @retval 0 the response was compiled
- * @retval 1 a NULL response or the buffer could not be allocated
+ * @retval 1 a NULL response, or its header or the buffer could not be allocated: a response without its header is not
+ * compiled with only its body
  * @note Its header has no default headers, like http_response_compile_header (): each cerver that sends the
  * response adds its own ones.
  */

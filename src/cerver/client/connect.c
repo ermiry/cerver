@@ -152,7 +152,7 @@ unsigned int client_connection_read_direct (
 
 	if (!failed && connection_is_active (connection)) return 0;
 
-	connection_end (connection);
+	connection_close (connection);
 
 	return 1;
 
@@ -483,7 +483,7 @@ int client_connection_stop (Client *client, Connection *connection) {
 
 	if (client && connection) {
 		client_event_trigger (CLIENT_EVENT_CONNECTION_CLOSE, client, connection);
-		connection_end (connection);
+		connection_close (connection);
 
 		retval = 0;
 	}
@@ -593,7 +593,7 @@ static void client_connection_destroy (
 	if (client->lock) (void) pthread_mutex_unlock (client->lock);
 
 	// the socket of a connection that never connected, or whose connect failed,
-	// is still open: only connection_end () closes it, and only for an active connection
+	// is still open: only connection_close () closes it, and only for an active connection
 	(void) socket_close (connection->socket);
 
 	connection_delete (connection);
@@ -744,7 +744,7 @@ static int client_connection_end_actual (Client *client, Connection *connection)
 // it is only closed, the read fails and its caller still owns it
 static int client_connection_end_direct (Connection *connection) {
 
-	connection_end (connection);
+	connection_close (connection);
 
 	return 0;
 

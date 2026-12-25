@@ -41,8 +41,16 @@ CERVER_PRIVATE void connection_reset (Connection *connection);
 /**
  * @brief Ends an active connection: closes its socket and sets it as disconnected.
  *
- * @param[in,out] connection the connection
+ * A connection that a cerver accepted is only closed by the thread that receives from it, in the handler of its packet
+ * or request. In any other handler, event, method or thread it is asked to end, like with
+ * connection_drop_request (): the call does not wait, and the thread that receives from the connection closes and
+ * removes it, after the handler that it runs returns. The sock fd is valid until then.
+ * One that the application took out of its client is closed at once.
+ *
+ * @param[in,out] connection the connection, that another thread can delete after the call
  * @note For the internal methods of cerver.
+ * @note The connection must be alive when it is called: the mutex of the connections of its client keeps it, and the
+ * handler of a request keeps the one of its request.
  */
 CERVER_PRIVATE void connection_end (Connection *connection);
 

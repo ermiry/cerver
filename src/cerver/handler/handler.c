@@ -20,10 +20,12 @@
 
 #include "cerver/admin/admin.h"
 #include "cerver/admin/handler.h"
+#include "cerver/admin/internal.h"
 #include "cerver/admin/poll.h"
 #include "cerver/auth/auth.h"
 #include "cerver/auth/hold.h"
 #include "cerver/client/client.h"
+#include "cerver/client/internal.h"
 #include "cerver/connection/connection.h"
 #include "cerver/connection/data.h"
 #include "cerver/connection/end.h"
@@ -41,6 +43,7 @@
 #include "cerver/handler/errors.h"
 #include "cerver/handler/events.h"
 #include "cerver/handler/handler.h"
+#include "cerver/handler/internal.h"
 #include "cerver/handler/receive.h"
 #include "cerver/load/balancer.h"
 #include "cerver/load/route.h"
@@ -728,6 +731,19 @@ const char *cerver_handler_error_description (
 
 }
 
+// removes the connection that asked to end
+static ClientConnectionsStatus cerver_client_packet_remove (const Packet *packet) {
+
+	// the player of the client leaves its lobby
+	game_connection_end (packet->cerver, packet->client, packet->connection);
+
+	// the leave method of the lobby can close it, and the one that receives from it removes it
+	return (packet->connection->socket->sock_fd > -1) ?
+		client_remove_connection (packet->cerver, packet->client, packet->connection) :
+		CLIENT_CONNECTIONS_STATUS_DROPPED;
+
+}
+
 // handles a packet of type PACKET_TYPE_CLIENT
 static CerverHandlerError cerver_client_packet_handler (
 	Packet *packet
@@ -747,18 +763,8 @@ static CerverHandlerError cerver_client_packet_handler (
 			);
 			#endif
 
-			// the player of the client leaves its lobby
-			game_connection_end (packet->cerver, packet->client, packet->connection);
-
-			switch (client_remove_connection_with_sock_fd (
-				packet->cerver,
-				packet->client, packet->connection->socket->sock_fd
-			)) {
-				case CLIENT_CONNECTIONS_STATUS_DROPPED:
-					error = CERVER_HANDLER_ERROR_DROPPED;
-					break;
-
-				default: break;
+			if (cerver_client_packet_remove (packet) == CLIENT_CONNECTIONS_STATUS_DROPPED) {
+				error = CERVER_HANDLER_ERROR_DROPPED;
 			}
 		} break;
 
@@ -766,18 +772,12 @@ static CerverHandlerError cerver_client_packet_handler (
 		// and will close all of its active connections
 		// so drop it from the server
 		case CLIENT_PACKET_TYPE_DISCONNECT: {
-			// the player of the client leaves its lobby
-			game_connection_end (packet->cerver, packet->client, packet->connection);
+			const bool first = client_disconnect_request (packet->cerver, packet->client, packet->connection);
+			(void) cerver_client_packet_remove (packet);
 
-			client_drop (packet->cerver, packet->client);
+			if (first) cerver_event_trigger (CERVER_EVENT_CLIENT_DISCONNECTED, packet->cerver, NULL, NULL);
 
-			cerver_event_trigger (
-				CERVER_EVENT_CLIENT_DISCONNECTED,
-				packet->cerver,
-				NULL, NULL
-			);
-
-			// the connection was deleted with its client, so the rest of its buffer is not handled
+			// the connection was deleted, so the rest of its buffer is not handled
 			error = CERVER_HANDLER_ERROR_DROPPED;
 		} break;
 
@@ -1652,16 +1652,15 @@ static inline void cerver_receive_create_normal (
 	cr->client = client_get_with_sock_fd (cerver, sock_fd);
 	if (cr->client) {
 		cr->connection = connection_get_with_sock_fd_from_client (cr->client, sock_fd);
-		if (cr->connection) {
-			cr->socket = socket_reference (cr->connection->socket);
-		}
 	}
 
-	// for what ever reason we have a rogue connection
+	if (cr->connection) cr->socket = socket_reference (cr->connection->socket);
+
+	// its connection was removed by another thread, the fd is not of this one anymore
 	else {
 		// #ifdef CERVER_DEBUG
 		cerver_log_error (
-			"cerver_receive_create () - RECEIVE_TYPE_NORMAL - no client with sock fd <%d>",
+			"cerver_receive_create () - RECEIVE_TYPE_NORMAL - no connection with sock fd <%d>",
 			sock_fd
 		);
 		// #endif
@@ -1672,8 +1671,6 @@ static inline void cerver_receive_create_normal (
 		// try to remove the sock fd from the cerver's map
 		const void *key = &sock_fd;
 		htab_remove (cerver->client_sock_fd_map, key, sizeof (i32));
-
-		close (sock_fd);        // just close the socket
 	}
 
 }
@@ -1688,7 +1685,7 @@ static inline void cerver_receive_create_on_hold (
 		cr->socket = socket_reference (cr->connection->socket);
 	}
 
-	// for what ever reason we have a rogue connection
+	// its connection was removed by another thread, the fd is not of this one anymore
 	else {
 		// #ifdef CERVER_DEBUG
 		cerver_log_error (
@@ -1699,8 +1696,6 @@ static inline void cerver_receive_create_on_hold (
 
 		// remove the sock fd from the cerver's on hold poll array
 		on_hold_poll_unregister_sock_fd (cerver, sock_fd);
-
-		close (sock_fd);        // just close the socket
 	}
 
 }
@@ -1714,24 +1709,21 @@ static inline void cerver_receive_create_admin (
 	if (cr->admin) {
 		cr->client = cr->admin->client;
 		cr->connection = connection_get_with_sock_fd_from_client (cr->client, sock_fd);
-		if (cr->connection) {
-			cr->socket = socket_reference (cr->connection->socket);
-		}
 	}
 
-	// for what ever reason we have a rogue connection
+	if (cr->connection) cr->socket = socket_reference (cr->connection->socket);
+
+	// its connection was removed by another thread, the fd is not of this one anymore
 	else {
 		// #ifdef ADMIN_DEBUG
 		cerver_log_error (
-			"cerver_receive_create () - RECEIVE_TYPE_ADMIN - no admin with sock fd <%d>",
+			"cerver_receive_create () - RECEIVE_TYPE_ADMIN - no connection with sock fd <%d>",
 			sock_fd
 		);
 		// #endif
 
 		// remove the sock fd from the cerver's admin poll array
 		admin_cerver_poll_unregister_sock_fd (cerver->admin, sock_fd);
-
-		close (sock_fd);        // just close the socket
 	}
 
 }
@@ -1824,9 +1816,7 @@ void cerver_receive_handle_failed (CerverReceive *cr) {
 		if (cr->socket->sock_fd > -1) {
 			switch (cr->type) {
 				case RECEIVE_TYPE_NORMAL: {
-					(void) client_remove_connection_with_sock_fd (
-						cr->cerver, cr->client, cr->socket->sock_fd
-					);
+					(void) client_remove_connection (cr->cerver, cr->client, cr->connection);
 				} break;
 
 				case RECEIVE_TYPE_ON_HOLD: {
@@ -1874,7 +1864,12 @@ static inline void cerver_receive_success_receive_handle (
 		receive_handle->state = RECEIVE_HANDLE_STATE_NORMAL;
 	}
 
+	// the one that authenticates gives the connection to another thread, so it is never closed by its methods
+	const Connection *previous = connection_receiving_start (
+		(cr->type == RECEIVE_TYPE_ON_HOLD) ? NULL : cr->connection
+	);
 	cr->cerver->handle_received_buffer (receive_handle);
+	connection_receiving_end (previous);
 
 }
 
@@ -1947,6 +1942,28 @@ static void cerver_receive_success (
 
 }
 
+// what is left in the socket of a connection that was asked to end is not handled
+static inline bool cerver_receive_is_ending (const CerverReceive *cr) {
+
+	return (cr->type != RECEIVE_TYPE_ON_HOLD) && cr->connection
+		&& __atomic_load_n (&cr->connection->shut_down, __ATOMIC_ACQUIRE);
+
+}
+
+// a handler of the application can close the connection that is received,
+// it leaves the cerver here because nothing else is received from it
+void cerver_receive_remove_closed (CerverReceive *cr, const i32 sock_fd) {
+
+	if ((cr->type == RECEIVE_TYPE_NORMAL) && cr->client && cr->socket && (cr->socket->sock_fd < 0)) {
+		client_remove_closed_connection (cr->cerver, cr->client, cr->connection, cr->socket, sock_fd, true);
+	}
+
+	else if ((cr->type == RECEIVE_TYPE_ADMIN) && cr->admin && cr->socket && (cr->socket->sock_fd < 0)) {
+		admin_remove_closed_connection (cr->cerver->admin, cr->admin, cr->connection, cr->socket, sock_fd);
+	}
+
+}
+
 // a receive that timed out, that had no data or that a signal interrupted
 // keeps the connection, the next receive tries again
 static inline bool cerver_receive_should_retry (const int error) {
@@ -1955,19 +1972,37 @@ static inline bool cerver_receive_should_retry (const int error) {
 
 }
 
+// a connection that is on hold is read up to the end of its packet: what follows an authentication
+// stays in the socket, for the one that receives from the connection next
+static size_t cerver_receive_size (const CerverReceive *cr, const size_t packet_buffer_size) {
+
+	size_t size = packet_buffer_size;
+
+	if (
+		(cr->type == RECEIVE_TYPE_ON_HOLD)
+		&& (cr->cerver->handle_received_buffer == cerver_receive_handle_buffer)
+	) {
+		const size_t missing = receive_handle_missing (&cr->connection->receive_handle);
+		if (missing < size) size = missing;
+	}
+
+	return size;
+
+}
+
 void cerver_receive_internal (
 	CerverReceive *cr,
 	char *packet_buffer, const size_t packet_buffer_size
 ) {
 
-	// a fd without its client or its connection (another thread removed them, or a rogue fd that the receive
-	// already closed) has no socket to read: the polls called it anyway, and it read from a NULL socket
+	// a fd without its client or its connection, that another thread removed, has no socket to read
 	if (!cr->socket) return;
 
+	// only the polls receive here, and they never wait for data: the next poll () reports it
 	ssize_t rc = recv (
 		cr->socket->sock_fd,
-		packet_buffer, packet_buffer_size,
-		0
+		packet_buffer, cerver_receive_size (cr, packet_buffer_size),
+		MSG_DONTWAIT
 	);
 
 	switch (rc) {
@@ -2012,10 +2047,8 @@ void cerver_receive_internal (
 			);
 			#endif
 
-			cerver_receive_success (
-				cr, rc,
-				packet_buffer, packet_buffer_size
-			);
+			if (cerver_receive_is_ending (cr)) cerver_receive_handle_failed (cr);
+			else cerver_receive_success (cr, rc, packet_buffer, packet_buffer_size);
 		} break;
 	}
 
@@ -2069,12 +2102,11 @@ static inline u8 cerver_receive_threads_actual (
 		} break;
 
 		default: {
-			cerver_receive_success (
-				cr, (size_t) rc,
-				buffer, buffer_size
-			);
+			if (!cerver_receive_is_ending (cr)) {
+				cerver_receive_success (cr, (size_t) rc, buffer, buffer_size);
 
-			retval = 0;
+				retval = 0;
+			}
 		} break;
 	}
 
@@ -2096,6 +2128,7 @@ static void cerver_receive_threads_balancer (CerverReceive *cr) {
 		route_id
 		&& (cr->socket->sock_fd > -1)
 		&& cerver_is_running (cr->cerver)
+		&& !cerver_receive_is_ending (cr)
 		&& !balancer_receive (cr)
 	);
 
@@ -2146,15 +2179,12 @@ static void *cerver_receive_threads (void *cerver_receive_ptr) {
 		);
 	}
 
-	// check if the connection has already ended
-	if (cr->socket->sock_fd > -1) {
-		// the player of the client leaves its lobby
-		game_connection_end (cr->cerver, cr->client, cr->connection);
+	// the player of the client leaves its lobby, if the connection has not already ended
+	if (cr->socket->sock_fd > -1) game_connection_end (cr->cerver, cr->client, cr->connection);
 
-		client_remove_connection_with_sock_fd (
-			cr->cerver, cr->client, cr->socket->sock_fd
-		);
-	}
+	if (cr->socket->sock_fd > -1) (void) client_remove_connection (cr->cerver, cr->client, cr->connection);
+
+	else cerver_receive_remove_closed (cr, sock_fd);
 
 	cerver_receive_delete (cr);
 
@@ -2186,9 +2216,10 @@ static void cerver_receive_threads_reject (void *cerver_receive_ptr) {
 	CERVER_STATS_ADD (cr->cerver->stats->total_rejected_connections, 1);
 
 	if (cr->socket->sock_fd > -1) {
-		client_remove_connection_with_sock_fd (
-			cr->cerver, cr->client, cr->socket->sock_fd
-		);
+		// the action of an event could join its client to a lobby
+		game_connection_reject (cr->cerver, cr->client, cr->connection);
+
+		(void) client_remove_connection (cr->cerver, cr->client, cr->connection);
 	}
 
 	cerver_receive_delete (cr);
@@ -2410,7 +2441,9 @@ static inline u8 cerver_receive_http_actual (
 
 			*total_received += rc;
 
+			const Connection *previous = connection_receiving_start (cr->connection);
 			http_receive->handler (http_receive, rc, buffer);
+			connection_receiving_end (previous);
 
 			retval = 0;
 		} break;
@@ -2928,7 +2961,12 @@ static Connection *cerver_connection_create (
 
 	connection_set_send_timeout (connection, cerver->send_timeout);
 
-	if (connection) connection->listener = listener_id;
+	if (connection) {
+		connection->listener = listener_id;
+
+		// before any other thread or method of the application can get it
+		connection->received = (cerver->handler_type != CERVER_HANDLER_TYPE_NONE);
+	}
 
 	return connection;
 
@@ -3154,6 +3192,11 @@ void cerver_new_connection_release (
 		cerver->info->name, connection->socket->sock_fd
 	);
 
+	client_set_dropped (client);
+
+	// the action of an event could join its client to a lobby
+	game_connection_end (cerver, client, connection);
+
 	(void) client_unregister_from_cerver (cerver, client);
 	(void) client_connection_remove (client, connection);
 	client_delete (client);
@@ -3190,6 +3233,38 @@ u8 cerver_register_new_connection_normal_default_select_handler (
 
 }
 
+// the event runs before the handler owns the connection, the receive thread can delete it as soon as it starts
+static u8 cerver_register_new_connection_normal_default_start (
+	Cerver *cerver, Client *client, Connection *connection
+) {
+
+	u8 retval = 0;
+
+	Socket *socket = socket_reference (connection->socket);
+	const i32 sock_fd = socket->sock_fd;
+
+	ClientStart start;
+	client_start_begin (&start, cerver, client);
+
+	cerver_event_trigger (CERVER_EVENT_CLIENT_CONNECTED, cerver, client, connection);
+
+	const bool has = client_start_end (&start, connection, sock_fd);
+
+	if (has && (socket->sock_fd > -1)) {
+		// a connection that no handler took is dropped by the caller, without its client
+		retval = cerver_register_new_connection_normal_default_select_handler (cerver, client, connection);
+		if (retval) cerver_new_connection_release (cerver, client, connection);
+	}
+
+	// the action of the event ended the connection, or dropped its client
+	else if (has) client_remove_closed_connection (cerver, client, connection, socket, sock_fd, false);
+
+	socket_delete (socket);
+
+	return retval;
+
+}
+
 static u8 cerver_register_new_connection_normal_default (
 	Cerver *cerver, Connection *connection
 ) {
@@ -3205,20 +3280,7 @@ static u8 cerver_register_new_connection_normal_default (
 
 			(void) cerver_info_send_info_packet (cerver, client, connection);
 
-			// the event runs before the handler owns the connection,
-			// the receive thread can delete it as soon as it starts
-			cerver_event_trigger (
-				CERVER_EVENT_CLIENT_CONNECTED,
-				cerver,
-				client, connection
-			);
-
-			// a connection that no handler took is dropped by the caller, without its client
-			retval = cerver_register_new_connection_normal_default_select_handler (
-				cerver, client, connection
-			);
-
-			if (retval) cerver_new_connection_release (cerver, client, connection);
+			retval = cerver_register_new_connection_normal_default_start (cerver, client, connection);
 		}
 
 		// the poll is full or it failed, the caller drops the connection
@@ -3677,15 +3739,44 @@ i32 cerver_poll_get_idx_with_sock_fd (Cerver *cerver, i32 sock_fd) {
 
 }
 
-static u8 cerver_poll_register_connection_internal (
-	Cerver *cerver, Connection *connection
-) {
+// the smallest fd is 0, and its reserved slot can not have the -1 of a free one
+#define CERVER_POLL_RESERVED_OFFSET					2
+
+// a slot that is reserved has the fd as a negative that poll () ignores, and that is not the -1 of a free one
+static inline i32 cerver_poll_reserved_fd (const i32 sock_fd) {
+
+	return -sock_fd - CERVER_POLL_RESERVED_OFFSET;
+
+}
+
+// the slot of the sock fd, also when it is only reserved, -1 without one
+static i32 cerver_poll_get_slot (Cerver *cerver, const i32 sock_fd) {
+
+	i32 idx = -1;
+
+	// only a cerver that polls its connections has the fds, and a closed socket has the fd of the free slots
+	if (cerver->fds && (sock_fd > -1)) {
+		idx = cerver_poll_get_idx_with_sock_fd (cerver, sock_fd);
+		if (idx < 0) idx = cerver_poll_get_idx_with_sock_fd (cerver, cerver_poll_reserved_fd (sock_fd));
+	}
+
+	return idx;
+
+}
+
+static bool cerver_poll_slot_is_reserved (const Cerver *cerver, const i32 idx) {
+
+	return (idx > -1) && (cerver->fds[idx].fd < 0);
+
+}
+
+static u8 cerver_poll_register_fd (Cerver *cerver, const i32 fd) {
 
 	u8 retval = 1;
 
 	i32 idx = cerver_poll_get_free_idx (cerver);
 	if (idx > -1) {
-		cerver->fds[idx].fd = connection->socket->sock_fd;
+		cerver->fds[idx].fd = fd;
 		cerver->fds[idx].events = POLLIN;
 		cerver->fds[idx].revents = 0;
 		cerver->current_n_fds++;
@@ -3696,7 +3787,7 @@ static u8 cerver_poll_register_connection_internal (
 		cerver_log (
 			LOG_TYPE_DEBUG, LOG_TYPE_CERVER,
 			"Added sock fd <%d> to cerver %s MAIN poll, idx: %i",
-			connection->socket->sock_fd, cerver->info->name, idx
+			fd, cerver->info->name, idx
 		);
 		#endif
 
@@ -3740,29 +3831,15 @@ static bool cerver_poll_reached_max (Cerver *cerver) {
 
 }
 
-// regsiters a client connection to the cerver's mains poll structure
-// and maps the sock fd to the client
-// returns 0 on success, 1 on error
-u8 cerver_poll_register_connection (
-	Cerver *cerver, Connection *connection
-) {
+// takes a new slot for the fd, called with the poll lock
+static u8 cerver_poll_add (Cerver *cerver, const i32 fd) {
 
 	u8 retval = 1;
 
-	if (cerver && connection) {
-		pthread_mutex_lock (cerver->poll_lock);
+	if (!cerver_poll_reached_max (cerver)) {
+		retval = cerver_poll_register_fd (cerver, fd);
 
-		if (cerver_poll_reached_max (cerver)) {
-			retval = 1;
-		}
-
-		else if (!cerver_poll_register_connection_internal (
-			cerver, connection
-		)) {
-			retval = 0;
-		}
-
-		else {
+		if (retval) {
 			#ifdef CERVER_DEBUG
 			cerver_log (
 				LOG_TYPE_WARNING, LOG_TYPE_NONE,
@@ -3780,17 +3857,72 @@ u8 cerver_poll_register_connection (
 			}
 
 			// try again to register the connection
-			else {
-				retval = cerver_poll_register_connection_internal (
-					cerver, connection
-				);
-			}
+			else retval = cerver_poll_register_fd (cerver, fd);
 		}
-
-		pthread_mutex_unlock (cerver->poll_lock);
 	}
 
 	return retval;
+
+}
+
+// regsiters a client connection to the cerver's mains poll structure
+// and maps the sock fd to the client, one that has a reserved slot starts to be polled in it
+// returns 0 on success, 1 on error
+u8 cerver_poll_register_connection (
+	Cerver *cerver, Connection *connection
+) {
+
+	u8 retval = 1;
+
+	if (cerver && connection) {
+		const i32 sock_fd = connection->socket->sock_fd;
+
+		(void) pthread_mutex_lock (cerver->poll_lock);
+
+		const i32 idx = cerver_poll_get_slot (cerver, sock_fd);
+		if (cerver_poll_slot_is_reserved (cerver, idx)) {
+			cerver->fds[idx].fd = sock_fd;
+			cerver->fds[idx].revents = 0;
+
+			retval = 0;
+		}
+
+		else retval = cerver_poll_add (cerver, sock_fd);
+
+		(void) pthread_mutex_unlock (cerver->poll_lock);
+	}
+
+	return retval;
+
+}
+
+u8 cerver_poll_reserve_connection (Cerver *cerver, Connection *connection) {
+
+	(void) pthread_mutex_lock (cerver->poll_lock);
+
+	const u8 retval = cerver_poll_add (cerver, cerver_poll_reserved_fd (connection->socket->sock_fd));
+
+	(void) pthread_mutex_unlock (cerver->poll_lock);
+
+	return retval;
+
+}
+
+bool cerver_poll_is_reserved (Cerver *cerver, const i32 sock_fd) {
+
+	(void) pthread_mutex_lock (cerver->poll_lock);
+
+	const bool reserved = cerver_poll_slot_is_reserved (cerver, cerver_poll_get_slot (cerver, sock_fd));
+
+	(void) pthread_mutex_unlock (cerver->poll_lock);
+
+	return reserved;
+
+}
+
+void cerver_poll_release_reserved (Cerver *cerver, const i32 sock_fd) {
+
+	if (cerver_poll_is_reserved (cerver, sock_fd)) (void) cerver_poll_unregister_sock_fd (cerver, sock_fd);
 
 }
 
@@ -3803,9 +3935,7 @@ u8 cerver_poll_unregister_sock_fd (Cerver *cerver, const i32 sock_fd) {
 	if (cerver) {
 		pthread_mutex_lock (cerver->poll_lock);
 
-		// get the idx of the sock fd in the cerver poll fds,
-		// only a cerver that polls its connections has them
-		i32 idx = cerver->fds ? cerver_poll_get_idx_with_sock_fd (cerver, sock_fd) : -1;
+		const i32 idx = cerver_poll_get_slot (cerver, sock_fd);
 		if (idx > -1) {
 			cerver->fds[idx].fd = -1;
 			cerver->fds[idx].events = 0;
@@ -3929,6 +4059,7 @@ static void cerver_poll_handle_game_receive (
 
 	if (started) {
 		cerver_poll_receive (cerver, cr, revents, packet_buffer);
+		cerver_receive_remove_closed (cr, sock_fd);
 		lobby_receive_end (&receive);
 	}
 
@@ -3948,6 +4079,7 @@ static inline void cerver_poll_handle_actual_receive (
 
 	if (cr) {
 		cerver_poll_receive (cerver, cr, revents, packet_buffer);
+		cerver_receive_remove_closed (cr, sock_fd);
 
 		cerver_receive_delete (cr);
 	}

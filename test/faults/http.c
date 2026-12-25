@@ -86,8 +86,7 @@ static size_t faults_http_response_header_size (const char *value) {
 
 }
 
-// a response whose header could not be allocated is compiled with only its body
-// (it copied from the NULL header, that memcpy () does not take)
+// a response whose header could not be allocated is not compiled with only its body
 static void faults_http_response_compile (void) {
 
 	HttpCerver *http_cerver = http_cerver_new ();
@@ -108,10 +107,18 @@ static void faults_http_response_compile (void) {
 	faults_disarm (FAULTS_FUNCTION_CALLOC);
 
 	test_check_unsigned_eq (faults_triggered (FAULTS_FUNCTION_CALLOC), triggered + 1, "the header did not fail");
-	test_check_unsigned_eq (result, 0, NULL);
+	test_check_unsigned_eq (result, 1, NULL);
 	test_check_null_ptr (response->header);
-	test_check_unsigned_eq ((unsigned int) response->res_len, (unsigned int) strlen (FAULTS_HTTP_BODY), NULL);
-	test_check (!memcmp (response->res, FAULTS_HTTP_BODY, response->res_len), "the response is not its body");
+	test_check_null_ptr (response->res);
+
+	// with memory again, it is compiled with its header
+	test_check_unsigned_eq (http_response_compile (response), 0, NULL);
+	test_check_unsigned_eq (
+		(unsigned int) response->res_len, (unsigned int) (header_size - 1 + strlen (FAULTS_HTTP_BODY)), NULL
+	);
+
+	http_response_compile_header (NULL);
+	test_check_unsigned_eq (http_response_compile (NULL), 1, NULL);
 
 	http_response_delete (response);
 

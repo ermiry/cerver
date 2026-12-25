@@ -39,6 +39,80 @@
 #include "cerver/utils/log.h"
 #include "cerver/utils/utils.h"
 
+#pragma region receiving
+
+// the connection whose received data the current thread handles
+static __thread const Connection *connection_receiving = NULL;
+
+const Connection *connection_receiving_start (const Connection *connection) {
+
+	const Connection *previous = connection_receiving;
+	connection_receiving = connection;
+
+	return previous;
+
+}
+
+void connection_receiving_end (const Connection *previous) {
+
+	connection_receiving = previous;
+
+}
+
+void connection_receiving_deleted (const Connection *connection) {
+
+	if (connection_receiving == connection) connection_receiving = NULL;
+
+}
+
+bool connection_is_received (Connection *connection) {
+
+	if (!connection->socket) return false;
+
+	(void) pthread_mutex_lock (&connection->socket->close_mutex);
+	const bool received = connection->received;
+	(void) pthread_mutex_unlock (&connection->socket->close_mutex);
+
+	return received;
+
+}
+
+void connection_release (Connection *connection) {
+
+	if (!connection->socket) return;
+
+	(void) pthread_mutex_lock (&connection->socket->close_mutex);
+	connection->received = false;
+	(void) pthread_mutex_unlock (&connection->socket->close_mutex);
+
+}
+
+// returns true when another thread receives from the connection, that is asked to end
+static bool connection_end_request (Connection *connection) {
+
+	if (!connection->socket) return false;
+
+	// the thread that receives from the connection can delete it as soon as the shutdown wakes it up
+	Socket *socket = socket_reference (connection->socket);
+
+	(void) pthread_mutex_lock (&socket->close_mutex);
+
+	const bool requested = connection->received;
+	if (requested) {
+		__atomic_store_n (&connection->shut_down, true, __ATOMIC_RELEASE);
+		if (socket->sock_fd > -1) (void) shutdown (socket->sock_fd, SHUT_RDWR);
+	}
+
+	(void) pthread_mutex_unlock (&socket->close_mutex);
+
+	socket_delete (socket);
+
+	return requested;
+
+}
+
+#pragma endregion
+
 #pragma region end
 
 // the packets that were not sent are deleted
@@ -85,7 +159,7 @@ static void connection_reset_received_data (Connection *connection) {
 void connection_reset (Connection *connection) {
 
 	if (connection) {
-		if (connection_is_active (connection)) connection_end (connection);
+		if (connection_is_active (connection)) connection_close (connection);
 
 		connection_stop_send (connection);
 
@@ -132,14 +206,14 @@ void connection_reset (Connection *connection) {
 }
 
 // ends a connection, only once when two threads end it at the same time
-void connection_end (Connection *connection) {
+void connection_close (Connection *connection) {
 
 	if (connection) {
 		if (connection_take_end (connection)) {
 			#ifdef CONNECTION_DEBUG
 			cerver_log_with_date (
 				LOG_TYPE_DEBUG, LOG_TYPE_CONNECTION,
-				"connection_end () - close fd %d - %s:%u",
+				"connection_close () - close fd %d - %s:%u",
 				connection->socket->sock_fd,
 				connection->ip, (unsigned int) connection->port
 			);
@@ -151,7 +225,7 @@ void connection_end (Connection *connection) {
 			if (socket_close (connection->socket)) {
 				cerver_log_with_date (
 					LOG_TYPE_WARNING, LOG_TYPE_CONNECTION,
-					"connection_end () - close () failed - fd %d - errno %d",
+					"connection_close () - close () failed - fd %d - errno %d",
 					sock_fd, errno
 				);
 			}
@@ -162,13 +236,22 @@ void connection_end (Connection *connection) {
 
 }
 
+// only the thread that receives from a connection closes it, any other one asks for it
+void connection_end (Connection *connection) {
+
+	if (connection && ((connection_receiving == connection) || !connection_end_request (connection))) {
+		connection_close (connection);
+	}
+
+}
+
 void connection_drop (Cerver *cerver, Connection *connection) {
 
 	(void) cerver;
 
 	if (connection) {
 		// close the socket
-		connection_end (connection);
+		connection_close (connection);
 
 		// every connection owns its socket, so it is deleted with it
 		connection_delete (connection);
@@ -184,7 +267,11 @@ u8 connection_drop_request (Connection *connection) {
 
 	if (connection && connection->socket) {
 		__atomic_store_n (&connection->shut_down, true, __ATOMIC_RELEASE);
-		retval = socket_shutdown (connection->socket);
+
+		// the thread that receives from the connection can delete it as soon as the shutdown wakes it up
+		Socket *socket = socket_reference (connection->socket);
+		retval = socket_shutdown (socket);
+		socket_delete (socket);
 	}
 
 	return retval;
