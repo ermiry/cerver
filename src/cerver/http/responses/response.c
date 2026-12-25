@@ -3217,8 +3217,8 @@ static u8 http_response_handle_video_internal (
 			response->header, response->header_len, NULL, 0,
 			HTTP_RESPONSE_SEND_OPTION_HEADER_ONLY
 		)) {
-			// an empty video has no bytes to pipe
-			retval = bytes_range->chunk_size ?
+			// an empty video has no bytes to pipe, and a HEAD request only receives the header
+			retval = (bytes_range->chunk_size && !http_response_is_head (http_receive)) ?
 				http_response_handle_video_pipe (http_receive, video_fd, bytes_range) : 0;
 		}
 
@@ -3265,9 +3265,11 @@ static u8 http_response_handle_video_unsatisfiable (
 static void http_response_video_range_open (CerverHttpBytesRange *bytes_range) {
 
 	const long last = bytes_range->file_size - 1;
-	const long end = bytes_range->start + HTTP_RESPONSE_VIDEO_CHUNK_SIZE - 1;
 
-	bytes_range->end = (end < last) ? end : last;
+	// a start after the end of the video is answered with 416, it can be the biggest number
+	const bool cut = (bytes_range->start <= last) && ((last - bytes_range->start) >= HTTP_RESPONSE_VIDEO_CHUNK_SIZE);
+
+	bytes_range->end = cut ? (bytes_range->start + HTTP_RESPONSE_VIDEO_CHUNK_SIZE - 1) : last;
 
 }
 
@@ -3375,7 +3377,10 @@ u8 http_response_handle_video (
 			.chunk_size = 0
 		};
 
-		(void) http_request_get_bytes_range (http_receive->request, &bytes_range);
+		// RFC 9110: only a GET has a range
+		if (!http_response_is_head (http_receive)) {
+			(void) http_request_get_bytes_range (http_receive->request, &bytes_range);
+		}
 
 		http_response_video_range_check (&bytes_range);
 		http_response_video_range_resolve (&bytes_range);

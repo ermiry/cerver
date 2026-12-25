@@ -213,7 +213,7 @@ CERVER_EXPORT u8 cerver_http_response_send_file (
 
 /**
  * @brief Sends a video as the response of a request: the range of bytes that the request asks for, with 206, or
- * the whole file.
+ * the whole file. A HEAD request only gets the header of the whole file, without its range.
  *
  * @param[in,out] context the context of the request
  * @param[in] filename the path of the video
