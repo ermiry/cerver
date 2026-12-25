@@ -888,6 +888,43 @@ static bool tls_connection_answers_fit (TlsConnection *connection, const u64 ans
 
 }
 
+// the messages of the handshake that the peer sends in a row have a limit; returns false when the connection fails for
+// it, with the mutex held. They are counted before the bytes that came after the last one start the count again
+static bool tls_connection_control_fits (TlsConnection *connection, const size_t read) {
+
+	const bool fits = (connection->control_messages <= TLS_CONTROL_MESSAGES_MAX);
+
+	if (!fits) connection->failed = true;
+	else if (read) connection->control_messages = 0;
+
+	return fits;
+
+}
+
+// reads the session with the mutex held: it ends after each message of the handshake, and it goes on while it has bytes
+// of the peer, because the poller of the connection would not report them
+static CryptoTlsResult tls_connection_session_read (
+	TlsConnection *connection, void *buffer, const size_t size, size_t *read
+) {
+
+	CryptoTlsResult result = CRYPTO_TLS_RESULT_WANT_READ;
+	bool reading = true;
+
+	while (reading) {
+		result = cerver_crypto_provider_tls_session_read (connection->session, buffer, size, read);
+
+		if (!tls_connection_control_fits (connection, *read)) {
+			result = CRYPTO_TLS_RESULT_FAILED;
+			*read = 0;
+		}
+
+		reading = (result == CRYPTO_TLS_RESULT_WANT_READ) && tls_buffer_used (&connection->input);
+	}
+
+	return result;
+
+}
+
 // one decryption with the mutex held; what the provider wrote while it read (an alert, a ticket, a key update)
 // is sent if the socket takes it now, the rest waits for the next send
 static CryptoTlsResult tls_connection_receive_step (
@@ -909,7 +946,7 @@ static CryptoTlsResult tls_connection_receive_step (
 
 	else if (!connection->failed) {
 		const u64 appended = connection->output_appended;
-		result = cerver_crypto_provider_tls_session_read (connection->session, buffer, size, read);
+		result = tls_connection_session_read (connection, buffer, size, read);
 		const u64 answers = connection->output_appended - appended;
 
 		if (result == CRYPTO_TLS_RESULT_CLOSED) connection->received_close = true;

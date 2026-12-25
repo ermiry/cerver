@@ -52,6 +52,14 @@ extern "C" {
  */
 #define TLS_OUTPUT_ANSWERS_MAX				65536
 
+/**
+ * @internal
+ * @brief The messages of the handshake that a cerver takes in a row after it ended, without bytes of the application
+ * between them (the KeyUpdate of TLS 1.3): 2^5. One more fails the connection, a client that updates its keys as it
+ * sends its bytes never gets there.
+ */
+#define TLS_CONTROL_MESSAGES_MAX			32
+
 /** @internal @brief The bytes that a file is read in to be encrypted: 2^16. */
 #define TLS_FILE_BUFFER_SIZE				65536
 
@@ -222,6 +230,12 @@ struct _TlsConnection {
 	u64 output_sent;
 	/** @internal @brief The bytes that the provider wrote by itself while it read, at most the ones of the output that wait. */
 	u64 output_answers;
+
+	/**
+	 * @internal @brief In a cerver, the messages of the handshake that came after it since the last bytes of the
+	 * application, see #TLS_CONTROL_MESSAGES_MAX.
+	 */
+	unsigned int control_messages;
 
 	/** @internal @brief The early data that was read in the handshake and not taken yet. */
 	TlsBuffer early;
