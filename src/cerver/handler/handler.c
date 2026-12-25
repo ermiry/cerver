@@ -3364,10 +3364,9 @@ u8 cerver_register_new_connection_normal_default_select_handler (
 	switch (cerver->handler_type) {
 		case CERVER_HANDLER_TYPE_NONE: break;
 
+		// the connection has its place since it was registered, now the poll starts to receive from it
 		case CERVER_HANDLER_TYPE_POLL: {
-			// nothing to be done, as connection will be handled by poll ()
-			// after being registered to the cerver
-			retval = 0;     // success
+			retval = cerver_handler_register_connection (cerver, client, connection);
 		} break;
 
 		// handle connection in dedicated thread
@@ -3384,7 +3383,7 @@ u8 cerver_register_new_connection_normal_default_select_handler (
 
 }
 
-// the event runs before the handler owns the connection, the receive thread can delete it as soon as it starts
+// the event runs before the handler owns the connection, the thread that receives can delete it as soon as it starts
 static u8 cerver_register_new_connection_normal_default_start (
 	Cerver *cerver, Client *client, Connection *connection
 ) {
@@ -3426,7 +3425,8 @@ static u8 cerver_register_new_connection_normal_default (
 	if (client) {
 		(void) connection_register_to_client (client, connection);
 
-		if (!client_register_to_cerver (cerver, client)) {
+		// with TLS it runs in a thread of its handshakes, that is not the one of the poll
+		if (!client_register_to_cerver_reserved (cerver, client)) {
 			connection_set_active (connection, true);
 
 			(void) cerver_info_send_info_packet (cerver, client, connection);
