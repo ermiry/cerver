@@ -157,7 +157,7 @@ void http_cerver_default_uploads_filename_generator (
 		http_receive->cr->connection->socket->sock_fd,
 		time (NULL),
 		http_receive_upload_sequence (http_receive),
-		(unsigned int) request->n_files,
+		request->n_files,
 		http_multi_part_get_filename (mpart)
 	);
 
