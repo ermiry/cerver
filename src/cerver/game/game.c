@@ -829,6 +829,8 @@ void game_connection_end (Cerver *cerver, Client *client, Connection *connection
 	if (game_cerver_of (cerver) && client && connection) {
 		game_cerver_lock (cerver);
 
+		connection->leaving = true;
+
 		Lobby *lobby = lobby_reference (connection->lobby);
 		Player *player = lobby ? lobby_player_of_client (lobby, client) : NULL;
 		const bool empty = player ? lobby_player_remove (lobby, player) : false;

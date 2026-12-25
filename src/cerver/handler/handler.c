@@ -23,6 +23,7 @@
 #include "cerver/auth/auth.h"
 #include "cerver/auth/hold.h"
 #include "cerver/client/client.h"
+#include "cerver/client/internal.h"
 #include "cerver/connection/connection.h"
 #include "cerver/connection/data.h"
 #include "cerver/connection/end.h"
@@ -761,6 +762,8 @@ static CerverHandlerError cerver_client_packet_handler (
 		// and will close all of its active connections
 		// so drop it from the server
 		case CLIENT_PACKET_TYPE_DISCONNECT: {
+			client_set_dropped (packet->client);
+
 			// the player of the client leaves its lobby
 			game_connection_end (packet->cerver, packet->client, packet->connection);
 
@@ -2389,6 +2392,8 @@ void cerver_new_connection_release (
 		"Cerver %s failed to start the handler of the connection with sock fd <%d>",
 		cerver->info->name, connection->socket->sock_fd
 	);
+
+	client_set_dropped (client);
 
 	(void) client_unregister_from_cerver (cerver, client);
 	(void) client_connection_remove (client, connection);

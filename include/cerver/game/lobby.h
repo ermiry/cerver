@@ -473,7 +473,8 @@ CERVER_PUBLIC void lobby_poll (void *ptr);
  * @param[in] use_default_handler true for the lobby poll
  * @param[in] custom_handler the handler when it does not use the default one
  * @param[in] max_players the max players, 0 takes #LOBBY_DEFAULT_MAX_PLAYERS
- * @return the new lobby, NULL for a NULL argument or on error
+ * @return the new lobby, NULL for a NULL argument, for a client with a connection in a lobby or that is
+ * ending, or on error
  */
 CERVER_EXPORT Lobby *lobby_create (
 	struct _Cerver *cerver, struct _Client *client,
@@ -487,8 +488,8 @@ CERVER_EXPORT Lobby *lobby_create (
  * @param[in] client the client
  * @param[in,out] lobby the lobby
  * @retval 0 the client joined the lobby
- * @retval 1 a NULL argument, a full lobby, a lobby in game, a lobby that ended, a client that is already in it, or
- * the player could not be created
+ * @retval 1 a NULL argument, a full lobby, a lobby in game, a lobby that ended, a client that is already in
+ * one, a client that is ending, or the player could not be created
  */
 CERVER_EXPORT u8 lobby_join (struct _Cerver *cerver, struct _Client *client, Lobby *lobby);
 
