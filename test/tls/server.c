@@ -869,7 +869,7 @@ static void test_server_ticket_rotation (const TestCertificates *certificates) {
 static void test_server_early_data (const TestCertificates *certificates) {
 
 	TlsSettings *settings = server_settings (certificates);
-	tls_settings_set_early_data (settings, SERVER_EARLY_DATA_SIZE);
+	test_check_unsigned_eq (tls_settings_set_early_data (settings, SERVER_EARLY_DATA_SIZE), 0, NULL);
 
 	TlsServer *server = server_start (settings);
 

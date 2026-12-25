@@ -1000,7 +1000,7 @@ static void test_listeners_early_data (const TestCertificates *certificates) {
 
 	TlsSettings *settings = listeners_settings (certificates->server_chain, certificates->server_key);
 	test_check_unsigned_eq (tls_settings_set_ticket_keys (settings, keys), 0, NULL);
-	tls_settings_set_early_data (settings, LISTENERS_EARLY_DATA_SIZE);
+	test_check_unsigned_eq (tls_settings_set_early_data (settings, LISTENERS_EARLY_DATA_SIZE), 0, NULL);
 	test_check_unsigned_eq (cerver_set_tls (server->cerver, settings), 0, NULL);
 
 	settings = listeners_settings (certificates->server_chain, certificates->server_key);

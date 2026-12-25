@@ -83,6 +83,18 @@ typedef struct TestCertificates {
 	char large_chain[TEST_CERTIFICATE_PATH_SIZE];
 	char large_key[TEST_CERTIFICATE_PATH_SIZE];
 
+	// an authority that is not a root, signed by the one of the tests, and a server that it signed
+	char issuer_chain[TEST_CERTIFICATE_PATH_SIZE];
+	char issuer_key[TEST_CERTIFICATE_PATH_SIZE];
+	char issued_chain[TEST_CERTIFICATE_PATH_SIZE];
+	char issued_key[TEST_CERTIFICATE_PATH_SIZE];
+
+	// the ones that it signed for its answers of OCSP: the second one does not say that it can sign them
+	char delegate_chain[TEST_CERTIFICATE_PATH_SIZE];
+	char delegate_key[TEST_CERTIFICATE_PATH_SIZE];
+	char undelegated_chain[TEST_CERTIFICATE_PATH_SIZE];
+	char undelegated_key[TEST_CERTIFICATE_PATH_SIZE];
+
 } TestCertificates;
 
 extern void test_certificates_create (TestCertificates *certificates);

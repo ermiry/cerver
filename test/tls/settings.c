@@ -73,7 +73,11 @@ static void test_settings_setters (void) {
 	test_check_unsigned_eq (tls_settings_set_key_store (settings, "pkcs11", NULL), 0, NULL);
 
 	tls_settings_set_tickets (settings, false);
-	tls_settings_set_early_data (settings, 1 << 14);
+	test_check_unsigned_eq (tls_settings_set_early_data (NULL, 1 << 14), 1, NULL);
+	test_check_unsigned_eq (tls_settings_set_early_data (settings, TLS_EARLY_DATA_MAX_SIZE), 0, NULL);
+	test_check_unsigned_eq (settings->early_data, TLS_EARLY_DATA_MAX_SIZE, NULL);
+	test_check_unsigned_eq (tls_settings_set_early_data (settings, 1 << 14), 0, NULL);
+	test_check_unsigned_eq (tls_settings_set_early_data (settings, TLS_EARLY_DATA_MAX_SIZE + 1), 1, NULL);
 	tls_settings_set_ocsp_stapling (settings, true);
 	tls_settings_set_ktls (settings, true);
 	tls_settings_set_handshake_timeout_milliseconds (settings, 0);
