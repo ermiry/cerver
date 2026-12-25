@@ -24,6 +24,7 @@
 #include "cerver/connection/internal.h"
 #include "cerver/connection/registry.h"
 #include "cerver/core/cerver.h"
+#include "cerver/game/internal.h"
 #include "cerver/handler/handler.h"
 #include "cerver/handler/receive.h"
 #include "cerver/network/network.h"
@@ -232,8 +233,15 @@ u8 connection_unregister_from_cerver_poll (
 	Cerver *cerver, Connection *connection
 ) {
 
-	return (cerver && connection) ?
-		cerver_poll_unregister_connection (cerver, connection) : 1;
+	u8 retval = 1;
+
+	if (cerver && connection) {
+		// a connection that goes from a poll to another is in none of them
+		retval = lobby_connection_is_moving (cerver, connection) ?
+			0 : cerver_poll_unregister_connection (cerver, connection);
+	}
+
+	return retval;
 
 }
 
