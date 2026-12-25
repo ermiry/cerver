@@ -754,6 +754,8 @@ typedef struct Http2Block {
 	bool end_stream;
 	/** @internal @brief Its HEADERS frame opened its stream: the block is the head of a request. */
 	bool opens;
+	/** @internal @brief The bytes of its client that came before its HEADERS frame. */
+	u64 start;
 
 } Http2Block;
 
@@ -771,6 +773,8 @@ typedef struct Http2Connection {
 
 	/** @internal @brief The parser of the frames of its client. */
 	Http2FrameParser parser;
+	/** @internal @brief The bytes of its preface and of the frames that were handled. */
+	u64 received;
 	/** @internal @brief The HPACK of the requests and the one of the responses. */
 	Http2HpackDecoder *decoder;
 	Http2HpackEncoder *encoder;

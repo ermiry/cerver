@@ -108,6 +108,9 @@ void event_loop_delete (EventLoop *loop) {
 		// the backend had the handles of the sockets that accept
 		free (loop->listens);
 
+		free (loop->secure_buffer);
+		free (loop->secure_file_buffer);
+
 		(void) pthread_cond_destroy (&loop->output_condition);
 		(void) pthread_mutex_destroy (&loop->output_mutex);
 
@@ -1038,6 +1041,10 @@ static void event_loop_node_handle (EventNode *node) {
 			event_loop_source_given ((EventSource *) node);
 			break;
 
+		case EVENT_NODE_TYPE_SECURE:
+			http_connection_secure_node (node);
+			break;
+
 		default: break;
 	}
 
@@ -1627,13 +1634,23 @@ static void event_loop_timer_expired (EventTimer *timer, void *loop_ptr) {
 // the completions of a step arrive after its wait, that can have slept any time (a loop without timers sleeps
 // until something happens): the deadlines that they arm count from the time when they arrived, not from the
 // one before the wait. A connection that arrived after an idle loop slept more than its timeouts would have
-// been born with its deadline in the past
+// been born with its deadline in the past.
+// The first completion of a wait also says that the loop is awake: what the handler of a completion gives to
+// its own loop (the node of a connection with TLS) is taken from the queue in this same step, so it does not
+// write the wake up of its backend. No wake up is lost: the loop says that it sleeps before it looks at its
+// queue, a thread that gives queues before it looks at whether the loop sleeps, and between this completion and
+// the next time that the loop sleeps the loop always takes its queue again (after each wait, and before it
+// waits). What a thread gives meanwhile is taken in this step, or seen before the next wait.
+// A backend must never give a completion and then sleep again inside one wait: what was given in between would
+// stay in the queue of a loop that sleeps
 static void event_loop_completion_time (EventLoop *loop) {
 
 	if (!loop->now_read) {
 		loop->now = loop->clock ();
 
 		loop->now_read = true;
+
+		__atomic_store_n (&loop->sleeping, false, __ATOMIC_SEQ_CST);
 	}
 
 }
@@ -1856,7 +1873,7 @@ static bool event_loop_is_finished (const EventLoop *loop) {
 
 	return __atomic_load_n (&loop->finishing, __ATOMIC_SEQ_CST)
 		&& !__atomic_load_n (&loop->n_connections, __ATOMIC_ACQUIRE)
-		&& !loop->n_ending && !event_loop_listens_busy (loop)
+		&& !loop->n_ending && !loop->n_secure_nodes && !event_loop_listens_busy (loop)
 		&& !__atomic_load_n (&loop->n_sources, __ATOMIC_SEQ_CST);
 
 }

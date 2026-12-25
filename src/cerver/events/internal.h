@@ -206,7 +206,13 @@ typedef enum EventNodeType {
 	 */
 	EVENT_NODE_TYPE_DEFERRED			= 3,
 	/** @internal @brief A source of the loop (struct EventSource) that another thread gives to it. */
-	EVENT_NODE_TYPE_SOURCE				= 4
+	EVENT_NODE_TYPE_SOURCE				= 4,
+	/**
+	 * @internal
+	 * @brief A connection whose TLS holds plaintext that it did not take while a thread of a pool had its request:
+	 * the loop gives it once the connection reads again.
+	 */
+	EVENT_NODE_TYPE_SECURE				= 5
 
 } EventNodeType;
 
@@ -585,6 +591,25 @@ typedef struct EventLoop {
 	 * the loop does not end until their memory came back.
 	 */
 	unsigned int n_ending;
+	/**
+	 * @internal
+	 * @brief The nodes of the connections with TLS that are in its queue (#EVENT_NODE_TYPE_SECURE): a connection
+	 * that ended with its node there is released when the node runs, and the loop does not end before.
+	 */
+	unsigned int n_secure_nodes;
+	/**
+	 * @internal
+	 * @brief The connection with TLS whose plaintext is being given to it now, NULL outside of it: a connection
+	 * that ends takes itself out, so who gives its plaintext knows that it ended without reading its memory.
+	 */
+	struct HttpConnection *secure_delivering;
+	/**
+	 * @internal
+	 * @brief Where the plaintext of a record is decrypted, and where a record of a file is read to be encrypted:
+	 * #TLS_RECORD_PLAINTEXT_SIZE bytes each one, NULL until the first connection with TLS of the loop.
+	 */
+	char *secure_buffer;
+	char *secure_file_buffer;
 	/** @internal @brief The connections whose request has not been given to the pool to be handled; atomic. */
 	unsigned int n_pending;
 	/**

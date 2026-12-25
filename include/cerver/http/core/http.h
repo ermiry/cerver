@@ -382,6 +382,8 @@ CERVER_PUBLIC const char *cerver_http_client_state_string (
  * @param[in] context the context of the request
  * @return HTTP_CLIENT_STATE_CONNECTED, HTTP_CLIENT_STATE_CLOSED when the client closed its side (an EOF), or
  * HTTP_CLIENT_STATE_RESET when its connection failed (a RST) and for a NULL context; a gone client never comes back
+ * @warning It looks at the socket of the client, also with TLS: a client that ended its session (its close_notify)
+ * and did not close its socket yet is still HTTP_CLIENT_STATE_CONNECTED.
  * @since 3.0b-12 it replaces http_receive_get_client_state ().
  */
 CERVER_EXPORT CerverHttpClientState cerver_http_context_client_state (

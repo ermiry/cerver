@@ -4178,6 +4178,20 @@ u8 http_response_send_gateway_timeout (const int sock_fd) {
 
 }
 
+const char *http_response_abandoned_bytes (const CerverHttpStatus status, size_t *length) {
+
+	const char *bytes = http_response_service_unavailable;
+	*length = sizeof (http_response_service_unavailable) - 1;
+
+	if (status == HTTP_STATUS_GATEWAY_TIMEOUT) {
+		bytes = http_response_gateway_timeout;
+		*length = sizeof (http_response_gateway_timeout) - 1;
+	}
+
+	return bytes;
+
+}
+
 #pragma endregion
 
 #pragma region writer
