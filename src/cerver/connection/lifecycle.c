@@ -144,7 +144,7 @@ u8 connection_init (Connection *connection) {
 // it is ending, or its client is being torn down
 static bool connection_connect_cancelled (const Connection *connection) {
 
-	return connection->ending || client_teardown_is_requested (connection->client);
+	return __atomic_load_n (&connection->ending, __ATOMIC_ACQUIRE) || client_teardown_is_requested (connection->client);
 
 }
 

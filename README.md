@@ -4,17 +4,21 @@
 ![Cerver Continuous Integration](https://github.com/ermiry/cerver/actions/workflows/build.yml/badge.svg)
 ![Cerver Tests](https://github.com/ermiry/cerver/actions/workflows/test.yml/badge.svg)
 
-**Cerver** is a framework, created by Ermiry, to build fast and reliable servers in C, also usable from C++. It is a single shared library, `libcerver.so`, that only depends on pthreads, with everything that a server needs out of the box: sockets and connections, the packets of its own protocol, handlers and threads, authentication and sessions, a load balancer, file transfers, game lobbies and the collections and utilities that all of them are built with.
+**Cerver** is a framework, created by Ermiry, to build fast and reliable servers in C, also usable from C++. It is a single shared library, `libcerver.so`, with everything that a server needs out of the box: sockets and connections, the packets of its own protocol, handlers and threads, authentication and sessions, a load balancer, file transfers, game lobbies, an HTTP server and the collections and utilities that all of them are built with.
+
+This is the 2.0 line, the one with the HTTP server. It depends on pthreads and OpenSSL, and optionally on zlib for the compression of the HTTP responses.
 
 ## Goal
 
-An easy to use framework that any developer can take and deploy with confidence: software that is healthy, scalable and fast at the same time. Cerver takes care of the networking, the threads and the lifecycle of every connection, so an application only writes what to do with each packet.
+An easy to use framework that any developer can take and deploy with confidence: software that is healthy, scalable and fast at the same time. Cerver takes care of the networking, the threads and the lifecycle of every connection, so an application only writes what to do with each packet or each request.
 
 ## Motivation
 
-Cerver started in 2018 as the multiplayer server of a game. Linux exposes a socket as a plain file descriptor, a number to read from and write into, and it is the job of the developer to turn those bytes into packets and give them a meaning. Learning how much a C program can do with that, it became clear that the same code could be the base of any kind of server, not only one for games. So the code was rewritten with speed, simplicity and scalability in mind: the packets were split in types that are handled independently, then came the clients and their connections, and on top of them the features that saved every server from reinventing them, like lobbies and players for games, authentication, sessions and a load balancer.
+Cerver started in 2018 as the multiplayer server of a game. Linux exposes a socket as a plain file descriptor, a number to read from and write into, and it is the job of the developer to turn those bytes into packets and give them a meaning. Learning how much a C program can do with that, it became clear that the same code could be the base of any kind of server, not only one for games. So the code was rewritten with speed, simplicity and scalability in mind: the packets were split in types that are handled independently, then came the clients and their connections, and on top of them the features that saved every server from reinventing them, like lobbies and players for games, authentication, sessions, a load balancer and an HTTP server for web services.
 
 ## Capabilities
+
+### The core
 
 - **TCP and UDP** cervers and clients, in **IPv4 and IPv6**: bind addresses, IPv6 only or dual stack sockets, and link local zones
 - **Handler types** for TCP: a single thread with `poll ()`, or a thread per connection, from a thread pool or detachable
@@ -31,17 +35,31 @@ Cerver started in 2018 as the multiplayer server of a game. Linux exposes a sock
 - **Events and errors** to run your actions when something happens in a cerver or a client
 - **Stats** of every cerver, client, connection, handler and request type, with histograms of their timings
 - **Graceful shutdowns** that drain the work in progress before releasing anything
-- **Quality**: zero warnings with gcc, g++ and clang, unit and integration tests in IPv4 and IPv6, AddressSanitizer, UndefinedBehaviorSanitizer, ThreadSanitizer, valgrind, fuzzing, failures of memory and threads injected in the tests, and the static analyzers gcc `-fanalyzer`, scan-build, clang-tidy and cppcheck in every change
-- **Documentation**: every public header with Doxygen (`make docs`) and the wiki in [docs](./docs)
+
+### HTTP
+
+- **An HTTP/1.1 server** in a `CERVER_TYPE_WEB` cerver, that handles each request in its thread pool, with keep alive, pipelining and limits for the headers and the body
+- **Routes** in a radix tree, with groups that pass their settings to their subgroups and endpoints, path parameters with validators, wildcards, middlewares, and automatic `OPTIONS`, 405 and 308 responses
+- **JWT authentication** with HMAC, RSA or ECDSA keys (HS, RS and ES of 256, 384 and 512 bits), validated against their algorithm when the cerver starts
+- **Uploads** of multipart forms, with their own limits and a path that never keeps the files of a request that failed
+- **JSON** to parse the bodies and to build the responses
+- **Responses** with files, streams and chunked bodies, ETag and 304, gzip with zlib, CORS by origin and the headers of every response
+- **Behind a proxy**: the real address of the client from the trusted proxies, and a request id
+- **Metrics** of the routes, the requests and their responses, and the requests that their clients abandoned at each stage
+- **Admin routes** to inspect a running cerver
+
+### Quality
+
+Zero warnings with gcc, g++ and clang, unit and integration tests in IPv4 and IPv6, AddressSanitizer, UndefinedBehaviorSanitizer, ThreadSanitizer, valgrind and fuzzing in every change, the HTTP server tested behind nginx and with clients that leave in every part of a request.
 
 ## Versions
 
 | Line | Branch | What it is |
 |---|---|---|
-| **1.x** | `master` (releases), `core` (development), `beta` | The core of cerver: everything above, without HTTP. The 1.9 is its last line, its fixes are 1.9.N releases (the reads of the client in the 1.9.1, the ports between the lines and the backlog in the 1.9.2, the stats requests, the resync of the receive and SHA-256 with ARMv8 in the 1.9.3, the pending fixes of the core before the 2.0 in the 1.9.4, the names of the received files that never overwrite another one and the wiki up to the 1.9.5 in the 1.9.5, more than one address and port where a cerver listens and the drain of a thpool with a deadline in the 1.9.6, macOS in a later 1.9.N) |
-| **2.0** | `http` (development), `http-beta` | Everything in the core, plus an HTTP server: routes, JWT authentication, uploads, JSON. It reaches `master` with the release 2.0 |
-| **2.1** | `nightly` (development), `nightly-beta` | Experimental: an event loop, real keep alive, pools and WebSocket |
-| **3.0** | `labs` (development), `labs-beta` | Experimental: cerver with its own code only (its own JSON, JWT and HTTP parser), and an I/O over io_uring as its goal |
+| **2.0** | `master` (releases), `http` (development), `http-beta` | The core of cerver and its HTTP server. Its fixes are 2.0.N releases |
+| **2.1** | `nightly` (development), `nightly-beta` | Experimental: an event loop, real keep alive and WebSocket |
+| **3.0** | `labs` (development), `labs-beta` | Experimental: cerver with its own code only, and an I/O over io_uring as its goal |
+| **1.x** | `core` | The core without HTTP. The 1.9.10 is its last release, also for security fixes |
 
 The changes between versions are in [CHANGELOG.md](./CHANGELOG.md) and [incompatibilities.md](./incompatibilities.md).
 
@@ -51,6 +69,7 @@ Cerver builds in Linux with gcc 16.2 and `make`:
 
 ``` bash
 make -j4                         # bin/libcerver.so
+make ZLIB=1 -j4                  # with the gzip of the HTTP responses
 make examples -j4                # examples/bin
 sudo make install                # /usr/local/lib/libcerver.so and /usr/local/include/cerver
 ```
@@ -142,15 +161,73 @@ LD_LIBRARY_PATH=bin ./examples/bin/start server
 LD_LIBRARY_PATH=bin ./examples/bin/start client
 ```
 
+### A web cerver
+
+[examples/web/web.c](./examples/web/web.c) is a web cerver with static files and a few routes. A web cerver is created with `CERVER_TYPE_WEB`, and its routes are registered in its `HttpCerver`:
+
+``` c
+web_cerver = cerver_create (
+	CERVER_TYPE_WEB, "web-cerver", 8080, PROTOCOL_TCP, false, 2
+);
+
+if (web_cerver) {
+	cerver_set_thpool_n_threads (web_cerver, 4);
+	cerver_set_handler_type (web_cerver, CERVER_HANDLER_TYPE_THREADS);
+
+	HttpCerver *http_cerver = (HttpCerver *) web_cerver->cerver_data;
+
+	http_cerver_static_path_add (http_cerver, "./examples/web/public");
+
+	// GET /test
+	HttpRoute *test_route = http_route_create (REQUEST_METHOD_GET, "test", test_handler);
+	http_cerver_route_register (http_cerver, test_route);
+
+	if (!cerver_start (web_cerver)) {
+		finish ();
+	}
+
+	else {
+		(void) cerver_teardown (web_cerver);
+	}
+}
+```
+
+Each handler gets the request and sends its response:
+
+``` c
+static void test_handler (
+	const struct _HttpReceive *http_receive,
+	const HttpRequest *request
+) {
+
+	(void) request;
+
+	HttpResponse *res = http_response_json_msg (
+		HTTP_STATUS_OK, "Test route works!"
+	);
+
+	if (res) {
+		(void) http_response_send (res, http_receive);
+		http_response_delete (res);
+	}
+
+}
+```
+
+``` bash
+LD_LIBRARY_PATH=bin ./examples/bin/web/web
+curl http://localhost:8080/test
+```
+
 To install a released version, `cerver-install.sh` downloads it, builds it and installs it in `/usr/local`.
 
 ## Documentation
 
-The [wiki](https://github.com/ermiry/cerver/wiki) has the guides of every module of the core and the reference of its whole API: the concepts, the lifecycle of a cerver, the protocol, building, the examples and the tests.
+The [wiki](https://github.com/ermiry/cerver/wiki) has the guides of every module of the core and the reference of its whole API: the concepts, the lifecycle of a cerver, the protocol, building, the examples and the tests. It also has the pages of the HTTP server, and the [migration](https://github.com/ermiry/cerver/wiki/Migration) from the 1.9 to the 2.0.
 
 ## Examples
 
-[examples](./examples) has a program for each feature: handlers, requests, threads, authentication, sessions, admins, files, the load balancer and its services, games and the clients for them. The wiki describes what each one shows.
+[examples](./examples) has a program for each feature: handlers, requests, threads, authentication, sessions, admins, files, the load balancer and its services, games and the clients for them. [examples/web](./examples/web) has the web cervers: routes, JSON, JWT authentication, an API, uploads, multiple handlers, jobs, workers, videos and the admin routes.
 
 ## Tests
 
@@ -160,6 +237,9 @@ The tests run in Docker with gcc 16.2:
 docker build -t ermiry/cerver:test -f Dockerfile.test .
 docker run --rm ermiry/cerver:test bash test/run.sh     # the unit tests
 bash test/integration.sh                                # cervers with their clients, in IPv4 and IPv6
+bash test/nginx/run.sh                                  # the web cervers behind nginx
+bash test/disconnect.sh                                 # the clients that leave in every part of a request
+bash test/performance.sh                                # the allocations per request and the requests per second
 ```
 
 Build the image with `--build-arg SANITIZER=address,undefined` (or `thread`) to run them with the sanitizers.

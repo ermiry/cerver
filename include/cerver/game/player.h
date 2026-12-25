@@ -147,8 +147,7 @@ CERVER_PRIVATE u8 player_register_to_lobby_poll (struct _Lobby *lobby, Player *p
  * @param[in,out] lobby the lobby
  * @param[in] player the player, with its client; the lobby owns it
  * @retval 0 the player was registered
- * @retval 1 a NULL argument, a client with a connection in a lobby or that is ending, or it could not be
- * inserted
+ * @retval 1 a NULL argument, a client that is in a lobby or that is ending, or it could not be inserted
  * @note For the internal methods of cerver, with the lock of the game cerver.
  */
 CERVER_PRIVATE u8 player_register_to_lobby (struct _Lobby *lobby, Player *player);

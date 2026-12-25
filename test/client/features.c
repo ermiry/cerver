@@ -6,6 +6,9 @@
 
 #include <pthread.h>
 
+#include <sys/socket.h>
+#include <unistd.h>
+
 #include <cerver/collections/dlist.h>
 
 #include <cerver/auth/sessions.h>
@@ -22,6 +25,7 @@
 #include <cerver/core/start.h>
 #include <cerver/handler/events.h>
 #include <cerver/handler/handler.h>
+#include <cerver/network/socket.h>
 #include <cerver/packets/packets.h>
 
 #include "../test.h"
@@ -35,6 +39,7 @@
 // - the reconnection resolves the host again and finds the cerver in its other address
 // - connection_reconnect () closes the socket and the connection connects again
 // - the end of a connection that waits to reconnect does not wait the reconnect time
+// - a connection that is taken out of its client belongs to the application, that deletes it at any moment
 // - packet_init_ping () and packet_init_request () send a header with the local version
 // - a client authenticates and gets a session token, and a second connection
 //   authenticates with the token and is added to the same client of the cerver
@@ -52,6 +57,7 @@
 #define FEATURES_PACKETS				64
 #define FEATURES_REQUEST_ECHO			1
 #define FEATURES_REQUEST_LARGE			2
+#define FEATURES_REQUEST_CLOSE			3
 
 // more than the socket buffers, so the send finds a full socket
 #define FEATURES_LARGE_PACKET_SIZE		(1 << 24)
@@ -60,6 +66,17 @@
 #define FEATURES_RECONNECT_SECONDS		1
 #define FEATURES_LONG_RECONNECT_SECONDS	32
 #define FEATURES_END_MAX_SECONDS		4
+#define FEATURES_INTERVAL_NANOSECONDS	1000000
+#define FEATURES_HOLD_NANOSECONDS		256000000
+
+// the connections that are taken out while they end, from some time before it to some time after it
+#define FEATURES_TAKEN_OUT_ROUNDS		128
+#define FEATURES_TAKEN_OUT_STEPS		16
+#define FEATURES_STEP_NANOSECONDS		32000
+
+// the connections that are deleted while they connect again, each one some time after the wait
+#define FEATURES_TAKEN_OUT_RECONNECTS	8
+#define FEATURES_RECONNECTS_NANOSECONDS	128000
 
 #define FEATURES_RECEIVE_FLAGS			0
 
@@ -95,11 +112,18 @@ static unsigned int connected_events = 0;
 static unsigned int close_events = 0;
 static unsigned int failed_events = 0;
 
+static unsigned int unregister_refused = 0;
+static unsigned int unregister_done = 0;
+
 static unsigned int success_auth_events = 0;
 static unsigned int new_connection_events = 0;
 static unsigned int failed_auth_events = 0;
 
 static unsigned int large_packets = 0;
+
+// what the handler of the client does with the connection of its packet
+static bool handler_deletes = false;
+static bool handler_ends = false;
 
 static void features_counters_reset (void) {
 
@@ -110,6 +134,9 @@ static void features_counters_reset (void) {
 	connected_events = 0;
 	close_events = 0;
 	failed_events = 0;
+
+	unregister_refused = 0;
+	unregister_done = 0;
 
 	success_auth_events = 0;
 	new_connection_events = 0;
@@ -141,6 +168,20 @@ static void features_cerver_app_handler (void *packet_ptr) {
 		(void) packet_send (response, 0, NULL, false);
 
 		packet_delete (response);
+	}
+
+	else if (packet->header.request_type == FEATURES_REQUEST_CLOSE) {
+		Packet *close_packet = packet_generate_request (
+			PACKET_TYPE_CLIENT, CLIENT_PACKET_TYPE_CLOSE_CONNECTION, NULL, 0
+		);
+
+		test_check_ptr (close_packet);
+
+		packet_set_network_values (close_packet, packet->cerver, packet->client, packet->connection, NULL);
+
+		(void) packet_send (close_packet, 0, NULL, false);
+
+		packet_delete (close_packet);
 	}
 
 }
@@ -286,6 +327,8 @@ static void features_client_app_handler (void *packet_ptr) {
 	const Packet *packet = (const Packet *) packet_ptr;
 
 	if (packet->header.request_type == FEATURES_REQUEST_ECHO) {
+		if (handler_deletes) connection_delete (packet->connection);
+		if (handler_ends) (void) client_connection_end (packet->client, packet->connection);
 		test_counter_add (&echoes);
 	}
 
@@ -958,6 +1001,499 @@ static void test_features_auth_schema (void) {
 
 #pragma endregion
 
+#pragma region taken out
+
+// a connection that was started and that the application took out of its client
+static Connection *features_taken_out (Client *client, const u16 port, const unsigned int reconnect) {
+
+	Connection *connection = features_connection_create (client, port);
+	if (reconnect) connection_set_attempt_reconnect (connection, reconnect);
+
+	test_check_int_eq (client_connect_and_start (client, connection), 0, NULL);
+
+	features_send_echoes (client, connection, 1);
+	features_check_echoes (1);
+
+	test_check_int_eq (client_connection_unregister (client, connection), 0, NULL);
+	test_check_unsigned_eq (dlist_size (client->connections), 0, NULL);
+
+	return connection;
+
+}
+
+static unsigned int features_update_threads (Client *client) {
+
+	(void) pthread_mutex_lock (client->lock);
+	const unsigned int threads = client->n_update_threads;
+	(void) pthread_mutex_unlock (client->lock);
+
+	return threads;
+
+}
+
+static void features_wait_threads (Client *client) {
+
+	const struct timespec interval = { 0, FEATURES_INTERVAL_NANOSECONDS };
+	const double deadline = test_wait_now () + (double) TEST_WAIT_SECONDS;
+	while (features_update_threads (client) && (test_wait_now () < deadline)) (void) nanosleep (&interval, NULL);
+
+	test_check_unsigned_eq (features_update_threads (client), 0, "the thread of the connection did not end");
+
+}
+
+static void features_check_soon (const double start, const char *message) {
+
+	test_check ((test_wait_now () - start) < (double) (FEATURES_END_MAX_SECONDS * test_time_scale ()), message);
+
+}
+
+// its thread ended and closed it, and did not delete it
+static void features_check_taken_out (Client *client, Connection *connection) {
+
+	features_wait_threads (client);
+
+	// a deleted connection is the first one that is used again
+	Connection *other = connection_new ();
+	test_check (other != connection, "its thread deleted it");
+	connection_delete (other);
+
+	test_check_int_eq (connection_get_state (connection), CONNECTION_STATE_DISCONNECTED, NULL);
+
+}
+
+// the cerver closes it: its thread closes it too, and it still belongs to the application
+static void test_features_taken_out_closed (void) {
+
+	features_counters_reset ();
+
+	const u16 port = features_port++;
+
+	FeaturesCerver features = CERVER_ZERO_INITIALIZER;
+	features_cerver_start (&features, port);
+
+	Client *client = features_client_create ();
+	Connection *connection = features_taken_out (client, port, 0);
+	test_check_int_eq (client_connection_end (client, connection), 1, "it is not of the client");
+
+	features_cerver_stop (&features);
+
+	test_check_unsigned_eq (test_wait_counter (&close_events, 1, TEST_WAIT_SECONDS), 1, NULL);
+	features_check_taken_out (client, connection);
+	test_check_int_eq (client_connection_end (client, connection), 1, "it is not of the client");
+
+	connection_delete (connection);
+	test_check_unsigned_eq (close_events, 1, NULL);
+
+	test_check_unsigned_eq (client_teardown (client), 0, NULL);
+
+}
+
+// a close packet of the cerver and an end from its own handler only close it
+static void test_features_taken_out_end_inside (void) {
+
+	const u16 port = features_port++;
+
+	FeaturesCerver features = CERVER_ZERO_INITIALIZER;
+	features_cerver_start (&features, port);
+
+	features_counters_reset ();
+	Client *client = features_client_create ();
+	Connection *connection = features_taken_out (client, port, 0);
+	Packet *packet = packet_create_request (PACKET_TYPE_APP, FEATURES_REQUEST_CLOSE);
+	test_check_ptr (packet);
+	packet_set_network_values (packet, NULL, client, connection, NULL);
+	test_check_unsigned_eq (packet_send (packet, 0, NULL, false), 0, NULL);
+	packet_delete (packet);
+	test_check_unsigned_eq (test_wait_counter (&close_events, 1, TEST_WAIT_SECONDS), 1, NULL);
+	features_check_taken_out (client, connection);
+	connection_delete (connection);
+	test_check_unsigned_eq (client_teardown (client), 0, NULL);
+
+	features_counters_reset ();
+	client = features_client_create ();
+	connection = features_taken_out (client, port, 0);
+	handler_ends = true;
+	features_send_echoes (client, connection, 1);
+	features_check_echoes (2);
+	features_check_taken_out (client, connection);
+	handler_ends = false;
+	connection_delete (connection);
+	test_check_unsigned_eq (client_teardown (client), 0, NULL);
+
+	features_cerver_stop (&features);
+
+}
+
+// in its close event a connection is ending: who ends it deletes it
+static void *features_client_event_unregister (void *event_data_ptr) {
+
+	ClientEventData *event_data = (ClientEventData *) event_data_ptr;
+
+	const int retval = client_connection_unregister (
+		(Client *) event_data->client, (Connection *) event_data->connection
+	);
+
+	test_counter_add (retval ? &unregister_refused : &unregister_done);
+
+	client_event_data_delete (event_data);
+
+	return NULL;
+
+}
+
+static Client *features_client_unregisters (void) {
+
+	Client *client = features_client_create ();
+	(void) client_event_register (
+		client, CLIENT_EVENT_CONNECTION_CLOSE, features_client_event_unregister, NULL, NULL, false, false
+	);
+
+	return client;
+
+}
+
+// it can not be taken out while it ends
+static void test_features_taken_out_ending (void) {
+
+	features_counters_reset ();
+
+	const u16 port = features_port++;
+
+	FeaturesCerver features = CERVER_ZERO_INITIALIZER;
+	features_cerver_start (&features, port);
+
+	Client *client = features_client_unregisters ();
+	Connection *connection = features_connection_create (client, port);
+	test_check_int_eq (client_connect_and_start (client, connection), 0, NULL);
+	features_cerver_stop (&features);
+
+	test_check_unsigned_eq (test_wait_counter (&unregister_refused, 1, TEST_WAIT_SECONDS), 1, NULL);
+	features_wait_threads (client);
+	test_check_unsigned_eq (unregister_done, 0, NULL);
+	test_check_unsigned_eq (dlist_size (client->connections), 0, NULL);
+
+	test_check_unsigned_eq (client_teardown (client), 0, NULL);
+
+}
+
+// holds the thread of the connection in its close event, while another thread takes its end
+static void *features_client_event_hold (void *event_data_ptr) {
+
+	test_counter_add (&close_events);
+
+	const struct timespec hold = { 0, FEATURES_HOLD_NANOSECONDS };
+	(void) nanosleep (&hold, NULL);
+
+	client_event_data_delete ((ClientEventData *) event_data_ptr);
+
+	return NULL;
+
+}
+
+// it belongs to another client when its cerver closes it, and that client ends it meanwhile: only that one deletes it
+static void test_features_taken_out_registered (void) {
+
+	features_counters_reset ();
+
+	const u16 port = features_port++;
+
+	FeaturesCerver features = CERVER_ZERO_INITIALIZER;
+	features_cerver_start (&features, port);
+
+	Client *client = features_client_create ();
+	(void) client_event_register (
+		client, CLIENT_EVENT_CONNECTION_CLOSE, features_client_event_hold, NULL, NULL, false, false
+	);
+	Connection *connection = features_taken_out (client, port, 0);
+
+	Client *other = features_client_unregisters ();
+	test_check_int_eq (client_connection_register (other, connection), 0, NULL);
+	features_cerver_stop (&features);
+
+	test_check_unsigned_eq (test_wait_counter (&close_events, 1, TEST_WAIT_SECONDS), 1, NULL);
+	test_check_int_eq (client_connection_end (other, connection), 0, NULL);
+	test_check_unsigned_eq (unregister_refused, 1, NULL);
+	test_check_unsigned_eq (unregister_done, 0, "it was taken out while it ended");
+	test_check_unsigned_eq (dlist_size (other->connections), 0, NULL);
+
+	test_check_unsigned_eq (client_teardown (other), 0, NULL);
+	test_check_unsigned_eq (client_teardown (client), 0, NULL);
+
+}
+
+// it is deleted while its thread ends
+static void test_features_taken_out_closing (void) {
+
+	features_counters_reset ();
+
+	const u16 port = features_port++;
+
+	FeaturesCerver features = CERVER_ZERO_INITIALIZER;
+	features_cerver_start (&features, port);
+
+	Client *client = features_client_create ();
+	Connection *connection = features_taken_out (client, port, 0);
+
+	features_cerver_stop (&features);
+	test_check_unsigned_eq (test_wait_counter (&close_events, 1, TEST_WAIT_SECONDS), 1, NULL);
+	connection_delete (connection);
+
+	test_check_unsigned_eq (client_teardown (client), 0, NULL);
+
+}
+
+// it is deleted while its thread receives, and its cerver does not close it
+static void test_features_taken_out_delete (void) {
+
+	features_counters_reset ();
+
+	const u16 port = features_port++;
+
+	FeaturesCerver features = CERVER_ZERO_INITIALIZER;
+	features_cerver_start (&features, port);
+
+	Client *client = features_client_create ();
+	Connection *connection = features_connection_create (client, port);
+	connection_set_update_timeout (connection, FEATURES_LONG_RECONNECT_SECONDS);
+	test_check_int_eq (client_connect_and_start (client, connection), 0, NULL);
+	test_check_int_eq (client_connection_unregister (client, connection), 0, NULL);
+
+	const double start = test_wait_now ();
+	connection_delete (connection);
+	features_check_soon (start, "the thread was not woken up");
+	features_wait_threads (client);
+
+	test_check_unsigned_eq (client_teardown (client), 0, NULL);
+	features_cerver_stop (&features);
+
+}
+
+// it is deleted while its thread waits to connect again
+static void test_features_taken_out_reconnect (void) {
+
+	features_counters_reset ();
+
+	const u16 port = features_port++;
+
+	FeaturesCerver features = CERVER_ZERO_INITIALIZER;
+	features_cerver_start (&features, port);
+
+	Client *client = features_client_create ();
+	Connection *connection = features_taken_out (client, port, FEATURES_LONG_RECONNECT_SECONDS);
+
+	features_cerver_stop (&features);
+	test_check_unsigned_eq (test_wait_counter (&close_events, 1, TEST_WAIT_SECONDS), 1, NULL);
+
+	const double start = test_wait_now ();
+	connection_delete (connection);
+	features_check_soon (start, "it waited the reconnect time");
+	features_wait_threads (client);
+	test_check_unsigned_eq (connected_events, 1, "it connected again");
+
+	test_check_unsigned_eq (client_teardown (client), 0, NULL);
+
+}
+
+// it is deleted while its thread connects again: neither lost nor connected
+static void test_features_taken_out_reconnecting (void) {
+
+	const u16 port = features_port++;
+
+	FeaturesCerver features = CERVER_ZERO_INITIALIZER;
+	features_cerver_start (&features, port);
+
+	for (unsigned int round = 0; round < FEATURES_TAKEN_OUT_RECONNECTS; round++) {
+		features_counters_reset ();
+
+		Client *client = features_client_create ();
+		Connection *connection = features_taken_out (client, port, FEATURES_RECONNECT_SECONDS);
+		connection_set_update_timeout (connection, FEATURES_LONG_RECONNECT_SECONDS);
+		test_check_unsigned_eq (connection_reconnect (connection), 0, NULL);
+
+		// around the moment when it connects again
+		const struct timespec wait = { FEATURES_RECONNECT_SECONDS, (long) round * FEATURES_RECONNECTS_NANOSECONDS };
+		(void) nanosleep (&wait, NULL);
+
+		const double start = test_wait_now ();
+		connection_delete (connection);
+		features_check_soon (start, "nothing woke up the thread that connected again");
+
+		test_check_unsigned_eq (client_teardown (client), 0, NULL);
+	}
+
+	features_cerver_stop (&features);
+
+}
+
+// the client ends before the connection that was taken out of it
+static void test_features_taken_out_teardown (void) {
+
+	features_counters_reset ();
+
+	const u16 port = features_port++;
+
+	FeaturesCerver features = CERVER_ZERO_INITIALIZER;
+	features_cerver_start (&features, port);
+
+	Client *client = features_client_create ();
+	Connection *connection = features_taken_out (client, port, 0);
+
+	test_check_unsigned_eq (client_teardown (client), 0, NULL);
+	connection_delete (connection);
+
+	features_cerver_stop (&features);
+
+}
+
+static void *features_client_event_delete (void *event_data_ptr) {
+
+	ClientEventData *event_data = (ClientEventData *) event_data_ptr;
+
+	connection_delete ((Connection *) event_data->connection);
+	test_counter_add (&close_events);
+
+	client_event_data_delete (event_data);
+
+	return NULL;
+
+}
+
+// it is deleted from its own thread, in a handler and in its close event
+static void test_features_taken_out_delete_inside (void) {
+
+	const u16 port = features_port++;
+
+	FeaturesCerver features = CERVER_ZERO_INITIALIZER;
+	features_cerver_start (&features, port);
+
+	features_counters_reset ();
+	Client *client = features_client_create ();
+	Connection *connection = features_taken_out (client, port, 0);
+	handler_deletes = true;
+	features_send_echoes (client, connection, 1);
+	features_check_echoes (2);
+	features_wait_threads (client);
+	handler_deletes = false;
+	test_check_unsigned_eq (client_teardown (client), 0, NULL);
+
+	features_counters_reset ();
+	client = features_client_create ();
+	(void) client_event_register (
+		client, CLIENT_EVENT_CONNECTION_CLOSE, features_client_event_delete, NULL, NULL, false, false
+	);
+	(void) features_taken_out (client, port, 0);
+	features_cerver_stop (&features);
+	test_check_unsigned_eq (test_wait_counter (&close_events, 1, TEST_WAIT_SECONDS), 1, NULL);
+	features_wait_threads (client);
+	test_check_unsigned_eq (client_teardown (client), 0, NULL);
+
+}
+
+typedef struct FeaturesCloser {
+
+	// a duplicate: the thread of the connection closes the other one
+	int fd;
+	long wait;
+	pthread_barrier_t barrier;
+
+} FeaturesCloser;
+
+static void features_closer_wait (FeaturesCloser *closer, const long nanoseconds) {
+
+	const struct timespec wait = { 0, nanoseconds };
+	(void) pthread_barrier_wait (&closer->barrier);
+	(void) nanosleep (&wait, NULL);
+
+}
+
+// the receive of the connection ends like when its cerver closes it
+static void *features_closer_thread (void *closer_ptr) {
+
+	FeaturesCloser *closer = (FeaturesCloser *) closer_ptr;
+
+	features_closer_wait (closer, closer->wait);
+	(void) shutdown (closer->fd, SHUT_RDWR);
+
+	return NULL;
+
+}
+
+// it is taken out while it ends: either the application or its thread deletes it, and never both
+static void test_features_taken_out_race (void) {
+
+	const u16 port = features_port++;
+
+	FeaturesCerver features = CERVER_ZERO_INITIALIZER;
+	features_cerver_start (&features, port);
+
+	unsigned int taken = 0;
+	for (unsigned int round = 0; round < FEATURES_TAKEN_OUT_ROUNDS; round++) {
+		features_counters_reset ();
+
+		Client *client = features_client_create ();
+		Connection *connection = features_connection_create (client, port);
+		test_check_unsigned_eq (client_connect (client, connection), 0, NULL);
+
+		// from one that is taken out well before it is closed, to one that is taken out well after
+		const long step = (long) (round % FEATURES_TAKEN_OUT_STEPS);
+		FeaturesCloser closer = CERVER_ZERO_INITIALIZER;
+		closer.fd = dup (connection->socket->sock_fd);
+		closer.wait = (FEATURES_TAKEN_OUT_STEPS - step) * FEATURES_STEP_NANOSECONDS;
+		test_check_int_eq (pthread_barrier_init (&closer.barrier, NULL, 2), 0, NULL);
+
+		pthread_t thread = 0;
+		test_check_int_eq (pthread_create (&thread, NULL, features_closer_thread, &closer), 0, NULL);
+		test_check_int_eq (client_connection_start (client, connection), 0, NULL);
+		features_closer_wait (&closer, step * FEATURES_STEP_NANOSECONDS);
+
+		if (!client_connection_unregister (client, connection)) {
+			taken += 1;
+			connection_delete (connection);
+		}
+
+		(void) pthread_join (thread, NULL);
+		(void) pthread_barrier_destroy (&closer.barrier);
+		(void) close (closer.fd);
+
+		features_wait_threads (client);
+		test_check_unsigned_eq (dlist_size (client->connections), 0, NULL);
+		test_check_unsigned_eq (client_teardown (client), 0, NULL);
+	}
+
+	(void) printf ("%u of %d connections were taken out\n", taken, FEATURES_TAKEN_OUT_ROUNDS);
+
+	features_cerver_stop (&features);
+
+}
+
+// connections without a thread: one without its mutex, and two that never connected, that have the same fd
+static void test_features_taken_out_unconnected (void) {
+
+	Client *client = features_client_create ();
+
+	Connection *empty = connection_create_empty ();
+	test_check_ptr (empty);
+	test_check_unsigned_eq (client_connection_add (client, empty), 0, NULL);
+	test_check_unsigned_eq (client_connection_remove (client, empty), 0, NULL);
+	test_check_unsigned_eq (client_connection_remove (client, empty), 1, NULL);
+	connection_delete (empty);
+
+	Connection *first = features_connection_create (client, features_port);
+	Connection *second = features_connection_create (client, features_port);
+	connection_set_max_sleep (first, 1);
+	connection_set_max_sleep (second, 1);
+	test_check_unsigned_eq (client_connect (client, first), 1, NULL);
+	test_check_unsigned_eq (client_connect (client, second), 1, NULL);
+	test_check_int_eq (client_connection_unregister (client, second), 0, NULL);
+	test_check_ptr_eq (client->connections->start->data, first);
+	connection_delete (second);
+
+	test_check_unsigned_eq (client_teardown (client), 0, NULL);
+
+}
+
+#pragma endregion
+
 int main (int argc, char **argv) {
 
 	(void) argc;
@@ -980,6 +1516,19 @@ int main (int argc, char **argv) {
 	test_features_reconnect_address ();
 	test_features_reconnect_request ();
 	test_features_reconnect_end ();
+
+	test_features_taken_out_closed ();
+	test_features_taken_out_closing ();
+	test_features_taken_out_end_inside ();
+	test_features_taken_out_ending ();
+	test_features_taken_out_registered ();
+	test_features_taken_out_delete ();
+	test_features_taken_out_reconnect ();
+	test_features_taken_out_reconnecting ();
+	test_features_taken_out_teardown ();
+	test_features_taken_out_delete_inside ();
+	test_features_taken_out_race ();
+	test_features_taken_out_unconnected ();
 
 	test_features_packet_init ();
 	test_features_packet_init_send ();

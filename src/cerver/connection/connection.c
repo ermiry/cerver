@@ -104,8 +104,10 @@ Connection *connection_new (void) {
 		connection->updating = false;
 		connection->ending = false;
 		connection->end_deferred = false;
-		connection->shut_down = false;
+		connection->delete_deferred = false;
 		connection->leaving = false;
+		connection->shut_down = false;
+		connection->received = false;
 
 		connection->auth_tries = CONNECTION_DEFAULT_MAX_AUTH_TRIES;
 		connection->bad_packets = 0;
@@ -197,13 +199,46 @@ Connection *connection_new (void) {
 
 }
 
+// a connection that was taken out of its client can still have its thread: it is woken up and it ends
+// returns false in that thread, that can not wait for itself: it deletes the connection when it ends
+static bool connection_delete_wait_update (Connection *connection) {
+
+	// without a mutex it never had a thread
+	if (!connection->mutex) return true;
+
+	(void) pthread_mutex_lock (connection->mutex);
+
+	const bool deferred = connection->updating && connection_is_update_thread (connection);
+	if (connection->updating) {
+		if (!connection->ending) {
+			__atomic_store_n (&connection->ending, true, __ATOMIC_RELEASE);
+			connection->end_deferred = deferred;
+		}
+
+		if (deferred) connection->delete_deferred = true;
+
+		connection_wake_update (connection);
+
+		while (!deferred && connection->updating) {
+			(void) pthread_cond_wait (connection->cond, connection->mutex);
+		}
+	}
+
+	(void) pthread_mutex_unlock (connection->mutex);
+
+	return !deferred;
+
+}
+
 void connection_delete (void *connection_ptr) {
 
-	if (connection_ptr) {
+	if (connection_ptr && connection_delete_wait_update ((Connection *) connection_ptr)) {
 		Connection *connection = (Connection *) connection_ptr;
 
-		// connection_end () closes the socket, so it must run before deleting it
-		if (connection_is_active (connection)) connection_end (connection);
+		connection_receiving_deleted (connection);
+
+		// connection_close () closes the socket, so it must run before deleting it
+		if (connection_is_active (connection)) connection_close (connection);
 
 		// a packet that was only partially received
 		receive_handle_end (&connection->receive_handle);

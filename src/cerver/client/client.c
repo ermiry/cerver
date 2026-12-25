@@ -10,6 +10,7 @@
 
 #include "cerver/collections/avl.h"
 #include "cerver/collections/dlist.h"
+#include "cerver/collections/internal.h"
 
 #include "cerver/auth/auth.h"
 #include "cerver/auth/sessions.h"
@@ -17,6 +18,7 @@
 #include "cerver/client/internal.h"
 #include "cerver/connection/connection.h"
 #include "cerver/connection/end.h"
+#include "cerver/connection/internal.h"
 #include "cerver/connection/lifecycle.h"
 #include "cerver/connection/registry.h"
 #include "cerver/core/cerver.h"
@@ -25,12 +27,14 @@
 #include "cerver/handler/errors.h"
 #include "cerver/handler/events.h"
 #include "cerver/handler/handler.h"
+#include "cerver/handler/internal.h"
 #include "cerver/handler/receive.h"
 #include "cerver/network/network.h"
 #include "cerver/network/udp.h"
 #include "cerver/packets/packets.h"
 
 #include "cerver/game/game.h"
+#include "cerver/game/internal.h"
 
 #include "cerver/threads/thread.h"
 
@@ -38,6 +42,42 @@
 #include "cerver/utils/utils.h"
 
 static u64 next_client_id = 0;
+
+// the clients whose event runs before the handler of their connection starts
+static ClientStart *client_starts = NULL;
+static pthread_mutex_t client_starts_mutex = PTHREAD_MUTEX_INITIALIZER;
+
+// returns the cerver whose event runs, NULL if the client is not in an event
+static Cerver *client_start_cerver (const Client *client) {
+
+	(void) pthread_mutex_lock (&client_starts_mutex);
+
+	const ClientStart *start = client_starts;
+	while (start && (start->client != client)) start = start->next;
+
+	Cerver *cerver = start ? start->cerver : NULL;
+
+	(void) pthread_mutex_unlock (&client_starts_mutex);
+
+	return cerver;
+
+}
+
+static bool client_is_starting (const Client *client) { return (client_start_cerver (client) != NULL); }
+
+// the events of the connection run, and its handler has not started
+static bool client_connection_is_starting (const Client *client, const Connection *connection) {
+
+	(void) pthread_mutex_lock (&client_starts_mutex);
+
+	const ClientStart *start = client_starts;
+	while (start && ((start->client != client) || (start->connection != connection))) start = start->next;
+
+	(void) pthread_mutex_unlock (&client_starts_mutex);
+
+	return (start != NULL);
+
+}
 
 #pragma region aux
 
@@ -619,7 +659,7 @@ static void client_connections_close (Client *client) {
 	for (ListElement *le = dlist_start (client->connections); le; le = le->next) {
 		Connection *connection = (Connection *) le->data;
 
-		if (!client_connection_end_request (connection)) connection_end (connection);
+		if (!client_connection_end_request (connection)) connection_close (connection);
 	}
 
 	if (client->lock) (void) pthread_mutex_unlock (client->lock);
@@ -655,14 +695,108 @@ void client_got_disconnected (Client *client) {
 
 }
 
+static bool client_is_received (Client *client) {
+
+	bool received = false;
+
+	(void) pthread_mutex_lock (client->connections->mutex);
+
+	for (ListElement *le = dlist_start (client->connections); le && !received; le = le->next) {
+		received = connection_is_received ((Connection *) le->data);
+	}
+
+	(void) pthread_mutex_unlock (client->connections->mutex);
+
+	return received;
+
+}
+
 // drops a client form the cerver
 // unregisters the client from the cerver and the deletes him
 void client_drop (Cerver *cerver, Client *client) {
 
 	if (cerver && client) {
+		// the threads that receive from its connections remove them, and the last one deletes the client
+		if (client_is_received (client) || client_is_starting (client)) {
+			(void) client_disconnect_request (cerver, client, NULL);
+			return;
+		}
+
 		client_unregister_from_cerver (cerver, client);
 		client_delete (client);
 	}
+
+}
+
+// the threads of the connections of the client go through its list with the lock
+// returns 0 on success, 1 on error
+static int client_connection_insert (Client *client, Connection *connection) {
+
+	if (client->lock) (void) pthread_mutex_lock (client->lock);
+	const int retval = dlist_insert_at_end (client->connections, connection);
+	if (client->lock) (void) pthread_mutex_unlock (client->lock);
+
+	return retval;
+
+}
+
+// a connection without a mutex never connected, and nobody ends it
+static bool client_connection_is_ending (Connection *connection) {
+
+	if (!connection->mutex) return false;
+
+	(void) pthread_mutex_lock (connection->mutex);
+	const bool ending = connection->ending;
+	(void) pthread_mutex_unlock (connection->mutex);
+
+	return ending;
+
+}
+
+// takes a connection out of the list of its client; from then on it belongs to who took it out
+// the thread that ends a connection deletes it, so one that is ending stays in the client
+// returns 0 on success, 1 when the client does not have it or it is ending
+static u8 client_connection_take_out (Client *client, Connection *connection, const bool owner) {
+
+	u8 retval = 1;
+
+	// the action of an event waits for the threads that send to the lobby of the client
+	Cerver *cerver = client_start_cerver (client);
+	if (cerver) game_cerver_lock (cerver);
+
+	if (client->lock) (void) pthread_mutex_lock (client->lock);
+
+	// the thread that receives from it can not remove it meanwhile
+	(void) pthread_mutex_lock (client->connections->mutex);
+
+	// one that is not in the list can be a deleted one
+	const bool found = client_connection_is_registered (client, connection) && !client_connection_is_ending (connection);
+
+	// the thread of the cerver that receives from it uses its client until it ends
+	if (
+		found
+		&& (owner || !connection_is_received (connection) || client_connection_is_starting (client, connection))
+	) {
+		(void) dlist_remove (client->connections, connection, client_connection_same);
+
+		connection_release (connection);
+
+		retval = 0;
+	}
+
+	(void) pthread_mutex_unlock (client->connections->mutex);
+
+	if (client->lock) (void) pthread_mutex_unlock (client->lock);
+
+	if (cerver) game_cerver_unlock (cerver);
+
+	return retval;
+
+}
+
+u8 client_connection_remove_owned (Client *client, Connection *connection) {
+
+	return client_connection_take_out (client, connection, true);
 
 }
 
@@ -671,8 +805,7 @@ void client_drop (Cerver *cerver, Client *client) {
 // returns 0 on success, 1 on error
 u8 client_connection_add (Client *client, Connection *connection) {
 
-	return (client && connection) ?
-		(u8) dlist_insert_at_end (client->connections, connection) : 1;
+	return (client && connection) ? (u8) client_connection_insert (client, connection) : 1;
 
 }
 
@@ -684,10 +817,7 @@ u8 client_connection_remove (
 
 	u8 retval = 1;
 
-	if (client && connection)
-		retval = dlist_remove (
-			client->connections, connection, NULL
-		) ? 0 : 1;
+	if (client && connection) retval = client_connection_take_out (client, connection, false);
 
 	return retval;
 
@@ -695,7 +825,39 @@ u8 client_connection_remove (
 
 // closes the connection & then removes it from the client
 // finally deletes the connection
-// moves the socket to the cerver's socket pool
+// returns 0 on success, 1 on error
+u8 client_connection_drop_received (
+	Cerver *cerver, Client *client, Connection *connection
+) {
+
+	u8 retval = 1;
+
+	if (dlist_remove (client->connections, connection, client_connection_same)) {
+		connection_drop (cerver, connection);
+
+		retval = 0;
+	}
+
+	return retval;
+
+}
+
+// returns true if a thread receives from the connection, that is asked to end
+static bool client_connection_drop_request (Client *client, Connection *connection) {
+
+	(void) pthread_mutex_lock (client->connections->mutex);
+
+	const bool received = (
+		client_connection_is_registered (client, connection) && connection_is_received (connection)
+	);
+	if (received) (void) connection_drop_request (connection);
+
+	(void) pthread_mutex_unlock (client->connections->mutex);
+
+	return received;
+
+}
+
 // returns 0 on success, 1 on error
 u8 client_connection_drop (
 	Cerver *cerver, Client *client, Connection *connection
@@ -704,11 +866,8 @@ u8 client_connection_drop (
 	u8 retval = 1;
 
 	if (cerver && client && connection) {
-		if (dlist_remove (client->connections, connection, NULL)) {
-			connection_drop (cerver, connection);
-
-			retval = 0;
-		}
+		retval = client_connection_drop_request (client, connection) ?
+			0 : client_connection_drop_received (cerver, client, connection);
 	}
 
 	return retval;
@@ -723,20 +882,267 @@ void client_set_dropped (Client *client) {
 
 }
 
-// the threads of a game cerver go through the connections of its clients with its lock,
-// so the one that ends leaves the list with that lock, and it is deleted after the unlock
-// returns 0 on success, 1 on error
-static u8 client_connection_drop_from_cerver (
+// what a thread finds when it takes its connection out of the client
+typedef struct ClientConnectionTaken {
+
+	bool taken;					// the client had the connection
+	bool last;					// the client has no more connections, and this thread ends it
+	bool disconnected;			// the client asked to disconnect, its events are the ones of the request
+
+} ClientConnectionTaken;
+
+// takes the connection of a thread out of its client, in a single step that also tells who ends the client:
+// a client that is ending, or without connections, does not get more of them, so only one thread is the last
+// the threads of a game cerver go through the connections of its clients with its lock
+static ClientConnectionTaken client_connection_take_from_cerver (
+	Cerver *cerver, Client *client, const Connection *connection
+) {
+
+	ClientConnectionTaken result = { false, false, false };
+
+	game_cerver_lock (cerver);
+	(void) pthread_mutex_lock (client->connections->mutex);
+
+	result.taken = (dlist_remove (client->connections, connection, client_connection_same) != NULL);
+	result.disconnected = client->drop_client;
+
+	// the application can take the connections out before their threads end,
+	// and the thread that runs an event of the client ends it after the action
+	result.last = dlist_is_empty (client->connections) && (result.taken || !client->drop_client)
+		&& !client_is_starting (client);
+	if (result.last) client->drop_client = true;
+
+	(void) pthread_mutex_unlock (client->connections->mutex);
+	game_cerver_unlock (cerver);
+
+	return result;
+
+}
+
+// the connection can be compared even when it was deleted
+bool client_connection_has (Client *client, const Connection *connection) {
+
+	(void) pthread_mutex_lock (client->connections->mutex);
+	const bool has = client_connection_is_registered (client, connection);
+	(void) pthread_mutex_unlock (client->connections->mutex);
+
+	return has;
+
+}
+
+// with a thread for each connection, a client that asked to disconnect already left the cerver
+static void client_end_from_cerver (Cerver *cerver, Client *client, const bool disconnected) {
+
+	if (!disconnected || (cerver->handler_type != CERVER_HANDLER_TYPE_THREADS)) {
+		(void) client_remove_from_cerver (cerver, client);
+	}
+
+	client_delete (client);
+
+}
+
+// removes a connection from its client and from the structures of the cerver, closes it and deletes it
+// the client without more connections is removed from the cerver and deleted
+ClientConnectionsStatus client_remove_connection (
 	Cerver *cerver, Client *client, Connection *connection
 ) {
 
+	// out of the poll & the maps while its sock fd is still open, so no other connection has it
+	if (client_connection_has (client, connection) && (connection->socket->sock_fd > -1)) {
+		(void) connection_remove_from_cerver (cerver, connection);
+	}
+
+	const ClientConnectionTaken result = client_connection_take_from_cerver (cerver, client, connection);
+	const bool events = result.taken && !result.disconnected;
+
+	if (result.taken) connection_drop (cerver, connection);
+
+	if (events) cerver_event_trigger (CERVER_EVENT_CLIENT_CLOSE_CONNECTION, cerver, NULL, NULL);
+
+	if (result.last) {
+		client_end_from_cerver (cerver, client, result.disconnected);
+
+		if (events) cerver_event_trigger (CERVER_EVENT_CLIENT_DROPPED, cerver, NULL, NULL);
+	}
+
+	return (result.taken || result.last) ? CLIENT_CONNECTIONS_STATUS_DROPPED : CLIENT_CONNECTIONS_STATUS_ERROR;
+
+}
+
+// takes a connection that is not in the poll nor in the maps out of its client, without closing it
+void client_connection_give_back (
+	Cerver *cerver, Client *client, Connection *connection
+) {
+
+	// the thread of a connection that is ending can have checked the player before it joined again
+	game_connection_reject (cerver, client, connection);
+
+	const ClientConnectionTaken result = client_connection_take_from_cerver (cerver, client, connection);
+	if (result.taken) {
+		game_cerver_lock (cerver);
+		connection->client = NULL;
+		connection->lobby = NULL;
+		connection->leaving = false;
+		game_cerver_unlock (cerver);
+	}
+
+	if (result.last) {
+		// the action of an event could join its client to a lobby again
+		game_client_end (cerver, client);
+
+		client_end_from_cerver (cerver, client, result.disconnected);
+
+		if (!result.disconnected) cerver_event_trigger (CERVER_EVENT_CLIENT_DROPPED, cerver, NULL, NULL);
+	}
+
+}
+
+// each connection is removed by the thread that receives from it,
+// so the other ones of the client are only asked to end
+// returns true if the client was not disconnecting
+bool client_disconnect_request (
+	Cerver *cerver, Client *client, const Connection *connection
+) {
+
+	// its session id can be the one of a new client before the last thread ends,
+	// a poll keeps it because the teardown of the cerver releases the clients that it has
+	if (cerver->handler_type == CERVER_HANDLER_TYPE_THREADS) (void) client_remove_from_cerver (cerver, client);
+
+	(void) pthread_mutex_lock (client->connections->mutex);
+
+	// the application could have taken the connection out, then its thread ends the client without the mark
+	const bool first = !client->drop_client;
+	if (first && dlist_is_not_empty (client->connections)) client->drop_client = true;
+
+	for (ListElement *le = dlist_start (client->connections); le; le = le->next) {
+		if (le->data != connection) (void) connection_drop_request ((Connection *) le->data);
+	}
+
+	// from here the last of its threads can delete the client
+	(void) pthread_mutex_unlock (client->connections->mutex);
+
+	return first;
+
+}
+
+// a handler of the application can end the connection that is received, and it stays in the client
+// the client is the one that the map has for the sock fd that the connection had,
+// and the socket tells the connection from a new one with the same address
+void client_remove_closed_connection (
+	Cerver *cerver, Client *client, Connection *connection, const Socket *socket, const i32 sock_fd,
+	const bool handled
+) {
+
+	bool closed = false;
+
+	// the client that is not in the map was already deleted
+	if (client && (client_get_with_sock_fd (cerver, sock_fd) == client)) {
+		(void) pthread_mutex_lock (client->connections->mutex);
+		closed = client_connection_is_registered (client, connection) && (connection->socket == socket);
+		(void) pthread_mutex_unlock (client->connections->mutex);
+	}
+
+	if (closed) {
+		(void) connection_remove_sock_fd_from_cerver (cerver, connection, sock_fd);
+
+		// the player of the client leaves its lobby
+		if (handled) game_connection_end (cerver, client, connection);
+		else game_connection_reject (cerver, client, connection);
+
+		(void) client_remove_connection (cerver, client, connection);
+	}
+
+}
+
+void client_start_begin (
+	ClientStart *start, Cerver *cerver, Client *client, const Connection *connection
+) {
+
+	start->cerver = cerver;
+	start->client = client;
+	start->connection = connection;
+
+	(void) pthread_mutex_lock (&client_starts_mutex);
+	start->next = client_starts;
+	client_starts = start;
+	(void) pthread_mutex_unlock (&client_starts_mutex);
+
+}
+
+// with the mutex of the connections when the client has more, so the thread that removes the last one sees it
+// before or after
+static void client_start_remove (const ClientStart *start) {
+
+	(void) pthread_mutex_lock (&client_starts_mutex);
+
+	ClientStart **link = &client_starts;
+	while (*link != start) link = &(*link)->next;
+	*link = start->next;
+
+	(void) pthread_mutex_unlock (&client_starts_mutex);
+
+}
+
+// the threads of the connections that remain can have checked the player before it joined again
+// the client is alive while it has the start
+static void client_start_player_end (Cerver *cerver, const Client *client) {
+
 	game_cerver_lock (cerver);
-	const bool removed = (dlist_remove (client->connections, connection, NULL) != NULL);
+	const bool ending = player_client_is_ending (client);
 	game_cerver_unlock (cerver);
 
-	if (removed) connection_drop (cerver, connection);
+	// only once: without connections its player could join again, until the client is marked as ending
+	if (ending) (void) game_client_leave (cerver, client);
 
-	return removed ? 0 : 1;
+}
+
+// the connection is of the application, that can have deleted it: only the sock fd that it had is used
+static void client_start_release (const ClientStart *start, const i32 sock_fd) {
+
+	Cerver *cerver = start->cerver;
+	Client *client = start->client;
+
+	if (client_get_with_sock_fd (cerver, sock_fd) == client) {
+		if (cerver->handler_type == CERVER_HANDLER_TYPE_POLL) (void) cerver_poll_unregister_sock_fd (cerver, sock_fd);
+
+		(void) htab_remove (cerver->client_sock_fd_map, &sock_fd, sizeof (i32));
+	}
+
+	client_start_player_end (cerver, client);
+
+	(void) pthread_mutex_lock (client->connections->mutex);
+
+	const bool last = dlist_is_empty (client->connections);
+	const bool disconnected = client->drop_client;
+
+	if (last) client->drop_client = true;
+	else client_start_remove (start);
+
+	(void) pthread_mutex_unlock (client->connections->mutex);
+
+	// the client of a player is alive until it left its lobby
+	if (last) {
+		game_client_end (cerver, client);
+		client_start_remove (start);
+		client_end_from_cerver (cerver, client, disconnected);
+	}
+
+}
+
+bool client_start_end (const ClientStart *start, const Connection *connection, const i32 sock_fd) {
+
+	Client *client = start->client;
+
+	(void) pthread_mutex_lock (client->connections->mutex);
+
+	const bool has = client_connection_is_registered (client, connection);
+	if (has) client_start_remove (start);
+
+	(void) pthread_mutex_unlock (client->connections->mutex);
+
+	if (!has) client_start_release (start, sock_fd);
+
+	return has;
 
 }
 
@@ -748,111 +1154,9 @@ ClientConnectionsStatus client_remove_connection_with_sock_fd (
 	Cerver *cerver, Client *client, const i32 sock_fd
 ) {
 
-	ClientConnectionsStatus status = CLIENT_CONNECTIONS_STATUS_ERROR;
-
-	if (cerver && client) {
-		Connection *connection = NULL;
-		switch (client->connections->size) {
-			case 0: {
-				#ifdef CLIENT_DEBUG
-				cerver_log (
-					LOG_TYPE_WARNING, LOG_TYPE_CLIENT,
-					"client_remove_connection_with_sock_fd () - "
-					"Client <%lu> does not have ANY connection - removing him from cerver...",
-					client->id
-				);
-				#endif
-
-				(void) client_remove_from_cerver (cerver, client);
-				client_delete (client);
-
-				status = CLIENT_CONNECTIONS_STATUS_DROPPED;
-			} break;
-
-			case 1: {
-				#ifdef CLIENT_DEBUG
-				cerver_log (
-					LOG_TYPE_DEBUG, LOG_TYPE_CLIENT,
-					"client_remove_connection_with_sock_fd () - "
-					"Client <%lu> has only 1 connection left!",
-					client->id
-				);
-				#endif
-
-				connection = (Connection *) client->connections->start->data;
-
-				// remove the connection from cerver structures & poll array
-				(void) connection_remove_from_cerver (cerver, connection);
-
-				// remove, close & delete the connection
-				client_set_dropped (client);
-				if (!client_connection_drop_from_cerver (cerver, client, connection)) {
-					cerver_event_trigger (
-						CERVER_EVENT_CLIENT_CLOSE_CONNECTION,
-						cerver,
-						NULL, NULL
-					);
-
-					// no connections left in client, just remove and delete
-					client_remove_from_cerver (cerver, client);
-					client_delete (client);
-
-					cerver_event_trigger (
-						CERVER_EVENT_CLIENT_DROPPED,
-						cerver,
-						NULL, NULL
-					);
-
-					status = CLIENT_CONNECTIONS_STATUS_DROPPED;
-				}
-			} break;
-
-			default: {
-				#ifdef CLIENT_DEBUG
-				cerver_log (
-					LOG_TYPE_DEBUG, LOG_TYPE_CLIENT,
-					"client_remove_connection_with_sock_fd () - "
-					"Client <%lu> has %zu connections left!",
-					client->id, dlist_size (client->connections)
-				);
-				#endif
-
-				// search the connection in the client
-				connection = connection_get_with_sock_fd_from_client (
-					client, sock_fd
-				);
-
-				if (connection) {
-					// remove the connection from cerver structures & poll array
-					(void) connection_remove_from_cerver (cerver, connection);
-
-					if (!client_connection_drop_from_cerver (cerver, client, connection)) {
-						cerver_event_trigger (
-							CERVER_EVENT_CLIENT_CLOSE_CONNECTION,
-							cerver,
-							NULL, NULL
-						);
-
-						status = CLIENT_CONNECTIONS_STATUS_DROPPED;
-					}
-				}
-
-				else {
-					// the connection may not belong to this client
-					#ifdef CLIENT_DEBUG
-					cerver_log (
-						LOG_TYPE_WARNING, LOG_TYPE_CLIENT,
-						"client_remove_connection_with_sock_fd () - Client with id "
-						"%lu does not have a connection related to sock fd %d",
-						client->id, sock_fd
-					);
-					#endif
-				}
-			} break;
-		}
-	}
-
-	return status;
+	return (cerver && client) ?
+		client_remove_connection (cerver, client, connection_get_with_sock_fd_from_client (client, sock_fd)) :
+		CLIENT_CONNECTIONS_STATUS_ERROR;
 
 }
 
@@ -1013,9 +1317,9 @@ Client *client_remove_from_cerver (
 	Client *retval = NULL;
 
 	if (cerver && client) {
-		void *client_data = avl_remove_node (cerver->clients, client);
-		if (client_data) {
-			retval = (Client *) client_data;
+		// the generator of the application can give the same session id to two clients
+		if (avl_remove_data (cerver->clients, client)) {
+			retval = client;
 
 			#ifdef CLIENT_DEBUG
 			cerver_log (
@@ -1076,11 +1380,16 @@ static void client_register_to_cerver_internal (
 
 }
 
-// registers a client to the cerver --> add it to cerver's structures
-// registers all of the current active client connections to the cerver poll
-// returns 0 on success, 1 on error
-u8 client_register_to_cerver (
-	Cerver *cerver, Client *client
+static u8 client_register_to_cerver_poll (Cerver *cerver, Client *client, const bool reserved) {
+
+	return reserved ?
+		cerver_poll_reserve_connection (cerver, (Connection *) dlist_start (client->connections)->data) :
+		client_register_connections_to_cerver_poll (cerver, client);
+
+}
+
+static u8 client_register_to_cerver_actual (
+	Cerver *cerver, Client *client, const bool reserved
 ) {
 
 	u8 retval = 1;
@@ -1091,7 +1400,7 @@ u8 client_register_to_cerver (
 				case CERVER_HANDLER_TYPE_NONE: break;
 
 				case CERVER_HANDLER_TYPE_POLL: {
-					if (!client_register_connections_to_cerver_poll (cerver, client)) {
+					if (!client_register_to_cerver_poll (cerver, client, reserved)) {
 						client_register_to_cerver_internal (cerver, client);
 
 						retval = 0;
@@ -1118,6 +1427,51 @@ u8 client_register_to_cerver (
 
 }
 
+// registers a client to the cerver --> add it to cerver's structures
+// registers all of the current active client connections to the cerver poll
+// returns 0 on success, 1 on error
+u8 client_register_to_cerver (
+	Cerver *cerver, Client *client
+) {
+
+	return client_register_to_cerver_actual (cerver, client, false);
+
+}
+
+u8 client_register_to_cerver_reserved (
+	Cerver *cerver, Client *client
+) {
+
+	return client_register_to_cerver_actual (cerver, client, true);
+
+}
+
+static bool client_has_closed_connections (const Client *client) {
+
+	bool closed = false;
+	for (ListElement *le = dlist_start (client->connections); le && !closed; le = le->next) {
+		closed = (((Connection *) le->data)->socket->sock_fd < 0);
+	}
+
+	return closed;
+
+}
+
+// a connection that the application closed does not have its sock fd anymore, but the map still does
+static void client_unregister_closed_sock_fds (Cerver *cerver, const Client *client) {
+
+	i32 sock_fd = -1;
+	while (htab_get_key_with_value (cerver->client_sock_fd_map, client, &sock_fd, sizeof (i32))) {
+		// the map goes last, it keeps a new connection with the same fd out of the cerver
+		if (cerver->handler_type == CERVER_HANDLER_TYPE_POLL) {
+			(void) cerver_poll_unregister_sock_fd (cerver, sock_fd);
+		}
+
+		(void) htab_remove (cerver->client_sock_fd_map, &sock_fd, sizeof (i32));
+	}
+
+}
+
 // unregisters a client from a cerver -- removes it from cerver's structures
 Client *client_unregister_from_cerver (
 	Cerver *cerver, Client *client
@@ -1137,6 +1491,8 @@ Client *client_unregister_from_cerver (
 				connection = (Connection *) le->data;
 				connection_unregister_from_cerver_poll (cerver, connection);
 			}
+
+			if (client_has_closed_connections (client)) client_unregister_closed_sock_fds (cerver, client);
 		}
 
 		// remove the client from the cerver's clients
@@ -1188,6 +1544,58 @@ Client *client_get_with_session_id (
 	}
 
 	return client;
+
+}
+
+typedef struct ClientConnectionAdd {
+
+	Connection *connection;
+	Client *client;				// the client that has the connection now
+
+} ClientConnectionAdd;
+
+// runs with the lock of the tree, so the client is not deleted
+// one without connections is being ended by the thread of its last one
+static void client_connection_add_found (void *client_ptr, void *add_ptr) {
+
+	Client *client = (Client *) client_ptr;
+	ClientConnectionAdd *add = (ClientConnectionAdd *) add_ptr;
+
+	(void) pthread_mutex_lock (client->connections->mutex);
+
+	if (!client->drop_client && dlist_is_not_empty (client->connections)) {
+		if (!connection_register_to_client (client, add->connection)) add->client = client;
+		else add->connection->client = NULL;
+	}
+
+	(void) pthread_mutex_unlock (client->connections->mutex);
+
+}
+
+// searches the client of the session id and adds the connection to it in a single step
+// returns the client, NULL if there is none that can have the connection
+Client *client_connection_add_with_session_id (
+	Cerver *cerver, const char *session_id, Connection *connection
+) {
+
+	ClientConnectionAdd add = { connection, NULL };
+
+	Client *client_query = client_new ();
+	if (client_query) {
+		(void) client_set_session_id (client_query, session_id);
+
+		// the threads of a game cerver go through the connections of the client with its lock,
+		// that is always taken before the one of the tree
+		game_cerver_lock (cerver);
+		(void) avl_get_node_data_apply (
+			cerver->clients, client_query, NULL, client_connection_add_found, &add
+		);
+		game_cerver_unlock (cerver);
+
+		client_delete (client_query);
+	}
+
+	return add.client;
 
 }
 
@@ -1467,7 +1875,7 @@ int client_connection_register (
 	int retval = 1;
 
 	if (client && connection) {
-		retval = dlist_insert_at_end (client->connections, connection);
+		retval = client_connection_insert (client, connection);
 	}
 
 	return retval;
@@ -1483,9 +1891,7 @@ int client_connection_unregister (
 	int retval = 1;
 
 	if (client && connection) {
-		if (dlist_remove (client->connections, connection, NULL)) {
-			retval = 0;
-		}
+		retval = client_connection_take_out (client, connection, false);
 	}
 
 	return retval;

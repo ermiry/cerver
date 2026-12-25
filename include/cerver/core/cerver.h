@@ -679,6 +679,7 @@ CERVER_EXPORT void cerver_set_stats_requests (
  * decodes and has a valid size, from the byte after the start of the bad one, and the packets continue from it;
  * the bad bytes are counted as one bad packet (so the check of the bad packets still drops the connection), and the
  * connection is closed when the buffer has no valid header. The search does not cross to the next buffer.
+ * A connection that has not authenticated yet does not resync: its stream is read one packet at a time.
  *
  * @param[in,out] cerver the cerver
  * @param[in] value true to resync, the default is #CERVER_DEFAULT_RECEIVE_RESYNC
@@ -1217,8 +1218,8 @@ CERVER_EXPORT u8 cerver_set_admin_enable (Cerver *cerver);
 /**
  * @brief Creates a cerver with its network values.
  *
- * It attaches the data of its type (a game for CERVER_TYPE_GAME, a files cerver for CERVER_TYPE_FILES), the default
- * receive handler, its info and its stats.
+ * It attaches the data of its type (a game for CERVER_TYPE_GAME, an HTTP cerver for CERVER_TYPE_WEB, a files cerver
+ * for CERVER_TYPE_FILES), the default receive handler, its info and its stats.
  *
  * @param[in] type the type
  * @param[in] name the name, required
@@ -1232,6 +1233,18 @@ CERVER_EXPORT Cerver *cerver_create (
 	const CerverType type, const char *name,
 	const u16 port, const Protocol protocol, bool use_ipv6,
 	const u16 connection_queue
+);
+
+/**
+ * @brief Creates a cerver of type CERVER_TYPE_WEB, with TCP and IPv4.
+ *
+ * @param[in] name the name, required
+ * @param[in] port the port
+ * @param[in] connection_queue the backlog of listen ()
+ * @return the new cerver, released with cerver_teardown (); NULL without a name or if it could not be allocated
+ */
+CERVER_EXPORT Cerver *cerver_create_web (
+	const char *name, const u16 port, const u16 connection_queue
 );
 
 /** @} */

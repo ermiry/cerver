@@ -6,6 +6,7 @@
 #include <pthread.h>
 
 #include "cerver/collections/htab.h"
+#include "cerver/collections/internal.h"
 
 // 64 bit FNV-1a parameters
 static const uint64_t HTAB_FNV_OFFSET_BASIS = 14695981039346656037ULL;
@@ -633,6 +634,34 @@ void *htab_remove (
 	}
 
 	return retval;
+
+}
+
+static const HtabNode *htab_internal_find_value (
+	const HtabBucket *bucket, const void *value, const size_t key_size
+) {
+
+	const HtabNode *node = bucket->start;
+	while (node && ((node->val != value) || (node->key_size != key_size))) node = node->next;
+
+	return node;
+
+}
+
+bool htab_get_key_with_value (Htab *htab, const void *value, void *key, const size_t key_size) {
+
+	(void) pthread_mutex_lock (htab->mutex);
+
+	const HtabNode *node = NULL;
+	for (size_t index = 0; (index < htab->size) && !node; index++) {
+		node = htab_internal_find_value (htab->table[index], value, key_size);
+	}
+
+	if (node) (void) memcpy (key, node->key, key_size);
+
+	(void) pthread_mutex_unlock (htab->mutex);
+
+	return (node != NULL);
 
 }
 

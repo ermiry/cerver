@@ -42,6 +42,9 @@
 #include "cerver/packets/packets.h"
 
 #include "cerver/game/game.h"
+#include "cerver/game/internal.h"
+
+#include "cerver/http/core/http.h"
 
 #include "cerver/threads/thpool.h"
 #include "cerver/threads/thread.h"
@@ -279,10 +282,15 @@ static void cerver_notify_teardown_clients (const AVLNode *node, CerverTeardownN
 }
 
 // the clients learn that the cerver is going to teardown
-// before the drain shuts their connections down
+// before the drain shuts their connections down,
+// a web cerver never writes a cerver packet into an HTTP connection
 static void cerver_notify_teardown (Cerver *cerver) {
 
-	if (cerver->clients && (CERVER_STATS_GET (cerver->stats->current_n_connected_clients) > 0)) {
+	if (
+		(cerver->type != CERVER_TYPE_WEB)
+		&& cerver->clients
+		&& (CERVER_STATS_GET (cerver->stats->current_n_connected_clients) > 0)
+	) {
 		Packet *packet = packet_generate_request (PACKET_TYPE_CERVER, CERVER_PACKET_TYPE_TEARDOWN, NULL, 0);
 		if (packet) {
 			CerverTeardownNotice notice = { cerver, NULL, packet };
@@ -556,6 +564,9 @@ static void cerver_clean (Cerver *cerver) {
 		cerver_drain (cerver);
 
 		if (cerver->drained) {
+			// the lobbies that a request ended while the cerver was drained
+			game_cerver_stop (cerver);
+
 			// stop any app / custom handler
 			if (!cerver_handlers_destroy (cerver)) {
 				cerver_log_success (
@@ -589,15 +600,21 @@ static void cerver_clean_data (Cerver *cerver) {
 					if (game_cerver->final_game_action)
 						game_cerver->final_game_action (game_cerver->final_action_args);
 
-					// the lobbies were torn down when the cerver stopped
-					game_cerver_stop (cerver);
+					// the lobbies ended when the cerver stopped, but the threads of the events can use them
+					game_cerver_end_lobbys (cerver);
 
 					game_delete (game_cerver);      // delete game cerver data
 					cerver->cerver_data = NULL;
 				}
 			} break;
 
-			case CERVER_TYPE_WEB: break;
+			case CERVER_TYPE_WEB: {
+				if (cerver->cerver_data) {
+					http_cerver_end ((HttpCerver *) cerver->cerver_data);
+					http_cerver_delete (cerver->cerver_data);
+					cerver->cerver_data = NULL;
+				}
+			} break;
 
 			case CERVER_TYPE_FILES: {
 				if (cerver->cerver_data) {
@@ -630,7 +647,15 @@ u8 cerver_teardown (Cerver *cerver) {
 
 	u8 retval = 1;
 
-	if (cerver) {
+	// the lobbies end before the cerver, and they would wait for this thread
+	if (game_thread_is_of_cerver (cerver)) {
+		cerver_log_error (
+			"Cerver %s can not be torn down by a thread of its lobbies or with the lock of its game cerver!",
+			cerver->info->name
+		);
+	}
+
+	else if (cerver) {
 		#ifdef CERVER_DEBUG
 		cerver_log (
 			LOG_TYPE_CERVER, LOG_TYPE_NONE,

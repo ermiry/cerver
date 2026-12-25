@@ -280,10 +280,8 @@ struct _Client {
 	time_t last_activity;
 
 	/**
-	 * @brief The client is ending: it asked to disconnect or it lost its last connection, and it does not get another
-	 * player.
-	 *
-	 * Protected by the mutex of #connections.
+	 * @brief The client is being ended by a thread of the cerver, and it does not get more connections. Only the
+	 * cerver sets it.
 	 */
 	bool drop_client;
 
@@ -410,6 +408,9 @@ CERVER_PUBLIC Client *client_new (void);
  * its paths.
  *
  * The client is kept to be reused, up to #CLIENT_RECYCLE_LIMIT.
+ *
+ * It does not wait for the threads of the client, nor for the ones of the connections that were taken out of it: a
+ * client whose connections were started is ended with client_teardown ().
  *
  * @param[in] ptr the client, it can be NULL
  */
@@ -613,8 +614,15 @@ CERVER_EXPORT void client_got_disconnected (Client *client);
 /**
  * @brief Drops a client from the cerver: it unregisters it from the cerver and deletes it.
  *
+ * While a thread of the cerver receives from its connections they are asked to end, like with
+ * connection_drop_request (): the call does not wait, and the last of those threads deletes the client.
+ * The packets that were already received with the one of the handler are still handled.
+ * The delete_data of its data then runs after the call and in another thread, so what it uses must not be released yet.
+ *
  * @param[in,out] cerver the cerver
- * @param[in] client the client, invalid after the call; a NULL argument does nothing
+ * @param[in] client the client, it can not be used after the call; a NULL argument does nothing
+ * @note The cerver deletes a client that disconnects: another thread can only call it once, and with a client that is
+ * still in the cerver.
  */
 CERVER_EXPORT void client_drop (
 	struct _Cerver *cerver, Client *client
@@ -635,10 +643,23 @@ CERVER_EXPORT u8 client_connection_add (
 /**
  * @brief Removes the connection from the client, without deleting it.
  *
+ * From then on the connection belongs to the caller, that deletes it with connection_delete (). When it was started,
+ * its thread still receives from it until its end, that only closes it, or until the client stops, that leaves it
+ * open. The client has to outlive that thread: client_teardown () waits for it, but it does not wake it up, so it can
+ * take the time of connection_set_update_timeout () (0 waits without an end for a cerver that sends nothing) or of
+ * connection_set_attempt_reconnect ().
+ *
+ * In a TCP cerver, the actions of CERVER_EVENT_CLIENT_SUCCESS_AUTH, CERVER_EVENT_CLIENT_CONNECTED and
+ * CERVER_EVENT_CLIENT_NEW_CONNECTION that run without their own thread can do it with the connection of their event,
+ * unless they created a lobby with its client or joined it to one. It waits for the threads that send to the lobbies
+ * of a game cerver, so it must not be called with a mutex that the methods of their game types take. A client without
+ * more connections is deleted when the actions return, so it must not be used after them.
+ *
  * @param[in,out] client the client
  * @param[in] connection the connection
  * @retval 0 the connection was removed
- * @retval 1 a NULL argument or the client does not have it
+ * @retval 1 a NULL argument, the client does not have it, it is ending, and the client deletes it, or a thread of the
+ * cerver already receives from it: client_connection_drop () ends that one
  */
 CERVER_EXPORT u8 client_connection_remove (
 	Client *client, struct _Connection *connection
@@ -647,10 +668,13 @@ CERVER_EXPORT u8 client_connection_remove (
 /**
  * @brief Removes the connection from the client, ends it and deletes it.
  *
+ * While a thread of the cerver receives from the connection it is asked to end, like with connection_drop_request ():
+ * the call does not wait, and that thread removes it, and the client with its last connection.
+ *
  * @param[in] cerver the cerver
  * @param[in,out] client the client
- * @param[in] connection the connection, invalid after a successful call
- * @retval 0 the connection was dropped
+ * @param[in] connection the connection, it can not be used after a successful call
+ * @retval 0 the connection was dropped or asked to end
  * @retval 1 a NULL argument or the client does not have it
  */
 CERVER_EXPORT u8 client_connection_drop (
@@ -852,11 +876,13 @@ CERVER_PUBLIC bool client_is_running (const Client *client);
 CERVER_PRIVATE bool client_teardown_is_requested (const Client *client);
 
 /**
- * @brief Completes the end of a connection that its update thread owns, called by the update thread when its
- * receive loop has ended.
+ * @brief Ends the use of a connection by its update thread, called by it when its receive loop has ended: it wakes
+ * up the thread that waits for it, and completes an end that it owns.
+ *
+ * It deletes a connection that the client still has, and only closes one that was taken out of it.
  *
  * @param[in,out] client the client
- * @param[in] connection the connection, deleted by the call
+ * @param[in] connection the connection, it must not be used after the call
  * @note For the internal methods of cerver.
  */
 CERVER_PRIVATE void client_connection_end_deferred (
@@ -914,10 +940,23 @@ CERVER_EXPORT int client_connection_register (
 /**
  * @brief Unregisters a connection from the client, without deleting it.
  *
+ * From then on the connection belongs to the caller, that deletes it with connection_delete (). When it was started,
+ * its thread still receives from it until its end, that only closes it, or until the client stops, that leaves it
+ * open. The client has to outlive that thread: client_teardown () waits for it, but it does not wake it up, so it can
+ * take the time of connection_set_update_timeout () (0 waits without an end for a cerver that sends nothing) or of
+ * connection_set_attempt_reconnect ().
+ *
+ * In a TCP cerver, the actions of CERVER_EVENT_CLIENT_SUCCESS_AUTH, CERVER_EVENT_CLIENT_CONNECTED and
+ * CERVER_EVENT_CLIENT_NEW_CONNECTION that run without their own thread can do it with the connection of their event,
+ * unless they created a lobby with its client or joined it to one. It waits for the threads that send to the lobbies
+ * of a game cerver, so it must not be called with a mutex that the methods of their game types take. A client without
+ * more connections is deleted when the actions return, so it must not be used after them.
+ *
  * @param[in,out] client the client
  * @param[in] connection the connection
  * @retval 0 the connection was unregistered
- * @retval 1 a NULL argument or the connection does not belong to the client
+ * @retval 1 a NULL argument, the client does not have it, it is ending, and the client deletes it, or a thread of the
+ * cerver already receives from it: client_connection_drop () ends that one
  */
 CERVER_EXPORT int client_connection_unregister (
 	Client *client, struct _Connection *connection

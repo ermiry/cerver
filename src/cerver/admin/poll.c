@@ -27,6 +27,7 @@
 #include "cerver/handler/errors.h"
 #include "cerver/handler/events.h"
 #include "cerver/handler/handler.h"
+#include "cerver/handler/internal.h"
 #include "cerver/packets/packets.h"
 
 #include "cerver/threads/bsem.h"
@@ -34,6 +35,9 @@
 
 #include "cerver/utils/log.h"
 #include "cerver/utils/utils.h"
+
+// the smallest fd is 0, and its reserved slot can not have the -1 of a free one
+#define ADMIN_POLL_RESERVED_OFFSET					2
 
 #pragma region poll
 
@@ -66,7 +70,81 @@ static i32 admin_cerver_poll_get_idx_with_sock_fd (
 
 }
 
-// regsiters a client connection to the cerver's admin poll array
+// a slot that is reserved has the fd as a negative that poll () ignores, and that is not the -1 of a free one
+static inline i32 admin_cerver_poll_reserved_fd (const i32 sock_fd) {
+
+	return -sock_fd - ADMIN_POLL_RESERVED_OFFSET;
+
+}
+
+// the slot of the sock fd, also when it is only reserved, -1 without one
+static i32 admin_cerver_poll_get_slot (AdminCerver *admin_cerver, const i32 sock_fd) {
+
+	i32 idx = -1;
+
+	// a closed socket has the fd of the free slots
+	if (sock_fd > -1) {
+		idx = admin_cerver_poll_get_idx_with_sock_fd (admin_cerver, sock_fd);
+		if (idx < 0) {
+			idx = admin_cerver_poll_get_idx_with_sock_fd (admin_cerver, admin_cerver_poll_reserved_fd (sock_fd));
+		}
+	}
+
+	return idx;
+
+}
+
+// takes a new slot for the fd, called with the poll lock
+static u8 admin_cerver_poll_add (AdminCerver *admin_cerver, const i32 fd) {
+
+	u8 retval = 1;
+
+	const i32 idx = admin_cerver_poll_get_free_idx (admin_cerver);
+	if (idx >= 0) {
+		admin_cerver->fds[idx].fd = fd;
+		admin_cerver->fds[idx].events = POLLIN;
+		admin_cerver->current_n_fds++;
+
+		CERVER_STATS_ADD (admin_cerver->stats->current_connections, 1);
+		CERVER_STATS_ADD (admin_cerver->stats->total_admin_connections, 1);
+
+		#ifdef ADMIN_DEBUG
+		cerver_log (
+			LOG_TYPE_DEBUG, LOG_TYPE_ADMIN,
+			"Added sock fd <%d> to cerver %s ADMIN poll, idx: %i",
+			fd,
+			admin_cerver->cerver->info->name, idx
+		);
+		#endif
+
+		#ifdef CERVER_STATS
+		cerver_log (
+			LOG_TYPE_CERVER, LOG_TYPE_ADMIN,
+			"Cerver %s ADMIN current connections: %lu",
+			admin_cerver->cerver->info->name,
+			CERVER_STATS_GET (admin_cerver->stats->current_connections)
+		);
+		#endif
+
+		retval = 0;
+	}
+
+	else if (idx < 0) {
+		#ifdef ADMIN_DEBUG
+		cerver_log (
+			LOG_TYPE_WARNING, LOG_TYPE_ADMIN,
+			"Cerver %s ADMIN poll is full!",
+			admin_cerver->cerver->info->name
+		);
+		#endif
+	}
+
+	return retval;
+
+}
+
+// regsiters a client connection to the cerver's admin poll array,
+// one that has a reserved slot starts to be polled in it
 // returns 0 on success, 1 on error
 u8 admin_cerver_poll_register_connection (
 	AdminCerver *admin_cerver, Connection *connection
@@ -75,50 +153,41 @@ u8 admin_cerver_poll_register_connection (
 	u8 retval = 1;
 
 	if (admin_cerver && connection) {
+		const i32 sock_fd = connection->socket->sock_fd;
+
 		(void) pthread_mutex_lock (admin_cerver->poll_lock);
 
-		i32 idx = admin_cerver_poll_get_free_idx (admin_cerver);
-		if (idx >= 0) {
-			admin_cerver->fds[idx].fd = connection->socket->sock_fd;
-			admin_cerver->fds[idx].events = POLLIN;
-			admin_cerver->current_n_fds++;
+		// the place of a closed connection that had the same fd can still be there
+		const i32 idx = (sock_fd > -1) ? admin_cerver_poll_get_idx_with_sock_fd (
+			admin_cerver, admin_cerver_poll_reserved_fd (sock_fd)
+		) : -1;
 
-			CERVER_STATS_ADD (admin_cerver->stats->current_connections, 1);
-			CERVER_STATS_ADD (admin_cerver->stats->total_admin_connections, 1);
-
-			#ifdef ADMIN_DEBUG
-			cerver_log (
-				LOG_TYPE_DEBUG, LOG_TYPE_ADMIN,
-				"Added sock fd <%d> to cerver %s ADMIN poll, idx: %i",
-				connection->socket->sock_fd,
-				admin_cerver->cerver->info->name, idx
-			);
-			#endif
-
-			#ifdef CERVER_STATS
-			cerver_log (
-				LOG_TYPE_CERVER, LOG_TYPE_ADMIN,
-				"Cerver %s ADMIN current connections: %lu",
-				admin_cerver->cerver->info->name,
-				CERVER_STATS_GET (admin_cerver->stats->current_connections)
-			);
-			#endif
+		if (idx > -1) {
+			admin_cerver->fds[idx].fd = sock_fd;
 
 			retval = 0;
 		}
 
-		else if (idx < 0) {
-			#ifdef ADMIN_DEBUG
-			cerver_log (
-				LOG_TYPE_WARNING, LOG_TYPE_ADMIN,
-				"Cerver %s ADMIN poll is full!",
-				admin_cerver->cerver->info->name
-			);
-			#endif
-		}
+		else retval = admin_cerver_poll_add (admin_cerver, sock_fd);
 
 		(void) pthread_mutex_unlock (admin_cerver->poll_lock);
 	}
+
+	return retval;
+
+}
+
+u8 admin_cerver_poll_reserve_connection (
+	AdminCerver *admin_cerver, const Connection *connection
+) {
+
+	(void) pthread_mutex_lock (admin_cerver->poll_lock);
+
+	const u8 retval = admin_cerver_poll_add (
+		admin_cerver, admin_cerver_poll_reserved_fd (connection->socket->sock_fd)
+	);
+
+	(void) pthread_mutex_unlock (admin_cerver->poll_lock);
 
 	return retval;
 
@@ -135,10 +204,11 @@ u8 admin_cerver_poll_unregister_sock_fd (
 	if (admin_cerver) {
 		(void) pthread_mutex_lock (admin_cerver->poll_lock);
 
-		i32 idx = admin_cerver_poll_get_idx_with_sock_fd (admin_cerver, sock_fd);
+		const i32 idx = admin_cerver_poll_get_slot (admin_cerver, sock_fd);
 		if (idx >= 0) {
 			admin_cerver->fds[idx].fd = -1;
-			admin_cerver->fds[idx].events = -1;
+			admin_cerver->fds[idx].events = 0;
+			admin_cerver->fds[idx].revents = 0;
 			admin_cerver->current_n_fds--;
 
 			CERVER_STATS_SUBTRACT (admin_cerver->stats->current_connections, 1);
@@ -210,6 +280,19 @@ static void admin_poll_copy_fds (
 
 }
 
+// a connection that was removed after the poll returned is not in the same slot
+static bool admin_poll_is_registered (AdminCerver *admin_cerver, const u32 idx, const i32 sock_fd) {
+
+	(void) pthread_mutex_lock (admin_cerver->poll_lock);
+
+	const bool registered = (admin_cerver->fds[idx].fd == sock_fd);
+
+	(void) pthread_mutex_unlock (admin_cerver->poll_lock);
+
+	return registered;
+
+}
+
 static inline void admin_poll_handle (
 	AdminCerver *admin_cerver, char *packet_buffer,
 	const struct pollfd *polled_fds
@@ -217,7 +300,10 @@ static inline void admin_poll_handle (
 
 	// one or more fd(s) are readable, need to determine which ones they are
 	for (u32 idx = 0; idx < admin_cerver->max_n_fds; idx++) {
-		if ((polled_fds[idx].fd > -1) && polled_fds[idx].revents) {
+		if (
+			(polled_fds[idx].fd > -1) && polled_fds[idx].revents
+			&& admin_poll_is_registered (admin_cerver, idx, polled_fds[idx].fd)
+		) {
 			CerverReceive *cr = cerver_receive_create (
 				RECEIVE_TYPE_ADMIN, admin_cerver->cerver, polled_fds[idx].fd
 			);
@@ -238,6 +324,8 @@ static inline void admin_poll_handle (
 						}
 					} break;
 				}
+
+				cerver_receive_remove_closed (cr, polled_fds[idx].fd);
 
 				cerver_receive_delete (cr);
 			}

@@ -2,6 +2,8 @@ FROM gcc:16.2 as builder
 
 WORKDIR /opt/cerver
 
+RUN apt-get update && apt-get install -y cmake libssl-dev libcurl4-openssl-dev
+
 # cerver
 COPY . .
 RUN make -j4 && make -j4 examples && make -j4 test

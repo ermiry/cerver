@@ -1,0 +1,10 @@
+Ç/items/metrics
+G/items/:id
+Ç/deep/*path
+G/deep/a
+
+/items/metrics
+/items/1
+/deep/a
+/deep/b/c
+/

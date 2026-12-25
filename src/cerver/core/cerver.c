@@ -42,6 +42,8 @@
 
 #include "cerver/game/game.h"
 
+#include "cerver/http/core/http.h"
+
 #include "cerver/threads/thpool.h"
 #include "cerver/threads/thread.h"
 
@@ -958,10 +960,12 @@ u8 cerver_set_admin_enable (Cerver *cerver) {
 
 #pragma region create
 
-// the data of a game or a files cerver: the other types start without one
+// the data of a game, a web or a files cerver: the other types start without one
 static bool cerver_create_type_data (const Cerver *cerver) {
 
-	const bool needs_data = (cerver->type == CERVER_TYPE_GAME) || (cerver->type == CERVER_TYPE_FILES);
+	const bool needs_data = (cerver->type == CERVER_TYPE_GAME)
+		|| (cerver->type == CERVER_TYPE_WEB)
+		|| (cerver->type == CERVER_TYPE_FILES);
 
 	return !needs_data || cerver->cerver_data;
 
@@ -1012,7 +1016,10 @@ Cerver *cerver_create (
 					cerver->delete_cerver_data = game_delete;
 				} break;
 
-				case CERVER_TYPE_WEB: break;
+				case CERVER_TYPE_WEB: {
+					cerver->cerver_data = http_cerver_create (cerver);
+					cerver->delete_cerver_data = http_cerver_delete;
+				} break;
 
 				case CERVER_TYPE_FILES: {
 					cerver->cerver_data = file_cerver_create (cerver);
@@ -1042,6 +1049,19 @@ Cerver *cerver_create (
 	}
 
 	return cerver;
+
+}
+
+// creates a new cerver of type CERVER_TYPE_WEB
+Cerver *cerver_create_web (
+	const char *name, const u16 port, const u16 connection_queue
+) {
+
+	return cerver_create (
+		CERVER_TYPE_WEB,
+		name, port, PROTOCOL_TCP, false,
+		connection_queue
+	);
 
 }
 

@@ -3,6 +3,7 @@
 TCP_PORT=7000
 FIRST_SERVICE_PORT=7001
 SECOND_SERVICE_PORT=7002
+WEB_PORT=8080
 SERVICE_RESTART_SECONDS=1
 SERVICES_DOWN_SECONDS=4
 READY_SECONDS=16
@@ -87,6 +88,12 @@ case "$PAIR" in
 		;;
 	balancer/large | balancer/concurrent | balancer/abandon)
 		upstream_servers "" "${PAIR#balancer/}"
+		;;
+	web/*)
+		SERVERS=("test/bin/web/${PAIR#web/}")
+		PORTS=($WEB_PORT)
+		CLIENT="test/bin/client/web/${PAIR#web/}"
+		DIRECTORY="test/web"
 		;;
 	*)
 		echo "unknown pair: $PAIR"

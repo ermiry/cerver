@@ -406,13 +406,24 @@ CERVER_EXPORT Lobby *lobby_search_with_id_reference (struct _Cerver *cerver, con
  *
  * The lobby is released when its last reference is; a lobby that already ended is not torn down again.
  *
- * It waits for the threads of the lobby, that take the lock of the game cerver: it is not called with that lock, nor
- * in the init and the start of the game type, nor in the actions that it runs when a player joins or leaves the lobby.
- * A thread of the application that calls it must have returned from it before cerver_teardown ().
+ * It waits for the threads of the lobby and returns when the lobby ended. A thread that has the lock of a game cerver,
+ * like the one that runs the actions of the game type, can not wait for them: when any of them still runs, the lobby
+ * stops, it returns 0, and the last of those threads ends the lobby. Then the end of the game type,
+ * CERVER_EVENT_LOBBY_DESTROY and the release of the game data can run after it returns, so what they use is released
+ * in them. This only sees the locks of game_cerver_lock (), not the ones of the mutex of the game cerver.
+ * Without other threads the lobby ends before it returns, so the end of the game type and the event can run with the
+ * lock, and an action that a player left triggers CERVER_EVENT_LOBBY_LEAVE only when a thread still runs.
+ *
+ * Two lobbies whose threads can tear down each other do it with the lock of the game cerver of the one that ends, and
+ * no other one, so none waits for the other.
+ *
+ * cerver_teardown () waits for the lobbies that started to end, in any thread, but not for a call that did not start:
+ * a thread of the application does not call it when the cerver can already be released, even with a reference to the
+ * lobby.
  *
  * @param[in] game_cerver the game cerver, NULL for the one of the cerver of the lobby
  * @param[in,out] lobby the lobby
- * @retval 0 the lobby was torn down, or it had already ended
+ * @retval 0 the lobby was torn down, its last thread ends it, or it had already ended
  * @retval 1 a NULL lobby
  */
 CERVER_EXPORT int lobby_teardown (struct _GameCerver *game_cerver, Lobby *lobby);
@@ -473,8 +484,7 @@ CERVER_PUBLIC void lobby_poll (void *ptr);
  * @param[in] use_default_handler true for the lobby poll
  * @param[in] custom_handler the handler when it does not use the default one
  * @param[in] max_players the max players, 0 takes #LOBBY_DEFAULT_MAX_PLAYERS
- * @return the new lobby, NULL for a NULL argument, for a client with a connection in a lobby or that is
- * ending, or on error
+ * @return the new lobby, NULL for a NULL argument, for a client that is in a lobby or that is ending, or on error
  */
 CERVER_EXPORT Lobby *lobby_create (
 	struct _Cerver *cerver, struct _Client *client,
@@ -488,8 +498,8 @@ CERVER_EXPORT Lobby *lobby_create (
  * @param[in] client the client
  * @param[in,out] lobby the lobby
  * @retval 0 the client joined the lobby
- * @retval 1 a NULL argument, a full lobby, a lobby in game, a lobby that ended, a client that is already in
- * one, a client that is ending, or the player could not be created
+ * @retval 1 a NULL argument, a full lobby, a lobby in game, a lobby that ended, a client that is already in it, a
+ * client that is ending, or the player could not be created
  */
 CERVER_EXPORT u8 lobby_join (struct _Cerver *cerver, struct _Client *client, Lobby *lobby);
 

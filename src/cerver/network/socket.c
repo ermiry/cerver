@@ -169,13 +169,12 @@ int socket_close (Socket *socket) {
 		socket_close_wait_sends (socket);
 
 		(void) pthread_mutex_lock (&socket->close_mutex);
-
-		if (socket->sock_fd >= 0) {
-			retval = close (socket->sock_fd);
-			socket->sock_fd = -1;
-		}
-
+		const int sock_fd = socket->sock_fd;
+		socket->sock_fd = -1;
 		(void) pthread_mutex_unlock (&socket->close_mutex);
+
+		// it can wait for the SO_LINGER of the application, and the mutex is also of the ones that end the connection
+		if (sock_fd >= 0) retval = close (sock_fd);
 
 		if (socket->write_mutex) (void) pthread_mutex_unlock (socket->write_mutex);
 	}
@@ -189,13 +188,11 @@ void socket_replace (Socket *socket, const int fd) {
 	if (socket) {
 		(void) pthread_mutex_lock (&socket->close_mutex);
 
-		if (socket->sock_fd >= 0) {
-			(void) close (socket->sock_fd);
-		}
-
+		const int previous = socket->sock_fd;
 		socket->sock_fd = fd;
-
 		(void) pthread_mutex_unlock (&socket->close_mutex);
+
+		if (previous >= 0) (void) close (previous);
 	}
 
 }

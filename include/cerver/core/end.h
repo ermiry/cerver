@@ -73,9 +73,18 @@ CERVER_PRIVATE void cerver_sleep_microseconds (Cerver *cerver, i64 microseconds)
  *
  * It triggers CERVER_EVENT_TEARDOWN first, and waits for the threads of the events before the cerver is released.
  *
- * @param[in] cerver the cerver, invalid after the call
+ * A game cerver also waits, without a timeout, for the threads of its lobbies and for the lobbies that are ending in
+ * any thread: cerver_set_drain_timeout () does not limit it. So the handler of a lobby returns when
+ * lobby_is_running () is false, and its update and the end of its game type always return. Those can not call it, nor
+ * the actions that run with the lock of the game cerver (game_cerver_lock ()): they use cerver_shutdown (). When the
+ * end of every game starts another one, it does not return.
+ *
+ * An event with its own thread can not call it in any cerver, because it waits for that thread.
+ *
+ * @param[in] cerver the cerver, invalid after the call when it returns 0
  * @retval 0 the cerver was torn down
- * @retval 1 the cerver is NULL
+ * @retval 1 the cerver is NULL, or it is a game cerver and the thread has its lock, or runs one of its lobbies or the
+ * end of one: nothing changed, and it can be called again by another thread or without the lock
  * @warning If some connections did not finish before the drain timeout, the memory of the cerver is not
  * released, so they never use it after a free.
  */

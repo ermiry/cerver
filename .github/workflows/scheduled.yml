@@ -20,7 +20,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        ref: [core, http, nightly]
+        ref: [http, nightly]
     steps:
       - name: Dispatch
         run: gh workflow run scheduled.yml --repo "${{ github.repository }}" --ref "${{ matrix.ref }}"
@@ -150,6 +150,11 @@ jobs:
           CERVER_TEST_ADDRESS: '::1'
         run: bash test/repeat.sh balancer/reconnect 50
 
+      - name: HTTP
+        env:
+          BUILD: 0
+        run: bash test/repeat.sh test/bin/http 50
+
       - name: Upload artifacts
         if: always()
         uses: actions/upload-artifact@v7
@@ -159,28 +164,6 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
 
-  performance:
-    name: Cerver allocations per connection and per packet
-    if: github.event_name == 'workflow_dispatch'
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v6
-
-      - name: Allocations
-        run: bash test/allocations.sh
-
-  stress:
-    name: Cerver protocol stress with concurrent clients
-    if: github.event_name == 'workflow_dispatch'
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v6
-
-      - name: Stress
-        run: bash test/stress.sh
-
   fuzz:
     name: Cerver long fuzzing of ${{ matrix.target }}
     if: github.event_name == 'workflow_dispatch'
@@ -189,7 +172,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [address, client, datagram, file, game, packet, receive, serializer]
+        target: [request, multipart, url, json, jwt, tree, headers, receive, packet, client, file, datagram, address, serializer, game]
     steps:
       - name: Checkout
         uses: actions/checkout@v6
@@ -207,3 +190,56 @@ jobs:
           path: ./fuzz-artifacts/
           if-no-files-found: ignore
           retention-days: 14
+
+  performance:
+    name: Cerver performance
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Install Dependencies
+        run: sudo apt-get update && sudo apt-get install libcurl4-openssl-dev valgrind
+
+      - name: Performance
+        run: bash test/performance.sh
+
+      - name: Core allocations
+        run: bash test/allocations.sh
+
+  stress:
+    name: Cerver protocol stress with concurrent clients
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Stress
+        run: bash test/stress.sh
+
+  nginx:
+    name: Cerver behind nginx
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: nginx
+        run: bash test/nginx/run.sh
+
+  disconnect:
+    name: Cerver clients that disconnect
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Disable address randomization
+        run: sudo sysctl vm.mmap_rnd_bits=28
+
+      - name: Disconnect matrix
+        run: bash test/disconnect.sh

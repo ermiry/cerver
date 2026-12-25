@@ -98,6 +98,187 @@ CERVER_HIDDEN unsigned int client_async_thread_create (
 
 /**
  * @internal
+ * @brief The comparator that finds a connection by its address, and not by its fd.
+ *
+ * @param[in] a a connection
+ * @param[in] b another connection
+ * @return 0 if they are the same one, otherwise 1
+ */
+CERVER_HIDDEN int client_connection_same (const void *a, const void *b);
+
+/**
+ * @internal
+ * @brief Returns whether the client has the connection, without reading the connection.
+ *
+ * @param[in] client the client, with its lock held
+ * @param[in] connection the connection, it can be a deleted one
+ * @return true if it is in the list of the client
+ */
+CERVER_HIDDEN bool client_connection_is_registered (
+	const Client *client, const Connection *connection
+);
+
+/**
+ * @internal
+ * @brief Removes a connection from its client and from the structures of the cerver, closes it and deletes it. A
+ * client that has no more connections is also removed from the cerver and deleted, by a single thread. It must be
+ * called by the thread that receives from the connection.
+ *
+ * @param[in,out] cerver the cerver
+ * @param[in,out] client the client, invalid when it had no more connections
+ * @param[in] connection the connection, compared by its address
+ * @return CLIENT_CONNECTIONS_STATUS_DROPPED when the connection (or the client) was dropped,
+ * CLIENT_CONNECTIONS_STATUS_ERROR when the client does not have it
+ */
+CERVER_HIDDEN ClientConnectionsStatus client_remove_connection (
+	struct _Cerver *cerver, Client *client, Connection *connection
+);
+
+/**
+ * @internal
+ * @brief Removes a connection from its client, closes it and deletes it. It must be called by the thread that receives
+ * from the connection, or when no thread does.
+ *
+ * @param[in] cerver the cerver
+ * @param[in,out] client the client
+ * @param[in] connection the connection, compared by its address, invalid after a successful call
+ * @retval 0 the connection was dropped
+ * @retval 1 the client does not have it
+ */
+CERVER_HIDDEN u8 client_connection_drop_received (
+	struct _Cerver *cerver, Client *client, Connection *connection
+);
+
+/**
+ * @internal
+ * @brief Marks a client that asked to disconnect and asks its other connections to end. The thread that receives from
+ * each connection removes it with client_remove_connection (), and the last one deletes the client.
+ *
+ * @param[in,out] cerver the cerver
+ * @param[in,out] client the client, only valid after the call while the thread of connection does not remove it
+ * @param[in] connection the connection of the request, that its thread removes next, NULL to ask all of them
+ * @return true if the client was not disconnecting, so the caller triggers CERVER_EVENT_CLIENT_DISCONNECTED
+ */
+CERVER_HIDDEN bool client_disconnect_request (
+	struct _Cerver *cerver, Client *client, const Connection *connection
+);
+
+/**
+ * @internal
+ * @brief Removes a connection that was closed while its thread received from it, as client_remove_connection (). It
+ * does nothing when the client does not have it anymore.
+ *
+ * @param[in,out] cerver the cerver
+ * @param[in,out] client the client that the connection had; it can be a deleted one, that the map of the cerver does
+ * not have for the sock fd
+ * @param[in] connection the connection, it can be a deleted one
+ * @param[in] socket the socket that was received, with a reference
+ * @param[in] sock_fd the fd that the socket had
+ * @param[in] handled if its handler received from it: the player of the client leaves its lobby with it. If not, the
+ * player stays while the client has another connection
+ */
+CERVER_HIDDEN void client_remove_closed_connection (
+	struct _Cerver *cerver, Client *client, Connection *connection,
+	const struct _Socket *socket, const i32 sock_fd,
+	const bool handled
+);
+
+/**
+ * @internal
+ * @brief Checks if a client has a connection.
+ *
+ * @param[in] client the client, it must be alive
+ * @param[in] connection the connection, it is only compared: it can be a deleted one
+ */
+CERVER_HIDDEN bool client_connection_has (Client *client, const Connection *connection);
+
+/**
+ * @internal
+ * @brief A client whose event runs before the handler of its connection starts.
+ *
+ * The action can take the connection out of the client while other threads end the rest of its connections, so the
+ * client is not deleted until client_start_end (). It lives in the stack of the thread that runs the event.
+ */
+typedef struct _ClientStart {
+
+	/** @internal @brief The cerver. */
+	struct _Cerver *cerver;
+	/** @internal @brief The client. */
+	Client *client;
+	/** @internal @brief The connection of the events, only compared: it can be a deleted one. */
+	const Connection *connection;
+	/** @internal @brief The next client whose event runs. */
+	struct _ClientStart *next;
+
+} ClientStart;
+
+/**
+ * @internal
+ * @brief The current thread starts to run the events of a connection of the client.
+ *
+ * @param[out] start the start, that must be alive until client_start_end ()
+ * @param[in] cerver the cerver
+ * @param[in] client the client, that has the connection
+ * @param[in] connection the connection
+ */
+CERVER_HIDDEN void client_start_begin (
+	ClientStart *start, struct _Cerver *cerver, Client *client, const Connection *connection
+);
+
+/**
+ * @internal
+ * @brief Removes the connection from the client, without deleting it, also when a thread of the cerver receives from
+ * it. It is for the threads that own the connection, the application uses client_connection_remove ().
+ *
+ * @param[in,out] client the client
+ * @param[in] connection the connection
+ * @retval 0 the connection was removed
+ * @retval 1 the client does not have it, or it is ending
+ */
+CERVER_HIDDEN u8 client_connection_remove_owned (Client *client, Connection *connection);
+
+/**
+ * @internal
+ * @brief The actions of the events returned.
+ *
+ * When one of them took the connection out of the client, the place and the sock fd that it had in the cerver are
+ * released, and a client without more connections leaves its lobby and is deleted.
+ *
+ * @param[in] start a start that began
+ * @param[in] connection the connection, it is only compared: it can be a deleted one
+ * @param[in] sock_fd the sock fd that the connection had before the events
+ * @return true if the client still has the connection, false when the client must not be used anymore
+ */
+CERVER_HIDDEN bool client_start_end (const ClientStart *start, const Connection *connection, const i32 sock_fd);
+
+/**
+ * @internal
+ * @brief Searches the client of a session id and adds the connection to it, in a single step.
+ *
+ * @param[in,out] cerver the cerver, with sessions
+ * @param[in] session_id the session id
+ * @param[in,out] connection the connection
+ * @return the client; NULL if no client has the session id, or if the one that has it is ending
+ */
+CERVER_HIDDEN Client *client_connection_add_with_session_id (
+	struct _Cerver *cerver, const char *session_id, Connection *connection
+);
+
+/**
+ * @internal
+ * @brief Takes a connection that is not in the poll nor in the maps of the cerver out of its client. The connection
+ * is not closed, and a client that has no more connections is removed from the cerver and deleted.
+ *
+ * @param[in,out] cerver the cerver
+ * @param[in,out] client the client, invalid when it had no more connections
+ * @param[in,out] connection the connection
+ */
+CERVER_HIDDEN void client_connection_give_back (
+	struct _Cerver *cerver, Client *client, Connection *connection
+);
+
+/**
+ * @internal
  * @brief Asks the update thread of the connection to end it, when it has one.
  *
  * @param[in,out] connection the connection
@@ -215,6 +396,18 @@ CERVER_HIDDEN ReceiveError client_receive_data (
 	char *buffer, const size_t buffer_size,
 	size_t requested_data
 );
+
+/**
+ * @internal
+ * @brief Registers a client with its only connection as client_register_to_cerver (), but the connection only takes
+ * its place in the poll: cerver_handler_register_connection () starts to receive from it.
+ *
+ * @param[in,out] cerver the cerver
+ * @param[in,out] client the client
+ * @retval 0 the client is registered
+ * @retval 1 it could not be registered, or the poll is full
+ */
+CERVER_HIDDEN u8 client_register_to_cerver_reserved (struct _Cerver *cerver, Client *client);
 
 /**
  * @internal

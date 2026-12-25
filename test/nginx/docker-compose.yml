@@ -1,0 +1,47 @@
+services:
+  cerver:
+    image: ${IMAGE:-ermiry/cerver:test}
+    working_dir: /opt/cerver/test/web
+    command: ["../bin/web/features"]
+    environment:
+      CERVER_TEST_ADDRESS: "::"
+    sysctls:
+      net.ipv6.conf.all.disable_ipv6: 0
+
+  cerver-disconnect:
+    image: ${IMAGE:-ermiry/cerver:test}
+    working_dir: /opt/cerver/test/web
+    command: ["../bin/web/disconnect"]
+    restart: always
+    environment:
+      CERVER_TEST_ADDRESS: "::"
+    sysctls:
+      net.ipv6.conf.all.disable_ipv6: 0
+
+  cerver-disconnect-2:
+    image: ${IMAGE:-ermiry/cerver:test}
+    working_dir: /opt/cerver/test/web
+    command: ["../bin/web/disconnect"]
+    restart: always
+    profiles: ["pair"]
+    environment:
+      CERVER_TEST_ADDRESS: "::"
+      DISCONNECT_CRASH: "1"
+    sysctls:
+      net.ipv6.conf.all.disable_ipv6: 0
+
+  nginx:
+    image: ${NGINX_IMAGE:-nginx:1.31.6-alpine}
+    # nginx ends when it does not find the name of an instance, the second one only exists in the pair profile
+    depends_on:
+      cerver:
+        condition: service_started
+      cerver-disconnect:
+        condition: service_started
+      cerver-disconnect-2:
+        condition: service_started
+        required: false
+    sysctls:
+      net.ipv6.conf.all.disable_ipv6: 0
+    volumes:
+      - ./${NGINX_CONF:-nginx.conf}:/etc/nginx/nginx.conf:ro

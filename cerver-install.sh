@@ -1,6 +1,6 @@
 #!/bin/bash
 
-CERVER_VERSION=1.9.10
+CERVER_VERSION=2.0
 
 # sudo apt-get update && sudo apt-get install -y make wget
 

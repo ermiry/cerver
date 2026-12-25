@@ -402,6 +402,51 @@ CERVER_PRIVATE u8 cerver_udp_packet_handle (struct _Packet *packet);
 /** @} */
 
 /**
+ * @defgroup handler_context Thread context
+ * @ingroup handler
+ * @brief The memory that a worker thread of a web cerver reuses between requests.
+ * @{
+ */
+
+struct Arena;
+
+/**
+ * @brief The memory that a worker thread reuses between requests; the data of a request lives in the arena only
+ * while it is handled.
+ */
+typedef struct HandlerThreadContext {
+
+	/** @brief The arena of the requests of the thread. */
+	struct Arena *arena;
+
+	/** @brief The receive buffer of the thread. */
+	char *buffer;
+	/** @brief The size of the receive buffer. */
+	size_t buffer_size;
+
+	/** @brief The buffer of the url of a request. */
+	String *url_buffer;
+	/** @brief The buffer of the field of a header. */
+	String *field_buffer;
+	/** @brief The buffer of the value of a header. */
+	String *value_buffer;
+
+} HandlerThreadContext;
+
+/**
+ * @brief Returns the context of the current thread, with a receive buffer of at least some bytes.
+ *
+ * It is created the first time and released when the thread exits.
+ *
+ * @param[in] buffer_size the smallest receive buffer
+ * @return the context, NULL if it can not be used, and then every request allocates its own memory
+ * @note For the internal methods of cerver.
+ */
+CERVER_PRIVATE HandlerThreadContext *handler_context_get (const size_t buffer_size);
+
+/** @} */
+
+/**
  * @defgroup handler_cerver_receive Cerver receive
  * @ingroup handler
  * @brief How a cerver receives from its connections.

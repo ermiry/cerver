@@ -152,7 +152,7 @@ unsigned int client_connection_read_direct (
 
 	if (!failed && connection_is_active (connection)) return 0;
 
-	connection_end (connection);
+	connection_close (connection);
 
 	return 1;
 
@@ -483,7 +483,7 @@ int client_connection_stop (Client *client, Connection *connection) {
 
 	if (client && connection) {
 		client_event_trigger (CLIENT_EVENT_CONNECTION_CLOSE, client, connection);
-		connection_end (connection);
+		connection_close (connection);
 
 		retval = 0;
 	}
@@ -516,14 +516,14 @@ bool client_is_running (const Client *client) {
 }
 
 // the connections are removed by their address, the comparator of the list uses their fd
-static int client_connection_same (const void *a, const void *b) {
+int client_connection_same (const void *a, const void *b) {
 
 	return (a == b) ? 0 : 1;
 
 }
 
 // returns true if the connection is in the client's list, the client's lock must be held
-static bool client_connection_is_registered (
+bool client_connection_is_registered (
 	const Client *client, const Connection *connection
 ) {
 
@@ -593,7 +593,7 @@ static void client_connection_destroy (
 	if (client->lock) (void) pthread_mutex_unlock (client->lock);
 
 	// the socket of a connection that never connected, or whose connect failed,
-	// is still open: only connection_end () closes it, and only for an active connection
+	// is still open: only connection_close () closes it, and only for an active connection
 	(void) socket_close (connection->socket);
 
 	connection_delete (connection);
@@ -620,7 +620,8 @@ static ClientConnectionEnd client_connection_claim_end (
 	ClientConnectionEnd end = CLIENT_CONNECTION_END_OTHER;
 
 	if (!connection->ending) {
-		connection->ending = true;
+		// a connect reads it without the mutex
+		__atomic_store_n (&connection->ending, true, __ATOMIC_RELEASE);
 		connection->end_deferred = deferred;
 		end = CLIENT_CONNECTION_END_OWNER;
 
@@ -743,7 +744,7 @@ static int client_connection_end_actual (Client *client, Connection *connection)
 // it is only closed, the read fails and its caller still owns it
 static int client_connection_end_direct (Connection *connection) {
 
-	connection_end (connection);
+	connection_close (connection);
 
 	return 0;
 
@@ -779,12 +780,63 @@ int client_connection_end (Client *client, Connection *connection) {
 
 }
 
-// completes the end of a connection that its update thread owns,
-// called by the update thread when its receive loop has ended
+// a connection that ended after it was taken out of its client belongs to the application:
+// it is closed, and its thread does not use it after updating, that connection_delete () waits for
+static void client_connection_release (Client *client, Connection *connection) {
+
+	// one that was connecting again already triggered its close event
+	if (connection_is_active (connection)) (void) client_connection_stop (client, connection);
+
+	connection_stop_send (connection);
+	(void) socket_close (connection->socket);
+	connection_set_state (connection, CONNECTION_STATE_DISCONNECTED);
+
+	(void) pthread_mutex_lock (connection->mutex);
+
+	// the application deleted it from this thread
+	const bool deleted = connection->delete_deferred;
+
+	// another client can have it now, and a thread that ends it there can have taken the end
+	if (connection->end_deferred) {
+		__atomic_store_n (&connection->ending, false, __ATOMIC_RELEASE);
+		connection->end_deferred = false;
+	}
+
+	connection->updating = false;
+
+	(void) pthread_cond_broadcast (connection->cond);
+	(void) pthread_mutex_unlock (connection->mutex);
+
+	if (deleted) connection_delete (connection);
+
+}
+
+// the receive loop of the update thread has ended: the thread that waits for it is woken up,
+// and a deferred end (the cerver closed the connection) is completed here
+// a connection that is ending is not taken out of its client, so who deletes it is decided only once
 void client_connection_end_deferred (Client *client, Connection *connection) {
 
 	if (client && connection) {
-		client_connection_destroy (client, connection, true);
+		if (client->lock) (void) pthread_mutex_lock (client->lock);
+		(void) pthread_mutex_lock (connection->mutex);
+
+		const bool deferred = connection->end_deferred;
+		const bool taken_out = !client_connection_is_registered (client, connection);
+
+		// any other thread that ends the connection waits for updating,
+		// so it must not be used after it, unless this thread owns its end
+		if (!deferred || !taken_out) {
+			connection->updating = false;
+			(void) pthread_cond_broadcast (connection->cond);
+		}
+
+		(void) pthread_mutex_unlock (connection->mutex);
+		if (client->lock) (void) pthread_mutex_unlock (client->lock);
+
+		if (deferred) {
+			if (taken_out) client_connection_release (client, connection);
+			else client_connection_destroy (client, connection, true);
+		}
 	}
 
 }

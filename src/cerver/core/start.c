@@ -43,6 +43,8 @@
 
 #include "cerver/game/game.h"
 
+#include "cerver/http/core/http.h"
+
 #include "cerver/threads/thpool.h"
 #include "cerver/threads/thread.h"
 
@@ -454,10 +456,14 @@ static u8 cerver_init_internal (Cerver *cerver) {
 }
 
 // only the threads handler type takes connections with the thpool,
-// the poll () handles every connection in its own thread
+// the poll () handles every connection in its own thread,
+// a web cerver handles each request in its thpool with any handler type
 static inline bool cerver_uses_thpool (const Cerver *cerver) {
 
-	return (cerver->handler_type == CERVER_HANDLER_TYPE_THREADS) && (cerver->n_thpool_threads > 0);
+	return (
+		(cerver->type == CERVER_TYPE_WEB)
+		|| (cerver->handler_type == CERVER_HANDLER_TYPE_THREADS)
+	) && (cerver->n_thpool_threads > 0);
 
 }
 
@@ -566,7 +572,9 @@ static u8 cerver_one_time_init (Cerver *cerver) {
 					}
 				} break;
 
-				case CERVER_TYPE_WEB: break;
+				case CERVER_TYPE_WEB: {
+					errors |= http_cerver_init ((HttpCerver *) cerver->cerver_data);
+				} break;
 
 				case CERVER_TYPE_FILES: break;
 

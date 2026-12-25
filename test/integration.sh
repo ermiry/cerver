@@ -32,6 +32,18 @@ PAIRS=(
 	balancer/unavailable
 	balancer/concurrent
 	balancer/abandon
+	web/web
+	web/json
+	web/auth
+	web/api
+	web/upload
+	web/multi
+	web/multiple
+	web/jobs
+	web/worker
+	web/admin
+	web/router
+	web/features
 )
 
 EXAMPLE_PAIRS=(

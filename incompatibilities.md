@@ -3,6 +3,957 @@
 The changes of each version that can break code, binaries or peers built with the version before it, the newest first.
 Unlike `CHANGELOG.md`, which only has the current version, every entry stays here.
 
+## 2.0 (from 1.9.10)
+
+Every function, macro and structure of the core of the 1.9 is still there. `Connection` has three new fields,
+`received`, `delete_deferred` and `leaving`, that do not change its size nor where its other fields are.
+
+- **OpenSSL is required** to build cerver and to run a program that uses it. zlib is optional, with `ZLIB=1`.
+- **A cerver of type `CERVER_TYPE_WEB` is an HTTP server,** and does not handle the packets of cerver. Use
+  `CERVER_TYPE_CUSTOM` for an application with its own packets.
+- **The library exports the functions of its HTTP server,** like `http_*`, `json_*`, `jwt_*` and `key_value_*`, that can have the
+  names of the ones of an application or of Jansson. Build the applications again with the headers of the 2.0 to check it.
+- **In a cerver, the thread that receives from a connection is the one that closes it.** Out of the handler of its
+  packet or request, `connection_end ()` asks for its end and does not wait. One that was taken out of its client is
+  closed at once.
+- **`client_drop ()` and `client_connection_drop ()` can return before the client or the connection is deleted.** The
+  `delete_data` of its data can run later and in another thread, so do not release what it uses after the call.
+- **A client that asks to disconnect triggers `CERVER_EVENT_CLIENT_DISCONNECTED` once,** and it is deleted with its
+  last connection.
+- **The actions of `CERVER_EVENT_CLIENT_SUCCESS_AUTH`, `CERVER_EVENT_CLIENT_CONNECTED` and
+  `CERVER_EVENT_CLIENT_NEW_CONNECTION` can end their connection, or take it out of its client.** A client without more
+  connections is deleted when they return, so do not use it after them.
+- **A connection that you take out of its client is yours,** with `client_connection_unregister ()` or
+  `client_connection_remove ()`: delete it with `connection_delete ()`. They return 1 for one that a thread of the
+  cerver already receives from, like in the handler of its packet, and it stays in its client: end that one with
+  `client_connection_drop ()`.
+- **`lobby_teardown ()` waits for the threads of the lobby, but not when it is called with the lock of the game
+  cerver,** like in the actions of a game type. Then it can return 0 before the lobby ended: do not release what the
+  end of the game type and `CERVER_EVENT_LOBBY_DESTROY` use when it returns.
+- **`cerver_teardown ()` returns 1 without a teardown in a thread of the lobbies of a game cerver, or with its lock.**
+  The cerver is still valid: another thread has to tear it down. It waits for the lobbies without a timeout.
+- **Only `lobby_new ()` and `lobby_create ()` create a `Lobby`:** the library keeps data next to it, so do not
+  allocate nor embed one.
+- **The packets sent right after an authentication are handled in order.** A connection that has not authenticated
+  does not resync.
+
+The entries of the betas, from the 2.0b-88 to the 2.0b-90, have the details of these changes.
+
+## 2.0b-91 (from 2.0b-90)
+
+The functions, their signatures and the ABI are the same.
+
+- **`client_connection_remove ()` and `client_connection_unregister ()` return 1 for a connection that a thread of the
+  cerver already receives from,** like in the handler of its packet, and it stays in its client. End it with
+  `client_connection_drop ()`. The actions of `CERVER_EVENT_CLIENT_SUCCESS_AUTH`, `CERVER_EVENT_CLIENT_CONNECTED` and
+  `CERVER_EVENT_CLIENT_NEW_CONNECTION` take connections out as before, and so does a client that connects to a cerver.
+
+## 2.0b-90 (from 2.0b-89)
+
+The functions, their signatures and the ABI are the same.
+
+- **The packets that follow an authentication are handled,** in order, by the one that receives from the connection
+  next: they stay in its socket. A connection on hold is read up to the end of its packet, so
+  `on_hold_receives_done` counts more receives. A `handle_received_buffer` of the application still gets whole buffers.
+- **A connection has its place in the poll before its client knows that it was accepted.** Without one, the token is
+  answered with an error, `CERVER_EVENT_CLIENT_FAILED_AUTH` or `CERVER_EVENT_ADMIN_FAILED_AUTH` is triggered, and it
+  counts as a try.
+- **In a TCP cerver, the actions of `CERVER_EVENT_CLIENT_SUCCESS_AUTH`, `CERVER_EVENT_CLIENT_CONNECTED` and
+  `CERVER_EVENT_CLIENT_NEW_CONNECTION` that run without their own thread can end their connection or drop their
+  client:** nothing else is done with it, and the events that follow are not triggered. They can also take it out of its
+  client, unless they created a lobby with the client or joined it to one: the connection is then of the application,
+  and the cerver releases its place. A client without more connections is deleted when the actions return, without
+  `CERVER_EVENT_CLIENT_CLOSE_CONNECTION` or `CERVER_EVENT_CLIENT_DROPPED`, so it must not be used after them.
+- **A disconnect removes each connection in the thread that receives from it.** The client does not get more
+  connections, `CERVER_EVENT_CLIENT_DISCONNECTED` is triggered once, and the client is deleted with its last connection:
+  the `delete_data` of its data can run after the event, and in another thread. It is the same for the admins.
+- **A client leaves the cerver when a packet handler ends its connection with `connection_end ()`,** with
+  `CERVER_EVENT_CLIENT_CLOSE_CONNECTION` and `CERVER_EVENT_CLIENT_DROPPED`.
+- **The thread that receives from a connection is the only one that closes it.** Out of the handler of its packet or
+  request, as in any other thread, event or authentication method, `connection_end ()` asks for its end and does not
+  wait: the `sock_fd` of its socket is valid until that thread closes it. A connection that the application took out of
+  its client is closed at once.
+- The events of the admins and `CERVER_EVENT_ON_HOLD_CONNECTED` can end their connection too.
+- `client_connection_drop ()` asks for the end of a connection that the cerver receives from, and returns 0: its thread
+  triggers `CERVER_EVENT_CLIENT_CLOSE_CONNECTION`, and `CERVER_EVENT_CLIENT_DROPPED` with the last one of the client.
+- **A connection that has not authenticated does not resync,** with `cerver_set_receive_resync ()`: it is closed.
+- **`client_drop ()` asks the connections of a client to end** while the cerver receives from them, and the last of their
+  threads deletes the client. It can return before that: the `delete_data` of its data runs later and in another thread,
+  so what it uses must not be released after the call.
+- A poll stops watching a fd that has no connection in the cerver, and does not close it.
+- A connection whose handler does not start after its authentication triggers `CERVER_EVENT_CLIENT_CLOSE_CONNECTION`,
+  and `CERVER_EVENT_CLIENT_DROPPED` when its client has no more connections. While it has another one, its player stays
+  in the lobby.
+- `client_remove_connection_with_sock_fd ()` returns `CLIENT_CONNECTIONS_STATUS_ERROR` for a sock fd that the client
+  does not have.
+- `CERVER_EVENT_ADMIN_NEW_CONNECTION` has the client of the admin.
+- `drop_client` of a `Client` is only set by the cerver.
+- **A client that is ending does not get a player:** `lobby_join ()` returns 1 and `lobby_create ()` returns NULL. A
+  client that is in a lobby does not create another one either: `lobby_create ()` returns NULL.
+- **A response is not compiled without its header:** `http_response_compile ()` returns 1 when it could not be allocated,
+  and a request whose response has no header is answered with a 500.
+
+## 2.0b-89 (from 2.0b-88)
+
+`struct _HttpRequest` changes: build the applications again.
+
+- **The files and the values of a request are counted with an `unsigned int`:** `n_files` and `n_values` of `HttpRequest`,
+  and what `http_request_get_n_files ()` and `http_request_get_n_values ()` return. A binding of another language has to
+  declare the new type of both functions, and of both fields if it reads the struct.
+- **New:** `cerver_version_get ()` returns the id of the version of the library that is loaded. `CERVER_VERSION` is the one
+  of the headers of the program.
+- **The type of a request is compared without case and without its parameters:** `http_request_get_content_type ()`,
+  `http_request_content_type_is_json ()`, `http_content_type_with_mime ()` and `http_content_type_is_json ()` find
+  `application/json; charset=utf-8`, `Application/JSON` and `text/html`. An app that handles the values with parameters
+  by itself receives them as their type.
+- **The body of a form and a multi-part body are also parsed when their type is in uppercase,** and a type that only
+  starts with `application/x-www-form-urlencoded` is not the one of a form.
+- **A multi-part request to a route without `HTTP_ROUTE_MODIFIER_MULTI_PART` is answered with 415,** after its
+  authentication and before its body, so its files are not saved. It is also so for a form that only has values, like the
+  one of `curl -F`. Set the modifier in every route that receives them, with
+  `http_route_set_modifier ()`, `http_endpoint_set_modifier ()` or `http_group_set_modifier ()`. The children of a route do
+  not take its modifier, and the endpoints of a group do. In a route that authenticates with the body, the 415 goes first.
+  The connection is closed after the 415. A client that is still sending a big body can see the connection closed before it
+  reads the response.
+- **The preflight of an admin route has the headers that it asks for** in `Access-Control-Allow-Headers`, when CORS is
+  enabled in the admin routes and the origin is allowed. One that asks for more headers than the ones that fit in a
+  response is answered with 431. With authentication in the admin routes, that preflight is answered without it, only with
+  the headers of CORS; every other request still needs it.
+- **A multi-part body has to end with its last boundary** (`--boundary--`): one that ends before it is answered with
+  400, its handler is not called and its files are not kept. The line break after the last boundary is optional, and
+  what follows it is ignored. A request with a boundary and an empty body is still handled without parts, and a body
+  that only has the last boundary, without any part, is answered with 400.
+- **`multipart/form-data` without parameters, or with spaces before them, is also the type of a multi-part request:** it
+  is answered with 415 in a route without the modifier, and with 400 when it has no boundary.
+- **`http_response_send_file ()` and `http_response_handle_video ()` return 1 before they send anything when the path is
+  not a regular file or it can not be opened,** so the handler can send its own response; one that does not check the
+  value is answered with 500. They also return 1 when the header was sent and the rest failed: `http_receive->responded`
+  tells both cases apart.
+- **A file of a static path that can not be opened is answered with 500.**
+- **A `HEAD` of a video only receives the header of the whole video,** with 200 and without its `Range`.
+- **The chunk size of the videos can be any size, up to `SIZE_MAX`** (`http_cerver_set_video_chunk_size ()`): one that
+  is bigger than the video sends the rest of it.
+- **An uploaded file that was moved is not removed from its first path:** when a handler moves it and writes another
+  file there, that file stays, also with `http_cerver_set_uploads_delete_when_done ()`. A file that is moved to its own
+  directory counts as moved, so it also stays.
+- **The copy of a JWT that was decoded with a `JwtKey` keeps its algorithm:** without its key, `jwt_encode_str ()` and
+  `jwt_encode_fp ()` fail with `EINVAL` for that copy, like they do for the token. Use `jwt_encode_with_key ()`.
+
+## 2.0b-88 (from 2.0b-87)
+
+The functions, their signatures and the ABI are the same.
+
+- **All the connections of a player are of its lobby,** also the ones that its client adds after it joined: with
+  `CERVER_HANDLER_TYPE_POLL` the thread of the lobby receives from them, and with both handler types the player leaves
+  the lobby when any of them ends.
+- **The players of a lobby are released when the lobby ends,** a reference to the lobby does not keep them.
+  The end of the game type and `CERVER_EVENT_LOBBY_DESTROY` read them with `game_cerver_lock ()`.
+- **A lobby can be torn down with the lock of the game cerver,** as in the actions of its game type. When a thread of
+  the lobby still runs, `lobby_teardown ()` returns 0 before the lobby ended: that thread runs the end of the game type
+  and `CERVER_EVENT_LOBBY_DESTROY`, and releases the game data, so what they use must not be released when it returns.
+- **The action of a player that joins, or the init of the game type, can end the lobby:** the request is answered with
+  an error, and `CERVER_EVENT_LOBBY_CREATE` or `CERVER_EVENT_LOBBY_JOIN` is not triggered, only
+  `CERVER_EVENT_LOBBY_DESTROY`.
+- **`cerver_teardown ()` waits for the lobbies that are ending in any thread,** without a timeout. It returns 1, without
+  a teardown, in a thread that has the lock of the game cerver, or that runs one of its lobbies or the end of one.
+- Only `lobby_new ()` and `lobby_create ()` create a `Lobby`: the library keeps data next to it.
+- **A connection that is taken out of its client belongs to who took it out** (`client_connection_unregister ()`,
+  `client_connection_remove ()`), or to who started it without a client that has it. The end of its thread only closes
+  it, and it is deleted with `connection_delete ()`, that waits for that thread. Both methods find it by its address,
+  and return 1 for one that is already ending: the client deletes it.
+
+## 2.0b-87 (from 2.0b-86)
+
+The functions, their signatures and the ABI are the same.
+
+- **A `CERVER_TYPE_CUSTOM` handles the requests for files only with a `FileCerver`:** its data is a `FileCerver` that was
+  set with `cerver_set_cerver_data ()` and `file_cerver_delete ()`. With any other data, or without it, the request is
+  answered with `CERVER_ERROR_GET_FILE`, as in the types of cerver that do not have files.
+- **An event with `drop_after_trigger` is unregistered before its action runs,** also the error events: the action runs
+  once with any number of threads, and it can register another one for the same type, that is kept.
+- An action can unregister or replace its own event, and other threads can do it while it runs: its arguments are
+  deleted when the last trigger that uses them ends.
+- **A multipart request with an attribute that could not be allocated is answered with a 500,** and its handler does not
+  run. An attribute without a value, or with an empty one, is not an error.
+
+## 2.0b-86 (from 2.0b-85)
+
+The functions, their signatures and the ABI are the same.
+
+- **The failed auth events have no connection when it was dropped:** `CERVER_EVENT_CLIENT_FAILED_AUTH` and
+  `CERVER_EVENT_ADMIN_FAILED_AUTH` have a NULL `connection` after the last try of `max_auth_tries`, with credentials and
+  with session tokens, so an action has to check it before it uses it.
+
+## 2.0b-85 (from 2.0b-84)
+
+The functions, their signatures and the ABI are the same.
+
+- **The routes decide before the files of the static paths:** a file is not served when its path inside its static path,
+  the one of the url or the real one of a symbolic link, is the one of any route that the listener serves with an endpoint
+  for the method of the request; a HEAD also takes the GET. It is also so for a param or a wildcard when a more specific
+  route has the path with other methods. In a disk that does not distinguish the case of the letters (ASCII), the path is
+  compared without it. When the request was not for that route, it is answered as one without a file.
+- **A url with an empty segment, "." or ".." is never the one of a file** (`//app.js`, `/./app.js`), also without a route
+  for it.
+- **The file of a path without params that has an endpoint for the method of the request in another listener is not
+  served.** A param or a wildcard that only another listener serves does not hide the files.
+- A file can have more names than the ones that are compared, like a hard link: to protect it with all of them, set the
+  authentication in every static path that has it (`http_static_path_set_auth ()`).
+- **The next bytes of a file that is received have a deadline,** in a cerver and in a client: four timeouts of the socket
+  (its `SO_RCVTIMEO`), or 20 seconds when it has none. It starts again with every byte, so it is not a limit of the whole
+  file.
+- **A file that fails ends its connection when it was not whole in the buffer of its packet,** because the rest of its
+  bytes would be read as packets, and it is removed. A path that could not be opened by `file_receive_actual ()` leaves the
+  connection as it was, and so does a file upload handler of the app that returns an error without these functions.
+- **A file whose last bytes could not be written is an error,** and it is removed.
+
+## 2.0b-84 (from 2.0b-83)
+
+The headers of a response without a fixed size. **The ABI changes:** `HttpResponse` and `HttpCerver` have another
+layout and another size, so every app and every binding is built again. The functions keep their signatures.
+
+- **A value with a CR, a LF or a NUL is not a header of a response:** `http_response_add_header ()`,
+  `http_response_add_custom_header ()`, `http_cerver_add_responses_header ()` and the functions of CORS return 1, log the
+  name of the header (never its value) and keep the one that was there. Before, what followed the line break was sent
+  as another header, so an app that copied data of a client to a header let it add its own ones. A NUL is only seen in
+  a value with a format; in the others it ends the string. `http_response_set_header ()` still sends the bytes that it
+  gets as they are.
+- **A header has the size that it needs.** The limit is the one of all the headers of a response together, with their
+  names and the end of each line: 16 KB by default (`HTTP_CERVER_DEFAULT_MAX_RESPONSE_HEADERS_SIZE`). Before, a line had
+  up to 255 bytes, and a value with a format up to 127; a longer one was not added. One that does not fit is still not
+  added, it returns 1 and it is logged with its length.
+- **New:** `http_cerver_set_max_response_headers_size ()`, before the cerver starts; 0 sets the default, and the
+  least is 1 KB (`HTTP_CERVER_MIN_MAX_RESPONSE_HEADERS_SIZE`). A response is created without its cerver, so in a process
+  with more than one HTTP cerver the responses have the limit of the first one that started, and when it ends, the one
+  of another that is alive. The headers that every response has are limited apart from the ones of the response, and
+  the Content-Type and the Content-Length that cerver writes are never rejected by the limit; a response without memory
+  for them is not sent, and its request is answered with 500.
+- **New:** `http_response_header_add ()`, adds a header and keeps the ones with the same type, for more than one
+  `Set-Cookie`. `http_response_add_header ()` still replaces them.
+- **The headers are sent in the order they were added,** and the ones of the cerver after them; before, in the order of
+  their types. A header that is replaced goes to the end.
+- **The 308 of `HTTP_TRAILING_SLASH_REDIRECT` always has its `Location`:** it was sent without it from 128 bytes on. One that
+  does not fit in the headers of a response is answered with 500.
+- **A preflight that asks for headers that do not fit in the response is answered with 431,** instead of a 204 without
+  `Access-Control-Allow-Headers`.
+- **A request is answered with 500 when there is no memory to keep one of its known headers.**
+- **What a client sends after its request was rejected is read for `HTTP_RECEIVE_DRAIN_TIMEOUT` (1 second) in total.** A
+  client that goes on sending for longer can lose its response.
+- **`http_cerver_add_responses_header ()` returns 1 when the cerver already started:** its threads read the headers without
+  a lock.
+- **`HTTP_HEADER_UNDEFINED` is not a header of a response:** the functions return 1; before, they sent a line `Undefined`.
+- `http_response_compile_header ()` releases the header that the response had, so it is not called for a response that
+  another thread sends.
+- **`HttpResponse.headers` and `HttpCerver.response_headers` are an `HttpHeaders`** (`cerver/http/headers/fields.h`) instead of an
+  `HttpHeader []` by type. **Removed:** `HttpResponse.n_headers`, `HttpCerver.n_response_headers`, `HTTP_HEADER_ACTUAL_SIZE`,
+  `http_response_header_set_with_type ()` and `http_response_header_set_with_type_and_args ()`. `HttpHeader` is only used by
+  the multipart. **New fields:** `HttpCerver.max_response_headers_size` and
+  `HttpResponse.incomplete`.
+- Not a change, it was missing in the 2.0b-83: the static files and the routes of the first routes API are served in
+  every listener of a cerver; only the routes of a group can be limited to one.
+
+## 2.0b-83 (from 2.0b-82)
+
+The core of the 1.9.6 of `core` (see its entry «1.9.6 (from 1.9.5)» in `incompatibilities.md` of `core`), a limit for the
+headers of the parts of a multipart and the routes that are only served in one listener. **The ABI changes:** the structs
+below have more fields, so an app or a binding that reads them is built again.
+
+- **The headers of each part of a multipart are limited by `http_cerver_set_max_header_size ()`**
+  (`HTTP_CERVER_DEFAULT_MAX_HEADER_SIZE`, 64 KB by default), like the ones of the request: the names and the values of all of
+  them, its filename included. A part above it is answered with 431; before, they were only limited by the max body size.
+  The count starts again in each part, and 0 disables the limit. The value of a part does not change.
+- **New:** `http_group_set_listener ()`, the routes of a group and of its subgroups are only served in one listener of the
+  cerver. In the others they do not exist: when no method of the path is served there, a param or a wildcard that also
+  matches it is used, and without one the request is answered with 404, never with the catch all route (it does not count
+  in `n_catch_all_requests`). A hidden method of a path that has others is a 405 with
+  `http_cerver_set_method_not_allowed ()`. A listener that does not exist stops the start of the cerver. Without it
+  nothing changes: the routes are served in every listener.
+- **A GET or HEAD with a file extension that no static path has is answered like any other request to its path:** with
+  `http_cerver_set_method_not_allowed ()`, a path that only has other methods is a 405, and with
+  `HTTP_TRAILING_SLASH_REDIRECT` one that only matches without its trailing slash is a 308. Both were answered by the
+  catch all route, only in a cerver with static paths.
+  Known problem: a 308 whose `Location` (the path without its trailing slash, and the query) has 128 bytes or more is
+  sent without it, like every 308 of `HTTP_TRAILING_SLASH_REDIRECT` since the 2.0b-71 (before, it was cut).
+- **New:** `HTTP_ROUTE_SETTING_LISTENER`, the struct `HttpRouteListener` and `http_tree_match_listener ()`;
+  `http_tree_match ()` does not change, it matches the routes of every listener.
+- **New value:** `HTTP_RECEIVE_DISPATCH_NOT_FOUND`; `HTTP_RECEIVE_DISPATCH_MAX` moves to 7.
+- **New fields (ABI):** `HttpReceive.part_header_size`, `HttpRouteSettings.listener` (`HttpEndpoint` and `HttpGroup` grow
+  with it) and `HttpRouteNode.limited`, `n_listeners` and `listeners`,
+  and the ones of `Cerver` and `Connection` of the core.
+- The json of the routes has the `listener` of the endpoints that are only served in one, and only of them.
+
+## 2.0b-82 (from 2.0b-81)
+
+The core of the 1.9.5 of `core` (see its entry «1.9.5 (from 1.9.4)» in `incompatibilities.md` of `core`), the parts of
+a multipart without fixed sizes, two content types, the video chunk of each cerver, the whitelist of a cerver for the
+CORS of a response and the errors of OpenSSL of the keys. **The ABI changes:** `MultiPart` has another layout, so an
+app or a binding that reads its fields is built again; the wire does not change.
+
+- **The headers of a part, its filename and the value of a part that is not a file grow in the arena of the request**
+  (`MultiPartText`: `value`, `len` and `size`), without a fixed size: they were cut at 255 bytes in silence (a long
+  `name` or `filename` arrived cut). `MultiPart.headers` is `MultiPartText [MULTI_PART_HEADERS_SIZE]` instead of
+  `HttpHeader`, `filename` and `value` are `MultiPartText` instead of their `char []` and their `filename_len` and
+  `value_len` (the getters return the same: the text, empty if there is none, and its length). `HttpHeader` of the
+  responses does not change.
+- **Each one can take in memory up to the max body size of the request,** `HTTP_CERVER_DEFAULT_MAX_BODY_SIZE` (512 MB)
+  by default; a server that does not need it lowers it with `http_cerver_set_max_body_size ()`. A file part without
+  an uploads path does not keep its data as a value anymore (it kept its first 255 bytes).
+- **The name of a saved file is shortened** to `HTTP_MULTI_PART_SAVED_NAME_MAX_SIZE` (`NAME_MAX` without the room of the
+  number of a name that exists), with its extension when it has up to `HTTP_MULTI_PART_SAVED_EXTENSION_MAX_SIZE` (16)
+  bytes; the sanitized filename and the original one stay whole.
+- **New:** `http_multi_part_get_original_filename ()` and `_len ()`, the filename as the client sent it, without its
+  quotes and not sanitized (`MultiPart.original_filename`).
+- **The params of the `Content-Disposition` of a part follow the `quoted-string` of RFC 7578 and RFC 2183:** a `;` or a
+  `=` inside the quotes does not split them, `\"` is a quote, and only the quotes that delimit a value are removed. A
+  value between apostrophes keeps them (they were removed), and the spaces inside the quotes are kept.
+- **`HTTP_MULTI_PART_FILENAME_SIZE` and `HTTP_MULTI_PART_VALUE_SIZE` are deprecated:** nothing uses them.
+- **New content types:** `HTTP_CONTENT_TYPE_MOV` (`video/quicktime`) and `HTTP_CONTENT_TYPE_MKV` (`video/x-matroska`),
+  at the end of `HTTP_CONTENT_TYPE_MAP` (#374).
+- **New:** `http_cerver_set_video_chunk_size ()` and `HttpCerver.video_chunk_size`, what a range of a video without an
+  end sends, `HTTP_RESPONSE_VIDEO_CHUNK_SIZE` by default (#376). `HttpCerver` grows.
+- **New:** `http_response_add_whitelist_cors_header_from_cerver ()`, with the whitelist of the cerver that is given;
+  `http_response_add_whitelist_cors_header ()` and `http_response_add_whitelist_cors_header_from_origin ()` are
+  deprecated (`DEPRECATED ()`, so their callers get a warning): they take the whitelist of the first HTTP cerver that
+  is alive.
+- **`jwt_key_create ()` releases the errors that OpenSSL leaves in the queue of the thread** when it reads a key, so an
+  invalid key does not leave them in the thread that starts the cerver.
+
+## 2.0b-81 (from 2.0b-80)
+
+The core of the 1.9.4 of `core`, nothing of HTTP: see the entry «1.9.4 (from 1.9.3)» of `incompatibilities.md` of
+`core`. The ABI and the wire do not change; the core of the two branches is the same again, except the web parts.
+
+- **The setters of the data release the data that they replace** (`cerver_set_cerver_data ()`, `player_set_data ()`,
+  `lobby_set_game_settings ()`, `lobby_set_game_data ()`), with its delete or with `free ()`; the same value again is
+  kept.
+- **`xtoi ()` takes the value without sign**, `c_string_trim ()` takes NULL, and the splits of
+  `c_string_remove_sub_after_token*` return NULL with a NULL sub when a copy can not be allocated.
+- **New:** `client_request_cerver_stats_with_fields ()`, `CerverStatsField` (`CERVER_STATS_FIELD_MAP`) and the
+  `CerverStatsRequest` with `cerver_stats_request_schema`, for the TCP packets of cerver, not for HTTP.
+- **The stats of the files, the packets and the admin cerver are updated with atomics**, `job_queue_start ()` creates
+  its thread once when many threads start it, `htab_print ()` takes the mutex, `cerver_shutdown ()` does not log and
+  a start that fails logs the errno of its step. The parameters of `game/score.h` are `const char *`.
+- **pycerver 1.1.7** binds the new function and its constants, so the pair of this beta is pycerver 1.1.7 with
+  libauth 0.5.1.
+
+## 2.0b-80 (from 2.0b-79)
+
+The core of the 1.9.3 of `core`, nothing of HTTP. Only additions, off by default, so a web cerver behaves like in
+the 2.0b-79: see the entry «1.9.3 (from 1.9.2)» of `incompatibilities.md` of `core`.
+
+- **New:** `cerver_set_stats_requests ()`, `client_request_cerver_stats ()`, the row `STATS` of
+  `CERVER_PACKET_TYPE_MAP` and the `CerverStatsSummary` with `cerver_stats_summary_schema`; `cerver_set_receive_resync ()`
+  and `client_set_receive_resync ()`. They are for the TCP packets of cerver, not for HTTP.
+- **`Cerver` and `Client` grow** with their new fields at their end (`stats_requests`, `receive_resync`): no field
+  moves, and cerver allocates both, so an app is only built again if it allocates them itself.
+- **SHA-256 uses the SHA-2 instructions of ARMv8** when the processor has them, with the same hashes.
+- **pycerver 1.1.6** binds the new functions (its `test_bindings.py` requires every public function of the headers
+  that it covers), so the pair of this beta is pycerver 1.1.6 with libauth 0.5.1.
+
+## 2.0b-79 (from 2.0b-78)
+
+The core of the 1.9.2 of `core` and the failure paths of HTTP that its sweeps found. The ABI, the exported symbols
+and the wire do not change: no function is added or removed and no struct changes. What changes is what some
+functions return when an allocation fails, and the default headers of a response that was compiled before it was
+sent.
+
+- **The core of the 1.9.2,** see its entry in `incompatibilities.md` of `core`: the functions that create
+  (`cerver_create ()`, `client_create ()`, `connection_create_empty ()`, `client_connection_create ()`,
+  `str_new ()`, `str_allocate ()`, `str_create_from_bytes ()`) return NULL when a part of theirs can not be
+  allocated; the drain waits its timeout once; `cerver_update_uptime ()` is deprecated. A web cerver without its
+  `HttpCerver` is not returned either.
+- **A response compiled without a request has no default headers:** `http_response_compile ()`,
+  `http_response_compile_header ()` and the responses that they compile (`oki_doki` and the other globals, the
+  `http_response_json_*` that do not send) get the default headers (`http_cerver_add_responses_header ()`) of the
+  cerver that sends them, added when they are sent, and only the ones that the response does not have. They had the
+  ones of the first HTTP cerver that was alive when they were compiled (none if it was compiled before it). With one
+  HTTP cerver in the process, the response has the same headers, but the defaults come after the ones of the
+  response; a 304 keeps only the defaults that a 304 keeps (`Cache-Control`, `Content-Location`, `ETag`,
+  `Expires`).
+- **The failure paths of a request,** when an allocation fails: a receive without its parser or its request is not
+  created and its connection is dropped (`http_receive_create ()` returns NULL); a request whose url or query could
+  not be allocated is answered with 500; a multipart part that could not be added is answered with 500 (they read
+  a NULL or lost the part). OpenSSL's errors of a signature or a verification are released (they stayed in the
+  queue of the thread).
+- **The return values without a qualifier:** 20 functions returned a `const` scalar (`http_request_get_method ()`,
+  `http_receive_get_sock_fd ()`, the getters of `multipart.h`…), which an app built with `-Wextra -Werror`
+  rejected. The binary interface is the same.
+
+## 2.0b-78 (from 2.0b-77)
+
+The core of the 1.9.1 of `core` and the fixes of HTTP that the 3.0 found. The ABI, the exported symbols and the wire
+do not change, but some functions return another value or send other headers.
+
+- **`client_connect_to_cerver ()` returns 1 when the info of the cerver can not be read** (the cerver closes the
+  connection or sends CLOSE_CONNECTION first). It returned 0 after the read had ended the connection and freed it.
+  Now the connection is only closed, stays registered to the client and CLIENT_EVENT_CONNECTION_FAILED is triggered.
+  `client_request_to_cerver ()` and `client_request_to_cerver_async ()` keep the connection in the same way when its
+  response can not be read (the 1.9.1)
+- **Each HTTP cerver of a process sends its own default headers** (`http_cerver_add_responses_header ()`) in the
+  responses that are compiled when they are sent: `http_response_send ()` of a response that was not compiled,
+  `http_response_create_and_send ()`, the streams, the files, the videos and the admin routes. Every cerver sent the
+  ones of the first HTTP cerver that started. `http_response_add_whitelist_cors_header_from_request ()` takes the
+  whitelist of the cerver of the request. A response that the application compiles before it is sent
+  (`http_response_compile ()`, the `http_response_json_*` responses) still takes the ones of the first HTTP cerver
+  that is alive (a `@warning` in `response.h`)
+- **The file stats of a route only count the files** of a multipart request: a value, or a file input without a file,
+  was counted in `min_file_size`, `max_file_size` and `sum_file_size` (the smallest file of every form with a value)
+- **The uptime of `/cerver/info` and of `cerver_uptime_seconds` is computed for each response**: they do not write the
+  `uptime` of the `CerverInfo` anymore, which the threads wrote at the same time without a lock
+- `n_limited_requests` and `n_timeout_requests` of `HttpCerver` are counted with atomics like every other counter
+  (they were counted under the mutex of the cerver and read without it)
+
+## 2.0b-77 (from 2.0b-76)
+
+The port of the Release 1.9 of `core` and the backlog of HTTP: the wire does not change, but some structs grow (a
+binary that allocates them itself is built again) and some functions change what they do.
+
+- **A send that times out ends its connection:** a send to a peer that does not read in all its send timeout (or the
+  deadline of an HTTP response) leaves it with a part of what was sent, so its socket is shut down: the thread that
+  receives the connection ends it, and the next sends fail at once (EPIPE) instead of waiting each one for its own
+  timeout. **New:** `socket_end_on_send_timeout ()` (`CERVER_PRIVATE`)
+- **`Thpool` grows** at its end with `waiter`, `num_threads_waiting` and `waiter_wakes`, the waiter of the 2.1b-19:
+  without one, the thpool works as before. **New:** `ThpoolWaiter`, `ThpoolWaited`, `thpool_set_waiter ()` and
+  `thpool_get_num_threads_waiting ()` (`CERVER_PRIVATE`)
+- **The events and errors of a client share their arguments** like the ones of the cerver: `ClientEvent` and
+  `ClientEventData` have `shared_args` and `shared_response` at their end, `ClientError` and `ClientErrorData` have
+  `shared_args`; an event or an error that is replaced or unregistered while a trigger still runs keeps its arguments
+  (and its response) until that trigger releases its data
+- **`files_create_dir ()` of a directory that exists returns 0** (it returned 1); `file_n_read ()` sets `n_read` (it
+  added to it) and takes a NULL one; `file_receive_actual ()` removes a file that fails after it was opened; a BMP is
+  found by its bytes
+- **The JSON rejects a NUL byte after a number or a literal:** `[1\0, 2]` and `{"a": 1\0}` were read as `[1, 2]` and
+  `{"a": 1}`
+- **`http_cerver_static_path_add ()` returns NULL** when its path, its characters or its place in the list can not
+  be allocated (it returned a static path with a NULL path, that was dereferenced when it was resolved, or one that
+  was not in the list)
+
+## 2.0b-76 (from 2.0b-75)
+
+The ports of the 2.1b-17 (`nightly`) and of the 3.0b-4 (`labs`) and the names of `json.c`: `Thpool` has a new field
+at its end (a binary that allocates a `Thpool` itself is built again), the rest keeps its ABI.
+
+- **`Thpool` has `queue_awaited`** at its end, the count of the jobs in its queue that `thpool_has_queued ()` reads
+  without the mutex of the queue. **New:** `thpool_has_queued ()`
+- `http_response_compile ()` of a response whose header could not be allocated compiles only its data (it copied
+  from the NULL header)
+- The parameters of `json.h` and of `json/private.h` have full words (`format`, `arguments`, `message`,
+  `buffer_length`, `string`, `length`, `pointer`, `precision`), like the names inside `json.c`; the functions, the
+  types and what they do are the same
+- The docs of `cerver_stop_request ()` and `cerver_shutdown ()` say what they do since the 2.0b-75 (its stop pipe):
+  the request is async-signal-safe, and the shutdown too without `CERVER_DEBUG`
+- `test/http/disconnect.c` drains the half-closed clients of a batch while the rest of it starts (one that was
+  already cut kept its response unread under a loaded machine)
+
+## 2.0b-75 (from 2.0b-74)
+
+The fixes of the audit of the code, the ones of the core of the 1.9b-2 (`core`) and the ones of HTTP: the wire of
+HTTP changes for the videos (RFC 9110), some structs change their fields (a binary built with the 2.0b-74 is built
+again) and some functions change what they do.
+
+**HTTP**
+
+- **The videos follow RFC 9110:** `http_response_handle_video ()` answers a request without a Range (or with an
+  invalid one, like `bytes=9-1`) with 200 and the whole video (it answered 206 with an end of -1), the last byte of
+  `bytes=N-M` is included (it sent one byte less) and a range never goes after the end of the video, and a range that
+  starts after its end gets 416 with a Content-Range of the size of the video (it got a 206)
+- `http_endpoint_set_custom_data ()` and `http_group_set_custom_data ()` delete the custom data that they replace,
+  when it is another pointer
+- `http_response_get ()` is NULL without an HTTP cerver (it crashed), and `http_response_return ()` and
+  `http_cerver_auth_jwt_delete ()` release what the pool does not take (they lost it)
+- `http_request_set_dirname ()` keeps a directory of `REQUEST_DIRNAME_SIZE - 1` characters whole (it cut its last
+  one)
+- The timeouts of the HTTP cerver do not warn when they are not a power of 2 (a request timeout of 300 s warned)
+- A pair of a query or an attribute of a multipart header without memory is not added (they wrote in NULL)
+- `thirdparty.md` has multipart-parser-c (MIT), the base of the parser of `http/requests/multipart.c`
+
+**The core (the 1.9b-2 of `core`)**
+
+- **The structs change:** `Cerver` has `stop_pipe[2]` instead of `stop_mutex` / `stop_cond` (the stop wakes the
+  sleeps with a pipe, so `cerver_shutdown ()` can be called from a signal handler) and no `auth_packet` (it was not
+  used); `CerverStats` has `threshold_start`; `JobQueue` has `requests` instead of `waiting`, `requested_id` and
+  `requested_job` (each thread in `job_queue_request ()` has its own request); `CerverEvent`, `CerverEventData`,
+  `CerverErrorEvent` and `CerverErrorEventData` have `shared_args` at their end
+- **The admins have their limits:** `admin_cerver_register_admin ()` rejects an admin beyond `max_admins` or a client
+  with more than `max_admin_connections`, and **the default `ADMIN_CERVER_DEFAULT_MAX_ADMINS` is 1**: a second admin
+  is rejected unless `admin_cerver_set_max_admins ()` raises the limit (0 is no limit). The admin cerver checks the
+  packets of its admins with its own `admin_cerver_set_check_packets ()`, not with the one of the cerver
+- **Replacing frees:** `cerver_set_app_handlers ()`, `cerver_set_custom_handler ()`, the ones of the admin and of the
+  client and `connection_set_received_data ()` delete the handler (or the data) that they replace, when it is another
+  pointer; a program that kept the old one to delete it later deletes it twice
+- **The upload without an uploads path is rejected:** a files cerver without `file_cerver_set_uploads_path ()` sends
+  `CERVER_ERROR_SEND_FILE` and ends the connection (it read the bytes of the file as packets)
+- `client_unregister_connections_from_cerver_poll ()` does not drop the client, the caller does; `client_request_to_cerver ()`
+  returns the result of the response (it always returned 0 after the send); `file_send ()` and `client_file_send ()`
+  take a name without a `/` (they rejected it)
+- **`str_set ()` grows** a string of `str_new ()` / `str_create ()` (it did nothing without a max len); `str_split ()`
+  of a string without the delimiter gives 1 token, the whole string (it gave none)
+- **`config.h` needs `_GNU_SOURCE`:** it does not define the `__USE_*` of glibc; a program built without
+  `-D _GNU_SOURCE` stops with an `#error` that says so, even when it includes cerver first (48 of the 85 headers
+  of the core include their system headers before `config.h`); g++ defines it, gcc and clang do not
+- The text of `RECEIVE_ERROR_TIMEOUT` is `"Timeout"` (it was `"Timeoout"`)
+- **What fails without memory returns NULL:** `handler_create ()` without its job queue, `game_score_create ()` without
+  its table or its types, `dlist_init ()` and `avl_init ()` without their mutex, `packet_create ()` without the copy
+  of its data (it returned the packet empty); `bsem_init ()` leaves the semaphore without its mutex and its
+  condition, and its post and its wait do nothing; a cerver, an admin cerver or a client without the lock of its
+  handlers does not start them
+- **What fails without memory keeps what it had:** `str_copy ()`, `str_n_copy ()`, `str_replace_with ()` (it left
+  the String empty) and `str_n_replace_with ()` keep their characters, `packet_append_data ()` keeps the data of the
+  packet (it lost it)
+- `str_compare ()`, `str_comparator ()`, `str_copy ()` and `str_remove_char ()` take a String with NULL characters;
+  `worker_get_state ()`, the setters of a worker and `worker_push_job*` () take a NULL worker
+- `abs_int (INT_MIN)` is `INT_MAX`, `itoa ()` writes the digits of `INT_MIN`, `random_int_in_range ()` takes any two
+  limits; `c_string_split ()` of a string of only delimiters returns NULL with 0 tokens (it returned an array with a
+  NULL token)
+- `admin_remove_connection_with_sock_fd ()` only removes the only connection of an admin when it has the socket (it
+  removed it with any socket)
+- `CerverStats::threshold_time` and `unique_clients` work: every `threshold_time` seconds the counters that grow are
+  reset; `GameCerverStats::lobbys_created` and the stats of the admin cerver are written with `__atomic`
+- **New:** `c_string_copy_bounded ()`, `dlist_get_apply ()`, `htab_get_apply ()`, `avl_get_node_data_apply ()`,
+  `lobby_get_reference ()`, `lobby_search_with_id_reference ()`, `timer_get_gmt_time_r ()` and
+  `timer_get_local_time_r ()`
+- **Deprecated** (with `DEPRECATED ()`, they go away in the 3.0): `cerver_set_sockets_pool_init ()`,
+  `game_set_player_comparator ()`, `lobby_stats_set_threshold_time ()`, `lobby_get ()` and `lobby_search_with_id ()`
+  (they return a lobby without a reference), `timer_get_gmt_time ()` and `timer_get_local_time ()` (not reentrant);
+  the docs mark the `threshold_time` of the connections, the admins and the lobbies, `CONNECTION_DEFAULT_BAD_PACKETS`,
+  the `SERVICE_*` and `GAME_DEFAULT_*` macros and `ClientEvent::request_type`
+
+## 2.0b-74 (from 2.0b-73)
+
+The structure, the documentation and the license of the other lines (`core` 1.9b-1, `labs` 3.0b-3): every header
+changes its path and the functions with `_by_` are named with `_with_`; the wire does not change.
+
+- **The license is Apache-2.0** (`LICENSE.md`, `NOTICE`, `thirdparty.md`)
+- **Every include changes:** the core in `core/`, `admin/`, `auth/`, `client/`, `connection/`, `files/`, `handler/`,
+  `load/`, `network/`, `packets/`, `system/`, the files that the 1.9b-1 of `core` lists; HTTP in `http/core/` (the
+  `HttpCerver`, split in `http`, `pairs`, `public`, `routes`, `uploads`, `limits`, `settings`, `stats`, `admin`,
+  `handler`, with `custom`, `metrics` and `utils`), `http/headers/` (`types`, `header`, `buffer`),
+  `http/requests/` (`request`, `method`, `url`, `multipart`, `content`), `http/responses/` (`response`, `status`,
+  `stream`, `compression`, `conditional`, `date`), `http/routes/` (`tree`, `route`, `middleware`, `validator`),
+  `http/security/` (`auth`, `origin`, `proxy`) and `http/parser/http_parser.h`; `json/` and `jwt/` do not change.
+  There are no headers with the old paths
+- **`<cerver/cerver.h>` is the umbrella of the core and `<cerver/http/http.h>` the one of HTTP**; the `HttpCerver`
+  is declared in `cerver/http/core/http.h`
+- **Headers that are not installed anymore:** `cerver/http/admin.h`, `cerver/http/compatibility.h` and
+  `cerver/http/recycle.h` (their functions are `CERVER_PRIVATE`, still exported) are in `src/`
+- **The functions with `_by_` are named with `_with_`:** the ones of the core of the 1.9b-1 and
+  `http_content_type_with_extension ()`, `http_content_type_with_mime ()`,
+  `http_content_type_mime_with_extension ()` and `http_header_type_with_string ()`
+- **New:** `cerver/crypto/random.h` with `cerver_crypto_random_bytes ()`, the random bytes of the session ids
+- The headers are documented with Doxygen (`make docs`, `Doxyfile`, `Dockerfile.docs`, the `docs` job of
+  `build.yml`), and every clang build adds `-Wdocumentation`
+- The tests binaries follow the folders (`test/bin/connection`, `files`, `handler`, `load`, `network`, `packets`,
+  `system`, `crypto`); `test/http/` has the subfolders of `src/cerver/http/` in the same `test/bin/http`; the
+  handler pair is `cerver/handler`
+
+## 2.0b-73 (from 2.0b-72)
+
+The fixes that the documentation of the headers found in the other lines (`labs` 3.0b-3, `core` 1.9b-1), each one with
+its test. The API, the structures and the wire are the ones of 2.0b-72; what changes is what some calls return.
+
+- `cerver_start (NULL)` returns 1, it dereferenced the NULL cerver; `cerver_set_admin_enable ()` called again keeps the
+  admin cerver that the cerver already has (and returns 0), it created another one and lost the first
+- Two threads that end the same connection (a client teardown and its reconnection thread) never both end it: the
+  active flag of a connection is read and written with `__atomic` (a data race with TSan)
+- With a NULL argument they fail or keep the current value instead of crashing: `connection_set_name ()`,
+  `connection_set_values ()`, `client_set_name ()`, `client_get_by_session_id ()`, `packet_send ()`,
+  `packet_send_unsafe ()`, `packet_send_split ()`, `packet_send_pieces ()`, `str_contains ()` (-1),
+  `c_string_concat ()`, `bool_value_from_string ()`, `xtoi ()`, `cerver_log_with_date ()`, `job_reset ()`,
+  `lobby_summary_packet_create ()`, `admin_get_by_session_id ()`, `admin_cerver_get_n_handlers_alive ()` (before the
+  admin cerver starts), `balancer_get_type ()` (`BALANCER_TYPE_NONE`), `balancer_service_get_status ()`
+  (`SERVICE_STATUS_NONE`), `avl_is_not_empty ()` (false), the HTTP custom data and receive getters,
+  `http_content_type_by_*` and the CORS, Content-Range and send methods of the responses (1);
+  `packet_send_to_socket ()`, `packet_generate ()` and `game_type_add_lobby_config ()` return 1 with a NULL argument
+  (they returned 0)
+- `sock_set_timeout ()` returns 1 on error (it returned -1); `random_int_in_range ()` includes both limits (also when
+  they are equal or reversed); `c_string_remove_sub_after_token_with_idx ()` returns NULL without the token
+- `str_set ()` and `str_set_with_args ()` do not change a String without `max_len` (they overflowed it);
+  `str_n_copy ()` and `str_n_replace_with ()` keep the real length of a shorter source; `str_split ()` counts its
+  tokens and returns NULL for a String of only delimiters
+- `arena_alloc ()` fails with the sizes that wrap around; `packet_append_data ()` fails when the size wraps;
+  `packet_set_packet ()` releases the copy of a packet that was a reference; `c_string_create_with_ptrs ()` and
+  `c_string_n_copy ()` (with 0) do not write out of their buffers; `receive_handle_new ()` starts without received
+  bytes
+- The lengths of `http_cerver_generate_uploads_path ()` and `http_multi_part_set_generated_filename ()` are the ones of
+  the truncated value; `http_origin_init ()` ends a truncated origin; `http_response_set_data ()` does not free the data
+  of a reference; `http_cerver_register_admin_file_system ()` fails without a path; the pairs without a key or a value
+  are skipped
+- `test/performance.sh` measures the allocations of the requests inside the same server, between two snapshots of
+  valgrind (`vgdb`), with a slack of the connections that the free lists can still create
+
+## 2.0b-72 (from 2.0b-71)
+
+The rest of the review of the requests: limits, defaults and the targets of a request.
+
+- The default request timeout is `HTTP_CERVER_DEFAULT_REQUEST_TIMEOUT` = 300 secs, it was 0 (no timeout): a request
+  whose body takes longer is answered with 408. `http_cerver_set_request_timeout (http_cerver, 0)` keeps the
+  behavior of before. The setter warns about a value that is not a power of 2, the default included
+- A header that is not one of the HTTP headers map (a custom header) fits up to the limit of
+  `http_cerver_set_max_custom_header_size ()` (new), by default `HTTP_CERVER_DEFAULT_MAX_CUSTOM_HEADER_SIZE`
+  (8192 bytes): the limit was 512 bytes without a setting, so a request with a longer one that got a 431 is
+  handled now. `HTTP_CUSTOM_HEADER_VALUE_SIZE` was removed
+- The trailers of a chunked body count for `max_header_size` and for `max_headers`: a request whose headers and
+  trailers exceed them is answered with 431 (the trailers had no limit). They are still not kept
+- The spaces and tabs after the value of a header are not part of the value (`Accept: text/plain  ` is
+  `text/plain`), they were kept
+- A target in absolute form (`GET http://host/path?query HTTP/1.1`) is routed by its path, and the fragment of a
+  target (`/path#fragment`) is not part of its path nor of its query: both went to the catch all handler
+- `Range: bytes=-N` is the range of the last N bytes of the file: `http_request_get_bytes_range ()` returns
+  `true` with the new `HTTP_RANGE_TYPE_SUFFIX` (4), `start` 0 and the number of bytes in `end`, and
+  `http_response_handle_video ()` sends them (the 2.0b-71 ignored the header). `bytes=-0` is ignored
+- `HttpCerver` (ABI): new `max_custom_header_size` after `max_file_size`
+- The joined value of a repeated header in a request with an arena has its capacity in `String.max_len` (it was 0)
+- `test/performance.sh` counts the allocations of 1024 requests without rounding them, and fails when its server
+  or its load fail; the long fuzzing of `scheduled.yml` is a job for each target
+
+## 2.0b-71 (from 2.0b-70)
+
+Fixes of the HTTP responses and requests. No public signature changes.
+
+- A header of a response that does not fit in its `HTTP_HEADER_VALUE_SIZE` (256) bytes, with its name and its line
+  end, is rejected: `http_response_add_header ()`, `http_response_add_custom_header ()` and
+  `http_cerver_add_responses_header ()` return 1, the response keeps the header that it had and a warning is logged.
+  They returned 0 and the header was sent cut, with the bytes that followed it in memory
+- A formatted value of `http_response_add_custom_header ()` that does not fit in `HTTP_HEADER_ACTUAL_SIZE` (128) is
+  rejected too, it was cut: the `Location` of a redirect to a path longer than that is not sent
+- A preflight whose `Access-Control-Request-Headers` do not fit in a header is answered without
+  `Access-Control-Allow-Headers`
+- The query and the values of a `application/x-www-form-urlencoded` body are split by `&` and `=` before each key and
+  each value is decoded: `?key=a%26other%3D1` is one value, `a&other=1`, it was `key=a` and `other=1`; an escaped NUL
+  ends its own value and not the rest of the query. A client that escapes the whole body of a form, with its `=` and
+  its `&` (`name%3Dvalue%26other%3D1`), is not understood anymore: only the keys and the values are escaped, as
+  `test/client/web/api.c` does now
+- `http_request_get_bytes_range ()` returns `false` and does not change the bytes range for a `Range` that does not
+  start at a position (`bytes=-500`, `bytes=-`, another unit, a value without numbers): they crashed or were read as a
+  range. A range needs its `-`: `bytes=5` is ignored, it was read as `bytes=5-`
+- The fuzzers stop at the first undefined behavior that UBSan finds (`-fno-sanitize-recover=undefined`), they kept
+  running and passed
+- `http_response_header_set_with_type ()` and `http_response_header_set_with_type_and_args ()` (private) return `u8`
+
+## 2.0b-70 (from 2.0b-69)
+
+The port of the core of the 1.8.1. The wire does not change: a 2.0b-70 talks with a 2.0b-69.
+
+- The default session ids of `cerver_set_sessions ()` are `SESSION_ID_LENGTH` (64) hex characters of
+  `SESSION_ID_RANDOM_BYTES` random bytes of the kernel (`getrandom ()`); they were the SHA-256 of the time and a
+  random number, that could be guessed
+- `cerver_set_sessions (cerver, NULL)` uses the default session id generator, it returned an error
+- The data that an authenticate method sets in `AuthData.data` becomes the data of the new client
+  (`client_set_data ()`), and without a new client it is released with its `delete_data`: it was never released, a
+  method that released it by itself must stop doing it
+- The data of a handler is released with its `data_delete` also when the handler never had a thread, like a direct
+  handler or a handler of a cerver that never started; the handler releases it once
+- With `cerver_set_multiple_handlers ()`, a direct handler (`handler_set_direct_handle ()`) runs in the thread that
+  received the packet, its packets went to a queue that no thread took; the packets follow
+  `cerver_set_app_handler_delete ()`
+- `cerver_set_multiple_handlers ()` with 0 handlers or a second time is an error; `cerver_handlers_add ()` with an id
+  that is not below the number of handlers or that already has a handler is an error, and the handler still belongs
+  to the caller
+- `cerver_get_n_handlers ()` can be called before the cerver starts (it crashed)
+- `cerver_set_welcome_msg ()` with a `NULL` message is an error (it crashed); `cerver_set_receive_buffer_size ()`,
+  `cerver_set_on_hold_receive_buffer_size ()`, `cerver_set_max_received_packet_size ()`,
+  `connection_set_receive_buffer_size ()` and `admin_cerver_set_max_fds ()` ignore 0, and
+  `admin_cerver_set_max_fds ()` ignores a call after the cerver started
+- The registers, unregisters and triggers of the events and errors of a cerver and of a client fail with a type that
+  is not below `CERVER_MAX_EVENTS`, `CERVER_MAX_ERRORS`, `CLIENT_MAX_EVENTS` or `CLIENT_MAX_ERRORS`: they wrote and
+  read outside of their arrays
+- An event or an error with `drop_after_trigger` gives its arguments to the data of its only trigger, that releases
+  them with its `*_data_delete ()`; they were released when the event was dropped, while an action in its own thread
+  still used them
+- Changed fields (ABI): `CerverEventData` and `ClientEventData` (new `owns_action_args`), `CerverErrorEventData` and
+  `ClientErrorData` (new `delete_action_args` and `owns_action_args`)
+- A cerver that tears down sends `CERVER_PACKET_TYPE_TEARDOWN` to its clients before it shuts their connections down
+  (it was sent after, so it never arrived), and a client that gets it triggers `CLIENT_EVENT_CERVER_TEARDOWN` and
+  closes or reconnects only that connection, it used to stop the whole client; a web cerver never sends it into its
+  HTTP connections
+- A client triggers `CLIENT_EVENT_CERVER_INFO` when it gets the info of its cerver; an on hold connection that its
+  client closes triggers `CERVER_EVENT_ON_HOLD_DISCONNECTED`, it triggered `CERVER_EVENT_ON_HOLD_DROPPED`
+- A cerver that fails to bind, to listen or to set its socket options closes its socket once: the teardown closed the
+  same fd number again, that could belong to another connection by then
+- `connection_send_packet ()` deletes a packet that it can not queue, like with a connection without a send queue
+- `file_read ()` sets the size to the bytes that it read, it set the size of the file, and it takes a `NULL` size
+- `c_string_concat_safe ()` takes a `char *` destination, it was `const char *`
+- A cerver that failed to start is released with `cerver_teardown ()`: the examples, the web examples and the web
+  integration servers called the private `cerver_delete ()`
+- A removed UDP peer is out of the stats of the cerver before `cerver_udp_peers_count ()` stops counting it (the count
+  is released and acquired): the count dropped first, and a thread that waited for it could read the old stats
+- New: `examples/start.c`, the echo cerver and client of the README, `CLIENT_ARGUMENTS` in `test/pair.sh` and
+  `uninstall.sh`; removed `.github/workflows/docs.yml`, `start.md` and `build.md`, the documentation is the wiki
+
+## 2.0b-69 (from 2.0b-68)
+
+The style of cerver in the vendored JWT and JSON. The exported symbols of `libcerver.so` do not change.
+
+- Renamed fields (API and ABI): `jwt_t.key_len` is `key_length`; `jwt_valid_t.hdr` is `headers` and
+  `jwt_valid_t.req_grants` is `required_grants`
+- Removed: the `jwt_malloc_t`, `jwt_realloc_t` and `jwt_free_t` types (nothing could set them, there was no
+  `jwt_set_alloc ()`), `jwt/config.h`, and the configuration macros of Jansson `JSON_HAVE_LOCALECONV`,
+  `JSON_HAVE_ATOMIC_BUILTINS`, `JSON_HAVE_SYNC_BUILTINS` and `JANSSON_THREAD_SAFE_REFCOUNT` (the reference counts are
+  always atomic); `LOOP_KEY_LEN` is `JSON_LOOP_KEY_LENGTH` (private)
+- The strings of `jwt_dump_str ()`, `jwt_encode_str ()` and the other ones of the JWT are allocated with `malloc ()`:
+  `free ()` or `jwt_free_str ()` releases them
+
+## 2.0b-68 (from 2.0b-67)
+
+The hot objects of HTTP are reused between requests. The API and the wire do not change.
+
+- Changed fields (ABI): `HttpResponse` has `header_buffer` (2^8 bytes, where its header is written when it fits) and
+  `recycle_next`; `response->header` can point to `header_buffer`, so it is never released with `free ()` by the
+  caller: `http_response_set_header ()` and `http_response_delete ()` do it
+- `http_response_delete ()` keeps the response in a cache of its thread (and a shared list) to be reused,
+  `http_response_new ()` takes it from there: a response is never used after it was deleted
+- The body of a request (`http_request_get_body ()`) is reserved in a buffer of a power of 2 of at least 2^8 bytes
+  (`max_len` is that size), and its `String` lives in the arena of the request: it is never released by the handler
+- The stats of the uploads of a request live in the arena of its thread
+- A request without uploads or a body does not allocate (GET 1 → 0); a POST with a JSON body only allocates what its
+  handler parses (19 → 14 in `benchmarks/server.c`)
+- New: `http/recycle.h` (private)
+
+## 2.0b-67 (from 2.0b-66)
+
+The security of JWT and JSON. The wire of HTTP does not change, but tokens that a 2.0b-66 accepted can be rejected.
+
+**JWT:**
+
+- The keys are loaded when the cerver starts as a `JwtKey` (`jwt/key.h`, new): a key that does not match the
+  algorithm stops the cerver: an HS secret shorter than its hash or that is a PEM, an RSA key of less than 2048 bits,
+  an ES key of another curve (ES256 is P-256, ES384 P-384, ES512 P-521), an empty key or an encrypted PEM
+- `http_cerver_auth_set_jwt_algorithm ()` returns `u8` and does not accept `JWT_ALG_NONE`
+- Changed fields (ABI): `HttpCerver` (`jwt_private_key` and `jwt_public_key` are `JwtKey *`; new `jwt_max_size`,
+  `jwt_require_expiration`, `jwt_leeway_seconds`, `jwt_issuer`, `jwt_audience`), `HttpJwtValue` (`value_int` is
+  `int64_t`, its type `CERVER_TYPE_INT64`), `HttpJwt` (`HTTP_JWT_BEARER_SIZE` is 2^13 and `HTTP_JWT_TOKEN_SIZE` 2^14),
+  `jwt_t` (`key_len` is `size_t`); `http_cerver_auth_jwt_add_value_int ()` takes an `int64_t`; `jwt_decode ()` and
+  `jwt_set_alg ()` take a `size_t` length; `http_cerver_auth_generate_jwt_actual ()` and
+  `http_cerver_auth_generate_bearer_jwt_actual ()` take a `JwtKey`
+- A bearer token is verified with the algorithm of the cerver (`jwt_decode_with_key ()`, new): the header must name
+  it exactly, as RFC 7518 writes it; tokens longer than `jwt_max_size` (2^13 by default) are rejected; an `exp` or a
+  `nbf` that is not an integer is rejected
+- Every token is parsed strictly: its three parts in canonical base64url (without `=`, `+` or `/`), the header and
+  the payload json objects without repeated keys; `jwt_str_alg ()` compares as it is (`"hs256"` and `"None"` are
+  invalid) and an unsigned token is written with `"alg":"none"`; a raw HMAC key that is a PEM is not used to verify
+- An HMAC signature is compared in constant time; an ES signature is created with a low S
+- `jwt_add_grant* ()` and `jwt_add_header* ()` never replace a key of any type; `jwt_del_grant ()` (declared but never
+  defined) was removed; `jwt/openssl.h` was removed (replaced by `jwt/key.h`)
+- A bearer or a json of `http_cerver_auth_generate_bearer_jwt* ()` that does not fit is an error, it was truncated
+- A key or a text value of `http_cerver_auth_jwt_add_value* ()` longer than 127 bytes is cut at a complete UTF-8
+  character (with a warning in the log): cut in the middle of one, the token was generated without that value (a long
+  username with accents had no `username` claim)
+- New: `http_cerver_auth_set_jwt_max_size ()`, `_require_expiration ()`, `_leeway_seconds ()`, `_issuer ()`,
+  `_audience ()`; `base64url_encode ()` and `base64url_decode ()` in `utils/base64.h`
+
+**JSON:**
+
+- The seed of the hash of the objects is random (`getentropy ()`), it was the second the first object was created
+- `http_response_json_*` escape their keys and values (a message with quotes was able to add keys), write the reals
+  with their shortest exact form (`1.5`, before `1.500000`), and a `NaN` or a message that is not UTF-8 gives no
+  response; the responses own their body
+- A parse can allocate `JSON_PARSER_DEFAULT_MEMORY_FACTOR` (64) bytes of values for each byte it reads, plus
+  `JSON_PARSER_MEMORY_MINIMUM`: a document that needs more (`[{}, {}, ...]` takes about 67) fails with
+  `json_error_out_of_memory`; `json_set_parser_memory_factor ()` (new) changes it, 0 has no limit
+- The numbers are read and written without the locale of the process; an underflow is accepted (`1e-400` is 0); an
+  `i` of `json_unpack ()` that does not fit in an `int` is an error; a tree deeper than `JSON_DUMP_MAX_DEPTH` is not
+  dumped; `json_dumpfd ()` works (it always failed); an invalid UTF-8 byte is `json_error_invalid_utf8`
+- `hashtable_*`, `utf8_*`, `jsonp_*` and the other internal methods of the json are not exported by `libcerver.so`
+  (`CERVER_HIDDEN`); the `json_*` methods keep the names of Jansson, so a process can not load cerver and the
+  libjansson of the system at the same time
+
+**General:**
+
+- `cerver/config.h` includes `<stdarg.h>` and no longer defines a `va_copy` with `memcpy ()`, which broke every
+  `json_pack ()` and `json_unpack ()` of a clang build in x86-64
+
+## 2.0b-66 (from 2.0b-65)
+
+The port of the core of the 1.8 (the 1.8b-7, 1.8b-8 and 1.8b-9 betas and the fixes of the release): the core of
+`http` is the one of `core`. The wire of the protocol of cerver changes: a 2.0b-66 does not talk with a 2.0b-65
+through TCP or UDP packets, its clients, services and balancers are updated together. HTTP does not change in the
+wire.
+
+**The protocol (1.8b-7):**
+
+- The `PacketHeader` travels in `PACKET_HEADER_SIZE` (32) bytes in network byte order (`packet_header_encode ()`,
+  `packet_header_decode ()`), it was sent as it is in memory (40 bytes in LP64); a header with another
+  `PACKET_HEADER_FORMAT`, unknown flags or reserved bytes that are not zero closes the connection (a datagram is
+  dropped)
+- Changed fields (ABI): `PacketHeader` (`packet_size` is `u64`, `sock_fd` is the `u32` `route_id`, new `flags`),
+  `Packet` (new `encoded_header`, `data_class` and `recycle_next`), `ReceiveHandle` (`header` is the bytes of a split
+  header); `sizeof (PacketHeader)` is not the size of the header in the wire
+- The balancer routes with a `route_id` of a slot and a generation (`packet_set_route_id ()`,
+  `balancer_connection_start ()` returns it, `balancer_connection_end ()` takes it), the response for a connection
+  that ended is discarded; `packet_set_header_values ()` takes a `u32 route_id`
+- `serializer.h` replaces `SRelativePtr`, `SArray` and the `s_*` functions: `CerverSummary` replaces `SCerver`,
+  `SessionToken` replaces `SToken` (sent with `AUTH_PACKET_TYPE_CLIENT_TOKEN` and `AUTH_PACKET_TYPE_ADMIN_TOKEN`),
+  `ErrorMessage` replaces `SError`, `FileHeader` is an object (`len` is `u64`), `SStringSize`, `SStringS/M/L/XL` and
+  `str_selialize ()` were removed; new `cerver_set_auth_schema ()`, `connection_set_auth_object ()`,
+  `connection_set_auth_token ()`
+- `Cerver.isRunning` is `running`; an auth packet in an authenticated connection is answered with an error; a
+  connection that no handler could take is dropped with its client
+
+**The issues of the 1.x (1.8b-8):**
+
+- Changed fields (ABI): `Cerver` (`current_n_fds` is `u32`; new `poll_max_connections`, `request_stats`,
+  `request_handlers`, `request_handlers_size`), `Handler` (new `stats`), `Balancer` (new `select_service`,
+  `select_service_args`)
+- The packets and their buffers of up to 4096 bytes are recycled: a `Packet` and its `data` are released only with
+  `packet_delete ()`; `packet_set_data ()` makes the packet the owner of its new data
+- `file_move_to ()` uses `rename ()` (or copies and removes between file systems) and returns 0 or 1; a client that
+  the main poll can not take is released by the caller; `cerver_set_poll_fds ()`, `cerver_set_on_hold_poll_fds ()`
+  and `cerver_set_request_handler ()` are new; a `WorkerManager` keeps its idle workers while jobs wait
+- `BALANCER_TYPE_MAP` has `CUSTOM` (`balancer_set_select_service ()`)
+- Renamed defaults: `CERVER_DEFAULT_SOCKET_RECV_TIMEOUT` is `CERVER_DEFAULT_SOCKET_RECEIVE_TIMEOUT` (in `cerver.h`),
+  `*_UPDATE_INTERVAL_SECS` end in `_SECONDS`, the defaults of game start with `GAME_`, `DEFAULT_SCORE_SIZE` is
+  `SCORE_DEFAULT_SIZE`
+- New: `utils/histogram.h`, `HandlerStats`, `RequestStats`, the values of `system.h`, `files_copy ()`,
+  `files_copy_recursive ()`, `files_remove_recursive ()`
+
+**Game, zero warnings and the handler types (1.8b-9):**
+
+- The game requests and answers are serializer objects (`LobbyCreate`, `LobbyJoin`, `LobbyRequest`, `LobbySummary`);
+  `SLobby`, `SGameSettings` and `lobby_serialize ()` were removed; a lobby is released by its references and its data
+  is read with the recursive lock of the game cerver
+- Changed fields (ABI): `Lobby`, `GameCerver`, `GameType`, `Player`, `Connection` (new `lobby`), `CerverEventData`
+  (new `lobby`), `ClientEventData` (new `owns_response_data`); new map values in the events and errors of the cerver
+  and of the client (`*_DESTROY_LOBBY`, `*_LOBBY_UPDATE`, `*_LOBBY_DESTROY`, `*_GAME_INIT`), so their `UNKNOWN` values
+  moved
+- The `action_args` of a `ClientErrorData` are the arguments of `client_error_register ()`
+- A signal that interrupts the receive of a connection (`EINTR`) does not end it
+- A cerver of the protocol of cerver creates its thpool only with `CERVER_HANDLER_TYPE_THREADS`; a web cerver creates
+  it with any handler type, because it handles each request in it
+- `cerver_log* ()`, `str_create ()`, `str_set* ()`, `str_replace ()`, `c_string_create ()`, `thread_set_name ()` and
+  the HTTP functions with a format (`http_cerver_generate_uploads_path ()`, `http_multi_part_set_generated_filename ()`,
+  `http_multi_part_move_file_generate_destination ()`, `http_request_set_dirname ()`,
+  `http_response_send_file_generate ()`, `http_response_handle_video_generate ()`,
+  `http_response_add_custom_header ()`, `jsonp_error_set ()` and `jsonp_error_vset ()`) are checked by the compiler as
+  `printf` formats (`CERVER_PRINTF_FORMAT`)
+- `CERVER_ZERO_INITIALIZER` initializes a struct to zero both in C and in C++; the makefile builds with g++ without
+  `-fpermissive`, `WERROR=1` makes every warning an error (the CI uses it), and the tests, the examples, the fuzzers and
+  the benchmarks build with the warnings of the library
+- `jwt/openssl.c` reads the degree of an EC key with `EVP_PKEY_bits ()`, without the `EC_KEY` API that OpenSSL 3
+  deprecated
+
+**The sends (release 1.8 and this beta):**
+
+- The sends of the core end with their deadline also in a blocking socket (`MSG_DONTWAIT` and `poll ()`, and
+  `sendfile ()` waits in `poll ()` and sends only what fits in the send buffer, with its `SO_SNDTIMEO` limited to
+  the deadline); new `socket_deadline_create_milliseconds ()`,
+  `socket_send_vector_until ()`, `socket_send_buffer_until ()` and `socket_send_file_until ()`
+- All the sends of an HTTP response share one deadline (`HttpReceive.send_deadline`, set by its first send): a client
+  that stops reading costs the send timeout in total, it used to cost it in each `sendmsg ()` and `sendfile ()`; each
+  piece of a stream has its own deadline. `http_cerver_set_send_timeout_milliseconds ()` sets it in milliseconds
+  (new `HttpCerver.send_timeout`), 0 uses the send timeout of the cerver in secs
+- `files_create_recursive_dir ()` returns 0 for a path that already is a directory (also when another thread creates
+  it at the same time), and 1 for an empty path, `NULL` or one that does not fit in `DIRNAME_DEFAULT_SIZE`
+
+**HTTP:**
+
+- The files of a static path with authentication (`http_static_path_set_auth ()`) are authenticated before they are
+  looked for, with the static path that has the file or the first protected one when none has it, so a missing file
+  is answered with 401 like a protected one; the authentication of a static path was never applied, its files were
+  served to anyone. New fields (ABI): `HttpStaticPath` (`decode_data`, `delete_decoded_data`,
+  `authentication_handler`), set with `http_static_path_set_decode_data ()` and
+  `http_static_path_set_authentication_handler ()`
+- New fields (ABI): `HttpReceive` (`send_deadline`, `send_deadline_set`)
+- The logs of the requests write the status with `%u` and the sizes with `%zu`
+
+## 2.0b-65 (from 2.0b-64)
+
+The clients that leave in every part of the HTTP process. The port of the 1.8b-7 waits for a later beta.
+
+- New fields (ABI): `HttpCerver` (`idle_timeout`, `half_close_is_gone`, `n_aborted_requests`, `n_vanished_requests`,
+  `n_failed_responses`), `HttpReceive` (`upload_directory_created`, `stage`, `abort_reason`, `response_failed`,
+  `response_error`, `client_state`)
+- `HttpCerver.headers_timeout` and `HttpCerver.request_timeout` are in milliseconds (they were secs);
+  `http_cerver_set_headers_timeout ()` and `http_cerver_set_request_timeout ()` still take secs, the new
+  `*_milliseconds ()` setters take milliseconds, and `http_cerver_set_idle_timeout_milliseconds ()` replaces the fixed
+  `CERVER_DEFAULT_SOCKET_RECV_TIMEOUT` (5 secs, still the default) of the HTTP receive
+- `n_incompleted_requests` (`cerver_http_requests_incompleted_total`) only counts the requests that http_parser could
+  not parse: a client that left is counted in `n_aborted_requests` (`cerver_http_aborted_requests_total{stage,reason}`),
+  one that stopped sending until a timeout ended it in `n_vanished_requests`
+  (`cerver_http_vanished_requests_total{stage}`), and a 408 is no longer counted as incompleted
+- A response that could not be sent is `HTTP_RECEIVE_STATUS_RESPONSE_FAILED` (it was `COMPLETED` with status 0), is
+  counted in `n_failed_responses` (`cerver_http_failed_responses_total`) and where its client left, it is not counted
+  in `n_responses_by_status`, and its route counts it with the status that it tried to send
+- `HttpStreamState` has `HTTP_STREAM_STATE_FAILED`: a piece that fails ends the stream, the next ones fail without
+  being sent and cerver does not send the last chunk; a stream whose header failed is `FAILED` (it was `ENDED`)
+- The files and the generated directory of a request that was not completed are always removed, even if
+  `uploads_delete_when_done` is false (it only applies to the completed requests); a generated directory that ends
+  empty is removed
+- A filename generator that does not set a name saves the file with its sanitized filename, a path that does not fit
+  in `HTTP_MULTI_PART_SAVED_FILENAME_SIZE` and a directory that can not be created are answered with 500
+  (`UPLOAD_ERROR`); a part that could not open its file never removes a file with its name
+- A `100 Continue` that can not be sent ends the request as a client that left, without a response
+- New: `http_receive_get_stage ()`, `http_receive_get_client_state ()`, `http_receive_is_client_gone ()`,
+  `http_cerver_set_half_close_is_gone ()`, `HttpStage`, `HttpAbortReason`, `HttpClientState` and their strings
+- The admin stats JSON and `http_cerver_all_stats_print ()` have every counter of the requests and the responses
+
+## 2.0b-64 (from 2.0b-63)
+
+The port of the core of the 1.8b-4 and the 1.8b-5, so the entries of `incompatibilities.md` in `core` for those betas
+also apply here, and the changes of the core that `core` gets after it as the 1.8b-6. The ones that change the most:
+
+- UDP cervers and clients (`udp.h`), with an auth token in every datagram, sessions and peers with references
+- New fields (ABI): `Packet` (`release`, `release_args`), `Connection` (`shut_down`, `datagram_token`,
+  `datagram_token_set`, `connect_timeout`), `Cerver` (`udp`, `udp_peer_timeout`, `udp_max_peers`, `udp_peers_count`,
+  `handlers_alive_cond`), `Worker`; `Pool` and `JobQueue` changed completely
+- `packet_delete ()` calls the `release` of the packet, a packet that is filled by hand must have it as NULL
+- `MAX_UDP_PACKET_SIZE` is 65507, the default max received packet size of a cerver and of a client
+- `Pool` is a stack on an array without a `dlist`, the last element pushed is the first one popped, and it can be
+  limited with `pool_set_max_elements ()`; the pools of responses, multiparts and JWTs no longer allocate a node in
+  each push
+- `JobQueue` has priorities, timeouts and stats, without `queue`, `rwmutex` nor the `bsem` `has_jobs`; workers are
+  joinable and wait for their states in a condition (`WORKER_SLEEP_TIME` was removed); `WorkerManager` is new
+- A client tries each address that its host resolves to, with `connection_set_connect_timeout ()`, and resolves it
+  again when it reconnects
+- `network_parse_address ()` takes a zone in a link local address, and `sock_ip_to_string_actual ()` writes it, with a
+  buffer of `NETWORK_ADDRESS_STRING_SIZE` bytes (it was `INET6_ADDRSTRLEN`)
+- `HTTP_CLIENT_IP_SIZE` and `HTTP_REQUEST_CLIENT_IP_SIZE` are `NETWORK_ADDRESS_STRING_SIZE`, so the client ip of a
+  request keeps the zone of a link local address, and a trusted proxy with a zone (`fe80::1%eth0`) is matched without
+  its zone
+- `sock_ip_equal ()` takes an IPv4 mapped address as equal to the IPv4
+- The ready log of a cerver has its address, and `cerver_log_end ()` joins the thread that syncs the log file
+- New field (ABI): `Socket` (`close_mutex`); the fd of a connection is closed with `socket_close ()`, replaced with
+  `socket_replace ()` and shut down from other threads with `socket_shutdown ()`, all with that mutex, so a shutdown
+  never reaches an fd that was closed and given to another connection; `socket_close ()` shuts the fd down and waits
+  for a send of another thread (the write mutex) before it closes it, so it must not be called with the write mutex
+- The check of the inactive clients shuts their sockets down after it releases the clients lock, with a reference to
+  each socket
+- `connection_connect ()` gives a connection without its mutex or its condition the ones that it has embedded, so its
+  backoff can always be interrupted: the `sleep ()` of a connection without synchronization was removed
+- A client connection whose connect failed, or that never connected, closes its socket: the failed connect closes it
+  and `client_connection_end ()` closes it too (before, the fd stayed open after the teardown of the client)
+
+## 2.0b-63 (from 2.0b-62)
+
+The port of the core of the 1.8 (from 1.8b-1 to 1.8b-3), so the entries of `incompatibilities.md` in `core` for those
+betas also apply here. The ones that change the most:
+
+- `CERVER_TYPE_BALANCER` and the balancer (`balancer.h`) are part of the library, with the 1.x client features: async
+  connect, connection states, send queue and reconnection
+- New fields (ABI): `Cerver` (`bind_address`, `ipv6_only`, `balancer`, `connection_threads`, `event_threads`),
+  `Client`, `Connection`, `Socket`, `CerverReceive`, `Handler` (`joinable`), `Thpool` (`stats`), `ThpoolJob`
+  (`queued`), `ClientStats` and `ConnectionStats` (the storages of their packets per type)
+- Connections, sockets, receives and clients are recycled: a pointer to one of them is never valid after it was
+  deleted; their stats, mutexes and conds live inside them and must not be freed nor replaced
+- Every send of the core uses `MSG_NOSIGNAL` and waits on a full non blocking socket up to the send timeout;
+  `packet_send_split_tcp`, `packet_send_to_socket`, `file_send` and `file_send_by_fd` report the bytes that were really
+  sent and fail when the data was not sent completely
+- The HTTP responses are sent with `socket_send_vector ()`: `HTTP_RESPONSE_MILLISECONDS_PER_SECOND` and
+  `HTTP_RESPONSE_NANOSECONDS_PER_MILLISECOND` were removed from `response.h`
+- An IPv4 mapped address (`::ffff:a.b.c.d`) is written as `a.b.c.d`, and an IPv6 cerver always sets `IPV6_V6ONLY`
+  (by default `false`); a client resolves its host with `getaddrinfo ()` and fails instead of connecting to
+  `in6addr_any`
+- The handlers threads are joinable and the teardowns join them, and they wait for the event and error actions that
+  run in their own threads and for the detachable connection threads; a drain that times out waits
+  `CERVER_DRAIN_GRACE_TIMEOUT` more seconds
+- `client->session_id` is read with `client_get_session_id ()` from other threads
+- A `FileHeader` whose filename is not a single NUL terminated name gets the "Missing or invalid file header" error
+- The packets that no handler takes are released, and `client_connection_get_next_packet ()` accepts packets up to
+  the client's max received packet size
+- `cerver_deserialize ()` takes a `const SCerver *`
+- `/cerver/metrics` has the thpool counters (`cerver_thpool_jobs_total`, `_jobs_completed_total`, `_rejected_total`,
+  `_dropped_total`, `_waited_total`, `_queued_max`) and histograms (`cerver_thpool_wait_seconds`, `_run_seconds`)
+- The workflows run in `container: gcc:16.2`, and `nightly.yml` is now `scheduled.yml`
+
 ## 1.9.10 (from 1.9.9)
 
 The players of the clients that end. The ABI and the wire do not change, a 1.9.10 talks with a 1.9.9, and
