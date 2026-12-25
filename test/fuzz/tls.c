@@ -6,8 +6,11 @@
 #include <string.h>
 #include <unistd.h>
 
+#include <openssl/bio.h>
+#include <openssl/err.h>
 #include <openssl/evp.h>
 #include <openssl/pem.h>
+#include <openssl/ssl.h>
 #include <openssl/x509.h>
 #include <openssl/x509v3.h>
 
@@ -19,13 +22,24 @@
 #include "cerver/tls/internal.h"
 
 // the records of a client for the session of a cerver, in pieces whose sizes the first byte selects, or the
-// strings of the settings (ALPN, the URI of a key, the ciphers and the groups); nothing touches a socket
+// strings of the settings (ALPN, the URI of a key, the ciphers and the groups), or what a client sends after its
+// handshake; nothing touches a socket
 
 #define FUZZ_TLS_HEADER_SIZE				2
 
 #define FUZZ_TLS_MODE_RECORDS				0
 #define FUZZ_TLS_MODE_SETTINGS				1
-#define FUZZ_TLS_MODES						2
+#define FUZZ_TLS_MODE_CLIENT				2
+#define FUZZ_TLS_MODES						3
+
+// the flights of a handshake
+#define FUZZ_TLS_FLIGHTS					8
+
+// what the client does with each byte of the input
+#define FUZZ_TLS_CLIENT_WRITE				0
+#define FUZZ_TLS_CLIENT_KEY_UPDATE			1
+#define FUZZ_TLS_CLIENT_RAW					2
+#define FUZZ_TLS_CLIENT_ACTIONS				3
 
 // the sizes of the pieces that the records arrive in
 #define FUZZ_TLS_PIECE_SIZES				8
@@ -45,6 +59,7 @@ static const size_t fuzz_tls_piece_sizes[FUZZ_TLS_PIECE_SIZES] = { 1, 2, 5, 7, 6
 
 static CryptoTlsContext *fuzz_tls_context = NULL;
 static CryptoTlsContext *fuzz_tls_early_context = NULL;
+static SSL_CTX *fuzz_tls_client_ctx = NULL;
 
 static char fuzz_tls_chain[FUZZ_TLS_PATH_SIZE];
 static char fuzz_tls_key[FUZZ_TLS_PATH_SIZE];
@@ -93,7 +108,7 @@ static CryptoTlsContext *fuzz_tls_context_create (const u32 early_data) {
 
 	TlsSettings *settings = tls_settings_create ();
 	(void) tls_settings_add_certificate (settings, fuzz_tls_chain, fuzz_tls_key);
-	tls_settings_set_early_data (settings, early_data);
+	(void) tls_settings_set_early_data (settings, early_data);
 
 	char error[TLS_ERROR_SIZE];
 	CryptoTlsContext *context = cerver_crypto_provider_tls_context_create (settings, true, true, error, sizeof (error));
@@ -117,7 +132,9 @@ int LLVMFuzzerInitialize (int *argc, char ***argv) {
 	(void) unlink (fuzz_tls_chain);
 	(void) unlink (fuzz_tls_key);
 
-	return (fuzz_tls_context && fuzz_tls_early_context) ? 0 : 1;
+	fuzz_tls_client_ctx = SSL_CTX_new (TLS_client_method ());
+
+	return (fuzz_tls_context && fuzz_tls_early_context && fuzz_tls_client_ctx) ? 0 : 1;
 
 }
 
@@ -125,8 +142,11 @@ int LLVMFuzzerInitialize (int *argc, char ***argv) {
 
 #pragma region records
 
-// the bytes that the cerver would send are dropped, so the output never grows
-static void fuzz_tls_drop_output (TlsConnection *connection) {
+// the bytes that the cerver would send go to its client, or they are dropped without one, so the output never grows
+static void fuzz_tls_take_output (TlsConnection *connection, BIO *client) {
+
+	const size_t size = connection->output.end - connection->output.start;
+	if (client && size) (void) BIO_write (client, connection->output.bytes + connection->output.start, (int) size);
 
 	connection->output.start = 0;
 	connection->output.end = 0;
@@ -151,7 +171,7 @@ static void fuzz_tls_feed (TlsConnection *connection, const uint8_t *data, const
 }
 
 // one step of the session: the early data, the handshake, and once it ended the reads
-static bool fuzz_tls_step (TlsConnection *connection, bool *established, bool *early_ended) {
+static bool fuzz_tls_step (TlsConnection *connection, bool *established, bool *early_ended, BIO *client) {
 
 	bool going = true;
 	TlsFailure failure = TLS_FAILURE_NONE;
@@ -186,7 +206,7 @@ static bool fuzz_tls_step (TlsConnection *connection, bool *established, bool *e
 		going = (result == CRYPTO_TLS_RESULT_WANT_READ);
 	}
 
-	fuzz_tls_drop_output (connection);
+	fuzz_tls_take_output (connection, client);
 
 	return going;
 
@@ -211,7 +231,7 @@ static void fuzz_tls_records (const uint8_t *data, size_t size, const uint8_t se
 
 			// every record that arrived is taken before the next piece
 			for (unsigned int step = 0; going && (step < FUZZ_TLS_PIECE_SIZES); step++) {
-				going = fuzz_tls_step (connection, &established, &early_ended);
+				going = fuzz_tls_step (connection, &established, &early_ended, NULL);
 			}
 		}
 
@@ -222,6 +242,124 @@ static void fuzz_tls_records (const uint8_t *data, size_t size, const uint8_t se
 		}
 
 		tls_connection_delete (connection);
+	}
+
+}
+
+#pragma endregion
+
+#pragma region client
+
+// a client in memory, whose handshake with the cerver ends before the input is used
+typedef struct FuzzTlsClient {
+
+	SSL *ssl;
+	BIO *received;
+	BIO *sent;
+
+} FuzzTlsClient;
+
+static void fuzz_tls_client_start (FuzzTlsClient *client, const int version) {
+
+	client->ssl = SSL_new (fuzz_tls_client_ctx);
+	client->received = BIO_new (BIO_s_mem ());
+	client->sent = BIO_new (BIO_s_mem ());
+
+	(void) BIO_set_mem_eof_return (client->received, -1);
+	(void) BIO_set_mem_eof_return (client->sent, -1);
+	SSL_set_bio (client->ssl, client->received, client->sent);
+	(void) SSL_set_max_proto_version (client->ssl, version);
+	SSL_set_connect_state (client->ssl);
+
+}
+
+// what the client sent goes to the cerver in pieces, each one is taken before the next
+static bool fuzz_tls_client_flush (
+	const FuzzTlsClient *client, TlsConnection *connection, const size_t piece, bool *established, bool *early_ended
+) {
+
+	u8 bytes[FUZZ_TLS_READ_SIZE];
+	const int most = (int) ((piece < sizeof (bytes)) ? piece : sizeof (bytes));
+
+	bool going = true;
+	int size = BIO_read (client->sent, bytes, most);
+	while (going && (size > 0)) {
+		fuzz_tls_feed (connection, bytes, (size_t) size);
+
+		for (unsigned int step = 0; going && (step < FUZZ_TLS_PIECE_SIZES); step++) {
+			going = fuzz_tls_step (connection, established, early_ended, client->received);
+		}
+
+		size = BIO_read (client->sent, bytes, most);
+	}
+
+	return going;
+
+}
+
+static void fuzz_tls_client_key_updates (const FuzzTlsClient *client, const size_t count) {
+
+	for (size_t index = 0; index < count; index++) {
+		(void) SSL_key_update (client->ssl, SSL_KEY_UPDATE_NOT_REQUESTED);
+		(void) SSL_do_handshake (client->ssl);
+	}
+
+}
+
+// the first byte selects the action and its size
+static void fuzz_tls_client_act (const FuzzTlsClient *client, const uint8_t **data, size_t *size) {
+
+	const uint8_t action = (*data)[0] % FUZZ_TLS_CLIENT_ACTIONS;
+	const size_t count = (size_t) ((*data)[0] / FUZZ_TLS_CLIENT_ACTIONS) + 1;
+	*data += 1;
+	*size -= 1;
+
+	if (action == FUZZ_TLS_CLIENT_KEY_UPDATE) fuzz_tls_client_key_updates (client, count);
+
+	else {
+		const size_t taken = (count < *size) ? count : *size;
+		size_t written = 0;
+
+		if (taken && (action == FUZZ_TLS_CLIENT_WRITE)) (void) SSL_write_ex (client->ssl, *data, taken, &written);
+
+		// bytes that are not a record of the session
+		else if (taken) (void) BIO_write (client->sent, *data, (int) taken);
+
+		*data += taken;
+		*size -= taken;
+	}
+
+}
+
+static void fuzz_tls_client_records (const uint8_t *data, size_t size, const uint8_t selector) {
+
+	TlsConnection *connection = tls_connection_create (fuzz_tls_context, -1, true, false, NULL, NULL, NULL);
+	if (connection) {
+		FuzzTlsClient client = { NULL, NULL, NULL };
+		fuzz_tls_client_start (&client, (selector & 1) ? TLS1_2_VERSION : TLS1_3_VERSION);
+
+		bool established = false;
+		bool early_ended = false;
+		bool going = true;
+
+		for (unsigned int flight = 0; going && (flight < FUZZ_TLS_FLIGHTS); flight++) {
+			(void) SSL_do_handshake (client.ssl);
+			going = fuzz_tls_client_flush (&client, connection, FUZZ_TLS_READ_SIZE, &established, &early_ended);
+		}
+
+		// the handshake does not depend on the input, so it always ends
+		if (!going || !established || !SSL_is_init_finished (client.ssl)) abort ();
+
+		const size_t piece = fuzz_tls_piece_sizes[(selector >> 1) % FUZZ_TLS_PIECE_SIZES];
+		while (going && size) {
+			fuzz_tls_client_act (&client, &data, &size);
+			going = fuzz_tls_client_flush (&client, connection, piece, &established, &early_ended);
+		}
+
+		SSL_free (client.ssl);
+		tls_connection_delete (connection);
+
+		ERR_clear_error ();
 	}
 
 }
@@ -290,6 +428,7 @@ int LLVMFuzzerTestOneInput (const uint8_t *data, size_t size) {
 		size -= FUZZ_TLS_HEADER_SIZE;
 
 		if (mode == FUZZ_TLS_MODE_RECORDS) fuzz_tls_records (data, size, selector);
+		else if (mode == FUZZ_TLS_MODE_CLIENT) fuzz_tls_client_records (data, size, selector);
 		else fuzz_tls_settings (data, size);
 	}
 
