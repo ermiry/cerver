@@ -18,6 +18,7 @@
 
 #include <cerver/http/core/handler.h>
 #include <cerver/http/core/http.h>
+#include <cerver/http/headers/fields.h>
 #include <cerver/http/requests/multipart.h>
 #include <cerver/http/requests/request.h>
 #include <cerver/http/responses/response.h>
@@ -57,6 +58,9 @@
 
 #define REQUESTS_STATUS_FAILED			"HTTP/1.1 500"
 #define REQUESTS_STATUS_OK				"HTTP/1.1 200"
+#define REQUESTS_STATUS_START			"HTTP/1.1 "
+
+#define REQUESTS_FILE					"./test/http/keys/key.pub"
 
 static Cerver *requests_cerver = NULL;
 
@@ -65,6 +69,10 @@ static char requests_long_value[REQUESTS_LONG_VALUE_SIZE] = { 0 };
 static char requests_query[REQUESTS_REQUEST_SIZE] = { 0 };
 static char requests_form[REQUESTS_REQUEST_SIZE] = { 0 };
 static char requests_parts[REQUESTS_REQUEST_SIZE] = { 0 };
+
+// their responses have a header that needs memory
+static char requests_compiled[] = { "GET /api/compiled HTTP/1.1\r\nHost: localhost\r\n\r\n" };
+static char requests_file[] = { "GET /api/file HTTP/1.1\r\nHost: localhost\r\n\r\n" };
 
 // the runs of a handler
 static unsigned int requests_handled = 0;
@@ -139,6 +147,35 @@ static void requests_parts_handler (
 
 }
 
+// a header that could not be allocated is compiled again when the response is sent
+static void requests_compiled_handler (
+	const HttpReceive *http_receive, const HttpRequest *request
+) {
+
+	(void) request;
+
+	HttpResponse *response = http_response_create (HTTP_STATUS_OK, REQUESTS_NAME, strlen (REQUESTS_NAME));
+	if (response) {
+		if (!http_response_add_header (response, HTTP_HEADER_LOCATION, requests_long_value)) {
+			(void) http_response_compile (response);
+			if (!http_response_send (response, http_receive)) requests_handled += 1;
+		}
+
+		http_response_delete (response);
+	}
+
+}
+
+static void requests_file_handler (
+	const HttpReceive *http_receive, const HttpRequest *request
+) {
+
+	(void) request;
+
+	if (!http_response_send_file (http_receive, HTTP_STATUS_OK, REQUESTS_FILE)) requests_handled += 1;
+
+}
+
 static void requests_cerver_create (void) {
 
 	requests_cerver = cerver_create (
@@ -152,6 +189,8 @@ static void requests_cerver_create (void) {
 
 	(void) http_group_get (api, "query", requests_query_handler);
 	(void) http_group_post (api, "form", requests_form_handler);
+	(void) http_group_get (api, "compiled", requests_compiled_handler);
+	(void) http_group_get (api, "file", requests_file_handler);
 
 	HttpEndpoint *parts = http_group_post (api, "parts", requests_parts_handler);
 	http_endpoint_set_modifier (parts, HTTP_ROUTE_MODIFIER_MULTI_PART);
@@ -259,6 +298,10 @@ static void requests_check_response (const int fd, const bool handled) {
 	char response[REQUESTS_RESPONSE_SIZE] = { 0 };
 	const ssize_t length = read (fd, response, REQUESTS_RESPONSE_SIZE - 1);
 
+	if (length > 0) {
+		test_check (requests_has_status (response, REQUESTS_STATUS_START), "a response was sent without its header");
+	}
+
 	if ((length > 0) && !handled) {
 		test_check (!requests_has_status (response, REQUESTS_STATUS_OK), "a request that was not handled has a 200");
 
@@ -342,6 +385,18 @@ void faults_tests_requests (void) {
 	requests_sweep ("request query", requests_query);
 	requests_sweep ("request form", requests_form);
 	requests_sweep ("request parts", requests_parts);
+
+	requests_sweep ("response compiled", requests_compiled);
+
+	// the default headers of the cerver are in the header of the file
+	HttpCerver *http_cerver = (HttpCerver *) requests_cerver->cerver_data;
+	test_check_unsigned_eq (
+		http_headers_set (
+			&http_cerver->response_headers, HTTP_HEADER_LOCATION, requests_long_value, strlen (requests_long_value)
+		), 0, NULL
+	);
+
+	requests_sweep ("response file", requests_file);
 
 	test_check_unsigned_eq (cerver_teardown (requests_cerver), 0, NULL);
 	requests_cerver = NULL;

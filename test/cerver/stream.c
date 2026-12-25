@@ -817,7 +817,8 @@ static void stream_event_ends (const CerverHandlerType handler_type, Work action
 	}
 
 	test_check_unsigned_eq (
-		cerver->stats->current_active_client_connections, 0, "a place in the poll was not released"
+		(unsigned int) CERVER_STATS_GET (cerver->stats->current_active_client_connections), 0,
+		"a place in the poll was not released"
 	);
 
 	stream_event_register (cerver, CERVER_EVENT_CLIENT_SUCCESS_AUTH);
@@ -990,8 +991,15 @@ static int stream_admin_connect (const u16 port, const bool token, const unsigne
 
 static void stream_admin_expect_empty (const Cerver *cerver) {
 
-	test_check_unsigned_eq (cerver->admin->stats->current_connections, 0, "a place in the admin poll was not released");
-	test_check_unsigned_eq (cerver->admin->stats->current_connected_admins, 0, "an admin was not removed");
+	const AdminCerverStats *stats = cerver->admin->stats;
+
+	test_check_unsigned_eq (
+		(unsigned int) CERVER_STATS_GET (stats->current_connections), 0, "a place in the admin poll was not released"
+	);
+
+	test_check_unsigned_eq (
+		(unsigned int) CERVER_STATS_GET (stats->current_connected_admins), 0, "an admin was not removed"
+	);
 
 }
 
