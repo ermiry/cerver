@@ -158,9 +158,11 @@ jobs:
           CERVER_TEST_ADDRESS: '::1'
         run: bash test/repeat.sh balancer/reconnect 50
 
+      # the longest suite, a run of it takes more than the default of repeat.sh
       - name: HTTP
         env:
           BUILD: 0
+          RUN_SECONDS: 480
         run: bash test/repeat.sh test/bin/http 50
 
       - name: WebSocket
