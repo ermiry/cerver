@@ -36,6 +36,19 @@
 // a name of DNS has 253 characters at most, with its dot and its NUL: a longer one is cut, and no certificate has it
 #define HTTP_HOST_NAME_SIZE				256
 
+// the limits of the host of a redirect (RFC 1035 section 2.3.4), without its last dot
+#define HTTP_HTTPS_HOST_SIZE			254
+#define HTTP_HTTPS_LABEL_LENGTH			63
+// "https://", the host and ":65535"
+#define HTTP_HTTPS_ORIGIN_SIZE			(HTTP_HTTPS_HOST_SIZE + 16)
+
+#define HTTP_HTTPS_IPV6_END				']'
+#define HTTP_HTTPS_LABEL_HYPHEN			'-'
+
+// the target of a request without a path, and what goes between a path and its query
+#define HTTP_HTTPS_ROOT					"/"
+#define HTTP_HTTPS_QUERY				"?"
+
 #pragma region request
 
 // the connection whose TLS a request came in: a stream has none of its own
@@ -189,6 +202,224 @@ bool http_receive_certificate_rejected (HttpReceive *http_receive) {
 	}
 
 	return !valid;
+
+}
+
+#pragma endregion
+
+#pragma region redirect
+
+// letters, digits and '-', that is never the first nor the last one
+static bool http_https_label_is_valid (const char *label, const size_t length) {
+
+	bool valid = length && (length <= HTTP_HTTPS_LABEL_LENGTH)
+		&& (label[0] != HTTP_HTTPS_LABEL_HYPHEN) && (label[length - 1] != HTTP_HTTPS_LABEL_HYPHEN);
+
+	for (size_t index = 0; valid && (index < length); index++) {
+		const char character = label[index];
+
+		valid = ((character >= 'a') && (character <= 'z')) || ((character >= 'A') && (character <= 'Z'))
+			|| ((character >= '0') && (character <= '9')) || (character == HTTP_HTTPS_LABEL_HYPHEN);
+	}
+
+	return valid;
+
+}
+
+// a name or an IPv4, that has the form of one
+static bool http_https_name_is_valid (const char *host) {
+
+	bool valid = true;
+
+	const char *label = host;
+	while (valid && label) {
+		const char *dot = strchr (label, HTTP_HOST_LABEL_SEPARATOR);
+
+		valid = http_https_label_is_valid (label, dot ? (size_t) (dot - label) : strlen (label));
+		label = dot ? (dot + 1) : NULL;
+	}
+
+	return valid;
+
+}
+
+// an IPv6 between brackets, like in a url
+static bool http_https_ipv6_is_valid (const char *host, const size_t length) {
+
+	char address[INET6_ADDRSTRLEN] = { 0 };
+	struct in6_addr parsed;
+
+	bool valid = (length > 2) && (host[length - 1] == HTTP_HTTPS_IPV6_END) && ((length - 2) < sizeof (address));
+	if (valid) {
+		(void) memcpy (address, host + 1, length - 2);
+		valid = (inet_pton (AF_INET6, address, &parsed) == 1);
+	}
+
+	return valid;
+
+}
+
+// what is written in every Location: nothing that changes the authority or the rest of the header can be in it
+static bool http_https_host_is_valid (const char *host) {
+
+	const size_t length = strnlen (host, HTTP_HTTPS_HOST_SIZE);
+
+	return length && (length < HTTP_HTTPS_HOST_SIZE) && (
+		(host[0] == HTTP_HOST_IPV6_START) ? http_https_ipv6_is_valid (host, length) : http_https_name_is_valid (host)
+	);
+
+}
+
+static HttpsRedirect *http_https_redirect_get (const HttpCerver *http_cerver, const u32 listener) {
+
+	HttpsRedirect *redirect = http_cerver->https_redirects;
+	while (redirect && (redirect->listener != listener)) redirect = redirect->next;
+
+	return redirect;
+
+}
+
+static HttpsRedirect *http_https_redirect_create (HttpCerver *http_cerver, const u32 listener) {
+
+	HttpsRedirect *redirect = (HttpsRedirect *) calloc (1, sizeof (HttpsRedirect));
+	if (redirect) {
+		redirect->listener = listener;
+		redirect->next = http_cerver->https_redirects;
+
+		http_cerver->https_redirects = redirect;
+	}
+
+	return redirect;
+
+}
+
+// returns 0 on success, 1 without memory
+static u8 http_https_redirect_set (
+	HttpCerver *http_cerver, const u32 listener, const char *host, const u16 port
+) {
+
+	char origin[HTTP_HTTPS_ORIGIN_SIZE] = { 0 };
+	if (!port || (port == CERVER_HTTP_HTTPS_PORT)) (void) snprintf (origin, sizeof (origin), "https://%s", host);
+	else (void) snprintf (origin, sizeof (origin), "https://%s:%u", host, port);
+
+	String *value = str_new (origin);
+	if (!value) return 1;
+
+	HttpsRedirect *redirect = http_https_redirect_get (http_cerver, listener);
+	if (!redirect) redirect = http_https_redirect_create (http_cerver, listener);
+
+	if (!redirect) {
+		str_delete (value);
+		return 1;
+	}
+
+	str_delete (redirect->origin);
+	redirect->origin = value;
+
+	return 0;
+
+}
+
+u8 cerver_http_set_https_redirect (
+	HttpCerver *http_cerver, const u32 listener, const char *host, const u16 port
+) {
+
+	if (!http_cerver || !host || cerver_is_running (http_cerver->cerver)) return 1;
+
+	if (listener >= cerver_get_n_listeners (http_cerver->cerver)) return 1;
+
+	if (!http_https_host_is_valid (host)) {
+		cerver_log_error ("cerver_http_set_https_redirect () - The host is not a name nor an address");
+		return 1;
+	}
+
+	return http_https_redirect_set (http_cerver, listener, host, port);
+
+}
+
+void cerver_http_https_redirects_delete (HttpCerver *http_cerver) {
+
+	while (http_cerver->https_redirects) {
+		HttpsRedirect *redirect = http_cerver->https_redirects;
+		http_cerver->https_redirects = redirect->next;
+
+		str_delete (redirect->origin);
+		free (redirect);
+	}
+
+}
+
+unsigned int cerver_http_init_https (const HttpCerver *http_cerver) {
+
+	unsigned int errors = 0;
+
+	for (const HttpsRedirect *redirect = http_cerver->https_redirects; redirect; redirect = redirect->next) {
+		if (cerver_listener_has_tls (http_cerver->cerver, redirect->listener)) {
+			cerver_log_error (
+				"Cerver %s can not redirect its listener %u to https: it already uses TLS",
+				http_cerver->cerver->info->name, redirect->listener
+			);
+
+			errors = 1;
+		}
+	}
+
+	return errors;
+
+}
+
+const HttpsRedirect *http_receive_https_redirect (const HttpReceive *http_receive) {
+
+	return http_receive->http_cerver->https_redirects ?
+		http_https_redirect_get (http_receive->http_cerver, http_receive_get_listener (http_receive)) : NULL;
+
+}
+
+// returns 0 on success, 1 on error
+static u8 http_https_location_set (
+	HttpResponse *response, const HttpRequest *request, const HttpsRedirect *redirect
+) {
+
+	// the target of an OPTIONS can be '*', that is not a path
+	const bool has_path = request->url && (request->url->str[0] == HTTP_HTTPS_ROOT[0]);
+	const char *path = has_path ? request->url->str : HTTP_HTTPS_ROOT;
+	const char *query = request->query ? request->query->str : "";
+
+	const size_t size = strlen (redirect->origin->str) + strlen (path) + sizeof (HTTP_HTTPS_QUERY) + strlen (query);
+
+	char *location = (char *) malloc (size);
+	if (!location) return 1;
+
+	(void) snprintf (
+		location, size, "%s%s%s%s", redirect->origin->str, path, request->query ? HTTP_HTTPS_QUERY : "", query
+	);
+
+	const u8 retval = http_response_header_set (response, HTTP_HEADER_LOCATION, location);
+
+	free (location);
+
+	return retval;
+
+}
+
+void http_receive_https_reject (HttpReceive *http_receive, const HttpsRedirect *redirect) {
+
+	// a redirect without its Location tells its client nothing: it is an error of the cerver instead
+	HttpResponse *response = http_response_create (HTTP_STATUS_PERMANENT_REDIRECT, NULL, 0);
+	if (response && http_https_location_set (response, http_receive->request, redirect)) {
+		http_response_delete (response);
+		response = NULL;
+	}
+
+	if (response) (void) http_response_add_content_length_header (response, 0);
+
+	http_receive->ends_connection = true;
+
+	(void) http_receive_reject (
+		http_receive, response ? response : server_error, HTTP_RECEIVE_STATUS_REJECTED
+	);
+
+	if (response) http_response_delete (response);
 
 }
 

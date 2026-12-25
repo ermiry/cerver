@@ -37,6 +37,7 @@
 
 #include "cerver/http/core/custom.h"
 #include "cerver/http/core/http.h"
+#include "cerver/http/core/https.h"
 #include "cerver/http/core/internal.h"
 #include "cerver/http/core/recycle.h"
 #include "cerver/http/core/settings.h"
@@ -263,6 +264,9 @@ HttpCerver *cerver_http_new (void) {
 
 		http_cerver->health_route = NULL;
 		http_cerver->ready_route = NULL;
+
+		http_cerver->https_redirects = NULL;
+		http_cerver->hsts = NULL;
 
 		http_cerver->n_health_requests = 0;
 		http_cerver->n_ready_requests = 0;
@@ -903,6 +907,8 @@ static unsigned int cerver_http_init_internal (
 	errors |= cerver_http_pools_start (http_cerver);
 
 	cerver_http_init_health (http_cerver);
+
+	errors |= cerver_http_init_https (http_cerver);
 
 	// the jwt pool, the responses and the multi-parts pool
 	if (!http_cerver->global_reference) errors |= http_cervers_add (http_cerver);

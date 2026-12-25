@@ -1972,6 +1972,13 @@ static int http_receive_headers_select (HttpReceive *http_receive, const CerverH
 	);
 	#endif
 
+	// a listener that redirects to https only answers its health and its ready routes
+	const HttpsRedirect *redirect = http_receive_https_redirect (http_receive);
+	if (redirect && !http_receive_select_own (http_receive)) {
+		http_receive_https_reject (http_receive, redirect);
+		return 1;
+	}
+
 	http_receive->type = HTTP_RECEIVE_TYPE_ROUTE;
 	http_receive_select (http_receive);
 

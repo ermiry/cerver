@@ -80,6 +80,50 @@ CERVER_HIDDEN bool http_route_settings_ask_certificate (const HttpRouteSettings 
  */
 CERVER_HIDDEN bool http_receive_certificate_rejected (HttpReceive *http_receive);
 
+/** @internal @brief A listener that redirects its requests to https. */
+typedef struct HttpsRedirect {
+
+	/** @internal @brief The id of the listener. */
+	u32 listener;
+	/** @internal @brief The start of every Location: https, the host, and the port when it is not the default one. */
+	String *origin;
+	/** @internal @brief The one of another listener. */
+	struct HttpsRedirect *next;
+
+} HttpsRedirect;
+
+/**
+ * @internal
+ * @brief Checks, when a cerver starts, that no listener with TLS redirects to https: its clients would never end.
+ *
+ * @param[in] http_cerver the HTTP cerver
+ * @retval 0 its redirects can work
+ * @retval 1 one of them is of a listener with TLS
+ */
+CERVER_HIDDEN unsigned int cerver_http_init_https (const HttpCerver *http_cerver);
+
+/** @internal @brief Releases the redirects of a cerver. */
+CERVER_HIDDEN void cerver_http_https_redirects_delete (HttpCerver *http_cerver);
+
+/**
+ * @internal
+ * @brief Returns the redirect to https of the listener of a request.
+ *
+ * @param[in] http_receive the receive of the request
+ * @return the redirect, NULL when its listener has none
+ */
+CERVER_HIDDEN const HttpsRedirect *http_receive_https_redirect (const HttpReceive *http_receive);
+
+/**
+ * @internal
+ * @brief Answers a request with a 308 to https and ends its connection: a client that follows it needs another one,
+ * and the body of the request is not received in the clear.
+ *
+ * @param[in,out] http_receive the receive of the request
+ * @param[in] redirect the one of its listener
+ */
+CERVER_HIDDEN void http_receive_https_reject (HttpReceive *http_receive, const HttpsRedirect *redirect);
+
 #ifdef __cplusplus
 }
 #endif

@@ -370,6 +370,19 @@ struct _HttpCerver {
 	String *ready_route;
 
 	/**
+	 * @brief The listeners that redirect to https (cerver_http_set_https_redirect ()), NULL without one.
+	 *
+	 * @since 3.0b-24
+	 */
+	struct HttpsRedirect *https_redirects;
+	/**
+	 * @brief The value of Strict-Transport-Security (cerver_http_set_hsts ()), NULL without it.
+	 *
+	 * @since 3.0b-24
+	 */
+	String *hsts;
+
+	/**
 	 * @brief The requests of the health route, updated with atomic operations.
 	 *
 	 * @since 3.0b-5

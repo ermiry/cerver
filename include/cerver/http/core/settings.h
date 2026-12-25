@@ -183,6 +183,35 @@ CERVER_PUBLIC u8 cerver_http_add_responses_header_with_name (
 	CerverHttp *http_cerver, const char *name, const char *value
 );
 
+/** @brief The port of https, that the urls do not write. @since 3.0b-24 */
+#define CERVER_HTTP_HTTPS_PORT				443
+
+/** @brief The smallest max age that the preload lists of the browsers take: a year, in seconds. @since 3.0b-24 */
+#define CERVER_HTTP_HSTS_PRELOAD_MAX_AGE	31536000
+
+/**
+ * @brief Makes a listener without TLS answer every request with a 308 to https, with the path and the query of the
+ * request; the 308 keeps the method and the body.
+ *
+ * The request is answered with its headers, before its route, its authentication and its body, and its connection is
+ * closed. The health and the ready routes (cerver_http_set_health_route ()) are still answered in the listener. The
+ * host is always the one that is set here, never the Host of the request, that the client controls.
+ *
+ * @param[in,out] http_cerver the CerverHttp of a cerver that has not started
+ * @param[in] listener the listener, #CERVER_LISTENER_MAIN is the one of the port of the cerver
+ * @param[in] host the name, the IPv4 or the IPv6 between brackets of the urls, copied
+ * @param[in] port the port of the urls, 0 or #CERVER_HTTP_HTTPS_PORT are not written
+ * @retval 0 set, it replaces the previous one of the listener
+ * @retval 1 a NULL argument, a host that is not valid, a listener that does not exist or a cerver that is running
+ * @note cerver_start () fails when the listener uses TLS: its clients would be redirected in circles.
+ * @warning Do not set it in a listener behind a proxy that ends the TLS of the clients: every request that the proxy
+ * sends is in the clear, so it is redirected to the proxy again, in circles.
+ * @since 3.0b-24
+ */
+CERVER_EXPORT u8 cerver_http_set_https_redirect (
+	CerverHttp *http_cerver, const u32 listener, const char *host, const u16 port
+);
+
 /** @} */
 
 #ifdef __cplusplus
