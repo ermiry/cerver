@@ -863,13 +863,14 @@ CERVER_HIDDEN void http_connection_timeout (HttpConnection *connection);
  * @internal
  * @brief The request of a connection was matched with an endpoint: its request timeout counts from the start of the
  * request with the one of the endpoint, and its response has the send timeout of the endpoint; the ones that the
- * endpoint and its groups did not set stay the ones of the cerver.
+ * endpoint and its groups did not set stay the ones of the cerver. The one of a stream also has the priority of the
+ * endpoint.
  *
  * @param[in,out] connection the connection, in its loop, before any byte of the response was sent
  * @param[in] endpoint the endpoint, with its resolved settings
  * @since 3.0b-14
  */
-CERVER_HIDDEN void http_connection_endpoint_timeouts (
+CERVER_HIDDEN void http_connection_endpoint_settings (
 	HttpConnection *connection, const struct _HttpEndpoint *endpoint
 );
 

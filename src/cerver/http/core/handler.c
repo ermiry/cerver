@@ -1992,12 +1992,12 @@ static int http_receive_headers_select (HttpReceive *http_receive, const CerverH
 		return 1;
 	}
 
-	// an endpoint can have its own body limit, and its own request and send timeouts
+	// an endpoint can have its own body limit, its own request and send timeouts and its own priority
 	http_receive->max_body_size = (endpoint && endpoint->resolved.max_body_size) ?
 		endpoint->resolved.max_body_size : http_cerver->max_body_size;
 
 	if (endpoint && http_receive->connection) {
-		http_connection_endpoint_timeouts (http_receive->connection, endpoint);
+		http_connection_endpoint_settings (http_receive->connection, endpoint);
 	}
 
 	if (http_receive_body_too_large (http_receive, parser)) {

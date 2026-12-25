@@ -410,7 +410,7 @@ static u64 http_connection_send_timeout (const HttpConnection *connection) {
 
 }
 
-void http_connection_endpoint_timeouts (
+void http_connection_endpoint_settings (
 	HttpConnection *connection, const HttpEndpoint *endpoint
 ) {
 
@@ -425,6 +425,10 @@ void http_connection_endpoint_timeouts (
 	if (resolved->send_timeout) {
 		connection->send_timeout = resolved->send_timeout;
 		connection->output_budget = resolved->send_timeout;
+	}
+
+	if ((resolved->set & HTTP_ROUTE_SETTING_PRIORITY) && connection->stream) {
+		http2_stream_priority_route (connection->carrier->http2, connection->stream, &resolved->priority);
 	}
 
 }
