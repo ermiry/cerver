@@ -1,5 +1,7 @@
 #include <errno.h>
+#include <limits.h>
 #include <stdbool.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -9,6 +11,7 @@
 #include <netinet/in.h>
 #include <poll.h>
 #include <pthread.h>
+#include <sys/prctl.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -94,6 +97,7 @@
 
 #define TEST_RECEIVE_DIRECTORY_MODE			0755
 #define TEST_RECEIVE_MODE_MASK				0777
+#define TEST_RECEIVE_OTHER_USER				65534
 #define TEST_RECEIVE_REUSED_PATH			TEST_RECEIVE_ROOT_PATH "/reused"
 #define TEST_RECEIVE_MOVED_PATH				TEST_RECEIVE_ROOT_PATH "/moved"
 
@@ -3062,6 +3066,172 @@ static void test_receive_static_case (
 
 }
 
+// a static file that exists but that can not be opened is answered once, with 500
+static void test_receive_static_unreadable (Cerver *cerver) {
+
+	HttpCerver *http_cerver = http_cerver_get (cerver);
+	const size_t n_unanswered = http_cerver->n_unanswered_requests;
+
+	test_check_int_eq (chmod (TEST_RECEIVE_PUBLIC_FILE, 0), 0, NULL);
+
+	// root can open it, so the request is handled by another user
+	const uid_t user = geteuid ();
+	if (!user) test_check_int_eq (seteuid (TEST_RECEIVE_OTHER_USER), 0, NULL);
+
+	static const char *methods[] = { "GET", "HEAD" };
+	for (size_t i = 0; i < (sizeof (methods) / sizeof (const char *)); i++) {
+		char request[TEST_RECEIVE_BEARER_REQUEST_SIZE];
+		(void) snprintf (
+			request, TEST_RECEIVE_BEARER_REQUEST_SIZE,
+			"%s %s HTTP/1.1\r\nHost: localhost:8080\r\nConnection: keep-alive\r\n\r\n"
+			"GET /test/echo HTTP/1.1\r\nHost: localhost:8080\r\n\r\n", methods[i], public_file_url
+		);
+
+		test_receive_whole_case (cerver, "a static file that can not be opened", request);
+
+		test_receive_expect (test_receive_status_is ("500"));
+		test_receive_expect (test_receive_count_responses () == 1);
+		test_receive_expect (observed.n_handled == 0);
+		test_receive_expect (strstr (result.response, public_file_content) == NULL);
+		test_receive_expect (http_cerver->n_unanswered_requests == n_unanswered);
+	}
+
+	if (!user) {
+		test_check_int_eq (seteuid (user), 0, NULL);
+
+		// the change of user leaves the process as one that others can not trace, and the check of the leaks traces it
+		test_check_int_eq (prctl (PR_SET_DUMPABLE, 1), 0, NULL);
+	}
+
+	test_check_int_eq (chmod (TEST_RECEIVE_PUBLIC_FILE, S_IRUSR | S_IWUSR), 0, NULL);
+
+}
+
+#define TEST_RECEIVE_VIDEO_FILE				TEST_RECEIVE_ROOT_PATH "/video.webm"
+#define TEST_RECEIVE_SOCKET_FILE			TEST_RECEIVE_ROOT_PATH "/socket.webm"
+#define TEST_RECEIVE_FIFO_FILE				TEST_RECEIVE_ROOT_PATH "/fifo.webm"
+#define TEST_RECEIVE_UNREADABLE_FILE		TEST_RECEIVE_ROOT_PATH "/unreadable.webm"
+
+static const char *video_file_content = { "0123456789" };
+
+// the path that the handlers of /file and /video send, and what they returned
+static const char *sent_path = NULL;
+static u8 sent_result = 0;
+
+static bool test_receive_has_header (const char *header);
+
+static void test_receive_file_handler (const HttpReceive *http_receive, const HttpRequest *request) {
+
+	(void) request;
+
+	sent_result = http_response_send_file (http_receive, HTTP_STATUS_OK, sent_path);
+	if (sent_result) (void) http_response_send (not_found_error, http_receive);
+
+}
+
+static void test_receive_video_handler (const HttpReceive *http_receive, const HttpRequest *request) {
+
+	(void) request;
+
+	sent_result = http_response_handle_video (http_receive, sent_path);
+	if (sent_result) (void) http_response_send (not_found_error, http_receive);
+
+}
+
+static void test_receive_sent_case (
+	Cerver *cerver, const char *method, const char *url, const char *headers,
+	const char *path, const char *status, const char *body
+) {
+
+	char request[TEST_RECEIVE_BEARER_REQUEST_SIZE];
+	(void) snprintf (
+		request, TEST_RECEIVE_BEARER_REQUEST_SIZE,
+		"%s %s HTTP/1.1\r\nHost: localhost:8080\r\n%s\r\n", method, url, headers
+	);
+
+	sent_path = path;
+	test_receive_whole_case (cerver, path, request);
+
+	test_receive_expect (test_receive_status_is (status));
+	test_receive_expect (test_receive_count_responses () == 1);
+
+	if (body) {
+		const char *end = strstr (result.response, "\r\n\r\n");
+		test_receive_expect (end && !strcmp (end + strlen ("\r\n\r\n"), body));
+	}
+
+}
+
+// a file that can not be sent never gets a 200, and a HEAD never gets a body
+static void test_receive_sent_files (void) {
+
+	Cerver *cerver = cerver_create_web ("test-receive-sent", 8080, 2);
+	test_check_ptr (cerver);
+	HttpCerver *http_cerver = http_cerver_get (cerver);
+
+	HttpGroup *files = http_cerver_group_create (http_cerver, "/");
+	test_check_ptr (http_group_get (files, "file", test_receive_file_handler));
+	test_check_ptr (http_group_get (files, "video", test_receive_video_handler));
+	test_check_unsigned_eq (http_cerver_init (http_cerver), 0, NULL);
+
+	// a run that failed could leave them
+	(void) unlink (TEST_RECEIVE_UNREADABLE_FILE);
+	(void) unlink (TEST_RECEIVE_SOCKET_FILE);
+	(void) unlink (TEST_RECEIVE_FIFO_FILE);
+
+	test_receive_write_file (TEST_RECEIVE_VIDEO_FILE, video_file_content);
+	test_receive_write_file (TEST_RECEIVE_UNREADABLE_FILE, video_file_content);
+	test_check_int_eq (chmod (TEST_RECEIVE_UNREADABLE_FILE, 0), 0, NULL);
+
+	// it exists but it can not be opened, also by root
+	test_check_int_eq (mknod (TEST_RECEIVE_SOCKET_FILE, S_IFSOCK | S_IRUSR | S_IWUSR, 0), 0, NULL);
+
+	// without a writer, to open it would block
+	test_check_int_eq (mkfifo (TEST_RECEIVE_FIFO_FILE, S_IRUSR | S_IWUSR), 0, NULL);
+
+	static const char *urls[] = { "/file", "/video" };
+	for (size_t i = 0; i < (sizeof (urls) / sizeof (const char *)); i++) {
+		test_receive_sent_case (cerver, "GET", urls[i], "", TEST_RECEIVE_VIDEO_FILE, "200", video_file_content);
+		test_receive_expect (sent_result == 0);
+
+		test_receive_sent_case (cerver, "HEAD", urls[i], "", TEST_RECEIVE_VIDEO_FILE, "200", "");
+		test_receive_expect (sent_result == 0);
+		test_receive_expect (test_receive_has_header ("Content-Length: 10\r\n"));
+
+		test_receive_sent_case (cerver, "GET", urls[i], "", TEST_RECEIVE_UPLOADS_PATH, "404", NULL);
+		test_receive_sent_case (cerver, "GET", urls[i], "", TEST_RECEIVE_SOCKET_FILE, "404", NULL);
+		test_receive_sent_case (cerver, "GET", urls[i], "", TEST_RECEIVE_FIFO_FILE, "404", NULL);
+		test_receive_sent_case (cerver, "GET", urls[i], "", TEST_RECEIVE_ROOT_PATH "/nothing", "404", NULL);
+
+		if (geteuid ()) test_receive_sent_case (cerver, "GET", urls[i], "", TEST_RECEIVE_UNREADABLE_FILE, "404", NULL);
+	}
+
+	test_receive_sent_case (cerver, "GET", "/video", "Range: bytes=2-4\r\n", TEST_RECEIVE_VIDEO_FILE, "206", "234");
+	test_receive_sent_case (cerver, "HEAD", "/video", "Range: bytes=2-4\r\n", TEST_RECEIVE_VIDEO_FILE, "200", "");
+	test_receive_expect (test_receive_has_header ("Content-Length: 10\r\n"));
+
+	// the biggest start and the last byte
+	test_receive_sent_case (cerver, "GET", "/video", "Range: bytes=9223372036854775807-\r\n", TEST_RECEIVE_VIDEO_FILE, "416", NULL);
+	test_receive_sent_case (cerver, "GET", "/video", "Range: bytes=10-\r\n", TEST_RECEIVE_VIDEO_FILE, "416", NULL);
+	test_receive_sent_case (cerver, "GET", "/video", "Range: bytes=9-\r\n", TEST_RECEIVE_VIDEO_FILE, "206", "9");
+
+	// a chunk without a limit sends the rest of the video
+	static const size_t chunk_sizes[] = { SIZE_MAX, (size_t) LONG_MAX, 8, 9 };
+	for (size_t i = 0; i < (sizeof (chunk_sizes) / sizeof (size_t)); i++) {
+		http_cerver_set_video_chunk_size (http_cerver, chunk_sizes[i]);
+		test_receive_sent_case (cerver, "GET", "/video", "Range: bytes=2-\r\n", TEST_RECEIVE_VIDEO_FILE, "206", "23456789");
+		test_receive_expect (test_receive_has_header ("Content-Range: bytes 2-9/10\r\n"));
+	}
+
+	(void) unlink (TEST_RECEIVE_VIDEO_FILE);
+	(void) unlink (TEST_RECEIVE_UNREADABLE_FILE);
+	(void) unlink (TEST_RECEIVE_SOCKET_FILE);
+	(void) unlink (TEST_RECEIVE_FIFO_FILE);
+
+	(void) cerver_teardown (cerver);
+
+}
+
 // a public static path and a private one, with its authentication
 static Cerver *test_receive_static_cerver_create (
 	const HttpRouteAuthType auth_type, HttpStaticPath **private_path
@@ -3102,6 +3272,7 @@ static void test_receive_static_custom_authentication (void) {
 
 	test_receive_static_case (cerver, "a public file next to a private path", public_file_url, NULL, "200");
 	test_receive_expect (strstr (result.response, public_file_content) != NULL);
+	test_receive_static_unreadable (cerver);
 
 	// a missing file is answered like a protected one, its existence is not told
 	test_receive_static_case (cerver, "a missing file without authentication", missing_file_url, NULL, "401");
@@ -8853,6 +9024,7 @@ void http_tests_receive (void) {
 	test_receive_static_custom_authentication ();
 	test_receive_static_bearer_authentication ();
 	test_receive_route_files ();
+	test_receive_sent_files ();
 
 	test_receive_listeners ();
 

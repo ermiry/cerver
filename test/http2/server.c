@@ -45,6 +45,7 @@
 #include <cerver/http/http2/priority.h>
 #include <cerver/http/http2/stream.h>
 #include <cerver/http/requests/request.h>
+#include <cerver/http/responses/conditional.h>
 #include <cerver/http/responses/response.h>
 #include <cerver/http/responses/stream.h>
 #include <cerver/http/routes/route.h>
@@ -696,19 +697,25 @@ static void server_test_file_handler (const HttpReceive *http_receive, const Htt
 
 }
 
-// the bytes that a file has less than its status said, or more with a negative one
-static off_t server_test_file_missing = 0;
+typedef size_t (*ServerFileEtag) (const struct stat *status, char *buffer);
 
-// GET /changed, the file of the test, that changed after its status was read
-static void server_test_file_changed_handler (const HttpReceive *http_receive, const HttpRequest *request) {
+// the size of the file of the test after its status is read, only once; a negative one does not change it
+static off_t server_test_file_next_size = -1;
 
-	(void) request;
+// the library calls this one after it reads the status of the file that it opened, and before it reads its contents:
+// it is the only way to change a file between them
+size_t http_etag_from_file (const struct stat *status, char *buffer) {
 
-	struct stat status;
-	test_check_int_eq (stat (server_test_file, &status), 0, NULL);
-	status.st_size += server_test_file_missing;
+	const off_t size = __atomic_exchange_n (&server_test_file_next_size, -1, __ATOMIC_SEQ_CST);
+	if (size > -1) test_check_int_eq (truncate (server_test_file, size), 0, NULL);
 
-	(void) http_response_send_file_internal (http_receive, HTTP_STATUS_OK, server_test_file, &status);
+	ServerFileEtag next = NULL;
+
+	// a function pointer can not be converted from a void * in ISO C, its bytes are copied
+	void *symbol = dlsym (RTLD_NEXT, "http_etag_from_file");
+	(void) memcpy (&next, &symbol, sizeof (ServerFileEtag));
+
+	return next (status, buffer);
 
 }
 
@@ -1667,7 +1674,6 @@ static void server_test_routes (HttpCerver *http_cerver) {
 	http_cerver_route_register (http_cerver, http_route_create (REQUEST_METHOD_POST, "upload-queue", server_test_queue_handler));
 	http_cerver_route_register (http_cerver, http_route_create (REQUEST_METHOD_POST, "described", server_test_described_handler));
 	http_cerver_route_register (http_cerver, http_route_create (REQUEST_METHOD_GET, "file", server_test_file_handler));
-	http_cerver_route_register (http_cerver, http_route_create (REQUEST_METHOD_GET, "changed", server_test_file_changed_handler));
 	http_cerver_route_register (http_cerver, http_route_create (REQUEST_METHOD_GET, "nothing", server_test_file_nothing_handler));
 	http_cerver_route_register (http_cerver, http_route_create (REQUEST_METHOD_GET, "video", server_test_file_video_handler));
 	http_cerver_route_register (http_cerver, http_route_create (REQUEST_METHOD_GET, "held", server_held_handler));
@@ -3282,28 +3288,34 @@ static void test_server_file_sizes (void) {
 
 #define SERVER_TEST_FILE_CHANGE				100
 
+static void server_test_file_next (const off_t size) {
+
+	__atomic_store_n (&server_test_file_next_size, size, __ATOMIC_SEQ_CST);
+
+}
+
 // a file that is shorter than its status said does not end as if it were whole, and with the threads one that is
 // longer has the bytes that its head says; the connection serves the next request
 static void test_server_file_changed (void) {
 
-	server_test_file_create (SERVER_HELD_SMALL_SIZE - SERVER_TEST_FILE_CHANGE);
+	server_test_file_create (SERVER_HELD_SMALL_SIZE);
 	ServerTest *server = server_test_start (NULL);
 
 	Http2TestClient client;
 	http2_client_connect (&client, server->port);
 
 	Http2TestResponse response;
-	server_test_file_missing = SERVER_TEST_FILE_CHANGE;
-	http2_client_get (&client, 1, "/changed", &response);
+	server_test_file_next (SERVER_HELD_SMALL_SIZE - SERVER_TEST_FILE_CHANGE);
+	http2_client_get (&client, 1, "/file", &response);
 	test_check_true (response.reset);
 	http2_client_response_end (&response);
 
 	if (server_test_handler_type == CERVER_HANDLER_TYPE_THREADS) {
-		server_test_file_missing = -SERVER_TEST_FILE_CHANGE;
-		http2_client_get (&client, 3, "/changed", &response);
+		server_test_file_next (SERVER_HELD_SMALL_SIZE);
+		http2_client_get (&client, 3, "/file", &response);
 		test_check_unsigned_eq (response.status, 200, NULL);
 		test_check_false (response.reset);
-		test_check_unsigned_eq (response.body_size, SERVER_HELD_SMALL_SIZE - (2 * SERVER_TEST_FILE_CHANGE), NULL);
+		test_check_unsigned_eq (response.body_size, SERVER_HELD_SMALL_SIZE - SERVER_TEST_FILE_CHANGE, NULL);
 		http2_client_response_end (&response);
 	}
 

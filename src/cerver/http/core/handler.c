@@ -2362,10 +2362,13 @@ static void http_receive_handle_serve_file (HttpReceive *http_receive) {
 	if (found) {
 		http_receive->served_file = http_receive->request->url->str;
 
-		(void) http_response_send_file_internal (
+		const u8 errors = http_response_send_file_internal (
 			http_receive, HTTP_STATUS_OK,
 			real_filename, &filestatus
 		);
+
+		// nothing was sent, like when the file can not be opened
+		if (errors && !http_receive->responded) (void) http_response_send (server_error, http_receive);
 	}
 
 	else {
