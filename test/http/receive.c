@@ -705,6 +705,18 @@ static void test_receive_upload_handler (
 
 }
 
+// POST /test/print, prints the parts with the two functions
+static void test_receive_print_handler (
+	const HttpReceive *http_receive, const HttpRequest *request
+) {
+
+	http_request_multi_parts_print (request);
+	http_request_multi_parts_files_print (request);
+
+	test_receive_upload_handler (http_receive, request);
+
+}
+
 static unsigned int n_moved_files = 0;
 
 // POST /test/move, moves each file with one of the two functions
@@ -941,6 +953,9 @@ static Cerver *test_receive_cerver_create (void) {
 
 	HttpRoute *move_route = test_receive_child_route (main_route, "move", test_receive_move_handler);
 	http_route_set_modifier (move_route, HTTP_ROUTE_MODIFIER_MULTI_PART);
+
+	HttpRoute *print_route = test_receive_child_route (main_route, "print", test_receive_print_handler);
+	http_route_set_modifier (print_route, HTTP_ROUTE_MODIFIER_MULTI_PART);
 
 	HttpRoute *private_route = test_receive_child_route (main_route, "private", test_receive_upload_handler);
 	http_route_set_auth (private_route, HTTP_ROUTE_AUTH_TYPE_CUSTOM);
@@ -4187,6 +4202,44 @@ static void test_receive_empty_multi_part (Cerver *cerver) {
 	test_receive_expect (test_receive_status_is ("200"));
 	test_receive_expect (observed.n_handled == 1);
 	test_receive_expect (observed.n_parts == 0);
+
+}
+
+static void test_receive_multi_part_body (
+	Cerver *cerver, const char *name, const char *path,
+	const char *content_type, const char *body, const char *status
+) {
+
+	char request[TEST_RECEIVE_BEARER_REQUEST_SIZE];
+	(void) snprintf (
+		request, TEST_RECEIVE_BEARER_REQUEST_SIZE,
+		"POST %s HTTP/1.1\r\nHost: localhost:8080\r\nContent-Type: %s\r\nContent-Length: %zu\r\n\r\n%s",
+		path, content_type, strlen (body), body
+	);
+
+	test_receive_whole_case (cerver, name, request);
+
+	test_receive_expect (test_receive_status_is (status));
+
+}
+
+static const char *part_type = { "multipart/form-data; boundary=part" };
+
+// a file and a value without a name, or with an empty one, that are printed
+static void test_receive_parts_without_name (Cerver *cerver) {
+
+	test_receive_multi_part_body (
+		cerver, "parts without a name", "/test/print", part_type,
+		"--part\r\nContent-Disposition: form-data; filename=\"a.txt\"\r\n\r\ncontent\r\n"
+		"--part\r\nContent-Disposition: form-data; other=\"value\"\r\n\r\nvalue\r\n"
+		"--part\r\nContent-Disposition: form-data; name=\"\"\r\n\r\nvalue\r\n"
+		"--part\r\nContent-Type: text/plain\r\n\r\nvalue\r\n"
+		"--part--\r\n", "200"
+	);
+
+	test_receive_expect (observed.n_handled == 1);
+	test_receive_expect (observed.n_parts == 4);
+	test_receive_expect (test_receive_uploads_count () == 0);
 
 }
 
@@ -8652,6 +8705,7 @@ void http_tests_receive (void) {
 	test_receive_uploads_modes (cerver);
 	test_receive_moved_files (cerver);
 	test_receive_empty_multi_part (cerver);
+	test_receive_parts_without_name (cerver);
 	test_receive_connect (cerver);
 	test_receive_multi_part_modifier (cerver);
 	test_receive_cors_preflight (cerver);
