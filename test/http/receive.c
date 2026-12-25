@@ -93,6 +93,8 @@
 #define TEST_RECEIVE_PRIVATE_FILE			TEST_RECEIVE_PRIVATE_PATH "/report.txt"
 
 #define TEST_RECEIVE_DIRECTORY_MODE			0755
+#define TEST_RECEIVE_MODE_MASK				0777
+#define TEST_RECEIVE_MOVED_PATH				TEST_RECEIVE_ROOT_PATH "/moved"
 
 #define TEST_RECEIVE_ROUTE_TOKENS			(HTTP_TREE_DEFAULT_MAX_PARAMS + 4)
 
@@ -151,6 +153,8 @@ typedef struct TestReceiveFile {
 	char content[TEST_RECEIVE_VALUE_SIZE];
 	char original_filename[TEST_RECEIVE_VALUE_SIZE];
 	char filename[TEST_RECEIVE_VALUE_SIZE];
+	unsigned int mode;
+	unsigned int directory_mode;
 	char saved_filename[TEST_RECEIVE_PATH_SIZE];
 
 } TestReceiveFile;
@@ -228,6 +232,9 @@ typedef struct TestReceiveResult {
 	// the 101 was sent, with the bytes after the request kept for its connection
 	bool upgraded;
 	size_t pending_size;
+
+	// the status of the response that the receive keeps for its log
+	http_status sent_status;
 
 	size_t response_len;
 	char response[TEST_RECEIVE_RESPONSE_SIZE];
@@ -563,6 +570,25 @@ static void test_receive_data_handler (
 
 }
 
+// GET /v2/render/:type, the render methods with a status that is not the default one
+static void test_receive_render_status_handler (
+	const HttpReceive *http_receive, const HttpRequest *request
+) {
+
+	const String *type = http_request_get_param (request, "type");
+
+	if (type && !strcmp (type->str, "text")) {
+		(void) http_response_render_text (http_receive, HTTP_STATUS_ACCEPTED, "text", strlen ("text"));
+	}
+
+	else {
+		(void) http_response_render_json (
+			http_receive, HTTP_STATUS_ACCEPTED, render_json_body, strlen (render_json_body)
+		);
+	}
+
+}
+
 static unsigned int observed_before = 0;
 static unsigned int observed_after = 0;
 
@@ -636,6 +662,16 @@ static void test_receive_observe_file (const MultiPart *multi_part) {
 			file->size = fread (file->content, 1, TEST_RECEIVE_VALUE_SIZE - 1, saved);
 			(void) fclose (saved);
 		}
+
+		struct stat status;
+		if (!stat (file->saved_filename, &status)) file->mode = (unsigned int) status.st_mode & TEST_RECEIVE_MODE_MASK;
+
+		char directory[TEST_RECEIVE_PATH_SIZE] = { 0 };
+		(void) snprintf (directory, TEST_RECEIVE_PATH_SIZE, "%s", file->saved_filename);
+
+		char *name = strrchr (directory, '/');
+		if (name) *name = '\0';
+		if (!stat (directory, &status)) file->directory_mode = (unsigned int) status.st_mode & TEST_RECEIVE_MODE_MASK;
 	}
 
 }
@@ -664,6 +700,32 @@ static void test_receive_upload_handler (
 	observed.min_file_size = http_receive->file_stats->min_file_size;
 	observed.max_file_size = http_receive->file_stats->max_file_size;
 	observed.sum_file_size = http_receive->file_stats->sum_file_size;
+
+	(void) http_response_send (oki_doki, http_receive);
+
+}
+
+static unsigned int n_moved_files = 0;
+
+// POST /test/move, moves each file with one of the two functions
+static void test_receive_move_handler (
+	const HttpReceive *http_receive, const HttpRequest *request
+) {
+
+	if (http_request_multi_parts_iter_start (request)) {
+		MultiPart *multi_part = (MultiPart *) http_request_multi_parts_iter_get_next (request);
+		while (multi_part) {
+			if (http_multi_part_is_file (multi_part)) {
+				const unsigned int failed = n_moved_files ?
+					http_multi_part_move_file_generate_destination (multi_part, "%s-%u", TEST_RECEIVE_MOVED_PATH, n_moved_files) :
+					http_multi_part_move_file (multi_part, TEST_RECEIVE_MOVED_PATH "-0");
+
+				if (!failed && http_multi_part_get_moved_file (multi_part)) n_moved_files += 1;
+			}
+
+			multi_part = (MultiPart *) http_request_multi_parts_iter_get_next (request);
+		}
+	}
 
 	(void) http_response_send (oki_doki, http_receive);
 
@@ -807,6 +869,7 @@ static void test_receive_groups_create (HttpCerver *http_cerver) {
 	test_check_ptr (http_group_patch (v2, "items/:id", test_receive_patch_handler));
 	test_check_ptr (http_group_get (v2, "users/:name", test_receive_named_param_handler));
 	test_check_ptr (http_group_get (v2, "render", test_receive_render_handler));
+	test_check_ptr (http_group_get (v2, "render/:type", test_receive_render_status_handler));
 
 	HttpEndpoint *forbidden = http_group_post (v2, "items/:id", test_receive_echo_handler);
 	test_check_unsigned_eq (http_endpoint_add_before (forbidden, test_receive_forbid_before), 0, NULL);
@@ -868,6 +931,9 @@ static Cerver *test_receive_cerver_create (void) {
 
 	HttpRoute *upload_route = test_receive_child_route (main_route, "upload", test_receive_upload_handler);
 	http_route_set_modifier (upload_route, HTTP_ROUTE_MODIFIER_MULTI_PART);
+
+	HttpRoute *move_route = test_receive_child_route (main_route, "move", test_receive_move_handler);
+	http_route_set_modifier (move_route, HTTP_ROUTE_MODIFIER_MULTI_PART);
 
 	HttpRoute *private_route = test_receive_child_route (main_route, "private", test_receive_upload_handler);
 	http_route_set_auth (private_route, HTTP_ROUTE_AUTH_TYPE_CUSTOM);
@@ -1139,6 +1205,7 @@ static void test_receive_feed (
 	result.framed = http_receive->framed;
 	result.upgraded = http_receive->upgraded;
 	result.pending_size = http_receive->web_socket ? http_receive->web_socket->pending_size : 0;
+	result.sent_status = http_receive->status;
 
 	// a request that was not completed is closed like the receive loop does
 	if (connection->socket->sock_fd != -1) connection_end (connection);
@@ -3936,6 +4003,23 @@ static void test_receive_escaped_separators (Cerver *cerver) {
 
 }
 
+static void test_receive_multi_part_to (Cerver *cerver, const char *path) {
+
+	const char *body = strstr (multipart_request, "\r\n\r\n") + strlen ("\r\n\r\n");
+
+	char request[TEST_RECEIVE_VALUE_SIZE] = { 0 };
+	(void) snprintf (
+		request, TEST_RECEIVE_VALUE_SIZE,
+		"POST %s HTTP/1.1\r\nHost: localhost:8080\r\n"
+		"Content-Type: multipart/form-data; boundary=----CerverBoundary7MA4YWxk\r\n"
+		"Content-Length: %zu\r\n\r\n%s",
+		path, strlen (body), body
+	);
+
+	test_receive_whole_case (cerver, path, request);
+
+}
+
 // the type of a form has no case and it can have parameters (#296)
 static void test_receive_form_content_types (Cerver *cerver) {
 
@@ -3986,6 +4070,118 @@ static void test_receive_form_content_types (Cerver *cerver) {
 
 	test_receive_expect (test_receive_status_is ("200"));
 	test_receive_expect (observed.n_files == 2);
+
+}
+
+// the receive keeps the status of a rendered response, its log had a 0 (#294)
+static void test_receive_render_status (Cerver *cerver) {
+
+	static const char *render_requests[] = {
+		"GET /v2/render/text HTTP/1.1\r\nHost: localhost:8080\r\n\r\n",
+		"GET /v2/render/json HTTP/1.1\r\nHost: localhost:8080\r\n\r\n"
+	};
+
+	for (size_t i = 0; i < (sizeof (render_requests) / sizeof (const char *)); i++) {
+		test_receive_whole_case (cerver, render_requests[i], render_requests[i]);
+		test_receive_expect (test_receive_status_is ("202"));
+		test_receive_expect (result.sent_status == HTTP_STATUS_ACCEPTED);
+	}
+
+}
+
+// the modes of the files and the directories of the uploads are the ones that were set (#326)
+static void test_receive_uploads_modes (Cerver *cerver) {
+
+	HttpCerver *http_cerver = (HttpCerver *) cerver->cerver_data;
+
+	const unsigned int file_mode = 0640;
+	const unsigned int dir_mode = 0750;
+
+	http_cerver_set_uploads_file_mode (http_cerver, file_mode);
+	http_cerver_set_uploads_dir_mode (http_cerver, dir_mode);
+	http_cerver_set_uploads_dirname_generator (http_cerver, test_receive_counting_dirname_generator);
+
+	test_receive_whole_case (cerver, "the modes of the uploads", multipart_request);
+
+	http_cerver_set_uploads_dirname_generator (http_cerver, NULL);
+	http_cerver_set_uploads_file_mode (http_cerver, HTTP_CERVER_DEFAULT_UPLOADS_FILE_MODE);
+	http_cerver_set_uploads_dir_mode (http_cerver, HTTP_CERVER_DEFAULT_UPLOADS_DIR_MODE);
+
+	test_receive_expect (test_receive_status_is ("200"));
+	test_receive_expect (observed.n_files == 2);
+	test_receive_expect (observed.files[0].mode == file_mode);
+	test_receive_expect (observed.files[1].mode == file_mode);
+	test_receive_expect (observed.files[0].directory_mode == dir_mode);
+
+}
+
+static void test_receive_check_moved (const unsigned int number, const char *expected) {
+
+	char path[TEST_RECEIVE_PATH_SIZE] = { 0 };
+	(void) snprintf (path, TEST_RECEIVE_PATH_SIZE, "%s-%u", TEST_RECEIVE_MOVED_PATH, number);
+
+	char content[TEST_RECEIVE_PATH_SIZE] = { 0 };
+	FILE *moved = fopen (path, "rb");
+	test_receive_expect (moved != NULL);
+	(void) fread (content, 1, TEST_RECEIVE_PATH_SIZE - 1, moved);
+	(void) fclose (moved);
+
+	test_receive_expect (!strcmp (content, expected));
+
+	(void) unlink (path);
+
+}
+
+// a file that its handler moved is kept when the uploads of the request are deleted (#340)
+static void test_receive_moved_files (Cerver *cerver) {
+
+	n_moved_files = 0;
+	test_receive_multi_part_to (cerver, "/test/move");
+
+	test_receive_expect (test_receive_status_is ("200"));
+	test_receive_expect (n_moved_files == 2);
+	test_receive_expect (test_receive_uploads_count () == 0);
+
+	test_receive_check_moved (0, multipart_first_file);
+	test_receive_check_moved (1, multipart_second_file);
+
+}
+
+// a multi-part request without its content is handled without parts, it ended the process (#120)
+static void test_receive_empty_multi_part (Cerver *cerver) {
+
+	test_receive_whole_case (
+		cerver, "a multi-part request without content",
+		"POST /test/upload HTTP/1.1\r\nHost: localhost:8080\r\n"
+		"Content-Type: multipart/form-data; boundary=empty\r\nContent-Length: 0\r\n\r\n"
+	);
+
+	test_receive_expect (test_receive_status_is ("200"));
+	test_receive_expect (observed.n_handled == 1);
+	test_receive_expect (observed.n_parts == 0);
+
+	test_receive_whole_case (
+		cerver, "a multi-part request without its length",
+		"POST /test/upload HTTP/1.1\r\nHost: localhost:8080\r\n"
+		"Content-Type: multipart/form-data; boundary=empty\r\n\r\n"
+	);
+
+	test_receive_expect (test_receive_status_is ("200"));
+	test_receive_expect (observed.n_handled == 1);
+	test_receive_expect (observed.n_parts == 0);
+
+}
+
+// the target of a CONNECT is not a path, so it is answered by the catch all route (#341)
+static void test_receive_connect (Cerver *cerver) {
+
+	test_receive_whole_case (
+		cerver, "a CONNECT", "CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n"
+	);
+
+	test_receive_expect (test_receive_status_is ("200"));
+	test_receive_expect (observed.n_handled == 0);
+	test_receive_expect (strstr (result.response, catch_all_message) != NULL);
 
 }
 
@@ -8382,6 +8578,11 @@ void http_tests_receive (void) {
 	test_receive_targets (cerver);
 	test_receive_escaped_separators (cerver);
 	test_receive_form_content_types (cerver);
+	test_receive_render_status (cerver);
+	test_receive_uploads_modes (cerver);
+	test_receive_moved_files (cerver);
+	test_receive_empty_multi_part (cerver);
+	test_receive_connect (cerver);
 	test_receive_cors_preflight (cerver);
 
 	test_receive_parser_methods (cerver);
