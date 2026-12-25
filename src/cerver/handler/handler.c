@@ -1657,7 +1657,7 @@ static inline void cerver_receive_create_normal (
 		}
 	}
 
-	// for what ever reason we have a rogue connection
+	// its connection was removed by another thread, the fd is not of this one anymore
 	else {
 		// #ifdef CERVER_DEBUG
 		cerver_log_error (
@@ -1672,8 +1672,6 @@ static inline void cerver_receive_create_normal (
 		// try to remove the sock fd from the cerver's map
 		const void *key = &sock_fd;
 		htab_remove (cerver->client_sock_fd_map, key, sizeof (i32));
-
-		close (sock_fd);        // just close the socket
 	}
 
 }
@@ -1688,7 +1686,7 @@ static inline void cerver_receive_create_on_hold (
 		cr->socket = socket_reference (cr->connection->socket);
 	}
 
-	// for what ever reason we have a rogue connection
+	// its connection was removed by another thread, the fd is not of this one anymore
 	else {
 		// #ifdef CERVER_DEBUG
 		cerver_log_error (
@@ -1699,8 +1697,6 @@ static inline void cerver_receive_create_on_hold (
 
 		// remove the sock fd from the cerver's on hold poll array
 		on_hold_poll_unregister_sock_fd (cerver, sock_fd);
-
-		close (sock_fd);        // just close the socket
 	}
 
 }
@@ -1719,7 +1715,7 @@ static inline void cerver_receive_create_admin (
 		}
 	}
 
-	// for what ever reason we have a rogue connection
+	// its connection was removed by another thread, the fd is not of this one anymore
 	else {
 		// #ifdef ADMIN_DEBUG
 		cerver_log_error (
@@ -1730,8 +1726,6 @@ static inline void cerver_receive_create_admin (
 
 		// remove the sock fd from the cerver's admin poll array
 		admin_cerver_poll_unregister_sock_fd (cerver->admin, sock_fd);
-
-		close (sock_fd);        // just close the socket
 	}
 
 }
@@ -1872,7 +1866,12 @@ static inline void cerver_receive_success_receive_handle (
 		receive_handle->state = RECEIVE_HANDLE_STATE_NORMAL;
 	}
 
+	// the one that authenticates gives the connection to another thread, so it is never closed by its methods
+	const Connection *previous = connection_receiving_start (
+		(cr->type == RECEIVE_TYPE_ON_HOLD) ? NULL : cr->connection
+	);
 	cr->cerver->handle_received_buffer (receive_handle);
+	connection_receiving_end (previous);
 
 }
 
@@ -2441,7 +2440,9 @@ static inline u8 cerver_receive_http_actual (
 
 			*total_received += rc;
 
+			const Connection *previous = connection_receiving_start (cr->connection);
 			http_receive->handler (http_receive, rc, buffer);
+			connection_receiving_end (previous);
 
 			retval = 0;
 		} break;
@@ -2959,7 +2960,12 @@ static Connection *cerver_connection_create (
 
 	connection_set_send_timeout (connection, cerver->send_timeout);
 
-	if (connection) connection->listener = listener_id;
+	if (connection) {
+		connection->listener = listener_id;
+
+		// before any other thread or method of the application can get it
+		connection->received = (cerver->handler_type != CERVER_HANDLER_TYPE_NONE);
+	}
 
 	return connection;
 

@@ -106,6 +106,7 @@ Connection *connection_new (void) {
 		connection->end_deferred = false;
 		connection->delete_deferred = false;
 		connection->shut_down = false;
+		connection->received = false;
 
 		connection->auth_tries = CONNECTION_DEFAULT_MAX_AUTH_TRIES;
 		connection->bad_packets = 0;
@@ -233,8 +234,10 @@ void connection_delete (void *connection_ptr) {
 	if (connection_ptr && connection_delete_wait_update ((Connection *) connection_ptr)) {
 		Connection *connection = (Connection *) connection_ptr;
 
-		// connection_end () closes the socket, so it must run before deleting it
-		if (connection_is_active (connection)) connection_end (connection);
+		connection_receiving_deleted (connection);
+
+		// connection_close () closes the socket, so it must run before deleting it
+		if (connection_is_active (connection)) connection_close (connection);
 
 		// a packet that was only partially received
 		receive_handle_end (&connection->receive_handle);
