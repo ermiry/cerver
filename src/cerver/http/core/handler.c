@@ -1986,6 +1986,13 @@ int http_receive_headers_authorize (HttpReceive *http_receive) {
 			return http_receive_reject (http_receive, forbidden_error, HTTP_RECEIVE_STATUS_REJECTED);
 		}
 
+		// the preflight of an admin route has no credentials: it is not authenticated, and its body is never saved
+		if (http_cerver_admin_is_preflight (http_receive)) {
+			http_receive_parser_settings (http_receive)->on_body = http_receive_handle_body_discard;
+
+			return http_receive_parser_result (http_receive_handle_expect_continue (http_receive));
+		}
+
 		// the authentication handler can use the request's endpoint
 		if (!endpoint->resolved.authentication_with_body && !http_receive_headers_authenticate (http_receive, endpoint)) {
 			return HTTP_RECEIVE_PARSER_STOP;
@@ -2392,6 +2399,7 @@ static void http_receive_handle_route (HttpReceive *http_receive) {
 
 	if (
 		endpoint->resolved.authentication_with_body
+		&& !http_cerver_admin_is_preflight (http_receive)
 		&& !http_receive_handle_authenticate (
 			http_receive->http_cerver, http_receive, &endpoint->resolved, http_receive->request
 		)

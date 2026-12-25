@@ -437,6 +437,32 @@ CERVER_PRIVATE unsigned int http_custom_header_set_value (
 );
 
 /**
+ * @internal
+ * @brief Checks if a request is the CORS preflight of an admin route from an allowed origin.
+ *
+ * It is answered without authentication, because a browser sends no credentials in it, and its body is not used.
+ *
+ * @param[in] http_receive the receive, with its endpoint and its headers
+ * @return true for a preflight, with the admin CORS headers enabled, from the admin origin or, without it, from one
+ * of the whitelist
+ */
+CERVER_PRIVATE bool http_cerver_admin_is_preflight (
+	const struct _HttpReceive *http_receive
+);
+
+/**
+ * @internal
+ * @brief Checks if an origin is in the whitelist of the cerver.
+ *
+ * @param[in] http_cerver the HttpCerver
+ * @param[in] origin the origin of a request
+ * @return true when it is
+ */
+CERVER_PRIVATE bool http_response_origin_is_whitelisted (
+	const struct _HttpCerver *http_cerver, const String *origin
+);
+
+/**
  * @brief Takes a route that has a path.
  *
  * @param[in,out] args the ones of the visit

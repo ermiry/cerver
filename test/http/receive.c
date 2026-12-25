@@ -8872,6 +8872,195 @@ static void test_receive_reset (Cerver *cerver) {
 
 }
 
+// a literal, so the compiler checks its arguments
+#define TEST_RECEIVE_ADMIN_REQUEST_FORMAT		\
+	"%s /api/cerver/stats HTTP/1.1\r\n"			\
+	"Host: localhost:8080\r\n"					\
+	"%s"										\
+	"\r\n"
+
+#define TEST_RECEIVE_ADMIN_PREFLIGHT_METHOD		"Access-Control-Request-Method: GET\r\n"
+#define TEST_RECEIVE_ADMIN_PREFLIGHT_HEADERS	"Access-Control-Request-Headers: authorization\r\n"
+#define TEST_RECEIVE_ADMIN_ORIGIN				"http://admin.com"
+
+static const char *admin_allowed_origin_header = { "Origin: " TEST_RECEIVE_ALLOWED_ORIGIN "\r\n" };
+static const char *admin_other_origin_header = { "Origin: http://other.com\r\n" };
+static const char *admin_origin_header = { "Origin: " TEST_RECEIVE_ADMIN_ORIGIN "\r\n" };
+
+// the admin routes as children of a route or as endpoints of a group that takes multi-part requests
+static Cerver *test_receive_admin_preflight_cerver_create (const HttpRouteAuthType auth_type, const bool groups) {
+
+	Cerver *cerver = cerver_create (CERVER_TYPE_WEB, "test-receive-preflight", 8080, PROTOCOL_TCP, false, 2);
+	test_check_ptr (cerver);
+
+	HttpCerver *http_cerver = (HttpCerver *) cerver->cerver_data;
+
+	http_cerver_enable_admin_routes (http_cerver, true);
+	http_cerver_enable_admin_head_handlers (http_cerver, true);
+	http_cerver_enable_admin_options_handlers (http_cerver, true);
+	http_cerver_enable_admin_cors_headers (http_cerver, true);
+	http_cerver_enable_admin_routes_authentication (http_cerver, auth_type);
+	http_cerver_admin_routes_set_authentication_handler (http_cerver, test_receive_authentication_handler);
+	test_check_unsigned_eq (http_cerver_add_origin_to_whitelist (http_cerver, TEST_RECEIVE_ALLOWED_ORIGIN), 0, NULL);
+
+	http_cerver_set_uploads_path (http_cerver, TEST_RECEIVE_UPLOADS_PATH);
+	http_cerver_set_default_uploads_filename_generator (http_cerver);
+
+	http_cerver_auth_set_jwt_algorithm (http_cerver, JWT_ALG_RS256);
+	http_cerver_auth_set_jwt_priv_key_filename (http_cerver, private_key);
+	http_cerver_auth_set_jwt_pub_key_filename (http_cerver, public_key);
+
+	if (groups) {
+		HttpGroup *api = http_cerver_group_create (http_cerver, "api");
+		http_group_set_modifier (api, HTTP_ROUTE_MODIFIER_MULTI_PART);
+		test_check_ptr (http_group_get (api, "echo", test_receive_echo_handler));
+	}
+
+	else {
+		http_cerver_route_register (
+			http_cerver, http_route_create (REQUEST_METHOD_GET, "api", test_receive_echo_handler)
+		);
+	}
+
+	test_check_unsigned_eq (http_cerver_init (http_cerver), 0, NULL);
+
+	return cerver;
+
+}
+
+static void test_receive_admin_case (
+	Cerver *cerver, const char *name, const char *method,
+	const char *origin, const char *headers, const char *status
+) {
+
+	char all_headers[TEST_RECEIVE_BEARER_REQUEST_SIZE >> 1];
+	(void) snprintf (all_headers, sizeof (all_headers), "%s%s", origin, headers);
+
+	char request[TEST_RECEIVE_BEARER_REQUEST_SIZE];
+	(void) snprintf (request, TEST_RECEIVE_BEARER_REQUEST_SIZE, TEST_RECEIVE_ADMIN_REQUEST_FORMAT, method, all_headers);
+
+	test_receive_whole_case (cerver, name, request);
+
+	test_receive_expect (test_receive_status_is (status));
+
+}
+
+// only the headers of CORS, without the authentication and without a body
+static void test_receive_admin_preflight_answered (const char *origin) {
+
+	char header[TEST_RECEIVE_PATH_SIZE];
+	(void) snprintf (header, sizeof (header), "Access-Control-Allow-Origin: %s\r\n", origin);
+
+	test_receive_expect (observed.n_authentications == 0);
+	test_receive_expect (test_receive_has_header (header));
+	test_receive_expect (test_receive_has_header ("Access-Control-Allow-Methods: GET, HEAD, OPTIONS\r\n"));
+	test_receive_expect (test_receive_has_header ("Access-Control-Allow-Headers: authorization\r\n"));
+
+	const char *end = strstr (result.response, "\r\n\r\n");
+	test_receive_expect (end && !strcmp (end, "\r\n\r\n"));
+
+}
+
+// the body of a preflight is never saved, although its group takes the files of a multi-part request
+static void test_receive_admin_preflight_body (Cerver *cerver) {
+
+	static const char *body = {
+		"--preflight\r\n"
+		"Content-Disposition: form-data; name=\"file\"; filename=\"photo.jpg\"\r\n"
+		"\r\n"
+		"content\r\n"
+		"--preflight--\r\n"
+	};
+
+	char request[TEST_RECEIVE_BEARER_REQUEST_SIZE];
+	(void) snprintf (
+		request, TEST_RECEIVE_BEARER_REQUEST_SIZE,
+		"OPTIONS /api/cerver/stats HTTP/1.1\r\nHost: localhost:8080\r\n%s%s%s"
+		"Content-Type: multipart/form-data; boundary=preflight\r\nContent-Length: %zu\r\n\r\n%s",
+		admin_allowed_origin_header, TEST_RECEIVE_ADMIN_PREFLIGHT_METHOD, TEST_RECEIVE_ADMIN_PREFLIGHT_HEADERS,
+		strlen (body), body
+	);
+
+	const unsigned int uploads = test_receive_uploads_count ();
+
+	test_receive_whole_case (cerver, "an admin preflight with a file", request);
+
+	test_receive_expect (test_receive_status_is ("204"));
+	test_receive_admin_preflight_answered (TEST_RECEIVE_ALLOWED_ORIGIN);
+	test_receive_expect (test_receive_uploads_count () == uploads);
+
+}
+
+static void test_receive_admin_preflight_auth (const HttpRouteAuthType auth_type, const bool groups) {
+
+	static const char *preflight = { TEST_RECEIVE_ADMIN_PREFLIGHT_METHOD TEST_RECEIVE_ADMIN_PREFLIGHT_HEADERS };
+
+	Cerver *cerver = test_receive_admin_preflight_cerver_create (auth_type, groups);
+	HttpCerver *http_cerver = (HttpCerver *) cerver->cerver_data;
+
+	char bearer[HTTP_JWT_BEARER_SIZE];
+	test_receive_bearer_token (http_cerver, time (NULL) + TEST_RECEIVE_JWT_VALID_SECONDS, bearer);
+
+	char authorization[HTTP_JWT_BEARER_SIZE + TEST_RECEIVE_PATH_SIZE];
+	(void) snprintf (
+		authorization, sizeof (authorization), "Authorization: %s\r\n",
+		(auth_type == HTTP_ROUTE_AUTH_TYPE_BEARER) ? bearer : valid_authorization
+	);
+
+	test_receive_admin_case (cerver, "an admin preflight", "OPTIONS", admin_allowed_origin_header, preflight, "204");
+	test_receive_admin_preflight_answered (TEST_RECEIVE_ALLOWED_ORIGIN);
+
+	test_receive_admin_preflight_body (cerver);
+
+	test_receive_admin_case (cerver, "an admin preflight of another origin", "OPTIONS", admin_other_origin_header, preflight, "401");
+	test_receive_expect (!test_receive_has_header ("Access-Control-Allow-Origin"));
+
+	test_receive_admin_case (cerver, "an admin preflight without an origin", "OPTIONS", "", preflight, "401");
+	test_receive_expect (!test_receive_has_header ("Access-Control-Allow-Origin"));
+
+	// an OPTIONS that does not ask for a method is not a preflight
+	test_receive_admin_case (cerver, "an admin OPTIONS", "OPTIONS", admin_allowed_origin_header, "", "401");
+	test_receive_admin_case (
+		cerver, "an admin OPTIONS with its token", "OPTIONS", admin_allowed_origin_header, authorization, "204"
+	);
+
+	// the other methods always need the token, also with the headers of a preflight
+	test_receive_admin_case (cerver, "an admin GET", "GET", admin_allowed_origin_header, "", "401");
+	test_receive_admin_case (cerver, "an admin GET like a preflight", "GET", admin_allowed_origin_header, preflight, "401");
+	test_receive_admin_case (cerver, "an admin HEAD like a preflight", "HEAD", admin_allowed_origin_header, preflight, "401");
+	test_receive_admin_case (
+		cerver, "an admin GET with its token", "GET", admin_allowed_origin_header, authorization, "200"
+	);
+
+	// the origin of the admin routes is the only one that they allow
+	http_cerver_admin_set_origin (http_cerver, TEST_RECEIVE_ADMIN_ORIGIN);
+	test_receive_admin_case (cerver, "an admin preflight of the admin origin", "OPTIONS", admin_origin_header, preflight, "204");
+	test_receive_admin_preflight_answered (TEST_RECEIVE_ADMIN_ORIGIN);
+	test_receive_admin_case (
+		cerver, "an admin preflight of an origin that is not the admin one", "OPTIONS", admin_allowed_origin_header, preflight, "401"
+	);
+
+	http_cerver_admin_set_origin (http_cerver, "*");
+	test_receive_admin_case (cerver, "an admin preflight of any origin", "OPTIONS", admin_other_origin_header, preflight, "204");
+	test_receive_admin_preflight_answered ("*");
+
+	http_cerver_enable_admin_cors_headers (http_cerver, false);
+	test_receive_admin_case (cerver, "an admin preflight without CORS", "OPTIONS", admin_origin_header, preflight, "401");
+
+	(void) cerver_teardown (cerver);
+
+}
+
+// a browser sends no credentials in a preflight (#345)
+static void test_receive_admin_preflight (void) {
+
+	test_receive_admin_preflight_auth (HTTP_ROUTE_AUTH_TYPE_BEARER, false);
+	test_receive_admin_preflight_auth (HTTP_ROUTE_AUTH_TYPE_BEARER, true);
+	test_receive_admin_preflight_auth (HTTP_ROUTE_AUTH_TYPE_CUSTOM, false);
+	test_receive_admin_preflight_auth (HTTP_ROUTE_AUTH_TYPE_CUSTOM, true);
+
+}
+
 #pragma endregion
 
 #pragma region listeners
@@ -9212,6 +9401,8 @@ void http_tests_receive (void) {
 	test_receive_static_bearer_authentication ();
 	test_receive_route_files ();
 	test_receive_sent_files ();
+
+	test_receive_admin_preflight ();
 
 	test_receive_listeners ();
 
