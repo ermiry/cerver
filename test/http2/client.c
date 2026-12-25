@@ -5,6 +5,8 @@
 #include <string.h>
 
 #include <poll.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -27,6 +29,9 @@
 #define HTTP2_TEST_CLIENT_GROWTH						2
 
 #define HTTP2_TEST_CLIENT_MILLISECONDS_PER_SECOND		1000.0
+
+// the steps that a server of the thread of the test takes at most before the client looks at its time
+#define HTTP2_TEST_CLIENT_STEPS						(1 << 5)
 
 // the pseudo-headers that every request sends before its extra fields
 #define HTTP2_TEST_CLIENT_PSEUDO_HEADERS				4
@@ -67,10 +72,24 @@ static ssize_t http2_client_receive (const Http2TestClient *client, u8 *buffer, 
 
 }
 
+// true once the server of the thread of the test sent something
+static bool http2_client_step (const Http2TestClient *client) {
+
+	bool readable = http2_client_readable (client, 0);
+	for (unsigned int steps = 0; !readable && (steps < HTTP2_TEST_CLIENT_STEPS); steps++) {
+		client->step ();
+
+		readable = http2_client_readable (client, 0);
+	}
+
+	return readable;
+
+}
+
 // reads once, waiting up to timeout milliseconds
 static void http2_client_read_once (Http2TestClient *client, const int timeout) {
 
-	if (http2_client_readable (client, timeout)) {
+	if (client->step ? http2_client_step (client) : http2_client_readable (client, timeout)) {
 		if ((client->size - client->used) < HTTP2_TEST_CLIENT_READ_SIZE) {
 			client->size *= HTTP2_TEST_CLIENT_GROWTH;
 			client->buffer = (u8 *) realloc (client->buffer, client->size);
@@ -112,6 +131,21 @@ void http2_client_open (Http2TestClient *client, const u16 port) {
 	(void) memset (client, 0, sizeof (Http2TestClient));
 
 	client->fd = raw_connect (port);
+
+	// its small frames leave at once, like the ones of every client: none waits for the answer of the one before
+	const int nodelay = 1;
+	test_check_int_eq (setsockopt (client->fd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof (nodelay)), 0, NULL);
+
+	http2_client_init (client);
+
+}
+
+void http2_client_adopt (Http2TestClient *client, const int fd, void (*step) (void)) {
+
+	(void) memset (client, 0, sizeof (Http2TestClient));
+
+	client->fd = fd;
+	client->step = step;
 
 	http2_client_init (client);
 

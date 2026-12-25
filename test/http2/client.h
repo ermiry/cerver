@@ -11,8 +11,8 @@
 
 #include "../test.h"
 
-// milliseconds that the client waits for a frame that must arrive
-#define HTTP2_TEST_CLIENT_TIMEOUT						(1 << 13)
+// milliseconds that the client waits for a frame that must arrive, with the scale of the run
+#define HTTP2_TEST_CLIENT_TIMEOUT						(test_milliseconds (1 << 13))
 
 // milliseconds without frames that show that nothing else is coming, with the scale of the run
 #define HTTP2_TEST_CLIENT_QUIET						(test_milliseconds (1 << 8))
@@ -83,6 +83,9 @@ typedef struct Http2TestClient {
 
 	int fd;
 
+	// the server runs in the thread of the test: the client asks it for steps while it has nothing to read
+	void (*step) (void);
+
 	u8 *buffer;
 	size_t used;
 	size_t size;
@@ -132,6 +135,9 @@ typedef struct Http2TestClient {
 
 // connects to the cerver over TCP, nothing is sent
 extern void http2_client_open (Http2TestClient *client, const u16 port);
+
+// the client of a server that runs in the thread of the test, with the socket that is already connected to it
+extern void http2_client_adopt (Http2TestClient *client, const int fd, void (*step) (void));
 
 extern void http2_client_close (Http2TestClient *client);
 
