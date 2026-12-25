@@ -1023,6 +1023,22 @@ void game_connection_end (Cerver *cerver, Client *client, Connection *connection
 
 }
 
+// nobody received from the connection: the player stays while its client has another one
+void game_connection_reject (Cerver *cerver, Client *client, Connection *connection) {
+
+	if (game_cerver_of (cerver) && client && connection) {
+		game_cerver_lock (cerver);
+
+		connection->leaving = true;
+		const bool ending = player_client_is_ending (client);
+
+		game_cerver_unlock (cerver);
+
+		if (ending) game_connection_end (cerver, client, connection);
+	}
+
+}
+
 static Lobby *game_lobby_of_client (const Cerver *cerver, const GameCerver *game, const Client *client) {
 
 	Lobby *found = NULL;
@@ -1041,18 +1057,29 @@ static Lobby *game_lobby_of_client (const Cerver *cerver, const GameCerver *game
 }
 
 // without the connection that joined, that is of the application
-void game_client_end (Cerver *cerver, const Client *client) {
+bool game_client_leave (Cerver *cerver, const Client *client) {
+
+	bool found = false;
 
 	const GameCerver *game = game_cerver_of (cerver);
 	if (game) {
 		Lobby *lobby = game_lobby_of_client (cerver, game, client);
-		while (lobby) {
+		if (lobby) {
 			game_lobby_client_leave (cerver, client, lobby);
-			lobby = game_lobby_of_client (cerver, game, client);
+			found = true;
 		}
 
 		lobby_ending_client_end (cerver, client);
 	}
+
+	return found;
+
+}
+
+// the client is marked as ending, so its player can not join again
+void game_client_end (Cerver *cerver, const Client *client) {
+
+	while (game_client_leave (cerver, client));
 
 }
 

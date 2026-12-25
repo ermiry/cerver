@@ -449,7 +449,7 @@ static CerverAuthError auth_client_start (
 		// one that nobody receives from is removed here
 		if (cerver_handler_register_connection (cerver, client, connection)) {
 			// the action of an event could join its client to a lobby
-			game_connection_end (cerver, client, connection);
+			game_connection_reject (cerver, client, connection);
 
 			(void) client_remove_connection (cerver, client, connection);
 
@@ -458,7 +458,7 @@ static CerverAuthError auth_client_start (
 	}
 
 	else {
-		if (has) client_remove_closed_connection (cerver, client, connection, socket, sock_fd);
+		if (has) client_remove_closed_connection (cerver, client, connection, socket, sock_fd, false);
 
 		error = CERVER_AUTH_ERROR_DROPPED;
 	}
