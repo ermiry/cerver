@@ -858,3 +858,611 @@ void tls_blocking_close (TlsBlocking *blocking) {
 }
 
 #pragma endregion
+
+#pragma region handshakes
+
+// a connection in its handshake, in the table of a thread
+typedef struct TlsHandshake {
+
+	Cerver *cerver;
+	// its socket has the TLS
+	Connection *connection;
+	// when its handshake is given up, in the monotonic clock
+	struct timespec deadline;
+	// when it entered, to find the oldest one
+	u64 order;
+	// the peer sent at least a byte
+	bool received;
+
+} TlsHandshake;
+
+// a connection whose handshake ended, for a thread of the thpool that registers it
+typedef struct TlsHandshakeWork {
+
+	Cerver *cerver;
+	Connection *connection;
+
+} TlsHandshakeWork;
+
+// a thread of handshakes: the only owner of its slots; the accept only writes incoming, with the mutex
+typedef struct TlsHandshakesThread {
+
+	struct TlsHandshakes *handshakes;
+	unsigned int number;
+
+	pthread_t thread;
+	bool running;
+
+	// the eventfd that tells about a new connection or about the end, -1 once it was closed
+	int wake_fd;
+
+	// guards incoming, its count and stopping
+	pthread_mutex_t mutex;
+	TlsHandshake incoming[TLS_HANDSHAKES_INCOMING];
+	unsigned int incoming_count;
+	bool stopping;
+
+	// what the thread took of incoming, so it works on it without the mutex
+	TlsHandshake taken[TLS_HANDSHAKES_INCOMING];
+
+	TlsHandshake slots[TLS_HANDSHAKES_MAX];
+	// the eventfd first, then the socket of each slot in its order
+	struct pollfd fds[TLS_HANDSHAKES_MAX + 1];
+	unsigned int count;
+	u64 order;
+
+} TlsHandshakesThread;
+
+// CerverTls.handshakes
+typedef struct TlsHandshakes {
+
+	Cerver *cerver;
+	CerverTls *tls;
+
+	TlsHandshakesThread *threads;
+	unsigned int n_threads;
+	// the thread of the next connection, in turns; with __atomic
+	unsigned int next;
+
+	// the thpool "tls"
+	Thpool *registers;
+
+} TlsHandshakes;
+
+// the place of the eventfd of a thread in its fds
+#define TLS_HANDSHAKES_WAKE					0
+
+// a poll () without a deadline to wait for
+#define TLS_HANDSHAKES_WAIT_FOREVER			(-1)
+
+static const u64 tls_handshakes_wake_value = 1;
+
+static void tls_handshakes_thread_wake (const TlsHandshakesThread *thread) {
+
+	if (thread->wake_fd >= 0) {
+		(void) !write (thread->wake_fd, &tls_handshakes_wake_value, sizeof (tls_handshakes_wake_value));
+	}
+
+}
+
+static TlsBlocking *tls_handshake_blocking (const TlsHandshake *handshake) {
+
+	return handshake->connection->socket->tls;
+
+}
+
+// a handshake that its owner gives up: its reason is counted and its connection ends
+static void tls_handshake_drop (const TlsHandshake *handshake, const TlsFailure failure) {
+
+	TlsBlocking *blocking = tls_handshake_blocking (handshake);
+
+	tls_blocking_handshake_fail (blocking, failure);
+
+	// a handshake that had ended, with its last bytes still to be sent, has no failure to count
+	if (tls_blocking_failure (blocking) == TLS_FAILURE_NONE) {
+		cerver_tls_reject (cerver_connection_tls (handshake->cerver, handshake->connection));
+	}
+
+	connection_drop (handshake->cerver, handshake->connection);
+
+}
+
+// takes a slot out of the table: the last one takes its place, with its fd
+static void tls_handshakes_thread_remove (TlsHandshakesThread *thread, const unsigned int index) {
+
+	const unsigned int last = thread->count - 1;
+
+	thread->slots[index] = thread->slots[last];
+	thread->fds[index + 1] = thread->fds[last + 1];
+
+	thread->count = last;
+
+}
+
+static void tls_handshakes_thread_insert (TlsHandshakesThread *thread, const TlsHandshake *handshake) {
+
+	const unsigned int index = thread->count;
+
+	thread->slots[index] = *handshake;
+	thread->slots[index].order = thread->order++;
+	thread->slots[index].received = false;
+
+	thread->fds[index + 1].fd = handshake->connection->socket->sock_fd;
+	thread->fds[index + 1].events = POLLIN;
+	thread->fds[index + 1].revents = 0;
+
+	thread->count = index + 1;
+
+}
+
+// the oldest handshake whose peer has not sent a byte: the one that a full table gives up
+// returns its place, the count of the table when every peer sent something
+static unsigned int tls_handshakes_thread_idle (const TlsHandshakesThread *thread) {
+
+	unsigned int idle = thread->count;
+
+	for (unsigned int index = 0; index < thread->count; index++) {
+		if (
+			!thread->slots[index].received
+			&& ((idle == thread->count) || (thread->slots[index].order < thread->slots[idle].order))
+		) {
+			idle = index;
+		}
+	}
+
+	return idle;
+
+}
+
+// a connection that the accept left enters the table; when it is full, the oldest one that sent nothing leaves
+// for it, and when every one sent something the new one is closed
+static void tls_handshakes_thread_enter (TlsHandshakesThread *thread, const TlsHandshake *handshake) {
+
+	if (thread->count == TLS_HANDSHAKES_MAX) {
+		const unsigned int idle = tls_handshakes_thread_idle (thread);
+		if (idle < thread->count) {
+			tls_handshake_drop (&thread->slots[idle], TLS_FAILURE_TIMEOUT);
+			tls_handshakes_thread_remove (thread, idle);
+		}
+	}
+
+	if (thread->count < TLS_HANDSHAKES_MAX) {
+		tls_handshakes_thread_insert (thread, handshake);
+	}
+
+	else {
+		tls_handshake_drop (handshake, TLS_FAILURE_REJECTED);
+	}
+
+}
+
+// takes what the accept left, with the mutex only while it is copied
+// returns false when the thread must end
+static bool tls_handshakes_thread_take (TlsHandshakesThread *thread, TlsHandshake *taken, unsigned int *count) {
+
+	(void) pthread_mutex_lock (&thread->mutex);
+
+	const bool stopping = thread->stopping;
+
+	*count = thread->incoming_count;
+	(void) memcpy (taken, thread->incoming, sizeof (TlsHandshake) * thread->incoming_count);
+	thread->incoming_count = 0;
+
+	(void) pthread_mutex_unlock (&thread->mutex);
+
+	return !stopping;
+
+}
+
+// a thread of the thpool registers the connection: the events of the application run there
+static void tls_handshakes_register_work (void *work_ptr) {
+
+	TlsHandshakeWork *work = (TlsHandshakeWork *) work_ptr;
+
+	cerver_register_new_connection_ready (work->cerver, work->connection);
+
+	free (work);
+
+}
+
+// the thpool ended before a thread took the connection
+static void tls_handshakes_register_reject (void *work_ptr) {
+
+	TlsHandshakeWork *work = (TlsHandshakeWork *) work_ptr;
+
+	cerver_tls_reject (cerver_connection_tls (work->cerver, work->connection));
+
+	connection_drop (work->cerver, work->connection);
+
+	free (work);
+
+}
+
+// the handshake ended: the connection leaves for the thpool, and when it does not take it, it is closed
+static void tls_handshakes_thread_established (TlsHandshakesThread *thread, const TlsHandshake *handshake) {
+
+	TlsHandshakeWork *work = (TlsHandshakeWork *) malloc (sizeof (TlsHandshakeWork));
+	if (work) {
+		work->cerver = handshake->cerver;
+		work->connection = handshake->connection;
+	}
+
+	if (
+		!work
+		|| thpool_add_work_with_reject (
+			thread->handshakes->registers, tls_handshakes_register_work, tls_handshakes_register_reject, work
+		)
+	) {
+		cerver_tls_reject (thread->handshakes->tls);
+
+		connection_drop (handshake->cerver, handshake->connection);
+
+		free (work);
+	}
+
+}
+
+// a step of the handshake of a slot whose socket is ready
+// returns false when the slot left the table
+static bool tls_handshakes_thread_step (TlsHandshakesThread *thread, const unsigned int index) {
+
+	bool stays = true;
+
+	TlsHandshake *handshake = &thread->slots[index];
+
+	bool received = false;
+	switch (tls_blocking_handshake_step (tls_handshake_blocking (handshake), &received)) {
+		case TLS_STEP_READ: thread->fds[index + 1].events = POLLIN; break;
+		case TLS_STEP_WRITE: thread->fds[index + 1].events = POLLOUT; break;
+
+		case TLS_STEP_DONE:
+			tls_handshakes_thread_established (thread, handshake);
+			stays = false;
+			break;
+
+		// its reason was already counted
+		default:
+			connection_drop (handshake->cerver, handshake->connection);
+			stays = false;
+			break;
+	}
+
+	if (stays) {
+		if (received) handshake->received = true;
+	}
+
+	else {
+		tls_handshakes_thread_remove (thread, index);
+	}
+
+	return stays;
+
+}
+
+// the slots whose socket is ready take a step, and the ones whose deadline passed are given up
+static void tls_handshakes_thread_advance (TlsHandshakesThread *thread) {
+
+	// from the last one: a slot that leaves is replaced by one that was already seen
+	for (unsigned int index = thread->count; index > 0; index--) {
+		const unsigned int slot = index - 1;
+
+		bool stays = true;
+		if (thread->fds[slot + 1].revents) {
+			// cleared here: the slot that takes the place of one that leaves was already seen
+			thread->fds[slot + 1].revents = 0;
+
+			stays = tls_handshakes_thread_step (thread, slot);
+		}
+
+		if (stays && !socket_deadline_remaining (&thread->slots[slot].deadline)) {
+			tls_handshake_drop (&thread->slots[slot], TLS_FAILURE_TIMEOUT);
+			tls_handshakes_thread_remove (thread, slot);
+		}
+	}
+
+}
+
+// the milliseconds until the first deadline of the table: none for one that already passed, and no limit when the
+// table is empty
+static int tls_handshakes_thread_timeout (const TlsHandshakesThread *thread) {
+
+	int timeout = TLS_HANDSHAKES_WAIT_FOREVER;
+
+	for (unsigned int index = 0; index < thread->count; index++) {
+		const int remaining = socket_deadline_remaining (&thread->slots[index].deadline);
+		if ((timeout == TLS_HANDSHAKES_WAIT_FOREVER) || (remaining < timeout)) timeout = remaining;
+	}
+
+	return timeout;
+
+}
+
+// what the thread still had when it ends is closed, and counted as rejected
+static void tls_handshakes_thread_empty (TlsHandshakesThread *thread) {
+
+	for (unsigned int index = 0; index < thread->count; index++) {
+		tls_handshake_drop (&thread->slots[index], TLS_FAILURE_REJECTED);
+	}
+
+	thread->count = 0;
+
+}
+
+static void tls_handshakes_thread_forget (TlsHandshakesThread *thread) {
+
+	for (unsigned int index = 0; index <= thread->count; index++) {
+		thread->fds[index].revents = 0;
+	}
+
+}
+
+static void *tls_handshakes_thread (void *thread_ptr) {
+
+	TlsHandshakesThread *thread = (TlsHandshakesThread *) thread_ptr;
+
+	(void) thread_set_name (TLS_HANDSHAKES_THREAD_NAME, thread->number);
+
+	unsigned int count = 0;
+	bool running = true;
+
+	while (running) {
+		const int ready = poll (thread->fds, (nfds_t) thread->count + 1, tls_handshakes_thread_timeout (thread));
+
+		if ((ready > 0) && thread->fds[TLS_HANDSHAKES_WAKE].revents) {
+			u64 value = 0;
+			(void) !read (thread->wake_fd, &value, sizeof (value));
+		}
+
+		// what a poll () that failed left is not trusted
+		if (ready < 0) tls_handshakes_thread_forget (thread);
+
+		// also when nothing is ready: a deadline may have passed
+		tls_handshakes_thread_advance (thread);
+
+		// after the steps: a peer whose first bytes were waiting is not taken as an idle one by a full table
+		running = tls_handshakes_thread_take (thread, thread->taken, &count);
+
+		for (unsigned int index = 0; index < count; index++) {
+			if (running) tls_handshakes_thread_enter (thread, &thread->taken[index]);
+			else tls_handshake_drop (&thread->taken[index], TLS_FAILURE_REJECTED);
+		}
+	}
+
+	tls_handshakes_thread_empty (thread);
+
+	return NULL;
+
+}
+
+// leaves a connection for a thread
+// returns 1 when the thread ends or has no room for it
+static u8 tls_handshakes_thread_give (
+	TlsHandshakesThread *thread, Cerver *cerver, Connection *connection, const unsigned int timeout
+) {
+
+	u8 retval = 1;
+
+	(void) pthread_mutex_lock (&thread->mutex);
+
+	if (!thread->stopping && (thread->incoming_count < TLS_HANDSHAKES_INCOMING)) {
+		TlsHandshake *handshake = &thread->incoming[thread->incoming_count];
+
+		handshake->cerver = cerver;
+		handshake->connection = connection;
+		socket_deadline_create_milliseconds (&handshake->deadline, timeout);
+
+		thread->incoming_count += 1;
+
+		// with the mutex: the end of the thread closes its eventfd only after it set stopping with it
+		tls_handshakes_thread_wake (thread);
+
+		retval = 0;
+	}
+
+	(void) pthread_mutex_unlock (&thread->mutex);
+
+	return retval;
+
+}
+
+// the TLS of the connection, on its socket from the start: nothing is read or sent in the clear, as the core
+// refuses both before its handshake ends
+static u8 tls_handshakes_secure (CerverTls *tls, Connection *connection) {
+
+	u8 retval = 1;
+
+	CryptoTlsContext *context = cerver_tls_context_get (tls);
+	if (context) {
+		// the connection takes its own reference to the context
+		TlsBlocking *blocking = tls_blocking_create (
+			tls_connection_create (context, true, NULL, NULL, cerver_tls_counters (tls)),
+			connection->socket->sock_fd
+		);
+
+		cerver_crypto_provider_tls_context_release (context);
+
+		if (blocking) {
+			socket_tls_set (connection->socket, blocking);
+
+			retval = 0;
+		}
+	}
+
+	return retval;
+
+}
+
+u8 tls_handshakes_dispatch (Cerver *cerver, Connection *connection) {
+
+	u8 retval = 1;
+
+	CerverTls *tls = cerver_connection_tls (cerver, connection);
+	TlsHandshakes *handshakes = (TlsHandshakes *) tls->handshakes;
+
+	if (handshakes && handshakes->n_threads && !tls_handshakes_secure (tls, connection)) {
+		const unsigned int turn = __atomic_fetch_add (&handshakes->next, 1, __ATOMIC_RELAXED);
+
+		retval = tls_handshakes_thread_give (
+			&handshakes->threads[turn % handshakes->n_threads], cerver, connection,
+			cerver_tls_settings (tls)->handshake_timeout_milliseconds
+		);
+	}
+
+	if (retval) cerver_tls_reject (tls);
+
+	return retval;
+
+}
+
+static u8 tls_handshakes_thread_start (
+	TlsHandshakes *handshakes, TlsHandshakesThread *thread, const unsigned int number
+) {
+
+	thread->handshakes = handshakes;
+	thread->number = number;
+
+	thread->wake_fd = eventfd (0, EFD_NONBLOCK | EFD_CLOEXEC);
+
+	thread->fds[TLS_HANDSHAKES_WAKE].fd = thread->wake_fd;
+	thread->fds[TLS_HANDSHAKES_WAKE].events = POLLIN;
+
+	if ((thread->wake_fd >= 0) && !thread_create_joinable (&thread->thread, tls_handshakes_thread, thread)) {
+		thread->running = true;
+	}
+
+	return (u8) !thread->running;
+
+}
+
+static u8 tls_handshakes_registers_start (TlsHandshakes *handshakes) {
+
+	u8 retval = 1;
+
+	handshakes->registers = thpool_create (TLS_REGISTER_THREADS);
+	if (handshakes->registers) {
+		thpool_set_name (handshakes->registers, TLS_REGISTER_NAME);
+
+		retval = (u8) (
+			thpool_set_queue_size (handshakes->registers, TLS_REGISTER_QUEUE)
+			|| thpool_init (handshakes->registers)
+		);
+	}
+
+	return retval;
+
+}
+
+static TlsHandshakes *tls_handshakes_create (Cerver *cerver, CerverTls *tls) {
+
+	TlsHandshakes *handshakes = (TlsHandshakes *) calloc (1, sizeof (TlsHandshakes));
+	if (handshakes) {
+		handshakes->cerver = cerver;
+		handshakes->tls = tls;
+
+		handshakes->n_threads = cerver_tls_settings (tls)->handshake_threads;
+		handshakes->threads = (TlsHandshakesThread *) calloc (handshakes->n_threads, sizeof (TlsHandshakesThread));
+
+		// the mutexes exist from here to tls_handshakes_delete (): a dispatch can come at any time between them
+		for (unsigned int index = 0; handshakes->threads && (index < handshakes->n_threads); index++) {
+			(void) pthread_mutex_init (&handshakes->threads[index].mutex, NULL);
+			handshakes->threads[index].wake_fd = -1;
+		}
+
+		if (!handshakes->threads) handshakes->n_threads = 0;
+	}
+
+	return handshakes;
+
+}
+
+u8 tls_handshakes_start (Cerver *cerver, CerverTls *tls) {
+
+	u8 retval = 1;
+
+	// the ones of a start before
+	tls_handshakes_delete (tls->handshakes);
+	tls->handshakes = NULL;
+
+	TlsHandshakes *handshakes = tls_handshakes_create (cerver, tls);
+	tls->handshakes = handshakes;
+
+	if (handshakes && handshakes->n_threads && !tls_handshakes_registers_start (handshakes)) {
+		retval = 0;
+
+		for (unsigned int index = 0; !retval && (index < handshakes->n_threads); index++) {
+			retval = tls_handshakes_thread_start (handshakes, &handshakes->threads[index], index);
+		}
+	}
+
+	return retval;
+
+}
+
+static void tls_handshakes_thread_end (TlsHandshakesThread *thread) {
+
+	(void) pthread_mutex_lock (&thread->mutex);
+	thread->stopping = true;
+	(void) pthread_mutex_unlock (&thread->mutex);
+
+	if (thread->running) {
+		tls_handshakes_thread_wake (thread);
+
+		(void) pthread_join (thread->thread, NULL);
+		thread->running = false;
+	}
+
+	// nothing writes it anymore: a dispatch only does it with the mutex, and there it sees stopping
+	(void) pthread_mutex_lock (&thread->mutex);
+
+	if (thread->wake_fd >= 0) {
+		(void) close (thread->wake_fd);
+		thread->wake_fd = -1;
+	}
+
+	(void) pthread_mutex_unlock (&thread->mutex);
+
+}
+
+// ends the threads and the thpool; it does nothing the second time
+static void tls_handshakes_stop (TlsHandshakes *handshakes) {
+
+	// the threads first: none of them gives the thpool a connection once it drains
+	for (unsigned int index = 0; index < handshakes->n_threads; index++) {
+		tls_handshakes_thread_end (&handshakes->threads[index]);
+	}
+
+	// a registration that runs is code of the application and ends on its own; the ones that wait are dropped
+	if (handshakes->registers) {
+		(void) thpool_drain (handshakes->registers, false, THPOOL_DRAIN_TIMEOUT_NONE);
+		thpool_destroy (handshakes->registers);
+		handshakes->registers = NULL;
+	}
+
+}
+
+void tls_handshakes_end (Cerver *cerver, CerverTls *tls) {
+
+	(void) cerver;
+
+	if (tls->handshakes) tls_handshakes_stop ((TlsHandshakes *) tls->handshakes);
+
+}
+
+void tls_handshakes_delete (void *handshakes_ptr) {
+
+	TlsHandshakes *handshakes = (TlsHandshakes *) handshakes_ptr;
+	if (handshakes) {
+		// the ones of a start that failed halfway, or that nobody ended
+		tls_handshakes_stop (handshakes);
+
+		for (unsigned int index = 0; index < handshakes->n_threads; index++) {
+			(void) pthread_mutex_destroy (&handshakes->threads[index].mutex);
+		}
+
+		free (handshakes->threads);
+		free (handshakes);
+	}
+
+}
+
+#pragma endregion

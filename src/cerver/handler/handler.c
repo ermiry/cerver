@@ -2708,7 +2708,18 @@ static void cerver_register_new_connection (
 
 		connection_set_active (connection, true);
 
-		cerver_register_new_connection_ready (cerver, connection);
+		// with TLS the connection is registered once its handshake ends, by a thread of the thpool of the
+		// registrations: the accept never waits for a peer; a listener can have its own TLS in a cerver without
+		// one, so the TLS of the cerver does not decide it
+		if (cerver_connection_tls (cerver, connection)) {
+			if (tls_handshakes_dispatch (cerver, connection)) {
+				connection_drop (cerver, connection);
+			}
+		}
+
+		else {
+			cerver_register_new_connection_ready (cerver, connection);
+		}
 	}
 
 	else {

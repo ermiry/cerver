@@ -236,17 +236,19 @@ void cerver_delete (void *ptr) {
 	if (ptr) {
 		Cerver *cerver = (Cerver *) ptr;
 
+		// a cerver that is deleted without its teardown: no handshake nor registration runs while its clients are
+		// released
+		if (cerver_tls_any (cerver)) {
+			cerver_tls_end (cerver);
+			cerver_readers_end (cerver);
+		}
+
 		if (cerver->cerver_data) {
 			if (cerver->delete_cerver_data) cerver->delete_cerver_data (cerver->cerver_data);
 			else free (cerver->cerver_data);
 		}
 
-		cerver_tls_delete (cerver->tls);
-		cerver_tls_delete (cerver->listener_tls.own);
-
 		cerver_stop_pipe_close (cerver);
-
-		cerver_listeners_delete (cerver);
 
 		if (cerver->clients) avl_delete (cerver->clients);
 		if (cerver->client_sock_fd_map) htab_destroy (cerver->client_sock_fd_map);
