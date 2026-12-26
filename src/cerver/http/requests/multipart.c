@@ -303,7 +303,7 @@ u32 http_multi_part_get_n_reads (
 
 }
 
-u32 http_multi_part_get_total_wrote (
+u64 http_multi_part_get_total_wrote (
 	const MultiPart *multi_part
 ) {
 

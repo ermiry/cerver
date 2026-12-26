@@ -167,7 +167,7 @@ struct _MultiPart {
 	/** @brief The receives that it took to read the file. */
 	u32 n_reads;
 	/** @brief The bytes written to the file. */
-	u32 total_wrote;
+	u64 total_wrote;
 
 	/** @brief The length of #saved_filename. */
 	int saved_filename_len;
@@ -374,7 +374,7 @@ CERVER_PRIVATE u32 http_multi_part_get_n_reads (
  * @return the bytes
  * @note For the internal methods of cerver.
  */
-CERVER_PRIVATE u32 http_multi_part_get_total_wrote (
+CERVER_PRIVATE u64 http_multi_part_get_total_wrote (
 	const MultiPart *multi_part
 );
 

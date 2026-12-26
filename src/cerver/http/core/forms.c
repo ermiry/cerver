@@ -1,5 +1,6 @@
 #include <ctype.h>
 #include <errno.h>
+#include <inttypes.h>
 #include <limits.h>
 #include <stdarg.h>
 #include <stdbool.h>
@@ -256,7 +257,7 @@ static int http_receive_mpart_file_failed (
 
 	char error_description[CERVER_ERRNO_DESCRIPTION_SIZE] = { 0 };
 	cerver_log_error (
-		"Failed to %s %s to save multipart file - errno %d (%s) - wrote %u",
+		"Failed to %s %s to save multipart file - errno %d (%s) - wrote %" PRIu64,
 		operation, multi_part->saved_filename, error,
 		strerror_r (error, error_description, sizeof (error_description)),
 		multi_part->total_wrote
@@ -367,7 +368,7 @@ static size_t http_receive_mpart_file_write_all (
 			break;
 		}
 
-		multi_part->total_wrote += (u32) wrote;
+		multi_part->total_wrote += (u64) wrote;
 		pending += wrote;
 		pending_length -= (size_t) wrote;
 	}
@@ -464,14 +465,14 @@ static int http_receive_mpart_streamed_data (
 	const size_t max_file_size = http_receive_max_file_size (http_receive);
 	if (
 		(multi_part->type == MULTI_PART_TYPE_FILE)
-		&& max_file_size && (((size_t) multi_part->total_wrote + length) > max_file_size)
+		&& max_file_size && ((multi_part->total_wrote + length) > max_file_size)
 	) {
 		return http_receive_reject (
 			http_receive, payload_too_large_error, HTTP_RECEIVE_STATUS_LIMIT
 		);
 	}
 
-	multi_part->total_wrote += (u32) length;
+	multi_part->total_wrote += (u64) length;
 
 	return callbacks->on_data ?
 		http_receive_mpart_streamed (http_receive, callbacks->on_data (http_receive, multi_part, at, length)) : 0;
@@ -497,7 +498,7 @@ static int http_receive_mpart_file_write (
 	multi_part->n_reads += 1;
 
 	const size_t max_file_size = http_receive_max_file_size (http_receive);
-	if (max_file_size && (((size_t) multi_part->total_wrote + length) > max_file_size)) {
+	if (max_file_size && ((multi_part->total_wrote + length) > max_file_size)) {
 		return http_receive_reject (
 			http_receive, payload_too_large_error, HTTP_RECEIVE_STATUS_LIMIT
 		);
