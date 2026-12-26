@@ -961,7 +961,7 @@ static inline u8 http_cerver_admin_response_set_cors_headers (
 }
 
 // allows the headers that a preflight asks for, like the one of the token
-// returns 1 without memory for them: a response that does not have them makes the browser block the request
+// returns 1 when they do not fit in the response: without them the browser blocks the request
 static inline u8 http_cerver_admin_response_set_allow_headers (
 	const HttpReceive *http_receive, HttpResponse *response
 ) {
@@ -991,7 +991,7 @@ static inline void http_cerver_admin_send_options (
 		);
 
 		if (!origin_error && http_cerver_admin_response_set_allow_headers (http_receive, response)) {
-			(void) http_response_send (server_error, http_receive);
+			(void) http_response_send (header_fields_too_large_error, http_receive);
 		}
 
 		else {
