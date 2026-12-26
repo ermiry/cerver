@@ -21,6 +21,9 @@ extern "C" {
  * @{
  */
 
+/** @brief The size of the Cache-Control of a static path, with its null byte. */
+#define HTTP_STATIC_PATH_CACHE_CONTROL_SIZE			256
+
 /**
  * @brief A directory whose files the cerver serves, with its authentication.
  */
@@ -46,6 +49,20 @@ typedef struct HttpStaticPath {
 	 * @since 2.0.2
 	 */
 	bool hidden_files;
+
+	/**
+	 * @brief The Cache-Control of the files, see http_static_path_set_cache_control ().
+	 *
+	 * @since 2.0.4
+	 */
+	String *cache_control;
+
+	/**
+	 * @brief The compressed files are used, see http_static_path_set_precompressed ().
+	 *
+	 * @since 2.0.4
+	 */
+	bool precompressed;
 
 } HttpStaticPath;
 
@@ -109,6 +126,42 @@ CERVER_EXPORT void http_static_path_set_authentication_handler (
  */
 CERVER_EXPORT void http_static_path_set_hidden_files (
 	HttpStaticPath *static_path, const bool hidden_files
+);
+
+/**
+ * @brief Sets the Cache-Control of the files of a static path, the default is none.
+ *
+ * It is in the 200, the 206 and the 304 of a file, never in an error like a 404 or a 416.
+ *
+ * @param[in,out] static_path the static path
+ * @param[in] cache_control the value, copied, like "public, max-age=31536000, immutable"; NULL removes it
+ * @retval 0 it was set
+ * @retval 1 a NULL static path, an empty value, one with a control character or that does not fit in
+ * #HTTP_STATIC_PATH_CACHE_CONTROL_SIZE, or without memory; the static path keeps the one that it had
+ * @note It is set before cerver_start ().
+ * @since 2.0.4
+ */
+CERVER_EXPORT u8 http_static_path_set_cache_control (
+	HttpStaticPath *static_path, const char *cache_control
+);
+
+/**
+ * @brief Sets whether a file is sent from the one next to it with ".gz" at the end of its name, the default is false.
+ *
+ * A request that accepts gzip gets the compressed file, with the Content-Type of the original and its own entity tag;
+ * any other one gets the original. Both have "Vary: Accept-Encoding". The compressed file is not used when it does not
+ * exist, when it is older than the original, or when its own request would not be answered with it: a hidden file, one
+ * of a route or a link to the outside. When it can not be opened the original is sent. A file without its original is
+ * not found.
+ *
+ * @param[in,out] static_path the static path, NULL is ignored
+ * @param[in] precompressed true to use them
+ * @note cerver does not compress the files: they are created when the application is built, like with "gzip -k".
+ * @note It is set before cerver_start ().
+ * @since 2.0.4
+ */
+CERVER_EXPORT void http_static_path_set_precompressed (
+	HttpStaticPath *static_path, const bool precompressed
 );
 
 /**
