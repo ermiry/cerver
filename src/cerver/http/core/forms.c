@@ -983,9 +983,11 @@ int http_receive_handle_mpart_data (
 	const CerverHttpPartHandlers *callbacks = http_receive_mpart_callbacks (http_receive);
 	if (callbacks) return http_receive_mpart_streamed_data (http_receive, multi_part, callbacks, at, length);
 
-	return (multi_part->fd != -1) ?
-		http_receive_mpart_file_write (http_receive, multi_part, at, length) :
-		http_receive_mpart_value_append (http_receive, multi_part, at, length);
+	if (multi_part->fd != -1) return http_receive_mpart_file_write (http_receive, multi_part, at, length);
+
+	// a file that is not saved, because its request has no uploads path, is not kept as a value
+	return (multi_part->type == MULTI_PART_TYPE_FILE) ?
+		0 : http_receive_mpart_value_append (http_receive, multi_part, at, length);
 
 }
 
