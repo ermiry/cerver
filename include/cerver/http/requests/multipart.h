@@ -206,7 +206,7 @@ struct _MultiPart {
 	bool discard;
 	/** @brief The receives that it took to read the file. */
 	u32 n_reads;
-	/** @brief The bytes written to the file. */
+	/** @brief The bytes written to the file, UINT32_MAX when they are more than it; #saved_size has all of them. */
 	u32 total_wrote;
 
 	/** @brief The length of #saved_filename. */
@@ -226,6 +226,13 @@ struct _MultiPart {
 
 	/** @brief The errno of the open () or write () that failed to save the file, 0 if the file was saved completely. */
 	int error;
+
+	/**
+	 * @brief The bytes written to the file, also when they are more than 4 GB.
+	 *
+	 * @since 2.1b-39
+	 */
+	u64 saved_size;
 
 };
 
@@ -403,12 +410,24 @@ CERVER_PUBLIC u32 http_multi_part_get_n_reads (
 );
 
 /**
- * @brief Returns the bytes written to the file of a part.
+ * @brief Returns the bytes written to the file of a part, up to UINT32_MAX.
+ *
+ * @param[in] multi_part the part
+ * @return the bytes, UINT32_MAX when they are more than it
+ * @note http_multi_part_get_saved_size () returns the size of a file of more than 4 GB.
+ */
+CERVER_PUBLIC u32 http_multi_part_get_total_wrote (
+	const MultiPart *multi_part
+);
+
+/**
+ * @brief Returns the bytes written to the file of a part, also when they are more than 4 GB.
  *
  * @param[in] multi_part the part
  * @return the bytes
+ * @since 2.1b-39
  */
-CERVER_PUBLIC u32 http_multi_part_get_total_wrote (
+CERVER_PUBLIC u64 http_multi_part_get_saved_size (
 	const MultiPart *multi_part
 );
 
