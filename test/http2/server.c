@@ -758,6 +758,27 @@ static void server_order_routes (CerverHttp *http_cerver) {
 
 }
 
+// more than the default of the headers of a response
+#define SERVER_TEST_HEADERS_MAX				(1 << 16)
+
+#define SERVER_TEST_LONG_HEADER_SIZE		50000
+
+// a response whose header is encoded in several frames; the bytes of an 'X' are not compressed
+static void server_test_long_header_handler (CerverHttpContext *context) {
+
+	char *value = (char *) malloc (SERVER_TEST_LONG_HEADER_SIZE + 1);
+	test_check_ptr (value);
+	(void) memset (value, 'X', SERVER_TEST_LONG_HEADER_SIZE);
+	value[SERVER_TEST_LONG_HEADER_SIZE] = '\0';
+
+	test_check_unsigned_eq (cerver_http_response_add_header_with_name (context, "x-long", value), 0, NULL);
+
+	free (value);
+
+	(void) cerver_http_response_send (context, "long", strlen ("long"));
+
+}
+
 static void server_test_routes (CerverHttp *http_cerver) {
 
 	server_order_routes (http_cerver);
@@ -767,7 +788,12 @@ static void server_test_routes (CerverHttp *http_cerver) {
 	test_check_ptr (group);
 
 	test_check_ptr (cerver_http_group_get (group, "ok", server_test_ok_handler));
-	test_check_ptr (cerver_http_group_post (group, "ok", server_test_ok_handler));
+	test_check_ptr (cerver_http_group_get (group, "headers/long", server_test_long_header_handler));
+
+	// it takes the forms of the test of their limit
+	CerverHttpEndpoint *ok = cerver_http_group_post (group, "ok", server_test_ok_handler);
+	test_check_ptr (ok);
+	cerver_http_endpoint_set_modifier (ok, HTTP_ROUTE_MODIFIER_MULTI_PART);
 
 	// the same handler in a thread of the pool of the cerver: its response goes to its loop through its queue
 	CerverHttpEndpoint *pool = cerver_http_group_get (group, "pool", server_test_ok_handler);
@@ -933,6 +959,7 @@ static ServerTest *server_test_start_with (const Http2Settings *settings, const 
 	CerverHttp *http_cerver = cerver_http_get (cerver);
 
 	cerver_http_set_not_found_handler (http_cerver);
+	cerver_http_set_max_response_headers_size (http_cerver, SERVER_TEST_HEADERS_MAX);
 
 	test_check_unsigned_eq (cerver_http_set_http2 (http_cerver, true), 0, NULL);
 	test_check_true (cerver_http_get_http2 (http_cerver));
@@ -6643,6 +6670,37 @@ static void test_server_update_repeated (void) {
 
 }
 
+// the limit of the headers of a response is the one of its cerver in a stream too, and the next response is right
+static void test_server_long_header (void) {
+
+	ServerTest *server = server_test_start (NULL);
+
+	Http2TestClient client;
+	http2_client_connect (&client, server->port);
+	client.auto_window = true;
+
+	Http2TestResponse response;
+
+	http2_client_request (&client, 1, "GET", "/http2/headers/long", NULL, 0, true);
+	http2_client_response_init (&response, 1);
+	test_check_true (http2_client_collect (&client, &response, 1, HTTP2_TEST_CLIENT_TIMEOUT));
+	test_check_unsigned_eq (response.status, HTTP_STATUS_OK, NULL);
+	test_check_ptr (http2_client_response_field (&response, "x-long"));
+	test_check_unsigned_eq (response.longest_value, SERVER_TEST_LONG_HEADER_SIZE, NULL);
+	test_check_true (response.block_size >= SERVER_TEST_LONG_HEADER_SIZE);
+	http2_client_response_end (&response);
+
+	http2_client_request (&client, 3, "GET", "/http2/ok", NULL, 0, true);
+	http2_client_response_init (&response, 3);
+	test_check_true (http2_client_collect (&client, &response, 1, HTTP2_TEST_CLIENT_TIMEOUT));
+	server_test_check_ok (&response);
+	http2_client_response_end (&response);
+
+	http2_client_close (&client);
+	server_test_stop (server);
+
+}
+
 static ServerTest *server_test_start_streams (void) {
 
 	Http2Settings settings;
@@ -7267,6 +7325,7 @@ void http2_tests_server (void) {
 	test_run (test_server_buffered_limit);
 	test_run (test_server_buffered_hold);
 	test_run (test_server_form_limit);
+	test_run (test_server_long_header);
 	test_run (test_server_form_hold);
 	test_run (test_server_buffered_release);
 	test_run (test_server_buffered_idle);
