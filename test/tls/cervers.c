@@ -1,4 +1,5 @@
 #include <dirent.h>
+#include <errno.h>
 #include <signal.h>
 #include <stdbool.h>
 #include <stdio.h>
@@ -7,15 +8,28 @@
 #include <time.h>
 #include <unistd.h>
 
+#include <poll.h>
 #include <pthread.h>
 #include <sys/stat.h>
 
+#include <sys/resource.h>
+#include <sys/socket.h>
+#include <sys/types.h>
+
 #include <cerver/types/types.h>
+
+#include <cerver/connection/connection.h>
+#include <cerver/connection/end.h>
 
 #include <cerver/core/cerver.h>
 #include <cerver/core/end.h>
 #include <cerver/core/listener.h>
 #include <cerver/core/start.h>
+
+#include <cerver/network/network.h>
+#include <cerver/network/socket.h>
+
+#include <cerver/packets/packets.h>
 
 #include <cerver/tls/cerver.h>
 #include <cerver/tls/tls.h>
@@ -48,17 +62,26 @@
 #define CERVERS_TEST_SECONDS_PER_DAY	86400
 #define CERVERS_TEST_SERVER_DAYS		(TLS_CERTIFICATE_EXPIRY_WARNING_DAYS * 2)
 
+// what the process has open and its threads, and the seconds that a count gets to be the expected one
+#define CERVERS_TEST_DESCRIPTORS		"/proc/self/fd"
+#define CERVERS_TEST_THREADS			"/proc/self/task"
+#define CERVERS_TEST_ENTRIES_SECONDS	4
+
+// the connections of a packet that is routed
+#define CERVERS_TEST_ROUTE_ENDS			2
+
 // the nanoseconds between two looks at the stats of a cerver: 2^24
 #define CERVERS_TEST_POLL_NANOSECONDS	16777216
 
-// a debounce of the watch that no test waits for: 2^20 milliseconds
-#define CERVERS_TEST_DEBOUNCE_LONG		1048576
-
-// the milliseconds of a second
+// the microseconds of a millisecond, and the milliseconds of a second
+#define CERVERS_TEST_MICROSECONDS		1000
 #define CERVERS_TEST_MILLISECONDS		1000
 
 // the nanoseconds of a millisecond
 #define CERVERS_TEST_NANOSECONDS		1000000L
+
+// a debounce of the watch that no test waits for: 2^20 milliseconds
+#define CERVERS_TEST_DEBOUNCE_LONG		1048576
 
 // what a test waits to see that the end of a cerver has not finished: 2^7 milliseconds
 #define CERVERS_TEST_END_PAUSE			128
@@ -68,13 +91,6 @@
 
 // the ones of an answer that ends sooner
 #define CERVERS_TEST_ANSWER_SOON		(1L << 9)
-
-// the seconds that a test waits for a thread that was joined to leave the directory of its process
-#define CERVERS_TEST_THREADS_SECONDS		2
-
-// where a process sees its descriptors and its threads
-#define CERVERS_TEST_DESCRIPTORS			"/proc/self/fd"
-#define CERVERS_TEST_THREADS				"/proc/self/task"
 
 // the threads that reload a cerver at once, and the reloads of each one
 #define CERVERS_TEST_RELOADERS				2
@@ -389,22 +405,30 @@ static void cervers_served (
 
 }
 
-// only the event loops of a web cerver serve TLS: a cerver of any other type, a web cerver with another handler
-// type and a cerver with admins would take connections that do not use it, so they do not start
+// a web cerver serves TLS in its event loops, and a CUSTOM or a FILES one in its poll or in its threads. A game
+// cerver, a load balancer, a web cerver with another handler type, any other one with event loops and a cerver with
+// admins would take connections that do not use it, so they do not start
 static void test_cervers_served (void) {
 
 	cervers_served (CERVER_TYPE_WEB, CERVER_HANDLER_TYPE_NONE, false, true);
 
-	cervers_served (CERVER_TYPE_CUSTOM, CERVER_HANDLER_TYPE_NONE, false, false);
-	cervers_served (CERVER_TYPE_GAME, CERVER_HANDLER_TYPE_NONE, false, false);
-	cervers_served (CERVER_TYPE_FILES, CERVER_HANDLER_TYPE_NONE, false, false);
-	cervers_served (CERVER_TYPE_BALANCER, CERVER_HANDLER_TYPE_NONE, false, false);
+	cervers_served (CERVER_TYPE_CUSTOM, CERVER_HANDLER_TYPE_POLL, false, true);
+	cervers_served (CERVER_TYPE_CUSTOM, CERVER_HANDLER_TYPE_THREADS, false, true);
+	cervers_served (CERVER_TYPE_FILES, CERVER_HANDLER_TYPE_POLL, false, true);
+	cervers_served (CERVER_TYPE_FILES, CERVER_HANDLER_TYPE_THREADS, false, true);
+
 	cervers_served (CERVER_TYPE_CUSTOM, CERVER_HANDLER_TYPE_EVENTS, false, false);
+	cervers_served (CERVER_TYPE_FILES, CERVER_HANDLER_TYPE_EVENTS, false, false);
+
+	cervers_served (CERVER_TYPE_GAME, CERVER_HANDLER_TYPE_POLL, false, false);
+	cervers_served (CERVER_TYPE_GAME, CERVER_HANDLER_TYPE_THREADS, false, false);
+	cervers_served (CERVER_TYPE_BALANCER, CERVER_HANDLER_TYPE_NONE, false, false);
 
 	cervers_served (CERVER_TYPE_WEB, CERVER_HANDLER_TYPE_POLL, false, false);
 	cervers_served (CERVER_TYPE_WEB, CERVER_HANDLER_TYPE_THREADS, false, false);
 
 	cervers_served (CERVER_TYPE_WEB, CERVER_HANDLER_TYPE_NONE, true, false);
+	cervers_served (CERVER_TYPE_CUSTOM, CERVER_HANDLER_TYPE_POLL, true, false);
 
 }
 
@@ -485,6 +509,110 @@ static void test_cervers_reload (void) {
 
 	// the keys of the tickets of the cerver are the ones of before
 	test_check_true (cervers_resumes (&server, session));
+
+	cervers_end (&server);
+
+}
+
+// a cerver that started with its TLS keeps it until it ends it: another one does not take its place while the
+// thread of its maintenance runs, as in a cerver that stopped and was not torn down. Once it ended it has nothing
+// to reload, and it can take another one
+static void test_cervers_started (void) {
+
+	CerversServer server;
+	(void) cervers_create (&server);
+	cervers_start (&server);
+
+	const CerverTls *tls = cerver_tls_of (server.cerver);
+
+	TlsSettings *other = tls_settings_create ();
+	test_check_ptr (other);
+	test_check_unsigned_eq (tls_settings_add_certificate (other, server.chain, server.key), 0, NULL);
+
+	// the cerver takes the settings also when it fails
+	test_check_unsigned_eq (cerver_set_tls (server.cerver, other), 1, NULL);
+	test_check (cerver_tls_of (server.cerver) == tls, "the TLS of a cerver that started was replaced");
+
+	test_check_unsigned_eq (cerver_tls_reload (server.cerver), 0, NULL);
+	(void) cervers_wait_reloads (&server, 1);
+
+	cerver_tls_end (server.cerver);
+
+	test_check_unsigned_eq (cerver_tls_reload (server.cerver), 1, NULL);
+	test_check_unsigned_eq ((unsigned int) cervers_stats (&server).reloads, 1, NULL);
+
+	other = tls_settings_create ();
+	test_check_ptr (other);
+	test_check_unsigned_eq (tls_settings_add_certificate (other, server.chain, server.key), 0, NULL);
+
+	test_check_unsigned_eq (cerver_set_tls (server.cerver, other), 0, NULL);
+	test_check (cerver_tls_of (server.cerver) != tls, "a cerver that ended its TLS did not take another one");
+
+	cervers_end (&server);
+
+}
+
+// what the process has open in a folder of /proc, until it is the expected one: a thread that was joined can still be
+// there for a moment; without an expected one (0), until two looks give the same. Returns the last count
+static unsigned int cervers_entries (const char *path, const unsigned int expected) {
+
+	const struct timespec interval = { 0, CERVERS_TEST_POLL_NANOSECONDS };
+	const double deadline = test_wait_now () + (double) (CERVERS_TEST_ENTRIES_SECONDS * test_time_scale ());
+
+	unsigned int count = 0;
+	unsigned int previous = 0;
+	do {
+		if (count) (void) nanosleep (&interval, NULL);
+
+		previous = count;
+		count = 0;
+		DIR *folder = opendir (path);
+		test_check_ptr (folder);
+		while (readdir (folder)) count += 1;
+		(void) closedir (folder);
+	} while ((count != (expected ? expected : previous)) && (test_wait_now () < deadline));
+
+	return count;
+
+}
+
+// a start that fails when its maintenance is prepared (a signal that can not be handled) leaves nothing open
+// once the cerver takes another TLS; and a cerver whose TLS started and that starts it again, as one that failed
+// to start after it, ends the threads of the first time
+static void test_cervers_start_again (void) {
+
+	CerversServer server;
+	(void) cervers_create (&server);
+
+	const unsigned int descriptors = cervers_entries (CERVERS_TEST_DESCRIPTORS, 0);
+	const unsigned int threads = cervers_entries (CERVERS_TEST_THREADS, 0);
+
+	cerver_tls_set_reload_signal (server.cerver, SIGKILL);
+	test_check_unsigned_eq (cerver_tls_start (server.cerver), 1, NULL);
+
+	TlsSettings *other = tls_settings_create ();
+	test_check_ptr (other);
+	test_check_unsigned_eq (tls_settings_add_certificate (other, server.chain, server.key), 0, NULL);
+	test_check_unsigned_eq (cerver_set_tls (server.cerver, other), 0, NULL);
+
+	test_check_unsigned_eq (cervers_entries (CERVERS_TEST_DESCRIPTORS, descriptors), descriptors, NULL);
+
+	cervers_start (&server);
+
+	// its maintenance, its handshakes and its registrations
+	const unsigned int all = threads + 1
+		+ cerver_tls_settings (cerver_tls_of (server.cerver))->handshake_threads + TLS_REGISTER_THREADS;
+	test_check_unsigned_eq (cervers_entries (CERVERS_TEST_THREADS, all), all, NULL);
+
+	cervers_start (&server);
+	test_check_unsigned_eq (cervers_entries (CERVERS_TEST_THREADS, all), all, NULL);
+
+	test_check_unsigned_eq (cerver_tls_reload (server.cerver), 0, NULL);
+
+	cerver_tls_end (server.cerver);
+
+	test_check_unsigned_eq (cervers_entries (CERVERS_TEST_THREADS, threads), threads, NULL);
+	test_check_unsigned_eq (cervers_entries (CERVERS_TEST_DESCRIPTORS, descriptors), descriptors, NULL);
 
 	cervers_end (&server);
 
@@ -879,139 +1007,6 @@ static void test_cervers_reload_listeners_end (void) {
 
 }
 
-// a cerver that started with its TLS keeps it until it ends it: another one does not take its place while the
-// thread of its maintenance runs, as in a cerver that stopped and was not torn down. Once it ended it has nothing
-// to reload, and it can take another one
-static void test_cervers_started (void) {
-
-	CerversServer server;
-	(void) cervers_create (&server);
-	cervers_start (&server);
-
-	const CerverTls *tls = cerver_tls_of (server.cerver);
-
-	TlsSettings *other = tls_settings_create ();
-	test_check_ptr (other);
-	test_check_unsigned_eq (tls_settings_add_certificate (other, server.chain, server.key), 0, NULL);
-
-	// the cerver takes the settings also when it fails
-	test_check_unsigned_eq (cerver_set_tls (server.cerver, other), 1, NULL);
-	test_check (cerver_tls_of (server.cerver) == tls, "the TLS of a cerver that started was replaced");
-
-	test_check_unsigned_eq (cerver_tls_reload (server.cerver), 0, NULL);
-	(void) cervers_wait_reloads (&server, 1);
-
-	cerver_tls_end (server.cerver);
-
-	test_check_unsigned_eq (cerver_tls_reload (server.cerver), 1, NULL);
-	test_check_unsigned_eq ((unsigned int) cervers_stats (&server).reloads, 1, NULL);
-
-	other = tls_settings_create ();
-	test_check_ptr (other);
-	test_check_unsigned_eq (tls_settings_add_certificate (other, server.chain, server.key), 0, NULL);
-
-	test_check_unsigned_eq (cerver_set_tls (server.cerver, other), 0, NULL);
-	test_check (cerver_tls_of (server.cerver) != tls, "a cerver that ended its TLS did not take another one");
-
-	cervers_end (&server);
-
-}
-
-// the entries of a directory of /proc of this process: its descriptors, or its threads
-static unsigned int cervers_entries (const char *path) {
-
-	unsigned int entries = 0;
-
-	DIR *directory = opendir (path);
-	test_check_ptr (directory);
-
-	while (directory && readdir (directory)) entries += 1;
-
-	if (directory) (void) closedir (directory);
-
-	return entries;
-
-}
-
-// the threads of this process, once they are these many: a thread that was joined is still in its directory for
-// a moment, until its system takes it out, so the count is waited for. One that never ends stays there
-static unsigned int cervers_threads_wait (const unsigned int expected) {
-
-	const struct timespec interval = { 0, CERVERS_TEST_POLL_NANOSECONDS };
-	const double deadline = test_wait_now () + (double) (CERVERS_TEST_THREADS_SECONDS * test_time_scale ());
-
-	unsigned int threads = cervers_entries (CERVERS_TEST_THREADS);
-	while ((threads != expected) && (test_wait_now () < deadline)) {
-		(void) nanosleep (&interval, NULL);
-
-		threads = cervers_entries (CERVERS_TEST_THREADS);
-	}
-
-	return threads;
-
-}
-
-// the threads of this process before a test starts any: a thread of the test before it can still be leaving, so
-// the count is read until two reads in a row give the same
-static unsigned int cervers_threads_settled (void) {
-
-	const struct timespec interval = { 0, CERVERS_TEST_POLL_NANOSECONDS };
-	const double deadline = test_wait_now () + (double) (CERVERS_TEST_THREADS_SECONDS * test_time_scale ());
-
-	unsigned int before = cervers_entries (CERVERS_TEST_THREADS);
-	(void) nanosleep (&interval, NULL);
-	unsigned int threads = cervers_entries (CERVERS_TEST_THREADS);
-
-	while ((threads != before) && (test_wait_now () < deadline)) {
-		before = threads;
-
-		(void) nanosleep (&interval, NULL);
-
-		threads = cervers_entries (CERVERS_TEST_THREADS);
-	}
-
-	return threads;
-
-}
-
-// a start that fails when its maintenance is prepared (a signal that can not be handled) leaves nothing open
-// once the cerver takes another TLS; and a cerver whose TLS started and that starts it again, as one that failed
-// to start after it, ends the maintenance of the first time: its thread does not stay
-static void test_cervers_start_again (void) {
-
-	CerversServer server;
-	(void) cervers_create (&server);
-
-	const unsigned int descriptors = cervers_entries (CERVERS_TEST_DESCRIPTORS);
-	const unsigned int threads = cervers_threads_settled ();
-
-	cerver_tls_set_reload_signal (server.cerver, SIGKILL);
-	test_check_unsigned_eq (cerver_tls_start (server.cerver), 1, NULL);
-
-	TlsSettings *other = tls_settings_create ();
-	test_check_ptr (other);
-	test_check_unsigned_eq (tls_settings_add_certificate (other, server.chain, server.key), 0, NULL);
-	test_check_unsigned_eq (cerver_set_tls (server.cerver, other), 0, NULL);
-
-	test_check_unsigned_eq (cervers_entries (CERVERS_TEST_DESCRIPTORS), descriptors, NULL);
-
-	cervers_start (&server);
-	test_check_unsigned_eq (cervers_threads_wait (threads + 1), threads + 1, NULL);
-
-	cervers_start (&server);
-	test_check_unsigned_eq (cervers_threads_wait (threads + 1), threads + 1, NULL);
-
-	test_check_unsigned_eq (cerver_tls_reload (server.cerver), 0, NULL);
-
-	cerver_tls_end (server.cerver);
-
-	test_check_unsigned_eq (cervers_threads_wait (threads), threads, NULL);
-	test_check_unsigned_eq (cervers_entries (CERVERS_TEST_DESCRIPTORS), descriptors, NULL);
-
-	cervers_end (&server);
-
-}
-
 static void *cervers_reloads_thread (void *cerver_ptr) {
 
 	void *failed = NULL;
@@ -1055,6 +1050,544 @@ static void test_cervers_reloads_threads (void) {
 
 #pragma endregion
 
+#pragma region handshakes
+
+// the deadline of the handshakes of a test that waits for it, and one that no test reaches
+#define CERVERS_TEST_HANDSHAKE_SHORT		128
+#define CERVERS_TEST_HANDSHAKE_LONG			(1 << 16)
+
+// what a test waits so a thread of handshakes takes what it was given
+#define CERVERS_TEST_HANDSHAKE_PAUSE		32
+
+// the connections that are given to a thread between two pauses: less than what it lets wait
+#define CERVERS_TEST_HANDSHAKE_BATCH		(TLS_HANDSHAKES_INCOMING / 2)
+
+// the connections of the test of the end
+#define CERVERS_TEST_HANDSHAKE_PENDING		3
+
+// the peers of the test of the deadline: the silent one and the one that drips
+#define CERVERS_TEST_HANDSHAKE_SLOW			2
+
+// the first byte of a record of a handshake: a peer that sent it is not an idle one
+static const char cervers_handshake_byte = 0x16;
+
+// the header of a record of a handshake of 2^14 - 1 bytes
+static const char cervers_handshake_header[] = { 0x16, 0x03, 0x01, 0x3f, (char) 0xff };
+
+// a record of a type that does not exist
+static const char cervers_handshake_garbage[] = { 0x7f, 0x03, 0x03, 0x00, 0x04, 'a', 'b', 'c', 'd' };
+
+static void cervers_pause (const unsigned int milliseconds) {
+
+	(void) usleep (test_milliseconds (milliseconds) * CERVERS_TEST_MICROSECONDS);
+
+}
+
+// a cerver with TLS that started, with its handshakes in one thread and with their deadline
+static void cervers_handshakes_start (CerversServer *server, const unsigned int timeout) {
+
+	TlsSettings *settings = cervers_create (server);
+
+	tls_settings_set_handshake_threads (settings, 1);
+	tls_settings_set_handshake_timeout_milliseconds (settings, timeout);
+
+	cervers_start (server);
+
+}
+
+// a connection as the accept of the cerver makes it, over a pair of sockets, given to the handshakes
+// returns the end of its peer, -1 when the handshakes did not take it: then it was dropped, as the accept does
+static int cervers_handshakes_give (const CerversServer *server, int *fds) {
+
+	struct sockaddr_storage address;
+	(void) memset (&address, 0, sizeof (address));
+
+	Connection *connection = connection_create (fds[0], &address, PROTOCOL_TCP);
+	test_check_ptr (connection);
+
+	// as the accept does before it gives it away; its setter is not exported
+	__atomic_store_n (&connection->active, true, __ATOMIC_RELEASE);
+
+	if (tls_handshakes_dispatch (server->cerver, connection)) {
+		connection_drop (server->cerver, connection);
+
+		(void) close (fds[1]);
+		fds[1] = -1;
+	}
+
+	return fds[1];
+
+}
+
+static int cervers_handshakes_connect (const CerversServer *server) {
+
+	int fds[2] = { -1, -1 };
+	test_check_int_eq (socketpair (AF_UNIX, SOCK_STREAM, 0, fds), 0, NULL);
+
+	return cervers_handshakes_give (server, fds);
+
+}
+
+// waits until the cerver counted these handshakes that failed with the reason
+static void cervers_wait_failures (const CerversServer *server, const TlsFailure failure, const u64 count) {
+
+	const struct timespec interval = { 0, CERVERS_TEST_POLL_NANOSECONDS };
+	const double deadline = test_wait_now () + (double) (TEST_WAIT_SECONDS * test_time_scale ());
+
+	TlsStats stats = cervers_stats (server);
+	while ((stats.failures[failure] < count) && (test_wait_now () < deadline)) {
+		(void) nanosleep (&interval, NULL);
+		stats = cervers_stats (server);
+	}
+
+	test_check_unsigned_eq ((unsigned int) stats.failures[failure], (unsigned int) count, NULL);
+
+}
+
+// the cerver closed the connection: its peer reads the end, after an alert or without one
+static void cervers_check_closed (const int peer) {
+
+	const double deadline = test_wait_now () + ((double) (TEST_WAIT_SECONDS * test_time_scale ()));
+
+	// until the end of the connection: what the cerver sent before it does not count
+	char buffer[CERVERS_TEST_PATH_SIZE];
+	ssize_t received = 1;
+	while (received && (test_wait_now () < deadline)) {
+		struct pollfd poll_fd = { .fd = peer, .events = POLLIN, .revents = 0 };
+		(void) poll (&poll_fd, 1, CERVERS_TEST_HANDSHAKE_PAUSE);
+
+		received = recv (peer, buffer, sizeof (buffer), MSG_DONTWAIT);
+		if ((received < 0) && (errno == ECONNRESET)) received = 0;
+	}
+
+	test_check_long_int_eq ((long) received, 0, "the cerver did not close the connection");
+
+	(void) close (peer);
+
+}
+
+// a packet is not routed from nor to a connection with TLS: its bytes are records, that splice () would move as
+// they are; nothing leaves and nothing is read
+static void test_cervers_route (void) {
+
+	CerversServer server;
+	(void) cervers_create (&server);
+	cervers_start (&server);
+
+	PacketHeader header;
+	(void) memset (&header, 0, sizeof (PacketHeader));
+	header.packet_type = PACKET_TYPE_APP;
+	header.packet_size = PACKET_HEADER_SIZE + 1;
+	header.version = packet_version_local ();
+
+	for (unsigned int secure = 0; secure < CERVERS_TEST_ROUTE_ENDS; secure++) {
+		int peers[CERVERS_TEST_ROUTE_ENDS] = { -1, -1 };
+		Connection *ends[CERVERS_TEST_ROUTE_ENDS] = { NULL, NULL };
+
+		for (unsigned int index = 0; index < CERVERS_TEST_ROUTE_ENDS; index++) {
+			int fds[2] = { -1, -1 };
+			test_check_int_eq (socketpair (AF_UNIX, SOCK_STREAM, 0, fds), 0, NULL);
+			peers[index] = fds[1];
+
+			struct sockaddr_storage address;
+			(void) memset (&address, 0, sizeof (address));
+			ends[index] = connection_create (fds[0], &address, PROTOCOL_TCP);
+			test_check_ptr (ends[index]);
+
+			// only an active one is closed by its end; its setter is not exported
+			__atomic_store_n (&ends[index]->active, true, __ATOMIC_RELEASE);
+		}
+
+		CryptoTlsContext *context = cervers_context (&server);
+		TlsBlocking *blocking = tls_blocking_create (
+			tls_connection_create (context, true, NULL, NULL, NULL), ends[secure]->socket->sock_fd
+		);
+		cerver_crypto_provider_tls_context_release (context);
+		test_check_ptr (blocking);
+		socket_tls_set (ends[secure]->socket, blocking);
+
+		char byte = 1;
+		test_check_long_int_eq ((long) write (peers[0], &byte, sizeof (byte)), (long) sizeof (byte), NULL);
+
+		size_t sent = 0;
+		test_check_unsigned_eq (packet_route_between_connections (ends[0], ends[1], &header, &sent), 1, NULL);
+		test_check_unsigned_eq ((unsigned int) sent, 0, NULL);
+
+		test_check_long_int_eq (
+			(long) recv (peers[1], &byte, sizeof (byte), MSG_DONTWAIT), -1, "bytes of the packet left"
+		);
+		test_check_long_int_eq (
+			(long) recv (ends[0]->socket->sock_fd, &byte, sizeof (byte), MSG_DONTWAIT), (long) sizeof (byte),
+			"the packet was read"
+		);
+
+		for (unsigned int index = 0; index < CERVERS_TEST_ROUTE_ENDS; index++) {
+			connection_end (ends[index]);
+			connection_delete (ends[index]);
+
+			(void) close (peers[index]);
+		}
+	}
+
+	cervers_end (&server);
+
+}
+
+// a peer that connects and says nothing, and one that never ends its hello: the cerver closes them at the
+// deadline of the handshake, that the bytes of the second one do not move
+static void test_cervers_handshakes_deadline (void) {
+
+	CerversServer server;
+	cervers_handshakes_start (&server, CERVERS_TEST_HANDSHAKE_SHORT);
+
+	// alone first: nothing but its deadline wakes the thread up
+	const int silent = cervers_handshakes_connect (&server);
+	test_check (silent >= 0, NULL);
+
+	cervers_wait_failures (&server, TLS_FAILURE_TIMEOUT, 1);
+
+	const int dripping = cervers_handshakes_connect (&server);
+	test_check (dripping >= 0, NULL);
+
+	// the header of a record of a handshake, as long as a record can be: the bytes that follow never complete it
+	test_check_long_int_eq (
+		(long) write (dripping, cervers_handshake_header, sizeof (cervers_handshake_header)),
+		(long) sizeof (cervers_handshake_header), NULL
+	);
+
+	const double end = test_wait_now () + ((double) (TEST_WAIT_SECONDS * test_time_scale ()));
+	TlsStats stats = cervers_stats (&server);
+	while ((stats.failures[TLS_FAILURE_TIMEOUT] < CERVERS_TEST_HANDSHAKE_SLOW) && (test_wait_now () < end)) {
+		// a write to a peer that was closed fails: that is fine, the stats tell
+		(void) !send (dripping, &cervers_handshake_byte, sizeof (cervers_handshake_byte), MSG_NOSIGNAL | MSG_DONTWAIT);
+
+		cervers_pause (1);
+		stats = cervers_stats (&server);
+	}
+
+	test_check_unsigned_eq ((unsigned int) stats.failures[TLS_FAILURE_TIMEOUT], CERVERS_TEST_HANDSHAKE_SLOW, NULL);
+	test_check_unsigned_eq ((unsigned int) stats.handshakes, 0, NULL);
+	test_check_unsigned_eq ((unsigned int) stats.failures[TLS_FAILURE_PROTOCOL], 0, "the peer that drips was not a slow one");
+
+	cervers_check_closed (silent);
+	cervers_check_closed (dripping);
+
+	cervers_end (&server);
+
+}
+
+// a peer that leaves in its handshake, and one that sends what is not a record: each one is counted with its
+// reason and closed, and the thread goes on with the ones that follow
+static void test_cervers_handshakes_failed (void) {
+
+	CerversServer server;
+	cervers_handshakes_start (&server, CERVERS_TEST_HANDSHAKE_LONG);
+
+	const int left = cervers_handshakes_connect (&server);
+	test_check (left >= 0, NULL);
+	(void) close (left);
+
+	cervers_wait_failures (&server, TLS_FAILURE_CLOSED, 1);
+
+	const int garbage = cervers_handshakes_connect (&server);
+	test_check (garbage >= 0, NULL);
+	test_check_long_int_eq (
+		(long) write (garbage, cervers_handshake_garbage, sizeof (cervers_handshake_garbage)),
+		(long) sizeof (cervers_handshake_garbage), NULL
+	);
+
+	cervers_wait_failures (&server, TLS_FAILURE_PROTOCOL, 1);
+	cervers_check_closed (garbage);
+
+	cervers_end (&server);
+
+}
+
+// the cerver ends with handshakes that did not: they are closed and counted as rejected, and a connection that
+// arrives after it is not taken
+static void test_cervers_handshakes_end (void) {
+
+	CerversServer server;
+	cervers_handshakes_start (&server, CERVERS_TEST_HANDSHAKE_LONG);
+
+	int peers[CERVERS_TEST_HANDSHAKE_PENDING];
+	for (unsigned int index = 0; index < CERVERS_TEST_HANDSHAKE_PENDING; index++) {
+		peers[index] = cervers_handshakes_connect (&server);
+		test_check (peers[index] >= 0, NULL);
+	}
+
+	cerver_tls_end (server.cerver);
+
+	TlsStats stats = cervers_stats (&server);
+	test_check_unsigned_eq (
+		(unsigned int) stats.failures[TLS_FAILURE_REJECTED], CERVERS_TEST_HANDSHAKE_PENDING,
+		"the handshakes that the cerver ended with were not counted"
+	);
+
+	for (unsigned int index = 0; index < CERVERS_TEST_HANDSHAKE_PENDING; index++) {
+		cervers_check_closed (peers[index]);
+	}
+
+	test_check_int_eq (cervers_handshakes_connect (&server), -1, "a cerver that ended took a handshake");
+
+	stats = cervers_stats (&server);
+	test_check_unsigned_eq (
+		(unsigned int) stats.failures[TLS_FAILURE_REJECTED], CERVERS_TEST_HANDSHAKE_PENDING + 1, NULL
+	);
+
+	// cervers_end () ends its TLS again: nothing is left to end
+	cervers_end (&server);
+
+}
+
+// the milliseconds of a handshake that its peer floods, and the room of its socket: 2^18
+#define CERVERS_TEST_HANDSHAKE_FLOODED		4
+#define CERVERS_TEST_FLOOD_ROOM				262144
+
+// the threads that give connections while the cerver ends, the ones that each gives, and the first of them that
+// it gives before the end starts
+#define CERVERS_TEST_RACE_THREADS			4
+#define CERVERS_TEST_RACE_CONNECTIONS		64
+#define CERVERS_TEST_RACE_FIRST				8
+
+// the cervers that end this way
+#define CERVERS_TEST_RACE_ROUNDS			16
+
+typedef struct CerversRacer {
+
+	const CerversServer *server;
+	unsigned int *ready;
+	pthread_t thread;
+	int peers[CERVERS_TEST_RACE_CONNECTIONS];
+
+} CerversRacer;
+
+static void *cervers_race_thread (void *racer_ptr) {
+
+	CerversRacer *racer = (CerversRacer *) racer_ptr;
+
+	for (unsigned int index = 0; index < CERVERS_TEST_RACE_CONNECTIONS; index++) {
+		racer->peers[index] = cervers_handshakes_connect (racer->server);
+
+		if ((index + 1) == CERVERS_TEST_RACE_FIRST) test_counter_add (racer->ready);
+	}
+
+	return NULL;
+
+}
+
+// a record that its peer never stops sending, one byte in each write
+typedef struct CerversFlood {
+
+	int fd;
+	bool stop;
+
+} CerversFlood;
+
+static void *cervers_flood_thread (void *flood_ptr) {
+
+	CerversFlood *flood = (CerversFlood *) flood_ptr;
+
+	const char byte = 1;
+	bool sending = true;
+	while (sending && !__atomic_load_n (&flood->stop, __ATOMIC_ACQUIRE)) {
+		sending = (send (flood->fd, &byte, sizeof (byte), MSG_NOSIGNAL) == (ssize_t) sizeof (byte));
+	}
+
+	return NULL;
+
+}
+
+// a peer whose socket is ready in every round of the thread: its deadline ends its handshake all the same, long
+// before its record ends
+static void test_cervers_handshakes_deadline_flooded (void) {
+
+	CerversServer server;
+	cervers_handshakes_start (&server, test_milliseconds (CERVERS_TEST_HANDSHAKE_FLOODED));
+
+	// each write is a read of the cerver
+	int fds[2] = { -1, -1 };
+	test_check_int_eq (socketpair (AF_UNIX, SOCK_SEQPACKET, 0, fds), 0, NULL);
+
+	const int room = CERVERS_TEST_FLOOD_ROOM;
+	test_check_int_eq (setsockopt (fds[1], SOL_SOCKET, SO_SNDBUF, &room, sizeof (room)), 0, NULL);
+
+	test_check_long_int_eq (
+		(long) send (fds[1], cervers_handshake_header, sizeof (cervers_handshake_header), MSG_NOSIGNAL),
+		(long) sizeof (cervers_handshake_header), NULL
+	);
+
+	// the socket is full before the cerver looks at it
+	const char byte = 1;
+	while (send (fds[1], &byte, sizeof (byte), MSG_NOSIGNAL | MSG_DONTWAIT) == (ssize_t) sizeof (byte));
+
+	CerversFlood flood = { fds[1], false };
+	pthread_t thread;
+	test_check_int_eq (pthread_create (&thread, NULL, cervers_flood_thread, &flood), 0, NULL);
+
+	const int peer = cervers_handshakes_give (&server, fds);
+	test_check (peer >= 0, NULL);
+
+	cervers_wait_failures (&server, TLS_FAILURE_TIMEOUT, 1);
+	test_check_unsigned_eq ((unsigned int) cervers_stats (&server).failures[TLS_FAILURE_PROTOCOL], 0, NULL);
+
+	__atomic_store_n (&flood.stop, true, __ATOMIC_RELEASE);
+	test_check_int_eq (pthread_join (thread, NULL), 0, NULL);
+
+	cervers_check_closed (peer);
+	cervers_end (&server);
+
+}
+
+// connections that are given to the handshakes while the cerver ends: each one is either refused to whoever gave
+// it or closed by the end, and counted once; none is left in a thread that already ended
+static void test_cervers_handshakes_end_racing (void) {
+
+	unsigned int taken = 0;
+
+	for (unsigned int round = 0; round < CERVERS_TEST_RACE_ROUNDS; round++) {
+		CerversServer server;
+		cervers_handshakes_start (&server, CERVERS_TEST_HANDSHAKE_LONG);
+
+		CerversRacer racers[CERVERS_TEST_RACE_THREADS];
+		(void) memset (racers, 0, sizeof (racers));
+
+		unsigned int ready = 0;
+		for (unsigned int index = 0; index < CERVERS_TEST_RACE_THREADS; index++) {
+			racers[index].server = &server;
+			racers[index].ready = &ready;
+
+			test_check_int_eq (
+				pthread_create (&racers[index].thread, NULL, cervers_race_thread, &racers[index]), 0, NULL
+			);
+		}
+
+		// every thread already gave some, and all of them go on while the cerver ends
+		test_check_unsigned_eq (
+			test_wait_counter (&ready, CERVERS_TEST_RACE_THREADS, TEST_WAIT_SECONDS * test_time_scale ()),
+			CERVERS_TEST_RACE_THREADS, NULL
+		);
+
+		cerver_tls_end (server.cerver);
+
+		for (unsigned int index = 0; index < CERVERS_TEST_RACE_THREADS; index++) {
+			test_check_int_eq (pthread_join (racers[index].thread, NULL), 0, NULL);
+		}
+
+		// the threads can give all of theirs before the end: this one is always after it
+		test_check (cervers_handshakes_connect (&server) < 0, "a connection was taken after the end");
+
+		// the ones that it took and the ones that it did not: each one counted once, and none left open
+		test_check_unsigned_eq (
+			(unsigned int) cervers_stats (&server).failures[TLS_FAILURE_REJECTED],
+			(CERVERS_TEST_RACE_THREADS * CERVERS_TEST_RACE_CONNECTIONS) + 1, NULL
+		);
+
+		for (unsigned int index = 0; index < CERVERS_TEST_RACE_THREADS; index++) {
+			for (unsigned int peer = 0; peer < CERVERS_TEST_RACE_CONNECTIONS; peer++) {
+				if (racers[index].peers[peer] >= 0) {
+					cervers_check_closed (racers[index].peers[peer]);
+					taken += 1;
+				}
+			}
+		}
+
+		cervers_end (&server);
+	}
+
+	test_check (taken > 0, "no connection was given before the end");
+
+}
+
+// a thread with its table full: the connection that arrives takes the place of the oldest one that has sent
+// nothing, and when every one sent something it is the one that is closed
+static void test_cervers_handshakes_full (void) {
+
+	// two fds for each connection of the table and for the two that do not fit
+	const rlim_t needed = ((rlim_t) TLS_HANDSHAKES_MAX + CERVERS_TEST_HANDSHAKE_PENDING) * 2 + CERVERS_TEST_PATH_SIZE;
+
+	struct rlimit limit;
+	test_check_int_eq (getrlimit (RLIMIT_NOFILE, &limit), 0, NULL);
+	if (limit.rlim_cur < needed) {
+		limit.rlim_cur = (limit.rlim_max < needed) ? limit.rlim_max : needed;
+		(void) setrlimit (RLIMIT_NOFILE, &limit);
+	}
+
+	// valgrind keeps the limit of the process under the fds of a full table
+	if (limit.rlim_cur < needed) {
+		(void) printf ("\tskipped: a full table of handshakes, without the fds for it\n");
+		return;
+	}
+
+	CerversServer server;
+	cervers_handshakes_start (&server, CERVERS_TEST_HANDSHAKE_LONG);
+
+	int *peers = (int *) calloc (TLS_HANDSHAKES_MAX, sizeof (int));
+	test_check_ptr (peers);
+
+	// the first two say nothing; the others send the start of a record
+	for (unsigned int index = 0; index < TLS_HANDSHAKES_MAX; index++) {
+		peers[index] = cervers_handshakes_connect (&server);
+		test_check (peers[index] >= 0, "a thread with room did not take a handshake");
+
+		if (index >= CERVERS_TEST_HANDSHAKE_SLOW) {
+			test_check_long_int_eq (
+				(long) write (peers[index], &cervers_handshake_byte, sizeof (cervers_handshake_byte)), 1, NULL
+			);
+		}
+
+		if (!(index % CERVERS_TEST_HANDSHAKE_BATCH)) cervers_pause (CERVERS_TEST_HANDSHAKE_PAUSE);
+	}
+
+	cervers_pause (CERVERS_TEST_HANDSHAKE_PAUSE);
+
+	TlsStats stats = cervers_stats (&server);
+	test_check_unsigned_eq ((unsigned int) stats.failures[TLS_FAILURE_TIMEOUT], 0, NULL);
+	test_check_unsigned_eq ((unsigned int) stats.failures[TLS_FAILURE_REJECTED], 0, NULL);
+
+	// one more: the oldest of the two silent ones leaves for it, the other one stays
+	const int more = cervers_handshakes_connect (&server);
+	test_check (more >= 0, NULL);
+	test_check_long_int_eq ((long) write (more, &cervers_handshake_byte, sizeof (cervers_handshake_byte)), 1, NULL);
+
+	cervers_wait_failures (&server, TLS_FAILURE_TIMEOUT, 1);
+	cervers_check_closed (peers[0]);
+
+	char byte = 0;
+	errno = 0;
+	test_check_long_int_eq ((long) recv (peers[1], &byte, sizeof (byte), MSG_DONTWAIT), -1, "the newest idle peer left");
+	test_check_int_eq (errno, EAGAIN, NULL);
+
+	// now it also said something
+	test_check_long_int_eq (
+		(long) write (peers[1], &cervers_handshake_byte, sizeof (cervers_handshake_byte)), 1, NULL
+	);
+
+	cervers_pause (CERVERS_TEST_HANDSHAKE_PAUSE);
+
+	// and another one: nobody is idle, so it is the one that is closed
+	const int last = cervers_handshakes_connect (&server);
+	test_check (last >= 0, NULL);
+
+	cervers_wait_failures (&server, TLS_FAILURE_REJECTED, 1);
+	cervers_check_closed (last);
+
+	stats = cervers_stats (&server);
+	test_check_unsigned_eq ((unsigned int) stats.failures[TLS_FAILURE_TIMEOUT], 1, NULL);
+
+	cerver_tls_end (server.cerver);
+
+	(void) close (more);
+	for (unsigned int index = 1; index < TLS_HANDSHAKES_MAX; index++) (void) close (peers[index]);
+
+	free (peers);
+
+	cervers_end (&server);
+
+}
+
+#pragma endregion
+
 void tls_tests_cervers (const TestCertificates *certificates) {
 
 	(void) printf ("Testing the TLS of a cerver...\n");
@@ -1067,6 +1600,8 @@ void tls_tests_cervers (const TestCertificates *certificates) {
 	test_run (test_cervers_protocols);
 
 	test_run (test_cervers_reload);
+	test_run (test_cervers_started);
+	test_run (test_cervers_start_again);
 	test_run (test_cervers_reload_retry);
 	test_run (test_cervers_reload_signal);
 	test_run (test_cervers_reload_watch);
@@ -1076,8 +1611,14 @@ void tls_tests_cervers (const TestCertificates *certificates) {
 	test_run (test_cervers_reload_end);
 	test_run (test_cervers_reload_listeners_end);
 	test_run (test_cervers_reloads_threads);
-	test_run (test_cervers_started);
-	test_run (test_cervers_start_again);
+
+	test_run (test_cervers_route);
+	test_run (test_cervers_handshakes_deadline);
+	test_run (test_cervers_handshakes_deadline_flooded);
+	test_run (test_cervers_handshakes_failed);
+	test_run (test_cervers_handshakes_end);
+	test_run (test_cervers_handshakes_end_racing);
+	test_run (test_cervers_handshakes_full);
 
 	(void) printf ("Done!\n");
 
