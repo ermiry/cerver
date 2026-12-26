@@ -8,6 +8,7 @@
 
 #include <arpa/inet.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/time.h>
@@ -98,7 +99,22 @@ typedef struct ListenersServer {
 
 #pragma region server
 
+// a connection takes the option of the socket that accepted it: its responses do not wait for the ACK of the one before
+static void listeners_check_no_delay (const HttpReceive *receive) {
+
+	int enabled = 0;
+	socklen_t length = sizeof (int);
+	test_check_int_eq (
+		getsockopt (receive->cr->connection->socket->sock_fd, IPPROTO_TCP, TCP_NODELAY, &enabled, &length), 0, NULL
+	);
+
+	test_check (enabled, "the responses of a connection wait for the ACK of the one before");
+
+}
+
 static void listeners_hello (const HttpReceive *receive, const HttpRequest *request) {
+
+	listeners_check_no_delay (receive);
 
 	(void) http_response_json_msg_send (
 		receive, HTTP_STATUS_OK, request->tls.secure ? "secure" : "plain"

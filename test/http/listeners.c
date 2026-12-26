@@ -7,6 +7,7 @@
 
 #include <arpa/inet.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 
 #include <sys/socket.h>
 #include <sys/time.h>
@@ -60,11 +61,26 @@ static void *listeners_started_event (void *event_data_ptr) {
 
 }
 
+// a connection takes the option of the socket that accepted it: its responses do not wait for the ACK of the one before
+static void listeners_check_no_delay (const HttpReceive *http_receive) {
+
+	int enabled = 0;
+	socklen_t length = sizeof (int);
+	test_check_int_eq (
+		getsockopt (http_receive->cr->connection->socket->sock_fd, IPPROTO_TCP, TCP_NODELAY, &enabled, &length), 0, NULL
+	);
+
+	test_check (enabled, "the responses of a connection wait for the ACK of the one before");
+
+}
+
 static void listeners_handler (
 	const HttpReceive *http_receive, const HttpRequest *request
 ) {
 
 	(void) request;
+
+	listeners_check_no_delay (http_receive);
 
 	HttpResponse *response = http_response_create_json_key_value (HTTP_STATUS_OK, "msg", "served");
 	(void) http_response_send (response, http_receive);
