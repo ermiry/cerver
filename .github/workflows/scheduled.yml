@@ -184,6 +184,27 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
 
+  flaky-http:
+    name: Cerver flaky hunter of HTTP
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: HTTP
+        env:
+          RUN_SECONDS: 600
+        run: bash test/repeat.sh test/bin/http 50
+
+      - name: Upload artifacts
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: repeat-artifacts-http
+          path: ./repeat-artifacts/
+          if-no-files-found: ignore
+          retention-days: 7
+
   repeat:
     name: Cerver flaky hunter
     runs-on: ubuntu-latest
@@ -234,11 +255,6 @@ jobs:
           BUILD: 0
           CERVER_TEST_ADDRESS: '::1'
         run: bash test/repeat.sh balancer/reconnect 50
-
-      - name: HTTP
-        env:
-          BUILD: 0
-        run: bash test/repeat.sh test/bin/http 50
 
       - name: WebSocket
         env:
