@@ -668,11 +668,33 @@ void client_got_disconnected (Client *client) {
 
 }
 
+static bool client_is_received (Client *client) {
+
+	bool received = false;
+
+	(void) pthread_mutex_lock (client->connections->mutex);
+
+	for (ListElement *le = dlist_start (client->connections); le && !received; le = le->next) {
+		received = connection_is_received ((Connection *) le->data);
+	}
+
+	(void) pthread_mutex_unlock (client->connections->mutex);
+
+	return received;
+
+}
+
 // drops a client form the cerver
 // unregisters the client from the cerver and the deletes him
 void client_drop (Cerver *cerver, Client *client) {
 
 	if (cerver && client) {
+		// the threads that receive from its connections remove them, and the last one deletes the client
+		if (client_is_received (client)) {
+			(void) client_disconnect_request (cerver, client, NULL);
+			return;
+		}
+
 		client_unregister_from_cerver (cerver, client);
 		client_delete (client);
 	}
@@ -763,7 +785,39 @@ u8 client_connection_remove (
 
 // closes the connection & then removes it from the client
 // finally deletes the connection
-// moves the socket to the cerver's socket pool
+// returns 0 on success, 1 on error
+u8 client_connection_drop_received (
+	Cerver *cerver, Client *client, Connection *connection
+) {
+
+	u8 retval = 1;
+
+	if (dlist_remove (client->connections, connection, client_connection_same)) {
+		connection_drop (cerver, connection);
+
+		retval = 0;
+	}
+
+	return retval;
+
+}
+
+// returns true if a thread receives from the connection, that is asked to end
+static bool client_connection_drop_request (Client *client, Connection *connection) {
+
+	(void) pthread_mutex_lock (client->connections->mutex);
+
+	const bool received = (
+		client_connection_is_registered (client, connection) && connection_is_received (connection)
+	);
+	if (received) (void) connection_drop_request (connection);
+
+	(void) pthread_mutex_unlock (client->connections->mutex);
+
+	return received;
+
+}
+
 // returns 0 on success, 1 on error
 u8 client_connection_drop (
 	Cerver *cerver, Client *client, Connection *connection
@@ -772,11 +826,8 @@ u8 client_connection_drop (
 	u8 retval = 1;
 
 	if (cerver && client && connection) {
-		if (dlist_remove (client->connections, connection, NULL)) {
-			connection_drop (cerver, connection);
-
-			retval = 0;
-		}
+		retval = client_connection_drop_request (client, connection) ?
+			0 : client_connection_drop_received (cerver, client, connection);
 	}
 
 	return retval;
@@ -904,24 +955,22 @@ bool client_disconnect_request (
 	Cerver *cerver, Client *client, const Connection *connection
 ) {
 
+	// its session id can be the one of a new client before the last thread ends,
+	// a poll keeps it because the teardown of the cerver releases the clients that it has
+	if (cerver->handler_type == CERVER_HANDLER_TYPE_THREADS) (void) client_remove_from_cerver (cerver, client);
+
 	(void) pthread_mutex_lock (client->connections->mutex);
 
 	// the application could have taken the connection out, then its thread ends the client without the mark
 	const bool first = !client->drop_client;
-	const bool marked = first && dlist_is_not_empty (client->connections);
-	if (marked) client->drop_client = true;
+	if (first && dlist_is_not_empty (client->connections)) client->drop_client = true;
 
 	for (ListElement *le = dlist_start (client->connections); le; le = le->next) {
 		if (le->data != connection) (void) connection_drop_request ((Connection *) le->data);
 	}
 
+	// from here the last of its threads can delete the client
 	(void) pthread_mutex_unlock (client->connections->mutex);
-
-	// its session id can be the one of a new client before the last thread ends,
-	// a poll keeps it because the teardown of the cerver releases the clients that it has
-	if (marked && (cerver->handler_type == CERVER_HANDLER_TYPE_THREADS)) {
-		(void) client_remove_from_cerver (cerver, client);
-	}
 
 	return first;
 
@@ -937,7 +986,7 @@ void client_remove_closed_connection (
 	bool closed = false;
 
 	// the client that is not in the map was already deleted
-	if (client_get_with_sock_fd (cerver, sock_fd) == client) {
+	if (client && (client_get_with_sock_fd (cerver, sock_fd) == client)) {
 		(void) pthread_mutex_lock (client->connections->mutex);
 		closed = client_connection_is_registered (client, connection) && (connection->socket == socket);
 		(void) pthread_mutex_unlock (client->connections->mutex);

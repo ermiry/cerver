@@ -48,6 +48,15 @@ CERVER_HIDDEN void connection_receiving_deleted (const Connection *connection);
 
 /**
  * @internal
+ * @brief A thread of a cerver receives from the connection, and it is the one that removes it.
+ *
+ * @param[in] connection a connection with a socket
+ * @return true if it has one
+ */
+CERVER_HIDDEN bool connection_is_received (Connection *connection);
+
+/**
+ * @internal
  * @brief The connection leaves the cerver: no thread receives from it, and the one that has it closes it.
  *
  * @param[in,out] connection a connection with a socket
