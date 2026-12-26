@@ -23,6 +23,7 @@
 #include <cerver/auth/sessions.h>
 
 #include <cerver/connection/connection.h>
+#include <cerver/connection/end.h>
 
 #include <cerver/core/cerver.h>
 #include <cerver/core/end.h>
@@ -195,6 +196,9 @@ typedef struct ServedCerver {
 	// the connections of clients that ended
 	unsigned int ended;
 
+	// while it is set, the handler ends the connection of each packet
+	bool ends;
+
 } ServedCerver;
 
 // only one cerver serves at a time: the handlers of the application reach it from here
@@ -242,6 +246,8 @@ static void served_handler (void *packet_ptr) {
 
 	(void) __atomic_fetch_add (&served->bytes, packet->data_size, __ATOMIC_ACQ_REL);
 	(void) __atomic_fetch_add (&served->packets, 1, __ATOMIC_ACQ_REL);
+
+	if (__atomic_load_n (&served->ends, __ATOMIC_ACQUIRE)) connection_end (packet->connection);
 
 }
 
@@ -812,6 +818,64 @@ static void test_served_first_packet (void) {
 
 	served_first_packet (CERVER_HANDLER_TYPE_POLL);
 	served_first_packet (CERVER_HANDLER_TYPE_THREADS);
+
+}
+
+// waits until the cerver has no connections of clients
+static void served_wait_empty (const ServedCerver *served) {
+
+	const double deadline = test_wait_now () + (double) (TEST_WAIT_SECONDS * test_time_scale ());
+	while (
+		__atomic_load_n (&served->cerver->stats->current_active_client_connections, __ATOMIC_ACQUIRE)
+		&& (test_wait_now () < deadline)
+	) {
+		served_wait ();
+	}
+
+	test_check_unsigned_eq (
+		(unsigned int) __atomic_load_n (&served->cerver->stats->current_active_client_connections, __ATOMIC_ACQUIRE),
+		0, NULL
+	);
+
+}
+
+// the handler ends the connection of a packet that no fd announced: the thread that read it from the session
+// takes the connection out of the cerver, and the packet behind it is not handled
+static void served_handler_ends (const CerverHandlerType handler_type) {
+
+	ServedCerver served;
+	(void) served_create (&served, handler_type, false);
+
+	// a read gives one packet
+	cerver_set_receive_buffer_size (served.cerver, PACKET_HEADER_SIZE + SERVED_TEST_DATA_SIZE);
+	__atomic_store_n (&served.ends, true, __ATOMIC_RELEASE);
+
+	served_start (&served);
+
+	char packets[(PACKET_HEADER_SIZE + SERVED_TEST_DATA_SIZE) * 2];
+	size_t size = served_packet (packets, PACKET_TYPE_APP, SERVED_TEST_REQUEST, SERVED_TEST_DATA_SIZE);
+	size += served_packet (packets + size, PACKET_TYPE_APP, SERVED_TEST_REQUEST, SERVED_TEST_DATA_SIZE);
+
+	ServedClient client;
+	served_client_connect (&client);
+	served_client_handshake (&client, packets, size);
+
+	test_check_true (served_wait_count (&served.packets, 1));
+	test_check_true (served_client_closed (&client));
+
+	test_check_true (served_wait_count (&served.ended, 1));
+	if (handler_type == CERVER_HANDLER_TYPE_POLL) served_wait_empty (&served);
+	test_check_unsigned_eq (__atomic_load_n (&served.packets, __ATOMIC_ACQUIRE), 1, NULL);
+
+	served_client_end (&client);
+	served_end (&served);
+
+}
+
+static void test_served_handler_ends (void) {
+
+	served_handler_ends (CERVER_HANDLER_TYPE_POLL);
+	served_handler_ends (CERVER_HANDLER_TYPE_THREADS);
 
 }
 
@@ -2304,6 +2368,7 @@ void tls_tests_served (const TestCertificates *certificates) {
 
 	test_run (test_served_registers);
 	test_run (test_served_first_packet);
+	test_run (test_served_handler_ends);
 	test_run (test_served_first_packet_on_hold);
 	test_run (test_served_on_hold_buffer);
 	test_run (test_served_on_hold_full);
