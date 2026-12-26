@@ -736,6 +736,9 @@ int main (void) {
 	// the metrics of the application
 	http_tests_metric ();
 
+	// the ranges, the cache and the compressed files of the static paths
+	http_tests_files ();
+
 	// a real cerver with two ports, and routes that are only served in one
 	http_tests_listeners ();
 
