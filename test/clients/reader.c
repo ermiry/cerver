@@ -327,13 +327,13 @@ static void reader_test_response_endless_with_start (const char *start) {
 
 	HttpRequestClientReaderError error = HTTP_REQUEST_CLIENT_READER_ERROR_NONE;
 	size_t fed = 0;
-	while ((error == HTTP_REQUEST_CLIENT_READER_ERROR_NONE) && (fed < (HTTP_HEADERS_BUFFER_MAX * 2))) {
+	while ((error == HTTP_REQUEST_CLIENT_READER_ERROR_NONE) && (fed < (HTTP_HEADERS_LENGTH_DEFAULT * 2))) {
 		error = http_request_client_reader_feed (reader, letters, sizeof (letters));
 		fed += sizeof (letters);
 	}
 
 	test_check_unsigned_eq (error, HTTP_REQUEST_CLIENT_READER_ERROR_MEMORY, start);
-	test_check (fed <= (HTTP_HEADERS_BUFFER_MAX + sizeof (letters)), "the header took more bytes than the limit");
+	test_check (fed <= (HTTP_HEADERS_LENGTH_DEFAULT + sizeof (letters)), "the header took more bytes than the limit");
 	test_check_unsigned_eq (response.ends, 0, NULL);
 
 	http_request_client_reader_delete (reader);

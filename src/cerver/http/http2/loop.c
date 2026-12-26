@@ -60,10 +60,6 @@
 // a WebSocket was aborted: its stream is reset
 #define HTTP2_LOOP_REQUEST_CANCEL				(1u << 4)
 
-// the largest payload of the frames of a response, also for a client that takes larger ones: the other streams wait
-// for the whole frame of the one that has its turn
-#define HTTP2_LOOP_FRAME_SIZE					(1 << 16)
-
 // a timer goes past its deadline, never before it
 #define HTTP2_LOOP_TIMER_MARGIN					1
 
@@ -765,7 +761,10 @@ static u8 http2_loop_trailers_keep (Http2Stream *stream, const HttpHeaders *trai
 
 	HttpHeaders *kept = (HttpHeaders *) malloc (sizeof (HttpHeaders));
 	if (kept) {
+		// the list that is copied was already limited
 		http_headers_init (kept);
+		http_headers_set_max_length (kept, HTTP_HEADERS_LENGTH_MAX);
+
 		stream->queued_trailers = kept;
 
 		retval = 0;
@@ -1225,7 +1224,7 @@ static size_t http2_loop_data_length (const Http2Connection *connection, const H
 
 	const size_t count = http2_bytes_count (&stream->queued);
 
-	i64 length = (count < HTTP2_LOOP_FRAME_SIZE) ? (i64) count : (i64) HTTP2_LOOP_FRAME_SIZE;
+	i64 length = (count < HTTP2_DATA_MAX_SIZE) ? (i64) count : (i64) HTTP2_DATA_MAX_SIZE;
 	if (length > (i64) connection->peer_max_frame_size) length = (i64) connection->peer_max_frame_size;
 	if (length > stream->send_window) length = stream->send_window;
 	if (length > connection->send_window) length = connection->send_window;

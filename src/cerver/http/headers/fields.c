@@ -9,6 +9,8 @@
 
 #include "cerver/types/types.h"
 
+#include "cerver/utils/log.h"
+
 #include "cerver/http/headers/fields.h"
 #include "cerver/http/headers/internal.h"
 
@@ -99,6 +101,7 @@ void http_headers_init (HttpHeaders *headers) {
 	headers->fields_size = HTTP_HEADERS_FIELDS_SIZE;
 
 	headers->length = 0;
+	headers->max_length = HTTP_HEADERS_LENGTH_DEFAULT;
 
 	headers->buffer = NULL;
 	headers->buffer_size = HTTP_HEADERS_BUFFER_SIZE;
@@ -111,18 +114,34 @@ void http_headers_reset (HttpHeaders *headers) {
 		if (headers->fields) free (headers->fields);
 		if (headers->buffer) free (headers->buffer);
 
+		const size_t max_length = headers->max_length;
 		http_headers_init (headers);
+		headers->max_length = max_length;
 	}
 
 }
 
-// makes room for one more field, the allocated ones replace the ones inside the list
-static bool http_headers_reserve_field (HttpHeaders *headers) {
+void http_headers_set_max_length (
+	HttpHeaders *headers, const size_t max_length
+) {
 
-	bool reserved = headers->count < headers->fields_size;
+	headers->max_length = max_length ? max_length : HTTP_HEADERS_LENGTH_DEFAULT;
 
-	if (!reserved && (headers->fields_size < HTTP_HEADERS_FIELDS_MAX)) {
-		const unsigned int size = headers->fields_size * http_headers_growth_factor;
+	if (headers->max_length > HTTP_HEADERS_LENGTH_MAX) headers->max_length = HTTP_HEADERS_LENGTH_MAX;
+
+}
+
+// makes room for the fields, the allocated ones replace the ones inside the list
+static bool http_headers_reserve_fields (
+	HttpHeaders *headers, const unsigned int count
+) {
+
+	bool reserved = count <= headers->fields_size;
+
+	// their number is limited by the length of their lines
+	if (!reserved) {
+		unsigned int size = headers->fields_size;
+		while (size < count) size *= http_headers_growth_factor;
 
 		HttpHeaderField *fields = (HttpHeaderField *) malloc (size * sizeof (HttpHeaderField));
 		if (fields) {
@@ -144,18 +163,16 @@ static bool http_headers_reserve_field (HttpHeaders *headers) {
 
 }
 
-// makes room for the line, the allocated buffer replaces the one inside the list
-static bool http_headers_reserve_line (
-	HttpHeaders *headers, const size_t line_length
+// makes room for the lines, the allocated buffer replaces the one inside the list
+static bool http_headers_reserve_lines (
+	HttpHeaders *headers, const size_t length
 ) {
 
-	const size_t needed = headers->length + line_length;
+	bool reserved = length <= headers->buffer_size;
 
-	bool reserved = needed <= headers->buffer_size;
-
-	if (!reserved && (needed <= HTTP_HEADERS_BUFFER_MAX)) {
+	if (!reserved) {
 		size_t size = headers->buffer_size;
-		while (size < needed) size *= http_headers_growth_factor;
+		while (size < length) size *= http_headers_growth_factor;
 
 		char *buffer = (char *) malloc (size);
 		if (buffer) {
@@ -171,6 +188,17 @@ static bool http_headers_reserve_line (
 	}
 
 	return reserved;
+
+}
+
+// makes room for a list with that many fields and bytes, without it the list is as it was
+static bool http_headers_reserve (
+	HttpHeaders *headers, const unsigned int count, const size_t length
+) {
+
+	return (length <= headers->max_length)
+		&& http_headers_reserve_fields (headers, count)
+		&& http_headers_reserve_lines (headers, length);
 
 }
 
@@ -195,6 +223,35 @@ static void http_headers_write_line (
 
 }
 
+static size_t http_headers_line_length (
+	const size_t name_length, const size_t value_length
+) {
+
+	return name_length + http_headers_value_separator_length
+		+ value_length + http_headers_line_end_length;
+
+}
+
+// the name and the value are already valid, and the list has room for them
+static void http_headers_append_reserved (
+	HttpHeaders *headers, const http_header type,
+	const char *name, const size_t name_length,
+	const char *value, const size_t value_length
+) {
+
+	http_headers_write_line (headers, name, name_length, value, value_length);
+
+	HttpHeaderField *field = http_headers_fields (headers) + headers->count;
+	field->type = type;
+	field->offset = (unsigned int) headers->length;
+	field->name_length = (unsigned short) name_length;
+	field->value_length = (unsigned int) value_length;
+
+	headers->length += http_headers_line_length (name_length, value_length);
+	headers->count += 1;
+
+}
+
 // the name and the value are already valid
 static u8 http_headers_append (
 	HttpHeaders *headers, const http_header type,
@@ -205,27 +262,16 @@ static u8 http_headers_append (
 	u8 retval = 1;
 
 	// a value that can not fit is rejected before its length is added
-	if (value_length <= HTTP_HEADERS_BUFFER_MAX) {
-		const size_t line_length = name_length + http_headers_value_separator_length
-			+ value_length + http_headers_line_end_length;
+	if (
+		(value_length <= headers->max_length)
+		&& http_headers_reserve (
+			headers, headers->count + 1,
+			headers->length + http_headers_line_length (name_length, value_length)
+		)
+	) {
+		http_headers_append_reserved (headers, type, name, name_length, value, value_length);
 
-		if (
-			http_headers_reserve_field (headers)
-			&& http_headers_reserve_line (headers, line_length)
-		) {
-			http_headers_write_line (headers, name, name_length, value, value_length);
-
-			HttpHeaderField *field = http_headers_fields (headers) + headers->count;
-			field->type = type;
-			field->offset = (unsigned int) headers->length;
-			field->name_length = (unsigned short) name_length;
-			field->value_length = (unsigned int) value_length;
-
-			headers->length += line_length;
-			headers->count += 1;
-
-			retval = 0;
-		}
+		retval = 0;
 	}
 
 	return retval;
@@ -365,6 +411,61 @@ static unsigned int http_headers_remove_matches (
 
 }
 
+// how many headers match, and the bytes of their lines
+static unsigned int http_headers_matches (
+	const HttpHeaders *headers,
+	const http_header type, const char *name, const size_t name_length,
+	size_t *length
+) {
+
+	unsigned int matches = 0;
+
+	*length = 0;
+
+	const HttpHeaderField *fields = http_headers_fields_read (headers);
+	for (unsigned int idx = 0; idx < headers->count; idx++) {
+		if (http_headers_field_matches (headers, &fields[idx], type, name, name_length)) {
+			*length += http_headers_field_length (&fields[idx]);
+			matches += 1;
+		}
+	}
+
+	return matches;
+
+}
+
+// the headers that match are removed only when there is room for the one that replaces them
+static u8 http_headers_replace (
+	HttpHeaders *headers, const http_header type,
+	const char *name, const size_t name_length,
+	const char *value, const size_t value_length
+) {
+
+	u8 retval = 1;
+
+	size_t matches_length = 0;
+	const unsigned int matches = http_headers_matches (
+		headers, type, name, name_length, &matches_length
+	);
+
+	if (
+		(value_length <= headers->max_length)
+		&& http_headers_reserve (
+			headers, headers->count - matches + 1,
+			headers->length - matches_length + http_headers_line_length (name_length, value_length)
+		)
+	) {
+		if (matches) (void) http_headers_remove_matches (headers, type, name, name_length);
+
+		http_headers_append_reserved (headers, type, name, name_length, value, value_length);
+
+		retval = 0;
+	}
+
+	return retval;
+
+}
+
 u8 http_headers_set (
 	HttpHeaders *headers, const http_header type,
 	const char *value, const size_t value_length
@@ -376,9 +477,9 @@ u8 http_headers_set (
 		headers && http_headers_type_is_known (type)
 		&& http_header_value_is_valid (value, value_length)
 	) {
-		(void) http_headers_remove_matches (headers, type, NULL, 0);
+		const char *name = http_header_to_string (type);
 
-		retval = http_headers_add (headers, type, value, value_length);
+		retval = http_headers_replace (headers, type, name, strlen (name), value, value_length);
 	}
 
 	return retval;
@@ -397,14 +498,40 @@ u8 http_headers_set_with_name (
 		headers && http_header_name_is_valid (name, name_length)
 		&& http_header_value_is_valid (value, value_length)
 	) {
-		(void) http_headers_remove_matches (
-			headers, http_headers_name_type (name, name_length), name, name_length
-		);
+		const http_header type = http_headers_name_type (name, name_length);
 
-		retval = http_headers_add_with_name (headers, name, name_length, value, value_length);
+		retval = http_headers_type_is_known (type) ?
+			http_headers_set (headers, type, value, value_length) :
+			http_headers_replace (headers, type, name, name_length, value, value_length);
 	}
 
 	return retval;
+
+}
+
+void http_headers_log_rejected (
+	const HttpHeaders *headers, const char *name,
+	const char *value, const size_t value_length
+) {
+
+	// a name that is not valid can have a new line, that would write another line in the log
+	if (!http_header_name_is_valid (name, strlen (name))) {
+		cerver_log_warning ("A header with a name that is not valid was not added");
+	}
+
+	else if (http_header_value_is_valid (value, value_length)) {
+		cerver_log_warning (
+			"The %s header was not added, its value has %zu bytes and the headers have %zu of %zu",
+			name, value_length, headers->length, headers->max_length
+		);
+	}
+
+	else {
+		cerver_log_warning (
+			"The value of the %s header has a CR, a LF or a NUL, it was not added",
+			name
+		);
+	}
 
 }
 

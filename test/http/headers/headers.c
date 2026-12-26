@@ -267,6 +267,10 @@ static void test_http_header_type_by_string_hash (void) {
 #define LIST_LONG_VALUE_SIZE		300
 #define LIST_MANY_FIELDS			40
 #define LIST_FILL_VALUE_SIZE		1000
+#define LIST_REPLACE_MAX_LENGTH		64
+#define LIST_REPLACE_FIELDS			300
+// the lines "Via: v\r\n" that fill a list
+#define LIST_LIMIT_FIELDS			(HTTP_HEADERS_LENGTH_DEFAULT >> 3)
 #define LIST_NUMBER_SIZE			16
 
 static const char *list_json = { "application/json" };
@@ -686,14 +690,14 @@ static void test_http_headers_list_limits (void) {
 	unsigned int added = 0;
 	while (!http_headers_add (&headers, HTTP_HEADER_SET_COOKIE, fill_value, LIST_FILL_VALUE_SIZE)) {
 		added += 1;
-		test_check (added <= HTTP_HEADERS_BUFFER_MAX / LIST_FILL_VALUE_SIZE, NULL);
+		test_check (added <= HTTP_HEADERS_LENGTH_DEFAULT / LIST_FILL_VALUE_SIZE, NULL);
 	}
 
 	test_check (added > 0, NULL);
 	test_check_unsigned_eq (headers.count, added, NULL);
-	test_check (headers.length <= HTTP_HEADERS_BUFFER_MAX, NULL);
-	test_check (headers.buffer_size <= HTTP_HEADERS_BUFFER_MAX, NULL);
-	test_check (headers.length + LIST_FILL_VALUE_SIZE > HTTP_HEADERS_BUFFER_MAX, NULL);
+	test_check (headers.length <= HTTP_HEADERS_LENGTH_DEFAULT, NULL);
+	test_check (headers.buffer_size <= HTTP_HEADERS_LENGTH_DEFAULT, NULL);
+	test_check (headers.length + LIST_FILL_VALUE_SIZE > HTTP_HEADERS_LENGTH_DEFAULT, NULL);
 
 	// a small one still fits, and the ones it had are complete
 	test_check_unsigned_eq (http_headers_add (&headers, HTTP_HEADER_ETAG, "t", strlen ("t")), 0, NULL);
@@ -707,26 +711,75 @@ static void test_http_headers_list_limits (void) {
 	http_headers_reset (&headers);
 
 	// a value bigger than all the lines of a list
-	char *huge_value = (char *) malloc (HTTP_HEADERS_BUFFER_MAX + 1);
+	char *huge_value = (char *) malloc (HTTP_HEADERS_LENGTH_DEFAULT + 1);
 	test_check_ptr (huge_value);
-	(void) memset (huge_value, 'h', HTTP_HEADERS_BUFFER_MAX + 1);
-	test_check_unsigned_eq (http_headers_add (&headers, HTTP_HEADER_LOCATION, huge_value, HTTP_HEADERS_BUFFER_MAX + 1), 1, NULL);
-	test_check_unsigned_eq (http_headers_add (&headers, HTTP_HEADER_LOCATION, huge_value, HTTP_HEADERS_BUFFER_MAX), 1, NULL);
+	(void) memset (huge_value, 'h', HTTP_HEADERS_LENGTH_DEFAULT + 1);
+	test_check_unsigned_eq (http_headers_add (&headers, HTTP_HEADER_LOCATION, huge_value, HTTP_HEADERS_LENGTH_DEFAULT + 1), 1, NULL);
+	test_check_unsigned_eq (http_headers_add (&headers, HTTP_HEADER_LOCATION, huge_value, HTTP_HEADERS_LENGTH_DEFAULT), 1, NULL);
 	test_check_unsigned_eq (headers.count, 0, NULL);
 	free (huge_value);
 
-	// the most fields
-	for (unsigned int idx = 0; idx < HTTP_HEADERS_FIELDS_MAX; idx++) {
+	// the fields are only limited by the length of their lines
+	for (unsigned int idx = 0; idx < LIST_LIMIT_FIELDS; idx++) {
 		test_check_unsigned_eq (http_headers_add (&headers, HTTP_HEADER_VIA, "v", strlen ("v")), 0, NULL);
 	}
 
-	test_check_unsigned_eq (http_headers_add (&headers, HTTP_HEADER_VIA, "v", strlen ("v")), 1, NULL);
-	test_check_unsigned_eq (headers.count, HTTP_HEADERS_FIELDS_MAX, NULL);
-	test_check_unsigned_eq (headers.fields_size, HTTP_HEADERS_FIELDS_MAX, NULL);
+	test_check_unsigned_eq (headers.count, LIST_LIMIT_FIELDS, NULL);
+	test_check_unsigned_eq (headers.length, HTTP_HEADERS_LENGTH_DEFAULT, NULL);
+	test_check_unsigned_eq (http_headers_add (&headers, HTTP_HEADER_VIA, "", 0), 1, NULL);
 
-	test_check_unsigned_eq (http_headers_remove (&headers, HTTP_HEADER_VIA), HTTP_HEADERS_FIELDS_MAX, NULL);
+	test_check_unsigned_eq (http_headers_remove (&headers, HTTP_HEADER_VIA), LIST_LIMIT_FIELDS, NULL);
 	test_check_unsigned_eq (headers.count, 0, NULL);
 	test_check_unsigned_eq (headers.length, 0, NULL);
+
+	http_headers_reset (&headers);
+
+}
+
+// the limit is of all the lines, a list that can not take the new header keeps the one that it had
+static void test_http_headers_list_replace_limits (void) {
+
+	HttpHeaders headers;
+	http_headers_init (&headers);
+
+	// "ETag: " + 56 + "\r\n"
+	http_headers_set_max_length (&headers, LIST_REPLACE_MAX_LENGTH);
+	test_check_unsigned_eq (headers.max_length, LIST_REPLACE_MAX_LENGTH, NULL);
+
+	char value[LIST_REPLACE_MAX_LENGTH];
+	(void) memset (value, 'r', LIST_REPLACE_MAX_LENGTH);
+
+	const size_t exact_length = LIST_REPLACE_MAX_LENGTH - strlen ("ETag: \r\n");
+
+	test_check_unsigned_eq (http_headers_set (&headers, HTTP_HEADER_ETAG, "t", strlen ("t")), 0, NULL);
+	test_check_unsigned_eq (http_headers_set (&headers, HTTP_HEADER_ETAG, value, exact_length + 1), 1, NULL);
+	list_check_lines (&headers, "ETag: t\r\n");
+
+	// the bytes of the header that is replaced are free for the new one
+	test_check_unsigned_eq (http_headers_set (&headers, HTTP_HEADER_ETAG, value, exact_length), 0, NULL);
+	test_check_unsigned_eq (headers.length, LIST_REPLACE_MAX_LENGTH, NULL);
+	test_check_unsigned_eq (http_headers_set (&headers, HTTP_HEADER_ETAG, value, exact_length), 0, NULL);
+	test_check_unsigned_eq (headers.count, 1, NULL);
+	test_check_unsigned_eq (http_headers_add (&headers, HTTP_HEADER_VIA, "", 0), 1, NULL);
+
+	// the limit is kept by a reset
+	http_headers_reset (&headers);
+	test_check_unsigned_eq (headers.max_length, LIST_REPLACE_MAX_LENGTH, NULL);
+
+	http_headers_set_max_length (&headers, 0);
+	test_check_unsigned_eq (headers.max_length, HTTP_HEADERS_LENGTH_DEFAULT, NULL);
+	http_headers_set_max_length (&headers, (size_t) HTTP_HEADERS_LENGTH_MAX + 1);
+	test_check_unsigned_eq (headers.max_length, HTTP_HEADERS_LENGTH_MAX, NULL);
+
+	// a list with many fields replaces a header
+	http_headers_set_max_length (&headers, 0);
+	for (unsigned int idx = 0; idx < LIST_REPLACE_FIELDS; idx++) {
+		test_check_unsigned_eq (http_headers_add (&headers, HTTP_HEADER_VIA, "v", strlen ("v")), 0, NULL);
+	}
+
+	test_check_unsigned_eq (http_headers_set (&headers, HTTP_HEADER_ETAG, "a", strlen ("a")), 0, NULL);
+	test_check_unsigned_eq (http_headers_set (&headers, HTTP_HEADER_ETAG, "b", strlen ("b")), 0, NULL);
+	test_check_unsigned_eq (headers.count, LIST_REPLACE_FIELDS + 1, NULL);
 
 	http_headers_reset (&headers);
 
@@ -755,6 +808,8 @@ void http_tests_headers (void) {
 	test_http_headers_list_grow_fields ();
 
 	test_http_headers_list_limits ();
+
+	test_http_headers_list_replace_limits ();
 
 	test_http_header_type_by_string_hash ();
 

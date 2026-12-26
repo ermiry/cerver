@@ -70,7 +70,7 @@
 /** @brief The size of the digits of the biggest length of a body. */
 #define HTTP_RESPONSE_CONTENT_LENGTH_SIZE		32
 
-/** @brief The size of the longest value of a header that is written with a format. */
+/** @brief The size of the values of the headers that are written with a format without more memory. */
 #define HTTP_RESPONSE_HEADER_FORMAT_SIZE		(1 << 10)
 
 /** @brief A response is sent as its header and its data, in a single system call. */
@@ -165,6 +165,12 @@ struct _HttpResponse {
 	 * headers does not allocate it.
 	 */
 	char header_buffer[HTTP_RESPONSE_HEADER_BUFFER_SIZE];
+
+	/** @brief There was no memory for a header that describes the body, so the response is not sent. */
+	bool incomplete;
+
+	/** @brief The header was compiled with the default headers of the HTTP cerver of its request. */
+	bool header_has_defaults;
 
 	/** @brief The body of the response. */
 	void *data;
@@ -415,7 +421,7 @@ CERVER_EXPORT u8 http_response_add_header (
  * @param[in] format the printf () format of the value
  * @param[in] ... the arguments of the format
  * @retval 0 the header was set
- * @retval 1 a NULL argument, a value longer than #HTTP_RESPONSE_HEADER_FORMAT_SIZE - 1 (it is not added cut) or one
+ * @retval 1 a NULL argument, a value that does not fit or one
  * that is not valid
  */
 CERVER_EXPORT u8 http_response_add_custom_header (

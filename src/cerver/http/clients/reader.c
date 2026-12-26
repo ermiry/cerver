@@ -141,7 +141,7 @@ static int http_request_client_reader_header (
 	HttpRequestClientReader *reader, HttpRequestClientReaderBuffer *buffer, const char *at, const size_t length
 ) {
 
-	const bool fits = (reader->field.used + reader->value.used + length) <= HTTP_HEADERS_BUFFER_MAX;
+	const bool fits = (reader->field.used + reader->value.used + length) <= HTTP_HEADERS_LENGTH_DEFAULT;
 
 	return (fits && http_request_client_reader_buffer_append (buffer, at, length)) ?
 		0 : http_request_client_reader_stop (reader, HTTP_REQUEST_CLIENT_READER_ERROR_MEMORY);
