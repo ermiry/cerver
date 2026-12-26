@@ -68,6 +68,10 @@ typedef struct HttpStream {
 	HttpStreamState state;
 	/** @brief The body is sent with Transfer-Encoding: chunked (an HTTP/1.1 or newer request). */
 	bool chunked;
+	/** @brief The body ends with its connection: neither chunks nor HTTP/2 tell its end. */
+	bool until_close;
+	/** @brief The handler aborted the body: its client must not find the end of the response. */
+	bool aborted;
 
 } HttpStream;
 
@@ -118,6 +122,17 @@ CERVER_PRIVATE u8 http_response_stream_write (
  * @note For the internal methods of cerver.
  */
 CERVER_PRIVATE u8 http_response_stream_end (
+	const struct _HttpReceive *http_receive
+);
+
+/**
+ * @brief Ends a stream without the end of its body, see cerver_http_response_stream_abort ().
+ *
+ * @param[in] http_receive the receive of the request
+ * @retval 0 the stream was aborted, or it had already failed; the one of a HEAD request has no body and is not cut
+ * @retval 1 a NULL receive, or a stream that was not started or that was already ended
+ */
+CERVER_PRIVATE u8 http_response_stream_abort (
 	const struct _HttpReceive *http_receive
 );
 

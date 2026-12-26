@@ -4813,6 +4813,12 @@ u8 cerver_http_response_stream_end (CerverHttpContext *context) {
 
 }
 
+u8 cerver_http_response_stream_abort (CerverHttpContext *context) {
+
+	return context ? http_response_stream_abort (context) : 1;
+
+}
+
 bool cerver_http_response_stream_is_active (const CerverHttpContext *context) {
 
 	return context ? http_response_stream_is_active (context) : false;

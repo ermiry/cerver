@@ -7,6 +7,7 @@
 
 #include <sys/sendfile.h>
 #include <sys/socket.h>
+#include <sys/syscall.h>
 #include <sys/types.h>
 #include <sys/uio.h>
 #include <unistd.h>
@@ -761,6 +762,55 @@ static void http_connection_end (HttpConnection *connection) {
 
 }
 
+// the end of the connection is the end of its response: the body of a stream without chunks
+static bool http_connection_ends_body (const HttpConnection *connection) {
+
+	return connection->receive.stream.until_close && !http_connection_is_stream (connection);
+
+}
+
+// the response of a connection that ends its body was aborted: it ends with a reset
+static bool http_connection_is_cut (const HttpConnection *connection) {
+
+	return connection->receive.stream.aborted && http_connection_ends_body (connection);
+
+}
+
+// a connect () to no address sends a reset without a FIN before it, and the socket stays open for its close
+// who completes a request can ask for its client meanwhile: the kernel orders the calls on a socket, and TSan takes the
+// connect () of the libc as the start of another socket, so this is the call of the system
+static void http_connection_socket_reset (const int sock_fd) {
+
+	struct sockaddr address;
+	(void) memset (&address, 0, sizeof (struct sockaddr));
+	address.sa_family = AF_UNSPEC;
+
+	const long disconnected = syscall (SYS_connect, sock_fd, &address, sizeof (struct sockaddr));
+	(void) disconnected;
+
+}
+
+static void http_connection_cut (HttpConnection *connection) {
+
+	http_connection_socket_reset (http_connection_fd (connection));
+
+	http_connection_end (connection);
+
+}
+
+// a stream without chunks whose output failed is not complete either: a close would send a FIN after what the
+// socket still has, and its client would take a cut body as a whole one. The answer that the loop gave to a request
+// that nobody completed is whole, also when a stream was started after it
+static void http_connection_failed_end (HttpConnection *connection) {
+
+	const bool of_loop =
+		__atomic_load_n (&connection->output_owner, __ATOMIC_SEQ_CST) == HTTP_CONNECTION_OUTPUT_LOOP;
+
+	if (!of_loop && http_connection_ends_body (connection)) http_connection_cut (connection);
+	else http_connection_end (connection);
+
+}
+
 // closes a connection whose request ended: what the client already sent is read first,
 // a close with data that was not read answers with a RST that can destroy the response.
 // A socket whose read is in the backend is not read here: the backend ends that read
@@ -1361,6 +1411,7 @@ static void http_connection_socket_proceed (
 
 		default:
 			if (connection->receive.upgraded) http_connection_upgrade (connection);
+			else if (http_connection_is_cut (connection)) http_connection_cut (connection);
 			else http_connection_close (connection);
 			break;
 	}
@@ -1377,8 +1428,14 @@ static void http_connection_proceed (
 	connection->next = HTTP_CONNECTION_NEXT_NONE;
 
 	if (http_connection_next_ends_response (next) && http_connection_has_request (connection)) {
+		if (connection->receive.stream.aborted) {
+			http_receive_response_aborted (
+				&connection->receive, __atomic_load_n (&connection->output_sent, __ATOMIC_SEQ_CST)
+			);
+		}
+
 		// the response of a stream that can not end as its head said was not sent: its client gets a reset
-		if (http_connection_is_stream (connection) && !http2_stream_response_is_whole (connection->stream)) {
+		else if (http_connection_is_stream (connection) && !http2_stream_response_is_whole (connection->stream)) {
 			http_connection_output_refuse (connection, EPROTO);
 
 			http_connection_response_failed (connection);
@@ -1434,7 +1491,7 @@ static void http_connection_settle (
 	if (http_connection_output_is_failed (connection)) {
 		if (http_connection_has_request (connection)) http_connection_response_failed (connection);
 
-		http_connection_end (connection);
+		http_connection_failed_end (connection);
 	}
 
 	else if (http_connection_output_is_pending (connection)) {
@@ -1540,7 +1597,7 @@ static void http_connection_output_fail (HttpConnection *connection, const int e
 	if (connection->state == HTTP_CONNECTION_STATE_WRITE) {
 		if (http_connection_has_request (connection)) http_connection_response_failed (connection);
 
-		http_connection_end (connection);
+		http_connection_failed_end (connection);
 	}
 
 	// a connection that carries streams ends with its socket: its streams find their outputs failed
@@ -2533,18 +2590,24 @@ static void http_connection_deferred_ended (HttpConnection *connection) {
 }
 
 // the client of a request that nobody completed is not kept waiting: what is written of its response from now on
-// fails, and its socket is shut down; the request ends when it is completed
-static void http_connection_abandoned_cut (HttpConnection *connection) {
+// fails, and its socket is shut down, or reset when its end would be the one of the body of a stream; the request ends
+// when it is completed
+static void http_connection_abandoned_cut (HttpConnection *connection, const bool claimed) {
 
 	// the output fails first, so its client is gone before it sees the end; the failure can end a connection of its
 	// loop (not this one, that is of who completes it), so the socket is the one that was read before
 	const int fd = http_connection_fd (connection);
 
-	connection->transport->shutdown (connection);
+	// who started the response wrote what its body is before it took the output, that this loop did not get then
+	const bool reset = !claimed && http_connection_ends_body (connection);
+
+	// a close_notify is the end of the body too
+	if (!reset) connection->transport->shutdown (connection);
 
 	http_connection_output_fail (connection, ETIMEDOUT);
 
-	(void) shutdown (fd, SHUT_RDWR);
+	if (reset) http_connection_socket_reset (fd);
+	else (void) shutdown (fd, SHUT_RDWR);
 
 }
 
@@ -2567,7 +2630,7 @@ static void http_connection_socket_abandon (
 
 	if (claimed) http_connection_abandoned_answer (connection, status);
 
-	http_connection_abandoned_cut (connection);
+	http_connection_abandoned_cut (connection, claimed);
 
 }
 
@@ -4004,7 +4067,10 @@ static void http_connection_stream_proceed (
 	}
 
 	else {
-		http2_stream_response_ended (connection->carrier->http2, connection->stream);
+		// the leave of an aborted one resets its stream
+		if (!connection->receive.stream.aborted) {
+			http2_stream_response_ended (connection->carrier->http2, connection->stream);
+		}
 
 		http_connection_end (connection);
 	}
@@ -4037,7 +4103,8 @@ static void http_connection_stream_leave (HttpConnection *connection) {
 	http_connection_set_state (connection, HTTP_CONNECTION_STATE_ENDING);
 
 	http2_stream_left (
-		connection->carrier->http2, connection->stream, http_connection_output_is_failed (connection)
+		connection->carrier->http2, connection->stream,
+		connection->receive.stream.aborted || http_connection_output_is_failed (connection)
 	);
 
 }
@@ -4733,6 +4800,7 @@ static int http_connection_secure_fill (HttpConnection *connection) {
 		&& (connection->state == HTTP_CONNECTION_STATE_WRITE)
 		&& http_connection_secure_next_closes (connection->next)
 		&& !connection->receive.upgraded
+		&& !http_connection_is_cut (connection)
 	) {
 		const size_t waiting = tls_connection_output_waiting (connection->tls);
 
@@ -4986,7 +5054,7 @@ static void http_connection_secure_abandon (
 			&& (written == length);
 	}
 
-	http_connection_abandoned_cut (connection);
+	http_connection_abandoned_cut (connection, claimed);
 
 }
 

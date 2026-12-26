@@ -244,6 +244,8 @@ static void http_receive_request_init (HttpReceive *http_receive) {
 
 	http_receive->stream.state = HTTP_STREAM_STATE_NONE;
 	http_receive->stream.chunked = false;
+	http_receive->stream.until_close = false;
+	http_receive->stream.aborted = false;
 	http_receive->stream_drained = NULL;
 	http_receive->stream_drained_data = NULL;
 
@@ -852,6 +854,22 @@ void http_receive_response_failed (
 
 			http_receive_count_gone (receive, error);
 		}
+	}
+
+}
+
+// its client did not leave: only the response is counted
+void http_receive_response_aborted (HttpReceive *http_receive, const size_t sent) {
+
+	if (!http_receive->response_failed) {
+		http_receive_response_cut (http_receive, sent);
+
+		http_receive->response_failed = true;
+		http_receive->response_error = ECANCELED;
+
+		cerver_log_warning ("cerver_http_response_stream_abort () - the response was cut after %zu bytes", sent);
+
+		if (http_receive->http_cerver) CERVER_STATS_ADD (http_receive->http_cerver->n_failed_responses, 1);
 	}
 
 }

@@ -886,6 +886,14 @@ CERVER_PRIVATE void http_receive_response_failed (
 	const HttpReceive *http_receive, const int error
 );
 
+/**
+ * @brief Records that the handler aborted the response of its request; it is counted once as a failed response.
+ *
+ * @param[in,out] http_receive the receive
+ * @param[in] sent the bytes of the response that were sent
+ */
+CERVER_PRIVATE void http_receive_response_aborted (HttpReceive *http_receive, const size_t sent);
+
 /** @} */
 
 #ifdef __cplusplus
