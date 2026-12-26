@@ -106,18 +106,12 @@ static AdminCerverHandlerError admin_cerver_client_packet_handler (
 		// the client is going to disconnect and will close all of its active connections
 		// so drop it from the server
 		case CLIENT_PACKET_TYPE_DISCONNECT: {
-			if (!admin_cerver_drop_admin (
-				packet->cerver->admin,
-				admin_get_with_sock_fd (
-					packet->cerver->admin,
-					packet->connection->socket->sock_fd
-				)
-			)) {
-				cerver_event_trigger (
-					CERVER_EVENT_ADMIN_DISCONNECTED,
-					packet->cerver,
-					NULL, NULL
-				);
+			Admin *admin = admin_get_with_sock_fd (
+				packet->cerver->admin, packet->connection->socket->sock_fd
+			);
+
+			if (admin) {
+				admin_disconnect (packet->cerver->admin, admin, packet->connection);
 
 				error = ADMIN_CERVER_HANDLER_ERROR_DROPPED;
 			}

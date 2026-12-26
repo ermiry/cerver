@@ -494,20 +494,23 @@ static bool admin_cerver_register_allowed (
 
 }
 
-u8 admin_cerver_register_admin (
-	AdminCerver *admin_cerver, Admin *admin
+static u8 admin_cerver_register_admin_actual (
+	AdminCerver *admin_cerver, Admin *admin, const bool reserved
 ) {
 
 	u8 retval = 1;
 
 	if (admin_cerver && admin && admin->client && admin_cerver_register_allowed (admin_cerver, admin)) {
-		if (!admin_cerver_poll_register_connection (
-			admin_cerver,
-			(Connection *) dlist_start (admin->client->connections)->data
-		)) {
-			(void) dlist_insert_at_end (admin_cerver->admins, admin);
+		Connection *connection = (Connection *) dlist_start (admin->client->connections)->data;
 
+		if (!(reserved ?
+			admin_cerver_poll_reserve_connection (admin_cerver, connection) :
+			admin_cerver_poll_register_connection (admin_cerver, connection)
+		)) {
+			// set before the threads that send to the admins can find it
 			admin->admin_cerver = admin_cerver;
+
+			(void) dlist_insert_at_end (admin_cerver->admins, admin);
 
 			CERVER_STATS_ADD (admin_cerver->stats->current_connected_admins, 1);
 			CERVER_STATS_ADD (admin_cerver->stats->total_n_admins, 1);
@@ -526,6 +529,22 @@ u8 admin_cerver_register_admin (
 	}
 
 	return retval;
+
+}
+
+u8 admin_cerver_register_admin (
+	AdminCerver *admin_cerver, Admin *admin
+) {
+
+	return admin_cerver_register_admin_actual (admin_cerver, admin, false);
+
+}
+
+u8 admin_cerver_register_admin_reserved (
+	AdminCerver *admin_cerver, Admin *admin
+) {
+
+	return admin_cerver_register_admin_actual (admin_cerver, admin, true);
 
 }
 
