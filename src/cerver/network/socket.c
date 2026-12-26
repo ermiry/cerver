@@ -191,20 +191,17 @@ static void socket_close_notify (Socket *socket) {
 
 }
 
-// the fd is closed, with the close mutex held; its TLS lets go of it first, so a thread that still has the TLS
-// never reads nor writes the fd once another connection took it
-static int socket_close_fd (Socket *socket) {
+// takes the fd out of the socket, with the close mutex held; its TLS lets go of it first, so a thread that still has
+// the TLS never reads nor writes the fd once another connection took it
+// returns the fd for its caller to close outside the mutex, -1 without one
+static int socket_take_fd (Socket *socket) {
 
-	int retval = 0;
+	const int sock_fd = socket->sock_fd;
+	if ((sock_fd >= 0) && socket->tls) tls_blocking_detach (socket->tls);
 
-	if (socket->sock_fd >= 0) {
-		if (socket->tls) tls_blocking_detach (socket->tls);
+	socket->sock_fd = -1;
 
-		retval = close (socket->sock_fd);
-		socket->sock_fd = -1;
-	}
-
-	return retval;
+	return sock_fd;
 
 }
 
@@ -220,10 +217,11 @@ int socket_close (Socket *socket) {
 		socket_close_wait_sends (socket);
 
 		(void) pthread_mutex_lock (&socket->close_mutex);
-
-		retval = socket_close_fd (socket);
-
+		const int sock_fd = socket_take_fd (socket);
 		(void) pthread_mutex_unlock (&socket->close_mutex);
+
+		// it can wait for the SO_LINGER of the application, and the mutex is also of the ones that end the connection
+		if (sock_fd >= 0) retval = close (sock_fd);
 
 		if (socket->write_mutex) (void) pthread_mutex_unlock (socket->write_mutex);
 	}
@@ -276,13 +274,11 @@ void socket_replace (Socket *socket, const int fd) {
 
 		if (previous) tls_blocking_detach (previous);
 
-		if (socket->sock_fd >= 0) {
-			(void) close (socket->sock_fd);
-		}
-
+		const int previous_fd = socket->sock_fd;
 		socket->sock_fd = fd;
-
 		(void) pthread_mutex_unlock (&socket->close_mutex);
+
+		if (previous_fd >= 0) (void) close (previous_fd);
 
 		if (secure && socket->write_mutex) (void) pthread_mutex_unlock (socket->write_mutex);
 
