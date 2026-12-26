@@ -632,7 +632,7 @@ static void client_connections_close (Client *client) {
 	for (ListElement *le = dlist_start (client->connections); le; le = le->next) {
 		Connection *connection = (Connection *) le->data;
 
-		if (!client_connection_end_request (connection)) connection_end (connection);
+		if (!client_connection_end_request (connection)) connection_close (connection);
 	}
 
 	if (client->lock) (void) pthread_mutex_unlock (client->lock);
@@ -725,29 +725,29 @@ static bool client_connection_is_ending (Connection *connection) {
 // returns 0 on success, 1 when the client does not have it or it is ending
 static u8 client_connection_take_out (Client *client, Connection *connection) {
 
-	u8 retval = 1;
-
 	if (client->lock) (void) pthread_mutex_lock (client->lock);
+	(void) pthread_mutex_lock (client->connections->mutex);
 
 	// one that is not in the list can be a deleted one
-	// a thread of its cerver can take it out meanwhile, and then it is not of the caller
-	if (
-		client_connection_is_registered (client, connection)
-		&& !client_connection_is_ending (connection)
-		&& dlist_remove (client->connections, connection, client_connection_same)
-	) {
+	const bool taken = client_connection_is_registered (client, connection)
+		&& !client_connection_is_ending (connection);
+
+	if (taken) {
+		(void) dlist_remove (client->connections, connection, client_connection_same);
+
+		connection_release (connection);
+
 		// another client can already have it
 		Client *owner = client;
 		(void) __atomic_compare_exchange_n (
 			&connection->client, &owner, (Client *) NULL, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE
 		);
-
-		retval = 0;
 	}
 
+	(void) pthread_mutex_unlock (client->connections->mutex);
 	if (client->lock) (void) pthread_mutex_unlock (client->lock);
 
-	return retval;
+	return taken ? 0 : 1;
 
 }
 

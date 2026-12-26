@@ -1659,16 +1659,15 @@ static inline void cerver_receive_create_normal (
 	cr->client = client_get_with_sock_fd (cerver, sock_fd);
 	if (cr->client) {
 		cr->connection = connection_get_with_sock_fd_from_client (cr->client, sock_fd);
-		if (cr->connection) {
-			cr->socket = socket_reference (cr->connection->socket);
-		}
 	}
 
-	// for what ever reason we have a rogue connection
+	if (cr->connection) cr->socket = socket_reference (cr->connection->socket);
+
+	// its connection was removed by another thread, the fd is not of this one anymore
 	else {
 		// #ifdef CERVER_DEBUG
 		cerver_log_error (
-			"cerver_receive_create () - RECEIVE_TYPE_NORMAL - no client with sock fd <%d>",
+			"cerver_receive_create () - RECEIVE_TYPE_NORMAL - no connection with sock fd <%d>",
 			sock_fd
 		);
 		// #endif
@@ -1679,8 +1678,6 @@ static inline void cerver_receive_create_normal (
 		// try to remove the sock fd from the cerver's map
 		const void *key = &sock_fd;
 		htab_remove (cerver->client_sock_fd_map, key, sizeof (i32));
-
-		close (sock_fd);        // just close the socket
 	}
 
 }
@@ -1695,7 +1692,7 @@ static inline void cerver_receive_create_on_hold (
 		cr->socket = socket_reference (cr->connection->socket);
 	}
 
-	// for what ever reason we have a rogue connection
+	// its connection was removed by another thread, the fd is not of this one anymore
 	else {
 		// #ifdef CERVER_DEBUG
 		cerver_log_error (
@@ -1706,8 +1703,6 @@ static inline void cerver_receive_create_on_hold (
 
 		// remove the sock fd from the cerver's on hold poll array
 		on_hold_poll_unregister_sock_fd (cerver, sock_fd);
-
-		close (sock_fd);        // just close the socket
 	}
 
 }
@@ -1721,24 +1716,21 @@ static inline void cerver_receive_create_admin (
 	if (cr->admin) {
 		cr->client = cr->admin->client;
 		cr->connection = connection_get_with_sock_fd_from_client (cr->client, sock_fd);
-		if (cr->connection) {
-			cr->socket = socket_reference (cr->connection->socket);
-		}
 	}
 
-	// for what ever reason we have a rogue connection
+	if (cr->connection) cr->socket = socket_reference (cr->connection->socket);
+
+	// its connection was removed by another thread, the fd is not of this one anymore
 	else {
 		// #ifdef ADMIN_DEBUG
 		cerver_log_error (
-			"cerver_receive_create () - RECEIVE_TYPE_ADMIN - no admin with sock fd <%d>",
+			"cerver_receive_create () - RECEIVE_TYPE_ADMIN - no connection with sock fd <%d>",
 			sock_fd
 		);
 		// #endif
 
 		// remove the sock fd from the cerver's admin poll array
 		admin_cerver_poll_unregister_sock_fd (cerver->admin, sock_fd);
-
-		close (sock_fd);        // just close the socket
 	}
 
 }
@@ -1879,7 +1871,12 @@ static inline void cerver_receive_success_receive_handle (
 		receive_handle->state = RECEIVE_HANDLE_STATE_NORMAL;
 	}
 
+	// the one that authenticates gives the connection to another thread, so it is never closed by its methods
+	const Connection *previous = connection_receiving_start (
+		(cr->type == RECEIVE_TYPE_ON_HOLD) ? NULL : cr->connection
+	);
 	cr->cerver->handle_received_buffer (receive_handle);
+	connection_receiving_end (previous);
 
 }
 
@@ -2087,8 +2084,7 @@ void cerver_receive_internal (
 	char *packet_buffer, const size_t packet_buffer_size
 ) {
 
-	// a fd without its client or its connection (another thread removed them, or a rogue fd that the receive
-	// already closed) has no socket to read: the polls called it anyway, and it read from a NULL socket
+	// a fd without its client or its connection, that another thread removed, has no socket to read
 	if (!cr->socket) return;
 
 	// the receive keeps its reference to the socket, and its TLS is deleted with it
@@ -2307,7 +2303,12 @@ static Connection *cerver_connection_create (
 
 	connection_set_send_timeout (connection, cerver->send_timeout);
 
-	if (connection) connection->listener = listener_id;
+	if (connection) {
+		connection->listener = listener_id;
+
+		// before any other thread or method of the application can get it
+		connection->received = (cerver->handler_type != CERVER_HANDLER_TYPE_NONE);
+	}
 
 	return connection;
 

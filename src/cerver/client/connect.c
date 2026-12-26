@@ -179,7 +179,7 @@ unsigned int client_connection_read_direct (
 
 	if (!failed && connection_is_active (connection)) return 0;
 
-	connection_end (connection);
+	connection_close (connection);
 
 	return 1;
 
@@ -510,7 +510,7 @@ int client_connection_stop (Client *client, Connection *connection) {
 
 	if (client && connection) {
 		client_event_trigger (CLIENT_EVENT_CONNECTION_CLOSE, client, connection);
-		connection_end (connection);
+		connection_close (connection);
 
 		retval = 0;
 	}
@@ -762,7 +762,7 @@ static int client_connection_end_actual (Client *client, Connection *connection)
 // it is only closed, the read fails and its caller still owns it
 static int client_connection_end_direct (Connection *connection) {
 
-	connection_end (connection);
+	connection_close (connection);
 
 	return 0;
 

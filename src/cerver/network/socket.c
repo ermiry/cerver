@@ -305,6 +305,21 @@ u8 socket_shutdown (Socket *socket) {
 
 }
 
+// the one that reads the socket closes it: the peer of a socket with TLS gets the close_notify before the end
+u8 socket_end_request (Socket *socket) {
+
+	u8 retval = 1;
+
+	if (socket->sock_fd >= 0) {
+		if (socket->tls) tls_blocking_close (socket->tls);
+
+		retval = (u8) (shutdown (socket->sock_fd, SHUT_RDWR) != 0);
+	}
+
+	return retval;
+
+}
+
 #pragma endregion
 
 #pragma region send

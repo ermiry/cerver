@@ -23,6 +23,49 @@ struct _Client;
 
 /**
  * @internal
+ * @brief The current thread starts to handle data that it received from the connection, that it can close.
+ *
+ * @param[in] connection the connection, NULL when another thread will receive from it next
+ * @return the previous one, for connection_receiving_end ()
+ */
+CERVER_HIDDEN const Connection *connection_receiving_start (const Connection *connection);
+
+/**
+ * @internal
+ * @brief The received data was handled.
+ *
+ * @param[in] previous the value that connection_receiving_start () returned, it is not read
+ */
+CERVER_HIDDEN void connection_receiving_end (const Connection *previous);
+
+/**
+ * @internal
+ * @brief The connection is deleted, a new one with the same address is not the one that the thread receives from.
+ *
+ * @param[in] connection the connection
+ */
+CERVER_HIDDEN void connection_receiving_deleted (const Connection *connection);
+
+/**
+ * @internal
+ * @brief The connection leaves the cerver: no thread receives from it, and the one that has it closes it.
+ *
+ * @param[in,out] connection a connection with a socket
+ */
+CERVER_HIDDEN void connection_release (Connection *connection);
+
+/**
+ * @internal
+ * @brief Closes the socket of an active connection and sets it as disconnected.
+ *
+ * It is the end that the library uses for the connections that no other thread receives from.
+ *
+ * @param[in,out] connection the connection
+ */
+CERVER_HIDDEN void connection_close (Connection *connection);
+
+/**
+ * @internal
  * @brief Sets the stats in zero, with their packets per type in their own storage.
  *
  * @param[out] stats the stats

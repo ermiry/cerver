@@ -166,7 +166,7 @@ static Connection *admin_connection_get_with_sock_fd (
 			le_sub; le_sub = le_sub->next
 		) {
 			connection = (Connection *) le_sub->data;
-			if (connection->socket->sock_fd == sock_fd) {
+			if ((sock_fd > -1) && (connection->socket->sock_fd == sock_fd)) {
 				retval = connection;
 				break;
 			}

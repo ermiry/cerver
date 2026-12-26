@@ -25,6 +25,7 @@
 
 #include "cerver/connection/connection.h"
 #include "cerver/connection/end.h"
+#include "cerver/connection/internal.h"
 #include "cerver/core/cerver.h"
 #include "cerver/core/internal.h"
 #include "cerver/files/files.h"
@@ -3003,7 +3004,7 @@ void http_receive_close (
 
 		http_receive_drain (sock_fd, rejected);
 
-		connection_end (connection);
+		connection_close (connection);
 	}
 
 }

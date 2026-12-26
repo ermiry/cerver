@@ -203,6 +203,17 @@ CERVER_PUBLIC void socket_replace (Socket *socket, const int fd);
  */
 CERVER_PUBLIC u8 socket_shutdown (Socket *socket);
 
+/**
+ * @brief Shuts down a socket that another thread reads, so that thread ends its connection and closes it. With TLS
+ * the peer gets its close_notify before, if the socket takes it: it is never waited for.
+ *
+ * @param[in] socket the socket, with its close mutex held
+ * @retval 0 the socket was shut down
+ * @retval 1 it was closed, or the shutdown failed
+ * @note For the internal methods of cerver.
+ */
+CERVER_PRIVATE u8 socket_end_request (Socket *socket);
+
 /** @} */
 
 /**
