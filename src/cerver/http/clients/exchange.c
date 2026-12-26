@@ -1590,13 +1590,34 @@ static void http_client_resolve_take (CerverHttpClientRequest *request, const st
 
 }
 
+// the client is not released before the last use of the loop of its request
+static void http_client_resolve_give (CerverHttpClientRequest *request) {
+
+	CerverHttpClient *client = request->client;
+
+	event_loop_source_give (&request->source);
+
+	(void) __atomic_sub_fetch (&client->n_resolving, 1, __ATOMIC_SEQ_CST);
+
+}
+
+// the pool of the cerver dropped the work: the request goes back to its loop without addresses
+static void http_client_resolve_dropped (void *request_ptr) {
+
+	CerverHttpClientRequest *request = (CerverHttpClientRequest *) request_ptr;
+
+	request->resolve_code = EAI_FAIL;
+
+	http_client_resolve_give (request);
+
+}
+
 // looks for the address of the host of a request and gives the request back to its loop; in a thread of the
 // pool of the cerver of its client, or in its own thread for a client alone. The client is not released while
 // one of these runs: the thread still uses the loop after it gave the request
 static void http_client_resolve_work (void *request_ptr) {
 
 	CerverHttpClientRequest *request = (CerverHttpClientRequest *) request_ptr;
-	CerverHttpClient *client = request->client;
 
 	char port[HTTP_CLIENT_PORT_SIZE] = { 0 };
 	(void) snprintf (port, HTTP_CLIENT_PORT_SIZE, HTTP_CLIENT_PORT_FORMAT, (unsigned int) request->port);
@@ -1613,9 +1634,7 @@ static void http_client_resolve_work (void *request_ptr) {
 
 	if (found) freeaddrinfo (found);
 
-	event_loop_source_give (&request->source);
-
-	(void) __atomic_sub_fetch (&client->n_resolving, 1, __ATOMIC_SEQ_CST);
+	http_client_resolve_give (request);
 
 }
 
@@ -1645,7 +1664,11 @@ static bool http_client_resolve_submit (CerverHttpClientRequest *request) {
 	const CerverHttpClient *client = request->client;
 
 	return client->http_cerver ?
-		!thpool_add_work (client->http_cerver->cerver->thpool, http_client_resolve_work, request) :
+		!thpool_add_work_with_reject (
+			client->http_cerver->cerver->thpool,
+			http_client_resolve_work, http_client_resolve_dropped,
+			request
+		) :
 		http_client_resolve_alone (request);
 
 }
