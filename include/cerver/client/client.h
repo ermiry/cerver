@@ -660,7 +660,8 @@ CERVER_EXPORT u8 client_connection_add (
  * @param[in,out] client the client
  * @param[in] connection the connection
  * @retval 0 the connection was removed
- * @retval 1 a NULL argument, the client does not have it, or it is ending, and the client deletes it
+ * @retval 1 a NULL argument, the client does not have it, it is ending, and the client deletes it, or a thread of the
+ * cerver already receives from it: client_connection_drop () ends that one
  * @note A connection that connected for a client with TLS never connects without it: see client_set_tls ().
  */
 CERVER_EXPORT u8 client_connection_remove (
@@ -958,7 +959,8 @@ CERVER_EXPORT int client_connection_register (
  * @param[in,out] client the client
  * @param[in] connection the connection
  * @retval 0 the connection was unregistered
- * @retval 1 a NULL argument, the client does not have it, or it is ending, and the client deletes it
+ * @retval 1 a NULL argument, the client does not have it, it is ending, and the client deletes it, or a thread of the
+ * cerver already receives from it: client_connection_drop () ends that one
  * @note A connection that connected for a client with TLS never connects without it: see client_set_tls ().
  */
 CERVER_EXPORT int client_connection_unregister (

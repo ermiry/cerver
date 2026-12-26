@@ -311,7 +311,7 @@ static Client *auth_create_new_client (
 			packet->cerver->use_sessions
 			&& auth_session_create (packet, auth_data, client)
 		) {
-			client_connection_remove (client, packet->connection);
+			client_connection_remove_owned (client, packet->connection);
 
 			// remove the connection from on hold structures to stop receiving data
 			on_hold_connection_drop (packet->cerver, packet->connection);
@@ -440,7 +440,7 @@ static CerverAuthError auth_client_start (
 	auth_send_success_packet (cerver, client, connection, created && cerver->use_sessions);
 
 	ClientStart start;
-	client_start_begin (&start, cerver, client);
+	client_start_begin (&start, cerver, client, connection);
 
 	const bool open = auth_client_events_trigger (cerver, client, connection, socket, created);
 	const bool has = client_start_end (&start, connection, sock_fd);
@@ -473,7 +473,10 @@ static CerverAuthError auth_client_start (
 // then it is not of the cerver anymore, that only releases its place
 static CerverAuthError auth_client_token_start (const Packet *packet) {
 
-	if (!connection_is_received (packet->connection)) {
+	const bool received = connection_is_received (packet->connection);
+
+	Client *client = __atomic_load_n (&packet->connection->client, __ATOMIC_ACQUIRE);
+	if (!received || !client) {
 		(void) connection_remove_sock_fd_from_cerver (
 			packet->cerver, packet->connection, packet->connection->socket->sock_fd
 		);
@@ -481,7 +484,7 @@ static CerverAuthError auth_client_token_start (const Packet *packet) {
 		return CERVER_AUTH_ERROR_DROPPED;
 	}
 
-	return auth_client_start (packet, packet->connection->client, false);
+	return auth_client_start (packet, client, false);
 
 }
 

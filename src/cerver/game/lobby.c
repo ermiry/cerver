@@ -541,7 +541,9 @@ static u8 lobby_connection_place (Cerver *cerver, Connection *connection, const 
 
 	Lobby *lobby = lobby_of_poll (connection);
 	if (lobby) {
-		Player *player = lobby_player_of_client (lobby, connection->client);
+		Player *player = lobby_player_of_client (
+			lobby, __atomic_load_n (&connection->client, __ATOMIC_ACQUIRE)
+		);
 		retval = lobby_poll_register_connection (lobby, player, connection);
 		if (!retval) cerver_poll_release_reserved (cerver, connection->socket->sock_fd);
 		lobby_wake (lobby);
