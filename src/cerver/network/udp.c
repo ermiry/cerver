@@ -327,6 +327,9 @@ static UdpPeer *udp_peer_create (
 
 		if (peer->connection) {
 			peer->connection->auth_tries = cerver->max_auth_tries;
+
+			// the peer uses it until the receive loop removes it
+			peer->connection->received = true;
 		}
 
 		else {
@@ -449,8 +452,14 @@ static void udp_peers_check (Cerver *cerver, const time_t now) {
 	while (element) {
 		ListElement *next = element->next;
 
-		if (udp_peer_expired (cerver, (const UdpPeer *) element->data, now)) {
+		const UdpPeer *peer = (const UdpPeer *) element->data;
+		if (udp_peer_expired (cerver, peer, now)) {
 			udp_peer_remove (cerver, element, CERVER_EVENT_CLIENT_DROPPED);
+		}
+
+		// another thread asked for its end
+		else if (__atomic_load_n (&peer->connection->shut_down, __ATOMIC_ACQUIRE)) {
+			udp_peer_remove (cerver, element, CERVER_EVENT_CLIENT_CLOSE_CONNECTION);
 		}
 
 		element = next;
@@ -458,7 +467,8 @@ static void udp_peers_check (Cerver *cerver, const time_t now) {
 
 }
 
-// removes the peers of the clients that were dropped, only called by the receive loop between two datagrams
+// removes the peers of the clients and of the connections that were dropped,
+// only called by the receive loop between two datagrams
 static void udp_peers_drop (Cerver *cerver) {
 
 	if (__atomic_exchange_n (&cerver->udp->drops, false, __ATOMIC_ACQ_REL)) {
@@ -466,9 +476,14 @@ static void udp_peers_drop (Cerver *cerver) {
 		while (element) {
 			ListElement *next = element->next;
 
-			const Client *client = ((const UdpPeer *) element->data)->client;
+			const UdpPeer *peer = (const UdpPeer *) element->data;
+			const Client *client = peer->client;
 			if (client && udp_client_is_dropped (client)) {
 				udp_peer_remove (cerver, element, CERVER_EVENT_NONE);
+			}
+
+			else if (client && __atomic_load_n (&peer->connection->shut_down, __ATOMIC_ACQUIRE)) {
+				udp_peer_remove (cerver, element, CERVER_EVENT_CLIENT_CLOSE_CONNECTION);
 			}
 
 			element = next;
@@ -484,6 +499,29 @@ bool udp_client_drop (Cerver *cerver, Client *client) {
 		client_set_dropped (client);
 
 		__atomic_store_n (&cerver->udp->drops, true, __ATOMIC_RELEASE);
+	}
+
+	return found;
+
+}
+
+bool udp_connection_drop (Cerver *cerver, Client *client, Connection *connection) {
+
+	bool found = false;
+
+	if (cerver->udp) {
+		(void) pthread_mutex_lock (client->connections->mutex);
+
+		// one that is not in the list can be a deleted one
+		for (ListElement *le = dlist_start (client->connections); le && !found; le = le->next) {
+			found = (le->data == connection);
+		}
+
+		if (found) __atomic_store_n (&connection->shut_down, true, __ATOMIC_RELEASE);
+
+		(void) pthread_mutex_unlock (client->connections->mutex);
+
+		if (found) __atomic_store_n (&cerver->udp->drops, true, __ATOMIC_RELEASE);
 	}
 
 	return found;
@@ -938,7 +976,7 @@ static void udp_client_packet (Cerver *cerver, UdpPeer *peer, const PacketHeader
 }
 
 // the packets that the handlers have hold a reference to their peer,
-// a peer that reached its max bad packets is removed after them
+// a peer that reached its max bad packets or whose connection was asked to end is removed after them
 static void udp_peer_packet_handle (Cerver *cerver, UdpPeer *peer, Packet *packet) {
 
 	udp_peer_reference (peer);
@@ -950,6 +988,10 @@ static void udp_peer_packet_handle (Cerver *cerver, UdpPeer *peer, Packet *packe
 
 	if (udp_peer_reached_max_bad_packets (cerver, peer)) {
 		udp_peer_remove_with_value (cerver, peer, CERVER_EVENT_CLIENT_DROPPED);
+	}
+
+	else if (__atomic_load_n (&peer->connection->shut_down, __ATOMIC_ACQUIRE)) {
+		udp_peer_remove_with_value (cerver, peer, CERVER_EVENT_CLIENT_CLOSE_CONNECTION);
 	}
 
 }
