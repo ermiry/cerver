@@ -1,4 +1,3 @@
-#include <ctype.h>
 #include <errno.h>
 #include <inttypes.h>
 #include <limits.h>
@@ -68,6 +67,9 @@
 #include "cerver/utils/utils.h"
 
 static Pool *multi_parts_pool = NULL;
+
+// the spaces that can be around the name and the value of a param
+static const char http_mpart_spaces[] = { " \t" };
 
 static const char *multi_part_header_value = { "multipart/form-data" };
 static const size_t multi_part_header_value_len = 19;
@@ -158,27 +160,84 @@ static u8 http_mpart_attribute_add (DoubleList *attributes, const char *name, co
 
 }
 
+// a quoted-string value (RFC 7578, RFC 2183): it ends at the quote that is not escaped, the escapes of a quote and of
+// a backslash are removed in place, and a ';' or a '=' inside it does not separate the params
+// any other backslash is kept: browsers send the ones of a filename without an escape
+// returns where the next param starts
+static char *http_mpart_attribute_quoted (char *start, char **value) {
+
+	char *read = start + 1;
+	char *write = read;
+	*value = write;
+
+	while (*read && (*read != '"')) {
+		if ((read[0] == '\\') && ((read[1] == '"') || (read[1] == '\\'))) read++;
+		*write++ = *read++;
+	}
+
+	if (*read == '"') read++;
+	*write = '\0';
+
+	// what follows the closing quote until the next param is ignored
+	read += strcspn (read, ";");
+
+	return (*read == ';') ? (read + 1) : read;
+
+}
+
+// a token value, until the next ';'
+// returns where the next param starts
+static char *http_mpart_attribute_token (char *start, char **value) {
+
+	char *end = start + strcspn (start, ";");
+	const bool separator = (*end == ';');
+	*end = '\0';
+
+	*value = c_string_trim (start);
+
+	return separator ? (end + 1) : end;
+
+}
+
+// the param that starts at the cursor, that is moved to where the next one starts
+// returns 0 on success, 1 if the attribute could not be allocated
+static u8 http_mpart_attribute_parse (DoubleList *attributes, char **cursor) {
+
+	char *name = *cursor;
+	char *end = name + strcspn (name, "=;");
+
+	// an attribute without a value ("form-data; name") is ignored
+	if (*end != '=') {
+		*cursor = (*end == ';') ? (end + 1) : end;
+
+		return 0;
+	}
+
+	*end = '\0';
+	end += 1;
+	end += strspn (end, http_mpart_spaces);
+
+	char *value = NULL;
+	*cursor = (*end == '"') ? http_mpart_attribute_quoted (end, &value) : http_mpart_attribute_token (end, &value);
+
+	return http_mpart_attribute_add (attributes, c_string_trim (name), value);
+
+}
+
 // the attributes of a copy of the header, that is changed
 // returns 0 on success, 1 if one of the attributes could not be allocated
 static u8 http_mpart_attributes_parse_copy (DoubleList *attributes, char *header_str) {
 
-	char *pair = NULL, *name = NULL, *value = NULL;
+	u8 errors = 0;
 
-	while (isspace ((unsigned char) *header_str)) header_str++;
+	char *cursor = header_str;
+	while (*cursor && !errors) {
+		cursor += strspn (cursor, http_mpart_spaces);
 
-	while ((pair = strsep (&header_str, ";")) && pair != NULL) {
-		name = strsep (&pair, "=");
-		value = strsep (&pair, "=");
-
-		// an attribute without a value ("form-data; name") is ignored
-		if (!value) continue;
-
-		if (http_mpart_attribute_add (
-			attributes, c_string_trim (name), c_string_trim (c_string_strip_quotes (value))
-		)) return 1;
+		if (*cursor) errors = http_mpart_attribute_parse (attributes, &cursor);
 	}
 
-	return 0;
+	return errors;
 
 }
 
