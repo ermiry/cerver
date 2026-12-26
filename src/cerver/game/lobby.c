@@ -1104,8 +1104,9 @@ static void lobby_wake_drain (const Lobby *lobby) {
 
 }
 
-// the poll works on its own copy of the fds, with the pipe that wakes it up at the end
-// returns the copy, that grows with the fds of the lobby, or NULL on error
+// the poll works on its own copy of the fds, with the pipe that wakes it up at the end. The free slots are not copied:
+// poll () fails with more fds than the ones that the process can open, and a lobby can have more places than that
+// returns the copy, that grows with the fds of the lobby, or NULL on error, and then the last one was released
 static struct pollfd *lobby_poll_copy_fds (
 	Lobby *lobby, struct pollfd *polled, u32 *polled_size, u32 *n_fds
 ) {
@@ -1119,18 +1120,24 @@ static struct pollfd *lobby_poll_copy_fds (
 			polled = bigger;
 			*polled_size = size;
 		}
+
+		else {
+			free (polled);
+			polled = NULL;
+		}
 	}
 
-	if (polled && (size <= *polled_size)) {
-		if (lobby->max_players_fds) {
-			(void) memcpy (polled, lobby->players_fds, lobby->max_players_fds * sizeof (struct pollfd));
+	if (polled) {
+		u32 count = 0;
+		for (u32 i = 0; i < lobby->max_players_fds; i++) {
+			if (lobby->players_fds[i].fd > -1) polled[count++] = lobby->players_fds[i];
 		}
 
-		polled[lobby->max_players_fds].fd = lobby->wake_fds[LOBBY_WAKE_READ];
-		polled[lobby->max_players_fds].events = POLLIN;
-		polled[lobby->max_players_fds].revents = 0;
+		polled[count].fd = lobby->wake_fds[LOBBY_WAKE_READ];
+		polled[count].events = POLLIN;
+		polled[count].revents = 0;
 
-		*n_fds = lobby->max_players_fds;
+		*n_fds = count;
 	}
 
 	game_cerver_unlock (lobby->cerver);
@@ -1229,11 +1236,8 @@ void lobby_poll (void *ptr) {
 
 			if (polled[n_fds].revents) lobby_wake_drain (lobby);
 
-			// every slot is checked, the players that left leave holes
 			for (u32 i = 0; (i < n_fds) && lobby_is_running (lobby); i++) {
-				if ((polled[i].fd > -1) && polled[i].revents) {
-					lobby_poll_handle (lobby, &polled[i], buffer, buffer_size);
-				}
+				if (polled[i].revents) lobby_poll_handle (lobby, &polled[i], buffer, buffer_size);
 			}
 		}
 
