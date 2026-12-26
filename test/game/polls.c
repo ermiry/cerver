@@ -191,6 +191,15 @@ static unsigned int polls_connections_unlocked = 0;
 // the times that the thread has the lock of its game cerver
 static __thread int polls_locks = 0;
 
+// the client that this thread ends, until it takes its connection out
+static __thread Client *polls_ending = NULL;
+static __thread Cerver *polls_ending_cerver = NULL;
+static __thread bool polls_ending_taken = false;
+
+static bool polls_rejoin_every = false;
+static unsigned int polls_rejoin_tries = 0;
+static unsigned int polls_rejoined = 0;
+
 static pthread_mutex_t polls_gate_mutex = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t polls_gate_cond = PTHREAD_COND_INITIALIZER;
 static bool polls_gate_is_open = false;
@@ -239,6 +248,10 @@ static void polls_reset (void) {
 	polls_connections_added = 0;
 	polls_connections_removed = 0;
 	polls_connections_unlocked = 0;
+
+	polls_rejoin_every = false;
+	polls_rejoin_tries = 0;
+	polls_rejoined = 0;
 
 }
 
@@ -2053,6 +2066,50 @@ static void test_polls_drain_ending (void) {
 
 }
 
+static void polls_rejoin (Cerver *cerver, Client *client) {
+
+	Lobby *lobby = __atomic_load_n (&polls_lobby, __ATOMIC_SEQ_CST);
+	if (
+		!lobby_join (cerver, client, lobby)
+		|| lobby_create (cerver, client, true, NULL, POLLS_MAX_PLAYERS)
+	) {
+		test_counter_add (&polls_rejoined);
+	}
+
+	test_counter_add (&polls_rejoin_tries);
+
+}
+
+// sends the player that leaves back to the lobby
+static void *polls_event_rejoin (void *event_data_ptr) {
+
+	CerverEventData *event_data = (CerverEventData *) event_data_ptr;
+	Cerver *cerver = (Cerver *) event_data->cerver;
+	Client *client = (Client *) event_data->client;
+	cerver_event_data_delete (event_data);
+
+	polls_rejoin (cerver, client);
+
+	if (__atomic_load_n (&polls_rejoin_every, __ATOMIC_SEQ_CST)) {
+		polls_ending_cerver = cerver;
+		polls_ending_taken = false;
+		polls_ending = client;
+	}
+
+	test_counter_add (&polls_events[CERVER_EVENT_LOBBY_LEAVE]);
+
+	return NULL;
+
+}
+
+static void polls_rejoin_register (Cerver *cerver) {
+
+	test_check_unsigned_eq (cerver_event_register (
+		cerver, CERVER_EVENT_LOBBY_LEAVE, polls_event_rejoin, NULL, NULL, false, false
+	), 0, NULL);
+
+}
+
 // the method of the library that the one of the tests replaces
 static void polls_symbol_next (const char *name, void *method, const size_t size) {
 
@@ -2078,6 +2135,14 @@ void game_cerver_unlock (const Cerver *cerver) {
 	polls_locks -= 1;
 
 	found (cerver);
+
+	// any other thread can take the lock here
+	Client *ending = polls_locks ? NULL : polls_ending;
+	if (ending) {
+		polls_ending = NULL;
+		polls_rejoin (polls_ending_cerver, ending);
+		if (!polls_ending_taken) polls_ending = ending;
+	}
 
 }
 
@@ -2122,6 +2187,7 @@ void *dlist_remove (
 	}
 
 	polls_connections_change (dlist, &polls_connections_removed);
+	if (polls_ending && (dlist == polls_ending->connections)) polls_ending_taken = true;
 
 	return found (dlist, query, compare);
 
@@ -2199,6 +2265,127 @@ static void polls_wait_closed (const PollsPlayer *player) {
 	test_check_int_eq ((int) received, 0, NULL);
 
 }
+
+// the client that ends does not get another player, not even between the steps of its end
+static void polls_leave_rejoin (const PollsConfig *config, const bool every) {
+
+	PollsCerver polls;
+	PollsPlayer owner, gone, other;
+	polls_cerver_start (&polls, config);
+	polls_rejoin_register (polls.cerver);
+
+	polls_connect (&owner, &polls);
+	polls_create (&owner);
+	Lobby *lobby = lobby_search_with_id_reference (polls.cerver, owner.summary.id);
+	test_check_ptr (lobby);
+	polls_lobby_set (lobby);
+
+	polls_connect (&gone, &polls);
+	polls_join (&gone, owner.summary.id);
+
+	__atomic_store_n (&polls_rejoin_every, every, __ATOMIC_SEQ_CST);
+	polls_close (&gone);
+	polls_check_event (CERVER_EVENT_CLIENT_DROPPED, 1);
+	__atomic_store_n (&polls_rejoin_every, false, __ATOMIC_SEQ_CST);
+
+	// the summary that it gets goes through the players of the lobby
+	polls_connect (&other, &polls);
+	polls_join (&other, owner.summary.id);
+	test_check_unsigned_eq (other.summary.n_players, 2, "the player that ended is still in the lobby");
+	test_check_unsigned_eq (polls_read (&polls_rejoined), 0, "a client that ends joined a lobby");
+	test_check (polls_read (&polls_rejoin_tries) > (every ? 2 : 0), "the client did not try to join");
+
+	polls_close (&other);
+	polls_check_event (CERVER_EVENT_CLIENT_DROPPED, 2);
+	polls_close (&owner);
+	polls_check_event (CERVER_EVENT_LOBBY_DESTROY, 1);
+
+	polls_cerver_stop (&polls);
+	test_check_unsigned_eq (polls_read (&polls_rejoined), 0, "a client that ends joined a lobby");
+
+}
+
+static void test_polls_leave_rejoin_poll (void) {
+
+	polls_leave_rejoin (&polls_config, false);
+	polls_leave_rejoin (&polls_config, true);
+
+}
+
+static void test_polls_leave_rejoin_threads (void) {
+
+	polls_leave_rejoin (&polls_config_threads, false);
+	polls_leave_rejoin (&polls_config_threads, true);
+
+}
+
+// the client that still has a connection can go back to the lobby
+static void polls_session_rejoin (const CerverHandlerType type) {
+
+	const PollsConfig config = { type, false, true, POLLS_NO_TIMEOUT };
+
+	PollsCerver polls;
+	PollsPlayer owner, first, second;
+	polls_cerver_start (&polls, &config);
+	polls_rejoin_register (polls.cerver);
+
+	polls_login (&owner, &polls);
+	polls_create (&owner);
+	Lobby *lobby = lobby_search_with_id_reference (polls.cerver, owner.summary.id);
+	test_check_ptr (lobby);
+	polls_lobby_set (lobby);
+
+	polls_login (&first, &polls);
+	polls_login_with_token (&second, &polls, &first);
+	polls_join (&first, owner.summary.id);
+
+	polls_close (&first);
+	polls_check_event (CERVER_EVENT_CLIENT_CLOSE_CONNECTION, 1);
+	test_check_unsigned_eq (polls_read (&polls_rejoined), 1, "the client with a connection did not join the lobby");
+
+	polls_close (&second);
+	polls_check_event (CERVER_EVENT_CLIENT_DROPPED, 1);
+	test_check_unsigned_eq (polls_read (&polls_rejoined), 1, "a client that ends joined a lobby");
+
+	polls_close (&owner);
+	polls_check_event (CERVER_EVENT_LOBBY_DESTROY, 1);
+
+	polls_cerver_stop (&polls);
+
+}
+
+// the client of a player does not create another lobby, and does not leave its own
+static void test_polls_create_twice (void) {
+
+	PollsCerver polls;
+	PollsPlayer owner;
+	polls_cerver_start (&polls, &polls_config_threads);
+
+	polls_connect (&owner, &polls);
+	polls_create (&owner);
+	Lobby *lobby = lobby_search_with_id_reference (polls.cerver, owner.summary.id);
+	test_check_ptr (lobby);
+	polls_lobby_set (lobby);
+
+	Lobby *another = lobby_create (polls.cerver, lobby->owner->client, true, NULL, POLLS_MAX_PLAYERS);
+	test_check_unsigned_eq (lobby->n_current_players, 1, NULL);
+	polls_ping (&owner, POLLS_APP_LAST, polls_cerver_packets);
+
+	polls_close (&owner);
+	polls_check_event (CERVER_EVENT_CLIENT_DROPPED, 1);
+	polls_check_event (CERVER_EVENT_LOBBY_DESTROY, 1);
+
+	// goes through its players
+	if (another) lobby_send_to_players (another, GAME_PACKET_TYPE_LOBBY_UPDATE);
+	test_check_null_ptr (another);
+
+	polls_cerver_stop (&polls);
+
+}
+
+static void test_polls_session_rejoin_poll (void) { polls_session_rejoin (CERVER_HANDLER_TYPE_POLL); }
+
+static void test_polls_session_rejoin_threads (void) { polls_session_rejoin (CERVER_HANDLER_TYPE_THREADS); }
 
 static void polls_reject_work (void *args) {
 
@@ -2307,6 +2494,11 @@ void game_tests_polls (void) {
 	test_run (test_polls_join_ending_threads);
 	test_run (test_polls_drain_ending);
 	test_run (test_polls_join_reject);
+	test_run (test_polls_leave_rejoin_poll);
+	test_run (test_polls_leave_rejoin_threads);
+	test_run (test_polls_session_rejoin_poll);
+	test_run (test_polls_session_rejoin_threads);
+	test_run (test_polls_create_twice);
 
 	(void) printf ("Done with GAME polls tests!\n\n");
 
