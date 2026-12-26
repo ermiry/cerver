@@ -246,6 +246,23 @@ void cerver_http_set_default_delete_custom_data (
 
 #pragma region responses
 
+// the threads that send the responses read the default headers without a lock
+static bool cerver_http_responses_headers_are_open (
+	const HttpCerver *http_cerver, const char *name
+) {
+
+	const bool are_open = !http_cerver->global_reference;
+
+	if (!are_open) {
+		cerver_log_warning (
+			"cerver_http_add_responses_header () - The %s header was not added, the cerver already started", name
+		);
+	}
+
+	return are_open;
+
+}
+
 // adds a new global responses header
 // this header will be added to all the responses
 // if the response has the same header type,
@@ -256,9 +273,21 @@ u8 cerver_http_add_responses_header (
 	const CerverHttpHeader type, const char *actual_header
 ) {
 
-	return (http_cerver && actual_header) ? http_headers_set (
-		&http_cerver->response_headers, type, actual_header, strlen (actual_header)
-	) : 1;
+	u8 retval = 1;
+
+	if (http_cerver && actual_header) {
+		const char *name = cerver_http_header_to_string (type);
+
+		if (cerver_http_responses_headers_are_open (http_cerver, name)) {
+			const size_t length = strlen (actual_header);
+
+			retval = http_headers_set (&http_cerver->response_headers, type, actual_header, length);
+
+			if (retval) http_headers_log_rejected (&http_cerver->response_headers, name, actual_header, length);
+		}
+	}
+
+	return retval;
 
 }
 
@@ -269,9 +298,17 @@ u8 cerver_http_add_responses_header_with_name (
 	HttpCerver *http_cerver, const char *name, const char *value
 ) {
 
-	return (http_cerver && name && value) ? http_headers_set_with_name (
-		&http_cerver->response_headers, name, strlen (name), value, strlen (value)
-	) : 1;
+	u8 retval = 1;
+
+	if (http_cerver && name && value && cerver_http_responses_headers_are_open (http_cerver, name)) {
+		const size_t length = strlen (value);
+
+		retval = http_headers_set_with_name (&http_cerver->response_headers, name, strlen (name), value, length);
+
+		if (retval) http_headers_log_rejected (&http_cerver->response_headers, name, value, length);
+	}
+
+	return retval;
 
 }
 
