@@ -24,6 +24,7 @@
 #include <cerver/auth/auth.h>
 #include <cerver/auth/sessions.h>
 #include <cerver/client/client.h>
+#include <cerver/client/connect.h>
 #include <cerver/connection/connection.h>
 #include <cerver/connection/end.h>
 #include <cerver/core/cerver.h>
@@ -1022,6 +1023,49 @@ static void test_stream_disconnect_accepted_thread (void) {
 
 	stream_disconnect_accepted (CERVER_HANDLER_TYPE_POLL, false);
 	stream_disconnect_accepted (CERVER_HANDLER_TYPE_THREADS, false);
+
+}
+
+// client_connection_stop () from another thread, while the handler of the connection has a packet:
+// the thread that receives from it closes its socket
+static void stream_connection_stop (const CerverHandlerType handler_type) {
+
+	const u16 port = stream_port++;
+	Cerver *cerver = stream_cerver_create (port, handler_type);
+	stream_event_register_all (cerver);
+	__atomic_store_n (&stream_client, NULL, __ATOMIC_SEQ_CST);
+
+	StreamCerver stream;
+	stream_cerver_start (&stream, cerver, port);
+
+	const int fd = stream_connect (port);
+	stream_event_expect (CERVER_EVENT_CLIENT_CONNECTED, 1);
+	stream_send_packet (fd, PACKET_TYPE_APP, STREAM_REQUEST_KEEP);
+	test_check_unsigned_eq (test_wait_counter (&stream_app_packets, 1, TEST_WAIT_SECONDS), 1, NULL);
+
+	Client *client = NULL;
+	const double deadline = test_wait_now () + (double) TEST_WAIT_SECONDS;
+	while (!client && (test_wait_now () < deadline)) client = __atomic_load_n (&stream_client, __ATOMIC_SEQ_CST);
+	test_check_ptr (client);
+
+	test_check_int_eq (client_connection_stop (client, (Connection *) dlist_start (client->connections)->data), 0, NULL);
+	test_counter_add (&stream_gate);
+
+	stream_wait_close (fd);
+	stream_event_expect (CERVER_EVENT_CLIENT_DROPPED, 1);
+	stream_expect_clients (cerver, 0);
+	test_check_unsigned_eq (
+		test_wait_counter (&stream_waited, 1, TEST_WAIT_SECONDS), 1, "the connection was closed under its handler"
+	);
+
+	stream_cerver_stop (&stream);
+
+}
+
+static void test_stream_connection_stop (void) {
+
+	stream_connection_stop (CERVER_HANDLER_TYPE_POLL);
+	stream_connection_stop (CERVER_HANDLER_TYPE_THREADS);
 
 }
 
@@ -3290,6 +3334,7 @@ static const StreamTest stream_tests[] = {
 	{ "disconnect-accepted", test_stream_disconnect_accepted },
 	{ "disconnect-accepted-thread", test_stream_disconnect_accepted_thread },
 	{ "disconnect-race", test_stream_disconnect_race },
+	{ "connection-stop", test_stream_connection_stop },
 	{ "auth-behind-poll", test_stream_auth_behind_poll },
 	{ "auth-behind-threads", test_stream_auth_behind_threads },
 	{ "token-behind-poll", test_stream_token_behind_poll },
