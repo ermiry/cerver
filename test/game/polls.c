@@ -91,6 +91,9 @@
 #define POLLS_FLOOD_SIZE				4096
 // a thread that does not send in this time is held
 #define POLLS_FLOOD_SECONDS				3
+// the most seconds that another lobby takes to answer while a send waits
+#define POLLS_ANSWER_SECONDS			2
+
 // the value of the data of the game of a lobby
 #define POLLS_GAME_DATA					106
 
@@ -1521,14 +1524,14 @@ static void polls_flood_take (const CerverHandlerType handler_type) {
 	polls_flood_wait ();
 	__atomic_store_n (&polls_flood_ends, true, __ATOMIC_SEQ_CST);
 
+	// the send has its own reference to the socket, so the connection does not wait for it: its end stops the send
 	polls_gate_open ();
 	test_check_unsigned_eq (
-		test_wait_counter (&polls_flood_taken, 1, POLLS_HELD_SECONDS), 0, "it was taken while a thread sent to it"
+		test_wait_counter (&polls_flood_taken, 1, TEST_WAIT_SECONDS), 1, "it waited for the thread that sent to it"
 	);
 
 	polls_wait_closed (&second);
 	polls_thread_join (thread, "the thread that sends did not end");
-	test_check_unsigned_eq (test_wait_counter (&polls_flood_taken, 1, TEST_WAIT_SECONDS), 1, NULL);
 
 	(void) close (second.fd);
 	polls_close (&first);
@@ -4518,6 +4521,161 @@ static void test_polls_game_data_handled (void) {
 
 }
 
+// a send to a player that does not read keeps its lobby, not the other ones
+static void polls_flood_other (const CerverHandlerType handler_type) {
+
+	const PollsConfig config = { handler_type, false, false, POLLS_NO_TIMEOUT };
+
+	PollsCerver polls;
+	PollsPlayer owner, other;
+	polls_cerver_start (&polls, &config);
+	polls_floods = 0;
+	polls_flood_ends = false;
+
+	const int size = POLLS_FLOOD_SIZE;
+	polls_socket (&owner);
+	test_check_int_eq (setsockopt (owner.fd, SOL_SOCKET, SO_RCVBUF, &size, sizeof (size)), 0, NULL);
+	polls_connect_socket (&owner, &polls);
+	polls_create (&owner);
+
+	Lobby *lobby = lobby_search_with_id_reference (polls.cerver, owner.summary.id);
+	test_check_ptr (lobby);
+	polls_lobby_set (lobby);
+
+	polls_connect (&other, &polls);
+	polls_ping (&other, POLLS_APP_LAST, polls_cerver_packets);
+
+	pthread_t thread = 0;
+	test_check_int_eq (pthread_create (&thread, NULL, polls_flood_thread, lobby), 0, NULL);
+	polls_flood_wait ();
+	__atomic_store_n (&polls_flood_ends, true, __ATOMIC_SEQ_CST);
+
+	const double start = test_wait_now ();
+	polls_create (&other);
+	test_check (
+		(test_wait_now () - start) < (double) (POLLS_ANSWER_SECONDS * test_time_scale ()),
+		"a player that does not read kept another lobby"
+	);
+
+	(void) shutdown (owner.fd, SHUT_RDWR);
+	polls_thread_join (thread, "the thread that sends did not end");
+
+	polls_close (&owner);
+	polls_close (&other);
+	polls_check_event (CERVER_EVENT_CLIENT_DROPPED, 2);
+	polls_check_event (CERVER_EVENT_LOBBY_DESTROY, 2);
+
+	polls_cerver_stop (&polls);
+
+}
+
+static void test_polls_flood_other_poll (void) { polls_flood_other (CERVER_HANDLER_TYPE_POLL); }
+
+static void test_polls_flood_other_threads (void) { polls_flood_other (CERVER_HANDLER_TYPE_THREADS); }
+
+#define POLLS_ORDER_PLAYERS				2
+#define POLLS_ORDER_THREADS				2
+#define POLLS_ORDER_BROADCASTS			64
+#define POLLS_ORDER_ROUNDS				32
+#define POLLS_ORDER_BUFFER				(1 << 15)
+
+typedef struct PollsOrder {
+
+	Cerver *cerver;
+	Lobby *lobby;
+	u32 request;
+	pthread_barrier_t *barrier;
+
+} PollsOrder;
+
+static void *polls_order_thread (void *order_ptr) {
+
+	const PollsOrder *order = (const PollsOrder *) order_ptr;
+
+	Packet *packet = packet_generate_request (PACKET_TYPE_APP, order->request, NULL, 0);
+	test_check_ptr (packet);
+
+	(void) pthread_barrier_wait (order->barrier);
+	for (unsigned int i = 0; i < POLLS_ORDER_BROADCASTS; i++) {
+		player_broadcast_to_all (order->cerver, order->lobby, packet, PROTOCOL_TCP, 0);
+	}
+
+	packet_delete (packet);
+
+	return NULL;
+
+}
+
+// two threads send to a lobby at the same time, and all its players get the packets in the same order
+static void polls_order_round (Cerver *cerver, Lobby *lobby, const int *peers) {
+
+	pthread_barrier_t barrier;
+	test_check_int_eq (pthread_barrier_init (&barrier, NULL, POLLS_ORDER_THREADS), 0, NULL);
+
+	pthread_t threads[POLLS_ORDER_THREADS];
+	PollsOrder orders[POLLS_ORDER_THREADS];
+	for (u32 i = 0; i < POLLS_ORDER_THREADS; i++) {
+		orders[i] = (PollsOrder) { cerver, lobby, i, &barrier };
+		test_check_int_eq (pthread_create (&threads[i], NULL, polls_order_thread, &orders[i]), 0, NULL);
+	}
+
+	for (u32 i = 0; i < POLLS_ORDER_THREADS; i++) test_check_int_eq (pthread_join (threads[i], NULL), 0, NULL);
+	(void) pthread_barrier_destroy (&barrier);
+
+	static char received[POLLS_ORDER_PLAYERS][POLLS_ORDER_BUFFER];
+	const ssize_t size = (ssize_t) (POLLS_ORDER_THREADS * POLLS_ORDER_BROADCASTS * PACKET_HEADER_SIZE);
+	for (unsigned int i = 0; i < POLLS_ORDER_PLAYERS; i++) {
+		test_check_int_eq ((int) recv (peers[i], received[i], POLLS_ORDER_BUFFER, MSG_DONTWAIT), (int) size, NULL);
+	}
+
+	test_check (
+		!memcmp (received[0], received[1], (size_t) size), "the players got the packets in another order"
+	);
+
+}
+
+static void test_polls_broadcast_order (void) {
+
+	Cerver *cerver = cerver_create (
+		CERVER_TYPE_GAME, POLLS_NAME, polls_port++, PROTOCOL_TCP, false, CERVER_DEFAULT_CONNECTION_QUEUE
+	);
+	test_check_ptr (cerver);
+
+	Client *clients[POLLS_ORDER_PLAYERS];
+	int peers[POLLS_ORDER_PLAYERS];
+	Lobby *lobby = NULL;
+
+	struct sockaddr_storage address;
+	(void) memset (&address, 0, sizeof (struct sockaddr_storage));
+
+	for (unsigned int i = 0; i < POLLS_ORDER_PLAYERS; i++) {
+		int fds[2] = { -1, -1 };
+		test_check_int_eq (socketpair (AF_UNIX, SOCK_STREAM, 0, fds), 0, NULL);
+		peers[i] = fds[1];
+
+		clients[i] = client_create ();
+		test_check_ptr (clients[i]);
+		test_check_unsigned_eq (
+			client_connection_add (clients[i], connection_create (fds[0], &address, PROTOCOL_TCP)), 0, NULL
+		);
+
+		if (lobby) test_check_unsigned_eq (lobby_join (cerver, clients[i], lobby), 0, NULL);
+		else lobby = lobby_create (cerver, clients[i], true, NULL, POLLS_ORDER_PLAYERS);
+		test_check_ptr (lobby);
+	}
+
+	for (unsigned int i = 0; i < POLLS_ORDER_ROUNDS; i++) polls_order_round (cerver, lobby, peers);
+
+	test_check_int_eq (lobby_teardown ((GameCerver *) cerver->cerver_data, lobby), 0, NULL);
+	for (unsigned int i = 0; i < POLLS_ORDER_PLAYERS; i++) {
+		client_delete (clients[i]);
+		(void) close (peers[i]);
+	}
+
+	test_check_unsigned_eq (cerver_teardown (cerver), 0, NULL);
+
+}
+
 void game_tests_polls (void) {
 
 	(void) printf ("Testing GAME polls...\n");
@@ -4599,6 +4757,9 @@ void game_tests_polls (void) {
 	test_run (test_polls_take_received_threads);
 	test_run (test_polls_flood_take_threads);
 	test_run (test_polls_game_data_handled);
+	test_run (test_polls_flood_other_poll);
+	test_run (test_polls_flood_other_threads);
+	test_run (test_polls_broadcast_order);
 
 	(void) printf ("Done with GAME polls tests!\n\n");
 
