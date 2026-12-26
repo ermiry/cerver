@@ -2850,8 +2850,8 @@ static unsigned int polls_wait_rejected (const Cerver *cerver, const unsigned in
 
 }
 
-// another connection of a client is a new one for the max, also when it waits for the thread that handles a packet of
-// the first one
+// another connection of a client is a new one for the max, also while a thread handles a packet of the first one,
+// and it is told that it was rejected instead of accepted
 static void polls_session_max (const bool held) {
 
 	PollsCerver polls;
@@ -2864,6 +2864,7 @@ static void polls_session_max (const bool held) {
 
 	// the thread of the cerver accepts the second one before it handles the packet
 	polls_connect (&second, &polls);
+	second.gets_errors = true;
 	polls_ping (&first, POLLS_APP_LAST, polls_cerver_packets);
 
 	if (held) {
@@ -2874,22 +2875,18 @@ static void polls_session_max (const bool held) {
 	polls_send_one (&second, packet_create_serialized (
 		PACKET_TYPE_AUTH, AUTH_PACKET_TYPE_CLIENT_TOKEN, &session_token_schema, &first.token
 	));
-	polls_wait (&second, &second.authenticated, 1);
+	polls_wait (&second, &second.errors, 1);
+	test_check_unsigned_eq (second.authenticated, 0, "a connection without a place was accepted");
 
-	if (held) {
-		test_check_unsigned_eq (
-			polls_wait_rejected (polls.cerver, 1, POLLS_HELD_SECONDS), 0, "the connection did not wait"
-		);
-		polls_gate_open ();
-	}
+	if (held) polls_gate_open ();
 
 	test_check_unsigned_eq (polls_wait_rejected (polls.cerver, 1, TEST_WAIT_SECONDS), 1, NULL);
 	test_check_unsigned_eq (polls_count_fds (polls.cerver), listeners + 1, NULL);
 	polls_ping (&first, POLLS_APP_LAST, polls_cerver_packets);
 
-	polls_close (&second);
+	(void) close (second.fd);
 	polls_close (&first);
-	polls_check_event (CERVER_EVENT_CLIENT_CLOSE_CONNECTION, 1);
+	polls_check_event (CERVER_EVENT_CLIENT_DROPPED, 1);
 
 	polls_cerver_stop (&polls);
 
@@ -2898,6 +2895,37 @@ static void polls_session_max (const bool held) {
 static void test_polls_session_max (void) { polls_session_max (false); }
 
 static void test_polls_session_max_held (void) { polls_session_max (true); }
+
+// another connection of a player goes to the poll of its lobby, also when the one of the cerver has its max
+static void test_polls_session_max_lobby (void) {
+
+	PollsCerver polls;
+	PollsPlayer first, second, other;
+	polls_max_connections = 1;
+	polls_cerver_start (&polls, &polls_config_sessions);
+
+	const unsigned int listeners = polls_count_fds (polls.cerver);
+	polls_login (&first, &polls);
+	polls_create (&first);
+	polls_start (&first);
+	polls_wait_fds (polls.cerver, listeners);
+
+	polls_login (&other, &polls);
+	polls_ping (&other, POLLS_APP_LAST, polls_cerver_packets);
+
+	polls_login_with_token (&second, &polls, &first);
+	test_check_unsigned_eq (polls_wait_rejected (polls.cerver, 0, TEST_WAIT_SECONDS), 0, NULL);
+	test_check_unsigned_eq (polls_count_fds (polls.cerver), listeners + 1, NULL);
+
+	polls_close (&second);
+	polls_close (&first);
+	polls_check_event (CERVER_EVENT_LOBBY_DESTROY, 1);
+	polls_close (&other);
+	polls_check_event (CERVER_EVENT_CLIENT_DROPPED, 2);
+
+	polls_cerver_stop (&polls);
+
+}
 
 // a main poll with more places than the fds of the process
 static void test_polls_many_places (void) {
@@ -3052,6 +3080,7 @@ void game_tests_polls (void) {
 	test_run (test_polls_return_max);
 	test_run (test_polls_session_max);
 	test_run (test_polls_session_max_held);
+	test_run (test_polls_session_max_lobby);
 	test_run (test_polls_many_places);
 	test_run (test_polls_many_players);
 	test_run (test_polls_failed);
