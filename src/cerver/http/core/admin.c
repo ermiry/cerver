@@ -463,7 +463,7 @@ static void cerver_http_admin_handler_connections_stats (
 	http_json_member_integer (writer, "n_ended", (i64) ended);
 	http_json_member_integer (writer, "n_requests", (i64) CERVER_STATS_GET (http_cerver->n_connection_requests));
 
-	if (http_cerver->cerver && http_cerver->cerver->event_loops) {
+	if (http_cerver->cerver && __atomic_load_n (&http_cerver->cerver->event_loops, __ATOMIC_SEQ_CST)) {
 		cerver_http_admin_handler_loops_stats (writer, http_cerver->cerver);
 	}
 

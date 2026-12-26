@@ -63,7 +63,7 @@ CerverEventsBackend cerver_get_events_backend (
 	CerverEventsBackend backend = CERVER_EVENTS_BACKEND_AUTO;
 
 	if (cerver) {
-		const EventLoopGroup *group = cerver->event_loops;
+		const EventLoopGroup *group = __atomic_load_n (&cerver->event_loops, __ATOMIC_SEQ_CST);
 
 		backend = (group && group->n_loops && group->loops[0] && group->loops[0]->backend) ?
 			group->loops[0]->backend->type : (CerverEventsBackend) cerver->events_backend;

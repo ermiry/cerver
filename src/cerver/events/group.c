@@ -271,6 +271,13 @@ static unsigned int event_loop_group_threads_start (EventLoopGroup *group) {
 
 }
 
+// the group is published by the thread that starts the cerver, any other one can ask for its counters
+static const EventLoopGroup *event_loop_group_get (const struct _Cerver *cerver) {
+
+	return cerver ? __atomic_load_n (&cerver->event_loops, __ATOMIC_SEQ_CST) : NULL;
+
+}
+
 void event_loop_group_delete (struct _Cerver *cerver) {
 
 	if (cerver && cerver->event_loops) {
@@ -287,15 +294,17 @@ void event_loop_group_delete (struct _Cerver *cerver) {
 
 unsigned int event_loop_group_connections (const struct _Cerver *cerver) {
 
-	return (cerver && cerver->event_loops) ?
-		__atomic_load_n (&cerver->event_loops->n_connections, __ATOMIC_ACQUIRE) : 0;
+	const EventLoopGroup *group = event_loop_group_get (cerver);
+
+	return group ? __atomic_load_n (&group->n_connections, __ATOMIC_ACQUIRE) : 0;
 
 }
 
 unsigned int event_loop_group_parked (const struct _Cerver *cerver) {
 
-	return (cerver && cerver->event_loops) ?
-		__atomic_load_n (&cerver->event_loops->n_parked, __ATOMIC_ACQUIRE) : 0;
+	const EventLoopGroup *group = event_loop_group_get (cerver);
+
+	return group ? __atomic_load_n (&group->n_parked, __ATOMIC_ACQUIRE) : 0;
 
 }
 
@@ -303,8 +312,8 @@ unsigned int event_loop_group_deferred (const struct _Cerver *cerver) {
 
 	unsigned int deferred = 0;
 
-	if (cerver && cerver->event_loops) {
-		const EventLoopGroup *group = cerver->event_loops;
+	const EventLoopGroup *group = event_loop_group_get (cerver);
+	if (group) {
 		for (unsigned int idx = 0; idx < group->n_loops; idx++) {
 			deferred += event_loop_deferred (group->loops[idx]);
 		}
@@ -331,7 +340,7 @@ static void event_loop_group_loop_stop_listening (const EventLoop *loop) {
 // a loop that its group did not create yet has no socket of its own
 void event_loop_group_stop_listening (const struct _Cerver *cerver) {
 
-	const EventLoopGroup *group = cerver ? __atomic_load_n (&cerver->event_loops, __ATOMIC_SEQ_CST) : NULL;
+	const EventLoopGroup *group = event_loop_group_get (cerver);
 
 	for (unsigned int idx = 0; group && (idx < group->n_loops); idx++) {
 		const EventLoop *loop = group->loops[idx];
@@ -345,8 +354,8 @@ unsigned int event_loop_group_idle (const struct _Cerver *cerver) {
 
 	unsigned int idle = 0;
 
-	if (cerver && cerver->event_loops) {
-		const EventLoopGroup *group = cerver->event_loops;
+	const EventLoopGroup *group = event_loop_group_get (cerver);
+	if (group) {
 		for (unsigned int idx = 0; idx < group->n_loops; idx++) {
 			idle += event_loop_idle (group->loops[idx]);
 		}
@@ -360,8 +369,10 @@ unsigned int event_loop_group_lane_parked (
 	const struct _Cerver *cerver, const unsigned int lane
 ) {
 
-	return (cerver && cerver->event_loops && (lane < EVENT_LOOP_LANES_SIZE)) ?
-		__atomic_load_n (&cerver->event_loops->lanes_parked[lane], __ATOMIC_ACQUIRE) : 0;
+	const EventLoopGroup *group = event_loop_group_get (cerver);
+
+	return (group && (lane < EVENT_LOOP_LANES_SIZE)) ?
+		__atomic_load_n (&group->lanes_parked[lane], __ATOMIC_ACQUIRE) : 0;
 
 }
 
@@ -369,8 +380,8 @@ u64 event_loop_group_accepted (const struct _Cerver *cerver) {
 
 	u64 accepted = 0;
 
-	if (cerver && cerver->event_loops) {
-		const EventLoopGroup *group = cerver->event_loops;
+	const EventLoopGroup *group = event_loop_group_get (cerver);
+	if (group) {
 		for (unsigned int idx = 0; idx < group->n_loops; idx++) {
 			accepted += __atomic_load_n (&group->loops[idx]->n_accepted, __ATOMIC_ACQUIRE);
 		}
@@ -384,8 +395,8 @@ u64 event_loop_group_ended (const struct _Cerver *cerver) {
 
 	u64 ended = 0;
 
-	if (cerver && cerver->event_loops) {
-		const EventLoopGroup *group = cerver->event_loops;
+	const EventLoopGroup *group = event_loop_group_get (cerver);
+	if (group) {
 		for (unsigned int idx = 0; idx < group->n_loops; idx++) {
 			ended += __atomic_load_n (&group->loops[idx]->n_ended, __ATOMIC_ACQUIRE);
 		}

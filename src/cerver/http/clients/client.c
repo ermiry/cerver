@@ -91,7 +91,7 @@ static void http_client_leave (const CerverHttpClient *client) {
 
 static const EventLoopGroup *http_client_group (const CerverHttpClient *client) {
 
-	return client->http_cerver->cerver->event_loops;
+	return __atomic_load_n (&client->http_cerver->cerver->event_loops, __ATOMIC_SEQ_CST);
 
 }
 
