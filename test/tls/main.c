@@ -66,6 +66,7 @@ int main (int argc, char **argv) {
 	tls_tests_secure (&certificates);
 	tls_tests_cervers (&certificates);
 	tls_tests_served (&certificates);
+	tls_tests_client (&certificates);
 	tls_tests_blocking (&certificates);
 
 	test_certificates_delete (&certificates);
