@@ -72,6 +72,8 @@
 #define STREAM_REPLY_WAIT_MS		8000
 #define STREAM_PACKETS				8
 #define STREAM_ROUNDS				8
+#define STREAM_DROP_ROUNDS			64
+#define STREAM_DROP_PACKETS			512
 
 // the bytes of the last packet that are sent later
 #define STREAM_SPLIT_SIZE			10
@@ -943,6 +945,15 @@ static void *stream_event_client_drop (void *event_data_ptr) {
 
 }
 
+static void *stream_event_client_drop_count (void *event_data_ptr) {
+
+	(void) stream_event_client_drop (event_data_ptr);
+	test_counter_add (&stream_gate);
+
+	return NULL;
+
+}
+
 static void *stream_event_connection_end (void *event_data_ptr) {
 
 	CerverEventData *event_data = (CerverEventData *) event_data_ptr;
@@ -1170,9 +1181,7 @@ static void *stream_event_connection_keep (void *event_data_ptr) {
 }
 
 // a connection that is ended after its cerver stopped is closed by the teardown
-static void stream_stopped_end (const CerverEventType type) {
-
-	const unsigned int opened = stream_open_fds ();
+static unsigned int stream_stopped_end (const CerverEventType type) {
 
 	const u16 port = stream_port++;
 	Cerver *cerver = (type == CERVER_EVENT_ON_HOLD_CONNECTED) ?
@@ -1196,22 +1205,66 @@ static void stream_stopped_end (const CerverEventType type) {
 	test_check_unsigned_eq (cerver_teardown (cerver), 0, NULL);
 
 	(void) close (fd);
-	test_check_unsigned_eq (stream_open_fds (), opened, "a fd is still open");
+
+	return stream_open_fds ();
 
 }
 
 static void test_stream_stopped_end (void) {
 
-	// the first cerver of the process opens a fd that it keeps for the next ones
-	const u16 port = stream_port++;
-	StreamCerver stream;
-	stream_cerver_start (&stream, stream_cerver_create (port, CERVER_HANDLER_TYPE_POLL), port);
-	stream_cerver_stop (&stream);
+	// the first cerver opens what the library keeps for the whole process
+	const unsigned int opened = stream_stopped_end (CERVER_EVENT_CLIENT_CONNECTED);
 
-	stream_stopped_end (CERVER_EVENT_CLIENT_CONNECTED);
-	stream_stopped_end (CERVER_EVENT_ON_HOLD_CONNECTED);
+	for (unsigned int i = 0; i < STREAM_ROUNDS; i++) {
+		test_check_unsigned_eq (stream_stopped_end (CERVER_EVENT_CLIENT_CONNECTED), opened, "a fd is still open");
+		test_check_unsigned_eq (stream_stopped_end (CERVER_EVENT_ON_HOLD_CONNECTED), opened, "a fd is still open");
+	}
 
 }
+
+// another thread drops the clients while their packets are received
+static void stream_drop_receiving (const CerverHandlerType handler_type) {
+
+	const u16 port = stream_port++;
+	Cerver *cerver = stream_cerver_create (port, handler_type);
+	test_check_unsigned_eq (cerver_event_register (
+		cerver, CERVER_EVENT_CLIENT_CONNECTED, stream_event_client_drop_count, NULL, NULL, true, false
+	), 0, NULL);
+
+	StreamCerver stream;
+	stream_cerver_start (&stream, cerver, port);
+
+	for (unsigned int i = 0; i < STREAM_DROP_ROUNDS; i++) {
+		const unsigned int dropped = stream_gate + 1;
+		const int fd = stream_connect (port);
+
+		Packet *packet = packet_create_request (PACKET_TYPE_APP, 0);
+		test_check_unsigned_eq (packet_generate (packet), 0, NULL);
+
+		ssize_t sent = 1;
+		for (unsigned int n = 0; (n < STREAM_DROP_PACKETS) && (sent > 0); n++) {
+			sent = send (fd, packet->packet, packet->packet_size, MSG_NOSIGNAL);
+		}
+
+		packet_delete (packet);
+
+		// the client is in the cerver until it is dropped
+		test_check_unsigned_eq (test_wait_counter (&stream_gate, dropped, TEST_WAIT_SECONDS), dropped, NULL);
+		(void) close (fd);
+	}
+
+	stream_expect_clients (cerver, 0);
+	stream_expect_stat (
+		&cerver->stats->current_active_client_connections, 0, "a place in the poll was not released"
+	);
+
+	stream_cerver_stop (&stream);
+
+}
+
+static void test_stream_drop_receiving_poll (void) { stream_drop_receiving (CERVER_HANDLER_TYPE_POLL); }
+
+static void test_stream_drop_receiving_threads (void) { stream_drop_receiving (CERVER_HANDLER_TYPE_THREADS); }
 
 static void test_stream_event_drop_poll (void) {
 
@@ -2133,6 +2186,8 @@ static const StreamTest stream_tests[] = {
 	{ "event-end-poll", test_stream_event_end_poll },
 	{ "hold-end", test_stream_hold_end },
 	{ "stopped-end", test_stream_stopped_end },
+	{ "drop-receiving-poll", test_stream_drop_receiving_poll },
+	{ "drop-receiving-threads", test_stream_drop_receiving_threads },
 	{ "method-end-accepts", test_stream_method_end_accepts },
 	{ "method-end-rejects", test_stream_method_end_rejects },
 	{ "failed-end", test_stream_failed_end },
