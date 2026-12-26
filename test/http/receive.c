@@ -4640,11 +4640,10 @@ static void test_receive_multi_part_chunked (
 // a body that was cut never gets to the handler, and its files are not kept
 static void test_receive_multi_part_last_boundary (Cerver *cerver) {
 
-	// the one that only has the last boundary has no parts
 	static const char *cut_bodies[] = {
 		"-", "--part", "--part\r\n", "--part\r\nContent-Disposition: form-data; name=\"value\"\r\n\r\n",
 		TEST_RECEIVE_PART_FILE, TEST_RECEIVE_PART_FILE "\r\n", TEST_RECEIVE_PART_FILE "\r\n--par",
-		"--part--\r\n", TEST_RECEIVE_PART_FILE "\r\n--part", TEST_RECEIVE_PART_FILE "\r\n--part-", TEST_RECEIVE_PART_FILE "\r\n--part\r\n"
+		"--part-", "--partX", "--part-X", TEST_RECEIVE_PART_FILE "\r\n--part", TEST_RECEIVE_PART_FILE "\r\n--part-", TEST_RECEIVE_PART_FILE "\r\n--part\r\n"
 	};
 
 	TestReceiveMalformedCounters expected;

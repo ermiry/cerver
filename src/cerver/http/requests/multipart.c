@@ -579,6 +579,11 @@ size_t multipart_parser_execute (
 			case s_start_boundary:
 				// multipart_log("s_start_boundary");
 				if (p->index == p->boundary_length) {
+					// the body of a form without parts only has its last boundary
+					if (c == '-') {
+						p->state = s_part_data_final_hyphen;
+						break;
+					}
 					if (c != CR) {
 						return i;
 					}
