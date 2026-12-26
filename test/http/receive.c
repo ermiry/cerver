@@ -237,7 +237,13 @@ typedef struct TestReceiveObserved {
 	char param[TEST_RECEIVE_VALUE_SIZE];
 
 	unsigned int n_parts;
+	unsigned int files_count;
+	unsigned int values_count;
+	char part_original[TEST_RECEIVE_PATH_SIZE << 1];
 	char part_value[TEST_RECEIVE_VALUE_SIZE];
+	char part_name[TEST_RECEIVE_VALUE_SIZE];
+	char file_value[TEST_RECEIVE_VALUE_SIZE];
+	char part_filename[TEST_RECEIVE_PATH_SIZE << 1];
 
 	unsigned int n_files;
 	TestReceiveFile files[TEST_RECEIVE_FILES_SIZE];
@@ -609,6 +615,16 @@ static void test_receive_observe_file (const CerverHttpPart *part) {
 
 		test_receive_copy_c_string (file->saved_filename, cerver_http_part_saved_filename (part).data);
 
+		const char *filename = cerver_http_part_filename (part).data;
+		(void) snprintf (observed.part_filename, sizeof (observed.part_filename), "%s", filename ? filename : "");
+
+		const CerverHttpView original = cerver_http_part_original_filename (part);
+		(void) snprintf (
+			observed.part_original, sizeof (observed.part_original), "%.*s", (int) original.length, original.data ? original.data : ""
+		);
+
+		test_receive_copy_c_string (observed.file_value, cerver_http_part_value (part).data);
+
 		FILE *saved = fopen (file->saved_filename, "rb");
 		if (saved) {
 			file->size = fread (file->content, 1, TEST_RECEIVE_VALUE_SIZE - 1, saved);
@@ -623,12 +639,17 @@ static void test_receive_upload_handler (CerverHttpContext *context) {
 
 	observed.n_handled += 1;
 
+	observed.files_count = cerver_http_request_files_count (context);
+	observed.values_count = cerver_http_request_values_count (context);
+
 	for (
 		const CerverHttpPart *part = cerver_http_request_part_next (context, NULL);
 		part;
 		part = cerver_http_request_part_next (context, part)
 	) {
 		observed.n_parts += 1;
+
+		test_receive_copy_c_string (observed.part_name, cerver_http_part_name (part).data);
 
 		if (cerver_http_part_is_file (part)) test_receive_observe_file (part);
 		else test_receive_copy_c_string (observed.part_value, cerver_http_part_value (part).data);
@@ -2327,6 +2348,211 @@ static void test_receive_form_types (Cerver *cerver) {
 	);
 
 	test_receive_expect (!strcmp (observed.body_value, ""));
+
+}
+
+// a part with that Content-Disposition is given to the handler with those values
+static void test_receive_disposition_case (
+	Cerver *cerver, const char *params, const char *name, const char *filename
+) {
+
+	char body[TEST_RECEIVE_PART_REQUEST_SIZE >> 1];
+	(void) snprintf (
+		body, sizeof (body),
+		"--part\r\nContent-Disposition: form-data; %s\r\n\r\ncontent\r\n--part--\r\n", params
+	);
+
+	test_receive_part_case (cerver, params, "/test/upload", part_type, body, "200");
+
+	test_receive_expect (observed.n_parts == 1);
+	test_receive_expect (!strcmp (observed.part_name, name));
+	test_receive_expect (observed.n_files == (filename ? 1 : 0));
+	test_receive_expect (!filename || !strcmp (observed.part_filename, filename));
+
+}
+
+// the params of a part can be quoted strings (RFC 7578, RFC 2183): a ';' or a '=' inside one does not end it
+static void test_receive_disposition_quoted (Cerver *cerver) {
+
+	test_receive_disposition_case (cerver, "name=\"a;b\"", "a;b", NULL);
+	test_receive_disposition_case (cerver, "name=\"a=b\"", "a=b", NULL);
+	test_receive_disposition_case (cerver, "name=\"'quoted'\"", "'quoted'", NULL);
+	test_receive_disposition_case (cerver, "name=\"say \\\"hi\\\"\"", "say \"hi\"", NULL);
+	test_receive_disposition_case (cerver, "name=\"C:\\docs\\\\a\"", "C:\\docs\\a", NULL);
+	test_receive_disposition_case (cerver, "name=\"\"", "", NULL);
+	test_receive_disposition_case (cerver, "name=token ; other = 1;;", "token", NULL);
+	test_receive_disposition_case (cerver, "name=\"open", "open", NULL);
+
+	// the bytes that a filename can not have are removed after it was read whole
+	test_receive_disposition_case (
+		cerver, "name=\"file\"; filename=\"first;second.txt\"", "file", "firstsecond.txt"
+	);
+
+}
+
+// the filename as the client sent it is kept byte by byte: only the one that is safe in a file system is changed
+static void test_receive_original_filenames (Cerver *cerver) {
+
+	static const char *names[][2] = {
+		{ "analcoh" "\xc3\xb3" "licos final.txt", "analcohlicosfinal.txt" },
+		{ "analcoho" "\xcc\x81" "licos final.txt", "analcoholicosfinal.txt" },
+		{ "C:\\docs\\a.txt", NULL },
+		{ "../../etc/passwd", NULL }
+	};
+
+	for (size_t idx = 0; idx < (sizeof (names) / sizeof (names[0])); idx++) {
+		char body[TEST_RECEIVE_PART_REQUEST_SIZE >> 1];
+		(void) snprintf (
+			body, sizeof (body),
+			"--part\r\nContent-Disposition: form-data; name=\"file\"; filename=\"%s\"\r\n\r\ncontent\r\n--part--\r\n",
+			names[idx][0]
+		);
+
+		test_receive_part_case (cerver, names[idx][0], "/test/upload", part_type, body, "200");
+
+		test_receive_expect (observed.n_files == 1);
+		test_receive_expect (!strcmp (observed.part_original, names[idx][0]));
+		test_receive_expect (!names[idx][1] || !strcmp (observed.part_filename, names[idx][1]));
+		test_receive_expect (!strchr (observed.part_filename, '/'));
+	}
+
+}
+
+#define TEST_RECEIVE_PART_HEADERS_LIMIT		(1 << 9)
+
+// the headers of each part have the limit of the ones of a request, and it starts again in the next part
+static void test_receive_part_headers_limit (Cerver *cerver) {
+
+	HttpCerver *http_cerver = (HttpCerver *) cerver->cerver_data;
+
+	cerver_http_set_max_header_size (http_cerver, TEST_RECEIVE_PART_HEADERS_LIMIT);
+
+	char padding[TEST_RECEIVE_PART_HEADERS_LIMIT + 1];
+	(void) memset (padding, 'p', TEST_RECEIVE_PART_HEADERS_LIMIT);
+
+	static const char *names[] = { "X-Unknown", "Content-Type" };
+
+	// 45 bytes of the Content-Disposition and its value, and the name of the other header
+	static const size_t disposition = sizeof ("Content-Disposition" "form-data; name=\"value\"") - 1;
+
+	for (size_t idx = 0; idx < (sizeof (names) / sizeof (const char *)); idx++) {
+		const int fits = (int) (TEST_RECEIVE_PART_HEADERS_LIMIT - disposition - strlen (names[idx]));
+
+		for (int more = 0; more <= 1; more++) {
+			char body[TEST_RECEIVE_PART_HEADERS_LIMIT << 2];
+			(void) snprintf (
+				body, sizeof (body),
+				"--part\r\nContent-Disposition: form-data; name=\"value\"\r\n%s: %.*s\r\n\r\none\r\n"
+				"--part\r\nContent-Disposition: form-data; name=\"value\"\r\n%s: %.*s\r\n\r\ntwo\r\n--part--\r\n",
+				names[idx], fits, padding, names[idx], fits + more, padding
+			);
+
+			test_receive_part_case (cerver, names[idx], "/test/upload", part_type, body, more ? "431" : "200");
+
+			test_receive_expect (observed.n_handled == (more ? 0 : 1));
+			test_receive_expect (more || (observed.n_parts == 2));
+		}
+	}
+
+	test_receive_limits_reset (http_cerver);
+
+}
+
+#define TEST_RECEIVE_MANY_PARTS				300
+
+// the counts of the values and of the files of a request pass 255
+static void test_receive_many_parts (Cerver *cerver) {
+
+	static const char *parts[] = {
+		"--part\r\nContent-Disposition: form-data; name=\"v\"\r\n\r\n1\r\n",
+		"--part\r\nContent-Disposition: form-data; name=\"f\"; filename=\"a.txt\"\r\n\r\n1\r\n"
+	};
+
+	for (size_t kind = 0; kind < (sizeof (parts) / sizeof (const char *)); kind++) {
+		const size_t part_length = strlen (parts[kind]);
+		const size_t body_length = (part_length * TEST_RECEIVE_MANY_PARTS) + strlen ("--part--\r\n");
+
+		char head[TEST_RECEIVE_PATH_SIZE];
+		const int head_length = snprintf (
+			head, sizeof (head),
+			"POST /test/upload HTTP/1.1\r\nHost: localhost:8080\r\nContent-Type: %s\r\nContent-Length: %zu\r\n\r\n",
+			part_type, body_length
+		);
+
+		char *request = (char *) malloc ((size_t) head_length + body_length + 1);
+		test_check_ptr (request);
+
+		(void) memcpy (request, head, (size_t) head_length);
+		char *end = request + head_length;
+		for (unsigned int idx = 0; idx < TEST_RECEIVE_MANY_PARTS; idx++) {
+			(void) memcpy (end, parts[kind], part_length);
+			end += part_length;
+		}
+		(void) memcpy (end, "--part--\r\n", sizeof ("--part--\r\n"));
+
+		test_receive_whole_case (cerver, "more than 255 parts", request);
+
+		test_receive_expect (test_receive_status_is ("200"));
+		test_receive_expect (observed.values_count == (kind ? 0 : TEST_RECEIVE_MANY_PARTS));
+		test_receive_expect (observed.files_count == (kind ? TEST_RECEIVE_MANY_PARTS : 0));
+
+		free (request);
+	}
+
+	test_receive_expect (test_receive_uploads_count () == 0);
+
+}
+
+#define TEST_RECEIVE_LONG_NAME_SIZE			300
+
+// the filename of a part is whole, and the name of its file is cut to what the file system takes, with its extension
+// when it is a short one
+static void test_receive_long_filenames (Cerver *cerver) {
+
+	HttpCerver *http_cerver = (HttpCerver *) cerver->cerver_data;
+
+	cerver_http_set_uploads_filename_generator (http_cerver, NULL);
+
+	char name[TEST_RECEIVE_LONG_NAME_SIZE + 1];
+	(void) memset (name, 'f', TEST_RECEIVE_LONG_NAME_SIZE);
+	name[TEST_RECEIVE_LONG_NAME_SIZE] = '\0';
+
+	// what goes before and after the long name
+	static const char *names[][2] = { { "", ".txt" }, { "a.", "" }, { "", "" } };
+
+	for (size_t idx = 0; idx < (sizeof (names) / sizeof (names[0])); idx++) {
+		char filename[TEST_RECEIVE_PATH_SIZE];
+		(void) snprintf (filename, sizeof (filename), "%s%s%s", names[idx][0], name, names[idx][1]);
+
+		char params[TEST_RECEIVE_PATH_SIZE << 1];
+		(void) snprintf (params, sizeof (params), "name=\"file\"; filename=\"%s\"", filename);
+
+		test_receive_disposition_case (cerver, params, "file", filename);
+
+		const char *slash = strrchr (observed.files[0].saved_filename, '/');
+		test_receive_expect (slash && (strlen (slash + 1) == HTTP_MULTI_PART_SAVED_NAME_MAX_SIZE));
+		test_receive_expect (!idx == (slash && !strcmp (slash + strlen (slash) - 4, ".txt")));
+		test_receive_expect (!strcmp (observed.files[0].content, "content"));
+		test_receive_expect (test_receive_uploads_count () == 0);
+	}
+
+	cerver_http_set_default_uploads_filename_generator (http_cerver);
+
+}
+
+// a file that has no directory to be saved in is dropped: it is not kept as the value of its part
+static void test_receive_file_not_saved (Cerver *cerver) {
+
+	HttpCerver *http_cerver = (HttpCerver *) cerver->cerver_data;
+
+	http_cerver->uploads_path_len = 0;
+	(void) memset (http_cerver->uploads_path, 0, CERVER_HTTP_UPLOADS_PATH_SIZE);
+
+	test_receive_disposition_case (cerver, "name=\"file\"; filename=\"a.txt\"", "file", "a.txt");
+	test_receive_expect (!strcmp (observed.file_value, ""));
+	test_receive_expect (!strcmp (observed.files[0].saved_filename, ""));
+
+	cerver_http_set_uploads_path (http_cerver, TEST_RECEIVE_UPLOADS_PATH);
 
 }
 
@@ -8669,6 +8895,12 @@ void http_tests_receive (void) {
 	test_receive_written_files (cerver);
 	test_receive_unsafe_filenames (cerver);
 	test_receive_form_types (cerver);
+	test_receive_disposition_quoted (cerver);
+	test_receive_long_filenames (cerver);
+	test_receive_original_filenames (cerver);
+	test_receive_part_headers_limit (cerver);
+	test_receive_many_parts (cerver);
+	test_receive_file_not_saved (cerver);
 	test_receive_dirname_without_uploads_path (cerver);
 	test_receive_dirname_with_uploads_path (cerver);
 	test_receive_default_dirnames (cerver);
