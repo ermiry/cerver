@@ -30,6 +30,7 @@
 #include "cerver/handler/internal.h"
 #include "cerver/handler/receive.h"
 #include "cerver/network/network.h"
+#include "cerver/network/internal.h"
 #include "cerver/network/udp.h"
 #include "cerver/packets/packets.h"
 
@@ -757,6 +758,9 @@ static bool client_is_received (Client *client) {
 void client_drop (Cerver *cerver, Client *client) {
 
 	if (cerver && client) {
+		// the receive loop removes its peers, and the last one deletes the client
+		if (udp_client_drop (cerver, client)) return;
+
 		// the threads that receive from its connections remove them, and the last one deletes the client
 		if (client_is_received (client) || client_is_starting (client)) {
 			(void) client_disconnect_request (cerver, client, NULL);
@@ -909,8 +913,11 @@ u8 client_connection_drop (
 	u8 retval = 1;
 
 	if (cerver && client && connection) {
-		retval = client_connection_drop_request (client, connection) ?
-			0 : client_connection_drop_received (cerver, client, connection);
+		// the receive loop of an UDP cerver or the thread that receives from it removes it
+		const bool requested = udp_connection_drop (cerver, client, connection)
+			|| client_connection_drop_request (client, connection);
+
+		retval = requested ? 0 : client_connection_drop_received (cerver, client, connection);
 	}
 
 	return retval;

@@ -626,6 +626,9 @@ CERVER_EXPORT void client_got_disconnected (Client *client);
  * The packets that were already received with the one of the handler are still handled.
  * The delete_data of its data then runs after the call and in another thread, so what it uses must not be released yet.
  *
+ * In an UDP cerver the call does not wait either: the thread that receives the datagrams removes the peers of the
+ * client after the one that it handles, or when its poll ends (cerver_set_poll_time_out ()).
+ *
  * @param[in,out] cerver the cerver
  * @param[in] client the client, it can not be used after the call; a NULL argument does nothing
  * @note The cerver deletes a client that disconnects: another thread can only call it once, and with a client that is
