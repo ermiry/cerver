@@ -238,6 +238,31 @@ Admin *admin_get_with_session_id (
 
 }
 
+// one that is asked to disconnect does not get more connections
+// returns true if the admin can have them, and the admin when it got this one
+static bool admin_connection_add (
+	AdminCerver *admin_cerver, Admin *admin, Connection *connection, Admin **added
+) {
+
+	// client_drop () asks the connections of the client with this mutex
+	(void) pthread_mutex_lock (admin->client->connections->mutex);
+
+	const bool found = !admin->client->drop_client;
+	if (found && !admin_cerver_poll_reserve_connection (admin_cerver, connection)) {
+		if (!connection_register_to_client (admin->client, connection)) *added = admin;
+
+		else {
+			connection->client = NULL;
+			(void) admin_cerver_poll_unregister_connection (admin_cerver, connection);
+		}
+	}
+
+	(void) pthread_mutex_unlock (admin->client->connections->mutex);
+
+	return found;
+
+}
+
 // the admin of the session id gets the connection in the same step that finds it, with its place in the poll
 Admin *admin_connection_add_with_session_id (
 	AdminCerver *admin_cerver, const char *session_id, Connection *connection, bool *found
@@ -249,16 +274,7 @@ Admin *admin_connection_add_with_session_id (
 
 	Admin *admin = admin_get_with_session_id (admin_cerver, session_id);
 
-	// one that asked to disconnect does not get more connections
-	*found = admin && !admin->client->drop_client;
-	if (*found && !admin_cerver_poll_reserve_connection (admin_cerver, connection)) {
-		if (!connection_register_to_client (admin->client, connection)) retval = admin;
-
-		else {
-			connection->client = NULL;
-			(void) admin_cerver_poll_unregister_connection (admin_cerver, connection);
-		}
-	}
+	*found = admin && admin_connection_add (admin_cerver, admin, connection, &retval);
 
 	(void) pthread_mutex_unlock (admin_cerver->admins->mutex);
 
@@ -287,14 +303,19 @@ static AdminConnectionTaken admin_connection_take (
 
 	// out of the poll while its sock fd is still open, so no other connection has it,
 	// and before it leaves its admin, that the poll searches
-	if (client_connection_is_registered (admin->client, connection) && (connection->socket->sock_fd > -1)) {
+	if (
+		connection && client_connection_is_registered (admin->client, connection)
+		&& (connection->socket->sock_fd > -1)
+	) {
 		(void) admin_cerver_poll_unregister_connection (admin_cerver, connection);
 	}
 
+	(void) pthread_mutex_lock (admin->client->connections->mutex);
 	result.taken = (dlist_remove (admin->client->connections, connection, client_connection_same) != NULL);
 	result.disconnected = admin->client->drop_client;
-
 	result.last = dlist_is_empty (admin->client->connections);
+	(void) pthread_mutex_unlock (admin->client->connections->mutex);
+
 	if (result.last) (void) admin_cerver_unregister_admin (admin_cerver, admin);
 
 	(void) pthread_mutex_unlock (admin_cerver->admins->mutex);
@@ -389,12 +410,16 @@ void admin_disconnect (AdminCerver *admin_cerver, Admin *admin, Connection *conn
 
 	(void) pthread_mutex_lock (admin_cerver->admins->mutex);
 
+	(void) pthread_mutex_lock (admin->client->connections->mutex);
+
 	const bool first = !admin->client->drop_client;
 	admin->client->drop_client = true;
 
 	for (ListElement *le = dlist_start (admin->client->connections); le; le = le->next) {
 		if (le->data != connection) (void) connection_drop_request ((Connection *) le->data);
 	}
+
+	(void) pthread_mutex_unlock (admin->client->connections->mutex);
 
 	(void) pthread_mutex_unlock (admin_cerver->admins->mutex);
 
