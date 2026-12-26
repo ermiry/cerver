@@ -831,16 +831,38 @@ CERVER_PUBLIC Client *client_get_with_session_id (
 );
 
 /**
- * @brief Sends a packet to every connection of every client of a tree of the cerver.
+ * @brief Sends a packet to every connection of the clients of a node of the tree of the cerver, and of its subtrees.
  *
- * @param[in] node the root of the tree, like the root of the clients of the cerver
+ * The tree can change after the application reads its root, and then the node does not have every client: use
+ * cerver_broadcast_to_all_clients () to send to all of them. A node that is not in the tree gets nothing, and an
+ * error is logged.
+ *
+ * @param[in] node a node of the clients of the cerver
  * @param[in] cerver the cerver
- * @param[in,out] packet the packet, its network values are set for each connection; the caller keeps it
+ * @param[in,out] packet the packet, the caller keeps it
  */
 CERVER_PUBLIC void client_broadcast_to_all_avl (
 	AVLNode *node,
 	struct _Cerver *cerver,
 	struct _Packet *packet
+);
+
+/**
+ * @brief Sends a packet to every connection of every client of the cerver.
+ *
+ * The clients can connect and leave meanwhile: no lock of the cerver is held while it waits for a client that does not
+ * read, up to the send timeout of its connection. The clients of an UDP cerver are not in its tree, so the packet is not
+ * sent and an error is logged.
+ *
+ * @param[in] cerver the cerver
+ * @param[in,out] packet the packet, the caller keeps it; two threads can not send the same one
+ * @param[out] sent the connections that got the packet, it can be NULL
+ * @retval 0 the packet was sent, a connection that failed is not in sent
+ * @retval 1 a NULL argument, the cerver is an UDP one or it has not started, or there is no memory
+ * @since 2.1b-40
+ */
+CERVER_PUBLIC u8 cerver_broadcast_to_all_clients (
+	struct _Cerver *cerver, struct _Packet *packet, size_t *sent
 );
 
 /** @} */

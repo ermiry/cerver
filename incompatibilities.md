@@ -29,6 +29,9 @@ the fields after it move. Code that reads their fields has to be compiled again.
   seconds by default. It did nothing.
 - **The player of an UDP client leaves its lobby when the last peer of the client is removed,** also after its timeout.
   The client has no connections in its `CERVER_EVENT_LOBBY_LEAVE` and in the `on_lobby_leave` of its game type.
+- **`client_broadcast_to_all_avl ()` only sends to a node that is in the tree of the clients of the cerver.** With any
+  other node nothing is sent, and an error is logged. The new `cerver_broadcast_to_all_clients ()` sends to every client,
+  and it does not hold a lock of the cerver while it waits for a client that does not read.
 - **New:** `http_cerver_limiter_create ()`, `http_limiter_*`, `http_cerver_set_limiter ()`, `http_group_set_limiter ()`,
   `http_endpoint_set_limiter ()` and `http_route_set_limiter ()`: a rate for each client, answered with a 429, and a max
   number of requests at the same time, answered with a 503. Nothing is limited until a limiter is set. Each stream of
