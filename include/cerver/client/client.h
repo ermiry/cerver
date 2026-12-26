@@ -456,6 +456,9 @@ CERVER_EXPORT void client_set_name (
 /**
  * @brief Sets the session id of the client.
  *
+ * A cerver with sessions finds its clients by their session id, so the one of a client that is already in the cerver
+ * must not be changed.
+ *
  * @param[in,out] client the client
  * @param[in] session_id the session id, copied; NULL removes it
  * @retval 0 the session id was set
