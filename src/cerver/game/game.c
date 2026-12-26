@@ -981,9 +981,10 @@ bool game_lobby_app_packet (Packet *packet) {
 	Lobby *lobby = packet ? packet->lobby : NULL;
 	if (lobby && lobby->packet_handler && lobby_handler_start (lobby)) {
 		lobby->packet_handler (packet);
-		packet_delete (packet);
 
+		// the packet has the reference to the lobby
 		lobby_handler_end (lobby);
+		packet_delete (packet);
 
 		taken = true;
 	}
