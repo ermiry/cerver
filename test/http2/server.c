@@ -1286,6 +1286,26 @@ static void server_test_wide_add (HttpResponse *response) {
 
 }
 
+// GET /aborted, a handler that can not produce the rest of its body
+static void server_test_aborted_handler (const HttpReceive *http_receive, const HttpRequest *request) {
+
+	(void) request;
+
+	HttpResponse *response = http_response_get ();
+	test_check_ptr (response);
+	http_response_set_status (response, HTTP_STATUS_OK);
+
+	test_check_unsigned_eq (http_response_stream_abort (http_receive), 1, NULL);
+	test_check_unsigned_eq (http_response_stream_begin (http_receive, response), 0, NULL);
+	(void) http_response_stream_write (http_receive, server_test_streamed, strlen (server_test_streamed));
+	test_check_unsigned_eq (http_response_stream_abort (http_receive), 0, NULL);
+	test_check_unsigned_eq (http_response_stream_abort (http_receive), 0, NULL);
+	test_check_unsigned_eq (http_response_stream_end (http_receive), 1, NULL);
+
+	http_response_return (response);
+
+}
+
 // GET /wide, a response with wide headers
 static void server_test_wide_handler (const HttpReceive *http_receive, const HttpRequest *request) {
 
@@ -1381,6 +1401,25 @@ static void server_test_gone_handler (
 	}
 
 	if (gone) test_counter_add (&server_gone_seen);
+
+}
+
+// GET /left aborts its response once its client reset the stream
+static void server_test_left_handler (
+	const HttpReceive *http_receive, const HttpRequest *request
+) {
+
+	HttpResponse *response = http_response_get ();
+	test_check_ptr (response);
+	http_response_set_status (response, HTTP_STATUS_OK);
+
+	test_check_unsigned_eq (http_response_stream_begin (http_receive, response), 0, NULL);
+
+	server_test_gone_handler (http_receive, request);
+
+	test_check_unsigned_eq (http_response_stream_abort (http_receive), 0, NULL);
+
+	http_response_return (response);
 
 }
 
@@ -1765,11 +1804,13 @@ static void server_test_routes (HttpCerver *http_cerver) {
 	http_cerver_route_register (http_cerver, http_route_create (REQUEST_METHOD_GET, "queue", server_test_queue_handler));
 	http_cerver_route_register (http_cerver, http_route_create (REQUEST_METHOD_GET, "trailers", server_test_trailers_handler));
 	http_cerver_route_register (http_cerver, http_route_create (REQUEST_METHOD_GET, "wide", server_test_wide_handler));
+	http_cerver_route_register (http_cerver, http_route_create (REQUEST_METHOD_GET, "aborted", server_test_aborted_handler));
 	http_cerver_route_register (http_cerver, http_route_create (REQUEST_METHOD_GET, "compiled", server_test_compiled_handler));
 	http_cerver_route_register (http_cerver, http_route_create (REQUEST_METHOD_GET, "trailers-wide", server_test_wide_trailers_handler));
 	http_cerver_route_register (http_cerver, http_route_create (REQUEST_METHOD_GET, "trailers-null", server_test_null_trailers_handler));
 	http_cerver_route_register (http_cerver, http_route_create (REQUEST_METHOD_GET, "trailers-empty", server_test_empty_trailers_handler));
 	http_cerver_route_register (http_cerver, http_route_create (REQUEST_METHOD_GET, "gone", server_test_gone_handler));
+	http_cerver_route_register (http_cerver, http_route_create (REQUEST_METHOD_GET, "left", server_test_left_handler));
 	http_cerver_route_register (http_cerver, http_route_create (REQUEST_METHOD_GET, "watch", server_test_watch_handler));
 
 	// the paths without a route are answered with 404 instead of the catch all
@@ -5315,6 +5356,73 @@ static unsigned int server_test_count_fields (const Http2TestResponse *response,
 
 }
 
+static void server_test_wait_gone_started (const unsigned int expected) {
+
+	test_check_unsigned_eq (test_wait_counter (&server_gone_started, expected, TEST_WAIT_SECONDS), expected, NULL);
+
+}
+
+static void server_test_wait_gone_seen (const unsigned int expected) {
+
+	test_check_unsigned_eq (
+		test_wait_counter (&server_gone_seen, expected, TEST_WAIT_SECONDS), expected, "the handler did not see its client leave"
+	);
+
+}
+
+// a response that its handler aborts fails once, and only its stream ends
+static void test_server_stream_aborted (void) {
+
+	ServerTest *server = server_test_create (NULL, NULL);
+	server_counters_reset ();
+	server_test_run (server);
+
+	Http2TestClient client;
+	http2_client_connect (&client, server->port);
+
+	const size_t n_failed = CERVER_STATS_GET (server->http_cerver->n_failed_responses);
+
+	// only the stream is reset, the connection goes on
+	Http2TestResponse response;
+	for (u32 idx = 0; idx < 2; idx++) {
+		http2_client_get (&client, (idx * 4) + 1, "/aborted", &response);
+		test_check_true (response.reset);
+		test_check_unsigned_eq (response.reset_error, HTTP2_ERROR_INTERNAL_ERROR, NULL);
+		http2_client_response_end (&response);
+
+		http2_client_get (&client, (idx * 4) + 3, "/compiled", &response);
+		test_check_unsigned_eq (response.status, 200, NULL);
+		test_check_false (response.reset);
+		http2_client_response_end (&response);
+	}
+
+	test_check_unsigned_eq (CERVER_STATS_GET (server->http_cerver->n_failed_responses), n_failed + 2, NULL);
+
+	// its client reset the stream first
+	http2_client_request (&client, 9, "GET", "/left", NULL, 0, true);
+	server_test_wait_gone_started (1);
+
+	Http2TestFrame head;
+	test_check (http2_client_next (&client, &head, HTTP2_TEST_CLIENT_TIMEOUT), "the head did not arrive");
+	test_check_unsigned_eq (head.header.type, HTTP2_FRAME_TYPE_HEADERS, NULL);
+	test_check_unsigned_eq (head.header.stream_id, 9, NULL);
+	http2_client_frame_delete (&head);
+
+	http2_client_send_word (&client, HTTP2_FRAME_TYPE_RST_STREAM, 9, HTTP2_ERROR_CANCEL);
+	server_test_wait_gone_seen (1);
+
+	http2_client_get (&client, 11, "/compiled", &response);
+	test_check_unsigned_eq (response.status, 200, NULL);
+	http2_client_response_end (&response);
+
+	test_check (http2_client_quiet (&client, HTTP2_TEST_CLIENT_QUIET), "the server sent more frames");
+	test_check_unsigned_eq (CERVER_STATS_GET (server->http_cerver->n_failed_responses), n_failed + 3, NULL);
+
+	http2_client_close (&client);
+	server_test_stop (server);
+
+}
+
 // a cerver that lets its responses have more headers sends them all, and its default header only once
 static void test_server_wide_headers (void) {
 
@@ -5390,20 +5498,6 @@ static void test_server_trailers (void) {
 #pragma endregion
 
 #pragma region gone
-
-static void server_test_wait_gone_started (const unsigned int expected) {
-
-	test_check_unsigned_eq (test_wait_counter (&server_gone_started, expected, TEST_WAIT_SECONDS), expected, NULL);
-
-}
-
-static void server_test_wait_gone_seen (const unsigned int expected) {
-
-	test_check_unsigned_eq (
-		test_wait_counter (&server_gone_seen, expected, TEST_WAIT_SECONDS), expected, "the handler did not see its client leave"
-	);
-
-}
 
 // a handler of HTTP/2 sees its client gone when its stream is reset, while another stream of the same connection
 // that runs at the same time does not; and when the client closes the whole connection
@@ -9752,6 +9846,7 @@ static void server_tests_model (const CerverHandlerType handler_type, const unsi
 	test_run (test_server_body_pieces_http1);
 	test_run (test_server_trailers);
 	test_run (test_server_wide_headers);
+	test_run (test_server_stream_aborted);
 	test_run (test_server_client_gone);
 	test_run (test_server_tunnel_settings);
 	test_run (test_server_tunnel_echo);
