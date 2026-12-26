@@ -541,8 +541,11 @@ static u8 lobby_connection_place (Cerver *cerver, Connection *connection, const 
 
 	Lobby *lobby = lobby_of_poll (connection);
 	if (lobby) {
-		Player *player = lobby_player_of_client (lobby, connection->client);
+		Player *player = lobby_player_of_client (
+			lobby, __atomic_load_n (&connection->client, __ATOMIC_ACQUIRE)
+		);
 		retval = lobby_poll_register_connection (lobby, player, connection);
+		if (!retval) cerver_poll_release_reserved (cerver, connection->socket->sock_fd);
 		lobby_wake (lobby);
 	}
 
@@ -642,6 +645,21 @@ bool lobby_connection_is_moving (const Cerver *cerver, const Connection *connect
 
 }
 
+bool lobby_client_is_polled (const Client *client) {
+
+	bool polled = false;
+
+	(void) pthread_mutex_lock (client->connections->mutex);
+	for (ListElement *le = dlist_start (client->connections); le && !polled; le = le->next) {
+		polled = (lobby_of_poll ((Connection *) le->data) != NULL);
+	}
+
+	(void) pthread_mutex_unlock (client->connections->mutex);
+
+	return polled;
+
+}
+
 u8 lobby_connection_added (Cerver *cerver, const Client *client, Connection *connection) {
 
 	u8 retval = 0;
@@ -676,13 +694,17 @@ static void lobby_player_connections_return (Lobby *lobby, Player *player) {
 
 }
 
-// the connections of the player go from the cerver poll to the lobby poll
+// the connections of the player go from the cerver poll to the lobby poll,
+// one that is not polled yet gets its place when its authentication ends
 static void lobby_player_connections_take (Lobby *lobby, Player *player) {
 
 	for (ListElement *le = dlist_start (player->client->connections); le; le = le->next) {
 		Connection *connection = (Connection *) le->data;
 
-		if (!connection_unregister_from_cerver_poll (lobby->cerver, connection)) {
+		if (
+			!cerver_poll_is_reserved (lobby->cerver, connection->socket->sock_fd)
+			&& !connection_unregister_from_cerver_poll (lobby->cerver, connection)
+		) {
 			(void) lobby_connection_move (lobby->cerver, player->client, connection, false);
 		}
 	}
@@ -1054,22 +1076,47 @@ u8 lobby_poll_register_connection (Lobby *lobby, Player *player, Connection *con
 
 }
 
+// a closed socket has the fd of the free slots
+static u8 lobby_poll_unregister_sock_fd (Lobby *lobby, const i32 sock_fd) {
+
+	u8 retval = 1;
+
+	const i32 idx = (lobby->players_fds && (sock_fd > -1)) ? lobby_poll_get_idx_with_sock_fd (lobby, sock_fd) : -1;
+	if (idx >= 0) {
+		lobby->players_fds[idx].fd = -1;
+		lobby->players_fds[idx].events = 0;
+		lobby->players_fds[idx].revents = 0;
+		lobby->current_players_fds--;
+
+		retval = 0;
+	}
+
+	return retval;
+
+}
+
+// returns true if the closed connection was in the poll of a lobby
+bool lobby_connection_closed (const Cerver *cerver, const Connection *connection, const i32 sock_fd) {
+
+	game_cerver_lock (cerver);
+
+	Lobby *lobby = lobby_of_poll (connection);
+	const bool removed = lobby && !lobby_poll_unregister_sock_fd (lobby, sock_fd);
+
+	game_cerver_unlock (cerver);
+
+	return removed;
+
+}
+
 // unregisters a player's client connection from the lobby poll structure
 // returns 0 on success, 1 on error
 u8 lobby_poll_unregister_connection (Lobby *lobby, Player *player, Connection *connection) {
 
 	u8 retval = 1;
 
-	if (lobby && player && connection && lobby->players_fds) {
-		const i32 idx = lobby_poll_get_idx_with_sock_fd (lobby, connection->socket->sock_fd);
-		if (idx >= 0) {
-			lobby->players_fds[idx].fd = -1;
-			lobby->players_fds[idx].events = 0;
-			lobby->players_fds[idx].revents = 0;
-			lobby->current_players_fds--;
-
-			retval = 0;
-		}
+	if (lobby && player && connection) {
+		retval = lobby_poll_unregister_sock_fd (lobby, connection->socket->sock_fd);
 	}
 
 	return retval;
@@ -1153,8 +1200,15 @@ static CerverReceive *lobby_poll_receive_create (Lobby *lobby, const i32 sock_fd
 
 	game_cerver_lock (lobby->cerver);
 
-	if (lobby_poll_get_idx_with_sock_fd (lobby, sock_fd) >= 0) {
+	// the place of a player that closed its connection when it left can still be here
+	if (!client_get_with_sock_fd (lobby->cerver, sock_fd)) {
+		(void) lobby_poll_unregister_sock_fd (lobby, sock_fd);
+	}
+
+	else if (lobby_poll_get_idx_with_sock_fd (lobby, sock_fd) >= 0) {
 		cr = cerver_receive_create (RECEIVE_TYPE_NORMAL, lobby->cerver, sock_fd);
+
+		if (cr && !cr->socket) (void) lobby_poll_unregister_sock_fd (lobby, sock_fd);
 
 		if (cr && (!cr->socket || !lobby_receive_start (receive, lobby->cerver, cr->client, cr->connection, lobby))) {
 			cerver_receive_delete (cr);
@@ -1188,6 +1242,8 @@ static void lobby_poll_handle (
 		else if (polled->revents & (POLLHUP | POLLERR | POLLNVAL)) {
 			cerver_receive_handle_failed (cr);
 		}
+
+		cerver_receive_remove_closed (cr, polled->fd);
 
 		cerver_receive_delete (cr);
 

@@ -20,6 +20,7 @@
 
 #include "cerver/admin/admin.h"
 #include "cerver/admin/handler.h"
+#include "cerver/admin/internal.h"
 #include "cerver/admin/poll.h"
 #include "cerver/auth/auth.h"
 #include "cerver/auth/hold.h"
@@ -737,6 +738,19 @@ const char *cerver_handler_error_description (
 
 }
 
+// removes the connection that asked to end
+static ClientConnectionsStatus cerver_client_packet_remove (const Packet *packet) {
+
+	// the player of the client leaves its lobby
+	game_connection_end (packet->cerver, packet->client, packet->connection);
+
+	// the leave method of the lobby can close it, and the one that receives from it removes it
+	return (packet->connection->socket->sock_fd > -1) ?
+		client_remove_connection (packet->cerver, packet->client, packet->connection) :
+		CLIENT_CONNECTIONS_STATUS_DROPPED;
+
+}
+
 // handles a packet of type PACKET_TYPE_CLIENT
 static CerverHandlerError cerver_client_packet_handler (
 	Packet *packet
@@ -756,18 +770,8 @@ static CerverHandlerError cerver_client_packet_handler (
 			);
 			#endif
 
-			// the player of the client leaves its lobby
-			game_connection_end (packet->cerver, packet->client, packet->connection);
-
-			switch (client_remove_connection_with_sock_fd (
-				packet->cerver,
-				packet->client, packet->connection->socket->sock_fd
-			)) {
-				case CLIENT_CONNECTIONS_STATUS_DROPPED:
-					error = CERVER_HANDLER_ERROR_DROPPED;
-					break;
-
-				default: break;
+			if (cerver_client_packet_remove (packet) == CLIENT_CONNECTIONS_STATUS_DROPPED) {
+				error = CERVER_HANDLER_ERROR_DROPPED;
 			}
 		} break;
 
@@ -775,18 +779,12 @@ static CerverHandlerError cerver_client_packet_handler (
 		// and will close all of its active connections
 		// so drop it from the server
 		case CLIENT_PACKET_TYPE_DISCONNECT: {
-			// the player of the client leaves its lobby
-			game_connection_end (packet->cerver, packet->client, packet->connection);
+			const bool first = client_disconnect_request (packet->cerver, packet->client, packet->connection);
+			(void) cerver_client_packet_remove (packet);
 
-			client_drop (packet->cerver, packet->client);
+			if (first) cerver_event_trigger (CERVER_EVENT_CLIENT_DISCONNECTED, packet->cerver, NULL, NULL);
 
-			cerver_event_trigger (
-				CERVER_EVENT_CLIENT_DISCONNECTED,
-				packet->cerver,
-				NULL, NULL
-			);
-
-			// the connection was deleted with its client, so the rest of its buffer is not handled
+			// the connection was deleted, so the rest of its buffer is not handled
 			error = CERVER_HANDLER_ERROR_DROPPED;
 		} break;
 
@@ -1632,8 +1630,6 @@ CerverReceive *cerver_receive_new (void) {
 
 		cr->lobby = NULL;
 
-		cr->handoff = false;
-
 		cr->recycle_next = NULL;
 	}
 
@@ -1663,16 +1659,15 @@ static inline void cerver_receive_create_normal (
 	cr->client = client_get_with_sock_fd (cerver, sock_fd);
 	if (cr->client) {
 		cr->connection = connection_get_with_sock_fd_from_client (cr->client, sock_fd);
-		if (cr->connection) {
-			cr->socket = socket_reference (cr->connection->socket);
-		}
 	}
 
-	// for what ever reason we have a rogue connection
+	if (cr->connection) cr->socket = socket_reference (cr->connection->socket);
+
+	// its connection was removed by another thread, the fd is not of this one anymore
 	else {
 		// #ifdef CERVER_DEBUG
 		cerver_log_error (
-			"cerver_receive_create () - RECEIVE_TYPE_NORMAL - no client with sock fd <%d>",
+			"cerver_receive_create () - RECEIVE_TYPE_NORMAL - no connection with sock fd <%d>",
 			sock_fd
 		);
 		// #endif
@@ -1683,8 +1678,6 @@ static inline void cerver_receive_create_normal (
 		// try to remove the sock fd from the cerver's map
 		const void *key = &sock_fd;
 		htab_remove (cerver->client_sock_fd_map, key, sizeof (i32));
-
-		close (sock_fd);        // just close the socket
 	}
 
 }
@@ -1699,7 +1692,7 @@ static inline void cerver_receive_create_on_hold (
 		cr->socket = socket_reference (cr->connection->socket);
 	}
 
-	// for what ever reason we have a rogue connection
+	// its connection was removed by another thread, the fd is not of this one anymore
 	else {
 		// #ifdef CERVER_DEBUG
 		cerver_log_error (
@@ -1710,8 +1703,6 @@ static inline void cerver_receive_create_on_hold (
 
 		// remove the sock fd from the cerver's on hold poll array
 		on_hold_poll_unregister_sock_fd (cerver, sock_fd);
-
-		close (sock_fd);        // just close the socket
 	}
 
 }
@@ -1725,24 +1716,21 @@ static inline void cerver_receive_create_admin (
 	if (cr->admin) {
 		cr->client = cr->admin->client;
 		cr->connection = connection_get_with_sock_fd_from_client (cr->client, sock_fd);
-		if (cr->connection) {
-			cr->socket = socket_reference (cr->connection->socket);
-		}
 	}
 
-	// for what ever reason we have a rogue connection
+	if (cr->connection) cr->socket = socket_reference (cr->connection->socket);
+
+	// its connection was removed by another thread, the fd is not of this one anymore
 	else {
 		// #ifdef ADMIN_DEBUG
 		cerver_log_error (
-			"cerver_receive_create () - RECEIVE_TYPE_ADMIN - no admin with sock fd <%d>",
+			"cerver_receive_create () - RECEIVE_TYPE_ADMIN - no connection with sock fd <%d>",
 			sock_fd
 		);
 		// #endif
 
 		// remove the sock fd from the cerver's admin poll array
 		admin_cerver_poll_unregister_sock_fd (cerver->admin, sock_fd);
-
-		close (sock_fd);        // just close the socket
 	}
 
 }
@@ -1835,9 +1823,7 @@ void cerver_receive_handle_failed (CerverReceive *cr) {
 		if (cr->socket->sock_fd > -1) {
 			switch (cr->type) {
 				case RECEIVE_TYPE_NORMAL: {
-					(void) client_remove_connection_with_sock_fd (
-						cr->cerver, cr->client, cr->socket->sock_fd
-					);
+					(void) client_remove_connection (cr->cerver, cr->client, cr->connection);
 				} break;
 
 				case RECEIVE_TYPE_ON_HOLD: {
@@ -1877,8 +1863,6 @@ static inline void cerver_receive_success_receive_handle (
 
 	receive_handle->lobby = cr->lobby;
 
-	receive_handle->receive = cr;
-
 	receive_handle->buffer = packet_buffer;
 	receive_handle->buffer_size = packet_buffer_size;
 	receive_handle->received_size = received;
@@ -1887,7 +1871,12 @@ static inline void cerver_receive_success_receive_handle (
 		receive_handle->state = RECEIVE_HANDLE_STATE_NORMAL;
 	}
 
+	// the one that authenticates gives the connection to another thread, so it is never closed by its methods
+	const Connection *previous = connection_receiving_start (
+		(cr->type == RECEIVE_TYPE_ON_HOLD) ? NULL : cr->connection
+	);
 	cr->cerver->handle_received_buffer (receive_handle);
+	connection_receiving_end (previous);
 
 }
 
@@ -1960,6 +1949,28 @@ static void cerver_receive_success (
 
 }
 
+// what is left in the socket of a connection that was asked to end is not handled
+static inline bool cerver_receive_is_ending (const CerverReceive *cr) {
+
+	return (cr->type != RECEIVE_TYPE_ON_HOLD) && cr->connection
+		&& __atomic_load_n (&cr->connection->shut_down, __ATOMIC_ACQUIRE);
+
+}
+
+// a handler of the application can close the connection that is received,
+// it leaves the cerver here because nothing else is received from it
+void cerver_receive_remove_closed (CerverReceive *cr, const i32 sock_fd) {
+
+	if ((cr->type == RECEIVE_TYPE_NORMAL) && cr->client && cr->socket && (cr->socket->sock_fd < 0)) {
+		client_remove_closed_connection (cr->cerver, cr->client, cr->connection, cr->socket, sock_fd, true);
+	}
+
+	else if ((cr->type == RECEIVE_TYPE_ADMIN) && cr->admin && cr->socket && (cr->socket->sock_fd < 0)) {
+		admin_remove_closed_connection (cr->cerver->admin, cr->admin, cr->connection, cr->socket, sock_fd);
+	}
+
+}
+
 // a receive that timed out, that had no data or that a signal interrupted
 // keeps the connection, the next receive tries again
 static inline bool cerver_receive_should_retry (const int error) {
@@ -1968,17 +1979,36 @@ static inline bool cerver_receive_should_retry (const int error) {
 
 }
 
+// a connection that is on hold is read up to the end of its packet: what follows an authentication
+// stays in the socket, or in the session of its TLS, for the one that receives from the connection next
+static size_t cerver_receive_size (const CerverReceive *cr, const size_t packet_buffer_size) {
+
+	size_t size = packet_buffer_size;
+
+	if (
+		(cr->type == RECEIVE_TYPE_ON_HOLD)
+		&& (cr->cerver->handle_received_buffer == cerver_receive_handle_buffer)
+	) {
+		const size_t missing = receive_handle_missing (&cr->connection->receive_handle);
+		if (missing < size) size = missing;
+	}
+
+	return size;
+
+}
+
 // only with TLS: what the session of a socket already decrypted, or the records that it keeps, never make its fd
 // ready again, so its thread reads it again while it is still the one that reads it; a socket that would keep
 // its thread is queued instead, so the other fds are attended first
+// the reader is checked first: once another thread reads the socket, it can close it
 // returns true when the socket is read once more
 static bool cerver_receive_pending (
 	const CerverReceive *cr, SocketReader *reader, unsigned int *rounds
 ) {
 
-	bool pending = (cr->socket->sock_fd > -1)
-		&& socket_pending (cr->socket)
-		&& (socket_reader_get (cr->socket) == reader);
+	bool pending = (socket_reader_get (cr->socket) == reader)
+		&& (cr->socket->sock_fd > -1)
+		&& socket_pending (cr->socket);
 
 	if (pending) {
 		*rounds += 1;
@@ -1991,44 +2021,6 @@ static bool cerver_receive_pending (
 	}
 
 	return pending;
-
-}
-
-// only with TLS: what the buffer of the on hold thread had behind the auth packet of the connection, kept for the
-// thread that reads it now: it is handled as a buffer that was just read, before the socket is read, and whole:
-// a handler that takes what follows its packet (a file) finds all of it there, and reads the rest from the socket
-static void cerver_receive_carried (CerverReceive *cr) {
-
-	ReceiveHandle *receive_handle = &cr->connection->receive_handle;
-
-	char *carried = receive_handle->carried;
-	const size_t size = receive_handle->carried_size;
-
-	receive_handle->carried = NULL;
-	receive_handle->carried_size = 0;
-
-	// a packet of it can end the connection: nothing of it is used after
-	cerver_receive_success (cr, size, carried, size);
-
-	free (carried);
-
-}
-
-// only with TLS: a connection that authenticated is given to the thread that reads it from then on once the on
-// hold thread is done with the buffer where its auth packet came, and with its receive handle: what came behind
-// that packet was kept for its new thread, that also reads what its session still has; a connection that ended
-// meanwhile gives back the place that it had in the poll
-static void cerver_receive_handoff (CerverReceive *cr) {
-
-	cr->handoff = false;
-
-	if (cr->socket->sock_fd > -1) {
-		auth_connection_handoff (cr->cerver, cr->client, cr->connection);
-	}
-
-	else if (cr->cerver->handler_type == CERVER_HANDLER_TYPE_POLL) {
-		cerver_poll_release (cr->cerver);
-	}
 
 }
 
@@ -2080,10 +2072,8 @@ static inline void cerver_receive_internal_handle (
 			);
 			#endif
 
-			cerver_receive_success (
-				cr, rc,
-				packet_buffer, packet_buffer_size
-			);
+			if (cerver_receive_is_ending (cr)) cerver_receive_handle_failed (cr);
+			else cerver_receive_success (cr, rc, packet_buffer, packet_buffer_size);
 		} break;
 	}
 
@@ -2094,45 +2084,28 @@ void cerver_receive_internal (
 	char *packet_buffer, const size_t packet_buffer_size
 ) {
 
-	// a fd without its client or its connection (another thread removed them, or a rogue fd that the receive
-	// already closed) has no socket to read: the polls called it anyway, and it read from a NULL socket
+	// a fd without its client or its connection, that another thread removed, has no socket to read
 	if (!cr->socket) return;
 
 	// the receive keeps its reference to the socket, and its TLS is deleted with it
 	const bool secure = cr->socket->tls != NULL;
-
-	// what the on hold thread left for this one comes before what the socket has; the receive only keeps the
-	// socket, so the connection is looked at while it is open
-	if (secure && (cr->socket->sock_fd > -1) && cr->connection->receive_handle.carried) {
-		cerver_receive_carried (cr);
-
-		if (cr->socket->sock_fd < 0) return;
-	}
 
 	unsigned int rounds = 0;
 	ssize_t rc = 0;
 	bool readable = false;
 
 	do {
+		const size_t size = cerver_receive_size (cr, packet_buffer_size);
+
 		// only the polls receive here, and they never wait for data: the next poll () reports it
 		rc = secure ?
-			socket_receive_reader (cr->socket, reader, packet_buffer, packet_buffer_size) :
-			recv (
-				cr->socket->sock_fd,
-				packet_buffer, packet_buffer_size,
-				MSG_DONTWAIT
-			);
+			socket_receive_reader (cr->socket, reader, packet_buffer, size) :
+			recv (cr->socket->sock_fd, packet_buffer, size, MSG_DONTWAIT);
 
 		// a read that only found records without plaintext gives EAGAIN, and the session can still have more of them
 		readable = (rc > 0) || ((rc < 0) && cerver_receive_should_retry (errno));
 
 		cerver_receive_internal_handle (cr, rc, packet_buffer, packet_buffer_size);
-
-		// the connection authenticated in this buffer: this thread read the last of it
-		if (secure && cr->handoff) {
-			cerver_receive_handoff (cr);
-			break;
-		}
 	} while (secure && readable && cerver_receive_pending (cr, reader, &rounds));
 
 }
@@ -2189,12 +2162,11 @@ static inline u8 cerver_receive_threads_actual (
 		} break;
 
 		default: {
-			cerver_receive_success (
-				cr, (size_t) rc,
-				buffer, buffer_size
-			);
+			if (!cerver_receive_is_ending (cr)) {
+				cerver_receive_success (cr, (size_t) rc, buffer, buffer_size);
 
-			retval = 0;
+				retval = 0;
+			}
 		} break;
 	}
 
@@ -2216,6 +2188,7 @@ static void cerver_receive_threads_balancer (CerverReceive *cr) {
 		route_id
 		&& (cr->socket->sock_fd > -1)
 		&& cerver_is_running (cr->cerver)
+		&& !cerver_receive_is_ending (cr)
 		&& !balancer_receive (cr)
 	);
 
@@ -2248,12 +2221,6 @@ static void *cerver_receive_threads (void *cerver_receive_ptr) {
 	}
 
 	else if (buffer) {
-		// with TLS, what the on hold thread left for this one comes before what the socket has; the receive only
-		// keeps the socket, and its connection can be gone when the thread starts: it is looked at while it is open
-		if (cr->socket->tls && (cr->socket->sock_fd > -1) && cr->connection->receive_handle.carried) {
-			cerver_receive_carried (cr);
-		}
-
 		while (
 			(cr->socket->sock_fd > -1)
 			&& cerver_is_running (cr->cerver)
@@ -2272,15 +2239,12 @@ static void *cerver_receive_threads (void *cerver_receive_ptr) {
 		);
 	}
 
-	// check if the connection has already ended
-	if (cr->socket->sock_fd > -1) {
-		// the player of the client leaves its lobby
-		game_connection_end (cr->cerver, cr->client, cr->connection);
+	// the player of the client leaves its lobby, if the connection has not already ended
+	if (cr->socket->sock_fd > -1) game_connection_end (cr->cerver, cr->client, cr->connection);
 
-		client_remove_connection_with_sock_fd (
-			cr->cerver, cr->client, cr->socket->sock_fd
-		);
-	}
+	if (cr->socket->sock_fd > -1) (void) client_remove_connection (cr->cerver, cr->client, cr->connection);
+
+	else cerver_receive_remove_closed (cr, sock_fd);
 
 	cerver_receive_delete (cr);
 
@@ -2315,9 +2279,7 @@ static void cerver_receive_threads_reject (void *cerver_receive_ptr) {
 		// the action of an event could join its client to a lobby
 		game_connection_reject (cr->cerver, cr->client, cr->connection);
 
-		client_remove_connection_with_sock_fd (
-			cr->cerver, cr->client, cr->socket->sock_fd
-		);
+		(void) client_remove_connection (cr->cerver, cr->client, cr->connection);
 	}
 
 	cerver_receive_delete (cr);
@@ -2341,7 +2303,12 @@ static Connection *cerver_connection_create (
 
 	connection_set_send_timeout (connection, cerver->send_timeout);
 
-	if (connection) connection->listener = listener_id;
+	if (connection) {
+		connection->listener = listener_id;
+
+		// before any other thread or method of the application can get it
+		connection->received = (cerver->handler_type != CERVER_HANDLER_TYPE_NONE);
+	}
 
 	return connection;
 
@@ -2394,13 +2361,13 @@ static u8 cerver_register_new_connection_auth_required (
 #ifdef HANDLER_DEBUG
 // takes the sock fd and not the connection, a worker can delete it as soon as it is queued
 static void cerver_register_new_connection_log_queued (
-	const Cerver *cerver, const Connection *connection
+	const Cerver *cerver, const i32 sock_fd
 ) {
 
 	cerver_log (
 		LOG_TYPE_DEBUG, LOG_TYPE_HANDLER,
 		"Cerver %s queued sock fd <%d> connection - %u working - %u queued",
-		cerver->info->name, connection->socket->sock_fd,
+		cerver->info->name, sock_fd,
 		thpool_get_num_threads_working (cerver->thpool),
 		thpool_get_queued (cerver->thpool)
 	);
@@ -2414,6 +2381,11 @@ static u8 cerver_register_new_connection_normal_default_create_detachable (
 
 	u8 retval = 1;
 
+	#ifdef HANDLER_DEBUG
+	// the thread can delete the connection as soon as it starts
+	const i32 sock_fd = cr->connection->socket->sock_fd;
+	#endif
+
 	// counted in the cerver, so its drain waits for the thread
 	if (!thread_group_create (
 		&cr->cerver->connection_threads,
@@ -2424,7 +2396,7 @@ static u8 cerver_register_new_connection_normal_default_create_detachable (
 		cerver_log (
 			LOG_TYPE_DEBUG, LOG_TYPE_HANDLER,
 			"Created detachable thread for sock fd <%d> connection",
-			cr->connection->socket->sock_fd
+			sock_fd
 		);
 		#endif
 
@@ -2451,13 +2423,17 @@ static u8 cerver_register_new_connection_normal_default_thpool (
 	Cerver *cerver, CerverReceive *cr
 ) {
 
+	#ifdef HANDLER_DEBUG
+	const i32 sock_fd = cr->connection->socket->sock_fd;
+	#endif
+
 	if (!thpool_add_work_with_reject (
 		cerver->thpool,
 		cerver_receive_threads_work, cerver_receive_threads_reject,
 		cr
 	)) {
 		#ifdef HANDLER_DEBUG
-		cerver_register_new_connection_log_queued (cerver, cr->connection);
+		cerver_register_new_connection_log_queued (cerver, sock_fd);
 		#endif
 	}
 
@@ -2520,7 +2496,7 @@ void cerver_new_connection_release (
 	game_connection_end (cerver, client, connection);
 
 	(void) client_unregister_from_cerver (cerver, client);
-	(void) client_connection_remove (client, connection);
+	(void) client_connection_remove_owned (client, connection);
 	client_delete (client);
 
 }
@@ -2555,47 +2531,75 @@ u8 cerver_register_new_connection_normal_default_select_handler (
 
 }
 
-// with TLS the fd of the connection enters the main poll as the last step: its thread can read what the session
-// already has as soon as it is there, so by then the client is in the maps, it got the info of the cerver and
-// its event ran; the place in the poll is taken before, so a cerver that is full rejects before them, as always
-static u8 cerver_register_new_connection_normal_default_secure (
+// with TLS the connection enters the main poll as its last step: a thread of its registrations runs here, and the
+// one of the poll can read what the session already has as soon as the fd is there, so by then the client is in
+// the maps, it got the info of the cerver and its event ran; its place is taken before
+static u8 cerver_register_new_connection_normal_default_register (
+	Cerver *cerver, Client *client, const Connection *connection
+) {
+
+	return connection->socket->tls ?
+		client_register_to_cerver_reserved (cerver, client) : client_register_to_cerver (cerver, client);
+
+}
+
+static u8 cerver_register_new_connection_normal_default_handle (
 	Cerver *cerver, Client *client, Connection *connection
 ) {
 
-	u8 retval = 1;
+	return connection->socket->tls ?
+		cerver_handler_register_connection (cerver, client, connection) :
+		cerver_register_new_connection_normal_default_select_handler (cerver, client, connection);
 
-	const bool polled = (cerver->handler_type == CERVER_HANDLER_TYPE_POLL);
+}
 
-	if (polled && cerver_poll_reserve (cerver)) {
-		(void) client_connection_remove (client, connection);
-		client_delete (client);
+static bool cerver_new_connection_is_closed (Socket *socket) {
+
+	(void) pthread_mutex_lock (&socket->close_mutex);
+	const bool closed = (socket->sock_fd < 0);
+	(void) pthread_mutex_unlock (&socket->close_mutex);
+
+	return closed;
+
+}
+
+// the event runs before the handler owns the connection, the receive thread can delete it as soon as it starts
+static u8 cerver_register_new_connection_normal_default_start (
+	Cerver *cerver, Client *client, Connection *connection
+) {
+
+	u8 retval = 0;
+
+	Socket *socket = socket_reference (connection->socket);
+	const i32 sock_fd = socket->sock_fd;
+
+	ClientStart start;
+	client_start_begin (&start, cerver, client, connection);
+
+	cerver_event_trigger (CERVER_EVENT_CLIENT_CONNECTED, cerver, client, connection);
+
+	const bool has = client_start_end (&start, connection, sock_fd);
+
+	// read before the poll: from there on the thread of a lobby that starts can close it
+	const bool closed = cerver_new_connection_is_closed (socket);
+
+	// without TLS a poll already has the connection: when it is the one of a lobby, another thread receives from it,
+	// that ends it and removes it at any time
+	const bool polled = (cerver->handler_type == CERVER_HANDLER_TYPE_POLL) && !socket->tls;
+	const bool given = polled && !cerver_poll_has_sock_fd (cerver, sock_fd);
+	if (has && !given) {
+		// the action of the event ended the connection, or dropped its client
+		if (closed) client_remove_closed_connection (cerver, client, connection, socket, sock_fd, false);
+
+		// one that is in the poll can already be of the thread of a lobby
+		else if (!polled) {
+			// a connection that no handler took is dropped by the caller, without its client
+			retval = cerver_register_new_connection_normal_default_handle (cerver, client, connection);
+			if (retval) cerver_new_connection_release (cerver, client, connection);
+		}
 	}
 
-	else if (!client_register_to_cerver_unpolled (cerver, client)) {
-		connection_set_active (connection, true);
-
-		(void) cerver_info_send_info_packet (cerver, client, connection);
-
-		cerver_event_trigger (
-			CERVER_EVENT_CLIENT_CONNECTED,
-			cerver,
-			client, connection
-		);
-
-		// from here the thread of the connection can delete it
-		retval = polled ?
-			cerver_poll_register_connection_reserved (cerver, connection) :
-			cerver_register_new_connection_normal_default_select_handler (cerver, client, connection);
-
-		if (retval) cerver_new_connection_release (cerver, client, connection);
-	}
-
-	else {
-		if (polled) cerver_poll_release (cerver);
-
-		(void) client_connection_remove (client, connection);
-		client_delete (client);
-	}
+	socket_delete (socket);
 
 	return retval;
 
@@ -2611,36 +2615,17 @@ static u8 cerver_register_new_connection_normal_default (
 	if (client) {
 		(void) connection_register_to_client (client, connection);
 
-		if (connection->socket->tls) {
-			retval = cerver_register_new_connection_normal_default_secure (
-				cerver, client, connection
-			);
-		}
-
-		else if (!client_register_to_cerver (cerver, client)) {
+		if (!cerver_register_new_connection_normal_default_register (cerver, client, connection)) {
 			connection_set_active (connection, true);
 
 			(void) cerver_info_send_info_packet (cerver, client, connection);
 
-			// the event runs before the handler owns the connection,
-			// the receive thread can delete it as soon as it starts
-			cerver_event_trigger (
-				CERVER_EVENT_CLIENT_CONNECTED,
-				cerver,
-				client, connection
-			);
-
-			// a connection that no handler took is dropped by the caller, without its client
-			retval = cerver_register_new_connection_normal_default_select_handler (
-				cerver, client, connection
-			);
-
-			if (retval) cerver_new_connection_release (cerver, client, connection);
+			retval = cerver_register_new_connection_normal_default_start (cerver, client, connection);
 		}
 
 		// the poll is full or it failed, the caller drops the connection
 		else {
-			(void) client_connection_remove (client, connection);
+			(void) client_connection_remove_owned (client, connection);
 			client_delete (client);
 		}
 	}
@@ -3125,15 +3110,44 @@ i32 cerver_poll_get_idx_with_sock_fd (Cerver *cerver, i32 sock_fd) {
 
 }
 
-static u8 cerver_poll_register_connection_internal (
-	Cerver *cerver, Connection *connection
-) {
+// the smallest fd is 0, and its reserved slot can not have the -1 of a free one
+#define CERVER_POLL_RESERVED_OFFSET					2
+
+// a slot that is reserved has the fd as a negative that poll () ignores, and that is not the -1 of a free one
+static inline i32 cerver_poll_reserved_fd (const i32 sock_fd) {
+
+	return -sock_fd - CERVER_POLL_RESERVED_OFFSET;
+
+}
+
+// the slot of the sock fd, also when it is only reserved, -1 without one
+static i32 cerver_poll_get_slot (Cerver *cerver, const i32 sock_fd) {
+
+	i32 idx = -1;
+
+	// only a cerver that polls its connections has the fds, and a closed socket has the fd of the free slots
+	if (cerver->fds && (sock_fd > -1)) {
+		idx = cerver_poll_get_idx_with_sock_fd (cerver, sock_fd);
+		if (idx < 0) idx = cerver_poll_get_idx_with_sock_fd (cerver, cerver_poll_reserved_fd (sock_fd));
+	}
+
+	return idx;
+
+}
+
+static bool cerver_poll_slot_is_reserved (const Cerver *cerver, const i32 idx) {
+
+	return (idx > -1) && (cerver->fds[idx].fd < 0);
+
+}
+
+static u8 cerver_poll_register_fd (Cerver *cerver, const i32 fd) {
 
 	u8 retval = 1;
 
 	i32 idx = cerver_poll_get_free_idx (cerver);
 	if (idx > -1) {
-		cerver->fds[idx].fd = connection->socket->sock_fd;
+		cerver->fds[idx].fd = fd;
 		cerver->fds[idx].events = POLLIN;
 		cerver->fds[idx].revents = 0;
 		cerver->current_n_fds++;
@@ -3144,7 +3158,7 @@ static u8 cerver_poll_register_connection_internal (
 		cerver_log (
 			LOG_TYPE_DEBUG, LOG_TYPE_CERVER,
 			"Added sock fd <%d> to cerver %s MAIN poll, idx: %i",
-			connection->socket->sock_fd, cerver->info->name, idx
+			fd, cerver->info->name, idx
 		);
 		#endif
 
@@ -3172,10 +3186,7 @@ static bool cerver_poll_reached_max (Cerver *cerver) {
 
 	if (
 		cerver->poll_max_connections
-		&& (
-			(CERVER_STATS_GET (cerver->stats->current_active_client_connections) + cerver->poll_reserved_connections)
-			>= cerver->poll_max_connections
-		)
+		&& (CERVER_STATS_GET (cerver->stats->current_active_client_connections) >= cerver->poll_max_connections)
 	) {
 		CERVER_STATS_ADD (cerver->stats->total_rejected_connections, 1);
 
@@ -3203,28 +3214,16 @@ static inline void cerver_poll_register_connection_reader (
 
 }
 
+// takes a new slot for the fd, called with the poll lock
 // a new connection is limited by the max of the poll
-// returns 0 on success, 1 on error
-static u8 cerver_poll_add_connection (
-	Cerver *cerver, Connection *connection, const bool limited
-) {
+static u8 cerver_poll_add (Cerver *cerver, const i32 fd, const bool limited) {
 
 	u8 retval = 1;
 
-	if (cerver && connection) {
-		pthread_mutex_lock (cerver->poll_lock);
+	if (!limited || !cerver_poll_reached_max (cerver)) {
+		retval = cerver_poll_register_fd (cerver, fd);
 
-		if (limited && cerver_poll_reached_max (cerver)) {
-			retval = 1;
-		}
-
-		else if (!cerver_poll_register_connection_internal (
-			cerver, connection
-		)) {
-			retval = 0;
-		}
-
-		else {
+		if (retval) {
 			#ifdef CERVER_DEBUG
 			cerver_log (
 				LOG_TYPE_WARNING, LOG_TYPE_NONE,
@@ -3242,16 +3241,39 @@ static u8 cerver_poll_add_connection (
 			}
 
 			// try again to register the connection
-			else {
-				retval = cerver_poll_register_connection_internal (
-					cerver, connection
-				);
-			}
+			else retval = cerver_poll_register_fd (cerver, fd);
 		}
+	}
+
+	return retval;
+
+}
+
+// one that has a reserved slot starts to be polled in it
+static u8 cerver_poll_add_connection (
+	Cerver *cerver, Connection *connection, const bool limited
+) {
+
+	u8 retval = 1;
+
+	if (cerver && connection) {
+		const i32 sock_fd = connection->socket->sock_fd;
+
+		(void) pthread_mutex_lock (cerver->poll_lock);
+
+		const i32 idx = cerver_poll_get_slot (cerver, sock_fd);
+		if (cerver_poll_slot_is_reserved (cerver, idx)) {
+			cerver->fds[idx].fd = sock_fd;
+			cerver->fds[idx].revents = 0;
+
+			retval = 0;
+		}
+
+		else retval = cerver_poll_add (cerver, sock_fd, limited);
 
 		if (!retval) cerver_poll_register_connection_reader (cerver, connection);
 
-		pthread_mutex_unlock (cerver->poll_lock);
+		(void) pthread_mutex_unlock (cerver->poll_lock);
 	}
 
 	return retval;
@@ -3273,12 +3295,11 @@ u8 cerver_poll_return_connection (Cerver *cerver, Connection *connection) {
 
 }
 
-u8 cerver_poll_reserve (Cerver *cerver) {
+u8 cerver_poll_reserve_connection (Cerver *cerver, Connection *connection) {
 
 	(void) pthread_mutex_lock (cerver->poll_lock);
 
-	const u8 retval = (u8) cerver_poll_reached_max (cerver);
-	if (!retval) cerver->poll_reserved_connections += 1;
+	const u8 retval = cerver_poll_add (cerver, cerver_poll_reserved_fd (connection->socket->sock_fd), true);
 
 	(void) pthread_mutex_unlock (cerver->poll_lock);
 
@@ -3286,48 +3307,33 @@ u8 cerver_poll_reserve (Cerver *cerver) {
 
 }
 
-void cerver_poll_release (Cerver *cerver) {
+bool cerver_poll_has_sock_fd (Cerver *cerver, const i32 sock_fd) {
 
 	(void) pthread_mutex_lock (cerver->poll_lock);
 
-	if (cerver->poll_reserved_connections) cerver->poll_reserved_connections -= 1;
+	const bool found = (cerver_poll_get_slot (cerver, sock_fd) > -1);
 
 	(void) pthread_mutex_unlock (cerver->poll_lock);
+
+	return found;
 
 }
 
-u8 cerver_poll_register_connection_reserved (
-	Cerver *cerver, Connection *connection
-) {
-
-	u8 retval = 1;
+bool cerver_poll_is_reserved (Cerver *cerver, const i32 sock_fd) {
 
 	(void) pthread_mutex_lock (cerver->poll_lock);
 
-	// its place stops being a reserved one and becomes an active one, or is given back
-	if (cerver->poll_reserved_connections) cerver->poll_reserved_connections -= 1;
-
-	// a socket that was closed meanwhile has no fd to poll, and would take a place that nothing gives back
-	if (connection->socket->sock_fd > -1) {
-		retval = cerver_poll_register_connection_internal (cerver, connection);
-		if (retval && !cerver_realloc_main_poll_fds (cerver)) {
-			retval = cerver_poll_register_connection_internal (cerver, connection);
-		}
-	}
-
-	if (!retval) cerver_poll_register_connection_reader (cerver, connection);
-
-	else if (connection->socket->sock_fd > -1) {
-		cerver_log (
-			LOG_TYPE_ERROR, LOG_TYPE_NONE,
-			"Failed to realloc cerver %s main poll fds!",
-			cerver->info->name
-		);
-	}
+	const bool reserved = cerver_poll_slot_is_reserved (cerver, cerver_poll_get_slot (cerver, sock_fd));
 
 	(void) pthread_mutex_unlock (cerver->poll_lock);
 
-	return retval;
+	return reserved;
+
+}
+
+void cerver_poll_release_reserved (Cerver *cerver, const i32 sock_fd) {
+
+	if (cerver_poll_is_reserved (cerver, sock_fd)) (void) cerver_poll_unregister_sock_fd (cerver, sock_fd);
 
 }
 
@@ -3340,9 +3346,7 @@ u8 cerver_poll_unregister_sock_fd (Cerver *cerver, const i32 sock_fd) {
 	if (cerver) {
 		pthread_mutex_lock (cerver->poll_lock);
 
-		// get the idx of the sock fd in the cerver poll fds,
-		// only a cerver that polls its connections has them
-		i32 idx = cerver->fds ? cerver_poll_get_idx_with_sock_fd (cerver, sock_fd) : -1;
+		const i32 idx = cerver_poll_get_slot (cerver, sock_fd);
 		if (idx > -1) {
 			cerver->fds[idx].fd = -1;
 			cerver->fds[idx].events = 0;
@@ -3466,6 +3470,7 @@ static void cerver_poll_handle_game_receive (
 
 	if (started) {
 		cerver_poll_receive (cerver, cr, revents, packet_buffer);
+		cerver_receive_remove_closed (cr, sock_fd);
 		lobby_receive_end (&receive);
 	}
 
@@ -3485,6 +3490,7 @@ static inline void cerver_poll_handle_actual_receive (
 
 	if (cr) {
 		cerver_poll_receive (cerver, cr, revents, packet_buffer);
+		cerver_receive_remove_closed (cr, sock_fd);
 
 		cerver_receive_delete (cr);
 	}
@@ -3515,6 +3521,8 @@ static void cerver_poll_handle_reader_socket (
 					cr, reader,
 					packet_buffer, cerver->receive_buffer_size
 				);
+
+				cerver_receive_remove_closed (cr, sock_fd);
 
 				cerver_receive_delete (cr);
 			}

@@ -26,6 +26,7 @@
 #include "cerver/core/cerver.h"
 #include "cerver/game/internal.h"
 #include "cerver/handler/handler.h"
+#include "cerver/handler/internal.h"
 #include "cerver/handler/receive.h"
 #include "cerver/network/network.h"
 #include "cerver/network/socket.h"
@@ -132,7 +133,7 @@ u8 connection_register_to_client (Client *client, Connection *connection) {
 	u8 retval = 1;
 
 	if (client && connection) {
-		connection->client = client;
+		__atomic_store_n (&connection->client, client, __ATOMIC_RELEASE);
 
 		if (!dlist_insert_at_end (client->connections, connection)) {
 			#ifdef CERVER_DEBUG
@@ -238,8 +239,12 @@ u8 connection_unregister_from_cerver_poll (
 
 	if (cerver && connection) {
 		// a connection that goes from a poll to another is in none of them
-		retval = lobby_connection_is_moving (cerver, connection) ?
-			0 : cerver_poll_unregister_connection (cerver, connection);
+		if (lobby_connection_is_moving (cerver, connection)) {
+			cerver_poll_release_reserved (cerver, connection->socket->sock_fd);
+			retval = 0;
+		}
+
+		else retval = cerver_poll_unregister_connection (cerver, connection);
 	}
 
 	return retval;
@@ -263,6 +268,30 @@ u8 connection_add_to_cerver (
 	}
 
 	return retval;
+
+}
+
+// removes a connection by the sock fd that it had before it was closed
+u8 connection_remove_sock_fd_from_cerver (
+	Cerver *cerver, const Connection *connection, const i32 sock_fd
+) {
+
+	u8 errors = 0;
+
+	if (cerver->handler_type == CERVER_HANDLER_TYPE_POLL) {
+		if (
+			lobby_connection_is_moving (cerver, connection)
+			|| lobby_connection_closed (cerver, connection, sock_fd)
+		) {
+			cerver_poll_release_reserved (cerver, sock_fd);
+		}
+
+		else errors |= cerver_poll_unregister_sock_fd (cerver, sock_fd);
+	}
+
+	if (!htab_remove (cerver->client_sock_fd_map, &sock_fd, sizeof (i32))) errors |= 1;
+
+	return errors;
 
 }
 

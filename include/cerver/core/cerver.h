@@ -372,11 +372,6 @@ struct _Cerver {
 	/** @brief Protects the array of the main poll. */
 	pthread_mutex_t *poll_lock;
 	/**
-	 * @brief The places of the main poll that connections with TLS took before their registration ends, counted
-	 * with the active ones against poll_max_connections; with the lock of the main poll.
-	 */
-	u32 poll_reserved_connections;
-	/**
 	 * @brief The sockets with TLS that the thread of the main poll reads without waiting for their fd, NULL in a
 	 * cerver without TLS.
 	 */
@@ -766,6 +761,7 @@ CERVER_EXPORT void cerver_set_stats_requests (
  * decodes and has a valid size, from the byte after the start of the bad one, and the packets continue from it;
  * the bad bytes are counted as one bad packet (so the check of the bad packets still drops the connection), and the
  * connection is closed when the buffer has no valid header. The search does not cross to the next buffer.
+ * A connection that has not authenticated yet does not resync: its stream is read one packet at a time.
  *
  * @param[in,out] cerver the cerver
  * @param[in] value true to resync, the default is #CERVER_DEFAULT_RECEIVE_RESYNC

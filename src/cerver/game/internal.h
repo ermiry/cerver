@@ -188,6 +188,15 @@ CERVER_HIDDEN bool lobby_connection_is_moving (
 
 /**
  * @internal
+ * @brief Checks if the connections of a client are in the poll of a lobby.
+ *
+ * @param[in] client the client, with the lock of its game cerver
+ * @return true if they are, false when they are in the main poll or their lobby does not poll them
+ */
+CERVER_HIDDEN bool lobby_client_is_polled (const struct _Client *client);
+
+/**
+ * @internal
  * @brief Registers a connection that is added to a client of a game cerver: when the client is the player of a lobby,
  * the connection is also of the lobby.
  *
@@ -233,6 +242,41 @@ CERVER_HIDDEN bool player_client_is_ending (const struct _Client *client);
  */
 CERVER_HIDDEN void game_connection_reject (
 	struct _Cerver *cerver, struct _Client *client, struct _Connection *connection
+);
+
+/**
+ * @internal
+ * @brief The player of a client leaves its lobby, once: the action of CERVER_EVENT_LOBBY_LEAVE can join it again.
+ *
+ * @param[in,out] cerver the cerver, it does nothing if it is not a game one
+ * @param[in] client the client, it must be alive
+ * @return true if the client had a player in a lobby
+ */
+CERVER_HIDDEN bool game_client_leave (struct _Cerver *cerver, const struct _Client *client);
+
+/**
+ * @internal
+ * @brief The player of a client without connections leaves its lobbies, before the client is deleted.
+ *
+ * It returns when the client has no player: only a client with drop_client set can be passed to it, any other one could
+ * get a player each time that it leaves.
+ *
+ * @param[in,out] cerver the cerver, it does nothing if it is not a game one
+ * @param[in] client the client, it must be alive and have drop_client set
+ */
+CERVER_HIDDEN void game_client_end (struct _Cerver *cerver, const struct _Client *client);
+
+/**
+ * @internal
+ * @brief Removes a connection that was closed from the poll of its lobby.
+ *
+ * @param[in] cerver the cerver
+ * @param[in] connection the connection
+ * @param[in] sock_fd the fd that its socket had
+ * @return true if it was in the poll of a lobby
+ */
+CERVER_HIDDEN bool lobby_connection_closed (
+	const struct _Cerver *cerver, const struct _Connection *connection, const i32 sock_fd
 );
 
 #ifdef __cplusplus

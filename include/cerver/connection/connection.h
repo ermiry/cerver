@@ -253,6 +253,13 @@ struct _Connection {
 	/** @brief The bad packets that the connection sent. */
 	u8 bad_packets;
 
+	/**
+	 * @brief A thread of a cerver receives from the connection, so any other one asks for its end.
+	 *
+	 * Protected by the close mutex of #socket.
+	 */
+	bool received;
+
 	/** @brief The flags that are passed to recv (). */
 	int receive_flags;
 	/** @brief The size in bytes of the buffer that the update thread receives into. */

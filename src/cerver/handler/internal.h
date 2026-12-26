@@ -14,6 +14,8 @@
 
 #include "cerver/config.h"
 
+#include "cerver/handler/handler.h"
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -100,6 +102,64 @@ CERVER_HIDDEN void cerver_accept_reserve_fd_open (void);
  * @threadsafety Safe from any thread.
  */
 CERVER_HIDDEN bool cerver_accept_reserve_fd_reject (const int listen_fd);
+
+/**
+ * @internal
+ * @brief Removes the connection of a receive from the cerver when a handler closed it while it was received.
+ *
+ * @param[in] cr the receive
+ * @param[in] sock_fd the fd that was received
+ */
+CERVER_HIDDEN void cerver_receive_remove_closed (CerverReceive *cr, const i32 sock_fd);
+
+/**
+ * @internal
+ * @brief Gets the bytes that complete what the receive handle is assembling: a header, or the packet of one.
+ *
+ * @param[in] receive_handle the receive handle
+ * @return the bytes, at least one
+ */
+CERVER_HIDDEN size_t receive_handle_missing (const ReceiveHandle *receive_handle);
+
+/**
+ * @internal
+ * @brief Takes a slot of the main poll for a connection that is not polled yet. It counts as one of its connections,
+ * cerver_poll_register_connection () starts to poll it and cerver_poll_unregister_sock_fd () releases it.
+ *
+ * @param[in,out] cerver the cerver
+ * @param[in] connection the connection
+ * @retval 0 the slot is reserved
+ * @retval 1 the poll is full
+ */
+CERVER_HIDDEN u8 cerver_poll_reserve_connection (struct _Cerver *cerver, struct _Connection *connection);
+
+/**
+ * @internal
+ * @brief Checks if the main poll of the cerver has a fd, also when its place is only reserved.
+ *
+ * @param[in,out] cerver the cerver, with a main poll
+ * @param[in] sock_fd the fd
+ */
+CERVER_HIDDEN bool cerver_poll_has_sock_fd (struct _Cerver *cerver, const i32 sock_fd);
+
+/**
+ * @internal
+ * @brief Checks if a connection has a slot of the main poll and it is not polled yet.
+ *
+ * @param[in] cerver the cerver
+ * @param[in] sock_fd the fd of the connection
+ * @return true if its slot is reserved
+ */
+CERVER_HIDDEN bool cerver_poll_is_reserved (struct _Cerver *cerver, const i32 sock_fd);
+
+/**
+ * @internal
+ * @brief Releases the slot of a connection when it is only reserved.
+ *
+ * @param[in,out] cerver the cerver
+ * @param[in] sock_fd the fd of the connection
+ */
+CERVER_HIDDEN void cerver_poll_release_reserved (struct _Cerver *cerver, const i32 sock_fd);
 
 #ifdef __cplusplus
 }

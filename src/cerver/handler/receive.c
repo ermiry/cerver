@@ -9,6 +9,7 @@
 #include "cerver/core/cerver.h"
 #include "cerver/handler/errors.h"
 #include "cerver/handler/handler.h"
+#include "cerver/handler/internal.h"
 #include "cerver/handler/receive.h"
 #include "cerver/network/socket.h"
 #include "cerver/packets/packets.h"
@@ -80,11 +81,6 @@ ReceiveHandle *receive_handle_new (void) {
 		receive_handle->admin = NULL;
 
 		receive_handle->lobby = NULL;
-
-		receive_handle->receive = NULL;
-
-		receive_handle->carried = NULL;
-		receive_handle->carried_size = 0;
 
 		receive_handle->buffer = NULL;
 		receive_handle->buffer_size = 0;
@@ -598,29 +594,20 @@ void receive_handle_buffer (
 
 }
 
-// the handler of the packet that is being dispatched moves its connection to another thread: the bytes of the
-// buffer that follow the packet are kept in the connection for that thread, and the buffer is not handled further
-// returns 0 when they were kept or there were none, 1 without memory
-u8 receive_handle_carry (ReceiveHandle *receive_handle) {
+// a split state always waits for one byte at least, a recv () of 0 bytes looks like a disconnect
+size_t receive_handle_missing (const ReceiveHandle *receive_handle) {
 
-	u8 retval = 0;
+	size_t missing = PACKET_HEADER_SIZE;
 
-	const size_t size = receive_handle->trailing_size - receive_handle->trailing_taken;
-	if (receive_handle->trailing && size) {
-		char *carried = (char *) malloc (size);
-		if (carried) {
-			(void) memcpy (carried, receive_handle->trailing + receive_handle->trailing_taken, size);
+	switch (receive_handle->state) {
+		case RECEIVE_HANDLE_STATE_SPLIT_HEADER: missing = receive_handle->remaining_header; break;
 
-			free (receive_handle->carried);
+		case RECEIVE_HANDLE_STATE_SPLIT_PACKET: missing = receive_handle->spare_packet->remaining_data; break;
 
-			receive_handle->carried = carried;
-			receive_handle->carried_size = size;
-		}
-
-		else retval = 1;
+		default: break;
 	}
 
-	return retval;
+	return missing;
 
 }
 
@@ -630,13 +617,6 @@ void receive_handle_end (ReceiveHandle *receive_handle) {
 	if (receive_handle) {
 		packet_delete (receive_handle->spare_packet);
 		receive_handle->spare_packet = NULL;
-
-		// only a connection with TLS that authenticated has them: no call more without them
-		if (receive_handle->carried) {
-			free (receive_handle->carried);
-			receive_handle->carried = NULL;
-			receive_handle->carried_size = 0;
-		}
 
 		receive_handle->state = RECEIVE_HANDLE_STATE_NONE;
 	}

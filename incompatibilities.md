@@ -3,6 +3,38 @@
 The changes of each version that can break code, binaries or peers built with the version before it, the newest first.
 Unlike `CHANGELOG.md`, which only has the current version, every entry stays here.
 
+## 3.0b-29 (from 3.0b-28)
+
+A connection that a cerver receives from is closed and removed by the thread that receives from it. What changes for
+code of the 3.0b-28:
+
+- **`client_drop ()` and `client_connection_drop ()` can return before the end:** while a thread of the cerver
+  receives from the connections they are asked to end, and the last of those threads deletes the client. The
+  `delete_data` of the data of the client then runs after the call and in another thread: what it uses can not be
+  released right after it.
+- **`client_connection_remove ()` and `client_connection_unregister ()` return 1 for a connection that a thread of the
+  cerver already receives from**, or that is ending: the caller does not own it, and `client_connection_drop ()` ends
+  it. The actions of `CERVER_EVENT_CLIENT_SUCCESS_AUTH`, `CERVER_EVENT_CLIENT_CONNECTED` and
+  `CERVER_EVENT_CLIENT_NEW_CONNECTION` that run without their own thread can still take the connection of their event.
+- **`connection_end ()` out of the handler of a packet or request of that same connection asks for its end** and does
+  not wait: its sock fd is valid until the thread that receives from it closes it. `client_connection_stop ()` and
+  `client_connection_close ()` do the same with a connection that a cerver receives from. The other end sees the
+  close at once, and the client leaves the cerver when the handler that the thread of its poll runs returns.
+- **A client that is ending does not get more connections or a player**, and `CERVER_EVENT_CLIENT_DISCONNECTED` is
+  triggered once for it.
+- **`CERVER_EVENT_CLIENT_DROPPED` is also triggered for a client whose last connection ends in another thread while the
+  action of one of its events runs**, once the action returns. It is not when the action took that connection out. The
+  2.0 does not trigger it in any of the two cases.
+- **With TLS, a connection that authenticates with the token of a client when the main poll is full stays on hold:** it
+  gets the error of a failed authentication (`CERVER_EVENT_CLIENT_FAILED_AUTH`) and it can authenticate again, as in the
+  clear. In the 3.0b-28 it was closed.
+- **A connection that has not authenticated yet does not resync its stream:** it is read one packet at a time.
+- **`Connection` has `received`, and it is smaller:** `ReceiveHandle` loses `receive`, `carried` and `carried_size`.
+  `Cerver` loses `poll_reserved_connections` and `CerverReceive` loses `handoff`. Code that reads the fields of any of
+  them has to be compiled again.
+- **Private functions that are gone:** `client_register_to_cerver_unpolled ()`, `cerver_poll_reserve ()`,
+  `cerver_poll_release ()`, `cerver_poll_register_connection_reserved ()` and `receive_handle_carry ()`.
+
 ## 3.0b-28 (from 3.0b-27)
 
 TLS in the TCP cervers that are not web ones (L8b of the roadmap): `cerver_set_tls ()` and `cerver_listener_set_tls ()`

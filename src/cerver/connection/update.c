@@ -85,7 +85,7 @@ bool connection_is_update_thread (const Connection *connection) {
 }
 
 // wakes up the update thread of the connection that is blocked in recv (),
-// the socket is shut down but it is only closed by connection_end (),
+// the socket is shut down but it is only closed by connection_close (),
 // so its fd can not be reused while the update thread uses it
 // the connection's mutex must be held
 void connection_wake_update (Connection *connection) {
@@ -269,7 +269,7 @@ static void connection_update_reconnect_close (
 
 	if (connection_is_active (connection)) {
 		client_event_trigger (CLIENT_EVENT_CONNECTION_CLOSE, client, connection);
-		connection_end (connection);
+		connection_close (connection);
 	}
 
 	// the cerver sends its info again

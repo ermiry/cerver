@@ -124,7 +124,6 @@ Cerver *cerver_new (void) {
 		cerver->poll_max_connections = CERVER_DEFAULT_POLL_MAX_CONNECTIONS;
 		cerver->poll_timeout = CERVER_DEFAULT_POLL_TIMEOUT;
 		cerver->poll_lock = NULL;
-		cerver->poll_reserved_connections = 0;
 		cerver->poll_reader = NULL;
 
 		cerver->auth_required = CERVER_DEFAULT_AUTH_REQUIRED;
