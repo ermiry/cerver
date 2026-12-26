@@ -267,6 +267,9 @@ struct _HttpCerver {
 	/** @brief The level of the compression. */
 	int compression_level;
 
+	/** @brief The most bytes that a range without an end of a video sends. */
+	size_t video_chunk_size;
+
 	/** @brief The peers whose X-Forwarded-For and X-Real-IP are used to find the address of the client. */
 	CerverHttpTrustedProxies trusted_proxies;
 	/** @brief The networks of #trusted_proxies_networks. */

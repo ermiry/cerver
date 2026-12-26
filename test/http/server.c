@@ -2372,7 +2372,7 @@ static void test_server_nonblocking (void) {
 	);
 
 	server_test_nonblocking_response (
-		server->port, nonblocking_video_request, status_partial_content, HTTP_RESPONSE_VIDEO_CHUNK_SIZE
+		server->port, nonblocking_video_request, status_partial_content, CERVER_HTTP_DEFAULT_VIDEO_CHUNK_SIZE
 	);
 
 	// the range of the last bytes of the file, it was ignored
@@ -2946,7 +2946,7 @@ static void test_server_zero_fd (void) {
 	server_test_file_create ();
 
 	server_test_zero_request (zero_file_request, status_ok, SERVER_TEST_FILE_SIZE);
-	server_test_zero_request (zero_video_request, status_partial_content, HTTP_RESPONSE_VIDEO_CHUNK_SIZE);
+	server_test_zero_request (zero_video_request, status_partial_content, CERVER_HTTP_DEFAULT_VIDEO_CHUNK_SIZE);
 
 	(void) unlink (server_test_file);
 

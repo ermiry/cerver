@@ -88,6 +88,19 @@ void cerver_http_set_compression_min_size (
 
 }
 
+void cerver_http_set_video_chunk_size (
+	HttpCerver *http_cerver, const size_t chunk_size
+) {
+
+	if (http_cerver) {
+		const size_t size = chunk_size ? chunk_size : CERVER_HTTP_DEFAULT_VIDEO_CHUNK_SIZE;
+
+		// the bytes of a range are counted with a long
+		http_cerver->video_chunk_size = (size < (size_t) LONG_MAX) ? size : (size_t) LONG_MAX;
+	}
+
+}
+
 void cerver_http_set_compression_level (
 	HttpCerver *http_cerver, const int level
 ) {

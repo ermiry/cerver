@@ -67,6 +67,8 @@
 #define CERVER_HTTP_DEFAULT_MAX_RESPONSE_HEADERS_SIZE	HTTP_HEADERS_BUFFER_MAX
 /** @brief The least max bytes of the headers of a response. */
 #define CERVER_HTTP_MIN_MAX_RESPONSE_HEADERS_SIZE	(1 << 10)
+/** @brief The default most bytes that a range without an end of a video sends. */
+#define CERVER_HTTP_DEFAULT_VIDEO_CHUNK_SIZE		(1 << 21)
 /** @brief The default max headers of a request; 0 disables the limit. */
 #define CERVER_HTTP_DEFAULT_MAX_HEADERS				(1 << 7)
 /** @brief The default max bytes of a custom header; 0 disables the limit. */
