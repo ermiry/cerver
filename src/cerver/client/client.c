@@ -642,19 +642,44 @@ int client_comparator_client_id (
 
 }
 
+bool client_session_id_is (Client *client, const char *session_id) {
+
+	(void) pthread_mutex_lock (&client->session_lock);
+	const bool same = client->session_id && !strcmp (client->session_id->str, session_id);
+	(void) pthread_mutex_unlock (&client->session_lock);
+
+	return same;
+
+}
+
 // compare clients based on their session ids
 int client_comparator_session_id (
 	const void *a, const void *b
 ) {
 
-	if (a && b) return str_compare (
-		((Client *) a)->session_id, ((Client *) b)->session_id
-	);
+	int result = 0;
+	if (a && b && (a != b)) {
+		// always in the same order, so two threads that compare them do not wait for each other
+		pthread_mutex_t *first = &((Client *) a)->session_lock;
+		pthread_mutex_t *second = &((Client *) b)->session_lock;
+		if ((uintptr_t) first > (uintptr_t) second) {
+			first = &((Client *) b)->session_lock;
+			second = &((Client *) a)->session_lock;
+		}
 
-	if (a && !b) return -1;
-	if (!a && b) return 1;
+		(void) pthread_mutex_lock (first);
+		(void) pthread_mutex_lock (second);
 
-	return 0;
+		result = str_compare (((Client *) a)->session_id, ((Client *) b)->session_id);
+
+		(void) pthread_mutex_unlock (second);
+		(void) pthread_mutex_unlock (first);
+	}
+
+	else if (a && !b) result = -1;
+	else if (!a && b) result = 1;
+
+	return result;
 
 }
 
