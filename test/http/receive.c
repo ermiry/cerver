@@ -2307,6 +2307,29 @@ static bool test_receive_saved_as (const unsigned int idx, const char *filename)
 
 }
 
+// the type of a form has no case and it can have parameters
+static void test_receive_form_types (Cerver *cerver) {
+
+	static const char *types[] = {
+		"application/x-www-form-urlencoded; charset=utf-8", "Application/X-WWW-Form-Urlencoded",
+		"APPLICATION/X-WWW-FORM-URLENCODED ;charset=UTF-8"
+	};
+
+	for (size_t idx = 0; idx < (sizeof (types) / sizeof (const char *)); idx++) {
+		test_receive_part_case (cerver, types[idx], "/test/echo", types[idx], "a=1&b=hello%20world", "200");
+		test_receive_check_urlencoded ();
+	}
+
+	// another type that starts with the one of a form
+	test_receive_part_case (
+		cerver, "a type that is not a form", "/test/echo",
+		"application/x-www-form-urlencoded-other", "a=1&b=hello%20world", "200"
+	);
+
+	test_receive_expect (!strcmp (observed.body_value, ""));
+
+}
+
 // an empty filename saves nothing, and every other name is saved inside the uploads path
 static void test_receive_unsafe_filenames (Cerver *cerver) {
 
@@ -8645,6 +8668,7 @@ void http_tests_receive (void) {
 	test_receive_numbered_filenames (cerver);
 	test_receive_written_files (cerver);
 	test_receive_unsafe_filenames (cerver);
+	test_receive_form_types (cerver);
 	test_receive_dirname_without_uploads_path (cerver);
 	test_receive_dirname_with_uploads_path (cerver);
 	test_receive_default_dirnames (cerver);
