@@ -53,6 +53,7 @@
 // - a connection that is closed by the handler of another one of its client leaves it, once, and a new connection can
 //   have its fd
 // - the token of a client whose last connection ended is not valid, even when the client has not been deleted
+// - the client of a token keeps the connection while it is accepted, also when its other connection ends meanwhile
 // - the packets around the end of the buffer of the on hold connections, and an authentication that does not fit in it
 // - a teardown waits for the handler of a client that disconnected, and for the event of a new connection
 
@@ -149,6 +150,8 @@ typedef struct StreamBuffer {
 
 typedef unsigned int (*StreamDrain)(Thpool *, bool, const struct timespec *);
 
+typedef u8 (*StreamSend)(const Packet *, int, size_t *, bool);
+
 typedef struct StreamTest {
 
 	const char *name;
@@ -162,6 +165,11 @@ static unsigned int stream_app_packets = 0;
 static unsigned int stream_in_order = 0;
 static unsigned int stream_events[CERVER_EVENT_UNKNOWN + 1] = { 0 };
 static unsigned int stream_event_connections = 0;
+
+static bool stream_token_waits = false;
+static Connection *stream_token_connection = NULL;
+static unsigned int stream_token_entered = 0;
+static unsigned int stream_token_gate = 0;
 
 // the actions that wait return when it is not 0
 static unsigned int stream_gate = 0;
@@ -407,6 +415,30 @@ unsigned int thpool_drain_until (Thpool *thpool, bool run_queued, const struct t
 	test_counter_add (&stream_drains);
 
 	return next (thpool, run_queued, deadline);
+
+}
+
+// the thread that accepts a token sends its answer after it got the client, and before the events of the connection
+u8 packet_send (const Packet *packet, int flags, size_t *total_sent, bool raw) {
+
+	void *symbol = dlsym (RTLD_NEXT, "packet_send");
+	StreamSend next = NULL;
+	(void) memcpy (&next, &symbol, sizeof (StreamSend));
+
+	// the packet can be deleted after the gate
+	const bool waits = __atomic_load_n (&stream_token_waits, __ATOMIC_SEQ_CST)
+		&& (packet->packet_type == PACKET_TYPE_AUTH) && (packet->header.request_type == AUTH_PACKET_TYPE_SUCCESS);
+	Connection *connection = packet->connection;
+
+	const u8 retval = next (packet, flags, total_sent, raw);
+
+	if (waits) {
+		__atomic_store_n (&stream_token_connection, connection, __ATOMIC_SEQ_CST);
+		test_counter_add (&stream_token_entered);
+		(void) test_wait_counter (&stream_token_gate, 1, TEST_WAIT_SECONDS);
+	}
+
+	return retval;
 
 }
 
@@ -1394,6 +1426,103 @@ typedef enum StreamOther {
 	STREAM_OTHER_DROPPED
 
 } StreamOther;
+
+typedef enum StreamToken {
+
+	STREAM_TOKEN_TAKEN,
+	STREAM_TOKEN_DROPPED,
+	STREAM_TOKEN_CLOSES,
+	STREAM_TOKEN_DISCONNECTS
+
+} StreamToken;
+
+// with a thread for each connection, a client that disconnected leaves the cerver before its last thread ends
+static void stream_expect_empty_map (const Cerver *cerver) {
+
+	const double deadline = test_wait_now () + (double) TEST_WAIT_SECONDS;
+	const struct timespec interval = { 0, TEST_WAIT_POLL_NANOSECONDS };
+
+	while (htab_size (cerver->client_sock_fd_map) && (test_wait_now () < deadline)) (void) nanosleep (&interval, NULL);
+
+	test_check_unsigned_eq (htab_size (cerver->client_sock_fd_map), 0, "the map has a connection that ended");
+
+}
+
+// while a connection is accepted with a token, its client keeps it: the thread that accepts it still uses both
+static void stream_token_accept (const CerverHandlerType handler_type, const StreamToken action) {
+
+	const u16 port = stream_port++;
+	Cerver *cerver = stream_auth_cerver_create (port, handler_type);
+
+	StreamCerver stream;
+	stream_cerver_start (&stream, cerver, port);
+
+	const int first = stream_connect (port);
+	stream_authenticate (first);
+	stream_event_expect (CERVER_EVENT_CLIENT_CONNECTED, 1);
+
+	__atomic_store_n (&stream_token_entered, 0, __ATOMIC_SEQ_CST);
+	__atomic_store_n (&stream_token_gate, 0, __ATOMIC_SEQ_CST);
+	__atomic_store_n (&stream_token_waits, true, __ATOMIC_SEQ_CST);
+
+	const int second = stream_connect (port);
+	stream_send_token (second);
+	test_check_unsigned_eq (
+		test_wait_counter (&stream_token_entered, 1, TEST_WAIT_SECONDS), 1, "the token was not accepted"
+	);
+	__atomic_store_n (&stream_token_waits, false, __ATOMIC_SEQ_CST);
+
+	Connection *connection = __atomic_load_n (&stream_token_connection, __ATOMIC_SEQ_CST);
+	Client *client = connection->client;
+
+	if (action == STREAM_TOKEN_TAKEN) {
+		test_check_unsigned_eq (client_connection_remove (client, connection), 1, "it is still being accepted");
+	}
+
+	else if (action == STREAM_TOKEN_DROPPED) client_drop (cerver, client);
+
+	else if (action == STREAM_TOKEN_DISCONNECTS) {
+		stream_send_packet (first, PACKET_TYPE_CLIENT, CLIENT_PACKET_TYPE_DISCONNECT);
+	}
+
+	// the other connection of the client ends before the one of the token is accepted
+	const bool ends = (action == STREAM_TOKEN_DROPPED) || (action == STREAM_TOKEN_DISCONNECTS);
+	if (ends) stream_wait_end (first);
+	(void) close (first);
+	if (!ends) stream_event_expect (CERVER_EVENT_CLIENT_CLOSE_CONNECTION, 1);
+
+	test_counter_add (&stream_token_gate);
+
+	if (ends) stream_wait_end (second);
+	else stream_check_answer (second);
+	(void) close (second);
+
+	stream_expect_clients (cerver, 0);
+	stream_expect_stat (
+		&cerver->stats->current_active_client_connections, 0, "a place in the poll was not released"
+	);
+	stream_expect_empty_map (cerver);
+
+	stream_cerver_stop (&stream);
+
+}
+
+static void stream_token_accepts (const CerverHandlerType handler_type) {
+
+	const StreamToken actions[] = {
+		STREAM_TOKEN_TAKEN, STREAM_TOKEN_DROPPED, STREAM_TOKEN_CLOSES, STREAM_TOKEN_DISCONNECTS
+	};
+
+	for (size_t i = 0; i < (sizeof (actions) / sizeof (actions[0])); i++) {
+		(void) memset (stream_events, 0, sizeof (stream_events));
+		stream_token_accept (handler_type, actions[i]);
+	}
+
+}
+
+static void test_stream_token_accept_poll (void) { stream_token_accepts (CERVER_HANDLER_TYPE_POLL); }
+
+static void test_stream_token_accept_threads (void) { stream_token_accepts (CERVER_HANDLER_TYPE_THREADS); }
 
 typedef struct StreamNewTake {
 
@@ -3126,6 +3255,8 @@ static const StreamTest stream_tests[] = {
 	{ "twins", test_stream_twins },
 	{ "token-full", test_stream_token_full },
 	{ "token-failed", test_stream_token_failed },
+	{ "token-accept-poll", test_stream_token_accept_poll },
+	{ "token-accept-threads", test_stream_token_accept_threads },
 	{ "token-ending-poll", test_stream_token_ending_poll },
 	{ "token-ending-threads", test_stream_token_ending_threads },
 	{ "admin-token-failed", test_stream_admin_token_failed },
