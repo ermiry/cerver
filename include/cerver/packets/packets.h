@@ -201,7 +201,7 @@ struct _Packet {
 	/** @brief The buffer is a reference that the packet does not release. */
 	bool packet_ref;
 
-	/** @brief Called by packet_delete () before the packet is released, like a received packet that holds a reference to its UDP peer. */
+	/** @brief Called by packet_delete () before the packet is released, like a received packet that has a reference to its client. Only cerver sets it. */
 	void (*release) (void *release_args);
 	/** @brief The argument of #release. */
 	void *release_args;
