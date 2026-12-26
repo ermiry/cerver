@@ -765,16 +765,11 @@ u8 client_connection_add (Client *client, Connection *connection) {
 
 }
 
-// a connection without a mutex never connected, and nobody ends it
+// a connection that a cerver accepted has no mutex and is never marked: who takes it out of the list has it
+// with the client's lock only its own thread can mark it meanwhile, and one that was taken out it only closes
 static bool client_connection_is_ending (Connection *connection) {
 
-	if (!connection->mutex) return false;
-
-	(void) pthread_mutex_lock (connection->mutex);
-	const bool ending = connection->ending;
-	(void) pthread_mutex_unlock (connection->mutex);
-
-	return ending;
+	return connection->mutex && __atomic_load_n (&connection->ending, __ATOMIC_ACQUIRE);
 
 }
 
