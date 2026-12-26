@@ -488,6 +488,8 @@ CERVER_EXPORT u8 lobby_leave (struct _Cerver *cerver, Lobby *lobby, struct _Play
  * A lobby that runs can end by itself, like when its last player leaves or when its poll fails: an application that
  * uses it later takes its own reference before (lobby_reference ()).
  *
+ * Its packet handler can run before the call returns, so the data of the game has to be ready.
+ *
  * @param[in] cerver the cerver
  * @param[in,out] lobby the lobby
  * @retval 0 the lobby was started
