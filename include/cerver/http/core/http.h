@@ -834,6 +834,27 @@ struct _HttpCerver {
 	 */
 	bool drain_expired;
 
+	/**
+	 * @brief The limiters that were created, see http_cerver_limiter_create ().
+	 *
+	 * @since 2.1b-40
+	 */
+	DoubleList *limiters;
+
+	/**
+	 * @brief The limiter of every request, NULL without one.
+	 *
+	 * @since 2.1b-40
+	 */
+	struct _HttpLimiter *limiter;
+
+	/**
+	 * @brief The health listener, NULL without one, see http_cerver_set_health_listener ().
+	 *
+	 * @since 2.1b-40
+	 */
+	struct _HttpHealth *health;
+
 };
 
 /** @brief The HTTP data of a web cerver, see struct _HttpCerver. */

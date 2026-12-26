@@ -34,6 +34,7 @@
 #include <cerver/http/core/handler.h>
 #include <cerver/http/core/http.h>
 #include "cerver/http/core/internal.h"
+#include <cerver/http/core/limiter.h>
 #include <cerver/http/core/limits.h>
 #include <cerver/http/core/pool.h>
 #include <cerver/http/core/routes.h>
@@ -385,6 +386,11 @@ static const char *server_test_small_length = { "3" };
 // 25 fields of 1 KB, that only a cerver with a larger limit sends
 #define SERVER_TEST_WIDE_FIELDS				25
 #define SERVER_TEST_WIDE_VALUE				(1 << 10)
+// milliseconds, and the microseconds between two looks at the places of a limiter
+#define SERVER_TEST_LIMITER_HOUR			(60 * 60 * 1000)
+#define SERVER_TEST_LIMITER_WAIT			1000
+#define SERVER_TEST_LIMITER_TIMEOUT			8
+
 #define SERVER_TEST_WIDE_NAME				"x-wide-"
 #define SERVER_TEST_WIDE_NAME_SIZE			16
 #define SERVER_TEST_WIDE_LIMIT				(1 << 16)
@@ -1286,6 +1292,26 @@ static void server_test_wide_add (HttpResponse *response) {
 
 }
 
+// GET /aborted, a handler that can not produce the rest of its body
+static void server_test_aborted_handler (const HttpReceive *http_receive, const HttpRequest *request) {
+
+	(void) request;
+
+	HttpResponse *response = http_response_get ();
+	test_check_ptr (response);
+	http_response_set_status (response, HTTP_STATUS_OK);
+
+	test_check_unsigned_eq (http_response_stream_abort (http_receive), 1, NULL);
+	test_check_unsigned_eq (http_response_stream_begin (http_receive, response), 0, NULL);
+	(void) http_response_stream_write (http_receive, server_test_streamed, strlen (server_test_streamed));
+	test_check_unsigned_eq (http_response_stream_abort (http_receive), 0, NULL);
+	test_check_unsigned_eq (http_response_stream_abort (http_receive), 0, NULL);
+	test_check_unsigned_eq (http_response_stream_end (http_receive), 1, NULL);
+
+	http_response_return (response);
+
+}
+
 // GET /wide, a response with wide headers
 static void server_test_wide_handler (const HttpReceive *http_receive, const HttpRequest *request) {
 
@@ -1381,6 +1407,25 @@ static void server_test_gone_handler (
 	}
 
 	if (gone) test_counter_add (&server_gone_seen);
+
+}
+
+// GET /left aborts its response once its client reset the stream
+static void server_test_left_handler (
+	const HttpReceive *http_receive, const HttpRequest *request
+) {
+
+	HttpResponse *response = http_response_get ();
+	test_check_ptr (response);
+	http_response_set_status (response, HTTP_STATUS_OK);
+
+	test_check_unsigned_eq (http_response_stream_begin (http_receive, response), 0, NULL);
+
+	server_test_gone_handler (http_receive, request);
+
+	test_check_unsigned_eq (http_response_stream_abort (http_receive), 0, NULL);
+
+	http_response_return (response);
 
 }
 
@@ -1765,11 +1810,13 @@ static void server_test_routes (HttpCerver *http_cerver) {
 	http_cerver_route_register (http_cerver, http_route_create (REQUEST_METHOD_GET, "queue", server_test_queue_handler));
 	http_cerver_route_register (http_cerver, http_route_create (REQUEST_METHOD_GET, "trailers", server_test_trailers_handler));
 	http_cerver_route_register (http_cerver, http_route_create (REQUEST_METHOD_GET, "wide", server_test_wide_handler));
+	http_cerver_route_register (http_cerver, http_route_create (REQUEST_METHOD_GET, "aborted", server_test_aborted_handler));
 	http_cerver_route_register (http_cerver, http_route_create (REQUEST_METHOD_GET, "compiled", server_test_compiled_handler));
 	http_cerver_route_register (http_cerver, http_route_create (REQUEST_METHOD_GET, "trailers-wide", server_test_wide_trailers_handler));
 	http_cerver_route_register (http_cerver, http_route_create (REQUEST_METHOD_GET, "trailers-null", server_test_null_trailers_handler));
 	http_cerver_route_register (http_cerver, http_route_create (REQUEST_METHOD_GET, "trailers-empty", server_test_empty_trailers_handler));
 	http_cerver_route_register (http_cerver, http_route_create (REQUEST_METHOD_GET, "gone", server_test_gone_handler));
+	http_cerver_route_register (http_cerver, http_route_create (REQUEST_METHOD_GET, "left", server_test_left_handler));
 	http_cerver_route_register (http_cerver, http_route_create (REQUEST_METHOD_GET, "watch", server_test_watch_handler));
 
 	// the paths without a route are answered with 404 instead of the catch all
@@ -5315,6 +5362,181 @@ static unsigned int server_test_count_fields (const Http2TestResponse *response,
 
 }
 
+static void server_test_wait_gone_started (const unsigned int expected) {
+
+	test_check_unsigned_eq (test_wait_counter (&server_gone_started, expected, TEST_WAIT_SECONDS), expected, NULL);
+
+}
+
+static void server_test_wait_gone_seen (const unsigned int expected) {
+
+	test_check_unsigned_eq (
+		test_wait_counter (&server_gone_seen, expected, TEST_WAIT_SECONDS), expected, "the handler did not see its client leave"
+	);
+
+}
+
+// a response that its handler aborts fails once, and only its stream ends
+static void test_server_stream_aborted (void) {
+
+	ServerTest *server = server_test_create (NULL, NULL);
+	server_counters_reset ();
+	server_test_run (server);
+
+	Http2TestClient client;
+	http2_client_connect (&client, server->port);
+
+	const size_t n_failed = CERVER_STATS_GET (server->http_cerver->n_failed_responses);
+
+	// only the stream is reset, the connection goes on
+	Http2TestResponse response;
+	for (u32 idx = 0; idx < 2; idx++) {
+		http2_client_get (&client, (idx * 4) + 1, "/aborted", &response);
+		test_check_true (response.reset);
+		test_check_unsigned_eq (response.reset_error, HTTP2_ERROR_INTERNAL_ERROR, NULL);
+		http2_client_response_end (&response);
+
+		http2_client_get (&client, (idx * 4) + 3, "/compiled", &response);
+		test_check_unsigned_eq (response.status, 200, NULL);
+		test_check_false (response.reset);
+		http2_client_response_end (&response);
+	}
+
+	test_check_unsigned_eq (CERVER_STATS_GET (server->http_cerver->n_failed_responses), n_failed + 2, NULL);
+
+	// its client reset the stream first
+	http2_client_request (&client, 9, "GET", "/left", NULL, 0, true);
+	server_test_wait_gone_started (1);
+
+	Http2TestFrame head;
+	test_check (http2_client_next (&client, &head, HTTP2_TEST_CLIENT_TIMEOUT), "the head did not arrive");
+	test_check_unsigned_eq (head.header.type, HTTP2_FRAME_TYPE_HEADERS, NULL);
+	test_check_unsigned_eq (head.header.stream_id, 9, NULL);
+	http2_client_frame_delete (&head);
+
+	http2_client_send_word (&client, HTTP2_FRAME_TYPE_RST_STREAM, 9, HTTP2_ERROR_CANCEL);
+	server_test_wait_gone_seen (1);
+
+	http2_client_get (&client, 11, "/compiled", &response);
+	test_check_unsigned_eq (response.status, 200, NULL);
+	http2_client_response_end (&response);
+
+	test_check (http2_client_quiet (&client, HTTP2_TEST_CLIENT_QUIET), "the server sent more frames");
+	test_check_unsigned_eq (CERVER_STATS_GET (server->http_cerver->n_failed_responses), n_failed + 3, NULL);
+
+	http2_client_close (&client);
+	server_test_stop (server);
+
+}
+
+// each stream is a request for the limiters, and a rejected one does not end its connection
+static void test_server_limiter (void) {
+
+	ServerTest *server = server_test_create (NULL, NULL);
+
+	HttpLimiter *rate = http_cerver_limiter_create (server->http_cerver, "rate");
+	test_check_ptr (rate);
+	http_limiter_set_rate (rate, 1, SERVER_TEST_LIMITER_HOUR, 2);
+	http_limiter_set_max_concurrent (rate, 1);
+	http_cerver_set_limiter (server->http_cerver, rate);
+
+	server_counters_reset ();
+	server_test_run (server);
+
+	Http2TestClient client;
+	http2_client_connect (&client, server->port);
+
+	Http2TestResponse response;
+	for (u32 idx = 0; idx < 4; idx++) {
+		http2_client_get (&client, (idx * 2) + 1, "/compiled", &response);
+		test_check_unsigned_eq (response.status, (idx < 2) ? 200 : 429, NULL);
+		if (idx > 1) test_check_str_eq (http2_client_response_field (&response, "retry-after"), "3600", NULL);
+		http2_client_response_end (&response);
+
+		while (__atomic_load_n (&rate->n_concurrent, __ATOMIC_SEQ_CST)) (void) usleep (SERVER_TEST_LIMITER_WAIT);
+	}
+
+	test_check_unsigned_eq (CERVER_STATS_GET (rate->n_limited), 2, NULL);
+	test_check_unsigned_eq (CERVER_STATS_GET (rate->n_saturated), 0, NULL);
+
+	http2_client_close (&client);
+	server_test_stop (server);
+
+}
+
+static void server_test_limiter_wait (const HttpLimiter *limiter, const size_t expected) {
+
+	const double start = test_wait_now ();
+	while (
+		(__atomic_load_n (&limiter->n_concurrent, __ATOMIC_SEQ_CST) != expected)
+		&& ((test_wait_now () - start) < SERVER_TEST_LIMITER_TIMEOUT)
+	) {
+		(void) usleep (SERVER_TEST_LIMITER_WAIT);
+	}
+
+	test_check_unsigned_eq (__atomic_load_n (&limiter->n_concurrent, __ATOMIC_SEQ_CST), expected, NULL);
+
+}
+
+// the streams of a connection take their places one by one, and the ones that their client resets give them back once
+static void test_server_limiter_streams (void) {
+
+	ServerTest *server = server_test_create (NULL, NULL);
+
+	HttpLimiter *places = http_cerver_limiter_create (server->http_cerver, "places");
+	test_check_ptr (places);
+	http_limiter_set_max_concurrent (places, 1);
+	http_cerver_set_limiter (server->http_cerver, places);
+
+	server_counters_reset ();
+	server_test_run (server);
+
+	Http2TestClient client;
+	http2_client_connect (&client, server->port);
+
+	// a request without a place is answered while the handler of the other one runs
+	http2_client_request (&client, 1, "GET", "/gone", NULL, 0, true);
+	server_test_wait_gone_started (1);
+	server_test_limiter_wait (places, 1);
+
+	Http2TestResponse response;
+	http2_client_get (&client, 3, "/compiled", &response);
+	test_check_unsigned_eq (response.status, 503, NULL);
+	test_check_str_eq (http2_client_response_field (&response, "retry-after"), "1", NULL);
+	http2_client_response_end (&response);
+	server_test_limiter_wait (places, 1);
+
+	// the place is given back when the handler of the reset stream returns
+	http2_client_send_word (&client, HTTP2_FRAME_TYPE_RST_STREAM, 1, HTTP2_ERROR_CANCEL);
+	server_test_wait_gone_seen (1);
+	server_test_limiter_wait (places, 0);
+
+	http2_client_get (&client, 5, "/compiled", &response);
+	test_check_unsigned_eq (response.status, 200, NULL);
+	http2_client_response_end (&response);
+	server_test_limiter_wait (places, 0);
+
+	// a request takes its place when its body is complete, so this one leaves it to another
+	http2_client_request (&client, 7, "POST", "/echo", NULL, 0, false);
+	http2_client_get (&client, 9, "/compiled", &response);
+	test_check_unsigned_eq (response.status, 200, NULL);
+	http2_client_response_end (&response);
+	http2_client_send_word (&client, HTTP2_FRAME_TYPE_RST_STREAM, 7, HTTP2_ERROR_CANCEL);
+	server_test_limiter_wait (places, 0);
+
+	// also when the connection ends with its request
+	http2_client_request (&client, 11, "GET", "/gone", NULL, 0, true);
+	server_test_wait_gone_started (2);
+	server_test_limiter_wait (places, 1);
+	http2_client_close (&client);
+	server_test_limiter_wait (places, 0);
+
+	test_check_unsigned_eq (CERVER_STATS_GET (places->n_saturated), 1, NULL);
+
+	server_test_stop (server);
+
+}
+
 // a cerver that lets its responses have more headers sends them all, and its default header only once
 static void test_server_wide_headers (void) {
 
@@ -5390,20 +5612,6 @@ static void test_server_trailers (void) {
 #pragma endregion
 
 #pragma region gone
-
-static void server_test_wait_gone_started (const unsigned int expected) {
-
-	test_check_unsigned_eq (test_wait_counter (&server_gone_started, expected, TEST_WAIT_SECONDS), expected, NULL);
-
-}
-
-static void server_test_wait_gone_seen (const unsigned int expected) {
-
-	test_check_unsigned_eq (
-		test_wait_counter (&server_gone_seen, expected, TEST_WAIT_SECONDS), expected, "the handler did not see its client leave"
-	);
-
-}
 
 // a handler of HTTP/2 sees its client gone when its stream is reset, while another stream of the same connection
 // that runs at the same time does not; and when the client closes the whole connection
@@ -9752,6 +9960,9 @@ static void server_tests_model (const CerverHandlerType handler_type, const unsi
 	test_run (test_server_body_pieces_http1);
 	test_run (test_server_trailers);
 	test_run (test_server_wide_headers);
+	test_run (test_server_stream_aborted);
+	test_run (test_server_limiter);
+	test_run (test_server_limiter_streams);
 	test_run (test_server_client_gone);
 	test_run (test_server_tunnel_settings);
 	test_run (test_server_tunnel_echo);

@@ -3478,6 +3478,178 @@ static void test_receive_static_bearer_authentication (void) {
 
 }
 
+#define TEST_RECEIVE_HIDDEN_PATH			TEST_RECEIVE_ROOT_PATH "/hidden"
+
+static const char *hidden_file_content = { "hidden-file-content" };
+
+static const char *hidden_directories[] = {
+	"", "/.git", "/a", "/a/.b", "/a.b", "/.well-known", "/.well-known/.private", "/a/.well-known", "/..data", "/.well-known.d"
+};
+
+typedef struct TestReceiveHiddenFile {
+
+	const char *path;
+	bool is_hidden;
+
+} TestReceiveHiddenFile;
+
+static const TestReceiveHiddenFile hidden_files[] = {
+	{ "/.env", true },
+	{ "/.git/config.txt", true },
+	{ "/a/.b/c.txt", true },
+	{ "/...txt", true },
+	{ "/..data/index.html", true },
+	{ "/.well-known/.x.txt", true },
+	{ "/.well-known/.private/y.txt", true },
+	{ "/.well-known.d/z.txt", true },
+	{ "/a/.well-known/security.txt", true },
+	{ "/.well-known/security.txt", false },
+	{ "/a/c.txt", false },
+	{ "/a.b/c.txt", false },
+	{ "/c..txt", false }
+};
+
+// the names of other files: the target of a link decides, and the name of the link too
+static const char *hidden_links[][3] = {
+	{ "/config.txt", ".env", "hidden" },
+	{ "/index.html", "..data/index.html", "hidden" },
+	{ "/.link.txt", "a/c.txt", "hidden" },
+	{ "/link.txt", "a/c.txt", NULL },
+	{ "/keys.txt", ".well-known/security.txt", NULL }
+};
+
+static const size_t n_hidden_directories = sizeof (hidden_directories) / sizeof (const char *);
+static const size_t n_hidden_files = sizeof (hidden_files) / sizeof (TestReceiveHiddenFile);
+static const size_t n_hidden_links = sizeof (hidden_links) / sizeof (hidden_links[0]);
+
+static void test_receive_hidden_path (const char *name, char *path) {
+
+	(void) snprintf (path, TEST_RECEIVE_PATH_SIZE, "%s%s", TEST_RECEIVE_HIDDEN_PATH, name);
+
+}
+
+static void test_receive_hidden_files_create (void) {
+
+	char path[TEST_RECEIVE_PATH_SIZE] = { 0 };
+
+	for (size_t idx = 0; idx < n_hidden_directories; idx++) {
+		test_receive_hidden_path (hidden_directories[idx], path);
+		(void) mkdir (path, TEST_RECEIVE_DIRECTORY_MODE);
+	}
+
+	for (size_t idx = 0; idx < n_hidden_files; idx++) {
+		test_receive_hidden_path (hidden_files[idx].path, path);
+		test_receive_write_file (path, hidden_file_content);
+	}
+
+	for (size_t idx = 0; idx < n_hidden_links; idx++) {
+		test_receive_hidden_path (hidden_links[idx][0], path);
+		(void) unlink (path);
+		test_check_int_eq (symlink (hidden_links[idx][1], path), 0, NULL);
+	}
+
+}
+
+static void test_receive_hidden_files_delete (void) {
+
+	char path[TEST_RECEIVE_PATH_SIZE] = { 0 };
+
+	for (size_t idx = 0; idx < n_hidden_links; idx++) {
+		test_receive_hidden_path (hidden_links[idx][0], path);
+		(void) unlink (path);
+	}
+
+	for (size_t idx = 0; idx < n_hidden_files; idx++) {
+		test_receive_hidden_path (hidden_files[idx].path, path);
+		(void) unlink (path);
+	}
+
+	for (size_t idx = n_hidden_directories; idx > 0; idx--) {
+		test_receive_hidden_path (hidden_directories[idx - 1], path);
+		(void) rmdir (path);
+	}
+
+}
+
+static void test_receive_hidden_case (
+	Cerver *cerver, const char *url, const char *authorization, const char *status, const bool served
+) {
+
+	test_receive_static_case (cerver, url, url, authorization, status);
+	test_receive_expect ((strstr (result.response, hidden_file_content) != NULL) == served);
+
+	// a HEAD finds the same files
+	char request[TEST_RECEIVE_PATH_SIZE] = { 0 };
+	(void) snprintf (
+		request, TEST_RECEIVE_PATH_SIZE, "HEAD %s HTTP/1.1\r\nHost: localhost:8080\r\n%s%s%s\r\n",
+		url, authorization ? "Authorization: " : "", authorization ? authorization : "", authorization ? "\r\n" : ""
+	);
+
+	test_receive_whole_case (cerver, url, request);
+	test_receive_expect (test_receive_has_header ("Content-Length: 19\r\n") == served);
+
+}
+
+// the files of the path, all of them are served when they are allowed
+static void test_receive_hidden_cases (
+	Cerver *cerver, const char *authorization, const char *missing_status, const bool allowed
+) {
+
+	for (size_t idx = 0; idx < n_hidden_files; idx++) {
+		const bool served = allowed || !hidden_files[idx].is_hidden;
+		test_receive_hidden_case (cerver, hidden_files[idx].path, authorization, served ? "200" : missing_status, served);
+	}
+
+	for (size_t idx = 0; idx < n_hidden_links; idx++) {
+		const bool served = allowed || !hidden_links[idx][2];
+		test_receive_hidden_case (cerver, hidden_links[idx][0], authorization, served ? "200" : missing_status, served);
+	}
+
+	// the url of a static path is not decoded
+	test_receive_hidden_case (cerver, "/%2eenv", authorization, missing_status, false);
+	test_receive_hidden_case (cerver, "/%2egit/config.txt", authorization, missing_status, false);
+
+}
+
+// the hidden files are answered as the ones that do not exist
+static void test_receive_hidden_files (void) {
+
+	test_receive_hidden_files_create ();
+
+	Cerver *cerver = cerver_create (
+		CERVER_TYPE_WEB, "test-receive-hidden", 8080, PROTOCOL_TCP, false, 2
+	);
+
+	test_check_ptr (cerver);
+
+	HttpCerver *http_cerver = (HttpCerver *) cerver->cerver_data;
+	http_cerver_set_not_found_handler (http_cerver);
+
+	HttpStaticPath *path = http_cerver_static_path_add (http_cerver, TEST_RECEIVE_HIDDEN_PATH);
+	test_check_ptr (path);
+	test_check_false (path->hidden_files);
+	test_check_unsigned_eq (http_cerver_init (http_cerver), 0, NULL);
+
+	test_receive_hidden_cases (cerver, NULL, "404", false);
+
+	http_static_path_set_hidden_files (NULL, true);
+	http_static_path_set_hidden_files (path, true);
+	test_receive_hidden_cases (cerver, NULL, "404", true);
+
+	// with authentication, a hidden file is not told from one that does not exist
+	http_static_path_set_hidden_files (path, false);
+	http_static_path_set_auth (path, HTTP_ROUTE_AUTH_TYPE_CUSTOM);
+	http_static_path_set_authentication_handler (path, test_receive_authentication_handler);
+	test_receive_hidden_cases (cerver, valid_authorization, "404", false);
+	test_receive_hidden_case (cerver, "/.env", NULL, "401", false);
+	test_receive_hidden_case (cerver, "/missing.txt", NULL, "401", false);
+
+	(void) cerver_teardown (cerver);
+
+	test_receive_hidden_files_delete ();
+
+}
+
 #define TEST_RECEIVE_ROUTES_PATH			TEST_RECEIVE_ROOT_PATH "/routes"
 #define TEST_RECEIVE_ROUTE_FILE_BODY		(1 << 4)
 
@@ -4185,36 +4357,67 @@ static void test_receive_trailing_slash (Cerver *cerver) {
 
 }
 
-#define TEST_RECEIVE_REDIRECT_QUERY_SIZE		(HTTP_RESPONSE_HEADER_FORMAT_SIZE + (1 << 9))
-#define TEST_RECEIVE_REDIRECT_REQUEST_SIZE		(TEST_RECEIVE_REDIRECT_QUERY_SIZE + (1 << 8))
+#define TEST_RECEIVE_REDIRECT_REQUEST_SIZE		(1 << 15)
 
-// the Location of a redirect has the whole url, also when it is longer than the buffer of a formatted header
-static void test_receive_trailing_slash_long (Cerver *cerver) {
+// the last length that arrived and the first one that did not, with the bytes of the path before them
+static const size_t redirect_query_lengths[] = { 109, 110, 128, 256, 1024, 8000, HTTP_CERVER_DEFAULT_MAX_RESPONSE_HEADERS_SIZE };
+static const size_t n_redirect_query_lengths = 7;
 
-	HttpCerver *http_cerver = (HttpCerver *) cerver->cerver_data;
+static void test_receive_trailing_slash_length (Cerver *cerver, const size_t query_length) {
 
-	char query[TEST_RECEIVE_REDIRECT_QUERY_SIZE + 1] = { 0 };
-	(void) memset (query, 'x', TEST_RECEIVE_REDIRECT_QUERY_SIZE);
+	char *query = (char *) malloc (query_length + 1);
+	char *request = (char *) malloc (TEST_RECEIVE_REDIRECT_REQUEST_SIZE);
+	char *location = (char *) malloc (TEST_RECEIVE_REDIRECT_REQUEST_SIZE);
+	test_check_ptr (query);
+	test_check_ptr (request);
+	test_check_ptr (location);
 
-	char request[TEST_RECEIVE_REDIRECT_REQUEST_SIZE] = { 0 };
+	(void) memset (query, 'x', query_length);
+	query[query_length] = '\0';
+
 	(void) snprintf (
 		request, TEST_RECEIVE_REDIRECT_REQUEST_SIZE,
 		"GET /v2/items/abc/?q=%s HTTP/1.1\r\nHost: localhost:8080\r\n\r\n", query
 	);
 
-	char location[TEST_RECEIVE_REDIRECT_REQUEST_SIZE] = { 0 };
 	(void) snprintf (
 		location, TEST_RECEIVE_REDIRECT_REQUEST_SIZE, "Location: /v2/items/abc?q=%s\r\n", query
 	);
 
-	http_cerver_set_trailing_slash (http_cerver, HTTP_TRAILING_SLASH_REDIRECT);
-
 	test_receive_whole_case (cerver, "a redirected trailing slash of a long url", request);
-	test_receive_expect (test_receive_status_is ("308"));
-	test_receive_expect (test_receive_has_header (location));
+
+	// a redirect is never sent without its location
+	if (query_length < HTTP_CERVER_DEFAULT_MAX_RESPONSE_HEADERS_SIZE) {
+		test_receive_expect (test_receive_status_is ("308"));
+		test_receive_expect (test_receive_has_header (location));
+	}
+
+	else {
+		test_receive_expect (test_receive_status_is ("500"));
+		test_receive_expect (!test_receive_has_header ("Location"));
+	}
+
 	test_receive_expect (observed.n_handled == 0);
 
+	free (location);
+	free (request);
+	free (query);
+
+}
+
+static void test_receive_trailing_slash_long (Cerver *cerver) {
+
+	HttpCerver *http_cerver = (HttpCerver *) cerver->cerver_data;
+
+	http_cerver_set_max_url_size (http_cerver, TEST_RECEIVE_REDIRECT_REQUEST_SIZE);
+	http_cerver_set_trailing_slash (http_cerver, HTTP_TRAILING_SLASH_REDIRECT);
+
+	for (size_t idx = 0; idx < n_redirect_query_lengths; idx++) {
+		test_receive_trailing_slash_length (cerver, redirect_query_lengths[idx]);
+	}
+
 	http_cerver_set_trailing_slash (http_cerver, HTTP_TRAILING_SLASH_TOLERANT);
+	http_cerver_set_max_url_size (http_cerver, HTTP_CERVER_DEFAULT_MAX_URL_SIZE);
 
 }
 
@@ -9643,6 +9846,7 @@ void http_tests_receive (void) {
 
 	test_receive_static_custom_authentication ();
 	test_receive_static_bearer_authentication ();
+	test_receive_hidden_files ();
 	test_receive_route_files ();
 	test_receive_sent_files ();
 	test_receive_sent_growing ();

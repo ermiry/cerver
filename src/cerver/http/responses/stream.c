@@ -9,6 +9,8 @@
 #include "cerver/http/core/http.h"
 #include "cerver/http/core/internal.h"
 #include "cerver/http/headers/fields.h"
+#include "cerver/http/http2/connection.h"
+#include "cerver/http/http2/internal.h"
 #include "cerver/http/parser/api.h"
 #include "cerver/http/responses/internal.h"
 #include "cerver/http/responses/response.h"
@@ -231,6 +233,43 @@ u8 http_response_stream_end_with_trailers (
 
 	return http_receive ?
 		http_stream_end ((HttpReceive *) http_receive, trailers ? &trailers->headers : NULL) : 1;
+
+}
+
+u8 http_response_stream_abort (
+	const HttpReceive *http_receive
+) {
+
+	u8 retval = 1;
+
+	HttpReceive *receive = (HttpReceive *) http_receive;
+	if (receive) {
+		if (receive->stream.state == HTTP_STREAM_STATE_STARTED) {
+			if (!http_stream_is_head (receive)) {
+				receive->stream.state = HTTP_STREAM_STATE_FAILED;
+				receive->keep_alive = false;
+
+				http_receive_response_aborted (receive);
+
+				// only its stream ends: the connection has the ones of other requests
+				if (receive->http2) {
+					// it is not complete when its handler ends, also when its client reset it before
+					receive->http2->failed = true;
+
+					if (!http2_stream_is_cancelled (receive->http2)) http2_stream_failed (receive->http2);
+				}
+			}
+
+			retval = 0;
+		}
+
+		// aborting a stream twice, or after its client left, is not an error
+		else if (receive->stream.state == HTTP_STREAM_STATE_FAILED) {
+			retval = 0;
+		}
+	}
+
+	return retval;
 
 }
 

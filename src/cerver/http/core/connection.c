@@ -2268,12 +2268,14 @@ static void http_connection_work_unread (HttpConnection *connection) {
 // returns true when the thread has the next request of the connection to handle it
 static bool http_connection_work_end (HttpConnection *connection) {
 
-	const HttpReceiveSource *source = &connection->receive.source;
+	HttpReceive *receive = &connection->receive;
+	const HttpReceiveSource *source = &receive->source;
 
 	bool handles = false;
 
-	if (http_receive_keeps_connection (&connection->receive)) handles = http_connection_work_keep (connection);
-	else if (source->dispatched && !source->ended) http_connection_work_unread (connection);
+	if (http_receive_keeps_connection (receive)) handles = http_connection_work_keep (connection);
+	// a connection that is reset does not wait for the rest of the body
+	else if (source->dispatched && !source->ended && !receive->reset_connection) http_connection_work_unread (connection);
 	else http_connection_work_close (connection);
 
 	return handles;

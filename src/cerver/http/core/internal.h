@@ -521,6 +521,13 @@ CERVER_HIDDEN HttpResponse *uri_too_long_error;
 CERVER_HIDDEN HttpResponse *header_fields_too_large_error;
 /** @internal @brief The 408 response. */
 CERVER_HIDDEN HttpResponse *request_timeout_error;
+
+/** @internal @brief The 429 of a limiter, only used without memory for the one with its Retry-After. */
+CERVER_HIDDEN HttpResponse *too_many_requests_error;
+
+/** @internal @brief The 503 of a limiter, only used without memory for the one with its Retry-After. */
+CERVER_HIDDEN HttpResponse *service_unavailable_error;
+
 /** @internal @brief The 405 response. */
 CERVER_HIDDEN HttpResponse *method_not_allowed_error;
 /** @internal @brief The 501 response. */
@@ -617,6 +624,138 @@ static inline const llhttp_settings_t *http_receive_parser_settings_read (const 
 	return (const llhttp_settings_t *) http_receive->settings.bytes;
 
 }
+
+/**
+ * @internal
+ * @brief Returns whether a request has a body to wait for: it is chunked or its Content-Length is not 0.
+ *
+ * @param[in] http_receive the receive, after its headers were completed
+ * @return true with a body
+ */
+CERVER_HIDDEN bool http_receive_has_body (const HttpReceive *http_receive);
+
+/**
+ * @internal
+ * @brief Checks the rates of the limiters of a request, and answers it with 429 when one was exceeded.
+ *
+ * @param[in,out] http_receive the receive, with its endpoint already selected
+ * @return true if the request was rejected
+ */
+CERVER_HIDDEN bool http_receive_limit_rate (HttpReceive *http_receive);
+
+/**
+ * @internal
+ * @brief Returns whether a limiter of a request gets its key from a method of the application, that can wait.
+ *
+ * @param[in] http_receive the receive, with its endpoint already selected
+ * @return true when the rates can not be checked in the thread of an event loop
+ */
+CERVER_HIDDEN bool http_receive_limit_has_key (const HttpReceive *http_receive);
+
+/**
+ * @internal
+ * @brief Takes a place for a request in its limiters, and answers it with 503 when one is full.
+ *
+ * @param[in,out] http_receive the receive, with its endpoint already selected
+ * @return true if the request was rejected, and it has no place
+ */
+CERVER_HIDDEN bool http_receive_limit_concurrent (HttpReceive *http_receive);
+
+/**
+ * @internal
+ * @brief Gives back the places of a request in its limiters; it does nothing without them.
+ *
+ * @param[in,out] http_receive the receive
+ */
+CERVER_HIDDEN void http_receive_limit_release (HttpReceive *http_receive);
+
+/**
+ * @internal
+ * @brief Returns the first element of the list of the limiters of an HttpCerver.
+ *
+ * @param[in] http_cerver the HttpCerver
+ * @return the element, NULL without limiters or if the list could not be allocated
+ */
+CERVER_HIDDEN const ListElement *http_cerver_limiters_first (const HttpCerver *http_cerver);
+
+/**
+ * @internal
+ * @brief Allocates the memory of the limiters of an HttpCerver, when it starts.
+ *
+ * @param[in,out] http_cerver the HttpCerver
+ * @retval 0 every limiter is ready
+ * @retval 1 one failed
+ */
+CERVER_HIDDEN u8 http_cerver_limiters_init (HttpCerver *http_cerver);
+
+/**
+ * @internal
+ * @brief Stops the health listener of an HttpCerver, if it is running, and joins its thread.
+ *
+ * @param[in,out] http_cerver the HttpCerver, it can be NULL
+ */
+CERVER_HIDDEN void http_cerver_health_stop (HttpCerver *http_cerver);
+
+/**
+ * @internal
+ * @brief Binds the health listener of an HttpCerver and starts its thread, if it has one.
+ *
+ * @param[in,out] http_cerver the HttpCerver, it can be NULL
+ * @retval 0 it is running or the cerver does not have one
+ * @retval 1 it failed to start
+ */
+CERVER_HIDDEN u8 http_cerver_health_start (HttpCerver *http_cerver);
+
+/**
+ * @internal
+ * @brief Stops and releases a health listener.
+ *
+ * @param[in] health_ptr the health listener, it can be NULL
+ */
+CERVER_HIDDEN void http_health_delete (void *health_ptr);
+
+/**
+ * @internal
+ * @brief Releases a limiter, the destroy of the list of the limiters.
+ *
+ * @param[in] limiter_ptr the limiter, it can be NULL
+ */
+CERVER_HIDDEN void http_limiter_delete (void *limiter_ptr);
+
+/**
+ * @internal
+ * @brief Parses an IPv4 or an IPv6 address; an IPv4 written as an IPv6 is an IPv4, and the zone is ignored.
+ *
+ * @param[in] ip the address, it does not need a '\0'
+ * @param[in] ip_length its length
+ * @param[out] family AF_INET or AF_INET6, it does not change on error
+ * @param[out] address the HTTP_PROXY_ADDRESS_SIZE bytes of the address
+ * @return true if the address is valid
+ */
+CERVER_HIDDEN bool http_proxy_address_parse (
+	const char *ip, const size_t ip_length, int *family, unsigned char *address
+);
+
+/**
+ * @internal
+ * @brief Marks the response as failed because its handler aborted the stream, once, and resets the connection at its
+ * end when the stream is not chunked.
+ *
+ * @param[in,out] http_receive the receive
+ */
+CERVER_HIDDEN void http_receive_response_aborted (HttpReceive *http_receive);
+
+/**
+ * @internal
+ * @brief Resets a TCP connection without a FIN before it, that would be the end of the response of its client.
+ *
+ * The socket stays open: the connection is closed like any other one.
+ *
+ * @param[in] sock_fd the socket of the connection
+ * @retval 0 the connection was reset
+ * @retval 1 the socket can not do it, like one with the TLS of the kernel
+ */
+CERVER_HIDDEN u8 http_receive_connection_reset (const int sock_fd);
 
 /**
  * @internal

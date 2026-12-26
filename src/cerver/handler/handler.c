@@ -3402,7 +3402,10 @@ static u8 cerver_register_new_connection_normal_default_start (
 
 	const bool has = client_start_end (&start, connection, sock_fd);
 
-	if (has && (socket->sock_fd > -1)) {
+	// the action can end a connection that no handler receives from yet, its socket is only shut down
+	const bool open = has && (socket->sock_fd > -1) && !__atomic_load_n (&connection->shut_down, __ATOMIC_ACQUIRE);
+
+	if (open) {
 		// a connection that no handler took is dropped by the caller, without its client
 		retval = cerver_register_new_connection_normal_default_select_handler (cerver, client, connection);
 		if (retval) cerver_new_connection_release (cerver, client, connection);

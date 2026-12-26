@@ -289,6 +289,10 @@ static void http_receive_request_init (HttpReceive *http_receive) {
 	http_receive->pause = HTTP_RECEIVE_PAUSE_NONE;
 	http_receive->authorize_pending = false;
 
+	http_receive->reset_connection = false;
+	(void) memset (http_receive->limiters_taken, 0, sizeof (http_receive->limiters_taken));
+	http_receive->close_without_wait = false;
+
 }
 
 // what belongs to the connection, and the values of its first request
@@ -598,6 +602,9 @@ static void http_receive_uploads_release (HttpReceive *http_receive) {
 // the request with its data, the stats of its uploads and the parser of its parts
 static void http_receive_request_end (HttpReceive *http_receive) {
 
+	// a connection that is kept does not keep the place of the request that ended
+	http_receive_limit_release (http_receive);
+
 	http_receive_uploads_release (http_receive);
 
 	http_receive_web_socket_release (http_receive);
@@ -846,6 +853,14 @@ static void http_receive_count_gone (
 
 }
 
+// without chunks the end of the connection is the end of the response: the one of a stream that was cut is a reset
+static void http_receive_response_cut (HttpReceive *http_receive) {
+
+	http_receive->reset_connection = (http_receive->stream.state != HTTP_STREAM_STATE_NONE)
+		&& !http_receive->stream.chunked && !http_receive->http2;
+
+}
+
 void http_receive_response_failed (
 	const HttpReceive *http_receive, const int error
 ) {
@@ -855,6 +870,8 @@ void http_receive_response_failed (
 	if (receive && !receive->response_failed) {
 		receive->response_failed = true;
 		receive->response_error = error;
+
+		http_receive_response_cut (receive);
 
 		if (!http_receive_error_is_timeout (error)) {
 			receive->client_state = HTTP_CLIENT_STATE_RESET;
@@ -866,6 +883,22 @@ void http_receive_response_failed (
 			http_receive_count_gone (receive, error);
 		}
 	}
+
+}
+
+// the handler aborted the response: it failed, but its client did not leave
+void http_receive_response_aborted (HttpReceive *http_receive) {
+
+	if (!http_receive->response_failed) {
+		http_receive->response_failed = true;
+		http_receive->response_error = ECANCELED;
+
+		if (http_receive->http_cerver) {
+			CERVER_STATS_ADD (http_receive->http_cerver->n_failed_responses, 1);
+		}
+	}
+
+	http_receive_response_cut (http_receive);
 
 }
 
@@ -1160,6 +1193,9 @@ static void http_receive_handle_select_failed_auth (
 		http_receive, bad_auth_error, HTTP_RECEIVE_STATUS_REJECTED
 	);
 
+	// it is also rejected when its authentication handler sent the response, so its files are removed
+	http_receive->receive_status = HTTP_RECEIVE_STATUS_REJECTED;
+
 	CERVER_STATS_ADD (http_receive->http_cerver->n_failed_auth_requests, 1);
 
 }
@@ -1273,7 +1309,6 @@ static bool http_receive_handle_select_auth_custom (
 
 #pragma region tls
 
-static bool http_receive_has_body (const HttpReceive *http_receive);
 
 // the TLS of the connection of a request, that a thread or an event loop reads
 TlsConnection *http_receive_tls (const HttpReceive *http_receive) {
@@ -1948,6 +1983,11 @@ static bool http_receive_headers_authenticate (HttpReceive *http_receive, const 
 
 int http_receive_headers_authorized (HttpReceive *http_receive) {
 
+	// a request that will be authenticated with its body has no place yet
+	if (!http_receive->endpoint->resolved.authentication_with_body && http_receive_limit_concurrent (http_receive)) {
+		return HTTP_RECEIVE_PARSER_STOP;
+	}
+
 	if (http_receive_handle_headers_web_socket (http_receive)) {
 		return HTTP_RECEIVE_PARSER_STOP;
 	}
@@ -1982,6 +2022,9 @@ int http_receive_headers_authorize (HttpReceive *http_receive) {
 
 	http_receive->authorize_pending = false;
 
+	// before the authentication, so it also slows down the ones that guess a password
+	if (http_receive_limit_rate (http_receive)) return HTTP_RECEIVE_PARSER_STOP;
+
 	if (endpoint) {
 		if (http_receive_client_certificate_missing (endpoint, request)) {
 			return http_receive_reject (http_receive, forbidden_error, HTTP_RECEIVE_STATUS_REJECTED);
@@ -2011,6 +2054,8 @@ int http_receive_headers_authorize (HttpReceive *http_receive) {
 			if (!http_receive_handle_static_authenticate (http_receive, request)) return HTTP_RECEIVE_PARSER_STOP;
 		}
 
+		if (http_receive_limit_concurrent (http_receive)) return HTTP_RECEIVE_PARSER_STOP;
+
 		http_receive_parser_settings (http_receive)->on_body = http_receive_handle_body_discard;
 	}
 
@@ -2020,14 +2065,14 @@ int http_receive_headers_authorize (HttpReceive *http_receive) {
 }
 
 // a request has a body to wait for when it is chunked or its Content-Length is not 0
-static bool http_receive_has_body (const HttpReceive *http_receive) {
+bool http_receive_has_body (const HttpReceive *http_receive) {
 
 	return http_receive->message.unbounded || (http_receive->message.length > 0);
 
 }
 
 // what an I/O thread never runs for the request of an event loop: a custom authentication
-// (a method of the application that can wait) and the search of a file in the static paths
+// or the key of a limiter (methods of the application that can wait) and the search of a file in the static paths
 static bool http_receive_authorize_is_deferred (const HttpReceive *http_receive) {
 
 	bool deferred = false;
@@ -2038,6 +2083,8 @@ static bool http_receive_authorize_is_deferred (const HttpReceive *http_receive)
 		deferred = endpoint ?
 			((endpoint->resolved.auth_type == HTTP_ROUTE_AUTH_TYPE_CUSTOM) && !endpoint->resolved.authentication_with_body) :
 			http_receive_is_static_file (http_receive, http_receive->request);
+
+		deferred = deferred || http_receive_limit_has_key (http_receive);
 	}
 
 	return deferred;
@@ -2273,8 +2320,39 @@ static bool http_static_path_resolve (
 
 }
 
+// a segment that starts with a dot is hidden, except ".well-known" as the first one (RFC 8615)
+static bool http_static_path_has_dot_segment (const char *path) {
+
+	bool has_dot = false;
+
+	const size_t well_known_len = sizeof (HTTP_STATIC_PATH_WELL_KNOWN) - 1;
+
+	const char *segment = path;
+	if (!strncmp (path, HTTP_STATIC_PATH_WELL_KNOWN, well_known_len) && (path[well_known_len] == '/')) {
+		segment = path + well_known_len;
+	}
+
+	while (segment && !has_dot) {
+		has_dot = (segment[0] == '/') && (segment[1] == '.');
+		segment = strchr (segment + 1, '/');
+	}
+
+	return has_dot;
+
+}
+
+// the path of the url and the real one inside the static path, that is another one with a symbolic link
+static bool http_static_path_is_allowed (
+	const HttpStaticPath *static_path, const char *url, const char *real_path
+) {
+
+	return static_path->hidden_files
+		|| (!http_static_path_has_dot_segment (url) && !http_static_path_has_dot_segment (real_path));
+
+}
+
 // the first static path that has the file of the url, with its real path and its status,
-// only regular files are served, and never the one of a route
+// only regular files are served, and never a hidden one or the one of a route
 // returns NULL if none has it, or if the url has an empty segment, "." or ".."
 static const HttpStaticPath *http_static_path_find (
 	const HttpReceive *http_receive,
@@ -2293,6 +2371,7 @@ static const HttpStaticPath *http_static_path_find (
 		(void) memset (filestatus, 0, sizeof (struct stat));
 		if (
 			http_static_path_resolve (static_path, url, real_filename, &real_static_path_len)
+			&& http_static_path_is_allowed (static_path, url, real_filename + real_static_path_len)
 			&& !stat (real_filename, filestatus) && S_ISREG (filestatus->st_mode)
 			&& !http_receive_file_is_hidden (http_receive, static_path, real_filename, real_static_path_len, filestatus)
 		) {
@@ -2404,6 +2483,13 @@ static void http_receive_handle_route (HttpReceive *http_receive) {
 		&& !http_receive_handle_authenticate (
 			http_receive->http_cerver, http_receive, &endpoint->resolved, http_receive->request
 		)
+	) {
+		return;
+	}
+
+	if (
+		endpoint->resolved.authentication_with_body
+		&& http_receive_limit_concurrent (http_receive)
 	) {
 		return;
 	}
@@ -2726,8 +2812,8 @@ void http_receive_dispatch (HttpReceive *http_receive) {
 
 	http_receive_handle_unanswered (http_receive);
 
-	// the client left while its response was sent
-	if (http_receive->response_failed) {
+	// the client left while its response was sent; a rejected request is still one, so its files are removed
+	if (http_receive->response_failed && (http_receive->receive_status != HTTP_RECEIVE_STATUS_REJECTED)) {
 		http_receive->receive_status = HTTP_RECEIVE_STATUS_RESPONSE_FAILED;
 	}
 
@@ -2912,6 +2998,18 @@ u8 http_receive_drain_available (const int sock_fd) {
 
 }
 
+// a connect () to no address resets a TCP connection without a FIN before it, that would be the end of the response;
+// its socket stays open, so the connection is closed like any other one
+// returns 0 on success, 1 when the socket can not do it (one with the TLS of the kernel)
+u8 http_receive_connection_reset (const int sock_fd) {
+
+	struct sockaddr address = CERVER_ZERO_INITIALIZER;
+	address.sa_family = AF_UNSPEC;
+
+	return connect (sock_fd, &address, sizeof (struct sockaddr)) ? 1 : 0;
+
+}
+
 // closes the connection after its response was sent
 // the data that the client already sent is read first,
 // because a close () with unread data answers with a RST that can destroy the response
@@ -2920,17 +3018,26 @@ void http_receive_close (
 	HttpReceive *http_receive, const bool rejected
 ) {
 
+	// a client that sees the end of its connection can use its place again
+	http_receive_limit_release (http_receive);
+
 	Connection *connection = http_receive->cr->connection;
 	const int sock_fd = connection->socket->sock_fd;
 
+	if (http_receive->reset_connection && (sock_fd > -1)) {
+		(void) http_receive_connection_reset (sock_fd);
+
+		connection_close (connection);
+	}
+
 	// the connection of a stream of HTTP/2 has the ones of other requests: only its stream ends
-	if (!http_receive->http2 && !http_receive->keep_alive && (sock_fd > -1)) {
+	else if (!http_receive->http2 && !http_receive->keep_alive && (sock_fd > -1)) {
 		socket_end_writes (connection->socket);
 
 		struct timespec deadline;
 		socket_deadline_create (&deadline, HTTP_RECEIVE_DRAIN_TIMEOUT);
 
-		http_receive_drain (sock_fd, rejected ? &deadline : NULL);
+		http_receive_drain (sock_fd, (rejected && !http_receive->close_without_wait) ? &deadline : NULL);
 
 		connection_close (connection);
 	}

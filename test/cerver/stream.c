@@ -24,6 +24,7 @@
 #include <cerver/auth/auth.h>
 #include <cerver/auth/sessions.h>
 #include <cerver/client/client.h>
+#include <cerver/client/connect.h>
 #include <cerver/connection/connection.h>
 #include <cerver/connection/end.h>
 #include <cerver/core/cerver.h>
@@ -94,6 +95,13 @@
 #define STREAM_REQUEST_CLOSE_OTHERS	1003
 #define STREAM_REQUEST_DROP			1004
 #define STREAM_REQUEST_DROP_OWN		1005
+#define STREAM_REQUEST_DISCONNECT	1006
+#define STREAM_REQUEST_KEEP			1007
+#define STREAM_REQUEST_BROADCAST	1008
+
+#define STREAM_DISCONNECT_ROUNDS	400
+#define STREAM_BROADCAST_CLIENTS	8
+#define STREAM_BROADCAST_SIZE		(16 * 1024 * 1024)
 
 // the authentication fits in the first buffer of the on hold connections, and not even a header in the second one
 #define STREAM_HOLD_SIZE			1024
@@ -165,6 +173,9 @@ static unsigned int stream_gate = 0;
 
 // the handlers that waited and found their client
 static unsigned int stream_waited = 0;
+
+// the client whose handler waits
+static Client *stream_client = NULL;
 
 static unsigned int stream_event_waits = 0;
 
@@ -261,6 +272,22 @@ static void stream_app_handler (void *packet_ptr) {
 			);
 
 			if (packet->connection->socket && packet->client->connections) test_counter_add (&stream_waited);
+		} break;
+
+		// the thread that receives from the client ends it when the handler returns
+		case STREAM_REQUEST_DISCONNECT: {
+			test_check_unsigned_eq (client_disconnect (packet->client), 0, NULL);
+
+			if (packet->connection->socket && packet->client->connections) test_counter_add (&stream_waited);
+		} break;
+
+		// another thread uses the client while the handler waits
+		case STREAM_REQUEST_KEEP: {
+			__atomic_store_n (&stream_client, packet->client, __ATOMIC_SEQ_CST);
+			(void) test_wait_counter (&stream_gate, 1, TEST_WAIT_SECONDS);
+
+			// its fd is not closed, so another connection can not take it
+			if (packet->client->connections && (packet->connection->socket->sock_fd > -1)) test_counter_add (&stream_waited);
 		} break;
 
 		default: break;
@@ -828,11 +855,14 @@ static void stream_expect_stat (const u64 *stat, const u64 count, const char *me
 	const double deadline = test_wait_now () + (double) TEST_WAIT_SECONDS;
 	const struct timespec interval = { 0, TEST_WAIT_POLL_NANOSECONDS };
 
-	while ((__atomic_load_n (stat, __ATOMIC_SEQ_CST) != count) && (test_wait_now () < deadline)) {
+	// the value that ended the wait: the stat can change again before another read
+	u64 value = __atomic_load_n (stat, __ATOMIC_SEQ_CST);
+	while ((value != count) && (test_wait_now () < deadline)) {
 		(void) nanosleep (&interval, NULL);
+		value = __atomic_load_n (stat, __ATOMIC_SEQ_CST);
 	}
 
-	test_check (__atomic_load_n (stat, __ATOMIC_SEQ_CST) == count, message);
+	test_check_unsigned_eq (value, count, message);
 
 }
 
@@ -939,6 +969,143 @@ static void stream_closed_in_handler (const CerverHandlerType handler_type) {
 static void test_stream_closed_in_handler_poll (void) { stream_closed_in_handler (CERVER_HANDLER_TYPE_POLL); }
 
 static void test_stream_closed_in_handler_threads (void) { stream_closed_in_handler (CERVER_HANDLER_TYPE_THREADS); }
+
+// client_disconnect () with a client that the cerver accepted, from its handler or from another thread
+// the cerver still serves another client
+static void stream_disconnect_accepted (const CerverHandlerType handler_type, const bool own) {
+
+	const u16 port = stream_port++;
+	Cerver *cerver = stream_cerver_create (port, handler_type);
+	stream_event_register_all (cerver);
+	__atomic_store_n (&stream_client, NULL, __ATOMIC_SEQ_CST);
+
+	StreamCerver stream;
+	stream_cerver_start (&stream, cerver, port);
+
+	const int fd = stream_connect (port);
+	stream_event_expect (CERVER_EVENT_CLIENT_CONNECTED, 1);
+	stream_send_packet (fd, PACKET_TYPE_APP, own ? STREAM_REQUEST_DISCONNECT : STREAM_REQUEST_KEEP);
+
+	if (!own) {
+		test_check_unsigned_eq (test_wait_counter (&stream_app_packets, 1, TEST_WAIT_SECONDS), 1, NULL);
+
+		Client *client = NULL;
+		const double deadline = test_wait_now () + (double) TEST_WAIT_SECONDS;
+		while (!client && (test_wait_now () < deadline)) client = __atomic_load_n (&stream_client, __ATOMIC_SEQ_CST);
+
+		test_check_unsigned_eq (client_disconnect (client), 0, NULL);
+		test_counter_add (&stream_gate);
+	}
+
+	stream_wait_close (fd);
+	stream_event_expect (CERVER_EVENT_CLIENT_DROPPED, 1);
+	stream_expect_clients (cerver, 0);
+	test_check_unsigned_eq (
+		test_wait_counter (&stream_waited, 1, TEST_WAIT_SECONDS), 1, "the connection was closed under its handler"
+	);
+
+	const int other = stream_connect (port);
+	stream_event_expect (CERVER_EVENT_CLIENT_CONNECTED, 2);
+	stream_send_packet (other, PACKET_TYPE_APP, 0);
+	test_check_unsigned_eq (test_wait_counter (&stream_app_packets, 2, TEST_WAIT_SECONDS), 2, NULL);
+
+	(void) close (other);
+	stream_expect_clients (cerver, 0);
+	stream_cerver_stop (&stream);
+
+}
+
+static void test_stream_disconnect_accepted (void) {
+
+	stream_disconnect_accepted (CERVER_HANDLER_TYPE_POLL, true);
+	stream_disconnect_accepted (CERVER_HANDLER_TYPE_THREADS, true);
+
+}
+
+static void test_stream_disconnect_accepted_thread (void) {
+
+	stream_disconnect_accepted (CERVER_HANDLER_TYPE_POLL, false);
+	stream_disconnect_accepted (CERVER_HANDLER_TYPE_THREADS, false);
+
+}
+
+// client_connection_stop () from another thread, while the handler of the connection has a packet:
+// the thread that receives from it closes its socket
+static void stream_connection_stop (const CerverHandlerType handler_type) {
+
+	const u16 port = stream_port++;
+	Cerver *cerver = stream_cerver_create (port, handler_type);
+	stream_event_register_all (cerver);
+	__atomic_store_n (&stream_client, NULL, __ATOMIC_SEQ_CST);
+
+	StreamCerver stream;
+	stream_cerver_start (&stream, cerver, port);
+
+	const int fd = stream_connect (port);
+	stream_event_expect (CERVER_EVENT_CLIENT_CONNECTED, 1);
+	stream_send_packet (fd, PACKET_TYPE_APP, STREAM_REQUEST_KEEP);
+	test_check_unsigned_eq (test_wait_counter (&stream_app_packets, 1, TEST_WAIT_SECONDS), 1, NULL);
+
+	Client *client = NULL;
+	const double deadline = test_wait_now () + (double) TEST_WAIT_SECONDS;
+	while (!client && (test_wait_now () < deadline)) client = __atomic_load_n (&stream_client, __ATOMIC_SEQ_CST);
+	test_check_ptr (client);
+
+	test_check_int_eq (client_connection_stop (client, (Connection *) dlist_start (client->connections)->data), 0, NULL);
+	test_counter_add (&stream_gate);
+
+	stream_wait_close (fd);
+	stream_event_expect (CERVER_EVENT_CLIENT_DROPPED, 1);
+	stream_expect_clients (cerver, 0);
+	test_check_unsigned_eq (
+		test_wait_counter (&stream_waited, 1, TEST_WAIT_SECONDS), 1, "the connection was closed under its handler"
+	);
+
+	stream_cerver_stop (&stream);
+
+}
+
+static void test_stream_connection_stop (void) {
+
+	stream_connection_stop (CERVER_HANDLER_TYPE_POLL);
+	stream_connection_stop (CERVER_HANDLER_TYPE_THREADS);
+
+}
+
+// the thread that receives from the client can delete it as soon as another one asks for its end
+static void stream_disconnect_race (const CerverHandlerType handler_type) {
+
+	const u16 port = stream_port++;
+	Cerver *cerver = stream_cerver_create (port, handler_type);
+
+	StreamCerver stream;
+	stream_cerver_start (&stream, cerver, port);
+
+	for (unsigned int i = 0; i < STREAM_DISCONNECT_ROUNDS; i++) {
+		const int fd = stream_connect (port);
+		stream_expect_clients (cerver, 1);
+
+		(void) pthread_mutex_lock (cerver->clients->mutex);
+		Client *client = cerver->clients->root ? (Client *) cerver->clients->root->id : NULL;
+		(void) pthread_mutex_unlock (cerver->clients->mutex);
+
+		test_check_ptr (client);
+		test_check_unsigned_eq (client_disconnect (client), 0, NULL);
+
+		stream_wait_close (fd);
+		stream_expect_clients (cerver, 0);
+	}
+
+	stream_cerver_stop (&stream);
+
+}
+
+static void test_stream_disconnect_race (void) {
+
+	stream_disconnect_race (CERVER_HANDLER_TYPE_POLL);
+	stream_disconnect_race (CERVER_HANDLER_TYPE_THREADS);
+
+}
 
 // a connection of the client ends the other one, and a new connection arrives before the handler returns
 static void stream_closed_by_other (const CerverHandlerType handler_type, const bool disconnect) {
@@ -1629,6 +1796,12 @@ static void stream_hold_ends (const StreamEnd end) {
 		stream_expect_stat (
 			&cerver->stats->current_n_hold_connections, 0, "a connection on hold was not removed"
 		);
+
+		// a connection that its method accepts leaves the ones on hold before its client is in the cerver
+		if (end == STREAM_END_METHOD_ACCEPTS) {
+			stream_expect_stat (&cerver->stats->total_n_clients, i + 1, "the client was not registered");
+		}
+
 		stream_expect_clients (cerver, 0);
 	}
 
@@ -2966,6 +3139,112 @@ static void stream_wait_packet (const int fd, const PacketType packet_type) {
 
 }
 
+typedef struct StreamBroadcast {
+
+	Cerver *cerver;
+	Packet *packet;
+	u8 result;
+	size_t sent;
+
+} StreamBroadcast;
+
+static void *stream_broadcast_thread (void *broadcast_ptr) {
+
+	StreamBroadcast *broadcast = (StreamBroadcast *) broadcast_ptr;
+
+	broadcast->result = cerver_broadcast_to_all_clients (broadcast->cerver, broadcast->packet, &broadcast->sent);
+
+	return NULL;
+
+}
+
+// every client gets the packet, and the node of another tree gets nothing
+static void test_stream_broadcast (void) {
+
+	const u16 port = stream_port++;
+	Cerver *cerver = stream_cerver_create (port, CERVER_HANDLER_TYPE_POLL);
+
+	StreamCerver stream;
+	stream_cerver_start (&stream, cerver, port);
+
+	int fds[STREAM_BROADCAST_CLIENTS];
+	for (unsigned int i = 0; i < STREAM_BROADCAST_CLIENTS; i++) fds[i] = stream_connect (port);
+	stream_expect_clients (cerver, STREAM_BROADCAST_CLIENTS);
+
+	Packet *packet = packet_create_request (PACKET_TYPE_APP, STREAM_REQUEST_BROADCAST);
+	test_check_ptr (packet);
+
+	size_t sent = 0;
+	test_check_unsigned_eq (cerver_broadcast_to_all_clients (NULL, packet, &sent), 1, NULL);
+	test_check_unsigned_eq (cerver_broadcast_to_all_clients (cerver, NULL, &sent), 1, NULL);
+	test_check_unsigned_eq (cerver_broadcast_to_all_clients (cerver, packet, &sent), 0, NULL);
+	test_check_unsigned_eq (sent, STREAM_BROADCAST_CLIENTS, NULL);
+
+	client_broadcast_to_all_avl (cerver->clients->root, cerver, packet);
+	for (unsigned int i = 0; i < STREAM_BROADCAST_CLIENTS; i++) {
+		stream_wait_packet (fds[i], PACKET_TYPE_APP);
+		stream_wait_packet (fds[i], PACKET_TYPE_APP);
+	}
+
+	const u64 packets = __atomic_load_n (&cerver->stats->sent_packets->n_app_packets, __ATOMIC_SEQ_CST);
+	AVLNode other;
+	(void) memset (&other, 0, sizeof (AVLNode));
+	other.id = cerver->clients->root->id;
+	client_broadcast_to_all_avl (&other, cerver, packet);
+	stream_expect_stat (&cerver->stats->sent_packets->n_app_packets, packets, "a node of no tree got the packet");
+
+	packet_delete (packet);
+	for (unsigned int i = 0; i < STREAM_BROADCAST_CLIENTS; i++) (void) close (fds[i]);
+	stream_expect_clients (cerver, 0);
+	stream_cerver_stop (&stream);
+
+}
+
+// a client that does not read keeps the thread that sends, the others connect and leave meanwhile
+static void test_stream_broadcast_slow (void) {
+
+	const u16 port = stream_port++;
+	Cerver *cerver = stream_cerver_create (port, CERVER_HANDLER_TYPE_POLL);
+
+	StreamCerver stream;
+	stream_cerver_start (&stream, cerver, port);
+
+	const int slow = stream_connect (port);
+	stream_expect_clients (cerver, 1);
+
+	char *data = (char *) calloc (1, STREAM_BROADCAST_SIZE);
+	test_check_ptr (data);
+	StreamBroadcast broadcast = { cerver, NULL, 1, 0 };
+	broadcast.packet = packet_generate_request (PACKET_TYPE_APP, STREAM_REQUEST_BROADCAST, data, STREAM_BROADCAST_SIZE);
+	test_check_ptr (broadcast.packet);
+
+	pthread_t thread = 0;
+	test_check_int_eq (pthread_create (&thread, NULL, stream_broadcast_thread, &broadcast), 0, NULL);
+
+	for (unsigned int i = 0; i < STREAM_ROUNDS; i++) {
+		const int fd = stream_connect (port);
+		stream_expect_clients (cerver, 2);
+		stream_send_packet (fd, PACKET_TYPE_APP, 0);
+		test_check_unsigned_eq (test_wait_counter (&stream_app_packets, i + 1, TEST_WAIT_SECONDS), i + 1, NULL);
+		(void) close (fd);
+		stream_expect_clients (cerver, 1);
+	}
+
+	test_check_int_eq (pthread_tryjoin_np (thread, NULL), EBUSY, "the client got the packet without reading it");
+
+	// it leaves while the packet is sent to it
+	(void) close (slow);
+	stream_thread_join (thread, "cerver_broadcast_to_all_clients () did not return");
+	test_check_unsigned_eq (broadcast.result, 0, NULL);
+	test_check_unsigned_eq (broadcast.sent, 0, NULL);
+
+	packet_delete (broadcast.packet);
+	free (data);
+	stream_expect_clients (cerver, 0);
+	stream_cerver_stop (&stream);
+
+}
+
 // only a cerver with a files cerver as its data handles the requests for files:
 // the others answer with an error, and the connection goes on
 static void stream_files_request (
@@ -3059,6 +3338,12 @@ static const StreamTest stream_tests[] = {
 	{ "closed-by-other", test_stream_closed_by_other },
 	{ "closed-by-other-disconnect", test_stream_closed_by_other_disconnect },
 	{ "closed-by-other-threads", test_stream_closed_by_other_threads },
+	{ "broadcast", test_stream_broadcast },
+	{ "broadcast-slow", test_stream_broadcast_slow },
+	{ "disconnect-accepted", test_stream_disconnect_accepted },
+	{ "disconnect-accepted-thread", test_stream_disconnect_accepted_thread },
+	{ "disconnect-race", test_stream_disconnect_race },
+	{ "connection-stop", test_stream_connection_stop },
 	{ "auth-behind-poll", test_stream_auth_behind_poll },
 	{ "auth-behind-threads", test_stream_auth_behind_threads },
 	{ "token-behind-poll", test_stream_token_behind_poll },

@@ -262,6 +262,21 @@ static void test_http_header_type_by_string_hash (void) {
 
 }
 
+// every header of the map has its own description (#277)
+static void test_http_header_descriptions (void) {
+
+	#define XX(num, name, string, description)																\
+		test_check_str_eq (http_header_description (HTTP_HEADER_##name), #description, #name);
+	HTTP_HEADERS_MAP(XX)
+	#undef XX
+
+	test_check_str_eq (
+		http_header_description ((const http_header) HTTP_HEADERS_SIZE),
+		http_header_description (HTTP_HEADER_UNDEFINED), NULL
+	);
+
+}
+
 #pragma region list
 
 #define LIST_LONG_VALUE_SIZE		300
@@ -812,6 +827,7 @@ void http_tests_headers (void) {
 	test_http_headers_list_replace_limits ();
 
 	test_http_header_type_by_string_hash ();
+	test_http_header_descriptions ();
 
 	test_http_headers_get_string ();
 

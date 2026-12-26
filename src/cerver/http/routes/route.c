@@ -409,6 +409,9 @@ HttpRoute *http_route_new (void) {
 		route->authentication_with_body = false;
 
 		route->pool_name = NULL;
+
+		route->limiter = NULL;
+		route->limiter_exempt = false;
 	}
 
 	return route;
@@ -612,6 +615,14 @@ void http_route_set_pool (
 		str_delete (route->pool_name);
 		route->pool_name = name ? str_new (name) : NULL;
 	}
+
+}
+
+void http_route_set_limiter (
+	HttpRoute *route, struct _HttpLimiter *limiter
+) {
+
+	if (route) route->limiter = limiter;
 
 }
 

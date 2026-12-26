@@ -521,6 +521,8 @@ CERVER_EXPORT u8 lobby_leave (struct _Cerver *cerver, Lobby *lobby, struct _Play
 /**
  * @brief Starts the handler of a lobby (its poll or its thread) and its update thread.
  *
+ * Its packet handler can run before the call returns, so the data of the game has to be ready.
+ *
  * @param[in] cerver the cerver
  * @param[in,out] lobby the lobby
  * @retval 0 the lobby was started

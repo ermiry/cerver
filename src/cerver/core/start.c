@@ -47,6 +47,7 @@
 #include "cerver/http/core/http.h"
 #include "cerver/http/websockets/internal.h"
 #include "cerver/http/websockets/registry.h"
+#include "cerver/http/core/internal.h"
 
 #include "cerver/threads/thpool.h"
 #include "cerver/threads/thread.h"
@@ -1511,6 +1512,11 @@ u8 cerver_start (Cerver *cerver) {
 				errors |= cerver_start_inactive (cerver);
 			}
 
+			// the thpool is ready, and the connections are not accepted yet
+			if (!errors && (cerver->type == CERVER_TYPE_WEB)) {
+				errors |= http_cerver_health_start ((HttpCerver *) cerver->cerver_data);
+			}
+
 			if (!errors) {
 				switch (cerver->protocol) {
 					case PROTOCOL_TCP: {
@@ -1545,6 +1551,8 @@ u8 cerver_start (Cerver *cerver) {
 		if (retval) {
 			cerver->start_failed = true;
 			cerver_start_failed_log (cerver, error);
+
+			if (cerver->type == CERVER_TYPE_WEB) http_cerver_health_stop ((HttpCerver *) cerver->cerver_data);
 		}
 
 		// the accept loop has ended or the cerver failed to start

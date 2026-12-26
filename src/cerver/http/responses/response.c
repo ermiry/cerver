@@ -311,20 +311,26 @@ static void http_response_headers_changed (HttpResponse *response) {
 
 }
 
+static u8 http_response_header_set_value (
+	HttpResponse *response, const http_header type,
+	const char *value, const size_t value_length
+) {
+
+	const u8 retval = http_headers_set (http_response_headers (response), type, value, value_length);
+
+	if (!retval) http_response_headers_changed (response);
+	else http_headers_log_rejected (&response->headers, http_header_to_string (type), value, value_length);
+
+	return retval;
+
+}
+
 u8 http_response_header_set (
 	HttpResponse *response, const http_header type, const char *value
 ) {
 
-	u8 retval = 1;
-
-	if (response && value) {
-		retval = http_headers_set (http_response_headers (response), type, value, strlen (value));
-
-		if (!retval) http_response_headers_changed (response);
-		else http_headers_log_rejected (&response->headers, http_header_to_string (type), value, strlen (value));
-	}
-
-	return retval;
+	return (response && value) ?
+		http_response_header_set_value (response, type, value, strlen (value)) : 1;
 
 }
 
@@ -392,6 +398,26 @@ const char *http_response_header_get (
 
 }
 
+// the headers that say where the response ends, only cerver sets them
+static const char *const http_response_managed_headers[] = {
+	"Connection", "Content-Length", "Transfer-Encoding"
+};
+
+static const size_t http_response_n_managed_headers = (
+	sizeof (http_response_managed_headers) / sizeof (const char *)
+);
+
+static bool http_response_header_is_managed (const char *name) {
+
+	bool managed = false;
+	for (size_t idx = 0; !managed && (idx < http_response_n_managed_headers); idx++) {
+		managed = !strcasecmp (http_response_managed_headers[idx], name);
+	}
+
+	return managed;
+
+}
+
 u8 http_response_header_set_with_name (
 	HttpResponse *response, const char *name, const char *value
 ) {
@@ -399,12 +425,18 @@ u8 http_response_header_set_with_name (
 	u8 retval = 1;
 
 	if (response && name && value) {
-		retval = http_headers_set_with_name (
-			http_response_headers (response), name, strlen (name), value, strlen (value)
-		);
+		if (http_response_header_is_managed (name)) {
+			cerver_log_warning ("The %s header was not added, only cerver sets it", name);
+		}
 
-		if (!retval) http_response_headers_changed (response);
-		else http_headers_log_rejected (&response->headers, name, value, strlen (value));
+		else {
+			retval = http_headers_set_with_name (
+				http_response_headers (response), name, strlen (name), value, strlen (value)
+			);
+
+			if (!retval) http_response_headers_changed (response);
+			else http_headers_log_rejected (&response->headers, name, value, strlen (value));
+		}
 	}
 
 	return retval;
@@ -418,12 +450,18 @@ u8 http_response_header_add_with_name (
 	u8 retval = 1;
 
 	if (response && name && value) {
-		retval = http_headers_add_with_name (
-			http_response_headers (response), name, strlen (name), value, strlen (value)
-		);
+		if (http_response_header_is_managed (name)) {
+			cerver_log_warning ("The %s header was not added, only cerver sets it", name);
+		}
 
-		if (!retval) http_response_headers_changed (response);
-		else http_headers_log_rejected (&response->headers, name, value, strlen (value));
+		else {
+			retval = http_headers_add_with_name (
+				http_response_headers (response), name, strlen (name), value, strlen (value)
+			);
+
+			if (!retval) http_response_headers_changed (response);
+			else http_headers_log_rejected (&response->headers, name, value, strlen (value));
+		}
 	}
 
 	return retval;
@@ -511,7 +549,7 @@ static u8 http_response_header_format_long (
 	if (value) {
 		(void) vsnprintf (value, length + 1, format, args);
 
-		retval = http_response_header_set (response, type, value);
+		retval = http_response_header_set_value (response, type, value, length);
 
 		free (value);
 	}
@@ -539,7 +577,7 @@ u8 http_response_add_custom_header (
 
 		if (written >= 0) {
 			retval = (written < HTTP_RESPONSE_HEADER_FORMAT_SIZE) ?
-				http_response_header_set (response, type, value) :
+				http_response_header_set_value (response, type, value, (size_t) written) :
 				http_response_header_format_long (response, type, (size_t) written, format, again);
 		}
 
@@ -1229,11 +1267,16 @@ static void http_response_send_failed (
 	// the client can not find the end of a response that was cut
 	((HttpReceive *) http_receive)->framed = false;
 
+	http_receive_response_failed (http_receive, error);
+
+	Socket *socket = http_receive->cr->connection->socket;
+
+	// the reset does not wait for the handler: a shutdown () would end the body of its client before it
+	const bool reset = http_receive->reset_connection && !http_receive_connection_reset (socket->sock_fd);
+
 	// a client that did not read in all the time of the response is taken as gone;
 	// the one of a stream of HTTP/2 only loses its stream, its connection has other requests
-	if (!http_receive->http2) (void) socket_end_on_send_timeout (http_receive->cr->connection->socket, error);
-
-	http_receive_response_failed (http_receive, error);
+	if (!reset && !http_receive->http2) (void) socket_end_on_send_timeout (socket, error);
 
 }
 

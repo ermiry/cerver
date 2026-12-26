@@ -845,6 +845,9 @@ int main (void) {
 	// a custom authentication that asks another service, without a thread while it waits in a loop
 	http_tests_remote ();
 
+	// the rate of each client and the max requests at the same time
+	http_tests_limiter ();
+
 	// a real cerver with two ports, and routes that are only served in one
 	http_tests_listeners ();
 

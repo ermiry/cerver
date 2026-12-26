@@ -30,15 +30,18 @@
 #include <cerver/network/network.h>
 
 #include <cerver/http/core/handler.h>
+#include <cerver/http/core/health.h>
 #include <cerver/http/core/http.h>
 #include <cerver/http/core/limits.h>
 #include <cerver/http/core/metrics.h>
+#include <cerver/http/core/pool.h>
 #include <cerver/http/core/routes.h>
 #include <cerver/http/core/settings.h>
 #include <cerver/http/core/uploads.h>
 #include <cerver/http/headers/fields.h>
 #include <cerver/http/requests/request.h>
 #include <cerver/http/responses/response.h>
+#include <cerver/http/responses/stream.h>
 #include <cerver/http/routes/route.h>
 #include <cerver/http/routes/tree.h>
 
@@ -158,6 +161,7 @@
 
 // milliseconds of all the sends of a response, and how much later it can end (also under valgrind)
 #define SERVER_TEST_RESPONSE_SEND_TIMEOUT	500
+#define SERVER_TEST_STREAM_WRITES			4
 #define SERVER_TEST_RESPONSE_SEND_TOLERANCE	(1 << 8)
 
 // a negative wait keeps the default of the cerver
@@ -814,6 +818,58 @@ static void server_test_nonblocking_big_handler (
 
 }
 
+static void server_test_wait_count (const unsigned int *count, const unsigned int expected);
+
+// the client of the last stream read until the end of its connection
+static unsigned int stream_read = 0;
+
+// writes a stream until one of its sends fails, its client does not read
+static void server_test_stream_fail (const HttpReceive *http_receive) {
+
+	HttpResponse *response = http_response_create (HTTP_STATUS_OK, NULL, 0);
+	test_check_ptr (response);
+	test_check_unsigned_eq (http_response_stream_begin (http_receive, response), 0, NULL);
+	http_response_delete (response);
+
+	unsigned int writes = 0;
+	while (
+		(writes < SERVER_TEST_STREAM_WRITES)
+		&& !http_response_stream_write (http_receive, big_response, SERVER_TEST_BIG_RESPONSE_SIZE)
+	) writes += 1;
+
+	test_check (writes < SERVER_TEST_STREAM_WRITES, "no write of the stream failed");
+
+}
+
+// GET /stream/failed, the handler only returns after the send that failed
+static void server_test_stream_failed_handler (
+	const HttpReceive *http_receive, const HttpRequest *request
+) {
+
+	(void) request;
+
+	server_test_stream_fail (http_receive);
+
+	(void) __atomic_add_fetch (&nonblocking_done, 1, __ATOMIC_SEQ_CST);
+
+}
+
+// GET /stream/aborted, the handler aborts the stream after the send that failed, when its client already read
+static void server_test_stream_aborted_handler (
+	const HttpReceive *http_receive, const HttpRequest *request
+) {
+
+	(void) request;
+
+	server_test_stream_fail (http_receive);
+
+	(void) __atomic_add_fetch (&nonblocking_done, 1, __ATOMIC_SEQ_CST);
+	server_test_wait_count (&stream_read, 1);
+
+	test_check_unsigned_eq (http_response_stream_abort (http_receive), 0, NULL);
+
+}
+
 // GET /nonblocking/file
 static void server_test_nonblocking_file_handler (
 	const HttpReceive *http_receive, const HttpRequest *request
@@ -939,6 +995,9 @@ typedef struct ServerTestOptions {
 	// the connections are kept for more requests
 	bool keep_alive;
 
+	// it also has a health listener, in a port of the kernel
+	bool health;
+
 } ServerTestOptions;
 
 typedef struct ServerTest {
@@ -969,6 +1028,7 @@ static ServerTestOptions server_test_options_default (void) {
 		NULL, 0,
 		false,
 		SERVER_TEST_DEFAULT_WAIT_TIMEOUT, 0, 0,
+		false,
 		false
 	};
 
@@ -1322,6 +1382,10 @@ static void server_test_routes (HttpCerver *http_cerver) {
 	test_check_ptr (http_group_get (nonblocking, "file", server_test_nonblocking_file_handler));
 	test_check_ptr (http_group_get (nonblocking, "video", server_test_nonblocking_video_handler));
 
+	HttpGroup *stream = http_cerver_group_create (http_cerver, "stream");
+	test_check_ptr (http_group_get (stream, "failed", server_test_stream_failed_handler));
+	test_check_ptr (http_group_get (stream, "aborted", server_test_stream_aborted_handler));
+
 	HttpGroup *deadline = http_cerver_group_create (http_cerver, "deadline");
 	test_check_ptr (http_group_get (deadline, "big", server_test_deadline_big_handler));
 	test_check_ptr (http_group_get (deadline, "video", server_test_deadline_video_handler));
@@ -1372,6 +1436,10 @@ static Cerver *server_test_cerver_create (
 	// the clients of these tests read each response until the cerver closes its connection,
 	// the connections that are kept have their own tests (keepalive.c)
 	http_cerver_set_keep_alive (http_cerver, options->keep_alive);
+
+	if (options->health) {
+		test_check_unsigned_eq (http_cerver_set_health_listener (http_cerver, NULL, 0), 0, NULL);
+	}
 
 	server_test_routes (http_cerver);
 
@@ -2812,6 +2880,53 @@ static void test_server_nonblocking_timeout (void) {
 
 }
 
+// without chunks the end of the connection is the end of the body: the one of a stream whose client did not read
+// in time is a reset, also when its handler aborts it later
+static void test_server_stream_failed (void) {
+
+	big_response = (char *) malloc (SERVER_TEST_BIG_RESPONSE_SIZE);
+	test_check_ptr (big_response);
+	(void) memset (big_response, 'a', SERVER_TEST_BIG_RESPONSE_SIZE);
+
+	ServerTestOptions options = server_test_options_default ();
+	options.response_send_timeout = SERVER_TEST_RESPONSE_SEND_TIMEOUT;
+	ServerTest *server = server_test_start (&options);
+
+	static const char *requests[] = {
+		"GET /stream/failed HTTP/1.0\r\n\r\n", "GET /stream/aborted HTTP/1.0\r\n\r\n"
+	};
+
+	for (size_t idx = 0; idx < (sizeof (requests) / sizeof (requests[0])); idx++) {
+		const unsigned int done = __atomic_load_n (&nonblocking_done, __ATOMIC_SEQ_CST);
+
+		__atomic_store_n (&stream_read, 0, __ATOMIC_SEQ_CST);
+
+		const int fd = server_test_connect_small (server->port);
+		server_test_send (fd, requests[idx]);
+		server_test_wait_count (&nonblocking_done, done + 1);
+
+		char buffer[SERVER_TEST_RESPONSE_SIZE];
+		ssize_t received = 0;
+		while ((received = recv (fd, buffer, sizeof (buffer), 0)) > 0);
+
+		test_check_int_eq ((int) received, -1, requests[idx]);
+		test_check_int_eq (errno, ECONNRESET, requests[idx]);
+
+		(void) close (fd);
+
+		__atomic_store_n (&stream_read, 1, __ATOMIC_SEQ_CST);
+
+		// the only thread is free again
+		server_test_request (server->port, ok_request, status_ok);
+	}
+
+	server_test_stop (server);
+
+	free (big_response);
+	big_response = NULL;
+
+}
+
 // sends the request with a client that never reads,
 // and checks that its response failed within the deadline of the response
 static void server_test_response_deadline (const u16 port, const char *request) {
@@ -3073,6 +3188,248 @@ static void test_server_drain_reject (void) {
 
 	(void) close (working);
 	(void) close (queued);
+
+}
+
+#define SERVER_TEST_HEALTH_REQUEST(method, path)	method " " path " HTTP/1.1\r\nHost: localhost\r\n\r\n"
+
+// the most seconds of an answer of the health listener
+#define SERVER_TEST_HEALTH_LIMIT			(1 * test_time_scale ())
+#define SERVER_TEST_HEALTH_LONG_SIZE		(1 << 12)
+#define SERVER_TEST_HEALTH_CHILD_SECONDS	(8 * (unsigned int) test_time_scale ())
+
+static const char *health_request = { SERVER_TEST_HEALTH_REQUEST ("GET", "/health") };
+static const char *ready_request = { SERVER_TEST_HEALTH_REQUEST ("GET", "/ready") };
+
+static const char *health_not_found = { "HTTP/1.1 404" };
+
+static HttpCerver *server_test_http_cerver (const ServerTest *server) {
+
+	return (HttpCerver *) server->cerver->cerver_data;
+
+}
+
+static u16 server_test_health_port (const ServerTest *server) {
+
+	const u16 port = http_cerver_get_health_port (server_test_http_cerver (server));
+	test_check (port != 0, "the health listener has no port");
+
+	return port;
+
+}
+
+// the thread and the queue are full, and the checks are still answered
+static void test_server_health_full (void) {
+
+	server_test_gate_reset ();
+
+	ServerTestOptions options = server_test_options_default ();
+	options.health = true;
+	ServerTest *server = server_test_start (&options);
+	const u16 port = server_test_health_port (server);
+
+	server_test_wait_idle (server->cerver);
+	test_check_true (http_cerver_is_ready (server_test_http_cerver (server)));
+	server_test_request (port, health_request, status_ok);
+	server_test_request (port, ready_request, status_ok);
+
+	int working = -1, queued = -1;
+	server_test_fill (server->cerver, server->port, &working, &queued);
+	while (thpool_get_queued (server->cerver->thpool) < 1) server_test_sleep (SERVER_TEST_CONNECT_INTERVAL);
+
+	const double start = server_test_now ();
+	server_test_request (port, health_request, status_ok);
+	test_check ((server_test_now () - start) < SERVER_TEST_HEALTH_LIMIT, "the health took too long");
+
+	int fd = server_test_connect (port);
+	server_test_send (fd, ready_request);
+	char response[SERVER_TEST_RESPONSE_SIZE];
+	(void) server_test_read (fd, response);
+	server_test_check_unavailable (response);
+	(void) close (fd);
+	test_check_false (http_cerver_is_ready (server_test_http_cerver (server)));
+
+	server_test_gate_open ();
+	server_test_expect (working, status_ok);
+	server_test_expect (queued, status_ok);
+	(void) close (working);
+	(void) close (queued);
+
+	server_test_wait_idle (server->cerver);
+	server_test_request (port, ready_request, status_ok);
+
+	server_test_stop (server);
+
+	server_test_check_refused (port);
+
+}
+
+static void test_server_health_requests (void) {
+
+	ServerTestOptions options = server_test_options_default ();
+	options.health = true;
+	ServerTest *server = server_test_start (&options);
+	const u16 port = server_test_health_port (server);
+
+	static const char *others[] = {
+		SERVER_TEST_HEALTH_REQUEST ("GET", "/"), SERVER_TEST_HEALTH_REQUEST ("GET", "/healthy"),
+		SERVER_TEST_HEALTH_REQUEST ("GET", "/health/"), SERVER_TEST_HEALTH_REQUEST ("POST", "/health"),
+		SERVER_TEST_HEALTH_REQUEST ("get", "/health"), "GET /health\r\n\r\n", "GET\r\n\r\n", "\r\n\r\n"
+	};
+
+	for (size_t idx = 0; idx < (sizeof (others) / sizeof (const char *)); idx++) {
+		server_test_request (port, others[idx], health_not_found);
+	}
+
+	server_test_request (port, SERVER_TEST_HEALTH_REQUEST ("GET", "/health?from=docker"), status_ok);
+
+	// a HEAD has the length of the body, and no body
+	int fd = server_test_connect (port);
+	server_test_send (fd, SERVER_TEST_HEALTH_REQUEST ("HEAD", "/health"));
+	char response[SERVER_TEST_RESPONSE_SIZE];
+	(void) server_test_read (fd, response);
+	(void) close (fd);
+	test_check (server_test_starts_with (response, status_ok), NULL);
+	test_check_ptr (strstr (response, "Content-Length: 16\r\n"));
+	test_check_str_eq (strstr (response, headers_end), headers_end, NULL);
+
+	// more bytes than the ones that are read: in its headers, and in its first line
+	char *request = (char *) calloc (1, SERVER_TEST_HEALTH_LONG_SIZE);
+	test_check_ptr (request);
+	(void) memset (request, 'a', SERVER_TEST_HEALTH_LONG_SIZE - 1);
+	(void) memcpy (request, "GET /health HTTP/1.1\r\nX-Long: ", 31);
+	(void) memcpy (request + SERVER_TEST_HEALTH_LONG_SIZE - 5, headers_end, 4);
+	server_test_request (port, request, status_ok);
+
+	(void) memset (request, 'a', SERVER_TEST_HEALTH_LONG_SIZE - 1);
+	(void) memcpy (request, "GET /health", 11);
+	server_test_request (port, request, health_not_found);
+	free (request);
+
+	// a client that sends nothing only delays the next one
+	int silent = server_test_connect (port);
+	server_test_request (port, health_request, status_ok);
+	test_check_unsigned_eq (server_test_read (silent, response), 0, NULL);
+	(void) close (silent);
+
+	// it can not change while it is running
+	test_check_unsigned_eq (http_cerver_set_health_listener (server_test_http_cerver (server), NULL, 0), 1, NULL);
+	test_check_unsigned_eq (server_test_health_port (server), port, NULL);
+
+	// a connection that is open does not delay the stop
+	silent = server_test_connect (port);
+	const double start = server_test_now ();
+	server_test_stop (server);
+	test_check ((server_test_now () - start) < SERVER_TEST_HEALTH_LIMIT, "the stop waited for a connection");
+	(void) close (silent);
+
+}
+
+// a cerver that is stopping is alive, but it is not ready
+static void test_server_health_drain (void) {
+
+	server_test_gate_reset ();
+
+	ServerTestOptions options = server_test_options_default ();
+	options.health = true;
+	ServerTest *server = server_test_start (&options);
+	const u16 port = server_test_health_port (server);
+
+	server_test_wait_idle (server->cerver);
+	int working = server_test_connect (server->port);
+	server_test_send (working, block_request);
+	server_test_gate_wait_for (1);
+
+	ServerTestTeardown teardown = { server, false };
+	pthread_t thread_id;
+	test_check_int_eq (pthread_create (&thread_id, NULL, server_test_teardown_thread, &teardown), 0, NULL);
+
+	server_test_sleep (SERVER_TEST_SLOW_SLEEP);
+	server_test_request (port, health_request, status_ok);
+	server_test_request (port, ready_request, status_service_unavailable);
+
+	server_test_gate_open ();
+	server_test_expect (working, status_ok);
+	(void) close (working);
+
+	(void) pthread_join (thread_id, NULL);
+
+	server_test_check_refused (port);
+
+}
+
+// a child that has a copy of the fds does not delay the stop or keep the port
+static void test_server_health_fork (void) {
+
+	ServerTestOptions options = server_test_options_default ();
+	options.health = true;
+	ServerTest *server = server_test_start (&options);
+	const u16 port = server_test_health_port (server);
+
+	const unsigned int seconds = SERVER_TEST_HEALTH_CHILD_SECONDS;
+	pid_t pid = fork ();
+	test_check (pid >= 0, "fork () failed");
+	if (!pid) {
+		(void) sleep (seconds);
+		_exit (0);
+	}
+
+	const double start = server_test_now ();
+	server_test_stop (server);
+	test_check ((server_test_now () - start) < (seconds / 2), "the stop waited for the child");
+	server_test_check_refused (port);
+
+	(void) kill (pid, SIGKILL);
+	test_check_int_eq (waitpid (pid, NULL, 0), pid, NULL);
+
+}
+
+static void test_server_health_configuration (void) {
+
+	ServerTestOptions options = server_test_options_default ();
+	options.health = true;
+	ServerTest *server = server_test_start (&options);
+	const u16 port = server_test_health_port (server);
+
+	// the port of the other cerver is not available, so this one does not start and leaves nothing open
+	options.health = false;
+	const u16 other_port = (u16) server_test_port++;
+	Cerver *other = server_test_cerver_create (other_port, &options);
+	HttpCerver *http_cerver = (HttpCerver *) other->cerver_data;
+
+	test_check_unsigned_eq (http_cerver_get_health_port (http_cerver), 0, NULL);
+	test_check_unsigned_eq (http_cerver_set_health_listener (http_cerver, "localhost", port), 1, NULL);
+	test_check_unsigned_eq (http_cerver_get_health_port (http_cerver), 0, NULL);
+	test_check_unsigned_eq (http_cerver_set_health_listener (http_cerver, "::1", 1), 0, NULL);
+	test_check_unsigned_eq (http_cerver_set_health_listener (http_cerver, "127.0.0.1", port), 0, NULL);
+	test_check_unsigned_eq (http_cerver_get_health_port (http_cerver), port, NULL);
+
+	test_check_unsigned_eq (cerver_start (other), 1, NULL);
+	server_test_check_refused (other_port);
+	test_check_unsigned_eq (cerver_teardown (other), 0, NULL);
+
+	server_test_request (port, health_request, status_ok);
+
+	// a start that fails after its health listener started also closes it
+	options.health = true;
+	options.handler_type = CERVER_HANDLER_TYPE_NONE;
+	other = server_test_cerver_create ((u16) server_test_port++, &options);
+	test_check_unsigned_eq (cerver_start (other), 1, NULL);
+	const u16 closed_port = http_cerver_get_health_port ((HttpCerver *) other->cerver_data);
+	test_check (closed_port != 0, NULL);
+	server_test_check_refused (closed_port);
+
+	// it can not start again, and its health listener stays closed
+	test_check_unsigned_eq (cerver_start (other), 1, NULL);
+	server_test_check_refused (closed_port);
+	test_check_false (http_cerver_is_ready ((HttpCerver *) other->cerver_data));
+	test_check_unsigned_eq (cerver_teardown (other), 0, NULL);
+
+	server_test_stop (server);
+
+	test_check_unsigned_eq (http_cerver_set_health_listener (NULL, NULL, 0), 1, NULL);
+	test_check_unsigned_eq (http_cerver_get_health_port (NULL), 0, NULL);
+	test_check_false (http_cerver_is_ready (NULL));
 
 }
 
@@ -4359,6 +4716,7 @@ static void server_tests_model (const CerverHandlerType handler_type) {
 	test_run (test_server_unanswered_gone);
 	test_run (test_server_nonblocking);
 	test_run (test_server_nonblocking_timeout);
+	test_run (test_server_stream_failed);
 	test_run (test_server_response_send_timeout);
 
 	test_run (test_server_overload_reject);
@@ -4366,6 +4724,11 @@ static void server_tests_model (const CerverHandlerType handler_type) {
 
 	test_run (test_server_drain_run);
 	test_run (test_server_drain_reject);
+
+	test_run (test_server_health_full);
+	test_run (test_server_health_requests);
+	test_run (test_server_health_drain);
+	test_run (test_server_health_configuration);
 
 	test_run (test_server_signal);
 
@@ -4385,6 +4748,7 @@ static void server_tests_children_model (const CerverHandlerType handler_type) {
 
 	test_run (test_server_out_of_fds);
 	test_run (test_server_zero_fd);
+	test_run (test_server_health_fork);
 
 	server_test_handler_type = CERVER_HANDLER_TYPE_THREADS;
 
