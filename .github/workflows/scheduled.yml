@@ -172,7 +172,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [request, multipart, url, json, jwt, tree, headers, receive, packet, client, file, datagram, address, serializer, game]
+        target: [request, multipart, url, json, jwt, tree, headers, range, receive, packet, client, file, datagram, address, serializer, game]
     steps:
       - name: Checkout
         uses: actions/checkout@v6
