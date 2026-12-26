@@ -2994,11 +2994,10 @@ static bool cerver_poll_reached_max (Cerver *cerver) {
 
 }
 
-// regsiters a client connection to the cerver's mains poll structure
-// and maps the sock fd to the client
+// a new connection is limited by the max of the poll
 // returns 0 on success, 1 on error
-u8 cerver_poll_register_connection (
-	Cerver *cerver, Connection *connection
+static u8 cerver_poll_add_connection (
+	Cerver *cerver, Connection *connection, const bool limited
 ) {
 
 	u8 retval = 1;
@@ -3006,7 +3005,7 @@ u8 cerver_poll_register_connection (
 	if (cerver && connection) {
 		pthread_mutex_lock (cerver->poll_lock);
 
-		if (cerver_poll_reached_max (cerver)) {
+		if (limited && cerver_poll_reached_max (cerver)) {
 			retval = 1;
 		}
 
@@ -3045,6 +3044,21 @@ u8 cerver_poll_register_connection (
 	}
 
 	return retval;
+
+}
+
+// regsiters a client connection to the cerver's mains poll structure
+// and maps the sock fd to the client
+// returns 0 on success, 1 on error
+u8 cerver_poll_register_connection (Cerver *cerver, Connection *connection) {
+
+	return cerver_poll_add_connection (cerver, connection, true);
+
+}
+
+u8 cerver_poll_return_connection (Cerver *cerver, Connection *connection) {
+
+	return cerver_poll_add_connection (cerver, connection, false);
 
 }
 

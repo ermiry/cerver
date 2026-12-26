@@ -18,6 +18,9 @@
 extern "C" {
 #endif
 
+struct _Cerver;
+struct _Connection;
+
 /**
  * @internal
  * @brief The arguments of an action, shared by its event and by the data of each trigger: the last one that releases
@@ -64,6 +67,18 @@ CERVER_HIDDEN CerverActionArgs *cerver_action_args_reference (CerverActionArgs *
  * @param[in,out] action_args the shared arguments, it can be NULL
  */
 CERVER_HIDDEN void cerver_action_args_release (CerverActionArgs *action_args);
+
+/**
+ * @internal
+ * @brief Registers in the main poll a connection that the cerver already accepted, like the ones that come back from
+ * the poll of a lobby: the max of cerver_set_poll_fds () is only for the new ones.
+ *
+ * @param[in,out] cerver the cerver
+ * @param[in] connection the connection
+ * @retval 0 the connection was registered
+ * @retval 1 on error
+ */
+CERVER_HIDDEN u8 cerver_poll_return_connection (struct _Cerver *cerver, struct _Connection *connection);
 
 /**
  * @internal
