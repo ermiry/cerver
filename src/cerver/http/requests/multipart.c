@@ -338,6 +338,22 @@ int http_multi_part_get_value_len (
 
 }
 
+// a file that was moved is not in its path anymore, another one can have it
+// returns 0 on success, 1 on error
+static unsigned int http_multi_part_move_file_actual (MultiPart *mpart, const char *destination_path) {
+
+	unsigned int retval = 1;
+
+	if (!mpart->moved_file && !file_move_to (mpart->saved_filename, destination_path)) {
+		mpart->moved_file = true;
+
+		retval = 0;
+	}
+
+	return retval;
+
+}
+
 // moves multi-part's saved file to the destination path
 // returns 0 on success, 1 on error
 unsigned int http_multi_part_move_file (
@@ -346,13 +362,7 @@ unsigned int http_multi_part_move_file (
 
 	unsigned int retval = 1;
 
-	if (mpart && destination_path) {
-		if (!file_move_to (mpart->saved_filename, destination_path)) {
-			mpart->moved_file = true;
-
-			retval = 0;
-		}
-	}
+	if (mpart && destination_path) retval = http_multi_part_move_file_actual (mpart, destination_path);
 
 	return retval;
 
@@ -377,11 +387,7 @@ unsigned int http_multi_part_move_file_generate_destination (
 			format, args
 		);
 
-		if (!file_move_to (mpart->saved_filename, destination)) {
-			mpart->moved_file = true;
-
-			retval = 0;
-		}
+		retval = http_multi_part_move_file_actual (mpart, destination);
 
 		va_end (args);
 	}
