@@ -733,6 +733,9 @@ int main (void) {
 	// the lines of the requests in JSON
 	http_tests_log ();
 
+	// the metrics of the application
+	http_tests_metric ();
+
 	// a real cerver with two ports, and routes that are only served in one
 	http_tests_listeners ();
 
