@@ -146,9 +146,9 @@ CERVER_PUBLIC const char *cerver_http_content_type_mime (
 );
 
 /**
- * @brief Returns the content type of a mime, compared exactly.
+ * @brief Returns the content type of a mime, compared without case and without its parameters.
  *
- * @param[in] mime_string the mime
+ * @param[in] mime_string the mime, or the value of a Content-Type, like "text/html; charset=utf-8"
  * @return the first row of #HTTP_CONTENT_TYPE_MAP with the mime, HTTP_CONTENT_TYPE_NONE for a NULL or an unknown
  * mime
  */
@@ -177,11 +177,12 @@ CERVER_PUBLIC const char *cerver_http_content_type_mime_with_extension (
 );
 
 /**
- * @brief Returns whether a content type is "application/json", compared without case.
+ * @brief Returns whether a content type is "application/json", compared without case and without its
+ * parameters.
  *
  * @param[in] description the value of a Content-Type
- * @return true for json, false for any other value or NULL
- * @note A value with parameters, like "application/json; charset=utf-8", is not json for it.
+ * @return true for json, also with parameters, like "application/json; charset=utf-8"; false for any other value or
+ * NULL
  */
 CERVER_PUBLIC bool cerver_http_content_type_is_json (
 	const char *description

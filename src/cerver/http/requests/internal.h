@@ -576,6 +576,16 @@ CERVER_PRIVATE const String *http_request_get_content_type_string (
 );
 
 /**
+ * @internal
+ * @brief Returns whether the value of a Content-Type has a mime, compared without case and without parameters.
+ *
+ * @param[in] value the value of the Content-Type, it must not be NULL
+ * @param[in] mime the mime, its parameters are not compared; it must not be NULL
+ * @return true for the mime alone or followed by its parameters
+ */
+CERVER_HIDDEN bool http_content_type_has_mime (const char *value, const char *mime);
+
+/**
  * @brief Returns whether the Content-Type of a request is "application/json", like cerver_http_content_type_is_json ().
  *
  * @param[in] http_request the request
