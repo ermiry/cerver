@@ -274,6 +274,17 @@ static const char *twice_request = {
 	"\r\n"
 };
 
+static const char *compiled_request = {
+	"GET /compiled HTTP/1.1\r\nHost: localhost\r\n\r\n"
+};
+
+static const char *compiled_own_request = {
+	"GET /compiled-own HTTP/1.1\r\nHost: localhost\r\n\r\n"
+};
+
+// the methods that create a response & send it
+#define SERVER_TEST_SHORTCUTS		11
+
 static const char *created_request = {
 	"GET /created HTTP/1.1\r\n"
 	"Host: localhost\r\n"
@@ -1172,6 +1183,71 @@ static void server_test_pieces_routes (HttpCerver *http_cerver) {
 
 }
 
+// a response that was compiled before the cerver that sends it was known
+static void server_test_compiled_handler (
+	const HttpReceive *http_receive, const HttpRequest *request
+) {
+
+	(void) request;
+
+	HttpResponse *response = http_response_json_key_value (HTTP_STATUS_OK, "oki", "doki");
+	test_check_ptr (response);
+	test_check_ptr (response->res);
+
+	(void) http_response_send (response, http_receive);
+	http_response_delete (response);
+
+}
+
+// a response that was compiled with its own value of the default header
+static void server_test_compiled_own_handler (
+	const HttpReceive *http_receive, const HttpRequest *request
+) {
+
+	(void) request;
+
+	HttpResponse *response = http_response_create (HTTP_STATUS_OK, NULL, 0);
+	test_check_ptr (response);
+	test_check_unsigned_eq (http_response_header_set (response, HTTP_HEADER_CACHE_CONTROL, "max-age=64"), 0, NULL);
+	test_check_unsigned_eq (http_response_add_content_length_header (response, 0), 0, NULL);
+	test_check_unsigned_eq (http_response_compile (response), 0, NULL);
+
+	(void) http_response_send (response, http_receive);
+	http_response_delete (response);
+
+}
+
+// each method that creates a response & sends it, by its number
+static void server_test_shortcut_handler (
+	const HttpReceive *http_receive, const HttpRequest *request
+) {
+
+	const char *json = "{ \"oki\": \"doki\" }";
+	const size_t json_len = strlen (json);
+
+	const String *number = http_request_get_param (request, "number");
+	test_check_ptr (number);
+
+	u8 result = 1;
+	switch (atoi (number->str)) {
+		case 0: result = http_response_create_and_send (HTTP_STATUS_OK, json, json_len, http_receive); break;
+		case 1: result = http_response_render_text (http_receive, HTTP_STATUS_OK, "oki", 3); break;
+		case 2: result = http_response_render_json (http_receive, HTTP_STATUS_OK, json, json_len); break;
+		case 3: result = http_response_json_int_value_send (http_receive, HTTP_STATUS_OK, "oki", 1); break;
+		case 4: result = http_response_json_large_int_value_send (http_receive, HTTP_STATUS_OK, "oki", 1); break;
+		case 5: result = http_response_json_real_value_send (http_receive, HTTP_STATUS_OK, "oki", 1.5); break;
+		case 6: result = http_response_json_bool_value_send (http_receive, HTTP_STATUS_OK, "oki", true); break;
+		case 7: result = http_response_json_msg_send (http_receive, HTTP_STATUS_OK, "oki"); break;
+		case 8: result = http_response_json_key_value_send (http_receive, HTTP_STATUS_OK, "oki", "doki"); break;
+		case 9: result = http_response_json_custom_send (http_receive, HTTP_STATUS_OK, json); break;
+		case 10: result = http_response_json_custom_reference_send (http_receive, HTTP_STATUS_OK, json, json_len); break;
+		default: break;
+	}
+
+	test_check_unsigned_eq (result, 0, NULL);
+
+}
+
 static void server_test_routes (HttpCerver *http_cerver) {
 
 	server_test_pieces_routes (http_cerver);
@@ -1196,6 +1272,10 @@ static void server_test_routes (HttpCerver *http_cerver) {
 
 	HttpRoute *created_route = http_route_create (REQUEST_METHOD_GET, "created", server_test_created_handler);
 	http_cerver_route_register (http_cerver, created_route);
+
+	http_cerver_route_register (http_cerver, http_route_create (REQUEST_METHOD_GET, "compiled", server_test_compiled_handler));
+	http_cerver_route_register (http_cerver, http_route_create (REQUEST_METHOD_GET, "compiled-own", server_test_compiled_own_handler));
+	http_cerver_route_register (http_cerver, http_route_create (REQUEST_METHOD_GET, "shortcut/:number", server_test_shortcut_handler));
 
 	HttpRoute *twice_route = http_route_create (REQUEST_METHOD_GET, "twice", server_test_twice_handler);
 	http_cerver_route_register (http_cerver, twice_route);
@@ -3356,6 +3436,34 @@ static void server_test_request_header (const u16 port, const char *request, con
 
 }
 
+// the response has the line of the header, and no other header with its name
+static void server_test_request_header_once (const u16 port, const char *request, const char *header) {
+
+	int fd = server_test_connect (port);
+	server_test_send (fd, request);
+
+	char response[SERVER_TEST_RESPONSE_SIZE];
+	(void) server_test_read (fd, response);
+	(void) close (fd);
+
+	const char *name = strstr (response, "Cache-Control: ");
+	test_check_ptr (name);
+	test_check_null_ptr (strstr (name + 1, "Cache-Control: "));
+	test_check_ptr (strstr (response, header));
+
+}
+
+// also in the responses of the methods that create one & send it
+static void server_test_shortcuts (const u16 port, const char *header) {
+
+	char request[SERVER_TEST_RESPONSE_SIZE];
+	for (unsigned int number = 0; number < SERVER_TEST_SHORTCUTS; number++) {
+		(void) snprintf (request, sizeof (request), "GET /shortcut/%u HTTP/1.1\r\nHost: localhost\r\n\r\n", number);
+		server_test_request_header_once (port, request, header);
+	}
+
+}
+
 // each cerver of a process sends its own default headers, also when the first one ends while the others serve
 // (every cerver sent the ones of the first one that started, and read them while they were released)
 static void test_server_default_headers (void) {
@@ -3371,12 +3479,18 @@ static void test_server_default_headers (void) {
 
 	for (unsigned int i = 0; i < SERVER_TEST_DEFAULT_HEADERS_CERVERS; i++) {
 		server_test_request_header (servers[i]->port, created_request, server_test_default_lines[i]);
+		server_test_request_header_once (servers[i]->port, compiled_request, server_test_default_lines[i]);
+		server_test_request_header_once (servers[i]->port, compiled_own_request, "Cache-Control: max-age=64\r\n");
+		server_test_shortcuts (servers[i]->port, server_test_default_lines[i]);
 	}
 
 	server_test_stop (servers[0]);
 
 	for (unsigned int i = 1; i < SERVER_TEST_DEFAULT_HEADERS_CERVERS; i++) {
 		server_test_request_header (servers[i]->port, created_request, server_test_default_lines[i]);
+		server_test_request_header_once (servers[i]->port, compiled_request, server_test_default_lines[i]);
+		server_test_request_header_once (servers[i]->port, compiled_own_request, "Cache-Control: max-age=64\r\n");
+		server_test_shortcuts (servers[i]->port, server_test_default_lines[i]);
 		server_test_stop (servers[i]);
 	}
 
