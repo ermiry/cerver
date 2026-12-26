@@ -133,6 +133,9 @@ static void http_route_settings_init (HttpRouteSettings *settings) {
 	settings->listener = CERVER_LISTENER_MAIN;
 	http2_priority_init (&settings->priority);
 
+	settings->limiter = NULL;
+	settings->limiter_exempt = false;
+
 	http_middlewares_init (&settings->middlewares);
 
 	http_web_socket_settings_init (&settings->web_socket);
@@ -245,6 +248,8 @@ static void http_route_settings_inherit (
 
 	if (missing & HTTP_ROUTE_SETTING_LISTENER) resolved->listener = source->listener;
 	if (missing & HTTP_ROUTE_SETTING_PRIORITY) resolved->priority = source->priority;
+
+	if (missing & HTTP_ROUTE_SETTING_LIMITER) resolved->limiter = source->limiter;
 
 	resolved->set |= missing;
 
@@ -535,6 +540,17 @@ void http_endpoint_set_pool (
 			http_request_method_to_string (endpoint->method),
 			endpoint->path ? endpoint->path->str : http_tree_empty_path
 		);
+	}
+
+}
+
+void http_endpoint_set_limiter (
+	HttpEndpoint *endpoint, struct _HttpLimiter *limiter
+) {
+
+	if (endpoint) {
+		endpoint->settings.limiter = limiter;
+		endpoint->settings.set |= HTTP_ROUTE_SETTING_LIMITER;
 	}
 
 }
@@ -1143,6 +1159,17 @@ void http_group_set_pool (
 			group->tree, "group \"%s\" - the name of its pool is too long",
 			group->prefix ? group->prefix->str : http_tree_empty_path
 		);
+	}
+
+}
+
+void http_group_set_limiter (
+	HttpGroup *group, struct _HttpLimiter *limiter
+) {
+
+	if (group) {
+		group->settings.limiter = limiter;
+		group->settings.set |= HTTP_ROUTE_SETTING_LIMITER;
 	}
 
 }

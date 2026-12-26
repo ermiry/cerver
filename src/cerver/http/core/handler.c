@@ -290,6 +290,9 @@ static void http_receive_request_init (HttpReceive *http_receive) {
 	http_receive->authorize_pending = false;
 
 	http_receive->reset_connection = false;
+	(void) memset (http_receive->limiters_taken, 0, sizeof (http_receive->limiters_taken));
+	http_receive->close_without_wait = false;
+
 }
 
 // what belongs to the connection, and the values of its first request
@@ -598,6 +601,9 @@ static void http_receive_uploads_release (HttpReceive *http_receive) {
 // what a request leaves when it ends: its uploads, the place of its upgrade,
 // the request with its data, the stats of its uploads and the parser of its parts
 static void http_receive_request_end (HttpReceive *http_receive) {
+
+	// a connection that is kept does not keep the place of the request that ended
+	http_receive_limit_release (http_receive);
 
 	http_receive_uploads_release (http_receive);
 
@@ -1291,7 +1297,6 @@ static bool http_receive_handle_select_auth_custom (
 
 #pragma region tls
 
-static bool http_receive_has_body (const HttpReceive *http_receive);
 
 // the TLS of the connection of a request, that a thread or an event loop reads
 TlsConnection *http_receive_tls (const HttpReceive *http_receive) {
@@ -1966,6 +1971,11 @@ static bool http_receive_headers_authenticate (HttpReceive *http_receive, const 
 
 int http_receive_headers_authorized (HttpReceive *http_receive) {
 
+	// a request that will be authenticated with its body has no place yet
+	if (!http_receive->endpoint->resolved.authentication_with_body && http_receive_limit_concurrent (http_receive)) {
+		return HTTP_RECEIVE_PARSER_STOP;
+	}
+
 	if (http_receive_handle_headers_web_socket (http_receive)) {
 		return HTTP_RECEIVE_PARSER_STOP;
 	}
@@ -2000,6 +2010,9 @@ int http_receive_headers_authorize (HttpReceive *http_receive) {
 
 	http_receive->authorize_pending = false;
 
+	// before the authentication, so it also slows down the ones that guess a password
+	if (http_receive_limit_rate (http_receive)) return HTTP_RECEIVE_PARSER_STOP;
+
 	if (endpoint) {
 		if (http_receive_client_certificate_missing (endpoint, request)) {
 			return http_receive_reject (http_receive, forbidden_error, HTTP_RECEIVE_STATUS_REJECTED);
@@ -2029,6 +2042,8 @@ int http_receive_headers_authorize (HttpReceive *http_receive) {
 			if (!http_receive_handle_static_authenticate (http_receive, request)) return HTTP_RECEIVE_PARSER_STOP;
 		}
 
+		if (http_receive_limit_concurrent (http_receive)) return HTTP_RECEIVE_PARSER_STOP;
+
 		http_receive_parser_settings (http_receive)->on_body = http_receive_handle_body_discard;
 	}
 
@@ -2038,14 +2053,14 @@ int http_receive_headers_authorize (HttpReceive *http_receive) {
 }
 
 // a request has a body to wait for when it is chunked or its Content-Length is not 0
-static bool http_receive_has_body (const HttpReceive *http_receive) {
+bool http_receive_has_body (const HttpReceive *http_receive) {
 
 	return http_receive->message.unbounded || (http_receive->message.length > 0);
 
 }
 
 // what an I/O thread never runs for the request of an event loop: a custom authentication
-// (a method of the application that can wait) and the search of a file in the static paths
+// or the key of a limiter (methods of the application that can wait) and the search of a file in the static paths
 static bool http_receive_authorize_is_deferred (const HttpReceive *http_receive) {
 
 	bool deferred = false;
@@ -2056,6 +2071,8 @@ static bool http_receive_authorize_is_deferred (const HttpReceive *http_receive)
 		deferred = endpoint ?
 			((endpoint->resolved.auth_type == HTTP_ROUTE_AUTH_TYPE_CUSTOM) && !endpoint->resolved.authentication_with_body) :
 			http_receive_is_static_file (http_receive, http_receive->request);
+
+		deferred = deferred || http_receive_limit_has_key (http_receive);
 	}
 
 	return deferred;
@@ -2454,6 +2471,13 @@ static void http_receive_handle_route (HttpReceive *http_receive) {
 		&& !http_receive_handle_authenticate (
 			http_receive->http_cerver, http_receive, &endpoint->resolved, http_receive->request
 		)
+	) {
+		return;
+	}
+
+	if (
+		endpoint->resolved.authentication_with_body
+		&& http_receive_limit_concurrent (http_receive)
 	) {
 		return;
 	}
@@ -2982,6 +3006,9 @@ void http_receive_close (
 	HttpReceive *http_receive, const bool rejected
 ) {
 
+	// a client that sees the end of its connection can use its place again
+	http_receive_limit_release (http_receive);
+
 	Connection *connection = http_receive->cr->connection;
 	const int sock_fd = connection->socket->sock_fd;
 
@@ -2998,7 +3025,7 @@ void http_receive_close (
 		struct timespec deadline;
 		socket_deadline_create (&deadline, HTTP_RECEIVE_DRAIN_TIMEOUT);
 
-		http_receive_drain (sock_fd, rejected ? &deadline : NULL);
+		http_receive_drain (sock_fd, (rejected && !http_receive->close_without_wait) ? &deadline : NULL);
 
 		connection_close (connection);
 	}

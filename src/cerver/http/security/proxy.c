@@ -10,6 +10,7 @@
 #include "cerver/network/network.h"
 
 #include "cerver/http/core/http.h"
+#include "cerver/http/core/internal.h"
 #include "cerver/http/headers/fields.h"
 #include "cerver/http/requests/request.h"
 #include "cerver/http/security/proxy.h"
@@ -92,7 +93,7 @@ static void http_proxy_address_unmap (int *family, unsigned char *address) {
 // parses an IPv4 or an IPv6 address of length bytes (it does not need a '\0')
 // the zone of a link local address (fe80::1%eth0) is not part of a network, it is ignored
 // returns true on success
-static bool http_proxy_address_parse (
+bool http_proxy_address_parse (
 	const char *ip, const size_t ip_length,
 	int *family, unsigned char *address
 ) {

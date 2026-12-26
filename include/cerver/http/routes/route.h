@@ -22,6 +22,7 @@
 extern "C" {
 #endif
 
+struct _HttpLimiter;
 struct _HttpRoute;
 struct _HttpReceive;
 
@@ -407,6 +408,20 @@ struct _HttpRoute {
 	 */
 	String *pool_name;
 
+	/**
+	 * @brief The limiter of the requests, NULL for none.
+	 *
+	 * @since 2.1b-40
+	 */
+	struct _HttpLimiter *limiter;
+
+	/**
+	 * @brief The requests have no limits, not even the ones of the cerver, like the ones of the admin routes.
+	 *
+	 * @since 2.1b-40
+	 */
+	bool limiter_exempt;
+
 };
 
 /** @brief A route of the first routes API, see struct _HttpRoute. */
@@ -558,6 +573,20 @@ CERVER_EXPORT void http_route_set_authentication_with_body (
  */
 CERVER_EXPORT void http_route_set_pool (
 	HttpRoute *route, const char *name
+);
+
+/**
+ * @brief Sets the limiter of a route of the first routes API.
+ *
+ * Its children do not inherit it.
+ *
+ * @param[in,out] route the route, NULL is ignored
+ * @param[in] limiter a limiter of the same cerver (http_cerver_limiter_create ()), NULL for none; the one of the
+ * cerver is also checked
+ * @since 2.1b-40
+ */
+CERVER_EXPORT void http_route_set_limiter (
+	HttpRoute *route, struct _HttpLimiter *limiter
 );
 
 /**
