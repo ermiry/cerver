@@ -2628,13 +2628,22 @@ static void http_connection_abandoned_answer (HttpConnection *connection, const 
 
 }
 
+// an answer that goes to the socket would be in the middle of the response of the request before this one: the one that
+// still waits to be sent, or the one that failed
+static bool http_connection_output_is_idle (const HttpConnection *connection) {
+
+	return !http_connection_output_is_pending (connection) && !http_connection_output_is_failed (connection)
+		&& !(connection->handle.operations & EVENT_OPERATION_SEND);
+
+}
+
 // the client of a connection with a socket is answered through it when nobody started to write its response,
 // and its socket is shut down either way
 static void http_connection_socket_abandon (
 	HttpConnection *connection, const CerverHttpStatus status, const bool claimed
 ) {
 
-	if (claimed) http_connection_abandoned_answer (connection, status);
+	if (claimed && http_connection_output_is_idle (connection)) http_connection_abandoned_answer (connection, status);
 
 	http_connection_abandoned_cut (connection, claimed);
 
@@ -5049,7 +5058,7 @@ static void http_connection_secure_abandon (
 	if (
 		claimed && !connection->secure.failed
 		&& tls_connection_established (connection->tls)
-		&& !(connection->handle.operations & EVENT_OPERATION_SEND)
+		&& http_connection_output_is_idle (connection)
 		&& !tls_connection_output_waiting (connection->tls)
 	) {
 		size_t length = 0;
