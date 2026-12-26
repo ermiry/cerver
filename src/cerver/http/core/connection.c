@@ -33,6 +33,7 @@
 #include "cerver/http/core/handler.h"
 #include "cerver/http/core/http.h"
 #include "cerver/http/core/internal.h"
+#include "cerver/http/core/limiters.h"
 #include "cerver/http/core/recycle.h"
 #include "cerver/http/core/secure.h"
 #include "cerver/http/http2/frame.h"
@@ -2053,6 +2054,9 @@ static void http_connection_answer_unavailable (HttpConnection *connection) {
 	CERVER_STATS_ADD (connection->loop->cerver->stats->total_rejected_connections, 1);
 
 	receive->receive_status = HTTP_RECEIVE_STATUS_REJECTED;
+
+	// its client can read the response while the connection lingers
+	http_receive_limit_release (receive);
 
 	if (!receive->responded) (void) http_response_send_unavailable (receive);
 

@@ -88,6 +88,13 @@ typedef enum HttpReceiveType {
 } HttpReceiveType;
 
 /**
+ * @brief The limiters of a request: the one of its cerver and the one of its endpoint.
+ *
+ * @since 3.0b-31
+ */
+#define HTTP_RECEIVE_LIMITERS					2
+
+/**
  * @brief How a request that matched a path of the routes tree is answered.
  */
 typedef enum HttpReceiveDispatch {
@@ -560,6 +567,13 @@ struct _HttpReceive {
 	 * @since 3.0b-13
 	 */
 	CerverHttpAuthenticationResponse authentication_response;
+
+	/**
+	 * @brief The limiters where the request has a place, NULL without one.
+	 *
+	 * @since 3.0b-31
+	 */
+	struct CerverHttpLimiter *limiters_taken[HTTP_RECEIVE_LIMITERS];
 
 	/**
 	 * @brief The body of the request of an event loop is saved to the disk (a multipart one): the loop reads its

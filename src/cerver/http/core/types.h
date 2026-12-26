@@ -362,6 +362,19 @@ struct _HttpCerver {
 	struct HttpPool *handlers_pool;
 
 	/**
+	 * @brief The limiters that were created (cerver_http_limiter_create ()).
+	 *
+	 * @since 3.0b-31
+	 */
+	DoubleList *limiters;
+	/**
+	 * @brief The limiter of every request, NULL without one.
+	 *
+	 * @since 3.0b-31
+	 */
+	struct CerverHttpLimiter *limiter;
+
+	/**
 	 * @brief The path of the health route (cerver_http_set_health_route ()), NULL without one.
 	 *
 	 * @since 3.0b-5

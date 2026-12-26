@@ -1043,6 +1043,9 @@ static void cerver_http_admin_endpoint_set_auth (
 		cerver_http_endpoint_set_auth (endpoint, HTTP_ROUTE_AUTH_TYPE_NONE);
 	}
 
+	// the metrics must be available when the clients are being limited
+	endpoint->settings.limiter_exempt = true;
+
 	// the cerver owns the admin custom data
 	cerver_http_endpoint_set_custom_data (
 		endpoint, http_cerver->admin_routes_custom_data, NULL

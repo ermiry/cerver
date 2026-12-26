@@ -43,6 +43,7 @@
 #include "cerver/http/core/http.h"
 #include "cerver/http/core/https.h"
 #include "cerver/http/core/internal.h"
+#include "cerver/http/core/limiters.h"
 #include "cerver/http/core/pairs.h"
 #include "cerver/http/core/public.h"
 #include "cerver/http/core/recycle.h"
@@ -239,6 +240,8 @@ static void http_receive_request_init (HttpReceive *http_receive) {
 
 	http_receive->authentication_deferred = false;
 	http_receive->authentication_verdict = HTTP_RECEIVE_VERDICT_NONE;
+
+	(void) memset (http_receive->limiters_taken, 0, sizeof (http_receive->limiters_taken));
 
 	http_receive->body_off_loop = false;
 
@@ -580,9 +583,19 @@ static void http_receive_uploads_release (HttpReceive *http_receive) {
 
 }
 
+// a request without limiters does not pay for them
+static inline bool http_receive_has_limiter (const HttpReceive *http_receive) {
+
+	return http_receive->http_cerver->limiter
+		|| (http_receive->endpoint && http_receive->endpoint->resolved.limiter);
+
+}
+
 // what a request leaves when it ends: its uploads, the place of its upgrade,
 // the request with its data, the stats of its uploads and the parser of its parts
 static void http_receive_request_end (HttpReceive *http_receive) {
+
+	http_receive_limit_release (http_receive);
 
 	http_receive_uploads_release (http_receive);
 
@@ -2058,6 +2071,9 @@ static int http_receive_headers_select (HttpReceive *http_receive, const CerverH
 		return http_receive_reject (http_receive, server_error, HTTP_RECEIVE_STATUS_PARSER_ERROR);
 	}
 
+	// before the authentication, so it also slows down the ones that guess a password
+	if (http_receive_has_limiter (http_receive) && http_receive_limit_rate (http_receive)) return 1;
+
 	const HttpEndpoint *endpoint = http_receive->endpoint;
 
 	if (http_receive->tunnel && http_receive_tunnel_rejected (http_receive)) return 1;
@@ -2182,7 +2198,17 @@ int http_receive_headers_authorize (HttpReceive *http_receive) {
 			return http_receive_authorize_stopped (http_receive);
 		}
 
+		// a request that is authenticated with its body has no place until then
+		if (
+			!endpoint->resolved.authentication_with_body
+			&& http_receive_has_limiter (http_receive) && http_receive_limit_concurrent (http_receive)
+		) {
+			return HTTP_RECEIVE_PARSER_STOP;
+		}
+
 		if (http_receive_handle_headers_web_socket (http_receive, parser)) {
+			http_receive_limit_release (http_receive);
+
 			return HTTP_RECEIVE_PARSER_STOP;
 		}
 
@@ -2200,6 +2226,10 @@ int http_receive_headers_authorize (HttpReceive *http_receive) {
 			if (!http_receive_handle_static_authenticate (http_receive, request)) {
 				return http_receive_authorize_stopped (http_receive);
 			}
+		}
+
+		if (http_receive_has_limiter (http_receive) && http_receive_limit_concurrent (http_receive)) {
+			return HTTP_RECEIVE_PARSER_STOP;
 		}
 
 		http_receive->body_handler = http_receive_handle_body_discard;
@@ -2621,6 +2651,13 @@ static void http_receive_handle_route (HttpReceive *http_receive) {
 		return;
 	}
 
+	if (
+		endpoint->resolved.authentication_with_body
+		&& http_receive_has_limiter (http_receive) && http_receive_limit_concurrent (http_receive)
+	) {
+		return;
+	}
+
 	http_receive_handle_match (http_receive, http_receive->request, endpoint);
 
 }
@@ -2903,6 +2940,8 @@ bool http_receive_dispatch_is_inline (const HttpReceive *http_receive) {
 static void http_receive_dispatch_answered (HttpReceive *http_receive) {
 
 	http_receive_handle_unanswered (http_receive);
+
+	http_receive_limit_release (http_receive);
 
 	// the client left while its response was sent; a rejected request is still one
 	if (http_receive->response_failed && (http_receive->receive_status != HTTP_RECEIVE_STATUS_REJECTED)) {

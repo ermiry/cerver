@@ -520,6 +520,12 @@ CERVER_HIDDEN HttpResponse *unsupported_media_type_error;
 CERVER_HIDDEN HttpResponse *uri_too_long_error;
 /** @internal @brief The 431 response. */
 CERVER_HIDDEN HttpResponse *header_fields_too_large_error;
+/** @internal @brief The 429 of a limiter, only used without memory for the one with its Retry-After. */
+CERVER_HIDDEN HttpResponse *too_many_requests_error;
+
+/** @internal @brief The 503 of a limiter, only used without memory for the one with its Retry-After. */
+CERVER_HIDDEN HttpResponse *service_unavailable_error;
+
 /** @internal @brief The 408 response. */
 CERVER_HIDDEN HttpResponse *request_timeout_error;
 /** @internal @brief The 405 response. */
@@ -623,6 +629,20 @@ CERVER_HIDDEN void cerver_http_static_path_delete (void *http_static_path_ptr);
  * @return the result of strcmp () of their paths
  */
 CERVER_HIDDEN int cerver_http_static_path_comparator (const void *a, const void *b);
+
+/**
+ * @internal
+ * @brief Parses an IPv4 or an IPv6 address; an IPv4 written as an IPv6 is an IPv4, and the zone is ignored.
+ *
+ * @param[in] ip the address, it does not need a '\0'
+ * @param[in] ip_length its length
+ * @param[out] family AF_INET or AF_INET6, it does not change on error
+ * @param[out] address the HTTP_PROXY_ADDRESS_SIZE bytes of the address
+ * @return true if the address is valid
+ */
+CERVER_HIDDEN bool cerver_http_proxy_address_parse (
+	const char *ip, const size_t ip_length, int *family, unsigned char *address
+);
 
 /**
  * @internal
