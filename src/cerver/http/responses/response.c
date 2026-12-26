@@ -102,6 +102,7 @@ static void http_response_init (HttpResponse *response) {
 	response->status = HTTP_STATUS_OK;
 
 	http_headers_init (&response->headers);
+	response->incomplete = false;
 
 	response->header = NULL;
 	response->header_len = 0;
@@ -136,6 +137,7 @@ void http_response_reset (HttpResponse *response) {
 	response->status = HTTP_STATUS_OK;
 
 	http_headers_reset (&response->headers);
+	response->incomplete = false;
 
 	http_response_header_release (response);
 
@@ -523,15 +525,35 @@ u8 http_response_add_custom_header (
 
 }
 
+// a response without one of the headers that describe its body is never sent: its client would read it wrong
+static u8 http_response_body_header_set (
+	HttpResponse *response, const CerverHttpHeader type,
+	const char *value, const size_t value_length
+) {
+
+	const u8 retval = http_response_header_set_value (response, type, value, value_length);
+
+	if (retval) {
+		response->incomplete = true;
+
+		http_response_headers_changed (response);
+	}
+
+	return retval;
+
+}
+
 // adds a "Content-Type" header to the response
 // returns 0 on success, 1 on error
 u8 http_response_add_content_type_header (
 	HttpResponse *response, const CerverHttpContentType type
 ) {
 
-	return http_response_header_set (
-		response, HTTP_HEADER_CONTENT_TYPE, cerver_http_content_type_mime (type)
-	);
+	const char *mime = cerver_http_content_type_mime (type);
+
+	return response ? http_response_body_header_set (
+		response, HTTP_HEADER_CONTENT_TYPE, mime, strlen (mime)
+	) : 1;
 
 }
 
@@ -557,9 +579,9 @@ u8 http_response_add_content_length_header (
 
 	if (response) {
 		char value[HTTP_RESPONSE_CONTENT_LENGTH_SIZE];
-		(void) http_response_content_length_value (length, value);
+		const size_t value_length = http_response_content_length_value (length, value);
 
-		retval = http_response_header_set (response, HTTP_HEADER_CONTENT_LENGTH, value);
+		retval = http_response_body_header_set (response, HTTP_HEADER_CONTENT_LENGTH, value, value_length);
 	}
 
 	return retval;
@@ -892,6 +914,9 @@ static void http_response_header_write (
 // the headers of a cerver are not in it: the cerver of the request that sends the response adds them
 void http_response_compile_header (HttpResponse *response) {
 
+	// a response is not sent without the headers that describe its body
+	if (!response || response->incomplete) return;
+
 	char main_header[HTTP_RESPONSE_MAIN_HEADER_SIZE];
 	const size_t main_length = http_response_main_header (response->status, main_header);
 
@@ -921,15 +946,15 @@ static void http_response_json_header (HttpResponse *response) {
 
 	const char *type = cerver_http_content_type_mime (HTTP_CONTENT_TYPE_JSON);
 
-	(void) http_headers_set (
-		&response->headers, HTTP_HEADER_CONTENT_TYPE, type, strlen (type)
+	(void) http_response_body_header_set (
+		response, HTTP_HEADER_CONTENT_TYPE, type, strlen (type)
 	);
 
 	char length[HTTP_RESPONSE_CONTENT_LENGTH_SIZE];
 	const size_t length_length = http_response_content_length_value (response->data_len, length);
 
-	(void) http_headers_set (
-		&response->headers, HTTP_HEADER_CONTENT_LENGTH, length, length_length
+	(void) http_response_body_header_set (
+		response, HTTP_HEADER_CONTENT_LENGTH, length, length_length
 	);
 
 	http_response_compile_header (response);
@@ -954,13 +979,15 @@ u8 http_response_compile (HttpResponse *response) {
 			response->res_len = 0;
 		}
 
+		// a response is never sent with only its data
+		if (!response->header) return retval;
+
 		response->res_len = response->header_len + response->data_len;
 		response->res = malloc (response->res_len);
 		if (response->res) {
 			char *end = (char *) response->res;
 
-			// a response without its header yet has only its data (memcpy () does not take a NULL source)
-			if (response->header) (void) memcpy (end, response->header, response->header_len);
+			(void) memcpy (end, response->header, response->header_len);
 
 			if (response->data) {
 				end += response->header_len;
@@ -2747,7 +2774,12 @@ u8 http_response_send_message (
 
 	u8 retval = 1;
 
-	if (
+	// the request is still not answered, so the client gets a 500
+	if (!header) {
+		cerver_log_error ("http_response_send () - The response does not have a header");
+	}
+
+	else if (
 		!(options & HTTP_RESPONSE_SEND_OPTION_STREAM)
 		&& (http_receive->stream.state != HTTP_STREAM_STATE_NONE)
 	) {

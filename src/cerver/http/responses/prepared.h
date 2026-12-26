@@ -183,6 +183,12 @@ struct _HttpResponse {
 	bool header_is_raw;
 
 	/**
+	 * @brief A header that describes the body could not be added: the response is not compiled, so it is never sent
+	 * without it.
+	 */
+	bool incomplete;
+
+	/**
 	 * @brief Where the header is written when it fits, then #header points to it, so a response without custom
 	 * headers does not allocate it.
 	 */
@@ -660,7 +666,7 @@ CERVER_PRIVATE HttpResponse *http_response_create (
  * @brief Compiles the status and the headers of a response into its header, as HTTP/1.1 sends them, with the
  * default headers of the HTTP cerver that the response does not have.
  *
- * @param[in,out] response the response, it must not be NULL
+ * @param[in,out] response the response, a NULL one does nothing
  * @note For the internal methods of cerver.
  */
 CERVER_PRIVATE void http_response_compile_header (
@@ -673,7 +679,8 @@ CERVER_PRIVATE void http_response_compile_header (
  *
  * @param[in,out] response the response
  * @retval 0 the response was compiled
- * @retval 1 a NULL response or the buffer could not be allocated
+ * @retval 1 a NULL response, one whose headers of its body could not be added, or its header or the buffer could not be
+ * allocated: a response without its header is not compiled with only its body
  * @note For the internal methods of cerver.
  */
 CERVER_PRIVATE u8 http_response_compile (
