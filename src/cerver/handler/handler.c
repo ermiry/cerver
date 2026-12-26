@@ -2014,6 +2014,24 @@ static void cerver_receive_carried (CerverReceive *cr) {
 
 }
 
+// only with TLS: a connection that authenticated is given to the thread that reads it from then on once the on
+// hold thread is done with the buffer where its auth packet came, and with its receive handle: what came behind
+// that packet was kept for its new thread, that also reads what its session still has; a connection that ended
+// meanwhile gives back the place that it had in the poll
+static void cerver_receive_handoff (CerverReceive *cr) {
+
+	cr->handoff = false;
+
+	if (cr->socket->sock_fd > -1) {
+		auth_connection_handoff (cr->cerver, cr->client, cr->connection);
+	}
+
+	else if (cr->cerver->handler_type == CERVER_HANDLER_TYPE_POLL) {
+		cerver_poll_release (cr->cerver);
+	}
+
+}
+
 // what a read of the socket of a receive gave: its bytes are handled, and a socket that ended or failed is removed
 static inline void cerver_receive_internal_handle (
 	CerverReceive *cr, const ssize_t rc,
@@ -2109,6 +2127,12 @@ void cerver_receive_internal (
 		readable = (rc > 0) || ((rc < 0) && cerver_receive_should_retry (errno));
 
 		cerver_receive_internal_handle (cr, rc, packet_buffer, packet_buffer_size);
+
+		// the connection authenticated in this buffer: this thread read the last of it
+		if (secure && cr->handoff) {
+			cerver_receive_handoff (cr);
+			break;
+		}
 	} while (secure && readable && cerver_receive_pending (cr, reader, &rounds));
 
 }
