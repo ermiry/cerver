@@ -179,6 +179,19 @@ CERVER_PRIVATE u8 http_headers_set (
 );
 
 /**
+ * @brief Logs why a header was not added to a list: its name, its value or the room that the list has.
+ *
+ * @param[in] headers the list, it must not be NULL
+ * @param[in] name the name of the header, it must not be NULL
+ * @param[in] value the value, it must not be NULL
+ * @param[in] value_length its length
+ */
+CERVER_PRIVATE void http_headers_log_rejected (
+	const HttpHeaders *headers, const char *name,
+	const char *value, const size_t value_length
+);
+
+/**
  * @brief Works like http_headers_set () with any name.
  *
  * @param[in,out] headers the list

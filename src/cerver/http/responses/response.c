@@ -241,6 +241,33 @@ static void http_response_headers_changed (HttpResponse *response) {
 
 }
 
+// the header that was compiled before a change is not the one of the response; a header that was not added is logged,
+// and the response keeps the ones that it had
+// returns 0 on success, 1 on error
+static u8 http_response_header_changed (
+	HttpResponse *response, const u8 result,
+	const char *name, const char *value, const size_t value_length
+) {
+
+	if (result) http_headers_log_rejected (&response->headers, name, value, value_length);
+	else http_response_headers_changed (response);
+
+	return result;
+
+}
+
+static u8 http_response_header_set_value (
+	HttpResponse *response, const CerverHttpHeader type,
+	const char *value, const size_t value_length
+) {
+
+	return http_response_header_changed (
+		response, http_headers_set (&response->headers, type, value, value_length),
+		cerver_http_header_to_string (type), value, value_length
+	);
+
+}
+
 u8 http_response_header_set (
 	HttpResponse *response, const CerverHttpHeader type, const char *value
 ) {
@@ -248,9 +275,7 @@ u8 http_response_header_set (
 	u8 retval = 1;
 
 	if (response && value) {
-		retval = http_headers_set (&response->headers, type, value, strlen (value));
-
-		if (!retval) http_response_headers_changed (response);
+		retval = http_response_header_set_value (response, type, value, strlen (value));
 	}
 
 	return retval;
@@ -264,9 +289,12 @@ u8 http_response_header_add (
 	u8 retval = 1;
 
 	if (response && value) {
-		retval = http_headers_add (&response->headers, type, value, strlen (value));
+		const size_t value_length = strlen (value);
 
-		if (!retval) http_response_headers_changed (response);
+		retval = http_response_header_changed (
+			response, http_headers_add (&response->headers, type, value, value_length),
+			cerver_http_header_to_string (type), value, value_length
+		);
 	}
 
 	return retval;
@@ -327,11 +355,12 @@ u8 http_response_header_set_with_name (
 	u8 retval = 1;
 
 	if (response && name && value) {
-		retval = http_headers_set_with_name (
-			&response->headers, name, strlen (name), value, strlen (value)
-		);
+		const size_t value_length = strlen (value);
 
-		if (!retval) http_response_headers_changed (response);
+		retval = http_response_header_changed (
+			response, http_headers_set_with_name (&response->headers, name, strlen (name), value, value_length),
+			name, value, value_length
+		);
 	}
 
 	return retval;
@@ -345,11 +374,12 @@ u8 http_response_header_add_with_name (
 	u8 retval = 1;
 
 	if (response && name && value) {
-		retval = http_headers_add_with_name (
-			&response->headers, name, strlen (name), value, strlen (value)
-		);
+		const size_t value_length = strlen (value);
 
-		if (!retval) http_response_headers_changed (response);
+		retval = http_response_header_changed (
+			response, http_headers_add_with_name (&response->headers, name, strlen (name), value, value_length),
+			name, value, value_length
+		);
 	}
 
 	return retval;

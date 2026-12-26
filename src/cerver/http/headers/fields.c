@@ -12,6 +12,8 @@
 #include "cerver/http/headers/fields.h"
 #include "cerver/http/headers/internal.h"
 
+#include "cerver/utils/log.h"
+
 #pragma region list
 
 static const char http_headers_value_separator[] = { ": " };
@@ -427,6 +429,28 @@ static u8 http_headers_replace (
 	}
 
 	return retval;
+
+}
+
+void http_headers_log_rejected (
+	const HttpHeaders *headers, const char *name,
+	const char *value, const size_t value_length
+) {
+
+	if (!http_header_name_is_valid (name, strlen (name))) {
+		cerver_log_warning ("A header was not added, its name is not valid");
+	}
+
+	else if (!http_header_value_is_valid (value, value_length)) {
+		cerver_log_warning ("The %s header was not added, its value has a CR, a LF or a NUL", name);
+	}
+
+	else {
+		cerver_log_warning (
+			"The %s header was not added, its value has %zu bytes and the %u headers have %zu of %d",
+			name, value_length, headers->count, headers->length, HTTP_HEADERS_BUFFER_MAX
+		);
+	}
 
 }
 
