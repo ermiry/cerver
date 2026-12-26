@@ -78,6 +78,9 @@ struct _TlsConnection;
 /** @internal @brief The first millisecond of a loop that can be a deadline: 0 is the one of no deadline. */
 #define HTTP_CONNECTION_DEADLINE_FIRST				1
 
+/** @internal @brief The milliseconds until a deferred response that expired before its handler left it is looked at again. */
+#define HTTP_CONNECTION_DEFERRED_RETRY				1
+
 /** @internal @brief The most bytes of a file that the loop gives to the socket of a connection each time. */
 #define HTTP_CONNECTION_FILE_CHUNK					(1 << 20)
 

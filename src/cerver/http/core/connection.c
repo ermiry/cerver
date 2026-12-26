@@ -2602,6 +2602,22 @@ bool http_connection_abandon (HttpConnection *connection) {
 
 }
 
+// the thread of the handler told the loop about its request, and has not left it yet: it is about to
+static bool http_connection_deferred_is_leaving (const HttpConnection *connection) {
+
+	return __atomic_load_n (&connection->deferred, __ATOMIC_SEQ_CST) == HTTP_CONNECTION_DEFERRED_ASKED;
+
+}
+
+// only a request that waits can be given up: the loop looks at it again after its thread left it
+static void http_connection_deferred_retry (HttpConnection *connection) {
+
+	connection->deferred_deadline = connection->loop->now + HTTP_CONNECTION_DEFERRED_RETRY;
+
+	http_connection_deadline_set (connection, connection->deferred_deadline);
+
+}
+
 // a deferred response that was not completed before the deadline of its request: its client is answered when
 // nobody started to write its response, and it is cut either way
 static void http_connection_deferred_expired (HttpConnection *connection) {
@@ -2635,8 +2651,14 @@ static void http_connection_dispatched_expired (HttpConnection *connection) {
 
 	const u64 deferred = connection->deferred_deadline;
 
-	if (deferred && (connection->loop->now >= deferred)) http_connection_deferred_expired (connection);
-	else http_connection_output_expired (connection);
+	if (deferred && (connection->loop->now >= deferred)) {
+		if (http_connection_deferred_is_leaving (connection)) http_connection_deferred_retry (connection);
+		else http_connection_deferred_expired (connection);
+	}
+
+	else {
+		http_connection_output_expired (connection);
+	}
 
 }
 
