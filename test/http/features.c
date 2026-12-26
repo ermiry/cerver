@@ -238,6 +238,36 @@ static void features_long_headers_handler (CerverHttpContext *context) {
 
 }
 
+// GET /features/named, the headers that cerver does not know and the ones that only cerver sets
+static void features_named_handler (CerverHttpContext *context) {
+
+	static const char *added[][2] = {
+		{ "X-Accel-Buffering", "no" }, { "x-cerver-first", "1" }, { "X-Cerver-First", "2" }
+	};
+
+	for (size_t idx = 0; idx < (sizeof (added) / sizeof (added[0])); idx++) {
+		test_check_unsigned_eq (
+			cerver_http_response_add_header_with_name (context, added[idx][0], added[idx][1]), 0, NULL
+		);
+	}
+
+	static const char *rejected[][2] = {
+		{ "Content-Length", "1" }, { "content-length", "1" }, { "CONNECTION", "keep-alive" },
+		{ "Transfer-Encoding", "chunked" }, { "transfer-encoding", "chunked" },
+		{ "", "value" }, { "X Space", "value" }, { "X-Colon:", "value" }, { "X-Line\r\nX-Other", "value" },
+		{ "X-Value", "one\r\nX-Other: two" }, { "X-Value", "one\ntwo" }
+	};
+
+	for (size_t idx = 0; idx < (sizeof (rejected) / sizeof (rejected[0])); idx++) {
+		test_check_unsigned_eq (
+			cerver_http_response_add_header_with_name (context, rejected[idx][0], rejected[idx][1]), 1, rejected[idx][0]
+		);
+	}
+
+	(void) cerver_http_response_send (context, "named", 5);
+
+}
+
 // POST /features/echo, the body is sent back as it was received
 static void features_echo_handler (CerverHttpContext *context) {
 
@@ -432,6 +462,7 @@ static void features_routes (CerverHttp *http_cerver) {
 	test_check_ptr (cerver_http_group_get (features, "image", features_image_handler));
 	test_check_ptr (cerver_http_group_get (features, "stream", features_stream_handler));
 	test_check_ptr (cerver_http_group_get (features, "stream/ended", features_stream_ended_handler));
+	test_check_ptr (cerver_http_group_get (features, "named", features_named_handler));
 	test_check_ptr (cerver_http_group_get (features, "headers/long", features_long_headers_handler));
 	test_check_ptr (cerver_http_group_post (features, "echo", features_echo_handler));
 	test_check_ptr (cerver_http_group_get (features, "client", features_client_handler));
@@ -1087,6 +1118,21 @@ static void test_features_compression (void) {
 
 }
 
+static void test_features_named_headers (void) {
+
+	FeaturesResponse response;
+
+	features_get ("/features/named", NULL, &response);
+	features_expect_status (&response, "HTTP/1.1 200");
+	features_expect_header (&response, "X-Accel-Buffering", "no");
+	test_check_ptr (strstr (response.raw, "x-cerver-first: 1\r\nX-Cerver-First: 2\r\n"));
+	features_expect_header (&response, "Content-Length", "5");
+	test_check_null_ptr (strstr (response.raw, "X-Other"));
+	features_expect_no_header (&response, "Transfer-Encoding");
+	test_check_str_eq (response.body, "named", NULL);
+
+}
+
 // the limit of the headers of a response is the one of its cerver, also in the header that it adds to all of them
 static void test_features_long_headers (void) {
 
@@ -1579,6 +1625,7 @@ static void features_tests (void) {
 	test_features_compression ();
 	test_features_filtered ();
 	test_features_stream ();
+	test_features_named_headers ();
 	test_features_long_headers ();
 	test_features_chunked_body ();
 	test_features_metrics ();
