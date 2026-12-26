@@ -323,6 +323,7 @@ static TunnelServer *tunnel_server_start_with (void (*routes) (CerverHttp *http_
 
 	cerver_set_events_backend (server->cerver, test_events_backend ());
 	cerver_set_reusable_address_flags (server->cerver, true);
+	test_check_unsigned_eq (cerver_set_bind_address (server->cerver, test_address ()), 0, NULL);
 	cerver_set_thpool_n_threads (server->cerver, TUNNEL_TEST_THREADS);
 	cerver_set_thpool_queue_size (server->cerver, TUNNEL_TEST_QUEUE_SIZE);
 	cerver_set_drain_timeout (server->cerver, TUNNEL_TEST_DRAIN_TIMEOUT);

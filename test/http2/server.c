@@ -920,6 +920,7 @@ static ServerTest *server_test_start_with (const Http2Settings *settings, const 
 
 	cerver_set_events_backend (cerver, test_events_backend ());
 	cerver_set_reusable_address_flags (cerver, true);
+	test_check_unsigned_eq (cerver_set_bind_address (cerver, test_address ()), 0, NULL);
 
 	if (server_test_io_threads) cerver_set_io_threads (cerver, server_test_io_threads);
 	server_test_io_threads = 0;
