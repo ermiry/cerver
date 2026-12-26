@@ -1110,7 +1110,7 @@ String *cerver_http_metrics_generate (const HttpCerver *http_cerver) {
 
 			http_metrics_pools (metrics, http_cerver);
 
-			if (http_cerver->cerver && http_cerver->cerver->event_loops) {
+			if (http_cerver->cerver && __atomic_load_n (&http_cerver->cerver->event_loops, __ATOMIC_SEQ_CST)) {
 				http_metrics_connections (metrics, http_cerver);
 			}
 

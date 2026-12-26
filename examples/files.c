@@ -18,6 +18,9 @@
 
 #include <app/events.h>
 
+// the bytes per second that a client has to keep when it sends a file
+#define UPLOADS_MIN_RATE		2048
+
 typedef enum AppRequest {
 
 	TEST_MSG		= 0
@@ -253,6 +256,9 @@ int main (void) {
 
 		file_cerver_add_path (file_cerver, "./data");
 		file_cerver_set_uploads_path (file_cerver, "./uploads");
+
+		// the connection of a client that sends its file slower than this is ended
+		file_cerver_set_min_receive_rate (file_cerver, UPLOADS_MIN_RATE);
 
 		app_cerver_events_register (my_cerver);
 

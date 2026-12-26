@@ -72,6 +72,9 @@ static ssize_t http2_client_receive (const Http2TestClient *client, u8 *buffer, 
 
 }
 
+static bool http2_client_take (Http2TestClient *client, Http2TestFrame *frame);
+static bool http2_client_handles (Http2TestClient *client, const Http2TestFrame *frame);
+
 // true once the server of the thread of the test sent something
 static bool http2_client_step (const Http2TestClient *client) {
 
@@ -309,23 +312,34 @@ static size_t http2_client_data_fits (Http2TestClient *client, const u32 stream_
 
 }
 
-// the windows are closed: only the updates of the server open them, nothing else arrives while the request is sent
+// the windows are closed: only the updates of the server open them, nothing else arrives while the request is sent.
+// It goes on as soon as they are open
 static void http2_client_wait_window (Http2TestClient *client, const u32 stream_id) {
 
 	const double deadline = test_wait_now () + ((double) HTTP2_TEST_CLIENT_TIMEOUT / HTTP2_TEST_CLIENT_MILLISECONDS_PER_SECOND);
 
 	while (!http2_client_data_fits (client, stream_id, 1) && (test_wait_now () < deadline)) {
 		Http2TestFrame frame;
-		if (http2_client_next (client, &frame, HTTP2_TEST_CLIENT_QUIET)) {
-			where;
-			(void) fprintf (
-				stderr, "frame %s of stream %u while the client sends\n",
-				http2_frame_type_to_string (frame.header.type), frame.header.stream_id
-			);
-			exit (1);
+		(void) memset (&frame, 0, sizeof (Http2TestFrame));
+
+		if (http2_client_take (client, &frame)) {
+			if (!http2_client_handles (client, &frame)) {
+				where;
+				(void) fprintf (
+					stderr, "frame %s of stream %u while the client sends\n",
+					http2_frame_type_to_string (frame.header.type), frame.header.stream_id
+				);
+				exit (1);
+			}
+
+			http2_client_frame_delete (&frame);
 		}
 
-		test_check_false (client->closed);
+		else {
+			test_check_false (client->closed);
+
+			http2_client_read_once (client, HTTP2_TEST_CLIENT_QUIET);
+		}
 	}
 
 	test_check (http2_client_data_fits (client, stream_id, 1) > 0, "the server never opened its windows");

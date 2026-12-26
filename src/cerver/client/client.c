@@ -30,6 +30,7 @@
 #include "cerver/handler/internal.h"
 #include "cerver/handler/receive.h"
 #include "cerver/network/network.h"
+#include "cerver/network/internal.h"
 #include "cerver/network/udp.h"
 #include "cerver/packets/packets.h"
 
@@ -642,36 +643,68 @@ int client_comparator_client_id (
 
 }
 
+bool client_session_id_is (Client *client, const char *session_id) {
+
+	(void) pthread_mutex_lock (&client->session_lock);
+	const bool same = client->session_id && !strcmp (client->session_id->str, session_id);
+	(void) pthread_mutex_unlock (&client->session_lock);
+
+	return same;
+
+}
+
 // compare clients based on their session ids
 int client_comparator_session_id (
 	const void *a, const void *b
 ) {
 
-	if (a && b) return str_compare (
-		((Client *) a)->session_id, ((Client *) b)->session_id
-	);
+	int result = 0;
+	if (a && b && (a != b)) {
+		// always in the same order, so two threads that compare them do not wait for each other
+		pthread_mutex_t *first = &((Client *) a)->session_lock;
+		pthread_mutex_t *second = &((Client *) b)->session_lock;
+		if ((uintptr_t) first > (uintptr_t) second) {
+			first = &((Client *) b)->session_lock;
+			second = &((Client *) a)->session_lock;
+		}
 
-	if (a && !b) return -1;
-	if (!a && b) return 1;
+		(void) pthread_mutex_lock (first);
+		(void) pthread_mutex_lock (second);
 
-	return 0;
+		result = str_compare (((Client *) a)->session_id, ((Client *) b)->session_id);
+
+		(void) pthread_mutex_unlock (second);
+		(void) pthread_mutex_unlock (first);
+	}
+
+	else if (a && !b) result = -1;
+	else if (!a && b) result = 1;
+
+	return result;
 
 }
 
-// a connection with an update thread is ended by it,
+// a connection with an update thread, or that a cerver receives from, is ended by its thread,
 // so its socket is never closed while the thread uses it
 // any other connection is closed now
 static void client_connections_close (Client *client) {
 
 	if (client->lock) (void) pthread_mutex_lock (client->lock);
 
+	// the threads of a cerver change the list with its mutex
+	(void) pthread_mutex_lock (client->connections->mutex);
+
 	for (ListElement *le = dlist_start (client->connections); le; le = le->next) {
 		Connection *connection = (Connection *) le->data;
 
-		if (!client_connection_end_request (connection)) connection_close (connection);
+		if (connection_is_received (connection)) (void) connection_drop_request (connection);
+		else if (!client_connection_end_request (connection)) connection_close (connection);
 	}
 
 	if (client->lock) (void) pthread_mutex_unlock (client->lock);
+
+	// from here the thread that receives from the last connection can delete the client
+	(void) pthread_mutex_unlock (client->connections->mutex);
 
 }
 
@@ -725,11 +758,18 @@ static bool client_is_received (Client *client) {
 void client_drop (Cerver *cerver, Client *client) {
 
 	if (cerver && client) {
+		// the receive loop removes its peers, and the last one deletes the client
+		if (udp_client_drop (cerver, client)) return;
+
 		// the threads that receive from its connections remove them, and the last one deletes the client
 		if (client_is_received (client) || client_is_starting (client)) {
 			(void) client_disconnect_request (cerver, client, NULL);
 			return;
 		}
+
+		// nobody receives from it, so its player leaves its lobby here, and it does not get another one
+		client_set_dropped (client);
+		game_client_end (cerver, client);
 
 		client_unregister_from_cerver (cerver, client);
 		client_delete (client);
@@ -778,7 +818,7 @@ static bool client_connection_is_ending (Connection *connection) {
 // returns 0 on success, 1 when the client does not have it, it is ending or its thread still uses it
 static u8 client_connection_take_out (Client *client, Connection *connection, const bool owner) {
 
-	// the action of an event waits for the threads that send to the lobby of the client
+	// the threads that send to the lobby of the client take its connections with this lock
 	Cerver *cerver = client_start_cerver (client);
 	if (cerver) game_cerver_lock (cerver);
 
@@ -873,8 +913,11 @@ u8 client_connection_drop (
 	u8 retval = 1;
 
 	if (cerver && client && connection) {
-		retval = client_connection_drop_request (client, connection) ?
-			0 : client_connection_drop_received (cerver, client, connection);
+		// the receive loop of an UDP cerver or the thread that receives from it removes it
+		const bool requested = udp_connection_drop (cerver, client, connection)
+			|| client_connection_drop_request (client, connection);
+
+		retval = requested ? 0 : client_connection_drop_received (cerver, client, connection);
 	}
 
 	return retval;

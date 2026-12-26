@@ -2,13 +2,19 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
+
+#include <pthread.h>
 
 #include <cerver/core/cerver.h>
 #include <cerver/core/end.h>
+#include <cerver/core/start.h>
 #include <cerver/events/events.h>
 
 #include "cerver/events/backend.h"
+#include "cerver/events/internal.h"
 
+#include "../handler.h"
 #include "../test.h"
 #include "events.h"
 
@@ -22,6 +28,12 @@
 
 // the I/O threads that a test sets
 #define SETTINGS_TEST_IO_THREADS			4
+
+// the seconds that a cerver has to start
+#define SETTINGS_TEST_START_SECONDS			8
+
+// the nanoseconds between two reads of what another thread changes
+#define SETTINGS_TEST_INTERVAL				100000
 
 static const char *settings_test_name = { "events-settings" };
 
@@ -145,6 +157,50 @@ static void test_settings_backend_create (void) {
 
 }
 
+static void *settings_test_start (void *cerver_ptr) {
+
+	test_check_start (cerver_start ((Cerver *) cerver_ptr));
+
+	return NULL;
+
+}
+
+// any thread can ask for the backend and the counters of a cerver while another one starts it: TSan reports the
+// loops that are read without an atomic
+static void test_settings_started (void) {
+
+	Cerver *cerver = settings_test_cerver ();
+	cerver_set_events_backend (cerver, CERVER_EVENTS_BACKEND_EPOLL);
+	cerver_set_reusable_address_flags (cerver, true);
+
+	pthread_t thread;
+	test_check_int_eq (pthread_create (&thread, NULL, settings_test_start, cerver), 0, NULL);
+
+	const double deadline = test_wait_now () + (double) (SETTINGS_TEST_START_SECONDS * test_time_scale ());
+	const struct timespec interval = { 0, SETTINGS_TEST_INTERVAL };
+	while (!__atomic_load_n (&cerver->event_loops, __ATOMIC_SEQ_CST) && (test_wait_now () < deadline)) {
+		test_check_int_eq ((int) cerver_get_events_backend (cerver), (int) CERVER_EVENTS_BACKEND_EPOLL, NULL);
+
+		test_check_unsigned_eq (event_loop_group_connections (cerver), 0, NULL);
+		test_check_unsigned_eq (event_loop_group_parked (cerver), 0, NULL);
+		test_check_unsigned_eq (event_loop_group_lane_parked (cerver, 0), 0, NULL);
+		test_check_unsigned_eq (event_loop_group_deferred (cerver), 0, NULL);
+		test_check_unsigned_eq (event_loop_group_idle (cerver), 0, NULL);
+		test_check_unsigned_eq (event_loop_group_accepted (cerver), 0, NULL);
+		test_check_unsigned_eq (event_loop_group_ended (cerver), 0, NULL);
+
+		// valgrind runs one thread at a time: the one that starts the cerver needs its turns
+		(void) nanosleep (&interval, NULL);
+	}
+
+	test_check_ptr (__atomic_load_n (&cerver->event_loops, __ATOMIC_SEQ_CST));
+
+	test_check_unsigned_eq (cerver_shutdown (cerver), 0, NULL);
+	(void) pthread_join (thread, NULL);
+	test_check_unsigned_eq (cerver_teardown (cerver), 0, NULL);
+
+}
+
 void events_tests_settings (void) {
 
 	(void) printf ("\nTesting SETTINGS...\n");
@@ -153,6 +209,7 @@ void events_tests_settings (void) {
 	test_run (test_settings_backend);
 	test_run (test_settings_io_threads);
 	test_run (test_settings_backend_create);
+	test_run (test_settings_started);
 
 	(void) printf ("Done!\n");
 

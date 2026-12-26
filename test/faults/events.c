@@ -4,7 +4,10 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include <arpa/inet.h>
 #include <dirent.h>
+#include <netinet/in.h>
+#include <poll.h>
 #include <pthread.h>
 #include <sys/socket.h>
 #include <sys/syscall.h>
@@ -21,6 +24,13 @@
 
 #include "cerver/events/backend.h"
 #include "cerver/events/internal.h"
+
+#include <cerver/http/core/context.h>
+#include <cerver/http/core/http.h>
+#include <cerver/http/core/limits.h>
+#include <cerver/http/core/pool.h>
+#include <cerver/http/core/routes.h>
+#include <cerver/http/routes/tree.h>
 
 #include "../handler.h"
 #include "../test.h"
@@ -54,6 +64,20 @@
 
 // the seconds that a start that must fail is given to return
 #define EVENTS_FAULTS_START_SECONDS			4
+
+// the cerver of a deferred response that expires: its request timeout, in seconds, and the milliseconds that its
+// handler runs, more than that
+#define EVENTS_FAULTS_DEFERRED_PORT			7020
+#define EVENTS_FAULTS_DEFERRED_TIMEOUT		1
+#define EVENTS_FAULTS_DEFERRED_LATE			1100
+// what a thread is held after it told the loop that its request waits, and before the request does
+#define EVENTS_FAULTS_DEFERRED_HELD			200
+// the bytes of the write () that wakes up a loop
+#define EVENTS_FAULTS_WAKE_SIZE				8
+// the seconds that the client waits for its response
+#define EVENTS_FAULTS_DEFERRED_SECONDS		4
+#define EVENTS_FAULTS_DEFERRED_RETRIES		1024
+#define EVENTS_FAULTS_DEFERRED_PAUSE		4
 
 // a cerver that is started in a thread of its own, and what its start returned
 typedef struct EventsFaultsStart {
@@ -376,12 +400,105 @@ static void test_faults_events_any_port (void) {
 
 }
 
+static CerverHttpContext *events_faults_deferred_context = NULL;
+
+// the time of its request ended when it defers its response, and its thread is held right after it told the loop
+static void events_faults_deferred_handler (CerverHttpContext *context) {
+
+	(void) poll (NULL, 0, EVENTS_FAULTS_DEFERRED_LATE);
+
+	if (!cerver_http_context_defer (context)) {
+		__atomic_store_n (&events_faults_deferred_context, context, __ATOMIC_SEQ_CST);
+
+		faults_pause_write (EVENTS_FAULTS_WAKE_SIZE, EVENTS_FAULTS_DEFERRED_HELD);
+	}
+
+}
+
+static int events_faults_connect (const u16 port) {
+
+	struct sockaddr_in address;
+	(void) memset (&address, 0, sizeof (struct sockaddr_in));
+	address.sin_family = AF_INET;
+	address.sin_port = htons (port);
+	address.sin_addr.s_addr = htonl (INADDR_LOOPBACK);
+
+	int fd = -1;
+	for (unsigned int idx = 0; (fd < 0) && (idx < EVENTS_FAULTS_DEFERRED_RETRIES); idx++) {
+		fd = socket (AF_INET, SOCK_STREAM, 0);
+		test_check (fd >= 0, "socket () failed");
+
+		if (connect (fd, (const struct sockaddr *) &address, sizeof (struct sockaddr_in))) {
+			(void) close (fd);
+			fd = -1;
+
+			(void) poll (NULL, 0, EVENTS_FAULTS_DEFERRED_PAUSE);
+		}
+	}
+
+	test_check (fd >= 0, "the cerver did not listen");
+
+	return fd;
+
+}
+
+// a deferred response expires while the thread of its handler has not left its request yet: the loop looks at it
+// again, so its client is answered and it does not wait forever
+static void test_faults_events_deferred_expired (void) {
+
+	Cerver *cerver = cerver_create_web (
+		EVENTS_FAULTS_CERVER_NAME, EVENTS_FAULTS_DEFERRED_PORT, CERVER_DEFAULT_CONNECTION_QUEUE
+	);
+	test_check_ptr (cerver);
+
+	cerver_set_events_backend (cerver, test_events_backend ());
+	cerver_set_reusable_address_flags (cerver, true);
+
+	CerverHttp *http_cerver = cerver_http_get (cerver);
+	cerver_http_set_request_timeout (http_cerver, EVENTS_FAULTS_DEFERRED_TIMEOUT);
+	test_check_unsigned_eq (cerver_http_set_handlers_pool (http_cerver, HTTP_POOL_DEFAULT_NAME), 0, NULL);
+
+	CerverHttpGroup *group = cerver_http_group_create (http_cerver, "/");
+	test_check_ptr (cerver_http_group_get (group, "deferred", events_faults_deferred_handler));
+
+	EventsFaultsStart start = { cerver, 0 };
+	pthread_t thread;
+	test_check_int_eq (pthread_create (&thread, NULL, events_faults_start_thread, &start), 0, NULL);
+
+	const int fd = events_faults_connect (EVENTS_FAULTS_DEFERRED_PORT);
+
+	static const char request[] = { "GET /deferred HTTP/1.1\r\nHost: localhost\r\n\r\n" };
+	test_check (send (fd, request, sizeof (request) - 1, MSG_NOSIGNAL) == (ssize_t) (sizeof (request) - 1), NULL);
+
+	struct pollfd client = { fd, POLLIN, 0 };
+	const int ready = poll (&client, 1, (int) (EVENTS_FAULTS_DEFERRED_SECONDS * 1000 * test_time_scale ()));
+
+	char response[sizeof ("HTTP/1.1 503")] = { 0 };
+	if (ready > 0) (void) recv (fd, response, sizeof (response) - 1, 0);
+
+	test_check_int_eq (ready, 1, "a deferred response that expired was not answered");
+	test_check_str_eq (response, "HTTP/1.1 503", NULL);
+
+	(void) close (fd);
+
+	// who completes it is late
+	CerverHttpContext *context = __atomic_load_n (&events_faults_deferred_context, __ATOMIC_SEQ_CST);
+	test_check_ptr (context);
+	test_check_unsigned_eq (cerver_http_context_complete (context), 1, NULL);
+
+	test_check_unsigned_eq (cerver_shutdown (cerver), 0, NULL);
+	(void) pthread_join (thread, NULL);
+	test_check_unsigned_eq (cerver_teardown (cerver), 0, NULL);
+
+}
+
 void faults_tests_events (void) {
 
 	(void) printf ("\nTesting EVENTS faults...\n");
 
 	test_run (test_faults_events_listens);
 	test_run (test_faults_events_any_port);
+	test_run (test_faults_events_deferred_expired);
 
 	test_run (test_faults_events_setup);
 	test_run (test_faults_events_setup_asked);

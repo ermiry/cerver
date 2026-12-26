@@ -118,6 +118,11 @@
 #define SERVED_TEST_FILE_NAME			"upload.bin"
 #define SERVED_TEST_FOLDER_MODE			0700
 
+// a client that sends a byte of its file each time: the pause between them, and the most that the test waits, more
+// than the 4 timeouts of a connection that a file can take
+#define SERVED_TEST_DRIP_MILLISECONDS	256
+#define SERVED_TEST_DRIP_SECONDS		28
+
 // the key updates that a client sends in a row, more than the reads of a call that give no plaintext
 #define SERVED_TEST_UPDATES				(TLS_BLOCKING_EMPTY_TURNS + (TLS_BLOCKING_EMPTY_TURNS / 2))
 
@@ -2013,6 +2018,18 @@ static void served_uploaded (Cerver *cerver, Client *client, Connection *connect
 
 }
 
+// sends a byte in its own record; returns true when the cerver ended the connection
+static bool served_client_drip (ServedClient *client, const char *byte) {
+
+	test_check_int_eq (raw_tls_write (client->raw, byte, 1), RAW_TLS_STEP_DONE, NULL);
+
+	char record[TLS_INPUT_READ_SIZE];
+	const size_t size = raw_tls_take (client->raw, record, sizeof (record));
+
+	return send (client->fd, record, size, MSG_NOSIGNAL) < 0;
+
+}
+
 // the packet that asks for the upload and the file behind it; returns their size
 static size_t served_file_request (char *bytes, const size_t room) {
 
@@ -2091,6 +2108,58 @@ static void test_served_file (void) {
 	served_file (CERVER_HANDLER_TYPE_THREADS, false);
 	served_file (CERVER_HANDLER_TYPE_POLL, true);
 	served_file (CERVER_HANDLER_TYPE_THREADS, true);
+
+}
+
+// a client that sends a byte of its file each time: each one is a record that comes before its timeout, and the
+// connection is ended anyway when the file is slower than the minimum rate
+static void test_served_file_drip (void) {
+
+	ServedCerver served;
+	served_make (&served, CERVER_TYPE_FILES, CERVER_HANDLER_TYPE_THREADS, false);
+	(void) served_secure (&served);
+
+	char uploads[SERVED_TEST_PATH_SIZE];
+	(void) snprintf (uploads, sizeof (uploads), "%s/uploads", served_certificates->directory);
+	(void) mkdir (uploads, SERVED_TEST_FOLDER_MODE);
+
+	FileCerver *file_cerver = (FileCerver *) served.cerver->cerver_data;
+	file_cerver_set_uploads_path (file_cerver, uploads);
+	file_cerver_set_file_upload_cb (file_cerver, served_uploaded);
+
+	served_start (&served);
+
+	const size_t room = PACKET_HEADER_SIZE + SERVED_TEST_RECORD_SIZE + SERVED_TEST_FILE_SIZE;
+	char *bytes = (char *) malloc (room);
+	test_check_ptr (bytes);
+	const size_t size = served_file_request (bytes, room) - SERVED_TEST_FILE_SIZE;
+
+	ServedClient client;
+	served_client_connect (&client);
+	served_client_handshake (&client, NULL, 0);
+	served_client_write (&client, bytes, size);
+
+	const double deadline = test_wait_now () + (double) (SERVED_TEST_DRIP_SECONDS * test_time_scale ());
+
+	bool ended = false;
+	size_t sent = 0;
+	while (!ended && (test_wait_now () < deadline)) {
+		(void) usleep (SERVED_TEST_DRIP_MILLISECONDS * SERVED_TEST_MICROSECONDS);
+
+		ended = served_client_ended (&client);
+		if (!ended) ended = served_client_drip (&client, bytes + size + sent);
+		sent += 1;
+	}
+
+	test_check (ended, "a file that comes one byte at a time kept its connection");
+	test_check_unsigned_eq (__atomic_load_n (&served.files, __ATOMIC_ACQUIRE), 0, NULL);
+
+	free (bytes);
+
+	served_client_end (&client);
+	served_end (&served);
+
+	test_check_int_eq (rmdir (uploads), 0, "a file that was not complete was saved");
 
 }
 
@@ -2527,6 +2596,7 @@ void tls_tests_served (const TestCertificates *certificates) {
 	test_run (test_served_first_packet_early);
 	test_run (test_served_reloads_alive);
 	test_run (test_served_file);
+	test_run (test_served_file_drip);
 	test_run (test_served_token);
 	test_run (test_served_token_again);
 

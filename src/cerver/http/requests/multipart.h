@@ -167,7 +167,7 @@ struct _MultiPart {
 	/** @brief The receives that it took to read the file. */
 	u32 n_reads;
 	/** @brief The bytes written to the file. */
-	u32 total_wrote;
+	u64 total_wrote;
 
 	/** @brief The length of #saved_filename. */
 	int saved_filename_len;
@@ -374,7 +374,7 @@ CERVER_PRIVATE u32 http_multi_part_get_n_reads (
  * @return the bytes
  * @note For the internal methods of cerver.
  */
-CERVER_PRIVATE u32 http_multi_part_get_total_wrote (
+CERVER_PRIVATE u64 http_multi_part_get_total_wrote (
 	const MultiPart *multi_part
 );
 
@@ -450,7 +450,7 @@ CERVER_PRIVATE int http_multi_part_get_value_len (
  * @param[in,out] mpart the part, it is marked as moved
  * @param[in] destination_path the destination
  * @retval 0 the file was moved
- * @retval 1 a NULL argument or the file could not be moved
+ * @retval 1 a NULL argument, the file could not be moved, or it was already moved
  * @note For the internal methods of cerver.
  */
 CERVER_PRIVATE unsigned int http_multi_part_move_file (
@@ -465,7 +465,7 @@ CERVER_PRIVATE unsigned int http_multi_part_move_file (
  * #HTTP_MULTI_PART_GENERATED_DESTINATION_SIZE - 1 characters
  * @param[in] ... the arguments of the format
  * @retval 0 the file was moved
- * @retval 1 a NULL argument or the file could not be moved
+ * @retval 1 a NULL argument, the file could not be moved, or it was already moved
  * @note For the internal methods of cerver.
  */
 CERVER_PRIVATE unsigned int http_multi_part_move_file_generate_destination (

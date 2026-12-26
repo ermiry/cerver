@@ -732,6 +732,58 @@ static void test_http_headers_list_limits (void) {
 
 }
 
+// a list that can not take the new header keeps the one that it had
+static void test_http_headers_list_replace_limits (void) {
+
+	HttpHeaders headers;
+	http_headers_init (&headers);
+
+	char *value = (char *) malloc (HTTP_HEADERS_BUFFER_MAX);
+	test_check_ptr (value);
+	(void) memset (value, 'l', HTTP_HEADERS_BUFFER_MAX);
+
+	test_check_unsigned_eq (http_headers_add (&headers, HTTP_HEADER_ETAG, "kept", strlen ("kept")), 0, NULL);
+	test_check_unsigned_eq (http_headers_add_with_name (&headers, "X-Trace", strlen ("X-Trace"), "one", strlen ("one")), 0, NULL);
+
+	test_check_unsigned_eq (http_headers_set (&headers, HTTP_HEADER_ETAG, value, HTTP_HEADERS_BUFFER_MAX), 1, NULL);
+	test_check_unsigned_eq (http_headers_set_with_name (&headers, "etag", strlen ("etag"), value, HTTP_HEADERS_BUFFER_MAX), 1, NULL);
+	test_check_unsigned_eq (http_headers_set_with_name (&headers, "X-Trace", strlen ("X-Trace"), value, HTTP_HEADERS_BUFFER_MAX), 1, NULL);
+	list_check_lines (&headers, "ETag: kept\r\nX-Trace: one\r\n");
+
+	http_headers_reset (&headers);
+
+	// the bytes of the header that is replaced are free for the new one
+	const size_t full_length = HTTP_HEADERS_BUFFER_MAX - strlen ("ETag: \r\n");
+	test_check_unsigned_eq (http_headers_add (&headers, HTTP_HEADER_ETAG, value, full_length), 0, NULL);
+	value[0] = 'n';
+	test_check_unsigned_eq (http_headers_set (&headers, HTTP_HEADER_ETAG, value, full_length), 0, NULL);
+	test_check_unsigned_eq (headers.count, 1, NULL);
+	test_check_unsigned_eq (headers.length, HTTP_HEADERS_BUFFER_MAX, NULL);
+
+	size_t value_length = 0;
+	const char *found = http_headers_field_value (&headers, http_headers_find (&headers, HTTP_HEADER_ETAG, 0), &value_length);
+	test_check_unsigned_eq (value_length, full_length, NULL);
+	test_check (!memcmp (found, value, full_length), NULL);
+
+	http_headers_reset (&headers);
+
+	// and its field too, in a list with all of them
+	for (unsigned int idx = 0; idx < HTTP_HEADERS_FIELDS_MAX - 1; idx++) {
+		test_check_unsigned_eq (http_headers_add (&headers, HTTP_HEADER_VIA, "v", strlen ("v")), 0, NULL);
+	}
+
+	test_check_unsigned_eq (http_headers_set (&headers, HTTP_HEADER_ETAG, "one", strlen ("one")), 0, NULL);
+	test_check_unsigned_eq (http_headers_set (&headers, HTTP_HEADER_ETAG, "two", strlen ("two")), 0, NULL);
+	test_check_unsigned_eq (http_headers_set (&headers, HTTP_HEADER_LOCATION, "/", strlen ("/")), 1, NULL);
+	test_check_unsigned_eq (headers.count, HTTP_HEADERS_FIELDS_MAX, NULL);
+	list_check_field (&headers, http_headers_find (&headers, HTTP_HEADER_ETAG, 0), HTTP_HEADER_ETAG, "ETag", "two");
+
+	http_headers_reset (&headers);
+
+	free (value);
+
+}
+
 #pragma endregion
 
 void http_tests_headers (void) {
@@ -755,6 +807,8 @@ void http_tests_headers (void) {
 	test_http_headers_list_grow_fields ();
 
 	test_http_headers_list_limits ();
+
+	test_http_headers_list_replace_limits ();
 
 	test_http_header_type_by_string_hash ();
 

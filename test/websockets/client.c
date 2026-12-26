@@ -88,6 +88,10 @@ typedef struct ClientTestState {
 	CerverHttpWebSocketClient *own_client;
 	unsigned int own_calls;
 
+	// the client that its own on_close connects again, and the times that it could not
+	CerverHttpWebSocketClient *again_client;
+	unsigned int again_rejected;
+
 	// the client that its own on_message deletes when it gets a message of a burst; the messages of the burst
 	// that came out of their order, the ones that came after on_close (), and the most events of a turn
 	CerverHttpWebSocketClient *burst_client;
@@ -120,6 +124,9 @@ static void client_test_state_reset (void) {
 
 	__atomic_store_n (&state.own_client, NULL, __ATOMIC_SEQ_CST);
 	__atomic_store_n (&state.own_calls, 0, __ATOMIC_SEQ_CST);
+
+	__atomic_store_n (&state.again_client, NULL, __ATOMIC_SEQ_CST);
+	__atomic_store_n (&state.again_rejected, 0, __ATOMIC_SEQ_CST);
 
 	__atomic_store_n (&state.burst_client, NULL, __ATOMIC_SEQ_CST);
 	__atomic_store_n (&state.burst_disorder, 0, __ATOMIC_SEQ_CST);
@@ -286,6 +293,9 @@ static void client_test_on_close (
 	__atomic_store_n (&state.last_code, (unsigned int) code, __ATOMIC_SEQ_CST);
 	if (code == CERVER_HTTP_WEB_SOCKET_CLOSE_GOING_AWAY) test_counter_add (&state.going_away);
 	test_counter_add (&state.closed);
+
+	CerverHttpWebSocketClient *again_client = __atomic_load_n (&state.again_client, __ATOMIC_SEQ_CST);
+	if (again_client && cerver_http_web_socket_client_connect (again_client)) test_counter_add (&state.again_rejected);
 
 	// a method of the client that waits for it and deletes it, in the thread of the client
 	CerverHttpWebSocketClient *own_client = __atomic_load_n (&state.own_client, __ATOMIC_SEQ_CST);
@@ -1244,6 +1254,40 @@ static void test_client_own_thread (void) {
 
 }
 
+// a client still has its connection while its on_close runs: a connect inside it is rejected, also the one of an attempt
+// that failed, and the client is at rest after it and connects again
+static void test_client_connect_closing (void) {
+
+	client_test_state_reset ();
+	const u16 port = client_test_port++;
+	ClientTestServer *server = client_test_server_start (port);
+
+	CerverHttpWebSocketClient *client = client_test_create (port, "/ws/echo");
+	__atomic_store_n (&state.again_client, client, __ATOMIC_SEQ_CST);
+
+	test_check_unsigned_eq (client_test_connect (client), 0, NULL);
+	client_test_server_wait_connections (server, 1);
+
+	client_test_server_stop (server);
+	test_check_unsigned_eq (test_wait_counter (&state.again_rejected, 1, TEST_WAIT_SECONDS), 1, NULL);
+	cerver_http_web_socket_client_wait (client);
+
+	// nothing listens now
+	test_check_unsigned_eq (cerver_http_web_socket_client_connect (client), 0, NULL);
+	test_check_unsigned_eq (test_wait_counter (&state.again_rejected, 2, TEST_WAIT_SECONDS), 2, NULL);
+	cerver_http_web_socket_client_wait (client);
+
+	server = client_test_server_start (port);
+	test_check_unsigned_eq (client_test_connect (client), 0, NULL);
+	test_check_unsigned_eq (cerver_http_web_socket_client_get_connections (client), 2, NULL);
+
+	__atomic_store_n (&state.again_client, NULL, __ATOMIC_SEQ_CST);
+
+	cerver_http_web_socket_client_delete (client);
+	client_test_server_stop (server);
+
+}
+
 // a connect to a port where nothing listens
 static void test_client_refused (void) {
 
@@ -1852,6 +1896,7 @@ void web_socket_tests_client (void) {
 	test_run (test_client_reconnect_connect_timeout);
 	test_run (test_client_reconnect_unstable);
 	test_run (test_client_own_thread);
+	test_run (test_client_connect_closing);
 	test_run (test_client_refused);
 	test_run (test_client_delete_resolving);
 	test_run (test_client_connect_resolving);

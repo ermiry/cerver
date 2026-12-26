@@ -102,6 +102,7 @@ static void http_response_init (HttpResponse *response) {
 	response->status = HTTP_STATUS_OK;
 
 	http_headers_init (&response->headers);
+	response->incomplete = false;
 
 	response->header = NULL;
 	response->header_len = 0;
@@ -136,6 +137,7 @@ void http_response_reset (HttpResponse *response) {
 	response->status = HTTP_STATUS_OK;
 
 	http_headers_reset (&response->headers);
+	response->incomplete = false;
 
 	http_response_header_release (response);
 
@@ -241,6 +243,33 @@ static void http_response_headers_changed (HttpResponse *response) {
 
 }
 
+// the header that was compiled before a change is not the one of the response; a header that was not added is logged,
+// and the response keeps the ones that it had
+// returns 0 on success, 1 on error
+static u8 http_response_header_changed (
+	HttpResponse *response, const u8 result,
+	const char *name, const char *value, const size_t value_length
+) {
+
+	if (result) http_headers_log_rejected (&response->headers, name, value, value_length);
+	else http_response_headers_changed (response);
+
+	return result;
+
+}
+
+static u8 http_response_header_set_value (
+	HttpResponse *response, const CerverHttpHeader type,
+	const char *value, const size_t value_length
+) {
+
+	return http_response_header_changed (
+		response, http_headers_set (&response->headers, type, value, value_length),
+		cerver_http_header_to_string (type), value, value_length
+	);
+
+}
+
 u8 http_response_header_set (
 	HttpResponse *response, const CerverHttpHeader type, const char *value
 ) {
@@ -248,9 +277,7 @@ u8 http_response_header_set (
 	u8 retval = 1;
 
 	if (response && value) {
-		retval = http_headers_set (&response->headers, type, value, strlen (value));
-
-		if (!retval) http_response_headers_changed (response);
+		retval = http_response_header_set_value (response, type, value, strlen (value));
 	}
 
 	return retval;
@@ -264,9 +291,12 @@ u8 http_response_header_add (
 	u8 retval = 1;
 
 	if (response && value) {
-		retval = http_headers_add (&response->headers, type, value, strlen (value));
+		const size_t value_length = strlen (value);
 
-		if (!retval) http_response_headers_changed (response);
+		retval = http_response_header_changed (
+			response, http_headers_add (&response->headers, type, value, value_length),
+			cerver_http_header_to_string (type), value, value_length
+		);
 	}
 
 	return retval;
@@ -327,11 +357,12 @@ u8 http_response_header_set_with_name (
 	u8 retval = 1;
 
 	if (response && name && value) {
-		retval = http_headers_set_with_name (
-			&response->headers, name, strlen (name), value, strlen (value)
-		);
+		const size_t value_length = strlen (value);
 
-		if (!retval) http_response_headers_changed (response);
+		retval = http_response_header_changed (
+			response, http_headers_set_with_name (&response->headers, name, strlen (name), value, value_length),
+			name, value, value_length
+		);
 	}
 
 	return retval;
@@ -345,11 +376,12 @@ u8 http_response_header_add_with_name (
 	u8 retval = 1;
 
 	if (response && name && value) {
-		retval = http_headers_add_with_name (
-			&response->headers, name, strlen (name), value, strlen (value)
-		);
+		const size_t value_length = strlen (value);
 
-		if (!retval) http_response_headers_changed (response);
+		retval = http_response_header_changed (
+			response, http_headers_add_with_name (&response->headers, name, strlen (name), value, value_length),
+			name, value, value_length
+		);
 	}
 
 	return retval;
@@ -407,6 +439,70 @@ u8 http_response_add_header (
 
 }
 
+static u8 http_response_header_format_long (
+	HttpResponse *response, const CerverHttpHeader type,
+	const char *format, va_list args, const size_t length
+) CERVER_PRINTF_FORMAT (3, 0);
+
+static u8 http_response_header_format (
+	HttpResponse *response, const CerverHttpHeader type,
+	const char *format, va_list args
+) CERVER_PRINTF_FORMAT (3, 0);
+
+// a value that is longer than the buffer of http_response_header_format (); one that never fits is not written
+static u8 http_response_header_format_long (
+	HttpResponse *response, const CerverHttpHeader type,
+	const char *format, va_list args, const size_t length
+) {
+
+	u8 retval = 1;
+
+	char *value = (length <= HTTP_HEADERS_BUFFER_MAX) ? (char *) malloc (length + 1) : NULL;
+	if (value) {
+		(void) vsnprintf (value, length + 1, format, args);
+
+		retval = http_response_header_set_value (response, type, value, length);
+
+		free (value);
+	}
+
+	else {
+		cerver_log_warning (
+			"The %s header was not added, its value has %zu bytes and the headers can have %d",
+			cerver_http_header_to_string (type), length, HTTP_HEADERS_BUFFER_MAX
+		);
+	}
+
+	return retval;
+
+}
+
+static u8 http_response_header_format (
+	HttpResponse *response, const CerverHttpHeader type,
+	const char *format, va_list args
+) {
+
+	u8 retval = 1;
+
+	// the arguments are read again when the value does not fit in the buffer
+	va_list again;
+	va_copy (again, args);
+
+	char value[HTTP_RESPONSE_HEADER_FORMAT_SIZE];
+	const int length = vsnprintf (value, HTTP_RESPONSE_HEADER_FORMAT_SIZE, format, args);
+
+	if (length >= 0) {
+		retval = (length < HTTP_RESPONSE_HEADER_FORMAT_SIZE) ?
+			http_response_header_set_value (response, type, value, (size_t) length) :
+			http_response_header_format_long (response, type, format, again, (size_t) length);
+	}
+
+	va_end (again);
+
+	return retval;
+
+}
+
 // works like http_response_add_header ()
 // but generates the header values in the fly
 u8 http_response_add_custom_header (
@@ -420,15 +516,27 @@ u8 http_response_add_custom_header (
 		va_list args;
 		va_start (args, format);
 
-		char value[HTTP_RESPONSE_HEADER_FORMAT_SIZE];
-		const int written = vsnprintf (value, HTTP_RESPONSE_HEADER_FORMAT_SIZE, format, args);
+		retval = http_response_header_format (response, type, format, args);
 
 		va_end (args);
+	}
 
-		// a value that does not fit is not added cut
-		if ((written >= 0) && (written < HTTP_RESPONSE_HEADER_FORMAT_SIZE)) {
-			retval = http_response_header_set (response, type, value);
-		}
+	return retval;
+
+}
+
+// a response without one of the headers that describe its body is never sent: its client would read it wrong
+static u8 http_response_body_header_set (
+	HttpResponse *response, const CerverHttpHeader type,
+	const char *value, const size_t value_length
+) {
+
+	const u8 retval = http_response_header_set_value (response, type, value, value_length);
+
+	if (retval) {
+		response->incomplete = true;
+
+		http_response_headers_changed (response);
 	}
 
 	return retval;
@@ -441,9 +549,11 @@ u8 http_response_add_content_type_header (
 	HttpResponse *response, const CerverHttpContentType type
 ) {
 
-	return http_response_header_set (
-		response, HTTP_HEADER_CONTENT_TYPE, cerver_http_content_type_mime (type)
-	);
+	const char *mime = cerver_http_content_type_mime (type);
+
+	return response ? http_response_body_header_set (
+		response, HTTP_HEADER_CONTENT_TYPE, mime, strlen (mime)
+	) : 1;
 
 }
 
@@ -469,9 +579,9 @@ u8 http_response_add_content_length_header (
 
 	if (response) {
 		char value[HTTP_RESPONSE_CONTENT_LENGTH_SIZE];
-		(void) http_response_content_length_value (length, value);
+		const size_t value_length = http_response_content_length_value (length, value);
 
-		retval = http_response_header_set (response, HTTP_HEADER_CONTENT_LENGTH, value);
+		retval = http_response_body_header_set (response, HTTP_HEADER_CONTENT_LENGTH, value, value_length);
 	}
 
 	return retval;
@@ -804,6 +914,9 @@ static void http_response_header_write (
 // the headers of a cerver are not in it: the cerver of the request that sends the response adds them
 void http_response_compile_header (HttpResponse *response) {
 
+	// a response is not sent without the headers that describe its body
+	if (!response || response->incomplete) return;
+
 	char main_header[HTTP_RESPONSE_MAIN_HEADER_SIZE];
 	const size_t main_length = http_response_main_header (response->status, main_header);
 
@@ -833,15 +946,15 @@ static void http_response_json_header (HttpResponse *response) {
 
 	const char *type = cerver_http_content_type_mime (HTTP_CONTENT_TYPE_JSON);
 
-	(void) http_headers_set (
-		&response->headers, HTTP_HEADER_CONTENT_TYPE, type, strlen (type)
+	(void) http_response_body_header_set (
+		response, HTTP_HEADER_CONTENT_TYPE, type, strlen (type)
 	);
 
 	char length[HTTP_RESPONSE_CONTENT_LENGTH_SIZE];
 	const size_t length_length = http_response_content_length_value (response->data_len, length);
 
-	(void) http_headers_set (
-		&response->headers, HTTP_HEADER_CONTENT_LENGTH, length, length_length
+	(void) http_response_body_header_set (
+		response, HTTP_HEADER_CONTENT_LENGTH, length, length_length
 	);
 
 	http_response_compile_header (response);
@@ -866,13 +979,15 @@ u8 http_response_compile (HttpResponse *response) {
 			response->res_len = 0;
 		}
 
+		// a response is never sent with only its data
+		if (!response->header) return retval;
+
 		response->res_len = response->header_len + response->data_len;
 		response->res = malloc (response->res_len);
 		if (response->res) {
 			char *end = (char *) response->res;
 
-			// a response without its header yet has only its data (memcpy () does not take a NULL source)
-			if (response->header) (void) memcpy (end, response->header, response->header_len);
+			(void) memcpy (end, response->header, response->header_len);
 
 			if (response->data) {
 				end += response->header_len;
@@ -2659,7 +2774,12 @@ u8 http_response_send_message (
 
 	u8 retval = 1;
 
-	if (
+	// the request is still not answered, so the client gets a 500
+	if (!header) {
+		cerver_log_error ("http_response_send () - The response does not have a header");
+	}
+
+	else if (
 		!(options & HTTP_RESPONSE_SEND_OPTION_STREAM)
 		&& (http_receive->stream.state != HTTP_STREAM_STATE_NONE)
 	) {
@@ -2845,24 +2965,6 @@ u8 http_response_create_and_send (
 
 }
 
-// the bytes that a pipe copies until the end of the file
-static const size_t http_response_pipe_whole_file = SIZE_MAX;
-
-// the bytes from the current offset of the file until its end
-static size_t http_response_pipe_file_remaining (const int file_fd) {
-
-	size_t remaining = 0;
-
-	struct stat filestatus = CERVER_ZERO_INITIALIZER;
-	const off_t current = lseek (file_fd, 0, SEEK_CUR);
-	if (!fstat (file_fd, &filestatus) && (current > -1) && (filestatus.st_size > current)) {
-		remaining = (size_t) (filestatus.st_size - current);
-	}
-
-	return remaining;
-
-}
-
 // copies the bytes of the file to the socket, from its offset (NULL for the file's current offset),
 // until remaining is sent or the file ends, and adds the bytes that were sent to total_sent,
 // with the deadline of the response
@@ -2870,12 +2972,8 @@ static size_t http_response_pipe_file_remaining (const int file_fd) {
 // returns 0 on success, 1 if the file was not sent completely
 static u8 http_response_send_file_pipe (
 	const HttpReceive *http_receive, const int file_fd,
-	off_t *offset, size_t remaining, size_t *total_sent
+	off_t *offset, const size_t remaining, size_t *total_sent
 ) {
-
-	if (remaining == http_response_pipe_whole_file) {
-		remaining = http_response_pipe_file_remaining (file_fd);
-	}
 
 	size_t sent = 0;
 	int error = 0;
@@ -2951,7 +3049,7 @@ static u8 http_response_send_file_actual (
 	size_t total_sent = 0;
 
 	const u8 retval = http_response_send_file_pipe (
-		http_receive, file_fd, NULL, http_response_pipe_whole_file, &total_sent
+		http_receive, file_fd, NULL, expected, &total_sent
 	);
 
 	http_response_sent_bytes (http_receive, total_sent);

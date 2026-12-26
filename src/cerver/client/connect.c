@@ -665,9 +665,10 @@ static ClientConnectionEnd client_connection_claim_registered (
 	ClientConnectionEnd end = CLIENT_CONNECTION_END_NONE;
 
 	if (client_connection_is_registered (client, connection)) {
-		(void) pthread_mutex_lock (connection->mutex);
+		// one that never connected does not have a mutex, and no other thread uses it
+		if (connection->mutex) (void) pthread_mutex_lock (connection->mutex);
 		end = client_connection_claim_end (connection, false);
-		(void) pthread_mutex_unlock (connection->mutex);
+		if (connection->mutex) (void) pthread_mutex_unlock (connection->mutex);
 	}
 
 	return end;
@@ -686,6 +687,9 @@ static void client_connection_wait_removed (Client *client, Connection *connecti
 
 // wakes up the update thread of the connection and waits until its receive loop ends
 static void client_connection_wait_update (Connection *connection) {
+
+	// one that never connected does not have a mutex nor an update thread
+	if (!connection->mutex) return;
 
 	(void) pthread_mutex_lock (connection->mutex);
 
@@ -836,10 +840,13 @@ void client_connection_end_deferred (Client *client, Connection *connection) {
 
 	if (client && connection) {
 		if (client->lock) (void) pthread_mutex_lock (client->lock);
+
+		// read with client->lock taken, and before the mutex of the connection: the one of the list always goes first
+		const bool taken_out = !client_connection_is_registered (client, connection);
+
 		(void) pthread_mutex_lock (connection->mutex);
 
 		const bool deferred = connection->end_deferred;
-		const bool taken_out = !client_connection_is_registered (client, connection);
 
 		// any other thread that ends the connection waits for updating,
 		// so it must not be used after it, unless this thread owns its end
@@ -863,6 +870,9 @@ void client_connection_end_deferred (Client *client, Connection *connection) {
 // a connection with an update thread is ended by it when its receive loop ends
 // returns true if its update thread ends it, false if it has no update thread
 bool client_connection_end_request (Connection *connection) {
+
+	// one that never connected does not have a mutex nor an update thread
+	if (!connection->mutex) return false;
 
 	(void) pthread_mutex_lock (connection->mutex);
 

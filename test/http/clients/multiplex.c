@@ -25,6 +25,7 @@
 #include <cerver/http/http2/frame.h>
 #include <cerver/http/http2/http2.h>
 #include <cerver/http/requests/method.h>
+#include <cerver/threads/thpool.h>
 
 #include "cerver/http/clients/internal.h"
 
@@ -84,6 +85,9 @@
 // the loops of the cerver: with more connections than them, one loop has many
 #define MULTIPLEX_CERVER_LOOPS				4
 #define MULTIPLEX_LOOKS						16000
+
+// a host that is not an address, that a thread of the cerver looks for
+#define MULTIPLEX_NAME_URL					"http://localhost:7391/"
 
 // the header block of a response of status 200, of the static table
 #define MULTIPLEX_STATUS_OK					0x88
@@ -1585,6 +1589,94 @@ static void test_multiplex_cerver (void) {
 
 }
 
+typedef struct MultiplexBusy {
+
+	unsigned int started;
+	unsigned int released;
+
+} MultiplexBusy;
+
+// a job that has the only thread of its pool until it is released
+static void multiplex_busy_work (void *busy_ptr) {
+
+	MultiplexBusy *busy = (MultiplexBusy *) busy_ptr;
+
+	multiplex_count (&busy->started);
+
+	while (!multiplex_value (&busy->released)) (void) poll (NULL, 0, MULTIPLEX_POLL);
+
+}
+
+static void *multiplex_cerver_teardown (void *cerver_ptr) {
+
+	test_check_unsigned_eq (cerver_teardown ((Cerver *) cerver_ptr), 0, NULL);
+
+	return NULL;
+
+}
+
+// the cerver ends and rejects the look for an address that waits in its thpool: the request fails and its client ends
+static void test_multiplex_resolve_dropped (void) {
+
+	Cerver *cerver = cerver_create_web ("resolve", MULTIPLEX_CERVER_PORT, CERVER_DEFAULT_CONNECTION_QUEUE);
+	test_check_ptr (cerver);
+
+	cerver_set_events_backend (cerver, multiplex_backend);
+	cerver_set_reusable_address_flags (cerver, true);
+	cerver_set_thpool_n_threads (cerver, 1);
+	cerver_set_drain_policy (cerver, CERVER_DRAIN_POLICY_REJECT);
+
+	CerverHttp *http_cerver = cerver_http_get (cerver);
+	cerver_http_set_not_found_handler (http_cerver);
+
+	CerverHttpClient *client = cerver_http_client_create (http_cerver);
+	test_check_ptr (client);
+
+	pthread_t thread;
+	test_check (!pthread_create (&thread, NULL, multiplex_cerver_run, cerver), "the cerver did not start");
+
+	// its loops are open when a request of its client is answered
+	MultiplexResults probed = { 0 };
+	for (unsigned int idx = 0; !probed.done && (idx < MULTIPLEX_LOOKS); idx++) {
+		CerverHttpClientRequest *probe = cerver_http_client_request_create (
+			client, REQUEST_METHOD_GET, MULTIPLEX_CERVER_URL
+		);
+
+		if (cerver_http_client_request_send (probe, multiplex_handler, &probed)) (void) poll (NULL, 0, MULTIPLEX_POLL);
+		else multiplex_wait (&probed.done, 1);
+	}
+
+	MultiplexBusy busy = { 0 };
+	test_check_int_eq (thpool_add_work (cerver->thpool, multiplex_busy_work, &busy), 0, NULL);
+	multiplex_wait (&busy.started, 1);
+
+	MultiplexResults results = { 0 };
+	CerverHttpClientRequest *request = cerver_http_client_request_create (
+		client, REQUEST_METHOD_GET, MULTIPLEX_NAME_URL
+	);
+	test_check_unsigned_eq (cerver_http_client_request_send (request, multiplex_handler, &results), 0, NULL);
+
+	const double deadline = test_wait_now () + (double) (MULTIPLEX_WAIT * test_time_scale ());
+	while (!thpool_get_queued (cerver->thpool) && (test_wait_now () < deadline)) (void) poll (NULL, 0, MULTIPLEX_POLL);
+	test_check_unsigned_eq (thpool_get_queued (cerver->thpool), 1, NULL);
+
+	test_check_unsigned_eq (cerver_shutdown (cerver), 0, NULL);
+	(void) pthread_join (thread, NULL);
+
+	// the job that has the thread goes on: only what is queued is rejected
+	test_check (!pthread_create (&thread, NULL, multiplex_cerver_teardown, cerver), "the cerver did not end");
+
+	multiplex_wait (&results.done, 1);
+	test_check_unsigned_eq (multiplex_value (&results.errors[CERVER_HTTP_CLIENT_ERROR_RESOLVE]), 1, NULL);
+
+	// a client is deleted before the memory of its cerver, that waits for the job
+	multiplex_delete_timed (client, MULTIPLEX_DELETE_WAIT);
+
+	multiplex_count (&busy.released);
+	(void) pthread_join (thread, NULL);
+
+}
+
 #pragma endregion
 
 static void multiplex_tests_run (void) {
@@ -1625,6 +1717,7 @@ static void multiplex_tests_run (void) {
 	test_run (test_multiplex_reset);
 	test_run (test_multiplex_handed);
 	test_run (test_multiplex_cerver);
+	test_run (test_multiplex_resolve_dropped);
 
 }
 

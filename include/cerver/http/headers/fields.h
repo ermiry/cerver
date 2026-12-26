@@ -171,11 +171,23 @@ CERVER_PRIVATE u8 http_headers_add_with_name (
  * @param[in] value the value, copied
  * @param[in] value_length its length
  * @retval 0 the header was set
- * @retval 1 a NULL list, an unknown type or an invalid value, that keep the list as it was; or the new header did
- * not fit, after the old ones were removed
+ * @retval 1 a NULL list, an unknown type, an invalid value or a header that does not fit; the list is as it was
  */
 CERVER_PRIVATE u8 http_headers_set (
 	HttpHeaders *headers, const CerverHttpHeader type,
+	const char *value, const size_t value_length
+);
+
+/**
+ * @brief Logs why a header was not added to a list: its name, its value or the room that the list has.
+ *
+ * @param[in] headers the list, it must not be NULL
+ * @param[in] name the name of the header, it must not be NULL
+ * @param[in] value the value, it must not be NULL
+ * @param[in] value_length its length
+ */
+CERVER_PRIVATE void http_headers_log_rejected (
+	const HttpHeaders *headers, const char *name,
 	const char *value, const size_t value_length
 );
 

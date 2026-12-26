@@ -6,6 +6,7 @@
 #include <time.h>
 
 #include <dirent.h>
+#include <dlfcn.h>
 #include <netinet/in.h>
 #include <poll.h>
 #include <pthread.h>
@@ -658,6 +659,12 @@ static void test_receive_reuse_handler (CerverHttpContext *context) {
 	test_check_unsigned_eq (cerver_http_part_move_file (part, TEST_RECEIVE_REUSED_PATH), 0, NULL);
 
 	test_receive_write_file (cerver_http_part_saved_filename (part).data, "another");
+
+	// the file of the part is not there anymore, and the one with its name is not of the part
+	test_check_unsigned_eq (cerver_http_part_move_file (part, TEST_RECEIVE_REUSED_PATH), 1, NULL);
+	test_check_unsigned_eq (
+		http_multi_part_move_file_generate_destination ((MultiPart *) part, "%s", TEST_RECEIVE_REUSED_PATH), 1, NULL
+	);
 
 	test_receive_upload_handler (context);
 
@@ -1750,6 +1757,38 @@ static void test_receive_parts_last_boundary (Cerver *cerver) {
 
 }
 
+static void test_receive_check_without_parts (void) {
+
+	test_receive_expect (test_receive_status_is ("200"));
+	test_receive_expect (observed.n_handled == 1);
+	test_receive_expect (observed.n_parts == 0);
+
+}
+
+// the body of a form without fields only has its last boundary
+static void test_receive_without_parts (Cerver *cerver) {
+
+	static const char *bodies[] = { "--part--", "--part--\r\n", "--part--\r\nthe epilogue\r\n--part" };
+
+	for (size_t index = 0; index < (sizeof (bodies) / sizeof (bodies[0])); index++) {
+		char request[TEST_RECEIVE_PART_REQUEST_SIZE];
+		const int request_len = snprintf (
+			request, TEST_RECEIVE_PART_REQUEST_SIZE,
+			"POST /test/upload HTTP/1.1\r\nHost: localhost:8080\r\nContent-Type: %s\r\nContent-Length: %zu\r\n\r\n%s",
+			part_type, strlen (bodies[index]), bodies[index]
+		);
+
+		test_receive_every_split (
+			cerver, "a form without parts", request, (size_t) request_len, test_receive_check_without_parts
+		);
+	}
+
+	// one hyphen is not the end of the body
+	test_receive_part_case (cerver, "a form cut in its end", "/test/upload", part_type, "--part-", "400");
+	test_receive_part_case (cerver, "a form without its end", "/test/upload", part_type, "--part-x", "400");
+
+}
+
 // the type without its params, or with spaces before them, is also the one of a multi-part request
 static void test_receive_parts_types (Cerver *cerver) {
 
@@ -2753,6 +2792,57 @@ static void test_receive_sent_case (
 		const char *end = strstr (result.response, "\r\n\r\n");
 		test_receive_expect (end && !strcmp (end + strlen ("\r\n\r\n"), body));
 	}
+
+}
+
+// the file that grows once the header of its response is sent
+static const char *growing_path = NULL;
+
+typedef ssize_t (*TestReceiveSendMessage)(int, const struct msghdr *, int);
+
+// the header is sent with the one of the C library, and then the file grows
+ssize_t sendmsg (int sock_fd, const struct msghdr *message, int flags) {
+
+	static TestReceiveSendMessage next = NULL;
+
+	TestReceiveSendMessage found = __atomic_load_n (&next, __ATOMIC_ACQUIRE);
+	if (!found) {
+		// a function pointer can not be converted from a void * in ISO C, its bytes are copied
+		void *symbol = dlsym (RTLD_NEXT, "sendmsg");
+		(void) memcpy (&found, &symbol, sizeof (TestReceiveSendMessage));
+		__atomic_store_n (&next, found, __ATOMIC_RELEASE);
+	}
+
+	const ssize_t sent = found (sock_fd, message, flags);
+
+	if (growing_path) {
+		FILE *file = fopen (growing_path, "ab");
+		test_check_ptr (file);
+		(void) fwrite (video_file_content, 1, strlen (video_file_content), file);
+		(void) fclose (file);
+
+		growing_path = NULL;
+	}
+
+	return sent;
+
+}
+
+// a file that grows while it is sent does not send more bytes than its Content-Length
+static void test_receive_sent_growing (Cerver *cerver) {
+
+	static const char *urls[] = { "/test/file", "/test/video" };
+
+	for (size_t url = 0; url < (sizeof (urls) / sizeof (urls[0])); url++) {
+		test_receive_write_file (TEST_RECEIVE_VIDEO_FILE, video_file_content);
+		growing_path = TEST_RECEIVE_VIDEO_FILE;
+
+		test_receive_sent_case (cerver, "GET", urls[url], "", TEST_RECEIVE_VIDEO_FILE, "200", video_file_content);
+		test_receive_expect (test_receive_has_header ("Content-Length: 10\r\n"));
+		test_receive_expect (growing_path == NULL);
+	}
+
+	(void) unlink (TEST_RECEIVE_VIDEO_FILE);
 
 }
 
@@ -5407,6 +5497,75 @@ static void test_receive_loop_parked_place (Cerver *cerver) {
 
 }
 
+// the requests of a pipeline that is larger than what an idle connection keeps
+#define TEST_RECEIVE_IDLE_REQUESTS				128
+#define TEST_RECEIVE_IDLE_REQUEST				"GET /nothing HTTP/1.1\r\nHost: localhost:8080\r\n\r\n"
+
+// a connection that waits idle does not keep the memory of the largest pipeline that its client sent
+static void test_receive_loop_idle_memory (Cerver *cerver) {
+
+	current_case = "loop: the memory of an idle connection";
+	current_mode = "whole";
+
+	CerverHttp *http_cerver = cerver_http_get (cerver);
+	cerver_http_set_keep_alive (http_cerver, true);
+
+	test_receive_loop_start (cerver);
+
+	const size_t request_length = strlen (TEST_RECEIVE_IDLE_REQUEST);
+	const size_t length = request_length * TEST_RECEIVE_IDLE_REQUESTS;
+	test_check (length > HTTP_CONNECTION_REST_SIZE, "the pipeline is too small");
+
+	char *requests = (char *) malloc (length);
+	test_check_ptr (requests);
+	for (size_t offset = 0; offset < length; offset += request_length) {
+		(void) memcpy (requests + offset, TEST_RECEIVE_IDLE_REQUEST, request_length);
+	}
+
+	int fds[2] = { -1, -1 };
+	test_check_int_eq (socketpair (AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, fds), 0, NULL);
+
+	struct sockaddr_storage address;
+	(void) memset (&address, 0, sizeof (struct sockaddr_storage));
+	test_check_unsigned_eq (event_loop_adopt (receive_loop, fds[TEST_RECEIVE_SERVER], &address, CERVER_LISTENER_MAIN), 0, NULL);
+
+	const HttpConnection *connection = receive_loop->active;
+	test_check_ptr (connection);
+
+	test_check (
+		send (fds[TEST_RECEIVE_CLIENT], requests, length, MSG_NOSIGNAL) == (ssize_t) length, "the requests were not sent"
+	);
+
+	// the client reads all the responses: the connection waits idle after the last one
+	char response[TEST_RECEIVE_IDLE_REQUESTS];
+	unsigned int requests_seen = 0;
+	for (
+		unsigned int steps = 0;
+		((requests_seen < TEST_RECEIVE_IDLE_REQUESTS) || !event_loop_idle (receive_loop)) && (steps < TEST_RECEIVE_LOOP_STEPS);
+		steps++
+	) {
+		(void) event_loop_step (receive_loop, TEST_RECEIVE_LOOP_WAIT);
+
+		while (recv (fds[TEST_RECEIVE_CLIENT], response, sizeof (response), 0) > 0);
+
+		requests_seen = (unsigned int) connection->receive.n_requests;
+	}
+
+	test_check_unsigned_eq (requests_seen, TEST_RECEIVE_IDLE_REQUESTS, NULL);
+	test_check_unsigned_eq (event_loop_idle (receive_loop), 1, NULL);
+	test_check (connection->pending.size <= HTTP_CONNECTION_REST_SIZE, "an idle connection kept a large buffer");
+
+	(void) close (fds[TEST_RECEIVE_CLIENT]);
+	test_receive_loop_step_until (test_receive_loop_connections_count, 0);
+
+	free (requests);
+
+	cerver_http_set_keep_alive (http_cerver, false);
+
+	test_receive_loop_end ();
+
+}
+
 // a parked request whose pool has a place when its loop comes back late, after the end of its wait: the request
 // takes the place before the timers of the loop expire. Until the 3.0b-16 the loop looked at its parked requests
 // after its timers: the request was answered with 503 with its place free
@@ -5461,6 +5620,7 @@ static void test_receive_loop_parked (Cerver *cerver) {
 	test_receive_loop_parked_order (cerver);
 	test_receive_loop_parked_timeout (cerver);
 	test_receive_loop_parked_late (cerver);
+	test_receive_loop_idle_memory (cerver);
 	test_receive_loop_parked_wake (cerver);
 	test_receive_loop_parked_place (cerver);
 
@@ -8468,9 +8628,11 @@ void http_tests_receive (void) {
 
 	test_receive_parts_without_name (cerver);
 	test_receive_parts_last_boundary (cerver);
+	test_receive_without_parts (cerver);
 	test_receive_parts_types (cerver);
 	test_receive_parts_reused_path (cerver);
 	test_receive_sent_files (cerver);
+	test_receive_sent_growing (cerver);
 
 	test_receive_rejected_authentication (cerver);
 	test_receive_bad_requests (cerver);

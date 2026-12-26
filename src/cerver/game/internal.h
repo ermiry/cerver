@@ -215,6 +215,41 @@ CERVER_HIDDEN u8 lobby_connection_added (
 
 /**
  * @internal
+ * @brief Waits for its turn to send to the players of a lobby, so all of them get the packets in the same order.
+ *
+ * @param[in,out] lobby the lobby, the caller has a reference to it
+ * @warning It is taken before the lock of the game cerver, never with it.
+ */
+CERVER_HIDDEN void lobby_send_lock (struct _Lobby *lobby);
+
+/**
+ * @internal
+ * @brief Ends the turn of lobby_send_lock ().
+ *
+ * @param[in,out] lobby the lobby
+ */
+CERVER_HIDDEN void lobby_send_unlock (struct _Lobby *lobby);
+
+/**
+ * @internal
+ * @brief The current thread starts to run the packet handler of a lobby, that keeps the data of its game until
+ * lobby_handler_end ().
+ *
+ * @param[in,out] lobby the lobby, the caller has a reference to it until lobby_handler_end ()
+ * @return true if it started, false when the lobby does not run
+ */
+CERVER_HIDDEN bool lobby_handler_start (struct _Lobby *lobby);
+
+/**
+ * @internal
+ * @brief The packet handler of a lobby returned: the last one of a lobby that ended releases the data of its game.
+ *
+ * @param[in,out] lobby a lobby whose lobby_handler_start () returned true
+ */
+CERVER_HIDDEN void lobby_handler_end (struct _Lobby *lobby);
+
+/**
+ * @internal
  * @brief The player of a client that ends leaves the lobbies that are ending, whose threads can still use it.
  *
  * @param[in] cerver the cerver

@@ -223,11 +223,9 @@ Admin *admin_get_with_session_id (
 			le; le = le->next
 		) {
 			admin = (Admin *) le->data;
-			if (admin->client->session_id) {
-				if (!strcmp (admin->client->session_id->str, session_id)) {
-					retval = (Admin *) le->data;
-					break;
-				}
+			if (client_session_id_is (admin->client, session_id)) {
+				retval = admin;
+				break;
 			}
 		}
 

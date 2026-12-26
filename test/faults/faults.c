@@ -6,6 +6,7 @@
 #include <string.h>
 
 #include <dlfcn.h>
+#include <poll.h>
 #include <pthread.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -629,6 +630,56 @@ FAULTS_LINKAGE ssize_t send (int fd, const void *data, size_t length, int flags)
 
 	else if (next) {
 		result = next (fd, data, length, flags);
+	}
+
+	return result;
+
+}
+
+typedef ssize_t (*FaultsWrite) (int fd, const void *data, size_t length);
+
+// what a write () that fails returns
+#define FAULTS_WRITE_FAILED				(-1)
+
+// the write () of this thread that waits after it was done, without a wait when the milliseconds are 0
+static __thread size_t faults_write_size = 0;
+static __thread int faults_write_pause = 0;
+
+void faults_pause_write (const size_t size, const int milliseconds) {
+
+	faults_write_size = size;
+	faults_write_pause = milliseconds;
+
+}
+
+// the write () of the system, the one after this program
+static FaultsWrite faults_write_next (void) {
+
+	static FaultsWrite next = NULL;
+
+	FaultsWrite found = __atomic_load_n (&next, __ATOMIC_ACQUIRE);
+	if (!found) {
+		void *symbol = dlsym (RTLD_NEXT, "write");
+		(void) memcpy (&found, &symbol, sizeof (FaultsWrite));
+		__atomic_store_n (&next, found, __ATOMIC_RELEASE);
+	}
+
+	return found;
+
+}
+
+FAULTS_LINKAGE ssize_t write (int fd, const void *data, size_t length) {
+
+	const int pause = (length == faults_write_size) ? faults_write_pause : 0;
+	if (pause) faults_write_pause = 0;
+
+	FaultsWrite next = faults_write_next ();
+	const ssize_t result = next ? next (fd, data, length) : FAULTS_WRITE_FAILED;
+
+	if (pause) {
+		const int error = errno;
+		(void) poll (NULL, 0, pause);
+		errno = error;
 	}
 
 	return result;

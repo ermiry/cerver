@@ -41,7 +41,7 @@ struct _TlsConnection;
 /** @internal @brief The most bytes that a connection keeps of what follows a paused request. */
 #define HTTP_CONNECTION_PENDING_MAX_SIZE			(1 << 16)
 
-/** @internal @brief The largest buffer that a tunnel keeps while it waits for its client. */
+/** @internal @brief The largest buffer that a connection keeps while it waits idle, or a tunnel for its client. */
 #define HTTP_CONNECTION_REST_SIZE					(1 << 12)
 
 /**
@@ -77,6 +77,9 @@ struct _TlsConnection;
 
 /** @internal @brief The first millisecond of a loop that can be a deadline: 0 is the one of no deadline. */
 #define HTTP_CONNECTION_DEADLINE_FIRST				1
+
+/** @internal @brief The milliseconds until a deferred response that expired before its handler left it is looked at again. */
+#define HTTP_CONNECTION_DEFERRED_RETRY				1
 
 /** @internal @brief The most bytes of a file that the loop gives to the socket of a connection each time. */
 #define HTTP_CONNECTION_FILE_CHUNK					(1 << 20)

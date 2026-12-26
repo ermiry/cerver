@@ -53,11 +53,16 @@
 // more parts than the ones that the pool has when it is created
 #define REQUESTS_PARTS					(CERVER_HTTP_MULTI_PARTS_POOL_INIT + 4)
 
+// the copy of the head and the values of its headers do not fit in the first piece of the arena of the request
+#define REQUESTS_HEADERS				16
+
 #define REQUESTS_NAME_SIZE				32
 // its length is not the one of another value of the request
 #define REQUESTS_FILENAME				"the-file-of-the-request-that-is-not-saved-without-memory.txt"
 
+#define REQUESTS_STATUS_START			"HTTP/1.1 "
 #define REQUESTS_STATUS_FAILED			"HTTP/1.1 500"
+#define REQUESTS_STATUS_LIMITED			"HTTP/1.1 431"
 #define REQUESTS_STATUS_OK				"HTTP/1.1 200"
 
 static Cerver *requests_cerver = NULL;
@@ -67,12 +72,24 @@ static char requests_long_value[REQUESTS_LONG_VALUE_SIZE] = { 0 };
 static char requests_query[REQUESTS_REQUEST_SIZE] = { 0 };
 static char requests_form[REQUESTS_REQUEST_SIZE] = { 0 };
 static char requests_parts[REQUESTS_REQUEST_SIZE] = { 0 };
+static char requests_headers[REQUESTS_REQUEST_SIZE] = { 0 };
 
 // the runs of a handler
 static unsigned int requests_handled = 0;
 
+// the requests whose handlers sent a response with a header that can fail
+static unsigned int requests_with_header = 0;
+
+// the start of the last response
+static char requests_response[REQUESTS_RESPONSE_SIZE] = { 0 };
+
+static char requests_file[] = { "GET /api/file HTTP/1.1\r\nHost: localhost\r\n\r\n" };
+
 // the requests that were answered with a 500
 static unsigned int requests_failed = 0;
+
+// the ones that were answered with a 431
+static unsigned int requests_limited = 0;
 
 #pragma region cerver
 
@@ -115,6 +132,18 @@ static void requests_form_handler (CerverHttpContext *context) {
 
 }
 
+static void requests_headers_handler (CerverHttpContext *context) {
+
+	for (unsigned int i = 0; i < REQUESTS_HEADERS; i++) {
+		char name[REQUESTS_NAME_SIZE];
+		(void) snprintf (name, sizeof (name), "X-Value-%u", i);
+		requests_check_value (cerver_http_request_header_with_name (context, name));
+	}
+
+	requests_handled_send (context);
+
+}
+
 static void requests_parts_handler (CerverHttpContext *context) {
 
 	for (unsigned int i = 0; i < REQUESTS_PARTS; i++) {
@@ -131,6 +160,18 @@ static void requests_parts_handler (CerverHttpContext *context) {
 
 }
 
+// a file that is always there, and a header that does not fit in the buffer of its response
+static void requests_file_handler (CerverHttpContext *context) {
+
+	requests_handled += 1;
+	requests_with_header += 1;
+
+	(void) cerver_http_response_set_header_with_name (context, "X-Long", requests_long_value);
+
+	(void) cerver_http_response_send_file (context, "/etc/passwd");
+
+}
+
 static void requests_cerver_create (void) {
 
 	requests_cerver = cerver_create (
@@ -144,6 +185,8 @@ static void requests_cerver_create (void) {
 
 	(void) cerver_http_group_get (api, "query", requests_query_handler);
 	(void) cerver_http_group_post (api, "form", requests_form_handler);
+	(void) cerver_http_group_get (api, "file", requests_file_handler);
+	(void) cerver_http_group_get (api, "headers", requests_headers_handler);
 
 	CerverHttpEndpoint *parts = cerver_http_group_post (api, "parts", requests_parts_handler);
 	cerver_http_endpoint_set_modifier (parts, HTTP_ROUTE_MODIFIER_MULTI_PART);
@@ -214,6 +257,18 @@ static void requests_create (void) {
 		"Content-Length: %zu\r\n\r\n%s", length, body
 	);
 
+	length = (size_t) snprintf (
+		requests_headers, REQUESTS_REQUEST_SIZE, "GET /api/headers HTTP/1.1\r\nHost: localhost\r\n"
+	);
+
+	for (unsigned int i = 0; i < REQUESTS_HEADERS; i++) {
+		length += (size_t) snprintf (
+			requests_headers + length, REQUESTS_REQUEST_SIZE - length, "X-Value-%u: %s\r\n", i, requests_long_value
+		);
+	}
+
+	(void) snprintf (requests_headers + length, REQUESTS_REQUEST_SIZE - length, "\r\n");
+
 }
 
 static void requests_feed_connection (Connection *connection, const char *request) {
@@ -251,10 +306,13 @@ static void requests_check_response (const int fd, const bool handled) {
 	char response[REQUESTS_RESPONSE_SIZE] = { 0 };
 	const ssize_t length = read (fd, response, REQUESTS_RESPONSE_SIZE - 1);
 
+	(void) memcpy (requests_response, response, REQUESTS_RESPONSE_SIZE);
+
 	if ((length > 0) && !handled) {
 		test_check (!requests_has_status (response, REQUESTS_STATUS_OK), "a request that was not handled has a 200");
 
 		if (requests_has_status (response, REQUESTS_STATUS_FAILED)) requests_failed += 1;
+		if (requests_has_status (response, REQUESTS_STATUS_LIMITED)) requests_limited += 1;
 	}
 
 	while (read (fd, response, REQUESTS_RESPONSE_SIZE) > 0);
@@ -318,6 +376,42 @@ static void requests_sweep (const char *name, char *request) {
 
 }
 
+// each allocation of the response fails in its own run: the client gets a header first, or nothing
+static void requests_responses_header (void) {
+
+	unsigned int triggered = 0;
+	unsigned int calls = 0;
+	unsigned int errors = 0;
+
+	do {
+		triggered = faults_triggered (FAULTS_FUNCTION_MALLOC);
+
+		const unsigned int with_header = requests_with_header;
+
+		faults_arm_after (FAULTS_FUNCTION_MALLOC, true, FAULTS_ANY_SIZE, calls);
+		requests_feed (requests_file);
+		faults_disarm (FAULTS_FUNCTION_MALLOC);
+
+		test_check (
+			!requests_response[0] || requests_has_status (requests_response, REQUESTS_STATUS_START),
+			"a response was sent without its header"
+		);
+
+		if ((requests_with_header > with_header) && requests_has_status (requests_response, REQUESTS_STATUS_FAILED)) {
+			errors += 1;
+		}
+
+		calls += 1;
+	} while (faults_triggered (FAULTS_FUNCTION_MALLOC) > triggered);
+
+	// the last run did not fail
+	test_check (requests_has_status (requests_response, REQUESTS_STATUS_OK), "the file was not sent");
+	test_check_ptr (strstr (requests_response, requests_long_value));
+
+	test_check (errors, "a response without its header was not answered with an error");
+
+}
+
 #pragma endregion
 
 void faults_tests_requests (void) {
@@ -334,6 +428,12 @@ void faults_tests_requests (void) {
 	requests_sweep ("request query", requests_query);
 	requests_sweep ("request form", requests_form);
 	requests_sweep ("request parts", requests_parts);
+	requests_sweep ("request headers", requests_headers);
+
+	// none of its headers is over a limit: what a client can not fix is never answered with a 431
+	test_check_unsigned_eq (requests_limited, 0, NULL);
+
+	requests_responses_header ();
 
 	test_check_unsigned_eq (cerver_teardown (requests_cerver), 0, NULL);
 	requests_cerver = NULL;

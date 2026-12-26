@@ -383,7 +383,8 @@ CERVER_EXPORT void cerver_http_client_set_max_waiting (
  * @warning A server that does not speak HTTP/2 fails every request: the client does not go back to HTTP/1.1.
  * @warning A request whose connection ends without a GOAWAY frame, after it was sent, fails with
  * CERVER_HTTP_CLIENT_ERROR_RECEIVE and is never sent again, whatever its method: the server could have processed
- * it. HTTP/1.1 sends once more a request that found closed a connection that was kept.
+ * it. HTTP/1.1 sends once more a request that found closed a connection that was kept, when its method is idempotent
+ * (GET, HEAD, OPTIONS, TRACE, PUT and DELETE) or when no byte of it was sent.
  * @note A request whose headers are more than what its server takes (SETTINGS_MAX_HEADER_LIST_SIZE) is not sent: it
  * fails with CERVER_HTTP_CLIENT_ERROR_SEND, and it is safe to send it again with less. The ones that HTTP/2 does not
  * send (Connection, Keep-Alive, Proxy-Connection, Upgrade and a TE without trailers) are also counted.

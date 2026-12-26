@@ -609,6 +609,12 @@ struct _Cerver {
 	 */
 	CerverListenerTls listener_tls;
 
+	/**
+	 * @brief cerver_start () failed, so the cerver can not be started again; only cerver_start () uses it.
+	 * @since 3.0b-30
+	 */
+	bool start_failed;
+
 };
 
 /** @brief A cerver, see struct _Cerver. */
@@ -869,6 +875,8 @@ CERVER_EXPORT void cerver_set_io_threads (
  * @brief Sets the connections that a cerver with CERVER_HANDLER_TYPE_EVENTS has at most at the same time.
  *
  * At the limit the cerver stops accepting, and the new connections wait in the listen backlog until one ends.
+ * The event loops of a cerver share the limit and accept at the same time: with more than one (cerver_set_io_threads ())
+ * a burst can take a few connections over it.
  *
  * @param[in,out] cerver the cerver
  * @param[in] max_connections the limit, 0 keeps the current value; the default is

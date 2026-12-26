@@ -40,6 +40,7 @@
 #include <cerver/http/core/settings.h>
 #include <cerver/http/core/uploads.h>
 #include <cerver/http/headers/types.h>
+#include "cerver/http/requests/multipart.h"
 #include <cerver/http/requests/request.h>
 #include <cerver/http/responses/response.h>
 #include "cerver/http/routes/internal.h"
@@ -1133,6 +1134,10 @@ static char loop_parts_data[LOOP_PARTS_DATA_SIZE] = { 0 };
 static size_t loop_parts_length = 0;
 static char loop_parts_thread[LOOP_THREAD_NAME_SIZE] = { 0 };
 
+// the bytes that are added to a file when it ends, as if they were taken before, and the size that it has then
+static size_t loop_parts_added = 0;
+static size_t loop_parts_size = 0;
+
 // the name of the part that the handlers of the test do not take
 static const char *loop_parts_forbidden = { "forbidden" };
 
@@ -1173,7 +1178,12 @@ static CerverHttpStatus loop_part_data (
 static CerverHttpStatus loop_part_ended (CerverHttpContext *context, const CerverHttpPart *part) {
 
 	(void) context;
-	(void) part;
+
+	if (cerver_http_part_is_file (part)) {
+		((MultiPart *) part)->total_wrote += __atomic_load_n (&loop_parts_added, __ATOMIC_SEQ_CST);
+
+		__atomic_store_n (&loop_parts_size, cerver_http_part_size (part), __ATOMIC_SEQ_CST);
+	}
 
 	test_counter_add (&loop_parts_ended);
 
@@ -3588,6 +3598,16 @@ static void test_loop_parts (void) {
 
 	// the bytes of the value that the handlers took are not the ones of a file
 	loop_file_stats_expect (loop_parts_endpoint, 1);
+
+	// a file can have more bytes than the ones that 32 bits count
+	const size_t size = __atomic_load_n (&loop_parts_size, __ATOMIC_SEQ_CST);
+	test_check (size > 0, "the file does not have a size");
+
+	__atomic_store_n (&loop_parts_added, UINT32_MAX, __ATOMIC_SEQ_CST);
+	loop_parts_exchange (client, loop_parts_head, loop_events_thread);
+	__atomic_store_n (&loop_parts_added, 0, __ATOMIC_SEQ_CST);
+
+	test_check_unsigned_eq (__atomic_load_n (&loop_parts_size, __ATOMIC_SEQ_CST), size + UINT32_MAX, NULL);
 
 	// the rejected request: its status, and its connection is closed
 	loop_parts_reset ();

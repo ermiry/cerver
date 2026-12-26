@@ -50,7 +50,7 @@
 #define FEATURES_TEST_PORT					((1 << 13) + (1 << 10) + (1 << 9))
 #define FEATURES_TEST_ADDRESS				"127.0.0.1"
 
-#define FEATURES_TEST_RESPONSE_SIZE			(1 << 16)
+#define FEATURES_TEST_RESPONSE_SIZE			(1 << 17)
 
 #define FEATURES_TEST_CONNECT_RETRIES		(1 << 8)
 // 2^22 ns
@@ -510,6 +510,8 @@ static void features_cerver_start (void) {
 	cerver_http_admin_set_path (http_cerver, "/features");
 	cerver_http_enable_admin_info_route (http_cerver, true);
 	cerver_http_enable_admin_head_handlers (http_cerver, true);
+	cerver_http_enable_admin_options_handlers (http_cerver, true);
+	cerver_http_enable_admin_cors_headers (http_cerver, true);
 
 	features_routes (http_cerver);
 
@@ -537,6 +539,8 @@ static void features_cerver_stop (void) {
 #pragma endregion
 
 #pragma region client
+
+#define FEATURES_TEST_PREFLIGHT_SIZE		(1 << 15)
 
 typedef struct FeaturesResponse {
 
@@ -758,6 +762,92 @@ static void test_features_cors (void) {
 	features_get ("/plain/small", "Origin: https://ermiry.com\r\n", &response);
 	features_expect_no_header (&response, "Access-Control-Allow-Origin");
 	features_expect_no_header (&response, "Vary");
+
+}
+
+static void features_preflight (
+	const char *path, const char *origin, const char *headers, FeaturesResponse *response
+) {
+
+	char *request = (char *) malloc (FEATURES_TEST_PREFLIGHT_SIZE);
+	test_check_ptr (request);
+
+	const int length = snprintf (
+		request, FEATURES_TEST_PREFLIGHT_SIZE,
+		"OPTIONS %s HTTP/1.1\r\nHost: localhost\r\nOrigin: %s\r\n"
+		"Access-Control-Request-Method: GET\r\n%s%s%s\r\n",
+		path, origin,
+		headers ? "Access-Control-Request-Headers: " : "", headers ? headers : "", headers ? "\r\n" : ""
+	);
+
+	test_check ((length > 0) && (length < FEATURES_TEST_PREFLIGHT_SIZE), NULL);
+
+	features_request (request, (size_t) length, response);
+
+	free (request);
+
+}
+
+// a preflight that asks for more headers than the ones that a response can have is answered with an error:
+// without them its browser would block the request and nothing would say why
+static void features_preflight_large (const char *path) {
+
+	char *headers = (char *) malloc (HTTP_HEADERS_BUFFER_MAX + 1);
+	test_check_ptr (headers);
+	(void) memset (headers, 'h', HTTP_HEADERS_BUFFER_MAX);
+	headers[HTTP_HEADERS_BUFFER_MAX] = '\0';
+
+	FeaturesResponse response;
+	features_preflight (path, features_origin, headers, &response);
+	features_expect_status (&response, "HTTP/1.1 431");
+	features_expect_no_header (&response, "Access-Control-Allow-Headers");
+
+	free (headers);
+
+}
+
+static void test_features_preflight (void) {
+
+	FeaturesResponse response;
+
+	features_preflight ("/features/small", features_origin, "authorization, x-request-id", &response);
+	features_expect_status (&response, "HTTP/1.1 204");
+	features_expect_header (&response, "Access-Control-Allow-Headers", "authorization, x-request-id");
+
+	features_preflight_large ("/features/small");
+
+}
+
+// the preflight of an admin route allows the headers that it asks for, like the one of its token
+static void test_features_admin_preflight (void) {
+
+	FeaturesResponse response;
+
+	features_preflight ("/features/cerver/info", features_origin, "authorization, x-request-id", &response);
+	features_expect_status (&response, "HTTP/1.1 204");
+	features_expect_header (&response, "Access-Control-Allow-Origin", features_origin);
+	features_expect_header (&response, "Access-Control-Allow-Methods", "GET, HEAD, OPTIONS");
+	features_expect_header (&response, "Access-Control-Allow-Headers", "authorization, x-request-id");
+
+	features_preflight ("/features/cerver/info", features_origin, NULL, &response);
+	features_expect_status (&response, "HTTP/1.1 204");
+	features_expect_header (&response, "Access-Control-Allow-Origin", features_origin);
+	features_expect_no_header (&response, "Access-Control-Allow-Headers");
+
+	features_preflight ("/features/cerver/info", features_other_origin, "authorization", &response);
+	features_expect_status (&response, "HTTP/1.1 204");
+	features_expect_no_header (&response, "Access-Control-Allow-Origin");
+	features_expect_no_header (&response, "Access-Control-Allow-Headers");
+
+	// only the preflight has them
+	features_get (
+		"/features/cerver/info",
+		"Origin: https://ermiry.com\r\nAccess-Control-Request-Headers: authorization\r\n", &response
+	);
+	features_expect_status (&response, "HTTP/1.1 200");
+	features_expect_no_header (&response, "Access-Control-Allow-Headers");
+
+	features_preflight_large ("/features/cerver/info");
 
 }
 
@@ -1416,6 +1506,8 @@ static void features_tests (void) {
 	test_features_request_id ();
 	test_features_client_ip ();
 	test_features_cors ();
+	test_features_preflight ();
+	test_features_admin_preflight ();
 	test_features_etag ();
 	test_features_static_files ();
 	test_features_compression ();

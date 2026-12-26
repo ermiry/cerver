@@ -162,7 +162,9 @@ CERVER_EXPORT void cerver_http_set_default_delete_custom_data (
  * @param[in] type the header
  * @param[in] actual_header the value, copied
  * @retval 0 the header was added
- * @retval 1 a NULL argument or it could not be set
+ * @retval 1 a NULL argument, a value that is not valid or a header that does not fit; the cerver keeps the one that it
+ * had
+ * @note Add them before the cerver starts, after that it returns 1: its threads read them without a lock.
  */
 CERVER_PUBLIC u8 cerver_http_add_responses_header (
 	CerverHttp *http_cerver,
@@ -177,7 +179,9 @@ CERVER_PUBLIC u8 cerver_http_add_responses_header (
  * @param[in] name the name of the header
  * @param[in] value the value, copied
  * @retval 0 the header was added
- * @retval 1 a NULL argument or it could not be set
+ * @retval 1 a NULL argument, a value that is not valid or a header that does not fit; the cerver keeps the one that it
+ * had
+ * @note Add them before the cerver starts, after that it returns 1: its threads read them without a lock.
  */
 CERVER_PUBLIC u8 cerver_http_add_responses_header_with_name (
 	CerverHttp *http_cerver, const char *name, const char *value

@@ -1230,16 +1230,42 @@ static void http_client_exchange_fail (
 
 }
 
+// a request that its server can have handled is only sent again when to do it twice is the same as to do it once
+// (RFC 9110 section 9.2.2)
+static bool http_client_method_is_idempotent (const CerverHttpMethod method) {
+
+	bool is_idempotent = false;
+
+	switch (method) {
+		case REQUEST_METHOD_GET:
+		case REQUEST_METHOD_HEAD:
+		case REQUEST_METHOD_OPTIONS:
+		case REQUEST_METHOD_TRACE:
+		case REQUEST_METHOD_PUT:
+		case REQUEST_METHOD_DELETE:
+			is_idempotent = true;
+			break;
+
+		default: break;
+	}
+
+	return is_idempotent;
+
+}
+
 // a connection that was kept can have been closed by its server at any moment: a request that found it like
 // that, before any byte of its response, is sent again in a new connection, once, with the place of its
-// destination that the one that was kept had
+// destination that the one that was kept had. Once a byte of it can have left, only if its method allows it
 static void http_client_exchange_broken (
-	CerverHttpClientRequest *request, const CerverHttpClientError error, const int code
+	CerverHttpClientRequest *request, const CerverHttpClientError error, const int code, const bool unsent
 ) {
 
 	const HttpClientConnection *connection = request->connection;
 
-	if (connection && connection->reused && !request->response.started && !request->retried) {
+	if (
+		connection && connection->reused && !request->response.started && !request->retried
+		&& (unsent || http_client_method_is_idempotent (request->method))
+	) {
 		request->retried = true;
 		request->sent = 0;
 
@@ -1269,7 +1295,7 @@ static void http_client_exchange_send (CerverHttpClientRequest *request) {
 		http_client_connection_backend (connection), &connection->source.handle,
 		request->output + request->sent, request->output_length - request->sent
 	)) {
-		http_client_exchange_broken (request, CERVER_HTTP_CLIENT_ERROR_SEND, errno);
+		http_client_exchange_broken (request, CERVER_HTTP_CLIENT_ERROR_SEND, errno, !request->sent);
 	}
 
 }
@@ -1284,7 +1310,7 @@ static void http_client_exchange_begin (CerverHttpClientRequest *request) {
 	event_loop_source_timer_clear (&connection->source);
 
 	if (!http_client_connection_listens (connection)) {
-		http_client_exchange_broken (request, CERVER_HTTP_CLIENT_ERROR_RECEIVE, errno);
+		http_client_exchange_broken (request, CERVER_HTTP_CLIENT_ERROR_RECEIVE, errno, true);
 	}
 
 	else {
@@ -1296,7 +1322,7 @@ static void http_client_exchange_begin (CerverHttpClientRequest *request) {
 static void http_client_exchange_sent (CerverHttpClientRequest *request, const int result) {
 
 	if (result < 0) {
-		http_client_exchange_broken (request, CERVER_HTTP_CLIENT_ERROR_SEND, -result);
+		http_client_exchange_broken (request, CERVER_HTTP_CLIENT_ERROR_SEND, -result, !request->sent);
 	}
 
 	else {
@@ -1324,7 +1350,7 @@ static void http_client_exchange_ended (CerverHttpClientRequest *request) {
 	}
 
 	else {
-		http_client_exchange_broken (request, CERVER_HTTP_CLIENT_ERROR_RECEIVE, 0);
+		http_client_exchange_broken (request, CERVER_HTTP_CLIENT_ERROR_RECEIVE, 0, false);
 	}
 
 }
@@ -1564,13 +1590,34 @@ static void http_client_resolve_take (CerverHttpClientRequest *request, const st
 
 }
 
+// the client is not released before the last use of the loop of its request
+static void http_client_resolve_give (CerverHttpClientRequest *request) {
+
+	CerverHttpClient *client = request->client;
+
+	event_loop_source_give (&request->source);
+
+	(void) __atomic_sub_fetch (&client->n_resolving, 1, __ATOMIC_SEQ_CST);
+
+}
+
+// the pool of the cerver dropped the work: the request goes back to its loop without addresses
+static void http_client_resolve_dropped (void *request_ptr) {
+
+	CerverHttpClientRequest *request = (CerverHttpClientRequest *) request_ptr;
+
+	request->resolve_code = EAI_FAIL;
+
+	http_client_resolve_give (request);
+
+}
+
 // looks for the address of the host of a request and gives the request back to its loop; in a thread of the
 // pool of the cerver of its client, or in its own thread for a client alone. The client is not released while
 // one of these runs: the thread still uses the loop after it gave the request
 static void http_client_resolve_work (void *request_ptr) {
 
 	CerverHttpClientRequest *request = (CerverHttpClientRequest *) request_ptr;
-	CerverHttpClient *client = request->client;
 
 	char port[HTTP_CLIENT_PORT_SIZE] = { 0 };
 	(void) snprintf (port, HTTP_CLIENT_PORT_SIZE, HTTP_CLIENT_PORT_FORMAT, (unsigned int) request->port);
@@ -1587,9 +1634,7 @@ static void http_client_resolve_work (void *request_ptr) {
 
 	if (found) freeaddrinfo (found);
 
-	event_loop_source_give (&request->source);
-
-	(void) __atomic_sub_fetch (&client->n_resolving, 1, __ATOMIC_SEQ_CST);
+	http_client_resolve_give (request);
 
 }
 
@@ -1619,7 +1664,11 @@ static bool http_client_resolve_submit (CerverHttpClientRequest *request) {
 	const CerverHttpClient *client = request->client;
 
 	return client->http_cerver ?
-		!thpool_add_work (client->http_cerver->cerver->thpool, http_client_resolve_work, request) :
+		!thpool_add_work_with_reject (
+			client->http_cerver->cerver->thpool,
+			http_client_resolve_work, http_client_resolve_dropped,
+			request
+		) :
 		http_client_resolve_alone (request);
 
 }
@@ -2517,7 +2566,7 @@ static void http_client_connection_received (
 	CerverHttpClientRequest *request = connection->request;
 
 	if (!request) http_client_connection_close (connection);
-	else if (completion->result < 0) http_client_exchange_broken (request, CERVER_HTTP_CLIENT_ERROR_RECEIVE, -completion->result);
+	else if (completion->result < 0) http_client_exchange_broken (request, CERVER_HTTP_CLIENT_ERROR_RECEIVE, -completion->result, false);
 	else if (!completion->result) http_client_exchange_ended (request);
 	else http_client_exchange_received (request, completion->data, (size_t) completion->result);
 

@@ -108,13 +108,14 @@ static inline bool http_multipart_event (
 
 #pragma region states
 
-// the boundary that starts the body, and the CRLF after it
+// the boundary that starts the body, and the CRLF after it: a form without parts only has its last boundary
 static HttpMultipartStep http_multipart_start_boundary (CerverHttpMultipart *multipart, const char byte) {
 
 	HttpMultipartStep step = HTTP_MULTIPART_STEP_NEXT;
 
 	if (multipart->index == multipart->boundary_length) {
 		if (byte == HTTP_MULTIPART_CR) multipart->index += 1;
+		else if (byte == HTTP_MULTIPART_HYPHEN) multipart->state = HTTP_MULTIPART_STATE_FINAL_HYPHEN;
 		else step = HTTP_MULTIPART_STEP_STOP;
 	}
 
