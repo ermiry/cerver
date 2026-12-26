@@ -302,6 +302,18 @@ CERVER_HIDDEN unsigned int cerver_listeners_listen (Cerver *cerver);
 
 /**
  * @internal
+ * @brief Listens in a socket of a cerver; the connections of a web one send each response at once, without waiting
+ * for the ACK of the one before it.
+ *
+ * @param[in] cerver the cerver
+ * @param[in] sock the socket, already bound
+ * @retval 0 it listens
+ * @retval -1 on error, with errno
+ */
+CERVER_HIDDEN int cerver_socket_listen (const Cerver *cerver, const i32 sock);
+
+/**
+ * @internal
  * @brief Shuts down the listeners that were added, to wake up the thread that waits for them.
  *
  * @param[in] cerver the cerver

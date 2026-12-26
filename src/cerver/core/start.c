@@ -293,7 +293,7 @@ i32 cerver_network_listen_socket_create (
 		if (
 			!sock_set_blocking (sock, false)
 			|| cerver_network_socket_bind (cerver, sock, address)
-			|| listen (sock, cerver->connection_queue)
+			|| cerver_socket_listen (cerver, sock)
 		) {
 			cerver_log_error (
 				"Failed to create a listening socket of cerver %s - errno %d",
