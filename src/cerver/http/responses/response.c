@@ -311,20 +311,26 @@ static void http_response_headers_changed (HttpResponse *response) {
 
 }
 
+static u8 http_response_header_set_value (
+	HttpResponse *response, const http_header type,
+	const char *value, const size_t value_length
+) {
+
+	const u8 retval = http_headers_set (http_response_headers (response), type, value, value_length);
+
+	if (!retval) http_response_headers_changed (response);
+	else http_headers_log_rejected (&response->headers, http_header_to_string (type), value, value_length);
+
+	return retval;
+
+}
+
 u8 http_response_header_set (
 	HttpResponse *response, const http_header type, const char *value
 ) {
 
-	u8 retval = 1;
-
-	if (response && value) {
-		retval = http_headers_set (http_response_headers (response), type, value, strlen (value));
-
-		if (!retval) http_response_headers_changed (response);
-		else http_headers_log_rejected (&response->headers, http_header_to_string (type), value, strlen (value));
-	}
-
-	return retval;
+	return (response && value) ?
+		http_response_header_set_value (response, type, value, strlen (value)) : 1;
 
 }
 
@@ -511,7 +517,7 @@ static u8 http_response_header_format_long (
 	if (value) {
 		(void) vsnprintf (value, length + 1, format, args);
 
-		retval = http_response_header_set (response, type, value);
+		retval = http_response_header_set_value (response, type, value, length);
 
 		free (value);
 	}
@@ -539,7 +545,7 @@ u8 http_response_add_custom_header (
 
 		if (written >= 0) {
 			retval = (written < HTTP_RESPONSE_HEADER_FORMAT_SIZE) ?
-				http_response_header_set (response, type, value) :
+				http_response_header_set_value (response, type, value, (size_t) written) :
 				http_response_header_format_long (response, type, (size_t) written, format, again);
 		}
 
