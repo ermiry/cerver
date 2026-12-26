@@ -19,6 +19,7 @@
 #include <cerver/client/connect.h>
 #include <cerver/client/events.h>
 #include <cerver/client/requests.h>
+#include <cerver/collections/htab.h>
 #include <cerver/connection/connection.h>
 #include <cerver/connection/data.h>
 #include <cerver/connection/end.h>
@@ -2309,11 +2310,12 @@ static void test_core_handler_data_never_started (void) {
 }
 
 #define CORE_ROGUE_BYTE				"x"
-#define CORE_ROGUE_WAIT_MS			(TEST_WAIT_SECONDS * 1000)
+#define CORE_ROGUE_WAIT_MS			256
 
 // a fd of the poll whose client was removed by another thread has no socket in its receive:
-// the poll closes it like a rogue connection (it read from the NULL socket and the cerver crashed)
-static void test_core_poll_rogue_fd (void) {
+// the poll stops watching it, and only its connection closes it
+// it is the same for a fd whose client is still in the cerver without the connection
+static void core_poll_rogue_fd (const bool with_client) {
 
 	core_counters_reset ();
 
@@ -2330,26 +2332,48 @@ static void test_core_poll_rogue_fd (void) {
 	Connection *connection = connection_create_empty ();
 	test_check_ptr (connection);
 	connection->socket->sock_fd = pair[0];
+	__atomic_store_n (&connection->active, true, __ATOMIC_RELEASE);
+
+	Client *client = client_create ();
+	test_check_ptr (client);
+	if (with_client) {
+		test_check_int_eq (
+			htab_insert (cerver->client_sock_fd_map, &pair[0], sizeof (i32), client, sizeof (Client)), 0, NULL
+		);
+	}
 
 	test_check_unsigned_eq (cerver_poll_register_connection (cerver, connection), 0, NULL);
 	test_check_int_eq ((int) write (pair[1], CORE_ROGUE_BYTE, sizeof (CORE_ROGUE_BYTE)), (int) sizeof (CORE_ROGUE_BYTE), NULL);
 
-	// the poll closes the rogue fd, so its other end reads the end of the stream,
-	// or a reset because the byte was not read
-	struct pollfd peer = { pair[1], POLLIN, 0 };
-	test_check_int_eq (poll (&peer, 1, CORE_ROGUE_WAIT_MS), 1, "the poll did not close the rogue fd");
+	const struct timespec interval = { 0, TEST_WAIT_POLL_NANOSECONDS };
+	const double deadline = test_wait_now () + (double) TEST_WAIT_SECONDS;
+	while (CERVER_STATS_GET (cerver->stats->current_active_client_connections) && (test_wait_now () < deadline)) {
+		(void) nanosleep (&interval, NULL);
+	}
 
-	char byte = 0;
-	test_check ((int) read (pair[1], &byte, sizeof (byte)) <= 0, "the rogue fd was not closed");
+	test_check (!CERVER_STATS_GET (cerver->stats->current_active_client_connections), "the poll kept the rogue fd");
+
+	struct pollfd peer = { pair[1], POLLIN, 0 };
+	test_check_int_eq (poll (&peer, 1, CORE_ROGUE_WAIT_MS), 0, "the poll closed the fd of a connection");
 
 	test_check (cerver_is_running (cerver), "the cerver stopped");
 
-	// the cerver closed the fd, the connection must not close it again
-	connection->socket->sock_fd = -1;
+	// a new connection can have the same fd
+	test_check (!htab_get (cerver->client_sock_fd_map, &pair[0], sizeof (i32)), "the cerver kept the client of the fd");
+
+	client_delete (client);
 	connection_delete (connection);
+	test_check_int_eq (poll (&peer, 1, CORE_ROGUE_WAIT_MS), 1, "the connection did not close its fd");
 	(void) close (pair[1]);
 
 	core_cerver_stop (&core);
+
+}
+
+static void test_core_poll_rogue_fd (void) {
+
+	core_poll_rogue_fd (false);
+	core_poll_rogue_fd (true);
 
 }
 
