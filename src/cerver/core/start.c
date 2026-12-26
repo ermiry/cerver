@@ -1497,7 +1497,8 @@ static bool cerver_start_cancelled (Cerver *cerver) {
 
 		cerver_log (
 			LOG_TYPE_WARNING, LOG_TYPE_CERVER,
-			"The cerver %s was stopped before it started!",
+			cerver->start_failed ?
+				"The cerver %s already failed to start!" : "The cerver %s was stopped before it started!",
 			cerver->info->name
 		);
 	}
@@ -1545,7 +1546,8 @@ u8 cerver_start (Cerver *cerver) {
 	if (cerver && !cerver_is_running (cerver)) {
 		cerver_set_running (cerver, true);
 
-		if (cerver_start_cancelled (cerver)) return 0;
+		// the stop of a start that failed is not one that the application requested
+		if (cerver_start_cancelled (cerver)) return cerver->start_failed ? 1 : 0;
 
 		cerver_start_ignore_sigpipe (cerver);
 
@@ -1626,7 +1628,10 @@ u8 cerver_start (Cerver *cerver) {
 
 		// the error of the step that failed, before the stop can change it
 		const int error = errno;
-		if (retval) cerver_start_failed_log (cerver, error);
+		if (retval) {
+			cerver->start_failed = true;
+			cerver_start_failed_log (cerver, error);
+		}
 
 		// the accept loop has ended or the cerver failed to start
 		cerver_stop_request (cerver);
