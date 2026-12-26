@@ -1578,7 +1578,8 @@ static bool http_receive_select_own (HttpReceive *http_receive) {
 }
 
 // selects how the request will be answered with the routes tree
-static void http_receive_select_tree (HttpReceive *http_receive) {
+// returns 0 on success, 1 without memory for the params of its path: no route can be looked for
+static int http_receive_select_tree (HttpReceive *http_receive) {
 
 	HttpRequest *request = http_receive->request;
 	const HttpTree *tree = http_receive->http_cerver->tree;
@@ -1593,10 +1594,12 @@ static void http_receive_select_tree (HttpReceive *http_receive) {
 		arena, tree->max_params * sizeof (HttpRequestParam)
 	) : NULL;
 
+	if (!params) return 1;
+
 	bool redirect = false;
 	HttpRouteMatch match = { NULL, 0 };
 	HttpReceiveSkipped skipped = { false, NULL };
-	const bool found = params && http_receive_select_node (
+	const bool found = http_receive_select_node (
 		tree, request, listener, params, &match, &redirect, &skipped
 	);
 
@@ -1628,12 +1631,15 @@ static void http_receive_select_tree (HttpReceive *http_receive) {
 
 	else if (http_receive->hidden) http_receive->dispatch = HTTP_RECEIVE_DISPATCH_NOT_FOUND;
 
+	return 0;
+
 }
 
 // selects how the request will be answered: by cerver, or with the routes tree
-static void http_receive_select (HttpReceive *http_receive) {
+// returns 0 on success, 1 on error
+static int http_receive_select (HttpReceive *http_receive) {
 
-	if (!http_receive_select_own (http_receive)) http_receive_select_tree (http_receive);
+	return http_receive_select_own (http_receive) ? 0 : http_receive_select_tree (http_receive);
 
 }
 
@@ -2011,7 +2017,9 @@ static int http_receive_headers_select (HttpReceive *http_receive, const CerverH
 	}
 
 	http_receive->type = HTTP_RECEIVE_TYPE_ROUTE;
-	http_receive_select (http_receive);
+	if (http_receive_select (http_receive)) {
+		return http_receive_reject (http_receive, server_error, HTTP_RECEIVE_STATUS_PARSER_ERROR);
+	}
 
 	const HttpEndpoint *endpoint = http_receive->endpoint;
 

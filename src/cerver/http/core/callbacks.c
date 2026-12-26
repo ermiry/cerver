@@ -259,62 +259,76 @@ static inline bool http_custom_header_value_fits (
 
 }
 
+// what happened with a custom header of a request
+typedef enum HttpCustomHeaderResult {
+
+	HTTP_CUSTOM_HEADER_RESULT_SAVED			= 0,
+	// the client sent more than its limit
+	HTTP_CUSTOM_HEADER_RESULT_LIMIT			= 1,
+	// the cerver has no memory for it
+	HTTP_CUSTOM_HEADER_RESULT_MEMORY		= 2
+
+} HttpCustomHeaderResult;
+
 // joins a new value to a custom header that was already received
-// returns 0 on success, 1 if the joined value does not fit
-static int http_receive_join_custom_header (
+static HttpCustomHeaderResult http_receive_join_custom_header (
 	HttpRequest *request,
 	HttpCustomHeader *existing, const char *value, const size_t value_len,
 	const size_t max_value_size
 ) {
 
-	int retval = 1;
+	HttpCustomHeaderResult result = HTTP_CUSTOM_HEADER_RESULT_LIMIT;
 
 	const size_t new_len = existing->value->len
 		+ HTTP_HEADER_VALUES_SEPARATOR_LEN + value_len;
 
-	Arena *arena = http_request_get_arena (request);
-	if (arena && http_custom_header_value_fits (new_len, max_value_size)) {
-		retval = http_header_values_join_arena (arena, &existing->value, value, value_len);
+	if (http_custom_header_value_fits (new_len, max_value_size)) {
+		Arena *arena = http_request_get_arena (request);
+
+		result = (arena && !http_header_values_join_arena (arena, &existing->value, value, value_len)) ?
+			HTTP_CUSTOM_HEADER_RESULT_SAVED : HTTP_CUSTOM_HEADER_RESULT_MEMORY;
 	}
 
-	return retval;
+	return result;
 
 }
 
 // adds a new custom header to the request
-// returns 0 on success, 1 if the value does not fit
-static int http_receive_add_custom_header (
+static HttpCustomHeaderResult http_receive_add_custom_header (
 	HttpRequest *request,
 	const String *field, const char *value, const size_t value_len,
 	const size_t max_value_size
 ) {
 
-	int retval = 1;
+	HttpCustomHeaderResult result = HTTP_CUSTOM_HEADER_RESULT_LIMIT;
 
-	Arena *arena = http_request_get_arena (request);
-	if (arena && http_custom_header_value_fits (value_len, max_value_size)) {
+	if (http_custom_header_value_fits (value_len, max_value_size)) {
+		result = HTTP_CUSTOM_HEADER_RESULT_MEMORY;
+
 		HttpCustomHeader *previous = request->current_custom_header;
 		http_request_set_current_custom_header (request, field->str);
 
 		HttpCustomHeader *custom_header = request->current_custom_header;
-		if (custom_header && (custom_header != previous)) {
-			retval = (int) http_custom_header_set_value (arena, custom_header, value, value_len);
+		if (
+			custom_header && (custom_header != previous)
+			&& !http_custom_header_set_value (http_request_get_arena (request), custom_header, value, value_len)
+		) {
+			result = HTTP_CUSTOM_HEADER_RESULT_SAVED;
 		}
 	}
 
-	return retval;
+	return result;
 
 }
 
 // saves a custom header, a repeated one is joined with HTTP_HEADER_VALUES_SEPARATOR
-// returns 0 on success, 1 if the header does not fit
-static int http_receive_close_custom_header (
+static HttpCustomHeaderResult http_receive_close_custom_header (
 	HttpRequest *request,
 	const String *field, const char *value, const size_t value_len,
 	const size_t max_value_size
 ) {
 
-	if (field->len >= HTTP_CUSTOM_HEADER_SIZE) return 1;
+	if (field->len >= HTTP_CUSTOM_HEADER_SIZE) return HTTP_CUSTOM_HEADER_RESULT_LIMIT;
 
 	HttpCustomHeader *existing = http_request_custom_header_find (request, field->str);
 
@@ -465,13 +479,21 @@ static int http_receive_save_header (
 	const String *name = http_receive_string_view (http_receive, head + field->name.offset, field->name.length);
 	if (!name) return http_receive_reject (http_receive, server_error, HTTP_RECEIVE_STATUS_PARSER_ERROR);
 
-	return http_receive_close_custom_header (
+	const HttpCustomHeaderResult result = http_receive_close_custom_header (
 		http_receive->request, name, value, value_len,
 		http_receive->http_cerver->max_custom_header_size
-	) ?
-		http_receive_reject (
-			http_receive, header_fields_too_large_error, HTTP_RECEIVE_STATUS_LIMIT
-		) : 0;
+	);
+
+	int retval = 0;
+	if (result == HTTP_CUSTOM_HEADER_RESULT_LIMIT) {
+		retval = http_receive_reject (http_receive, header_fields_too_large_error, HTTP_RECEIVE_STATUS_LIMIT);
+	}
+
+	else if (result == HTTP_CUSTOM_HEADER_RESULT_MEMORY) {
+		retval = http_receive_reject (http_receive, server_error, HTTP_RECEIVE_STATUS_PARSER_ERROR);
+	}
+
+	return retval;
 
 }
 
