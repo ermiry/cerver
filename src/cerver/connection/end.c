@@ -116,7 +116,7 @@ static bool connection_end_request (Connection *connection) {
 #pragma region end
 
 // the packets that were not sent are deleted
-static void connection_send_queue_clear (Connection *connection) {
+void connection_send_queue_clear (Connection *connection) {
 
 	Job *job = NULL;
 	while ((job = (Job *) job_queue_pull (connection->send_queue))) {
