@@ -137,7 +137,8 @@ CERVER_EXPORT u8 client_connect_and_start_async (
 /**
  * @brief Closes the socket of the connection and sets it as inactive, triggering CLIENT_EVENT_CONNECTION_CLOSE.
  *
- * It does not send a close connection packet to the cerver.
+ * It does not send a close connection packet to the cerver. In a cerver, the thread that receives from the connection
+ * closes it, and any other one asks for its end, like connection_end ().
  *
  * @param[in,out] client the client
  * @param[in,out] connection the connection

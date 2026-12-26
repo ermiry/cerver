@@ -510,7 +510,7 @@ int client_connection_stop (Client *client, Connection *connection) {
 
 	if (client && connection) {
 		client_event_trigger (CLIENT_EVENT_CONNECTION_CLOSE, client, connection);
-		connection_close (connection);
+		connection_end (connection);
 
 		retval = 0;
 	}
