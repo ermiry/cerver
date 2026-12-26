@@ -17,6 +17,7 @@
 
 #include "cerver/threads/thread.h"
 
+#include "cerver/utils/internal.h"
 #include "cerver/utils/log.h"
 #include "cerver/utils/utils.h"
 
@@ -54,6 +55,8 @@ static bool update_log_file = false;
 static unsigned int log_file_update_interval = LOG_DEFAULT_UPDATE_INTERVAL;
 
 static bool quiet = false;
+
+static LogFormat log_format = LOG_FORMAT_TEXT;
 
 // returns the current log output type
 LogOutputType cerver_log_get_output_type (void) {
@@ -153,11 +156,26 @@ void cerver_log_set_quiet (const bool value) {
 
 }
 
+void cerver_log_set_format (const LogFormat format) {
+
+	log_format = format;
+
+}
+
+bool cerver_log_is_json (void) {
+
+	return log_format == LOG_FORMAT_JSON;
+
+}
+
 #pragma endregion
 
 #pragma region internal
 
 static Pool *log_pool = NULL;
+
+// the lines in JSON, it is empty until the first one
+static Pool *log_records = NULL;
 
 typedef struct {
 
@@ -446,7 +464,86 @@ static void cerver_log_internal_with_time_actual (
 
 }
 
-CERVER_PRINTF_FORMAT (4, 0) static void cerver_log_internal (
+// each output gets the whole line in a single write
+static void cerver_log_record_write (const LogRecord *record, const LogOutputType log_output_type) {
+
+	const bool std_output = (log_output_type == LOG_OUTPUT_TYPE_STD) || (log_output_type == LOG_OUTPUT_TYPE_BOTH);
+	const bool file_output = (log_output_type == LOG_OUTPUT_TYPE_FILE) || (log_output_type == LOG_OUTPUT_TYPE_BOTH);
+
+	if (std_output) (void) fwrite (record->line, sizeof (char), record->length, record->stream);
+
+	// without its file, the text also goes to the stream of its type
+	if (file_output) (void) fwrite (record->line, sizeof (char), record->length, logfile ? logfile : record->stream);
+
+}
+
+static LogRecord *cerver_log_record_get (const LogType first_type, const LogType second_type) {
+
+	LogRecord *record = (LogRecord *) pool_pop (log_records);
+	if (record) {
+		record->stream = ((first_type == LOG_TYPE_ERROR) || (first_type == LOG_TYPE_WARNING)) ? stderr : stdout;
+
+		log_record_begin (record, first_type, second_type);
+	}
+
+	return record;
+
+}
+
+// a pool that can not grow does not take it
+static void cerver_log_record_return (LogRecord *record) {
+
+	if (pool_push (log_records, record)) log_record_delete (record);
+
+}
+
+LogRecord *cerver_log_record_start (const LogType first_type, const LogType second_type) {
+
+	const bool is_quiet = quiet
+		&& (first_type != LOG_TYPE_ERROR) && (first_type != LOG_TYPE_WARNING) && (first_type != LOG_TYPE_SUCCESS);
+
+	return is_quiet ? NULL : cerver_log_record_get (first_type, second_type);
+
+}
+
+void cerver_log_record_send (LogRecord *record) {
+
+	log_record_end (record);
+
+	cerver_log_record_write (record, log_global_output_type);
+
+	cerver_log_record_return (record);
+
+}
+
+// a message in JSON; a raw one is written without its last line break, and not at all if it has nothing else
+CERVER_PRINTF_FORMAT (3, 0) static void cerver_log_internal_json (
+	const LogType first_type, const LogType second_type,
+	const char *format, va_list args,
+	const LogOutputType log_output_type, const bool raw
+) {
+
+	LogRecord *record = cerver_log_record_get (first_type, second_type);
+	if (record) {
+		const int written = vsnprintf (record->message, LOG_RECORD_SIZE, format, args);
+
+		size_t length = (written > 0) ? (size_t) written : 0;
+		if (length >= LOG_RECORD_SIZE) length = LOG_RECORD_SIZE - 1;
+		else if (raw && length && (record->message[length - 1] == '\n')) length -= 1;
+
+		if (length || !raw) {
+			log_record_text (record, "message", record->message, length);
+			log_record_end (record);
+
+			cerver_log_record_write (record, log_output_type);
+		}
+
+		cerver_log_record_return (record);
+	}
+
+}
+
+CERVER_PRINTF_FORMAT (4, 0) static void cerver_log_internal_text (
 	FILE *__restrict __stream,
 	const LogType first_type, const LogType second_type,
 	const char *format, va_list args,
@@ -479,7 +576,7 @@ CERVER_PRINTF_FORMAT (4, 0) static void cerver_log_internal (
 
 }
 
-CERVER_PRINTF_FORMAT (4, 0) static void cerver_log_internal_with_time (
+CERVER_PRINTF_FORMAT (4, 0) static void cerver_log_internal_with_time_text (
 	FILE *__restrict __stream,
 	const LogType first_type, const LogType second_type,
 	const char *format, va_list args,
@@ -502,7 +599,7 @@ CERVER_PRINTF_FORMAT (4, 0) static void cerver_log_internal_with_time (
 
 }
 
-CERVER_PRINTF_FORMAT (2, 0) static void cerver_log_internal_raw (
+CERVER_PRINTF_FORMAT (2, 0) static void cerver_log_internal_raw_text (
 	FILE *__restrict __stream,
 	const char *format, va_list args,
 	const LogOutputType log_output_type
@@ -526,6 +623,51 @@ CERVER_PRINTF_FORMAT (2, 0) static void cerver_log_internal_raw (
 
 		if (pool_push (log_pool, log)) cerver_log_delete (log);
 	}
+
+}
+
+CERVER_PRINTF_FORMAT (4, 0) static void cerver_log_internal (
+	FILE *__restrict __stream,
+	const LogType first_type, const LogType second_type,
+	const char *format, va_list args,
+	const LogOutputType log_output_type
+) {
+
+	if (cerver_log_is_json ()) {
+		cerver_log_internal_json (first_type, second_type, format, args, log_output_type, false);
+	}
+
+	else cerver_log_internal_text (__stream, first_type, second_type, format, args, log_output_type);
+
+}
+
+// every line in JSON has its time
+CERVER_PRINTF_FORMAT (4, 0) static void cerver_log_internal_with_time (
+	FILE *__restrict __stream,
+	const LogType first_type, const LogType second_type,
+	const char *format, va_list args,
+	const LogOutputType log_output_type
+) {
+
+	if (cerver_log_is_json ()) {
+		cerver_log_internal_json (first_type, second_type, format, args, log_output_type, false);
+	}
+
+	else cerver_log_internal_with_time_text (__stream, first_type, second_type, format, args, log_output_type);
+
+}
+
+CERVER_PRINTF_FORMAT (2, 0) static void cerver_log_internal_raw (
+	FILE *__restrict __stream,
+	const char *format, va_list args,
+	const LogOutputType log_output_type
+) {
+
+	if (cerver_log_is_json ()) {
+		cerver_log_internal_json (LOG_TYPE_NONE, LOG_TYPE_NONE, format, args, log_output_type, true);
+	}
+
+	else cerver_log_internal_raw_text (__stream, format, args, log_output_type);
 
 }
 
@@ -759,7 +901,8 @@ void cerver_log_raw (const char *msg, ...) {
 // prints a line break, equivalent to printf ("\n")
 void cerver_log_line_break (void) {
 
-	switch (log_global_output_type) {
+	// an empty line is not a line of JSON
+	switch (cerver_log_is_json () ? LOG_OUTPUT_TYPE_NONE : log_global_output_type) {
 		case LOG_OUTPUT_TYPE_STD:
 			(void) fprintf (stdout, "\n");
 			break;
@@ -855,6 +998,12 @@ void cerver_log_init (void) {
 		pool_init (log_pool, cerver_log_new, LOG_POOL_INIT);
 	}
 
+	if (!log_records) {
+		log_records = pool_create (log_record_delete);
+		pool_set_create (log_records, log_record_new);
+		pool_set_produce_if_empty (log_records, true);
+	}
+
 	if (!logs_pathname) {
 		logs_pathname = str_new (LOG_DEFAULT_PATH);
 	}
@@ -885,6 +1034,9 @@ void cerver_log_end (void) {
 
 	pool_delete (log_pool);
 	log_pool = NULL;
+
+	pool_delete (log_records);
+	log_records = NULL;
 
 }
 
