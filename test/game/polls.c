@@ -1041,16 +1041,22 @@ static void polls_create (PollsPlayer *player) {
 
 }
 
-static void polls_join_send (PollsPlayer *player, const char *lobby_id) {
+static Packet *polls_join_packet (const char *lobby_id) {
 
 	LobbyJoin request;
 	serializer_object_init (&lobby_join_request_schema, &request);
 	(void) snprintf (request.lobby_id, LOBBY_ID_SIZE, "%s", lobby_id);
 	(void) snprintf (request.game_type, LOBBY_GAME_TYPE_SIZE, "%s", POLLS_GAME_TYPE);
 
-	polls_send_one (player, packet_create_serialized (
+	return packet_create_serialized (
 		PACKET_TYPE_GAME, GAME_PACKET_TYPE_LOBBY_JOIN, &lobby_join_request_schema, &request
-	));
+	);
+
+}
+
+static void polls_join_send (PollsPlayer *player, const char *lobby_id) {
+
+	polls_send_one (player, polls_join_packet (lobby_id));
 
 }
 
@@ -3671,6 +3677,47 @@ static void test_polls_join_end (void) {
 
 }
 
+// a connection of the client disconnects it while the thread of the other one is busy, with a request to join a lobby
+// already received behind: that thread still handles it, and a client that is leaving does not get a player
+static void test_polls_disconnect_join (void) {
+
+	const PollsConfig config = { CERVER_HANDLER_TYPE_THREADS, false, true, POLLS_NO_TIMEOUT };
+
+	PollsCerver polls;
+	PollsPlayer owner, first, second, other;
+	polls_cerver_start (&polls, &config);
+
+	polls_login (&owner, &polls);
+	polls_create (&owner);
+	polls_login (&first, &polls);
+	polls_login_with_token (&second, &polls, &first);
+
+	Packet *packets[] = { polls_app_packet (POLLS_APP_WAIT), polls_join_packet (owner.summary.id) };
+	polls_send (&second, packets, 2);
+	polls_gate_check_entered ();
+
+	polls_send_one (&first, polls_client_packet (CLIENT_PACKET_TYPE_DISCONNECT));
+	polls_check_event (CERVER_EVENT_CLIENT_DISCONNECTED, 1);
+	polls_wait_closed (&first);
+
+	polls_gate_open ();
+	polls_wait_closed (&second);
+	test_check_unsigned_eq (polls_read (&polls_events[CERVER_EVENT_LOBBY_JOIN]), 0, "a client that leaves joined a lobby");
+
+	polls_login (&other, &polls);
+	polls_join (&other, owner.summary.id);
+	test_check_unsigned_eq (other.summary.n_players, 2, "the client that left has a player in the lobby");
+
+	(void) close (first.fd);
+	(void) close (second.fd);
+	polls_close (&other);
+	polls_close (&owner);
+	polls_check_event (CERVER_EVENT_LOBBY_DESTROY, 1);
+
+	polls_cerver_stop (&polls);
+
+}
+
 static void *polls_event_stop (void *event_data_ptr) {
 
 	CerverEventData *event_data = (CerverEventData *) event_data_ptr;
@@ -4178,6 +4225,7 @@ void game_tests_polls (void) {
 	test_run (test_polls_drain_ending);
 	test_run (test_polls_join_reject);
 	test_run (test_polls_join_end);
+	test_run (test_polls_disconnect_join);
 	test_run (test_polls_connected_stop);
 	test_run (test_polls_join_release);
 	test_run (test_polls_session_reject);
