@@ -449,6 +449,22 @@ static CerverAuthError auth_client_start (
 
 }
 
+// the client of the token has the connection since it was found, and the application can take it out:
+// then it is not of the cerver anymore, that only releases its place
+static CerverAuthError auth_client_token_start (const Packet *packet) {
+
+	if (!connection_is_received (packet->connection)) {
+		(void) connection_remove_sock_fd_from_cerver (
+			packet->cerver, packet->connection, packet->connection->socket->sock_fd
+		);
+
+		return CERVER_AUTH_ERROR_DROPPED;
+	}
+
+	return auth_client_start (packet, packet->connection->client, false);
+
+}
+
 // a client that could not be registered is told why, its only connection is closed and it is deleted
 static CerverAuthError auth_client_reject (const Packet *packet, Client *client) {
 
@@ -461,7 +477,7 @@ static CerverAuthError auth_client_reject (const Packet *packet, Client *client)
 		packet->cerver, client, packet->connection
 	);
 
-	(void) client_connection_drop (packet->cerver, client, packet->connection);
+	(void) client_connection_drop_received (packet->cerver, client, packet->connection);
 
 	client_delete (client);
 
@@ -825,7 +841,7 @@ CerverAuthError auth_try (Packet *packet) {
 			// the new client & its connection are registered to the cerver,
 			// a connection with a token was added to its client when it was found
 			if (!client) {
-				error = auth_client_start (packet, packet->connection->client, false);
+				error = auth_client_token_start (packet);
 			}
 
 			else error = client_register_to_cerver_reserved (packet->cerver, client) ?
@@ -887,6 +903,22 @@ static CerverAuthError auth_admin_start (
 
 }
 
+// as in auth_client_token_start ()
+static CerverAuthError auth_admin_token_start (const Packet *packet) {
+
+	AdminCerver *admin_cerver = packet->cerver->admin;
+
+	Admin *admin = admin_get_with_sock_fd (admin_cerver, packet->connection->socket->sock_fd);
+	if (!admin) {
+		(void) admin_cerver_poll_unregister_connection (admin_cerver, packet->connection);
+
+		return CERVER_AUTH_ERROR_DROPPED;
+	}
+
+	return auth_admin_start (packet, admin, false);
+
+}
+
 // creates a new admin with the client and registers it to the admin cerver
 static CerverAuthError auth_admin_create (const Packet *packet, Client *client) {
 
@@ -927,10 +959,7 @@ CerverAuthError admin_auth_try (Packet *packet) {
 				packet->connection->bad_packets = 0;
 
 				// a connection with a token was added to its admin when it was found
-				error = client ? auth_admin_create (packet, client) : auth_admin_start (
-					packet,
-					admin_get_with_sock_fd (packet->cerver->admin, packet->connection->socket->sock_fd), false
-				);
+				error = client ? auth_admin_create (packet, client) : auth_admin_token_start (packet);
 			}
 		}
 

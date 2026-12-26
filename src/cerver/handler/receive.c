@@ -594,6 +594,7 @@ void receive_handle_buffer (
 
 }
 
+// a split state always waits for one byte at least, a recv () of 0 bytes looks like a disconnect
 size_t receive_handle_missing (const ReceiveHandle *receive_handle) {
 
 	size_t missing = PACKET_HEADER_SIZE;
