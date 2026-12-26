@@ -13,6 +13,7 @@
 #include "cerver/http/core/handler.h"
 #include "cerver/http/core/http.h"
 #include "cerver/http/core/internal.h"
+#include "cerver/http/core/limiters.h"
 #include "cerver/http/core/metrics.h"
 #include "cerver/http/core/pool.h"
 #include "cerver/http/core/settings.h"
@@ -437,6 +438,29 @@ static void cerver_http_admin_handler_pools_stats (
 
 }
 
+// the requests that each limiter rejected
+static void cerver_http_admin_handler_limiters_stats (
+	CerverJsonWriter *writer, const HttpCerver *http_cerver
+) {
+
+	cerver_json_writer_key (writer, "limiters");
+	cerver_json_writer_array_begin (writer);
+
+	for (const ListElement *le = cerver_http_limiters_first (http_cerver); le; le = le->next) {
+		const HttpLimiter *limiter = (const HttpLimiter *) le->data;
+
+		cerver_json_writer_object_begin (writer);
+		http_json_member_string (writer, "name", limiter->name->str);
+		http_json_member_integer (writer, "n_limited", (i64) CERVER_STATS_GET (limiter->n_limited));
+		http_json_member_integer (writer, "n_saturated", (i64) CERVER_STATS_GET (limiter->n_saturated));
+		http_json_member_integer (writer, "n_replaced", (i64) CERVER_STATS_GET (limiter->n_replaced));
+		cerver_json_writer_object_end (writer);
+	}
+
+	cerver_json_writer_array_end (writer);
+
+}
+
 // the connections of the event loops: the ones that are open, the ones that wait for their next request
 // and every one that was accepted
 static void cerver_http_admin_handler_loops_stats (
@@ -517,6 +541,8 @@ static void cerver_http_admin_write_routes_stats (
 	cerver_http_admin_handler_web_socket_stats (writer, http_cerver);
 
 	cerver_http_admin_handler_pools_stats (writer, http_cerver);
+
+	cerver_http_admin_handler_limiters_stats (writer, http_cerver);
 
 	cerver_http_admin_handler_connections_stats (writer, http_cerver);
 
