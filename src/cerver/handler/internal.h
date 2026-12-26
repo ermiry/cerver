@@ -14,6 +14,8 @@
 
 #include "cerver/config.h"
 
+#include "cerver/handler/handler.h"
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -100,6 +102,15 @@ CERVER_HIDDEN void cerver_accept_reserve_fd_open (void);
  * @threadsafety Safe from any thread.
  */
 CERVER_HIDDEN bool cerver_accept_reserve_fd_reject (const int listen_fd);
+
+/**
+ * @internal
+ * @brief Removes the connection of a receive from the cerver when a handler closed it while it was received.
+ *
+ * @param[in] cr the receive
+ * @param[in] sock_fd the fd that was received
+ */
+CERVER_HIDDEN void cerver_receive_remove_closed (CerverReceive *cr, const i32 sock_fd);
 
 #ifdef __cplusplus
 }
