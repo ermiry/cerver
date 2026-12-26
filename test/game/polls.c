@@ -3854,6 +3854,136 @@ static void test_polls_join_stop (void) {
 
 }
 
+// the fd that the cerver has for the connection that is stopped, with its socket
+static i32 polls_stopped_fd = -1;
+static ino_t polls_stopped_inode = 0;
+
+static bool polls_stopped_fd_is_open (void) {
+
+	struct stat status;
+
+	return !fstat (__atomic_load_n (&polls_stopped_fd, __ATOMIC_SEQ_CST), &status)
+		&& (status.st_ino == __atomic_load_n (&polls_stopped_inode, __ATOMIC_SEQ_CST));
+
+}
+
+static void *polls_event_join_stop_fd (void *event_data_ptr) {
+
+	CerverEventData *event_data = (CerverEventData *) event_data_ptr;
+
+	struct stat status;
+	const i32 sock_fd = ((Connection *) event_data->connection)->socket->sock_fd;
+	test_check_int_eq (fstat (sock_fd, &status), 0, NULL);
+	__atomic_store_n (&polls_stopped_fd, sock_fd, __ATOMIC_SEQ_CST);
+	__atomic_store_n (&polls_stopped_inode, status.st_ino, __ATOMIC_SEQ_CST);
+
+	polls_join_and_stop (event_data);
+	cerver_event_data_delete (event_data);
+
+	return NULL;
+
+}
+
+// a client that its event stopped, in a lobby whose thread is in the handler of a packet of the owner:
+// its socket ended at once, and its fd is open until the thread that has it in its poll closes it
+static void polls_stop_busy (PollsCerver *polls, PollsPlayer *owner, PollsPlayer *gone, const PollsConfig *config) {
+
+	polls_cerver_start (polls, config);
+
+	polls_connect (owner, polls);
+	polls_create (owner);
+
+	Lobby *lobby = lobby_search_with_id_reference (polls->cerver, owner->summary.id);
+	test_check_ptr (lobby);
+	test_check_unsigned_eq (lobby_start (polls->cerver, lobby), 0, NULL);
+
+	polls_send_one (owner, polls_app_packet (POLLS_APP_WAIT));
+	polls_gate_check_entered ();
+
+	polls_lobby_set (lobby);
+	test_check_unsigned_eq (cerver_event_register (
+		polls->cerver, CERVER_EVENT_CLIENT_CONNECTED, polls_event_join_stop_fd, NULL, NULL, false, false
+	), 0, NULL);
+
+	polls_connect (gone, polls);
+	polls_wait_closed (gone);
+	(void) cerver_event_unregister (polls->cerver, CERVER_EVENT_CLIENT_CONNECTED);
+
+}
+
+// the thread of the lobby gets free
+static void test_polls_stop_busy_fd (void) {
+
+	PollsCerver polls;
+	PollsPlayer owner, gone;
+	polls_stop_busy (&polls, &owner, &gone, &polls_config);
+	test_check (polls_stopped_fd_is_open (), "the fd was closed while the poll of the lobby has it");
+
+	polls_gate_open ();
+	polls_check_event (CERVER_EVENT_CLIENT_DROPPED, 1);
+	test_check (!polls_stopped_fd_is_open (), "the fd of the client that ended is open");
+
+	polls_close (&gone);
+	polls_close (&owner);
+	polls_check_event (CERVER_EVENT_CLIENT_DROPPED, 2);
+
+	polls_cerver_stop (&polls);
+
+}
+
+// the lobby ends before its thread is free
+static void test_polls_stop_busy_lobby_ends (void) {
+
+	PollsCerver polls;
+	PollsPlayer owner, gone, other;
+	polls_stop_busy (&polls, &owner, &gone, &polls_config);
+
+	pthread_t thread;
+	test_check_int_eq (pthread_create (&thread, NULL, polls_lobby_teardown_thread, polls.cerver), 0, NULL);
+	polls_wait_lobby_ended ();
+
+	polls_gate_open ();
+	polls_thread_join (thread, "lobby_teardown () did not return");
+	polls_lobby_set (NULL);
+
+	polls_check_event (CERVER_EVENT_CLIENT_DROPPED, 1);
+	test_check (!polls_stopped_fd_is_open (), "the fd of the client that ended is open");
+	polls_close (&gone);
+
+	polls_connect (&other, &polls);
+	polls_ping (&other, POLLS_APP_LAST, polls_cerver_packets);
+	polls_close (&other);
+	polls_close (&owner);
+	polls_check_event (CERVER_EVENT_CLIENT_DROPPED, 3);
+
+	polls_cerver_stop (&polls);
+
+}
+
+// the cerver ends before the thread of the lobby is free
+static void test_polls_stop_busy_cerver_ends (void) {
+
+	PollsCerver polls;
+	PollsPlayer owner, gone;
+	polls_stop_busy (&polls, &owner, &gone, &polls_config);
+
+	polls_cerver_shutdown (&polls);
+
+	pthread_t thread;
+	test_check_int_eq (pthread_create (&thread, NULL, polls_cerver_teardown_thread, polls.cerver), 0, NULL);
+	polls_wait_lobby_ended ();
+	polls_lobby_set (NULL);
+
+	polls_gate_open ();
+	polls_thread_join (thread, "cerver_teardown () did not return");
+	test_check (!polls_stopped_fd_is_open (), "the fd of the client that ended is open");
+	test_check (polls_read (&polls_events[CERVER_EVENT_CLIENT_DROPPED]) <= 1, "the client was dropped twice");
+
+	polls_close (&gone);
+	polls_close (&owner);
+
+}
+
 // the thread of the lobby removes the only connection of the client while the action of its event still runs:
 // the client ends when it returns, with its event
 static void test_polls_join_dropped (void) {
@@ -4356,6 +4486,9 @@ void game_tests_polls (void) {
 	test_run (test_polls_join_end);
 	test_run (test_polls_disconnect_join);
 	test_run (test_polls_join_stop);
+	test_run (test_polls_stop_busy_fd);
+	test_run (test_polls_stop_busy_lobby_ends);
+	test_run (test_polls_stop_busy_cerver_ends);
 	test_run (test_polls_join_dropped);
 	test_run (test_polls_connected_stop);
 	test_run (test_polls_join_release);
