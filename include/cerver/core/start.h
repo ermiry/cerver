@@ -33,7 +33,8 @@ extern "C" {
  * @param[in,out] cerver the cerver
  * @retval 0 the cerver ran and was stopped, or its start was cancelled
  * @retval 1 a NULL cerver, one that is already running, or it failed to start
- * @note A start that fails logs it with the errno of the step that failed, and returns with that errno.
+ * @note A start that fails logs it with the errno of the step that failed, and returns with that errno. The cerver can
+ * not be started again: since 2.1b-39 another call returns 1, and another cerver has to be created.
  */
 CERVER_EXPORT u8 cerver_start (Cerver *cerver);
 

@@ -219,6 +219,8 @@ Cerver *cerver_new (void) {
 
 		cerver->listener_tls.own = NULL;
 		cerver->listener_tls.disabled = false;
+
+		cerver->start_failed = false;
 	}
 
 	return cerver;
