@@ -75,6 +75,8 @@ HttpResponse *unsupported_media_type_error = NULL;
 HttpResponse *uri_too_long_error = NULL;
 HttpResponse *header_fields_too_large_error = NULL;
 HttpResponse *request_timeout_error = NULL;
+HttpResponse *too_many_requests_error = NULL;
+HttpResponse *service_unavailable_error = NULL;
 HttpResponse *method_not_allowed_error = NULL;
 HttpResponse *not_implemented_error = NULL;
 
@@ -217,6 +219,10 @@ HttpCerver *http_cerver_new (void) {
 		(void) memset (http_cerver->n_aborted_requests, 0, sizeof (http_cerver->n_aborted_requests));
 		(void) memset (http_cerver->n_vanished_requests, 0, sizeof (http_cerver->n_vanished_requests));
 		http_cerver->n_failed_responses = 0;
+
+		http_cerver->limiters = NULL;
+		http_cerver->limiter = NULL;
+
 		http_cerver->health = NULL;
 	}
 
@@ -267,6 +273,9 @@ void http_cerver_delete (void *http_cerver_ptr) {
 
 		dlist_delete (http_cerver->admin_file_systems_stats);
 		dlist_delete (http_cerver->admin_workers);
+
+		dlist_delete (http_cerver->limiters);
+
 		thread_mutex_delete (http_cerver->admin_mutex);
 
 		thread_mutex_delete (http_cerver->mutex);
@@ -307,6 +316,8 @@ HttpCerver *http_cerver_create (Cerver *cerver) {
 		);
 
 		http_cerver->admin_workers = dlist_init (NULL, NULL);
+
+		http_cerver->limiters = dlist_init (http_limiter_delete, NULL);
 
 		http_cerver->admin_mutex = thread_mutex_new ();
 
@@ -369,6 +380,14 @@ static unsigned int http_cerver_init_responses (void) {
 		HTTP_STATUS_REQUEST_TIMEOUT, "error", "Request timeout!"
 	);
 
+	too_many_requests_error = http_response_create_json_key_value (
+		HTTP_STATUS_TOO_MANY_REQUESTS, "error", "Too many requests!"
+	);
+
+	service_unavailable_error = http_response_create_json_key_value (
+		HTTP_STATUS_SERVICE_UNAVAILABLE, "error", "Service unavailable!"
+	);
+
 	method_not_allowed_error = http_response_create_json_key_value (
 		HTTP_STATUS_METHOD_NOT_ALLOWED, "error", "Method not allowed!"
 	);
@@ -387,6 +406,7 @@ static unsigned int http_cerver_init_responses (void) {
 		&& uri_too_long_error
 		&& header_fields_too_large_error
 		&& request_timeout_error
+		&& too_many_requests_error && service_unavailable_error
 		&& method_not_allowed_error && not_implemented_error
 	) retval = 0;
 
@@ -521,6 +541,10 @@ static void http_cerver_end_responses (void) {
 	header_fields_too_large_error = NULL;
 	http_response_delete (request_timeout_error);
 	request_timeout_error = NULL;
+	http_response_delete (too_many_requests_error);
+	too_many_requests_error = NULL;
+	http_response_delete (service_unavailable_error);
+	service_unavailable_error = NULL;
 	http_response_delete (method_not_allowed_error);
 	method_not_allowed_error = NULL;
 	http_response_delete (not_implemented_error);
@@ -647,6 +671,8 @@ static unsigned int http_cerver_init_internal (
 
 	// load jwt keys
 	errors |= http_cerver_init_load_jwt_keys (http_cerver);
+
+	errors |= http_cerver_limiters_init (http_cerver);
 
 	return errors;
 

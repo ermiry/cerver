@@ -246,6 +246,8 @@ static void http_receive_init (HttpReceive *http_receive) {
 
 		http_receive->reset_connection = false;
 
+		(void) memset (http_receive->limiters_taken, 0, sizeof (http_receive->limiters_taken));
+		http_receive->close_without_wait = false;
 	}
 
 }
@@ -425,6 +427,8 @@ void http_receive_delete (HttpReceive *http_receive) {
 
 	if (http_receive) {
 		http_receive_uploads_release (http_receive);
+
+		http_receive_limit_release (http_receive);
 
 		http_receive->cr = NULL;
 
@@ -635,6 +639,15 @@ void http_receive_response_failed (
 			http_receive_count_gone (receive, error);
 		}
 	}
+
+}
+
+bool http_receive_has_body (const HttpReceive *http_receive) {
+
+	const http_parser *parser = http_receive->parser;
+
+	return (parser->flags & F_CHUNKED)
+		|| (parser->content_length && (parser->content_length != (uint64_t) -1));
 
 }
 
@@ -1440,6 +1453,8 @@ static int http_receive_handle_headers_completed (http_parser *parser) {
 		return -1;
 	}
 
+	// before the authentication, so it also slows down the ones that guess a password
+	if (http_receive_limit_rate (http_receive)) return -1;
 
 	const HttpEndpoint *endpoint = http_receive->endpoint;
 
@@ -1474,6 +1489,11 @@ static int http_receive_handle_headers_completed (http_parser *parser) {
 			return -1;
 		}
 
+		// a request that will be authenticated with its body has no place yet
+		if (!endpoint->resolved.authentication_with_body && http_receive_limit_concurrent (http_receive)) {
+			return -1;
+		}
+
 		if (http_receive_handle_headers_multi_part (http_receive)) {
 			return -1;
 		}
@@ -1487,6 +1507,8 @@ static int http_receive_handle_headers_completed (http_parser *parser) {
 
 			if (!http_receive_handle_static_authenticate (http_receive, request)) return -1;
 		}
+
+		if (http_receive_limit_concurrent (http_receive)) return -1;
 
 		http_receive->settings.on_body = http_receive_handle_body_discard;
 	}
@@ -1815,6 +1837,13 @@ static void http_receive_handle_route (HttpReceive *http_receive) {
 		return;
 	}
 
+	if (
+		endpoint->resolved.authentication_with_body
+		&& http_receive_limit_concurrent (http_receive)
+	) {
+		return;
+	}
+
 	http_receive_handle_match (http_receive, http_receive->request, endpoint);
 
 }
@@ -2110,6 +2139,9 @@ static void http_receive_close (
 	HttpReceive *http_receive, const bool rejected
 ) {
 
+	// a client that sees the end of its connection can use its place again
+	http_receive_limit_release (http_receive);
+
 	Connection *connection = http_receive->cr->connection;
 	const int sock_fd = connection->socket->sock_fd;
 
@@ -2125,7 +2157,7 @@ static void http_receive_close (
 		struct timespec deadline;
 		socket_deadline_create (&deadline, HTTP_RECEIVE_DRAIN_TIMEOUT);
 
-		http_receive_drain (sock_fd, rejected ? &deadline : NULL);
+		http_receive_drain (sock_fd, (rejected && !http_receive->close_without_wait) ? &deadline : NULL);
 
 		connection_close (connection);
 	}

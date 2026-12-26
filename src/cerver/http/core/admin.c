@@ -1190,6 +1190,9 @@ static void http_cerver_admin_route_set_auth (
 	HttpRoute *admin_route
 ) {
 
+	// the metrics must be available when the clients are being limited
+	admin_route->limiter_exempt = true;
+
 	if (http_cerver->enable_admin_routes_auth) {
 		switch (http_cerver->admin_auth_type) {
 			case HTTP_ROUTE_AUTH_TYPE_NONE: break;
@@ -1460,6 +1463,9 @@ static void http_cerver_admin_endpoint_set_auth (
 	else {
 		http_endpoint_set_auth (endpoint, HTTP_ROUTE_AUTH_TYPE_NONE);
 	}
+
+	// the metrics must be available when the clients are being limited
+	endpoint->settings.limiter_exempt = true;
 
 	// the cerver owns the admin custom data
 	http_endpoint_set_custom_data (

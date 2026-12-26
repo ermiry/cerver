@@ -69,6 +69,7 @@ struct _HttpCerver;
 struct _HttpReceive;
 
 struct _HttpGroup;
+struct _HttpLimiter;
 struct _HttpTree;
 
 /**
@@ -159,6 +160,8 @@ CERVER_PUBLIC const char *http_trailing_slash_description (
 #define HTTP_ROUTE_SETTING_COMPRESSION				(1 << 9)
 /** @brief The listener was set. */
 #define HTTP_ROUTE_SETTING_LISTENER					(1 << 10)
+/** @brief The limiter was set. */
+#define HTTP_ROUTE_SETTING_LIMITER					(1 << 11)
 
 /**
  * @brief The settings of a group or an endpoint.
@@ -213,6 +216,20 @@ struct _HttpRouteSettings {
 
 	/** @brief The only listener that serves the routes, every listener serves them when it was not set. */
 	u32 listener;
+
+	/**
+	 * @brief The limiter of the requests, NULL for none; it is checked after the one of the cerver.
+	 *
+	 * @since 2.0.2
+	 */
+	struct _HttpLimiter *limiter;
+
+	/**
+	 * @brief The requests have no limits, not even the ones of the cerver, like the ones of the admin routes.
+	 *
+	 * @since 2.0.2
+	 */
+	bool limiter_exempt;
 
 };
 
@@ -374,6 +391,20 @@ CERVER_EXPORT void http_endpoint_set_authentication_handler (
  */
 CERVER_EXPORT void http_endpoint_set_authentication_with_body (
 	HttpEndpoint *endpoint, const bool authentication_with_body
+);
+
+/**
+ * @brief Sets the limiter of an endpoint.
+ *
+ * It replaces the one that the endpoint would inherit from its groups.
+ *
+ * @param[in,out] endpoint the endpoint, NULL is ignored
+ * @param[in] limiter a limiter of the same cerver (http_cerver_limiter_create ()), NULL for none; the one of the
+ * cerver is also checked
+ * @since 2.0.2
+ */
+CERVER_EXPORT void http_endpoint_set_limiter (
+	HttpEndpoint *endpoint, struct _HttpLimiter *limiter
 );
 
 /**
@@ -778,6 +809,20 @@ CERVER_EXPORT void http_group_set_compression (
  */
 CERVER_EXPORT void http_group_set_listener (
 	HttpGroup *group, const u32 listener_id
+);
+
+/**
+ * @brief Sets the limiter of the endpoints of a group and of its subgroups.
+ *
+ * They share its counters: the max requests at the same time are the ones of the whole group.
+ *
+ * @param[in,out] group the group, NULL is ignored
+ * @param[in] limiter a limiter of the same cerver (http_cerver_limiter_create ()), NULL for none; the one of the
+ * cerver is also checked
+ * @since 2.0.2
+ */
+CERVER_EXPORT void http_group_set_limiter (
+	HttpGroup *group, struct _HttpLimiter *limiter
 );
 
 /**

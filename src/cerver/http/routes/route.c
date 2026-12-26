@@ -407,6 +407,9 @@ HttpRoute *http_route_new (void) {
 		route->file_stats = NULL;
 
 		route->authentication_with_body = false;
+
+		route->limiter = NULL;
+		route->limiter_exempt = false;
 	}
 
 	return route;
@@ -597,6 +600,14 @@ void http_route_set_authentication_with_body (
 	if (route) {
 		route->authentication_with_body = authentication_with_body;
 	}
+
+}
+
+void http_route_set_limiter (
+	HttpRoute *route, struct _HttpLimiter *limiter
+) {
+
+	if (route) route->limiter = limiter;
 
 }
 

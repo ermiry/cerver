@@ -123,6 +123,11 @@ typedef enum HttpReceiveToken {
 
 } HttpReceiveToken;
 
+/** @brief The most limiters of a request: the one of the cerver and the one of its route. */
+#define HTTP_RECEIVE_LIMITERS				2
+
+struct _HttpLimiter;
+
 /**
  * @brief The state of a request while it is received and handled.
  */
@@ -256,6 +261,20 @@ struct _HttpReceive {
 	 * @since 2.0.2
 	 */
 	bool reset_connection;
+
+	/**
+	 * @brief The limiters where the request has a place, the one of the cerver and the one of its route.
+	 *
+	 * @since 2.0.2
+	 */
+	struct _HttpLimiter *limiters_taken[HTTP_RECEIVE_LIMITERS];
+
+	/**
+	 * @brief The connection of a rejected request is closed without waiting for its client.
+	 *
+	 * @since 2.0.2
+	 */
+	bool close_without_wait;
 
 };
 

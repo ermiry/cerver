@@ -30,6 +30,9 @@ static void http_compatibility_settings (
 	resolved->authentication_handler = route->authentication_handler;
 	resolved->authentication_with_body = route->authentication_with_body;
 
+	resolved->limiter = route->limiter;
+	resolved->limiter_exempt = route->limiter_exempt;
+
 	// the route owns its custom data
 	resolved->custom_data = route->custom_data;
 	resolved->delete_custom_data = NULL;
