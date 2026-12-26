@@ -858,6 +858,9 @@ CerverAuthError auth_try (Packet *packet) {
 				packet->cerver, packet->connection
 			);
 
+			// with TLS the on hold thread stops reading it, the action of an event can take the connection
+			if (packet->connection->socket->tls) socket_reader_assign (packet->connection->socket, NULL);
+
 			// reset connection's bad packets counter
 			packet->connection->bad_packets = 0;
 
