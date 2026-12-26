@@ -297,6 +297,25 @@ CERVER_EXPORT u8 http_response_header_add (
 );
 
 /**
+ * @brief Adds a header with any name to a response, like one that cerver does not know; the ones with the same name are
+ * kept.
+ *
+ * @param[in,out] response the response
+ * @param[in] name the name, a token (RFC 9110), copied
+ * @param[in] value the value, copied
+ * @retval 0 the header was added
+ * @retval 1 a NULL argument, a name that is not valid, a value with a CR or a LF, one of the headers that cerver
+ * manages (Connection, Content-Length and Transfer-Encoding, in any case), or a header that does not fit
+ * (http_cerver_set_max_response_headers_size ())
+ * @warning Like http_response_header_add (), it also repeats a header that can only be once.
+ * @note A response that was already compiled does not change, see http_response_header_add ().
+ * @since 2.0.2
+ */
+CERVER_EXPORT u8 http_response_header_add_with_name (
+	HttpResponse *response, const char *name, const char *value
+);
+
+/**
  * @brief Works like http_response_add_header () with a value written with a format.
  *
  * @param[in,out] response the response

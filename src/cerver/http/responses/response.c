@@ -329,6 +329,48 @@ u8 http_response_header_add (
 
 }
 
+// the headers that say where the response ends, only cerver sets them
+static const char *const http_response_managed_headers[] = {
+	"Connection", "Content-Length", "Transfer-Encoding"
+};
+
+static const size_t http_response_n_managed_headers = (
+	sizeof (http_response_managed_headers) / sizeof (const char *)
+);
+
+static bool http_response_header_is_managed (const char *name) {
+
+	bool managed = false;
+	for (size_t idx = 0; !managed && (idx < http_response_n_managed_headers); idx++) {
+		managed = !strcasecmp (http_response_managed_headers[idx], name);
+	}
+
+	return managed;
+
+}
+
+// adds a header with any name to the response, the ones with the same name are kept
+// returns 0 on success, 1 on error
+u8 http_response_header_add_with_name (
+	HttpResponse *response, const char *name, const char *value
+) {
+
+	u8 retval = 1;
+
+	if (response && name && value) {
+		if (!http_response_header_is_managed (name)) {
+			retval = http_headers_add_with_name (
+				http_response_headers (response), name, strlen (name), value, strlen (value)
+			);
+		}
+
+		if (retval) cerver_log_error ("http_response_header_add_with_name () - The header was not added");
+	}
+
+	return retval;
+
+}
+
 static u8 http_response_header_format_long (
 	HttpResponse *response, const http_header type,
 	const char *format, va_list args, const size_t length
