@@ -938,8 +938,11 @@ u8 client_connection_drop (
 	u8 retval = 1;
 
 	if (cerver && client && connection) {
-		retval = client_connection_drop_request (client, connection) ?
-			0 : client_connection_drop_received (cerver, client, connection);
+		// the receive loop of an UDP cerver or the thread that receives from it removes it
+		const bool requested = udp_connection_drop (cerver, client, connection)
+			|| client_connection_drop_request (client, connection);
+
+		retval = requested ? 0 : client_connection_drop_received (cerver, client, connection);
 	}
 
 	return retval;
