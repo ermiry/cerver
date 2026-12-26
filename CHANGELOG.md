@@ -1,26 +1,22 @@
-Cerver 2.0.1 fixes the HTTP server, the files, the lobbies and the UDP cervers of the 2.0. An application builds without changes.
+Cerver 2.0.2 protects a web cerver that is on the internet: it does not serve hidden files, it can limit each client, and it can answer the health checks when it is busy.
 
-## HTTP
-- Saved files of more than 4 GB, with `http_multi_part_get_saved_size ()`
-- A form with only its last boundary is an empty form
-- A saved file of a form is moved only once
-- A file that grows while it is sent keeps its `Content-Length`
+## A change that can affect you
+- The static paths no longer serve hidden files, like `.env` or `.git/config`. They are answered as files that do not exist
+- `/.well-known` is still served
+- A link to a hidden file is also hidden, so a volume of a ConfigMap or a Secret of Kubernetes needs `http_static_path_set_hidden_files ()`
 
-## Files
-- Uploads have a minimum rate, 1024 bytes per second by default
-- `file_cerver_set_min_receive_rate ()` changes it, and 0 turns it off
+## New
+- Limits for each client, by its address or by your own key: the ones that go over it get a 429
+- A max number of requests at the same time for the cerver, a group or a route: the ones without a place get a 503
+- Metrics of what each limiter rejected, also in the admin stats
+- `GET /health` and `GET /ready` in their own port and thread, with `http_cerver_set_health_listener ()`
+- `http_response_stream_abort ()` ends a download that failed, so its client knows that it is not complete
+- `http_response_header_add_with_name ()` adds a header that cerver does not know
 
-## Lobbies
-- A player that does not read does not stop the other lobbies
-- The data of a game stays until the packet handlers return
-- A lobby whose poll fails ends, and its players go back to the cerver
-- A client without connections that is dropped leaves its lobby
+## Fixed
+- A request that cerver rejects, or that fails its authentication, never leaves its uploaded files
+- A request whose route can not be selected without memory gets a 500, instead of the answer of a path without a route
 
-## Cerver
-- `client_drop ()` can be used in the events of an UDP cerver
-- `cerver_start ()` returns 1 again after a start that failed
-
-## To update from the 2.0
-- Build the applications again with the new headers
-- Check the uploads of slow clients, and the forms that can come without parts
-- Every change is in `incompatibilities.md`
+## To update from the 2.0.1
+- Build again the applications in C that read the structures of the routes or of the static paths
+- The limits and the health listener are off until they are created
