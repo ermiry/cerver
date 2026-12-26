@@ -208,6 +208,8 @@ CERVER_EXPORT void cerver_http_web_socket_client_set_reconnect_milliseconds (
  * event loop of the client.
  *
  * on_open () tells that the connection opened; on_error () and on_close () that it could not, or that it ended.
+ * The client still has its connection while they run, so it can not connect again inside them: the client does it
+ * by itself with cerver_http_web_socket_client_set_reconnect_milliseconds ().
  *
  * @param[in,out] client the client
  * @retval 0 the client started to connect
