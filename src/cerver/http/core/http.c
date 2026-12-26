@@ -34,6 +34,7 @@
 #include "cerver/http/core/custom.h"
 #include "cerver/http/core/handler.h"
 #include "cerver/http/core/http.h"
+#include "cerver/http/core/health.h"
 #include "cerver/http/core/internal.h"
 #include "cerver/http/core/recycle.h"
 #include "cerver/http/core/settings.h"
@@ -216,6 +217,7 @@ HttpCerver *http_cerver_new (void) {
 		(void) memset (http_cerver->n_aborted_requests, 0, sizeof (http_cerver->n_aborted_requests));
 		(void) memset (http_cerver->n_vanished_requests, 0, sizeof (http_cerver->n_vanished_requests));
 		http_cerver->n_failed_responses = 0;
+		http_cerver->health = NULL;
 	}
 
 	return http_cerver;
@@ -226,6 +228,8 @@ void http_cerver_delete (void *http_cerver_ptr) {
 
 	if (http_cerver_ptr) {
 		HttpCerver *http_cerver = (HttpCerver *) http_cerver_ptr;
+
+		http_health_delete (http_cerver->health);
 
 		dlist_delete (http_cerver->static_paths);
 

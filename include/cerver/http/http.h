@@ -11,6 +11,7 @@
 #include "cerver/http/core/admin.h"
 #include "cerver/http/core/custom.h"
 #include "cerver/http/core/handler.h"
+#include "cerver/http/core/health.h"
 #include "cerver/http/core/http.h"
 #include "cerver/http/core/limits.h"
 #include "cerver/http/core/metrics.h"

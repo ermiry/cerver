@@ -568,6 +568,13 @@ struct _HttpCerver {
 	/** @brief The requests whose response could not be sent completely. */
 	size_t n_failed_responses;
 
+	/**
+	 * @brief The health listener, NULL without one, see http_cerver_set_health_listener ().
+	 *
+	 * @since 2.0.2
+	 */
+	struct _HttpHealth *health;
+
 };
 
 /** @brief The HTTP data of a web cerver, see struct _HttpCerver. */
