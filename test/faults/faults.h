@@ -90,6 +90,10 @@ extern void faults_disarm_send (void);
 // true when a send () was cut and the one after it failed
 extern bool faults_send_failed (void);
 
+// the next write () of this thread with some bytes returns after the milliseconds, once it was done: who reads them
+// goes on first. A thread wakes up an event loop with a write () of 8 bytes
+extern void faults_pause_write (const size_t size, const int milliseconds);
+
 // a method that a sweep runs with one of its allocations failing; it checks what it leaves
 typedef void (*FaultsSweepWork) (void *data);
 
