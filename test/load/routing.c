@@ -4,14 +4,17 @@
 #include <string.h>
 #include <time.h>
 
+#include <poll.h>
 #include <pthread.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
+#include <cerver/auth/auth.h>
 #include <cerver/client/client.h>
 #include <cerver/client/connect.h>
 #include <cerver/client/events.h>
 #include <cerver/connection/connection.h>
+#include <cerver/connection/data.h>
 #include <cerver/core/cerver.h>
 #include <cerver/core/end.h>
 #include <cerver/core/report.h>
@@ -38,6 +41,8 @@
 // - the balancer starts with a service down, and connects it later
 // - the response of a client that already disconnected is discarded
 // - the teardown returns 0 and stops every thread
+// - the services get the packet that the balancer sends behind its credentials
+// - the balancer routes the packets that a client sends behind its credentials, in the same write
 
 #define ROUTING_ADDRESS					"127.0.0.1"
 #define ROUTING_PORT_BASE				7400
@@ -66,10 +71,18 @@
 
 #define ROUTING_BODY_PATTERN			0xFF
 
+#define ROUTING_AUTH_TRIES				1
+#define ROUTING_CREDENTIALS				"credentials"
+#define ROUTING_MILLISECONDS			1000
+#define ROUTING_BUFFER_SIZE				8192
+
 typedef struct RoutingService {
 
 	Cerver *cerver;
 	u16 port;
+
+	// NULL in a service without authentication
+	delegate authenticate;
 
 	pthread_t thread;
 	u8 start_result;
@@ -107,12 +120,18 @@ static unsigned int bad_echoes = 0;
 static unsigned int packet_errors = 0;
 static unsigned int unavailable_packets = 0;
 
+// the authentications that had more bytes behind them in the socket
+static unsigned int behind_auths = 0;
+
+static char routing_credentials[] = { ROUTING_CREDENTIALS };
+
 static void routing_counters_reset (void) {
 
 	echoes = 0;
 	bad_echoes = 0;
 	packet_errors = 0;
 	unavailable_packets = 0;
+	behind_auths = 0;
 
 }
 
@@ -138,6 +157,29 @@ static bool routing_body_check (const char *body, const size_t size) {
 }
 
 #pragma region services
+
+// it returns when the packet behind the credentials is already in the socket, so none can arrive later
+static u8 routing_authenticate (void *auth_method_ptr) {
+
+	const AuthMethod *auth_method = (const AuthMethod *) auth_method_ptr;
+	const AuthData *auth_data = auth_method->auth_data;
+
+	struct pollfd peer = { auth_method->packet->connection->socket->sock_fd, POLLIN, 0 };
+	if (poll (&peer, 1, TEST_WAIT_SECONDS * ROUTING_MILLISECONDS) == 1) test_counter_add (&behind_auths);
+
+	return (
+		(auth_data->auth_data_size == sizeof (routing_credentials))
+		&& !memcmp (auth_data->auth_data, routing_credentials, sizeof (routing_credentials))
+	) ? 0 : 1;
+
+}
+
+static void routing_auth_set (Cerver *cerver) {
+
+	test_check_unsigned_eq (cerver_set_auth (cerver, ROUTING_AUTH_TRIES, routing_authenticate), 0, NULL);
+	cerver_set_on_hold_poll_timeout (cerver, ROUTING_POLL_TIMEOUT);
+
+}
 
 // the response is sent with the route id of the request, so the balancer routes it back
 static void routing_service_echo (const Packet *packet) {
@@ -225,6 +267,8 @@ static void routing_service_start (RoutingService *service) {
 	cerver_set_handler_type (service->cerver, CERVER_HANDLER_TYPE_THREADS);
 	cerver_set_max_received_packet_size (service->cerver, ROUTING_MAX_PACKET_SIZE);
 
+	if (service->authenticate) routing_auth_set (service->cerver);
+
 	Handler *app_handler = handler_create (routing_service_handler);
 	handler_set_direct_handle (app_handler, true);
 	cerver_set_app_handlers (service->cerver, app_handler, NULL);
@@ -302,6 +346,7 @@ static void routing_balancer_create (
 		routing->services[i].port = routing_port++;
 		routing->services[i].packets = 0;
 		routing->services[i].cerver = NULL;
+		routing->services[i].authenticate = NULL;
 	}
 
 	routing->balancer = balancer_create (
@@ -995,6 +1040,114 @@ static void test_routing_discarded_response (void) {
 
 }
 
+// the balancer sends its test packet right behind the credentials of its connection with each service
+static void test_routing_service_auth (void) {
+
+	routing_counters_reset ();
+
+	RoutingBalancer routing;
+	routing_balancer_create (&routing, BALANCER_TYPE_ROUND_ROBIN);
+
+	for (unsigned int i = 0; i < ROUTING_SERVICES; i++) {
+		routing.services[i].authenticate = routing_authenticate;
+		connection_set_auth_data (
+			routing.balancer->services[i]->connection, routing_credentials, sizeof (routing_credentials), NULL, false
+		);
+
+		routing_service_start (&routing.services[i]);
+	}
+
+	routing_balancer_start (&routing);
+
+	// the balancer does not wait for the authentication of its services
+	test_check_unsigned_eq (
+		test_wait_counter (&behind_auths, ROUTING_SERVICES, TEST_WAIT_SECONDS), ROUTING_SERVICES,
+		"the services had no packet to handle"
+	);
+
+	RoutingClient client = routing_client_connect (routing.port);
+
+	routing_client_send_many (&client, 0, ROUTING_PACKETS);
+	routing_check_echoes (ROUTING_PACKETS);
+
+	for (unsigned int i = 0; i < ROUTING_SERVICES; i++) {
+		test_check_unsigned_eq (routing.services[i].packets, ROUTING_PACKETS / ROUTING_SERVICES, NULL);
+		test_check_unsigned_eq (
+			CERVER_STATS_GET (routing.services[i].cerver->stats->received_packets->n_test_packets), 1,
+			"the service did not get the packet behind the credentials once"
+		);
+	}
+
+	routing_client_end (&client);
+	routing_stop (&routing);
+
+}
+
+static size_t routing_buffer_add (
+	char *buffer, const size_t length,
+	const PacketType packet_type, const u32 request_type, const void *data, const size_t data_size
+) {
+
+	Packet *packet = packet_generate_request (packet_type, request_type, data, data_size);
+	test_check_ptr (packet);
+	test_check ((length + packet->packet_size) <= ROUTING_BUFFER_SIZE, "the buffer is full");
+
+	(void) memcpy (buffer + length, packet->packet, packet->packet_size);
+	const size_t retval = length + packet->packet_size;
+
+	packet_delete (packet);
+
+	return retval;
+
+}
+
+// the clients authenticate with the balancer, that routes what comes in the same write as the credentials
+static void test_routing_balancer_auth (void) {
+
+	routing_counters_reset ();
+
+	RoutingBalancer routing;
+	routing_balancer_create (&routing, BALANCER_TYPE_ROUND_ROBIN);
+	routing_auth_set (routing.balancer->cerver);
+
+	for (unsigned int i = 0; i < ROUTING_SERVICES; i++) {
+		routing_service_start (&routing.services[i]);
+	}
+
+	routing_balancer_start (&routing);
+
+	RoutingClient client = routing_client_connect (routing.port);
+
+	char body[ROUTING_BODY_SIZE];
+	routing_body_fill (body, ROUTING_BODY_SIZE);
+
+	char buffer[ROUTING_BUFFER_SIZE];
+	size_t length = routing_buffer_add (
+		buffer, 0, PACKET_TYPE_AUTH, AUTH_PACKET_TYPE_CLIENT_AUTH, routing_credentials, sizeof (routing_credentials)
+	);
+
+	for (unsigned int i = 0; i < ROUTING_PACKETS; i++) {
+		length = routing_buffer_add (buffer, length, PACKET_TYPE_APP, ROUTING_REQUEST_ECHO, body, ROUTING_BODY_SIZE);
+	}
+
+	test_check (
+		send (client.connection->socket->sock_fd, buffer, length, 0) == (ssize_t) length, "failed to send the packets"
+	);
+
+	routing_check_echoes (ROUTING_PACKETS);
+	test_check_unsigned_eq (behind_auths, 1, NULL);
+	test_check_unsigned_eq (CERVER_STATS_GET (routing.balancer->stats->n_packets_received), ROUTING_PACKETS, NULL);
+	test_check_unsigned_eq (CERVER_STATS_GET (routing.balancer->stats->bad_n_packets_received), 0, NULL);
+
+	for (unsigned int i = 0; i < ROUTING_SERVICES; i++) {
+		test_check_unsigned_eq (routing.services[i].packets, ROUTING_PACKETS / ROUTING_SERVICES, NULL);
+	}
+
+	routing_client_end (&client);
+	routing_stop (&routing);
+
+}
+
 #pragma endregion
 
 void routing_tests (void) {
@@ -1018,6 +1171,9 @@ void routing_tests (void) {
 	test_routing_start_without_services ();
 
 	test_routing_discarded_response ();
+
+	test_routing_service_auth ();
+	test_routing_balancer_auth ();
 
 	(void) printf ("Done with BALANCER routing tests!\n\n");
 

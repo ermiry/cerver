@@ -693,7 +693,11 @@ static void stream_disconnect (
 
 static void test_stream_disconnect_poll (void) { stream_disconnect (CERVER_HANDLER_TYPE_POLL, false, STREAM_PACKETS); }
 
-static void test_stream_disconnect_threads (void) { stream_disconnect (CERVER_HANDLER_TYPE_THREADS, false, STREAM_PACKETS); }
+static void test_stream_disconnect_threads (void) {
+
+	stream_disconnect (CERVER_HANDLER_TYPE_THREADS, false, STREAM_PACKETS);
+
+}
 
 static void test_stream_disconnect_only_poll (void) { stream_disconnect (CERVER_HANDLER_TYPE_POLL, false, 0); }
 
@@ -986,7 +990,7 @@ static void stream_closed_by_other (const CerverHandlerType handler_type, const 
 	stream_send_packet (third, PACKET_TYPE_APP, 0);
 	test_check_unsigned_eq (test_wait_counter (&stream_app_packets, 2, TEST_WAIT_SECONDS), 2, NULL);
 
-	(void) close (first);
+	if (!disconnect) (void) close (first);
 	(void) close (second);
 	(void) close (third);
 	stream_expect_clients (cerver, 0);
@@ -1603,6 +1607,53 @@ static void test_stream_handler_drop_own_poll (void) { stream_handler_drop_own (
 
 static void test_stream_handler_drop_own_threads (void) { stream_handler_drop_own (CERVER_HANDLER_TYPE_THREADS); }
 
+static void stream_hold_receives (const Cerver *cerver, const u64 count) {
+
+	stream_expect_stat (&cerver->stats->on_hold_receives_done, count, "the on hold thread did not receive the bytes");
+
+}
+
+// the header and the data of a packet are received apart, and a packet can be only its header
+static void test_stream_hold_split (void) {
+
+	const u16 port = stream_port++;
+	Cerver *cerver = stream_auth_cerver_create (port, CERVER_HANDLER_TYPE_POLL);
+
+	StreamCerver stream;
+	stream_cerver_start (&stream, cerver, port);
+
+	const int fd = stream_connect (port);
+
+	// without credentials it is a bad packet, and the connection stays on hold
+	StreamBuffer empty = { { 0 }, 0 };
+	stream_add (&empty, PACKET_TYPE_AUTH, AUTH_PACKET_TYPE_CLIENT_AUTH, 0, NULL, 0);
+	stream_send (fd, &empty);
+	stream_hold_receives (cerver, 1);
+
+	StreamBuffer credentials = { { 0 }, 0 };
+	stream_add_auth (&credentials, AUTH_PACKET_TYPE_CLIENT_AUTH);
+	const size_t length = credentials.length - PACKET_HEADER_SIZE;
+
+	test_check_int_eq (
+		(int) send (fd, credentials.bytes, PACKET_HEADER_SIZE, MSG_NOSIGNAL), (int) PACKET_HEADER_SIZE, NULL
+	);
+	stream_hold_receives (cerver, 2);
+
+	test_check_int_eq (
+		(int) send (fd, credentials.bytes + PACKET_HEADER_SIZE, length, MSG_NOSIGNAL), (int) length, NULL
+	);
+	stream_event_expect (CERVER_EVENT_CLIENT_CONNECTED, 1);
+	stream_hold_receives (cerver, 3);
+
+	stream_send_packet (fd, PACKET_TYPE_APP, 0);
+	test_check_unsigned_eq (test_wait_counter (&stream_app_packets, 1, TEST_WAIT_SECONDS), 1, NULL);
+
+	(void) close (fd);
+	stream_expect_clients (cerver, 0);
+	stream_cerver_stop (&stream);
+
+}
+
 // a corrupted header before the authentication ends the connection, also with the resync
 static void test_stream_hold_resync (void) {
 
@@ -1615,8 +1666,8 @@ static void test_stream_hold_resync (void) {
 
 	const int fd = stream_connect (port);
 	StreamBuffer buffer = { { 0 }, 0 };
-	(void) memset (buffer.bytes, STREAM_BIG_PATTERN, sizeof (PacketHeader));
-	buffer.length = sizeof (PacketHeader);
+	(void) memset (buffer.bytes, STREAM_BIG_PATTERN, PACKET_HEADER_SIZE);
+	buffer.length = PACKET_HEADER_SIZE;
 	stream_add_auth (&buffer, AUTH_PACKET_TYPE_CLIENT_AUTH);
 	stream_send (fd, &buffer);
 	stream_wait_close (fd);
@@ -2649,6 +2700,7 @@ static const StreamTest stream_tests[] = {
 	{ "handler-drop-own-poll", test_stream_handler_drop_own_poll },
 	{ "handler-drop-own-threads", test_stream_handler_drop_own_threads },
 	{ "hold-resync", test_stream_hold_resync },
+	{ "hold-split", test_stream_hold_split },
 	{ "method-end-accepts", test_stream_method_end_accepts },
 	{ "method-end-rejects", test_stream_method_end_rejects },
 	{ "failed-end", test_stream_failed_end },

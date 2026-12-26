@@ -49,7 +49,8 @@
 //   the cerver
 // - an inactive player that the update thread removes while the lobby thread handles its packet
 // - a player that goes away without a packet leaves its lobby, also one with the handler of the application
-// - a connection of the session that comes while the lobby already runs
+// - a connection of the session that comes while the lobby already runs, also with packets behind its token while the
+//   event of the connection has not returned
 // - an update and an end of the game that send to the players of a lobby that ends, while one of them goes away
 
 #define POLLS_ADDRESS					"127.0.0.1"
@@ -164,7 +165,8 @@ typedef enum PollsLeave {
 	POLLS_LEAVE_LOBBY		= 0,
 	POLLS_LEAVE_CLOSE		= 1,
 	POLLS_LEAVE_DISCONNECT	= 2,
-	POLLS_LEAVE_SHUTDOWN	= 3
+	POLLS_LEAVE_SHUTDOWN	= 3,
+	POLLS_LEAVE_TIMEOUT		= 4
 
 } PollsLeave;
 
@@ -361,6 +363,17 @@ static void *polls_event (void *event_data_ptr) {
 	cerver_event_data_delete (event_data);
 
 	test_counter_add (&polls_events[type]);
+
+	return NULL;
+
+}
+
+// the thread that triggers the event stays in the action until the gate opens
+static void *polls_event_wait (void *event_data_ptr) {
+
+	cerver_event_data_delete ((CerverEventData *) event_data_ptr);
+
+	polls_gate_wait ();
 
 	return NULL;
 
@@ -1256,6 +1269,19 @@ static Packet *polls_leave_packet (const PollsPlayer *player, const PollsLeave l
 
 }
 
+// the other player is active until the one that is not leaves the lobby
+static void polls_leave_timeout (PollsPlayer *other) {
+
+	const struct timespec interval = { 0, TEST_WAIT_POLL_NANOSECONDS };
+	const double deadline = test_wait_now () + (double) TEST_WAIT_SECONDS;
+
+	while (!polls_read (&polls_events[CERVER_EVENT_LOBBY_LEAVE]) && (test_wait_now () < deadline)) {
+		polls_ping (other, POLLS_APP_LAST, polls_lobby_packets);
+		(void) nanosleep (&interval, NULL);
+	}
+
+}
+
 // the connection of the player is closed by the leave method of the game type, and its client leaves the cerver;
 // the other player stays in the lobby, and the next one gets the same fd
 static void polls_leave_closed (const PollsConfig *config, const PollsLeave leave) {
@@ -1276,6 +1302,7 @@ static void polls_leave_closed (const PollsConfig *config, const PollsLeave leav
 
 	const bool shutdown_first = (leave == POLLS_LEAVE_SHUTDOWN);
 	if (shutdown_first) polls_go (&player, POLLS_GONE_SHUTDOWN);
+	else if (leave == POLLS_LEAVE_TIMEOUT) polls_leave_timeout (&other);
 	else polls_send_one (&player, polls_leave_packet (&player, leave));
 
 	const bool disconnected = (leave == POLLS_LEAVE_DISCONNECT);
@@ -1313,6 +1340,16 @@ static void polls_leave_closed_all (const PollsConfig *config) {
 static void test_polls_leave_closed_poll (void) { polls_leave_closed_all (&polls_config); }
 
 static void test_polls_leave_closed_threads (void) { polls_leave_closed_all (&polls_config_threads); }
+
+// the update thread closes the connection, and another one receives from it
+static void test_polls_leave_closed_timeout (void) {
+
+	const PollsConfig threads = { CERVER_HANDLER_TYPE_THREADS, false, false, POLLS_PLAYER_TIMEOUT };
+
+	polls_leave_closed (&polls_config_timeout, POLLS_LEAVE_TIMEOUT);
+	polls_leave_closed (&threads, POLLS_LEAVE_TIMEOUT);
+
+}
 
 // a client with two connections in the poll of its lobby
 static void polls_session_start (PollsCerver *polls, PollsPlayer *first, PollsPlayer *second) {
@@ -2186,6 +2223,83 @@ static void polls_late_lobby (const CerverHandlerType handler_type) {
 
 	polls_cerver_stop (&polls);
 	polls_check_totals (1, 1, 2, 0);
+
+}
+
+static void polls_check_active (const PollsCerver *polls, const u64 expected, const char *message) {
+
+	test_check_unsigned_eq (
+		CERVER_STATS_GET (polls->cerver->stats->current_active_client_connections), expected, message
+	);
+
+}
+
+// the packets come in the same buffer as the token
+static void polls_token_behind_send (const PollsPlayer *player, const PollsPlayer *first) {
+
+	Packet *packets[POLLS_MAX_PACKETS];
+	unsigned int n_packets = 0;
+
+	packets[n_packets++] = packet_create_serialized (
+		PACKET_TYPE_AUTH, AUTH_PACKET_TYPE_CLIENT_TOKEN, &session_token_schema, &first->token
+	);
+
+	for (u32 type = 0; type < POLLS_APP_PINGS; type++) packets[n_packets++] = polls_app_packet (type);
+
+	polls_send (player, packets, n_packets);
+
+}
+
+// the lobby only gets the second connection of its player when the event of the connection returned
+// a player whose lobby has its own poll does not take a place of the poll of the cerver, also while its event runs
+static void test_polls_late_event (void) {
+
+	PollsCerver polls;
+	PollsPlayer first, second;
+	polls_cerver_start (&polls, &polls_config_sessions);
+	test_check_unsigned_eq (cerver_event_register (
+		polls.cerver, CERVER_EVENT_CLIENT_NEW_CONNECTION, polls_event_wait, NULL, NULL, false, false
+	), 0, NULL);
+
+	polls_login (&first, &polls);
+	polls_create (&first);
+	polls_start (&first);
+	polls_ping (&first, POLLS_APP_LAST, polls_lobby_packets);
+	polls_check_active (&polls, 0, "the cerver poll has the connection of the lobby");
+
+	polls_connect (&second, &polls);
+	polls_token_behind_send (&second, &first);
+	polls_gate_check_entered ();
+	polls_check_active (&polls, 0, "the connection of a lobby with its own poll took a place of the cerver poll");
+
+	// the lobby goes on without the packets of the new connection
+	for (unsigned int i = 0; i < POLLS_APP_PINGS; i++) polls_ping (&first, POLLS_APP_LAST, polls_lobby_packets);
+
+	for (u32 type = 0; type < POLLS_APP_PINGS; type++) {
+		test_check_unsigned_eq (polls_read (&polls_lobby_packets[type]), 0, "the lobby did not wait for the event");
+	}
+
+	polls_gate_open ();
+
+	for (u32 type = 0; type < POLLS_APP_PINGS; type++) polls_wait (&second, &second.app[type], 1);
+
+	polls_ping (&second, POLLS_APP_LAST, polls_lobby_packets);
+	polls_ping (&first, POLLS_APP_LAST, polls_lobby_packets);
+
+	for (u32 type = 0; type < POLLS_APP_PINGS; type++) {
+		test_check_unsigned_eq (polls_read (&polls_lobby_packets[type]), 1, "the lobby did not handle the packet once");
+		test_check_unsigned_eq (polls_read (&polls_cerver_packets[type]), 0, "the cerver handled it");
+	}
+
+	polls_check_active (&polls, 0, "the reserved place was not released");
+
+	polls_go (&second, POLLS_GONE_CLOSE);
+	polls_check_event (CERVER_EVENT_CLIENT_CLOSE_CONNECTION, 1);
+	polls_go (&first, POLLS_GONE_CLOSE);
+	polls_check_event (CERVER_EVENT_CLIENT_DROPPED, 1);
+
+	polls_cerver_stop (&polls);
+	polls_check_totals (1, 1, 1, 0);
 
 }
 
@@ -3283,6 +3397,7 @@ void game_tests_polls (void) {
 	test_run (test_polls_leave_reported);
 	test_run (test_polls_leave_closed_poll);
 	test_run (test_polls_leave_closed_threads);
+	test_run (test_polls_leave_closed_timeout);
 	test_run (test_polls_session_closed);
 	test_run (test_polls_player_closed);
 	test_run (test_polls_session_one_close);
@@ -3311,6 +3426,7 @@ void game_tests_polls (void) {
 	test_run (test_polls_late_gone_threads);
 	test_run (test_polls_late_lobby_poll);
 	test_run (test_polls_late_lobby_threads);
+	test_run (test_polls_late_event);
 	test_run (test_polls_teardown_inactive_poll);
 	test_run (test_polls_teardown_inactive_threads);
 	test_run (test_polls_join_ending_poll);
