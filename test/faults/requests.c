@@ -85,6 +85,15 @@ static char requests_query[REQUESTS_REQUEST_SIZE] = { 0 };
 static char requests_form[REQUESTS_REQUEST_SIZE] = { 0 };
 static char requests_parts[REQUESTS_REQUEST_SIZE] = { 0 };
 
+// a pair without a name, a piece without a pair and a separator at the end
+static char requests_separators[] = {
+	"GET /api/separators?=unnamed&&name=cerver& HTTP/1.1\r\nHost: localhost\r\n\r\n"
+};
+
+#define REQUESTS_SEPARATORS_PAIRS		2
+
+static char requests_empty_query[] = { "GET /api/empty? HTTP/1.1\r\nHost: localhost\r\n\r\n" };
+
 // their responses have a header that needs memory
 static char requests_compiled[] = { "GET /api/compiled HTTP/1.1\r\nHost: localhost\r\n\r\n" };
 static char requests_file[] = { "GET /api/file HTTP/1.1\r\nHost: localhost\r\n\r\n" };
@@ -122,6 +131,44 @@ static void requests_query_handler (
 	}
 
 	requests_check_list (http_request_get_query_params (request));
+	requests_handled += 1;
+
+	(void) http_response_json_msg_send (http_receive, HTTP_STATUS_OK, "handled");
+
+}
+
+static void requests_check_pair (const HttpRequest *request, const char *name, const char *expected) {
+
+	const String *value = http_request_query_params_get_value (request, name);
+	test_check_ptr (value);
+	test_check_str_eq (value->str, expected, NULL);
+
+}
+
+static void requests_separators_handler (
+	const HttpReceive *http_receive, const HttpRequest *request
+) {
+
+	test_check_unsigned_eq (request->n_query_pairs, REQUESTS_SEPARATORS_PAIRS, NULL);
+
+	// the list is created here, so it can be the one without memory
+	const DoubleList *pairs = http_request_get_query_params (request);
+	if (pairs) test_check_unsigned_eq ((unsigned int) dlist_size (pairs), REQUESTS_SEPARATORS_PAIRS, "a pair was lost");
+
+	requests_check_pair (request, "", "unnamed");
+	requests_check_pair (request, "name", "cerver");
+	requests_handled += 1;
+
+	(void) http_response_json_msg_send (http_receive, HTTP_STATUS_OK, "handled");
+
+}
+
+static void requests_empty_query_handler (
+	const HttpReceive *http_receive, const HttpRequest *request
+) {
+
+	test_check_unsigned_eq (request->n_query_pairs, 0, NULL);
+	test_check_null_ptr (http_request_get_query_params (request));
 	requests_handled += 1;
 
 	(void) http_response_json_msg_send (http_receive, HTTP_STATUS_OK, "handled");
@@ -224,6 +271,8 @@ static void requests_cerver_create (void) {
 	http_endpoint_set_limiter (http_group_get (api, "saturated", requests_ok_handler), requests_places);
 
 	(void) http_group_get (api, "query", requests_query_handler);
+	(void) http_group_get (api, "separators", requests_separators_handler);
+	(void) http_group_get (api, "empty", requests_empty_query_handler);
 	(void) http_group_post (api, "form", requests_form_handler);
 	(void) http_group_get (api, "compiled", requests_compiled_handler);
 	(void) http_group_get (api, "file", requests_file_handler);
@@ -407,6 +456,17 @@ static void requests_sweep (const char *name, char *request) {
 
 }
 
+// the request is handled with memory, and without it can be answered with an error of its own
+static void requests_sweep_any (const char *name, char *request) {
+
+	const unsigned int handled = requests_handled;
+	requests_feed (request);
+	test_check_unsigned_eq (requests_handled, handled + 1, "a request with all of its values was not handled");
+
+	faults_sweep_path (name, requests_feed, request);
+
+}
+
 // a request over a limit is answered with the status of the limit, or not at all, and it never gets to its handler
 static void requests_limited_feed (void *request_ptr) {
 
@@ -484,6 +544,8 @@ void faults_tests_requests (void) {
 	requests_unsaved (requests_parts, FAULTS_FUNCTION_CALLOC, sizeof (REQUESTS_FILENAME));
 
 	requests_sweep ("request query", requests_query);
+	requests_sweep ("request separators", requests_separators);
+	requests_sweep_any ("request empty query", requests_empty_query);
 	requests_sweep ("request form", requests_form);
 	requests_sweep ("request parts", requests_parts);
 
