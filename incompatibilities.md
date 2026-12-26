@@ -3,6 +3,52 @@
 The changes of each version that can break code, binaries or peers built with the version before it, the newest first.
 Unlike `CHANGELOG.md`, which only has the current version, every entry stays here.
 
+## 3.0b-31 (from 3.0b-30)
+
+Limits for each client, a health listener in its own port, hidden static files and downloads that can fail.
+`libcerver.so` only adds symbols, and nothing of the new costs a request until it is used.
+
+- **The hidden files of a static path are not served:** a path with a part that starts with a dot, like `/.env` or
+  `/.git/config`, is answered as one that does not exist, also when it is a link to one. `/.well-known` is still
+  served. `cerver_http_static_path_set_hidden_files ()` serves them again; a volume of a ConfigMap or of a Secret of
+  Kubernetes needs it, because its files are links to a hidden directory.
+- **`cerver_http_response_add_header_with_name ()` returns 1 with `Connection`, `Content-Length` and
+  `Transfer-Encoding`,** in any case: only the cerver says where a response ends.
+- **A multi-part request to a route that does not take them is answered with 415,** before its body. A route takes them
+  with `HTTP_ROUTE_MODIFIER_MULTI_PART`, of its own or of its group, or with its own handlers for the parts. A route
+  that authenticates with a value of the body needs it too.
+- **The type of a content has no case and can have parameters:** `cerver_http_content_type_with_mime ()` and
+  `cerver_http_content_type_is_json ()` find `Application/JSON; charset=utf-8`, and a form with parameters is read.
+- **The params of a part can be quoted strings:** a `;`, a `=` or an escaped quote inside the name of a part or of a
+  file is part of it. Any other backslash is kept.
+- **The name of a saved file has up to 251 bytes:** a longer one is cut, with its extension when it has up to 16.
+- **A file of a request without an uploads path is dropped,** it is no longer the value of its part.
+- **The preflight of an admin route from an allowed origin is answered without its authentication.** The other requests
+  need it, like before.
+- **The headers of each part of a multipart body have the limit of `cerver_http_set_max_header_size ()`,** its filename
+  included: a part over it is answered with 431.
+- **`cerver_http_request_files_count ()` and `cerver_http_request_values_count ()` count past 255.**
+- **`client_broadcast_to_all_avl ()` only sends to a node that is in the tree of the clients of the cerver.** With any
+  other node nothing is sent, and an error is logged.
+- **New: `CerverHttpLimiter`.** A client over its rate gets a 429, and a request without a place a 503, both with
+  `Retry-After`. The health and the admin endpoints, and OPTIONS, do not count.
+- **New: `cerver_http_set_health_listener ()`** answers `GET /health` and `GET /ready` in its own port and thread. The
+  cerver does not start when that port is not available.
+- **New: `cerver_http_response_stream_abort ()`** cuts a stream whose handler could not produce the rest.
+- **New: `cerver_http_set_max_response_headers_size ()`,** the most bytes of the headers of a response, 16 KiB by
+  default.
+- **New: `cerver_http_set_video_chunk_size ()`,** what a range without an end of a video sends, 2 MiB by default.
+- **A deferred request that asked for a `100 Continue` and that nobody completes in time is answered with 503,** or with
+  504 when its verdict is missing, like the other ones. Its connection only ended.
+- **A deferred request that nobody completes while the response before it still waits for its client is not answered:**
+  its connection ends, and the 503 is never in the middle of that response.
+- A stream to an HTTP/1.0 client that fails ends with a reset.
+- **New: `cerver_http_part_original_filename ()`** returns the filename as the client sent it. It is not safe as a
+  path: `cerver_http_part_filename ()` still returns the sanitized one.
+- **New: `cerver_version_get ()`** returns the version of the library that is loaded.
+- **New: `cerver_broadcast_to_all_clients ()`** sends a packet to every client. It does not hold a lock of the cerver
+  while it waits for a client that does not read.
+
 ## 3.0b-30 (from 3.0b-29)
 
 Fixes of the cervers and of the HTTP clients, also the ones of the 2.0.1. The functions and their signatures are the
