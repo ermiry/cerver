@@ -120,6 +120,48 @@ CERVER_HIDDEN bool client_connection_is_registered (
 
 /**
  * @internal
+ * @brief Removes a connection from its client and from the structures of the cerver, closes it and deletes it. A
+ * client that has no more connections is also removed from the cerver and deleted, by a single thread. It must be
+ * called by the thread that receives from the connection.
+ *
+ * @param[in,out] cerver the cerver
+ * @param[in,out] client the client, invalid when it had no more connections
+ * @param[in] connection the connection, compared by its address
+ * @return CLIENT_CONNECTIONS_STATUS_DROPPED when the connection (or the client) was dropped,
+ * CLIENT_CONNECTIONS_STATUS_ERROR when the client does not have it
+ */
+CERVER_HIDDEN ClientConnectionsStatus client_remove_connection (
+	struct _Cerver *cerver, Client *client, Connection *connection
+);
+
+/**
+ * @internal
+ * @brief Searches the client of a session id and adds the connection to it, in a single step.
+ *
+ * @param[in,out] cerver the cerver, with sessions
+ * @param[in] session_id the session id
+ * @param[in,out] connection the connection
+ * @return the client; NULL if no client has the session id, or if the one that has it is ending
+ */
+CERVER_HIDDEN Client *client_connection_add_with_session_id (
+	struct _Cerver *cerver, const char *session_id, Connection *connection
+);
+
+/**
+ * @internal
+ * @brief Takes a connection that is not in the poll nor in the maps of the cerver out of its client. The connection
+ * is not closed, and a client that has no more connections is removed from the cerver and deleted.
+ *
+ * @param[in,out] cerver the cerver
+ * @param[in,out] client the client, invalid when it had no more connections
+ * @param[in,out] connection the connection
+ */
+CERVER_HIDDEN void client_connection_give_back (
+	struct _Cerver *cerver, Client *client, Connection *connection
+);
+
+/**
+ * @internal
  * @brief Asks the update thread of the connection to end it, when it has one.
  *
  * @param[in,out] connection the connection

@@ -15,11 +15,12 @@
 #include "cerver/auth/hold.h"
 #include "cerver/auth/sessions.h"
 #include "cerver/client/client.h"
+#include "cerver/client/internal.h"
 #include "cerver/connection/connection.h"
 #include "cerver/connection/end.h"
 #include "cerver/connection/registry.h"
 #include "cerver/core/cerver.h"
-#include "cerver/game/game.h"
+#include "cerver/game/internal.h"
 #include "cerver/handler/errors.h"
 #include "cerver/handler/events.h"
 #include "cerver/handler/handler.h"
@@ -454,12 +455,12 @@ static CerverAuthError auth_with_token_normal (
 	CerverAuthError error = CERVER_AUTH_ERROR_NONE;
 
 	if (packet && auth_data) {
-		// if we get a token, search for a client with the same token
-		Client *client = client_get_with_session_id (
-			packet->cerver, auth_data->token->str
+		// the connection is added to the client of the token in the same step that finds it,
+		// so the client has a connection that keeps it from there on
+		Client *client = client_connection_add_with_session_id (
+			packet->cerver, auth_data->token->str, packet->connection
 		);
 
-		// if we found a client, register the new connection to him
 		if (client) {
 			#ifdef AUTH_DEBUG
 			cerver_log (
@@ -469,15 +470,10 @@ static CerverAuthError auth_with_token_normal (
 			);
 			#endif
 
-			// the threads of a game cerver go through the connections of the client with its lock
-			game_cerver_lock (packet->cerver);
-			const u8 failed = connection_register_to_client (client, packet->connection);
-			game_cerver_unlock (packet->cerver);
+			if (connection_register_to_cerver (packet->cerver, client, packet->connection)) {
+				client_connection_give_back (packet->cerver, client, packet->connection);
 
-			if (!failed) {
-				(void) connection_register_to_cerver (
-					packet->cerver, client, packet->connection
-				);
+				error = auth_failed_with_event (packet, false, auth_internal_error);
 			}
 		}
 
@@ -1006,9 +1002,15 @@ CerverAuthError auth_try (Packet *packet) {
 
 					// select how client connection will be handled
 					// based on cerver's handler type
-					(void) cerver_handler_register_connection (
-						packet->cerver, match, packet->connection
-					);
+					// one that nobody receives from is removed here
+					if (cerver_handler_register_connection (packet->cerver, match, packet->connection)) {
+						// the action of an event could join its client to a lobby
+						game_connection_reject (packet->cerver, match, packet->connection);
+
+						(void) client_remove_connection (packet->cerver, match, packet->connection);
+
+						error = CERVER_AUTH_ERROR_DROPPED;
+					}
 				}
 			}
 		}
