@@ -171,8 +171,7 @@ CERVER_PRIVATE u8 http_headers_add_with_name (
  * @param[in] value the value, copied
  * @param[in] value_length its length
  * @retval 0 the header was set
- * @retval 1 a NULL list, an unknown type or an invalid value, that keep the list as it was; or the new header did
- * not fit, after the old ones were removed
+ * @retval 1 a NULL list, an unknown type, an invalid value or a header that does not fit; the list is as it was
  */
 CERVER_PRIVATE u8 http_headers_set (
 	HttpHeaders *headers, const CerverHttpHeader type,
