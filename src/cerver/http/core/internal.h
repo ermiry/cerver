@@ -747,6 +747,18 @@ CERVER_HIDDEN void http_receive_response_aborted (HttpReceive *http_receive);
 
 /**
  * @internal
+ * @brief Resets a TCP connection without a FIN before it, that would be the end of the response of its client.
+ *
+ * The socket stays open: the connection is closed like any other one.
+ *
+ * @param[in] sock_fd the socket of the connection
+ * @retval 0 the connection was reset
+ * @retval 1 the socket can not do it, like one with the TLS of the kernel
+ */
+CERVER_HIDDEN u8 http_receive_connection_reset (const int sock_fd);
+
+/**
+ * @internal
  * @brief The value that a parser callback returns: the parser stops when the request was rejected or its client is
  * gone.
  *

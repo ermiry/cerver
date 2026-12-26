@@ -150,7 +150,8 @@ CERVER_EXPORT u8 http_response_stream_end_with_trailers (
  *
  * A handler calls it when it can not produce the rest of the body: without it, cerver ends the stream and the client
  * takes a cut body as a complete one. A chunked stream is closed without its last chunk. To an HTTP/1.0 client the end
- * of the connection is the end of the body, so the connection is reset, and what it did not receive yet is lost.
+ * of the connection is the end of the body, so the connection is reset, and what it did not receive yet is lost. The
+ * one of a stream whose send failed also ends like that, without this call.
  *
  * The connection ends when the handler returns. The response counts as a failed one, but not as a client that left.
  *
