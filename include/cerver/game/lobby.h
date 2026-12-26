@@ -285,6 +285,10 @@ CERVER_EXPORT void lobby_set_handler (Lobby *lobby, Action handler);
 /**
  * @brief Sets the handler of the app packets of the players while the lobby runs.
  *
+ * It runs in the thread that receives from the player, and another thread can end the lobby meanwhile, that releases
+ * its game data. A handler that uses the game data takes the lock of the game cerver (game_cerver_lock ()), checks
+ * lobby_is_running (), and does not release the lock until it is done with the data.
+ *
  * @param[in,out] lobby the lobby
  * @param[in] packet_handler gets the packet, that is released after it
  */
