@@ -63,6 +63,7 @@
 #include "cerver/threads/jobs.h"
 #include "cerver/threads/thread.h"
 
+#include "cerver/utils/internal.h"
 #include "cerver/utils/log.h"
 #include "cerver/utils/utils.h"
 
@@ -2498,9 +2499,149 @@ static inline const char *cerver_receive_http_log_id (const HttpReceive *http_re
 
 }
 
-// logs a request that was answered by an endpoint and updates its stats,
+// what the line of a request has in both formats
+typedef struct HttpReceiveSummary {
+
+	const CerverReceive *cr;
+	const HttpReceive *http_receive;
+	const HttpReceiveDiagnostics *diagnostics;
+
+	int sock_fd;
+	size_t total_received;
+	double process_time;
+
+} HttpReceiveSummary;
+
+static const char *http_receive_log_outcome_failed = { "failed" };
+static const char *http_receive_log_outcome_unhandled = { "unhandled" };
+static const char *http_receive_log_outcome_rejected = { "rejected" };
+static const char *http_receive_log_outcome_incomplete = { "incomplete" };
+
+// the pattern of the route, or the url without its query; NULL if the request did not have it yet
+static const char *cerver_receive_http_log_path (const HttpReceive *http_receive) {
+
+	const char *path = NULL;
+	if (http_receive->endpoint) path = http_receive->endpoint->path->str;
+	else if (http_receive->request && http_receive->request->url) path = http_receive->request->url->str;
+
+	return path;
+
+}
+
+static void cerver_receive_http_log_json_client (
+	LogRecord *record, const HttpReceiveSummary *summary
+) {
+
+	const char *peer = summary->cr->connection->ip;
+	const HttpRequest *request = summary->http_receive->request;
+	const char *ip = (request && request->client_ip[0]) ? request->client_ip : peer;
+
+	log_record_text (record, "client", ip, strlen (ip));
+
+	// the proxy that forwarded it
+	if (strcmp (ip, peer)) log_record_text (record, "peer", peer, strlen (peer));
+
+}
+
+// the line of a request in JSON, a completed one has no outcome
+// the query, the headers and the body are never logged
+static void cerver_receive_http_log_json (
+	const HttpReceiveSummary *summary, const char *outcome
+) {
+
+	const HttpReceive *http_receive = summary->http_receive;
+
+	LogRecord *record = cerver_log_record_start (LOG_TYPE_NONE, LOG_TYPE_HTTP);
+	if (record) {
+		log_record_label (record, "type", "access");
+
+		cerver_receive_http_log_json_client (record, summary);
+
+		const char *path = cerver_receive_http_log_path (http_receive);
+		if (path) {
+			const char *method = http_request_method_str ((RequestMethod) http_receive->parser->method);
+			log_record_text (record, "method", method, strlen (method));
+			log_record_text (record, "route", path, strlen (path));
+		}
+
+		if (http_receive->status) log_record_integer (record, "status", (long long) http_receive->status);
+		log_record_integer (record, "received", (long long) summary->total_received);
+		log_record_integer (record, "sent", (long long) http_receive->sent);
+		log_record_seconds (record, "duration", summary->process_time);
+
+		if (outcome) log_record_label (record, "outcome", outcome);
+
+		if ((outcome == http_receive_log_outcome_rejected) || (outcome == http_receive_log_outcome_incomplete)) {
+			log_record_label (record, "reason", http_receive_status_str (http_receive->receive_status));
+		}
+
+		if (outcome == http_receive_log_outcome_incomplete) {
+			log_record_label (record, "stage", http_stage_label (http_receive->stage));
+			log_record_label (record, "parser", http_errno_name (HTTP_PARSER_ERRNO (http_receive->parser)));
+		}
+
+		cerver_log_record_send (record);
+	}
+
+}
+
+static void cerver_receive_http_log_file_text (const HttpReceiveSummary *summary) {
+
+	const HttpReceive *http_receive = summary->http_receive;
+
+	cerver_log_with_date (
+		LOG_TYPE_NONE, LOG_TYPE_NONE,
+		"%s -> [%s] %s - %zu -> %fs -> %u - %zu",
+		summary->cr->connection->ip,
+		http_request_method_str (http_receive->request->method),
+		http_receive->served_file,
+		summary->total_received,
+		summary->process_time,
+		(unsigned int) http_receive->status, http_receive->sent
+	);
+
+}
+
+static void cerver_receive_http_log_unhandled_text (const HttpReceiveSummary *summary) {
+
+	const HttpReceive *http_receive = summary->http_receive;
+
+	cerver_log_with_date (
+		LOG_TYPE_NONE, LOG_TYPE_NONE,
+		"%s -> [%s] %s - %zu -> %fs -> No matching route -> %u - %zu",
+		summary->cr->connection->ip,
+		http_request_method_str (http_receive->request->method),
+		http_receive->request->url->str,
+		summary->total_received,
+		summary->process_time,
+		(unsigned int) http_receive->status, http_receive->sent
+	);
+
+}
+
+static void cerver_receive_http_log_incomplete_text (const HttpReceiveSummary *summary) {
+
+	const HttpReceive *http_receive = summary->http_receive;
+	const HttpReceiveDiagnostics *diagnostics = summary->diagnostics;
+
+	cerver_log_with_date (
+		LOG_TYPE_NONE, LOG_TYPE_NONE,
+		"%s -> Bad request - fd %d - status %s - stage %s - received %zu - recvs %u"
+		" - last rc %zd - errno %d - parser %s - running %d - %fs",
+		summary->cr->connection->ip, summary->sock_fd,
+		http_receive_status_str (http_receive->receive_status),
+		http_stage_string (http_receive->stage),
+		summary->total_received, diagnostics->n_recvs,
+		diagnostics->last_rc, diagnostics->last_errno,
+		http_errno_name (HTTP_PARSER_ERRNO (http_receive->parser)),
+		cerver_is_running (summary->cr->cerver), summary->process_time
+	);
+
+}
+
+// a request that was answered by an endpoint,
 // an OPTIONS, a 405 or a redirect answered by the cerver only logs the url
-static void cerver_receive_http_log_completed_route (
+static void cerver_receive_http_log_completed_text (
 	const CerverReceive *cr, const HttpReceive *http_receive,
 	const size_t total_received, const double process_time
 ) {
@@ -2523,9 +2664,17 @@ static void cerver_receive_http_log_completed_route (
 		cerver_receive_http_log_id (http_receive)
 	);
 
+}
+
+// updates the stats of the endpoint that answered the request
+static void cerver_receive_http_stats_update (const HttpReceiveSummary *summary) {
+
+	const HttpReceive *http_receive = summary->http_receive;
+	const HttpEndpoint *endpoint = http_receive->endpoint;
+
 	if (endpoint) {
 		http_route_stats_update (
-			endpoint->stats, process_time, total_received, http_receive->sent
+			endpoint->stats, summary->process_time, summary->total_received, http_receive->sent
 		);
 
 		if (
@@ -2540,7 +2689,7 @@ static void cerver_receive_http_log_completed_route (
 
 // logs a request that was answered before its body was handled:
 // a failed authentication, a limit that was exceeded or a file that could not be saved
-static void cerver_receive_http_log_rejected (
+static void cerver_receive_http_log_rejected_text (
 	const CerverReceive *cr, const HttpReceive *http_receive,
 	const size_t total_received, const double process_time
 ) {
@@ -2565,6 +2714,54 @@ static void cerver_receive_http_log_rejected (
 		cerver_receive_http_log_id_separator (http_receive),
 		cerver_receive_http_log_id (http_receive)
 	);
+
+}
+
+// the line of a request that a handler, a file or the cerver answered
+static void cerver_receive_http_log_completed (const HttpReceiveSummary *summary) {
+
+	const HttpReceive *http_receive = summary->http_receive;
+
+	if (cerver_log_is_json ()) {
+		cerver_receive_http_log_json (
+			summary, (http_receive->receive_status == HTTP_RECEIVE_STATUS_RESPONSE_FAILED) ?
+				http_receive_log_outcome_failed : NULL
+		);
+	}
+
+	else if (http_receive->type == HTTP_RECEIVE_TYPE_FILE) cerver_receive_http_log_file_text (summary);
+
+	else {
+		cerver_receive_http_log_completed_text (
+			summary->cr, http_receive, summary->total_received, summary->process_time
+		);
+	}
+
+}
+
+static void cerver_receive_http_log_unhandled (const HttpReceiveSummary *summary) {
+
+	if (cerver_log_is_json ()) cerver_receive_http_log_json (summary, http_receive_log_outcome_unhandled);
+	else cerver_receive_http_log_unhandled_text (summary);
+
+}
+
+static void cerver_receive_http_log_rejected (const HttpReceiveSummary *summary) {
+
+	if (cerver_log_is_json ()) cerver_receive_http_log_json (summary, http_receive_log_outcome_rejected);
+
+	else {
+		cerver_receive_http_log_rejected_text (
+			summary->cr, summary->http_receive, summary->total_received, summary->process_time
+		);
+	}
+
+}
+
+static void cerver_receive_http_log_incomplete (const HttpReceiveSummary *summary) {
+
+	if (cerver_log_is_json ()) cerver_receive_http_log_json (summary, http_receive_log_outcome_incomplete);
+	else cerver_receive_http_log_incomplete_text (summary);
 
 }
 
@@ -2721,74 +2918,43 @@ static void *cerver_receive_http (void *cerver_receive_ptr) {
 
 	double process_time = timer_get_current_time () - start_time;
 
+	const HttpReceiveSummary summary = {
+		cr, http_receive, &diagnostics, sock_fd, total_received, process_time
+	};
+
 	// log request summary
 	switch (http_receive->receive_status) {
 		// a response that failed is logged and counted in its route
 		// with the status that it tried to send
 		case HTTP_RECEIVE_STATUS_COMPLETED:
-		case HTTP_RECEIVE_STATUS_RESPONSE_FAILED: {
-			if (http_receive->type == HTTP_RECEIVE_TYPE_FILE) {
-				cerver_log_with_date (
-					LOG_TYPE_NONE, LOG_TYPE_NONE,
-					"%s -> [%s] %s - %zu -> %fs -> %u - %zu",
-					cr->connection->ip,
-					http_request_method_str (http_receive->request->method),
-					http_receive->served_file,
-					total_received,
-					process_time,
-					(unsigned int) http_receive->status, http_receive->sent
-				);
-			}
+		case HTTP_RECEIVE_STATUS_RESPONSE_FAILED:
+			cerver_receive_http_log_completed (&summary);
 
-			else {
-				cerver_receive_http_log_completed_route (
-					cr, http_receive, total_received, process_time
-				);
-			}
-		} break;
+			if (http_receive->type != HTTP_RECEIVE_TYPE_FILE) cerver_receive_http_stats_update (&summary);
+			break;
 
 		// no matching route to handle request
-		case HTTP_RECEIVE_STATUS_UNHANDLED: {
-			cerver_log_with_date (
-				LOG_TYPE_NONE, LOG_TYPE_NONE,
-				"%s -> [%s] %s - %zu -> %fs -> No matching route -> %u - %zu",
-				cr->connection->ip,
-				http_request_method_str (http_receive->request->method),
-				http_receive->request->url->str,
-				total_received,
-				process_time,
-				(unsigned int) http_receive->status, http_receive->sent
-			);
+		case HTTP_RECEIVE_STATUS_UNHANDLED:
+			cerver_receive_http_log_unhandled (&summary);
 
 			// update stats
 			CERVER_STATS_ADD (http_receive->http_cerver->n_unhandled_requests, 1);
-		} break;
+			break;
 
 		// answered before the body was handled: a failed authentication,
 		// a limit that was exceeded or a file that could not be saved
 		case HTTP_RECEIVE_STATUS_REJECTED:
 		case HTTP_RECEIVE_STATUS_LIMIT:
 		case HTTP_RECEIVE_STATUS_UPLOAD_ERROR:
-			cerver_receive_http_log_rejected (cr, http_receive, total_received, process_time);
+			cerver_receive_http_log_rejected (&summary);
 			break;
 
 		// the request was not completed
-		default: {
-			cerver_log_with_date (
-				LOG_TYPE_NONE, LOG_TYPE_NONE,
-				"%s -> Bad request - fd %d - status %s - stage %s - received %zu - recvs %u"
-				" - last rc %zd - errno %d - parser %s - running %d - %fs",
-				cr->connection->ip, sock_fd,
-				http_receive_status_str (http_receive->receive_status),
-				http_stage_string (http_receive->stage),
-				total_received, diagnostics.n_recvs,
-				diagnostics.last_rc, diagnostics.last_errno,
-				http_errno_name (HTTP_PARSER_ERRNO (http_receive->parser)),
-				cerver_is_running (cr->cerver), process_time
-			);
+		default:
+			cerver_receive_http_log_incomplete (&summary);
 
 			cerver_receive_http_count_incomplete (http_receive);
-		} break;
+			break;
 	}
 
 	// the connection has ended
