@@ -9,6 +9,7 @@
 #include <dlfcn.h>
 #include <netinet/in.h>
 #include <pthread.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <unistd.h>
@@ -63,8 +64,11 @@
 #define POLLS_MAX_PLAYERS				3
 #define POLLS_FPS						32
 
-// the connections of the main poll of a cerver with a max
+// the connections of the main poll of a cerver with a max, and the fds of a process that has fewer than the places
+// of its lobby
 #define POLLS_MAX_CONNECTIONS			2
+#define POLLS_FILES_LIMIT				256
+#define POLLS_MANY_PLAYERS				1024
 #define POLLS_NO_TIMEOUT				0
 #define POLLS_PLAYER_TIMEOUT			1
 #define POLLS_SLOW_SECONDS				3
@@ -204,8 +208,12 @@ static __thread Cerver *polls_released_cerver = NULL;
 
 static bool polls_detachable = false;
 
-// the max connections of the next cerver, 0 keeps the one of the other tests
+// the max connections of the next cerver and the max players of its lobbies, 0 keeps the ones of the other tests
 static u32 polls_max_connections = 0;
+static u32 polls_max_players = 0;
+
+// the places of the main poll of the next cerver, 0 for the ones of the other tests
+static u32 polls_places = 0;
 
 // the client that this thread ends, until it takes its connection out
 static __thread Client *polls_ending = NULL;
@@ -537,8 +545,11 @@ static void polls_game_type_register (const Cerver *cerver, const PollsConfig *c
 	test_check_ptr (game_type);
 
 	(void) game_type_add_lobby_config (
-		game_type, !config->custom_handler, config->custom_handler ? polls_custom_handler : NULL, POLLS_MAX_PLAYERS
+		game_type, !config->custom_handler, config->custom_handler ? polls_custom_handler : NULL,
+		polls_max_players ? polls_max_players : POLLS_MAX_PLAYERS
 	);
+
+	polls_max_players = 0;
 
 	game_type_set_player_timeout (game_type, config->player_timeout);
 	game_type_set_fps (game_type, POLLS_FPS);
@@ -586,13 +597,14 @@ static void polls_cerver_start (PollsCerver *polls, const PollsConfig *config) {
 	polls_detachable = false;
 	cerver_set_poll_time_out (polls->cerver, POLLS_POLL_TIMEOUT);
 
-	if (polls_max_connections) {
+	if (polls_max_connections || polls_places) {
 		test_check_unsigned_eq (cerver_set_poll_fds (
-			polls->cerver, CERVER_POLL_MIN_FDS, polls_max_connections
+			polls->cerver, polls_places ? polls_places : CERVER_POLL_MIN_FDS, polls_max_connections
 		), 0, NULL);
 	}
 
 	polls_max_connections = 0;
+	polls_places = 0;
 
 	Handler *app_handler = handler_create (polls_cerver_handler);
 	handler_set_direct_handle (app_handler, true);
@@ -2853,6 +2865,71 @@ static void test_polls_session_max (void) { polls_session_max (false); }
 
 static void test_polls_session_max_held (void) { polls_session_max (true); }
 
+// a main poll with more places than the fds of the process
+static void test_polls_many_places (void) {
+
+	struct rlimit before;
+	test_check_int_eq (getrlimit (RLIMIT_NOFILE, &before), 0, NULL);
+	struct rlimit limit = before;
+	limit.rlim_cur = POLLS_FILES_LIMIT;
+	test_check_int_eq (setrlimit (RLIMIT_NOFILE, &limit), 0, NULL);
+
+	PollsCerver polls;
+	PollsPlayer owner, player;
+	polls_places = POLLS_MANY_PLAYERS;
+	polls_cerver_start (&polls, &polls_config);
+
+	polls_connect (&owner, &polls);
+	polls_ping (&owner, POLLS_APP_LAST, polls_cerver_packets);
+	polls_connect (&player, &polls);
+	polls_ping (&player, POLLS_APP_LAST, polls_cerver_packets);
+
+	// the last place is still attended when the ones before it are free
+	polls_close (&owner);
+	polls_check_event (CERVER_EVENT_CLIENT_DROPPED, 1);
+	polls_ping (&player, POLLS_APP_LAST, polls_cerver_packets);
+
+	polls_close (&player);
+	polls_check_event (CERVER_EVENT_CLIENT_DROPPED, 2);
+
+	polls_cerver_stop (&polls);
+	test_check_int_eq (setrlimit (RLIMIT_NOFILE, &before), 0, NULL);
+
+}
+
+// a lobby that can have more players than the fds of the process
+static void test_polls_many_players (void) {
+
+	struct rlimit before;
+	test_check_int_eq (getrlimit (RLIMIT_NOFILE, &before), 0, NULL);
+	struct rlimit limit = before;
+	limit.rlim_cur = POLLS_FILES_LIMIT;
+	test_check_int_eq (setrlimit (RLIMIT_NOFILE, &limit), 0, NULL);
+
+	PollsCerver polls;
+	PollsPlayer owner, player;
+	polls_max_players = POLLS_MANY_PLAYERS;
+	polls_cerver_start (&polls, &polls_config);
+
+	polls_connect (&owner, &polls);
+	polls_create (&owner);
+	polls_connect (&player, &polls);
+	polls_join (&player, owner.summary.id);
+	polls_start (&owner);
+
+	polls_ping (&owner, POLLS_APP_LAST, polls_lobby_packets);
+	polls_ping (&player, POLLS_APP_LAST, polls_lobby_packets);
+	test_check_unsigned_eq (polls_read (&polls_events[CERVER_EVENT_LOBBY_DESTROY]), 0, NULL);
+
+	polls_close (&player);
+	polls_close (&owner);
+	polls_check_event (CERVER_EVENT_LOBBY_DESTROY, 1);
+
+	polls_cerver_stop (&polls);
+	test_check_int_eq (setrlimit (RLIMIT_NOFILE, &before), 0, NULL);
+
+}
+
 void game_tests_polls (void) {
 
 	(void) printf ("Testing GAME polls...\n");
@@ -2904,6 +2981,8 @@ void game_tests_polls (void) {
 	test_run (test_polls_return_max);
 	test_run (test_polls_session_max);
 	test_run (test_polls_session_max_held);
+	test_run (test_polls_many_places);
+	test_run (test_polls_many_players);
 
 	(void) printf ("Done with GAME polls tests!\n\n");
 
