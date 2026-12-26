@@ -437,6 +437,70 @@ u8 http_response_add_header (
 
 }
 
+static u8 http_response_header_format_long (
+	HttpResponse *response, const CerverHttpHeader type,
+	const char *format, va_list args, const size_t length
+) CERVER_PRINTF_FORMAT (3, 0);
+
+static u8 http_response_header_format (
+	HttpResponse *response, const CerverHttpHeader type,
+	const char *format, va_list args
+) CERVER_PRINTF_FORMAT (3, 0);
+
+// a value that is longer than the buffer of http_response_header_format (); one that never fits is not written
+static u8 http_response_header_format_long (
+	HttpResponse *response, const CerverHttpHeader type,
+	const char *format, va_list args, const size_t length
+) {
+
+	u8 retval = 1;
+
+	char *value = (length <= HTTP_HEADERS_BUFFER_MAX) ? (char *) malloc (length + 1) : NULL;
+	if (value) {
+		(void) vsnprintf (value, length + 1, format, args);
+
+		retval = http_response_header_set_value (response, type, value, length);
+
+		free (value);
+	}
+
+	else {
+		cerver_log_warning (
+			"The %s header was not added, its value has %zu bytes and the headers can have %d",
+			cerver_http_header_to_string (type), length, HTTP_HEADERS_BUFFER_MAX
+		);
+	}
+
+	return retval;
+
+}
+
+static u8 http_response_header_format (
+	HttpResponse *response, const CerverHttpHeader type,
+	const char *format, va_list args
+) {
+
+	u8 retval = 1;
+
+	// the arguments are read again when the value does not fit in the buffer
+	va_list again;
+	va_copy (again, args);
+
+	char value[HTTP_RESPONSE_HEADER_FORMAT_SIZE];
+	const int length = vsnprintf (value, HTTP_RESPONSE_HEADER_FORMAT_SIZE, format, args);
+
+	if (length >= 0) {
+		retval = (length < HTTP_RESPONSE_HEADER_FORMAT_SIZE) ?
+			http_response_header_set_value (response, type, value, (size_t) length) :
+			http_response_header_format_long (response, type, format, again, (size_t) length);
+	}
+
+	va_end (again);
+
+	return retval;
+
+}
+
 // works like http_response_add_header ()
 // but generates the header values in the fly
 u8 http_response_add_custom_header (
@@ -450,15 +514,9 @@ u8 http_response_add_custom_header (
 		va_list args;
 		va_start (args, format);
 
-		char value[HTTP_RESPONSE_HEADER_FORMAT_SIZE];
-		const int written = vsnprintf (value, HTTP_RESPONSE_HEADER_FORMAT_SIZE, format, args);
+		retval = http_response_header_format (response, type, format, args);
 
 		va_end (args);
-
-		// a value that does not fit is not added cut
-		if ((written >= 0) && (written < HTTP_RESPONSE_HEADER_FORMAT_SIZE)) {
-			retval = http_response_header_set (response, type, value);
-		}
 	}
 
 	return retval;

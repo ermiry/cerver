@@ -437,8 +437,8 @@ CERVER_PRIVATE u8 http_response_add_header (
  * @param[in] format the printf () format of the value
  * @param[in] ... the arguments of the format
  * @retval 0 the header was set
- * @retval 1 a NULL argument, a value longer than #HTTP_RESPONSE_HEADER_FORMAT_SIZE - 1 (it is not added cut) or one
- * that is not valid
+ * @retval 1 a NULL argument, a value that is not valid or one that does not fit in the headers of the response (it is
+ * not added cut); the response keeps the header that it had
  * @note For the internal methods of cerver.
  */
 CERVER_PRIVATE u8 http_response_add_custom_header (
