@@ -62,6 +62,9 @@
 #define POLLS_AUTH_TRIES				1
 #define POLLS_MAX_PLAYERS				3
 #define POLLS_FPS						32
+
+// the connections of the main poll of a cerver with a max
+#define POLLS_MAX_CONNECTIONS			2
 #define POLLS_NO_TIMEOUT				0
 #define POLLS_PLAYER_TIMEOUT			1
 #define POLLS_SLOW_SECONDS				3
@@ -200,6 +203,9 @@ static __thread Client *polls_released = NULL;
 static __thread Cerver *polls_released_cerver = NULL;
 
 static bool polls_detachable = false;
+
+// the max connections of the next cerver, 0 keeps the one of the other tests
+static u32 polls_max_connections = 0;
 
 // the client that this thread ends, until it takes its connection out
 static __thread Client *polls_ending = NULL;
@@ -579,6 +585,14 @@ static void polls_cerver_start (PollsCerver *polls, const PollsConfig *config) {
 	if (polls_detachable) cerver_set_handle_detachable_threads (polls->cerver, true);
 	polls_detachable = false;
 	cerver_set_poll_time_out (polls->cerver, POLLS_POLL_TIMEOUT);
+
+	if (polls_max_connections) {
+		test_check_unsigned_eq (cerver_set_poll_fds (
+			polls->cerver, CERVER_POLL_MIN_FDS, polls_max_connections
+		), 0, NULL);
+	}
+
+	polls_max_connections = 0;
 
 	Handler *app_handler = handler_create (polls_cerver_handler);
 	handler_set_direct_handle (app_handler, true);
@@ -2728,6 +2742,117 @@ static void test_polls_join_release (void) {
 
 #pragma endregion
 
+// while the lobby has the connections of its players, others take their places of a main poll with a max:
+// when the lobby ends its players still work, and the max is still for the new ones
+static void test_polls_return_max (void) {
+
+	PollsCerver polls;
+	PollsPlayer owner, player, others[POLLS_MAX_CONNECTIONS], rejected;
+	polls_max_connections = POLLS_MAX_CONNECTIONS;
+	polls_cerver_start (&polls, &polls_config);
+
+	const unsigned int listeners = polls_count_fds (polls.cerver);
+	polls_connect (&owner, &polls);
+	polls_create (&owner);
+	polls_connect (&player, &polls);
+	polls_join (&player, owner.summary.id);
+	polls_start (&owner);
+	polls_wait_fds (polls.cerver, listeners);
+
+	for (unsigned int i = 0; i < POLLS_MAX_CONNECTIONS; i++) {
+		polls_connect (&others[i], &polls);
+		polls_ping (&others[i], POLLS_APP_LAST, polls_cerver_packets);
+	}
+
+	polls_send_one (&owner, polls_app_packet (POLLS_APP_TEARDOWN));
+	polls_check_event (CERVER_EVENT_LOBBY_DESTROY, 1);
+
+	polls_wait_fds (polls.cerver, listeners + POLLS_MAX_CONNECTIONS + 2);
+	polls_ping (&owner, POLLS_APP_LAST, polls_cerver_packets);
+	polls_ping (&player, POLLS_APP_LAST, polls_cerver_packets);
+
+	polls_connect (&rejected, &polls);
+	polls_wait_closed (&rejected);
+	(void) close (rejected.fd);
+	test_check_unsigned_eq (
+		(unsigned int) CERVER_STATS_GET (polls.cerver->stats->total_rejected_connections), 1, NULL
+	);
+
+	for (unsigned int i = 0; i < POLLS_MAX_CONNECTIONS; i++) polls_close (&others[i]);
+	polls_close (&player);
+	polls_close (&owner);
+	polls_check_event (CERVER_EVENT_CLIENT_DROPPED, POLLS_MAX_CONNECTIONS + 2);
+
+	polls_cerver_stop (&polls);
+
+}
+
+static unsigned int polls_rejected (const Cerver *cerver) {
+
+	return (unsigned int) CERVER_STATS_GET (cerver->stats->total_rejected_connections);
+
+}
+
+static unsigned int polls_wait_rejected (const Cerver *cerver, const unsigned int expected, const int seconds) {
+
+	const struct timespec interval = { 0, POLLS_INTERVAL_NANOSECONDS };
+	const double deadline = test_wait_now () + (double) seconds;
+
+	while ((polls_rejected (cerver) < expected) && (test_wait_now () < deadline)) (void) nanosleep (&interval, NULL);
+
+	return polls_rejected (cerver);
+
+}
+
+// another connection of a client is a new one for the max, also when it waits for the thread that handles a packet of
+// the first one
+static void polls_session_max (const bool held) {
+
+	PollsCerver polls;
+	PollsPlayer first, second;
+	polls_max_connections = 1;
+	polls_cerver_start (&polls, &polls_config_sessions);
+
+	const unsigned int listeners = polls_count_fds (polls.cerver);
+	polls_login (&first, &polls);
+
+	// the thread of the cerver accepts the second one before it handles the packet
+	polls_connect (&second, &polls);
+	polls_ping (&first, POLLS_APP_LAST, polls_cerver_packets);
+
+	if (held) {
+		polls_send_one (&first, polls_app_packet (POLLS_APP_WAIT));
+		polls_gate_check_entered ();
+	}
+
+	polls_send_one (&second, packet_create_serialized (
+		PACKET_TYPE_AUTH, AUTH_PACKET_TYPE_CLIENT_TOKEN, &session_token_schema, &first.token
+	));
+	polls_wait (&second, &second.authenticated, 1);
+
+	if (held) {
+		test_check_unsigned_eq (
+			polls_wait_rejected (polls.cerver, 1, POLLS_HELD_SECONDS), 0, "the connection did not wait"
+		);
+		polls_gate_open ();
+	}
+
+	test_check_unsigned_eq (polls_wait_rejected (polls.cerver, 1, TEST_WAIT_SECONDS), 1, NULL);
+	test_check_unsigned_eq (polls_count_fds (polls.cerver), listeners + 1, NULL);
+	polls_ping (&first, POLLS_APP_LAST, polls_cerver_packets);
+
+	polls_close (&second);
+	polls_close (&first);
+	polls_check_event (CERVER_EVENT_CLIENT_CLOSE_CONNECTION, 1);
+
+	polls_cerver_stop (&polls);
+
+}
+
+static void test_polls_session_max (void) { polls_session_max (false); }
+
+static void test_polls_session_max_held (void) { polls_session_max (true); }
+
 void game_tests_polls (void) {
 
 	(void) printf ("Testing GAME polls...\n");
@@ -2776,6 +2901,9 @@ void game_tests_polls (void) {
 	test_run (test_polls_session_rejoin_poll);
 	test_run (test_polls_session_rejoin_threads);
 	test_run (test_polls_create_twice);
+	test_run (test_polls_return_max);
+	test_run (test_polls_session_max);
+	test_run (test_polls_session_max_held);
 
 	(void) printf ("Done with GAME polls tests!\n\n");
 
