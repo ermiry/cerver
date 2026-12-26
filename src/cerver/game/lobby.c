@@ -543,6 +543,7 @@ static u8 lobby_connection_place (Cerver *cerver, Connection *connection, const 
 	if (lobby) {
 		Player *player = lobby_player_of_client (lobby, connection->client);
 		retval = lobby_poll_register_connection (lobby, player, connection);
+		if (!retval) cerver_poll_release_reserved (cerver, connection->socket->sock_fd);
 		lobby_wake (lobby);
 	}
 
@@ -642,6 +643,21 @@ bool lobby_connection_is_moving (const Cerver *cerver, const Connection *connect
 
 }
 
+bool lobby_client_is_polled (const Client *client) {
+
+	bool polled = false;
+
+	(void) pthread_mutex_lock (client->connections->mutex);
+	for (ListElement *le = dlist_start (client->connections); le && !polled; le = le->next) {
+		polled = (lobby_of_poll ((Connection *) le->data) != NULL);
+	}
+
+	(void) pthread_mutex_unlock (client->connections->mutex);
+
+	return polled;
+
+}
+
 u8 lobby_connection_added (Cerver *cerver, const Client *client, Connection *connection) {
 
 	u8 retval = 0;
@@ -676,13 +692,17 @@ static void lobby_player_connections_return (Lobby *lobby, Player *player) {
 
 }
 
-// the connections of the player go from the cerver poll to the lobby poll
+// the connections of the player go from the cerver poll to the lobby poll,
+// one that is not polled yet gets its place when its authentication ends
 static void lobby_player_connections_take (Lobby *lobby, Player *player) {
 
 	for (ListElement *le = dlist_start (player->client->connections); le; le = le->next) {
 		Connection *connection = (Connection *) le->data;
 
-		if (!connection_unregister_from_cerver_poll (lobby->cerver, connection)) {
+		if (
+			!cerver_poll_is_reserved (lobby->cerver, connection->socket->sock_fd)
+			&& !connection_unregister_from_cerver_poll (lobby->cerver, connection)
+		) {
 			(void) lobby_connection_move (lobby->cerver, player->client, connection, false);
 		}
 	}

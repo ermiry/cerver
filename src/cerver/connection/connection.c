@@ -126,11 +126,6 @@ Connection *connection_new (void) {
 
 			.lobby = NULL,
 
-			.receive = NULL,
-
-			.carried = NULL,
-			.carried_size = 0,
-
 			.buffer = NULL,
 			.buffer_size = 0,
 			.received_size = 0,

@@ -372,11 +372,6 @@ struct _Cerver {
 	/** @brief Protects the array of the main poll. */
 	pthread_mutex_t *poll_lock;
 	/**
-	 * @brief The places of the main poll that connections with TLS took before their registration ends, counted
-	 * with the active ones against poll_max_connections; with the lock of the main poll.
-	 */
-	u32 poll_reserved_connections;
-	/**
 	 * @brief The sockets with TLS that the thread of the main poll reads without waiting for their fd, NULL in a
 	 * cerver without TLS.
 	 */

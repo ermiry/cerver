@@ -26,6 +26,7 @@
 #include "cerver/handler/errors.h"
 #include "cerver/handler/events.h"
 #include "cerver/handler/handler.h"
+#include "cerver/handler/internal.h"
 #include "cerver/handler/receive.h"
 #include "cerver/network/network.h"
 #include "cerver/network/udp.h"
@@ -882,7 +883,11 @@ void client_connection_give_back (
 	const ClientConnectionTaken result = client_connection_take_from_cerver (cerver, client, connection);
 	if (result.taken) connection->client = NULL;
 
-	if (result.last) client_end_from_cerver (cerver, client, result.disconnected);
+	if (result.last) {
+		client_end_from_cerver (cerver, client, result.disconnected);
+
+		if (!result.disconnected) cerver_event_trigger (CERVER_EVENT_CLIENT_DROPPED, cerver, NULL, NULL);
+	}
 
 }
 
@@ -1172,11 +1177,16 @@ static void client_register_to_cerver_internal (
 
 }
 
-// registers a client to the cerver --> add it to cerver's structures
-// registers all of the current active client connections to the cerver poll
-// returns 0 on success, 1 on error
-u8 client_register_to_cerver (
-	Cerver *cerver, Client *client
+static u8 client_register_to_cerver_poll (Cerver *cerver, Client *client, const bool reserved) {
+
+	return reserved ?
+		cerver_poll_reserve_connection (cerver, (Connection *) dlist_start (client->connections)->data) :
+		client_register_connections_to_cerver_poll (cerver, client);
+
+}
+
+static u8 client_register_to_cerver_actual (
+	Cerver *cerver, Client *client, const bool reserved
 ) {
 
 	u8 retval = 1;
@@ -1187,7 +1197,7 @@ u8 client_register_to_cerver (
 				case CERVER_HANDLER_TYPE_NONE: break;
 
 				case CERVER_HANDLER_TYPE_POLL: {
-					if (!client_register_connections_to_cerver_poll (cerver, client)) {
+					if (!client_register_to_cerver_poll (cerver, client, reserved)) {
 						client_register_to_cerver_internal (cerver, client);
 
 						retval = 0;
@@ -1214,24 +1224,22 @@ u8 client_register_to_cerver (
 
 }
 
-// registers a client to the cerver without its poll: the maps of its connections and the clients of the cerver
-// for a client whose connection has TLS, that enters the poll as the last step of its registration
+// registers a client to the cerver --> add it to cerver's structures
+// registers all of the current active client connections to the cerver poll
 // returns 0 on success, 1 on error
-u8 client_register_to_cerver_unpolled (
+u8 client_register_to_cerver (
 	Cerver *cerver, Client *client
 ) {
 
-	u8 retval = 1;
+	return client_register_to_cerver_actual (cerver, client, false);
 
-	if (cerver && client) {
-		if (!client_register_connections_to_cerver (cerver, client)) {
-			client_register_to_cerver_internal (cerver, client);
+}
 
-			retval = 0;
-		}
-	}
+u8 client_register_to_cerver_reserved (
+	Cerver *cerver, Client *client
+) {
 
-	return retval;
+	return client_register_to_cerver_actual (cerver, client, true);
 
 }
 

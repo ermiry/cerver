@@ -24,6 +24,7 @@
 #include "cerver/handler/errors.h"
 #include "cerver/handler/events.h"
 #include "cerver/handler/handler.h"
+#include "cerver/handler/internal.h"
 #include "cerver/network/network.h"
 #include "cerver/network/socket.h"
 #include "cerver/packets/packets.h"
@@ -284,8 +285,14 @@ static Client *auth_create_new_client (
 ) {
 
 	Client *client = client_create ();
+	if (client && connection_register_to_client (client, packet->connection)) {
+		packet->connection->client = NULL;
+
+		client_delete (client);
+		client = NULL;
+	}
+
 	if (client) {
-		connection_register_to_client (client, packet->connection);
 
 		// the data that the authenticate method recovered belongs to the new client
 		if (auth_data->data) {
@@ -374,16 +381,90 @@ static CerverAuthError auth_failed (
 
 }
 
-// the on hold thread gives the authenticated connection to the handler of the cerver,
-// a connection that no handler could take is dropped without its client
-static void auth_client_connection_start (
-	Cerver *cerver, Client *client, Connection *connection
+// the action of an event can end the connection, or drop its client
+// returns true if the connection is still open
+static bool auth_event_trigger (
+	const CerverEventType event_type,
+	Cerver *cerver, Client *client, Connection *connection, const Socket *socket
 ) {
 
-	if (cerver_register_new_connection_normal_default_select_handler (cerver, client, connection)) {
-		cerver_new_connection_release (cerver, client, connection);
-		connection_drop (cerver, connection);
+	cerver_event_trigger (event_type, cerver, client, connection);
+
+	return (socket->sock_fd > -1);
+
+}
+
+static bool auth_client_events_trigger (
+	Cerver *cerver, Client *client, Connection *connection, const Socket *socket, const bool created
+) {
+
+	return created ?
+		auth_event_trigger (CERVER_EVENT_CLIENT_SUCCESS_AUTH, cerver, client, connection, socket)
+			&& auth_event_trigger (CERVER_EVENT_CLIENT_CONNECTED, cerver, client, connection, socket) :
+		auth_event_trigger (CERVER_EVENT_CLIENT_NEW_CONNECTION, cerver, client, connection, socket);
+
+}
+
+// the on hold thread gives the authenticated connection to the handler of the cerver as its last step,
+// from there on another thread can delete it
+static CerverAuthError auth_client_start (
+	const Packet *packet, Client *client, const bool created
+) {
+
+	CerverAuthError error = CERVER_AUTH_ERROR_SUCCESS;
+
+	Cerver *cerver = packet->cerver;
+	Connection *connection = packet->connection;
+
+	Socket *socket = socket_reference (connection->socket);
+	const i32 sock_fd = socket->sock_fd;
+
+	auth_send_success_packet (cerver, client, connection, created && cerver->use_sessions);
+
+	if (auth_client_events_trigger (cerver, client, connection, socket, created)) {
+		// one that nobody receives from is removed here
+		if (cerver_handler_register_connection (cerver, client, connection)) {
+			// the action of an event could join its client to a lobby
+			game_connection_reject (cerver, client, connection);
+
+			(void) client_remove_connection (cerver, client, connection);
+
+			error = CERVER_AUTH_ERROR_DROPPED;
+		}
 	}
+
+	else {
+		// the client is only in the map when the action did not drop it
+		if (client_get_with_sock_fd (cerver, sock_fd) == client) {
+			client_remove_closed_connection (cerver, client, connection, socket, sock_fd);
+		}
+
+		error = CERVER_AUTH_ERROR_DROPPED;
+	}
+
+	socket_delete (socket);
+
+	return error;
+
+}
+
+// a client that could not be registered is told why, its only connection is closed and it is deleted
+static CerverAuthError auth_client_reject (const Packet *packet, Client *client) {
+
+	cerver_log_error (
+		"auth_try () - failed to register a new client to cerver %s", packet->cerver->info->name
+	);
+
+	(void) error_packet_generate_and_send (
+		CERVER_ERROR_CERVER_ERROR, auth_internal_error,
+		packet->cerver, client, packet->connection
+	);
+
+	(void) client_connection_drop (packet->cerver, client, packet->connection);
+
+	client_delete (client);
+
+	return CERVER_AUTH_ERROR_DROPPED;
 
 }
 
@@ -448,6 +529,25 @@ static CerverAuthError auth_with_token_admin (
 
 }
 
+// the connection takes its place in the poll before its client knows that the token was accepted,
+// the one of a player goes to the poll of its lobby, that is not limited by the max of the main one
+static u8 auth_connection_register (Cerver *cerver, Client *client, Connection *connection) {
+
+	u8 retval = connection_register_to_cerver (cerver, client, connection);
+
+	if (!retval && (cerver->handler_type == CERVER_HANDLER_TYPE_POLL)) {
+		// a lobby that takes the connections of its players finds this one with its place or without it
+		game_cerver_lock (cerver);
+		if (!lobby_client_is_polled (client)) retval = cerver_poll_reserve_connection (cerver, connection);
+		game_cerver_unlock (cerver);
+
+		if (retval) (void) connection_unregister_from_cerver (cerver, connection);
+	}
+
+	return retval;
+
+}
+
 static CerverAuthError auth_with_token_normal (
 	const Packet *packet, const AuthData *auth_data
 ) {
@@ -470,7 +570,7 @@ static CerverAuthError auth_with_token_normal (
 			);
 			#endif
 
-			if (connection_register_to_cerver (packet->cerver, client, packet->connection)) {
+			if (auth_connection_register (packet->cerver, client, packet->connection)) {
 				client_connection_give_back (packet->cerver, client, packet->connection);
 
 				error = auth_failed_with_event (packet, false, auth_internal_error);
@@ -587,6 +687,8 @@ static CerverAuthError auth_with_defined_method (
 
 		auth_method_delete (auth_method);
 	}
+
+	else error = auth_failed_with_event (packet, admin, auth_internal_error);
 
 	return error;
 
@@ -709,199 +811,6 @@ static CerverAuthError auth_try_common (
 
 }
 
-// the cerver could not register the client of a connection with TLS that authenticated
-static void auth_try_secure_failed (const Packet *packet, Client *client) {
-
-	cerver_log (
-		LOG_TYPE_ERROR, LOG_TYPE_CERVER,
-		"auth_try () - failed to register a new client to cerver %s",
-		packet->cerver->info->name
-	);
-
-	error_packet_generate_and_send (
-		CERVER_ERROR_CERVER_ERROR, "Internal cerver error!",
-		packet->cerver, client, packet->connection
-	);
-
-	// close the client's only connection and delete the client
-	client_connection_drop (
-		packet->cerver,
-		client,
-		(Connection *) client->connections->start->data
-	);
-
-	client_delete (client);
-
-}
-
-// the thread that reads the connection from now on: the one of the main poll, with the place that was taken
-// for it, or one of its own
-static u8 auth_connection_handoff_start (
-	Cerver *cerver, Client *client, Connection *connection
-) {
-
-	u8 retval = 1;
-
-	if (cerver->handler_type == CERVER_HANDLER_TYPE_POLL) {
-		retval = cerver_poll_register_connection_reserved (cerver, connection);
-	}
-
-	else {
-		socket_reader_assign (connection->socket, NULL);
-
-		retval = cerver_register_new_connection_normal_default_select_handler (
-			cerver, client, connection
-		);
-	}
-
-	return retval;
-
-}
-
-void auth_connection_handoff (
-	Cerver *cerver, Client *client, Connection *connection
-) {
-
-	// from a success on, the thread that reads the connection can delete it
-	if (auth_connection_handoff_start (cerver, client, connection)) {
-		cerver_log_error (
-			"Cerver %s failed to start the handler of the connection with sock fd <%d> that authenticated",
-			cerver->info->name, connection->socket->sock_fd
-		);
-
-		// out of its client and of the maps, and its client with it when it has no other connection
-		(void) client_remove_connection_with_sock_fd (cerver, client, connection->socket->sock_fd);
-	}
-
-}
-
-// the on hold thread is still inside the buffer where the auth packet came, with the receive handle of the
-// connection: it tells its receive that the connection changes of thread, and that happens once it is out of the
-// buffer; what the buffer has behind the auth packet was kept for that thread, the on hold one handles no packet
-// of a client
-static void auth_connection_handoff_defer (
-	CerverReceive *receive, Client *client
-) {
-
-	receive->client = client;
-	receive->handoff = true;
-
-}
-
-// the place that a connection with TLS that authenticated has in the thread that reads it next, and what its
-// buffer had behind its auth packet, before its client gets anything
-// returns 0 on success, 1 when the main poll has its max of connections or without memory
-static u8 auth_connection_handoff_reserve (Cerver *cerver, Connection *connection) {
-
-	u8 retval = 1;
-
-	if (!receive_handle_carry (&connection->receive_handle)) {
-		retval = (cerver->handler_type == CERVER_HANDLER_TYPE_POLL) ? cerver_poll_reserve (cerver) : 0;
-	}
-
-	return retval;
-
-}
-
-// a connection with TLS that authenticated: its fd enters the main poll as the last step, once its client is in
-// the maps, got the success packet and its events ran, as the thread of that poll can read it right away;
-// the place in the poll is taken before, so a cerver that is full fails before them
-// returns CERVER_AUTH_ERROR_SUCCESS, that stops the buffer, or CERVER_AUTH_ERROR_DROPPED once the connection was
-// deleted
-static CerverAuthError auth_try_secure (const Packet *packet, Client *client) {
-
-	CerverAuthError error = CERVER_AUTH_ERROR_DROPPED;
-
-	Cerver *cerver = packet->cerver;
-	Connection *connection = packet->connection;
-
-	// taken before the events of the application, that can end the connection: the receive only keeps its socket,
-	// and a connection that ended is not given to any thread
-	CerverReceive *receive = connection->receive_handle.receive;
-
-	u8 failed = auth_connection_handoff_reserve (cerver, connection);
-	if (!failed) {
-		failed = client_register_to_cerver_unpolled (cerver, client);
-
-		if (failed && (cerver->handler_type == CERVER_HANDLER_TYPE_POLL)) cerver_poll_release (cerver);
-	}
-
-	if (!failed) {
-		auth_send_success_packet (
-			cerver,
-			client, connection,
-			cerver->use_sessions
-		);
-
-		cerver_event_trigger (
-			CERVER_EVENT_CLIENT_SUCCESS_AUTH,
-			cerver,
-			client, connection
-		);
-
-		cerver_event_trigger (
-			CERVER_EVENT_CLIENT_CONNECTED,
-			cerver,
-			client, connection
-		);
-
-		auth_connection_handoff_defer (receive, client);
-
-		error = CERVER_AUTH_ERROR_SUCCESS;
-	}
-
-	else {
-		auth_try_secure_failed (packet, client);
-	}
-
-	return error;
-
-}
-
-// a connection with TLS that authenticated with the token of a client that the cerver already has: its place in
-// the poll is taken before its client gets anything, and without one it leaves its client and is closed
-// returns as auth_try_secure ()
-static CerverAuthError auth_try_secure_token (const Packet *packet, Client *client) {
-
-	CerverAuthError error = CERVER_AUTH_ERROR_DROPPED;
-
-	Cerver *cerver = packet->cerver;
-	Connection *connection = packet->connection;
-
-	// taken before the event of the application, see auth_try_secure ()
-	CerverReceive *receive = connection->receive_handle.receive;
-
-	if (auth_connection_handoff_reserve (cerver, connection)) {
-		error_packet_generate_and_send (
-			CERVER_ERROR_CERVER_ERROR, "Internal cerver error!",
-			cerver, client, connection
-		);
-
-		(void) client_remove_connection_with_sock_fd (cerver, client, connection->socket->sock_fd);
-	}
-
-	else {
-		auth_send_success_packet (
-			cerver,
-			client, connection,
-			false
-		);
-
-		cerver_event_trigger (
-			CERVER_EVENT_CLIENT_NEW_CONNECTION,
-			cerver,
-			client, connection
-		);
-
-		auth_connection_handoff_defer (receive, client);
-
-		error = CERVER_AUTH_ERROR_SUCCESS;
-	}
-
-	return error;
-
-}
-
 // try to authenticate a connection using the values he sent to use
 CerverAuthError auth_try (Packet *packet) {
 
@@ -909,9 +818,8 @@ CerverAuthError auth_try (Packet *packet) {
 
 	if (packet->cerver->authenticate) {
 		Client *client = NULL;
-		if (!auth_try_common (
-			packet, packet->cerver->authenticate, &client, false
-		)) {
+		error = auth_try_common (packet, packet->cerver->authenticate, &client, false);
+		if (error == CERVER_AUTH_ERROR_NONE) {
 			// remove from on hold structures & poll array
 			(void) on_hold_connection_remove (
 				packet->cerver, packet->connection
@@ -920,99 +828,14 @@ CerverAuthError auth_try (Packet *packet) {
 			// reset connection's bad packets counter
 			packet->connection->bad_packets = 0;
 
-			if (client && packet->connection->socket->tls) {
-				error = auth_try_secure (packet, client);
+			// the new client & its connection are registered to the cerver,
+			// a connection with a token was added to its client when it was found
+			if (!client) {
+				error = auth_client_start (packet, packet->connection->client, false);
 			}
 
-			else if (client) {
-				// register the new client & its connection to the cerver main structures & poll
-				if (!client_register_to_cerver (packet->cerver, client)) {
-					// if we are successfull, send success packet
-					auth_send_success_packet (
-						packet->cerver,
-						client, packet->connection,
-						packet->cerver->use_sessions
-					);
-
-					// the events run before the handler owns the connection,
-					// its receive thread can delete it as soon as it starts
-					cerver_event_trigger (
-						CERVER_EVENT_CLIENT_SUCCESS_AUTH,
-						packet->cerver,
-						client, packet->connection
-					);
-
-					cerver_event_trigger (
-						CERVER_EVENT_CLIENT_CONNECTED,
-						packet->cerver,
-						client, packet->connection
-					);
-
-					auth_client_connection_start (packet->cerver, client, packet->connection);
-				}
-
-				else {
-					cerver_log (
-						LOG_TYPE_ERROR, LOG_TYPE_ADMIN,
-						"admin_auth_try () - failed to register a new admin to cerver %s",
-						packet->cerver->info->name
-					);
-
-					// send an error packet to the client
-					error_packet_generate_and_send (
-						CERVER_ERROR_CERVER_ERROR, "Internal cerver error!",
-						packet->cerver, client, packet->connection
-					);
-
-					// close the client's only connection and delete the client
-					client_connection_drop (
-						packet->cerver,
-						client,
-						(Connection *) client->connections->start->data
-					);
-
-					client_delete (client);
-				}
-			}
-
-			// added connection to client with matching id (token)
-			else {
-				Client *match = client_get_with_sock_fd (
-					packet->cerver, packet->connection->socket->sock_fd
-				);
-
-				if (match && packet->connection->socket->tls) {
-					error = auth_try_secure_token (packet, match);
-				}
-
-				else if (match) {
-					// send success auth packet to client
-					auth_send_success_packet (
-						packet->cerver,
-						match, packet->connection,
-						false
-					);
-
-					// the event runs before the handler owns the connection
-					cerver_event_trigger (
-						CERVER_EVENT_CLIENT_NEW_CONNECTION,
-						packet->cerver,
-						match, packet->connection
-					);
-
-					// select how client connection will be handled
-					// based on cerver's handler type
-					// one that nobody receives from is removed here
-					if (cerver_handler_register_connection (packet->cerver, match, packet->connection)) {
-						// the action of an event could join its client to a lobby
-						game_connection_reject (packet->cerver, match, packet->connection);
-
-						(void) client_remove_connection (packet->cerver, match, packet->connection);
-
-						error = CERVER_AUTH_ERROR_DROPPED;
-					}
-				}
-			}
+			else error = client_register_to_cerver_reserved (packet->cerver, client) ?
+				auth_client_reject (packet, client) : auth_client_start (packet, client, true);
 		}
 	}
 

@@ -760,21 +760,6 @@ CERVER_PRIVATE u8 client_register_to_cerver (
 );
 
 /**
- * @brief Registers a client to the cerver without its poll: its connections and its clients. For a client whose
- * connection has TLS, that enters the poll as the last step of its registration, once the client got what the
- * cerver sends first and its events ran.
- *
- * @param[in,out] cerver the cerver
- * @param[in] client the client
- * @retval 0 the client was registered
- * @retval 1 on error, the client is not registered and the caller releases it with its connections
- * @note For the internal methods of cerver.
- */
-CERVER_PRIVATE u8 client_register_to_cerver_unpolled (
-	struct _Cerver *cerver, Client *client
-);
-
-/**
  * @brief Unregisters a client from a cerver: its connections from the map and the poll, and the client from the
  * clients.
  *

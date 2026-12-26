@@ -188,6 +188,15 @@ CERVER_HIDDEN bool lobby_connection_is_moving (
 
 /**
  * @internal
+ * @brief Checks if the connections of a client are in the poll of a lobby.
+ *
+ * @param[in] client the client, with the lock of its game cerver
+ * @return true if they are, false when they are in the main poll or their lobby does not poll them
+ */
+CERVER_HIDDEN bool lobby_client_is_polled (const struct _Client *client);
+
+/**
+ * @internal
  * @brief Registers a connection that is added to a client of a game cerver: when the client is the player of a lobby,
  * the connection is also of the lobby.
  *
