@@ -763,6 +763,10 @@ void client_drop (Cerver *cerver, Client *client) {
 			return;
 		}
 
+		// nobody receives from it, so its player leaves its lobby here, and it does not get another one
+		client_set_dropped (client);
+		game_client_end (cerver, client);
+
 		client_unregister_from_cerver (cerver, client);
 		client_delete (client);
 	}
