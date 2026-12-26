@@ -3490,6 +3490,8 @@ static void cerver_poll_handle_reader_socket (
 					packet_buffer, cerver->receive_buffer_size
 				);
 
+				cerver_receive_remove_closed (cr, sock_fd);
+
 				cerver_receive_delete (cr);
 			}
 		}
