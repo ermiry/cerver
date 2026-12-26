@@ -2125,7 +2125,8 @@ static size_t served_client_token (ServedClient *client, char *bytes, const size
 
 // a second connection that authenticates with the token of the client of the first one, with packets behind it in
 // the same write: they are the ones of that client, and the thread that reads the connection next handles them.
-// In a poll with a single place it does not fit: it is closed, and its client goes on with the first one
+// In a poll with a single place it does not fit: it stays on hold, where the packets behind it are more than the bad
+// ones that it can send, so it is closed there, and its client goes on with the first one
 static void served_token (const CerverHandlerType handler_type, const bool full) {
 
 	ServedCerver served;
@@ -2176,11 +2177,11 @@ static void served_token (const CerverHandlerType handler_type, const bool full)
 	test_check_unsigned_eq (__atomic_load_n (&served.packets, __ATOMIC_ACQUIRE), packets, NULL);
 	test_check_unsigned_eq (__atomic_load_n (&served.connected, __ATOMIC_ACQUIRE), 1, NULL);
 	test_check_unsigned_eq (__atomic_load_n (&served.held, __ATOMIC_ACQUIRE), 0, NULL);
-	test_check_unsigned_eq (__atomic_load_n (&served.dropped, __ATOMIC_ACQUIRE), 0, NULL);
+	test_check_unsigned_eq (__atomic_load_n (&served.dropped, __ATOMIC_ACQUIRE), full ? 1 : 0, NULL);
 
 	// the first connection of the client is still served, also once the second one ended
 	served_client_end (&second);
-	test_check_true (served_wait_count (&served.ended, 1));
+	if (!full) test_check_true (served_wait_count (&served.ended, 1));
 
 	served_client_write (&first, bytes + size - each, each);
 	test_check_true (served_wait_count (&served.packets, packets + 1));
@@ -2188,6 +2189,64 @@ static void served_token (const CerverHandlerType handler_type, const bool full)
 	free (bytes);
 
 	served_client_end (&first);
+	served_end (&served);
+
+}
+
+// the second connection did not fit in the poll & stays on hold, out of the client of its token: once that client
+// ended it authenticates with the same session, and each packet is handled once, by who reads it then
+static void test_served_token_again (void) {
+
+	ServedCerver served;
+	(void) served_create (&served, CERVER_HANDLER_TYPE_POLL, true);
+	test_check_unsigned_eq (cerver_set_sessions (served.cerver, session_default_generate_id), 0, NULL);
+	test_check_unsigned_eq (cerver_set_poll_fds (served.cerver, CERVER_DEFAULT_POLL_FDS, 1), 0, NULL);
+	served_start (&served);
+
+	const size_t each = PACKET_HEADER_SIZE + SERVED_TEST_DATA_SIZE;
+	const size_t room = SERVED_TEST_RECORD_SIZE + (each * SERVED_TEST_BUFFERED);
+	char *bytes = (char *) malloc (room);
+	test_check_ptr (bytes);
+
+	ServedClient first;
+	size_t size = served_client_token (&first, bytes, SERVED_TEST_RECORD_SIZE);
+	test_check_true (served_wait_count (&served.connected, 1));
+	served_wait_active (&served, 1);
+
+	// a single packet behind the token, that is a bad one on hold
+	size += served_packet (bytes + size, PACKET_TYPE_APP, SERVED_TEST_REQUEST, SERVED_TEST_DATA_SIZE);
+
+	ServedClient second;
+	served_client_connect (&second);
+	served_client_handshake (&second, NULL, 0);
+	served_client_write (&second, bytes, size);
+
+	PacketHeader header;
+	char data[SERVED_TEST_RECORD_SIZE];
+	do (void) served_client_read_packet (&second, &header, data, SERVED_TEST_RECORD_SIZE);
+	while (header.packet_type != PACKET_TYPE_ERROR);
+
+	served_client_end (&first);
+	served_wait_active (&served, 0);
+
+	size = served_packet (bytes, PACKET_TYPE_AUTH, AUTH_PACKET_TYPE_CLIENT_AUTH, SERVED_TEST_DATA_SIZE);
+	for (unsigned int index = 0; index < SERVED_TEST_BUFFERED; index++) {
+		size += served_packet (bytes + size, PACKET_TYPE_APP, SERVED_TEST_REQUEST, SERVED_TEST_DATA_SIZE);
+	}
+
+	served_client_write (&second, bytes, size);
+	test_check_true (served_wait_count (&served.connected, 2));
+	test_check_true (served_wait_count (&served.packets, SERVED_TEST_BUFFERED));
+	(void) usleep (test_milliseconds (SERVED_TEST_SETTLE) * SERVED_TEST_MICROSECONDS);
+
+	test_check_unsigned_eq (__atomic_load_n (&served.packets, __ATOMIC_ACQUIRE), SERVED_TEST_BUFFERED, NULL);
+	test_check_unsigned_eq (__atomic_load_n (&served.joined, __ATOMIC_ACQUIRE), 0, NULL);
+	test_check_unsigned_eq (__atomic_load_n (&served.dropped, __ATOMIC_ACQUIRE), 0, NULL);
+
+	served_client_end (&second);
+	served_wait_active (&served, 0);
+
+	free (bytes);
 	served_end (&served);
 
 }
@@ -2469,6 +2528,7 @@ void tls_tests_served (const TestCertificates *certificates) {
 	test_run (test_served_reloads_alive);
 	test_run (test_served_file);
 	test_run (test_served_token);
+	test_run (test_served_token_again);
 
 	test_run (test_served_watches);
 	test_run (test_served_watch_fails);
