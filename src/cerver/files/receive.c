@@ -59,6 +59,26 @@
 // the most milliseconds that the next bytes of a file can take to come: the most that a poll () waits
 #define FILES_RECEIVE_MAX_TIMEOUT		INT_MAX
 
+#define FILES_RECEIVE_SECOND_NANOSECONDS		1000000000L
+#define FILES_RECEIVE_MILLISECOND_NANOSECONDS	1000000L
+
+// the time that a file waits for the bytes of its sender
+typedef struct FileReceiveWait {
+
+	// the milliseconds that the next bytes can take
+	u32 timeout;
+
+	// the bytes per second that the sender has to keep, 0 for none
+	u32 min_rate;
+
+	// the nanoseconds that were waited, and the bytes that came
+	u64 waited;
+	u64 received;
+
+	struct timespec deadline;
+
+} FileReceiveWait;
+
 // a received file is always a new one, a path that exists is not opened
 #define FILES_RECEIVE_OPEN_FLAGS		(O_CREAT | O_WRONLY | O_EXCL)
 #define FILES_RECEIVE_FILE_MODE			0777
@@ -212,10 +232,57 @@ static u32 file_receive_wait_timeout (const Connection *connection) {
 
 }
 
+// the milliseconds that all the waits of a file can take: a whole timeout, and what its bytes take with the minimum
+// rate, so a sender that is slower than it runs out of them
+static u64 file_receive_wait_allowed (const FileReceiveWait *wait) {
+
+	return wait->timeout + ((wait->received * FILES_RECEIVE_SECOND_MILLISECONDS) / wait->min_rate);
+
+}
+
+static bool file_receive_wait_is_over (const FileReceiveWait *wait) {
+
+	return wait->min_rate
+		&& ((wait->waited / FILES_RECEIVE_MILLISECOND_NANOSECONDS) >= file_receive_wait_allowed (wait));
+
+}
+
+// the milliseconds until the next bytes have to come
+static u32 file_receive_wait_left (const FileReceiveWait *wait) {
+
+	u64 left = wait->timeout;
+
+	if (wait->min_rate) {
+		const u64 waited = wait->waited / FILES_RECEIVE_MILLISECOND_NANOSECONDS;
+		const u64 allowed = file_receive_wait_allowed (wait);
+
+		if (allowed < (waited + left)) left = (allowed > waited) ? (allowed - waited) : 0;
+	}
+
+	// the bytes that already came are always read
+	return (left < FILES_RECEIVE_MIN_TIMEOUT) ? FILES_RECEIVE_MIN_TIMEOUT : (u32) left;
+
+}
+
+static void file_receive_wait_start (FileReceiveWait *wait) {
+
+	socket_deadline_create_milliseconds (&wait->deadline, file_receive_wait_left (wait));
+
+}
+
+static u64 file_receive_now (void) {
+
+	struct timespec now = { 0, 0 };
+	(void) clock_gettime (CLOCK_MONOTONIC, &now);
+
+	return ((u64) now.tv_sec * FILES_RECEIVE_SECOND_NANOSECONDS) + (u64) now.tv_nsec;
+
+}
+
 // waits for the next bytes of the file until their deadline: the socket of a cerver that polls has no timeout
 // of its own
 // returns true when the socket can be read
-static bool file_receive_wait (Connection *connection, const struct timespec *deadline) {
+static bool file_receive_wait_bytes (const Connection *connection, const struct timespec *deadline) {
 
 	const int sock_fd = connection->socket->sock_fd;
 
@@ -232,6 +299,16 @@ static bool file_receive_wait (Connection *connection, const struct timespec *de
 		ready = (polled > 0);
 		waiting = (polled < 0) && (errno == EINTR);
 	}
+
+	return ready;
+
+}
+
+static bool file_receive_wait (const Connection *connection, FileReceiveWait *wait) {
+
+	const u64 start = file_receive_now ();
+	const bool ready = file_receive_wait_bytes (connection, &wait->deadline);
+	wait->waited += file_receive_now () - start;
 
 	return ready;
 
@@ -254,7 +331,7 @@ static void file_receive_failed (
 // receives the rest of the file from the socket,
 // it counts the bytes that were received, not the ones that were requested
 static u8 file_receive_internal (
-	Connection *connection, size_t filelen, int file_fd
+	Connection *connection, size_t filelen, int file_fd, const u32 min_rate
 ) {
 
 	u8 retval = 1;
@@ -263,31 +340,30 @@ static u8 file_receive_internal (
 	if (!pipe (pipefds)) {
 		size_t len = filelen;
 
-		const u32 timeout = file_receive_wait_timeout (connection);
-
-		struct timespec deadline;
-		socket_deadline_create_milliseconds (&deadline, timeout);
+		FileReceiveWait wait = { file_receive_wait_timeout (connection), min_rate, 0, 0, { 0, 0 } };
+		file_receive_wait_start (&wait);
 
 		bool failed = false;
 		while (!failed && len) {
 			const size_t chunk = (len < FILES_RECEIVE_CHUNK_SIZE) ? len : FILES_RECEIVE_CHUNK_SIZE;
 
 			ssize_t received = 0;
-			if (!file_receive_wait (connection, &deadline)) {
+			if (!file_receive_wait (connection, &wait)) {
 				failed = true;
 			}
 
 			else if (!file_receive_internal_receive (connection, pipefds[1], (int) chunk, &received)) {
 				failed = file_receive_internal_move_all (pipefds[0], file_fd, (size_t) received);
 				len -= (size_t) received;
+				wait.received += (u64) received;
 
 				// the wait starts again once the bytes were written: the time of the disk is not the one of the sender
-				socket_deadline_create_milliseconds (&deadline, timeout);
+				file_receive_wait_start (&wait);
 			}
 
 			else {
 				// a read that brought no bytes of the file after their deadline ends it
-				failed = !file_receive_internal_retry (received) || !socket_deadline_remaining (&deadline);
+				failed = !file_receive_internal_retry (received) || !socket_deadline_remaining (&wait.deadline);
 			}
 		}
 
@@ -329,35 +405,40 @@ static u8 file_receive_write_all (
 // with TLS the bytes of the socket are encrypted: they can not go to the file with splice (),
 // they are decrypted to a buffer and written
 static u8 file_receive_decrypted (
-	Connection *connection, size_t filelen, int file_fd
+	Connection *connection, size_t filelen, int file_fd, const u32 min_rate
 ) {
 
 	u8 retval = 1;
 
 	char *buffer = (char *) malloc (FILES_RECEIVE_DECRYPTED_SIZE);
 	if (buffer) {
-		const u32 timeout = file_receive_wait_timeout (connection);
-
-		struct timespec deadline;
-		socket_deadline_create_milliseconds (&deadline, timeout);
+		FileReceiveWait wait = { file_receive_wait_timeout (connection), min_rate, 0, 0, { 0, 0 } };
+		file_receive_wait_start (&wait);
 
 		bool failed = false;
 		while (!failed && filelen) {
 			const size_t chunk = (filelen < FILES_RECEIVE_DECRYPTED_SIZE) ? filelen : FILES_RECEIVE_DECRYPTED_SIZE;
 
 			// the handler of the file request runs in the thread that reads the socket
+			const u64 start = file_receive_now ();
 			const ssize_t received = socket_receive_handler (connection->socket, buffer, chunk, 0);
+			wait.waited += file_receive_now () - start;
+
 			if (received > 0) {
 				failed = file_receive_write_all (file_fd, buffer, (size_t) received);
 				filelen -= (size_t) received;
+				wait.received += (u64) received;
+
+				// the read waits with the timeout of its socket, so the time of the file is checked after it
+				if (filelen && file_receive_wait_is_over (&wait)) failed = true;
 
 				// the wait starts again once the bytes were written: the time of the disk is not the one of the sender
-				socket_deadline_create_milliseconds (&deadline, timeout);
+				file_receive_wait_start (&wait);
 			}
 
 			else {
 				// a read that brought no bytes of the file after their deadline ends it
-				failed = !file_receive_internal_retry (received) || !socket_deadline_remaining (&deadline);
+				failed = !file_receive_internal_retry (received) || !socket_deadline_remaining (&wait.deadline);
 			}
 		}
 
@@ -373,12 +454,12 @@ static u8 file_receive_decrypted (
 
 // the rest of the file goes through splice (), or through the TLS of the socket
 static u8 file_receive_select (
-	Connection *connection, size_t filelen, int file_fd
+	Connection *connection, size_t filelen, int file_fd, const u32 min_rate
 ) {
 
 	return connection->socket->tls ?
-		file_receive_decrypted (connection, filelen, file_fd) :
-		file_receive_internal (connection, filelen, file_fd);
+		file_receive_decrypted (connection, filelen, file_fd, min_rate) :
+		file_receive_internal (connection, filelen, file_fd, min_rate);
 
 }
 
@@ -397,7 +478,7 @@ static u8 file_receive_with_fd (
 	Connection *connection,
 	FileHeader *file_header,
 	const char *file_data, size_t file_data_len,
-	int file_fd, char **saved_filename
+	int file_fd, const u32 min_rate, char **saved_filename
 ) {
 
 	u8 retval = 1;
@@ -441,7 +522,7 @@ static u8 file_receive_with_fd (
 		if (!file_receive_select (
 			connection,
 			real_filelen,
-			file_fd
+			file_fd, min_rate
 		)) {
 			#ifdef FILES_DEBUG
 			cerver_log_success ("file_receive_internal () has finished");
@@ -488,7 +569,7 @@ u8 file_receive_actual (
 	int file_fd = open (*saved_filename, FILES_RECEIVE_OPEN_FLAGS, FILES_RECEIVE_FILE_MODE);
 	if (file_fd > -1) {
 		retval = file_receive_with_fd (
-			connection, file_header, file_data, file_data_len, file_fd, saved_filename
+			connection, file_header, file_data, file_data_len, file_fd, FILE_RECEIVE_NO_MIN_RATE, saved_filename
 		);
 	}
 
@@ -567,7 +648,7 @@ u8 file_receive_unique (
 	Connection *connection,
 	FileHeader *file_header,
 	const char *file_data, size_t file_data_len,
-	const char *path, char **saved_filename
+	const char *path, const u32 min_rate, char **saved_filename
 ) {
 
 	u8 retval = 1;
@@ -576,7 +657,7 @@ u8 file_receive_unique (
 	int file_fd = file_receive_unique_open (path, file_header->filename, saved_filename, &taken);
 	if (file_fd > -1) {
 		retval = file_receive_with_fd (
-			connection, file_header, file_data, file_data_len, file_fd, saved_filename
+			connection, file_header, file_data, file_data_len, file_fd, min_rate, saved_filename
 		);
 	}
 
