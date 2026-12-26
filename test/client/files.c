@@ -674,6 +674,147 @@ static void test_files_send_stalled (Client *client, Connection *connection) {
 
 }
 
+// the bytes of a file that comes one at a time, and the pause between them
+#define FILES_DRIP_SIZE					(1 << 20)
+#define FILES_DRIP_SECONDS				1
+
+typedef struct FilesDrip {
+
+	pthread_t thread;
+	int fd;
+	double seconds;
+	bool ended;
+
+} FilesDrip;
+
+// sends a byte of its file each second until the cerver ends the connection
+static void *files_drip_thread (void *drip_ptr) {
+
+	FilesDrip *drip = (FilesDrip *) drip_ptr;
+
+	const double start = test_wait_now ();
+	const double limit = (double) (FILES_STALLED_WAIT_SECONDS + (FILES_STALLED_MARGIN_SECONDS * test_time_scale ()));
+
+	const char byte = 'f';
+	while (!drip->ended && (drip->seconds < limit)) {
+		drip->ended = (send (drip->fd, &byte, sizeof (byte), MSG_NOSIGNAL) < 0);
+		(void) sleep (FILES_DRIP_SECONDS);
+		drip->seconds = test_wait_now () - start;
+	}
+
+	return NULL;
+
+}
+
+static void files_drip_start (FilesDrip *drip, const u16 port) {
+
+	(void) memset (drip, 0, sizeof (FilesDrip));
+
+	drip->fd = files_stalled_connect (port);
+	test_check_true (files_stalled_request (drip->fd, REQUEST_PACKET_TYPE_SEND_FILE, FILES_SENT_NAME, FILES_DRIP_SIZE));
+	test_check_int_eq (pthread_create (&drip->thread, NULL, files_drip_thread, drip), 0, NULL);
+
+}
+
+static void files_drip_end (FilesDrip *drip) {
+
+	test_check_int_eq (pthread_join (drip->thread, NULL), 0, NULL);
+	test_check (drip->ended, "a file that comes one byte at a time kept its connection");
+
+	(void) close (drip->fd);
+
+}
+
+// a client that sends its file one byte at a time is ended like the one that stops, so it does not keep the cerver
+// that polls from the other clients, nor a thread of the one that has a thread for each connection
+static void test_files_send_drip (Client *client, Connection *connection) {
+
+	const unsigned int errors = __atomic_load_n (&not_found_errors, __ATOMIC_SEQ_CST);
+	const unsigned int uploads = __atomic_load_n (&cerver_uploads, __ATOMIC_SEQ_CST);
+
+	FilesDrip polled;
+	FilesDrip threaded;
+	files_drip_start (&polled, FILES_PORT);
+	files_drip_start (&threaded, FILES_THREADS_PORT);
+
+	// the cerver is already receiving the file when the other client asks
+	(void) sleep (FILES_STALLED_START_SECONDS * test_time_scale ());
+
+	test_check_unsigned_eq (client_file_get (client, connection, FILES_MISSING_NAME), 0, NULL);
+
+	test_check_unsigned_eq (
+		test_wait_counter (
+			&not_found_errors, errors + 1,
+			FILES_STALLED_WAIT_SECONDS + (FILES_STALLED_MARGIN_SECONDS * test_time_scale ())
+		),
+		errors + 1, "the cerver waited for a client that sends its file one byte at a time"
+	);
+
+	files_drip_end (&polled);
+	files_drip_end (&threaded);
+
+	test_check_unsigned_eq (
+		__atomic_load_n (&cerver_uploads, __ATOMIC_SEQ_CST), uploads, "a file that was not complete was saved"
+	);
+
+}
+
+// the file of a slow client that keeps the rate: its bytes per second, and the seconds that it takes
+#define FILES_SLOW_RATE					2048
+#define FILES_SLOW_SECONDS				26
+// the second when a client that makes pauses sends the second half of its file
+#define FILES_PAUSED_SECOND				15
+
+static int files_slow_start (void) {
+
+	const int fd = files_stalled_connect (FILES_THREADS_PORT);
+	test_check_true (files_stalled_request (
+		fd, REQUEST_PACKET_TYPE_SEND_FILE, FILES_SENT_NAME, FILES_SLOW_RATE * FILES_SLOW_SECONDS
+	));
+
+	return fd;
+
+}
+
+static void files_slow_send (const int fd, const size_t size) {
+
+	static char bytes[FILES_SLOW_RATE * FILES_SLOW_SECONDS];
+	(void) memset (bytes, 'f', size);
+	test_check_int_eq ((int) send (fd, bytes, size, MSG_NOSIGNAL), (int) size, NULL);
+
+}
+
+// the clients that take longer than the timeouts of their file, but that keep the minimum rate, send all of it:
+// one sends some bytes each second, and the other one makes pauses
+static void test_files_send_slow (void) {
+
+	const unsigned int uploads = __atomic_load_n (&cerver_uploads, __ATOMIC_SEQ_CST);
+
+	const int fd = files_slow_start ();
+	const int paused = files_slow_start ();
+
+	const size_t half = (FILES_SLOW_RATE * FILES_SLOW_SECONDS) / 2;
+	files_slow_send (paused, half);
+
+	for (unsigned int second = 1; second <= FILES_SLOW_SECONDS; second++) {
+		(void) sleep (1);
+		files_slow_send (fd, FILES_SLOW_RATE);
+
+		// its last byte comes with the last ones of the other client
+		if (second == FILES_PAUSED_SECOND) files_slow_send (paused, half - 1);
+	}
+
+	files_slow_send (paused, 1);
+
+	test_check_unsigned_eq (
+		test_wait_counter (&cerver_uploads, uploads + 2, TEST_WAIT_SECONDS), uploads + 2, "a slow file was not saved"
+	);
+
+	(void) close (fd);
+	(void) close (paused);
+
+}
+
 #define FILES_REJECTED_REQUESTS			4
 
 // the bytes of a file that its socket already has when a cerver without an uploads path rejects it are not read as
@@ -849,6 +990,8 @@ int main (int argc, char **argv) {
 	test_files_send_without_directory (client, connection);
 	// before the concurrent connections take every thread of this cerver until the client ends
 	test_files_send_failed (&threads_cerver, FILES_THREADS_PORT);
+	test_files_send_drip (client, connection);
+	test_files_send_slow ();
 	test_files_get_concurrent (client, &threads_cerver);
 	test_files_send_concurrent (client);
 	test_files_send_stalled (client, connection);
