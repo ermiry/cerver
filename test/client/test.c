@@ -6,7 +6,11 @@
 
 #include <pthread.h>
 
+#include <cerver/collections/dlist.h>
 #include <cerver/client/client.h>
+#include <cerver/client/connect.h>
+#include <cerver/connection/lifecycle.h>
+#include <cerver/connection/connection.h>
 #include <cerver/core/cerver.h>
 #include <cerver/core/end.h>
 #include <cerver/handler/handler.h>
@@ -234,6 +238,26 @@ static void test_client_recycled (void) {
 
 }
 
+// the connections that never connected end without a cerver
+static void test_client_never_connected (void) {
+
+	Client *client = client_create ();
+	test_check_ptr (client);
+
+	Connection *connection = connection_create_empty ();
+	test_check_ptr (connection);
+	test_check_int_eq (client_connection_register (client, connection), 0, NULL);
+	test_check_unsigned_eq (client_disconnect (client), 0, NULL);
+	(void) client_connection_end (client, connection);
+	test_check_unsigned_eq (dlist_size (client->connections), 0, NULL);
+
+	connection = connection_create_empty ();
+	test_check_ptr (connection);
+	test_check_int_eq (client_connection_register (client, connection), 0, NULL);
+	test_check_unsigned_eq (client_teardown (client), 0, NULL);
+
+}
+
 int main (void) {
 
 	test_output_init ();
@@ -249,6 +273,7 @@ int main (void) {
 	test_client_session_id ();
 	test_client_session_id_threads ();
 	test_client_recycled ();
+	test_client_never_connected ();
 
 	(void) printf ("\nDone with CLIENT tests!\n\n");
 
