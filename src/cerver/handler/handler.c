@@ -2570,14 +2570,20 @@ static u8 cerver_register_new_connection_normal_default_start (
 
 	const bool has = client_start_end (&start, connection, sock_fd);
 
-	if (has && (socket->sock_fd > -1)) {
-		// a connection that no handler took is dropped by the caller, without its client
-		retval = cerver_register_new_connection_normal_default_handle (cerver, client, connection);
-		if (retval) cerver_new_connection_release (cerver, client, connection);
-	}
+	// without TLS a poll already has the connection: when it is the one of a lobby, another thread receives from it,
+	// that ends it and removes it at any time
+	const bool given = (cerver->handler_type == CERVER_HANDLER_TYPE_POLL) && !socket->tls
+		&& !cerver_poll_has_sock_fd (cerver, sock_fd);
+	if (has && !given) {
+		if (socket->sock_fd > -1) {
+			// a connection that no handler took is dropped by the caller, without its client
+			retval = cerver_register_new_connection_normal_default_handle (cerver, client, connection);
+			if (retval) cerver_new_connection_release (cerver, client, connection);
+		}
 
-	// the action of the event ended the connection, or dropped its client
-	else if (has) client_remove_closed_connection (cerver, client, connection, socket, sock_fd, false);
+		// the action of the event ended the connection, or dropped its client
+		else client_remove_closed_connection (cerver, client, connection, socket, sock_fd, false);
+	}
 
 	socket_delete (socket);
 
@@ -3284,6 +3290,18 @@ u8 cerver_poll_reserve_connection (Cerver *cerver, Connection *connection) {
 	(void) pthread_mutex_unlock (cerver->poll_lock);
 
 	return retval;
+
+}
+
+bool cerver_poll_has_sock_fd (Cerver *cerver, const i32 sock_fd) {
+
+	(void) pthread_mutex_lock (cerver->poll_lock);
+
+	const bool found = (cerver_poll_get_slot (cerver, sock_fd) > -1);
+
+	(void) pthread_mutex_unlock (cerver->poll_lock);
+
+	return found;
 
 }
 
