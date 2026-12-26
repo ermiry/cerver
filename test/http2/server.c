@@ -379,6 +379,16 @@ static const char *server_test_small_length = { "3" };
 #define SERVER_TEST_STREAM_WINDOW			1000
 #define SERVER_TEST_LARGE_FRAME_SIZE		(1 << 17)
 
+// the largest DATA frame of a response, also for a client that takes larger ones
+#define SERVER_TEST_DATA_FRAME_SIZE			(1 << 16)
+
+// 25 fields of 1 KB, that only a cerver with a larger limit sends
+#define SERVER_TEST_WIDE_FIELDS				25
+#define SERVER_TEST_WIDE_VALUE				(1 << 10)
+#define SERVER_TEST_WIDE_NAME				"x-wide-"
+#define SERVER_TEST_WIDE_NAME_SIZE			16
+#define SERVER_TEST_WIDE_LIMIT				(1 << 16)
+
 // the small limits of the cervers of the limits and of the defenses
 #define SERVER_TEST_MAX_STREAMS				2
 #define SERVER_TEST_MAX_REQUEST				(1 << 10)
@@ -1261,6 +1271,65 @@ static void server_test_trailers_handler (
 
 }
 
+// more bytes than the ones that the headers of a response have by default
+static void server_test_wide_add (HttpResponse *response) {
+
+	char value[SERVER_TEST_WIDE_VALUE + 1];
+	(void) memset (value, 'w', SERVER_TEST_WIDE_VALUE);
+	value[SERVER_TEST_WIDE_VALUE] = '\0';
+
+	char name[SERVER_TEST_WIDE_NAME_SIZE];
+	for (unsigned int index = 0; index < SERVER_TEST_WIDE_FIELDS; index++) {
+		(void) snprintf (name, SERVER_TEST_WIDE_NAME_SIZE, SERVER_TEST_WIDE_NAME "%u", index);
+		test_check_unsigned_eq (http_response_header_add_with_name (response, name, value), 0, NULL);
+	}
+
+}
+
+// GET /wide, a response with wide headers
+static void server_test_wide_handler (const HttpReceive *http_receive, const HttpRequest *request) {
+
+	(void) request;
+
+	HttpResponse *response = http_response_create (HTTP_STATUS_OK, server_test_json, strlen (server_test_json));
+	test_check_ptr (response);
+
+	server_test_wide_add (response);
+	http_response_add_json_headers (response, strlen (server_test_json));
+
+	(void) http_response_send (response, http_receive);
+	http_response_delete (response);
+
+}
+
+// GET /compiled, a json response that is compiled before it is sent
+static void server_test_compiled_handler (const HttpReceive *http_receive, const HttpRequest *request) {
+
+	(void) request;
+
+	HttpResponse *response = http_response_json_key_value (HTTP_STATUS_OK, "oki", "doki");
+	test_check_ptr (response);
+
+	(void) http_response_send (response, http_receive);
+	http_response_delete (response);
+
+}
+
+// GET /trailers-wide, pieces that end with wide trailers
+static void server_test_wide_trailers_handler (const HttpReceive *http_receive, const HttpRequest *request) {
+
+	(void) request;
+
+	HttpResponse *trailers = http_response_get ();
+	test_check_ptr (trailers);
+
+	server_test_wide_add (trailers);
+	server_test_trailers_send (http_receive, trailers);
+
+	http_response_return (trailers);
+
+}
+
 // GET /trailers-null ends its pieces without trailers
 static void server_test_null_trailers_handler (
 	const HttpReceive *http_receive, const HttpRequest *request
@@ -1695,6 +1764,9 @@ static void server_test_routes (HttpCerver *http_cerver) {
 	http_cerver_route_register (http_cerver, http_route_create (REQUEST_METHOD_GET, "stream", server_test_stream_handler));
 	http_cerver_route_register (http_cerver, http_route_create (REQUEST_METHOD_GET, "queue", server_test_queue_handler));
 	http_cerver_route_register (http_cerver, http_route_create (REQUEST_METHOD_GET, "trailers", server_test_trailers_handler));
+	http_cerver_route_register (http_cerver, http_route_create (REQUEST_METHOD_GET, "wide", server_test_wide_handler));
+	http_cerver_route_register (http_cerver, http_route_create (REQUEST_METHOD_GET, "compiled", server_test_compiled_handler));
+	http_cerver_route_register (http_cerver, http_route_create (REQUEST_METHOD_GET, "trailers-wide", server_test_wide_trailers_handler));
 	http_cerver_route_register (http_cerver, http_route_create (REQUEST_METHOD_GET, "trailers-null", server_test_null_trailers_handler));
 	http_cerver_route_register (http_cerver, http_route_create (REQUEST_METHOD_GET, "trailers-empty", server_test_empty_trailers_handler));
 	http_cerver_route_register (http_cerver, http_route_create (REQUEST_METHOD_GET, "gone", server_test_gone_handler));
@@ -2441,6 +2513,30 @@ static void server_test_client_frame_size (const u16 port) {
 
 }
 
+// a client that takes larger frames gets them up to the size that keeps the turns of the other streams
+static void server_test_client_large_frame_size (const u16 port) {
+
+	static const u16 ids[] = { HTTP2_SETTING_MAX_FRAME_SIZE, HTTP2_SETTING_INITIAL_WINDOW_SIZE };
+	static const u32 values[] = { SERVER_TEST_LARGE_FRAME_SIZE, SERVER_TEST_CLIENT_WINDOW };
+
+	Http2TestClient client;
+	http2_client_open (&client, port);
+	http2_client_start (&client, ids, values, 2);
+
+	http2_client_send_word (&client, HTTP2_FRAME_TYPE_WINDOW_UPDATE, 0, SERVER_TEST_CLIENT_WINDOW);
+
+	Http2TestResponse response;
+	http2_client_get (&client, 1, "/large", &response);
+
+	server_test_check_frames (&response);
+	server_test_check_body (&response, server_test_large, SERVER_TEST_LARGE_SIZE);
+	test_check_unsigned_eq (response.max_data_frame, SERVER_TEST_DATA_FRAME_SIZE, NULL);
+
+	http2_client_response_end (&response);
+	http2_client_close (&client);
+
+}
+
 // a response that waits for the window of its client when the client resets it: its handler stops right away
 // and nothing else of the stream arrives
 static void server_test_reset_held (const u16 port) {
@@ -2581,6 +2677,7 @@ static void test_server_response_flow (void) {
 	server_test_reset_held (server->port);
 	server_test_closed_window (server->port);
 	server_test_client_frame_size (server->port);
+	server_test_client_large_frame_size (server->port);
 
 	server_test_stop (server);
 
@@ -5203,6 +5300,55 @@ static void test_server_buffered_pieces (void) {
 
 	free (body);
 	http2_client_close (&client);
+	server_test_stop (server);
+
+}
+
+static unsigned int server_test_count_fields (const Http2TestResponse *response, const char *prefix) {
+
+	unsigned int count = 0;
+	for (unsigned int index = 0; index < response->n_fields; index++) {
+		if (!strncmp (response->names[index], prefix, strlen (prefix))) count += 1;
+	}
+
+	return count;
+
+}
+
+// a cerver that lets its responses have more headers sends them all, and its default header only once
+static void test_server_wide_headers (void) {
+
+	ServerTest *server = server_test_create (NULL, NULL);
+	http_cerver_set_max_response_headers_size (server->http_cerver, SERVER_TEST_WIDE_LIMIT);
+	test_check_unsigned_eq (http_cerver_add_responses_header_with_name (server->http_cerver, "x-default", "1"), 0, NULL);
+	server_counters_reset ();
+	server_test_run (server);
+
+	Http2TestClient client;
+	http2_client_connect (&client, server->port);
+
+	Http2TestResponse response;
+	http2_client_get (&client, 1, "/wide", &response);
+	test_check_unsigned_eq (response.status, 200, NULL);
+	test_check_unsigned_eq (server_test_count_fields (&response, SERVER_TEST_WIDE_NAME), SERVER_TEST_WIDE_FIELDS, NULL);
+	test_check_unsigned_eq (server_test_count_fields (&response, "content-type"), 1, NULL);
+	server_test_check_body (&response, server_test_json, strlen (server_test_json));
+	http2_client_response_end (&response);
+
+	http2_client_get (&client, 3, "/trailers-wide", &response);
+	test_check_false (response.reset);
+	test_check_unsigned_eq (server_test_count_fields (&response, SERVER_TEST_WIDE_NAME), SERVER_TEST_WIDE_FIELDS, NULL);
+	server_test_check_body (&response, server_test_streamed, strlen (server_test_streamed));
+	http2_client_response_end (&response);
+
+	// a response that was compiled before it is sent
+	http2_client_get (&client, 5, "/compiled", &response);
+	test_check_unsigned_eq (response.status, 200, NULL);
+	test_check_unsigned_eq (server_test_count_fields (&response, "x-default"), 1, NULL);
+	http2_client_response_end (&response);
+
+	http2_client_close (&client);
+	test_check_unsigned_eq (__atomic_load_n (&server_trailers_failed, __ATOMIC_SEQ_CST), 0, NULL);
 	server_test_stop (server);
 
 }
@@ -9603,6 +9749,7 @@ static void server_tests_model (const CerverHandlerType handler_type, const unsi
 	test_run (test_server_queue_stop);
 	test_run (test_server_body_pieces_http1);
 	test_run (test_server_trailers);
+	test_run (test_server_wide_headers);
 	test_run (test_server_client_gone);
 	test_run (test_server_tunnel_settings);
 	test_run (test_server_tunnel_echo);
