@@ -172,7 +172,7 @@ puede ocupar varias.
 | **L6a** | 3.0b-17 | SHA-1, SHA-256 y base64 propios, hecha (§4.6) | L0.2 |
 | **L6b** | 3.0b-18 | Inflate, deflate y gzip propios, hecha (§4.6) | L0.2 |
 | **L7** | L7a, 3.0b-22, hecha, con sus arreglos en la 3.0b-23; L7b, 3.0b-25, hecha (§4.7); L7c, 3.0b-26, hecha | HPACK y HTTP/2 | L4, L5 |
-| **L8** | L8a, 3.0b-24, hecha (§4.8); L8b, la siguiente | TLS con el proveedor, sobre el ring | L4, LO |
+| **L8** | L8a, 3.0b-24, hecha (§4.8); L8b, 3.0b-28, hecha | TLS con el proveedor, sobre el ring | L4, LO |
 | **L9** | 3.0b-21 | WebSocket sobre el I/O nuevo, hecha (§4.9) | L4, L5 |
 | **Release** | → 3.0 | §2 | 2.1 en `master` |
 
@@ -1058,8 +1058,15 @@ HTTP/2 sobre TLS llegó en el servidor con L8a.
 - Las pruebas: `test/bin/tls`, `test/http/secure.c` y `test/http/tls.c`, los faults, los fuzzers `tls` y `secure`, y
   Autobahn sobre `wss`.
 
-**Lo que queda, L8b:** kTLS, el TLS de los cervers que no son web, el de los clientes (TCP, HTTP y `wss://`), y cortar
-al terminar las conexiones que no han mandado nada.
+**Entregado en la 3.0b-28, L8b:**
+
+- TLS en los cervers CUSTOM y FILES, con POLL y con THREADS, también en las conexiones on hold y en un listener con su
+  propio TLS. El handshake corre en hilos aparte, y los eventos de la aplicación en un thpool.
+- TLS en el cliente TCP, con `client_set_tls ()`.
+- Las pruebas: `test/tls/blocking.c`, `test/tls/served.c` y `test/tls/client.c`.
+
+**Lo que queda de L8:** kTLS, el TLS de los lobbies, del balanceador y de los admins, el de los clientes HTTP y `wss://`,
+y cortar al terminar las conexiones que no han mandado nada.
 
 ### 4.9 L9 — WebSocket sobre el I/O nuevo
 
