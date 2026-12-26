@@ -1,27 +1,52 @@
 ## Core
-- Added the TLS settings of each client with its own context
-- Added the TLS sessions of sockets with blocking methods
-- Sending and receiving the data of each socket with its TLS
-- Keeping the bytes received after an authentication packet
-- Connecting the TCP clients to the cervers that require TLS
-- Reading the packets of each client through its own socket
-- Denying the routes of packets when a connection has TLS
-- Writing the received files of TLS connections as decrypted
-- Sending the info packet to each connection that uses TLS
-- Reading again the sockets that have data in their sessions
-- Running the handshakes of each cerver in its own threads
-- Moving the authenticated TLS connections to their thread
-- Documenting the events that can outlive their connections
-- Waiting for the threads of the connections that are deleted
+- Leaving in the socket the data that follows authentications
+- Reserving the place of every admin before accepting them
+- Added internal methods to find the data of the collections
+- Closing the sockets without holding the mutex of the close
+- Closing each connection in the thread that receives from it
+- Adding the connections of admins with their client's mutex
+- Releasing the places of connections taken by applications
+- Logging the queued connections with the fd that they had
+- Removing the TLS connections that ended in their handler
+- Not reading on hold the connections taken by their events
+
+## Client
+- Removing each connection of a client in only a single step
+- Removing the connections of a client that is disconnecting
+- Removing closed connections of the clients from the maps
+- Asking the received connections of dropped clients to end
+- Releasing the place of the connections taken in their event
+- Leaving the received connections of clients to their thread
+- Setting the client of each connection with atomic methods
+- Reading if a connection is ending without taking its mutex
+- Asking the connections that are stopped in a cerver to end
+- Triggering the event of the clients dropped during another
+
+## Game
+- Taking players out of their lobby before their client is gone
+- Leaving the connections of a lobby to the thread of its poll
 
 ## Tests
-- Added the unit tests of all the TLS sessions of the sockets
-- Added more tests of all the cervers that can start with TLS
-- Added the tests of the cervers that serve TLS in their polls
-- Added the tests of the TCP clients that connect using TLS
-- Added the faults tests of TLS sessions of blocking sockets
-- Added more tests of connections taken out of their clients
+- Added the test of connections removed by a single thread
+- Added the tests of the clients that disconnect while in use
+- Added the tests of the packets behind the authentications
+- Added the tests of the packets behind an admin credential
+- Added more tests of events that end their own connection
+- Added the test of a socket whose close waits for the linger
+- Added the tests of the connections that other threads end
+- Added the tests of clients dropped by many other threads
+- Added the tests of connections dropped by their handlers
+- Added the tests of split packets and of teardowns on hold
+- Added the tests of the connections taken by event actions
+- Added the tests of the received connections of the clients
+- Added the tests of the sessions with an ending connection
+- Added the test of TLS connections that their handler ends
+- Added the test of the TLS connections taken in their event
+- Added the tests of the TLS tokens that do not fit in the poll
+- Added the tests of the connections that end in their lobby
+- Added the test of a client that joins & disconnects at once
+- Added the tests of the connections that stop in their lobby
+- Added the tests of clients stopped while the lobby is busy
 
 ## General
-- Updated the roadmap and the CLAUDE.md to the 3.0b-28
-- Added the changes of this 3.0b-28 to the incompatibilities
+- Added the changes of this 3.0b-29 to the incompatibilities
