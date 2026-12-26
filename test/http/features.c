@@ -287,11 +287,14 @@ static void features_named_handler (
 
 	static const char *rejected[][2] = {
 		{ "", "value" }, { "X Space", "value" }, { "X-Colon:", "value" }, { "X-Line\r\nX-Other", "value" },
-		{ "X-Value", "one\r\nX-Other: two" }, { "X-Value", "one\ntwo" }
+		{ "X-Value", "one\r\nX-Other: two" }, { "X-Value", "one\ntwo" },
+		{ "Content-Length", "1" }, { "content-length", "1" }, { "CONNECTION", "keep-alive" },
+		{ "Transfer-Encoding", "chunked" }, { "transfer-encoding", "chunked" }
 	};
 
 	for (size_t idx = 0; idx < (sizeof (rejected) / sizeof (rejected[0])); idx++) {
 		test_check_unsigned_eq (http_response_header_add_with_name (response, rejected[idx][0], rejected[idx][1]), 1, NULL);
+		test_check_unsigned_eq (http_response_header_set_with_name (response, rejected[idx][0], rejected[idx][1]), 1, NULL);
 	}
 
 	test_check_unsigned_eq (http_response_header_add_with_name (NULL, "X-Name", "value"), 1, NULL);
