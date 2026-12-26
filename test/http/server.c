@@ -4066,10 +4066,24 @@ static void server_tests_model (void) {
 	test_run (test_server_handler_type);
 	test_run (test_server_stop_before_start);
 
+	(void) alarm (0);
+
+}
+
+// the cervers that run in a child of the process: they are the first ones, because a child that is created while a
+// thread of another test still ends can not create its own with TSan
+void http_tests_server_children (void) {
+
+	(void) printf ("Testing HTTP server in a child...\n");
+
+	(void) alarm (SERVER_TEST_ALARM);
+
 	test_run (test_server_out_of_fds);
 	test_run (test_server_zero_fd);
 
 	(void) alarm (0);
+
+	(void) printf ("Done!\n");
 
 }
 

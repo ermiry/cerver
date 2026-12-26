@@ -751,6 +751,7 @@ int main (void) {
 	}
 
 	if (getenv (SERVER_ONLY_VARIABLE)) {
+		http_tests_server_children ();
 		http_tests_server ();
 		return 0;
 	}
@@ -792,6 +793,9 @@ int main (void) {
 	}
 
 	(void) printf ("Testing HTTP...\n");
+
+	// before any other test has threads
+	http_tests_server_children ();
 
 	http_tests_main ();
 
