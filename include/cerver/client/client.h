@@ -601,6 +601,9 @@ CERVER_PUBLIC int client_comparator_session_id (
 /**
  * @brief Closes all the connections of the client.
  *
+ * The thread that receives from a connection ends it. In a cerver, the client is deleted when its last connection
+ * ends, so another thread must not use it after the call. A client of an UDP cerver is ended with client_drop ().
+ *
  * @param[in,out] client the client
  * @retval 0 the connections were closed
  * @retval 1 the client is NULL
@@ -609,6 +612,8 @@ CERVER_EXPORT u8 client_disconnect (Client *client);
 
 /**
  * @brief The client got disconnected from the cerver: it closes its connections and stops running.
+ *
+ * It is for a client that connects to a cerver: the ones that a cerver accepted are ended with client_disconnect ().
  *
  * @param[in,out] client the client
  */

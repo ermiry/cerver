@@ -675,20 +675,27 @@ int client_comparator_session_id (
 
 }
 
-// a connection with an update thread is ended by it,
+// a connection with an update thread, or that a cerver receives from, is ended by its thread,
 // so its socket is never closed while the thread uses it
 // any other connection is closed now
 static void client_connections_close (Client *client) {
 
 	if (client->lock) (void) pthread_mutex_lock (client->lock);
 
+	// the threads of a cerver change the list with its mutex
+	(void) pthread_mutex_lock (client->connections->mutex);
+
 	for (ListElement *le = dlist_start (client->connections); le; le = le->next) {
 		Connection *connection = (Connection *) le->data;
 
-		if (!client_connection_end_request (connection)) connection_close (connection);
+		if (connection_is_received (connection)) (void) connection_drop_request (connection);
+		else if (!client_connection_end_request (connection)) connection_close (connection);
 	}
 
 	if (client->lock) (void) pthread_mutex_unlock (client->lock);
+
+	// from here the thread that receives from the last connection can delete the client
+	(void) pthread_mutex_unlock (client->connections->mutex);
 
 }
 
