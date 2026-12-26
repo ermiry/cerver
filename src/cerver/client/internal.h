@@ -417,6 +417,16 @@ CERVER_HIDDEN u8 client_register_to_cerver_reserved (struct _Cerver *cerver, Cli
  */
 CERVER_HIDDEN void client_set_dropped (Client *client);
 
+/**
+ * @internal
+ * @brief Checks if the client has a session id, that another thread can change.
+ *
+ * @param[in,out] client the client
+ * @param[in] session_id the session id
+ * @return true if it is the one of the client
+ */
+CERVER_HIDDEN bool client_session_id_is (Client *client, const char *session_id);
+
 #ifdef __cplusplus
 }
 #endif

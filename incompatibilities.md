@@ -3,6 +3,28 @@
 The changes of each version that can break code, binaries or peers built with the version before it, the newest first.
 Unlike `CHANGELOG.md`, which only has the current version, every entry stays here.
 
+## 2.0.3 (from 2.0.2)
+
+An application builds without changes, and no structure changes.
+
+- **`client_disconnect ()` can be used with a client that a cerver accepted.** It does not wait: the thread that receives
+  from each connection ends it, and the client is deleted with the last one. Do not use the client from another thread after
+  the call.
+- **`client_connection_stop ()` does not close the socket of a connection that another thread of a cerver receives from:** it
+  shuts it down, and that thread closes it and removes the connection. A client that connects to a cerver has no change.
+- **`client_broadcast_to_all_avl ()` only sends to a node that is in the tree of the clients of the cerver.** With any other
+  node nothing is sent, and an error is logged. Use `cerver_broadcast_to_all_clients ()` to send to every client: it does
+  not hold a lock of the cerver while it waits for a client that does not read.
+- **In an UDP cerver, the thread that receives the datagrams removes the peer of a connection that is ended.**
+  `client_connection_drop ()` returns before the connection is deleted, and `client_connection_remove ()` and
+  `client_connection_unregister ()` return 1. `connection_end ()` removes the peer, with its
+  `CERVER_EVENT_CLIENT_CLOSE_CONNECTION`: when its direct handler returns or, from any other thread, with the next packet
+  of the peer or the next check of the peers. The check runs each second, but it waits for the poll of the cerver, 2 seconds
+  by default. It did nothing.
+- **The player of an UDP client leaves its lobby when the last peer of the client is removed,** also after its timeout.
+  The client has no connections in its `CERVER_EVENT_LOBBY_LEAVE` and in the `on_lobby_leave` of its game type.
+- **The library exports a new function:** `cerver_broadcast_to_all_clients ()`.
+
 ## 2.0.2 (from 2.0.1)
 
 - **The static paths do not serve hidden files.** A file whose path inside the static path has a segment that starts with a

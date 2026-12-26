@@ -137,6 +137,9 @@ CERVER_EXPORT u8 client_connect_and_start_async (
  * @brief Closes the socket of the connection and sets it as inactive, triggering CLIENT_EVENT_CONNECTION_CLOSE.
  *
  * It does not send a close connection packet to the cerver.
+ * The socket of a connection that another thread of a cerver receives from is only shut down: that thread closes it and
+ * removes the connection, so do not use it after the call.
+ * After its client joined a lobby, use client_connection_drop (): the thread of the lobby can already have removed it.
  *
  * @param[in,out] client the client
  * @param[in,out] connection the connection
@@ -150,6 +153,7 @@ CERVER_PUBLIC int client_connection_stop (
 /**
  * @brief Sends a close connection packet to the cerver (when the connection got its info) and closes the socket,
  * but does not destroy the connection.
+ * The socket is closed like in client_connection_stop ().
  *
  * @param[in,out] client the client
  * @param[in,out] connection the connection

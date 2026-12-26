@@ -32,6 +32,19 @@ struct _Client;
  */
 CERVER_HIDDEN bool udp_client_drop (struct _Cerver *cerver, struct _Client *client);
 
+/**
+ * @internal
+ * @brief Asks the receive loop of an UDP cerver to remove the peer of a connection, that uses it until then.
+ *
+ * @param[in,out] cerver the cerver
+ * @param[in,out] client the client
+ * @param[in,out] connection the connection
+ * @return true if it was asked, false if the cerver is not an UDP one or the client does not have the connection
+ */
+CERVER_HIDDEN bool udp_connection_drop (
+	struct _Cerver *cerver, struct _Client *client, struct _Connection *connection
+);
+
 #ifdef __cplusplus
 }
 #endif

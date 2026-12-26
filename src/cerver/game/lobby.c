@@ -69,7 +69,7 @@ typedef struct LobbyEnding {
 } LobbyEnding;
 
 // what lobby_new () creates: the lobby, that is the first field, with what its end needs
-// all is used with the lock of the game cerver
+// all is used with the lock of the game cerver, except game_data_users, that is atomic
 typedef struct LobbyData {
 
 	Lobby lobby;
@@ -82,9 +82,8 @@ typedef struct LobbyData {
 	bool deferred;
 	bool was_in_game;
 
-	// the packet handlers that run, the last one releases the data of the game of a lobby that finished
-	u32 packet_handlers;
-	bool finished;
+	// the lobby and its packet handlers that run, the last one releases the data of the game
+	u32 game_data_users;
 
 	// the turn to send to all the players, taken before the lock of the game cerver
 	pthread_mutex_t send_mutex;
@@ -263,6 +262,8 @@ Lobby *lobby_new (void) {
 
 		lobby->update_started = false;
 		lobby->update = NULL;
+
+		data->game_data_users = 1;
 
 		(void) pthread_mutex_init (&data->send_mutex, NULL);
 
@@ -805,15 +806,9 @@ static void lobby_game_data_release (Lobby *lobby) {
 // the end of a lobby does not wait for its packet handlers, that can still use the data of the game
 static void lobby_game_data_end (Lobby *lobby) {
 
-	game_cerver_lock (lobby->cerver);
-
-	LobbyData *data = lobby_data (lobby);
-	data->finished = true;
-	const bool last = !data->packet_handlers;
-
-	game_cerver_unlock (lobby->cerver);
-
-	if (last) lobby_game_data_release (lobby);
+	if (!__atomic_sub_fetch (&lobby_data (lobby)->game_data_users, 1, __ATOMIC_ACQ_REL)) {
+		lobby_game_data_release (lobby);
+	}
 
 }
 
@@ -821,39 +816,28 @@ void lobby_send_lock (Lobby *lobby) { (void) pthread_mutex_lock (&lobby_data (lo
 
 void lobby_send_unlock (Lobby *lobby) { (void) pthread_mutex_unlock (&lobby_data (lobby)->send_mutex); }
 
+// each packet does it, so it does not take the lock that all the lobbies of the cerver share
 bool lobby_handler_start (Lobby *lobby) {
 
-	game_cerver_lock (lobby->cerver);
+	u32 *users = &lobby_data (lobby)->game_data_users;
 
-	const bool started = lobby_is_running (lobby);
-	if (started) {
-		(void) lobby_reference (lobby);
-		lobby_data (lobby)->packet_handlers += 1;
+	// the data that was released is not used again
+	u32 current = __atomic_load_n (users, __ATOMIC_ACQUIRE);
+	while (current && !__atomic_compare_exchange_n (
+		users, &current, current + 1, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE
+	));
+
+	bool started = (current != 0);
+	if (started && !lobby_is_running (lobby)) {
+		lobby_game_data_end (lobby);
+		started = false;
 	}
-
-	game_cerver_unlock (lobby->cerver);
 
 	return started;
 
 }
 
-void lobby_handler_end (Lobby *lobby) {
-
-	Cerver *cerver = lobby->cerver;
-
-	game_cerver_lock (cerver);
-
-	LobbyData *data = lobby_data (lobby);
-	data->packet_handlers -= 1;
-	const bool last = data->finished && !data->packet_handlers;
-
-	game_cerver_unlock (cerver);
-
-	if (last) lobby_game_data_release (lobby);
-
-	lobby_release (lobby);
-
-}
+void lobby_handler_end (Lobby *lobby) { lobby_game_data_end (lobby); }
 
 static void lobby_ending_start (LobbyEnding *ending, Lobby *lobby) {
 

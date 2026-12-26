@@ -3250,14 +3250,26 @@ static u8 cerver_register_new_connection_normal_default_start (
 
 	const bool has = client_start_end (&start, connection, sock_fd);
 
-	if (has && (socket->sock_fd > -1)) {
-		// a connection that no handler took is dropped by the caller, without its client
-		retval = cerver_register_new_connection_normal_default_select_handler (cerver, client, connection);
-		if (retval) cerver_new_connection_release (cerver, client, connection);
-	}
+	// read before the poll: from there on the thread of a lobby that starts can close it
+	(void) pthread_mutex_lock (&socket->close_mutex);
+	const bool closed = (socket->sock_fd < 0);
+	(void) pthread_mutex_unlock (&socket->close_mutex);
 
-	// the action of the event ended the connection, or dropped its client
-	else if (has) client_remove_closed_connection (cerver, client, connection, socket, sock_fd, false);
+	// a poll already has the connection: when it is the one of a lobby, another thread receives from it,
+	// that ends it and removes it at any time
+	const bool polled = (cerver->handler_type == CERVER_HANDLER_TYPE_POLL);
+	const bool given = polled && !cerver_poll_has_sock_fd (cerver, sock_fd);
+	if (has && !given) {
+		// the action of the event ended the connection, or dropped its client
+		if (closed) client_remove_closed_connection (cerver, client, connection, socket, sock_fd, false);
+
+		// one that is in the poll can already be of the thread of a lobby
+		else if (!polled) {
+			// a connection that no handler took is dropped by the caller, without its client
+			retval = cerver_register_new_connection_normal_default_select_handler (cerver, client, connection);
+			if (retval) cerver_new_connection_release (cerver, client, connection);
+		}
+	}
 
 	socket_delete (socket);
 
@@ -3922,6 +3934,18 @@ u8 cerver_poll_reserve_connection (Cerver *cerver, Connection *connection) {
 	(void) pthread_mutex_unlock (cerver->poll_lock);
 
 	return retval;
+
+}
+
+bool cerver_poll_has_sock_fd (Cerver *cerver, const i32 sock_fd) {
+
+	(void) pthread_mutex_lock (cerver->poll_lock);
+
+	const bool found = (cerver_poll_get_slot (cerver, sock_fd) > -1);
+
+	(void) pthread_mutex_unlock (cerver->poll_lock);
+
+	return found;
 
 }
 

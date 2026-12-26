@@ -27,6 +27,7 @@
 #include "cerver/core/end.h"
 #include "cerver/core/internal.h"
 #include "cerver/core/listener.h"
+#include "cerver/game/internal.h"
 #include "cerver/handler/errors.h"
 #include "cerver/handler/events.h"
 #include "cerver/handler/handler.h"
@@ -157,13 +158,27 @@ static void udp_session_remove (Cerver *cerver, const Client *client) {
 }
 
 // the connection leaves its client, that is released with its last connection
-// the lock of the peers must be held
+// the lock of the peers must not be held
 static void udp_client_release (Cerver *cerver, Client *client, Connection *connection) {
 
-	(void) dlist_remove (client->connections, connection, NULL);
+	// the threads that send to its lobby read its connections with this lock
+	game_cerver_lock (cerver);
+	(void) pthread_mutex_lock (&cerver->udp->lock);
 
-	if (!dlist_size (client->connections)) {
-		udp_session_remove (cerver, client);
+	// the connections of the peers have the same fd, so they are compared by their pointers
+	(void) dlist_remove (client->connections, connection, client_connection_same);
+
+	const bool last = !dlist_size (client->connections);
+	if (last) udp_session_remove (cerver, client);
+
+	(void) pthread_mutex_unlock (&cerver->udp->lock);
+	game_cerver_unlock (cerver);
+
+	// without its session id no other peer finds it
+	if (last) {
+		// the application could have joined it to a lobby, whose actions run without the lock
+		client_set_dropped (client);
+		game_client_end (cerver, client);
 
 		CERVER_STATS_SUBTRACT (cerver->stats->current_n_connected_clients, 1);
 
@@ -215,6 +230,8 @@ static Client *udp_client_join_session (
 
 	Client *client = NULL;
 
+	// the threads that send to its lobby read its connections with this lock
+	game_cerver_lock (cerver);
 	(void) pthread_mutex_lock (&cerver->udp->lock);
 
 	Client *found = (Client *) htab_get (
@@ -226,6 +243,7 @@ static Client *udp_client_join_session (
 	}
 
 	(void) pthread_mutex_unlock (&cerver->udp->lock);
+	game_cerver_unlock (cerver);
 
 	return client;
 
@@ -246,11 +264,7 @@ static void udp_peer_free (UdpPeer *peer) {
 
 	Cerver *cerver = peer->cerver;
 
-	if (peer->client) {
-		(void) pthread_mutex_lock (&cerver->udp->lock);
-		udp_client_release (cerver, peer->client, peer->connection);
-		(void) pthread_mutex_unlock (&cerver->udp->lock);
-	}
+	if (peer->client) udp_client_release (cerver, peer->client, peer->connection);
 
 	connection_delete (peer->connection);
 
@@ -313,6 +327,9 @@ static UdpPeer *udp_peer_create (
 
 		if (peer->connection) {
 			peer->connection->auth_tries = cerver->max_auth_tries;
+
+			// the peer uses it until the receive loop removes it
+			peer->connection->received = true;
 		}
 
 		else {
@@ -435,8 +452,14 @@ static void udp_peers_check (Cerver *cerver, const time_t now) {
 	while (element) {
 		ListElement *next = element->next;
 
-		if (udp_peer_expired (cerver, (const UdpPeer *) element->data, now)) {
+		const UdpPeer *peer = (const UdpPeer *) element->data;
+		if (udp_peer_expired (cerver, peer, now)) {
 			udp_peer_remove (cerver, element, CERVER_EVENT_CLIENT_DROPPED);
+		}
+
+		// another thread asked for its end
+		else if (__atomic_load_n (&peer->connection->shut_down, __ATOMIC_ACQUIRE)) {
+			udp_peer_remove (cerver, element, CERVER_EVENT_CLIENT_CLOSE_CONNECTION);
 		}
 
 		element = next;
@@ -444,7 +467,8 @@ static void udp_peers_check (Cerver *cerver, const time_t now) {
 
 }
 
-// removes the peers of the clients that were dropped, only called by the receive loop between two datagrams
+// removes the peers of the clients and of the connections that were dropped,
+// only called by the receive loop between two datagrams
 static void udp_peers_drop (Cerver *cerver) {
 
 	if (__atomic_exchange_n (&cerver->udp->drops, false, __ATOMIC_ACQ_REL)) {
@@ -452,9 +476,14 @@ static void udp_peers_drop (Cerver *cerver) {
 		while (element) {
 			ListElement *next = element->next;
 
-			const Client *client = ((const UdpPeer *) element->data)->client;
+			const UdpPeer *peer = (const UdpPeer *) element->data;
+			const Client *client = peer->client;
 			if (client && udp_client_is_dropped (client)) {
 				udp_peer_remove (cerver, element, CERVER_EVENT_NONE);
+			}
+
+			else if (client && __atomic_load_n (&peer->connection->shut_down, __ATOMIC_ACQUIRE)) {
+				udp_peer_remove (cerver, element, CERVER_EVENT_CLIENT_CLOSE_CONNECTION);
 			}
 
 			element = next;
@@ -470,6 +499,29 @@ bool udp_client_drop (Cerver *cerver, Client *client) {
 		client_set_dropped (client);
 
 		__atomic_store_n (&cerver->udp->drops, true, __ATOMIC_RELEASE);
+	}
+
+	return found;
+
+}
+
+bool udp_connection_drop (Cerver *cerver, Client *client, Connection *connection) {
+
+	bool found = false;
+
+	if (cerver->udp) {
+		(void) pthread_mutex_lock (client->connections->mutex);
+
+		// one that is not in the list can be a deleted one
+		for (ListElement *le = dlist_start (client->connections); le && !found; le = le->next) {
+			found = (le->data == connection);
+		}
+
+		if (found) __atomic_store_n (&connection->shut_down, true, __ATOMIC_RELEASE);
+
+		(void) pthread_mutex_unlock (client->connections->mutex);
+
+		if (found) __atomic_store_n (&cerver->udp->drops, true, __ATOMIC_RELEASE);
 	}
 
 	return found;
@@ -734,10 +786,7 @@ static void udp_auth_failed (Cerver *cerver, UdpPeer *peer, const char *message)
 // a pending peer that could not finish its authentication leaves the client that it got
 static void udp_auth_client_release (Cerver *cerver, UdpPeer *peer) {
 
-	(void) pthread_mutex_lock (&cerver->udp->lock);
 	udp_client_release (cerver, peer->client, peer->connection);
-	(void) pthread_mutex_unlock (&cerver->udp->lock);
-
 	peer->client = NULL;
 
 	udp_auth_failed (cerver, peer, udp_auth_internal_error);
@@ -927,7 +976,7 @@ static void udp_client_packet (Cerver *cerver, UdpPeer *peer, const PacketHeader
 }
 
 // the packets that the handlers have hold a reference to their peer,
-// a peer that reached its max bad packets is removed after them
+// a peer that reached its max bad packets or whose connection was asked to end is removed after them
 static void udp_peer_packet_handle (Cerver *cerver, UdpPeer *peer, Packet *packet) {
 
 	udp_peer_reference (peer);
@@ -939,6 +988,10 @@ static void udp_peer_packet_handle (Cerver *cerver, UdpPeer *peer, Packet *packe
 
 	if (udp_peer_reached_max_bad_packets (cerver, peer)) {
 		udp_peer_remove_with_value (cerver, peer, CERVER_EVENT_CLIENT_DROPPED);
+	}
+
+	else if (__atomic_load_n (&peer->connection->shut_down, __ATOMIC_ACQUIRE)) {
+		udp_peer_remove_with_value (cerver, peer, CERVER_EVENT_CLIENT_CLOSE_CONNECTION);
 	}
 
 }
