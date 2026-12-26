@@ -135,6 +135,9 @@ static unsigned int requests_handled = 0;
 // the requests that were answered with a 500
 static unsigned int requests_failed = 0;
 
+// the requests whose file was in the disk when their handler got them
+static unsigned int requests_saved = 0;
+
 #pragma region cerver
 
 // a list of pairs has all of them, or it is NULL
@@ -235,6 +238,9 @@ static void requests_parts_handler (
 
 	test_check_ptr (http_request_multi_parts_get_filename (request, "file"));
 	requests_handled += 1;
+
+	const char *saved = http_request_multi_parts_get_saved_filename (request, "file");
+	if (saved && !access (saved, F_OK)) requests_saved += 1;
 
 	(void) http_response_json_msg_send (http_receive, HTTP_STATUS_OK, "handled");
 
@@ -608,6 +614,24 @@ static void requests_unsaved_files (void) {
 
 }
 
+// each failed allocation of a form while its file is saved: the request is answered, and no file is left
+static void requests_saved_files (void) {
+
+	HttpCerver *http_cerver = (HttpCerver *) requests_cerver->cerver_data;
+
+	(void) mkdir (REQUESTS_UPLOADS_PATH, REQUESTS_DIRECTORY_MODE);
+	http_cerver_set_uploads_path (http_cerver, REQUESTS_UPLOADS_PATH);
+
+	const unsigned int handled = requests_handled;
+	requests_sweep ("request file", requests_parts);
+
+	test_check_unsigned_eq (requests_saved, requests_handled - handled, "a request was handled without its file");
+	test_check_int_eq (rmdir (REQUESTS_UPLOADS_PATH), 0, "the files of the requests were kept");
+
+	http_cerver_set_uploads_path (http_cerver, "");
+
+}
+
 // a request over a limit is answered with the status of the limit, or not at all, and it never gets to its handler
 static void requests_limited_feed (void *request_ptr) {
 
@@ -693,6 +717,7 @@ void faults_tests_requests (void) {
 	requests_sweep ("request parts", requests_parts);
 	requests_parts_pool ();
 	requests_unsaved_files ();
+	requests_saved_files ();
 
 	requests_sweep_any ("request header", requests_header);
 	requests_sweep_any ("request json", requests_json);
