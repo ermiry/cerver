@@ -2548,9 +2548,13 @@ static void http_receive_handle_route (HttpReceive *http_receive) {
 }
 
 // adds the CORS headers of a preflight request from a whitelisted origin
-static void http_receive_handle_preflight (
+// returns 1 when the headers that it asks for do not fit in the response: without them the browser blocks the
+// request and nothing says why
+static u8 http_receive_handle_preflight (
 	const HttpReceive *http_receive, HttpResponse *response
 ) {
+
+	u8 retval = 0;
 
 	const HttpRequest *request = http_receive->request;
 
@@ -2562,11 +2566,13 @@ static void http_receive_handle_preflight (
 
 		const String *request_headers = request->headers[HTTP_HEADER_ACCESS_CONTROL_REQUEST_HEADERS];
 		if (request_headers) {
-			(void) http_response_add_header (
+			retval = http_response_add_header (
 				response, HTTP_HEADER_ACCESS_CONTROL_ALLOW_HEADERS, request_headers->str
 			);
 		}
 	}
+
+	return retval;
 
 }
 
@@ -2578,9 +2584,10 @@ static void http_receive_handle_options (HttpReceive *http_receive) {
 	if (response) {
 		(void) http_response_add_header (response, HTTP_HEADER_ALLOW, http_receive_node_allow (http_receive));
 
-		if (http_receive_node_cors (http_receive)) http_receive_handle_preflight (http_receive, response);
+		const u8 errors = http_receive_node_cors (http_receive) ?
+			http_receive_handle_preflight (http_receive, response) : 0;
 
-		(void) http_response_send (response, http_receive);
+		(void) http_response_send (errors ? header_fields_too_large_error : response, http_receive);
 		http_response_delete (response);
 	}
 
