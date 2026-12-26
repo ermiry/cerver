@@ -34,6 +34,8 @@
 
 #include "cerver/threads/thread.h"
 
+#include "cerver/tls/internal.h"
+
 #include "cerver/utils/log.h"
 #include "cerver/utils/utils.h"
 
@@ -220,6 +222,12 @@ static void client_recycle (Client *client) {
 
 	dlist_reset (client->connections);
 
+	// after its connections: they count in it until their sockets are deleted
+	if (client->tls) {
+		client_tls_delete (client->tls);
+		client->tls = NULL;
+	}
+
 	if (freelist_push (&client_recycled, client)) {
 		client_destroy (client);
 	}
@@ -298,6 +306,8 @@ Client *client_new (void) {
 		client->recycle_next = NULL;
 
 		client->receive_resync = CLIENT_DEFAULT_RECEIVE_RESYNC;
+
+		client->tls = NULL;
 	}
 
 	return client;
@@ -665,13 +675,75 @@ void client_drop (Cerver *cerver, Client *client) {
 
 }
 
+// the connect () of the connection asks its client for the TLS,
+// it is set before the connection can be seen in the list
+// returns 0 on success, 1 on error
+static int client_connection_insert (Client *client, Connection *connection) {
+
+	Client *previous = __atomic_load_n (&connection->client, __ATOMIC_ACQUIRE);
+	__atomic_store_n (&connection->client, client, __ATOMIC_RELEASE);
+
+	// the threads of its connections go through the list with the lock
+	if (client->lock) (void) pthread_mutex_lock (client->lock);
+	const int retval = dlist_insert_at_end (client->connections, connection);
+	if (client->lock) (void) pthread_mutex_unlock (client->lock);
+
+	if (retval) __atomic_store_n (&connection->client, previous, __ATOMIC_RELEASE);
+
+	return retval;
+
+}
+
 // adds a new connection to the end of the client to the client's connection list
 // without adding it to any other structure
 // returns 0 on success, 1 on error
 u8 client_connection_add (Client *client, Connection *connection) {
 
-	return (client && connection) ?
-		(u8) dlist_insert_at_end (client->connections, connection) : 1;
+	return (client && connection) ? (u8) client_connection_insert (client, connection) : 1;
+
+}
+
+// a connection without a mutex never connected, and nobody ends it
+static bool client_connection_is_ending (Connection *connection) {
+
+	if (!connection->mutex) return false;
+
+	(void) pthread_mutex_lock (connection->mutex);
+	const bool ending = connection->ending;
+	(void) pthread_mutex_unlock (connection->mutex);
+
+	return ending;
+
+}
+
+// takes a connection out of the list of its client; from then on it belongs to who took it out
+// the thread that ends a connection deletes it, so one that is ending stays in the client
+// returns 0 on success, 1 when the client does not have it or it is ending
+static u8 client_connection_take_out (Client *client, Connection *connection) {
+
+	u8 retval = 1;
+
+	if (client->lock) (void) pthread_mutex_lock (client->lock);
+
+	// one that is not in the list can be a deleted one
+	// a thread of its cerver can take it out meanwhile, and then it is not of the caller
+	if (
+		client_connection_is_registered (client, connection)
+		&& !client_connection_is_ending (connection)
+		&& dlist_remove (client->connections, connection, client_connection_same)
+	) {
+		// another client can already have it
+		Client *owner = client;
+		(void) __atomic_compare_exchange_n (
+			&connection->client, &owner, (Client *) NULL, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE
+		);
+
+		retval = 0;
+	}
+
+	if (client->lock) (void) pthread_mutex_unlock (client->lock);
+
+	return retval;
 
 }
 
@@ -681,14 +753,7 @@ u8 client_connection_remove (
 	Client *client, Connection *connection
 ) {
 
-	u8 retval = 1;
-
-	if (client && connection)
-		retval = dlist_remove (
-			client->connections, connection, NULL
-		) ? 0 : 1;
-
-	return retval;
+	return (client && connection) ? client_connection_take_out (client, connection) : 1;
 
 }
 
@@ -1117,6 +1182,27 @@ u8 client_register_to_cerver (
 
 }
 
+// registers a client to the cerver without its poll: the maps of its connections and the clients of the cerver
+// for a client whose connection has TLS, that enters the poll as the last step of its registration
+// returns 0 on success, 1 on error
+u8 client_register_to_cerver_unpolled (
+	Cerver *cerver, Client *client
+) {
+
+	u8 retval = 1;
+
+	if (cerver && client) {
+		if (!client_register_connections_to_cerver (cerver, client)) {
+			client_register_to_cerver_internal (cerver, client);
+
+			retval = 0;
+		}
+	}
+
+	return retval;
+
+}
+
 // unregisters a client from a cerver -- removes it from cerver's structures
 Client *client_unregister_from_cerver (
 	Cerver *cerver, Client *client
@@ -1463,13 +1549,7 @@ int client_connection_register (
 	Client *client, Connection *connection
 ) {
 
-	int retval = 1;
-
-	if (client && connection) {
-		retval = dlist_insert_at_end (client->connections, connection);
-	}
-
-	return retval;
+	return (client && connection) ? client_connection_insert (client, connection) : 1;
 
 }
 
@@ -1479,15 +1559,7 @@ int client_connection_unregister (
 	Client *client, Connection *connection
 ) {
 
-	int retval = 1;
-
-	if (client && connection) {
-		if (dlist_remove (client->connections, connection, NULL)) {
-			retval = 0;
-		}
-	}
-
-	return retval;
+	return (client && connection) ? client_connection_take_out (client, connection) : 1;
 
 }
 

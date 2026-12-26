@@ -3,6 +3,38 @@
 The changes of each version that can break code, binaries or peers built with the version before it, the newest first.
 Unlike `CHANGELOG.md`, which only has the current version, every entry stays here.
 
+## 3.0b-28 (from 3.0b-27)
+
+TLS in the TCP cervers that are not web ones (L8b of the roadmap): `cerver_set_tls ()` and `cerver_listener_set_tls ()`
+work with the types CUSTOM and FILES, with the handlers POLL and THREADS, and with the connections on hold. A cerver
+without TLS does what it did. What changes for code of the 3.0b-27:
+
+- **What still does not serve TLS fails its start:** `cerver_start ()` returns 1, without listening, for a game cerver, a
+  load balancer, a cerver with admins, a web one without `CERVER_HANDLER_TYPE_EVENTS` and any other one with it.
+- **`packet_route_between_connections ()` returns 1 for a connection with TLS:** it moves the bytes of the fds with
+  `splice ()`, and the ones of a socket with TLS are records. Nothing is sent and nothing is read.
+- **With TLS, the first event of a connection runs in a thread of the thpool `tls`:** `CERVER_EVENT_CLIENT_CONNECTED`
+  without auth and `CERVER_EVENT_ON_HOLD_CONNECTED` with it, unless the event has its own thread. Two or more can run
+  at the same time, and one that is dropped after its trigger still runs once.
+- **With TLS, a custom receive reads with `socket_receive ()`** (new, public) and asks `socket_pending ()` (new,
+  public) before it waits for the fd: a `recv ()` on the fd gives records.
+- **`Cerver`, `CerverReceive`, `Connection`, `ReceiveHandle` and `Socket` grow:** cerver allocates them, but
+  code that reads their fields has to be compiled again. `Socket.tls` is NULL in the clear.
+- **`Client` grows** with `tls` at its end, and `client_set_tls ()` is new: every TCP connection of the client runs a
+  handshake after its `connect ()`, and nothing of it goes in the clear. It returns 1 for a client that already has
+  TLS and connections: in 2.x (`nightly`) it replaces the TLS of the next ones.
+- **`client_connection_register ()` and `client_connection_add ()` set the client of the connection**, as
+  `client_connection_create ()` does, and `client_connection_unregister ()` and `client_connection_remove ()` take it
+  out. `client_connect ()` refuses a TCP connection that is not of the client when the client or its owner has TLS, and
+  one that connected for a client with TLS never connects without it (`Connection.tls_required`).
+- **A connection that is taken out of its client belongs to who took it out** (`client_connection_unregister ()`,
+  `client_connection_remove ()`), or to who started it without a client that has it. The end of its thread only closes
+  it, and it is deleted with `connection_delete ()`, that waits for that thread. Both methods find it by its address,
+  and return 1 for one that is already ending: the client deletes it.
+- **The end of a connection does not wait for the events and the errors of the client that have their own thread**
+  (`create_thread`), as before: their action must not use the connection after it. `client_teardown ()` waits for them.
+- **`cerver_receive_internal ()`**, `CERVER_PRIVATE`, takes the `SocketReader` of the poll thread that calls it.
+
 ## 3.0b-27 (from 3.0b-26)
 
 The game cervers and the polls of their connections. The functions and their signatures are the same.

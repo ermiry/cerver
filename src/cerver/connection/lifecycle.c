@@ -34,6 +34,9 @@
 #include "cerver/threads/jobs.h"
 #include "cerver/threads/thread.h"
 
+#include "cerver/tls/internal.h"
+#include "cerver/tls/tls.h"
+
 #include "cerver/utils/log.h"
 #include "cerver/utils/utils.h"
 
@@ -144,7 +147,9 @@ u8 connection_init (Connection *connection) {
 // it is ending, or its client is being torn down
 static bool connection_connect_cancelled (const Connection *connection) {
 
-	return connection->ending || client_teardown_is_requested (connection->client);
+	// a connect () and a handshake ask it without the mutex of the connection
+	return __atomic_load_n (&connection->ending, __ATOMIC_ACQUIRE)
+		|| client_teardown_is_requested (__atomic_load_n (&connection->client, __ATOMIC_ACQUIRE));
 
 }
 
@@ -296,14 +301,85 @@ static void connection_connect_addresses (
 
 }
 
+// the TLS of the TCP connections of a client, with a reference, NULL in the clear
+static ClientTls *connection_client_tls_take (const Client *client, const Connection *connection) {
+
+	return (client && (connection->protocol == PROTOCOL_TCP)) ? client_tls_take (client) : NULL;
+
+}
+
+// a connection that needs TLS and that has no client to take it from never goes on in the clear
+static bool connection_connect_lacks_tls (const Client *client, const Connection *connection) {
+
+	const bool lacks = (connection->protocol == PROTOCOL_TCP)
+		&& !(client && __atomic_load_n (&client->tls, __ATOMIC_ACQUIRE))
+		&& __atomic_load_n (&connection->tls_required, __ATOMIC_ACQUIRE);
+
+	if (lacks) {
+		cerver_log_error (
+			"Connection %s does not connect - it needs TLS and it does not belong to a client that has it",
+			connection->name
+		);
+	}
+
+	return lacks;
+
+}
+
+// a client teardown stops the handshake, and so does the end of a connection that connects again
+static bool connection_connect_tls_cancelled (void *connection_ptr) {
+
+	return connection_connect_cancelled ((const Connection *) connection_ptr);
+
+}
+
+// a connect () with TLS: the socket gets its TLS while its fd is still not connected, so nothing leaves in the
+// clear: a send that already saw the socket without TLS fails with that fd, and it holds the write mutex, that the
+// change of the TLS takes, so it ends before the connect () starts
+// returns 0 on success, 1 on error
+static u8 connection_connect_address_tls (
+	Connection *connection, ClientTls *client_tls, const struct sockaddr_storage *address
+) {
+
+	u8 retval = client_tls_prepare (client_tls, connection->socket, connection->ip, connection->port);
+
+	if (!retval) retval = connection_connect_address (connection, address);
+
+	if (!retval) {
+		const TlsFailure failure = client_tls_handshake (
+			client_tls, connection->socket, connection_connect_tls_cancelled, connection
+		);
+
+		if (failure != TLS_FAILURE_NONE) {
+			// a handshake that was stopped is not an error
+			if (!connection_connect_cancelled (connection)) {
+				cerver_log_error (
+					"Connection %s TLS handshake failed - %s", connection->name, tls_failure_description (failure)
+				);
+			}
+
+			retval = 1;
+		}
+	}
+
+	return retval;
+
+}
+
 // one connect () to each resolved address in turn, the first one that connects
 // is kept as the address of the connection
 // a fresh socket is used for the first address if it has the same family,
 // every other attempt gets a new socket
 // returns 0 on success, 1 if none of them connected
-u8 connection_connect_round (Connection *connection, const bool fresh) {
+u8 connection_connect_round (const Client *client, Connection *connection, const bool fresh) {
 
 	u8 retval = 1;
+
+	if (connection_connect_lacks_tls (client, connection)) return retval;
+
+	// the application can replace it meanwhile, the round goes on with the one that it took
+	ClientTls *client_tls = connection_client_tls_take (client, connection);
+	if (client_tls) __atomic_store_n (&connection->tls_required, true, __ATOMIC_RELEASE);
 
 	NetworkAddresses addresses;
 	connection_connect_addresses (connection, &addresses);
@@ -318,14 +394,17 @@ u8 connection_connect_round (Connection *connection, const bool fresh) {
 		const bool same_family = (connection->address.ss_family == address->ss_family);
 
 		if ((reuse && same_family) || !connection_socket_replace (connection, address)) {
-			if (!connection_connect_address (connection, address)) {
-				connection->address = *address;
-				retval = 0;
-			}
+			retval = client_tls ?
+				connection_connect_address_tls (connection, client_tls, address) :
+				connection_connect_address (connection, address);
+
+			if (!retval) connection->address = *address;
 		}
 
 		reuse = false;
 	}
+
+	client_tls_delete (client_tls);
 
 	return retval;
 
@@ -333,13 +412,16 @@ u8 connection_connect_round (Connection *connection, const bool fresh) {
 
 // try to connect a client to the addresses of the cerver with exponential backoff
 // between each round, each wait can be interrupted by the end of the connection or a client teardown
-static u8 connection_try (Connection *connection) {
+static u8 connection_try (const Client *client, Connection *connection) {
+
+	// no wait gives it the TLS that it needs
+	if (connection_connect_lacks_tls (client, connection)) return 1;
 
 	// the first attempt is always done, a max sleep smaller than the first wait
 	// never attempted to connect
 	u32 numsec = CONNECTION_FIRST_RETRY_SECONDS;
 	bool fresh = true;
-	while (connection_connect_round (connection, fresh)) {
+	while (connection_connect_round (client, connection, fresh)) {
 		fresh = false;
 
 		if (numsec > connection->max_sleep) return 1;
@@ -377,7 +459,8 @@ int connection_connect (Connection *connection) {
 
 		connection_set_state (connection, CONNECTION_STATE_CONNECTING);
 
-		retval = connection_try (connection);
+		// read once: the application can take the connection out of its client meanwhile
+		retval = connection_try (__atomic_load_n (&connection->client, __ATOMIC_ACQUIRE), connection);
 
 		// a socket whose connect () failed can not be used again,
 		// the next connect starts with a new one

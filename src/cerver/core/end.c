@@ -39,6 +39,7 @@
 #include "cerver/handler/events.h"
 #include "cerver/handler/handler.h"
 #include "cerver/network/network.h"
+#include "cerver/network/socket.h"
 #include "cerver/network/udp.h"
 #include "cerver/packets/packets.h"
 
@@ -709,6 +710,24 @@ static void cerver_clean (Cerver *cerver) {
 
 }
 
+static void cerver_reader_end (SocketReader **reader) {
+
+	if (*reader) {
+		socket_reader_end (*reader);
+
+		free (*reader);
+		*reader = NULL;
+	}
+
+}
+
+void cerver_readers_end (Cerver *cerver) {
+
+	cerver_reader_end (&cerver->poll_reader);
+	cerver_reader_end (&cerver->on_hold_reader);
+
+}
+
 // releases the data that the connections use
 // only after the thpool was drained and destroyed
 static void cerver_clean_data (Cerver *cerver) {
@@ -758,6 +777,8 @@ static void cerver_clean_data (Cerver *cerver) {
 
 		// clean up cerver connected clients
 		cerver_destroy_clients (cerver);
+
+		cerver_readers_end (cerver);
 		#ifdef CERVER_DEBUG
 		cerver_log (LOG_TYPE_DEBUG, LOG_TYPE_CERVER, "Done cleaning up clients.");
 		#endif

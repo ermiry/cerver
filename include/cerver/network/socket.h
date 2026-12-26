@@ -51,6 +51,7 @@ extern "C" {
 #endif
 
 struct _Cerver;
+struct TlsBlocking;
 
 /**
  * @brief The socket of a connection, with its mutexes and its references.
@@ -90,10 +91,42 @@ struct _Socket {
 	/** @brief The next deleted socket that waits to be reused. */
 	struct _Socket *recycle_next;
 
+	/**
+	 * @brief The TLS of the socket, NULL when it is in the clear: its reads and its sends go through it, and it is
+	 * deleted with the socket.
+	 */
+	struct TlsBlocking *tls;
+
+	/**
+	 * @brief The next socket in the queue of a SocketReader, with its low bit set while this one is queued; NULL
+	 * when it is not. Read and written with `__atomic`.
+	 */
+	struct _Socket *reader_next;
+
 };
 
 /** @brief The socket of a connection, see struct _Socket. */
 typedef struct _Socket Socket;
+
+/**
+ * @brief The sockets with TLS that a poll thread must read without waiting for their fd: what a session already
+ * decrypted, or the records that it keeps, never make the fd ready again.
+ *
+ * Whoever leaves something to be read in a socket of the thread (its registration, a receive that ended at its
+ * limit) pushes it; the thread polls the eventfd after its own fds and reads the sockets that it takes.
+ */
+typedef struct SocketReader {
+
+	/** @brief Guards the queue. */
+	pthread_mutex_t mutex;
+	/** @brief The first socket of the queue, linked by Socket.reader_next; each one holds a reference. */
+	Socket *first;
+	/** @brief The last socket of the queue. */
+	Socket *last;
+	/** @brief The eventfd that wakes up the thread, -1 when it could not be made. */
+	int wake_fd;
+
+} SocketReader;
 
 /**
  * @brief Allocates (or reuses) a socket with one reference, without an fd and without its mutex pointers.
@@ -139,7 +172,9 @@ CERVER_PUBLIC Socket *socket_create (int fd);
 /**
  * @brief Closes the fd of the socket and sets it to -1, with the close mutex.
  *
- * It shuts the fd down first and waits for a send of another thread to end (the write mutex).
+ * It shuts the fd down first and waits for a send of another thread to end (the write mutex). A socket with TLS
+ * writes its close_notify before the shutdown, without waiting for the socket to take it, and its TLS lets go of
+ * the fd before it is closed.
  *
  * @param[in,out] socket the socket, it can be NULL
  * @return the result of close (), 0 if the socket was NULL or already closed
@@ -149,6 +184,9 @@ CERVER_PUBLIC int socket_close (Socket *socket);
 
 /**
  * @brief Closes the fd of the socket if it is open and sets the new one, with the close mutex.
+ *
+ * The TLS of the socket was the one of the fd that leaves: it is deleted, after a send of another thread ended,
+ * and the new fd starts in the clear.
  *
  * @param[in,out] socket the socket, it can be NULL
  * @param[in] fd the new fd, the socket owns it from now on
@@ -236,6 +274,10 @@ CERVER_PUBLIC bool socket_send_can_retry (
  * and with MSG_DONTWAIT, so the deadline is the limit of every send, also in a blocking socket. Several calls can
  * share the same deadline, so it limits a whole response.
  *
+ * In a socket with TLS the parts are encrypted and sent as records: the flags do not apply, the parts are not
+ * modified, and after a failure sent only counts the bytes whose records left whole and the connection can only
+ * be closed.
+ *
  * @param[in] socket the socket, it must not be NULL
  * @param[in,out] parts the parts, modified to skip what was sent
  * @param[in] n_parts the number of parts
@@ -322,6 +364,8 @@ CERVER_PUBLIC u8 socket_send_buffer (
  *
  * In a blocking socket, SO_SNDTIMEO is limited to the deadline while the file is sent and restored after it.
  *
+ * In a socket with TLS there is no sendfile (): the bytes of the file are read, encrypted and sent as records.
+ *
  * @param[in] socket the socket, it must not be NULL
  * @param[in] file_fd the file
  * @param[in,out] offset where the file is read from, moved by what was sent; NULL uses the current offset of the
@@ -379,6 +423,198 @@ CERVER_PUBLIC u8 socket_send_file (
  * @since 3.0b-10
  */
 CERVER_PRIVATE bool socket_end_on_send_timeout (Socket *socket, const int error);
+
+/**
+ * @brief Reads from the socket: recv () when it is in the clear, its plaintext when it has TLS.
+ *
+ * With TLS a read never waits without a deadline: without `MSG_DONTWAIT` it waits for the SO_RCVTIMEO of the fd,
+ * or for #CERVER_DEFAULT_SOCKET_RECEIVE_TIMEOUT seconds when it has none, counted once from the call: bytes that
+ * give no plaintext do not move it. Only `MSG_DONTWAIT` is taken of the flags.
+ *
+ * @param[in,out] socket the socket
+ * @param[out] buffer where the bytes are written
+ * @param[in] size the size of buffer, more than 0
+ * @param[in] flags the flags of recv ()
+ * @return the bytes; 0 when the peer ended; -1 with errno, as recv (): EAGAIN when nothing came in time
+ * @note With TLS and `MSG_DONTWAIT`, after EAGAIN the socket can still have records that were already received:
+ * socket_pending () tells it, and the fd does not. It is asked before the fd is waited for, also after EAGAIN.
+ * @threadsafety One thread reads a socket at a time: the one of its connection.
+ * @note A custom receive of a connection (connection_set_custom_receive ()) reads with it, so it also works when
+ * the connection has TLS. It reads as the thread of the connection: on a socket with TLS that a poll thread of a
+ * cerver reads, it gives EAGAIN and reads nothing.
+ * @since 3.0b-28
+ */
+CERVER_PUBLIC ssize_t socket_receive (Socket *socket, void *buffer, const size_t size, const int flags);
+
+/**
+ * @brief Returns whether a read would give something that the fd of the socket will not report: with TLS, early
+ * data, bytes that were already decrypted, records that wait or the end of the peer.
+ *
+ * @param[in,out] socket the socket
+ * @return true when the socket is worth a read before its fd is waited for; always false in the clear
+ * @threadsafety Safe from any thread that holds a reference to the socket, but not while its TLS is replaced
+ * (socket_tls_set (), socket_replace ()): only the thread that reads the socket does that.
+ * @since 3.0b-28
+ */
+CERVER_PUBLIC bool socket_pending (Socket *socket);
+
+/**
+ * @brief Reads the plaintext of a socket with TLS without waiting, from the poll thread that owns a reader.
+ *
+ * @param[in,out] socket the socket, with TLS
+ * @param[in] reader the reader of the thread that calls
+ * @param[out] buffer where the bytes are written
+ * @param[in] size the size of buffer, more than 0
+ * @return as socket_receive (); -1 with EAGAIN also when the socket has another reader now, and then nothing of
+ * it was read
+ * @note For the internal methods of cerver.
+ * @since 3.0b-28
+ */
+CERVER_PRIVATE ssize_t socket_receive_reader (
+	Socket *socket, const SocketReader *reader, void *buffer, const size_t size
+);
+
+/**
+ * @brief Reads from the socket as the thread that reads it now, whichever it is: what the handler of a packet
+ * uses to read what follows it (the rest of a file), as it runs in that thread. With TLS and in a poll thread,
+ * socket_receive () would read nothing.
+ *
+ * @param[in,out] socket the socket
+ * @param[out] buffer where the bytes are written
+ * @param[in] size the size of buffer, more than 0
+ * @param[in] flags the flags of recv (), as in socket_receive ()
+ * @return as socket_receive ()
+ * @warning Only from the thread that reads the socket.
+ * @note For the internal methods of cerver.
+ * @since 3.0b-28
+ */
+CERVER_PRIVATE ssize_t socket_receive_handler (Socket *socket, void *buffer, const size_t size, const int flags);
+
+/**
+ * @brief Sets the TLS of the socket and deletes the one that it had.
+ *
+ * @param[in,out] socket the socket
+ * @param[in] blocking the TLS, taken; NULL for none
+ * @warning Only the thread that reads the socket calls it, and no other thread reads it meanwhile: a send that
+ * is running ends first (the write mutex), a read does not. The same holds for socket_replace (), and while one
+ * of them runs no other thread calls socket_pending (), socket_reader_assign (), socket_reader_get () nor
+ * socket_reader_claim () on the socket.
+ * @note For the internal methods of cerver.
+ * @since 3.0b-28
+ */
+CERVER_PRIVATE void socket_tls_set (Socket *socket, struct TlsBlocking *blocking);
+
+/**
+ * @brief Makes the queue of a poll thread and its eventfd.
+ *
+ * @param[out] reader the reader
+ * @retval 0 it was made
+ * @retval 1 the eventfd failed
+ * @note For the internal methods of cerver.
+ * @since 3.0b-28
+ */
+CERVER_PRIVATE u8 socket_reader_init (SocketReader *reader);
+
+/**
+ * @brief Ends the queue: releases the sockets that still wait in it and closes its eventfd.
+ *
+ * @param[in,out] reader the reader
+ * @warning After its thread ended and nothing can push to it anymore.
+ * @note For the internal methods of cerver.
+ * @since 3.0b-28
+ */
+CERVER_PRIVATE void socket_reader_end (SocketReader *reader);
+
+/**
+ * @brief Wakes up the thread of the reader, so it polls its fds again.
+ *
+ * @param[in,out] reader the reader
+ * @threadsafety Safe from any thread.
+ * @note For the internal methods of cerver.
+ * @since 3.0b-28
+ */
+CERVER_PRIVATE void socket_reader_wake (SocketReader *reader);
+
+/**
+ * @brief Empties the eventfd of the reader, once its thread saw it ready.
+ *
+ * @param[in,out] reader the reader
+ * @note For the internal methods of cerver.
+ * @since 3.0b-28
+ */
+CERVER_PRIVATE void socket_reader_drain (SocketReader *reader);
+
+/**
+ * @brief Queues the socket for the thread of the reader, with a reference, and wakes it up; a socket that
+ * already waits in a queue is not queued again. It never fails.
+ *
+ * @param[in,out] reader the reader
+ * @param[in,out] socket the socket
+ * @threadsafety Safe from any thread.
+ * @note For the internal methods of cerver.
+ * @since 3.0b-28
+ */
+CERVER_PRIVATE void socket_reader_push (SocketReader *reader, Socket *socket);
+
+/**
+ * @brief Takes every socket that waits in the queue.
+ *
+ * @param[in,out] reader the reader
+ * @return the first one, to be walked with socket_reader_next (); NULL when the queue is empty
+ * @note For the internal methods of cerver.
+ * @since 3.0b-28
+ */
+CERVER_PRIVATE Socket *socket_reader_take (SocketReader *reader);
+
+/**
+ * @brief Takes a socket out of the list that socket_reader_take () gave: from then on it can be queued again.
+ *
+ * @param[in,out] socket a socket of the list, that keeps the reference of the queue: its caller releases it
+ * with socket_delete () once it read it
+ * @return the socket that follows, NULL after the last one
+ * @note For the internal methods of cerver.
+ * @since 3.0b-28
+ */
+CERVER_PRIVATE Socket *socket_reader_next (Socket *socket);
+
+/**
+ * @brief Makes the reader the one that reads a socket with TLS, and queues it there: what the socket already
+ * has is read by its new thread, and the one that read it before reads nothing more of it.
+ *
+ * @param[in,out] socket the socket, with TLS
+ * @param[in,out] reader the reader of the poll thread that reads it from now on; NULL for a thread of its own
+ * @threadsafety Safe from any thread that holds a reference to the socket, but not while its TLS is replaced,
+ * see socket_tls_set ().
+ * @note A socket that still waits in the queue of the reader that it had is not queued twice: the thread of that
+ * one passes it on when it takes it (socket_reader_claim ()).
+ * @note For the internal methods of cerver.
+ * @since 3.0b-28
+ */
+CERVER_PRIVATE void socket_reader_assign (Socket *socket, SocketReader *reader);
+
+/**
+ * @brief Returns the reader of a socket with TLS.
+ *
+ * @param[in,out] socket the socket
+ * @return its reader; NULL when a thread of its own reads it, or when it is in the clear
+ * @warning Not while the TLS of the socket is replaced, see socket_tls_set ().
+ * @note For the internal methods of cerver.
+ * @since 3.0b-28
+ */
+CERVER_PRIVATE SocketReader *socket_reader_get (Socket *socket);
+
+/**
+ * @brief Tells the thread of a reader whether a socket that it took of its queue is still its own to read; one
+ * that was given to another reader while it waited here is queued there.
+ *
+ * @param[in,out] reader the reader of the thread that calls
+ * @param[in,out] socket a socket that socket_reader_next () already took out of the list
+ * @return true when the thread reads the socket; false when it must not
+ * @warning Not while the TLS of the socket is replaced, see socket_tls_set ().
+ * @note For the internal methods of cerver.
+ * @since 3.0b-28
+ */
+CERVER_PRIVATE bool socket_reader_claim (SocketReader *reader, Socket *socket);
 
 /** @} */
 

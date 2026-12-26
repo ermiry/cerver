@@ -66,6 +66,9 @@
 #include "cerver/threads/jobs.h"
 #include "cerver/threads/thread.h"
 
+#include "cerver/auth/internal.h"
+#include "cerver/tls/internal.h"
+
 #include "cerver/utils/log.h"
 #include "cerver/utils/utils.h"
 
@@ -1629,6 +1632,8 @@ CerverReceive *cerver_receive_new (void) {
 
 		cr->lobby = NULL;
 
+		cr->handoff = false;
+
 		cr->recycle_next = NULL;
 	}
 
@@ -1872,6 +1877,8 @@ static inline void cerver_receive_success_receive_handle (
 
 	receive_handle->lobby = cr->lobby;
 
+	receive_handle->receive = cr;
+
 	receive_handle->buffer = packet_buffer;
 	receive_handle->buffer_size = packet_buffer_size;
 	receive_handle->received_size = received;
@@ -1961,21 +1968,75 @@ static inline bool cerver_receive_should_retry (const int error) {
 
 }
 
-void cerver_receive_internal (
-	CerverReceive *cr,
-	char *packet_buffer, const size_t packet_buffer_size
+// only with TLS: what the session of a socket already decrypted, or the records that it keeps, never make its fd
+// ready again, so its thread reads it again while it is still the one that reads it; a socket that would keep
+// its thread is queued instead, so the other fds are attended first
+// returns true when the socket is read once more
+static bool cerver_receive_pending (
+	const CerverReceive *cr, SocketReader *reader, unsigned int *rounds
 ) {
 
-	// a fd without its client or its connection (another thread removed them, or a rogue fd that the receive
-	// already closed) has no socket to read: the polls called it anyway, and it read from a NULL socket
-	if (!cr->socket) return;
+	bool pending = (cr->socket->sock_fd > -1)
+		&& socket_pending (cr->socket)
+		&& (socket_reader_get (cr->socket) == reader);
 
-	// only the polls receive here, and they never wait for data: the next poll () reports it
-	ssize_t rc = recv (
-		cr->socket->sock_fd,
-		packet_buffer, packet_buffer_size,
-		MSG_DONTWAIT
-	);
+	if (pending) {
+		*rounds += 1;
+
+		if (*rounds >= CERVER_RECEIVE_PENDING_ROUNDS) {
+			if (reader) socket_reader_push (reader, cr->socket);
+
+			pending = false;
+		}
+	}
+
+	return pending;
+
+}
+
+// only with TLS: what the buffer of the on hold thread had behind the auth packet of the connection, kept for the
+// thread that reads it now: it is handled as a buffer that was just read, before the socket is read, and whole:
+// a handler that takes what follows its packet (a file) finds all of it there, and reads the rest from the socket
+static void cerver_receive_carried (CerverReceive *cr) {
+
+	ReceiveHandle *receive_handle = &cr->connection->receive_handle;
+
+	char *carried = receive_handle->carried;
+	const size_t size = receive_handle->carried_size;
+
+	receive_handle->carried = NULL;
+	receive_handle->carried_size = 0;
+
+	// a packet of it can end the connection: nothing of it is used after
+	cerver_receive_success (cr, size, carried, size);
+
+	free (carried);
+
+}
+
+// only with TLS: a connection that authenticated is given to the thread that reads it from then on once the on
+// hold thread is done with the buffer where its auth packet came, and with its receive handle: what came behind
+// that packet was kept for its new thread, that also reads what its session still has; a connection that ended
+// meanwhile gives back the place that it had in the poll
+static void cerver_receive_handoff (CerverReceive *cr) {
+
+	cr->handoff = false;
+
+	if (cr->socket->sock_fd > -1) {
+		auth_connection_handoff (cr->cerver, cr->client, cr->connection);
+	}
+
+	else if (cr->cerver->handler_type == CERVER_HANDLER_TYPE_POLL) {
+		cerver_poll_release (cr->cerver);
+	}
+
+}
+
+// what a read of the socket of a receive gave: its bytes are handled, and a socket that ended or failed is removed
+static inline void cerver_receive_internal_handle (
+	CerverReceive *cr, const ssize_t rc,
+	char *packet_buffer, const size_t packet_buffer_size
+) {
 
 	switch (rc) {
 		case -1: {
@@ -2028,6 +2089,54 @@ void cerver_receive_internal (
 
 }
 
+void cerver_receive_internal (
+	CerverReceive *cr, SocketReader *reader,
+	char *packet_buffer, const size_t packet_buffer_size
+) {
+
+	// a fd without its client or its connection (another thread removed them, or a rogue fd that the receive
+	// already closed) has no socket to read: the polls called it anyway, and it read from a NULL socket
+	if (!cr->socket) return;
+
+	// the receive keeps its reference to the socket, and its TLS is deleted with it
+	const bool secure = cr->socket->tls != NULL;
+
+	// what the on hold thread left for this one comes before what the socket has; the receive only keeps the
+	// socket, so the connection is looked at while it is open
+	if (secure && (cr->socket->sock_fd > -1) && cr->connection->receive_handle.carried) {
+		cerver_receive_carried (cr);
+
+		if (cr->socket->sock_fd < 0) return;
+	}
+
+	unsigned int rounds = 0;
+	ssize_t rc = 0;
+	bool readable = false;
+
+	do {
+		// only the polls receive here, and they never wait for data: the next poll () reports it
+		rc = secure ?
+			socket_receive_reader (cr->socket, reader, packet_buffer, packet_buffer_size) :
+			recv (
+				cr->socket->sock_fd,
+				packet_buffer, packet_buffer_size,
+				MSG_DONTWAIT
+			);
+
+		// a read that only found records without plaintext gives EAGAIN, and the session can still have more of them
+		readable = (rc > 0) || ((rc < 0) && cerver_receive_should_retry (errno));
+
+		cerver_receive_internal_handle (cr, rc, packet_buffer, packet_buffer_size);
+
+		// the connection authenticated in this buffer: this thread read the last of it
+		if (secure && cr->handoff) {
+			cerver_receive_handoff (cr);
+			break;
+		}
+	} while (secure && readable && cerver_receive_pending (cr, reader, &rounds));
+
+}
+
 // packet buffer only gets deleted if cerver_receive_handle_buffer () is used
 static inline u8 cerver_receive_threads_actual (
 	CerverReceive *cr,
@@ -2036,7 +2145,11 @@ static inline u8 cerver_receive_threads_actual (
 
 	u8 retval = 1;
 	
-	ssize_t rc = recv (cr->socket->sock_fd, buffer, buffer_size, 0);
+	// with TLS the thread starts reading, so what came with the handshake is given by its first read
+	ssize_t rc = cr->socket->tls ?
+		socket_receive (cr->socket, buffer, buffer_size, 0) :
+		recv (cr->socket->sock_fd, buffer, buffer_size, 0);
+
 	switch (rc) {
 		case -1: {
 			if (cerver_receive_should_retry (errno)) {
@@ -2135,6 +2248,12 @@ static void *cerver_receive_threads (void *cerver_receive_ptr) {
 	}
 
 	else if (buffer) {
+		// with TLS, what the on hold thread left for this one comes before what the socket has; the receive only
+		// keeps the socket, and its connection can be gone when the thread starts: it is looked at while it is open
+		if (cr->socket->tls && (cr->socket->sock_fd > -1) && cr->connection->receive_handle.carried) {
+			cerver_receive_carried (cr);
+		}
+
 		while (
 			(cr->socket->sock_fd > -1)
 			&& cerver_is_running (cr->cerver)
@@ -2436,6 +2555,52 @@ u8 cerver_register_new_connection_normal_default_select_handler (
 
 }
 
+// with TLS the fd of the connection enters the main poll as the last step: its thread can read what the session
+// already has as soon as it is there, so by then the client is in the maps, it got the info of the cerver and
+// its event ran; the place in the poll is taken before, so a cerver that is full rejects before them, as always
+static u8 cerver_register_new_connection_normal_default_secure (
+	Cerver *cerver, Client *client, Connection *connection
+) {
+
+	u8 retval = 1;
+
+	const bool polled = (cerver->handler_type == CERVER_HANDLER_TYPE_POLL);
+
+	if (polled && cerver_poll_reserve (cerver)) {
+		(void) client_connection_remove (client, connection);
+		client_delete (client);
+	}
+
+	else if (!client_register_to_cerver_unpolled (cerver, client)) {
+		connection_set_active (connection, true);
+
+		(void) cerver_info_send_info_packet (cerver, client, connection);
+
+		cerver_event_trigger (
+			CERVER_EVENT_CLIENT_CONNECTED,
+			cerver,
+			client, connection
+		);
+
+		// from here the thread of the connection can delete it
+		retval = polled ?
+			cerver_poll_register_connection_reserved (cerver, connection) :
+			cerver_register_new_connection_normal_default_select_handler (cerver, client, connection);
+
+		if (retval) cerver_new_connection_release (cerver, client, connection);
+	}
+
+	else {
+		if (polled) cerver_poll_release (cerver);
+
+		(void) client_connection_remove (client, connection);
+		client_delete (client);
+	}
+
+	return retval;
+
+}
+
 static u8 cerver_register_new_connection_normal_default (
 	Cerver *cerver, Connection *connection
 ) {
@@ -2446,7 +2611,13 @@ static u8 cerver_register_new_connection_normal_default (
 	if (client) {
 		(void) connection_register_to_client (client, connection);
 
-		if (!client_register_to_cerver (cerver, client)) {
+		if (connection->socket->tls) {
+			retval = cerver_register_new_connection_normal_default_secure (
+				cerver, client, connection
+			);
+		}
+
+		else if (!client_register_to_cerver (cerver, client)) {
 			connection_set_active (connection, true);
 
 			(void) cerver_info_send_info_packet (cerver, client, connection);
@@ -2505,6 +2676,33 @@ static inline u8 cerver_register_new_connection_select (
 
 }
 
+// what follows the accept of a connection, after its handshake when it has TLS
+void cerver_register_new_connection_ready (
+	Cerver *cerver, Connection *connection
+) {
+
+	if (!cerver_register_new_connection_select (cerver, connection)) {
+		#ifdef CERVER_DEBUG
+		cerver_log (
+			LOG_TYPE_SUCCESS, LOG_TYPE_CERVER,
+			"New connection to cerver %s!", cerver->info->name
+		);
+		#endif
+	}
+
+	// internal server error - failed to handle the new connection
+	else {
+		cerver_log_error (
+			"cerver_register_new_connection () "
+			"- internal error - dropping sock fd <%d> connection...",
+			connection->socket->sock_fd
+		);
+
+		connection_drop (cerver, connection);
+	}
+
+}
+
 static void cerver_register_new_connection (
 	Cerver *cerver, const u32 listener_id,
 	const i32 new_fd, const struct sockaddr_storage *client_address
@@ -2534,24 +2732,17 @@ static void cerver_register_new_connection (
 
 		connection_set_active (connection, true);
 
-		if (!cerver_register_new_connection_select (cerver, connection)) {
-			#ifdef CERVER_DEBUG
-			cerver_log (
-				LOG_TYPE_SUCCESS, LOG_TYPE_CERVER,
-				"New connection to cerver %s!", cerver->info->name
-			);
-			#endif
+		// with TLS the connection is registered once its handshake ends, by a thread of the thpool of the
+		// registrations: the accept never waits for a peer; a listener can have its own TLS in a cerver without
+		// one, so the TLS of the cerver does not decide it
+		if (cerver_connection_tls (cerver, connection)) {
+			if (tls_handshakes_dispatch (cerver, connection)) {
+				connection_drop (cerver, connection);
+			}
 		}
 
-		// internal server error - failed to handle the new connection
 		else {
-			cerver_log_error (
-				"cerver_register_new_connection () "
-				"- internal error - dropping sock fd <%d> connection...",
-				connection->socket->sock_fd
-			);
-
-			connection_drop (cerver, connection);
+			cerver_register_new_connection_ready (cerver, connection);
 		}
 	}
 
@@ -2830,6 +3021,9 @@ u8 cerver_handler_register_connection (
 			case CERVER_HANDLER_TYPE_THREADS: {
 				if (cerver->type == CERVER_TYPE_GAME) (void) lobby_connection_added (cerver, client, connection);
 
+				// a socket with TLS that a poll thread read until now is read by its own thread
+				if (connection->socket->tls) socket_reader_assign (connection->socket, NULL);
+
 				retval = cerver_register_new_connection_normal_default_select_handler_threads (
 					cerver, client, connection
 				);
@@ -2978,7 +3172,10 @@ static bool cerver_poll_reached_max (Cerver *cerver) {
 
 	if (
 		cerver->poll_max_connections
-		&& (CERVER_STATS_GET (cerver->stats->current_active_client_connections) >= cerver->poll_max_connections)
+		&& (
+			(CERVER_STATS_GET (cerver->stats->current_active_client_connections) + cerver->poll_reserved_connections)
+			>= cerver->poll_max_connections
+		)
 	) {
 		CERVER_STATS_ADD (cerver->stats->total_rejected_connections, 1);
 
@@ -2991,6 +3188,18 @@ static bool cerver_poll_reached_max (Cerver *cerver) {
 	}
 
 	return reached;
+
+}
+
+// a socket with TLS is given to the thread of the main poll with its fd already in the array and with the poll
+// lock: the thread reads what the session already has, and nothing removes the fd before the lock is released
+static inline void cerver_poll_register_connection_reader (
+	Cerver *cerver, Connection *connection
+) {
+
+	if (connection->socket->tls) {
+		socket_reader_assign (connection->socket, cerver->poll_reader);
+	}
 
 }
 
@@ -3040,6 +3249,8 @@ static u8 cerver_poll_add_connection (
 			}
 		}
 
+		if (!retval) cerver_poll_register_connection_reader (cerver, connection);
+
 		pthread_mutex_unlock (cerver->poll_lock);
 	}
 
@@ -3059,6 +3270,64 @@ u8 cerver_poll_register_connection (Cerver *cerver, Connection *connection) {
 u8 cerver_poll_return_connection (Cerver *cerver, Connection *connection) {
 
 	return cerver_poll_add_connection (cerver, connection, false);
+
+}
+
+u8 cerver_poll_reserve (Cerver *cerver) {
+
+	(void) pthread_mutex_lock (cerver->poll_lock);
+
+	const u8 retval = (u8) cerver_poll_reached_max (cerver);
+	if (!retval) cerver->poll_reserved_connections += 1;
+
+	(void) pthread_mutex_unlock (cerver->poll_lock);
+
+	return retval;
+
+}
+
+void cerver_poll_release (Cerver *cerver) {
+
+	(void) pthread_mutex_lock (cerver->poll_lock);
+
+	if (cerver->poll_reserved_connections) cerver->poll_reserved_connections -= 1;
+
+	(void) pthread_mutex_unlock (cerver->poll_lock);
+
+}
+
+u8 cerver_poll_register_connection_reserved (
+	Cerver *cerver, Connection *connection
+) {
+
+	u8 retval = 1;
+
+	(void) pthread_mutex_lock (cerver->poll_lock);
+
+	// its place stops being a reserved one and becomes an active one, or is given back
+	if (cerver->poll_reserved_connections) cerver->poll_reserved_connections -= 1;
+
+	// a socket that was closed meanwhile has no fd to poll, and would take a place that nothing gives back
+	if (connection->socket->sock_fd > -1) {
+		retval = cerver_poll_register_connection_internal (cerver, connection);
+		if (retval && !cerver_realloc_main_poll_fds (cerver)) {
+			retval = cerver_poll_register_connection_internal (cerver, connection);
+		}
+	}
+
+	if (!retval) cerver_poll_register_connection_reader (cerver, connection);
+
+	else if (connection->socket->sock_fd > -1) {
+		cerver_log (
+			LOG_TYPE_ERROR, LOG_TYPE_NONE,
+			"Failed to realloc cerver %s main poll fds!",
+			cerver->info->name
+		);
+	}
+
+	(void) pthread_mutex_unlock (cerver->poll_lock);
+
+	return retval;
 
 }
 
@@ -3149,7 +3418,7 @@ static inline void cerver_poll_receive (
 	// the data that arrived is read first, even if the connection was also closed
 	if (revents & POLLIN) {
 		cerver_receive_internal (
-			cr,
+			cr, cerver->poll_reader,
 			packet_buffer, cerver->receive_buffer_size
 		);
 	}
@@ -3222,18 +3491,75 @@ static inline void cerver_poll_handle_actual_receive (
 
 }
 
+// a socket with TLS that was left for the thread of the main poll: it is read only when the thread still reads
+// it and when it is the socket of the connection that the maps have for its fd, as another connection can have
+// that fd by now; a fd that the maps do not know is never closed from here
+static void cerver_poll_handle_reader_socket (
+	Cerver *cerver, SocketReader *reader, Socket *socket, char *packet_buffer
+) {
+
+	const i32 sock_fd = socket->sock_fd;
+
+	if (socket_reader_claim (reader, socket) && (sock_fd > -1)) {
+		Client *client = client_get_with_sock_fd (cerver, sock_fd);
+		Connection *connection = client ?
+			connection_get_with_sock_fd_from_client (client, sock_fd) : NULL;
+
+		if (connection && (connection->socket == socket)) {
+			CerverReceive *cr = cerver_receive_create_full (
+				RECEIVE_TYPE_NORMAL, cerver, client, connection
+			);
+
+			if (cr) {
+				cerver_receive_internal (
+					cr, reader,
+					packet_buffer, cerver->receive_buffer_size
+				);
+
+				cerver_receive_delete (cr);
+			}
+		}
+	}
+
+}
+
+// the eventfd of the queue of the main poll woke its thread up: every socket that waits there is read without
+// waiting for its fd, and the reference that the queue held is released
+static void cerver_poll_handle_reader (
+	Cerver *cerver, SocketReader *reader, char *packet_buffer
+) {
+
+	socket_reader_drain (reader);
+
+	Socket *socket = socket_reader_take (reader);
+	while (socket) {
+		Socket *next = socket_reader_next (socket);
+
+		cerver_poll_handle_reader_socket (cerver, reader, socket, packet_buffer);
+
+		socket_delete (socket);
+
+		socket = next;
+	}
+
+}
+
 // the poll thread polls its own copy of the registered fds,
 // because other threads register connections (and realloc the array) while it polls
+// with a queue of sockets with TLS, its eventfd is polled right after the last used one, and the copy has a place
+// more than the array of the cerver for it
 // returns the copy, that grows with the registered fds, or NULL on error
 static struct pollfd *cerver_poll_copy_fds (
 	Cerver *cerver, struct pollfd *polled_fds, u32 *polled_size, u32 *n_fds
 ) {
 
+	const u32 readers = cerver->poll_reader ? 1 : 0;
+
 	(void) pthread_mutex_lock (cerver->poll_lock);
 
 	if (cerver->max_n_fds > *polled_size) {
 		struct pollfd *bigger = (struct pollfd *) realloc (
-			polled_fds, sizeof (struct pollfd) * cerver->max_n_fds
+			polled_fds, sizeof (struct pollfd) * (cerver->max_n_fds + readers)
 		);
 
 		if (bigger) {
@@ -3251,6 +3577,12 @@ static struct pollfd *cerver_poll_copy_fds (
 	if (polled_fds) (void) memcpy (polled_fds, cerver->fds, sizeof (struct pollfd) * count);
 
 	*n_fds = count;
+
+	if (readers && polled_fds) {
+		polled_fds[count].fd = cerver->poll_reader->wake_fd;
+		polled_fds[count].events = POLLIN;
+		polled_fds[count].revents = 0;
+	}
 
 	(void) pthread_mutex_unlock (cerver->poll_lock);
 
@@ -3360,9 +3692,12 @@ u8 cerver_poll (Cerver *cerver) {
 			while (cerver_is_running (cerver)) {
 				polled_fds = cerver_poll_copy_fds (cerver, polled_fds, &polled_size, &n_fds);
 
+				// the eventfd of the sockets with TLS, the last of the copy: only in a cerver with TLS
+				const u32 readers = (cerver->poll_reader && polled_fds) ? 1 : 0;
+
 				poll_retval = poll (
 					polled_fds,
-					n_fds,
+					n_fds + readers,
 					cerver->poll_timeout
 				);
 
@@ -3382,6 +3717,10 @@ u8 cerver_poll (Cerver *cerver) {
 
 					default: {
 						cerver_poll_handle (cerver, packet_buffer, polled_fds, n_fds);
+
+						if (readers && polled_fds[n_fds].revents) {
+							cerver_poll_handle_reader (cerver, cerver->poll_reader, packet_buffer);
+						}
 					} break;
 				}
 			}

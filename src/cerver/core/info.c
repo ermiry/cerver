@@ -129,7 +129,25 @@ u8 cerver_info_send_info_packet (
 
 	u8 retval = 1;
 
-	if (cerver && connection) {
+	// with TLS two threads register connections at once: the packet, that every connection shares, is sent with
+	// its destination and never written
+	if (cerver && connection && connection->socket->tls) {
+		retval = packet_send_to (
+			cerver->info->cerver_info_packet,
+			NULL, false,
+			cerver, client, connection, NULL
+		);
+
+		if (retval) {
+			cerver_log (
+				LOG_TYPE_ERROR, LOG_TYPE_PACKET,
+				"Failed to send cerver %s info packet!",
+				cerver->info->name
+			);
+		}
+	}
+
+	else if (cerver && connection) {
 		packet_set_network_values (
 			cerver->info->cerver_info_packet,
 			cerver,

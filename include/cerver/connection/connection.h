@@ -345,6 +345,19 @@ struct _Connection {
 	 * Protected by the lock of the game cerver.
 	 */
 	bool leaving;
+
+	/**
+	 * @brief The connection was deleted from its update thread, that does it when it ends, also when it was taken out
+	 * of its client; protected by #mutex.
+	 */
+	bool delete_deferred;
+
+	/**
+	 * @brief The connection connects with TLS or it does not connect: set with __atomic by its first connect () for a
+	 * client with TLS, and never cleared. Without a client to take the TLS from, its connect () fails.
+	 */
+	bool tls_required;
+
 	/** @brief The seconds between two reconnection attempts. */
 	unsigned int reconnect_wait_time;
 	/** @brief The attempts since the connection was lost. */
@@ -397,7 +410,14 @@ CERVER_PUBLIC Connection *connection_new (void);
  *
  * The connection is kept to be reused, up to #CONNECTION_RECYCLE_LIMIT.
  *
- * @param[in] connection_ptr the connection, it can be NULL
+ * It is the way to delete a connection that was taken out of its client with client_connection_remove () or
+ * client_connection_unregister (). When the thread that receives from it is still running, it is woken up, it does
+ * not connect again, and the call waits for it; from that thread (a handler, or an event without its own thread) the
+ * call returns at once and the thread deletes the connection when it ends, after its close event; from any other one
+ * there is no close event. It does not wait for a connect () that another thread is running, nor for the events with
+ * their own thread. A connection that its client has is ended with client_connection_end ().
+ *
+ * @param[in] connection_ptr the connection, it can be NULL, it must not be used after the call
  */
 CERVER_PUBLIC void connection_delete (void *connection_ptr);
 
@@ -544,6 +564,7 @@ CERVER_EXPORT void connection_set_receive (
  *
  * @param[in,out] connection the connection
  * @param[in] flags the flags, the default is #CONNECTION_DEFAULT_RECEIVE_FLAGS
+ * @note With TLS only `MSG_DONTWAIT` is taken of them.
  */
 CERVER_EXPORT void connection_set_receive_flags (
 	Connection *connection, int flags
@@ -632,6 +653,8 @@ typedef struct ConnectionCustomReceiveData {
  * @param[in] custom_receive the method, it returns 0 on success and 1 on error; NULL to use the cerver packets
  * @param[in] args the arguments of the method
  * @param[in] args_delete releases the arguments when the connection is deleted, NULL to keep them
+ * @note The method reads with socket_receive (), that also works when the connection has TLS: a recv () on its fd
+ * would take the records.
  */
 CERVER_PUBLIC void connection_set_custom_receive (
 	Connection *connection,

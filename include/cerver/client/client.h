@@ -78,6 +78,7 @@ extern "C" {
 
 struct _Cerver;
 struct _Client;
+struct _ClientTls;
 struct _Connection;
 struct _Packet;
 struct _PacketsPerType;
@@ -378,6 +379,12 @@ struct _Client {
 	 */
 	bool receive_resync;
 
+	/**
+	 * @brief The TLS of the TCP connections of the client, NULL without it (see client_set_tls ()).
+	 * @since 3.0b-28
+	 */
+	struct _ClientTls *tls;
+
 };
 
 /** @brief A client, see struct _Client. */
@@ -397,6 +404,9 @@ CERVER_PUBLIC Client *client_new (void);
  * its paths.
  *
  * The client is kept to be reused, up to #CLIENT_RECYCLE_LIMIT.
+ *
+ * It does not wait for the threads of the client, nor for the ones of the connections that were taken out of it: a
+ * client whose connections were started is ended with client_teardown ().
  *
  * @param[in] ptr the client, it can be NULL
  */
@@ -614,6 +624,9 @@ CERVER_EXPORT void client_drop (
  * @param[in] connection the connection
  * @retval 0 the connection was added
  * @retval 1 a NULL argument or it could not be added
+ * @note The connection takes the TLS of the client in its next connect (): one that is already connected stays as
+ * it is.
+ * @warning A connection whose thread runs must not be moved to another client: its thread keeps using the first one.
  */
 CERVER_EXPORT u8 client_connection_add (
 	Client *client, struct _Connection *connection
@@ -622,10 +635,17 @@ CERVER_EXPORT u8 client_connection_add (
 /**
  * @brief Removes the connection from the client, without deleting it.
  *
+ * From then on the connection belongs to the caller, that deletes it with connection_delete (). When it was started,
+ * its thread still receives from it until its end, that only closes it, or until the client stops, that leaves it
+ * open. The client has to outlive that thread: client_teardown () waits for it, but it does not wake it up, so it can
+ * take the time of connection_set_update_timeout () (0 waits without an end for a cerver that sends nothing) or of
+ * connection_set_attempt_reconnect ().
+ *
  * @param[in,out] client the client
  * @param[in] connection the connection
  * @retval 0 the connection was removed
- * @retval 1 a NULL argument or the client does not have it
+ * @retval 1 a NULL argument, the client does not have it, or it is ending, and the client deletes it
+ * @note A connection that connected for a client with TLS never connects without it: see client_set_tls ().
  */
 CERVER_EXPORT u8 client_connection_remove (
 	Client *client, struct _Connection *connection
@@ -740,6 +760,21 @@ CERVER_PRIVATE u8 client_register_to_cerver (
 );
 
 /**
+ * @brief Registers a client to the cerver without its poll: its connections and its clients. For a client whose
+ * connection has TLS, that enters the poll as the last step of its registration, once the client got what the
+ * cerver sends first and its events ran.
+ *
+ * @param[in,out] cerver the cerver
+ * @param[in] client the client
+ * @retval 0 the client was registered
+ * @retval 1 on error, the client is not registered and the caller releases it with its connections
+ * @note For the internal methods of cerver.
+ */
+CERVER_PRIVATE u8 client_register_to_cerver_unpolled (
+	struct _Cerver *cerver, Client *client
+);
+
+/**
  * @brief Unregisters a client from a cerver: its connections from the map and the poll, and the client from the
  * clients.
  *
@@ -839,11 +874,13 @@ CERVER_PUBLIC bool client_is_running (const Client *client);
 CERVER_PRIVATE bool client_teardown_is_requested (const Client *client);
 
 /**
- * @brief Completes the end of a connection that its update thread owns, called by the update thread when its
- * receive loop has ended.
+ * @brief Ends the use of a connection by its update thread, called by it when its receive loop has ended: it wakes
+ * up the thread that waits for it, and completes an end that it owns.
+ *
+ * It deletes a connection that the client still has, and only closes one that was taken out of it.
  *
  * @param[in,out] client the client
- * @param[in] connection the connection, deleted by the call
+ * @param[in] connection the connection, it must not be used after the call
  * @note For the internal methods of cerver.
  */
 CERVER_PRIVATE void client_connection_end_deferred (
@@ -893,6 +930,7 @@ CERVER_EXPORT struct _Connection *client_connection_create (
  * @param[in] connection the connection
  * @retval 0 the connection was registered
  * @retval 1 a NULL argument or it could not be added
+ * @note As with client_connection_add (), the connection takes the TLS of the client in its next connect ().
  */
 CERVER_EXPORT int client_connection_register (
 	Client *client, struct _Connection *connection
@@ -901,10 +939,17 @@ CERVER_EXPORT int client_connection_register (
 /**
  * @brief Unregisters a connection from the client, without deleting it.
  *
+ * From then on the connection belongs to the caller, that deletes it with connection_delete (). When it was started,
+ * its thread still receives from it until its end, that only closes it, or until the client stops, that leaves it
+ * open. The client has to outlive that thread: client_teardown () waits for it, but it does not wake it up, so it can
+ * take the time of connection_set_update_timeout () (0 waits without an end for a cerver that sends nothing) or of
+ * connection_set_attempt_reconnect ().
+ *
  * @param[in,out] client the client
  * @param[in] connection the connection
  * @retval 0 the connection was unregistered
- * @retval 1 a NULL argument or the connection does not belong to the client
+ * @retval 1 a NULL argument, the client does not have it, or it is ending, and the client deletes it
+ * @note A connection that connected for a client with TLS never connects without it: see client_set_tls ().
  */
 CERVER_EXPORT int client_connection_unregister (
 	Client *client, struct _Connection *connection

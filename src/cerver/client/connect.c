@@ -99,6 +99,33 @@ void client_connect_datagram (Client *client, Connection *connection) {
 
 }
 
+// a TCP connection takes its TLS from the client that it belongs to: it is refused with another client when one of
+// them has TLS. One of a client with TLS that is taken out of it from now on fails, it never goes on in the clear
+static bool client_connect_is_refused (const Client *client, Connection *connection) {
+
+	if (connection->protocol != PROTOCOL_TCP) return false;
+
+	const Client *owner = __atomic_load_n (&connection->client, __ATOMIC_ACQUIRE);
+
+	const bool secure = __atomic_load_n (&client->tls, __ATOMIC_ACQUIRE) != NULL;
+	const bool owner_secure = owner && __atomic_load_n (&owner->tls, __ATOMIC_ACQUIRE);
+
+	const bool refused = (owner != client) && (secure || owner_secure);
+	if (refused) {
+		cerver_log_error (
+			"client_connect () - connection %s does not belong to client %s, and one with TLS only connects its own",
+			connection->name, client->name
+		);
+	}
+
+	else if (secure) {
+		__atomic_store_n (&connection->tls_required, true, __ATOMIC_RELEASE);
+	}
+
+	return refused;
+
+}
+
 // connects a client to the host with the specified values in the connection
 // it can be a cerver or not
 // this is a blocking method, as it will wait until the connection has been successfull or a timeout
@@ -111,7 +138,7 @@ unsigned int client_connect (
 	unsigned int retval = 1;
 
 	if (client && connection) {
-		if (!connection_connect (connection)) {
+		if (!client_connect_is_refused (client, connection) && !connection_connect (connection)) {
 			connection_set_active (connection, true);
 			(void) time (&connection->connected_timestamp);
 
@@ -516,27 +543,19 @@ bool client_is_running (const Client *client) {
 }
 
 // the connections are removed by their address, the comparator of the list uses their fd
-static int client_connection_same (const void *a, const void *b) {
+int client_connection_same (const void *a, const void *b) {
 
 	return (a == b) ? 0 : 1;
 
 }
 
 // returns true if the connection is in the client's list, the client's lock must be held
-static bool client_connection_is_registered (
+bool client_connection_is_registered (
 	const Client *client, const Connection *connection
 ) {
 
-	bool registered = false;
-
-	for (ListElement *le = dlist_start (client->connections); le; le = le->next) {
-		if (le->data == connection) {
-			registered = true;
-			break;
-		}
-	}
-
-	return registered;
+	// with the mutex of the list: a cerver takes the connections of its clients out of it without the client's lock
+	return dlist_search (client->connections, connection, client_connection_same) != NULL;
 
 }
 
@@ -620,7 +639,7 @@ static ClientConnectionEnd client_connection_claim_end (
 	ClientConnectionEnd end = CLIENT_CONNECTION_END_OTHER;
 
 	if (!connection->ending) {
-		connection->ending = true;
+		__atomic_store_n (&connection->ending, true, __ATOMIC_RELEASE);
 		connection->end_deferred = deferred;
 		end = CLIENT_CONNECTION_END_OWNER;
 
@@ -779,12 +798,63 @@ int client_connection_end (Client *client, Connection *connection) {
 
 }
 
-// completes the end of a connection that its update thread owns,
-// called by the update thread when its receive loop has ended
+// a connection that ended after it was taken out of its client belongs to the application:
+// it is closed, and its thread does not use it after updating, that connection_delete () waits for
+static void client_connection_release (Client *client, Connection *connection) {
+
+	// one that was connecting again already triggered its close event
+	if (connection_is_active (connection)) (void) client_connection_stop (client, connection);
+
+	connection_stop_send (connection);
+	(void) socket_close (connection->socket);
+	connection_set_state (connection, CONNECTION_STATE_DISCONNECTED);
+
+	(void) pthread_mutex_lock (connection->mutex);
+
+	// the application deleted it from this thread
+	const bool deleted = connection->delete_deferred;
+
+	// another client can have it now, and a thread that ends it there can have taken the end
+	if (connection->end_deferred) {
+		__atomic_store_n (&connection->ending, false, __ATOMIC_RELEASE);
+		connection->end_deferred = false;
+	}
+
+	connection->updating = false;
+
+	(void) pthread_cond_broadcast (connection->cond);
+	(void) pthread_mutex_unlock (connection->mutex);
+
+	if (deleted) connection_delete (connection);
+
+}
+
+// the receive loop of the update thread has ended: the thread that waits for it is woken up,
+// and a deferred end (the cerver closed the connection) is completed here
+// a connection that is ending is not taken out of its client, so who deletes it is decided only once
 void client_connection_end_deferred (Client *client, Connection *connection) {
 
 	if (client && connection) {
-		client_connection_destroy (client, connection, true);
+		if (client->lock) (void) pthread_mutex_lock (client->lock);
+		(void) pthread_mutex_lock (connection->mutex);
+
+		const bool deferred = connection->end_deferred;
+		const bool taken_out = !client_connection_is_registered (client, connection);
+
+		// any other thread that ends the connection waits for updating,
+		// so it must not be used after it, unless this thread owns its end
+		if (!deferred || !taken_out) {
+			connection->updating = false;
+			(void) pthread_cond_broadcast (connection->cond);
+		}
+
+		(void) pthread_mutex_unlock (connection->mutex);
+		if (client->lock) (void) pthread_mutex_unlock (client->lock);
+
+		if (deferred) {
+			if (taken_out) client_connection_release (client, connection);
+			else client_connection_destroy (client, connection, true);
+		}
 	}
 
 }

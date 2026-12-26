@@ -1,26 +1,27 @@
 ## Core
-- Taking the player of a rejected connection out of the lobby
-- Polling only the main places of a cerver up to the last used
-- Giving a place to the connections that return from a lobby
-
-## Game
-- Denying another player to the clients that are being ended
-- Keeping the player when one of its connections is rejected
-- Polling only the connections of the players in their lobbies
-- Ending the lobbies that can no longer receive from players
-- Documenting the lock of the game data in packet handlers
+- Added the TLS settings of each client with its own context
+- Added the TLS sessions of sockets with blocking methods
+- Sending and receiving the data of each socket with its TLS
+- Keeping the bytes received after an authentication packet
+- Connecting the TCP clients to the cervers that require TLS
+- Reading the packets of each client through its own socket
+- Denying the routes of packets when a connection has TLS
+- Writing the received files of TLS connections as decrypted
+- Sending the info packet to each connection that uses TLS
+- Reading again the sockets that have data in their sessions
+- Running the handshakes of each cerver in its own threads
+- Moving the authenticated TLS connections to their thread
+- Documenting the events that can outlive their connections
+- Waiting for the threads of the connections that are deleted
 
 ## Tests
-- Added the test of a player whose connection was rejected
-- Added the tests of the clients that join lobbies as they end
-- Added the tests of players that have a rejected connection
-- Added the tests of the max connections with some lobbies
-- Added the tests of polls that have places for many players
-- Added the test of a lobby that ends when its poll has failed
-- Running the server tests that fork before the other threads
-- Running the compressed tests of Autobahn in their wstest
-- Setting the address of the tests in the HTTP/2 test servers
-- Giving the long fuzzing jobs the time to run both backends
+- Added the unit tests of all the TLS sessions of the sockets
+- Added more tests of all the cervers that can start with TLS
+- Added the tests of the cervers that serve TLS in their polls
+- Added the tests of the TCP clients that connect using TLS
+- Added the faults tests of TLS sessions of blocking sockets
+- Added more tests of connections taken out of their clients
 
 ## General
-- Added the changes of this 3.0b-27 to the incompatibilities
+- Updated the roadmap and the CLAUDE.md to the 3.0b-28
+- Added the changes of this 3.0b-28 to the incompatibilities

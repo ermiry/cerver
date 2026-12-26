@@ -415,6 +415,13 @@ u8 on_hold_poll_register_connection (
 			);
 			#endif
 
+			// a socket with TLS is given to the thread of the on hold poll with its fd already in the array and
+			// with the lock: the thread reads what the session already has, and nothing removes the fd before the
+			// lock is released
+			if (connection->socket->tls) {
+				socket_reader_assign (connection->socket, cerver->on_hold_reader);
+			}
+
 			retval = 0;
 		}
 
@@ -516,6 +523,14 @@ static void on_hold_poll_copy_fds (
 		sizeof (struct pollfd) * cerver->max_on_hold_connections
 	);
 
+	// the eventfd of the sockets with TLS is polled after the fds, in a place that the array of the cerver does
+	// not have
+	if (cerver->on_hold_reader) {
+		polled_fds[cerver->max_on_hold_connections].fd = cerver->on_hold_reader->wake_fd;
+		polled_fds[cerver->max_on_hold_connections].events = POLLIN;
+		polled_fds[cerver->max_on_hold_connections].revents = 0;
+	}
+
 	(void) pthread_mutex_unlock (cerver->on_hold_poll_lock);
 
 }
@@ -532,7 +547,7 @@ static void on_hold_poll_handle_fd (
 	if (cr) {
 		if (polled_fd->revents == POLLIN) {
 			cerver_receive_internal (
-				cr,
+				cr, cerver->on_hold_reader,
 				packet_buffer,
 				cerver->on_hold_receive_buffer_size
 			);
@@ -543,6 +558,58 @@ static void on_hold_poll_handle_fd (
 		}
 
 		cerver_receive_delete (cr);
+	}
+
+}
+
+// a socket with TLS that was left for the thread of the on hold poll: it is read only when the thread still
+// reads it and when it is the socket of the on hold connection that the maps have for its fd, as another
+// connection can have that fd by now; a fd that the maps do not know is never closed from here
+static void on_hold_poll_handle_reader_socket (
+	Cerver *cerver, SocketReader *reader, Socket *socket, char *packet_buffer
+) {
+
+	const i32 sock_fd = socket->sock_fd;
+
+	if (socket_reader_claim (reader, socket) && (sock_fd > -1)) {
+		Connection *connection = connection_get_with_sock_fd_from_on_hold (cerver, sock_fd);
+
+		if (connection && (connection->socket == socket)) {
+			CerverReceive *cr = cerver_receive_create_full (
+				RECEIVE_TYPE_ON_HOLD, cerver, NULL, connection
+			);
+
+			if (cr) {
+				cerver_receive_internal (
+					cr, reader,
+					packet_buffer,
+					cerver->on_hold_receive_buffer_size
+				);
+
+				cerver_receive_delete (cr);
+			}
+		}
+	}
+
+}
+
+// the eventfd of the queue of the on hold poll woke its thread up: every socket that waits there is read
+// without waiting for its fd, and the reference that the queue held is released
+static void on_hold_poll_handle_reader (
+	Cerver *cerver, SocketReader *reader, char *packet_buffer
+) {
+
+	socket_reader_drain (reader);
+
+	Socket *socket = socket_reader_take (reader);
+	while (socket) {
+		Socket *next = socket_reader_next (socket);
+
+		on_hold_poll_handle_reader_socket (cerver, reader, socket, packet_buffer);
+
+		socket_delete (socket);
+
+		socket = next;
 	}
 
 }
@@ -615,8 +682,11 @@ void *on_hold_poll (void *cerver_ptr) {
 			cerver->on_hold_receive_buffer_size, sizeof (char)
 		);
 
+		// with a queue of sockets with TLS, one place more for its eventfd
+		const u32 readers = cerver->on_hold_reader ? 1 : 0;
+
 		struct pollfd *polled_fds = (struct pollfd *) calloc (
-			cerver->max_on_hold_connections, sizeof (struct pollfd)
+			cerver->max_on_hold_connections + readers, sizeof (struct pollfd)
 		);
 
 		if (packet_buffer && polled_fds) {
@@ -633,7 +703,7 @@ void *on_hold_poll (void *cerver_ptr) {
 
 				poll_retval = poll (
 					polled_fds,
-					cerver->max_on_hold_connections,
+					cerver->max_on_hold_connections + readers,
 					cerver->on_hold_poll_timeout
 				);
 
@@ -665,6 +735,10 @@ void *on_hold_poll (void *cerver_ptr) {
 							packet_buffer,
 							polled_fds
 						);
+
+						if (readers && polled_fds[cerver->max_on_hold_connections].revents) {
+							on_hold_poll_handle_reader (cerver, cerver->on_hold_reader, packet_buffer);
+						}
 					} break;
 				}
 

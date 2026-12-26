@@ -19,6 +19,8 @@
 extern "C" {
 #endif
 
+struct _Client;
+
 /**
  * @internal
  * @brief Sets the stats in zero, with their packets per type in their own storage.
@@ -66,12 +68,15 @@ CERVER_HIDDEN void connection_synchronization_delete (Connection *connection);
  * @internal
  * @brief Tries once every resolved address of the cerver until one connects.
  *
+ * @param[in] client the client whose TLS the connection uses, it can be NULL
  * @param[in,out] connection the connection
  * @param[in] fresh true in the first round, when the socket of connection_init () can be used
  * @retval 0 an address connected
- * @retval 1 every address failed, or the connection was ended
+ * @retval 1 every address failed, the connection was ended, or it needs TLS and the client has none
  */
-CERVER_HIDDEN u8 connection_connect_round (Connection *connection, const bool fresh);
+CERVER_HIDDEN u8 connection_connect_round (
+	const struct _Client *client, Connection *connection, const bool fresh
+);
 
 /**
  * @internal

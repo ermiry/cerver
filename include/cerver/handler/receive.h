@@ -25,6 +25,8 @@ struct _Admin;
 
 struct _Lobby;
 
+struct CerverReceive;
+
 /**
  * @defgroup handler_receive Receive
  * @ingroup handler
@@ -151,6 +153,20 @@ struct _ReceiveHandle {
 	/** @brief The lobby of the connection. */
 	struct _Lobby *lobby;
 
+	/**
+	 * @brief The receive of the cerver that handles the buffer, NULL out of a cerver: the handler of a packet that
+	 * moves the connection to another thread says so in it, and the thread that reads does it once the buffer ended.
+	 */
+	struct CerverReceive *receive;
+
+	/**
+	 * @brief The bytes that came in a buffer behind the packet that moved the connection to another thread, NULL
+	 * without them: the thread that reads the connection from then on handles them before it reads its socket.
+	 */
+	char *carried;
+	/** @brief The size of the carried bytes. */
+	size_t carried_size;
+
 	/** @brief The received buffer. */
 	char *buffer;
 	/** @brief The size of the buffer. */
@@ -241,6 +257,17 @@ CERVER_PRIVATE size_t receive_handle_take_trailing (
 	ReceiveHandle *receive_handle,
 	const char **data, const size_t max_size
 );
+
+/**
+ * @brief Keeps in the receive handle the bytes that come after the packet that is being dispatched, for a handler
+ * that moves the connection to another thread and stops the buffer: that thread handles them before it reads.
+ *
+ * @param[in,out] receive_handle the receive handle
+ * @retval 0 the bytes were kept, or there were none
+ * @retval 1 without memory
+ * @note It can only be called from the dispatch of the packet.
+ */
+CERVER_PRIVATE u8 receive_handle_carry (ReceiveHandle *receive_handle);
 
 /** @} */
 

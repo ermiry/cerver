@@ -35,6 +35,13 @@
 
 #include "cerver/utils/log.h"
 
+// what does not work with TLS yet, as the error of a start tells it
+#define CERVER_TLS_UNSUPPORTED_GAME			"a game cerver: its lobbies do not read connections with TLS"
+#define CERVER_TLS_UNSUPPORTED_BALANCER		"a load balancer: its routes do not read connections with TLS"
+#define CERVER_TLS_UNSUPPORTED_ADMIN		"a cerver with an admin cerver: its admins do not connect with TLS"
+#define CERVER_TLS_UNSUPPORTED_WEB			"a web cerver without CERVER_HANDLER_TYPE_EVENTS"
+#define CERVER_TLS_UNSUPPORTED_EVENTS		"a cerver with CERVER_HANDLER_TYPE_EVENTS that is not a web one"
+
 // the TLS of the cervers and of their listeners whose eventfd a reload signal writes: 2^6
 #define CERVER_TLS_SIGNAL_SLOTS				64
 
@@ -138,6 +145,8 @@ void cerver_tls_delete (void *tls_ptr) {
 
 	CerverTls *tls = (CerverTls *) tls_ptr;
 	if (tls) {
+		tls_handshakes_delete (tls->handshakes);
+
 		cerver_crypto_provider_tls_context_release (tls->context);
 		tls_settings_delete (tls->frozen);
 		tls_settings_delete (tls->settings);
@@ -1322,31 +1331,37 @@ static bool cerver_tls_settings_protocols (const Cerver *cerver, CerverTls *tls)
 
 }
 
+// what a cerver has that does not work with TLS yet: each one reads its connections in threads that do not know
+// about what a session keeps
+// returns its name, NULL when the cerver can start with TLS
+static const char *cerver_tls_unsupported (const Cerver *cerver) {
+
+	const char *unsupported = NULL;
+
+	const bool events = (cerver->handler_type == CERVER_HANDLER_TYPE_EVENTS);
+
+	if (cerver->type == CERVER_TYPE_GAME) unsupported = CERVER_TLS_UNSUPPORTED_GAME;
+
+	else if (cerver->type == CERVER_TYPE_BALANCER) unsupported = CERVER_TLS_UNSUPPORTED_BALANCER;
+
+	else if (cerver->admin) unsupported = CERVER_TLS_UNSUPPORTED_ADMIN;
+
+	else if ((cerver->type == CERVER_TYPE_WEB) && !events) unsupported = CERVER_TLS_UNSUPPORTED_WEB;
+
+	else if ((cerver->type != CERVER_TYPE_WEB) && events) unsupported = CERVER_TLS_UNSUPPORTED_EVENTS;
+
+	return unsupported;
+
+}
+
 bool cerver_tls_is_served (const Cerver *cerver) {
 
-	bool served = false;
-
-	// the connections of any other cerver are read and written by its handlers, without their TLS
-	if ((cerver->type != CERVER_TYPE_WEB) || (cerver->handler_type != CERVER_HANDLER_TYPE_EVENTS)) {
-		cerver_log_error (
-			"Cerver %s can not use TLS - only a web cerver with CERVER_HANDLER_TYPE_EVENTS serves it!",
-			cerver->info->name
-		);
+	const char *unsupported = cerver_tls_unsupported (cerver);
+	if (unsupported) {
+		cerver_log_error ("Cerver %s can not start - TLS is not supported in %s!", cerver->info->name, unsupported);
 	}
 
-	// the admins of a cerver have connections of their own, that its event loops do not handle
-	else if (cerver->admin) {
-		cerver_log_error (
-			"Cerver %s can not use TLS with admins - their connections would not use it!",
-			cerver->info->name
-		);
-	}
-
-	else {
-		served = true;
-	}
-
-	return served;
+	return !unsupported;
 
 }
 
@@ -1360,9 +1375,11 @@ static void cerver_tls_stop_ask (CerverTls *tls) {
 
 }
 
-static void cerver_tls_end_one (CerverTls *tls) {
+static void cerver_tls_end_one (Cerver *cerver, CerverTls *tls) {
 
 	cerver_tls_set_started (tls, false);
+
+	tls_handshakes_end (cerver, tls);
 
 	cerver_tls_maintenance_stop (tls);
 
@@ -1374,7 +1391,7 @@ static u8 cerver_tls_start_one (Cerver *cerver, CerverTls *tls) {
 
 	// a cerver that failed to start after its TLS did, and starts again: the maintenance of the first time ends
 	// before the copy of the settings that it uses is replaced
-	if (cerver_tls_is_started (tls)) cerver_tls_end_one (tls);
+	if (cerver_tls_is_started (tls)) cerver_tls_end_one (cerver, tls);
 
 	const bool frozen = cerver_tls_settings_freeze (tls) && cerver_tls_settings_protocols (cerver, tls);
 
@@ -1385,6 +1402,9 @@ static u8 cerver_tls_start_one (Cerver *cerver, CerverTls *tls) {
 		retval = cerver_tls_maintenance_start (cerver, tls);
 
 		if (!retval) cerver_tls_set_started (tls, true);
+
+		// a web cerver runs its handshakes in its event loops
+		if (!retval && (cerver->type != CERVER_TYPE_WEB)) retval = tls_handshakes_start (cerver, tls);
 	}
 
 	return retval;
@@ -1416,17 +1436,18 @@ void cerver_tls_end (Cerver *cerver) {
 
 	const u32 n_listeners = cerver_get_n_listeners (cerver);
 
-	// all of them are asked to stop before the first one is waited for: what they still do ends at once
+	// the maintenance of all of them is asked to stop before the first one is waited for, so it ends at once;
+	// the handshakes and the registrations of each one end in its turn
 	if (cerver->tls) cerver_tls_stop_ask (cerver->tls);
 	for (u32 id = CERVER_LISTENER_MAIN; id < n_listeners; id++) {
 		CerverTls *own = cerver_listener_tls_own (cerver, id);
 		if (own) cerver_tls_stop_ask (own);
 	}
 
-	if (cerver->tls) cerver_tls_end_one (cerver->tls);
+	if (cerver->tls) cerver_tls_end_one (cerver, cerver->tls);
 	for (u32 id = CERVER_LISTENER_MAIN; id < n_listeners; id++) {
 		CerverTls *own = cerver_listener_tls_own (cerver, id);
-		if (own) cerver_tls_end_one (own);
+		if (own) cerver_tls_end_one (cerver, own);
 	}
 
 }

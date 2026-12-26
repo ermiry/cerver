@@ -77,6 +77,21 @@ CERVER_HIDDEN CerverAuthError auth_try (Packet *packet);
  */
 CERVER_HIDDEN CerverAuthError admin_auth_try (Packet *packet);
 
+/**
+ * @internal
+ * @brief Gives a connection with TLS that authenticated to the thread that reads it from then on: the one of the
+ * main poll, with the place that was taken for it, or one of its own. The on hold thread calls it once it is done
+ * with the buffer where the auth packet came, so two threads never use the receive handle of the connection.
+ *
+ * @param[in,out] cerver the cerver
+ * @param[in,out] client the client of the connection, registered in the cerver
+ * @param[in,out] connection the connection, out of the on hold structures; from a success on its new thread can
+ * delete it, and when no thread takes it, it leaves its client and is closed
+ */
+CERVER_HIDDEN void auth_connection_handoff (
+	struct _Cerver *cerver, struct _Client *client, struct _Connection *connection
+);
+
 #ifdef __cplusplus
 }
 #endif

@@ -5,10 +5,12 @@
 #include <string.h>
 
 #include <pthread.h>
-#include <sys/socket.h>
-#include <sys/time.h>
 #include <time.h>
 #include <unistd.h>
+
+#include <sys/socket.h>
+#include <sys/time.h>
+#include <sys/types.h>
 
 #include <openssl/ssl.h>
 
@@ -675,6 +677,176 @@ static void faults_tls_send_reset (const TestCertificates *certificates, const s
 
 #pragma endregion
 
+// what the handshakes over a pair of sockets left
+typedef struct FaultsTlsBlocking {
+
+	CryptoTlsContext *server_context;
+	CryptoTlsContext *client_context;
+
+	TlsCounters counters;
+
+	// the runs where the two handshakes ended
+	unsigned int done;
+	// the runs where the handshake of the cerver failed, and the ones that it counted as without memory
+	unsigned int failed;
+	unsigned int memory;
+
+} FaultsTlsBlocking;
+
+// the handshake of a cerver and a client over a pair of sockets, in this thread, with one allocation failing
+static void faults_tls_blocking_work (void *data) {
+
+	FaultsTlsBlocking *run = (FaultsTlsBlocking *) data;
+
+	int fds[2] = { -1, -1 };
+	test_check_int_eq (socketpair (AF_UNIX, SOCK_STREAM, 0, fds), 0, NULL);
+
+	TlsBlocking *server = tls_blocking_create (
+		tls_connection_create (run->server_context, true, NULL, NULL, &run->counters), fds[0]
+	);
+
+	TlsBlocking *client = tls_blocking_create (
+		tls_connection_create (run->client_context, false, FAULTS_TLS_SERVER_NAME, FAULTS_TLS_DESTINATION, NULL),
+		fds[1]
+	);
+
+	TlsStep server_step = server ? TLS_STEP_READ : TLS_STEP_FAILED;
+	TlsStep client_step = client ? TLS_STEP_READ : TLS_STEP_FAILED;
+
+	for (unsigned int round = 0; round < FAULTS_TLS_ROUNDS_MAX; round++) {
+		if ((client_step == TLS_STEP_READ) || (client_step == TLS_STEP_WRITE)) {
+			client_step = tls_blocking_handshake_step (client, NULL);
+		}
+
+		if ((server_step == TLS_STEP_READ) || (server_step == TLS_STEP_WRITE)) {
+			server_step = tls_blocking_handshake_step (server, NULL);
+		}
+
+		if ((client_step == TLS_STEP_DONE) && (server_step == TLS_STEP_DONE)) break;
+	}
+
+	if ((client_step == TLS_STEP_DONE) && (server_step == TLS_STEP_DONE)) run->done += 1;
+
+	// a cerver that failed tells why: the sockets never fail here and its client is a good one, so a failure
+	// is one of memory, its own or the one that the alert of its client tells about
+	if (server && (server_step == TLS_STEP_FAILED)) {
+		const TlsFailure failure = tls_blocking_failure (server);
+
+		test_check (failure != TLS_FAILURE_NONE, "a handshake failed without a reason");
+		test_check (failure != TLS_FAILURE_SYSTEM, "a handshake without memory was told as a socket that failed");
+
+		run->failed += 1;
+		if (failure == TLS_FAILURE_MEMORY) run->memory += 1;
+	}
+
+	tls_blocking_delete (server);
+	tls_blocking_delete (client);
+
+	(void) close (fds[0]);
+	(void) close (fds[1]);
+
+}
+
+// the cerver has no memory to keep the first bytes that its socket gave: its handshake fails, counted as without
+// memory and not as a socket that failed
+static void faults_tls_blocking_feed (FaultsTlsBlocking *run) {
+
+	int fds[2] = { -1, -1 };
+	test_check_int_eq (socketpair (AF_UNIX, SOCK_STREAM, 0, fds), 0, NULL);
+
+	TlsBlocking *server = tls_blocking_create (
+		tls_connection_create (run->server_context, true, NULL, NULL, &run->counters), fds[0]
+	);
+
+	TlsBlocking *client = tls_blocking_create (
+		tls_connection_create (run->client_context, false, FAULTS_TLS_SERVER_NAME, FAULTS_TLS_DESTINATION, NULL),
+		fds[1]
+	);
+
+	test_check_ptr (server);
+	test_check_ptr (client);
+
+	// the hello of the client is in the socket of the cerver
+	test_check_int_eq (tls_blocking_handshake_step (client, NULL), TLS_STEP_READ, NULL);
+
+	TlsStats before;
+	tls_counters_copy (&run->counters, &before);
+
+	// the input of a connection grows with realloc ()
+	const unsigned int triggered = faults_triggered (FAULTS_FUNCTION_REALLOC);
+	faults_arm (FAULTS_FUNCTION_REALLOC, true, FAULTS_ANY_SIZE);
+
+	bool received = false;
+	test_check_int_eq (tls_blocking_handshake_step (server, &received), TLS_STEP_FAILED, NULL);
+
+	test_check_unsigned_eq (
+		faults_triggered (FAULTS_FUNCTION_REALLOC) - triggered, 1, "the input of the cerver did not grow"
+	);
+	faults_disarm (FAULTS_FUNCTION_REALLOC);
+
+	test_check_true (received);
+	test_check_int_eq (tls_blocking_failure (server), TLS_FAILURE_MEMORY, NULL);
+
+	TlsStats after;
+	tls_counters_copy (&run->counters, &after);
+	test_check_unsigned_eq (
+		(unsigned int) (after.failures[TLS_FAILURE_MEMORY] - before.failures[TLS_FAILURE_MEMORY]), 1, NULL
+	);
+
+	tls_blocking_delete (server);
+	tls_blocking_delete (client);
+
+	(void) close (fds[0]);
+	(void) close (fds[1]);
+
+}
+
+// the handshake over sockets with each of the blocks that it asks for failing: the block of the bytes that the
+// socket gave is one of them, and the handshake that could not keep them is counted as without memory
+static void faults_tls_blocking (const TestCertificates *certificates) {
+
+	FaultsTlsBlocking run;
+	(void) memset (&run, 0, sizeof (run));
+
+	TlsSettings *server = tls_settings_create ();
+	test_check_unsigned_eq (
+		tls_settings_add_certificate (server, certificates->server_chain, certificates->server_key), 0, NULL
+	);
+
+	TlsSettings *client = tls_settings_create ();
+	test_check_unsigned_eq (tls_settings_set_ca (client, certificates->authority, NULL), 0, NULL);
+
+	run.server_context = faults_tls_context (server, true);
+	run.client_context = faults_tls_context (client, false);
+
+	faults_tls_blocking_work (&run);
+	test_check_unsigned_eq (run.done, 1, "the handshake over sockets does not work without faults");
+	run.done = 0;
+
+	faults_watch_start (sizeof (TlsBlock));
+	const unsigned int allocations = faults_sweep (faults_tls_blocking_work, &run);
+	faults_watch_stop ();
+
+	test_check (allocations > 0, "the handshake over sockets has no allocations");
+	test_check (run.done > 0, "the handshake did not work once nothing failed");
+	test_check (run.failed > 0, "no allocation made a handshake fail");
+	test_check (run.memory > 0, "no handshake was told as without memory");
+
+	TlsStats stats;
+	tls_counters_copy (&run.counters, &stats);
+	test_check_unsigned_eq (
+		(unsigned int) stats.failures[TLS_FAILURE_MEMORY], run.memory, "a handshake without memory was not counted"
+	);
+
+	test_check_unsigned_eq (faults_watch_alive (), 0, "a failure path of the handshake over sockets leaks");
+
+	faults_tls_blocking_feed (&run);
+
+	cerver_crypto_provider_tls_context_release (run.server_context);
+	cerver_crypto_provider_tls_context_release (run.client_context);
+
+}
+
 void faults_tests_tls (void) {
 
 	(void) printf ("Testing the faults of TLS...\n");
@@ -683,6 +855,7 @@ void faults_tests_tls (void) {
 	test_certificates_create (&certificates);
 
 	faults_tls_connections (&certificates);
+	faults_tls_blocking (&certificates);
 
 	for (unsigned int buffer = 0; buffer < FAULTS_TLS_BUFFERS; buffer++) faults_tls_buffer (&certificates, buffer);
 

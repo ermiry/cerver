@@ -124,6 +124,8 @@ Cerver *cerver_new (void) {
 		cerver->poll_max_connections = CERVER_DEFAULT_POLL_MAX_CONNECTIONS;
 		cerver->poll_timeout = CERVER_DEFAULT_POLL_TIMEOUT;
 		cerver->poll_lock = NULL;
+		cerver->poll_reserved_connections = 0;
+		cerver->poll_reader = NULL;
 
 		cerver->auth_required = CERVER_DEFAULT_AUTH_REQUIRED;
 		cerver->max_auth_tries = CERVER_DEFAULT_MAX_AUTH_TRIES;
@@ -138,6 +140,7 @@ Cerver *cerver_new (void) {
 		cerver->current_on_hold_nfds = 0;
 		cerver->on_hold_poll_thread_id = 0;
 		cerver->on_hold_poll_lock = NULL;
+		cerver->on_hold_reader = NULL;
 		cerver->on_hold_max_bad_packets = CERVER_DEFAULT_ON_HOLD_MAX_BAD_PACKETS;
 		cerver->on_hold_check_packets = CERVER_DEFAULT_ON_HOLD_CHECK_PACKETS;
 		cerver->on_hold_timeout = CERVER_DEFAULT_ON_HOLD_SECONDS;
@@ -233,17 +236,19 @@ void cerver_delete (void *ptr) {
 	if (ptr) {
 		Cerver *cerver = (Cerver *) ptr;
 
+		// a cerver that is deleted without its teardown: no handshake nor registration runs while its clients are
+		// released
+		if (cerver_tls_any (cerver)) {
+			cerver_tls_end (cerver);
+			cerver_readers_end (cerver);
+		}
+
 		if (cerver->cerver_data) {
 			if (cerver->delete_cerver_data) cerver->delete_cerver_data (cerver->cerver_data);
 			else free (cerver->cerver_data);
 		}
 
-		cerver_tls_delete (cerver->tls);
-		cerver_tls_delete (cerver->listener_tls.own);
-
 		cerver_stop_pipe_close (cerver);
-
-		cerver_listeners_delete (cerver);
 
 		if (cerver->clients) avl_delete (cerver->clients);
 		if (cerver->client_sock_fd_map) htab_destroy (cerver->client_sock_fd_map);
@@ -264,6 +269,13 @@ void cerver_delete (void *ptr) {
 			pthread_mutex_destroy (cerver->on_hold_poll_lock);
 			free (cerver->on_hold_poll_lock);
 		}
+
+		// after the clients and the on hold connections: a socket with TLS that is deleted counts in the TLS of
+		// its cerver, or in the one of its listener
+		cerver_tls_delete (cerver->tls);
+		cerver_tls_delete (cerver->listener_tls.own);
+
+		cerver_listeners_delete (cerver);
 
 		// 27/05/2020
 		handler_delete (cerver->app_packet_handler);

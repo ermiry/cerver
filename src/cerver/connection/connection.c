@@ -104,6 +104,8 @@ Connection *connection_new (void) {
 		connection->updating = false;
 		connection->ending = false;
 		connection->end_deferred = false;
+		connection->delete_deferred = false;
+		connection->tls_required = false;
 		connection->shut_down = false;
 
 		connection->auth_tries = CONNECTION_DEFAULT_MAX_AUTH_TRIES;
@@ -123,6 +125,11 @@ Connection *connection_new (void) {
 			.admin = NULL,
 
 			.lobby = NULL,
+
+			.receive = NULL,
+
+			.carried = NULL,
+			.carried_size = 0,
 
 			.buffer = NULL,
 			.buffer_size = 0,
@@ -197,9 +204,40 @@ Connection *connection_new (void) {
 
 }
 
+// a connection that was taken out of its client can still have its thread: it is woken up and it ends
+// returns false in that thread, that can not wait for itself: it deletes the connection when it ends
+static bool connection_delete_wait_update (Connection *connection) {
+
+	// without a mutex it never had a thread
+	if (!connection->mutex) return true;
+
+	(void) pthread_mutex_lock (connection->mutex);
+
+	const bool deferred = connection->updating && connection_is_update_thread (connection);
+	if (connection->updating) {
+		if (!connection->ending) {
+			__atomic_store_n (&connection->ending, true, __ATOMIC_RELEASE);
+			connection->end_deferred = deferred;
+		}
+
+		if (deferred) connection->delete_deferred = true;
+
+		connection_wake_update (connection);
+
+		while (!deferred && connection->updating) {
+			(void) pthread_cond_wait (connection->cond, connection->mutex);
+		}
+	}
+
+	(void) pthread_mutex_unlock (connection->mutex);
+
+	return !deferred;
+
+}
+
 void connection_delete (void *connection_ptr) {
 
-	if (connection_ptr) {
+	if (connection_ptr && connection_delete_wait_update ((Connection *) connection_ptr)) {
 		Connection *connection = (Connection *) connection_ptr;
 
 		// connection_end () closes the socket, so it must run before deleting it
@@ -207,6 +245,11 @@ void connection_delete (void *connection_ptr) {
 
 		// a packet that was only partially received
 		receive_handle_end (&connection->receive_handle);
+
+		// the thread of the send queue uses the socket until it ends, so it is joined before: a socket that is used
+		// again could be the one of another connection; the shutdown wakes up a send whose peer does not read
+		if (connection->send_thread_id) (void) socket_shutdown (connection->socket);
+		connection_stop_send (connection);
 
 		socket_delete (connection->socket);
 
@@ -223,8 +266,6 @@ void connection_delete (void *connection_ptr) {
 
 		connection_remove_auth_data (connection);
 
-		// the send thread was already joined by the owner of the connection's end
-		connection_stop_send (connection);
 		job_queue_delete (connection->send_queue);
 
 		connection_stats_delete (connection, connection->stats);

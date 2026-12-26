@@ -1,5 +1,6 @@
 #include <errno.h>
 #include <stdbool.h>
+#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
@@ -8,6 +9,7 @@
 #include <linux/sockios.h>
 #include <poll.h>
 #include <pthread.h>
+#include <sys/eventfd.h>
 #include <sys/ioctl.h>
 #include <sys/sendfile.h>
 #include <sys/socket.h>
@@ -20,6 +22,14 @@
 #include "cerver/core/cerver.h"
 #include "cerver/handler/handler.h"
 #include "cerver/network/socket.h"
+
+#include "cerver/tls/internal.h"
+
+// the low bit of Socket.reader_next while the socket waits in the queue of a reader
+#define SOCKET_READER_QUEUED			((uintptr_t) 1)
+
+// what a write to the eventfd of a reader adds to it
+static const u64 socket_reader_wake_value = 1;
 
 #pragma region recycle
 
@@ -91,6 +101,9 @@ Socket *socket_new (void) {
 		socket->references = 1;
 
 		socket->recycle_next = NULL;
+
+		socket->tls = NULL;
+		socket->reader_next = NULL;
 	}
 
 	return socket;
@@ -121,6 +134,12 @@ void socket_delete (void *socket_ptr) {
 		// a send that another thread started finishes before the socket is reused
 		(void) pthread_mutex_lock (&socket->write_mutex_storage);
 		(void) pthread_mutex_unlock (&socket->write_mutex_storage);
+
+		// after that send: it was the last one that could use the TLS
+		if (socket->tls) {
+			tls_blocking_delete (socket->tls);
+			socket->tls = NULL;
+		}
 
 		socket_recycle (socket);
 	}
@@ -161,19 +180,48 @@ static void socket_close_wait_sends (Socket *socket) {
 
 }
 
+// the close_notify of a socket with TLS leaves before its shutdown, if the socket takes it: it is never waited for
+static void socket_close_notify (Socket *socket) {
+
+	(void) pthread_mutex_lock (&socket->close_mutex);
+
+	if (socket->tls && (socket->sock_fd >= 0)) tls_blocking_close (socket->tls);
+
+	(void) pthread_mutex_unlock (&socket->close_mutex);
+
+}
+
+// the fd is closed, with the close mutex held; its TLS lets go of it first, so a thread that still has the TLS
+// never reads nor writes the fd once another connection took it
+static int socket_close_fd (Socket *socket) {
+
+	int retval = 0;
+
+	if (socket->sock_fd >= 0) {
+		if (socket->tls) tls_blocking_detach (socket->tls);
+
+		retval = close (socket->sock_fd);
+		socket->sock_fd = -1;
+	}
+
+	return retval;
+
+}
+
 int socket_close (Socket *socket) {
 
 	int retval = 0;
 
 	if (socket) {
+		// in the clear nothing is added to the close of before
+		// the thread of a connection that connects again can be changing it: it is looked at again with the mutex
+		if (__atomic_load_n (&socket->tls, __ATOMIC_ACQUIRE)) socket_close_notify (socket);
+
 		socket_close_wait_sends (socket);
 
 		(void) pthread_mutex_lock (&socket->close_mutex);
 
-		if (socket->sock_fd >= 0) {
-			retval = close (socket->sock_fd);
-			socket->sock_fd = -1;
-		}
+		retval = socket_close_fd (socket);
 
 		(void) pthread_mutex_unlock (&socket->close_mutex);
 
@@ -184,10 +232,49 @@ int socket_close (Socket *socket) {
 
 }
 
+// the TLS of the socket changes with no send running and no close in between
+// returns the one that it had, for its caller to delete outside the mutexes
+static TlsBlocking *socket_tls_exchange (Socket *socket, TlsBlocking *blocking) {
+
+	if (socket->write_mutex) (void) pthread_mutex_lock (socket->write_mutex);
+	(void) pthread_mutex_lock (&socket->close_mutex);
+
+	TlsBlocking *previous = socket->tls;
+	__atomic_store_n (&socket->tls, blocking, __ATOMIC_RELEASE);
+
+	(void) pthread_mutex_unlock (&socket->close_mutex);
+	if (socket->write_mutex) (void) pthread_mutex_unlock (socket->write_mutex);
+
+	return previous;
+
+}
+
+void socket_tls_set (Socket *socket, TlsBlocking *blocking) {
+
+	if (socket) {
+		tls_blocking_delete (socket_tls_exchange (socket, blocking));
+	}
+
+	else {
+		tls_blocking_delete (blocking);
+	}
+
+}
+
 void socket_replace (Socket *socket, const int fd) {
 
 	if (socket) {
+		// the TLS was the one of the fd that leaves, and both leave in one step: a send never finds the fd that
+		// had TLS without it. In the clear the write mutex is not taken, as before
+		const bool secure = (socket->tls != NULL);
+		if (secure && socket->write_mutex) (void) pthread_mutex_lock (socket->write_mutex);
+
 		(void) pthread_mutex_lock (&socket->close_mutex);
+
+		TlsBlocking *previous = socket->tls;
+		__atomic_store_n (&socket->tls, NULL, __ATOMIC_RELEASE);
+
+		if (previous) tls_blocking_detach (previous);
 
 		if (socket->sock_fd >= 0) {
 			(void) close (socket->sock_fd);
@@ -196,6 +283,10 @@ void socket_replace (Socket *socket, const int fd) {
 		socket->sock_fd = fd;
 
 		(void) pthread_mutex_unlock (&socket->close_mutex);
+
+		if (secure && socket->write_mutex) (void) pthread_mutex_unlock (socket->write_mutex);
+
+		tls_blocking_delete (previous);
 	}
 
 }
@@ -385,6 +476,11 @@ u8 socket_send_vector_until (
 	size_t *sent, int *error
 ) {
 
+	// with TLS the parts are encrypted and the flags of sendmsg () do not apply
+	if (socket->tls) {
+		return tls_blocking_send_vector_until (socket->tls, parts, n_parts, deadline, sent, error);
+	}
+
 	u8 retval = 0;
 
 	size_t total = 0;
@@ -543,6 +639,11 @@ u8 socket_send_file_until (
 	size_t *sent, int *error
 ) {
 
+	// there is no sendfile () with TLS: the file is read and encrypted
+	if (socket->tls) {
+		return tls_blocking_send_file_until (socket->tls, file_fd, offset, size, deadline, sent, error);
+	}
+
 	u8 retval = 0;
 
 	size_t total = 0;
@@ -624,6 +725,234 @@ bool socket_end_on_send_timeout (Socket *socket, const int error) {
 	}
 
 	return ended;
+
+}
+
+#pragma endregion
+
+#pragma region receive
+
+// the milliseconds that a read of the fd waits: its SO_RCVTIMEO, or the default one when it has none
+static u32 socket_receive_timeout (const int sock_fd) {
+
+	u32 timeout = (u32) CERVER_DEFAULT_SOCKET_RECEIVE_TIMEOUT * SOCKET_MILLISECONDS_PER_SECOND;
+
+	struct timeval limit = CERVER_ZERO_INITIALIZER;
+	socklen_t limit_size = sizeof (struct timeval);
+	if (
+		!getsockopt (sock_fd, SOL_SOCKET, SO_RCVTIMEO, &limit, &limit_size)
+		&& (limit.tv_sec || limit.tv_usec)
+	) {
+		timeout = (u32) (limit.tv_sec * SOCKET_MILLISECONDS_PER_SECOND)
+			+ (u32) (limit.tv_usec / SOCKET_MICROSECONDS_PER_MILLISECOND);
+
+		// a timeout of less than a millisecond is not the default one
+		if (!timeout) timeout = 1;
+	}
+
+	return timeout;
+
+}
+
+// with TLS no read waits without a deadline, and it is made once: what the peer sends without plaintext
+// (key updates, pieces of a record) does not move it
+static ssize_t socket_receive_secure (
+	Socket *socket, const SocketReader *reader, void *buffer, const size_t size, const int flags
+) {
+
+	ssize_t retval = -1;
+
+	if (flags & MSG_DONTWAIT) {
+		retval = tls_blocking_receive (socket->tls, reader, buffer, size);
+	}
+
+	else {
+		struct timespec deadline = { 0, 0 };
+		socket_deadline_create_milliseconds (&deadline, socket_receive_timeout (socket->sock_fd));
+
+		retval = tls_blocking_receive_until (socket->tls, reader, buffer, size, &deadline);
+	}
+
+	return retval;
+
+}
+
+ssize_t socket_receive (Socket *socket, void *buffer, const size_t size, const int flags) {
+
+	return socket->tls ?
+		socket_receive_secure (socket, NULL, buffer, size, flags) :
+		recv (socket->sock_fd, buffer, size, flags);
+
+}
+
+ssize_t socket_receive_handler (Socket *socket, void *buffer, const size_t size, const int flags) {
+
+	// the handler of a packet runs in the thread that reads its socket: a poll thread reads it as its reader
+	return socket->tls ?
+		socket_receive_secure (socket, socket_reader_get (socket), buffer, size, flags) :
+		recv (socket->sock_fd, buffer, size, flags);
+
+}
+
+ssize_t socket_receive_reader (
+	Socket *socket, const SocketReader *reader, void *buffer, const size_t size
+) {
+
+	return tls_blocking_receive (socket->tls, reader, buffer, size);
+
+}
+
+bool socket_pending (Socket *socket) {
+
+	return socket->tls && tls_blocking_pending (socket->tls);
+
+}
+
+#pragma endregion
+
+#pragma region reader
+
+u8 socket_reader_init (SocketReader *reader) {
+
+	(void) pthread_mutex_init (&reader->mutex, NULL);
+
+	reader->first = NULL;
+	reader->last = NULL;
+
+	reader->wake_fd = eventfd (0, EFD_NONBLOCK | EFD_CLOEXEC);
+
+	return (u8) (reader->wake_fd < 0);
+
+}
+
+void socket_reader_end (SocketReader *reader) {
+
+	Socket *socket = socket_reader_take (reader);
+	while (socket) {
+		Socket *next = socket_reader_next (socket);
+
+		socket_delete (socket);
+
+		socket = next;
+	}
+
+	if (reader->wake_fd >= 0) {
+		(void) close (reader->wake_fd);
+		reader->wake_fd = -1;
+	}
+
+	(void) pthread_mutex_destroy (&reader->mutex);
+
+}
+
+void socket_reader_wake (SocketReader *reader) {
+
+	// a counter that is full already wakes its thread up
+	if (reader->wake_fd >= 0) {
+		(void) !write (reader->wake_fd, &socket_reader_wake_value, sizeof (socket_reader_wake_value));
+	}
+
+}
+
+void socket_reader_drain (SocketReader *reader) {
+
+	u64 value = 0;
+	if (reader->wake_fd >= 0) {
+		(void) !read (reader->wake_fd, &value, sizeof (value));
+	}
+
+}
+
+// the value of Socket.reader_next of a queued socket that is followed by next
+static Socket *socket_reader_link (Socket *next) {
+
+	return (Socket *) ((uintptr_t) next | SOCKET_READER_QUEUED);
+
+}
+
+void socket_reader_push (SocketReader *reader, Socket *socket) {
+
+	// whoever marks the socket as queued is the one that links it: a socket is in one queue at most
+	Socket *expected = NULL;
+	if (
+		__atomic_compare_exchange_n (
+			&socket->reader_next, &expected, socket_reader_link (NULL),
+			false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE
+		)
+	) {
+		(void) socket_reference (socket);
+
+		(void) pthread_mutex_lock (&reader->mutex);
+
+		if (reader->last) {
+			__atomic_store_n (&reader->last->reader_next, socket_reader_link (socket), __ATOMIC_RELEASE);
+		}
+
+		else {
+			reader->first = socket;
+		}
+
+		reader->last = socket;
+
+		(void) pthread_mutex_unlock (&reader->mutex);
+	}
+
+	// also when it was queued already: its thread may have taken it and be about to sleep
+	socket_reader_wake (reader);
+
+}
+
+Socket *socket_reader_take (SocketReader *reader) {
+
+	(void) pthread_mutex_lock (&reader->mutex);
+
+	Socket *first = reader->first;
+
+	reader->first = NULL;
+	reader->last = NULL;
+
+	(void) pthread_mutex_unlock (&reader->mutex);
+
+	return first;
+
+}
+
+Socket *socket_reader_next (Socket *socket) {
+
+	// from here a push queues the socket again, so what arrives while its thread reads it is not lost
+	const uintptr_t link = (uintptr_t) __atomic_exchange_n (&socket->reader_next, NULL, __ATOMIC_ACQ_REL);
+
+	return (Socket *) (link & ~SOCKET_READER_QUEUED);
+
+}
+
+void socket_reader_assign (Socket *socket, SocketReader *reader) {
+
+	if (socket->tls) {
+		// the reader changes before the push: the thread that read the socket stops inside the mutex of its TLS,
+		// and the new one finds everything that it fed
+		tls_blocking_reader_set (socket->tls, reader);
+
+		if (reader) socket_reader_push (reader, socket);
+	}
+
+}
+
+SocketReader *socket_reader_get (Socket *socket) {
+
+	return socket->tls ? (SocketReader *) tls_blocking_reader (socket->tls) : NULL;
+
+}
+
+bool socket_reader_claim (SocketReader *reader, Socket *socket) {
+
+	// the socket is out of the queue by now, so the push of whoever changes its reader after this is not lost
+	SocketReader *current = socket_reader_get (socket);
+
+	// it waited here when it was given to another thread: its push there found it queued and did nothing
+	if (current && (current != reader)) socket_reader_push (current, socket);
+
+	return current == reader;
 
 }
 

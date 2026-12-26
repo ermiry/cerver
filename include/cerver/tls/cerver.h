@@ -24,17 +24,21 @@ struct _CerverTls;
 /**
  * @defgroup tls_cerver Cerver
  * @ingroup tls
- * @brief TLS for a web cerver that handles its connections with CERVER_HANDLER_TYPE_EVENTS.
+ * @brief TLS for the web cervers, and for the CUSTOM and FILES ones with CERVER_HANDLER_TYPE_POLL or
+ * CERVER_HANDLER_TYPE_THREADS.
  *
  * Every connection of a cerver with TLS uses it, unless its listener has its own or none (see
- * cerver_listener_set_tls () and cerver_listener_disable_tls ()), and its handshake runs in the event loops of the
- * cerver. A cerver of any other type or with any other handler does not serve TLS, and neither does a cerver with
- * admins: cerver_start () fails for them instead of serving their connections without it.
+ * cerver_listener_set_tls () and cerver_listener_disable_tls ()). The handshake of a web cerver runs in its event
+ * loops; the one of any other cerver in threads of its own, before its info packet is sent and before any code of
+ * the application runs for the connection.
  *
- * The handshake chooses the protocol of a connection (ALPN), it is never guessed from its first bytes: a cerver
- * that serves HTTP/2 (cerver_http_set_http2 ()) offers `h2` before `http/1.1` when its settings have no protocols
- * of their own, and one that does not serve it never offers `h2`, whatever its settings say. HTTP/2 is not
- * chosen over a cipher of TLS 1.2 that it forbids (RFC 9113 section 9.2.2). A WebSocket whose upgrade came
+ * A game cerver, whose lobbies read its connections, a load balancer and a cerver with admins do not serve TLS:
+ * cerver_start () fails for them instead of serving their connections without it.
+ *
+ * The handshake of a web cerver chooses the protocol of a connection (ALPN), it is never guessed from its first
+ * bytes: a cerver that serves HTTP/2 (cerver_http_set_http2 ()) offers `h2` before `http/1.1` when its settings have
+ * no protocols of their own, and one that does not serve it never offers `h2`, whatever its settings say. HTTP/2 is
+ * not chosen over a cipher of TLS 1.2 that it forbids (RFC 9113 section 9.2.2). A WebSocket whose upgrade came
  * through TLS goes on over the session of its request (`wss`).
  * @{
  */
@@ -52,8 +56,14 @@ struct _CerverTls;
  * @retval 1 a NULL argument, an UDP cerver, a cerver that already started or no memory
  * @warning cerver_start () takes a copy of the settings, with the protocols of the cerver: the cerver and its
  * reloads use that copy, so a setter of the settings that is called after the start has no effect.
- * @warning It succeeds in any TCP cerver, but cerver_start () returns 1 without listening when the cerver is not
- * a web one with CERVER_HANDLER_TYPE_EVENTS, or when it has admins.
+ * @warning It succeeds in any TCP cerver, but cerver_start () returns 1 without listening for a game cerver, a load
+ * balancer, a cerver with admins, a web one without CERVER_HANDLER_TYPE_EVENTS and any other one with it.
+ * @warning In a cerver that is not a web one, the application is told of a connection (its info packet,
+ * CERVER_EVENT_CLIENT_CONNECTED) by a few threads after its handshake. Two or more callbacks can run at once: one
+ * that does not support it needs its own lock. A callback that takes long holds the ones that follow, and a
+ * connection that can not wait for its turn is closed and counted as TLS_FAILURE_REJECTED, also with
+ * CERVER_OVERLOAD_POLICY_WAIT.
+ * @warning cerver_teardown () waits for those callbacks, without a limit: none of them can call it.
  */
 CERVER_EXPORT u8 cerver_set_tls (struct _Cerver *cerver, TlsSettings *settings);
 

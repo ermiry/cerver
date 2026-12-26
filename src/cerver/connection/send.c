@@ -80,7 +80,7 @@ static u8 connection_send_thread_send (Connection *connection, Job *job) {
 	const u8 failed = packet_send_actual (
 		packet,
 		connection->send_flags, &sent,
-		connection->client, connection
+		__atomic_load_n (&connection->client, __ATOMIC_ACQUIRE), connection
 	);
 
 	packet_delete (packet);

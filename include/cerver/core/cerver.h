@@ -371,6 +371,16 @@ struct _Cerver {
 	u32 poll_timeout;
 	/** @brief Protects the array of the main poll. */
 	pthread_mutex_t *poll_lock;
+	/**
+	 * @brief The places of the main poll that connections with TLS took before their registration ends, counted
+	 * with the active ones against poll_max_connections; with the lock of the main poll.
+	 */
+	u32 poll_reserved_connections;
+	/**
+	 * @brief The sockets with TLS that the thread of the main poll reads without waiting for their fd, NULL in a
+	 * cerver without TLS.
+	 */
+	struct SocketReader *poll_reader;
 
 	/**
 	 * @brief The cerver requires its clients to authenticate: the info of the cerver says so, and a connection
@@ -404,6 +414,11 @@ struct _Cerver {
 	pthread_t on_hold_poll_thread_id;
 	/** @brief Protects the array of the on hold poll. */
 	pthread_mutex_t *on_hold_poll_lock;
+	/**
+	 * @brief The sockets with TLS that the thread of the on hold poll reads without waiting for their fd, NULL in
+	 * a cerver without TLS.
+	 */
+	struct SocketReader *on_hold_reader;
 	/** @brief The bad packets that an on hold connection can send before it is dropped. */
 	u8 on_hold_max_bad_packets;
 	/** @brief The packets of the on hold connections are checked with packet_check (). */

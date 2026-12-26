@@ -13,6 +13,10 @@
 #include <time.h>
 
 #include <pthread.h>
+#include <time.h>
+
+#include <sys/types.h>
+#include <sys/uio.h>
 
 #include "cerver/types/types.h"
 
@@ -901,9 +905,9 @@ CERVER_HIDDEN bool cerver_tls_any (const struct _Cerver *cerver);
 
 /**
  * @internal
- * @brief Whether the connections of a cerver are served with its TLS: the ones of a web cerver in its event loops.
- * A cerver of another type, a web cerver with another handler type and a cerver with admins would take connections
- * in plaintext; the reason is logged.
+ * @brief Whether the connections of a cerver are served with its TLS: the ones of a web cerver in its event loops,
+ * and the ones of a CUSTOM or FILES cerver in its poll or in its threads. A game cerver, a load balancer, a web
+ * cerver with another handler type and a cerver with admins would read connections without it; the reason is logged.
  *
  * @param[in] cerver a cerver with TLS
  * @return true when every connection of the cerver uses its TLS
@@ -924,12 +928,13 @@ CERVER_PRIVATE u8 cerver_tls_start (struct _Cerver *cerver);
 
 /**
  * @internal
- * @brief Ends the maintenance of the TLS of a cerver and of the ones of its listeners; their contexts stay for the
- * connections that are alive.
+ * @brief Ends the handshakes that run, the registrations of the connections whose handshake ended and the
+ * maintenance of the TLS of a cerver and of the ones of its listeners; their contexts stay for the connections that
+ * are alive. It does nothing the second time.
  *
  * @param[in,out] cerver a cerver, without TLS it does nothing
- * @warning It waits, without a limit, for the reloads that run: what they take to read their files and to ask
- * their OCSP responder.
+ * @warning It waits, without a limit, for the registrations that run: they are events of the application. It also
+ * waits for the reloads that run: what they take to read their files and to ask their OCSP responder.
  */
 CERVER_PRIVATE void cerver_tls_end (struct _Cerver *cerver);
 
@@ -998,6 +1003,415 @@ CERVER_PRIVATE CerverTls *cerver_tls_of (const struct _Cerver *cerver);
  * @return the TLS, NULL when the listener does not use it or does not exist
  */
 CERVER_PRIVATE CerverTls *cerver_listener_tls (const struct _Cerver *cerver, const u32 listener_id);
+
+#pragma endregion
+
+#pragma region blocking
+
+/** @internal @brief The most bytes that a blocking connection reads of its socket at once: a record. */
+#define TLS_BLOCKING_READ_SIZE				TLS_BLOCK_SIZE
+
+/**
+ * @internal
+ * @brief The reads that give no plaintext (key updates, empty records) that a receive that never waits does in one
+ * call, so a peer that only sends them does not keep the thread of a poll. What the connection still has after
+ * them is told by tls_blocking_pending (): the fd does not report it.
+ */
+#define TLS_BLOCKING_EMPTY_TURNS			8
+
+/**
+ * @internal
+ * @brief The milliseconds of a piece of a wait for the socket: after each one a handshake asks for its cancel,
+ * and any wait sees that its socket was taken out.
+ */
+#define TLS_BLOCKING_WAIT_MILLISECONDS		256
+
+/**
+ * @internal
+ * @brief The TLS of a connection over a socket that is read and written with poll (), recv () and send (): the
+ * cervers that are not web ones and the TCP clients.
+ *
+ * The core has no lock, so every use of it holds the mutex; the socket is only read and written without waiting
+ * and with the mutex held, and only poll () is called without it. One thread reads at a time (its reader). Any
+ * thread writes, one send at a time: the mutex is released between the records of a send, so its caller holds the
+ * write mutex of the socket, as for a send without TLS.
+ *
+ * A wait for the socket has no deadline when its deadline is NULL, and a thread that waits is not woken up by
+ * tls_blocking_detach () nor by tls_blocking_reader_set (): it sees them within #TLS_BLOCKING_WAIT_MILLISECONDS,
+ * or at once when the socket was shut down before.
+ */
+typedef struct TlsBlocking {
+
+	/** @internal @brief Guards the connection, the fd and the reader. */
+	pthread_mutex_t mutex;
+	/** @internal @brief The core, owned. */
+	TlsConnection *connection;
+	/** @internal @brief The socket, -1 once it was detached; read with __atomic outside the mutex. */
+	int fd;
+	/** @internal @brief Who reads the socket: the queue of a poll thread, NULL for a thread of its own. */
+	const void *reader;
+	/**
+	 * @internal
+	 * @brief The TLS of the client whose connection it is, with a reference: the core counts in it, also when the
+	 * connection outlives its client. NULL in a cerver.
+	 */
+	struct _ClientTls *client_tls;
+
+} TlsBlocking;
+
+/**
+ * @internal
+ * @brief Tells whether whoever waits must give up, see tls_blocking_handshake ().
+ *
+ * @param[in] argument the argument that was given with it
+ * @return true to stop the wait
+ */
+typedef bool (*TlsBlockingCancelled) (void *argument);
+
+/**
+ * @internal
+ * @brief Makes the TLS of a socket, before its handshake.
+ *
+ * @param[in] connection the core, taken also when it fails; it can be NULL
+ * @param[in] fd the socket, that the caller keeps and closes after tls_blocking_detach ()
+ * @return the TLS, NULL without memory or without a core
+ */
+CERVER_PRIVATE TlsBlocking *tls_blocking_create (TlsConnection *connection, const int fd);
+
+/**
+ * @internal
+ * @brief Deletes the TLS of a socket and its core.
+ *
+ * @param[in] blocking_ptr the TLS, it can be NULL
+ * @warning Only when no thread uses it.
+ */
+CERVER_PRIVATE void tls_blocking_delete (void *blocking_ptr);
+
+/**
+ * @internal
+ * @brief Takes the socket out, before it is closed: nothing is read or sent anymore, so a thread that still has
+ * the TLS never reaches the fd that another connection takes.
+ *
+ * What waited for the socket ends with EBADF, and a handshake with #TLS_FAILURE_CLOSED.
+ *
+ * @param[in,out] blocking the TLS
+ * @warning The socket is shut down before, so a thread that sleeps in its poll () wakes up; without it, that
+ * thread can sleep a piece of its wait (#TLS_BLOCKING_WAIT_MILLISECONDS) on an fd that is already of another
+ * connection, that it never reads nor writes.
+ */
+CERVER_PRIVATE void tls_blocking_detach (TlsBlocking *blocking);
+
+/**
+ * @internal
+ * @brief Sets who reads the socket; a receive of another reader that is running stops before it reads again,
+ * once its wait for the socket ends.
+ *
+ * @param[in,out] blocking the TLS
+ * @param[in] reader the queue of a poll thread, NULL for a thread of its own
+ */
+CERVER_PRIVATE void tls_blocking_reader_set (TlsBlocking *blocking, const void *reader);
+
+/**
+ * @internal
+ * @brief Returns who reads the socket now.
+ *
+ * @param[in,out] blocking the TLS
+ * @return the queue of a poll thread, NULL for a thread of its own
+ */
+CERVER_PRIVATE const void *tls_blocking_reader (TlsBlocking *blocking);
+
+/**
+ * @internal
+ * @brief Advances the handshake with what the socket has and sends what it wrote; it never waits.
+ *
+ * @param[in,out] blocking the TLS
+ * @param[out] received whether the socket gave bytes, it can be NULL
+ * @retval TLS_STEP_DONE the handshake ended and everything that it wrote was sent
+ * @retval TLS_STEP_READ it needs more records of the peer
+ * @retval TLS_STEP_WRITE what it wrote waits for the socket
+ * @retval TLS_STEP_FAILED the handshake failed: its reason was counted (tls_blocking_failure ()) and its alert was
+ * sent if the socket took it. Or the socket failed after the handshake ended, with what it wrote last still to
+ * be sent: the connection is established and counted as one, tls_blocking_failure () is #TLS_FAILURE_NONE, and
+ * its owner closes it
+ */
+CERVER_PRIVATE TlsStep tls_blocking_handshake_step (TlsBlocking *blocking, bool *received);
+
+/**
+ * @internal
+ * @brief Ends a handshake that its owner gives up (its deadline, a full table) and counts its reason.
+ *
+ * @param[in,out] blocking the TLS, in its handshake
+ * @param[in] failure the reason
+ */
+CERVER_PRIVATE void tls_blocking_handshake_fail (TlsBlocking *blocking, const TlsFailure failure);
+
+/**
+ * @internal
+ * @brief Returns why the handshake failed.
+ *
+ * @param[in,out] blocking the TLS
+ * @return the reason, #TLS_FAILURE_NONE when it did not fail
+ */
+CERVER_PRIVATE TlsFailure tls_blocking_failure (TlsBlocking *blocking);
+
+/**
+ * @internal
+ * @brief Runs the handshake until it ends, waiting for the socket.
+ *
+ * @param[in,out] blocking the TLS
+ * @param[in] deadline when it gives up, in the monotonic clock; NULL for none
+ * @param[in] cancelled asked before each piece of a wait (#TLS_BLOCKING_WAIT_MILLISECONDS), also when the peer
+ * keeps the socket ready; NULL to never cancel
+ * @param[in] argument the argument of cancelled
+ * @return #TLS_FAILURE_NONE when the connection is established and everything that it wrote was sent; the
+ * reason when it is not: a cancel or a socket that was taken out is #TLS_FAILURE_CLOSED. A connection that was
+ * established and whose socket failed or did not take what was left before the deadline returns
+ * #TLS_FAILURE_SYSTEM or #TLS_FAILURE_TIMEOUT, that are not counted: its handshake did end
+ */
+CERVER_PRIVATE TlsFailure tls_blocking_handshake (
+	TlsBlocking *blocking, const struct timespec *deadline,
+	const TlsBlockingCancelled cancelled, void *argument
+);
+
+/**
+ * @internal
+ * @brief Reads plaintext without waiting for the socket: what the connection already has first, then what the
+ * socket has, in at most #TLS_BLOCKING_EMPTY_TURNS reads that give none.
+ *
+ * @param[in,out] blocking the TLS, after its handshake
+ * @param[in] reader who calls: the queue of its poll thread, NULL for a thread of its own
+ * @param[out] buffer where the plaintext is written
+ * @param[in] size the size of buffer, more than 0
+ * @return the bytes; 0 when the peer ended, with its close_notify or without it; -1 with errno: EAGAIN when
+ * there is no plaintext yet or the socket has another reader, ECONNRESET when the session failed, EBADF when
+ * the socket was taken out, or the one of the socket
+ * @note After EAGAIN the socket can still have bytes (the reads of the call ended), that its poll () reports, and
+ * the connection can still have records, that only tls_blocking_pending () tells.
+ */
+CERVER_PRIVATE ssize_t tls_blocking_receive (
+	TlsBlocking *blocking, const void *reader, void *buffer, const size_t size
+);
+
+/**
+ * @internal
+ * @brief Reads plaintext, waiting for the socket until a deadline that bytes without plaintext never move.
+ *
+ * @param[in,out] blocking the TLS, after its handshake
+ * @param[in] reader who calls, see tls_blocking_receive ()
+ * @param[out] buffer where the plaintext is written
+ * @param[in] size the size of buffer
+ * @param[in] deadline when it gives up, in the monotonic clock; NULL to wait without one
+ * @return as tls_blocking_receive (), with EAGAIN when the deadline expired
+ */
+CERVER_PRIVATE ssize_t tls_blocking_receive_until (
+	TlsBlocking *blocking, const void *reader, void *buffer, const size_t size, const struct timespec *deadline
+);
+
+/**
+ * @internal
+ * @brief Returns whether a receive would give something that the socket will not report again: early data,
+ * decrypted bytes, records that wait or the end of the peer.
+ *
+ * @param[in,out] blocking the TLS
+ * @return true when a receive is worth a call before the socket is waited for
+ */
+CERVER_PRIVATE bool tls_blocking_pending (TlsBlocking *blocking);
+
+/**
+ * @internal
+ * @brief Encrypts and sends all the parts, waiting for the socket until the deadline.
+ *
+ * @param[in,out] blocking the TLS, after its handshake
+ * @param[in] parts the plaintext
+ * @param[in] n_parts how many parts
+ * @param[in] deadline when it gives up, in the monotonic clock; NULL for none
+ * @param[out] sent every byte when it succeeds; when it fails, the plaintext bytes that this send saw leave in
+ * whole records, that can be less than the ones that left; it can be NULL
+ * @param[out] error the errno when it fails (EAGAIN for the deadline, EPIPE for a session that failed or that
+ * was closed, EBADF for a socket that was taken out), it can be NULL
+ * @retval 0 everything was sent
+ * @retval 1 it failed
+ * @warning After a send fails the connection can only be closed: records of it can still wait in the output,
+ * so a send that follows would continue a message that was cut.
+ */
+CERVER_PRIVATE u8 tls_blocking_send_vector_until (
+	TlsBlocking *blocking, const struct iovec *parts, const int n_parts,
+	const struct timespec *deadline, size_t *sent, int *error
+);
+
+/**
+ * @internal
+ * @brief Reads, encrypts and sends bytes of a file; there is no sendfile () with TLS.
+ *
+ * @param[in,out] blocking the TLS, after its handshake
+ * @param[in] file_fd the file
+ * @param[in,out] offset where to read, moved with what was read; NULL for the current offset of the file
+ * @param[in] size how many bytes
+ * @param[in] deadline when it gives up, in the monotonic clock; NULL for none
+ * @param[out] sent as in tls_blocking_send_vector_until ()
+ * @param[out] error as in tls_blocking_send_vector_until (), 0 when the file ended before size bytes: what was
+ * read of it was sent
+ * @retval 0 everything was sent
+ * @retval 1 it failed or the file ended before
+ */
+CERVER_PRIVATE u8 tls_blocking_send_file_until (
+	TlsBlocking *blocking, const int file_fd, off_t *offset, const size_t size,
+	const struct timespec *deadline, size_t *sent, int *error
+);
+
+/**
+ * @internal
+ * @brief Writes the close_notify of an established connection and sends what waits once; it never waits.
+ *
+ * @param[in,out] blocking the TLS
+ */
+CERVER_PRIVATE void tls_blocking_close (TlsBlocking *blocking);
+
+#pragma endregion
+
+#pragma region handshakes
+
+/** @internal @brief The handshakes that a thread of handshakes runs at once: 2^10. */
+#define TLS_HANDSHAKES_MAX					1024
+
+/** @internal @brief The connections that the accept left for a thread of handshakes and that it has not taken: 2^6. */
+#define TLS_HANDSHAKES_INCOMING				64
+
+/** @internal @brief The threads that register the connections whose handshake ended, the ones of the thpool "tls". */
+#define TLS_REGISTER_THREADS				2
+
+/** @internal @brief The connections whose handshake ended that wait for a thread that registers them: 2^8. */
+#define TLS_REGISTER_QUEUE					256
+
+/** @internal @brief The name of the thpool that registers the connections whose handshake ended. */
+#define TLS_REGISTER_NAME					"tls"
+
+/** @internal @brief The name of a thread of handshakes, with its number: the kernel keeps 15 characters of it. */
+#define TLS_HANDSHAKES_THREAD_NAME			"tls-hands-%u"
+
+/**
+ * @internal
+ * @brief Starts the threads that run the handshakes of a cerver that is not a web one, and the thpool that
+ * registers the connections once theirs ended, so the events of the application never run in a thread of
+ * handshakes.
+ *
+ * @param[in,out] cerver the cerver
+ * @param[in,out] tls its TLS, with its settings frozen
+ * @retval 0 started
+ * @retval 1 without memory, or a thread was not created: tls_handshakes_end () releases what was made
+ */
+CERVER_PRIVATE u8 tls_handshakes_start (struct _Cerver *cerver, CerverTls *tls);
+
+/**
+ * @internal
+ * @brief Ends the threads of handshakes, that drop the connections that they still had (counted as
+ * #TLS_FAILURE_REJECTED), and the thpool: a registration that runs ends first, the ones that wait are dropped.
+ *
+ * @param[in,out] cerver the cerver
+ * @param[in,out] tls its TLS
+ * @note What a late tls_handshakes_dispatch () reads stays until tls_handshakes_delete ().
+ */
+CERVER_PRIVATE void tls_handshakes_end (struct _Cerver *cerver, CerverTls *tls);
+
+/**
+ * @internal
+ * @brief Releases what tls_handshakes_start () made, after tls_handshakes_end ().
+ *
+ * @param[in] handshakes_ptr CerverTls.handshakes, it can be NULL
+ */
+CERVER_PRIVATE void tls_handshakes_delete (void *handshakes_ptr);
+
+/**
+ * @internal
+ * @brief Gives a connection that was just accepted its TLS and leaves it to a thread of handshakes; once its
+ * handshake ends, a thread of the thpool "tls" calls cerver_register_new_connection_ready () with it.
+ *
+ * @param[in,out] cerver the cerver, with TLS
+ * @param[in,out] connection the connection, with its socket; from a success on it belongs to the handshakes
+ * @retval 0 the connection waits for its handshake
+ * @retval 1 without memory, with the cerver ending or with too many connections waiting: it was counted as
+ * #TLS_FAILURE_REJECTED and its caller drops it
+ */
+CERVER_PRIVATE u8 tls_handshakes_dispatch (struct _Cerver *cerver, struct _Connection *connection);
+
+#pragma endregion
+
+#pragma region client
+
+struct _Client;
+struct _Socket;
+
+/**
+ * @internal
+ * @brief The TLS of a client.
+ */
+typedef struct _ClientTls {
+
+	/** @internal @brief The references: the client has one, and each of its connections another one. */
+	unsigned int references;
+
+	/** @internal @brief The settings, owned. */
+	TlsSettings *settings;
+
+	/** @internal @brief Guards the context, that the first connection makes. */
+	pthread_mutex_t mutex;
+	/** @internal @brief The context of its connections, with the sessions that they resume. */
+	CryptoTlsContext *context;
+
+	/** @internal @brief The counters of its connections, that outlive them. */
+	TlsCounters counters;
+
+} ClientTls;
+
+/**
+ * @internal
+ * @brief Releases a reference to the TLS of a client, that is deleted with the last one.
+ *
+ * @param[in] client_tls_ptr the TLS, it can be NULL
+ * @threadsafety Safe from any thread that has a reference.
+ */
+CERVER_HIDDEN void client_tls_delete (void *client_tls_ptr);
+
+/**
+ * @internal
+ * @brief Takes a reference to the TLS that a client has now, so client_set_tls () does not delete it meanwhile.
+ *
+ * @param[in] client the client
+ * @return the TLS, released with client_tls_delete (), NULL for a client in the clear
+ * @threadsafety Safe from any thread, without the lock of the client.
+ */
+CERVER_HIDDEN ClientTls *client_tls_take (const struct _Client *client);
+
+/**
+ * @internal
+ * @brief Gives the socket of a client a new TLS for its fd, before its connect (): from then on nothing is sent
+ * nor read in the clear, as the core refuses both before the handshake ends.
+ *
+ * @param[in,out] client_tls the TLS of the client
+ * @param[in,out] socket the socket, with an fd that is not connected
+ * @param[in] host the host of the connection: the name that is verified, unless the settings have one
+ * @param[in] port the port of the connection
+ * @retval 0 the socket has its TLS
+ * @retval 1 without memory, or the context could not be made (it was logged)
+ */
+CERVER_HIDDEN u8 client_tls_prepare (
+	ClientTls *client_tls, struct _Socket *socket, const char *host, const u16 port
+);
+
+/**
+ * @internal
+ * @brief Runs the handshake of a socket that client_tls_prepare () prepared, once it is connected and with the
+ * deadline of the settings.
+ *
+ * @param[in] client_tls the TLS of the client
+ * @param[in,out] socket the socket
+ * @param[in] cancelled as in tls_blocking_handshake ()
+ * @param[in] argument the argument of cancelled
+ * @return as tls_blocking_handshake ()
+ */
+CERVER_HIDDEN TlsFailure client_tls_handshake (
+	const ClientTls *client_tls, struct _Socket *socket, const TlsBlockingCancelled cancelled, void *argument
+);
 
 #pragma endregion
 
