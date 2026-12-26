@@ -489,6 +489,8 @@ CERVER_HIDDEN HttpResponse *catch_all;
 
 /** @internal @brief The 413 response. */
 CERVER_HIDDEN HttpResponse *payload_too_large_error;
+/** @internal @brief The 415 of a multi-part request to a route that does not take them. */
+CERVER_HIDDEN HttpResponse *unsupported_media_type_error;
 /** @internal @brief The 414 response. */
 CERVER_HIDDEN HttpResponse *uri_too_long_error;
 /** @internal @brief The 431 response. */
@@ -684,6 +686,15 @@ CERVER_HIDDEN int http_receive_handle_body (
  * @return true for a multipart form
  */
 CERVER_HIDDEN bool is_multipart (const char *content);
+
+/**
+ * @internal
+ * @brief Returns whether the route of a request takes multi-part requests.
+ *
+ * @param[in] http_receive the receive, with its endpoint
+ * @return true with HTTP_ROUTE_MODIFIER_MULTI_PART or with handlers of its own for the parts
+ */
+CERVER_HIDDEN bool http_receive_takes_multi_part (const struct _HttpReceive *http_receive);
 
 /**
  * @internal

@@ -469,6 +469,16 @@ static const CerverHttpPartHandlers *http_receive_mpart_callbacks (const HttpRec
 
 }
 
+bool http_receive_takes_multi_part (const HttpReceive *http_receive) {
+
+	const HttpEndpoint *endpoint = http_receive->endpoint;
+
+	return endpoint && (
+		(endpoint->resolved.modifier == HTTP_ROUTE_MODIFIER_MULTI_PART) || http_receive_mpart_callbacks (http_receive)
+	);
+
+}
+
 // the status of the response of a request that a method of the application rejected: the one that it returned
 // when it is an error, a 400 otherwise
 static CerverHttpStatus http_receive_mpart_rejection (const CerverHttpStatus status) {

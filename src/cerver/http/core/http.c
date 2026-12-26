@@ -82,6 +82,7 @@ HttpResponse *server_error = NULL;
 HttpResponse *catch_all = NULL;
 
 HttpResponse *payload_too_large_error = NULL;
+HttpResponse *unsupported_media_type_error = NULL;
 HttpResponse *uri_too_long_error = NULL;
 HttpResponse *header_fields_too_large_error = NULL;
 HttpResponse *request_timeout_error = NULL;
@@ -506,6 +507,10 @@ static unsigned int cerver_http_init_responses (void) {
 		HTTP_STATUS_PAYLOAD_TOO_LARGE, "error", "Payload too large!"
 	);
 
+	unsupported_media_type_error = http_response_create_json_key_value (
+		HTTP_STATUS_UNSUPPORTED_MEDIA_TYPE, "error", "Unsupported media type!"
+	);
+
 	uri_too_long_error = http_response_create_json_key_value (
 		HTTP_STATUS_URI_TOO_LONG, "error", "URI too long!"
 	);
@@ -558,7 +563,8 @@ static unsigned int cerver_http_init_responses (void) {
 		&& bad_auth_error && not_found_error
 		&& server_error
 		&& catch_all
-		&& payload_too_large_error && uri_too_long_error
+		&& payload_too_large_error && unsupported_media_type_error
+		&& uri_too_long_error
 		&& header_fields_too_large_error
 		&& request_timeout_error
 		&& method_not_allowed_error && not_implemented_error
@@ -735,6 +741,8 @@ static void cerver_http_end_responses (void) {
 
 	http_response_delete (payload_too_large_error);
 	payload_too_large_error = NULL;
+	http_response_delete (unsupported_media_type_error);
+	unsupported_media_type_error = NULL;
 	http_response_delete (uri_too_long_error);
 	uri_too_long_error = NULL;
 	http_response_delete (header_fields_too_large_error);

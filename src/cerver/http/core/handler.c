@@ -1839,7 +1839,42 @@ static int http_receive_handle_expect_continue (HttpReceive *http_receive) {
 
 }
 
-// prepares the multi-part parser of an authenticated request to a route
+// creates the multi-part parser with the boundary of the request
+// returns 0 on success, 1 if the request was rejected
+static int http_receive_handle_headers_boundary (HttpReceive *http_receive, const String *content_type) {
+
+	int retval = 0;
+
+	http_receive->is_multi_part = true;
+
+	// its files are written while its body is parsed: by a thread of a pool, never by an event loop
+	http_receive->body_off_loop = (http_receive->connection != NULL);
+
+	char boundary[HTTP_MULTI_PART_BOUNDARY_MAX_SIZE] = { 0 };
+	if (!http_mpart_get_boundary (
+		boundary, content_type->str, (unsigned int) content_type->len
+	)) {
+		http_receive->body_handler = http_receive_handle_mpart_body;
+
+		if (http_receive_init_mpart_parser (http_receive, boundary)) {
+			retval = http_receive->responded ? 1 : http_receive_reject (
+				http_receive, server_error, HTTP_RECEIVE_STATUS_UPLOAD_ERROR
+			);
+		}
+	}
+
+	// a multi-part request without a boundary can not be parsed
+	else {
+		retval = http_receive_reject (
+			http_receive, bad_request_error, HTTP_RECEIVE_STATUS_PARSER_ERROR
+		);
+	}
+
+	return retval;
+
+}
+
+// prepares a multi-part request to a route that takes them: any other one rejects it before its body
 // returns 0 on success, 1 if the request was rejected
 static int http_receive_handle_headers_multi_part (HttpReceive *http_receive) {
 
@@ -1847,30 +1882,9 @@ static int http_receive_handle_headers_multi_part (HttpReceive *http_receive) {
 
 	const String *content_type = http_receive->request->headers[HTTP_HEADER_CONTENT_TYPE];
 	if (content_type && is_multipart (content_type->str)) {
-		http_receive->is_multi_part = true;
-
-		// its files are written while its body is parsed: by a thread of a pool, never by an event loop
-		http_receive->body_off_loop = (http_receive->connection != NULL);
-
-		char boundary[HTTP_MULTI_PART_BOUNDARY_MAX_SIZE] = { 0 };
-		if (!http_mpart_get_boundary (
-			boundary, content_type->str, (unsigned int) content_type->len
-		)) {
-			http_receive->body_handler = http_receive_handle_mpart_body;
-
-			if (http_receive_init_mpart_parser (http_receive, boundary)) {
-				retval = http_receive->responded ? 1 : http_receive_reject (
-					http_receive, server_error, HTTP_RECEIVE_STATUS_UPLOAD_ERROR
-				);
-			}
-		}
-
-		// a multi-part request without a boundary can not be parsed
-		else {
-			retval = http_receive_reject (
-				http_receive, bad_request_error, HTTP_RECEIVE_STATUS_PARSER_ERROR
-			);
-		}
+		retval = http_receive_takes_multi_part (http_receive) ?
+			http_receive_handle_headers_boundary (http_receive, content_type) :
+			http_receive_reject (http_receive, unsupported_media_type_error, HTTP_RECEIVE_STATUS_REJECTED);
 	}
 
 	return retval;
