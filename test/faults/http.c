@@ -59,6 +59,10 @@
 #define FAULTS_HTTP_JSON_LONG_VALUE_SIZE	512
 #define FAULTS_HTTP_JSON_LONG_BODY_SIZE		(FAULTS_HTTP_JSON_LONG_VALUE_SIZE + 64)
 
+// a response whose header does not fit in its own buffer
+#define FAULTS_HTTP_RESPONSE_BODY		"body"
+#define FAULTS_HTTP_RESPONSE_VALUE_SIZE	(HTTP_RESPONSE_HEADER_BUFFER_SIZE << 1)
+
 // the workers of a cerver that has none
 #define FAULTS_HTTP_WORKERS_JSON		"{\"workers\": []}"
 
@@ -474,6 +478,48 @@ static void faults_http_fields_grow (void) {
 
 #pragma endregion
 
+// a response whose header could not be allocated is not compiled with only its body
+static void faults_http_response_compile (void) {
+
+	char value[FAULTS_HTTP_RESPONSE_VALUE_SIZE] = { 0 };
+	(void) memset (value, 'v', FAULTS_HTTP_RESPONSE_VALUE_SIZE - 1);
+
+	HttpResponse *response = http_response_create (
+		HTTP_STATUS_OK, FAULTS_HTTP_RESPONSE_BODY, strlen (FAULTS_HTTP_RESPONSE_BODY)
+	);
+	test_check_ptr (response);
+	test_check_unsigned_eq (http_response_add_header (response, HTTP_HEADER_LOCATION, value), 0, NULL);
+
+	http_response_compile_header (response);
+	const size_t header_len = response->header_len;
+
+	// another status releases the header
+	http_response_set_status (response, HTTP_STATUS_CREATED);
+	http_response_set_status (response, HTTP_STATUS_OK);
+	test_check_null_ptr (response->header);
+
+	const unsigned int triggered = faults_triggered (FAULTS_FUNCTION_MALLOC);
+
+	// one more byte than the header, its null byte
+	faults_arm (FAULTS_FUNCTION_MALLOC, true, header_len + 1);
+	const u8 result = http_response_compile (response);
+	faults_disarm (FAULTS_FUNCTION_MALLOC);
+
+	test_check_unsigned_eq (faults_triggered (FAULTS_FUNCTION_MALLOC), triggered + 1, "the header did not fail");
+	test_check_unsigned_eq (result, 1, "a response without its header was compiled");
+	test_check_null_ptr (response->res);
+
+	// with memory again, it is compiled with its header
+	test_check_unsigned_eq (http_response_compile (response), 0, NULL);
+	test_check_unsigned_eq (response->res_len, header_len + strlen (FAULTS_HTTP_RESPONSE_BODY), NULL);
+
+	http_response_delete (response);
+
+	http_response_compile_header (NULL);
+	test_check_unsigned_eq (http_response_compile (NULL), 1, NULL);
+
+}
+
 void faults_tests_http (void) {
 
 	(void) printf ("Testing FAULTS http...\n");
@@ -489,6 +535,7 @@ void faults_tests_http (void) {
 
 	faults_http_json_body ();
 	faults_http_json_body_long ();
+	faults_http_response_compile ();
 
 	http_responses_end ();
 	cerver_http_delete (responses_cerver);

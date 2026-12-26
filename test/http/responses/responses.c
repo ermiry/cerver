@@ -545,6 +545,10 @@ static void test_http_response_header_invalid (void) {
 	test_check_unsigned_eq (http_response_header_set (response, HTTP_HEADER_LOCATION, "/home\nX-Other: 1"), 1, NULL);
 	test_check_unsigned_eq (http_response_add_header (response, HTTP_HEADER_LOCATION, "/home\r"), 1, NULL);
 	test_check_unsigned_eq (http_response_add_custom_header (response, HTTP_HEADER_LOCATION, "/home%s", "\r\nX-Other: 1"), 1, NULL);
+
+	// a NUL can only be seen in a value that is formatted, and it does not cut it
+	test_check_unsigned_eq (http_response_add_custom_header (response, HTTP_HEADER_LOCATION, "/ho%cme", '\0'), 1, NULL);
+
 	test_check_unsigned_eq (http_response_header_add_with_name (response, "X-Trace", "one\r\ntwo"), 1, NULL);
 	test_check_unsigned_eq (http_response_add_cors_header (response, "https://ermiry.com\r\nX-Other: 1"), 1, NULL);
 
@@ -565,11 +569,6 @@ static void test_http_response_header_invalid (void) {
 	test_check_unsigned_eq (http_response_header_remove (NULL, HTTP_HEADER_LOCATION), 0, NULL);
 	test_check_null_ptr (http_response_header_get (NULL, HTTP_HEADER_LOCATION, 0, NULL));
 
-	// a value written with a format that does not fit is not added cut
-	char format_value[TEST_FORMAT_LEN] = { 0 };
-	(void) memset (format_value, 'f', TEST_FORMAT_LEN - 1);
-	test_check_unsigned_eq (http_response_add_custom_header (response, HTTP_HEADER_LOCATION, "%s", format_value), 1, NULL);
-
 	test_check_unsigned_eq (response->headers.count, 0, NULL);
 	test_check_unsigned_eq (response->headers.length, 0, NULL);
 
@@ -588,6 +587,99 @@ static void test_http_response_header_invalid (void) {
 	test_check_true (!memcmp ((const char *) response->header + response->header_len - 4, "\r\n\r\n", 4));
 
 	http_response_delete (response);
+
+}
+
+// a value written with a format is never cut: it is added whole, or not at all when the headers have no room for it
+static void test_http_response_custom_header_long (void) {
+
+	HttpResponse *response = test_http_response_new ();
+
+	char *value = (char *) malloc (HTTP_HEADERS_BUFFER_MAX + 1);
+	test_check_ptr (value);
+	(void) memset (value, 'f', HTTP_HEADERS_BUFFER_MAX);
+	value[HTTP_HEADERS_BUFFER_MAX] = '\0';
+
+	const size_t lengths[] = {
+		HTTP_RESPONSE_HEADER_FORMAT_SIZE - 2, HTTP_RESPONSE_HEADER_FORMAT_SIZE - 1,
+		HTTP_RESPONSE_HEADER_FORMAT_SIZE, TEST_FORMAT_LEN
+	};
+
+	for (size_t idx = 0; idx < sizeof (lengths) / sizeof (lengths[0]); idx++) {
+		test_check_unsigned_eq (
+			http_response_add_custom_header (response, HTTP_HEADER_LOCATION, "%.*s", (int) lengths[idx], value), 0, NULL
+		);
+
+		size_t length = 0;
+		test_check_ptr (http_response_header_get (response, HTTP_HEADER_LOCATION, 0, &length));
+		test_check_unsigned_eq (length, lengths[idx], NULL);
+	}
+
+	test_check_unsigned_eq (http_response_add_custom_header (response, HTTP_HEADER_LOCATION, "%s", value), 1, NULL);
+	test_check_unsigned_eq (http_response_add_custom_header (response, HTTP_HEADER_LOCATION, "%s%s", value, value), 1, NULL);
+
+	size_t kept = 0;
+	test_check_ptr (http_response_header_get (response, HTTP_HEADER_LOCATION, 0, &kept));
+	test_check_unsigned_eq (kept, TEST_FORMAT_LEN, NULL);
+	test_check_unsigned_eq (response->headers.count, 1, NULL);
+
+	free (value);
+	http_response_delete (response);
+
+}
+
+// a response whose headers have no room for the ones of its body is not compiled: it is never sent without them
+static void test_http_response_incomplete (void) {
+
+	HttpResponse *response = test_http_response_new ();
+
+	for (unsigned int idx = 0; idx < HTTP_HEADERS_FIELDS_MAX; idx++) {
+		test_check_unsigned_eq (http_response_header_add (response, HTTP_HEADER_VIA, "v"), 0, NULL);
+	}
+
+	// the header that was compiled before does not have it either
+	http_response_compile_header (response);
+	test_check_ptr (response->header);
+
+	test_check_unsigned_eq (http_response_add_content_length_header (response, 16), 1, NULL);
+	test_check_unsigned_eq (http_response_compile (response), 1, NULL);
+	test_check_null_ptr (response->header);
+	test_check_null_ptr (response->res);
+
+	// a response that is reset is a new one
+	http_response_reset (response);
+	test_check_unsigned_eq (http_response_add_content_length_header (response, 16), 0, NULL);
+	test_check_unsigned_eq (http_response_compile (response), 0, NULL);
+
+	http_response_delete (response);
+
+}
+
+// the threads of a cerver that started read its headers without a lock
+static void test_http_response_defaults_started (void) {
+
+	HttpCerver *started = cerver_http_new ();
+	test_check_ptr (started);
+
+	test_check_unsigned_eq (cerver_http_add_responses_header (started, HTTP_HEADER_ETAG, "kept"), 0, NULL);
+
+	started->global_reference = true;
+	test_check_unsigned_eq (cerver_http_add_responses_header (started, HTTP_HEADER_ETAG, "late"), 1, NULL);
+	test_check_unsigned_eq (cerver_http_add_responses_header (started, HTTP_HEADER_VIA, "late"), 1, NULL);
+	test_check_unsigned_eq (cerver_http_add_responses_header_with_name (started, "ETag", "late"), 1, NULL);
+	test_check_unsigned_eq (cerver_http_add_responses_header_with_name (started, "X-Late", "late"), 1, NULL);
+	started->global_reference = false;
+
+	test_check_unsigned_eq (started->response_headers.count, 1, NULL);
+
+	size_t length = 0;
+	const char *value = http_headers_field_value (
+		&started->response_headers, http_headers_find (&started->response_headers, HTTP_HEADER_ETAG, 0), &length
+	);
+	test_check_unsigned_eq (length, strlen ("kept"), NULL);
+	test_check (!memcmp (value, "kept", length), "the default header changed");
+
+	cerver_http_delete (started);
 
 }
 
@@ -1114,6 +1206,9 @@ void http_tests_responses (void) {
 	test_http_response_header_set ();
 	test_http_response_header_by_name ();
 	test_http_response_header_invalid ();
+	test_http_response_custom_header_long ();
+	test_http_response_incomplete ();
+	test_http_response_defaults_started ();
 	test_http_response_header_compiled_again ();
 	test_http_response_header_defaults ();
 	test_http_response_header_connection ();
