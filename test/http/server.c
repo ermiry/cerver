@@ -944,6 +944,9 @@ typedef struct ServerTestOptions {
 	// the max size of the body of a request, 0 keeps the default
 	size_t max_body_size;
 
+	// the most bytes that a range without an end of a video sends, 0 is the default
+	size_t video_chunk_size;
+
 	// the cerver keeps the files of the uploads instead of deleting them when their request is done
 	bool keep_uploads;
 
@@ -977,6 +980,7 @@ static ServerTestOptions server_test_options_default (void) {
 		CERVER_HTTP_DEFAULT_HEADERS_TIMEOUT, CERVER_HTTP_DEFAULT_REQUEST_TIMEOUT,
 		0,
 		SERVER_TEST_DEFAULT_WAIT_TIMEOUT, SERVER_TEST_IO_THREADS, 0,
+		0,
 		0,
 		false,
 		NULL
@@ -1362,6 +1366,8 @@ static Cerver *server_test_cerver_create (
 	cerver_http_set_send_timeout_milliseconds (http_cerver, options->response_send_timeout);
 
 	if (options->max_body_size) cerver_http_set_max_body_size (http_cerver, options->max_body_size);
+
+	cerver_http_set_video_chunk_size (http_cerver, options->video_chunk_size);
 
 	if (options->instance) {
 		test_check_unsigned_eq (
@@ -2388,6 +2394,31 @@ static void server_test_video_ranges (const u16 port) {
 
 }
 
+// the headers of a range without an end that has the whole video
+static void server_test_video_whole_range (const u16 port) {
+
+	const int fd = server_test_connect (port);
+	server_test_send (fd, nonblocking_video_request);
+
+	char response[SERVER_TEST_RESPONSE_SIZE] = { 0 };
+	const size_t received = server_test_read_large (fd, response, sizeof (response) - 1);
+	response[received] = '\0';
+	(void) close (fd);
+
+	char header[SERVER_TEST_RESPONSE_SIZE >> 1] = { 0 };
+	(void) snprintf (
+		header, sizeof (header), "bytes 0-%zu/%zu\r\n",
+		(size_t) SERVER_TEST_FILE_SIZE - 1, (size_t) SERVER_TEST_FILE_SIZE
+	);
+	test_check_ptr (strstr (response, header));
+
+	(void) snprintf (header, sizeof (header), "Content-Length: %zu\r\n", (size_t) SERVER_TEST_FILE_SIZE);
+	test_check_ptr (strstr (response, header));
+
+}
+
+#define SERVER_TEST_VIDEO_CHUNK_SIZE		(1 << 12)
+
 // a full non blocking socket buffer waits until the client reads,
 // before, send () and sendfile () gave up after a few retries and the response arrived truncated
 static void test_server_nonblocking (void) {
@@ -2415,6 +2446,30 @@ static void test_server_nonblocking (void) {
 	);
 
 	server_test_video_ranges (server->port);
+
+	server_test_stop (server);
+
+	// each cerver has the size of the piece of its videos
+	options.video_chunk_size = SERVER_TEST_VIDEO_CHUNK_SIZE;
+	server = server_test_start (&options);
+
+	server_test_nonblocking_response (
+		server->port, nonblocking_video_request, status_partial_content, SERVER_TEST_VIDEO_CHUNK_SIZE
+	);
+
+	server_test_video_ranges (server->port);
+
+	server_test_stop (server);
+
+	// a size over the biggest one is no limit
+	options.video_chunk_size = SIZE_MAX;
+	server = server_test_start (&options);
+
+	server_test_nonblocking_response (
+		server->port, nonblocking_video_request, status_partial_content, SERVER_TEST_FILE_SIZE
+	);
+
+	server_test_video_whole_range (server->port);
 
 	server_test_stop (server);
 
