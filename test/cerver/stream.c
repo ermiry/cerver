@@ -590,9 +590,9 @@ static void stream_add_token (
 
 }
 
-static void stream_add_file (StreamBuffer *buffer, const u32 request_type) {
+static void stream_add_file (StreamBuffer *buffer, const u32 request_type, const size_t file_len) {
 
-	Packet *packet = file_header_packet_create (request_type, stream_file_name, 0);
+	Packet *packet = file_header_packet_create (request_type, stream_file_name, file_len);
 	test_check_ptr (packet);
 	test_check ((buffer->length + packet->packet_size) <= STREAM_BUFFER_SIZE, "the buffer is full");
 
@@ -3237,7 +3237,7 @@ static void stream_files_request (
 	stream_files_access (fd, access);
 
 	StreamBuffer buffer = { { 0 }, 0 };
-	stream_add_file (&buffer, request_type);
+	stream_add_file (&buffer, request_type, 0);
 	stream_add_app (&buffer, 1);
 	stream_send (fd, &buffer);
 
@@ -3279,6 +3279,48 @@ static void stream_files (const StreamFilesData data, const StreamFilesAccess ac
 
 }
 
+// a cerver without an uploads path ends the connection of a file: its bytes are never read as packets, although
+// they have some, and they come in the read of the request or after it
+static void stream_files_rejected_read (const CerverHandlerType handler_type, const bool one_read) {
+
+	const u16 port = stream_port++;
+	Cerver *cerver = stream_files_cerver_create (port, handler_type, STREAM_FILES_ACCESS_NONE);
+	stream_files_data_set (cerver, STREAM_FILES_DATA_OWN);
+
+	StreamBuffer file = { { 0 }, 0 };
+	stream_add_app (&file, STREAM_PACKETS);
+
+	StreamBuffer buffer = { { 0 }, 0 };
+	stream_add_file (&buffer, REQUEST_PACKET_TYPE_SEND_FILE, file.length);
+
+	// the first read of the connection ends with the request, or it has the whole file
+	if (!one_read) cerver_set_receive_buffer_size (cerver, buffer.length);
+	stream_add_app (&buffer, STREAM_PACKETS);
+
+	StreamCerver stream;
+	stream_cerver_start (&stream, cerver, port);
+
+	const int fd = stream_connect (port);
+	stream_send (fd, &buffer);
+	stream_wait_close (fd);
+
+	stream_cerver_stop (&stream);
+
+	test_check_unsigned_eq (stream_app_packets, 0, "the bytes of a rejected file were handled as packets");
+
+}
+
+static void stream_files_rejected (const CerverHandlerType handler_type) {
+
+	stream_files_rejected_read (handler_type, false);
+	stream_files_rejected_read (handler_type, true);
+
+}
+
+static void test_stream_files_rejected_poll (void) { stream_files_rejected (CERVER_HANDLER_TYPE_POLL); }
+
+static void test_stream_files_rejected_threads (void) { stream_files_rejected (CERVER_HANDLER_TYPE_THREADS); }
+
 static void test_stream_files_none (void) { stream_files (STREAM_FILES_DATA_NONE, STREAM_FILES_ACCESS_NONE); }
 
 static void test_stream_files_app_data (void) { stream_files (STREAM_FILES_DATA_APP, STREAM_FILES_ACCESS_NONE); }
@@ -3297,6 +3339,8 @@ static const StreamTest stream_tests[] = {
 	{ "files-none", test_stream_files_none },
 	{ "files-app-data", test_stream_files_app_data },
 	{ "files-own-data", test_stream_files_own_data },
+	{ "files-rejected-poll", test_stream_files_rejected_poll },
+	{ "files-rejected-threads", test_stream_files_rejected_threads },
 	{ "files-auth", test_stream_files_auth },
 	{ "files-admin", test_stream_files_admin },
 	{ "files-admin-app-data", test_stream_files_admin_app_data },

@@ -674,6 +674,58 @@ static void test_files_send_stalled (Client *client, Connection *connection) {
 
 }
 
+#define FILES_REJECTED_REQUESTS			4
+
+// the bytes of a file that its socket already has when a cerver without an uploads path rejects it are not read as
+// packets: the ones that do not fit in the buffer of the packet of the file are requests
+static void test_files_send_rejected (const FilesCerver *files_cerver) {
+
+	const FileCerver *file_cerver = (const FileCerver *) files_cerver->cerver->cerver_data;
+
+	const u64 requests = CERVER_STATS_GET (file_cerver->stats->n_files_requests);
+
+	Packet *request = file_header_packet_create (REQUEST_PACKET_TYPE_GET_FILE, FILES_MISSING_NAME, 0);
+	test_check_ptr (request);
+
+	Packet *upload = file_header_packet_create (REQUEST_PACKET_TYPE_SEND_FILE, FILES_SENT_NAME, FILES_SIZE);
+	test_check_ptr (upload);
+
+	const size_t buffer_size = files_cerver->cerver->receive_buffer_size;
+	const size_t size = buffer_size + (FILES_REJECTED_REQUESTS * request->packet_size);
+	char *bytes = (char *) malloc (size);
+	test_check_ptr (bytes);
+
+	(void) memset (bytes, 'f', buffer_size);
+	(void) memcpy (bytes, upload->packet, upload->packet_size);
+	for (unsigned int idx = 0; idx < FILES_REJECTED_REQUESTS; idx++) {
+		(void) memcpy (
+			bytes + buffer_size + (idx * request->packet_size), request->packet, request->packet_size
+		);
+	}
+
+	packet_delete (upload);
+	packet_delete (request);
+
+	const int fd = files_stalled_connect (FILES_WITHOUT_UPLOADS_PORT);
+	test_check (send (fd, bytes, size, MSG_NOSIGNAL) == (ssize_t) size, "the file was not sent");
+
+	free (bytes);
+
+	char answer[FILES_STALLED_SENT];
+	ssize_t received = 1;
+	while (received > 0) received = recv (fd, answer, FILES_STALLED_SENT, 0);
+
+	test_check (!received || (errno == ECONNRESET), "the connection of the file was left open");
+
+	test_check (
+		CERVER_STATS_GET (file_cerver->stats->n_files_requests) == requests,
+		"the bytes of a file that was rejected were read as packets"
+	);
+
+	(void) close (fd);
+
+}
+
 // the bytes that a file can have in this test, the ones of the first chunk that a cerver receives of a file, the
 // requests that follow them as the rest of the file, and the seconds that the cerver has to read them
 #define FILES_FAILED_LIMIT				16
@@ -802,6 +854,7 @@ int main (int argc, char **argv) {
 	test_files_send_stalled (client, connection);
 	test_files_send_failed (&files_cerver, FILES_PORT);
 	test_files_send_without_uploads_path (client, &without_uploads);
+	test_files_send_rejected (&without_uploads);
 
 	test_check_unsigned_eq (client_teardown (client), 0, NULL);
 
