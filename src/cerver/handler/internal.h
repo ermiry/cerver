@@ -175,6 +175,18 @@ CERVER_HIDDEN bool cerver_poll_is_reserved (struct _Cerver *cerver, const i32 so
  */
 CERVER_HIDDEN void cerver_poll_release_reserved (struct _Cerver *cerver, const i32 sock_fd);
 
+/**
+ * @internal
+ * @brief Registers in the main poll a connection that the cerver already accepted, like the ones that come back from
+ * the poll of a lobby: the max of cerver_set_poll_fds () is only for the new ones.
+ *
+ * @param[in,out] cerver the cerver
+ * @param[in] connection the connection
+ * @retval 0 the connection was registered
+ * @retval 1 on error
+ */
+CERVER_HIDDEN u8 cerver_poll_return_connection (struct _Cerver *cerver, struct _Connection *connection);
+
 #ifdef __cplusplus
 }
 #endif
