@@ -751,8 +751,8 @@ static void test_features_rejected_multi_part (void) {
 #define FEATURES_TEST_PREFLIGHT_SIZE		(1 << 15)
 #define FEATURES_TEST_PREFLIGHT_LIST		(1 << 13)
 
-static void features_admin_preflight (
-	const char *origin, const char *headers, FeaturesResponse *response
+static void features_preflight (
+	const char *path, const char *origin, const char *headers, FeaturesResponse *response
 ) {
 
 	char *request = (char *) malloc (FEATURES_TEST_PREFLIGHT_SIZE);
@@ -760,9 +760,9 @@ static void features_admin_preflight (
 
 	const int length = snprintf (
 		request, FEATURES_TEST_PREFLIGHT_SIZE,
-		"OPTIONS /features/cerver/info HTTP/1.1\r\nHost: localhost\r\nOrigin: %s\r\n"
+		"OPTIONS %s HTTP/1.1\r\nHost: localhost\r\nOrigin: %s\r\n"
 		"Access-Control-Request-Method: GET\r\n%s%s%s\r\n",
-		origin,
+		path, origin,
 		headers ? "Access-Control-Request-Headers: " : "", headers ? headers : "", headers ? "\r\n" : ""
 	);
 
@@ -771,6 +771,38 @@ static void features_admin_preflight (
 	features_request (request, (size_t) length, response);
 
 	free (request);
+
+}
+
+static void features_admin_preflight (
+	const char *origin, const char *headers, FeaturesResponse *response
+) {
+
+	features_preflight ("/features/cerver/info", origin, headers, response);
+
+}
+
+// a preflight that asks for more headers than the ones that a response can have
+static void features_preflight_too_large (const char *path) {
+
+	char *headers = (char *) malloc (HTTP_CERVER_DEFAULT_MAX_RESPONSE_HEADERS_SIZE + 1);
+	test_check_ptr (headers);
+	(void) memset (headers, 'h', HTTP_CERVER_DEFAULT_MAX_RESPONSE_HEADERS_SIZE);
+	headers[HTTP_CERVER_DEFAULT_MAX_RESPONSE_HEADERS_SIZE] = '\0';
+
+	FeaturesResponse response;
+	features_preflight (path, features_origin, headers, &response);
+	features_expect_status (&response, "HTTP/1.1 431");
+	features_expect_no_header (&response, "Access-Control-Allow-Headers");
+
+	free (headers);
+
+}
+
+static void test_features_preflight_too_large (void) {
+
+	features_preflight_too_large ("/features/small");
+	features_preflight_too_large ("/features/cerver/info");
 
 }
 
@@ -1354,6 +1386,7 @@ static void features_tests_model (const CerverHandlerType handler_type) {
 	test_features_cors ();
 	test_features_rejected_multi_part ();
 	test_features_admin_preflight ();
+	test_features_preflight_too_large ();
 	test_features_etag ();
 	test_features_static_files ();
 	test_features_compression ();
