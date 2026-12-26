@@ -1198,8 +1198,15 @@ static CerverReceive *lobby_poll_receive_create (Lobby *lobby, const i32 sock_fd
 
 	game_cerver_lock (lobby->cerver);
 
-	if (lobby_poll_get_idx_with_sock_fd (lobby, sock_fd) >= 0) {
+	// the place of a player that closed its connection when it left can still be here
+	if (!client_get_with_sock_fd (lobby->cerver, sock_fd)) {
+		(void) lobby_poll_unregister_sock_fd (lobby, sock_fd);
+	}
+
+	else if (lobby_poll_get_idx_with_sock_fd (lobby, sock_fd) >= 0) {
 		cr = cerver_receive_create (RECEIVE_TYPE_NORMAL, lobby->cerver, sock_fd);
+
+		if (cr && !cr->socket) (void) lobby_poll_unregister_sock_fd (lobby, sock_fd);
 
 		if (cr && (!cr->socket || !lobby_receive_start (receive, lobby->cerver, cr->client, cr->connection, lobby))) {
 			cerver_receive_delete (cr);

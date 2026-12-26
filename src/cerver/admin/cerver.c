@@ -548,6 +548,13 @@ u8 admin_cerver_register_admin_reserved (
 
 }
 
+// the ids of two admins can be the same
+static int admin_same (const void *a, const void *b) {
+
+	return (a == b) ? 0 : 1;
+
+}
+
 // unregisters an existing admin from the admin cerver structures (internal & poll)
 // returns 0 on success, 1 on error
 u8 admin_cerver_unregister_admin (
@@ -557,7 +564,7 @@ u8 admin_cerver_unregister_admin (
 	u8 retval = 1;
 
 	if (admin_cerver && admin) {
-		if (dlist_remove (admin_cerver->admins, admin, NULL)) {
+		if (dlist_remove (admin_cerver->admins, admin, admin_same)) {
 			// unregister all his active connections from the poll array
 			for (
 				ListElement *le = dlist_start (admin->client->connections);

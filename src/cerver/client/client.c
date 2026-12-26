@@ -10,6 +10,7 @@
 
 #include "cerver/collections/avl.h"
 #include "cerver/collections/dlist.h"
+#include "cerver/collections/internal.h"
 
 #include "cerver/auth/auth.h"
 #include "cerver/auth/sessions.h"
@@ -881,7 +882,12 @@ void client_connection_give_back (
 ) {
 
 	const ClientConnectionTaken result = client_connection_take_from_cerver (cerver, client, connection);
-	if (result.taken) connection->client = NULL;
+	if (result.taken) {
+		game_cerver_lock (cerver);
+		connection->client = NULL;
+		connection->lobby = NULL;
+		game_cerver_unlock (cerver);
+	}
 
 	if (result.last) {
 		client_end_from_cerver (cerver, client, result.disconnected);
@@ -928,9 +934,14 @@ void client_remove_closed_connection (
 	Cerver *cerver, Client *client, Connection *connection, const Socket *socket, const i32 sock_fd
 ) {
 
-	(void) pthread_mutex_lock (client->connections->mutex);
-	const bool closed = client_connection_is_registered (client, connection) && (connection->socket == socket);
-	(void) pthread_mutex_unlock (client->connections->mutex);
+	bool closed = false;
+
+	// the client that is not in the map was already deleted
+	if (client_get_with_sock_fd (cerver, sock_fd) == client) {
+		(void) pthread_mutex_lock (client->connections->mutex);
+		closed = client_connection_is_registered (client, connection) && (connection->socket == socket);
+		(void) pthread_mutex_unlock (client->connections->mutex);
+	}
 
 	if (closed) {
 		(void) connection_remove_sock_fd_from_cerver (cerver, connection, sock_fd);
@@ -1114,9 +1125,9 @@ Client *client_remove_from_cerver (
 	Client *retval = NULL;
 
 	if (cerver && client) {
-		void *client_data = avl_remove_node (cerver->clients, client);
-		if (client_data) {
-			retval = (Client *) client_data;
+		// the generator of the application can give the same session id to two clients
+		if (avl_remove_data (cerver->clients, client)) {
+			retval = client;
 
 			#ifdef CLIENT_DEBUG
 			cerver_log (
@@ -1243,6 +1254,32 @@ u8 client_register_to_cerver_reserved (
 
 }
 
+static bool client_has_closed_connections (const Client *client) {
+
+	bool closed = false;
+	for (ListElement *le = dlist_start (client->connections); le && !closed; le = le->next) {
+		closed = (((Connection *) le->data)->socket->sock_fd < 0);
+	}
+
+	return closed;
+
+}
+
+// a connection that the application closed does not have its sock fd anymore, but the map still does
+static void client_unregister_closed_sock_fds (Cerver *cerver, const Client *client) {
+
+	i32 sock_fd = -1;
+	while (htab_get_key_with_value (cerver->client_sock_fd_map, client, &sock_fd, sizeof (i32))) {
+		// the map goes last, it keeps a new connection with the same fd out of the cerver
+		if (cerver->handler_type == CERVER_HANDLER_TYPE_POLL) {
+			(void) cerver_poll_unregister_sock_fd (cerver, sock_fd);
+		}
+
+		(void) htab_remove (cerver->client_sock_fd_map, &sock_fd, sizeof (i32));
+	}
+
+}
+
 // unregisters a client from a cerver -- removes it from cerver's structures
 Client *client_unregister_from_cerver (
 	Cerver *cerver, Client *client
@@ -1262,6 +1299,8 @@ Client *client_unregister_from_cerver (
 				connection = (Connection *) le->data;
 				connection_unregister_from_cerver_poll (cerver, connection);
 			}
+
+			if (client_has_closed_connections (client)) client_unregister_closed_sock_fds (cerver, client);
 		}
 
 		// remove the client from the cerver's clients

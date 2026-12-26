@@ -436,10 +436,7 @@ static CerverAuthError auth_client_start (
 	}
 
 	else {
-		// the client is only in the map when the action did not drop it
-		if (client_get_with_sock_fd (cerver, sock_fd) == client) {
-			client_remove_closed_connection (cerver, client, connection, socket, sock_fd);
-		}
+		client_remove_closed_connection (cerver, client, connection, socket, sock_fd);
 
 		error = CERVER_AUTH_ERROR_DROPPED;
 	}
