@@ -683,7 +683,11 @@ static int client_connection_insert (Client *client, Connection *connection) {
 	Client *previous = __atomic_load_n (&connection->client, __ATOMIC_ACQUIRE);
 	__atomic_store_n (&connection->client, client, __ATOMIC_RELEASE);
 
+	// the threads of its connections go through the list with the lock
+	if (client->lock) (void) pthread_mutex_lock (client->lock);
 	const int retval = dlist_insert_at_end (client->connections, connection);
+	if (client->lock) (void) pthread_mutex_unlock (client->lock);
+
 	if (retval) __atomic_store_n (&connection->client, previous, __ATOMIC_RELEASE);
 
 	return retval;
@@ -699,21 +703,47 @@ u8 client_connection_add (Client *client, Connection *connection) {
 
 }
 
-// takes a connection out of the list of its client; it can outlive the client that it had
-// the list compares their fds: the one that it gives back is the one that has no client anymore
-// returns 0 on success, 1 when the client does not have it
-static u8 client_connection_take_out (Client *client, const Connection *connection) {
+// a connection without a mutex never connected, and nobody ends it
+static bool client_connection_is_ending (Connection *connection) {
 
-	Connection *removed = (Connection *) dlist_remove (client->connections, connection, NULL);
-	if (removed) {
+	if (!connection->mutex) return false;
+
+	(void) pthread_mutex_lock (connection->mutex);
+	const bool ending = connection->ending;
+	(void) pthread_mutex_unlock (connection->mutex);
+
+	return ending;
+
+}
+
+// takes a connection out of the list of its client; from then on it belongs to who took it out
+// the thread that ends a connection deletes it, so one that is ending stays in the client
+// returns 0 on success, 1 when the client does not have it or it is ending
+static u8 client_connection_take_out (Client *client, Connection *connection) {
+
+	u8 retval = 1;
+
+	if (client->lock) (void) pthread_mutex_lock (client->lock);
+
+	// one that is not in the list can be a deleted one
+	// a thread of its cerver can take it out meanwhile, and then it is not of the caller
+	if (
+		client_connection_is_registered (client, connection)
+		&& !client_connection_is_ending (connection)
+		&& dlist_remove (client->connections, connection, client_connection_same)
+	) {
 		// another client can already have it
 		Client *owner = client;
 		(void) __atomic_compare_exchange_n (
-			&removed->client, &owner, (Client *) NULL, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE
+			&connection->client, &owner, (Client *) NULL, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE
 		);
+
+		retval = 0;
 	}
 
-	return removed ? 0 : 1;
+	if (client->lock) (void) pthread_mutex_unlock (client->lock);
+
+	return retval;
 
 }
 
