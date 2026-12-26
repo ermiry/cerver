@@ -14,6 +14,7 @@
 #include "cerver/http/core/http.h"
 #include "cerver/http/core/internal.h"
 #include "cerver/http/core/limiter.h"
+#include "cerver/http/core/metric.h"
 #include "cerver/http/core/metrics.h"
 #include "cerver/http/requests/request.h"
 #include "cerver/http/routes/route.h"
@@ -642,6 +643,8 @@ String *http_cerver_metrics_generate (const HttpCerver *http_cerver) {
 			http_metrics_thpool (metrics, http_cerver);
 
 			if (http_tree_is_complete (http_cerver->tree)) http_metrics_endpoints_all (metrics, http_cerver);
+
+			http_cerver_metrics_append (metrics, http_cerver);
 		}
 	}
 

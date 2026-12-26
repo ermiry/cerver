@@ -598,6 +598,13 @@ struct _HttpCerver {
 	 */
 	bool trace_context;
 
+	/**
+	 * @brief The metrics of the application, see http_cerver_metric_counter ().
+	 *
+	 * @since 2.0.4
+	 */
+	DoubleList *metrics;
+
 };
 
 /** @brief The HTTP data of a web cerver, see struct _HttpCerver. */
