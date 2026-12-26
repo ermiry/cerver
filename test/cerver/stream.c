@@ -855,11 +855,14 @@ static void stream_expect_stat (const u64 *stat, const u64 count, const char *me
 	const double deadline = test_wait_now () + (double) TEST_WAIT_SECONDS;
 	const struct timespec interval = { 0, TEST_WAIT_POLL_NANOSECONDS };
 
-	while ((__atomic_load_n (stat, __ATOMIC_SEQ_CST) != count) && (test_wait_now () < deadline)) {
+	// the value that ended the wait: the stat can change again before another read
+	u64 value = __atomic_load_n (stat, __ATOMIC_SEQ_CST);
+	while ((value != count) && (test_wait_now () < deadline)) {
 		(void) nanosleep (&interval, NULL);
+		value = __atomic_load_n (stat, __ATOMIC_SEQ_CST);
 	}
 
-	test_check (__atomic_load_n (stat, __ATOMIC_SEQ_CST) == count, message);
+	test_check_unsigned_eq (value, count, message);
 
 }
 
@@ -1793,6 +1796,12 @@ static void stream_hold_ends (const StreamEnd end) {
 		stream_expect_stat (
 			&cerver->stats->current_n_hold_connections, 0, "a connection on hold was not removed"
 		);
+
+		// a connection that its method accepts leaves the ones on hold before its client is in the cerver
+		if (end == STREAM_END_METHOD_ACCEPTS) {
+			stream_expect_stat (&cerver->stats->total_n_clients, i + 1, "the client was not registered");
+		}
+
 		stream_expect_clients (cerver, 0);
 	}
 

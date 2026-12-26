@@ -1266,9 +1266,14 @@ static void polls_wait_fds (const Cerver *cerver, const unsigned int expected) {
 	const struct timespec interval = { 0, POLLS_INTERVAL_NANOSECONDS };
 	const double deadline = test_wait_now () + (double) TEST_WAIT_SECONDS;
 
-	while ((polls_count_fds (cerver) != expected) && (test_wait_now () < deadline)) (void) nanosleep (&interval, NULL);
+	// the value that ended the wait: the poll can change again before another read
+	unsigned int count = polls_count_fds (cerver);
+	while ((count != expected) && (test_wait_now () < deadline)) {
+		(void) nanosleep (&interval, NULL);
+		count = polls_count_fds (cerver);
+	}
 
-	test_check_unsigned_eq (polls_count_fds (cerver), expected, "the connection is not in the poll of the cerver");
+	test_check_unsigned_eq (count, expected, "the connection is not in the poll of the cerver");
 
 }
 
