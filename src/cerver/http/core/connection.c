@@ -1002,6 +1002,12 @@ static bool http_connection_output_writable_by (HttpConnection *connection) {
 
 }
 
+void http_connection_interim_sent (HttpConnection *connection) {
+
+	__atomic_store_n (&connection->output_owner, HTTP_CONNECTION_OUTPUT_FREE, __ATOMIC_SEQ_CST);
+
+}
+
 static bool http_connection_output_is_pending (const HttpConnection *connection) {
 
 	return connection->output_head != NULL;

@@ -1830,6 +1830,8 @@ static ssize_t http_receive_send_continue (HttpReceive *http_receive) {
 	}
 
 	else if (!http_response_send_interim (http_receive, continue_response, continue_response_len)) {
+		http_connection_interim_sent (http_receive->connection);
+
 		sent = (ssize_t) continue_response_len;
 	}
 
