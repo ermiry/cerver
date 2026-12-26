@@ -24,6 +24,7 @@
 #include <cerver/http/core/pairs.h>
 #include <cerver/http/core/public.h>
 #include <cerver/http/core/routes.h>
+#include <cerver/http/headers/fields.h>
 #include <cerver/http/requests/request.h>
 #include <cerver/http/responses/response.h>
 #include <cerver/http/routes/tree.h>
@@ -37,6 +38,11 @@
 // the key of the query is the only calloc () of its size, with its characters and the null byte
 #define FAULTS_HTTP_QUERY_KEY			"name"
 #define FAULTS_HTTP_QUERY				FAULTS_HTTP_QUERY_KEY "=cerver"
+
+#define FAULTS_HTTP_BODY				"{\"msg\": \"body\"}"
+
+#define FAULTS_HTTP_WEB_CERVER			"faults-http-web"
+#define FAULTS_HTTP_WEB_PORT			7481
 
 // the characters of the path are the only calloc () of its size, and its String the only malloc () of its size
 #define FAULTS_HTTP_STATIC_PATH			"/tmp/cerver-faults-static-path"
@@ -89,6 +95,118 @@ static void faults_http_static_path (void) {
 	test_check_unsigned_eq ((unsigned int) dlist_size (http_cerver->static_paths), 1, NULL);
 
 	http_cerver_delete (http_cerver);
+
+}
+
+#define FAULTS_HTTP_LONG_VALUE_SIZE		700
+#define FAULTS_HTTP_FORMAT_VALUE_SIZE	(HTTP_RESPONSE_HEADER_FORMAT_SIZE + 1)
+
+// a header that needs memory and does not get it is not added, the one that the response had is kept
+static void faults_http_response_header_grow (void) {
+
+	char value[FAULTS_HTTP_LONG_VALUE_SIZE] = { 0 };
+	(void) memset (value, 'v', FAULTS_HTTP_LONG_VALUE_SIZE - 1);
+
+	HttpResponse *response = (HttpResponse *) http_response_new ();
+	test_check_ptr (response);
+	test_check_unsigned_eq (http_response_add_header (response, HTTP_HEADER_LOCATION, "/kept"), 0, NULL);
+
+	const size_t length = response->headers.length;
+
+	// the lines of the list
+	unsigned int triggered = faults_triggered (FAULTS_FUNCTION_MALLOC);
+	faults_arm (FAULTS_FUNCTION_MALLOC, true, HTTP_HEADERS_BUFFER_SIZE << 1);
+	u8 result = http_response_add_header (response, HTTP_HEADER_LOCATION, value);
+	faults_disarm (FAULTS_FUNCTION_MALLOC);
+
+	test_check_unsigned_eq (faults_triggered (FAULTS_FUNCTION_MALLOC), triggered + 1, "the lines did not fail");
+	test_check_unsigned_eq (result, 1, NULL);
+	test_check_unsigned_eq (response->headers.length, length, NULL);
+	test_check_unsigned_eq (http_headers_count (&response->headers, HTTP_HEADER_LOCATION), 1, NULL);
+
+	// the value that is formatted, longer than the buffer of the stack
+	char format_value[FAULTS_HTTP_FORMAT_VALUE_SIZE] = { 0 };
+	(void) memset (format_value, 'f', FAULTS_HTTP_FORMAT_VALUE_SIZE - 1);
+
+	triggered = faults_triggered (FAULTS_FUNCTION_MALLOC);
+	faults_arm (FAULTS_FUNCTION_MALLOC, true, FAULTS_HTTP_FORMAT_VALUE_SIZE);
+	result = http_response_add_custom_header (response, HTTP_HEADER_LOCATION, "%s", format_value);
+	faults_disarm (FAULTS_FUNCTION_MALLOC);
+
+	test_check_unsigned_eq (faults_triggered (FAULTS_FUNCTION_MALLOC), triggered + 1, "the value did not fail");
+	test_check_unsigned_eq (result, 1, NULL);
+	test_check_unsigned_eq (response->headers.length, length, NULL);
+
+	// the fields of the list
+	for (unsigned int idx = response->headers.count; idx < HTTP_HEADERS_FIELDS_SIZE; idx++) {
+		test_check_unsigned_eq (http_response_header_add (response, HTTP_HEADER_VIA, "v"), 0, NULL);
+	}
+
+	triggered = faults_triggered (FAULTS_FUNCTION_MALLOC);
+	faults_arm (FAULTS_FUNCTION_MALLOC, true, (HTTP_HEADERS_FIELDS_SIZE << 1) * sizeof (HttpHeaderField));
+	result = http_response_header_add (response, HTTP_HEADER_VIA, "v");
+	faults_disarm (FAULTS_FUNCTION_MALLOC);
+
+	test_check_unsigned_eq (faults_triggered (FAULTS_FUNCTION_MALLOC), triggered + 1, "the fields did not fail");
+	test_check_unsigned_eq (result, 1, NULL);
+	test_check_unsigned_eq (response->headers.count, HTTP_HEADERS_FIELDS_SIZE, NULL);
+
+	// with memory it is added
+	test_check_unsigned_eq (http_response_header_add (response, HTTP_HEADER_VIA, "v"), 0, NULL);
+	test_check_unsigned_eq (http_response_add_header (response, HTTP_HEADER_LOCATION, value), 0, NULL);
+
+	http_response_delete (response);
+
+}
+
+// a response without memory for its Content-Length is not compiled, so it is never sent without it
+static void faults_http_response_incomplete (void) {
+
+	// the line fills the list, only the one of the Content-Length does not fit
+	char value[HTTP_HEADERS_BUFFER_SIZE] = { 0 };
+	(void) memset (value, 'v', HTTP_HEADERS_BUFFER_SIZE - strlen ("Location: \r\n"));
+
+	HttpResponse *response = (HttpResponse *) http_response_new ();
+	test_check_ptr (response);
+	test_check_unsigned_eq (http_response_add_header (response, HTTP_HEADER_LOCATION, value), 0, NULL);
+	test_check_unsigned_eq (http_response_set_data_ref (response, (void *) FAULTS_HTTP_BODY, strlen (FAULTS_HTTP_BODY)), 0, NULL);
+
+	const unsigned int triggered = faults_triggered (FAULTS_FUNCTION_MALLOC);
+	faults_arm (FAULTS_FUNCTION_MALLOC, true, HTTP_HEADERS_BUFFER_SIZE << 1);
+	const u8 result = http_response_add_content_length_header (response, strlen (FAULTS_HTTP_BODY));
+	faults_disarm (FAULTS_FUNCTION_MALLOC);
+
+	test_check_unsigned_eq (faults_triggered (FAULTS_FUNCTION_MALLOC), triggered + 1, "the lines did not fail");
+	test_check_unsigned_eq (result, 1, NULL);
+
+	test_check_unsigned_eq (http_response_compile (response), 1, NULL);
+	test_check_null_ptr (response->header);
+	test_check_null_ptr (response->res);
+
+	test_check_unsigned_eq (http_response_header_count (response, HTTP_HEADER_CONTENT_LENGTH), 0, NULL);
+
+	// a response that is reset is a new one
+	http_response_reset (response);
+	test_check_unsigned_eq (http_response_add_content_length_header (response, 0), 0, NULL);
+	test_check_unsigned_eq (http_response_compile (response), 0, NULL);
+	test_check_ptr (response->header);
+
+	http_response_delete (response);
+
+}
+
+// a web cerver without memory for its HttpCerver is not created
+static void faults_http_cerver_create (void) {
+
+	const unsigned int triggered = faults_triggered (FAULTS_FUNCTION_MALLOC);
+	faults_arm (FAULTS_FUNCTION_MALLOC, true, sizeof (HttpCerver));
+	Cerver *cerver = cerver_create_web (
+		FAULTS_HTTP_WEB_CERVER, FAULTS_HTTP_WEB_PORT, CERVER_DEFAULT_CONNECTION_QUEUE
+	);
+	faults_disarm (FAULTS_FUNCTION_MALLOC);
+
+	test_check_unsigned_eq (faults_triggered (FAULTS_FUNCTION_MALLOC), triggered + 1, "the HttpCerver did not fail");
+	test_check_null_ptr (cerver);
 
 }
 
@@ -256,6 +374,12 @@ void faults_tests_http (void) {
 	(void) printf ("Testing FAULTS http...\n");
 
 	faults_http_query_pairs ();
+
+	faults_http_response_header_grow ();
+
+	faults_http_response_incomplete ();
+
+	faults_http_cerver_create ();
 
 	faults_http_static_path ();
 

@@ -62,6 +62,13 @@
 
 #define CLIENT_TEST_REDIRECTS				3
 
+#define CLIENT_TEST_MANY_HEADERS			300
+
+// the connections that open while another thread replaces the TLS of their client
+#define CLIENT_TEST_REPLACED_CONNECTIONS	(1 << 7)
+// nanoseconds between two replacements
+#define CLIENT_TEST_REPLACE_PAUSE			(1 << 20)
+
 // the cerver closes its idle connections soon, and the client waits longer than that between its requests
 #define CLIENT_TEST_KEEP_ALIVE_SECONDS		1
 #define CLIENT_TEST_IDLE_MILLISECONDS		(1 << 9)
@@ -128,6 +135,25 @@ static void client_test_header_handler (const HttpReceive *http_receive, const H
 	(void) http_response_render_text (
 		http_receive, HTTP_STATUS_OK, value ? value->str : "", value ? value->len : 0
 	);
+
+}
+
+// more headers than the 256 that a list had room for
+static void client_test_many_handler (const HttpReceive *http_receive, const HttpRequest *request) {
+
+	(void) request;
+
+	HttpResponse *response = http_response_create (HTTP_STATUS_OK, client_test_hello, strlen (client_test_hello));
+	test_check_ptr (response);
+
+	for (unsigned int index = 0; index < CLIENT_TEST_MANY_HEADERS; index++) {
+		test_check_unsigned_eq (http_response_header_add (response, HTTP_HEADER_SET_COOKIE, "e=5"), 0, NULL);
+	}
+
+	test_check_unsigned_eq (http_response_add_content_length_header (response, strlen (client_test_hello)), 0, NULL);
+
+	(void) http_response_send (response, http_receive);
+	http_response_delete (response);
 
 }
 
@@ -237,6 +263,7 @@ static void client_test_routes (HttpCerver *http_cerver) {
 	http_cerver_route_register (http_cerver, http_route_create (REQUEST_METHOD_GET, "loop", client_test_loop_handler));
 	http_cerver_route_register (http_cerver, http_route_create (REQUEST_METHOD_GET, "large", client_test_large_handler));
 	http_cerver_route_register (http_cerver, http_route_create (REQUEST_METHOD_GET, "slow", client_test_slow_handler));
+	http_cerver_route_register (http_cerver, http_route_create (REQUEST_METHOD_GET, "many", client_test_many_handler));
 
 	HttpGroup *moved = http_cerver_group_create (http_cerver, "moved");
 	test_check_ptr (moved);
@@ -421,6 +448,13 @@ static void client_test_exchanges (HttpRequestClient *client, const char *scheme
 	response = client_test_send (client, REQUEST_METHOD_POST, url, client_test_large_body, CLIENT_TEST_LARGE_SIZE);
 	test_check_unsigned_eq (http_request_client_response_status (response), 200, NULL);
 	client_test_check_body (response, client_test_large_body, CLIENT_TEST_LARGE_SIZE);
+	http_request_client_response_delete (response);
+
+	client_test_url (url, scheme, test_address (), port, "/many");
+	response = client_test_send (client, REQUEST_METHOD_GET, url, NULL, 0);
+	test_check_unsigned_eq (http_request_client_response_status (response), 200, NULL);
+	test_check_str_eq (http_request_client_response_header (response, "Content-Length"), "5", NULL);
+	client_test_check_body (response, client_test_hello, strlen (client_test_hello));
 	http_request_client_response_delete (response);
 
 	client_test_url (url, scheme, test_address (), port, "/header");

@@ -7,6 +7,7 @@
 #include <cerver/version.h>
 
 #include <cerver/http/core/http.h>
+#include <cerver/http/core/limits.h>
 #include <cerver/http/core/settings.h>
 #include <cerver/http/http2/priority.h>
 #include <cerver/http/json/json.h>
@@ -35,6 +36,9 @@ static const char *allow_origin_header = { "Access-Control-Allow-Origin: https:/
 static const char *allow_credentials_header = { "Access-Control-Allow-Credentials: true\r\n" };
 static const char *allow_single_method_header = { "Access-Control-Allow-Methods: GET\r\n" };
 static const char *allow_multiple_methods_header = { "Access-Control-Allow-Methods: GET, HEAD, OPTIONS\r\n" };
+
+#define RESPONSES_MANY_HEADERS			300
+#define RESPONSES_SMALL_LIMIT			HTTP_CERVER_MIN_MAX_RESPONSE_HEADERS_SIZE
 
 static HttpCerver *http_cerver = NULL;
 
@@ -484,6 +488,70 @@ static void test_http_response_header_set (void) {
 
 }
 
+// the headers of the body are in the response however many headers it has
+static void test_http_response_header_many (void) {
+
+	HttpResponse *response = test_http_response_new ();
+
+	for (unsigned int index = 0; index < RESPONSES_MANY_HEADERS; index++) {
+		test_check_unsigned_eq (http_response_header_add (response, HTTP_HEADER_SET_COOKIE, "e=5"), 0, NULL);
+	}
+
+	http_response_add_json_headers (response, RESPONSES_MANY_HEADERS);
+	test_check_unsigned_eq (response->headers.count, RESPONSES_MANY_HEADERS + 2, NULL);
+	responses_check_value (response, HTTP_HEADER_CONTENT_LENGTH, 0, "300");
+	responses_check_value (response, HTTP_HEADER_CONTENT_TYPE, 0, "application/json");
+
+	http_response_compile_header (response);
+	test_check_ptr (strstr ((const char *) response->header, "Content-Length: 300\r\n"));
+
+	http_response_delete (response);
+
+}
+
+// the limit of the cerver that started is the one of the responses, and the headers of the body are out of it
+static void test_http_response_headers_limit (void) {
+
+	HttpCerver *limited = http_cerver_new ();
+	HttpCerver *alive = http_cerver_new ();
+	test_check_ptr (limited);
+	test_check_ptr (alive);
+
+	http_cerver_set_max_response_headers_size (NULL, RESPONSES_SMALL_LIMIT);
+	http_cerver_set_max_response_headers_size (limited, 0);
+	test_check_unsigned_eq (limited->max_response_headers_size, HTTP_CERVER_DEFAULT_MAX_RESPONSE_HEADERS_SIZE, NULL);
+	http_cerver_set_max_response_headers_size (limited, 1);
+	test_check_unsigned_eq (limited->max_response_headers_size, RESPONSES_SMALL_LIMIT, NULL);
+	http_cerver_set_max_response_headers_size (limited, RESPONSES_SMALL_LIMIT);
+
+	char value[RESPONSES_SMALL_LIMIT + 1] = { 0 };
+	(void) memset (value, 'l', RESPONSES_SMALL_LIMIT - strlen ("Location: \r\n"));
+
+	test_check_unsigned_eq (http_cerver_add_responses_header (limited, HTTP_HEADER_LOCATION, value), 0, NULL);
+	test_check_unsigned_eq (http_cerver_add_responses_header (limited, HTTP_HEADER_ETAG, "t"), 1, NULL);
+
+	test_check_unsigned_eq (http_responses_init (limited), 0, NULL);
+
+	HttpResponse *response = test_http_response_new ();
+	test_check_unsigned_eq (http_response_add_header (response, HTTP_HEADER_LOCATION, value), 0, NULL);
+	test_check_unsigned_eq (http_response_add_header (response, HTTP_HEADER_ETAG, "t"), 1, NULL);
+	test_check_unsigned_eq (http_response_add_custom_header (response, HTTP_HEADER_ETAG, "%s%s", value, value), 1, NULL);
+
+	http_response_add_json_headers (response, 128);
+	test_check_unsigned_eq (response->headers.count, 3, NULL);
+
+	// the cerver that is left has its own limit
+	http_responses_follow (limited, alive);
+	test_check_unsigned_eq (http_response_add_header (response, HTTP_HEADER_ETAG, "t"), 0, NULL);
+
+	http_response_delete (response);
+	http_responses_end ();
+
+	http_cerver_delete (limited);
+	http_cerver_delete (alive);
+
+}
+
 // a header with any name, it is found without case, and a known name is its type
 static void test_http_response_header_by_name (void) {
 
@@ -580,10 +648,16 @@ static void test_http_response_header_invalid (void) {
 	test_check_unsigned_eq (http_response_header_remove (NULL, HTTP_HEADER_LOCATION), 0, NULL);
 	test_check_null_ptr (http_response_header_get (NULL, HTTP_HEADER_LOCATION, 0, NULL));
 
-	// a value written with a format that does not fit is not added cut
+	// a value written with a format is complete with any length
 	char format_value[TEST_FORMAT_LEN] = { 0 };
 	(void) memset (format_value, 'f', TEST_FORMAT_LEN - 1);
-	test_check_unsigned_eq (http_response_add_custom_header (response, HTTP_HEADER_LOCATION, "%s", format_value), 1, NULL);
+	test_check_unsigned_eq (http_response_add_custom_header (response, HTTP_HEADER_LOCATION, "%s", format_value), 0, NULL);
+	responses_check_value (response, HTTP_HEADER_LOCATION, 0, format_value);
+
+	// a value with a line of its own is not added, and the one that the response had is kept
+	test_check_unsigned_eq (http_response_add_custom_header (response, HTTP_HEADER_LOCATION, "%s\r\nX: 1", "/"), 1, NULL);
+	responses_check_value (response, HTTP_HEADER_LOCATION, 0, format_value);
+	test_check_unsigned_eq (http_response_header_remove (response, HTTP_HEADER_LOCATION), 1, NULL);
 
 	test_check_unsigned_eq (response->headers.count, 0, NULL);
 	test_check_unsigned_eq (response->headers.length, 0, NULL);
@@ -1017,6 +1091,63 @@ static void test_http_response_json_owned (void) {
 
 #pragma endregion
 
+// a header that does not fit is not added, and the one that it was going to replace is kept
+static void test_http_response_header_too_long (void) {
+
+	char *long_value = (char *) malloc (HTTP_CERVER_DEFAULT_MAX_RESPONSE_HEADERS_SIZE + 1);
+	test_check_ptr (long_value);
+	(void) memset (long_value, 'v', HTTP_CERVER_DEFAULT_MAX_RESPONSE_HEADERS_SIZE);
+	long_value[HTTP_CERVER_DEFAULT_MAX_RESPONSE_HEADERS_SIZE] = '\0';
+
+	HttpResponse *response = test_http_response_new ();
+
+	test_check_unsigned_eq (http_response_header_set (response, HTTP_HEADER_LOCATION, long_value), 1, NULL);
+	test_check_unsigned_eq (response->headers.count, 0, NULL);
+
+	test_check_unsigned_eq (http_response_header_set (response, HTTP_HEADER_LOCATION, "/short"), 0, NULL);
+	test_check_unsigned_eq (http_response_header_set (response, HTTP_HEADER_LOCATION, long_value), 1, NULL);
+	test_check_unsigned_eq (http_response_header_set_with_name (response, "location", long_value), 1, NULL);
+	test_check_unsigned_eq (http_response_add_custom_header (response, HTTP_HEADER_LOCATION, "%s", long_value), 1, NULL);
+
+	test_check_unsigned_eq (response->headers.count, 1, NULL);
+	responses_check_value (response, HTTP_HEADER_LOCATION, 0, "/short");
+	responses_check_compiled (response, "200 OK", "Location: /short\r\n");
+
+	http_response_delete (response);
+
+	// the headers of the cerver
+	const unsigned int count = http_cerver->response_headers.count;
+	test_check_unsigned_eq (http_cerver_add_responses_header (http_cerver, HTTP_HEADER_LOCATION, long_value), 1, NULL);
+	test_check_unsigned_eq (http_cerver->response_headers.count, count, NULL);
+
+	free (long_value);
+
+}
+
+// the threads of a cerver that started read its headers without a lock
+static void test_http_response_defaults_started (void) {
+
+	HttpCerver *started = http_cerver_new ();
+	test_check_ptr (started);
+
+	test_check_unsigned_eq (http_cerver_add_responses_header (started, HTTP_HEADER_ETAG, "kept"), 0, NULL);
+
+	started->global_reference = true;
+	test_check_unsigned_eq (http_cerver_add_responses_header (started, HTTP_HEADER_ETAG, "late"), 1, NULL);
+	test_check_unsigned_eq (http_cerver_add_responses_header (started, HTTP_HEADER_VIA, "late"), 1, NULL);
+	test_check_unsigned_eq (http_cerver_add_responses_header_with_name (started, "X-Late", "late"), 1, NULL);
+	started->global_reference = false;
+
+	test_check_unsigned_eq (started->response_headers.count, 1, NULL);
+	size_t length = 0;
+	const char *lines = http_headers_lines (&started->response_headers, &length);
+	test_check_unsigned_eq (length, strlen ("ETag: kept\r\n"), NULL);
+	test_check (!memcmp (lines, "ETag: kept\r\n", length), "the default header changed");
+
+	http_cerver_delete (started);
+
+}
+
 void http_tests_responses (void) {
 
 	(void) printf ("Testing HTTP responses...\n");
@@ -1037,6 +1168,8 @@ void http_tests_responses (void) {
 	// list
 	test_http_response_header_add ();
 	test_http_response_header_set ();
+	test_http_response_header_many ();
+	test_http_response_header_too_long ();
 	test_http_response_header_by_name ();
 	test_http_response_priority ();
 	test_http_response_header_invalid ();
@@ -1065,6 +1198,9 @@ void http_tests_responses (void) {
 	test_http_response_json_owned ();
 
 	test_http_responses_end ();
+
+	test_http_response_headers_limit ();
+	test_http_response_defaults_started ();
 
 	test_http_responses_without_pool ();
 
