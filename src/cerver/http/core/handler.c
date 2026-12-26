@@ -1611,8 +1611,39 @@ static bool http_static_path_resolve (
 
 }
 
+// a segment that starts with a dot is hidden, except ".well-known" as the first one (RFC 8615)
+static bool http_static_path_has_dot_segment (const char *path) {
+
+	bool has_dot = false;
+
+	const size_t well_known_len = sizeof (HTTP_STATIC_PATH_WELL_KNOWN) - 1;
+
+	const char *segment = path;
+	if (!strncmp (path, HTTP_STATIC_PATH_WELL_KNOWN, well_known_len) && (path[well_known_len] == '/')) {
+		segment = path + well_known_len;
+	}
+
+	while (segment && !has_dot) {
+		has_dot = (segment[0] == '/') && (segment[1] == '.');
+		segment = strchr (segment + 1, '/');
+	}
+
+	return has_dot;
+
+}
+
+// the path of the url and the real one inside the static path, that is another one with a symbolic link
+static bool http_static_path_is_allowed (
+	const HttpStaticPath *static_path, const char *url, const char *real_path
+) {
+
+	return static_path->hidden_files
+		|| (!http_static_path_has_dot_segment (url) && !http_static_path_has_dot_segment (real_path));
+
+}
+
 // the first static path that has the file of the url, with its real path and its status,
-// only regular files are served, and never the one of a route
+// only regular files are served, and never a hidden one or the one of a route
 // returns NULL if none has it, or if the url has an empty segment, "." or ".."
 static const HttpStaticPath *http_static_path_find (
 	const HttpReceive *http_receive,
@@ -1631,6 +1662,7 @@ static const HttpStaticPath *http_static_path_find (
 		(void) memset (filestatus, 0, sizeof (struct stat));
 		if (
 			http_static_path_resolve (static_path, url, real_filename, &real_static_path_len)
+			&& http_static_path_is_allowed (static_path, url, real_filename + real_static_path_len)
 			&& !stat (real_filename, filestatus) && S_ISREG (filestatus->st_mode)
 			&& !http_receive_file_is_hidden (http_receive, static_path, real_filename, real_static_path_len, filestatus)
 		) {
