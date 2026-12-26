@@ -1664,6 +1664,9 @@ static void *lobby_poll_thread (void *cerver_lobby_ptr) {
 
 	lobby_poll (cerver_lobby);
 
+	// without its poll nothing receives from the players: the lobby ends, and they go back to the cerver
+	if (lobby_is_running (lobby)) (void) lobby_teardown ((GameCerver *) cerver->cerver_data, lobby);
+
 	cerver_lobby_delete (cerver_lobby);
 
 	game_work_end (&work);

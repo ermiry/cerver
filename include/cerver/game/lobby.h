@@ -478,6 +478,9 @@ CERVER_EXPORT u8 lobby_leave (struct _Cerver *cerver, Lobby *lobby, struct _Play
 /**
  * @brief Starts the handler of a lobby (its poll or its thread) and its update thread.
  *
+ * A lobby that runs can end by itself, like when its last player leaves or when its poll fails: an application that
+ * uses it later takes its own reference before (lobby_reference ()).
+ *
  * @param[in] cerver the cerver
  * @param[in,out] lobby the lobby
  * @retval 0 the lobby was started
