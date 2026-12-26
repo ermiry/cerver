@@ -20,6 +20,7 @@
 #include <cerver/auth/auth.h>
 #include <cerver/auth/sessions.h>
 #include <cerver/client/client.h>
+#include <cerver/client/connect.h>
 #include <cerver/collections/dlist.h>
 #include <cerver/connection/connection.h>
 #include <cerver/connection/end.h>
@@ -101,7 +102,8 @@
 #define POLLS_APP_CLOSE_OTHERS			14
 #define POLLS_APP_CLOSE_PLAYERS			15
 #define POLLS_APP_TAKE					16
-#define POLLS_APP_TYPES					17
+#define POLLS_APP_END					17
+#define POLLS_APP_TYPES					18
 
 #define POLLS_CLOSED_ROUNDS				4
 
@@ -212,6 +214,7 @@ static bool polls_end_waits = false;
 static bool polls_update_waits = false;
 static unsigned int polls_slow_updates = 0;
 static unsigned int polls_teardowns = 0;
+static unsigned int polls_app_ends = 0;
 
 static bool polls_join_ends = false;
 static unsigned int polls_final_ends = 0;
@@ -308,6 +311,7 @@ static void polls_reset (void) {
 	polls_update_waits = false;
 	polls_slow_updates = 0;
 	polls_teardowns = 0;
+	polls_app_ends = 0;
 
 	polls_join_ends = false;
 	polls_final_ends = 0;
@@ -503,6 +507,15 @@ static void polls_app_take (const Packet *packet) {
 
 }
 
+// the connection is still of its thread until the handler returns
+static void polls_app_end (const Packet *packet) {
+
+	connection_end (packet->connection);
+	test_counter_add (&polls_app_ends);
+	polls_gate_wait ();
+
+}
+
 static void polls_app_handle (const Packet *packet, unsigned int counters[POLLS_APP_TYPES]) {
 
 	const u32 type = packet->header.request_type;
@@ -517,6 +530,8 @@ static void polls_app_handle (const Packet *packet, unsigned int counters[POLLS_
 	else if (type == POLLS_APP_CLOSE_PLAYERS) polls_app_close_players (packet);
 
 	else if (type == POLLS_APP_TAKE) polls_app_take (packet);
+
+	else if (type == POLLS_APP_END) polls_app_end (packet);
 
 	else if (type == POLLS_APP_TEARDOWN) {
 		(void) lobby_teardown ((GameCerver *) packet->cerver->cerver_data, packet->lobby);
@@ -3589,6 +3604,120 @@ static void test_polls_join_reject (void) {
 
 }
 
+// joins the lobby, whose thread ends the connection before the action returns
+static void *polls_event_join_wait (void *event_data_ptr) {
+
+	CerverEventData *event_data = (CerverEventData *) event_data_ptr;
+
+	test_check_unsigned_eq (lobby_join (
+		(Cerver *) event_data->cerver, (Client *) event_data->client, __atomic_load_n (&polls_lobby, __ATOMIC_SEQ_CST)
+	), 0, NULL);
+
+	test_check_unsigned_eq (
+		test_wait_counter (&polls_app_ends, 1, TEST_WAIT_SECONDS), 1, "the lobby did not get the packet"
+	);
+
+	cerver_event_data_delete (event_data);
+
+	return NULL;
+
+}
+
+// a handler of the lobby ends the connection that joined it in its own event, that has not returned: the thread of
+// the lobby still uses the connection, and it is the one that removes it
+static void test_polls_join_end (void) {
+
+	PollsCerver polls;
+	PollsPlayer owner, gone, other;
+	polls_cerver_start (&polls, &polls_config);
+
+	polls_connect (&owner, &polls);
+	polls_create (&owner);
+	polls_connect (&other, &polls);
+	polls_ping (&other, POLLS_APP_LAST, polls_cerver_packets);
+
+	// it runs with its own poll, but its game did not start: players can still join
+	Lobby *lobby = lobby_search_with_id_reference (polls.cerver, owner.summary.id);
+	test_check_ptr (lobby);
+	polls_lobby_set (lobby);
+	test_check_unsigned_eq (lobby_start (polls.cerver, lobby), 0, NULL);
+
+	test_check_unsigned_eq (cerver_event_register (
+		polls.cerver, CERVER_EVENT_CLIENT_CONNECTED, polls_event_join_wait, NULL, NULL, false, false
+	), 0, NULL);
+
+	polls_connect (&gone, &polls);
+	polls_send_one (&gone, polls_app_packet (POLLS_APP_END));
+	polls_gate_check_entered ();
+
+	// the thread of the cerver answers when it is done with the connection
+	polls_ping (&other, POLLS_APP_LAST, polls_cerver_packets);
+	test_check_unsigned_eq (polls_read (&polls_events[CERVER_EVENT_CLIENT_DROPPED]), 0, NULL);
+
+	polls_gate_open ();
+	polls_check_event (CERVER_EVENT_CLIENT_DROPPED, 1);
+	(void) close (gone.fd);
+
+	(void) cerver_event_unregister (polls.cerver, CERVER_EVENT_CLIENT_CONNECTED);
+	polls_join (&other, owner.summary.id);
+	test_check_unsigned_eq (other.summary.n_players, 2, "the player that ended is still in the lobby");
+
+	polls_close (&other);
+	polls_check_event (CERVER_EVENT_CLIENT_DROPPED, 2);
+	polls_close (&owner);
+	polls_check_event (CERVER_EVENT_LOBBY_DESTROY, 1);
+
+	polls_cerver_stop (&polls);
+
+}
+
+static void *polls_event_stop (void *event_data_ptr) {
+
+	CerverEventData *event_data = (CerverEventData *) event_data_ptr;
+
+	test_check_int_eq (client_connection_stop (
+		(Client *) event_data->client, (Connection *) event_data->connection
+	), 0, NULL);
+
+	cerver_event_data_delete (event_data);
+
+	return NULL;
+
+}
+
+// the action of the event closes the connection itself: nothing is left to read, and it leaves the cerver
+static void polls_connected_stop (const PollsConfig *config) {
+
+	PollsCerver polls;
+	PollsPlayer stopped, other;
+	polls_cerver_start (&polls, config);
+
+	test_check_unsigned_eq (cerver_event_register (
+		polls.cerver, CERVER_EVENT_CLIENT_CONNECTED, polls_event_stop, NULL, NULL, false, false
+	), 0, NULL);
+
+	polls_connect (&stopped, &polls);
+	polls_wait_closed (&stopped);
+	polls_check_event (CERVER_EVENT_CLIENT_DROPPED, 1);
+	(void) close (stopped.fd);
+
+	(void) cerver_event_unregister (polls.cerver, CERVER_EVENT_CLIENT_CONNECTED);
+	polls_connect (&other, &polls);
+	polls_ping (&other, POLLS_APP_LAST, polls_cerver_packets);
+	polls_close (&other);
+	polls_check_event (CERVER_EVENT_CLIENT_DROPPED, 2);
+
+	polls_cerver_stop (&polls);
+
+}
+
+static void test_polls_connected_stop (void) {
+
+	polls_connected_stop (&polls_config);
+	polls_connected_stop (&polls_config_threads);
+
+}
+
 static void *polls_event_reject (void *event_data_ptr) {
 
 	CerverEventData *event_data = (CerverEventData *) event_data_ptr;
@@ -4048,6 +4177,8 @@ void game_tests_polls (void) {
 	test_run (test_polls_join_ending_threads);
 	test_run (test_polls_drain_ending);
 	test_run (test_polls_join_reject);
+	test_run (test_polls_join_end);
+	test_run (test_polls_connected_stop);
 	test_run (test_polls_join_release);
 	test_run (test_polls_session_reject);
 	test_run (test_polls_leave_rejoin_poll);
