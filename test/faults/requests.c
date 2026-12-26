@@ -17,7 +17,11 @@
 #include <cerver/handler/handler.h>
 
 #include <cerver/http/core/handler.h>
+#include <cerver/http/core/health.h>
 #include <cerver/http/core/http.h>
+#include <cerver/http/core/limiter.h>
+#include <cerver/http/core/settings.h>
+#include <cerver/http/core/uploads.h>
 #include <cerver/http/headers/fields.h>
 #include <cerver/http/requests/multipart.h>
 #include <cerver/http/requests/request.h>
@@ -44,6 +48,17 @@
 #define REQUESTS_RESPONSE_SIZE			(1 << 12)
 
 #define REQUESTS_BOUNDARY				"sweep"
+
+// milliseconds
+#define REQUESTS_LIMITER_HOUR			(60 * 60 * 1000)
+
+static char requests_limited[] = { "GET /api/limited HTTP/1.1\r\nHost: localhost\r\n\r\n" };
+static char requests_saturated[] = { "GET /api/saturated HTTP/1.1\r\nHost: localhost\r\n\r\n" };
+
+static HttpLimiter *requests_places = NULL;
+
+// the last response
+static char requests_response[REQUESTS_RESPONSE_SIZE] = { 0 };
 
 // the pairs of a query do not fit in the first piece of the arena of its request
 #define REQUESTS_LONG_VALUES			4
@@ -148,6 +163,18 @@ static void requests_parts_handler (
 }
 
 // a header that could not be allocated is compiled again when the response is sent
+static void requests_ok_handler (
+	const HttpReceive *http_receive, const HttpRequest *request
+) {
+
+	(void) request;
+
+	requests_handled += 1;
+
+	(void) http_response_send (oki_doki, http_receive);
+
+}
+
 static void requests_compiled_handler (
 	const HttpReceive *http_receive, const HttpRequest *request
 ) {
@@ -186,6 +213,15 @@ static void requests_cerver_create (void) {
 
 	HttpCerver *http_cerver = (HttpCerver *) requests_cerver->cerver_data;
 	HttpGroup *api = http_cerver_group_create (http_cerver, "api");
+
+	// one request in an hour, and a place that the tests take
+	HttpLimiter *rate = http_cerver_limiter_create (http_cerver, "rate");
+	http_limiter_set_rate (rate, 1, REQUESTS_LIMITER_HOUR, 1);
+	http_endpoint_set_limiter (http_group_get (api, "limited", requests_ok_handler), rate);
+
+	requests_places = http_cerver_limiter_create (http_cerver, "places");
+	http_limiter_set_max_concurrent (requests_places, 1);
+	http_endpoint_set_limiter (http_group_get (api, "saturated", requests_ok_handler), requests_places);
 
 	(void) http_group_get (api, "query", requests_query_handler);
 	(void) http_group_post (api, "form", requests_form_handler);
@@ -308,6 +344,8 @@ static void requests_check_response (const int fd, const bool handled) {
 		if (requests_has_status (response, REQUESTS_STATUS_FAILED)) requests_failed += 1;
 	}
 
+	(void) memcpy (requests_response, response, REQUESTS_RESPONSE_SIZE);
+
 	while (read (fd, response, REQUESTS_RESPONSE_SIZE) > 0);
 
 }
@@ -369,6 +407,66 @@ static void requests_sweep (const char *name, char *request) {
 
 }
 
+// a request over a limit is answered with the status of the limit, or not at all, and it never gets to its handler
+static void requests_limited_feed (void *request_ptr) {
+
+	requests_feed (request_ptr);
+
+	const char *status = (request_ptr == requests_limited) ? "HTTP/1.1 429" : "HTTP/1.1 503";
+	test_check (
+		!requests_response[0] || !strncmp (requests_response, status, strlen (status))
+			|| !strncmp (requests_response, "HTTP/1.1 500", strlen (status)),
+		"a request over a limit was handled"
+	);
+
+}
+
+static void requests_limits (void) {
+
+	requests_feed (requests_limited);
+	test_check_int_eq (strncmp (requests_response, REQUESTS_STATUS_OK, strlen (REQUESTS_STATUS_OK)), 0, NULL);
+	requests_feed (requests_limited);
+	test_check_ptr (strstr (requests_response, "Retry-After: 3600"));
+	faults_sweep_path ("request limited", requests_limited_feed, requests_limited);
+
+	requests_sweep ("request with a place", requests_saturated);
+	test_check_unsigned_eq (requests_places->n_concurrent, 0, "a request without memory kept its place");
+
+	requests_places->n_concurrent = 1;
+	requests_feed (requests_saturated);
+	test_check_ptr (strstr (requests_response, "Retry-After: 1"));
+	faults_sweep_path ("request without a place", requests_limited_feed, requests_saturated);
+	test_check_unsigned_eq (requests_places->n_concurrent, 1, "a request without a place gave one back");
+	requests_places->n_concurrent = 0;
+
+}
+
+// the limiters and the health listener are created without memory
+static void requests_protections_create (void *data) {
+
+	(void) data;
+
+	HttpCerver *http_cerver = (HttpCerver *) requests_cerver->cerver_data;
+
+	HttpCerver *other = http_cerver_create (requests_cerver);
+	if (other) {
+		HttpLimiter *limiter = http_cerver_limiter_create (other, "limiter");
+		if (limiter) {
+			http_limiter_set_rate (limiter, 1, 1, 1);
+			if (!http_limiter_init (limiter)) {
+				test_check_unsigned_eq (http_limiter_take (limiter, "key", 3, 1), 0, NULL);
+			}
+		}
+
+		if (http_cerver_set_health_listener (other, NULL, 0)) test_check_null_ptr (other->health);
+
+		http_cerver_delete (other);
+	}
+
+	test_check (requests_cerver->cerver_data == http_cerver, NULL);
+
+}
+
 #pragma endregion
 
 void faults_tests_requests (void) {
@@ -377,6 +475,9 @@ void faults_tests_requests (void) {
 
 	requests_cerver_create ();
 	requests_create ();
+
+	requests_limits ();
+	faults_sweep_path ("limiter and health", requests_protections_create, NULL);
 
 	// the first request with parts creates the ones that the pool does not have
 	requests_unsaved (requests_parts, FAULTS_FUNCTION_MALLOC, sizeof (MultiPart));

@@ -731,6 +731,19 @@ static void disconnect_gone_handler (
 
 }
 
+// POST /members authenticates with its body: it is rejected after its client left, with its file saved
+static unsigned int disconnect_gone_authentication (
+	const HttpReceive *http_receive, const HttpRequest *request
+) {
+
+	(void) request;
+
+	(void) disconnect_gone_wait (http_receive);
+
+	return 1;
+
+}
+
 static char *disconnect_large_body = NULL;
 
 // the socket of the handler keeps a small buffer, so the response never fits in it
@@ -991,6 +1004,13 @@ static void disconnect_routes (HttpCerver *http_cerver) {
 	HttpRoute *upload_route = http_route_create (REQUEST_METHOD_POST, "upload", disconnect_upload_handler);
 	http_route_set_modifier (upload_route, HTTP_ROUTE_MODIFIER_MULTI_PART);
 	http_cerver_route_register (http_cerver, upload_route);
+
+	HttpRoute *members_route = http_route_create (REQUEST_METHOD_POST, "members", disconnect_upload_handler);
+	http_route_set_modifier (members_route, HTTP_ROUTE_MODIFIER_MULTI_PART);
+	http_route_set_auth (members_route, HTTP_ROUTE_AUTH_TYPE_CUSTOM);
+	http_route_set_authentication_handler (members_route, disconnect_gone_authentication);
+	http_route_set_authentication_with_body (members_route, true);
+	http_cerver_route_register (http_cerver, members_route);
 
 	HttpRoute *private_route = http_route_create (REQUEST_METHOD_GET, "private", disconnect_ok_handler);
 	http_route_set_auth (private_route, HTTP_ROUTE_AUTH_TYPE_BEARER);
@@ -2211,6 +2231,40 @@ static void test_disconnect_handler (void) {
 
 }
 
+static const char *members_request = {
+	"POST /members HTTP/1.1\r\nHost: localhost\r\n"
+	"Content-Type: multipart/form-data; boundary=limit\r\nContent-Length: 91\r\n\r\n"
+	"--limit\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.txt\"\r\n\r\nfile\r\n--limit--\r\n"
+};
+
+// the files of a request that is rejected after they were saved are removed, also when its client is not there to
+// receive the response
+static void test_disconnect_rejected_files (void) {
+
+	const HttpCerver *http_cerver = disconnect_server->http_cerver;
+	const size_t failed = CERVER_STATS_GET (http_cerver->n_failed_responses);
+	const unsigned int waiting = __atomic_load_n (&gone_waiting, __ATOMIC_SEQ_CST);
+
+	const int fd = disconnect_connect (disconnect_server->port, false);
+	disconnect_send (fd, members_request, strlen (members_request));
+
+	disconnect_wait_value (&gone_waiting, waiting + 1);
+	test_check (disconnect_directory_count (DISCONNECT_UPLOADS_PATH) > 0, "the file was not saved");
+
+	disconnect_leave (fd, DISCONNECT_FORM_RESET);
+
+	const double deadline = test_wait_now () + (double) (DISCONNECT_CLIENT_TIMEOUT * test_time_scale ());
+	while (disconnect_directory_count (DISCONNECT_UPLOADS_PATH) && (test_wait_now () < deadline)) disconnect_sleep ();
+
+	test_check (CERVER_STATS_GET (http_cerver->n_failed_responses) == (failed + 1), "the response was sent");
+	test_check_unsigned_eq (
+		(unsigned int) disconnect_directory_count (DISCONNECT_UPLOADS_PATH), 0, "the files of a rejected request were kept"
+	);
+
+	disconnect_wait_idle (disconnect_server);
+
+}
+
 // a cerver can take a half-close client as still connected
 static void test_disconnect_half_close_not_gone (void) {
 
@@ -3032,6 +3086,7 @@ static void disconnect_tests_model (const CerverHandlerType handler_type) {
 
 	test_run (test_disconnect_requests);
 	test_run (test_disconnect_handler);
+	test_run (test_disconnect_rejected_files);
 	test_run (test_disconnect_half_close_not_gone);
 	test_run (test_disconnect_worker);
 	test_run (test_disconnect_responses);
