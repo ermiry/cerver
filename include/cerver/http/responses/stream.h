@@ -58,7 +58,7 @@ typedef enum HttpStreamState {
 	/** @brief The body was ended. */
 	HTTP_STREAM_STATE_ENDED			= 2,
 
-	/** @brief A piece could not be sent: the client is gone and nothing else is sent. */
+	/** @brief A piece could not be sent, or the handler aborted the stream: nothing else is sent. */
 	HTTP_STREAM_STATE_FAILED		= 3
 
 } HttpStreamState;
@@ -143,6 +143,24 @@ CERVER_EXPORT u8 http_response_stream_end (
  */
 CERVER_EXPORT u8 http_response_stream_end_with_trailers (
 	const struct _HttpReceive *http_receive, const struct _HttpResponse *trailers
+);
+
+/**
+ * @brief Ends the connection without the end of the body, so the client knows that the response is not complete.
+ *
+ * A handler calls it when it can not produce the rest of the body: without it, cerver ends the stream and the client
+ * takes a cut body as a complete one. A chunked stream is closed without its last chunk. To an HTTP/1.0 client the end
+ * of the connection is the end of the body, so the connection is reset, and what it did not receive yet is lost.
+ *
+ * The connection ends when the handler returns. The response counts as a failed one, but not as a client that left.
+ *
+ * @param[in] http_receive the receive of the request
+ * @retval 0 the stream was aborted, or it had already failed; the one of a HEAD request has no body and is not cut
+ * @retval 1 a NULL receive, or a stream that was not started or that was already ended
+ * @since 2.1b-40
+ */
+CERVER_EXPORT u8 http_response_stream_abort (
+	const struct _HttpReceive *http_receive
 );
 
 /**

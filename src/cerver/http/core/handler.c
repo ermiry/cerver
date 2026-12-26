@@ -289,6 +289,7 @@ static void http_receive_request_init (HttpReceive *http_receive) {
 	http_receive->pause = HTTP_RECEIVE_PAUSE_NONE;
 	http_receive->authorize_pending = false;
 
+	http_receive->reset_connection = false;
 }
 
 // what belongs to the connection, and the values of its first request
@@ -866,6 +867,23 @@ void http_receive_response_failed (
 			http_receive_count_gone (receive, error);
 		}
 	}
+
+}
+
+// the handler aborted the response: it failed, but its client did not leave
+void http_receive_response_aborted (HttpReceive *http_receive) {
+
+	if (!http_receive->response_failed) {
+		http_receive->response_failed = true;
+		http_receive->response_error = ECANCELED;
+
+		if (http_receive->http_cerver) {
+			CERVER_STATS_ADD (http_receive->http_cerver->n_failed_responses, 1);
+		}
+	}
+
+	// without chunks the end of the connection is the end of the response
+	http_receive->reset_connection = !http_receive->stream.chunked && !http_receive->http2;
 
 }
 
@@ -2944,6 +2962,18 @@ u8 http_receive_drain_available (const int sock_fd) {
 
 }
 
+// a connect () to no address resets a TCP connection without a FIN before it, that would be the end of the response;
+// its socket stays open, so the connection is closed like any other one
+static void http_receive_connection_reset (const int sock_fd) {
+
+	struct sockaddr address = CERVER_ZERO_INITIALIZER;
+	address.sa_family = AF_UNSPEC;
+
+	const int disconnected = connect (sock_fd, &address, sizeof (struct sockaddr));
+	(void) disconnected;
+
+}
+
 // closes the connection after its response was sent
 // the data that the client already sent is read first,
 // because a close () with unread data answers with a RST that can destroy the response
@@ -2955,8 +2985,14 @@ void http_receive_close (
 	Connection *connection = http_receive->cr->connection;
 	const int sock_fd = connection->socket->sock_fd;
 
+	if (http_receive->reset_connection && (sock_fd > -1)) {
+		http_receive_connection_reset (sock_fd);
+
+		connection_close (connection);
+	}
+
 	// the connection of a stream of HTTP/2 has the ones of other requests: only its stream ends
-	if (!http_receive->http2 && !http_receive->keep_alive && (sock_fd > -1)) {
+	else if (!http_receive->http2 && !http_receive->keep_alive && (sock_fd > -1)) {
 		socket_end_writes (connection->socket);
 
 		struct timespec deadline;

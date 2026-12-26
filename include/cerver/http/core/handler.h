@@ -522,6 +522,13 @@ struct _HttpReceive {
 	 */
 	HttpReceiveMessage message;
 
+	/**
+	 * @brief The connection is reset instead of closed, so its client does not take a cut response as a complete one.
+	 *
+	 * @since 2.1b-40
+	 */
+	bool reset_connection;
+
 };
 
 /** @brief The state of an HTTP connection, see struct _HttpReceive. */

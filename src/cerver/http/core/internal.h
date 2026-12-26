@@ -620,6 +620,15 @@ static inline const llhttp_settings_t *http_receive_parser_settings_read (const 
 
 /**
  * @internal
+ * @brief Marks the response as failed because its handler aborted the stream, once, and resets the connection at its
+ * end when the stream is not chunked.
+ *
+ * @param[in,out] http_receive the receive
+ */
+CERVER_HIDDEN void http_receive_response_aborted (HttpReceive *http_receive);
+
+/**
+ * @internal
  * @brief The value that a parser callback returns: the parser stops when the request was rejected or its client is
  * gone.
  *
