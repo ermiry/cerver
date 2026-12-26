@@ -834,6 +834,13 @@ struct _HttpCerver {
 	 */
 	bool drain_expired;
 
+	/**
+	 * @brief The health listener, NULL without one, see http_cerver_set_health_listener ().
+	 *
+	 * @since 2.1b-40
+	 */
+	struct _HttpHealth *health;
+
 };
 
 /** @brief The HTTP data of a web cerver, see struct _HttpCerver. */

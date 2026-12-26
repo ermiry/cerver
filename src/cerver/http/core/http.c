@@ -37,6 +37,7 @@
 
 #include "cerver/http/core/custom.h"
 #include "cerver/http/core/http.h"
+#include "cerver/http/core/health.h"
 #include "cerver/http/core/internal.h"
 #include "cerver/http/core/recycle.h"
 #include "cerver/http/core/settings.h"
@@ -285,6 +286,8 @@ HttpCerver *http_cerver_new (void) {
 
 		http_cerver->keep_alive_pool_read = HTTP_CERVER_DEFAULT_KEEP_ALIVE_POOL_READ;
 		http_cerver->n_pool_read_requests = 0;
+
+		http_cerver->health = NULL;
 	}
 
 	return http_cerver;
@@ -334,6 +337,8 @@ void http_cerver_delete (void *http_cerver_ptr) {
 
 	if (http_cerver_ptr) {
 		HttpCerver *http_cerver = (HttpCerver *) http_cerver_ptr;
+
+		http_health_delete (http_cerver->health);
 
 		dlist_delete (http_cerver->static_paths);
 

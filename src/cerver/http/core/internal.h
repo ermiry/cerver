@@ -620,6 +620,32 @@ static inline const llhttp_settings_t *http_receive_parser_settings_read (const 
 
 /**
  * @internal
+ * @brief Stops the health listener of an HttpCerver, if it is running, and joins its thread.
+ *
+ * @param[in,out] http_cerver the HttpCerver, it can be NULL
+ */
+CERVER_HIDDEN void http_cerver_health_stop (HttpCerver *http_cerver);
+
+/**
+ * @internal
+ * @brief Binds the health listener of an HttpCerver and starts its thread, if it has one.
+ *
+ * @param[in,out] http_cerver the HttpCerver, it can be NULL
+ * @retval 0 it is running or the cerver does not have one
+ * @retval 1 it failed to start
+ */
+CERVER_HIDDEN u8 http_cerver_health_start (HttpCerver *http_cerver);
+
+/**
+ * @internal
+ * @brief Stops and releases a health listener.
+ *
+ * @param[in] health_ptr the health listener, it can be NULL
+ */
+CERVER_HIDDEN void http_health_delete (void *health_ptr);
+
+/**
+ * @internal
  * @brief Marks the response as failed because its handler aborted the stream, once, and resets the connection at its
  * end when the stream is not chunked.
  *
