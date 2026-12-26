@@ -547,6 +547,19 @@ void http_receive_limit_release (HttpReceive *http_receive) {
 
 }
 
+// the count never goes over the limit, so a request that is rejected never takes the place that another one gave back
+bool http_limiter_place_take (HttpLimiter *limiter) {
+
+	unsigned int taken = __atomic_load_n (&limiter->n_concurrent, __ATOMIC_SEQ_CST);
+	while (
+		(taken < limiter->max_concurrent)
+		&& !__atomic_compare_exchange_n (&limiter->n_concurrent, &taken, taken + 1, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)
+	);
+
+	return taken < limiter->max_concurrent;
+
+}
+
 bool http_receive_limit_concurrent (HttpReceive *http_receive) {
 
 	bool limited = false;
@@ -557,11 +570,10 @@ bool http_receive_limit_concurrent (HttpReceive *http_receive) {
 	for (unsigned int idx = 0; (idx < HTTP_RECEIVE_LIMITERS) && !limited; idx++) {
 		HttpLimiter *limiter = limiters[idx];
 		if (limiter && limiter->max_concurrent) {
-			// the place is taken first, so two requests never take the last one
-			http_receive->limiters_taken[idx] = limiter;
-			limited = __atomic_add_fetch (&limiter->n_concurrent, 1, __ATOMIC_SEQ_CST) > limiter->max_concurrent;
+			if (http_limiter_place_take (limiter)) http_receive->limiters_taken[idx] = limiter;
 
-			if (limited) {
+			else {
+				limited = true;
 				CERVER_STATS_ADD (limiter->n_saturated, 1);
 
 				http_receive_limit_release (http_receive);

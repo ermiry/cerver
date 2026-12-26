@@ -205,6 +205,16 @@ CERVER_PRIVATE u64 http_limiter_take (
 );
 
 /**
+ * @brief Takes one of the places of a limiter, that its request gives back when it ends.
+ *
+ * @param[in,out] limiter a limiter with a max of requests at the same time
+ * @return false when all of them are taken
+ * @note For the internal methods of cerver.
+ * @since 2.0.5
+ */
+CERVER_PRIVATE bool http_limiter_place_take (HttpLimiter *limiter);
+
+/**
  * @brief Allocates the clients of a limiter with a rate, once.
  *
  * @param[in,out] limiter the limiter
