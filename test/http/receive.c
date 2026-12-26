@@ -925,6 +925,7 @@ static Cerver *test_receive_cerver_create (void) {
 	cerver_http_endpoint_set_max_file_size (sized, TEST_RECEIVE_ENDPOINT_MAX_FILE);
 
 	HttpEndpoint *private_endpoint = test_receive_test_endpoint (test, "private", test_receive_upload_handler);
+	cerver_http_endpoint_set_modifier (private_endpoint, HTTP_ROUTE_MODIFIER_MULTI_PART);
 	cerver_http_endpoint_set_auth (private_endpoint, HTTP_ROUTE_AUTH_TYPE_CUSTOM);
 	cerver_http_endpoint_set_authentication_handler (private_endpoint, test_receive_authentication_handler);
 
@@ -932,6 +933,7 @@ static Cerver *test_receive_cerver_create (void) {
 	cerver_http_endpoint_set_auth (bearer, HTTP_ROUTE_AUTH_TYPE_BEARER);
 
 	HttpEndpoint *body = test_receive_test_endpoint (test, "body", test_receive_upload_handler);
+	cerver_http_endpoint_set_modifier (body, HTTP_ROUTE_MODIFIER_MULTI_PART);
 	cerver_http_endpoint_set_auth (body, HTTP_ROUTE_AUTH_TYPE_CUSTOM);
 	cerver_http_endpoint_set_authentication_handler (body, test_receive_body_authentication_handler);
 	cerver_http_endpoint_set_authentication_with_body (body, true);
@@ -2553,6 +2555,20 @@ static void test_receive_file_not_saved (Cerver *cerver) {
 	test_receive_expect (!strcmp (observed.files[0].saved_filename, ""));
 
 	cerver_http_set_uploads_path (http_cerver, TEST_RECEIVE_UPLOADS_PATH);
+
+}
+
+// a route that does not take multi-part requests rejects one before its body: its files are never saved
+static void test_receive_multi_part_unsupported (Cerver *cerver) {
+
+	static const char *body = {
+		"--part\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.txt\"\r\n\r\ncontent\r\n--part--\r\n"
+	};
+
+	test_receive_part_case (cerver, "a multi-part to a route without them", "/test/echo", part_type, body, "415");
+
+	test_receive_expect (observed.n_handled == 0);
+	test_receive_expect (test_receive_uploads_count () == 0);
 
 }
 
@@ -8901,6 +8917,7 @@ void http_tests_receive (void) {
 	test_receive_part_headers_limit (cerver);
 	test_receive_many_parts (cerver);
 	test_receive_file_not_saved (cerver);
+	test_receive_multi_part_unsupported (cerver);
 	test_receive_dirname_without_uploads_path (cerver);
 	test_receive_dirname_with_uploads_path (cerver);
 	test_receive_default_dirnames (cerver);

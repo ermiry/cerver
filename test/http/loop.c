@@ -1475,7 +1475,8 @@ static void loop_routes (CerverHttp *http_cerver) {
 
 	CerverHttpEndpoint *pool_parts_endpoint = cerver_http_group_post (pool, "parts", loop_thread_handler);
 	test_check_ptr (pool_parts_endpoint);
-	cerver_http_endpoint_set_modifier (pool_parts_endpoint, HTTP_ROUTE_MODIFIER_MULTI_PART);
+
+	// its handlers are enough: a route with them takes the multi-part requests without the modifier
 	cerver_http_endpoint_set_part_handlers (pool_parts_endpoint, &loop_part_handlers);
 
 	// a static path whose files need a custom authentication, that defers its verdict
