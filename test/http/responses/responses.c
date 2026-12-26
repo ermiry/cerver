@@ -695,6 +695,54 @@ static void test_http_response_header_invalid (void) {
 
 }
 
+// the lengths around the ones of the buffers that the header had: 128 bytes of a formatted value and 256 of a line
+static const size_t responses_value_lengths[] = { 1, 127, 128, 241, 242, 255, 256, 1024, 8000 };
+static const size_t responses_n_value_lengths = sizeof (responses_value_lengths) / sizeof (size_t);
+
+// a value has the size that it needs in every way to add it
+static void test_http_response_header_lengths (void) {
+
+	char *value = (char *) malloc (HTTP_HEADERS_LENGTH_DEFAULT);
+	test_check_ptr (value);
+
+	for (size_t idx = 0; idx < responses_n_value_lengths; idx++) {
+		const size_t length = responses_value_lengths[idx];
+		(void) memset (value, 'v', length);
+		value[length] = '\0';
+
+		HttpResponse *response = test_http_response_new ();
+
+		test_check_unsigned_eq (http_response_add_header (response, HTTP_HEADER_LOCATION, value), 0, NULL);
+		responses_check_value (response, HTTP_HEADER_LOCATION, 0, value);
+
+		test_check_unsigned_eq (http_response_add_custom_header (response, HTTP_HEADER_LOCATION, "%s", value), 0, NULL);
+		responses_check_value (response, HTTP_HEADER_LOCATION, 0, value);
+		test_check_unsigned_eq (response->headers.count, 1, NULL);
+
+		http_response_compile_header (response);
+		test_check_ptr (response->header);
+		test_check_ptr (strstr ((const char *) response->header, value));
+		test_check_unsigned_eq (response->header_len, strlen ((const char *) response->header), NULL);
+
+		http_response_delete (response);
+	}
+
+	free (value);
+
+}
+
+// the length of the biggest body is complete
+static void test_http_response_content_length_max (void) {
+
+	HttpResponse *response = test_http_response_new ();
+
+	test_check_unsigned_eq (http_response_add_content_length_header (response, SIZE_MAX), 0, NULL);
+	responses_check_value (response, HTTP_HEADER_CONTENT_LENGTH, 0, "18446744073709551615");
+
+	http_response_delete (response);
+
+}
+
 // a header that changes after the response was compiled is in the next header,
 // a header that was set as bytes is kept as it is
 static void test_http_response_header_compiled_again (void) {
@@ -1188,6 +1236,8 @@ void http_tests_responses (void) {
 	test_http_response_header_by_name ();
 	test_http_response_priority ();
 	test_http_response_header_invalid ();
+	test_http_response_header_lengths ();
+	test_http_response_content_length_max ();
 	test_http_response_header_compiled_again ();
 	test_http_response_header_defaults ();
 	test_http_response_header_connection ();
