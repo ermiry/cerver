@@ -22,6 +22,8 @@
 #include <cerver/auth/auth.h>
 #include <cerver/auth/sessions.h>
 
+#include <cerver/client/client.h>
+
 #include <cerver/connection/connection.h>
 #include <cerver/connection/end.h>
 
@@ -37,6 +39,7 @@
 #include <cerver/handler/handler.h>
 
 #include <cerver/network/network.h>
+#include <cerver/network/socket.h>
 
 #include <cerver/packets/header.h>
 #include <cerver/packets/packets.h>
@@ -199,6 +202,10 @@ typedef struct ServedCerver {
 	// while it is set, the handler ends the connection of each packet
 	bool ends;
 
+	// while it is set, the event of a client that connected takes its connection out of the cerver
+	bool takes;
+	Connection *taken;
+
 } ServedCerver;
 
 // only one cerver serves at a time: the handlers of the application reach it from here
@@ -285,6 +292,15 @@ static void *served_connected (void *event_data_ptr) {
 	served_connected_count (served);
 
 	while (__atomic_load_n (&served->hold, __ATOMIC_ACQUIRE)) served_wait ();
+
+	if (served->takes) {
+		Connection *connection = (Connection *) event_data->connection;
+		test_check_unsigned_eq (
+			client_connection_remove ((Client *) event_data->client, connection), 0, NULL
+		);
+
+		served->taken = connection;
+	}
 
 	(void) __atomic_fetch_sub (&served->running, 1, __ATOMIC_ACQ_REL);
 	(void) __atomic_fetch_add (&served->connected, 1, __ATOMIC_ACQ_REL);
@@ -976,6 +992,66 @@ static void test_served_on_hold_buffer (void) {
 
 	served_on_hold_buffer (CERVER_HANDLER_TYPE_POLL);
 	served_on_hold_buffer (CERVER_HANDLER_TYPE_THREADS);
+
+}
+
+// the event of a connection that authenticated takes it out of the cerver, with more packets behind its auth packet
+// in the same record than the bad ones that a connection on hold can send: they are of the application, that reads
+// them, and the on hold thread does not read the connection anymore
+static void served_on_hold_taken (const CerverHandlerType handler_type) {
+
+	ServedCerver served;
+	(void) served_create (&served, handler_type, true);
+	served.takes = true;
+
+	served_start (&served);
+
+	const size_t each = PACKET_HEADER_SIZE + SERVED_TEST_DATA_SIZE;
+	const size_t behind = each * SERVED_TEST_BUFFERED;
+
+	char packets[(PACKET_HEADER_SIZE + SERVED_TEST_DATA_SIZE) * (SERVED_TEST_BUFFERED + 1)];
+	size_t size = served_packet (packets, PACKET_TYPE_AUTH, AUTH_PACKET_TYPE_CLIENT_AUTH, SERVED_TEST_DATA_SIZE);
+	for (unsigned int index = 0; index < SERVED_TEST_BUFFERED; index++) {
+		size += served_packet (packets + size, PACKET_TYPE_APP, SERVED_TEST_REQUEST, SERVED_TEST_DATA_SIZE);
+	}
+
+	ServedClient client;
+	served_client_connect (&client);
+	served_client_handshake (&client, NULL, 0);
+	served_client_write (&client, packets, size);
+
+	test_check_true (served_wait_count (&served.connected, 1));
+
+	// the on hold thread has had its time to go on with the connection
+	(void) usleep (test_milliseconds (SERVED_TEST_SETTLE) * SERVED_TEST_MICROSECONDS);
+
+	test_check_unsigned_eq (__atomic_load_n (&served.dropped, __ATOMIC_ACQUIRE), 0, NULL);
+	test_check_unsigned_eq (__atomic_load_n (&served.packets, __ATOMIC_ACQUIRE), 0, NULL);
+
+	char received[sizeof (packets)];
+	size_t total = 0;
+	ssize_t result = 1;
+	while ((total < behind) && (result > 0)) {
+		result = socket_receive (served.taken->socket, received + total, behind - total, MSG_DONTWAIT);
+		if (result > 0) total += (size_t) result;
+	}
+
+	test_check_unsigned_eq ((unsigned int) total, (unsigned int) behind, NULL);
+	test_check_int_eq (memcmp (received, packets + each, behind), 0, NULL);
+
+	connection_delete (served.taken);
+
+	test_check_true (served_client_closed (&client));
+
+	served_client_end (&client);
+	served_end (&served);
+
+}
+
+static void test_served_on_hold_taken (void) {
+
+	served_on_hold_taken (CERVER_HANDLER_TYPE_POLL);
+	served_on_hold_taken (CERVER_HANDLER_TYPE_THREADS);
 
 }
 
@@ -2371,6 +2447,7 @@ void tls_tests_served (const TestCertificates *certificates) {
 	test_run (test_served_handler_ends);
 	test_run (test_served_first_packet_on_hold);
 	test_run (test_served_on_hold_buffer);
+	test_run (test_served_on_hold_taken);
 	test_run (test_served_on_hold_full);
 	test_run (test_served_event_once);
 	test_run (test_served_updates);
