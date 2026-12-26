@@ -6,6 +6,7 @@
 #include <time.h>
 
 #include <dirent.h>
+#include <dlfcn.h>
 #include <netinet/in.h>
 #include <poll.h>
 #include <pthread.h>
@@ -2753,6 +2754,57 @@ static void test_receive_sent_case (
 		const char *end = strstr (result.response, "\r\n\r\n");
 		test_receive_expect (end && !strcmp (end + strlen ("\r\n\r\n"), body));
 	}
+
+}
+
+// the file that grows once the header of its response is sent
+static const char *growing_path = NULL;
+
+typedef ssize_t (*TestReceiveSendMessage)(int, const struct msghdr *, int);
+
+// the header is sent with the one of the C library, and then the file grows
+ssize_t sendmsg (int sock_fd, const struct msghdr *message, int flags) {
+
+	static TestReceiveSendMessage next = NULL;
+
+	TestReceiveSendMessage found = __atomic_load_n (&next, __ATOMIC_ACQUIRE);
+	if (!found) {
+		// a function pointer can not be converted from a void * in ISO C, its bytes are copied
+		void *symbol = dlsym (RTLD_NEXT, "sendmsg");
+		(void) memcpy (&found, &symbol, sizeof (TestReceiveSendMessage));
+		__atomic_store_n (&next, found, __ATOMIC_RELEASE);
+	}
+
+	const ssize_t sent = found (sock_fd, message, flags);
+
+	if (growing_path) {
+		FILE *file = fopen (growing_path, "ab");
+		test_check_ptr (file);
+		(void) fwrite (video_file_content, 1, strlen (video_file_content), file);
+		(void) fclose (file);
+
+		growing_path = NULL;
+	}
+
+	return sent;
+
+}
+
+// a file that grows while it is sent does not send more bytes than its Content-Length
+static void test_receive_sent_growing (Cerver *cerver) {
+
+	static const char *urls[] = { "/test/file", "/test/video" };
+
+	for (size_t url = 0; url < (sizeof (urls) / sizeof (urls[0])); url++) {
+		test_receive_write_file (TEST_RECEIVE_VIDEO_FILE, video_file_content);
+		growing_path = TEST_RECEIVE_VIDEO_FILE;
+
+		test_receive_sent_case (cerver, "GET", urls[url], "", TEST_RECEIVE_VIDEO_FILE, "200", video_file_content);
+		test_receive_expect (test_receive_has_header ("Content-Length: 10\r\n"));
+		test_receive_expect (growing_path == NULL);
+	}
+
+	(void) unlink (TEST_RECEIVE_VIDEO_FILE);
 
 }
 
@@ -8471,6 +8523,7 @@ void http_tests_receive (void) {
 	test_receive_parts_types (cerver);
 	test_receive_parts_reused_path (cerver);
 	test_receive_sent_files (cerver);
+	test_receive_sent_growing (cerver);
 
 	test_receive_rejected_authentication (cerver);
 	test_receive_bad_requests (cerver);
