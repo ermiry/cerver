@@ -34,6 +34,7 @@
 #include "cerver/handler/handler.h"
 #include "cerver/handler/receive.h"
 #include "cerver/network/network.h"
+#include "cerver/network/socket.h"
 #include "cerver/network/udp.h"
 #include "cerver/packets/packets.h"
 
@@ -831,11 +832,13 @@ ReceiveError client_receive_actual (
 
 	ReceiveError error = RECEIVE_ERROR_NONE;
 
-	ssize_t received = recv (
-		connection->socket->sock_fd,
-		buffer, buffer_size,
-		connection->receive_flags
-	);
+	ssize_t received = connection->socket->tls ?
+		socket_receive (connection->socket, buffer, buffer_size, connection->receive_flags) :
+		recv (
+			connection->socket->sock_fd,
+			buffer, buffer_size,
+			connection->receive_flags
+		);
 
 	switch (received) {
 		case -1: {
