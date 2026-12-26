@@ -115,6 +115,7 @@
 #define SERVER_TEST_SLOW_BODY_SIZE			8
 
 // a response that does not fit in the socket buffers
+#define SERVER_TEST_STREAM_WRITES			(1 << 6)
 #define SERVER_TEST_BIG_RESPONSE_SIZE		(1 << 24)
 
 // a response that the client reads completely
@@ -662,6 +663,32 @@ static void server_test_big_handler (CerverHttpContext *context) {
 	else {
 		(void) __atomic_add_fetch (&big_sent, 1, __ATOMIC_SEQ_CST);
 	}
+
+}
+
+// GET /stream/failed, its client does not read: a write fails, and then the handler aborts the stream
+static void server_test_stream_failed_handler (CerverHttpContext *context) {
+
+	test_check_unsigned_eq (cerver_http_response_stream_begin (context), 0, NULL);
+
+	unsigned int writes = 0;
+	while (
+		(writes++ < SERVER_TEST_STREAM_WRITES)
+		&& !cerver_http_response_stream_write (context, big_response, SERVER_TEST_BIG_RESPONSE_SIZE)
+	);
+
+	test_check (writes < SERVER_TEST_STREAM_WRITES, "no write of the stream failed");
+	test_check_unsigned_eq (cerver_http_response_stream_abort (context), 0, NULL);
+
+}
+
+// GET /unread/stream, the handler ends the stream before its client reads it: in the event loop, where the write of a
+// big piece does not wait
+static void server_test_stream_unread_handler (CerverHttpContext *context) {
+
+	test_check_unsigned_eq (cerver_http_response_stream_begin (context), 0, NULL);
+	(void) cerver_http_response_stream_write (context, big_response, SERVER_TEST_BIG_RESPONSE_SIZE);
+	(void) cerver_http_response_stream_end (context);
 
 }
 
@@ -1261,6 +1288,13 @@ static void server_test_routes (CerverHttp *http_cerver) {
 	server_test_route (http_cerver, REQUEST_METHOD_GET, "block", server_test_block_handler);
 
 	server_test_route (http_cerver, REQUEST_METHOD_GET, "big", server_test_big_handler);
+	server_test_route (http_cerver, REQUEST_METHOD_GET, "stream/failed", server_test_stream_failed_handler);
+
+	CerverHttpGroup *unread = cerver_http_group_create (http_cerver, "unread");
+	test_check_ptr (unread);
+	cerver_http_group_set_pool (unread, HTTP_POOL_LOOP_NAME);
+	test_check_ptr (cerver_http_group_get (unread, "stream", server_test_stream_unread_handler));
+
 
 	server_test_route (http_cerver, REQUEST_METHOD_POST, "echo", server_test_echo_handler);
 
@@ -2422,6 +2456,50 @@ static void test_server_nonblocking_timeout (void) {
 
 	// the only thread is free again
 	server_test_request (server->port, ok_request, status_ok);
+
+	server_test_stop (server);
+
+	free (big_response);
+	big_response = NULL;
+
+}
+
+// without chunks the end of the connection is the end of the body: the one of a stream that failed is a reset,
+// also when its handler aborts it after its client did not read in time, or ends it before that
+static void test_server_stream_failed (void) {
+
+	big_response = (char *) malloc (SERVER_TEST_BIG_RESPONSE_SIZE);
+	test_check_ptr (big_response);
+	(void) memset (big_response, 'a', SERVER_TEST_BIG_RESPONSE_SIZE);
+
+	ServerTestOptions options = server_test_options_default ();
+	options.response_send_timeout = SERVER_TEST_RESPONSE_SEND_TIMEOUT;
+	ServerTest *server = server_test_start (&options);
+
+	static const char *requests[] = {
+		"GET /stream/failed HTTP/1.0\r\n\r\n", "GET /unread/stream HTTP/1.0\r\n\r\n"
+	};
+
+	for (size_t idx = 0; idx < (sizeof (requests) / sizeof (requests[0])); idx++) {
+		const u64 failed_responses = server_test_failed_responses (server);
+
+		const int fd = server_test_connect_small (server->port);
+		server_test_send (fd, requests[idx]);
+
+		server_test_expect_failed (server, failed_responses);
+
+		// the only thread is free again: the connection of the stream already ended
+		server_test_request (server->port, ok_request, status_ok);
+
+		char buffer[SERVER_TEST_RESPONSE_SIZE];
+		ssize_t received = 0;
+		while ((received = recv (fd, buffer, sizeof (buffer), 0)) > 0);
+
+		test_check_int_eq ((int) received, -1, requests[idx]);
+		test_check_int_eq (errno, ECONNRESET, requests[idx]);
+
+		(void) close (fd);
+	}
 
 	server_test_stop (server);
 
@@ -4052,6 +4130,7 @@ static void server_tests_model (void) {
 	test_run (test_server_nonblocking);
 	test_run (test_server_nonblocking_timeout);
 	test_run (test_server_response_send_timeout);
+	test_run (test_server_stream_failed);
 
 	test_run (test_server_overload_reject);
 	test_run (test_server_overload_wait);

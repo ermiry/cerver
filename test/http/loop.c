@@ -441,6 +441,10 @@ static const char *loop_deferred_body = { "deferred" };
 static const char *loop_stream_request = { "GET /loop/stream HTTP/1.1\r\nHost: localhost\r\n\r\n" };
 static const char *loop_pool_stream_request = { "GET /loop/pool/stream HTTP/1.1\r\nHost: localhost\r\n\r\n" };
 
+// without chunks: the end of the connection is the end of the body
+static const char *loop_close_stream_request = { "GET /loop/stream HTTP/1.0\r\n\r\n" };
+static const char *loop_pool_close_stream_request = { "GET /loop/pool/stream HTTP/1.0\r\n\r\n" };
+
 // the pieces of a deferred stream, and how each one arrives in a chunked body
 static const char *loop_stream_first = { "first" };
 static const char *loop_stream_second = { "second" };
@@ -1802,6 +1806,9 @@ typedef struct LoopClient {
 
 	// its last read ended with its receive timeout, not with the end of the connection
 	bool timed_out;
+
+	// its last read ended with a reset
+	bool reset;
 
 } LoopClient;
 
@@ -4411,7 +4418,10 @@ static void loop_client_read_end (LoopClient *client) {
 		received = recv (client->fd, client->buffer + client->length, LOOP_BUFFER_SIZE - client->length, 0);
 
 		if (received > 0) client->length += (size_t) received;
-		else if (received < 0) client->timed_out = (errno == EAGAIN) || (errno == EWOULDBLOCK);
+		else if (received < 0) {
+			client->timed_out = (errno == EAGAIN) || (errno == EWOULDBLOCK);
+			client->reset = (errno == ECONNRESET);
+		}
 	}
 
 	// a client that waited until its receive timeout did not see its connection end
@@ -4494,7 +4504,8 @@ static void test_loop_pipeline_file_short (void) {
 // a deferred response whose start was written before its handler returned, and that nobody completes before the
 // request timeout: its client has what was written, and then its connection ends, without a 503 after it. What
 // is written of it fails, and the request ends when it is completed, late
-static void loop_started_timeout_exchange (const LoopServer *server, const char *request) {
+// a client whose body ends with the connection finds a reset
+static void loop_started_timeout_exchange (const LoopServer *server, const char *request, const bool chunked) {
 
 	LoopClient *client = loop_client_connect (server);
 
@@ -4505,9 +4516,10 @@ static void loop_started_timeout_exchange (const LoopServer *server, const char 
 	CerverHttpContext *context = loop_deferred_take (handlers + 1);
 
 	test_check_true (loop_client_wait_text (client, loop_header_end));
-	test_check_true (loop_client_has_text (client, loop_stream_chunked));
+	test_check (loop_client_has_text (client, loop_stream_chunked) == chunked, request);
 
 	loop_client_read_end (client);
+	test_check (client->reset == !chunked, request);
 
 	loop_client_expect_one_status (client);
 	test_check_false (loop_client_has_text (client, loop_stream_last_chunk));
@@ -4528,13 +4540,14 @@ static void loop_started_timeout_exchange (const LoopServer *server, const char 
 }
 
 // the request timeout of a deferred response whose start was written, and then the cerver still serves
-static void loop_started_timeout (const char *request) {
+static void loop_started_timeout (const char *request, const char *close_request) {
 
 	loop_request_timeout = LOOP_DEFERRED_REQUEST_TIMEOUT;
 
 	LoopServer *server = loop_server_start (true);
 
-	loop_started_timeout_exchange (server, request);
+	loop_started_timeout_exchange (server, request, true);
+	loop_started_timeout_exchange (server, close_request, false);
 
 	// the cerver still serves
 	LoopClient *client = loop_client_connect (server);
@@ -4550,7 +4563,7 @@ static void loop_started_timeout (const char *request) {
 // the start of the stream was written by its handler in a thread of the pool
 static void test_loop_deferred_started (void) {
 
-	loop_started_timeout (loop_pool_stream_request);
+	loop_started_timeout (loop_pool_stream_request, loop_pool_close_stream_request);
 
 }
 
@@ -4559,7 +4572,7 @@ static void test_loop_deferred_started (void) {
 // (a write of the thread of the loop did not take it while the 3.0b-14 was written)
 static void test_loop_deferred_started_in_loop (void) {
 
-	loop_started_timeout (loop_stream_request);
+	loop_started_timeout (loop_stream_request, loop_close_stream_request);
 
 }
 

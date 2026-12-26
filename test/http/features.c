@@ -1,3 +1,4 @@
+#include <errno.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -100,6 +101,9 @@ static const char *features_video_file = { "./test/web/public/index.html" };
 
 static char features_json[FEATURES_TEST_JSON_SIZE] = { 0 };
 static size_t features_json_length = 0;
+
+// what was sent has to arrive before a reset: 2^27 ns
+#define FEATURES_TEST_ABORT_INTERVAL		134217728L
 
 static Cerver *features_cerver = NULL;
 static pthread_t features_thread;
@@ -210,6 +214,31 @@ static void features_stream_ended_handler (CerverHttpContext *context) {
 	test_check_false (cerver_http_response_stream_is_active (context));
 
 	test_check_unsigned_eq (cerver_http_response_stream_write (context, "x", 1), 1, NULL);
+
+}
+
+// GET /features/stream/aborted, the handler could not produce the rest of the body
+static void features_stream_aborted_handler (CerverHttpContext *context) {
+
+	const bool head = (cerver_http_request_method (context) == REQUEST_METHOD_HEAD);
+
+	test_check_unsigned_eq (cerver_http_response_stream_abort (context), 1, NULL);
+
+	test_check_unsigned_eq (cerver_http_response_stream_begin (context), 0, NULL);
+	(void) cerver_http_response_stream_write (context, features_stream_first, strlen (features_stream_first));
+
+	const struct timespec interval = { 0, FEATURES_TEST_ABORT_INTERVAL };
+	(void) nanosleep (&interval, NULL);
+
+	test_check_unsigned_eq (cerver_http_response_stream_abort (context), 0, NULL);
+	test_check_unsigned_eq (cerver_http_response_stream_abort (context), 0, NULL);
+
+	// the response to a HEAD has no body to cut
+	test_check (cerver_http_response_stream_is_active (context) == head, NULL);
+	test_check_unsigned_eq (cerver_http_response_stream_write (context, "x", 1), head ? 0 : 1, NULL);
+	test_check_unsigned_eq (cerver_http_response_stream_end (context), head ? 0 : 1, NULL);
+
+	test_check_unsigned_eq (cerver_http_response_stream_abort (context), head ? 1 : 0, NULL);
 
 }
 
@@ -464,6 +493,10 @@ static void features_routes (CerverHttp *http_cerver) {
 	test_check_ptr (cerver_http_group_get (features, "stream/ended", features_stream_ended_handler));
 	test_check_ptr (cerver_http_group_get (features, "named", features_named_handler));
 	test_check_ptr (cerver_http_group_get (features, "headers/long", features_long_headers_handler));
+	test_check_ptr (cerver_http_group_get (features, "stream/aborted", features_stream_aborted_handler));
+	CerverHttpEndpoint *aborted = cerver_http_group_get (features, "pool/stream/aborted", features_stream_aborted_handler);
+	test_check_ptr (aborted);
+	cerver_http_endpoint_set_pool (aborted, HTTP_POOL_DEFAULT_NAME);
 	test_check_ptr (cerver_http_group_post (features, "echo", features_echo_handler));
 	test_check_ptr (cerver_http_group_get (features, "client", features_client_handler));
 	test_check_ptr (cerver_http_group_get (features, "cookies", features_cookies_handler));
@@ -1118,6 +1151,92 @@ static void test_features_compression (void) {
 
 }
 
+// sends the request, reads until its end and returns the error of the last recv (), 0 for the end of the connection
+static int features_request_end (const char *method, const char *path, const char *version, char *raw) {
+
+	char request[FEATURES_TEST_VALUE_SIZE] = { 0 };
+	(void) snprintf (request, sizeof (request), "%s %s HTTP/%s\r\nHost: localhost\r\n\r\n", method, path, version);
+
+	int fd = features_connect ();
+	const size_t length = strlen (request);
+	test_check (send (fd, request, length, MSG_NOSIGNAL) == (ssize_t) length, "send () failed");
+
+	size_t total = 0;
+	ssize_t received = 0;
+	while ((received = recv (fd, raw + total, FEATURES_TEST_RESPONSE_SIZE - 1 - total, 0)) > 0) {
+		total += (size_t) received;
+	}
+
+	const int error = (received < 0) ? errno : 0;
+	raw[total] = '\0';
+
+	(void) close (fd);
+
+	return error;
+
+}
+
+static void features_expect_cut (const char *raw, const char *expected, const size_t failed) {
+
+	const char *body = strstr (raw, "\r\n\r\n");
+	test_check_ptr (body);
+	test_check_str_eq (body + 4, expected, NULL);
+
+	// the loop counts the response before it ends the connection
+	const HttpCerver *http_cerver = (const HttpCerver *) cerver_http_get (features_cerver);
+	test_check_unsigned_eq (CERVER_STATS_GET (http_cerver->n_failed_responses), failed, NULL);
+
+}
+
+static size_t features_aborted_requests (void) {
+
+	const HttpCerver *http_cerver = (const HttpCerver *) cerver_http_get (features_cerver);
+
+	size_t total = 0;
+	for (unsigned int stage = 0; stage < HTTP_STAGES; stage++) {
+		for (unsigned int reason = 0; reason < HTTP_ABORT_REASONS; reason++) {
+			total += CERVER_STATS_GET (http_cerver->n_aborted_requests[stage][reason]);
+		}
+	}
+
+	return total;
+
+}
+
+// the client of an aborted stream knows that its body is not complete
+static void test_features_stream_abort (void) {
+
+	const HttpCerver *http_cerver = (const HttpCerver *) cerver_http_get (features_cerver);
+	size_t failed = CERVER_STATS_GET (http_cerver->n_failed_responses);
+	const size_t n_aborted = features_aborted_requests ();
+
+	// in the event loop, and in a thread of the pool
+	static const char *paths[] = { "/features/stream/aborted", "/features/pool/stream/aborted" };
+
+	char raw[FEATURES_TEST_RESPONSE_SIZE] = { 0 };
+	for (size_t idx = 0; idx < (sizeof (paths) / sizeof (paths[0])); idx++) {
+		// the last chunk is missing
+		test_check_int_eq (features_request_end ("GET", paths[idx], "1.1", raw), 0, NULL);
+		failed += 1;
+		features_expect_cut (raw, "5\r\nfirst\r\n", failed);
+
+		// the end of the connection would be the end of the body
+		test_check_int_eq (features_request_end ("GET", paths[idx], "1.0", raw), ECONNRESET, NULL);
+		failed += 1;
+		features_expect_cut (raw, features_stream_first, failed);
+
+		// a HEAD is complete
+		test_check_int_eq (features_request_end ("HEAD", paths[idx], "1.0", raw), 0, NULL);
+		features_expect_cut (raw, "", failed);
+	}
+
+	// no client left
+	test_check_unsigned_eq (features_aborted_requests (), n_aborted, NULL);
+
+	test_check_unsigned_eq (cerver_http_response_stream_abort (NULL), 1, NULL);
+
+}
+
 static void test_features_named_headers (void) {
 
 	FeaturesResponse response;
@@ -1625,6 +1744,7 @@ static void features_tests (void) {
 	test_features_compression ();
 	test_features_filtered ();
 	test_features_stream ();
+	test_features_stream_abort ();
 	test_features_named_headers ();
 	test_features_long_headers ();
 	test_features_chunked_body ();

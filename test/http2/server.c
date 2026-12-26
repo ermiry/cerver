@@ -518,6 +518,19 @@ static void server_test_pieces_handler (CerverHttpContext *context) {
 
 }
 
+// a response in pieces whose handler could not produce the rest
+static void server_test_pieces_aborted_handler (CerverHttpContext *context) {
+
+	test_check_unsigned_eq (cerver_http_response_stream_begin (context), 0, NULL);
+
+	test_check_unsigned_eq (
+		cerver_http_response_stream_write (context, server_test_piece, sizeof (server_test_piece) - 1), 0, NULL
+	);
+
+	test_check_unsigned_eq (cerver_http_response_stream_abort (context), 0, NULL);
+
+}
+
 // a handler that a test holds in its thread, so its client can do something while its request is handled
 static void server_test_hold (void) {
 
@@ -855,6 +868,7 @@ static void server_test_routes (CerverHttp *http_cerver) {
 	cerver_http_endpoint_set_pool (deferred, HTTP_POOL_DEFAULT_NAME);
 
 	// the same ones for a response that is deferred after its first piece
+	test_check_ptr (cerver_http_group_get (group, "pieces/aborted", server_test_pieces_aborted_handler));
 	test_check_ptr (cerver_http_group_get (group, "deferred/pieces", server_test_deferred_pieces_handler));
 
 	CerverHttpEndpoint *deferred_pieces = cerver_http_group_get (
@@ -2552,6 +2566,34 @@ static void test_server_empty (void) {
 	http2_client_response_end (&response);
 
 	server_test_check_ping (&client);
+
+	http2_client_close (&client);
+
+	server_test_stop (server);
+
+}
+
+// what was written of an aborted response arrives, and then the reset of its stream: its connection goes on
+static void test_server_pieces_aborted (void) {
+
+	ServerTest *server = server_test_start (NULL);
+
+	Http2TestClient client;
+	http2_client_connect (&client, server->port);
+
+	Http2TestResponse response;
+	http2_client_get (&client, 1, "/http2/pieces/aborted", &response);
+
+	test_check_true (response.reset);
+	test_check_unsigned_eq (response.reset_error, HTTP2_ERROR_INTERNAL_ERROR, NULL);
+	test_check_unsigned_eq (response.status, SERVER_TEST_STATUS_OK, NULL);
+	test_check_unsigned_eq (response.body_size, sizeof (server_test_piece) - 1, NULL);
+	http2_client_response_end (&response);
+
+	http2_client_get (&client, 3, "/http2/ok", &response);
+	test_check_false (response.reset);
+	test_check_unsigned_eq (response.status, SERVER_TEST_STATUS_OK, NULL);
+	http2_client_response_end (&response);
 
 	http2_client_close (&client);
 
@@ -7299,6 +7341,7 @@ void http2_tests_server (void) {
 	test_run (test_server_concurrent_pool);
 	test_run (test_server_empty);
 	test_run (test_server_pieces);
+	test_run (test_server_pieces_aborted);
 	test_run (test_server_file);
 	test_run (test_server_file_short);
 
