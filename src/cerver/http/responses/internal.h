@@ -27,8 +27,7 @@ struct _HttpReceive;
  * @internal
  * @brief Compiles the header of a response with the default headers of an HttpCerver, the one of its request.
  *
- * http_response_compile_header () takes the ones of the producer cerver of the process instead: with two HTTP
- * cervers in a process, a response would have the headers of the first one that is alive.
+ * http_response_compile_header () compiles it without them: the cerver that sends it adds its own ones.
  *
  * @param[in,out] response the response, it must not be NULL
  * @param[in] http_cerver the cerver of the request; NULL for none of the default headers
@@ -36,6 +35,15 @@ struct _HttpReceive;
 CERVER_HIDDEN void http_response_compile_header_with_cerver (
 	HttpResponse *response, const struct _HttpCerver *http_cerver
 );
+
+/**
+ * @internal
+ * @brief Gets the option of http_response_send_message () for a header that was compiled without a request.
+ *
+ * @param[in] response the response, it must not be NULL
+ * @return #HTTP_RESPONSE_SEND_OPTION_DEFAULTS for a header without the default headers, 0 for one with them
+ */
+CERVER_HIDDEN unsigned int http_response_defaults_option (const HttpResponse *response);
 
 /**
  * @internal

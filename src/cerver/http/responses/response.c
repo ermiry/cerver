@@ -1048,19 +1048,15 @@ void http_response_compile_header_with_cerver (
 
 		response->header = header;
 		response->header_len = header_len;
+		response->header_has_defaults = (http_cerver != NULL);
 	}
 
 }
 
-// the header without a request takes the default headers of the producer cerver,
-// that is not released while they are read
+// the header without a request has no default headers: the cerver that sends it adds its own ones
 void http_response_compile_header (HttpResponse *response) {
 
-	(void) pthread_rwlock_rdlock (&producer_lock);
-
-	http_response_compile_header_with_cerver (response, http_response_producer_cerver ());
-
-	(void) pthread_rwlock_unlock (&producer_lock);
+	http_response_compile_header_with_cerver (response, NULL);
 
 }
 
@@ -1069,16 +1065,12 @@ static void http_response_json_header (HttpResponse *response) {
 
 	const char *type = http_content_type_mime (HTTP_CONTENT_TYPE_JSON);
 
-	(void) http_headers_set (
-		&response->headers, HTTP_HEADER_CONTENT_TYPE, type, strlen (type)
-	);
+	(void) http_response_body_header_set (response, HTTP_HEADER_CONTENT_TYPE, type, strlen (type));
 
 	char length[HTTP_RESPONSE_CONTENT_LENGTH_SIZE];
 	const size_t length_length = http_response_content_length_value (response->data_len, length);
 
-	(void) http_headers_set (
-		&response->headers, HTTP_HEADER_CONTENT_LENGTH, length, length_length
-	);
+	(void) http_response_body_header_set (response, HTTP_HEADER_CONTENT_LENGTH, length, length_length);
 
 	http_response_compile_header (response);
 
@@ -1128,23 +1120,15 @@ u8 http_response_compile_with_cerver (
 
 }
 
-// a response compiled without a request takes the default headers of the producer cerver,
-// that is not released while they are read
+// a response compiled without a request has no default headers: the cerver that sends it adds its own ones
 // returns 0 on success, 1 on error
 u8 http_response_compile (HttpResponse *response) {
 
-	(void) pthread_rwlock_rdlock (&producer_lock);
-
-	const u8 retval = http_response_compile_with_cerver (response, http_response_producer_cerver ());
-
-	(void) pthread_rwlock_unlock (&producer_lock);
-
-	return retval;
+	return http_response_compile_with_cerver (response, NULL);
 
 }
 
-// a response with a request takes the default headers of the cerver of the request,
-// one without a request the ones of the producer cerver
+// a response with a request takes the default headers of the cerver of the request
 // returns 0 on success, 1 on error
 static u8 http_response_compile_for_receive (
 	HttpResponse *response, const HttpReceive *http_receive
@@ -2714,6 +2698,24 @@ static bool http_response_message_ends_with_close (
 
 }
 
+// the default headers of the cerver of the request, for a response whose header was compiled without them
+static void http_response_extra_defaults (HttpResponseMessage *message) {
+
+	const HttpHeaderField *field = NULL;
+	for (unsigned int idx = 0; (field = http_headers_get (message->defaults, idx)) != NULL; idx++) {
+		if (http_response_default_applies (message->headers, message->defaults, field)) {
+			size_t name_length = 0;
+			const char *name = http_headers_field_name (message->defaults, field, &name_length);
+
+			size_t value_length = 0;
+			const char *value = http_headers_field_value (message->defaults, field, &value_length);
+
+			http_response_extra_add_with_name (&message->extra, name, name_length, value, value_length);
+		}
+	}
+
+}
+
 static void http_response_message_extra (
 	const HttpReceive *http_receive, HttpResponseMessage *message,
 	const unsigned int options
@@ -2722,6 +2724,15 @@ static void http_response_message_extra (
 	// the connection is closed after it anyway, so the response says it with its Connection header
 	if (http_response_message_ends_with_close (http_receive, message, options)) {
 		((HttpReceive *) http_receive)->keep_alive = false;
+	}
+
+	// the header that was written with a filter has them, and the head of a stream of HTTP/2 takes them from their list
+	if (
+		(options & HTTP_RESPONSE_SEND_OPTION_DEFAULTS)
+		&& message->headers && !http_receive->http2
+		&& (message->filter == HTTP_RESPONSE_FILTER_NONE)
+	) {
+		http_response_extra_defaults (message);
 	}
 
 	if (message->compressed) http_response_extra_compression (message);
@@ -2836,12 +2847,12 @@ static u8 http_response_send_parts (
 	const HttpReceive *http_receive, const http_status status,
 	const HttpHeaders *headers,
 	const void *header, const size_t header_len,
-	const void *data, const size_t data_len
+	const void *data, const size_t data_len, const unsigned int options
 ) {
 
 	return http_response_send_message (
 		http_receive, status, headers, header, header_len, data, data_len,
-		HTTP_RESPONSE_SEND_OPTION_TRANSFORM
+		HTTP_RESPONSE_SEND_OPTION_TRANSFORM | options
 	);
 
 }
@@ -2851,6 +2862,12 @@ static u8 http_response_send_parts (
 static const HttpHeaders *http_response_sent_headers (const HttpResponse *response) {
 
 	return response->header_is_raw ? NULL : &response->headers;
+
+}
+
+unsigned int http_response_defaults_option (const HttpResponse *response) {
+
+	return response->header_has_defaults ? 0 : HTTP_RESPONSE_SEND_OPTION_DEFAULTS;
 
 }
 
@@ -2875,7 +2892,8 @@ u8 http_response_send (
 				http_receive, response->status,
 				http_response_sent_headers (response),
 				response->res, header_len,
-				(const char *) response->res + header_len, response->res_len - header_len
+				(const char *) response->res + header_len, response->res_len - header_len,
+				http_response_defaults_option (response)
 			);
 		}
 
@@ -2888,7 +2906,7 @@ u8 http_response_send (
 					http_receive, response->status,
 					http_response_sent_headers (response),
 					response->header, response->header_len,
-					response->data, response->data_len
+					response->data, response->data_len, http_response_defaults_option (response)
 				);
 			}
 		}
@@ -2915,7 +2933,7 @@ u8 http_response_send_split (
 				http_receive, response->status,
 				http_response_sent_headers (response),
 				response->header, response->header_len,
-				response->data, response->data_len
+				response->data, response->data_len, http_response_defaults_option (response)
 			);
 		}
 	}
@@ -3305,7 +3323,7 @@ static u8 http_response_render (
 			retval = http_response_send_parts (
 				http_receive, status, &response->headers,
 				response->header, response->header_len,
-				data, data_len
+				data, data_len, 0
 			);
 		}
 

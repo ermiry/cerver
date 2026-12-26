@@ -666,7 +666,7 @@ static void test_http_response_header_compiled_again (void) {
 
 }
 
-// the headers of the cerver are added to a response that does not have them
+// the headers of the cerver, and a response that is compiled before it is known which cerver sends it
 static void test_http_response_header_defaults (void) {
 
 	test_check_unsigned_eq (http_cerver_add_responses_header (http_cerver, HTTP_HEADER_CACHE_CONTROL, "no-cache"), 0, NULL);
@@ -678,37 +678,16 @@ static void test_http_response_header_defaults (void) {
 
 	test_check_unsigned_eq (http_cerver->response_headers.count, 2, NULL);
 
-	// a response without headers
+	// a response that is compiled without a request does not have them: they are of the cerver that sends it
 	HttpResponse *response = test_http_response_new ();
-	responses_check_compiled (response, "200 OK", "Cache-Control: no-store\r\nX-Frame-Options: DENY\r\n");
+	responses_check_compiled (response, "200 OK", "");
+	test_check_bool_eq (response->header_has_defaults, false, NULL);
 	http_response_delete (response);
 
-	// they go after the headers of the response
-	response = test_http_response_new ();
-	test_check_unsigned_eq (http_response_add_content_length_header (response, 128), 0, NULL);
-	responses_check_compiled (
-		response, "200 OK",
-		"Content-Length: 128\r\nCache-Control: no-store\r\nX-Frame-Options: DENY\r\n"
-	);
-
-	http_response_delete (response);
-
-	// the header of the response is used instead of the one of the cerver
-	response = test_http_response_new ();
-	test_check_unsigned_eq (http_response_header_add (response, HTTP_HEADER_CACHE_CONTROL, "max-age=64"), 0, NULL);
-	test_check_unsigned_eq (http_response_header_add_with_name (response, "x-frame-options", "SAMEORIGIN"), 0, NULL);
-	responses_check_compiled (
-		response, "200 OK",
-		"Cache-Control: max-age=64\r\nx-frame-options: SAMEORIGIN\r\n"
-	);
-
-	http_response_delete (response);
-
-	// the json responses have them
 	response = http_response_json_key_value (HTTP_STATUS_OK, "oki", "doki");
 	test_check_ptr (response);
-	test_check_true (strstr ((const char *) response->header, "\r\nCache-Control: no-store\r\n") != NULL);
-	test_check_true (strstr ((const char *) response->header, "\r\nX-Frame-Options: DENY\r\n") != NULL);
+	test_check_null_ptr (strstr ((const char *) response->header, "Cache-Control"));
+	test_check_null_ptr (strstr ((const char *) response->header, "X-Frame-Options"));
 	http_response_delete (response);
 
 	// the next tests have no headers of the cerver
