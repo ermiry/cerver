@@ -70,7 +70,7 @@ u8 http_response_stream_begin (
 					receive, response->status,
 					response->header_is_raw ? NULL : &response->headers,
 					response->header, response->header_len, NULL, 0,
-					HTTP_RESPONSE_SEND_OPTION_STREAM
+					HTTP_RESPONSE_SEND_OPTION_STREAM | http_response_defaults_option (response)
 				);
 
 				// a stream whose header was not sent can not continue

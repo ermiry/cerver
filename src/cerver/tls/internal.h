@@ -890,6 +890,15 @@ CERVER_HIDDEN void client_tls_delete (void *client_tls_ptr);
 
 /**
  * @internal
+ * @brief Takes another reference to the TLS of a client, with the lock that keeps it in its client.
+ *
+ * @param[in,out] client_tls the TLS of a client, it can be NULL
+ * @return the same TLS, released with client_tls_delete ()
+ */
+CERVER_HIDDEN ClientTls *client_tls_retain (ClientTls *client_tls);
+
+/**
+ * @internal
  * @brief Takes a reference to the TLS that a client has now, client_set_tls () does not delete it meanwhile.
  *
  * @param[in] client the client, without its lock

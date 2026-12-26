@@ -193,9 +193,12 @@ u8 http_request_client_set_tls (HttpRequestClient *client, TlsSettings *settings
 	ClientTls *client_tls = (client && alpn) ? client_tls_create (settings) : NULL;
 	if (client_tls) {
 		(void) pthread_mutex_lock (&client->mutex);
-		client_tls_delete (client->tls);
+		ClientTls *replaced = client->tls;
 		client->tls = client_tls;
 		(void) pthread_mutex_unlock (&client->mutex);
+
+		// a connection that is starting keeps the one that it took
+		client_tls_delete (replaced);
 
 		retval = 0;
 	}

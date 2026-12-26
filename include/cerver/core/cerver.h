@@ -594,6 +594,12 @@ struct _Cerver {
 	 */
 	CerverListenerTls listener_tls;
 
+	/**
+	 * @brief cerver_start () failed, so the cerver can not be started again; only cerver_start () uses it.
+	 * @since 2.1b-39
+	 */
+	bool start_failed;
+
 };
 
 /** @brief A cerver, see struct _Cerver. */

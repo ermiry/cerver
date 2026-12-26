@@ -3,6 +3,61 @@
 The changes of each version that can break code, binaries or peers built with the version before it, the newest first.
 Unlike `CHANGELOG.md`, which only has the current version, every entry stays here.
 
+## 2.1b-39 (from 2.1b-38)
+
+The signatures of the functions are the same. **The ABI changes:** `HttpHeaders` has a new `max_length`, so
+`HttpResponse`, `HttpReceive` and `HttpCerver` grow; `HttpResponse` also has `incomplete` and `header_has_defaults`,
+and `HttpCerver` has `max_response_headers_size`. `Cerver`, `CerverUdp`, `FileCerver` and `MultiPart` have new fields
+too. Code that reads their fields has to be compiled again.
+
+- **New:** `http_cerver_set_max_response_headers_size ()`, the most bytes of all the headers of a response,
+  `HTTP_CERVER_DEFAULT_MAX_RESPONSE_HEADERS_SIZE` (16384) by default and at least
+  `HTTP_CERVER_MIN_MAX_RESPONSE_HEADERS_SIZE` (1024). It is the only limit: a response can have more than 256 headers.
+  With more than one HTTP cerver in a process, the limit is the one of the first that is alive.
+- `HTTP_HEADERS_FIELDS_MAX` does not exist anymore, and `HTTP_HEADERS_BUFFER_MAX` is `HTTP_HEADERS_LENGTH_DEFAULT`.
+- **The limit never rejects the Content-Type and the Content-Length that cerver writes.** Without memory for them the
+  response is not sent, and the request is answered with a 500.
+- **A header that does not fit keeps the one that it was going to replace.** The function still returns 1, and it is
+  logged, without its value.
+- `http_response_add_custom_header ()` takes values of any length that fits in the response, not only the ones under
+  `HTTP_RESPONSE_HEADER_FORMAT_SIZE`.
+- **`http_cerver_add_responses_header ()` and `http_cerver_add_responses_header_with_name ()` return 1 when the cerver
+  already started,** and nothing changes.
+- **A response that the application compiles before it is sent has the default headers of the cerver that sends it.**
+  `http_response_compile ()`, `http_response_compile_header ()` and the `http_response_json_*` responses do not write
+  them in the header of the response: they are added when it is sent.
+- **A preflight that asks for more headers than the ones that fit in its response is answered with a 431.** It was a 204
+  without its `Access-Control-Allow-Headers`, and a 500 in the admin routes.
+- **`client_connection_remove ()` and `client_connection_unregister ()` return 1 for a connection that a thread of the
+  cerver already receives from,** like in the handler of its packet, and it stays in its client. End it with
+  `client_connection_drop ()`. The actions of `CERVER_EVENT_CLIENT_SUCCESS_AUTH`, `CERVER_EVENT_CLIENT_CONNECTED` and
+  `CERVER_EVENT_CLIENT_NEW_CONNECTION` take connections out as before, and so does a client that connects to a cerver.
+- `http_request_client_set_tls ()` and `http_web_socket_client_set_tls ()` can be called while another thread connects:
+  a connection that is starting keeps the settings that it had.
+- **The connections of the web cervers have `TCP_NODELAY`:** a streamed or a pipelined response does not wait for the ACK of the
+  one before it. The other cervers do not change.
+- `cerver_create_web ()` returns NULL without memory for its `HttpCerver`.
+- `jwt_key_sign ()` and `jwt_key_verify ()` leave no errors of OpenSSL in the queue of the thread.
+- **The DATA frames of a response have at most 65536 bytes with `CERVER_HANDLER_TYPE_THREADS`,** as with
+  `CERVER_HANDLER_TYPE_EVENTS`, also for a client that takes larger ones.
+- **A client that sends a file slower than 1024 bytes per second has its connection ended,** with TLS too:
+  `file_cerver_set_min_receive_rate ()` changes the rate, and 0 turns it off.
+- **A form with only its last boundary gets to its handler, without parts.** It was answered with a 400.
+- A file that grows while it is sent is sent up to the size of its `Content-Length`.
+- A saved file of a form is moved only once: another `http_multi_part_move_file ()` returns 1.
+- **New:** `http_multi_part_get_saved_size ()`, the bytes of a saved file of any size.
+  `http_multi_part_get_total_wrote ()` stops at `UINT32_MAX`, and the max file size counts all the bytes.
+- `cerver_start ()` returns 1 for a cerver whose last start failed.
+- **`client_drop ()` in an UDP cerver does not wait for the end of the client:** the thread that receives the datagrams
+  removes its peers.
+- A client without connections that is dropped leaves its lobby.
+- **A lobby whose poll fails ends, and its players go back to the cerver,** also when its main poll has the max of
+  `cerver_set_poll_fds ()`: it is only for the new connections.
+- **The data of a game is released when the last packet handler of its lobby returns,** that can be after
+  `CERVER_EVENT_LOBBY_DESTROY` and in another thread.
+- **A broadcast to a lobby sends without the lock of the game cerver:** a player that does not read only makes wait the
+  ones that send to its lobby. A connection can be taken out of its client while a broadcast is sent to it.
+
 ## 2.1b-38 (from 2.1b-37)
 
 - `tls_settings_set_early_data ()` returns an `u8`: 1, and nothing changes, with more than `TLS_EARLY_DATA_MAX_SIZE`

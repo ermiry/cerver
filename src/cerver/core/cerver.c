@@ -219,6 +219,8 @@ Cerver *cerver_new (void) {
 
 		cerver->listener_tls.own = NULL;
 		cerver->listener_tls.disabled = false;
+
+		cerver->start_failed = false;
 	}
 
 	return cerver;
@@ -1014,10 +1016,12 @@ u8 cerver_set_admin_enable (Cerver *cerver) {
 
 #pragma region create
 
-// the data of a game or a files cerver: the other types start without one
+// the data of a game, a web or a files cerver: the other types start without one
 static bool cerver_create_type_data (const Cerver *cerver) {
 
-	const bool needs_data = (cerver->type == CERVER_TYPE_GAME) || (cerver->type == CERVER_TYPE_FILES);
+	const bool needs_data = (cerver->type == CERVER_TYPE_GAME)
+		|| (cerver->type == CERVER_TYPE_WEB)
+		|| (cerver->type == CERVER_TYPE_FILES);
 
 	return !needs_data || cerver->cerver_data;
 

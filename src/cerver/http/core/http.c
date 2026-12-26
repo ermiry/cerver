@@ -165,6 +165,7 @@ HttpCerver *http_cerver_new (void) {
 		http_cerver->delete_custom_data = NULL;
 
 		http_headers_init (&http_cerver->response_headers);
+		http_cerver->max_response_headers_size = HTTP_CERVER_DEFAULT_MAX_RESPONSE_HEADERS_SIZE;
 
 		http_cerver->global_reference = false;
 

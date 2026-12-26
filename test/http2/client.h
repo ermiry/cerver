@@ -30,7 +30,7 @@
 // the fields of a response that the client keeps, and the bytes of each name and value
 #define HTTP2_TEST_CLIENT_MAX_FIELDS					(1 << 5)
 #define HTTP2_TEST_CLIENT_NAME_SIZE					(1 << 6)
-#define HTTP2_TEST_CLIENT_VALUE_SIZE					(1 << 8)
+#define HTTP2_TEST_CLIENT_VALUE_SIZE					(1 << 11)
 
 // the frames of a response whose type and flags are kept, in their order
 #define HTTP2_TEST_CLIENT_MAX_RECORDED					(1 << 6)

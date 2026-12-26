@@ -62,6 +62,13 @@
 
 #define CLIENT_TEST_REDIRECTS				3
 
+#define CLIENT_TEST_MANY_HEADERS			300
+
+// the connections that open while another thread replaces the TLS of their client
+#define CLIENT_TEST_REPLACED_CONNECTIONS	(1 << 7)
+// nanoseconds between two replacements
+#define CLIENT_TEST_REPLACE_PAUSE			(1 << 20)
+
 // the cerver closes its idle connections soon, and the client waits longer than that between its requests
 #define CLIENT_TEST_KEEP_ALIVE_SECONDS		1
 #define CLIENT_TEST_IDLE_MILLISECONDS		(1 << 9)
@@ -128,6 +135,25 @@ static void client_test_header_handler (const HttpReceive *http_receive, const H
 	(void) http_response_render_text (
 		http_receive, HTTP_STATUS_OK, value ? value->str : "", value ? value->len : 0
 	);
+
+}
+
+// more headers than the 256 that a list had room for
+static void client_test_many_handler (const HttpReceive *http_receive, const HttpRequest *request) {
+
+	(void) request;
+
+	HttpResponse *response = http_response_create (HTTP_STATUS_OK, client_test_hello, strlen (client_test_hello));
+	test_check_ptr (response);
+
+	for (unsigned int index = 0; index < CLIENT_TEST_MANY_HEADERS; index++) {
+		test_check_unsigned_eq (http_response_header_add (response, HTTP_HEADER_SET_COOKIE, "e=5"), 0, NULL);
+	}
+
+	test_check_unsigned_eq (http_response_add_content_length_header (response, strlen (client_test_hello)), 0, NULL);
+
+	(void) http_response_send (response, http_receive);
+	http_response_delete (response);
 
 }
 
@@ -237,6 +263,7 @@ static void client_test_routes (HttpCerver *http_cerver) {
 	http_cerver_route_register (http_cerver, http_route_create (REQUEST_METHOD_GET, "loop", client_test_loop_handler));
 	http_cerver_route_register (http_cerver, http_route_create (REQUEST_METHOD_GET, "large", client_test_large_handler));
 	http_cerver_route_register (http_cerver, http_route_create (REQUEST_METHOD_GET, "slow", client_test_slow_handler));
+	http_cerver_route_register (http_cerver, http_route_create (REQUEST_METHOD_GET, "many", client_test_many_handler));
 
 	HttpGroup *moved = http_cerver_group_create (http_cerver, "moved");
 	test_check_ptr (moved);
@@ -421,6 +448,13 @@ static void client_test_exchanges (HttpRequestClient *client, const char *scheme
 	response = client_test_send (client, REQUEST_METHOD_POST, url, client_test_large_body, CLIENT_TEST_LARGE_SIZE);
 	test_check_unsigned_eq (http_request_client_response_status (response), 200, NULL);
 	client_test_check_body (response, client_test_large_body, CLIENT_TEST_LARGE_SIZE);
+	http_request_client_response_delete (response);
+
+	client_test_url (url, scheme, test_address (), port, "/many");
+	response = client_test_send (client, REQUEST_METHOD_GET, url, NULL, 0);
+	test_check_unsigned_eq (http_request_client_response_status (response), 200, NULL);
+	test_check_str_eq (http_request_client_response_header (response, "Content-Length"), "5", NULL);
+	client_test_check_body (response, client_test_hello, strlen (client_test_hello));
 	http_request_client_response_delete (response);
 
 	client_test_url (url, scheme, test_address (), port, "/header");
@@ -1499,6 +1533,124 @@ static void test_client_web_socket (void) {
 
 }
 
+// replaces the TLS of one of the two clients while another thread connects with it
+typedef struct ClientTestReplace {
+
+	HttpRequestClient *client;
+	HttpWebSocketClient *web_socket;
+	bool ended;
+	unsigned int replaced;
+
+} ClientTestReplace;
+
+static void *client_test_replace_thread (void *replace_ptr) {
+
+	ClientTestReplace *replace = (ClientTestReplace *) replace_ptr;
+
+	const struct timespec pause = { 0, CLIENT_TEST_REPLACE_PAUSE };
+	while (!__atomic_load_n (&replace->ended, __ATOMIC_ACQUIRE)) {
+		test_check_unsigned_eq (
+			replace->client ?
+				http_request_client_set_tls (replace->client, client_test_client_tls ()) :
+				http_web_socket_client_set_tls (replace->web_socket, client_test_client_tls ()),
+			0, NULL
+		);
+
+		(void) __atomic_add_fetch (&replace->replaced, 1, __ATOMIC_RELAXED);
+
+		// valgrind runs one thread at a time, and this one would not let the others connect
+		(void) nanosleep (&pause, NULL);
+	}
+
+	return NULL;
+
+}
+
+static void client_test_replace_start (ClientTestReplace *replace, pthread_t *thread) {
+
+	test_check_int_eq (pthread_create (thread, NULL, client_test_replace_thread, replace), 0, NULL);
+	(void) test_wait_counter (&replace->replaced, 1, TEST_WAIT_SECONDS);
+
+}
+
+static void client_test_replace_end (ClientTestReplace *replace, const pthread_t thread) {
+
+	__atomic_store_n (&replace->ended, true, __ATOMIC_RELEASE);
+	test_check_int_eq (pthread_join (thread, NULL), 0, NULL);
+
+}
+
+// a connection keeps the TLS that it started with, the next one takes the new one
+static void test_client_replaced_tls (void) {
+
+	ClientTestServer *server = client_test_server_start (client_test_server_tls ());
+
+	HttpRequestClient *client = http_request_client_create ();
+	test_check_ptr (client);
+
+	// every request opens a connection
+	http_request_client_set_pool (client, 0, 0);
+	test_check_unsigned_eq (http_request_client_set_tls (client, client_test_client_tls ()), 0, NULL);
+
+	char url[CLIENT_TEST_URL_SIZE];
+	client_test_url (url, "https", test_address (), server->port, "/hello");
+
+	HttpRequestClientRequest *request = http_request_client_request_create (REQUEST_METHOD_GET, url);
+	test_check_ptr (request);
+
+	ClientTestReplace replace = { client, NULL, false, 0 };
+	pthread_t thread;
+	client_test_replace_start (&replace, &thread);
+
+	for (unsigned int index = 0; index < CLIENT_TEST_REPLACED_CONNECTIONS; index++) {
+		HttpRequestClientError error = HTTP_REQUEST_CLIENT_ERROR_NONE;
+		HttpRequestClientResponse *response = http_request_client_send (client, request, &error);
+		test_check_unsigned_eq (error, HTTP_REQUEST_CLIENT_ERROR_NONE, NULL);
+		test_check_ptr (response);
+		client_test_check_body (response, client_test_hello, strlen (client_test_hello));
+		http_request_client_response_delete (response);
+	}
+
+	client_test_replace_end (&replace, thread);
+
+	http_request_client_request_delete (request);
+	http_request_client_delete (client);
+
+	client_test_server_stop (server);
+
+}
+
+static void test_client_web_socket_replaced_tls (void) {
+
+	ClientTestServer *server = client_test_server_start (client_test_server_tls ());
+
+	HttpWebSocketClient *client = http_web_socket_client_create ();
+	test_check_ptr (client);
+	http_web_socket_client_set_http2 (client, true);
+	test_check_unsigned_eq (http_web_socket_client_set_tls (client, client_test_client_tls ()), 0, NULL);
+
+	char url[CLIENT_TEST_URL_SIZE];
+	client_test_url (url, "wss", test_address (), server->port, "/ws/echo");
+	test_check_unsigned_eq (http_web_socket_client_set_url (client, url), 0, NULL);
+
+	ClientTestReplace replace = { NULL, client, false, 0 };
+	pthread_t thread;
+	client_test_replace_start (&replace, &thread);
+
+	for (unsigned int index = 0; index < CLIENT_TEST_REPLACED_CONNECTIONS; index++) {
+		test_check_unsigned_eq (http_web_socket_client_connect (client), 0, NULL);
+		test_check_unsigned_eq (http_web_socket_client_close (client, 1000, "bye"), 0, NULL);
+		http_web_socket_client_wait (client);
+	}
+
+	client_test_replace_end (&replace, thread);
+
+	http_web_socket_client_delete (client);
+
+	client_test_server_stop (server);
+
+}
+
 #pragma endregion
 
 void clients_tests_client (void) {
@@ -1529,6 +1681,8 @@ void clients_tests_client (void) {
 	test_run (test_client_http2_fields);
 	test_run (test_client_handshake_timeout);
 	test_run (test_client_web_socket);
+	test_run (test_client_replaced_tls);
+	test_run (test_client_web_socket_replaced_tls);
 
 	free (client_test_large_body);
 	client_test_large_body = NULL;

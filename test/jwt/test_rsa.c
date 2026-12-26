@@ -5,6 +5,8 @@
 #include <string.h>
 #include <time.h>
 
+#include <openssl/err.h>
+
 #include <cerver/http/jwt/jwt.h>
 
 #include "../test.h"
@@ -266,6 +268,34 @@ static void test_jwt_encode_invalid_key (void) {
 
 }
 
+// a signature that is not the one of the token leaves no error in the queue of OpenSSL of the thread
+static void test_jwt_verify_errors_released (void) {
+
+	read_key ("rsa_key_2048-pub.pem");
+
+	char *token = strdup (jwt_rs256_2048);
+	test_check_ptr (token);
+
+	char *signature = strrchr (token, '.') + 1;
+	*signature = (*signature == 'a') ? 'b' : 'a';
+
+	ERR_clear_error ();
+
+	jwt_t *jwt = NULL;
+	test_check_int_ne (jwt_decode (&jwt, token, key, (int) key_len), 0);
+	test_check_ptr_eq (jwt, NULL);
+	test_check (ERR_peek_error () == 0, "the thread kept the errors of OpenSSL");
+
+	// the errors that the thread already had are not of the verification
+	ERR_raise (ERR_LIB_USER, ERR_R_INTERNAL_ERROR);
+	test_check_int_ne (jwt_decode (&jwt, token, key, (int) key_len), 0);
+	test_check (ERR_GET_LIB (ERR_get_error ()) == ERR_LIB_USER, "the error of the thread was lost");
+	test_check (ERR_peek_error () == 0, "the thread kept the errors of OpenSSL");
+
+	free (token);
+
+}
+
 void jwt_tests_rsa (void) {
 
 	(void) printf ("Testing JWT rsa...\n");
@@ -280,6 +310,7 @@ void jwt_tests_rsa (void) {
 	test_jwt_verify_rsa_i37 ();
 	test_jwt_encode_rsa_with_ec ();
 	test_jwt_verify_invalid_token ();
+	test_jwt_verify_errors_released ();
 	test_jwt_verify_invalid_alg ();
 	test_jwt_verify_invalid_cert ();
 	test_jwt_verify_invalid_cert_file ();

@@ -41,6 +41,9 @@ struct _CerverTls;
  * The certificates, the keys and the settings are read and validated in cerver_start (), and an error stops it:
  * a certificate that expired, a key that does not match, a chain out of order or a name in two certificates.
  *
+ * In a cerver that is not a web one, the actions of the events of a new connection run in a thread of the handshakes,
+ * and cerver_teardown () waits for it without a limit: none of them can call it, they use cerver_shutdown ().
+ *
  * @param[in,out] cerver a TCP cerver that has not started
  * @param[in] settings the settings, owned by the cerver even when it fails
  * @retval 0 the cerver uses TLS

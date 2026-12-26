@@ -70,7 +70,7 @@
 /** @brief The size of the digits of the biggest length of a body. */
 #define HTTP_RESPONSE_CONTENT_LENGTH_SIZE		32
 
-/** @brief The size of the longest value of a header that is written with a format. */
+/** @brief The size of the values of the headers that are written with a format without more memory. */
 #define HTTP_RESPONSE_HEADER_FORMAT_SIZE		(1 << 10)
 
 /** @brief A response is sent as its header and its data, in a single system call. */
@@ -90,6 +90,9 @@
 
 /** @brief An option of http_response_send_message (): only the header is sent, its body goes after it (a file). */
 #define HTTP_RESPONSE_SEND_OPTION_HEADER_ONLY	(1 << 2)
+
+/** @brief The header does not have the default headers of the HTTP cerver of the request, they are added. */
+#define HTTP_RESPONSE_SEND_OPTION_DEFAULTS		(1 << 3)
 
 /** @brief The size of the pieces in which a file is sent. */
 #define HTTP_RESPONSE_FILE_CHUNK_SIZE			2097152
@@ -165,6 +168,12 @@ struct _HttpResponse {
 	 * headers does not allocate it.
 	 */
 	char header_buffer[HTTP_RESPONSE_HEADER_BUFFER_SIZE];
+
+	/** @brief There was no memory for a header that describes the body, so the response is not sent. */
+	bool incomplete;
+
+	/** @brief The header was compiled with the default headers of the HTTP cerver of its request. */
+	bool header_has_defaults;
 
 	/** @brief The body of the response. */
 	void *data;
@@ -415,7 +424,7 @@ CERVER_EXPORT u8 http_response_add_header (
  * @param[in] format the printf () format of the value
  * @param[in] ... the arguments of the format
  * @retval 0 the header was set
- * @retval 1 a NULL argument, a value longer than #HTTP_RESPONSE_HEADER_FORMAT_SIZE - 1 (it is not added cut) or one
+ * @retval 1 a NULL argument, a value that does not fit or one
  * that is not valid
  */
 CERVER_EXPORT u8 http_response_add_custom_header (
@@ -635,13 +644,12 @@ CERVER_EXPORT HttpResponse *http_response_create (
 );
 
 /**
- * @brief Compiles the status and the headers of a response into its header, as HTTP/1.1 sends them, with the
- * default headers of the HTTP cerver that the response does not have.
+ * @brief Compiles the status and the headers of a response into its header, as HTTP/1.1 sends them.
+ *
+ * The header has no default headers of an HTTP cerver: when the response is sent, the cerver of the request adds
+ * the ones that the response does not have.
  *
  * @param[in,out] response the response, a NULL one does nothing
- * @warning A response compiled before it is sent has the default headers of the HTTP cerver of the responses (the
- * first one that is alive in the process), not the ones of the cerver that sends it. A response that
- * http_response_send () or http_response_stream_begin () compiles takes the ones of the cerver of its request.
  */
 CERVER_PUBLIC void http_response_compile_header (
 	HttpResponse *response
@@ -655,9 +663,8 @@ CERVER_PUBLIC void http_response_compile_header (
  * @retval 0 the response was compiled
  * @retval 1 a NULL response, or its header or the buffer could not be allocated: a response without its header is not
  * compiled with only its body
- * @warning Its header takes the default headers of the HTTP cerver of the responses, like
- * http_response_compile_header (): with more than one HTTP cerver in a process, send the response without
- * compiling it, so it takes the ones of the cerver of its request.
+ * @note Its header has no default headers, like http_response_compile_header (): each cerver that sends the
+ * response adds its own ones.
  */
 CERVER_EXPORT u8 http_response_compile (
 	HttpResponse *response
@@ -746,6 +753,8 @@ CERVER_PRIVATE u8 http_response_send_pieces (
  * @param[in] http_receive the receive of the request
  * @retval 0 the response was sent
  * @retval 1 a NULL argument, a receive without a connection, or it was not sent
+ * @warning The send of a response without its header changes it. A response that is sent by many requests at the same
+ * time must be compiled before the cerver starts, with http_response_compile (), and not be changed after it.
  */
 CERVER_EXPORT u8 http_response_send (
 	HttpResponse *response,
@@ -1217,8 +1226,8 @@ CERVER_EXPORT u8 http_response_json_custom_reference_send (
  * @brief Creates the producer of the responses and its pool.
  *
  * The producer is shared by every HTTP cerver of the process: the origins whitelist of the deprecated
- * http_response_add_whitelist_cors_header () and http_response_add_whitelist_cors_header_from_origin () and the
- * default headers of its compiled responses are the ones of the first HTTP cerver that is alive.
+ * http_response_add_whitelist_cors_header () and http_response_add_whitelist_cors_header_from_origin () is the one
+ * of the first HTTP cerver that is alive.
  *
  * @param[in] http_cerver the HTTP cerver
  * @retval 0 the producer was created

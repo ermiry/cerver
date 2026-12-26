@@ -212,12 +212,14 @@ static u8 http_request_client_secure (
 ) {
 
 	(void) pthread_mutex_lock (&client->mutex);
-	ClientTls *client_tls = http_request_client_tls (client);
+	ClientTls *client_tls = client_tls_retain (http_request_client_tls (client));
 	(void) pthread_mutex_unlock (&client->mutex);
 
 	TlsFailure failure = TLS_FAILURE_NONE;
 	connection->socket->tls = client_tls ?
 		client_tls_connect (client_tls, connection->socket->sock_fd, url->host, url->port, deadline, &failure) : NULL;
+
+	client_tls_delete (client_tls);
 
 	return connection->socket->tls ? 0 : 1;
 

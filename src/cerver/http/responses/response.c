@@ -123,6 +123,28 @@ static const HttpHeaders *http_response_default_headers (const HttpCerver *http_
 
 }
 
+// the most bytes of the headers of a response, the ones of the producer cerver: a response is created
+// without its cerver, and it is read by every header that is added, so it does not take a lock
+static size_t response_headers_max = HTTP_CERVER_DEFAULT_MAX_RESPONSE_HEADERS_SIZE;
+
+static void http_response_headers_max_set (const HttpCerver *http_cerver) {
+
+	const size_t max = http_cerver ?
+		http_cerver->max_response_headers_size : HTTP_CERVER_DEFAULT_MAX_RESPONSE_HEADERS_SIZE;
+
+	__atomic_store_n (&response_headers_max, max, __ATOMIC_RELAXED);
+
+}
+
+// the headers of the response with the current limit
+static HttpHeaders *http_response_headers (HttpResponse *response) {
+
+	response->headers.max_length = __atomic_load_n (&response_headers_max, __ATOMIC_RELAXED);
+
+	return &response->headers;
+
+}
+
 #pragma region responses
 
 // the header of the response was allocated, it is not its buffer
@@ -152,6 +174,8 @@ static void http_response_init (HttpResponse *response) {
 	response->header_len = 0;
 	response->header_is_raw = false;
 	response->header_buffer[0] = '\0';
+	response->incomplete = false;
+	response->header_has_defaults = false;
 
 	response->data = NULL;
 	response->data_len = 0;
@@ -183,6 +207,7 @@ void http_response_reset (HttpResponse *response) {
 	http_headers_reset (&response->headers);
 
 	http_response_header_release (response);
+	response->incomplete = false;
 
 	if (!response->data_ref) {
 		if (response->data) free (response->data);
@@ -293,9 +318,10 @@ u8 http_response_header_set (
 	u8 retval = 1;
 
 	if (response && value) {
-		retval = http_headers_set (&response->headers, type, value, strlen (value));
+		retval = http_headers_set (http_response_headers (response), type, value, strlen (value));
 
 		if (!retval) http_response_headers_changed (response);
+		else http_headers_log_rejected (&response->headers, http_header_to_string (type), value, strlen (value));
 	}
 
 	return retval;
@@ -309,9 +335,10 @@ u8 http_response_header_add (
 	u8 retval = 1;
 
 	if (response && value) {
-		retval = http_headers_add (&response->headers, type, value, strlen (value));
+		retval = http_headers_add (http_response_headers (response), type, value, strlen (value));
 
 		if (!retval) http_response_headers_changed (response);
+		else http_headers_log_rejected (&response->headers, http_header_to_string (type), value, strlen (value));
 	}
 
 	return retval;
@@ -373,10 +400,11 @@ u8 http_response_header_set_with_name (
 
 	if (response && name && value) {
 		retval = http_headers_set_with_name (
-			&response->headers, name, strlen (name), value, strlen (value)
+			http_response_headers (response), name, strlen (name), value, strlen (value)
 		);
 
 		if (!retval) http_response_headers_changed (response);
+		else http_headers_log_rejected (&response->headers, name, value, strlen (value));
 	}
 
 	return retval;
@@ -391,10 +419,11 @@ u8 http_response_header_add_with_name (
 
 	if (response && name && value) {
 		retval = http_headers_add_with_name (
-			&response->headers, name, strlen (name), value, strlen (value)
+			http_response_headers (response), name, strlen (name), value, strlen (value)
 		);
 
 		if (!retval) http_response_headers_changed (response);
+		else http_headers_log_rejected (&response->headers, name, value, strlen (value));
 	}
 
 	return retval;
@@ -465,6 +494,32 @@ u8 http_response_add_header (
 
 }
 
+static u8 http_response_header_format_long (
+	HttpResponse *response, const http_header type,
+	const size_t length, const char *format, va_list args
+) CERVER_PRINTF_FORMAT (4, 0);
+
+// a value that does not fit in the buffer of the stack is written again in one of its size
+static u8 http_response_header_format_long (
+	HttpResponse *response, const http_header type,
+	const size_t length, const char *format, va_list args
+) {
+
+	u8 retval = 1;
+
+	char *value = (char *) malloc (length + 1);
+	if (value) {
+		(void) vsnprintf (value, length + 1, format, args);
+
+		retval = http_response_header_set (response, type, value);
+
+		free (value);
+	}
+
+	return retval;
+
+}
+
 // works like http_response_add_header ()
 // but generates the header values in the fly
 u8 http_response_add_custom_header (
@@ -475,19 +530,45 @@ u8 http_response_add_custom_header (
 	u8 retval = 1;
 
 	if (response && format) {
-		va_list args;
+		va_list args, again;
 		va_start (args, format);
+		va_copy (again, args);
 
 		char value[HTTP_RESPONSE_HEADER_FORMAT_SIZE];
 		const int written = vsnprintf (value, HTTP_RESPONSE_HEADER_FORMAT_SIZE, format, args);
 
-		va_end (args);
-
-		// a value that does not fit is not added cut
-		if ((written >= 0) && (written < HTTP_RESPONSE_HEADER_FORMAT_SIZE)) {
-			retval = http_response_header_set (response, type, value);
+		if (written >= 0) {
+			retval = (written < HTTP_RESPONSE_HEADER_FORMAT_SIZE) ?
+				http_response_header_set (response, type, value) :
+				http_response_header_format_long (response, type, (size_t) written, format, again);
 		}
+
+		va_end (again);
+		va_end (args);
 	}
+
+	return retval;
+
+}
+
+// the headers that describe the body are written by cerver and the limit does not reject them,
+// so a response is never sent without them because the other ones filled it: without memory for them it is not sent
+static u8 http_response_body_header_set (
+	HttpResponse *response, const http_header type,
+	const char *value, const size_t value_length
+) {
+
+	response->headers.max_length = HTTP_HEADERS_LENGTH_MAX;
+
+	const u8 retval = http_headers_set (&response->headers, type, value, value_length);
+
+	if (retval) {
+		http_headers_log_rejected (&response->headers, http_header_to_string (type), value, value_length);
+
+		response->incomplete = true;
+	}
+
+	http_response_headers_changed (response);
 
 	return retval;
 
@@ -499,9 +580,11 @@ u8 http_response_add_content_type_header (
 	HttpResponse *response, const ContentType type
 ) {
 
-	return http_response_header_set (
-		response, HTTP_HEADER_CONTENT_TYPE, http_content_type_mime (type)
-	);
+	const char *mime = http_content_type_mime (type);
+
+	return response ? http_response_body_header_set (
+		response, HTTP_HEADER_CONTENT_TYPE, mime, strlen (mime)
+	) : 1;
 
 }
 
@@ -527,9 +610,9 @@ u8 http_response_add_content_length_header (
 
 	if (response) {
 		char value[HTTP_RESPONSE_CONTENT_LENGTH_SIZE];
-		(void) http_response_content_length_value (length, value);
+		const size_t value_length = http_response_content_length_value (length, value);
 
-		retval = http_response_header_set (response, HTTP_HEADER_CONTENT_LENGTH, value);
+		retval = http_response_body_header_set (response, HTTP_HEADER_CONTENT_LENGTH, value, value_length);
 	}
 
 	return retval;
@@ -936,6 +1019,12 @@ void http_response_compile_header_with_cerver (
 
 	if (!response) return;
 
+	// a response without the headers of its body is not sent
+	if (response->incomplete) {
+		http_response_header_release (response);
+		return;
+	}
+
 	const HttpHeaders *defaults = http_response_default_headers (http_cerver);
 
 	char main_header[HTTP_RESPONSE_MAIN_HEADER_SIZE];
@@ -959,19 +1048,15 @@ void http_response_compile_header_with_cerver (
 
 		response->header = header;
 		response->header_len = header_len;
+		response->header_has_defaults = (http_cerver != NULL);
 	}
 
 }
 
-// the header without a request takes the default headers of the producer cerver,
-// that is not released while they are read
+// the header without a request has no default headers: the cerver that sends it adds its own ones
 void http_response_compile_header (HttpResponse *response) {
 
-	(void) pthread_rwlock_rdlock (&producer_lock);
-
-	http_response_compile_header_with_cerver (response, http_response_producer_cerver ());
-
-	(void) pthread_rwlock_unlock (&producer_lock);
+	http_response_compile_header_with_cerver (response, NULL);
 
 }
 
@@ -980,16 +1065,12 @@ static void http_response_json_header (HttpResponse *response) {
 
 	const char *type = http_content_type_mime (HTTP_CONTENT_TYPE_JSON);
 
-	(void) http_headers_set (
-		&response->headers, HTTP_HEADER_CONTENT_TYPE, type, strlen (type)
-	);
+	(void) http_response_body_header_set (response, HTTP_HEADER_CONTENT_TYPE, type, strlen (type));
 
 	char length[HTTP_RESPONSE_CONTENT_LENGTH_SIZE];
 	const size_t length_length = http_response_content_length_value (response->data_len, length);
 
-	(void) http_headers_set (
-		&response->headers, HTTP_HEADER_CONTENT_LENGTH, length, length_length
-	);
+	(void) http_response_body_header_set (response, HTTP_HEADER_CONTENT_LENGTH, length, length_length);
 
 	http_response_compile_header (response);
 
@@ -1039,23 +1120,15 @@ u8 http_response_compile_with_cerver (
 
 }
 
-// a response compiled without a request takes the default headers of the producer cerver,
-// that is not released while they are read
+// a response compiled without a request has no default headers: the cerver that sends it adds its own ones
 // returns 0 on success, 1 on error
 u8 http_response_compile (HttpResponse *response) {
 
-	(void) pthread_rwlock_rdlock (&producer_lock);
-
-	const u8 retval = http_response_compile_with_cerver (response, http_response_producer_cerver ());
-
-	(void) pthread_rwlock_unlock (&producer_lock);
-
-	return retval;
+	return http_response_compile_with_cerver (response, NULL);
 
 }
 
-// a response with a request takes the default headers of the cerver of the request,
-// one without a request the ones of the producer cerver
+// a response with a request takes the default headers of the cerver of the request
 // returns 0 on success, 1 on error
 static u8 http_response_compile_for_receive (
 	HttpResponse *response, const HttpReceive *http_receive
@@ -2235,8 +2308,10 @@ static u8 http_response_message_send_stream (
 
 	http_response_mark_responded (http_receive);
 
+	// the lists that are joined were already limited
 	HttpHeaders fields;
 	http_headers_init (&fields);
+	http_headers_set_max_length (&fields, HTTP_HEADERS_LENGTH_MAX);
 
 	size_t sent = 0;
 	int error = ENOMEM;
@@ -2509,8 +2584,10 @@ static u8 http_response_send_raw_stream (
 
 	http_response_mark_responded (http_receive);
 
+	// the lists that are joined were already limited
 	HttpHeaders fields;
 	http_headers_init (&fields);
+	http_headers_set_max_length (&fields, HTTP_HEADERS_LENGTH_MAX);
 
 	size_t sent = 0;
 	int error = EPROTO;
@@ -2604,7 +2681,9 @@ static void http_response_message_init (
 	message->compress = false;
 	message->compressed = false;
 
+	// the lists that are joined were already limited
 	http_headers_init (&message->extra);
+	http_headers_set_max_length (&message->extra, HTTP_HEADERS_LENGTH_MAX);
 
 }
 
@@ -2619,6 +2698,24 @@ static bool http_response_message_ends_with_close (
 
 }
 
+// the default headers of the cerver of the request, for a response whose header was compiled without them
+static void http_response_extra_defaults (HttpResponseMessage *message) {
+
+	const HttpHeaderField *field = NULL;
+	for (unsigned int idx = 0; (field = http_headers_get (message->defaults, idx)) != NULL; idx++) {
+		if (http_response_default_applies (message->headers, message->defaults, field)) {
+			size_t name_length = 0;
+			const char *name = http_headers_field_name (message->defaults, field, &name_length);
+
+			size_t value_length = 0;
+			const char *value = http_headers_field_value (message->defaults, field, &value_length);
+
+			http_response_extra_add_with_name (&message->extra, name, name_length, value, value_length);
+		}
+	}
+
+}
+
 static void http_response_message_extra (
 	const HttpReceive *http_receive, HttpResponseMessage *message,
 	const unsigned int options
@@ -2627,6 +2724,15 @@ static void http_response_message_extra (
 	// the connection is closed after it anyway, so the response says it with its Connection header
 	if (http_response_message_ends_with_close (http_receive, message, options)) {
 		((HttpReceive *) http_receive)->keep_alive = false;
+	}
+
+	// the header that was written with a filter has them, and the head of a stream of HTTP/2 takes them from their list
+	if (
+		(options & HTTP_RESPONSE_SEND_OPTION_DEFAULTS)
+		&& message->headers && !http_receive->http2
+		&& (message->filter == HTTP_RESPONSE_FILTER_NONE)
+	) {
+		http_response_extra_defaults (message);
 	}
 
 	if (message->compressed) http_response_extra_compression (message);
@@ -2741,12 +2847,12 @@ static u8 http_response_send_parts (
 	const HttpReceive *http_receive, const http_status status,
 	const HttpHeaders *headers,
 	const void *header, const size_t header_len,
-	const void *data, const size_t data_len
+	const void *data, const size_t data_len, const unsigned int options
 ) {
 
 	return http_response_send_message (
 		http_receive, status, headers, header, header_len, data, data_len,
-		HTTP_RESPONSE_SEND_OPTION_TRANSFORM
+		HTTP_RESPONSE_SEND_OPTION_TRANSFORM | options
 	);
 
 }
@@ -2756,6 +2862,12 @@ static u8 http_response_send_parts (
 static const HttpHeaders *http_response_sent_headers (const HttpResponse *response) {
 
 	return response->header_is_raw ? NULL : &response->headers;
+
+}
+
+unsigned int http_response_defaults_option (const HttpResponse *response) {
+
+	return response->header_has_defaults ? 0 : HTTP_RESPONSE_SEND_OPTION_DEFAULTS;
 
 }
 
@@ -2780,7 +2892,8 @@ u8 http_response_send (
 				http_receive, response->status,
 				http_response_sent_headers (response),
 				response->res, header_len,
-				(const char *) response->res + header_len, response->res_len - header_len
+				(const char *) response->res + header_len, response->res_len - header_len,
+				http_response_defaults_option (response)
 			);
 		}
 
@@ -2793,7 +2906,7 @@ u8 http_response_send (
 					http_receive, response->status,
 					http_response_sent_headers (response),
 					response->header, response->header_len,
-					response->data, response->data_len
+					response->data, response->data_len, http_response_defaults_option (response)
 				);
 			}
 		}
@@ -2820,7 +2933,7 @@ u8 http_response_send_split (
 				http_receive, response->status,
 				http_response_sent_headers (response),
 				response->header, response->header_len,
-				response->data, response->data_len
+				response->data, response->data_len, http_response_defaults_option (response)
 			);
 		}
 	}
@@ -2851,24 +2964,6 @@ u8 http_response_create_and_send (
 
 }
 
-// the bytes that a pipe copies until the end of the file
-static const size_t http_response_pipe_whole_file = SIZE_MAX;
-
-// the bytes from the current offset of the file until its end
-static size_t http_response_pipe_file_remaining (const int file_fd) {
-
-	size_t remaining = 0;
-
-	struct stat filestatus = CERVER_ZERO_INITIALIZER;
-	const off_t current = lseek (file_fd, 0, SEEK_CUR);
-	if (!fstat (file_fd, &filestatus) && (current > -1) && (filestatus.st_size > current)) {
-		remaining = (size_t) (filestatus.st_size - current);
-	}
-
-	return remaining;
-
-}
-
 // copies the bytes of the file to the socket, from its offset (NULL for the file's current offset),
 // until remaining is sent or the file ends, and adds the bytes that were sent to total_sent,
 // with the deadline of the response
@@ -2876,12 +2971,8 @@ static size_t http_response_pipe_file_remaining (const int file_fd) {
 // returns 0 on success, 1 if the file was not sent completely
 static u8 http_response_send_file_pipe (
 	const HttpReceive *http_receive, const int file_fd,
-	off_t *offset, size_t remaining, size_t *total_sent
+	off_t *offset, const size_t remaining, size_t *total_sent
 ) {
-
-	if (remaining == http_response_pipe_whole_file) {
-		remaining = http_response_pipe_file_remaining (file_fd);
-	}
 
 	size_t sent = 0;
 	int error = 0;
@@ -2965,7 +3056,7 @@ static u8 http_response_send_file_actual (
 	size_t total_sent = 0;
 
 	const u8 retval = http_response_send_file_pipe (
-		http_receive, file_fd, NULL, http_response_pipe_whole_file, &total_sent
+		http_receive, file_fd, NULL, expected, &total_sent
 	);
 
 	http_response_sent_bytes (http_receive, total_sent);
@@ -3210,7 +3301,7 @@ static u8 http_response_render (
 			retval = http_response_send_parts (
 				http_receive, status, &response->headers,
 				response->header, response->header_len,
-				data, data_len
+				data, data_len, 0
 			);
 		}
 
@@ -4133,6 +4224,8 @@ unsigned int http_responses_init (
 
 	unsigned int retval = 1;
 
+	http_response_headers_max_set (http_cerver);
+
 	producer = http_response_producer_new (http_cerver);
 	if (producer) {
 		retval = http_responses_init_pool ();
@@ -4151,6 +4244,7 @@ void http_responses_follow (
 
 	if (producer && (http_response_producer_cerver () == ended)) {
 		__atomic_store_n (&producer->http_cerver, alive, __ATOMIC_RELEASE);
+		http_response_headers_max_set (alive);
 	}
 
 	(void) pthread_rwlock_unlock (&producer_lock);
@@ -4163,6 +4257,8 @@ void http_responses_end (void) {
 
 	http_response_producer_delete (producer);
 	producer = NULL;
+
+	http_response_headers_max_set (NULL);
 
 	(void) pthread_rwlock_unlock (&producer_lock);
 

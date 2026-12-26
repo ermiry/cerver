@@ -40,6 +40,10 @@ struct Http2Connection;
 /** @internal @brief HTTP/2 in the ALPN of a connection with TLS (RFC 9113 section 3.2). */
 #define HTTP2_ALPN_PROTOCOL						"h2"
 
+// the largest payload of the frames of a response, also for a client that takes larger ones: the other streams wait
+// for the whole frame of the one that has its turn
+#define HTTP2_DATA_MAX_SIZE						(1 << 16)
+
 /** @internal @brief What a cerver that serves HTTP/2 keeps: its settings and its stats. */
 typedef struct Http2Server {
 

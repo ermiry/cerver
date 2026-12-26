@@ -2435,6 +2435,37 @@ static void test_core_start_failed_socket (void) {
 
 }
 
+// a cerver that failed to start did not run, so the next start is not one that was cancelled by a stop
+static void test_core_start_failed_again (void) {
+
+	core_counters_reset ();
+
+	const u16 port = core_port++;
+	Cerver *listening = core_cerver_create (port, CERVER_HANDLER_TYPE_POLL);
+
+	CoreCerver core;
+	core_cerver_start (&core, listening, port);
+
+	Cerver *failed = cerver_create (
+		CERVER_TYPE_CUSTOM, CORE_NAME,
+		port, PROTOCOL_TCP, false, CERVER_DEFAULT_CONNECTION_QUEUE
+	);
+
+	test_check_ptr (failed);
+
+	cerver_set_reusable_address_flags (failed, false);
+	cerver_set_handler_type (failed, CERVER_HANDLER_TYPE_POLL);
+
+	test_check_unsigned_eq (cerver_start (failed), 1, "a cerver started in a port that is in use");
+	test_check_unsigned_eq (cerver_start (failed), 1, "the start after one that failed says that the cerver ran");
+	test_check_false (cerver_is_running (failed));
+
+	test_check_unsigned_eq (cerver_teardown (failed), 0, NULL);
+
+	core_cerver_stop (&core);
+
+}
+
 // a stop that races with cerver_start () always ends with the cerver stopped,
 // whether it arrives before the running flag, before listen () or inside accept (),
 // each round waits a bit longer before the stop to land in a later moment of the start
@@ -3481,6 +3512,7 @@ int main (int argc, char **argv) {
 	test_core_stop_before_start_threads ();
 	test_core_stop_while_starting ();
 	test_core_start_failed_socket ();
+	test_core_start_failed_again ();
 	test_core_poll_rogue_fd ();
 	test_core_handler_data_never_started ();
 	test_core_handler_data_started ();

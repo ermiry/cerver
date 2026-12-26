@@ -3351,7 +3351,7 @@ void cerver_new_connection_release (
 	game_connection_end (cerver, client, connection);
 
 	(void) client_unregister_from_cerver (cerver, client);
-	(void) client_connection_remove (client, connection);
+	(void) client_connection_remove_owned (client, connection);
 	client_delete (client);
 
 }
@@ -3396,7 +3396,7 @@ static u8 cerver_register_new_connection_normal_default_start (
 	const i32 sock_fd = socket->sock_fd;
 
 	ClientStart start;
-	client_start_begin (&start, cerver, client);
+	client_start_begin (&start, cerver, client, connection);
 
 	cerver_event_trigger (CERVER_EVENT_CLIENT_CONNECTED, cerver, client, connection);
 
@@ -3438,7 +3438,7 @@ static u8 cerver_register_new_connection_normal_default (
 
 		// the poll is full or it failed, the caller drops the connection
 		else {
-			(void) client_connection_remove (client, connection);
+			(void) client_connection_remove_owned (client, connection);
 			client_delete (client);
 		}
 	}
@@ -4054,11 +4054,12 @@ static bool cerver_poll_reached_max (Cerver *cerver) {
 }
 
 // takes a new slot for the fd, called with the poll lock
-static u8 cerver_poll_add (Cerver *cerver, const i32 fd) {
+// a new connection is limited by the max of the poll
+static u8 cerver_poll_add (Cerver *cerver, const i32 fd, const bool limited) {
 
 	u8 retval = 1;
 
-	if (!cerver_poll_reached_max (cerver)) {
+	if (!limited || !cerver_poll_reached_max (cerver)) {
 		retval = cerver_poll_register_fd (cerver, fd);
 
 		if (retval) {
@@ -4087,11 +4088,10 @@ static u8 cerver_poll_add (Cerver *cerver, const i32 fd) {
 
 }
 
-// regsiters a client connection to the cerver's mains poll structure
-// and maps the sock fd to the client, one that has a reserved slot starts to be polled in it
+// a connection that has a reserved slot starts to be polled in it
 // returns 0 on success, 1 on error
-u8 cerver_poll_register_connection (
-	Cerver *cerver, Connection *connection
+static u8 cerver_poll_add_connection (
+	Cerver *cerver, Connection *connection, const bool limited
 ) {
 
 	u8 retval = 1;
@@ -4102,7 +4102,7 @@ u8 cerver_poll_register_connection (
 		(void) pthread_mutex_lock (cerver->poll_lock);
 
 		retval = cerver_poll_slot_is_reserved (cerver, cerver_poll_get_slot (cerver, sock_fd)) ?
-			0 : cerver_poll_add (cerver, sock_fd);
+			0 : cerver_poll_add (cerver, sock_fd, limited);
 
 		const i32 idx = retval ? -1 : cerver_poll_get_slot (cerver, sock_fd);
 		if (idx > -1) cerver_poll_fd_start (&cerver->fds[idx], connection->socket);
@@ -4114,11 +4114,28 @@ u8 cerver_poll_register_connection (
 
 }
 
+// regsiters a client connection to the cerver's mains poll structure
+// and maps the sock fd to the client
+// returns 0 on success, 1 on error
+u8 cerver_poll_register_connection (
+	Cerver *cerver, Connection *connection
+) {
+
+	return cerver_poll_add_connection (cerver, connection, true);
+
+}
+
+u8 cerver_poll_return_connection (Cerver *cerver, Connection *connection) {
+
+	return cerver_poll_add_connection (cerver, connection, false);
+
+}
+
 u8 cerver_poll_reserve_connection (Cerver *cerver, Connection *connection) {
 
 	(void) pthread_mutex_lock (cerver->poll_lock);
 
-	const u8 retval = cerver_poll_add (cerver, cerver_poll_reserved_fd (connection->socket->sock_fd));
+	const u8 retval = cerver_poll_add (cerver, cerver_poll_reserved_fd (connection->socket->sock_fd), true);
 
 	(void) pthread_mutex_unlock (cerver->poll_lock);
 

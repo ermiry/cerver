@@ -7,6 +7,7 @@
 #include <arpa/inet.h>
 #include <malloc.h>
 #include <netinet/in.h>
+#include <poll.h>
 #include <pthread.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -18,6 +19,9 @@
 #include <cerver/core/end.h>
 #include <cerver/core/listener.h>
 #include <cerver/core/start.h>
+#include <cerver/game/game.h>
+#include <cerver/game/lobby.h>
+#include <cerver/game/player.h>
 #include <cerver/packets/packets.h>
 
 #include "../test.h"
@@ -45,6 +49,9 @@
 #define SWEEP_WAIT_STEP_NANOSECONDS		(1000 * 1000)
 
 #define SWEEP_PACKET_DATA				"sweep"
+
+#define SWEEP_LOBBY_PLAYERS				7
+#define SWEEP_BUFFER_SIZE				256
 
 typedef struct SweepPath {
 
@@ -396,6 +403,121 @@ static void sweep_packets (void *data) {
 
 #pragma endregion
 
+#pragma region lobby
+
+// a lobby with a player in a cerver that does not start, the peer is the other end of its connection, -1 without it
+typedef struct SweepLobby {
+
+	Cerver *cerver;
+	Client *client;
+	Lobby *lobby;
+	int peer;
+
+} SweepLobby;
+
+static void sweep_lobby_connect (SweepLobby *sweep) {
+
+	int fds[2] = { -1, -1 };
+	test_check_int_eq (socketpair (AF_UNIX, SOCK_STREAM, 0, fds), 0, NULL);
+	sweep->peer = fds[1];
+
+	struct sockaddr_storage address;
+	(void) memset (&address, 0, sizeof (struct sockaddr_storage));
+	Connection *connection = connection_create (fds[0], &address, PROTOCOL_TCP);
+	test_check_ptr (connection);
+	test_check_unsigned_eq (client_connection_add (sweep->client, connection), 0, NULL);
+
+}
+
+static void sweep_lobby_create (SweepLobby *sweep, const bool connected) {
+
+	sweep->cerver = cerver_create (
+		CERVER_TYPE_GAME, SWEEP_CERVER_NAME,
+		SWEEP_CERVER_PORT, PROTOCOL_TCP, false, CERVER_DEFAULT_CONNECTION_QUEUE
+	);
+	test_check_ptr (sweep->cerver);
+	cerver_set_handler_type (sweep->cerver, CERVER_HANDLER_TYPE_POLL);
+
+	sweep->client = client_create ();
+	test_check_ptr (sweep->client);
+
+	sweep->peer = -1;
+	if (connected) sweep_lobby_connect (sweep);
+
+	sweep->lobby = lobby_create (sweep->cerver, sweep->client, true, NULL, SWEEP_LOBBY_PLAYERS);
+	test_check_ptr (sweep->lobby);
+
+}
+
+static void sweep_lobby_delete (SweepLobby *sweep) {
+
+	client_delete (sweep->client);
+	test_check_unsigned_eq (cerver_teardown (sweep->cerver), 0, NULL);
+	if (sweep->peer > -1) (void) close (sweep->peer);
+
+}
+
+// the player gets the whole packet, or nothing when there was no memory for it
+static void sweep_broadcast (void *sweep_ptr) {
+
+	SweepLobby *sweep = (SweepLobby *) sweep_ptr;
+
+	Packet *packet = packet_generate_request (PACKET_TYPE_APP, 0, SWEEP_PACKET_DATA, sizeof (SWEEP_PACKET_DATA));
+	if (packet) {
+		player_broadcast_to_all (sweep->cerver, sweep->lobby, packet, PROTOCOL_TCP, 0);
+
+		char buffer[SWEEP_BUFFER_SIZE];
+		const ssize_t received = recv (sweep->peer, buffer, sizeof (buffer), MSG_DONTWAIT);
+		test_check (
+			(received < 0) || ((size_t) received == packet->packet_size), "a player got a part of a broadcast"
+		);
+
+		packet_delete (packet);
+	}
+
+}
+
+static void sweep_broadcasts (void) {
+
+	SweepLobby sweep;
+	sweep_lobby_create (&sweep, true);
+
+	faults_sweep_path ("broadcast", sweep_broadcast, &sweep);
+
+	test_check_int_eq (lobby_teardown ((GameCerver *) sweep.cerver->cerver_data, sweep.lobby), 0, NULL);
+	sweep_lobby_delete (&sweep);
+
+}
+
+// a lobby whose poll has no memory for its fds ends
+static void sweep_lobby_poll (void) {
+
+	SweepLobby sweep;
+	sweep_lobby_create (&sweep, false);
+	(void) lobby_reference (sweep.lobby);
+
+	const unsigned int triggered = faults_triggered (FAULTS_FUNCTION_REALLOC);
+	faults_arm (FAULTS_FUNCTION_REALLOC, false, (SWEEP_LOBBY_PLAYERS + 1) * sizeof (struct pollfd));
+	test_check_unsigned_eq (lobby_start (sweep.cerver, sweep.lobby), 0, NULL);
+
+	const struct timespec step = { 0, SWEEP_WAIT_STEP_NANOSECONDS };
+	const double deadline = test_wait_now () + (double) TEST_WAIT_SECONDS;
+	// its last thread releases the other references at the end
+	while (
+		(__atomic_load_n (&sweep.lobby->references, __ATOMIC_SEQ_CST) > 1) && (test_wait_now () < deadline)
+	) (void) nanosleep (&step, NULL);
+
+	faults_disarm (FAULTS_FUNCTION_REALLOC);
+	test_check_unsigned_eq (faults_triggered (FAULTS_FUNCTION_REALLOC), triggered + 1, NULL);
+	test_check_false (lobby_is_running (sweep.lobby));
+
+	lobby_release (sweep.lobby);
+	sweep_lobby_delete (&sweep);
+
+}
+
+#pragma endregion
+
 void faults_tests_sweep (void) {
 
 	(void) printf ("Testing FAULTS sweep...\n");
@@ -419,6 +541,9 @@ void faults_tests_sweep (void) {
 	(void) close (listener);
 
 	faults_sweep_path ("packets", sweep_packets, NULL);
+
+	sweep_broadcasts ();
+	sweep_lobby_poll ();
 
 	(void) printf ("Done!\n");
 

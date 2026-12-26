@@ -66,6 +66,10 @@
 #define HTTP_CERVER_DEFAULT_MAX_HEADERS				(1 << 7)
 /** @brief The default max bytes of a custom header; 0 disables the limit. */
 #define HTTP_CERVER_DEFAULT_MAX_CUSTOM_HEADER_SIZE	(1 << 13)
+/** @brief The default max bytes of all the headers of a response; the limit is always active. */
+#define HTTP_CERVER_DEFAULT_MAX_RESPONSE_HEADERS_SIZE	HTTP_HEADERS_LENGTH_DEFAULT
+/** @brief The least max bytes of all the headers of a response that can be set. */
+#define HTTP_CERVER_MIN_MAX_RESPONSE_HEADERS_SIZE		(1 << 10)
 /** @brief The default max parts of a multipart body; 0 disables the limit. */
 #define HTTP_CERVER_DEFAULT_MAX_MULTIPART_PARTS		(1 << 10)
 /** @brief The default max bytes of an uploaded file; 0 disables the limit. */
@@ -503,6 +507,8 @@ struct _HttpCerver {
 
 	/** @brief The headers that are added to every response that does not have them. */
 	HttpHeaders response_headers;
+	/** @brief The max bytes of all the headers of a response, http_cerver_set_max_response_headers_size (). */
+	size_t max_response_headers_size;
 
 	/**
 	 * @brief Holds a reference to the state shared by every HTTP cerver of the process: the jwt pool, the responses

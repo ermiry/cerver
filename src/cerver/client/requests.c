@@ -209,7 +209,7 @@ u8 client_file_receive (
 		connection,
 		file_header,
 		file_data, file_data_len,
-		client->uploads_path->str, saved_filename
+		client->uploads_path->str, FILE_RECEIVE_NO_MIN_RATE, saved_filename
 	);
 
 }

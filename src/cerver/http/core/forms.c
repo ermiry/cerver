@@ -295,10 +295,10 @@ static int http_receive_mpart_file_failed (
 
 	char error_description[CERVER_ERRNO_DESCRIPTION_SIZE] = { 0 };
 	cerver_log_error (
-		"Failed to %s %s to save multipart file - errno %d (%s) - wrote %u",
+		"Failed to %s %s to save multipart file - errno %d (%s) - wrote %lu",
 		operation, multi_part->saved_filename, error,
 		strerror_r (error, error_description, sizeof (error_description)),
-		multi_part->total_wrote
+		(unsigned long) multi_part->saved_size
 	);
 
 	// a file that was never opened is not this request's,
@@ -365,6 +365,14 @@ static int http_receive_mpart_file_open (
 
 }
 
+// a file can have more than 4 GB, its first counter stops in its max
+static void http_receive_mpart_file_saved (MultiPart *multi_part, const size_t wrote) {
+
+	multi_part->saved_size += wrote;
+	multi_part->total_wrote = (multi_part->saved_size < UINT32_MAX) ? (u32) multi_part->saved_size : UINT32_MAX;
+
+}
+
 static const size_t http_receive_mpart_microseconds_per_second = 1000000;
 static const size_t http_receive_mpart_nanoseconds_per_microsecond = 1000;
 
@@ -406,7 +414,7 @@ static size_t http_receive_mpart_file_write_all (
 			break;
 		}
 
-		multi_part->total_wrote += (u32) wrote;
+		http_receive_mpart_file_saved (multi_part, (size_t) wrote);
 		pending += wrote;
 		pending_length -= (size_t) wrote;
 	}
@@ -425,7 +433,7 @@ static int http_receive_mpart_file_write (
 	multi_part->n_reads += 1;
 
 	const size_t max_file_size = http_receive->http_cerver->max_file_size;
-	if (max_file_size && (((size_t) multi_part->total_wrote + length) > max_file_size)) {
+	if (max_file_size && ((multi_part->saved_size + length) > max_file_size)) {
 		return http_receive_reject (
 			http_receive, payload_too_large_error, HTTP_RECEIVE_STATUS_LIMIT
 		);
@@ -907,11 +915,11 @@ static void http_receive_mpart_file_counted (
 	HttpRouteFileStats *file_stats = http_receive->file_stats;
 
 	if ((multi_part->type == MULTI_PART_TYPE_FILE) && !multi_part->discard) {
-		if (multi_part->total_wrote < file_stats->min_file_size) file_stats->min_file_size = multi_part->total_wrote;
+		if (multi_part->saved_size < file_stats->min_file_size) file_stats->min_file_size = multi_part->saved_size;
 
-		if (multi_part->total_wrote > file_stats->max_file_size) file_stats->max_file_size = multi_part->total_wrote;
+		if (multi_part->saved_size > file_stats->max_file_size) file_stats->max_file_size = multi_part->saved_size;
 
-		file_stats->sum_file_size += multi_part->total_wrote;
+		file_stats->sum_file_size += multi_part->saved_size;
 	}
 
 }

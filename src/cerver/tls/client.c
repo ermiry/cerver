@@ -44,6 +44,14 @@ void client_tls_delete (void *client_tls_ptr) {
 
 }
 
+ClientTls *client_tls_retain (ClientTls *client_tls) {
+
+	if (client_tls) (void) __atomic_add_fetch (&client_tls->references, 1, __ATOMIC_RELAXED);
+
+	return client_tls;
+
+}
+
 // a client in the clear does not take the lock
 ClientTls *client_tls_take (const struct _Client *client) {
 
@@ -51,8 +59,7 @@ ClientTls *client_tls_take (const struct _Client *client) {
 
 	if (client->lock) (void) pthread_mutex_lock (client->lock);
 
-	ClientTls *client_tls = client->tls;
-	if (client_tls) (void) __atomic_add_fetch (&client_tls->references, 1, __ATOMIC_RELAXED);
+	ClientTls *client_tls = client_tls_retain (client->tls);
 
 	if (client->lock) (void) pthread_mutex_unlock (client->lock);
 
@@ -119,11 +126,7 @@ TlsConnection *client_tls_connection_create (
 		cerver_crypto_provider_tls_context_release (context);
 
 		// the counters outlive the client
-		if (connection) {
-			(void) __atomic_add_fetch (&client_tls->references, 1, __ATOMIC_RELAXED);
-			connection->client_tls = client_tls;
-		}
-
+		if (connection) connection->client_tls = client_tls_retain (client_tls);
 		else *failure = TLS_FAILURE_MEMORY;
 	}
 

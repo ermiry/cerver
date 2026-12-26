@@ -92,6 +92,7 @@
 
 #define CERVERS_REQUEST_ECHO			1
 #define CERVERS_REQUEST_COUNT			2
+#define CERVERS_REQUEST_TAKE			3
 #define CERVERS_PACKETS					32
 #define CERVERS_BODY_SIZE				(1 << 10)
 #define CERVERS_MAX_PACKET_SIZE			(1 << 16)
@@ -457,11 +458,23 @@ static void cervers_echo (const Packet *packet) {
 
 }
 
+// the thread that receives from the connection keeps it in its client
+static void cervers_take (const Packet *packet) {
+
+	test_check_unsigned_eq (client_connection_remove (packet->client, packet->connection), 1, NULL);
+	test_check_int_eq (client_connection_unregister (packet->client, packet->connection), 1, NULL);
+	test_check_unsigned_eq (packet->client->connections->size, 1, NULL);
+
+}
+
 static void cervers_cerver_handler (void *packet_ptr) {
 
 	const Packet *packet = (const Packet *) packet_ptr;
 
 	CerversCerver *server = (CerversCerver *) packet->cerver->cerver_data;
+
+	if (packet->header.request_type == CERVERS_REQUEST_TAKE) cervers_take (packet);
+
 	if (server) test_counter_add (&server->packets);
 
 	if (packet->header.request_type == CERVERS_REQUEST_ECHO) cervers_echo (packet);
@@ -1509,6 +1522,71 @@ static bool cervers_reads_close (const RawTls *raw) {
 
 }
 
+// the application takes the first connection in its event, that runs in a thread of the handshakes, and deletes it
+static void *cervers_take_event (void *event_data_ptr) {
+
+	CerverEventData *event_data = (CerverEventData *) event_data_ptr;
+
+	if (!__atomic_load_n (&connected_clients, __ATOMIC_SEQ_CST)) {
+		Connection *connection = (Connection *) event_data->connection;
+		test_check_unsigned_eq (client_connection_remove ((Client *) event_data->client, connection), 0, NULL);
+		connection_delete (connection);
+	}
+
+	test_counter_add (&connected_clients);
+
+	cerver_event_data_delete (event_data);
+
+	return NULL;
+
+}
+
+static void cervers_taken_check (const TestCertificates *certificates, const CerverHandlerType handler_type) {
+
+	const u16 port = cervers_port++;
+
+	cervers_counters_reset ();
+
+	CerversCerver server;
+	Cerver *cerver = cervers_echo_cerver_create (&server, "tls-taken", port, handler_type);
+	test_check_unsigned_eq (cerver_event_register (
+		cerver, CERVER_EVENT_CLIENT_CONNECTED, cervers_take_event, NULL, NULL, false, false
+	), 0, NULL);
+	cervers_cerver_start (&server, cerver, cervers_server_settings (certificates));
+
+	const RawTlsOptions options = cervers_first_options (certificates);
+	RawTls *raw = raw_tls_connect (port, &options);
+	test_check_true (raw->connected);
+	(void) cervers_reads_close (raw);
+	raw_tls_close (raw);
+	test_check_unsigned_eq (test_wait_counter (&connected_clients, 1, TEST_WAIT_SECONDS), 1, NULL);
+
+	// the next connection stays in its client, also when the handler of its packet asks for it
+	CerversClient client = cervers_client_connect (certificates, port);
+	cervers_client_check_echoes (&client, 1);
+
+	const unsigned int expected = __atomic_load_n (&server.packets, __ATOMIC_SEQ_CST) + 1;
+	Packet *packet = packet_create_request (PACKET_TYPE_APP, CERVERS_REQUEST_TAKE);
+	test_check_ptr (packet);
+	packet_set_network_values (packet, NULL, client.client, client.connection, NULL);
+	test_check_unsigned_eq (packet_send (packet, 0, NULL, false), 0, NULL);
+	packet_delete (packet);
+	test_check_unsigned_eq (test_wait_counter (&server.packets, expected, TEST_WAIT_SECONDS), expected, NULL);
+
+	cervers_client_check_echoes (&client, 1);
+	cervers_client_end (&client);
+
+	cervers_cerver_stop (&server);
+
+}
+
+static void test_cervers_taken (const TestCertificates *certificates) {
+
+	cervers_taken_check (certificates, CERVER_HANDLER_TYPE_POLL);
+	cervers_taken_check (certificates, CERVER_HANDLER_TYPE_THREADS);
+
+}
+
 // returns whether the end of a connection that another thread ends came with its close_notify
 static bool cervers_ended_try (
 	const TestCertificates *certificates, const CerverHandlerType handler_type, const bool drop
@@ -1805,6 +1883,8 @@ void tls_tests_cervers (const TestCertificates *certificates) {
 	test_cervers_early (certificates);
 	(void) printf ("\ttest_cervers_connected\n");
 	test_cervers_connected (certificates);
+	(void) printf ("\ttest_cervers_taken\n");
+	test_cervers_taken (certificates);
 	(void) printf ("\ttest_cervers_ended\n");
 	test_cervers_ended (certificates);
 	(void) printf ("\ttest_cervers_refused\n");

@@ -150,6 +150,13 @@ typedef struct CerverUdp {
 	/** @brief Protects the clients and their sessions. */
 	pthread_mutex_t lock;
 
+	/**
+	 * @brief A client was dropped, and the receive loop has to remove its peers; set and read with __atomic.
+	 *
+	 * @since 2.1b-39
+	 */
+	bool drops;
+
 } CerverUdp;
 
 /**

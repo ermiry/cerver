@@ -28,13 +28,13 @@
 
 /** @brief The fields that a list of headers keeps inside it; more of them are allocated. */
 #define HTTP_HEADERS_FIELDS_SIZE		32
-/** @brief The most fields of a list of headers. */
-#define HTTP_HEADERS_FIELDS_MAX			256
 
 /** @brief The bytes of the lines that a list of headers keeps inside it; more of them are allocated. */
 #define HTTP_HEADERS_BUFFER_SIZE		512
-/** @brief The most bytes of the lines of a list of headers. */
-#define HTTP_HEADERS_BUFFER_MAX			16384
+/** @brief The most bytes of the lines of a list of headers when nobody sets them. */
+#define HTTP_HEADERS_LENGTH_DEFAULT		16384
+/** @brief The most bytes of the lines of a list of headers that can be set. */
+#define HTTP_HEADERS_LENGTH_MAX			(1 << 30)
 
 #ifdef __cplusplus
 extern "C" {
@@ -79,6 +79,8 @@ struct _HttpHeaders {
 
 	/** @brief The bytes of all the lines. */
 	size_t length;
+	/** @brief The most bytes that the lines can have together. */
+	size_t max_length;
 
 	/** @brief The allocated lines, NULL while they fit inside the list. */
 	char *buffer;
@@ -118,18 +120,28 @@ CERVER_PRIVATE bool http_header_value_is_valid (
 );
 
 /**
- * @brief Initializes an empty list that uses its inside fields and buffer.
+ * @brief Initializes an empty list that uses its inside fields and buffer, limited to #HTTP_HEADERS_LENGTH_DEFAULT.
  *
  * @param[out] headers the list, it must not be NULL
  */
 CERVER_PRIVATE void http_headers_init (HttpHeaders *headers);
 
 /**
- * @brief Removes all the headers of a list and releases its allocated memory.
+ * @brief Removes all the headers of a list and releases its allocated memory; it keeps its limit.
  *
  * @param[in,out] headers the list, it can be NULL
  */
 CERVER_PRIVATE void http_headers_reset (HttpHeaders *headers);
+
+/**
+ * @brief Sets the most bytes that the lines of a list can have together; the headers that it has are kept.
+ *
+ * @param[in,out] headers the list, it must not be NULL
+ * @param[in] max_length the bytes, 0 for #HTTP_HEADERS_LENGTH_DEFAULT; at most #HTTP_HEADERS_LENGTH_MAX
+ */
+CERVER_PRIVATE void http_headers_set_max_length (
+	HttpHeaders *headers, const size_t max_length
+);
 
 /**
  * @brief Adds a known header at the end of a list; the ones with the same type are kept.
@@ -171,8 +183,7 @@ CERVER_PRIVATE u8 http_headers_add_with_name (
  * @param[in] value the value, copied
  * @param[in] value_length its length
  * @retval 0 the header was set
- * @retval 1 a NULL list, an unknown type or an invalid value, that keep the list as it was; or the new header did
- * not fit, after the old ones were removed
+ * @retval 1 a NULL list, an unknown type, an invalid value, or the new header does not fit; the list is as it was
  */
 CERVER_PRIVATE u8 http_headers_set (
 	HttpHeaders *headers, const http_header type,
@@ -188,12 +199,26 @@ CERVER_PRIVATE u8 http_headers_set (
  * @param[in] value the value, copied
  * @param[in] value_length its length
  * @retval 0 the header was set
- * @retval 1 a NULL list or an invalid name or value, that keep the list as it was; or the new header did not fit,
- * after the old ones were removed
+ * @retval 1 a NULL list, an invalid name or value, or the new header does not fit; the list is as it was
  */
 CERVER_PRIVATE u8 http_headers_set_with_name (
 	HttpHeaders *headers,
 	const char *name, const size_t name_length,
+	const char *value, const size_t value_length
+);
+
+/**
+ * @brief Logs why a header was not added to a list: its name or its value is not valid, or it does not fit.
+ *
+ * The log has the name of the header, when it is valid, and its length, never its value.
+ *
+ * @param[in] headers the list, it must not be NULL
+ * @param[in] name the name of the header, it must not be NULL
+ * @param[in] value the value, it must not be NULL
+ * @param[in] value_length its length
+ */
+CERVER_PRIVATE void http_headers_log_rejected (
+	const HttpHeaders *headers, const char *name,
 	const char *value, const size_t value_length
 );
 

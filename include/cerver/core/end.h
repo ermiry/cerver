@@ -79,7 +79,8 @@ CERVER_PRIVATE void cerver_sleep_microseconds (Cerver *cerver, i64 microseconds)
  * the actions that run with the lock of the game cerver (game_cerver_lock ()): they use cerver_shutdown (). When the
  * end of every game starts another one, it does not return.
  *
- * An event with its own thread can not call it in any cerver, because it waits for that thread.
+ * An event with its own thread can not call it in any cerver, because it waits for that thread. The actions of the
+ * events of a new connection can not call it either in a cerver with TLS that is not a web one (cerver_set_tls ()).
  *
  * @param[in] cerver the cerver, invalid after the call when it returns 0
  * @retval 0 the cerver was torn down
