@@ -32,6 +32,7 @@
 #include "cerver/network/network.h"
 #include "cerver/network/internal.h"
 #include "cerver/network/udp.h"
+#include "cerver/packets/internal.h"
 #include "cerver/packets/packets.h"
 
 #include "cerver/game/game.h"
@@ -1639,31 +1640,202 @@ Client *client_connection_add_with_session_id (
 
 }
 
-// broadcast a packet to all clients inside an avl structure
+// the connections that get a packet
+typedef struct ClientBroadcast {
+
+	Cerver *cerver;
+	Packet *packet;
+
+	PacketTarget *targets;
+	size_t size;
+	size_t count;
+
+	// the first target that was not counted
+	size_t next;
+
+	// the UDP ones are sent in the walk
+	size_t sent;
+
+} ClientBroadcast;
+
+typedef void (*ClientBroadcastAction) (ClientBroadcast *broadcast, Client *client, Connection *connection);
+
+static void client_broadcast_size (ClientBroadcast *broadcast, Client *client, Connection *connection) {
+
+	(void) client;
+
+	if (connection->socket) broadcast->size += 1;
+
+}
+
+// the TCP ones can wait for a client that does not read, so they are sent without the locks
+// one that arrives after the count is left out
+static void client_broadcast_add (ClientBroadcast *broadcast, Client *client, Connection *connection) {
+
+	if (!connection->socket) return;
+
+	if (connection->protocol != PROTOCOL_TCP) {
+		packet_set_network_values (broadcast->packet, broadcast->cerver, client, connection, NULL);
+		if (!packet_send (broadcast->packet, 0, NULL, false)) broadcast->sent += 1;
+	}
+
+	else if (broadcast->count < broadcast->size) {
+		PacketTarget *target = &broadcast->targets[broadcast->count];
+		target->socket = socket_reference (connection->socket);
+		target->send_timeout = (time_t) connection->send_timeout;
+		broadcast->count += 1;
+	}
+
+}
+
+#if defined (CLIENT_STATS) || defined (CONNECTION_STATS)
+
+// the connections that are still in the cerver, they keep the order of the targets
+static void client_broadcast_count (ClientBroadcast *broadcast, Client *client, Connection *connection) {
+
+	size_t idx = broadcast->next;
+	while ((idx < broadcast->count) && (broadcast->targets[idx].socket != connection->socket)) idx += 1;
+
+	if (idx < broadcast->count) {
+		packet_target_count (broadcast->packet, &broadcast->targets[idx], client, connection);
+		broadcast->next = idx + 1;
+	}
+
+}
+
+#endif
+
+// with the mutex of the tree, that keeps its clients
+static void client_broadcast_walk (
+	const AVLNode *node, ClientBroadcast *broadcast, const ClientBroadcastAction action
+) {
+
+	if (node) {
+		client_broadcast_walk (node->right, broadcast, action);
+
+		Client *client = (Client *) node->id;
+		if (client) {
+			(void) pthread_mutex_lock (client->connections->mutex);
+
+			for (ListElement *le = dlist_start (client->connections); le; le = le->next) {
+				action (broadcast, client, (Connection *) le->data);
+			}
+
+			(void) pthread_mutex_unlock (client->connections->mutex);
+		}
+
+		client_broadcast_walk (node->left, broadcast, action);
+	}
+
+}
+
+// the node can be one that was deleted, so it is only compared
+static bool client_broadcast_has_node (const AVLNode *root, const AVLNode *node) {
+
+	return root && (
+		(root == node)
+		|| client_broadcast_has_node (root->left, node)
+		|| client_broadcast_has_node (root->right, node)
+	);
+
+}
+
+static void client_broadcast_send (ClientBroadcast *broadcast) {
+
+	for (size_t i = 0; i < broadcast->count; i++) {
+		packet_target_send (broadcast->packet, &broadcast->targets[i], 0, broadcast->cerver, NULL);
+		if (!broadcast->targets[i].failed) broadcast->sent += 1;
+	}
+
+	#if defined (CLIENT_STATS) || defined (CONNECTION_STATS)
+	(void) pthread_mutex_lock (broadcast->cerver->clients->mutex);
+	client_broadcast_walk (broadcast->cerver->clients->root, broadcast, client_broadcast_count);
+	(void) pthread_mutex_unlock (broadcast->cerver->clients->mutex);
+	#endif
+
+	for (size_t i = 0; i < broadcast->count; i++) socket_delete (broadcast->targets[i].socket);
+
+}
+
+// sends the packet to the clients of the node, or to all of them without one
+// returns 0 on success, 1 on error
+static u8 client_broadcast (Cerver *cerver, Packet *packet, const AVLNode *node, size_t *sent) {
+
+	ClientBroadcast broadcast;
+	(void) memset (&broadcast, 0, sizeof (ClientBroadcast));
+	broadcast.cerver = cerver;
+	broadcast.packet = packet;
+
+	(void) pthread_mutex_lock (cerver->clients->mutex);
+
+	const bool found = !node || client_broadcast_has_node (cerver->clients->root, node);
+	if (found) {
+		const AVLNode *start = node ? node : cerver->clients->root;
+
+		client_broadcast_walk (start, &broadcast, client_broadcast_size);
+		if (broadcast.size) {
+			broadcast.targets = (PacketTarget *) calloc (broadcast.size, sizeof (PacketTarget));
+			if (broadcast.targets) client_broadcast_walk (start, &broadcast, client_broadcast_add);
+		}
+	}
+
+	(void) pthread_mutex_unlock (cerver->clients->mutex);
+
+	const bool no_memory = broadcast.size && !broadcast.targets;
+	if (!found) {
+		cerver_log_error (
+			"client_broadcast_to_all_avl () - the node is not of cerver %s, use cerver_broadcast_to_all_clients ()",
+			cerver->info->name
+		);
+	}
+
+	else if (no_memory) {
+		cerver_log_error ("No memory to send a packet to the clients of cerver %s", cerver->info->name);
+	}
+
+	packet_set_network_values (packet, cerver, NULL, NULL, NULL);
+	if (broadcast.targets) client_broadcast_send (&broadcast);
+	free (broadcast.targets);
+
+	if (sent) *sent = broadcast.sent;
+
+	return (found && !no_memory) ? 0 : 1;
+
+}
+
+// broadcast a packet to the clients of a node of the cerver's clients
 void client_broadcast_to_all_avl (
 	AVLNode *node,
 	Cerver *cerver,
 	Packet *packet
 ) {
 
-	if (node && cerver && packet) {
-		client_broadcast_to_all_avl (node->right, cerver, packet);
+	if (node && cerver && cerver->clients && packet) (void) client_broadcast (cerver, packet, node, NULL);
 
-		// send the packet to current client
-		if (node->id) {
-			Client *client = (Client *) node->id;
+}
 
-			// send the packet to all of its active connections
-			Connection *connection = NULL;
-			for (ListElement *le = dlist_start (client->connections); le; le = le->next) {
-				connection = (Connection *) le->data;
-				packet_set_network_values (packet, cerver, client, connection, NULL);
-				packet_send (packet, 0, NULL, false);
-			}
+// sends a packet to every connection of every client of the cerver
+// returns 0 on success, 1 on error
+u8 cerver_broadcast_to_all_clients (Cerver *cerver, Packet *packet, size_t *sent) {
+
+	u8 retval = 1;
+
+	if (sent) *sent = 0;
+
+	if (cerver && packet) {
+		// the clients of an UDP cerver are not in the tree
+		if (cerver->clients && (cerver->protocol == PROTOCOL_TCP)) {
+			retval = client_broadcast (cerver, packet, NULL, sent);
 		}
 
-		client_broadcast_to_all_avl (node->left, cerver, packet);
+		else {
+			cerver_log_error (
+				"cerver_broadcast_to_all_clients () - cerver %s is an UDP one or it has not started", cerver->info->name
+			);
+		}
 	}
+
+	return retval;
 
 }
 
