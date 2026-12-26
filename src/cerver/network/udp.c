@@ -1106,8 +1106,9 @@ static void udp_authenticated_datagram (
 		udp_auth_success_send (cerver, peer);
 	}
 
+	// any one can send it from a forged address, so the peer does not answer for it
 	else {
-		udp_peer_bad (cerver, peer);
+		udp_datagram_dropped (cerver);
 	}
 
 }
