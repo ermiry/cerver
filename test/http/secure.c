@@ -2447,7 +2447,11 @@ static void secure_client_read_slowly (SecureClient *client) {
 
 	bool whole = false;
 	while (!whole && !client->ended && !client->failed) {
-		const ssize_t received = recv (client->fd, chunk, sizeof (chunk), 0);
+		ssize_t received = 0;
+		do {
+			received = recv (client->fd, chunk, sizeof (chunk), 0);
+		} while ((received < 0) && (errno == EINTR));
+
 		if (received > 0) {
 			if (!raw_tls_give (client->raw, chunk, (size_t) received)) client->failed = true;
 
