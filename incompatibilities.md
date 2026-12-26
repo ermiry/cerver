@@ -3,6 +3,46 @@
 The changes of each version that can break code, binaries or peers built with the version before it, the newest first.
 Unlike `CHANGELOG.md`, which only has the current version, every entry stays here.
 
+## 2.1b-40 (from 2.1b-39)
+
+The signatures of the functions are the same. **The ABI changes:** `HttpCerver`, `HttpReceive`, `HttpRoute`,
+`HttpRouteSettings` and `HttpStaticPath` have new fields. `HttpRouteSettings` is inside `HttpEndpoint` and `HttpGroup`, so
+the fields after it move. Code that reads their fields has to be compiled again.
+
+- **The static paths do not serve hidden files.** A file whose path inside the static path has a segment that starts with a
+  dot, like `/.env` or `/.git/config`, is answered as one that does not exist, also in HTTP/2. `/.well-known` is served as
+  the first segment, but not the hidden files inside it. The real path is also checked, so a link to a hidden file is
+  hidden too.
+- **The volumes of a ConfigMap or a Secret of Kubernetes keep their files in directories that start with `..`,** so
+  their files are hidden. To serve them, or any other hidden file, use `http_static_path_set_hidden_files (path, true)`. The
+  files that a handler sends, like with `http_response_send_file ()`, do not change.
+- **A request whose authentication handler sends its own rejection is a rejected one.** It was logged and counted as an
+  incomplete request, or as a completed one with `http_endpoint_set_authentication_with_body ()`. Its files are removed.
+- **`client_disconnect ()` can be used with a client that a cerver accepted.** It does not wait: the thread that receives
+  from each connection ends it, and the client is deleted with the last one. Do not use the client from another thread
+  after the call.
+- **In an UDP cerver, the thread that receives the datagrams removes the peer of a connection that is ended.**
+  `client_connection_drop ()` returns before the connection is deleted, and `client_connection_remove ()` and
+  `client_connection_unregister ()` return 1. `connection_end ()` removes the peer, with its
+  `CERVER_EVENT_CLIENT_CLOSE_CONNECTION`: when its direct handler returns or, from any other thread, with the next packet
+  of the peer or the next check of the peers. The check runs each second, but it waits for the poll of the cerver, 2
+  seconds by default. It did nothing.
+- **The player of an UDP client leaves its lobby when the last peer of the client is removed,** also after its timeout.
+  The client has no connections in its `CERVER_EVENT_LOBBY_LEAVE` and in the `on_lobby_leave` of its game type.
+- **New:** `http_cerver_limiter_create ()`, `http_limiter_*`, `http_cerver_set_limiter ()`, `http_group_set_limiter ()`,
+  `http_endpoint_set_limiter ()` and `http_route_set_limiter ()`: a rate for each client, answered with a 429, and a max
+  number of requests at the same time, answered with a 503. Nothing is limited until a limiter is set. Each stream of
+  HTTP/2 is a request, and a rejected one does not end its connection. The health and the ready routes, the admin routes
+  and the OPTIONS requests have no limits.
+- **New:** `http_cerver_set_health_listener ()` and `http_cerver_get_health_port ()`: `GET /health` and `GET /ready` in
+  their own port and thread, with any handler type. `/ready` answers with `http_cerver_is_ready ()`, that checks all the
+  pools of the cerver, also for requests that wait.
+- **New:** `http_response_stream_abort ()` ends a stream that can not be completed, so its client knows it: the connection
+  ends without the last chunk, or with a reset for a client of HTTP/1.0. In HTTP/2 only the stream ends, with a
+  `RST_STREAM` of `INTERNAL_ERROR`.
+- **The connection of a stream for a client of HTTP/1.0 is reset when one of its sends fails,** also without
+  `http_response_stream_abort ()`.
+
 ## 2.1b-39 (from 2.1b-38)
 
 The signatures of the functions are the same. **The ABI changes:** `HttpHeaders` has a new `max_length`, so
