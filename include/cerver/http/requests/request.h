@@ -55,6 +55,11 @@
 /** @brief The length of a UUID v4, "xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx". */
 #define HTTP_REQUEST_ID_UUID_LENGTH		36
 
+/** @brief The length of a trace id: 32 hexadecimal digits. */
+#define HTTP_REQUEST_TRACE_ID_LENGTH	32
+/** @brief The size of a trace id and its terminator. */
+#define HTTP_REQUEST_TRACE_ID_SIZE		(HTTP_REQUEST_TRACE_ID_LENGTH + 1)
+
 /** @brief The size of the longest address of a client (an IPv6 with its zone) and its terminator, the same as HTTP_CLIENT_IP_SIZE. */
 #define HTTP_REQUEST_CLIENT_IP_SIZE		NETWORK_ADDRESS_STRING_SIZE
 
@@ -216,6 +221,13 @@ struct _HttpRequest {
 	/** @brief The arena of a request that was not created in an arena: it holds its params, its custom headers and their strings. */
 	struct Arena *own_arena;
 
+	/**
+	 * @brief The trace id of its traceparent, "" without a valid one, see http_cerver_set_trace_context ().
+	 *
+	 * @since 2.0.4
+	 */
+	char trace_id[HTTP_REQUEST_TRACE_ID_SIZE];
+
 };
 
 /** @brief A request, see struct _HttpRequest. */
@@ -293,6 +305,45 @@ CERVER_EXPORT RequestMethod http_request_get_method (
 CERVER_EXPORT const char *http_request_get_id (
 	const HttpRequest *http_request
 );
+
+/**
+ * @brief Returns the trace id of a request, the one of its traceparent (W3C Trace Context).
+ *
+ * @param[in] http_request the request, it can be NULL
+ * @return 32 hexadecimal digits that belong to the request; NULL when the cerver does not use the trace context
+ * (http_cerver_set_trace_context ()), or without a valid traceparent
+ * @note The client chooses it, like the id of a request: use it to search, never as a proof of who it is.
+ * @since 2.0.4
+ */
+CERVER_EXPORT const char *http_request_get_trace_id (
+	const HttpRequest *http_request
+);
+
+/**
+ * @brief Copies the trace id of a traceparent: `<version>-<trace id>-<parent id>-<flags>`, in lowercase.
+ *
+ * The version ff, an id with only zeros and a version 00 with something else after its flags are not valid; a higher
+ * version is read like the 00.
+ *
+ * @param[in] value the traceparent, it can be NULL
+ * @param[in] length its length
+ * @param[out] trace_id where the trace id is written, #HTTP_REQUEST_TRACE_ID_SIZE bytes; "" when it is not valid
+ * @return true if it is valid
+ * @note For the internal methods of cerver.
+ * @since 2.0.4
+ */
+CERVER_PRIVATE bool http_request_trace_id_parse (
+	const char *value, const size_t length, char *trace_id
+);
+
+/**
+ * @brief Sets the trace id of a request from its traceparent; one that the request has twice is ignored.
+ *
+ * @param[in,out] http_request the request
+ * @note For the internal methods of cerver.
+ * @since 2.0.4
+ */
+CERVER_PRIVATE void http_request_resolve_trace_id (HttpRequest *http_request);
 
 /**
  * @brief Returns the address of the client that sent a request.

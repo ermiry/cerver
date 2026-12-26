@@ -62,6 +62,7 @@
 #include "cerver/threads/worker.h"
 
 #include "cerver/utils/base64.h"
+#include "cerver/utils/internal.h"
 #include "cerver/utils/log.h"
 #include "cerver/utils/utils.h"
 
@@ -426,6 +427,9 @@ static void http_receive_uploads_release (HttpReceive *http_receive) {
 void http_receive_delete (HttpReceive *http_receive) {
 
 	if (http_receive) {
+		// the ids of the log belong to the request
+		cerver_log_context_clear ();
+
 		http_receive_uploads_release (http_receive);
 
 		http_receive_limit_release (http_receive);
@@ -1393,6 +1397,9 @@ static void http_receive_identify (HttpReceive *http_receive) {
 	HttpRequest *request = http_receive->request;
 
 	if (http_cerver->request_id) http_request_resolve_id (request);
+	if (http_cerver->trace_context) http_request_resolve_trace_id (request);
+
+	cerver_log_context_set (request->id, request->trace_id);
 
 	http_proxy_resolve_client_ip (
 		http_cerver,

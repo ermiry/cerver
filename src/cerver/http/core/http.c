@@ -224,6 +224,8 @@ HttpCerver *http_cerver_new (void) {
 		http_cerver->limiter = NULL;
 
 		http_cerver->health = NULL;
+
+		http_cerver->trace_context = HTTP_CERVER_DEFAULT_TRACE_CONTEXT;
 	}
 
 	return http_cerver;

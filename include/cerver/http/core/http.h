@@ -154,6 +154,8 @@
 
 /** @brief The requests are not identified unless the cerver enables it. */
 #define HTTP_CERVER_DEFAULT_REQUEST_ID				false
+/** @brief Whether the traceparent of the requests is read by default. */
+#define HTTP_CERVER_DEFAULT_TRACE_CONTEXT			false
 
 /** @brief The responses are counted by their status code, from 100 to 599. */
 #define HTTP_CERVER_RESPONSES_STATUS_SIZE			600
@@ -588,6 +590,13 @@ struct _HttpCerver {
 	 * @since 2.0.2
 	 */
 	struct _HttpHealth *health;
+
+	/**
+	 * @brief The traceparent of every request is read, see http_cerver_set_trace_context ().
+	 *
+	 * @since 2.0.4
+	 */
+	bool trace_context;
 
 };
 
