@@ -41,6 +41,7 @@
 #include <cerver/http/headers/fields.h>
 #include <cerver/http/requests/request.h>
 #include <cerver/http/responses/response.h>
+#include <cerver/http/responses/stream.h>
 #include <cerver/http/routes/route.h>
 #include <cerver/http/routes/tree.h>
 
@@ -160,6 +161,7 @@
 
 // milliseconds of all the sends of a response, and how much later it can end (also under valgrind)
 #define SERVER_TEST_RESPONSE_SEND_TIMEOUT	500
+#define SERVER_TEST_STREAM_WRITES			4
 #define SERVER_TEST_RESPONSE_SEND_TOLERANCE	(1 << 8)
 
 // a negative wait keeps the default of the cerver
@@ -816,6 +818,58 @@ static void server_test_nonblocking_big_handler (
 
 }
 
+static void server_test_wait_count (const unsigned int *count, const unsigned int expected);
+
+// the client of the last stream read until the end of its connection
+static unsigned int stream_read = 0;
+
+// writes a stream until one of its sends fails, its client does not read
+static void server_test_stream_fail (const HttpReceive *http_receive) {
+
+	HttpResponse *response = http_response_create (HTTP_STATUS_OK, NULL, 0);
+	test_check_ptr (response);
+	test_check_unsigned_eq (http_response_stream_begin (http_receive, response), 0, NULL);
+	http_response_delete (response);
+
+	unsigned int writes = 0;
+	while (
+		(writes < SERVER_TEST_STREAM_WRITES)
+		&& !http_response_stream_write (http_receive, big_response, SERVER_TEST_BIG_RESPONSE_SIZE)
+	) writes += 1;
+
+	test_check (writes < SERVER_TEST_STREAM_WRITES, "no write of the stream failed");
+
+}
+
+// GET /stream/failed, the handler only returns after the send that failed
+static void server_test_stream_failed_handler (
+	const HttpReceive *http_receive, const HttpRequest *request
+) {
+
+	(void) request;
+
+	server_test_stream_fail (http_receive);
+
+	(void) __atomic_add_fetch (&nonblocking_done, 1, __ATOMIC_SEQ_CST);
+
+}
+
+// GET /stream/aborted, the handler aborts the stream after the send that failed, when its client already read
+static void server_test_stream_aborted_handler (
+	const HttpReceive *http_receive, const HttpRequest *request
+) {
+
+	(void) request;
+
+	server_test_stream_fail (http_receive);
+
+	(void) __atomic_add_fetch (&nonblocking_done, 1, __ATOMIC_SEQ_CST);
+	server_test_wait_count (&stream_read, 1);
+
+	test_check_unsigned_eq (http_response_stream_abort (http_receive), 0, NULL);
+
+}
+
 // GET /nonblocking/file
 static void server_test_nonblocking_file_handler (
 	const HttpReceive *http_receive, const HttpRequest *request
@@ -1327,6 +1381,10 @@ static void server_test_routes (HttpCerver *http_cerver) {
 	test_check_ptr (http_group_get (nonblocking, "big", server_test_nonblocking_big_handler));
 	test_check_ptr (http_group_get (nonblocking, "file", server_test_nonblocking_file_handler));
 	test_check_ptr (http_group_get (nonblocking, "video", server_test_nonblocking_video_handler));
+
+	HttpGroup *stream = http_cerver_group_create (http_cerver, "stream");
+	test_check_ptr (http_group_get (stream, "failed", server_test_stream_failed_handler));
+	test_check_ptr (http_group_get (stream, "aborted", server_test_stream_aborted_handler));
 
 	HttpGroup *deadline = http_cerver_group_create (http_cerver, "deadline");
 	test_check_ptr (http_group_get (deadline, "big", server_test_deadline_big_handler));
@@ -2814,6 +2872,53 @@ static void test_server_nonblocking_timeout (void) {
 
 	// the only thread is free again
 	server_test_request (server->port, ok_request, status_ok);
+
+	server_test_stop (server);
+
+	free (big_response);
+	big_response = NULL;
+
+}
+
+// without chunks the end of the connection is the end of the body: the one of a stream whose client did not read
+// in time is a reset, also when its handler aborts it later
+static void test_server_stream_failed (void) {
+
+	big_response = (char *) malloc (SERVER_TEST_BIG_RESPONSE_SIZE);
+	test_check_ptr (big_response);
+	(void) memset (big_response, 'a', SERVER_TEST_BIG_RESPONSE_SIZE);
+
+	ServerTestOptions options = server_test_options_default ();
+	options.response_send_timeout = SERVER_TEST_RESPONSE_SEND_TIMEOUT;
+	ServerTest *server = server_test_start (&options);
+
+	static const char *requests[] = {
+		"GET /stream/failed HTTP/1.0\r\n\r\n", "GET /stream/aborted HTTP/1.0\r\n\r\n"
+	};
+
+	for (size_t idx = 0; idx < (sizeof (requests) / sizeof (requests[0])); idx++) {
+		const unsigned int done = __atomic_load_n (&nonblocking_done, __ATOMIC_SEQ_CST);
+
+		__atomic_store_n (&stream_read, 0, __ATOMIC_SEQ_CST);
+
+		const int fd = server_test_connect_small (server->port);
+		server_test_send (fd, requests[idx]);
+		server_test_wait_count (&nonblocking_done, done + 1);
+
+		char buffer[SERVER_TEST_RESPONSE_SIZE];
+		ssize_t received = 0;
+		while ((received = recv (fd, buffer, sizeof (buffer), 0)) > 0);
+
+		test_check_int_eq ((int) received, -1, requests[idx]);
+		test_check_int_eq (errno, ECONNRESET, requests[idx]);
+
+		(void) close (fd);
+
+		__atomic_store_n (&stream_read, 1, __ATOMIC_SEQ_CST);
+
+		// the only thread is free again
+		server_test_request (server->port, ok_request, status_ok);
+	}
 
 	server_test_stop (server);
 
@@ -4611,6 +4716,7 @@ static void server_tests_model (const CerverHandlerType handler_type) {
 	test_run (test_server_unanswered_gone);
 	test_run (test_server_nonblocking);
 	test_run (test_server_nonblocking_timeout);
+	test_run (test_server_stream_failed);
 	test_run (test_server_response_send_timeout);
 
 	test_run (test_server_overload_reject);
