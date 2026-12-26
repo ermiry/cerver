@@ -967,7 +967,8 @@ CERVER_EXPORT void cerver_set_poll_time_out (
  * @brief Sets the initial size of the array of the main poll and the max connections that it handles.
  *
  * The array grows when it is full; a new connection beyond the max is closed and counted in
- * total_rejected_connections.
+ * total_rejected_connections. The connections of a lobby that has its own poll are not in the main one meanwhile, and
+ * they always have a place when they come back.
  *
  * @param[in,out] cerver the cerver
  * @param[in] initial the initial size, at least #CERVER_POLL_MIN_FDS; the default is #CERVER_DEFAULT_POLL_FDS

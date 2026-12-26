@@ -1,18 +1,26 @@
-## General
-- Running the session, response & TLS fuzzers in scheduled
-- Updated the roadmap and the CLAUDE.md to the 3.0b-26
-- Added the changes of this 3.0b-26 to the incompatibilities
+## Core
+- Taking the player of a rejected connection out of the lobby
+- Polling only the main places of a cerver up to the last used
+- Giving a place to the connections that return from a lobby
 
-## HTTP
-- Added the settings of HTTP/2 to the HTTP client of cerver
-- Added the sessions of an HTTP client that speaks HTTP/2
-- Sending the requests of the clients in HTTP/2 connections
-- Limiting the requests to the HTTP/2 servers that end early
+## Game
+- Denying another player to the clients that are being ended
+- Keeping the player when one of its connections is rejected
+- Polling only the connections of the players in their lobbies
+- Ending the lobbies that can no longer receive from players
+- Documenting the lock of the game data in packet handlers
 
 ## Tests
-- Added the tests of the HTTP/2 settings of the HTTP client
-- Added the unit tests of the HTTP/2 sessions of each client
-- Added the tests of the connections of clients with HTTP/2
-- Added tests of the clients of HTTP/2 servers that end early
-- Added the faults tests of the HTTP/2 requests of the client
-- Added a fuzzer of the HTTP/2 sessions of the HTTP client
+- Added the test of a player whose connection was rejected
+- Added the tests of the clients that join lobbies as they end
+- Added the tests of players that have a rejected connection
+- Added the tests of the max connections with some lobbies
+- Added the tests of polls that have places for many players
+- Added the test of a lobby that ends when its poll has failed
+- Running the server tests that fork before the other threads
+- Running the compressed tests of Autobahn in their wstest
+- Setting the address of the tests in the HTTP/2 test servers
+- Giving the long fuzzing jobs the time to run both backends
+
+## General
+- Added the changes of this 3.0b-27 to the incompatibilities

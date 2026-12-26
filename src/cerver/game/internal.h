@@ -115,6 +115,8 @@ struct _LobbyMove {
 	struct _Connection *connection;
 	/** @internal @brief The socket of the connection, with a reference. */
 	struct _Socket *socket;
+	/** @internal @brief The connection is a new one of its client, that the max of the main poll can reject. */
+	bool added;
 	/** @internal @brief The next connection that waits. */
 	struct _LobbyMove *next;
 
@@ -210,6 +212,28 @@ CERVER_HIDDEN u8 lobby_connection_added (
  * @param[in] client the client
  */
 CERVER_HIDDEN void lobby_ending_client_end (struct _Cerver *cerver, const struct _Client *client);
+
+/**
+ * @internal
+ * @brief Checks if a client is ending, or if all of its connections are: it does not get another player.
+ *
+ * @param[in] client the client
+ * @return false for a client without connections that is not ending, like the one of an application
+ * @note With the lock of the game cerver.
+ */
+CERVER_HIDDEN bool player_client_is_ending (const struct _Client *client);
+
+/**
+ * @internal
+ * @brief The cerver rejected a connection: when its client has no other one, its player leaves the lobby.
+ *
+ * @param[in,out] cerver the cerver, it does nothing if it is not a game one
+ * @param[in] client the client
+ * @param[in,out] connection the connection, that is still in the client
+ */
+CERVER_HIDDEN void game_connection_reject (
+	struct _Cerver *cerver, struct _Client *client, struct _Connection *connection
+);
 
 #ifdef __cplusplus
 }

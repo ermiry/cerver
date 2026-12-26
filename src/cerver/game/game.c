@@ -988,6 +988,8 @@ void game_connection_end (Cerver *cerver, Client *client, Connection *connection
 	if (game_cerver_of (cerver) && client && connection) {
 		game_cerver_lock (cerver);
 
+		connection->leaving = true;
+
 		Lobby *lobby = lobby_reference (connection->lobby);
 		Player *player = lobby ? lobby_player_of_client (lobby, client) : NULL;
 		const bool empty = player ? lobby_player_remove (lobby, player) : false;
@@ -1002,6 +1004,22 @@ void game_connection_end (Cerver *cerver, Client *client, Connection *connection
 		}
 
 		lobby_ending_client_end (cerver, client);
+	}
+
+}
+
+// nobody received from the connection: the player stays while its client has another one
+void game_connection_reject (Cerver *cerver, Client *client, Connection *connection) {
+
+	if (game_cerver_of (cerver) && client && connection) {
+		game_cerver_lock (cerver);
+
+		connection->leaving = true;
+		const bool ending = player_client_is_ending (client);
+
+		game_cerver_unlock (cerver);
+
+		if (ending) game_connection_end (cerver, client, connection);
 	}
 
 }

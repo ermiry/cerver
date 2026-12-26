@@ -3,6 +3,18 @@
 The changes of each version that can break code, binaries or peers built with the version before it, the newest first.
 Unlike `CHANGELOG.md`, which only has the current version, every entry stays here.
 
+## 3.0b-27 (from 3.0b-26)
+
+The game cervers and the polls of their connections. The functions and their signatures are the same.
+
+- **A client that is ending does not get a player:** `lobby_join ()` returns 1 and `lobby_create ()` returns NULL. A client
+  that is in a lobby does not get another one either: `lobby_create ()` returns NULL.
+- **The max of `cerver_set_poll_fds ()` is for the new connections.** The ones that come back from the poll of a lobby
+  always have a place, so the main poll can have more connections than its max until some of them end.
+- **A lobby whose poll fails ends,** with `CERVER_EVENT_LOBBY_DESTROY`, and the cerver receives again from its players.
+  An application that uses a lobby after it was started takes its own reference before, with `lobby_reference ()`.
+- `Connection` has a new field, `leaving`, that only the cerver sets. The other fields stay where they were.
+
 ## 3.0b-26 (from 3.0b-25)
 
 HTTP/2 in the HTTP client (L7c of the roadmap), in clear text with prior knowledge: many requests at once in each

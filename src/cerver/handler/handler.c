@@ -24,6 +24,7 @@
 #include "cerver/auth/auth.h"
 #include "cerver/auth/hold.h"
 #include "cerver/client/client.h"
+#include "cerver/client/internal.h"
 #include "cerver/connection/connection.h"
 #include "cerver/connection/data.h"
 #include "cerver/connection/end.h"
@@ -2192,6 +2193,9 @@ static void cerver_receive_threads_reject (void *cerver_receive_ptr) {
 	CERVER_STATS_ADD (cr->cerver->stats->total_rejected_connections, 1);
 
 	if (cr->socket->sock_fd > -1) {
+		// the action of an event could join its client to a lobby
+		game_connection_reject (cr->cerver, cr->client, cr->connection);
+
 		client_remove_connection_with_sock_fd (
 			cr->cerver, cr->client, cr->socket->sock_fd
 		);
@@ -2390,6 +2394,11 @@ void cerver_new_connection_release (
 		"Cerver %s failed to start the handler of the connection with sock fd <%d>",
 		cerver->info->name, connection->socket->sock_fd
 	);
+
+	client_set_dropped (client);
+
+	// the action of an event could join its client to a lobby
+	game_connection_end (cerver, client, connection);
 
 	(void) client_unregister_from_cerver (cerver, client);
 	(void) client_connection_remove (client, connection);
@@ -2985,11 +2994,10 @@ static bool cerver_poll_reached_max (Cerver *cerver) {
 
 }
 
-// regsiters a client connection to the cerver's mains poll structure
-// and maps the sock fd to the client
+// a new connection is limited by the max of the poll
 // returns 0 on success, 1 on error
-u8 cerver_poll_register_connection (
-	Cerver *cerver, Connection *connection
+static u8 cerver_poll_add_connection (
+	Cerver *cerver, Connection *connection, const bool limited
 ) {
 
 	u8 retval = 1;
@@ -2997,7 +3005,7 @@ u8 cerver_poll_register_connection (
 	if (cerver && connection) {
 		pthread_mutex_lock (cerver->poll_lock);
 
-		if (cerver_poll_reached_max (cerver)) {
+		if (limited && cerver_poll_reached_max (cerver)) {
 			retval = 1;
 		}
 
@@ -3036,6 +3044,21 @@ u8 cerver_poll_register_connection (
 	}
 
 	return retval;
+
+}
+
+// regsiters a client connection to the cerver's mains poll structure
+// and maps the sock fd to the client
+// returns 0 on success, 1 on error
+u8 cerver_poll_register_connection (Cerver *cerver, Connection *connection) {
+
+	return cerver_poll_add_connection (cerver, connection, true);
+
+}
+
+u8 cerver_poll_return_connection (Cerver *cerver, Connection *connection) {
+
+	return cerver_poll_add_connection (cerver, connection, false);
 
 }
 
@@ -3203,7 +3226,7 @@ static inline void cerver_poll_handle_actual_receive (
 // because other threads register connections (and realloc the array) while it polls
 // returns the copy, that grows with the registered fds, or NULL on error
 static struct pollfd *cerver_poll_copy_fds (
-	Cerver *cerver, struct pollfd *polled_fds, u32 *polled_size
+	Cerver *cerver, struct pollfd *polled_fds, u32 *polled_size, u32 *n_fds
 ) {
 
 	(void) pthread_mutex_lock (cerver->poll_lock);
@@ -3219,14 +3242,15 @@ static struct pollfd *cerver_poll_copy_fds (
 		}
 	}
 
-	const u32 count = (cerver->max_n_fds < *polled_size) ? cerver->max_n_fds : *polled_size;
+	// the first free slot is always taken, so up to the last used one there are never more than the fds that the
+	// process can open, and poll () fails with more
+	u32 count = (cerver->max_n_fds < *polled_size) ? cerver->max_n_fds : *polled_size;
+	while (count && (cerver->fds[count - 1].fd < 0)) count--;
+
 	// a first copy that could not be allocated has nothing to copy into
 	if (polled_fds) (void) memcpy (polled_fds, cerver->fds, sizeof (struct pollfd) * count);
 
-	for (u32 idx = count; idx < *polled_size; idx++) {
-		polled_fds[idx].fd = -1;
-		polled_fds[idx].revents = 0;
-	}
+	*n_fds = count;
 
 	(void) pthread_mutex_unlock (cerver->poll_lock);
 
@@ -3261,11 +3285,11 @@ static inline void cerver_poll_handle_fd (
 
 static inline void cerver_poll_handle (
 	Cerver *cerver, char *packet_buffer,
-	const struct pollfd *polled_fds, const u32 polled_size
+	const struct pollfd *polled_fds, const u32 n_fds
 ) {
 
 	// one or more fd(s) are readable, need to determine which ones they are
-	for (u32 idx = 0; idx < polled_size; idx++) {
+	for (u32 idx = 0; idx < n_fds; idx++) {
 		const i32 sock_fd = polled_fds[idx].fd;
 		const short revents = polled_fds[idx].revents;
 
@@ -3327,17 +3351,18 @@ u8 cerver_poll (Cerver *cerver) {
 
 		struct pollfd *polled_fds = NULL;
 		u32 polled_size = 0;
+		u32 n_fds = 0;
 
 		if (packet_buffer) {
 			cerver_accept_reserve_fd_open ();
 
 			int poll_retval = 0;
 			while (cerver_is_running (cerver)) {
-				polled_fds = cerver_poll_copy_fds (cerver, polled_fds, &polled_size);
+				polled_fds = cerver_poll_copy_fds (cerver, polled_fds, &polled_size, &n_fds);
 
 				poll_retval = poll (
 					polled_fds,
-					polled_size,
+					n_fds,
 					cerver->poll_timeout
 				);
 
@@ -3356,7 +3381,7 @@ u8 cerver_poll (Cerver *cerver) {
 					} break;
 
 					default: {
-						cerver_poll_handle (cerver, packet_buffer, polled_fds, polled_size);
+						cerver_poll_handle (cerver, packet_buffer, polled_fds, n_fds);
 					} break;
 				}
 			}

@@ -285,6 +285,10 @@ CERVER_EXPORT void lobby_set_handler (Lobby *lobby, Action handler);
 /**
  * @brief Sets the handler of the app packets of the players while the lobby runs.
  *
+ * It runs in the thread that receives from the player, and another thread can end the lobby meanwhile, that releases
+ * its game data. A handler that uses the game data takes the lock of the game cerver (game_cerver_lock ()), checks
+ * lobby_is_running (), and does not release the lock until it is done with the data.
+ *
  * @param[in,out] lobby the lobby
  * @param[in] packet_handler gets the packet, that is released after it
  */
@@ -444,7 +448,7 @@ CERVER_PUBLIC void lobby_poll (void *ptr);
  * @param[in] use_default_handler true for the lobby poll
  * @param[in] custom_handler the handler when it does not use the default one
  * @param[in] max_players the max players, 0 takes #LOBBY_DEFAULT_MAX_PLAYERS
- * @return the new lobby, NULL for a NULL argument or on error
+ * @return the new lobby, NULL for a NULL argument, for a client that is in a lobby or that is ending, or on error
  */
 CERVER_EXPORT Lobby *lobby_create (
 	struct _Cerver *cerver, struct _Client *client,
@@ -458,8 +462,8 @@ CERVER_EXPORT Lobby *lobby_create (
  * @param[in] client the client
  * @param[in,out] lobby the lobby
  * @retval 0 the client joined the lobby
- * @retval 1 a NULL argument, a full lobby, a lobby in game, a lobby that ended, a client that is already in it, or
- * the player could not be created
+ * @retval 1 a NULL argument, a full lobby, a lobby in game, a lobby that ended, a client that is already in it, a
+ * client that is ending, or the player could not be created
  */
 CERVER_EXPORT u8 lobby_join (struct _Cerver *cerver, struct _Client *client, Lobby *lobby);
 
@@ -477,6 +481,9 @@ CERVER_EXPORT u8 lobby_leave (struct _Cerver *cerver, Lobby *lobby, struct _Play
 
 /**
  * @brief Starts the handler of a lobby (its poll or its thread) and its update thread.
+ *
+ * A lobby that runs can end by itself, like when its last player leaves or when its poll fails: an application that
+ * uses it later takes its own reference before (lobby_reference ()).
  *
  * @param[in] cerver the cerver
  * @param[in,out] lobby the lobby

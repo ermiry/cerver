@@ -179,6 +179,7 @@ Connection *connection_new (void) {
 		connection->lobby = NULL;
 
 		connection->attempt_reconnect = CONNECTION_DEFAULT_ATTEMPT_RECONNECT;
+		connection->leaving = false;
 		connection->reconnect_wait_time = CONNECTION_DEFAULT_RECONNECT_WAIT_TIME;
 		connection->reconnect_attempts = 0;
 
