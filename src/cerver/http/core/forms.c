@@ -807,6 +807,29 @@ static const char *http_receive_mpart_saved_name (
 
 }
 
+// the name of a saved file that fits in what the file system takes: a longer one is cut from its end, and it keeps its
+// extension only when it is short. The sanitized names are ASCII, so a cut never splits a character
+static void http_receive_mpart_disk_name (char *disk_name, const char *name) {
+
+	const int name_length = (int) strlen (name);
+
+	const char *dot = strrchr (name, '.');
+	const int extension_length = dot ? (int) (name_length - (dot - name)) : 0;
+
+	const bool fits = (name_length <= HTTP_MULTI_PART_SAVED_NAME_MAX_SIZE);
+	const int kept_extension = (
+		!fits && (extension_length <= HTTP_MULTI_PART_SAVED_EXTENSION_MAX_SIZE)
+	) ? extension_length : 0;
+
+	const int kept_name = fits ? name_length : (HTTP_MULTI_PART_SAVED_NAME_MAX_SIZE - kept_extension);
+
+	(void) snprintf (
+		disk_name, HTTP_MULTI_PART_SAVED_NAME_MAX_SIZE + 1,
+		"%.*s%.*s", kept_name, name, kept_extension, kept_extension ? dot : ""
+	);
+
+}
+
 // the request has a directory for its files: the one of its endpoint, of its groups or of its cerver
 static bool http_receive_mpart_saves_files (const HttpReceive *http_receive) {
 
@@ -830,14 +853,22 @@ static int http_receive_mpart_saved_filename (
 
 	const char *name = http_receive_mpart_saved_name (http_receive, multi_part);
 
+	// the directories of a generated name stay, only its last component is cut
+	const char *slash = strrchr (name, '/');
+	const char *component = slash ? (slash + 1) : name;
+	const int directories_length = (int) (component - name);
+
+	char disk_name[HTTP_MULTI_PART_SAVED_NAME_MAX_SIZE + 1] = { 0 };
+	http_receive_mpart_disk_name (disk_name, component);
+
 	const int written = (request->dirname_len > 0) ?
 		snprintf (
 			multi_part->saved_filename, HTTP_MULTI_PART_SAVED_FILENAME_SIZE,
-			"%s/%s/%s", uploads_path, request->dirname, name
+			"%s/%s/%.*s%s", uploads_path, request->dirname, directories_length, name, disk_name
 		) :
 		snprintf (
 			multi_part->saved_filename, HTTP_MULTI_PART_SAVED_FILENAME_SIZE,
-			"%s/%s", uploads_path, name
+			"%s/%.*s%s", uploads_path, directories_length, name, disk_name
 		);
 
 	const bool fits = (written > 0) && (written < HTTP_MULTI_PART_SAVED_FILENAME_SIZE);

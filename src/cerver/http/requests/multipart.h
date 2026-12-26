@@ -8,6 +8,7 @@
 #ifndef _CERVER_HTTP_MULTIPART_H_
 #define _CERVER_HTTP_MULTIPART_H_
 
+#include <limits.h>
 #include <stdbool.h>
 #include <stdlib.h>
 
@@ -64,6 +65,18 @@
 
 /** @brief The numbers that are tried when a saved filename already exists ("name-1.png", ...). */
 #define HTTP_MULTI_PART_FILENAME_NUMBERS				(1 << 6)
+
+/** @brief The room of the number that is added to a saved name that already exists ("-64"), with its '\0'. */
+#define HTTP_MULTI_PART_FILENAME_NUMBER_SIZE			4
+
+/**
+ * @brief The max bytes of the name of a saved file, without its directories: what the file system takes, without the
+ * room of the number that is added to a name that already exists.
+ */
+#define HTTP_MULTI_PART_SAVED_NAME_MAX_SIZE				(NAME_MAX - HTTP_MULTI_PART_FILENAME_NUMBER_SIZE)
+
+/** @brief The longest extension, with its dot, that a saved name that is cut keeps. */
+#define HTTP_MULTI_PART_SAVED_EXTENSION_MAX_SIZE		16
 
 /** @brief The name of a file whose name is empty after it was sanitized, or that refers to a directory. */
 #define HTTP_MULTI_PART_DEFAULT_FILENAME				"file"
