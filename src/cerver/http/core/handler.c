@@ -1102,7 +1102,8 @@ static void http_receive_select_method (
 }
 
 // selects how the request will be answered with the routes tree
-static void http_receive_select (HttpReceive *http_receive) {
+// returns 0 on success, 1 without memory for the params of its route
+static u8 http_receive_select (HttpReceive *http_receive) {
 
 	HttpRequest *request = http_receive->request;
 	const HttpTree *tree = http_receive->http_cerver->tree;
@@ -1114,11 +1115,12 @@ static void http_receive_select (HttpReceive *http_receive) {
 	HttpRequestParam *params = arena ? (HttpRequestParam *) arena_alloc (
 		arena, tree->max_params * sizeof (HttpRequestParam)
 	) : NULL;
+	if (!params) return 1;
 
 	bool redirect = false;
 	bool hidden = false;
 	HttpRouteMatch match = { NULL, 0 };
-	if (params && http_receive_select_node (tree, request, listener, params, &match, &redirect, &hidden)) {
+	if (http_receive_select_node (tree, request, listener, params, &match, &redirect, &hidden)) {
 		http_receive->node = match.node;
 
 		if (redirect) {
@@ -1135,6 +1137,8 @@ static void http_receive_select (HttpReceive *http_receive) {
 	}
 
 	else if (hidden) http_receive->dispatch = HTTP_RECEIVE_DISPATCH_NOT_FOUND;
+
+	return 0;
 
 }
 
@@ -1402,7 +1406,14 @@ static int http_receive_handle_headers_completed (http_parser *parser) {
 	#endif
 
 	http_receive->type = HTTP_RECEIVE_TYPE_ROUTE;
-	http_receive_select (http_receive);
+
+	// a request whose route could not be selected is not answered as one without a route
+	if (http_receive_select (http_receive)) {
+		(void) http_receive_reject (http_receive, server_error, HTTP_RECEIVE_STATUS_PARSER_ERROR);
+
+		return -1;
+	}
+
 
 	const HttpEndpoint *endpoint = http_receive->endpoint;
 
