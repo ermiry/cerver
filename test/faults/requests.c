@@ -19,7 +19,9 @@
 #include <cerver/handler/handler.h>
 
 #include <cerver/http/core/handler.h>
+#include <cerver/http/core/health.h>
 #include <cerver/http/core/http.h>
+#include <cerver/http/core/limiter.h>
 #include <cerver/http/core/pairs.h>
 #include <cerver/http/core/settings.h>
 #include <cerver/http/core/uploads.h>
@@ -60,11 +62,25 @@
 
 #define REQUESTS_ADDRESS				"127.0.0.1"
 
+#define REQUESTS_LIMITER_HOUR			(60 * 60 * 1000)
+
 // more requests than the parts that the pool starts with
 #define REQUESTS_POOL_ROUNDS			(HTTP_CERVER_MULTI_PARTS_POOL_INIT * 2)
 
 static const char *requests_get = {
 	"GET /api/ok HTTP/1.1\r\n"
+	"Host: localhost\r\n"
+	"\r\n"
+};
+
+static const char *requests_limited = {
+	"GET /api/limited HTTP/1.1\r\n"
+	"Host: localhost\r\n"
+	"\r\n"
+};
+
+static const char *requests_saturated = {
+	"GET /api/saturated HTTP/1.1\r\n"
 	"Host: localhost\r\n"
 	"\r\n"
 };
@@ -253,6 +269,21 @@ static char requests_header[REQUESTS_REQUEST_SIZE] = { 0 };
 
 #pragma region cerver
 
+static HttpLimiter *requests_places = NULL;
+static unsigned int requests_limited_handled = 0;
+
+static void requests_limited_handler (
+	const HttpReceive *http_receive, const HttpRequest *request
+) {
+
+	(void) request;
+
+	requests_limited_handled += 1;
+
+	(void) http_response_send (oki_doki, http_receive);
+
+}
+
 static void requests_ok_handler (
 	const HttpReceive *http_receive, const HttpRequest *request
 ) {
@@ -412,6 +443,16 @@ static void requests_routes (HttpCerver *http_cerver) {
 
 	(void) http_group_get (api, "ok", requests_ok_handler);
 	(void) http_group_get (api, "header", requests_header_handler);
+
+	// one request in an hour, and a place that the tests take
+	HttpLimiter *rate = http_cerver_limiter_create (http_cerver, "rate");
+	http_limiter_set_rate (rate, 1, REQUESTS_LIMITER_HOUR, 1);
+	http_endpoint_set_limiter (http_group_get (api, "limited", requests_limited_handler), rate);
+
+	requests_places = http_cerver_limiter_create (http_cerver, "places");
+	http_limiter_set_max_concurrent (requests_places, 1);
+	http_endpoint_set_limiter (http_group_get (api, "saturated", requests_limited_handler), requests_places);
+
 	(void) http_group_get (api, "query", requests_query_handler);
 	(void) http_group_get (api, "compiled", requests_compiled_handler);
 	(void) http_group_get (api, "file", requests_file_handler);
@@ -672,6 +713,82 @@ static void requests_sweep (const char *name, const char *request) {
 
 }
 
+// a request over a limit never gets to its handler, also without memory for its response
+static void requests_limited_feed (void *request_ptr) {
+
+	const unsigned int handled = requests_limited_handled;
+
+	requests_feed (request_ptr);
+
+	test_check_unsigned_eq (requests_limited_handled, handled, "a request over a limit was handled");
+	test_check (
+		strncmp (requests_response, REQUESTS_HANDLED_STATUS, strlen (REQUESTS_HANDLED_STATUS)),
+		"a request over a limit was answered with a 200"
+	);
+
+}
+
+// a request is never answered as one without a route when there is no memory to select it
+static void requests_routed_feed (void *request_ptr) {
+
+	const unsigned int handled = requests_limited_handled;
+
+	requests_feed (request_ptr);
+
+	if (!strncmp (requests_response, REQUESTS_HANDLED_STATUS, strlen (REQUESTS_HANDLED_STATUS))) {
+		test_check_unsigned_eq (requests_limited_handled, handled + 1, "a 200 was sent without the handler of the route");
+	}
+
+}
+
+static void requests_limits (void) {
+
+	requests_feed ((void *) requests_limited);
+	test_check_int_eq (strncmp (requests_response, REQUESTS_HANDLED_STATUS, strlen (REQUESTS_HANDLED_STATUS)), 0, NULL);
+	requests_feed ((void *) requests_limited);
+	test_check_ptr (strstr (requests_response, "Retry-After: 3"));
+	faults_sweep_path ("request limited", requests_limited_feed, (void *) requests_limited);
+
+	requests_routed_feed ((void *) requests_saturated);
+	test_check_int_eq (strncmp (requests_response, REQUESTS_HANDLED_STATUS, strlen (REQUESTS_HANDLED_STATUS)), 0, NULL);
+	faults_sweep_path ("request with a place", requests_routed_feed, (void *) requests_saturated);
+	test_check_unsigned_eq (requests_places->n_concurrent, 0, "a request without memory kept its place");
+
+	requests_places->n_concurrent = 1;
+	requests_feed ((void *) requests_saturated);
+	test_check_ptr (strstr (requests_response, "Retry-After: 1"));
+	faults_sweep_path ("request without a place", requests_limited_feed, (void *) requests_saturated);
+	test_check_unsigned_eq (requests_places->n_concurrent, 1, "a request without a place gave one back");
+	requests_places->n_concurrent = 0;
+
+}
+
+// the limiters and the health listener are created without memory
+static void requests_protections_create (void *data) {
+
+	(void) data;
+
+	HttpCerver *http_cerver = (HttpCerver *) requests_cerver->cerver_data;
+
+	HttpCerver *other = http_cerver_create (requests_cerver);
+	if (other) {
+		HttpLimiter *limiter = http_cerver_limiter_create (other, "limiter");
+		if (limiter) {
+			http_limiter_set_rate (limiter, 1, 1, 1);
+			if (!http_limiter_init (limiter)) {
+				test_check_unsigned_eq (http_limiter_take (limiter, "key", 3, 1), 0, NULL);
+			}
+		}
+
+		if (http_cerver_set_health_listener (other, NULL, 0)) test_check_null_ptr (other->health);
+
+		http_cerver_delete (other);
+	}
+
+	test_check (requests_cerver->cerver_data == http_cerver, NULL);
+
+}
+
 // the parts of a request come from the pool and go back to it, so no request allocates one
 static void requests_parts_pool (void) {
 
@@ -698,6 +815,8 @@ void faults_tests_requests (void) {
 
 	requests_sweep ("request get", requests_get);
 	requests_sweep ("request header", requests_header);
+	requests_limits ();
+	faults_sweep_path ("limiter and health", requests_protections_create, NULL);
 	requests_feed ((void *) requests_query);
 	requests_feed ((void *) requests_form);
 	requests_feed ((void *) requests_separators);

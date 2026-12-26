@@ -727,6 +727,9 @@ int main (void) {
 	// a real cerver: deadlines, overload policies, drain and signals
 	http_tests_server ();
 
+	// the rate of each client and the max requests at the same time
+	http_tests_limiter ();
+
 	// a real cerver with two ports, and routes that are only served in one
 	http_tests_listeners ();
 
