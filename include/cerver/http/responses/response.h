@@ -331,7 +331,8 @@ CERVER_EXPORT const char *http_response_header_get (
  * @param[in] name the name, a token that is compared without case
  * @param[in] value the value
  * @retval 0 the header was set
- * @retval 1 a NULL argument, a name that is not a token or a value that is not valid
+ * @retval 1 a NULL argument, a name that is not a token, a value that is not valid, or one of the headers that cerver
+ * manages: Connection, Content-Length and Transfer-Encoding
  */
 CERVER_EXPORT u8 http_response_header_set_with_name (
 	HttpResponse *response, const char *name, const char *value
@@ -344,7 +345,8 @@ CERVER_EXPORT u8 http_response_header_set_with_name (
  * @param[in] name the name, a token that is compared without case
  * @param[in] value the value
  * @retval 0 the header was added
- * @retval 1 a NULL argument, a name that is not a token or a value that is not valid
+ * @retval 1 a NULL argument, a name that is not a token, a value that is not valid, or one of the headers that cerver
+ * manages: Connection, Content-Length and Transfer-Encoding
  */
 CERVER_EXPORT u8 http_response_header_add_with_name (
 	HttpResponse *response, const char *name, const char *value

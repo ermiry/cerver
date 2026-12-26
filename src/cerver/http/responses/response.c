@@ -398,6 +398,26 @@ const char *http_response_header_get (
 
 }
 
+// the headers that say where the response ends, only cerver sets them
+static const char *const http_response_managed_headers[] = {
+	"Connection", "Content-Length", "Transfer-Encoding"
+};
+
+static const size_t http_response_n_managed_headers = (
+	sizeof (http_response_managed_headers) / sizeof (const char *)
+);
+
+static bool http_response_header_is_managed (const char *name) {
+
+	bool managed = false;
+	for (size_t idx = 0; !managed && (idx < http_response_n_managed_headers); idx++) {
+		managed = !strcasecmp (http_response_managed_headers[idx], name);
+	}
+
+	return managed;
+
+}
+
 u8 http_response_header_set_with_name (
 	HttpResponse *response, const char *name, const char *value
 ) {
@@ -405,12 +425,18 @@ u8 http_response_header_set_with_name (
 	u8 retval = 1;
 
 	if (response && name && value) {
-		retval = http_headers_set_with_name (
-			http_response_headers (response), name, strlen (name), value, strlen (value)
-		);
+		if (http_response_header_is_managed (name)) {
+			cerver_log_warning ("The %s header was not added, only cerver sets it", name);
+		}
 
-		if (!retval) http_response_headers_changed (response);
-		else http_headers_log_rejected (&response->headers, name, value, strlen (value));
+		else {
+			retval = http_headers_set_with_name (
+				http_response_headers (response), name, strlen (name), value, strlen (value)
+			);
+
+			if (!retval) http_response_headers_changed (response);
+			else http_headers_log_rejected (&response->headers, name, value, strlen (value));
+		}
 	}
 
 	return retval;
@@ -424,12 +450,18 @@ u8 http_response_header_add_with_name (
 	u8 retval = 1;
 
 	if (response && name && value) {
-		retval = http_headers_add_with_name (
-			http_response_headers (response), name, strlen (name), value, strlen (value)
-		);
+		if (http_response_header_is_managed (name)) {
+			cerver_log_warning ("The %s header was not added, only cerver sets it", name);
+		}
 
-		if (!retval) http_response_headers_changed (response);
-		else http_headers_log_rejected (&response->headers, name, value, strlen (value));
+		else {
+			retval = http_headers_add_with_name (
+				http_response_headers (response), name, strlen (name), value, strlen (value)
+			);
+
+			if (!retval) http_response_headers_changed (response);
+			else http_headers_log_rejected (&response->headers, name, value, strlen (value));
+		}
 	}
 
 	return retval;
