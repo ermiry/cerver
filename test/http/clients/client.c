@@ -1207,6 +1207,41 @@ static void test_client_retry (void) {
 
 }
 
+// a request whose method is not idempotent is not sent again once its bytes left: its server could have handled it
+static void test_client_retry_method (void) {
+
+	ClientServer *server = client_server_start ();
+
+	CerverHttpClient *client = client_test_create ();
+
+	const char *url = client_test_url (server, "/retry");
+
+	client_test_get (client, url, CERVER_HTTP_CLIENT_ERROR_NONE, CLIENT_TEST_STATUS_OK, client_text_body);
+
+	cerver_http_client_request_delete (
+		client_test_perform (client, REQUEST_METHOD_POST, url, CERVER_HTTP_CLIENT_ERROR_RECEIVE, 0, NULL)
+	);
+
+	test_check_unsigned_eq (
+		__atomic_load_n (&server->requests, __ATOMIC_SEQ_CST), 2, "a request that is not idempotent was sent again"
+	);
+	test_check_unsigned_eq (cerver_http_client_get_connections (client), 1, NULL);
+
+	// the ones that are idempotent are sent again
+	client_test_get (client, url, CERVER_HTTP_CLIENT_ERROR_NONE, CLIENT_TEST_STATUS_OK, client_text_body);
+
+	cerver_http_client_request_delete (
+		client_test_perform (client, REQUEST_METHOD_PUT, url, CERVER_HTTP_CLIENT_ERROR_NONE, CLIENT_TEST_STATUS_OK, client_text_body)
+	);
+
+	test_check_unsigned_eq (__atomic_load_n (&server->requests, __ATOMIC_SEQ_CST), 5, NULL);
+
+	cerver_http_client_delete (client);
+
+	client_server_stop (server);
+
+}
+
 // the errors of a request: nobody listens, the response does not arrive in time, it is not HTTP, or it is
 // bigger than the limit
 static void test_client_errors (void) {
@@ -2506,6 +2541,7 @@ static void client_tests_run (void) {
 	test_run (test_client_no_keep);
 	test_run (test_client_idle);
 	test_run (test_client_retry);
+	test_run (test_client_retry_method);
 	test_run (test_client_errors);
 	test_run (test_client_resolve);
 	test_run (test_client_many);
