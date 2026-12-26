@@ -979,9 +979,11 @@ bool game_lobby_app_packet (Packet *packet) {
 	bool taken = false;
 
 	Lobby *lobby = packet ? packet->lobby : NULL;
-	if (lobby && lobby->packet_handler && lobby_is_running (lobby)) {
+	if (lobby && lobby->packet_handler && lobby_handler_start (lobby)) {
 		lobby->packet_handler (packet);
 		packet_delete (packet);
+
+		lobby_handler_end (lobby);
 
 		taken = true;
 	}

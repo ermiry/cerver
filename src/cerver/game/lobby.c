@@ -82,6 +82,10 @@ typedef struct LobbyData {
 	bool deferred;
 	bool was_in_game;
 
+	// the packet handlers that run, the last one releases the data of the game of a lobby that finished
+	u32 packet_handlers;
+	bool finished;
+
 	LobbyEnding ending;
 
 } LobbyData;
@@ -791,6 +795,55 @@ static void lobby_game_data_release (Lobby *lobby) {
 
 }
 
+// the end of a lobby does not wait for its packet handlers, that can still use the data of the game
+static void lobby_game_data_end (Lobby *lobby) {
+
+	game_cerver_lock (lobby->cerver);
+
+	LobbyData *data = lobby_data (lobby);
+	data->finished = true;
+	const bool last = !data->packet_handlers;
+
+	game_cerver_unlock (lobby->cerver);
+
+	if (last) lobby_game_data_release (lobby);
+
+}
+
+bool lobby_handler_start (Lobby *lobby) {
+
+	game_cerver_lock (lobby->cerver);
+
+	const bool started = lobby_is_running (lobby);
+	if (started) {
+		(void) lobby_reference (lobby);
+		lobby_data (lobby)->packet_handlers += 1;
+	}
+
+	game_cerver_unlock (lobby->cerver);
+
+	return started;
+
+}
+
+void lobby_handler_end (Lobby *lobby) {
+
+	Cerver *cerver = lobby->cerver;
+
+	game_cerver_lock (cerver);
+
+	LobbyData *data = lobby_data (lobby);
+	data->packet_handlers -= 1;
+	const bool last = data->finished && !data->packet_handlers;
+
+	game_cerver_unlock (cerver);
+
+	if (last) lobby_game_data_release (lobby);
+
+	lobby_release (lobby);
+
+}
+
 static void lobby_ending_start (LobbyEnding *ending, Lobby *lobby) {
 
 	ending->lobby = lobby;
@@ -895,7 +948,7 @@ static void lobby_end_finish (Lobby *lobby) {
 
 	cerver_event_trigger_lobby (CERVER_EVENT_LOBBY_DESTROY, cerver, NULL, NULL, lobby);
 
-	lobby_game_data_release (lobby);
+	lobby_game_data_end (lobby);
 
 	lobby_ending_end (&lobby_data (lobby)->ending);
 
