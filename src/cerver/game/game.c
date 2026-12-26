@@ -982,25 +982,65 @@ bool game_lobby_app_packet (Packet *packet) {
 
 }
 
+// releases the reference of the lobby
+static void game_lobby_client_leave (Cerver *cerver, const Client *client, Lobby *lobby) {
+
+	game_cerver_lock (cerver);
+
+	Player *player = lobby_player_of_client (lobby, client);
+	const bool empty = player ? lobby_player_remove (lobby, player) : false;
+
+	game_cerver_unlock (cerver);
+
+	if (empty) (void) lobby_teardown ((GameCerver *) cerver->cerver_data, lobby);
+	else if (player) lobby_send_to_players (lobby, GAME_PACKET_TYPE_LOBBY_UPDATE);
+
+	lobby_release (lobby);
+
+}
+
 // the player of the client of the connection leaves its lobby, when the connection ends
 void game_connection_end (Cerver *cerver, Client *client, Connection *connection) {
 
 	if (game_cerver_of (cerver) && client && connection) {
 		game_cerver_lock (cerver);
-
 		connection->leaving = true;
-
 		Lobby *lobby = lobby_reference (connection->lobby);
-		Player *player = lobby ? lobby_player_of_client (lobby, client) : NULL;
-		const bool empty = player ? lobby_player_remove (lobby, player) : false;
-
 		game_cerver_unlock (cerver);
 
-		if (lobby) {
-			if (empty) (void) lobby_teardown ((GameCerver *) cerver->cerver_data, lobby);
-			else if (player) lobby_send_to_players (lobby, GAME_PACKET_TYPE_LOBBY_UPDATE);
+		if (lobby) game_lobby_client_leave (cerver, client, lobby);
 
-			lobby_release (lobby);
+		lobby_ending_client_end (cerver, client);
+	}
+
+}
+
+static Lobby *game_lobby_of_client (const Cerver *cerver, const GameCerver *game, const Client *client) {
+
+	Lobby *found = NULL;
+
+	game_cerver_lock (cerver);
+
+	for (ListElement *le = dlist_start (game->current_lobbys); le && !found; le = le->next) {
+		Lobby *lobby = (Lobby *) le->data;
+		if (!lobby->ended && lobby_player_of_client (lobby, client)) found = lobby_reference (lobby);
+	}
+
+	game_cerver_unlock (cerver);
+
+	return found;
+
+}
+
+// without the connection that joined, that is of the application
+void game_client_end (Cerver *cerver, const Client *client) {
+
+	const GameCerver *game = game_cerver_of (cerver);
+	if (game) {
+		Lobby *lobby = game_lobby_of_client (cerver, game, client);
+		while (lobby) {
+			game_lobby_client_leave (cerver, client, lobby);
+			lobby = game_lobby_of_client (cerver, game, client);
 		}
 
 		lobby_ending_client_end (cerver, client);

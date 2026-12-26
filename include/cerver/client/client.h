@@ -651,6 +651,12 @@ CERVER_EXPORT u8 client_connection_add (
  * take the time of connection_set_update_timeout () (0 waits without an end for a cerver that sends nothing) or of
  * connection_set_attempt_reconnect ().
  *
+ * In a TCP cerver, the actions of CERVER_EVENT_CLIENT_SUCCESS_AUTH, CERVER_EVENT_CLIENT_CONNECTED and
+ * CERVER_EVENT_CLIENT_NEW_CONNECTION that run without their own thread can do it with the connection of their event,
+ * unless they created a lobby with its client or joined it to one. It waits for the threads that send to the lobbies
+ * of a game cerver, so it must not be called with a mutex that the methods of their game types take. A client without
+ * more connections is deleted when the actions return, so it must not be used after them.
+ *
  * @param[in,out] client the client
  * @param[in] connection the connection
  * @retval 0 the connection was removed
@@ -942,6 +948,12 @@ CERVER_EXPORT int client_connection_register (
  * open. The client has to outlive that thread: client_teardown () waits for it, but it does not wake it up, so it can
  * take the time of connection_set_update_timeout () (0 waits without an end for a cerver that sends nothing) or of
  * connection_set_attempt_reconnect ().
+ *
+ * In a TCP cerver, the actions of CERVER_EVENT_CLIENT_SUCCESS_AUTH, CERVER_EVENT_CLIENT_CONNECTED and
+ * CERVER_EVENT_CLIENT_NEW_CONNECTION that run without their own thread can do it with the connection of their event,
+ * unless they created a lobby with its client or joined it to one. It waits for the threads that send to the lobbies
+ * of a game cerver, so it must not be called with a mutex that the methods of their game types take. A client without
+ * more connections is deleted when the actions return, so it must not be used after them.
  *
  * @param[in,out] client the client
  * @param[in] connection the connection

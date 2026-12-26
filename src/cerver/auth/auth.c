@@ -398,14 +398,28 @@ static bool auth_event_trigger (
 
 }
 
+// the action can also take the connection out of its client: one that the client does not have is of the application,
+// that can be closing or deleting it
+static bool auth_client_event_trigger (
+	const CerverEventType event_type,
+	Cerver *cerver, Client *client, Connection *connection, const Socket *socket
+) {
+
+	cerver_event_trigger (event_type, cerver, client, connection);
+
+	return client_connection_has (client, connection) && (socket->sock_fd > -1)
+		&& !__atomic_load_n (&connection->shut_down, __ATOMIC_ACQUIRE);
+
+}
+
 static bool auth_client_events_trigger (
 	Cerver *cerver, Client *client, Connection *connection, const Socket *socket, const bool created
 ) {
 
 	return created ?
-		auth_event_trigger (CERVER_EVENT_CLIENT_SUCCESS_AUTH, cerver, client, connection, socket)
-			&& auth_event_trigger (CERVER_EVENT_CLIENT_CONNECTED, cerver, client, connection, socket) :
-		auth_event_trigger (CERVER_EVENT_CLIENT_NEW_CONNECTION, cerver, client, connection, socket);
+		auth_client_event_trigger (CERVER_EVENT_CLIENT_SUCCESS_AUTH, cerver, client, connection, socket)
+			&& auth_client_event_trigger (CERVER_EVENT_CLIENT_CONNECTED, cerver, client, connection, socket) :
+		auth_client_event_trigger (CERVER_EVENT_CLIENT_NEW_CONNECTION, cerver, client, connection, socket);
 
 }
 
@@ -425,7 +439,13 @@ static CerverAuthError auth_client_start (
 
 	auth_send_success_packet (cerver, client, connection, created && cerver->use_sessions);
 
-	if (auth_client_events_trigger (cerver, client, connection, socket, created)) {
+	ClientStart start;
+	client_start_begin (&start, cerver, client);
+
+	const bool open = auth_client_events_trigger (cerver, client, connection, socket, created);
+	const bool has = client_start_end (&start, connection, sock_fd);
+
+	if (open && has) {
 		// one that nobody receives from is removed here
 		if (cerver_handler_register_connection (cerver, client, connection)) {
 			// the action of an event could join its client to a lobby
@@ -438,7 +458,7 @@ static CerverAuthError auth_client_start (
 	}
 
 	else {
-		client_remove_closed_connection (cerver, client, connection, socket, sock_fd);
+		if (has) client_remove_closed_connection (cerver, client, connection, socket, sock_fd);
 
 		error = CERVER_AUTH_ERROR_DROPPED;
 	}
