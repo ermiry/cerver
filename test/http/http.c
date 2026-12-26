@@ -730,6 +730,15 @@ int main (void) {
 	// the rate of each client and the max requests at the same time
 	http_tests_limiter ();
 
+	// the lines of the requests in JSON
+	http_tests_log ();
+
+	// the metrics of the application
+	http_tests_metric ();
+
+	// the ranges, the cache and the compressed files of the static paths
+	http_tests_files ();
+
 	// a real cerver with two ports, and routes that are only served in one
 	http_tests_listeners ();
 

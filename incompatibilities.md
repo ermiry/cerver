@@ -3,6 +3,33 @@
 The changes of each version that can break code, binaries or peers built with the version before it, the newest first.
 Unlike `CHANGELOG.md`, which only has the current version, every entry stays here.
 
+## 2.0.4 (from 2.0.3)
+
+- **The entity tag of every file changes once, and it is a strong one.** It was `W/"<size>-<mtime>"` and it is
+  `"<size>-<hash>"`, with its two times in nanoseconds and its inode. A client asks for each file again one time. A
+  change of its permissions or its links also changes it. A file that was modified in the last two seconds has a weak one.
+  Do not compare its text.
+- **The same file has another entity tag in each replica of a service,** because it has another inode there. A client that
+  goes to another replica gets a 200 instead of a 304, and a download starts again instead of being resumed.
+- **A file answers a `Range` with a 206,** or with a 416 when it does not have those bytes. It was a 200 with the whole file.
+  It is so for a `GET` of a static path and for `http_response_send_file ()` with a 200, that also have `Accept-Ranges: bytes`.
+  More than one range, or an `If-Match` or an `If-Unmodified-Since` that cerver does not check, get the whole file. The
+  videos do not change.
+- **`HttpCerver`, `HttpRequest` and `HttpStaticPath` have new fields at their end.** The other fields keep their positions,
+  so an application built with the 2.0.2 or the 2.0.3 that reads them from a pointer of cerver does not need to be built
+  again. One that declares one of them by value, copies it whole or uses its `sizeof` does. One built with the 2.0.1 also
+  needs what the 2.0.2 says of its structures.
+- **A HTTP cerver that was created without memory for its routes does not start:** `cerver_start ()` returns an error, also
+  `http_cerver_routes_compile ()`. `http_cerver_create ()` still returns it. It is the same for a group, or a route of a
+  group, that could not be added.
+- **`libcerver.so` has a `SONAME`,** `libcerver.so`, without a version. An application that was linked with a path needs the
+  library in the paths of the loader when it is built again.
+- **The library exports new functions:** `cerver_log_set_format ()`, `http_cerver_set_trace_context ()`,
+  `http_request_get_trace_id ()`, `http_cerver_metric_*`, `http_metric_*`, `http_static_path_set_cache_control ()` and
+  `http_static_path_set_precompressed ()`. Also some that are only for cerver: `http_cerver_metrics_append ()`,
+  `http_conditional_range_applies ()`, `http_range_parse ()`, `http_request_resolve_trace_id ()` and
+  `http_request_trace_id_parse ()`.
+
 ## 2.0.3 (from 2.0.2)
 
 An application builds without changes, and no structure changes.

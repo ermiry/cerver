@@ -1,6 +1,8 @@
 #include <ctype.h>
+#include <limits.h>
 #include <stdio.h>
 #include <string.h>
+#include <strings.h>
 #include <time.h>
 
 #include <sys/stat.h>
@@ -15,7 +17,17 @@ static const unsigned long long http_etag_hash_offset = 14695981039346656037ull;
 static const unsigned long long http_etag_hash_prime = 1099511628211ull;
 
 #define HTTP_ETAG_DATA_FORMAT				"\"%016llx%s\""
-#define HTTP_ETAG_FILE_FORMAT				"W/\"%llx-%llx\""
+#define HTTP_ETAG_FILE_FORMAT				"%s\"%llx-%016llx\""
+
+// the seconds and the nanoseconds of its two times, and its inode
+#define HTTP_ETAG_FILE_VALUES				5
+
+// a file can change again in the same tick of the clock of its disk, without another time
+#define HTTP_ETAG_FILE_RECENT_SECONDS		2
+
+// they do not have their own header in the request
+static const char http_conditional_if_match[] = { "If-Match" };
+static const char http_conditional_if_unmodified_since[] = { "If-Unmodified-Since" };
 
 static const char http_etag_weak_prefix[] = { "W/" };
 static const size_t http_etag_weak_prefix_length = 2;
@@ -63,6 +75,16 @@ size_t http_etag_from_data (
 
 }
 
+// the times come from the clock of the disk, that can be ahead of this one
+static bool http_etag_file_is_recent (const struct stat *file_status) {
+
+	struct timespec now = { 0, 0 };
+	(void) clock_gettime (CLOCK_REALTIME, &now);
+
+	return (now.tv_sec - file_status->st_mtim.tv_sec) <= HTTP_ETAG_FILE_RECENT_SECONDS;
+
+}
+
 size_t http_etag_from_file (
 	const struct stat *file_status, char *etag
 ) {
@@ -70,10 +92,23 @@ size_t http_etag_from_file (
 	size_t etag_length = 0;
 
 	if (file_status && etag) {
+		// together they do not fit in the size that the applications were built with
+		const unsigned long long values[HTTP_ETAG_FILE_VALUES] = {
+			(unsigned long long) file_status->st_mtim.tv_sec,
+			(unsigned long long) file_status->st_mtim.tv_nsec,
+			(unsigned long long) file_status->st_ctim.tv_sec,
+			(unsigned long long) file_status->st_ctim.tv_nsec,
+			(unsigned long long) file_status->st_ino
+		};
+
+		unsigned char version[HTTP_ETAG_FILE_VALUES * sizeof (unsigned long long)] = { 0 };
+		(void) memcpy (version, values, sizeof (version));
+
 		etag_length = http_etag_written (snprintf (
 			etag, HTTP_ETAG_SIZE, HTTP_ETAG_FILE_FORMAT,
+			http_etag_file_is_recent (file_status) ? http_etag_weak_prefix : "",
 			(unsigned long long) file_status->st_size,
-			(unsigned long long) file_status->st_mtime
+			http_etag_hash (version, sizeof (version))
 		));
 	}
 
@@ -211,3 +246,129 @@ bool http_conditional_not_modified (
 	return not_modified;
 
 }
+
+bool http_conditional_range_applies (
+	const HttpRequest *request,
+	const char *etag, const size_t etag_length
+) {
+
+	bool applies = false;
+
+	// If-Match and If-Unmodified-Since are not checked, so their request gets the whole file and never a part of another
+	if (
+		request && request->headers[HTTP_HEADER_RANGE]
+		&& !http_request_custom_header_find (request, http_conditional_if_match)
+		&& !http_request_custom_header_find (request, http_conditional_if_unmodified_since)
+	) {
+		const String *if_range = request->headers[HTTP_HEADER_IF_RANGE];
+
+		// the strong comparison: a date and a weak entity tag never match
+		applies = !if_range || (
+			etag_length && (*etag == http_etag_quote)
+			&& (if_range->len == etag_length) && !memcmp (if_range->str, etag, etag_length)
+		);
+	}
+
+	return applies;
+
+}
+
+#pragma region range
+
+static const char http_range_unit[] = { "bytes=" };
+static const size_t http_range_unit_length = 6;
+
+static const char http_range_separator = '-';
+
+#define HTTP_RANGE_BASE						10
+
+// moves current after the digits, a number that does not fit is the biggest one
+// returns false without digits
+static bool http_range_number (
+	const char **current, const char *end, unsigned long long *number
+) {
+
+	const char *first = *current;
+
+	*number = 0;
+	while ((*current < end) && isdigit ((unsigned char) **current)) {
+		const unsigned long long digit = (unsigned long long) (**current - '0');
+
+		*number = (*number > ((ULLONG_MAX - digit) / HTTP_RANGE_BASE)) ?
+			ULLONG_MAX : (*number * HTTP_RANGE_BASE) + digit;
+
+		*current += 1;
+	}
+
+	return *current > first;
+
+}
+
+// "first-last", "first-" and "-suffix", the last one is never after the end of the file
+static HttpRangeResult http_range_resolve (
+	HttpRange *range,
+	const bool has_first, const unsigned long long first,
+	const bool has_last, const unsigned long long last
+) {
+
+	HttpRangeResult result = HTTP_RANGE_RESULT_UNSATISFIABLE;
+
+	const unsigned long long size = (unsigned long long) range->file_size;
+
+	if (!has_first) {
+		// an empty file has no range for its last bytes, but it is sent
+		if (last && !size) result = HTTP_RANGE_RESULT_NONE;
+
+		else if (last) {
+			range->length = (size_t) ((last < size) ? last : size);
+			range->start = (off_t) (size - range->length);
+			result = HTTP_RANGE_RESULT_PARTIAL;
+		}
+	}
+
+	else if (has_last && (first > last)) result = HTTP_RANGE_RESULT_NONE;
+
+	else if (first < size) {
+		const unsigned long long end = (has_last && (last < size)) ? last : size - 1;
+		range->start = (off_t) first;
+		range->length = (size_t) (end - first + 1);
+		result = HTTP_RANGE_RESULT_PARTIAL;
+	}
+
+	return result;
+
+}
+
+HttpRangeResult http_range_parse (
+	const char *value, const size_t length, const off_t file_size, HttpRange *range
+) {
+
+	HttpRangeResult result = HTTP_RANGE_RESULT_NONE;
+
+	range->start = 0;
+	range->length = 0;
+	range->file_size = file_size;
+
+	if (value && (length > http_range_unit_length) && !strncasecmp (value, http_range_unit, http_range_unit_length)) {
+		const char *current = value + http_range_unit_length;
+		const char *end = value + length;
+
+		unsigned long long first = 0;
+		unsigned long long last = 0;
+
+		const bool has_first = http_range_number (&current, end, &first);
+		const bool has_separator = (current < end) && (*current == http_range_separator);
+		if (has_separator) current += 1;
+		const bool has_last = http_range_number (&current, end, &last);
+
+		// anything else, like another range, asks for the whole file
+		if (has_separator && (has_first || has_last) && (current == end)) {
+			result = http_range_resolve (range, has_first, first, has_last, last);
+		}
+	}
+
+	return result;
+
+}
+
+#pragma endregion

@@ -36,6 +36,7 @@
 #include "cerver/http/core/http.h"
 #include "cerver/http/core/health.h"
 #include "cerver/http/core/internal.h"
+#include "cerver/http/core/metric.h"
 #include "cerver/http/core/recycle.h"
 #include "cerver/http/core/settings.h"
 #include "cerver/http/headers/header.h"
@@ -224,6 +225,10 @@ HttpCerver *http_cerver_new (void) {
 		http_cerver->limiter = NULL;
 
 		http_cerver->health = NULL;
+
+		http_cerver->trace_context = HTTP_CERVER_DEFAULT_TRACE_CONTEXT;
+
+		http_cerver->metrics = NULL;
 	}
 
 	return http_cerver;
@@ -276,6 +281,8 @@ void http_cerver_delete (void *http_cerver_ptr) {
 
 		dlist_delete (http_cerver->limiters);
 
+		dlist_delete (http_cerver->metrics);
+
 		thread_mutex_delete (http_cerver->admin_mutex);
 
 		thread_mutex_delete (http_cerver->mutex);
@@ -318,6 +325,8 @@ HttpCerver *http_cerver_create (Cerver *cerver) {
 		http_cerver->admin_workers = dlist_init (NULL, NULL);
 
 		http_cerver->limiters = dlist_init (http_limiter_delete, NULL);
+
+		http_cerver->metrics = dlist_init (http_metric_delete, NULL);
 
 		http_cerver->admin_mutex = thread_mutex_new ();
 
@@ -699,7 +708,7 @@ void http_cerver_init_admin_routes (
 			);
 		}
 
-		else if (dlist_size (http_cerver->tree->groups)) {
+		else if (http_tree_is_complete (http_cerver->tree) && dlist_size (http_cerver->tree->groups)) {
 			(void) http_cerver_admin_group_init (
 				http_cerver,
 				(HttpGroup *) dlist_start (http_cerver->tree->groups)->data

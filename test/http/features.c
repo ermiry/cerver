@@ -806,7 +806,7 @@ static void test_features_static_files (void) {
 	features_get ("/index.html", NULL, &response);
 	features_expect_status (&response, "HTTP/1.1 200");
 	test_check_ptr (features_header (&response, "ETag", etag));
-	test_check (!strncmp (etag, "W/\"", 3), "the entity tag of a file is a weak one");
+	test_check (etag[0] == '"', "the entity tag of a file is a strong one");
 	test_check_ptr (features_header (&response, "Last-Modified", last_modified));
 	features_expect_header (&response, "Date", NULL);
 	test_check_unsigned_eq (response.body_length, features_content_length (&response), NULL);

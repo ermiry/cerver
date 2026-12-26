@@ -1,0 +1,580 @@
+#include <stdbool.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+
+#include <arpa/inet.h>
+#include <dirent.h>
+#include <netinet/in.h>
+#include <pthread.h>
+#include <sys/socket.h>
+#include <sys/time.h>
+#include <unistd.h>
+
+#include <cerver/core/cerver.h>
+#include <cerver/core/end.h>
+#include <cerver/core/start.h>
+#include <cerver/network/network.h>
+#include <cerver/threads/thpool.h>
+
+#include <cerver/http/core/handler.h>
+#include <cerver/http/core/http.h>
+#include <cerver/http/core/public.h>
+#include <cerver/http/core/routes.h>
+#include <cerver/http/core/settings.h>
+#include <cerver/http/json/internal.h>
+#include <cerver/http/json/json.h>
+#include <cerver/http/json/value.h>
+#include <cerver/http/requests/request.h>
+#include <cerver/http/responses/response.h>
+#include <cerver/http/routes/tree.h>
+#include <cerver/http/security/proxy.h>
+
+#include <cerver/utils/log.h>
+
+#include "../test.h"
+#include "http.h"
+
+// the lines of the requests in JSON, and the ids that the messages of a handler have
+
+#define LOG_TEST_PORT_BASE				((1 << 13) + (3 << 10) + (1 << 9))
+#define LOG_TEST_ADDRESS				"127.0.0.1"
+
+#define LOG_TEST_PATH					"/tmp/cerver-test-http-log"
+#define LOG_TEST_FILE_SIZE				512
+#define LOG_TEST_CONTENTS_SIZE			(1 << 16)
+
+#define LOG_TEST_REQUEST_SIZE			(1 << 11)
+#define LOG_TEST_RESPONSE_SIZE			(1 << 12)
+
+#define LOG_TEST_CONNECT_RETRIES		(1 << 8)
+// 2^22 ns
+#define LOG_TEST_INTERVAL				4194304L
+#define LOG_TEST_RECEIVE_TIMEOUT		16
+#define LOG_TEST_JOIN_TIMEOUT			32
+
+#define LOG_TEST_TRACE_ID				"4bf92f3577b34da6a3ce929d0e0e4736"
+#define LOG_TEST_PARENT_ID				"00f067aa0ba902b7"
+#define LOG_TEST_TRACEPARENT			"00-" LOG_TEST_TRACE_ID "-" LOG_TEST_PARENT_ID "-01"
+
+static unsigned int log_test_port = LOG_TEST_PORT_BASE;
+
+#pragma region clock
+
+#ifdef __cplusplus
+#define LOG_TEST_NO_THROW				noexcept (true)
+#else
+#define LOG_TEST_NO_THROW
+#endif
+
+// the seconds that the clock goes back, read and written atomically
+static int log_test_clock_back = 0;
+
+// the library also uses this one
+int gettimeofday (struct timeval *__restrict now, void *__restrict zone) LOG_TEST_NO_THROW {
+
+	(void) zone;
+
+	struct timespec time = { 0, 0 };
+	const int result = clock_gettime (CLOCK_REALTIME, &time);
+
+	now->tv_sec = time.tv_sec - __atomic_load_n (&log_test_clock_back, __ATOMIC_ACQUIRE);
+	now->tv_usec = (suseconds_t) (time.tv_nsec / 1000);
+
+	return result;
+
+}
+
+#pragma endregion
+
+#pragma region traceparent
+
+typedef struct LogTestTraceparent {
+
+	const char *value;
+	bool valid;
+
+} LogTestTraceparent;
+
+static const LogTestTraceparent log_test_traceparents[] = {
+	{ LOG_TEST_TRACEPARENT, true },
+	{ "00-" LOG_TEST_TRACE_ID "-" LOG_TEST_PARENT_ID "-00", true },
+
+	// a version that does not exist yet
+	{ "cc-" LOG_TEST_TRACE_ID "-" LOG_TEST_PARENT_ID "-01", true },
+	{ "cc-" LOG_TEST_TRACE_ID "-" LOG_TEST_PARENT_ID "-01-what-the-future-will-be-like", true },
+	{ "cc-" LOG_TEST_TRACE_ID "-" LOG_TEST_PARENT_ID "-01.what", false },
+	{ "ff-" LOG_TEST_TRACE_ID "-" LOG_TEST_PARENT_ID "-01", false },
+
+	{ LOG_TEST_TRACEPARENT "-extra", false },
+	{ LOG_TEST_TRACEPARENT "0", false },
+	{ "00-" LOG_TEST_TRACE_ID "-" LOG_TEST_PARENT_ID "-0", false },
+	{ "00-" LOG_TEST_TRACE_ID "-" LOG_TEST_PARENT_ID, false },
+	{ "00-00000000000000000000000000000000-" LOG_TEST_PARENT_ID "-01", false },
+	{ "00-" LOG_TEST_TRACE_ID "-0000000000000000-01", false },
+	{ "00-4BF92F3577B34DA6A3CE929D0E0E4736-" LOG_TEST_PARENT_ID "-01", false },
+	{ "00-4bf92f3577b34da6a3ce929d0e0e473g-" LOG_TEST_PARENT_ID "-01", false },
+	{ "00-" LOG_TEST_TRACE_ID "-00f067aa0ba902bz-01", false },
+	{ "00-" LOG_TEST_TRACE_ID "-" LOG_TEST_PARENT_ID "-zz", false },
+	{ "0z-" LOG_TEST_TRACE_ID "-" LOG_TEST_PARENT_ID "-01", false },
+	{ "00_" LOG_TEST_TRACE_ID "-" LOG_TEST_PARENT_ID "-01", false },
+	{ "00-" LOG_TEST_TRACE_ID "_" LOG_TEST_PARENT_ID "-01", false },
+	{ "00-" LOG_TEST_TRACE_ID "-" LOG_TEST_PARENT_ID "_01", false },
+	{ "", false }
+};
+
+static void test_log_traceparent (void) {
+
+	for (size_t i = 0; i < (sizeof (log_test_traceparents) / sizeof (LogTestTraceparent)); i++) {
+		const LogTestTraceparent *test = &log_test_traceparents[i];
+
+		char trace_id[HTTP_REQUEST_TRACE_ID_SIZE] = { "x" };
+		const bool valid = http_request_trace_id_parse (test->value, strlen (test->value), trace_id);
+		if (valid != test->valid) (void) fprintf (stderr, "traceparent: %s\n", test->value);
+		test_check_bool_eq (valid, test->valid, NULL);
+		test_check_str_eq (trace_id, test->valid ? LOG_TEST_TRACE_ID : "", NULL);
+	}
+
+	char trace_id[HTTP_REQUEST_TRACE_ID_SIZE] = { "x" };
+	test_check_false (http_request_trace_id_parse (NULL, 0, trace_id));
+	test_check_str_eq (trace_id, "", NULL);
+
+	test_check_null_ptr (http_request_get_trace_id (NULL));
+
+	http_cerver_set_trace_context (NULL, true);
+
+}
+
+#pragma endregion
+
+#pragma region cerver
+
+static void log_test_handler (
+	const HttpReceive *http_receive, const HttpRequest *request
+) {
+
+	const char *trace_id = http_request_get_trace_id (request);
+
+	cerver_log_error ("the handler failed - trace %s", trace_id ? trace_id : "none");
+
+	(void) http_response_send (oki_doki, http_receive);
+
+}
+
+static void log_test_clock_handler (
+	const HttpReceive *http_receive, const HttpRequest *request
+) {
+
+	(void) request;
+
+	__atomic_store_n (&log_test_clock_back, 1, __ATOMIC_RELEASE);
+
+	(void) http_response_send (oki_doki, http_receive);
+
+}
+
+static bool log_test_outside_done = false;
+
+// a job that is not a request, in the thread that handled the last one
+static void log_test_outside (void *data) {
+
+	(void) data;
+
+	cerver_log_warning ("outside of a request");
+
+	__atomic_store_n (&log_test_outside_done, true, __ATOMIC_RELEASE);
+
+}
+
+static void log_test_run_outside (Cerver *cerver) {
+
+	const struct timespec interval = { 0, LOG_TEST_INTERVAL };
+
+	__atomic_store_n (&log_test_outside_done, false, __ATOMIC_RELEASE);
+	test_check_int_eq (thpool_add_work (cerver->thpool, log_test_outside, NULL), 0, NULL);
+	while (!__atomic_load_n (&log_test_outside_done, __ATOMIC_ACQUIRE)) (void) nanosleep (&interval, NULL);
+
+}
+
+static unsigned int log_test_authentication (const HttpReceive *http_receive, const HttpRequest *request) {
+
+	(void) http_receive;
+	(void) request;
+
+	cerver_log_warning ("rejected by its authentication");
+
+	return 1;
+
+}
+
+static void *log_test_thread (void *cerver_ptr) {
+
+	(void) cerver_start ((Cerver *) cerver_ptr);
+
+	return NULL;
+
+}
+
+static int log_test_connect (const u16 port) {
+
+	const struct timespec interval = { 0, LOG_TEST_INTERVAL };
+
+	int fd = -1;
+	for (unsigned int i = 0; (i < LOG_TEST_CONNECT_RETRIES) && (fd < 0); i++) {
+		fd = socket (AF_INET, SOCK_STREAM, 0);
+
+		struct sockaddr_in address;
+		(void) memset (&address, 0, sizeof (struct sockaddr_in));
+		address.sin_family = AF_INET;
+		address.sin_port = htons (port);
+		(void) inet_pton (AF_INET, LOG_TEST_ADDRESS, &address.sin_addr);
+
+		if (connect (fd, (const struct sockaddr *) &address, sizeof (struct sockaddr_in))) {
+			(void) close (fd);
+			fd = -1;
+			(void) nanosleep (&interval, NULL);
+		}
+	}
+
+	test_check (fd > -1, "failed to connect to the log cerver");
+	(void) sock_set_timeout (fd, LOG_TEST_RECEIVE_TIMEOUT);
+
+	return fd;
+
+}
+
+static void log_test_request (const u16 port, const char *request) {
+
+	const int fd = log_test_connect (port);
+	test_check (send (fd, request, strlen (request), MSG_NOSIGNAL) == (ssize_t) strlen (request), "send () failed");
+
+	// until the cerver closes the connection
+	char response[LOG_TEST_RESPONSE_SIZE];
+	while (recv (fd, response, LOG_TEST_RESPONSE_SIZE, 0) > 0);
+
+	(void) close (fd);
+
+}
+
+static void log_test_read_file (char *contents) {
+
+	DIR *directory = opendir (LOG_TEST_PATH);
+	test_check_ptr (directory);
+
+	const struct dirent *entry = NULL;
+	while ((entry = readdir (directory))) {
+		if (entry->d_name[0] != '.') {
+			char filename[LOG_TEST_FILE_SIZE] = { 0 };
+			(void) snprintf (filename, LOG_TEST_FILE_SIZE, "%s/%s", LOG_TEST_PATH, entry->d_name);
+
+			FILE *file = fopen (filename, "r");
+			test_check_ptr (file);
+			const size_t length = fread (contents, sizeof (char), LOG_TEST_CONTENTS_SIZE - 1, file);
+			contents[length] = '\0';
+			(void) fclose (file);
+
+			(void) unlink (filename);
+		}
+	}
+
+	(void) closedir (directory);
+	(void) rmdir (LOG_TEST_PATH);
+
+}
+
+// one thread handles every request, and then a job that is not one
+static void log_test_run (
+	const char *const *requests, const size_t n_requests, const bool identify, char *contents
+) {
+
+	const u16 port = (u16) log_test_port++;
+	Cerver *cerver = cerver_create_web ("log-test", port, CERVER_DEFAULT_CONNECTION_QUEUE);
+	test_check_ptr (cerver);
+
+	cerver_set_handler_type (cerver, CERVER_HANDLER_TYPE_THREADS);
+	cerver_set_reusable_address_flags (cerver, true);
+	cerver_set_thpool_n_threads (cerver, 1);
+
+	HttpCerver *http_cerver = (HttpCerver *) cerver->cerver_data;
+	http_cerver_set_not_found_handler (http_cerver);
+	http_cerver_set_trusted_proxies (http_cerver, HTTP_TRUSTED_PROXIES_ALL);
+	http_cerver_set_request_id (http_cerver, identify);
+	http_cerver_set_trace_context (http_cerver, identify);
+	(void) http_cerver_static_path_add (http_cerver, "./test/web/public");
+
+	HttpGroup *api = http_cerver_group_create (http_cerver, "api");
+	test_check_ptr (http_group_get (api, "items/:id", log_test_handler));
+	test_check_ptr (http_group_get (api, "clock", log_test_clock_handler));
+	HttpEndpoint *private_endpoint = http_group_get (api, "private", log_test_handler);
+	http_endpoint_set_auth (private_endpoint, HTTP_ROUTE_AUTH_TYPE_CUSTOM);
+	http_endpoint_set_authentication_handler (private_endpoint, log_test_authentication);
+
+	// the log is changed while no cerver runs
+	cerver_log_end ();
+	cerver_log_set_output_type (LOG_OUTPUT_TYPE_FILE);
+	test_check_unsigned_eq (cerver_log_set_path (LOG_TEST_PATH), 0, NULL);
+	cerver_log_set_format (LOG_FORMAT_JSON);
+	cerver_log_init ();
+
+	pthread_t thread;
+	test_check_int_eq (pthread_create (&thread, NULL, log_test_thread, cerver), 0, NULL);
+
+	for (size_t i = 0; i < n_requests; i++) log_test_request (port, requests[i]);
+
+	log_test_run_outside (cerver);
+
+	test_check_unsigned_eq (cerver_shutdown (cerver), 0, NULL);
+
+	struct timespec deadline;
+	(void) clock_gettime (CLOCK_REALTIME, &deadline);
+	deadline.tv_sec += LOG_TEST_JOIN_TIMEOUT;
+	test_check_int_eq (pthread_timedjoin_np (thread, NULL, &deadline), 0, NULL);
+	test_check_unsigned_eq (cerver_teardown (cerver), 0, NULL);
+
+	cerver_log_end ();
+	cerver_log_set_format (LOG_FORMAT_TEXT);
+	cerver_log_set_output_type (LOG_OUTPUT_TYPE_STD);
+	cerver_log_init ();
+
+	log_test_read_file (contents);
+
+}
+
+// every line must be valid, returns the next one with the field, NULL without another one
+static json_t *log_test_next (const char **contents, const char *name, const char *value) {
+
+	json_t *found = NULL;
+	while (!found && **contents) {
+		const char *end = strchr (*contents, '\n');
+		test_check_ptr (end);
+
+		json_error_t error;
+		json_t *line = json_loadb (*contents, (size_t) (end - *contents), JSON_REJECT_DUPLICATES, &error);
+		if (!line) (void) fprintf (stderr, "%s: %.*s\n", error.text, (int) (end - *contents), *contents);
+		test_check_ptr (line);
+		*contents = end + 1;
+
+		const char *current = json_string_value (json_object_get (line, name));
+		if (current && !strncmp (current, value, strlen (value))) found = line;
+		else json_decref (line);
+	}
+
+	return found;
+
+}
+
+static void log_test_check_field (json_t *line, const char *name, const char *expected) {
+
+	const char *value = json_string_value (json_object_get (line, name));
+	if ((!value != !expected) || (value && strcmp (value, expected))) {
+		(void) fprintf (stderr, "%s: expected %s - found %s\n", name, expected ? expected : "none", value ? value : "none");
+	}
+
+	if (expected) {
+		test_check_ptr (value);
+		test_check_str_eq (value, expected, NULL);
+	}
+
+	else test_check_null_ptr (value);
+
+}
+
+typedef struct LogTestAccess {
+
+	const char *method;
+	const char *route;
+	unsigned int status;
+	const char *outcome;
+	const char *reason;
+	const char *request_id;
+	const char *trace_id;
+
+} LogTestAccess;
+
+static void log_test_check_access (const char **contents, const LogTestAccess *expected) {
+
+	json_t *line = log_test_next (contents, "type", "access");
+	test_check_ptr (line);
+
+	log_test_check_field (line, "level", "info");
+	log_test_check_field (line, "source", "http");
+	log_test_check_field (line, "method", expected->method);
+	log_test_check_field (line, "route", expected->route);
+	log_test_check_field (line, "outcome", expected->outcome);
+	log_test_check_field (line, "reason", expected->reason);
+	log_test_check_field (line, "request_id", expected->request_id);
+	log_test_check_field (line, "trace_id", expected->trace_id);
+	log_test_check_field (line, "message", NULL);
+
+	test_check_unsigned_eq (
+		(unsigned int) json_integer_value (json_object_get (line, "status")), expected->status, NULL
+	);
+
+	test_check_true (json_is_integer (json_object_get (line, "received")));
+	test_check_true (json_is_integer (json_object_get (line, "sent")));
+	test_check_true (json_is_real (json_object_get (line, "duration")));
+
+	json_decref (line);
+
+}
+
+#pragma endregion
+
+static const char *const log_test_requests[] = {
+	// the message of the handler has the ids of its request, and the route is its pattern
+	"GET /api/items/42?token=secret HTTP/1.1\r\nHost: a\r\nX-Request-Id: one\r\ntraceparent: " LOG_TEST_TRACEPARENT "\r\n\r\n",
+
+	// a rejected request, its message also has them
+	"GET /api/private?token=secret HTTP/1.1\r\nHost: a\r\nX-Request-Id: two\r\nX-Forwarded-For: 10.0.0.9\r\n\r\n",
+
+	// a traceparent that is repeated, and one that is not valid
+	"GET /api/items/1 HTTP/1.1\r\nHost: a\r\nX-Request-Id: three\r\ntraceparent: " LOG_TEST_TRACEPARENT
+		"\r\nTraceparent: " LOG_TEST_TRACEPARENT "\r\n\r\n",
+	"GET /api/items/1 HTTP/1.1\r\nHost: a\r\nX-Request-Id: four\r\ntraceparent: 00-1-2-3\r\n\r\n",
+
+	// a request without a route, with what a url can not have in JSON
+	"GET /missing/\"a\\b\"?token=secret HTTP/1.1\r\nHost: a\r\nX-Request-Id: five\r\n\r\n",
+
+	// a file
+	"GET /index.html?token=secret HTTP/1.1\r\nHost: a\r\nX-Request-Id: six\r\n\r\n",
+
+	// it is not HTTP, its line can not have the ids of the previous one
+	"NOT HTTP\r\n\r\n"
+};
+
+static void test_log_requests (void) {
+
+	char *buffer = (char *) calloc (LOG_TEST_CONTENTS_SIZE, sizeof (char));
+	test_check_ptr (buffer);
+
+	log_test_run (log_test_requests, sizeof (log_test_requests) / sizeof (const char *), true, buffer);
+
+	test_check_null_ptr (strstr (buffer, "secret"));
+
+	const char *contents = buffer;
+
+	json_t *message = log_test_next (&contents, "message", "the handler failed");
+	test_check_ptr (message);
+	log_test_check_field (message, "message", "the handler failed - trace " LOG_TEST_TRACE_ID);
+	log_test_check_field (message, "level", "error");
+	log_test_check_field (message, "request_id", "one");
+	log_test_check_field (message, "trace_id", LOG_TEST_TRACE_ID);
+	json_decref (message);
+
+	const LogTestAccess completed = { "GET", "/api/items/:id", 200, NULL, NULL, "one", LOG_TEST_TRACE_ID };
+	log_test_check_access (&contents, &completed);
+
+	message = log_test_next (&contents, "message", "rejected by");
+	test_check_ptr (message);
+	log_test_check_field (message, "request_id", "two");
+	log_test_check_field (message, "trace_id", NULL);
+	json_decref (message);
+
+	const char *rejected_line = contents;
+	json_t *proxied = log_test_next (&rejected_line, "type", "access");
+	log_test_check_field (proxied, "client", "10.0.0.9");
+	log_test_check_field (proxied, "peer", LOG_TEST_ADDRESS);
+	json_decref (proxied);
+
+	const LogTestAccess rejected = { "GET", "/api/private", 401, "rejected", "rejected", "two", NULL };
+	log_test_check_access (&contents, &rejected);
+
+	const LogTestAccess repeated = { "GET", "/api/items/:id", 200, NULL, NULL, "three", NULL };
+	log_test_check_access (&contents, &repeated);
+
+	const LogTestAccess invalid = { "GET", "/api/items/:id", 200, NULL, NULL, "four", NULL };
+	log_test_check_access (&contents, &invalid);
+
+	const LogTestAccess unhandled = { "GET", "/missing/\"a\\b\"", 404, "unhandled", NULL, "five", NULL };
+	log_test_check_access (&contents, &unhandled);
+
+	const LogTestAccess file = { "GET", "/index.html", 200, NULL, NULL, "six", NULL };
+	log_test_check_access (&contents, &file);
+
+	const char *incomplete_line = contents;
+	json_t *incomplete = log_test_next (&incomplete_line, "type", "access");
+	test_check_ptr (incomplete);
+	log_test_check_field (incomplete, "stage", "request_line");
+	test_check_ptr (json_string_value (json_object_get (incomplete, "parser")));
+	json_decref (incomplete);
+
+	const LogTestAccess bad = { NULL, NULL, 400, "incomplete", "parser_error", NULL, NULL };
+	log_test_check_access (&contents, &bad);
+
+	test_check_null_ptr (log_test_next (&contents, "type", "access"));
+
+	free (buffer);
+
+}
+
+// without the settings of the ids, nothing has them
+static void test_log_requests_without_ids (void) {
+
+	char *buffer = (char *) calloc (LOG_TEST_CONTENTS_SIZE, sizeof (char));
+	test_check_ptr (buffer);
+
+	log_test_run (log_test_requests, 1, false, buffer);
+
+	test_check_ptr (strstr (buffer, "the handler failed - trace none"));
+	test_check_null_ptr (strstr (buffer, "request_id"));
+	test_check_null_ptr (strstr (buffer, "trace_id"));
+
+	free (buffer);
+
+}
+
+// the ids of a request are not in the lines that its thread writes after it
+static void test_log_outside (void) {
+
+	char *buffer = (char *) calloc (LOG_TEST_CONTENTS_SIZE, sizeof (char));
+	test_check_ptr (buffer);
+
+	log_test_run (log_test_requests, 1, true, buffer);
+
+	const char *contents = buffer;
+	json_t *line = log_test_next (&contents, "message", "outside of a request");
+	test_check_ptr (line);
+	log_test_check_field (line, "request_id", NULL);
+	log_test_check_field (line, "trace_id", NULL);
+	json_decref (line);
+
+	free (buffer);
+
+}
+
+// a request that ends before it started, its line is still valid
+static void test_log_clock (void) {
+
+	static const char *const requests[] = { "GET /api/clock HTTP/1.1\r\nHost: a\r\n\r\n" };
+
+	char *buffer = (char *) calloc (LOG_TEST_CONTENTS_SIZE, sizeof (char));
+	test_check_ptr (buffer);
+
+	log_test_run (requests, 1, true, buffer);
+	test_check_int_eq (__atomic_exchange_n (&log_test_clock_back, 0, __ATOMIC_ACQ_REL), 1, NULL);
+
+	const char *contents = buffer;
+	json_t *line = log_test_next (&contents, "type", "access");
+	test_check_ptr (line);
+	const double duration = json_real_value (json_object_get (line, "duration"));
+	test_check ((duration >= 0) && (duration <= 0), "a negative duration must be a zero");
+	json_decref (line);
+
+	free (buffer);
+
+}
+
+void http_tests_log (void) {
+
+	(void) printf ("Testing HTTP log...\n");
+
+	test_log_traceparent ();
+	test_log_requests ();
+	test_log_requests_without_ids ();
+	test_log_outside ();
+	test_log_clock ();
+
+	(void) printf ("Done!\n");
+
+}

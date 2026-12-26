@@ -42,7 +42,7 @@ struct _HttpCerver;
  *
  * They have its version and its uptime, the responses by status code, the limited, aborted and vanished
  * requests, the threads of its pool and, for every endpoint, its requests, its bytes and the histogram of its
- * process times.
+ * process times. The metrics of the application go after them, see http_cerver_metric_counter ().
  *
  * @param[in] http_cerver the HttpCerver
  * @return a new string that must be deleted with str_delete (), empty if its memory could not be reserved; NULL for

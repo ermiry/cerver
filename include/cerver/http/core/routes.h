@@ -186,7 +186,7 @@ CERVER_EXPORT size_t http_cerver_routes_errors_count (
  *
  * @param[in,out] http_cerver the HttpCerver
  * @retval 0 the routes were compiled
- * @retval 1 a NULL HttpCerver or a registration error
+ * @retval 1 a NULL HttpCerver, a registration error or a cerver that was created without memory for its routes
  */
 CERVER_EXPORT u8 http_cerver_routes_compile (
 	HttpCerver *http_cerver

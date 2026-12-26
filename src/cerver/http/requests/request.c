@@ -146,6 +146,8 @@ static void http_request_init (HttpRequest *http_request) {
 
 		http_request->arena = NULL;
 		http_request->own_arena = NULL;
+
+		http_request->trace_id[0] = '\0';
 	}
 
 }
@@ -375,6 +377,113 @@ void http_request_resolve_id (HttpRequest *http_request) {
 
 	else if (http_request_id_generate (http_request->id)) {
 		http_request->id[0] = '\0';
+	}
+
+}
+
+static const char http_request_traceparent[] = { "traceparent" };
+
+// "00-<32 digits>-<16 digits>-<2 digits>"
+#define HTTP_REQUEST_TRACEPARENT_LENGTH			55
+#define HTTP_REQUEST_TRACEPARENT_TRACE_ID		3
+#define HTTP_REQUEST_TRACEPARENT_PARENT_ID		36
+#define HTTP_REQUEST_TRACEPARENT_FLAGS			53
+
+#define HTTP_REQUEST_TRACEPARENT_VERSION_LENGTH		2
+#define HTTP_REQUEST_TRACEPARENT_PARENT_ID_LENGTH	16
+#define HTTP_REQUEST_TRACEPARENT_FLAGS_LENGTH		2
+
+static const char http_request_traceparent_separator = '-';
+static const char http_request_traceparent_version[] = { "00" };
+static const char http_request_traceparent_forbidden_version[] = { "ff" };
+
+const char *http_request_get_trace_id (
+	const HttpRequest *http_request
+) {
+
+	return (http_request && http_request->trace_id[0]) ? http_request->trace_id : NULL;
+
+}
+
+static bool http_request_trace_is_hex (const char *value, const size_t length) {
+
+	bool is_hex = true;
+	for (size_t i = 0; is_hex && (i < length); i++) {
+		is_hex = value[i] && strchr (http_request_id_hex_digits, value[i]);
+	}
+
+	return is_hex;
+
+}
+
+static bool http_request_trace_is_zero (const char *value, const size_t length) {
+
+	bool is_zero = true;
+	for (size_t i = 0; is_zero && (i < length); i++) is_zero = (value[i] == '0');
+
+	return is_zero;
+
+}
+
+static bool http_request_traceparent_has_separators (const char *value) {
+
+	return (value[HTTP_REQUEST_TRACEPARENT_TRACE_ID - 1] == http_request_traceparent_separator)
+		&& (value[HTTP_REQUEST_TRACEPARENT_PARENT_ID - 1] == http_request_traceparent_separator)
+		&& (value[HTTP_REQUEST_TRACEPARENT_FLAGS - 1] == http_request_traceparent_separator);
+
+}
+
+// only a version after the 00 can have something else, after another separator
+static bool http_request_traceparent_ends (const char *value, const size_t length) {
+
+	return (length == HTTP_REQUEST_TRACEPARENT_LENGTH)
+		|| (
+			strncmp (value, http_request_traceparent_version, HTTP_REQUEST_TRACEPARENT_VERSION_LENGTH)
+			&& (value[HTTP_REQUEST_TRACEPARENT_LENGTH] == http_request_traceparent_separator)
+		);
+
+}
+
+bool http_request_trace_id_parse (
+	const char *value, const size_t length, char *trace_id
+) {
+
+	const bool valid = value && (length >= HTTP_REQUEST_TRACEPARENT_LENGTH)
+		&& http_request_traceparent_has_separators (value)
+		&& http_request_traceparent_ends (value, length)
+		&& http_request_trace_is_hex (value, HTTP_REQUEST_TRACEPARENT_VERSION_LENGTH)
+		&& strncmp (value, http_request_traceparent_forbidden_version, HTTP_REQUEST_TRACEPARENT_VERSION_LENGTH)
+		&& http_request_trace_is_hex (value + HTTP_REQUEST_TRACEPARENT_TRACE_ID, HTTP_REQUEST_TRACE_ID_LENGTH)
+		&& !http_request_trace_is_zero (value + HTTP_REQUEST_TRACEPARENT_TRACE_ID, HTTP_REQUEST_TRACE_ID_LENGTH)
+		&& http_request_trace_is_hex (value + HTTP_REQUEST_TRACEPARENT_PARENT_ID, HTTP_REQUEST_TRACEPARENT_PARENT_ID_LENGTH)
+		&& !http_request_trace_is_zero (value + HTTP_REQUEST_TRACEPARENT_PARENT_ID, HTTP_REQUEST_TRACEPARENT_PARENT_ID_LENGTH)
+		&& http_request_trace_is_hex (value + HTTP_REQUEST_TRACEPARENT_FLAGS, HTTP_REQUEST_TRACEPARENT_FLAGS_LENGTH);
+
+	const size_t trace_id_length = valid ? HTTP_REQUEST_TRACE_ID_LENGTH : 0;
+	if (valid) (void) memcpy (trace_id, value + HTTP_REQUEST_TRACEPARENT_TRACE_ID, trace_id_length);
+	trace_id[trace_id_length] = '\0';
+
+	return valid;
+
+}
+
+void http_request_resolve_trace_id (HttpRequest *http_request) {
+
+	const String *traceparent = NULL;
+	unsigned int found = 0;
+
+	for (
+		const HttpCustomHeader *custom_header = http_request->custom_headers;
+		custom_header; custom_header = custom_header->next
+	) {
+		if (!strcasecmp (custom_header->header->str, http_request_traceparent)) {
+			traceparent = custom_header->value;
+			found += 1;
+		}
+	}
+
+	if ((found == 1) && traceparent) {
+		(void) http_request_trace_id_parse (traceparent->str, traceparent->len, http_request->trace_id);
 	}
 
 }
