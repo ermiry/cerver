@@ -7,26 +7,32 @@ PASSED = {"OK", "NON-STRICT", "INFORMATIONAL"}
 # the cases after a connection that failed are not in it
 CASES = 517
 
-def check (path):
-
-	with open (path) as index_file:
-		index = json.load (index_file)
+# a report can be in many indexes, one of each run of wstest: their paths are joined with commas,
+# and every case must be in one of them, only once
+def check (paths):
 
 	failures = []
-	cases = 0
-	for agent, results in index.items ():
-		for case, result in results.items ():
-			cases += 1
-			behavior = result.get ("behavior")
-			close = result.get ("behaviorClose")
-			if (behavior not in PASSED) or (close not in PASSED):
-				failures.append ("%s %s: %s / %s" % (agent, case, behavior, close))
+	seen = set ()
+	for path in paths.split (","):
+		with open (path) as index_file:
+			index = json.load (index_file)
 
-	print ("%s: %d cases of %d, %d failed" % (path, cases, CASES, len (failures)))
+		for agent, results in index.items ():
+			for case, result in results.items ():
+				if (agent, case) in seen:
+					failures.append ("%s %s: in more than one index" % (agent, case))
+
+				seen.add ((agent, case))
+				behavior = result.get ("behavior")
+				close = result.get ("behaviorClose")
+				if (behavior not in PASSED) or (close not in PASSED):
+					failures.append ("%s %s: %s / %s" % (agent, case, behavior, close))
+
+	print ("%s: %d cases of %d, %d failed" % (paths, len (seen), CASES, len (failures)))
 	for failure in sorted (failures):
 		print ("\t" + failure)
 
-	return (cases == CASES) and not failures
+	return (len (seen) == CASES) and not failures
 
 def main ():
 
