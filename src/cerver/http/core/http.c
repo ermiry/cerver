@@ -126,6 +126,8 @@ HttpCerver *cerver_http_new (void) {
 		http_cerver->limiters = NULL;
 		http_cerver->limiter = NULL;
 
+		http_cerver->health = NULL;
+
 		http_cerver->tree = NULL;
 
 		http_cerver->default_handler = NULL;
@@ -324,6 +326,8 @@ void cerver_http_delete (void *cerver_http_ptr) {
 
 	if (cerver_http_ptr) {
 		HttpCerver *http_cerver = (HttpCerver *) cerver_http_ptr;
+
+		http_health_delete (http_cerver->health);
 
 		dlist_delete (http_cerver->static_paths);
 

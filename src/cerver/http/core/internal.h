@@ -632,6 +632,32 @@ CERVER_HIDDEN int cerver_http_static_path_comparator (const void *a, const void 
 
 /**
  * @internal
+ * @brief Binds the health listener of a cerver and starts its thread, if it has one.
+ *
+ * @param[in,out] http_cerver the cerver, it can be NULL
+ * @retval 0 it is running or the cerver does not have one
+ * @retval 1 it failed to start
+ */
+CERVER_PRIVATE u8 cerver_http_health_start (HttpCerver *http_cerver);
+
+/**
+ * @internal
+ * @brief Stops the health listener of a cerver, if it is running, and joins its thread.
+ *
+ * @param[in,out] http_cerver the cerver, it can be NULL
+ */
+CERVER_PRIVATE void cerver_http_health_stop (HttpCerver *http_cerver);
+
+/**
+ * @internal
+ * @brief Stops and releases a health listener.
+ *
+ * @param[in] health_ptr the health listener, it can be NULL
+ */
+CERVER_PRIVATE void http_health_delete (void *health_ptr);
+
+/**
+ * @internal
  * @brief Parses an IPv4 or an IPv6 address; an IPv4 written as an IPv6 is an IPv4, and the zone is ignored.
  *
  * @param[in] ip the address, it does not need a '\0'

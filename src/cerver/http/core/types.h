@@ -375,6 +375,13 @@ struct _HttpCerver {
 	struct CerverHttpLimiter *limiter;
 
 	/**
+	 * @brief The health listener, NULL without one (cerver_http_set_health_listener ()).
+	 *
+	 * @since 3.0b-31
+	 */
+	struct HttpHealth *health;
+
+	/**
 	 * @brief The path of the health route (cerver_http_set_health_route ()), NULL without one.
 	 *
 	 * @since 3.0b-5
