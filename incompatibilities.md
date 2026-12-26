@@ -3,6 +3,42 @@
 The changes of each version that can break code, binaries or peers built with the version before it, the newest first.
 Unlike `CHANGELOG.md`, which only has the current version, every entry stays here.
 
+## 3.0b-30 (from 3.0b-29)
+
+Fixes of the cervers and of the HTTP clients, also the ones of the 2.0.1. The functions and their signatures are the
+same. `FileCerver` and `CerverUdp` have a new field at their end, `min_receive_rate` and `drops`, and `Cerver` has
+`start_failed`: build the applications again.
+
+- **The HTTP client only sends a request again when its method is idempotent:** GET, HEAD, OPTIONS, TRACE, PUT and DELETE.
+  Any other one, like a POST, is sent once more only when none of its bytes left; if some did, it fails with
+  `CERVER_HTTP_CLIENT_ERROR_RECEIVE` or `CERVER_HTTP_CLIENT_ERROR_SEND`, and the application decides.
+- **The default headers of a cerver are set before it starts.** The functions that set them return 1 after that.
+- **A preflight whose headers do not fit in its response is answered with 431,** not with a response without them.
+- **A header with a long value is sent whole.** The functions that format one no longer have a limit of their own.
+- **A response that could not get all of its headers is answered with 500,** and a request that the cerver has no memory
+  for is too: before, one of its own headers was answered with 431, and its route with the catch all handler.
+- **An upload to a files cerver has a minimum rate,** of 1024 bytes per second by default, also with TLS. The waits for
+  the client can take 4 receive timeouts of its connection, 20 seconds by default, and one second more for each 1024
+  bytes that came; then the connection ends. The time of the disk does not count. Use
+  `file_cerver_set_min_receive_rate ()` to change it, and 0 for no minimum. A custom upload handler and the files that a
+  client receives have no minimum.
+- **A multi-part body with only its last boundary is an empty form:** its handler runs, without parts. It was a 400.
+- **A saved file of a form can only be moved once.** The next move of the same part returns 1.
+- **`cerver_start ()` returns 1 after a start that failed.** It returned 0 without starting. Create another cerver to try
+  again. After a `cerver_shutdown ()` it returns 0, as before.
+- **`client_drop ()` in an UDP cerver does not wait:** the thread that receives the datagrams removes the peers of the
+  client after the one that it handles, or when its poll ends. The `delete_data` of the client runs in that thread, or in
+  the one of the last handler that still has a packet of the client.
+- **`client_connection_remove ()` returns 1 for the peer of an UDP cerver,** and `client_disconnect ()` on a client that a
+  cerver accepted asks for its end: the cerver removes it.
+- **`client_drop ()` takes the player of a client without connections out of its lobby,** with a
+  `CERVER_EVENT_LOBBY_LEAVE`.
+- **`player_broadcast_to_all ()` sends without the lock of the game cerver.** A player that leaves while a packet is sent
+  can still get it. A thread that calls it with `game_cerver_lock ()` keeps the lock, as before.
+- **The data of a game is released after the packet handlers of its lobby return,** when one of them is running at the
+  end of the lobby: `lobby_teardown ()` can return before its delete method runs.
+- A file that grows while it is sent is sent up to the size of its `Content-Length`.
+
 ## 3.0b-29 (from 3.0b-28)
 
 A connection that a cerver receives from is closed and removed by the thread that receives from it. What changes for
