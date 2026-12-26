@@ -100,7 +100,7 @@
 typedef void (*PollsLock)(const Cerver *);
 typedef void (*PollsSocketDelete)(void *);
 typedef unsigned int (*PollsThreadCreate)(ThreadGroup *, void *(*) (void *), void *);
-typedef u8 (*PollsConnectionRemove)(Client *, Connection *);
+typedef void (*PollsClientDelete)(void *);
 typedef int (*PollsInsert)(DoubleList *, const void *);
 typedef u8 (*PollsUnregister)(Cerver *, Connection *);
 typedef void *(*PollsRemove)(DoubleList *, const void *, int (*)(const void *, const void *));
@@ -3466,24 +3466,22 @@ unsigned int thread_group_create (ThreadGroup *group, void *(*work) (void *), vo
 }
 
 // the client that was released does not have connections here, and it was not deleted yet
-u8 client_connection_remove (Client *client, Connection *connection) {
+void client_delete (void *client_ptr) {
 
-	static PollsConnectionRemove next = NULL;
+	static PollsClientDelete next = NULL;
 
-	PollsConnectionRemove found = __atomic_load_n (&next, __ATOMIC_ACQUIRE);
+	PollsClientDelete found = __atomic_load_n (&next, __ATOMIC_ACQUIRE);
 	if (!found) {
-		polls_symbol_next ("client_connection_remove", &found, sizeof (PollsConnectionRemove));
+		polls_symbol_next ("client_delete", &found, sizeof (PollsClientDelete));
 		__atomic_store_n (&next, found, __ATOMIC_RELEASE);
 	}
 
-	const u8 retval = found (client, connection);
-
-	if (polls_released && (polls_released == client)) {
+	if (polls_released && (polls_released == client_ptr)) {
 		polls_released = NULL;
-		polls_rejoin (polls_released_cerver, client);
+		polls_rejoin (polls_released_cerver, (Client *) client_ptr);
 	}
 
-	return retval;
+	found (client_ptr);
 
 }
 

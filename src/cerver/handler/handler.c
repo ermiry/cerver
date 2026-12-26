@@ -3351,7 +3351,7 @@ void cerver_new_connection_release (
 	game_connection_end (cerver, client, connection);
 
 	(void) client_unregister_from_cerver (cerver, client);
-	(void) client_connection_remove (client, connection);
+	(void) client_connection_remove_owned (client, connection);
 	client_delete (client);
 
 }
@@ -3396,7 +3396,7 @@ static u8 cerver_register_new_connection_normal_default_start (
 	const i32 sock_fd = socket->sock_fd;
 
 	ClientStart start;
-	client_start_begin (&start, cerver, client);
+	client_start_begin (&start, cerver, client, connection);
 
 	cerver_event_trigger (CERVER_EVENT_CLIENT_CONNECTED, cerver, client, connection);
 
@@ -3438,7 +3438,7 @@ static u8 cerver_register_new_connection_normal_default (
 
 		// the poll is full or it failed, the caller drops the connection
 		else {
-			(void) client_connection_remove (client, connection);
+			(void) client_connection_remove_owned (client, connection);
 			client_delete (client);
 		}
 	}

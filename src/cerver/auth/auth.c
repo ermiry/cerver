@@ -311,7 +311,7 @@ static Client *auth_create_new_client (
 			packet->cerver->use_sessions
 			&& auth_session_create (packet, auth_data, client)
 		) {
-			client_connection_remove (client, packet->connection);
+			client_connection_remove_owned (client, packet->connection);
 
 			// remove the connection from on hold structures to stop receiving data
 			on_hold_connection_drop (packet->cerver, packet->connection);
@@ -440,7 +440,7 @@ static CerverAuthError auth_client_start (
 	auth_send_success_packet (cerver, client, connection, created && cerver->use_sessions);
 
 	ClientStart start;
-	client_start_begin (&start, cerver, client);
+	client_start_begin (&start, cerver, client, connection);
 
 	const bool open = auth_client_events_trigger (cerver, client, connection, socket, created);
 	const bool has = client_start_end (&start, connection, sock_fd);
