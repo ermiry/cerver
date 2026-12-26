@@ -568,6 +568,27 @@ struct _HttpCerver {
 	/** @brief The requests whose response could not be sent completely. */
 	size_t n_failed_responses;
 
+	/**
+	 * @brief The limiters that were created, see http_cerver_limiter_create ().
+	 *
+	 * @since 2.0.2
+	 */
+	DoubleList *limiters;
+
+	/**
+	 * @brief The limiter of every request, NULL without one.
+	 *
+	 * @since 2.0.2
+	 */
+	struct _HttpLimiter *limiter;
+
+	/**
+	 * @brief The health listener, NULL without one, see http_cerver_set_health_listener ().
+	 *
+	 * @since 2.0.2
+	 */
+	struct _HttpHealth *health;
+
 };
 
 /** @brief The HTTP data of a web cerver, see struct _HttpCerver. */

@@ -72,6 +72,8 @@ static HttpStaticPath *http_static_path_new (void) {
 		http_static_path->delete_decoded_data = NULL;
 
 		http_static_path->authentication_handler = NULL;
+
+		http_static_path->hidden_files = false;
 	}
 
 	return http_static_path;
@@ -141,6 +143,14 @@ void http_static_path_set_authentication_handler (
 ) {
 
 	if (static_path) static_path->authentication_handler = authentication_handler;
+
+}
+
+void http_static_path_set_hidden_files (
+	HttpStaticPath *static_path, const bool hidden_files
+) {
+
+	if (static_path) static_path->hidden_files = hidden_files;
 
 }
 

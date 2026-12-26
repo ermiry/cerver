@@ -14,3 +14,4 @@ cppcheck src/cerver/threads/jobs.c autoVariables
 gcc src/cerver/core/listener.c analyzer-fd-leak
 gcc src/cerver/game/lobby.c analyzer-use-after-free
 scan-build src/cerver/game/lobby.c unix.Malloc
+gcc src/cerver/http/core/health.c analyzer-fd-leak

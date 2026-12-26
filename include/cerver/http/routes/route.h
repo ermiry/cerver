@@ -347,6 +347,8 @@ CERVER_PUBLIC void http_route_file_stats_snapshot (
 	const HttpRouteFileStats *file_stats, HttpRouteFileStats *snapshot
 );
 
+struct _HttpLimiter;
+
 /**
  * @brief A route of the first routes API, that is still supported.
  *
@@ -397,6 +399,20 @@ struct _HttpRoute {
 
 	/** @brief The authentication handler needs the body of the request. */
 	bool authentication_with_body;
+
+	/**
+	 * @brief The limiter of the requests, NULL for none.
+	 *
+	 * @since 2.0.2
+	 */
+	struct _HttpLimiter *limiter;
+
+	/**
+	 * @brief The requests have no limits, not even the ones of the cerver, like the ones of the admin routes.
+	 *
+	 * @since 2.0.2
+	 */
+	bool limiter_exempt;
 
 };
 
@@ -529,6 +545,20 @@ CERVER_EXPORT void http_route_set_authentication_handler (
  */
 CERVER_EXPORT void http_route_set_authentication_with_body (
 	HttpRoute *route, const bool authentication_with_body
+);
+
+/**
+ * @brief Sets the limiter of a route of the first routes API.
+ *
+ * Its children do not inherit it.
+ *
+ * @param[in,out] route the route, NULL is ignored
+ * @param[in] limiter a limiter of the same cerver (http_cerver_limiter_create ()), NULL for none; the one of the
+ * cerver is also checked
+ * @since 2.0.2
+ */
+CERVER_EXPORT void http_route_set_limiter (
+	HttpRoute *route, struct _HttpLimiter *limiter
 );
 
 /**

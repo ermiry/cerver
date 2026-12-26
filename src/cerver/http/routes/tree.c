@@ -124,6 +124,9 @@ static void http_route_settings_init (HttpRouteSettings *settings) {
 
 	settings->listener = CERVER_LISTENER_MAIN;
 
+	settings->limiter = NULL;
+	settings->limiter_exempt = false;
+
 	http_middlewares_init (&settings->middlewares);
 
 }
@@ -200,6 +203,8 @@ static void http_route_settings_inherit (
 	if (missing & HTTP_ROUTE_SETTING_COMPRESSION) resolved->compression = source->compression;
 
 	if (missing & HTTP_ROUTE_SETTING_LISTENER) resolved->listener = source->listener;
+
+	if (missing & HTTP_ROUTE_SETTING_LIMITER) resolved->limiter = source->limiter;
 
 	resolved->set |= missing;
 
@@ -439,6 +444,17 @@ void http_endpoint_set_compression (
 	if (endpoint) {
 		endpoint->settings.compression = compression;
 		endpoint->settings.set |= HTTP_ROUTE_SETTING_COMPRESSION;
+	}
+
+}
+
+void http_endpoint_set_limiter (
+	HttpEndpoint *endpoint, struct _HttpLimiter *limiter
+) {
+
+	if (endpoint) {
+		endpoint->settings.limiter = limiter;
+		endpoint->settings.set |= HTTP_ROUTE_SETTING_LIMITER;
 	}
 
 }
@@ -967,6 +983,17 @@ void http_group_set_compression (
 	if (group) {
 		group->settings.compression = compression;
 		group->settings.set |= HTTP_ROUTE_SETTING_COMPRESSION;
+	}
+
+}
+
+void http_group_set_limiter (
+	HttpGroup *group, struct _HttpLimiter *limiter
+) {
+
+	if (group) {
+		group->settings.limiter = limiter;
+		group->settings.set |= HTTP_ROUTE_SETTING_LIMITER;
 	}
 
 }

@@ -243,6 +243,11 @@ static void http_receive_init (HttpReceive *http_receive) {
 		http_receive->client_state = HTTP_CLIENT_STATE_CONNECTED;
 
 		http_receive->part_header_size = 0;
+
+		http_receive->reset_connection = false;
+
+		(void) memset (http_receive->limiters_taken, 0, sizeof (http_receive->limiters_taken));
+		http_receive->close_without_wait = false;
 	}
 
 }
@@ -422,6 +427,8 @@ void http_receive_delete (HttpReceive *http_receive) {
 
 	if (http_receive) {
 		http_receive_uploads_release (http_receive);
+
+		http_receive_limit_release (http_receive);
 
 		http_receive->cr = NULL;
 
@@ -632,6 +639,38 @@ void http_receive_response_failed (
 			http_receive_count_gone (receive, error);
 		}
 	}
+
+}
+
+bool http_receive_has_body (const HttpReceive *http_receive) {
+
+	const http_parser *parser = http_receive->parser;
+
+	return (parser->flags & F_CHUNKED)
+		|| (parser->content_length && (parser->content_length != (uint64_t) -1));
+
+}
+
+// the handler aborted the response: it failed, but its client did not leave
+void http_receive_response_aborted (HttpReceive *http_receive) {
+
+	if (!http_receive->response_failed) {
+		http_receive->response_failed = true;
+		http_receive->response_error = ECANCELED;
+
+		cerver_log_with_date (
+			LOG_TYPE_WARNING, LOG_TYPE_HTTP,
+			"http_response_stream_abort () - fd %d - sent %zu", http_receive->cr->connection->socket->sock_fd,
+			http_receive->sent
+		);
+
+		if (http_receive->http_cerver) {
+			CERVER_STATS_ADD (http_receive->http_cerver->n_failed_responses, 1);
+		}
+	}
+
+	// without chunks the end of the connection is the end of the response
+	http_receive->reset_connection = !http_receive->stream.chunked;
 
 }
 
@@ -897,6 +936,9 @@ static void http_receive_handle_select_failed_auth (
 		http_receive, bad_auth_error, HTTP_RECEIVE_STATUS_REJECTED
 	);
 
+	// it is also rejected when its authentication handler sent the response, so its files are removed
+	http_receive->receive_status = HTTP_RECEIVE_STATUS_REJECTED;
+
 	CERVER_STATS_ADD (http_receive->http_cerver->n_failed_auth_requests, 1);
 
 }
@@ -1102,7 +1144,8 @@ static void http_receive_select_method (
 }
 
 // selects how the request will be answered with the routes tree
-static void http_receive_select (HttpReceive *http_receive) {
+// returns 0 on success, 1 without memory for the params of its route
+static u8 http_receive_select (HttpReceive *http_receive) {
 
 	HttpRequest *request = http_receive->request;
 	const HttpTree *tree = http_receive->http_cerver->tree;
@@ -1114,11 +1157,12 @@ static void http_receive_select (HttpReceive *http_receive) {
 	HttpRequestParam *params = arena ? (HttpRequestParam *) arena_alloc (
 		arena, tree->max_params * sizeof (HttpRequestParam)
 	) : NULL;
+	if (!params) return 1;
 
 	bool redirect = false;
 	bool hidden = false;
 	HttpRouteMatch match = { NULL, 0 };
-	if (params && http_receive_select_node (tree, request, listener, params, &match, &redirect, &hidden)) {
+	if (http_receive_select_node (tree, request, listener, params, &match, &redirect, &hidden)) {
 		http_receive->node = match.node;
 
 		if (redirect) {
@@ -1135,6 +1179,8 @@ static void http_receive_select (HttpReceive *http_receive) {
 	}
 
 	else if (hidden) http_receive->dispatch = HTTP_RECEIVE_DISPATCH_NOT_FOUND;
+
+	return 0;
 
 }
 
@@ -1402,7 +1448,16 @@ static int http_receive_handle_headers_completed (http_parser *parser) {
 	#endif
 
 	http_receive->type = HTTP_RECEIVE_TYPE_ROUTE;
-	http_receive_select (http_receive);
+
+	// a request whose route could not be selected is not answered as one without a route
+	if (http_receive_select (http_receive)) {
+		(void) http_receive_reject (http_receive, server_error, HTTP_RECEIVE_STATUS_PARSER_ERROR);
+
+		return -1;
+	}
+
+	// before the authentication, so it also slows down the ones that guess a password
+	if (http_receive_limit_rate (http_receive)) return -1;
 
 	const HttpEndpoint *endpoint = http_receive->endpoint;
 
@@ -1437,6 +1492,11 @@ static int http_receive_handle_headers_completed (http_parser *parser) {
 			return -1;
 		}
 
+		// a request that will be authenticated with its body has no place yet
+		if (!endpoint->resolved.authentication_with_body && http_receive_limit_concurrent (http_receive)) {
+			return -1;
+		}
+
 		if (http_receive_handle_headers_multi_part (http_receive)) {
 			return -1;
 		}
@@ -1450,6 +1510,8 @@ static int http_receive_handle_headers_completed (http_parser *parser) {
 
 			if (!http_receive_handle_static_authenticate (http_receive, request)) return -1;
 		}
+
+		if (http_receive_limit_concurrent (http_receive)) return -1;
 
 		http_receive->settings.on_body = http_receive_handle_body_discard;
 	}
@@ -1611,8 +1673,39 @@ static bool http_static_path_resolve (
 
 }
 
+// a segment that starts with a dot is hidden, except ".well-known" as the first one (RFC 8615)
+static bool http_static_path_has_dot_segment (const char *path) {
+
+	bool has_dot = false;
+
+	const size_t well_known_len = sizeof (HTTP_STATIC_PATH_WELL_KNOWN) - 1;
+
+	const char *segment = path;
+	if (!strncmp (path, HTTP_STATIC_PATH_WELL_KNOWN, well_known_len) && (path[well_known_len] == '/')) {
+		segment = path + well_known_len;
+	}
+
+	while (segment && !has_dot) {
+		has_dot = (segment[0] == '/') && (segment[1] == '.');
+		segment = strchr (segment + 1, '/');
+	}
+
+	return has_dot;
+
+}
+
+// the path of the url and the real one inside the static path, that is another one with a symbolic link
+static bool http_static_path_is_allowed (
+	const HttpStaticPath *static_path, const char *url, const char *real_path
+) {
+
+	return static_path->hidden_files
+		|| (!http_static_path_has_dot_segment (url) && !http_static_path_has_dot_segment (real_path));
+
+}
+
 // the first static path that has the file of the url, with its real path and its status,
-// only regular files are served, and never the one of a route
+// only regular files are served, and never a hidden one or the one of a route
 // returns NULL if none has it, or if the url has an empty segment, "." or ".."
 static const HttpStaticPath *http_static_path_find (
 	const HttpReceive *http_receive,
@@ -1631,6 +1724,7 @@ static const HttpStaticPath *http_static_path_find (
 		(void) memset (filestatus, 0, sizeof (struct stat));
 		if (
 			http_static_path_resolve (static_path, url, real_filename, &real_static_path_len)
+			&& http_static_path_is_allowed (static_path, url, real_filename + real_static_path_len)
 			&& !stat (real_filename, filestatus) && S_ISREG (filestatus->st_mode)
 			&& !http_receive_file_is_hidden (http_receive, static_path, real_filename, real_static_path_len, filestatus)
 		) {
@@ -1742,6 +1836,13 @@ static void http_receive_handle_route (HttpReceive *http_receive) {
 		&& !http_receive_handle_authenticate (
 			http_receive->http_cerver, http_receive, &endpoint->resolved, http_receive->request
 		)
+	) {
+		return;
+	}
+
+	if (
+		endpoint->resolved.authentication_with_body
+		&& http_receive_limit_concurrent (http_receive)
 	) {
 		return;
 	}
@@ -1961,8 +2062,8 @@ static int http_receive_handle_message_completed (http_parser *parser) {
 
 	http_receive_handle_unanswered (http_receive);
 
-	// the client left while its response was sent
-	if (http_receive->response_failed) {
+	// the client left while its response was sent; a rejected request is still one, so its files are removed
+	if (http_receive->response_failed && (http_receive->receive_status != HTTP_RECEIVE_STATUS_REJECTED)) {
 		http_receive->receive_status = HTTP_RECEIVE_STATUS_RESPONSE_FAILED;
 	}
 
@@ -2021,6 +2122,18 @@ u8 http_receive_drain_available (const int sock_fd) {
 
 }
 
+// a connect () to no address resets a TCP connection without a FIN before it, that would be the end of the response;
+// its socket stays open, so the connection is closed like any other one
+static void http_receive_reset (const int sock_fd) {
+
+	struct sockaddr address = CERVER_ZERO_INITIALIZER;
+	address.sa_family = AF_UNSPEC;
+
+	const int disconnected = connect (sock_fd, &address, sizeof (struct sockaddr));
+	(void) disconnected;
+
+}
+
 // closes the connection after its response was sent
 // the data that the client already sent is read first,
 // because a close () with unread data answers with a RST that can destroy the response
@@ -2029,16 +2142,25 @@ static void http_receive_close (
 	HttpReceive *http_receive, const bool rejected
 ) {
 
+	// a client that sees the end of its connection can use its place again
+	http_receive_limit_release (http_receive);
+
 	Connection *connection = http_receive->cr->connection;
 	const int sock_fd = connection->socket->sock_fd;
 
-	if (!http_receive->keep_alive && (sock_fd > -1)) {
+	if (http_receive->reset_connection && (sock_fd > -1)) {
+		http_receive_reset (sock_fd);
+
+		connection_close (connection);
+	}
+
+	else if (!http_receive->keep_alive && (sock_fd > -1)) {
 		(void) shutdown (sock_fd, SHUT_WR);
 
 		struct timespec deadline;
 		socket_deadline_create (&deadline, HTTP_RECEIVE_DRAIN_TIMEOUT);
 
-		http_receive_drain (sock_fd, rejected ? &deadline : NULL);
+		http_receive_drain (sock_fd, (rejected && !http_receive->close_without_wait) ? &deadline : NULL);
 
 		connection_close (connection);
 	}

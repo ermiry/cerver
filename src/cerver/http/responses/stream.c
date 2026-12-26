@@ -175,6 +175,35 @@ u8 http_response_stream_end (
 
 }
 
+u8 http_response_stream_abort (
+	const HttpReceive *http_receive
+) {
+
+	u8 retval = 1;
+
+	HttpReceive *receive = (HttpReceive *) http_receive;
+	if (receive) {
+		if (receive->stream.state == HTTP_STREAM_STATE_STARTED) {
+			if (!http_stream_is_head (receive)) {
+				receive->stream.state = HTTP_STREAM_STATE_FAILED;
+				receive->keep_alive = false;
+
+				http_receive_response_aborted (receive);
+			}
+
+			retval = 0;
+		}
+
+		// aborting a stream twice, or after its client left, is not an error
+		else if (receive->stream.state == HTTP_STREAM_STATE_FAILED) {
+			retval = 0;
+		}
+	}
+
+	return retval;
+
+}
+
 bool http_response_stream_is_active (
 	const HttpReceive *http_receive
 ) {
