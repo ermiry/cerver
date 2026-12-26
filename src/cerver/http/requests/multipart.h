@@ -450,7 +450,7 @@ CERVER_PRIVATE int http_multi_part_get_value_len (
  * @param[in,out] mpart the part, it is marked as moved
  * @param[in] destination_path the destination
  * @retval 0 the file was moved
- * @retval 1 a NULL argument or the file could not be moved
+ * @retval 1 a NULL argument, the file could not be moved, or it was already moved
  * @note For the internal methods of cerver.
  */
 CERVER_PRIVATE unsigned int http_multi_part_move_file (
@@ -465,7 +465,7 @@ CERVER_PRIVATE unsigned int http_multi_part_move_file (
  * #HTTP_MULTI_PART_GENERATED_DESTINATION_SIZE - 1 characters
  * @param[in] ... the arguments of the format
  * @retval 0 the file was moved
- * @retval 1 a NULL argument or the file could not be moved
+ * @retval 1 a NULL argument, the file could not be moved, or it was already moved
  * @note For the internal methods of cerver.
  */
 CERVER_PRIVATE unsigned int http_multi_part_move_file_generate_destination (
