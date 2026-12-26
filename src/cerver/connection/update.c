@@ -228,7 +228,8 @@ static bool connection_update_reconnect_attempt (
 		connection_set_state (connection, CONNECTION_STATE_CONNECTING);
 
 		// the host is resolved again, so a cerver that moved to another address is found
-		if (!connection_connect_round (connection, true)) {
+		// the client is the one of the thread, also when the connection was taken out of it
+		if (!connection_connect_round (client, connection, true)) {
 			connection_set_active (connection, true);
 			(void) time (&connection->connected_timestamp);
 

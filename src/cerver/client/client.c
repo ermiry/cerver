@@ -675,13 +675,45 @@ void client_drop (Cerver *cerver, Client *client) {
 
 }
 
+// the connect () of the connection asks its client for the TLS,
+// it is set before the connection can be seen in the list
+// returns 0 on success, 1 on error
+static int client_connection_insert (Client *client, Connection *connection) {
+
+	Client *previous = __atomic_load_n (&connection->client, __ATOMIC_ACQUIRE);
+	__atomic_store_n (&connection->client, client, __ATOMIC_RELEASE);
+
+	const int retval = dlist_insert_at_end (client->connections, connection);
+	if (retval) __atomic_store_n (&connection->client, previous, __ATOMIC_RELEASE);
+
+	return retval;
+
+}
+
 // adds a new connection to the end of the client to the client's connection list
 // without adding it to any other structure
 // returns 0 on success, 1 on error
 u8 client_connection_add (Client *client, Connection *connection) {
 
-	return (client && connection) ?
-		(u8) dlist_insert_at_end (client->connections, connection) : 1;
+	return (client && connection) ? (u8) client_connection_insert (client, connection) : 1;
+
+}
+
+// takes a connection out of the list of its client; it can outlive the client that it had
+// the list compares their fds: the one that it gives back is the one that has no client anymore
+// returns 0 on success, 1 when the client does not have it
+static u8 client_connection_take_out (Client *client, const Connection *connection) {
+
+	Connection *removed = (Connection *) dlist_remove (client->connections, connection, NULL);
+	if (removed) {
+		// another client can already have it
+		Client *owner = client;
+		(void) __atomic_compare_exchange_n (
+			&removed->client, &owner, (Client *) NULL, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE
+		);
+	}
+
+	return removed ? 0 : 1;
 
 }
 
@@ -691,14 +723,7 @@ u8 client_connection_remove (
 	Client *client, Connection *connection
 ) {
 
-	u8 retval = 1;
-
-	if (client && connection)
-		retval = dlist_remove (
-			client->connections, connection, NULL
-		) ? 0 : 1;
-
-	return retval;
+	return (client && connection) ? client_connection_take_out (client, connection) : 1;
 
 }
 
@@ -1127,6 +1152,27 @@ u8 client_register_to_cerver (
 
 }
 
+// registers a client to the cerver without its poll: the maps of its connections and the clients of the cerver
+// for a client whose connection has TLS, that enters the poll as the last step of its registration
+// returns 0 on success, 1 on error
+u8 client_register_to_cerver_unpolled (
+	Cerver *cerver, Client *client
+) {
+
+	u8 retval = 1;
+
+	if (cerver && client) {
+		if (!client_register_connections_to_cerver (cerver, client)) {
+			client_register_to_cerver_internal (cerver, client);
+
+			retval = 0;
+		}
+	}
+
+	return retval;
+
+}
+
 // unregisters a client from a cerver -- removes it from cerver's structures
 Client *client_unregister_from_cerver (
 	Cerver *cerver, Client *client
@@ -1473,13 +1519,7 @@ int client_connection_register (
 	Client *client, Connection *connection
 ) {
 
-	int retval = 1;
-
-	if (client && connection) {
-		retval = dlist_insert_at_end (client->connections, connection);
-	}
-
-	return retval;
+	return (client && connection) ? client_connection_insert (client, connection) : 1;
 
 }
 
@@ -1489,15 +1529,7 @@ int client_connection_unregister (
 	Client *client, Connection *connection
 ) {
 
-	int retval = 1;
-
-	if (client && connection) {
-		if (dlist_remove (client->connections, connection, NULL)) {
-			retval = 0;
-		}
-	}
-
-	return retval;
+	return (client && connection) ? client_connection_take_out (client, connection) : 1;
 
 }
 

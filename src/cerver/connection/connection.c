@@ -104,6 +104,7 @@ Connection *connection_new (void) {
 		connection->updating = false;
 		connection->ending = false;
 		connection->end_deferred = false;
+		connection->tls_required = false;
 		connection->shut_down = false;
 
 		connection->auth_tries = CONNECTION_DEFAULT_MAX_AUTH_TRIES;
@@ -213,6 +214,11 @@ void connection_delete (void *connection_ptr) {
 		// a packet that was only partially received
 		receive_handle_end (&connection->receive_handle);
 
+		// the thread of the send queue uses the socket until it ends, so it is joined before: a socket that is used
+		// again could be the one of another connection; the shutdown wakes up a send whose peer does not read
+		if (connection->send_thread_id) (void) socket_shutdown (connection->socket);
+		connection_stop_send (connection);
+
 		socket_delete (connection->socket);
 
 		cerver_report_delete (connection->cerver_report);
@@ -228,8 +234,6 @@ void connection_delete (void *connection_ptr) {
 
 		connection_remove_auth_data (connection);
 
-		// the send thread was already joined by the owner of the connection's end
-		connection_stop_send (connection);
 		job_queue_delete (connection->send_queue);
 
 		connection_stats_delete (connection, connection->stats);

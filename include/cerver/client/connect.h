@@ -31,7 +31,8 @@ extern "C" {
  * @param[in,out] client the client
  * @param[in,out] connection the connection
  * @retval 0 the connection was established
- * @retval 1 a NULL argument or it failed to connect
+ * @retval 1 a NULL argument, it failed to connect, or a client with TLS (client_set_tls ()) and a connection that
+ * was not created for it nor registered to it: it would connect in the clear
  */
 CERVER_EXPORT unsigned int client_connect (
 	Client *client, struct _Connection *connection

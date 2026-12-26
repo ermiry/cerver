@@ -99,6 +99,33 @@ void client_connect_datagram (Client *client, Connection *connection) {
 
 }
 
+// a TCP connection takes its TLS from the client that it belongs to: it is refused with another client when one of
+// them has TLS. One of a client with TLS that is taken out of it from now on fails, it never goes on in the clear
+static bool client_connect_is_refused (const Client *client, Connection *connection) {
+
+	if (connection->protocol != PROTOCOL_TCP) return false;
+
+	const Client *owner = __atomic_load_n (&connection->client, __ATOMIC_ACQUIRE);
+
+	const bool secure = __atomic_load_n (&client->tls, __ATOMIC_ACQUIRE) != NULL;
+	const bool owner_secure = owner && __atomic_load_n (&owner->tls, __ATOMIC_ACQUIRE);
+
+	const bool refused = (owner != client) && (secure || owner_secure);
+	if (refused) {
+		cerver_log_error (
+			"client_connect () - connection %s does not belong to client %s, and one with TLS only connects its own",
+			connection->name, client->name
+		);
+	}
+
+	else if (secure) {
+		__atomic_store_n (&connection->tls_required, true, __ATOMIC_RELEASE);
+	}
+
+	return refused;
+
+}
+
 // connects a client to the host with the specified values in the connection
 // it can be a cerver or not
 // this is a blocking method, as it will wait until the connection has been successfull or a timeout
@@ -111,7 +138,7 @@ unsigned int client_connect (
 	unsigned int retval = 1;
 
 	if (client && connection) {
-		if (!connection_connect (connection)) {
+		if (!client_connect_is_refused (client, connection) && !connection_connect (connection)) {
 			connection_set_active (connection, true);
 			(void) time (&connection->connected_timestamp);
 
@@ -620,7 +647,7 @@ static ClientConnectionEnd client_connection_claim_end (
 	ClientConnectionEnd end = CLIENT_CONNECTION_END_OTHER;
 
 	if (!connection->ending) {
-		connection->ending = true;
+		__atomic_store_n (&connection->ending, true, __ATOMIC_RELEASE);
 		connection->end_deferred = deferred;
 		end = CLIENT_CONNECTION_END_OWNER;
 

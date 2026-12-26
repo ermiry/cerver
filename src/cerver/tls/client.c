@@ -122,3 +122,78 @@ u8 client_tls_get_stats (const struct _Client *client, TlsStats *stats) {
 }
 
 #pragma endregion
+
+#pragma region connect
+
+// the context is made with the first connection, and kept for the next ones with their sessions
+static CryptoTlsContext *client_tls_context_get (ClientTls *client_tls) {
+
+	(void) pthread_mutex_lock (&client_tls->mutex);
+
+	if (!client_tls->context) {
+		char error[TLS_ERROR_SIZE] = { 0 };
+		client_tls->context = cerver_crypto_provider_tls_context_create (
+			client_tls->settings, false, false, error, sizeof (error)
+		);
+
+		if (!client_tls->context) cerver_log_error ("Client TLS - %s", error);
+	}
+
+	CryptoTlsContext *context = client_tls->context ?
+		cerver_crypto_provider_tls_context_reference (client_tls->context) : NULL;
+
+	(void) pthread_mutex_unlock (&client_tls->mutex);
+
+	return context;
+
+}
+
+u8 client_tls_prepare (ClientTls *client_tls, Socket *socket, const char *host, const u16 port) {
+
+	u8 retval = 1;
+
+	CryptoTlsContext *context = client_tls_context_get (client_tls);
+	if (context) {
+		char destination[TLS_DESTINATION_SIZE] = { 0 };
+		(void) snprintf (destination, sizeof (destination), "%s:%u", host, (unsigned int) port);
+
+		const char *server_name = client_tls->settings->server_name ? client_tls->settings->server_name : host;
+
+		// the connection takes its own reference to the context
+		TlsBlocking *blocking = tls_blocking_create (
+			tls_connection_create (context, false, server_name, destination, &client_tls->counters),
+			socket->sock_fd
+		);
+
+		cerver_crypto_provider_tls_context_release (context);
+
+		if (blocking) {
+			(void) __atomic_add_fetch (&client_tls->references, 1, __ATOMIC_RELAXED);
+			blocking->client_tls = client_tls;
+
+			socket_tls_set (socket, blocking);
+
+			retval = 0;
+		}
+
+		else {
+			cerver_log_error ("Client TLS - failed to create the session of a connection to %s", destination);
+		}
+	}
+
+	return retval;
+
+}
+
+TlsFailure client_tls_handshake (
+	const ClientTls *client_tls, Socket *socket, const TlsBlockingCancelled cancelled, void *argument
+) {
+
+	struct timespec deadline = { 0, 0 };
+	socket_deadline_create_milliseconds (&deadline, client_tls->settings->handshake_timeout_milliseconds);
+
+	return tls_blocking_handshake (socket->tls, &deadline, cancelled, argument);
+
+}
+
+#pragma endregion

@@ -345,6 +345,13 @@ struct _Connection {
 	 * Protected by the lock of the game cerver.
 	 */
 	bool leaving;
+
+	/**
+	 * @brief The connection connects with TLS or it does not connect: set with __atomic by its first connect () for a
+	 * client with TLS, and never cleared. Without a client to take the TLS from, its connect () fails.
+	 */
+	bool tls_required;
+
 	/** @brief The seconds between two reconnection attempts. */
 	unsigned int reconnect_wait_time;
 	/** @brief The attempts since the connection was lost. */
@@ -544,6 +551,7 @@ CERVER_EXPORT void connection_set_receive (
  *
  * @param[in,out] connection the connection
  * @param[in] flags the flags, the default is #CONNECTION_DEFAULT_RECEIVE_FLAGS
+ * @note With TLS only `MSG_DONTWAIT` is taken of them.
  */
 CERVER_EXPORT void connection_set_receive_flags (
 	Connection *connection, int flags
@@ -632,6 +640,8 @@ typedef struct ConnectionCustomReceiveData {
  * @param[in] custom_receive the method, it returns 0 on success and 1 on error; NULL to use the cerver packets
  * @param[in] args the arguments of the method
  * @param[in] args_delete releases the arguments when the connection is deleted, NULL to keep them
+ * @note The method reads with socket_receive (), that also works when the connection has TLS: a recv () on its fd
+ * would take the records.
  */
 CERVER_PUBLIC void connection_set_custom_receive (
 	Connection *connection,
