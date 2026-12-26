@@ -261,6 +261,19 @@ void http_cerver_set_default_delete_custom_data (
 
 #pragma region responses
 
+// the threads that send the responses read their headers without a lock, so they do not change after the start
+static bool http_cerver_responses_header_is_late (const HttpCerver *http_cerver, const char *name) {
+
+	if (http_cerver->global_reference) {
+		cerver_log_warning (
+			"The default header %s was not added, the cerver already started", name
+		);
+	}
+
+	return http_cerver->global_reference;
+
+}
+
 // adds a new global responses header
 // this header will be added to all the responses
 // if the response has the same header type,
@@ -271,9 +284,19 @@ u8 http_cerver_add_responses_header (
 	const http_header type, const char *actual_header
 ) {
 
-	return (http_cerver && actual_header) ? http_headers_set (
-		&http_cerver->response_headers, type, actual_header, strlen (actual_header)
-	) : 1;
+	u8 retval = 1;
+
+	if (http_cerver && actual_header && !http_cerver_responses_header_is_late (http_cerver, http_header_to_string (type))) {
+		const size_t length = strlen (actual_header);
+
+		retval = http_headers_set (&http_cerver->response_headers, type, actual_header, length);
+
+		if (retval) http_headers_log_rejected (
+			&http_cerver->response_headers, http_header_to_string (type), actual_header, length
+		);
+	}
+
+	return retval;
 
 }
 
@@ -284,9 +307,17 @@ u8 http_cerver_add_responses_header_with_name (
 	HttpCerver *http_cerver, const char *name, const char *value
 ) {
 
-	return (http_cerver && name && value) ? http_headers_set_with_name (
-		&http_cerver->response_headers, name, strlen (name), value, strlen (value)
-	) : 1;
+	u8 retval = 1;
+
+	if (http_cerver && name && value && !http_cerver_responses_header_is_late (http_cerver, name)) {
+		const size_t length = strlen (value);
+
+		retval = http_headers_set_with_name (&http_cerver->response_headers, name, strlen (name), value, length);
+
+		if (retval) http_headers_log_rejected (&http_cerver->response_headers, name, value, length);
+	}
+
+	return retval;
 
 }
 

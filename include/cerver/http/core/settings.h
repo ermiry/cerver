@@ -186,7 +186,9 @@ CERVER_PUBLIC struct _HttpResponse *server_error;
  * @param[in] type the header
  * @param[in] actual_header the value, copied
  * @retval 0 the header was added
- * @retval 1 a NULL argument or it could not be set
+ * @retval 1 a NULL argument, an invalid name or value, or a header that does not fit
+ * (http_cerver_set_max_response_headers_size ()): the HttpCerver keeps the one that it had
+ * @note Add them before the cerver starts, then it returns 1: its threads read them without a lock.
  */
 CERVER_PUBLIC u8 http_cerver_add_responses_header (
 	HttpCerver *http_cerver,
@@ -201,7 +203,9 @@ CERVER_PUBLIC u8 http_cerver_add_responses_header (
  * @param[in] name the name of the header
  * @param[in] value the value, copied
  * @retval 0 the header was added
- * @retval 1 a NULL argument or it could not be set
+ * @retval 1 a NULL argument, an invalid name or value, or a header that does not fit
+ * (http_cerver_set_max_response_headers_size ()): the HttpCerver keeps the one that it had
+ * @note Add them before the cerver starts, then it returns 1: its threads read them without a lock.
  */
 CERVER_PUBLIC u8 http_cerver_add_responses_header_with_name (
 	HttpCerver *http_cerver, const char *name, const char *value
