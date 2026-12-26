@@ -936,6 +936,9 @@ static void http_receive_handle_select_failed_auth (
 		http_receive, bad_auth_error, HTTP_RECEIVE_STATUS_REJECTED
 	);
 
+	// it is also rejected when its authentication handler sent the response, so its files are removed
+	http_receive->receive_status = HTTP_RECEIVE_STATUS_REJECTED;
+
 	CERVER_STATS_ADD (http_receive->http_cerver->n_failed_auth_requests, 1);
 
 }
@@ -2059,8 +2062,8 @@ static int http_receive_handle_message_completed (http_parser *parser) {
 
 	http_receive_handle_unanswered (http_receive);
 
-	// the client left while its response was sent
-	if (http_receive->response_failed) {
+	// the client left while its response was sent; a rejected request is still one, so its files are removed
+	if (http_receive->response_failed && (http_receive->receive_status != HTTP_RECEIVE_STATUS_REJECTED)) {
 		http_receive->receive_status = HTTP_RECEIVE_STATUS_RESPONSE_FAILED;
 	}
 
