@@ -7,6 +7,8 @@
 #include <pthread.h>
 
 #include <cerver/collections/dlist.h>
+#include <cerver/admin/admin.h>
+#include <cerver/admin/cerver.h>
 #include <cerver/client/client.h>
 #include <cerver/client/connect.h>
 #include <cerver/connection/lifecycle.h>
@@ -171,8 +173,15 @@ static void *client_session_reader (void *client_ptr) {
 
 	const Client *client = (const Client *) client_ptr;
 
+	Client *other = test_client_create ();
+	test_check_unsigned_eq (client_set_session_id (other, CLIENT_SESSION_ID), 0, NULL);
+
 	char session_id[CLIENT_SESSION_BUFFER_SIZE] = { 0 };
 	for (unsigned int i = 0; i < CLIENT_SESSION_ROUNDS; i++) {
+		// the clients of a cerver are compared while another thread sets the session id of one
+		(void) client_comparator_session_id (client, other);
+		(void) client_comparator_session_id (other, client);
+
 		(void) client_get_session_id (client, session_id, sizeof (session_id));
 
 		// a reader never sees a half written id (TSan checks the race)
@@ -181,6 +190,32 @@ static void *client_session_reader (void *client_ptr) {
 			"a reader saw an invalid session id"
 		);
 	}
+
+	client_delete (other);
+
+	return NULL;
+
+}
+
+// the admins of a cerver are searched while another thread sets the session id of one
+static void *client_session_admin (void *client_ptr) {
+
+	Admin admin;
+	(void) memset (&admin, 0, sizeof (Admin));
+	admin.client = (Client *) client_ptr;
+
+	AdminCerver admin_cerver;
+	(void) memset (&admin_cerver, 0, sizeof (AdminCerver));
+	admin_cerver.admins = dlist_init (NULL, NULL);
+	test_check_ptr (admin_cerver.admins);
+	test_check_int_eq (dlist_insert_at_end_unsafe (admin_cerver.admins, &admin), 0, NULL);
+
+	for (unsigned int i = 0; i < CLIENT_SESSION_ROUNDS; i++) {
+		const Admin *found = admin_get_with_session_id (&admin_cerver, CLIENT_SESSION_ID);
+		test_check (!found || (found == &admin), "another admin was found");
+	}
+
+	dlist_delete (admin_cerver.admins);
 
 	return NULL;
 
@@ -200,9 +235,14 @@ static void test_client_session_id_threads (void) {
 		);
 	}
 
+	pthread_t admin = 0;
+	test_check_int_eq (pthread_create (&admin, NULL, client_session_admin, client), 0, NULL);
+
 	for (unsigned int i = 0; i < CLIENT_SESSION_THREADS; i++) {
 		(void) pthread_join (threads[i], NULL);
 	}
+
+	(void) pthread_join (admin, NULL);
 
 	client_delete (client);
 
