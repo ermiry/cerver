@@ -246,10 +246,23 @@ CERVER_HIDDEN void game_connection_reject (
 
 /**
  * @internal
- * @brief The player of a client without connections leaves its lobbies, before the client is deleted.
+ * @brief The player of a client leaves its lobby, once: the action of CERVER_EVENT_LOBBY_LEAVE can join it again.
  *
  * @param[in,out] cerver the cerver, it does nothing if it is not a game one
  * @param[in] client the client, it must be alive
+ * @return true if the client had a player in a lobby
+ */
+CERVER_HIDDEN bool game_client_leave (struct _Cerver *cerver, const struct _Client *client);
+
+/**
+ * @internal
+ * @brief The player of a client without connections leaves its lobbies, before the client is deleted.
+ *
+ * It returns when the client has no player: only a client with drop_client set can be passed to it, any other one could
+ * get a player each time that it leaves.
+ *
+ * @param[in,out] cerver the cerver, it does nothing if it is not a game one
+ * @param[in] client the client, it must be alive and have drop_client set
  */
 CERVER_HIDDEN void game_client_end (struct _Cerver *cerver, const struct _Client *client);
 

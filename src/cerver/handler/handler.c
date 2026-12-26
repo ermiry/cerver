@@ -1962,7 +1962,7 @@ static inline bool cerver_receive_is_ending (const CerverReceive *cr) {
 void cerver_receive_remove_closed (CerverReceive *cr, const i32 sock_fd) {
 
 	if ((cr->type == RECEIVE_TYPE_NORMAL) && cr->client && cr->socket && (cr->socket->sock_fd < 0)) {
-		client_remove_closed_connection (cr->cerver, cr->client, cr->connection, cr->socket, sock_fd);
+		client_remove_closed_connection (cr->cerver, cr->client, cr->connection, cr->socket, sock_fd, true);
 	}
 
 	else if ((cr->type == RECEIVE_TYPE_ADMIN) && cr->admin && cr->socket && (cr->socket->sock_fd < 0)) {
@@ -2568,7 +2568,7 @@ static u8 cerver_register_new_connection_normal_default_start (
 	}
 
 	// the action of the event ended the connection, or dropped its client
-	else if (has) client_remove_closed_connection (cerver, client, connection, socket, sock_fd);
+	else if (has) client_remove_closed_connection (cerver, client, connection, socket, sock_fd, false);
 
 	socket_delete (socket);
 

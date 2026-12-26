@@ -458,7 +458,7 @@ static CerverAuthError auth_client_start (
 	}
 
 	else {
-		if (has) client_remove_closed_connection (cerver, client, connection, socket, sock_fd);
+		if (has) client_remove_closed_connection (cerver, client, connection, socket, sock_fd, false);
 
 		error = CERVER_AUTH_ERROR_DROPPED;
 	}
