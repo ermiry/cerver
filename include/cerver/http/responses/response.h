@@ -117,7 +117,8 @@ CERVER_EXPORT u8 cerver_http_response_set_header_with_name (
  * @param[in] name the name of the header
  * @param[in] value the value, copied
  * @retval 0 the value was added
- * @retval 1 it was not, see cerver_http_response_set_header_with_name ()
+ * @retval 1 it was not, see cerver_http_response_set_header_with_name (), or it is one of the headers that say where
+ * the response ends: Connection, Content-Length and Transfer-Encoding, in any case
  * @since 3.0b-12 it replaces http_response_header_add_with_name ().
  */
 CERVER_EXPORT u8 cerver_http_response_add_header_with_name (

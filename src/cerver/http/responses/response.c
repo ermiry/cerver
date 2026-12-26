@@ -4457,6 +4457,26 @@ u8 cerver_http_response_set_header_with_name (
 
 }
 
+// the headers that say where a response ends: a second one of them could make its client find another end
+static const char *const http_response_managed_headers[] = {
+	"Connection", "Content-Length", "Transfer-Encoding"
+};
+
+static const size_t http_response_n_managed_headers = (
+	sizeof (http_response_managed_headers) / sizeof (const char *)
+);
+
+static bool http_response_header_is_managed (const char *name) {
+
+	bool managed = false;
+	for (size_t idx = 0; !managed && (idx < http_response_n_managed_headers); idx++) {
+		managed = !strcasecmp (http_response_managed_headers[idx], name);
+	}
+
+	return managed;
+
+}
+
 u8 cerver_http_response_add_header_with_name (
 	CerverHttpContext *context,
 	const char *name, const char *value
@@ -4464,7 +4484,8 @@ u8 cerver_http_response_add_header_with_name (
 
 	HttpResponse *writer = context ? http_response_writer_get (context) : NULL;
 
-	return writer ? http_response_header_add_with_name (writer, name, value) : 1;
+	return (writer && name && !http_response_header_is_managed (name)) ?
+		http_response_header_add_with_name (writer, name, value) : 1;
 
 }
 
