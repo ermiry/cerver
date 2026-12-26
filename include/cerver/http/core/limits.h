@@ -52,6 +52,8 @@ CERVER_EXPORT void cerver_http_set_max_url_size (
  * @param[in,out] http_cerver the CerverHttp
  * @param[in] max_header_size the size, the limit is always active (the parser does not have one of its own) and 0
  * sets the default, #CERVER_HTTP_DEFAULT_MAX_HEADER_SIZE
+ * @note It is also the limit of the names and the values of all the headers of each part of a multipart body, its
+ * filename included.
  */
 CERVER_EXPORT void cerver_http_set_max_header_size (
 	CerverHttp *http_cerver, const size_t max_header_size

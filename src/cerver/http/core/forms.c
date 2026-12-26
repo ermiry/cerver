@@ -622,6 +622,7 @@ int http_receive_handle_mpart_part_data_begin (
 	HttpRequest *request = http_receive->request;
 
 	http_receive->n_parts += 1;
+	http_receive->part_header_size = 0;
 
 	const unsigned int max_multipart_parts = http_receive_max_multipart_parts (http_receive);
 	if (max_multipart_parts && (http_receive->n_parts > max_multipart_parts)) {
@@ -661,11 +662,26 @@ static inline MultiPartHeader http_receive_handle_mpart_header_field_handle (
 
 }
 
+// the names and the values of all the headers of a part, also the ones that are not kept, have the limit of the ones of
+// a request
+// returns 0 on success, 1 if the request was rejected
+static int http_receive_mpart_header_size_check (HttpReceive *http_receive, const size_t length) {
+
+	http_receive->part_header_size += length;
+
+	return (http_receive->part_header_size > http_receive->http_cerver->max_header_size) ?
+		http_receive_reject (http_receive, header_fields_too_large_error, HTTP_RECEIVE_STATUS_LIMIT) : 0;
+
+}
+
 int http_receive_handle_mpart_header_field (
 	CerverHttpMultipart *parser, const char *at, size_t length
 ) {
 
-	MultiPart *mpart = (((HttpReceive *) parser->data)->request)->current_part;
+	HttpReceive *http_receive = (HttpReceive *) parser->data;
+	MultiPart *mpart = http_receive->request->current_part;
+
+	if (http_receive_mpart_header_size_check (http_receive, length)) return 1;
 
 	#ifdef HTTP_MPART_DEBUG
 	(void) printf ("Header field original: /%.*s/\n", (int) length, at);
@@ -704,9 +720,9 @@ int http_receive_handle_mpart_header_value (
 	HttpReceive *http_receive = (HttpReceive *) parser->data;
 	MultiPart *multi_part = http_receive->request->current_part;
 
-	int retval = 0;
+	int retval = http_receive_mpart_header_size_check (http_receive, length);
 
-	if (multi_part->next_header != MULTI_PART_HEADER_INVALID) {
+	if (!retval && (multi_part->next_header != MULTI_PART_HEADER_INVALID)) {
 		MultiPartHeaderValue *header = &multi_part->headers[multi_part->next_header];
 
 		retval = http_receive_mpart_text_append (

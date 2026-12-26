@@ -382,6 +382,8 @@ struct _HttpReceive {
 	size_t body_size;
 	/** @brief The parts of a multipart body, for the limits. */
 	unsigned int n_parts;
+	/** @brief The bytes of the headers of the current part of a multipart body, for the limits. */
+	size_t part_header_size;
 
 	/**
 	 * @brief The request of a stream of HTTP/2 chose how its body is handled: what its arena takes from then on
