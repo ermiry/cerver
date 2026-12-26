@@ -655,7 +655,8 @@ CERVER_EXPORT u8 client_connection_add (
  * CERVER_EVENT_CLIENT_NEW_CONNECTION that run without their own thread can do it with the connection of their event,
  * unless they created a lobby with its client or joined it to one. It waits for the threads that send to the lobbies
  * of a game cerver, so it must not be called with a mutex that the methods of their game types take. A client without
- * more connections is deleted when the actions return, so it must not be used after them.
+ * more connections is deleted when the actions return, so it must not be used after them, and it does not trigger
+ * CERVER_EVENT_CLIENT_DROPPED when the action took the last one.
  *
  * @param[in,out] client the client
  * @param[in] connection the connection
@@ -954,7 +955,8 @@ CERVER_EXPORT int client_connection_register (
  * CERVER_EVENT_CLIENT_NEW_CONNECTION that run without their own thread can do it with the connection of their event,
  * unless they created a lobby with its client or joined it to one. It waits for the threads that send to the lobbies
  * of a game cerver, so it must not be called with a mutex that the methods of their game types take. A client without
- * more connections is deleted when the actions return, so it must not be used after them.
+ * more connections is deleted when the actions return, so it must not be used after them, and it does not trigger
+ * CERVER_EVENT_CLIENT_DROPPED when the action took the last one.
  *
  * @param[in,out] client the client
  * @param[in] connection the connection

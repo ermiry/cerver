@@ -2585,17 +2585,18 @@ static u8 cerver_register_new_connection_normal_default_start (
 
 	// without TLS a poll already has the connection: when it is the one of a lobby, another thread receives from it,
 	// that ends it and removes it at any time
-	const bool given = (cerver->handler_type == CERVER_HANDLER_TYPE_POLL) && !socket->tls
-		&& !cerver_poll_has_sock_fd (cerver, sock_fd);
+	const bool polled = (cerver->handler_type == CERVER_HANDLER_TYPE_POLL) && !socket->tls;
+	const bool given = polled && !cerver_poll_has_sock_fd (cerver, sock_fd);
 	if (has && !given) {
-		if (!closed) {
+		// the action of the event ended the connection, or dropped its client
+		if (closed) client_remove_closed_connection (cerver, client, connection, socket, sock_fd, false);
+
+		// one that is in the poll can already be of the thread of a lobby
+		else if (!polled) {
 			// a connection that no handler took is dropped by the caller, without its client
 			retval = cerver_register_new_connection_normal_default_handle (cerver, client, connection);
 			if (retval) cerver_new_connection_release (cerver, client, connection);
 		}
-
-		// the action of the event ended the connection, or dropped its client
-		else client_remove_closed_connection (cerver, client, connection, socket, sock_fd, false);
 	}
 
 	socket_delete (socket);

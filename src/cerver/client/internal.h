@@ -207,6 +207,8 @@ typedef struct _ClientStart {
 	Client *client;
 	/** @internal @brief The connection of the events, only compared: it can be a deleted one. */
 	const Connection *connection;
+	/** @internal @brief A thread of the cerver removed the last connection of the client, whose event is pending. */
+	bool dropped;
 	/** @internal @brief The next client whose event runs. */
 	struct _ClientStart *next;
 

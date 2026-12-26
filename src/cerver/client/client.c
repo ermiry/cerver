@@ -898,6 +898,19 @@ typedef struct ClientConnectionTaken {
 
 } ClientConnectionTaken;
 
+// the client ends after the actions of its events, with the mutex of its connections
+static void client_start_set_dropped (const Client *client) {
+
+	(void) pthread_mutex_lock (&client_starts_mutex);
+
+	for (ClientStart *start = client_starts; start; start = start->next) {
+		if (start->client == client) start->dropped = true;
+	}
+
+	(void) pthread_mutex_unlock (&client_starts_mutex);
+
+}
+
 // takes the connection of a thread out of its client, in a single step that also tells who ends the client:
 // a client that is ending, or without connections, does not get more of them, so only one thread is the last
 // the threads of a game cerver go through the connections of its clients with its lock
@@ -915,9 +928,10 @@ static ClientConnectionTaken client_connection_take_from_cerver (
 
 	// the application can take the connections out before their threads end,
 	// and the thread that runs an event of the client ends it after the action
-	result.last = dlist_is_empty (client->connections) && (result.taken || !client->drop_client)
-		&& !client_is_starting (client);
+	const bool ends = dlist_is_empty (client->connections) && (result.taken || !client->drop_client);
+	result.last = ends && !client_is_starting (client);
 	if (result.last) client->drop_client = true;
+	else if (ends && result.taken && !result.disconnected) client_start_set_dropped (client);
 
 	(void) pthread_mutex_unlock (client->connections->mutex);
 	game_cerver_unlock (cerver);
@@ -1065,6 +1079,7 @@ void client_start_begin (
 	start->cerver = cerver;
 	start->client = client;
 	start->connection = connection;
+	start->dropped = false;
 
 	(void) pthread_mutex_lock (&client_starts_mutex);
 	start->next = client_starts;
@@ -1118,6 +1133,7 @@ static void client_start_release (const ClientStart *start, const i32 sock_fd) {
 
 	const bool last = dlist_is_empty (client->connections);
 	const bool disconnected = client->drop_client;
+	const bool dropped = start->dropped && !disconnected;
 
 	if (last) client->drop_client = true;
 	else client_start_remove (start);
@@ -1129,6 +1145,8 @@ static void client_start_release (const ClientStart *start, const i32 sock_fd) {
 		game_client_end (cerver, client);
 		client_start_remove (start);
 		client_end_from_cerver (cerver, client, disconnected);
+
+		if (dropped) cerver_event_trigger (CERVER_EVENT_CLIENT_DROPPED, cerver, NULL, NULL);
 	}
 
 }
