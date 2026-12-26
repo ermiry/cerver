@@ -1751,6 +1751,38 @@ static void test_receive_parts_last_boundary (Cerver *cerver) {
 
 }
 
+static void test_receive_check_without_parts (void) {
+
+	test_receive_expect (test_receive_status_is ("200"));
+	test_receive_expect (observed.n_handled == 1);
+	test_receive_expect (observed.n_parts == 0);
+
+}
+
+// the body of a form without fields only has its last boundary
+static void test_receive_without_parts (Cerver *cerver) {
+
+	static const char *bodies[] = { "--part--", "--part--\r\n", "--part--\r\nthe epilogue\r\n--part" };
+
+	for (size_t index = 0; index < (sizeof (bodies) / sizeof (bodies[0])); index++) {
+		char request[TEST_RECEIVE_PART_REQUEST_SIZE];
+		const int request_len = snprintf (
+			request, TEST_RECEIVE_PART_REQUEST_SIZE,
+			"POST /test/upload HTTP/1.1\r\nHost: localhost:8080\r\nContent-Type: %s\r\nContent-Length: %zu\r\n\r\n%s",
+			part_type, strlen (bodies[index]), bodies[index]
+		);
+
+		test_receive_every_split (
+			cerver, "a form without parts", request, (size_t) request_len, test_receive_check_without_parts
+		);
+	}
+
+	// one hyphen is not the end of the body
+	test_receive_part_case (cerver, "a form cut in its end", "/test/upload", part_type, "--part-", "400");
+	test_receive_part_case (cerver, "a form without its end", "/test/upload", part_type, "--part-x", "400");
+
+}
+
 // the type without its params, or with spaces before them, is also the one of a multi-part request
 static void test_receive_parts_types (Cerver *cerver) {
 
@@ -8520,6 +8552,7 @@ void http_tests_receive (void) {
 
 	test_receive_parts_without_name (cerver);
 	test_receive_parts_last_boundary (cerver);
+	test_receive_without_parts (cerver);
 	test_receive_parts_types (cerver);
 	test_receive_parts_reused_path (cerver);
 	test_receive_sent_files (cerver);

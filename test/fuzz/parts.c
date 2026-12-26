@@ -12,6 +12,7 @@
 // the parser of the multipart bodies of cerver against multipart-parser-c, the one that it replaced:
 // every callback with its bytes and the bytes that each one read must be the same, for the body whole
 // and in pieces (each piece is a call of its own for both parsers)
+// the only difference is a form without parts, only with its last boundary: multipart-parser-c does not take it
 // the first byte is the size of the pieces, the second one the length of the boundary, then the boundary and
 // the body
 
@@ -183,6 +184,17 @@ static void parts_compare (void) {
 
 }
 
+// after the boundary that starts the body, a hyphen starts the end of a form without parts
+static bool parts_is_without_parts (
+	const char *body, const size_t length, const char *boundary, const size_t boundary_length
+) {
+
+	return (length > boundary_length)
+		&& !memcmp (body, boundary, boundary_length)
+		&& (body[boundary_length] == '-');
+
+}
+
 int LLVMFuzzerTestOneInput (const uint8_t *data, size_t size) {
 
 	if (size < PARTS_HEADER_SIZE) return 0;
@@ -200,6 +212,7 @@ int LLVMFuzzerTestOneInput (const uint8_t *data, size_t size) {
 
 	const char *body = (const char *) data + PARTS_HEADER_SIZE + boundary_length;
 	const size_t length = size - PARTS_HEADER_SIZE - boundary_length;
+	if (parts_is_without_parts (body, length, boundary, boundary_length)) return 0;
 
 	(void) memset (&parts_expected, 0, sizeof (PartsLog));
 	(void) memset (&parts_found, 0, sizeof (PartsLog));
