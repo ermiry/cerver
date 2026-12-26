@@ -8,7 +8,9 @@
 #ifndef _CERVER_PACKETS_INTERNAL_H_
 #define _CERVER_PACKETS_INTERNAL_H_
 
+#include <stdbool.h>
 #include <stddef.h>
+#include <time.h>
 
 #include "cerver/types/types.h"
 
@@ -42,6 +44,56 @@ CERVER_HIDDEN void packet_header_init (
 	const PacketType packet_type,
 	const size_t packet_size,
 	const u32 req_type
+);
+
+/**
+ * @internal
+ * @brief A TCP connection that gets a packet without the lock that protects it: it can end while it is sent.
+ */
+struct _PacketTarget {
+
+	/** @internal @brief The socket of the connection, with a reference. */
+	struct _Socket *socket;
+	/** @internal @brief The seconds that the send can wait, the send_timeout of the connection. */
+	time_t send_timeout;
+
+	/** @internal @brief The bytes that were sent. */
+	size_t sent;
+	/** @internal @brief The packet could not be sent. */
+	bool failed;
+
+};
+
+/** @internal @brief A connection that gets a packet without its lock, see struct _PacketTarget. */
+typedef struct _PacketTarget PacketTarget;
+
+/**
+ * @internal
+ * @brief Sends a packet to a target, and counts it in the stats of the cerver and of the lobby.
+ *
+ * @param[in] packet the packet
+ * @param[in,out] target the target, it gets the result
+ * @param[in] flags the flags of the send
+ * @param[in,out] cerver the cerver, it can be NULL
+ * @param[in,out] lobby the lobby, it can be NULL
+ */
+CERVER_HIDDEN void packet_target_send (
+	const Packet *packet, PacketTarget *target, const int flags,
+	struct _Cerver *cerver, struct _Lobby *lobby
+);
+
+/**
+ * @internal
+ * @brief Counts a packet that was sent to a target in the stats of its client and of its connection.
+ *
+ * @param[in] packet the packet
+ * @param[in] target the target
+ * @param[in,out] client the client
+ * @param[in,out] connection the connection
+ */
+CERVER_HIDDEN void packet_target_count (
+	const Packet *packet, const PacketTarget *target,
+	struct _Client *client, struct _Connection *connection
 );
 
 #ifdef __cplusplus

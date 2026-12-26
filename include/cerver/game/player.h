@@ -206,13 +206,20 @@ CERVER_EXPORT ListElement *player_get_le_from_lobby (struct _Lobby *lobby, Playe
 CERVER_EXPORT Player *player_get_with_sock_fd_list (struct _Lobby *lobby, i32 sock_fd);
 
 /**
- * @brief Sends a packet to every connection of every player in the lobby, with the lock of the game cerver.
+ * @brief Sends a packet to every connection of every player in the lobby.
+ *
+ * The connections are taken with the lock of the game cerver, and the packet is sent without it: a player that does not
+ * read makes wait the ones that send to its lobby, up to the send timeout of its connection, and not the other
+ * lobbies. All the players of a lobby get the packets of its broadcasts in the same order.
  *
  * @param[in] cerver the cerver
  * @param[in] lobby the lobby
- * @param[in,out] packet the packet, its network values are set for each connection
+ * @param[in,out] packet the packet, its network values are changed
  * @param[in] protocol ignored, the packet goes through the connections of the players
  * @param[in] flags the flags of the send
+ * @note A player that leaves the lobby while the packet is sent can still get it.
+ * @warning A thread that calls it with game_cerver_lock () keeps the lock while it sends, and its packets can get in
+ * the middle of another broadcast.
  */
 CERVER_EXPORT void player_broadcast_to_all (
 	struct _Cerver *cerver, const struct _Lobby *lobby, struct _Packet *packet,

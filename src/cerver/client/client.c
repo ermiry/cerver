@@ -818,7 +818,7 @@ static bool client_connection_is_ending (Connection *connection) {
 // returns 0 on success, 1 when the client does not have it, it is ending or its thread still uses it
 static u8 client_connection_take_out (Client *client, Connection *connection, const bool owner) {
 
-	// the action of an event waits for the threads that send to the lobby of the client
+	// the threads that send to the lobby of the client take its connections with this lock
 	Cerver *cerver = client_start_cerver (client);
 	if (cerver) game_cerver_lock (cerver);
 

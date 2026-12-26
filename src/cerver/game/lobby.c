@@ -84,6 +84,9 @@ typedef struct LobbyData {
 	// the lobby and its packet handlers that run, the last one releases the data of the game
 	u32 game_data_users;
 
+	// the turn to send to all the players, taken before the lock of the game cerver
+	pthread_mutex_t send_mutex;
+
 	LobbyEnding ending;
 
 } LobbyData;
@@ -251,6 +254,8 @@ Lobby *lobby_new (void) {
 
 		data->game_data_users = 1;
 
+		(void) pthread_mutex_init (&data->send_mutex, NULL);
+
 		(void) pthread_mutex_init (&lobby->stop_mutex, NULL);
 		(void) pthread_cond_init (&lobby->stop_cond, NULL);
 
@@ -301,6 +306,8 @@ void lobby_delete (void *lobby_ptr) {
 		}
 
 		lobby_stats_delete (lobby->stats);
+
+		(void) pthread_mutex_destroy (&lobby_data (lobby)->send_mutex);
 
 		(void) pthread_mutex_destroy (&lobby->stop_mutex);
 		(void) pthread_cond_destroy (&lobby->stop_cond);
@@ -786,6 +793,10 @@ static void lobby_game_data_end (Lobby *lobby) {
 	}
 
 }
+
+void lobby_send_lock (Lobby *lobby) { (void) pthread_mutex_lock (&lobby_data (lobby)->send_mutex); }
+
+void lobby_send_unlock (Lobby *lobby) { (void) pthread_mutex_unlock (&lobby_data (lobby)->send_mutex); }
 
 // each packet does it, so it does not take the lock that all the lobbies of the cerver share
 bool lobby_handler_start (Lobby *lobby) {
