@@ -1196,11 +1196,16 @@ static HttpWebSocketError http_web_socket_client_secure (HttpWebSocketClient *cl
 	HttpWebSocketError error = HTTP_WEB_SOCKET_ERROR_NONE;
 
 	if (client->secure) {
+		(void) pthread_mutex_lock (&client->mutex);
 		if (!client->tls) client->tls = client_tls_create (http_web_socket_client_tls_settings (client));
+		ClientTls *client_tls = client_tls_retain (client->tls);
+		(void) pthread_mutex_unlock (&client->mutex);
 
 		TlsFailure failure = TLS_FAILURE_NONE;
-		socket->tls = client->tls ?
-			client_tls_connect (client->tls, socket->sock_fd, client->host, client->port, NULL, &failure) : NULL;
+		socket->tls = client_tls ?
+			client_tls_connect (client_tls, socket->sock_fd, client->host, client->port, NULL, &failure) : NULL;
+
+		client_tls_delete (client_tls);
 
 		if (!socket->tls) error = HTTP_WEB_SOCKET_ERROR_TLS;
 	}
@@ -1224,8 +1229,14 @@ u8 http_web_socket_client_set_tls (HttpWebSocketClient *client, TlsSettings *set
 
 	ClientTls *client_tls = offers ? client_tls_create (settings) : NULL;
 	if (client_tls) {
-		client_tls_delete (client->tls);
+		(void) pthread_mutex_lock (&client->mutex);
+		ClientTls *replaced = client->tls;
 		client->tls = client_tls;
+		(void) pthread_mutex_unlock (&client->mutex);
+
+		// a connection that is starting keeps the one that it took
+		client_tls_delete (replaced);
+
 		retval = 0;
 	}
 

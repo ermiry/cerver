@@ -141,7 +141,9 @@ CERVER_EXPORT void http_web_socket_client_set_http2 (HttpWebSocketClient *client
 /**
  * @brief Sets the TLS of the wss:// connections of the client; the client takes the settings.
  *
- * @param[in,out] client the client, before it connects
+ * It can be called while another thread connects: the connection that is starting keeps the settings that it had.
+ *
+ * @param[in,out] client the client
  * @param[in] settings the settings (the authorities, a client certificate, the name to verify), owned by the client
  * even when it fails
  * @retval 0 the next wss:// connections use them
