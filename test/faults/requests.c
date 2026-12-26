@@ -4,6 +4,7 @@
 #include <string.h>
 
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include <cerver/types/string.h>
@@ -23,10 +24,12 @@
 #include <cerver/http/core/settings.h>
 #include <cerver/http/core/uploads.h>
 #include <cerver/http/headers/fields.h>
+#include <cerver/http/json/json.h>
 #include <cerver/http/requests/multipart.h>
 #include <cerver/http/requests/request.h>
 #include <cerver/http/responses/response.h>
 #include <cerver/http/routes/tree.h>
+#include <cerver/http/security/auth.h>
 
 #include "../test.h"
 #include "faults.h"
@@ -77,6 +80,18 @@ static char requests_response[REQUESTS_RESPONSE_SIZE] = { 0 };
 
 #define REQUESTS_FILE					"./test/http/keys/key.pub"
 
+#define REQUESTS_PRIVATE_KEY			"./test/http/keys/key.key"
+#define REQUESTS_PUBLIC_KEY				"./test/http/keys/key.pub"
+
+#define REQUESTS_UPLOADS_PATH			"/tmp/cerver-faults-uploads"
+#define REQUESTS_DIRECTORY_MODE			0755
+
+// a value that does not fit in the first piece of the arena of its request
+#define REQUESTS_LONG_HEADER_SIZE		(1 << 12)
+
+// more requests than the parts that the pool has when it is created
+#define REQUESTS_POOL_ROUNDS			(HTTP_CERVER_MULTI_PARTS_POOL_INIT * 2)
+
 static Cerver *requests_cerver = NULL;
 
 static char requests_long_value[REQUESTS_LONG_VALUE_SIZE] = { 0 };
@@ -96,6 +111,22 @@ static char requests_empty_query[] = { "GET /api/empty? HTTP/1.1\r\nHost: localh
 
 // their responses have a header that needs memory
 static char requests_compiled[] = { "GET /api/compiled HTTP/1.1\r\nHost: localhost\r\n\r\n" };
+static char requests_json[] = {
+	"POST /api/json HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 31\r\n\r\n"
+	"{\"name\": \"cerver\", \"value\": 64}"
+};
+
+// a bearer whose signature does not verify: OpenSSL keeps the queue of its errors in each thread,
+// so the first failure that it reports is not counted as a leak of a run
+static char requests_forged[] = {
+	"GET /api/private HTTP/1.1\r\nHost: localhost\r\n"
+	"Authorization: Bearer eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9.eyJpZCI6ImZhdWx0cyJ9.c2lnbmF0dXJl\r\n\r\n"
+};
+
+// the request with the bearer of the cerver, and the one with the long header
+static char requests_private[REQUESTS_REQUEST_SIZE] = { 0 };
+static char requests_header[REQUESTS_REQUEST_SIZE] = { 0 };
+
 static char requests_file[] = { "GET /api/file HTTP/1.1\r\nHost: localhost\r\n\r\n" };
 
 // the runs of a handler
@@ -250,6 +281,47 @@ static void requests_file_handler (
 
 }
 
+// the body is parsed and its value is answered
+static void requests_json_handler (
+	const HttpReceive *http_receive, const HttpRequest *request
+) {
+
+	const String *body = http_request_get_body (request);
+
+	json_error_t error;
+	json_t *json = body ? json_loadb (body->str, body->len, 0, &error) : NULL;
+
+	if (json) {
+		requests_handled += 1;
+
+		(void) http_response_json_key_value_send (
+			http_receive, HTTP_STATUS_OK, "name", json_string_value (json_object_get (json, "name"))
+		);
+
+		json_decref (json);
+	}
+
+	else {
+		(void) http_response_send (bad_request_error, http_receive);
+	}
+
+}
+
+// the request is only handled with all of its header
+static void requests_header_handler (
+	const HttpReceive *http_receive, const HttpRequest *request
+) {
+
+	const String *accept = http_request_get_header (request, HTTP_HEADER_ACCEPT);
+	test_check_ptr (accept);
+	test_check_unsigned_eq (accept->len, REQUESTS_LONG_HEADER_SIZE - 1, NULL);
+
+	requests_handled += 1;
+
+	(void) http_response_send (oki_doki, http_receive);
+
+}
+
 static void requests_cerver_create (void) {
 
 	requests_cerver = cerver_create (
@@ -276,6 +348,13 @@ static void requests_cerver_create (void) {
 	(void) http_group_post (api, "form", requests_form_handler);
 	(void) http_group_get (api, "compiled", requests_compiled_handler);
 	(void) http_group_get (api, "file", requests_file_handler);
+	(void) http_group_post (api, "json", requests_json_handler);
+	(void) http_group_get (api, "header", requests_header_handler);
+
+	http_cerver_auth_set_jwt_algorithm (http_cerver, JWT_ALG_RS256);
+	http_cerver_auth_set_jwt_priv_key_filename (http_cerver, REQUESTS_PRIVATE_KEY);
+	http_cerver_auth_set_jwt_pub_key_filename (http_cerver, REQUESTS_PUBLIC_KEY);
+	http_endpoint_set_auth (http_group_get (api, "private", requests_ok_handler), HTTP_ROUTE_AUTH_TYPE_BEARER);
 
 	HttpEndpoint *parts = http_group_post (api, "parts", requests_parts_handler);
 	http_endpoint_set_modifier (parts, HTTP_ROUTE_MODIFIER_MULTI_PART);
@@ -318,6 +397,38 @@ static size_t requests_parts_body (char *text, const size_t size) {
 	);
 
 	return length;
+
+}
+
+// the bearer is generated once, before the sweeps
+static void requests_private_create (void) {
+
+	HttpJwt *http_jwt = http_cerver_auth_jwt_new ();
+	test_check_ptr (http_jwt);
+
+	http_cerver_auth_jwt_add_value (http_jwt, "id", "faults");
+	test_check_unsigned_eq (
+		http_cerver_auth_generate_bearer_jwt ((HttpCerver *) requests_cerver->cerver_data, http_jwt), 0, NULL
+	);
+
+	(void) snprintf (
+		requests_private, REQUESTS_REQUEST_SIZE,
+		"GET /api/private HTTP/1.1\r\nHost: localhost\r\nAuthorization: %s\r\n\r\n", http_jwt_get_bearer (http_jwt)
+	);
+
+	http_cerver_auth_jwt_delete (http_jwt);
+
+}
+
+static void requests_header_create (void) {
+
+	char value[REQUESTS_LONG_HEADER_SIZE] = { 0 };
+	(void) memset (value, 'a', REQUESTS_LONG_HEADER_SIZE - 1);
+
+	(void) snprintf (
+		requests_header, REQUESTS_REQUEST_SIZE,
+		"GET /api/header HTTP/1.1\r\nHost: localhost\r\nAccept: %s\r\n\r\n", value
+	);
 
 }
 
@@ -467,6 +578,36 @@ static void requests_sweep_any (const char *name, char *request) {
 
 }
 
+// the parts of a request come from the pool and go back to it, so no request allocates one
+static void requests_parts_pool (void) {
+
+	faults_watch_start (sizeof (MultiPart));
+
+	for (unsigned int i = 0; i < REQUESTS_POOL_ROUNDS; i++) requests_feed (requests_parts);
+
+	faults_watch_stop ();
+
+	test_check_unsigned_eq (faults_watch_allocated (), 0, "a request allocated one of its parts");
+
+}
+
+// the files of a request that its handler never got are removed, also when the cerver keeps them
+static void requests_unsaved_files (void) {
+
+	HttpCerver *http_cerver = (HttpCerver *) requests_cerver->cerver_data;
+
+	(void) mkdir (REQUESTS_UPLOADS_PATH, REQUESTS_DIRECTORY_MODE);
+	http_cerver_set_uploads_path (http_cerver, REQUESTS_UPLOADS_PATH);
+	http_cerver_set_uploads_delete_when_done (http_cerver, false);
+
+	requests_unsaved (requests_parts, FAULTS_FUNCTION_CALLOC, sizeof (REQUESTS_FILENAME));
+	test_check_int_eq (rmdir (REQUESTS_UPLOADS_PATH), 0, "the files of the request were kept");
+
+	http_cerver_set_uploads_path (http_cerver, "");
+	http_cerver_set_uploads_delete_when_done (http_cerver, true);
+
+}
+
 // a request over a limit is answered with the status of the limit, or not at all, and it never gets to its handler
 static void requests_limited_feed (void *request_ptr) {
 
@@ -535,6 +676,8 @@ void faults_tests_requests (void) {
 
 	requests_cerver_create ();
 	requests_create ();
+	requests_private_create ();
+	requests_header_create ();
 
 	requests_limits ();
 	faults_sweep_path ("limiter and health", requests_protections_create, NULL);
@@ -548,6 +691,14 @@ void faults_tests_requests (void) {
 	requests_sweep_any ("request empty query", requests_empty_query);
 	requests_sweep ("request form", requests_form);
 	requests_sweep ("request parts", requests_parts);
+	requests_parts_pool ();
+	requests_unsaved_files ();
+
+	requests_sweep_any ("request header", requests_header);
+	requests_sweep_any ("request json", requests_json);
+
+	requests_feed (requests_forged);
+	requests_sweep_any ("request private", requests_private);
 
 	requests_sweep ("response compiled", requests_compiled);
 
