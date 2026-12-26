@@ -660,6 +660,12 @@ static void test_receive_reuse_handler (CerverHttpContext *context) {
 
 	test_receive_write_file (cerver_http_part_saved_filename (part).data, "another");
 
+	// the file of the part is not there anymore, and the one with its name is not of the part
+	test_check_unsigned_eq (cerver_http_part_move_file (part, TEST_RECEIVE_REUSED_PATH), 1, NULL);
+	test_check_unsigned_eq (
+		http_multi_part_move_file_generate_destination ((MultiPart *) part, "%s", TEST_RECEIVE_REUSED_PATH), 1, NULL
+	);
+
 	test_receive_upload_handler (context);
 
 }
