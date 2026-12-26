@@ -1182,7 +1182,7 @@ static void lobby_poll_handle (
 
 		// the data that arrived is read first, even if the connection was also closed
 		if (polled->revents & POLLIN) {
-			cerver_receive_internal (cr, buffer, buffer_size);
+			cerver_receive_internal (cr, NULL, buffer, buffer_size);
 		}
 
 		else if (polled->revents & (POLLHUP | POLLERR | POLLNVAL)) {

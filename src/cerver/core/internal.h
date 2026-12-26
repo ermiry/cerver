@@ -370,6 +370,16 @@ CERVER_HIDDEN void *cerver_update_interval (void *args);
 
 /**
  * @internal
+ * @brief Releases the queues of the poll threads of a cerver with TLS, with the references to the sockets that
+ * still waited in them; it does nothing the second time.
+ *
+ * @param[in,out] cerver the cerver, after its poll threads and cerver_tls_end (): until then a registration can
+ * still push to them
+ */
+CERVER_HIDDEN void cerver_readers_end (Cerver *cerver);
+
+/**
+ * @internal
  * @brief Allocates an empty report.
  *
  * @return the new report, NULL if it could not be allocated

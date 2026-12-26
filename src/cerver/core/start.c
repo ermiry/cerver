@@ -39,6 +39,7 @@
 #include "cerver/handler/events.h"
 #include "cerver/handler/handler.h"
 #include "cerver/network/network.h"
+#include "cerver/network/socket.h"
 #include "cerver/network/udp.h"
 #include "cerver/packets/packets.h"
 
@@ -643,6 +644,52 @@ static bool cerver_one_time_init_web_handler_is_wrong (const Cerver *cerver) {
 
 }
 
+static u8 cerver_reader_start (SocketReader **reader) {
+
+	u8 retval = 0;
+
+	if (!*reader) {
+		retval = 1;
+
+		SocketReader *created = (SocketReader *) malloc (sizeof (SocketReader));
+		if (created) {
+			retval = socket_reader_init (created);
+
+			if (!retval) *reader = created;
+
+			else {
+				socket_reader_end (created);
+				free (created);
+			}
+		}
+	}
+
+	return retval;
+
+}
+
+// the queues of the poll threads of a cerver with TLS that is not a web one, before any of its threads starts:
+// what a session already decrypted never makes its fd ready, so a socket with it is queued for its thread
+static u8 cerver_readers_start (Cerver *cerver) {
+
+	u8 errors = 0;
+
+	if ((cerver->type != CERVER_TYPE_WEB) && cerver_tls_any (cerver)) {
+		errors |= cerver_reader_start (&cerver->poll_reader);
+		errors |= cerver_reader_start (&cerver->on_hold_reader);
+
+		if (errors) {
+			cerver_log_error (
+				"Failed to create the queues of the sockets with TLS of cerver %s!",
+				cerver->info->name
+			);
+		}
+	}
+
+	return errors;
+
+}
+
 static u8 cerver_one_time_init (Cerver *cerver) {
 
 	u8 errors = 0;
@@ -664,6 +711,8 @@ static u8 cerver_one_time_init (Cerver *cerver) {
 
 			// init the cerver thpool
 			errors |= cerver_one_time_init_thpool (cerver);
+
+			errors |= cerver_readers_start (cerver);
 
 			// the certificates and the settings of TLS are validated before the cerver listens, and a cerver
 			// whose connections would not use its TLS does not start

@@ -226,7 +226,7 @@ static inline void admin_poll_handle (
 				switch (polled_fds[idx].revents) {
 					case POLLIN: {
 						cerver_receive_internal (
-							cr,
+							cr, NULL,
 							packet_buffer,
 							admin_cerver->receive_buffer_size
 						);

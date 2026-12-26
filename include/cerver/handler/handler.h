@@ -36,6 +36,7 @@ extern "C" {
 #endif
 
 struct _Socket;
+struct SocketReader;
 
 struct _Admin;
 struct _Cerver;
@@ -412,6 +413,12 @@ CERVER_PRIVATE u8 cerver_udp_packet_handle (struct _Packet *packet);
 #define CERVER_RECEIVE_RECYCLE_LIMIT				FREELIST_RECYCLE_LIMIT (FREELIST_DEFAULT_LIMIT)
 
 /**
+ * @brief The reads in a row that a poll thread gives to a socket with TLS that still has something to be read,
+ * before it queues it and attends its other sockets: 2^3.
+ */
+#define CERVER_RECEIVE_PENDING_ROUNDS				8
+
+/**
  * @brief The default receive handler of a cerver: it assembles the cerver packets of the buffer and handles them.
  *
  * @param[in] receive_handle_ptr the ReceiveHandle of the connection
@@ -443,6 +450,13 @@ typedef struct CerverReceive {
 
 	/** @brief The lobby of the connection. */
 	struct _Lobby *lobby;
+
+	/**
+	 * @brief A connection with TLS that authenticated in the buffer that was just handled: its client is the one
+	 * of the receive, and the thread that read it gives it to the one that reads it from then on, once it is done
+	 * with the buffer and with the receive handle of the connection.
+	 */
+	bool handoff;
 
 	/** @brief The next deleted receive that waits to be reused. */
 	struct CerverReceive *recycle_next;
@@ -504,13 +518,22 @@ CERVER_PRIVATE void cerver_receive_handle_failed (
  *
  * A receive without a socket (its fd had no client or no connection) is not read.
  *
+ * A socket with TLS is read without waiting, and again while it has something that its fd will not report, up
+ * to #CERVER_RECEIVE_PENDING_ROUNDS times: then it is queued in the reader, so the other sockets of the thread
+ * are attended first. Nothing of it is read once it has another reader.
+ *
+ * A connection with TLS that authenticated in the buffer is given to the thread that reads it next once the buffer
+ * was handled, and that thread handles what the buffer had behind the auth packet before it reads the socket.
+ *
  * @param[in] cr the receive
+ * @param[in,out] reader the queue of the poll thread that calls, used only when the socket has TLS; NULL in a
+ * thread without one
  * @param[out] packet_buffer the buffer for the bytes
  * @param[in] packet_buffer_size the size of the buffer
  * @note For the internal methods of cerver.
  */
 CERVER_PRIVATE void cerver_receive_internal (
-	CerverReceive *cr,
+	CerverReceive *cr, struct SocketReader *reader,
 	char *packet_buffer, const size_t packet_buffer_size
 );
 
@@ -537,6 +560,19 @@ CERVER_PRIVATE void cerver_receive_internal (
 CERVER_PRIVATE void cerver_new_connection_release (
 	struct _Cerver *cerver,
 	struct _Client *client, struct _Connection *connection
+);
+
+/**
+ * @brief Registers a connection that was accepted to the cerver: on hold when it requires authentication, with a
+ * new client when it does not. With TLS it runs once the handshake of the connection ended, in a thread of the
+ * thpool of its registrations.
+ *
+ * @param[in,out] cerver the cerver
+ * @param[in] connection the connection, active; it is dropped when it can not be registered
+ * @note For the internal methods of cerver.
+ */
+CERVER_PRIVATE void cerver_register_new_connection_ready (
+	struct _Cerver *cerver, struct _Connection *connection
 );
 
 /**
@@ -623,6 +659,42 @@ CERVER_PRIVATE i32 cerver_poll_get_idx_with_sock_fd (
  * @note For the internal methods of cerver.
  */
 CERVER_PRIVATE u8 cerver_poll_register_connection (
+	struct _Cerver *cerver, struct _Connection *connection
+);
+
+/**
+ * @brief Takes a place of the main poll for a connection with TLS before its registration, so a cerver that
+ * already has its max of connections rejects it before its client gets anything.
+ *
+ * @param[in,out] cerver the cerver
+ * @retval 0 the place was taken: cerver_poll_register_connection_reserved () uses it, cerver_poll_release ()
+ * gives it back
+ * @retval 1 the main poll has its max of connections, the rejection was counted
+ * @note For the internal methods of cerver.
+ */
+CERVER_PRIVATE u8 cerver_poll_reserve (struct _Cerver *cerver);
+
+/**
+ * @brief Gives back a place that cerver_poll_reserve () took and that no connection used.
+ *
+ * @param[in,out] cerver the cerver
+ * @note For the internal methods of cerver.
+ */
+CERVER_PRIVATE void cerver_poll_release (struct _Cerver *cerver);
+
+/**
+ * @brief Registers a connection in the main poll of the cerver with the place that cerver_poll_reserve () took,
+ * as the last step of its registration: a socket with TLS is given to the thread of the poll, that reads what
+ * its session already has.
+ *
+ * @param[in,out] cerver the cerver
+ * @param[in] connection the connection, that the thread of the poll can delete from then on
+ * @retval 0 the connection was registered
+ * @retval 1 the array of the poll could not grow, or the socket of the connection was already closed; the place
+ * was given back
+ * @note For the internal methods of cerver.
+ */
+CERVER_PRIVATE u8 cerver_poll_register_connection_reserved (
 	struct _Cerver *cerver, struct _Connection *connection
 );
 
