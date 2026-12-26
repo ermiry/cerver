@@ -99,7 +99,9 @@ extern "C" {
 	XX(70,  ZIP,	zip, 	(ZIP archive),							application/zip)																\
 	XX(71,  3GP,	3gp, 	(3GPP audio/video container),			video/3gpp)																		\
 	XX(72,  3G2,	3g2, 	(3GPP2 audio/video container),			video/3gpp2)																	\
-	XX(73,  7Z,		7z, 	(7-zip archive),						application/x-7z-compressed)
+	XX(73,  7Z,		7z, 	(7-zip archive),						application/x-7z-compressed)													\
+	XX(74,  MOV,	mov, 	(QuickTime video),						video/quicktime)																\
+	XX(75,  MKV,	mkv, 	(Matroska video),						video/x-matroska)
 
 /**
  * @brief A content type, one `HTTP_CONTENT_TYPE_<name>` for each row of #HTTP_CONTENT_TYPE_MAP.
