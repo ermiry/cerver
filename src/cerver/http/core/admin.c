@@ -36,6 +36,9 @@
 // the decimal status code, the key of the responses by status
 #define HTTP_ADMIN_STATUS_CODE_SIZE				8
 
+// the value of the admin origin that allows any of them
+#define HTTP_ADMIN_ANY_ORIGIN					"*"
+
 HttpAdminFileSystemStats *http_admin_file_system_stats_new (void) {
 
 	HttpAdminFileSystemStats *stats = (HttpAdminFileSystemStats *) malloc (sizeof (HttpAdminFileSystemStats));
@@ -880,6 +883,30 @@ static void cerver_http_admin_send_json_head (
 static void cerver_http_admin_options_handler (HttpReceive *http_receive) {
 
 	cerver_http_admin_send_options (http_receive);
+
+}
+
+// the only origins that the admin CORS headers allow: the one of the admin or the ones of the whitelist
+static bool cerver_http_admin_origin_is_allowed (const HttpReceive *http_receive, const char *origin) {
+
+	const HttpOrigin *admin_origin = &http_receive->http_cerver->admin_origin;
+
+	return admin_origin->len ?
+		(!strcmp (admin_origin->value, HTTP_ADMIN_ANY_ORIGIN) || !strcmp (admin_origin->value, origin)) :
+		http_response_origin_is_whitelisted (http_receive, origin);
+
+}
+
+bool cerver_http_admin_is_preflight (const HttpReceive *http_receive) {
+
+	const HttpEndpoint *endpoint = http_receive->endpoint;
+	const String *const *headers = (const String *const *) http_receive->request->headers;
+	const String *origin = headers[HTTP_HEADER_ORIGIN];
+
+	return endpoint && (endpoint->handler == cerver_http_admin_options_handler)
+		&& http_receive->http_cerver->enable_admin_cors_headers
+		&& headers[HTTP_HEADER_ACCESS_CONTROL_REQUEST_METHOD]
+		&& origin && cerver_http_admin_origin_is_allowed (http_receive, origin->str);
 
 }
 

@@ -2040,8 +2040,10 @@ static int http_receive_headers_select (HttpReceive *http_receive, const CerverH
 	if (http_receive->tunnel && http_receive_tunnel_rejected (http_receive)) return 1;
 
 	// it does not wait for the body of an authentication that needs it, nor for a thread of a pool
+	// a browser sends no certificate in the preflight of an admin route
 	if (
 		endpoint && http_route_settings_ask_certificate (&endpoint->resolved)
+		&& !cerver_http_admin_is_preflight (http_receive)
 		&& http_receive_certificate_rejected (http_receive)
 	) {
 		return 1;
@@ -2143,7 +2145,12 @@ int http_receive_headers_authorize (HttpReceive *http_receive) {
 
 	http_receive->authorize_pending = false;
 
-	if (endpoint) {
+	// the preflight of an admin route has no credentials: it is not authenticated, and its body is never saved
+	if (cerver_http_admin_is_preflight (http_receive)) {
+		http_receive->body_handler = http_receive_handle_body_discard;
+	}
+
+	else if (endpoint) {
 		// the authentication handler can use the request's endpoint
 		if (
 			!endpoint->resolved.authentication_with_body

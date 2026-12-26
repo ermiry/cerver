@@ -489,6 +489,31 @@ CERVER_HIDDEN HttpResponse *catch_all;
 
 /** @internal @brief The 413 response. */
 CERVER_HIDDEN HttpResponse *payload_too_large_error;
+
+/**
+ * @internal
+ * @brief Returns whether an origin is one of the endpoint of a request, of its groups or of the whitelist of its cerver.
+ *
+ * @param[in] http_receive the receive
+ * @param[in] origin the origin
+ * @return true when it is
+ */
+CERVER_HIDDEN bool http_response_origin_is_whitelisted (
+	const struct _HttpReceive *http_receive, const char *origin
+);
+
+/**
+ * @internal
+ * @brief Returns whether a request is the CORS preflight of an admin route from an allowed origin.
+ *
+ * It is answered without authentication, because a browser sends no credentials in it, and its body is not used.
+ *
+ * @param[in] http_receive the receive, with its endpoint and its headers
+ * @return true for a preflight, with the admin CORS headers enabled, from the admin origin or, without it, from one of
+ * the whitelist
+ */
+CERVER_HIDDEN bool cerver_http_admin_is_preflight (const struct _HttpReceive *http_receive);
+
 /** @internal @brief The 415 of a multi-part request to a route that does not take them. */
 CERVER_HIDDEN HttpResponse *unsupported_media_type_error;
 /** @internal @brief The 414 response. */

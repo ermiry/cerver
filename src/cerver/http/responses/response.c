@@ -671,10 +671,6 @@ u8 http_response_add_whitelist_cors_header_from_origin (
 
 }
 
-static bool http_response_origin_is_whitelisted (
-	const HttpReceive *http_receive, const char *origin
-);
-
 // checks if the HTTP request's "Origin" header value matches any origin of its endpoint, of its groups or of the
 // whitelist of its cerver, then adds an "Access-Control-Allow-Origin" header to the response
 // returns 0 on success, 1 on error
@@ -1581,7 +1577,7 @@ static void http_response_extra_request_id (
 }
 
 // the origins of the endpoint of the request, of one of its groups or the whitelist of the cerver
-static bool http_response_origin_is_whitelisted (
+bool http_response_origin_is_whitelisted (
 	const HttpReceive *http_receive, const char *origin
 ) {
 
