@@ -2637,6 +2637,8 @@ static void http_receive_handle_options (HttpReceive *http_receive) {
 
 	HttpResponse *response = http_response_create (HTTP_STATUS_NO_CONTENT, NULL, 0);
 	if (response) {
+		response->headers.max_length = http_receive->http_cerver->max_response_headers_size;
+
 		(void) http_response_add_header (response, HTTP_HEADER_ALLOW, http_receive_node_allow (http_receive));
 
 		const u8 errors = http_receive_node_cors (http_receive) ?
@@ -2713,6 +2715,8 @@ static void http_receive_handle_redirect (HttpReceive *http_receive) {
 
 	HttpResponse *response = http_response_create (HTTP_STATUS_PERMANENT_REDIRECT, NULL, 0);
 	if (response) {
+		response->headers.max_length = http_receive->http_cerver->max_response_headers_size;
+
 		if (!http_receive_redirect_location (http_receive->request, response)) {
 			(void) http_response_add_content_length_header (response, 0);
 

@@ -207,6 +207,8 @@ struct _HttpCerver {
 	size_t max_header_size;
 	/** @brief The max headers of a request, 0 disables the limit. */
 	unsigned int max_headers;
+	/** @brief The max bytes of the headers of a response. */
+	size_t max_response_headers_size;
 	/** @brief The max parts of a multipart body, 0 disables the limit. */
 	unsigned int max_multipart_parts;
 	/** @brief The max bytes of an uploaded file, 0 disables the limit. */

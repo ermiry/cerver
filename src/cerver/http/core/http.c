@@ -200,6 +200,7 @@ HttpCerver *cerver_http_new (void) {
 		http_cerver->max_body_size = CERVER_HTTP_DEFAULT_MAX_BODY_SIZE;
 		http_cerver->max_url_size = CERVER_HTTP_DEFAULT_MAX_URL_SIZE;
 		http_cerver->max_header_size = CERVER_HTTP_DEFAULT_MAX_HEADER_SIZE;
+		http_cerver->max_response_headers_size = CERVER_HTTP_DEFAULT_MAX_RESPONSE_HEADERS_SIZE;
 		http_cerver->max_headers = CERVER_HTTP_DEFAULT_MAX_HEADERS;
 		http_cerver->max_multipart_parts = CERVER_HTTP_DEFAULT_MAX_MULTIPART_PARTS;
 		http_cerver->max_file_size = CERVER_HTTP_DEFAULT_MAX_FILE_SIZE;

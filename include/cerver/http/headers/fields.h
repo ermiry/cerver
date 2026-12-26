@@ -33,8 +33,10 @@
 
 /** @brief The bytes of the lines that a list of headers keeps inside it; more of them are allocated. */
 #define HTTP_HEADERS_BUFFER_SIZE		512
-/** @brief The most bytes of the lines of a list of headers. */
+/** @brief The default most bytes of the lines of a list of headers. */
 #define HTTP_HEADERS_BUFFER_MAX			16384
+/** @brief The most bytes that the lines of a list of headers can be set to have. */
+#define HTTP_HEADERS_BUFFER_LIMIT		(1 << 30)
 
 #ifdef __cplusplus
 extern "C" {
@@ -79,6 +81,8 @@ struct _HttpHeaders {
 
 	/** @brief The bytes of all the lines. */
 	size_t length;
+	/** @brief The most bytes of all the lines, #HTTP_HEADERS_BUFFER_MAX until it is changed. */
+	size_t max_length;
 
 	/** @brief The allocated lines, NULL while they fit inside the list. */
 	char *buffer;

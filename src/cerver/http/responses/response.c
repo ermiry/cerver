@@ -457,7 +457,7 @@ static u8 http_response_header_format_long (
 
 	u8 retval = 1;
 
-	char *value = (length <= HTTP_HEADERS_BUFFER_MAX) ? (char *) malloc (length + 1) : NULL;
+	char *value = (length <= response->headers.max_length) ? (char *) malloc (length + 1) : NULL;
 	if (value) {
 		(void) vsnprintf (value, length + 1, format, args);
 
@@ -468,8 +468,8 @@ static u8 http_response_header_format_long (
 
 	else {
 		cerver_log_warning (
-			"The %s header was not added, its value has %zu bytes and the headers can have %d",
-			cerver_http_header_to_string (type), length, HTTP_HEADERS_BUFFER_MAX
+			"The %s header was not added, its value has %zu bytes and the headers can have %zu",
+			cerver_http_header_to_string (type), length, response->headers.max_length
 		);
 	}
 
@@ -2260,6 +2260,7 @@ static u8 http_response_text_send_stream (
 
 	HttpHeaders fields;
 	http_headers_init (&fields);
+	fields.max_length = HTTP_HEADERS_BUFFER_LIMIT;
 
 	unsigned int status = 0;
 	if (http2_response_text_fields (header, header_length, &status, &fields)) {
@@ -2335,6 +2336,7 @@ static u8 http_response_message_send_stream (
 
 	HttpHeaders compiled;
 	http_headers_init (&compiled);
+	compiled.max_length = HTTP_HEADERS_BUFFER_LIMIT;
 
 	if (message->headers) {
 		http_response_head_field (
@@ -2680,6 +2682,7 @@ static void http_response_message_init (
 	message->compressed = false;
 
 	http_headers_init (&message->extra);
+	message->extra.max_length = HTTP_HEADERS_BUFFER_LIMIT;
 
 }
 
@@ -4368,7 +4371,11 @@ static const char *http_response_json_error_key = { "error" };
 // and it goes back when the response is sent or when its request ends, so a request allocates nothing for it
 static HttpResponse *http_response_writer_get (HttpReceive *context) {
 
-	if (!context->writer) context->writer = (HttpResponse *) http_response_new ();
+	if (!context->writer) {
+		context->writer = (HttpResponse *) http_response_new ();
+
+		if (context->writer) context->writer->headers.max_length = context->http_cerver->max_response_headers_size;
+	}
 
 	return context->writer;
 

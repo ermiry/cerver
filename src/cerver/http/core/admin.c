@@ -750,6 +750,8 @@ static inline void cerver_http_admin_send_options (
 
 	HttpResponse *response = http_response_get ();
 	if (response) {
+		response->headers.max_length = http_receive->http_cerver->max_response_headers_size;
+
 		// sets response's status to be 204 No Content
 		http_response_set_status (response, HTTP_STATUS_NO_CONTENT);
 
