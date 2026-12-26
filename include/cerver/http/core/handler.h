@@ -250,6 +250,13 @@ struct _HttpReceive {
 	/** @brief The bytes of the headers of the current part of a multipart body, for the limits. */
 	size_t part_header_size;
 
+	/**
+	 * @brief The connection is reset instead of closed, so its client does not take a cut response as a complete one.
+	 *
+	 * @since 2.0.2
+	 */
+	bool reset_connection;
+
 };
 
 /** @brief The receive of a request, see struct _HttpReceive. */
@@ -446,7 +453,8 @@ CERVER_EXPORT HttpClientState http_receive_get_client_state (
  *
  * @param[in] http_receive the receive
  * @return true if the client is gone, also for a NULL receive
- * @note A stream whose write fails is also gone, its handler must stop writing.
+ * @note A stream whose write fails is also gone, its handler must stop writing. It is also true after
+ * http_response_stream_abort (), as nothing else can be sent.
  */
 CERVER_EXPORT bool http_receive_is_client_gone (
 	const HttpReceive *http_receive

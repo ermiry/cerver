@@ -295,6 +295,15 @@ CERVER_HIDDEN int http_receive_reject (
 
 /**
  * @internal
+ * @brief Marks the response as failed because its handler aborted the stream, once, and resets the connection at its
+ * end when the stream is not chunked.
+ *
+ * @param[in,out] http_receive the receive
+ */
+CERVER_HIDDEN void http_receive_response_aborted (HttpReceive *http_receive);
+
+/**
+ * @internal
  * @brief Empties a buffer of the parser that is reused.
  *
  * @param[in,out] buffer the buffer, it can be NULL
