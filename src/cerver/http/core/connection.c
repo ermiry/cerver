@@ -172,6 +172,19 @@ static void http_connection_buffer_clear (HttpConnectionBuffer *buffer) {
 
 }
 
+// a large message leaves a large buffer: a connection can wait for a long time for the next one
+static void http_connection_buffer_rest (HttpConnectionBuffer *buffer) {
+
+	if (buffer->size > HTTP_CONNECTION_REST_SIZE) {
+		free (buffer->data);
+
+		(void) memset (buffer, 0, sizeof (HttpConnectionBuffer));
+	}
+
+	else http_connection_buffer_clear (buffer);
+
+}
+
 static bool http_connection_buffer_contains (
 	const HttpConnectionBuffer *buffer, const char *data
 ) {
@@ -575,10 +588,10 @@ static void http_connection_recycle (HttpConnection *connection) {
 
 	http_connection_arena_reset (connection);
 
-	http_connection_buffer_clear (&connection->pending);
+	http_connection_buffer_rest (&connection->pending);
 	connection->pending_ended = false;
 
-	http_connection_buffer_clear (&connection->incoming);
+	http_connection_buffer_rest (&connection->incoming);
 	connection->incoming_ended = false;
 
 	http_connection_output_drop (connection);
@@ -3197,6 +3210,8 @@ static void http_connection_idle (HttpConnection *connection) {
 
 	event_loop_idle_add (loop, connection);
 
+	http_connection_buffer_rest (&connection->pending);
+
 	http_connection_deadline_clear (connection);
 
 	(void) http_connection_read_ask (
@@ -4048,19 +4063,6 @@ size_t http_connection_tunnel_take (HttpConnection *stream, const char **bytes) 
 	http2_stream_consumed (stream->carrier->http2, stream->stream, stream->pending.length);
 
 	return stream->pending.length;
-
-}
-
-// a large message leaves a large buffer: a tunnel can wait for hours for the next one
-static void http_connection_buffer_rest (HttpConnectionBuffer *buffer) {
-
-	if (buffer->size > HTTP_CONNECTION_REST_SIZE) {
-		free (buffer->data);
-
-		(void) memset (buffer, 0, sizeof (HttpConnectionBuffer));
-	}
-
-	else http_connection_buffer_clear (buffer);
 
 }
 

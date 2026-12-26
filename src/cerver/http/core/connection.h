@@ -41,7 +41,7 @@ struct _TlsConnection;
 /** @internal @brief The most bytes that a connection keeps of what follows a paused request. */
 #define HTTP_CONNECTION_PENDING_MAX_SIZE			(1 << 16)
 
-/** @internal @brief The largest buffer that a tunnel keeps while it waits for its client. */
+/** @internal @brief The largest buffer that a connection keeps while it waits idle, or a tunnel for its client. */
 #define HTTP_CONNECTION_REST_SIZE					(1 << 12)
 
 /**
