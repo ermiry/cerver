@@ -13,6 +13,7 @@
 #include "cerver/http/core/handler.h"
 #include "cerver/http/core/http.h"
 #include "cerver/http/core/internal.h"
+#include "cerver/http/core/limiter.h"
 #include "cerver/http/core/metrics.h"
 #include "cerver/http/core/pool.h"
 #include "cerver/http/core/settings.h"
@@ -704,6 +705,29 @@ static void http_cerver_admin_handler_health_stats (
 
 }
 
+// the requests that each limiter rejected
+static void http_cerver_admin_handler_limiters_stats (
+	const HttpCerver *http_cerver, json_t *json
+) {
+
+	json_t *limiters = json_array ();
+
+	for (const ListElement *le = http_cerver_limiters_first (http_cerver); le; le = le->next) {
+		const HttpLimiter *limiter = (const HttpLimiter *) le->data;
+
+		json_t *stats = json_object ();
+		(void) json_object_set_new (stats, "name", json_string (limiter->name->str));
+		(void) json_object_set_new (stats, "n_limited", json_integer ((json_int_t) CERVER_STATS_GET (limiter->n_limited)));
+		(void) json_object_set_new (stats, "n_saturated", json_integer ((json_int_t) CERVER_STATS_GET (limiter->n_saturated)));
+		(void) json_object_set_new (stats, "n_replaced", json_integer ((json_int_t) CERVER_STATS_GET (limiter->n_replaced)));
+
+		(void) json_array_append_new (limiters, stats);
+	}
+
+	(void) json_object_set_new (json, "limiters", limiters);
+
+}
+
 char *http_cerver_admin_generate_routes_stats_json (
 	const HttpCerver *http_cerver
 ) {
@@ -731,6 +755,8 @@ char *http_cerver_admin_generate_routes_stats_json (
 		http_cerver_admin_handler_connections_stats (http_cerver, json);
 
 		http_cerver_admin_handler_health_stats (http_cerver, json);
+
+		http_cerver_admin_handler_limiters_stats (http_cerver, json);
 
 		json_string = json_dumps (json, 0);
 
