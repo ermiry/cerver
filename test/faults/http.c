@@ -10,11 +10,15 @@
 #include <cerver/config.h>
 
 #include <cerver/core/cerver.h>
+#include <cerver/core/end.h>
 #include <cerver/core/listener.h>
+#include <cerver/core/start.h>
 #include <cerver/handler/handler.h>
 
+#include <cerver/http/core/admin.h>
 #include <cerver/http/core/handler.h>
 #include <cerver/http/core/http.h>
+#include <cerver/http/core/metrics.h>
 #include <cerver/http/core/pairs.h>
 #include <cerver/http/core/public.h>
 #include <cerver/http/core/routes.h>
@@ -26,6 +30,7 @@
 #include "../test.h"
 #include "faults.h"
 #include "http.h"
+#include "sweep.h"
 
 // the allocations of HTTP that fail, with a fault injected in one of its calls
 
@@ -41,6 +46,10 @@
 
 // the characters of the path are the only calloc () of its size, and its String the only malloc () of its size
 #define FAULTS_HTTP_STATIC_PATH			"/tmp/cerver-faults-static-path"
+
+// the cerver without its routes, that never listens
+#define FAULTS_HTTP_TREE_PORT			7096
+#define FAULTS_HTTP_TREE_QUEUE			10
 
 // a pair without memory for its key is not added (it copied the key into NULL)
 static void faults_http_query_pairs (void) {
@@ -296,6 +305,147 @@ static void faults_http_route_listeners (void) {
 
 }
 
+typedef enum FaultsHttpTreePart {
+
+	FAULTS_HTTP_TREE_PART_TREE,
+	FAULTS_HTTP_TREE_PART_GROUPS,
+	FAULTS_HTTP_TREE_PART_COMPATIBILITY,
+	FAULTS_HTTP_TREE_PART_VALIDATORS,
+	FAULTS_HTTP_TREE_PARTS
+
+} FaultsHttpTreePart;
+
+// the runs of the sweep that left the cerver without each part
+static unsigned int faults_http_tree_missing[FAULTS_HTTP_TREE_PARTS] = { 0 };
+
+static bool faults_http_tree_count_missing (const HttpTree *tree) {
+
+	const bool missing[FAULTS_HTTP_TREE_PARTS] = {
+		!tree, tree && !tree->groups, tree && !tree->compatibility_endpoints, tree && !tree->validators
+	};
+
+	bool retval = false;
+	for (unsigned int part = 0; part < FAULTS_HTTP_TREE_PARTS; part++) {
+		if (missing[part]) faults_http_tree_missing[part] += 1;
+		retval = retval || missing[part];
+	}
+
+	return retval;
+
+}
+
+static bool faults_http_tree_validate (const char *value, const size_t length) {
+
+	return value && length;
+
+}
+
+// what an application calls before the start
+// returns true with all of its routes, one that is missing must be an error of the start
+static bool faults_http_tree_settings (HttpCerver *http_cerver) {
+
+	bool complete = false;
+
+	http_cerver_set_method_not_allowed (http_cerver, true);
+	http_cerver_set_method_not_allowed_handler (http_cerver, faults_http_handler);
+	http_cerver_set_trailing_slash (http_cerver, HTTP_TRAILING_SLASH_STRICT);
+	http_cerver_set_max_route_params (http_cerver, HTTP_TREE_DEFAULT_MAX_PARAMS);
+
+	(void) http_cerver_register_param_validator (http_cerver, "faults", faults_http_tree_validate);
+	(void) http_cerver_add_before (http_cerver, NULL);
+	(void) http_cerver_add_after (http_cerver, NULL);
+
+	HttpGroup *group = http_cerver_group_create (http_cerver, "api");
+	if (group) {
+		test_check_ptr (http_cerver->tree->groups);
+
+		HttpGroup *child = http_group_create (group, "items");
+		complete = http_group_get (child, "/:id", faults_http_handler) && http_group_get (child, "/list", faults_http_handler)
+			&& http_group_get (child, "/last", faults_http_handler);
+	}
+
+	if (!http_cerver->tree) {
+		test_check_null_ptr (http_cerver_routes_error (http_cerver));
+		test_check_unsigned_eq (http_cerver_routes_errors_count (http_cerver), 0, NULL);
+	}
+
+	return complete;
+
+}
+
+// a cerver without a part of its routes does not compile them & has metrics, the sweep checks that nothing leaks
+static void faults_http_tree_create (void *data) {
+
+	(void) data;
+
+	HttpCerver *http_cerver = http_cerver_create (NULL);
+	if (http_cerver) {
+		http_cerver_enable_admin_routes (http_cerver, true);
+
+		const bool incomplete = faults_http_tree_count_missing (http_cerver->tree);
+
+		const bool complete = faults_http_tree_settings (http_cerver);
+
+		str_delete (http_cerver_metrics_generate (http_cerver));
+
+		const u8 result = http_cerver_routes_compile (http_cerver);
+		if (incomplete || !complete) test_check_unsigned_eq (result, 1, "a cerver without its routes was compiled");
+
+		http_cerver_delete (http_cerver);
+	}
+
+}
+
+static void faults_http_tree_remove (HttpCerver *http_cerver, const FaultsHttpTreePart part) {
+
+	HttpTree *tree = http_cerver->tree;
+	DoubleList **list = NULL;
+
+	switch (part) {
+		case FAULTS_HTTP_TREE_PART_GROUPS: list = &tree->groups; break;
+		case FAULTS_HTTP_TREE_PART_COMPATIBILITY: list = &tree->compatibility_endpoints; break;
+		case FAULTS_HTTP_TREE_PART_VALIDATORS: list = &tree->validators; break;
+
+		default: break;
+	}
+
+	if (list) {
+		dlist_delete (*list);
+		*list = NULL;
+	}
+
+	else {
+		http_tree_delete (tree);
+		http_cerver->tree = NULL;
+	}
+
+}
+
+// a cerver without a part of its routes returns an error when it starts
+static void faults_http_tree_start (const FaultsHttpTreePart part) {
+
+	Cerver *cerver = cerver_create_web ("faults-tree", FAULTS_HTTP_TREE_PORT, FAULTS_HTTP_TREE_QUEUE);
+	test_check_ptr (cerver);
+
+	faults_http_tree_remove ((HttpCerver *) cerver->cerver_data, part);
+
+	test_check_unsigned_eq (cerver_start (cerver), 1, "a cerver without its routes was started");
+	test_check_unsigned_eq (cerver_teardown (cerver), 0, NULL);
+
+}
+
+static void faults_http_tree (void) {
+
+	faults_sweep_path ("routes tree", faults_http_tree_create, NULL);
+
+	for (unsigned int part = 0; part < FAULTS_HTTP_TREE_PARTS; part++) {
+		test_check_unsigned_ne (faults_http_tree_missing[part], 0);
+
+		faults_http_tree_start ((FaultsHttpTreePart) part);
+	}
+
+}
+
 static unsigned int faults_http_triggered (void) {
 
 	return faults_triggered (FAULTS_FUNCTION_MALLOC) + faults_triggered (FAULTS_FUNCTION_CALLOC);
@@ -358,6 +508,8 @@ void faults_tests_http (void) {
 	faults_http_static_path ();
 
 	faults_http_route_listeners ();
+
+	faults_http_tree ();
 
 	faults_http_receive_create ();
 
