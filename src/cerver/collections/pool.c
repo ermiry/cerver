@@ -146,8 +146,13 @@ int pool_init (
 
 			for (unsigned int i = 0; i < n_elements; i++) {
 				void *element = produce ();
-				if (element) errors |= pool_push (pool, element);
-				else errors = 1;
+				if (!element) errors = 1;
+
+				// it is not in the pool
+				else if (pool_push (pool, element)) {
+					pool_destroy_element (pool, element);
+					errors = 1;
+				}
 			}
 
 			retval = errors;

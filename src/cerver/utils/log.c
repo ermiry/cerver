@@ -474,7 +474,7 @@ CERVER_PRINTF_FORMAT (4, 0) static void cerver_log_internal (
 			);
 		}
 
-		(void) pool_push (log_pool, log);
+		if (pool_push (log_pool, log)) cerver_log_delete (log);
 	}
 
 }
@@ -497,7 +497,7 @@ CERVER_PRINTF_FORMAT (4, 0) static void cerver_log_internal_with_time (
 			LOG_TIME_TYPE_BOTH, log_output_type
 		);
 
-		(void) pool_push (log_pool, log);
+		if (pool_push (log_pool, log)) cerver_log_delete (log);
 	}
 
 }
@@ -524,7 +524,7 @@ CERVER_PRINTF_FORMAT (2, 0) static void cerver_log_internal_raw (
 			default: break;
 		}
 
-		(void) pool_push (log_pool, log);
+		if (pool_push (log_pool, log)) cerver_log_delete (log);
 	}
 
 }
