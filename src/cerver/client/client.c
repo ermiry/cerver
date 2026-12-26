@@ -1553,7 +1553,7 @@ static void client_connection_add_found (void *client_ptr, void *add_ptr) {
 
 	if (!client->drop_client && dlist_is_not_empty (client->connections)) {
 		if (!connection_register_to_client (client, add->connection)) add->client = client;
-		else add->connection->client = NULL;
+		else __atomic_store_n (&add->connection->client, (Client *) NULL, __ATOMIC_RELEASE);
 	}
 
 	(void) pthread_mutex_unlock (client->connections->mutex);

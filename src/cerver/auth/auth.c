@@ -289,7 +289,7 @@ static Client *auth_create_new_client (
 
 	Client *client = client_create ();
 	if (client && connection_register_to_client (client, packet->connection)) {
-		packet->connection->client = NULL;
+		__atomic_store_n (&packet->connection->client, (Client *) NULL, __ATOMIC_RELEASE);
 
 		client_delete (client);
 		client = NULL;

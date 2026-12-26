@@ -252,7 +252,7 @@ static bool admin_connection_add (
 		if (!connection_register_to_client (admin->client, connection)) *added = admin;
 
 		else {
-			connection->client = NULL;
+			__atomic_store_n (&connection->client, (Client *) NULL, __ATOMIC_RELEASE);
 			(void) admin_cerver_poll_unregister_connection (admin_cerver, connection);
 		}
 	}

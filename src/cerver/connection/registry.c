@@ -133,7 +133,7 @@ u8 connection_register_to_client (Client *client, Connection *connection) {
 	u8 retval = 1;
 
 	if (client && connection) {
-		connection->client = client;
+		__atomic_store_n (&connection->client, client, __ATOMIC_RELEASE);
 
 		if (!dlist_insert_at_end (client->connections, connection)) {
 			#ifdef CERVER_DEBUG
