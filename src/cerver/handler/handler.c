@@ -3358,7 +3358,10 @@ void cerver_new_connection_release (
 		cerver->info->name, connection->socket->sock_fd
 	);
 
-	client_set_dropped (client);
+	// the actions of its events do not delete it again
+	(void) pthread_mutex_lock (client->connections->mutex);
+	(void) client_take_end (client);
+	(void) pthread_mutex_unlock (client->connections->mutex);
 
 	// the action of an event could join its client to a lobby
 	game_connection_end (cerver, client, connection);

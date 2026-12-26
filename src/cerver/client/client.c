@@ -793,19 +793,43 @@ void client_got_disconnected (Client *client) {
 
 }
 
+// called with the mutex of the connections
 static bool client_is_received (Client *client) {
 
 	bool received = false;
-
-	(void) pthread_mutex_lock (client->connections->mutex);
 
 	for (ListElement *le = dlist_start (client->connections); le && !received; le = le->next) {
 		received = connection_is_received ((Connection *) le->data);
 	}
 
+	return received;
+
+}
+
+// what a thread that drops a client has to do
+typedef enum ClientDrop {
+
+	CLIENT_DROP_NONE,			// another thread ends the client, or it already did
+	CLIENT_DROP_REQUEST,		// the threads that receive from its connections end it
+	CLIENT_DROP_END				// this thread ends it, and no other one can
+
+} ClientDrop;
+
+// a client that nobody receives from does not get another player nor more connections
+static ClientDrop client_drop_take (Client *client) {
+
+	ClientDrop drop = CLIENT_DROP_NONE;
+
+	(void) pthread_mutex_lock (client->connections->mutex);
+
+	if (!client->ended) {
+		if (client_is_received (client) || client_is_starting (client)) drop = CLIENT_DROP_REQUEST;
+		else if (client_take_end (client)) drop = CLIENT_DROP_END;
+	}
+
 	(void) pthread_mutex_unlock (client->connections->mutex);
 
-	return received;
+	return drop;
 
 }
 
@@ -817,18 +841,23 @@ void client_drop (Cerver *cerver, Client *client) {
 		// the receive loop removes its peers, and the last one deletes the client
 		if (udp_client_drop (cerver, client)) return;
 
-		// the threads that receive from its connections remove them, and the last one deletes the client
-		if (client_is_received (client) || client_is_starting (client)) {
-			(void) client_disconnect_request (cerver, client, NULL);
-			return;
+		switch (client_drop_take (client)) {
+			// the threads that receive from its connections remove them, and the last one deletes the client
+			case CLIENT_DROP_REQUEST:
+				(void) client_disconnect_request (cerver, client, NULL);
+				break;
+
+			// nobody receives from it, so its player leaves its lobby here
+			case CLIENT_DROP_END:
+				game_client_end (cerver, client);
+
+				client_unregister_from_cerver (cerver, client);
+				client_delete (client);
+				break;
+
+			// a handler can have a packet of a client that ended
+			default: break;
 		}
-
-		// nobody receives from it, so its player leaves its lobby here, and it does not get another one
-		client_set_dropped (client);
-		game_client_end (cerver, client);
-
-		client_unregister_from_cerver (cerver, client);
-		client_delete (client);
 	}
 
 }
@@ -1017,8 +1046,7 @@ static ClientConnectionTaken client_connection_take_from_cerver (
 	// the application can take the connections out before their threads end,
 	// and the thread that runs an event of the client ends it after the action
 	result.last = dlist_is_empty (client->connections) && (result.taken || !client->drop_client)
-		&& !client_is_starting (client);
-	if (result.last) client->drop_client = true;
+		&& !client_is_starting (client) && client_take_end (client);
 
 	(void) pthread_mutex_unlock (client->connections->mutex);
 	game_cerver_unlock (cerver);
@@ -1220,11 +1248,9 @@ static void client_start_release (const ClientStart *start, const i32 sock_fd) {
 
 	(void) pthread_mutex_lock (client->connections->mutex);
 
-	const bool last = dlist_is_empty (client->connections);
 	const bool disconnected = client->drop_client;
-
-	if (last) client->drop_client = true;
-	else client_start_remove (start);
+	const bool last = dlist_is_empty (client->connections) && client_take_end (client);
+	if (!last) client_start_remove (start);
 
 	(void) pthread_mutex_unlock (client->connections->mutex);
 
