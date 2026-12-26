@@ -1,3 +1,4 @@
+#include <assert.h>
 #include <errno.h>
 #include <stdbool.h>
 #include <stdio.h>
@@ -341,17 +342,32 @@ Client *client_new (void) {
 		client->recycle_next = NULL;
 
 		client->receive_resync = CLIENT_DEFAULT_RECEIVE_RESYNC;
+
+		client->ended = false;
+		client->references = 1;
 	}
 
 	return client;
 
 }
 
-void client_delete (void *ptr) {
+Client *client_reference (Client *client) {
 
-	if (ptr) {
-		Client *client = (Client *) ptr;
+	const unsigned int previous = __atomic_fetch_add (&client->references, 1, __ATOMIC_RELAXED);
 
+	#ifdef CERVER_DEBUG
+	assert (previous);
+	#else
+	(void) previous;
+	#endif
+
+	return client;
+
+}
+
+void client_unreference (Client *client) {
+
+	if (!__atomic_sub_fetch (&client->references, 1, __ATOMIC_ACQ_REL)) {
 		str_delete (client->session_id);
 		client->session_id = NULL;
 
@@ -364,10 +380,6 @@ void client_delete (void *ptr) {
 			pthread_mutex_destroy (client->handlers_lock);
 			free (client->handlers_lock);
 		}
-
-		handler_delete (client->app_packet_handler);
-		handler_delete (client->app_error_packet_handler);
-		handler_delete (client->custom_packet_handler);
 
 		for (unsigned int i = 0; i < CLIENT_MAX_EVENTS; i++)
 			if (client->events[i]) client_event_delete (client->events[i]);
@@ -382,6 +394,58 @@ void client_delete (void *ptr) {
 
 		// the stats, the lock and the synchronization values live inside the client
 		client_recycle (client);
+	}
+
+}
+
+bool client_take_end (Client *client) {
+
+	const bool taken = !client->ended;
+
+	client->drop_client = true;
+	client->ended = true;
+
+	return taken;
+
+}
+
+// a client that never had its list, or whose teardown already released it, has no connections
+static void client_end_connections (Client *client) {
+
+	if (client->connections) {
+		(void) pthread_mutex_lock (client->connections->mutex);
+		(void) client_take_end (client);
+		(void) pthread_mutex_unlock (client->connections->mutex);
+
+		// without the mutex: a packet of their send queues can have the last reference of another client
+		Connection *connection = NULL;
+		while ((connection = (Connection *) dlist_remove_start (client->connections))) {
+			connection_delete (connection);
+		}
+	}
+
+}
+
+// the client ends here with its connections, and the packets that wait for the thread of a handler
+// can still have its memory
+void client_delete (void *ptr) {
+
+	if (ptr) {
+		Client *client = (Client *) ptr;
+
+		client_end_connections (client);
+
+		// the packets in the queues of its own handlers have references to it
+		handler_delete (client->app_packet_handler);
+		client->app_packet_handler = NULL;
+
+		handler_delete (client->app_error_packet_handler);
+		client->app_error_packet_handler = NULL;
+
+		handler_delete (client->custom_packet_handler);
+		client->custom_packet_handler = NULL;
+
+		client_unreference (client);
 	}
 
 }
