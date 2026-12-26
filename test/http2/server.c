@@ -7297,7 +7297,9 @@ static void test_server_events_preface (void) {
 	const char *preface = HTTP2_CLIENT_PREFACE;
 	for (size_t index = 0; index < HTTP2_CLIENT_PREFACE_SIZE; index++) {
 		http2_client_send_raw (&client, &preface[index], 1);
-		(void) http2_client_quiet (&client, 1);
+
+		// the settings of the cerver can arrive right after the last byte
+		if (index < (HTTP2_CLIENT_PREFACE_SIZE - 1)) (void) http2_client_quiet (&client, 1);
 	}
 
 	http2_client_send_settings (&client, NULL, NULL, 0);
