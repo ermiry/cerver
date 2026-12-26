@@ -78,6 +78,7 @@ extern "C" {
 
 struct _Cerver;
 struct _Client;
+struct _ClientTls;
 struct _Connection;
 struct _Packet;
 struct _PacketsPerType;
@@ -378,6 +379,12 @@ struct _Client {
 	 */
 	bool receive_resync;
 
+	/**
+	 * @brief The TLS of the TCP connections of the client, NULL without it (see client_set_tls ()).
+	 * @since 3.0b-28
+	 */
+	struct _ClientTls *tls;
+
 };
 
 /** @brief A client, see struct _Client. */
@@ -614,6 +621,9 @@ CERVER_EXPORT void client_drop (
  * @param[in] connection the connection
  * @retval 0 the connection was added
  * @retval 1 a NULL argument or it could not be added
+ * @note The connection takes the TLS of the client in its next connect (): one that is already connected stays as
+ * it is.
+ * @warning A connection whose thread runs must not be moved to another client: its thread keeps using the first one.
  */
 CERVER_EXPORT u8 client_connection_add (
 	Client *client, struct _Connection *connection
@@ -626,6 +636,7 @@ CERVER_EXPORT u8 client_connection_add (
  * @param[in] connection the connection
  * @retval 0 the connection was removed
  * @retval 1 a NULL argument or the client does not have it
+ * @note A connection that connected for a client with TLS never connects without it: see client_set_tls ().
  */
 CERVER_EXPORT u8 client_connection_remove (
 	Client *client, struct _Connection *connection
@@ -736,6 +747,21 @@ CERVER_PRIVATE Client *client_remove_from_cerver (
  * @note For the internal methods of cerver.
  */
 CERVER_PRIVATE u8 client_register_to_cerver (
+	struct _Cerver *cerver, Client *client
+);
+
+/**
+ * @brief Registers a client to the cerver without its poll: its connections and its clients. For a client whose
+ * connection has TLS, that enters the poll as the last step of its registration, once the client got what the
+ * cerver sends first and its events ran.
+ *
+ * @param[in,out] cerver the cerver
+ * @param[in] client the client
+ * @retval 0 the client was registered
+ * @retval 1 on error, the client is not registered and the caller releases it with its connections
+ * @note For the internal methods of cerver.
+ */
+CERVER_PRIVATE u8 client_register_to_cerver_unpolled (
 	struct _Cerver *cerver, Client *client
 );
 
@@ -893,6 +919,7 @@ CERVER_EXPORT struct _Connection *client_connection_create (
  * @param[in] connection the connection
  * @retval 0 the connection was registered
  * @retval 1 a NULL argument or it could not be added
+ * @note As with client_connection_add (), the connection takes the TLS of the client in its next connect ().
  */
 CERVER_EXPORT int client_connection_register (
 	Client *client, struct _Connection *connection
@@ -905,6 +932,7 @@ CERVER_EXPORT int client_connection_register (
  * @param[in] connection the connection
  * @retval 0 the connection was unregistered
  * @retval 1 a NULL argument or the connection does not belong to the client
+ * @note A connection that connected for a client with TLS never connects without it: see client_set_tls ().
  */
 CERVER_EXPORT int client_connection_unregister (
 	Client *client, struct _Connection *connection

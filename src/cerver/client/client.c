@@ -34,6 +34,8 @@
 
 #include "cerver/threads/thread.h"
 
+#include "cerver/tls/internal.h"
+
 #include "cerver/utils/log.h"
 #include "cerver/utils/utils.h"
 
@@ -220,6 +222,12 @@ static void client_recycle (Client *client) {
 
 	dlist_reset (client->connections);
 
+	// after its connections: they count in it until their sockets are deleted
+	if (client->tls) {
+		client_tls_delete (client->tls);
+		client->tls = NULL;
+	}
+
 	if (freelist_push (&client_recycled, client)) {
 		client_destroy (client);
 	}
@@ -298,6 +306,8 @@ Client *client_new (void) {
 		client->recycle_next = NULL;
 
 		client->receive_resync = CLIENT_DEFAULT_RECEIVE_RESYNC;
+
+		client->tls = NULL;
 	}
 
 	return client;
