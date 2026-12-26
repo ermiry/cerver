@@ -1,3 +1,4 @@
+#include <errno.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -8,9 +9,11 @@
 #include <arpa/inet.h>
 #include <dlfcn.h>
 #include <netinet/in.h>
+#include <poll.h>
 #include <pthread.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/time.h>
 #include <unistd.h>
 
@@ -91,6 +94,7 @@
 #define POLLS_GAME_TYPES				(GAME_PACKET_TYPE_LOBBY_DESTROY + 1)
 
 typedef void (*PollsLock)(const Cerver *);
+typedef int (*PollsPoll)(struct pollfd *, nfds_t, int);
 typedef unsigned int (*PollsThreadCreate)(ThreadGroup *, void *(*) (void *), void *);
 typedef u8 (*PollsConnectionRemove)(Client *, Connection *);
 typedef int (*PollsInsert)(DoubleList *, const void *);
@@ -214,6 +218,9 @@ static u32 polls_max_players = 0;
 
 // the places of the main poll of the next cerver, 0 for the ones of the other tests
 static u32 polls_places = 0;
+
+// the poll of a lobby fails while it is set
+static bool polls_poll_fails = false;
 
 // the client that this thread ends, until it takes its connection out
 static __thread Client *polls_ending = NULL;
@@ -2179,6 +2186,33 @@ unsigned int thread_group_create (ThreadGroup *group, void *(*work) (void *), vo
 
 }
 
+// the last fd of the poll of a lobby is the pipe that wakes it up, no other poll of the cerver has one
+static bool polls_is_of_lobby (const struct pollfd *fds, const nfds_t n_fds) {
+
+	struct stat status;
+
+	return n_fds && !fstat (fds[n_fds - 1].fd, &status) && S_ISFIFO (status.st_mode);
+
+}
+
+int poll (struct pollfd *fds, nfds_t n_fds, int timeout) {
+
+	static PollsPoll next = NULL;
+
+	PollsPoll found = __atomic_load_n (&next, __ATOMIC_ACQUIRE);
+	if (!found) {
+		polls_symbol_next ("poll", &found, sizeof (PollsPoll));
+		__atomic_store_n (&next, found, __ATOMIC_RELEASE);
+	}
+
+	int retval = -1;
+	if (__atomic_load_n (&polls_poll_fails, __ATOMIC_ACQUIRE) && polls_is_of_lobby (fds, n_fds)) errno = ENOMEM;
+	else retval = found (fds, n_fds, timeout);
+
+	return retval;
+
+}
+
 // the client that was released does not have connections here, and it was not deleted yet
 u8 client_connection_remove (Client *client, Connection *connection) {
 
@@ -2930,6 +2964,43 @@ static void test_polls_many_players (void) {
 
 }
 
+// a lobby whose poll fails ends once, and the cerver attends its players
+static void test_polls_failed (void) {
+
+	PollsCerver polls;
+	PollsPlayer owner, player;
+	polls_cerver_start (&polls, &polls_config);
+
+	polls_connect (&owner, &polls);
+	polls_create (&owner);
+	polls_connect (&player, &polls);
+	polls_join (&player, owner.summary.id);
+	polls_start (&owner);
+	polls_ping (&owner, POLLS_APP_LAST, polls_lobby_packets);
+
+	__atomic_store_n (&polls_poll_fails, true, __ATOMIC_RELEASE);
+	polls_send_one (&player, polls_app_packet (POLLS_APP_LAST));
+	polls_check_event (CERVER_EVENT_LOBBY_DESTROY, 1);
+	__atomic_store_n (&polls_poll_fails, false, __ATOMIC_RELEASE);
+	test_check_unsigned_eq (polls_read (&polls_end_callbacks), 1, NULL);
+
+	// both of them share the counter of the packets
+	polls_wait (&player, &player.app[POLLS_APP_LAST], 1);
+	polls_ping (&owner, POLLS_APP_LAST, polls_cerver_packets);
+	polls_ping (&player, POLLS_APP_LAST, polls_cerver_packets);
+
+	// the owner can play again
+	polls_play_again (&owner);
+
+	polls_close (&player);
+	polls_close (&owner);
+	polls_check_event (CERVER_EVENT_LOBBY_DESTROY, 2);
+	polls_check_event (CERVER_EVENT_CLIENT_DROPPED, 2);
+
+	polls_cerver_stop (&polls);
+
+}
+
 void game_tests_polls (void) {
 
 	(void) printf ("Testing GAME polls...\n");
@@ -2983,6 +3054,7 @@ void game_tests_polls (void) {
 	test_run (test_polls_session_max_held);
 	test_run (test_polls_many_places);
 	test_run (test_polls_many_players);
+	test_run (test_polls_failed);
 
 	(void) printf ("Done with GAME polls tests!\n\n");
 
