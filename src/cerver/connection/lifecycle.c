@@ -20,6 +20,7 @@
 #include "cerver/auth/auth.h"
 #include "cerver/auth/sessions.h"
 #include "cerver/client/client.h"
+#include "cerver/connection/end.h"
 #include "cerver/connection/internal.h"
 #include "cerver/connection/lifecycle.h"
 #include "cerver/connection/update.h"
@@ -421,12 +422,19 @@ static unsigned int connection_start_send (Connection *connection) {
 
 	__atomic_store_n (&connection->send_thread_running, true, __ATOMIC_SEQ_CST);
 
+	pthread_t send_thread_id = 0;
 	if (!thread_create_joinable (
-		&connection->send_thread_id,
+		&send_thread_id,
 		connection_send_thread,
 		connection
 	)) {
-		retval = 0;
+		__atomic_store_n (&connection->send_thread_id, send_thread_id, __ATOMIC_SEQ_CST);
+
+		// the connection ended after it was checked, and its end did not find the thread
+		const bool ended = __atomic_load_n (&connection->ended, __ATOMIC_SEQ_CST);
+		if (ended) connection_stop_send (connection);
+
+		retval = ended ? 1 : 0;
 	}
 
 	else {
@@ -450,7 +458,10 @@ unsigned int connection_start (Connection *connection) {
 
 	unsigned int retval = 1;
 
-	if (connection && connection_is_active (connection)) {
+	if (
+		connection && connection_is_active (connection)
+		&& !__atomic_load_n (&connection->ended, __ATOMIC_SEQ_CST)
+	) {
 		retval = 0;
 
 		if (
