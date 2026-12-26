@@ -68,7 +68,7 @@ typedef struct LobbyEnding {
 } LobbyEnding;
 
 // what lobby_new () creates: the lobby, that is the first field, with what its end needs
-// all is used with the lock of the game cerver
+// all is used with the lock of the game cerver, except game_data_users, that is atomic
 typedef struct LobbyData {
 
 	Lobby lobby;
@@ -80,6 +80,9 @@ typedef struct LobbyData {
 	// the last thread of the lobby ends it
 	bool deferred;
 	bool was_in_game;
+
+	// the lobby and its packet handlers that run, the last one releases the data of the game
+	u32 game_data_users;
 
 	LobbyEnding ending;
 
@@ -245,6 +248,8 @@ Lobby *lobby_new (void) {
 
 		lobby->update_started = false;
 		lobby->update = NULL;
+
+		data->game_data_users = 1;
 
 		(void) pthread_mutex_init (&lobby->stop_mutex, NULL);
 		(void) pthread_cond_init (&lobby->stop_cond, NULL);
@@ -773,6 +778,38 @@ static void lobby_game_data_release (Lobby *lobby) {
 
 }
 
+// the end of a lobby does not wait for its packet handlers, that can still use the data of the game
+static void lobby_game_data_end (Lobby *lobby) {
+
+	if (!__atomic_sub_fetch (&lobby_data (lobby)->game_data_users, 1, __ATOMIC_ACQ_REL)) {
+		lobby_game_data_release (lobby);
+	}
+
+}
+
+// each packet does it, so it does not take the lock that all the lobbies of the cerver share
+bool lobby_handler_start (Lobby *lobby) {
+
+	u32 *users = &lobby_data (lobby)->game_data_users;
+
+	// the data that was released is not used again
+	u32 current = __atomic_load_n (users, __ATOMIC_ACQUIRE);
+	while (current && !__atomic_compare_exchange_n (
+		users, &current, current + 1, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE
+	));
+
+	bool started = (current != 0);
+	if (started && !lobby_is_running (lobby)) {
+		lobby_game_data_end (lobby);
+		started = false;
+	}
+
+	return started;
+
+}
+
+void lobby_handler_end (Lobby *lobby) { lobby_game_data_end (lobby); }
+
 static void lobby_ending_start (LobbyEnding *ending, Lobby *lobby) {
 
 	ending->lobby = lobby;
@@ -877,7 +914,7 @@ static void lobby_end_finish (Lobby *lobby) {
 
 	cerver_event_trigger_lobby (CERVER_EVENT_LOBBY_DESTROY, cerver, NULL, NULL, lobby);
 
-	lobby_game_data_release (lobby);
+	lobby_game_data_end (lobby);
 
 	lobby_ending_end (&lobby_data (lobby)->ending);
 
