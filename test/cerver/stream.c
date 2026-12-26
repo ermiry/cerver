@@ -96,8 +96,11 @@
 #define STREAM_REQUEST_DROP_OWN		1005
 #define STREAM_REQUEST_DISCONNECT	1006
 #define STREAM_REQUEST_KEEP			1007
+#define STREAM_REQUEST_BROADCAST	1008
 
 #define STREAM_DISCONNECT_ROUNDS	400
+#define STREAM_BROADCAST_CLIENTS	8
+#define STREAM_BROADCAST_SIZE		(16 * 1024 * 1024)
 
 // the authentication fits in the first buffer of the on hold connections, and not even a header in the second one
 #define STREAM_HOLD_SIZE			1024
@@ -3083,6 +3086,112 @@ static void stream_wait_packet (const int fd, const PacketType packet_type) {
 
 }
 
+typedef struct StreamBroadcast {
+
+	Cerver *cerver;
+	Packet *packet;
+	u8 result;
+	size_t sent;
+
+} StreamBroadcast;
+
+static void *stream_broadcast_thread (void *broadcast_ptr) {
+
+	StreamBroadcast *broadcast = (StreamBroadcast *) broadcast_ptr;
+
+	broadcast->result = cerver_broadcast_to_all_clients (broadcast->cerver, broadcast->packet, &broadcast->sent);
+
+	return NULL;
+
+}
+
+// every client gets the packet, and the node of another tree gets nothing
+static void test_stream_broadcast (void) {
+
+	const u16 port = stream_port++;
+	Cerver *cerver = stream_cerver_create (port, CERVER_HANDLER_TYPE_POLL);
+
+	StreamCerver stream;
+	stream_cerver_start (&stream, cerver, port);
+
+	int fds[STREAM_BROADCAST_CLIENTS];
+	for (unsigned int i = 0; i < STREAM_BROADCAST_CLIENTS; i++) fds[i] = stream_connect (port);
+	stream_expect_clients (cerver, STREAM_BROADCAST_CLIENTS);
+
+	Packet *packet = packet_create_request (PACKET_TYPE_APP, STREAM_REQUEST_BROADCAST);
+	test_check_ptr (packet);
+
+	size_t sent = 0;
+	test_check_unsigned_eq (cerver_broadcast_to_all_clients (NULL, packet, &sent), 1, NULL);
+	test_check_unsigned_eq (cerver_broadcast_to_all_clients (cerver, NULL, &sent), 1, NULL);
+	test_check_unsigned_eq (cerver_broadcast_to_all_clients (cerver, packet, &sent), 0, NULL);
+	test_check_unsigned_eq (sent, STREAM_BROADCAST_CLIENTS, NULL);
+
+	client_broadcast_to_all_avl (cerver->clients->root, cerver, packet);
+	for (unsigned int i = 0; i < STREAM_BROADCAST_CLIENTS; i++) {
+		stream_wait_packet (fds[i], PACKET_TYPE_APP);
+		stream_wait_packet (fds[i], PACKET_TYPE_APP);
+	}
+
+	const u64 packets = __atomic_load_n (&cerver->stats->sent_packets->n_app_packets, __ATOMIC_SEQ_CST);
+	AVLNode other;
+	(void) memset (&other, 0, sizeof (AVLNode));
+	other.id = cerver->clients->root->id;
+	client_broadcast_to_all_avl (&other, cerver, packet);
+	stream_expect_stat (&cerver->stats->sent_packets->n_app_packets, packets, "a node of no tree got the packet");
+
+	packet_delete (packet);
+	for (unsigned int i = 0; i < STREAM_BROADCAST_CLIENTS; i++) (void) close (fds[i]);
+	stream_expect_clients (cerver, 0);
+	stream_cerver_stop (&stream);
+
+}
+
+// a client that does not read keeps the thread that sends, the others connect and leave meanwhile
+static void test_stream_broadcast_slow (void) {
+
+	const u16 port = stream_port++;
+	Cerver *cerver = stream_cerver_create (port, CERVER_HANDLER_TYPE_POLL);
+
+	StreamCerver stream;
+	stream_cerver_start (&stream, cerver, port);
+
+	const int slow = stream_connect (port);
+	stream_expect_clients (cerver, 1);
+
+	char *data = (char *) calloc (1, STREAM_BROADCAST_SIZE);
+	test_check_ptr (data);
+	StreamBroadcast broadcast = { cerver, NULL, 1, 0 };
+	broadcast.packet = packet_generate_request (PACKET_TYPE_APP, STREAM_REQUEST_BROADCAST, data, STREAM_BROADCAST_SIZE);
+	test_check_ptr (broadcast.packet);
+
+	pthread_t thread = 0;
+	test_check_int_eq (pthread_create (&thread, NULL, stream_broadcast_thread, &broadcast), 0, NULL);
+
+	for (unsigned int i = 0; i < STREAM_ROUNDS; i++) {
+		const int fd = stream_connect (port);
+		stream_expect_clients (cerver, 2);
+		stream_send_packet (fd, PACKET_TYPE_APP, 0);
+		test_check_unsigned_eq (test_wait_counter (&stream_app_packets, i + 1, TEST_WAIT_SECONDS), i + 1, NULL);
+		(void) close (fd);
+		stream_expect_clients (cerver, 1);
+	}
+
+	test_check_int_eq (pthread_tryjoin_np (thread, NULL), EBUSY, "the client got the packet without reading it");
+
+	// it leaves while the packet is sent to it
+	(void) close (slow);
+	stream_thread_join (thread, "cerver_broadcast_to_all_clients () did not return");
+	test_check_unsigned_eq (broadcast.result, 0, NULL);
+	test_check_unsigned_eq (broadcast.sent, 0, NULL);
+
+	packet_delete (broadcast.packet);
+	free (data);
+	stream_expect_clients (cerver, 0);
+	stream_cerver_stop (&stream);
+
+}
+
 // only a cerver with a files cerver as its data handles the requests for files:
 // the others answer with an error, and the connection goes on
 static void stream_files_request (
@@ -3176,6 +3285,8 @@ static const StreamTest stream_tests[] = {
 	{ "closed-by-other", test_stream_closed_by_other },
 	{ "closed-by-other-disconnect", test_stream_closed_by_other_disconnect },
 	{ "closed-by-other-threads", test_stream_closed_by_other_threads },
+	{ "broadcast", test_stream_broadcast },
+	{ "broadcast-slow", test_stream_broadcast_slow },
 	{ "disconnect-accepted", test_stream_disconnect_accepted },
 	{ "disconnect-accepted-thread", test_stream_disconnect_accepted_thread },
 	{ "disconnect-race", test_stream_disconnect_race },
