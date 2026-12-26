@@ -4373,12 +4373,37 @@ static void server_tests_model (const CerverHandlerType handler_type) {
 	test_run (test_server_default_headers);
 	test_run (test_server_stop_before_start);
 
-	test_run (test_server_out_of_fds);
-	test_run (test_server_zero_fd);
-
 	(void) alarm (0);
 
 	server_test_handler_type = CERVER_HANDLER_TYPE_THREADS;
+
+}
+
+static void server_tests_children_model (const CerverHandlerType handler_type) {
+
+	server_test_handler_type = handler_type;
+
+	test_run (test_server_out_of_fds);
+	test_run (test_server_zero_fd);
+
+	server_test_handler_type = CERVER_HANDLER_TYPE_THREADS;
+
+}
+
+// the cervers that run in a child of the process: they are the first ones, because a child that is created while a
+// thread of another test still ends can not create its own with TSan
+void http_tests_server_children (void) {
+
+	(void) printf ("Testing HTTP server in a child...\n");
+
+	(void) alarm (SERVER_TEST_ALARM);
+
+	server_tests_children_model (CERVER_HANDLER_TYPE_THREADS);
+	server_tests_children_model (CERVER_HANDLER_TYPE_EVENTS);
+
+	(void) alarm (0);
+
+	(void) printf ("Done!\n");
 
 }
 
