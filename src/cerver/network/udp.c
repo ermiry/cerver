@@ -27,6 +27,7 @@
 #include "cerver/core/end.h"
 #include "cerver/core/internal.h"
 #include "cerver/core/listener.h"
+#include "cerver/game/internal.h"
 #include "cerver/handler/errors.h"
 #include "cerver/handler/events.h"
 #include "cerver/handler/handler.h"
@@ -157,13 +158,27 @@ static void udp_session_remove (Cerver *cerver, const Client *client) {
 }
 
 // the connection leaves its client, that is released with its last connection
-// the lock of the peers must be held
+// the lock of the peers must not be held
 static void udp_client_release (Cerver *cerver, Client *client, Connection *connection) {
 
-	(void) dlist_remove (client->connections, connection, NULL);
+	// the threads that send to its lobby read its connections with this lock
+	game_cerver_lock (cerver);
+	(void) pthread_mutex_lock (&cerver->udp->lock);
 
-	if (!dlist_size (client->connections)) {
-		udp_session_remove (cerver, client);
+	// the connections of the peers have the same fd, so they are compared by their pointers
+	(void) dlist_remove (client->connections, connection, client_connection_same);
+
+	const bool last = !dlist_size (client->connections);
+	if (last) udp_session_remove (cerver, client);
+
+	(void) pthread_mutex_unlock (&cerver->udp->lock);
+	game_cerver_unlock (cerver);
+
+	// without its session id no other peer finds it
+	if (last) {
+		// the application could have joined it to a lobby, whose actions run without the lock
+		client_set_dropped (client);
+		game_client_end (cerver, client);
 
 		CERVER_STATS_SUBTRACT (cerver->stats->current_n_connected_clients, 1);
 
@@ -215,6 +230,8 @@ static Client *udp_client_join_session (
 
 	Client *client = NULL;
 
+	// the threads that send to its lobby read its connections with this lock
+	game_cerver_lock (cerver);
 	(void) pthread_mutex_lock (&cerver->udp->lock);
 
 	Client *found = (Client *) htab_get (
@@ -226,6 +243,7 @@ static Client *udp_client_join_session (
 	}
 
 	(void) pthread_mutex_unlock (&cerver->udp->lock);
+	game_cerver_unlock (cerver);
 
 	return client;
 
@@ -246,11 +264,7 @@ static void udp_peer_free (UdpPeer *peer) {
 
 	Cerver *cerver = peer->cerver;
 
-	if (peer->client) {
-		(void) pthread_mutex_lock (&cerver->udp->lock);
-		udp_client_release (cerver, peer->client, peer->connection);
-		(void) pthread_mutex_unlock (&cerver->udp->lock);
-	}
+	if (peer->client) udp_client_release (cerver, peer->client, peer->connection);
 
 	connection_delete (peer->connection);
 
@@ -734,10 +748,7 @@ static void udp_auth_failed (Cerver *cerver, UdpPeer *peer, const char *message)
 // a pending peer that could not finish its authentication leaves the client that it got
 static void udp_auth_client_release (Cerver *cerver, UdpPeer *peer) {
 
-	(void) pthread_mutex_lock (&cerver->udp->lock);
 	udp_client_release (cerver, peer->client, peer->connection);
-	(void) pthread_mutex_unlock (&cerver->udp->lock);
-
 	peer->client = NULL;
 
 	udp_auth_failed (cerver, peer, udp_auth_internal_error);
