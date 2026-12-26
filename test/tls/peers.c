@@ -2451,6 +2451,24 @@ bool tls_test_resumes (struct ssl_session_st *session, void *context) {
 
 }
 
+bool tls_test_token_available (void) {
+
+	return peers_token_available ();
+
+}
+
+void tls_test_token_settings (void *settings_ptr) {
+
+	TlsSettings *settings = (TlsSettings *) settings_ptr;
+
+	test_check_true (peers_token ());
+	test_check_unsigned_eq (tls_settings_set_key_store (settings, PEERS_TEST_TOKEN_STORE, NULL), 0, NULL);
+	test_check_unsigned_eq (
+		tls_settings_add_certificate (settings, peers_certificates->server_chain, PEERS_TEST_TOKEN_KEY), 0, NULL
+	);
+
+}
+
 bool tls_test_staples (void *context) {
 
 	PeersServer server;

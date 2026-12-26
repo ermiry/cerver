@@ -256,6 +256,8 @@ extern void tls_tests_pair (const TestCertificates *certificates);
 
 extern void tls_tests_peers (const TestCertificates *certificates);
 
+extern void tls_tests_blocking (const TestCertificates *certificates);
+
 // after tls_tests_peers (), with its certificates: a whole handshake of a client that is not the one of cerver with a
 // context of the provider (a CryptoTlsContext); returns the session of the client, to resume it
 extern struct ssl_session_st *tls_test_session (void *context);
@@ -269,6 +271,16 @@ extern bool tls_test_staples (void *context);
 // what the transport of TLS of the event loops does with the output of a connection, in memory
 extern void tls_tests_secure (const TestCertificates *certificates);
 
+// whether the key of a cerver can be in the token of the tests; it prints why when it can not
+extern bool tls_test_token_available (void);
+
+// the certificate of the server with its key in the token, made the first time
+extern void tls_test_token_settings (void *settings);
+
 extern void tls_tests_cervers (const TestCertificates *certificates);
+
+extern void tls_tests_served (const TestCertificates *certificates);
+
+extern void tls_tests_client (const TestCertificates *certificates);
 
 #endif
