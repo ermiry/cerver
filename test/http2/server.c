@@ -23,6 +23,7 @@
 
 #include <cerver/http/core/context.h>
 #include <cerver/http/core/http.h>
+#include <cerver/http/core/limiter.h>
 #include "cerver/http/core/connection.h"
 #include "cerver/http/core/internal.h"
 #include <cerver/http/core/limits.h>
@@ -422,6 +423,10 @@ static const char *server_test_post_rest = {
 	"OST /http2/ok HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
 };
 
+#define SERVER_TEST_LIMITER_HOUR				(60 * 60 * 1000)
+#define SERVER_TEST_STATUS_LIMITED				429
+#define SERVER_TEST_STATUS_SATURATED			503
+
 static unsigned int server_test_port = SERVER_TEST_PORT_BASE;
 
 // the requests that the ok route handled, added by the threads of the cervers
@@ -515,6 +520,19 @@ static void server_test_pieces_handler (CerverHttpContext *context) {
 	}
 
 	test_check_unsigned_eq (cerver_http_response_stream_end (context), 0, NULL);
+
+}
+
+// a response in pieces whose handler could not produce the rest
+static void server_test_pieces_aborted_handler (CerverHttpContext *context) {
+
+	test_check_unsigned_eq (cerver_http_response_stream_begin (context), 0, NULL);
+
+	test_check_unsigned_eq (
+		cerver_http_response_stream_write (context, server_test_piece, sizeof (server_test_piece) - 1), 0, NULL
+	);
+
+	test_check_unsigned_eq (cerver_http_response_stream_abort (context), 0, NULL);
 
 }
 
@@ -758,6 +776,43 @@ static void server_order_routes (CerverHttp *http_cerver) {
 
 }
 
+// the limits of the routes of test_server_limits (): one request in an hour, and one at the same time
+static void server_test_limits_routes (CerverHttp *http_cerver, CerverHttpGroup *group) {
+
+	CerverHttpLimiter *rate = cerver_http_limiter_create (http_cerver, "rate");
+	cerver_http_limiter_set_rate (rate, 1, SERVER_TEST_LIMITER_HOUR, 1);
+	cerver_http_endpoint_set_limiter (cerver_http_group_get (group, "limited", server_test_ok_handler), rate);
+
+	CerverHttpLimiter *places = cerver_http_limiter_create (http_cerver, "places");
+	cerver_http_limiter_set_max_concurrent (places, 1);
+
+	CerverHttpEndpoint *placed = cerver_http_group_get (group, "placed", server_test_held_handler);
+	cerver_http_endpoint_set_pool (placed, HTTP_POOL_DEFAULT_NAME);
+	cerver_http_endpoint_set_limiter (placed, places);
+
+}
+
+// more than the default of the headers of a response
+#define SERVER_TEST_HEADERS_MAX				(1 << 16)
+
+#define SERVER_TEST_LONG_HEADER_SIZE		50000
+
+// a response whose header is encoded in several frames; the bytes of an 'X' are not compressed
+static void server_test_long_header_handler (CerverHttpContext *context) {
+
+	char *value = (char *) malloc (SERVER_TEST_LONG_HEADER_SIZE + 1);
+	test_check_ptr (value);
+	(void) memset (value, 'X', SERVER_TEST_LONG_HEADER_SIZE);
+	value[SERVER_TEST_LONG_HEADER_SIZE] = '\0';
+
+	test_check_unsigned_eq (cerver_http_response_add_header_with_name (context, "x-long", value), 0, NULL);
+
+	free (value);
+
+	(void) cerver_http_response_send (context, "long", strlen ("long"));
+
+}
+
 static void server_test_routes (CerverHttp *http_cerver) {
 
 	server_order_routes (http_cerver);
@@ -766,8 +821,15 @@ static void server_test_routes (CerverHttp *http_cerver) {
 	CerverHttpGroup *group = cerver_http_group_create (http_cerver, "http2");
 	test_check_ptr (group);
 
+	server_test_limits_routes (http_cerver, group);
+
 	test_check_ptr (cerver_http_group_get (group, "ok", server_test_ok_handler));
-	test_check_ptr (cerver_http_group_post (group, "ok", server_test_ok_handler));
+	test_check_ptr (cerver_http_group_get (group, "headers/long", server_test_long_header_handler));
+
+	// it takes the forms of the test of their limit
+	CerverHttpEndpoint *ok = cerver_http_group_post (group, "ok", server_test_ok_handler);
+	test_check_ptr (ok);
+	cerver_http_endpoint_set_modifier (ok, HTTP_ROUTE_MODIFIER_MULTI_PART);
 
 	// the same handler in a thread of the pool of the cerver: its response goes to its loop through its queue
 	CerverHttpEndpoint *pool = cerver_http_group_get (group, "pool", server_test_ok_handler);
@@ -829,6 +891,7 @@ static void server_test_routes (CerverHttp *http_cerver) {
 	cerver_http_endpoint_set_pool (deferred, HTTP_POOL_DEFAULT_NAME);
 
 	// the same ones for a response that is deferred after its first piece
+	test_check_ptr (cerver_http_group_get (group, "pieces/aborted", server_test_pieces_aborted_handler));
 	test_check_ptr (cerver_http_group_get (group, "deferred/pieces", server_test_deferred_pieces_handler));
 
 	CerverHttpEndpoint *deferred_pieces = cerver_http_group_get (
@@ -933,6 +996,7 @@ static ServerTest *server_test_start_with (const Http2Settings *settings, const 
 	CerverHttp *http_cerver = cerver_http_get (cerver);
 
 	cerver_http_set_not_found_handler (http_cerver);
+	cerver_http_set_max_response_headers_size (http_cerver, SERVER_TEST_HEADERS_MAX);
 
 	test_check_unsigned_eq (cerver_http_set_http2 (http_cerver, true), 0, NULL);
 	test_check_true (cerver_http_get_http2 (http_cerver));
@@ -2532,6 +2596,34 @@ static void test_server_empty (void) {
 
 }
 
+// what was written of an aborted response arrives, and then the reset of its stream: its connection goes on
+static void test_server_pieces_aborted (void) {
+
+	ServerTest *server = server_test_start (NULL);
+
+	Http2TestClient client;
+	http2_client_connect (&client, server->port);
+
+	Http2TestResponse response;
+	http2_client_get (&client, 1, "/http2/pieces/aborted", &response);
+
+	test_check_true (response.reset);
+	test_check_unsigned_eq (response.reset_error, HTTP2_ERROR_INTERNAL_ERROR, NULL);
+	test_check_unsigned_eq (response.status, SERVER_TEST_STATUS_OK, NULL);
+	test_check_unsigned_eq (response.body_size, sizeof (server_test_piece) - 1, NULL);
+	http2_client_response_end (&response);
+
+	http2_client_get (&client, 3, "/http2/ok", &response);
+	test_check_false (response.reset);
+	test_check_unsigned_eq (response.status, SERVER_TEST_STATUS_OK, NULL);
+	http2_client_response_end (&response);
+
+	http2_client_close (&client);
+
+	server_test_stop (server);
+
+}
+
 // a response in pieces has no length and no chunks: each piece is DATA, and an empty frame ends its stream
 static void test_server_pieces (void) {
 
@@ -2886,6 +2978,55 @@ static void test_server_reset_pool (void) {
 	test_check_true (stats.n_reset_streams == 1);
 	test_check_true (stats.n_stream_errors == 0);
 	test_check_true (stats.n_connection_errors == 0);
+
+	http2_client_close (&client);
+
+	server_test_stop (server);
+
+}
+
+static void server_test_check_limited (Http2TestClient *client, const u32 stream_id, const char *path, const unsigned int status) {
+
+	Http2TestResponse response;
+	http2_client_get (client, stream_id, path, &response);
+	test_check_unsigned_eq (response.status, status, NULL);
+	test_check_ptr (http2_client_response_field (&response, "retry-after"));
+	test_check_false (response.reset);
+	http2_client_response_end (&response);
+
+}
+
+// each stream is a request for the limiters: one that is rejected ends alone, its connection goes on, and one
+// that its client resets gives its place back
+static void test_server_limits (void) {
+
+	ServerTest *server = server_test_start (NULL);
+
+	const unsigned int handled = __atomic_load_n (&server_test_handled, __ATOMIC_SEQ_CST);
+
+	Http2TestClient client;
+	http2_client_connect (&client, server->port);
+
+	Http2TestResponse response;
+	http2_client_get (&client, 1, "/http2/limited", &response);
+	server_test_check_ok (&response);
+	http2_client_response_end (&response);
+
+	server_test_check_limited (&client, 3, "/http2/limited", SERVER_TEST_STATUS_LIMITED);
+
+	server_test_held_request (&client, 5, "/http2/placed");
+	server_test_check_limited (&client, 7, "/http2/placed", SERVER_TEST_STATUS_SATURATED);
+
+	http2_client_send_word (&client, HTTP2_FRAME_TYPE_RST_STREAM, 5, HTTP2_ERROR_CANCEL);
+	server_test_check_ping (&client);
+	server_test_held_release (handled + 1);
+
+	// the place was given back when the handler ended
+	http2_client_get (&client, 9, "/http2/placed", &response);
+	server_test_check_ok (&response);
+	http2_client_response_end (&response);
+
+	test_check_true (server_test_stats (server).n_connection_errors == 0);
 
 	http2_client_close (&client);
 
@@ -6643,6 +6784,37 @@ static void test_server_update_repeated (void) {
 
 }
 
+// the limit of the headers of a response is the one of its cerver in a stream too, and the next response is right
+static void test_server_long_header (void) {
+
+	ServerTest *server = server_test_start (NULL);
+
+	Http2TestClient client;
+	http2_client_connect (&client, server->port);
+	client.auto_window = true;
+
+	Http2TestResponse response;
+
+	http2_client_request (&client, 1, "GET", "/http2/headers/long", NULL, 0, true);
+	http2_client_response_init (&response, 1);
+	test_check_true (http2_client_collect (&client, &response, 1, HTTP2_TEST_CLIENT_TIMEOUT));
+	test_check_unsigned_eq (response.status, HTTP_STATUS_OK, NULL);
+	test_check_ptr (http2_client_response_field (&response, "x-long"));
+	test_check_unsigned_eq (response.longest_value, SERVER_TEST_LONG_HEADER_SIZE, NULL);
+	test_check_true (response.block_size >= SERVER_TEST_LONG_HEADER_SIZE);
+	http2_client_response_end (&response);
+
+	http2_client_request (&client, 3, "GET", "/http2/ok", NULL, 0, true);
+	http2_client_response_init (&response, 3);
+	test_check_true (http2_client_collect (&client, &response, 1, HTTP2_TEST_CLIENT_TIMEOUT));
+	server_test_check_ok (&response);
+	http2_client_response_end (&response);
+
+	http2_client_close (&client);
+	server_test_stop (server);
+
+}
+
 static ServerTest *server_test_start_streams (void) {
 
 	Http2Settings settings;
@@ -7241,6 +7413,7 @@ void http2_tests_server (void) {
 	test_run (test_server_concurrent_pool);
 	test_run (test_server_empty);
 	test_run (test_server_pieces);
+	test_run (test_server_pieces_aborted);
 	test_run (test_server_file);
 	test_run (test_server_file_short);
 
@@ -7267,12 +7440,14 @@ void http2_tests_server (void) {
 	test_run (test_server_buffered_limit);
 	test_run (test_server_buffered_hold);
 	test_run (test_server_form_limit);
+	test_run (test_server_long_header);
 	test_run (test_server_form_hold);
 	test_run (test_server_buffered_release);
 	test_run (test_server_buffered_idle);
 	test_run (test_server_buffered_late);
 
 	test_run (test_server_reset_pool);
+	test_run (test_server_limits);
 	test_run (test_server_close_pool);
 	test_run (test_server_reset_read);
 	test_run (test_server_window_negative);

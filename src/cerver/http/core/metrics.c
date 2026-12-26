@@ -15,6 +15,7 @@
 
 #include "cerver/http/core/http.h"
 #include "cerver/http/core/internal.h"
+#include "cerver/http/core/limiters.h"
 #include "cerver/http/core/metrics.h"
 #include "cerver/http/core/pool.h"
 #include "cerver/http/requests/request.h"
@@ -143,6 +144,27 @@ static const HttpMetricsRequests http_metrics_requests[] = {
 
 #define HTTP_METRICS_VANISHED_NAME				"cerver_http_vanished_requests_total"
 #define HTTP_METRICS_VANISHED_FORMAT			HTTP_METRICS_VANISHED_NAME "{stage=\"%s\"} %zu\n"
+
+#define HTTP_METRICS_LIMITER_FORMAT				"%s{limiter=\"%s\"} %zu\n"
+
+static const HttpMetricsRequests http_metrics_limiters[] = {
+	{
+		"cerver_http_limiter_limited_total", "The requests that a limiter answered with 429.",
+		offsetof (HttpLimiter, n_limited)
+	},
+	{
+		"cerver_http_limiter_saturated_total", "The requests that a limiter answered with 503.",
+		offsetof (HttpLimiter, n_saturated)
+	},
+	{
+		"cerver_http_limiter_replaced_total", "The clients that a limiter forgot before their time.",
+		offsetof (HttpLimiter, n_replaced)
+	}
+};
+
+static const size_t http_metrics_n_limiters = (
+	sizeof (http_metrics_limiters) / sizeof (HttpMetricsRequests)
+);
 
 static const size_t http_metrics_n_requests = (
 	sizeof (http_metrics_requests) / sizeof (HttpMetricsRequests)
@@ -309,6 +331,41 @@ static void http_metrics_vanished (String *metrics, const HttpCerver *http_cerve
 				CERVER_STATS_GET (http_cerver->n_vanished_requests[stage])
 			)
 		);
+	}
+
+}
+
+static void http_metrics_limiters_counter (
+	String *metrics, const HttpCerver *http_cerver, const HttpMetricsRequests *counter
+) {
+
+	char line[HTTP_METRICS_LINE_SIZE] = { 0 };
+
+	http_metrics_header (metrics, counter->name, counter->help, http_metrics_type_counter);
+
+	for (const ListElement *le = cerver_http_limiters_first (http_cerver); le; le = le->next) {
+		const HttpLimiter *limiter = (const HttpLimiter *) le->data;
+		const size_t *field = (const size_t *) ((const char *) limiter + counter->offset);
+
+		char name[HTTP_METRICS_LABEL_SIZE] = { 0 };
+		http_metrics_label_escape (limiter->name->str, name);
+
+		http_metrics_append (
+			metrics, line,
+			snprintf (
+				line, HTTP_METRICS_LINE_SIZE, HTTP_METRICS_LIMITER_FORMAT,
+				counter->name, name, CERVER_STATS_GET (*field)
+			)
+		);
+	}
+
+}
+
+// the requests that each limiter rejected, only with limiters
+static void http_metrics_limiters_all (String *metrics, const HttpCerver *http_cerver) {
+
+	for (size_t idx = 0; cerver_http_limiters_first (http_cerver) && (idx < http_metrics_n_limiters); idx++) {
+		http_metrics_limiters_counter (metrics, http_cerver, &http_metrics_limiters[idx]);
 	}
 
 }
@@ -1105,6 +1162,8 @@ String *cerver_http_metrics_generate (const HttpCerver *http_cerver) {
 			http_metrics_aborted (metrics, http_cerver);
 
 			http_metrics_vanished (metrics, http_cerver);
+
+			http_metrics_limiters_all (metrics, http_cerver);
 
 			http_metrics_thpool (metrics, http_cerver);
 

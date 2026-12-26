@@ -58,6 +58,17 @@ CERVER_EXPORT void cerver_http_set_compression_min_size (
 );
 
 /**
+ * @brief Sets the most bytes that cerver_http_response_send_video () sends for a range without an end (`bytes=N-`).
+ *
+ * @param[in,out] http_cerver the CerverHttp
+ * @param[in] chunk_size the bytes, 0 sets the default, #CERVER_HTTP_DEFAULT_VIDEO_CHUNK_SIZE
+ * @since 3.0b-31
+ */
+CERVER_EXPORT void cerver_http_set_video_chunk_size (
+	CerverHttp *http_cerver, const size_t chunk_size
+);
+
+/**
  * @brief Sets the level of the compression of the responses.
  *
  * @param[in,out] http_cerver the CerverHttp

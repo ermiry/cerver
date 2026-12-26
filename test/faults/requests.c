@@ -18,7 +18,12 @@
 
 #include <cerver/http/core/context.h>
 #include "cerver/http/core/handler.h"
+#include <cerver/http/core/health.h>
 #include <cerver/http/core/http.h>
+#include "cerver/http/core/internal.h"
+#include <cerver/http/core/limiter.h>
+#include "cerver/http/core/limiters.h"
+#include "cerver/http/core/types.h"
 #include "cerver/http/requests/multipart.h"
 #include <cerver/http/requests/request.h>
 #include <cerver/http/responses/response.h>
@@ -91,6 +96,13 @@ static unsigned int requests_failed = 0;
 // the ones that were answered with a 431
 static unsigned int requests_limited = 0;
 
+#define REQUESTS_LIMITER_HOUR				(60 * 60 * 1000)
+
+static char requests_over_rate[] = { "GET /api/rate HTTP/1.1\r\nHost: localhost\r\n\r\n" };
+static char requests_without_place[] = { "GET /api/place HTTP/1.1\r\nHost: localhost\r\n\r\n" };
+
+static CerverHttpLimiter *requests_places = NULL;
+
 #pragma region cerver
 
 static void requests_check_value (const CerverHttpView value) {
@@ -129,6 +141,14 @@ static void requests_form_handler (CerverHttpContext *context) {
 	}
 
 	requests_handled_send (context);
+
+}
+
+static void requests_limited_handler (CerverHttpContext *context) {
+
+	requests_handled += 1;
+
+	(void) cerver_http_response_send_common (context, CERVER_HTTP_COMMON_RESPONSE_OK);
 
 }
 
@@ -187,6 +207,14 @@ static void requests_cerver_create (void) {
 	(void) cerver_http_group_post (api, "form", requests_form_handler);
 	(void) cerver_http_group_get (api, "file", requests_file_handler);
 	(void) cerver_http_group_get (api, "headers", requests_headers_handler);
+
+	CerverHttpLimiter *rate = cerver_http_limiter_create (http_cerver, "rate");
+	cerver_http_limiter_set_rate (rate, 1, REQUESTS_LIMITER_HOUR, 1);
+	cerver_http_endpoint_set_limiter (cerver_http_group_get (api, "rate", requests_limited_handler), rate);
+
+	requests_places = cerver_http_limiter_create (http_cerver, "places");
+	cerver_http_limiter_set_max_concurrent (requests_places, 1);
+	cerver_http_endpoint_set_limiter (cerver_http_group_get (api, "place", requests_limited_handler), requests_places);
 
 	CerverHttpEndpoint *parts = cerver_http_group_post (api, "parts", requests_parts_handler);
 	cerver_http_endpoint_set_modifier (parts, HTTP_ROUTE_MODIFIER_MULTI_PART);
@@ -412,6 +440,84 @@ static void requests_responses_header (void) {
 
 }
 
+// a request over a limit never gets to its handler, also without memory for its response
+static void requests_over_limit_feed (void *request_ptr) {
+
+	const unsigned int handled = requests_handled;
+
+	requests_feed (request_ptr);
+
+	test_check_unsigned_eq (requests_handled, handled, "a request over a limit was handled");
+
+}
+
+static void requests_over_limits (void) {
+
+	// the only request of the hour
+	const unsigned int handled = requests_handled;
+	requests_feed (requests_over_rate);
+	test_check_unsigned_eq (requests_handled, handled + 1, NULL);
+
+	faults_sweep_path ("request over a rate", requests_over_limit_feed, requests_over_rate);
+	test_check_ptr (strstr (requests_response, "\r\nRetry-After: "));
+
+	requests_places->n_concurrent = 1;
+	faults_sweep_path ("request without a place", requests_over_limit_feed, requests_without_place);
+	test_check_ptr (strstr (requests_response, "\r\nRetry-After: 1\r\n"));
+	test_check_unsigned_eq (requests_places->n_concurrent, 1, "a rejected request changed the places");
+	requests_places->n_concurrent = 0;
+
+	requests_sweep ("request with a place", requests_without_place);
+	test_check_unsigned_eq (requests_places->n_concurrent, 0, "a place was not given back");
+
+}
+
+static void requests_limiter_create (void *http_cerver_ptr) {
+
+	CerverHttp *http_cerver = (CerverHttp *) http_cerver_ptr;
+
+	CerverHttpLimiter *limiter = cerver_http_limiter_create (http_cerver, "sweep");
+	if (limiter) {
+		cerver_http_limiter_set_rate (limiter, 1, 1, 1);
+		if (http_limiter_init (limiter)) test_check_null_ptr (limiter->buckets);
+
+		test_check_true (dlist_remove_end (http_cerver->limiters) == limiter);
+		http_limiter_delete (limiter);
+	}
+
+}
+
+// a health listener without memory, whose address can not be read or whose thread can not be created: it leaves
+// nothing open, and it can start later
+static void requests_health_start (CerverHttp *http_cerver) {
+
+	static const FaultsFunction functions[] = { FAULTS_FUNCTION_SOCKET_NAME, FAULTS_FUNCTION_THREAD };
+
+	faults_arm (FAULTS_FUNCTION_CALLOC, true, FAULTS_ANY_SIZE);
+	test_check_unsigned_eq (cerver_http_set_health_listener (http_cerver, NULL, 0), 1, NULL);
+	faults_disarm (FAULTS_FUNCTION_CALLOC);
+	test_check_null_ptr (http_cerver->health);
+
+	test_check_unsigned_eq (cerver_http_set_health_listener (http_cerver, NULL, 0), 0, NULL);
+
+	for (size_t idx = 0; idx < (sizeof (functions) / sizeof (functions[0])); idx++) {
+		const unsigned int triggered = faults_triggered (functions[idx]);
+
+		faults_arm (functions[idx], true, FAULTS_ANY_SIZE);
+		test_check_unsigned_eq (cerver_http_health_start (http_cerver), 1, NULL);
+		faults_disarm (functions[idx]);
+
+		test_check_unsigned_eq (faults_triggered (functions[idx]), triggered + 1, NULL);
+	}
+
+	test_check_unsigned_eq (cerver_http_health_start (http_cerver), 0, NULL);
+	cerver_http_health_stop (http_cerver);
+
+	http_health_delete (http_cerver->health);
+	http_cerver->health = NULL;
+
+}
+
 #pragma endregion
 
 void faults_tests_requests (void) {
@@ -434,6 +540,11 @@ void faults_tests_requests (void) {
 	test_check_unsigned_eq (requests_limited, 0, NULL);
 
 	requests_responses_header ();
+
+	requests_over_limits ();
+	faults_sweep_path ("limiter create", requests_limiter_create, cerver_http_get (requests_cerver));
+
+	requests_health_start (cerver_http_get (requests_cerver));
 
 	test_check_unsigned_eq (cerver_teardown (requests_cerver), 0, NULL);
 	requests_cerver = NULL;

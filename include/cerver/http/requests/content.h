@@ -99,7 +99,9 @@ extern "C" {
 	XX(70,  ZIP,	zip, 	(ZIP archive),							application/zip)																\
 	XX(71,  3GP,	3gp, 	(3GPP audio/video container),			video/3gpp)																		\
 	XX(72,  3G2,	3g2, 	(3GPP2 audio/video container),			video/3gpp2)																	\
-	XX(73,  7Z,		7z, 	(7-zip archive),						application/x-7z-compressed)
+	XX(73,  7Z,		7z, 	(7-zip archive),						application/x-7z-compressed)													\
+	XX(74,  MOV,	mov, 	(QuickTime video),						video/quicktime)																\
+	XX(75,  MKV,	mkv, 	(Matroska video),						video/x-matroska)
 
 /**
  * @brief A content type, one `HTTP_CONTENT_TYPE_<name>` for each row of #HTTP_CONTENT_TYPE_MAP.
@@ -146,9 +148,9 @@ CERVER_PUBLIC const char *cerver_http_content_type_mime (
 );
 
 /**
- * @brief Returns the content type of a mime, compared exactly.
+ * @brief Returns the content type of a mime, compared without case and without its parameters.
  *
- * @param[in] mime_string the mime
+ * @param[in] mime_string the mime, or the value of a Content-Type, like "text/html; charset=utf-8"
  * @return the first row of #HTTP_CONTENT_TYPE_MAP with the mime, HTTP_CONTENT_TYPE_NONE for a NULL or an unknown
  * mime
  */
@@ -177,11 +179,12 @@ CERVER_PUBLIC const char *cerver_http_content_type_mime_with_extension (
 );
 
 /**
- * @brief Returns whether a content type is "application/json", compared without case.
+ * @brief Returns whether a content type is "application/json", compared without case and without its
+ * parameters.
  *
  * @param[in] description the value of a Content-Type
- * @return true for json, false for any other value or NULL
- * @note A value with parameters, like "application/json; charset=utf-8", is not json for it.
+ * @return true for json, also with parameters, like "application/json; charset=utf-8"; false for any other value or
+ * NULL
  */
 CERVER_PUBLIC bool cerver_http_content_type_is_json (
 	const char *description

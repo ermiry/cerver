@@ -70,6 +70,8 @@ extern void http_tests_keepalive (void);
 
 extern void http_tests_pools (void);
 
+extern void http_tests_limiter (void);
+
 extern void http_tests_loop (void);
 
 extern void http_tests_listeners (void);

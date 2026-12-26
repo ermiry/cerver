@@ -38,6 +38,7 @@
 #include "cerver/http/core/http.h"
 #include "cerver/http/core/https.h"
 #include "cerver/http/core/internal.h"
+#include "cerver/http/core/limiters.h"
 #include "cerver/http/core/recycle.h"
 #include "cerver/http/core/settings.h"
 #include "cerver/http/headers/fields.h"
@@ -91,6 +92,9 @@ int http_receive_reject (
 
 	if (!http_receive->responded) {
 		http_receive->receive_status = status;
+
+		// its client can read the response while the connection lingers
+		http_receive_limit_release (http_receive);
 
 		(void) http_response_send (response, http_receive);
 
