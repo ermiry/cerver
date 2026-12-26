@@ -641,7 +641,7 @@ String *http_cerver_metrics_generate (const HttpCerver *http_cerver) {
 
 			http_metrics_thpool (metrics, http_cerver);
 
-			if (http_cerver->tree) http_metrics_endpoints_all (metrics, http_cerver);
+			if (http_tree_is_complete (http_cerver->tree)) http_metrics_endpoints_all (metrics, http_cerver);
 		}
 	}
 

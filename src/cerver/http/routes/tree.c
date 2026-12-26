@@ -290,6 +290,11 @@ HttpEndpoint *http_endpoint_create (
 		endpoint->path = str_new (path);
 		endpoint->method = method;
 		endpoint->handler = handler;
+
+		if (!endpoint->path) {
+			http_endpoint_delete (endpoint);
+			endpoint = NULL;
+		}
 	}
 
 	return endpoint;
@@ -663,6 +668,8 @@ u8 http_tree_path_validate (
 
 #pragma region group
 
+#define HTTP_TREE_GROUP_MEMORY_ERROR		"group \"%s\" - there is no memory for it"
+
 static HttpGroup *http_group_new (void) {
 
 	HttpGroup *group = (HttpGroup *) malloc (sizeof (HttpGroup));
@@ -720,7 +727,15 @@ static HttpGroup *http_group_create_internal (
 			group->prefix = http_tree_path_join (parent_prefix, relative);
 			group->parent = parent;
 			group->tree = tree;
+
+			// without memory for one of its parts
+			if (!group->prefix || !group->groups || !group->endpoints) {
+				http_group_delete (group);
+				group = NULL;
+			}
 		}
+
+		if (!group) http_tree_error (tree, HTTP_TREE_GROUP_MEMORY_ERROR, relative);
 	}
 
 	return group;
@@ -739,7 +754,11 @@ HttpGroup *http_cerver_group_create (
 			http_cerver->tree, NULL, http_tree_root_path, prefix
 		);
 
-		if (group) (void) dlist_insert_at_end_unsafe (http_cerver->tree->groups, group);
+		if (group && dlist_insert_at_end_unsafe (http_cerver->tree->groups, group)) {
+			http_tree_error (http_cerver->tree, HTTP_TREE_GROUP_MEMORY_ERROR, group->prefix->str);
+			http_group_delete (group);
+			group = NULL;
+		}
 	}
 
 	return group;
@@ -758,7 +777,11 @@ HttpGroup *http_group_create (
 			parent->tree, parent, parent->prefix->str, prefix
 		);
 
-		if (group) (void) dlist_insert_at_end_unsafe (parent->groups, group);
+		if (group && dlist_insert_at_end_unsafe (parent->groups, group)) {
+			http_tree_error (parent->tree, HTTP_TREE_GROUP_MEMORY_ERROR, group->prefix->str);
+			http_group_delete (group);
+			group = NULL;
+		}
 	}
 
 	return group;
@@ -809,7 +832,19 @@ HttpEndpoint *http_group_route_add (
 				endpoint->stats = http_route_stats_new ();
 				endpoint->file_stats = http_route_file_stats_create ();
 
-				(void) dlist_insert_at_end_unsafe (group->endpoints, endpoint);
+				if (
+					!endpoint->stats || !endpoint->file_stats
+					|| dlist_insert_at_end_unsafe (group->endpoints, endpoint)
+				) {
+					http_endpoint_delete (endpoint);
+					endpoint = NULL;
+				}
+			}
+
+			if (!endpoint) {
+				http_tree_error (
+					group->tree, "route %s \"%s\" - there is no memory for it", http_request_method_str (method), path
+				);
 			}
 		}
 	}
@@ -1111,7 +1146,13 @@ static HttpRouteNode *http_route_node_static_get (
 	}
 
 	HttpRouteNode *child = http_route_node_new (HTTP_ROUTE_NODE_TYPE_STATIC);
-	if (child) child->segment = str_create_from_bytes (text, text_len);
+	if (child) {
+		child->segment = str_create_from_bytes (text, text_len);
+		if (!child->segment) {
+			http_route_node_delete (child);
+			child = NULL;
+		}
+	}
 
 	return http_route_node_children_add (&node->statics, &node->n_statics, child);
 
@@ -1320,6 +1361,13 @@ HttpTree *http_tree_create (HttpCerver *http_cerver) {
 
 }
 
+// a tree is kept without the lists that could not be allocated
+bool http_tree_is_complete (const HttpTree *tree) {
+
+	return tree && tree->groups && tree->compatibility_endpoints && tree->validators;
+
+}
+
 void http_tree_delete (void *tree_ptr) {
 
 	if (tree_ptr) {
@@ -1423,10 +1471,16 @@ static u8 http_tree_insert_name (
 		insert->extra_names, (insert->n_names + 1) * sizeof (char *)
 	);
 
-	if (!names) return 1;
+	char *copy = (names && name_len) ? strndup (name, name_len) : NULL;
 
-	insert->extra_names = names;
-	insert->extra_names[insert->n_names] = name_len ? strndup (name, name_len) : NULL;
+	if (names) insert->extra_names = names;
+
+	if (!names || (name_len && !copy)) {
+		(void) snprintf (insert->error, HTTP_TREE_ERROR_SIZE, "failed to allocate the name of a param");
+		return 1;
+	}
+
+	insert->extra_names[insert->n_names] = copy;
 	insert->n_names += 1;
 
 	return 0;
@@ -1665,7 +1719,13 @@ u8 http_tree_compile (HttpTree *tree) {
 
 	u8 errors = 0;
 
-	if (tree) {
+	if (!http_tree_is_complete (tree)) {
+		cerver_log_error ("[TREE] there was not enough memory to create the routes of the cerver!");
+
+		errors = 1;
+	}
+
+	else {
 		http_route_node_delete (tree->root);
 		tree->root = http_route_node_new (HTTP_ROUTE_NODE_TYPE_STATIC);
 		tree->n_endpoints = 0;

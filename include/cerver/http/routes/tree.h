@@ -1081,7 +1081,7 @@ CERVER_PRIVATE u8 http_tree_insert (
  *
  * @param[in,out] tree the tree
  * @retval 0 the tree was compiled
- * @retval 1 it was not (the cerver does not start)
+ * @retval 1 it was not, or it does not have one of its lists (the cerver does not start)
  * @note For the internal methods of cerver.
  */
 CERVER_PRIVATE u8 http_tree_compile (HttpTree *tree);

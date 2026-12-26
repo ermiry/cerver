@@ -699,7 +699,7 @@ void http_cerver_init_admin_routes (
 			);
 		}
 
-		else if (dlist_size (http_cerver->tree->groups)) {
+		else if (http_tree_is_complete (http_cerver->tree) && dlist_size (http_cerver->tree->groups)) {
 			(void) http_cerver_admin_group_init (
 				http_cerver,
 				(HttpGroup *) dlist_start (http_cerver->tree->groups)->data
