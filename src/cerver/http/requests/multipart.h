@@ -159,7 +159,8 @@ struct _MultiPart {
 
 	/** @brief The name of the part, taken from #params; it must not be deleted. */
 	const String *name;
-	// const String *filename;
+	/** @brief The filename as the client sent it, taken from #params; it must not be deleted. */
+	const String *original_filename;
 
 	/** @brief The length of #filename. */
 	int filename_len;
