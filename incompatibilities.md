@@ -3,6 +3,25 @@
 The changes of each version that can break code, binaries or peers built with the version before it, the newest first.
 Unlike `CHANGELOG.md`, which only has the current version, every entry stays here.
 
+## 2.0.2 (from 2.0.1)
+
+- **The static paths do not serve hidden files.** A file whose path inside the static path has a segment that starts with a
+  dot, like `/.env` or `/.git/config`, is answered as one that does not exist. `/.well-known` is served as the first segment,
+  but not the hidden files inside it. The real path is also checked, so a link to a hidden file is hidden too.
+- **The volumes of a ConfigMap or a Secret of Kubernetes keep their files in directories that start with `..`,** so
+  their files are hidden. To serve them, or any other hidden file, use `http_static_path_set_hidden_files (path, true)`. The
+  files that a handler sends, like with `http_response_send_file ()`, do not change.
+- **`HttpCerver`, `HttpReceive`, `HttpRoute`, `HttpRouteSettings` and `HttpStaticPath` have new fields at their end.**
+  `HttpRouteSettings` is inside `HttpEndpoint` and `HttpGroup`, so the fields after it move. Build again the applications
+  that read them; the ones that only use the functions of cerver do not need it.
+- **A request without memory for its route is answered with a 500.** It was a 200 of the default handler, or the answer of
+  the handler for the paths without a route.
+- **A request whose authentication handler sends its own rejection is a rejected one.** It was logged and counted as an
+  incomplete request, or as a completed one with `http_endpoint_set_authentication_with_body ()`. Its files are removed.
+- **The library exports new functions:** `http_limiter_*`, `http_cerver_limiter_create ()`, `http_*_set_limiter ()`,
+  `http_cerver_set_health_listener ()`, `http_cerver_get_health_port ()`, `http_cerver_is_ready ()`,
+  `http_static_path_set_hidden_files ()`, `http_response_stream_abort ()` and `http_response_header_add_with_name ()`.
+
 ## 2.0.1 (from 2.0)
 
 An application builds without changes. `FileCerver`, `MultiPart` and `CerverUdp` have a new field at their end,
