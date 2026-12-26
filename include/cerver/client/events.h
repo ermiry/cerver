@@ -121,7 +121,8 @@ typedef struct _ClientEvent ClientEvent;
  * @param[in] work the action
  * @param[in] work_args the arguments of the action
  * @param[in] delete_action_args releases the arguments when the action is unregistered, NULL to keep them
- * @param[in] create_thread true to run the action in its own thread
+ * @param[in] create_thread true to run the action in its own thread: the end of a connection does not wait for it, so
+ * the action must not use the connection of its data after that end; client_teardown () waits for it
  * @param[in] drop_after_trigger true to unregister the action after its first trigger
  * @retval 0 the action was registered
  * @retval 1 a NULL client, an event out of range, or it could not be allocated
@@ -343,7 +344,8 @@ typedef struct _ClientError ClientError;
  * @param[in] work the action
  * @param[in] work_args the arguments of the action
  * @param[in] delete_action_args releases the arguments when the action is unregistered, NULL to keep them
- * @param[in] create_thread true to run the action in its own thread
+ * @param[in] create_thread true to run the action in its own thread: the end of a connection does not wait for it, so
+ * the action must not use the connection of its data after that end; client_teardown () waits for it
  * @param[in] drop_after_trigger true to unregister the action after its first trigger
  * @retval 0 the action was registered
  * @retval 1 a NULL client, an error out of range, or it could not be allocated
