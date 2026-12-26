@@ -96,6 +96,15 @@ CERVER_HIDDEN u8 cerver_poll_reserve_connection (struct _Cerver *cerver, struct 
 
 /**
  * @internal
+ * @brief Checks if the main poll of the cerver has a fd, also when its place is only reserved.
+ *
+ * @param[in,out] cerver the cerver, with a main poll
+ * @param[in] sock_fd the fd
+ */
+CERVER_HIDDEN bool cerver_poll_has_sock_fd (struct _Cerver *cerver, const i32 sock_fd);
+
+/**
+ * @internal
  * @brief Checks if a connection has a slot of the main poll and it is not polled yet.
  *
  * @param[in] cerver the cerver
