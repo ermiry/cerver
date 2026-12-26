@@ -5497,6 +5497,75 @@ static void test_receive_loop_parked_place (Cerver *cerver) {
 
 }
 
+// the requests of a pipeline that is larger than what an idle connection keeps
+#define TEST_RECEIVE_IDLE_REQUESTS				128
+#define TEST_RECEIVE_IDLE_REQUEST				"GET /nothing HTTP/1.1\r\nHost: localhost:8080\r\n\r\n"
+
+// a connection that waits idle does not keep the memory of the largest pipeline that its client sent
+static void test_receive_loop_idle_memory (Cerver *cerver) {
+
+	current_case = "loop: the memory of an idle connection";
+	current_mode = "whole";
+
+	CerverHttp *http_cerver = cerver_http_get (cerver);
+	cerver_http_set_keep_alive (http_cerver, true);
+
+	test_receive_loop_start (cerver);
+
+	const size_t request_length = strlen (TEST_RECEIVE_IDLE_REQUEST);
+	const size_t length = request_length * TEST_RECEIVE_IDLE_REQUESTS;
+	test_check (length > HTTP_CONNECTION_REST_SIZE, "the pipeline is too small");
+
+	char *requests = (char *) malloc (length);
+	test_check_ptr (requests);
+	for (size_t offset = 0; offset < length; offset += request_length) {
+		(void) memcpy (requests + offset, TEST_RECEIVE_IDLE_REQUEST, request_length);
+	}
+
+	int fds[2] = { -1, -1 };
+	test_check_int_eq (socketpair (AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, fds), 0, NULL);
+
+	struct sockaddr_storage address;
+	(void) memset (&address, 0, sizeof (struct sockaddr_storage));
+	test_check_unsigned_eq (event_loop_adopt (receive_loop, fds[TEST_RECEIVE_SERVER], &address, CERVER_LISTENER_MAIN), 0, NULL);
+
+	const HttpConnection *connection = receive_loop->active;
+	test_check_ptr (connection);
+
+	test_check (
+		send (fds[TEST_RECEIVE_CLIENT], requests, length, MSG_NOSIGNAL) == (ssize_t) length, "the requests were not sent"
+	);
+
+	// the client reads all the responses: the connection waits idle after the last one
+	char response[TEST_RECEIVE_IDLE_REQUESTS];
+	unsigned int requests_seen = 0;
+	for (
+		unsigned int steps = 0;
+		((requests_seen < TEST_RECEIVE_IDLE_REQUESTS) || !event_loop_idle (receive_loop)) && (steps < TEST_RECEIVE_LOOP_STEPS);
+		steps++
+	) {
+		(void) event_loop_step (receive_loop, TEST_RECEIVE_LOOP_WAIT);
+
+		while (recv (fds[TEST_RECEIVE_CLIENT], response, sizeof (response), 0) > 0);
+
+		requests_seen = (unsigned int) connection->receive.n_requests;
+	}
+
+	test_check_unsigned_eq (requests_seen, TEST_RECEIVE_IDLE_REQUESTS, NULL);
+	test_check_unsigned_eq (event_loop_idle (receive_loop), 1, NULL);
+	test_check (connection->pending.size <= HTTP_CONNECTION_REST_SIZE, "an idle connection kept a large buffer");
+
+	(void) close (fds[TEST_RECEIVE_CLIENT]);
+	test_receive_loop_step_until (test_receive_loop_connections_count, 0);
+
+	free (requests);
+
+	cerver_http_set_keep_alive (http_cerver, false);
+
+	test_receive_loop_end ();
+
+}
+
 // a parked request whose pool has a place when its loop comes back late, after the end of its wait: the request
 // takes the place before the timers of the loop expire. Until the 3.0b-16 the loop looked at its parked requests
 // after its timers: the request was answered with 503 with its place free
@@ -5551,6 +5620,7 @@ static void test_receive_loop_parked (Cerver *cerver) {
 	test_receive_loop_parked_order (cerver);
 	test_receive_loop_parked_timeout (cerver);
 	test_receive_loop_parked_late (cerver);
+	test_receive_loop_idle_memory (cerver);
 	test_receive_loop_parked_wake (cerver);
 	test_receive_loop_parked_place (cerver);
 
