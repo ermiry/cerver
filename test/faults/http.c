@@ -372,6 +372,36 @@ static void faults_http_fields_handler (CerverHttpContext *context) {
 
 }
 
+// each allocation of a new web cerver fails in its own run: it is created whole or not at all
+static void faults_http_cerver_create (const FaultsFunction function) {
+
+	unsigned int triggered = 0;
+	unsigned int calls = 0;
+	unsigned int missing = 0;
+
+	do {
+		triggered = faults_triggered (function);
+
+		faults_arm_after (function, true, FAULTS_ANY_SIZE, calls);
+		Cerver *cerver = cerver_create_web (
+			FAULTS_CERVER_HTTP_NAME, FAULTS_CERVER_HTTP_PORT, CERVER_DEFAULT_CONNECTION_QUEUE
+		);
+		faults_disarm (function);
+
+		if (cerver) {
+			test_check (cerver_http_get (cerver) != NULL, "a web cerver was created without its data");
+			cerver_delete (cerver);
+		}
+
+		else missing += 1;
+
+		calls += 1;
+	} while (faults_triggered (function) > triggered);
+
+	test_check (missing > 0, "no cerver failed");
+
+}
+
 static Cerver *faults_cerver_http_create (void) {
 
 	Cerver *cerver = cerver_create (
@@ -550,6 +580,9 @@ void faults_tests_http (void) {
 	faults_http_bearer_arena (cerver_http_get (cerver));
 
 	test_check_unsigned_eq (cerver_teardown (cerver), 0, NULL);
+
+	faults_http_cerver_create (FAULTS_FUNCTION_MALLOC);
+	faults_http_cerver_create (FAULTS_FUNCTION_CALLOC);
 
 	faults_http_fields_grow ();
 
