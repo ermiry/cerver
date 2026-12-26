@@ -3,6 +3,29 @@
 The changes of each version that can break code, binaries or peers built with the version before it, the newest first.
 Unlike `CHANGELOG.md`, which only has the current version, every entry stays here.
 
+## 2.0.5 (from 2.0.4)
+
+An application does not need to be built again, unless it uses the `sizeof` of a `Connection`, or has one or a `Client` by
+value: both have new fields at their end, and the other fields keep their positions. In a 64-bit Linux a `Connection` has
+1152 bytes instead of 1136, and a `Client` still has 1632. A `Packet` does not change.
+
+- **The client and the connection of a packet can be used until the packet is deleted,** also in a handler that has its own
+  thread and when they ended before the packet was handled. The socket of that connection is closed: nothing is sent to it,
+  and the functions that end the client or the connection, or that add connections to the client, do nothing with them.
+- **The `delete_data` of a client can run in the thread of a handler,** when the last packet of a client that ended is
+  deleted, so after `CERVER_EVENT_CLIENT_DROPPED` or `CERVER_EVENT_CLIENT_DISCONNECTED`. There, it runs without any lock of
+  the cerver. The memory of a client that left is released when the handler of its last packet ends, or when the handler that
+  keeps its packets deletes them.
+- **A packet that goes through the queue of a handler takes a little longer:** about 16 ns (4 %), and about 65 ns (13 %)
+  when its connection is in a lobby. It is the time of an empty packet, without the one of the network. The packets of an
+  UDP cerver and the ones of a direct handler do not change.
+- **The packets that are in the queue of a handler when it stops are deleted,** without being handled.
+- **In an UDP cerver, a datagram from the address of an authenticated peer without its token does not count as one of the bad
+  packets of the peer.** It is dropped, and it still counts in the stats of the cerver.
+- **In an UDP cerver, `cerver_set_check_packets ()` and `cerver_set_on_hold_check_packets ()` check the version of each
+  datagram,** like in TCP. Both are off by default.
+- **The library exports a new function that is only for cerver:** `http_limiter_place_take ()`.
+
 ## 2.0.4 (from 2.0.3)
 
 - **The entity tag of every file changes once, and it is a strong one.** It was `W/"<size>-<mtime>"` and it is

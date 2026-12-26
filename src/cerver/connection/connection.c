@@ -1,3 +1,4 @@
+#include <assert.h>
 #include <errno.h>
 #include <stdbool.h>
 #include <stdio.h>
@@ -21,6 +22,7 @@
 #include "cerver/auth/sessions.h"
 #include "cerver/client/client.h"
 #include "cerver/client/handler.h"
+#include "cerver/client/internal.h"
 #include "cerver/connection/data.h"
 #include "cerver/connection/end.h"
 #include "cerver/connection/internal.h"
@@ -193,6 +195,10 @@ Connection *connection_new (void) {
 		connection->recycle_next = NULL;
 
 		connection->listener = CERVER_LISTENER_MAIN;
+
+		connection->references = 1;
+		connection->ended = false;
+		connection->held_client = NULL;
 	}
 
 	return connection;
@@ -230,18 +236,28 @@ static bool connection_delete_wait_update (Connection *connection) {
 
 }
 
-void connection_delete (void *connection_ptr) {
+Connection *connection_reference (Connection *connection) {
 
-	if (connection_ptr && connection_delete_wait_update ((Connection *) connection_ptr)) {
-		Connection *connection = (Connection *) connection_ptr;
+	const unsigned int previous = __atomic_fetch_add (&connection->references, 1, __ATOMIC_RELAXED);
 
-		connection_receiving_deleted (connection);
+	#ifdef CERVER_DEBUG
+	assert (previous);
+	#else
+	(void) previous;
+	#endif
 
-		// connection_close () closes the socket, so it must run before deleting it
-		if (connection_is_active (connection)) connection_close (connection);
+	return connection;
 
-		// a packet that was only partially received
-		receive_handle_end (&connection->receive_handle);
+}
+
+void connection_unreference (Connection *connection) {
+
+	if (!__atomic_sub_fetch (&connection->references, 1, __ATOMIC_ACQ_REL)) {
+		Client *held_client = connection->held_client;
+		connection->held_client = NULL;
+
+		// its thread was joined when the connection ended
+		connection_stop_send (connection);
 
 		socket_delete (connection->socket);
 
@@ -258,8 +274,6 @@ void connection_delete (void *connection_ptr) {
 
 		connection_remove_auth_data (connection);
 
-		// the send thread was already joined by the owner of the connection's end
-		connection_stop_send (connection);
 		job_queue_delete (connection->send_queue);
 
 		connection_stats_delete (connection, connection->stats);
@@ -267,6 +281,31 @@ void connection_delete (void *connection_ptr) {
 		connection_synchronization_delete (connection);
 
 		connection_recycle (connection);
+
+		if (held_client) client_unreference (held_client);
+	}
+
+}
+
+// the connection ends here, and the packets that wait for the thread of a handler can still have its memory
+void connection_delete (void *connection_ptr) {
+
+	if (connection_ptr && connection_delete_wait_update ((Connection *) connection_ptr)) {
+		Connection *connection = (Connection *) connection_ptr;
+
+		connection_receiving_deleted (connection);
+
+		// connection_close () closes the socket, so it must run before releasing it
+		if (connection_is_active (connection)) connection_close (connection);
+
+		// a packet that was only partially received
+		receive_handle_end (&connection->receive_handle);
+
+		// before the queue is cleared: a packet that is pushed after it is deleted by the one that pushed it
+		__atomic_store_n (&connection->ended, true, __ATOMIC_SEQ_CST);
+		connection_stop_send (connection);
+
+		connection_unreference (connection);
 	}
 
 }

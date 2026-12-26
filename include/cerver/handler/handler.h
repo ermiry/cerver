@@ -232,7 +232,9 @@ CERVER_EXPORT void handler_set_data_delete (
  * @brief Sets whether the packets are handled directly in the thread that received them, instead of the job queue.
  *
  * The handle is immediate and the method can run in many threads at the same time, but it gets the Packet without
- * the data of the handler, and the receiving thread is busy until the method returns.
+ * the data of the handler, and the receiving thread is busy until the method returns. The client and the connection of
+ * the Packet can be used until then: it must not be given to another thread. The ones of the job queue can be used until
+ * packet_delete ().
  *
  * @param[in,out] handler the handler, it can be NULL
  * @param[in] direct_handle true for a direct handler, false (the default) for the job queue

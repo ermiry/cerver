@@ -8,6 +8,7 @@
 #include <fcntl.h>
 #include <netinet/in.h>
 #include <pthread.h>
+#include <sys/prctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -541,7 +542,13 @@ static void test_files_precompressed (void) {
 	test_check_int_eq (chmod (FILES_TEST_CACHED "/page.html.gz", 0), 0, NULL);
 	if (!user) test_check_int_eq (seteuid (FILES_TEST_USER), 0, NULL);
 	files_test_request ("GET", "/page.html", "Accept-Encoding: gzip\r\n", &response);
-	if (!user) test_check_int_eq (seteuid (user), 0, NULL);
+	if (!user) {
+		test_check_int_eq (seteuid (user), 0, NULL);
+
+		// the change of user leaves the process as one that others can not trace, and the check of the leaks traces it
+		test_check_int_eq (prctl (PR_SET_DUMPABLE, 1), 0, NULL);
+	}
+
 	test_check_int_eq (chmod (FILES_TEST_CACHED "/page.html.gz", 0644), 0, NULL);
 	files_test_check (&response, 200, files_test_content);
 	files_test_check_header (&response, "Content-Encoding", NULL);

@@ -60,6 +60,7 @@
 
 #define LIMITER_TEST_THREADS				16
 #define LIMITER_TEST_TAKES					(1 << 10)
+#define LIMITER_TEST_PLACE_TAKES			(1 << 14)
 
 #define LIMITER_TEST_WORKERS				8
 #define LIMITER_TEST_PLACES					2
@@ -255,6 +256,7 @@ typedef struct LimiterTestTaker {
 
 	HttpLimiter *limiter;
 	unsigned int n_taken;
+	unsigned int n_over;
 
 } LimiterTestTaker;
 
@@ -444,6 +446,72 @@ typedef struct LimiterTest {
 	pthread_t thread;
 
 } LimiterTest;
+
+static unsigned int limiter_places_inside = 0;
+
+// the count is the one of the taken places: with it over the max, another thread would not take a place that is free
+static void *limiter_test_places_thread (void *taker_ptr) {
+
+	LimiterTestTaker *taker = (LimiterTestTaker *) taker_ptr;
+	HttpLimiter *limiter = taker->limiter;
+
+	for (unsigned int idx = 0; idx < LIMITER_TEST_PLACE_TAKES; idx++) {
+		const bool taken = http_limiter_place_take (limiter);
+
+		if (__atomic_load_n (&limiter->n_concurrent, __ATOMIC_SEQ_CST) > limiter->max_concurrent) taker->n_over += 1;
+
+		if (taken) {
+			taker->n_taken += 1;
+
+			if (__atomic_add_fetch (&limiter_places_inside, 1, __ATOMIC_SEQ_CST) > limiter->max_concurrent) taker->n_over += 1;
+
+			(void) __atomic_sub_fetch (&limiter_places_inside, 1, __ATOMIC_SEQ_CST);
+			(void) __atomic_sub_fetch (&limiter->n_concurrent, 1, __ATOMIC_SEQ_CST);
+		}
+	}
+
+	return NULL;
+
+}
+
+// many threads want the only place: two never have it, and the ones that do not get it leave nothing in the count
+static void test_limiter_places (void) {
+
+	Cerver *cerver = NULL;
+	HttpCerver *http_cerver = limiter_test_http_cerver_create (&cerver);
+
+	HttpLimiter *limiter = http_cerver_limiter_create (http_cerver, "places");
+	http_limiter_set_max_concurrent (limiter, 1);
+
+	pthread_t threads[LIMITER_TEST_THREADS];
+	LimiterTestTaker takers[LIMITER_TEST_THREADS];
+	for (unsigned int idx = 0; idx < LIMITER_TEST_THREADS; idx++) {
+		takers[idx].limiter = limiter;
+		takers[idx].n_taken = 0;
+		takers[idx].n_over = 0;
+		test_check_int_eq (pthread_create (&threads[idx], NULL, limiter_test_places_thread, &takers[idx]), 0, NULL);
+	}
+
+	unsigned int n_taken = 0;
+	unsigned int n_over = 0;
+	for (unsigned int idx = 0; idx < LIMITER_TEST_THREADS; idx++) {
+		(void) pthread_join (threads[idx], NULL);
+		n_taken += takers[idx].n_taken;
+		n_over += takers[idx].n_over;
+	}
+
+	test_check_unsigned_eq (n_over, 0, NULL);
+	test_check (n_taken > 0, "nobody took the place");
+	test_check_unsigned_eq (limiter->n_concurrent, 0, NULL);
+
+	// a place that is free is always taken
+	test_check_true (http_limiter_place_take (limiter));
+	test_check_false (http_limiter_place_take (limiter));
+	test_check_unsigned_eq (limiter->n_concurrent, 1, NULL);
+
+	(void) cerver_teardown (cerver);
+
+}
 
 static void *limiter_test_thread (void *cerver_ptr) {
 
@@ -1031,6 +1099,7 @@ void http_tests_limiter (void) {
 	test_run (test_limiter_extremes);
 	test_run (test_limiter_full_bucket);
 	test_run (test_limiter_threads);
+	test_run (test_limiter_places);
 
 	test_run (test_limiter_groups);
 	test_run (test_limiter_routes);

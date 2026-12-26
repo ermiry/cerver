@@ -389,6 +389,20 @@ struct _Client {
 	 */
 	bool receive_resync;
 
+	/**
+	 * @brief The client left its cerver, and a packet that waits for the thread of a handler can still have it: it is
+	 * not deleted again and it does not get more connections. Set with the mutex of #connections, only by cerver.
+	 * @since 2.0.5
+	 */
+	bool ended;
+
+	/**
+	 * @brief The references: the owner of the client has one, and every packet that waits for the thread of a handler
+	 * another one. The client is released with the last one. Only cerver uses it.
+	 * @since 2.0.5
+	 */
+	unsigned int references;
+
 };
 
 /** @brief A client, see struct _Client. */

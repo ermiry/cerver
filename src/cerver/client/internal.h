@@ -411,6 +411,36 @@ CERVER_HIDDEN u8 client_register_to_cerver_reserved (struct _Cerver *cerver, Cli
 
 /**
  * @internal
+ * @brief Takes a reference to the client: client_delete () ends it, and its memory waits for the reference.
+ *
+ * @param[in,out] client a client that can not be deleted meanwhile, like in the thread that receives from one of its
+ * connections, that stays in the client until that thread removes it
+ * @return the client, whose reference is given back with client_unreference ()
+ */
+CERVER_HIDDEN Client *client_reference (Client *client);
+
+/**
+ * @internal
+ * @brief Gives a reference back; the last one releases the client and the data of the application.
+ *
+ * It does not wait for any thread nor take a lock of the cerver, so a handler can be the one that releases it.
+ *
+ * @param[in] client the client
+ */
+CERVER_HIDDEN void client_unreference (Client *client);
+
+/**
+ * @internal
+ * @brief Takes the end of the client, with the mutex of its connections: only the thread that gets it deletes the client,
+ * that does not get another player nor more connections.
+ *
+ * @param[in,out] client the client
+ * @return false when another thread already has it
+ */
+CERVER_HIDDEN bool client_take_end (Client *client);
+
+/**
+ * @internal
  * @brief The client is ending: it does not get another player, not even with its other connections.
  *
  * @param[in,out] client the client

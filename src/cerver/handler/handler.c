@@ -86,6 +86,32 @@ static const long HANDLER_NANOSECONDS_PER_SECOND = 1000000000L;
 static const long long HANDLER_MICROSECONDS_PER_SECOND = 1000000LL;
 static const long long HANDLER_NANOSECONDS_PER_MICROSECOND = 1000LL;
 
+// the most holds that are kept to be reused
+#define HANDLER_HOLD_RECYCLE_LIMIT		1024
+
+// what a packet that already has a release, or of a client that is not of a cerver, has while it waits for a handler
+typedef struct HandlerHold {
+
+	Connection *connection;
+	Client *client;
+
+	// the release that the packet already had
+	Action release;
+	void *release_args;
+
+	struct HandlerHold *recycle_next;
+
+} HandlerHold;
+
+static FreeList handler_hold_recycled = FREELIST_INITIALIZER (HandlerHold, recycle_next, HANDLER_HOLD_RECYCLE_LIMIT);
+
+// the recycled holds are released when the library is unloaded
+__attribute__ ((destructor)) static void handler_hold_recycled_drain (void) {
+
+	freelist_drain (&handler_hold_recycled, free);
+
+}
+
 #pragma region handler
 
 // handlers are created by every client and cerver, also from different threads at the same time
@@ -155,6 +181,17 @@ static Handler *handler_new (void) {
 
 }
 
+// the packets that no thread handled are deleted, and they give their references back
+static void handler_queue_clear (Handler *handler) {
+
+	Job *job = NULL;
+	while (handler->job_queue && (job = (Job *) job_queue_pull (handler->job_queue))) {
+		packet_delete (job->args);
+		job_return (handler->job_queue, job);
+	}
+
+}
+
 void handler_delete (void *handler_ptr) {
 
 	if (handler_ptr) {
@@ -170,6 +207,7 @@ void handler_delete (void *handler_ptr) {
 			handler_data_release (handler);
 		}
 
+		handler_queue_clear (handler);
 		job_queue_delete (handler->job_queue);
 
 		free (handler_ptr);
@@ -639,7 +677,86 @@ void handler_stop (Handler *handler) {
 		} while (joined == ETIMEDOUT);
 
 		handler->joinable = false;
+
+		// while everything that its packets use is alive
+		handler_queue_clear (handler);
 	}
+
+}
+
+// the connection also gives back its client
+static void handler_connection_release (void *connection_ptr) {
+
+	connection_unreference ((Connection *) connection_ptr);
+
+}
+
+// only the thread that receives from the connection of a cerver uses it, and it can not be taken out of its client:
+// its packets share one reference to the client, and each one only takes the one of the connection
+static bool handler_packet_hold_connection (Packet *packet) {
+
+	Connection *connection = packet->connection;
+	if (!packet->cerver || !connection || !packet->client || packet->release) return false;
+
+	if (!connection->held_client) connection->held_client = client_reference (packet->client);
+	if (connection->held_client != packet->client) return false;
+
+	packet->release = handler_connection_release;
+	packet->release_args = connection_reference (connection);
+
+	return true;
+
+}
+
+static HandlerHold *handler_hold_new (void) {
+
+	HandlerHold *hold = (HandlerHold *) freelist_pop (&handler_hold_recycled);
+	if (!hold) hold = (HandlerHold *) malloc (sizeof (HandlerHold));
+
+	return hold;
+
+}
+
+// the thread that has the last references releases the connection and the client, without any lock
+static void handler_hold_release (void *hold_ptr) {
+
+	HandlerHold *hold = (HandlerHold *) hold_ptr;
+
+	if (hold->release) hold->release (hold->release_args);
+
+	if (hold->connection) connection_unreference (hold->connection);
+	if (hold->client) client_unreference (hold->client);
+
+	if (freelist_push (&handler_hold_recycled, hold)) free (hold);
+
+}
+
+// the thread that receives from the connection can end it, and its client, while the packet waits or is handled:
+// that thread takes their references here, before the handler can see the packet, that gives them back when it is deleted
+// returns 0 on success, 1 on error
+static u8 handler_packet_hold (Packet *packet) {
+
+	if (handler_packet_hold_connection (packet)) return 0;
+
+	u8 retval = 1;
+
+	HandlerHold *hold = handler_hold_new ();
+	if (hold) {
+		// the handler can change the ones of its packet
+		hold->connection = packet->connection ? connection_reference (packet->connection) : NULL;
+		hold->client = packet->client ? client_reference (packet->client) : NULL;
+
+		// the lobby or the peer of the packet
+		hold->release = packet->release;
+		hold->release_args = packet->release_args;
+
+		packet->release = handler_hold_release;
+		packet->release_args = hold;
+
+		retval = 0;
+	}
+
+	return retval;
 
 }
 
@@ -654,7 +771,7 @@ static unsigned int handler_push_packet (Handler *handler, Packet *packet) {
 	if (job) {
 		job->args = packet;
 
-		retval = job_queue_push (handler->job_queue, job);
+		retval = handler_packet_hold (packet) || job_queue_push (handler->job_queue, job);
 		if (retval) job_return (handler->job_queue, job);
 	}
 
@@ -3358,7 +3475,10 @@ void cerver_new_connection_release (
 		cerver->info->name, connection->socket->sock_fd
 	);
 
-	client_set_dropped (client);
+	// the actions of its events do not delete it again
+	(void) pthread_mutex_lock (client->connections->mutex);
+	(void) client_take_end (client);
+	(void) pthread_mutex_unlock (client->connections->mutex);
 
 	// the action of an event could join its client to a lobby
 	game_connection_end (cerver, client, connection);
