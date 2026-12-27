@@ -204,6 +204,20 @@ static void test_cerver_http_content_type_videos (void) {
 
 }
 
+// every row of the table is found by its extension and by its mime
+static void test_cerver_http_content_type_table (void) {
+
+	#define XX(num, name, extension, description, mime)															\
+		test_check_str_eq (																						\
+			cerver_http_content_type_mime (cerver_http_content_type_with_extension (#extension)), #mime, #name	\
+		);																										\
+		test_check_str_eq (cerver_http_content_type_mime_with_extension (#extension), #mime, #name);			\
+		test_check_str_eq (cerver_http_content_type_mime (cerver_http_content_type_with_mime (#mime)), #mime, #name);
+	HTTP_CONTENT_TYPE_MAP(XX)
+	#undef XX
+
+}
+
 void http_tests_contents (void) {
 
 	(void) printf ("Testing HTTP contents...\n");
@@ -217,6 +231,7 @@ void http_tests_contents (void) {
 	test_cerver_http_content_type_null ();
 	test_cerver_http_content_type_values ();
 	test_cerver_http_content_type_videos ();
+	test_cerver_http_content_type_table ();
 
 	(void) printf ("Done!\n");
 
