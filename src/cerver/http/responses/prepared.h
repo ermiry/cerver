@@ -351,6 +351,17 @@ CERVER_PRIVATE const char *http_response_header_get (
 );
 
 /**
+ * @brief Checks if a header is only of the cerver, because it says where a response ends: Connection, Content-Length
+ * and Transfer-Encoding.
+ *
+ * @param[in] name the name, compared without case
+ * @return true if the application can not set it with its name
+ * @note For the internal methods of cerver.
+ * @since 3.0b-32
+ */
+CERVER_HIDDEN bool http_response_header_is_managed (const char *name);
+
+/**
  * @brief Works like http_response_header_set () with the name of any header.
  *
  * @param[in,out] response the response

@@ -570,7 +570,8 @@ CERVER_EXPORT u8 cerver_http_prepared_set_header (
  * @param[in] name the name of the header
  * @param[in] value its value, copied
  * @retval 0 the header was set and the response is ready again
- * @retval 1 a NULL argument, a name or a value that is not valid in a header, or the header did not fit
+ * @retval 1 a NULL argument, a name or a value that is not valid in a header, or the header did not fit; since 3.0b-32
+ * also Connection, Content-Length or Transfer-Encoding: only the cerver says where a response ends
  * @warning Only before the response is shared between threads.
  * @since 3.0b-12 it replaces http_response_header_set_with_name () of a response.
  */
