@@ -110,6 +110,8 @@
 // a guard for a test that hangs
 #define SERVER_TEST_ALARM					(1 << 9)
 
+#define SERVER_TEST_BODY_PATH_SIZE			64
+
 // the settings that a cerver tells its clients
 #define SERVER_TEST_SETTINGS				7
 
@@ -518,6 +520,45 @@ static void server_test_empty_handler (CerverHttpContext *context) {
 
 }
 
+// GET /http2/bodies/:status/:kind, a response with a body whose status never has one
+static void server_test_body_handler (CerverHttpContext *context) {
+
+	unsigned int status = 0;
+	(void) sscanf (cerver_http_request_param (context, "status").data, "%u", &status);
+	const char *kind = cerver_http_request_param (context, "kind").data;
+
+	cerver_http_response_set_status (context, (CerverHttpStatus) status);
+
+	if (!strcmp (kind, "text")) (void) cerver_http_response_send_text (context, "body", 4);
+
+	else if (!strcmp (kind, "message")) {
+		(void) cerver_http_response_send_json_message (context, (CerverHttpStatus) status, "body");
+	}
+
+	else if (!strcmp (kind, "file")) (void) cerver_http_response_send_file (context, server_test_file_name);
+
+	else if (!strcmp (kind, "prepared")) {
+		CerverHttpPrepared *prepared = cerver_http_prepared_create (
+			(CerverHttpStatus) status, HTTP_CONTENT_TYPE_TXT, "body", 4
+		);
+		test_check_unsigned_eq (cerver_http_response_send_prepared (context, prepared), 0, NULL);
+		cerver_http_prepared_delete (prepared);
+	}
+
+	else if (!strcmp (kind, "length")) {
+		(void) cerver_http_response_set_header (context, HTTP_HEADER_CONTENT_LENGTH, "4");
+		(void) cerver_http_response_send (context, NULL, 0);
+	}
+
+	else {
+		test_check_unsigned_eq (cerver_http_response_stream_begin (context), 0, NULL);
+		test_check_unsigned_eq (cerver_http_response_stream_write (context, "bo", 2), 0, NULL);
+		test_check_unsigned_eq (cerver_http_response_stream_write (context, "dy", 2), 0, NULL);
+		test_check_unsigned_eq (cerver_http_response_stream_end (context), 0, NULL);
+	}
+
+}
+
 // a response in pieces, without a length: the end of its handler ends it
 static void server_test_pieces_handler (CerverHttpContext *context) {
 
@@ -857,6 +898,7 @@ static void server_test_routes (CerverHttp *http_cerver) {
 	test_check_ptr (pool);
 	cerver_http_endpoint_set_pool (pool, HTTP_POOL_DEFAULT_NAME);
 
+	test_check_ptr (cerver_http_group_get (group, "bodies/:status/:kind", server_test_body_handler));
 	test_check_ptr (cerver_http_group_get (group, "large", server_test_large_handler));
 	test_check_ptr (cerver_http_group_get (group, "empty", server_test_empty_handler));
 	test_check_ptr (cerver_http_group_get (group, "pieces", server_test_pieces_handler));
@@ -2699,6 +2741,47 @@ static void server_test_file_create (const size_t size) {
 	(void) fclose (file);
 
 	free (body);
+
+}
+
+// a 204 or a 304 ends its stream with its head, without the body that its handler gives it
+static void test_server_no_body (void) {
+
+	static const char *const kinds[] = { "text", "message", "file", "prepared", "length", "pieces" };
+	static const unsigned int statuses[] = { HTTP_STATUS_NO_CONTENT, HTTP_STATUS_NOT_MODIFIED };
+
+	ServerTest *server = server_test_start (NULL);
+
+	server_test_file_create (SERVER_TEST_LARGE_SIZE);
+
+	Http2TestClient client;
+	http2_client_connect (&client, server->port);
+
+	u32 stream_id = 1;
+	for (size_t i = 0; i < (2 * sizeof (kinds) / sizeof (kinds[0])); i++, stream_id += 2) {
+		const unsigned int status = statuses[i % 2];
+
+		char path[SERVER_TEST_BODY_PATH_SIZE] = { 0 };
+		(void) snprintf (path, SERVER_TEST_BODY_PATH_SIZE, "/http2/bodies/%u/%s", status, kinds[i / 2]);
+
+		Http2TestResponse response;
+		http2_client_get (&client, stream_id, path, &response);
+
+		test_check_false (response.reset);
+		test_check_true (response.ended);
+		test_check_unsigned_eq (response.status, status, NULL);
+		test_check_unsigned_eq (response.n_data_frames, 0, NULL);
+		if (status == HTTP_STATUS_NO_CONTENT) {
+			test_check_null_ptr (http2_client_response_field (&response, "content-length"));
+		}
+
+		http2_client_response_end (&response);
+	}
+
+	http2_client_close (&client);
+	server_test_stop (server);
+
+	(void) remove (server_test_file_name);
 
 }
 
@@ -7725,6 +7808,7 @@ void http2_tests_server (void) {
 	test_run (test_server_large_pool);
 	test_run (test_server_concurrent_pool);
 	test_run (test_server_empty);
+	test_run (test_server_no_body);
 	test_run (test_server_pieces);
 	test_run (test_server_pieces_aborted);
 	test_run (test_server_file);
