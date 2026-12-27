@@ -76,6 +76,8 @@ extern void http_tests_log (void);
 
 extern void http_tests_metric (void);
 
+extern void http_tests_files (void);
+
 extern void http_tests_loop (void);
 
 extern void http_tests_listeners (void);
