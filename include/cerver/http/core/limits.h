@@ -179,6 +179,9 @@ CERVER_EXPORT void http_cerver_set_request_timeout_milliseconds (
  *
  * A request that had started is answered with 408, an empty connection is only closed.
  *
+ * A wait that started before the stop of the cerver is not cut by it: with a timeout longer than the drain timeout and
+ * its grace (#CERVER_DRAIN_GRACE_TIMEOUT), a client that sends nothing can keep the cerver from being drained.
+ *
  * @param[in,out] http_cerver the HttpCerver
  * @param[in] idle_timeout the milliseconds, 0 sets the default, #HTTP_CERVER_DEFAULT_IDLE_TIMEOUT_MILLISECONDS
  */
