@@ -27,6 +27,8 @@ extern "C" {
  * @param[in] connection the connection, with connection_set_send_queue ()
  * @param[in] packet the packet, it always belongs to the connection: one that can not be queued (or a connection
  * without a send queue) deletes it
+ * @note No thread sends the queue of a peer of an UDP cerver: its packets are kept, and they are deleted when the peer
+ * is removed. Use packet_send () to answer it. The queue of an UDP client is sent.
  */
 CERVER_PUBLIC void connection_send_packet (
 	Connection *connection, struct _Packet *packet
