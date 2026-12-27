@@ -351,6 +351,17 @@ static inline EventNode *event_queue_take (EventQueue *queue) {
 /** @internal @brief The milliseconds that one of those looks waits: none. */
 #define EVENT_LOOP_READY_WAIT				0
 
+/** @internal @brief The milliseconds between the looks at the sockets of a loop that cuts the ones that are full. */
+#define EVENT_LOOP_CUT_WAIT					(1 << 6)
+
+/**
+ * @internal
+ * @brief The milliseconds that a loop only cuts the sockets that are full: from then on it cuts whatever has something
+ * to send, in what is left of the last second of the drain. A response without an end does not fill the socket of a
+ * client that reads it.
+ */
+#define EVENT_LOOP_CUT_FULL_TIME			((1 << 9) + (1 << 8))
+
 /** @internal @brief The connections without use that a loop keeps to be used again. */
 #define EVENT_LOOP_RECYCLE_LIMIT			FREELIST_RECYCLE_LIMIT (1 << 10)
 
@@ -637,6 +648,8 @@ typedef struct EventLoop {
 	bool finishing;
 	/** @internal @brief The connections that still have something to send are ended; atomic. */
 	bool cutting;
+	/** @internal @brief When the ones whose socket is not full are ended too, 0 before it cuts; only its thread. */
+	u64 cut_all_at;
 	/** @internal @brief The thread of the loop ended; atomic. */
 	bool ended;
 

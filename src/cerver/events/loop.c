@@ -1593,14 +1593,19 @@ static void event_loop_unpark_closed (EventLoop *loop) {
 
 }
 
-// a client that does not read would keep its connection until its send timeout, after the time of the drain
+// a client that does not read would keep its connection until its send timeout, after the time of the drain: its socket
+// is full. A response that never ends would keep it too, with a client that reads it: at the end all of them are cut
 static void event_loop_cut_connections (EventLoop *loop) {
+
+	if (!loop->cut_all_at) loop->cut_all_at = loop->now + EVENT_LOOP_CUT_FULL_TIME;
+
+	const bool all = (loop->now >= loop->cut_all_at);
 
 	HttpConnection *connection = loop->active;
 	while (connection) {
 		HttpConnection *next = connection->active_next;
 
-		http_connection_output_cut (connection);
+		http_connection_output_cut (connection, all);
 
 		connection = next;
 	}
@@ -1892,7 +1897,10 @@ void event_loop_run (EventLoop *loop) {
 
 	if (loop) {
 		while (!event_loop_is_finished (loop)) {
-			(void) event_loop_step (loop, EVENT_BACKEND_WAIT_FOREVER);
+			// a socket that gets full while the loop sleeps does not wake it
+			const bool cutting = __atomic_load_n (&loop->cutting, __ATOMIC_ACQUIRE);
+
+			(void) event_loop_step (loop, cutting ? EVENT_LOOP_CUT_WAIT : EVENT_BACKEND_WAIT_FOREVER);
 		}
 
 		// before the loop says that it ended: another thread can delete it from then on

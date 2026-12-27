@@ -3982,7 +3982,16 @@ void http_connection_abort (HttpConnection *connection) {
 
 }
 
-void http_connection_output_cut (HttpConnection *connection) {
+// the client does not read: its socket takes nothing more. A send that io_uring still has is not a socket that is full
+static bool http_connection_socket_is_full (const HttpConnection *connection) {
+
+	struct pollfd poll_fd = { http_connection_fd (connection), POLLOUT, 0 };
+
+	return !poll (&poll_fd, 1, 0);
+
+}
+
+void http_connection_output_cut (HttpConnection *connection, const bool all) {
 
 	const bool multiplexed = connection->state == HTTP_CONNECTION_STATE_MULTIPLEXED;
 
@@ -3991,8 +4000,8 @@ void http_connection_output_cut (HttpConnection *connection) {
 		|| (connection->state == HTTP_CONNECTION_STATE_DISPATCHED);
 
 	// a stream can wait for a window that its client does not open, without an output in the socket of its connection
-	const bool waits = http_connection_output_is_pending (connection)
-		|| (multiplexed && http2_connection_output_blocked (connection->http2));
+	const bool waits = (multiplexed && http2_connection_output_blocked (connection->http2))
+		|| (http_connection_output_is_pending (connection) && (all || http_connection_socket_is_full (connection)));
 
 	if (responds && waits && !http_connection_output_is_failed (connection)) {
 		http_connection_output_fail (connection, ETIMEDOUT);

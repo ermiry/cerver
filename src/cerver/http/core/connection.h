@@ -1147,12 +1147,14 @@ CERVER_HIDDEN void http_connection_abort (HttpConnection *connection);
 
 /**
  * @internal
- * @brief Ends a connection of the loop that still has something to send, before its send timeout: the time of its
- * cerver to stop is ending. One that waits for something else, like the handler of its request, is not changed.
+ * @brief Ends a connection of the loop that has something to send and whose socket is full, before its send timeout:
+ * the time of its cerver to stop is ending. One that waits for something else, like the handler of its request, is not
+ * changed.
  *
  * @param[in,out] connection the connection
+ * @param[in] all whether it ends too with a socket that takes more
  */
-CERVER_HIDDEN void http_connection_output_cut (HttpConnection *connection);
+CERVER_HIDDEN void http_connection_output_cut (HttpConnection *connection, const bool all);
 
 /**
  * @internal
