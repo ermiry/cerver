@@ -180,6 +180,9 @@ static Connection *connected_connection = NULL;
 static unsigned int connected_clients = 0;
 static size_t connected_connections = 0;
 
+// the event of a client that left can return
+static unsigned int left_released = 0;
+
 static char cerver_saved_filename[CERVERS_PATH_SIZE] = { 0 };
 static char client_saved_filename[CERVERS_PATH_SIZE] = { 0 };
 
@@ -1587,6 +1590,76 @@ static void test_cervers_taken (const TestCertificates *certificates) {
 
 }
 
+// the application ends its connection in the event, that goes on until another client was served
+static void *cervers_leave_event (void *event_data_ptr) {
+
+	CerverEventData *event_data = (CerverEventData *) event_data_ptr;
+
+	const bool first = (__atomic_add_fetch (&connected_clients, 1, __ATOMIC_SEQ_CST) == 1);
+	if (first) {
+		Client *client = (Client *) event_data->client;
+		Connection *connection = (Connection *) event_data->connection;
+
+		if (*((const bool *) event_data->action_args)) {
+			test_check_int_eq (client_connection_stop (client, connection), 0, NULL);
+		}
+
+		else {
+			test_check_unsigned_eq (client_connection_remove (client, connection), 0, NULL);
+			connection_delete (connection);
+		}
+
+		test_check_unsigned_eq (test_wait_counter (&left_released, 1, TEST_WAIT_SECONDS), 1, NULL);
+	}
+
+	cerver_event_data_delete (event_data);
+
+	return NULL;
+
+}
+
+// the fd of a connection that ended in its event is of the next one, also while the event runs
+static void cervers_left_check (const TestCertificates *certificates, const CerverHandlerType handler_type, bool stops) {
+
+	const u16 port = cervers_port++;
+
+	cervers_counters_reset ();
+	__atomic_store_n (&left_released, 0, __ATOMIC_SEQ_CST);
+
+	CerversCerver server;
+	Cerver *cerver = cervers_echo_cerver_create (&server, "tls-left", port, handler_type);
+	test_check_unsigned_eq (cerver_event_register (
+		cerver, CERVER_EVENT_CLIENT_CONNECTED, cervers_leave_event, &stops, NULL, false, false
+	), 0, NULL);
+	cervers_cerver_start (&server, cerver, cervers_server_settings (certificates));
+
+	const RawTlsOptions options = cervers_first_options (certificates);
+	RawTls *raw = raw_tls_connect (port, &options);
+	test_check_true (raw->connected);
+	(void) cervers_reads_close (raw);
+	raw_tls_close (raw);
+
+	CerversClient client = cervers_client_connect (certificates, port);
+	cervers_client_check_echoes (&client, 1);
+
+	test_counter_add (&left_released);
+
+	cervers_client_check_echoes (&client, 1);
+	cervers_client_end (&client);
+
+	cervers_cerver_stop (&server);
+
+}
+
+static void test_cervers_left (const TestCertificates *certificates) {
+
+	for (unsigned int stops = 0; stops < 2; stops++) {
+		cervers_left_check (certificates, CERVER_HANDLER_TYPE_POLL, (stops == 1));
+		cervers_left_check (certificates, CERVER_HANDLER_TYPE_THREADS, (stops == 1));
+	}
+
+}
+
 // returns whether the end of a connection that another thread ends came with its close_notify
 static bool cervers_ended_try (
 	const TestCertificates *certificates, const CerverHandlerType handler_type, const bool drop
@@ -1885,6 +1958,8 @@ void tls_tests_cervers (const TestCertificates *certificates) {
 	test_cervers_connected (certificates);
 	(void) printf ("\ttest_cervers_taken\n");
 	test_cervers_taken (certificates);
+	(void) printf ("\ttest_cervers_left\n");
+	test_cervers_left (certificates);
 	(void) printf ("\ttest_cervers_ended\n");
 	test_cervers_ended (certificates);
 	(void) printf ("\ttest_cervers_refused\n");
