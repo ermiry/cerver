@@ -737,6 +737,7 @@ int main (void) {
 	test_output_init ();
 
 	if (getenv (LOG_ONLY_VARIABLE)) {
+		http_tests_metric ();
 		http_tests_log ();
 		return 0;
 	}
@@ -862,6 +863,9 @@ int main (void) {
 	http_tests_loop ();
 
 	http_tests_limiter ();
+
+	// the metrics of the application
+	http_tests_metric ();
 
 	// the lines of the requests in JSON
 	http_tests_log ();
