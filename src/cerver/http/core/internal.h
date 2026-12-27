@@ -1468,6 +1468,16 @@ CERVER_HIDDEN int http_receive_headers_authorize (HttpReceive *http_receive);
 
 /**
  * @internal
+ * @brief The thread starts a part of the request, whose ids go in the lines that it logs in JSON.
+ *
+ * It ends with cerver_log_context_leave (), in the same thread.
+ *
+ * @param[in] http_receive the receive
+ */
+CERVER_HIDDEN void http_receive_log_enter (const HttpReceive *http_receive);
+
+/**
+ * @internal
  * @brief What the second part of the complete headers of an endpoint runs after its authentication: the validation
  * of an upgrade, the directory of the uploads and "100 Continue"; the remote authentication continues there.
  *

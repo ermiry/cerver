@@ -47,6 +47,7 @@
 #include "cerver/http/routes/tree.h"
 #include "cerver/http/websockets/internal.h"
 
+#include "cerver/utils/internal.h"
 #include "cerver/utils/log.h"
 
 // the bytes that the thread of a connection reads at once
@@ -4027,6 +4028,8 @@ void http2_stream_handle (Http2Stream *stream) {
 
 	HttpReceive *http_receive = stream->receive;
 
+	http_receive_log_enter (http_receive);
+
 	// the response of an extended CONNECT opens its WebSocket over the stream, before the receive takes its handshake
 	bool opened = false;
 	bool tunneled = false;
@@ -4056,6 +4059,8 @@ void http2_stream_handle (Http2Stream *stream) {
 	http_receive->received = (size_t) http2_stream_received (stream);
 
 	http_access_request (http_receive);
+
+	cerver_log_context_leave ();
 
 	// the thread of the connection does not use the receive after it dispatched its request:
 	// it is deleted here, without the mutex of the connection

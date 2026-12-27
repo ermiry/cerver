@@ -80,6 +80,7 @@
 #include "cerver/tls/internal.h"
 
 #include "cerver/utils/base64.h"
+#include "cerver/utils/internal.h"
 #include "cerver/utils/log.h"
 #include "cerver/utils/utils.h"
 
@@ -1858,6 +1859,14 @@ static int http_receive_handle_body_discard (
 
 }
 
+void http_receive_log_enter (const HttpReceive *http_receive) {
+
+	const HttpRequest *request = http_receive->request;
+
+	cerver_log_context_enter (request ? request->id : NULL, request ? request->trace_id : NULL);
+
+}
+
 // the request's id and the client's address,
 // they are resolved with the headers, so the rejected requests also have them
 static void http_receive_identify (HttpReceive *http_receive) {
@@ -1866,6 +1875,9 @@ static void http_receive_identify (HttpReceive *http_receive) {
 	HttpRequest *request = http_receive->request;
 
 	if (http_cerver->request_id) http_request_resolve_id (request);
+	if (http_cerver->trace_context) http_request_resolve_trace_id (request);
+
+	cerver_log_context_set (request->id, request->trace_id);
 
 	http_proxy_resolve_client_ip (
 		http_cerver,
@@ -1901,7 +1913,7 @@ static bool http_receive_handle_static_authenticate (
 // the first part of the complete headers, only CPU: the request's id and its client,
 // the route that answers it and the limit of its body; it sends nothing
 // returns what rejects the request
-HttpReceiveVerdict http_receive_head_select (HttpReceive *http_receive) {
+static HttpReceiveVerdict http_receive_head_verdict (HttpReceive *http_receive) {
 
 	HttpCerver *http_cerver = http_receive->http_cerver;
 	HttpRequest *request = http_receive->request;
@@ -1956,6 +1968,16 @@ HttpReceiveVerdict http_receive_head_select (HttpReceive *http_receive) {
 
 }
 
+HttpReceiveVerdict http_receive_head_select (HttpReceive *http_receive) {
+
+	http_receive_log_enter (http_receive);
+	const HttpReceiveVerdict verdict = http_receive_head_verdict (http_receive);
+	cerver_log_context_leave ();
+
+	return verdict;
+
+}
+
 // the first part of the complete headers of a request that is answered right away
 // returns 0 on success, 1 if the request was rejected
 static int http_receive_headers_select (HttpReceive *http_receive) {
@@ -1981,7 +2003,7 @@ static bool http_receive_headers_authenticate (HttpReceive *http_receive, const 
 
 }
 
-int http_receive_headers_authorized (HttpReceive *http_receive) {
+static int http_receive_headers_authorized_handle (HttpReceive *http_receive) {
 
 	// a request that will be authenticated with its body has no place yet
 	if (!http_receive->endpoint->resolved.authentication_with_body && http_receive_limit_concurrent (http_receive)) {
@@ -2001,9 +2023,21 @@ int http_receive_headers_authorized (HttpReceive *http_receive) {
 
 }
 
+int http_receive_headers_authorized (HttpReceive *http_receive) {
+
+	http_receive_log_enter (http_receive);
+	const int result = http_receive_headers_authorized_handle (http_receive);
+	cerver_log_context_leave ();
+
+	return result;
+
+}
+
 int http_receive_remote_rejected (HttpReceive *http_receive) {
 
+	http_receive_log_enter (http_receive);
 	http_receive_handle_select_failed_auth (http_receive);
+	cerver_log_context_leave ();
 
 	return HTTP_RECEIVE_PARSER_STOP;
 
@@ -2014,7 +2048,7 @@ int http_receive_remote_rejected (HttpReceive *http_receive) {
 // it runs in the parser, or in a thread of the pool when the request is of an event loop
 // returns 0 on success, HTTP_RECEIVE_PARSER_STOP if the request was rejected or its client is gone, or when its
 // authentication waits for a remote request in its loop (http_remote_is_waiting ())
-int http_receive_headers_authorize (HttpReceive *http_receive) {
+static int http_receive_headers_authorize_handle (HttpReceive *http_receive) {
 
 	HttpRequest *request = http_receive->request;
 
@@ -2061,6 +2095,16 @@ int http_receive_headers_authorize (HttpReceive *http_receive) {
 
 	// a client that is gone stops the parser, without a response
 	return http_receive_parser_result (http_receive_handle_expect_continue (http_receive));
+
+}
+
+int http_receive_headers_authorize (HttpReceive *http_receive) {
+
+	http_receive_log_enter (http_receive);
+	const int result = http_receive_headers_authorize_handle (http_receive);
+	cerver_log_context_leave ();
+
+	return result;
 
 }
 
@@ -2796,7 +2840,7 @@ bool http_receive_dispatch_is_inline (const HttpReceive *http_receive) {
 // handles a complete request: a file of the static paths, its endpoint or the catch all handler,
 // and the request that its handler did not answer
 // the request of an event loop that was not authorized with its headers is authorized first
-void http_receive_dispatch (HttpReceive *http_receive) {
+static void http_receive_dispatch_handle (HttpReceive *http_receive) {
 
 	if (http_receive->authorize_pending && http_receive_headers_authorize (http_receive)) return;
 
@@ -2816,6 +2860,14 @@ void http_receive_dispatch (HttpReceive *http_receive) {
 	if (http_receive->response_failed && (http_receive->receive_status != HTTP_RECEIVE_STATUS_REJECTED)) {
 		http_receive->receive_status = HTTP_RECEIVE_STATUS_RESPONSE_FAILED;
 	}
+
+}
+
+void http_receive_dispatch (HttpReceive *http_receive) {
+
+	http_receive_log_enter (http_receive);
+	http_receive_dispatch_handle (http_receive);
+	cerver_log_context_leave ();
 
 }
 
@@ -3156,9 +3208,11 @@ llhttp_errno_t http_receive_execute (
 		http_receive->stage = HTTP_STAGE_REQUEST_LINE;
 	}
 
+	http_receive_log_enter (http_receive);
 	const llhttp_errno_t parser_errno = llhttp_execute (
 		http_receive_parser (http_receive), buffer, length
 	);
+	cerver_log_context_leave ();
 
 	*n_parsed = http_receive_parsed_bytes (http_receive, parser_errno, buffer, length);
 
