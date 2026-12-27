@@ -8,6 +8,7 @@
 #include <fcntl.h>
 #include <netinet/in.h>
 #include <pthread.h>
+#include <sched.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -1814,7 +1815,11 @@ static void lifecycle_stop_handler (void *packet_ptr) {
 
 	else if (lifecycle_stop == LIFECYCLE_STOP_LATE) {
 		const double deadline = lifecycle_now () + (LIFECYCLE_WAIT_SECONDS * test_time_scale ());
-		while (__atomic_load_n (&packet->connection->active, __ATOMIC_ACQUIRE) && (lifecycle_now () < deadline));
+		while (__atomic_load_n (&packet->connection->active, __ATOMIC_ACQUIRE) && (lifecycle_now () < deadline)) {
+			(void) sched_yield ();	// valgrind runs one thread at a time
+		}
+
+		test_check (!__atomic_load_n (&packet->connection->active, __ATOMIC_ACQUIRE), "nobody stopped the connection");
 
 		test_check_unsigned_eq (client_connect (packet->client, packet->connection), 0, NULL);
 		test_counter_add (&lifecycle_stop_gate);
