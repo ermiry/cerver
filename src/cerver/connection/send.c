@@ -45,6 +45,9 @@ void connection_send_packet (
 ) {
 
 	if (connection && connection->send_queue && packet) {
+		// the packet can have the last one of a connection that ended, and it can be deleted as soon as it is pushed
+		(void) connection_reference (connection);
+
 		// the job comes from the pool of the queue
 		Job *job = job_get (connection->send_queue);
 		if (job) {
@@ -59,6 +62,11 @@ void connection_send_packet (
 		else {
 			packet_delete (packet);
 		}
+
+		// nobody sends it
+		if (__atomic_load_n (&connection->ended, __ATOMIC_SEQ_CST)) connection_send_queue_clear (connection);
+
+		connection_unreference (connection);
 	}
 
 	// the packet belongs to the connection, a connection without a send queue deletes it
