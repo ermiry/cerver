@@ -407,6 +407,15 @@ static void features_video_handler (
 }
 
 // GET /plain/small, an endpoint without the settings of the features group
+// the authentication of POST /plain/denied starts a response that it can not end
+static unsigned int features_denied_authentication (const HttpReceive *http_receive, const HttpRequest *request) {
+
+	features_stream_aborted_handler (http_receive, request);
+
+	return 1;
+
+}
+
 static void features_plain_handler (
 	const HttpReceive *http_receive, const HttpRequest *request
 ) {
@@ -486,6 +495,11 @@ static void features_routes (HttpCerver *http_cerver) {
 
 	HttpGroup *plain = http_cerver_group_create (http_cerver, "plain");
 	test_check_ptr (http_group_get (plain, "small", features_plain_handler));
+
+	HttpEndpoint *denied = http_group_post (plain, "denied", features_plain_handler);
+	test_check_ptr (denied);
+	http_endpoint_set_auth (denied, HTTP_ROUTE_AUTH_TYPE_CUSTOM);
+	http_endpoint_set_authentication_handler (denied, features_denied_authentication);
 
 }
 
@@ -1256,12 +1270,20 @@ static void test_features_stream_abort (void) {
 	test_check_str_eq (body + 4, "first", NULL);
 	test_check_unsigned_eq (CERVER_STATS_GET (http_cerver->n_failed_responses), n_failed + 3, NULL);
 
+	// also the one of an authentication, that rejects the request before its body
+	test_check_int_eq (features_request_end (
+		"POST /plain/denied HTTP/1.0\r\nContent-Length: 64\r\n\r\nbody", raw
+	), ECONNRESET, NULL);
+	body = strstr (raw, "\r\n\r\n");
+	test_check_ptr (body);
+	test_check_str_eq (body + 4, "first", NULL);
+
 	// a HEAD is complete
 	test_check_int_eq (features_request_end ("HEAD /features/stream/aborted HTTP/1.0\r\n\r\n", raw), 0, NULL);
 	body = strstr (raw, "\r\n\r\n");
 	test_check_ptr (body);
 	test_check_str_eq (body + 4, "", NULL);
-	test_check_unsigned_eq (CERVER_STATS_GET (http_cerver->n_failed_responses), n_failed + 3, NULL);
+	test_check_unsigned_eq (CERVER_STATS_GET (http_cerver->n_failed_responses), n_failed + 4, NULL);
 
 	// no client left
 	test_check_unsigned_eq (features_aborted_requests (http_cerver), n_aborted, NULL);
