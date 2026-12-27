@@ -2189,7 +2189,10 @@ u8 client_start (Client *client) {
 	u8 retval = 1;
 
 	if (client) {
-		// check if we walready have the client poll running
+		// threads that start its connections at once start its handlers only one time
+		if (client->lock) (void) pthread_mutex_lock (client->lock);
+
+		// check if we already have the client poll running
 		// the update threads stop the client when the cerver closes its last connection
 		if (!client_is_running (client)) {
 			time (&client->time_started);
@@ -2208,6 +2211,8 @@ u8 client_start (Client *client) {
 			// client is already running because of an active connection
 			retval = 0;
 		}
+
+		if (client->lock) (void) pthread_mutex_unlock (client->lock);
 	}
 
 	return retval;
