@@ -46,6 +46,7 @@
 
 #include "cerver/http/core/http.h"
 #include "cerver/http/core/internal.h"
+#include "cerver/load/internal.h"
 
 #include "cerver/threads/thpool.h"
 #include "cerver/threads/thread.h"
@@ -456,6 +457,9 @@ static void cerver_drain (Cerver *cerver) {
 				cerver->info->name, cerver->drain_timeout, CERVER_DRAIN_GRACE_TIMEOUT
 			);
 
+			// a client can wait for a service that does not read
+			if (cerver->balancer) balancer_services_stop (cerver->balancer);
+
 			cerver->drained = cerver_drain_wait (cerver, (time_t) CERVER_DRAIN_GRACE_TIMEOUT);
 		}
 
@@ -645,9 +649,8 @@ static void cerver_clean_data (Cerver *cerver) {
 
 }
 
-// teardown a cerver -> stop the cerver and clean all of its data
-// returns 0 on success, 1 on error
-u8 cerver_teardown (Cerver *cerver) {
+// also tells if the cerver was drained: one that was not drained is not released
+u8 cerver_teardown_drained (Cerver *cerver, bool *drained) {
 
 	u8 retval = 1;
 
@@ -677,6 +680,8 @@ u8 cerver_teardown (Cerver *cerver) {
 
 		// correctly end admin connections & stop admin handlers
 		admin_cerver_end (cerver->admin);
+
+		*drained = cerver->drained;
 
 		if (cerver->drained) {
 			// no connection or handler can trigger an event after this
@@ -709,6 +714,16 @@ u8 cerver_teardown (Cerver *cerver) {
 	}
 
 	return retval;
+
+}
+
+// teardown a cerver -> stop the cerver and clean all of its data
+// returns 0 on success, 1 on error
+u8 cerver_teardown (Cerver *cerver) {
+
+	bool drained = false;
+
+	return cerver_teardown_drained (cerver, &drained);
 
 }
 

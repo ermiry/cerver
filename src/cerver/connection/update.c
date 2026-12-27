@@ -160,6 +160,13 @@ static void connection_update_receive (
 
 }
 
+// connection_reconnect_stop () and the end of the connection change it, the connection's mutex must be held
+static bool connection_update_can_reconnect (const Connection *connection) {
+
+	return connection->attempt_reconnect && !connection->ending;
+
+}
+
 // returns true if the connection must connect again,
 // only when the cerver ended it and the client did not ask for its end
 static bool connection_update_should_reconnect (
@@ -168,9 +175,9 @@ static bool connection_update_should_reconnect (
 
 	bool reconnect = false;
 
-	if (connection->attempt_reconnect && client_is_running (client)) {
+	if (connection->mutex && client_is_running (client)) {
 		(void) pthread_mutex_lock (connection->mutex);
-		reconnect = !connection->ending;
+		reconnect = connection_update_can_reconnect (connection);
 		(void) pthread_mutex_unlock (connection->mutex);
 	}
 
@@ -192,14 +199,14 @@ static bool connection_update_reconnect_wait (
 
 	int result = 0;
 	while (
-		!connection->ending
+		connection_update_can_reconnect (connection)
 		&& client_is_running (client)
 		&& (result != ETIMEDOUT)
 	) {
 		result = pthread_cond_timedwait (connection->cond, connection->mutex, &deadline);
 	}
 
-	const bool proceed = !connection->ending && client_is_running (client);
+	const bool proceed = connection_update_can_reconnect (connection) && client_is_running (client);
 
 	(void) pthread_mutex_unlock (connection->mutex);
 
@@ -212,7 +219,7 @@ static bool connection_update_reconnect_wait (
 static bool connection_update_is_ending (Connection *connection) {
 
 	(void) pthread_mutex_lock (connection->mutex);
-	const bool ending = connection->ending;
+	const bool ending = !connection_update_can_reconnect (connection);
 	(void) pthread_mutex_unlock (connection->mutex);
 
 	return ending;
