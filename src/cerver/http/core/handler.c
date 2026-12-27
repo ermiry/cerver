@@ -249,6 +249,8 @@ static void http_receive_request_init (HttpReceive *http_receive) {
 	http_receive->stream.state = HTTP_STREAM_STATE_NONE;
 	http_receive->stream.chunked = false;
 	http_receive->stream.until_close = false;
+	http_receive->stream.no_body = false;
+	http_receive->stream.no_body_logged = false;
 	http_receive->stream.aborted = false;
 	http_receive->stream_drained = NULL;
 	http_receive->stream_drained_data = NULL;
