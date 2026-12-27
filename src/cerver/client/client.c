@@ -874,12 +874,20 @@ void client_drop (Cerver *cerver, Client *client) {
 // returns 0 on success, 1 on error
 static int client_connection_insert (Client *client, Connection *connection) {
 
+	int retval = 1;
+
 	Client *previous = connection->client;
 	__atomic_store_n (&connection->client, client, __ATOMIC_RELEASE);
 
 	// the threads of its connections go through the list with the lock
 	if (client->lock) (void) pthread_mutex_lock (client->lock);
-	const int retval = dlist_insert_at_end (client->connections, connection);
+
+	if (client->connections) {
+		(void) pthread_mutex_lock (client->connections->mutex);
+		if (!client->ended) retval = dlist_insert_at_end (client->connections, connection);
+		(void) pthread_mutex_unlock (client->connections->mutex);
+	}
+
 	if (client->lock) (void) pthread_mutex_unlock (client->lock);
 
 	if (retval) __atomic_store_n (&connection->client, previous, __ATOMIC_RELEASE);
