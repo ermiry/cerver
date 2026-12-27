@@ -41,6 +41,8 @@
 // - the balancer starts with a service down, and connects it later
 // - the response of a client that already disconnected is discarded
 // - the teardown returns 0 and stops every thread
+// - a service that does not read does not keep the teardown, that closes its connection when the drain expires
+// - the balancer is not released while the thread of a client still uses it, and its services do not connect again
 // - the services get the packet that the balancer sends behind its credentials
 // - the balancer routes the packets that a client sends behind its credentials, in the same write
 
@@ -61,8 +63,15 @@
 
 #define ROUTING_REQUEST_ECHO			1
 #define ROUTING_REQUEST_SLOW			2
+#define ROUTING_REQUEST_HOLD			3
 
 #define ROUTING_SLOW_MICROSECONDS		250000
+#define ROUTING_HOLD_MICROSECONDS		10000
+
+// more bytes than the ones that the sockets between the balancer and a service keep
+#define ROUTING_STUCK_BODY_SIZE			(1 << 26)
+#define ROUTING_STUCK_PACKET_SIZE		(1 << 27)
+#define ROUTING_DRAIN_SECONDS			1
 
 #define ROUTING_MISSING_HANDLER_ID		7
 #define ROUTING_INVALID_SERVICE			-1
@@ -120,6 +129,13 @@ static unsigned int bad_echoes = 0;
 static unsigned int packet_errors = 0;
 static unsigned int unavailable_packets = 0;
 
+// the handlers that wait until they are released
+static unsigned int held = 0;
+static unsigned int released = 0;
+
+// its threads still use it at the end of the test
+static Balancer *routing_kept = NULL;
+
 // the authentications that had more bytes behind them in the socket
 static unsigned int behind_auths = 0;
 
@@ -132,6 +148,16 @@ static void routing_counters_reset (void) {
 	packet_errors = 0;
 	unavailable_packets = 0;
 	behind_auths = 0;
+	held = 0;
+	released = 0;
+
+}
+
+static void routing_hold (void) {
+
+	test_counter_add (&held);
+
+	while (!__atomic_load_n (&released, __ATOMIC_SEQ_CST)) (void) usleep (ROUTING_HOLD_MICROSECONDS);
 
 }
 
@@ -218,6 +244,10 @@ static void routing_service_handler (void *packet_ptr) {
 		case ROUTING_REQUEST_SLOW:
 			(void) usleep (ROUTING_SLOW_MICROSECONDS);
 			routing_service_echo (packet);
+			break;
+
+		case ROUTING_REQUEST_HOLD:
+			routing_hold ();
 			break;
 
 		default: break;
@@ -1150,6 +1180,108 @@ static void test_routing_balancer_auth (void) {
 
 #pragma endregion
 
+#pragma region teardown
+
+static double routing_teardown (RoutingBalancer *routing) {
+
+	test_check_unsigned_eq (cerver_shutdown (routing->balancer->cerver), 0, NULL);
+	routing_join (routing->thread);
+
+	const double start = test_wait_now ();
+	test_check_unsigned_eq (balancer_teardown (routing->balancer), 0, NULL);
+
+	return test_wait_now () - start;
+
+}
+
+// the thread of the client waits in the send to a service that does not read
+static void test_routing_teardown_stuck (void) {
+
+	routing_counters_reset ();
+
+	RoutingBalancer routing;
+	routing_balancer_create (&routing, BALANCER_TYPE_HANDLER_ID);
+	cerver_set_max_received_packet_size (routing.balancer->cerver, ROUTING_STUCK_PACKET_SIZE);
+	cerver_set_drain_timeout (routing.balancer->cerver, ROUTING_DRAIN_SECONDS);
+
+	for (unsigned int i = 0; i < ROUTING_SERVICES; i++) routing_service_start (&routing.services[i]);
+	routing_balancer_start (&routing);
+
+	RoutingClient client = routing_client_connect (routing.port);
+	routing_client_send (&client, PACKET_TYPE_APP, ROUTING_REQUEST_HOLD, 0, 0);
+	test_check_unsigned_eq (test_wait_counter (&held, 1, TEST_WAIT_SECONDS), 1, "the service did not get the packet");
+	routing_client_send (&client, PACKET_TYPE_APP, ROUTING_REQUEST_ECHO, 0, ROUTING_STUCK_BODY_SIZE);
+
+	test_check (
+		routing_teardown (&routing) < (ROUTING_DRAIN_SECONDS + CERVER_DRAIN_GRACE_TIMEOUT),
+		"the service that does not read kept the teardown"
+	);
+
+	test_counter_add (&released);
+	routing_client_end (&client);
+	for (unsigned int i = 0; i < ROUTING_SERVICES; i++) routing_service_stop (&routing.services[i]);
+
+}
+
+static void routing_unavailable_hold (void *packet_ptr) {
+
+	(void) packet_ptr;
+
+	routing_hold ();
+
+}
+
+static unsigned int routing_update_threads (const Balancer *balancer) {
+
+	(void) pthread_mutex_lock (balancer->client->lock);
+	const unsigned int threads = balancer->client->n_update_threads;
+	(void) pthread_mutex_unlock (balancer->client->lock);
+
+	return threads;
+
+}
+
+// the method of the application does not return in the time of the teardown, and then it uses the balancer
+static void test_routing_teardown_kept (void) {
+
+	routing_counters_reset ();
+
+	RoutingBalancer routing;
+	routing_start (&routing, BALANCER_TYPE_HANDLER_ID);
+	balancer_set_on_unavailable_services (routing.balancer, routing_unavailable_hold);
+	cerver_set_drain_timeout (routing.balancer->cerver, ROUTING_DRAIN_SECONDS);
+
+	// the connection of this one waits to connect again
+	routing_service_stop (&routing.services[1]);
+	test_check_true (routing_service_down (&routing, 1));
+
+	RoutingClient client = routing_client_connect (routing.port);
+	routing_client_send (&client, PACKET_TYPE_APP, ROUTING_REQUEST_ECHO, ROUTING_MISSING_HANDLER_ID, 0);
+	test_check_unsigned_eq (test_wait_counter (&held, 1, TEST_WAIT_SECONDS), 1, "the method did not get the packet");
+
+	routing_kept = routing.balancer;
+	(void) routing_teardown (&routing);
+	test_counter_add (&released);
+
+	const struct timespec interval = { 0, TEST_WAIT_POLL_NANOSECONDS };
+	const double deadline = test_wait_now () + TEST_WAIT_SECONDS;
+	while (
+		(routing_update_threads (routing_kept) || !CERVER_STATS_GET (routing_kept->stats->backup_handled_packets))
+		&& (test_wait_now () < deadline)
+	) {
+		(void) nanosleep (&interval, NULL);
+	}
+
+	test_check_unsigned_eq (CERVER_STATS_GET (routing_kept->stats->backup_handled_packets), 1, NULL);
+	test_check_unsigned_eq (routing_update_threads (routing_kept), 0, "a service still connects");
+
+	routing_client_end (&client);
+	routing_service_stop (&routing.services[0]);
+
+}
+
+#pragma endregion
+
 void routing_tests (void) {
 
 	(void) printf ("Testing BALANCER routing...\n");
@@ -1174,6 +1306,9 @@ void routing_tests (void) {
 
 	test_routing_service_auth ();
 	test_routing_balancer_auth ();
+
+	test_routing_teardown_stuck ();
+	test_routing_teardown_kept ();
 
 	(void) printf ("Done with BALANCER routing tests!\n\n");
 
