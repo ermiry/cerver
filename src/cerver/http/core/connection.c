@@ -2873,12 +2873,23 @@ static unsigned int http_connection_pending_keep (
 
 }
 
+static bool http_connection_output_has_file (const HttpConnection *connection) {
+
+	const HttpConnectionOutput *output = connection->output_head;
+	while (output && (output->file < 0)) output = output->next;
+
+	return output != NULL;
+
+}
+
 // the loop goes on with the next request of a pipeline before the response of the one that it handled leaves:
-// while requests wait behind it, up to a batch of them, and the loop keeps its connections
+// while requests wait behind it, up to a batch of them, and the loop keeps its connections. A file leaves before the
+// next request: each one that waits is an open file of the process
 static bool http_connection_batch_goes_on (const HttpConnection *connection) {
 
 	return connection->pending.length
 		&& (connection->batch < HTTP_CONNECTION_PIPELINE_BATCH)
+		&& !http_connection_output_has_file (connection)
 		&& !http_connection_output_is_failed (connection)
 		&& !http_connection_loop_is_stopping (connection);
 
