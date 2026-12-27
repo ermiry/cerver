@@ -330,7 +330,7 @@ static AdminConnectionTaken admin_connection_take (
 	}
 
 	(void) pthread_mutex_lock (admin->client->connections->mutex);
-	result.taken = (dlist_remove (admin->client->connections, connection, client_connection_same) != NULL);
+	result.taken = connection && dlist_remove (admin->client->connections, connection, client_connection_same);
 	result.disconnected = admin->client->drop_client;
 
 	// a packet can have the connection for longer than the lobby
