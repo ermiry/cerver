@@ -39,6 +39,8 @@ int main (int argc, char **argv) {
 
 	http2_tests_log ();
 
+	http2_tests_auth ();
+
 	(void) printf ("\nDone with HTTP/2 tests!\n\n");
 
 	return 0;

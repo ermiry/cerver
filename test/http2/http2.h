@@ -27,4 +27,6 @@ extern void http2_tests_server (void);
 
 extern void http2_tests_log (void);
 
+extern void http2_tests_auth (void);
+
 #endif
