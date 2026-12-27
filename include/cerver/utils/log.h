@@ -234,6 +234,38 @@ CERVER_EXPORT void cerver_log_set_local_time (const bool value);
 CERVER_EXPORT void cerver_log_set_quiet (const bool value);
 
 /**
+ * @brief How the messages are written.
+ *
+ * @since 2.0.4
+ */
+typedef enum LogFormat {
+
+	/** @brief A line of text with colors (the default). */
+	LOG_FORMAT_TEXT		= 0,
+	/** @brief A JSON object in each line. */
+	LOG_FORMAT_JSON		= 1
+
+} LogFormat;
+
+/**
+ * @brief Sets how every message of the process is written, call it before cerver_start ().
+ *
+ * In JSON, each message is one line of up to 16,000 bytes with its `time` in UTC, its `level` (error, warning, debug
+ * or info), its `source` when it has a second type, and its `message`. The ones that a thread logs while it handles
+ * a request also have its `request_id`, see http_cerver_set_request_id (), and its `trace_id`, see
+ * http_cerver_set_trace_context (). A thread that the application creates does not have them.
+ *
+ * A message that does not fit is cut and has `"truncated":true`, and each byte that is not UTF-8 is written as U+FFFD.
+ * The time configuration and the colors are not used, a line break is not written, and the methods that print the
+ * stats or the routes, `*_print ()`, are still text.
+ *
+ * @param[in] format the format, the default is #LOG_FORMAT_TEXT
+ * @note The text of a message is written as it is: do not log what is secret.
+ * @since 2.0.4
+ */
+CERVER_EXPORT void cerver_log_set_format (const LogFormat format);
+
+/**
  * @brief Prints a message with its two types, with the colors of the first type in stdout and stderr.
  *
  * @param[in] first_type the type that sets the stream and the color, LOG_TYPE_NONE prints the message alone
