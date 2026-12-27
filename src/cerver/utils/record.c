@@ -30,8 +30,7 @@ static const char *const log_record_level_debug = { "debug" };
 static const char *const log_record_level_info = { "info" };
 
 // copies: another thread can end the request while this one still logs
-static __thread char log_context_request_id[LOG_CONTEXT_ID_SIZE] = { 0 };
-static __thread char log_context_trace_id[LOG_CONTEXT_ID_SIZE] = { 0 };
+static __thread LogContext log_context = { { 0 }, { 0 } };
 
 void *log_record_new (void) {
 
@@ -54,17 +53,20 @@ static void log_context_copy (char *context_id, const char *id) {
 
 }
 
-void cerver_log_context_set (const char *request_id, const char *trace_id) {
+void cerver_log_context_start (LogContext *previous, const char *request_id, const char *trace_id) {
 
-	log_context_copy (log_context_request_id, request_id);
-	log_context_copy (log_context_trace_id, trace_id);
+	log_context_copy (previous->request_id, log_context.request_id);
+	log_context_copy (previous->trace_id, log_context.trace_id);
+
+	log_context_copy (log_context.request_id, request_id);
+	log_context_copy (log_context.trace_id, trace_id);
 
 }
 
-void cerver_log_context_clear (void) {
+void cerver_log_context_end (const LogContext *previous) {
 
-	log_context_request_id[0] = '\0';
-	log_context_trace_id[0] = '\0';
+	log_context_copy (log_context.request_id, previous->request_id);
+	log_context_copy (log_context.trace_id, previous->trace_id);
 
 }
 
@@ -310,8 +312,8 @@ void log_record_end (LogRecord *record) {
 	}
 
 	// both have only letters, digits and "._-"
-	log_record_end_id (record, "request_id", log_context_request_id);
-	log_record_end_id (record, "trace_id", log_context_trace_id);
+	log_record_end_id (record, "request_id", log_context.request_id);
+	log_record_end_id (record, "trace_id", log_context.trace_id);
 
 	(void) log_record_append (record, log_record_line_end, sizeof (log_record_line_end) - 1, LOG_RECORD_SIZE);
 

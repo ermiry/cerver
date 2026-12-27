@@ -30,6 +30,19 @@ extern "C" {
 
 /**
  * @internal
+ * @brief The ids of the request that a thread handles, "" without one.
+ */
+typedef struct LogContext {
+
+	/** @internal @brief The id of the request. */
+	char request_id[LOG_CONTEXT_ID_SIZE];
+	/** @internal @brief Its trace id. */
+	char trace_id[LOG_CONTEXT_ID_SIZE];
+
+} LogContext;
+
+/**
+ * @internal
  * @brief A line of the log in JSON, while it is written.
  */
 typedef struct LogRecord {
@@ -129,18 +142,23 @@ CERVER_HIDDEN void log_record_end (LogRecord *record);
 
 /**
  * @internal
- * @brief Sets the request that the thread handles, its ids go in every line that the thread logs in JSON.
+ * @brief Starts a request that the thread handles, its ids go in every line that the thread logs in JSON.
  *
+ * A thread can handle one inside of another: the handler of a request completes a second one.
+ *
+ * @param[out] previous the ids that the thread had, for cerver_log_context_end ()
  * @param[in] request_id its id, "" or NULL without one; it is copied
  * @param[in] trace_id its trace id, "" or NULL without one; it is copied
  */
-CERVER_HIDDEN void cerver_log_context_set (const char *request_id, const char *trace_id);
+CERVER_HIDDEN void cerver_log_context_start (LogContext *previous, const char *request_id, const char *trace_id);
 
 /**
  * @internal
- * @brief Forgets the request of the thread.
+ * @brief Ends the request that the thread handled, its lines have the ids of before again.
+ *
+ * @param[in] previous what cerver_log_context_start () wrote
  */
-CERVER_HIDDEN void cerver_log_context_clear (void);
+CERVER_HIDDEN void cerver_log_context_end (const LogContext *previous);
 
 /**
  * @internal

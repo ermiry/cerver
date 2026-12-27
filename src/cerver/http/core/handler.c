@@ -1198,15 +1198,11 @@ static void http_receive_handle_endpoint (
 
 	const HttpMiddlewares *middlewares = &endpoint->resolved.middlewares;
 
-	cerver_log_context_set (http_receive->request->id, http_receive->request->trace_id);
-
 	if (http_middlewares_run_before (middlewares, http_receive)) {
 		http_receive_handler_run (http_receive, endpoint);
 	}
 
 	if (!http_receive_is_deferred (http_receive)) http_receive_handle_endpoint_end (http_receive, endpoint);
-
-	cerver_log_context_clear ();
 
 }
 
@@ -1324,9 +1320,7 @@ static unsigned int http_receive_authentication_run (
 	http_receive->handler_thread = pthread_self ();
 	http_receive->authenticating = true;
 
-	cerver_log_context_set (http_receive->request->id, http_receive->request->trace_id);
 	const unsigned int result = found->authentication_handler (http_receive);
-	cerver_log_context_clear ();
 
 	http_receive->authenticating = false;
 
@@ -1722,7 +1716,11 @@ static bool http_receive_uploads_directory_path (
 	const CerverHttpHandler dirname_generator = http_receive_uploads_dirname_generator (http_receive);
 
 	if (dirname_generator && (uploads_path_len > 0)) {
+		// a thread that only parses the body does not have the request in its log
+		LogContext context;
+		cerver_log_context_start (&context, request->id, request->trace_id);
 		dirname_generator (http_receive);
+		cerver_log_context_end (&context);
 
 		// a name that did not fit is not used
 		if (request->dirname_len >= REQUEST_DIRNAME_SIZE) {
@@ -2182,7 +2180,7 @@ static bool http_receive_body_is_over_buffer (HttpReceive *http_receive, const C
 // the authentication, the upgrade, the directory of the uploads, the static path and "100 Continue"
 // it runs in the parser, or in a thread of the pool when the request is of an event loop
 // returns 0 on success, HTTP_RECEIVE_PARSER_STOP if the request was rejected or its client is gone
-int http_receive_headers_authorize (HttpReceive *http_receive) {
+static int http_receive_headers_authorize_actual (HttpReceive *http_receive) {
 
 	const CerverHttpParser *parser = &http_receive->parser;
 	HttpCerver *http_cerver = http_receive->http_cerver;
@@ -2251,6 +2249,20 @@ int http_receive_headers_authorize (HttpReceive *http_receive) {
 
 	// a client that is gone stops the parser, without a response
 	return http_receive_parser_result (http_receive_handle_expect_continue (http_receive));
+
+}
+
+// the methods of the application that run here log the ids of the request
+int http_receive_headers_authorize (HttpReceive *http_receive) {
+
+	LogContext context;
+	cerver_log_context_start (&context, http_receive->request->id, http_receive->request->trace_id);
+
+	const int retval = http_receive_headers_authorize_actual (http_receive);
+
+	cerver_log_context_end (&context);
+
+	return retval;
 
 }
 
@@ -2965,6 +2977,10 @@ void http_receive_dispatch (HttpReceive *http_receive) {
 
 	if (http_receive->authorize_pending && http_receive_headers_authorize (http_receive)) return;
 
+	// any handler of the request logs its ids, also the ones that are not of an endpoint
+	LogContext context;
+	cerver_log_context_start (&context, http_receive->request->id, http_receive->request->trace_id);
+
 	switch (http_receive->type) {
 		case HTTP_RECEIVE_TYPE_FILE:
 			http_receive_handle_serve_file (http_receive);
@@ -2978,6 +2994,8 @@ void http_receive_dispatch (HttpReceive *http_receive) {
 	// a handler that deferred its response: its request is not answered yet, and it is not of this thread
 	if (!http_receive_is_deferred (http_receive)) http_receive_dispatch_answered (http_receive);
 
+	cerver_log_context_end (&context);
+
 }
 
 void http_receive_dispatch_end (HttpReceive *http_receive) {
@@ -2985,13 +3003,15 @@ void http_receive_dispatch_end (HttpReceive *http_receive) {
 	const bool endpoint = (http_receive->type != HTTP_RECEIVE_TYPE_FILE)
 		&& (http_receive->dispatch == HTTP_RECEIVE_DISPATCH_ENDPOINT) && http_receive->endpoint;
 
-	if (endpoint) {
-		cerver_log_context_set (http_receive->request->id, http_receive->request->trace_id);
-		http_receive_handle_endpoint_end (http_receive, http_receive->endpoint);
-		cerver_log_context_clear ();
-	}
+	// the handler of another request can complete this one
+	LogContext context;
+	cerver_log_context_start (&context, http_receive->request->id, http_receive->request->trace_id);
+
+	if (endpoint) http_receive_handle_endpoint_end (http_receive, http_receive->endpoint);
 
 	http_receive_dispatch_answered (http_receive);
+
+	cerver_log_context_end (&context);
 
 }
 
