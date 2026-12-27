@@ -2535,6 +2535,60 @@ static void server_test_closed_window (const u16 port) {
 
 }
 
+// a SETTINGS frame can have the same setting many times: the last value is the one of the streams
+static void server_test_repeated_window (const u16 port) {
+
+	static const u16 ids[] = {
+		HTTP2_SETTING_INITIAL_WINDOW_SIZE, HTTP2_SETTING_INITIAL_WINDOW_SIZE, HTTP2_SETTING_INITIAL_WINDOW_SIZE
+	};
+	static const u32 closed[] = { 0, HTTP2_WINDOW_DEFAULT_SIZE, 0 };
+	static const u32 opened[] = { HTTP2_WINDOW_DEFAULT_SIZE, 0, SERVER_TEST_SMALL_WINDOW };
+	static const u32 overflows[] = { 0, HTTP2_WINDOW_DEFAULT_SIZE, 0 };
+
+	Http2TestClient client;
+	http2_client_open (&client, port);
+	http2_client_start (&client, ids, closed, 3);
+
+	Http2TestResponse response;
+	http2_client_response_init (&response, 1);
+	http2_client_request (&client, 1, "GET", "/large", NULL, 0, true);
+
+	test_check_false (http2_client_collect (&client, &response, 1, HTTP2_TEST_CLIENT_QUIET));
+	test_check_unsigned_eq (response.body_size, 0, NULL);
+
+	http2_client_send_settings (&client, ids, closed, 3);
+	test_check_false (http2_client_collect (&client, &response, 1, HTTP2_TEST_CLIENT_QUIET));
+	test_check_unsigned_eq (response.body_size, 0, NULL);
+
+	http2_client_send_settings (&client, ids, opened, 3);
+	test_check_false (http2_client_collect (&client, &response, 1, HTTP2_TEST_CLIENT_QUIET));
+	test_check_unsigned_eq (response.body_size, SERVER_TEST_SMALL_WINDOW, NULL);
+	http2_client_response_end (&response);
+
+	// a value that does not fit in the window of a stream is an error, also when another one follows it
+	// its stream waits for the body of the request, so no data takes from the window before the last settings
+	http2_client_send_settings (&client, ids, closed, 1);
+	http2_client_request (&client, 3, "POST", "/echo", NULL, 0, false);
+	http2_client_send_word (
+		&client, HTTP2_FRAME_TYPE_WINDOW_UPDATE, 3, HTTP2_WINDOW_MAX_SIZE - HTTP2_WINDOW_DEFAULT_SIZE + 1
+	);
+	http2_client_send_settings (&client, ids, overflows, 3);
+	bool ended = false;
+	Http2TestFrame frame;
+	while (!ended && http2_client_next (&client, &frame, HTTP2_TEST_CLIENT_TIMEOUT)) {
+		ended = (frame.header.type == HTTP2_FRAME_TYPE_GOAWAY);
+		if (ended) {
+			test_check_unsigned_eq (http2_frame_word_read (frame.payload + HTTP2_FRAME_WORD_SIZE), HTTP2_ERROR_FLOW_CONTROL_ERROR, NULL);
+		}
+
+		http2_client_frame_delete (&frame);
+	}
+	test_check (ended, "a window that does not fit was taken");
+
+	http2_client_close (&client);
+
+}
+
 // the DATA frames take the max frame size of the client
 static void server_test_client_frame_size (const u16 port) {
 
@@ -2723,6 +2777,7 @@ static void test_server_response_flow (void) {
 	server_test_held_response (server->port);
 	server_test_reset_held (server->port);
 	server_test_closed_window (server->port);
+	server_test_repeated_window (server->port);
 	server_test_client_frame_size (server->port);
 	server_test_client_large_frame_size (server->port);
 
@@ -6730,6 +6785,51 @@ static void test_server_tunnel_flow (void) {
 
 }
 
+// a client that takes larger frames gets the ones of a WebSocket with the size of the ones of a response
+static void test_server_tunnel_large_frames (void) {
+
+	static const u16 ids[] = { HTTP2_SETTING_MAX_FRAME_SIZE, HTTP2_SETTING_INITIAL_WINDOW_SIZE };
+	static const u32 values[] = { SERVER_TEST_LARGE_FRAME_SIZE, SERVER_TEST_CLIENT_WINDOW };
+
+	ServerTest *server = server_test_start (NULL);
+	server_tunnel_counters_reset ();
+
+	Http2TestClient client;
+	http2_client_open (&client, server->port);
+	http2_client_start (&client, ids, values, 2);
+	http2_client_send_word (&client, HTTP2_FRAME_TYPE_WINDOW_UPDATE, 0, SERVER_TEST_CLIENT_WINDOW);
+
+	server_tunnel_open (&client, 1);
+
+	u8 *large = (u8 *) calloc (SERVER_TUNNEL_LARGE_SIZE, sizeof (u8));
+	test_check_ptr (large);
+	server_tunnel_send (&client, 1, HTTP_WEB_SOCKET_OPCODE_BINARY, large, SERVER_TUNNEL_LARGE_SIZE);
+	free (large);
+
+	size_t read = 0;
+	u32 largest = 0;
+	while (read < (SERVER_TUNNEL_LARGE_SIZE + SERVER_TUNNEL_LARGE_HEADER)) {
+		Http2TestFrame frame;
+		http2_client_expect (&client, &frame);
+		test_check_unsigned_eq (frame.header.type, HTTP2_FRAME_TYPE_DATA, NULL);
+
+		read += frame.header.length;
+		if (frame.header.length > largest) largest = frame.header.length;
+
+		http2_client_frame_delete (&frame);
+	}
+
+	// an event loop takes a smaller part of the queue of the WebSocket each time
+	const bool events = (server_test_handler_type == CERVER_HANDLER_TYPE_EVENTS);
+	test_check_unsigned_eq (largest, events ? HTTP2_FRAME_DEFAULT_MAX_SIZE : SERVER_TEST_DATA_FRAME_SIZE, NULL);
+
+	http2_client_close (&client);
+
+	server_tunnel_wait_close (SERVER_TUNNEL_ABNORMAL);
+	server_test_stop (server);
+
+}
+
 // the padding of the DATA of a WebSocket is not a message: its window goes back when it arrives
 static void test_server_tunnel_padded (void) {
 
@@ -7509,7 +7609,7 @@ static void test_server_events_preface (void) {
 		http2_client_send_raw (&client, &preface[index], 1);
 
 		// the settings of the cerver can arrive right after the last byte
-		if (index < (HTTP2_CLIENT_PREFACE_SIZE - 1)) (void) http2_client_quiet (&client, 1);
+		if (index < (HTTP2_CLIENT_PREFACE_SIZE - 1)) (void) http2_client_quiet (&client, 2);
 	}
 
 	http2_client_send_settings (&client, NULL, NULL, 0);
@@ -9969,6 +10069,7 @@ static void server_tests_model (const CerverHandlerType handler_type, const unsi
 	test_run (test_server_tunnel_settings);
 	test_run (test_server_tunnel_echo);
 	test_run (test_server_tunnel_flow);
+	test_run (test_server_tunnel_large_frames);
 	test_run (test_server_tunnel_padded);
 	test_run (test_server_tunnel_quiet);
 	test_run (test_server_tunnel_output);
