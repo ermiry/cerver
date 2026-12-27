@@ -107,7 +107,7 @@ void cerver_http_set_method_not_allowed (
 	HttpCerver *http_cerver, const bool method_not_allowed
 ) {
 
-	if (http_cerver) {
+	if (http_cerver && http_cerver->tree) {
 		http_cerver->tree->method_not_allowed = method_not_allowed;
 	}
 
@@ -117,7 +117,7 @@ void cerver_http_set_method_not_allowed_handler (
 	HttpCerver *http_cerver, const HttpHandler handler
 ) {
 
-	if (http_cerver) {
+	if (http_cerver && http_cerver->tree) {
 		http_cerver->tree->method_not_allowed_handler = handler;
 	}
 
@@ -128,7 +128,7 @@ void cerver_http_set_trailing_slash (
 ) {
 
 	if (
-		http_cerver
+		http_cerver && http_cerver->tree
 		&& (trailing_slash > HTTP_TRAILING_SLASH_NONE)
 		&& (trailing_slash < HTTP_TRAILING_SLASH_MAX)
 	) {
@@ -141,7 +141,7 @@ void cerver_http_set_max_route_params (
 	HttpCerver *http_cerver, const unsigned int max_params
 ) {
 
-	if (http_cerver && max_params) {
+	if (http_cerver && http_cerver->tree && max_params) {
 		http_cerver->tree->max_params = max_params;
 	}
 
@@ -153,10 +153,11 @@ u8 cerver_http_register_param_validator (
 
 	u8 retval = 1;
 
-	if (http_cerver) {
+	if (http_cerver && http_cerver->tree) {
 		HttpParamValidator *validator = cerver_http_param_validator_create (name, validate);
 		if (validator) {
 			retval = (u8) dlist_insert_at_end_unsafe (http_cerver->tree->validators, validator);
+			if (retval) cerver_http_param_validator_delete (validator);
 		}
 	}
 
@@ -168,7 +169,7 @@ u8 cerver_http_add_before (
 	HttpCerver *http_cerver, const HttpBeforeMiddleware middleware
 ) {
 
-	return http_cerver ? http_middlewares_add_before (&http_cerver->tree->middlewares, middleware) : 1;
+	return (http_cerver && http_cerver->tree) ? http_middlewares_add_before (&http_cerver->tree->middlewares, middleware) : 1;
 
 }
 
@@ -176,7 +177,7 @@ u8 cerver_http_add_after (
 	HttpCerver *http_cerver, const HttpAfterMiddleware middleware
 ) {
 
-	return http_cerver ? http_middlewares_add_after (&http_cerver->tree->middlewares, middleware) : 1;
+	return (http_cerver && http_cerver->tree) ? http_middlewares_add_after (&http_cerver->tree->middlewares, middleware) : 1;
 
 }
 
@@ -184,7 +185,7 @@ const char *cerver_http_routes_error (
 	const HttpCerver *http_cerver
 ) {
 
-	return (http_cerver && http_cerver->tree->n_errors) ? http_cerver->tree->error : NULL;
+	return (http_cerver && http_cerver->tree && http_cerver->tree->n_errors) ? http_cerver->tree->error : NULL;
 
 }
 
@@ -192,7 +193,7 @@ size_t cerver_http_routes_errors_count (
 	const HttpCerver *http_cerver
 ) {
 
-	return http_cerver ? http_cerver->tree->n_errors : 0;
+	return (http_cerver && http_cerver->tree) ? http_cerver->tree->n_errors : 0;
 
 }
 
