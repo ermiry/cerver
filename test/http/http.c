@@ -706,6 +706,9 @@ static void http_tests_main (void) {
 // the pools of threads run alone to be repeated, their requests wait and move between threads
 #define POOLS_ONLY_VARIABLE					"POOLS_ONLY"
 
+// the pools whose requests are taken by other threads run alone to be repeated
+#define EXTERNAL_ONLY_VARIABLE				"EXTERNAL_ONLY"
+
 // the handlers of the event loops run alone to be repeated, for each backend of the loops
 #define LOOP_ONLY_VARIABLE					"LOOP_ONLY"
 
@@ -789,6 +792,11 @@ int main (void) {
 		return 0;
 	}
 
+	if (getenv (EXTERNAL_ONLY_VARIABLE)) {
+		http_tests_external ();
+		return 0;
+	}
+
 	if (getenv (LOOP_ONLY_VARIABLE)) {
 		http_tests_loop ();
 		return 0;
@@ -859,6 +867,9 @@ int main (void) {
 
 	// the pools of threads of the routes, and the health and ready routes
 	http_tests_pools ();
+
+	// the pools whose requests are taken by the threads of the application
+	http_tests_external ();
 
 	// the handlers that run in the event loops, and the pipelines that a loop handles in a row
 	http_tests_loop ();
