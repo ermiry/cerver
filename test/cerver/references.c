@@ -1,0 +1,1141 @@
+#include <stdbool.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+
+#include <arpa/inet.h>
+#include <dlfcn.h>
+#include <netinet/in.h>
+#include <pthread.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+#include <cerver/types/string.h>
+#include <cerver/types/types.h>
+
+#include <cerver/admin/admin.h>
+#include <cerver/admin/cerver.h>
+#include <cerver/auth/auth.h>
+#include <cerver/auth/sessions.h>
+#include <cerver/client/client.h>
+#include <cerver/connection/connection.h>
+#include <cerver/connection/end.h>
+#include <cerver/connection/lifecycle.h>
+#include <cerver/connection/registry.h>
+#include <cerver/connection/send.h>
+#include <cerver/core/cerver.h>
+#include <cerver/core/end.h>
+#include <cerver/core/handler.h>
+#include <cerver/core/start.h>
+#include <cerver/game/lobby.h>
+#include <cerver/handler/events.h>
+#include <cerver/handler/handler.h>
+#include <cerver/packets/packets.h>
+
+#include <cerver/threads/jobs.h>
+
+#include "../test.h"
+#include <app/auth.h>
+
+// the handler has its own thread, and the connections of its packets end while they wait for it:
+// - the connection is closed and its client leaves the cerver at once, and the packets are still handled with them
+// - the data of the application is deleted once, after the last packet, without any lock of the cerver
+// - the functions that end a client or add connections to it do nothing with one that already ended
+// - the packets that are in the queue when the cerver stops are deleted without being handled
+// - a packet that the application keeps can be deleted after the teardown of the cerver
+// - a client and a connection that are used again start as new ones
+// - the admins and their clients end once, and a client that ended does not get a player
+// - the thread of the send queue of a connection that ended is not started
+// - the data of a client is deleted without the lock of another one, and after its connections
+// - a packet that is sent with the send queue of its connection, that ended, is deleted
+
+#define QUEUE_ADDRESS				"127.0.0.1"
+#define QUEUE_PORT_BASE				8460
+#define QUEUE_NAME					"references-cerver"
+#define QUEUE_TOKEN					"references-session"
+#define QUEUE_USERNAME				"ermiry"
+#define QUEUE_PASSWORD				"049ec1af7c1332193d602986f2fdad5b4d1c2ff90e5cdc65388c794c1f10226b"
+
+#define QUEUE_THREADS				4
+#define QUEUE_POLL_TIMEOUT			50
+#define QUEUE_AUTH_TRIES			1
+#define QUEUE_JOIN_SECONDS			32
+#define QUEUE_ADMIN_SECONDS			4
+#define QUEUE_HELD_PACKETS			4
+
+#define QUEUE_CLIENTS				4
+#define QUEUE_PACKETS				3
+#define QUEUE_ROUNDS				64
+#define QUEUE_KEPT					8
+#define QUEUE_BUFFER_SIZE			1024
+#define QUEUE_EVENTS				(CERVER_EVENT_UNKNOWN + 1)
+
+#define QUEUE_DATA_ALIVE			0x51554555
+
+typedef enum QueueRequest {
+
+	QUEUE_REQUEST_USE = 0,			// uses the client and the connection
+	QUEUE_REQUEST_WAIT = 1,			// waits for the gate, and then uses them
+	QUEUE_REQUEST_END = 2,			// ends them again
+	QUEUE_REQUEST_KEEP = 3,			// the application keeps the packet
+	QUEUE_REQUEST_DROP = 4,			// ends them, when they can be the ones that the cerver receives from
+	QUEUE_REQUEST_START = 6,		// starts the connection, that ends meanwhile
+	QUEUE_REQUEST_SEND = 5			// waits for the gate, and sends the packet with the queue of its connection
+
+} QueueRequest;
+
+typedef struct QueueCerver {
+
+	Cerver *cerver;
+	u16 port;
+	pthread_t thread;
+
+} QueueCerver;
+
+// the data of the application in each client
+typedef struct QueueData {
+
+	unsigned int alive;
+	unsigned int handled;
+
+} QueueData;
+
+static u16 queue_port = QUEUE_PORT_BASE;
+
+static unsigned int queue_events[QUEUE_EVENTS];
+
+static unsigned int queue_entered = 0;
+static unsigned int queue_gate = 0;
+static unsigned int queue_handled = 0;
+static unsigned int queue_deleted = 0;
+static unsigned int queue_recycled = 0;
+
+// the ones that found a client or a connection that is not a new one
+static unsigned int queue_not_new = 0;
+
+// the packets that were handled after the data of their client was deleted, or whose answer was sent
+static unsigned int queue_late = 0;
+static unsigned int queue_answers = 0;
+static unsigned int queue_added = 0;
+
+static Packet *queue_kept[QUEUE_KEPT];
+
+// the lock of the application, that its handler and the delete method of its data take
+static pthread_mutex_t queue_app_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static void queue_reset (void) {
+
+	unsigned int *counters[] = {
+		&queue_entered, &queue_gate, &queue_handled, &queue_deleted, &queue_recycled,
+		&queue_not_new, &queue_late, &queue_answers, &queue_added
+	};
+
+	for (size_t i = 0; i < (sizeof (counters) / sizeof (counters[0])); i++) {
+		__atomic_store_n (counters[i], 0, __ATOMIC_SEQ_CST);
+	}
+
+	for (unsigned int i = 0; i < QUEUE_EVENTS; i++) __atomic_store_n (&queue_events[i], 0, __ATOMIC_SEQ_CST);
+
+	(void) memset (queue_kept, 0, sizeof (queue_kept));
+
+}
+
+static unsigned int queue_read (const unsigned int *counter) {
+
+	return __atomic_load_n (counter, __ATOMIC_SEQ_CST);
+
+}
+
+static void queue_expect (const unsigned int *counter, const unsigned int expected, const char *message) {
+
+	test_check_unsigned_eq (test_wait_counter (counter, expected, TEST_WAIT_SECONDS), expected, message);
+
+}
+
+#pragma region cerver
+
+static void *queue_event (void *event_data_ptr) {
+
+	CerverEventData *event_data = (CerverEventData *) event_data_ptr;
+	test_counter_add ((unsigned int *) event_data->action_args);
+	cerver_event_data_delete (event_data);
+
+	return NULL;
+
+}
+
+static void queue_data_delete (void *data_ptr) {
+
+	QueueData *data = (QueueData *) data_ptr;
+
+	(void) pthread_mutex_lock (&queue_app_lock);
+	data->alive = 0;
+	(void) pthread_mutex_unlock (&queue_app_lock);
+
+	free (data);
+
+	test_counter_add (&queue_deleted);
+
+}
+
+static bool queue_is_new (const Client *client, const Connection *connection) {
+
+	return !client->ended && (__atomic_load_n (&client->references, __ATOMIC_SEQ_CST) == 1)
+		&& (__atomic_load_n (&connection->references, __ATOMIC_SEQ_CST) == 1);
+
+}
+
+static void *queue_event_connected (void *event_data_ptr) {
+
+	CerverEventData *event_data = (CerverEventData *) event_data_ptr;
+
+	if (!queue_is_new (event_data->client, event_data->connection)) test_counter_add (&queue_not_new);
+
+	QueueData *data = (QueueData *) malloc (sizeof (QueueData));
+	test_check_ptr (data);
+	data->alive = QUEUE_DATA_ALIVE;
+	data->handled = 0;
+	client_set_data ((Client *) event_data->client, data, queue_data_delete);
+
+	return queue_event (event_data_ptr);
+
+}
+
+static void queue_use (const Packet *packet) {
+
+	(void) pthread_mutex_lock (&queue_app_lock);
+
+	QueueData *data = (QueueData *) client_get_data (packet->client);
+	if (!data || (data->alive != QUEUE_DATA_ALIVE)) test_counter_add (&queue_late);
+	else data->handled += 1;
+
+	(void) pthread_mutex_unlock (&queue_app_lock);
+
+	Packet *answer = packet_create_request (PACKET_TYPE_APP, packet->header.request_type);
+	test_check_ptr (answer);
+	packet_set_network_values (answer, packet->cerver, packet->client, packet->connection, packet->lobby);
+	if (!packet_send (answer, 0, NULL, false)) test_counter_add (&queue_answers);
+	packet_delete (answer);
+
+}
+
+// the thread that receives from the connection can close it meanwhile
+static i32 queue_sock_fd (const Connection *connection) {
+
+	(void) pthread_mutex_lock (&connection->socket->close_mutex);
+	const i32 sock_fd = connection->socket->sock_fd;
+	(void) pthread_mutex_unlock (&connection->socket->close_mutex);
+
+	return sock_fd;
+
+}
+
+// each one of them would delete the client again
+static void queue_drop (const Packet *packet) {
+
+	connection_end (packet->connection);
+	(void) client_connection_drop (packet->cerver, packet->client, packet->connection);
+	client_drop (packet->cerver, packet->client);
+	client_drop (packet->cerver, packet->client);
+
+}
+
+// the client already ended, and nobody would end the connections that it gets
+static void queue_end (const Packet *packet) {
+
+	Client *client = packet->client;
+
+	queue_drop (packet);
+
+	(void) client_remove_connection_with_sock_fd (packet->cerver, client, queue_sock_fd (packet->connection));
+
+	Connection *connection = connection_create_empty ();
+	test_check_ptr (connection);
+	if (!client_connection_add (client, connection)) test_counter_add (&queue_added);
+	if (!connection_register_to_client (client, connection)) test_counter_add (&queue_added);
+	connection_delete (connection);
+
+}
+
+static void queue_send_back (Packet *packet) {
+
+	test_counter_add (&queue_entered);
+	(void) test_wait_counter (&queue_gate, 1, TEST_WAIT_SECONDS);
+	connection_send_packet (packet->connection, packet);
+	test_counter_add (&queue_handled);
+
+}
+
+typedef unsigned int (*QueueThreadCreate) (pthread_t *thread, void *(*work) (void *), void *args);
+
+// the next thread that this one creates waits until its connection ended
+static __thread bool queue_thread_waits = false;
+
+// the one of the library too
+unsigned int thread_create_joinable (pthread_t *thread, void *(*work) (void *), void *args) {
+
+	// a function pointer can not be converted from a void * in ISO C, its bytes are copied
+	QueueThreadCreate next = NULL;
+	void *symbol = dlsym (RTLD_NEXT, "thread_create_joinable");
+	(void) memcpy (&next, &symbol, sizeof (QueueThreadCreate));
+
+	if (queue_thread_waits) {
+		queue_thread_waits = false;
+		test_counter_add (&queue_entered);
+		(void) test_wait_counter (&queue_events[CERVER_EVENT_CLIENT_DROPPED], 1, TEST_WAIT_SECONDS);
+	}
+
+	return next (thread, work, args);
+
+}
+
+// the thread of the send queue does not stay after the end of its connection
+static void queue_start_late (Packet *packet) {
+
+	queue_thread_waits = true;
+	if (!connection_start (packet->connection)) test_counter_add (&queue_late);
+	if (packet->connection->send_thread_id) test_counter_add (&queue_late);
+
+	queue_thread_waits = false;
+
+	packet_delete (packet);
+	test_counter_add (&queue_handled);
+
+}
+
+static void queue_handler (void *handler_data_ptr) {
+
+	Packet *packet = ((const HandlerData *) handler_data_ptr)->packet;
+
+	// the packet is not of the handler after it
+	if (packet->header.request_type == QUEUE_REQUEST_SEND) {
+		queue_send_back (packet);
+		return;
+	}
+
+	if (packet->header.request_type == QUEUE_REQUEST_START) {
+		queue_start_late (packet);
+		return;
+	}
+
+	switch (packet->header.request_type) {
+		case QUEUE_REQUEST_WAIT:
+			test_counter_add (&queue_entered);
+			(void) test_wait_counter (&queue_gate, 1, TEST_WAIT_SECONDS);
+			break;
+
+		case QUEUE_REQUEST_END: queue_end (packet); break;
+
+		case QUEUE_REQUEST_DROP: queue_drop (packet); break;
+
+		case QUEUE_REQUEST_KEEP: queue_kept[queue_read (&queue_handled) % QUEUE_KEPT] = packet; break;
+
+		default: break;
+	}
+
+	queue_use (packet);
+
+	test_counter_add (&queue_handled);
+
+}
+
+static void queue_event_register (Cerver *cerver, const CerverEventType type, Work action) {
+
+	test_check_unsigned_eq (
+		cerver_event_register (cerver, type, action, &queue_events[type], NULL, false, false), 0, NULL
+	);
+
+}
+
+static void *queue_session_id (const void *session_data) {
+
+	(void) session_data;
+
+	return strdup (QUEUE_TOKEN);
+
+}
+
+static void *queue_cerver_thread (void *cerver_ptr) {
+
+	(void) cerver_start ((Cerver *) cerver_ptr);
+
+	return NULL;
+
+}
+
+static void queue_cerver_create (
+	QueueCerver *queue, const CerverType cerver_type, const CerverHandlerType type, const bool sessions
+) {
+
+	queue_reset ();
+
+	queue->port = queue_port++;
+	queue->cerver = cerver_create (
+		cerver_type, QUEUE_NAME, queue->port, PROTOCOL_TCP, false, CERVER_DEFAULT_CONNECTION_QUEUE
+	);
+
+	test_check_ptr (queue->cerver);
+
+	cerver_set_reusable_address_flags (queue->cerver, true);
+	cerver_set_thpool_n_threads (queue->cerver, QUEUE_THREADS);
+	cerver_set_handler_type (queue->cerver, type);
+	cerver_set_poll_time_out (queue->cerver, QUEUE_POLL_TIMEOUT);
+	cerver_set_on_hold_poll_timeout (queue->cerver, QUEUE_POLL_TIMEOUT);
+
+	Handler *handler = handler_create (queue_handler);
+	test_check_ptr (handler);
+	cerver_set_app_handlers (queue->cerver, handler, NULL);
+
+	if (sessions) {
+		test_check_unsigned_eq (cerver_set_auth (queue->cerver, QUEUE_AUTH_TRIES, app_auth_method), 0, NULL);
+		test_check_unsigned_eq (cerver_set_sessions (queue->cerver, queue_session_id), 0, NULL);
+	}
+
+	queue_event_register (queue->cerver, CERVER_EVENT_STARTED, queue_event);
+	queue_event_register (queue->cerver, CERVER_EVENT_CLIENT_CONNECTED, queue_event_connected);
+	queue_event_register (queue->cerver, CERVER_EVENT_CLIENT_NEW_CONNECTION, queue_event);
+	queue_event_register (queue->cerver, CERVER_EVENT_CLIENT_CLOSE_CONNECTION, queue_event);
+	queue_event_register (queue->cerver, CERVER_EVENT_CLIENT_DISCONNECTED, queue_event);
+	queue_event_register (queue->cerver, CERVER_EVENT_CLIENT_DROPPED, queue_event);
+
+}
+
+static void queue_cerver_run (QueueCerver *queue) {
+
+	test_check_int_eq (pthread_create (&queue->thread, NULL, queue_cerver_thread, queue->cerver), 0, NULL);
+	queue_expect (&queue_events[CERVER_EVENT_STARTED], 1, "the cerver did not start");
+
+}
+
+static void queue_cerver_start (QueueCerver *queue, const CerverHandlerType type, const bool sessions) {
+
+	queue_cerver_create (queue, CERVER_TYPE_CUSTOM, type, sessions);
+	queue_cerver_run (queue);
+
+}
+
+static void queue_thread_join (const pthread_t thread, const char *message) {
+
+	struct timespec deadline = { 0, 0 };
+	(void) clock_gettime (CLOCK_REALTIME, &deadline);
+	deadline.tv_sec += QUEUE_JOIN_SECONDS;
+
+	test_check_int_eq (pthread_timedjoin_np (thread, NULL, &deadline), 0, message);
+
+}
+
+static void queue_cerver_shutdown (QueueCerver *queue) {
+
+	test_check_unsigned_eq (cerver_shutdown (queue->cerver), 0, NULL);
+	queue_thread_join (queue->thread, "cerver_start () did not return");
+
+}
+
+static void queue_cerver_stop (QueueCerver *queue) {
+
+	queue_cerver_shutdown (queue);
+
+	test_check_unsigned_eq (cerver_teardown (queue->cerver), 0, NULL);
+	test_check_unsigned_eq (queue_read (&queue_not_new), 0, "a client or a connection was not a new one");
+
+}
+
+#pragma endregion
+
+#pragma region client
+
+static int queue_connect (const QueueCerver *queue) {
+
+	const int fd = socket (AF_INET, SOCK_STREAM, 0);
+	test_check (fd > -1, "socket () failed");
+
+	struct sockaddr_in address;
+	(void) memset (&address, 0, sizeof (address));
+	address.sin_family = AF_INET;
+	address.sin_port = htons (queue->port);
+	test_check_int_eq (inet_pton (AF_INET, QUEUE_ADDRESS, &address.sin_addr), 1, NULL);
+	test_check_int_eq (connect (fd, (const struct sockaddr *) &address, sizeof (address)), 0, NULL);
+
+	return fd;
+
+}
+
+static void queue_send_data (
+	const int fd, const PacketType packet_type, const u32 request_type, const u8 flags,
+	const void *data, const size_t data_size
+) {
+
+	u8 bytes[QUEUE_BUFFER_SIZE];
+	test_check ((PACKET_HEADER_SIZE + data_size) <= QUEUE_BUFFER_SIZE, "the packet does not fit");
+
+	PacketHeader header;
+	(void) memset (&header, 0, sizeof (header));
+	header.packet_type = packet_type;
+	header.request_type = request_type;
+	header.packet_size = PACKET_HEADER_SIZE + data_size;
+	header.flags = flags;
+	header.version.protocol_id = packets_get_protocol_id ();
+	header.version.protocol_version = packets_get_protocol_version ();
+
+	packet_header_encode (&header, bytes);
+	if (data_size) (void) memcpy (bytes + PACKET_HEADER_SIZE, data, data_size);
+
+	test_check_int_eq (
+		(int) send (fd, bytes, header.packet_size, MSG_NOSIGNAL), (int) header.packet_size, NULL
+	);
+
+}
+
+static void queue_send (const int fd, const QueueRequest request) {
+
+	queue_send_data (fd, PACKET_TYPE_APP, request, 0, NULL, 0);
+
+}
+
+static void queue_send_credentials (const int fd, const AuthPacketType type) {
+
+	Credentials *credentials = credentials_new (QUEUE_USERNAME, QUEUE_PASSWORD);
+	test_check_ptr (credentials);
+	queue_send_data (fd, PACKET_TYPE_AUTH, type, 0, credentials, sizeof (Credentials));
+	credentials_delete (credentials);
+
+}
+
+// the first connection of a client of the session
+static int queue_login (const QueueCerver *queue, const unsigned int count) {
+
+	const int fd = queue_connect (queue);
+
+	queue_send_credentials (fd, AUTH_PACKET_TYPE_CLIENT_AUTH);
+	queue_expect (&queue_events[CERVER_EVENT_CLIENT_CONNECTED], count, "the session is not of a new client");
+
+	return fd;
+
+}
+
+static int queue_login_token (const QueueCerver *queue, const unsigned int count) {
+
+	const int fd = queue_connect (queue);
+
+	u8 encoded[SESSION_TOKEN_MAX_ENCODED_SIZE];
+	size_t length = 0;
+	test_check_unsigned_eq (session_token_encode (QUEUE_TOKEN, encoded, &length), 0, NULL);
+	queue_send_data (
+		fd, PACKET_TYPE_AUTH, AUTH_PACKET_TYPE_CLIENT_TOKEN, PACKET_FLAG_SERIALIZED, encoded, length
+	);
+
+	queue_expect (&queue_events[CERVER_EVENT_CLIENT_NEW_CONNECTION], count, "the token was not valid");
+
+	return fd;
+
+}
+
+// the packets of the connection are in the queue, behind the one that waits in the handler
+static void queue_wait_queued (const QueueCerver *queue, const u64 expected) {
+
+	JobQueue *jobs = queue->cerver->app_packet_handler->job_queue;
+
+	const double deadline = test_wait_now () + (double) TEST_WAIT_SECONDS;
+	const struct timespec interval = { 0, TEST_WAIT_POLL_NANOSECONDS };
+
+	u64 size = job_queue_size (jobs);
+	while ((size < expected) && (test_wait_now () < deadline)) {
+		(void) nanosleep (&interval, NULL);
+		size = job_queue_size (jobs);
+	}
+
+	test_check_unsigned_eq (size, expected, "the packets are not in the queue");
+
+}
+
+static void queue_hold (const QueueCerver *queue, const int fd) {
+
+	queue_send (fd, QUEUE_REQUEST_WAIT);
+	queue_expect (&queue_entered, 1, "the handler did not get the packet");
+	queue_wait_queued (queue, 0);
+
+}
+
+#pragma endregion
+
+#pragma region tests
+
+// the clients end with packets in the handler and in the queue
+static void queue_clients_end (const CerverHandlerType type, const QueueRequest request) {
+
+	QueueCerver queue;
+	queue_cerver_start (&queue, type, false);
+
+	int fds[QUEUE_CLIENTS];
+	for (unsigned int i = 0; i < QUEUE_CLIENTS; i++) fds[i] = queue_connect (&queue);
+	queue_expect (&queue_events[CERVER_EVENT_CLIENT_CONNECTED], QUEUE_CLIENTS, "the clients did not connect");
+
+	queue_hold (&queue, fds[0]);
+	for (unsigned int i = 0; i < QUEUE_CLIENTS; i++) {
+		for (unsigned int packet = 0; packet < QUEUE_PACKETS; packet++) queue_send (fds[i], request);
+	}
+	queue_wait_queued (&queue, QUEUE_CLIENTS * QUEUE_PACKETS);
+
+	// they do not wait for the handler
+	for (unsigned int i = 0; i < QUEUE_CLIENTS; i++) (void) close (fds[i]);
+	queue_expect (&queue_events[CERVER_EVENT_CLIENT_DROPPED], QUEUE_CLIENTS, "the clients wait for the handler");
+	test_check_unsigned_eq (queue_read (&queue_deleted), 0, "the data was deleted before the packets were handled");
+
+	// the ones that take their place are other ones
+	const int other = queue_connect (&queue);
+	queue_expect (&queue_events[CERVER_EVENT_CLIENT_CONNECTED], QUEUE_CLIENTS + 1, NULL);
+
+	test_counter_add (&queue_gate);
+	queue_expect (&queue_deleted, QUEUE_CLIENTS, "the data of the clients was not deleted");
+
+	test_check_unsigned_eq (queue_read (&queue_handled), (QUEUE_CLIENTS * QUEUE_PACKETS) + 1, NULL);
+	test_check_unsigned_eq (queue_read (&queue_late), 0, "a packet was handled after its client was deleted");
+	test_check_unsigned_eq (queue_read (&queue_answers), 0, "an answer was sent to a connection that ended");
+	test_check_unsigned_eq (queue_read (&queue_added), 0, "a client that ended got a connection");
+
+	(void) close (other);
+	queue_expect (&queue_deleted, QUEUE_CLIENTS + 1, NULL);
+
+	queue_cerver_stop (&queue);
+
+	test_check_unsigned_eq (queue_read (&queue_deleted), QUEUE_CLIENTS + 1, "the data was deleted twice");
+	test_check_unsigned_eq (queue_read (&queue_events[CERVER_EVENT_CLIENT_DROPPED]), QUEUE_CLIENTS + 1, NULL);
+
+}
+
+static void test_references_use_poll (void) { queue_clients_end (CERVER_HANDLER_TYPE_POLL, QUEUE_REQUEST_USE); }
+
+static void test_references_use_threads (void) { queue_clients_end (CERVER_HANDLER_TYPE_THREADS, QUEUE_REQUEST_USE); }
+
+static void test_references_end_poll (void) { queue_clients_end (CERVER_HANDLER_TYPE_POLL, QUEUE_REQUEST_END); }
+
+static void test_references_end_threads (void) { queue_clients_end (CERVER_HANDLER_TYPE_THREADS, QUEUE_REQUEST_END); }
+
+// one connection of the client disconnects it, and both have packets in the queue
+static void queue_session_end (const CerverHandlerType type) {
+
+	QueueCerver queue;
+	queue_cerver_start (&queue, type, true);
+
+	const int first = queue_login (&queue, 1);
+	const int second = queue_login_token (&queue, 1);
+
+	queue_hold (&queue, first);
+	queue_send (first, QUEUE_REQUEST_USE);
+	queue_send (second, QUEUE_REQUEST_END);
+	queue_send (second, QUEUE_REQUEST_USE);
+	queue_wait_queued (&queue, 3);
+
+	queue_send_data (second, PACKET_TYPE_CLIENT, CLIENT_PACKET_TYPE_DISCONNECT, 0, NULL, 0);
+	queue_expect (&queue_events[CERVER_EVENT_CLIENT_DISCONNECTED], 1, "the client did not disconnect");
+
+	// the session is of a new client, also when the one that ended has packets
+	(void) close (first);
+	(void) close (second);
+	const double deadline = test_wait_now () + (double) TEST_WAIT_SECONDS;
+	const struct timespec interval = { 0, TEST_WAIT_POLL_NANOSECONDS };
+	u64 clients = 1;
+	while (clients && (test_wait_now () < deadline)) {
+		(void) nanosleep (&interval, NULL);
+		clients = CERVER_STATS_GET (queue.cerver->stats->current_n_connected_clients);
+	}
+	test_check_unsigned_eq (clients, 0, "the client waits for the handler");
+
+	const int third = queue_login (&queue, 2);
+	test_check_unsigned_eq (queue_read (&queue_deleted), 0, NULL);
+
+	test_counter_add (&queue_gate);
+	queue_expect (&queue_handled, 4, "the packets were not handled");
+	queue_expect (&queue_deleted, 1, "the data was not deleted");
+	test_check_unsigned_eq (queue_read (&queue_late), 0, NULL);
+	test_check_unsigned_eq (queue_read (&queue_answers), 0, NULL);
+	test_check_unsigned_eq (queue_read (&queue_added), 0, NULL);
+
+	(void) close (third);
+	queue_expect (&queue_deleted, 2, NULL);
+
+	queue_cerver_stop (&queue);
+
+	test_check_unsigned_eq (queue_read (&queue_deleted), 2, "the data was deleted twice");
+
+}
+
+static void test_references_session_poll (void) { queue_session_end (CERVER_HANDLER_TYPE_POLL); }
+
+static void test_references_session_threads (void) { queue_session_end (CERVER_HANDLER_TYPE_THREADS); }
+
+static void *queue_teardown_thread (void *cerver_ptr) {
+
+	(void) cerver_teardown ((Cerver *) cerver_ptr);
+
+	return NULL;
+
+}
+
+// the cerver stops with packets in the queue, of clients that ended and of others that did not
+static void queue_stop (const CerverHandlerType type) {
+
+	QueueCerver queue;
+	queue_cerver_start (&queue, type, false);
+
+	int fds[QUEUE_CLIENTS];
+	for (unsigned int i = 0; i < QUEUE_CLIENTS; i++) fds[i] = queue_connect (&queue);
+	queue_expect (&queue_events[CERVER_EVENT_CLIENT_CONNECTED], QUEUE_CLIENTS, NULL);
+
+	queue_hold (&queue, fds[0]);
+	for (unsigned int i = 0; i < QUEUE_CLIENTS; i++) queue_send (fds[i], QUEUE_REQUEST_USE);
+	queue_wait_queued (&queue, QUEUE_CLIENTS);
+
+	(void) close (fds[0]);
+	(void) close (fds[1]);
+	queue_expect (&queue_events[CERVER_EVENT_CLIENT_DROPPED], 2, NULL);
+
+	queue_cerver_shutdown (&queue);
+	pthread_t thread;
+	test_check_int_eq (pthread_create (&thread, NULL, queue_teardown_thread, queue.cerver), 0, NULL);
+	test_counter_add (&queue_gate);
+	queue_thread_join (thread, "cerver_teardown () did not return");
+
+	test_check_unsigned_eq (queue_read (&queue_handled), 1, "a packet was handled after the stop");
+	test_check_unsigned_eq (queue_read (&queue_deleted), QUEUE_CLIENTS, "a client was not deleted");
+	test_check_unsigned_eq (queue_read (&queue_late), 0, NULL);
+
+	for (unsigned int i = 2; i < QUEUE_CLIENTS; i++) (void) close (fds[i]);
+
+}
+
+static void test_references_stop_poll (void) { queue_stop (CERVER_HANDLER_TYPE_POLL); }
+
+static void test_references_stop_threads (void) { queue_stop (CERVER_HANDLER_TYPE_THREADS); }
+
+// the application deletes the packets that it kept after the teardown
+static void queue_keep (const CerverHandlerType type, const bool end) {
+
+	QueueCerver queue;
+	queue_cerver_start (&queue, type, false);
+	queue.cerver->app_packet_handler_delete_packet = false;
+
+	const int fd = queue_connect (&queue);
+	for (unsigned int i = 0; i < QUEUE_PACKETS; i++) queue_send (fd, QUEUE_REQUEST_KEEP);
+	queue_expect (&queue_handled, QUEUE_PACKETS, NULL);
+	(void) close (fd);
+	queue_expect (&queue_events[CERVER_EVENT_CLIENT_DROPPED], 1, NULL);
+
+	queue_cerver_stop (&queue);
+
+	// the packets that the application kept are still its own
+	if (end) cerver_end ();
+
+	for (unsigned int i = 0; i < QUEUE_PACKETS; i++) {
+		test_check_unsigned_eq (queue_read (&queue_deleted), 0, "the client of a packet was deleted");
+		test_check_ptr (queue_kept[i]);
+		test_check_int_eq (queue_kept[i]->connection->socket->sock_fd, -1, NULL);
+		test_check_unsigned_eq (
+			((const QueueData *) client_get_data (queue_kept[i]->client))->alive, QUEUE_DATA_ALIVE, NULL
+		);
+		packet_delete (queue_kept[i]);
+	}
+
+	test_check_unsigned_eq (queue_read (&queue_deleted), 1, NULL);
+
+}
+
+static void test_references_keep_poll (void) { queue_keep (CERVER_HANDLER_TYPE_POLL, false); }
+
+static void test_references_keep_threads (void) { queue_keep (CERVER_HANDLER_TYPE_THREADS, false); }
+
+static void test_references_keep_end (void) { queue_keep (CERVER_HANDLER_TYPE_THREADS, true); }
+
+// the client leaves while the handler works, without any order between them
+static void queue_race (const CerverHandlerType type) {
+
+	QueueCerver queue;
+	queue_cerver_start (&queue, type, false);
+
+	for (unsigned int i = 0; i < QUEUE_ROUNDS; i++) {
+		int fds[QUEUE_CLIENTS];
+		for (unsigned int client = 0; client < QUEUE_CLIENTS; client++) {
+			fds[client] = queue_connect (&queue);
+			queue_send (fds[client], QUEUE_REQUEST_USE);
+			queue_send (fds[client], (i % 2) ? QUEUE_REQUEST_DROP : QUEUE_REQUEST_USE);
+		}
+
+		for (unsigned int client = 0; client < QUEUE_CLIENTS; client++) (void) close (fds[client]);
+	}
+
+	queue_expect (&queue_deleted, QUEUE_ROUNDS * QUEUE_CLIENTS, "a client was not deleted");
+	test_check_unsigned_eq (queue_read (&queue_late), 0, NULL);
+
+	queue_cerver_stop (&queue);
+
+	test_check_unsigned_eq (queue_read (&queue_deleted), QUEUE_ROUNDS * QUEUE_CLIENTS, "a client was deleted twice");
+
+}
+
+static void test_references_race_poll (void) { queue_race (CERVER_HANDLER_TYPE_POLL); }
+
+static void test_references_race_threads (void) { queue_race (CERVER_HANDLER_TYPE_THREADS); }
+
+// an admin whose handler ends it again while it is ending
+static bool queue_admin_drops = false;
+static unsigned int queue_admin_lobbys = 0;
+
+// the admin does not have more connections, and it was not deleted yet
+static void *queue_event_admin_close (void *event_data_ptr) {
+
+	(void) queue_event (event_data_ptr);
+	if (queue_admin_drops) (void) test_wait_counter (&queue_gate, 1, QUEUE_ADMIN_SECONDS);
+
+	return NULL;
+
+}
+
+static void queue_admin_handler (void *handler_data_ptr) {
+
+	const Packet *packet = ((const HandlerData *) handler_data_ptr)->packet;
+
+	test_counter_add (&queue_entered);
+	(void) test_wait_counter (&queue_events[CERVER_EVENT_ADMIN_CLOSE_CONNECTION], 1, TEST_WAIT_SECONDS);
+
+	if (queue_admin_drops) {
+		client_drop (packet->cerver, packet->client);
+		test_counter_add (&queue_gate);
+	}
+
+	(void) test_wait_counter (&queue_events[CERVER_EVENT_ADMIN_DROPPED], 1, TEST_WAIT_SECONDS);
+
+	// the packet has the last reference
+	if (__atomic_load_n (&packet->client->references, __ATOMIC_SEQ_CST) != 1) test_counter_add (&queue_late);
+
+	if (!queue_admin_drops && lobby_create (packet->cerver, packet->client, true, NULL, QUEUE_CLIENTS)) {
+		test_counter_add (&queue_admin_lobbys);
+	}
+
+	test_counter_add (&queue_handled);
+
+}
+
+static void queue_admin (const CerverType type, const bool drops) {
+
+	queue_admin_drops = drops;
+	queue_admin_lobbys = 0;
+
+	QueueCerver queue;
+	queue_cerver_create (&queue, type, CERVER_HANDLER_TYPE_POLL, true);
+
+	test_check_unsigned_eq (cerver_set_admin_enable (queue.cerver), 0, NULL);
+	admin_cerver_set_authenticate (queue.cerver->admin, app_auth_method);
+	admin_cerver_set_poll_timeout (queue.cerver->admin, QUEUE_POLL_TIMEOUT);
+
+	Handler *handler = handler_create (queue_admin_handler);
+	test_check_ptr (handler);
+	admin_cerver_set_app_handlers (queue.cerver->admin, handler, NULL);
+
+	queue_event_register (queue.cerver, CERVER_EVENT_ADMIN_CONNECTED, queue_event);
+	queue_event_register (queue.cerver, CERVER_EVENT_ADMIN_CLOSE_CONNECTION, queue_event_admin_close);
+	queue_event_register (queue.cerver, CERVER_EVENT_ADMIN_DROPPED, queue_event);
+
+	queue_cerver_run (&queue);
+
+	const int fd = queue_connect (&queue);
+	queue_send_credentials (fd, AUTH_PACKET_TYPE_ADMIN_AUTH);
+	queue_expect (&queue_events[CERVER_EVENT_ADMIN_CONNECTED], 1, "the admin did not authenticate");
+
+	queue_send (fd, QUEUE_REQUEST_USE);
+	queue_expect (&queue_entered, 1, NULL);
+	(void) close (fd);
+	queue_expect (&queue_handled, 1, NULL);
+
+	queue_cerver_stop (&queue);
+
+	test_check_unsigned_eq (queue_read (&queue_late), 0, "the client of the admin was deleted twice");
+	test_check_unsigned_eq (queue_admin_lobbys, 0, "a client that ended got a lobby");
+
+}
+
+static void test_references_admin_drop (void) { queue_admin (CERVER_TYPE_CUSTOM, true); }
+
+static void test_references_admin_lobby (void) { queue_admin (CERVER_TYPE_GAME, false); }
+
+static void *queue_event_send_queue (void *event_data_ptr) {
+
+	connection_set_send_queue ((Connection *) ((CerverEventData *) event_data_ptr)->connection, 0);
+
+	return queue_event_connected (event_data_ptr);
+
+}
+
+// the packet has a reference to the connection, that can not have the packet
+static void test_references_send_queue (void) {
+
+	QueueCerver queue;
+	queue_cerver_create (&queue, CERVER_TYPE_CUSTOM, CERVER_HANDLER_TYPE_POLL, false);
+	cerver_set_app_handler_delete (queue.cerver, false);
+	(void) cerver_event_unregister (queue.cerver, CERVER_EVENT_CLIENT_CONNECTED);
+	queue_event_register (queue.cerver, CERVER_EVENT_CLIENT_CONNECTED, queue_event_send_queue);
+	queue_cerver_run (&queue);
+
+	const int fd = queue_connect (&queue);
+	queue_send (fd, QUEUE_REQUEST_SEND);
+	queue_expect (&queue_entered, 1, NULL);
+	(void) close (fd);
+	queue_expect (&queue_events[CERVER_EVENT_CLIENT_DROPPED], 1, NULL);
+
+	test_counter_add (&queue_gate);
+	queue_expect (&queue_handled, 1, NULL);
+	queue_expect (&queue_deleted, 1, "the packet and its connection were not deleted");
+
+	queue_cerver_stop (&queue);
+
+}
+
+// the connection ends after the check of connection_start () and before its thread
+static void test_references_start_late (void) {
+
+	QueueCerver queue;
+	queue_cerver_create (&queue, CERVER_TYPE_CUSTOM, CERVER_HANDLER_TYPE_POLL, false);
+	cerver_set_app_handler_delete (queue.cerver, false);
+	(void) cerver_event_unregister (queue.cerver, CERVER_EVENT_CLIENT_CONNECTED);
+	queue_event_register (queue.cerver, CERVER_EVENT_CLIENT_CONNECTED, queue_event_send_queue);
+	queue_cerver_run (&queue);
+
+	const int fd = queue_connect (&queue);
+	queue_send (fd, QUEUE_REQUEST_START);
+	queue_expect (&queue_entered, 1, NULL);
+	(void) close (fd);
+	queue_expect (&queue_handled, 1, NULL);
+	queue_expect (&queue_deleted, 1, NULL);
+
+	queue_cerver_stop (&queue);
+
+	test_check_unsigned_eq (queue_read (&queue_late), 0, "the thread of a connection that ended was started");
+
+}
+
+static Client *queue_other = NULL;
+
+static void *queue_other_try (void *none) {
+
+	if (pthread_mutex_trylock (queue_other->connections->mutex)) test_counter_add (&queue_late);
+	else (void) pthread_mutex_unlock (queue_other->connections->mutex);
+
+	return none;
+
+}
+
+// the mutex is recursive, so another thread tries it
+static void queue_other_data_delete (void *data_ptr) {
+
+	(void) data_ptr;
+
+	pthread_t thread;
+	test_check_int_eq (pthread_create (&thread, NULL, queue_other_try, NULL), 0, NULL);
+	test_check_int_eq (pthread_join (thread, NULL), 0, NULL);
+	test_counter_add (&queue_deleted);
+
+}
+
+// the last packet of a client is in the send queue of another one, that ends with its connection
+static void test_references_other_queue (void) {
+
+	QueueCerver queue;
+	queue_cerver_create (&queue, CERVER_TYPE_CUSTOM, CERVER_HANDLER_TYPE_POLL, false);
+	cerver_set_app_handler_delete (queue.cerver, false);
+	queue_cerver_run (&queue);
+
+	const int fd = queue_connect (&queue);
+	queue_send (fd, QUEUE_REQUEST_KEEP);
+	queue_expect (&queue_handled, 1, NULL);
+	(void) close (fd);
+	queue_expect (&queue_events[CERVER_EVENT_CLIENT_DROPPED], 1, NULL);
+
+	// the data that it had is deleted
+	client_set_data (queue_kept[0]->client, &queue_other, queue_other_data_delete);
+	const unsigned int deleted = queue_read (&queue_deleted);
+
+	queue_other = client_create ();
+	test_check_ptr (queue_other);
+	Connection *connection = connection_create_empty ();
+	test_check_ptr (connection);
+	connection_set_send_queue (connection, 0);
+	test_check_unsigned_eq (connection_register_to_client (queue_other, connection), 0, NULL);
+	connection_send_packet (connection, queue_kept[0]);
+	test_check_unsigned_eq (queue_read (&queue_deleted), deleted, NULL);
+
+	client_drop (queue.cerver, queue_other);
+	test_check_unsigned_eq (queue_read (&queue_deleted), deleted + 1, NULL);
+	test_check_unsigned_eq (queue_read (&queue_late), 0, "the data was deleted with the lock of another client");
+
+	queue_cerver_stop (&queue);
+
+}
+
+static unsigned int queue_held_connections = 0;
+
+static void queue_held_received_delete (void *data_ptr) {
+
+	(void) data_ptr;
+
+	if (queue_read (&queue_deleted)) test_counter_add (&queue_late);
+	test_counter_add (&queue_held_connections);
+
+}
+
+// the connections of a client are released with their last packets, and then the client
+static void queue_held (const CerverHandlerType type, const bool teardown, const bool reverse) {
+
+	queue_held_connections = 0;
+
+	QueueCerver queue;
+	queue_cerver_create (&queue, CERVER_TYPE_CUSTOM, type, true);
+	cerver_set_app_handler_delete (queue.cerver, false);
+	queue_cerver_run (&queue);
+
+	const int first = queue_login (&queue, 1);
+	const int second = queue_login_token (&queue, 1);
+	for (unsigned int i = 0; i < QUEUE_HELD_PACKETS; i++) {
+		queue_send ((i % 2) ? second : first, QUEUE_REQUEST_KEEP);
+		queue_expect (&queue_handled, i + 1, NULL);
+	}
+
+	Client *client = queue_kept[0]->client;
+	test_check (client == queue_kept[1]->client, "the connections are not of the same client");
+	for (unsigned int i = 0; i < 2; i++) {
+		queue_kept[i]->connection->received_data = &queue_held_connections;
+		queue_kept[i]->connection->received_data_delete = queue_held_received_delete;
+	}
+
+	// the owner, and one of each connection
+	test_check_unsigned_eq (__atomic_load_n (&client->references, __ATOMIC_SEQ_CST), 3, NULL);
+
+	if (teardown) queue_cerver_stop (&queue);
+
+	(void) close (first);
+	(void) close (second);
+	if (!teardown) queue_expect (&queue_events[CERVER_EVENT_CLIENT_DROPPED], 1, NULL);
+
+	for (unsigned int i = 0; i < QUEUE_HELD_PACKETS; i++) {
+		test_check_unsigned_eq (queue_read (&queue_deleted), 0, "the data was deleted before the last packet");
+		packet_delete (queue_kept[reverse ? (QUEUE_HELD_PACKETS - 1 - i) : i]);
+	}
+
+	test_check_unsigned_eq (queue_read (&queue_deleted), 1, NULL);
+	test_check_unsigned_eq (queue_held_connections, 2, NULL);
+	test_check_unsigned_eq (queue_read (&queue_late), 0, "the client was released before its connection");
+
+	if (!teardown) queue_cerver_stop (&queue);
+
+}
+
+static void test_references_held_poll (void) {
+
+	queue_held (CERVER_HANDLER_TYPE_POLL, false, false);
+	queue_held (CERVER_HANDLER_TYPE_POLL, false, true);
+	queue_held (CERVER_HANDLER_TYPE_POLL, true, false);
+
+}
+
+static void test_references_held_threads (void) {
+
+	queue_held (CERVER_HANDLER_TYPE_THREADS, false, false);
+	queue_held (CERVER_HANDLER_TYPE_THREADS, false, true);
+	queue_held (CERVER_HANDLER_TYPE_THREADS, true, true);
+
+}
+
+// the packet of a connection that ended can have it for longer than its lobby
+static void test_references_lobby_gone (void) {
+
+	QueueCerver queue;
+	queue_cerver_start (&queue, CERVER_HANDLER_TYPE_POLL, false);
+
+	Client *client = client_create ();
+	test_check_ptr (client);
+	Connection *connection = connection_create_empty ();
+	test_check_ptr (connection);
+	test_check_unsigned_eq (connection_register_to_client (client, connection), 0, NULL);
+
+	// the one of a packet that waits for a handler
+	connection->references += 1;
+
+	Lobby lobby;
+	(void) memset (&lobby, 0, sizeof (Lobby));
+	connection->lobby = &lobby;
+
+	test_check_unsigned_eq (
+		client_remove_connection_with_sock_fd (queue.cerver, client, queue_sock_fd (connection)),
+		CLIENT_CONNECTIONS_STATUS_DROPPED, NULL
+	);
+
+	test_check_unsigned_eq (connection->references, 1, NULL);
+	test_check_null_ptr (connection->lobby);
+
+	connection_delete (connection);
+
+	queue_cerver_stop (&queue);
+
+}
+
+// a client that another thread ends can still have its connection
+static void test_references_take_end (void) {
+
+	QueueCerver queue;
+	queue_cerver_start (&queue, CERVER_HANDLER_TYPE_POLL, false);
+
+	Client *client = client_create ();
+	test_check_ptr (client);
+	Connection *connection = connection_create_empty ();
+	test_check_ptr (connection);
+	test_check_unsigned_eq (connection_register_to_client (client, connection), 0, NULL);
+
+	client->drop_client = true;
+	client->ended = true;
+
+	// the connection is removed, and the client is not of this thread
+	(void) client_remove_connection_with_sock_fd (queue.cerver, client, queue_sock_fd (connection));
+	test_check_unsigned_eq (dlist_size (client->connections), 0, NULL);
+	test_check_unsigned_eq (client->references, 1, "the client was deleted by a thread that does not end it");
+
+	client_delete (client);
+
+	queue_cerver_stop (&queue);
+
+}
+
+#pragma endregion
+
+int main (void) {
+
+	(void) printf ("Testing REFERENCES...\n");
+
+	test_run (test_references_use_poll);
+	test_run (test_references_use_threads);
+	test_run (test_references_end_poll);
+	test_run (test_references_end_threads);
+	test_run (test_references_session_poll);
+	test_run (test_references_session_threads);
+	test_run (test_references_stop_poll);
+	test_run (test_references_stop_threads);
+	test_run (test_references_keep_poll);
+	test_run (test_references_keep_threads);
+	test_run (test_references_race_poll);
+	test_run (test_references_race_threads);
+	test_run (test_references_admin_drop);
+	test_run (test_references_admin_lobby);
+	test_run (test_references_send_queue);
+	test_run (test_references_start_late);
+	test_run (test_references_other_queue);
+	test_run (test_references_held_poll);
+	test_run (test_references_held_threads);
+	test_run (test_references_lobby_gone);
+	test_run (test_references_take_end);
+
+	// the last one, nothing else can start after it
+	test_run (test_references_keep_end);
+
+	(void) printf ("\nDone with REFERENCES tests!\n\n");
+
+	return 0;
+
+}
