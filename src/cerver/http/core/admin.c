@@ -11,6 +11,7 @@
 
 #include "cerver/http/core/admin.h"
 #include "cerver/http/core/handler.h"
+#include "cerver/http/core/external.h"
 #include "cerver/http/core/http.h"
 #include "cerver/http/core/internal.h"
 #include "cerver/http/core/limiters.h"
@@ -386,21 +387,35 @@ static void cerver_http_admin_handler_web_socket_stats (
 
 }
 
-// a pool that has threads: what it has now and what it did
+// what the threads of a pool have now
+static void cerver_http_admin_handler_pool_threads (
+	CerverJsonWriter *writer, const HttpPool *pool
+) {
+
+	http_json_member_integer (writer, "threads", (i64) thpool_get_num_threads_alive (pool->thpool));
+	http_json_member_integer (writer, "working", (i64) thpool_get_num_threads_working (pool->thpool));
+	http_json_member_integer (writer, "queued", (i64) thpool_get_queued (pool->thpool));
+
+}
+
+// a pool that has a queue: what it has now and what it did. The threads of an external pool are not known
 static void cerver_http_admin_handler_pool_stats (
 	CerverJsonWriter *writer, const HttpPool *pool
 ) {
 
 	ThpoolStats stats;
-	thpool_get_stats (pool->thpool, &stats);
+	(void) memset (&stats, 0, sizeof (ThpoolStats));
+
+	if (pool->external) stats.total_jobs = http_external_queue_total (pool->external);
+	else thpool_get_stats (pool->thpool, &stats);
 
 	cerver_json_writer_object_begin (writer);
 
 	http_json_member_string (writer, "name", pool->name);
 
-	http_json_member_integer (writer, "threads", (i64) thpool_get_num_threads_alive (pool->thpool));
-	http_json_member_integer (writer, "working", (i64) thpool_get_num_threads_working (pool->thpool));
-	http_json_member_integer (writer, "queued", (i64) thpool_get_queued (pool->thpool));
+	if (pool->external) http_json_member_integer (writer, "queued", (i64) http_external_queue_count (pool->external));
+	else cerver_http_admin_handler_pool_threads (writer, pool);
+
 	http_json_member_integer (
 		writer, "parked", (i64) event_loop_group_lane_parked (pool->http_cerver->cerver, pool->index)
 	);
@@ -419,7 +434,7 @@ static void cerver_http_admin_handler_pool_stats (
 
 }
 
-// the pools of the cerver that have threads, the first one is the thpool of the cerver;
+// the pools of the cerver that have a queue, the first one is the thpool of the cerver;
 // a cerver that has not started has none
 static void cerver_http_admin_handler_pools_stats (
 	CerverJsonWriter *writer, const HttpCerver *http_cerver
@@ -431,7 +446,7 @@ static void cerver_http_admin_handler_pools_stats (
 	for (unsigned int idx = 0; idx < http_cerver->n_pools; idx++) {
 		const HttpPool *pool = http_cerver->pools[idx];
 
-		if (pool->thpool) cerver_http_admin_handler_pool_stats (writer, pool);
+		if (pool->thpool || pool->external) cerver_http_admin_handler_pool_stats (writer, pool);
 	}
 
 	cerver_json_writer_array_end (writer);

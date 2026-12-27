@@ -13,6 +13,7 @@
 #include "cerver/core/cerver.h"
 #include "cerver/events/internal.h"
 
+#include "cerver/http/core/external.h"
 #include "cerver/http/core/http.h"
 #include "cerver/http/core/internal.h"
 #include "cerver/http/core/limiters.h"
@@ -515,7 +516,7 @@ static size_t http_metrics_pool_working (const HttpPool *pool) {
 
 static size_t http_metrics_pool_queued (const HttpPool *pool) {
 
-	return thpool_get_queued (pool->thpool);
+	return pool->external ? (size_t) http_external_queue_count (pool->external) : thpool_get_queued (pool->thpool);
 
 }
 
@@ -528,7 +529,10 @@ static size_t http_metrics_pool_parked (const HttpPool *pool) {
 static size_t http_metrics_pool_jobs (const HttpPool *pool) {
 
 	ThpoolStats stats;
-	thpool_get_stats (pool->thpool, &stats);
+	(void) memset (&stats, 0, sizeof (ThpoolStats));
+
+	if (pool->external) stats.total_jobs = http_external_queue_total (pool->external);
+	else thpool_get_stats (pool->thpool, &stats);
 
 	return (size_t) stats.total_jobs;
 
@@ -552,6 +556,8 @@ typedef struct HttpMetricsPool {
 	const char *name;
 	const char *help;
 	bool counter;
+	// of the threads of cerver: the ones that take from an external pool are not known
+	bool threads;
 	size_t (*value)(const HttpPool *pool);
 
 } HttpMetricsPool;
@@ -559,31 +565,31 @@ typedef struct HttpMetricsPool {
 static const HttpMetricsPool http_metrics_pools_values[] = {
 	{
 		"cerver_http_pool_threads", "The threads of each pool.",
-		false, http_metrics_pool_threads
+		false, true, http_metrics_pool_threads
 	},
 	{
 		"cerver_http_pool_threads_working", "The threads of each pool that are handling a request.",
-		false, http_metrics_pool_working
+		false, true, http_metrics_pool_working
 	},
 	{
 		"cerver_http_pool_queued", "The requests that wait for a thread in the queue of each pool.",
-		false, http_metrics_pool_queued
+		false, false, http_metrics_pool_queued
 	},
 	{
 		"cerver_http_pool_parked", "The requests that wait in the event loops for a place in the queue of each pool.",
-		false, http_metrics_pool_parked
+		false, false, http_metrics_pool_parked
 	},
 	{
 		"cerver_http_pool_jobs_total", "The requests that entered the queue of each pool.",
-		true, http_metrics_pool_jobs
+		true, false, http_metrics_pool_jobs
 	},
 	{
 		"cerver_http_pool_parked_total", "The requests that waited in the event loops for a place in each pool.",
-		true, http_metrics_pool_parked_total
+		true, false, http_metrics_pool_parked_total
 	},
 	{
-		"cerver_http_pool_unavailable_total", "The requests that were answered with 503 because their pool had no place for them.",
-		true, http_metrics_pool_unavailable
+		"cerver_http_pool_unavailable_total", "The requests that were answered with 503 because their pool had no place or no thread for them.",
+		true, false, http_metrics_pool_unavailable
 	}
 };
 
@@ -591,7 +597,7 @@ static const size_t http_metrics_n_pools_values = (
 	sizeof (http_metrics_pools_values) / sizeof (HttpMetricsPool)
 );
 
-// the value of a metric for each pool that has threads: the name of a pool is a token, it needs no escape
+// the value of a metric for each pool that has a queue: the name of a pool is a token, it needs no escape
 static void http_metrics_pool_value (
 	String *metrics, const HttpCerver *http_cerver, const HttpMetricsPool *metric
 ) {
@@ -601,7 +607,7 @@ static void http_metrics_pool_value (
 	for (unsigned int idx = 0; idx < http_cerver->n_pools; idx++) {
 		const HttpPool *pool = http_cerver->pools[idx];
 
-		if (pool->thpool) {
+		if (pool->thpool || (pool->external && !metric->threads)) {
 			http_metrics_append (
 				metrics, line,
 				snprintf (
@@ -706,7 +712,7 @@ static void http_metrics_pools_histogram (
 
 #define HTTP_METRICS_POOL_PARKED_SECONDS_NAME		"cerver_http_pool_parked_seconds"
 
-// the time that the requests of each pool that has threads waited in the event loops for a place in it,
+// the time that the requests of each pool that has a queue waited in the event loops for a place in it,
 // in buckets of 2^i ms like the histograms of the thpools
 static void http_metrics_pools_parked_histogram (String *metrics, const HttpCerver *http_cerver) {
 
@@ -719,7 +725,7 @@ static void http_metrics_pools_parked_histogram (String *metrics, const HttpCerv
 	for (unsigned int idx = 0; idx < http_cerver->n_pools; idx++) {
 		const HttpPool *pool = http_cerver->pools[idx];
 
-		if (pool->thpool) {
+		if (pool->thpool || pool->external) {
 			u64 histogram[THPOOL_HISTOGRAM_BUCKETS] = { 0 };
 			for (unsigned int bucket = 0; bucket < THPOOL_HISTOGRAM_BUCKETS; bucket++) {
 				histogram[bucket] = __atomic_load_n (&pool->parked_histogram[bucket], __ATOMIC_RELAXED);
