@@ -97,7 +97,8 @@ CERVER_EXPORT u8 http_response_stream_begin (
  * @retval 0 the piece was sent, or it was empty or for a HEAD request
  * @retval 1 the stream was not started, it failed before, or the piece was not sent
  * @warning A piece that fails ends the stream (HTTP_STREAM_STATE_FAILED): the client is gone, so the next pieces
- * fail without being sent and the handler should stop producing them.
+ * fail without being sent and the handler should stop producing them. To an HTTP/1.0 client the end of the connection is
+ * the end of the body, so the connection is reset, and what it did not receive yet is lost.
  */
 CERVER_EXPORT u8 http_response_stream_write (
 	const struct _HttpReceive *http_receive,

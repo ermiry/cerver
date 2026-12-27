@@ -624,6 +624,14 @@ static void http_receive_count_gone (
 
 }
 
+// without chunks the end of the connection is the end of the response: the one of a stream that was cut is a reset
+static void http_receive_response_cut (HttpReceive *http_receive) {
+
+	http_receive->reset_connection = (http_receive->stream.state != HTTP_STREAM_STATE_NONE)
+		&& !http_receive->stream.chunked;
+
+}
+
 void http_receive_response_failed (
 	const HttpReceive *http_receive, const int error
 ) {
@@ -637,6 +645,8 @@ void http_receive_response_failed (
 		if (!http_receive_error_is_timeout (error)) {
 			receive->client_state = HTTP_CLIENT_STATE_RESET;
 		}
+
+		http_receive_response_cut (receive);
 
 		if (receive->http_cerver) {
 			CERVER_STATS_ADD (receive->http_cerver->n_failed_responses, 1);
@@ -674,8 +684,7 @@ void http_receive_response_aborted (HttpReceive *http_receive) {
 		}
 	}
 
-	// without chunks the end of the connection is the end of the response
-	http_receive->reset_connection = !http_receive->stream.chunked;
+	http_receive_response_cut (http_receive);
 
 }
 
@@ -2214,13 +2223,13 @@ u8 http_receive_drain_available (const int sock_fd) {
 
 // a connect () to no address resets a TCP connection without a FIN before it, that would be the end of the response;
 // its socket stays open, so the connection is closed like any other one
-static void http_receive_reset (const int sock_fd) {
+// returns 0 on success, 1 on error
+u8 http_receive_connection_reset (const int sock_fd) {
 
 	struct sockaddr address = CERVER_ZERO_INITIALIZER;
 	address.sa_family = AF_UNSPEC;
 
-	const int disconnected = connect (sock_fd, &address, sizeof (struct sockaddr));
-	(void) disconnected;
+	return connect (sock_fd, &address, sizeof (struct sockaddr)) ? 1 : 0;
 
 }
 
@@ -2239,7 +2248,7 @@ static void http_receive_close (
 	const int sock_fd = connection->socket->sock_fd;
 
 	if (http_receive->reset_connection && (sock_fd > -1)) {
-		http_receive_reset (sock_fd);
+		(void) http_receive_connection_reset (sock_fd);
 
 		connection_close (connection);
 	}

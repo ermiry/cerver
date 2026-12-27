@@ -1105,10 +1105,15 @@ static void http_response_send_failed (
 		pending
 	);
 
-	// a client that did not read in all the time of the response is taken as gone
-	(void) socket_end_on_send_timeout (http_receive->cr->connection->socket, error);
-
 	http_receive_response_failed (http_receive, error);
+
+	Socket *socket = http_receive->cr->connection->socket;
+
+	// the reset does not wait for the handler: a shutdown () would end the body of its client before it
+	const bool reset = http_receive->reset_connection && !http_receive_connection_reset (socket->sock_fd);
+
+	// a client that did not read in all the time of the response is taken as gone
+	if (!reset) (void) socket_end_on_send_timeout (socket, error);
 
 }
 

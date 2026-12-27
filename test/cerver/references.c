@@ -28,9 +28,14 @@
 #include <cerver/core/end.h>
 #include <cerver/core/handler.h>
 #include <cerver/core/start.h>
+#include <cerver/files/cerver.h>
 #include <cerver/game/lobby.h>
 #include <cerver/handler/events.h>
 #include <cerver/handler/handler.h>
+#include <cerver/load/balancer.h>
+#include <cerver/load/end.h>
+#include <cerver/load/service.h>
+#include <cerver/load/start.h>
 #include <cerver/packets/packets.h>
 
 #include <cerver/threads/jobs.h>
@@ -62,6 +67,7 @@
 #define QUEUE_AUTH_TRIES			1
 #define QUEUE_JOIN_SECONDS			32
 #define QUEUE_ADMIN_SECONDS			4
+#define QUEUE_SETTLE_SECONDS		1
 #define QUEUE_HELD_PACKETS			4
 
 #define QUEUE_CLIENTS				4
@@ -858,6 +864,68 @@ static void test_references_admin_drop (void) { queue_admin (CERVER_TYPE_CUSTOM,
 
 static void test_references_admin_lobby (void) { queue_admin (CERVER_TYPE_GAME, false); }
 
+static void *queue_balancer_thread (void *balancer_ptr) {
+
+	(void) balancer_start ((Balancer *) balancer_ptr);
+
+	return NULL;
+
+}
+
+// all the clients of a balancer share its connection with the service: the file of one of them does not end it
+static void test_references_balancer_file (void) {
+
+	QueueCerver queue;
+	queue_cerver_create (&queue, CERVER_TYPE_CUSTOM, CERVER_HANDLER_TYPE_POLL, false);
+	FileCerver *file_cerver = file_cerver_create (queue.cerver);
+	test_check_ptr (file_cerver);
+	cerver_set_cerver_data (queue.cerver, file_cerver, file_cerver_delete);
+	queue_cerver_run (&queue);
+
+	QueueCerver front;
+	front.port = queue_port++;
+	Balancer *balancer = balancer_create (
+		QUEUE_NAME, BALANCER_TYPE_ROUND_ROBIN, front.port, CERVER_DEFAULT_CONNECTION_QUEUE, 1
+	);
+	test_check_ptr (balancer);
+	front.cerver = balancer->cerver;
+	cerver_set_reusable_address_flags (front.cerver, true);
+	cerver_set_handler_type (front.cerver, CERVER_HANDLER_TYPE_THREADS);
+	cerver_set_handle_detachable_threads (front.cerver, true);
+	test_check_unsigned_eq (balancer_service_register (balancer, QUEUE_ADDRESS, queue.port), 0, NULL);
+	const unsigned int started = queue_read (&queue_events[CERVER_EVENT_STARTED]);
+	queue_event_register (front.cerver, CERVER_EVENT_STARTED, queue_event);
+
+	test_check_int_eq (pthread_create (&front.thread, NULL, queue_balancer_thread, balancer), 0, NULL);
+	queue_expect (&queue_events[CERVER_EVENT_CLIENT_CONNECTED], 1, "the balancer did not connect to its service");
+	queue_expect (&queue_events[CERVER_EVENT_STARTED], started + 1, "the balancer did not start");
+
+	const int good = queue_connect (&front);
+	const int bad = queue_connect (&front);
+	queue_send (good, QUEUE_REQUEST_USE);
+	queue_expect (&queue_handled, 1, "the balancer did not route");
+
+	queue_send_data (bad, PACKET_TYPE_REQUEST, REQUEST_PACKET_TYPE_SEND_FILE, 0, NULL, 0);
+	char answer[QUEUE_BUFFER_SIZE];
+	test_check (recv (bad, answer, QUEUE_BUFFER_SIZE, 0) > 0, "the client did not get the error");
+	(void) sleep (QUEUE_SETTLE_SECONDS);
+
+	queue_send (good, QUEUE_REQUEST_USE);
+	queue_expect (&queue_handled, 2, "the other client lost its service");
+	test_check_unsigned_eq (
+		queue_read (&queue_events[CERVER_EVENT_CLIENT_DROPPED]), 0, "a client ended the connection of the balancer"
+	);
+
+	(void) close (good);
+	(void) close (bad);
+	test_check_unsigned_eq (cerver_shutdown (front.cerver), 0, NULL);
+	queue_thread_join (front.thread, "balancer_start () did not return");
+	(void) balancer_teardown (balancer);
+
+	queue_cerver_stop (&queue);
+
+}
+
 static void *queue_event_send_queue (void *event_data_ptr) {
 
 	connection_set_send_queue ((Connection *) ((CerverEventData *) event_data_ptr)->connection, 0);
@@ -1123,6 +1191,7 @@ int main (void) {
 	test_run (test_references_race_threads);
 	test_run (test_references_admin_drop);
 	test_run (test_references_admin_lobby);
+	test_run (test_references_balancer_file);
 	test_run (test_references_send_queue);
 	test_run (test_references_start_late);
 	test_run (test_references_other_queue);

@@ -3,6 +3,21 @@
 The changes of each version that can break code, binaries or peers built with the version before it, the newest first.
 Unlike `CHANGELOG.md`, which only has the current version, every entry stays here.
 
+## 2.0.6 (from 2.0.5)
+
+An application does not need to be built again: no structure and no function of the API changes.
+
+- **A files cerver ends the connection of a client that asks to send a file with a header that is missing or not valid.**
+  The client gets the same error as before, `CERVER_ERROR_SEND_FILE`, and then the end of its connection: the bytes of the
+  file come after its packet, and they were read as packets. A client that keeps using that connection after the error
+  needs to connect again. A request that comes from a load balancer does not end it, because all the clients of the
+  balancer share it. A cerver without files does not change: it answers with the error, and the connection goes on.
+- **An HTTP/1.0 client gets a reset when a stream could not be sent completely,** also when the handler does not call
+  `http_response_stream_abort ()`. It was a normal close, that is the end of a complete response. What the client did not
+  receive yet is lost. A chunked stream still ends without its last chunk.
+- **The packets that `connection_send_packet ()` has of a peer of an UDP cerver are deleted when the peer is removed.** No
+  thread sends them.
+
 ## 2.0.5 (from 2.0.4)
 
 An application does not need to be built again, unless it uses the `sizeof` of a `Connection`, or has one or a `Client` by
