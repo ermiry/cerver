@@ -20,6 +20,9 @@
 
 #define FAULTS_CLIENT_ADDRESS			"127.0.0.1"
 
+// a guard for an end that nobody completes
+#define FAULTS_CLIENT_ALARM				(1 << 5)
+
 // a socket that listens in a free port of the address: the connect completes in its backlog
 static int faults_client_listen (u16 *port) {
 
@@ -82,11 +85,52 @@ static void faults_client_connection_start (void) {
 
 }
 
+// the client ends without a wait for its thread, that is being created
+static void faults_client_disconnect (void *client_ptr) {
+
+	(void) client_disconnect ((Client *) client_ptr);
+
+}
+
+// the end that was left to an update thread that could not be created is completed: nobody waits for it forever
+static void faults_client_connection_start_end (void) {
+
+	u16 port = 0;
+	const int listener = faults_client_listen (&port);
+
+	Client *client = client_create ();
+	test_check_ptr (client);
+
+	Connection *connection = client_connection_create (
+		client, FAULTS_CLIENT_ADDRESS, port, PROTOCOL_TCP, false
+	);
+
+	test_check_ptr (connection);
+	test_check_unsigned_eq (client_connect (client, connection), 0, NULL);
+
+	faults_set_thread_failed (faults_client_disconnect, client);
+	faults_arm (FAULTS_FUNCTION_THREAD, true, FAULTS_ANY_SIZE);
+	const int started = client_connection_start (client, connection);
+	faults_disarm (FAULTS_FUNCTION_THREAD);
+	faults_set_thread_failed (NULL, NULL);
+
+	test_check_int_eq (started, 1, NULL);
+	test_check_unsigned_eq (dlist_size (client->connections), 0, "the connection was not ended");
+
+	(void) alarm (FAULTS_CLIENT_ALARM);
+	test_check_unsigned_eq (client_teardown (client), 0, NULL);
+	(void) alarm (0);
+
+	(void) close (listener);
+
+}
+
 void faults_tests_client (void) {
 
 	(void) printf ("Testing FAULTS client...\n");
 
 	faults_client_connection_start ();
+	faults_client_connection_start_end ();
 
 	(void) printf ("Done!\n");
 
