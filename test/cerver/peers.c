@@ -44,7 +44,7 @@
 // - a peer expires while a handler with its own thread still has its packets
 // - the authentication of a client, a failed one, and the max auth tries
 // - a pending peer only sends auth, test and cerver packets, and it expires
-// - every datagram of an authenticated peer has its token, a wrong one is a bad packet
+// - every datagram of an authenticated peer has its token, one without it is dropped and the peer stays
 // - an auth packet of an authenticated peer gets its success again
 // - a peer with its token moves to a new address
 // - a client that the action of its event drops
@@ -981,6 +981,44 @@ static void test_peers_lobby (void) {
 
 }
 
+// the action of the event of its player drops a client that is ending
+static void test_peers_drop_leave (void) {
+
+	peers_counters_reset ();
+
+	const u16 port = peers_port++;
+	Cerver *cerver = peers_cerver_create_type (CERVER_TYPE_GAME, port, PEERS_IPV4_LOOPBACK);
+	test_check_unsigned_eq (cerver_event_register (
+		cerver, CERVER_EVENT_CLIENT_CONNECTED,
+		peers_event_lobby, &events[CERVER_EVENT_CLIENT_CONNECTED], NULL, false, false
+	), 0, NULL);
+
+	(void) cerver_event_unregister (cerver, CERVER_EVENT_LOBBY_LEAVE);
+	test_check_unsigned_eq (cerver_event_register (
+		cerver, CERVER_EVENT_LOBBY_LEAVE, peers_event_drop, &events[CERVER_EVENT_LOBBY_LEAVE], NULL, false, false
+	), 0, NULL);
+
+	PeersCerver peers;
+	peers_cerver_start (&peers, cerver);
+
+	PeersSocket raw = peers_socket_open (PEERS_IPV4_LOOPBACK, port);
+	peers_socket_send (&raw, PACKET_TYPE_APP, 0, NULL, 0, NULL);
+	test_check_unsigned_eq (test_wait_counter (&events[CERVER_EVENT_CLIENT_CONNECTED], 1, TEST_WAIT_SECONDS), 1, NULL);
+
+	const DoubleList *lobbys = ((const GameCerver *) cerver->cerver_data)->current_lobbys;
+	test_check_unsigned_eq (dlist_size (lobbys), 1, NULL);
+
+	peers_socket_send (&raw, PACKET_TYPE_CLIENT, CLIENT_PACKET_TYPE_DISCONNECT, NULL, 0, NULL);
+	test_check_unsigned_eq (peers_wait_count (cerver, 0), 0, NULL);
+	test_check_unsigned_eq (peers_wait_stat (&cerver->stats->current_n_connected_clients, 0), 0, NULL);
+	test_check_unsigned_eq (dlist_size (lobbys), 0, "the lobby kept the player of a client that was deleted");
+
+	peers_socket_close (&raw);
+
+	peers_cerver_stop (&peers);
+
+}
+
 // a disconnect packet removes the peer, and its client
 static void test_peers_disconnect (void) {
 
@@ -1217,7 +1255,7 @@ static void test_peers_pending (void) {
 
 }
 
-// every datagram of an authenticated peer has its token, a wrong or missing one is a bad packet,
+// every datagram of an authenticated peer has its token, one with a wrong token or without it is dropped,
 // and an auth packet without it gets the same success again
 static void test_peers_token (void) {
 
@@ -1247,6 +1285,120 @@ static void test_peers_token (void) {
 
 	test_check_unsigned_eq (peers_event_count (CERVER_EVENT_CLIENT_SUCCESS_AUTH), 1, NULL);
 	test_check_unsigned_eq (__atomic_load_n (&app_packets, __ATOMIC_SEQ_CST), 1, NULL);
+
+	peers_socket_close (&raw);
+
+	peers_cerver_stop (&peers);
+
+}
+
+// any one can send datagrams with the address of an authenticated peer: the ones without its token are dropped,
+// and the peer is not removed for them
+static void test_peers_forged (void) {
+
+	peers_counters_reset ();
+
+	const u16 port = peers_port++;
+	PeersCerver peers;
+	peers_cerver_start (&peers, peers_auth_cerver_create (port, PEERS_AUTH_MAX_TRIES));
+
+	PeersSocket raw = peers_socket_authenticate (port, false);
+
+	const u64 *n_bad_packets = &peers.cerver->stats->received_packets->n_bad_packets;
+	const u64 before = __atomic_load_n (n_bad_packets, __ATOMIC_SEQ_CST);
+
+	u8 wrong[CONNECTION_DATAGRAM_TOKEN_SIZE];
+	(void) memcpy (wrong, raw.token, sizeof (wrong));
+	wrong[0] ^= 1;
+
+	const char short_datagram[PEERS_SHORT_DATAGRAM_SIZE] = { 0 };
+	for (unsigned int i = 0; i < PEERS_MAX_BAD_PACKETS; i++) {
+		peers_socket_send (&raw, PACKET_TYPE_APP, PEERS_REQUEST_ECHO, NULL, 0, wrong);
+		peers_socket_send (&raw, PACKET_TYPE_APP, PEERS_REQUEST_ECHO, NULL, 0, NULL);
+		peers_socket_send_raw (&raw, short_datagram, sizeof (short_datagram));
+	}
+
+	const u64 expected = before + (3 * PEERS_MAX_BAD_PACKETS);
+	test_check_unsigned_eq (test_wait_counter_64 (n_bad_packets, expected, TEST_WAIT_SECONDS), expected, NULL);
+
+	test_check (peers_socket_echo (&raw, raw.token), "the peer was removed for the datagrams of another one");
+	test_check_unsigned_eq (cerver_udp_peers_count (peers.cerver), 1, NULL);
+	test_check_unsigned_eq (peers_event_count (CERVER_EVENT_CLIENT_DROPPED), 0, NULL);
+
+	// the packets with its token are its own
+	for (unsigned int i = 0; i < PEERS_MAX_BAD_PACKETS; i++) {
+		peers_socket_send (&raw, PACKET_TYPE_REQUEST, REQUEST_PACKET_TYPE_GET_FILE, NULL, 0, raw.token);
+	}
+
+	test_check_unsigned_eq (peers_wait_count (peers.cerver, 0), 0, "the peer was not removed for its bad packets");
+
+	peers_socket_close (&raw);
+
+	peers_cerver_stop (&peers);
+
+}
+
+// the datagrams without the token do not keep the peer
+static void test_peers_forged_expires (void) {
+
+	peers_counters_reset ();
+
+	const u16 port = peers_port++;
+	Cerver *cerver = peers_auth_cerver_create (port, PEERS_AUTH_MAX_TRIES);
+	cerver_set_udp_peer_timeout (cerver, PEERS_TIMEOUT_SECONDS);
+
+	PeersCerver peers;
+	peers_cerver_start (&peers, cerver);
+
+	PeersSocket raw = peers_socket_authenticate (port, false);
+
+	const u8 wrong[CONNECTION_DATAGRAM_TOKEN_SIZE] = { 1 };
+	const struct timespec interval = { 0, TEST_WAIT_POLL_NANOSECONDS };
+	const double end = test_wait_now () + TEST_WAIT_SECONDS;
+	while (cerver_udp_peers_count (cerver) && (test_wait_now () < end)) {
+		peers_socket_send (&raw, PACKET_TYPE_APP, PEERS_REQUEST_ECHO, NULL, 0, wrong);
+		(void) nanosleep (&interval, NULL);
+	}
+
+	test_check_unsigned_eq (cerver_udp_peers_count (cerver), 0, "the datagrams of another one kept the peer");
+
+	peers_socket_close (&raw);
+
+	peers_cerver_stop (&peers);
+
+}
+
+// with cerver_set_check_packets () the version of the header of each datagram has to be a known one
+static void test_peers_check_packets (void) {
+
+	peers_counters_reset ();
+
+	const u16 port = peers_port++;
+	Cerver *cerver = peers_cerver_create (port);
+	cerver_set_check_packets (cerver, true);
+
+	PeersCerver peers;
+	peers_cerver_start (&peers, cerver);
+
+	PeersSocket raw = peers_socket_open (PEERS_IPV4_LOOPBACK, port);
+	test_check (peers_socket_echo (&raw, NULL), "a packet of this version was not handled");
+
+	PacketHeader header;
+	(void) memset (&header, 0, sizeof (header));
+	header.packet_type = PACKET_TYPE_APP;
+	header.request_type = PEERS_REQUEST_ECHO;
+	header.packet_size = PACKET_HEADER_SIZE;
+	header.version.protocol_id = packets_get_protocol_id ();
+	header.version.protocol_version = packets_get_protocol_version ();
+	header.version.protocol_version.major += 1;
+
+	u8 datagram[PACKET_HEADER_SIZE];
+	packet_header_encode (&header, datagram);
+	peers_socket_send_raw (&raw, (const char *) datagram, sizeof (datagram));
+
+	const u64 *n_bad_packets = &cerver->stats->received_packets->n_bad_packets;
+	test_check_unsigned_eq (test_wait_counter_64 (n_bad_packets, 1, TEST_WAIT_SECONDS), 1, "another version was accepted");
+	test_check_unsigned_eq (__atomic_load_n (&app_packets, __ATOMIC_SEQ_CST), 1, "another version was handled");
 
 	peers_socket_close (&raw);
 
@@ -1612,7 +1764,11 @@ int main (int argc, char **argv) {
 	test_run (test_peers_drop_open);
 	test_run (test_peers_drop_session);
 	test_run (test_peers_drop_connection);
+	test_run (test_peers_drop_leave);
 	test_run (test_peers_token);
+	test_run (test_peers_forged);
+	test_run (test_peers_forged_expires);
+	test_run (test_peers_check_packets);
 	test_run (test_peers_migration);
 	test_run (test_peers_sessions);
 	test_run (test_peers_amplification);
