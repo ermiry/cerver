@@ -271,7 +271,7 @@ struct _Cerver {
 	/** @brief An IPv6 cerver accepts IPv4 connections when it is false (dual stack). */
 	bool ipv6_only;
 
-	/** @brief The cerver is accepting connections; read and written with __atomic, use cerver_is_running (). */
+	/** @brief The cerver started and it was not stopped; read and written with __atomic, use cerver_is_running (). */
 	bool running;
 	/** @brief A stop was requested; read and written with __atomic, a stop requested before cerver_start () cancels it. */
 	bool stop_requested;
@@ -722,7 +722,10 @@ CERVER_EXPORT void cerver_set_ipv6_only (
 );
 
 /**
- * @brief Returns whether the cerver is accepting connections.
+ * @brief Returns whether the cerver was started and it was not stopped yet.
+ *
+ * It is true since cerver_start () begins, before the cerver listens: use CERVER_EVENT_STARTED to know when it accepts
+ * connections.
  *
  * @param[in] cerver the cerver
  * @return true while the cerver is running, false for a NULL cerver
