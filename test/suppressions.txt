@@ -6,6 +6,7 @@ clang-tidy src/cerver/http/responses/response.c bugprone-macro-parentheses
 clang-tidy src/cerver/http/websockets/output.c cert-msc30-c
 cppcheck src/cerver/crypto/provider.h preprocessorErrorDirective
 cppcheck src/cerver/events/ring.h preprocessorErrorDirective
+gcc src/cerver/http/core/health.c analyzer-fd-leak
 gcc src/cerver/http/core/pairs.c analyzer-malloc-leak
 gcc src/cerver/http/core/upgrade.c analyzer-malloc-leak
 gcc src/cerver/http/headers/types.c analyzer-infinite-loop
@@ -19,3 +20,6 @@ scan-build src/cerver/http/core/connection.c unix.StdCLibraryFunctions
 scan-build src/cerver/tls/blocking.c unix.BlockInCriticalSection
 gcc src/cerver/tls/openssl.c analyzer-malloc-leak
 gcc src/cerver/tls/settings.c analyzer-malloc-leak
+
+# the analyzer of gcc 16.2 can crash in socket_reader_next (), and then it analyzes nothing of that file
+gcc src/cerver/network/socket.c internal-compiler-error

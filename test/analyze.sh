@@ -6,10 +6,21 @@ JOBS=$(nproc)
 WORK=$(mktemp -d)
 trap 'rm -rf "$WORK"' EXIT
 
+# a file that gcc could not analyze is a finding too: with -k the others are still analyzed
+gcc_failed () {
+	sed -n 's|^\(src/[^:]*\):.*internal compiler error: .*|\1|p' "$WORK/gcc.log" | sort -u > "$WORK/crashed.txt"
+	sed -n 's|^make.*: \*\*\* \[.*objs/\(.*\)\.o\] Error .*|src/\1.c|p' "$WORK/gcc.log" | sort -u > "$WORK/failed.txt"
+
+	sed 's|.*|gcc & internal-compiler-error|' "$WORK/crashed.txt"
+	comm -13 "$WORK/crashed.txt" "$WORK/failed.txt" | sed 's|.*|gcc & not-analyzed|'
+
+	[ -s "$WORK/failed.txt" ] || echo "gcc library not-built"
+}
+
 gcc_analyzer () {
 	make clean > /dev/null
-	make TYPE=test ANALYZER=1 WERROR=0 -j"$JOBS" 2>&1 \
-		| sed -n 's|^\(src/[^:]*\):[0-9]*:[0-9]*: warning: .*\[-W\(analyzer-[a-z-]*\)\]$|gcc \1 \2|p'
+	make -k TYPE=test ANALYZER=1 WERROR=0 -j"$JOBS" > "$WORK/gcc.log" 2>&1 || gcc_failed
+	sed -n 's|^\(src/[^:]*\):[0-9]*:[0-9]*: warning: .*\[-W\(analyzer-[a-z-]*\)\]$|gcc \1 \2|p' "$WORK/gcc.log"
 }
 
 scan_build () {
@@ -38,12 +49,17 @@ cppcheck_run () {
 
 make clean > /dev/null
 
-grep -v '^$' "$SUPPRESSIONS" | sort -u > "$WORK/suppressions.txt"
+grep -v '^$\|^#' "$SUPPRESSIONS" | sort -u > "$WORK/suppressions.txt"
 
 comm -23 "$WORK/findings.txt" "$WORK/suppressions.txt" > "$WORK/new.txt"
 comm -13 "$WORK/findings.txt" "$WORK/suppressions.txt" > "$WORK/stale.txt"
 
 echo "Findings: $(wc -l < "$WORK/findings.txt"), suppressed: $(wc -l < "$WORK/suppressions.txt")"
+
+if grep -q 'internal-compiler-error$' "$WORK/findings.txt"; then
+	echo "Files that gcc could not analyze:"
+	grep 'internal-compiler-error$' "$WORK/findings.txt"
+fi
 
 if [ -s "$WORK/stale.txt" ]; then
 	echo "Suppressions without a finding:"
