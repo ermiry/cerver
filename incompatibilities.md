@@ -50,6 +50,21 @@ be compiled again.
   without files does not change: it answers with the error, and the connection goes on.
 - **The packets that `connection_send_packet ()` has of a peer of an UDP cerver are deleted when the peer is removed.** No
   thread sends them.
+- **A request of HTTP/2 is authenticated with its headers, before its body is received,** like in HTTP/1.1. A client that is
+  not authorized gets its answer without sending the body. An authentication handler that reads the body needs
+  `authentication_with_body`. With a limit of concurrent requests, a request takes its place when it is authenticated,
+  so before its body arrives. The time of the authentication is part of the time that the request has to arrive.
+- **A stream that an authentication handler starts and aborts resets the connection of a client of HTTP/1.0,** like the one
+  of any other handler. With TLS, a connection that can not be reset ends without its `close_notify`.
+- **The 503 of a pool that is full only has headers when it answers a `HEAD`.**
+- **The threads of the connections of a client keep it until they end,** also after `client_delete ()`. The `delete_data` of
+  the client can run in the last one of them. `client_teardown ()` does not change: it waits for all of them. A handler
+  that deletes the connection of its packet does not get the packets that arrived with it.
+- **`http_cerver_is_ready ()` returns false for a cerver that has not started.** It returned true.
+- **The thread of a lobby does not receive from a connection until the action of its join returned.** An action that waits
+  for a packet of that connection does not get it.
+- **The DATA frames of a WebSocket over HTTP/2 have at most 64 KB,** like the ones of a response, also for a client that
+  takes larger ones.
 
 ## 2.1b-40 (from 2.1b-39)
 
