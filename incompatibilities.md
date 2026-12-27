@@ -3,6 +3,23 @@
 The changes of each version that can break code, binaries or peers built with the version before it, the newest first.
 Unlike `CHANGELOG.md`, which only has the current version, every entry stays here.
 
+## 3.0b-34 (from 3.0b-33)
+
+A pool whose requests are taken by the threads of the application, and the headers that only the cerver sets.
+`libcerver.so` only adds symbols, and no public struct changes.
+
+- **`cerver_http_response_set_header_with_name ()` returns 1 with `Connection`, `Content-Length` and
+  `Transfer-Encoding`,** in any case, and the response does not change. It replaced the value of the cerver before. It
+  is the last of the functions that take the name of a header: the other ones do it since the 3.0b-31 and the 3.0b-32.
+  Do not set them: the cerver writes the ones that each response needs. `cerver_http_response_set_header ()`, that takes
+  a `CerverHttpHeader`, does not change.
+- **New: `cerver_http_pool_create_external ()`** creates a pool without threads, for a runtime that has its own ones.
+  They take its requests with `cerver_http_pool_take ()`, and its endpoints have `cerver_http_pool_take_handler ()` as
+  their handler. The pool is of the application: `cerver_http_pool_delete_external ()` releases it, after the teardown
+  of its cerver.
+- **New: `cerver_http_pool_set_queue_timeout ()`** sets how long a request waits for one of those threads until it is
+  answered with 503, 32 seconds without it. The timeout of the request also ends that wait.
+
 ## 3.0b-33 (from 3.0b-32)
 
 A log in JSON, the trace of each request, metrics of the application, and the ranges, the cache and the compressed files
