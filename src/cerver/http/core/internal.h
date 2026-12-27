@@ -403,12 +403,13 @@ CERVER_HIDDEN bool http_proxy_address_parse (
 
 /**
  * @internal
- * @brief Marks the response as failed because its handler aborted the stream, once, and resets the connection at its
- * end when the stream is not chunked.
+ * @brief Marks the response as failed because its handler, or the end of its cerver, aborted the stream, once, and
+ * resets the connection at its end when the stream is not chunked.
  *
  * @param[in,out] http_receive the receive
+ * @param[in] reason why, for the log
  */
-CERVER_HIDDEN void http_receive_response_aborted (HttpReceive *http_receive);
+CERVER_HIDDEN void http_receive_response_aborted (HttpReceive *http_receive, const char *reason);
 
 /**
  * @internal

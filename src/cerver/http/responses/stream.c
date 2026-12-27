@@ -5,6 +5,8 @@
 
 #include "cerver/types/types.h"
 
+#include "cerver/core/cerver.h"
+
 #include "cerver/http/core/handler.h"
 #include "cerver/http/core/http.h"
 #include "cerver/http/core/internal.h"
@@ -115,6 +117,28 @@ static u8 http_stream_write_chunk (
 
 }
 
+// the teardown of the cerver can not wait for its responses anymore, and a stream can have no end:
+// its handler stops when a piece fails, also the ones that are not sent
+static bool http_stream_is_expired (const HttpReceive *http_receive) {
+
+	const Cerver *cerver = http_receive->cr->cerver;
+
+	return cerver && __atomic_load_n (&cerver->drain_expired, __ATOMIC_SEQ_CST);
+
+}
+
+// its client knows that the body is not complete; the one that only sends its header is not cut
+static void http_stream_cut (HttpReceive *http_receive, const char *reason) {
+
+	if (!http_stream_is_header_only (http_receive)) {
+		http_receive->stream.state = HTTP_STREAM_STATE_FAILED;
+		http_receive->keep_alive = false;
+
+		http_receive_response_aborted (http_receive, reason);
+	}
+
+}
+
 u8 http_response_stream_write (
 	const HttpReceive *http_receive,
 	const void *data, const size_t length
@@ -123,7 +147,11 @@ u8 http_response_stream_write (
 	u8 retval = 1;
 
 	if (http_receive && (http_receive->stream.state == HTTP_STREAM_STATE_STARTED)) {
-		if (!data || !length || http_stream_is_header_only (http_receive)) {
+		if (http_stream_is_expired (http_receive)) {
+			http_stream_cut ((HttpReceive *) http_receive, "the cerver is ending");
+		}
+
+		else if (!data || !length || http_stream_is_header_only (http_receive)) {
 			retval = 0;
 		}
 
@@ -193,12 +221,7 @@ u8 http_response_stream_abort (
 	HttpReceive *receive = (HttpReceive *) http_receive;
 	if (receive) {
 		if (receive->stream.state == HTTP_STREAM_STATE_STARTED) {
-			if (!http_stream_is_header_only (receive)) {
-				receive->stream.state = HTTP_STREAM_STATE_FAILED;
-				receive->keep_alive = false;
-
-				http_receive_response_aborted (receive);
-			}
+			http_stream_cut (receive, "aborted by its handler");
 
 			retval = 0;
 		}

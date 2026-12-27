@@ -667,8 +667,8 @@ bool http_receive_has_body (const HttpReceive *http_receive) {
 
 }
 
-// the handler aborted the response: it failed, but its client did not leave
-void http_receive_response_aborted (HttpReceive *http_receive) {
+// the handler or the end of the cerver aborted the response: it failed, but its client did not leave
+void http_receive_response_aborted (HttpReceive *http_receive, const char *reason) {
 
 	if (!http_receive->response_failed) {
 		http_receive->response_failed = true;
@@ -676,8 +676,8 @@ void http_receive_response_aborted (HttpReceive *http_receive) {
 
 		cerver_log_with_date (
 			LOG_TYPE_WARNING, LOG_TYPE_HTTP,
-			"http_response_stream_abort () - fd %d - sent %zu", http_receive->cr->connection->socket->sock_fd,
-			http_receive->sent
+			"The stream of fd %d was cut - %s - sent %zu", http_receive->cr->connection->socket->sock_fd,
+			reason, http_receive->sent
 		);
 
 		if (http_receive->http_cerver) {
