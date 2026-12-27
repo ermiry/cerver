@@ -25,4 +25,6 @@ extern void http2_tests_queue (void);
 
 extern void http2_tests_server (void);
 
+extern void http2_tests_log (void);
+
 #endif

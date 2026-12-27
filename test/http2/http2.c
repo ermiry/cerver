@@ -37,6 +37,8 @@ int main (int argc, char **argv) {
 
 	http2_tests_server ();
 
+	http2_tests_log ();
+
 	(void) printf ("\nDone with HTTP/2 tests!\n\n");
 
 	return 0;
