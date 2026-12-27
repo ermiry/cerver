@@ -23,12 +23,18 @@
 #include "cerver/http/core/internal.h"
 #include <cerver/http/core/limiter.h>
 #include "cerver/http/core/limiters.h"
+#include <cerver/http/core/metric.h>
+#include <cerver/http/core/metrics.h>
+#include <cerver/http/core/public.h>
+#include <cerver/http/core/settings.h>
 #include "cerver/http/core/types.h"
 #include "cerver/http/requests/multipart.h"
 #include <cerver/http/requests/request.h>
 #include <cerver/http/responses/response.h>
 #include <cerver/http/routes/route.h>
 #include <cerver/http/routes/tree.h>
+
+#include <cerver/utils/log.h>
 
 #include "../test.h"
 #include "faults.h"
@@ -68,6 +74,9 @@
 // more requests than the parts that the pool starts with
 #define REQUESTS_POOL_ROUNDS			(CERVER_HTTP_MULTI_PARTS_POOL_INIT * 2)
 
+#define REQUESTS_STATIC_PATH			"./test/web/public"
+#define REQUESTS_CACHE_CONTROL			"public, max-age=60"
+
 #define REQUESTS_STATUS_START			"HTTP/1.1 "
 #define REQUESTS_STATUS_FAILED			"HTTP/1.1 500"
 #define REQUESTS_STATUS_LIMITED			"HTTP/1.1 431"
@@ -82,8 +91,32 @@ static char requests_form[REQUESTS_REQUEST_SIZE] = { 0 };
 static char requests_parts[REQUESTS_REQUEST_SIZE] = { 0 };
 static char requests_headers[REQUESTS_REQUEST_SIZE] = { 0 };
 
+static const char *requests_static = {
+	"GET /index.html HTTP/1.1\r\n"
+	"Host: localhost\r\n"
+	"Accept-Encoding: gzip\r\n"
+	"\r\n"
+};
+
+static const char *requests_static_range = {
+	"GET /index.html HTTP/1.1\r\n"
+	"Host: localhost\r\n"
+	"Range: bytes=0-4\r\n"
+	"\r\n"
+};
+
+static const char *requests_static_unsatisfiable = {
+	"GET /index.html HTTP/1.1\r\n"
+	"Host: localhost\r\n"
+	"Range: bytes=99999999-\r\n"
+	"\r\n"
+};
+
 // the runs of a handler
 static unsigned int requests_handled = 0;
+
+// the requests are for a file, that is sent without a handler
+static bool requests_for_file = false;
 
 // the requests whose handlers sent a response with a header that can fail
 static unsigned int requests_with_header = 0;
@@ -221,6 +254,12 @@ static void requests_cerver_create (void) {
 
 	CerverHttpEndpoint *parts = cerver_http_group_post (api, "parts", requests_parts_handler);
 	cerver_http_endpoint_set_modifier (parts, HTTP_ROUTE_MODIFIER_MULTI_PART);
+
+	HttpStaticPath *static_path = cerver_http_static_path_add (http_cerver, REQUESTS_STATIC_PATH);
+	test_check_unsigned_eq (cerver_http_static_path_set_cache_control (static_path, REQUESTS_CACHE_CONTROL), 0, NULL);
+	test_check_unsigned_eq (cerver_http_static_path_set_precompressed (static_path, CERVER_HTTP_PRECOMPRESSED_GZIP), 0, NULL);
+
+	cerver_http_set_trace_context (http_cerver, true);
 
 	test_check_unsigned_eq (cerver_http_init (http_cerver), 0, NULL);
 
@@ -373,7 +412,7 @@ static void requests_feed (void *request_ptr) {
 		(void) close (fds[REQUESTS_SERVER]);
 	}
 
-	requests_check_response (fds[REQUESTS_CLIENT], requests_handled != handled);
+	requests_check_response (fds[REQUESTS_CLIENT], requests_for_file || (requests_handled != handled));
 	(void) close (fds[REQUESTS_CLIENT]);
 
 }
@@ -536,6 +575,79 @@ static void requests_parts_pool (void) {
 
 }
 
+// the metrics and the settings of a static path are created without memory, and nothing is half created
+static void requests_settings_create (void *data) {
+
+	(void) data;
+
+	CerverHttp *other = cerver_http_create (requests_cerver);
+	if (other) {
+		const double bound = 1;
+		const size_t before = other->metrics ? dlist_size (other->metrics) : 0;
+
+		const CerverHttpMetric *counter = cerver_http_metric_counter (other, "a_total", "help", "label", "value");
+		const CerverHttpMetric *histogram = cerver_http_metric_histogram (other, "b", "help", NULL, NULL, &bound, 1);
+		if (other->metrics) {
+			test_check_unsigned_eq (dlist_size (other->metrics), before + (counter ? 1 : 0) + (histogram ? 1 : 0), NULL);
+		}
+
+		String *metrics = cerver_http_metrics_generate (other);
+		str_delete (metrics);
+
+		HttpStaticPath *static_path = other->static_paths ?
+			cerver_http_static_path_add (other, REQUESTS_STATIC_PATH) : NULL;
+
+		// the one that it had is kept
+		if (!cerver_http_static_path_set_cache_control (static_path, "no-store")) {
+			const char *expected = cerver_http_static_path_set_cache_control (static_path, "no-cache") ? "no-store" : "no-cache";
+			test_check_str_eq (static_path->cache_control->str, expected, NULL);
+		}
+
+		cerver_http_delete (other);
+	}
+
+}
+
+// a line of the log without memory is lost, never its request
+static void requests_log_line (void *data) {
+
+	// its lines are kept in a pool, that starts empty
+	cerver_log_init ();
+	cerver_log_error ("the message of %s", (const char *) data);
+	cerver_log_end ();
+
+}
+
+static void requests_log (void) {
+
+	cerver_log_set_format (LOG_FORMAT_JSON);
+
+	faults_sweep_path ("log in JSON", requests_log_line, (void *) REQUESTS_NAME);
+
+	cerver_log_set_format (LOG_FORMAT_TEXT);
+
+}
+
+static void requests_static_files (void) {
+
+	requests_for_file = true;
+
+	requests_feed ((void *) requests_static);
+	test_check (requests_has_status (requests_response, REQUESTS_STATUS_OK), "the static file was not sent");
+	faults_sweep_path ("request static file", requests_feed, (void *) requests_static);
+
+	requests_feed ((void *) requests_static_range);
+	test_check_ptr (strstr (requests_response, "206 Partial Content"));
+	faults_sweep_path ("request range", requests_feed, (void *) requests_static_range);
+
+	requests_feed ((void *) requests_static_unsatisfiable);
+	test_check_ptr (strstr (requests_response, "bytes */"));
+	faults_sweep_path ("request range outside", requests_feed, (void *) requests_static_unsatisfiable);
+
+	requests_for_file = false;
+
+}
+
 void faults_tests_requests (void) {
 
 	(void) printf ("Testing FAULTS requests...\n");
@@ -562,6 +674,10 @@ void faults_tests_requests (void) {
 	faults_sweep_path ("limiter create", requests_limiter_create, cerver_http_get (requests_cerver));
 
 	requests_health_start (cerver_http_get (requests_cerver));
+
+	faults_sweep_path ("metrics and static path", requests_settings_create, NULL);
+	requests_static_files ();
+	requests_log ();
 
 	test_check_unsigned_eq (cerver_teardown (requests_cerver), 0, NULL);
 	requests_cerver = NULL;
