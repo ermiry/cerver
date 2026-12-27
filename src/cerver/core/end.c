@@ -22,6 +22,7 @@
 #include "cerver/config.h"
 
 #include "cerver/admin/admin.h"
+#include "cerver/admin/internal.h"
 #include "cerver/admin/lifecycle.h"
 #include "cerver/auth/auth.h"
 #include "cerver/auth/sessions.h"
@@ -553,7 +554,10 @@ static void cerver_clean_data (Cerver *cerver);
 
 // clean cerver data structures
 // the connections are drained before anything they use is released
-static void cerver_clean (Cerver *cerver) {
+// returns false when a thread of the admins did not end, then the cerver is like one that was not drained
+static bool cerver_clean (Cerver *cerver) {
+
+	bool admins_ended = true;
 
 	if (cerver) {
 		// stop accepting new connections
@@ -570,6 +574,15 @@ static void cerver_clean (Cerver *cerver) {
 
 		// it reads the thpool, and its port is also closed when the cerver was not drained
 		if (cerver->type == CERVER_TYPE_WEB) http_cerver_health_stop ((HttpCerver *) cerver->cerver_data);
+
+		// the handlers of the admins use the clients, the lobbies and the data of the cerver
+		admins_ended = admin_cerver_threads_wait (cerver->admin);
+		if (!admins_ended) {
+			cerver->drained = false;
+
+			// the balancer is kept, but not its connections with the services
+			if (cerver->balancer) balancer_services_stop (cerver->balancer);
+		}
 
 		if (cerver->drained) {
 			// the lobbies that a request ended while the cerver was drained
@@ -590,6 +603,8 @@ static void cerver_clean (Cerver *cerver) {
 
 		cerver_close_socket (cerver);
 	}
+
+	return admins_ended;
 
 }
 
@@ -676,10 +691,8 @@ u8 cerver_teardown_drained (Cerver *cerver, bool *drained) {
 			NULL, NULL
 		);
 
-		cerver_clean (cerver);
-
 		// correctly end admin connections & stop admin handlers
-		admin_cerver_end (cerver->admin);
+		if (cerver_clean (cerver)) (void) admin_cerver_end (cerver->admin);
 
 		*drained = cerver->drained;
 
@@ -696,7 +709,7 @@ u8 cerver_teardown_drained (Cerver *cerver, bool *drained) {
 			cerver_delete (cerver);
 		}
 
-		// the connections that are still working use the cerver
+		// the connections, or the handlers of the admins, that are still working use the cerver
 		else {
 			cerver_log_warning (
 				"Cerver %s teardown ended without releasing its memory",
