@@ -412,6 +412,16 @@ CERVER_HIDDEN void http_receive_response_aborted (HttpReceive *http_receive);
 
 /**
  * @internal
+ * @brief Resets a TCP connection without a FIN before it; its socket stays open until the connection is closed.
+ *
+ * @param[in] sock_fd the fd of the socket
+ * @retval 0 the connection was reset
+ * @retval 1 the socket could not be disconnected
+ */
+CERVER_HIDDEN u8 http_receive_connection_reset (const int sock_fd);
+
+/**
+ * @internal
  * @brief Empties a buffer of the parser that is reused.
  *
  * @param[in,out] buffer the buffer, it can be NULL
