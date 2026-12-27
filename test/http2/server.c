@@ -128,6 +128,12 @@
 // a client that does not read: the streams whose responses are more than the sockets of both sides take, and
 // the milliseconds between the PING frames that it sends meanwhile
 #define SERVER_TEST_UNREAD_STREAMS			96
+
+// the receive buffer of a client of HTTP/1.1 that does not read, the size of its request and the seconds that its
+// cerver would wait for it
+#define SERVER_TEST_UNREAD_BUFFER			(1 << 12)
+#define SERVER_TEST_UNREAD_REQUEST			(1 << 7)
+#define SERVER_TEST_UNREAD_SEND_TIMEOUT		(1 << 9)
 #define SERVER_TEST_UNREAD_PAUSE			(1 << 8)
 
 // the milliseconds between two looks at the socket of a client that does not read, and the looks in a row
@@ -5002,6 +5008,154 @@ static void test_server_failed_drain_short (void) {
 
 }
 
+typedef enum ServerTestUnread {
+
+	SERVER_TEST_UNREAD_HTTP2		= 0,	// the streams of a connection of HTTP/2
+	SERVER_TEST_UNREAD_HTTP1		= 1,	// a response of HTTP/1.1 in its loop
+	SERVER_TEST_UNREAD_POOL			= 2,	// and one whose handler waits for its client in a pool
+
+	SERVER_TEST_UNREADS				= 3
+
+} ServerTestUnread;
+
+// a client of HTTP/1.1 that sends its requests and never reads: together they are more than what the sockets take
+static int server_test_unread_http1 (const u16 port, const char *path) {
+
+	const int fd = socket (AF_INET, SOCK_STREAM, 0);
+	test_check (fd > -1, "socket () failed");
+
+	const int size = SERVER_TEST_UNREAD_BUFFER;
+	test_check_int_eq (setsockopt (fd, SOL_SOCKET, SO_RCVBUF, &size, sizeof (int)), 0, NULL);
+
+	struct sockaddr_in address;
+	(void) memset (&address, 0, sizeof (struct sockaddr_in));
+	address.sin_family = AF_INET;
+	address.sin_port = htons (port);
+	address.sin_addr.s_addr = htonl (INADDR_LOOPBACK);
+	test_check_int_eq (connect (fd, (const struct sockaddr *) &address, sizeof (struct sockaddr_in)), 0, NULL);
+
+	char request[SERVER_TEST_UNREAD_REQUEST];
+	const int length = snprintf (request, sizeof (request), "GET %s HTTP/1.1\r\nHost: localhost\r\n\r\n", path);
+	for (unsigned int index = 0; index < SERVER_TEST_UNREAD_STREAMS; index++) {
+		test_check (send (fd, request, (size_t) length, MSG_NOSIGNAL) == (ssize_t) length, "send () failed");
+	}
+
+	return fd;
+
+}
+
+// a client that does not read its response, with a send timeout that is longer than the drain and its grace
+static void server_test_stop_unread (const ServerTestUnread unread) {
+
+	const size_t threads = server_test_event_threads_alive ();
+
+	const unsigned int drain = SERVER_TEST_DRAIN_SHORT;
+	server_test_drain_timeout = drain;
+	server_test_send_timeout = SERVER_TEST_UNREAD_SEND_TIMEOUT * SERVER_TEST_MILLISECONDS;
+
+	ServerTest *server = server_test_start (NULL);
+
+	Http2TestClient client;
+	int fd = -1;
+	if (unread == SERVER_TEST_UNREAD_HTTP2) (void) server_test_unread_start (&client, server->port);
+	else {
+		fd = server_test_unread_http1 (
+			server->port, (unread == SERVER_TEST_UNREAD_POOL) ? "/http2/large/pool" : "/http2/large"
+		);
+	}
+
+	// the sockets are full
+	const struct timespec pause = { 0, (long) SERVER_TEST_UNREAD_PAUSE * 1000000L };
+	(void) nanosleep (&pause, NULL);
+	test_check_unsigned_eq (event_loop_group_connections (server->cerver), 1, NULL);
+
+	const double started = test_wait_now ();
+	test_check_unsigned_eq (cerver_shutdown (server->cerver), 0, NULL);
+	test_check_int_eq (pthread_join (server->thread, NULL), 0, NULL);
+	test_check_unsigned_eq (cerver_teardown (server->cerver), 0, NULL);
+	test_check_true ((test_wait_now () - started) < (
+		(double) (drain + CERVER_DRAIN_GRACE_TIMEOUT) + (SERVER_TEST_FAILED_DRAIN_MARGIN * (double) test_time_scale ())
+	));
+
+	// while its client is still there: its end would also end its connection
+	server_test_event_threads_expect (threads);
+
+	if (unread == SERVER_TEST_UNREAD_HTTP2) http2_client_close (&client);
+	else (void) close (fd);
+
+	free (server);
+
+}
+
+// the connections of the clients that do not read end in the grace of the drain, so the cerver is drained and its
+// loops end
+static void test_server_stop_unread (void) {
+
+	for (unsigned int unread = 0; unread < SERVER_TEST_UNREADS; unread++) {
+		server_test_stop_unread ((ServerTestUnread) unread);
+	}
+
+}
+
+static void server_test_stop_frame (
+	Http2TestClient *client, const Http2TestFrame *frame, unsigned int *status, bool *ended
+);
+
+static void *server_test_stop_thread (void *server_ptr) {
+
+	const ServerTest *server = (const ServerTest *) server_ptr;
+
+	test_check_unsigned_eq (cerver_shutdown (server->cerver), 0, NULL);
+	test_check_int_eq (pthread_join (server->thread, NULL), 0, NULL);
+	test_check_unsigned_eq (cerver_teardown (server->cerver), 0, NULL);
+
+	return NULL;
+
+}
+
+// a connection that waits for the handler of its request, and not for its client, is not cut in the grace of the drain:
+// a response that a pool writes in the last second of it still leaves
+static void test_server_stop_waits (void) {
+
+	server_test_drain_timeout = SERVER_TEST_DRAIN_SHORT;
+
+	ServerTest *server = server_test_start (NULL);
+
+	Http2TestClient client;
+	http2_client_connect (&client, server->port);
+	server_test_held_request (&client, 1, "/http2/narrow");
+
+	pthread_t thread;
+	test_check_int_eq (pthread_create (&thread, NULL, server_test_stop_thread, server), 0, NULL);
+
+	const struct timespec pause = {
+		SERVER_TEST_DRAIN_SHORT + CERVER_DRAIN_GRACE_TIMEOUT - 1, (long) SERVER_TEST_UNREAD_PAUSE * 1000000L
+	};
+	(void) nanosleep (&pause, NULL);
+
+	__atomic_store_n (&server_test_released, 1, __ATOMIC_SEQ_CST);
+
+	unsigned int status = 0;
+	bool ended = false;
+
+	// the frames of the stop come before the ones of the stream
+	Http2TestFrame frame;
+	while (!ended && http2_client_next (&client, &frame, HTTP2_TEST_CLIENT_TIMEOUT)) {
+		if (frame.header.stream_id == 1) server_test_stop_frame (&client, &frame, &status, &ended);
+
+		http2_client_frame_delete (&frame);
+	}
+
+	test_check_true (ended);
+	test_check_unsigned_eq (status, HTTP_STATUS_OK, NULL);
+
+	http2_client_close (&client);
+
+	test_check_int_eq (pthread_join (thread, NULL), 0, NULL);
+	free (server);
+
+}
+
 // the requests that stopped waiting in their loops for a place in a pool, whatever the time that they waited
 static u64 server_test_pool_waited (const HttpPool *pool) {
 
@@ -7628,6 +7782,8 @@ void http2_tests_server (void) {
 	test_run (test_server_failed_streams);
 	test_run (test_server_failed_drain);
 	test_run (test_server_failed_drain_short);
+	test_run (test_server_stop_unread);
+	test_run (test_server_stop_waits);
 	test_run (test_server_connection_requests);
 	test_run (test_server_settle_shared);
 	test_run (test_server_send_timeout);
