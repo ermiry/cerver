@@ -462,6 +462,42 @@ static size_t backend_test_drain (const int fd, const size_t offset) {
 
 }
 
+static size_t backend_test_asked = 0;
+
+static unsigned int backend_test_send_length (
+	EventBackend *backend, EventHandle *handle, const char *data, const size_t length
+) {
+
+	(void) backend;
+	(void) handle;
+	(void) data;
+
+	backend_test_asked = length;
+
+	return 0;
+
+}
+
+// the length of a send always fits in 32 bits: one of 4 GiB would be of no bytes. No byte is read here
+static void test_backend_send_length (void) {
+
+	EventBackend backend;
+	(void) memset (&backend, 0, sizeof (EventBackend));
+	backend.send = backend_test_send_length;
+
+	const size_t lengths[] = {
+		1, EVENT_BACKEND_SEND_MAX_SIZE - 1, EVENT_BACKEND_SEND_MAX_SIZE, (size_t) 1 << 32, ((size_t) 1 << 32) + 1
+	};
+
+	for (size_t idx = 0; idx < (sizeof (lengths) / sizeof (lengths[0])); idx++) {
+		test_check_unsigned_eq (event_backend_send (&backend, NULL, NULL, lengths[idx]), 0, NULL);
+		test_check_true (backend_test_asked == (
+			(lengths[idx] < EVENT_BACKEND_SEND_MAX_SIZE) ? lengths[idx] : EVENT_BACKEND_SEND_MAX_SIZE
+		));
+	}
+
+}
+
 // a send that does not fit in its socket completes with the bytes that fit, and the rest is sent
 // as its peer reads: every byte arrives once and in order
 static void test_backend_send_partial (void) {
@@ -1411,6 +1447,7 @@ static void backend_tests_run (const char *name, const BackendTestCreate create,
 	test_run (test_backend_receive);
 	test_run (test_backend_receive_unasked);
 	test_run (test_backend_send);
+	test_run (test_backend_send_length);
 	test_run (test_backend_send_partial);
 	test_run (test_backend_writable);
 	test_run (test_backend_send_full);
