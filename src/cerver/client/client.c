@@ -325,6 +325,7 @@ Client *client_new (void) {
 		client->n_async_threads = 0;
 
 		client->teardown_requested = false;
+		client->tearing_down = false;
 
 		for (unsigned int i = 0; i < CLIENT_MAX_EVENTS; i++)
 			client->events[i] = NULL;
@@ -353,7 +354,9 @@ Client *client_new (void) {
 		client->tls = NULL;
 
 		client->ended = false;
+		client->deleted = false;
 		client->references = 1;
+		client->handlers_deferred = false;
 	}
 
 	return client;
@@ -374,36 +377,52 @@ Client *client_reference (Client *client) {
 
 }
 
+bool client_reference_take_last (Client *client) {
+
+	return !__atomic_sub_fetch (&client->references, 1, __ATOMIC_ACQ_REL);
+
+}
+
+void client_release (Client *client) {
+
+	// an update thread gives its reference back with the lock held: it has to leave it first
+	if (client->lock) {
+		(void) pthread_mutex_lock (client->lock);
+		(void) pthread_mutex_unlock (client->lock);
+	}
+
+	str_delete (client->session_id);
+	client->session_id = NULL;
+
+	if (client->data) {
+		if (client->delete_data) client->delete_data (client->data);
+		else free (client->data);
+	}
+
+	if (client->handlers_lock) {
+		pthread_mutex_destroy (client->handlers_lock);
+		free (client->handlers_lock);
+	}
+
+	for (unsigned int i = 0; i < CLIENT_MAX_EVENTS; i++)
+		if (client->events[i]) client_event_delete (client->events[i]);
+
+	for (unsigned int i = 0; i < CLIENT_MAX_ERRORS; i++)
+		if (client->errors[i]) client_error_delete (client->errors[i]);
+
+	for (unsigned int i = 0; i < CLIENT_FILES_MAX_PATHS; i++)
+		str_delete (client->paths[i]);
+
+	str_delete (client->uploads_path);
+
+	// the stats, the lock and the synchronization values live inside the client
+	client_recycle (client);
+
+}
+
 void client_unreference (Client *client) {
 
-	if (!__atomic_sub_fetch (&client->references, 1, __ATOMIC_ACQ_REL)) {
-		str_delete (client->session_id);
-		client->session_id = NULL;
-
-		if (client->data) {
-			if (client->delete_data) client->delete_data (client->data);
-			else free (client->data);
-		}
-
-		if (client->handlers_lock) {
-			pthread_mutex_destroy (client->handlers_lock);
-			free (client->handlers_lock);
-		}
-
-		for (unsigned int i = 0; i < CLIENT_MAX_EVENTS; i++)
-			if (client->events[i]) client_event_delete (client->events[i]);
-
-		for (unsigned int i = 0; i < CLIENT_MAX_ERRORS; i++)
-			if (client->errors[i]) client_error_delete (client->errors[i]);
-
-		for (unsigned int i = 0; i < CLIENT_FILES_MAX_PATHS; i++)
-			str_delete (client->paths[i]);
-
-		str_delete (client->uploads_path);
-
-		// the stats, the lock and the synchronization values live inside the client
-		client_recycle (client);
-	}
+	if (client_reference_take_last (client)) client_release (client);
 
 }
 
@@ -426,33 +445,63 @@ static void client_end_connections (Client *client) {
 		(void) client_take_end (client);
 		(void) pthread_mutex_unlock (client->connections->mutex);
 
-		// without the mutex: a packet of their send queues can have the last reference of another client
 		Connection *connection = NULL;
-		while ((connection = (Connection *) dlist_remove_start (client->connections))) {
+		do {
+			// a thread that ends a connection finds it in the list and takes its reference with the lock
+			if (client->lock) (void) pthread_mutex_lock (client->lock);
+			connection = (Connection *) dlist_remove_start (client->connections);
+			if (client->lock) (void) pthread_mutex_unlock (client->lock);
+
+			// without a mutex: a packet of its send queue can have the last reference of another client
 			connection_delete (connection);
-		}
+		} while (connection);
 	}
+
+}
+
+void client_packet_handlers_delete (Client *client) {
+
+	handler_delete (client->app_packet_handler);
+	client->app_packet_handler = NULL;
+
+	handler_delete (client->app_error_packet_handler);
+	client->app_error_packet_handler = NULL;
+
+	handler_delete (client->custom_packet_handler);
+	client->custom_packet_handler = NULL;
+
+}
+
+// an update thread can be using them: the one of a connection that was taken out, or this one
+static bool client_packet_handlers_defer (Client *client) {
+
+	bool deferred = false;
+
+	if (client->lock) {
+		(void) pthread_mutex_lock (client->lock);
+
+		deferred = client->n_update_threads;
+		client->handlers_deferred = deferred;
+
+		(void) pthread_mutex_unlock (client->lock);
+	}
+
+	return deferred;
 
 }
 
 // the client ends here with its connections, and the packets that wait for the thread of a handler
 // can still have its memory
+// the events of its connections can call it at the same time, each one with a reference of its thread
 void client_delete (void *ptr) {
 
-	if (ptr) {
-		Client *client = (Client *) ptr;
+	Client *client = (Client *) ptr;
 
+	if (client && !__atomic_exchange_n (&client->deleted, true, __ATOMIC_ACQ_REL)) {
 		client_end_connections (client);
 
 		// the packets in the queues of its own handlers have references to it
-		handler_delete (client->app_packet_handler);
-		client->app_packet_handler = NULL;
-
-		handler_delete (client->app_error_packet_handler);
-		client->app_error_packet_handler = NULL;
-
-		handler_delete (client->custom_packet_handler);
-		client->custom_packet_handler = NULL;
+		if (!client_packet_handlers_defer (client)) client_packet_handlers_delete (client);
 
 		client_unreference (client);
 	}
