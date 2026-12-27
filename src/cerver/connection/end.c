@@ -222,7 +222,10 @@ void connection_close (Connection *connection) {
 
 			// with the close mutex, so a shutdown from another thread
 			// never reaches the fd after it is closed and reused
+			(void) pthread_mutex_lock (&connection->socket->close_mutex);
 			const int sock_fd = connection->socket->sock_fd;
+			(void) pthread_mutex_unlock (&connection->socket->close_mutex);
+
 			if (socket_close (connection->socket)) {
 				cerver_log_with_date (
 					LOG_TYPE_WARNING, LOG_TYPE_CONNECTION,
