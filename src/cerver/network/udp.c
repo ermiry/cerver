@@ -22,6 +22,7 @@
 #include "cerver/client/internal.h"
 #include "cerver/connection/connection.h"
 #include "cerver/connection/data.h"
+#include "cerver/connection/end.h"
 #include "cerver/connection/registry.h"
 #include "cerver/core/cerver.h"
 #include "cerver/core/end.h"
@@ -411,6 +412,10 @@ static void udp_peer_remove (
 		if ((event != CERVER_EVENT_NONE) && peer->client) {
 			cerver_event_trigger (event, cerver, peer->client, peer->connection);
 		}
+
+		// before the queue is cleared: its packets have the peer, and a later one is deleted by the one that pushes it
+		__atomic_store_n (&peer->connection->ended, true, __ATOMIC_SEQ_CST);
+		connection_stop_send (peer->connection);
 
 		udp_peer_release (peer);
 	}
