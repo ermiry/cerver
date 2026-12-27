@@ -233,6 +233,63 @@ static void test_connection_end_concurrent (void) {
 
 }
 
+#define CONNECTION_TEST_QUEUE_THREADS			4
+#define CONNECTION_TEST_QUEUE_ROUNDS			256
+
+typedef struct ConnectionTestQueue {
+
+	Connection *connection;
+	pthread_barrier_t *barrier;
+	JobQueue *send_queue;
+
+} ConnectionTestQueue;
+
+static void *test_connection_queue_thread (void *queue_ptr) {
+
+	ConnectionTestQueue *queue = (ConnectionTestQueue *) queue_ptr;
+
+	(void) pthread_barrier_wait (queue->barrier);
+	connection_set_send_queue (queue->connection, 0);
+	queue->send_queue = __atomic_load_n (&queue->connection->send_queue, __ATOMIC_SEQ_CST);
+
+	return NULL;
+
+}
+
+// the handlers of a connection that set its send queue at once get the same one
+static void test_connection_send_queue_concurrent (void) {
+
+	pthread_barrier_t barrier;
+	test_check_int_eq (pthread_barrier_init (&barrier, NULL, CONNECTION_TEST_QUEUE_THREADS), 0, NULL);
+
+	for (unsigned int round = 0; round < CONNECTION_TEST_QUEUE_ROUNDS; round++) {
+		Connection *connection = test_connection_create ();
+
+		pthread_t threads[CONNECTION_TEST_QUEUE_THREADS];
+		ConnectionTestQueue queues[CONNECTION_TEST_QUEUE_THREADS];
+		for (unsigned int i = 0; i < CONNECTION_TEST_QUEUE_THREADS; i++) {
+			queues[i].connection = connection;
+			queues[i].barrier = &barrier;
+			queues[i].send_queue = NULL;
+			test_check_int_eq (
+				pthread_create (&threads[i], NULL, test_connection_queue_thread, &queues[i]), 0, NULL
+			);
+		}
+
+		for (unsigned int i = 0; i < CONNECTION_TEST_QUEUE_THREADS; i++) (void) pthread_join (threads[i], NULL);
+
+		for (unsigned int i = 0; i < CONNECTION_TEST_QUEUE_THREADS; i++) {
+			test_check_ptr (queues[i].send_queue);
+			test_check (queues[i].send_queue == connection->send_queue, "a send queue was replaced");
+		}
+
+		connection_delete (connection);
+	}
+
+	(void) pthread_barrier_destroy (&barrier);
+
+}
+
 // a new connection does not have a socket until it is initialized
 static void test_connection_without_socket (void) {
 
@@ -273,6 +330,8 @@ int main (void) {
 	test_connection_recycle ();
 
 	test_connection_end_concurrent ();
+
+	test_connection_send_queue_concurrent ();
 
 	test_connection_without_socket ();
 

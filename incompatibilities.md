@@ -3,6 +3,24 @@
 The changes of each version that can break code, binaries or peers built with the version before it, the newest first.
 Unlike `CHANGELOG.md`, which only has the current version, every entry stays here.
 
+## 2.0.9 (from 2.0.8)
+
+An application does not need to be built again: no function of the API changes.
+
+- **`http_response_stream_write ()` returns 1 in the last second of the drain of a web cerver, also with a client that
+  reads.** It happens 3 seconds after the drain timeout, in the last second of its grace (`CERVER_DRAIN_GRACE_TIMEOUT`):
+  the stream fails and its connection ends without the end of the body, also one that would have ended in that second.
+  Before, a stream without an end never let the cerver end, and the memory of the cerver was not released. Return from
+  the handler when a piece fails. One that waits more than half a second between its pieces can see it too late. With a
+  drain timeout of 0 no stream fails.
+- **A request that is not complete in that second is answered with a 408 and its connection ends.** The 408 can be lost
+  when the client is still sending. Before, a client that sent its body slowly kept the cerver until its request timeout
+  (`http_cerver_set_request_timeout ()`), and the memory of the cerver was not released. With a drain timeout of 0 it
+  still has all of its request timeout.
+- **`send_queue` of a `Connection` is set with `__atomic`.** Read it with an atomic load in a thread that is not the one
+  that calls `connection_set_send_queue ()`. Two handlers can call it at once for the same connection: both get the
+  queue of the first one, with its flags.
+
 ## 2.0.8 (from 2.0.7)
 
 An application does not need to be built again: no function of the API changes, and the new fields, `drain_expired` of

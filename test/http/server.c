@@ -156,6 +156,14 @@
 #define SERVER_TEST_UNREAD_LATE_SLEEP		2
 #define SERVER_TEST_UNREAD_READ_SLEEP		2
 #define SERVER_TEST_UNREAD_READ_SIZE		(1 << 18)
+// 2^29 ns between the pieces of a response that never ends
+#define SERVER_TEST_ENDLESS_INTERVAL		536870912L
+
+#define SERVER_TEST_LAST_CHUNK				"0\r\n\r\n"
+#define SERVER_TEST_LAST_CHUNK_LENGTH		5
+
+// the milliseconds between the bytes of a body that is sent slowly
+#define SERVER_TEST_UPLOAD_INTERVAL			128
 #define SERVER_TEST_STREAM_PIECE			(1 << 16)
 #define SERVER_TEST_RESPONSE_SEND_TOLERANCE	(1 << 8)
 
@@ -353,6 +361,34 @@ static const char *deadline_stream_request = {
 // its response starts when the teardown already waited for a while
 static const char *deadline_late_request = {
 	"GET /deadline/late HTTP/1.1\r\n"
+	"Host: localhost\r\n"
+	"\r\n"
+};
+
+static const char *deadline_endless_request = {
+	"GET /deadline/endless HTTP/1.1\r\n"
+	"Host: localhost\r\n"
+	"\r\n"
+};
+
+// the end of its connection is the end of its body
+static const char *deadline_endless_old_request = {
+	"GET /deadline/endless HTTP/1.0\r\n"
+	"\r\n"
+};
+
+// its body never ends
+static const char *slow_upload_request = {
+	"POST /echo HTTP/1.1\r\n"
+	"Host: localhost\r\n"
+	"Content-Type: application/json\r\n"
+	"Content-Length: 4096\r\n"
+	"\r\n"
+};
+
+// its pieces are never sent
+static const char *deadline_endless_head_request = {
+	"HEAD /deadline/endless HTTP/1.1\r\n"
 	"Host: localhost\r\n"
 	"\r\n"
 };
@@ -807,6 +843,36 @@ static void server_test_deadline_stream_handler (
 
 }
 
+// the failed responses of the cerver when the endless one ended
+static unsigned int endless_failed_responses = 0;
+
+// GET /deadline/endless, a response that only ends when a piece can not be sent
+static void server_test_deadline_endless_handler (
+	const HttpReceive *http_receive, const HttpRequest *request
+) {
+
+	(void) request;
+
+	const double start = server_test_now ();
+
+	HttpResponse *response = http_response_create (HTTP_STATUS_OK, NULL, 0);
+	test_check_ptr (response);
+
+	u8 result = http_response_stream_begin (http_receive, response);
+	while (!result) {
+		result = http_response_stream_write (http_receive, "event", sizeof ("event") - 1);
+		if (!result) server_test_sleep (SERVER_TEST_ENDLESS_INTERVAL);
+	}
+
+	http_response_delete (response);
+
+	const size_t n_failed = CERVER_STATS_GET (http_receive->http_cerver->n_failed_responses);
+	__atomic_store_n (&endless_failed_responses, (unsigned int) n_failed, __ATOMIC_SEQ_CST);
+
+	server_test_nonblocking_end (start, result);
+
+}
+
 // GET /deadline/late, the test opens the gate when the cerver is stopping
 static void server_test_deadline_late_handler (
 	const HttpReceive *http_receive, const HttpRequest *request
@@ -1016,6 +1082,7 @@ static void server_test_routes (HttpCerver *http_cerver) {
 	test_check_ptr (http_group_get (deadline, "big", server_test_deadline_big_handler));
 	test_check_ptr (http_group_get (deadline, "video", server_test_deadline_video_handler));
 	test_check_ptr (http_group_get (deadline, "stream", server_test_deadline_stream_handler));
+	test_check_ptr (http_group_get (deadline, "endless", server_test_deadline_endless_handler));
 	test_check_ptr (http_group_get (deadline, "late", server_test_deadline_late_handler));
 	test_check_ptr (http_group_get (deadline, "late/file", server_test_deadline_late_file_handler));
 
@@ -2578,6 +2645,143 @@ static void test_server_drain_read_file (void) {
 
 }
 
+typedef struct ServerTestReader {
+
+	int fd;
+
+	// how its connection ended, 0 for a normal end
+	int error;
+
+	// the end of what it received
+	char last[SERVER_TEST_LAST_CHUNK_LENGTH + 1];
+
+} ServerTestReader;
+
+static void *server_test_reader_thread (void *reader_ptr) {
+
+	ServerTestReader *reader = (ServerTestReader *) reader_ptr;
+
+	char piece = 0;
+	ssize_t received = 0;
+	while ((received = recv (reader->fd, &piece, 1, 0)) > 0) {
+		(void) memmove (reader->last, reader->last + 1, SERVER_TEST_LAST_CHUNK_LENGTH - 1);
+		reader->last[SERVER_TEST_LAST_CHUNK_LENGTH - 1] = piece;
+	}
+
+	reader->error = (received < 0) ? errno : 0;
+
+	return NULL;
+
+}
+
+// tears the cerver down while its only thread sends a response that never ends to a client that reads all of it
+static void server_test_drain_endless (const char *request, const int error, const unsigned int n_failed) {
+
+	ServerTestOptions options = server_test_options_default ();
+	options.drain_timeout = SERVER_TEST_UNREAD_DRAIN_TIMEOUT;
+	ServerTest *server = server_test_start (&options);
+
+	const unsigned int done = __atomic_load_n (&nonblocking_done, __ATOMIC_SEQ_CST);
+
+	ServerTestReader reader = { server_test_connect_small (server->port), 0, { 0 } };
+	server_test_send (reader.fd, request);
+	while (thpool_get_num_threads_working (server->cerver->thpool) < 1) server_test_sleep (SERVER_TEST_CONNECT_INTERVAL);
+
+	pthread_t reader_id;
+	test_check_int_eq (pthread_create (&reader_id, NULL, server_test_reader_thread, &reader), 0, NULL);
+
+	server_test_stop (server);
+
+	test_check_unsigned_eq (
+		__atomic_load_n (&nonblocking_done, __ATOMIC_SEQ_CST), done + 1,
+		"the cerver was not drained: a handler still sends a response that never ends"
+	);
+	test_check_unsigned_eq (__atomic_load_n (&nonblocking_failed, __ATOMIC_SEQ_CST), 1, NULL);
+	test_check_unsigned_eq (__atomic_load_n (&endless_failed_responses, __ATOMIC_SEQ_CST), n_failed, NULL);
+
+	(void) pthread_join (reader_id, NULL);
+	(void) close (reader.fd);
+
+	// the client knows that the body is not complete
+	test_check_int_eq (reader.error, error, NULL);
+	test_check (strcmp (reader.last, SERVER_TEST_LAST_CHUNK), "the body has an end");
+
+}
+
+static void test_server_drain_endless (void) {
+
+	server_test_drain_endless (deadline_endless_request, 0, 1);
+
+}
+
+static void test_server_drain_endless_old (void) {
+
+	server_test_drain_endless (deadline_endless_old_request, ECONNRESET, 1);
+
+}
+
+// it is complete with its header
+static void test_server_drain_endless_head (void) {
+
+	server_test_drain_endless (deadline_endless_head_request, 0, 0);
+
+}
+
+typedef struct ServerTestUploader {
+
+	int fd;
+
+	// the test does not wait more for the end of the connection
+	bool stop;
+
+	// the cerver ended the connection
+	bool ended;
+
+} ServerTestUploader;
+
+// sends a byte of the body at a time until the cerver answers or ends the connection
+static void *server_test_uploader_thread (void *uploader_ptr) {
+
+	ServerTestUploader *uploader = (ServerTestUploader *) uploader_ptr;
+
+	bool ended = false;
+	while (!ended && !__atomic_load_n (&uploader->stop, __ATOMIC_SEQ_CST)) {
+		struct pollfd poll_fd = { uploader->fd, POLLIN, 0 };
+		ended = (send (uploader->fd, "a", 1, MSG_NOSIGNAL) != 1)
+			|| (poll (&poll_fd, 1, SERVER_TEST_UPLOAD_INTERVAL) > 0);
+	}
+
+	__atomic_store_n (&uploader->ended, ended, __ATOMIC_SEQ_CST);
+
+	return NULL;
+
+}
+
+// a client that sends its body slowly does not keep the cerver after its drain
+static void test_server_drain_upload (void) {
+
+	ServerTestOptions options = server_test_options_default ();
+	options.drain_timeout = SERVER_TEST_UNREAD_DRAIN_TIMEOUT;
+	ServerTest *server = server_test_start (&options);
+
+	ServerTestUploader uploader = { server_test_connect_small (server->port), false, false };
+	server_test_send (uploader.fd, slow_upload_request);
+	while (thpool_get_num_threads_working (server->cerver->thpool) < 1) server_test_sleep (SERVER_TEST_CONNECT_INTERVAL);
+
+	pthread_t uploader_id;
+	test_check_int_eq (pthread_create (&uploader_id, NULL, server_test_uploader_thread, &uploader), 0, NULL);
+
+	server_test_stop (server);
+
+	server_test_sleep (SERVER_TEST_ENDLESS_INTERVAL);
+	__atomic_store_n (&uploader.stop, true, __ATOMIC_SEQ_CST);
+	(void) pthread_join (uploader_id, NULL);
+	(void) close (uploader.fd);
+
+	test_check (uploader.ended, "the cerver was not drained: a client still sends its body");
+
+}
+
 #define SERVER_TEST_HEALTH_REQUEST(method, path)	method " " path " HTTP/1.1\r\nHost: localhost\r\n\r\n"
 
 // the most seconds of an answer of the health listener
@@ -3279,6 +3483,10 @@ void http_tests_server (void) {
 	test_run (test_server_drain_unread_stream);
 	test_run (test_server_drain_read);
 	test_run (test_server_drain_read_file);
+	test_run (test_server_drain_endless);
+	test_run (test_server_drain_endless_old);
+	test_run (test_server_drain_endless_head);
+	test_run (test_server_drain_upload);
 
 	test_run (test_server_health_full);
 	test_run (test_server_health_requests);
