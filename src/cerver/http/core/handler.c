@@ -228,6 +228,7 @@ static void http_receive_init (HttpReceive *http_receive) {
 
 		http_receive->stream.state = HTTP_STREAM_STATE_NONE;
 		http_receive->stream.chunked = false;
+		http_receive->stream.without_body = false;
 
 		http_receive->arena = NULL;
 		http_receive->borrowed_buffers = false;

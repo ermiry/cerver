@@ -26,6 +26,7 @@
 #include "cerver/core/start.h"
 #include "cerver/files/files.h"
 #include "cerver/handler/errors.h"
+#include "cerver/network/internal.h"
 #include "cerver/network/socket.h"
 
 #include "cerver/http/core/handler.h"
@@ -1085,6 +1086,15 @@ static const struct timespec *http_response_send_deadline (const HttpReceive *ht
 
 }
 
+// the flag that a cerver sets when its teardown can not wait for its responses anymore
+static const bool *http_response_send_cancelled (const HttpReceive *http_receive) {
+
+	const Cerver *cerver = http_receive->cr->cerver;
+
+	return cerver ? &cerver->drain_expired : NULL;
+
+}
+
 static void http_response_sent_bytes (
 	const HttpReceive *http_receive, const size_t bytes
 );
@@ -1134,9 +1144,9 @@ static u8 http_response_send_vector (
 
 	size_t sent = 0;
 	int error = 0;
-	const u8 retval = socket_send_vector_until (
+	const u8 retval = socket_send_vector_until_cancelled (
 		socket, parts, n_parts, 0, http_response_send_deadline (http_receive),
-		&sent, &error
+		http_response_send_cancelled (http_receive), &sent, &error
 	);
 
 	if (retval) {
@@ -1962,7 +1972,7 @@ static void http_response_message_extra (
 
 }
 
-u8 http_response_send_message (
+static u8 http_response_send_message_actual (
 	const HttpReceive *http_receive, const http_status status,
 	const void *header, const size_t header_len,
 	const void *data, const size_t data_len,
@@ -2007,6 +2017,159 @@ u8 http_response_send_message (
 				http_receive, &message, !(options & HTTP_RESPONSE_SEND_OPTION_HEADER_ONLY)
 			);
 		}
+	}
+
+	return retval;
+
+}
+
+// where the status of a header starts: "HTTP/1.1 200 OK"
+static const char http_response_header_version[] = { "HTTP/" };
+#define HTTP_RESPONSE_HEADER_STATUS_START		9
+#define HTTP_RESPONSE_HEADER_STATUS_DIGITS		3
+#define HTTP_RESPONSE_HEADER_STATUS_BASE		10
+
+// the status that the client reads, the one of the response can be set after its header was compiled
+static http_status http_response_header_status (
+	const char *header, const size_t header_len, const http_status status
+) {
+
+	const bool has_status = (header_len >= (HTTP_RESPONSE_HEADER_STATUS_START + HTTP_RESPONSE_HEADER_STATUS_DIGITS))
+		&& !memcmp (header, http_response_header_version, sizeof (http_response_header_version) - 1);
+
+	unsigned int value = 0;
+	bool valid = has_status;
+	for (size_t i = 0; valid && (i < HTTP_RESPONSE_HEADER_STATUS_DIGITS); i++) {
+		const char digit = header[HTTP_RESPONSE_HEADER_STATUS_START + i];
+
+		valid = (digit >= '0') && (digit <= '9');
+		value = (value * HTTP_RESPONSE_HEADER_STATUS_BASE) + (unsigned int) (digit - '0');
+	}
+
+	return valid ? (http_status) value : status;
+
+}
+
+bool http_response_header_has_body (
+	const void *header, const size_t header_len, const http_status status
+) {
+
+	const http_status sent = http_response_header_status ((const char *) header, header_len, status);
+
+	return (sent >= HTTP_STATUS_OK) && (sent != HTTP_STATUS_NO_CONTENT) && (sent != HTTP_STATUS_NOT_MODIFIED);
+
+}
+
+// a 304 can have the length of the response that it replaces, a 1xx and a 204 have no length (RFC 9110 section 8.6)
+static bool http_response_header_has_length (
+	const char *header, const size_t header_len, const http_status status
+) {
+
+	return (http_response_header_status (header, header_len, status) != HTTP_STATUS_NOT_MODIFIED)
+		&& (
+			http_response_header_has (header, header_len, HTTP_HEADER_CONTENT_LENGTH)
+			|| http_response_header_has (header, header_len, HTTP_HEADER_TRANSFER_ENCODING)
+		);
+
+}
+
+// copies the lines of the header, without the ones of the length of a body
+// returns NULL on error, it is released with free ()
+static char *http_response_header_copy_without_length (
+	const char *header, const size_t header_len, size_t *copy_len
+) {
+
+	char *copy = (char *) malloc (header_len);
+	if (copy) {
+		char *end = copy;
+		const char *last = header + header_len;
+		for (const char *line = header; line < last; ) {
+			const size_t line_length = http_response_header_line (line, last);
+			const size_t with_end = ((size_t) (last - line) > line_length) ?
+				line_length + http_response_header_end_length : line_length;
+
+			const bool is_length = http_response_header_line_is (line, line_length, HTTP_HEADER_CONTENT_LENGTH)
+				|| http_response_header_line_is (line, line_length, HTTP_HEADER_TRANSFER_ENCODING);
+
+			if (!is_length) {
+				(void) memcpy (end, line, with_end);
+				end += with_end;
+			}
+
+			line += with_end;
+		}
+
+		*copy_len = (size_t) (end - copy);
+	}
+
+	return copy;
+
+}
+
+// the client ends these responses with their header: the bytes of a body would be the ones of the next response
+static u8 http_response_send_message_without_body (
+	const HttpReceive *http_receive, const http_status status,
+	const char *header, const size_t header_len, const unsigned int options
+) {
+
+	u8 retval = 1;
+
+	const unsigned int header_only = options | HTTP_RESPONSE_SEND_OPTION_HEADER_ONLY;
+
+	if (http_response_header_has_length (header, header_len, status)) {
+		size_t copy_len = 0;
+		char *copy = http_response_header_copy_without_length (header, header_len, &copy_len);
+		if (copy) {
+			retval = http_response_send_message_actual (
+				http_receive, status, copy, copy_len, NULL, 0, header_only
+			);
+
+			free (copy);
+		}
+	}
+
+	else {
+		retval = http_response_send_message_actual (
+			http_receive, status, header, header_len, NULL, 0, header_only
+		);
+	}
+
+	return retval;
+
+}
+
+void http_response_body_ignored (
+	const void *header, const size_t header_len, const http_status status
+) {
+
+	cerver_log_warning (
+		"A response with status %u does not have a body, it is sent without the one of its handler",
+		(unsigned int) http_response_header_status ((const char *) header, header_len, status)
+	);
+
+}
+
+u8 http_response_send_message (
+	const HttpReceive *http_receive, const http_status status,
+	const void *header, const size_t header_len,
+	const void *data, const size_t data_len,
+	const unsigned int options
+) {
+
+	u8 retval = 1;
+
+	if (header && !http_response_header_has_body (header, header_len, status)) {
+		if (data && data_len) http_response_body_ignored (header, header_len, status);
+
+		retval = http_response_send_message_without_body (
+			http_receive, status, (const char *) header, header_len, options
+		);
+	}
+
+	else {
+		retval = http_response_send_message_actual (
+			http_receive, status, header, header_len, data, data_len, options
+		);
 	}
 
 	return retval;
@@ -2156,9 +2319,9 @@ static u8 http_response_send_file_pipe (
 
 	size_t sent = 0;
 	int error = 0;
-	u8 retval = socket_send_file_until (
+	u8 retval = socket_send_file_until_cancelled (
 		http_receive->cr->connection->socket, file_fd, offset, remaining,
-		http_response_send_deadline (http_receive), &sent, &error
+		http_response_send_deadline (http_receive), http_response_send_cancelled (http_receive), &sent, &error
 	);
 
 	*total_sent += sent;
@@ -2376,8 +2539,11 @@ static u8 http_response_send_file_contents (
 
 	u8 retval = 1;
 
-	// a HEAD request only receives the header
-	if (http_response_is_head (http_receive)) {
+	const bool has_body = http_response_header_has_body (response->header, response->header_len, response->status);
+	if (!has_body) http_response_body_ignored (response->header, response->header_len, response->status);
+
+	// a HEAD request only receives the header, like the ones that are answered with a status without a body
+	if (!has_body || http_response_is_head (http_receive)) {
 		retval = http_response_send_message (
 			http_receive, response->status, response->header, response->header_len, NULL, 0, 0
 		);

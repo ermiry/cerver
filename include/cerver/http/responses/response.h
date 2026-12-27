@@ -646,6 +646,9 @@ CERVER_PRIVATE u8 http_response_send_pieces (
  *
  * A compiled response is sent as it is; otherwise its header is compiled (if it is not) and sent with its body.
  *
+ * Since 2.0.8, a response whose status does not have a body (1xx, 204 and 304) is sent without it, by this function and
+ * by all the ones that send a response, with a warning in the log if it had one.
+ *
  * @param[in,out] response the response, it still belongs to the caller
  * @param[in] http_receive the receive of the request
  * @retval 0 the response was sent

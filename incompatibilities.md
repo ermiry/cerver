@@ -3,6 +3,22 @@
 The changes of each version that can break code, binaries or peers built with the version before it, the newest first.
 Unlike `CHANGELOG.md`, which only has the current version, every entry stays here.
 
+## 2.0.8 (from 2.0.7)
+
+An application does not need to be built again: no function of the API changes, and the new fields, `drain_expired` of
+`Cerver` and `without_body` of `HttpStream`, are in places that were empty.
+
+- **A web cerver cancels the responses that its clients are not reading when its drain times out.** It happens 3 seconds
+  after the drain timeout, in the last second of its grace (`CERVER_DRAIN_GRACE_TIMEOUT`): a send to a socket that is full
+  fails like when its send timeout ends, and the connection ends. Before, that thread waited for the send timeout, and the
+  memory of the cerver was not released. A client that is slow to read can also get a response that is not complete. A
+  handler that does not send is not interrupted. With a drain timeout of 0, that waits for all the connections, nothing is
+  cancelled.
+- **A response with a status 1xx, 204 or 304 is sent without its body,** also when the handler sends a text, a json, a file
+  or a stream with it. The function returns 0, like for a response that was sent, and it logs a warning. A 1xx and a 204
+  are also sent without `Content-Length` and without `Transfer-Encoding`; a 304 can have the `Content-Length` of the
+  response that it replaces. The status is the one of the compiled header. Use another status to send a body.
+
 ## 2.0.7 (from 2.0.6)
 
 An application does not need to be built again: no function of the API changes, and a `Client` has new fields in the places

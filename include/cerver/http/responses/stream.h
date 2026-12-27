@@ -67,13 +67,19 @@ typedef struct HttpStream {
 	HttpStreamState state;
 	/** @brief The body is sent with Transfer-Encoding: chunked (an HTTP/1.1 or newer request). */
 	bool chunked;
+	/**
+	 * @brief The status of the response does not have a body (1xx, 204 and 304): its pieces are not sent.
+	 * @since 2.0.8
+	 */
+	bool without_body;
 
 } HttpStream;
 
 /**
  * @brief Sends the status and the headers of a response; its body is sent with http_response_stream_write ().
  *
- * The header is compiled if it was not; the response to a HEAD request only sends its header.
+ * The header is compiled if it was not; the response to a HEAD request only sends its header, like a 1xx, a 204 and a
+ * 304 (since 2.0.8), that do not have a body.
  *
  * @param[in] http_receive the receive of the request
  * @param[in,out] response the response, it must not have a Content-Length
@@ -88,13 +94,13 @@ CERVER_EXPORT u8 http_response_stream_begin (
 /**
  * @brief Sends a piece of the body of a response started with http_response_stream_begin ().
  *
- * An empty piece is not sent, because it would end a chunked body; the pieces of a response to a HEAD request are
- * not sent either.
+ * An empty piece is not sent, because it would end a chunked body; the pieces of a response to a HEAD request, or whose
+ * status does not have a body, are not sent either.
  *
  * @param[in] http_receive the receive of the request
  * @param[in] data the piece
  * @param[in] length the length of the piece
- * @retval 0 the piece was sent, or it was empty or for a HEAD request
+ * @retval 0 the piece was sent, or it was empty, for a HEAD request or for a status without a body
  * @retval 1 the stream was not started, it failed before, or the piece was not sent
  * @warning A piece that fails ends the stream (HTTP_STREAM_STATE_FAILED): the client is gone, so the next pieces
  * fail without being sent and the handler should stop producing them. To an HTTP/1.0 client the end of the connection is
