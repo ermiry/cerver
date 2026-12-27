@@ -405,10 +405,16 @@ struct _Client {
 
 	/**
 	 * @brief The references: the owner of the client has one, and every packet that waits for the thread of a handler
-	 * another one. The client is released with the last one. Only cerver uses it.
+	 * and every update thread of its connections another one. The client is released with the last one. Only cerver uses it.
 	 * @since 2.0.5
 	 */
 	unsigned int references;
+
+	/**
+	 * @brief The client was deleted, and the last of its update threads deletes its packet handlers. With #lock.
+	 * @since 2.1b-41
+	 */
+	bool handlers_deferred;
 
 };
 
@@ -430,8 +436,9 @@ CERVER_PUBLIC Client *client_new (void);
  *
  * The client is kept to be reused, up to #CLIENT_RECYCLE_LIMIT.
  *
- * It does not wait for the threads of the client, nor for the ones of the connections that were taken out of it: a
- * client whose connections were started is ended with client_teardown ().
+ * It ends the connections of the client. It does not wait for the threads of the ones that were taken out of it, that
+ * keep the memory and the data of the client until they end. A client whose packet handlers have their own threads is
+ * ended with client_teardown (), that waits for every thread.
  *
  * @param[in] ptr the client, it can be NULL
  */

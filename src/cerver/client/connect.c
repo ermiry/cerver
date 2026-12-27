@@ -566,6 +566,7 @@ bool client_connection_is_registered (
 }
 
 // an update thread is about to be created (started is true) or it failed to be created
+// the thread has a reference of the client: it uses it until it ends, also when the client was deleted before
 void client_update_thread_started (
 	Client *client, Connection *connection, const bool started
 ) {
@@ -574,6 +575,8 @@ void client_update_thread_started (
 	connection->updating = started;
 	(void) pthread_mutex_unlock (connection->mutex);
 
+	if (started) (void) client_reference (client);
+
 	if (client->lock) {
 		(void) pthread_mutex_lock (client->lock);
 		if (started) client->n_update_threads += 1;
@@ -581,17 +584,38 @@ void client_update_thread_started (
 		(void) pthread_mutex_unlock (client->lock);
 	}
 
+	if (!started) client_unreference (client);
+
 }
 
 // an update thread of the client has ended and it does not use the client anymore
+// its reference is given back with the lock: client_teardown () releases the client when no thread is left
 void client_update_thread_ended (Client *client) {
+
+	bool handlers = false;
+	bool last = false;
 
 	if (client->lock) {
 		(void) pthread_mutex_lock (client->lock);
+
 		client->n_update_threads -= 1;
 		(void) pthread_cond_broadcast (&client->updates_cond);
+
+		// the packets in their queues have references to the client
+		handlers = client->handlers_deferred && !client->n_update_threads;
+		if (!handlers) last = client_reference_take_last (client);
+
 		(void) pthread_mutex_unlock (client->lock);
 	}
+
+	else last = client_reference_take_last (client);
+
+	if (handlers) {
+		client_packet_handlers_delete (client);
+		client_unreference (client);
+	}
+
+	else if (last) client_release (client);
 
 }
 
