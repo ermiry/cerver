@@ -9,6 +9,7 @@
 #define _CERVER_HANDLER_INTERNAL_H_
 
 #include <stdbool.h>
+#include <time.h>
 
 #include "cerver/types/types.h"
 
@@ -22,6 +23,16 @@ extern "C" {
 
 struct _Cerver;
 struct _Connection;
+
+/**
+ * @internal
+ * @brief Stops a handler as handler_stop (), up to a limit.
+ *
+ * @param[in,out] handler the handler, it can be NULL or without a thread
+ * @param[in] limit the absolute time (CLOCK_REALTIME) until its thread is waited for, NULL for no limit
+ * @return false when its thread did not end before the limit: the handler keeps it, and it can be stopped again
+ */
+CERVER_HIDDEN bool handler_stop_until (Handler *handler, const struct timespec *limit);
 
 /**
  * @internal
