@@ -74,6 +74,35 @@ CERVER_HIDDEN void client_error_packet_handler (Packet *packet);
 
 /**
  * @internal
+ * @brief Work that the current thread does for a client and that client_teardown () waits for: its caller has it in
+ * its stack until it ends.
+ */
+typedef struct ClientThreadWork {
+
+	const Client *client;						/**< @brief The client that the thread works for. */
+	const struct ClientThreadWork *previous;	/**< @brief The work that this one runs inside of, NULL if none. */
+
+} ClientThreadWork;
+
+/**
+ * @internal
+ * @brief The current thread starts a work that client_teardown () waits for.
+ *
+ * @param[out] work the work, in the stack of the caller
+ * @param[in] client the client
+ */
+CERVER_HIDDEN void client_thread_work_start (ClientThreadWork *work, const Client *client);
+
+/**
+ * @internal
+ * @brief The last work that the current thread started has ended.
+ *
+ * @param[in] work the work
+ */
+CERVER_HIDDEN void client_thread_work_end (const ClientThreadWork *work);
+
+/**
+ * @internal
  * @brief Counts an async thread of the client that starts (delta > 0) or ends, and wakes up the threads that wait
  * for them.
  *
