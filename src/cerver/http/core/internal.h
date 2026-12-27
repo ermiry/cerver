@@ -1643,6 +1643,15 @@ CERVER_HIDDEN void http_receive_web_socket_upgrade (
 	HttpReceive *http_receive, HttpRequest *request, const HttpEndpoint *endpoint
 );
 
+/**
+ * @internal
+ * @brief Checks if a routes tree has all of its lists: a cerver without memory for one of them does not start.
+ *
+ * @param[in] tree the tree, it can be NULL
+ * @return true if it has them
+ */
+CERVER_HIDDEN bool http_tree_is_complete (const struct _HttpTree *tree);
+
 #ifdef __cplusplus
 }
 #endif
