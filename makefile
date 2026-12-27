@@ -211,7 +211,7 @@ $(PARSEROBJS): CFLAGS += -fvisibility=hidden
 
 $(SLIB):
 	$(MAKE) $(OBJECTS)
-	$(CC) $(OBJECTS) $(LIB) -shared -o $(TARGETDIR)/$(SLIB)
+	$(CC) $(OBJECTS) $(LIB) -shared -Wl,-soname,$(SLIB) -o $(TARGETDIR)/$(SLIB)
 
 # compile sources
 $(BUILDDIR)/%.$(OBJEXT): $(SRCDIR)/%.$(SRCEXT)
@@ -334,6 +334,9 @@ web: $(EXOBJS)
 	$(CC) $(EXAINC) ./$(EXABUILD)/web/jobs.o -o ./$(EXATARGET)/web/jobs $(EXALIBS)
 	$(CC) $(EXAINC) ./$(EXABUILD)/web/json.o -o ./$(EXATARGET)/web/json $(EXALIBS)
 	$(CC) $(EXAINC) ./$(EXABUILD)/web/limits.o -o ./$(EXATARGET)/web/limits $(EXALIBS)
+	$(CC) $(EXAINC) ./$(EXABUILD)/web/log.o -o ./$(EXATARGET)/web/log $(EXALIBS)
+	$(CC) $(EXAINC) ./$(EXABUILD)/web/metrics.o -o ./$(EXATARGET)/web/metrics $(EXALIBS)
+	$(CC) $(EXAINC) ./$(EXABUILD)/web/files.o -o ./$(EXATARGET)/web/files $(EXALIBS)
 	$(CC) $(EXAINC) ./$(EXABUILD)/web/multiple.o -o ./$(EXATARGET)/web/multiple $(EXALIBS)
 	$(CC) $(EXAINC) ./$(EXABUILD)/web/upload.o -o ./$(EXATARGET)/web/upload $(EXALIBS)
 	$(CC) $(EXAINC) ./$(EXABUILD)/web/videos.o -o ./$(EXATARGET)/web/videos $(EXALIBS)
@@ -447,6 +450,7 @@ units: testout $(TESTOBJS)
 	$(CC) $(TESTINC) ./$(TESTBUILD)/cerver/lobby.o -o ./$(TESTTARGET)/cerver/lobby $(TESTLIBS)
 	$(CC) $(TESTINC) ./$(TESTBUILD)/cerver/peers.o -o ./$(TESTTARGET)/cerver/peers $(TESTLIBS) $(TESTAPPLIB)
 	$(CC) $(TESTINC) ./$(TESTBUILD)/cerver/events.o -o ./$(TESTTARGET)/cerver/events $(TESTLIBS)
+	$(CC) $(TESTINC) ./$(TESTBUILD)/cerver/references.o -o ./$(TESTTARGET)/cerver/references $(TESTLIBS) $(TESTAPPLIB)
 	$(CC) $(TESTINC) ./$(TESTBUILD)/cerver/stream.o -o ./$(TESTTARGET)/cerver/stream $(TESTLIBS) $(TESTAPPLIB)
 	$(CC) $(TESTINC) ./$(TESTBUILD)/game/*.o -o ./$(TESTTARGET)/game $(TESTLIBS)
 	$(CC) $(TESTINC) ./$(TESTBUILD)/client/test.o -o ./$(TESTTARGET)/client/test $(TESTLIBS)

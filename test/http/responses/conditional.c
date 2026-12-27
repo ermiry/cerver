@@ -1,6 +1,8 @@
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #include <sys/stat.h>
 
@@ -64,9 +66,37 @@ static void test_etag_from_file (void) {
 	file_status.st_size = 255;
 	file_status.st_mtime = 16;
 
+	// "<size>-<16 hex>"
 	char etag[HTTP_ETAG_SIZE] = { 0 };
-	test_check_unsigned_eq (http_etag_from_file (&file_status, etag), 9, NULL);
-	test_check_str_eq (etag, "W/\"ff-10\"", NULL);
+	test_check_unsigned_eq (http_etag_from_file (&file_status, etag), 21, NULL);
+	test_check (!strncmp (etag, "\"ff-", 4), NULL);
+
+	char again[HTTP_ETAG_SIZE] = { 0 };
+	(void) http_etag_from_file (&file_status, again);
+	test_check_str_eq (again, etag, NULL);
+
+	// another nanosecond or another inode is another file
+	char other[HTTP_ETAG_SIZE] = { 0 };
+	file_status.st_mtim.tv_nsec = 1;
+	(void) http_etag_from_file (&file_status, other);
+	test_check (strcmp (other, etag), NULL);
+
+	// the same modification time after a change, like the one that cp -p leaves
+	file_status.st_mtim.tv_nsec = 0;
+	file_status.st_ctim.tv_nsec = 1;
+	(void) http_etag_from_file (&file_status, other);
+	test_check (strcmp (other, etag), NULL);
+
+	file_status.st_ctim.tv_nsec = 0;
+	file_status.st_ino = 1;
+	(void) http_etag_from_file (&file_status, other);
+	test_check (strcmp (other, etag), NULL);
+
+	// a recent file has a weak one, the longest one fits
+	file_status.st_size = (off_t) LLONG_MAX;
+	file_status.st_mtime = time (NULL);
+	test_check_unsigned_eq (http_etag_from_file (&file_status, etag), 37, NULL);
+	test_check (!strncmp (etag, "W/\"7fffffffffffffff-", 20), NULL);
 
 	test_check_unsigned_eq (http_etag_from_file (NULL, etag), 0, NULL);
 

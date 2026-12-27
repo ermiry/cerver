@@ -157,6 +157,10 @@ static const char *pools_slow_ok_request = {
 	"GET /pools/slow/ok HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
 };
 
+static const char *pools_slow_head_request = {
+	"HEAD /pools/slow/ok HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+};
+
 static const char *pools_slow_block_request = {
 	"GET /pools/slow/block HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
 };
@@ -1387,6 +1391,13 @@ static void test_pools_isolation (void) {
 	pools_metrics_expect (server, "cerver_http_connections_accepted_total ", true);
 	pools_metrics_expect (server, "cerver_http_connections_idle 0\n", true);
 
+	// the answer to a HEAD has no body
+	pools_request (server, pools_slow_head_request, response);
+	pools_expect_status (response, pools_status_unavailable);
+	const char *body = strstr (response, "\r\n\r\n");
+	test_check_ptr (body);
+	test_check_str_eq (body + 4, "", NULL);
+
 	pools_gate_open ();
 
 	for (unsigned int idx = 0; idx < POOLS_SLOW_PLACES; idx++) pools_expect_answer (fds[idx], pools_status_ok);
@@ -1805,8 +1816,8 @@ static void test_pools_health_removed (void) {
 	Cerver *cerver = pools_cerver_plain ();
 	HttpCerver *http_cerver = (HttpCerver *) cerver->cerver_data;
 
-	// a cerver that has not started can take requests, one that does not exist can not
-	test_check_bool_eq (http_cerver_is_ready (http_cerver), true, NULL);
+	// a cerver that has not started can not take requests
+	test_check_bool_eq (http_cerver_is_ready (http_cerver), false, NULL);
 	test_check_bool_eq (http_cerver_is_ready (NULL), false, NULL);
 
 	http_cerver_set_health_route (http_cerver, pools_health_route);

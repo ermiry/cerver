@@ -47,6 +47,7 @@
 #include "cerver/http/routes/tree.h"
 #include "cerver/http/websockets/internal.h"
 
+#include "cerver/utils/internal.h"
 #include "cerver/utils/log.h"
 
 // the bytes that the thread of a connection reads at once
@@ -1132,7 +1133,9 @@ static void http2_actions_dispatch (
 	connection->kept_complete += stream->kept;
 
 	connection->n_jobs += 1;
-	connection->n_requests += 1;
+
+	// one that was already authenticated is the same request
+	if (!stream->authorized) connection->n_requests += 1;
 
 	// the oldest request can be another one now
 	http2_connection_windows_resume (connection);
@@ -1386,7 +1389,7 @@ static void http2_connection_act (Http2Connection *connection, const Http2Action
 	if (actions->windows) connection->transport->windows (connection);
 
 	if (actions->dispatch) {
-		CERVER_STATS_ADD (connection->server->stats.n_streams, 1);
+		if (!actions->dispatch->authorized) CERVER_STATS_ADD (connection->server->stats.n_streams, 1);
 
 		connection->transport->dispatch (connection, actions->dispatch);
 	}
@@ -1617,6 +1620,13 @@ static void http2_connection_request_select (
 		http2_actions_respond (connection, actions, stream, stream->id, HTTP2_STATUS_UNAVAILABLE);
 	}
 
+	// like in HTTP/1.1, a request that is rejected does not send its body
+	else if (http_receive_authorizes_first (receive)) {
+		stream->authorizing = true;
+
+		http2_actions_dispatch (connection, actions, stream);
+	}
+
 }
 
 // the head of the request of a new stream is complete
@@ -1703,6 +1713,20 @@ static Http2Stream *http2_connection_stream_open (
 
 static void http2_stream_body_end (Http2Stream *stream, const int error);
 
+// the request ended while it is authenticated: the thread that has it goes on with it
+// called with the mutex of the connection
+static void http2_connection_authorizing_end (
+	Http2Connection *connection, Http2Actions *actions, Http2Stream *stream
+) {
+
+	if (http2_request_end (&stream->request) != HTTP2_REQUEST_ERROR_NONE) {
+		http2_actions_reset (connection, actions, stream, stream->id, HTTP2_ERROR_PROTOCOL_ERROR);
+	}
+
+	else stream->authorizing_ended = true;
+
+}
+
 // the trailers of a request whose handler reads its body by pieces end that body: the handler finds them
 // after it read the last bytes
 // called with the mutex of the connection
@@ -1752,6 +1776,8 @@ static void http2_connection_trailers (
 
 		if (stream->streaming && !stream->discards) http2_connection_body_trailers (connection, actions, stream);
 
+		else if (stream->authorizing) http2_connection_authorizing_end (connection, actions, stream);
+
 		else http2_connection_request_end (connection, actions, stream);
 	}
 
@@ -1789,7 +1815,7 @@ static void http2_connection_block_complete (Http2Connection *connection, Http2A
 		// nothing is added to them
 		const bool reading = stream->streaming && !stream->discards && !stream->body_ended;
 
-		if (!stream->dispatched || reading) fields.kept = &stream->trailers;
+		if (!stream->dispatched || stream->authorizing || reading) fields.kept = &stream->trailers;
 	}
 
 	// the frames of a closed stream that the cerver did not reset are an error of the connection; a stream below
@@ -2023,6 +2049,38 @@ static void http2_connection_body_data (
 
 }
 
+// some data of a request that is being authenticated: its receive is of the thread that has it, so the data waits in
+// the stream, and its window is not given back
+// called with the mutex of the connection
+static void http2_connection_authorizing_data (
+	Http2Connection *connection, Http2Actions *actions, Http2Stream *stream,
+	const u8 *data, const size_t length, const bool end, const u32 frame_length
+) {
+
+	stream->receive_pending += frame_length;
+
+	if (http2_request_data (&stream->request, length) != HTTP2_REQUEST_ERROR_NONE) {
+		http2_actions_reset (connection, actions, stream, stream->id, HTTP2_ERROR_PROTOCOL_ERROR);
+	}
+
+	else if (http2_stream_memory_exceeds (stream, stream->body.used + length)) {
+		http2_actions_respond (connection, actions, stream, stream->id, HTTP2_STATUS_TOO_LARGE);
+	}
+
+	else if (length && !http2_request_buffer_append (&stream->body, (const char *) data, length)) {
+		http2_actions_reset (connection, actions, stream, stream->id, HTTP2_ERROR_INTERNAL_ERROR);
+	}
+
+	else {
+		stream->kept += length;
+		connection->kept += length;
+		connection->kept_complete += length;
+
+		if (end) http2_connection_authorizing_end (connection, actions, stream);
+	}
+
+}
+
 // some data of the stream of a request: it is counted against the length that its head said and against the
 // limit of its body, and kept until its handler has it all
 // called with the mutex of the connection
@@ -2035,6 +2093,11 @@ static void http2_connection_request_data (
 
 	if (stream->streaming && !stream->discards) {
 		http2_connection_body_data (connection, actions, stream, data, length, end, frame_length);
+		return;
+	}
+
+	if (stream->authorizing) {
+		http2_connection_authorizing_data (connection, actions, stream, data, length, end, frame_length);
 		return;
 	}
 
@@ -2308,19 +2371,45 @@ static void http2_connection_on_reset (
 
 }
 
-// a new window of the streams of the client changes the one of each stream that is open
-static Http2Error http2_connection_set_peer_window (Http2Connection *connection, const u32 value) {
+// the values of a frame are applied in their order (RFC 9113 section 6.5.3), and the windows of the streams only once
+static Http2Error http2_actions_peer_window (Http2Actions *actions, const u32 value) {
 
-	Http2Error error = (value > HTTP2_WINDOW_MAX_SIZE) ? HTTP2_ERROR_FLOW_CONTROL_ERROR : HTTP2_ERROR_NO_ERROR;
+	const Http2Error error = (value > HTTP2_WINDOW_MAX_SIZE) ? HTTP2_ERROR_FLOW_CONTROL_ERROR : HTTP2_ERROR_NO_ERROR;
+
+	if (error == HTTP2_ERROR_NO_ERROR) {
+		if (!actions->peer_window_set || (value > actions->peer_window_largest)) actions->peer_window_largest = value;
+
+		actions->peer_window = value;
+		actions->peer_window_set = true;
+	}
+
+	return error;
+
+}
+
+// a new window of the streams of the client changes the one of each stream that is open: the largest value of the
+// frame also has to fit in it
+static Http2Error http2_connection_set_peer_window (Http2Connection *connection, const Http2Actions *actions) {
+
+	Http2Error error = HTTP2_ERROR_NO_ERROR;
+
+	const u32 previous = connection->peer_initial_window_size;
 
 	const unsigned int size = connection->settings.max_concurrent_streams;
 	for (unsigned int index = 0; (error == HTTP2_ERROR_NO_ERROR) && (index < size); index++) {
 		Http2Stream *stream = connection->streams[index];
 
-		if (stream) error = http2_window_adjust (&stream->send_window, connection->peer_initial_window_size, value);
+		if (stream) {
+			i64 largest = stream->send_window;
+			error = http2_window_adjust (&largest, previous, actions->peer_window_largest);
+
+			if (error == HTTP2_ERROR_NO_ERROR) {
+				error = http2_window_adjust (&stream->send_window, previous, actions->peer_window);
+			}
+		}
 	}
 
-	if (error == HTTP2_ERROR_NO_ERROR) connection->peer_initial_window_size = value;
+	if (error == HTTP2_ERROR_NO_ERROR) connection->peer_initial_window_size = actions->peer_window;
 
 	return error;
 
@@ -2356,7 +2445,7 @@ static Http2Error http2_connection_setting (
 			break;
 
 		case HTTP2_SETTING_INITIAL_WINDOW_SIZE:
-			error = http2_connection_set_peer_window (connection, value);
+			error = http2_actions_peer_window (actions, value);
 			break;
 
 		case HTTP2_SETTING_MAX_FRAME_SIZE:
@@ -2412,6 +2501,10 @@ static void http2_connection_on_settings (
 		http2_frame_setting_read (payload, index, &setting, &value);
 
 		actions->error = http2_connection_setting (connection, setting, value, actions);
+	}
+
+	if ((actions->error == HTTP2_ERROR_NO_ERROR) && actions->peer_window_set) {
+		actions->error = http2_connection_set_peer_window (connection, actions);
 	}
 
 	actions->acknowledge_settings = (actions->error == HTTP2_ERROR_NO_ERROR);
@@ -3552,6 +3645,7 @@ static u32 http2_tunnel_window_take (Http2Stream *stream, const size_t length, i
 
 		size_t fits = (length < (size_t) window) ? length : (size_t) window;
 		if (fits > max_size) fits = max_size;
+		if (fits > HTTP2_DATA_MAX_SIZE) fits = HTTP2_DATA_MAX_SIZE;
 
 		taken = (u32) fits;
 		stream->send_window -= (i64) taken;
@@ -4021,11 +4115,135 @@ static void http2_stream_memory_release (Http2Stream *stream) {
 
 }
 
-// the request of the stream is handled by its receive, that the thread of the connection filled:
-// what follows its head is what a thread of HTTP/1.1 does after the headers of a request
-void http2_stream_handle (Http2Stream *stream) {
+// what a thread does with a request after it authenticated it
+typedef enum Http2Authorized {
+
+	// it goes on with the request, that is complete
+	HTTP2_AUTHORIZED_COMPLETE	= 0,
+	// the rest of the body has to arrive: the stream is not of the thread anymore
+	HTTP2_AUTHORIZED_WAITS		= 1,
+	// what arrived of the body is over its limit
+	HTTP2_AUTHORIZED_LARGE		= 2,
+	// there is no memory for the body
+	HTTP2_AUTHORIZED_MEMORY		= 3,
+	// the request was rejected or its client left
+	HTTP2_AUTHORIZED_ENDED		= 4
+
+} Http2Authorized;
+
+// the request waits for its body like the ones that are not authenticated, and the job that authenticated it ends
+// called with the mutex of the connection
+static void http2_stream_authorized_wait (Http2Stream *stream) {
+
+	Http2Connection *connection = stream->connection;
+
+	stream->dispatched = false;
+
+	if (!stream->waiting) {
+		stream->waiting = true;
+		connection->n_waiting += 1;
+	}
+
+	// its client has the window of what waited
+	http2_stream_window_received (stream, 0);
+
+	http2_stream_stopped (stream);
+	http2_stream_release (stream);
+
+}
+
+// the body that arrived while the request was authenticated is given to its receive
+static Http2Authorized http2_stream_authorized (Http2Stream *stream, const bool authorized) {
+
+	Http2Connection *connection = stream->connection;
+	HttpReceive *receive = stream->receive;
+
+	Http2Authorized result = HTTP2_AUTHORIZED_COMPLETE;
+
+	(void) pthread_mutex_lock (&connection->mutex);
+
+	Http2RequestBuffer body = stream->body;
+	(void) memset (&stream->body, 0, sizeof (Http2RequestBuffer));
+	http2_stream_body_unkeep (stream);
+
+	stream->authorizing = false;
+	stream->authorized = true;
+
+	if (!authorized || !stream->in_table) result = HTTP2_AUTHORIZED_ENDED;
+
+	else if (body.used && (http_receive_body_count (receive, body.used) != HTTP_RECEIVE_VERDICT_NONE)) {
+		result = HTTP2_AUTHORIZED_LARGE;
+	}
+
+	else if (!http2_stream_body_keep (stream, (const u8 *) body.bytes, body.used)) result = HTTP2_AUTHORIZED_MEMORY;
+
+	else if (!stream->authorizing_ended) result = HTTP2_AUTHORIZED_WAITS;
+
+	if (result == HTTP2_AUTHORIZED_WAITS) http2_stream_authorized_wait (stream);
+
+	else {
+		http2_stream_given (stream);
+
+		connection->kept_complete += stream->kept;
+
+		// what its client still sends is not wanted
+		if (result != HTTP2_AUTHORIZED_COMPLETE) {
+			stream->discards = true;
+
+			if (stream->in_table) http2_stream_window_received (stream, 0);
+		}
+	}
+
+	http2_connection_windows_resume (connection);
+	const bool due = connection->windows_due;
+
+	(void) pthread_mutex_unlock (&connection->mutex);
+
+	free (body.bytes);
+
+	if (due) connection->transport->windows (connection);
+
+	return result;
+
+}
+
+// a request with a body is authenticated before it arrives
+// returns HTTP2_AUTHORIZED_COMPLETE when its handler can have it
+static Http2Authorized http2_stream_authorize (Http2Stream *stream) {
 
 	HttpReceive *http_receive = stream->receive;
+
+	Http2Authorized result = HTTP2_AUTHORIZED_COMPLETE;
+
+	// it was already authenticated by the job that had it before its body
+	if (stream->authorized) result = HTTP2_AUTHORIZED_COMPLETE;
+
+	else {
+		const bool authorizing = stream->authorizing;
+		const bool authorized = !http_receive_headers_authorize (http_receive);
+
+		if (authorizing) result = http2_stream_authorized (stream, authorized);
+
+		else if (!authorized) result = HTTP2_AUTHORIZED_ENDED;
+	}
+
+	if (result == HTTP2_AUTHORIZED_LARGE) (void) http_receive_head_reject (http_receive, HTTP_RECEIVE_VERDICT_TOO_LARGE);
+
+	else if (result == HTTP2_AUTHORIZED_MEMORY) stream->connection->transport->reset (stream, HTTP2_ERROR_INTERNAL_ERROR);
+
+	return result;
+
+}
+
+// the request of the stream is handled by its receive, that the thread of the connection filled:
+// what follows its head is what a thread of HTTP/1.1 does after the headers of a request
+bool http2_stream_handle (Http2Stream *stream) {
+
+	HttpReceive *http_receive = stream->receive;
+
+	Http2Authorized authorized = HTTP2_AUTHORIZED_ENDED;
+
+	http_receive_log_enter (http_receive);
 
 	// the response of an extended CONNECT opens its WebSocket over the stream, before the receive takes its handshake
 	bool opened = false;
@@ -4037,7 +4255,15 @@ void http2_stream_handle (Http2Stream *stream) {
 	}
 
 	// its authentication and what follows it can wait or run methods of the application
-	else if (!http_receive_headers_authorize (http_receive) && http2_stream_parts_parse (stream, http_receive)) {
+	else authorized = http2_stream_authorize (stream);
+
+	if (authorized == HTTP2_AUTHORIZED_WAITS) {
+		cerver_log_context_leave ();
+
+		return true;
+	}
+
+	if ((authorized == HTTP2_AUTHORIZED_COMPLETE) && http2_stream_parts_parse (stream, http_receive)) {
 		// the stream of the request ended: its trailers are all there, and they live as long as the stream; the
 		// ones of a body that is read by pieces are given with its end, by the thread of the connection
 		if (!stream->streaming && stream->has_trailers) http_receive->request->trailers = &stream->trailers;
@@ -4057,6 +4283,8 @@ void http2_stream_handle (Http2Stream *stream) {
 
 	http_access_request (http_receive);
 
+	cerver_log_context_leave ();
+
 	// the thread of the connection does not use the receive after it dispatched its request:
 	// it is deleted here, without the mutex of the connection
 	stream->receive = NULL;
@@ -4065,22 +4293,43 @@ void http2_stream_handle (Http2Stream *stream) {
 	http2_stream_memory_release (stream);
 
 	// the stream of a WebSocket goes on after its request
-	if (tunneled) return;
+	if (!tunneled) {
+		if (opened) http2_stream_tunnel_failed (stream);
 
-	if (opened) http2_stream_tunnel_failed (stream);
+		else http2_stream_finish (stream);
+	}
 
-	else http2_stream_finish (stream);
+	return false;
+
+}
+
+// a request that waits for its body has no job: the connection can end without it
+static void http2_connection_job_end (Http2Connection *connection) {
+
+	http2_connection_pump (connection);
+
+	(void) pthread_mutex_lock (&connection->mutex);
+
+	connection->n_jobs -= 1;
+	http2_connection_idle_check (connection);
+
+	(void) pthread_cond_broadcast (&connection->condition);
+
+	(void) pthread_mutex_unlock (&connection->mutex);
 
 }
 
 static void http2_stream_work (void *stream_ptr) {
 
 	Http2Stream *stream = (Http2Stream *) stream_ptr;
+	Http2Connection *connection = stream->connection;
 
 	// a stream that was reset while it waited in the queue has no one to answer
-	if (!http2_stream_is_cancelled (stream)) http2_stream_handle (stream);
+	const bool waits = !http2_stream_is_cancelled (stream) && http2_stream_handle (stream);
 
-	http2_stream_job_end (stream);
+	if (waits) http2_connection_job_end (connection);
+
+	else http2_stream_job_end (stream);
 
 }
 
@@ -4481,6 +4730,21 @@ static void http2_connection_refuse_receiving (Http2Connection *connection) {
 
 }
 
+// a thread authenticates a request of the connection, and its body can still have to arrive
+// called with the mutex of the connection
+bool http2_connection_is_authorizing (const Http2Connection *connection) {
+
+	bool authorizing = false;
+
+	const unsigned int size = connection->settings.max_concurrent_streams;
+	for (unsigned int index = 0; !authorizing && (index < size); index++) {
+		authorizing = connection->streams[index] && connection->streams[index]->authorizing;
+	}
+
+	return authorizing;
+
+}
+
 // a request of the connection still has to arrive
 // called with the mutex of the connection
 static bool http2_connection_is_receiving (const Http2Connection *connection) {
@@ -4492,7 +4756,7 @@ static bool http2_connection_is_receiving (const Http2Connection *connection) {
 		receiving = connection->streams[index] && !connection->streams[index]->dispatched;
 	}
 
-	return receiving;
+	return receiving || http2_connection_is_authorizing (connection);
 
 }
 

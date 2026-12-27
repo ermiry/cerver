@@ -22,6 +22,7 @@
 #include "cerver/client/internal.h"
 #include "cerver/connection/connection.h"
 #include "cerver/connection/data.h"
+#include "cerver/connection/end.h"
 #include "cerver/connection/registry.h"
 #include "cerver/core/cerver.h"
 #include "cerver/core/end.h"
@@ -110,6 +111,7 @@ Packet *udp_datagram_packet_create (
 	Packet *packet = packet_create_with_data ((size_t) header->packet_size - PACKET_HEADER_SIZE);
 	if (packet) {
 		(void) memcpy (&packet->header, header, sizeof (PacketHeader));
+		packet->version = header->version;
 		packet->packet_type = header->packet_type;
 		packet->req_type = header->request_type;
 		packet->packet_size = (size_t) header->packet_size;
@@ -166,9 +168,15 @@ static void udp_client_release (Cerver *cerver, Client *client, Connection *conn
 	(void) pthread_mutex_lock (&cerver->udp->lock);
 
 	// the connections of the peers have the same fd, so they are compared by their pointers
+	(void) pthread_mutex_lock (client->connections->mutex);
 	(void) dlist_remove (client->connections, connection, client_connection_same);
 
-	const bool last = !dlist_size (client->connections);
+	// a packet can have the connection for longer than the lobby
+	connection->lobby = NULL;
+
+	const bool last = dlist_is_empty (client->connections) && client_take_end (client);
+	(void) pthread_mutex_unlock (client->connections->mutex);
+
 	if (last) udp_session_remove (cerver, client);
 
 	(void) pthread_mutex_unlock (&cerver->udp->lock);
@@ -177,7 +185,6 @@ static void udp_client_release (Cerver *cerver, Client *client, Connection *conn
 	// without its session id no other peer finds it
 	if (last) {
 		// the application could have joined it to a lobby, whose actions run without the lock
-		client_set_dropped (client);
 		game_client_end (cerver, client);
 
 		CERVER_STATS_SUBTRACT (cerver->stats->current_n_connected_clients, 1);
@@ -405,6 +412,10 @@ static void udp_peer_remove (
 		if ((event != CERVER_EVENT_NONE) && peer->client) {
 			cerver_event_trigger (event, cerver, peer->client, peer->connection);
 		}
+
+		// before the queue is cleared: its packets have the peer, and a later one is deleted by the one that pushes it
+		__atomic_store_n (&peer->connection->ended, true, __ATOMIC_SEQ_CST);
+		connection_stop_send (peer->connection);
 
 		udp_peer_release (peer);
 	}
@@ -1100,8 +1111,9 @@ static void udp_authenticated_datagram (
 		udp_auth_success_send (cerver, peer);
 	}
 
+	// any one can send it from a forged address, so the peer does not answer for it
 	else {
-		udp_peer_bad (cerver, peer);
+		udp_datagram_dropped (cerver);
 	}
 
 }

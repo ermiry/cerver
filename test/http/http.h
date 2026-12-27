@@ -78,6 +78,12 @@ extern void http_tests_remote (void);
 
 extern void http_tests_limiter (void);
 
+extern void http_tests_log (void);
+
+extern void http_tests_metric (void);
+
+extern void http_tests_files (void);
+
 extern void http_tests_listeners (void);
 
 extern void http_tests_features (void);

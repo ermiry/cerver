@@ -168,8 +168,8 @@ CERVER_EXPORT void http_cerver_set_ready_route (
  * @brief Returns whether an HTTP cerver can take a request: what its ready route answers.
  *
  * @param[in] http_cerver the HttpCerver
- * @return false for a NULL cerver, a cerver that is stopping, or one with a pool that has no place for a request or
- * that has requests that wait for one
+ * @return false for a NULL cerver, a cerver that has not started or that is stopping, or one with a pool that has no
+ * place for a request or that has requests that wait for one
  * @since 2.1b-17
  */
 CERVER_EXPORT bool http_cerver_is_ready (const HttpCerver *http_cerver);

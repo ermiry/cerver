@@ -1477,16 +1477,39 @@ static void http2_loop_job_done (Http2Stream *stream) {
 
 }
 
+// the request was only authenticated: the rest of it still has the time that is left since it started
+static void http2_loop_job_waits (Http2Connection *connection, const double started) {
+
+	(void) pthread_mutex_lock (&connection->mutex);
+
+	if (http2_loop_request_time (connection) > 0) {
+		http2_loop_deadline_add (connection, started + http2_loop_request_time (connection));
+	}
+
+	connection->n_jobs -= 1;
+
+	http2_loop_request (connection, HTTP2_LOOP_REQUEST_JOB);
+
+	(void) pthread_mutex_unlock (&connection->mutex);
+
+}
+
 static void http2_loop_job (void *stream_ptr) {
 
 	Http2Stream *stream = (Http2Stream *) stream_ptr;
 
-	event_loop_space (stream->connection->loop, stream->lane);
+	Http2Connection *connection = stream->connection;
+
+	const double started = stream->started;
+
+	event_loop_space (connection->loop, stream->lane);
 
 	// a stream that was reset while it waited has no one to answer
-	if (!http2_stream_is_cancelled (stream)) http2_stream_handle (stream);
+	const bool waits = !http2_stream_is_cancelled (stream) && http2_stream_handle (stream);
 
-	http2_loop_job_done (stream);
+	if (waits) http2_loop_job_waits (connection, started);
+
+	else http2_loop_job_done (stream);
 
 }
 
@@ -1624,6 +1647,7 @@ static unsigned int http2_loop_submit (Http2Stream *stream) {
 	if (!dispatcher->is_full (dispatcher)) {
 		(void) pthread_mutex_lock (&stream->connection->mutex);
 		stream->references += 1;
+		const bool authorized = stream->authorized;
 		(void) pthread_mutex_unlock (&stream->connection->mutex);
 
 		Http2Connection *connection = stream->connection;
@@ -1631,7 +1655,8 @@ static unsigned int http2_loop_submit (Http2Stream *stream) {
 		retval = dispatcher->submit_work (dispatcher, http2_loop_job, http2_loop_job_dropped, stream);
 
 		(void) pthread_mutex_lock (&connection->mutex);
-		if (!retval) http2_stream_given (stream);
+		// a request that was authenticated meanwhile waits again, for its body
+		if (!retval && (stream->authorized == authorized)) http2_stream_given (stream);
 		http2_stream_release (stream);
 		(void) pthread_mutex_unlock (&connection->mutex);
 	}
@@ -1825,7 +1850,7 @@ static bool http2_loop_is_idle (Http2Connection *connection) {
 
 }
 
-// a request that no thread has: the pools of a cerver that stops wait for it
+// a request that no thread has, or that is only authenticated: the pools of a cerver that stops wait for it
 static bool http2_connection_is_busy (Http2Connection *connection) {
 
 	(void) pthread_mutex_lock (&connection->mutex);
@@ -1833,7 +1858,8 @@ static bool http2_connection_is_busy (Http2Connection *connection) {
 	// the client of a connection of a loop that stops can still open streams, until its last GOAWAY
 	const bool takes = !connection->closing
 		&& (connection->block_expected || __atomic_load_n (&connection->loop->stopping, __ATOMIC_ACQUIRE));
-	const bool busy = connection->n_waiting || takes;
+	const bool busy = connection->n_waiting || takes
+		|| (connection->closing && http2_connection_is_authorizing (connection));
 
 	(void) pthread_mutex_unlock (&connection->mutex);
 

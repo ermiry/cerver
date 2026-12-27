@@ -1235,6 +1235,13 @@ static void http_connection_rejected (HttpConnection *connection) {
 		http_connection_end (connection);
 	}
 
+	// its authentication started a response that was cut
+	else if (connection->receive.reset_connection) {
+		http_receive_connection_cut (connection->peer->socket);
+
+		http_connection_end (connection);
+	}
+
 	else {
 		http_connection_settle (connection, HTTP_CONNECTION_NEXT_LINGER);
 	}

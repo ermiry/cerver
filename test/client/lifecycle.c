@@ -38,6 +38,7 @@
 #define LIFECYCLE_NANOSECONDS				1000000000L
 
 #define LIFECYCLE_TEARDOWN_MAX_SECONDS		2
+#define LIFECYCLE_RACE_ROUNDS				64
 
 #define LIFECYCLE_UPDATE_TIMEOUT			1
 
@@ -597,6 +598,197 @@ static void test_lifecycle_teardown (void) {
 
 }
 
+// client_delete () of a client whose connections were started ends them, without waiting for a thread that waits for it
+static void test_lifecycle_delete (void) {
+
+	LifecycleServer *server = lifecycle_server_start (LIFECYCLE_BEHAVIOR_HOLD);
+
+	for (unsigned int i = 0; i < LIFECYCLE_REPEATS; i++) {
+		Client *client = lifecycle_client_create ();
+
+		(void) lifecycle_connect (client, server);
+		(void) lifecycle_connect (client, server);
+
+		const double start = lifecycle_now ();
+		client_delete (client);
+		test_check ((lifecycle_now () - start) < LIFECYCLE_TEARDOWN_MAX_SECONDS, "client_delete () took too long");
+	}
+
+	lifecycle_server_stop (server);
+
+}
+
+static unsigned int lifecycle_released = 0;
+
+static void lifecycle_data_delete (void *data) {
+
+	(void) data;
+
+	test_counter_add (&lifecycle_released);
+
+}
+
+static Client *lifecycle_released_create (void) {
+
+	__atomic_store_n (&lifecycle_released, 0, __ATOMIC_SEQ_CST);
+
+	Client *client = lifecycle_client_create ();
+	client_set_data (client, &lifecycle_released, lifecycle_data_delete);
+
+	return client;
+
+}
+
+static void lifecycle_released_expect (void) {
+
+	test_check_unsigned_eq (
+		test_wait_counter (&lifecycle_released, 1, TEST_WAIT_SECONDS), 1, "the client was not released"
+	);
+
+}
+
+// client_delete () does not wait for the thread of a connection that was taken out: the client is released after it
+static void test_lifecycle_delete_removed (void) {
+
+	LifecycleServer *server = lifecycle_server_start (LIFECYCLE_BEHAVIOR_HOLD);
+
+	Client *client = lifecycle_released_create ();
+	Connection *removed = lifecycle_connect (client, server);
+	(void) lifecycle_connect (client, server);
+
+	test_check_unsigned_eq (client_connection_remove (client, removed), 0, NULL);
+
+	const double start = lifecycle_now ();
+	client_delete (client);
+	test_check ((lifecycle_now () - start) < LIFECYCLE_TEARDOWN_MAX_SECONDS, "client_delete () took too long");
+	test_check_unsigned_eq (__atomic_load_n (&lifecycle_released, __ATOMIC_SEQ_CST), 0, NULL);
+
+	connection_delete (removed);
+	lifecycle_released_expect ();
+
+	lifecycle_server_stop (server);
+
+}
+
+static void *lifecycle_connection_delete (void *connection) {
+
+	connection_delete ((Connection *) connection);
+
+	return NULL;
+
+}
+
+// client_delete () while the thread of a connection that was taken out ends
+static void test_lifecycle_delete_race (void) {
+
+	LifecycleServer *server = lifecycle_server_start (LIFECYCLE_BEHAVIOR_HOLD);
+
+	for (unsigned int i = 0; i < LIFECYCLE_RACE_ROUNDS; i++) {
+		Client *client = lifecycle_released_create ();
+		Connection *removed = lifecycle_connect (client, server);
+		(void) lifecycle_connect (client, server);
+
+		test_check_unsigned_eq (client_connection_remove (client, removed), 0, NULL);
+
+		pthread_t thread;
+		test_check_int_eq (pthread_create (&thread, NULL, lifecycle_connection_delete, removed), 0, NULL);
+
+		client_delete (client);
+
+		test_check_int_eq (pthread_join (thread, NULL), 0, NULL);
+		lifecycle_released_expect ();
+	}
+
+	lifecycle_server_stop (server);
+
+}
+
+static bool lifecycle_delete_removes = false;
+
+// the handler runs in the update thread of the connection
+static void lifecycle_delete_handler (void *packet_ptr) {
+
+	const Packet *packet = (const Packet *) packet_ptr;
+
+	if (lifecycle_delete_removes) {
+		test_check_unsigned_eq (client_connection_remove (packet->client, packet->connection), 0, NULL);
+		connection_delete (packet->connection);
+	}
+
+	client_delete (packet->client);
+
+}
+
+// client_delete () in the thread of a connection of the client, also when the connection was taken out before
+static void test_lifecycle_delete_own (void) {
+
+	LifecycleServer *server = lifecycle_server_start (LIFECYCLE_BEHAVIOR_SPLIT);
+
+	for (unsigned int i = 0; i < 2; i++) {
+		lifecycle_delete_removes = (i == 1);
+
+		Client *client = lifecycle_released_create ();
+		client_set_max_received_packet_size (client, LIFECYCLE_SPLIT_MAX_PACKET_SIZE);
+
+		Handler *app_handler = handler_create (lifecycle_delete_handler);
+		handler_set_direct_handle (app_handler, true);
+		client_set_app_handlers (client, app_handler, NULL);
+
+		Connection *connection = lifecycle_connection_create (client, server->port);
+		test_check_unsigned_eq (client_connect_and_start (client, connection), 0, NULL);
+
+		lifecycle_released_expect ();
+	}
+
+	lifecycle_server_stop (server);
+
+}
+
+static unsigned int lifecycle_held = 0;
+static unsigned int lifecycle_held_gate = 0;
+
+// the thread of the connection has the packet until the client was deleted
+static void lifecycle_held_handler (void *packet_ptr) {
+
+	(void) packet_ptr;
+
+	test_counter_add (&lifecycle_held);
+	(void) test_wait_counter (&lifecycle_held_gate, 1, TEST_WAIT_SECONDS);
+
+}
+
+// client_delete () while the handler of the client has a packet of a connection that was taken out
+static void test_lifecycle_delete_held (void) {
+
+	LifecycleServer *server = lifecycle_server_start (LIFECYCLE_BEHAVIOR_SPLIT);
+
+	__atomic_store_n (&lifecycle_held, 0, __ATOMIC_SEQ_CST);
+	__atomic_store_n (&lifecycle_held_gate, 0, __ATOMIC_SEQ_CST);
+
+	Client *client = lifecycle_released_create ();
+	client_set_max_received_packet_size (client, LIFECYCLE_SPLIT_MAX_PACKET_SIZE);
+
+	Handler *app_handler = handler_create (lifecycle_held_handler);
+	handler_set_direct_handle (app_handler, true);
+	client_set_app_handlers (client, app_handler, NULL);
+
+	Connection *removed = lifecycle_connection_create (client, server->port);
+	test_check_unsigned_eq (client_connect_and_start (client, removed), 0, NULL);
+	test_check_unsigned_eq (test_wait_counter (&lifecycle_held, 1, TEST_WAIT_SECONDS), 1, NULL);
+
+	test_check_unsigned_eq (client_connection_remove (client, removed), 0, NULL);
+	client_delete (client);
+	test_check_unsigned_eq (__atomic_load_n (&lifecycle_released, __ATOMIC_SEQ_CST), 0, NULL);
+
+	test_counter_add (&lifecycle_held_gate);
+
+	connection_delete (removed);
+	lifecycle_released_expect ();
+
+	lifecycle_server_stop (server);
+
+}
+
 // client_connect_async () connects in its own thread and triggers CONNECTED once
 static void test_lifecycle_connect_async (void) {
 
@@ -1133,6 +1325,11 @@ int main (int argc, char **argv) {
 	test_lifecycle_many_connections ();
 	test_lifecycle_disconnect ();
 	test_lifecycle_teardown ();
+	test_lifecycle_delete ();
+	test_lifecycle_delete_removed ();
+	test_lifecycle_delete_race ();
+	test_lifecycle_delete_own ();
+	test_lifecycle_delete_held ();
 	test_lifecycle_connect_async ();
 	test_lifecycle_connect_async_failed ();
 	test_lifecycle_connect_async_teardown ();

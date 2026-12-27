@@ -14,6 +14,7 @@
 #include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <sys/time.h>
 
 #include <openssl/err.h>
@@ -32,6 +33,7 @@
 #include <cerver/http/http2/http2.h>
 #include <cerver/http/requests/request.h>
 #include <cerver/http/responses/response.h>
+#include <cerver/http/responses/stream.h>
 #include <cerver/http/routes/tree.h>
 #include <cerver/http/websockets/settings.h>
 #include <cerver/http/websockets/websocket.h>
@@ -289,6 +291,36 @@ static void server_held_handler (const HttpReceive *receive, const HttpRequest *
 
 }
 
+// the socket can not be reset, like one with the TLS of the kernel
+static bool server_reset_fails = false;
+
+// the one of the library too
+int connect (int fd, const struct sockaddr *address, socklen_t length) {
+
+	if ((address->sa_family == AF_UNSPEC) && __atomic_load_n (&server_reset_fails, __ATOMIC_SEQ_CST)) {
+		errno = EBUSY;
+		return -1;
+	}
+
+	return (int) syscall (SYS_connect, fd, address, length);
+
+}
+
+static void server_cut_handler (const HttpReceive *receive, const HttpRequest *request) {
+
+	(void) request;
+
+	HttpResponse *response = http_response_get ();
+	http_response_set_status (response, HTTP_STATUS_OK);
+
+	test_check_unsigned_eq (http_response_stream_begin (receive, response), 0, NULL);
+	(void) http_response_stream_write (receive, "first", strlen ("first"));
+	test_check_unsigned_eq (http_response_stream_abort (receive), 0, NULL);
+
+	http_response_return (response);
+
+}
+
 static void server_socket_message (
 	HttpWebSocket *web_socket, HttpWebSocketOpcode type, const void *data, size_t size
 ) {
@@ -303,6 +335,7 @@ static void server_routes (HttpCerver *http_cerver) {
 	(void) http_group_get (root, "hello", server_hello);
 	(void) http_group_get (root, "tracked", server_tracked_handler);
 	(void) http_group_get (root, "held", server_held_handler);
+	(void) http_group_get (root, "cut", server_cut_handler);
 	(void) http_group_post (root, "echo", server_echo);
 	(void) http_group_get (root, "name", server_name);
 	(void) http_group_get (root, "certificate", server_certificate);
@@ -1363,6 +1396,37 @@ static void test_server_close_notify (const TestCertificates *certificates) {
 	raw_tls_close (raw);
 
 	server_stop (server);
+
+}
+
+// a stream that was cut never ends with a close_notify, that would be the end of its body
+static void test_server_cut (const TestCertificates *certificates, const bool reset_fails) {
+
+	__atomic_store_n (&server_reset_fails, reset_fails, __ATOMIC_SEQ_CST);
+
+	TlsServer *server = server_start (server_settings (certificates));
+
+	RawTlsOptions options = server_options (certificates);
+	RawTls *raw = raw_tls_connect (server->port, &options);
+	test_check_true (raw->connected);
+
+	static const char *request = "GET /cut HTTP/1.0\r\n\r\n";
+	test_check_int_eq (SSL_write (raw->ssl, request, (int) strlen (request)), (int) strlen (request), NULL);
+
+	char byte = 0;
+	size_t read = 0;
+	int result = 0;
+	do {
+		result = SSL_read_ex (raw->ssl, &byte, 1, &read);
+	} while (result == 1);
+	test_check (SSL_get_error (raw->ssl, result) != SSL_ERROR_ZERO_RETURN, "the stream that was cut ended with a close_notify");
+	ERR_clear_error ();
+
+	raw_tls_close (raw);
+
+	server_stop (server);
+
+	__atomic_store_n (&server_reset_fails, false, __ATOMIC_SEQ_CST);
 
 }
 
@@ -2673,6 +2737,8 @@ static void server_tests (const TestCertificates *certificates) {
 	test_server_pieces (certificates);
 	test_server_pieces_record (certificates);
 	test_server_close_notify (certificates);
+	test_server_cut (certificates, false);
+	test_server_cut (certificates, true);
 	test_server_handshake_timeout (certificates);
 	test_server_burst (certificates);
 	test_server_handshake_waits (certificates);

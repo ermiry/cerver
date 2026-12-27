@@ -80,6 +80,7 @@
 #include "cerver/tls/internal.h"
 
 #include "cerver/utils/base64.h"
+#include "cerver/utils/internal.h"
 #include "cerver/utils/log.h"
 #include "cerver/utils/utils.h"
 
@@ -1766,8 +1767,7 @@ static int http_receive_handle_expect_continue (HttpReceive *http_receive) {
 
 	int retval = 0;
 
-	// the request of a stream of HTTP/2 arrived whole, and its client does not wait for anything,
-	// unless its handler reads its body by pieces: then it was given to it with its head
+	// a request of HTTP/2 only gets it when its handler reads its body by pieces
 	const bool arrived = http_receive->http2 && !http_receive->body_streaming;
 
 	const String *expect = arrived ? NULL : http_receive->request->headers[HTTP_HEADER_EXPECT];
@@ -1858,6 +1858,14 @@ static int http_receive_handle_body_discard (
 
 }
 
+void http_receive_log_enter (const HttpReceive *http_receive) {
+
+	const HttpRequest *request = http_receive->request;
+
+	cerver_log_context_enter (request ? request->id : NULL, request ? request->trace_id : NULL);
+
+}
+
 // the request's id and the client's address,
 // they are resolved with the headers, so the rejected requests also have them
 static void http_receive_identify (HttpReceive *http_receive) {
@@ -1866,6 +1874,9 @@ static void http_receive_identify (HttpReceive *http_receive) {
 	HttpRequest *request = http_receive->request;
 
 	if (http_cerver->request_id) http_request_resolve_id (request);
+	if (http_cerver->trace_context) http_request_resolve_trace_id (request);
+
+	cerver_log_context_set (request->id, request->trace_id);
 
 	http_proxy_resolve_client_ip (
 		http_cerver,
@@ -1901,7 +1912,7 @@ static bool http_receive_handle_static_authenticate (
 // the first part of the complete headers, only CPU: the request's id and its client,
 // the route that answers it and the limit of its body; it sends nothing
 // returns what rejects the request
-HttpReceiveVerdict http_receive_head_select (HttpReceive *http_receive) {
+static HttpReceiveVerdict http_receive_head_verdict (HttpReceive *http_receive) {
 
 	HttpCerver *http_cerver = http_receive->http_cerver;
 	HttpRequest *request = http_receive->request;
@@ -1956,6 +1967,16 @@ HttpReceiveVerdict http_receive_head_select (HttpReceive *http_receive) {
 
 }
 
+HttpReceiveVerdict http_receive_head_select (HttpReceive *http_receive) {
+
+	http_receive_log_enter (http_receive);
+	const HttpReceiveVerdict verdict = http_receive_head_verdict (http_receive);
+	cerver_log_context_leave ();
+
+	return verdict;
+
+}
+
 // the first part of the complete headers of a request that is answered right away
 // returns 0 on success, 1 if the request was rejected
 static int http_receive_headers_select (HttpReceive *http_receive) {
@@ -1981,7 +2002,7 @@ static bool http_receive_headers_authenticate (HttpReceive *http_receive, const 
 
 }
 
-int http_receive_headers_authorized (HttpReceive *http_receive) {
+static int http_receive_headers_authorized_handle (HttpReceive *http_receive) {
 
 	// a request that will be authenticated with its body has no place yet
 	if (!http_receive->endpoint->resolved.authentication_with_body && http_receive_limit_concurrent (http_receive)) {
@@ -2001,9 +2022,21 @@ int http_receive_headers_authorized (HttpReceive *http_receive) {
 
 }
 
+int http_receive_headers_authorized (HttpReceive *http_receive) {
+
+	http_receive_log_enter (http_receive);
+	const int result = http_receive_headers_authorized_handle (http_receive);
+	cerver_log_context_leave ();
+
+	return result;
+
+}
+
 int http_receive_remote_rejected (HttpReceive *http_receive) {
 
+	http_receive_log_enter (http_receive);
 	http_receive_handle_select_failed_auth (http_receive);
+	cerver_log_context_leave ();
 
 	return HTTP_RECEIVE_PARSER_STOP;
 
@@ -2014,7 +2047,7 @@ int http_receive_remote_rejected (HttpReceive *http_receive) {
 // it runs in the parser, or in a thread of the pool when the request is of an event loop
 // returns 0 on success, HTTP_RECEIVE_PARSER_STOP if the request was rejected or its client is gone, or when its
 // authentication waits for a remote request in its loop (http_remote_is_waiting ())
-int http_receive_headers_authorize (HttpReceive *http_receive) {
+static int http_receive_headers_authorize_handle (HttpReceive *http_receive) {
 
 	HttpRequest *request = http_receive->request;
 
@@ -2061,6 +2094,27 @@ int http_receive_headers_authorize (HttpReceive *http_receive) {
 
 	// a client that is gone stops the parser, without a response
 	return http_receive_parser_result (http_receive_handle_expect_continue (http_receive));
+
+}
+
+int http_receive_headers_authorize (HttpReceive *http_receive) {
+
+	http_receive_log_enter (http_receive);
+	const int result = http_receive_headers_authorize_handle (http_receive);
+	cerver_log_context_leave ();
+
+	return result;
+
+}
+
+bool http_receive_authorizes_first (const HttpReceive *http_receive) {
+
+	const HttpEndpoint *endpoint = http_receive->endpoint;
+
+	return endpoint && (
+		(endpoint->resolved.client_certificate == HTTP_CLIENT_CERTIFICATE_REQUIRED)
+		|| ((endpoint->resolved.auth_type != HTTP_ROUTE_AUTH_TYPE_NONE) && !endpoint->resolved.authentication_with_body)
+	);
 
 }
 
@@ -2168,6 +2222,8 @@ static int http_receive_handle_headers_completed (llhttp_t *parser) {
 
 }
 
+static const char http_static_path_compressed_extension[] = { ".gz" };
+
 // a file that was found in a static path, and what its request needs to know if a route has its path
 typedef struct HttpReceiveFile {
 
@@ -2246,7 +2302,7 @@ static bool http_receive_file_name_is_route (
 // url and the real one of the file, that is another one with a symbolic link or in a disk that does not distinguish
 // the case of the letters. A request without its file is answered as one of a file that does not exist
 static bool http_receive_file_is_hidden (
-	const HttpReceive *http_receive, const HttpStaticPath *static_path,
+	const HttpReceive *http_receive, const HttpStaticPath *static_path, const char *url,
 	char *real_filename, const size_t real_static_path_len, const struct stat *filestatus
 ) {
 
@@ -2259,7 +2315,7 @@ static bool http_receive_file_is_hidden (
 	char filename[HTTP_CERVER_STATIC_FILE_SIZE] = { 0 };
 	const int written = snprintf (
 		filename, HTTP_CERVER_STATIC_FILE_SIZE,
-		"%s%s", static_path->path->str, http_receive->request->url->str
+		"%s%s", static_path->path->str, url
 	);
 
 	return (written < 0) || (written >= HTTP_CERVER_STATIC_FILE_SIZE)
@@ -2351,6 +2407,25 @@ static bool http_static_path_is_allowed (
 
 }
 
+// only a regular file, and never a hidden one or the one of a route
+static bool http_static_path_has_file (
+	const HttpReceive *http_receive, const HttpStaticPath *static_path, const char *url,
+	char *real_filename, struct stat *filestatus
+) {
+
+	size_t real_static_path_len = 0;
+
+	(void) memset (filestatus, 0, sizeof (struct stat));
+
+	return http_static_path_resolve (static_path, url, real_filename, &real_static_path_len)
+		&& http_static_path_is_allowed (static_path, url, real_filename + real_static_path_len)
+		&& !stat (real_filename, filestatus) && S_ISREG (filestatus->st_mode)
+		&& !http_receive_file_is_hidden (
+			http_receive, static_path, url, real_filename, real_static_path_len, filestatus
+		);
+
+}
+
 // the first static path that has the file of the url, with its real path and its status,
 // only regular files are served, and never a hidden one or the one of a route
 // returns NULL if none has it, or if the url has an empty segment, "." or ".."
@@ -2366,17 +2441,7 @@ static const HttpStaticPath *http_static_path_find (
 
 	for (ListElement *le = dlist_start (http_receive->http_cerver->static_paths); le && !found; le = le->next) {
 		const HttpStaticPath *static_path = (const HttpStaticPath *) le->data;
-		size_t real_static_path_len = 0;
-
-		(void) memset (filestatus, 0, sizeof (struct stat));
-		if (
-			http_static_path_resolve (static_path, url, real_filename, &real_static_path_len)
-			&& http_static_path_is_allowed (static_path, url, real_filename + real_static_path_len)
-			&& !stat (real_filename, filestatus) && S_ISREG (filestatus->st_mode)
-			&& !http_receive_file_is_hidden (http_receive, static_path, real_filename, real_static_path_len, filestatus)
-		) {
-			found = static_path;
-		}
+		if (http_static_path_has_file (http_receive, static_path, url, real_filename, filestatus)) found = static_path;
 	}
 
 	return found;
@@ -2435,6 +2500,80 @@ static bool http_receive_handle_static_authenticate (
 
 static void http_receive_handle_dispatch (HttpReceive *http_receive);
 
+static bool http_static_path_file_is_older (const struct stat *file, const struct stat *original) {
+
+	return (file->st_mtim.tv_sec < original->st_mtim.tv_sec)
+		|| ((file->st_mtim.tv_sec == original->st_mtim.tv_sec) && (file->st_mtim.tv_nsec < original->st_mtim.tv_nsec));
+
+}
+
+// the compressed file of a request that accepts it, in the static path that authenticated the request
+static bool http_static_path_find_compressed (
+	const HttpReceive *http_receive, const HttpStaticPath *static_path,
+	const struct stat *original, char *real_filename
+) {
+
+	const HttpRequest *request = http_receive->request;
+	const String *accept_encoding = request->headers[HTTP_HEADER_ACCEPT_ENCODING];
+
+	bool found = false;
+
+	if (
+		static_path->precompressed && accept_encoding
+		&& http_compression_accepts_gzip (accept_encoding->str, accept_encoding->len)
+	) {
+		char url[HTTP_CERVER_STATIC_FILE_SIZE] = { 0 };
+		struct stat filestatus = CERVER_ZERO_INITIALIZER;
+
+		const int written = snprintf (
+			url, HTTP_CERVER_STATIC_FILE_SIZE, "%s%s", request->url->str, http_static_path_compressed_extension
+		);
+
+		found = (written > 0) && (written < HTTP_CERVER_STATIC_FILE_SIZE)
+			&& http_static_path_has_file (http_receive, static_path, url, real_filename, &filestatus)
+			&& !http_static_path_file_is_older (&filestatus, original);
+	}
+
+	return found;
+
+}
+
+static u8 http_static_path_send_file (
+	const HttpReceive *http_receive, const HttpStaticPath *static_path,
+	const char *real_filename, struct stat *filestatus
+) {
+
+	u8 retval = 1;
+
+	HttpResponseFileOptions options = {
+		real_filename,
+		static_path->cache_control ? static_path->cache_control->str : NULL,
+		false, static_path->precompressed
+	};
+
+	char compressed_filename[PATH_MAX] = { 0 };
+	if (http_static_path_find_compressed (http_receive, static_path, filestatus, compressed_filename)) {
+		struct stat compressed_status = CERVER_ZERO_INITIALIZER;
+
+		options.compressed = true;
+		retval = http_response_send_file_with_options (
+			http_receive, HTTP_STATUS_OK, compressed_filename, &compressed_status, &options
+		);
+
+		options.compressed = false;
+	}
+
+	// a compressed file that can not be opened, or that was just removed, is not an error of its original
+	if (retval && !http_receive->responded) {
+		retval = http_response_send_file_with_options (
+			http_receive, HTTP_STATUS_OK, real_filename, filestatus, &options
+		);
+	}
+
+	return retval;
+
+}
+
 // the request was authenticated in on_headers_complete with its static path,
 // without a file it is answered like any other request to its path
 static void http_receive_handle_serve_file (HttpReceive *http_receive) {
@@ -2442,17 +2581,14 @@ static void http_receive_handle_serve_file (HttpReceive *http_receive) {
 	char real_filename[PATH_MAX] = { 0 };
 	struct stat filestatus = CERVER_ZERO_INITIALIZER;
 
-	const bool found = http_static_path_find (
+	const HttpStaticPath *static_path = http_static_path_find (
 		http_receive, real_filename, &filestatus
-	) != NULL;
+	);
 
-	if (found) {
+	if (static_path) {
 		http_receive->served_file = http_receive->request->url->str;
 
-		const u8 errors = http_response_send_file_internal (
-			http_receive, HTTP_STATUS_OK,
-			real_filename, &filestatus
-		);
+		const u8 errors = http_static_path_send_file (http_receive, static_path, real_filename, &filestatus);
 
 		// nothing was sent, like when the file can not be opened
 		if (errors && !http_receive->responded) (void) http_response_send (server_error, http_receive);
@@ -2796,7 +2932,7 @@ bool http_receive_dispatch_is_inline (const HttpReceive *http_receive) {
 // handles a complete request: a file of the static paths, its endpoint or the catch all handler,
 // and the request that its handler did not answer
 // the request of an event loop that was not authorized with its headers is authorized first
-void http_receive_dispatch (HttpReceive *http_receive) {
+static void http_receive_dispatch_handle (HttpReceive *http_receive) {
 
 	if (http_receive->authorize_pending && http_receive_headers_authorize (http_receive)) return;
 
@@ -2816,6 +2952,14 @@ void http_receive_dispatch (HttpReceive *http_receive) {
 	if (http_receive->response_failed && (http_receive->receive_status != HTTP_RECEIVE_STATUS_REJECTED)) {
 		http_receive->receive_status = HTTP_RECEIVE_STATUS_RESPONSE_FAILED;
 	}
+
+}
+
+void http_receive_dispatch (HttpReceive *http_receive) {
+
+	http_receive_log_enter (http_receive);
+	http_receive_dispatch_handle (http_receive);
+	cerver_log_context_leave ();
 
 }
 
@@ -3010,6 +3154,18 @@ u8 http_receive_connection_reset (const int sock_fd) {
 
 }
 
+void http_receive_connection_cut (Socket *socket) {
+
+	if (http_receive_connection_reset (socket->sock_fd)) {
+		// the close of the socket is a reset, after the end of what was sent
+		const struct linger linger = { 1, 0 };
+		(void) setsockopt (socket->sock_fd, SOL_SOCKET, SO_LINGER, &linger, sizeof (struct linger));
+
+		if (socket->tls) tls_connection_cut (socket->tls);
+	}
+
+}
+
 // closes the connection after its response was sent
 // the data that the client already sent is read first,
 // because a close () with unread data answers with a RST that can destroy the response
@@ -3025,7 +3181,7 @@ void http_receive_close (
 	const int sock_fd = connection->socket->sock_fd;
 
 	if (http_receive->reset_connection && (sock_fd > -1)) {
-		(void) http_receive_connection_reset (sock_fd);
+		http_receive_connection_cut (connection->socket);
 
 		connection_close (connection);
 	}
@@ -3156,9 +3312,11 @@ llhttp_errno_t http_receive_execute (
 		http_receive->stage = HTTP_STAGE_REQUEST_LINE;
 	}
 
+	http_receive_log_enter (http_receive);
 	const llhttp_errno_t parser_errno = llhttp_execute (
 		http_receive_parser (http_receive), buffer, length
 	);
+	cerver_log_context_leave ();
 
 	*n_parsed = http_receive_parsed_bytes (http_receive, parser_errno, buffer, length);
 

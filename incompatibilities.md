@@ -3,6 +3,69 @@
 The changes of each version that can break code, binaries or peers built with the version before it, the newest first.
 Unlike `CHANGELOG.md`, which only has the current version, every entry stays here.
 
+## 2.1b-41 (from 2.1b-40)
+
+**The ABI changes:** `Client`, `Connection`, `HttpCerver`, `HttpRequest` and `HttpStaticPath` have new fields at their end.
+The other fields keep their positions. Code that declares one of them by value, copies it whole or uses its `sizeof` has to
+be compiled again.
+
+- **The entity tag of every file changes once, and it is a strong one.** It was `W/"<size>-<mtime>"` and it is
+  `"<size>-<hash>"`, with its two times in nanoseconds and its inode. A client asks for each file again one time. A
+  change of its permissions or its links also changes it. A file that was modified in the last two seconds has a weak one.
+  Do not compare its text.
+- **The same file has another entity tag in each replica of a service,** because it has another inode there. A client that
+  goes to another replica gets a 200 instead of a 304, and a download starts again instead of being resumed.
+- **A file answers a `Range` with a 206,** or with a 416 when it does not have those bytes. It was a 200 with the whole file.
+  It is so for a `GET` of a static path and for `http_response_send_file ()` with a 200, that also have `Accept-Ranges: bytes`,
+  in HTTP/1.1 and in HTTP/2. More than one range, or an `If-Match` or an `If-Unmodified-Since` that cerver does not check,
+  get the whole file. The videos do not change.
+- **A HTTP cerver that was created without memory for its routes does not start:** `cerver_start ()` returns an error, also
+  `http_cerver_routes_compile ()`. `http_cerver_create ()` still returns it. It is the same for a group, or a route of a
+  group, that could not be added.
+- **`libcerver.so` has a `SONAME`,** `libcerver.so`, without a version. An application that was linked with a path needs the
+  library in the paths of the loader when it is built again.
+- **The client and the connection of a packet can be used until the packet is deleted,** also in a handler that has its own
+  thread and when they ended before the packet was handled. The socket of that connection is closed: nothing is sent to it,
+  and the functions that end the client or the connection, or that add connections to the client, do nothing with them.
+- **The `delete_data` of a client can run in the thread of a handler,** when the last packet of a client that ended is
+  deleted, so after `CERVER_EVENT_CLIENT_DROPPED` or `CERVER_EVENT_CLIENT_DISCONNECTED`. There, it runs without any lock of
+  the cerver. The memory of a client that left is released when the handler of its last packet ends, or when the handler that
+  keeps its packets deletes them.
+- **A packet that goes through the queue of a handler takes a little longer,** because it keeps its client and its
+  connection. The packets of an UDP cerver and the ones of a direct handler do not change.
+- **The packets that are in the queue of a handler when it stops are deleted,** without being handled.
+- **In an UDP cerver, a datagram from the address of an authenticated peer without its token does not count as one of the bad
+  packets of the peer.** It is dropped, and it still counts in the stats of the cerver.
+- **In an UDP cerver, `cerver_set_check_packets ()` and `cerver_set_on_hold_check_packets ()` check the version of each
+  datagram,** like in TCP. Both are off by default.
+- **The library exports new functions:** `cerver_log_set_format ()`, `http_cerver_set_trace_context ()`,
+  `http_request_get_trace_id ()`, `http_cerver_metric_*`, `http_metric_*`, `http_static_path_set_cache_control ()` and
+  `http_static_path_set_precompressed ()`. Also some that are only for cerver: `http_cerver_metrics_append ()`,
+  `http_conditional_range_applies ()`, `http_range_parse ()`, `http_request_resolve_trace_id ()` and
+  `http_request_trace_id_parse ()`.
+- **A files cerver ends the connection of a client that asks to send a file with a header that is missing or not valid.**
+  The client gets the same error as before, `CERVER_ERROR_SEND_FILE`, and then the end of its connection, because the bytes
+  of the file come after its packet. A client that keeps using that connection after the error needs to connect again. A
+  request that comes from a load balancer does not end it, because all the clients of the balancer share it. A cerver
+  without files does not change: it answers with the error, and the connection goes on.
+- **The packets that `connection_send_packet ()` has of a peer of an UDP cerver are deleted when the peer is removed.** No
+  thread sends them.
+- **A request of HTTP/2 is authenticated with its headers, before its body is received,** like in HTTP/1.1. A client that is
+  not authorized gets its answer without sending the body. An authentication handler that reads the body needs
+  `authentication_with_body`. With a limit of concurrent requests, a request takes its place when it is authenticated,
+  so before its body arrives. The time of the authentication is part of the time that the request has to arrive.
+- **A stream that an authentication handler starts and aborts resets the connection of a client of HTTP/1.0,** like the one
+  of any other handler. With TLS, a connection that can not be reset ends without its `close_notify`.
+- **The 503 of a pool that is full only has headers when it answers a `HEAD`.**
+- **The threads of the connections of a client keep it until they end,** also after `client_delete ()`. The `delete_data` of
+  the client can run in the last one of them. `client_teardown ()` does not change: it waits for all of them. A handler
+  that deletes the connection of its packet does not get the packets that arrived with it.
+- **`http_cerver_is_ready ()` returns false for a cerver that has not started.** It returned true.
+- **The thread of a lobby does not receive from a connection until the action of its join returned.** An action that waits
+  for a packet of that connection does not get it.
+- **The DATA frames of a WebSocket over HTTP/2 have at most 64 KB,** like the ones of a response, also for a client that
+  takes larger ones.
+
 ## 2.1b-40 (from 2.1b-39)
 
 The signatures of the functions are the same. **The ABI changes:** `HttpCerver`, `HttpReceive`, `HttpRoute`,

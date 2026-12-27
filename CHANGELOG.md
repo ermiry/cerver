@@ -1,48 +1,62 @@
 ## General
-- Counting the packet handlers of each lobby without a lock
-- Ending all the connections of clients that never connected
-- Comparing the session ids of clients using their own locks
-- Ending the accepted clients when calling client disconnect
-- Removing the right connection of UDP clients with lobbies
-- Ending the UDP peers from their connections in any thread
-- Added a function that sends a packet to every single client
-- Leaving the socket of stopped connections to their thread
-- Using the since of the core in the events & thpool headers
-- Added the new changes of 2.1b-40 to the incompatibilities
+- Writing the binary semaphores again using only its header
+- Setting a SONAME for the shared library without a version
+- Deleting the elements that pools or the log could not keep
+- Added a log format that writes each line as a JSON object
+- Added the changes of the 2.0.4 to the incompatibilities file
+- Keeping the clients until the last packet of them is deleted
+- Holding the connections of the packets that a handler has
+- Ending the send queue at the same time as its connection
+- Ending the clients only once, also the UDP peers & admins
+- A client that already ended does not get more connections
+- A connection that leaves its client forgets its lobby as well
+- Deleting the packets that wait in the handlers that stopped
+- Keeping the client & the connection of the queued packets
+- Checking the version in the header of each UDP datagram
+- Dropping the UDP datagrams without the token of its peer
+- Added the changes of the 2.0.5 to the incompatibilities file
+- Clearing the send queue of an UDP peer that was removed
+- Added the complete licenses of the code of other projects
+- Ending the connections of a file whose header is not valid
+- Keeping each client until all its update threads are finished
+- Forgetting the sockets of connections removed in an event
+- Added the new changes of 2.1b-41 to the incompatibilities
 
 ## HTTP
-- Not serving hidden files of the static paths by default now
-- Added a function that can abort the streams of responses
-- Added the health listener with its own port and own thread
-- Added the limiters for the rates and places of the requests
-- Added the counters of the limiters to the stats and metrics
-- Removing the uploads of all the requests that are rejected
-- Added examples of the limits and for an aborted download
-- Checking the cerver of a routes tree before compiling it all
-- Rejecting the values of headers with a NUL in their formats
-- Rejecting the named headers that only a cerver should set
-- Resetting HTTP/1.0 clients when the send of a stream fails
+- Returning an error when a HTTP cerver has no routes tree
+- Reading the trace id of the traceparent header of requests
+- Logging the requests of the HTTP cervers with JSON lines
+- Added counters, gauges & histograms for the applications
+- Using strong entity tags for the files that are not changing
+- Answering the ranges of files with only the bytes asked for
+- Added the cache & the compressed files of the static path
+- Added the examples of the log, metrics and the static files
+- Authenticating HTTP/2 requests before receiving the body
+- Reporting as not ready a HTTP cerver that has not started
+- Sending the 503 of the full pools without a body to a HEAD
+- Using only the last initial window of each SETTINGS frame
+- Limiting the DATA frames of the WebSockets over HTTP/2
+- Ending without close_notify the TLS streams that were cut
+- Resetting the streams that any authentication handler cut
 
 ## Tests
-- Added the tests of the hidden files that a static path hides
-- Added the tests for the aborted streams & named headers
-- Added the tests of the health listener for every web cerver
-- Added the tests of the limiters and of the rejected uploads
-- Added the tests of session ids and of unused connections
-- Added the tests for UDP peers that end or use the lobbies
-- Added the tests for all the disconnects of accepted clients
-- Added the tests for the packets to every client of a cerver
-- Added the test of connections that other threads stopped
-- Added the tests for lobbies that end connections in events
-- Added the tests of the trailing slash redirects of long paths
-- Added the tests of the invalid headers of all the responses
-- Added the tests of the responses with headers of any size
-- Added the tests of each content type & header of the map
-- Added requests with values to the sweep of failed memory
-- Added the sweeps of four HTTP requests to the faults test
-- Added the sweep of the requests that save files in the disk
-- Added the test of the named headers that only cerver sets
-- Checking the same value that ended each wait of the tests
-- Added the tests for the streams of clients that do not read
-- Fuzzing the lists of headers with all of their operations too
-- Sending larger responses in the tests of nginx disconnects
+- Added the tests for the semaphores with threads that wait
+- Added the tests of the HTTP cervers without a routes tree
+- Added the tests of the lines of the log when they are JSON
+- Added the tests for the requests in the log and for their ids
+- Added the tests of the metrics that the applications create
+- Added the tests of the ranges and of the compressed files
+- Added the ranges and the traceparents to the fuzz targets
+- Added the tests of the logs & the metrics without memory
+- Letting the check of the leaks trace the test of the .gz files
+- Added the tests of the references of clients & connections
+- Added the tests of the forged datagrams & of their version
+- Added the tests of the lobby clients that a handler can end
+- Added the tests for the send queue of the UDP connection
+- Added the tests of the streams whose client does not read
+- Added the tests of clients deleted with an update thread on
+- Added the tests of the HTTP/2 authentication and its body
+- Added the tests of pools which can not take more requests
+- Added the tests of the larger frames & windows of HTTP/2
+- Added the tests of the streams that a handler cut with TLS
+- Added tests of the connections that end in their first event

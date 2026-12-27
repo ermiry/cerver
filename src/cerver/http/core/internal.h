@@ -759,6 +759,16 @@ CERVER_HIDDEN u8 http_receive_connection_reset (const int sock_fd);
 
 /**
  * @internal
+ * @brief Resets the connection of a response that was cut, before it is closed. One that can not be reset, with the TLS of
+ * the kernel, ends without its close_notify.
+ *
+ * @param[in,out] socket the socket of the connection
+ * @since 2.1b-41
+ */
+CERVER_HIDDEN void http_receive_connection_cut (struct _Socket *socket);
+
+/**
+ * @internal
  * @brief The value that a parser callback returns: the parser stops when the request was rejected or its client is
  * gone.
  *
@@ -1468,6 +1478,27 @@ CERVER_HIDDEN int http_receive_headers_authorize (HttpReceive *http_receive);
 
 /**
  * @internal
+ * @brief Whether a request is authenticated before its body arrives: its endpoint needs a client certificate, or an
+ * authentication that does not use the body.
+ *
+ * @param[in] http_receive the receive, after http_receive_head_select ()
+ * @return true when http_receive_headers_authorize () can reject the request without its body
+ * @since 2.1b-41
+ */
+CERVER_HIDDEN bool http_receive_authorizes_first (const HttpReceive *http_receive);
+
+/**
+ * @internal
+ * @brief The thread starts a part of the request, whose ids go in the lines that it logs in JSON.
+ *
+ * It ends with cerver_log_context_leave (), in the same thread.
+ *
+ * @param[in] http_receive the receive
+ */
+CERVER_HIDDEN void http_receive_log_enter (const HttpReceive *http_receive);
+
+/**
+ * @internal
  * @brief What the second part of the complete headers of an endpoint runs after its authentication: the validation
  * of an upgrade, the directory of the uploads and "100 Continue"; the remote authentication continues there.
  *
@@ -1642,6 +1673,15 @@ CERVER_HIDDEN void http_receive_web_socket_pending (
 CERVER_HIDDEN void http_receive_web_socket_upgrade (
 	HttpReceive *http_receive, HttpRequest *request, const HttpEndpoint *endpoint
 );
+
+/**
+ * @internal
+ * @brief Checks if a routes tree has all of its lists: a cerver without memory for one of them does not start.
+ *
+ * @param[in] tree the tree, it can be NULL
+ * @return true if it has them
+ */
+CERVER_HIDDEN bool http_tree_is_complete (const struct _HttpTree *tree);
 
 #ifdef __cplusplus
 }
