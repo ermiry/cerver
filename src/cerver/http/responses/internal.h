@@ -61,6 +61,31 @@ CERVER_HIDDEN u8 http_response_send_file_with_options (
 	const HttpResponseFileOptions *options
 );
 
+/**
+ * @internal
+ * @brief Returns whether the response of a header can have a body: a 1xx, a 204 and a 304 end with their header.
+ *
+ * @param[in] header the compiled header
+ * @param[in] header_len the length of the header
+ * @param[in] status the status of the response, used when the header does not start with one
+ * @return true if it can have a body
+ */
+CERVER_HIDDEN bool http_response_header_has_body (
+	const void *header, const size_t header_len, const http_status status
+);
+
+/**
+ * @internal
+ * @brief Logs that the body of a response is not sent, with the status that the client reads.
+ *
+ * @param[in] header the compiled header
+ * @param[in] header_len the length of the header
+ * @param[in] status the status of the response, used when the header does not start with one
+ */
+CERVER_HIDDEN void http_response_body_ignored (
+	const void *header, const size_t header_len, const http_status status
+);
+
 #ifdef __cplusplus
 }
 #endif

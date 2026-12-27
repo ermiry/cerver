@@ -10,6 +10,7 @@
 #include "cerver/http/core/internal.h"
 #include "cerver/http/headers/header.h"
 #include "cerver/http/parser/http_parser.h"
+#include "cerver/http/responses/internal.h"
 #include "cerver/http/responses/response.h"
 #include "cerver/http/responses/stream.h"
 
@@ -38,9 +39,10 @@ static bool http_stream_is_chunked (const HttpReceive *http_receive) {
 
 }
 
-static bool http_stream_is_head (const HttpReceive *http_receive) {
+// only the header of the response is sent
+static bool http_stream_is_header_only (const HttpReceive *http_receive) {
 
-	return http_receive->head
+	return http_receive->head || http_receive->stream.without_body
 		|| (http_receive->request && (http_receive->request->method == REQUEST_METHOD_HEAD));
 
 }
@@ -66,7 +68,14 @@ u8 http_response_stream_begin (
 			if (!response->header) http_response_compile_header_with_cerver (response, receive->http_cerver);
 
 			if (response->header) {
-				receive->stream.chunked = http_stream_is_chunked (receive);
+				receive->stream.without_body = !http_response_header_has_body (
+					response->header, response->header_len, response->status
+				);
+				if (receive->stream.without_body) {
+					http_response_body_ignored (response->header, response->header_len, response->status);
+				}
+
+				receive->stream.chunked = !receive->stream.without_body && http_stream_is_chunked (receive);
 				receive->stream.state = HTTP_STREAM_STATE_STARTED;
 
 				retval = http_response_send_message (
@@ -114,7 +123,7 @@ u8 http_response_stream_write (
 	u8 retval = 1;
 
 	if (http_receive && (http_receive->stream.state == HTTP_STREAM_STATE_STARTED)) {
-		if (!data || !length || http_stream_is_head (http_receive)) {
+		if (!data || !length || http_stream_is_header_only (http_receive)) {
 			retval = 0;
 		}
 
@@ -154,7 +163,7 @@ u8 http_response_stream_end (
 			receive->stream.state = HTTP_STREAM_STATE_ENDED;
 
 			retval = 0;
-			if (receive->stream.chunked && !http_stream_is_head (receive)) {
+			if (receive->stream.chunked && !http_stream_is_header_only (receive)) {
 				struct iovec part;
 				part.iov_base = (void *) http_stream_last_chunk;
 				part.iov_len = http_stream_last_chunk_length;
@@ -184,7 +193,7 @@ u8 http_response_stream_abort (
 	HttpReceive *receive = (HttpReceive *) http_receive;
 	if (receive) {
 		if (receive->stream.state == HTTP_STREAM_STATE_STARTED) {
-			if (!http_stream_is_head (receive)) {
+			if (!http_stream_is_header_only (receive)) {
 				receive->stream.state = HTTP_STREAM_STATE_FAILED;
 				receive->keep_alive = false;
 
