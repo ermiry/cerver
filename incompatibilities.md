@@ -3,6 +3,16 @@
 The changes of each version that can break code, binaries or peers built with the version before it, the newest first.
 Unlike `CHANGELOG.md`, which only has the current version, every entry stays here.
 
+## 2.0.6 (from 2.0.5)
+
+An application does not need to be built again: no structure and no function of the API changes.
+
+- **An HTTP/1.0 client gets a reset when a stream could not be sent completely,** also when the handler does not call
+  `http_response_stream_abort ()`. It was a normal close, that is the end of a complete response. What the client did not
+  receive yet is lost. A chunked stream still ends without its last chunk.
+- **The packets that `connection_send_packet ()` has of a peer of an UDP cerver are deleted when the peer is removed.** No
+  thread sends them.
+
 ## 2.0.5 (from 2.0.4)
 
 An application does not need to be built again, unless it uses the `sizeof` of a `Connection`, or has one or a `Client` by
