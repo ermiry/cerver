@@ -1737,6 +1737,8 @@ static void test_lifecycle_reconnect (void) {
 }
 
 #define LIFECYCLE_STOP_ROUNDS				(1 << 4)
+#define LIFECYCLE_START_THREADS			2
+#define LIFECYCLE_START_ROUNDS				(1 << 10)
 #define LIFECYCLE_STOP_LATE_ROUNDS			(1 << 7)
 #define LIFECYCLE_STOP_NANOSECONDS			100000000L
 #define LIFECYCLE_STOP_MAX_SECONDS			8
@@ -2174,6 +2176,50 @@ static void test_lifecycle_start_leaves (void) {
 
 }
 
+static unsigned int lifecycle_start_ready = 0;
+
+static void *lifecycle_start_once (void *connection_ptr) {
+
+	Connection *connection = (Connection *) connection_ptr;
+
+	// without a sleep, so all of them start it in the same microsecond
+	(void) __atomic_add_fetch (&lifecycle_start_ready, 1, __ATOMIC_SEQ_CST);
+	while (__atomic_load_n (&lifecycle_start_ready, __ATOMIC_SEQ_CST) < LIFECYCLE_START_THREADS);
+
+	test_check_int_eq (client_connection_start (connection->client, connection), 0, NULL);
+
+	return NULL;
+
+}
+
+// some threads start the connection at once: only one of them creates its update thread
+static void test_lifecycle_start_twice (void) {
+
+	LifecycleServer *server = lifecycle_server_start (LIFECYCLE_BEHAVIOR_ECHO);
+
+	for (unsigned int round = 0; round < LIFECYCLE_START_ROUNDS; round++) {
+		Client *client = lifecycle_client_create ();
+		Connection *connection = lifecycle_connection_create (client, server->port);
+		test_check_unsigned_eq (client_connect (client, connection), 0, NULL);
+
+		__atomic_store_n (&lifecycle_start_ready, 0, __ATOMIC_SEQ_CST);
+
+		pthread_t threads[LIFECYCLE_START_THREADS];
+		for (unsigned int i = 0; i < LIFECYCLE_START_THREADS; i++) {
+			test_check_int_eq (pthread_create (&threads[i], NULL, lifecycle_start_once, connection), 0, NULL);
+		}
+
+		for (unsigned int i = 0; i < LIFECYCLE_START_THREADS; i++) (void) pthread_join (threads[i], NULL);
+
+		test_check_unsigned_eq (lifecycle_stop_threads (client), 1, "the connection does not have one update thread");
+
+		test_check_unsigned_eq (client_teardown (client), 0, NULL);
+	}
+
+	lifecycle_server_stop (server);
+
+}
+
 static void *lifecycle_client_thread (void *server_ptr) {
 
 	const LifecycleServer *server = (const LifecycleServer *) server_ptr;
@@ -2444,6 +2490,7 @@ int main (int argc, char **argv) {
 	test_lifecycle_stop_busy ();
 	test_lifecycle_stop_late ();
 	test_lifecycle_start_leaves ();
+	test_lifecycle_start_twice ();
 	test_lifecycle_request_async ();
 	test_lifecycle_request_closed ();
 	test_lifecycle_request_async_closed ();
