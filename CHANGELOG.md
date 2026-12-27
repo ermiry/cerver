@@ -1,55 +1,43 @@
-## Client
-- Added a function that sends a packet to every single client
+## Core
+- Writing the binary semaphores again using only its header
+- Deleting the elements that pools or the log could not keep
 
-## Crypto
-- Added the SipHash of the keys that the clients can choose
+## Client
+- Keeping the clients until the last packet of them is deleted
+- Ending the send queue at the same time as its connection
+- Ending the clients only once, also the UDP peers & admins
+- A client that already ended does not get more connections
+- Keeping the clients until the last one of the threads ended
+
+## Network
+- Checking the version in the header of each UDP datagram
+- Dropping the UDP datagrams without the token of its peer
+
+## Handlers
+- Holding the connections of the packets that a handler has
+- Deleting the packets that wait in the handlers that stopped
+- Keeping the client & the connection of the queued packets
+
+## Game
+- A connection that leaves its client forgets its lobby as well
 
 ## HTTP
-- Denying the hidden files that are inside of the static paths
-- Reading the types of contents without case or parameters
-- Added the content types of the mov and of the mkv videos
-- Reading the quoted strings of the params of all multi-parts
-- Cutting the long names of the files of the multi-part forms
-- Dropping the files of a form that has no path to save them
-- Added the filename of each part exactly as its client sent it
-- Limiting the headers of the parts like the ones of a request
-- Counting all the files and the values of a request past 255
-- Answering 415 to multi-parts that their route does not take
-- Answering the preflights of every admin route without auth
-- Added a max size of all the headers of a response of HTTP
-- Rejecting the names of the headers that only a cerver sets
-- Added the abort of the streams that a handler can not end
-- Answering 503 to the deferred requests that expect a 100
-- Ending a late deferred request behind a pending response
-- Added the size of the pieces of the videos for each cerver
-- Setting the status of a request with a failed authentication
-- Added the limiters of the rate and of the requests at a time
-- Added the limiters to the metrics and to the stats of HTTP
-- Added the health listener, that has its own port and thread
+- Returning an error when a HTTP cerver has no routes tree
+- Keeping the managed headers of responses for the cerver
+- Printing the stats of the HTTP cervers without their routes
 
 ## Tests
-- Added the tests of the broadcast to the clients of a cerver
-- Added the tests of a broadcast to a client without memory
-- Added the tests of SipHash with all of its reference vectors
-- Added the checks of the version and of the HTTP umbrella
-- Added the tests of the content types that have parameters
-- Added the tests of the params and of the files of the parts
-- Added the tests of the routes that take no multi-part forms
-- Added the tests of the hidden files that are in a static path
-- Added the tests of the CORS preflights of the admin route
-- Added the tests of the responses that have larger headers
-- Added the tests of the headers that a handler can not add
-- Added the tests of the streams that a handler has aborted
-- Added the tests of the deferred requests that no one ends
-- Added the tests of all the sizes of the pieces of the videos
-- Added the tests of the health listener of the HTTP cervers
-- Added the tests of the limiters of the rate and their places
-- Added the tests of the limiters with the streams of HTTP/2
-- Added the sweeps of the memory of limiters and of health
-
-## Examples
-- Added the web examples of limiters and of the downloads
+- Added the tests for the semaphores with threads that wait
+- Added the tests of the HTTP cervers without a routes tree
+- Added the tests of the references of clients & connections
+- Added the tests of the forged datagrams & of their version
+- Added the tests of the lobby clients that a handler can end
+- Added the test of the connections stopped in their handler
+- Added the tests of clients that are deleted by their threads
+- Added the tests of the managed headers in every function
+- Added the tests of the maps, the parts and of empty trees
+- Failing the analyzers with the files that gcc did not analyze
 
 ## General
-- Added a method that gets the version of the loaded library
-- Added the changes of this 3.0b-31 to the incompatibilities
+- Setting a SONAME for the shared library without a version
+- Added the changes of this 3.0b-32 to the incompatibilities

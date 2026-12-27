@@ -3,6 +3,42 @@
 The changes of each version that can break code, binaries or peers built with the version before it, the newest first.
 Unlike `CHANGELOG.md`, which only has the current version, every entry stays here.
 
+## 3.0b-32 (from 3.0b-31)
+
+Memory and races of the clients and the connections that end while a packet of them waits for a handler. An application
+needs to be built again when it uses the `sizeof` of a `Client` or of a `Connection`, or has one of them by value: both
+have new fields. `libcerver.so` does not add functions.
+
+- **The client and the connection of a packet can be used until the packet is deleted,** also in a handler that has its
+  own thread and when they ended before the packet was handled. The socket of a TCP connection is closed: nothing is
+  sent to it. `client_drop ()`, `client_connection_drop ()` and the functions that add connections to the client do
+  nothing with them; `client_delete ()`, `connection_drop ()` and `connection_delete ()` are only for who owns them,
+  never for the ones of a packet of a cerver.
+- **The `delete_data` of a client can run in the thread of a handler,** when the last packet of a client that ended is
+  deleted, so after `CERVER_EVENT_CLIENT_DROPPED` or `CERVER_EVENT_CLIENT_DISCONNECTED`. There, it runs without any lock
+  of the cerver. The same for the data of a connection: its received data, its custom receive args and its auth data.
+- **`client_delete ()` ends the connections of the client that are active,** and waits for their threads. In the thread
+  of one of them, also in its `CLIENT_EVENT_CONNECTION_CLOSE`, it does not wait for that one: the client, its data and
+  its packet handlers are released when that thread ends.
+- **`CLIENT_EVENT_CONNECTION_CLOSE` can call `client_delete ()` or `client_teardown_async ()`,** also when it is of a
+  `client_connection_close ()` or of a `client_connection_stop ()`. The event can be triggered again while the client
+  ends, and only the first call does something: a second `client_teardown_async ()` returns 0 and does not create a
+  thread, and a `client_teardown ()` returns 1 while another thread destroys the client.
+- **A `client_teardown ()` that is refused does not change the client:** in the thread of one of its connections, it
+  returns 1 before it ends the other ones, that were ended before, and the client keeps running.
+- **The packets that are in the queue of a handler when it stops are deleted,** without being handled.
+- **In an UDP cerver, a datagram from the address of an authenticated peer without its token does not count as one of
+  the bad packets of the peer.** It is dropped, and it still counts in the stats of the cerver.
+- **In an UDP cerver, `cerver_set_check_packets ()` and `cerver_set_on_hold_check_packets ()` check the version of each
+  datagram,** like in TCP, and `client_set_check_packets ()` in an UDP client. All are off by default.
+- **A HTTP cerver that was created without memory for its routes does not start:** `cerver_start ()` returns an error,
+  also `cerver_http_routes_compile ()`.
+- **`cerver_http_add_responses_header_with_name ()` and `cerver_http_prepared_set_header_with_name ()` return 1 with
+  `Connection`, `Content-Length` and `Transfer-Encoding`,** in any case, like
+  `cerver_http_response_add_header_with_name ()` since the 3.0b-31.
+- **`libcerver.so` has a `SONAME`,** `libcerver.so`, without a version. An application that was linked with a path needs
+  the library in the paths of the loader when it is built again.
+
 ## 3.0b-31 (from 3.0b-30)
 
 Limits for each client, a health listener in its own port, hidden static files and downloads that can fail.

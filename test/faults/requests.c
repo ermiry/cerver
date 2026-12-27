@@ -65,6 +65,9 @@
 // its length is not the one of another value of the request
 #define REQUESTS_FILENAME				"the-file-of-the-request-that-is-not-saved-without-memory.txt"
 
+// more requests than the parts that the pool starts with
+#define REQUESTS_POOL_ROUNDS			(CERVER_HTTP_MULTI_PARTS_POOL_INIT * 2)
+
 #define REQUESTS_STATUS_START			"HTTP/1.1 "
 #define REQUESTS_STATUS_FAILED			"HTTP/1.1 500"
 #define REQUESTS_STATUS_LIMITED			"HTTP/1.1 431"
@@ -520,6 +523,19 @@ static void requests_health_start (CerverHttp *http_cerver) {
 
 #pragma endregion
 
+// the parts of a request come from the pool and go back to it, so no request allocates one
+static void requests_parts_pool (void) {
+
+	faults_watch_start (sizeof (MultiPart));
+
+	for (unsigned int i = 0; i < REQUESTS_POOL_ROUNDS; i++) requests_feed (requests_parts);
+
+	faults_watch_stop ();
+
+	test_check_unsigned_eq (faults_watch_allocated (), 0, "a request allocated one of its parts");
+
+}
+
 void faults_tests_requests (void) {
 
 	(void) printf ("Testing FAULTS requests...\n");
@@ -534,6 +550,7 @@ void faults_tests_requests (void) {
 	requests_sweep ("request query", requests_query);
 	requests_sweep ("request form", requests_form);
 	requests_sweep ("request parts", requests_parts);
+	requests_parts_pool ();
 	requests_sweep ("request headers", requests_headers);
 
 	// none of its headers is over a limit: what a client can not fix is never answered with a 431

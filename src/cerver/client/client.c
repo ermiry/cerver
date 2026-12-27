@@ -1,3 +1,4 @@
+#include <assert.h>
 #include <errno.h>
 #include <stdbool.h>
 #include <stdio.h>
@@ -324,6 +325,7 @@ Client *client_new (void) {
 		client->n_async_threads = 0;
 
 		client->teardown_requested = false;
+		client->tearing_down = false;
 
 		for (unsigned int i = 0; i < CLIENT_MAX_EVENTS; i++)
 			client->events[i] = NULL;
@@ -350,47 +352,158 @@ Client *client_new (void) {
 		client->receive_resync = CLIENT_DEFAULT_RECEIVE_RESYNC;
 
 		client->tls = NULL;
+
+		client->ended = false;
+		client->deleted = false;
+		client->references = 1;
+		client->handlers_deferred = false;
 	}
 
 	return client;
 
 }
 
+Client *client_reference (Client *client) {
+
+	const unsigned int previous = __atomic_fetch_add (&client->references, 1, __ATOMIC_RELAXED);
+
+	#ifdef CERVER_DEBUG
+	assert (previous);
+	#else
+	(void) previous;
+	#endif
+
+	return client;
+
+}
+
+bool client_reference_take_last (Client *client) {
+
+	return !__atomic_sub_fetch (&client->references, 1, __ATOMIC_ACQ_REL);
+
+}
+
+void client_release (Client *client) {
+
+	// an update thread gives its reference back with the lock held: it has to leave it first
+	if (client->lock) {
+		(void) pthread_mutex_lock (client->lock);
+		(void) pthread_mutex_unlock (client->lock);
+	}
+
+	str_delete (client->session_id);
+	client->session_id = NULL;
+
+	if (client->data) {
+		if (client->delete_data) client->delete_data (client->data);
+		else free (client->data);
+	}
+
+	if (client->handlers_lock) {
+		pthread_mutex_destroy (client->handlers_lock);
+		free (client->handlers_lock);
+	}
+
+	for (unsigned int i = 0; i < CLIENT_MAX_EVENTS; i++)
+		if (client->events[i]) client_event_delete (client->events[i]);
+
+	for (unsigned int i = 0; i < CLIENT_MAX_ERRORS; i++)
+		if (client->errors[i]) client_error_delete (client->errors[i]);
+
+	for (unsigned int i = 0; i < CLIENT_FILES_MAX_PATHS; i++)
+		str_delete (client->paths[i]);
+
+	str_delete (client->uploads_path);
+
+	// the stats, the lock and the synchronization values live inside the client
+	client_recycle (client);
+
+}
+
+void client_unreference (Client *client) {
+
+	if (client_reference_take_last (client)) client_release (client);
+
+}
+
+bool client_take_end (Client *client) {
+
+	const bool taken = !client->ended;
+
+	client->drop_client = true;
+	client->ended = true;
+
+	return taken;
+
+}
+
+// a client that never had its list, or whose teardown already released it, has no connections
+static void client_end_connections (Client *client) {
+
+	if (client->connections) {
+		(void) pthread_mutex_lock (client->connections->mutex);
+		(void) client_take_end (client);
+		(void) pthread_mutex_unlock (client->connections->mutex);
+
+		Connection *connection = NULL;
+		do {
+			// a thread that ends a connection finds it in the list and takes its reference with the lock
+			if (client->lock) (void) pthread_mutex_lock (client->lock);
+			connection = (Connection *) dlist_remove_start (client->connections);
+			if (client->lock) (void) pthread_mutex_unlock (client->lock);
+
+			// without a mutex: a packet of its send queue can have the last reference of another client
+			connection_delete (connection);
+		} while (connection);
+	}
+
+}
+
+void client_packet_handlers_delete (Client *client) {
+
+	handler_delete (client->app_packet_handler);
+	client->app_packet_handler = NULL;
+
+	handler_delete (client->app_error_packet_handler);
+	client->app_error_packet_handler = NULL;
+
+	handler_delete (client->custom_packet_handler);
+	client->custom_packet_handler = NULL;
+
+}
+
+// an update thread can be using them: the one of a connection that was taken out, or this one
+static bool client_packet_handlers_defer (Client *client) {
+
+	bool deferred = false;
+
+	if (client->lock) {
+		(void) pthread_mutex_lock (client->lock);
+
+		deferred = client->n_update_threads;
+		client->handlers_deferred = deferred;
+
+		(void) pthread_mutex_unlock (client->lock);
+	}
+
+	return deferred;
+
+}
+
+// the client ends here with its connections, and the packets that wait for the thread of a handler
+// can still have its memory
+// the events of its connections can call it at the same time, each one with a reference of its thread
 void client_delete (void *ptr) {
 
-	if (ptr) {
-		Client *client = (Client *) ptr;
+	Client *client = (Client *) ptr;
 
-		str_delete (client->session_id);
-		client->session_id = NULL;
+	if (client && !__atomic_exchange_n (&client->deleted, true, __ATOMIC_ACQ_REL)) {
+		client_end_connections (client);
 
-		if (client->data) {
-			if (client->delete_data) client->delete_data (client->data);
-			else free (client->data);
-		}
+		// the packets in the queues of its own handlers have references to it
+		if (!client_packet_handlers_defer (client)) client_packet_handlers_delete (client);
 
-		if (client->handlers_lock) {
-			pthread_mutex_destroy (client->handlers_lock);
-			free (client->handlers_lock);
-		}
-
-		handler_delete (client->app_packet_handler);
-		handler_delete (client->app_error_packet_handler);
-		handler_delete (client->custom_packet_handler);
-
-		for (unsigned int i = 0; i < CLIENT_MAX_EVENTS; i++)
-			if (client->events[i]) client_event_delete (client->events[i]);
-
-		for (unsigned int i = 0; i < CLIENT_MAX_ERRORS; i++)
-			if (client->errors[i]) client_error_delete (client->errors[i]);
-
-		for (unsigned int i = 0; i < CLIENT_FILES_MAX_PATHS; i++)
-			str_delete (client->paths[i]);
-
-		str_delete (client->uploads_path);
-
-		// the stats, the lock and the synchronization values live inside the client
-		client_recycle (client);
+		client_unreference (client);
 	}
 
 }
@@ -738,19 +851,43 @@ void client_got_disconnected (Client *client) {
 
 }
 
+// called with the mutex of the connections
 static bool client_is_received (Client *client) {
 
 	bool received = false;
-
-	(void) pthread_mutex_lock (client->connections->mutex);
 
 	for (ListElement *le = dlist_start (client->connections); le && !received; le = le->next) {
 		received = connection_is_received ((Connection *) le->data);
 	}
 
+	return received;
+
+}
+
+// what a thread that drops a client has to do
+typedef enum ClientDrop {
+
+	CLIENT_DROP_NONE,			// another thread ends the client, or it already did
+	CLIENT_DROP_REQUEST,		// the threads that receive from its connections end it
+	CLIENT_DROP_END				// this thread ends it, and no other one can
+
+} ClientDrop;
+
+// a client that nobody receives from does not get another player nor more connections
+static ClientDrop client_drop_take (Client *client) {
+
+	ClientDrop drop = CLIENT_DROP_NONE;
+
+	(void) pthread_mutex_lock (client->connections->mutex);
+
+	if (!client->ended) {
+		if (client_is_received (client) || client_is_starting (client)) drop = CLIENT_DROP_REQUEST;
+		else if (client_take_end (client)) drop = CLIENT_DROP_END;
+	}
+
 	(void) pthread_mutex_unlock (client->connections->mutex);
 
-	return received;
+	return drop;
 
 }
 
@@ -762,18 +899,23 @@ void client_drop (Cerver *cerver, Client *client) {
 		// the receive loop removes its peers, and the last one deletes the client
 		if (udp_client_drop (cerver, client)) return;
 
-		// the threads that receive from its connections remove them, and the last one deletes the client
-		if (client_is_received (client) || client_is_starting (client)) {
-			(void) client_disconnect_request (cerver, client, NULL);
-			return;
+		switch (client_drop_take (client)) {
+			// the threads that receive from its connections remove them, and the last one deletes the client
+			case CLIENT_DROP_REQUEST:
+				(void) client_disconnect_request (cerver, client, NULL);
+				break;
+
+			// nobody receives from it, so its player leaves its lobby here
+			case CLIENT_DROP_END:
+				game_client_end (cerver, client);
+
+				client_unregister_from_cerver (cerver, client);
+				client_delete (client);
+				break;
+
+			// a handler can have a packet of a client that ended
+			default: break;
 		}
-
-		// nobody receives from it, so its player leaves its lobby here, and it does not get another one
-		client_set_dropped (client);
-		game_client_end (cerver, client);
-
-		client_unregister_from_cerver (cerver, client);
-		client_delete (client);
 	}
 
 }
@@ -783,12 +925,20 @@ void client_drop (Cerver *cerver, Client *client) {
 // returns 0 on success, 1 on error
 static int client_connection_insert (Client *client, Connection *connection) {
 
+	int retval = 1;
+
 	Client *previous = __atomic_load_n (&connection->client, __ATOMIC_ACQUIRE);
 	__atomic_store_n (&connection->client, client, __ATOMIC_RELEASE);
 
 	// the threads of its connections go through the list with the lock
 	if (client->lock) (void) pthread_mutex_lock (client->lock);
-	const int retval = dlist_insert_at_end (client->connections, connection);
+
+	if (client->connections) {
+		(void) pthread_mutex_lock (client->connections->mutex);
+		if (!client->ended) retval = dlist_insert_at_end (client->connections, connection);
+		(void) pthread_mutex_unlock (client->connections->mutex);
+	}
+
 	if (client->lock) (void) pthread_mutex_unlock (client->lock);
 
 	if (retval) __atomic_store_n (&connection->client, previous, __ATOMIC_RELEASE);
@@ -959,7 +1109,7 @@ static void client_start_set_dropped (const Client *client) {
 // a client that is ending, or without connections, does not get more of them, so only one thread is the last
 // the threads of a game cerver go through the connections of its clients with its lock
 static ClientConnectionTaken client_connection_take_from_cerver (
-	Cerver *cerver, Client *client, const Connection *connection
+	Cerver *cerver, Client *client, Connection *connection
 ) {
 
 	ClientConnectionTaken result = { false, false, false };
@@ -970,12 +1120,15 @@ static ClientConnectionTaken client_connection_take_from_cerver (
 	result.taken = (dlist_remove (client->connections, connection, client_connection_same) != NULL);
 	result.disconnected = client->drop_client;
 
+	// a packet can have the connection for longer than the lobby
+	if (result.taken) connection->lobby = NULL;
+
 	// the application can take the connections out before their threads end,
 	// and the thread that runs an event of the client ends it after the action
 	const bool ends = dlist_is_empty (client->connections) && (result.taken || !client->drop_client);
-	result.last = ends && !client_is_starting (client);
-	if (result.last) client->drop_client = true;
-	else if (ends && result.taken && !result.disconnected) client_start_set_dropped (client);
+	const bool starting = client_is_starting (client);
+	result.last = ends && !starting && client_take_end (client);
+	if (ends && starting && result.taken && !result.disconnected) client_start_set_dropped (client);
 
 	(void) pthread_mutex_unlock (client->connections->mutex);
 	game_cerver_unlock (cerver);
@@ -1175,12 +1328,10 @@ static void client_start_release (const ClientStart *start, const i32 sock_fd) {
 
 	(void) pthread_mutex_lock (client->connections->mutex);
 
-	const bool last = dlist_is_empty (client->connections);
 	const bool disconnected = client->drop_client;
 	const bool dropped = start->dropped && !disconnected;
-
-	if (last) client->drop_client = true;
-	else client_start_remove (start);
+	const bool last = dlist_is_empty (client->connections) && client_take_end (client);
+	if (!last) client_start_remove (start);
 
 	(void) pthread_mutex_unlock (client->connections->mutex);
 

@@ -45,6 +45,7 @@
 #include "cerver/http/requests/request.h"
 #include "cerver/http/requests/url.h"
 #include "cerver/http/responses/compression.h"
+#include "cerver/http/responses/prepared.h"
 #include "cerver/http/responses/response.h"
 #include "cerver/http/responses/stream.h"
 #include "cerver/http/routes/route.h"
@@ -313,7 +314,10 @@ u8 cerver_http_add_responses_header_with_name (
 
 	u8 retval = 1;
 
-	if (http_cerver && name && value && cerver_http_responses_headers_are_open (http_cerver, name)) {
+	if (
+		http_cerver && name && value && !http_response_header_is_managed (name)
+		&& cerver_http_responses_headers_are_open (http_cerver, name)
+	) {
 		const size_t length = strlen (value);
 
 		retval = http_headers_set_with_name (&http_cerver->response_headers, name, strlen (name), value, length);

@@ -329,6 +329,12 @@ struct _Client {
 	/** @brief Set by client_teardown (), it cancels the connect backoff of the connections. */
 	bool teardown_requested;
 
+	/**
+	 * @brief A thread is destroying the client: the connections that it ends trigger their event again. Only cerver sets it.
+	 * @since 3.0b-32
+	 */
+	bool tearing_down;
+
 	/** @brief The threads of the events and errors actions, client_teardown () waits for them. */
 	ThreadGroup event_threads;
 
@@ -388,6 +394,32 @@ struct _Client {
 	 */
 	struct _ClientTls *tls;
 
+	/**
+	 * @brief The client left its cerver, and a packet that waits for the thread of a handler can still have it: it is
+	 * not deleted again and it does not get more connections. Set with the mutex of #connections, only by cerver.
+	 * @since 3.0b-32
+	 */
+	bool ended;
+
+	/**
+	 * @brief client_delete () was already called, by one of the threads that end its connections. Only cerver sets it.
+	 * @since 3.0b-32
+	 */
+	bool deleted;
+
+	/**
+	 * @brief The references: the owner of the client has one, and every packet that waits for the thread of a handler
+	 * and every update thread of its connections another one. The client is released with the last one. Only cerver uses it.
+	 * @since 3.0b-32
+	 */
+	unsigned int references;
+
+	/**
+	 * @brief The client was deleted, and the last of its update threads deletes its packet handlers. With #lock.
+	 * @since 3.0b-32
+	 */
+	bool handlers_deferred;
+
 };
 
 /** @brief A client, see struct _Client. */
@@ -408,8 +440,21 @@ CERVER_PUBLIC Client *client_new (void);
  *
  * The client is kept to be reused, up to #CLIENT_RECYCLE_LIMIT.
  *
- * It does not wait for the threads of the client, nor for the ones of the connections that were taken out of it: a
- * client whose connections were started is ended with client_teardown ().
+ * It ends the connections of the client. It does not wait for the threads of the ones that were taken out of it, that
+ * keep the memory and the data of the client until they end. A client whose packet handlers have their own threads is
+ * ended with client_teardown (), that waits for every thread.
+ *
+ * It is called once, when no other thread of the application uses the client, and never together with
+ * client_teardown (), that also triggers CLIENT_EVENT_CONNECTION_CLOSE.
+ *
+ * That event can call it when its action does not have its own thread. It can be triggered again while the client is
+ * deleted, by the thread of the same connection or of another one: only the first call of the events deletes the client.
+ * A second call outside of them is an error of the application, and so is any call that starts with a client that an
+ * event can already have deleted.
+ *
+ * An action with its own thread, or one that runs inside of the async connects and requests, uses
+ * client_teardown_async (). Inside of a client_connect () or of a client_request_to_cerver (), and in any other event of
+ * a client_connection_get_next_packet (), the client is deleted after that call returns.
  *
  * @param[in] ptr the client, it can be NULL
  */

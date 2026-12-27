@@ -70,7 +70,9 @@
 void cerver_http_routes_stats_print (const HttpCerver *http_cerver) {
 
 	if (http_cerver) {
-		cerver_log_msg ("Groups: %zu", dlist_size (http_cerver->tree->groups));
+		const DoubleList *groups = http_cerver->tree ? http_cerver->tree->groups : NULL;
+
+		cerver_log_msg ("Groups: %zu", groups ? dlist_size (groups) : 0);
 		cerver_log_msg ("Total handlers: %zu", cerver_http_tree_get_n_endpoints (http_cerver->tree));
 	}
 
@@ -210,8 +212,10 @@ void cerver_http_all_stats_print (const HttpCerver *http_cerver) {
 		cerver_http_routes_stats_print (http_cerver);
 
 		// print stats by endpoint
-		for (ListElement *le = dlist_start (http_cerver->tree->groups); le; le = le->next) {
-			cerver_http_group_stats_print ((const HttpGroup *) le->data);
+		if (http_cerver->tree && http_cerver->tree->groups) {
+			for (ListElement *le = dlist_start (http_cerver->tree->groups); le; le = le->next) {
+				cerver_http_group_stats_print ((const HttpGroup *) le->data);
+			}
 		}
 
 		// print general stats

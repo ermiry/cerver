@@ -1299,6 +1299,15 @@ CERVER_HIDDEN CerverHttpHandler http_receive_uploads_dirname_generator (const Ht
  */
 CERVER_HIDDEN CerverHttpHandler http_receive_uploads_filename_generator (const HttpReceive *http_receive);
 
+/**
+ * @internal
+ * @brief Checks if a routes tree has all of its lists: a cerver without memory for one of them does not start.
+ *
+ * @param[in] tree the tree, it can be NULL
+ * @return true if it has them
+ */
+CERVER_HIDDEN bool http_tree_is_complete (const struct _HttpTree *tree);
+
 #ifdef __cplusplus
 }
 #endif

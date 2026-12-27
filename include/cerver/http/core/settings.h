@@ -191,7 +191,7 @@ CERVER_PUBLIC u8 cerver_http_add_responses_header (
  * @param[in] value the value, copied
  * @retval 0 the header was added
  * @retval 1 a NULL argument, a value that is not valid or a header that does not fit; the cerver keeps the one that it
- * had
+ * had; since 3.0b-32 also Connection, Content-Length or Transfer-Encoding: only the cerver says where a response ends
  * @note Add them before the cerver starts, after that it returns 1: its threads read them without a lock.
  */
 CERVER_PUBLIC u8 cerver_http_add_responses_header_with_name (

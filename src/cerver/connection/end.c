@@ -116,7 +116,7 @@ static bool connection_end_request (Connection *connection) {
 #pragma region end
 
 // the packets that were not sent are deleted
-static void connection_send_queue_clear (Connection *connection) {
+void connection_send_queue_clear (Connection *connection) {
 
 	Job *job = NULL;
 	while ((job = (Job *) job_queue_pull (connection->send_queue))) {
@@ -130,12 +130,13 @@ static void connection_send_queue_clear (Connection *connection) {
 void connection_stop_send (Connection *connection) {
 
 	if (connection && connection->send_queue) {
-		if (connection->send_thread_id) {
+		// the thread that starts it and the one that ends the connection can be here, only one joins it
+		const pthread_t send_thread_id = __atomic_exchange_n (&connection->send_thread_id, 0, __ATOMIC_SEQ_CST);
+		if (send_thread_id) {
 			__atomic_store_n (&connection->send_thread_running, false, __ATOMIC_SEQ_CST);
 			job_queue_signal (connection->send_queue);
 
-			(void) pthread_join (connection->send_thread_id, NULL);
-			connection->send_thread_id = 0;
+			(void) pthread_join (send_thread_id, NULL);
 		}
 
 		connection_send_queue_clear (connection);
