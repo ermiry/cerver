@@ -188,6 +188,9 @@
 #define LOOP_PIPELINE_REQUESTS				(1 << 4)
 #define LOOP_PIPELINE_SENDS					1
 
+// the files that the process can still open while a pipeline asks for more of them
+#define LOOP_PIPELINE_FILES_FDS				6
+
 // a pipeline of more requests than a batch: the first batch and the request that ends it leave in one send,
 // the rest in another one
 #define LOOP_PIPELINE_LONG_REQUESTS			40
@@ -3483,6 +3486,45 @@ static void loop_file_stats_expect (const CerverHttpEndpoint *endpoint, const si
 
 }
 
+// each file of a pipeline leaves before the next request is handled: together they would be more open files than the
+// ones that the process can have
+static void test_loop_pipeline_files_limit (void) {
+
+	if (!loop_fds_limit_is_valid ()) return;
+
+	loop_file_create ();
+
+	LoopServer *server = loop_server_start (true);
+	LoopClient *client = loop_client_connect (server);
+
+	// the first one also has what the process opens once
+	loop_client_send (client, loop_file_request);
+	loop_client_expect_status (client, HTTP_STATUS_OK);
+
+	const rlim_t limit = loop_fds_limit_set (loop_open_fds (), LOOP_PIPELINE_FILES_FDS);
+
+	char pipeline[LOOP_PIPELINE_SIZE];
+	loop_client_send_bytes (
+		client, pipeline, loop_pipeline_write (pipeline, loop_file_request, LOOP_PIPELINE_REQUESTS - 1, loop_file_request)
+	);
+
+	for (unsigned int idx = 0; idx < LOOP_PIPELINE_REQUESTS; idx++) {
+		LoopAnswer answer;
+		test_check_true (loop_client_answer (client, &answer));
+		test_check_unsigned_eq (answer.status, HTTP_STATUS_OK, NULL);
+		test_check_true (answer.body_length == LOOP_FILE_SIZE);
+		test_check_int_eq (memcmp (answer.body, loop_big_body, LOOP_FILE_SIZE), 0, NULL);
+	}
+
+	loop_fds_limit_restore (limit);
+
+	loop_client_close (client);
+	loop_server_stop (server);
+
+	test_check_int_eq (unlink (loop_file_path), 0, NULL);
+
+}
+
 // an event loop does not write the disk: the body of a request that is saved there (a multipart one) is parsed
 // by the threads of the pool, one job for each read of its loop, also when its endpoint runs in the loop
 static void test_loop_files (void) {
@@ -4655,48 +4697,18 @@ static void test_loop_pipeline_file_short (void) {
 
 }
 
-// the request behind it is deferred, and its cerver stops before it is completed: it is not answered either
+// the request behind it, that would be deferred, is not even handled: the file ends its connection before
 static void test_loop_deferred_file_short (void) {
-
-	loop_file_create ();
-
-	loop_drain_timeout = LOOP_ABANDONED_DRAIN_TIMEOUT;
-
-	LoopServer *server = loop_server_start (true);
-
-	LoopClient *client = loop_client_connect (server);
 
 	const unsigned int handlers = loop_deferred_handlers ();
 
 	char pipeline[LOOP_PIPELINE_SIZE];
-	loop_client_send_bytes (
-		client, pipeline, loop_pipeline_write (pipeline, loop_short_request, 1, loop_deferred_request)
+
+	loop_file_short_check (
+		pipeline, loop_pipeline_write (pipeline, loop_short_request, 1, loop_deferred_request)
 	);
 
-	CerverHttpContext *context = loop_deferred_take (handlers + 1);
-
-	// the response of the file failed
-	const time_t limit = time (NULL) + (LOOP_WAIT_TIMEOUT * test_time_scale ());
-	while (!cerver_http_context_client_is_gone (context) && (time (NULL) < limit)) loop_pause ();
-	test_check_true (cerver_http_context_client_is_gone (context));
-
-	loop_server_shutdown (server);
-
-	pthread_t thread;
-	test_check_int_eq (pthread_create (&thread, NULL, loop_server_end_thread, server), 0, NULL);
-
-	loop_client_read_end (client);
-	loop_client_expect_one_status (client);
-
-	test_check_unsigned_eq (cerver_http_context_complete (context), 1, NULL);
-
-	test_check_int_eq (pthread_join (thread, NULL), 0, NULL);
-
-	loop_client_close (client);
-
-	loop_drain_timeout = 0;
-
-	test_check_int_eq (unlink (loop_file_path), 0, NULL);
+	test_check_unsigned_eq (loop_deferred_handlers (), handlers, NULL);
 
 }
 
@@ -4979,6 +4991,7 @@ void http_tests_loop (void) {
 	test_run (test_loop_verdict_timeout);
 	test_run (test_loop_verdict_static);
 	test_run (test_loop_files);
+	test_run (test_loop_pipeline_files_limit);
 	test_run (test_loop_uploads_directory);
 	test_run (test_loop_parts);
 	test_run (test_loop_stream_drained);
