@@ -635,6 +635,8 @@ typedef struct EventLoop {
 	bool rejecting;
 	/** @internal @brief The loop ends when it has no connections; atomic. */
 	bool finishing;
+	/** @internal @brief The connections that still have something to send are ended; atomic. */
+	bool cutting;
 	/** @internal @brief The thread of the loop ended; atomic. */
 	bool ended;
 
@@ -1040,6 +1042,15 @@ CERVER_PRIVATE void event_loop_finish (EventLoop *loop);
 
 /**
  * @internal
+ * @brief Tells a loop that stopped to end the connections that still have something to send.
+ *
+ * @param[in,out] loop the loop
+ * @threadsafety Safe from any thread.
+ */
+CERVER_HIDDEN void event_loop_cut (EventLoop *loop);
+
+/**
+ * @internal
  * @brief The connections whose request has not gone to the pool to be handled.
  *
  * @param[in] loop the loop
@@ -1383,6 +1394,16 @@ CERVER_HIDDEN bool event_loop_group_settle (const EventLoopGroup *group, const u
  * @return true when every loop ended
  */
 CERVER_HIDDEN bool event_loop_group_finish (EventLoopGroup *group, const u64 deadline);
+
+/**
+ * @internal
+ * @brief The time of the drain is ending: the loops end the connections that still have something to send.
+ *
+ * It does not wait for them.
+ *
+ * @param[in] group the group
+ */
+CERVER_HIDDEN void event_loop_group_cut (const EventLoopGroup *group);
 
 /**
  * @internal

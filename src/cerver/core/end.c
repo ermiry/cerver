@@ -393,6 +393,9 @@ static unsigned int cerver_drain_queued (const Cerver *cerver) {
 
 #define CERVER_DRAIN_MILLISECONDS_PER_SECOND		1000
 
+// the last seconds of the grace, for the connections that are cut
+#define CERVER_DRAIN_CUT_TIMEOUT					1U
+
 // the deadline of a drain in the clock of the event loops, a timeout of 0 has none
 static u64 cerver_drain_deadline (const time_t timeout) {
 
@@ -573,7 +576,16 @@ static void cerver_drain (Cerver *cerver) {
 			if (cerver->balancer) balancer_services_stop (cerver->balancer);
 
 			// the WebSocket connections that did not end are cut, by this pass or by their loops when they end
-			cerver->drained = cerver_drain_wait (cerver, (time_t) CERVER_DRAIN_GRACE_TIMEOUT, true);
+			cerver->drained = cerver_drain_wait (
+				cerver, (time_t) (CERVER_DRAIN_GRACE_TIMEOUT - CERVER_DRAIN_CUT_TIMEOUT), true
+			);
+
+			// a client that does not read its response has a send timeout that can be longer than the drain
+			if (!cerver->drained) {
+				event_loop_group_cut (cerver->event_loops);
+
+				cerver->drained = cerver_drain_wait (cerver, (time_t) CERVER_DRAIN_CUT_TIMEOUT, true);
+			}
 		}
 
 		if (cerver->drained) {

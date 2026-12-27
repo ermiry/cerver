@@ -1525,6 +1525,14 @@ void event_loop_finish (EventLoop *loop) {
 
 }
 
+void event_loop_cut (EventLoop *loop) {
+
+	__atomic_store_n (&loop->cutting, true, __ATOMIC_RELEASE);
+
+	event_backend_wake (loop->backend);
+
+}
+
 // a loop that stops does not keep the connections that wait for their next request: each one is closed once
 // its client closes it too, a proxy takes it out of the ones that it reuses. One that rejects also ends what
 // it owns: the requests that have not gone to a pool are answered with 503 (the ones that come back from a
@@ -1585,6 +1593,20 @@ static void event_loop_unpark_closed (EventLoop *loop) {
 
 }
 
+// a client that does not read would keep its connection until its send timeout, after the time of the drain
+static void event_loop_cut_connections (EventLoop *loop) {
+
+	HttpConnection *connection = loop->active;
+	while (connection) {
+		HttpConnection *next = connection->active_next;
+
+		http_connection_output_cut (connection);
+
+		connection = next;
+	}
+
+}
+
 static void event_loop_stop_check (EventLoop *loop) {
 
 	if (event_loop_is_stopping (loop)) {
@@ -1592,6 +1614,8 @@ static void event_loop_stop_check (EventLoop *loop) {
 
 		event_loop_stop_connections (loop);
 	}
+
+	if (__atomic_load_n (&loop->cutting, __ATOMIC_ACQUIRE)) event_loop_cut_connections (loop);
 
 	// the sources work while the loop only stops: the requests of its connections can wait for them
 	if (__atomic_load_n (&loop->finishing, __ATOMIC_SEQ_CST)) {

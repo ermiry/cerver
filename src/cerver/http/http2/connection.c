@@ -1981,6 +1981,12 @@ bool http2_connection_output_expired (const Http2Connection *connection, const u
 
 }
 
+bool http2_connection_output_blocked (const Http2Connection *connection) {
+
+	return connection->blocked.first != NULL;
+
+}
+
 // the last step of a connection that ends without an error: its client is told the last stream that was
 // taken, and the ones that it opens from now on are refused. The connection ends with the last of its streams
 static void http2_connection_drain_last (Http2Connection *connection) {

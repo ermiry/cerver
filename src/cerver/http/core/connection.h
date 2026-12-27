@@ -1147,6 +1147,15 @@ CERVER_HIDDEN void http_connection_abort (HttpConnection *connection);
 
 /**
  * @internal
+ * @brief Ends a connection of the loop that still has something to send, before its send timeout: the time of its
+ * cerver to stop is ending. One that waits for something else, like the handler of its request, is not changed.
+ *
+ * @param[in,out] connection the connection
+ */
+CERVER_HIDDEN void http_connection_output_cut (HttpConnection *connection);
+
+/**
+ * @internal
  * @brief Closes at once an idle connection of a loop, to give its place to a new connection when the cerver is
  * at its limit of connections; nothing is done with a connection that is not idle.
  *

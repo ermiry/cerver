@@ -3971,6 +3971,24 @@ void http_connection_abort (HttpConnection *connection) {
 
 }
 
+void http_connection_output_cut (HttpConnection *connection) {
+
+	const bool multiplexed = connection->state == HTTP_CONNECTION_STATE_MULTIPLEXED;
+
+	// also while its handler still runs: what it writes from now on fails
+	const bool responds = multiplexed || (connection->state == HTTP_CONNECTION_STATE_WRITE)
+		|| (connection->state == HTTP_CONNECTION_STATE_DISPATCHED);
+
+	// a stream can wait for a window that its client does not open, without an output in the socket of its connection
+	const bool waits = http_connection_output_is_pending (connection)
+		|| (multiplexed && http2_connection_output_blocked (connection->http2));
+
+	if (responds && waits && !http_connection_output_is_failed (connection)) {
+		http_connection_output_fail (connection, ETIMEDOUT);
+	}
+
+}
+
 #pragma endregion
 
 #pragma region transport
