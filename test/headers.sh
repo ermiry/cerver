@@ -17,8 +17,9 @@ done
 
 # the umbrella header of HTTP has every part of it
 if ! echo '#include <cerver/http/http.h>
-int main (void) { return cerver_http_limiter_create (NULL, "limiter") || cerver_http_set_health_listener (NULL, NULL, 0); }' | $CC $FLAGS - ; then
-	echo "cerver/http/http.h does not have the limiters or the health listener with $CC"
+int main (void) { return cerver_http_limiter_create (NULL, "limiter") || cerver_http_set_health_listener (NULL, NULL, 0)
+	|| cerver_http_metric_counter (NULL, NULL, NULL, NULL, NULL); }' | $CC $FLAGS - ; then
+	echo "cerver/http/http.h does not have the limiters, the health listener or the metrics with $CC"
 	FAILED=1
 fi
 

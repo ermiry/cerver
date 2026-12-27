@@ -21,6 +21,27 @@ extern "C" {
  * @{
  */
 
+/** @brief The size of the Cache-Control of a static path, with its null byte. */
+#define HTTP_STATIC_PATH_CACHE_CONTROL_SIZE			256
+
+/**
+ * @brief The formats of the compressed files of a static path, they are combined with "|".
+ *
+ * @since 3.0b-33
+ */
+typedef enum CerverHttpPrecompressed {
+
+	/** @brief The files are only sent as they are. */
+	CERVER_HTTP_PRECOMPRESSED_NONE		= 0,
+	/** @brief gzip, the files with ".gz". */
+	CERVER_HTTP_PRECOMPRESSED_GZIP		= 1 << 0,
+	/** @brief Brotli, the files with ".br". */
+	CERVER_HTTP_PRECOMPRESSED_BROTLI	= 1 << 1,
+	/** @brief Zstandard, the files with ".zst". */
+	CERVER_HTTP_PRECOMPRESSED_ZSTD		= 1 << 2
+
+} CerverHttpPrecompressed;
+
 /**
  * @brief A directory whose files the cerver serves, with its authentication.
  */
@@ -46,6 +67,20 @@ typedef struct HttpStaticPath {
 	 * @since 3.0b-31
 	 */
 	bool hidden_files;
+
+	/**
+	 * @brief The Cache-Control of the files, see cerver_http_static_path_set_cache_control ().
+	 *
+	 * @since 3.0b-33
+	 */
+	String *cache_control;
+
+	/**
+	 * @brief The formats of the compressed files, see cerver_http_static_path_set_precompressed ().
+	 *
+	 * @since 3.0b-33
+	 */
+	u32 precompressed;
 
 } HttpStaticPath;
 
@@ -110,6 +145,48 @@ CERVER_EXPORT void cerver_http_static_path_set_authentication_handler (
  */
 CERVER_EXPORT void cerver_http_static_path_set_hidden_files (
 	HttpStaticPath *static_path, const bool hidden_files
+);
+
+/**
+ * @brief Sets the Cache-Control of the files of a static path, the default is none.
+ *
+ * It is in the 200, the 206 and the 304 of a file, never in an error like a 404 or a 416.
+ *
+ * @param[in,out] static_path the static path
+ * @param[in] cache_control the value, copied, like "public, max-age=31536000, immutable"; NULL removes it
+ * @retval 0 it was set
+ * @retval 1 a NULL static path, an empty value, one with a control character or that does not fit in
+ * #HTTP_STATIC_PATH_CACHE_CONTROL_SIZE, or without memory; the static path keeps the one that it had
+ * @note It is set before cerver_start ().
+ * @since 3.0b-33
+ */
+CERVER_EXPORT u8 cerver_http_static_path_set_cache_control (
+	HttpStaticPath *static_path, const char *cache_control
+);
+
+/**
+ * @brief Sets the formats of the compressed files that are sent instead of the ones next to them, the default is none.
+ *
+ * With a format, the file "page.html" can be sent from "page.html.gz", "page.html.br" or "page.html.zst". A request
+ * gets the format that its Accept-Encoding prefers, and between equal ones Brotli, then Zstandard and then gzip, with
+ * the Content-Type of the original and its own entity tag; any other one gets the original. All of them have
+ * "Vary: Accept-Encoding".
+ *
+ * A compressed file is not used when it does not exist, when it can not be opened, when it is older than the original,
+ * or when its own request would not be answered with it: a hidden file, one of a route or a link to the outside. One of
+ * Zstandard is not used either when it needs a window of more than 8 MB, that the clients do not have to accept
+ * (RFC 9659). Then the next format is tried, and the original at the end. A file without its original is not found.
+ *
+ * @param[in,out] static_path the static path
+ * @param[in] formats the CerverHttpPrecompressed formats, #CERVER_HTTP_PRECOMPRESSED_NONE disables them
+ * @retval 0 they were set
+ * @retval 1 a NULL static path or an unknown format; the static path keeps the ones that it had
+ * @note cerver does not compress the files: they are created when the application is built, like with "gzip -k".
+ * @note It is set before cerver_start ().
+ * @since 3.0b-33
+ */
+CERVER_EXPORT u8 cerver_http_static_path_set_precompressed (
+	HttpStaticPath *static_path, const u32 formats
 );
 
 /**

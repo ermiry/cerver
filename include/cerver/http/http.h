@@ -15,6 +15,7 @@
 #include "cerver/http/core/health.h"
 #include "cerver/http/core/limiter.h"
 #include "cerver/http/core/limits.h"
+#include "cerver/http/core/metric.h"
 #include "cerver/http/core/metrics.h"
 #include "cerver/http/core/pool.h"
 #include "cerver/http/core/public.h"

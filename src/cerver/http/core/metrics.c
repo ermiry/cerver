@@ -1180,6 +1180,8 @@ String *cerver_http_metrics_generate (const HttpCerver *http_cerver) {
 			if (http_cerver->web_sockets) http_metrics_web_sockets (metrics, http_cerver);
 
 			if (http_tree_is_complete (http_cerver->tree)) http_metrics_endpoints_all (metrics, http_cerver);
+
+			http_metrics_application (metrics, http_cerver);
 		}
 	}
 

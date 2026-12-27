@@ -215,11 +215,13 @@ CERVER_EXPORT u8 cerver_http_response_send_json (
 
 /**
  * @brief Sends a file as the response of a request, with the content type of its extension, its Last-Modified
- * and its entity tag; a request that already has the file is answered with 304.
+ * and its entity tag; a request that already has the file is answered with 304. A GET with a Range gets those bytes with
+ * 206 when the status of the response is 200.
  *
  * @param[in,out] context the context of the request
  * @param[in] filename the path of the file
- * @retval 0 the file was given to the connection
+ * @retval 0 the file was given to the connection, or it does not have the bytes of the range and the request was
+ * answered with 416
  * @retval 1 the file was not found, it is not a regular file or it can not be opened (the request is not answered: its
  * handler answers it, for example with CERVER_HTTP_COMMON_RESPONSE_NOT_FOUND), or the connection failed
  * @since 3.0b-12 it replaces http_response_send_file () and http_response_send_file_generate ().

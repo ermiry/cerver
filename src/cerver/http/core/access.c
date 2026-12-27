@@ -20,12 +20,97 @@
 #include "cerver/http/routes/route.h"
 #include "cerver/http/routes/tree.h"
 
+#include "cerver/utils/internal.h"
 #include "cerver/utils/log.h"
 
 static const char *http_access_unknown_path = { "-" };
 
 static const char *http_access_id_separator = { " - " };
 static const char *http_access_empty = { "" };
+
+static const char *http_access_outcome_failed = { "failed" };
+static const char *http_access_outcome_unhandled = { "unhandled" };
+static const char *http_access_outcome_rejected = { "rejected" };
+static const char *http_access_outcome_incomplete = { "incomplete" };
+
+#pragma region json
+
+// the pattern of the route, or the url without its query; NULL if the request did not have it yet
+static const char *http_access_json_path (const HttpReceive *http_receive) {
+
+	const char *path = NULL;
+	if (http_receive->endpoint) path = http_receive->endpoint->path->str;
+	else if (http_receive->request && http_receive->request->url) path = http_receive->request->url->str;
+
+	return path;
+
+}
+
+static void http_access_json_client (LogRecord *record, const HttpReceive *http_receive) {
+
+	const char *peer = http_receive->cr->connection->ip;
+	const HttpRequest *request = http_receive->request;
+	const char *ip = (request && request->client_ip[0]) ? request->client_ip : peer;
+
+	log_record_text (record, "client", ip, strlen (ip));
+
+	// the proxy that forwarded it
+	if (strcmp (ip, peer)) log_record_text (record, "peer", peer, strlen (peer));
+
+}
+
+static void http_access_json_outcome (
+	LogRecord *record, const HttpReceive *http_receive, const char *outcome
+) {
+
+	if (outcome) log_record_label (record, "outcome", outcome);
+
+	if ((outcome == http_access_outcome_rejected) || (outcome == http_access_outcome_incomplete)) {
+		log_record_label (record, "reason", http_receive_status_str (http_receive->receive_status));
+	}
+
+	if (outcome == http_access_outcome_incomplete) {
+		log_record_label (record, "stage", cerver_http_stage_label (http_receive->stage));
+		log_record_label (
+			record, "parser", cerver_http_parser_error_string (cerver_http_parser_get_error (&http_receive->parser))
+		);
+	}
+
+}
+
+// the line of a request in JSON, a completed one has no outcome
+// the query, the headers and the body are never logged
+static void http_access_json (
+	const HttpReceive *http_receive, const double process_time, const char *outcome
+) {
+
+	LogRecord *record = cerver_log_record_start (LOG_TYPE_NONE, LOG_TYPE_HTTP);
+	if (record) {
+		log_record_label (record, "type", "access");
+
+		http_access_json_client (record, http_receive);
+
+		const char *path = http_access_json_path (http_receive);
+		if (path) {
+			// the method that the parser found: a request can be rejected before its headers are complete
+			const char *method = cerver_http_method_to_string ((CerverHttpMethod) http_receive->parser.head.method);
+			log_record_text (record, "method", method, strlen (method));
+			log_record_text (record, "route", path, strlen (path));
+		}
+
+		if (http_receive->status) log_record_integer (record, "status", (long long) http_receive->status);
+		log_record_integer (record, "received", (long long) http_receive->received);
+		log_record_integer (record, "sent", (long long) http_receive->sent);
+		log_record_seconds (record, "duration", process_time);
+
+		http_access_json_outcome (record, http_receive, outcome);
+
+		cerver_log_record_send (record);
+	}
+
+}
+
+#pragma endregion
 
 #pragma region log
 
@@ -84,7 +169,7 @@ static void http_access_file (
 
 }
 
-// logs a request that was answered by an endpoint and updates its stats,
+// logs a request that was answered by an endpoint,
 // an OPTIONS, a 405 or a redirect answered by the cerver only logs the url
 static void http_access_route (
 	const HttpReceive *http_receive, const double process_time
@@ -108,6 +193,15 @@ static void http_access_route (
 		http_access_id (http_receive)
 	);
 
+}
+
+// updates the stats of the endpoint that answered the request
+static void http_access_route_stats (
+	const HttpReceive *http_receive, const double process_time
+) {
+
+	const HttpEndpoint *endpoint = http_receive->endpoint;
+
 	if (endpoint) {
 		cerver_http_route_stats_update (
 			endpoint->stats, process_time, http_receive->received, http_receive->sent
@@ -130,18 +224,24 @@ static void http_access_completed (
 ) {
 
 	// a request that was looked for as a file and answered without one has no file to log: it has its url
-	if ((http_receive->type == HTTP_RECEIVE_TYPE_FILE) && http_receive->served_file) {
-		http_access_file (http_receive, process_time);
+	const bool file = (http_receive->type == HTTP_RECEIVE_TYPE_FILE) && http_receive->served_file;
+
+	if (cerver_log_is_json ()) {
+		http_access_json (
+			http_receive, process_time,
+			(http_receive->receive_status == HTTP_RECEIVE_STATUS_RESPONSE_FAILED) ? http_access_outcome_failed : NULL
+		);
 	}
 
-	else {
-		http_access_route (http_receive, process_time);
-	}
+	else if (file) http_access_file (http_receive, process_time);
+	else http_access_route (http_receive, process_time);
+
+	if (!file) http_access_route_stats (http_receive, process_time);
 
 }
 
 // no matching route to handle the request
-static void http_access_unhandled (
+static void http_access_unhandled_text (
 	const HttpReceive *http_receive, const double process_time
 ) {
 
@@ -156,13 +256,22 @@ static void http_access_unhandled (
 		(unsigned int) http_receive->status, http_receive->sent
 	);
 
+}
+
+static void http_access_unhandled (
+	const HttpReceive *http_receive, const double process_time
+) {
+
+	if (cerver_log_is_json ()) http_access_json (http_receive, process_time, http_access_outcome_unhandled);
+	else http_access_unhandled_text (http_receive, process_time);
+
 	CERVER_STATS_ADD (http_receive->http_cerver->n_unhandled_requests, 1);
 
 }
 
 // logs a request that was answered before its body was handled:
 // a failed authentication, a limit that was exceeded or a file that could not be saved
-static void http_access_rejected (
+static void http_access_rejected_text (
 	const HttpReceive *http_receive, const double process_time
 ) {
 
@@ -189,6 +298,15 @@ static void http_access_rejected (
 		http_access_separator (http_receive),
 		http_access_id (http_receive)
 	);
+
+}
+
+static void http_access_rejected (
+	const HttpReceive *http_receive, const double process_time
+) {
+
+	if (cerver_log_is_json ()) http_access_json (http_receive, process_time, http_access_outcome_rejected);
+	else http_access_rejected_text (http_receive, process_time);
 
 }
 
@@ -222,7 +340,7 @@ static void http_access_count_incomplete (const HttpReceive *http_receive) {
 }
 
 // the request was not completed
-static void http_access_incomplete (
+static void http_access_incomplete_text (
 	const HttpReceive *http_receive, const double process_time
 ) {
 
@@ -239,15 +357,24 @@ static void http_access_incomplete (
 		cerver_is_running (http_receive->cr->cerver), process_time
 	);
 
+}
+
+static void http_access_incomplete (
+	const HttpReceive *http_receive, const double process_time
+) {
+
+	if (cerver_log_is_json ()) http_access_json (http_receive, process_time, http_access_outcome_incomplete);
+	else http_access_incomplete_text (http_receive, process_time);
+
 	http_access_count_incomplete (http_receive);
 
 }
 
 #pragma endregion
 
-void http_access_request (const HttpReceive *http_receive) {
-
-	const double process_time = timer_get_current_time () - http_receive->start_time;
+static void http_access_status (
+	const HttpReceive *http_receive, const double process_time
+) {
 
 	switch (http_receive->receive_status) {
 		case HTTP_RECEIVE_STATUS_COMPLETED:
@@ -271,5 +398,27 @@ void http_access_request (const HttpReceive *http_receive) {
 			http_access_incomplete (http_receive, process_time);
 			break;
 	}
+
+}
+
+void http_access_request (const HttpReceive *http_receive) {
+
+	const double process_time = timer_get_current_time () - http_receive->start_time;
+
+	const HttpRequest *request = http_receive->request;
+
+	LogContext context;
+	if (request) {
+		cerver_log_context_start (&context, request->id, request->trace_id);
+		http_access_status (http_receive, process_time);
+	}
+
+	// there was no memory for it: it never completed
+	else {
+		cerver_log_context_start (&context, NULL, NULL);
+		http_access_incomplete (http_receive, process_time);
+	}
+
+	cerver_log_context_end (&context);
 
 }

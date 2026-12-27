@@ -23,6 +23,7 @@
 #include "cerver/client/connect.h"
 #include "cerver/client/events.h"
 #include "cerver/client/handler.h"
+#include "cerver/client/internal.h"
 #include "cerver/connection/data.h"
 #include "cerver/connection/end.h"
 #include "cerver/connection/internal.h"
@@ -101,11 +102,14 @@ void connection_wake_update (Connection *connection) {
 }
 
 // the receive loop has ended, the connection must not be used after its end
-static void connection_update_end (Client *client, Connection *connection) {
+static void connection_update_end (
+	Client *client, Connection *connection, const ClientThreadWork *work
+) {
 
 	client_connection_end_deferred (client, connection);
 
 	connection_update_current = NULL;
+	client_thread_work_end (work);
 
 	client_update_thread_ended (client);
 
@@ -122,10 +126,13 @@ static void connection_update_receive (
 
 	connection->receive_handle.state = RECEIVE_HANDLE_STATE_NORMAL;
 
+	// another thread can be closing it
+	(void) pthread_mutex_lock (&connection->socket->close_mutex);
 	(void) sock_set_timeout (
 		connection->socket->sock_fd,
 		connection->update_timeout
 	);
+	(void) pthread_mutex_unlock (&connection->socket->close_mutex);
 
 	// check if we have a custom receive method
 	if (connection->custom_receive) {
@@ -319,6 +326,9 @@ void *connection_update (void *client_connection_ptr) {
 
 		connection_update_current = cc->connection;
 
+		ClientThreadWork work = { NULL, NULL };
+		client_thread_work_start (&work, cc->client);
+
 		char client_name[THREAD_NAME_BUFFER_SIZE] = { 0 };
 		char connection_name[THREAD_NAME_BUFFER_SIZE] = { 0 };
 
@@ -369,7 +379,7 @@ void *connection_update (void *client_connection_ptr) {
 
 		client_connection_aux_delete (cc);
 
-		connection_update_end (client, connection);
+		connection_update_end (client, connection, &work);
 
 		#ifdef CONNECTION_DEBUG
 		cerver_log (

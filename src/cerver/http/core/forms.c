@@ -63,6 +63,7 @@
 #include "cerver/threads/worker.h"
 
 #include "cerver/utils/base64.h"
+#include "cerver/utils/internal.h"
 #include "cerver/utils/log.h"
 #include "cerver/utils/utils.h"
 
@@ -815,7 +816,11 @@ static const char *http_receive_mpart_saved_name (
 		multi_part->generated_filename_len = 0;
 		multi_part->generated_filename[0] = '\0';
 
+		// a thread that only parses the body does not have the request in its log
+		LogContext context;
+		cerver_log_context_start (&context, http_receive->request->id, http_receive->request->trace_id);
 		filename_generator (http_receive);
+		cerver_log_context_end (&context);
 
 		if (multi_part->generated_filename_len > 0) {
 			name = multi_part->generated_filename;

@@ -1343,6 +1343,8 @@ static const char http_response_vary_origin_and_encoding[] = { "Origin, Accept-E
 
 static const char http_response_vary_name[] = { "Vary" };
 
+static const char http_response_file_ranges_unit[] = { "bytes" };
+
 static const char http_response_hsts_name[] = { "Strict-Transport-Security" };
 
 // the headers of a response that a 304 keeps (RFC 9110 section 15.4.5)
@@ -3014,20 +3016,16 @@ static u8 http_response_send_file_pipe (
 }
 
 // adds the entity tag and the last modification of the file to the response
-// returns the length of the entity tag that was written in etag
-static size_t http_response_file_validators (
-	HttpResponse *response, const struct stat *filestatus, char *etag
+static void http_response_file_validators (
+	HttpResponse *response, const struct stat *filestatus, const char *etag
 ) {
 
-	const size_t etag_length = cerver_http_etag_from_file (filestatus, etag);
-	if (etag_length) (void) http_response_add_header (response, HTTP_HEADER_ETAG, etag);
+	if (*etag) (void) http_response_add_header (response, HTTP_HEADER_ETAG, etag);
 
 	char last_modified[HTTP_DATE_SIZE] = { 0 };
 	if (cerver_http_date_format (filestatus->st_mtime, last_modified)) {
 		(void) http_response_add_header (response, HTTP_HEADER_LAST_MODIFIED, last_modified);
 	}
-
-	return etag_length;
 
 }
 
@@ -3062,28 +3060,219 @@ static int http_response_file_open (const char *filename, struct stat *filestatu
 // the header was already sent, so only the bytes of the file are added to the stats,
 // the response ends where its header said when the file still has the expected bytes
 static u8 http_response_send_file_actual (
-	const HttpReceive *http_receive, const int file_fd, const size_t expected
+	const HttpReceive *http_receive, const int file_fd, const HttpRange *range
 ) {
 
 	size_t total_sent = 0;
 
+	off_t offset = range->start;
 	const u8 retval = http_response_send_file_pipe (
-		http_receive, file_fd, NULL, expected, &total_sent
+		http_receive, file_fd, &offset, range->length, &total_sent
 	);
 
 	http_response_sent_bytes (http_receive, total_sent);
 
-	if (!retval) http_response_body_sent (http_receive, total_sent, expected);
+	if (!retval) http_response_body_sent (http_receive, total_sent, range->length);
+
+	return retval;
+
+}
+
+// the file that is sent, once it was opened
+typedef struct HttpResponseFile {
+
+	CerverHttpStatus status;
+
+	const char *filename;
+	int fd;
+	const struct stat *filestatus;
+
+	// NULL for a file that a handler sends
+	const HttpResponseFileOptions *options;
+
+	HttpRange range;
+
+} HttpResponseFile;
+
+// a response with its own Vary does not get the one that the application set for all the responses, nor the one of
+// CORS: the file has all of them
+static void http_response_file_vary (const HttpReceive *http_receive, HttpResponse *response) {
+
+	const HttpHeaders *defaults = &http_receive->http_cerver->response_headers;
+	const HttpHeaderField *field = http_headers_find_with_name (
+		&response->headers, http_response_vary_name, sizeof (http_response_vary_name) - 1, 0
+	) ? NULL : http_headers_find_with_name (
+		defaults, http_response_vary_name, sizeof (http_response_vary_name) - 1, 0
+	);
+
+	const bool cors = http_receive->endpoint && http_receive->endpoint->resolved.cors;
+	(void) http_response_header_add_with_name (
+		response, http_response_vary_name,
+		cors ? http_response_vary_origin_and_encoding : http_response_vary_encoding
+	);
+
+	if (field) {
+		size_t length = 0;
+		const char *value = http_headers_field_value (defaults, field, &length);
+
+		(void) http_response_header_changed (
+			response, http_headers_add_with_name (
+				&response->headers, http_response_vary_name, sizeof (http_response_vary_name) - 1, value, length
+			), http_response_vary_name, value, length
+		);
+	}
+
+}
+
+// the headers that a 200, a 206 and a 304 have
+// returns 1 without the one that says that the file is compressed
+static u8 http_response_file_options_headers (
+	const HttpReceive *http_receive, HttpResponse *response, const HttpResponseFileOptions *options
+) {
+
+	u8 retval = 0;
+
+	if (options) {
+		if (options->cache_control) {
+			(void) http_response_add_header (response, HTTP_HEADER_CACHE_CONTROL, options->cache_control);
+		}
+
+		if (options->encoding) {
+			retval = http_response_add_header (response, HTTP_HEADER_CONTENT_ENCODING, options->encoding);
+		}
+
+		if (options->vary) http_response_file_vary (http_receive, response);
+	}
+
+	return retval;
+
+}
+
+// the part of the file that the request asks for, only a GET that gets a 200 can ask for one
+static HttpRangeResult http_response_file_range (
+	const HttpReceive *http_receive, HttpResponseFile *file,
+	const char *etag, const size_t etag_length
+) {
+
+	HttpRangeResult result = HTTP_RANGE_RESULT_NONE;
+
+	const HttpRequest *request = http_receive->request;
+
+	if (
+		(file->status == HTTP_STATUS_OK)
+		&& request && (request->method == REQUEST_METHOD_GET)
+		&& cerver_http_conditional_range_applies (request, etag, etag_length)
+	) {
+		const String *value = request->headers[HTTP_HEADER_RANGE];
+		result = cerver_http_range_parse (value->str, value->len, file->filestatus->st_size, &file->range);
+	}
+
+	if (result != HTTP_RANGE_RESULT_PARTIAL) {
+		file->range.start = 0;
+		file->range.length = (size_t) file->filestatus->st_size;
+		file->range.file_size = file->filestatus->st_size;
+	}
+
+	return result;
+
+}
+
+// returns 1 without one of the headers that a client needs to read the bytes that it gets
+static u8 http_response_file_headers (
+	const HttpReceive *http_receive, HttpResponse *response, const HttpResponseFile *file, const bool partial
+) {
+
+	u8 errors = 0;
+
+	response->status = partial ? (CerverHttpStatus) HTTP_STATUS_PARTIAL_CONTENT : file->status;
+
+	// the type of a compressed file is the one of its contents
+	http_response_add_content_type_header (
+		response, cerver_http_content_type_from_filename (file->options ? file->options->filename : file->filename)
+	);
+
+	http_response_add_content_length_header (response, file->range.length);
+
+	if (partial) {
+		errors |= http_response_add_custom_header (
+			response, HTTP_HEADER_CONTENT_RANGE, "bytes %lld-%lld/%lld",
+			(long long) file->range.start,
+			(long long) file->range.start + (long long) file->range.length - 1,
+			(long long) file->range.file_size
+		);
+	}
+
+	if (file->status == HTTP_STATUS_OK) {
+		(void) http_response_add_header (response, HTTP_HEADER_ACCEPT_RANGES, http_response_file_ranges_unit);
+	}
+
+	errors |= http_response_file_options_headers (http_receive, response, file->options);
+
+	return errors;
+
+}
+
+// a range that starts after the end of the file gets a 416 with the size of the file,
+// without the headers that the handler wrote for its contents
+static u8 http_response_send_file_unsatisfiable (
+	const HttpReceive *http_receive, const off_t file_size
+) {
+
+	u8 retval = 1;
+
+	HttpResponse *response = http_response_get ();
+	if (response) {
+		response->status = HTTP_STATUS_RANGE_NOT_SATISFIABLE;
+
+		(void) http_response_add_custom_header (
+			response, HTTP_HEADER_CONTENT_RANGE, "bytes */%lld", (long long) file_size
+		);
+
+		(void) http_response_add_content_length_header (response, 0);
+
+		http_response_compile_header (response);
+
+		retval = http_response_send_message (
+			http_receive, response->status, &response->headers,
+			response->header, response->header_len, NULL, 0, 0
+		);
+
+		http_response_return (response);
+	}
+
+	return retval;
+
+}
+
+static u8 http_response_send_file_contents (
+	const HttpReceive *http_receive, const HttpResponse *response, const HttpResponseFile *file
+) {
+
+	u8 retval = 1;
+
+	// a HEAD request only receives the header
+	if (http_response_is_head (http_receive)) {
+		retval = http_response_send_message (
+			http_receive, response->status, &response->headers,
+			response->header, response->header_len, NULL, 0, 0
+		);
+	}
+
+	// pipe header
+	else if (!http_response_send_message (
+		http_receive, response->status, &response->headers,
+		response->header, response->header_len, NULL, 0,
+		HTTP_RESPONSE_SEND_OPTION_HEADER_ONLY
+	)) {
+		retval = http_response_send_file_actual (http_receive, file->fd, &file->range);
+	}
 
 	return retval;
 
 }
 
 static u8 http_response_send_file_opened (
-	const HttpReceive *http_receive,
-	const CerverHttpStatus status,
-	const char *filename, const int file_fd,
-	const struct stat *filestatus
+	const HttpReceive *http_receive, HttpResponseFile *file
 ) {
 
 	u8 retval = 1;
@@ -3092,58 +3281,79 @@ static u8 http_response_send_file_opened (
 	// a request without one takes a new response
 	HttpResponse *written = http_response_writer_take ((HttpReceive *) http_receive);
 	HttpResponse *response = written ? written : http_response_get ();
-	if (!response) return retval;
+	if (response) {
+		char etag[HTTP_ETAG_SIZE] = { 0 };
+		const size_t etag_length = cerver_http_etag_from_file (file->filestatus, etag);
 
-	// generate header
-	response->status = status;
-	http_response_add_content_type_header (
-		response, cerver_http_content_type_from_filename (filename)
-	);
+		// If-None-Match is checked before Range (RFC 9110 section 13.2.2)
+		const bool not_modified = (file->status == HTTP_STATUS_OK)
+			&& cerver_http_conditional_not_modified (
+				http_receive->request, etag, etag_length, file->filestatus->st_mtime
+			);
 
-	http_response_add_content_length_header (response, filestatus->st_size);
+		const HttpRangeResult result = http_response_file_range (http_receive, file, etag, etag_length);
 
-	char etag[HTTP_ETAG_SIZE] = { 0 };
-	const size_t etag_length = http_response_file_validators (response, filestatus, etag);
+		if (!not_modified && (result == HTTP_RANGE_RESULT_UNSATISFIABLE)) {
+			retval = http_response_send_file_unsatisfiable (http_receive, file->filestatus->st_size);
+		}
 
-	http_response_compile_header (response);
+		else if (!http_response_file_headers (http_receive, response, file, result == HTTP_RANGE_RESULT_PARTIAL)) {
+			http_response_file_validators (response, file->filestatus, etag);
 
-	#ifdef HTTP_RESPONSE_DEBUG
-	cerver_log_msg ("\n%s\n", (const char *) response->header);
-	#endif
+			http_response_compile_header (response);
 
-	if (
-		(status == HTTP_STATUS_OK)
-		&& cerver_http_conditional_not_modified (
-			http_receive->request, etag, etag_length, filestatus->st_mtime
-		)
-	) {
-		retval = http_response_send_not_modified_header (
-			http_receive, response->header, response->header_len
-		);
+			#ifdef HTTP_RESPONSE_DEBUG
+			cerver_log_msg ("\n%s\n", (const char *) response->header);
+			#endif
+
+			retval = not_modified ?
+				http_response_send_not_modified_header (http_receive, response->header, response->header_len) :
+				http_response_send_file_contents (http_receive, response, file);
+		}
+
+		// a written response goes back to the cache of its thread, the other one to its pool
+		if (written) http_response_delete (written);
+		else http_response_return (response);
 	}
 
-	// a HEAD request only receives the header
-	else if (http_response_is_head (http_receive)) {
-		retval = http_response_send_message (
-			http_receive, status, &response->headers,
-			response->header, response->header_len, NULL, 0, 0
-		);
+	return retval;
+
+}
+
+// a file of Zstandard with a big window would be an error in the client
+static bool http_response_file_is_readable (const int file_fd, const HttpResponseFileOptions *options) {
+
+	bool readable = true;
+
+	if (options && options->zstd) {
+		u8 header[HTTP_COMPRESSION_ZSTD_HEADER_SIZE] = { 0 };
+		const ssize_t length = pread (file_fd, header, HTTP_COMPRESSION_ZSTD_HEADER_SIZE, 0);
+
+		readable = (length > 0) && cerver_http_compression_zstd_is_readable (header, (size_t) length);
 	}
 
-	// pipe header
-	else if (!http_response_send_message (
-		http_receive, status, &response->headers,
-		response->header, response->header_len, NULL, 0,
-		HTTP_RESPONSE_SEND_OPTION_HEADER_ONLY
-	)) {
-		retval = http_response_send_file_actual (
-			http_receive, file_fd, (size_t) filestatus->st_size
-		);
-	}
+	return readable;
 
-	// a written response goes back to the cache of its thread, the other one to its pool
-	if (written) http_response_delete (written);
-	else http_response_return (response);
+}
+
+u8 http_response_send_file_with_options (
+	const HttpReceive *http_receive,
+	const CerverHttpStatus status,
+	const char *filename, struct stat *filestatus,
+	const HttpResponseFileOptions *options
+) {
+
+	u8 retval = 1;
+
+	const int file_fd = http_response_file_open (filename, filestatus);
+	if (file_fd > -1) {
+		if (http_response_file_is_readable (file_fd, options)) {
+			HttpResponseFile file = { status, filename, file_fd, filestatus, options, { 0, 0, 0 } };
+			retval = http_response_send_file_opened (http_receive, &file);
+		}
+
+		(void) close (file_fd);
+	}
 
 	return retval;
 
@@ -3156,16 +3366,7 @@ u8 http_response_send_file_internal (
 	struct stat *filestatus
 ) {
 
-	u8 retval = 1;
-
-	const int file_fd = http_response_file_open (filename, filestatus);
-	if (file_fd > -1) {
-		retval = http_response_send_file_opened (http_receive, status, filename, file_fd, filestatus);
-
-		(void) close (file_fd);
-	}
-
-	return retval;
+	return http_response_send_file_with_options (http_receive, status, filename, filestatus, NULL);
 
 }
 
@@ -3436,8 +3637,7 @@ static u8 http_response_handle_video_unsatisfiable (
 
 		retval = http_response_send_message (
 			http_receive, response->status, &response->headers,
-			response->header, response->header_len, NULL, 0,
-			HTTP_RESPONSE_SEND_OPTION_HEADER_ONLY
+			response->header, response->header_len, NULL, 0, 0
 		);
 
 		http_response_return (response);

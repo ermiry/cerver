@@ -48,6 +48,21 @@ CERVER_EXPORT void cerver_http_set_request_id (
 );
 
 /**
+ * @brief Sets whether the traceparent of every request is read (W3C Trace Context).
+ *
+ * Its trace id is returned by cerver_http_request_trace_id () and goes in the log in JSON, see
+ * cerver_log_set_format (). A traceparent that is not valid, or that a request has twice, is ignored; cerver does not
+ * create one, and it does not send it.
+ *
+ * @param[in,out] http_cerver the CerverHttp, NULL is ignored
+ * @param[in] trace_context true to read it, the default is #CERVER_HTTP_DEFAULT_TRACE_CONTEXT
+ * @since 3.0b-33
+ */
+CERVER_EXPORT void cerver_http_set_trace_context (
+	CerverHttp *http_cerver, const bool trace_context
+);
+
+/**
  * @brief Sets the smallest body that is compressed.
  *
  * @param[in,out] http_cerver the CerverHttp

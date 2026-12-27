@@ -64,6 +64,10 @@
 
 #pragma region public
 
+static const u32 cerver_http_static_path_formats = (
+	CERVER_HTTP_PRECOMPRESSED_GZIP | CERVER_HTTP_PRECOMPRESSED_BROTLI | CERVER_HTTP_PRECOMPRESSED_ZSTD
+);
+
 static HttpStaticPath *cerver_http_static_path_new (void) {
 
 	HttpStaticPath *http_static_path = (HttpStaticPath *) malloc (sizeof (HttpStaticPath));
@@ -77,6 +81,9 @@ static HttpStaticPath *cerver_http_static_path_new (void) {
 		http_static_path->authentication_handler = NULL;
 
 		http_static_path->hidden_files = false;
+
+		http_static_path->cache_control = NULL;
+		http_static_path->precompressed = CERVER_HTTP_PRECOMPRESSED_NONE;
 	}
 
 	return http_static_path;
@@ -89,6 +96,7 @@ void cerver_http_static_path_delete (void *http_static_path_ptr) {
 		HttpStaticPath *http_static_path = (HttpStaticPath *) http_static_path_ptr;
 
 		str_delete (http_static_path->path);
+		str_delete (http_static_path->cache_control);
 
 		free (http_static_path);
 	}
@@ -154,6 +162,54 @@ void cerver_http_static_path_set_hidden_files (
 ) {
 
 	if (static_path) static_path->hidden_files = hidden_files;
+
+}
+
+static bool cerver_http_static_path_cache_control_is_valid (const char *cache_control) {
+
+	bool valid = *cache_control && (strlen (cache_control) < HTTP_STATIC_PATH_CACHE_CONTROL_SIZE);
+	for (const char *current = cache_control; valid && *current; current++) {
+		valid = !iscntrl ((unsigned char) *current);
+	}
+
+	return valid;
+
+}
+
+u8 cerver_http_static_path_set_cache_control (
+	HttpStaticPath *static_path, const char *cache_control
+) {
+
+	u8 retval = 1;
+
+	if (static_path && (!cache_control || cerver_http_static_path_cache_control_is_valid (cache_control))) {
+		String *value = cache_control ? str_new (cache_control) : NULL;
+
+		if (!cache_control || (value && value->str)) {
+			str_delete (static_path->cache_control);
+			static_path->cache_control = value;
+			retval = 0;
+		}
+
+		else str_delete (value);
+	}
+
+	return retval;
+
+}
+
+u8 cerver_http_static_path_set_precompressed (
+	HttpStaticPath *static_path, const u32 formats
+) {
+
+	u8 retval = 1;
+
+	if (static_path && !(formats & ~cerver_http_static_path_formats)) {
+		static_path->precompressed = formats;
+		retval = 0;
+	}
+
+	return retval;
 
 }
 

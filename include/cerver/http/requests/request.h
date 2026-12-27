@@ -114,6 +114,19 @@ CERVER_EXPORT CerverHttpView cerver_http_request_id (
 );
 
 /**
+ * @brief Returns the trace id of a request, the one of its traceparent (W3C Trace Context).
+ *
+ * @param[in] context the context of the request
+ * @return 32 hexadecimal digits; no value when the cerver does not use the trace context
+ * (cerver_http_set_trace_context ()), or without a valid traceparent
+ * @note The client chooses it, like the id of a request: use it to search, never as a proof of who it is.
+ * @since 3.0b-33
+ */
+CERVER_EXPORT CerverHttpView cerver_http_request_trace_id (
+	const CerverHttpContext *context
+);
+
+/**
  * @brief Returns the address of the client of a request: the peer of its connection, or the one that a trusted
  * proxy forwarded.
  *

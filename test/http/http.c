@@ -729,9 +729,19 @@ static void http_tests_main (void) {
 // the HTTP client runs alone to be repeated, for each backend of its event loop
 #define CLIENT_ONLY_VARIABLE				"CLIENT_ONLY"
 
+// the lines of the requests in the log run alone to be repeated, for each backend of the loops
+#define LOG_ONLY_VARIABLE					"LOG_ONLY"
+
 int main (void) {
 
 	test_output_init ();
+
+	if (getenv (LOG_ONLY_VARIABLE)) {
+		http_tests_files ();
+		http_tests_metric ();
+		http_tests_log ();
+		return 0;
+	}
 
 	if (getenv (CLIENT_ONLY_VARIABLE)) {
 		http_tests_client ();
@@ -854,6 +864,15 @@ int main (void) {
 	http_tests_loop ();
 
 	http_tests_limiter ();
+
+	// the ranges, the cache and the compressed files
+	http_tests_files ();
+
+	// the metrics of the application
+	http_tests_metric ();
+
+	// the lines of the requests in JSON
+	http_tests_log ();
 
 	http_tests_secure ();
 	http_tests_tls ();

@@ -262,6 +262,12 @@ static const char secure_aborted_request[] = "GET /secure/aborted HTTP/1.1\r\nHo
 static const char secure_aborted_old_request[] = "GET /secure/aborted HTTP/1.0\r\n\r\n";
 static const char secure_upload_head[] =
 	"POST /secure/upload HTTP/1.1\r\nHost: localhost\r\nContent-Length: 4194304\r\n\r\n";
+// the first byte of the ranges
+#define SECURE_RANGE_START					101
+
+static const char secure_file_range_request[] = "GET /secure/file HTTP/1.1\r\nHost: localhost\r\nRange: bytes=101-\r\n\r\n";
+static const char secure_cut_range_request[] = "GET /secure/cut HTTP/1.1\r\nHost: localhost\r\nRange: bytes=101-\r\n\r\n";
+
 static const char secure_cut_request[] = "GET /secure/cut HTTP/1.1\r\nHost: localhost\r\n\r\n";
 static const char secure_empty_request[] = "GET /secure/empty HTTP/1.1\r\nHost: localhost\r\n\r\n";
 static const char secure_deferred_body[] = "late";
@@ -4774,7 +4780,7 @@ static void test_secure_reset (void) {
 // a file that is cut while its response is sent: its loop reads less bytes than the head of its response said, so
 // its output fails and the connection ends without the close_notify that would say that the response was whole.
 // Its client never takes what it got as the response, and the cerver goes on
-static void test_secure_file_cut (void) {
+static void secure_file_cut (const char *request) {
 
 	SecureServer *server = secure_server_start (NULL);
 
@@ -4784,7 +4790,7 @@ static void test_secure_file_cut (void) {
 
 	SecureClient *client = secure_client_connect (server);
 
-	secure_client_send (client, secure_cut_request);
+	secure_client_send (client, request);
 
 	SecureAnswer answer;
 	(void) memset (&answer, 0, sizeof (SecureAnswer));
@@ -4806,6 +4812,46 @@ static void test_secure_file_cut (void) {
 
 	client = secure_client_connect (server);
 	secure_client_thread (client, secure_thread_request, SECURE_EVENTS_THREAD);
+	secure_client_delete (client);
+
+	secure_server_stop (server);
+
+}
+
+static void test_secure_file_cut (void) {
+
+	secure_file_cut (secure_cut_request);
+	secure_file_cut (secure_cut_range_request);
+
+}
+
+// the records of a range only have its bytes
+static void test_secure_file_range (void) {
+
+	SecureServer *server = secure_server_start (NULL);
+
+	SecureClient *client = secure_client_connect (server);
+
+	SecureAnswer answer;
+	(void) memset (&answer, 0, sizeof (SecureAnswer));
+
+	secure_client_send (client, secure_file_range_request);
+	test_check_true (secure_client_answer (client, &answer));
+	test_check_unsigned_eq (answer.status, HTTP_STATUS_PARTIAL_CONTENT, NULL);
+	test_check_unsigned_eq ((unsigned int) answer.body_length, (unsigned int) (SECURE_FILE_SIZE - SECURE_RANGE_START), NULL);
+
+	bool equal = true;
+	for (size_t index = 0; equal && (index < answer.body_length); index++) {
+		equal = (answer.body[index] == secure_pattern (index + SECURE_RANGE_START));
+	}
+
+	test_check (equal, "the body is not the range of the file");
+
+	// the whole file, in the same connection
+	secure_client_send (client, secure_file_request);
+	test_check_true (secure_client_answer (client, &answer));
+	secure_body_check (&answer, SECURE_FILE_SIZE);
+
 	secure_client_delete (client);
 
 	secure_server_stop (server);
@@ -6736,6 +6782,7 @@ void http_tests_secure (void) {
 	test_run (test_secure_http2_ended_sending);
 	test_run (test_secure_http2_file_cut);
 	test_run (test_secure_file_cut);
+	test_run (test_secure_file_range);
 	test_run (test_secure_file_empty);
 	test_run (test_secure_reset);
 	test_run (test_secure_key_updates);

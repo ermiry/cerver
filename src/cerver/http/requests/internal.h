@@ -48,6 +48,11 @@
 /** @brief The size of the id of a request, with its terminator. */
 #define HTTP_REQUEST_ID_SIZE			(HTTP_REQUEST_ID_LENGTH + 1)
 
+/** @brief The length of a trace id: 32 hexadecimal digits. */
+#define HTTP_REQUEST_TRACE_ID_LENGTH	32
+/** @brief The size of a trace id and its terminator. */
+#define HTTP_REQUEST_TRACE_ID_SIZE		(HTTP_REQUEST_TRACE_ID_LENGTH + 1)
+
 /** @brief The length of a UUID v4, "xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx". */
 #define HTTP_REQUEST_ID_UUID_LENGTH		36
 
@@ -207,6 +212,12 @@ struct _HttpRequest {
 
 	/** @brief Its id when the cerver identifies its requests, "" if it does not. */
 	char id[HTTP_REQUEST_ID_SIZE];
+	/**
+	 * @brief The trace id of its traceparent, "" without a valid one, see cerver_http_set_trace_context ().
+	 *
+	 * @since 3.0b-33
+	 */
+	char trace_id[HTTP_REQUEST_TRACE_ID_SIZE];
 
 	/** @brief The address of the client: the peer, or the one forwarded by a trusted proxy. */
 	char client_ip[HTTP_REQUEST_CLIENT_IP_SIZE];
@@ -355,6 +366,32 @@ CERVER_PRIVATE CerverHttpMethod http_request_get_method (
 CERVER_PRIVATE const char *http_request_get_id (
 	const HttpRequest *http_request
 );
+
+/**
+ * @brief Copies the trace id of a traceparent: `<version>-<trace id>-<parent id>-<flags>`, in lowercase.
+ *
+ * The version ff, an id with only zeros and a version 00 with something else after its flags are not valid; a higher
+ * version is read like the 00.
+ *
+ * @param[in] value the traceparent, it can be NULL
+ * @param[in] length its length
+ * @param[out] trace_id where the trace id is written, #HTTP_REQUEST_TRACE_ID_SIZE bytes; "" when it is not valid
+ * @return true if it is valid
+ * @note For the internal methods of cerver.
+ * @since 3.0b-33
+ */
+CERVER_PRIVATE bool http_request_trace_id_parse (
+	const char *value, const size_t length, char *trace_id
+);
+
+/**
+ * @brief Sets the trace id of a request from its traceparent; one that the request has twice is ignored.
+ *
+ * @param[in,out] http_request the request
+ * @note For the internal methods of cerver.
+ * @since 3.0b-33
+ */
+CERVER_PRIVATE void http_request_resolve_trace_id (HttpRequest *http_request);
 
 /**
  * @brief Returns the address of the client that sent a request.
