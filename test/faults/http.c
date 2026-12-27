@@ -26,6 +26,7 @@
 #include "cerver/http/core/internal.h"
 #include <cerver/http/core/metrics.h>
 #include <cerver/http/core/pairs.h>
+#include <cerver/http/core/pool.h>
 #include <cerver/http/core/public.h>
 #include <cerver/http/core/routes.h>
 #include <cerver/http/core/stats.h>
@@ -59,6 +60,10 @@
 #define FAULTS_HTTP_JSON_KEY			"value"
 #define FAULTS_HTTP_JSON_VALUE			7
 #define FAULTS_HTTP_JSON_BODY			"{\"value\": 7}"
+
+// the allocations of an external pool: its queue and itself
+#define FAULTS_HTTP_EXTERNAL_NAME		"python"
+#define FAULTS_HTTP_EXTERNAL_ALLOCATIONS	2
 
 // a message longer than the json bodies that are written in the stack
 #define FAULTS_HTTP_JSON_LONG_VALUE_SIZE	512
@@ -515,6 +520,37 @@ static void faults_http_fields_grow (void) {
 
 }
 
+// an external pool is its queue and itself: without memory for either there is no pool and nothing is kept
+static void faults_http_external_pool (void) {
+
+	Cerver *cerver = cerver_create_web (FAULTS_CERVER_HTTP_NAME, FAULTS_CERVER_HTTP_PORT, CERVER_DEFAULT_CONNECTION_QUEUE);
+	test_check_ptr (cerver);
+
+	CerverHttp *http_cerver = cerver_http_get (cerver);
+
+	for (unsigned int passed = 0; passed < FAULTS_HTTP_EXTERNAL_ALLOCATIONS; passed++) {
+		const unsigned int triggered = faults_triggered (FAULTS_FUNCTION_CALLOC);
+
+		faults_watch_start (FAULTS_ANY_SIZE);
+		faults_arm_after (FAULTS_FUNCTION_CALLOC, true, FAULTS_ANY_SIZE, passed);
+		HttpPool *pool = cerver_http_pool_create_external (http_cerver, FAULTS_HTTP_EXTERNAL_NAME);
+		faults_disarm (FAULTS_FUNCTION_CALLOC);
+		faults_watch_stop ();
+
+		test_check_unsigned_eq (faults_triggered (FAULTS_FUNCTION_CALLOC), triggered + 1, "the pool did not fail");
+		test_check_null_ptr (pool);
+		test_check_unsigned_eq (faults_watch_alive (), 0, "the pool that failed kept memory");
+		test_check_null_ptr (cerver_http_pool_get_with_name (http_cerver, FAULTS_HTTP_EXTERNAL_NAME));
+	}
+
+	HttpPool *pool = cerver_http_pool_create_external (http_cerver, FAULTS_HTTP_EXTERNAL_NAME);
+	test_check_ptr (pool);
+
+	test_check_unsigned_eq (cerver_teardown (cerver), 0, NULL);
+	test_check_unsigned_eq (cerver_http_pool_delete_external (pool), 0, NULL);
+
+}
+
 #pragma endregion
 
 // a response whose header could not be allocated is not compiled with only its body
@@ -738,6 +774,8 @@ void faults_tests_http (void) {
 
 	faults_http_routes_listeners ();
 	faults_http_tree ();
+
+	faults_http_external_pool ();
 
 	(void) printf ("Done!\n");
 
