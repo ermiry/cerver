@@ -1044,6 +1044,19 @@ void cerver_request_get_file (Packet *packet) {
 
 }
 
+// the client sends the bytes of the file after its packet, where they would be read as packets:
+// its connection is ended, and what it already received is discarded
+static void cerver_request_send_file_end (const Packet *packet) {
+
+	// the connection of a load balancer is of all its clients, and it only routes complete packets
+	if (packet->connection && !packet->header.route_id) {
+		packet->connection->receive_handle.state = RECEIVE_HANDLE_STATE_LOST;
+
+		(void) connection_drop_request (packet->connection);
+	}
+
+}
+
 static inline void cerver_request_send_file_actual (Packet *packet) {
 
 	FileCerver *file_cerver = (FileCerver *) packet->cerver->cerver_data;
@@ -1101,6 +1114,8 @@ static inline void cerver_request_send_file_actual (Packet *packet) {
 		);
 
 		CERVER_STATS_ADD (file_cerver->stats->n_bad_files_upload_requests, 1);
+
+		cerver_request_send_file_end (packet);
 	}
 
 }
