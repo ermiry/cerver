@@ -211,7 +211,7 @@ $(PARSEROBJS): CFLAGS += -fvisibility=hidden
 
 $(SLIB):
 	$(MAKE) $(OBJECTS)
-	$(CC) $(OBJECTS) $(LIB) -shared -o $(TARGETDIR)/$(SLIB)
+	$(CC) $(OBJECTS) $(LIB) -shared -Wl,-soname,$(SLIB) -o $(TARGETDIR)/$(SLIB)
 
 # compile sources
 $(BUILDDIR)/%.$(OBJEXT): $(SRCDIR)/%.$(SRCEXT)
