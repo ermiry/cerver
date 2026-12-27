@@ -532,6 +532,11 @@ struct Http2Actions {
 	u32 peer_table_size;
 	bool peer_table_size_set;
 
+	// the last and the largest initial windows of a SETTINGS frame
+	u32 peer_window;
+	u32 peer_window_largest;
+	bool peer_window_set;
+
 	const u8 *ping;
 
 	// the data of a stream that goes to its WebSocket, with a reference of the stream, and its client ended it

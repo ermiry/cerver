@@ -2371,19 +2371,45 @@ static void http2_connection_on_reset (
 
 }
 
-// a new window of the streams of the client changes the one of each stream that is open
-static Http2Error http2_connection_set_peer_window (Http2Connection *connection, const u32 value) {
+// the values of a frame are applied in their order (RFC 9113 section 6.5.3), and the windows of the streams only once
+static Http2Error http2_actions_peer_window (Http2Actions *actions, const u32 value) {
 
-	Http2Error error = (value > HTTP2_WINDOW_MAX_SIZE) ? HTTP2_ERROR_FLOW_CONTROL_ERROR : HTTP2_ERROR_NO_ERROR;
+	const Http2Error error = (value > HTTP2_WINDOW_MAX_SIZE) ? HTTP2_ERROR_FLOW_CONTROL_ERROR : HTTP2_ERROR_NO_ERROR;
+
+	if (error == HTTP2_ERROR_NO_ERROR) {
+		if (!actions->peer_window_set || (value > actions->peer_window_largest)) actions->peer_window_largest = value;
+
+		actions->peer_window = value;
+		actions->peer_window_set = true;
+	}
+
+	return error;
+
+}
+
+// a new window of the streams of the client changes the one of each stream that is open: the largest value of the
+// frame also has to fit in it
+static Http2Error http2_connection_set_peer_window (Http2Connection *connection, const Http2Actions *actions) {
+
+	Http2Error error = HTTP2_ERROR_NO_ERROR;
+
+	const u32 previous = connection->peer_initial_window_size;
 
 	const unsigned int size = connection->settings.max_concurrent_streams;
 	for (unsigned int index = 0; (error == HTTP2_ERROR_NO_ERROR) && (index < size); index++) {
 		Http2Stream *stream = connection->streams[index];
 
-		if (stream) error = http2_window_adjust (&stream->send_window, connection->peer_initial_window_size, value);
+		if (stream) {
+			i64 largest = stream->send_window;
+			error = http2_window_adjust (&largest, previous, actions->peer_window_largest);
+
+			if (error == HTTP2_ERROR_NO_ERROR) {
+				error = http2_window_adjust (&stream->send_window, previous, actions->peer_window);
+			}
+		}
 	}
 
-	if (error == HTTP2_ERROR_NO_ERROR) connection->peer_initial_window_size = value;
+	if (error == HTTP2_ERROR_NO_ERROR) connection->peer_initial_window_size = actions->peer_window;
 
 	return error;
 
@@ -2419,7 +2445,7 @@ static Http2Error http2_connection_setting (
 			break;
 
 		case HTTP2_SETTING_INITIAL_WINDOW_SIZE:
-			error = http2_connection_set_peer_window (connection, value);
+			error = http2_actions_peer_window (actions, value);
 			break;
 
 		case HTTP2_SETTING_MAX_FRAME_SIZE:
@@ -2475,6 +2501,10 @@ static void http2_connection_on_settings (
 		http2_frame_setting_read (payload, index, &setting, &value);
 
 		actions->error = http2_connection_setting (connection, setting, value, actions);
+	}
+
+	if ((actions->error == HTTP2_ERROR_NO_ERROR) && actions->peer_window_set) {
+		actions->error = http2_connection_set_peer_window (connection, actions);
 	}
 
 	actions->acknowledge_settings = (actions->error == HTTP2_ERROR_NO_ERROR);
