@@ -13,13 +13,13 @@
 
 #include "cerver/compression/gzip.h"
 
+#include "cerver/http/core/public.h"
+
 #include "cerver/http/responses/compression.h"
 
 static const char cerver_http_compression_gzip_name[] = { HTTP_COMPRESSION_ENCODING };
-static const size_t cerver_http_compression_gzip_name_length = 4;
 
 static const char cerver_http_compression_x_gzip_name[] = { "x-gzip" };
-static const size_t cerver_http_compression_x_gzip_name_length = 6;
 
 static const char cerver_http_compression_any_name = '*';
 
@@ -108,28 +108,86 @@ static bool cerver_http_compression_coding_is (
 
 }
 
-// sets the quality of gzip and of "*" from one item of the list
+// the names of a coding, the second one is NULL when it only has one
+typedef struct HttpCompressionCoding {
+
+	const char *name;
+	const char *alias;
+
+} HttpCompressionCoding;
+
+static const HttpCompressionCoding cerver_http_compression_gzip_coding = {
+	cerver_http_compression_gzip_name, cerver_http_compression_x_gzip_name
+};
+
+static const HttpCompressionCoding cerver_http_compression_identity_coding = { "identity", NULL };
+
+// sets the quality of the coding and of "*" from one item of the list
 static void cerver_http_compression_accept_item (
 	const char *item, const char *item_end,
-	double *gzip_quality, double *any_quality
+	const HttpCompressionCoding *coding,
+	double *coding_quality, double *any_quality
 ) {
 
 	const char *parameters = (const char *) memchr (item, cerver_http_compression_parameter_separator, (size_t) (item_end - item));
-	const char *coding_end = cerver_http_compression_trim_end (item, parameters ? parameters : item_end);
-	const size_t coding_length = (size_t) (coding_end - item);
+	const char *name_end = cerver_http_compression_trim_end (item, parameters ? parameters : item_end);
+	const size_t name_length = (size_t) (name_end - item);
 
 	const double quality = parameters ? cerver_http_compression_quality (parameters, item_end) : HTTP_COMPRESSION_DEFAULT_QUALITY;
 
 	if (
-		cerver_http_compression_coding_is (item, coding_length, cerver_http_compression_gzip_name, cerver_http_compression_gzip_name_length)
-		|| cerver_http_compression_coding_is (item, coding_length, cerver_http_compression_x_gzip_name, cerver_http_compression_x_gzip_name_length)
+		cerver_http_compression_coding_is (item, name_length, coding->name, strlen (coding->name))
+		|| (coding->alias && cerver_http_compression_coding_is (item, name_length, coding->alias, strlen (coding->alias)))
 	) {
-		*gzip_quality = quality;
+		*coding_quality = quality;
 	}
 
-	else if ((coding_length == 1) && (*item == cerver_http_compression_any_name)) {
+	else if ((name_length == 1) && (*item == cerver_http_compression_any_name)) {
 		*any_quality = quality;
 	}
+
+}
+
+// the qualities of the coding and of "*" in the value, the ones that it does not have are not changed
+static void cerver_http_compression_accept (
+	const char *accept_encoding, const size_t length,
+	const HttpCompressionCoding *coding,
+	double *coding_quality, double *any_quality
+) {
+
+	const char *end = accept_encoding + length;
+	const char *current = accept_encoding;
+	while (current < end) {
+		current = cerver_http_compression_trim_start (current, end);
+
+		const size_t remaining = (current < end) ? (size_t) (end - current) : 0;
+		const char *item_end = remaining ?
+			(const char *) memchr (current, cerver_http_compression_list_separator, remaining) : NULL;
+
+		if (!item_end) item_end = end;
+
+		if (item_end > current) {
+			cerver_http_compression_accept_item (current, item_end, coding, coding_quality, any_quality);
+		}
+
+		current = item_end + 1;
+	}
+
+}
+
+// a coding named explicitly takes precedence over "*"
+static double cerver_http_compression_coding_quality (
+	const char *accept_encoding, const size_t length, const HttpCompressionCoding *coding
+) {
+
+	double coding_quality = HTTP_COMPRESSION_UNSET_QUALITY;
+	double any_quality = HTTP_COMPRESSION_UNSET_QUALITY;
+
+	if (accept_encoding) {
+		cerver_http_compression_accept (accept_encoding, length, coding, &coding_quality, &any_quality);
+	}
+
+	return (coding_quality > HTTP_COMPRESSION_UNSET_QUALITY) ? coding_quality : any_quality;
 
 }
 
@@ -137,33 +195,140 @@ bool cerver_http_compression_accepts_gzip (
 	const char *accept_encoding, const size_t length
 ) {
 
-	double gzip_quality = HTTP_COMPRESSION_UNSET_QUALITY;
+	return cerver_http_compression_coding_quality (
+		accept_encoding, length, &cerver_http_compression_gzip_coding
+	) > 0;
+
+}
+
+// the quality of the file as it is, only when the request names it
+static double cerver_http_compression_identity_quality (
+	const char *accept_encoding, const size_t length
+) {
+
+	double quality = HTTP_COMPRESSION_UNSET_QUALITY;
 	double any_quality = HTTP_COMPRESSION_UNSET_QUALITY;
 
 	if (accept_encoding) {
-		const char *end = accept_encoding + length;
-		const char *current = accept_encoding;
-		while (current < end) {
-			current = cerver_http_compression_trim_start (current, end);
+		cerver_http_compression_accept (
+			accept_encoding, length, &cerver_http_compression_identity_coding, &quality, &any_quality
+		);
+	}
 
-			const size_t remaining = (current < end) ? (size_t) (end - current) : 0;
-			const char *item_end = remaining ?
-				(const char *) memchr (current, cerver_http_compression_list_separator, remaining) : NULL;
+	return quality;
 
-			if (!item_end) item_end = end;
+}
 
-			if (item_end > current) {
-				cerver_http_compression_accept_item (current, item_end, &gzip_quality, &any_quality);
+// the formats of the files, from the first one that is used between equal qualities
+static const struct {
+
+	u32 format;
+	HttpCompressionCoding coding;
+
+} cerver_http_compression_formats[HTTP_COMPRESSION_N_FORMATS] = {
+	{ CERVER_HTTP_PRECOMPRESSED_BROTLI, { "br", NULL } },
+	{ CERVER_HTTP_PRECOMPRESSED_ZSTD, { "zstd", NULL } },
+	{ CERVER_HTTP_PRECOMPRESSED_GZIP, { cerver_http_compression_gzip_name, cerver_http_compression_x_gzip_name } }
+};
+
+size_t cerver_http_compression_formats_accepted (
+	const char *accept_encoding, const size_t length,
+	const u32 formats, u32 *accepted
+) {
+
+	size_t n_accepted = 0;
+	double qualities[HTTP_COMPRESSION_N_FORMATS] = { 0 };
+
+	const double identity = cerver_http_compression_identity_quality (accept_encoding, length);
+
+	for (size_t i = 0; i < HTTP_COMPRESSION_N_FORMATS; i++) {
+		const double quality = (formats & cerver_http_compression_formats[i].format) ?
+			cerver_http_compression_coding_quality (
+				accept_encoding, length, &cerver_http_compression_formats[i].coding
+			) : HTTP_COMPRESSION_UNSET_QUALITY;
+
+		// the request can prefer the file as it is
+		if ((quality > 0) && (quality >= identity)) {
+			size_t position = n_accepted;
+			while (position && (qualities[position - 1] < quality)) {
+				qualities[position] = qualities[position - 1];
+				accepted[position] = accepted[position - 1];
+				position -= 1;
 			}
 
-			current = item_end + 1;
+			qualities[position] = quality;
+			accepted[position] = cerver_http_compression_formats[i].format;
+			n_accepted += 1;
 		}
 	}
 
-	// a coding named explicitly takes precedence over "*"
-	const double quality = (gzip_quality > HTTP_COMPRESSION_UNSET_QUALITY) ? gzip_quality : any_quality;
+	return n_accepted;
 
-	return quality > 0;
+}
+
+// RFC 8878 section 3.1.1.1, the header of a frame
+#define HTTP_COMPRESSION_ZSTD_MAGIC_SIZE			4
+#define HTTP_COMPRESSION_ZSTD_SINGLE_SEGMENT		0x20u
+#define HTTP_COMPRESSION_ZSTD_RESERVED				0x08u
+#define HTTP_COMPRESSION_ZSTD_CONTENT_SHIFT			6
+#define HTTP_COMPRESSION_ZSTD_DICTIONARY_MASK		0x03u
+#define HTTP_COMPRESSION_ZSTD_WINDOW_LOG			10
+#define HTTP_COMPRESSION_ZSTD_WINDOW_SHIFT			3
+#define HTTP_COMPRESSION_ZSTD_WINDOW_MASK			0x07u
+#define HTTP_COMPRESSION_ZSTD_CONTENT_OFFSET		256
+
+static const u8 cerver_http_compression_zstd_magic[HTTP_COMPRESSION_ZSTD_MAGIC_SIZE] = { 0x28, 0xb5, 0x2f, 0xfd };
+
+static const size_t cerver_http_compression_zstd_content_sizes[] = { 1, 2, 4, 8 };
+
+// a frame with a single segment has no window, it needs its whole content
+// returns 0 when the header is not complete
+static u64 cerver_http_compression_zstd_content (const u8 *header, const size_t length, const u8 descriptor) {
+
+	const size_t start = HTTP_COMPRESSION_ZSTD_MAGIC_SIZE + 1;
+	const size_t size = cerver_http_compression_zstd_content_sizes[descriptor >> HTTP_COMPRESSION_ZSTD_CONTENT_SHIFT];
+
+	u64 content = 0;
+	if ((start + size) <= length) {
+		for (size_t i = 0; i < size; i++) content |= (u64) header[start + i] << (8 * i);
+
+		if (size == 2) content += HTTP_COMPRESSION_ZSTD_CONTENT_OFFSET;
+
+		// an empty content also has its header
+		if (!content) content = 1;
+	}
+
+	return content;
+
+}
+
+static u64 cerver_http_compression_zstd_window (const u8 descriptor) {
+
+	const u64 base = (u64) 1 << (HTTP_COMPRESSION_ZSTD_WINDOW_LOG + (descriptor >> HTTP_COMPRESSION_ZSTD_WINDOW_SHIFT));
+
+	return base + ((base >> HTTP_COMPRESSION_ZSTD_WINDOW_SHIFT) * (descriptor & HTTP_COMPRESSION_ZSTD_WINDOW_MASK));
+
+}
+
+bool cerver_http_compression_zstd_is_readable (const u8 *header, const size_t length) {
+
+	u64 window = 0;
+
+	if (
+		header && (length > (HTTP_COMPRESSION_ZSTD_MAGIC_SIZE + 1))
+		&& !memcmp (header, cerver_http_compression_zstd_magic, HTTP_COMPRESSION_ZSTD_MAGIC_SIZE)
+	) {
+		const u8 descriptor = header[HTTP_COMPRESSION_ZSTD_MAGIC_SIZE];
+
+		// the clients do not have a dictionary
+		if (!(descriptor & (HTTP_COMPRESSION_ZSTD_RESERVED | HTTP_COMPRESSION_ZSTD_DICTIONARY_MASK))) {
+			window = (descriptor & HTTP_COMPRESSION_ZSTD_SINGLE_SEGMENT) ?
+				cerver_http_compression_zstd_content (header, length, descriptor) :
+				cerver_http_compression_zstd_window (header[HTTP_COMPRESSION_ZSTD_MAGIC_SIZE + 1]);
+		}
+	}
+
+	return window && (window <= HTTP_COMPRESSION_ZSTD_MAX_WINDOW);
 
 }
 

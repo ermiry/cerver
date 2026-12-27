@@ -2413,7 +2413,7 @@ static bool http_receive_file_name_is_route (
 // url and the real one of the file, that is another one with a symbolic link or in a disk that does not distinguish
 // the case of the letters. A request without its file is answered as one of a file that does not exist
 static bool http_receive_file_is_hidden (
-	const HttpReceive *http_receive, const HttpStaticPath *static_path,
+	const HttpReceive *http_receive, const HttpStaticPath *static_path, const char *url,
 	char *real_filename, const size_t real_static_path_len, const struct stat *filestatus
 ) {
 
@@ -2426,7 +2426,7 @@ static bool http_receive_file_is_hidden (
 	char filename[CERVER_HTTP_STATIC_FILE_SIZE] = { 0 };
 	const int written = snprintf (
 		filename, CERVER_HTTP_STATIC_FILE_SIZE,
-		"%s%s", static_path->path->str, http_receive->request->url->str
+		"%s%s", static_path->path->str, url
 	);
 
 	return (written < 0) || (written >= CERVER_HTTP_STATIC_FILE_SIZE)
@@ -2520,6 +2520,25 @@ static bool cerver_http_static_path_serves (
 
 }
 
+// only a regular file, and never a hidden one or the one of a route
+static bool cerver_http_static_path_has_file (
+	const HttpReceive *http_receive, const HttpStaticPath *static_path, const char *url,
+	char *real_filename, struct stat *filestatus
+) {
+
+	size_t real_static_path_len = 0;
+
+	(void) memset (filestatus, 0, sizeof (struct stat));
+
+	return cerver_http_static_path_resolve (static_path, url, real_filename, &real_static_path_len)
+		&& cerver_http_static_path_serves (static_path, url, real_filename + real_static_path_len)
+		&& !stat (real_filename, filestatus) && S_ISREG (filestatus->st_mode)
+		&& !http_receive_file_is_hidden (
+			http_receive, static_path, url, real_filename, real_static_path_len, filestatus
+		);
+
+}
+
 // the first static path that has the file of the url, with its real path and its status,
 // only regular files are served, and never a hidden one or the one of a route
 // returns NULL if none has it, or if the url has an empty segment, "." or ".."
@@ -2535,17 +2554,7 @@ static const HttpStaticPath *cerver_http_static_path_find (
 
 	for (ListElement *le = dlist_start (http_receive->http_cerver->static_paths); le && !found; le = le->next) {
 		const HttpStaticPath *static_path = (const HttpStaticPath *) le->data;
-		size_t real_static_path_len = 0;
-
-		(void) memset (filestatus, 0, sizeof (struct stat));
-		if (
-			cerver_http_static_path_resolve (static_path, url, real_filename, &real_static_path_len)
-			&& cerver_http_static_path_serves (static_path, url, real_filename + real_static_path_len)
-			&& !stat (real_filename, filestatus) && S_ISREG (filestatus->st_mode)
-			&& !http_receive_file_is_hidden (http_receive, static_path, real_filename, real_static_path_len, filestatus)
-		) {
-			found = static_path;
-		}
+		if (cerver_http_static_path_has_file (http_receive, static_path, url, real_filename, filestatus)) found = static_path;
 	}
 
 	return found;
@@ -2614,23 +2623,112 @@ static void http_receive_handle_serve_hidden (HttpReceive *http_receive) {
 
 }
 
+static bool cerver_http_static_path_file_is_older (const struct stat *file, const struct stat *original) {
+
+	return (file->st_mtim.tv_sec < original->st_mtim.tv_sec)
+		|| ((file->st_mtim.tv_sec == original->st_mtim.tv_sec) && (file->st_mtim.tv_nsec < original->st_mtim.tv_nsec));
+
+}
+
+// the names of a format in the disk and in the response
+static void cerver_http_static_path_format_names (
+	const u32 format, const char **extension, const char **encoding
+) {
+
+	switch (format) {
+		case CERVER_HTTP_PRECOMPRESSED_BROTLI: *extension = ".br"; *encoding = "br"; break;
+		case CERVER_HTTP_PRECOMPRESSED_ZSTD: *extension = ".zst"; *encoding = "zstd"; break;
+
+		default: *extension = ".gz"; *encoding = "gzip"; break;
+	}
+
+}
+
+// sends the file of the format that is next to the original, in the static path that authenticated the request
+// returns 1 without one that can be used
+static u8 cerver_http_static_path_send_format (
+	const HttpReceive *http_receive, const HttpStaticPath *static_path, const u32 format,
+	const struct stat *original, HttpResponseFileOptions options
+) {
+
+	u8 retval = 1;
+
+	const char *extension = NULL;
+	cerver_http_static_path_format_names (format, &extension, &options.encoding);
+	options.zstd = (format == CERVER_HTTP_PRECOMPRESSED_ZSTD);
+
+	char url[CERVER_HTTP_STATIC_FILE_SIZE] = { 0 };
+	char filename[PATH_MAX] = { 0 };
+	struct stat filestatus = CERVER_ZERO_INITIALIZER;
+
+	const int written = snprintf (
+		url, CERVER_HTTP_STATIC_FILE_SIZE, "%s%s", http_receive->request->url->str, extension
+	);
+
+	if (
+		(written > 0) && (written < CERVER_HTTP_STATIC_FILE_SIZE)
+		&& cerver_http_static_path_has_file (http_receive, static_path, url, filename, &filestatus)
+		&& !cerver_http_static_path_file_is_older (&filestatus, original)
+	) {
+		retval = http_response_send_file_with_options (
+			http_receive, HTTP_STATUS_OK, filename, &filestatus, &options
+		);
+	}
+
+	return retval;
+
+}
+
+static u8 cerver_http_static_path_send_file (
+	const HttpReceive *http_receive, const HttpStaticPath *static_path,
+	const char *real_filename, struct stat *filestatus
+) {
+
+	u8 retval = 1;
+
+	const HttpResponseFileOptions options = {
+		real_filename,
+		static_path->cache_control ? static_path->cache_control->str : NULL,
+		NULL, static_path->precompressed != CERVER_HTTP_PRECOMPRESSED_NONE, false
+	};
+
+	const String *accept_encoding = http_receive->request->headers[HTTP_HEADER_ACCEPT_ENCODING];
+
+	u32 formats[HTTP_COMPRESSION_N_FORMATS] = { 0 };
+	const size_t n_formats = (accept_encoding && static_path->precompressed) ?
+		cerver_http_compression_formats_accepted (
+			accept_encoding->str, accept_encoding->len, static_path->precompressed, formats
+		) : 0;
+
+	for (size_t i = 0; retval && !http_receive->responded && (i < n_formats); i++) {
+		retval = cerver_http_static_path_send_format (http_receive, static_path, formats[i], filestatus, options);
+	}
+
+	// a compressed file that can not be opened, or that was just removed, is not an error of its original
+	if (retval && !http_receive->responded) {
+		retval = http_response_send_file_with_options (
+			http_receive, HTTP_STATUS_OK, real_filename, filestatus, &options
+		);
+	}
+
+	return retval;
+
+}
+
 // the request was authenticated in on_headers_complete with its static path
 static void http_receive_handle_serve_file (HttpReceive *http_receive) {
 
 	char real_filename[PATH_MAX] = { 0 };
 	struct stat filestatus = CERVER_ZERO_INITIALIZER;
 
-	const bool found = cerver_http_static_path_find (
+	const HttpStaticPath *static_path = cerver_http_static_path_find (
 		http_receive, real_filename, &filestatus
-	) != NULL;
+	);
 
-	if (found) {
+	if (static_path) {
 		http_receive->served_file = http_receive->request->url->str;
 
-		const u8 errors = http_response_send_file_internal (
-			http_receive, HTTP_STATUS_OK,
-			real_filename, &filestatus
-		);
+		const u8 errors = cerver_http_static_path_send_file (http_receive, static_path, real_filename, &filestatus);
 
 		// nothing was sent, like when the file can not be opened
 		if (errors && !http_receive->responded) (void) http_response_send (server_error, http_receive);

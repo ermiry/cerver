@@ -3320,6 +3320,22 @@ static u8 http_response_send_file_opened (
 
 }
 
+// a file of Zstandard with a big window would be an error in the client
+static bool http_response_file_is_readable (const int file_fd, const HttpResponseFileOptions *options) {
+
+	bool readable = true;
+
+	if (options && options->zstd) {
+		u8 header[HTTP_COMPRESSION_ZSTD_HEADER_SIZE] = { 0 };
+		const ssize_t length = pread (file_fd, header, HTTP_COMPRESSION_ZSTD_HEADER_SIZE, 0);
+
+		readable = (length > 0) && cerver_http_compression_zstd_is_readable (header, (size_t) length);
+	}
+
+	return readable;
+
+}
+
 u8 http_response_send_file_with_options (
 	const HttpReceive *http_receive,
 	const CerverHttpStatus status,
@@ -3331,8 +3347,10 @@ u8 http_response_send_file_with_options (
 
 	const int file_fd = http_response_file_open (filename, filestatus);
 	if (file_fd > -1) {
-		HttpResponseFile file = { status, filename, file_fd, filestatus, options, { 0, 0, 0 } };
-		retval = http_response_send_file_opened (http_receive, &file);
+		if (http_response_file_is_readable (file_fd, options)) {
+			HttpResponseFile file = { status, filename, file_fd, filestatus, options, { 0, 0, 0 } };
+			retval = http_response_send_file_opened (http_receive, &file);
+		}
 
 		(void) close (file_fd);
 	}

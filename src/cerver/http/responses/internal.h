@@ -123,6 +123,9 @@ typedef struct HttpResponseFileOptions {
 	/** @internal @brief The response depends on the Accept-Encoding of the request. */
 	bool vary;
 
+	/** @internal @brief The file is of Zstandard, it is not sent if a client could not read it. */
+	bool zstd;
+
 } HttpResponseFileOptions;
 
 /**
