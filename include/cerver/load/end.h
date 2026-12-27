@@ -27,14 +27,18 @@ extern "C" {
  * releases it.
  *
  * When the clients do not end in the drain timeout of its cerver, the connections with the services are shut down and do
- * not connect again, so a client that waits for a service that does not read ends.
+ * not connect again, so a client that waits for a service that does not read ends. Without a drain timeout, that client
+ * is waited for until its send ends. The connections with the services are also shut down when a handler of the admins of
+ * its cerver does not end in its wait.
+ *
+ * The cerver of a balancer is not torn down with cerver_teardown (): its reconnect threads are only stopped here.
  *
  * @param[in] balancer the balancer, invalid after the call
  * @retval 0 the balancer was torn down
  * @retval 1 the balancer is NULL
  * @warning If the thread of a client did not end #CERVER_DRAIN_GRACE_TIMEOUT seconds after the drain timeout, like in the
- * method of balancer_set_on_unavailable_services (), the memory of the balancer, its services and its client is not
- * released, so it never uses them after a free.
+ * method of balancer_set_on_unavailable_services (), or a handler of the admins did not end, the memory of the balancer,
+ * its services and its client is not released, so they never use them after a free.
  */
 CERVER_EXPORT u8 balancer_teardown (Balancer *balancer);
 
