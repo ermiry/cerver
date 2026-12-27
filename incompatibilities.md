@@ -3,6 +3,36 @@
 The changes of each version that can break code, binaries or peers built with the version before it, the newest first.
 Unlike `CHANGELOG.md`, which only has the current version, every entry stays here.
 
+## 3.0b-33 (from 3.0b-32)
+
+A log in JSON, the trace of each request, metrics of the application, and the ranges, the cache and the compressed files
+of the static paths. An application that has an `HttpStaticPath` by value or that uses its `sizeof` needs to be built
+again: it has new fields at its end.
+
+- **The entity tag of every file changes once, and it is a strong one.** It was `W/"<size>-<mtime>"` and it is
+  `"<size>-<hash>"`, with its two times in nanoseconds and its inode. A client asks for each file again one time. A
+  change of its permissions or its links also changes it. A file that was modified in the last two seconds has a weak
+  one. Do not compare its text.
+- **The same file has another entity tag in each replica of a service,** because it has another inode there. A client
+  that goes to another replica gets a 200 instead of a 304, and a download starts again instead of being resumed.
+- **A file answers a `Range` with a 206,** or with a 416 when it does not have those bytes. It was a 200 with the whole
+  file. It is so for a `GET` of a static path and for `cerver_http_response_send_file ()` with a 200, that also have
+  `Accept-Ranges: bytes`. A 416 does not have the headers that the handler wrote. More than one range, or an `If-Match`
+  or an `If-Unmodified-Since` that cerver does not check, get the whole file. The ranges of the videos do not change; a
+  416 of them does not close the connection anymore.
+- **`client_teardown ()` returns 1 in the `CLIENT_EVENT_CONNECTION_CLOSE` of a connection that the same thread ends,**
+  in the handler of a packet that the application reads, like with `client_connect_to_cerver ()`, and in the events of
+  an async connect or request. The client does not change. Use `client_teardown_async ()` there.
+- **New: `cerver_log_set_format ()`** writes each line of the log as a JSON object, with the ids of its request. The
+  text does not change.
+- **New: `cerver_http_set_trace_context ()`** reads the trace id of the `traceparent` of each request, that is returned
+  by `cerver_http_request_trace_id ()`. It is off by default.
+- **New: `cerver_http_metric_counter ()`, `cerver_http_metric_gauge ()` and `cerver_http_metric_histogram ()`** add
+  series of the application to the metrics of the cerver.
+- **New: `cerver_http_static_path_set_cache_control ()`** sets the `Cache-Control` of the files of a static path.
+- **New: `cerver_http_static_path_set_precompressed ()`** sends the files that the application already compressed with
+  gzip, Brotli or Zstandard, the ones of the formats that it chooses. `cerver` does not compress them.
+
 ## 3.0b-32 (from 3.0b-31)
 
 Memory and races of the clients and the connections that end while a packet of them waits for a handler. An application
