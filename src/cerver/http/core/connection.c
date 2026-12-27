@@ -2873,12 +2873,23 @@ static unsigned int http_connection_pending_keep (
 
 }
 
+static bool http_connection_output_has_file (const HttpConnection *connection) {
+
+	const HttpConnectionOutput *output = connection->output_head;
+	while (output && (output->file < 0)) output = output->next;
+
+	return output != NULL;
+
+}
+
 // the loop goes on with the next request of a pipeline before the response of the one that it handled leaves:
-// while requests wait behind it, up to a batch of them, and the loop keeps its connections
+// while requests wait behind it, up to a batch of them, and the loop keeps its connections. A file leaves before the
+// next request: each one that waits is an open file of the process
 static bool http_connection_batch_goes_on (const HttpConnection *connection) {
 
 	return connection->pending.length
 		&& (connection->batch < HTTP_CONNECTION_PIPELINE_BATCH)
+		&& !http_connection_output_has_file (connection)
 		&& !http_connection_output_is_failed (connection)
 		&& !http_connection_loop_is_stopping (connection);
 
@@ -3967,6 +3978,33 @@ void http_connection_abort (HttpConnection *connection) {
 
 		// the other states end by themselves: a write, a close, or a job of the pool
 		default: break;
+	}
+
+}
+
+// the client does not read: its socket takes nothing more. A send that io_uring still has is not a socket that is full
+static bool http_connection_socket_is_full (const HttpConnection *connection) {
+
+	struct pollfd poll_fd = { http_connection_fd (connection), POLLOUT, 0 };
+
+	return !poll (&poll_fd, 1, 0);
+
+}
+
+void http_connection_output_cut (HttpConnection *connection, const bool all) {
+
+	const bool multiplexed = connection->state == HTTP_CONNECTION_STATE_MULTIPLEXED;
+
+	// also while its handler still runs: what it writes from now on fails
+	const bool responds = multiplexed || (connection->state == HTTP_CONNECTION_STATE_WRITE)
+		|| (connection->state == HTTP_CONNECTION_STATE_DISPATCHED);
+
+	// a stream can wait for a window that its client does not open, without an output in the socket of its connection
+	const bool waits = (multiplexed && http2_connection_output_blocked (connection->http2))
+		|| (http_connection_output_is_pending (connection) && (all || http_connection_socket_is_full (connection)));
+
+	if (responds && waits && !http_connection_output_is_failed (connection)) {
+		http_connection_output_fail (connection, ETIMEDOUT);
 	}
 
 }

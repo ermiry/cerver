@@ -22,6 +22,7 @@
 #include "cerver/config.h"
 
 #include "cerver/admin/admin.h"
+#include "cerver/admin/internal.h"
 #include "cerver/admin/lifecycle.h"
 #include "cerver/auth/auth.h"
 #include "cerver/auth/sessions.h"
@@ -50,6 +51,7 @@
 #include "cerver/http/core/internal.h"
 #include "cerver/http/websockets/internal.h"
 #include "cerver/http/websockets/registry.h"
+#include "cerver/load/internal.h"
 
 #include "cerver/threads/thpool.h"
 #include "cerver/threads/thread.h"
@@ -391,6 +393,9 @@ static unsigned int cerver_drain_queued (const Cerver *cerver) {
 
 #define CERVER_DRAIN_MILLISECONDS_PER_SECOND		1000
 
+// the last seconds of the grace, for the connections that are cut
+#define CERVER_DRAIN_CUT_TIMEOUT					1U
+
 // the deadline of a drain in the clock of the event loops, a timeout of 0 has none
 static u64 cerver_drain_deadline (const time_t timeout) {
 
@@ -567,8 +572,20 @@ static void cerver_drain (Cerver *cerver) {
 				cerver->info->name, cerver->drain_timeout, CERVER_DRAIN_GRACE_TIMEOUT
 			);
 
+			// a client can wait for a service that does not read
+			if (cerver->balancer) balancer_services_stop (cerver->balancer);
+
 			// the WebSocket connections that did not end are cut, by this pass or by their loops when they end
-			cerver->drained = cerver_drain_wait (cerver, (time_t) CERVER_DRAIN_GRACE_TIMEOUT, true);
+			cerver->drained = cerver_drain_wait (
+				cerver, (time_t) (CERVER_DRAIN_GRACE_TIMEOUT - CERVER_DRAIN_CUT_TIMEOUT), true
+			);
+
+			// a client that does not read its response has a send timeout that can be longer than the drain
+			if (!cerver->drained) {
+				event_loop_group_cut (cerver->event_loops);
+
+				cerver->drained = cerver_drain_wait (cerver, (time_t) CERVER_DRAIN_CUT_TIMEOUT, true);
+			}
 		}
 
 		if (cerver->drained) {
@@ -672,7 +689,10 @@ static void cerver_clean_data (Cerver *cerver);
 
 // clean cerver data structures
 // the connections are drained before anything they use is released
-static void cerver_clean (Cerver *cerver) {
+// returns false when a thread of the admins did not end, then the cerver is like one that was not drained
+static bool cerver_clean (Cerver *cerver) {
+
+	bool admins_ended = true;
 
 	if (cerver) {
 		// stop accepting new connections
@@ -692,6 +712,15 @@ static void cerver_clean (Cerver *cerver) {
 
 		// it reads the pools, and its port is also closed when the cerver was not drained
 		cerver_http_health_stop (cerver_http_data (cerver));
+
+		// the handlers of the admins use the clients, the lobbies and the data of the cerver
+		admins_ended = admin_cerver_threads_wait (cerver->admin);
+		if (!admins_ended) {
+			cerver->drained = false;
+
+			// the balancer is kept, but not its connections with the services
+			if (cerver->balancer) balancer_services_stop (cerver->balancer);
+		}
 
 		if (cerver->drained) {
 			// the lobbies that a request ended while the cerver was drained
@@ -715,6 +744,8 @@ static void cerver_clean (Cerver *cerver) {
 
 		cerver_close_socket (cerver);
 	}
+
+	return admins_ended;
 
 }
 
@@ -794,9 +825,8 @@ static void cerver_clean_data (Cerver *cerver) {
 
 }
 
-// teardown a cerver -> stop the cerver and clean all of its data
-// returns 0 on success, 1 on error
-u8 cerver_teardown (Cerver *cerver) {
+// also tells if the cerver was drained: one that was not drained is not released
+u8 cerver_teardown_drained (Cerver *cerver, bool *drained) {
 
 	u8 retval = 1;
 
@@ -822,10 +852,10 @@ u8 cerver_teardown (Cerver *cerver) {
 			NULL, NULL
 		);
 
-		cerver_clean (cerver);
-
 		// correctly end admin connections & stop admin handlers
-		admin_cerver_end (cerver->admin);
+		if (cerver_clean (cerver)) (void) admin_cerver_end (cerver->admin);
+
+		*drained = cerver->drained;
 
 		if (cerver->drained) {
 			// no connection or handler can trigger an event after this
@@ -840,7 +870,7 @@ u8 cerver_teardown (Cerver *cerver) {
 			cerver_delete (cerver);
 		}
 
-		// the connections that are still working use the cerver
+		// the connections, or the handlers of the admins, that are still working use the cerver
 		else {
 			cerver_log_warning (
 				"Cerver %s teardown ended without releasing its memory",
@@ -858,6 +888,16 @@ u8 cerver_teardown (Cerver *cerver) {
 	}
 
 	return retval;
+
+}
+
+// teardown a cerver -> stop the cerver and clean all of its data
+// returns 0 on success, 1 on error
+u8 cerver_teardown (Cerver *cerver) {
+
+	bool drained = false;
+
+	return cerver_teardown_drained (cerver, &drained);
 
 }
 

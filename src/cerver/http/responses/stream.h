@@ -72,6 +72,10 @@ typedef struct HttpStream {
 	bool until_close;
 	/** @brief The handler aborted the body: its client must not find the end of the response. */
 	bool aborted;
+	/** @brief The status of the response never has a body (1xx, 204, 304): its pieces are not sent. */
+	bool no_body;
+	/** @brief The handler was told in the log that its pieces are not sent. */
+	bool no_body_logged;
 
 } HttpStream;
 

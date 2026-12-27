@@ -309,6 +309,42 @@ static void test_contexts_client_verify (void) {
 
 }
 
+// the ciphers that do not authenticate the cerver or that do not encrypt are not accepted by their names,
+// also next to a good one and in a system that allows all of them
+static void test_contexts_ciphers (void) {
+
+	const char *ciphers[] = {
+		"TLS_DH_anon_WITH_AES_128_GCM_SHA256", "TLS_ECDH_anon_WITH_AES_128_CBC_SHA",
+		"TLS_ECDHE_ECDSA_WITH_NULL_SHA", "TLS_RSA_WITH_NULL_SHA256",
+		"TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256:TLS_ECDH_anon_WITH_AES_128_CBC_SHA"
+	};
+
+	char error[TLS_ERROR_SIZE];
+
+	for (size_t index = 0; index < (sizeof (ciphers) / sizeof (ciphers[0])); index++) {
+		TlsSettings *settings = contexts_settings ();
+		test_check_unsigned_eq (tls_settings_set_ciphers (settings, ciphers[index], NULL), 0, NULL);
+		contexts_fails (settings, error, sizeof (error));
+		test_check_ptr (strstr (error, "no authentication or no encryption"));
+		tls_settings_delete (settings);
+	}
+
+	// one of TLS 1.3 that only has integrity: a provider without it does not know its name
+	TlsSettings *settings = contexts_settings ();
+	test_check_unsigned_eq (tls_settings_set_ciphers (settings, NULL, "TLS_SHA256_SHA256"), 0, NULL);
+	contexts_fails (settings, error, sizeof (error));
+	tls_settings_delete (settings);
+
+	// one that only lowers the security is still accepted
+	settings = contexts_settings ();
+	test_check_unsigned_eq (tls_settings_set_ciphers (
+		settings, "TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA", "TLS_AES_128_GCM_SHA256"
+	), 0, NULL);
+	contexts_works (settings);
+	tls_settings_delete (settings);
+
+}
+
 void tls_tests_contexts (const TestCertificates *certificates) {
 
 	(void) printf ("Testing TLS contexts...\n");
@@ -320,6 +356,7 @@ void tls_tests_contexts (const TestCertificates *certificates) {
 	test_run (test_contexts_chain_torn);
 	test_run (test_contexts_key_pin);
 	test_run (test_contexts_client_verify);
+	test_run (test_contexts_ciphers);
 
 	(void) printf ("Done!\n");
 

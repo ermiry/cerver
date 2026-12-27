@@ -1052,6 +1052,15 @@ CERVER_HIDDEN bool http2_connection_output_expired (const Http2Connection *conne
 
 /**
  * @internal
+ * @brief Whether a stream of a connection of HTTP/2 waits for its client to open a window.
+ *
+ * @param[in] connection the connection
+ * @return true when one has something to send without a window
+ */
+CERVER_HIDDEN bool http2_connection_output_blocked (const Http2Connection *connection);
+
+/**
+ * @internal
  * @brief Ends a connection of HTTP/2 without an error, in two steps: its client is told with a GOAWAY frame
  * that refuses no stream and a PING, and once it answers (or after #HTTP2_CONNECTION_GOAWAY_TIMEOUT) the GOAWAY
  * frame with its last stream leaves and no more are taken. Its streams end by themselves, and its carrier

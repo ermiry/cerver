@@ -73,6 +73,10 @@ CERVER_PRIVATE void cerver_sleep_microseconds (Cerver *cerver, i64 microseconds)
  *
  * It triggers CERVER_EVENT_TEARDOWN first, and waits for the threads of the events before the cerver is released.
  *
+ * The handlers of the admins end before anything is released: they are waited for up to #CERVER_DRAIN_GRACE_TIMEOUT
+ * seconds after the timeout of the poll of the admins. When one of them does not end, or the connections were not
+ * drained, the memory of the cerver is not released.
+ *
  * A game cerver also waits, without a timeout, for the threads of its lobbies and for the lobbies that are ending in
  * any thread: cerver_set_drain_timeout () does not limit it. So the handler of a lobby returns when
  * lobby_is_running () is false, and its update and the end of its game type always return. Those can not call it, nor

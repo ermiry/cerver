@@ -180,6 +180,45 @@ static void files_test_created_handler (CerverHttpContext *context) {
 
 }
 
+// GET /api/bodies/:status/:kind, a response with a body whose status never has one
+static void files_test_body_handler (CerverHttpContext *context) {
+
+	unsigned int status = 0;
+	(void) sscanf (cerver_http_request_param (context, "status").data, "%u", &status);
+	const char *kind = cerver_http_request_param (context, "kind").data;
+
+	cerver_http_response_set_status (context, (CerverHttpStatus) status);
+
+	if (!strcmp (kind, "text")) (void) cerver_http_response_send_text (context, "body", 4);
+
+	else if (!strcmp (kind, "message")) {
+		(void) cerver_http_response_send_json_message (context, (CerverHttpStatus) status, "body");
+	}
+
+	else if (!strcmp (kind, "file")) (void) cerver_http_response_send_file (context, FILES_TEST_PLAIN "/file.txt");
+
+	else if (!strcmp (kind, "prepared")) {
+		CerverHttpPrepared *prepared = cerver_http_prepared_create (
+			(CerverHttpStatus) status, HTTP_CONTENT_TYPE_TXT, "body", 4
+		);
+		test_check_unsigned_eq (cerver_http_response_send_prepared (context, prepared), 0, NULL);
+		cerver_http_prepared_delete (prepared);
+	}
+
+	else if (!strcmp (kind, "length")) {
+		(void) cerver_http_response_set_header (context, HTTP_HEADER_CONTENT_LENGTH, "4");
+		(void) cerver_http_response_send (context, NULL, 0);
+	}
+
+	else {
+		test_check_unsigned_eq (cerver_http_response_stream_begin (context), 0, NULL);
+		test_check_unsigned_eq (cerver_http_response_stream_write (context, "bo", 2), 0, NULL);
+		test_check_unsigned_eq (cerver_http_response_stream_write (context, "dy", 2), 0, NULL);
+		test_check_unsigned_eq (cerver_http_response_stream_end (context), 0, NULL);
+	}
+
+}
+
 static void *files_test_thread (void *cerver_ptr) {
 
 	(void) cerver_start ((Cerver *) cerver_ptr);
@@ -403,6 +442,64 @@ static void test_files_range_keep_alive (void) {
 }
 
 // a download is only resumed with the same file
+static void files_test_no_body (
+	const char *method, const unsigned int minor, const unsigned int status, const char *kind
+) {
+
+	char requests[FILES_TEST_REQUEST_SIZE] = { 0 };
+	const int length = snprintf (
+		requests, FILES_TEST_REQUEST_SIZE,
+		"%s /api/bodies/%u/%s HTTP/1.%u\r\nHost: localhost\r\nConnection: keep-alive\r\n\r\n"
+		"GET /route.html.gz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n", method, status, kind, minor
+	);
+
+	const int fd = files_test_connect ();
+	test_check (send (fd, requests, (size_t) length, MSG_NOSIGNAL) == (ssize_t) length, "send () failed");
+
+	FilesTestResponse response;
+	(void) memset (&response, 0, sizeof (FilesTestResponse));
+	size_t received = 0;
+	ssize_t rc = 0;
+	while ((rc = recv (fd, response.content + received, FILES_TEST_RESPONSE_SIZE - 1 - received, 0)) > 0) {
+		received += (size_t) rc;
+	}
+
+	(void) close (fd);
+
+	unsigned int current = 0;
+	(void) sscanf (response.content, "HTTP/1.1 %u", &current);
+	test_check_unsigned_eq (current, status, NULL);
+
+	const char *end = strstr (response.content, "\r\n\r\n");
+	test_check_ptr (end);
+	response.body = end + 4;
+
+	// the next response of the connection starts right after its header
+	if (strncmp (response.body, "HTTP/1.1 200", 12)) (void) fprintf (stderr, "%s:\n%s\n", kind, response.content);
+	test_check (!strncmp (response.body, "HTTP/1.1 200", 12), "the response has a body");
+	test_check (!strcmp (response.content + received - 5, "route"), "the next request was not answered");
+
+	files_test_check_header (&response, "Transfer-Encoding", NULL);
+	if (status != HTTP_STATUS_NOT_MODIFIED) files_test_check_header (&response, "Content-Length", NULL);
+
+}
+
+// a 1xx, a 204 or a 304 never has the body that its handler gives it: the client would read it as the next response
+static void test_files_no_body (void) {
+
+	static const char *const kinds[] = { "text", "message", "file", "prepared", "length", "pieces" };
+	static const unsigned int statuses[] = { HTTP_STATUS_PROCESSING, HTTP_STATUS_NO_CONTENT, HTTP_STATUS_NOT_MODIFIED };
+
+	for (size_t i = 0; i < (sizeof (kinds) / sizeof (kinds[0])); i++) {
+		for (size_t j = 0; j < (sizeof (statuses) / sizeof (statuses[0])); j++) {
+			files_test_no_body ("GET", 1, statuses[j], kinds[i]);
+			files_test_no_body ("GET", 0, statuses[j], kinds[i]);
+			files_test_no_body ("HEAD", 1, statuses[j], kinds[i]);
+		}
+	}
+
+}
+
 static void test_files_if_range (void) {
 
 	FilesTestResponse response;
@@ -746,12 +843,14 @@ void http_tests_files (void) {
 	HttpGroup *api = cerver_http_group_create (http_cerver, "api");
 	test_check_ptr (cerver_http_group_get (api, "send", files_test_send_handler));
 	test_check_ptr (cerver_http_group_get (api, "created", files_test_created_handler));
+	test_check_ptr (cerver_http_group_get (api, "bodies/:status/:kind", files_test_body_handler));
 
 	pthread_t thread;
 	test_check_int_eq (pthread_create (&thread, NULL, files_test_thread, cerver), 0, NULL);
 
 	test_run (test_files_ranges);
 	test_run (test_files_range_keep_alive);
+	test_run (test_files_no_body);
 	test_run (test_files_if_range);
 	test_run (test_files_recent);
 	test_run (test_files_cache_control);

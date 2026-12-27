@@ -42,7 +42,8 @@ struct _HttpResponse;
  * the compression of its endpoint) and the Content-Length of what is sent.
  *
  * A request takes one response. A handler that returns without sending one is answered with 500; a second
- * response is refused. A response to a HEAD request is sent without its body.
+ * response is refused. A response to a HEAD request is sent without its body. So is one
+ * with a status that never has a body (1xx, 204, 304), and the body that it was given is told in the log.
  * @{
  */
 

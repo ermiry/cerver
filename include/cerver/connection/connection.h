@@ -231,6 +231,14 @@ struct _Connection {
 
 	/** @brief The connection has a thread in connection_update (), set before the thread is created. */
 	bool updating;
+	/** @brief Only the update thread closes the socket, any other one asks for it; protected by #mutex. */
+	bool update_closes;
+	/** @brief Another thread started the connection while it had its update thread; protected by #mutex. */
+	bool started_again;
+	/** @brief Another thread connects the connection again, so its update thread ends; protected by #mutex. */
+	bool replaced;
+	/** @brief The update thread connected the connection again in one of its handlers, only that thread uses it. */
+	bool restarted;
 
 	/**
 	 * @brief The end of the connection was asked for.

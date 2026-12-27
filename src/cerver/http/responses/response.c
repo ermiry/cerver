@@ -1358,11 +1358,12 @@ static const CerverHttpHeader http_response_not_modified_headers[] = {
 static const size_t http_response_n_not_modified_headers = 4;
 
 // what a message sends of the headers of its response: all of them, all but the length of the body
-// that was compressed, or only the ones that a 304 keeps
+// that was compressed, only the ones that a 304 keeps, or all but the ones that describe a body that it never has
 #define HTTP_RESPONSE_FILTER_MAP(XX)		\
 	XX(0,	NONE)							\
 	XX(1,	COMPRESSED)						\
-	XX(2,	NOT_MODIFIED)
+	XX(2,	NOT_MODIFIED)					\
+	XX(3,	NO_CONTENT)
 
 typedef enum HttpResponseFilter {
 
@@ -1476,6 +1477,10 @@ static bool http_response_filter_keeps (
 
 		case HTTP_RESPONSE_FILTER_NOT_MODIFIED:
 			keeps = http_response_not_modified_keeps_header (type, name, name_length);
+			break;
+
+		case HTTP_RESPONSE_FILTER_NO_CONTENT:
+			keeps = (type != HTTP_HEADER_CONTENT_LENGTH) && (type != HTTP_HEADER_TRANSFER_ENCODING);
 			break;
 
 		default: break;
@@ -1799,11 +1804,11 @@ static bool http_response_header_line_is (
 }
 
 // copies the lines of the header (without its empty line) into the arena,
-// the line of the header type is not copied
+// the line of the length of the body is not copied, and without content the one of its encoding is not either
 // returns NULL on error
-static char *http_response_header_copy_without (
+static char *http_response_header_copy_without_body (
 	Arena *arena, const char *header, const size_t header_length,
-	const CerverHttpHeader type, size_t *copy_length
+	const bool no_content, size_t *copy_length
 ) {
 
 	char *copy = arena ? (char *) arena_alloc (arena, header_length + 1) : NULL;
@@ -1815,8 +1820,11 @@ static char *http_response_header_copy_without (
 			const size_t with_end = ((size_t) (last - line) > line_length) ?
 				line_length + http_response_header_end_length : line_length;
 
+			const bool skipped = http_response_header_line_is (line, line_length, HTTP_HEADER_CONTENT_LENGTH)
+				|| (no_content && http_response_header_line_is (line, line_length, HTTP_HEADER_TRANSFER_ENCODING));
+
 			// the status line is always copied
-			if ((line == header) || !http_response_header_line_is (line, line_length, type)) {
+			if ((line == header) || !skipped) {
 				(void) memcpy (end, line, with_end);
 				end += with_end;
 			}
@@ -2027,8 +2035,7 @@ static void http_response_extra_compression (HttpResponseMessage *message) {
 
 }
 
-// the status of a response that never has a body (RFC 9110 section 6.4.1)
-static bool http_response_status_has_no_body (const CerverHttpStatus status) {
+bool http_response_status_has_no_body (const CerverHttpStatus status) {
 
 	return (status < HTTP_STATUS_OK)
 		|| (status == HTTP_STATUS_NO_CONTENT)
@@ -2506,8 +2513,9 @@ static char *http_response_message_filter_bytes (
 
 	return (filter == HTTP_RESPONSE_FILTER_NOT_MODIFIED) ?
 		http_response_not_modified_header (arena, message->header, message->header_length, header_length) :
-		http_response_header_copy_without (
-			arena, message->header, message->header_length, HTTP_HEADER_CONTENT_LENGTH, header_length
+		http_response_header_copy_without_body (
+			arena, message->header, message->header_length,
+			filter == HTTP_RESPONSE_FILTER_NO_CONTENT, header_length
 		);
 
 }
@@ -2785,6 +2793,34 @@ static void http_response_message_extra (
 
 }
 
+// its client would read the bytes of a body as the start of the next response
+void http_response_log_no_body (const CerverHttpStatus status) {
+
+	cerver_log_warning (
+		"http_response_send () - A response with status %u never has a body, it is sent without it",
+		(unsigned int) status
+	);
+
+}
+
+// a 1xx or a 204 does not say the length of a body (RFC 9110 section 8.6), a 304 can say the one of its 200
+static void http_response_message_no_content (const HttpReceive *http_receive, HttpResponseMessage *message) {
+
+	if (
+		http_receive->request && http_response_status_has_no_body (message->status)
+		&& (message->status != HTTP_STATUS_NOT_MODIFIED)
+		&& (
+			http_response_message_has (message, HTTP_HEADER_CONTENT_LENGTH)
+			|| http_response_message_has (message, HTTP_HEADER_TRANSFER_ENCODING)
+		)
+	) {
+		(void) http_response_message_filter (
+			http_request_get_arena (http_receive->request), message, HTTP_RESPONSE_FILTER_NO_CONTENT
+		);
+	}
+
+}
+
 u8 http_response_send_message (
 	const HttpReceive *http_receive, const CerverHttpStatus status,
 	const HttpHeaders *headers,
@@ -2794,6 +2830,12 @@ u8 http_response_send_message (
 ) {
 
 	u8 retval = 1;
+
+	const bool no_body = http_response_status_has_no_body (status);
+	const void *body = no_body ? NULL : data;
+	const size_t body_len = no_body ? 0 : data_len;
+
+	if (no_body && data && data_len) http_response_log_no_body (status);
 
 	// the request is still not answered, so the client gets a 500
 	if (!header) {
@@ -2808,15 +2850,17 @@ u8 http_response_send_message (
 	}
 
 	else if (!http_receive->http_cerver || !http_response_header_is_complete (header, header_len)) {
-		retval = http_response_send_raw (http_receive, status, header, header_len, data, data_len);
+		retval = http_response_send_raw (http_receive, status, header, header_len, body, body_len);
 	}
 
 	else {
 		HttpResponseMessage message;
 		http_response_message_init (
 			&message, status, headers, &http_receive->http_cerver->response_headers,
-			header, header_len, data, data_len
+			header, header_len, body, body_len
 		);
+
+		http_response_message_no_content (http_receive, &message);
 
 		bool answered = false;
 		if (
@@ -3250,8 +3294,11 @@ static u8 http_response_send_file_contents (
 
 	u8 retval = 1;
 
+	const bool no_body = http_response_status_has_no_body (response->status);
+	if (no_body && file->range.length) http_response_log_no_body (response->status);
+
 	// a HEAD request only receives the header
-	if (http_response_is_head (http_receive)) {
+	if (no_body || http_response_is_head (http_receive)) {
 		retval = http_response_send_message (
 			http_receive, response->status, &response->headers,
 			response->header, response->header_len, NULL, 0, 0

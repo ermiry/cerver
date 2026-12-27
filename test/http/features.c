@@ -105,6 +105,16 @@ static size_t features_json_length = 0;
 // what was sent has to arrive before a reset: 2^27 ns
 #define FEATURES_TEST_ABORT_INTERVAL		134217728L
 
+#define FEATURES_TEST_SLOW_PIECES			(1 << 6)
+#define FEATURES_TEST_SLOW_PIECE_SIZE		(1 << 20)
+#define FEATURES_TEST_SLOW_BUFFER_SIZE		(1 << 12)
+#define FEATURES_TEST_SLOW_SEND_TIMEOUT		1000
+
+// more than what the sockets keep
+static char features_slow_piece[FEATURES_TEST_SLOW_PIECE_SIZE] = { 0 };
+static bool features_slow_aborts = false;
+static unsigned int features_slow_done = 0;
+
 static Cerver *features_cerver = NULL;
 static pthread_t features_thread;
 
@@ -214,6 +224,23 @@ static void features_stream_ended_handler (CerverHttpContext *context) {
 	test_check_false (cerver_http_response_stream_is_active (context));
 
 	test_check_unsigned_eq (cerver_http_response_stream_write (context, "x", 1), 1, NULL);
+
+}
+
+// GET /features/pool/stream/slow, the client does not read, and the stream can not be sent
+static void features_stream_slow_handler (CerverHttpContext *context) {
+
+	test_check_unsigned_eq (cerver_http_response_stream_begin (context), 0, NULL);
+
+	u8 failed = 0;
+	for (unsigned int i = 0; (i < FEATURES_TEST_SLOW_PIECES) && !failed; i++) {
+		failed = cerver_http_response_stream_write (context, features_slow_piece, FEATURES_TEST_SLOW_PIECE_SIZE);
+	}
+	test_check_unsigned_eq (failed, 1, "the socket took all of the stream");
+
+	if (__atomic_load_n (&features_slow_aborts, __ATOMIC_SEQ_CST)) (void) cerver_http_response_stream_abort (context);
+
+	test_counter_add (&features_slow_done);
 
 }
 
@@ -500,6 +527,9 @@ static void features_routes (CerverHttp *http_cerver) {
 	CerverHttpEndpoint *aborted = cerver_http_group_get (features, "pool/stream/aborted", features_stream_aborted_handler);
 	test_check_ptr (aborted);
 	cerver_http_endpoint_set_pool (aborted, HTTP_POOL_DEFAULT_NAME);
+	CerverHttpEndpoint *slow = cerver_http_group_get (features, "pool/stream/slow", features_stream_slow_handler);
+	cerver_http_endpoint_set_pool (slow, HTTP_POOL_DEFAULT_NAME);
+	cerver_http_endpoint_set_send_timeout_milliseconds (slow, FEATURES_TEST_SLOW_SEND_TIMEOUT);
 	test_check_ptr (cerver_http_group_post (features, "echo", features_echo_handler));
 	test_check_ptr (cerver_http_group_get (features, "client", features_client_handler));
 	test_check_ptr (cerver_http_group_get (features, "cookies", features_cookies_handler));
@@ -1240,6 +1270,57 @@ static void test_features_stream_abort (void) {
 
 }
 
+// a client that did not read in time gets a cut stream, and it knows it when it reads what was sent
+static void features_stream_slow (const char *version, const bool aborts, const int expected) {
+
+	__atomic_store_n (&features_slow_aborts, aborts, __ATOMIC_SEQ_CST);
+	__atomic_store_n (&features_slow_done, 0, __ATOMIC_SEQ_CST);
+
+	const int fd = socket (AF_INET, SOCK_STREAM, 0);
+	test_check (fd > -1, "socket () failed");
+
+	const int size = FEATURES_TEST_SLOW_BUFFER_SIZE;
+	test_check_int_eq (setsockopt (fd, SOL_SOCKET, SO_RCVBUF, &size, sizeof (int)), 0, NULL);
+	(void) sock_set_timeout (fd, FEATURES_TEST_RECEIVE_TIMEOUT);
+
+	struct sockaddr_in address;
+	(void) memset (&address, 0, sizeof (struct sockaddr_in));
+	address.sin_family = AF_INET;
+	address.sin_port = htons (FEATURES_TEST_PORT);
+	(void) inet_pton (AF_INET, FEATURES_TEST_ADDRESS, &address.sin_addr);
+	test_check_int_eq (connect (fd, (const struct sockaddr *) &address, sizeof (struct sockaddr_in)), 0, NULL);
+
+	char request[FEATURES_TEST_VALUE_SIZE] = { 0 };
+	const int length = snprintf (
+		request, FEATURES_TEST_VALUE_SIZE, "GET /features/pool/stream/slow %s\r\nHost: localhost\r\n\r\n", version
+	);
+	test_check (send (fd, request, (size_t) length, MSG_NOSIGNAL) == (ssize_t) length, "send () failed");
+
+	test_check_unsigned_eq (test_wait_counter (&features_slow_done, 1, FEATURES_TEST_RECEIVE_TIMEOUT), 1, NULL);
+
+	// the cerver ends the connection
+	const struct timespec interval = { 0, FEATURES_TEST_ABORT_INTERVAL };
+	(void) nanosleep (&interval, NULL);
+
+	char raw[FEATURES_TEST_VALUE_SIZE];
+	ssize_t received = 0;
+	while ((received = recv (fd, raw, FEATURES_TEST_VALUE_SIZE, 0)) > 0);
+	test_check_int_eq ((received < 0) ? errno : 0, expected, "the end of a stream that was cut");
+
+	(void) close (fd);
+
+}
+
+static void test_features_stream_slow (void) {
+
+	features_stream_slow ("HTTP/1.0", false, ECONNRESET);
+	features_stream_slow ("HTTP/1.0", true, ECONNRESET);
+
+	// the last chunk is missing
+	features_stream_slow ("HTTP/1.1", false, 0);
+
+}
+
 static void test_features_named_headers (void) {
 
 	FeaturesResponse response;
@@ -1748,6 +1829,7 @@ static void features_tests (void) {
 	test_features_filtered ();
 	test_features_stream ();
 	test_features_stream_abort ();
+	test_features_stream_slow ();
 	test_features_named_headers ();
 	test_features_long_headers ();
 	test_features_chunked_body ();

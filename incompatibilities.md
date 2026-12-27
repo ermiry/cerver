@@ -3,6 +3,51 @@
 The changes of each version that can break code, binaries or peers built with the version before it, the newest first.
 Unlike `CHANGELOG.md`, which only has the current version, every entry stays here.
 
+## 3.0b-35 (from 3.0b-34)
+
+What a cerver, a balancer and a client do when they stop. No function of the API changes, but a `Connection` has four
+new fields between the other ones: an application that uses its fields needs to be built again.
+
+- **`client_connection_stop ()` and `client_connection_close ()` never delete the connection.** It is still the one of
+  its client, that keeps running, and it can connect again. Before, a connection whose update thread waited for data
+  was deleted by that thread. Use `client_connection_end ()` to delete it.
+- **The socket of a client connection is closed by its update thread.** Both functions shut it down at once and return
+  without a wait, so its peer sees the end as before, but its fd can stay open until that thread leaves its handler. A
+  custom receive that ignores the shutdown keeps it open.
+- **`client_connect ()` waits up to 5 seconds for the update thread of a connection that was stopped,** and it returns
+  1 when that one is still in a handler. In a handler of that same thread it does not wait: the thread goes on with the
+  new socket, and `client_connection_start ()` does not create another one.
+- **`cerver_teardown ()` waits for the handlers of the admins before it releases the clients, the lobbies and the data
+  of the cerver.** All of them share a wait of 4 seconds (`CERVER_DRAIN_GRACE_TIMEOUT`) after the timeout of the poll
+  of the admins. When one does not end, the memory of the cerver is not released, like the one of a cerver that was not
+  drained, and it logs a warning. A handler of the admins that waits for the end of a client does not get it.
+- **The player of an admin leaves its lobby when the admin ends,** like the one of any other client.
+- **`balancer_teardown ()` shuts down the connections with the services when its clients do not end in the drain
+  timeout,** so a client that waits for a service that does not read ends. It also does it when a handler of the admins
+  does not end. When a client or a handler still does not end, the memory of the balancer, its services and its client
+  is not released, and it logs a warning.
+- **An HTTP response that is still being sent when the time of the drain and three seconds of its grace passed is cut
+  when its client does not read it, or reads it slower than it is sent,** also with a longer send timeout. In HTTP/2 a
+  stream that waits for a window is enough, and its connection ends with all of its streams. In the last quarter of a
+  second of the grace every response with something to send is cut, also one that starts then and whose client reads it.
+  Before, the cerver was not drained with them: its memory was not released. A request whose handler still works and that
+  has nothing to send is not cut, unless it is a stream of a connection that is. A drain timeout of 0 cuts nothing.
+- **A request of a pipeline that comes after a response with a file is handled when the file left,** when the handlers
+  run in the event loop. The process has one open file for each connection, not one for each request that waits. A file
+  that ends before its length ends the connection, and the requests after it are not handled.
+- **A response with a 1xx, a 204 or a 304 is sent without its body,** also when its handler gives it one (a text, a
+  JSON, a file, a prepared response or a stream), and it logs a warning. Before, the client read it as the next response
+  of the connection. A 1xx or a 204 has no `Content-Length` nor `Transfer-Encoding`; a 304 keeps the `Content-Length` of
+  its handler.
+- **A files cerver ends the connection of a client that asks to send a file with a header that is missing or not
+  valid.** The client gets the same error as before, `CERVER_ERROR_SEND_FILE`, and then the end of its connection. A
+  request that comes from a load balancer does not end it, because all the clients of the balancer share it. A cerver
+  without files answers with the error, and the connection goes on.
+- **The packets that `connection_send_packet ()` has of a peer of an UDP cerver are deleted when the peer is removed.**
+  No thread sends them.
+- **A cerver or a client with TLS does not start with a cipher that does not authenticate the peer or that does not
+  encrypt,** when the application asks for it by its name in `tls_settings_set_ciphers ()`.
+
 ## 3.0b-34 (from 3.0b-33)
 
 A pool whose requests are taken by the threads of the application, and the headers that only the cerver sets.

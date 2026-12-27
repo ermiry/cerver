@@ -1135,6 +1135,7 @@ typedef struct DisconnectOptions {
 	unsigned int threads;
 	unsigned int queue_size;
 	CerverOverloadPolicy overload_policy;
+	bool half_close_is_gone;
 
 } DisconnectOptions;
 
@@ -1409,6 +1410,7 @@ static DisconnectOptions disconnect_options_default (void) {
 	options.threads = DISCONNECT_THREADS;
 	options.queue_size = DISCONNECT_QUEUE_SIZE;
 	options.overload_policy = CERVER_OVERLOAD_POLICY_WAIT;
+	options.half_close_is_gone = CERVER_HTTP_DEFAULT_HALF_CLOSE_IS_GONE;
 
 	return options;
 
@@ -1455,6 +1457,8 @@ static DisconnectServer *disconnect_server_start (const DisconnectOptions *optio
 	// the clients of these tests read each response until the cerver closes its connection,
 	// the connections that are kept have their own tests (keepalive.c)
 	cerver_http_set_keep_alive (http_cerver, false);
+
+	cerver_http_set_half_close_is_gone (http_cerver, options->half_close_is_gone);
 
 	cerver_http_set_uploads_path (http_cerver, DISCONNECT_UPLOADS_PATH);
 	cerver_http_set_default_uploads_filename_generator (http_cerver);
@@ -2198,17 +2202,22 @@ static void test_disconnect_handler (void) {
 
 }
 
-// a cerver can take a half-close client as still connected
+// a cerver can take a half-close client as still connected: it is set before it starts, its threads read it
 static void test_disconnect_half_close_not_gone (void) {
 
-	cerver_http_set_half_close_is_gone (disconnect_server->http_cerver, false);
+	DisconnectServer *shared = disconnect_server;
+
+	DisconnectOptions options = disconnect_options_default ();
+	options.half_close_is_gone = false;
+	disconnect_server = disconnect_server_start (&options);
 
 	DisconnectCounters expected = disconnect_handled_counters ();
 	expected.ok_responses = 1;
 
 	disconnect_gone_case (gone_request, DISCONNECT_FORM_HALF_CLOSE, HTTP_CLIENT_STATE_CLOSED, false, &expected, 0);
 
-	cerver_http_set_half_close_is_gone (disconnect_server->http_cerver, CERVER_HTTP_DEFAULT_HALF_CLOSE_IS_GONE);
+	disconnect_server_stop (disconnect_server);
+	disconnect_server = shared;
 
 }
 

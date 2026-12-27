@@ -27,6 +27,18 @@ struct _HttpReceive;
 
 /**
  * @internal
+ * @brief The status of a response that never has a body (1xx, 204, 304; RFC 9110 section 6.4.1).
+ */
+CERVER_HIDDEN bool http_response_status_has_no_body (const CerverHttpStatus status);
+
+/**
+ * @internal
+ * @brief Tells in the log that the body that a handler gave to a response that never has one is not sent.
+ */
+CERVER_HIDDEN void http_response_log_no_body (const CerverHttpStatus status);
+
+/**
+ * @internal
  * @brief Sends the response of the handshake of a tunnel of HTTP/2 (RFC 8441): a 200 without a length that does not end its
  * stream, and counts it.
  *

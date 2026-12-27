@@ -351,6 +351,17 @@ static inline EventNode *event_queue_take (EventQueue *queue) {
 /** @internal @brief The milliseconds that one of those looks waits: none. */
 #define EVENT_LOOP_READY_WAIT				0
 
+/** @internal @brief The milliseconds between the looks at the sockets of a loop that cuts the ones that are full. */
+#define EVENT_LOOP_CUT_WAIT					(1 << 6)
+
+/**
+ * @internal
+ * @brief The milliseconds that a loop only cuts the sockets that are full: from then on it cuts whatever has something
+ * to send, in what is left of the last second of the drain. A response without an end does not fill the socket of a
+ * client that reads it.
+ */
+#define EVENT_LOOP_CUT_FULL_TIME			((1 << 9) + (1 << 8))
+
 /** @internal @brief The connections without use that a loop keeps to be used again. */
 #define EVENT_LOOP_RECYCLE_LIMIT			FREELIST_RECYCLE_LIMIT (1 << 10)
 
@@ -635,6 +646,10 @@ typedef struct EventLoop {
 	bool rejecting;
 	/** @internal @brief The loop ends when it has no connections; atomic. */
 	bool finishing;
+	/** @internal @brief The connections that still have something to send are ended; atomic. */
+	bool cutting;
+	/** @internal @brief When the ones whose socket is not full are ended too, 0 before it cuts; only its thread. */
+	u64 cut_all_at;
 	/** @internal @brief The thread of the loop ended; atomic. */
 	bool ended;
 
@@ -1040,6 +1055,15 @@ CERVER_PRIVATE void event_loop_finish (EventLoop *loop);
 
 /**
  * @internal
+ * @brief Tells a loop that stopped to end the connections that still have something to send.
+ *
+ * @param[in,out] loop the loop
+ * @threadsafety Safe from any thread.
+ */
+CERVER_HIDDEN void event_loop_cut (EventLoop *loop);
+
+/**
+ * @internal
  * @brief The connections whose request has not gone to the pool to be handled.
  *
  * @param[in] loop the loop
@@ -1383,6 +1407,16 @@ CERVER_HIDDEN bool event_loop_group_settle (const EventLoopGroup *group, const u
  * @return true when every loop ended
  */
 CERVER_HIDDEN bool event_loop_group_finish (EventLoopGroup *group, const u64 deadline);
+
+/**
+ * @internal
+ * @brief The time of the drain is ending: the loops end the connections that still have something to send.
+ *
+ * It does not wait for them.
+ *
+ * @param[in] group the group
+ */
+CERVER_HIDDEN void event_loop_group_cut (const EventLoopGroup *group);
 
 /**
  * @internal

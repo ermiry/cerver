@@ -268,6 +268,24 @@ static void log_test_silent_handler (CerverHttpContext *context) {
 
 }
 
+// a 204 never has the body that its handler gives it
+static void log_test_body_handler (CerverHttpContext *context) {
+
+	cerver_http_response_set_status (context, HTTP_STATUS_NO_CONTENT);
+	(void) cerver_http_response_send_json (context, log_test_json, strlen (log_test_json));
+
+}
+
+static void log_test_pieces_handler (CerverHttpContext *context) {
+
+	cerver_http_response_set_status (context, HTTP_STATUS_NO_CONTENT);
+	test_check_unsigned_eq (cerver_http_response_stream_begin (context), 0, NULL);
+	test_check_unsigned_eq (cerver_http_response_stream_write (context, "a", 1), 0, NULL);
+	test_check_unsigned_eq (cerver_http_response_stream_write (context, "b", 1), 0, NULL);
+	test_check_unsigned_eq (cerver_http_response_stream_end (context), 0, NULL);
+
+}
+
 static void log_test_deferred_handler (CerverHttpContext *context) {
 
 	pthread_t thread;
@@ -526,6 +544,8 @@ static void log_test_run (
 	test_check_ptr (cerver_http_group_get (api, "both", log_test_both_handler));
 	test_check_ptr (cerver_http_group_get (api, "deferred", log_test_deferred_handler));
 	test_check_ptr (cerver_http_group_get (api, "silent", log_test_silent_handler));
+	test_check_ptr (cerver_http_group_get (api, "body", log_test_body_handler));
+	test_check_ptr (cerver_http_group_get (api, "pieces", log_test_pieces_handler));
 	test_check_ptr (cerver_http_group_get (api, "held", log_test_held_handler));
 	test_check_ptr (cerver_http_group_get (api, "release", log_test_release_handler));
 	HttpEndpoint *upload = cerver_http_group_post (api, "upload", log_test_handler);
@@ -916,6 +936,35 @@ static void test_log_handlers (void) {
 
 }
 
+#define LOG_TEST_NO_BODY	"http_response_send () - A response with status 204 never has a body, it is sent without it"
+
+// each response whose status never has a body tells one time that it is sent without the one of its handler
+static void test_log_no_body (void) {
+
+	static const char *const requests[] = {
+		"GET /api/body HTTP/1.1\r\nHost: a\r\nConnection: close\r\nX-Request-Id: body\r\n\r\n",
+		"GET /api/pieces HTTP/1.1\r\nHost: a\r\nConnection: close\r\nX-Request-Id: pieces\r\n\r\n"
+	};
+
+	char *buffer = (char *) calloc (LOG_TEST_CONTENTS_SIZE, sizeof (char));
+	test_check_ptr (buffer);
+
+	log_test_run (requests, sizeof (requests) / sizeof (const char *), true, buffer);
+
+	const char *contents = buffer;
+	for (unsigned int i = 0; i < 2; i++) {
+		CerverJsonDocument *line = log_test_next (&contents, "message", LOG_TEST_NO_BODY);
+		test_check_ptr (line);
+		log_test_check_field (line, "request_id", i ? "pieces" : "body");
+		cerver_json_document_delete (line);
+	}
+
+	test_check_null_ptr (log_test_next (&contents, "message", LOG_TEST_NO_BODY));
+
+	free (buffer);
+
+}
+
 // a handler that completes another request still logs its own ids after it
 static void test_log_nested (void) {
 
@@ -951,6 +1000,7 @@ void http_tests_log (void) {
 	test_log_together ();
 	test_log_deferred ();
 	test_log_handlers ();
+	test_log_no_body ();
 	test_log_nested ();
 
 	(void) printf ("Done!\n");

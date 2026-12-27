@@ -39,6 +39,9 @@
 // the ports of these servers, after the ones of the server suite
 #define CLIENT_TEST_PORT_BASE				(11264 + (1 << 9))
 
+// the microseconds between two looks at a cerver that starts
+#define CLIENT_TEST_START_PAUSE				1000
+
 #define CLIENT_TEST_THREADS					4
 
 #define CLIENT_TEST_ALARM					(1 << 9)
@@ -417,6 +420,14 @@ static ClientTestServer *client_test_server_start (const u16 port) {
 	test_check_int_eq (pthread_create (&server->thread, NULL, client_test_server_thread, server), 0, NULL);
 
 	(void) close (raw_connect (port));
+
+	// its ports listen before it publishes its loops, and a client of the cerver needs one of them
+	const double start = test_wait_now ();
+	while (
+		!__atomic_load_n (&cerver->event_loops, __ATOMIC_SEQ_CST) && ((test_wait_now () - start) < TEST_WAIT_SECONDS)
+	) {
+		(void) usleep (CLIENT_TEST_START_PAUSE);
+	}
 
 	return server;
 

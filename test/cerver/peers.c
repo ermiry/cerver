@@ -17,6 +17,7 @@
 #include <cerver/connection/connection.h>
 #include <cerver/connection/data.h>
 #include <cerver/connection/end.h>
+#include <cerver/connection/send.h>
 #include <cerver/core/cerver.h>
 #include <cerver/core/end.h>
 #include <cerver/core/serialization.h>
@@ -126,6 +127,8 @@ static u16 peers_port = PEERS_PORT_BASE;
 static unsigned int app_packets = 0;
 static Client *app_client = NULL;
 static unsigned int queued_packets = 0;
+static unsigned int deleted_clients = 0;
+static unsigned int removed_gate = 0;
 static unsigned int events[PEERS_EVENTS] = { 0 };
 
 // client side
@@ -143,6 +146,8 @@ static void peers_counters_reset (void) {
 	app_packets = 0;
 	app_client = NULL;
 	queued_packets = 0;
+	deleted_clients = 0;
+	removed_gate = 0;
 	(void) memset (events, 0, sizeof (events));
 	echoes = 0;
 
@@ -1235,6 +1240,124 @@ static void test_peers_drop_other (void) {
 
 }
 
+static void peers_data_delete (void *data_ptr) {
+
+	(void) data_ptr;
+
+	test_counter_add (&deleted_clients);
+
+}
+
+// the packets are pushed to the send queue of the peer, that no thread reads
+static void peers_send_queue_handler (void *handler_data_ptr) {
+
+	Packet *packet = ((const HandlerData *) handler_data_ptr)->packet;
+
+	connection_set_send_queue (packet->connection, 0);
+	// the data that a client already has is deleted when it is set
+	if (!packet->client->data) client_set_data (packet->client, &deleted_clients, peers_data_delete);
+
+	// the peer is removed while the handler has the packet
+	if (packet->header.request_type == PEERS_REQUEST_END) {
+		test_counter_add (&queued_packets);
+		(void) test_wait_counter (&removed_gate, 1, TEST_WAIT_SECONDS);
+	}
+
+	connection_send_packet (packet->connection, packet);
+	test_counter_add (&app_packets);
+
+}
+
+// the packets that a peer has in its send queue do not keep it after it is removed,
+// also the one that a handler pushes later
+static void peers_send_queue (const bool late) {
+
+	peers_counters_reset ();
+
+	const u16 port = peers_port++;
+	Cerver *cerver = peers_cerver_create_base (port, PEERS_IPV4_LOOPBACK);
+	cerver_set_app_handlers (cerver, handler_create (peers_send_queue_handler), NULL);
+	cerver_set_app_handler_delete (cerver, false);
+	cerver_set_udp_peer_timeout (cerver, PEERS_TIMEOUT_SECONDS);
+
+	PeersCerver peers;
+	peers_cerver_start (&peers, cerver);
+
+	PeersSocket raw = peers_socket_open (PEERS_IPV4_LOOPBACK, port);
+	for (unsigned int i = 0; i < PEERS_QUEUED_PACKETS; i++) {
+		peers_socket_send (&raw, PACKET_TYPE_APP, PEERS_REQUEST_ECHO, NULL, 0, NULL);
+	}
+	test_check_unsigned_eq (
+		test_wait_counter (&app_packets, PEERS_QUEUED_PACKETS, TEST_WAIT_SECONDS), PEERS_QUEUED_PACKETS, NULL
+	);
+
+	if (late) {
+		peers_socket_send (&raw, PACKET_TYPE_APP, PEERS_REQUEST_END, NULL, 0, NULL);
+		test_check_unsigned_eq (test_wait_counter (&queued_packets, 1, TEST_WAIT_SECONDS), 1, NULL);
+	}
+
+	test_check_unsigned_eq (peers_wait_count (cerver, 0), 0, "the peer was not removed");
+
+	if (late) {
+		test_check_unsigned_eq (
+			__atomic_load_n (&deleted_clients, __ATOMIC_SEQ_CST), 0, "the client was deleted with a packet"
+		);
+		test_counter_add (&removed_gate);
+	}
+
+	(void) test_wait_counter (&deleted_clients, 1, PEERS_JOIN_SECONDS);
+	test_check_unsigned_eq (
+		__atomic_load_n (&deleted_clients, __ATOMIC_SEQ_CST), 1, "the packets of the send queue keep the peer"
+	);
+
+	peers_socket_close (&raw);
+
+	peers_cerver_stop (&peers);
+
+	test_check_unsigned_eq (
+		__atomic_load_n (&deleted_clients, __ATOMIC_SEQ_CST), 1, "the client was deleted twice"
+	);
+
+}
+
+static void test_peers_send_queue (void) { peers_send_queue (false); }
+
+static void test_peers_send_queue_late (void) { peers_send_queue (true); }
+
+// the send queue of an UDP client has its thread, that sends its packets
+static void test_peers_client_send_queue (void) {
+
+	peers_counters_reset ();
+
+	const u16 port = peers_port++;
+	PeersCerver peers;
+	peers_cerver_start (&peers, peers_cerver_create (port));
+
+	PeersClient client = { client_create (), NULL };
+	test_check_ptr (client.client);
+
+	Handler *app_handler = handler_create (peers_client_app_handler);
+	handler_set_direct_handle (app_handler, true);
+	client_set_app_handlers (client.client, app_handler, NULL);
+
+	client.connection = client_connection_create (client.client, PEERS_IPV4_LOOPBACK, port, PROTOCOL_UDP, false);
+	test_check_ptr (client.connection);
+	connection_set_send_queue (client.connection, 0);
+	test_check_unsigned_eq (client_connect_and_start (client.client, client.connection), 0, NULL);
+
+	for (unsigned int i = 0; i < PEERS_PACKETS; i++) {
+		Packet *packet = packet_generate_request (PACKET_TYPE_APP, PEERS_REQUEST_ECHO, NULL, 0);
+		test_check_ptr (packet);
+		connection_send_packet (client.connection, packet);
+	}
+	test_check_unsigned_eq (test_wait_counter (&echoes, PEERS_PACKETS, TEST_WAIT_SECONDS), PEERS_PACKETS, NULL);
+
+	peers_client_end (&client);
+
+	peers_cerver_stop (&peers);
+
+}
+
 // a pending peer is only created by auth, test and cerver packets,
 // any other packet of it is a bad one, and it expires after the on hold timeout
 static void test_peers_pending (void) {
@@ -1786,6 +1909,9 @@ int main (int argc, char **argv) {
 	test_run (test_peers_lobby_broadcast);
 	test_run (test_peers_stop);
 	test_run (test_peers_queued_handler);
+	test_run (test_peers_send_queue);
+	test_run (test_peers_send_queue_late);
+	test_run (test_peers_client_send_queue);
 	test_run (test_peers_auth_success);
 	test_run (test_peers_auth_failed);
 	test_run (test_peers_pending);

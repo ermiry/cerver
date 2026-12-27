@@ -140,7 +140,7 @@ TLS_STATIC_ASSERT (TLS_SESSION_CONTEXT_SIZE <= EVP_MAX_MD_SIZE, "the name of the
 #define CRYPTO_TLS_CRL_MARK				"-----BEGIN X509 CRL-----"
 
 // what the library takes as a password that could not be read
-#define CRYPTO_TLS_KEY_NO_PASSWORD		-1
+#define CRYPTO_TLS_KEY_NO_PASSWORD		(-1)
 
 // the request to a responder: its content types and the most bytes of its answer (2^16)
 #define CRYPTO_TLS_OCSP_REQUEST_TYPE	"application/ocsp-request"
@@ -1517,19 +1517,38 @@ static bool crypto_tls_validate_names (const CryptoTlsContext *context, char *er
 
 #pragma region ciphers
 
+// a cipher that does not authenticate the peer, or that sends the data in the clear, is never taken
+static bool crypto_tls_cipher_is_secure (const SSL_CIPHER *cipher) {
+
+	return (SSL_CIPHER_get_auth_nid (cipher) != NID_auth_null) && (SSL_CIPHER_get_bits (cipher, NULL) > 0);
+
+}
+
 // a cipher of TLS 1.2 without forward secrecy or without AEAD lowers the security
-static void crypto_tls_check_ciphers (SSL_CTX *ctx) {
+static bool crypto_tls_check_ciphers (SSL_CTX *ctx, char *error, const size_t error_size) {
+
+	bool retval = true;
 
 	STACK_OF (SSL_CIPHER) *ciphers = SSL_CTX_get_ciphers (ctx);
 	const int count = ciphers ? sk_SSL_CIPHER_num (ciphers) : 0;
 
-	for (int index = 0; index < count; index++) {
+	for (int index = 0; retval && (index < count); index++) {
 		const SSL_CIPHER *cipher = sk_SSL_CIPHER_value (ciphers, index);
 
-		if (!crypto_tls_cipher_is_modern (cipher)) {
+		retval = crypto_tls_cipher_is_secure (cipher);
+		if (!retval) {
+			(void) snprintf (
+				error, error_size, "the cipher %s has no authentication or no encryption",
+				SSL_CIPHER_standard_name (cipher)
+			);
+		}
+
+		else if (!crypto_tls_cipher_is_modern (cipher)) {
 			cerver_log_warning ("The cipher %s lowers the security of TLS", SSL_CIPHER_standard_name (cipher));
 		}
 	}
+
+	return retval;
 
 }
 
@@ -1602,7 +1621,7 @@ static bool crypto_tls_set_ciphers (
 		if (!retval) crypto_tls_error (error, error_size, "the ciphers of TLS 1.3 were not accepted:", settings->ciphers13);
 	}
 
-	if (retval && settings->ciphers12) crypto_tls_check_ciphers (ctx);
+	if (retval && (settings->ciphers12 || settings->ciphers13)) retval = crypto_tls_check_ciphers (ctx, error, error_size);
 
 	if (retval) {
 		if (settings->groups) {

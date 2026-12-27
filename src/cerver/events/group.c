@@ -738,6 +738,14 @@ static void event_loop_group_join (EventLoopGroup *group) {
 
 }
 
+void event_loop_group_cut (const EventLoopGroup *group) {
+
+	if (group) {
+		for (unsigned int idx = 0; idx < group->n_loops; idx++) event_loop_cut (group->loops[idx]);
+	}
+
+}
+
 bool event_loop_group_finish (EventLoopGroup *group, const u64 deadline) {
 
 	bool ended = true;

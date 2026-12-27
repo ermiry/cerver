@@ -25,6 +25,8 @@
 #include "cerver/connection/end.h"
 #include "cerver/connection/registry.h"
 #include "cerver/core/cerver.h"
+#include "cerver/game/game.h"
+#include "cerver/game/internal.h"
 #include "cerver/handler/errors.h"
 #include "cerver/handler/events.h"
 #include "cerver/handler/handler.h"
@@ -236,6 +238,22 @@ Admin *admin_get_with_session_id (
 
 }
 
+// a broadcast to the admins has their mutex while it sends, so the lock of the game cerver is not held to wait for it
+static void admin_cerver_lock (AdminCerver *admin_cerver) {
+
+	game_cerver_lock (admin_cerver->cerver);
+
+	while (pthread_mutex_trylock (admin_cerver->admins->mutex)) {
+		game_cerver_unlock (admin_cerver->cerver);
+
+		(void) pthread_mutex_lock (admin_cerver->admins->mutex);
+		(void) pthread_mutex_unlock (admin_cerver->admins->mutex);
+
+		game_cerver_lock (admin_cerver->cerver);
+	}
+
+}
+
 // one that is asked to disconnect does not get more connections
 // returns true if the admin can have them, and the admin when it got this one
 static bool admin_connection_add (
@@ -268,13 +286,15 @@ Admin *admin_connection_add_with_session_id (
 
 	Admin *retval = NULL;
 
-	(void) pthread_mutex_lock (admin_cerver->admins->mutex);
+	// the threads that send to the lobby of an admin read its connections with this lock
+	admin_cerver_lock (admin_cerver);
 
 	Admin *admin = admin_get_with_session_id (admin_cerver, session_id);
 
 	*found = admin && admin_connection_add (admin_cerver, admin, connection, &retval);
 
 	(void) pthread_mutex_unlock (admin_cerver->admins->mutex);
+	game_cerver_unlock (admin_cerver->cerver);
 
 	return retval;
 
@@ -297,7 +317,8 @@ static AdminConnectionTaken admin_connection_take (
 
 	AdminConnectionTaken result = { false, false, false };
 
-	(void) pthread_mutex_lock (admin_cerver->admins->mutex);
+	// the threads that send to the lobby of an admin read its connections with this lock
+	admin_cerver_lock (admin_cerver);
 
 	// out of the poll while its sock fd is still open, so no other connection has it,
 	// and before it leaves its admin, that the poll searches
@@ -309,14 +330,19 @@ static AdminConnectionTaken admin_connection_take (
 	}
 
 	(void) pthread_mutex_lock (admin->client->connections->mutex);
-	result.taken = (dlist_remove (admin->client->connections, connection, client_connection_same) != NULL);
+	result.taken = connection && dlist_remove (admin->client->connections, connection, client_connection_same);
 	result.disconnected = admin->client->drop_client;
+
+	// a packet can have the connection for longer than the lobby
+	if (result.taken) connection->lobby = NULL;
+
 	result.last = dlist_is_empty (admin->client->connections) && client_take_end (admin->client);
 	(void) pthread_mutex_unlock (admin->client->connections->mutex);
 
 	if (result.last) (void) admin_cerver_unregister_admin (admin_cerver, admin);
 
 	(void) pthread_mutex_unlock (admin_cerver->admins->mutex);
+	game_cerver_unlock (admin_cerver->cerver);
 
 	return result;
 
@@ -340,6 +366,9 @@ AdminConnectionsStatus admin_remove_connection (
 	if (events) cerver_event_trigger (CERVER_EVENT_ADMIN_CLOSE_CONNECTION, admin_cerver->cerver, NULL, NULL);
 
 	if (result.last) {
+		// its client is ending, so it can not join a lobby again
+		game_client_end (admin_cerver->cerver, admin->client);
+
 		admin_delete (admin);
 
 		if (events) cerver_event_trigger (CERVER_EVENT_ADMIN_DROPPED, admin_cerver->cerver, NULL, NULL);
