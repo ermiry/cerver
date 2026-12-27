@@ -16,6 +16,7 @@
 #include "cerver/connection/connection.h"
 #include "cerver/core/cerver.h"
 #include "cerver/core/end.h"
+#include "cerver/core/internal.h"
 #include "cerver/handler/errors.h"
 #include "cerver/handler/handler.h"
 #include "cerver/load/balancer.h"
@@ -63,9 +64,26 @@ static void balancer_services_set_status (
 
 }
 
+// no thread uses the balancer after its cerver was drained
+static void balancer_teardown_release (Balancer *balancer) {
+
+	balancer->cerver = NULL;
+
+	// the update threads of the services are joined
+	(void) client_teardown (balancer->client);
+	balancer->client = NULL;
+
+	// the connections with the services have ended
+	balancer_services_set_status (balancer, SERVICE_STATUS_ENDED);
+
+	balancer_delete (balancer);
+
+}
+
 // first ends and destroys the balancer's internal cerver
 // then disconnects from each of the registered services
 // last frees any balancer memory left
+// a balancer that the threads of its clients still use is kept, like its cerver
 // returns 0 on success, 1 on error
 u8 balancer_teardown (Balancer *balancer) {
 
@@ -77,17 +95,17 @@ u8 balancer_teardown (Balancer *balancer) {
 		balancer_reconnect_threads_stop (balancer);
 
 		// the receive threads of the clients end and remove their routes
-		(void) cerver_teardown (balancer->cerver);
-		balancer->cerver = NULL;
+		bool drained = true;
+		(void) cerver_teardown_drained (balancer->cerver, &drained);
 
-		// the update threads of the services are joined
-		(void) client_teardown (balancer->client);
-		balancer->client = NULL;
+		if (drained) balancer_teardown_release (balancer);
 
-		// the connections with the services have ended
-		balancer_services_set_status (balancer, SERVICE_STATUS_ENDED);
-
-		balancer_delete (balancer);
+		else {
+			cerver_log_warning (
+				"Balancer %s teardown ended without releasing its memory",
+				balancer->name->str
+			);
+		}
 
 		retval = 0;
 	}

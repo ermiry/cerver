@@ -54,6 +54,18 @@ CERVER_HIDDEN void cerver_set_running (Cerver *cerver, bool value);
 
 /**
  * @internal
+ * @brief Works as cerver_teardown (), and also tells if the cerver was drained and released.
+ *
+ * @param[in] cerver the cerver
+ * @param[out] drained false when the threads of its connections still use it, so it was not released; it does not change
+ * when the return is 1
+ * @retval 0 the cerver was torn down
+ * @retval 1 the errors of cerver_teardown ()
+ */
+CERVER_HIDDEN u8 cerver_teardown_drained (Cerver *cerver, bool *drained);
+
+/**
+ * @internal
  * @brief Creates the stop pipe of a new cerver, both ends close on exec and do not block.
  *
  * @param[out] cerver the cerver

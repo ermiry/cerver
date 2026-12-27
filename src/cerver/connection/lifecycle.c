@@ -401,10 +401,10 @@ unsigned int connection_reconnect (Connection *connection) {
 
 	unsigned int retval = 1;
 
-	if (connection && connection->attempt_reconnect && connection->mutex) {
+	if (connection && connection->mutex) {
 		(void) pthread_mutex_lock (connection->mutex);
 
-		if (connection->updating && !connection->ending) {
+		if (connection->attempt_reconnect && connection->updating && !connection->ending) {
 			connection_wake_update (connection);
 			retval = 0;
 		}
@@ -413,6 +413,21 @@ unsigned int connection_reconnect (Connection *connection) {
 	}
 
 	return retval;
+
+}
+
+// the connection is not deleted: only its update thread ends, and the threads that send to it get an error
+void connection_reconnect_stop (Connection *connection) {
+
+	// one that never connected does not have a mutex nor an update thread
+	if (connection->mutex) {
+		(void) pthread_mutex_lock (connection->mutex);
+
+		connection->attempt_reconnect = false;
+		connection_wake_update (connection);
+
+		(void) pthread_mutex_unlock (connection->mutex);
+	}
 
 }
 

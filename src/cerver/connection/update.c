@@ -23,6 +23,7 @@
 #include "cerver/client/connect.h"
 #include "cerver/client/events.h"
 #include "cerver/client/handler.h"
+#include "cerver/client/internal.h"
 #include "cerver/connection/data.h"
 #include "cerver/connection/end.h"
 #include "cerver/connection/internal.h"
@@ -101,11 +102,14 @@ void connection_wake_update (Connection *connection) {
 }
 
 // the receive loop has ended, the connection must not be used after its end
-static void connection_update_end (Client *client, Connection *connection) {
+static void connection_update_end (
+	Client *client, Connection *connection, const ClientThreadWork *work
+) {
 
 	client_connection_end_deferred (client, connection);
 
 	connection_update_current = NULL;
+	client_thread_work_end (work);
 
 	client_update_thread_ended (client);
 
@@ -122,10 +126,13 @@ static void connection_update_receive (
 
 	connection->receive_handle.state = RECEIVE_HANDLE_STATE_NORMAL;
 
+	// another thread can be closing it
+	(void) pthread_mutex_lock (&connection->socket->close_mutex);
 	(void) sock_set_timeout (
 		connection->socket->sock_fd,
 		connection->update_timeout
 	);
+	(void) pthread_mutex_unlock (&connection->socket->close_mutex);
 
 	// check if we have a custom receive method
 	if (connection->custom_receive) {
@@ -160,6 +167,13 @@ static void connection_update_receive (
 
 }
 
+// connection_reconnect_stop () and the end of the connection change it, the connection's mutex must be held
+static bool connection_update_can_reconnect (const Connection *connection) {
+
+	return connection->attempt_reconnect && !connection->ending;
+
+}
+
 // returns true if the connection must connect again,
 // only when the cerver ended it and the client did not ask for its end
 static bool connection_update_should_reconnect (
@@ -168,9 +182,9 @@ static bool connection_update_should_reconnect (
 
 	bool reconnect = false;
 
-	if (connection->attempt_reconnect && client_is_running (client)) {
+	if (connection->mutex && client_is_running (client)) {
 		(void) pthread_mutex_lock (connection->mutex);
-		reconnect = !connection->ending;
+		reconnect = connection_update_can_reconnect (connection);
 		(void) pthread_mutex_unlock (connection->mutex);
 	}
 
@@ -192,14 +206,14 @@ static bool connection_update_reconnect_wait (
 
 	int result = 0;
 	while (
-		!connection->ending
+		connection_update_can_reconnect (connection)
 		&& client_is_running (client)
 		&& (result != ETIMEDOUT)
 	) {
 		result = pthread_cond_timedwait (connection->cond, connection->mutex, &deadline);
 	}
 
-	const bool proceed = !connection->ending && client_is_running (client);
+	const bool proceed = connection_update_can_reconnect (connection) && client_is_running (client);
 
 	(void) pthread_mutex_unlock (connection->mutex);
 
@@ -212,7 +226,7 @@ static bool connection_update_reconnect_wait (
 static bool connection_update_is_ending (Connection *connection) {
 
 	(void) pthread_mutex_lock (connection->mutex);
-	const bool ending = connection->ending;
+	const bool ending = !connection_update_can_reconnect (connection);
 	(void) pthread_mutex_unlock (connection->mutex);
 
 	return ending;
@@ -318,6 +332,9 @@ void *connection_update (void *client_connection_ptr) {
 
 		connection_update_current = cc->connection;
 
+		ClientThreadWork work = { NULL, NULL };
+		client_thread_work_start (&work, cc->client);
+
 		char client_name[THREAD_NAME_BUFFER_SIZE] = { 0 };
 		char connection_name[THREAD_NAME_BUFFER_SIZE] = { 0 };
 
@@ -368,7 +385,7 @@ void *connection_update (void *client_connection_ptr) {
 
 		client_connection_aux_delete (cc);
 
-		connection_update_end (client, connection);
+		connection_update_end (client, connection, &work);
 
 		#ifdef CONNECTION_DEBUG
 		cerver_log (

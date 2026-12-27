@@ -74,6 +74,35 @@ CERVER_HIDDEN void client_error_packet_handler (Packet *packet);
 
 /**
  * @internal
+ * @brief Work that the current thread does for a client and that client_teardown () waits for: its caller has it in
+ * its stack until it ends.
+ */
+typedef struct ClientThreadWork {
+
+	const Client *client;						/**< @brief The client that the thread works for. */
+	const struct ClientThreadWork *previous;	/**< @brief The work that this one runs inside of, NULL if none. */
+
+} ClientThreadWork;
+
+/**
+ * @internal
+ * @brief The current thread starts a work that client_teardown () waits for.
+ *
+ * @param[out] work the work, in the stack of the caller
+ * @param[in] client the client
+ */
+CERVER_HIDDEN void client_thread_work_start (ClientThreadWork *work, const Client *client);
+
+/**
+ * @internal
+ * @brief The last work that the current thread started has ended.
+ *
+ * @param[in] work the work
+ */
+CERVER_HIDDEN void client_thread_work_end (const ClientThreadWork *work);
+
+/**
+ * @internal
  * @brief Counts an async thread of the client that starts (delta > 0) or ends, and wakes up the threads that wait
  * for them.
  *
@@ -428,6 +457,31 @@ CERVER_HIDDEN Client *client_reference (Client *client);
  * @param[in] client the client
  */
 CERVER_HIDDEN void client_unreference (Client *client);
+
+/**
+ * @internal
+ * @brief Deletes the packet handlers of a client that was deleted, and the packets in their queues.
+ *
+ * @param[in,out] client the client, that no update thread uses to handle packets; without its lock
+ */
+CERVER_HIDDEN void client_packet_handlers_delete (Client *client);
+
+/**
+ * @internal
+ * @brief The first part of client_unreference (), for a thread that has a lock of the client.
+ *
+ * @param[in,out] client the client, it is only used after it by who got the last reference
+ * @return true when it was the last reference: the thread calls client_release () without any lock
+ */
+CERVER_HIDDEN bool client_reference_take_last (Client *client);
+
+/**
+ * @internal
+ * @brief Releases the client and the data of the application, after client_reference_take_last () returned true.
+ *
+ * @param[in] client the client
+ */
+CERVER_HIDDEN void client_release (Client *client);
 
 /**
  * @internal

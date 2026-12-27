@@ -1,15 +1,13 @@
-Cerver 2.0.6 fixes the end of the streams of HTTP/1.0, of the peers of an UDP cerver and of the files whose header is not valid. The code of an application does not change, and it does not need to be built again.
+Cerver 2.0.7 fixes the end of a client inside of its own events, and the stop of a cerver with admins and of a load balancer that are still working. The code of an application does not change, and it does not need to be built again.
 
 ## Fixed
-- An HTTP/1.0 client knows that a stream was not sent completely
-- The packets in the send queue of an UDP peer do not keep it after it is removed
+- `client_delete ()` and `client_teardown_async ()` can be called in the event of a connection that closes
+- `client_teardown ()` returns an error in the threads that it would wait for, instead of waiting forever
+- `client_receive ()` works with the first packet of a connection that was not started
+- `cerver_teardown ()` does not release what a handler of the admins is using
+- An admin that ends leaves its lobby
+- `balancer_teardown ()` does not wait for a service that does not read, and does not release what a client is using
 
-## Files
-- A files cerver ends the connection of a client after the error of a file whose header is missing or not valid: the bytes of the file are not read as packets. This error does not end the connection of a load balancer
-
-## Third-party
-- `thirdparty.md` has the text of the BSD 3-Clause license of stringencoders, and the one of the MIT license of http_parser, Jansson and multipart-parser-c. It also says where the source code of libjwt is, that is under the MPL 2.0
-
-## To update from the 2.0.5
-- A client that sent a file with a header that is not valid needs to connect again
+## To update from the 2.0.6
+- Check the result of `client_teardown ()` when it is called in an event or in a handler: use `client_teardown_async ()` there
 - Every change is in `incompatibilities.md`

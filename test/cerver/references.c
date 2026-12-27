@@ -19,6 +19,7 @@
 #include <cerver/auth/auth.h>
 #include <cerver/auth/sessions.h>
 #include <cerver/client/client.h>
+#include <cerver/collections/dlist.h>
 #include <cerver/connection/connection.h>
 #include <cerver/connection/end.h>
 #include <cerver/connection/lifecycle.h>
@@ -29,6 +30,7 @@
 #include <cerver/core/handler.h>
 #include <cerver/core/start.h>
 #include <cerver/files/cerver.h>
+#include <cerver/game/game.h>
 #include <cerver/game/lobby.h>
 #include <cerver/handler/events.h>
 #include <cerver/handler/handler.h>
@@ -68,6 +70,11 @@
 #define QUEUE_JOIN_SECONDS			32
 #define QUEUE_ADMIN_SECONDS			4
 #define QUEUE_SETTLE_SECONDS		1
+#define QUEUE_STOP_SECONDS			1
+#define QUEUE_STOP_LIMIT_SECONDS	9
+#define QUEUE_STOP_BOTH_SECONDS		14
+#define QUEUE_BROADCAST_SIZE		(1 << 23)
+#define QUEUE_BROADCAST_SECONDS		6
 #define QUEUE_HELD_PACKETS			4
 
 #define QUEUE_CLIENTS				4
@@ -864,6 +871,311 @@ static void test_references_admin_drop (void) { queue_admin (CERVER_TYPE_CUSTOM,
 
 static void test_references_admin_lobby (void) { queue_admin (CERVER_TYPE_GAME, false); }
 
+// the admin creates a lobby and joins it
+static void queue_admin_player_handler (void *handler_data_ptr) {
+
+	const Packet *packet = ((const HandlerData *) handler_data_ptr)->packet;
+
+	Lobby *lobby = lobby_create (packet->cerver, packet->client, true, NULL, QUEUE_CLIENTS);
+	if (lobby) {
+		game_cerver_register_lobby ((GameCerver *) packet->cerver->cerver_data, lobby);
+		test_counter_add (&queue_admin_lobbys);
+	}
+
+	test_counter_add (&queue_handled);
+
+}
+
+// the handler of an admin is still working when the cerver stops
+static void queue_admin_stop_handler (void *handler_data_ptr) {
+
+	const Packet *packet = ((const HandlerData *) handler_data_ptr)->packet;
+
+	test_counter_add (&queue_entered);
+	(void) test_wait_counter (&queue_gate, 1, TEST_WAIT_SECONDS);
+
+	// the data of the cerver, that the handler can use
+	if (!packet->cerver->clients || !packet->cerver->client_sock_fd_map) test_counter_add (&queue_late);
+	else client_drop (packet->cerver, packet->client);
+
+	test_counter_add (&queue_handled);
+
+}
+
+static void queue_admin_init (QueueCerver *queue, const CerverType type, Action method, const bool direct) {
+
+	queue_admin_drops = false;
+	queue_admin_lobbys = 0;
+
+	queue_cerver_create (queue, type, CERVER_HANDLER_TYPE_POLL, true);
+
+	test_check_unsigned_eq (cerver_set_admin_enable (queue->cerver), 0, NULL);
+	admin_cerver_set_authenticate (queue->cerver->admin, app_auth_method);
+	admin_cerver_set_poll_timeout (queue->cerver->admin, QUEUE_POLL_TIMEOUT);
+
+	Handler *handler = handler_create (method);
+	test_check_ptr (handler);
+	handler_set_direct_handle (handler, direct);
+	Handler *error_handler = handler_create (method);
+	test_check_ptr (error_handler);
+	admin_cerver_set_app_handlers (queue->cerver->admin, handler, error_handler);
+
+	queue_event_register (queue->cerver, CERVER_EVENT_ADMIN_CONNECTED, queue_event);
+	queue_event_register (queue->cerver, CERVER_EVENT_ADMIN_DROPPED, queue_event);
+
+}
+
+static void queue_admin_create (QueueCerver *queue, const CerverType type, Action method, const bool direct) {
+
+	queue_admin_init (queue, type, method, direct);
+	queue_cerver_run (queue);
+
+}
+
+static int queue_admin_login (const QueueCerver *queue) {
+
+	const int fd = queue_connect (queue);
+	queue_send_credentials (fd, AUTH_PACKET_TYPE_ADMIN_AUTH);
+	queue_expect (&queue_events[CERVER_EVENT_ADMIN_CONNECTED], 1, "the admin did not authenticate");
+
+	return fd;
+
+}
+
+static size_t queue_lobbys_wait (const QueueCerver *queue, const size_t expected) {
+
+	const GameCerver *game_cerver = (const GameCerver *) queue->cerver->cerver_data;
+	const struct timespec interval = { 0, TEST_WAIT_POLL_NANOSECONDS };
+	const double deadline = test_wait_now () + (double) QUEUE_ADMIN_SECONDS;
+
+	size_t lobbys = dlist_size (game_cerver->current_lobbys);
+	while ((lobbys != expected) && (test_wait_now () < deadline)) {
+		(void) nanosleep (&interval, NULL);
+		lobbys = dlist_size (game_cerver->current_lobbys);
+	}
+
+	return lobbys;
+
+}
+
+// the client of an admin that is a player leaves its lobby before it is deleted
+static void test_references_admin_player (void) {
+
+	QueueCerver queue;
+	queue_admin_create (&queue, CERVER_TYPE_GAME, queue_admin_player_handler, false);
+
+	const int fd = queue_admin_login (&queue);
+	queue_send (fd, QUEUE_REQUEST_USE);
+	queue_expect (&queue_handled, 1, NULL);
+	test_check_unsigned_eq (queue_admin_lobbys, 1, "the admin did not get a lobby");
+	test_check_unsigned_eq (queue_lobbys_wait (&queue, 1), 1, NULL);
+
+	(void) close (fd);
+	queue_expect (&queue_events[CERVER_EVENT_ADMIN_DROPPED], 1, NULL);
+	test_check_unsigned_eq (queue_lobbys_wait (&queue, 0), 0, "the lobby has the client of an admin that ended");
+
+	queue_cerver_stop (&queue);
+
+}
+
+// the cerver stops with an admin that is a player
+static void test_references_admin_player_stop (void) {
+
+	QueueCerver queue;
+	queue_admin_create (&queue, CERVER_TYPE_GAME, queue_admin_player_handler, false);
+
+	const int fd = queue_admin_login (&queue);
+	queue_send (fd, QUEUE_REQUEST_USE);
+	queue_expect (&queue_handled, 1, NULL);
+	test_check_unsigned_eq (queue_admin_lobbys, 1, "the admin did not get a lobby");
+
+	queue_cerver_stop (&queue);
+
+	(void) close (fd);
+
+}
+
+// the data of the cerver stays until the handlers of its admins end
+static void test_references_admin_stop (void) {
+
+	QueueCerver queue;
+	queue_admin_create (&queue, CERVER_TYPE_CUSTOM, queue_admin_stop_handler, false);
+
+	const int client = queue_login (&queue, 1);
+	const int fd = queue_admin_login (&queue);
+	queue_send (fd, QUEUE_REQUEST_USE);
+	queue_expect (&queue_entered, 1, NULL);
+
+	queue_cerver_shutdown (&queue);
+	pthread_t thread;
+	test_check_int_eq (pthread_create (&thread, NULL, queue_teardown_thread, queue.cerver), 0, NULL);
+
+	// the clients are not deleted while the handler works
+	(void) test_wait_counter (&queue_deleted, 1, QUEUE_STOP_SECONDS);
+	test_check_unsigned_eq (queue_read (&queue_deleted), 0, "the clients were deleted with a handler of the admins");
+
+	test_counter_add (&queue_gate);
+	queue_thread_join (thread, "cerver_teardown () did not return");
+
+	test_check_unsigned_eq (queue_read (&queue_handled), 1, NULL);
+	test_check_unsigned_eq (queue_read (&queue_deleted), 1, "the client was not deleted");
+	test_check_unsigned_eq (queue_read (&queue_late), 0, "the handler did not have the data of the cerver");
+
+	(void) close (client);
+	(void) close (fd);
+
+}
+
+// it works for longer than the wait of the stop
+static void queue_admin_wait_handler (void *handler_data_ptr) {
+
+	(void) handler_data_ptr;
+
+	test_counter_add (&queue_entered);
+	(void) test_wait_counter (&queue_gate, 1, TEST_WAIT_SECONDS);
+	test_counter_add (&queue_handled);
+
+}
+
+// the cervers that keep their memory, LeakSanitizer finds them here
+static Cerver *queue_admin_kept[3] = { NULL, NULL, NULL };
+static Balancer *queue_admin_balancer = NULL;
+
+// two handlers of the admins hold the stop for the time of one, and then nothing that they can use is released
+static void queue_admin_wait (const bool direct) {
+
+	QueueCerver queue;
+	queue_admin_create (&queue, CERVER_TYPE_CUSTOM, queue_admin_wait_handler, direct);
+	queue_admin_kept[direct] = queue.cerver;
+
+	const int client = queue_login (&queue, 1);
+	const int fd = queue_admin_login (&queue);
+	queue_send (fd, QUEUE_REQUEST_USE);
+	if (!direct) queue_send_data (fd, PACKET_TYPE_APP_ERROR, 0, 0, NULL, 0);
+	queue_expect (&queue_entered, direct ? 1 : 2, NULL);
+
+	queue_cerver_shutdown (&queue);
+	const double start = test_wait_now ();
+	test_check_unsigned_eq (cerver_teardown (queue.cerver), 0, NULL);
+	test_check (
+		(test_wait_now () - start) < (double) (QUEUE_STOP_LIMIT_SECONDS * test_time_scale ()),
+		"each handler of the admins had its own wait"
+	);
+
+	test_check_unsigned_eq (queue_read (&queue_deleted), 0, "the clients were deleted with a handler of the admins");
+	test_check_unsigned_eq (queue_read (&queue_handled), 0, NULL);
+
+	test_counter_add (&queue_gate);
+	queue_expect (&queue_handled, direct ? 1 : 2, NULL);
+
+	(void) close (client);
+	(void) close (fd);
+
+}
+
+static void test_references_admin_wait (void) { queue_admin_wait (false); }
+
+static void test_references_admin_wait_direct (void) { queue_admin_wait (true); }
+
+// a client and an admin that do not end: the stop has a limit for each one of them
+static void test_references_admin_wait_client (void) {
+
+	QueueCerver queue;
+	queue_admin_init (&queue, CERVER_TYPE_CUSTOM, queue_admin_wait_handler, false);
+	queue_admin_kept[2] = queue.cerver;
+	cerver_set_drain_timeout (queue.cerver, QUEUE_STOP_SECONDS);
+
+	// the client is handled in the thread of its connection, that the drain waits for
+	cerver_set_handler_type (queue.cerver, CERVER_HANDLER_TYPE_THREADS);
+	cerver_set_handle_detachable_threads (queue.cerver, true);
+	Handler *handler = handler_create (queue_admin_wait_handler);
+	test_check_ptr (handler);
+	handler_set_direct_handle (handler, true);
+	cerver_set_app_handlers (queue.cerver, handler, NULL);
+	queue_cerver_run (&queue);
+
+	const int client = queue_login (&queue, 1);
+	queue_send (client, QUEUE_REQUEST_WAIT);
+	queue_expect (&queue_entered, 1, NULL);
+
+	const int fd = queue_admin_login (&queue);
+	queue_send (fd, QUEUE_REQUEST_USE);
+	queue_expect (&queue_entered, 2, NULL);
+
+	queue_cerver_shutdown (&queue);
+	const double start = test_wait_now ();
+	test_check_unsigned_eq (cerver_teardown (queue.cerver), 0, NULL);
+	test_check (
+		(test_wait_now () - start) < (double) (QUEUE_STOP_BOTH_SECONDS * test_time_scale ()),
+		"cerver_teardown () waited for a handler of the admins"
+	);
+	test_check_unsigned_eq (queue_read (&queue_handled), 0, NULL);
+
+	test_counter_add (&queue_gate);
+	queue_expect (&queue_handled, 2, NULL);
+
+	(void) close (client);
+	(void) close (fd);
+
+}
+
+static void *queue_broadcast_thread (void *cerver_ptr) {
+
+	Cerver *cerver = (Cerver *) cerver_ptr;
+
+	char *data = (char *) calloc (QUEUE_BROADCAST_SIZE, sizeof (char));
+	test_check_ptr (data);
+	Packet *packet = packet_generate_request (PACKET_TYPE_APP, 0, data, QUEUE_BROADCAST_SIZE);
+	test_check_ptr (packet);
+
+	(void) admin_cerver_broadcast_to_admins (cerver->admin, packet);
+
+	packet_delete (packet);
+	free (data);
+
+	test_counter_add (&queue_answers);
+
+	return NULL;
+
+}
+
+// the lobbies do not wait for a broadcast to an admin that does not read, while another connection of it authenticates
+static void test_references_admin_broadcast (void) {
+
+	QueueCerver queue;
+	queue_admin_create (&queue, CERVER_TYPE_GAME, queue_admin_player_handler, false);
+	cerver_set_send_timeout (queue.cerver, QUEUE_BROADCAST_SECONDS * test_time_scale ());
+
+	const int fd = queue_admin_login (&queue);
+
+	pthread_t thread;
+	test_check_int_eq (pthread_create (&thread, NULL, queue_broadcast_thread, queue.cerver), 0, NULL);
+	(void) sleep (QUEUE_STOP_SECONDS);
+
+	const int other = queue_connect (&queue);
+	u8 encoded[SESSION_TOKEN_MAX_ENCODED_SIZE];
+	size_t length = 0;
+	test_check_unsigned_eq (session_token_encode (QUEUE_TOKEN, encoded, &length), 0, NULL);
+	queue_send_data (other, PACKET_TYPE_AUTH, AUTH_PACKET_TYPE_ADMIN_TOKEN, PACKET_FLAG_SERIALIZED, encoded, length);
+	(void) sleep (QUEUE_STOP_SECONDS);
+
+	const double start = test_wait_now ();
+	game_cerver_lock (queue.cerver);
+	const double waited = test_wait_now () - start;
+	game_cerver_unlock (queue.cerver);
+
+	test_check_unsigned_eq (queue_read (&queue_answers), 0, "the broadcast did not wait for the admin");
+	test_check (waited < (double) QUEUE_STOP_SECONDS, "the lock of the game cerver waits for a broadcast to the admins");
+
+	// the broadcast ends with its connection
+	(void) close (fd);
+	queue_thread_join (thread, "the broadcast did not return");
+	(void) close (other);
+
+	queue_cerver_stop (&queue);
+
+}
+
 static void *queue_balancer_thread (void *balancer_ptr) {
 
 	(void) balancer_start ((Balancer *) balancer_ptr);
@@ -921,6 +1233,62 @@ static void test_references_balancer_file (void) {
 	test_check_unsigned_eq (cerver_shutdown (front.cerver), 0, NULL);
 	queue_thread_join (front.thread, "balancer_start () did not return");
 	(void) balancer_teardown (balancer);
+
+	queue_cerver_stop (&queue);
+
+}
+
+// a handler of the admins of a balancer does not end: the balancer is kept, without its connections with the services
+static void test_references_balancer_admin (void) {
+
+	QueueCerver queue;
+	queue_cerver_start (&queue, CERVER_HANDLER_TYPE_POLL, false);
+
+	QueueCerver front;
+	front.port = queue_port++;
+	Balancer *balancer = balancer_create (
+		QUEUE_NAME, BALANCER_TYPE_ROUND_ROBIN, front.port, CERVER_DEFAULT_CONNECTION_QUEUE, 1
+	);
+	test_check_ptr (balancer);
+	queue_admin_balancer = balancer;
+
+	front.cerver = balancer->cerver;
+	cerver_set_reusable_address_flags (front.cerver, true);
+	cerver_set_handler_type (front.cerver, CERVER_HANDLER_TYPE_POLL);
+	cerver_set_on_hold_poll_timeout (front.cerver, QUEUE_POLL_TIMEOUT);
+	test_check_unsigned_eq (cerver_set_auth (front.cerver, QUEUE_AUTH_TRIES, app_auth_method), 0, NULL);
+	test_check_unsigned_eq (cerver_set_admin_enable (front.cerver), 0, NULL);
+	admin_cerver_set_authenticate (front.cerver->admin, app_auth_method);
+	admin_cerver_set_poll_timeout (front.cerver->admin, QUEUE_POLL_TIMEOUT);
+	admin_cerver_set_app_handlers (front.cerver->admin, handler_create (queue_admin_wait_handler), NULL);
+	test_check_unsigned_eq (balancer_service_register (balancer, QUEUE_ADDRESS, queue.port), 0, NULL);
+
+	const unsigned int started = queue_read (&queue_events[CERVER_EVENT_STARTED]);
+	queue_event_register (front.cerver, CERVER_EVENT_STARTED, queue_event);
+	queue_event_register (front.cerver, CERVER_EVENT_ADMIN_CONNECTED, queue_event);
+
+	test_check_int_eq (pthread_create (&front.thread, NULL, queue_balancer_thread, balancer), 0, NULL);
+	queue_expect (&queue_events[CERVER_EVENT_CLIENT_CONNECTED], 1, "the balancer did not connect to its service");
+	queue_expect (&queue_events[CERVER_EVENT_STARTED], started + 1, "the balancer did not start");
+
+	const int fd = queue_admin_login (&front);
+	queue_send (fd, QUEUE_REQUEST_USE);
+	queue_expect (&queue_entered, 1, NULL);
+
+	test_check_unsigned_eq (cerver_shutdown (front.cerver), 0, NULL);
+	queue_thread_join (front.thread, "balancer_start () did not return");
+	test_check_unsigned_eq (balancer_teardown (balancer), 0, NULL);
+
+	queue_expect (&queue_events[CERVER_EVENT_CLIENT_DROPPED], 1, "the balancer kept its connection with the service");
+	(void) sleep (QUEUE_SETTLE_SECONDS);
+	test_check_unsigned_eq (
+		queue_read (&queue_events[CERVER_EVENT_CLIENT_CONNECTED]), 1, "the balancer connected again to its service"
+	);
+
+	test_counter_add (&queue_gate);
+	queue_expect (&queue_handled, 1, NULL);
+
+	(void) close (fd);
 
 	queue_cerver_stop (&queue);
 
@@ -1191,7 +1559,15 @@ int main (void) {
 	test_run (test_references_race_threads);
 	test_run (test_references_admin_drop);
 	test_run (test_references_admin_lobby);
+	test_run (test_references_admin_player);
+	test_run (test_references_admin_player_stop);
+	test_run (test_references_admin_stop);
+	test_run (test_references_admin_wait);
+	test_run (test_references_admin_wait_direct);
+	test_run (test_references_admin_wait_client);
+	test_run (test_references_admin_broadcast);
 	test_run (test_references_balancer_file);
+	test_run (test_references_balancer_admin);
 	test_run (test_references_send_queue);
 	test_run (test_references_start_late);
 	test_run (test_references_other_queue);
