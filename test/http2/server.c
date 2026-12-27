@@ -110,6 +110,17 @@
 // a guard for a test that hangs
 #define SERVER_TEST_ALARM					(1 << 9)
 
+// a file that fits in the sockets, and what a client reads of it at once
+#define SERVER_TEST_STOP_FILE_SIZE			(1 << 14)
+#define SERVER_TEST_STOP_READ_SIZE			(1 << 12)
+
+// the milliseconds of the last second of a drain when a handler that waited answers: only the sockets that are full
+// are cut then
+#define SERVER_TEST_STOP_PAUSE				(1 << 7)
+
+// the milliseconds between the pieces of a response that never ends: its client reads each one before the next
+#define SERVER_TEST_ENDLESS_PAUSE			(1 << 3)
+
 #define SERVER_TEST_BODY_PATH_SIZE			64
 
 // the settings that a cerver tells its clients
@@ -688,6 +699,30 @@ static void server_test_file_handler (CerverHttpContext *context) {
 
 }
 
+// a response that only ends when its client, or its cerver, does not take more of it
+static void server_test_endless_handler (CerverHttpContext *context) {
+
+	test_check_unsigned_eq (cerver_http_response_stream_begin (context), 0, NULL);
+
+	test_counter_add (&server_test_entered);
+
+	const struct timespec pause = { 0, (long) SERVER_TEST_ENDLESS_PAUSE * 1000000L };
+	while (!cerver_http_response_stream_write (context, server_test_piece, sizeof (server_test_piece) - 1)) {
+		(void) nanosleep (&pause, NULL);
+	}
+
+	(void) cerver_http_response_stream_end (context);
+
+}
+
+static void server_test_held_file_handler (CerverHttpContext *context) {
+
+	server_test_hold ();
+
+	(void) cerver_http_response_send_file (context, server_test_file_name);
+
+}
+
 // the head of its response says the length of the file, that is cut before a frame takes its bytes: the handler
 // runs in the loop
 static void server_test_file_short_handler (CerverHttpContext *context) {
@@ -994,6 +1029,14 @@ static void server_test_routes (CerverHttp *http_cerver) {
 	cerver_http_endpoint_set_auth (verdict_narrow, HTTP_ROUTE_AUTH_TYPE_CUSTOM);
 	cerver_http_endpoint_set_authentication_handler (verdict_narrow, server_test_verdict_handler);
 	cerver_http_endpoint_set_pool (verdict_narrow, server_test_narrow_name);
+
+	CerverHttpEndpoint *endless = cerver_http_group_get (group, "endless", server_test_endless_handler);
+	test_check_ptr (endless);
+	cerver_http_endpoint_set_pool (endless, HTTP_POOL_DEFAULT_NAME);
+
+	CerverHttpEndpoint *file_held = cerver_http_group_get (group, "file/held", server_test_held_file_handler);
+	test_check_ptr (file_held);
+	cerver_http_endpoint_set_pool (file_held, HTTP_POOL_DEFAULT_NAME);
 
 	CerverHttpEndpoint *pieces_held = cerver_http_group_get (group, "pieces/held", server_test_pieces_held_handler);
 	test_check_ptr (pieces_held);
@@ -5101,8 +5144,7 @@ typedef enum ServerTestUnread {
 
 } ServerTestUnread;
 
-// a client of HTTP/1.1 that sends its requests and never reads: together they are more than what the sockets take
-static int server_test_unread_http1 (const u16 port, const char *path) {
+static int server_test_stop_connect (const u16 port) {
 
 	const int fd = socket (AF_INET, SOCK_STREAM, 0);
 	test_check (fd > -1, "socket () failed");
@@ -5116,6 +5158,15 @@ static int server_test_unread_http1 (const u16 port, const char *path) {
 	address.sin_port = htons (port);
 	address.sin_addr.s_addr = htonl (INADDR_LOOPBACK);
 	test_check_int_eq (connect (fd, (const struct sockaddr *) &address, sizeof (struct sockaddr_in)), 0, NULL);
+
+	return fd;
+
+}
+
+// a client of HTTP/1.1 that sends its requests and never reads: together they are more than what the sockets take
+static int server_test_unread_http1 (const u16 port, const char *path) {
+
+	const int fd = server_test_stop_connect (port);
 
 	char request[SERVER_TEST_UNREAD_REQUEST];
 	const int length = snprintf (request, sizeof (request), "GET %s HTTP/1.1\r\nHost: localhost\r\n\r\n", path);
@@ -5212,7 +5263,7 @@ static void test_server_stop_waits (void) {
 	test_check_int_eq (pthread_create (&thread, NULL, server_test_stop_thread, server), 0, NULL);
 
 	const struct timespec pause = {
-		SERVER_TEST_DRAIN_SHORT + CERVER_DRAIN_GRACE_TIMEOUT - 1, (long) SERVER_TEST_UNREAD_PAUSE * 1000000L
+		SERVER_TEST_DRAIN_SHORT + CERVER_DRAIN_GRACE_TIMEOUT - 1, (long) SERVER_TEST_STOP_PAUSE * 1000000L
 	};
 	(void) nanosleep (&pause, NULL);
 
@@ -5235,6 +5286,102 @@ static void test_server_stop_waits (void) {
 	http2_client_close (&client);
 
 	test_check_int_eq (pthread_join (thread, NULL), 0, NULL);
+	free (server);
+
+}
+
+// the bytes that a client of HTTP/1.1 reads until its connection ends
+static size_t server_test_stop_read (const int fd) {
+
+	size_t received = 0;
+
+	char buffer[SERVER_TEST_STOP_READ_SIZE];
+	ssize_t rc = 0;
+	while ((rc = recv (fd, buffer, SERVER_TEST_STOP_READ_SIZE, 0)) > 0) received += (size_t) rc;
+
+	return received;
+
+}
+
+// a file that starts when the responses that nobody reads are already cut is sent whole to a client that reads it
+static void test_server_stop_file (void) {
+
+	server_test_drain_timeout = SERVER_TEST_DRAIN_SHORT;
+	server_test_file_create (SERVER_TEST_STOP_FILE_SIZE);
+
+	ServerTest *server = server_test_start (NULL);
+
+	__atomic_store_n (&server_test_released, 0, __ATOMIC_SEQ_CST);
+	const unsigned int entered = __atomic_load_n (&server_test_entered, __ATOMIC_SEQ_CST);
+
+	static const char request[] = { "GET /http2/file/held HTTP/1.1\r\nHost: localhost\r\n\r\n" };
+	const int fd = server_test_stop_connect (server->port);
+	const ssize_t sent = send (fd, request, sizeof (request) - 1, MSG_NOSIGNAL);
+	test_check (sent == (ssize_t) (sizeof (request) - 1), "send () failed");
+	test_check_unsigned_eq (
+		test_wait_counter (&server_test_entered, entered + 1, TEST_WAIT_SECONDS), entered + 1, NULL
+	);
+
+	pthread_t thread;
+	test_check_int_eq (pthread_create (&thread, NULL, server_test_stop_thread, server), 0, NULL);
+
+	const struct timespec pause = {
+		SERVER_TEST_DRAIN_SHORT + CERVER_DRAIN_GRACE_TIMEOUT - 1, (long) SERVER_TEST_STOP_PAUSE * 1000000L
+	};
+	(void) nanosleep (&pause, NULL);
+
+	__atomic_store_n (&server_test_released, 1, __ATOMIC_SEQ_CST);
+
+	test_check_true (server_test_stop_read (fd) > SERVER_TEST_STOP_FILE_SIZE);
+
+	(void) close (fd);
+
+	test_check_int_eq (pthread_join (thread, NULL), 0, NULL);
+	free (server);
+
+	(void) remove (server_test_file_name);
+
+}
+
+static void *server_test_stop_reader (void *fd_ptr) {
+
+	(void) server_test_stop_read (*(const int *) fd_ptr);
+
+	return NULL;
+
+}
+
+// a response that never ends does not keep its cerver after its drain, with a client that reads all of it
+static void test_server_stop_endless (void) {
+
+	const size_t threads = server_test_event_threads_alive ();
+
+	server_test_drain_timeout = SERVER_TEST_DRAIN_SHORT;
+
+	ServerTest *server = server_test_start (NULL);
+
+	const unsigned int entered = __atomic_load_n (&server_test_entered, __ATOMIC_SEQ_CST);
+
+	static const char request[] = { "GET /http2/endless HTTP/1.1\r\nHost: localhost\r\n\r\n" };
+	int fd = server_test_stop_connect (server->port);
+	const ssize_t sent = send (fd, request, sizeof (request) - 1, MSG_NOSIGNAL);
+	test_check (sent == (ssize_t) (sizeof (request) - 1), "send () failed");
+	test_check_unsigned_eq (
+		test_wait_counter (&server_test_entered, entered + 1, TEST_WAIT_SECONDS), entered + 1, NULL
+	);
+
+	pthread_t reader;
+	test_check_int_eq (pthread_create (&reader, NULL, server_test_stop_reader, &fd), 0, NULL);
+
+	test_check_unsigned_eq (cerver_shutdown (server->cerver), 0, NULL);
+	test_check_int_eq (pthread_join (server->thread, NULL), 0, NULL);
+	test_check_unsigned_eq (cerver_teardown (server->cerver), 0, NULL);
+
+	server_test_event_threads_expect (threads);
+
+	test_check_int_eq (pthread_join (reader, NULL), 0, NULL);
+
+	(void) close (fd);
 	free (server);
 
 }
@@ -7868,6 +8015,8 @@ void http2_tests_server (void) {
 	test_run (test_server_failed_drain_short);
 	test_run (test_server_stop_unread);
 	test_run (test_server_stop_waits);
+	test_run (test_server_stop_file);
+	test_run (test_server_stop_endless);
 	test_run (test_server_connection_requests);
 	test_run (test_server_settle_shared);
 	test_run (test_server_send_timeout);
