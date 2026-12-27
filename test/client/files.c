@@ -816,6 +816,7 @@ static void test_files_send_slow (void) {
 }
 
 #define FILES_REJECTED_REQUESTS			4
+#define FILES_INVALID_WAIT_SECONDS		4
 
 // the bytes of a file that its socket already has when a cerver without an uploads path rejects it are not read as
 // packets: the ones that do not fit in the buffer of the packet of the file are requests
@@ -864,6 +865,66 @@ static void test_files_send_rejected (const FilesCerver *files_cerver) {
 	);
 
 	(void) close (fd);
+
+}
+
+// the packet of a file with a header that is not valid, and more bytes of the file: requests that no one must handle
+// returns whether the connection ended after the answer
+static bool files_invalid_send (const u16 port, const size_t buffer_size) {
+
+	Packet *upload = packet_generate_request (PACKET_TYPE_REQUEST, REQUEST_PACKET_TYPE_SEND_FILE, NULL, 0);
+	test_check_ptr (upload);
+
+	Packet *request = file_header_packet_create (REQUEST_PACKET_TYPE_GET_FILE, FILES_MISSING_NAME, 0);
+	test_check_ptr (request);
+
+	// the first ones are in the buffer of the packet, and the last ones in the socket
+	const size_t count = (buffer_size / request->packet_size) + FILES_REJECTED_REQUESTS;
+	const size_t size = upload->packet_size + (count * request->packet_size);
+	char *bytes = (char *) malloc (size);
+	test_check_ptr (bytes);
+
+	(void) memcpy (bytes, upload->packet, upload->packet_size);
+	for (size_t idx = 0; idx < count; idx++) {
+		(void) memcpy (
+			bytes + upload->packet_size + (idx * request->packet_size), request->packet, request->packet_size
+		);
+	}
+
+	packet_delete (upload);
+	packet_delete (request);
+
+	const int fd = files_stalled_connect (port);
+	const struct timeval timeout = { (time_t) (FILES_INVALID_WAIT_SECONDS * test_time_scale ()), 0 };
+	test_check_int_eq (setsockopt (fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof (struct timeval)), 0, NULL);
+	test_check (send (fd, bytes, size, MSG_NOSIGNAL) == (ssize_t) size, "the file was not sent");
+
+	free (bytes);
+
+	char answer[FILES_STALLED_SENT];
+	ssize_t received = 1;
+	while (received > 0) received = recv (fd, answer, FILES_STALLED_SENT, 0);
+	const bool ended = !received || (errno == ECONNRESET);
+
+	(void) close (fd);
+
+	return ended;
+
+}
+
+// the bytes that follow a file whose header is not valid are not read as packets
+static void test_files_send_invalid (const FilesCerver *files_cerver, const u16 port) {
+
+	const FileCerver *file_cerver = (const FileCerver *) files_cerver->cerver->cerver_data;
+	const u64 requests = CERVER_STATS_GET (file_cerver->stats->n_files_requests);
+
+	const bool ended = files_invalid_send (port, files_cerver->cerver->receive_buffer_size);
+
+	test_check_unsigned_eq (
+		CERVER_STATS_GET (file_cerver->stats->n_files_requests) - requests, 0,
+		"the bytes of a file with an invalid header were read as packets"
+	);
+	test_check (ended, "the connection of the file was left open");
 
 }
 
@@ -998,6 +1059,7 @@ int main (int argc, char **argv) {
 	test_files_send_failed (&files_cerver, FILES_PORT);
 	test_files_send_without_uploads_path (client, &without_uploads);
 	test_files_send_rejected (&without_uploads);
+	test_files_send_invalid (&files_cerver, FILES_PORT);
 
 	test_check_unsigned_eq (client_teardown (client), 0, NULL);
 
