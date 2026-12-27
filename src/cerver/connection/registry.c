@@ -126,6 +126,29 @@ bool connection_check_owner (Client *client, Connection *connection) {
 
 }
 
+// a client that ended does not get more connections, nobody would end them
+static bool connection_insert_to_client (Client *client, Connection *connection) {
+
+	bool inserted = false;
+
+	if (client->connections) {
+		(void) pthread_mutex_lock (client->connections->mutex);
+
+		if (!client->ended) {
+			Client *previous = __atomic_load_n (&connection->client, __ATOMIC_ACQUIRE);
+			__atomic_store_n (&connection->client, client, __ATOMIC_RELEASE);
+
+			inserted = !dlist_insert_at_end (client->connections, connection);
+			if (!inserted) __atomic_store_n (&connection->client, previous, __ATOMIC_RELEASE);
+		}
+
+		(void) pthread_mutex_unlock (client->connections->mutex);
+	}
+
+	return inserted;
+
+}
+
 // registers a new connection to a client without adding it to the cerver poll
 // returns 0 on success, 1 on error
 u8 connection_register_to_client (Client *client, Connection *connection) {
@@ -133,9 +156,7 @@ u8 connection_register_to_client (Client *client, Connection *connection) {
 	u8 retval = 1;
 
 	if (client && connection) {
-		__atomic_store_n (&connection->client, client, __ATOMIC_RELEASE);
-
-		if (!dlist_insert_at_end (client->connections, connection)) {
+		if (connection_insert_to_client (client, connection)) {
 			#ifdef CERVER_DEBUG
 			if (client->session_id) {
 				cerver_log (
