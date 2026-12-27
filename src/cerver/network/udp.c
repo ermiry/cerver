@@ -110,6 +110,7 @@ Packet *udp_datagram_packet_create (
 	Packet *packet = packet_create_with_data ((size_t) header->packet_size - PACKET_HEADER_SIZE);
 	if (packet) {
 		(void) memcpy (&packet->header, header, sizeof (PacketHeader));
+		packet->version = header->version;
 		packet->packet_type = header->packet_type;
 		packet->req_type = header->request_type;
 		packet->packet_size = (size_t) header->packet_size;
