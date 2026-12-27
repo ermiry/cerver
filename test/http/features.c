@@ -108,7 +108,7 @@ static size_t features_json_length = 0;
 #define FEATURES_TEST_SLOW_PIECES			(1 << 6)
 #define FEATURES_TEST_SLOW_PIECE_SIZE		(1 << 20)
 #define FEATURES_TEST_SLOW_BUFFER_SIZE		(1 << 12)
-#define FEATURES_TEST_SLOW_SEND_TIMEOUT		1
+#define FEATURES_TEST_SLOW_SEND_TIMEOUT		1000
 
 // more than what the sockets keep
 static char features_slow_piece[FEATURES_TEST_SLOW_PIECE_SIZE] = { 0 };
@@ -238,7 +238,7 @@ static void features_stream_slow_handler (CerverHttpContext *context) {
 	}
 	test_check_unsigned_eq (failed, 1, "the socket took all of the stream");
 
-	if (features_slow_aborts) (void) cerver_http_response_stream_abort (context);
+	if (__atomic_load_n (&features_slow_aborts, __ATOMIC_SEQ_CST)) (void) cerver_http_response_stream_abort (context);
 
 	test_counter_add (&features_slow_done);
 
@@ -529,6 +529,7 @@ static void features_routes (CerverHttp *http_cerver) {
 	cerver_http_endpoint_set_pool (aborted, HTTP_POOL_DEFAULT_NAME);
 	CerverHttpEndpoint *slow = cerver_http_group_get (features, "pool/stream/slow", features_stream_slow_handler);
 	cerver_http_endpoint_set_pool (slow, HTTP_POOL_DEFAULT_NAME);
+	cerver_http_endpoint_set_send_timeout_milliseconds (slow, FEATURES_TEST_SLOW_SEND_TIMEOUT);
 	test_check_ptr (cerver_http_group_post (features, "echo", features_echo_handler));
 	test_check_ptr (cerver_http_group_get (features, "client", features_client_handler));
 	test_check_ptr (cerver_http_group_get (features, "cookies", features_cookies_handler));
@@ -1272,7 +1273,7 @@ static void test_features_stream_abort (void) {
 // a client that did not read in time gets a cut stream, and it knows it when it reads what was sent
 static void features_stream_slow (const char *version, const bool aborts, const int expected) {
 
-	features_slow_aborts = aborts;
+	__atomic_store_n (&features_slow_aborts, aborts, __ATOMIC_SEQ_CST);
 	__atomic_store_n (&features_slow_done, 0, __ATOMIC_SEQ_CST);
 
 	const int fd = socket (AF_INET, SOCK_STREAM, 0);
@@ -1312,16 +1313,11 @@ static void features_stream_slow (const char *version, const bool aborts, const 
 
 static void test_features_stream_slow (void) {
 
-	const u32 send_timeout = features_cerver->send_timeout;
-	cerver_set_send_timeout (features_cerver, FEATURES_TEST_SLOW_SEND_TIMEOUT);
-
 	features_stream_slow ("HTTP/1.0", false, ECONNRESET);
 	features_stream_slow ("HTTP/1.0", true, ECONNRESET);
 
 	// the last chunk is missing
 	features_stream_slow ("HTTP/1.1", false, 0);
-
-	cerver_set_send_timeout (features_cerver, send_timeout);
 
 }
 
