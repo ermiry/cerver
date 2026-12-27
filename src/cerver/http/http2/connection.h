@@ -194,6 +194,13 @@ struct Http2Stream {
 	bool body_ended;
 	int body_error;
 
+	// the request is authenticated with its head, before its body: what arrives of it waits in body, and its client
+	// gets no more window, until the thread that authenticates the request gives it to its receive. Then the request
+	// waits for the rest without a thread; the mutex of the connection protects them
+	bool authorizing;
+	bool authorizing_ended;
+	bool authorized;
+
 	// the trailers of the request, with their own memory: the thread of the connection saves them here, never in
 	// a request that a handler can be using, and the thread that handles the request gives them to it
 	HttpHeaders trailers;
@@ -569,6 +576,8 @@ CERVER_HIDDEN void http2_connection_pending_return (Http2Connection *connection,
 
 CERVER_HIDDEN Http2Stream *http2_connection_pending_pop (Http2Connection *connection);
 
+CERVER_HIDDEN bool http2_connection_is_authorizing (const Http2Connection *connection);
+
 CERVER_HIDDEN void http2_stream_stopped (Http2Stream *stream);
 
 CERVER_HIDDEN void http2_connection_delete (Http2Connection *connection);
@@ -605,7 +614,9 @@ CERVER_HIDDEN void http2_stream_given (Http2Stream *stream);
 
 CERVER_HIDDEN void http2_stream_uncount (Http2Stream *stream);
 
-CERVER_HIDDEN void http2_stream_handle (Http2Stream *stream);
+// returns true when the request was only authenticated and waits for its body: its job ended, it can already be
+// with another thread, and the stream must not be used
+CERVER_HIDDEN bool http2_stream_handle (Http2Stream *stream);
 
 CERVER_HIDDEN void http2_stream_failed (Http2Stream *stream);
 

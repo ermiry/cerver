@@ -1468,6 +1468,17 @@ CERVER_HIDDEN int http_receive_headers_authorize (HttpReceive *http_receive);
 
 /**
  * @internal
+ * @brief Whether a request is authenticated before its body arrives: its endpoint needs a client certificate, or an
+ * authentication that does not use the body.
+ *
+ * @param[in] http_receive the receive, after http_receive_head_select ()
+ * @return true when http_receive_headers_authorize () can reject the request without its body
+ * @since 2.1b-41
+ */
+CERVER_HIDDEN bool http_receive_authorizes_first (const HttpReceive *http_receive);
+
+/**
+ * @internal
  * @brief The thread starts a part of the request, whose ids go in the lines that it logs in JSON.
  *
  * It ends with cerver_log_context_leave (), in the same thread.

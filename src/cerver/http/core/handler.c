@@ -1767,8 +1767,7 @@ static int http_receive_handle_expect_continue (HttpReceive *http_receive) {
 
 	int retval = 0;
 
-	// the request of a stream of HTTP/2 arrived whole, and its client does not wait for anything,
-	// unless its handler reads its body by pieces: then it was given to it with its head
+	// a request of HTTP/2 only gets it when its handler reads its body by pieces
 	const bool arrived = http_receive->http2 && !http_receive->body_streaming;
 
 	const String *expect = arrived ? NULL : http_receive->request->headers[HTTP_HEADER_EXPECT];
@@ -2105,6 +2104,17 @@ int http_receive_headers_authorize (HttpReceive *http_receive) {
 	cerver_log_context_leave ();
 
 	return result;
+
+}
+
+bool http_receive_authorizes_first (const HttpReceive *http_receive) {
+
+	const HttpEndpoint *endpoint = http_receive->endpoint;
+
+	return endpoint && (
+		(endpoint->resolved.client_certificate == HTTP_CLIENT_CERTIFICATE_REQUIRED)
+		|| ((endpoint->resolved.auth_type != HTTP_ROUTE_AUTH_TYPE_NONE) && !endpoint->resolved.authentication_with_body)
+	);
 
 }
 
