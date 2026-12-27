@@ -596,6 +596,17 @@ static unsigned int server_test_verdict_handler (CerverHttpContext *context) {
 
 }
 
+// accepts its request once a test releases it
+static unsigned int server_test_held_auth_handler (CerverHttpContext *context) {
+
+	(void) context;
+
+	server_test_hold ();
+
+	return 0;
+
+}
+
 // a response in pieces that is held between its first piece and its end
 static void server_test_pieces_held_handler (CerverHttpContext *context) {
 
@@ -915,6 +926,13 @@ static void server_test_routes (CerverHttp *http_cerver) {
 	test_check_ptr (verdict_echo);
 	cerver_http_endpoint_set_auth (verdict_echo, HTTP_ROUTE_AUTH_TYPE_CUSTOM);
 	cerver_http_endpoint_set_authentication_handler (verdict_echo, server_test_verdict_handler);
+
+	// its authentication is held in a thread of the pool, before its body arrives
+	CerverHttpEndpoint *held_echo = cerver_http_group_post (group, "held/echo", server_test_echo_handler);
+	test_check_ptr (held_echo);
+	cerver_http_endpoint_set_auth (held_echo, HTTP_ROUTE_AUTH_TYPE_CUSTOM);
+	cerver_http_endpoint_set_authentication_handler (held_echo, server_test_held_auth_handler);
+	cerver_http_endpoint_set_pool (held_echo, HTTP_POOL_DEFAULT_NAME);
 
 	CerverHttpEndpoint *verdict_pool = cerver_http_group_get (group, "verdict/pool", server_test_ok_handler);
 	test_check_ptr (verdict_pool);
@@ -7332,6 +7350,83 @@ static void test_server_stop_flight (void) {
 
 }
 
+static void *server_test_stopper_thread (void *server_ptr) {
+
+	test_check_unsigned_eq (cerver_teardown (((ServerTest *) server_ptr)->cerver), 0, NULL);
+
+	return NULL;
+
+}
+
+// a cerver that stops while a request is being authenticated still receives its body and answers it whole
+static void server_test_stop_authenticating (const bool deferred) {
+
+	ServerTest *server = server_test_start (NULL);
+
+	Http2TestClient client;
+	http2_client_connect (&client, server->port);
+
+	unsigned int *counter = deferred ? &server_test_deferred_count : &server_test_entered;
+	const unsigned int entered = __atomic_load_n (counter, __ATOMIC_SEQ_CST);
+
+	__atomic_store_n (&server_test_released, 0, __ATOMIC_SEQ_CST);
+
+	http2_client_request (&client, 1, "POST", deferred ? "/http2/verdict/echo" : "/http2/held/echo", NULL, 0, false);
+	test_check_unsigned_eq (test_wait_counter (counter, entered + 1, TEST_WAIT_SECONDS), entered + 1, NULL);
+
+	test_check_unsigned_eq (cerver_shutdown (server->cerver), 0, NULL);
+	test_check_int_eq (pthread_join (server->thread, NULL), 0, NULL);
+
+	// the connections are drained by the teardown
+	pthread_t stopper;
+	test_check_int_eq (pthread_create (&stopper, NULL, server_test_stopper_thread, server), 0, NULL);
+
+	Http2TestFrame frame;
+	http2_client_expect (&client, &frame);
+	test_check_true (frame.header.type == HTTP2_FRAME_TYPE_GOAWAY);
+	http2_client_frame_delete (&frame);
+
+	http2_client_expect (&client, &frame);
+	test_check_true (frame.header.type == HTTP2_FRAME_TYPE_PING);
+	http2_client_send_frame (&client, HTTP2_FRAME_TYPE_PING, HTTP2_FRAME_FLAG_ACK, 0, frame.payload, HTTP2_FRAME_PING_SIZE);
+	http2_client_frame_delete (&frame);
+
+	// the last stream that is served is the one that is being authenticated
+	http2_client_expect (&client, &frame);
+	test_check_true (frame.header.type == HTTP2_FRAME_TYPE_GOAWAY);
+	test_check_unsigned_eq (http2_frame_word_read (frame.payload), 1, NULL);
+	http2_client_frame_delete (&frame);
+
+	// the drain has this time to end without the request
+	test_check_true (http2_client_quiet (&client, SERVER_TEST_HOLD_QUIET));
+
+	if (deferred) {
+		CerverHttpContext *context = __atomic_load_n (&server_test_deferred_context, __ATOMIC_SEQ_CST);
+		test_check_unsigned_eq (cerver_http_context_authentication_complete (context, true), 0, NULL);
+	}
+
+	else __atomic_store_n (&server_test_released, 1, __ATOMIC_SEQ_CST);
+
+	// the body comes after the verdict, not with it
+	test_check_true (http2_client_quiet (&client, SERVER_TEST_HOLD_QUIET));
+
+	http2_client_send_data (&client, 1, server_test_piece, sizeof (server_test_piece) - 1, true);
+	server_test_check_echo (&client, 1, server_test_piece, sizeof (server_test_piece) - 1);
+
+	test_check_true (http2_client_wait_end (&client, HTTP2_TEST_CLIENT_TIMEOUT));
+
+	http2_client_close (&client);
+
+	test_check_int_eq (pthread_join (stopper, NULL), 0, NULL);
+
+	free (server);
+
+}
+
+static void test_server_stop_authenticating (void) { server_test_stop_authenticating (false); }
+
+static void test_server_stop_verdict (void) { server_test_stop_authenticating (true); }
+
 // true when the cerver ended a connection of HTTP/1.1: what it still sends is read and dropped
 static bool server_test_wait_closed (const int fd) {
 
@@ -7549,6 +7644,8 @@ void http2_tests_server (void) {
 
 	test_run (test_server_stop);
 	test_run (test_server_stop_flight);
+	test_run (test_server_stop_authenticating);
+	test_run (test_server_stop_verdict);
 	test_run (test_server_stop_parked);
 	test_run (test_server_stop_read);
 	test_run (test_server_drain_parked);
