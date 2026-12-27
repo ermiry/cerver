@@ -140,7 +140,7 @@ TLS_STATIC_ASSERT (TLS_SESSION_CONTEXT_SIZE <= EVP_MAX_MD_SIZE, "the name of the
 #define CRYPTO_TLS_CRL_MARK				"-----BEGIN X509 CRL-----"
 
 // what the library takes as a password that could not be read
-#define CRYPTO_TLS_KEY_NO_PASSWORD		-1
+#define CRYPTO_TLS_KEY_NO_PASSWORD		(-1)
 
 // the request to a responder: its content types and the most bytes of its answer (2^16)
 #define CRYPTO_TLS_OCSP_REQUEST_TYPE	"application/ocsp-request"

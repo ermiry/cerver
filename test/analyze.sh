@@ -39,7 +39,7 @@ scan_build () {
 clang_tidy () {
 	find src -name '*.c' | sort > "$WORK/sources.txt"
 	analyze clang-tidy xargs -a "$WORK/sources.txt" -P "$JOBS" -n 4 \
-		bash -c 'clang-tidy --quiet "$@" -- -std=c11 -D_GNU_SOURCE -Iinclude -Isrc 2> /dev/null' tidy
+		bash -c 'clang-tidy --quiet "$@" -- -std=c11 -D_GNU_SOURCE -DCERVER_CRYPTO_OPENSSL -Iinclude -Isrc 2> /dev/null' tidy
 	sed -n 's|^/*\(.*/\)\{0,1\}\(src/[^:]*\):[0-9]*:[0-9]*: warning: .*\[\([a-z0-9.,-]*\)\]$|clang-tidy \2 \3|p' "$WORK/clang-tidy.log"
 }
 
