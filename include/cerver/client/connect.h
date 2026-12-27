@@ -28,11 +28,15 @@ extern "C" {
  * CLIENT_EVENT_CONNECTED or CLIENT_EVENT_CONNECTION_FAILED. The application handles how it receives the packets and
  * sends its requests; an UDP connection asks for the cerver info and sends its auth packet.
  *
+ * A connection that was stopped can connect again. It waits up to 5 seconds for its update thread, that can be in a
+ * handler. In a handler of that same thread it does not wait: the thread goes on with the new socket when the handler
+ * returns, and what is left of the previous one is discarded.
+ *
  * @param[in,out] client the client
  * @param[in,out] connection the connection
  * @retval 0 the connection was established
- * @retval 1 a NULL argument, it failed to connect, or a client with TLS (client_set_tls ()) and a connection that
- * was not created for it nor registered to it: it would connect in the clear
+ * @retval 1 a NULL argument, it failed to connect, the update thread did not end in time, or a client with TLS
+ * (client_set_tls ()) and a connection that was not created for it nor registered to it: it would connect in the clear
  */
 CERVER_EXPORT unsigned int client_connect (
 	Client *client, struct _Connection *connection
@@ -135,10 +139,14 @@ CERVER_EXPORT u8 client_connect_and_start_async (
 );
 
 /**
- * @brief Closes the socket of the connection and sets it as inactive, triggering CLIENT_EVENT_CONNECTION_CLOSE.
+ * @brief Ends the socket of the connection and sets it as inactive, triggering CLIENT_EVENT_CONNECTION_CLOSE.
  *
- * It does not send a close connection packet to the cerver. In a cerver, the thread that receives from the connection
- * closes it, and any other one asks for its end, like connection_end ().
+ * It does not send a close connection packet to the cerver. The connection is not deleted: it is still the one of its
+ * client, and it can connect again. A connection with attempt reconnect is connected again by its update thread.
+ *
+ * With an update thread, the socket is shut down at once and that thread closes it when it leaves its receive or its
+ * handler, without a wait here. In a cerver, the thread that receives from the connection closes it, and any other one
+ * asks for its end, like connection_end ().
  *
  * @param[in,out] client the client
  * @param[in,out] connection the connection
@@ -150,8 +158,8 @@ CERVER_PUBLIC int client_connection_stop (
 );
 
 /**
- * @brief Sends a close connection packet to the cerver (when the connection got its info) and closes the socket,
- * but does not destroy the connection.
+ * @brief Sends a close connection packet to the cerver (when the connection got its info) and ends the socket like
+ * client_connection_stop (), but does not destroy the connection.
  *
  * @param[in,out] client the client
  * @param[in,out] connection the connection

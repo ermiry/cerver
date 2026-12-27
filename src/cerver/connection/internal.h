@@ -95,6 +95,32 @@ CERVER_HIDDEN void connection_reconnect_stop (Connection *connection);
 
 /**
  * @internal
+ * @brief The update thread of the connection does not read its socket anymore: any other thread can close it since here.
+ *
+ * The socket of a connection that was stopped is closed.
+ *
+ * @param[in,out] connection a connection with a mutex, in its update thread or when that one could not be created
+ */
+CERVER_HIDDEN void connection_update_close_end (Connection *connection);
+
+/**
+ * @internal
+ * @brief Closes the socket of a connection that is not active, after who stopped it shut it down.
+ *
+ * @param[in,out] connection a connection with a mutex, in the thread that closes its socket
+ */
+CERVER_HIDDEN void connection_update_close (Connection *connection);
+
+/**
+ * @internal
+ * @brief Tells who waits for the update thread of a connection that it is active again.
+ *
+ * @param[in,out] connection a connection with a mutex, that is active
+ */
+CERVER_HIDDEN void connection_update_connected (Connection *connection);
+
+/**
+ * @internal
  * @brief Deletes the packets of the send queue that were not sent.
  *
  * @param[in,out] connection a connection with a send queue, that has another reference than the ones of the packets
