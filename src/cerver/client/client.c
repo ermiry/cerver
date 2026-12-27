@@ -84,6 +84,17 @@ static bool client_connection_is_starting (const Client *client, const Connectio
 
 }
 
+// the cerver forgets the sock fd of a connection that left its client in its event
+static void client_start_fd_release (Cerver *cerver, const Client *client, const i32 sock_fd) {
+
+	if (client_get_with_sock_fd (cerver, sock_fd) == client) {
+		if (cerver->handler_type == CERVER_HANDLER_TYPE_POLL) (void) cerver_poll_unregister_sock_fd (cerver, sock_fd);
+
+		(void) htab_remove (cerver->client_sock_fd_map, &sock_fd, sizeof (i32));
+	}
+
+}
+
 #pragma region aux
 
 ClientConnection *client_connection_aux_new (
@@ -973,6 +984,9 @@ static u8 client_connection_take_out (Client *client, Connection *connection, co
 
 	u8 retval = 1;
 
+	// the event of the connection runs: its owner can close the fd before the event returns
+	i32 starting_fd = -1;
+
 	// the threads that send to the lobby of the client take its connections with this lock
 	Cerver *cerver = client_start_cerver (client);
 	if (cerver) game_cerver_lock (cerver);
@@ -993,6 +1007,10 @@ static u8 client_connection_take_out (Client *client, Connection *connection, co
 		(void) dlist_remove (client->connections, connection, client_connection_same);
 		client_connection_forget (client, connection);
 
+		if (connection->socket && client_connection_is_starting (client, connection)) {
+			starting_fd = connection->socket->sock_fd;
+		}
+
 		connection_release (connection);
 
 		retval = 0;
@@ -1003,6 +1021,9 @@ static u8 client_connection_take_out (Client *client, Connection *connection, co
 	if (client->lock) (void) pthread_mutex_unlock (client->lock);
 
 	if (cerver) game_cerver_unlock (cerver);
+
+	// another connection can take the fd while the event runs
+	if (cerver && (starting_fd > -1)) client_start_fd_release (cerver, client, starting_fd);
 
 	return retval;
 
@@ -1327,11 +1348,7 @@ static void client_start_release (const ClientStart *start, const i32 sock_fd) {
 	Cerver *cerver = start->cerver;
 	Client *client = start->client;
 
-	if (client_get_with_sock_fd (cerver, sock_fd) == client) {
-		if (cerver->handler_type == CERVER_HANDLER_TYPE_POLL) (void) cerver_poll_unregister_sock_fd (cerver, sock_fd);
-
-		(void) htab_remove (cerver->client_sock_fd_map, &sock_fd, sizeof (i32));
-	}
+	client_start_fd_release (cerver, client, sock_fd);
 
 	client_start_player_end (cerver, client);
 
