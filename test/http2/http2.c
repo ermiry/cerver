@@ -8,6 +8,9 @@
 // the matrix of test/disconnect.sh runs alone, without the other tests
 #define DISCONNECT_ONLY_VARIABLE			"DISCONNECT_ONLY"
 
+// the pools whose requests are taken by other threads run alone to be repeated
+#define EXTERNAL_ONLY_VARIABLE				"EXTERNAL_ONLY"
+
 int main (int argc, char **argv) {
 
 	(void) argc;
@@ -20,6 +23,11 @@ int main (int argc, char **argv) {
 
 	if (getenv (DISCONNECT_ONLY_VARIABLE)) {
 		http2_tests_disconnect ();
+		return 0;
+	}
+
+	if (getenv (EXTERNAL_ONLY_VARIABLE)) {
+		http2_tests_external ();
 		return 0;
 	}
 
@@ -54,6 +62,8 @@ int main (int argc, char **argv) {
 	http2_tests_loop ();
 
 	http2_tests_server ();
+
+	http2_tests_external ();
 
 	http2_tests_tunnel ();
 
