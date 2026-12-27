@@ -19,6 +19,7 @@
 #include "cerver/client/client.h"
 #include "cerver/core/cerver.h"
 #include "cerver/handler/handler.h"
+#include "cerver/network/internal.h"
 #include "cerver/network/socket.h"
 
 #pragma region recycle
@@ -275,19 +276,39 @@ static bool socket_is_blocking (const int sock_fd) {
 
 }
 
-// waits until a full non blocking socket can be written again
-// returns true if it can be written before the deadline
-bool socket_wait_writable (
-	const int sock_fd, const struct timespec *deadline
+// the milliseconds of a wait that can be cancelled before its flag is read again
+#define SOCKET_WAIT_CANCEL_INTERVAL				250
+
+static bool socket_wait_is_cancelled (const bool *cancelled) {
+
+	return cancelled && __atomic_load_n (cancelled, __ATOMIC_SEQ_CST);
+
+}
+
+// a wait without a flag sleeps until its deadline
+static int socket_wait_part (const int remaining, const bool *cancelled) {
+
+	return (cancelled && (remaining > SOCKET_WAIT_CANCEL_INTERVAL)) ? SOCKET_WAIT_CANCEL_INTERVAL : remaining;
+
+}
+
+// waits until a full socket can be written again, its deadline ends or another thread sets the flag, that can be NULL
+// the flag only ends the wait of a socket that is full, the client of any other one is reading
+// returns true if it can be written
+static bool socket_wait_writable_or_cancelled (
+	const int sock_fd, const struct timespec *deadline, const bool *cancelled
 ) {
 
 	bool writable = false;
 
+	bool is_cancelled = false;
 	int remaining = socket_deadline_remaining (deadline);
-	while (remaining > 0) {
+	while ((remaining > 0) && !is_cancelled) {
+		is_cancelled = socket_wait_is_cancelled (cancelled);
+
 		struct pollfd poll_fd = { .fd = sock_fd, .events = POLLOUT, .revents = 0 };
 
-		const int ready = poll (&poll_fd, 1, remaining);
+		const int ready = poll (&poll_fd, 1, is_cancelled ? 0 : socket_wait_part (remaining, cancelled));
 		if (ready > 0) {
 			writable = true;
 			break;
@@ -299,6 +320,16 @@ bool socket_wait_writable (
 	}
 
 	return writable;
+
+}
+
+// waits until a full non blocking socket can be written again
+// returns true if it can be written before the deadline
+bool socket_wait_writable (
+	const int sock_fd, const struct timespec *deadline
+) {
+
+	return socket_wait_writable_or_cancelled (sock_fd, deadline, NULL);
 
 }
 
@@ -355,7 +386,7 @@ static void socket_send_result (
 // a send with MSG_DONTWAIT never blocks, so a full socket (EAGAIN) waits for space
 // until the deadline in poll (), in blocking and in non blocking sockets
 static bool socket_send_until_can_retry (
-	const int sock_fd, const int error, const struct timespec *deadline
+	const int sock_fd, const int error, const struct timespec *deadline, const bool *cancelled
 ) {
 
 	bool retry = false;
@@ -365,7 +396,7 @@ static bool socket_send_until_can_retry (
 	}
 
 	else if ((error == EAGAIN) || (error == EWOULDBLOCK)) {
-		retry = socket_wait_writable (sock_fd, deadline);
+		retry = socket_wait_writable_or_cancelled (sock_fd, deadline, cancelled);
 	}
 
 	return retry;
@@ -373,12 +404,12 @@ static bool socket_send_until_can_retry (
 }
 
 // sends all the parts with as few system calls as the socket takes,
-// sharing the deadline with any other send of the caller
+// sharing the deadline with any other send of the caller, until another thread sets the flag, that can be NULL
 // returns 0 on success, 1 on error
-u8 socket_send_vector_until (
+u8 socket_send_vector_until_cancelled (
 	const Socket *socket,
 	struct iovec *parts, int n_parts,
-	int flags, const struct timespec *deadline,
+	int flags, const struct timespec *deadline, const bool *cancelled,
 	size_t *sent, int *error
 ) {
 
@@ -399,7 +430,7 @@ u8 socket_send_vector_until (
 
 		if (result < 0) {
 			failure = errno;
-			if (socket_send_until_can_retry (socket->sock_fd, failure, deadline)) continue;
+			if (socket_send_until_can_retry (socket->sock_fd, failure, deadline, cancelled)) continue;
 
 			retval = 1;
 			break;
@@ -412,6 +443,20 @@ u8 socket_send_vector_until (
 	socket_send_result (sent, total, error, retval ? failure : 0);
 
 	return retval;
+
+}
+
+// works as socket_send_vector_until_cancelled () without a flag
+u8 socket_send_vector_until (
+	const Socket *socket,
+	struct iovec *parts, int n_parts,
+	int flags, const struct timespec *deadline,
+	size_t *sent, int *error
+) {
+
+	return socket_send_vector_until_cancelled (
+		socket, parts, n_parts, flags, deadline, NULL, sent, error
+	);
 
 }
 
@@ -513,17 +558,19 @@ static size_t socket_send_file_room (const int sock_fd, const size_t pending) {
 // in a blocking socket the SO_SNDTIMEO of sendfile () applies to each piece that the kernel sends,
 // so sendfile () can block longer than what is left of the deadline:
 // it waits until the socket can be written before the deadline, and sends only what fits in its buffer
-// returns the bytes to send, 0 if the deadline expired
+// returns the bytes to send, 0 if the deadline expired or the flag was set
 static size_t socket_send_file_ready (
 	const int sock_fd, const bool blocking,
-	const struct timespec *deadline, const size_t pending
+	const struct timespec *deadline, const bool *cancelled, const size_t pending
 ) {
 
 	size_t count = 0;
 
 	if (socket_send_file_limit (sock_fd, blocking, deadline)) {
 		if (!blocking) count = pending;
-		else if (socket_wait_writable (sock_fd, deadline)) count = socket_send_file_room (sock_fd, pending);
+		else if (socket_wait_writable_or_cancelled (sock_fd, deadline, cancelled)) {
+			count = socket_send_file_room (sock_fd, pending);
+		}
 	}
 
 	return count;
@@ -531,12 +578,12 @@ static size_t socket_send_file_ready (
 }
 
 // sends size bytes of a file with sendfile (), from offset (NULL for its current offset),
-// sharing the deadline with any other send of the caller
+// sharing the deadline with any other send of the caller, until another thread sets the flag, that can be NULL
 // returns 0 on success, 1 on error
-u8 socket_send_file_until (
+u8 socket_send_file_until_cancelled (
 	const Socket *socket,
 	const int file_fd, off_t *offset, const size_t size,
-	const struct timespec *deadline,
+	const struct timespec *deadline, const bool *cancelled,
 	size_t *sent, int *error
 ) {
 
@@ -556,7 +603,7 @@ u8 socket_send_file_until (
 	);
 
 	while (total < size) {
-		const size_t count = socket_send_file_ready (sock_fd, blocking, deadline, size - total);
+		const size_t count = socket_send_file_ready (sock_fd, blocking, deadline, cancelled, size - total);
 		if (!count) {
 			failure = EAGAIN;
 			retval = 1;
@@ -566,7 +613,7 @@ u8 socket_send_file_until (
 		const ssize_t result = sendfile (sock_fd, file_fd, offset, count);
 		if (result < 0) {
 			failure = errno;
-			if (socket_send_until_can_retry (sock_fd, failure, deadline)) continue;
+			if (socket_send_until_can_retry (sock_fd, failure, deadline, cancelled)) continue;
 
 			retval = 1;
 			break;
@@ -588,6 +635,20 @@ u8 socket_send_file_until (
 	socket_send_result (sent, total, error, retval ? failure : 0);
 
 	return retval;
+
+}
+
+// works as socket_send_file_until_cancelled () without a flag
+u8 socket_send_file_until (
+	const Socket *socket,
+	const int file_fd, off_t *offset, const size_t size,
+	const struct timespec *deadline,
+	size_t *sent, int *error
+) {
+
+	return socket_send_file_until_cancelled (
+		socket, file_fd, offset, size, deadline, NULL, sent, error
+	);
 
 }
 

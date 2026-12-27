@@ -419,6 +419,25 @@ static void cerver_drain_report (Cerver *cerver) {
 
 }
 
+// the last seconds of the grace, for the threads whose send was cancelled
+#define CERVER_DRAIN_CANCEL_TIMEOUT					1
+
+// a client that reads has most of the grace to get its response, then the responses to full sockets are cancelled,
+// so a client that does not read does not keep its thread
+// returns true if every connection finished
+static bool cerver_drain_grace (Cerver *cerver) {
+
+	bool drained = cerver_drain_wait (cerver, (time_t) (CERVER_DRAIN_GRACE_TIMEOUT - CERVER_DRAIN_CANCEL_TIMEOUT));
+
+	if (!drained) {
+		__atomic_store_n (&cerver->drain_expired, true, __ATOMIC_SEQ_CST);
+		drained = cerver_drain_wait (cerver, (time_t) CERVER_DRAIN_CANCEL_TIMEOUT);
+	}
+
+	return drained;
+
+}
+
 // waits for the connections in progress using the drain policy and timeout,
 // if they do not finish, a short grace is given before reporting them
 // a cerver configured with threads shuts its clients down and waits for them,
@@ -461,7 +480,7 @@ static void cerver_drain (Cerver *cerver) {
 			// a client can wait for a service that does not read
 			if (cerver->balancer) balancer_services_stop (cerver->balancer);
 
-			cerver->drained = cerver_drain_wait (cerver, (time_t) CERVER_DRAIN_GRACE_TIMEOUT);
+			cerver->drained = cerver_drain_grace (cerver);
 		}
 
 		if (cerver->drained) {

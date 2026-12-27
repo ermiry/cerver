@@ -88,6 +88,7 @@ Cerver *cerver_new (void) {
 		cerver->drain_policy = CERVER_DEFAULT_DRAIN_POLICY;
 		cerver->drain_timeout = CERVER_DEFAULT_DRAIN_TIMEOUT;
 		cerver->drained = true;
+		cerver->drain_expired = false;
 
 		cerver->send_timeout = CERVER_DEFAULT_SEND_TIMEOUT;
 

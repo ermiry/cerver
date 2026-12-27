@@ -26,6 +26,7 @@
 #include "cerver/core/start.h"
 #include "cerver/files/files.h"
 #include "cerver/handler/errors.h"
+#include "cerver/network/internal.h"
 #include "cerver/network/socket.h"
 
 #include "cerver/http/core/handler.h"
@@ -1085,6 +1086,15 @@ static const struct timespec *http_response_send_deadline (const HttpReceive *ht
 
 }
 
+// the flag that a cerver sets when its teardown can not wait for its responses anymore
+static const bool *http_response_send_cancelled (const HttpReceive *http_receive) {
+
+	const Cerver *cerver = http_receive->cr->cerver;
+
+	return cerver ? &cerver->drain_expired : NULL;
+
+}
+
 static void http_response_sent_bytes (
 	const HttpReceive *http_receive, const size_t bytes
 );
@@ -1134,9 +1144,9 @@ static u8 http_response_send_vector (
 
 	size_t sent = 0;
 	int error = 0;
-	const u8 retval = socket_send_vector_until (
+	const u8 retval = socket_send_vector_until_cancelled (
 		socket, parts, n_parts, 0, http_response_send_deadline (http_receive),
-		&sent, &error
+		http_response_send_cancelled (http_receive), &sent, &error
 	);
 
 	if (retval) {
@@ -2156,9 +2166,9 @@ static u8 http_response_send_file_pipe (
 
 	size_t sent = 0;
 	int error = 0;
-	u8 retval = socket_send_file_until (
+	u8 retval = socket_send_file_until_cancelled (
 		http_receive->cr->connection->socket, file_fd, offset, remaining,
-		http_response_send_deadline (http_receive), &sent, &error
+		http_response_send_deadline (http_receive), http_response_send_cancelled (http_receive), &sent, &error
 	);
 
 	*total_sent += sent;
