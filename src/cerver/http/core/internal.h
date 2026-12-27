@@ -1308,6 +1308,25 @@ CERVER_HIDDEN CerverHttpHandler http_receive_uploads_filename_generator (const H
  */
 CERVER_HIDDEN bool http_tree_is_complete (const struct _HttpTree *tree);
 
+/**
+ * @internal
+ * @brief Releases a series.
+ *
+ * @param[in] metric_ptr the series, it can be NULL
+ * @since 3.0b-33
+ */
+CERVER_HIDDEN void http_metric_delete (void *metric_ptr);
+
+/**
+ * @internal
+ * @brief Adds the series of the application to the metrics.
+ *
+ * @param[in,out] metrics the metrics
+ * @param[in] http_cerver the HttpCerver
+ * @since 3.0b-33
+ */
+CERVER_HIDDEN void http_metrics_application (String *metrics, const struct _HttpCerver *http_cerver);
+
 #ifdef __cplusplus
 }
 #endif

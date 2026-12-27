@@ -128,6 +128,8 @@ HttpCerver *cerver_http_new (void) {
 
 		http_cerver->health = NULL;
 
+		http_cerver->metrics = NULL;
+
 		http_cerver->tree = NULL;
 
 		http_cerver->default_handler = NULL;
@@ -334,6 +336,8 @@ void cerver_http_delete (void *cerver_http_ptr) {
 
 		dlist_delete (http_cerver->limiters);
 
+		dlist_delete (http_cerver->metrics);
+
 		http_tree_delete (http_cerver->tree);
 
 		str_delete (http_cerver->jwt_opt_key_name);
@@ -406,6 +410,8 @@ HttpCerver *cerver_http_create (Cerver *cerver) {
 		);
 
 		http_cerver->limiters = dlist_init (http_limiter_delete, NULL);
+
+		http_cerver->metrics = dlist_init (http_metric_delete, NULL);
 
 		http_cerver->tree = http_tree_create (http_cerver);
 
