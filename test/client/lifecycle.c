@@ -817,6 +817,49 @@ static void test_lifecycle_delete_stopped (void) {
 
 }
 
+static unsigned int lifecycle_received = 0;
+
+static void lifecycle_received_handler (void *packet_ptr) {
+
+	const Packet *packet = (const Packet *) packet_ptr;
+
+	test_check_ptr (packet->client);
+	test_check_ptr (packet->connection);
+
+	test_counter_add (&lifecycle_received);
+
+}
+
+// the application receives the first packets of a connection that never had an update thread
+static void test_lifecycle_receive_first (void) {
+
+	LifecycleServer *server = lifecycle_server_start (LIFECYCLE_BEHAVIOR_SPLIT);
+
+	__atomic_store_n (&lifecycle_received, 0, __ATOMIC_SEQ_CST);
+
+	Client *client = lifecycle_client_create ();
+	client_set_max_received_packet_size (client, LIFECYCLE_SPLIT_MAX_PACKET_SIZE);
+
+	Handler *app_handler = handler_create (lifecycle_received_handler);
+	handler_set_direct_handle (app_handler, true);
+	client_set_app_handlers (client, app_handler, NULL);
+
+	Connection *connection = lifecycle_connection_create (client, server->port);
+	test_check_unsigned_eq (client_connect (client, connection), 0, NULL);
+
+	const double limit = lifecycle_now () + (TEST_WAIT_SECONDS * test_time_scale ());
+	while ((__atomic_load_n (&lifecycle_received, __ATOMIC_SEQ_CST) < 2) && (lifecycle_now () < limit)) {
+		test_check_unsigned_eq (client_receive (client, connection), 0, NULL);
+	}
+
+	test_check_unsigned_eq (__atomic_load_n (&lifecycle_received, __ATOMIC_SEQ_CST), 2, NULL);
+
+	test_check_unsigned_eq (client_teardown (client), 0, NULL);
+
+	lifecycle_server_stop (server);
+
+}
+
 // client_delete () in the event of a connection that the server closed, while the application receives from it
 static void test_lifecycle_delete_receiving (void) {
 
@@ -1753,6 +1796,7 @@ int main (int argc, char **argv) {
 	test_lifecycle_delete_closed ();
 	test_lifecycle_delete_ended ();
 	test_lifecycle_delete_stopped ();
+	test_lifecycle_receive_first ();
 	test_lifecycle_delete_receiving ();
 	test_lifecycle_delete_reconnecting ();
 	test_lifecycle_delete_next_packet ();
