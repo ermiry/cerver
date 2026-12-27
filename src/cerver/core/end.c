@@ -451,6 +451,11 @@ static bool cerver_drain_wait (Cerver *cerver, const time_t timeout, const bool 
 
 	const bool run_queued = (cerver->drain_policy == CERVER_DRAIN_POLICY_RUN);
 
+	// the event loops wait for the authentications that a pool has queued, and an external pool can have no thread
+	// that takes them: the policy that rejects drops them before that wait
+	HttpCerver *http_cerver = cerver_http_data (cerver);
+	if (http_cerver && !run_queued) cerver_http_pools_reject_external (http_cerver);
+
 	// the requests that the event loops are reading go to the thpool or end first:
 	// a thpool that is being drained does not take them anymore
 	if (cerver->event_loops && !event_loop_group_quiesce (cerver->event_loops, !run_queued, deadline)) {

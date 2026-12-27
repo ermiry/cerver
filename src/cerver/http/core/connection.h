@@ -783,6 +783,19 @@ struct HttpConnection {
 	 * the loop; 0 without one. Of its loop.
 	 */
 	u64 deferred_deadline;
+	/**
+	 * @internal
+	 * @brief The deadline of a request that waits in the queue of an external pool for a thread that takes it, in
+	 * the milliseconds of the loop; 0 without one. Of its loop.
+	 */
+	u64 external_deadline;
+	/** @internal @brief The request waits in the queue of an external pool. With the mutex of the queue, like its links. */
+	bool external_queued;
+	/** @internal @brief The request before it in that queue. */
+	struct HttpConnection *external_prev;
+	/** @internal @brief The request after it in that queue. */
+	struct HttpConnection *external_next;
+
 	/** @internal @brief Its loop counted it as a connection with a deferred response. Atomic, like #deferred. */
 	bool deferred_counted;
 
