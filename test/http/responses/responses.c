@@ -683,6 +683,45 @@ static void test_http_response_defaults_started (void) {
 
 }
 
+// the headers that say where a response ends are only of the cerver, in any case:
+// a second one of them could make its client find another end
+static void test_http_response_managed_headers (void) {
+
+	static const char *const managed[] = {
+		"Connection", "Content-Length", "Transfer-Encoding", "connection", "CONTENT-LENGTH", "transfer-encoding"
+	};
+
+	HttpCerver *cerver = cerver_http_new ();
+	test_check_ptr (cerver);
+
+	CerverHttpPrepared *prepared = cerver_http_prepared_create_json_key_value (HTTP_STATUS_OK, "oki", "doki");
+	test_check_ptr (prepared);
+
+	const size_t length = prepared->res_len;
+	void *expected = malloc (length);
+	test_check_ptr (expected);
+	(void) memcpy (expected, prepared->res, length);
+
+	for (size_t idx = 0; idx < (sizeof (managed) / sizeof (const char *)); idx++) {
+		test_check_unsigned_eq (cerver_http_add_responses_header_with_name (cerver, managed[idx], "7"), 1, managed[idx]);
+		test_check_unsigned_eq (cerver_http_prepared_set_header_with_name (prepared, managed[idx], "7"), 1, managed[idx]);
+	}
+
+	test_check_unsigned_eq (cerver->response_headers.count, 0, NULL);
+
+	// the prepared response is still the same
+	test_check_unsigned_eq (prepared->res_len, length, NULL);
+	test_check (!memcmp (prepared->res, expected, length), "the prepared response changed");
+
+	test_check_unsigned_eq (cerver_http_add_responses_header_with_name (cerver, "X-Content-Length", "7"), 0, NULL);
+	test_check_unsigned_eq (cerver_http_prepared_set_header_with_name (prepared, "X-Content-Length", "7"), 0, NULL);
+
+	free (expected);
+	cerver_http_prepared_delete (prepared);
+	cerver_http_delete (cerver);
+
+}
+
 // a header that changes after the response was compiled is in the next header,
 // a header that was set as bytes is kept as it is
 static void test_http_response_header_compiled_again (void) {
@@ -1209,6 +1248,7 @@ void http_tests_responses (void) {
 	test_http_response_custom_header_long ();
 	test_http_response_incomplete ();
 	test_http_response_defaults_started ();
+	test_http_response_managed_headers ();
 	test_http_response_header_compiled_again ();
 	test_http_response_header_defaults ();
 	test_http_response_header_connection ();
