@@ -363,6 +363,10 @@ static const char server_test_read_length[] = "64";
 // the name of the field of the head of a response that has its status
 static const char server_test_status_name[] = ":status";
 
+// the first byte of a range, that is also what it leaves at the end of the file
+#define SERVER_TEST_RANGE_START				1000
+#define SERVER_TEST_RANGE_SIZE				64
+
 static const char server_test_file_name[] = "/tmp/cerver-http2-test-file.txt";
 
 // a form with one text field: its type, what comes before the value of the field and what ends it
@@ -2703,6 +2707,66 @@ static void test_server_file (void) {
 	http2_client_close (&client);
 
 	server_test_stop (server);
+
+	(void) remove (server_test_file_name);
+
+}
+
+// the DATA frames of a range only have its bytes, and a file that ends before the end of the range resets its stream
+static void test_server_file_range (void) {
+
+	server_test_file_create (SERVER_TEST_LARGE_SIZE);
+
+	char *body = (char *) malloc (SERVER_TEST_LARGE_SIZE);
+	test_check_ptr (body);
+	server_test_body_fill (body, SERVER_TEST_LARGE_SIZE);
+
+	char range[SERVER_TEST_RANGE_SIZE] = { 0 };
+	char content_range[SERVER_TEST_RANGE_SIZE] = { 0 };
+	const size_t length = SERVER_TEST_LARGE_SIZE - (2 * SERVER_TEST_RANGE_START);
+	const size_t last = SERVER_TEST_RANGE_START + length - 1;
+	(void) snprintf (range, SERVER_TEST_RANGE_SIZE, "bytes=%d-%zu", SERVER_TEST_RANGE_START, last);
+	(void) snprintf (
+		content_range, SERVER_TEST_RANGE_SIZE,
+		"bytes %d-%zu/%zu", SERVER_TEST_RANGE_START, last, (size_t) SERVER_TEST_LARGE_SIZE
+	);
+
+	const Http2TestField field = { "range", range };
+
+	ServerTest *server = server_test_start (NULL);
+
+	Http2TestClient client;
+	http2_client_connect (&client, server->port);
+	client.auto_window = true;
+
+	Http2TestResponse response;
+	http2_client_request (&client, 1, "GET", "/http2/file", &field, 1, true);
+	http2_client_response_init (&response, 1);
+	test_check_true (http2_client_collect (&client, &response, 1, HTTP2_TEST_CLIENT_TIMEOUT));
+
+	test_check_false (response.reset);
+	test_check_unsigned_eq (response.status, HTTP_STATUS_PARTIAL_CONTENT, NULL);
+	test_check_str_eq (http2_client_response_field (&response, "content-range"), content_range, NULL);
+	test_check_true (response.body_size == length);
+	test_check_true (!memcmp (response.body, body + SERVER_TEST_RANGE_START, length));
+	http2_client_response_end (&response);
+
+	http2_client_request (&client, 3, "GET", "/http2/file/short", &field, 1, true);
+	http2_client_response_init (&response, 3);
+	test_check_true (http2_client_collect (&client, &response, 1, HTTP2_TEST_CLIENT_TIMEOUT));
+
+	test_check_true (response.reset);
+	test_check_unsigned_eq (response.reset_error, HTTP2_ERROR_INTERNAL_ERROR, NULL);
+	test_check_true (response.body_size < length);
+	http2_client_response_end (&response);
+
+	server_test_expect_ping (&client);
+
+	http2_client_close (&client);
+
+	server_test_stop (server);
+
+	free (body);
 
 	(void) remove (server_test_file_name);
 
@@ -7415,6 +7479,7 @@ void http2_tests_server (void) {
 	test_run (test_server_pieces);
 	test_run (test_server_pieces_aborted);
 	test_run (test_server_file);
+	test_run (test_server_file_range);
 	test_run (test_server_file_short);
 
 	test_run (test_server_echo);
