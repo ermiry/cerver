@@ -63,6 +63,33 @@ CERVER_HIDDEN void connection_release (Connection *connection);
 
 /**
  * @internal
+ * @brief Takes a reference to the connection: connection_delete () ends it, and its memory waits for the reference.
+ *
+ * @param[in,out] connection a connection whose owner can not delete it meanwhile, like in the thread that receives from it
+ * @return the connection, whose reference is given back with connection_unreference ()
+ */
+CERVER_HIDDEN Connection *connection_reference (Connection *connection);
+
+/**
+ * @internal
+ * @brief Gives a reference back; the last one releases the connection, that was already ended.
+ *
+ * It does not wait for any thread, so a handler can be the one that releases it.
+ *
+ * @param[in] connection the connection
+ */
+CERVER_HIDDEN void connection_unreference (Connection *connection);
+
+/**
+ * @internal
+ * @brief Deletes the packets of the send queue that were not sent.
+ *
+ * @param[in,out] connection a connection with a send queue, that has another reference than the ones of the packets
+ */
+CERVER_HIDDEN void connection_send_queue_clear (Connection *connection);
+
+/**
+ * @internal
  * @brief Closes the socket of an active connection and sets it as disconnected.
  *
  * It is the end that the library uses for the connections that no other thread receives from.
