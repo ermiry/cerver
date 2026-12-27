@@ -16,6 +16,7 @@
 #include <cerver/core/cerver.h>
 #include <cerver/core/end.h>
 #include <cerver/core/start.h>
+#include <cerver/events/events.h>
 #include <cerver/network/network.h>
 #include <cerver/threads/thpool.h>
 
@@ -182,6 +183,19 @@ static void log_test_clock_handler (CerverHttpContext *context) {
 
 }
 
+// cerver_start () already created the thpool, read by the thread that adds a job to it
+static unsigned int log_test_started = 0;
+
+static void *log_test_started_event (void *event_data_ptr) {
+
+	cerver_event_data_delete ((CerverEventData *) event_data_ptr);
+
+	test_counter_add (&log_test_started);
+
+	return NULL;
+
+}
+
 static bool log_test_outside_done = false;
 
 // a job that is not a request, in the thread that handled the last one
@@ -198,6 +212,8 @@ static void log_test_outside (void *data) {
 static void log_test_run_outside (Cerver *cerver) {
 
 	const struct timespec interval = { 0, LOG_TEST_INTERVAL };
+
+	test_check_unsigned_eq (test_wait_counter (&log_test_started, 1, TEST_WAIT_SECONDS), 1, NULL);
 
 	__atomic_store_n (&log_test_outside_done, false, __ATOMIC_RELEASE);
 	test_check_int_eq (thpool_add_work (cerver->thpool, log_test_outside, NULL), 0, NULL);
@@ -490,6 +506,11 @@ static void log_test_run (
 	cerver_set_events_backend (cerver, test_events_backend ());
 	cerver_set_reusable_address_flags (cerver, true);
 	cerver_set_thpool_n_threads (cerver, log_test_together ? 2 : 1);
+
+	__atomic_store_n (&log_test_started, 0, __ATOMIC_SEQ_CST);
+	test_check_unsigned_eq (
+		cerver_event_register (cerver, CERVER_EVENT_STARTED, log_test_started_event, NULL, NULL, false, false), 0, NULL
+	);
 
 	HttpCerver *http_cerver = (HttpCerver *) cerver->cerver_data;
 	if (log_test_threads) (void) cerver_http_set_handlers_pool (http_cerver, HTTP_POOL_DEFAULT_NAME);
