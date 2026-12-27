@@ -1739,6 +1739,7 @@ static void test_lifecycle_reconnect (void) {
 
 #define LIFECYCLE_STOP_ROUNDS				(1 << 4)
 #define LIFECYCLE_START_THREADS			2
+#define LIFECYCLE_START_LOOKS				(1 << 12)
 #define LIFECYCLE_START_ROUNDS				(1 << 10)
 #define LIFECYCLE_STOP_LATE_ROUNDS			(1 << 7)
 #define LIFECYCLE_STOP_NANOSECONDS			100000000L
@@ -2189,7 +2190,12 @@ static void *lifecycle_start_once (void *connection_ptr) {
 
 	// without a sleep, so all of them start it in the same microsecond
 	(void) __atomic_add_fetch (&lifecycle_start_ready, 1, __ATOMIC_SEQ_CST);
-	while (__atomic_load_n (&lifecycle_start_ready, __ATOMIC_SEQ_CST) < LIFECYCLE_START_THREADS);
+	unsigned int looks = 0;
+	while (__atomic_load_n (&lifecycle_start_ready, __ATOMIC_SEQ_CST) < LIFECYCLE_START_THREADS) {
+		// valgrind runs one thread at a time
+		looks += 1;
+		if (!(looks % LIFECYCLE_START_LOOKS)) (void) sched_yield ();
+	}
 
 	test_check_int_eq (client_connection_start (connection->client, connection), 0, NULL);
 
