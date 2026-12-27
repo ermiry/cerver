@@ -161,6 +161,17 @@ static Handler *handler_new (void) {
 
 }
 
+// the packets that no thread handled are deleted, and they give their references back
+static void handler_queue_clear (Handler *handler) {
+
+	Job *job = NULL;
+	while (handler->job_queue && (job = (Job *) job_queue_pull (handler->job_queue))) {
+		packet_delete (job->args);
+		job_return (handler->job_queue, job);
+	}
+
+}
+
 void handler_delete (void *handler_ptr) {
 
 	if (handler_ptr) {
@@ -176,6 +187,7 @@ void handler_delete (void *handler_ptr) {
 			handler_data_release (handler);
 		}
 
+		handler_queue_clear (handler);
 		job_queue_delete (handler->job_queue);
 
 		free (handler_ptr);
@@ -645,6 +657,9 @@ void handler_stop (Handler *handler) {
 		} while (joined == ETIMEDOUT);
 
 		handler->joinable = false;
+
+		// while everything that its packets use is alive
+		handler_queue_clear (handler);
 	}
 
 }
