@@ -1,16 +1,15 @@
-Cerver 2.0.5 fixes how long the client and the connection of a packet last when its handler has its own thread, and how an UDP cerver counts the bad packets of a client. The code of an application does not change; one that uses the `sizeof` of a `Connection`, or has one or a `Client` by value, needs to be built again.
+Cerver 2.0.6 fixes the end of the streams of HTTP/1.0, of the peers of an UDP cerver and of the files whose header is not valid. The code of an application does not change, and it does not need to be built again.
 
 ## Fixed
-- A handler with its own thread can use the client and the connection of its packet, and its data, when they ended before the packet was handled
-- A client that ended is not deleted again, and it does not get more connections or a player
-- The packets that wait for a handler are deleted when it stops
-- A request is not answered with a 503 when a place of its limiter is free
+- An HTTP/1.0 client knows that a stream was not sent completely
+- The packets in the send queue of an UDP peer do not keep it after it is removed
 
-## UDP
-- A client that is dropped while its player leaves its lobby is deleted once
-- The datagrams without the token of an authenticated client do not count as its bad packets
-- The version of each datagram is checked with `cerver_set_check_packets ()` and with `cerver_set_on_hold_check_packets ()`
+## Files
+- A files cerver ends the connection of a client after the error of a file whose header is missing or not valid: the bytes of the file are not read as packets. This error does not end the connection of a load balancer
 
-## To update from the 2.0.4
-- The `delete_data` of a client can run in the thread of a handler, after the event of its end
+## Third-party
+- `thirdparty.md` has the text of the BSD 3-Clause license of stringencoders, and the one of the MIT license of http_parser, Jansson and multipart-parser-c. It also says where the source code of libjwt is, that is under the MPL 2.0
+
+## To update from the 2.0.5
+- A client that sent a file with a header that is not valid needs to connect again
 - Every change is in `incompatibilities.md`
