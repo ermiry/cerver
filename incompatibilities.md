@@ -5,8 +5,9 @@ Unlike `CHANGELOG.md`, which only has the current version, every entry stays her
 
 ## 2.1b-41 (from 2.1b-40)
 
-**The ABI changes:** `HttpCerver`, `HttpRequest` and `HttpStaticPath` have new fields at their end. The other fields keep
-their positions. Code that declares one of them by value, copies it whole or uses its `sizeof` has to be compiled again.
+**The ABI changes:** `Client`, `Connection`, `HttpCerver`, `HttpRequest` and `HttpStaticPath` have new fields at their end.
+The other fields keep their positions. Code that declares one of them by value, copies it whole or uses its `sizeof` has to
+be compiled again.
 
 - **The entity tag of every file changes once, and it is a strong one.** It was `W/"<size>-<mtime>"` and it is
   `"<size>-<hash>"`, with its two times in nanoseconds and its inode. A client asks for each file again one time. A
@@ -23,6 +24,20 @@ their positions. Code that declares one of them by value, copies it whole or use
   group, that could not be added.
 - **`libcerver.so` has a `SONAME`,** `libcerver.so`, without a version. An application that was linked with a path needs the
   library in the paths of the loader when it is built again.
+- **The client and the connection of a packet can be used until the packet is deleted,** also in a handler that has its own
+  thread and when they ended before the packet was handled. The socket of that connection is closed: nothing is sent to it,
+  and the functions that end the client or the connection, or that add connections to the client, do nothing with them.
+- **The `delete_data` of a client can run in the thread of a handler,** when the last packet of a client that ended is
+  deleted, so after `CERVER_EVENT_CLIENT_DROPPED` or `CERVER_EVENT_CLIENT_DISCONNECTED`. There, it runs without any lock of
+  the cerver. The memory of a client that left is released when the handler of its last packet ends, or when the handler that
+  keeps its packets deletes them.
+- **A packet that goes through the queue of a handler takes a little longer,** because it keeps its client and its
+  connection. The packets of an UDP cerver and the ones of a direct handler do not change.
+- **The packets that are in the queue of a handler when it stops are deleted,** without being handled.
+- **In an UDP cerver, a datagram from the address of an authenticated peer without its token does not count as one of the bad
+  packets of the peer.** It is dropped, and it still counts in the stats of the cerver.
+- **In an UDP cerver, `cerver_set_check_packets ()` and `cerver_set_on_hold_check_packets ()` check the version of each
+  datagram,** like in TCP. Both are off by default.
 - **The library exports new functions:** `cerver_log_set_format ()`, `http_cerver_set_trace_context ()`,
   `http_request_get_trace_id ()`, `http_cerver_metric_*`, `http_metric_*`, `http_static_path_set_cache_control ()` and
   `http_static_path_set_precompressed ()`. Also some that are only for cerver: `http_cerver_metrics_append ()`,
