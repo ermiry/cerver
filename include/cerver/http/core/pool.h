@@ -12,6 +12,7 @@
 
 #include "cerver/core/types.h"
 
+#include "cerver/http/core/context.h"
 #include "cerver/http/core/http.h"
 
 #ifdef __cplusplus
@@ -136,7 +137,8 @@ CERVER_EXPORT const char *cerver_http_pool_get_name (const HttpPool *pool);
  * The default pool takes its size from the cerver (cerver_set_thpool_queue_size ()), this call does not change it.
  *
  * @param[in,out] pool the pool
- * @param[in] queue_size the size, rounded up to a power of 2 by the thpool; 0 uses the default of the thpool
+ * @param[in] queue_size the size, rounded up to a power of 2 by the thpool; 0 uses the default of the thpool.
+ * An external pool has this exact size, and 1024 with 0
  * @since 3.0b-5
  */
 CERVER_EXPORT void cerver_http_pool_set_queue_size (
@@ -170,6 +172,123 @@ CERVER_EXPORT void cerver_http_pool_set_overload_policy (
  */
 CERVER_EXPORT void cerver_http_pool_set_wait_timeout (
 	HttpPool *pool, const unsigned int seconds
+);
+
+/** @} */
+
+/**
+ * @defgroup http_pools_external External pools
+ * @ingroup http_pools
+ * @brief A pool without threads of its own: the threads of the application take its requests, one at a time.
+ *
+ * It is for a runtime that has its own threads, like the one of Python. The endpoints of the pool have
+ * cerver_http_pool_take_handler () as their handler; the middlewares, and an authentication of
+ * HTTP_ROUTE_AUTH_TYPE_CUSTOM, run in the thread that takes the request. Its bodies that are saved to the disk and
+ * its WebSockets use #HTTP_POOL_DEFAULT_NAME.
+ *
+ * @code
+ * CerverHttpContext *context = NULL;
+ * CerverHttpTake result = CERVER_HTTP_TAKE_TIMEOUT;
+ * while ((result = cerver_http_pool_take (pool, &context, 1000)) != CERVER_HTTP_TAKE_CLOSED) {
+ *     if (result == CERVER_HTTP_TAKE_REQUEST) {
+ *         (void) cerver_http_response_send_text (context, "hello", 5);
+ *         (void) cerver_http_context_complete (context);
+ *     }
+ * }
+ * @endcode
+ * @{
+ */
+
+/** @brief How cerver_http_pool_take () ended. */
+typedef enum CerverHttpTake {
+
+	/** @brief The caller has a request. */
+	CERVER_HTTP_TAKE_REQUEST				 = 0,
+	/** @brief No request arrived in time. */
+	CERVER_HTTP_TAKE_TIMEOUT				 = 1,
+	/** @brief The cerver stops and no request is left in the queue: there will be no more. */
+	CERVER_HTTP_TAKE_CLOSED					 = 2
+
+} CerverHttpTake;
+
+/**
+ * @brief Creates an external pool in an HTTP cerver.
+ *
+ * Its queue has 1024 places (cerver_http_pool_set_queue_size ()); a request that finds it full is answered with
+ * 503 at once, unless another policy is set (cerver_http_pool_set_overload_policy ()).
+ *
+ * @param[in,out] http_cerver the CerverHttp
+ * @param[in] name the name that the endpoints use to choose it, like in cerver_http_pool_create ()
+ * @return the pool; NULL where cerver_http_pool_create () returns it, or without memory
+ * @warning The pool is of the caller: cerver_teardown () closes it and does not release it, its threads can be using
+ * it. cerver_http_pool_delete_external () does, when they ended.
+ * @since 3.0b-34
+ */
+CERVER_EXPORT HttpPool *cerver_http_pool_create_external (
+	CerverHttp *http_cerver, const char *name
+);
+
+/**
+ * @brief Releases an external pool, after cerver_teardown () of its cerver and when none of its threads uses it.
+ *
+ * @param[in,out] pool the pool
+ * @retval 0 the pool was released
+ * @retval 1 NULL, a pool that is not external, or one whose cerver was not released
+ * @threadsafety One thread, after the ones that take from the pool ended.
+ * @since 3.0b-34
+ */
+CERVER_EXPORT u8 cerver_http_pool_delete_external (HttpPool *pool);
+
+/**
+ * @brief Sets the seconds that a request waits in the queue of an external pool for a thread that takes it; then its
+ * event loop answers it with 503.
+ *
+ * cerver_http_pool_set_wait_timeout () is another wait, the one for a place in a queue that is full.
+ *
+ * A request never waits there after its own timeout (cerver_http_set_request_timeout (), or the one of its endpoint,
+ * cerver_http_endpoint_set_request_timeout_milliseconds ()). One with a body and an authentication of
+ * HTTP_ROUTE_AUTH_TYPE_CUSTOM, that does not need that body, waits there twice: before its authentication and before
+ * its handler. Each wait has these seconds, and the timeout of the request is for both.
+ *
+ * @param[in,out] pool the pool, before its cerver starts
+ * @param[in] seconds the seconds, 32 without this call; 0 for no other limit than the one of the request
+ * @since 3.0b-34
+ */
+CERVER_EXPORT void cerver_http_pool_set_queue_timeout (
+	HttpPool *pool, const unsigned int seconds
+);
+
+/**
+ * @brief The handler of the endpoints of an external pool: it leaves the request to the thread that takes it.
+ *
+ * In any other pool the request is answered with 500.
+ *
+ * @param[in,out] context the context of the request
+ * @since 3.0b-34
+ */
+CERVER_EXPORT void cerver_http_pool_take_handler (CerverHttpContext *context);
+
+/**
+ * @brief Takes the next request of an external pool, and waits for one when there is none.
+ *
+ * @param[in,out] pool the pool
+ * @param[out] context the context of the request, NULL without one. It is of the caller until
+ * cerver_http_context_complete (), that must be called once: see cerver_http_context_defer ()
+ * @param[in] milliseconds how long it waits; a request that its authentication or a middleware answered is not given
+ * to the caller, and it can end the wait
+ * @return how it ended, #CERVER_HTTP_TAKE_CLOSED also for a NULL argument and for a pool that is not external
+ * @note cerver_teardown () gives the requests that wait to the threads that take them, until its drain timeout; with
+ * CERVER_DRAIN_POLICY_REJECT they are answered with 503 at once. After that every take returns
+ * #CERVER_HTTP_TAKE_CLOSED, until cerver_http_pool_delete_external ().
+ * @warning cerver_teardown () waits for the threads that are in the authentication or in the middlewares of a request,
+ * like for the ones of the other pools: until its drain timeout and a few seconds more, or without a limit when it is
+ * 0. Its caller must not hold a lock that they need. A cerver that was not drained in time is not released, and neither
+ * is this pool.
+ * @threadsafety Any thread, many at the same time.
+ * @since 3.0b-34
+ */
+CERVER_EXPORT CerverHttpTake cerver_http_pool_take (
+	HttpPool *pool, CerverHttpContext **context, const unsigned int milliseconds
 );
 
 /** @} */

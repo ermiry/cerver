@@ -102,7 +102,8 @@ CERVER_EXPORT u8 cerver_http_response_add_header (
  * @param[in] name the name of the header
  * @param[in] value its value, copied
  * @retval 0 the header was set
- * @retval 1 a NULL argument, a name or a value that is not valid in a header, or the header did not fit
+ * @retval 1 a NULL argument, a name or a value that is not valid in a header, or the header did not fit; since 3.0b-34
+ * also Connection, Content-Length or Transfer-Encoding: only the cerver says where a response ends
  * @since 3.0b-12 it replaces http_response_header_set_with_name ().
  */
 CERVER_EXPORT u8 cerver_http_response_set_header_with_name (

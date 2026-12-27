@@ -25,6 +25,7 @@
 #include "cerver/network/network.h"
 
 #include "cerver/http/clients/internal.h"
+#include "cerver/http/core/external.h"
 #include "cerver/http/core/http.h"
 #include "cerver/http/core/internal.h"
 #include "cerver/http/core/pool.h"
@@ -177,7 +178,13 @@ static void event_loop_group_free (EventLoopGroup *group) {
 
 static void event_loop_group_dispatcher_set (EventLoopGroup *group, const HttpPool *pool) {
 
-	if (pool->thpool) {
+	if (pool->external) {
+		event_dispatcher_external (&group->dispatchers[pool->index], pool->external);
+
+		group->n_dispatchers = pool->index + 1;
+	}
+
+	else if (pool->thpool) {
 		event_dispatcher_thpool (&group->dispatchers[pool->index], pool->thpool);
 
 		group->n_dispatchers = pool->index + 1;

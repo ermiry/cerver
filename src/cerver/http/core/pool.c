@@ -14,6 +14,7 @@
 #include "cerver/core/types.h"
 #include "cerver/events/internal.h"
 
+#include "cerver/http/core/external.h"
 #include "cerver/http/core/http.h"
 #include "cerver/http/core/internal.h"
 #include "cerver/http/core/pool.h"
@@ -105,6 +106,55 @@ HttpPool *cerver_http_pool_create (
 
 }
 
+HttpPool *cerver_http_pool_create_external (
+	HttpCerver *http_cerver, const char *name
+) {
+
+	// the threads are the ones of the application, only the check of the name and of the cerver is shared
+	HttpExternalQueue *queue = cerver_http_pool_can_be_created (http_cerver, name, 1) ?
+		http_external_queue_create () : NULL;
+
+	HttpPool *pool = queue ? cerver_http_pool_add (http_cerver, name, 0) : NULL;
+	if (pool) {
+		pool->external = queue;
+		pool->queue_timeout = HTTP_EXTERNAL_DEFAULT_QUEUE_TIMEOUT;
+
+		cerver_http_pool_set_overload_policy (pool, CERVER_OVERLOAD_POLICY_REJECT);
+	}
+
+	else {
+		http_external_queue_delete (queue);
+
+		cerver_log_error (
+			"cerver_http_pool_create_external () - the pool \"%s\" can not be created", name ? name : ""
+		);
+	}
+
+	return pool;
+
+}
+
+u8 cerver_http_pool_delete_external (HttpPool *pool) {
+
+	u8 retval = 1;
+
+	if (pool && pool->external && !pool->http_cerver) {
+		http_external_queue_delete (pool->external);
+		free (pool);
+
+		retval = 0;
+	}
+
+	return retval;
+
+}
+
+void cerver_http_pool_set_queue_timeout (HttpPool *pool, const unsigned int seconds) {
+
+	if (pool) pool->queue_timeout = seconds;
+
+}
+
 HttpPool *cerver_http_pool_get_with_name (
 	const HttpCerver *http_cerver, const char *name
 ) {
@@ -157,7 +207,11 @@ void cerver_http_pool_set_queue_size (
 	HttpPool *pool, const unsigned int queue_size
 ) {
 
-	if (pool) pool->queue_size = queue_size;
+	if (pool) {
+		pool->queue_size = queue_size;
+
+		if (pool->external) http_external_queue_set_size (pool->external, queue_size);
+	}
 
 }
 
@@ -237,13 +291,28 @@ unsigned int cerver_http_pools_create (struct _HttpCerver *http_cerver) {
 
 }
 
+// an external pool is left closed and without its cerver: a thread of the application can be about to take from it
+static void cerver_http_pool_delete (HttpPool *pool) {
+
+	if (pool && pool->external) {
+		(void) http_external_queue_drain (pool->external, false, 0);
+
+		pool->http_cerver = NULL;
+	}
+
+	else {
+		free (pool);
+	}
+
+}
+
 void cerver_http_pools_delete (struct _HttpCerver *http_cerver) {
 
 	// a cerver that was not ended, like the one of a test that only was initialized
 	cerver_http_pools_end (http_cerver);
 
 	for (unsigned int idx = 0; idx < http_cerver->n_pools; idx++) {
-		free (http_cerver->pools[idx]);
+		cerver_http_pool_delete (http_cerver->pools[idx]);
 		http_cerver->pools[idx] = NULL;
 	}
 
@@ -306,9 +375,9 @@ static unsigned int cerver_http_pools_start_named (HttpCerver *http_cerver) {
 		HttpPool *pool = http_cerver->pools[idx];
 
 		// a cerver that is initialized again keeps the threads that it has
-		if (!pool->owns_thpool) errors = cerver_http_pool_start (pool);
+		if (!pool->owns_thpool && !pool->external) errors = cerver_http_pool_start (pool);
 
-		if (!errors) cerver_http_pool_start_log (pool);
+		if (!errors && !pool->external) cerver_http_pool_start_log (pool);
 	}
 
 	if (errors) {
@@ -391,9 +460,25 @@ unsigned int cerver_http_pools_drain (
 		const HttpPool *pool = http_cerver->pools[idx];
 
 		if (pool->owns_thpool) working += cerver_http_pool_drain (pool->thpool, run_queued, deadline);
+
+		else if (pool->external && http_external_queue_drain (pool->external, run_queued, deadline)) {
+			working += 1;
+		}
 	}
 
 	return working;
+
+}
+
+void cerver_http_pools_reject_external (struct _HttpCerver *http_cerver) {
+
+	const u64 passed = event_clock_milliseconds ();
+
+	for (unsigned int idx = HTTP_POOL_DEFAULT_INDEX + 1; idx < http_cerver->n_pools; idx++) {
+		const HttpPool *pool = http_cerver->pools[idx];
+
+		if (pool->external) (void) http_external_queue_drain (pool->external, false, passed);
+	}
 
 }
 
@@ -403,6 +488,9 @@ void cerver_http_pools_end (struct _HttpCerver *http_cerver) {
 		HttpPool *pool = http_cerver->pools[idx];
 
 		if (pool->owns_thpool) thpool_destroy (pool->thpool);
+
+		// like the threads of a thpool, the ones that use the loops and the cerver are waited for
+		else if (pool->external) (void) http_external_queue_drain (pool->external, false, 0);
 
 		pool->thpool = NULL;
 		pool->owns_thpool = false;
@@ -421,6 +509,7 @@ unsigned int cerver_http_pools_working (const struct _HttpCerver *http_cerver) {
 		const HttpPool *pool = http_cerver->pools[idx];
 
 		if (pool->owns_thpool) working += thpool_get_num_threads_working (pool->thpool);
+		else if (pool->external) working += http_external_queue_taking (pool->external);
 	}
 
 	return working;
@@ -435,6 +524,7 @@ unsigned int cerver_http_pools_queued (const struct _HttpCerver *http_cerver) {
 		const HttpPool *pool = http_cerver->pools[idx];
 
 		if (pool->owns_thpool) queued += thpool_get_queued (pool->thpool);
+		else if (pool->external) queued += http_external_queue_count (pool->external);
 	}
 
 	return queued;
@@ -474,10 +564,11 @@ void cerver_http_set_ready_route (
 // a pool without threads (a named one without an event loop) takes none: it is not counted
 static bool cerver_http_pool_is_ready (const HttpPool *pool) {
 
-	return !pool->thpool || (
-		!thpool_is_full (pool->thpool)
-		&& !event_loop_group_lane_parked (pool->http_cerver->cerver, pool->index)
-	);
+	const bool full = pool->external ?
+		http_external_queue_is_full (pool->external) : (pool->thpool && thpool_is_full (pool->thpool));
+
+	return (!pool->external && !pool->thpool)
+		|| (!full && !event_loop_group_lane_parked (pool->http_cerver->cerver, pool->index));
 
 }
 

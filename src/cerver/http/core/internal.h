@@ -171,9 +171,14 @@ struct HttpPool {
 	/** @internal @brief The pool created its thpool and releases it. */
 	bool owns_thpool;
 
+	/** @internal @brief The queue of a pool whose requests are taken by the threads of the application, NULL for the others. */
+	struct HttpExternalQueue *external;
+	/** @internal @brief The seconds that a request waits in that queue, 0 for no limit. */
+	unsigned int queue_timeout;
+
 	/** @internal @brief Every request that waited in its event loop for a place in the pool; atomic. */
 	u64 n_parked;
-	/** @internal @brief Every request that was answered with 503 because the pool had no place for it, at once or when its wait ended; atomic. */
+	/** @internal @brief Every request that was answered with 503 because the pool had no place for it, or an external one had no thread, at once or when its wait ended; atomic. */
 	u64 n_unavailable;
 
 	/**
@@ -243,6 +248,14 @@ CERVER_HIDDEN unsigned int cerver_http_pools_drain (
  * @param[in,out] http_cerver the HTTP cerver
  */
 CERVER_HIDDEN void cerver_http_pools_end (struct _HttpCerver *http_cerver);
+
+/**
+ * @internal
+ * @brief Closes the external pools of an HTTP cerver and drops the requests that wait in them, without a wait.
+ *
+ * @param[in,out] http_cerver the HTTP cerver
+ */
+CERVER_HIDDEN void cerver_http_pools_reject_external (struct _HttpCerver *http_cerver);
 
 /**
  * @internal

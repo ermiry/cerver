@@ -291,6 +291,9 @@ static void features_named_handler (CerverHttpContext *context) {
 		test_check_unsigned_eq (
 			cerver_http_response_add_header_with_name (context, rejected[idx][0], rejected[idx][1]), 1, rejected[idx][0]
 		);
+		test_check_unsigned_eq (
+			cerver_http_response_set_header_with_name (context, rejected[idx][0], rejected[idx][1]), 1, rejected[idx][0]
+		);
 	}
 
 	(void) cerver_http_response_send (context, "named", 5);

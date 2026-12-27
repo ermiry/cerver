@@ -4673,7 +4673,8 @@ u8 cerver_http_response_set_header_with_name (
 
 	HttpResponse *writer = context ? http_response_writer_get (context) : NULL;
 
-	return writer ? http_response_header_set_with_name (writer, name, value) : 1;
+	return (writer && name && !http_response_header_is_managed (name)) ?
+		http_response_header_set_with_name (writer, name, value) : 1;
 
 }
 

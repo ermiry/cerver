@@ -31,6 +31,7 @@
 #include "cerver/http/core/access.h"
 #include "cerver/http/core/connection.h"
 #include "cerver/http/core/handler.h"
+#include "cerver/http/core/external.h"
 #include "cerver/http/core/http.h"
 #include "cerver/http/core/internal.h"
 #include "cerver/http/core/limiters.h"
@@ -333,14 +334,25 @@ static bool http_connection_loop_is_stopping (const HttpConnection *connection) 
 
 #pragma region deadlines
 
+// the deadline of a request that is not of its loop, until it comes back: the one of a response that was deferred or
+// the one of the queue of an external pool, the first of them; 0 without one
+static u64 http_connection_deadline_kept (const HttpConnection *connection) {
+
+	const u64 deferred = connection->deferred_deadline;
+	const u64 external = connection->external_deadline;
+
+	return (deferred && (!external || (deferred < external))) ? deferred : external;
+
+}
+
 // the timer is only moved when the new deadline is earlier: one that expires before its deadline
 // is armed again, so a deadline that changes with every read does not touch the wheel.
 // The wait of a deferred response ends with the deadline of its request, whatever the one of its output
 static void http_connection_deadline_set (HttpConnection *connection, const u64 deadline) {
 
-	const u64 deferred = connection->deferred_deadline;
+	const u64 kept = http_connection_deadline_kept (connection);
 
-	connection->deadline = (deferred && (deferred < deadline)) ? deferred : deadline;
+	connection->deadline = (kept && (kept < deadline)) ? kept : deadline;
 
 	if (!connection->timer.armed || (connection->deadline < connection->timer.deadline)) {
 		event_wheel_add (&connection->loop->wheel, &connection->timer, connection->deadline);
@@ -348,16 +360,15 @@ static void http_connection_deadline_set (HttpConnection *connection, const u64 
 
 }
 
-// a deferred response keeps the deadline of its request when the one of its output is not needed anymore
+// a request that its loop waits for keeps its deadline when the one of its output is not needed anymore
 static void http_connection_deadline_clear (HttpConnection *connection) {
 
 	connection->deadline = 0;
 
 	event_wheel_remove (&connection->loop->wheel, &connection->timer);
 
-	if (connection->deferred_deadline) {
-		http_connection_deadline_set (connection, connection->deferred_deadline);
-	}
+	const u64 kept = http_connection_deadline_kept (connection);
+	if (kept) http_connection_deadline_set (connection, kept);
 
 }
 
@@ -2016,6 +2027,25 @@ void http_connection_job_returned (HttpConnection *connection) {
 
 }
 
+// a request that waits in the queue of an external pool has a deadline there: the threads of the application can all
+// be busy. Only the loop uses its deadlines, and the connection comes back through its queue
+static void http_connection_external_bound (HttpConnection *connection) {
+
+	const struct HttpPool *pool = connection->pool;
+
+	if (pool && pool->external) {
+		const u64 request = connection->request_deadline;
+		const u64 queue = pool->queue_timeout ? connection->loop->now
+			+ ((u64) pool->queue_timeout * HTTP_CONNECTION_MILLISECONDS_PER_SECOND) : 0;
+
+		// who takes a request after its own deadline could not answer it
+		connection->external_deadline = (request && (!queue || (request < queue))) ? request : queue;
+
+		if (connection->external_deadline) http_connection_deadline_set (connection, connection->external_deadline);
+	}
+
+}
+
 // gives the job of the connection to the dispatcher
 // the state changes first: the thread that takes the job can run it and give it back at once
 // returns 0 when it was taken (the loop does not use its request until it comes back), 1 when there is no place
@@ -2039,6 +2069,10 @@ static unsigned int http_connection_dispatch (HttpConnection *connection) {
 		http_connection_job_uncount (connection);
 
 		http_connection_set_state (connection, previous);
+	}
+
+	else {
+		http_connection_external_bound (connection);
 	}
 
 	return retval;
@@ -2120,6 +2154,7 @@ static struct HttpPool *http_connection_pool_choose (
 
 	if (
 		!pool
+		|| (reads_disk && pool->external)
 		|| (!http_connection_pool_is_loop (pool) && !http_connection_loop_has_lane (loop, pool->index))
 	) {
 		pool = http_connection_pool_default (http_cerver);
@@ -2150,6 +2185,9 @@ EventDispatcher *http_connection_pool_dispatcher (
 	EventDispatcher *dispatcher = NULL;
 
 	const struct HttpPool *pool = http_connection_pool_choose (http_cerver, endpoint, loop, false);
+
+	// the threads of an external pool take requests, not the events of a WebSocket
+	if (pool && pool->external) pool = http_connection_pool_default (http_cerver);
 
 	if (pool && !pool->in_loop && http_connection_loop_has_lane (loop, pool->index)) {
 		dispatcher = loop->lanes[pool->index].dispatcher;
@@ -2408,12 +2446,37 @@ static void http_connection_deferred_bound (HttpConnection *connection) {
 
 }
 
+// the part that the backend was sending stays in an output that failed: nothing waits for its client anymore
+static bool http_connection_output_waits (const HttpConnection *connection) {
+
+	return http_connection_output_is_pending (connection) && !http_connection_output_is_failed (connection);
+
+}
+
+// a request does not wait in the queue of an external pool anymore: what was already written of its response has the
+// time of its sends, that the deadline of the queue could have replaced
+static void http_connection_external_ended (HttpConnection *connection) {
+
+	if (connection->external_deadline) {
+		const bool bounded = (connection->deadline == connection->external_deadline);
+
+		connection->external_deadline = 0;
+
+		if (bounded && http_connection_output_waits (connection)) http_connection_output_deadline (connection);
+		else if (bounded) http_connection_deadline_clear (connection);
+	}
+
+}
+
 // a thread of a pool left a request with its response deferred; the request can have been completed,
 // and ended, before the loop took the node
 void http_connection_deferred (HttpConnection *connection) {
 
 	const bool is_of_thread = (connection->state == HTTP_CONNECTION_STATE_DISPATCHED)
 		|| (connection->state == HTTP_CONNECTION_STATE_AUTH);
+
+	// a thread of the application took it from its queue
+	if (is_of_thread) http_connection_external_ended (connection);
 
 	if (is_of_thread && http_connection_is_deferred (connection)) http_connection_deferred_bound (connection);
 
@@ -2727,13 +2790,42 @@ static void http_connection_output_expired (HttpConnection *connection) {
 
 }
 
+// nobody took a request from the queue of its external pool in time: it is answered with 503, like one that was
+// dropped. One that a thread was taking gets the deadlines of a request that is being handled
+static void http_connection_external_expired (HttpConnection *connection) {
+
+	connection->external_deadline = 0;
+
+	if (http_external_queue_remove (connection->pool->external, connection)) {
+		event_loop_space (connection->loop, connection->lane);
+
+		http_connection_pool_refused (connection);
+
+		connection->outcome = HTTP_CONNECTION_OUTCOME_DROPPED;
+
+		http_connection_job_returned (connection);
+		http_connection_completed (connection);
+	}
+
+	else if (http_connection_output_waits (connection)) {
+		http_connection_output_deadline (connection);
+	}
+
+	else if (connection->deferred_deadline) {
+		http_connection_deadline_set (connection, connection->deferred_deadline);
+	}
+
+}
+
 // the deadline of a connection whose request is of a thread of a pool, or of who completes it: the one of a
 // deferred response that nobody completed, or the one of a client that does not read what was written
 static void http_connection_dispatched_expired (HttpConnection *connection) {
 
-	const u64 deferred = connection->deferred_deadline;
+	if (connection->external_deadline && (connection->loop->now >= connection->external_deadline)) {
+		http_connection_external_expired (connection);
+	}
 
-	if (deferred && (connection->loop->now >= deferred)) {
+	else if (connection->deferred_deadline && (connection->loop->now >= connection->deferred_deadline)) {
 		if (http_connection_deferred_is_leaving (connection)) http_connection_deferred_retry (connection);
 		else http_connection_deferred_expired (connection);
 	}
@@ -3671,6 +3763,8 @@ static void http_connection_parsed (HttpConnection *connection) {
 }
 
 void http_connection_completed (HttpConnection *connection) {
+
+	http_connection_external_ended (connection);
 
 	switch (connection->outcome) {
 		case HTTP_CONNECTION_OUTCOME_RESUME:

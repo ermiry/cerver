@@ -174,6 +174,8 @@
 
 // secs that a request of a cerver with event loops waits for a place in the thpool
 #define SERVER_TEST_WAIT_TIMEOUT			1
+// the loops count whole milliseconds, so a wait can end this many secs before
+#define SERVER_TEST_WAIT_PRECISION			0.001
 
 // the name of a thread, with its end
 #define SERVER_TEST_THREAD_NAME_SIZE		16
@@ -4035,7 +4037,10 @@ static void test_server_events_wait_timeout (void) {
 	server_test_check_unavailable (response);
 	(void) close (waiting);
 
-	test_check ((server_test_now () - start) >= (double) SERVER_TEST_WAIT_TIMEOUT, "the request did not wait for a place");
+	test_check (
+		(server_test_now () - start) >= ((double) SERVER_TEST_WAIT_TIMEOUT - SERVER_TEST_WAIT_PRECISION),
+		"the request did not wait for a place"
+	);
 
 	test_check (__atomic_load_n (&server->cerver->stats->total_rejected_connections, __ATOMIC_SEQ_CST) == 1, NULL);
 	server_test_wait_parked (server->cerver, 0);

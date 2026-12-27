@@ -1326,6 +1326,7 @@ static void test_tunnel_trailers (void) {
 	for (u32 index = 0; index < 2; index++) {
 		Tunnel tunnel;
 		tunnel_open (&tunnel, &client, (index * 2) + 1, "/tunnel/echo", NULL, 0);
+		tunnel_expect_opened (index + 1);
 
 		http2_client_send_headers (&client, tunnel.stream_id, &trailer, 1, index != 0);
 
