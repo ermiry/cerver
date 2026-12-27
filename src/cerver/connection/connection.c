@@ -221,7 +221,12 @@ static bool connection_delete_wait_update (Connection *connection) {
 			connection->end_deferred = deferred;
 		}
 
-		if (deferred) connection->delete_deferred = true;
+		if (deferred) {
+			connection->delete_deferred = true;
+
+			// the packets that this thread already received are not handled
+			connection->receive_handle.state = RECEIVE_HANDLE_STATE_LOST;
+		}
 
 		connection_wake_update (connection);
 

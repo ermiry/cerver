@@ -190,7 +190,8 @@ CERVER_PUBLIC int client_connection_end (
  * @param[in] client the client, invalid after a successful call
  * @retval 0 the client was torn down
  * @retval 1 the client is NULL, or it was called from the update thread of one of its connections (a handler with
- * direct handle), which can not wait for itself: then the client is not destroyed
+ * direct handle), which can not wait for itself: then the client does not change and it is not destroyed; also when
+ * another thread already destroys it
  * @warning Use client_teardown_async () from a handler.
  */
 CERVER_EXPORT u8 client_teardown (Client *client);
@@ -198,8 +199,11 @@ CERVER_EXPORT u8 client_teardown (Client *client);
 /**
  * @brief Calls client_teardown () in a new detachable thread, as the handlers might need time to stop.
  *
+ * The connections that the thread ends trigger CLIENT_EVENT_CONNECTION_CLOSE, whose action can call it again: while the
+ * client is torn down it does nothing.
+ *
  * @param[in] client the client, invalid once the thread tears it down
- * @retval 0 the thread was created
+ * @retval 0 the thread was created, or the client is already being torn down
  * @retval 1 the client is NULL or the thread could not be created
  */
 CERVER_EXPORT u8 client_teardown_async (Client *client);
