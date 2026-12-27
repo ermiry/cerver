@@ -32,6 +32,10 @@ new fields between the other ones: an application that uses its fields needs to 
 - **A request of a pipeline that comes after a response with a file is handled when the file left,** when the handlers
   run in the event loop. The process has one open file for each connection, not one for each request that waits. A file
   that ends before its length ends the connection, and the requests after it are not handled.
+- **A response with a 1xx, a 204 or a 304 is sent without its body,** also when its handler gives it one (a text, a
+  JSON, a file, a prepared response or a stream), and it logs a warning. Before, the client read it as the next response
+  of the connection. A 1xx or a 204 has no `Content-Length` nor `Transfer-Encoding`; a 304 keeps the `Content-Length` of
+  its handler.
 - **A files cerver ends the connection of a client that asks to send a file with a header that is missing or not
   valid.** The client gets the same error as before, `CERVER_ERROR_SEND_FILE`, and then the end of its connection. A
   request that comes from a load balancer does not end it, because all the clients of the balancer share it. A cerver
