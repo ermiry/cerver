@@ -27,9 +27,11 @@ new fields between the other ones: an application that uses its fields needs to 
   does not end. When a client or a handler still does not end, the memory of the balancer, its services and its client
   is not released, and it logs a warning.
 - **An HTTP response that is still being sent when the time of the drain and three seconds of its grace passed is cut
-  when its client does not read it,** also with a longer send timeout. In the last quarter of a second of the grace all
-  of them are cut, also one that starts then and whose client reads it. Before, the cerver was not drained with them:
-  its memory was not released. A request whose handler still works is not cut. A drain timeout of 0 cuts nothing.
+  when its client does not read it, or reads it slower than it is sent,** also with a longer send timeout. In HTTP/2 a
+  stream that waits for a window is enough, and its connection ends with all of its streams. In the last quarter of a
+  second of the grace every response with something to send is cut, also one that starts then and whose client reads it.
+  Before, the cerver was not drained with them: its memory was not released. A request whose handler still works and that
+  has nothing to send is not cut, unless it is a stream of a connection that is. A drain timeout of 0 cuts nothing.
 - **A request of a pipeline that comes after a response with a file is handled when the file left,** when the handlers
   run in the event loop. The process has one open file for each connection, not one for each request that waits. A file
   that ends before its length ends the connection, and the requests after it are not handled.
