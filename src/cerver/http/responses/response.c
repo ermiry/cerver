@@ -4491,6 +4491,12 @@ u8 http_response_send_unavailable (const HttpReceive *http_receive) {
 		(void *) http_response_service_unavailable, sizeof (http_response_service_unavailable) - 1
 	};
 
+	// the response to a HEAD only has the headers
+	if (http_response_is_head (http_receive)) {
+		part.iov_len = (size_t) (strstr (http_response_service_unavailable, "\r\n\r\n") - http_response_service_unavailable)
+			+ strlen ("\r\n\r\n");
+	}
+
 	return http_response_send_pieces_status (
 		http_receive, HTTP_STATUS_SERVICE_UNAVAILABLE, &part, 1
 	);
