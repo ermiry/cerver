@@ -3493,7 +3493,9 @@ static const ServerTestFileRequest server_test_file_requests[] = {
 	{ "HEAD", "/file", { NULL, NULL }, 200, 0 },
 	{ "GET", "/file", { "if-none-match", "*" }, 304, 0 },
 	{ "GET", "/file", { "accept-encoding", "gzip" }, 200, SERVER_TEST_FILE_REQUESTS_SIZE },
-	{ "GET", "/file", { "range", "bytes=0-15" }, 200, SERVER_TEST_FILE_REQUESTS_SIZE },
+	{ "GET", "/file", { "range", "bytes=0-15" }, 206, SERVER_TEST_FILE_RANGE_SIZE },
+	{ "HEAD", "/file", { "range", "bytes=0-15" }, 200, 0 },
+	{ "GET", "/file", { "range", "bytes=4096-" }, 416, 0 },
 	{ "GET", "/nothing", { NULL, NULL }, 204, 0 },
 	{ "GET", "/video", { "range", "bytes=0-15" }, 206, SERVER_TEST_FILE_RANGE_SIZE }
 };

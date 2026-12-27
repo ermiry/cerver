@@ -1,0 +1,649 @@
+#include <stdbool.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+
+#include <arpa/inet.h>
+#include <fcntl.h>
+#include <netinet/in.h>
+#include <pthread.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#include <cerver/core/cerver.h>
+#include <cerver/core/end.h>
+#include <cerver/core/start.h>
+#include <cerver/network/network.h>
+
+#include <cerver/http/core/handler.h>
+#include <cerver/http/core/http.h>
+#include <cerver/http/core/public.h>
+#include <cerver/http/core/routes.h>
+#include <cerver/http/core/settings.h>
+#include <cerver/http/requests/request.h>
+#include <cerver/http/responses/conditional.h>
+#include <cerver/http/responses/response.h>
+#include <cerver/http/routes/tree.h>
+
+#include "../test.h"
+#include "http.h"
+
+// the ranges, the entity tags, the cache and the compressed files of the static paths
+
+// nobody
+#define FILES_TEST_USER					65534
+
+#define FILES_TEST_PORT					((1 << 13) + (3 << 10) + (3 << 8))
+#define FILES_TEST_ADDRESS				"127.0.0.1"
+
+#define FILES_TEST_ROOT					"/tmp/cerver-test-http-files"
+#define FILES_TEST_PLAIN				FILES_TEST_ROOT "/plain"
+#define FILES_TEST_CACHED				FILES_TEST_ROOT "/cached"
+#define FILES_TEST_OUTSIDE				FILES_TEST_ROOT "/outside.gz"
+
+#define FILES_TEST_PATH_SIZE			256
+#define FILES_TEST_REQUEST_SIZE			(1 << 11)
+#define FILES_TEST_RESPONSE_SIZE		(1 << 13)
+#define FILES_TEST_VALUE_SIZE			256
+
+#define FILES_TEST_CONNECT_RETRIES		(1 << 8)
+// 2^22 ns
+#define FILES_TEST_INTERVAL				4194304L
+#define FILES_TEST_RECEIVE_TIMEOUT		16
+#define FILES_TEST_JOIN_TIMEOUT			32
+
+#define FILES_TEST_CACHE_CONTROL		"public, max-age=60"
+
+// 2001-09-09T01:46:40Z
+#define FILES_TEST_TIME					1000000000
+
+static const char *files_test_content = { "0123456789abcdefghij" };
+static const char *files_test_compressed = { "compressed" };
+
+#pragma region files
+
+static void files_test_write (const char *path, const char *content, const time_t seconds, const long nanoseconds) {
+
+	FILE *file = fopen (path, "w");
+	test_check_ptr (file);
+	test_check_unsigned_eq (fwrite (content, sizeof (char), strlen (content), file), strlen (content), NULL);
+	(void) fclose (file);
+
+	const struct timespec times[2] = { { seconds, nanoseconds }, { seconds, nanoseconds } };
+	test_check_int_eq (utimensat (AT_FDCWD, path, times, 0), 0, NULL);
+
+}
+
+static const char *const files_test_files[][2] = {
+	{ FILES_TEST_PLAIN "/file.txt", "0123456789abcdefghij" },
+	{ FILES_TEST_PLAIN "/empty.txt", "" },
+	{ FILES_TEST_PLAIN "/file.txt.gz", "compressed" },
+
+	{ FILES_TEST_CACHED "/page.html", "0123456789abcdefghij" },
+	{ FILES_TEST_CACHED "/page.html.gz", "compressed" },
+	{ FILES_TEST_CACHED "/alone.html", "0123456789abcdefghij" },
+	{ FILES_TEST_CACHED "/old.html", "0123456789abcdefghij" },
+	{ FILES_TEST_CACHED "/old.html.gz", "compressed" },
+	{ FILES_TEST_CACHED "/route.html", "0123456789abcdefghij" },
+	{ FILES_TEST_CACHED "/route.html.gz", "compressed" },
+	{ FILES_TEST_CACHED "/linked.html", "0123456789abcdefghij" },
+	{ FILES_TEST_CACHED "/hidden.html", "0123456789abcdefghij" },
+	{ FILES_TEST_CACHED "/.secret.gz", "compressed" },
+	{ FILES_TEST_CACHED "/orphan.html.gz", "compressed" },
+	{ FILES_TEST_OUTSIDE, "compressed" }
+};
+
+static const size_t files_test_n_files = sizeof (files_test_files) / sizeof (files_test_files[0]);
+
+static void files_test_delete (void) {
+
+	for (size_t i = 0; i < files_test_n_files; i++) (void) unlink (files_test_files[i][0]);
+	(void) unlink (FILES_TEST_CACHED "/linked.html.gz");
+	(void) unlink (FILES_TEST_CACHED "/hidden.html.gz");
+
+	(void) rmdir (FILES_TEST_PLAIN);
+	(void) rmdir (FILES_TEST_CACHED);
+	(void) rmdir (FILES_TEST_ROOT);
+
+}
+
+static void files_test_create (void) {
+
+	files_test_delete ();
+
+	test_check_int_eq (mkdir (FILES_TEST_ROOT, 0755), 0, NULL);
+	test_check_int_eq (mkdir (FILES_TEST_PLAIN, 0755), 0, NULL);
+	test_check_int_eq (mkdir (FILES_TEST_CACHED, 0755), 0, NULL);
+
+	for (size_t i = 0; i < files_test_n_files; i++) {
+		files_test_write (files_test_files[i][0], files_test_files[i][1], FILES_TEST_TIME, 0);
+	}
+
+	// the compressed file is one nanosecond older than its original
+	files_test_write (FILES_TEST_CACHED "/old.html", files_test_content, FILES_TEST_TIME, 1);
+
+	test_check_int_eq (symlink (FILES_TEST_OUTSIDE, FILES_TEST_CACHED "/linked.html.gz"), 0, NULL);
+	test_check_int_eq (symlink (FILES_TEST_CACHED "/.secret.gz", FILES_TEST_CACHED "/hidden.html.gz"), 0, NULL);
+
+}
+
+#pragma endregion
+
+#pragma region cerver
+
+typedef struct FilesTestResponse {
+
+	char content[FILES_TEST_RESPONSE_SIZE];
+
+	const char *body;
+	size_t body_length;
+
+} FilesTestResponse;
+
+static void files_test_route_handler (const HttpReceive *http_receive, const HttpRequest *request) {
+
+	(void) request;
+
+	(void) http_response_send (oki_doki, http_receive);
+
+}
+
+// a file that a handler sends also has ranges
+static void files_test_send_handler (const HttpReceive *http_receive, const HttpRequest *request) {
+
+	(void) request;
+
+	(void) http_response_send_file (http_receive, HTTP_STATUS_OK, FILES_TEST_PLAIN "/file.txt");
+
+}
+
+static void files_test_created_handler (const HttpReceive *http_receive, const HttpRequest *request) {
+
+	(void) request;
+
+	(void) http_response_send_file (http_receive, HTTP_STATUS_CREATED, FILES_TEST_PLAIN "/file.txt");
+
+}
+
+static void *files_test_thread (void *cerver_ptr) {
+
+	(void) cerver_start ((Cerver *) cerver_ptr);
+
+	return NULL;
+
+}
+
+static int files_test_connect (void) {
+
+	const struct timespec interval = { 0, FILES_TEST_INTERVAL };
+
+	int fd = -1;
+	for (unsigned int i = 0; (i < FILES_TEST_CONNECT_RETRIES) && (fd < 0); i++) {
+		fd = socket (AF_INET, SOCK_STREAM, 0);
+
+		struct sockaddr_in address;
+		(void) memset (&address, 0, sizeof (struct sockaddr_in));
+		address.sin_family = AF_INET;
+		address.sin_port = htons (FILES_TEST_PORT);
+		(void) inet_pton (AF_INET, FILES_TEST_ADDRESS, &address.sin_addr);
+
+		if (connect (fd, (const struct sockaddr *) &address, sizeof (struct sockaddr_in))) {
+			(void) close (fd);
+			fd = -1;
+			(void) nanosleep (&interval, NULL);
+		}
+	}
+
+	test_check (fd > -1, "failed to connect to the files cerver");
+	(void) sock_set_timeout (fd, FILES_TEST_RECEIVE_TIMEOUT);
+
+	return fd;
+
+}
+
+static void files_test_request (
+	const char *method, const char *path, const char *headers, FilesTestResponse *response
+) {
+
+	char request[FILES_TEST_REQUEST_SIZE] = { 0 };
+	const int length = snprintf (
+		request, FILES_TEST_REQUEST_SIZE, "%s %s HTTP/1.1\r\nHost: localhost\r\n%s\r\n", method, path, headers
+	);
+
+	const int fd = files_test_connect ();
+	test_check (send (fd, request, (size_t) length, MSG_NOSIGNAL) == (ssize_t) length, "send () failed");
+
+	(void) memset (response, 0, sizeof (FilesTestResponse));
+
+	// until the cerver closes the connection
+	size_t received = 0;
+	ssize_t rc = 0;
+	while ((rc = recv (fd, response->content + received, FILES_TEST_RESPONSE_SIZE - 1 - received, 0)) > 0) {
+		received += (size_t) rc;
+	}
+
+	(void) close (fd);
+
+	const char *end = strstr (response->content, "\r\n\r\n");
+	test_check (end != NULL, "the response has no header");
+	response->body = end + 4;
+	response->body_length = received - (size_t) (response->body - response->content);
+
+}
+
+// returns false without the header, its value is only written when it is found
+static bool files_test_header (const FilesTestResponse *response, const char *name, char *value) {
+
+	char line[FILES_TEST_VALUE_SIZE] = { 0 };
+	(void) snprintf (line, FILES_TEST_VALUE_SIZE, "\r\n%s: ", name);
+
+	const char *start = strstr (response->content, line);
+	const bool found = start && (start < response->body);
+	if (found) {
+		start += strlen (line);
+		(void) snprintf (value, FILES_TEST_VALUE_SIZE, "%.*s", (int) strcspn (start, "\r"), start);
+	}
+
+	return found;
+
+}
+
+static void files_test_check_header (
+	const FilesTestResponse *response, const char *name, const char *expected
+) {
+
+	char value[FILES_TEST_VALUE_SIZE] = { 0 };
+	const bool found = files_test_header (response, name, value);
+
+	if ((found != (expected != NULL)) || (expected && strcmp (value, expected))) {
+		(void) fprintf (stderr, "%s: expected %s in:\n%s\n", name, expected ? expected : "none", response->content);
+	}
+
+	test_check_unsigned_eq (found, expected != NULL, NULL);
+	if (expected) test_check_str_eq (value, expected, NULL);
+
+}
+
+static void files_test_check (
+	const FilesTestResponse *response, const unsigned int status, const char *body
+) {
+
+	unsigned int current = 0;
+	(void) sscanf (response->content, "HTTP/1.1 %u", &current);
+	if (current != status) (void) fprintf (stderr, "%s\n", response->content);
+	test_check_unsigned_eq (current, status, NULL);
+
+	test_check_unsigned_eq (response->body_length, strlen (body), NULL);
+	test_check_str_eq (response->body, body, NULL);
+
+}
+
+#pragma endregion
+
+#pragma region ranges
+
+typedef struct FilesTestRange {
+
+	const char *path;
+	const char *range;
+
+	unsigned int status;
+	const char *content_range;
+	const char *body;
+
+} FilesTestRange;
+
+static const FilesTestRange files_test_ranges[] = {
+	{ "/file.txt", "bytes=0-4", 206, "bytes 0-4/20", "01234" },
+	{ "/file.txt", "bytes=5-5", 206, "bytes 5-5/20", "5" },
+	{ "/file.txt", "bytes=15-", 206, "bytes 15-19/20", "fghij" },
+	{ "/file.txt", "bytes=0-", 206, "bytes 0-19/20", "0123456789abcdefghij" },
+	{ "/file.txt", "bytes=-3", 206, "bytes 17-19/20", "hij" },
+	{ "/file.txt", "bytes=-100", 206, "bytes 0-19/20", "0123456789abcdefghij" },
+	{ "/file.txt", "bytes=18-100", 206, "bytes 18-19/20", "ij" },
+	{ "/file.txt", "bytes=18-99999999999999999999999999", 206, "bytes 18-19/20", "ij" },
+	{ "/file.txt", "BYTES=0-0", 206, "bytes 0-0/20", "0" },
+
+	{ "/file.txt", "bytes=20-", 416, "bytes */20", "" },
+	{ "/file.txt", "bytes=20-30", 416, "bytes */20", "" },
+	{ "/file.txt", "bytes=-0", 416, "bytes */20", "" },
+	{ "/file.txt", "bytes=99999999999999999999999999-", 416, "bytes */20", "" },
+	{ "/empty.txt", "bytes=0-", 416, "bytes */0", "" },
+	{ "/empty.txt", "bytes=-5", 200, NULL, "" },
+
+	// what is not valid, or has more than one range, is ignored
+	{ "/file.txt", "bytes=5-4", 200, NULL, "0123456789abcdefghij" },
+	{ "/file.txt", "bytes=0-1,3-4", 200, NULL, "0123456789abcdefghij" },
+	{ "/file.txt", "bytes=-", 200, NULL, "0123456789abcdefghij" },
+	{ "/file.txt", "bytes=", 200, NULL, "0123456789abcdefghij" },
+	{ "/file.txt", "bytes=1", 200, NULL, "0123456789abcdefghij" },
+	{ "/file.txt", "bytes=a-b", 200, NULL, "0123456789abcdefghij" },
+	{ "/file.txt", "bytes=+1-2", 200, NULL, "0123456789abcdefghij" },
+	{ "/file.txt", "bytes=1 - 2", 200, NULL, "0123456789abcdefghij" },
+	{ "/file.txt", "bytes=--2", 200, NULL, "0123456789abcdefghij" },
+	{ "/file.txt", "lines=0-4", 200, NULL, "0123456789abcdefghij" },
+	{ "/file.txt", "0-4", 200, NULL, "0123456789abcdefghij" }
+};
+
+static void test_files_ranges (void) {
+
+	FilesTestResponse response;
+	char header[FILES_TEST_VALUE_SIZE] = { 0 };
+	char length[FILES_TEST_VALUE_SIZE] = { 0 };
+
+	for (size_t i = 0; i < (sizeof (files_test_ranges) / sizeof (FilesTestRange)); i++) {
+		const FilesTestRange *test = &files_test_ranges[i];
+
+		(void) snprintf (header, FILES_TEST_VALUE_SIZE, "Range: %s\r\n", test->range);
+		files_test_request ("GET", test->path, header, &response);
+		files_test_check (&response, test->status, test->body);
+		files_test_check_header (&response, "Content-Range", test->content_range);
+
+		(void) snprintf (length, FILES_TEST_VALUE_SIZE, "%zu", strlen (test->body));
+		files_test_check_header (&response, "Content-Length", length);
+		if (test->status != 416) files_test_check_header (&response, "Accept-Ranges", "bytes");
+	}
+
+	// the range is only of a GET
+	files_test_request ("HEAD", "/file.txt", "Range: bytes=0-4\r\n", &response);
+	files_test_check (&response, 200, "");
+	files_test_check_header (&response, "Content-Length", "20");
+	files_test_check_header (&response, "Accept-Ranges", "bytes");
+
+	files_test_request ("GET", "/file.txt", "", &response);
+	files_test_check (&response, 200, files_test_content);
+	files_test_check_header (&response, "Accept-Ranges", "bytes");
+
+	// a file of a handler has them with a 200, and not with another status
+	files_test_request ("GET", "/api/send", "Range: bytes=0-4\r\n", &response);
+	files_test_check (&response, 206, "01234");
+	files_test_request ("GET", "/api/created", "Range: bytes=0-4\r\n", &response);
+	files_test_check (&response, 201, files_test_content);
+	files_test_check_header (&response, "Accept-Ranges", NULL);
+
+}
+
+// a download is only resumed with the same file
+static void test_files_if_range (void) {
+
+	FilesTestResponse response;
+	char etag[FILES_TEST_VALUE_SIZE] = { 0 };
+	char other[FILES_TEST_VALUE_SIZE] = { 0 };
+	char header[FILES_TEST_VALUE_SIZE * 4] = { 0 };
+
+	files_test_request ("GET", "/file.txt", "", &response);
+	test_check (files_test_header (&response, "ETag", etag), "the file has no entity tag");
+	test_check (etag[0] == '"', "the entity tag of an old file must be strong");
+
+	(void) snprintf (header, sizeof (header), "Range: bytes=10-\r\nIf-Range: %s\r\n", etag);
+	files_test_request ("GET", "/file.txt", header, &response);
+	files_test_check (&response, 206, "abcdefghij");
+	files_test_check_header (&response, "ETag", etag);
+
+	(void) snprintf (header, sizeof (header), "Range: bytes=10-\r\nIf-Range: W/%s\r\n", etag);
+	files_test_request ("GET", "/file.txt", header, &response);
+	files_test_check (&response, 200, files_test_content);
+
+	files_test_request (
+		"GET", "/file.txt", "Range: bytes=10-\r\nIf-Range: Sun, 09 Sep 2001 01:46:40 GMT\r\n", &response
+	);
+	files_test_check (&response, 200, files_test_content);
+
+	// an old If-Range also ignores a range that the file does not have
+	files_test_request ("GET", "/file.txt", "Range: bytes=100-\r\nIf-Range: \"old\"\r\n", &response);
+	files_test_check (&response, 200, files_test_content);
+
+	// a condition that is not checked can not get a part of a file that changed
+	files_test_request ("GET", "/file.txt", "Range: bytes=10-\r\nIf-Match: \"old\"\r\n", &response);
+	files_test_check (&response, 200, files_test_content);
+
+	files_test_request (
+		"GET", "/file.txt", "Range: bytes=10-\r\nif-unmodified-since: Mon, 01 Jan 1990 00:00:00 GMT\r\n", &response
+	);
+	files_test_check (&response, 200, files_test_content);
+
+	// If-None-Match is checked before the range
+	(void) snprintf (header, sizeof (header), "Range: bytes=100-\r\nIf-None-Match: %s\r\n", etag);
+	files_test_request ("GET", "/file.txt", header, &response);
+	files_test_check (&response, 304, "");
+	files_test_check_header (&response, "Content-Range", NULL);
+
+	// the file changes in the same second, with the same size
+	files_test_write (FILES_TEST_PLAIN "/file.txt", "ABCDEFGHIJ0123456789", FILES_TEST_TIME, 1);
+	(void) snprintf (header, sizeof (header), "Range: bytes=10-\r\nIf-Range: %s\r\nIf-None-Match: %s\r\n", etag, etag);
+	files_test_request ("GET", "/file.txt", header, &response);
+	files_test_check (&response, 200, "ABCDEFGHIJ0123456789");
+	test_check (files_test_header (&response, "ETag", other), "the file has no entity tag");
+	test_check (strcmp (etag, other), "a file that changed must have another entity tag");
+
+	files_test_write (FILES_TEST_PLAIN "/file.txt", files_test_content, FILES_TEST_TIME, 0);
+
+}
+
+// a file that just changed can change again without another time: a client can not resume it, but can keep it
+static void test_files_recent (void) {
+
+	FilesTestResponse response;
+	char etag[FILES_TEST_VALUE_SIZE] = { 0 };
+	char header[FILES_TEST_VALUE_SIZE * 4] = { 0 };
+
+	// a time in the future is also recent, and does not depend on how long the test takes
+	const time_t future = time (NULL) + 3600;
+	files_test_write (FILES_TEST_PLAIN "/file.txt", files_test_content, future, 0);
+
+	files_test_request ("GET", "/file.txt", "", &response);
+	test_check (files_test_header (&response, "ETag", etag), "the file has no entity tag");
+	test_check (!strncmp (etag, "W/\"", 3), "the entity tag of a recent file must be weak");
+
+	(void) snprintf (header, sizeof (header), "Range: bytes=10-\r\nIf-Range: %s\r\n", etag);
+	files_test_request ("GET", "/file.txt", header, &response);
+	files_test_check (&response, 200, files_test_content);
+
+	(void) snprintf (header, sizeof (header), "If-None-Match: %s\r\n", etag);
+	files_test_request ("GET", "/file.txt", header, &response);
+	files_test_check (&response, 304, "");
+
+	files_test_write (FILES_TEST_PLAIN "/file.txt", files_test_content, FILES_TEST_TIME, 0);
+
+}
+
+#pragma endregion
+
+#pragma region cache
+
+static void test_files_cache_control (void) {
+
+	FilesTestResponse response;
+	char etag[FILES_TEST_VALUE_SIZE] = { 0 };
+	char header[FILES_TEST_VALUE_SIZE * 4] = { 0 };
+
+	files_test_request ("GET", "/page.html", "", &response);
+	files_test_check (&response, 200, files_test_content);
+	files_test_check_header (&response, "Cache-Control", FILES_TEST_CACHE_CONTROL);
+	test_check (files_test_header (&response, "ETag", etag), "the file has no entity tag");
+
+	files_test_request ("GET", "/page.html", "Range: bytes=0-4\r\n", &response);
+	files_test_check (&response, 206, "01234");
+	files_test_check_header (&response, "Cache-Control", FILES_TEST_CACHE_CONTROL);
+
+	(void) snprintf (header, sizeof (header), "If-None-Match: %s\r\n", etag);
+	files_test_request ("GET", "/page.html", header, &response);
+	files_test_check (&response, 304, "");
+	files_test_check_header (&response, "Cache-Control", FILES_TEST_CACHE_CONTROL);
+	files_test_check_header (&response, "Vary", "Accept-Encoding");
+
+	// an error is never kept by a cache
+	files_test_request ("GET", "/page.html", "Range: bytes=100-\r\n", &response);
+	files_test_check (&response, 416, "");
+	files_test_check_header (&response, "Cache-Control", NULL);
+
+	files_test_request ("GET", "/missing.html", "", &response);
+	files_test_check_header (&response, "Cache-Control", NULL);
+
+	// the other static path has nothing of this
+	files_test_request ("GET", "/file.txt", "Accept-Encoding: gzip\r\n", &response);
+	files_test_check (&response, 200, files_test_content);
+	files_test_check_header (&response, "Cache-Control", NULL);
+	files_test_check_header (&response, "Vary", NULL);
+	files_test_check_header (&response, "Content-Encoding", NULL);
+
+}
+
+static void test_files_precompressed (void) {
+
+	FilesTestResponse response;
+	char original[FILES_TEST_VALUE_SIZE] = { 0 };
+	char compressed[FILES_TEST_VALUE_SIZE] = { 0 };
+	char type[FILES_TEST_VALUE_SIZE] = { 0 };
+
+	files_test_request ("GET", "/page.html", "", &response);
+	files_test_check (&response, 200, files_test_content);
+	files_test_check_header (&response, "Content-Encoding", NULL);
+	files_test_check_header (&response, "Vary", "Accept-Encoding");
+	(void) files_test_header (&response, "ETag", original);
+	(void) files_test_header (&response, "Content-Type", type);
+
+	files_test_request ("GET", "/page.html", "Accept-Encoding: br, gzip\r\n", &response);
+	files_test_check (&response, 200, files_test_compressed);
+	files_test_check_header (&response, "Content-Encoding", "gzip");
+	files_test_check_header (&response, "Content-Type", type);
+	files_test_check_header (&response, "Vary", "Accept-Encoding");
+	files_test_check_header (&response, "Cache-Control", FILES_TEST_CACHE_CONTROL);
+	(void) files_test_header (&response, "ETag", compressed);
+	test_check (strcmp (original, compressed), "both files must have their own entity tag");
+
+	files_test_request ("HEAD", "/page.html", "Accept-Encoding: gzip\r\n", &response);
+	files_test_check (&response, 200, "");
+	files_test_check_header (&response, "Content-Encoding", "gzip");
+	files_test_check_header (&response, "Content-Length", "10");
+
+	// the range is the one of the compressed file
+	files_test_request ("GET", "/page.html", "Accept-Encoding: gzip\r\nRange: bytes=-3\r\n", &response);
+	files_test_check (&response, 206, "sed");
+	files_test_check_header (&response, "Content-Range", "bytes 7-9/10");
+
+	files_test_request ("GET", "/page.html", "Accept-Encoding: gzip;q=0\r\n", &response);
+	files_test_check (&response, 200, files_test_content);
+
+	// absent, older, of a route, a link to the outside and a link to a hidden file
+	static const char *const originals[] = { "/alone.html", "/old.html", "/route.html", "/linked.html", "/hidden.html" };
+	for (size_t i = 0; i < (sizeof (originals) / sizeof (const char *)); i++) {
+		files_test_request ("GET", originals[i], "Accept-Encoding: gzip\r\n", &response);
+		files_test_check (&response, 200, files_test_content);
+		files_test_check_header (&response, "Content-Encoding", NULL);
+		files_test_check_header (&response, "Vary", "Accept-Encoding");
+	}
+
+	// a compressed file that the cerver can not read, root can read all of them
+	const uid_t user = geteuid ();
+	test_check_int_eq (chmod (FILES_TEST_CACHED "/page.html.gz", 0), 0, NULL);
+	if (!user) test_check_int_eq (seteuid (FILES_TEST_USER), 0, NULL);
+	files_test_request ("GET", "/page.html", "Accept-Encoding: gzip\r\n", &response);
+	if (!user) test_check_int_eq (seteuid (user), 0, NULL);
+	test_check_int_eq (chmod (FILES_TEST_CACHED "/page.html.gz", 0644), 0, NULL);
+	files_test_check (&response, 200, files_test_content);
+	files_test_check_header (&response, "Content-Encoding", NULL);
+	files_test_check_header (&response, "Vary", "Accept-Encoding");
+	files_test_check_header (&response, "ETag", original);
+
+	files_test_request ("GET", "/orphan.html", "Accept-Encoding: gzip\r\n", &response);
+	test_check (!strncmp (response.content, "HTTP/1.1 404", 12), "a file without its original must not be found");
+
+	// a compressed file can also be requested by its name
+	files_test_request ("GET", "/page.html.gz", "", &response);
+	files_test_check (&response, 200, files_test_compressed);
+	files_test_check_header (&response, "Content-Encoding", NULL);
+
+}
+
+static void test_files_settings (void) {
+
+	Cerver *cerver = cerver_create_web ("files-test", FILES_TEST_PORT, CERVER_DEFAULT_CONNECTION_QUEUE);
+	test_check_ptr (cerver);
+
+	HttpStaticPath *path = http_cerver_static_path_add ((HttpCerver *) cerver->cerver_data, FILES_TEST_PLAIN);
+	test_check_ptr (path);
+	test_check_null_ptr (path->cache_control);
+	test_check_unsigned_eq (path->precompressed, false, NULL);
+
+	test_check_unsigned_eq (http_static_path_set_cache_control (NULL, "no-store"), 1, NULL);
+	test_check_unsigned_eq (http_static_path_set_cache_control (path, "no-store"), 0, NULL);
+	test_check_unsigned_eq (http_static_path_set_cache_control (path, ""), 1, NULL);
+	test_check_unsigned_eq (http_static_path_set_cache_control (path, "a\r\nSet-Cookie: b"), 1, NULL);
+
+	char value[HTTP_STATIC_PATH_CACHE_CONTROL_SIZE + 1] = { 0 };
+	(void) memset (value, 'a', HTTP_STATIC_PATH_CACHE_CONTROL_SIZE);
+	test_check_unsigned_eq (http_static_path_set_cache_control (path, value), 1, NULL);
+	test_check_str_eq (path->cache_control->str, "no-store", NULL);
+	value[HTTP_STATIC_PATH_CACHE_CONTROL_SIZE - 1] = '\0';
+	test_check_unsigned_eq (http_static_path_set_cache_control (path, value), 0, NULL);
+
+	test_check_unsigned_eq (http_static_path_set_cache_control (path, "no-cache"), 0, NULL);
+	test_check_str_eq (path->cache_control->str, "no-cache", NULL);
+	test_check_unsigned_eq (http_static_path_set_cache_control (path, NULL), 0, NULL);
+	test_check_null_ptr (path->cache_control);
+
+	http_static_path_set_precompressed (NULL, true);
+	http_static_path_set_precompressed (path, true);
+	test_check_unsigned_eq (path->precompressed, true, NULL);
+
+	(void) cerver_teardown (cerver);
+
+}
+
+#pragma endregion
+
+void http_tests_files (void) {
+
+	(void) printf ("Testing HTTP files...\n");
+
+	test_files_settings ();
+
+	files_test_create ();
+
+	Cerver *cerver = cerver_create_web ("files-test", FILES_TEST_PORT, CERVER_DEFAULT_CONNECTION_QUEUE);
+	test_check_ptr (cerver);
+
+	cerver_set_handler_type (cerver, CERVER_HANDLER_TYPE_THREADS);
+	cerver_set_reusable_address_flags (cerver, true);
+	cerver_set_thpool_n_threads (cerver, 2);
+
+	HttpCerver *http_cerver = (HttpCerver *) cerver->cerver_data;
+	http_cerver_set_not_found_handler (http_cerver);
+	test_check_ptr (http_cerver_static_path_add (http_cerver, FILES_TEST_PLAIN));
+
+	HttpStaticPath *cached = http_cerver_static_path_add (http_cerver, FILES_TEST_CACHED);
+	test_check_unsigned_eq (http_static_path_set_cache_control (cached, FILES_TEST_CACHE_CONTROL), 0, NULL);
+	http_static_path_set_precompressed (cached, true);
+
+	HttpGroup *root = http_cerver_group_create (http_cerver, "");
+	test_check_ptr (http_group_get (root, "route.html.gz", files_test_route_handler));
+
+	HttpGroup *api = http_cerver_group_create (http_cerver, "api");
+	test_check_ptr (http_group_get (api, "send", files_test_send_handler));
+	test_check_ptr (http_group_get (api, "created", files_test_created_handler));
+
+	pthread_t thread;
+	test_check_int_eq (pthread_create (&thread, NULL, files_test_thread, cerver), 0, NULL);
+
+	test_files_ranges ();
+	test_files_if_range ();
+	test_files_recent ();
+	test_files_cache_control ();
+	test_files_precompressed ();
+
+	test_check_unsigned_eq (cerver_shutdown (cerver), 0, NULL);
+
+	struct timespec deadline;
+	(void) clock_gettime (CLOCK_REALTIME, &deadline);
+	deadline.tv_sec += FILES_TEST_JOIN_TIMEOUT;
+	test_check_int_eq (pthread_timedjoin_np (thread, NULL, &deadline), 0, NULL);
+	test_check_unsigned_eq (cerver_teardown (cerver), 0, NULL);
+
+	files_test_delete ();
+
+	(void) printf ("Done!\n");
+
+}
