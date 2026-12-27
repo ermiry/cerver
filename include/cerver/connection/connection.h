@@ -397,6 +397,27 @@ struct _Connection {
 	 */
 	u32 listener;
 
+	/**
+	 * @brief The references: the owner of the connection has one, and every packet that waits for the thread of a
+	 * handler another one. The connection is released with the last one. Only cerver uses it.
+	 * @since 3.0b-32
+	 */
+	unsigned int references;
+
+	/**
+	 * @brief The connection was deleted by its owner, and a packet can still have it: nothing is sent with its send queue.
+	 * Only cerver uses it.
+	 * @since 3.0b-32
+	 */
+	bool ended;
+
+	/**
+	 * @brief The client of the packets that have a reference to the connection, with a reference of its own that is given
+	 * back with the last one of the connection. Only cerver uses it.
+	 * @since 3.0b-32
+	 */
+	struct _Client *held_client;
+
 };
 
 /** @brief A connection, see struct _Connection. */
