@@ -225,6 +225,8 @@
 
 // the body of the response that does not fit in a socket: 2^22 bytes
 #define LOOP_BIG_SIZE						((size_t) 1 << 22)
+#define LOOP_BEHIND_BUFFER					(1 << 12)
+#define LOOP_BEHIND_READ					((size_t) 1 << 18)
 #define LOOP_BIG_LETTERS					26
 #define LOOP_BIG_CHUNK						(1 << 14)
 
@@ -270,6 +272,20 @@ static const char *loop_pool_close_request = {
 static const char *loop_pool_gate_request = { "GET /loop/pool/gate HTTP/1.1\r\nHost: localhost\r\n\r\n" };
 
 static const char *loop_deferred_request = { "GET /loop/deferred HTTP/1.1\r\nHost: localhost\r\n\r\n" };
+static const char *loop_late_stream_request = { "GET /loop/deferred HTTP/1.0\r\n\r\n" };
+static const char *loop_pool_late_stream_request = { "GET /loop/pool/deferred HTTP/1.0\r\n\r\n" };
+static const char *loop_continue_request = {
+	"GET /loop/deferred HTTP/1.1\r\nHost: localhost\r\nContent-Length: 4\r\nExpect: 100-continue\r\n\r\n"
+};
+static const char *loop_pool_continue_request = {
+	"GET /loop/pool/deferred HTTP/1.1\r\nHost: localhost\r\nContent-Length: 4\r\nExpect: 100-continue\r\n\r\n"
+};
+// a response that its client does not read, and a deferred one behind it
+static const char *loop_behind_requests = {
+	"GET /loop/big HTTP/1.1\r\nHost: localhost\r\n\r\nGET /loop/deferred HTTP/1.1\r\nHost: localhost\r\n\r\n"
+};
+static const char *loop_continue_status = { "HTTP/1.1 100 " };
+static const char *loop_continue_body = { "body" };
 static const char *loop_deferred_early_request = { "GET /loop/early HTTP/1.1\r\nHost: localhost\r\n\r\n" };
 static const char *loop_pool_deferred_request = { "GET /loop/pool/deferred HTTP/1.1\r\nHost: localhost\r\n\r\n" };
 static const char *loop_pool_deferred_early_request = { "GET /loop/pool/early HTTP/1.1\r\nHost: localhost\r\n\r\n" };
@@ -440,6 +456,10 @@ static const char *loop_deferred_body = { "deferred" };
 
 static const char *loop_stream_request = { "GET /loop/stream HTTP/1.1\r\nHost: localhost\r\n\r\n" };
 static const char *loop_pool_stream_request = { "GET /loop/pool/stream HTTP/1.1\r\nHost: localhost\r\n\r\n" };
+
+// without chunks: the end of the connection is the end of the body
+static const char *loop_close_stream_request = { "GET /loop/stream HTTP/1.0\r\n\r\n" };
+static const char *loop_pool_close_stream_request = { "GET /loop/pool/stream HTTP/1.0\r\n\r\n" };
 
 // the pieces of a deferred stream, and how each one arrives in a chunked body
 static const char *loop_stream_first = { "first" };
@@ -1475,7 +1495,8 @@ static void loop_routes (CerverHttp *http_cerver) {
 
 	CerverHttpEndpoint *pool_parts_endpoint = cerver_http_group_post (pool, "parts", loop_thread_handler);
 	test_check_ptr (pool_parts_endpoint);
-	cerver_http_endpoint_set_modifier (pool_parts_endpoint, HTTP_ROUTE_MODIFIER_MULTI_PART);
+
+	// its handlers are enough: a route with them takes the multi-part requests without the modifier
 	cerver_http_endpoint_set_part_handlers (pool_parts_endpoint, &loop_part_handlers);
 
 	// a static path whose files need a custom authentication, that defers its verdict
@@ -1801,6 +1822,9 @@ typedef struct LoopClient {
 
 	// its last read ended with its receive timeout, not with the end of the connection
 	bool timed_out;
+
+	// its last read ended with a reset
+	bool reset;
 
 } LoopClient;
 
@@ -4410,7 +4434,10 @@ static void loop_client_read_end (LoopClient *client) {
 		received = recv (client->fd, client->buffer + client->length, LOOP_BUFFER_SIZE - client->length, 0);
 
 		if (received > 0) client->length += (size_t) received;
-		else if (received < 0) client->timed_out = (errno == EAGAIN) || (errno == EWOULDBLOCK);
+		else if (received < 0) {
+			client->timed_out = (errno == EAGAIN) || (errno == EWOULDBLOCK);
+			client->reset = (errno == ECONNRESET);
+		}
 	}
 
 	// a client that waited until its receive timeout did not see its connection end
@@ -4434,6 +4461,144 @@ static void loop_client_expect_one_status (const LoopClient *client) {
 	}
 
 	test_check_false (another);
+
+}
+
+// a client that waited for a "100 Continue" is answered like any other one: that was not its response
+static void loop_deferred_continued_exchange (const LoopServer *server, const char *request) {
+
+	LoopClient *client = loop_client_connect (server);
+
+	const unsigned int handlers = loop_deferred_handlers ();
+
+	loop_client_send (client, request);
+	test_check_true (loop_client_wait_text (client, loop_header_end));
+	test_check_true (loop_client_has_text (client, loop_continue_status));
+	client->length = 0;
+
+	loop_client_send (client, loop_continue_body);
+
+	CerverHttpContext *context = loop_deferred_take (handlers + 1);
+
+	loop_client_expect_status (client, HTTP_STATUS_SERVICE_UNAVAILABLE);
+	loop_client_expect_end (client);
+
+	test_check_unsigned_eq (cerver_http_context_complete (context), 1, NULL);
+
+	loop_client_close (client);
+
+}
+
+// a stream that starts after its request was answered with a 503 fails, and that answer does not end with a reset
+static void loop_deferred_late_stream_exchange (const LoopServer *server, const char *request) {
+
+	loop_server_wait (server, loop_server_connections, 0);
+
+	LoopClient *client = loop_client_connect (server);
+
+	const unsigned int handlers = loop_deferred_handlers ();
+
+	loop_client_send (client, request);
+
+	CerverHttpContext *context = loop_deferred_take (handlers + 1);
+
+	loop_client_read_end (client);
+	loop_client_expect_one_status (client);
+
+	test_check_unsigned_eq (cerver_http_response_stream_begin (context), 1, NULL);
+	test_check_unsigned_eq (cerver_http_context_complete (context), 1, NULL);
+
+	// the request ended: its connection left its loop
+	loop_server_wait (server, loop_server_connections, 0);
+
+	int error = 0;
+	socklen_t length = sizeof (int);
+	test_check_int_eq (getsockopt (client->fd, SOL_SOCKET, SO_ERROR, &error, &length), 0, NULL);
+	test_check_int_eq (error, 0, request);
+
+	loop_client_close (client);
+
+}
+
+// the bytes that a client reads, until it has the ones that it asks for or its connection ends
+static size_t loop_client_read_bytes (const LoopClient *client, char *bytes, const size_t length) {
+
+	size_t total = 0;
+	ssize_t received = 1;
+	while ((received > 0) && (total < length)) {
+		received = recv (client->fd, bytes + total, length - total, 0);
+
+		if (received > 0) total += (size_t) received;
+	}
+
+	return total;
+
+}
+
+// a request that is given up while the response before it waits for its client: the answer of the loop would be in the
+// middle of that response, so the connection only ends
+static void loop_deferred_behind_exchange (const LoopServer *server) {
+
+	const size_t size = LOOP_BIG_SIZE + LOOP_BUFFER_SIZE;
+	char *bytes = (char *) malloc (size);
+	test_check_ptr (bytes);
+
+	LoopClient *client = loop_client_connect (server);
+
+	const int buffer = LOOP_BEHIND_BUFFER;
+	test_check_int_eq (setsockopt (client->fd, SOL_SOCKET, SO_RCVBUF, &buffer, sizeof (int)), 0, NULL);
+
+	const unsigned int handlers = loop_deferred_handlers ();
+
+	loop_client_send (client, loop_behind_requests);
+
+	CerverHttpContext *context = loop_deferred_take (handlers + 1);
+
+	// the socket of the cerver has place for an answer, and not for the rest of the response
+	size_t total = loop_client_read_bytes (client, bytes, LOOP_BEHIND_READ);
+	test_check_unsigned_eq (total, LOOP_BEHIND_READ, NULL);
+
+	const time_t limit = time (NULL) + (LOOP_WAIT_TIMEOUT * test_time_scale ());
+	while (!cerver_http_context_client_is_gone (context) && (time (NULL) < limit)) loop_pause ();
+	test_check_true (cerver_http_context_client_is_gone (context));
+
+	total += loop_client_read_bytes (client, bytes + total, size - total);
+
+	// the test needs a response that did not leave whole
+	test_check (total < LOOP_BIG_SIZE, "the response before the deferred one left whole");
+
+	const size_t prefix = strlen (loop_status_prefix);
+	test_check_int_eq (memcmp (bytes, loop_status_prefix, prefix), 0, NULL);
+	test_check (
+		!memmem (bytes + prefix, total - prefix, loop_status_prefix, prefix),
+		"an answer was written in the middle of another response"
+	);
+
+	test_check_unsigned_eq (cerver_http_context_complete (context), 1, NULL);
+
+	loop_client_close (client);
+
+	free (bytes);
+
+}
+
+static void test_loop_deferred_timeout_late (void) {
+
+	loop_request_timeout = LOOP_DEFERRED_REQUEST_TIMEOUT;
+
+	LoopServer *server = loop_server_start (true);
+
+	loop_deferred_continued_exchange (server, loop_continue_request);
+	loop_deferred_continued_exchange (server, loop_pool_continue_request);
+
+	loop_deferred_late_stream_exchange (server, loop_late_stream_request);
+	loop_deferred_late_stream_exchange (server, loop_pool_late_stream_request);
+
+	loop_deferred_behind_exchange (server);
+
+	loop_server_stop (server);
+
+	loop_request_timeout = 0;
 
 }
 
@@ -4490,10 +4655,56 @@ static void test_loop_pipeline_file_short (void) {
 
 }
 
+// the request behind it is deferred, and its cerver stops before it is completed: it is not answered either
+static void test_loop_deferred_file_short (void) {
+
+	loop_file_create ();
+
+	loop_drain_timeout = LOOP_ABANDONED_DRAIN_TIMEOUT;
+
+	LoopServer *server = loop_server_start (true);
+
+	LoopClient *client = loop_client_connect (server);
+
+	const unsigned int handlers = loop_deferred_handlers ();
+
+	char pipeline[LOOP_PIPELINE_SIZE];
+	loop_client_send_bytes (
+		client, pipeline, loop_pipeline_write (pipeline, loop_short_request, 1, loop_deferred_request)
+	);
+
+	CerverHttpContext *context = loop_deferred_take (handlers + 1);
+
+	// the response of the file failed
+	const time_t limit = time (NULL) + (LOOP_WAIT_TIMEOUT * test_time_scale ());
+	while (!cerver_http_context_client_is_gone (context) && (time (NULL) < limit)) loop_pause ();
+	test_check_true (cerver_http_context_client_is_gone (context));
+
+	loop_server_shutdown (server);
+
+	pthread_t thread;
+	test_check_int_eq (pthread_create (&thread, NULL, loop_server_end_thread, server), 0, NULL);
+
+	loop_client_read_end (client);
+	loop_client_expect_one_status (client);
+
+	test_check_unsigned_eq (cerver_http_context_complete (context), 1, NULL);
+
+	test_check_int_eq (pthread_join (thread, NULL), 0, NULL);
+
+	loop_client_close (client);
+
+	loop_drain_timeout = 0;
+
+	test_check_int_eq (unlink (loop_file_path), 0, NULL);
+
+}
+
 // a deferred response whose start was written before its handler returned, and that nobody completes before the
 // request timeout: its client has what was written, and then its connection ends, without a 503 after it. What
 // is written of it fails, and the request ends when it is completed, late
-static void loop_started_timeout_exchange (const LoopServer *server, const char *request) {
+// a client whose body ends with the connection finds a reset
+static void loop_started_timeout_exchange (const LoopServer *server, const char *request, const bool chunked) {
 
 	LoopClient *client = loop_client_connect (server);
 
@@ -4504,9 +4715,10 @@ static void loop_started_timeout_exchange (const LoopServer *server, const char 
 	CerverHttpContext *context = loop_deferred_take (handlers + 1);
 
 	test_check_true (loop_client_wait_text (client, loop_header_end));
-	test_check_true (loop_client_has_text (client, loop_stream_chunked));
+	test_check (loop_client_has_text (client, loop_stream_chunked) == chunked, request);
 
 	loop_client_read_end (client);
+	test_check (client->reset == !chunked, request);
 
 	loop_client_expect_one_status (client);
 	test_check_false (loop_client_has_text (client, loop_stream_last_chunk));
@@ -4527,13 +4739,14 @@ static void loop_started_timeout_exchange (const LoopServer *server, const char 
 }
 
 // the request timeout of a deferred response whose start was written, and then the cerver still serves
-static void loop_started_timeout (const char *request) {
+static void loop_started_timeout (const char *request, const char *close_request) {
 
 	loop_request_timeout = LOOP_DEFERRED_REQUEST_TIMEOUT;
 
 	LoopServer *server = loop_server_start (true);
 
-	loop_started_timeout_exchange (server, request);
+	loop_started_timeout_exchange (server, request, true);
+	loop_started_timeout_exchange (server, close_request, false);
 
 	// the cerver still serves
 	LoopClient *client = loop_client_connect (server);
@@ -4549,7 +4762,7 @@ static void loop_started_timeout (const char *request) {
 // the start of the stream was written by its handler in a thread of the pool
 static void test_loop_deferred_started (void) {
 
-	loop_started_timeout (loop_pool_stream_request);
+	loop_started_timeout (loop_pool_stream_request, loop_pool_close_stream_request);
 
 }
 
@@ -4558,7 +4771,7 @@ static void test_loop_deferred_started (void) {
 // (a write of the thread of the loop did not take it while the 3.0b-14 was written)
 static void test_loop_deferred_started_in_loop (void) {
 
-	loop_started_timeout (loop_stream_request);
+	loop_started_timeout (loop_stream_request, loop_close_stream_request);
 
 }
 
@@ -4747,6 +4960,7 @@ void http_tests_loop (void) {
 	test_run (test_loop_pipeline_file);
 	test_run (test_loop_file_short);
 	test_run (test_loop_pipeline_file_short);
+	test_run (test_loop_deferred_file_short);
 	test_run (test_loop_pipeline_closed);
 	test_run (test_loop_pipeline_partial);
 	test_run (test_loop_pipeline_reset);
@@ -4769,6 +4983,7 @@ void http_tests_loop (void) {
 	test_run (test_loop_parts);
 	test_run (test_loop_stream_drained);
 	test_run (test_loop_deferred_timeout);
+	test_run (test_loop_deferred_timeout_late);
 	test_run (test_loop_deferred_stop);
 	test_run (test_loop_deferred_stream);
 	test_run (test_loop_deferred_drained);

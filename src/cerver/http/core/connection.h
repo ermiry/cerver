@@ -1198,6 +1198,16 @@ CERVER_HIDDEN bool http_connection_output_is_stalled (const HttpConnection *conn
 
 /**
  * @internal
+ * @brief An interim response was written: it is not the one of the request, that nobody started to write yet.
+ *
+ * @param[in,out] connection the connection
+ * @since 3.0b-31
+ * @threadsafety The thread that parses the request, before its handler runs.
+ */
+CERVER_HIDDEN void http_connection_interim_sent (HttpConnection *connection);
+
+/**
+ * @internal
  * @brief Takes the parts of a response to be sent by the loop of the connection, without waiting for its socket:
  * their bytes are copied, so they only have to be valid during the call.
  *

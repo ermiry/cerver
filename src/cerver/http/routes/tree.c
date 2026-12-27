@@ -138,6 +138,9 @@ static void http_route_settings_init (HttpRouteSettings *settings) {
 
 	settings->listener = CERVER_LISTENER_MAIN;
 
+	settings->limiter = NULL;
+	settings->limiter_exempt = false;
+
 	http_middlewares_init (&settings->middlewares);
 
 	cerver_http_web_socket_settings_init (&settings->web_socket);
@@ -267,6 +270,10 @@ static void http_route_settings_inherit (
 	}
 
 	if (missing & HTTP_ROUTE_SETTING_LISTENER) resolved->listener = source->listener;
+
+	if (missing & HTTP_ROUTE_SETTING_LIMITER) resolved->limiter = source->limiter;
+
+	if (source->limiter_exempt) resolved->limiter_exempt = true;
 
 	http_route_settings_limits_inherit (resolved, source, missing);
 

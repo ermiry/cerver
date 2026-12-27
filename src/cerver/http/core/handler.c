@@ -43,6 +43,7 @@
 #include "cerver/http/core/http.h"
 #include "cerver/http/core/https.h"
 #include "cerver/http/core/internal.h"
+#include "cerver/http/core/limiters.h"
 #include "cerver/http/core/pairs.h"
 #include "cerver/http/core/public.h"
 #include "cerver/http/core/recycle.h"
@@ -77,7 +78,6 @@
 #include "cerver/utils/utils.h"
 
 static const char *form_urlencoded_value = { "application/x-www-form-urlencoded" };
-static const size_t form_urlencoded_value_len = 33;
 
 static const char *query_separator = { "?" };
 
@@ -230,6 +230,7 @@ static void http_receive_request_init (HttpReceive *http_receive) {
 
 	http_receive->body_size = 0;
 	http_receive->n_parts = 0;
+	http_receive->part_header_size = 0;
 
 	http_receive->buffered_counts = false;
 	http_receive->buffered_start = 0;
@@ -240,10 +241,14 @@ static void http_receive_request_init (HttpReceive *http_receive) {
 	http_receive->authentication_deferred = false;
 	http_receive->authentication_verdict = HTTP_RECEIVE_VERDICT_NONE;
 
+	(void) memset (http_receive->limiters_taken, 0, sizeof (http_receive->limiters_taken));
+
 	http_receive->body_off_loop = false;
 
 	http_receive->stream.state = HTTP_STREAM_STATE_NONE;
 	http_receive->stream.chunked = false;
+	http_receive->stream.until_close = false;
+	http_receive->stream.aborted = false;
 	http_receive->stream_drained = NULL;
 	http_receive->stream_drained_data = NULL;
 
@@ -578,9 +583,19 @@ static void http_receive_uploads_release (HttpReceive *http_receive) {
 
 }
 
+// a request without limiters does not pay for them
+static inline bool http_receive_has_limiter (const HttpReceive *http_receive) {
+
+	return http_receive->http_cerver->limiter
+		|| (http_receive->endpoint && http_receive->endpoint->resolved.limiter);
+
+}
+
 // what a request leaves when it ends: its uploads, the place of its upgrade,
 // the request with its data, the stats of its uploads and the parser of its parts
 static void http_receive_request_end (HttpReceive *http_receive) {
+
+	http_receive_limit_release (http_receive);
 
 	http_receive_uploads_release (http_receive);
 
@@ -856,6 +871,22 @@ void http_receive_response_failed (
 
 }
 
+// its client did not leave: only the response is counted
+void http_receive_response_aborted (HttpReceive *http_receive, const size_t sent) {
+
+	if (!http_receive->response_failed) {
+		http_receive_response_cut (http_receive, sent);
+
+		http_receive->response_failed = true;
+		http_receive->response_error = ECANCELED;
+
+		cerver_log_warning ("cerver_http_response_stream_abort () - the response was cut after %zu bytes", sent);
+
+		if (http_receive->http_cerver) CERVER_STATS_ADD (http_receive->http_cerver->n_failed_responses, 1);
+	}
+
+}
+
 void http_receive_response_bytes (HttpReceive *http_receive, const size_t bytes) {
 
 	if (http_receive->cr->cerver) {
@@ -1104,7 +1135,7 @@ static u8 http_receive_parse_body_values (HttpRequest *request) {
 	const String *content_type = request->headers[HTTP_HEADER_CONTENT_TYPE];
 	if (
 		content_type
-		&& !strncmp (form_urlencoded_value, content_type->str, form_urlencoded_value_len)
+		&& http_content_type_has_mime (content_type->str, form_urlencoded_value)
 	) {
 		request->body_pairs = cerver_http_query_pairs_decoded (request, request->body, &request->n_body_pairs);
 		if (!request->body_pairs) retval = 1;
@@ -1230,6 +1261,9 @@ static void http_receive_handle_select_failed_auth (
 	(void) http_receive_reject (
 		http_receive, bad_auth_error, HTTP_RECEIVE_STATUS_REJECTED
 	);
+
+	// it is rejected also when its authentication handler sent the response
+	http_receive->receive_status = HTTP_RECEIVE_STATUS_REJECTED;
 
 	CERVER_STATS_ADD (http_receive->http_cerver->n_failed_auth_requests, 1);
 
@@ -1812,6 +1846,8 @@ static ssize_t http_receive_send_continue (HttpReceive *http_receive) {
 	}
 
 	else if (!http_response_send_interim (http_receive, continue_response, continue_response_len)) {
+		http_connection_interim_sent (http_receive->connection);
+
 		sent = (ssize_t) continue_response_len;
 	}
 
@@ -1839,7 +1875,42 @@ static int http_receive_handle_expect_continue (HttpReceive *http_receive) {
 
 }
 
-// prepares the multi-part parser of an authenticated request to a route
+// creates the multi-part parser with the boundary of the request
+// returns 0 on success, 1 if the request was rejected
+static int http_receive_handle_headers_boundary (HttpReceive *http_receive, const String *content_type) {
+
+	int retval = 0;
+
+	http_receive->is_multi_part = true;
+
+	// its files are written while its body is parsed: by a thread of a pool, never by an event loop
+	http_receive->body_off_loop = (http_receive->connection != NULL);
+
+	char boundary[HTTP_MULTI_PART_BOUNDARY_MAX_SIZE] = { 0 };
+	if (!http_mpart_get_boundary (
+		boundary, content_type->str, (unsigned int) content_type->len
+	)) {
+		http_receive->body_handler = http_receive_handle_mpart_body;
+
+		if (http_receive_init_mpart_parser (http_receive, boundary)) {
+			retval = http_receive->responded ? 1 : http_receive_reject (
+				http_receive, server_error, HTTP_RECEIVE_STATUS_UPLOAD_ERROR
+			);
+		}
+	}
+
+	// a multi-part request without a boundary can not be parsed
+	else {
+		retval = http_receive_reject (
+			http_receive, bad_request_error, HTTP_RECEIVE_STATUS_PARSER_ERROR
+		);
+	}
+
+	return retval;
+
+}
+
+// prepares a multi-part request to a route that takes them: any other one rejects it before its body
 // returns 0 on success, 1 if the request was rejected
 static int http_receive_handle_headers_multi_part (HttpReceive *http_receive) {
 
@@ -1847,30 +1918,9 @@ static int http_receive_handle_headers_multi_part (HttpReceive *http_receive) {
 
 	const String *content_type = http_receive->request->headers[HTTP_HEADER_CONTENT_TYPE];
 	if (content_type && is_multipart (content_type->str)) {
-		http_receive->is_multi_part = true;
-
-		// its files are written while its body is parsed: by a thread of a pool, never by an event loop
-		http_receive->body_off_loop = (http_receive->connection != NULL);
-
-		char boundary[HTTP_MULTI_PART_BOUNDARY_MAX_SIZE] = { 0 };
-		if (!http_mpart_get_boundary (
-			boundary, content_type->str, (unsigned int) content_type->len
-		)) {
-			http_receive->body_handler = http_receive_handle_mpart_body;
-
-			if (http_receive_init_mpart_parser (http_receive, boundary)) {
-				retval = http_receive->responded ? 1 : http_receive_reject (
-					http_receive, server_error, HTTP_RECEIVE_STATUS_UPLOAD_ERROR
-				);
-			}
-		}
-
-		// a multi-part request without a boundary can not be parsed
-		else {
-			retval = http_receive_reject (
-				http_receive, bad_request_error, HTTP_RECEIVE_STATUS_PARSER_ERROR
-			);
-		}
+		retval = http_receive_takes_multi_part (http_receive) ?
+			http_receive_handle_headers_boundary (http_receive, content_type) :
+			http_receive_reject (http_receive, unsupported_media_type_error, HTTP_RECEIVE_STATUS_REJECTED);
 	}
 
 	return retval;
@@ -2021,13 +2071,18 @@ static int http_receive_headers_select (HttpReceive *http_receive, const CerverH
 		return http_receive_reject (http_receive, server_error, HTTP_RECEIVE_STATUS_PARSER_ERROR);
 	}
 
+	// before the authentication, so it also slows down the ones that guess a password
+	if (http_receive_has_limiter (http_receive) && http_receive_limit_rate (http_receive)) return 1;
+
 	const HttpEndpoint *endpoint = http_receive->endpoint;
 
 	if (http_receive->tunnel && http_receive_tunnel_rejected (http_receive)) return 1;
 
 	// it does not wait for the body of an authentication that needs it, nor for a thread of a pool
+	// a browser sends no certificate in the preflight of an admin route
 	if (
 		endpoint && http_route_settings_ask_certificate (&endpoint->resolved)
+		&& !cerver_http_admin_is_preflight (http_receive)
 		&& http_receive_certificate_rejected (http_receive)
 	) {
 		return 1;
@@ -2129,7 +2184,12 @@ int http_receive_headers_authorize (HttpReceive *http_receive) {
 
 	http_receive->authorize_pending = false;
 
-	if (endpoint) {
+	// the preflight of an admin route has no credentials: it is not authenticated, and its body is never saved
+	if (cerver_http_admin_is_preflight (http_receive)) {
+		http_receive->body_handler = http_receive_handle_body_discard;
+	}
+
+	else if (endpoint) {
 		// the authentication handler can use the request's endpoint
 		if (
 			!endpoint->resolved.authentication_with_body
@@ -2138,7 +2198,17 @@ int http_receive_headers_authorize (HttpReceive *http_receive) {
 			return http_receive_authorize_stopped (http_receive);
 		}
 
+		// a request that is authenticated with its body has no place until then
+		if (
+			!endpoint->resolved.authentication_with_body
+			&& http_receive_has_limiter (http_receive) && http_receive_limit_concurrent (http_receive)
+		) {
+			return HTTP_RECEIVE_PARSER_STOP;
+		}
+
 		if (http_receive_handle_headers_web_socket (http_receive, parser)) {
+			http_receive_limit_release (http_receive);
+
 			return HTTP_RECEIVE_PARSER_STOP;
 		}
 
@@ -2156,6 +2226,10 @@ int http_receive_headers_authorize (HttpReceive *http_receive) {
 			if (!http_receive_handle_static_authenticate (http_receive, request)) {
 				return http_receive_authorize_stopped (http_receive);
 			}
+		}
+
+		if (http_receive_has_limiter (http_receive) && http_receive_limit_concurrent (http_receive)) {
+			return HTTP_RECEIVE_PARSER_STOP;
 		}
 
 		http_receive->body_handler = http_receive_handle_body_discard;
@@ -2393,8 +2467,41 @@ static bool cerver_http_static_path_resolve (
 
 }
 
+// a segment that starts with a dot is hidden, except ".well-known" as the first one (RFC 8615)
+static bool cerver_http_static_path_has_dot_segment (const char *path) {
+
+	bool is_hidden = false;
+
+	const size_t well_known_len = sizeof (HTTP_STATIC_PATH_WELL_KNOWN) - 1;
+
+	const char *segment = path;
+	if (!strncmp (path, HTTP_STATIC_PATH_WELL_KNOWN, well_known_len) && (path[well_known_len] == '/')) {
+		segment = path + well_known_len;
+	}
+
+	while (segment && !is_hidden) {
+		is_hidden = (segment[0] == '/') && (segment[1] == '.');
+
+		segment = strchr (segment + 1, '/');
+	}
+
+	return is_hidden;
+
+}
+
+// the path of the url and the real one of the file, inside the static path, are not the ones of a hidden file
+static bool cerver_http_static_path_serves (
+	const HttpStaticPath *static_path, const char *url, const char *real_path
+) {
+
+	return static_path->hidden_files || (
+		!cerver_http_static_path_has_dot_segment (url) && !cerver_http_static_path_has_dot_segment (real_path)
+	);
+
+}
+
 // the first static path that has the file of the url, with its real path and its status,
-// only regular files are served, and never the one of a route
+// only regular files are served, and never a hidden one or the one of a route
 // returns NULL if none has it, or if the url has an empty segment, "." or ".."
 static const HttpStaticPath *cerver_http_static_path_find (
 	const HttpReceive *http_receive,
@@ -2413,6 +2520,7 @@ static const HttpStaticPath *cerver_http_static_path_find (
 		(void) memset (filestatus, 0, sizeof (struct stat));
 		if (
 			cerver_http_static_path_resolve (static_path, url, real_filename, &real_static_path_len)
+			&& cerver_http_static_path_serves (static_path, url, real_filename + real_static_path_len)
 			&& !stat (real_filename, filestatus) && S_ISREG (filestatus->st_mode)
 			&& !http_receive_file_is_hidden (http_receive, static_path, real_filename, real_static_path_len, filestatus)
 		) {
@@ -2543,6 +2651,13 @@ static void http_receive_handle_route (HttpReceive *http_receive) {
 		return;
 	}
 
+	if (
+		endpoint->resolved.authentication_with_body
+		&& http_receive_has_limiter (http_receive) && http_receive_limit_concurrent (http_receive)
+	) {
+		return;
+	}
+
 	http_receive_handle_match (http_receive, http_receive->request, endpoint);
 
 }
@@ -2582,6 +2697,8 @@ static void http_receive_handle_options (HttpReceive *http_receive) {
 
 	HttpResponse *response = http_response_create (HTTP_STATUS_NO_CONTENT, NULL, 0);
 	if (response) {
+		response->headers.max_length = http_receive->http_cerver->max_response_headers_size;
+
 		(void) http_response_add_header (response, HTTP_HEADER_ALLOW, http_receive_node_allow (http_receive));
 
 		const u8 errors = http_receive_node_cors (http_receive) ?
@@ -2658,6 +2775,8 @@ static void http_receive_handle_redirect (HttpReceive *http_receive) {
 
 	HttpResponse *response = http_response_create (HTTP_STATUS_PERMANENT_REDIRECT, NULL, 0);
 	if (response) {
+		response->headers.max_length = http_receive->http_cerver->max_response_headers_size;
+
 		if (!http_receive_redirect_location (http_receive->request, response)) {
 			(void) http_response_add_content_length_header (response, 0);
 
@@ -2822,8 +2941,10 @@ static void http_receive_dispatch_answered (HttpReceive *http_receive) {
 
 	http_receive_handle_unanswered (http_receive);
 
-	// the client left while its response was sent
-	if (http_receive->response_failed) {
+	http_receive_limit_release (http_receive);
+
+	// the client left while its response was sent; a rejected request is still one
+	if (http_receive->response_failed && (http_receive->receive_status != HTTP_RECEIVE_STATUS_REJECTED)) {
 		http_receive->receive_status = HTTP_RECEIVE_STATUS_RESPONSE_FAILED;
 	}
 

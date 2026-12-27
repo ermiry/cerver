@@ -67,6 +67,7 @@ u8 http_response_stream_begin (
 
 			if (response->header) {
 				receive->stream.chunked = http_stream_is_chunked (receive);
+				receive->stream.until_close = !receive->stream.chunked && !http_stream_is_head (receive);
 				receive->stream.state = HTTP_STREAM_STATE_STARTED;
 
 				retval = http_response_send_message (
@@ -172,6 +173,35 @@ u8 http_response_stream_end (
 
 		// ending a stream twice is not an error
 		else if (receive->stream.state == HTTP_STREAM_STATE_ENDED) {
+			retval = 0;
+		}
+	}
+
+	return retval;
+
+}
+
+// the loop of the connection counts the response as a failed one and cuts it, when what was written of it was sent
+u8 http_response_stream_abort (
+	const HttpReceive *http_receive
+) {
+
+	u8 retval = 1;
+
+	HttpReceive *receive = (HttpReceive *) http_receive;
+	if (receive) {
+		if (receive->stream.state == HTTP_STREAM_STATE_STARTED) {
+			if (!http_stream_is_head (receive)) {
+				receive->stream.state = HTTP_STREAM_STATE_FAILED;
+				receive->stream.aborted = true;
+				receive->keep_alive = false;
+			}
+
+			retval = 0;
+		}
+
+		// aborting a stream twice, or after its client left, is not an error
+		else if (receive->stream.state == HTTP_STREAM_STATE_FAILED) {
 			retval = 0;
 		}
 	}

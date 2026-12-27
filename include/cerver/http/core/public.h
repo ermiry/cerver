@@ -40,7 +40,17 @@ typedef struct HttpStaticPath {
 	/** @brief The method of HTTP_ROUTE_AUTH_TYPE_CUSTOM. */
 	HttpAuthenticationHandler authentication_handler;
 
+	/**
+	 * @brief The hidden files are also served, see cerver_http_static_path_set_hidden_files ().
+	 *
+	 * @since 3.0b-31
+	 */
+	bool hidden_files;
+
 } HttpStaticPath;
+
+/** @brief The only hidden name that is served without cerver_http_static_path_set_hidden_files () (RFC 8615). */
+#define HTTP_STATIC_PATH_WELL_KNOWN				"/.well-known"
 
 /**
  * @brief Sets the authentication of the files of a whole static path.
@@ -83,6 +93,26 @@ CERVER_EXPORT void cerver_http_static_path_set_authentication_handler (
 );
 
 /**
+ * @brief Sets whether the hidden files of a static path are served, the default is false.
+ *
+ * A file is hidden when a segment of its path inside the directory starts with a dot, like "/.env" or "/.git/config".
+ * Both the path of the url and the real one of a symbolic link are checked, so a link to a hidden file is also hidden.
+ * "/.well-known" is served as the first segment, but not the hidden files inside it. The request of a hidden file is
+ * answered as one of a file that does not exist.
+ *
+ * @note A volume of a ConfigMap or a Secret of Kubernetes keeps its files in directories that start with "..", so a
+ * static path that is one of these volumes needs this setting.
+ * @note A file that a handler sends, like with cerver_http_response_send_file (), is not checked.
+ *
+ * @param[in,out] static_path the static path, NULL is ignored
+ * @param[in] hidden_files true to serve them
+ * @since 3.0b-31
+ */
+CERVER_EXPORT void cerver_http_static_path_set_hidden_files (
+	HttpStaticPath *static_path, const bool hidden_files
+);
+
+/**
  * @brief Adds a directory whose files are served when they are requested.
  *
  * The routes are first: a file is not served when its path inside the directory, the one of the url or the real one of
@@ -94,7 +124,8 @@ CERVER_EXPORT void cerver_http_static_path_set_authentication_handler (
  * In another listener, only an endpoint without params has its file: a param or a wildcard that the listener of the
  * request does not serve does not hide the files there.
  *
- * A url with an empty segment, "." or ".." is never the one of a file.
+ * A url with an empty segment, "." or ".." is never the one of a file, and a hidden file is only served with
+ * cerver_http_static_path_set_hidden_files ().
  *
  * @note A file can have more names than the ones that are compared, like a hard link or its path inside another static
  * path that also has it: to protect it with all of them, set the authentication in every static path that has it

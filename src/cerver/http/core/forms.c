@@ -1,4 +1,3 @@
-#include <ctype.h>
 #include <errno.h>
 #include <inttypes.h>
 #include <limits.h>
@@ -68,6 +67,9 @@
 #include "cerver/utils/utils.h"
 
 static Pool *multi_parts_pool = NULL;
+
+// the spaces that can be around the name and the value of a param
+static const char http_mpart_spaces[] = { " \t" };
 
 static const char *multi_part_header_value = { "multipart/form-data" };
 static const size_t multi_part_header_value_len = 19;
@@ -158,27 +160,84 @@ static u8 http_mpart_attribute_add (DoubleList *attributes, const char *name, co
 
 }
 
+// a quoted-string value (RFC 7578, RFC 2183): it ends at the quote that is not escaped, the escapes of a quote and of
+// a backslash are removed in place, and a ';' or a '=' inside it does not separate the params
+// any other backslash is kept: browsers send the ones of a filename without an escape
+// returns where the next param starts
+static char *http_mpart_attribute_quoted (char *start, char **value) {
+
+	char *read = start + 1;
+	char *write = read;
+	*value = write;
+
+	while (*read && (*read != '"')) {
+		if ((read[0] == '\\') && ((read[1] == '"') || (read[1] == '\\'))) read++;
+		*write++ = *read++;
+	}
+
+	if (*read == '"') read++;
+	*write = '\0';
+
+	// what follows the closing quote until the next param is ignored
+	read += strcspn (read, ";");
+
+	return (*read == ';') ? (read + 1) : read;
+
+}
+
+// a token value, until the next ';'
+// returns where the next param starts
+static char *http_mpart_attribute_token (char *start, char **value) {
+
+	char *end = start + strcspn (start, ";");
+	const bool separator = (*end == ';');
+	*end = '\0';
+
+	*value = c_string_trim (start);
+
+	return separator ? (end + 1) : end;
+
+}
+
+// the param that starts at the cursor, that is moved to where the next one starts
+// returns 0 on success, 1 if the attribute could not be allocated
+static u8 http_mpart_attribute_parse (DoubleList *attributes, char **cursor) {
+
+	char *name = *cursor;
+	char *end = name + strcspn (name, "=;");
+
+	// an attribute without a value ("form-data; name") is ignored
+	if (*end != '=') {
+		*cursor = (*end == ';') ? (end + 1) : end;
+
+		return 0;
+	}
+
+	*end = '\0';
+	end += 1;
+	end += strspn (end, http_mpart_spaces);
+
+	char *value = NULL;
+	*cursor = (*end == '"') ? http_mpart_attribute_quoted (end, &value) : http_mpart_attribute_token (end, &value);
+
+	return http_mpart_attribute_add (attributes, c_string_trim (name), value);
+
+}
+
 // the attributes of a copy of the header, that is changed
 // returns 0 on success, 1 if one of the attributes could not be allocated
 static u8 http_mpart_attributes_parse_copy (DoubleList *attributes, char *header_str) {
 
-	char *pair = NULL, *name = NULL, *value = NULL;
+	u8 errors = 0;
 
-	while (isspace ((unsigned char) *header_str)) header_str++;
+	char *cursor = header_str;
+	while (*cursor && !errors) {
+		cursor += strspn (cursor, http_mpart_spaces);
 
-	while ((pair = strsep (&header_str, ";")) && pair != NULL) {
-		name = strsep (&pair, "=");
-		value = strsep (&pair, "=");
-
-		// an attribute without a value ("form-data; name") is ignored
-		if (!value) continue;
-
-		if (http_mpart_attribute_add (
-			attributes, c_string_trim (name), c_string_trim (c_string_strip_quotes (value))
-		)) return 1;
+		if (*cursor) errors = http_mpart_attribute_parse (attributes, &cursor);
 	}
 
-	return 0;
+	return errors;
 
 }
 
@@ -410,6 +469,16 @@ static const CerverHttpPartHandlers *http_receive_mpart_callbacks (const HttpRec
 
 }
 
+bool http_receive_takes_multi_part (const HttpReceive *http_receive) {
+
+	const HttpEndpoint *endpoint = http_receive->endpoint;
+
+	return endpoint && (
+		(endpoint->resolved.modifier == HTTP_ROUTE_MODIFIER_MULTI_PART) || http_receive_mpart_callbacks (http_receive)
+	);
+
+}
+
 // the status of the response of a request that a method of the application rejected: the one that it returned
 // when it is an error, a 400 otherwise
 static CerverHttpStatus http_receive_mpart_rejection (const CerverHttpStatus status) {
@@ -563,6 +632,7 @@ int http_receive_handle_mpart_part_data_begin (
 	HttpRequest *request = http_receive->request;
 
 	http_receive->n_parts += 1;
+	http_receive->part_header_size = 0;
 
 	const unsigned int max_multipart_parts = http_receive_max_multipart_parts (http_receive);
 	if (max_multipart_parts && (http_receive->n_parts > max_multipart_parts)) {
@@ -602,11 +672,26 @@ static inline MultiPartHeader http_receive_handle_mpart_header_field_handle (
 
 }
 
+// the names and the values of all the headers of a part, also the ones that are not kept, have the limit of the ones of
+// a request
+// returns 0 on success, 1 if the request was rejected
+static int http_receive_mpart_header_size_check (HttpReceive *http_receive, const size_t length) {
+
+	http_receive->part_header_size += length;
+
+	return (http_receive->part_header_size > http_receive->http_cerver->max_header_size) ?
+		http_receive_reject (http_receive, header_fields_too_large_error, HTTP_RECEIVE_STATUS_LIMIT) : 0;
+
+}
+
 int http_receive_handle_mpart_header_field (
 	CerverHttpMultipart *parser, const char *at, size_t length
 ) {
 
-	MultiPart *mpart = (((HttpReceive *) parser->data)->request)->current_part;
+	HttpReceive *http_receive = (HttpReceive *) parser->data;
+	MultiPart *mpart = http_receive->request->current_part;
+
+	if (http_receive_mpart_header_size_check (http_receive, length)) return 1;
 
 	#ifdef HTTP_MPART_DEBUG
 	(void) printf ("Header field original: /%.*s/\n", (int) length, at);
@@ -645,9 +730,9 @@ int http_receive_handle_mpart_header_value (
 	HttpReceive *http_receive = (HttpReceive *) parser->data;
 	MultiPart *multi_part = http_receive->request->current_part;
 
-	int retval = 0;
+	int retval = http_receive_mpart_header_size_check (http_receive, length);
 
-	if (multi_part->next_header != MULTI_PART_HEADER_INVALID) {
+	if (!retval && (multi_part->next_header != MULTI_PART_HEADER_INVALID)) {
 		MultiPartHeaderValue *header = &multi_part->headers[multi_part->next_header];
 
 		retval = http_receive_mpart_text_append (
@@ -748,6 +833,29 @@ static const char *http_receive_mpart_saved_name (
 
 }
 
+// the name of a saved file that fits in what the file system takes: a longer one is cut from its end, and it keeps its
+// extension only when it is short. The sanitized names are ASCII, so a cut never splits a character
+static void http_receive_mpart_disk_name (char *disk_name, const char *name) {
+
+	const int name_length = (int) strlen (name);
+
+	const char *dot = strrchr (name, '.');
+	const int extension_length = dot ? (int) (name_length - (dot - name)) : 0;
+
+	const bool fits = (name_length <= HTTP_MULTI_PART_SAVED_NAME_MAX_SIZE);
+	const int kept_extension = (
+		!fits && (extension_length <= HTTP_MULTI_PART_SAVED_EXTENSION_MAX_SIZE)
+	) ? extension_length : 0;
+
+	const int kept_name = fits ? name_length : (HTTP_MULTI_PART_SAVED_NAME_MAX_SIZE - kept_extension);
+
+	(void) snprintf (
+		disk_name, HTTP_MULTI_PART_SAVED_NAME_MAX_SIZE + 1,
+		"%.*s%.*s", kept_name, name, kept_extension, kept_extension ? dot : ""
+	);
+
+}
+
 // the request has a directory for its files: the one of its endpoint, of its groups or of its cerver
 static bool http_receive_mpart_saves_files (const HttpReceive *http_receive) {
 
@@ -771,14 +879,22 @@ static int http_receive_mpart_saved_filename (
 
 	const char *name = http_receive_mpart_saved_name (http_receive, multi_part);
 
+	// the directories of a generated name stay, only its last component is cut
+	const char *slash = strrchr (name, '/');
+	const char *component = slash ? (slash + 1) : name;
+	const int directories_length = (int) (component - name);
+
+	char disk_name[HTTP_MULTI_PART_SAVED_NAME_MAX_SIZE + 1] = { 0 };
+	http_receive_mpart_disk_name (disk_name, component);
+
 	const int written = (request->dirname_len > 0) ?
 		snprintf (
 			multi_part->saved_filename, HTTP_MULTI_PART_SAVED_FILENAME_SIZE,
-			"%s/%s/%s", uploads_path, request->dirname, name
+			"%s/%s/%.*s%s", uploads_path, request->dirname, directories_length, name, disk_name
 		) :
 		snprintf (
 			multi_part->saved_filename, HTTP_MULTI_PART_SAVED_FILENAME_SIZE,
-			"%s/%s", uploads_path, name
+			"%s/%.*s%s", uploads_path, directories_length, name, disk_name
 		);
 
 	const bool fits = (written > 0) && (written < HTTP_MULTI_PART_SAVED_FILENAME_SIZE);
@@ -815,10 +931,11 @@ int http_receive_handle_mpart_headers_completed (CerverHttpMultipart *parser) {
 			if (!multi_part->params) return http_receive_mpart_no_memory (http_receive);
 
 			multi_part->name = key_value_pairs_get_value (multi_part->params, "name");
-			// multi_part->filename = key_value_pairs_get_value (multi_part->params, "filename");
 			const String *original_filename = key_value_pairs_get_value (
 				multi_part->params, "filename"
 			);
+
+			multi_part->original_filename = original_filename;
 
 			if (original_filename) {
 				multi_part->type = MULTI_PART_TYPE_FILE;
@@ -893,9 +1010,11 @@ int http_receive_handle_mpart_data (
 	const CerverHttpPartHandlers *callbacks = http_receive_mpart_callbacks (http_receive);
 	if (callbacks) return http_receive_mpart_streamed_data (http_receive, multi_part, callbacks, at, length);
 
-	return (multi_part->fd != -1) ?
-		http_receive_mpart_file_write (http_receive, multi_part, at, length) :
-		http_receive_mpart_value_append (http_receive, multi_part, at, length);
+	if (multi_part->fd != -1) return http_receive_mpart_file_write (http_receive, multi_part, at, length);
+
+	// a file that is not saved, because its request has no uploads path, is not kept as a value
+	return (multi_part->type == MULTI_PART_TYPE_FILE) ?
+		0 : http_receive_mpart_value_append (http_receive, multi_part, at, length);
 
 }
 

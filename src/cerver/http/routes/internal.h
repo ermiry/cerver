@@ -159,6 +159,12 @@ struct HttpPool;
  * @since 3.0b-25
  */
 #define HTTP_ROUTE_SETTING_PRIORITY					(1 << 24)
+/**
+ * @brief The limiter was set.
+ *
+ * @since 3.0b-31
+ */
+#define HTTP_ROUTE_SETTING_LIMITER					(1 << 25)
 
 /**
  * @brief The public key of the JWT was set.
@@ -410,6 +416,19 @@ struct _HttpRouteSettings {
 	 * @since 3.0b-24
 	 */
 	CerverHttpClientCertificate client_certificate;
+
+	/**
+	 * @brief The limiter of the requests, NULL without one.
+	 *
+	 * @since 3.0b-31
+	 */
+	struct CerverHttpLimiter *limiter;
+	/**
+	 * @brief The requests have no limits, not even the one of the cerver: the admin routes.
+	 *
+	 * @since 3.0b-31
+	 */
+	bool limiter_exempt;
 
 	/** @brief The middlewares. */
 	HttpMiddlewares middlewares;

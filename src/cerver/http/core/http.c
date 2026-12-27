@@ -39,6 +39,7 @@
 #include "cerver/http/core/http.h"
 #include "cerver/http/core/https.h"
 #include "cerver/http/core/internal.h"
+#include "cerver/http/core/limiters.h"
 #include "cerver/http/core/recycle.h"
 #include "cerver/http/core/settings.h"
 #include "cerver/http/headers/fields.h"
@@ -82,8 +83,11 @@ HttpResponse *server_error = NULL;
 HttpResponse *catch_all = NULL;
 
 HttpResponse *payload_too_large_error = NULL;
+HttpResponse *unsupported_media_type_error = NULL;
 HttpResponse *uri_too_long_error = NULL;
 HttpResponse *header_fields_too_large_error = NULL;
+HttpResponse *too_many_requests_error = NULL;
+HttpResponse *service_unavailable_error = NULL;
 HttpResponse *request_timeout_error = NULL;
 HttpResponse *method_not_allowed_error = NULL;
 HttpResponse *not_implemented_error = NULL;
@@ -118,6 +122,11 @@ HttpCerver *cerver_http_new (void) {
 		http_cerver->cerver = NULL;
 
 		http_cerver->static_paths = NULL;
+
+		http_cerver->limiters = NULL;
+		http_cerver->limiter = NULL;
+
+		http_cerver->health = NULL;
 
 		http_cerver->tree = NULL;
 
@@ -199,6 +208,7 @@ HttpCerver *cerver_http_new (void) {
 		http_cerver->max_body_size = CERVER_HTTP_DEFAULT_MAX_BODY_SIZE;
 		http_cerver->max_url_size = CERVER_HTTP_DEFAULT_MAX_URL_SIZE;
 		http_cerver->max_header_size = CERVER_HTTP_DEFAULT_MAX_HEADER_SIZE;
+		http_cerver->max_response_headers_size = CERVER_HTTP_DEFAULT_MAX_RESPONSE_HEADERS_SIZE;
 		http_cerver->max_headers = CERVER_HTTP_DEFAULT_MAX_HEADERS;
 		http_cerver->max_multipart_parts = CERVER_HTTP_DEFAULT_MAX_MULTIPART_PARTS;
 		http_cerver->max_file_size = CERVER_HTTP_DEFAULT_MAX_FILE_SIZE;
@@ -228,6 +238,8 @@ HttpCerver *cerver_http_new (void) {
 
 		http_cerver->compression_min_size = HTTP_COMPRESSION_DEFAULT_MIN_SIZE;
 		http_cerver->compression_level = HTTP_COMPRESSION_DEFAULT_LEVEL;
+
+		http_cerver->video_chunk_size = CERVER_HTTP_DEFAULT_VIDEO_CHUNK_SIZE;
 
 		http_cerver->trusted_proxies = CERVER_HTTP_DEFAULT_TRUSTED_PROXIES;
 		http_cerver->n_trusted_proxies = 0;
@@ -315,7 +327,11 @@ void cerver_http_delete (void *cerver_http_ptr) {
 	if (cerver_http_ptr) {
 		HttpCerver *http_cerver = (HttpCerver *) cerver_http_ptr;
 
+		http_health_delete (http_cerver->health);
+
 		dlist_delete (http_cerver->static_paths);
+
+		dlist_delete (http_cerver->limiters);
 
 		http_tree_delete (http_cerver->tree);
 
@@ -387,6 +403,8 @@ HttpCerver *cerver_http_create (Cerver *cerver) {
 		http_cerver->static_paths = dlist_init (
 			cerver_http_static_path_delete, cerver_http_static_path_comparator
 		);
+
+		http_cerver->limiters = dlist_init (http_limiter_delete, NULL);
 
 		http_cerver->tree = http_tree_create (http_cerver);
 
@@ -506,12 +524,24 @@ static unsigned int cerver_http_init_responses (void) {
 		HTTP_STATUS_PAYLOAD_TOO_LARGE, "error", "Payload too large!"
 	);
 
+	unsupported_media_type_error = http_response_create_json_key_value (
+		HTTP_STATUS_UNSUPPORTED_MEDIA_TYPE, "error", "Unsupported media type!"
+	);
+
 	uri_too_long_error = http_response_create_json_key_value (
 		HTTP_STATUS_URI_TOO_LONG, "error", "URI too long!"
 	);
 
 	header_fields_too_large_error = http_response_create_json_key_value (
 		HTTP_STATUS_REQUEST_HEADER_FIELDS_TOO_LARGE, "error", "Request header fields too large!"
+	);
+
+	too_many_requests_error = http_response_create_json_key_value (
+		HTTP_STATUS_TOO_MANY_REQUESTS, "error", "Too many requests!"
+	);
+
+	service_unavailable_error = http_response_create_json_key_value (
+		HTTP_STATUS_SERVICE_UNAVAILABLE, "error", "Service unavailable!"
 	);
 
 	request_timeout_error = http_response_create_json_key_value (
@@ -558,8 +588,10 @@ static unsigned int cerver_http_init_responses (void) {
 		&& bad_auth_error && not_found_error
 		&& server_error
 		&& catch_all
-		&& payload_too_large_error && uri_too_long_error
+		&& payload_too_large_error && unsupported_media_type_error
+		&& uri_too_long_error
 		&& header_fields_too_large_error
+		&& too_many_requests_error && service_unavailable_error
 		&& request_timeout_error
 		&& method_not_allowed_error && not_implemented_error
 		&& http_version_not_supported_error
@@ -735,8 +767,14 @@ static void cerver_http_end_responses (void) {
 
 	http_response_delete (payload_too_large_error);
 	payload_too_large_error = NULL;
+	http_response_delete (unsupported_media_type_error);
+	unsupported_media_type_error = NULL;
 	http_response_delete (uri_too_long_error);
 	uri_too_long_error = NULL;
+	http_response_delete (too_many_requests_error);
+	too_many_requests_error = NULL;
+	http_response_delete (service_unavailable_error);
+	service_unavailable_error = NULL;
 	http_response_delete (header_fields_too_large_error);
 	header_fields_too_large_error = NULL;
 	http_response_delete (request_timeout_error);
@@ -908,6 +946,8 @@ static unsigned int cerver_http_init_internal (
 
 	// the thpool of the cerver was started before, the named pools start here
 	errors |= cerver_http_pools_start (http_cerver);
+
+	errors |= cerver_http_limiters_init (http_cerver);
 
 	cerver_http_init_health (http_cerver);
 

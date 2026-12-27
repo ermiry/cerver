@@ -636,14 +636,28 @@ CERVER_EXPORT CerverHttpView cerver_http_part_value (
 );
 
 /**
- * @brief Returns the name that the client gave to the file of a part.
+ * @brief Returns the name that the client gave to the file of a part, with only the characters that are safe in a file
+ * system.
  *
  * @param[in] part the part
- * @return the filename of its Content-Disposition; no value for a part that is not a file
- * @warning It is what the client sent: it is never used as a path as it is.
+ * @return the sanitized filename of its Content-Disposition; no value for a part that is not a file
+ * @note cerver_http_part_original_filename () returns it as it was sent.
  * @since 3.0b-12 it replaces http_multi_part_get_filename ().
  */
 CERVER_EXPORT CerverHttpView cerver_http_part_filename (
+	const CerverHttpPart *part
+);
+
+/**
+ * @brief Returns the filename of a part as the client sent it, without its quotes nor the escapes of a quote or of a
+ * backslash inside them.
+ *
+ * @param[in] part the part
+ * @return the filename; no value for a part that is not a file or that has an empty one
+ * @warning It is never safe as a path: cerver_http_part_filename () and cerver_http_part_saved_filename () are.
+ * @since 3.0b-31
+ */
+CERVER_EXPORT CerverHttpView cerver_http_part_original_filename (
 	const CerverHttpPart *part
 );
 

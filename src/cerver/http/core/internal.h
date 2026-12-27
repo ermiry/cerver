@@ -489,10 +489,43 @@ CERVER_HIDDEN HttpResponse *catch_all;
 
 /** @internal @brief The 413 response. */
 CERVER_HIDDEN HttpResponse *payload_too_large_error;
+
+/**
+ * @internal
+ * @brief Returns whether an origin is one of the endpoint of a request, of its groups or of the whitelist of its cerver.
+ *
+ * @param[in] http_receive the receive
+ * @param[in] origin the origin
+ * @return true when it is
+ */
+CERVER_HIDDEN bool http_response_origin_is_whitelisted (
+	const struct _HttpReceive *http_receive, const char *origin
+);
+
+/**
+ * @internal
+ * @brief Returns whether a request is the CORS preflight of an admin route from an allowed origin.
+ *
+ * It is answered without authentication, because a browser sends no credentials in it, and its body is not used.
+ *
+ * @param[in] http_receive the receive, with its endpoint and its headers
+ * @return true for a preflight, with the admin CORS headers enabled, from the admin origin or, without it, from one of
+ * the whitelist
+ */
+CERVER_HIDDEN bool cerver_http_admin_is_preflight (const struct _HttpReceive *http_receive);
+
+/** @internal @brief The 415 of a multi-part request to a route that does not take them. */
+CERVER_HIDDEN HttpResponse *unsupported_media_type_error;
 /** @internal @brief The 414 response. */
 CERVER_HIDDEN HttpResponse *uri_too_long_error;
 /** @internal @brief The 431 response. */
 CERVER_HIDDEN HttpResponse *header_fields_too_large_error;
+/** @internal @brief The 429 of a limiter, only used without memory for the one with its Retry-After. */
+CERVER_HIDDEN HttpResponse *too_many_requests_error;
+
+/** @internal @brief The 503 of a limiter, only used without memory for the one with its Retry-After. */
+CERVER_HIDDEN HttpResponse *service_unavailable_error;
+
 /** @internal @brief The 408 response. */
 CERVER_HIDDEN HttpResponse *request_timeout_error;
 /** @internal @brief The 405 response. */
@@ -599,6 +632,46 @@ CERVER_HIDDEN int cerver_http_static_path_comparator (const void *a, const void 
 
 /**
  * @internal
+ * @brief Binds the health listener of a cerver and starts its thread, if it has one.
+ *
+ * @param[in,out] http_cerver the cerver, it can be NULL
+ * @retval 0 it is running or the cerver does not have one
+ * @retval 1 it failed to start
+ */
+CERVER_PRIVATE u8 cerver_http_health_start (HttpCerver *http_cerver);
+
+/**
+ * @internal
+ * @brief Stops the health listener of a cerver, if it is running, and joins its thread.
+ *
+ * @param[in,out] http_cerver the cerver, it can be NULL
+ */
+CERVER_PRIVATE void cerver_http_health_stop (HttpCerver *http_cerver);
+
+/**
+ * @internal
+ * @brief Stops and releases a health listener.
+ *
+ * @param[in] health_ptr the health listener, it can be NULL
+ */
+CERVER_PRIVATE void http_health_delete (void *health_ptr);
+
+/**
+ * @internal
+ * @brief Parses an IPv4 or an IPv6 address; an IPv4 written as an IPv6 is an IPv4, and the zone is ignored.
+ *
+ * @param[in] ip the address, it does not need a '\0'
+ * @param[in] ip_length its length
+ * @param[out] family AF_INET or AF_INET6, it does not change on error
+ * @param[out] address the HTTP_PROXY_ADDRESS_SIZE bytes of the address
+ * @return true if the address is valid
+ */
+CERVER_HIDDEN bool cerver_http_proxy_address_parse (
+	const char *ip, const size_t ip_length, int *family, unsigned char *address
+);
+
+/**
+ * @internal
  * @brief Answers a request that is rejected, once: it sends the response and sets the status of the receive.
  *
  * @param[in,out] http_receive the receive
@@ -684,6 +757,15 @@ CERVER_HIDDEN int http_receive_handle_body (
  * @return true for a multipart form
  */
 CERVER_HIDDEN bool is_multipart (const char *content);
+
+/**
+ * @internal
+ * @brief Returns whether the route of a request takes multi-part requests.
+ *
+ * @param[in] http_receive the receive, with its endpoint
+ * @return true with HTTP_ROUTE_MODIFIER_MULTI_PART or with handlers of its own for the parts
+ */
+CERVER_HIDDEN bool http_receive_takes_multi_part (const struct _HttpReceive *http_receive);
 
 /**
  * @internal

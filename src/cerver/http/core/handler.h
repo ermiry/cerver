@@ -88,6 +88,13 @@ typedef enum HttpReceiveType {
 } HttpReceiveType;
 
 /**
+ * @brief The limiters of a request: the one of its cerver and the one of its endpoint.
+ *
+ * @since 3.0b-31
+ */
+#define HTTP_RECEIVE_LIMITERS					2
+
+/**
  * @brief How a request that matched a path of the routes tree is answered.
  */
 typedef enum HttpReceiveDispatch {
@@ -382,6 +389,8 @@ struct _HttpReceive {
 	size_t body_size;
 	/** @brief The parts of a multipart body, for the limits. */
 	unsigned int n_parts;
+	/** @brief The bytes of the headers of the current part of a multipart body, for the limits. */
+	size_t part_header_size;
 
 	/**
 	 * @brief The request of a stream of HTTP/2 chose how its body is handled: what its arena takes from then on
@@ -558,6 +567,13 @@ struct _HttpReceive {
 	 * @since 3.0b-13
 	 */
 	CerverHttpAuthenticationResponse authentication_response;
+
+	/**
+	 * @brief The limiters where the request has a place, NULL without one.
+	 *
+	 * @since 3.0b-31
+	 */
+	struct CerverHttpLimiter *limiters_taken[HTTP_RECEIVE_LIMITERS];
 
 	/**
 	 * @brief The body of the request of an event loop is saved to the disk (a multipart one): the loop reads its
@@ -883,6 +899,14 @@ CERVER_PRIVATE void http_receive_client_left (
 CERVER_PRIVATE void http_receive_response_failed (
 	const HttpReceive *http_receive, const int error
 );
+
+/**
+ * @brief Records that the handler aborted the response of its request; it is counted once as a failed response.
+ *
+ * @param[in,out] http_receive the receive
+ * @param[in] sent the bytes of the response that were sent
+ */
+CERVER_PRIVATE void http_receive_response_aborted (HttpReceive *http_receive, const size_t sent);
 
 /** @} */
 

@@ -685,6 +685,9 @@ static void cerver_clean (Cerver *cerver) {
 
 		cerver_drain (cerver);
 
+		// it reads the pools, and its port is also closed when the cerver was not drained
+		cerver_http_health_stop (cerver_http_data (cerver));
+
 		if (cerver->drained) {
 			// the lobbies that a request ended while the cerver was drained
 			game_cerver_stop (cerver);

@@ -162,6 +162,7 @@ int main (void) {
 		cerver_http_endpoint_set_authentication_handler (auth_custom, custom_authentication_handler);
 
 		// the handler authenticates with a value of the multi-part body
+		cerver_http_endpoint_set_modifier (auth_custom, HTTP_ROUTE_MODIFIER_MULTI_PART);
 		cerver_http_endpoint_set_authentication_with_body (auth_custom, true);
 
 		if (!cerver_start (auth_cerver)) {

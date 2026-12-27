@@ -709,6 +709,9 @@ static void http_tests_main (void) {
 // the handlers of the event loops run alone to be repeated, for each backend of the loops
 #define LOOP_ONLY_VARIABLE					"LOOP_ONLY"
 
+// the limiters run alone to be repeated, for each backend of the loops
+#define LIMITER_ONLY_VARIABLE				"LIMITER_ONLY"
+
 // the routes of each listener run alone to be repeated, for each backend of the loops
 #define LISTENERS_ONLY_VARIABLE				"LISTENERS_ONLY"
 
@@ -781,6 +784,11 @@ int main (void) {
 		return 0;
 	}
 
+	if (getenv (LIMITER_ONLY_VARIABLE)) {
+		http_tests_limiter ();
+		return 0;
+	}
+
 	if (getenv (LISTENERS_ONLY_VARIABLE)) {
 		http_tests_listeners ();
 		return 0;
@@ -844,6 +852,8 @@ int main (void) {
 
 	// the handlers that run in the event loops, and the pipelines that a loop handles in a row
 	http_tests_loop ();
+
+	http_tests_limiter ();
 
 	http_tests_secure ();
 	http_tests_tls ();

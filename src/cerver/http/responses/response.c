@@ -457,7 +457,7 @@ static u8 http_response_header_format_long (
 
 	u8 retval = 1;
 
-	char *value = (length <= HTTP_HEADERS_BUFFER_MAX) ? (char *) malloc (length + 1) : NULL;
+	char *value = (length <= response->headers.max_length) ? (char *) malloc (length + 1) : NULL;
 	if (value) {
 		(void) vsnprintf (value, length + 1, format, args);
 
@@ -468,8 +468,8 @@ static u8 http_response_header_format_long (
 
 	else {
 		cerver_log_warning (
-			"The %s header was not added, its value has %zu bytes and the headers can have %d",
-			cerver_http_header_to_string (type), length, HTTP_HEADERS_BUFFER_MAX
+			"The %s header was not added, its value has %zu bytes and the headers can have %zu",
+			cerver_http_header_to_string (type), length, response->headers.max_length
 		);
 	}
 
@@ -670,10 +670,6 @@ u8 http_response_add_whitelist_cors_header_from_origin (
 	) : 1;
 
 }
-
-static bool http_response_origin_is_whitelisted (
-	const HttpReceive *http_receive, const char *origin
-);
 
 // checks if the HTTP request's "Origin" header value matches any origin of its endpoint, of its groups or of the
 // whitelist of its cerver, then adds an "Access-Control-Allow-Origin" header to the response
@@ -1581,7 +1577,7 @@ static void http_response_extra_request_id (
 }
 
 // the origins of the endpoint of the request, of one of its groups or the whitelist of the cerver
-static bool http_response_origin_is_whitelisted (
+bool http_response_origin_is_whitelisted (
 	const HttpReceive *http_receive, const char *origin
 ) {
 
@@ -2264,6 +2260,7 @@ static u8 http_response_text_send_stream (
 
 	HttpHeaders fields;
 	http_headers_init (&fields);
+	fields.max_length = HTTP_HEADERS_BUFFER_LIMIT;
 
 	unsigned int status = 0;
 	if (http2_response_text_fields (header, header_length, &status, &fields)) {
@@ -2339,6 +2336,7 @@ static u8 http_response_message_send_stream (
 
 	HttpHeaders compiled;
 	http_headers_init (&compiled);
+	compiled.max_length = HTTP_HEADERS_BUFFER_LIMIT;
 
 	if (message->headers) {
 		http_response_head_field (
@@ -2684,6 +2682,7 @@ static void http_response_message_init (
 	message->compressed = false;
 
 	http_headers_init (&message->extra);
+	message->extra.max_length = HTTP_HEADERS_BUFFER_LIMIT;
 
 }
 
@@ -3428,15 +3427,15 @@ static u8 http_response_handle_video_unsatisfiable (
 
 }
 
-// bytes=N- sends at most HTTP_RESPONSE_VIDEO_CHUNK_SIZE bytes, and never after the last one of the video
-static void http_response_video_range_open (CerverHttpBytesRange *bytes_range) {
+// bytes=N- sends at most the bytes that the cerver has for it, and never after the last one of the video
+static void http_response_video_range_open (CerverHttpBytesRange *bytes_range, const long chunk_size) {
 
 	const long last = bytes_range->file_size - 1;
 
 	// a start after the end of the video is answered with 416, it can be the biggest number
-	const bool cut = (bytes_range->start <= last) && ((last - bytes_range->start) >= HTTP_RESPONSE_VIDEO_CHUNK_SIZE);
+	const bool cut = (bytes_range->start <= last) && ((last - bytes_range->start) >= chunk_size);
 
-	bytes_range->end = cut ? (bytes_range->start + HTTP_RESPONSE_VIDEO_CHUNK_SIZE - 1) : last;
+	bytes_range->end = cut ? (bytes_range->start + chunk_size - 1) : last;
 
 }
 
@@ -3461,12 +3460,12 @@ static void http_response_video_range_suffix (CerverHttpBytesRange *bytes_range)
 }
 
 // the range of the video with its last byte, its size is what is sent
-static void http_response_video_range_resolve (CerverHttpBytesRange *bytes_range) {
+static void http_response_video_range_resolve (CerverHttpBytesRange *bytes_range, const long chunk_size) {
 
 	switch (bytes_range->type) {
 		case HTTP_RANGE_TYPE_EMPTY:
 		case HTTP_RANGE_TYPE_FIRST:
-			http_response_video_range_open (bytes_range);
+			http_response_video_range_open (bytes_range, chunk_size);
 			break;
 
 		case HTTP_RANGE_TYPE_FULL:
@@ -3550,7 +3549,7 @@ u8 http_response_handle_video (
 		}
 
 		http_response_video_range_check (&bytes_range);
-		http_response_video_range_resolve (&bytes_range);
+		http_response_video_range_resolve (&bytes_range, (long) http_receive->http_cerver->video_chunk_size);
 
 		retval = http_response_handle_video_answer (http_receive, filename, video_fd, &bytes_range);
 
@@ -4372,7 +4371,11 @@ static const char *http_response_json_error_key = { "error" };
 // and it goes back when the response is sent or when its request ends, so a request allocates nothing for it
 static HttpResponse *http_response_writer_get (HttpReceive *context) {
 
-	if (!context->writer) context->writer = (HttpResponse *) http_response_new ();
+	if (!context->writer) {
+		context->writer = (HttpResponse *) http_response_new ();
+
+		if (context->writer) context->writer->headers.max_length = context->http_cerver->max_response_headers_size;
+	}
 
 	return context->writer;
 
@@ -4454,6 +4457,26 @@ u8 cerver_http_response_set_header_with_name (
 
 }
 
+// the headers that say where a response ends: a second one of them could make its client find another end
+static const char *const http_response_managed_headers[] = {
+	"Connection", "Content-Length", "Transfer-Encoding"
+};
+
+static const size_t http_response_n_managed_headers = (
+	sizeof (http_response_managed_headers) / sizeof (const char *)
+);
+
+static bool http_response_header_is_managed (const char *name) {
+
+	bool managed = false;
+	for (size_t idx = 0; !managed && (idx < http_response_n_managed_headers); idx++) {
+		managed = !strcasecmp (http_response_managed_headers[idx], name);
+	}
+
+	return managed;
+
+}
+
 u8 cerver_http_response_add_header_with_name (
 	CerverHttpContext *context,
 	const char *name, const char *value
@@ -4461,7 +4484,8 @@ u8 cerver_http_response_add_header_with_name (
 
 	HttpResponse *writer = context ? http_response_writer_get (context) : NULL;
 
-	return writer ? http_response_header_add_with_name (writer, name, value) : 1;
+	return (writer && name && !http_response_header_is_managed (name)) ?
+		http_response_header_add_with_name (writer, name, value) : 1;
 
 }
 
@@ -4786,6 +4810,12 @@ u8 cerver_http_response_stream_write (
 u8 cerver_http_response_stream_end (CerverHttpContext *context) {
 
 	return context ? http_response_stream_end (context) : 1;
+
+}
+
+u8 cerver_http_response_stream_abort (CerverHttpContext *context) {
+
+	return context ? http_response_stream_abort (context) : 1;
 
 }
 

@@ -21,6 +21,9 @@ int main (void) {
 	test_check_ptr (version_from_file);
 	test_check_str_eq (CERVER_VERSION, version_from_file, NULL);
 
+	// the one of the library that is loaded
+	test_check_str_eq (cerver_version_get (), version_from_file, NULL);
+
 	free (version_from_file);
 
 	(void) printf ("\nDone with VERSION tests!\n\n");

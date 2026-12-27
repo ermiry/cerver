@@ -29,6 +29,7 @@
 
 #include "cerver/http/core/access.h"
 #include "cerver/http/core/connection.h"
+#include <cerver/http/core/admin.h>
 #include <cerver/http/core/context.h>
 #include "cerver/http/core/handler.h"
 #include <cerver/http/core/http.h>
@@ -237,7 +238,13 @@ typedef struct TestReceiveObserved {
 	char param[TEST_RECEIVE_VALUE_SIZE];
 
 	unsigned int n_parts;
+	unsigned int files_count;
+	unsigned int values_count;
+	char part_original[TEST_RECEIVE_PATH_SIZE << 1];
 	char part_value[TEST_RECEIVE_VALUE_SIZE];
+	char part_name[TEST_RECEIVE_VALUE_SIZE];
+	char file_value[TEST_RECEIVE_VALUE_SIZE];
+	char part_filename[TEST_RECEIVE_PATH_SIZE << 1];
 
 	unsigned int n_files;
 	TestReceiveFile files[TEST_RECEIVE_FILES_SIZE];
@@ -609,6 +616,16 @@ static void test_receive_observe_file (const CerverHttpPart *part) {
 
 		test_receive_copy_c_string (file->saved_filename, cerver_http_part_saved_filename (part).data);
 
+		const char *filename = cerver_http_part_filename (part).data;
+		(void) snprintf (observed.part_filename, sizeof (observed.part_filename), "%s", filename ? filename : "");
+
+		const CerverHttpView original = cerver_http_part_original_filename (part);
+		(void) snprintf (
+			observed.part_original, sizeof (observed.part_original), "%.*s", (int) original.length, original.data ? original.data : ""
+		);
+
+		test_receive_copy_c_string (observed.file_value, cerver_http_part_value (part).data);
+
 		FILE *saved = fopen (file->saved_filename, "rb");
 		if (saved) {
 			file->size = fread (file->content, 1, TEST_RECEIVE_VALUE_SIZE - 1, saved);
@@ -623,12 +640,17 @@ static void test_receive_upload_handler (CerverHttpContext *context) {
 
 	observed.n_handled += 1;
 
+	observed.files_count = cerver_http_request_files_count (context);
+	observed.values_count = cerver_http_request_values_count (context);
+
 	for (
 		const CerverHttpPart *part = cerver_http_request_part_next (context, NULL);
 		part;
 		part = cerver_http_request_part_next (context, part)
 	) {
 		observed.n_parts += 1;
+
+		test_receive_copy_c_string (observed.part_name, cerver_http_part_name (part).data);
 
 		if (cerver_http_part_is_file (part)) test_receive_observe_file (part);
 		else test_receive_copy_c_string (observed.part_value, cerver_http_part_value (part).data);
@@ -904,6 +926,7 @@ static Cerver *test_receive_cerver_create (void) {
 	cerver_http_endpoint_set_max_file_size (sized, TEST_RECEIVE_ENDPOINT_MAX_FILE);
 
 	HttpEndpoint *private_endpoint = test_receive_test_endpoint (test, "private", test_receive_upload_handler);
+	cerver_http_endpoint_set_modifier (private_endpoint, HTTP_ROUTE_MODIFIER_MULTI_PART);
 	cerver_http_endpoint_set_auth (private_endpoint, HTTP_ROUTE_AUTH_TYPE_CUSTOM);
 	cerver_http_endpoint_set_authentication_handler (private_endpoint, test_receive_authentication_handler);
 
@@ -911,6 +934,7 @@ static Cerver *test_receive_cerver_create (void) {
 	cerver_http_endpoint_set_auth (bearer, HTTP_ROUTE_AUTH_TYPE_BEARER);
 
 	HttpEndpoint *body = test_receive_test_endpoint (test, "body", test_receive_upload_handler);
+	cerver_http_endpoint_set_modifier (body, HTTP_ROUTE_MODIFIER_MULTI_PART);
 	cerver_http_endpoint_set_auth (body, HTTP_ROUTE_AUTH_TYPE_CUSTOM);
 	cerver_http_endpoint_set_authentication_handler (body, test_receive_body_authentication_handler);
 	cerver_http_endpoint_set_authentication_with_body (body, true);
@@ -2307,6 +2331,248 @@ static bool test_receive_saved_as (const unsigned int idx, const char *filename)
 
 }
 
+// the type of a form has no case and it can have parameters
+static void test_receive_form_types (Cerver *cerver) {
+
+	static const char *types[] = {
+		"application/x-www-form-urlencoded; charset=utf-8", "Application/X-WWW-Form-Urlencoded",
+		"APPLICATION/X-WWW-FORM-URLENCODED ;charset=UTF-8"
+	};
+
+	for (size_t idx = 0; idx < (sizeof (types) / sizeof (const char *)); idx++) {
+		test_receive_part_case (cerver, types[idx], "/test/echo", types[idx], "a=1&b=hello%20world", "200");
+		test_receive_check_urlencoded ();
+	}
+
+	// another type that starts with the one of a form
+	test_receive_part_case (
+		cerver, "a type that is not a form", "/test/echo",
+		"application/x-www-form-urlencoded-other", "a=1&b=hello%20world", "200"
+	);
+
+	test_receive_expect (!strcmp (observed.body_value, ""));
+
+}
+
+// a part with that Content-Disposition is given to the handler with those values
+static void test_receive_disposition_case (
+	Cerver *cerver, const char *params, const char *name, const char *filename
+) {
+
+	char body[TEST_RECEIVE_PART_REQUEST_SIZE >> 1];
+	(void) snprintf (
+		body, sizeof (body),
+		"--part\r\nContent-Disposition: form-data; %s\r\n\r\ncontent\r\n--part--\r\n", params
+	);
+
+	test_receive_part_case (cerver, params, "/test/upload", part_type, body, "200");
+
+	test_receive_expect (observed.n_parts == 1);
+	test_receive_expect (!strcmp (observed.part_name, name));
+	test_receive_expect (observed.n_files == (filename ? 1 : 0));
+	test_receive_expect (!filename || !strcmp (observed.part_filename, filename));
+
+}
+
+// the params of a part can be quoted strings (RFC 7578, RFC 2183): a ';' or a '=' inside one does not end it
+static void test_receive_disposition_quoted (Cerver *cerver) {
+
+	test_receive_disposition_case (cerver, "name=\"a;b\"", "a;b", NULL);
+	test_receive_disposition_case (cerver, "name=\"a=b\"", "a=b", NULL);
+	test_receive_disposition_case (cerver, "name=\"'quoted'\"", "'quoted'", NULL);
+	test_receive_disposition_case (cerver, "name=\"say \\\"hi\\\"\"", "say \"hi\"", NULL);
+	test_receive_disposition_case (cerver, "name=\"C:\\docs\\\\a\"", "C:\\docs\\a", NULL);
+	test_receive_disposition_case (cerver, "name=\"\"", "", NULL);
+	test_receive_disposition_case (cerver, "name=token ; other = 1;;", "token", NULL);
+	test_receive_disposition_case (cerver, "name=\"open", "open", NULL);
+
+	// the bytes that a filename can not have are removed after it was read whole
+	test_receive_disposition_case (
+		cerver, "name=\"file\"; filename=\"first;second.txt\"", "file", "firstsecond.txt"
+	);
+
+}
+
+// the filename as the client sent it is kept byte by byte: only the one that is safe in a file system is changed
+static void test_receive_original_filenames (Cerver *cerver) {
+
+	static const char *names[][2] = {
+		{ "analcoh" "\xc3\xb3" "licos final.txt", "analcohlicosfinal.txt" },
+		{ "analcoho" "\xcc\x81" "licos final.txt", "analcoholicosfinal.txt" },
+		{ "C:\\docs\\a.txt", NULL },
+		{ "../../etc/passwd", NULL }
+	};
+
+	for (size_t idx = 0; idx < (sizeof (names) / sizeof (names[0])); idx++) {
+		char body[TEST_RECEIVE_PART_REQUEST_SIZE >> 1];
+		(void) snprintf (
+			body, sizeof (body),
+			"--part\r\nContent-Disposition: form-data; name=\"file\"; filename=\"%s\"\r\n\r\ncontent\r\n--part--\r\n",
+			names[idx][0]
+		);
+
+		test_receive_part_case (cerver, names[idx][0], "/test/upload", part_type, body, "200");
+
+		test_receive_expect (observed.n_files == 1);
+		test_receive_expect (!strcmp (observed.part_original, names[idx][0]));
+		test_receive_expect (!names[idx][1] || !strcmp (observed.part_filename, names[idx][1]));
+		test_receive_expect (!strchr (observed.part_filename, '/'));
+	}
+
+}
+
+#define TEST_RECEIVE_PART_HEADERS_LIMIT		(1 << 9)
+
+// the headers of each part have the limit of the ones of a request, and it starts again in the next part
+static void test_receive_part_headers_limit (Cerver *cerver) {
+
+	HttpCerver *http_cerver = (HttpCerver *) cerver->cerver_data;
+
+	cerver_http_set_max_header_size (http_cerver, TEST_RECEIVE_PART_HEADERS_LIMIT);
+
+	char padding[TEST_RECEIVE_PART_HEADERS_LIMIT + 1];
+	(void) memset (padding, 'p', TEST_RECEIVE_PART_HEADERS_LIMIT);
+
+	static const char *names[] = { "X-Unknown", "Content-Type" };
+
+	// 45 bytes of the Content-Disposition and its value, and the name of the other header
+	static const size_t disposition = sizeof ("Content-Disposition" "form-data; name=\"value\"") - 1;
+
+	for (size_t idx = 0; idx < (sizeof (names) / sizeof (const char *)); idx++) {
+		const int fits = (int) (TEST_RECEIVE_PART_HEADERS_LIMIT - disposition - strlen (names[idx]));
+
+		for (int more = 0; more <= 1; more++) {
+			char body[TEST_RECEIVE_PART_HEADERS_LIMIT << 2];
+			(void) snprintf (
+				body, sizeof (body),
+				"--part\r\nContent-Disposition: form-data; name=\"value\"\r\n%s: %.*s\r\n\r\none\r\n"
+				"--part\r\nContent-Disposition: form-data; name=\"value\"\r\n%s: %.*s\r\n\r\ntwo\r\n--part--\r\n",
+				names[idx], fits, padding, names[idx], fits + more, padding
+			);
+
+			test_receive_part_case (cerver, names[idx], "/test/upload", part_type, body, more ? "431" : "200");
+
+			test_receive_expect (observed.n_handled == (more ? 0 : 1));
+			test_receive_expect (more || (observed.n_parts == 2));
+		}
+	}
+
+	test_receive_limits_reset (http_cerver);
+
+}
+
+#define TEST_RECEIVE_MANY_PARTS				300
+
+// the counts of the values and of the files of a request pass 255
+static void test_receive_many_parts (Cerver *cerver) {
+
+	static const char *parts[] = {
+		"--part\r\nContent-Disposition: form-data; name=\"v\"\r\n\r\n1\r\n",
+		"--part\r\nContent-Disposition: form-data; name=\"f\"; filename=\"a.txt\"\r\n\r\n1\r\n"
+	};
+
+	for (size_t kind = 0; kind < (sizeof (parts) / sizeof (const char *)); kind++) {
+		const size_t part_length = strlen (parts[kind]);
+		const size_t body_length = (part_length * TEST_RECEIVE_MANY_PARTS) + strlen ("--part--\r\n");
+
+		char head[TEST_RECEIVE_PATH_SIZE];
+		const int head_length = snprintf (
+			head, sizeof (head),
+			"POST /test/upload HTTP/1.1\r\nHost: localhost:8080\r\nContent-Type: %s\r\nContent-Length: %zu\r\n\r\n",
+			part_type, body_length
+		);
+
+		char *request = (char *) malloc ((size_t) head_length + body_length + 1);
+		test_check_ptr (request);
+
+		(void) memcpy (request, head, (size_t) head_length);
+		char *end = request + head_length;
+		for (unsigned int idx = 0; idx < TEST_RECEIVE_MANY_PARTS; idx++) {
+			(void) memcpy (end, parts[kind], part_length);
+			end += part_length;
+		}
+		(void) memcpy (end, "--part--\r\n", sizeof ("--part--\r\n"));
+
+		test_receive_whole_case (cerver, "more than 255 parts", request);
+
+		test_receive_expect (test_receive_status_is ("200"));
+		test_receive_expect (observed.values_count == (kind ? 0 : TEST_RECEIVE_MANY_PARTS));
+		test_receive_expect (observed.files_count == (kind ? TEST_RECEIVE_MANY_PARTS : 0));
+
+		free (request);
+	}
+
+	test_receive_expect (test_receive_uploads_count () == 0);
+
+}
+
+#define TEST_RECEIVE_LONG_NAME_SIZE			300
+
+// the filename of a part is whole, and the name of its file is cut to what the file system takes, with its extension
+// when it is a short one
+static void test_receive_long_filenames (Cerver *cerver) {
+
+	HttpCerver *http_cerver = (HttpCerver *) cerver->cerver_data;
+
+	cerver_http_set_uploads_filename_generator (http_cerver, NULL);
+
+	char name[TEST_RECEIVE_LONG_NAME_SIZE + 1];
+	(void) memset (name, 'f', TEST_RECEIVE_LONG_NAME_SIZE);
+	name[TEST_RECEIVE_LONG_NAME_SIZE] = '\0';
+
+	// what goes before and after the long name
+	static const char *names[][2] = { { "", ".txt" }, { "a.", "" }, { "", "" } };
+
+	for (size_t idx = 0; idx < (sizeof (names) / sizeof (names[0])); idx++) {
+		char filename[TEST_RECEIVE_PATH_SIZE];
+		(void) snprintf (filename, sizeof (filename), "%s%s%s", names[idx][0], name, names[idx][1]);
+
+		char params[TEST_RECEIVE_PATH_SIZE << 1];
+		(void) snprintf (params, sizeof (params), "name=\"file\"; filename=\"%s\"", filename);
+
+		test_receive_disposition_case (cerver, params, "file", filename);
+
+		const char *slash = strrchr (observed.files[0].saved_filename, '/');
+		test_receive_expect (slash && (strlen (slash + 1) == HTTP_MULTI_PART_SAVED_NAME_MAX_SIZE));
+		test_receive_expect (!idx == (slash && !strcmp (slash + strlen (slash) - 4, ".txt")));
+		test_receive_expect (!strcmp (observed.files[0].content, "content"));
+		test_receive_expect (test_receive_uploads_count () == 0);
+	}
+
+	cerver_http_set_default_uploads_filename_generator (http_cerver);
+
+}
+
+// a file that has no directory to be saved in is dropped: it is not kept as the value of its part
+static void test_receive_file_not_saved (Cerver *cerver) {
+
+	HttpCerver *http_cerver = (HttpCerver *) cerver->cerver_data;
+
+	http_cerver->uploads_path_len = 0;
+	(void) memset (http_cerver->uploads_path, 0, CERVER_HTTP_UPLOADS_PATH_SIZE);
+
+	test_receive_disposition_case (cerver, "name=\"file\"; filename=\"a.txt\"", "file", "a.txt");
+	test_receive_expect (!strcmp (observed.file_value, ""));
+	test_receive_expect (!strcmp (observed.files[0].saved_filename, ""));
+
+	cerver_http_set_uploads_path (http_cerver, TEST_RECEIVE_UPLOADS_PATH);
+
+}
+
+// a route that does not take multi-part requests rejects one before its body: its files are never saved
+static void test_receive_multi_part_unsupported (Cerver *cerver) {
+
+	static const char *body = {
+		"--part\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.txt\"\r\n\r\ncontent\r\n--part--\r\n"
+	};
+
+	test_receive_part_case (cerver, "a multi-part to a route without them", "/test/echo", part_type, body, "415");
+
+	test_receive_expect (observed.n_handled == 0);
+	test_receive_expect (test_receive_uploads_count () == 0);
+
+}
+
 // an empty filename saves nothing, and every other name is saved inside the uploads path
 static void test_receive_unsafe_filenames (Cerver *cerver) {
 
@@ -2956,6 +3222,178 @@ static void test_receive_static_bearer_authentication (void) {
 	test_receive_expect (strstr (result.response, private_file_content) != NULL);
 
 	(void) cerver_teardown (cerver);
+
+}
+
+#define TEST_RECEIVE_HIDDEN_PATH			TEST_RECEIVE_ROOT_PATH "/hidden"
+
+static const char *hidden_file_content = { "hidden-file-content" };
+
+static const char *hidden_directories[] = {
+	"", "/.git", "/a", "/a/.b", "/a.b", "/.well-known", "/.well-known/.private", "/a/.well-known", "/..data", "/.well-known.d"
+};
+
+typedef struct TestReceiveHiddenFile {
+
+	const char *path;
+	bool is_hidden;
+
+} TestReceiveHiddenFile;
+
+static const TestReceiveHiddenFile hidden_files[] = {
+	{ "/.env", true },
+	{ "/.git/config.txt", true },
+	{ "/a/.b/c.txt", true },
+	{ "/...txt", true },
+	{ "/..data/index.html", true },
+	{ "/.well-known/.x.txt", true },
+	{ "/.well-known/.private/y.txt", true },
+	{ "/.well-known.d/z.txt", true },
+	{ "/a/.well-known/security.txt", true },
+	{ "/.well-known/security.txt", false },
+	{ "/a/c.txt", false },
+	{ "/a.b/c.txt", false },
+	{ "/c..txt", false }
+};
+
+// the names of other files: the target of a link decides, and the name of the link too
+static const char *hidden_links[][3] = {
+	{ "/config.txt", ".env", "hidden" },
+	{ "/index.html", "..data/index.html", "hidden" },
+	{ "/.link.txt", "a/c.txt", "hidden" },
+	{ "/link.txt", "a/c.txt", NULL },
+	{ "/keys.txt", ".well-known/security.txt", NULL }
+};
+
+static const size_t n_hidden_directories = sizeof (hidden_directories) / sizeof (const char *);
+static const size_t n_hidden_files = sizeof (hidden_files) / sizeof (TestReceiveHiddenFile);
+static const size_t n_hidden_links = sizeof (hidden_links) / sizeof (hidden_links[0]);
+
+static void test_receive_hidden_path (const char *name, char *path) {
+
+	(void) snprintf (path, TEST_RECEIVE_PATH_SIZE, "%s%s", TEST_RECEIVE_HIDDEN_PATH, name);
+
+}
+
+static void test_receive_hidden_files_create (void) {
+
+	char path[TEST_RECEIVE_PATH_SIZE] = { 0 };
+
+	for (size_t idx = 0; idx < n_hidden_directories; idx++) {
+		test_receive_hidden_path (hidden_directories[idx], path);
+		(void) mkdir (path, TEST_RECEIVE_DIRECTORY_MODE);
+	}
+
+	for (size_t idx = 0; idx < n_hidden_files; idx++) {
+		test_receive_hidden_path (hidden_files[idx].path, path);
+		test_receive_write_file (path, hidden_file_content);
+	}
+
+	for (size_t idx = 0; idx < n_hidden_links; idx++) {
+		test_receive_hidden_path (hidden_links[idx][0], path);
+		(void) unlink (path);
+		test_check_int_eq (symlink (hidden_links[idx][1], path), 0, NULL);
+	}
+
+}
+
+static void test_receive_hidden_files_delete (void) {
+
+	char path[TEST_RECEIVE_PATH_SIZE] = { 0 };
+
+	for (size_t idx = 0; idx < n_hidden_links; idx++) {
+		test_receive_hidden_path (hidden_links[idx][0], path);
+		(void) unlink (path);
+	}
+
+	for (size_t idx = 0; idx < n_hidden_files; idx++) {
+		test_receive_hidden_path (hidden_files[idx].path, path);
+		(void) unlink (path);
+	}
+
+	for (size_t idx = n_hidden_directories; idx > 0; idx--) {
+		test_receive_hidden_path (hidden_directories[idx - 1], path);
+		(void) rmdir (path);
+	}
+
+}
+
+static void test_receive_hidden_case (
+	Cerver *cerver, const char *url, const char *authorization, const char *status, const bool served
+) {
+
+	test_receive_static_case (cerver, url, url, authorization, status);
+	test_receive_expect ((strstr (result.response, hidden_file_content) != NULL) == served);
+
+	// a HEAD finds the same files
+	char request[TEST_RECEIVE_PATH_SIZE] = { 0 };
+	(void) snprintf (
+		request, TEST_RECEIVE_PATH_SIZE, "HEAD %s HTTP/1.1\r\nHost: localhost:8080\r\n%s%s%s\r\n",
+		url, authorization ? "Authorization: " : "", authorization ? authorization : "", authorization ? "\r\n" : ""
+	);
+
+	test_receive_whole_case (cerver, url, request);
+	test_receive_expect (test_receive_has_header ("Content-Length: 19\r\n") == served);
+
+}
+
+// the files of the path, all of them are served when they are allowed
+static void test_receive_hidden_cases (
+	Cerver *cerver, const char *authorization, const char *missing_status, const bool allowed
+) {
+
+	for (size_t idx = 0; idx < n_hidden_files; idx++) {
+		const bool served = allowed || !hidden_files[idx].is_hidden;
+		test_receive_hidden_case (cerver, hidden_files[idx].path, authorization, served ? "200" : missing_status, served);
+	}
+
+	for (size_t idx = 0; idx < n_hidden_links; idx++) {
+		const bool served = allowed || !hidden_links[idx][2];
+		test_receive_hidden_case (cerver, hidden_links[idx][0], authorization, served ? "200" : missing_status, served);
+	}
+
+	// the url of a static path is not decoded
+	test_receive_hidden_case (cerver, "/%2eenv", authorization, missing_status, false);
+	test_receive_hidden_case (cerver, "/%2egit/config.txt", authorization, missing_status, false);
+
+}
+
+// the hidden files are answered as the ones that do not exist
+static void test_receive_hidden_files (void) {
+
+	test_receive_hidden_files_create ();
+
+	Cerver *cerver = cerver_create (
+		CERVER_TYPE_WEB, "test-receive-hidden", 8080, PROTOCOL_TCP, false, 2
+	);
+
+	test_check_ptr (cerver);
+
+	CerverHttp *http_cerver = cerver_http_get (cerver);
+	cerver_http_set_not_found_handler (http_cerver);
+
+	HttpStaticPath *path = cerver_http_static_path_add (http_cerver, TEST_RECEIVE_HIDDEN_PATH);
+	test_check_ptr (path);
+	test_check_false (path->hidden_files);
+	test_check_unsigned_eq (cerver_http_init (http_cerver), 0, NULL);
+
+	test_receive_hidden_cases (cerver, NULL, "404", false);
+
+	cerver_http_static_path_set_hidden_files (NULL, true);
+	cerver_http_static_path_set_hidden_files (path, true);
+	test_receive_hidden_cases (cerver, NULL, "404", true);
+
+	// with authentication, a hidden file is not told from one that does not exist
+	cerver_http_static_path_set_hidden_files (path, false);
+	cerver_http_static_path_set_auth (path, HTTP_ROUTE_AUTH_TYPE_CUSTOM);
+	cerver_http_static_path_set_authentication_handler (path, test_receive_authentication_handler);
+	test_receive_hidden_cases (cerver, valid_authorization, "404", false);
+	test_receive_hidden_case (cerver, "/.env", NULL, "401", false);
+	test_receive_hidden_case (cerver, "/missing.txt", NULL, "401", false);
+
+	(void) cerver_teardown (cerver);
+
+	test_receive_hidden_files_delete ();
 
 }
 
@@ -8615,6 +9053,183 @@ static void test_receive_reset (Cerver *cerver) {
 
 #pragma endregion
 
+#define TEST_RECEIVE_ADMIN_PREFLIGHT_METHOD		"Access-Control-Request-Method: GET\r\n"
+#define TEST_RECEIVE_ADMIN_PREFLIGHT_HEADERS	"Access-Control-Request-Headers: authorization\r\n"
+#define TEST_RECEIVE_ADMIN_ORIGIN				"http://admin.com"
+
+static const char *admin_allowed_origin_header = { "Origin: " TEST_RECEIVE_ALLOWED_ORIGIN "\r\n" };
+static const char *admin_other_origin_header = { "Origin: http://other.com\r\n" };
+static const char *admin_origin_header = { "Origin: " TEST_RECEIVE_ADMIN_ORIGIN "\r\n" };
+
+static Cerver *test_receive_admin_cerver_create (const CerverHttpRouteAuthType auth_type) {
+
+	Cerver *cerver = cerver_create (CERVER_TYPE_WEB, "test-receive-admin", 8080, PROTOCOL_TCP, false, 2);
+	test_check_ptr (cerver);
+
+	HttpCerver *http_cerver = cerver_http_get (cerver);
+
+	cerver_http_set_keep_alive (http_cerver, false);
+
+	cerver_http_enable_admin_routes (http_cerver, true);
+	cerver_http_admin_set_path (http_cerver, "/api");
+	cerver_http_enable_admin_head_handlers (http_cerver, true);
+	cerver_http_enable_admin_options_handlers (http_cerver, true);
+	cerver_http_enable_admin_cors_headers (http_cerver, true);
+	cerver_http_enable_admin_routes_authentication (http_cerver, auth_type);
+	cerver_http_admin_routes_set_authentication_handler (http_cerver, test_receive_authentication_handler);
+	test_check_unsigned_eq (cerver_http_add_origin_to_whitelist (http_cerver, TEST_RECEIVE_ALLOWED_ORIGIN), 0, NULL);
+
+	cerver_http_set_uploads_path (http_cerver, TEST_RECEIVE_UPLOADS_PATH);
+	cerver_http_set_default_uploads_filename_generator (http_cerver);
+
+	cerver_http_auth_set_jwt_algorithm (http_cerver, CERVER_JWT_ALGORITHM_RS256);
+	cerver_http_auth_set_jwt_priv_key_filename (http_cerver, private_key);
+	cerver_http_auth_set_jwt_pub_key_filename (http_cerver, public_key);
+
+	test_check_unsigned_eq (cerver_http_init (http_cerver), 0, NULL);
+
+	return cerver;
+
+}
+
+static void test_receive_admin_case (
+	Cerver *cerver, const char *name, const char *method,
+	const char *origin, const char *headers, const char *status
+) {
+
+	char request[TEST_RECEIVE_BEARER_REQUEST_SIZE];
+	(void) snprintf (
+		request, sizeof (request),
+		"%s /api/cerver/stats HTTP/1.1\r\nHost: localhost:8080\r\n%s%s\r\n", method, origin, headers
+	);
+
+	test_receive_whole_case (cerver, name, request);
+
+	test_receive_expect (test_receive_status_is (status));
+
+}
+
+// only the headers of CORS, without the authentication and without a body
+static void test_receive_admin_preflight_answered (const char *origin) {
+
+	char header[TEST_RECEIVE_PATH_SIZE];
+	(void) snprintf (header, sizeof (header), "Access-Control-Allow-Origin: %s\r\n", origin);
+
+	test_receive_expect (test_receive_status_is ("204"));
+	test_receive_expect (observed.n_authentications == 0);
+	test_receive_expect (strstr (result.response, header) != NULL);
+	test_receive_expect (strstr (result.response, "Access-Control-Allow-Methods: GET, HEAD, OPTIONS\r\n") != NULL);
+	test_receive_expect (strstr (result.response, "Access-Control-Allow-Headers: authorization\r\n") != NULL);
+
+	const char *end = strstr (result.response, "\r\n\r\n");
+	test_receive_expect (end && !strcmp (end, "\r\n\r\n"));
+
+}
+
+// the body of a preflight is never saved
+static void test_receive_admin_preflight_body (Cerver *cerver) {
+
+	static const char *body = {
+		"--part\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.txt\"\r\n\r\ncontent\r\n--part--\r\n"
+	};
+
+	char request[TEST_RECEIVE_BEARER_REQUEST_SIZE];
+	(void) snprintf (
+		request, sizeof (request),
+		"OPTIONS /api/cerver/stats HTTP/1.1\r\nHost: localhost:8080\r\n%s%s%s"
+		"Content-Type: %s\r\nContent-Length: %zu\r\n\r\n%s",
+		admin_allowed_origin_header, TEST_RECEIVE_ADMIN_PREFLIGHT_METHOD, TEST_RECEIVE_ADMIN_PREFLIGHT_HEADERS,
+		part_type, strlen (body), body
+	);
+
+	test_receive_whole_case (cerver, "an admin preflight with a file", request);
+
+	test_receive_admin_preflight_answered (TEST_RECEIVE_ALLOWED_ORIGIN);
+	test_receive_expect (test_receive_uploads_count () == 0);
+
+}
+
+// a browser sends no credentials in a preflight: the one of an allowed origin is answered without them
+static void test_receive_admin_preflight (const CerverHttpRouteAuthType auth_type) {
+
+	static const char *preflight = { TEST_RECEIVE_ADMIN_PREFLIGHT_METHOD TEST_RECEIVE_ADMIN_PREFLIGHT_HEADERS };
+
+	Cerver *cerver = test_receive_admin_cerver_create (auth_type);
+	HttpCerver *http_cerver = (HttpCerver *) cerver->cerver_data;
+
+	char bearer[HTTP_JWT_BEARER_SIZE];
+	test_receive_bearer_token (http_cerver, time (NULL) + TEST_RECEIVE_JWT_VALID_SECONDS, bearer);
+
+	char authorization[HTTP_JWT_BEARER_SIZE + TEST_RECEIVE_PATH_SIZE];
+	(void) snprintf (
+		authorization, sizeof (authorization), "Authorization: %s\r\n",
+		(auth_type == HTTP_ROUTE_AUTH_TYPE_BEARER) ? bearer : valid_authorization
+	);
+
+	test_receive_admin_case (cerver, "an admin preflight", "OPTIONS", admin_allowed_origin_header, preflight, "204");
+	test_receive_admin_preflight_answered (TEST_RECEIVE_ALLOWED_ORIGIN);
+
+	test_receive_admin_preflight_body (cerver);
+
+	test_receive_admin_case (cerver, "a preflight of another origin", "OPTIONS", admin_other_origin_header, preflight, "401");
+	test_receive_expect (!strstr (result.response, "Access-Control-Allow-Origin"));
+
+	test_receive_admin_case (cerver, "a preflight without an origin", "OPTIONS", "", preflight, "401");
+
+	// an OPTIONS that does not ask for a method is not a preflight
+	test_receive_admin_case (cerver, "an admin OPTIONS", "OPTIONS", admin_allowed_origin_header, "", "401");
+	test_receive_admin_case (
+		cerver, "an admin OPTIONS with its token", "OPTIONS", admin_allowed_origin_header, authorization, "204"
+	);
+
+	// the other methods always need the token, also with the headers of a preflight
+	test_receive_admin_case (cerver, "an admin GET", "GET", admin_allowed_origin_header, "", "401");
+	test_receive_admin_case (cerver, "a GET like a preflight", "GET", admin_allowed_origin_header, preflight, "401");
+	test_receive_admin_case (cerver, "a HEAD like a preflight", "HEAD", admin_allowed_origin_header, preflight, "401");
+	test_receive_admin_case (cerver, "a GET with its token", "GET", admin_allowed_origin_header, authorization, "200");
+
+	// the origin of the admin routes is the only one that they allow
+	cerver_http_admin_set_origin (http_cerver, TEST_RECEIVE_ADMIN_ORIGIN);
+	test_receive_admin_case (cerver, "a preflight of the admin origin", "OPTIONS", admin_origin_header, preflight, "204");
+	test_receive_admin_preflight_answered (TEST_RECEIVE_ADMIN_ORIGIN);
+	test_receive_admin_case (
+		cerver, "a preflight that is not of the admin origin", "OPTIONS", admin_allowed_origin_header, preflight, "401"
+	);
+
+	cerver_http_admin_set_origin (http_cerver, "*");
+	test_receive_admin_case (cerver, "a preflight of any origin", "OPTIONS", admin_other_origin_header, preflight, "204");
+	test_receive_admin_preflight_answered ("*");
+
+	cerver_http_enable_admin_cors_headers (http_cerver, false);
+	test_receive_admin_case (cerver, "a preflight without CORS", "OPTIONS", admin_origin_header, preflight, "401");
+
+	(void) cerver_teardown (cerver);
+
+}
+
+// a browser has no certificate for a preflight, the other requests of the admin routes need it
+static void test_receive_admin_preflight_certificate (void) {
+
+	static const char *preflight = { TEST_RECEIVE_ADMIN_PREFLIGHT_METHOD TEST_RECEIVE_ADMIN_PREFLIGHT_HEADERS };
+
+	Cerver *cerver = test_receive_admin_cerver_create (HTTP_ROUTE_AUTH_TYPE_CERTIFICATE);
+
+	test_receive_admin_case (
+		cerver, "a preflight without a certificate", "OPTIONS", admin_allowed_origin_header, preflight, "204"
+	);
+	test_receive_admin_preflight_answered (TEST_RECEIVE_ALLOWED_ORIGIN);
+
+	test_receive_admin_case (
+		cerver, "a preflight of another origin", "OPTIONS", admin_other_origin_header, preflight, "403"
+	);
+	test_receive_admin_case (
+		cerver, "a GET without a certificate", "GET", admin_allowed_origin_header, preflight, "403"
+	);
+
+	(void) cerver_teardown (cerver);
+
+}
+
 void http_tests_receive (void) {
 
 	(void) printf ("Testing HTTP receive...\n");
@@ -8645,6 +9260,14 @@ void http_tests_receive (void) {
 	test_receive_numbered_filenames (cerver);
 	test_receive_written_files (cerver);
 	test_receive_unsafe_filenames (cerver);
+	test_receive_form_types (cerver);
+	test_receive_disposition_quoted (cerver);
+	test_receive_long_filenames (cerver);
+	test_receive_original_filenames (cerver);
+	test_receive_part_headers_limit (cerver);
+	test_receive_many_parts (cerver);
+	test_receive_file_not_saved (cerver);
+	test_receive_multi_part_unsupported (cerver);
 	test_receive_dirname_without_uploads_path (cerver);
 	test_receive_dirname_with_uploads_path (cerver);
 	test_receive_default_dirnames (cerver);
@@ -8689,7 +9312,12 @@ void http_tests_receive (void) {
 
 	test_receive_static_custom_authentication ();
 	test_receive_static_bearer_authentication ();
+	test_receive_hidden_files ();
 	test_receive_route_files ();
+
+	test_receive_admin_preflight (HTTP_ROUTE_AUTH_TYPE_BEARER);
+	test_receive_admin_preflight (HTTP_ROUTE_AUTH_TYPE_CUSTOM);
+	test_receive_admin_preflight_certificate ();
 
 	test_receive_arena_delete ();
 	test_receive_files_delete ();

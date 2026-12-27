@@ -7,6 +7,7 @@
 #include "cerver/types/types.h"
 
 #include "cerver/http/core/context.h"
+#include "cerver/http/core/limiter.h"
 #include "cerver/http/routes/internal.h"
 #include "cerver/http/routes/tree.h"
 #include "cerver/http/security/origin.h"
@@ -147,6 +148,15 @@ static void http_route_settings_set_send_timeout (HttpRouteSettings *settings, c
 }
 
 // an urgency out of its range changes nothing
+static void http_route_settings_set_limiter (
+	HttpRouteSettings *settings, CerverHttpLimiter *limiter
+) {
+
+	settings->limiter = limiter;
+	settings->set |= HTTP_ROUTE_SETTING_LIMITER;
+
+}
+
 static void http_route_settings_set_priority (
 	HttpRouteSettings *settings, const u8 urgency, const bool incremental
 ) {
@@ -281,6 +291,14 @@ void cerver_http_endpoint_set_priority (
 
 }
 
+void cerver_http_endpoint_set_limiter (
+	CerverHttpEndpoint *endpoint, CerverHttpLimiter *limiter
+) {
+
+	if (endpoint) http_route_settings_set_limiter (&endpoint->settings, limiter);
+
+}
+
 u8 cerver_http_endpoint_add_origin (
 	CerverHttpEndpoint *endpoint, const char *origin
 ) {
@@ -407,6 +425,14 @@ void cerver_http_group_set_priority (
 ) {
 
 	if (group) http_route_settings_set_priority (&group->settings, urgency, incremental);
+
+}
+
+void cerver_http_group_set_limiter (
+	CerverHttpGroup *group, CerverHttpLimiter *limiter
+) {
+
+	if (group) http_route_settings_set_limiter (&group->settings, limiter);
 
 }
 

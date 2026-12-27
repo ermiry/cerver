@@ -178,9 +178,9 @@ struct _HttpRequest {
 	ListElement *next_part;
 
 	/** @brief The parts that are files. */
-	u8 n_files;
+	unsigned int n_files;
 	/** @brief The parts that are values. */
-	u8 n_values;
+	unsigned int n_values;
 
 	/** @brief The length that the directory of its uploads needed, see http_request_set_dirname (). */
 	int dirname_len;
@@ -576,6 +576,16 @@ CERVER_PRIVATE const String *http_request_get_content_type_string (
 );
 
 /**
+ * @internal
+ * @brief Returns whether the value of a Content-Type has a mime, compared without case and without parameters.
+ *
+ * @param[in] value the value of the Content-Type, it must not be NULL
+ * @param[in] mime the mime, its parameters are not compared; it must not be NULL
+ * @return true for the mime alone or followed by its parameters
+ */
+CERVER_HIDDEN bool http_content_type_has_mime (const char *value, const char *mime);
+
+/**
  * @brief Returns whether the Content-Type of a request is "application/json", like cerver_http_content_type_is_json ().
  *
  * @param[in] http_request the request
@@ -750,7 +760,7 @@ CERVER_PRIVATE const MultiPart *http_request_get_current_mpart (
  * @return the files
  * @note For the internal methods of cerver.
  */
-CERVER_PRIVATE u8 http_request_get_n_files (
+CERVER_PRIVATE unsigned int http_request_get_n_files (
 	const HttpRequest *http_request
 );
 
@@ -761,7 +771,7 @@ CERVER_PRIVATE u8 http_request_get_n_files (
  * @return the values
  * @note For the internal methods of cerver.
  */
-CERVER_PRIVATE u8 http_request_get_n_values (
+CERVER_PRIVATE unsigned int http_request_get_n_values (
 	const HttpRequest *http_request
 );
 

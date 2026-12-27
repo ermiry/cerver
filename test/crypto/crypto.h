@@ -56,6 +56,8 @@ extern void crypto_tests_random (void);
 
 extern void crypto_tests_hash (void);
 
+extern void crypto_tests_siphash (void);
+
 extern void crypto_tests_memory (void);
 
 extern void crypto_tests_keys (void);

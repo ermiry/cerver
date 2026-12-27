@@ -14,6 +14,8 @@ int main (void) {
 
 	crypto_tests_hash ();
 
+	crypto_tests_siphash ();
+
 	crypto_tests_memory ();
 
 	crypto_tests_keys ();

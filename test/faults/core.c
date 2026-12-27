@@ -1,11 +1,19 @@
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
+
+#include <sys/socket.h>
+#include <unistd.h>
 
 #include <cerver/types/string.h>
 
 #include <cerver/collections/avl.h>
 #include <cerver/collections/dlist.h>
+
+#include <cerver/client/client.h>
+#include <cerver/connection/connection.h>
+#include <cerver/core/cerver.h>
 
 #include <cerver/game/score.h>
 
@@ -41,6 +49,8 @@
 #define FAULTS_CORE_SCORE_OTHER_TYPE	"kills"
 #define FAULTS_CORE_SCORE_TYPES_TWO		2
 #define FAULTS_CORE_SCORE_COPIES		2
+
+#define FAULTS_CORE_BROADCAST_PORT		7999
 
 // the characters of the strings are not the size of their String
 #define FAULTS_CORE_STRING_ROOM			64
@@ -299,6 +309,46 @@ static void faults_core_string_copy (void) {
 
 }
 
+// a packet for every client of the cerver, without memory for the list of its connections
+static void faults_core_broadcast (void) {
+
+	int fds[2] = { -1, -1 };
+	test_check_int_eq (socketpair (AF_UNIX, SOCK_STREAM, 0, fds), 0, NULL);
+
+	Cerver *cerver = cerver_create (
+		CERVER_TYPE_CUSTOM, FAULTS_CORE_BASENAME,
+		FAULTS_CORE_BROADCAST_PORT, PROTOCOL_TCP, false, CERVER_DEFAULT_CONNECTION_QUEUE
+	);
+	test_check_ptr (cerver);
+	cerver->clients = avl_init (client_comparator_client_id, client_delete);
+	test_check_ptr (cerver->clients);
+
+	struct sockaddr_storage address;
+	(void) memset (&address, 0, sizeof (address));
+	Client *client = client_create ();
+	test_check_unsigned_eq (
+		client_connection_add (client, connection_create (fds[0], &address, PROTOCOL_TCP)), 0, NULL
+	);
+	(void) avl_insert_node (cerver->clients, client);
+
+	Packet *packet = packet_create_request (PACKET_TYPE_APP, 0);
+	test_check_ptr (packet);
+
+	size_t sent = 1;
+	faults_arm (FAULTS_FUNCTION_CALLOC, true, FAULTS_ANY_SIZE);
+	test_check_unsigned_eq (cerver_broadcast_to_all_clients (cerver, packet, &sent), 1, NULL);
+	faults_disarm (FAULTS_FUNCTION_CALLOC);
+	test_check_unsigned_eq (sent, 0, NULL);
+
+	test_check_unsigned_eq (cerver_broadcast_to_all_clients (cerver, packet, &sent), 0, NULL);
+	test_check_unsigned_eq (sent, 1, NULL);
+
+	packet_delete (packet);
+	cerver_delete (cerver);
+	(void) close (fds[1]);
+
+}
+
 void faults_tests_core (void) {
 
 	(void) printf ("Testing FAULTS core...\n");
@@ -314,6 +364,7 @@ void faults_tests_core (void) {
 	faults_core_string_characters ();
 	faults_core_string_copy ();
 	faults_core_packet ();
+	faults_core_broadcast ();
 
 	(void) printf ("Done!\n");
 

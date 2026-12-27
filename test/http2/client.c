@@ -713,7 +713,14 @@ static int http2_client_on_field (void *data, const Http2HpackField *field) {
 	test_check (response->n_fields < HTTP2_TEST_CLIENT_MAX_FIELDS, "the response has too many fields");
 
 	http2_client_copy (response->names[response->n_fields], HTTP2_TEST_CLIENT_NAME_SIZE, field->name, field->name_length);
-	http2_client_copy (response->values[response->n_fields], HTTP2_TEST_CLIENT_VALUE_SIZE, field->value, field->value_length);
+
+	const bool fits = field->value_length < HTTP2_TEST_CLIENT_VALUE_SIZE;
+	http2_client_copy (
+		response->values[response->n_fields], HTTP2_TEST_CLIENT_VALUE_SIZE,
+		field->value, fits ? field->value_length : (HTTP2_TEST_CLIENT_VALUE_SIZE - 1)
+	);
+
+	if (field->value_length > response->longest_value) response->longest_value = field->value_length;
 
 	if (!strcmp (response->names[response->n_fields], http2_client_status_name)) response->status = (unsigned int) atoi (response->values[response->n_fields]);
 
@@ -751,6 +758,7 @@ static void http2_client_block_append (Http2TestClient *client, const u8 *fragme
 static void http2_client_block_decode (Http2TestClient *client, Http2TestResponse *response) {
 
 	response->n_fields = 0;
+	response->longest_value = 0;
 	response->block_size = client->block_used;
 
 	test_check_unsigned_eq (

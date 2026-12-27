@@ -117,7 +117,8 @@ CERVER_EXPORT u8 cerver_http_response_set_header_with_name (
  * @param[in] name the name of the header
  * @param[in] value the value, copied
  * @retval 0 the value was added
- * @retval 1 it was not, see cerver_http_response_set_header_with_name ()
+ * @retval 1 it was not, see cerver_http_response_set_header_with_name (), or it is one of the headers that say where
+ * the response ends: Connection, Content-Length and Transfer-Encoding, in any case
  * @since 3.0b-12 it replaces http_response_header_add_with_name ().
  */
 CERVER_EXPORT u8 cerver_http_response_add_header_with_name (
@@ -397,6 +398,30 @@ CERVER_EXPORT u8 cerver_http_response_stream_write (
  * @since 3.0b-12 it replaces http_response_stream_end ().
  */
 CERVER_EXPORT u8 cerver_http_response_stream_end (
+	CerverHttpContext *context
+);
+
+/**
+ * @brief Ends a response that was started as a stream without the end of its body, so its client knows that it is
+ * not complete.
+ *
+ * A handler calls it when it can not produce the rest of the body: without it, cerver ends the stream and the client
+ * takes a cut body as a complete one. What was already written is sent first, and then:
+ *
+ * - HTTP/2: the stream is reset with INTERNAL_ERROR, and its connection goes on.
+ * - HTTP/1.1: the connection is closed without the last chunk.
+ * - HTTP/1.0: the end of the connection is the end of the body, so the connection is reset, without the close_notify
+ *   of TLS; what the client did not receive yet can be lost.
+ *
+ * The response counts as a failed one, but not as a client that left.
+ *
+ * @param[in,out] context the context of the request
+ * @retval 0 the stream was aborted, or it had already failed; the one of a HEAD request has no body and is not cut
+ * @retval 1 a NULL context, or a response that is not a stream or that already ended
+ * @note The connection or the stream ends when the handler returns, or when its deferred response is completed.
+ * @since 3.0b-31
+ */
+CERVER_EXPORT u8 cerver_http_response_stream_abort (
 	CerverHttpContext *context
 );
 

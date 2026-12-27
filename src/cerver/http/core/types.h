@@ -207,6 +207,8 @@ struct _HttpCerver {
 	size_t max_header_size;
 	/** @brief The max headers of a request, 0 disables the limit. */
 	unsigned int max_headers;
+	/** @brief The max bytes of the headers of a response. */
+	size_t max_response_headers_size;
 	/** @brief The max parts of a multipart body, 0 disables the limit. */
 	unsigned int max_multipart_parts;
 	/** @brief The max bytes of an uploaded file, 0 disables the limit. */
@@ -264,6 +266,9 @@ struct _HttpCerver {
 	size_t compression_min_size;
 	/** @brief The level of the compression. */
 	int compression_level;
+
+	/** @brief The most bytes that a range without an end of a video sends. */
+	size_t video_chunk_size;
 
 	/** @brief The peers whose X-Forwarded-For and X-Real-IP are used to find the address of the client. */
 	CerverHttpTrustedProxies trusted_proxies;
@@ -355,6 +360,26 @@ struct _HttpCerver {
 	 * @since 3.0b-11
 	 */
 	struct HttpPool *handlers_pool;
+
+	/**
+	 * @brief The limiters that were created (cerver_http_limiter_create ()).
+	 *
+	 * @since 3.0b-31
+	 */
+	DoubleList *limiters;
+	/**
+	 * @brief The limiter of every request, NULL without one.
+	 *
+	 * @since 3.0b-31
+	 */
+	struct CerverHttpLimiter *limiter;
+
+	/**
+	 * @brief The health listener, NULL without one (cerver_http_set_health_listener ()).
+	 *
+	 * @since 3.0b-31
+	 */
+	struct HttpHealth *health;
 
 	/**
 	 * @brief The path of the health route (cerver_http_set_health_route ()), NULL without one.

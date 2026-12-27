@@ -13,6 +13,7 @@
 #include "cerver/http/core/handler.h"
 #include "cerver/http/core/http.h"
 #include "cerver/http/core/internal.h"
+#include "cerver/http/core/limiters.h"
 #include "cerver/http/core/metrics.h"
 #include "cerver/http/core/pool.h"
 #include "cerver/http/core/settings.h"
@@ -35,6 +36,9 @@
 
 // the decimal status code, the key of the responses by status
 #define HTTP_ADMIN_STATUS_CODE_SIZE				8
+
+// the value of the admin origin that allows any of them
+#define HTTP_ADMIN_ANY_ORIGIN					"*"
 
 HttpAdminFileSystemStats *http_admin_file_system_stats_new (void) {
 
@@ -434,6 +438,29 @@ static void cerver_http_admin_handler_pools_stats (
 
 }
 
+// the requests that each limiter rejected
+static void cerver_http_admin_handler_limiters_stats (
+	CerverJsonWriter *writer, const HttpCerver *http_cerver
+) {
+
+	cerver_json_writer_key (writer, "limiters");
+	cerver_json_writer_array_begin (writer);
+
+	for (const ListElement *le = cerver_http_limiters_first (http_cerver); le; le = le->next) {
+		const HttpLimiter *limiter = (const HttpLimiter *) le->data;
+
+		cerver_json_writer_object_begin (writer);
+		http_json_member_string (writer, "name", limiter->name->str);
+		http_json_member_integer (writer, "n_limited", (i64) CERVER_STATS_GET (limiter->n_limited));
+		http_json_member_integer (writer, "n_saturated", (i64) CERVER_STATS_GET (limiter->n_saturated));
+		http_json_member_integer (writer, "n_replaced", (i64) CERVER_STATS_GET (limiter->n_replaced));
+		cerver_json_writer_object_end (writer);
+	}
+
+	cerver_json_writer_array_end (writer);
+
+}
+
 // the connections of the event loops: the ones that are open, the ones that wait for their next request
 // and every one that was accepted
 static void cerver_http_admin_handler_loops_stats (
@@ -514,6 +541,8 @@ static void cerver_http_admin_write_routes_stats (
 	cerver_http_admin_handler_web_socket_stats (writer, http_cerver);
 
 	cerver_http_admin_handler_pools_stats (writer, http_cerver);
+
+	cerver_http_admin_handler_limiters_stats (writer, http_cerver);
 
 	cerver_http_admin_handler_connections_stats (writer, http_cerver);
 
@@ -747,6 +776,8 @@ static inline void cerver_http_admin_send_options (
 
 	HttpResponse *response = http_response_get ();
 	if (response) {
+		response->headers.max_length = http_receive->http_cerver->max_response_headers_size;
+
 		// sets response's status to be 204 No Content
 		http_response_set_status (response, HTTP_STATUS_NO_CONTENT);
 
@@ -883,6 +914,30 @@ static void cerver_http_admin_options_handler (HttpReceive *http_receive) {
 
 }
 
+// the only origins that the admin CORS headers allow: the one of the admin or the ones of the whitelist
+static bool cerver_http_admin_origin_is_allowed (const HttpReceive *http_receive, const char *origin) {
+
+	const HttpOrigin *admin_origin = &http_receive->http_cerver->admin_origin;
+
+	return admin_origin->len ?
+		(!strcmp (admin_origin->value, HTTP_ADMIN_ANY_ORIGIN) || !strcmp (admin_origin->value, origin)) :
+		http_response_origin_is_whitelisted (http_receive, origin);
+
+}
+
+bool cerver_http_admin_is_preflight (const HttpReceive *http_receive) {
+
+	const HttpEndpoint *endpoint = http_receive->endpoint;
+	const String *const *headers = (const String *const *) http_receive->request->headers;
+	const String *origin = headers[HTTP_HEADER_ORIGIN];
+
+	return endpoint && (endpoint->handler == cerver_http_admin_options_handler)
+		&& http_receive->http_cerver->enable_admin_cors_headers
+		&& headers[HTTP_HEADER_ACCESS_CONTROL_REQUEST_METHOD]
+		&& origin && cerver_http_admin_origin_is_allowed (http_receive, origin->str);
+
+}
+
 // HEAD [top level]/cerver/info
 static void cerver_http_admin_info_head_handler (HttpReceive *http_receive) {
 
@@ -1013,6 +1068,9 @@ static void cerver_http_admin_endpoint_set_auth (
 	else {
 		cerver_http_endpoint_set_auth (endpoint, HTTP_ROUTE_AUTH_TYPE_NONE);
 	}
+
+	// the metrics must be available when the clients are being limited
+	endpoint->settings.limiter_exempt = true;
 
 	// the cerver owns the admin custom data
 	cerver_http_endpoint_set_custom_data (

@@ -258,6 +258,8 @@ static const char secure_loop_gate_request[] = "GET /secure/gate HTTP/1.1\r\nHos
 static const char secure_file_request[] = "GET /secure/file HTTP/1.1\r\nHost: localhost\r\n\r\n";
 static const char secure_deferred_request[] = "GET /secure/deferred HTTP/1.1\r\nHost: localhost\r\n\r\n";
 static const char secure_stream_request[] = "GET /secure/stream HTTP/1.1\r\nHost: localhost\r\n\r\n";
+static const char secure_aborted_request[] = "GET /secure/aborted HTTP/1.1\r\nHost: localhost\r\n\r\n";
+static const char secure_aborted_old_request[] = "GET /secure/aborted HTTP/1.0\r\n\r\n";
 static const char secure_upload_head[] =
 	"POST /secure/upload HTTP/1.1\r\nHost: localhost\r\nContent-Length: 4194304\r\n\r\n";
 static const char secure_cut_request[] = "GET /secure/cut HTTP/1.1\r\nHost: localhost\r\n\r\n";
@@ -538,6 +540,15 @@ static void secure_parts_handler (CerverHttpContext *context) {
 	}
 
 	if (!failed) (void) cerver_http_response_stream_end (context);
+
+}
+
+// a stream whose handler could not produce the rest of the body
+static void secure_aborted_handler (CerverHttpContext *context) {
+
+	test_check_unsigned_eq (cerver_http_response_stream_begin (context), 0, NULL);
+	test_check_unsigned_eq (cerver_http_response_stream_write (context, secure_deferred_body, sizeof (secure_deferred_body) - 1), 0, NULL);
+	test_check_unsigned_eq (cerver_http_response_stream_abort (context), 0, NULL);
 
 }
 
@@ -831,6 +842,7 @@ static void secure_routes (CerverHttp *http_cerver) {
 
 	test_check_ptr (cerver_http_group_get (group, "deferred", secure_deferred_handler));
 	test_check_ptr (cerver_http_group_get (group, "stream", secure_deferred_stream_handler));
+	test_check_ptr (cerver_http_group_get (group, "aborted", secure_aborted_handler));
 
 	CerverHttpEndpoint *pool_big = cerver_http_group_get (group, "pool/big", secure_big_handler);
 	test_check_ptr (pool_big);
@@ -2176,6 +2188,28 @@ static void test_secure_deferred_started (void) {
 
 	test_check_unsigned_eq (cerver_http_context_complete (context), 1, NULL);
 
+	secure_client_delete (client);
+
+	secure_server_stop (server);
+
+}
+
+// the client of a stream that its handler aborted knows that it is not whole: it has no last chunk or, without
+// chunks, its session ends without a close_notify
+static void test_secure_stream_aborted (void) {
+
+	SecureServer *server = secure_server_start (NULL);
+
+	SecureClient *client = secure_client_connect (server);
+	secure_client_send (client, secure_aborted_request);
+	test_check_int_eq (secure_client_end (client), SECURE_END_CLOSED, "no close_notify for the chunks");
+	test_check_ptr (memmem (client->plain, client->length, SECURE_HEAD_OK, sizeof (SECURE_HEAD_OK) - 1));
+	test_check_null_ptr (memmem (client->plain, client->length, "0\r\n\r\n", 5));
+	secure_client_delete (client);
+
+	client = secure_client_connect (server);
+	secure_client_send (client, secure_aborted_old_request);
+	test_check_int_eq (secure_client_end (client), SECURE_END_TRUNCATED, "a cut body ended as a whole one");
 	secure_client_delete (client);
 
 	secure_server_stop (server);
@@ -6663,6 +6697,7 @@ void http_tests_secure (void) {
 	test_run (test_secure_linger);
 	test_run (test_secure_deferred_unanswered);
 	test_run (test_secure_deferred_started);
+	test_run (test_secure_stream_aborted);
 	test_run (test_secure_unread);
 	test_run (test_secure_unread_returned);
 	test_run (test_secure_stop_pending);

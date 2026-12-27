@@ -182,6 +182,9 @@ CERVER_EXPORT CerverHttpMethod cerver_http_endpoint_get_method (
 /**
  * @brief Sets the modifier of an endpoint.
  *
+ * A multi-part request to an endpoint without HTTP_ROUTE_MODIFIER_MULTI_PART, and without handlers of its own for the
+ * parts, is answered with 415 before its body.
+ *
  * @param[in,out] endpoint the endpoint
  * @param[in] modifier the modifier
  */

@@ -1,3 +1,4 @@
+#include <errno.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -37,6 +38,8 @@
 #include <cerver/http/responses/response.h>
 #include "cerver/http/responses/stream.h"
 #include <cerver/http/routes/tree.h>
+
+#include "cerver/http/core/types.h"
 
 #include "../handler.h"
 #include "../test.h"
@@ -98,6 +101,9 @@ static const char *features_video_file = { "./test/web/public/index.html" };
 
 static char features_json[FEATURES_TEST_JSON_SIZE] = { 0 };
 static size_t features_json_length = 0;
+
+// what was sent has to arrive before a reset: 2^27 ns
+#define FEATURES_TEST_ABORT_INTERVAL		134217728L
 
 static Cerver *features_cerver = NULL;
 static pthread_t features_thread;
@@ -208,6 +214,86 @@ static void features_stream_ended_handler (CerverHttpContext *context) {
 	test_check_false (cerver_http_response_stream_is_active (context));
 
 	test_check_unsigned_eq (cerver_http_response_stream_write (context, "x", 1), 1, NULL);
+
+}
+
+// GET /features/stream/aborted, the handler could not produce the rest of the body
+static void features_stream_aborted_handler (CerverHttpContext *context) {
+
+	const bool head = (cerver_http_request_method (context) == REQUEST_METHOD_HEAD);
+
+	test_check_unsigned_eq (cerver_http_response_stream_abort (context), 1, NULL);
+
+	test_check_unsigned_eq (cerver_http_response_stream_begin (context), 0, NULL);
+	(void) cerver_http_response_stream_write (context, features_stream_first, strlen (features_stream_first));
+
+	const struct timespec interval = { 0, FEATURES_TEST_ABORT_INTERVAL };
+	(void) nanosleep (&interval, NULL);
+
+	test_check_unsigned_eq (cerver_http_response_stream_abort (context), 0, NULL);
+	test_check_unsigned_eq (cerver_http_response_stream_abort (context), 0, NULL);
+
+	// the response to a HEAD has no body to cut
+	test_check (cerver_http_response_stream_is_active (context) == head, NULL);
+	test_check_unsigned_eq (cerver_http_response_stream_write (context, "x", 1), head ? 0 : 1, NULL);
+	test_check_unsigned_eq (cerver_http_response_stream_end (context), head ? 0 : 1, NULL);
+
+	test_check_unsigned_eq (cerver_http_response_stream_abort (context), head ? 1 : 0, NULL);
+
+}
+
+// the most bytes of the headers of the responses of the cerver: more than the default
+#define FEATURES_TEST_HEADERS_MAX			(1 << 15)
+
+#define FEATURES_TEST_LONG_HEADER_SIZE		20000
+
+// GET /features/headers/long, a header that only fits with the limit of the cerver
+static void features_long_headers_handler (CerverHttpContext *context) {
+
+	char *value = (char *) malloc (FEATURES_TEST_HEADERS_MAX + 1);
+	test_check_ptr (value);
+	(void) memset (value, 'l', FEATURES_TEST_HEADERS_MAX);
+	value[FEATURES_TEST_HEADERS_MAX] = '\0';
+
+	test_check_unsigned_eq (cerver_http_response_add_header_with_name (context, "X-Over", value), 1, NULL);
+
+	value[FEATURES_TEST_LONG_HEADER_SIZE] = '\0';
+	test_check_unsigned_eq (cerver_http_response_add_header_with_name (context, "X-Long", value), 0, NULL);
+	test_check_unsigned_eq (cerver_http_response_add_header_with_name (context, "X-Second", value), 1, NULL);
+
+	free (value);
+
+	(void) cerver_http_response_send (context, "long", strlen ("long"));
+
+}
+
+// GET /features/named, the headers that cerver does not know and the ones that only cerver sets
+static void features_named_handler (CerverHttpContext *context) {
+
+	static const char *added[][2] = {
+		{ "X-Accel-Buffering", "no" }, { "x-cerver-first", "1" }, { "X-Cerver-First", "2" }
+	};
+
+	for (size_t idx = 0; idx < (sizeof (added) / sizeof (added[0])); idx++) {
+		test_check_unsigned_eq (
+			cerver_http_response_add_header_with_name (context, added[idx][0], added[idx][1]), 0, NULL
+		);
+	}
+
+	static const char *rejected[][2] = {
+		{ "Content-Length", "1" }, { "content-length", "1" }, { "CONNECTION", "keep-alive" },
+		{ "Transfer-Encoding", "chunked" }, { "transfer-encoding", "chunked" },
+		{ "", "value" }, { "X Space", "value" }, { "X-Colon:", "value" }, { "X-Line\r\nX-Other", "value" },
+		{ "X-Value", "one\r\nX-Other: two" }, { "X-Value", "one\ntwo" }
+	};
+
+	for (size_t idx = 0; idx < (sizeof (rejected) / sizeof (rejected[0])); idx++) {
+		test_check_unsigned_eq (
+			cerver_http_response_add_header_with_name (context, rejected[idx][0], rejected[idx][1]), 1, rejected[idx][0]
+		);
+	}
+
+	(void) cerver_http_response_send (context, "named", 5);
 
 }
 
@@ -405,6 +491,12 @@ static void features_routes (CerverHttp *http_cerver) {
 	test_check_ptr (cerver_http_group_get (features, "image", features_image_handler));
 	test_check_ptr (cerver_http_group_get (features, "stream", features_stream_handler));
 	test_check_ptr (cerver_http_group_get (features, "stream/ended", features_stream_ended_handler));
+	test_check_ptr (cerver_http_group_get (features, "named", features_named_handler));
+	test_check_ptr (cerver_http_group_get (features, "headers/long", features_long_headers_handler));
+	test_check_ptr (cerver_http_group_get (features, "stream/aborted", features_stream_aborted_handler));
+	CerverHttpEndpoint *aborted = cerver_http_group_get (features, "pool/stream/aborted", features_stream_aborted_handler);
+	test_check_ptr (aborted);
+	cerver_http_endpoint_set_pool (aborted, HTTP_POOL_DEFAULT_NAME);
 	test_check_ptr (cerver_http_group_post (features, "echo", features_echo_handler));
 	test_check_ptr (cerver_http_group_get (features, "client", features_client_handler));
 	test_check_ptr (cerver_http_group_get (features, "cookies", features_cookies_handler));
@@ -506,6 +598,8 @@ static void features_cerver_start (void) {
 	(void) cerver_http_static_path_add (http_cerver, "./test/web/public");
 
 	// GET /features/cerver/info, /features/cerver/stats…
+	cerver_http_set_max_response_headers_size (http_cerver, FEATURES_TEST_HEADERS_MAX);
+
 	cerver_http_enable_admin_routes (http_cerver, true);
 	cerver_http_admin_set_path (http_cerver, "/features");
 	cerver_http_enable_admin_info_route (http_cerver, true);
@@ -540,7 +634,7 @@ static void features_cerver_stop (void) {
 
 #pragma region client
 
-#define FEATURES_TEST_PREFLIGHT_SIZE		(1 << 15)
+#define FEATURES_TEST_PREFLIGHT_SIZE		(1 << 16)
 
 typedef struct FeaturesResponse {
 
@@ -792,10 +886,10 @@ static void features_preflight (
 // without them its browser would block the request and nothing would say why
 static void features_preflight_large (const char *path) {
 
-	char *headers = (char *) malloc (HTTP_HEADERS_BUFFER_MAX + 1);
+	char *headers = (char *) malloc (FEATURES_TEST_HEADERS_MAX + 1);
 	test_check_ptr (headers);
-	(void) memset (headers, 'h', HTTP_HEADERS_BUFFER_MAX);
-	headers[HTTP_HEADERS_BUFFER_MAX] = '\0';
+	(void) memset (headers, 'h', FEATURES_TEST_HEADERS_MAX);
+	headers[FEATURES_TEST_HEADERS_MAX] = '\0';
 
 	FeaturesResponse response;
 	features_preflight (path, features_origin, headers, &response);
@@ -1054,6 +1148,143 @@ static void test_features_compression (void) {
 	else {
 		features_expect_no_header (&response, "Content-Encoding");
 	}
+
+}
+
+// sends the request, reads until its end and returns the error of the last recv (), 0 for the end of the connection
+static int features_request_end (const char *method, const char *path, const char *version, char *raw) {
+
+	char request[FEATURES_TEST_VALUE_SIZE] = { 0 };
+	(void) snprintf (request, sizeof (request), "%s %s HTTP/%s\r\nHost: localhost\r\n\r\n", method, path, version);
+
+	int fd = features_connect ();
+	const size_t length = strlen (request);
+	test_check (send (fd, request, length, MSG_NOSIGNAL) == (ssize_t) length, "send () failed");
+
+	size_t total = 0;
+	ssize_t received = 0;
+	while ((received = recv (fd, raw + total, FEATURES_TEST_RESPONSE_SIZE - 1 - total, 0)) > 0) {
+		total += (size_t) received;
+	}
+
+	const int error = (received < 0) ? errno : 0;
+	raw[total] = '\0';
+
+	(void) close (fd);
+
+	return error;
+
+}
+
+static void features_expect_cut (const char *raw, const char *expected, const size_t failed) {
+
+	const char *body = strstr (raw, "\r\n\r\n");
+	test_check_ptr (body);
+	test_check_str_eq (body + 4, expected, NULL);
+
+	// the loop counts the response before it ends the connection
+	const HttpCerver *http_cerver = (const HttpCerver *) cerver_http_get (features_cerver);
+	test_check_unsigned_eq (CERVER_STATS_GET (http_cerver->n_failed_responses), failed, NULL);
+
+}
+
+static size_t features_aborted_requests (void) {
+
+	const HttpCerver *http_cerver = (const HttpCerver *) cerver_http_get (features_cerver);
+
+	size_t total = 0;
+	for (unsigned int stage = 0; stage < HTTP_STAGES; stage++) {
+		for (unsigned int reason = 0; reason < HTTP_ABORT_REASONS; reason++) {
+			total += CERVER_STATS_GET (http_cerver->n_aborted_requests[stage][reason]);
+		}
+	}
+
+	return total;
+
+}
+
+// the client of an aborted stream knows that its body is not complete
+static void test_features_stream_abort (void) {
+
+	const HttpCerver *http_cerver = (const HttpCerver *) cerver_http_get (features_cerver);
+	size_t failed = CERVER_STATS_GET (http_cerver->n_failed_responses);
+	const size_t n_aborted = features_aborted_requests ();
+
+	// in the event loop, and in a thread of the pool
+	static const char *paths[] = { "/features/stream/aborted", "/features/pool/stream/aborted" };
+
+	char raw[FEATURES_TEST_RESPONSE_SIZE] = { 0 };
+	for (size_t idx = 0; idx < (sizeof (paths) / sizeof (paths[0])); idx++) {
+		// the last chunk is missing
+		test_check_int_eq (features_request_end ("GET", paths[idx], "1.1", raw), 0, NULL);
+		failed += 1;
+		features_expect_cut (raw, "5\r\nfirst\r\n", failed);
+
+		// the end of the connection would be the end of the body
+		test_check_int_eq (features_request_end ("GET", paths[idx], "1.0", raw), ECONNRESET, NULL);
+		failed += 1;
+		features_expect_cut (raw, features_stream_first, failed);
+
+		// a HEAD is complete
+		test_check_int_eq (features_request_end ("HEAD", paths[idx], "1.0", raw), 0, NULL);
+		features_expect_cut (raw, "", failed);
+	}
+
+	// no client left
+	test_check_unsigned_eq (features_aborted_requests (), n_aborted, NULL);
+
+	test_check_unsigned_eq (cerver_http_response_stream_abort (NULL), 1, NULL);
+
+}
+
+static void test_features_named_headers (void) {
+
+	FeaturesResponse response;
+
+	features_get ("/features/named", NULL, &response);
+	features_expect_status (&response, "HTTP/1.1 200");
+	features_expect_header (&response, "X-Accel-Buffering", "no");
+	test_check_ptr (strstr (response.raw, "x-cerver-first: 1\r\nX-Cerver-First: 2\r\n"));
+	features_expect_header (&response, "Content-Length", "5");
+	test_check_null_ptr (strstr (response.raw, "X-Other"));
+	features_expect_no_header (&response, "Transfer-Encoding");
+	test_check_str_eq (response.body, "named", NULL);
+
+}
+
+// the limit of the headers of a response is the one of its cerver, also in the header that it adds to all of them
+static void test_features_long_headers (void) {
+
+	FeaturesResponse response;
+
+	features_get ("/features/headers/long", NULL, &response);
+	features_expect_status (&response, "HTTP/1.1 200");
+	test_check_str_eq (response.body, "long", NULL);
+
+	const char *header = strstr (response.raw, "\r\nX-Long: ");
+	test_check_ptr (header);
+	test_check_unsigned_eq (strspn (header + strlen ("\r\nX-Long: "), "l"), FEATURES_TEST_LONG_HEADER_SIZE, NULL);
+	test_check_null_ptr (strstr (response.raw, "X-Over"));
+	test_check_null_ptr (strstr (response.raw, "X-Second"));
+
+	// the values out of the range are changed to the nearest one
+	HttpCerver *http_cerver = (HttpCerver *) cerver_http_new ();
+	test_check_ptr (http_cerver);
+
+	static const size_t sizes[][2] = {
+		{ 1, CERVER_HTTP_MIN_MAX_RESPONSE_HEADERS_SIZE }, { SIZE_MAX, HTTP_HEADERS_BUFFER_LIMIT },
+		{ 1 << 17, 1 << 17 }, { 0, CERVER_HTTP_DEFAULT_MAX_RESPONSE_HEADERS_SIZE }
+	};
+
+	for (size_t idx = 0; idx < (sizeof (sizes) / sizeof (sizes[0])); idx++) {
+		cerver_http_set_max_response_headers_size (http_cerver, sizes[idx][0]);
+		test_check_unsigned_eq (http_cerver->max_response_headers_size, sizes[idx][1], NULL);
+		test_check_unsigned_eq (http_cerver->response_headers.max_length, sizes[idx][1], NULL);
+	}
+
+	cerver_http_set_max_response_headers_size (NULL, 0);
+
+	cerver_http_delete (http_cerver);
 
 }
 
@@ -1513,6 +1744,9 @@ static void features_tests (void) {
 	test_features_compression ();
 	test_features_filtered ();
 	test_features_stream ();
+	test_features_stream_abort ();
+	test_features_named_headers ();
+	test_features_long_headers ();
 	test_features_chunked_body ();
 	test_features_metrics ();
 	test_features_connection ();

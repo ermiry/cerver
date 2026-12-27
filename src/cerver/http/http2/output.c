@@ -562,6 +562,7 @@ static Http2OutputTurn http2_output_head (
 	const HttpHeaders *encoded[HTTP2_OUTPUT_HEAD_LISTS];
 	for (unsigned int index = 0; index < HTTP2_OUTPUT_HEAD_LISTS; index++) {
 		http_headers_init (&lists[index]);
+		lists[index].max_length = HTTP_HEADERS_BUFFER_LIMIT;
 
 		encoded[index] = &lists[index];
 	}

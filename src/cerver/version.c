@@ -2,6 +2,12 @@
 
 #include "cerver/utils/log.h"
 
+const char *cerver_version_get (void) {
+
+	return CERVER_VERSION;
+
+}
+
 // print full cerver version information
 void cerver_version_print_full (void) {
 

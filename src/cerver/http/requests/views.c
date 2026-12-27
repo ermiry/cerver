@@ -554,6 +554,17 @@ CerverHttpView cerver_http_part_filename (const CerverHttpPart *part) {
 
 }
 
+CerverHttpView cerver_http_part_original_filename (const CerverHttpPart *part) {
+
+	const String *filename = (part && http_multi_part_is_file (part)) ? part->original_filename : NULL;
+	const bool has_filename = filename && filename->str && filename->len;
+
+	return http_view_with_characters (
+		has_filename ? filename->str : NULL, has_filename ? (size_t) filename->len : 0
+	);
+
+}
+
 CerverHttpView cerver_http_part_saved_filename (const CerverHttpPart *part) {
 
 	const bool was_saved = part && http_multi_part_is_file (part) && (part->saved_filename_len > 0);

@@ -55,6 +55,7 @@ void *http_multi_part_new (void) {
 		multi_part->params = dlist_init (key_value_pair_delete, NULL);
 
 		multi_part->name = NULL;
+		multi_part->original_filename = NULL;
 
 		multi_part->generated_filename_len = 0;
 		(void) memset (multi_part->generated_filename, 0, HTTP_MULTI_PART_GENERATED_FILENAME_SIZE);
@@ -102,6 +103,7 @@ void http_multi_part_reset (MultiPart *multi_part) {
 		dlist_reset (multi_part->params);
 
 		multi_part->name = NULL;
+		multi_part->original_filename = NULL;
 
 		multi_part->generated_filename_len = 0;
 		(void) memset (multi_part->generated_filename, 0, HTTP_MULTI_PART_GENERATED_FILENAME_SIZE);

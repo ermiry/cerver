@@ -58,6 +58,9 @@ typedef struct Http2TestResponse {
 	char names[HTTP2_TEST_CLIENT_MAX_FIELDS][HTTP2_TEST_CLIENT_NAME_SIZE];
 	char values[HTTP2_TEST_CLIENT_MAX_FIELDS][HTTP2_TEST_CLIENT_VALUE_SIZE];
 
+	// the length of the longest value: only its start is kept when it does not fit
+	size_t longest_value;
+
 	// the bytes of the header block of the final response
 	size_t block_size;
 

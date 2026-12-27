@@ -101,6 +101,7 @@ void http_headers_init (HttpHeaders *headers) {
 	headers->fields_size = HTTP_HEADERS_FIELDS_SIZE;
 
 	headers->length = 0;
+	headers->max_length = HTTP_HEADERS_BUFFER_MAX;
 
 	headers->buffer = NULL;
 	headers->buffer_size = HTTP_HEADERS_BUFFER_SIZE;
@@ -152,7 +153,7 @@ static bool http_headers_reserve_lines (HttpHeaders *headers, const size_t neede
 
 	bool reserved = needed <= headers->buffer_size;
 
-	if (!reserved && (needed <= HTTP_HEADERS_BUFFER_MAX)) {
+	if (!reserved && (needed <= headers->max_length)) {
 		size_t size = headers->buffer_size;
 		while (size < needed) size *= http_headers_growth_factor;
 
@@ -233,7 +234,7 @@ static u8 http_headers_append (
 
 	// a value that can not fit is rejected before its length is added
 	if (
-		(value_length <= HTTP_HEADERS_BUFFER_MAX)
+		(value_length <= headers->max_length)
 		&& http_headers_reserve_fields (headers, headers->count + 1)
 		&& http_headers_reserve_lines (
 			headers, headers->length + http_headers_line_length (name_length, value_length)
@@ -415,7 +416,7 @@ static u8 http_headers_replace (
 	const unsigned int matches = http_headers_matches (headers, type, name, name_length, &matches_length);
 
 	if (
-		(value_length <= HTTP_HEADERS_BUFFER_MAX)
+		(value_length <= headers->max_length)
 		&& http_headers_reserve_fields (headers, headers->count - matches + 1)
 		&& http_headers_reserve_lines (
 			headers, headers->length - matches_length + http_headers_line_length (name_length, value_length)
@@ -447,8 +448,8 @@ void http_headers_log_rejected (
 
 	else {
 		cerver_log_warning (
-			"The %s header was not added, its value has %zu bytes and the %u headers have %zu of %d",
-			name, value_length, headers->count, headers->length, HTTP_HEADERS_BUFFER_MAX
+			"The %s header was not added, its value has %zu bytes and the %u headers have %zu of %zu",
+			name, value_length, headers->count, headers->length, headers->max_length
 		);
 	}
 

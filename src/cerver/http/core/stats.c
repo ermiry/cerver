@@ -35,6 +35,7 @@
 
 #include "cerver/http/core/custom.h"
 #include "cerver/http/core/http.h"
+#include "cerver/http/core/limiters.h"
 #include "cerver/http/core/internal.h"
 #include "cerver/http/core/recycle.h"
 #include "cerver/http/core/stats.h"
@@ -189,6 +190,20 @@ static void cerver_http_gone_stats_print (const HttpCerver *http_cerver) {
 
 }
 
+static void cerver_http_limiters_stats_print (const HttpCerver *http_cerver) {
+
+	for (const ListElement *le = cerver_http_limiters_first (http_cerver); le; le = le->next) {
+		const HttpLimiter *limiter = (const HttpLimiter *) le->data;
+
+		cerver_log_msg (
+			"Limiter %s: %zu limited - %zu saturated - %zu replaced", limiter->name->str,
+			CERVER_STATS_GET (limiter->n_limited), CERVER_STATS_GET (limiter->n_saturated),
+			CERVER_STATS_GET (limiter->n_replaced)
+		);
+	}
+
+}
+
 void cerver_http_all_stats_print (const HttpCerver *http_cerver) {
 
 	if (http_cerver) {
@@ -214,6 +229,8 @@ void cerver_http_all_stats_print (const HttpCerver *http_cerver) {
 		cerver_http_responses_stats_print (http_cerver);
 
 		cerver_http_gone_stats_print (http_cerver);
+
+		cerver_http_limiters_stats_print (http_cerver);
 	}
 
 }

@@ -2234,7 +2234,7 @@ static const DisconnectResponse disconnect_responses[] = {
 	{ "GET /large HTTP/1.1\r\nHost: localhost\r\n\r\n", "HTTP/1.1 200", DISCONNECT_LARGE_SIZE, false },
 	{ "GET /stream HTTP/1.1\r\nHost: localhost\r\n\r\n", "HTTP/1.1 200", DISCONNECT_LARGE_SIZE, true },
 	{ "GET /file HTTP/1.1\r\nHost: localhost\r\n\r\n", "HTTP/1.1 200", DISCONNECT_LARGE_SIZE, true },
-	{ "GET /video HTTP/1.1\r\nHost: localhost\r\nRange: bytes=0-\r\n\r\n", "HTTP/1.1 206", HTTP_RESPONSE_VIDEO_CHUNK_SIZE, false },
+	{ "GET /video HTTP/1.1\r\nHost: localhost\r\nRange: bytes=0-\r\n\r\n", "HTTP/1.1 206", CERVER_HTTP_DEFAULT_VIDEO_CHUNK_SIZE, false },
 	{ "GET /features/gzip HTTP/1.1\r\nHost: localhost\r\nAccept-Encoding: gzip\r\n\r\n", "HTTP/1.1 200", DISCONNECT_GZIP_LEAST_SIZE, false }
 };
 
