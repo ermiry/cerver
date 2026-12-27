@@ -1060,7 +1060,7 @@ static void client_start_set_dropped (const Client *client) {
 // a client that is ending, or without connections, does not get more of them, so only one thread is the last
 // the threads of a game cerver go through the connections of its clients with its lock
 static ClientConnectionTaken client_connection_take_from_cerver (
-	Cerver *cerver, Client *client, const Connection *connection
+	Cerver *cerver, Client *client, Connection *connection
 ) {
 
 	ClientConnectionTaken result = { false, false, false };
@@ -1070,6 +1070,9 @@ static ClientConnectionTaken client_connection_take_from_cerver (
 
 	result.taken = (dlist_remove (client->connections, connection, client_connection_same) != NULL);
 	result.disconnected = client->drop_client;
+
+	// a packet can have the connection for longer than the lobby
+	if (result.taken) connection->lobby = NULL;
 
 	// the application can take the connections out before their threads end,
 	// and the thread that runs an event of the client ends it after the action
