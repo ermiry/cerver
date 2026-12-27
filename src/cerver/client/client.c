@@ -2399,9 +2399,15 @@ unsigned int client_connection_get_next_packet (
 	unsigned int retval = 1;
 
 	if (client && connection) {
+		// a handler of the packet can not tear the client down: this thread still uses it
+		ClientThreadWork work;
+		client_thread_work_start (&work, client);
+
 		retval = (connection->protocol == PROTOCOL_UDP)
 			? client_connection_get_next_datagram (client, connection)
 			: client_connection_get_next_packet_actual (client, connection);
+
+		client_thread_work_end (&work);
 	}
 
 	return retval;

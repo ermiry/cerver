@@ -236,10 +236,15 @@ static void *client_connect_thread (void *client_connection_ptr) {
 		ClientConnection *cc = (ClientConnection *) client_connection_ptr;
 		Client *client = cc->client;
 
+		ClientThreadWork work;
+		client_thread_work_start (&work, client);
+
 		// triggers CLIENT_EVENT_CONNECTED or CLIENT_EVENT_CONNECTION_FAILED
 		if (!client_connect (cc->client, cc->connection)) {
 			client_start (cc->client);
 		}
+
+		client_thread_work_end (&work);
 
 		client_connection_aux_delete (cc);
 
@@ -283,8 +288,13 @@ static void *client_connect_to_cerver_thread (void *client_connection_ptr) {
 		ClientConnection *cc = (ClientConnection *) client_connection_ptr;
 		Client *client = cc->client;
 
+		ClientThreadWork work;
+		client_thread_work_start (&work, client);
+
 		// handles the packet with the cerver's information
 		(void) client_connect_to_cerver (cc->client, cc->connection);
+
+		client_thread_work_end (&work);
 
 		client_connection_aux_delete (cc);
 
@@ -416,7 +426,13 @@ static void *client_connection_start_wrapper (void *data_ptr) {
 		ClientConnection *cc = (ClientConnection *) data_ptr;
 		Client *client = cc->client;
 
+		ClientThreadWork work;
+		client_thread_work_start (&work, client);
+
 		(void) client_connect_and_start (cc->client, cc->connection);
+
+		client_thread_work_end (&work);
+
 		client_connection_aux_delete (cc);
 
 		client_async_thread_count (client, -1);
@@ -486,8 +502,14 @@ int client_connection_stop (Client *client, Connection *connection) {
 		(void) client_reference (client);
 		(void) connection_reference (connection);
 
+		// and it can not destroy it there
+		ClientThreadWork work;
+		client_thread_work_start (&work, client);
+
 		client_event_trigger (CLIENT_EVENT_CONNECTION_CLOSE, client, connection);
 		connection_end (connection);
+
+		client_thread_work_end (&work);
 
 		connection_unreference (connection);
 		client_unreference (client);
@@ -551,6 +573,34 @@ bool client_connection_is_registered (
 	}
 
 	return registered;
+
+}
+
+// the innermost work of this thread for a client that client_teardown () would wait for, NULL if it does none
+static __thread const ClientThreadWork *client_thread_work_current = NULL;
+
+void client_thread_work_start (ClientThreadWork *work, const Client *client) {
+
+	work->client = client;
+	work->previous = client_thread_work_current;
+
+	client_thread_work_current = work;
+
+}
+
+void client_thread_work_end (const ClientThreadWork *work) {
+
+	client_thread_work_current = work->previous;
+
+}
+
+// returns true if client_teardown () would wait for the current thread
+static bool client_thread_works_for (const Client *client) {
+
+	const ClientThreadWork *work = client_thread_work_current;
+	while (work && (work->client != client)) work = work->previous;
+
+	return work != NULL;
 
 }
 
@@ -768,6 +818,10 @@ static int client_connection_end_actual (Client *client, Connection *connection)
 		(void) connection_reference (connection);
 	}
 
+	// the connection is in the list until this thread takes it out, after its event
+	ClientThreadWork work = { NULL, NULL };
+	client_thread_work_start (&work, client);
+
 	if (client->lock) (void) pthread_mutex_unlock (client->lock);
 
 	switch (end) {
@@ -787,6 +841,8 @@ static int client_connection_end_actual (Client *client, Connection *connection)
 
 		default: retval = 1; break;
 	}
+
+	client_thread_work_end (&work);
 
 	if (owner) {
 		connection_unreference (connection);
@@ -1089,10 +1145,11 @@ u8 client_teardown (Client *client) {
 
 	u8 retval = 1;
 
+	// a thread can not wait for itself, also when the connection of an update thread came from another client;
 	// before anything changes: a teardown that another thread asks for meanwhile is never lost
-	if (client && client_teardown_is_own_thread (client)) {
+	if (client && (client_thread_works_for (client) || client_teardown_is_own_thread (client))) {
 		cerver_log_error (
-			"client_teardown () - client %s can not be destroyed from the update thread of one of its connections",
+			"client_teardown () - client %s can not be destroyed from a thread that receives from one of its connections or ends it",
 			client->name
 		);
 	}

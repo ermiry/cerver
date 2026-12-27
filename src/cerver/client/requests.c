@@ -85,6 +85,9 @@ static void *client_request_to_cerver_thread (void *cc_ptr) {
 		ClientConnection *cc = (ClientConnection *) cc_ptr;
 		Client *client = cc->client;
 
+		ClientThreadWork work;
+		client_thread_work_start (&work, client);
+
 		// a response that can not be read only closes the connection
 		(void) client_connection_read_direct (
 			cc->client, cc->connection
@@ -92,6 +95,8 @@ static void *client_request_to_cerver_thread (void *cc_ptr) {
 
 		// the response was handled, the app can end the connection
 		client_event_trigger (CLIENT_EVENT_CONNECTION_DATA, cc->client, cc->connection);
+
+		client_thread_work_end (&work);
 
 		client_connection_aux_delete (cc);
 
