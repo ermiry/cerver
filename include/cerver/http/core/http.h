@@ -206,6 +206,8 @@
 
 /** @brief The requests are not identified unless the cerver enables it. */
 #define CERVER_HTTP_DEFAULT_REQUEST_ID				false
+/** @brief Whether the traceparent of the requests is read by default. */
+#define CERVER_HTTP_DEFAULT_TRACE_CONTEXT			false
 
 /** @brief The responses are counted by their status code, from 100 to 599. */
 #define CERVER_HTTP_RESPONSES_STATUS_SIZE			600

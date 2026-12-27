@@ -74,6 +74,7 @@
 #include "cerver/threads/worker.h"
 
 #include "cerver/utils/base64.h"
+#include "cerver/utils/internal.h"
 #include "cerver/utils/log.h"
 #include "cerver/utils/utils.h"
 
@@ -1197,11 +1198,15 @@ static void http_receive_handle_endpoint (
 
 	const HttpMiddlewares *middlewares = &endpoint->resolved.middlewares;
 
+	cerver_log_context_set (http_receive->request->id, http_receive->request->trace_id);
+
 	if (http_middlewares_run_before (middlewares, http_receive)) {
 		http_receive_handler_run (http_receive, endpoint);
 	}
 
 	if (!http_receive_is_deferred (http_receive)) http_receive_handle_endpoint_end (http_receive, endpoint);
+
+	cerver_log_context_clear ();
 
 }
 
@@ -1319,7 +1324,9 @@ static unsigned int http_receive_authentication_run (
 	http_receive->handler_thread = pthread_self ();
 	http_receive->authenticating = true;
 
+	cerver_log_context_set (http_receive->request->id, http_receive->request->trace_id);
 	const unsigned int result = found->authentication_handler (http_receive);
+	cerver_log_context_clear ();
 
 	http_receive->authenticating = false;
 
@@ -1949,6 +1956,7 @@ static void http_receive_identify (HttpReceive *http_receive) {
 	HttpRequest *request = http_receive->request;
 
 	if (http_cerver->request_id) http_request_resolve_id (request);
+	if (http_cerver->trace_context) http_request_resolve_trace_id (request);
 
 	cerver_http_proxy_resolve_client_ip (
 		http_cerver,
@@ -2977,7 +2985,11 @@ void http_receive_dispatch_end (HttpReceive *http_receive) {
 	const bool endpoint = (http_receive->type != HTTP_RECEIVE_TYPE_FILE)
 		&& (http_receive->dispatch == HTTP_RECEIVE_DISPATCH_ENDPOINT) && http_receive->endpoint;
 
-	if (endpoint) http_receive_handle_endpoint_end (http_receive, http_receive->endpoint);
+	if (endpoint) {
+		cerver_log_context_set (http_receive->request->id, http_receive->request->trace_id);
+		http_receive_handle_endpoint_end (http_receive, http_receive->endpoint);
+		cerver_log_context_clear ();
+	}
 
 	http_receive_dispatch_answered (http_receive);
 

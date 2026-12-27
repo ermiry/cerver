@@ -81,6 +81,14 @@ void cerver_http_set_request_id (
 
 }
 
+void cerver_http_set_trace_context (
+	HttpCerver *http_cerver, const bool trace_context
+) {
+
+	if (http_cerver) http_cerver->trace_context = trace_context;
+
+}
+
 void cerver_http_set_compression_min_size (
 	HttpCerver *http_cerver, const size_t min_size
 ) {

@@ -131,6 +131,18 @@ CerverHttpView cerver_http_request_id (const CerverHttpContext *context) {
 
 }
 
+CerverHttpView cerver_http_request_trace_id (const CerverHttpContext *context) {
+
+	const HttpRequest *request = http_context_request (context);
+
+	const bool traced = request && request->trace_id[0];
+
+	return http_view_with_characters (
+		traced ? request->trace_id : NULL, traced ? HTTP_REQUEST_TRACE_ID_LENGTH : 0
+	);
+
+}
+
 CerverHttpView cerver_http_request_client_ip (const CerverHttpContext *context) {
 
 	const HttpRequest *request = http_context_request (context);

@@ -261,6 +261,12 @@ struct _HttpCerver {
 	bool date_header;
 	/** @brief cerver identifies each request. */
 	bool request_id;
+	/**
+	 * @brief The traceparent of every request is read, see cerver_http_set_trace_context ().
+	 *
+	 * @since 3.0b-33
+	 */
+	bool trace_context;
 
 	/** @brief The smallest body that the endpoints with the compression setting compress. */
 	size_t compression_min_size;

@@ -235,6 +235,7 @@ HttpCerver *cerver_http_new (void) {
 
 		http_cerver->date_header = CERVER_HTTP_DEFAULT_DATE_HEADER;
 		http_cerver->request_id = CERVER_HTTP_DEFAULT_REQUEST_ID;
+		http_cerver->trace_context = CERVER_HTTP_DEFAULT_TRACE_CONTEXT;
 
 		http_cerver->compression_min_size = HTTP_COMPRESSION_DEFAULT_MIN_SIZE;
 		http_cerver->compression_level = HTTP_COMPRESSION_DEFAULT_LEVEL;
