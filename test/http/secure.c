@@ -2235,6 +2235,11 @@ static void secure_unread (const char *request, const int send_buffer) {
 	secure_client_thread (client, secure_thread_request, SECURE_EVENTS_THREAD);
 	secure_client_delete (client);
 
+	// its connection ends before the one that is counted
+	struct timespec ended;
+	(void) clock_gettime (CLOCK_MONOTONIC, &ended);
+	while (secure_server_connections (server) && (secure_seconds_since (&ended) < SECURE_UNREAD_WAIT)) secure_pause ();
+
 	if (send_buffer) secure_server_send_buffer (server, send_buffer);
 
 	client = secure_client_connect (server);
