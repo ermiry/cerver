@@ -61,6 +61,9 @@ extern "C" {
 /** @internal @brief The bytes of the buffer of the reads of the backend of epoll, one for all its sockets. */
 #define EVENT_BACKEND_BUFFER_SIZE			(1u << 16)
 
+/** @internal @brief The most bytes of a single send: a backend can keep its length and its result in 32 bits. */
+#define EVENT_BACKEND_SEND_MAX_SIZE			((size_t) 1 << 30)
+
 /** @internal @brief What a handle of a backend is, its owner reads it to know what completed. */
 typedef enum EventHandleType {
 
@@ -340,7 +343,7 @@ static inline unsigned int event_backend_receive (EventBackend *backend, EventHa
  * @param[in,out] backend the backend
  * @param[in,out] handle the handle of the socket, without #EVENT_OPERATION_SEND
  * @param[in] data the bytes, that stay valid and are not changed until the completion
- * @param[in] length how many, more than 0
+ * @param[in] length how many, more than 0; the ones after #EVENT_BACKEND_SEND_MAX_SIZE are not taken by this send
  * @return 0 on success, 1 on error
  */
 static inline unsigned int event_backend_send (
@@ -349,7 +352,9 @@ static inline unsigned int event_backend_send (
 
 	backend->stats.n_sends += 1;
 
-	return backend->send (backend, handle, data, length);
+	return backend->send (
+		backend, handle, data, (length < EVENT_BACKEND_SEND_MAX_SIZE) ? length : EVENT_BACKEND_SEND_MAX_SIZE
+	);
 
 }
 
