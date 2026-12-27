@@ -1166,6 +1166,94 @@ static void test_lifecycle_delete_removed_reconnecting (void) {
 
 }
 
+static u8 lifecycle_teardown_result = 0;
+
+// tears down the client in the event of its connection that closes: it is refused, and the async one waits for the event
+static void *lifecycle_closing_teardown (void *event_data_ptr) {
+
+	Client *client = (Client *) ((ClientEventData *) event_data_ptr)->client;
+
+	client_event_data_delete ((ClientEventData *) event_data_ptr);
+
+	lifecycle_teardown_result = client_teardown (client);
+	test_check_unsigned_eq (client_teardown_async (client), 0, NULL);
+
+	return NULL;
+
+}
+
+static Client *lifecycle_closing_teardown_create (void) {
+
+	lifecycle_teardown_result = 0;
+
+	return lifecycle_closing_create (lifecycle_closing_teardown);
+
+}
+
+// client_teardown () in the event of a connection that the application ends, or that the server closed
+static void test_lifecycle_teardown_event (void) {
+
+	LifecycleServer *server = lifecycle_server_start (LIFECYCLE_BEHAVIOR_HOLD);
+	Client *client = lifecycle_closing_teardown_create ();
+	Connection *connection = lifecycle_connect (client, server);
+	test_check_int_eq (client_connection_end (client, connection), 0, NULL);
+	lifecycle_released_expect ();
+	test_check_unsigned_eq (lifecycle_teardown_result, 1, NULL);
+	lifecycle_server_stop (server);
+
+	server = lifecycle_server_start (LIFECYCLE_BEHAVIOR_CLOSE);
+	client = lifecycle_closing_teardown_create ();
+	(void) lifecycle_connect (client, server);
+	lifecycle_released_expect ();
+	test_check_unsigned_eq (lifecycle_teardown_result, 1, NULL);
+	lifecycle_server_stop (server);
+
+}
+
+// client_teardown () in the event of a connection that the application only closes, with and without its close packet
+static void test_lifecycle_teardown_stopped (void) {
+
+	LifecycleServer *server = lifecycle_server_start (LIFECYCLE_BEHAVIOR_HOLD);
+
+	Client *client = lifecycle_closing_teardown_create ();
+	Connection *connection = lifecycle_connection_create (client, server->port);
+	test_check_unsigned_eq (client_connect (client, connection), 0, NULL);
+	test_check_int_eq (client_connection_close (client, connection), 0, NULL);
+	lifecycle_released_expect ();
+	test_check_unsigned_eq (lifecycle_teardown_result, 1, NULL);
+
+	client = lifecycle_closing_teardown_create ();
+	connection = lifecycle_connection_create (client, server->port);
+	test_check_unsigned_eq (client_connect (client, connection), 0, NULL);
+	test_check_int_eq (client_connection_stop (client, connection), 0, NULL);
+	lifecycle_released_expect ();
+	test_check_unsigned_eq (lifecycle_teardown_result, 1, NULL);
+
+	lifecycle_server_stop (server);
+
+}
+
+// client_teardown () in the event of a connection that was taken out of its client, whose thread still uses it
+static void test_lifecycle_teardown_removed (void) {
+
+	LifecycleServer *server = lifecycle_server_start (LIFECYCLE_BEHAVIOR_HOLD);
+
+	Client *client = lifecycle_closing_teardown_create ();
+	Connection *removed = lifecycle_connect (client, server);
+
+	test_check_unsigned_eq (client_connection_remove (client, removed), 0, NULL);
+
+	// its thread receives an end, like when the server closes it, and it still belongs to the test
+	lifecycle_connection_shut (removed);
+	lifecycle_released_expect ();
+	test_check_unsigned_eq (lifecycle_teardown_result, 1, NULL);
+
+	connection_delete (removed);
+
+	lifecycle_server_stop (server);
+
+}
+
 static bool lifecycle_delete_removes = false;
 
 // the handler runs in the update thread of the connection
@@ -1528,6 +1616,134 @@ static void test_lifecycle_connect_to_cerver_info (void) {
 
 }
 
+// client_teardown () in a handler of the packet that client_connect_to_cerver () reads: it is refused, the connect goes on
+static void test_lifecycle_connect_to_cerver_teardown (void) {
+
+	LifecycleServer *server = lifecycle_server_start (LIFECYCLE_BEHAVIOR_SPLIT);
+
+	Client *client = lifecycle_client_create ();
+	client_set_max_received_packet_size (client, LIFECYCLE_SPLIT_MAX_PACKET_SIZE);
+	client_set_app_handlers (client, handler_create (lifecycle_refused_handler), NULL);
+	handler_set_direct_handle (client->app_packet_handler, true);
+
+	__atomic_store_n (&lifecycle_refused, 0, __ATOMIC_SEQ_CST);
+
+	Connection *connection = lifecycle_connection_create (client, server->port);
+	test_check_unsigned_eq (client_connect_to_cerver (client, connection), 0, NULL);
+	test_check_unsigned_eq (__atomic_load_n (&lifecycle_refused, __ATOMIC_SEQ_CST), 1, NULL);
+	test_check_true (connection->active);
+
+	test_check_unsigned_eq (client_teardown (client), 0, NULL);
+
+	lifecycle_server_stop (server);
+
+}
+
+// client_teardown () in a handler of a packet that the application reads by itself: the client is not destroyed
+static void test_lifecycle_receive_teardown (void) {
+
+	LifecycleServer *server = lifecycle_server_start (LIFECYCLE_BEHAVIOR_SPLIT);
+
+	for (unsigned int i = 0; i < 2; i++) {
+		Client *client = lifecycle_client_create ();
+		client_set_max_received_packet_size (client, LIFECYCLE_SPLIT_MAX_PACKET_SIZE);
+		client_set_app_handlers (client, handler_create (lifecycle_refused_handler), NULL);
+		handler_set_direct_handle (client->app_packet_handler, true);
+
+		__atomic_store_n (&lifecycle_refused, 0, __ATOMIC_SEQ_CST);
+
+		Connection *connection = lifecycle_connection_create (client, server->port);
+		test_check_unsigned_eq (client_connect (client, connection), 0, NULL);
+
+		if (i) test_check_unsigned_eq (client_connection_get_next_packet (client, connection), 0, NULL);
+		else {
+			while (!__atomic_load_n (&lifecycle_refused, __ATOMIC_SEQ_CST)) {
+				test_check_unsigned_eq (client_receive (client, connection), 0, NULL);
+			}
+		}
+
+		test_check_unsigned_eq (__atomic_load_n (&lifecycle_refused, __ATOMIC_SEQ_CST), 1, NULL);
+		test_check_unsigned_eq (client_teardown (client), 0, NULL);
+	}
+
+	lifecycle_server_stop (server);
+
+}
+
+static unsigned int lifecycle_async_refused = 0;
+
+static void *lifecycle_async_teardown (void *event_data_ptr) {
+
+	Client *client = (Client *) ((ClientEventData *) event_data_ptr)->client;
+
+	client_event_data_delete ((ClientEventData *) event_data_ptr);
+	if (client_teardown (client)) test_counter_add (&lifecycle_async_refused);
+
+	return NULL;
+
+}
+
+static Client *lifecycle_async_teardown_create (const ClientEventType event) {
+
+	__atomic_store_n (&lifecycle_async_refused, 0, __ATOMIC_SEQ_CST);
+
+	Client *client = client_create ();
+	test_check_ptr (client);
+	test_check_unsigned_eq (
+		client_event_register (client, event, lifecycle_async_teardown, NULL, NULL, false, false), 0, NULL
+	);
+
+	return client;
+
+}
+
+static void lifecycle_async_teardown_expect (Client *client) {
+
+	test_check_unsigned_eq (
+		test_wait_counter (&lifecycle_async_refused, 1, TEST_WAIT_SECONDS), 1, "client_teardown () waits for its own thread"
+	);
+
+	test_check_unsigned_eq (client_teardown (client), 0, NULL);
+
+}
+
+// client_teardown () in the events that run in the thread of an async connect or request: it is refused
+static void test_lifecycle_async_teardown (void) {
+
+	LifecycleServer *server = lifecycle_server_start (LIFECYCLE_BEHAVIOR_ECHO);
+
+	Client *client = lifecycle_async_teardown_create (CLIENT_EVENT_CONNECTED);
+	test_check_unsigned_eq (
+		client_connect_async (client, lifecycle_connection_create (client, server->port)), 0, NULL
+	);
+	lifecycle_async_teardown_expect (client);
+
+	client = lifecycle_async_teardown_create (CLIENT_EVENT_CONNECTED);
+	test_check_unsigned_eq (
+		client_connect_and_start_async (client, lifecycle_connection_create (client, server->port)), 0, NULL
+	);
+	lifecycle_async_teardown_expect (client);
+
+	client = lifecycle_async_teardown_create (CLIENT_EVENT_CONNECTION_FAILED);
+	Connection *connection = lifecycle_connection_create (client, lifecycle_closed_port ());
+	connection_set_max_sleep (connection, LIFECYCLE_FAILED_MAX_SLEEP);
+	test_check_unsigned_eq (client_connect_to_cerver_async (client, connection), 0, NULL);
+	lifecycle_async_teardown_expect (client);
+
+	client = lifecycle_async_teardown_create (CLIENT_EVENT_CONNECTION_DATA);
+	connection = lifecycle_connection_create (client, server->port);
+	test_check_unsigned_eq (client_connect (client, connection), 0, NULL);
+
+	Packet *request = packet_create_request (PACKET_TYPE_APP, LIFECYCLE_REQUEST_TYPE);
+	test_check_ptr (request);
+	test_check_unsigned_eq (client_request_to_cerver_async (client, connection, request), 0, NULL);
+	lifecycle_async_teardown_expect (client);
+	packet_delete (request);
+
+	lifecycle_server_stop (server);
+
+}
+
 // the same client connects again after its connections ended,
 // from the app (the client keeps running) and from the cerver (the client stopped)
 static void test_lifecycle_reconnect (void) {
@@ -1807,6 +2023,9 @@ int main (int argc, char **argv) {
 	test_lifecycle_delete_close_packet ();
 	test_lifecycle_delete_together ();
 	test_lifecycle_delete_removed_reconnecting ();
+	test_lifecycle_teardown_event ();
+	test_lifecycle_teardown_stopped ();
+	test_lifecycle_teardown_removed ();
 	test_lifecycle_delete_held ();
 	test_lifecycle_connect_async ();
 	test_lifecycle_connect_async_failed ();
@@ -1817,6 +2036,9 @@ int main (int argc, char **argv) {
 	test_lifecycle_next_packet ();
 	test_lifecycle_next_packet_too_big ();
 	test_lifecycle_connect_to_cerver_info ();
+	test_lifecycle_connect_to_cerver_teardown ();
+	test_lifecycle_receive_teardown ();
+	test_lifecycle_async_teardown ();
 	test_lifecycle_connect_and_start_async ();
 	test_lifecycle_reconnect ();
 	test_lifecycle_request_async ();
