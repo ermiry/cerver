@@ -43,6 +43,13 @@ be compiled again.
   `http_static_path_set_precompressed ()`. Also some that are only for cerver: `http_cerver_metrics_append ()`,
   `http_conditional_range_applies ()`, `http_range_parse ()`, `http_request_resolve_trace_id ()` and
   `http_request_trace_id_parse ()`.
+- **A files cerver ends the connection of a client that asks to send a file with a header that is missing or not valid.**
+  The client gets the same error as before, `CERVER_ERROR_SEND_FILE`, and then the end of its connection, because the bytes
+  of the file come after its packet. A client that keeps using that connection after the error needs to connect again. A
+  request that comes from a load balancer does not end it, because all the clients of the balancer share it. A cerver
+  without files does not change: it answers with the error, and the connection goes on.
+- **The packets that `connection_send_packet ()` has of a peer of an UDP cerver are deleted when the peer is removed.** No
+  thread sends them.
 
 ## 2.1b-40 (from 2.1b-39)
 
