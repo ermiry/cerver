@@ -1034,6 +1034,10 @@ unsigned int client_receive (
 			(void) client_reference (client);
 			(void) connection_reference (connection);
 
+			// a connection without an update thread does not have them yet
+			connection->receive_handle.client = client;
+			connection->receive_handle.connection = connection;
+
 			retval = client_receive_internal (
 				client, connection,
 				packet_buffer, connection->receive_packet_buffer_size
