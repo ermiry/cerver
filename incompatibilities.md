@@ -3,6 +3,30 @@
 The changes of each version that can break code, binaries or peers built with the version before it, the newest first.
 Unlike `CHANGELOG.md`, which only has the current version, every entry stays here.
 
+## 2.0.7 (from 2.0.6)
+
+An application does not need to be built again: no function of the API changes, and a `Client` has new fields in the places
+that were empty, so its size and the positions of the other fields do not change.
+
+- **`client_teardown ()` returns 1 in the `CLIENT_EVENT_CONNECTION_CLOSE` of a connection that the same thread ends,** in
+  the handler of a packet that the application reads, like with `client_connect_to_cerver ()`, and in the events of an async
+  connect or request. It waited forever, or it released a client that the thread still used. The client does not change:
+  use `client_teardown_async ()` there. It also returns 1 when another thread already tears the client down.
+- **`client_teardown_async ()` returns 0 and does nothing when the client is already being torn down.** The connections that
+  end trigger their event again, and its action can call it more than once.
+- **`client_delete ()` can be called in `CLIENT_EVENT_CONNECTION_CLOSE`,** when the action does not have its own thread. The
+  memory of the client and its data are released when the last of its update threads ends, so the `delete_data` of a client
+  can run after `client_delete ()` returns, and in one of those threads.
+- **`cerver_teardown ()` waits for the handlers of the admins before it releases the clients, the lobbies and the data of
+  the cerver.** All of them share a wait of 4 seconds (`CERVER_DRAIN_GRACE_TIMEOUT`) after the timeout of the poll of the
+  admins. When one does not end, the memory of the cerver is not released, like the one of a cerver that was not drained,
+  and it logs a warning. A handler of the admins that waits for the end of a client does not get it.
+- **The player of an admin leaves its lobby when the admin ends,** like the one of any other client.
+- **`balancer_teardown ()` shuts down the connections with the services when its clients do not end in the drain timeout,**
+  so a client that waits for a service that does not read ends. It also does it when a handler of the admins does not end.
+  When a client or a handler still does not end, the memory of the balancer, its services and its client is not released,
+  and it logs a warning.
+
 ## 2.0.6 (from 2.0.5)
 
 An application does not need to be built again: no structure and no function of the API changes.
