@@ -28,6 +28,7 @@
 #include <cerver/http/core/pairs.h>
 #include <cerver/http/core/public.h>
 #include <cerver/http/core/routes.h>
+#include <cerver/http/core/stats.h>
 #include <cerver/http/parser/parser.h>
 #include <cerver/http/requests/request.h>
 #include <cerver/http/responses/response.h>
@@ -615,6 +616,8 @@ static bool faults_http_tree_settings (HttpCerver *http_cerver) {
 		complete = cerver_http_group_get (child, "/:id", faults_http_handler) && cerver_http_group_get (child, "/list", faults_http_handler)
 			&& cerver_http_group_get (child, "/last", faults_http_handler);
 	}
+
+	if (!http_cerver->tree || !http_cerver->tree->groups) cerver_http_all_stats_print (http_cerver);
 
 	if (!http_cerver->tree) {
 		test_check_null_ptr (cerver_http_routes_error (http_cerver));
