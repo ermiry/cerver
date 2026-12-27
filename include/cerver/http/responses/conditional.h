@@ -11,6 +11,7 @@
 #include <time.h>
 
 #include <sys/stat.h>
+#include <sys/types.h>
 
 #include "cerver/config.h"
 
@@ -24,7 +25,7 @@
 /**
  * @brief The size of the longest entity tag that cerver generates, with its terminator.
  *
- * A weak one of a file is `W/"<size>-<mtime>"` and a strong one of a body is `"<hash>-gzip"`.
+ * One of a file is `"<size>-<hash>"`, with `W/` when it is weak, and one of a body is `"<hash>-gzip"`.
  */
 #define HTTP_ETAG_SIZE					48
 
@@ -56,7 +57,13 @@ CERVER_PUBLIC size_t http_etag_from_data (
 );
 
 /**
- * @brief Writes the weak entity tag of a file, from its size and its modification time.
+ * @brief Writes the entity tag of a file: its size, and a hash of its modification and its change times, with their
+ * nanoseconds, and its inode.
+ *
+ * It is strong, so a client can resume a download with it. The one of a file modified in the last two seconds, or
+ * that has a time in the future, is weak: it could change again without another time. Both have the same opaque tag.
+ *
+ * @note The same file has another inode in each replica of a service, so it also has another entity tag there.
  *
  * @param[in] file_status the status of the file
  * @param[out] etag where the entity tag is written, at least #HTTP_ETAG_SIZE bytes
@@ -97,6 +104,65 @@ CERVER_PUBLIC bool http_conditional_not_modified (
 	const struct _HttpRequest *request,
 	const char *etag, const size_t etag_length,
 	const time_t last_modified
+);
+
+/**
+ * @brief Returns whether the Range of a request is used: it has one, and it has no If-Range or its If-Range is the
+ * entity tag, with the strong comparison (RFC 9110 section 13.1.5). An If-Range with a date is never used.
+ *
+ * @param[in] request the request
+ * @param[in] etag the entity tag of the response
+ * @param[in] etag_length the length of the entity tag, 0 without one
+ * @return true if the range is used; false for a NULL request
+ * @note For the internal methods of cerver.
+ * @since 2.0.4
+ */
+CERVER_PRIVATE bool http_conditional_range_applies (
+	const struct _HttpRequest *request,
+	const char *etag, const size_t etag_length
+);
+
+/**
+ * @brief What a Range asks for.
+ */
+typedef enum HttpRangeResult {
+
+	/** @brief The whole file: another unit, more than one range, or a value that is not valid. */
+	HTTP_RANGE_RESULT_NONE				= 0,
+	/** @brief A part of the file. */
+	HTTP_RANGE_RESULT_PARTIAL			= 1,
+	/** @brief Nothing that the file has, it is answered with 416. */
+	HTTP_RANGE_RESULT_UNSATISFIABLE		= 2
+
+} HttpRangeResult;
+
+/**
+ * @brief A part of a file.
+ */
+typedef struct HttpRange {
+
+	/** @brief Its first byte. */
+	off_t start;
+	/** @brief How many bytes it has. */
+	size_t length;
+	/** @brief The size of the file. */
+	off_t file_size;
+
+} HttpRange;
+
+/**
+ * @brief Parses a Range with a single range of bytes (RFC 9110 section 14.1.2).
+ *
+ * @param[in] value the value, it can be NULL
+ * @param[in] length its length
+ * @param[in] file_size the size of the file
+ * @param[out] range the part of the file, only valid with #HTTP_RANGE_RESULT_PARTIAL
+ * @return what it asks for
+ * @note For the internal methods of cerver.
+ * @since 2.0.4
+ */
+CERVER_PRIVATE HttpRangeResult http_range_parse (
+	const char *value, const size_t length, const off_t file_size, HttpRange *range
 );
 
 /** @} */
