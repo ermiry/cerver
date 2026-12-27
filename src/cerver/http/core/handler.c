@@ -3154,6 +3154,18 @@ u8 http_receive_connection_reset (const int sock_fd) {
 
 }
 
+void http_receive_connection_cut (Socket *socket) {
+
+	if (http_receive_connection_reset (socket->sock_fd)) {
+		// the close of the socket is a reset, after the end of what was sent
+		const struct linger linger = { 1, 0 };
+		(void) setsockopt (socket->sock_fd, SOL_SOCKET, SO_LINGER, &linger, sizeof (struct linger));
+
+		if (socket->tls) tls_connection_cut (socket->tls);
+	}
+
+}
+
 // closes the connection after its response was sent
 // the data that the client already sent is read first,
 // because a close () with unread data answers with a RST that can destroy the response
@@ -3169,7 +3181,7 @@ void http_receive_close (
 	const int sock_fd = connection->socket->sock_fd;
 
 	if (http_receive->reset_connection && (sock_fd > -1)) {
-		(void) http_receive_connection_reset (sock_fd);
+		http_receive_connection_cut (connection->socket);
 
 		connection_close (connection);
 	}

@@ -759,6 +759,16 @@ CERVER_HIDDEN u8 http_receive_connection_reset (const int sock_fd);
 
 /**
  * @internal
+ * @brief Resets the connection of a response that was cut, before it is closed. One that can not be reset, with the TLS of
+ * the kernel, ends without its close_notify.
+ *
+ * @param[in,out] socket the socket of the connection
+ * @since 2.1b-41
+ */
+CERVER_HIDDEN void http_receive_connection_cut (struct _Socket *socket);
+
+/**
+ * @internal
  * @brief The value that a parser callback returns: the parser stops when the request was rejected or its client is
  * gone.
  *

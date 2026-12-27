@@ -1358,6 +1358,14 @@ void tls_connection_close (TlsConnection *connection) {
 
 }
 
+void tls_connection_cut (TlsConnection *connection) {
+
+	(void) pthread_mutex_lock (&connection->mutex);
+	connection->failed = true;
+	(void) pthread_mutex_unlock (&connection->mutex);
+
+}
+
 // the close_notify with the mutex held; with kTLS the alert leaves at once, so it only goes after the data
 // that waits, and a socket that does not take that data now gets no alert
 static void tls_connection_close_notify_now (TlsConnection *connection) {

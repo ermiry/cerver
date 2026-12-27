@@ -636,6 +636,15 @@ CERVER_HIDDEN void tls_connection_close (TlsConnection *connection);
 
 /**
  * @internal
+ * @brief Ends the session without a close_notify: its peer knows that what it received was cut.
+ *
+ * @param[in,out] connection the connection
+ * @since 2.1b-41
+ */
+CERVER_HIDDEN void tls_connection_cut (TlsConnection *connection);
+
+/**
+ * @internal
  * @brief Writes the close_notify once and sends what the socket takes now, without waiting: the close of a
  * connection of an event loop. A later tls_connection_close () does nothing.
  *
