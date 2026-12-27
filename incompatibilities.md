@@ -26,9 +26,10 @@ new fields between the other ones: an application that uses its fields needs to 
   timeout,** so a client that waits for a service that does not read ends. It also does it when a handler of the admins
   does not end. When a client or a handler still does not end, the memory of the balancer, its services and its client
   is not released, and it logs a warning.
-- **An HTTP response that is still being sent when the time of the drain and three seconds of its grace passed is cut,**
-  also when its client reads it and when its send timeout is longer. Before, the cerver was not drained with it: its
-  memory was not released. A request whose handler still works is not cut.
+- **An HTTP response that is still being sent when the time of the drain and three seconds of its grace passed is cut
+  when its client does not read it,** also with a longer send timeout. In the last quarter of a second of the grace all
+  of them are cut, also one that starts then and whose client reads it. Before, the cerver was not drained with them:
+  its memory was not released. A request whose handler still works is not cut. A drain timeout of 0 cuts nothing.
 - **A request of a pipeline that comes after a response with a file is handled when the file left,** when the handlers
   run in the event loop. The process has one open file for each connection, not one for each request that waits. A file
   that ends before its length ends the connection, and the requests after it are not handled.
