@@ -3645,6 +3645,7 @@ static u32 http2_tunnel_window_take (Http2Stream *stream, const size_t length, i
 
 		size_t fits = (length < (size_t) window) ? length : (size_t) window;
 		if (fits > max_size) fits = max_size;
+		if (fits > HTTP2_DATA_MAX_SIZE) fits = HTTP2_DATA_MAX_SIZE;
 
 		taken = (u32) fits;
 		stream->send_window -= (i64) taken;
