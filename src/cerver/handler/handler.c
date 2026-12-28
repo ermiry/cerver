@@ -321,9 +321,10 @@ static bool handler_cerver_stopped (const void *handler_ptr) {
 
 }
 
+// a client without connections can connect again, its handlers wait for it until its teardown
 static bool handler_client_stopped (const void *handler_ptr) {
 
-	return !client_is_running (((const Handler *) handler_ptr)->client);
+	return client_teardown_is_requested (((const Handler *) handler_ptr)->client);
 
 }
 
@@ -460,11 +461,11 @@ static void handler_do_while_cerver (Handler *handler) {
 
 }
 
-// while client is running, check for new jobs and handle them
+// until the teardown of the client, check for new jobs and handle them
 static void handler_do_while_client (Handler *handler) {
 
 	HandlerData *handler_data = handler_data_new ();
-	while (client_is_running (handler->client)) {
+	while (!client_teardown_is_requested (handler->client)) {
 		Job *job = (Job *) job_queue_pull_interruptible (
 			handler->job_queue, handler_client_stopped, handler
 		);
@@ -615,7 +616,12 @@ int handler_start (Handler *handler) {
 	int retval = 1;
 
 	if (handler) {
-		if (handler->type != HANDLER_TYPE_NONE) {
+		// the one of a client that starts again still has its thread
+		if ((handler->type == HANDLER_TYPE_CLIENT) && handler->joinable) {
+			retval = 0;
+		}
+
+		else if (handler->type != HANDLER_TYPE_NONE) {
 			if (!thread_create_joinable (
 				&handler->thread_id,
 				(void *(*)(void *)) handler_do,

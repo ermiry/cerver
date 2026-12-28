@@ -1092,7 +1092,14 @@ bool client_teardown_is_requested (const Client *client) {
 // it never runs in an update thread of the client
 static void client_teardown_actual (Client *client) {
 
+	__atomic_store_n (&client->running, false, __ATOMIC_SEQ_CST);
+
+	client_teardown_cancel_connects (client);
+
 	client_teardown_wait_async (client);
+
+	// an async connect could have started it again
+	__atomic_store_n (&client->running, false, __ATOMIC_SEQ_CST);
 
 	client_teardown_connections (client);
 
@@ -1155,10 +1162,6 @@ u8 client_teardown (Client *client) {
 	}
 
 	else if (client && !__atomic_exchange_n (&client->tearing_down, true, __ATOMIC_ACQ_REL)) {
-		__atomic_store_n (&client->running, false, __ATOMIC_SEQ_CST);
-
-		client_teardown_cancel_connects (client);
-
 		client_teardown_actual (client);
 
 		retval = 0;
