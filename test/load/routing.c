@@ -29,6 +29,7 @@
 #include <cerver/load/end.h>
 #include <cerver/load/service.h>
 #include <cerver/load/start.h>
+#include <cerver/network/socket.h>
 #include <cerver/packets/packets.h>
 
 #include "../test.h"
@@ -88,6 +89,7 @@
 #define ROUTING_FILES_NAME				"routing.txt"
 #define ROUTING_FILES_MODE				0755
 #define ROUTING_FILES_SIZE				(1 << 20)
+#define ROUTING_FILES_BYTES				(1 << 10)
 
 #define ROUTING_AUTH_TRIES				1
 #define ROUTING_CREDENTIALS				"credentials"
@@ -1410,6 +1412,42 @@ static void routing_files (const u32 request_type, const char *uploads_path) {
 
 }
 
+// the bytes of a file that follow its packet end the connection of its client, but not the one of its service
+static void test_routing_files_bytes (void) {
+
+	routing_counters_reset ();
+
+	RoutingBalancer routing;
+	routing_balancer_create (&routing, BALANCER_TYPE_ROUND_ROBIN);
+	for (unsigned int i = 0; i < ROUTING_SERVICES; i++) {
+		routing.services[i].files = true;
+		routing_service_start (&routing.services[i]);
+	}
+
+	routing_balancer_start (&routing);
+
+	RoutingClient good = routing_client_connect (routing.port);
+	RoutingClient files = routing_client_connect (routing.port);
+
+	char bytes[ROUTING_FILES_BYTES];
+	(void) memset (bytes, 0xFF, ROUTING_FILES_BYTES);
+
+	routing_client_send_file_request (&files, REQUEST_PACKET_TYPE_SEND_FILE);
+	test_check_int_eq (
+		(int) send (files.connection->socket->sock_fd, bytes, ROUTING_FILES_BYTES, MSG_NOSIGNAL), ROUTING_FILES_BYTES, NULL
+	);
+
+	test_check (routing_client_stopped (&files), "the client that sent the bytes of a file goes on");
+
+	routing_client_send_many (&good, 0, ROUTING_PACKETS);
+	routing_check_echoes (ROUTING_PACKETS);
+
+	routing_client_end (&files);
+	routing_client_end (&good);
+	routing_stop (&routing);
+
+}
+
 static void test_routing_files_get (void) { routing_files (REQUEST_PACKET_TYPE_GET_FILE, NULL); }
 
 static void test_routing_files_send (void) { routing_files (REQUEST_PACKET_TYPE_SEND_FILE, ROUTING_FILES_PATH); }
@@ -1446,6 +1484,7 @@ void routing_tests (void) {
 	test_routing_files_get ();
 	test_routing_files_send ();
 	test_routing_files_send_reject ();
+	test_routing_files_bytes ();
 
 	test_routing_teardown_stuck ();
 	test_routing_teardown_kept ();
