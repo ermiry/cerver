@@ -442,8 +442,8 @@ CERVER_PUBLIC Client *client_new (void);
  * The client is kept to be reused, up to #CLIENT_RECYCLE_LIMIT.
  *
  * It ends the connections of the client. It does not wait for the threads of the ones that were taken out of it, that
- * keep the memory and the data of the client until they end. A client whose packet handlers have their own threads is
- * ended with client_teardown (), that waits for every thread.
+ * keep the memory and the data of the client until they end. It waits for the threads of its packet handlers, or the
+ * last of those threads does; the handler that calls it is released when its method returns.
  *
  * It is called once, when no other thread of the application uses the client, and never together with
  * client_teardown (), that also triggers CLIENT_EVENT_CONNECTION_CLOSE.
@@ -553,8 +553,9 @@ CERVER_EXPORT void client_set_data (
  * @param[in] app_handler the handler of the PACKET_TYPE_APP packets, the client owns it from now on; it can be NULL
  * @param[in] app_error_handler the handler of the PACKET_TYPE_APP_ERROR packets, the client owns it from now on; it
  * can be NULL
- * @note A different handler deletes the one that was already set; the same handler again is kept. Set them
- * before the client connects.
+ * @note A different handler deletes the one that was already set, and waits for its thread; the same handler again is
+ * kept. Set them while the client has no connections, and never from an update thread of it, like in the event of a
+ * connection that closes.
  */
 CERVER_EXPORT void client_set_app_handlers (
 	Client *client,
@@ -566,8 +567,9 @@ CERVER_EXPORT void client_set_app_handlers (
  *
  * @param[in,out] client the client
  * @param[in] custom_handler the handler, the client owns it from now on; it can be NULL
- * @note A different handler deletes the one that was already set; the same handler again is kept. Set them
- * before the client connects.
+ * @note A different handler deletes the one that was already set, and waits for its thread; the same handler again is
+ * kept. Set them while the client has no connections, and never from an update thread of it, like in the event of a
+ * connection that closes.
  */
 CERVER_EXPORT void client_set_custom_handler (
 	Client *client, struct _Handler *custom_handler
