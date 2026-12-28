@@ -101,10 +101,62 @@ void connection_wake_update (Connection *connection) {
 
 }
 
+// closes the socket of a connection that was stopped, if it was not closed yet
+void connection_update_close (Connection *connection) {
+
+	// who stopped it has the mutex until it shut the socket down: later it could be the one of the next connect
+	(void) pthread_mutex_lock (connection->mutex);
+	const bool stopped = !connection_is_active (connection);
+	(void) pthread_mutex_unlock (connection->mutex);
+
+	if (stopped) (void) socket_close (connection->socket);
+
+}
+
+// a thread that waits for the update thread finds that the connection is active again
+void connection_update_connected (Connection *connection) {
+
+	(void) pthread_mutex_lock (connection->mutex);
+	(void) pthread_cond_broadcast (connection->cond);
+	(void) pthread_mutex_unlock (connection->mutex);
+
+}
+
+// any other thread closes the socket from now on
+void connection_update_close_end (Connection *connection) {
+
+	(void) pthread_mutex_lock (connection->mutex);
+	connection->update_closes = false;
+	(void) pthread_mutex_unlock (connection->mutex);
+
+	connection_update_close (connection);
+
+}
+
+// decides that the update thread ends: any other thread closes the socket from now on
+// returns false when the connection is active and it was started again meanwhile: the thread goes on with it
+static bool connection_update_leave (const Client *client, Connection *connection) {
+
+	(void) pthread_mutex_lock (connection->mutex);
+
+	const bool stays = connection->started_again
+		&& connection_is_active (connection) && !connection->ending && client_is_running (client);
+
+	connection->started_again = false;
+	if (!stays) connection->update_closes = false;
+
+	(void) pthread_mutex_unlock (connection->mutex);
+
+	return !stays;
+
+}
+
 // the receive loop has ended, the connection must not be used after its end
 static void connection_update_end (
 	Client *client, Connection *connection, const ClientThreadWork *work
 ) {
+
+	connection_update_close_end (connection);
 
 	client_connection_end_deferred (client, connection);
 
@@ -120,6 +172,15 @@ static void connection_update_receive (
 	Client *client, Connection *connection,
 	char *buffer, const size_t buffer_size
 ) {
+
+	// a packet of the previous socket that was only partially received
+	if (connection->restarted) receive_handle_end (&connection->receive_handle);
+	connection->restarted = false;
+
+	// who started it until now has this thread
+	(void) pthread_mutex_lock (connection->mutex);
+	connection->started_again = false;
+	(void) pthread_mutex_unlock (connection->mutex);
 
 	connection->receive_handle.client = client;
 	connection->receive_handle.connection = connection;
@@ -145,6 +206,7 @@ static void connection_update_receive (
 		while (
 			client_is_running (client)
 			&& connection_is_active (connection)
+			&& !connection->restarted
 			&& !connection->custom_receive (
 				&custom_data,
 				buffer, buffer_size
@@ -158,6 +220,7 @@ static void connection_update_receive (
 		while (
 			client_is_running (client)
 			&& connection_is_active (connection)
+			&& !connection->restarted
 			&& !client_receive_internal (
 				client, connection,
 				buffer, buffer_size
@@ -170,7 +233,7 @@ static void connection_update_receive (
 // connection_reconnect_stop () and the end of the connection change it, the connection's mutex must be held
 static bool connection_update_can_reconnect (const Connection *connection) {
 
-	return connection->attempt_reconnect && !connection->ending;
+	return connection->attempt_reconnect && !connection->ending && !connection->replaced;
 
 }
 
@@ -248,6 +311,8 @@ static bool connection_update_reconnect_attempt (
 		if (!connection_connect_round (connection, true) && !connection_update_is_ending (connection)) {
 			connection_set_active (connection, true);
 			(void) time (&connection->connected_timestamp);
+
+			connection_update_connected (connection);
 
 			connection_set_state (connection, CONNECTION_STATE_WORKING);
 
@@ -366,7 +431,12 @@ void *connection_update (void *client_connection_ptr) {
 					cc->client, cc->connection,
 					buffer, buffer_size
 				);
-			} while (connection_update_reconnect (cc->client, cc->connection));
+
+				connection_update_close (cc->connection);
+			} while (
+				cc->connection->restarted || connection_update_reconnect (cc->client, cc->connection)
+				|| !connection_update_leave (cc->client, cc->connection)
+			);
 
 			free (buffer);
 		}

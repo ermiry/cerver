@@ -1236,6 +1236,15 @@ static const char http_response_vary_origin_and_encoding[] = { "Origin, Accept-E
 
 static const char http_response_vary_name[] = { "Vary" };
 
+// a response with it is never the one of another request
+static const char http_response_vary_any[] = { "*" };
+
+static const char http_response_vary_separator = ',';
+
+static const char http_response_etag_weak_prefix[] = { "W/" };
+
+static const char http_response_etag_quote = '"';
+
 static const char http_response_file_encoding[] = { "gzip" };
 static const char http_response_file_ranges_unit[] = { "bytes" };
 
@@ -1409,20 +1418,78 @@ static void http_response_extra_cors (
 
 }
 
+static bool http_response_vary_is_space (const char c) {
+
+	return (c == ' ') || (c == '\t');
+
+}
+
+// one of the elements of the list of a Vary is the name, or the one for any request
+static bool http_response_vary_has (const char *value, const size_t length, const char *name) {
+
+	bool found = false;
+
+	const size_t name_length = strlen (name);
+	const size_t any_length = sizeof (http_response_vary_any) - 1;
+
+	size_t position = 0;
+	while (!found && (position < length)) {
+		while ((position < length) && http_response_vary_is_space (value[position])) position += 1;
+
+		const char *element = value + position;
+		while ((position < length) && (value[position] != http_response_vary_separator)) position += 1;
+
+		size_t element_length = (size_t) ((value + position) - element);
+		while (element_length && http_response_vary_is_space (element[element_length - 1])) element_length -= 1;
+
+		found = ((element_length == name_length) && !strncasecmp (element, name, name_length))
+			|| ((element_length == any_length) && !memcmp (element, http_response_vary_any, any_length));
+
+		// skips the separator
+		position += 1;
+	}
+
+	return found;
+
+}
+
+// one of the Vary of the header says it
+static bool http_response_varies (const HttpResponseMessage *message, const char *name) {
+
+	bool varies = false;
+
+	const char *start = message->header;
+	const char *end = message->header + message->header_length;
+
+	const char *value = NULL;
+	size_t length = 0;
+	while (!varies && http_headers_buffer_find (
+		start, (size_t) (end - start),
+		http_response_vary_name, sizeof (http_response_vary_name) - 1, &value, &length
+	)) {
+		varies = http_response_vary_has (value, length, name);
+
+		// the first line is never searched: the next search starts after the one of this value
+		start = value;
+	}
+
+	return varies;
+
+}
+
+// a response with its own Vary gets another one with what it does not say: without it, a shared cache
+// gives the compressed body, or the one of an origin, to any other client
 static void http_response_extra_vary (
-	HttpResponseMessage *message, const bool origin, const bool encoding
+	HttpResponseMessage *message, const bool cors, const bool compression
 ) {
+
+	const bool origin = cors && !http_response_varies (message, http_response_vary_origin);
+	const bool encoding = compression && !http_response_varies (message, http_response_vary_encoding);
 
 	const char *vary = (origin && encoding) ? http_response_vary_origin_and_encoding :
 		(origin ? http_response_vary_origin : http_response_vary_encoding);
 
-	if (
-		(origin || encoding)
-		&& !http_headers_buffer_find (
-			message->header, message->header_length,
-			http_response_vary_name, sizeof (http_response_vary_name) - 1, NULL, NULL
-		)
-	) {
+	if (origin || encoding) {
 		http_response_extra_add (
 			&message->extra,
 			http_response_vary_name, sizeof (http_response_vary_name) - 1,
@@ -1525,15 +1592,61 @@ static bool http_response_header_line_is (
 
 }
 
-// copies the lines of the header (without its empty line) into the arena,
-// the line of the header type is not copied
-// returns NULL on error
-static char *http_response_header_copy_without (
-	Arena *arena, const char *header, const size_t header_length,
-	const http_header type, size_t *copy_length
+// a strong entity tag says that every body with it has the same bytes (RFC 9110 section 8.8.3): the one that
+// the application set is sent as a weak one with a compressed body, and its client can still ask with it
+// returns where the value of the line starts, 0 if it is not the one of a strong entity tag
+static size_t http_response_header_line_strong_etag (const char *line, const size_t line_length) {
+
+	size_t start = 0;
+
+	if (http_response_header_line_is (line, line_length, HTTP_HEADER_ETAG)) {
+		start = strlen (http_header_string (HTTP_HEADER_ETAG)) + 1;
+		while ((start < line_length) && ((line[start] == ' ') || (line[start] == '\t'))) start += 1;
+
+		if ((start == line_length) || (line[start] != http_response_etag_quote)) start = 0;
+	}
+
+	return start;
+
+}
+
+// copies a line, and the first one with a strong entity tag is copied as a weak one when weaken is set:
+// the copy has room for only one prefix
+// returns the end of the copy
+static char *http_response_header_line_copy (
+	char *end, const char *line, const size_t line_length, const size_t with_end, bool *weaken
 ) {
 
-	char *copy = arena ? (char *) arena_alloc (arena, header_length + 1) : NULL;
+	const size_t start = *weaken ? http_response_header_line_strong_etag (line, line_length) : 0;
+	if (start) {
+		const size_t prefix_length = sizeof (http_response_etag_weak_prefix) - 1;
+
+		(void) memcpy (end, line, start);
+		(void) memcpy (end + start, http_response_etag_weak_prefix, prefix_length);
+		end += start + prefix_length;
+
+		*weaken = false;
+	}
+
+	(void) memcpy (end, line + start, with_end - start);
+
+	return end + (with_end - start);
+
+}
+
+// copies the lines of the header (without its empty line) into the arena, for a body that is compressed:
+// the line of the length of the plain one is not copied, and a strong entity tag is a weak one
+// returns NULL on error
+static char *http_response_header_copy_compressed (
+	Arena *arena, const char *header, const size_t header_length, size_t *copy_length
+) {
+
+	bool weaken = true;
+
+	char *copy = arena ? (char *) arena_alloc (
+		arena, header_length + sizeof (http_response_etag_weak_prefix)
+	) : NULL;
+
 	if (copy) {
 		char *end = copy;
 		const char *last = header + header_length;
@@ -1543,9 +1656,8 @@ static char *http_response_header_copy_without (
 				line_length + http_response_header_end_length : line_length;
 
 			// the status line is always copied
-			if ((line == header) || !http_response_header_line_is (line, line_length, type)) {
-				(void) memcpy (end, line, with_end);
-				end += with_end;
+			if ((line == header) || !http_response_header_line_is (line, line_length, HTTP_HEADER_CONTENT_LENGTH)) {
+				end = http_response_header_line_copy (end, line, line_length, with_end, &weaken);
 			}
 
 			line += with_end;
@@ -1649,9 +1761,8 @@ static void http_response_message_compress (
 		&& (compressed_length < message->body_length)
 	) {
 		size_t header_length = 0;
-		const char *header = http_response_header_copy_without (
-			arena, message->header, message->header_length,
-			HTTP_HEADER_CONTENT_LENGTH, &header_length
+		const char *header = http_response_header_copy_compressed (
+			arena, message->header, message->header_length, &header_length
 		);
 
 		if (header) {
@@ -1768,12 +1879,17 @@ static bool http_response_not_modified_keeps (
 // copies the status line and the headers that a 304 keeps into the arena
 // returns NULL on error
 static char *http_response_not_modified_header (
-	Arena *arena, const char *header, const size_t header_length, size_t *copy_length
+	Arena *arena, const char *header, const size_t header_length,
+	const bool compressed, size_t *copy_length
 ) {
+
+	bool weaken = compressed;
 
 	const size_t main_length = sizeof (http_response_not_modified_main_header) - 1;
 
-	char *copy = arena ? (char *) arena_alloc (arena, main_length + header_length + 1) : NULL;
+	char *copy = arena ? (char *) arena_alloc (
+		arena, main_length + header_length + sizeof (http_response_etag_weak_prefix)
+	) : NULL;
 	if (copy) {
 		char *end = copy;
 		(void) memcpy (end, http_response_not_modified_main_header, main_length);
@@ -1787,8 +1903,7 @@ static char *http_response_not_modified_header (
 				line_length + http_response_header_end_length : line_length;
 
 			if (http_response_not_modified_keeps (line, line_length)) {
-				(void) memcpy (end, line, with_end);
-				end += with_end;
+				end = http_response_header_line_copy (end, line, line_length, with_end, &weaken);
 			}
 
 			line += with_end;
@@ -1809,10 +1924,11 @@ static u8 http_response_send_not_modified (
 
 	u8 retval = 1;
 
+	// it has the entity tag of the response that it replaces, that would be compressed
 	size_t header_length = 0;
 	const char *header = http_response_not_modified_header (
 		http_request_get_arena (http_receive->request),
-		message->header, message->header_length, &header_length
+		message->header, message->header_length, message->compress, &header_length
 	);
 
 	if (header) {

@@ -164,7 +164,10 @@ CERVER_EXPORT u8 file_cerver_add_path (
  * @param[in] uploads_path the path, it is copied; NULL keeps the current one
  * @note Without an uploads path, the default upload handler rejects every upload: the client gets a
  * `CERVER_ERROR_SEND_FILE` and its connection is ended, because the bytes of the file follow its packet. The connection
- * is also ended when the header of the file is missing or not valid, unless it is the one of a load balancer.
+ * is also ended when the header of the file is missing or not valid.
+ * @note Behind a load balancer a files cerver does not send nor receive files: the client gets a `CERVER_ERROR_GET_FILE`
+ * or a `CERVER_ERROR_SEND_FILE`. The connection of the balancer with its service goes on, but the balancer ends the one of
+ * a client that sends the bytes of a file, because they are not packets.
  */
 CERVER_EXPORT void file_cerver_set_uploads_path (
 	FileCerver *file_cerver, const char *uploads_path

@@ -104,6 +104,10 @@ Connection *connection_new (void) {
 		connection->connect_timeout = CONNECTION_DEFAULT_CONNECT_TIMEOUT;
 		connection->active = false;
 		connection->updating = false;
+		connection->update_closes = false;
+		connection->started_again = false;
+		connection->replaced = false;
+		connection->restarted = false;
 		connection->ending = false;
 		connection->end_deferred = false;
 		connection->delete_deferred = false;

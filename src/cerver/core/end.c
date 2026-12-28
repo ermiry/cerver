@@ -40,6 +40,7 @@
 #include "cerver/handler/handler.h"
 #include "cerver/network/network.h"
 #include "cerver/network/udp.h"
+#include "cerver/packets/internal.h"
 #include "cerver/packets/packets.h"
 
 #include "cerver/game/game.h"
@@ -253,16 +254,18 @@ typedef struct CerverTeardownNotice {
 	Client *client;
 	const Packet *packet;
 
+	// one for all the clients, the ones that do not read can not hold the teardown
+	struct timespec deadline;
+
 } CerverTeardownNotice;
 
 static void cerver_notify_teardown_connection (void *connection_ptr, void *notice_ptr) {
 
 	const CerverTeardownNotice *notice = (const CerverTeardownNotice *) notice_ptr;
 
-	size_t sent = 0;
-	(void) packet_send_to (
-		notice->packet, &sent, false,
-		notice->cerver, notice->client, (Connection *) connection_ptr, NULL
+	(void) packet_send_to_until (
+		notice->packet, &notice->deadline,
+		notice->cerver, notice->client, (Connection *) connection_ptr
 	);
 
 }
@@ -296,7 +299,8 @@ static void cerver_notify_teardown (Cerver *cerver) {
 	) {
 		Packet *packet = packet_generate_request (PACKET_TYPE_CERVER, CERVER_PACKET_TYPE_TEARDOWN, NULL, 0);
 		if (packet) {
-			CerverTeardownNotice notice = { cerver, NULL, packet };
+			CerverTeardownNotice notice = { cerver, NULL, packet, { 0, 0 } };
+			socket_deadline_create (&notice.deadline, CERVER_TEARDOWN_NOTICE_TIMEOUT);
 
 			(void) pthread_mutex_lock (cerver->clients->mutex);
 
@@ -596,7 +600,10 @@ static bool cerver_clean (Cerver *cerver) {
 
 		// the handlers of the admins use the clients, the lobbies and the data of the cerver
 		admins_ended = admin_cerver_threads_wait (cerver->admin);
-		if (!admins_ended) {
+
+		// a handler that tears its cerver down uses it when its method returns
+		const bool called_by_handler = cerver_handlers_detach_current (cerver);
+		if (!admins_ended || called_by_handler) {
 			cerver->drained = false;
 
 			// the balancer is kept, but not its connections with the services

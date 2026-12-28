@@ -42,6 +42,9 @@
 #include "cerver/utils/log.h"
 #include "cerver/utils/utils.h"
 
+// the seconds that a connect waits for the update thread of a connection that was stopped
+#define CLIENT_CONNECT_UPDATE_SECONDS		5
+
 #pragma region connect
 
 // the connection that this thread reads directly, without its update thread
@@ -99,6 +102,123 @@ void client_connect_datagram (Client *client, Connection *connection) {
 
 }
 
+// the thread of a connection that was stopped can still be in a handler: it ends before the connection connects again,
+// also when it would connect it by itself. In that same thread nothing is waited for
+// connected is set when that thread connected it meanwhile
+// returns false when it did not end in time
+static bool client_connect_wait_update (Connection *connection, bool *connected) {
+
+	// one that never connected does not have a mutex nor an update thread
+	if (!connection->mutex || connection_is_update_thread (connection)) return true;
+
+	struct timespec deadline = { 0, 0 };
+	(void) clock_gettime (CLOCK_REALTIME, &deadline);
+	deadline.tv_sec += CLIENT_CONNECT_UPDATE_SECONDS;
+
+	(void) pthread_mutex_lock (connection->mutex);
+
+	if (connection->updating && !connection_is_active (connection)) {
+		connection->replaced = true;
+		(void) pthread_cond_broadcast (connection->cond);
+
+		int result = 0;
+		while (connection->updating && !connection_is_active (connection) && (result != ETIMEDOUT)) {
+			result = pthread_cond_timedwait (connection->cond, connection->mutex, &deadline);
+		}
+
+		connection->replaced = false;
+		*connected = connection_is_active (connection);
+	}
+
+	const bool ended = !connection->updating || connection_is_active (connection);
+
+	(void) pthread_mutex_unlock (connection->mutex);
+
+	if (!ended) {
+		cerver_log_error (
+			"client_connect () - the thread of connection %s is still in a handler", connection->name
+		);
+	}
+
+	return ended;
+
+}
+
+// the socket of before was shut down, in a handler of its update thread it is still open: the next one is a new one
+static void client_connect_socket_reset (Connection *connection) {
+
+	if (!connection->mutex || connection_is_active (connection)) return;
+
+	if (connection_is_update_thread (connection)) connection_update_close (connection);
+
+	(void) pthread_mutex_lock (connection->mutex);
+	if (!connection->ending) __atomic_store_n (&connection->shut_down, false, __ATOMIC_RELEASE);
+	(void) pthread_mutex_unlock (connection->mutex);
+
+}
+
+// an end that was asked for before the new socket was in place shut down the previous one: nothing would wake up the
+// receive of this one
+// returns 0 on success, 1 on error
+static unsigned int client_connect_socket (Connection *connection) {
+
+	unsigned int retval = connection_connect (connection);
+
+	if (!retval && connection->mutex) {
+		(void) pthread_mutex_lock (connection->mutex);
+		if (connection->ending) retval = 1;
+		(void) pthread_mutex_unlock (connection->mutex);
+
+		if (retval) (void) socket_close (connection->socket);
+	}
+
+	return retval;
+
+}
+
+static unsigned int client_connect_actual (Client *client, Connection *connection) {
+
+	unsigned int retval = 1;
+
+	bool connected = false;
+	const bool ended = client_connect_wait_update (connection, &connected);
+
+	if (ended && !connected) client_connect_socket_reset (connection);
+
+	if (connected) retval = 0;
+
+	else if (ended && !client_connect_socket (connection)) {
+		// in a handler of its update thread, that goes on with the new socket: what is left of the other one is discarded
+		if (connection_is_update_thread (connection)) {
+			connection->restarted = true;
+			receive_handle_end (&connection->receive_handle);
+			connection->receive_handle.state = RECEIVE_HANDLE_STATE_LOST;
+		}
+
+		connection_set_active (connection, true);
+		(void) time (&connection->connected_timestamp);
+
+		if (connection_is_update_thread (connection)) connection_update_connected (connection);
+
+		// the event sees the connection already active
+		client_event_trigger (CLIENT_EVENT_CONNECTED, client, connection);
+
+		client_connect_datagram (client, connection);
+
+		retval = 0;     // success - connected to cerver
+	}
+
+	else {
+		client_event_trigger (
+			CLIENT_EVENT_CONNECTION_FAILED,
+			client, connection
+		);
+	}
+
+	return retval;
+
+}
+
 // connects a client to the host with the specified values in the connection
 // it can be a cerver or not
 // this is a blocking method, as it will wait until the connection has been successfull or a timeout
@@ -108,30 +228,7 @@ unsigned int client_connect (
 	Client *client, Connection *connection
 ) {
 
-	unsigned int retval = 1;
-
-	if (client && connection) {
-		if (!connection_connect (connection)) {
-			connection_set_active (connection, true);
-			(void) time (&connection->connected_timestamp);
-
-			// the event sees the connection already active
-			client_event_trigger (CLIENT_EVENT_CONNECTED, client, connection);
-
-			client_connect_datagram (client, connection);
-
-			retval = 0;     // success - connected to cerver
-		}
-
-		else {
-			client_event_trigger (
-				CLIENT_EVENT_CONNECTION_FAILED,
-				client, connection
-			);
-		}
-	}
-
-	return retval;
+	return (client && connection) ? client_connect_actual (client, connection) : 1;
 
 }
 
@@ -146,7 +243,13 @@ unsigned int client_connection_read_direct (
 
 	client_direct_read_current = connection;
 
+	// in the handler that connected it again, what is left of the other socket is discarded after this packet
+	const bool restarted = connection_is_update_thread (connection) && connection->restarted;
+	if (restarted) connection->receive_handle.state = RECEIVE_HANDLE_STATE_NORMAL;
+
 	const unsigned int failed = client_connection_get_next_packet (client, connection);
+
+	if (restarted) connection->receive_handle.state = RECEIVE_HANDLE_STATE_LOST;
 
 	client_direct_read_current = NULL;
 
@@ -340,20 +443,54 @@ static int client_connection_start_update (Client *client, Connection *connectio
 
 	int retval = 1;
 
+	// set before the thread exists, so an end that arrives first waits for it
+	client_update_thread_started (client, connection, true);
+
 	ClientConnection *cc = client_connection_aux_new (client, connection);
-	if (cc) {
-		// set before the thread exists, so an end that arrives first waits for it
-		client_update_thread_started (client, connection, true);
-
-		if (!thread_create_detachable (&connection->update_thread_id, connection_update, cc)) {
-			retval = 0;
-		}
-
-		else {
-			client_update_thread_started (client, connection, false);
-			client_connection_aux_delete (cc);
-		}
+	if (cc && !thread_create_detachable (&connection->update_thread_id, connection_update, cc)) {
+		retval = 0;
 	}
+
+	else {
+		client_connection_aux_delete (cc);
+		client_update_thread_started (client, connection, false);
+	}
+
+	return retval;
+
+}
+
+// one that connected again in a handler of its update thread still has it, and one that has it in any other thread tells
+// it: it does not end now, also when it already left its receive loop. One that ends is waited for
+// returns 0 when the connection has an update thread that receives from it, 1 on error
+static int client_connection_start_thread (Client *client, Connection *connection) {
+
+	int retval = 1;
+
+	// its update thread can delete it while it is waited for
+	(void) connection_reference (connection);
+
+	(void) pthread_mutex_lock (connection->mutex);
+
+	while (connection->updating && !connection->update_closes && !connection_is_update_thread (connection)) {
+		(void) pthread_cond_wait (connection->cond, connection->mutex);
+	}
+
+	const bool active = connection_is_active (connection) && !connection->ending;
+	const bool updating = connection->updating;
+	if (active && updating && !connection_is_update_thread (connection)) connection->started_again = true;
+
+	// only one of the threads that start it at once creates its update thread
+	if (active && !updating) {
+		connection->updating = true;
+		connection->update_closes = true;
+	}
+
+	(void) pthread_mutex_unlock (connection->mutex);
+
+	if (active) retval = updating ? 0 : client_connection_start_update (client, connection);
+
+	connection_unreference (connection);
 
 	return retval;
 
@@ -370,7 +507,7 @@ int client_connection_start (Client *client, Connection *connection) {
 	if (client && connection) {
 		if (connection_is_active (connection)) {
 			if (!client_start (client) && !connection_start (connection)) {
-				retval = client_connection_start_update (client, connection);
+				retval = client_connection_start_thread (client, connection);
 
 				if (retval) {
 					cerver_log_error (
@@ -610,16 +747,28 @@ void client_update_thread_started (
 	Client *client, Connection *connection, const bool started
 ) {
 
-	(void) pthread_mutex_lock (connection->mutex);
-	connection->updating = started;
-	(void) pthread_mutex_unlock (connection->mutex);
+	if (started) {
+		(void) pthread_mutex_lock (connection->mutex);
+		connection->updating = true;
+		connection->update_closes = true;
+		(void) pthread_mutex_unlock (connection->mutex);
 
-	if (started) (void) client_reference (client);
+		(void) client_reference (client);
+	}
+
+	// it was stopped before its thread failed to be created: its socket is closed before who waits for it connects
+	// again, and an end that was left to the thread is completed here
+	else {
+		connection_update_close_end (connection);
+
+		client_connection_end_deferred (client, connection);
+	}
 
 	if (client->lock) {
 		(void) pthread_mutex_lock (client->lock);
 		if (started) client->n_update_threads += 1;
 		else client->n_update_threads -= 1;
+		(void) pthread_cond_broadcast (&client->updates_cond);
 		(void) pthread_mutex_unlock (client->lock);
 	}
 

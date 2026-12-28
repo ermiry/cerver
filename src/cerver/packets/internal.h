@@ -71,6 +71,25 @@ typedef struct _PacketTarget PacketTarget;
 
 /**
  * @internal
+ * @brief Works as packet_send_to (), but it does not wait after a deadline: neither for the socket to take the packet,
+ * nor for another thread that sends to the connection.
+ *
+ * @param[in] packet the packet
+ * @param[in] deadline the deadline (CLOCK_MONOTONIC), many sends can share it: with one that expired the packet is
+ * sent when the connection takes it at once
+ * @param[in,out] cerver the cerver, it can be NULL
+ * @param[in,out] client the client, it can be NULL
+ * @param[in,out] connection the connection
+ * @return 0 on success, 1 on error
+ * @note A connection that took only a part of the packet is shut down.
+ */
+CERVER_HIDDEN u8 packet_send_to_until (
+	const Packet *packet, const struct timespec *deadline,
+	struct _Cerver *cerver, struct _Client *client, struct _Connection *connection
+);
+
+/**
+ * @internal
  * @brief Sends a packet to a target, and counts it in the stats of the cerver and of the lobby.
  *
  * @param[in] packet the packet

@@ -24,6 +24,7 @@
 #include "cerver/connection/end.h"
 #include "cerver/connection/internal.h"
 #include "cerver/connection/lifecycle.h"
+#include "cerver/connection/update.h"
 #include "cerver/core/cerver.h"
 #include "cerver/core/report.h"
 #include "cerver/handler/handler.h"
@@ -182,6 +183,8 @@ void connection_reset (Connection *connection) {
 
 		if (connection->mutex) (void) pthread_mutex_lock (connection->mutex);
 		connection->updating = false;
+		connection->update_closes = false;
+		connection->started_again = false;
 		__atomic_store_n (&connection->ending, false, __ATOMIC_RELEASE);
 		connection->end_deferred = false;
 		if (connection->mutex) (void) pthread_mutex_unlock (connection->mutex);
@@ -243,10 +246,33 @@ void connection_close (Connection *connection) {
 
 }
 
+// returns true when the update thread of a connection of a client closes its socket: it can be reading it, and another
+// connection could take its fd. The connection is not active since here, and its update thread is woken up
+static bool connection_update_end_request (Connection *connection) {
+
+	// one that never connected does not have a mutex nor an update thread
+	if (!connection->mutex || connection_is_update_thread (connection)) return false;
+
+	(void) pthread_mutex_lock (connection->mutex);
+
+	const bool requested = connection->update_closes;
+	if (requested && connection_take_end (connection)) {
+		(void) connection_drop_request (connection);
+		connection_set_state (connection, CONNECTION_STATE_DISCONNECTED);
+	}
+
+	(void) pthread_mutex_unlock (connection->mutex);
+
+	return requested;
+
+}
+
 // only the thread that receives from a connection closes it, any other one asks for it
 void connection_end (Connection *connection) {
 
-	if (connection && ((connection_receiving == connection) || !connection_end_request (connection))) {
+	if (connection && ((connection_receiving == connection) || (
+		!connection_end_request (connection) && !connection_update_end_request (connection)
+	))) {
 		connection_close (connection);
 	}
 

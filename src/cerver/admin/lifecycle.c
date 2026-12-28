@@ -24,11 +24,13 @@
 #include "cerver/connection/connection.h"
 #include "cerver/core/cerver.h"
 #include "cerver/core/end.h"
+#include "cerver/core/internal.h"
 #include "cerver/core/update.h"
 #include "cerver/handler/errors.h"
 #include "cerver/handler/events.h"
 #include "cerver/handler/handler.h"
 #include "cerver/handler/internal.h"
+#include "cerver/network/socket.h"
 #include "cerver/packets/packets.h"
 
 #include "cerver/threads/bsem.h"
@@ -462,6 +464,26 @@ static bool admin_cerver_handlers_end (AdminCerver *admin_cerver, const struct t
 
 }
 
+// one limit for all the admins, the ones that do not read can not hold the teardown
+static u8 admin_cerver_notify_teardown (AdminCerver *admin_cerver, const Packet *packet) {
+
+	u8 errors = 0;
+
+	struct timespec deadline = { 0, 0 };
+	socket_deadline_create (&deadline, CERVER_TEARDOWN_NOTICE_TIMEOUT);
+
+	(void) pthread_mutex_lock (admin_cerver->admins->mutex);
+
+	for (ListElement *le = dlist_start (admin_cerver->admins); le; le = le->next) {
+		errors |= admin_send_packet_until ((Admin *) le->data, packet, &deadline);
+	}
+
+	(void) pthread_mutex_unlock (admin_cerver->admins->mutex);
+
+	return errors;
+
+}
+
 static u8 admin_cerver_disconnect_admins (AdminCerver *admin_cerver) {
 
 	u8 errors = 0;
@@ -471,7 +493,7 @@ static u8 admin_cerver_disconnect_admins (AdminCerver *admin_cerver) {
 			// send a cerver teardown packet to all clients connected to cerver
 			Packet *packet = packet_generate_request (PACKET_TYPE_CERVER, CERVER_PACKET_TYPE_TEARDOWN, NULL, 0);
 			if (packet) {
-				errors |= admin_cerver_broadcast_to_admins (admin_cerver, packet);
+				errors |= admin_cerver_notify_teardown (admin_cerver, packet);
 				packet_delete (packet);
 			}
 		}
@@ -486,7 +508,12 @@ static bool admin_cerver_thread_join (pthread_t *thread_id, const struct timespe
 
 	bool ended = true;
 
-	if (*thread_id) {
+	// a direct handler of the admins that tears down its cerver, its thread ends after its method returns
+	if (*thread_id && pthread_equal (*thread_id, pthread_self ())) {
+		ended = false;
+	}
+
+	else if (*thread_id) {
 		const int joined = limit ? pthread_timedjoin_np (*thread_id, NULL, limit) : pthread_join (*thread_id, NULL);
 
 		ended = (joined != ETIMEDOUT);
