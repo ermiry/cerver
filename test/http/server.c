@@ -162,6 +162,14 @@
 // milliseconds of all the sends of a response, and how much later it can end (also under valgrind)
 #define SERVER_TEST_RESPONSE_SEND_TIMEOUT	500
 #define SERVER_TEST_STREAM_WRITES			4
+
+// a client that does not read while the cerver stops: its send timeout ends after the drain and its grace
+#define SERVER_TEST_UNREAD_DRAIN_TIMEOUT	1
+#define SERVER_TEST_UNREAD_SEND_TIMEOUT		(30 * (unsigned int) test_time_scale ())
+#define SERVER_TEST_UNREAD_LATE_SLEEP		2
+#define SERVER_TEST_UNREAD_READ_SLEEP		2
+#define SERVER_TEST_UNREAD_READ_SIZE		(1 << 18)
+#define SERVER_TEST_STREAM_PIECE			(1 << 16)
 #define SERVER_TEST_RESPONSE_SEND_TOLERANCE	(1 << 8)
 
 // a negative wait keeps the default of the cerver
@@ -414,6 +422,25 @@ static const char *deadline_video_request = {
 	"\r\n"
 };
 
+static const char *deadline_stream_request = {
+	"GET /deadline/stream HTTP/1.1\r\n"
+	"Host: localhost\r\n"
+	"\r\n"
+};
+
+// its response starts when the teardown already waited for a while
+static const char *deadline_late_request = {
+	"GET /deadline/late HTTP/1.1\r\n"
+	"Host: localhost\r\n"
+	"\r\n"
+};
+
+static const char *deadline_late_file_request = {
+	"GET /deadline/late/file HTTP/1.1\r\n"
+	"Host: localhost\r\n"
+	"\r\n"
+};
+
 static const char *zero_file_request = {
 	"GET /zero/file HTTP/1.1\r\n"
 	"Host: localhost\r\n"
@@ -531,6 +558,15 @@ static void server_test_created_handler (
 
 }
 
+static void server_test_block_wait (void) {
+
+	(void) pthread_mutex_lock (&gate_mutex);
+	gate_waiting += 1;
+	while (!gate_open) (void) pthread_cond_wait (&gate_cond, &gate_mutex);
+	(void) pthread_mutex_unlock (&gate_mutex);
+
+}
+
 // GET /block
 static void server_test_block_handler (
 	const HttpReceive *http_receive, const HttpRequest *request
@@ -538,10 +574,7 @@ static void server_test_block_handler (
 
 	(void) request;
 
-	(void) pthread_mutex_lock (&gate_mutex);
-	gate_waiting += 1;
-	while (!gate_open) (void) pthread_cond_wait (&gate_cond, &gate_mutex);
-	(void) pthread_mutex_unlock (&gate_mutex);
+	server_test_block_wait ();
 
 	(void) http_response_send (oki_doki, http_receive);
 
@@ -934,6 +967,57 @@ static void server_test_deadline_big_handler (
 	server_test_nonblocking_end (
 		start,
 		http_response_render_text (http_receive, HTTP_STATUS_OK, big_response, SERVER_TEST_BIG_RESPONSE_SIZE)
+	);
+
+}
+
+// GET /deadline/stream, each piece has its own deadline
+static void server_test_deadline_stream_handler (
+	const HttpReceive *http_receive, const HttpRequest *request
+) {
+
+	(void) request;
+
+	const double start = server_test_now ();
+
+	HttpResponse *response = http_response_create (HTTP_STATUS_OK, NULL, 0);
+	test_check_ptr (response);
+
+	u8 result = http_response_stream_begin (http_receive, response);
+	for (size_t sent = 0; !result && (sent < SERVER_TEST_BIG_RESPONSE_SIZE); sent += SERVER_TEST_STREAM_PIECE) {
+		result = http_response_stream_write (http_receive, big_response, SERVER_TEST_STREAM_PIECE);
+	}
+
+	http_response_delete (response);
+
+	server_test_nonblocking_end (start, result);
+
+}
+
+// GET /deadline/late, the test opens the gate when the cerver is stopping
+static void server_test_deadline_late_handler (
+	const HttpReceive *http_receive, const HttpRequest *request
+) {
+
+	server_test_block_wait ();
+
+	server_test_deadline_big_handler (http_receive, request);
+
+}
+
+// GET /deadline/late/file, a file that fits in the socket
+static void server_test_deadline_late_file_handler (
+	const HttpReceive *http_receive, const HttpRequest *request
+) {
+
+	(void) request;
+
+	server_test_block_wait ();
+
+	const double start = server_test_now ();
+
+	server_test_nonblocking_end (
+		start, http_response_send_file (http_receive, HTTP_STATUS_OK, "./test/web/public/index.html")
 	);
 
 }
@@ -1389,6 +1473,9 @@ static void server_test_routes (HttpCerver *http_cerver) {
 	HttpGroup *deadline = http_cerver_group_create (http_cerver, "deadline");
 	test_check_ptr (http_group_get (deadline, "big", server_test_deadline_big_handler));
 	test_check_ptr (http_group_get (deadline, "video", server_test_deadline_video_handler));
+	test_check_ptr (http_group_get (deadline, "stream", server_test_deadline_stream_handler));
+	test_check_ptr (http_group_get (deadline, "late", server_test_deadline_late_handler));
+	test_check_ptr (http_group_get (deadline, "late/file", server_test_deadline_late_file_handler));
 
 	HttpGroup *zero = http_cerver_group_create (http_cerver, "zero");
 	test_check_ptr (http_group_get (zero, "file", server_test_zero_file_handler));
@@ -3191,6 +3278,167 @@ static void test_server_drain_reject (void) {
 
 }
 
+static void server_test_big_response_create (void) {
+
+	big_response = (char *) malloc (SERVER_TEST_BIG_RESPONSE_SIZE);
+	test_check_ptr (big_response);
+	(void) memset (big_response, 'a', SERVER_TEST_BIG_RESPONSE_SIZE);
+
+}
+
+static void server_test_big_response_delete (void) {
+
+	free (big_response);
+	big_response = NULL;
+
+}
+
+// tears the cerver down while its only thread sends a response to a client that does not read it,
+// the ones that are late start it when the drain already timed out
+static void server_test_drain_unread (const char *request, const bool late) {
+
+	server_test_gate_reset ();
+
+	ServerTestOptions options = server_test_options_default ();
+	options.drain_timeout = SERVER_TEST_UNREAD_DRAIN_TIMEOUT;
+	options.send_timeout = SERVER_TEST_UNREAD_SEND_TIMEOUT;
+	ServerTest *server = server_test_start (&options);
+
+	const unsigned int done = __atomic_load_n (&nonblocking_done, __ATOMIC_SEQ_CST);
+
+	const int fd = server_test_connect_small (server->port);
+	server_test_send (fd, request);
+	if (late) server_test_gate_wait_for (1);
+	else while (thpool_get_num_threads_working (server->cerver->thpool) < 1) server_test_sleep (SERVER_TEST_CONNECT_INTERVAL);
+
+	ServerTestTeardown teardown = { server, false };
+	pthread_t thread_id;
+	test_check_int_eq (pthread_create (&thread_id, NULL, server_test_teardown_thread, &teardown), 0, NULL);
+
+	if (late) {
+		(void) sleep (SERVER_TEST_UNREAD_LATE_SLEEP);
+		server_test_gate_open ();
+	}
+
+	(void) pthread_join (thread_id, NULL);
+
+	test_check_unsigned_eq (
+		__atomic_load_n (&nonblocking_done, __ATOMIC_SEQ_CST), done + 1,
+		"the cerver was not drained: a thread still sends to a client that does not read"
+	);
+	test_check_unsigned_eq (__atomic_load_n (&nonblocking_failed, __ATOMIC_SEQ_CST), 1, NULL);
+
+	(void) close (fd);
+
+}
+
+static void test_server_drain_unread (void) {
+
+	server_test_big_response_create ();
+	server_test_drain_unread (deadline_big_request, false);
+	server_test_drain_unread (deadline_late_request, true);
+	server_test_big_response_delete ();
+
+}
+
+static void test_server_drain_unread_file (void) {
+
+	server_test_file_create ();
+	server_test_drain_unread (deadline_video_request, false);
+	(void) unlink (server_test_file);
+
+}
+
+static void test_server_drain_unread_stream (void) {
+
+	server_test_big_response_create ();
+	server_test_drain_unread (deadline_stream_request, false);
+	server_test_big_response_delete ();
+
+}
+
+// reads until the end with big pieces, also under valgrind it is not a client that is slow to read
+static void server_test_drain_fast (const int fd) {
+
+	const int size = SERVER_TEST_UNREAD_READ_SIZE;
+	(void) setsockopt (fd, SOL_SOCKET, SO_RCVBUF, &size, sizeof (int));
+
+	char *buffer = (char *) malloc (SERVER_TEST_UNREAD_READ_SIZE);
+	test_check_ptr (buffer);
+
+	while (recv (fd, buffer, SERVER_TEST_UNREAD_READ_SIZE, 0) > 0);
+
+	free (buffer);
+
+}
+
+// a client that reads after the drain timed out still gets its complete response in the grace
+static void test_server_drain_read (void) {
+
+	server_test_big_response_create ();
+
+	ServerTestOptions options = server_test_options_default ();
+	options.drain_timeout = SERVER_TEST_UNREAD_DRAIN_TIMEOUT;
+	ServerTest *server = server_test_start (&options);
+
+	const unsigned int done = __atomic_load_n (&nonblocking_done, __ATOMIC_SEQ_CST);
+
+	const int fd = server_test_connect_small (server->port);
+	server_test_send (fd, deadline_big_request);
+	while (thpool_get_num_threads_working (server->cerver->thpool) < 1) server_test_sleep (SERVER_TEST_CONNECT_INTERVAL);
+
+	ServerTestTeardown teardown = { server, false };
+	pthread_t thread_id;
+	test_check_int_eq (pthread_create (&thread_id, NULL, server_test_teardown_thread, &teardown), 0, NULL);
+
+	(void) sleep (SERVER_TEST_UNREAD_READ_SLEEP);
+	server_test_drain_fast (fd);
+	(void) pthread_join (thread_id, NULL);
+
+	test_check_unsigned_eq (__atomic_load_n (&nonblocking_done, __ATOMIC_SEQ_CST), done + 1, NULL);
+	test_check_unsigned_eq (__atomic_load_n (&nonblocking_failed, __ATOMIC_SEQ_CST), 0, "the response was cancelled");
+
+	(void) close (fd);
+
+	server_test_big_response_delete ();
+
+}
+
+// a file that starts when the responses that nobody reads are already cancelled, to a client that reads
+static void test_server_drain_read_file (void) {
+
+	server_test_gate_reset ();
+
+	ServerTestOptions options = server_test_options_default ();
+	options.drain_timeout = SERVER_TEST_UNREAD_DRAIN_TIMEOUT;
+	ServerTest *server = server_test_start (&options);
+
+	const unsigned int done = __atomic_load_n (&nonblocking_done, __ATOMIC_SEQ_CST);
+
+	const int fd = server_test_connect_small (server->port);
+	server_test_send (fd, deadline_late_file_request);
+	server_test_gate_wait_for (1);
+
+	ServerTestTeardown teardown = { server, false };
+	pthread_t thread_id;
+	test_check_int_eq (pthread_create (&thread_id, NULL, server_test_teardown_thread, &teardown), 0, NULL);
+
+	// the cerver exists at least until its handler ends
+	while (!__atomic_load_n (&server->cerver->drain_expired, __ATOMIC_SEQ_CST)) {
+		server_test_sleep (SERVER_TEST_CONNECT_INTERVAL);
+	}
+
+	server_test_gate_open ();
+	(void) server_test_drain (fd);
+	(void) pthread_join (thread_id, NULL);
+
+	test_check_unsigned_eq (__atomic_load_n (&nonblocking_done, __ATOMIC_SEQ_CST), done + 1, NULL);
+	test_check_unsigned_eq (__atomic_load_n (&nonblocking_failed, __ATOMIC_SEQ_CST), 0, "the file was cancelled");
+
+	(void) close (fd);
+
+}
+
 #define SERVER_TEST_HEALTH_REQUEST(method, path)	method " " path " HTTP/1.1\r\nHost: localhost\r\n\r\n"
 
 // the most seconds of an answer of the health listener
@@ -4724,6 +4972,11 @@ static void server_tests_model (const CerverHandlerType handler_type) {
 
 	test_run (test_server_drain_run);
 	test_run (test_server_drain_reject);
+	test_run (test_server_drain_unread);
+	test_run (test_server_drain_unread_file);
+	test_run (test_server_drain_unread_stream);
+	test_run (test_server_drain_read);
+	test_run (test_server_drain_read_file);
 
 	test_run (test_server_health_full);
 	test_run (test_server_health_requests);
