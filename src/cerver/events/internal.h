@@ -556,6 +556,9 @@ CERVER_HIDDEN const struct timespec *event_clock_deadline_timespec (const u64 de
 /** @internal @brief The milliseconds that one of those looks waits: none. */
 #define EVENT_LOOP_READY_WAIT				0
 
+/** @internal @brief The milliseconds between the looks for full sockets of a loop that ends the ones that nobody reads. */
+#define EVENT_LOOP_CUT_WAIT					(1 << 6)
+
 /** @internal @brief The connections without use that a loop keeps to be used again. */
 #define EVENT_LOOP_RECYCLE_LIMIT			FREELIST_RECYCLE_LIMIT (1 << 10)
 

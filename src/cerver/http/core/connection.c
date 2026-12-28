@@ -4,6 +4,7 @@
 #include <string.h>
 #include <time.h>
 
+#include <poll.h>
 #include <sys/socket.h>
 #include <sys/uio.h>
 
@@ -2875,6 +2876,23 @@ void http_connection_timeout (HttpConnection *connection) {
 
 			http_connection_expired (connection);
 		}
+	}
+
+}
+
+// a client that does not read: its socket takes nothing more
+static bool http_connection_socket_is_full (const HttpConnection *connection) {
+
+	struct pollfd poll_fd = { .fd = http_connection_fd (connection), .events = POLLOUT, .revents = 0 };
+
+	return !poll (&poll_fd, 1, 0);
+
+}
+
+void http_connection_cut (HttpConnection *connection) {
+
+	if ((connection->state == HTTP_CONNECTION_STATE_WRITE) && http_connection_socket_is_full (connection)) {
+		http_connection_expired (connection);
 	}
 
 }
