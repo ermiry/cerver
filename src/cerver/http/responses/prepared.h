@@ -71,6 +71,9 @@
 /** @brief The size of the digits of the biggest length of a body. */
 #define HTTP_RESPONSE_CONTENT_LENGTH_SIZE		32
 
+/** @brief The fd of a file of a response that was given to its connection, the one that closes it. */
+#define HTTP_RESPONSE_FILE_GIVEN				(-1)
+
 /** @brief The size of the longest value of a header that is written with a format. */
 #define HTTP_RESPONSE_HEADER_FORMAT_SIZE		(1 << 10)
 
