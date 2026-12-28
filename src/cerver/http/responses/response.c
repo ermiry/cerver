@@ -2175,6 +2175,8 @@ static bool http_response_is_compressible (
 
 }
 
+// a body with the Transfer-Encoding of its handler is sent as it is: a compressed one gets a Content-Length, and
+// a response with both is ambiguous for who reads it (RFC 9112 section 6.3)
 static bool http_response_should_compress (
 	const HttpReceive *http_receive, const HttpResponseMessage *message
 ) {
@@ -2183,6 +2185,7 @@ static bool http_response_should_compress (
 
 	return http_compression_available ()
 		&& message->body && message->body_length
+		&& !http_response_message_has (message, HTTP_HEADER_TRANSFER_ENCODING)
 		&& (message->body_length >= http_receive->http_cerver->compression_min_size)
 		&& (status >= HTTP_STATUS_OK)
 		&& (status != HTTP_STATUS_NO_CONTENT)
