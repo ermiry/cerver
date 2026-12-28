@@ -23,6 +23,7 @@
 #include <cerver/connection/connection.h>
 #include <cerver/core/cerver.h>
 #include <cerver/core/end.h>
+#include <cerver/core/listener.h>
 #include <cerver/core/start.h>
 #include <cerver/handler/handler.h>
 #include <cerver/network/socket.h>
@@ -154,6 +155,10 @@
 #define SERVER_FOLDER_SIZE					(TEST_CERTIFICATE_PATH_SIZE + 16)
 #define SERVER_FILE_SIZE					(SERVER_FOLDER_SIZE + 16)
 
+// the reloads that a signal asks for, one after the other
+#define SERVER_SIGNAL_RELOADS				(1 << 2)
+// the milliseconds that the thread of cerver_start () has to go back to its wait
+#define SERVER_SIGNAL_SETTLE				(1 << 6)
 // the milliseconds that a reload waits for the files to settle
 #define SERVER_WATCH_DEBOUNCE				(1 << 7)
 // the key is renamed a quarter of the debounce after its certificate
@@ -1144,6 +1149,94 @@ static void test_server_reload_signal_and_watch (const TestCertificates *certifi
 
 	(void) unlink (chain);
 	(void) unlink (key);
+
+}
+
+// the handler of an application that only knows about the signal later: the interruption is what stops the cerver
+static void server_signal_ignorer (int signal_number) {
+
+	(void) signal_number;
+
+}
+
+// a signal that stops the cerver still does it, also when it comes with the one that reloads
+static void server_signal_stop (TlsServer *server, const bool reloads) {
+
+	struct sigaction action;
+	struct sigaction previous;
+	(void) memset (&action, 0, sizeof (action));
+	action.sa_handler = server_signal_ignorer;
+	test_check_int_eq (sigaction (SIGTERM, &action, &previous), 0, NULL);
+
+	// the interruption is only seen in the wait, and the thread can be busy with the last connection
+	(void) usleep ((useconds_t) (test_milliseconds (SERVER_SIGNAL_SETTLE) * SERVER_MICROSECONDS_PER_MILLISECOND));
+
+	if (reloads) test_check_int_eq (kill (getpid (), SIGUSR1), 0, NULL);
+	test_check_int_eq (kill (getpid (), SIGTERM), 0, NULL);
+
+	test_check_int_eq (pthread_join (server->thread, NULL), 0, NULL);
+	test_check_false (cerver_is_running (server->cerver));
+
+	test_check_int_eq (sigaction (SIGTERM, &previous, NULL), 0, NULL);
+
+	test_check_unsigned_eq (cerver_teardown (server->cerver), 0, NULL);
+	free (server);
+
+}
+
+// the signal of an operator, that kill () sends to the process, reloads the certificates in the models whose thread of
+// cerver_start () waits in a poll (), that a signal always interrupts: the thread of the test blocks it, so that one
+// would take it
+static void test_server_reload_signal_kill (
+	const TestCertificates *certificates, const CerverHandlerType type, const bool listener, const bool together
+) {
+
+	const CerverHandlerType previous_type = server_handler_type;
+	server_handler_type = type;
+
+	TlsServer *server = (TlsServer *) calloc (1, sizeof (TlsServer));
+	test_check_ptr (server);
+	server->port = server_port++;
+	server->cerver = server_create (server->port, server_settings (certificates));
+	cerver_tls_set_reload_signal (server->cerver, SIGUSR1);
+	if (listener) {
+		test_check_unsigned_eq (cerver_listener_add (server->cerver, NULL, server_port++, NULL), 0, NULL);
+	}
+
+	test_check_int_eq (pthread_create (&server->thread, NULL, server_thread, server), 0, NULL);
+	server_wait_listen (server->port);
+
+	sigset_t blocked;
+	sigset_t previous;
+	(void) sigemptyset (&blocked);
+	(void) sigaddset (&blocked, SIGUSR1);
+	(void) sigaddset (&blocked, SIGTERM);
+	test_check_int_eq (pthread_sigmask (SIG_BLOCK, &blocked, &previous), 0, NULL);
+
+	for (unsigned int reloads = 1; reloads <= SERVER_SIGNAL_RELOADS; reloads++) {
+		test_check_int_eq (kill (getpid (), SIGUSR1), 0, NULL);
+		test_check_true (server_wait_stat (server, server_reloads, reloads) >= reloads);
+		test_check_true (cerver_is_running (server->cerver));
+	}
+
+	// it still takes connections
+	server_wait_listen (server->port);
+
+	server_signal_stop (server, together);
+
+	test_check_int_eq (pthread_sigmask (SIG_SETMASK, &previous, NULL), 0, NULL);
+
+	server_handler_type = previous_type;
+
+}
+
+static void test_server_reload_signal_models (const TestCertificates *certificates) {
+
+	for (unsigned int together = 0; together < 2; together++) {
+		test_server_reload_signal_kill (certificates, CERVER_HANDLER_TYPE_EVENTS, false, together);
+		test_server_reload_signal_kill (certificates, CERVER_HANDLER_TYPE_POLL, false, together);
+		test_server_reload_signal_kill (certificates, CERVER_HANDLER_TYPE_THREADS, true, together);
+	}
 
 }
 
@@ -2991,6 +3084,7 @@ static void server_tests (const TestCertificates *certificates) {
 	test_server_early_data (certificates);
 	test_server_reload (certificates);
 	test_server_reload_signal_and_watch (certificates);
+	test_server_reload_signal_models (certificates);
 	test_server_reload_watch_authorities (certificates);
 	test_server_start_errors (certificates);
 	test_server_large (certificates, false);
