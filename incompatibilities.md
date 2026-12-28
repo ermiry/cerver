@@ -3,6 +3,22 @@
 The changes of each version that can break code, binaries or peers built with the version before it, the newest first.
 Unlike `CHANGELOG.md`, which only has the current version, every entry stays here.
 
+## 3.0b-36 (from 3.0b-35)
+
+The body of a request can be taken while it arrives, instead of whole. `libcerver.so` only adds symbols, no public
+struct changes, and nothing changes for the endpoints that do not ask for it.
+
+- **New: `cerver_http_endpoint_set_body_streaming ()` and `cerver_http_group_set_body_streaming ()`.** The handler
+  runs with the headers, and takes the body with a method (`cerver_http_request_body_receive ()`), that can be paused
+  and resumed, or with a read that waits in a thread (`cerver_http_request_body_read ()`), also in the ones of an
+  external pool.
+- **In those endpoints,** with `CERVER_HANDLER_TYPE_EVENTS`, `cerver_http_request_body ()` has no value and a
+  multipart body is not parsed; in any other cerver the body is still whole. The authentication runs before the body,
+  also with `cerver_http_endpoint_set_authentication_with_body ()`, and it cannot read it. The request timeout is the
+  time without anything that moves, and the after middlewares of a deferred request run in its event loop.
+- **With `cerver_set_drain_timeout (cerver, 0)`** a client that sends slowly one of those bodies holds the stop of its
+  cerver. Set a limit in production.
+
 ## 3.0b-35 (from 3.0b-34)
 
 What a cerver, a balancer and a client do when they stop. No function of the API changes, but a `Connection` has four
