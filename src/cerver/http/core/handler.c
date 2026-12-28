@@ -1283,7 +1283,8 @@ static bool http_receive_handle_auth_custom_result (HttpReceive *http_receive, c
 }
 
 // calls the authentication handler of a route: a response that it writes is the one of a rejection, whose connection is
-// closed, and it is written before cerver has the verdict. Without the connection kept meanwhile, the response says it
+// closed, and it is written before cerver has the verdict. Without the connection kept meanwhile, the response says it.
+// The handler can not leave its response for later: the one of a request is always written before its handler returns
 static unsigned int http_receive_authentication_run (
 	HttpReceive *http_receive,
 	const HttpRouteSettings *found, HttpRequest *request
