@@ -3194,12 +3194,7 @@ static u8 http_response_send_file_actual (
 
 		if (!retval) total_sent = range->length;
 
-		// as a file that is sent from its copy: without an errno it is not a failure
-		else if (!error) retval = 0;
-
-		if (retval) {
-			http_response_send_failed (http_receive, "sendfile", error, range->length);
-		}
+		else http_response_send_failed (http_receive, "sendfile", error, range->length);
 	}
 
 	else {
