@@ -799,9 +799,11 @@ static void client_receive_handle_failed (
 	Client *client, Connection *connection
 ) {
 
-	if (connection_is_update_thread (connection)) {
+	// the caller of a connect inside of its update thread still has the connection when its first read fails
+	if (connection_is_update_thread (connection) && !connection->restarted) {
 		// the update thread connects again when its receive loop ends
-		if (!connection->attempt_reconnect || !client_is_running (client)) {
+		// one that is not active was stopped by the application, that still has it
+		if (connection_is_active (connection) && (!connection->attempt_reconnect || !client_is_running (client))) {
 			(void) client_connection_end_request (connection);
 		}
 	}
