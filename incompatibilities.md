@@ -3,6 +3,24 @@
 The changes of each version that can break code, binaries or peers built with the version before it, the newest first.
 Unlike `CHANGELOG.md`, which only has the current version, every entry stays here.
 
+## 2.0.10 (from 2.0.9)
+
+An application does not need to be built again: no function of the API changes, and the new fields of a `Handler`,
+`ending` and `thread_releases`, are in places that were empty. Only cerver sets them.
+
+- **The handlers of a client keep their thread until its teardown,** also while the client has no connections. A
+  client that connects again uses the same threads and the same data of its handlers. Before, each one of its handlers
+  got another thread, and the teardown did not wait for the one of before, that could use the memory of the client
+  after it was released. The packets that were in the queue of a handler when the last connection ended are handled
+  then, not when the client connects again.
+- **`client_delete ()` waits for the threads of the handlers of the client,** and `client_set_app_handlers ()` and
+  `client_set_custom_handler ()` for the one of the handler that they replace. A handler can delete its own client: its
+  thread releases it when its method returns.
+- **`client_teardown_async ()` cancels the connect backoff of the connections,** like `client_teardown ()`.
+- **A request that is rejected in the last second of the drain of a web cerver does not wait 1 second for its client to
+  close.** It waits up to 256 milliseconds from the start of that second, also when the wait started before it. Before,
+  the memory of the cerver could not be released. A client that is still sending its body can lose the response.
+
 ## 2.0.9 (from 2.0.8)
 
 An application does not need to be built again: no function of the API changes.

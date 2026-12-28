@@ -84,6 +84,15 @@
 #define SERVER_TEST_REQUEST_TIMEOUT			2
 #define SERVER_TEST_SEND_TIMEOUT			1
 #define SERVER_TEST_DRAIN_TIMEOUT			8
+
+// inside the last second of CERVER_DRAIN_GRACE_TIMEOUT, after a drain timeout of SERVER_TEST_UNREAD_DRAIN_TIMEOUT
+#define SERVER_TEST_LATE_REJECT				4300
+#define SERVER_TEST_LATE_STOPS				3
+
+// before that second, and the most seconds from there to the end of the cerver: the wait for a client takes 1
+#define SERVER_TEST_BEFORE_REJECT			3700
+#define SERVER_TEST_BEFORE_LIMIT			0.8
+#define SERVER_TEST_MICROSECONDS_PER_MILLISECOND	1000
 #define SERVER_TEST_SLOW_BODY_SIZE			8
 
 // the clients that go on sending after they were rejected
@@ -162,6 +171,9 @@
 #define SERVER_TEST_LAST_CHUNK				"0\r\n\r\n"
 #define SERVER_TEST_LAST_CHUNK_LENGTH		5
 
+// the bytes of each piece of a body that is sent with pauses
+#define SERVER_TEST_PAUSED_PIECE			2
+
 // the milliseconds between the bytes of a body that is sent slowly
 #define SERVER_TEST_UPLOAD_INTERVAL			128
 #define SERVER_TEST_STREAM_PIECE			(1 << 16)
@@ -176,6 +188,12 @@
 // that is a multiple of the alphabet of the file, so they are checked like a whole body
 #define SERVER_TEST_SUFFIX_SIZE				52010
 #define SERVER_TEST_RANGE_SIZE				100
+
+static const char *refused_request = {
+	"GET /refused HTTP/1.1\r\n"
+	"Host: localhost\r\n"
+	"\r\n"
+};
 
 static const char *ok_request = {
 	"GET /ok HTTP/1.1\r\n"
@@ -420,6 +438,7 @@ static const char *null_device = { "/dev/null" };
 static const char *unanswered_metric = { "cerver_http_requests_unanswered_total 1\n" };
 
 static const char *status_ok = { "HTTP/1.1 200" };
+static const char *status_unauthorized = { "HTTP/1.1 401" };
 static const char *status_partial_content = { "HTTP/1.1 206" };
 static const char *status_range_not_satisfiable = { "HTTP/1.1 416" };
 static const char *status_server_error = { "HTTP/1.1 500" };
@@ -1034,6 +1053,22 @@ static void server_test_large_handler (
 
 }
 
+static unsigned int server_test_reject_milliseconds = 0;
+static double server_test_reject_time = 0;
+
+// it refuses the request when its cerver is about to stop waiting for it
+static unsigned int server_test_late_authentication (const HttpReceive *http_receive, const HttpRequest *request) {
+
+	(void) http_receive;
+	(void) request;
+
+	(void) usleep (server_test_reject_milliseconds * SERVER_TEST_MICROSECONDS_PER_MILLISECOND);
+	server_test_reject_time = server_test_now ();
+
+	return 1;
+
+}
+
 static void server_test_routes (HttpCerver *http_cerver) {
 
 	HttpRoute *ok_route = http_route_create (REQUEST_METHOD_GET, "ok", server_test_ok_handler);
@@ -1089,6 +1124,11 @@ static void server_test_routes (HttpCerver *http_cerver) {
 	HttpGroup *zero = http_cerver_group_create (http_cerver, "zero");
 	test_check_ptr (http_group_get (zero, "file", server_test_zero_file_handler));
 	test_check_ptr (http_group_get (zero, "video", server_test_zero_video_handler));
+
+	HttpRoute *refused_route = http_route_create (REQUEST_METHOD_GET, "refused", server_test_ok_handler);
+	http_route_set_auth (refused_route, HTTP_ROUTE_AUTH_TYPE_CUSTOM);
+	http_route_set_authentication_handler (refused_route, server_test_late_authentication);
+	http_cerver_route_register (http_cerver, refused_route);
 
 }
 
@@ -1172,6 +1212,19 @@ static void server_test_send (const int fd, const char *data);
 
 static size_t server_test_read (const int fd, char *response);
 
+// the probe connection of server_test_start () must be done,
+// otherwise it can take the only queue slot
+static void server_test_wait_idle (Cerver *cerver) {
+
+	while (
+		thpool_get_queued (cerver->thpool)
+		|| thpool_get_num_threads_working (cerver->thpool)
+	) {
+		server_test_sleep (SERVER_TEST_CONNECT_INTERVAL);
+	}
+
+}
+
 static ServerTest *server_test_start (const ServerTestOptions *options) {
 
 	ServerTest *server = (ServerTest *) calloc (1, sizeof (ServerTest));
@@ -1189,6 +1242,9 @@ static ServerTest *server_test_start (const ServerTestOptions *options) {
 	char response[SERVER_TEST_RESPONSE_SIZE];
 	(void) server_test_read (fd, response);
 	(void) close (fd);
+
+	// a test that waits for a working thread does not find the one of this request
+	if (server->cerver->thpool) server_test_wait_idle (server->cerver);
 
 	return server;
 
@@ -2297,19 +2353,6 @@ static void server_test_check_unavailable (const char *response) {
 
 }
 
-// the probe connection of server_test_start () must be done,
-// otherwise it can take the only queue slot
-static void server_test_wait_idle (Cerver *cerver) {
-
-	while (
-		thpool_get_queued (cerver->thpool)
-		|| thpool_get_num_threads_working (cerver->thpool)
-	) {
-		server_test_sleep (SERVER_TEST_CONNECT_INTERVAL);
-	}
-
-}
-
 // fills the only thread and the only queue slot
 static void server_test_fill (Cerver *cerver, const u16 port, int *working, int *queued) {
 
@@ -2779,6 +2822,106 @@ static void test_server_drain_upload (void) {
 	(void) close (uploader.fd);
 
 	test_check (uploader.ended, "the cerver was not drained: a client still sends its body");
+
+}
+
+// sends its body with pauses that are longer than the recv () of a cerver that is ending
+static void server_test_drain_paused (const u32 drain_timeout) {
+
+	ServerTestOptions options = server_test_options_default ();
+	options.drain_timeout = drain_timeout;
+	ServerTest *server = server_test_start (&options);
+
+	const int fd = server_test_connect (server->port);
+	server_test_send (fd, slow_body_headers);
+	while (thpool_get_num_threads_working (server->cerver->thpool) < 1) server_test_sleep (SERVER_TEST_CONNECT_INTERVAL);
+
+	ServerTestTeardown teardown = { server, false };
+	pthread_t thread_id;
+	test_check_int_eq (pthread_create (&thread_id, NULL, server_test_teardown_thread, &teardown), 0, NULL);
+
+	const size_t length = strlen (slow_body);
+	for (size_t sent = 0; sent < length; sent += SERVER_TEST_PAUSED_PIECE) {
+		server_test_sleep (SERVER_TEST_ENDLESS_INTERVAL);
+		test_check_int_eq (
+			(int) send (fd, slow_body + sent, SERVER_TEST_PAUSED_PIECE, MSG_NOSIGNAL), SERVER_TEST_PAUSED_PIECE,
+			"the request was ended before its time"
+		);
+	}
+
+	server_test_expect (fd, status_ok);
+
+	(void) pthread_join (thread_id, NULL);
+	(void) close (fd);
+
+}
+
+// a request that ends in time gets its response, in the drain timeout and also in the grace
+static void test_server_drain_paused (void) {
+
+	server_test_drain_paused (SERVER_TEST_DRAIN_TIMEOUT);
+	server_test_drain_paused (SERVER_TEST_UNREAD_DRAIN_TIMEOUT);
+
+}
+
+static void server_test_released (void *released_ptr) {
+
+	test_counter_add ((unsigned int *) released_ptr);
+
+}
+
+// returns the seconds from the rejection to the end of the cerver, or -1 when it was not drained
+// the data of a cerver that was not drained is never released
+static double server_test_drain_rejected (const unsigned int milliseconds) {
+
+	unsigned int released = 0;
+	server_test_reject_milliseconds = milliseconds;
+
+	ServerTestOptions options = server_test_options_default ();
+	options.drain_timeout = SERVER_TEST_UNREAD_DRAIN_TIMEOUT;
+	ServerTest *server = server_test_start (&options);
+
+	HttpCerver *http_cerver = (HttpCerver *) server->cerver->cerver_data;
+	http_cerver_set_custom_data (http_cerver, &released);
+	http_cerver_set_delete_custom_data (http_cerver, server_test_released);
+
+	const int fd = server_test_connect (server->port);
+	server_test_send (fd, refused_request);
+	while (thpool_get_num_threads_working (server->cerver->thpool) < 1) server_test_sleep (SERVER_TEST_CONNECT_INTERVAL);
+
+	server_test_stop (server);
+	const double seconds = server_test_now () - server_test_reject_time;
+
+	server_test_expect (fd, status_unauthorized);
+	(void) close (fd);
+
+	return released ? seconds : -1;
+
+}
+
+// a request that is rejected in the last second of a drain, whose client does not close its connection
+// the times of the grace are fixed, so a busy machine can be late: a cerver that waits for the client fails all of them
+static void test_server_drain_rejected (void) {
+
+	bool drained = false;
+	for (unsigned int idx = 0; (idx < SERVER_TEST_LATE_STOPS) && !drained; idx++) {
+		drained = server_test_drain_rejected (SERVER_TEST_LATE_REJECT) >= 0;
+	}
+
+	test_check (drained, "the cerver was not drained: it waited for the client of a rejected request");
+
+}
+
+// the wait for the client starts before the last second of the drain, and it is shorter from there
+static void test_server_drain_rejected_before (void) {
+
+	bool ended = false;
+	for (unsigned int idx = 0; (idx < SERVER_TEST_LATE_STOPS) && !ended; idx++) {
+		const double seconds = server_test_drain_rejected (SERVER_TEST_BEFORE_REJECT);
+		ended = (seconds >= 0) && (seconds < SERVER_TEST_BEFORE_LIMIT);
+	}
+
+	test_check (ended, "the cerver waited for the client of a request that was rejected before its last second");
 
 }
 
@@ -3487,6 +3630,9 @@ void http_tests_server (void) {
 	test_run (test_server_drain_endless_old);
 	test_run (test_server_drain_endless_head);
 	test_run (test_server_drain_upload);
+	test_run (test_server_drain_paused);
+	test_run (test_server_drain_rejected);
+	test_run (test_server_drain_rejected_before);
 
 	test_run (test_server_health_full);
 	test_run (test_server_health_requests);
