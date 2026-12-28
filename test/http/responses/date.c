@@ -15,6 +15,14 @@ static const char *test_date_example = { "Sun, 06 Nov 1994 08:49:37 GMT" };
 #define TEST_DATE_LEAP_TIME				951782400
 static const char *test_date_leap = { "Tue, 29 Feb 2000 00:00:00 GMT" };
 
+// the last second of the year 999 and the first one of the year 1: years of fewer digits, that have zeros
+// before them, compared with their text because not every library writes those zeros
+#define TEST_DATE_SHORT_TIME			(-30610224001LL)
+static const char *test_date_short = { "Tue, 31 Dec 0999 23:59:59 GMT" };
+
+#define TEST_DATE_ONE_TIME				(-62135596800LL)
+static const char *test_date_one = { "Mon, 01 Jan 0001 00:00:00 GMT" };
+
 // the first second of the year 1000 and the last one of the year 9999: the years that have four digits
 // without zeros before them in every library
 #define TEST_DATE_FIRST_TIME			(-30610224000LL)
@@ -34,6 +42,12 @@ static void test_date_format (void) {
 
 	test_check_unsigned_eq (cerver_http_date_format (TEST_DATE_LEAP_TIME, date), HTTP_DATE_LENGTH, NULL);
 	test_check_str_eq (date, test_date_leap, NULL);
+
+	test_check_unsigned_eq (cerver_http_date_format (TEST_DATE_SHORT_TIME, date), HTTP_DATE_LENGTH, NULL);
+	test_check_str_eq (date, test_date_short, NULL);
+
+	test_check_unsigned_eq (cerver_http_date_format (TEST_DATE_ONE_TIME, date), HTTP_DATE_LENGTH, NULL);
+	test_check_str_eq (date, test_date_one, NULL);
 
 	test_check_unsigned_eq (cerver_http_date_format (TEST_DATE_EXAMPLE_TIME, NULL), 0, NULL);
 
