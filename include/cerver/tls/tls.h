@@ -248,6 +248,7 @@ CERVER_EXPORT void tls_settings_set_min_version (TlsSettings *settings, const Tl
  * @retval 0 kept, they are validated when the cerver starts
  * @retval 1 a NULL settings or no memory
  * @note A cipher of TLS 1.2 without forward secrecy or without AEAD leaves a warning at the start.
+ * One that does not authenticate the peer or that does not encrypt is not accepted: the cerver does not start.
  */
 CERVER_EXPORT u8 tls_settings_set_ciphers (
 	TlsSettings *settings, const char *tls12, const char *tls13

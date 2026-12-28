@@ -150,6 +150,17 @@ CERVER_HIDDEN void admin_remove_closed_connection (
  */
 CERVER_HIDDEN void admin_disconnect (AdminCerver *admin_cerver, Admin *admin, Connection *connection);
 
+/**
+ * @internal
+ * @brief Waits for the poll and the update threads of the admins, and for the threads of their handlers, of a cerver
+ * that stopped, before the data that they use is released. All of them share a wait of #CERVER_DRAIN_GRACE_TIMEOUT
+ * seconds after the timeout of the poll.
+ *
+ * @param[in,out] admin_cerver the admin cerver, NULL does nothing
+ * @return false when one of them did not end: nothing that it can use can be released
+ */
+CERVER_HIDDEN bool admin_cerver_threads_wait (AdminCerver *admin_cerver);
+
 #ifdef __cplusplus
 }
 #endif

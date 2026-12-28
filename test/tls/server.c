@@ -30,6 +30,7 @@
 #include <cerver/http/core/handler.h>
 #include <cerver/http/core/http.h>
 #include <cerver/http/core/limits.h>
+#include <cerver/http/core/settings.h>
 #include <cerver/http/http2/http2.h>
 #include <cerver/http/requests/request.h>
 #include <cerver/http/responses/response.h>
@@ -105,6 +106,18 @@
 
 #define SERVER_SECONDS_PER_DAY				(60L * 60L * 24L)
 #define SERVER_EXPIRY_WARNING_SECONDS		(TLS_CERTIFICATE_EXPIRY_WARNING_DAYS * SERVER_SECONDS_PER_DAY)
+
+// the bytes of a response that the sockets do not take, the ones of each piece of it, the milliseconds of its sends, and
+// the seconds of the drain of its cerver and of the client that reads after it
+#define SERVER_UNREAD_SIZE					(1 << 24)
+#define SERVER_UNREAD_SIZE_VALGRIND			(1 << 22)
+#define SERVER_UNREAD_PIECE					(1 << 16)
+#define SERVER_UNREAD_SEND_TIMEOUT			(1 << 15)
+#define SERVER_UNREAD_DRAIN_TIMEOUT			1
+#define SERVER_UNREAD_READ_SLEEP			2
+#define SERVER_UNREAD_PAUSE					(1 << 9)
+#define SERVER_UNREAD_FILE					"/tmp/cerver-tls-unread-XXXXXX"
+#define SERVER_UNREAD_REQUEST				"GET /unread/%s HTTP/1.1\r\nHost: localhost\r\n\r\n"
 
 // a full cerver: one thread for a handshake and one place in its queue, and the pause between its connections
 #define SERVER_FULL_THREADS					1
@@ -329,7 +342,50 @@ static void server_socket_message (
 
 }
 
+static size_t server_unread_size = SERVER_UNREAD_SIZE;
+static char *server_unread_body = NULL;
+static char server_unread_file[] = SERVER_UNREAD_FILE;
+
+static unsigned int server_unread_released = 0;
+
+static void server_unread_body_handler (const HttpReceive *receive, const HttpRequest *request) {
+
+	(void) request;
+	(void) http_response_render_text (receive, HTTP_STATUS_OK, server_unread_body, server_unread_size);
+
+}
+
+static void server_unread_file_handler (const HttpReceive *receive, const HttpRequest *request) {
+
+	(void) request;
+	(void) http_response_send_file (receive, HTTP_STATUS_OK, server_unread_file);
+
+}
+
+static void server_unread_stream_handler (const HttpReceive *receive, const HttpRequest *request) {
+
+	(void) request;
+
+	HttpResponse *response = http_response_create (HTTP_STATUS_OK, NULL, 0);
+	test_check_ptr (response);
+
+	u8 result = http_response_stream_begin (receive, response);
+	for (size_t sent = 0; !result && (sent < server_unread_size); sent += SERVER_UNREAD_PIECE) {
+		result = http_response_stream_write (receive, server_unread_body, SERVER_UNREAD_PIECE);
+	}
+
+	if (!result) (void) http_response_stream_end (receive);
+
+	http_response_delete (response);
+
+}
+
 static void server_routes (HttpCerver *http_cerver) {
+
+	HttpGroup *unread = http_cerver_group_create (http_cerver, "unread");
+	(void) http_group_get (unread, "body", server_unread_body_handler);
+	(void) http_group_get (unread, "file", server_unread_file_handler);
+	(void) http_group_get (unread, "stream", server_unread_stream_handler);
 
 	HttpGroup *root = http_cerver_group_create (http_cerver, "");
 	(void) http_group_get (root, "hello", server_hello);
@@ -1188,6 +1244,31 @@ static void test_server_start_errors (const TestCertificates *certificates) {
 	TlsSettings *ciphers = server_settings (certificates);
 	(void) tls_settings_set_ciphers (ciphers, "TLS_NOT_A_CIPHER", NULL);
 	server_check_start_fails (ciphers);
+
+	// the ciphers that do not authenticate the cerver or that do not encrypt, also next to a good one
+	static const char *refused[] = {
+		"TLS_DH_anon_WITH_AES_128_GCM_SHA256", "TLS_ECDH_anon_WITH_AES_128_CBC_SHA",
+		"TLS_ECDHE_ECDSA_WITH_NULL_SHA", "TLS_RSA_WITH_NULL_SHA256",
+		"TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256:TLS_ECDH_anon_WITH_AES_128_CBC_SHA"
+	};
+
+	for (size_t index = 0; index < (sizeof (refused) / sizeof (refused[0])); index++) {
+		TlsSettings *settings = server_settings (certificates);
+		test_check_unsigned_eq (tls_settings_set_ciphers (settings, refused[index], NULL), 0, NULL);
+		server_check_start_fails (settings);
+	}
+
+	// one of TLS 1.3 that only has integrity
+	TlsSettings *integrity = server_settings (certificates);
+	test_check_unsigned_eq (tls_settings_set_ciphers (integrity, NULL, "TLS_SHA256_SHA256"), 0, NULL);
+	server_check_start_fails (integrity);
+
+	// one that only lowers the security is still taken
+	TlsSettings *lower = server_settings (certificates);
+	test_check_unsigned_eq (tls_settings_set_ciphers (
+		lower, "TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA", "TLS_AES_128_GCM_SHA256"
+	), 0, NULL);
+	server_stop (server_start (lower));
 
 	// a cerver with an event loop has TLS since 2.1b-23
 	Cerver *events = cerver_create_web ("tls-events", server_port++, CERVER_DEFAULT_CONNECTION_QUEUE);
@@ -2581,6 +2662,133 @@ static void test_server_slow_body (const TestCertificates *certificates, const b
 
 }
 
+static void server_unread_create (void) {
+
+	// valgrind encrypts and decrypts less in the time that a drain gives to a client that reads
+	if (tls_test_under_valgrind ()) server_unread_size = SERVER_UNREAD_SIZE_VALGRIND;
+
+	server_unread_body = (char *) malloc (server_unread_size);
+	test_check_ptr (server_unread_body);
+	(void) memset (server_unread_body, 'a', server_unread_size);
+
+	(void) memcpy (server_unread_file, SERVER_UNREAD_FILE, sizeof (server_unread_file));
+	const int fd = mkstemp (server_unread_file);
+	test_check_int_gt (fd, -1);
+	test_check_true (write (fd, server_unread_body, server_unread_size) == (ssize_t) server_unread_size);
+	(void) close (fd);
+
+}
+
+static void server_unread_delete (void) {
+
+	(void) unlink (server_unread_file);
+
+	free (server_unread_body);
+	server_unread_body = NULL;
+
+}
+
+// the data of a cerver is only released when it was drained
+static void server_unread_release (void *released_ptr) {
+
+	(void) __atomic_add_fetch ((unsigned int *) released_ptr, 1, __ATOMIC_SEQ_CST);
+
+}
+
+static void *server_unread_stop_thread (void *server_ptr) {
+
+	server_stop ((TlsServer *) server_ptr);
+
+	return NULL;
+
+}
+
+// the bytes of the body of a response that a client reads until its connection ends
+static size_t server_unread_read (RawTls *raw) {
+
+	char *buffer = (char *) malloc (SERVER_UNREAD_PIECE);
+	test_check_ptr (buffer);
+
+	size_t total = 0;
+	size_t read = 0;
+	while (SSL_read_ex (raw->ssl, buffer, SERVER_UNREAD_PIECE, &read) == 1) total += read;
+
+	free (buffer);
+
+	return total;
+
+}
+
+// a cerver that stops while it sends a response to a client that does not read it: the response is cancelled in the grace
+// of the drain, before the time of its sends, and one that is read after the drain still arrives complete
+static void test_server_drain_unread (
+	const TestCertificates *certificates, const char *path, const bool ktls, const bool reads
+) {
+
+	TlsServer *server = (TlsServer *) calloc (1, sizeof (TlsServer));
+	test_check_ptr (server);
+
+	TlsSettings *settings = server_settings (certificates);
+	tls_settings_set_ktls (settings, ktls);
+
+	server->port = server_port++;
+	server->cerver = server_create (server->port, settings);
+	http_cerver_set_custom_data ((HttpCerver *) server->cerver->cerver_data, &server_unread_released);
+	http_cerver_set_delete_custom_data ((HttpCerver *) server->cerver->cerver_data, server_unread_release);
+	cerver_set_drain_timeout (server->cerver, SERVER_UNREAD_DRAIN_TIMEOUT);
+	http_cerver_set_send_timeout_milliseconds (
+		(HttpCerver *) server->cerver->cerver_data, test_milliseconds (SERVER_UNREAD_SEND_TIMEOUT)
+	);
+
+	server_run (server);
+
+	const RawTlsOptions options = server_options (certificates);
+	RawTls *raw = raw_tls_connect (server->port, &options);
+	test_check_true (raw->connected);
+	server_read_timeout (raw);
+
+	char request[SERVER_BODY_SIZE];
+	(void) snprintf (request, sizeof (request), SERVER_UNREAD_REQUEST, path);
+	server_records_data (raw, request);
+
+	// the sockets fill
+	server_sleep (SERVER_UNREAD_PAUSE);
+
+	const unsigned int released = __atomic_load_n (&server_unread_released, __ATOMIC_SEQ_CST);
+
+	pthread_t thread;
+	test_check_int_eq (pthread_create (&thread, NULL, server_unread_stop_thread, server), 0, NULL);
+
+	if (reads) {
+		(void) sleep (SERVER_UNREAD_READ_SLEEP);
+		test_check (server_unread_read (raw) > server_unread_size, "a response that was read was cancelled");
+	}
+
+	test_check_int_eq (pthread_join (thread, NULL), 0, NULL);
+	test_check_unsigned_eq (
+		__atomic_load_n (&server_unread_released, __ATOMIC_SEQ_CST), released + 1,
+		"the cerver was not drained: it still sends to a client that does not read"
+	);
+
+	raw_tls_close (raw);
+
+}
+
+static void test_server_drain_unread_types (const TestCertificates *certificates) {
+
+	server_unread_create ();
+
+	test_server_drain_unread (certificates, "body", false, false);
+	test_server_drain_unread (certificates, "body", true, false);
+	test_server_drain_unread (certificates, "file", false, false);
+	test_server_drain_unread (certificates, "file", true, false);
+	test_server_drain_unread (certificates, "stream", false, false);
+	test_server_drain_unread (certificates, "body", false, true);
+
+	server_unread_delete ();
+
+}
+
 // a certificate that expires before TLS_CERTIFICATE_EXPIRY_WARNING_DAYS is a warning of the start of its cerver,
 // that goes to stderr: the test reads it from a file while the cerver starts
 static void test_server_expiry_warning (const TestCertificates *certificates) {
@@ -2761,6 +2969,7 @@ static void server_tests (const TestCertificates *certificates) {
 	test_server_answers (certificates);
 	test_server_last_answer (certificates);
 
+	test_server_drain_unread_types (certificates);
 	test_server_slow_types (certificates);
 	test_server_slow_body (certificates, false);
 	test_server_slow_body (certificates, true);

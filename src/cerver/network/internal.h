@@ -1,13 +1,21 @@
 /**
  * @file network/internal.h
  * @internal
- * @brief What the UDP peers share with the clients, never exported by libcerver.so.
+ * @brief The sends that another thread can cancel, and what the UDP peers share with the clients, never exported by
+ * libcerver.so.
  */
 
 #ifndef _CERVER_NETWORK_INTERNAL_H_
 #define _CERVER_NETWORK_INTERNAL_H_
 
 #include <stdbool.h>
+#include <stddef.h>
+#include <time.h>
+
+#include <sys/types.h>
+#include <sys/uio.h>
+
+#include "cerver/types/types.h"
 
 #include "cerver/config.h"
 
@@ -17,6 +25,73 @@ extern "C" {
 
 struct _Cerver;
 struct _Client;
+struct _Connection;
+struct _Socket;
+
+/**
+ * @internal
+ * @brief Waits until a full socket can be written again, its deadline ends or another thread sets a flag.
+ *
+ * The flag only ends the wait of a socket that is still full: the client of any other one is reading.
+ *
+ * @param[in] sock_fd the socket
+ * @param[in] deadline the deadline, it must not be NULL
+ * @param[in] cancelled the flag, set with an atomic store; it can be NULL
+ * @return true when it can be written
+ */
+CERVER_HIDDEN bool socket_wait_writable_or_cancelled (
+	const int sock_fd, const struct timespec *deadline, const bool *cancelled
+);
+
+/**
+ * @internal
+ * @brief Works as socket_send_vector_until (), until another thread sets a flag.
+ *
+ * The flag is only read when the socket is full: then the send fails like when its deadline ends (EAGAIN), at most 250
+ * milliseconds after the flag was set.
+ *
+ * @param[in] socket the socket, it must not be NULL
+ * @param[in,out] parts the parts, modified to skip what was sent
+ * @param[in] n_parts the number of parts
+ * @param[in] flags the flags of sendmsg ()
+ * @param[in] deadline the deadline
+ * @param[in] cancelled the flag, set with an atomic store; it can be NULL
+ * @param[out] sent every byte that was sent, it can be NULL
+ * @param[out] error the errno of a failure, it can be NULL
+ * @retval 0 every part was sent
+ * @retval 1 on error
+ * @threadsafety The caller must hold the write mutex of the socket.
+ */
+CERVER_HIDDEN u8 socket_send_vector_until_cancelled (
+	const struct _Socket *socket,
+	struct iovec *parts, int n_parts,
+	int flags, const struct timespec *deadline, const bool *cancelled,
+	size_t *sent, int *error
+);
+
+/**
+ * @internal
+ * @brief Works as socket_send_file_until (), until another thread sets a flag, like in
+ * socket_send_vector_until_cancelled ().
+ *
+ * @param[in] socket the socket, it must not be NULL
+ * @param[in] file_fd the file
+ * @param[in,out] offset where the file starts, NULL for its current offset
+ * @param[in] size the bytes to send
+ * @param[in] deadline the deadline
+ * @param[in] cancelled the flag, set with an atomic store; it can be NULL
+ * @param[out] sent every byte that was sent, it can be NULL
+ * @param[out] error the errno of a failure, it can be NULL
+ * @retval 0 every byte was sent
+ * @retval 1 on error, or the file ended before
+ * @threadsafety The caller must hold the write mutex of the socket.
+ */
+CERVER_HIDDEN u8 socket_send_file_until_cancelled (
+	const struct _Socket *socket,
+	const int file_fd, off_t *offset, const size_t size,
+	const struct timespec *deadline, const bool *cancelled,
+	size_t *sent, int *error
+);
 
 /**
  * @internal

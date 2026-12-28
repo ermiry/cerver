@@ -3,6 +3,54 @@
 The changes of each version that can break code, binaries or peers built with the version before it, the newest first.
 Unlike `CHANGELOG.md`, which only has the current version, every entry stays here.
 
+## 2.1b-42 (from 2.1b-41)
+
+An application does not need to be built again: no function of the API changes, and the new fields of `Client`, `Cerver` and
+`HttpStream` are in places that were empty, so their sizes and the positions of the other fields do not change.
+
+- **`client_teardown ()` returns 1 in the `CLIENT_EVENT_CONNECTION_CLOSE` of a connection that the same thread ends,** in
+  the handler of a packet that the application reads, like with `client_connect_to_cerver ()`, and in the events of an async
+  connect or request. The client does not change: use `client_teardown_async ()` there. It also returns 1 when another
+  thread already tears the client down.
+- **`client_teardown_async ()` returns 0 and does nothing when the client is already being torn down.** The connections that
+  end trigger their event again, and its action can call it more than once.
+- **`client_delete ()` can be called in `CLIENT_EVENT_CONNECTION_CLOSE`,** when the action does not have its own thread. The
+  memory of the client and its data are released when the last of its threads ends, so the `delete_data` of a client can run
+  after `client_delete ()` returns, and in one of those threads.
+- **`cerver_teardown ()` waits for the handlers of the admins before it releases the clients, the lobbies and the data of
+  the cerver.** All of them share a wait of 4 seconds (`CERVER_DRAIN_GRACE_TIMEOUT`) after the timeout of the poll of the
+  admins. When one does not end, the memory of the cerver is not released, like the one of a cerver that was not drained,
+  and it logs a warning. A handler of the admins that waits for the end of a client does not get it.
+- **The player of an admin leaves its lobby when the admin ends,** like the one of any other client.
+- **`balancer_teardown ()` shuts down the connections with the services when its clients do not end in the drain timeout,**
+  so a client that waits for a service that does not read ends. It also does it when a handler of the admins does not end.
+  When a client or a handler still does not end, the memory of the balancer, its services and its client is not released,
+  and it logs a warning.
+- **A web cerver cancels the responses that its clients are not reading when its drain times out,** with HTTP/1.1 and HTTP/2,
+  with and without TLS, and also in the event loops. It happens 3 seconds after the drain timeout, in the last second of its
+  grace (`CERVER_DRAIN_GRACE_TIMEOUT`): a send to a socket that is full fails like when its send timeout ends, and the
+  connection ends. A client that is slow to read can also get a response that is not complete. A handler that does not send is
+  not interrupted. With a drain timeout of 0, that waits for all the connections, nothing is cancelled. In HTTP/2, a response
+  that waits for the window of its client, or for its turn, is still cancelled when the drain times out.
+- **`http_response_stream_write ()` returns 1 in the last second of that grace, also with a client that reads.** The stream
+  fails and ends without the end of its body, also one that would have ended in that second; in HTTP/2 only that stream is
+  reset. Return from the handler when a piece fails, and send one at least every half a second. With a drain timeout of 0 no
+  stream fails.
+- **A request that is not complete in that second is answered with a 408 and its connection ends,** when a thread handles
+  the connection. A client that is still sending can get a reset instead of the 408. With a drain timeout of 0 the request
+  still has all of its request timeout.
+- **A response with a status 1xx, 204 or 304 is sent without its body,** also when the handler sends a text, a json, a file
+  or a stream with it. The function returns 0, like for a response that was sent, and it logs a warning. A 1xx and a 204 are
+  also sent without `Content-Length` and without `Transfer-Encoding`; a 304 can have the `Content-Length` of the response that
+  it replaces. In HTTP/1.1 the status is the one of the header that is sent, also when it was set with
+  `http_response_set_header ()`. Use another status to send a body.
+- **A cerver whose ciphers do not authenticate or do not encrypt does not start.** `tls_settings_set_ciphers ()` keeps them, and
+  `cerver_start ()` returns an error with the name of the cipher in the log. A cipher that only lowers the security, without
+  forward secrecy or without AEAD, still leaves a warning.
+- **`send_queue` of a `Connection` is set with `__atomic`.** Read it with an atomic load in a thread that is not the one that
+  calls `connection_set_send_queue ()`. Two handlers can call it at once for the same connection: both get the queue of the
+  first one, with its flags.
+
 ## 2.1b-41 (from 2.1b-40)
 
 **The ABI changes:** `Client`, `Connection`, `HttpCerver`, `HttpRequest` and `HttpStaticPath` have new fields at their end.

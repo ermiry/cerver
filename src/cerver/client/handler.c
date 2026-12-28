@@ -1030,10 +1030,27 @@ unsigned int client_receive (
 		);
 
 		if (packet_buffer) {
+			// the connection can end here, and the application can delete the client in its event
+			(void) client_reference (client);
+			(void) connection_reference (connection);
+
+			// a connection without an update thread does not have them yet
+			connection->receive_handle.client = client;
+			connection->receive_handle.connection = connection;
+
+			// but it can not tear the client down: this thread still uses it
+			ClientThreadWork work;
+			client_thread_work_start (&work, client);
+
 			retval = client_receive_internal (
 				client, connection,
 				packet_buffer, connection->receive_packet_buffer_size
 			);
+
+			client_thread_work_end (&work);
+
+			connection_unreference (connection);
+			client_unreference (client);
 
 			free (packet_buffer);
 		}

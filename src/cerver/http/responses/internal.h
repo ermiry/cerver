@@ -28,6 +28,38 @@ struct _HttpReceive;
 
 /**
  * @internal
+ * @brief Returns whether a response with a status never has a body: a 1xx, a 204 and a 304 (RFC 9110 section 6.4.1).
+ *
+ * @param[in] status the status that the client reads
+ * @return true when it ends with its header
+ */
+CERVER_HIDDEN bool http_response_status_has_no_body (const http_status status);
+
+/**
+ * @internal
+ * @brief Returns the status that the client reads: HTTP/1.1 sends the one of the compiled header, that can be another one
+ * than the one of its response, and HTTP/2 the one of the response.
+ *
+ * @param[in] http_receive the receive of the request
+ * @param[in] header the compiled header, it can be NULL
+ * @param[in] header_len the length of the header
+ * @param[in] status the status of the response, used when the header does not start with one
+ * @return the status
+ */
+CERVER_HIDDEN http_status http_response_sent_status (
+	const struct _HttpReceive *http_receive, const void *header, const size_t header_len, const http_status status
+);
+
+/**
+ * @internal
+ * @brief Logs that the body of a response is not sent.
+ *
+ * @param[in] status the status that the client reads
+ */
+CERVER_HIDDEN void http_response_body_ignored (const http_status status);
+
+/**
+ * @internal
  * @brief Compiles the header of a response with the default headers of an HttpCerver, the one of its request.
  *
  * http_response_compile_header () compiles it without them: the cerver that sends it adds its own ones.

@@ -5,6 +5,8 @@
 
 #include "cerver/types/types.h"
 
+#include "cerver/core/cerver.h"
+
 #include "cerver/http/core/handler.h"
 #include "cerver/http/core/http.h"
 #include "cerver/http/core/internal.h"
@@ -37,9 +39,10 @@ static bool http_stream_is_chunked (const HttpReceive *http_receive) {
 
 }
 
-static bool http_stream_is_head (const HttpReceive *http_receive) {
+// only the header of the response is sent
+static bool http_stream_is_header_only (const HttpReceive *http_receive) {
 
-	return http_receive->head
+	return http_receive->head || http_receive->stream.without_body
 		|| (http_receive->request && (http_receive->request->method == REQUEST_METHOD_HEAD));
 
 }
@@ -65,7 +68,14 @@ u8 http_response_stream_begin (
 			if (!response->header) http_response_compile_header_with_cerver (response, receive->http_cerver);
 
 			if (response->header) {
-				receive->stream.chunked = http_stream_is_chunked (receive);
+				const http_status sent = http_response_sent_status (
+					receive, response->header, response->header_len, response->status
+				);
+
+				receive->stream.without_body = http_response_status_has_no_body (sent);
+				if (receive->stream.without_body) http_response_body_ignored (sent);
+
+				receive->stream.chunked = !receive->stream.without_body && http_stream_is_chunked (receive);
 				receive->stream.state = HTTP_STREAM_STATE_STARTED;
 
 				retval = http_response_send_message (
@@ -107,6 +117,36 @@ static u8 http_stream_write_chunk (
 
 }
 
+// the teardown of the cerver can not wait for its responses anymore, and a stream can have no end:
+// its handler stops when a piece fails, also the ones that are not sent
+static bool http_stream_is_expired (const HttpReceive *http_receive) {
+
+	const Cerver *cerver = http_receive->cr ? http_receive->cr->cerver : NULL;
+
+	return cerver && __atomic_load_n (&cerver->drain_expired, __ATOMIC_SEQ_CST);
+
+}
+
+// its client knows that the body is not complete; the one that only sends its header is not cut
+static void http_stream_cut (HttpReceive *http_receive) {
+
+	if (!http_stream_is_header_only (http_receive)) {
+		http_receive->stream.state = HTTP_STREAM_STATE_FAILED;
+		http_receive->keep_alive = false;
+
+		http_receive_response_aborted (http_receive);
+
+		// only its stream ends: the connection has the ones of other requests
+		if (http_receive->http2) {
+			// it is not complete when its handler ends, also when its client reset it before
+			http_receive->http2->failed = true;
+
+			if (!http2_stream_is_cancelled (http_receive->http2)) http2_stream_failed (http_receive->http2);
+		}
+	}
+
+}
+
 u8 http_response_stream_write (
 	const HttpReceive *http_receive,
 	const void *data, const size_t length
@@ -115,7 +155,11 @@ u8 http_response_stream_write (
 	u8 retval = 1;
 
 	if (http_receive && (http_receive->stream.state == HTTP_STREAM_STATE_STARTED)) {
-		if (!data || !length || http_stream_is_head (http_receive)) {
+		if (http_stream_is_expired (http_receive)) {
+			http_stream_cut ((HttpReceive *) http_receive);
+		}
+
+		else if (!data || !length || http_stream_is_header_only (http_receive)) {
 			retval = 0;
 		}
 
@@ -191,7 +235,7 @@ static u8 http_stream_end (HttpReceive *receive, const HttpHeaders *trailers) {
 		// the end of the data of a stream of HTTP/2 is the end of its response, that its trailers carry
 		// when it has them; without them its stream ends when its handler is done
 		if (receive->http2) {
-			if (http_stream_has_trailers (trailers) && !http_stream_is_head (receive)) {
+			if (http_stream_has_trailers (trailers) && !http_stream_is_header_only (receive)) {
 				retval = http_response_send_trailers (receive, trailers);
 
 				if (retval) receive->stream.state = HTTP_STREAM_STATE_FAILED;
@@ -200,7 +244,7 @@ static u8 http_stream_end (HttpReceive *receive, const HttpHeaders *trailers) {
 			if (!retval) receive->framed = true;
 		}
 
-		else if (receive->stream.chunked && !http_stream_is_head (receive)) {
+		else if (receive->stream.chunked && !http_stream_is_header_only (receive)) {
 			retval = http_stream_send_end (receive, trailers);
 
 			if (retval) receive->stream.state = HTTP_STREAM_STATE_FAILED;
@@ -245,20 +289,7 @@ u8 http_response_stream_abort (
 	HttpReceive *receive = (HttpReceive *) http_receive;
 	if (receive) {
 		if (receive->stream.state == HTTP_STREAM_STATE_STARTED) {
-			if (!http_stream_is_head (receive)) {
-				receive->stream.state = HTTP_STREAM_STATE_FAILED;
-				receive->keep_alive = false;
-
-				http_receive_response_aborted (receive);
-
-				// only its stream ends: the connection has the ones of other requests
-				if (receive->http2) {
-					// it is not complete when its handler ends, also when its client reset it before
-					receive->http2->failed = true;
-
-					if (!http2_stream_is_cancelled (receive->http2)) http2_stream_failed (receive->http2);
-				}
-			}
+			http_stream_cut (receive);
 
 			retval = 0;
 		}

@@ -82,6 +82,8 @@ static const char *features_trace_value = { "abc-123" };
 
 static const char *features_video_file = { "./test/web/public/index.html" };
 
+static const char *features_unexpected = { "UNEXPECTED" };
+
 static char features_json[FEATURES_TEST_JSON_SIZE] = { 0 };
 static size_t features_json_length = 0;
 
@@ -451,6 +453,107 @@ static void features_stream_slow_handler (
 
 }
 
+// a header that was set as bytes with another status than the one of its response, the client reads the one of the bytes
+static void features_without_body_compiled (
+	const HttpReceive *http_receive, HttpResponse *response, const http_status status
+) {
+
+	char *header = (char *) malloc (FEATURES_TEST_VALUE_SIZE);
+	test_check_ptr (header);
+	const int length = snprintf (
+		header, FEATURES_TEST_VALUE_SIZE, "HTTP/1.1 %u Status\r\nContent-Length: %zu\r\n\r\n",
+		(unsigned int) status, strlen (features_unexpected)
+	);
+
+	http_response_set_status (response, HTTP_STATUS_OK);
+	(void) http_response_set_data_ref (response, features_unexpected, strlen (features_unexpected));
+	http_response_set_header (response, header, (size_t) length);
+
+	test_check_unsigned_eq (http_response_send (response, http_receive), 0, NULL);
+
+}
+
+static void features_without_body_data (
+	const HttpReceive *http_receive, HttpResponse *response, const http_status status
+) {
+
+	http_response_set_status (response, status);
+	(void) http_response_add_content_type_header (response, HTTP_CONTENT_TYPE_TXT);
+	(void) http_response_add_content_length_header (response, strlen (features_unexpected));
+	(void) http_response_set_data_ref (response, features_unexpected, strlen (features_unexpected));
+
+	test_check_unsigned_eq (http_response_send (response, http_receive), 0, NULL);
+
+}
+
+static void features_without_body_split (
+	const HttpReceive *http_receive, HttpResponse *response, const http_status status
+) {
+
+	http_response_set_status (response, status);
+	(void) http_response_set_data_ref (response, features_unexpected, strlen (features_unexpected));
+	http_response_compile_header (response);
+
+	test_check_unsigned_eq (http_response_send_split (response, http_receive), 0, NULL);
+
+}
+
+static void features_without_body_stream (
+	const HttpReceive *http_receive, HttpResponse *response, const http_status status
+) {
+
+	http_response_set_status (response, status);
+
+	test_check_unsigned_eq (http_response_stream_begin (http_receive, response), 0, NULL);
+	test_check_unsigned_eq (
+		http_response_stream_write (http_receive, features_unexpected, strlen (features_unexpected)), 0, NULL
+	);
+	test_check_unsigned_eq (http_response_stream_end (http_receive), 0, NULL);
+
+}
+
+// GET /features/bodies/:kind/:status, a handler that sends a body with a status that does not have one
+static void features_without_body_handler (
+	const HttpReceive *http_receive, const HttpRequest *request
+) {
+
+	const char *kind = http_request_get_param_at_idx (request, 0)->str;
+	const http_status status = (http_status) atoi (http_request_get_param_at_idx (request, 1)->str);
+
+	HttpResponse *response = http_response_get ();
+
+	if (!strcmp (kind, "text")) {
+		test_check_unsigned_eq (
+			http_response_render_text (http_receive, status, features_unexpected, strlen (features_unexpected)), 0, NULL
+		);
+	}
+
+	// a body that is big enough to be compressed
+	else if (!strcmp (kind, "json")) {
+		test_check_unsigned_eq (
+			http_response_render_json (http_receive, status, features_json, features_json_length), 0, NULL
+		);
+	}
+
+	else if (!strcmp (kind, "message")) {
+		test_check_unsigned_eq (http_response_json_msg_send (http_receive, status, features_unexpected), 0, NULL);
+	}
+
+	else if (!strcmp (kind, "file")) {
+		test_check_unsigned_eq (
+			http_response_send_file (http_receive, status, "./test/web/public/index.html"), 0, NULL
+		);
+	}
+
+	else if (!strcmp (kind, "data")) features_without_body_data (http_receive, response, status);
+	else if (!strcmp (kind, "compiled")) features_without_body_compiled (http_receive, response, status);
+	else if (!strcmp (kind, "split")) features_without_body_split (http_receive, response, status);
+	else features_without_body_stream (http_receive, response, status);
+
+	http_response_return (response);
+
+}
+
 static void features_json_create (void) {
 
 	size_t length = 0;
@@ -486,6 +589,7 @@ static void features_routes (HttpCerver *http_cerver) {
 	http_endpoint_set_body_streaming (http_group_post (features, "stream/aborted", features_stream_aborted_handler), true);
 	test_check_ptr (http_group_get (features, "stream/slow", features_stream_slow_handler));
 	test_check_ptr (http_group_get (features, "named", features_named_handler));
+	test_check_ptr (http_group_get (features, "bodies/:kind/:status", features_without_body_handler));
 	test_check_ptr (http_group_post (features, "echo", features_echo_handler));
 	test_check_ptr (http_group_get (features, "client", features_client_handler));
 	test_check_ptr (http_group_get (features, "cookies", features_cookies_handler));
@@ -1203,6 +1307,65 @@ static void test_features_stream (void) {
 
 }
 
+static bool features_without_body_failed (const char *kind, const unsigned int status, const char *version) {
+
+	char request[FEATURES_TEST_VALUE_SIZE] = { 0 };
+	const int written = snprintf (
+		request, FEATURES_TEST_VALUE_SIZE,
+		"GET /features/bodies/%s/%u %s\r\nHost: localhost\r\nAccept-Encoding: gzip\r\n\r\n", kind, status, version
+	);
+
+	FeaturesResponse response;
+	features_request (request, (size_t) written, &response);
+
+	char expected[FEATURES_TEST_VALUE_SIZE] = { 0 };
+	(void) snprintf (expected, FEATURES_TEST_VALUE_SIZE, "HTTP/1.1 %u", status);
+	features_expect_status (&response, expected);
+
+	// a 304 can have the length of the response that it replaces
+	char value[FEATURES_TEST_VALUE_SIZE] = { 0 };
+	const bool failed = response.body_length
+		|| features_header (&response, "Transfer-Encoding", value)
+		|| ((status != HTTP_STATUS_NOT_MODIFIED) && features_header (&response, "Content-Length", value));
+
+	if (failed) (void) fprintf (stderr, "%s with a body or its length:\n%s\n", request, response.raw);
+
+	return failed;
+
+}
+
+// the statuses without a body end with their header, whatever the handler sends (RFC 9110 section 6.4.1)
+static void test_features_without_body (void) {
+
+	static const char *kinds[] = { "text", "json", "message", "data", "compiled", "split", "file", "stream" };
+	static const unsigned int statuses[] = {
+		HTTP_STATUS_PROCESSING, HTTP_STATUS_NO_CONTENT, HTTP_STATUS_NOT_MODIFIED
+	};
+
+	unsigned int failed = 0;
+	for (size_t i = 0; i < (sizeof (kinds) / sizeof (kinds[0])); i++) {
+		for (size_t j = 0; j < (sizeof (statuses) / sizeof (statuses[0])); j++) {
+			if (features_without_body_failed (kinds[i], statuses[j], "HTTP/1.1")) failed += 1;
+			if (features_without_body_failed (kinds[i], statuses[j], "HTTP/1.0")) failed += 1;
+		}
+	}
+
+	test_check_unsigned_eq (failed, 0, "a status without a body was sent with one");
+
+	// the same handlers send their body with any other status
+	FeaturesResponse response;
+	features_get ("/features/bodies/text/200", NULL, &response);
+	test_check_str_eq (response.body, features_unexpected, NULL);
+
+	features_get ("/features/bodies/file/404", NULL, &response);
+	test_check_unsigned_eq (response.body_length, features_content_length (&response), NULL);
+	test_check (response.body_length > 0, "the file was not sent");
+
+	features_get ("/features/bodies/stream/201", NULL, &response);
+	test_check_str_eq (response.body, "a\r\nUNEXPECTED\r\n0\r\n\r\n", NULL);
+
+}
+
 // sends the request, reads until its end and returns the error of the last recv (), 0 for the end of the connection
 static int features_request_end (const char *request, char *raw) {
 
@@ -1678,6 +1841,7 @@ static void features_tests_model (const CerverHandlerType handler_type) {
 	test_features_compression ();
 	test_features_filtered ();
 	test_features_stream ();
+	test_features_without_body ();
 	test_features_stream_abort ();
 	test_features_stream_slow ();
 	test_features_named_headers ();

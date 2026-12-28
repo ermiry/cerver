@@ -44,17 +44,18 @@ void connection_send_packet (
 	Connection *connection, Packet *packet
 ) {
 
-	if (connection && connection->send_queue && packet) {
+	JobQueue *send_queue = connection ? __atomic_load_n (&connection->send_queue, __ATOMIC_SEQ_CST) : NULL;
+	if (send_queue && packet) {
 		// the packet can have the last one of a connection that ended, and it can be deleted as soon as it is pushed
 		(void) connection_reference (connection);
 
 		// the job comes from the pool of the queue
-		Job *job = job_get (connection->send_queue);
+		Job *job = job_get (send_queue);
 		if (job) {
 			job->args = packet;
 
-			if (job_queue_push (connection->send_queue, job)) {
-				job_return (connection->send_queue, job);
+			if (job_queue_push (send_queue, job)) {
+				job_return (send_queue, job);
 				packet_delete (packet);
 			}
 		}

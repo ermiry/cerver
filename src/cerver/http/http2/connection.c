@@ -24,6 +24,7 @@
 #include "cerver/core/data.h"
 #include "cerver/core/internal.h"
 #include "cerver/handler/handler.h"
+#include "cerver/network/internal.h"
 #include "cerver/network/socket.h"
 
 #include "cerver/threads/thpool.h"
@@ -253,7 +254,8 @@ static void http2_output_unlock (Http2Output *output) {
 
 }
 
-// sends the frames that wait; a send that fails leaves the socket with a part of a frame: the connection is over
+// sends the frames that wait, a client that does not read is not waited for in the end of a drain;
+// a send that fails leaves the socket with a part of a frame: the connection is over
 // returns 0 on success, 1 on error
 static u8 http2_output_flush (Http2Output *output) {
 
@@ -263,8 +265,9 @@ static u8 http2_output_flush (Http2Output *output) {
 		Http2Connection *connection = output->connection;
 
 		int error = 0;
-		retval = http2_connection_is_broken (connection) ? 1 : socket_send_vector_until (
-			connection->socket, output->parts, output->n_parts, 0, output->deadline, NULL, &error
+		retval = http2_connection_is_broken (connection) ? 1 : socket_send_vector_until_cancelled (
+			connection->socket, output->parts, output->n_parts, 0,
+			output->deadline, &connection->cerver->drain_expired, NULL, &error
 		);
 
 		if (retval) {

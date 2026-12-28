@@ -263,6 +263,7 @@ static void http_receive_request_init (HttpReceive *http_receive) {
 
 	http_receive->stream.state = HTTP_STREAM_STATE_NONE;
 	http_receive->stream.chunked = false;
+	http_receive->stream.without_body = false;
 
 	http_receive->start_time = 0;
 	http_receive->received = 0;
@@ -887,7 +888,7 @@ void http_receive_response_failed (
 
 }
 
-// the handler aborted the response: it failed, but its client did not leave
+// the handler, or the end of the cerver, aborted the response: it failed, but its client did not leave
 void http_receive_response_aborted (HttpReceive *http_receive) {
 
 	if (!http_receive->response_failed) {

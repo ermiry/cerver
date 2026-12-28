@@ -124,8 +124,17 @@
 // the microseconds of a millisecond
 #define SERVER_TEST_MICROSECONDS			1000
 
+// the milliseconds of the sends to a client that does not read, and the ones that its responses take to fill the sockets
+#define SERVER_TEST_UNREAD_SEND_TIMEOUT		(1 << 15)
+#define SERVER_TEST_UNREAD_PAUSE			(1 << 9)
+
+// the milliseconds between the pieces of a response without an end
+#define SERVER_TEST_ENDLESS_PAUSE			(1 << 5)
+
 // a guard for a test that hangs
 #define SERVER_TEST_ALARM					(1 << 9)
+
+#define SERVER_TEST_EMPTY_PATH_SIZE			(1 << 6)
 
 static const char *server_test_json = { "{\"message\":\"hello\"}" };
 static const char *server_test_released = { "released" };
@@ -1067,6 +1076,61 @@ static void server_test_status_handler (const HttpReceive *http_receive, const H
 
 }
 
+static void server_test_empty_stream (const HttpReceive *http_receive, const http_status status) {
+
+	HttpResponse *response = http_response_create (status, NULL, 0);
+	test_check_ptr (response);
+
+	test_check_unsigned_eq (http_response_stream_begin (http_receive, response), 0, NULL);
+	test_check_unsigned_eq (
+		http_response_stream_write (http_receive, server_test_released, strlen (server_test_released)), 0, NULL
+	);
+	test_check_unsigned_eq (http_response_stream_end (http_receive), 0, NULL);
+
+	http_response_delete (response);
+
+}
+
+// GET /endless, a response that only ends when a piece of it fails
+static void server_test_endless_handler (const HttpReceive *http_receive, const HttpRequest *request) {
+
+	(void) request;
+
+	HttpResponse *response = http_response_create (HTTP_STATUS_OK, NULL, 0);
+	test_check_ptr (response);
+
+	test_check_unsigned_eq (http_response_stream_begin (http_receive, response), 0, NULL);
+	while (!http_response_stream_write (http_receive, server_test_released, strlen (server_test_released))) {
+		(void) usleep (SERVER_TEST_ENDLESS_PAUSE * SERVER_TEST_MICROSECONDS);
+	}
+
+	test_check_false (http_response_stream_is_active (http_receive));
+	test_check_unsigned_eq (CERVER_STATS_GET (http_receive->http_cerver->n_failed_responses), 1, NULL);
+
+	http_response_delete (response);
+
+}
+
+// GET /empty/:kind/:status, a body with a status that can be one of the ones that do not have it
+static void server_test_empty_handler (const HttpReceive *http_receive, const HttpRequest *request) {
+
+	const char *kind = http_request_get_param_at_idx (request, 0)->str;
+	const http_status status = (http_status) atoi (http_request_get_param_at_idx (request, 1)->str);
+
+	if (!strcmp (kind, "text")) {
+		test_check_unsigned_eq (http_response_render_text (
+			http_receive, status, server_test_released, strlen (server_test_released)
+		), 0, NULL);
+	}
+
+	else if (!strcmp (kind, "file")) {
+		test_check_unsigned_eq (http_response_send_file (http_receive, status, "./test/web/public/index.html"), 0, NULL);
+	}
+
+	else server_test_empty_stream (http_receive, status);
+
+}
+
 // POST /pieces/gated, the body read by pieces once the gate opens: until then its handler reads nothing of it
 static void server_test_pieces_gated_handler (
 	const HttpReceive *http_receive, const HttpRequest *request
@@ -1794,6 +1858,12 @@ static void server_test_routes (HttpCerver *http_cerver) {
 	http_cerver_route_register (http_cerver, http_route_create (REQUEST_METHOD_GET, "piece", server_held_file_handler));
 	http_cerver_route_register (http_cerver, http_route_create (REQUEST_METHOD_GET, "small", server_held_small_handler));
 	http_cerver_route_register (http_cerver, http_route_create (REQUEST_METHOD_GET, "status", server_test_status_handler));
+
+	http_cerver_route_register (http_cerver, http_route_create (REQUEST_METHOD_GET, "endless", server_test_endless_handler));
+
+	HttpGroup *empty = http_cerver_group_create (http_cerver, "empty");
+	test_check_ptr (empty);
+	test_check_ptr (http_group_get (empty, ":kind/:status", server_test_empty_handler));
 
 	HttpGroup *heads = http_cerver_group_create (http_cerver, "heads");
 	test_check_ptr (heads);
@@ -3779,6 +3849,42 @@ static void server_test_heads_compare (const char *path, const char *head, const
 
 	if (fields != compared) (void) fprintf (stderr, "%s: %u fields over HTTP/2, %u headers over HTTP/1.1\n", path, fields, compared);
 	test_check_unsigned_eq (fields, compared, "the head of HTTP/2 has fields that the one of HTTP/1.1 does not");
+
+}
+
+// the statuses without a body end with their HEADERS, whatever the handler sends
+static void test_server_empty (void) {
+
+	static const char *kinds[] = { "text", "file", "stream" };
+	static const unsigned int statuses[] = { HTTP_STATUS_NO_CONTENT, HTTP_STATUS_NOT_MODIFIED, HTTP_STATUS_OK };
+
+	ServerTest *server = server_test_start (NULL);
+
+	Http2TestClient client;
+	http2_client_connect (&client, server->port);
+
+	u32 stream_id = 1;
+	for (size_t kind = 0; kind < (sizeof (kinds) / sizeof (kinds[0])); kind++) {
+		for (size_t index = 0; index < (sizeof (statuses) / sizeof (statuses[0])); index++) {
+			char path[SERVER_TEST_EMPTY_PATH_SIZE] = { 0 };
+			(void) snprintf (path, sizeof (path), "/empty/%s/%u", kinds[kind], statuses[index]);
+
+			Http2TestResponse response;
+			http2_client_get (&client, stream_id, path, &response);
+			test_check_unsigned_eq (response.status, statuses[index], NULL);
+			test_check_true ((response.body_size > 0) == (statuses[index] == HTTP_STATUS_OK));
+
+			if (statuses[index] == HTTP_STATUS_NO_CONTENT) {
+				test_check_null_ptr (http2_client_response_field (&response, "content-length"));
+			}
+
+			http2_client_response_end (&response);
+			stream_id += 2;
+		}
+	}
+
+	http2_client_close (&client);
+	server_test_stop (server);
 
 }
 
@@ -6328,6 +6434,114 @@ static void server_test_tls_pieces (RawTls *raw) {
 
 }
 
+static unsigned int server_unread_released = 0;
+
+// the data of a cerver is only released when it was drained
+static void server_unread_release (void *released_ptr) {
+
+	(void) __atomic_add_fetch ((unsigned int *) released_ptr, 1, __ATOMIC_SEQ_CST);
+
+}
+
+// a cerver that stops ends the connection of a client that has open windows and does not read, although the time of
+// its sends is longer than the drain and its grace
+static void server_test_drain_unread (const TestCertificates *certificates) {
+
+	static const u16 ids[] = { HTTP2_SETTING_INITIAL_WINDOW_SIZE };
+	static const u32 open[] = { SERVER_TEST_STUCK_WINDOW };
+
+	ServerTest *server = server_test_create (NULL, certificates ? server_test_tls_settings (certificates) : NULL);
+	http_cerver_set_custom_data (server->http_cerver, &server_unread_released);
+	http_cerver_set_delete_custom_data (server->http_cerver, server_unread_release);
+	cerver_set_drain_timeout (server->cerver, SERVER_TEST_DRAIN_TIMEOUT);
+	http_cerver_set_send_timeout_milliseconds (server->http_cerver, test_milliseconds (SERVER_TEST_UNREAD_SEND_TIMEOUT));
+	server_test_run (server);
+
+	Http2TestClient client;
+	if (certificates) {
+		http2_client_open_tls (&client, server_test_tls_connect (
+			server->port, certificates, server_test_alpn_both, sizeof (server_test_alpn_both)
+		));
+	}
+
+	else http2_client_open (&client, server->port);
+
+	http2_client_start (&client, ids, open, 1);
+	http2_client_send_word (&client, HTTP2_FRAME_TYPE_WINDOW_UPDATE, 0, SERVER_TEST_STUCK_WINDOW);
+
+	for (unsigned int index = 0; index < SERVER_TEST_STUCK_STREAMS; index++) {
+		http2_client_request (&client, (2 * index) + 1, "GET", "/large", NULL, 0, true);
+	}
+
+	// the socket fills
+	(void) usleep ((useconds_t) (test_milliseconds (SERVER_TEST_UNREAD_PAUSE) * SERVER_TEST_MICROSECONDS));
+	test_check_unsigned_eq (server_test_stats (server).n_active_connections, 1, NULL);
+
+	const unsigned int released = __atomic_load_n (&server_unread_released, __ATOMIC_SEQ_CST);
+	server_test_end (server);
+	test_check_unsigned_eq (
+		__atomic_load_n (&server_unread_released, __ATOMIC_SEQ_CST), released + 1,
+		"the cerver was not drained: it still sends to a client that does not read"
+	);
+
+	http2_client_close (&client);
+	server_test_check_fds (server);
+
+}
+
+// a response without an end does not keep a cerver that stops, although its client reads all of it: its stream is reset
+static void test_server_drain_endless (void) {
+
+	ServerTest *server = server_test_create (NULL, NULL);
+	http_cerver_set_custom_data (server->http_cerver, &server_unread_released);
+	http_cerver_set_delete_custom_data (server->http_cerver, server_unread_release);
+	cerver_set_drain_timeout (server->cerver, SERVER_TEST_DRAIN_TIMEOUT);
+	server_test_run (server);
+
+	Http2TestClient client;
+	http2_client_connect (&client, server->port);
+	http2_client_request (&client, 1, "GET", "/endless", NULL, 0, true);
+
+	Http2TestResponse response;
+	http2_client_response_init (&response, 1);
+	test_check_false (http2_client_collect (&client, &response, 1, HTTP2_TEST_CLIENT_QUIET));
+
+	const unsigned int released = __atomic_load_n (&server_unread_released, __ATOMIC_SEQ_CST);
+
+	pthread_t thread;
+	test_check_int_eq (pthread_create (&thread, NULL, server_test_stopper, server), 0, NULL);
+
+	// the client knows that the body is not complete
+	u32 error = HTTP2_ERROR_NO_ERROR;
+	Http2TestFrame frame;
+	while ((error == HTTP2_ERROR_NO_ERROR) && http2_client_next (&client, &frame, HTTP2_TEST_CLIENT_TIMEOUT)) {
+		if (frame.header.type == HTTP2_FRAME_TYPE_RST_STREAM) error = http2_frame_word_read (frame.payload);
+		http2_client_frame_delete (&frame);
+	}
+
+	test_check_unsigned_eq (error, HTTP2_ERROR_INTERNAL_ERROR, NULL);
+
+	(void) http2_client_wait_end (&client, HTTP2_TEST_CLIENT_TIMEOUT);
+
+	test_check_int_eq (pthread_join (thread, NULL), 0, NULL);
+
+	test_check_unsigned_eq (
+		__atomic_load_n (&server_unread_released, __ATOMIC_SEQ_CST), released + 1,
+		"the cerver was not drained: a handler still sends a response that never ends"
+	);
+
+	http2_client_response_end (&response);
+	http2_client_close (&client);
+	server_test_check_fds (server);
+
+}
+
+static void test_server_drain_unread (void) {
+
+	server_test_drain_unread (NULL);
+
+}
+
 // ALPN chooses h2 and the requests work over TLS; a bad preface there is an error of HTTP/2
 static void server_test_tls (const TestCertificates *certificates) {
 
@@ -6488,6 +6702,7 @@ static void test_server_start_guards (void) {
 	test_certificates_create (&certificates);
 
 	server_test_tls (&certificates);
+	server_test_drain_unread (&certificates);
 	server_test_listeners (&certificates);
 	server_test_listeners_routes (&certificates);
 
@@ -10110,7 +10325,10 @@ static void server_tests_model (const CerverHandlerType handler_type, const unsi
 	test_run (test_server_drain_queue);
 	test_run (test_server_drain_upload);
 	test_run (test_server_drain_busy);
+	test_run (test_server_drain_unread);
+	test_run (test_server_drain_endless);
 	test_run (test_server_response_interrupted);
+	test_run (test_server_empty);
 	test_run (test_server_heads);
 	test_run (test_server_response_guards);
 	test_run (test_server_response_cut);

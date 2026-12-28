@@ -311,6 +311,12 @@ struct _Cerver {
 	u32 drain_timeout;
 	/** @brief Every connection finished before the drain timeout. */
 	bool drained;
+	/**
+	 * @brief The drain can not wait for the responses to the clients that do not read anymore, read it with an atomic
+	 * load.
+	 * @since 2.0.8
+	 */
+	bool drain_expired;
 
 	/** @brief The SO_SNDTIMEO in seconds of the accepted connections, 0 disables it. */
 	u32 send_timeout;
@@ -889,8 +895,9 @@ CERVER_EXPORT void cerver_set_drain_policy (
  * @brief Sets how many seconds the cerver waits for its connections when it is drained.
  *
  * Its event loops, its thpool, its named pools and its connection threads share this time, they do not get it each.
- * The connections that are still queued after it are rejected, and #CERVER_DRAIN_GRACE_TIMEOUT more seconds are
- * given to the ones that did not finish.
+ * The connections that are still queued after it are rejected. The ones that are working have
+ * #CERVER_DRAIN_GRACE_TIMEOUT more seconds; in the last one of them, a web cerver cancels the responses that are waiting
+ * for a client that does not read (since 2.0.8).
  *
  * @param[in,out] cerver the cerver
  * @param[in] drain_timeout the seconds, 0 waits until every connection has finished; the default is

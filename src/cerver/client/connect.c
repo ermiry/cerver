@@ -257,10 +257,15 @@ static void *client_connect_thread (void *client_connection_ptr) {
 		ClientConnection *cc = (ClientConnection *) client_connection_ptr;
 		Client *client = cc->client;
 
+		ClientThreadWork work;
+		client_thread_work_start (&work, client);
+
 		// triggers CLIENT_EVENT_CONNECTED or CLIENT_EVENT_CONNECTION_FAILED
 		if (!client_connect (cc->client, cc->connection)) {
 			client_start (cc->client);
 		}
+
+		client_thread_work_end (&work);
 
 		client_connection_aux_delete (cc);
 
@@ -304,8 +309,13 @@ static void *client_connect_to_cerver_thread (void *client_connection_ptr) {
 		ClientConnection *cc = (ClientConnection *) client_connection_ptr;
 		Client *client = cc->client;
 
+		ClientThreadWork work;
+		client_thread_work_start (&work, client);
+
 		// handles the packet with the cerver's information
 		(void) client_connect_to_cerver (cc->client, cc->connection);
+
+		client_thread_work_end (&work);
 
 		client_connection_aux_delete (cc);
 
@@ -441,7 +451,13 @@ static void *client_connection_start_wrapper (void *data_ptr) {
 		ClientConnection *cc = (ClientConnection *) data_ptr;
 		Client *client = cc->client;
 
+		ClientThreadWork work;
+		client_thread_work_start (&work, client);
+
 		(void) client_connect_and_start (cc->client, cc->connection);
+
+		client_thread_work_end (&work);
+
 		client_connection_aux_delete (cc);
 
 		client_async_thread_count (client, -1);
@@ -507,8 +523,21 @@ int client_connection_stop (Client *client, Connection *connection) {
 	int retval = 1;
 
 	if (client && connection) {
+		// the application can delete the client in the event of the connection
+		(void) client_reference (client);
+		(void) connection_reference (connection);
+
+		// and it can not destroy it there
+		ClientThreadWork work;
+		client_thread_work_start (&work, client);
+
 		client_event_trigger (CLIENT_EVENT_CONNECTION_CLOSE, client, connection);
 		connection_end (connection);
+
+		client_thread_work_end (&work);
+
+		connection_unreference (connection);
+		client_unreference (client);
 
 		retval = 0;
 	}
@@ -525,8 +554,15 @@ int client_connection_close (Client *client, Connection *connection) {
 	int retval = 1;
 
 	if (client && connection) {
+		// the cerver can close the connection after its packet, and the event of its thread can delete the client
+		(void) client_reference (client);
+		(void) connection_reference (connection);
+
 		client_connection_terminate (client, connection);
 		retval = client_connection_stop (client, connection);
+
+		connection_unreference (connection);
+		client_unreference (client);
 	}
 
 	return retval;
@@ -562,6 +598,34 @@ bool client_connection_is_registered (
 	}
 
 	return registered;
+
+}
+
+// the innermost work of this thread for a client that client_teardown () would wait for, NULL if it does none
+static __thread const ClientThreadWork *client_thread_work_current = NULL;
+
+void client_thread_work_start (ClientThreadWork *work, const Client *client) {
+
+	work->client = client;
+	work->previous = client_thread_work_current;
+
+	client_thread_work_current = work;
+
+}
+
+void client_thread_work_end (const ClientThreadWork *work) {
+
+	client_thread_work_current = work->previous;
+
+}
+
+// returns true if client_teardown () would wait for the current thread
+static bool client_thread_works_for (const Client *client) {
+
+	const ClientThreadWork *work = client_thread_work_current;
+	while (work && (work->client != client)) work = work->previous;
+
+	return work != NULL;
 
 }
 
@@ -619,8 +683,9 @@ void client_update_thread_ended (Client *client) {
 
 }
 
-// closes the connection, removes it from the client and deletes it
-// it runs only in the thread that owns the end of the connection,
+// closes the connection, removes it from the client and deletes it, only once: client_delete () takes the
+// connections out of the client to delete them, also in the event of this one
+// it runs only in the thread that owns the end of the connection, that has a reference of it and another of the client,
 // when its update thread (if any) does not use it anymore
 // a client that the cerver left without connections (remote) stops running, like when it was disconnected
 static void client_connection_destroy (
@@ -631,7 +696,9 @@ static void client_connection_destroy (
 
 	if (client->lock) (void) pthread_mutex_lock (client->lock);
 
-	(void) dlist_remove (client->connections, connection, client_connection_same);
+	// a client without a lock did not look for it before, and the update thread left this one to who ends it
+	const bool owned = dlist_remove (client->connections, connection, client_connection_same)
+		|| !client->lock || connection->delete_deferred;
 
 	if (remote && !dlist_size (client->connections)) {
 		__atomic_store_n (&client->running, false, __ATOMIC_SEQ_CST);
@@ -645,7 +712,7 @@ static void client_connection_destroy (
 	// is still open: only connection_close () closes it, and only for an active connection
 	(void) socket_close (connection->socket);
 
-	connection_delete (connection);
+	if (owned) connection_delete (connection);
 
 }
 
@@ -769,6 +836,17 @@ static int client_connection_end_actual (Client *client, Connection *connection)
 	// its update thread is ending it, it returns once the connection was removed
 	if (end == CLIENT_CONNECTION_END_OTHER) client_connection_wait_removed (client, connection);
 
+	// the application can delete the client in the event of the connection
+	const bool owner = (end == CLIENT_CONNECTION_END_OWNER) || (end == CLIENT_CONNECTION_END_TAKEN);
+	if (owner) {
+		(void) client_reference (client);
+		(void) connection_reference (connection);
+	}
+
+	// the connection is in the list until this thread takes it out, after its event
+	ClientThreadWork work = { NULL, NULL };
+	client_thread_work_start (&work, client);
+
 	if (client->lock) (void) pthread_mutex_unlock (client->lock);
 
 	switch (end) {
@@ -787,6 +865,13 @@ static int client_connection_end_actual (Client *client, Connection *connection)
 		case CLIENT_CONNECTION_END_OTHER: break;
 
 		default: retval = 1; break;
+	}
+
+	client_thread_work_end (&work);
+
+	if (owner) {
+		connection_unreference (connection);
+		client_unreference (client);
 	}
 
 	return retval;
@@ -866,7 +951,8 @@ static void client_connection_release (Client *client, Connection *connection) {
 
 // the receive loop of the update thread has ended: the thread that waits for it is woken up,
 // and a deferred end (the cerver closed the connection) is completed here
-// a connection that is ending is not taken out of its client, so who deletes it is decided only once
+// client_connection_remove () does not take out a connection that is ending, client_delete () does: who takes it out
+// of the list of the client deletes it
 void client_connection_end_deferred (Client *client, Connection *connection) {
 
 	if (client && connection) {
@@ -879,6 +965,9 @@ void client_connection_end_deferred (Client *client, Connection *connection) {
 		// any other thread that ends the connection waits for updating,
 		// so it must not be used after it, unless this thread owns its end
 		if (!deferred || !taken_out) {
+			// the client can be deleted since here, also in the event of the connection
+			if (deferred) (void) connection_reference (connection);
+
 			connection->updating = false;
 			(void) pthread_cond_broadcast (connection->cond);
 		}
@@ -888,7 +977,10 @@ void client_connection_end_deferred (Client *client, Connection *connection) {
 
 		if (deferred) {
 			if (taken_out) client_connection_release (client, connection);
-			else client_connection_destroy (client, connection, true);
+			else {
+				client_connection_destroy (client, connection, true);
+				connection_unreference (connection);
+			}
 		}
 	}
 
@@ -951,28 +1043,12 @@ static Connection *client_connections_first (Client *client) {
 }
 
 // ends every connection, each end returns once its connection was removed
-// returns 0 on success, 1 if it was called from an update thread of the client
-static u8 client_teardown_connections (Client *client) {
-
-	u8 retval = 0;
+static void client_teardown_connections (Client *client) {
 
 	Connection *connection = NULL;
 	while ((connection = client_connections_first (client))) {
-		// an update thread can not wait for itself
-		if (connection_is_update_thread (connection)) {
-			cerver_log_error (
-				"client_teardown () - client %s can not be destroyed from the update thread of one of its connections",
-				client->name
-			);
-
-			retval = 1;
-			break;
-		}
-
 		(void) client_connection_end (client, connection);
 	}
-
-	return retval;
 
 }
 
@@ -1038,41 +1114,52 @@ bool client_teardown_is_requested (const Client *client) {
 
 }
 
-// returns 0 on success, 1 on error
-static u8 client_teardown_actual (Client *client) {
-
-	u8 retval = 1;
+// it never runs in an update thread of the client
+static void client_teardown_actual (Client *client) {
 
 	client_teardown_wait_async (client);
 
-	if (!client_teardown_connections (client)) {
-		client_teardown_wait_updates (client);
+	client_teardown_connections (client);
 
-		client_handlers_destroy (client);
+	client_teardown_wait_updates (client);
 
-		// no connection or handler can trigger an event after this
-		(void) thread_group_wait (&client->event_threads, THREAD_GROUP_WAIT_FOREVER);
+	client_handlers_destroy (client);
 
-		// the connections were already deleted
-		dlist_delete (client->connections);
-		client->connections = NULL;
+	// no connection or handler can trigger an event after this
+	(void) thread_group_wait (&client->event_threads, THREAD_GROUP_WAIT_FOREVER);
 
-		client_delete (client);
+	// the connections were already deleted
+	dlist_delete (client->connections);
+	client->connections = NULL;
 
-		retval = 0;
-	}
-
-	return retval;
+	client_delete (client);
 
 }
 
 static void *client_teardown_internal (void *client_ptr) {
 
 	if (client_ptr) {
-		(void) client_teardown_actual ((Client *) client_ptr);
+		client_teardown_actual ((Client *) client_ptr);
 	}
 
 	return NULL;
+
+}
+
+// an update thread can not wait for itself
+static bool client_teardown_is_own_thread (Client *client) {
+
+	bool own = false;
+
+	if (client->lock) (void) pthread_mutex_lock (client->lock);
+
+	for (ListElement *le = dlist_start (client->connections); le && !own; le = le->next) {
+		own = connection_is_update_thread ((Connection *) le->data);
+	}
+
+	if (client->lock) (void) pthread_mutex_unlock (client->lock);
+
+	return own;
 
 }
 
@@ -1083,12 +1170,23 @@ u8 client_teardown (Client *client) {
 
 	u8 retval = 1;
 
-	if (client) {
+	// a thread can not wait for itself, also when the connection of an update thread came from another client;
+	// before anything changes: a teardown that another thread asks for meanwhile is never lost
+	if (client && (client_thread_works_for (client) || client_teardown_is_own_thread (client))) {
+		cerver_log_error (
+			"client_teardown () - client %s can not be destroyed from a thread that receives from one of its connections or ends it",
+			client->name
+		);
+	}
+
+	else if (client && !__atomic_exchange_n (&client->tearing_down, true, __ATOMIC_ACQ_REL)) {
 		__atomic_store_n (&client->running, false, __ATOMIC_SEQ_CST);
 
 		client_teardown_cancel_connects (client);
 
-		retval = client_teardown_actual (client);
+		client_teardown_actual (client);
+
+		retval = 0;
 	}
 
 	return retval;
@@ -1100,12 +1198,21 @@ u8 client_teardown (Client *client) {
 // returns 0 on success creating thread, 1 on error
 u8 client_teardown_async (Client *client) {
 
-	pthread_t thread_id = 0;
-	return client ? thread_create_detachable (
-		&thread_id,
-		client_teardown_internal,
-		client
-	) : 1;
+	u8 retval = 1;
+
+	if (client) {
+		retval = 0;
+
+		// the connections that the thread ends trigger their event, whose action can ask for it again
+		if (!__atomic_exchange_n (&client->tearing_down, true, __ATOMIC_ACQ_REL)) {
+			pthread_t thread_id = 0;
+			retval = (u8) thread_create_detachable (&thread_id, client_teardown_internal, client);
+
+			if (retval) __atomic_store_n (&client->tearing_down, false, __ATOMIC_RELEASE);
+		}
+	}
+
+	return retval;
 
 }
 

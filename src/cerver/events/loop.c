@@ -1443,6 +1443,26 @@ static void event_loop_unpark_closed (EventLoop *loop) {
 
 }
 
+// the drain of the cerver can not wait anymore for the clients that do not read
+static bool event_loop_is_cutting (const EventLoop *loop) {
+
+	return __atomic_load_n (&loop->cerver->drain_expired, __ATOMIC_ACQUIRE);
+
+}
+
+static void event_loop_cut_connections (EventLoop *loop) {
+
+	HttpConnection *connection = loop->active;
+	while (connection) {
+		HttpConnection *next = connection->active_next;
+
+		http_connection_cut (connection);
+
+		connection = next;
+	}
+
+}
+
 static void event_loop_stop_check (EventLoop *loop) {
 
 	if (event_loop_is_stopping (loop)) {
@@ -1453,6 +1473,8 @@ static void event_loop_stop_check (EventLoop *loop) {
 		http2_loop_stop (loop);
 
 		if (__atomic_load_n (&loop->rejecting, __ATOMIC_ACQUIRE)) event_loop_reject_pending (loop);
+
+		if (event_loop_is_cutting (loop)) event_loop_cut_connections (loop);
 
 		__atomic_store_n (&loop->stopped, true, __ATOMIC_RELEASE);
 	}
@@ -1699,7 +1721,8 @@ void event_loop_run (EventLoop *loop) {
 
 	if (loop) {
 		while (!event_loop_is_finished (loop)) {
-			(void) event_loop_step (loop, EVENT_POLLER_WAIT_FOREVER);
+			// a socket that gets full while the loop waits does not wake it
+			(void) event_loop_step (loop, event_loop_is_cutting (loop) ? EVENT_LOOP_CUT_WAIT : EVENT_POLLER_WAIT_FOREVER);
 		}
 
 		__atomic_store_n (&loop->ended, true, __ATOMIC_RELEASE);

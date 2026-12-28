@@ -331,6 +331,7 @@ Client *client_new (void) {
 		client->n_async_threads = 0;
 
 		client->teardown_requested = false;
+		client->tearing_down = false;
 
 		for (unsigned int i = 0; i < CLIENT_MAX_EVENTS; i++)
 			client->events[i] = NULL;
@@ -359,6 +360,7 @@ Client *client_new (void) {
 		client->receive_resync = CLIENT_DEFAULT_RECEIVE_RESYNC;
 
 		client->ended = false;
+		client->deleted = false;
 		client->references = 1;
 		client->handlers_deferred = false;
 	}
@@ -452,14 +454,14 @@ static void client_end_connections (Client *client) {
 		(void) client_take_end (client);
 		(void) pthread_mutex_unlock (client->connections->mutex);
 
-		// without the mutex: a packet of their send queues can have the last reference of another client
 		Connection *connection = NULL;
 		do {
-			// the thread of a connection that was taken out can be looking for it in the list
+			// a thread that ends a connection finds it in the list and takes its reference with the lock
 			if (client->lock) (void) pthread_mutex_lock (client->lock);
 			connection = (Connection *) dlist_remove_start (client->connections);
 			if (client->lock) (void) pthread_mutex_unlock (client->lock);
 
+			// without a mutex: a packet of its send queue can have the last reference of another client
 			connection_delete (connection);
 		} while (connection);
 	}
@@ -499,11 +501,12 @@ static bool client_packet_handlers_defer (Client *client) {
 
 // the client ends here with its connections, and the packets that wait for the thread of a handler
 // can still have its memory
+// the events of its connections can call it at the same time, each one with a reference of its thread
 void client_delete (void *ptr) {
 
-	if (ptr) {
-		Client *client = (Client *) ptr;
+	Client *client = (Client *) ptr;
 
+	if (client && !__atomic_exchange_n (&client->deleted, true, __ATOMIC_ACQ_REL)) {
 		client_end_connections (client);
 
 		// the packets in the queues of its own handlers have references to it
@@ -2445,9 +2448,15 @@ unsigned int client_connection_get_next_packet (
 	unsigned int retval = 1;
 
 	if (client && connection) {
+		// a handler of the packet can not tear the client down: this thread still uses it
+		ClientThreadWork work;
+		client_thread_work_start (&work, client);
+
 		retval = (connection->protocol == PROTOCOL_UDP)
 			? client_connection_get_next_datagram (client, connection)
 			: client_connection_get_next_packet_actual (client, connection);
+
+		client_thread_work_end (&work);
 	}
 
 	return retval;

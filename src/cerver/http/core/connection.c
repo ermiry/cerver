@@ -4,6 +4,7 @@
 #include <string.h>
 #include <time.h>
 
+#include <poll.h>
 #include <sys/socket.h>
 #include <sys/uio.h>
 
@@ -37,6 +38,7 @@
 
 #include "cerver/tls/internal.h"
 
+#include "cerver/utils/internal.h"
 #include "cerver/utils/log.h"
 
 // how much a buffer of a connection grows each time that it is full
@@ -2416,7 +2418,10 @@ static void http_connection_work_remote (HttpConnection *connection) {
 
 	const HttpRemoteStage stage = connection->remote->stage;
 
+	// the lines that the function of the answer writes in the log are the ones of its request
+	http_receive_log_enter (&connection->receive);
 	const unsigned int verdict = http_remote_answer (&connection->receive);
+	cerver_log_context_leave ();
 
 	if (stage == HTTP_REMOTE_STAGE_DISPATCH) http_connection_work_remote_dispatch (connection, verdict);
 	else http_connection_work_remote_authorize (connection, verdict);
@@ -2875,6 +2880,23 @@ void http_connection_timeout (HttpConnection *connection) {
 
 			http_connection_expired (connection);
 		}
+	}
+
+}
+
+// a client that does not read: its socket takes nothing more
+static bool http_connection_socket_is_full (const HttpConnection *connection) {
+
+	struct pollfd poll_fd = { .fd = http_connection_fd (connection), .events = POLLOUT, .revents = 0 };
+
+	return !poll (&poll_fd, 1, 0);
+
+}
+
+void http_connection_cut (HttpConnection *connection) {
+
+	if ((connection->state == HTTP_CONNECTION_STATE_WRITE) && http_connection_socket_is_full (connection)) {
+		http_connection_expired (connection);
 	}
 
 }
