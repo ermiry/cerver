@@ -17,9 +17,6 @@
 #define CRYPTO_KEY_MAC_INNER_PAD			0x36
 #define CRYPTO_KEY_MAC_OUTER_PAD			0x5c
 
-// the zeros that are hashed over what the hashes of a secret left: two blocks
-#define CRYPTO_KEY_MAC_SCRUB_SIZE			(2 * CERVER_CRYPTO_SHA_BLOCK_SIZE)
-
 #pragma region strings
 
 const char *cerver_crypto_key_type_to_string (const CerverCryptoKeyType type) {
@@ -137,7 +134,8 @@ static bool crypto_key_mac_hash (
 // same stack, which nothing guarantees: once in each key, so the hashes of the requests do not pay for it
 static void crypto_key_mac_scrub (const bool digested) {
 
-	const u8 zeros[CRYPTO_KEY_MAC_SCRUB_SIZE] = { 0 };
+	// a block is enough: the rounds of every block use the same words
+	const u8 zeros[CERVER_CRYPTO_SHA_BLOCK_SIZE] = { 0 };
 
 	CerverCryptoSha256 sha;
 	(void) crypto_key_mac_hash (&sha, zeros, 0);
