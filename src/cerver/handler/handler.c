@@ -666,10 +666,22 @@ static void handler_stop_deadline (struct timespec *deadline) {
 
 }
 
+// the clock is the one of handler_stop_deadline ()
+static bool handler_stop_expired (const struct timespec *limit) {
+
+	struct timespec now = { 0, 0 };
+	(void) clock_gettime (CLOCK_REALTIME, &now);
+
+	return (now.tv_sec > limit->tv_sec) || ((now.tv_sec == limit->tv_sec) && (now.tv_nsec >= limit->tv_nsec));
+
+}
+
 // wakes the handler's thread until it sees that its owner stopped and joins it,
 // the thread checks its owner with the queue's lock, so a wake is never lost,
 // it is repeated in case the thread was handling a job
-void handler_stop (Handler *handler) {
+bool handler_stop_until (Handler *handler, const struct timespec *limit) {
+
+	bool stopped = true;
 
 	if (handler && handler->joinable) {
 		struct timespec deadline = { 0, 0 };
@@ -680,13 +692,24 @@ void handler_stop (Handler *handler) {
 
 			handler_stop_deadline (&deadline);
 			joined = pthread_timedjoin_np (handler->thread_id, NULL, &deadline);
-		} while (joined == ETIMEDOUT);
+		} while ((joined == ETIMEDOUT) && !(limit && handler_stop_expired (limit)));
 
-		handler->joinable = false;
+		stopped = (joined != ETIMEDOUT);
+		if (stopped) {
+			handler->joinable = false;
 
-		// while everything that its packets use is alive
-		handler_queue_clear (handler);
+			// while everything that its packets use is alive
+			handler_queue_clear (handler);
+		}
 	}
+
+	return stopped;
+
+}
+
+void handler_stop (Handler *handler) {
+
+	(void) handler_stop_until (handler, NULL);
 
 }
 

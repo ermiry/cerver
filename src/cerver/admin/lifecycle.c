@@ -1,3 +1,4 @@
+#include <errno.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -27,6 +28,7 @@
 #include "cerver/handler/errors.h"
 #include "cerver/handler/events.h"
 #include "cerver/handler/handler.h"
+#include "cerver/handler/internal.h"
 #include "cerver/packets/packets.h"
 
 #include "cerver/threads/bsem.h"
@@ -38,6 +40,7 @@
 #pragma region start
 
 static const i64 ADMIN_MICROSECONDS_PER_SECOND = 1000000;
+static const u32 ADMIN_CERVER_MILLISECONDS_PER_SECOND = 1000;
 static const i64 ADMIN_NANOSECONDS_PER_MICROSECOND = 1000;
 
 static i64 admin_timespec_diff_microseconds (
@@ -435,7 +438,10 @@ u8 admin_cerver_start (AdminCerver *admin_cerver) {
 
 // correctly destroy admin cerver's custom handlers,
 // each thread is woken and joined, a handler that never started is skipped
-static u8 admin_cerver_handlers_end (AdminCerver *admin_cerver) {
+// returns false when the limit came before all of them ended
+static bool admin_cerver_handlers_end (AdminCerver *admin_cerver, const struct timespec *limit) {
+
+	bool ended = true;
 
 	if (admin_cerver) {
 		#ifdef ADMIN_DEBUG
@@ -445,14 +451,14 @@ static u8 admin_cerver_handlers_end (AdminCerver *admin_cerver) {
 		);
 		#endif
 
-		handler_stop (admin_cerver->app_packet_handler);
+		ended = handler_stop_until (admin_cerver->app_packet_handler, limit);
 
-		handler_stop (admin_cerver->app_error_packet_handler);
+		ended = handler_stop_until (admin_cerver->app_error_packet_handler, limit) && ended;
 
-		handler_stop (admin_cerver->custom_packet_handler);
+		ended = handler_stop_until (admin_cerver->custom_packet_handler, limit) && ended;
 	}
 
-	return 0;
+	return ended;
 
 }
 
@@ -475,12 +481,87 @@ static u8 admin_cerver_disconnect_admins (AdminCerver *admin_cerver) {
 
 }
 
-static void admin_cerver_thread_join (pthread_t *thread_id) {
+// returns false when the limit came before the thread ended, NULL waits for it without one
+static bool admin_cerver_thread_join (pthread_t *thread_id, const struct timespec *limit) {
+
+	bool ended = true;
 
 	if (*thread_id) {
-		(void) pthread_join (*thread_id, NULL);
+		const int joined = limit ? pthread_timedjoin_np (*thread_id, NULL, limit) : pthread_join (*thread_id, NULL);
+
+		ended = (joined != ETIMEDOUT);
+		if (ended) *thread_id = 0;
+	}
+
+	return ended;
+
+}
+
+static bool admin_cerver_threads_join (AdminCerver *admin_cerver, const struct timespec *limit) {
+
+	// the poll and the update threads end as soon as the cerver is stopped
+	bool ended = admin_cerver_thread_join (&admin_cerver->cerver->admin_thread_id, limit);
+	ended = admin_cerver_thread_join (&admin_cerver->update_thread_id, limit) && ended;
+	ended = admin_cerver_thread_join (&admin_cerver->update_interval_thread_id, limit) && ended;
+
+	return admin_cerver_handlers_end (admin_cerver, limit) && ended;
+
+}
+
+static void admin_cerver_thread_detach (pthread_t *thread_id) {
+
+	if (*thread_id) {
+		(void) pthread_detach (*thread_id);
 		*thread_id = 0;
 	}
+
+}
+
+static void admin_cerver_handler_detach (Handler *handler) {
+
+	if (handler && handler->joinable) {
+		(void) pthread_detach (handler->thread_id);
+		handler->joinable = false;
+	}
+
+}
+
+// nothing joins the ones that did not end, so they release their own resources when they do
+static void admin_cerver_threads_detach (AdminCerver *admin_cerver) {
+
+	admin_cerver_thread_detach (&admin_cerver->cerver->admin_thread_id);
+	admin_cerver_thread_detach (&admin_cerver->update_thread_id);
+	admin_cerver_thread_detach (&admin_cerver->update_interval_thread_id);
+
+	admin_cerver_handler_detach (admin_cerver->app_packet_handler);
+	admin_cerver_handler_detach (admin_cerver->app_error_packet_handler);
+	admin_cerver_handler_detach (admin_cerver->custom_packet_handler);
+
+}
+
+bool admin_cerver_threads_wait (AdminCerver *admin_cerver) {
+
+	bool ended = true;
+
+	if (admin_cerver) {
+		// one limit for all of them, the poll sees that the cerver stopped after its timeout
+		struct timespec limit = { 0, 0 };
+		(void) clock_gettime (CLOCK_REALTIME, &limit);
+		limit.tv_sec += (time_t) CERVER_DRAIN_GRACE_TIMEOUT
+			+ (time_t) (admin_cerver->poll_timeout / ADMIN_CERVER_MILLISECONDS_PER_SECOND);
+
+		ended = admin_cerver_threads_join (admin_cerver, &limit);
+		if (!ended) {
+			cerver_log_warning (
+				"The handlers of the admins of cerver %s did NOT end in its teardown",
+				admin_cerver->cerver->info->name
+			);
+
+			admin_cerver_threads_detach (admin_cerver);
+		}
+	}
+
+	return ended;
 
 }
 
@@ -496,12 +577,8 @@ u8 admin_cerver_end (AdminCerver *admin_cerver) {
 		);
 		#endif
 
-		// the poll and the update threads end as soon as the cerver is stopped
-		admin_cerver_thread_join (&admin_cerver->cerver->admin_thread_id);
-		admin_cerver_thread_join (&admin_cerver->update_thread_id);
-		admin_cerver_thread_join (&admin_cerver->update_interval_thread_id);
-
-		errors |= admin_cerver_handlers_end (admin_cerver);
+		// cerver_teardown () already waited for them
+		(void) admin_cerver_threads_join (admin_cerver, NULL);
 
 		errors |= admin_cerver_disconnect_admins (admin_cerver);
 
