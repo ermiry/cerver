@@ -467,19 +467,17 @@ static int client_connection_start_update (Client *client, Connection *connectio
 
 	int retval = 1;
 
+	// set before the thread exists, so an end that arrives first waits for it
+	client_update_thread_started (client, connection, true);
+
 	ClientConnection *cc = client_connection_aux_new (client, connection);
-	if (cc) {
-		// set before the thread exists, so an end that arrives first waits for it
-		client_update_thread_started (client, connection, true);
+	if (cc && !thread_create_detachable (&connection->update_thread_id, connection_update, cc)) {
+		retval = 0;
+	}
 
-		if (!thread_create_detachable (&connection->update_thread_id, connection_update, cc)) {
-			retval = 0;
-		}
-
-		else {
-			client_update_thread_started (client, connection, false);
-			client_connection_aux_delete (cc);
-		}
+	else {
+		client_connection_aux_delete (cc);
+		client_update_thread_started (client, connection, false);
 	}
 
 	return retval;
@@ -505,6 +503,12 @@ static int client_connection_start_thread (Client *client, Connection *connectio
 	const bool active = connection_is_active (connection) && !connection->ending;
 	const bool updating = connection->updating;
 	if (active && updating && !connection_is_update_thread (connection)) connection->started_again = true;
+
+	// only one of the threads that start it at once creates its update thread
+	if (active && !updating) {
+		connection->updating = true;
+		connection->update_closes = true;
+	}
 
 	(void) pthread_mutex_unlock (connection->mutex);
 
@@ -771,16 +775,22 @@ void client_update_thread_started (
 	Client *client, Connection *connection, const bool started
 ) {
 
-	// it was stopped before its thread failed to be created: its socket is closed before who waits for it connects again
-	if (!started) connection_update_close_end (connection);
+	if (started) {
+		(void) pthread_mutex_lock (connection->mutex);
+		connection->updating = true;
+		connection->update_closes = true;
+		(void) pthread_mutex_unlock (connection->mutex);
 
-	(void) pthread_mutex_lock (connection->mutex);
-	connection->updating = started;
-	connection->update_closes = started;
-	(void) pthread_cond_broadcast (connection->cond);
-	(void) pthread_mutex_unlock (connection->mutex);
+		(void) client_reference (client);
+	}
 
-	if (started) (void) client_reference (client);
+	// it was stopped before its thread failed to be created: its socket is closed before who waits for it connects
+	// again, and an end that was left to the thread is completed here
+	else {
+		connection_update_close_end (connection);
+
+		client_connection_end_deferred (client, connection);
+	}
 
 	if (client->lock) {
 		(void) pthread_mutex_lock (client->lock);
