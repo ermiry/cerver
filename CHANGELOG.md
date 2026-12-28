@@ -1,15 +1,27 @@
-## Core
-- Added the decompression of zstd in pieces and with limits
-- Added the compression of zstd with one level for its speed
+## Client
+- Keeping one thread in the handlers of a client that restarts
+- Waiting for all the handlers of a client that is being deleted
+
+## Network
+- Setting the send queue of connections with atomic stores
+- Creating one send queue when two handlers set it at once
 
 ## HTTP
-- Added zstd to the HTTP responses of routes that ask for it
+- Failing the piece of a stream in the last second of its drain
+- Counting only the heads in the size of the response heads
 
 ## Tests
-- Added the tests of zstd with frames that its own tool made
-- Added the fuzz target of the frames of zstd with its corpus
-- Added the tests of HTTP responses compressed with zstd
+- Added the tests of the handlers of a client that reconnects
+- Added the tests of clients deleted while their handlers run
+- Added the test of a send queue that is set as its peer ends
+- Added the test of handlers setting one send queue at once
+- Checking the data that a TLS cerver releases after a drain
+- Added the tests of the slow streams that a drain has to cut
+- Added the tests of the heads that are bigger than the limit
+- Added the test of a slow upload when its cerver is drained
 
 ## General
-- Added zstd to the readme and to the third party document
-- Added the changes of this 3.0b-37 to the incompatibilities
+- Added the threads of a handler to the incompatibilities file
+- Running the repeated tests of WebSockets in their own job
+- Added the drain of the streams to the incompatibilities file
+- Added the connection send queue to the incompatibilities
