@@ -298,6 +298,30 @@ CERVER_EXPORT void cerver_http_endpoint_set_max_body_size (
 );
 
 /**
+ * @brief Sets whether the handler of an endpoint takes the body of its requests by pieces.
+ *
+ * The handler of a request with a streamed body runs when the headers of the request are complete, and it takes the
+ * body while it arrives (cerver/http/requests/body.h): the body is never kept whole, so it can be larger than the
+ * memory, and its client only sends as fast as it is taken. The max body size of the endpoint is the limit of what
+ * is given. The body is not parsed: cerver_http_request_body () has no value, and a multipart one has no parts nor
+ * files. The authentication of the endpoint runs before the body, also with
+ * cerver_http_endpoint_set_authentication_with_body ().
+ *
+ * A request without a body is handled as any other.
+ *
+ * @param[in,out] endpoint the endpoint
+ * @param[in] streaming true to take the body by pieces
+ * @warning The time of a request (cerver_http_endpoint_set_request_timeout_milliseconds ()) is the most that its
+ * body, or its response after it, can go without moving, not the one of the whole request: a long upload is not cut,
+ * and a client that sends a few bytes each time keeps its connection for as long as it wants. A handler that needs a
+ * total time measures it and completes its request.
+ * @since 3.0b-36
+ */
+CERVER_EXPORT void cerver_http_endpoint_set_body_streaming (
+	CerverHttpEndpoint *endpoint, const bool streaming
+);
+
+/**
  * @brief Sets the max size of each file of the multipart requests of an endpoint; a bigger one is answered
  * with 413.
  *
@@ -929,6 +953,18 @@ CERVER_EXPORT void cerver_http_group_set_custom_data (
  */
 CERVER_EXPORT void cerver_http_group_set_max_body_size (
 	CerverHttpGroup *group, const size_t max_body_size
+);
+
+/**
+ * @brief Sets whether the handlers of a group take the bodies of their requests by pieces, see
+ * cerver_http_endpoint_set_body_streaming (); the endpoints of the group inherit it.
+ *
+ * @param[in,out] group the group
+ * @param[in] streaming true to take the bodies by pieces
+ * @since 3.0b-36
+ */
+CERVER_EXPORT void cerver_http_group_set_body_streaming (
+	CerverHttpGroup *group, const bool streaming
 );
 
 /**

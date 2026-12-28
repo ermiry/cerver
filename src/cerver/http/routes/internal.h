@@ -167,6 +167,13 @@ struct HttpPool;
 #define HTTP_ROUTE_SETTING_LIMITER					(1 << 25)
 
 /**
+ * @brief #HttpRouteSettings::body_streaming was set.
+ *
+ * @since 3.0b-36
+ */
+#define HTTP_ROUTE_SETTING_BODY_STREAMING			(1 << 26)
+
+/**
  * @brief The public key of the JWT was set.
  *
  * @since 3.0b-14
@@ -287,6 +294,13 @@ struct _HttpRouteSettings {
 
 	/** @brief The max body size of a request, 0 uses the one of the cerver. */
 	size_t max_body_size;
+
+	/**
+	 * @brief The handler takes the body of the request by pieces (cerver/http/requests/body.h).
+	 *
+	 * @since 3.0b-36
+	 */
+	bool body_streaming;
 
 	/**
 	 * @brief The max size of each file of a multipart request, 0 uses the one of the cerver.
