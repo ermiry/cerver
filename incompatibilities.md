@@ -15,6 +15,10 @@ fields, that only cerver sets: its size and the place of the other ones do not c
   `client_set_custom_handler ()` for the one of the handler that they replace. A handler can delete its own client: its
   thread releases it when its method returns.
 - **`client_teardown_async ()` cancels the connect backoff of the connections,** like `client_teardown ()`.
+- **A stream fails its next piece in the last second of the grace of a drain,** also an empty one, one of a response to
+  a HEAD request and one whose client reads it. Its response is cut, and a handler that sends a stream without an end
+  returns then. Before, one that sent its pieces with more than a quarter of a second between them could keep the memory
+  of its cerver.
 
 ## 3.0b-37 (from 3.0b-36)
 
