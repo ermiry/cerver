@@ -724,6 +724,10 @@ CERVER_PUBLIC void connection_set_custom_receive (
  * @brief Enables the send queue of the connection: connection_send_packet () queues its packets, and a dedicated
  * thread, created when the connection starts and joined when it is destroyed, sends them.
  *
+ * It is for the connection of a client, before client_connection_start (). When it is set later, or in a connection that
+ * a cerver accepted, no thread sends the packets: they stay in the queue until the connection ends, and then they are
+ * deleted. Use packet_send () there.
+ *
  * @param[in,out] connection the connection, one that already has a send queue keeps it and its flags
  * @param[in] flags the flags of the sends
  */
