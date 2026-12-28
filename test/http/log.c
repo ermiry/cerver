@@ -27,6 +27,7 @@
 #include <cerver/http/core/routes.h>
 #include <cerver/http/core/settings.h>
 #include <cerver/http/core/uploads.h>
+#include <cerver/http/requests/body.h>
 #include <cerver/http/requests/internal.h>
 #include <cerver/http/requests/request.h>
 #include <cerver/http/responses/response.h>
@@ -298,6 +299,33 @@ static void log_test_deferred_handler (CerverHttpContext *context) {
 
 }
 
+// it takes the body in the loop, after its handler returned
+static void log_test_taken_body (
+	CerverHttpContext *context, const CerverHttpBodyEvent event,
+	const void *piece, const size_t length, void *data
+) {
+
+	(void) piece;
+	(void) length;
+	(void) data;
+
+	if (event == CERVER_HTTP_BODY_EVENT_PIECE) cerver_log_warning ("a piece of the body");
+
+	else {
+		cerver_log_warning ("the end of the body");
+
+		(void) cerver_http_response_send_json (context, log_test_json, strlen (log_test_json));
+		(void) cerver_http_context_complete (context);
+	}
+
+}
+
+static void log_test_taken_handler (CerverHttpContext *context) {
+
+	test_check_unsigned_eq (cerver_http_request_body_receive (context, log_test_taken_body, NULL), 0, NULL);
+
+}
+
 // the handlers of the application that are not of an endpoint, or that run before the one of the endpoint
 static void log_test_missing_handler (CerverHttpContext *context) {
 
@@ -548,6 +576,7 @@ static void log_test_run (
 	test_check_ptr (cerver_http_group_get (api, "pieces", log_test_pieces_handler));
 	test_check_ptr (cerver_http_group_get (api, "held", log_test_held_handler));
 	test_check_ptr (cerver_http_group_get (api, "release", log_test_release_handler));
+	cerver_http_endpoint_set_body_streaming (cerver_http_group_post (api, "pieces", log_test_taken_handler), true);
 	HttpEndpoint *upload = cerver_http_group_post (api, "upload", log_test_handler);
 	cerver_http_endpoint_set_modifier (upload, HTTP_ROUTE_MODIFIER_MULTI_PART);
 	if (log_test_handlers) log_test_set_handlers (http_cerver);
@@ -988,6 +1017,25 @@ static void test_log_nested (void) {
 
 }
 
+// who takes a body by pieces logs the ids of its request
+static void test_log_pieces (void) {
+
+	static const char *const requests[] = {
+		"POST /api/pieces HTTP/1.1\r\nHost: a\r\nConnection: close\r\nX-Request-Id: pieces\r\nContent-Length: 4\r\n\r\nbody"
+	};
+
+	char *buffer = (char *) calloc (LOG_TEST_CONTENTS_SIZE, sizeof (char));
+	test_check_ptr (buffer);
+
+	log_test_run (requests, 1, true, buffer);
+
+	log_test_check_ids (buffer, "a piece of the body", "pieces");
+	log_test_check_ids (buffer, "the end of the body", "pieces");
+
+	free (buffer);
+
+}
+
 void http_tests_log (void) {
 
 	(void) printf ("Testing HTTP log...\n");
@@ -1002,6 +1050,7 @@ void http_tests_log (void) {
 	test_log_handlers ();
 	test_log_no_body ();
 	test_log_nested ();
+	test_log_pieces ();
 
 	(void) printf ("Done!\n");
 

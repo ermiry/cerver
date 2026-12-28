@@ -82,6 +82,8 @@ extern void http_tests_external (void);
 
 extern void http_tests_loop (void);
 
+extern void http_tests_body (void);
+
 extern void http_tests_listeners (void);
 
 extern void http_tests_secure (void);
