@@ -1,13 +1,14 @@
-Cerver 2.0.9 fixes the stop of a web cerver with a stream that does not end or with a client that sends its request slowly, and the send queue of a connection that two threads use. The code of an application does not change, and it does not need to be built again.
+Cerver 2.0.10 fixes the clients with handlers that connect again, and the stop of a web cerver that has just rejected a request. The code of an application does not change, and it does not need to be built again.
 
 ## Fixed
-- A web cerver that ends does not wait for a stream without an end: `http_response_stream_write ()` returns 1 when the drain can not wait more, also with a client that reads
-- A web cerver that ends does not wait for a client that sends its request slowly: it is answered with a 408 when the drain can not wait more
-- The send queue of a connection can be set while another thread ends the connection, or by two handlers at once
+- A client that connects again after its last connection ended keeps one thread in each of its handlers, and its teardown waits for all of them
+- `client_delete ()` can be called on a client whose handlers have their own threads, also from one of them
+- A web cerver that ends does not wait for the client of a rejected request to close its connection
 
 ## Changed
-- The log of a stream that was cut has the reason: its handler aborted it, or the cerver is ending
+- The functions that replace the handlers of a client wait for the thread of the one that was set before
+- `client_teardown_async ()` cancels the connections that are waiting to connect again
 
-## To update from the 2.0.8
-- Return from a handler that sends a stream when `http_response_stream_write ()` returns 1
+## To update from the 2.0.9
+- Set the handlers of a client while it has no connections, and never in the event of a connection that closes
 - Every change is in `incompatibilities.md`
