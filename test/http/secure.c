@@ -163,8 +163,6 @@
 // the rounds that a test tries when it did not
 #define SECURE_EVICT_PHASE					(1 << 5)
 #define SECURE_EVICT_ROUNDS					8
-// the threads of the event loops that a cerver that was torn down can still list for a moment
-#define SECURE_THREAD_EXIT_WAIT				0.25
 
 // a connection that lingers ends with the end of its client in much less than the second that it reads for
 #define SECURE_LINGER_SECONDS				0.75
@@ -923,6 +921,15 @@ static bool secure_clear = false;
 static void (*secure_https_set) (CerverHttp *http_cerver) = NULL;
 static const char *secure_ciphers12 = NULL;
 
+// the cervers that were drained: one that was not keeps its memory, and the data of its application
+static unsigned int secure_released = 0;
+
+static void secure_release (void *released_ptr) {
+
+	test_counter_add ((unsigned int *) released_ptr);
+
+}
+
 static SecureServer *secure_server_start (const SecureOptions *options) {
 
 	SecureServer *server = (SecureServer *) calloc (1, sizeof (SecureServer));
@@ -981,6 +988,9 @@ static SecureServer *secure_server_start (const SecureOptions *options) {
 	CerverHttp *http_cerver = cerver_http_get (cerver);
 
 	cerver_http_set_not_found_handler (http_cerver);
+
+	cerver_http_set_custom_data (http_cerver, &secure_released);
+	cerver_http_set_delete_custom_data (http_cerver, secure_release);
 
 	if (secure_idle_timeout) cerver_http_set_idle_timeout_milliseconds (http_cerver, secure_idle_timeout);
 
@@ -1137,39 +1147,6 @@ static void secure_server_recycle_none (const SecureServer *server) {
 	const EventLoopGroup *group = secure_server_loops (server);
 
 	for (unsigned int idx = 0; group && (idx < group->n_loops); idx++) group->loops[idx]->recycle_limit = 0;
-
-}
-
-// the threads of the event loops that are alive in the process
-static size_t secure_event_threads (void) {
-
-	size_t count = 0;
-
-	DIR *directory = opendir (SECURE_TASK_DIRECTORY);
-	test_check_ptr (directory);
-
-	const struct dirent *entry = directory ? readdir (directory) : NULL;
-	while (entry) {
-		char path[SECURE_TASK_PATH_SIZE];
-		(void) snprintf (path, sizeof (path), "%s/%s/comm", SECURE_TASK_DIRECTORY, entry->d_name);
-
-		char name[SECURE_THREAD_NAME_SIZE] = { 0 };
-
-		FILE *file = (entry->d_name[0] != '.') ? fopen (path, "r") : NULL;
-		if (file) {
-			(void) !fgets (name, sizeof (name), file);
-
-			(void) fclose (file);
-		}
-
-		if (!strncmp (name, SECURE_EVENTS_THREAD, sizeof (SECURE_EVENTS_THREAD) - 1)) count += 1;
-
-		entry = readdir (directory);
-	}
-
-	if (directory) (void) closedir (directory);
-
-	return count;
 
 }
 
@@ -2360,7 +2337,7 @@ static void test_secure_stop_pending (void) {
 // returns true when the connection ended with its node in the queue
 static bool secure_evicted_round (void) {
 
-	const size_t threads = secure_event_threads ();
+	const unsigned int released = __atomic_load_n (&secure_released, __ATOMIC_SEQ_CST);
 
 	const SecureOptions options = { NULL, 0, 0, 0, SECURE_EVICT_CONNECTIONS, SECURE_EVICT_LOOPS, 0, false };
 	SecureServer *server = secure_server_start (&options);
@@ -2448,17 +2425,10 @@ static bool secure_evicted_round (void) {
 
 	secure_server_stop (server);
 
-	// the loop of the cerver ended: its teardown joined it
-	(void) clock_gettime (CLOCK_MONOTONIC, &start);
-
-	while (
-		(secure_event_threads () != threads)
-		&& (secure_seconds_since (&start) < (SECURE_THREAD_EXIT_WAIT * test_time_scale ()))
-	) {
-		secure_pause ();
-	}
-
-	test_check (secure_event_threads () == threads, "the cerver was not drained");
+	// its teardown joined the loop and released the cerver
+	test_check_unsigned_eq (
+		__atomic_load_n (&secure_released, __ATOMIC_SEQ_CST), released + 1, "the cerver was not drained"
+	);
 
 	return queued;
 
