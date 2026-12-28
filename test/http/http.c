@@ -735,6 +735,9 @@ static void http_tests_main (void) {
 // the lines of the requests in the log run alone to be repeated, for each backend of the loops
 #define LOG_ONLY_VARIABLE					"LOG_ONLY"
 
+// the bodies that are taken by pieces run alone to be repeated, for each backend of the loops
+#define BODY_ONLY_VARIABLE					"BODY_ONLY"
+
 int main (void) {
 
 	test_output_init ();
@@ -753,6 +756,11 @@ int main (void) {
 
 		http_tests_client_multiplex ();
 
+		return 0;
+	}
+
+	if (getenv (BODY_ONLY_VARIABLE)) {
+		http_tests_body ();
 		return 0;
 	}
 
@@ -873,6 +881,9 @@ int main (void) {
 
 	// the handlers that run in the event loops, and the pipelines that a loop handles in a row
 	http_tests_loop ();
+
+	// the bodies that their handlers take by pieces
+	http_tests_body ();
 
 	http_tests_limiter ();
 

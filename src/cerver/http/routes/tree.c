@@ -119,6 +119,7 @@ static void http_route_settings_init (HttpRouteSettings *settings) {
 	settings->delete_custom_data = NULL;
 
 	settings->max_body_size = 0;
+	settings->body_streaming = false;
 	settings->max_file_size = 0;
 	settings->max_multipart_parts = 0;
 	(void) memset (&settings->part_handlers, 0, sizeof (CerverHttpPartHandlers));
@@ -240,6 +241,8 @@ static void http_route_settings_inherit (
 	if (missing & HTTP_ROUTE_SETTING_CUSTOM_DATA) resolved->custom_data = source->custom_data;
 
 	if (missing & HTTP_ROUTE_SETTING_MAX_BODY_SIZE) resolved->max_body_size = source->max_body_size;
+
+	if (missing & HTTP_ROUTE_SETTING_BODY_STREAMING) resolved->body_streaming = source->body_streaming;
 
 	if (missing & HTTP_ROUTE_SETTING_MAX_FILE_SIZE) resolved->max_file_size = source->max_file_size;
 
@@ -605,6 +608,17 @@ u8 cerver_http_endpoint_set_compression_level (
 ) {
 
 	return endpoint ? http_route_settings_set_compression_level (&endpoint->settings, level) : 1;
+
+}
+
+void cerver_http_endpoint_set_body_streaming (
+	HttpEndpoint *endpoint, const bool streaming
+) {
+
+	if (endpoint) {
+		endpoint->settings.body_streaming = streaming;
+		endpoint->settings.set |= HTTP_ROUTE_SETTING_BODY_STREAMING;
+	}
 
 }
 
@@ -1274,6 +1288,17 @@ u8 cerver_http_group_set_compression_level (
 ) {
 
 	return group ? http_route_settings_set_compression_level (&group->settings, level) : 1;
+
+}
+
+void cerver_http_group_set_body_streaming (
+	HttpGroup *group, const bool streaming
+) {
+
+	if (group) {
+		group->settings.body_streaming = streaming;
+		group->settings.set |= HTTP_ROUTE_SETTING_BODY_STREAMING;
+	}
 
 }
 

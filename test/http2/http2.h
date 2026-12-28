@@ -35,6 +35,8 @@ extern void http2_tests_loop (void);
 
 /*** server ***/
 
+extern void http2_tests_body (void);
+
 extern void http2_tests_server (void);
 
 extern void http2_tests_external (void);

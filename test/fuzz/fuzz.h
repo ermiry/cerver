@@ -27,6 +27,7 @@
 #include <cerver/http/core/settings.h>
 #include <cerver/http/core/uploads.h>
 #include <cerver/http/headers/fields.h>
+#include <cerver/http/requests/body.h>
 #include <cerver/http/requests/request.h>
 #include <cerver/http/responses/response.h>
 #include <cerver/http/routes/route.h>
@@ -87,6 +88,60 @@ static unsigned int fuzz_authentication (CerverHttpContext *context) {
 
 }
 
+// what a request whose body is taken by pieces keeps: its last event frees it, so one that comes twice is found
+typedef struct FuzzPieces {
+
+	unsigned int n_pieces;
+
+} FuzzPieces;
+
+// a piece in turns goes on, pauses and resumes, and completes its request before its body ended
+static void fuzz_pieces_event (
+	CerverHttpContext *context, const CerverHttpBodyEvent event,
+	const void *piece, const size_t length, void *data
+) {
+
+	FuzzPieces *pieces = (FuzzPieces *) data;
+
+	if (event == CERVER_HTTP_BODY_EVENT_PIECE) {
+		// every byte is read, so the sanitizers catch a piece that is shorter than its length
+		unsigned char sum = 0;
+		for (size_t idx = 0; idx < length; idx++) sum = (unsigned char) (sum + ((const unsigned char *) piece)[idx]);
+
+		pieces->n_pieces += (sum == (unsigned char) 'x') ? 2 : 1;
+
+		if (pieces->n_pieces & 1) {
+			cerver_http_request_body_pause (context);
+			cerver_http_request_body_resume (context);
+		}
+
+		if (sum == (unsigned char) 'c') (void) cerver_http_context_complete (context);
+	}
+
+	else {
+		(void) cerver_http_response_send_common (context, CERVER_HTTP_COMMON_RESPONSE_OK);
+
+		(void) cerver_http_context_complete (context);
+
+		free (pieces);
+	}
+
+}
+
+// without an event loop, or without a body, the request has nothing to take
+static void fuzz_pieces_handler (CerverHttpContext *context) {
+
+	FuzzPieces *pieces = (FuzzPieces *) calloc (1, sizeof (FuzzPieces));
+	if (!pieces) abort ();
+
+	if (cerver_http_request_body_receive (context, fuzz_pieces_event, pieces)) {
+		free (pieces);
+
+		fuzz_ok_handler (context);
+	}
+
+}
+
 // the requests with a custom authentication: before their body, with it, and their uploads
 static void fuzz_routes_secure (HttpCerver *http_cerver) {
 
@@ -137,6 +192,9 @@ static void fuzz_routes (HttpCerver *http_cerver) {
 	cerver_http_endpoint_set_auth (private_endpoint, HTTP_ROUTE_AUTH_TYPE_BEARER);
 
 	if (fuzz_web_sockets) fuzz_routes_web_socket (api);
+
+	HttpEndpoint *pieces = cerver_http_group_post (api, "pieces", fuzz_pieces_handler);
+	cerver_http_endpoint_set_body_streaming (pieces, true);
 
 	fuzz_routes_secure (http_cerver);
 

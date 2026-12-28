@@ -205,7 +205,14 @@ typedef enum HttpReceivePause {
 	 *
 	 * @since 3.0b-13
 	 */
-	HTTP_RECEIVE_PAUSE_BODY				= 3
+	HTTP_RECEIVE_PAUSE_BODY				= 3,
+	/**
+	 * @brief The headers are complete and the request was authorized: it is handled now, and its handler takes its body
+	 * by pieces while it arrives (HttpReceive::body_streaming).
+	 *
+	 * @since 3.0b-36
+	 */
+	HTTP_RECEIVE_PAUSE_STREAM			= 4
 
 } HttpReceivePause;
 
@@ -582,6 +589,14 @@ struct _HttpReceive {
 	 * @since 3.0b-13
 	 */
 	bool body_off_loop;
+
+	/**
+	 * @brief The handler of the request takes its body by pieces: it is authorized and handled before its body, that is
+	 * not kept. Decided with its headers, before any other thread has the request.
+	 *
+	 * @since 3.0b-36
+	 */
+	bool body_streaming;
 
 	/**
 	 * @brief Where the parser was paused for the pool, a value of a request.

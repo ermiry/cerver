@@ -14,6 +14,7 @@
 #include "cerver/http/core/context.h"
 #include "cerver/http/core/handler.h"
 #include "cerver/http/core/http.h"
+#include "cerver/http/core/internal.h"
 #include "cerver/http/requests/internal.h"
 #include "cerver/http/routes/tree.h"
 
@@ -133,7 +134,7 @@ const struct TlsCertificate *cerver_http_context_client_certificate (const Cerve
 
 // only the handler of a request of an event loop defers its response, while it runs and in its own thread: a
 // middleware, who completes the request and any other thread would defer a request that nobody completes
-static bool http_context_can_defer (const CerverHttpContext *context) {
+bool http_context_can_defer (const CerverHttpContext *context) {
 
 	return context && context->connection && context->handling
 		&& pthread_equal (context->handler_thread, pthread_self ());

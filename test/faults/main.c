@@ -3,6 +3,7 @@
 #include <stdlib.h>
 
 #include "../test.h"
+#include "body.h"
 #include "client.h"
 #include "clients.h"
 #include "clock.h"
@@ -35,6 +36,8 @@ int main (void) {
 	faults_tests_client ();
 	faults_tests_crypto ();
 	faults_tests_events ();
+
+	faults_tests_body ();
 	faults_tests_http ();
 	faults_tests_clients ();
 	faults_tests_json ();

@@ -1084,6 +1084,26 @@ CERVER_HIDDEN void http_receive_dispatch (HttpReceive *http_receive);
 
 /**
  * @internal
+ * @brief The headers of a request that takes its body by pieces (HttpReceive::body_streaming) were authorized: it is
+ * handled now, as a complete request, and its connection gives it its body (#HTTP_RECEIVE_PAUSE_STREAM).
+ *
+ * @param[in,out] http_receive the receive
+ * @since 3.0b-36
+ */
+CERVER_HIDDEN void http_receive_stream_start (HttpReceive *http_receive);
+
+/**
+ * @internal
+ * @brief Returns whether the caller can defer the response of a request: it is its handler, in its own thread.
+ *
+ * @param[in] context the context of the request, it can be NULL
+ * @return true for the handler of a request of an event loop, while it runs
+ * @since 3.0b-36
+ */
+CERVER_HIDDEN bool http_context_can_defer (const CerverHttpContext *context);
+
+/**
+ * @internal
  * @brief What follows the handler of a request, for one whose response was deferred: the after middlewares of its
  * endpoint, the end of the stream that was left open, and the 500 of a request that nobody answered.
  *

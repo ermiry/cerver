@@ -25,6 +25,7 @@
 
 #include "cerver/http/core/handler.h"
 #include "cerver/http/http2/internal.h"
+#include "cerver/http/requests/body.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -32,6 +33,7 @@ extern "C" {
 
 struct Arena;
 struct EventLoop;
+struct HttpBodyReader;
 struct _CerverTls;
 struct _TlsConnection;
 
@@ -522,6 +524,91 @@ typedef struct HttpConnectionSecure {
 
 /**
  * @internal
+ * @brief What the threads and the loop say to each other about a body that is taken by pieces.
+ *
+ * @since 3.0b-36
+ */
+typedef enum HttpConnectionBodyFlag {
+
+	/** @internal @brief No piece is given until it is resumed. */
+	HTTP_CONNECTION_BODY_PAUSED			= 1 << 0,
+	/**
+	 * @internal
+	 * @brief Its node is in the queue of the loop, or about to be: nothing is given, and its request does not end, until
+	 * the loop takes it.
+	 */
+	HTTP_CONNECTION_BODY_GIVEN			= 1 << 1,
+	/** @internal @brief It was started: only from then a thread that resumes it gives its node. */
+	HTTP_CONNECTION_BODY_STARTED		= 1 << 2,
+	/**
+	 * @internal
+	 * @brief A method or a thread takes it, and what the loop needs for that is already written: its handler, its data
+	 * and its reader are not read before.
+	 */
+	HTTP_CONNECTION_BODY_TAKEN			= 1 << 3,
+	/** @internal @brief Its handler runs or ran, and it did not end: it is not paused, resumed nor read out of that. */
+	HTTP_CONNECTION_BODY_PREPARED		= 1 << 4
+
+} HttpConnectionBodyFlag;
+
+/**
+ * @internal
+ * @brief The body of a request whose handler takes it by pieces (HttpReceive::body_streaming).
+ *
+ * The loop goes on reading while the request is of its handler, or of who completes it: it is the only one that uses
+ * the parser and the bytes of the connection until the request ends, and the other threads only pause and resume it.
+ * What follows the handler of a deferred request runs in the loop too, once its node arrives: the thread that
+ * completes it never touches the receive while the loop can be giving a piece.
+ *
+ * @since 3.0b-36
+ */
+typedef struct HttpConnectionBody {
+
+	/** @internal @brief Its node in the queue of the loop, when another thread starts it or resumes it. */
+	EventNode node;
+	/**
+	 * @internal
+	 * @brief A combination of HttpConnectionBodyFlag. Atomic, and one word: a thread that resumes the body gives its node
+	 * in the same exchange, so the loop never goes on, nor ends the request, while that thread still uses the connection.
+	 */
+	unsigned int flags;
+
+	/** @internal @brief It arrived whole and valid: its connection can be kept. Atomic: the thread that writes the response reads it. */
+	bool whole;
+
+	/** @internal @brief The loop gives it: its handler returned, or a thread reads it. Of the loop. */
+	bool started;
+	/** @internal @brief Its last event was given, nothing else is. Of the loop. */
+	bool finished;
+	/** @internal @brief Its parser took everything that arrived and the body goes on: its client is read. Of the loop. */
+	bool starved;
+	/** @internal @brief The request ends when the loop takes its node. Of the loop. */
+	bool ending;
+
+	/**
+	 * @internal
+	 * @brief The request was completed without what follows its handler, that the loop runs when it takes the node of
+	 * the connection. Of who completes it, then of the loop.
+	 */
+	bool ends;
+
+	/** @internal @brief Who takes it, set in the thread of the handler before the loop starts it. */
+	CerverHttpBodyHandler handler;
+	void *data;
+	/** @internal @brief What a thread that waits for its bytes reads from (http/core/body.h), NULL without one. */
+	struct HttpBodyReader *reader;
+
+	/** @internal @brief The bytes of the body that arrived. */
+	size_t received;
+	/** @internal @brief The milliseconds that it can go without moving, 0 for no limit. */
+	u64 timeout;
+	/** @internal @brief When something of the request moved for the last time. Of the loop. */
+	u64 moved;
+
+} HttpConnectionBody;
+
+/**
+ * @internal
  * @brief A connection of an event loop with the request that it is receiving.
  *
  * Its loop owns the connection and its socket: only the loop reads, sends and closes. The thread of a pool that
@@ -683,6 +770,14 @@ struct HttpConnection {
 	 */
 	HttpConnectionBuffer incoming;
 	bool incoming_ended;
+
+	/**
+	 * @internal
+	 * @brief The body of its request, when its handler takes it by pieces.
+	 *
+	 * @since 3.0b-36
+	 */
+	HttpConnectionBody body;
 
 	/** @internal @brief The first part of its output that has bytes to send; of its loop. */
 	HttpConnectionOutput *output_head;
@@ -866,6 +961,20 @@ static inline HttpConnection *http_connection_of_secure_node (EventNode *node) {
 
 /**
  * @internal
+ * @brief The connection of the node of the body of its request.
+ *
+ * @param[in] node a node of type #EVENT_NODE_TYPE_BODY
+ * @return its connection
+ * @since 3.0b-36
+ */
+static inline HttpConnection *http_connection_of_body_node (EventNode *node) {
+
+	return (HttpConnection *) (void *) ((char *) node - offsetof (HttpConnection, body.node));
+
+}
+
+/**
+ * @internal
  * @brief Allocates a connection with its arena and its buffers.
  *
  * @return the connection, NULL on error
@@ -1021,6 +1130,109 @@ CERVER_HIDDEN bool http_connection_abandon (HttpConnection *connection);
 
 /**
  * @internal
+ * @brief The handler of a request gives its body to a method and defers its response.
+ *
+ * @param[in,out] connection the connection of a request whose body is taken by pieces, in the thread of its handler
+ * @param[in] handler the method
+ * @param[in] data what the method gets
+ * @return 0 on success, 1 when the body is already taken or the response was already deferred
+ * @since 3.0b-36
+ */
+CERVER_HIDDEN u8 http_connection_body_receive (HttpConnection *connection, CerverHttpBodyHandler handler, void *data);
+
+/**
+ * @internal
+ * @brief Stops the pieces of the body of a request, and goes on with them.
+ *
+ * @param[in,out] connection the connection of a request whose body is taken by pieces and that was not completed
+ * @threadsafety Any thread.
+ * @since 3.0b-36
+ */
+CERVER_HIDDEN void http_connection_body_pause (HttpConnection *connection);
+CERVER_HIDDEN void http_connection_body_resume (HttpConnection *connection);
+
+/**
+ * @internal
+ * @brief The body of a request can be read, paused and resumed: its authentication ended, and the request did not.
+ *
+ * @param[in] connection the connection of a request whose body is taken by pieces
+ * @return true from its handler to its end
+ * @threadsafety Any thread that has the request.
+ * @since 3.0b-36
+ */
+CERVER_HIDDEN bool http_connection_body_is_ready (const HttpConnection *connection);
+
+/**
+ * @internal
+ * @brief Asks the loop of a request to give its body, or to go on with it.
+ *
+ * @param[in,out] connection the connection of a request whose body is taken by pieces and that was not completed
+ * @threadsafety Any thread.
+ * @since 3.0b-36
+ */
+CERVER_HIDDEN void http_connection_body_ask (HttpConnection *connection);
+
+/**
+ * @internal
+ * @brief The body of a request arrived whole and valid.
+ *
+ * @param[in] connection the connection of a request whose body is taken by pieces
+ * @return true once its end arrived
+ * @threadsafety Any thread that has the request.
+ * @since 3.0b-36
+ */
+CERVER_HIDDEN bool http_connection_body_is_whole (const HttpConnection *connection);
+
+/**
+ * @internal
+ * @brief The loop takes the node of the body of a request.
+ *
+ * @param[in] node a node of type #EVENT_NODE_TYPE_BODY
+ * @since 3.0b-36
+ */
+CERVER_HIDDEN void http_connection_body_node (EventNode *node);
+
+/**
+ * @internal
+ * @brief The loop of a connection finishes: a body that did not end is canceled.
+ *
+ * @param[in,out] connection the connection, in its loop
+ * @since 3.0b-36
+ */
+CERVER_HIDDEN void http_connection_body_cancel (HttpConnection *connection);
+
+/**
+ * @internal
+ * @brief http_connection_body_cancel () with each stream of a connection that carries them.
+ *
+ * @param[in,out] carrier the connection, in its loop
+ * @since 3.0b-36
+ */
+CERVER_HIDDEN void http_connection_carrier_body_cancel (HttpConnection *carrier);
+
+/**
+ * @internal
+ * @brief The body of the request of a stream does not match the length that its head said: its handler is told before
+ * its stream is reset.
+ *
+ * @param[in,out] stream the connection of the stream, in its loop
+ * @since 3.0b-36
+ */
+CERVER_HIDDEN void http_connection_stream_body_invalid (HttpConnection *stream);
+
+/**
+ * @internal
+ * @brief The body of the request of a stream is taken by pieces: it keeps nothing of it but its window, so it is never
+ * held back by what the other streams of its connection keep.
+ *
+ * @param[in] stream the connection of the stream, in its loop
+ * @return true when the body is taken by pieces
+ * @since 3.0b-36
+ */
+CERVER_HIDDEN bool http_connection_stream_is_taken (const HttpConnection *stream);
+
+/**
+ * @internal
  * @brief Defers the verdict of the authentication of the request of a connection: its authentication handler
  * returns, and the request waits without a thread until http_connection_authenticate ().
  *
@@ -1152,7 +1364,7 @@ CERVER_HIDDEN void http_connection_abort (HttpConnection *connection);
  * changed.
  *
  * @param[in,out] connection the connection
- * @param[in] all whether it ends too with a socket that takes more
+ * @param[in] all whether it ends too with a socket that takes more, or when it only waits for its client to close
  */
 CERVER_HIDDEN void http_connection_output_cut (HttpConnection *connection, const bool all);
 

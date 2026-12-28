@@ -186,6 +186,12 @@ CERVER_EXPORT void cerver_http_pool_set_wait_timeout (
  * HTTP_ROUTE_AUTH_TYPE_CUSTOM, run in the thread that takes the request. Its bodies that are saved to the disk and
  * its WebSockets use #HTTP_POOL_DEFAULT_NAME.
  *
+ * In an endpoint that takes its bodies by pieces (cerver_http_endpoint_set_body_streaming ()), a request enters the queue
+ * with its headers. When cerver_http_request_body_is_streaming (), that is false for one without a body, the thread that
+ * takes it reads its body with cerver_http_request_body_read (); cerver_http_request_body_receive () is only for a
+ * handler. The request timeout of that request is then the time without anything that moves, also while the thread
+ * works, and its after middlewares run in its event loop.
+ *
  * @code
  * CerverHttpContext *context = NULL;
  * CerverHttpTake result = CERVER_HTTP_TAKE_TIMEOUT;

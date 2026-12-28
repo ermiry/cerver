@@ -245,6 +245,7 @@ static void http_receive_request_init (HttpReceive *http_receive) {
 	(void) memset (http_receive->limiters_taken, 0, sizeof (http_receive->limiters_taken));
 
 	http_receive->body_off_loop = false;
+	http_receive->body_streaming = false;
 
 	http_receive->stream.state = HTTP_STREAM_STATE_NONE;
 	http_receive->stream.chunked = false;
@@ -2019,6 +2020,16 @@ static bool http_receive_tunnel_rejected (HttpReceive *http_receive) {
 
 }
 
+// the handler of an endpoint that asked for it takes a body by pieces; an upgrade has no body of its own, and only an
+// event loop goes on reading while a request is handled
+static bool http_receive_streams_body (const HttpReceive *http_receive, const HttpEndpoint *endpoint) {
+
+	return endpoint->resolved.body_streaming && http_receive->connection
+		&& !http_endpoint_is_web_socket (endpoint)
+		&& cerver_http_parser_has_body (&http_receive->parser);
+
+}
+
 // the first part of the complete headers, only CPU: the method, the request's id and its client,
 // the route that answers it and the limit of its body
 // returns 0 on success, 1 if the request was rejected
@@ -2110,7 +2121,17 @@ static int http_receive_headers_select (HttpReceive *http_receive, const CerverH
 		);
 	}
 
+	http_receive->body_streaming = endpoint && http_receive_streams_body (http_receive, endpoint);
+
 	return 0;
+
+}
+
+// an endpoint whose authentication needs the body has it before its handler; a body that is taken by pieces is never
+// whole, so its request is authenticated before it
+static bool http_receive_authenticates_with_body (const HttpReceive *http_receive) {
+
+	return http_receive->endpoint->resolved.authentication_with_body && !http_receive->body_streaming;
 
 }
 
@@ -2198,9 +2219,11 @@ static int http_receive_headers_authorize_actual (HttpReceive *http_receive) {
 	}
 
 	else if (endpoint) {
+		const bool with_body = http_receive_authenticates_with_body (http_receive);
+
 		// the authentication handler can use the request's endpoint
 		if (
-			!endpoint->resolved.authentication_with_body
+			!with_body
 			&& !http_receive_handle_authenticate (http_cerver, http_receive, &endpoint->resolved, request)
 		) {
 			return http_receive_authorize_stopped (http_receive);
@@ -2208,7 +2231,7 @@ static int http_receive_headers_authorize_actual (HttpReceive *http_receive) {
 
 		// a request that is authenticated with its body has no place until then
 		if (
-			!endpoint->resolved.authentication_with_body
+			!with_body
 			&& http_receive_has_limiter (http_receive) && http_receive_limit_concurrent (http_receive)
 		) {
 			return HTTP_RECEIVE_PARSER_STOP;
@@ -2220,7 +2243,10 @@ static int http_receive_headers_authorize_actual (HttpReceive *http_receive) {
 			return HTTP_RECEIVE_PARSER_STOP;
 		}
 
-		if (http_receive_handle_headers_multi_part (http_receive)) {
+		// a body that is taken by pieces is never kept, and a multipart one is not parsed
+		if (http_receive->body_streaming) http_receive->body_handler = http_receive_handle_body_discard;
+
+		else if (http_receive_handle_headers_multi_part (http_receive)) {
 			return HTTP_RECEIVE_PARSER_STOP;
 		}
 	}
@@ -2285,7 +2311,7 @@ static bool http_receive_authorize_is_deferred (const HttpReceive *http_receive)
 		const HttpEndpoint *endpoint = http_receive->endpoint;
 
 		deferred = endpoint ?
-			((endpoint->resolved.auth_type == HTTP_ROUTE_AUTH_TYPE_CUSTOM) && !endpoint->resolved.authentication_with_body) :
+			((endpoint->resolved.auth_type == HTTP_ROUTE_AUTH_TYPE_CUSTOM) && !http_receive_authenticates_with_body (http_receive)) :
 			http_receive_is_static_file (http_receive, http_receive->request);
 	}
 
@@ -2324,6 +2350,13 @@ static int http_receive_handle_headers_completed (HttpReceive *http_receive) {
 	}
 
 	const int authorized = http_receive_headers_authorize (http_receive);
+
+	// its handler runs now, and takes the body while it arrives
+	if (!authorized && http_receive->body_streaming) {
+		http_receive_stream_start (http_receive);
+
+		return HTTP_RECEIVE_HEADERS_PAUSE;
+	}
 
 	// the body of a request that is saved to the disk is not parsed by its event loop: the parser stops, and
 	// the loop gives the bytes of the body to the threads of a pool
@@ -2762,8 +2795,10 @@ static void http_receive_handle_route (HttpReceive *http_receive) {
 
 	const HttpEndpoint *endpoint = http_receive->endpoint;
 
+	const bool with_body = http_receive_authenticates_with_body (http_receive);
+
 	if (
-		endpoint->resolved.authentication_with_body
+		with_body
 		&& !http_receive_handle_authenticate (
 			http_receive->http_cerver, http_receive, &endpoint->resolved, http_receive->request
 		)
@@ -2772,7 +2807,7 @@ static void http_receive_handle_route (HttpReceive *http_receive) {
 	}
 
 	if (
-		endpoint->resolved.authentication_with_body
+		with_body
 		&& http_receive_has_limiter (http_receive) && http_receive_limit_concurrent (http_receive)
 	) {
 		return;
@@ -3169,10 +3204,13 @@ static void http_receive_keep_alive_decide (HttpReceive *http_receive) {
 
 // the request was received completely and it was not rejected: its handler answers it,
 // or cerver when no route matched it
+// one that takes its body by pieces is handled before its body ended: until then its connection is not kept
 bool http_receive_was_handled (const HttpReceive *http_receive) {
 
-	return (http_receive->receive_status == HTTP_RECEIVE_STATUS_COMPLETED)
+	const bool handled = (http_receive->receive_status == HTTP_RECEIVE_STATUS_COMPLETED)
 		|| (http_receive->receive_status == HTTP_RECEIVE_STATUS_UNHANDLED);
+
+	return handled && (!http_receive->body_streaming || http_connection_body_is_whole (http_receive->connection));
 
 }
 
@@ -3216,6 +3254,17 @@ static int http_receive_handle_message_completed (HttpReceive *http_receive) {
 	else http_receive_dispatch (http_receive);
 
 	return 0;
+
+}
+
+void http_receive_stream_start (HttpReceive *http_receive) {
+
+	http_receive->receive_status = HTTP_RECEIVE_STATUS_COMPLETED;
+	http_receive->stage = HTTP_STAGE_HANDLER;
+
+	http_receive_keep_alive_decide (http_receive);
+
+	http_receive->pause = HTTP_RECEIVE_PAUSE_STREAM;
 
 }
 

@@ -330,7 +330,8 @@ CERVER_EXPORT const struct TlsCertificate *cerver_http_context_client_certificat
  * cerver_http_context_complete ().
  *
  * What follows a handler (the after middlewares of its endpoint, the end of a stream that it left open, the 500 of
- * a request that was not answered) happens when the request is completed, in the thread that completes it.
+ * a request that was not answered) happens when the request is completed, in the thread that completes it; the one of
+ * a request whose body is taken by pieces (cerver_http_request_body_is_streaming ()), in its event loop.
  *
  * @param[in,out] context the context of the request, in its handler
  * @retval 0 the response is deferred

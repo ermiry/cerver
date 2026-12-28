@@ -11,6 +11,9 @@
 // the pools whose requests are taken by other threads run alone to be repeated
 #define EXTERNAL_ONLY_VARIABLE				"EXTERNAL_ONLY"
 
+// the bodies that are taken by pieces run alone to be repeated, for each backend of the loops
+#define BODY_ONLY_VARIABLE					"BODY_ONLY"
+
 int main (int argc, char **argv) {
 
 	(void) argc;
@@ -28,6 +31,11 @@ int main (int argc, char **argv) {
 
 	if (getenv (EXTERNAL_ONLY_VARIABLE)) {
 		http2_tests_external ();
+		return 0;
+	}
+
+	if (getenv (BODY_ONLY_VARIABLE)) {
+		http2_tests_body ();
 		return 0;
 	}
 
@@ -64,6 +72,8 @@ int main (int argc, char **argv) {
 	http2_tests_server ();
 
 	http2_tests_external ();
+
+	http2_tests_body ();
 
 	http2_tests_tunnel ();
 
