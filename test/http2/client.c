@@ -1003,6 +1003,19 @@ bool http2_client_collect (Http2TestClient *client, Http2TestResponse *responses
 
 }
 
+void http2_client_head (Http2TestClient *client, Http2TestResponse *response) {
+
+	Http2TestFrame frame;
+	test_check (http2_client_next (client, &frame, HTTP2_TEST_CLIENT_TIMEOUT), "the head did not arrive");
+	test_check_unsigned_eq (frame.header.type, HTTP2_FRAME_TYPE_HEADERS, NULL);
+	test_check_unsigned_eq (frame.header.stream_id, response->stream_id, NULL);
+
+	http2_client_on_headers (client, response, &frame);
+
+	http2_client_frame_delete (&frame);
+
+}
+
 void http2_client_get (Http2TestClient *client, const u32 stream_id, const char *path, Http2TestResponse *response) {
 
 	http2_client_response_init (response, stream_id);
