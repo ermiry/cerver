@@ -8,6 +8,7 @@
 
 #include <cerver/types/types.h>
 
+#include <cerver/crypto/hash.h>
 #include <cerver/crypto/key.h>
 #include <cerver/crypto/signature.h>
 
@@ -28,6 +29,15 @@
 
 // the byte that fills a buffer that must not be written
 #define SIGNATURE_TEST_MARK						0xA5
+
+// the sizes of the secrets and of the messages of the HMACs that are compared with their definition:
+// up to three blocks of the hash and a byte more, the messages in steps that are not a divisor of a block
+#define SIGNATURE_TEST_MAC_SIZES				193
+#define SIGNATURE_TEST_MAC_STEP					7
+
+// the pads of an HMAC (RFC 2104 section 2)
+#define SIGNATURE_TEST_MAC_INNER_PAD			0x36
+#define SIGNATURE_TEST_MAC_OUTER_PAD			0x5c
 
 // the bit of a byte of a signature that a test changes
 #define SIGNATURE_TEST_BIT						0x01
@@ -1126,6 +1136,78 @@ static void test_signature_errors_queue (void) {}
 
 #pragma endregion
 
+#pragma region sizes
+
+// the HMAC with SHA-256 of RFC 2104, written from its definition with whole hashes: the secret, or its
+// digest when it is longer than a block, with each pad, then the message, then the digest of that
+static void signature_test_mac_reference (
+	const u8 *secret, const size_t secret_size,
+	const u8 *message, const size_t message_size,
+	u8 mac[CERVER_CRYPTO_SHA256_SIZE]
+) {
+
+	u8 block[CERVER_CRYPTO_SHA_BLOCK_SIZE] = { 0 };
+	if (secret_size > CERVER_CRYPTO_SHA_BLOCK_SIZE) {
+		test_check_true (cerver_crypto_sha256 (secret, secret_size, block));
+	}
+
+	else {
+		(void) memcpy (block, secret, secret_size);
+	}
+
+	u8 inner[CERVER_CRYPTO_SHA_BLOCK_SIZE + SIGNATURE_TEST_MAC_SIZES] = { 0 };
+	u8 outer[CERVER_CRYPTO_SHA_BLOCK_SIZE + CERVER_CRYPTO_SHA256_SIZE] = { 0 };
+	for (size_t i = 0; i < CERVER_CRYPTO_SHA_BLOCK_SIZE; i++) {
+		inner[i] = (u8) (block[i] ^ SIGNATURE_TEST_MAC_INNER_PAD);
+		outer[i] = (u8) (block[i] ^ SIGNATURE_TEST_MAC_OUTER_PAD);
+	}
+
+	if (message_size) (void) memcpy (inner + CERVER_CRYPTO_SHA_BLOCK_SIZE, message, message_size);
+
+	test_check_true (cerver_crypto_sha256 (
+		inner, CERVER_CRYPTO_SHA_BLOCK_SIZE + message_size, outer + CERVER_CRYPTO_SHA_BLOCK_SIZE
+	));
+
+	test_check_true (cerver_crypto_sha256 (outer, sizeof (outer), mac));
+
+}
+
+// every size of a secret and of a message around the blocks of the hash: the HMAC that a key signs
+// and verifies is the one of its definition, and a key verifies no other
+static void test_signature_mac_sizes (void) {
+
+	u8 secret[SIGNATURE_TEST_MAC_SIZES] = { 0 };
+	u8 message[SIGNATURE_TEST_MAC_SIZES] = { 0 };
+	for (size_t i = 0; i < SIGNATURE_TEST_MAC_SIZES; i++) {
+		secret[i] = (u8) (i + 1);
+		message[i] = (u8) (SIGNATURE_TEST_MARK ^ i);
+	}
+
+	for (size_t secret_size = 1; secret_size <= SIGNATURE_TEST_MAC_SIZES; secret_size++) {
+		CerverCryptoKey *key = cerver_crypto_key_create_secret (secret, secret_size, NULL);
+		test_check_ptr (key);
+
+		for (size_t message_size = 0; message_size <= SIGNATURE_TEST_MAC_SIZES; message_size += SIGNATURE_TEST_MAC_STEP) {
+			u8 expected[CERVER_CRYPTO_SHA256_SIZE] = { 0 };
+			signature_test_mac_reference (secret, secret_size, message, message_size, expected);
+
+			signature_test_exact (
+				key, CERVER_CRYPTO_SIGNATURE_HMAC_SHA256, message, message_size, expected, sizeof (expected)
+			);
+
+			expected[message_size % CERVER_CRYPTO_SHA256_SIZE] ^= SIGNATURE_TEST_BIT;
+			test_check_false (cerver_crypto_verify (
+				key, CERVER_CRYPTO_SIGNATURE_HMAC_SHA256, message, message_size, expected, sizeof (expected)
+			));
+		}
+
+		cerver_crypto_key_delete (key);
+	}
+
+}
+
+#pragma endregion
+
 #pragma region threads
 
 // signs and verifies with every key of the tests, the same ones that the other threads use
@@ -1180,6 +1262,7 @@ void crypto_tests_signatures (void) {
 	test_run (test_signature_strings);
 	test_run (test_signature_takes);
 	test_run (test_signature_mac_vectors);
+	test_run (test_signature_mac_sizes);
 	test_run (test_signature_edwards_vectors);
 	test_run (test_signature_examples);
 	test_run (test_signature_round_trips);
