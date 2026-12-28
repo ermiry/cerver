@@ -116,6 +116,12 @@ struct _Handler {
 	/** @brief Its thread was started and has not been joined yet. */
 	bool joinable;
 
+	/** @brief The thread of the handler of a client has to end. Only cerver sets it. */
+	bool ending;
+
+	/** @brief It was deleted from its own thread, that releases it when it ends. Only cerver sets it. */
+	bool thread_releases;
+
 	/** @brief The data of the handler, passed to the method with each packet. */
 	void *data;
 
