@@ -41,6 +41,9 @@
 #define FUZZ_TLS_CLIENT_RAW					2
 #define FUZZ_TLS_CLIENT_ACTIONS				3
 
+// a byte asks for many of them, and each one can go to the cerver in pieces of a single byte
+#define FUZZ_TLS_CLIENT_KEY_UPDATES_MAX		512
+
 // the sizes of the pieces that the records arrive in
 #define FUZZ_TLS_PIECE_SIZES				8
 
@@ -257,6 +260,8 @@ typedef struct FuzzTlsClient {
 	BIO *received;
 	BIO *sent;
 
+	size_t key_updates;
+
 } FuzzTlsClient;
 
 static void fuzz_tls_client_start (FuzzTlsClient *client, const int version) {
@@ -297,9 +302,13 @@ static bool fuzz_tls_client_flush (
 
 }
 
-static void fuzz_tls_client_key_updates (const FuzzTlsClient *client, const size_t count) {
+static void fuzz_tls_client_key_updates (FuzzTlsClient *client, const size_t count) {
 
-	for (size_t index = 0; index < count; index++) {
+	const size_t room = FUZZ_TLS_CLIENT_KEY_UPDATES_MAX - client->key_updates;
+	const size_t taken = (count < room) ? count : room;
+	client->key_updates += taken;
+
+	for (size_t index = 0; index < taken; index++) {
 		(void) SSL_key_update (client->ssl, SSL_KEY_UPDATE_NOT_REQUESTED);
 		(void) SSL_do_handshake (client->ssl);
 	}
@@ -307,7 +316,7 @@ static void fuzz_tls_client_key_updates (const FuzzTlsClient *client, const size
 }
 
 // the first byte selects the action and its size
-static void fuzz_tls_client_act (const FuzzTlsClient *client, const uint8_t **data, size_t *size) {
+static void fuzz_tls_client_act (FuzzTlsClient *client, const uint8_t **data, size_t *size) {
 
 	const uint8_t action = (*data)[0] % FUZZ_TLS_CLIENT_ACTIONS;
 	const size_t count = (size_t) ((*data)[0] / FUZZ_TLS_CLIENT_ACTIONS) + 1;
@@ -335,7 +344,7 @@ static void fuzz_tls_client_records (const uint8_t *data, size_t size, const uin
 
 	TlsConnection *connection = tls_connection_create (fuzz_tls_context, -1, true, false, NULL, NULL, NULL);
 	if (connection) {
-		FuzzTlsClient client = { NULL, NULL, NULL };
+		FuzzTlsClient client = { NULL, NULL, NULL, 0 };
 		fuzz_tls_client_start (&client, (selector & 1) ? TLS1_2_VERSION : TLS1_3_VERSION);
 
 		bool established = false;
