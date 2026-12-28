@@ -345,7 +345,7 @@ static int http_receive_mpart_file_open (
 	char original[HTTP_MULTI_PART_SAVED_FILENAME_SIZE] = { 0 };
 	(void) snprintf (original, HTTP_MULTI_PART_SAVED_FILENAME_SIZE, "%s", multi_part->saved_filename);
 
-	const int flags = O_CREAT | O_EXCL | O_WRONLY;
+	const int flags = O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC;
 	const unsigned int mode = http_receive->http_cerver->uploads_file_mode;
 
 	multi_part->fd = open (multi_part->saved_filename, flags, mode);
