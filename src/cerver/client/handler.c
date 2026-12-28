@@ -1030,10 +1030,17 @@ unsigned int client_receive (
 		);
 
 		if (packet_buffer) {
+			// the connection can end here, and the application can delete the client in its event
+			(void) client_reference (client);
+			(void) connection_reference (connection);
+
 			retval = client_receive_internal (
 				client, connection,
 				packet_buffer, connection->receive_packet_buffer_size
 			);
+
+			connection_unreference (connection);
+			client_unreference (client);
 
 			free (packet_buffer);
 		}
