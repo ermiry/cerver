@@ -205,6 +205,33 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
 
+  repeat-websockets:
+    name: Cerver flaky hunter of WebSocket
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: WebSocket
+        run: bash test/repeat.sh test/bin/websockets 200
+
+      - name: Disable address randomization
+        run: sudo sysctl vm.mmap_rnd_bits=28
+
+      - name: WebSocket with the thread sanitizer
+        env:
+          SANITIZER: thread
+        run: bash test/repeat.sh test/bin/websockets 200
+
+      - name: Upload artifacts
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: repeat-artifacts-websockets
+          path: ./repeat-artifacts/
+          if-no-files-found: ignore
+          retention-days: 7
+
   repeat:
     name: Cerver flaky hunter
     runs-on: ubuntu-latest
@@ -255,19 +282,6 @@ jobs:
           BUILD: 0
           CERVER_TEST_ADDRESS: '::1'
         run: bash test/repeat.sh balancer/reconnect 50
-
-      - name: WebSocket
-        env:
-          BUILD: 0
-        run: bash test/repeat.sh test/bin/websockets 200
-
-      - name: Disable address randomization
-        run: sudo sysctl vm.mmap_rnd_bits=28
-
-      - name: WebSocket with the thread sanitizer
-        env:
-          SANITIZER: thread
-        run: bash test/repeat.sh test/bin/websockets 200
 
       - name: Upload artifacts
         if: always()
