@@ -2241,7 +2241,8 @@ static int http_receive_handle_headers_completed (llhttp_t *parser) {
 		return HPE_PAUSED;
 	}
 
-	return authorized;
+	// any other value than the ones of the parser would only tell it that the request has no body
+	return http_receive_parser_result (authorized);
 
 }
 
@@ -3079,6 +3080,25 @@ void http_receive_message_complete (HttpReceive *http_receive) {
 
 }
 
+// a request that was refused already has its response, its parser had to stop with it
+static bool http_receive_is_refused (const HttpReceive *http_receive) {
+
+	bool refused = false;
+
+	switch (http_receive->receive_status) {
+		case HTTP_RECEIVE_STATUS_TIMEOUT:
+		case HTTP_RECEIVE_STATUS_PARSER_ERROR:
+		case HTTP_RECEIVE_STATUS_LIMIT:
+		case HTTP_RECEIVE_STATUS_REJECTED:
+		case HTTP_RECEIVE_STATUS_UPLOAD_ERROR: refused = true; break;
+
+		default: break;
+	}
+
+	return refused;
+
+}
+
 // the endpoint and its authentication were resolved in on_headers_complete,
 // now that the body is complete the request is handled
 // the request of an event loop is not handled in the parser: its loop answers it or gives it to the pool
@@ -3098,7 +3118,7 @@ static int http_receive_handle_message_completed (llhttp_t *parser) {
 		return HPE_PAUSED;
 	}
 
-	if (http_receive_parts_end (http_receive)) return HTTP_RECEIVE_PARSER_STOP;
+	if (http_receive_parts_end (http_receive) || http_receive_is_refused (http_receive)) return HTTP_RECEIVE_PARSER_STOP;
 
 	http_receive->receive_status = HTTP_RECEIVE_STATUS_COMPLETED;
 	http_receive->stage = HTTP_STAGE_HANDLER;
