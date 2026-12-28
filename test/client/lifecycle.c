@@ -8,6 +8,7 @@
 #include <fcntl.h>
 #include <netinet/in.h>
 #include <pthread.h>
+#include <sched.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -1975,6 +1976,9 @@ static void test_lifecycle_bad_packets (void) {
 #define LIFECYCLE_STOP_SPIN_SECONDS			0.1
 #define LIFECYCLE_STOP_NANOSECONDS			100000000L
 #define LIFECYCLE_STOP_MAX_SECONDS			8
+#define LIFECYCLE_START_THREADS			2
+#define LIFECYCLE_START_LOOKS			(1 << 12)
+#define LIFECYCLE_START_ROUNDS				(1 << 10)
 
 typedef enum LifecycleStop {
 
@@ -2425,6 +2429,80 @@ static void lifecycle_again_handler (void *packet_ptr) {
 
 }
 
+static unsigned int lifecycle_start_ready = 0;
+static unsigned int lifecycle_start_handlers = 0;
+
+// each thread of a handler creates its data once
+static void *lifecycle_start_data (void *args) {
+
+	(void) args;
+
+	test_counter_add (&lifecycle_start_handlers);
+
+	return NULL;
+
+}
+
+static void *lifecycle_start_once (void *connection_ptr) {
+
+	Connection *connection = (Connection *) connection_ptr;
+
+	// without a sleep, so all of them start it in the same microsecond
+	(void) __atomic_add_fetch (&lifecycle_start_ready, 1, __ATOMIC_SEQ_CST);
+	unsigned int looks = 0;
+	while (__atomic_load_n (&lifecycle_start_ready, __ATOMIC_SEQ_CST) < LIFECYCLE_START_THREADS) {
+		// valgrind runs one thread at a time
+		looks += 1;
+		if (!(looks % LIFECYCLE_START_LOOKS)) (void) sched_yield ();
+	}
+
+	test_check_int_eq (client_connection_start (connection->client, connection), 0, NULL);
+
+	return NULL;
+
+}
+
+// some threads start the connection at once: only one of them creates its update thread and the one of the handler
+static void test_lifecycle_start_twice (void) {
+
+	LifecycleServer *server = lifecycle_server_start (LIFECYCLE_BEHAVIOR_ECHO);
+
+	__atomic_store_n (&lifecycle_start_handlers, 0, __ATOMIC_SEQ_CST);
+
+	for (unsigned int round = 0; round < LIFECYCLE_START_ROUNDS; round++) {
+		Client *client = lifecycle_client_create ();
+
+		Handler *handler = handler_create (lifecycle_again_handler);
+		handler_set_data_create (handler, lifecycle_start_data, NULL);
+		client_set_app_handlers (client, handler, NULL);
+
+		Connection *connection = lifecycle_connection_create (client, server->port);
+		test_check_unsigned_eq (client_connect (client, connection), 0, NULL);
+
+		__atomic_store_n (&lifecycle_start_ready, 0, __ATOMIC_SEQ_CST);
+
+		pthread_t threads[LIFECYCLE_START_THREADS];
+		for (unsigned int i = 0; i < LIFECYCLE_START_THREADS; i++) {
+			test_check_int_eq (pthread_create (&threads[i], NULL, lifecycle_start_once, connection), 0, NULL);
+		}
+
+		for (unsigned int i = 0; i < LIFECYCLE_START_THREADS; i++) (void) pthread_join (threads[i], NULL);
+
+		test_check_unsigned_eq (lifecycle_stop_threads (client), 1, "the connection does not have one update thread");
+
+		test_check_unsigned_eq (client_teardown (client), 0, NULL);
+	}
+
+	// a second thread of a handler is not joined by the teardown
+	lifecycle_stop_pause ();
+	test_check_unsigned_eq (
+		__atomic_load_n (&lifecycle_start_handlers, __ATOMIC_SEQ_CST), LIFECYCLE_START_ROUNDS, "a handler has two threads"
+	);
+
+	lifecycle_server_stop (server);
+
+}
+
 static unsigned int lifecycle_handlers_alive (Client *client) {
 
 	(void) pthread_mutex_lock (client->handlers_lock);
@@ -2756,6 +2834,7 @@ int main (int argc, char **argv) {
 	test_lifecycle_stop_busy ();
 	test_lifecycle_stop_late ();
 	test_lifecycle_start_leaves ();
+	test_lifecycle_start_twice ();
 	test_lifecycle_handlers_again ();
 	test_lifecycle_teardown_connecting ();
 	test_lifecycle_teardown_async_handlers ();
