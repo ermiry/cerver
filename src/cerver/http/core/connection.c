@@ -38,6 +38,7 @@
 
 #include "cerver/tls/internal.h"
 
+#include "cerver/utils/internal.h"
 #include "cerver/utils/log.h"
 
 // how much a buffer of a connection grows each time that it is full
@@ -2417,7 +2418,10 @@ static void http_connection_work_remote (HttpConnection *connection) {
 
 	const HttpRemoteStage stage = connection->remote->stage;
 
+	// the lines that the function of the answer writes in the log are the ones of its request
+	http_receive_log_enter (&connection->receive);
 	const unsigned int verdict = http_remote_answer (&connection->receive);
+	cerver_log_context_leave ();
 
 	if (stage == HTTP_REMOTE_STAGE_DISPATCH) http_connection_work_remote_dispatch (connection, verdict);
 	else http_connection_work_remote_authorize (connection, verdict);
