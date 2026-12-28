@@ -972,7 +972,7 @@ static void cerver_log_init_file (void) {
 		logs_pathname->str, time (NULL)
 	);
 
-	logfile = fopen (filename, "w+");
+	logfile = fopen (filename, "w+e");
 	if (logfile) {
 		update_log_file = true;
 		if (thread_create_joinable (&update_log_thread_id, cerver_log_update, NULL)) {
