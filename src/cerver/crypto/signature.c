@@ -4,6 +4,7 @@
 
 #include "cerver/types/types.h"
 
+#include "cerver/crypto/hash.h"
 #include "cerver/crypto/internal.h"
 #include "cerver/crypto/key.h"
 #include "cerver/crypto/memory.h"
@@ -94,6 +95,57 @@ size_t cerver_crypto_signature_size (
 
 }
 
+#pragma region mac
+
+// the HMAC with SHA-256 of a key that has its two hashes: a copy of each one, in the stack, takes the
+// message and then its digest, so the secret is not hashed again and nothing is allocated;
+// the threads that use the key at once only read it, and what is left in the stack is erased
+static bool crypto_mac_prepared (
+	const CerverCryptoKey *key,
+	const void *message, const size_t message_size,
+	u8 mac[CERVER_CRYPTO_MAC_SIZE_MAX], size_t *mac_size
+) {
+
+	u8 inner[CERVER_CRYPTO_SHA256_SIZE] = { 0 };
+
+	CerverCryptoSha256 sha = key->mac_inner;
+
+	bool computed = cerver_crypto_sha256_update (&sha, message_size ? message : inner, message_size)
+		&& cerver_crypto_sha256_final (&sha, inner);
+
+	if (computed) {
+		sha = key->mac_outer;
+
+		computed = cerver_crypto_sha256_update (&sha, inner, CERVER_CRYPTO_SHA256_SIZE)
+			&& cerver_crypto_sha256_final (&sha, mac);
+	}
+
+	*mac_size = computed ? CERVER_CRYPTO_SHA256_SIZE : 0;
+
+	cerver_crypto_cleanse (&sha, sizeof (CerverCryptoSha256));
+	cerver_crypto_cleanse (inner, sizeof (inner));
+
+	return computed;
+
+}
+
+// the HMAC of the message with the secret of the key
+static bool crypto_mac (
+	const CerverCryptoKey *key, const CerverCryptoSignature algorithm,
+	const void *message, const size_t message_size,
+	u8 mac[CERVER_CRYPTO_MAC_SIZE_MAX], size_t *mac_size
+) {
+
+	return ((algorithm == CERVER_CRYPTO_SIGNATURE_HMAC_SHA256) && key->mac_ready) ?
+		crypto_mac_prepared (key, message, message_size, mac, mac_size) :
+		cerver_crypto_provider_mac (
+			algorithm, key->secret, key->secret_size, message, message_size, mac, mac_size
+		);
+
+}
+
+#pragma endregion
+
 #pragma region sign
 
 // the HMAC of the message is its signature; what is left of it in the stack is erased
@@ -106,8 +158,8 @@ static bool crypto_sign_mac (
 	u8 mac[CERVER_CRYPTO_MAC_SIZE_MAX] = { 0 };
 	size_t mac_size = 0;
 
-	const bool computed = cerver_crypto_provider_mac (
-		algorithm, key->secret, key->secret_size, message, message_size, mac, &mac_size
+	const bool computed = crypto_mac (
+		key, algorithm, message, message_size, mac, &mac_size
 	);
 
 	if (computed) {
@@ -161,8 +213,8 @@ static bool crypto_verify_mac (
 	u8 mac[CERVER_CRYPTO_MAC_SIZE_MAX] = { 0 };
 	size_t mac_size = 0;
 
-	const bool verified = cerver_crypto_provider_mac (
-		algorithm, key->secret, key->secret_size, message, message_size, mac, &mac_size
+	const bool verified = crypto_mac (
+		key, algorithm, message, message_size, mac, &mac_size
 	)
 		&& (signature_size == mac_size)
 		&& cerver_crypto_provider_equal (mac, signature, mac_size);

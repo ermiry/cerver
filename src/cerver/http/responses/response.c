@@ -578,15 +578,41 @@ u8 http_response_add_content_type_header (
 
 }
 
+// writes a number in decimal, without the formats of the library: it is written in every response
+// the value needs room for HTTP_RESPONSE_DECIMAL_DIGITS, and it is not terminated
+// returns the digits that were written
+static size_t http_response_decimal_write (size_t number, char *value) {
+
+	char digits[HTTP_RESPONSE_DECIMAL_DIGITS];
+	size_t count = 0;
+
+	// the digits come out from the last one
+	do {
+		digits[count] = (char) ('0' + (number % HTTP_RESPONSE_DECIMAL_BASE));
+		count += 1;
+
+		number /= HTTP_RESPONSE_DECIMAL_BASE;
+	} while (number);
+
+	for (size_t idx = 0; idx < count; idx++) {
+		value[idx] = digits[count - 1 - idx];
+	}
+
+	return count;
+
+}
+
 // the length of a body as the value of its header
 // returns the length of the value
 static size_t http_response_content_length_value (
 	const size_t length, char *value
 ) {
 
-	const int written = snprintf (value, HTTP_RESPONSE_CONTENT_LENGTH_SIZE, "%zu", length);
+	const size_t written = http_response_decimal_write (length, value);
 
-	return (written > 0) ? (size_t) written : 0;
+	value[written] = '\0';
+
+	return written;
 
 }
 
@@ -865,24 +891,54 @@ static const size_t http_response_header_end_length = 2;
 // the end of the last line of a head and its empty line
 static const char http_response_head_end[] = { "\r\n\r\n" };
 
-// the status line and the Server header, the start of the header that HTTP/1.1 sends
+// what the main header has before its status and after its phrase
+static const char http_response_main_start[] = { "HTTP/1.1 " };
+static const char http_response_main_server[] = { "\r\nServer: Cerver/" CERVER_VERSION "\r\n" };
+
+// adds a text to the main header, cut when it does not fit: its last byte is of its terminator
+// returns the length of the main header with it
+static size_t http_response_main_append (
+	char *main_header, const size_t length,
+	const char *text, const size_t text_length
+) {
+
+	const size_t room = (HTTP_RESPONSE_MAIN_HEADER_SIZE - 1) - length;
+	const size_t copied = (text_length < room) ? text_length : room;
+
+	(void) memcpy (main_header + length, text, copied);
+
+	return length + copied;
+
+}
+
+// the status line and the Server header, the start of the header that HTTP/1.1 sends,
+// written piece by piece: it is in every response
 // returns the length that was written
 static size_t http_response_main_header (
 	const CerverHttpStatus status, char *main_header
 ) {
 
-	const int written = snprintf (
-		main_header, HTTP_RESPONSE_MAIN_HEADER_SIZE,
-		"HTTP/1.1 %u %s\r\nServer: Cerver/%s\r\n",
-		(unsigned int) status, cerver_http_status_to_string (status),
-		CERVER_VERSION
+	const char *phrase = cerver_http_status_to_string (status);
+
+	char code[HTTP_RESPONSE_DECIMAL_DIGITS];
+	const size_t code_length = http_response_decimal_write ((size_t) (unsigned int) status, code);
+
+	size_t length = http_response_main_append (
+		main_header, 0, http_response_main_start, sizeof (http_response_main_start) - 1
+	);
+
+	length = http_response_main_append (main_header, length, code, code_length);
+	length = http_response_main_append (main_header, length, " ", 1);
+	length = http_response_main_append (main_header, length, phrase, strlen (phrase));
+
+	length = http_response_main_append (
+		main_header, length, http_response_main_server, sizeof (http_response_main_server) - 1
 	);
 
 	// a truncated main header is never used beyond its buffer
-	return (written < 0) ? 0 : (
-		((size_t) written < HTTP_RESPONSE_MAIN_HEADER_SIZE) ?
-			(size_t) written : HTTP_RESPONSE_MAIN_HEADER_SIZE - 1
-	);
+	main_header[length] = '\0';
+
+	return length;
 
 }
 
@@ -3129,12 +3185,10 @@ static void http_response_file_validators (
 
 }
 
-// opens the file before its header is sent, so one that can not be read is not answered as if it could.
-// Only a regular file has contents to send, and a pipe does not block the thread
+// the status of a file that was just opened, or why it was not: errno is still the one of its open ().
+// Only a regular file has contents to send
 // returns the fd and the status of the file, -1 on error
-static int http_response_file_open (const char *filename, struct stat *filestatus) {
-
-	int file_fd = open (filename, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+static int http_response_file_take (const char *filename, int file_fd, struct stat *filestatus) {
 
 	if ((file_fd < 0) || fstat (file_fd, filestatus)) {
 		const int error = errno;
@@ -3157,18 +3211,54 @@ static int http_response_file_open (const char *filename, struct stat *filestatu
 
 }
 
+// opens the file before its header is sent, so one that can not be read is not answered as if it could;
+// a pipe does not block the thread
+// returns the fd and the status of the file, -1 on error
+static int http_response_file_open (const char *filename, struct stat *filestatus) {
+
+	const int file_fd = open (filename, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+
+	return http_response_file_take (filename, file_fd, filestatus);
+
+}
+
+// the errors of an open () of a path that names no file: the ones that asking for its status gives too
+static bool http_response_file_is_missing (const int error) {
+
+	return (error == ENOENT) || (error == ENOTDIR) || (error == ELOOP) || (error == ENAMETOOLONG);
+
+}
+
 // the header was already sent, so only the bytes of the file are added to the stats,
 // the response ends where its header said when the file still has the expected bytes
+// The loop of a connection sends the file after this returns: the descriptor is given to it, instead of a
+// copy that would be made and closed in each response, and the caller has none to close (HTTP_RESPONSE_FILE_GIVEN)
 static u8 http_response_send_file_actual (
-	const HttpReceive *http_receive, const int file_fd, const HttpRange *range
+	const HttpReceive *http_receive, int *file_fd, const HttpRange *range
 ) {
 
 	size_t total_sent = 0;
+	u8 retval = 1;
 
-	off_t offset = range->start;
-	const u8 retval = http_response_send_file_pipe (
-		http_receive, file_fd, &offset, range->length, &total_sent
-	);
+	HttpConnection *connection = http_receive->connection;
+	if (connection) {
+		const int given = *file_fd;
+		*file_fd = HTTP_RESPONSE_FILE_GIVEN;
+
+		int error = 0;
+		retval = http_connection_send_file_given (connection, given, range->start, range->length, &error);
+
+		if (!retval) total_sent = range->length;
+
+		else http_response_send_failed (http_receive, "sendfile", error, range->length);
+	}
+
+	else {
+		off_t offset = range->start;
+		retval = http_response_send_file_pipe (
+			http_receive, *file_fd, &offset, range->length, &total_sent
+		);
+	}
 
 	http_response_sent_bytes (http_receive, total_sent);
 
@@ -3345,7 +3435,7 @@ static u8 http_response_send_file_unsatisfiable (
 }
 
 static u8 http_response_send_file_contents (
-	const HttpReceive *http_receive, const HttpResponse *response, const HttpResponseFile *file
+	const HttpReceive *http_receive, const HttpResponse *response, HttpResponseFile *file
 ) {
 
 	u8 retval = 1;
@@ -3367,7 +3457,7 @@ static u8 http_response_send_file_contents (
 		response->header, response->header_len, NULL, 0,
 		HTTP_RESPONSE_SEND_OPTION_HEADER_ONLY
 	)) {
-		retval = http_response_send_file_actual (http_receive, file->fd, &file->range);
+		retval = http_response_send_file_actual (http_receive, &file->fd, &file->range);
 	}
 
 	return retval;
@@ -3439,6 +3529,30 @@ static bool http_response_file_is_readable (const int file_fd, const HttpRespons
 
 }
 
+// sends a file that is open and has its status, and closes it unless its connection took it
+// returns 0 on success, 1 on error
+static u8 http_response_send_file_taken (
+	const HttpReceive *http_receive,
+	const CerverHttpStatus status,
+	const char *filename, const int file_fd, struct stat *filestatus,
+	const HttpResponseFileOptions *options
+) {
+
+	u8 retval = 1;
+
+	HttpResponseFile file = { status, filename, file_fd, filestatus, options, { 0, 0, 0 } };
+
+	if (http_response_file_is_readable (file_fd, options)) {
+		retval = http_response_send_file_opened (http_receive, &file);
+	}
+
+	// a file that was given to its connection is closed by it
+	if (file.fd != HTTP_RESPONSE_FILE_GIVEN) (void) close (file.fd);
+
+	return retval;
+
+}
+
 u8 http_response_send_file_with_options (
 	const HttpReceive *http_receive,
 	const CerverHttpStatus status,
@@ -3446,19 +3560,10 @@ u8 http_response_send_file_with_options (
 	const HttpResponseFileOptions *options
 ) {
 
-	u8 retval = 1;
-
 	const int file_fd = http_response_file_open (filename, filestatus);
-	if (file_fd > -1) {
-		if (http_response_file_is_readable (file_fd, options)) {
-			HttpResponseFile file = { status, filename, file_fd, filestatus, options, { 0, 0, 0 } };
-			retval = http_response_send_file_opened (http_receive, &file);
-		}
 
-		(void) close (file_fd);
-	}
-
-	return retval;
+	return (file_fd > -1) ?
+		http_response_send_file_taken (http_receive, status, filename, file_fd, filestatus, options) : 1;
 
 }
 
@@ -3484,20 +3589,25 @@ u8 http_response_send_file (
 
 	u8 retval = 1;
 
-	// check if file exists
 	struct stat filestatus = CERVER_ZERO_INITIALIZER;
-	if (!stat (filename, &filestatus)) {
-		retval = http_response_send_file_internal (
-			http_receive, status,
-			filename, &filestatus
-		);
-	}
 
-	else {
+	// the file is opened without asking first whether it exists, a system call less in each one that does:
+	// a path that names no file fails to open, with the errors that its status would have
+	int file_fd = open (filename, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+	if ((file_fd < 0) && http_response_file_is_missing (errno)) {
 		cerver_log_error (
 			"http_response_send_file () - File %s not found!",
 			filename
 		);
+	}
+
+	else {
+		file_fd = http_response_file_take (filename, file_fd, &filestatus);
+		if (file_fd > -1) {
+			retval = http_response_send_file_taken (
+				http_receive, status, filename, file_fd, &filestatus, NULL
+			);
+		}
 	}
 
 	return retval;

@@ -3,6 +3,25 @@
 The changes of each version that can break code, binaries or peers built with the version before it, the newest first.
 Unlike `CHANGELOG.md`, which only has the current version, every entry stays here.
 
+## 3.0b-39 (from 3.0b-38)
+
+How a response writes its head, how a file is sent and how an HMAC with SHA-256 is computed. No function of the API
+changes, and the bytes of the responses and of the signatures are the same.
+
+- **`cerver_http_response_send_file ()` opens the file without asking first whether it exists.** What it returns and
+  what the client gets do not change, but the error that it logs can: a path that can not be reached because of the
+  permissions of one of its directories logs `Failed to open ... to send it - errno 13`, where it logged
+  `File ... not found!`. A path that names no file keeps its message.
+- **The file of a response of HTTP/1.1 of a connection of an event loop is sent from the descriptor that was opened
+  for it,** without a copy of it, and the connection closes it. That descriptor keeps `O_CLOEXEC`, that its copy did
+  not have: a process that an application starts while that file is sent no longer inherits it. In HTTP/2 nothing
+  changes: each frame of a file still has a copy of its descriptor, without `O_CLOEXEC`, and so does a video.
+- **A path that names no file logs `Failed to open ... - errno 24` when the process has no descriptors left,** where
+  it logged `File ... not found!`: the file is opened before anything else is known about it.
+- **A key of a secret keeps the two hashes of its HMAC with SHA-256,** a little more than 200 bytes in each key, and
+  that HMAC is computed with the SHA-256 of cerver and not with the one of OpenSSL. The ones with SHA-384 and SHA-512
+  do not change.
+
 ## 3.0b-38 (from 3.0b-37)
 
 The threads of the handlers of a client that connects again. No function of the API changes. A `Handler` has two new

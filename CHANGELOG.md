@@ -1,27 +1,25 @@
-## Client
-- Keeping one thread in the handlers of a client that restarts
-- Waiting for all the handlers of a client that is being deleted
-
-## Network
-- Setting the send queue of connections with atomic stores
-- Creating one send queue when two handlers set it at once
+## Crypto
+- Keeping the hashes of the secret of every HMAC in its key
+- Signing and verifying HMACs from the hashes of their key
+- Writing over what the hashes of a secret leave in the stack
+- Writing only a block over what the hashes of secrets leave
 
 ## HTTP
-- Failing the piece of a stream in the last second of its drain
-- Counting only the heads in the size of the response heads
+- Added the send of a file that is given to its own connection
+- Sending the files without asking for their status nor a copy
+- Removed the check of a file that fails without its own error
+- Writing status lines & lengths of responses with no format
+- Writing the dates of all responses without the libc formats
 
 ## Tests
-- Added the tests of the handlers of a client that reconnects
-- Added the tests of clients deleted while their handlers run
-- Added the test of a send queue that is set as its peer ends
-- Added the test of handlers setting one send queue at once
-- Checking the data that a TLS cerver releases after a drain
-- Added the tests of the slow streams that a drain has to cut
-- Added the tests of the heads that are bigger than the limit
-- Added the test of a slow upload when its cerver is drained
+- Added the tests of the descriptors of the files that are sent
+- Added the tests of the bytes of status lines & their lengths
+- Added the tests of the dates of years that have four digits
+- Added the dates of years 1 & 999 to the tests of the dates
+- Added the tests of the HMACs of every size with RFC 2104
+- Added the HMACs of messages that end in a block of hash
+- Lowered to 1 the allocations that a bearer of HS256 can do
 
 ## General
-- Added the threads of a handler to the incompatibilities file
-- Running the repeated tests of WebSockets in their own job
-- Added the drain of the streams to the incompatibilities file
-- Added the connection send queue to the incompatibilities
+- Added the changes of this 3.0b-39 to the incompatibilities
+- Updated the allocations of bearers in the guide & roadmap

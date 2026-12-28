@@ -5,6 +5,7 @@
 #include <time.h>
 
 #include <arpa/inet.h>
+#include <dirent.h>
 #include <fcntl.h>
 #include <netinet/in.h>
 #include <pthread.h>
@@ -46,6 +47,8 @@
 #define FILES_TEST_CACHED				FILES_TEST_ROOT "/cached"
 #define FILES_TEST_FORMATS				FILES_TEST_ROOT "/formats"
 #define FILES_TEST_OUTSIDE				FILES_TEST_ROOT "/outside.gz"
+#define FILES_TEST_PIPE					FILES_TEST_ROOT "/pipe"
+#define FILES_TEST_CLOSED				FILES_TEST_ROOT "/closed"
 
 // the header of a frame with a window of 8 MB, and of another one with 16 MB
 #define FILES_TEST_ZSTD					"\x28\xb5\x2f\xfd\x04\x68zstd"
@@ -63,6 +66,12 @@
 #define FILES_TEST_JOIN_TIMEOUT			32
 
 #define FILES_TEST_CACHE_CONTROL		"public, max-age=60"
+
+// the descriptors of the process, and the files that are sent to count them again
+#define FILES_TEST_DESCRIPTORS			"/proc/self/fd"
+#define FILES_TEST_DESCRIPTOR_ROUNDS	(1 << 6)
+#define FILES_TEST_DESCRIPTOR_PIPELINE	(1 << 3)
+#define FILES_TEST_DESCRIPTOR_WAITS		(1 << 9)
 
 // 2001-09-09T01:46:40Z
 #define FILES_TEST_TIME					1000000000
@@ -119,6 +128,11 @@ static void files_test_delete (void) {
 	(void) unlink (FILES_TEST_CACHED "/linked.html.gz");
 	(void) unlink (FILES_TEST_CACHED "/hidden.html.gz");
 
+	(void) unlink (FILES_TEST_PIPE);
+	(void) chmod (FILES_TEST_CLOSED, 0755);
+	(void) unlink (FILES_TEST_CLOSED "/file.txt");
+	(void) rmdir (FILES_TEST_CLOSED);
+
 	(void) rmdir (FILES_TEST_PLAIN);
 	(void) rmdir (FILES_TEST_CACHED);
 	(void) rmdir (FILES_TEST_FORMATS);
@@ -144,6 +158,13 @@ static void files_test_create (void) {
 
 	test_check_int_eq (symlink (FILES_TEST_OUTSIDE, FILES_TEST_CACHED "/linked.html.gz"), 0, NULL);
 	test_check_int_eq (symlink (FILES_TEST_CACHED "/.secret.gz", FILES_TEST_CACHED "/hidden.html.gz"), 0, NULL);
+
+	// what a handler can name and is not a file to send: a pipe that nobody writes, and a file of a directory
+	// that its user can not enter
+	test_check_int_eq (mkfifo (FILES_TEST_PIPE, 0644), 0, NULL);
+	test_check_int_eq (mkdir (FILES_TEST_CLOSED, 0755), 0, NULL);
+	files_test_write (FILES_TEST_CLOSED "/file.txt", files_test_content, FILES_TEST_TIME, 0);
+	test_check_int_eq (chmod (FILES_TEST_CLOSED, 0), 0, NULL);
 
 }
 
@@ -177,6 +198,20 @@ static void files_test_created_handler (CerverHttpContext *context) {
 
 	cerver_http_response_set_status (context, HTTP_STATUS_CREATED);
 	(void) cerver_http_response_send_file (context, FILES_TEST_PLAIN "/file.txt");
+
+}
+
+// a file that is not there is not sent, nor a directory, nor a pipe without a writer (that does not keep
+// the thread), nor a file that its user can not reach, and their handler answers
+static void files_test_missing_handler (CerverHttpContext *context) {
+
+	test_check_unsigned_eq (cerver_http_response_send_file (context, FILES_TEST_PLAIN "/none.txt"), 1, NULL);
+	test_check_unsigned_eq (cerver_http_response_send_file (context, FILES_TEST_PLAIN "/file.txt/none"), 1, NULL);
+	test_check_unsigned_eq (cerver_http_response_send_file (context, FILES_TEST_PLAIN), 1, NULL);
+	test_check_unsigned_eq (cerver_http_response_send_file (context, FILES_TEST_PIPE), 1, NULL);
+	test_check_unsigned_eq (cerver_http_response_send_file (context, FILES_TEST_CLOSED "/file.txt"), 1, NULL);
+
+	(void) cerver_http_response_send_common (context, CERVER_HTTP_COMMON_RESPONSE_NOT_FOUND);
 
 }
 
@@ -801,6 +836,109 @@ static void test_files_settings (void) {
 
 #pragma endregion
 
+// the descriptors that the process has open; the directory has its own while it is read, in every count
+static size_t files_test_descriptors (void) {
+
+	size_t count = 0;
+
+	DIR *directory = opendir (FILES_TEST_DESCRIPTORS);
+	test_check_ptr (directory);
+
+	if (directory) {
+		while (readdir (directory)) count += 1;
+
+		(void) closedir (directory);
+	}
+
+	return count;
+
+}
+
+// the responses of a connection that sent its requests together, counted by their status lines
+static size_t files_test_pipeline (const char *path, const size_t n_requests) {
+
+	char requests[FILES_TEST_REQUEST_SIZE] = { 0 };
+	size_t length = 0;
+	for (size_t i = 0; i < n_requests; i++) {
+		length += (size_t) snprintf (
+			requests + length, FILES_TEST_REQUEST_SIZE - length,
+			"GET %s HTTP/1.1\r\nHost: localhost\r\n%s\r\n",
+			path, ((i + 1) == n_requests) ? "Connection: close\r\n" : ""
+		);
+	}
+
+	const int fd = files_test_connect ();
+	test_check (send (fd, requests, length, MSG_NOSIGNAL) == (ssize_t) length, "send () failed");
+
+	char content[FILES_TEST_RESPONSE_SIZE] = { 0 };
+	size_t received = 0;
+	ssize_t rc = 0;
+	while ((rc = recv (fd, content + received, FILES_TEST_RESPONSE_SIZE - 1 - received, 0)) > 0) received += (size_t) rc;
+	(void) close (fd);
+
+	size_t responses = 0;
+	for (const char *found = strstr (content, "HTTP/1.1 200"); found; found = strstr (found + 1, "HTTP/1.1 200")) {
+		test_check (strstr (found, files_test_content) != NULL, "a response of the pipeline has no file");
+
+		responses += 1;
+	}
+
+	return responses;
+
+}
+
+// every file that is sent is closed once: after many of them, alone in their connection and together in
+// one, and after files that are not there, the process has the descriptors that it had
+static void test_files_descriptors (void) {
+
+	FilesTestResponse response;
+
+	// the first response leaves what a cerver keeps from then on
+	files_test_request ("GET", "/api/send", "", &response);
+	test_check (!strncmp (response.content, "HTTP/1.1 200", 12), "the file was not sent");
+
+	struct timespec interval = { 0, FILES_TEST_INTERVAL };
+
+	size_t before = files_test_descriptors ();
+	for (size_t wait = 0; wait < FILES_TEST_DESCRIPTOR_WAITS; wait++) {
+		(void) nanosleep (&interval, NULL);
+
+		const size_t now = files_test_descriptors ();
+		if (now == before) break;
+
+		before = now;
+	}
+
+	for (size_t round = 0; round < FILES_TEST_DESCRIPTOR_ROUNDS; round++) {
+		files_test_request ("GET", "/api/send", "", &response);
+		test_check (!strncmp (response.content, "HTTP/1.1 200", 12), "the file was not sent");
+		test_check_unsigned_eq (response.body_length, strlen (files_test_content), NULL);
+		test_check (!memcmp (response.body, files_test_content, response.body_length), "the body is not the file");
+
+		test_check_unsigned_eq (
+			files_test_pipeline ("/api/send", FILES_TEST_DESCRIPTOR_PIPELINE), FILES_TEST_DESCRIPTOR_PIPELINE, NULL
+		);
+
+		files_test_request ("GET", "/api/missing", "", &response);
+		test_check (!strncmp (response.content, "HTTP/1.1 404", 12), "the file that is not there was answered");
+
+		files_test_request ("HEAD", "/api/send", "", &response);
+		test_check (!strncmp (response.content, "HTTP/1.1 200", 12), "the head of the file was not sent");
+		test_check_unsigned_eq (response.body_length, 0, NULL);
+	}
+
+	// the cerver closes the last connections after their responses left
+	size_t after = files_test_descriptors ();
+	for (size_t wait = 0; (after != before) && (wait < FILES_TEST_DESCRIPTOR_WAITS); wait++) {
+		(void) nanosleep (&interval, NULL);
+
+		after = files_test_descriptors ();
+	}
+
+	test_check_unsigned_eq (after, before, NULL);
+
+}
+
 void http_tests_files (void) {
 
 	(void) printf ("Testing HTTP files...\n");
@@ -843,6 +981,7 @@ void http_tests_files (void) {
 	HttpGroup *api = cerver_http_group_create (http_cerver, "api");
 	test_check_ptr (cerver_http_group_get (api, "send", files_test_send_handler));
 	test_check_ptr (cerver_http_group_get (api, "created", files_test_created_handler));
+	test_check_ptr (cerver_http_group_get (api, "missing", files_test_missing_handler));
 	test_check_ptr (cerver_http_group_get (api, "bodies/:status/:kind", files_test_body_handler));
 
 	pthread_t thread;
@@ -856,6 +995,7 @@ void http_tests_files (void) {
 	test_run (test_files_cache_control);
 	test_run (test_files_precompressed);
 	test_run (test_files_formats);
+	test_run (test_files_descriptors);
 
 	test_check_unsigned_eq (cerver_shutdown (cerver), 0, NULL);
 
