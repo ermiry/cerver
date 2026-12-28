@@ -1547,11 +1547,12 @@ static const http_header http_response_not_modified_headers[] = {
 static const size_t http_response_n_not_modified_headers = 4;
 
 // what a message sends of the headers of its response: all of them, all but the length of the body
-// that was compressed, or only the ones that a 304 keeps
+// that was compressed, only the ones that a 304 keeps, or all but the ones that describe a body that it never has
 #define HTTP_RESPONSE_FILTER_MAP(XX)		\
 	XX(0,	NONE)							\
 	XX(1,	COMPRESSED)						\
-	XX(2,	NOT_MODIFIED)
+	XX(2,	NOT_MODIFIED)					\
+	XX(3,	NO_CONTENT)
 
 typedef enum HttpResponseFilter {
 
@@ -1655,6 +1656,10 @@ static bool http_response_filter_keeps (
 
 		case HTTP_RESPONSE_FILTER_NOT_MODIFIED:
 			keeps = http_response_not_modified_keeps_header (type, name, name_length);
+			break;
+
+		case HTTP_RESPONSE_FILTER_NO_CONTENT:
+			keeps = (type != HTTP_HEADER_CONTENT_LENGTH) && (type != HTTP_HEADER_TRANSFER_ENCODING);
 			break;
 
 		default: break;
@@ -1979,11 +1984,11 @@ static bool http_response_header_line_is (
 }
 
 // copies the lines of the header (without its empty line) into the arena,
-// the line of the header type is not copied
+// the line of the length of the body is not copied, and without content the one of its encoding is not either
 // returns NULL on error
-static char *http_response_header_copy_without (
+static char *http_response_header_copy_without_body (
 	Arena *arena, const char *header, const size_t header_length,
-	const http_header type, size_t *copy_length
+	const bool no_content, size_t *copy_length
 ) {
 
 	char *copy = arena ? (char *) arena_alloc (arena, header_length + 1) : NULL;
@@ -1995,8 +2000,11 @@ static char *http_response_header_copy_without (
 			const size_t with_end = ((size_t) (last - line) > line_length) ?
 				line_length + http_response_header_end_length : line_length;
 
+			const bool skipped = http_response_header_line_is (line, line_length, HTTP_HEADER_CONTENT_LENGTH)
+				|| (no_content && http_response_header_line_is (line, line_length, HTTP_HEADER_TRANSFER_ENCODING));
+
 			// the status line is always copied
-			if ((line == header) || !http_response_header_line_is (line, line_length, type)) {
+			if ((line == header) || !skipped) {
 				(void) memcpy (end, line, with_end);
 				end += with_end;
 			}
@@ -2186,8 +2194,7 @@ static void http_response_extra_compression (HttpResponseMessage *message) {
 
 }
 
-// the status of a response that never has a body (RFC 9110 section 6.4.1)
-static bool http_response_status_has_no_body (const http_status status) {
+bool http_response_status_has_no_body (const http_status status) {
 
 	return (status < HTTP_STATUS_OK)
 		|| (status == HTTP_STATUS_NO_CONTENT)
@@ -2503,8 +2510,9 @@ static char *http_response_message_filter_bytes (
 
 	return (filter == HTTP_RESPONSE_FILTER_NOT_MODIFIED) ?
 		http_response_not_modified_header (arena, message->header, message->header_length, header_length) :
-		http_response_header_copy_without (
-			arena, message->header, message->header_length, HTTP_HEADER_CONTENT_LENGTH, header_length
+		http_response_header_copy_without_body (
+			arena, message->header, message->header_length,
+			filter == HTTP_RESPONSE_FILTER_NO_CONTENT, header_length
 		);
 
 }
@@ -2810,6 +2818,68 @@ static void http_response_message_extra (
 
 }
 
+// where the status of a header starts: "HTTP/1.1 200 OK"
+static const char http_response_header_version[] = { "HTTP/" };
+#define HTTP_RESPONSE_HEADER_STATUS_START		9
+#define HTTP_RESPONSE_HEADER_STATUS_DIGITS		3
+#define HTTP_RESPONSE_HEADER_STATUS_BASE		10
+
+static http_status http_response_header_status (
+	const char *header, const size_t header_len, const http_status status
+) {
+
+	const bool has_status = (header_len >= (HTTP_RESPONSE_HEADER_STATUS_START + HTTP_RESPONSE_HEADER_STATUS_DIGITS))
+		&& !memcmp (header, http_response_header_version, sizeof (http_response_header_version) - 1);
+
+	unsigned int value = 0;
+	bool valid = has_status;
+	for (size_t i = 0; valid && (i < HTTP_RESPONSE_HEADER_STATUS_DIGITS); i++) {
+		const char digit = header[HTTP_RESPONSE_HEADER_STATUS_START + i];
+
+		valid = (digit >= '0') && (digit <= '9');
+		value = (value * HTTP_RESPONSE_HEADER_STATUS_BASE) + (unsigned int) (digit - '0');
+	}
+
+	return valid ? (http_status) value : status;
+
+}
+
+http_status http_response_sent_status (
+	const HttpReceive *http_receive, const void *header, const size_t header_len, const http_status status
+) {
+
+	return (header && !http_receive->http2) ?
+		http_response_header_status ((const char *) header, header_len, status) : status;
+
+}
+
+void http_response_body_ignored (const http_status status) {
+
+	cerver_log_warning (
+		"A response with status %u does not have a body, it is sent without the one of its handler",
+		(unsigned int) status
+	);
+
+}
+
+// a 304 can have the length of the response that it replaces, a 1xx and a 204 have no length (RFC 9110 section 8.6)
+static void http_response_message_no_content (const HttpReceive *http_receive, HttpResponseMessage *message) {
+
+	if (
+		http_receive->request && http_response_status_has_no_body (message->status)
+		&& (message->status != HTTP_STATUS_NOT_MODIFIED)
+		&& (
+			http_response_message_has (message, HTTP_HEADER_CONTENT_LENGTH)
+			|| http_response_message_has (message, HTTP_HEADER_TRANSFER_ENCODING)
+		)
+	) {
+		(void) http_response_message_filter (
+			http_request_get_arena (http_receive->request), message, HTTP_RESPONSE_FILTER_NO_CONTENT
+		);
+	}
+
+}
+
 u8 http_response_send_message (
 	const HttpReceive *http_receive, const http_status status,
 	const HttpHeaders *headers,
@@ -2819,6 +2889,14 @@ u8 http_response_send_message (
 ) {
 
 	u8 retval = 1;
+
+	// the client ends some responses with their header: the bytes of a body would be the ones of the next response
+	const http_status sent = http_response_sent_status (http_receive, header, header_len, status);
+	const bool no_body = http_response_status_has_no_body (sent);
+	const void *body = no_body ? NULL : data;
+	const size_t body_len = no_body ? 0 : data_len;
+
+	if (no_body && data && data_len) http_response_body_ignored (sent);
 
 	// the request is still not answered, so the client gets a 500
 	if (!header) {
@@ -2833,14 +2911,16 @@ u8 http_response_send_message (
 	}
 
 	else if (!http_receive->http_cerver || !http_response_header_is_complete (header, header_len)) {
-		retval = http_response_send_raw (http_receive, status, header, header_len, data, data_len);
+		retval = http_response_send_raw (http_receive, sent, header, header_len, body, body_len);
 	}
 
 	else {
 		HttpResponseMessage message;
 		http_response_message_init (
-			&message, http_receive->http_cerver, status, headers, header, header_len, data, data_len
+			&message, http_receive->http_cerver, sent, headers, header, header_len, body, body_len
 		);
+
+		http_response_message_no_content (http_receive, &message);
 
 		bool answered = false;
 		if (
@@ -3291,7 +3371,6 @@ static bool http_response_send_file_small (
 	const size_t size = file->range.length;
 
 	const bool small = http_receive->http2 && size && (size <= http_response_stream_file_size)
-		&& !http_response_status_has_no_body (response->status)
 		&& (http_receive->cr->cerver->handler_type == CERVER_HANDLER_TYPE_THREADS);
 
 	char *bytes = small ? http_response_file_read (file->fd, &file->range) : NULL;
@@ -3315,8 +3394,11 @@ static u8 http_response_send_file_contents (
 
 	u8 retval = 1;
 
-	// a HEAD request only receives the header
-	if (http_response_is_head (http_receive)) {
+	const bool no_body = http_response_status_has_no_body (response->status);
+	if (no_body && file->range.length) http_response_body_ignored (response->status);
+
+	// a HEAD request only receives the header, like the ones that are answered with a status without a body
+	if (no_body || http_response_is_head (http_receive)) {
 		retval = http_response_send_message (
 			http_receive, response->status, &response->headers,
 			response->header, response->header_len, NULL, 0, 0

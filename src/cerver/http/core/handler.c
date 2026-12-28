@@ -263,6 +263,7 @@ static void http_receive_request_init (HttpReceive *http_receive) {
 
 	http_receive->stream.state = HTTP_STREAM_STATE_NONE;
 	http_receive->stream.chunked = false;
+	http_receive->stream.without_body = false;
 
 	http_receive->start_time = 0;
 	http_receive->received = 0;

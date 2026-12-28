@@ -37,9 +37,10 @@ static bool http_stream_is_chunked (const HttpReceive *http_receive) {
 
 }
 
-static bool http_stream_is_head (const HttpReceive *http_receive) {
+// only the header of the response is sent
+static bool http_stream_is_header_only (const HttpReceive *http_receive) {
 
-	return http_receive->head
+	return http_receive->head || http_receive->stream.without_body
 		|| (http_receive->request && (http_receive->request->method == REQUEST_METHOD_HEAD));
 
 }
@@ -65,7 +66,14 @@ u8 http_response_stream_begin (
 			if (!response->header) http_response_compile_header_with_cerver (response, receive->http_cerver);
 
 			if (response->header) {
-				receive->stream.chunked = http_stream_is_chunked (receive);
+				const http_status sent = http_response_sent_status (
+					receive, response->header, response->header_len, response->status
+				);
+
+				receive->stream.without_body = http_response_status_has_no_body (sent);
+				if (receive->stream.without_body) http_response_body_ignored (sent);
+
+				receive->stream.chunked = !receive->stream.without_body && http_stream_is_chunked (receive);
 				receive->stream.state = HTTP_STREAM_STATE_STARTED;
 
 				retval = http_response_send_message (
@@ -115,7 +123,7 @@ u8 http_response_stream_write (
 	u8 retval = 1;
 
 	if (http_receive && (http_receive->stream.state == HTTP_STREAM_STATE_STARTED)) {
-		if (!data || !length || http_stream_is_head (http_receive)) {
+		if (!data || !length || http_stream_is_header_only (http_receive)) {
 			retval = 0;
 		}
 
@@ -191,7 +199,7 @@ static u8 http_stream_end (HttpReceive *receive, const HttpHeaders *trailers) {
 		// the end of the data of a stream of HTTP/2 is the end of its response, that its trailers carry
 		// when it has them; without them its stream ends when its handler is done
 		if (receive->http2) {
-			if (http_stream_has_trailers (trailers) && !http_stream_is_head (receive)) {
+			if (http_stream_has_trailers (trailers) && !http_stream_is_header_only (receive)) {
 				retval = http_response_send_trailers (receive, trailers);
 
 				if (retval) receive->stream.state = HTTP_STREAM_STATE_FAILED;
@@ -200,7 +208,7 @@ static u8 http_stream_end (HttpReceive *receive, const HttpHeaders *trailers) {
 			if (!retval) receive->framed = true;
 		}
 
-		else if (receive->stream.chunked && !http_stream_is_head (receive)) {
+		else if (receive->stream.chunked && !http_stream_is_header_only (receive)) {
 			retval = http_stream_send_end (receive, trailers);
 
 			if (retval) receive->stream.state = HTTP_STREAM_STATE_FAILED;
@@ -245,7 +253,7 @@ u8 http_response_stream_abort (
 	HttpReceive *receive = (HttpReceive *) http_receive;
 	if (receive) {
 		if (receive->stream.state == HTTP_STREAM_STATE_STARTED) {
-			if (!http_stream_is_head (receive)) {
+			if (!http_stream_is_header_only (receive)) {
 				receive->stream.state = HTTP_STREAM_STATE_FAILED;
 				receive->keep_alive = false;
 
