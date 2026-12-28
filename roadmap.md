@@ -47,6 +47,9 @@ mejor diseño; cada ruptura va a `incompatibilities.md` con la beta que la trae.
    (`cerver/crypto`), con OpenSSL como proveedor por default e intercambiable (BoringSSL, libsodium, PKCS#11). Los
    bytes aleatorios salen del CSPRNG del kernel (`getrandom ()`, como ya hace `sessions.c:46`), no de un generador
    propio. Escribir criptografía de clave pública o un TLS propio es la forma más rápida de perder el «más seguro».
+   La excepción, desde la 3.0b-39: el HMAC con SHA-256 se calcula con el SHA-256 propio (el de `crypto/sha256.c`,
+   que ya existía) a partir de los dos hashes que la llave guarda de su secreto; los de SHA-384 y SHA-512 siguen en
+   el proveedor.
 3. **Ganar se mide, no se promete.** Cada módulo se compara contra las mejores implementaciones de la industria (§5)
    en x86_64 y arm64, con un método reproducible. Un módulo propio entra cuando no pierde contra el que reemplaza, y
    la 3.0 sale cuando les gana a todos sus competidores.
@@ -533,8 +536,11 @@ cifras de la máquina oficial.
     (salvo un entero entre 2^63 y 2^64 en los claims, que el JSON nuevo lee y Jansson rechazaba);
   - los fallos de memoria de cada llamada, uno por uno (`test/faults/{crypto,jwt}.c`);
   - 133 mutantes de las reglas de seguridad: 128 muertos y 5 equivalentes;
-- **la barra:** un bearer HS256 cuesta 10 asignaciones por petición en los tres modos (eran 39), todas dentro del
-  `HMAC ()` de OpenSSL.
+- **la barra:** un bearer HS256 costaba 10 asignaciones por petición en los tres modos (eran 39), todas dentro del
+  `HMAC ()` de OpenSSL. Desde la 3.0b-39 no cuesta ninguna: el HMAC con SHA-256 sale de los dos hashes que la llave
+  guarda de su secreto, con el SHA-256 propio. El tope de la prueba queda en 1 y no en 0: cada event loop
+  guarda para la siguiente las conexiones que terminan (hasta las que tuvo a la vez), así que con más loops que las
+  8 conexiones que cuenta la holgura de la prueba se crean más conexiones que esa holgura, en todas las rutas.
 
 **Lo que midió** (2026-11-16, en la Mac con la máquina sola: las cifras de la máquina oficial siguen pendientes;
 `benchmarks/competitors/results/aarch64.txt`, la mediana de 5 corridas, tokens por segundo y, entre paréntesis, las
