@@ -169,6 +169,8 @@
 #define SERVER_TEST_UNREAD_LATE_SLEEP		2
 #define SERVER_TEST_UNREAD_READ_SLEEP		2
 #define SERVER_TEST_UNREAD_READ_SIZE		(1 << 18)
+// 2^29 ns between the pieces of a response that never ends
+#define SERVER_TEST_ENDLESS_INTERVAL		536870912L
 #define SERVER_TEST_STREAM_PIECE			(1 << 16)
 #define SERVER_TEST_RESPONSE_SEND_TOLERANCE	(1 << 8)
 
@@ -433,6 +435,19 @@ static const char *deadline_stream_request = {
 // its response starts when the teardown already waited for a while
 static const char *deadline_late_request = {
 	"GET /deadline/late HTTP/1.1\r\n"
+	"Host: localhost\r\n"
+	"\r\n"
+};
+
+static const char *deadline_endless_request = {
+	"GET /deadline/endless HTTP/1.1\r\n"
+	"Host: localhost\r\n"
+	"\r\n"
+};
+
+// its pieces are never sent
+static const char *deadline_endless_head_request = {
+	"HEAD /deadline/endless HTTP/1.1\r\n"
 	"Host: localhost\r\n"
 	"\r\n"
 };
@@ -996,6 +1011,30 @@ static void server_test_deadline_stream_handler (
 
 }
 
+// GET /deadline/endless, a response that only ends when a piece can not be sent
+static void server_test_deadline_endless_handler (
+	const HttpReceive *http_receive, const HttpRequest *request
+) {
+
+	(void) request;
+
+	const double start = server_test_now ();
+
+	HttpResponse *response = http_response_create (HTTP_STATUS_OK, NULL, 0);
+	test_check_ptr (response);
+
+	u8 result = http_response_stream_begin (http_receive, response);
+	while (!result) {
+		result = http_response_stream_write (http_receive, "event", sizeof ("event") - 1);
+		if (!result) server_test_sleep (SERVER_TEST_ENDLESS_INTERVAL);
+	}
+
+	http_response_delete (response);
+
+	server_test_nonblocking_end (start, result);
+
+}
+
 // GET /deadline/late, the test opens the gate when the cerver is stopping
 static void server_test_deadline_late_handler (
 	const HttpReceive *http_receive, const HttpRequest *request
@@ -1476,6 +1515,7 @@ static void server_test_routes (HttpCerver *http_cerver) {
 	test_check_ptr (http_group_get (deadline, "big", server_test_deadline_big_handler));
 	test_check_ptr (http_group_get (deadline, "video", server_test_deadline_video_handler));
 	test_check_ptr (http_group_get (deadline, "stream", server_test_deadline_stream_handler));
+	test_check_ptr (http_group_get (deadline, "endless", server_test_deadline_endless_handler));
 	test_check_ptr (http_group_get (deadline, "late", server_test_deadline_late_handler));
 	test_check_ptr (http_group_get (deadline, "late/file", server_test_deadline_late_file_handler));
 
@@ -3441,6 +3481,58 @@ static void test_server_drain_read_file (void) {
 
 }
 
+static void *server_test_reader_thread (void *fd_ptr) {
+
+	(void) server_test_drain (*(const int *) fd_ptr);
+
+	return NULL;
+
+}
+
+// tears the cerver down while its only thread sends a response that never ends to a client that reads all of it
+static void server_test_drain_endless (const char *request) {
+
+	ServerTestOptions options = server_test_options_default ();
+	options.drain_timeout = SERVER_TEST_UNREAD_DRAIN_TIMEOUT;
+	ServerTest *server = server_test_start (&options);
+
+	const unsigned int done = __atomic_load_n (&nonblocking_done, __ATOMIC_SEQ_CST);
+
+	int fd = server_test_connect_small (server->port);
+	server_test_send (fd, request);
+	while (thpool_get_num_threads_working (server->cerver->thpool) < 1) server_test_sleep (SERVER_TEST_CONNECT_INTERVAL);
+
+	pthread_t reader_id;
+	test_check_int_eq (pthread_create (&reader_id, NULL, server_test_reader_thread, &fd), 0, NULL);
+
+	ServerTestTeardown teardown = { server, false };
+	pthread_t thread_id;
+	test_check_int_eq (pthread_create (&thread_id, NULL, server_test_teardown_thread, &teardown), 0, NULL);
+	(void) pthread_join (thread_id, NULL);
+
+	test_check_unsigned_eq (
+		__atomic_load_n (&nonblocking_done, __ATOMIC_SEQ_CST), done + 1,
+		"the cerver was not drained: a handler still sends a response that never ends"
+	);
+	test_check_unsigned_eq (__atomic_load_n (&nonblocking_failed, __ATOMIC_SEQ_CST), 1, NULL);
+
+	(void) pthread_join (reader_id, NULL);
+	(void) close (fd);
+
+}
+
+static void test_server_drain_endless (void) {
+
+	server_test_drain_endless (deadline_endless_request);
+
+}
+
+static void test_server_drain_endless_head (void) {
+
+	server_test_drain_endless (deadline_endless_head_request);
+
+}
+
 #define SERVER_TEST_HEALTH_REQUEST(method, path)	method " " path " HTTP/1.1\r\nHost: localhost\r\n\r\n"
 
 // the most seconds of an answer of the health listener
@@ -4982,6 +5074,8 @@ static void server_tests_model (const CerverHandlerType handler_type) {
 	test_run (test_server_drain_unread_stream);
 	test_run (test_server_drain_read);
 	test_run (test_server_drain_read_file);
+	test_run (test_server_drain_endless);
+	test_run (test_server_drain_endless_head);
 
 	test_run (test_server_health_full);
 	test_run (test_server_health_requests);
