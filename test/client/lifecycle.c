@@ -5,6 +5,7 @@
 #include <time.h>
 
 #include <arpa/inet.h>
+#include <fcntl.h>
 #include <netinet/in.h>
 #include <pthread.h>
 #include <sys/socket.h>
@@ -1779,14 +1780,112 @@ static void test_lifecycle_reconnect (void) {
 }
 
 #define LIFECYCLE_STOP_ROUNDS				(1 << 4)
+#define LIFECYCLE_STOP_LATE_ROUNDS			(1 << 7)
+#define LIFECYCLE_STOP_SPIN_SECONDS			0.1
 #define LIFECYCLE_STOP_NANOSECONDS			100000000L
+#define LIFECYCLE_STOP_MAX_SECONDS			8
 
+typedef enum LifecycleStop {
+
+	LIFECYCLE_STOP_RECEIVING		= 0,	// the update thread waits for data
+	LIFECYCLE_STOP_HANDLER			= 1,	// it is in a handler
+	LIFECYCLE_STOP_INSIDE			= 2,	// its handler stops the connection and connects it again
+	LIFECYCLE_STOP_INSIDE_CONNECT	= 3,	// the same without client_connection_start ()
+	LIFECYCLE_STOP_INSIDE_REQUEST	= 4,	// and with a request whose response is read there
+
+	LIFECYCLE_STOP_INSIDE_RETRY		= 5,	// after a request whose response could not be read there
+
+	LIFECYCLE_STOPS					= 6,
+
+	LIFECYCLE_STOP_LATE				= 7		// its handler connects it when another thread stopped it
+
+} LifecycleStop;
+
+static LifecycleStop lifecycle_stop = LIFECYCLE_STOP_RECEIVING;
+static unsigned int lifecycle_stop_entered = 0;
+static unsigned int lifecycle_stop_handled = 0;
 static unsigned int lifecycle_stop_gate = 0;
+static u16 lifecycle_stop_silent = 0;
 
-static void lifecycle_stop_pause (void) {
+// a failed read in the handler that connected the connection only closes it: the same handler connects it again
+static void lifecycle_stop_retry (Client *client, Connection *connection) {
 
-	const struct timespec interval = { 0, LIFECYCLE_STOP_NANOSECONDS };
-	(void) nanosleep (&interval, NULL);
+	// in a server that closes the connection without a response
+	const u16 port = connection->port;
+	connection->port = __atomic_load_n (&lifecycle_stop_silent, __ATOMIC_SEQ_CST);
+	test_check_int_eq (client_connection_stop (client, connection), 0, NULL);
+	test_check_unsigned_eq (client_connect (client, connection), 0, NULL);
+
+	Packet *packet = packet_generate_request (PACKET_TYPE_APP, LIFECYCLE_REQUEST_TYPE, NULL, 0);
+	test_check_ptr (packet);
+	test_check_unsigned_eq (client_request_to_cerver (client, connection, packet), 1, NULL);
+	packet_delete (packet);
+
+	connection->port = port;
+	test_check_unsigned_eq (client_connect (client, connection), 0, NULL);
+
+}
+
+static void lifecycle_stop_request (Client *client, Connection *connection) {
+
+	const unsigned int handled = __atomic_load_n (&lifecycle_stop_handled, __ATOMIC_SEQ_CST);
+
+	Packet *packet = packet_generate_request (PACKET_TYPE_APP, LIFECYCLE_REQUEST_TYPE, NULL, 0);
+	test_check_ptr (packet);
+	test_check_unsigned_eq (client_request_to_cerver (client, connection, packet), 0, NULL);
+	test_check_unsigned_eq (
+		__atomic_load_n (&lifecycle_stop_handled, __ATOMIC_SEQ_CST), handled + 1, "the response was discarded"
+	);
+
+	packet_delete (packet);
+
+}
+
+// only the first packet of each client is held, or stops its connection
+static void lifecycle_stop_handler (void *packet_ptr) {
+
+	const Packet *packet = (const Packet *) packet_ptr;
+
+	if (__atomic_fetch_add (&lifecycle_stop_entered, 1, __ATOMIC_SEQ_CST)) {
+		test_counter_add (&lifecycle_stop_handled);
+	}
+
+	else if (lifecycle_stop == LIFECYCLE_STOP_HANDLER) {
+		(void) test_wait_counter (&lifecycle_stop_gate, 1, TEST_WAIT_SECONDS * test_time_scale ());
+	}
+
+	else if (lifecycle_stop == LIFECYCLE_STOP_LATE) {
+		const struct timespec interval = { 0, LIFECYCLE_POLL_NANOSECONDS };
+		const double start = lifecycle_now ();
+		const double seconds = LIFECYCLE_WAIT_SECONDS * test_time_scale ();
+		while (__atomic_load_n (&packet->connection->active, __ATOMIC_ACQUIRE) && ((lifecycle_now () - start) < seconds)) {
+			// valgrind runs one thread at a time: the one that stops the connection could never run
+			if ((lifecycle_now () - start) > LIFECYCLE_STOP_SPIN_SECONDS) (void) nanosleep (&interval, NULL);
+		}
+
+		test_check_false (__atomic_load_n (&packet->connection->active, __ATOMIC_ACQUIRE));
+		test_check_unsigned_eq (client_connect (packet->client, packet->connection), 0, NULL);
+		test_counter_add (&lifecycle_stop_gate);
+	}
+
+	else {
+		test_check_int_eq (client_connection_stop (packet->client, packet->connection), 0, NULL);
+		if (lifecycle_stop == LIFECYCLE_STOP_INSIDE) {
+			test_check_int_eq (client_connect_and_start (packet->client, packet->connection), 0, NULL);
+		}
+
+		else test_check_unsigned_eq (client_connect (packet->client, packet->connection), 0, NULL);
+
+		if (lifecycle_stop == LIFECYCLE_STOP_INSIDE_RETRY) {
+			lifecycle_stop_retry (packet->client, packet->connection);
+		}
+
+		if (lifecycle_stop >= LIFECYCLE_STOP_INSIDE_REQUEST) {
+			lifecycle_stop_request (packet->client, packet->connection);
+		}
+
+		test_counter_add (&lifecycle_stop_gate);
+	}
 
 }
 
@@ -1797,6 +1896,331 @@ static void lifecycle_stop_send (Client *client, Connection *connection) {
 	packet_set_network_values (packet, NULL, client, connection, NULL);
 	test_check_unsigned_eq (packet_send (packet, 0, NULL, false), 0, NULL);
 	packet_delete (packet);
+
+}
+
+static Connection *lifecycle_stop_connect (
+	Client *client, const LifecycleServer *server, const LifecycleStop stop, const unsigned int reconnect
+) {
+
+	lifecycle_stop = stop;
+	__atomic_store_n (&lifecycle_stop_entered, (stop == LIFECYCLE_STOP_RECEIVING) ? 1 : 0, __ATOMIC_SEQ_CST);
+	__atomic_store_n (&lifecycle_stop_handled, 0, __ATOMIC_SEQ_CST);
+	__atomic_store_n (&lifecycle_stop_gate, 0, __ATOMIC_SEQ_CST);
+
+	Handler *handler = handler_create (lifecycle_stop_handler);
+	handler_set_direct_handle (handler, true);
+	client_set_app_handlers (client, handler, NULL);
+
+	Connection *connection = lifecycle_connection_create (client, server->port);
+	if (reconnect) connection_set_attempt_reconnect (connection, reconnect);
+	test_check_int_eq (client_connect_and_start (client, connection), 0, NULL);
+
+	// each connect only has its first attempt
+	connection_set_max_sleep (connection, 0);
+
+	if (stop != LIFECYCLE_STOP_RECEIVING) {
+		lifecycle_stop_send (client, connection);
+		(void) test_wait_counter (&lifecycle_stop_entered, 1, TEST_WAIT_SECONDS * test_time_scale ());
+	}
+
+	return connection;
+
+}
+
+static unsigned int lifecycle_stop_threads (Client *client) {
+
+	(void) pthread_mutex_lock (client->lock);
+	const unsigned int threads = client->n_update_threads;
+	(void) pthread_mutex_unlock (client->lock);
+
+	return threads;
+
+}
+
+static bool lifecycle_stop_wait_threads (Client *client, const unsigned int expected) {
+
+	const struct timespec interval = { 0, LIFECYCLE_POLL_NANOSECONDS };
+	const double deadline = lifecycle_now () + (LIFECYCLE_WAIT_SECONDS * test_time_scale ());
+	while ((lifecycle_stop_threads (client) != expected) && (lifecycle_now () < deadline)) (void) nanosleep (&interval, NULL);
+
+	return lifecycle_stop_threads (client) == expected;
+
+}
+
+// the connection that was connected again works, with a single thread
+static void lifecycle_stop_works (Client *client, Connection *connection) {
+
+	test_check (lifecycle_stop_wait_threads (client, 1), "the connection does not have one update thread");
+	test_check_false (__atomic_load_n (&connection->shut_down, __ATOMIC_ACQUIRE));
+	const unsigned int handled = __atomic_load_n (&lifecycle_stop_handled, __ATOMIC_SEQ_CST);
+	lifecycle_stop_send (client, connection);
+	test_check_unsigned_eq (
+		test_wait_counter (&lifecycle_stop_handled, handled + 1, TEST_WAIT_SECONDS * test_time_scale ()), handled + 1,
+		"the connection that was stopped does not receive"
+	);
+
+}
+
+// only the update thread of a connection closes its socket: another connection could take the fd that it reads
+static void test_lifecycle_stop_owner (void) {
+
+	LifecycleServer *server = lifecycle_server_start (LIFECYCLE_BEHAVIOR_ECHO);
+	Client *client = lifecycle_client_create ();
+	Connection *connection = lifecycle_stop_connect (client, server, LIFECYCLE_STOP_HANDLER, 0);
+
+	const int fd = connection->socket->sock_fd;
+	test_check_int_eq (client_connection_stop (client, connection), 0, NULL);
+	test_check_false (connection->active);
+	test_check (fcntl (fd, F_GETFD) >= 0, "the socket was closed under its update thread");
+
+	test_counter_add (&lifecycle_stop_gate);
+	test_check (lifecycle_stop_wait_threads (client, 0), "the update thread did not end");
+	test_check_int_eq (fcntl (fd, F_GETFD), -1, "the socket was left open");
+
+	test_check_unsigned_eq (client_teardown (client), 0, NULL);
+	lifecycle_server_stop (server);
+
+}
+
+// a connection that is stopped is still the one of its client, also when its update thread waited for data
+static void test_lifecycle_stop_kept (void) {
+
+	LifecycleServer *server = lifecycle_server_start (LIFECYCLE_BEHAVIOR_ECHO);
+
+	for (unsigned int stop = 0; stop <= LIFECYCLE_STOP_HANDLER; stop++) {
+		Client *client = lifecycle_client_create ();
+		Connection *connection = lifecycle_stop_connect (client, server, (LifecycleStop) stop, 0);
+
+		// in its recv ()
+		const struct timespec interval = { 0, LIFECYCLE_STOP_NANOSECONDS };
+		(void) nanosleep (&interval, NULL);
+
+		test_check_int_eq (client_connection_stop (client, connection), 0, NULL);
+		test_counter_add (&lifecycle_stop_gate);
+		test_check (lifecycle_stop_wait_threads (client, 0), "the update thread did not end");
+		test_check_unsigned_eq (lifecycle_connections_count (client), 1, "the connection was deleted");
+		test_check_true (client_is_running (client));
+
+		test_check_int_eq (client_connect_and_start (client, connection), 0, NULL);
+		lifecycle_stop_works (client, connection);
+		test_check_unsigned_eq (client_teardown (client), 0, NULL);
+	}
+
+	lifecycle_server_stop (server);
+
+}
+
+static void *lifecycle_stop_release (void *data_ptr) {
+
+	(void) data_ptr;
+
+	const struct timespec interval = { 0, LIFECYCLE_STOP_NANOSECONDS };
+	(void) nanosleep (&interval, NULL);
+	test_counter_add (&lifecycle_stop_gate);
+
+	return NULL;
+
+}
+
+// a connection connects again right after it was stopped, also in a handler of its update thread
+static void lifecycle_stop_again (const LifecycleStop stop, const unsigned int reconnect) {
+
+	LifecycleServer *server = lifecycle_server_start (LIFECYCLE_BEHAVIOR_ECHO);
+	LifecycleServer *silent = lifecycle_server_start (LIFECYCLE_BEHAVIOR_RECEIVE);
+	__atomic_store_n (&lifecycle_stop_silent, silent->port, __ATOMIC_SEQ_CST);
+
+	const unsigned int rounds = (stop == LIFECYCLE_STOP_HANDLER) ? 2 : LIFECYCLE_STOP_ROUNDS;
+
+	for (unsigned int round = 0; round < rounds; round++) {
+		Client *client = lifecycle_client_create ();
+		Connection *connection = lifecycle_stop_connect (client, server, stop, reconnect);
+
+		pthread_t thread;
+		if (stop == LIFECYCLE_STOP_HANDLER) {
+			test_check_int_eq (pthread_create (&thread, NULL, lifecycle_stop_release, NULL), 0, NULL);
+		}
+
+		if (stop <= LIFECYCLE_STOP_HANDLER) {
+			test_check_int_eq (client_connection_stop (client, connection), 0, NULL);
+			test_check_int_eq (client_connect_and_start (client, connection), 0, NULL);
+		}
+
+		else {
+			(void) test_wait_counter (&lifecycle_stop_gate, 1, TEST_WAIT_SECONDS * test_time_scale ());
+		}
+
+		if (stop == LIFECYCLE_STOP_HANDLER) (void) pthread_join (thread, NULL);
+
+		lifecycle_stop_works (client, connection);
+		test_check_unsigned_eq (lifecycle_connections_count (client), 1, NULL);
+		test_check_unsigned_eq (client_teardown (client), 0, NULL);
+	}
+
+	lifecycle_server_stop (silent);
+	lifecycle_server_stop (server);
+
+}
+
+static void test_lifecycle_stop_again (void) {
+
+	for (unsigned int stop = 0; stop < LIFECYCLE_STOPS; stop++) lifecycle_stop_again ((LifecycleStop) stop, 0);
+
+}
+
+// with a reconnection that waits much more than the test
+static void test_lifecycle_stop_again_reconnect (void) {
+
+	for (unsigned int stop = 0; stop < LIFECYCLE_STOPS; stop++) {
+		lifecycle_stop_again ((LifecycleStop) stop, CONNECTION_DEFAULT_RECONNECT_WAIT_TIME);
+	}
+
+}
+
+// a connection with attempt reconnect that is stopped is still connected again by its update thread
+static void test_lifecycle_stop_reconnects (void) {
+
+	LifecycleServer *server = lifecycle_server_start (LIFECYCLE_BEHAVIOR_ECHO);
+	Client *client = lifecycle_client_create ();
+	lifecycle_events_reset ();
+	Connection *connection = lifecycle_stop_connect (client, server, LIFECYCLE_STOP_RECEIVING, 1);
+
+	const int fd = connection->socket->sock_fd;
+	test_check_int_eq (client_connection_stop (client, connection), 0, NULL);
+	const struct timespec interval = { 0, LIFECYCLE_STOP_NANOSECONDS };
+	(void) nanosleep (&interval, NULL);
+	test_check_int_eq (fcntl (fd, F_GETFD), -1, "the socket is open while the connection waits");
+
+	(void) test_wait_counter (
+		&lifecycle_events[CLIENT_EVENT_CONNECTED], 2, LIFECYCLE_WAIT_SECONDS * test_time_scale ()
+	);
+	lifecycle_stop_works (client, connection);
+
+	test_check_unsigned_eq (client_teardown (client), 0, NULL);
+	lifecycle_server_stop (server);
+
+}
+
+// a handler that does not end: the connect fails instead of having two threads in the connection
+static void test_lifecycle_stop_busy (void) {
+
+	LifecycleServer *server = lifecycle_server_start (LIFECYCLE_BEHAVIOR_ECHO);
+	Client *client = lifecycle_client_create ();
+	Connection *connection = lifecycle_stop_connect (client, server, LIFECYCLE_STOP_HANDLER, 0);
+
+	test_check_int_eq (client_connection_stop (client, connection), 0, NULL);
+	const double start = lifecycle_now ();
+	test_check_unsigned_eq (client_connect (client, connection), 1, NULL);
+	test_check ((lifecycle_now () - start) < (double) LIFECYCLE_STOP_MAX_SECONDS, "the connect waited too much");
+
+	test_counter_add (&lifecycle_stop_gate);
+	test_check_int_eq (client_connect_and_start (client, connection), 0, NULL);
+	lifecycle_stop_works (client, connection);
+
+	test_check_unsigned_eq (client_teardown (client), 0, NULL);
+	lifecycle_server_stop (server);
+
+}
+
+static void lifecycle_stop_pause (void) {
+
+	const struct timespec interval = { 0, LIFECYCLE_STOP_NANOSECONDS };
+	(void) nanosleep (&interval, NULL);
+
+}
+
+// a handler of the update thread connects the connection again as soon as another thread stops it: the shutdown of the
+// stop never reaches the new socket
+static void test_lifecycle_stop_late (void) {
+
+	LifecycleServer *server = lifecycle_server_start (LIFECYCLE_BEHAVIOR_ECHO);
+
+	for (unsigned int round = 0; round < LIFECYCLE_STOP_LATE_ROUNDS; round++) {
+		Client *client = lifecycle_client_create ();
+		Connection *connection = lifecycle_stop_connect (client, server, LIFECYCLE_STOP_LATE, 0);
+
+		test_check_int_eq (client_connection_stop (client, connection), 0, NULL);
+		(void) test_wait_counter (&lifecycle_stop_gate, 1, TEST_WAIT_SECONDS * test_time_scale ());
+		lifecycle_stop_works (client, connection);
+
+		test_check_unsigned_eq (client_teardown (client), 0, NULL);
+	}
+
+	lifecycle_server_stop (server);
+
+}
+
+static unsigned int lifecycle_leaves = 0;
+
+// it leaves the first time, with its connection still active, and then it waits for its end
+static u8 lifecycle_stop_leaves (void *custom_data_ptr, char *buffer, const size_t buffer_size) {
+
+	(void) buffer;
+	(void) buffer_size;
+
+	const ConnectionCustomReceiveData *data = (const ConnectionCustomReceiveData *) custom_data_ptr;
+
+	if (!__atomic_load_n (&lifecycle_leaves, __ATOMIC_SEQ_CST)) {
+		test_counter_add (&lifecycle_stop_entered);
+		(void) test_wait_counter (&lifecycle_stop_gate, 1, TEST_WAIT_SECONDS * test_time_scale ());
+		test_counter_add (&lifecycle_leaves);
+
+		return 1;
+	}
+
+	test_counter_add (&lifecycle_leaves);
+
+	lifecycle_stop_pause ();
+
+	return client_is_running (data->client) ? 0 : 1;
+
+}
+
+static void *lifecycle_stop_start (void *connection_ptr) {
+
+	Connection *connection = (Connection *) connection_ptr;
+	test_check_int_eq (client_connection_start (connection->client, connection), 0, NULL);
+
+	return NULL;
+
+}
+
+// a connection that is started while its update thread leaves it still has one after it. The thread is paused with the
+// mutex of the connection when it already left its receive
+static void test_lifecycle_start_leaves (void) {
+
+	LifecycleServer *server = lifecycle_server_start (LIFECYCLE_BEHAVIOR_ECHO);
+
+	for (unsigned int round = 0; round < LIFECYCLE_STOP_ROUNDS; round++) {
+		Client *client = lifecycle_client_create ();
+		Connection *connection = lifecycle_connection_create (client, server->port);
+		connection_set_custom_receive (connection, lifecycle_stop_leaves, NULL, NULL);
+		__atomic_store_n (&lifecycle_leaves, 0, __ATOMIC_SEQ_CST);
+		__atomic_store_n (&lifecycle_stop_gate, 0, __ATOMIC_SEQ_CST);
+		__atomic_store_n (&lifecycle_stop_entered, 0, __ATOMIC_SEQ_CST);
+
+		test_check_unsigned_eq (client_connect (client, connection), 0, NULL);
+		test_check_int_eq (client_connection_start (client, connection), 0, NULL);
+		(void) test_wait_counter (&lifecycle_stop_entered, 1, TEST_WAIT_SECONDS * test_time_scale ());
+
+		(void) pthread_mutex_lock (connection->mutex);
+		test_counter_add (&lifecycle_stop_gate);
+		(void) test_wait_counter (&lifecycle_leaves, 1, TEST_WAIT_SECONDS * test_time_scale ());
+
+		pthread_t thread;
+		test_check_int_eq (pthread_create (&thread, NULL, lifecycle_stop_start, connection), 0, NULL);
+		lifecycle_stop_pause ();
+		(void) pthread_mutex_unlock (connection->mutex);
+
+		test_check_int_eq (pthread_join (thread, NULL), 0, NULL);
+		(void) test_wait_counter (&lifecycle_leaves, 2, TEST_WAIT_SECONDS * test_time_scale ());
+		test_check (__atomic_load_n (&lifecycle_leaves, __ATOMIC_SEQ_CST) >= 2, "the connection has no update thread");
+		test_check (lifecycle_stop_wait_threads (client, 1), "the connection does not have one update thread");
+
+		test_check_unsigned_eq (client_teardown (client), 0, NULL);
+	}
+
+	lifecycle_server_stop (server);
 
 }
 
@@ -2324,6 +2748,14 @@ int main (int argc, char **argv) {
 	test_lifecycle_async_teardown ();
 	test_lifecycle_connect_and_start_async ();
 	test_lifecycle_reconnect ();
+	test_lifecycle_stop_owner ();
+	test_lifecycle_stop_kept ();
+	test_lifecycle_stop_again ();
+	test_lifecycle_stop_again_reconnect ();
+	test_lifecycle_stop_reconnects ();
+	test_lifecycle_stop_busy ();
+	test_lifecycle_stop_late ();
+	test_lifecycle_start_leaves ();
 	test_lifecycle_handlers_again ();
 	test_lifecycle_teardown_connecting ();
 	test_lifecycle_teardown_async_handlers ();
