@@ -486,7 +486,12 @@ static bool admin_cerver_thread_join (pthread_t *thread_id, const struct timespe
 
 	bool ended = true;
 
-	if (*thread_id) {
+	// a direct handler of the admins that tears down its cerver, its thread ends after its method returns
+	if (*thread_id && pthread_equal (*thread_id, pthread_self ())) {
+		ended = false;
+	}
+
+	else if (*thread_id) {
 		const int joined = limit ? pthread_timedjoin_np (*thread_id, NULL, limit) : pthread_join (*thread_id, NULL);
 
 		ended = (joined != ETIMEDOUT);

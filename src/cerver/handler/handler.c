@@ -724,7 +724,14 @@ bool handler_stop_until (Handler *handler, const struct timespec *limit) {
 
 	bool stopped = true;
 
-	if (handler && handler->joinable) {
+	// with a limit, the handler that stops itself is one that did not end: it uses its owner when its method returns
+	if (handler && handler->joinable && limit && pthread_equal (handler->thread_id, pthread_self ())) {
+		__atomic_store_n (&handler->ending, true, __ATOMIC_SEQ_CST);
+
+		stopped = false;
+	}
+
+	else if (handler && handler->joinable) {
 		__atomic_store_n (&handler->ending, true, __ATOMIC_SEQ_CST);
 
 		struct timespec deadline = { 0, 0 };

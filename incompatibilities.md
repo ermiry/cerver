@@ -19,6 +19,9 @@ places that were empty.
 - **A files cerver behind a load balancer answers the requests of files with an error,** `CERVER_ERROR_GET_FILE` or
   `CERVER_ERROR_SEND_FILE`, that reaches the client that made them, and the methods of the application for the uploads do not
   run.
+- **`cerver_teardown ()` in a handler of the admins does not release the memory of the cerver,** that the handler still uses
+  when its method returns. It waits for the limit of the handlers of the admins, and returns 0 with a warning in the log.
+  Before, the memory was used after it was released. Use `cerver_shutdown ()` there, and tear it down in another thread.
 - **A strong `ETag` that the application sets is sent as a weak one, `W/"abc"`, when cerver compresses the body.**
   `If-None-Match` still matches with any of the two. `If-Match` and `If-Range` do not match with a weak one. A 304 for a
   client that accepts gzip has the weak one too, also when the compressed body would not be smaller and the 200 is sent
