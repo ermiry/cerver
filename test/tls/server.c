@@ -116,6 +116,8 @@
 #define SERVER_UNREAD_DRAIN_TIMEOUT			1
 #define SERVER_UNREAD_READ_SLEEP			2
 #define SERVER_UNREAD_PAUSE					(1 << 9)
+#define SERVER_UNREAD_SHORT_TIMEOUT			(1 << 10)
+#define SERVER_UNREAD_LATE_PAUSE			(3 << 10)
 #define SERVER_UNREAD_FILE					"/tmp/cerver-tls-unread-XXXXXX"
 #define SERVER_UNREAD_REQUEST				"GET /unread/%s HTTP/1.1\r\nHost: localhost\r\n\r\n"
 
@@ -1323,6 +1325,7 @@ static void test_server_large (const TestCertificates *certificates, const bool 
 	server_check_large (server, &options);
 
 	if (!ktls) test_check_unsigned_eq ((unsigned int) server_stats (server).ktls_send, 0, NULL);
+	else if (test_ktls_check ("large responses")) test_check_true (server_stats (server).ktls_send > 0);
 
 	server_stop (server);
 
@@ -2753,6 +2756,7 @@ static void test_server_drain_unread (
 
 	// the sockets fill
 	server_sleep (SERVER_UNREAD_PAUSE);
+	test_check_true ((server_stats (server).ktls_send > 0) == ktls);
 
 	const unsigned int released = __atomic_load_n (&server_unread_released, __ATOMIC_SEQ_CST);
 
@@ -2774,16 +2778,65 @@ static void test_server_drain_unread (
 
 }
 
+// the time of the sends ends a file that its client does not read: what the sockets had is all that it gets later
+static void test_server_unread_timeout (const TestCertificates *certificates, const bool ktls) {
+
+	TlsSettings *settings = server_settings (certificates);
+	tls_settings_set_ktls (settings, ktls);
+
+	TlsServer *server = (TlsServer *) calloc (1, sizeof (TlsServer));
+	test_check_ptr (server);
+
+	server->port = server_port++;
+	server->cerver = server_create (server->port, settings);
+	http_cerver_set_send_timeout_milliseconds (
+		(HttpCerver *) server->cerver->cerver_data, test_milliseconds (SERVER_UNREAD_SHORT_TIMEOUT)
+	);
+	server_run (server);
+
+	const RawTlsOptions options = server_options (certificates);
+	RawTls *raw = raw_tls_connect (server->port, &options);
+	test_check_true (raw->connected);
+	server_read_timeout (raw);
+
+	char request[SERVER_BODY_SIZE];
+	(void) snprintf (request, sizeof (request), SERVER_UNREAD_REQUEST, "file");
+	server_records_data (raw, request);
+
+	server_sleep (SERVER_UNREAD_LATE_PAUSE);
+	test_check_true ((server_stats (server).ktls_send > 0) == ktls);
+
+	// under valgrind the sockets can have the whole file, that is smaller
+	const size_t received = server_unread_read (raw);
+	if (!tls_test_under_valgrind ()) {
+		test_check (received < server_unread_size, "the file was sent after the time of its sends");
+	}
+
+	raw_tls_close (raw);
+	server_stop (server);
+
+}
+
 static void test_server_drain_unread_types (const TestCertificates *certificates) {
 
 	server_unread_create ();
 
 	test_server_drain_unread (certificates, "body", false, false);
-	test_server_drain_unread (certificates, "body", true, false);
 	test_server_drain_unread (certificates, "file", false, false);
-	test_server_drain_unread (certificates, "file", true, false);
 	test_server_drain_unread (certificates, "stream", false, false);
 	test_server_drain_unread (certificates, "body", false, true);
+	test_server_drain_unread (certificates, "file", false, true);
+
+	test_server_unread_timeout (certificates, false);
+
+	if (test_ktls_check ("a client that does not read")) {
+		test_server_unread_timeout (certificates, true);
+		test_server_drain_unread (certificates, "body", true, false);
+		test_server_drain_unread (certificates, "file", true, false);
+		test_server_drain_unread (certificates, "stream", true, false);
+		test_server_drain_unread (certificates, "body", true, true);
+		test_server_drain_unread (certificates, "file", true, true);
+	}
 
 	server_unread_delete ();
 

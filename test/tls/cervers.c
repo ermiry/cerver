@@ -727,6 +727,7 @@ static void cervers_files_check (
 
 	// the kernel can refuse kTLS (without the module tls), then cerver encrypts and the bytes are the same
 	if (!ktls) test_check_unsigned_eq ((unsigned int) stats.ktls_send, 0, NULL);
+	else if (test_ktls_check ("the files of a client")) test_check_true (stats.ktls_send > 0);
 	(void) printf ("\t\tkTLS %s: %u sends of the kernel\n", ktls ? "on" : "off", (unsigned int) stats.ktls_send);
 
 	cervers_cerver_stop (&server);

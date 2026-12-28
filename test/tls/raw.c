@@ -390,3 +390,41 @@ void raw_tls_close (RawTls *raw) {
 	}
 
 }
+
+bool test_ktls_available (void) {
+
+	bool available = false;
+
+	const int listener = socket (AF_INET, SOCK_STREAM, 0);
+	const int fd = socket (AF_INET, SOCK_STREAM, 0);
+
+	struct sockaddr_in address;
+	(void) memset (&address, 0, sizeof (address));
+	address.sin_family = AF_INET;
+	address.sin_addr.s_addr = htonl (INADDR_LOOPBACK);
+	socklen_t length = sizeof (address);
+
+	if (
+		!bind (listener, (struct sockaddr *) &address, sizeof (address)) && !listen (listener, 1)
+		&& !getsockname (listener, (struct sockaddr *) &address, &length)
+		&& !connect (fd, (struct sockaddr *) &address, sizeof (address))
+	) {
+		static const char name[] = "tls";
+		available = !setsockopt (fd, IPPROTO_TCP, TCP_ULP, name, sizeof (name));
+	}
+
+	(void) close (fd);
+	(void) close (listener);
+
+	return available;
+
+}
+
+bool test_ktls_check (const char *name) {
+
+	const bool available = test_ktls_available ();
+	if (!available) (void) printf ("\t\tSKIPPED %s: this kernel does not have kTLS\n", name);
+
+	return available;
+
+}
