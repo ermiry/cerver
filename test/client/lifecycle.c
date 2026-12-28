@@ -2240,6 +2240,8 @@ static void test_lifecycle_teardown_async_handlers (void) {
 	Client *client = lifecycle_again_create ();
 	client->app_packet_handler->data_delete = lifecycle_again_deleted;
 	client->app_packet_handler->data = client;
+	client_set_data (client, &lifecycle_released, lifecycle_data_delete);
+	__atomic_store_n (&lifecycle_released, 0, __ATOMIC_SEQ_CST);
 	__atomic_store_n (&lifecycle_again_ended, 0, __ATOMIC_SEQ_CST);
 
 	(void) lifecycle_connect (client, server);
@@ -2249,8 +2251,123 @@ static void test_lifecycle_teardown_async_handlers (void) {
 		test_wait_counter (&lifecycle_again_ended, 1, LIFECYCLE_WAIT_SECONDS * test_time_scale ()), 1,
 		"the handler did not end"
 	);
+	lifecycle_released_expect ();
 
 	lifecycle_server_stop (server);
+
+}
+
+static Client *lifecycle_again_released_create (Action method) {
+
+	Client *client = lifecycle_released_create ();
+	client_set_app_handlers (client, handler_create (method), NULL);
+
+	return client;
+
+}
+
+// client_delete () waits for the thread of a handler, of a client with a connection and of one without them
+static void test_lifecycle_delete_handlers (void) {
+
+	LifecycleServer *closes = lifecycle_server_start (LIFECYCLE_BEHAVIOR_CLOSE);
+	LifecycleServer *holds = lifecycle_server_start (LIFECYCLE_BEHAVIOR_HOLD);
+
+	for (unsigned int round = 0; round < LIFECYCLE_STOP_ROUNDS; round++) {
+		Client *client = lifecycle_again_released_create (lifecycle_again_handler);
+		(void) lifecycle_connect (client, closes);
+		test_check (lifecycle_wait_connections (client, 0), "the closed connection was not removed");
+		client_delete (client);
+		lifecycle_released_expect ();
+
+		client = lifecycle_again_released_create (lifecycle_again_handler);
+		(void) lifecycle_connect (client, holds);
+		client_delete (client);
+		lifecycle_released_expect ();
+	}
+
+	lifecycle_server_stop (holds);
+	lifecycle_server_stop (closes);
+
+}
+
+static void lifecycle_again_deletes (void *handler_data_ptr) {
+
+	const Packet *packet = ((HandlerData *) handler_data_ptr)->packet;
+
+	client_delete (packet->client);
+
+}
+
+static void lifecycle_again_ends (void *handler_data_ptr) {
+
+	const Packet *packet = ((HandlerData *) handler_data_ptr)->packet;
+
+	(void) client_connection_end (packet->client, packet->connection);
+
+}
+
+static void *lifecycle_again_closed (void *event_data_ptr) {
+
+	ClientEventData *event_data = (ClientEventData *) event_data_ptr;
+	Client *client = (Client *) event_data->client;
+	client_event_data_delete (event_data);
+
+	client_delete (client);
+
+	return NULL;
+
+}
+
+// the thread of a handler deletes its own client, also in the event of the connection that it ends
+static void test_lifecycle_delete_own_handler (void) {
+
+	LifecycleServer *server = lifecycle_server_start (LIFECYCLE_BEHAVIOR_ECHO);
+
+	for (unsigned int round = 0; round < LIFECYCLE_STOP_ROUNDS; round++) {
+		const bool ends = round % 2;
+
+		Client *client = lifecycle_again_released_create (ends ? lifecycle_again_ends : lifecycle_again_deletes);
+		if (ends) {
+			test_check_unsigned_eq (
+				client_event_register (
+					client, CLIENT_EVENT_CONNECTION_CLOSE, lifecycle_again_closed, NULL, NULL, false, false
+				), 0, NULL
+			);
+		}
+
+		lifecycle_stop_send (client, lifecycle_connect (client, server));
+		lifecycle_released_expect ();
+	}
+
+	lifecycle_server_stop (server);
+
+}
+
+// a client without connections changes its handler: the one of before does not take more packets
+static void test_lifecycle_handler_replaced (void) {
+
+	LifecycleServer *closes = lifecycle_server_start (LIFECYCLE_BEHAVIOR_CLOSE);
+	LifecycleServer *echo = lifecycle_server_start (LIFECYCLE_BEHAVIOR_ECHO);
+
+	Client *client = lifecycle_again_released_create (lifecycle_again_deletes);
+	(void) lifecycle_connect (client, closes);
+	test_check (lifecycle_wait_connections (client, 0), "the closed connection was not removed");
+
+	client_set_app_handlers (client, handler_create (lifecycle_again_handler), NULL);
+	test_check_unsigned_eq (lifecycle_handlers_alive (client), 0, NULL);
+
+	__atomic_store_n (&lifecycle_again_handled, 0, __ATOMIC_SEQ_CST);
+	lifecycle_stop_send (client, lifecycle_connect (client, echo));
+	test_check_unsigned_eq (
+		test_wait_counter (&lifecycle_again_handled, 1, TEST_WAIT_SECONDS * test_time_scale ()), 1, NULL
+	);
+	test_check_unsigned_eq (lifecycle_handlers_alive (client), 1, NULL);
+
+	test_check_unsigned_eq (client_teardown (client), 0, NULL);
+	lifecycle_released_expect ();
+
+	lifecycle_server_stop (echo);
+	lifecycle_server_stop (closes);
 
 }
 
@@ -2651,6 +2768,9 @@ int main (int argc, char **argv) {
 	test_lifecycle_handlers_again ();
 	test_lifecycle_teardown_connecting ();
 	test_lifecycle_teardown_async_handlers ();
+	test_lifecycle_delete_handlers ();
+	test_lifecycle_delete_own_handler ();
+	test_lifecycle_handler_replaced ();
 	test_lifecycle_request_async ();
 	test_lifecycle_request_closed ();
 	test_lifecycle_request_async_closed ();
