@@ -234,6 +234,22 @@ static void peers_send_queue_handler (void *handler_data_ptr) {
 
 }
 
+// the handler sets the send queue after its peer was removed, without waiting for anything of the receive loop
+static void peers_send_queue_new_handler (void *handler_data_ptr) {
+
+	Packet *packet = ((const HandlerData *) handler_data_ptr)->packet;
+
+	client_set_data (packet->client, &deleted_clients, peers_data_delete);
+
+	const struct timespec interval = { PEERS_TIMEOUT_SECONDS + 1, 0 };
+	(void) nanosleep (&interval, NULL);
+
+	connection_set_send_queue (packet->connection, 0);
+	connection_send_packet (packet->connection, packet);
+	test_counter_add (&app_packets);
+
+}
+
 static void *peers_event (void *event_data_ptr) {
 
 	CerverEventData *event_data = (CerverEventData *) event_data_ptr;
@@ -1294,6 +1310,35 @@ static void test_peers_send_queue (void) { peers_send_queue (false); }
 
 static void test_peers_send_queue_late (void) { peers_send_queue (true); }
 
+// a send queue that is set while the peer is removed is released with it, and its packets too
+static void test_peers_send_queue_new (void) {
+
+	peers_counters_reset ();
+
+	const u16 port = peers_port++;
+	Cerver *cerver = peers_cerver_create_base (port, PEERS_IPV4_LOOPBACK);
+	cerver_set_app_handlers (cerver, handler_create (peers_send_queue_new_handler), NULL);
+	cerver_set_app_handler_delete (cerver, false);
+	cerver_set_udp_peer_timeout (cerver, PEERS_TIMEOUT_SECONDS);
+
+	PeersCerver peers;
+	peers_cerver_start (&peers, cerver);
+
+	PeersSocket raw = peers_socket_open (PEERS_IPV4_LOOPBACK, port);
+	peers_socket_send (&raw, PACKET_TYPE_APP, PEERS_REQUEST_ECHO, NULL, 0, NULL);
+
+	test_check_unsigned_eq (test_wait_counter (&app_packets, 1, TEST_WAIT_SECONDS), 1, NULL);
+	test_check_unsigned_eq (peers_wait_count (cerver, 0), 0, "the peer was not removed");
+	test_check_unsigned_eq (
+		test_wait_counter (&deleted_clients, 1, PEERS_JOIN_SECONDS), 1, "the packets of the send queue keep the peer"
+	);
+
+	peers_socket_close (&raw);
+
+	peers_cerver_stop (&peers);
+
+}
+
 // the send queue of an UDP client has its thread, that sends its packets
 static void test_peers_client_send_queue (void) {
 
@@ -1881,6 +1926,7 @@ int main (int argc, char **argv) {
 	test_run (test_peers_queued_handler);
 	test_run (test_peers_send_queue);
 	test_run (test_peers_send_queue_late);
+	test_run (test_peers_send_queue_new);
 	test_run (test_peers_client_send_queue);
 	test_run (test_peers_auth_success);
 	test_run (test_peers_auth_failed);
