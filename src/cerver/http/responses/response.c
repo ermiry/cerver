@@ -1687,6 +1687,9 @@ static void http_response_extra_connection_add (
 ) {
 
 	if (http_response_closes_connection (http_receive)) {
+		// also when a body that is taken by pieces ends after its response said it
+		if (http_receive->body_streaming) ((HttpReceive *) http_receive)->keep_alive = false;
+
 		http_response_extra_add_header (
 			&message->extra, HTTP_HEADER_CONNECTION,
 			HTTP_RESPONSE_CONNECTION_CLOSE, sizeof (HTTP_RESPONSE_CONNECTION_CLOSE) - 1

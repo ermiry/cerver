@@ -917,6 +917,8 @@ CERVER_EXPORT void cerver_set_drain_policy (
  * @param[in,out] cerver the cerver
  * @param[in] drain_timeout the seconds, 0 waits until every connection has finished; the default is
  * #CERVER_DEFAULT_DRAIN_TIMEOUT
+ * @warning With 0 a single client can hold the stop: one that sends slowly a body that is taken by pieces
+ * (cerver_http_endpoint_set_body_streaming ()) has no other limit while it moves. Set a limit in production.
  */
 CERVER_EXPORT void cerver_set_drain_timeout (
 	Cerver *cerver, u32 drain_timeout

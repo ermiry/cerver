@@ -213,7 +213,15 @@ typedef enum EventNodeType {
 	 * @brief A connection whose TLS holds plaintext that it did not take while a thread of a pool had its request:
 	 * the loop gives it once the connection reads again.
 	 */
-	EVENT_NODE_TYPE_SECURE				= 5
+	EVENT_NODE_TYPE_SECURE				= 5,
+	/**
+	 * @internal
+	 * @brief A connection whose request takes its body by pieces, that another thread started to take or resumed: the
+	 * loop goes on with it.
+	 *
+	 * @since 3.0b-36
+	 */
+	EVENT_NODE_TYPE_BODY				= 6
 
 } EventNodeType;
 

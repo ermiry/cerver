@@ -37,6 +37,7 @@
 #include "cerver/http/parser/head.h"
 #include "cerver/http/parser/multipart.h"
 #include "cerver/http/parser/parser.h"
+#include "cerver/http/requests/body.h"
 #include "cerver/http/requests/content.h"
 #include "cerver/http/requests/method.h"
 #include "cerver/http/requests/request.h"

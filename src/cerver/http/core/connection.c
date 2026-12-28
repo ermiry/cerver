@@ -29,6 +29,7 @@
 #include "cerver/network/socket.h"
 
 #include "cerver/http/core/access.h"
+#include "cerver/http/core/body.h"
 #include "cerver/http/core/connection.h"
 #include "cerver/http/core/handler.h"
 #include "cerver/http/core/external.h"
@@ -39,11 +40,13 @@
 #include "cerver/http/core/secure.h"
 #include "cerver/http/http2/frame.h"
 #include "cerver/http/http2/internal.h"
+#include "cerver/http/parser/body.h"
 #include "cerver/http/parser/parser.h"
 #include "cerver/http/responses/internal.h"
 #include "cerver/http/responses/response.h"
 #include "cerver/http/websockets/internal.h"
 
+#include "cerver/utils/internal.h"
 #include "cerver/utils/log.h"
 
 // how much a buffer of a connection grows each time that it is full
@@ -107,6 +110,18 @@ static void http_connection_secure_start (HttpConnection *connection, struct _Ce
 static bool http_connection_secure_expired (HttpConnection *connection);
 static bool http_connection_secure_aborted (HttpConnection *connection);
 static void http_connection_secure_peer_closed (HttpConnection *connection);
+static bool http_connection_body_is_active (const HttpConnection *connection);
+static bool http_connection_body_is_late (const HttpConnection *connection);
+static bool http_connection_body_takes (const HttpConnection *connection);
+static void http_connection_body_moved (HttpConnection *connection);
+static void http_connection_body_finish (HttpConnection *connection, const CerverHttpBodyEvent event);
+static void http_connection_body_left (HttpConnection *connection, const int error);
+static void http_connection_body_prepare (HttpConnection *connection);
+static void http_connection_body_start (HttpConnection *connection);
+static void http_connection_body_run (HttpConnection *connection);
+static void http_connection_body_expired (HttpConnection *connection);
+static void http_connection_body_late_check (HttpConnection *connection);
+static void http_connection_answered (HttpConnection *connection);
 static bool http_connection_deferred_exchange (
 	HttpConnection *connection, const HttpConnectionDeferred from, const HttpConnectionDeferred to
 );
@@ -488,7 +503,9 @@ static unsigned int http_connection_socket_read_ask (HttpConnection *connection,
 			http_connection_fd (connection), errno
 		);
 
-		http_connection_end (connection);
+		// a request that is handled while its body is read ends when it is completed
+		if (http_connection_body_is_active (connection)) http_connection_body_left (connection, EIO);
+		else http_connection_end (connection);
 	}
 
 	return retval;
@@ -611,6 +628,9 @@ static void http_connection_recycle (HttpConnection *connection) {
 	__atomic_store_n (&connection->output_failed, false, __ATOMIC_SEQ_CST);
 	__atomic_store_n (&connection->output_error, 0, __ATOMIC_SEQ_CST);
 	connection->next = HTTP_CONNECTION_NEXT_NONE;
+
+	// a request that was answered before its body started does not end it
+	__atomic_store_n (&connection->body.flags, 0, __ATOMIC_SEQ_CST);
 
 	connection->drained = 0;
 
@@ -1056,6 +1076,9 @@ static void http_connection_output_count (HttpConnection *connection, const size
 
 	// only its loop adds; the thread that owns its request reads it when one of its writes fails
 	(void) __atomic_add_fetch (&connection->output_sent, bytes, __ATOMIC_SEQ_CST);
+
+	// the time of a request whose body is taken by pieces is the one without anything that moves
+	if (connection->deferred_deadline && connection->receive.body_streaming) http_connection_body_moved (connection);
 
 	// the deadline of the output of a connection that carries streams is the one of what waited when it started
 	if (connection->http2) http2_connection_output_sent (connection->http2, bytes);
@@ -1612,6 +1635,9 @@ static void http_connection_output_fail (HttpConnection *connection, const int e
 
 	http_connection_deadline_clear (connection);
 
+	// but not a body that is still taken: it has its own end
+	if (http_connection_body_is_active (connection)) http_connection_body_moved (connection);
+
 	if (connection->state == HTTP_CONNECTION_STATE_WRITE) {
 		if (http_connection_has_request (connection)) http_connection_response_failed (connection);
 
@@ -2102,10 +2128,10 @@ static void http_connection_unavailable (HttpConnection *connection) {
 
 	http_connection_answer_unavailable (connection);
 
-	// the body of a request that only has its headers is still arriving
+	// the body of a request that only has its headers, or that would take it by pieces, is still arriving
 	http_connection_settle (
 		connection,
-		(connection->job == HTTP_CONNECTION_JOB_DISPATCH) ?
+		((connection->job == HTTP_CONNECTION_JOB_DISPATCH) && !connection->receive.body_streaming) ?
 			HTTP_CONNECTION_NEXT_CLOSE : HTTP_CONNECTION_NEXT_LINGER
 	);
 
@@ -2436,6 +2462,11 @@ u8 http_connection_defer_authentication (HttpConnection *connection) {
 // one, stays if it is earlier
 static void http_connection_deferred_bound (HttpConnection *connection) {
 
+	if (connection->receive.body_streaming && !connection->receive.authentication_deferred) {
+		http_connection_body_moved (connection);
+		return;
+	}
+
 	connection->deferred_deadline = connection->request_deadline;
 
 	if (connection->deferred_deadline) {
@@ -2478,7 +2509,15 @@ void http_connection_deferred (HttpConnection *connection) {
 	// a thread of the application took it from its queue
 	if (is_of_thread) http_connection_external_ended (connection);
 
-	if (is_of_thread && http_connection_is_deferred (connection)) http_connection_deferred_bound (connection);
+	if (is_of_thread && http_connection_is_deferred (connection)) {
+		http_connection_deferred_bound (connection);
+
+		if (connection->state == HTTP_CONNECTION_STATE_DISPATCHED) {
+			http_connection_body_start (connection);
+
+			http_connection_body_run (connection);
+		}
+	}
 
 }
 
@@ -2488,6 +2527,20 @@ static HttpConnectionOutcome http_connection_deferred_outcome (const HttpConnect
 
 	return connection->receive.authentication_deferred ?
 		HTTP_CONNECTION_OUTCOME_AUTHENTICATED : HTTP_CONNECTION_OUTCOME_ANSWERED;
+
+}
+
+// what follows the handler of a request that was completed runs in the thread that completes it; with a body that is
+// taken by pieces the loop can be giving one now, so the loop runs it when the request goes back to it
+static void http_connection_deferred_end (HttpConnection *connection) {
+
+	HttpReceive *receive = &connection->receive;
+
+	// the request of a verdict has not been handled: its loop goes on with it
+	if (!receive->authentication_deferred) {
+		if (receive->body_streaming) connection->body.ends = true;
+		else http_receive_dispatch_end (receive);
+	}
 
 }
 
@@ -2502,7 +2555,7 @@ static bool http_connection_deferred_waits (HttpConnection *connection) {
 	if (!waits) {
 		__atomic_store_n (&connection->deferred, HTTP_CONNECTION_DEFERRED_NONE, __ATOMIC_SEQ_CST);
 
-		if (!connection->receive.authentication_deferred) http_receive_dispatch_end (&connection->receive);
+		http_connection_deferred_end (connection);
 	}
 
 	return waits;
@@ -2550,6 +2603,12 @@ static bool http_connection_deferred_parks (HttpConnection *connection) {
 			http_connection_deferred_bound (connection);
 
 			http_connection_deferred_flush (connection);
+
+			if (connection->state == HTTP_CONNECTION_STATE_DISPATCHED) {
+				http_connection_body_start (connection);
+
+				http_connection_body_run (connection);
+			}
 		}
 
 		else {
@@ -2571,8 +2630,7 @@ static void http_connection_complete_waiting (HttpConnection *connection) {
 
 	EventLoop *loop = connection->loop;
 
-	// the request of a verdict has not been handled: its loop goes on with it
-	if (!connection->receive.authentication_deferred) http_receive_dispatch_end (&connection->receive);
+	http_connection_deferred_end (connection);
 
 	connection->outcome = http_connection_deferred_outcome (connection);
 
@@ -2741,6 +2799,10 @@ bool http_connection_abandon (HttpConnection *connection) {
 		answered = http_connection_output_claim (connection, HTTP_CONNECTION_OUTPUT_LOOP);
 
 		connection->transport->abandon (connection, http_connection_abandoned_status (connection), answered);
+
+		if (http_connection_body_is_active (connection)) {
+			http_connection_body_finish (connection, CERVER_HTTP_BODY_EVENT_CANCELED);
+		}
 	}
 
 	return answered;
@@ -2785,7 +2847,13 @@ static void http_connection_output_expired (HttpConnection *connection) {
 	if (!http_connection_stream_output_rearm (connection)) {
 		if (connection->stream) http2_stream_timeout_send (connection->carrier->http2, connection->stream);
 
+		// one without it can end here
+		const bool taken = http_connection_body_is_active (connection) && !http_connection_body_is_late (connection);
+
 		http_connection_output_fail (connection, EAGAIN);
+
+		// a client that takes nothing of the response of its request is not waited for with its body either
+		if (taken) http_connection_body_expired (connection);
 	}
 
 }
@@ -2825,8 +2893,14 @@ static void http_connection_dispatched_expired (HttpConnection *connection) {
 		http_connection_external_expired (connection);
 	}
 
+	// it ends when the thread that resumes its body gives its node
+	else if (connection->receive.body_streaming && connection->body.ending) {
+		http_connection_deferred_retry (connection);
+	}
+
 	else if (connection->deferred_deadline && (connection->loop->now >= connection->deferred_deadline)) {
-		if (http_connection_deferred_is_leaving (connection)) http_connection_deferred_retry (connection);
+		if (http_connection_body_is_active (connection)) http_connection_body_late_check (connection);
+		else if (http_connection_deferred_is_leaving (connection)) http_connection_deferred_retry (connection);
 		else http_connection_deferred_expired (connection);
 	}
 
@@ -2933,19 +3007,37 @@ static void http_connection_hand (HttpConnection *connection, const HttpConnecti
 
 }
 
+// what follows the response of a request: a client that is still sending a body that is not taken anymore is read for a
+// short time before its connection closes, as the one of a request that was rejected
+static HttpConnectionNext http_connection_answered_next (HttpConnection *connection) {
+
+	HttpConnectionNext next = HTTP_CONNECTION_NEXT_CLOSE;
+
+	if (http_receive_keeps_connection (&connection->receive)) next = HTTP_CONNECTION_NEXT_KEEP;
+
+	// a response that was aborted is cut, so its client does not take it as a whole one
+	else if (
+		connection->receive.body_streaming && !http_connection_body_is_whole (connection)
+		&& !http_connection_is_cut (connection)
+	) {
+		next = HTTP_CONNECTION_NEXT_LINGER;
+	}
+
+	return next;
+
+}
+
 // the loop handled the request: its response is sent, and then the request ends
 static void http_connection_handled (HttpConnection *connection, const bool in_loop) {
 
-	const bool keeps = http_receive_keeps_connection (&connection->receive);
+	const HttpConnectionNext next = http_connection_answered_next (connection);
 
-	if (keeps && in_loop && http_connection_batch_goes_on (connection)) {
+	if ((next == HTTP_CONNECTION_NEXT_KEEP) && in_loop && http_connection_batch_goes_on (connection)) {
 		http_connection_kept_batch (connection);
 	}
 
 	else {
-		http_connection_settle (
-			connection, keeps ? HTTP_CONNECTION_NEXT_KEEP : HTTP_CONNECTION_NEXT_CLOSE
-		);
+		http_connection_settle (connection, next);
 	}
 
 }
@@ -2958,6 +3050,8 @@ static void http_connection_message (HttpConnection *connection) {
 
 	const bool is_short = http_receive_dispatch_is_inline (receive);
 	const bool in_loop = !is_short && http_connection_runs_in_loop (connection);
+
+	if (receive->body_streaming) http_connection_body_prepare (connection);
 
 	if (is_short || in_loop) {
 		http_receive_dispatch (receive);
@@ -3000,6 +3094,7 @@ static void http_connection_pause (HttpConnection *connection) {
 			break;
 
 		case HTTP_RECEIVE_PAUSE_MESSAGE:
+		case HTTP_RECEIVE_PAUSE_STREAM:
 			http_connection_message (connection);
 			break;
 
@@ -3124,6 +3219,524 @@ static void http_connection_parse (
 		);
 
 		http_connection_parse_result (connection, buffer, length, result, n_parsed);
+	}
+
+}
+
+#pragma endregion
+
+#pragma region body
+
+// a request that takes its body by pieces is handled with its headers, and its loop goes on reading while the request
+// is of its handler or of who completes it. Every step here runs in the loop
+
+static bool http_connection_body_is_active (const HttpConnection *connection) {
+
+	return (connection->state == HTTP_CONNECTION_STATE_DISPATCHED) && connection->receive.body_streaming
+		&& connection->body.started && !connection->body.finished;
+
+}
+
+// the request was completed, or its loop gave up on it, before its body ended: its node is about to arrive
+static bool http_connection_body_is_late (const HttpConnection *connection) {
+
+	const unsigned int deferred = __atomic_load_n (&connection->deferred, __ATOMIC_SEQ_CST);
+
+	return !connection->body.reader
+		&& (deferred != HTTP_CONNECTION_DEFERRED_ASKED) && (deferred != HTTP_CONNECTION_DEFERRED_WAITING);
+
+}
+
+// nothing is given while it is paused, or while the node of who resumed it is on its way
+static bool http_connection_body_is_held (const HttpConnection *connection) {
+
+	return __atomic_load_n (&connection->body.flags, __ATOMIC_SEQ_CST)
+		& (HTTP_CONNECTION_BODY_PAUSED | HTTP_CONNECTION_BODY_GIVEN);
+
+}
+
+// the next piece can be given now
+static bool http_connection_body_takes (const HttpConnection *connection) {
+
+	return http_connection_body_is_active (connection)
+		&& !http_connection_body_is_held (connection) && !http_connection_body_is_late (connection);
+
+}
+
+bool http_connection_body_is_whole (const HttpConnection *connection) {
+
+	return __atomic_load_n (&connection->body.whole, __ATOMIC_SEQ_CST);
+
+}
+
+// the authentication of a request runs before its body is prepared, so it is not ready there
+bool http_connection_body_is_ready (const HttpConnection *connection) {
+
+	return __atomic_load_n (&connection->body.flags, __ATOMIC_SEQ_CST) & HTTP_CONNECTION_BODY_PREPARED;
+
+}
+
+// the time of a request is the one that it can go without moving, and the client of a body that is being read also has
+// the idle timeout of any read. A handler that works with what it read has no limit, as any other one, and a thread that
+// has a deferred request has the one of the request
+static u64 http_connection_body_deadline (const HttpConnection *connection) {
+
+	const u64 moved = connection->body.moved;
+	const HttpCerver *http_cerver = connection->receive.http_cerver;
+
+	const bool reads = http_connection_body_is_active (connection) && !http_connection_body_is_held (connection);
+
+	u64 deadline = (reads || http_connection_is_deferred (connection)) ?
+		http_connection_deadline_after (moved, connection->body.timeout) : 0;
+
+	if (reads) {
+		const u64 idle = moved + (
+			http_cerver->idle_timeout ? http_cerver->idle_timeout : CERVER_HTTP_DEFAULT_IDLE_TIMEOUT_MILLISECONDS
+		);
+
+		if (!deadline || (idle < deadline)) deadline = idle;
+	}
+
+	return deadline;
+
+}
+
+// arms the time that is left since the last time that something of the request moved. The one of its output, that waits
+// for its client, does not change
+static void http_connection_body_bound (HttpConnection *connection) {
+
+	const bool waits = http_connection_body_is_active (connection) || !http_connection_output_is_failed (connection);
+
+	// with its output failed and its body ended nothing is left to wait for: it ends when it is completed
+	connection->deferred_deadline = waits ? http_connection_body_deadline (connection) : 0;
+
+	if (connection->output_waits && !http_connection_output_is_failed (connection)) {
+		const u64 output = connection->output_since + connection->output_budget;
+
+		http_connection_deadline_set (connection, output ? output : HTTP_CONNECTION_DEADLINE_FIRST);
+	}
+
+	else if (connection->deferred_deadline) {
+		http_connection_deadline_set (connection, connection->deferred_deadline);
+	}
+
+	else {
+		http_connection_deadline_clear (connection);
+	}
+
+}
+
+// something of the request moved: its time starts again
+static void http_connection_body_moved (HttpConnection *connection) {
+
+	if (connection->state == HTTP_CONNECTION_STATE_DISPATCHED) {
+		connection->body.moved = connection->loop->now;
+
+		http_connection_body_bound (connection);
+	}
+
+}
+
+// who takes the body logs the ids of its request, as its handler
+static void http_connection_body_give (
+	HttpConnection *connection, const CerverHttpBodyEvent event, const char *piece, const size_t length
+) {
+
+	const HttpConnectionBody *body = &connection->body;
+	const HttpRequest *request = connection->receive.request;
+
+	LogContext context;
+	cerver_log_context_start (&context, request->id, request->trace_id);
+
+	body->handler (&connection->receive, event, piece, length, body->data);
+
+	cerver_log_context_end (&context);
+
+}
+
+// the last event of a body, once: who takes it can complete the request in it, that ends when its node arrives
+static void http_connection_body_finish (HttpConnection *connection, const CerverHttpBodyEvent event) {
+
+	HttpConnectionBody *body = &connection->body;
+
+	body->finished = true;
+
+	if (event == CERVER_HTTP_BODY_EVENT_END) __atomic_store_n (&body->whole, true, __ATOMIC_SEQ_CST);
+
+	http_connection_body_moved (connection);
+
+	if (body->handler) http_connection_body_give (connection, event, NULL, 0);
+
+}
+
+static void http_connection_body_piece (HttpConnection *connection, const char *bytes, const size_t length) {
+
+	HttpConnectionBody *body = &connection->body;
+
+	const size_t limit = connection->receive.max_body_size;
+
+	body->received += length;
+
+	if (limit && (body->received > limit)) http_connection_body_finish (connection, CERVER_HTTP_BODY_EVENT_TOO_LARGE);
+	else http_connection_body_give (connection, CERVER_HTTP_BODY_EVENT_PIECE, bytes, length);
+
+}
+
+// the client left before the end of its body: what is written of its response fails from now on, and the request ends
+// when it is completed. One that was completed already has its whole response on its way
+static void http_connection_body_left (HttpConnection *connection, const int error) {
+
+	if (http_connection_body_is_active (connection) && !http_connection_body_is_late (connection)) {
+		if (!http_connection_output_is_failed (connection)) http_connection_output_fail (connection, error);
+
+		http_connection_body_finish (connection, CERVER_HTTP_BODY_EVENT_CLIENT_LEFT);
+	}
+
+}
+
+// the text of a body of HTTP/1.1: its pieces are given while they are taken
+// returns the bytes that were read, the rest is of when it is resumed, or of the next request
+static size_t http_connection_body_parse (HttpConnection *connection, const char *bytes, const size_t length) {
+
+	size_t offset = 0;
+
+	connection->body.starved = false;
+
+	while (!connection->body.starved && http_connection_body_takes (connection)) {
+		size_t consumed = 0;
+		const char *piece = NULL;
+		size_t piece_length = 0;
+
+		const CerverHttpParserResult result = cerver_http_parser_body (
+			&connection->receive.parser, bytes + offset, length - offset, &consumed, &piece, &piece_length
+		);
+
+		offset += consumed;
+
+		switch (result) {
+			case CERVER_HTTP_PARSER_RESULT_BODY:
+				if (piece_length) http_connection_body_piece (connection, piece, piece_length);
+				break;
+
+			case CERVER_HTTP_PARSER_RESULT_MORE:
+				connection->body.starved = true;
+				break;
+
+			case CERVER_HTTP_PARSER_RESULT_COMPLETE:
+				http_connection_body_finish (connection, CERVER_HTTP_BODY_EVENT_END);
+				break;
+
+			default:
+				http_connection_body_finish (connection, CERVER_HTTP_BODY_EVENT_INVALID);
+				break;
+		}
+	}
+
+	connection->secure.parsed += offset;
+
+	return offset;
+
+}
+
+// what follows some bytes of the body: a client whose body is taken is read again, and any other one waits
+static void http_connection_body_go_on (HttpConnection *connection) {
+
+	if (http_connection_body_is_active (connection)) {
+		http_connection_body_moved (connection);
+
+		// the client of a stream is always read, its window is what stops it. Any other one only when its parser asked for
+		// more: a body that was paused can be whole already, and what is read then is of the next request
+		if (
+			http_connection_body_takes (connection)
+			&& connection->body.starved && !http_connection_is_stream (connection)
+		) {
+			(void) http_connection_read_ask (connection, 0);
+		}
+	}
+
+}
+
+// the bytes of a connection of HTTP/1.1, and what is left of them for later. Without memory for that the body can not
+// go on, and what followed one that ended is lost: its connection is not kept
+static void http_connection_body_bytes (HttpConnection *connection, const char *bytes, const size_t length) {
+
+	const size_t parsed = http_connection_body_parse (connection, bytes, length);
+
+	if (http_connection_pending_keep (connection, bytes + parsed, length - parsed)) {
+		if (http_connection_body_is_active (connection)) {
+			http_connection_body_finish (connection, CERVER_HTTP_BODY_EVENT_CANCELED);
+		}
+
+		__atomic_store_n (&connection->body.whole, false, __ATOMIC_SEQ_CST);
+	}
+
+	http_connection_body_go_on (connection);
+
+}
+
+// what the client of a stream sent while its body was not taken, and its end after it
+static void http_connection_body_stream_run (HttpConnection *connection) {
+
+	HttpConnectionBuffer *pending = &connection->pending;
+
+	if (!connection->pending_ended) (void) http_connection_stream_incoming_take (connection);
+
+	if (pending->length) {
+		http_connection_body_piece (connection, pending->data, pending->length);
+
+		http_connection_buffer_clear (pending);
+	}
+
+	if (connection->pending_ended && http_connection_body_takes (connection)) {
+		connection->pending_ended = false;
+
+		http_connection_body_finish (connection, CERVER_HTTP_BODY_EVENT_END);
+	}
+
+	http_connection_body_go_on (connection);
+
+}
+
+static void http_connection_body_run (HttpConnection *connection) {
+
+	if (http_connection_body_takes (connection)) {
+		if (http_connection_is_stream (connection)) {
+			http_connection_body_stream_run (connection);
+		}
+
+		else {
+			http_connection_body_bytes (
+				connection,
+				connection->pending.data ? connection->pending.data : http_connection_no_bytes,
+				connection->pending.length
+			);
+		}
+	}
+
+}
+
+// the body is given from now on: the handler that asked for it returned, or a thread waits for its bytes. Its client
+// can have left, or its loop can finish, before that
+static void http_connection_body_start (HttpConnection *connection) {
+
+	HttpConnectionBody *body = &connection->body;
+
+	// a thread that is not the one of the handler can be asking for it now
+	const bool taken = connection->receive.body_streaming
+		&& (__atomic_load_n (&body->flags, __ATOMIC_SEQ_CST) & HTTP_CONNECTION_BODY_TAKEN);
+
+	if (taken && !body->started) {
+		body->started = true;
+
+		(void) __atomic_fetch_or (&body->flags, HTTP_CONNECTION_BODY_STARTED, __ATOMIC_SEQ_CST);
+
+		if (http_connection_output_is_failed (connection)) {
+			http_connection_body_finish (connection, CERVER_HTTP_BODY_EVENT_CLIENT_LEFT);
+		}
+
+		else if (__atomic_load_n (&connection->loop->finishing, __ATOMIC_SEQ_CST)) {
+			http_connection_body_finish (connection, CERVER_HTTP_BODY_EVENT_CANCELED);
+		}
+
+		else {
+			http_connection_body_moved (connection);
+		}
+	}
+
+}
+
+void http_connection_body_node (EventNode *node) {
+
+	HttpConnection *connection = http_connection_of_body_node (node);
+
+	(void) __atomic_fetch_and (&connection->body.flags, ~(unsigned int) HTTP_CONNECTION_BODY_GIVEN, __ATOMIC_SEQ_CST);
+
+	if (connection->body.ending) {
+		connection->body.ending = false;
+
+		http_connection_answered (connection);
+	}
+
+	else if (connection->state == HTTP_CONNECTION_STATE_DISPATCHED) {
+		http_connection_body_start (connection);
+
+		http_connection_body_run (connection);
+	}
+
+}
+
+// a request that takes its body by pieces is about to be handled
+static void http_connection_body_prepare (HttpConnection *connection) {
+
+	HttpConnectionBody *body = &connection->body;
+
+	const HttpEndpoint *endpoint = connection->receive.endpoint;
+
+	(void) memset (body, 0, sizeof (HttpConnectionBody));
+
+	body->node.type = EVENT_NODE_TYPE_BODY;
+
+	body->timeout = endpoint->resolved.request_timeout ?
+		endpoint->resolved.request_timeout : connection->receive.http_cerver->request_timeout;
+
+	__atomic_store_n (&body->flags, HTTP_CONNECTION_BODY_PREPARED, __ATOMIC_SEQ_CST);
+
+}
+
+// the request ends: a body that did not is canceled, and what follows the handler of a deferred request runs here,
+// where nothing else uses it
+static void http_connection_body_end (HttpConnection *connection) {
+
+	HttpConnectionBody *body = &connection->body;
+
+	// who resumes it in its last event gives nothing: the request ends here
+	__atomic_store_n (&body->flags, 0, __ATOMIC_SEQ_CST);
+
+	if (body->handler && !body->finished) http_connection_body_finish (connection, CERVER_HTTP_BODY_EVENT_CANCELED);
+
+	http_body_reader_delete (body->reader);
+	body->reader = NULL;
+
+	body->handler = NULL;
+	body->data = NULL;
+
+	if (body->ends) {
+		body->ends = false;
+
+		http_receive_dispatch_end (&connection->receive);
+	}
+
+}
+
+// nothing of the body arrived in time: who takes it is told, and has the time of the request again to answer it
+static void http_connection_body_expired (HttpConnection *connection) {
+
+	CERVER_STATS_ADD (connection->receive.http_cerver->n_timeout_requests, 1);
+
+	http_connection_body_finish (connection, CERVER_HTTP_BODY_EVENT_TIMEOUT);
+
+}
+
+// a thread that pauses a body does not change its deadline, that can be the one of a client that is read
+static void http_connection_body_late_check (HttpConnection *connection) {
+
+	const u64 deadline = http_connection_body_deadline (connection);
+
+	// one that was completed is about to end
+	if (http_connection_body_is_late (connection)) http_connection_deferred_retry (connection);
+	else if (deadline && (connection->loop->now >= deadline)) http_connection_body_expired (connection);
+	else http_connection_body_bound (connection);
+
+}
+
+void http_connection_body_cancel (HttpConnection *connection) {
+
+	if (http_connection_body_is_active (connection) && !http_connection_body_is_late (connection)) {
+		http_connection_body_finish (connection, CERVER_HTTP_BODY_EVENT_CANCELED);
+	}
+
+}
+
+u8 http_connection_body_receive (HttpConnection *connection, CerverHttpBodyHandler handler, void *data) {
+
+	u8 retval = 1;
+
+	HttpConnectionBody *body = &connection->body;
+
+	if (!body->handler) {
+		body->data = data;
+		body->handler = handler;
+
+		retval = http_connection_defer (connection);
+
+		if (retval) {
+			body->handler = NULL;
+			body->data = NULL;
+		}
+
+		else {
+			(void) __atomic_fetch_or (&body->flags, HTTP_CONNECTION_BODY_TAKEN, __ATOMIC_SEQ_CST);
+		}
+	}
+
+	return retval;
+
+}
+
+// the first thread that reads the body starts it
+void http_connection_body_ask (HttpConnection *connection) {
+
+	(void) __atomic_fetch_or (
+		&connection->body.flags,
+		HTTP_CONNECTION_BODY_TAKEN | HTTP_CONNECTION_BODY_STARTED | HTTP_CONNECTION_BODY_GIVEN, __ATOMIC_SEQ_CST
+	);
+
+	event_loop_give (connection->loop, &connection->body.node);
+
+}
+
+void http_connection_body_pause (HttpConnection *connection) {
+
+	(void) __atomic_fetch_or (&connection->body.flags, HTTP_CONNECTION_BODY_PAUSED, __ATOMIC_SEQ_CST);
+
+}
+
+// the connection is not used after the exchange, unless this thread is the one that gives its node: the loop waits for
+// it. The request can end before this thread is done with the loop, and a cerver that stops releases its loops when none
+// of their deferred responses is left: it counts as one meanwhile
+void http_connection_body_resume (HttpConnection *connection) {
+
+	EventLoop *loop = connection->loop;
+
+	unsigned int flags = __atomic_load_n (&connection->body.flags, __ATOMIC_SEQ_CST);
+	bool gives = false;
+
+	event_loop_connection_deferred (loop, true);
+
+	bool done = false;
+	while (!done) {
+		gives = (flags & HTTP_CONNECTION_BODY_STARTED) && !(flags & HTTP_CONNECTION_BODY_GIVEN);
+
+		unsigned int resumed = flags & ~(unsigned int) HTTP_CONNECTION_BODY_PAUSED;
+		if (gives) resumed |= HTTP_CONNECTION_BODY_GIVEN;
+
+		// one that is not paused does not change
+		done = !(flags & HTTP_CONNECTION_BODY_PAUSED);
+		if (done) gives = false;
+
+		else {
+			done = __atomic_compare_exchange_n (
+				&connection->body.flags, &flags, resumed, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST
+			);
+		}
+	}
+
+	if (gives) event_loop_give (loop, &connection->body.node);
+
+	event_loop_connection_deferred (loop, false);
+
+}
+
+// the bytes of a client that is read while its request is handled, its end or its error
+static void http_connection_received_body (HttpConnection *connection, const char *bytes, const int received) {
+
+	HttpReceive *receive = &connection->receive;
+
+	if (http_connection_body_is_active (connection)) {
+		receive->diagnostics.n_recvs += 1;
+
+		if (received > 0) {
+			CERVER_STATS_ADD (connection->loop->cerver->stats->total_n_receives_done, 1);
+			CERVER_STATS_ADD (connection->loop->cerver->stats->total_bytes_received, (u64) received);
+
+			receive->received += (size_t) received;
+
+			http_connection_body_bytes (connection, bytes, (size_t) received);
+		}
+
+		else {
+			http_connection_body_left (connection, (received < 0) ? -received : ECONNRESET);
+		}
 	}
 
 }
@@ -3392,6 +4005,11 @@ static void http_connection_received (
 
 		case HTTP_CONNECTION_STATE_MULTIPLEXED:
 			http_connection_received_frames (connection, bytes, received);
+			break;
+
+		// its handler takes its body by pieces; a request that does not asked for no read
+		case HTTP_CONNECTION_STATE_DISPATCHED:
+			http_connection_received_body (connection, bytes, received);
 			break;
 
 		// a connection in another state asked for no read
@@ -3692,6 +4310,15 @@ static void http_connection_resume (HttpConnection *connection) {
 
 	http_receive_resume (&connection->receive);
 
+	// its handler takes the bytes of the body, that stay where they are until it runs
+	if (connection->receive.body_streaming) {
+		http_receive_stream_start (&connection->receive);
+
+		http_connection_message (connection);
+
+		return;
+	}
+
 	// the body of a stream that arrived while it was authorized is in its own buffer, never after its headers
 	if (http_connection_is_stream (connection)) (void) http_connection_stream_incoming_take (connection);
 
@@ -3707,18 +4334,24 @@ static void http_connection_resume (HttpConnection *connection) {
 // of it is sent, and then the request ends and its connection is kept or closed
 static void http_connection_answered (HttpConnection *connection) {
 
-	HttpReceive *receive = &connection->receive;
+	// a thread that resumes the body is about to give its node, that is of this request: it ends after it
+	if (
+		connection->receive.body_streaming
+		&& (__atomic_load_n (&connection->body.flags, __ATOMIC_SEQ_CST) & HTTP_CONNECTION_BODY_GIVEN)
+	) {
+		connection->body.ending = true;
+		return;
+	}
 
 	http_connection_deferred_ended (connection);
 
 	http_connection_set_state (connection, HTTP_CONNECTION_STATE_READ);
 
+	if (connection->receive.body_streaming) http_connection_body_end (connection);
+
 	if (http_connection_output_is_failed (connection)) http_connection_response_failed (connection);
 
-	http_connection_settle (
-		connection,
-		http_receive_keeps_connection (receive) ? HTTP_CONNECTION_NEXT_KEEP : HTTP_CONNECTION_NEXT_CLOSE
-	);
+	http_connection_settle (connection, http_connection_answered_next (connection));
 
 }
 
@@ -4003,7 +4636,12 @@ void http_connection_output_cut (HttpConnection *connection, const bool all) {
 	const bool waits = (multiplexed && http2_connection_output_blocked (connection->http2))
 		|| (http_connection_output_is_pending (connection) && (all || http_connection_socket_is_full (connection)));
 
-	if (responds && waits && !http_connection_output_is_failed (connection)) {
+	// its response left, and only what its client still sends is read: that wait can last more than the drain
+	if (connection->state == HTTP_CONNECTION_STATE_CLOSING) {
+		if (all) http_connection_end (connection);
+	}
+
+	else if (responds && waits && !http_connection_output_is_failed (connection)) {
 		http_connection_output_fail (connection, ETIMEDOUT);
 	}
 
@@ -4431,6 +5069,63 @@ static size_t http_connection_tunnel_data (
 
 }
 
+// the bytes of a body that is taken by pieces are given as they arrive; the ones that are not taken now wait, and the
+// window of the stream does not go back until they are, so they are never more than it
+// returns the bytes that were taken
+static size_t http_connection_stream_body_data (
+	HttpConnection *stream, const char *bytes, const size_t length, const bool ended
+) {
+
+	size_t consumed = 0;
+
+	const size_t window = stream->carrier->receive.http_cerver->http2->settings.initial_window_size;
+
+	stream->receive.received += length;
+
+	if (http_connection_body_takes (stream) && !stream->incoming.length && !stream->pending_ended) {
+		stream->pending_ended = ended;
+
+		if (length) http_connection_body_piece (stream, bytes, length);
+
+		consumed = length;
+
+		http_connection_body_run (stream);
+		http_connection_body_go_on (stream);
+	}
+
+	else if (length && http_connection_buffer_append (
+		&stream->incoming, bytes, length,
+		(window > HTTP_CONNECTION_PENDING_MAX_SIZE) ? window : HTTP_CONNECTION_PENDING_MAX_SIZE
+	)) {
+		http_connection_stream_output_fail (stream, ENOMEM);
+
+		http_connection_body_cancel (stream);
+	}
+
+	else if (ended) {
+		stream->incoming_ended = true;
+	}
+
+	return consumed;
+
+}
+
+void http_connection_stream_body_invalid (HttpConnection *stream) {
+
+	if (http_connection_body_is_active (stream) && !http_connection_body_is_late (stream)) {
+		http_connection_stream_output_fail (stream, EPROTO);
+
+		http_connection_body_finish (stream, CERVER_HTTP_BODY_EVENT_INVALID);
+	}
+
+}
+
+bool http_connection_stream_is_taken (const HttpConnection *stream) {
+
+	return stream->receive.body_streaming;
+
+}
+
 size_t http_connection_stream_data (
 	HttpConnection *stream, const char *bytes, const size_t length, const bool ended
 ) {
@@ -4448,6 +5143,11 @@ size_t http_connection_stream_data (
 		stream->pending_ended = ended;
 
 		http_connection_parse (stream, bytes, length);
+	}
+
+	else if ((stream->state == HTTP_CONNECTION_STATE_DISPATCHED) && stream->receive.body_streaming) {
+		// what follows the last event of a body is dropped: its stream is reset when its request ends
+		consumed = stream->body.finished ? 0 : http_connection_stream_body_data (stream, bytes, length, ended);
 	}
 
 	else if (http_connection_stream_keeps_data (stream)) {
@@ -4505,6 +5205,8 @@ void http_connection_stream_reject (HttpConnection *stream, const CerverHttpPars
 // for who completes it is given up here, as the loop does when it finishes, because nothing visits the streams
 // of a carrier that ended; what is written of its response from now on fails
 static void http_connection_stream_gone (HttpConnection *stream) {
+
+	http_connection_body_left (stream, ECONNRESET);
 
 	(void) http_connection_abandon (stream);
 
@@ -4621,6 +5323,14 @@ static void http_connection_stream_abort_parked (HttpConnection *stream) {
 
 }
 
+void http_connection_carrier_body_cancel (HttpConnection *carrier) {
+
+	http2_connection_streams_each (carrier->http2, http_connection_body_cancel);
+
+	event_loop_settle_add (carrier->loop, carrier);
+
+}
+
 static void http_connection_stream_abandon_deferred (HttpConnection *stream) {
 
 	(void) http_connection_abandon (stream);
@@ -4718,12 +5428,13 @@ static bool http_connection_secure_buffers (EventLoop *loop) {
 }
 
 // the states in which a connection takes the plaintext of its client: with its request in a thread of a pool, or
-// while its response is sent, what its client sends stays in its TLS
-static bool http_connection_secure_state_reads (const HttpConnectionState state) {
+// while its response is sent, what its client sends stays in its TLS, unless its body is taken by pieces
+static bool http_connection_secure_reads (const HttpConnection *connection) {
 
-	return (state == HTTP_CONNECTION_STATE_READ)
-		|| (state == HTTP_CONNECTION_STATE_IDLE)
-		|| (state == HTTP_CONNECTION_STATE_MULTIPLEXED);
+	return (connection->state == HTTP_CONNECTION_STATE_READ)
+		|| (connection->state == HTTP_CONNECTION_STATE_IDLE)
+		|| (connection->state == HTTP_CONNECTION_STATE_MULTIPLEXED)
+		|| (http_connection_body_takes (connection) && !connection->pending.length);
 
 }
 
@@ -4806,6 +5517,19 @@ static void http_connection_secure_fail (HttpConnection *connection) {
 	connection->secure.failed = true;
 	connection->secure.whole = false;
 
+	// a request that is handled while its body is read ends when it is completed: its alert leaves now, or never
+	if (http_connection_body_is_active (connection)) {
+		if (!(connection->handle.operations & EVENT_OPERATION_SEND)) {
+			http_secure_send_now (connection->tls, http_connection_fd (connection));
+		}
+
+		if (!http_connection_output_is_failed (connection)) http_connection_output_fail (connection, EPROTO);
+
+		http_connection_body_left (connection, EPROTO);
+
+		return;
+	}
+
 	// what was queued of a response is never encrypted; a connection that carries streams does no more steps
 	http_connection_output_drop (connection);
 
@@ -4840,6 +5564,14 @@ static bool http_connection_secure_expired (HttpConnection *connection) {
 		http_connection_end (connection);
 	}
 
+	// the request of a body that is taken by pieces is of its handler, or of who completes it: it ends when it is completed
+	else if (
+		connection->secure.failed && connection->receive.body_streaming
+		&& (connection->state == HTTP_CONNECTION_STATE_DISPATCHED)
+	) {
+		expired = false;
+	}
+
 	else if (connection->secure.failed) {
 		if (connection->state == HTTP_CONNECTION_STATE_READ) {
 			http_receive_client_left (&connection->receive, EPROTO);
@@ -4853,7 +5585,7 @@ static bool http_connection_secure_expired (HttpConnection *connection) {
 	else if (
 		connection->secure.peer_closed
 		&& (
-			http_connection_secure_state_reads (connection->state)
+			http_connection_secure_reads (connection)
 			|| (connection->state == HTTP_CONNECTION_STATE_CLOSING)
 		)
 	) {
@@ -5231,7 +5963,12 @@ static void http_connection_secure_peer_closed (HttpConnection *connection) {
 // after its handshake) the answer waits for it, for a short time: its close_notify goes after what is being sent
 static void http_connection_secure_peer_ended (HttpConnection *connection) {
 
-	if (connection->handle.operations & EVENT_OPERATION_SEND) {
+	// the response of a request whose body was cut fails, it is not waited for
+	if (http_connection_body_is_active (connection)) {
+		http_connection_body_left (connection, ECONNRESET);
+	}
+
+	else if (connection->handle.operations & EVENT_OPERATION_SEND) {
 		connection->secure.peer_closed = true;
 
 		http_connection_deadline_clear (connection);
@@ -5369,7 +6106,7 @@ static void http_connection_secure_deliver (HttpConnection *connection) {
 	unsigned int reads = 0;
 
 	// the connection can end in each step: only its loop is asked
-	while ((loop->secure_delivering == connection) && http_connection_secure_state_reads (connection->state)) {
+	while ((loop->secure_delivering == connection) && http_connection_secure_reads (connection)) {
 		if (reads == HTTP_CONNECTION_SECURE_READS) {
 			http_connection_secure_read_more (connection);
 			return;
@@ -5500,7 +6237,7 @@ static void http_connection_secure_received (
 	}
 
 	const bool reads = (connection->state == HTTP_CONNECTION_STATE_HANDSHAKE)
-		|| http_connection_secure_state_reads (connection->state);
+		|| http_connection_secure_reads (connection) || http_connection_body_is_active (connection);
 
 	// a session that failed takes nothing more, and a connection in another state asked for no read
 	if (secure->failed || !reads) return;
@@ -5590,7 +6327,7 @@ void http_connection_secure_node (EventNode *node) {
 
 		// also in a loop that finishes: the node does not decide the end of a connection
 		default:
-			if (!connection->secure.failed && http_connection_secure_state_reads (connection->state)) {
+			if (!connection->secure.failed && http_connection_secure_reads (connection)) {
 				connection->secure.fed = false;
 
 				loop->secure_delivering = connection;

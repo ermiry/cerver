@@ -818,7 +818,10 @@ void http2_stream_consumed (Http2Connection *connection, Http2Stream *stream, co
 
 	// what it consumed waits, and is given back when its connection keeps less. The one of a WebSocket never does:
 	// what it keeps has its window as its limit, and its pongs would not arrive
-	if (!stream->tunnels && http2_connection_window_holds (connection, stream)) {
+	if (
+		!stream->tunnels && !http_connection_stream_is_taken (stream->connection)
+		&& http2_connection_window_holds (connection, stream)
+	) {
 		if (!stream->held) {
 			stream->held = true;
 			connection->n_held += 1;
@@ -1188,6 +1191,8 @@ static Http2Error http2_connection_trailers (
 
 	// the frames of a WebSocket have no trailers
 	if (!connection->block.end_stream || !valid || !whole || stream->tunnels) {
+		http_connection_stream_body_invalid (stream->connection);
+
 		return http2_connection_stream_error (connection, stream, HTTP2_ERROR_PROTOCOL_ERROR);
 	}
 
@@ -1454,6 +1459,8 @@ static Http2Error http2_connection_on_data (
 
 	// a body with more or less bytes than its request said is malformed (RFC 9113 section 8.1.1)
 	if (stream->body_known && ((length > stream->body_left) || (ended && (length < stream->body_left)))) {
+		http_connection_stream_body_invalid (stream->connection);
+
 		return http2_connection_stream_error (connection, stream, HTTP2_ERROR_PROTOCOL_ERROR);
 	}
 

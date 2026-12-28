@@ -1031,6 +1031,10 @@ static void event_loop_node_handle (EventNode *node) {
 			http_connection_secure_node (node);
 			break;
 
+		case EVENT_NODE_TYPE_BODY:
+			http_connection_body_node (node);
+			break;
+
 		default: break;
 	}
 
@@ -1555,6 +1559,22 @@ static void event_loop_stop_connections (EventLoop *loop) {
 
 }
 
+// a loop that finishes was given the time of the drain for the bodies that its requests take by pieces: the ones that
+// did not end are canceled, so the threads that wait for their bytes return and their requests end
+static void event_loop_cancel_bodies (EventLoop *loop) {
+
+	HttpConnection *connection = loop->active;
+	while (connection) {
+		HttpConnection *next = connection->active_next;
+
+		if (connection->state == HTTP_CONNECTION_STATE_MULTIPLEXED) http_connection_carrier_body_cancel (connection);
+		else http_connection_body_cancel (connection);
+
+		connection = next;
+	}
+
+}
+
 // a loop that finishes was given the time of the drain for its deferred requests: the ones that still wait for
 // who completes them are taken back and answered, so their connections end and the loop can end
 static void event_loop_abandon_deferred (EventLoop *loop) {
@@ -1627,6 +1647,8 @@ static void event_loop_stop_check (EventLoop *loop) {
 		event_loop_sources_stop (loop);
 
 		if (event_loop_parked (loop)) event_loop_unpark_closed (loop);
+
+		event_loop_cancel_bodies (loop);
 
 		if (event_loop_deferred (loop)) event_loop_abandon_deferred (loop);
 	}
