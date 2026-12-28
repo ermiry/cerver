@@ -6,6 +6,9 @@ if [ -n "$RUNNER" ]; then
 	export TEST_TIME_SCALE=${TEST_TIME_SCALE:-4}
 fi
 
+# without it, a test that has an error of UBSan prints it and passes
+export UBSAN_OPTIONS=${UBSAN_OPTIONS:-print_stacktrace=1:halt_on_error=1}
+
 run () {
 	$RUNNER "$@" || { echo "$1 failed"; exit 1; }
 }
@@ -15,6 +18,8 @@ run_models () {
 
 	CERVER_TEST_HANDLER=events run "$@"
 }
+
+run ./test/bin/sanitizer
 
 run ./test/bin/types
 
