@@ -40,6 +40,7 @@
 #include "cerver/handler/handler.h"
 #include "cerver/network/network.h"
 #include "cerver/network/udp.h"
+#include "cerver/packets/internal.h"
 #include "cerver/packets/packets.h"
 
 #include "cerver/game/game.h"
@@ -62,6 +63,9 @@ static const char CERVER_STOP_PIPE_BYTE = 1;
 static const i64 CERVER_STOP_MICROSECONDS_PER_SECOND = 1000000;
 static const i64 CERVER_STOP_NANOSECONDS_PER_MICROSECOND = 1000;
 static const i64 CERVER_STOP_NANOSECONDS_PER_SECOND = 1000000000;
+
+// the seconds that the clients have to take the packet of the teardown
+static const time_t CERVER_TEARDOWN_NOTICE_TIMEOUT = 1;
 
 void cerver_stop_pipe_create (Cerver *cerver) {
 
@@ -253,16 +257,18 @@ typedef struct CerverTeardownNotice {
 	Client *client;
 	const Packet *packet;
 
+	// one for all the clients, the ones that do not read can not hold the teardown
+	struct timespec deadline;
+
 } CerverTeardownNotice;
 
 static void cerver_notify_teardown_connection (void *connection_ptr, void *notice_ptr) {
 
 	const CerverTeardownNotice *notice = (const CerverTeardownNotice *) notice_ptr;
 
-	size_t sent = 0;
-	(void) packet_send_to (
-		notice->packet, &sent, false,
-		notice->cerver, notice->client, (Connection *) connection_ptr, NULL
+	(void) packet_send_to_until (
+		notice->packet, &notice->deadline,
+		notice->cerver, notice->client, (Connection *) connection_ptr
 	);
 
 }
@@ -296,7 +302,8 @@ static void cerver_notify_teardown (Cerver *cerver) {
 	) {
 		Packet *packet = packet_generate_request (PACKET_TYPE_CERVER, CERVER_PACKET_TYPE_TEARDOWN, NULL, 0);
 		if (packet) {
-			CerverTeardownNotice notice = { cerver, NULL, packet };
+			CerverTeardownNotice notice = { cerver, NULL, packet, { 0, 0 } };
+			socket_deadline_create (&notice.deadline, CERVER_TEARDOWN_NOTICE_TIMEOUT);
 
 			(void) pthread_mutex_lock (cerver->clients->mutex);
 

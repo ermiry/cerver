@@ -73,6 +73,9 @@ CERVER_PRIVATE void cerver_sleep_microseconds (Cerver *cerver, i64 microseconds)
  *
  * It triggers CERVER_EVENT_TEARDOWN first, and waits for the threads of the events before the cerver is released.
  *
+ * The clients get a CERVER_PACKET_TYPE_TEARDOWN before the drain. All of them have one second to take it: one that does
+ * not read, or that has another packet in progress for longer, can end without it.
+ *
  * The handlers of the admins end before anything is released: they are waited for up to #CERVER_DRAIN_GRACE_TIMEOUT
  * seconds after the timeout of the poll of the admins. When one of them does not end, or the connections were not
  * drained, the memory of the cerver is not released. It is so when one of those handlers calls it: it stops the cerver
