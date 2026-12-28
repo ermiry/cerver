@@ -3,6 +3,26 @@
 The changes of each version that can break code, binaries or peers built with the version before it, the newest first.
 Unlike `CHANGELOG.md`, which only has the current version, every entry stays here.
 
+## 2.1 (from 2.1b-43)
+
+An application does not need to be built again: no function of the API changes, and the new fields of `Connection` are in
+places that were empty.
+
+- **`client_connection_stop ()` and `client_connection_close ()` do not close the socket of a connection that has its update
+  thread.** They shut it down, and that thread closes it when it leaves its receive or its handler, so `sock_fd` can still
+  have a number for a moment after the call. The other end sees the end of the connection at once, like before.
+- **`client_connect ()` waits up to 5 seconds for the update thread of a connection that was stopped,** and returns 1 when a
+  handler still runs in it. In a handler of that same thread it does not wait: the thread goes on with the new socket when
+  the handler returns.
+- **A connection that is stopped is never deleted by its update thread:** it is still the one of its client, that ends it
+  with `client_connection_end ()` or with its teardown.
+- **A strong `ETag` that the application sets is sent as a weak one, `W/"abc"`, when cerver compresses the body.**
+  `If-None-Match` still matches with any of the two. `If-Match` and `If-Range` do not match with a weak one. A 304 for a
+  client that accepts gzip has the weak one too, also when the compressed body would not be smaller and the 200 is sent
+  without compression.
+- **A response with its own `Vary` gets another `Vary` line with what it does not say:** `Accept-Encoding` in an endpoint with
+  compression, and `Origin` in one with CORS. Nothing is added when one of its lines already has the name, or `*`.
+
 ## 2.1b-43 (from 2.1b-42)
 
 An application does not need to be built again: no function of the API changes, and the new fields of `Handler` are in places
