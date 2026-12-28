@@ -1,6 +1,7 @@
 #include <limits.h>
 #include <math.h>
 #include <stdbool.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -20,6 +21,12 @@
 #define TEST_COMPILED_LEN	2048
 #define TEST_LONG_VALUE_LEN	700
 #define TEST_FORMAT_LEN		(HTTP_RESPONSE_HEADER_FORMAT_SIZE + 16)
+
+// the codes of the status lines that are compiled: more than the ones that a status has
+#define TEST_STATUS_LAST			1023
+
+#define TEST_CONTENT_LENGTH_SMALL	4096
+#define TEST_CONTENT_LENGTH_BASE	10
 
 // the values of the json bodies of every length up to this one
 #define TEST_JSON_LONG_VALUE_SIZE	1024
@@ -530,6 +537,67 @@ static void test_http_response_header_by_name (void) {
 	test_check_unsigned_eq (http_response_header_remove_with_name (response, "X-Other"), 0, NULL);
 
 	responses_check_compiled (response, "200 OK", "X-Trace: three\r\n");
+
+	http_response_delete (response);
+
+}
+
+// the status line of every code is its number in decimal and its phrase, also the ones without a phrase
+// of their own and the ones with fewer or more digits than a status has
+static void test_http_response_status_lines (void) {
+
+	HttpResponse *response = test_http_response_new ();
+
+	char status[TEST_HEADER_LEN] = { 0 };
+	for (unsigned int code = 0; code <= TEST_STATUS_LAST; code++) {
+		response->status = (CerverHttpStatus) code;
+
+		(void) snprintf (
+			status, TEST_HEADER_LEN, "%u %s",
+			code, cerver_http_status_to_string ((CerverHttpStatus) code)
+		);
+
+		responses_check_compiled (response, status, "");
+	}
+
+	http_response_delete (response);
+
+}
+
+// the value of a Content-Length is its length in decimal
+static void responses_check_content_length (HttpResponse *response, const size_t length) {
+
+	char value[TEST_HEADER_LEN] = { 0 };
+	(void) snprintf (value, TEST_HEADER_LEN, "%zu", length);
+
+	test_check_unsigned_eq (http_response_add_content_length_header (response, length), 0, NULL);
+	test_check_unsigned_eq (http_response_header_count (response, HTTP_HEADER_CONTENT_LENGTH), 1, NULL);
+	responses_check_value (response, HTTP_HEADER_CONTENT_LENGTH, 0, value);
+
+}
+
+// every small length, and the ones around each number of digits up to the largest that a size has
+static void test_http_response_content_lengths (void) {
+
+	HttpResponse *response = test_http_response_new ();
+
+	for (size_t length = 0; length <= TEST_CONTENT_LENGTH_SMALL; length++) {
+		responses_check_content_length (response, length);
+	}
+
+	size_t power = TEST_CONTENT_LENGTH_BASE;
+	bool more = true;
+	while (more) {
+		responses_check_content_length (response, power - 1);
+		responses_check_content_length (response, power);
+		responses_check_content_length (response, power + 1);
+
+		more = power <= (SIZE_MAX / TEST_CONTENT_LENGTH_BASE);
+		if (more) power *= TEST_CONTENT_LENGTH_BASE;
+	}
+
+	responses_check_content_length (response, SIZE_MAX - 1);
+	responses_check_content_length (response, SIZE_MAX);
 
 	http_response_delete (response);
 
@@ -1243,6 +1311,8 @@ void http_tests_responses (void) {
 	// list
 	test_http_response_header_add ();
 	test_http_response_header_set ();
+	test_http_response_status_lines ();
+	test_http_response_content_lengths ();
 	test_http_response_header_by_name ();
 	test_http_response_header_invalid ();
 	test_http_response_custom_header_long ();
