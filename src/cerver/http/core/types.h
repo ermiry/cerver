@@ -279,6 +279,12 @@ struct _HttpCerver {
 	size_t compression_min_size;
 	/** @brief The level of the compression. */
 	int compression_level;
+	/**
+	 * @brief The responses that are compressed can use Zstandard, see cerver_http_set_compression_zstd ().
+	 *
+	 * @since 3.0b-37
+	 */
+	bool compression_zstd;
 
 	/** @brief The most bytes that a range without an end of a video sends. */
 	size_t video_chunk_size;

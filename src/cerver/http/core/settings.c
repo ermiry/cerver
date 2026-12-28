@@ -110,6 +110,14 @@ void cerver_http_set_video_chunk_size (
 
 }
 
+void cerver_http_set_compression_zstd (
+	HttpCerver *http_cerver, const bool zstd
+) {
+
+	if (http_cerver) http_cerver->compression_zstd = zstd;
+
+}
+
 void cerver_http_set_compression_level (
 	HttpCerver *http_cerver, const int level
 ) {

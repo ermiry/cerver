@@ -418,6 +418,22 @@ CERVER_EXPORT u8 cerver_http_endpoint_set_compression_level (
 );
 
 /**
+ * @brief Sets whether the responses of an endpoint that are compressed can use Zstandard.
+ *
+ * A request chooses with the qualities of its Accept-Encoding, and between equal ones Zstandard is used; a request that
+ * only accepts gzip has gzip. Zstandard has one level, the one of cerver_http_endpoint_set_compression_level () is of
+ * gzip.
+ *
+ * @param[in,out] endpoint the endpoint
+ * @param[in] zstd true to use it, the default is the one of the cerver (cerver_http_set_compression_zstd ())
+ * @note It only applies to an endpoint whose responses are compressed (cerver_http_endpoint_set_compression ()).
+ * @since 3.0b-37
+ */
+CERVER_EXPORT void cerver_http_endpoint_set_compression_zstd (
+	CerverHttpEndpoint *endpoint, const bool zstd
+);
+
+/**
  * @brief Sets the pool of threads that handles the requests of an endpoint (http/core/pool.h), with
  * CERVER_HANDLER_TYPE_EVENTS: its handler, its middlewares and its custom authentication run in the threads of
  * that pool.
@@ -1057,6 +1073,18 @@ CERVER_EXPORT void cerver_http_group_set_compression_min_size (
  */
 CERVER_EXPORT u8 cerver_http_group_set_compression_level (
 	CerverHttpGroup *group, const int level
+);
+
+/**
+ * @brief Sets whether the compressed responses of the endpoints of a group can use Zstandard, like
+ * cerver_http_endpoint_set_compression_zstd (); the endpoints of the group inherit it.
+ *
+ * @param[in,out] group the group
+ * @param[in] zstd true to use it
+ * @since 3.0b-37
+ */
+CERVER_EXPORT void cerver_http_group_set_compression_zstd (
+	CerverHttpGroup *group, const bool zstd
 );
 
 /**

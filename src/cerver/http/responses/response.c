@@ -31,6 +31,7 @@
 #include "cerver/http/core/handler.h"
 #include "cerver/http/core/http.h"
 #include "cerver/http/core/internal.h"
+#include "cerver/http/core/public.h"
 #include "cerver/http/core/recycle.h"
 #include "cerver/http/core/settings.h"
 #include "cerver/http/core/utils.h"
@@ -1404,7 +1405,8 @@ typedef struct HttpResponseMessage {
 	size_t etag_length;
 	bool etag_in_header;
 
-	bool compress;
+	// the format that compresses the body, a CerverHttpPrecompressed, 0 for none
+	u32 compression;
 	bool compressed;
 
 	HttpHeaders extra;
@@ -1906,13 +1908,10 @@ static bool http_response_is_compressible (
 	const HttpReceive *http_receive, const HttpResponseMessage *message
 ) {
 
-	const String *accept_encoding = http_receive->request->headers[HTTP_HEADER_ACCEPT_ENCODING];
-
 	const char *content_type = NULL;
 	size_t content_type_length = 0;
 
-	return accept_encoding
-		&& cerver_http_compression_accepts_gzip (accept_encoding->str, accept_encoding->len)
+	return http_receive->request->headers[HTTP_HEADER_ACCEPT_ENCODING]
 		&& !http_response_message_has (message, HTTP_HEADER_CONTENT_ENCODING)
 		&& http_response_message_find_type (
 			message, HTTP_HEADER_CONTENT_TYPE, &content_type, &content_type_length
@@ -1942,6 +1941,37 @@ static int http_response_compression_level (const HttpReceive *http_receive) {
 
 }
 
+static bool http_response_compression_uses_zstd (const HttpReceive *http_receive) {
+
+	const HttpEndpoint *endpoint = http_receive->endpoint;
+
+	return (endpoint && (endpoint->resolved.set & HTTP_ROUTE_SETTING_COMPRESSION_ZSTD)) ?
+		endpoint->resolved.compression_zstd : http_receive->http_cerver->compression_zstd;
+
+}
+
+// the format that the request prefers, 0 when it accepts none
+static u32 http_response_compression_format (const HttpReceive *http_receive) {
+
+	const String *accept_encoding = http_receive->request->headers[HTTP_HEADER_ACCEPT_ENCODING];
+
+	u32 accepted[HTTP_COMPRESSION_N_FORMATS] = { 0 };
+
+	if (http_response_compression_uses_zstd (http_receive)) {
+		(void) cerver_http_compression_formats_accepted (
+			accept_encoding->str, accept_encoding->len,
+			CERVER_HTTP_PRECOMPRESSED_ZSTD | CERVER_HTTP_PRECOMPRESSED_GZIP, accepted
+		);
+	}
+
+	else if (cerver_http_compression_accepts_gzip (accept_encoding->str, accept_encoding->len)) {
+		accepted[0] = CERVER_HTTP_PRECOMPRESSED_GZIP;
+	}
+
+	return accepted[0];
+
+}
+
 static bool http_response_should_compress (
 	const HttpReceive *http_receive, const HttpResponseMessage *message
 ) {
@@ -1956,6 +1986,17 @@ static bool http_response_should_compress (
 		&& (status != HTTP_STATUS_PARTIAL_CONTENT)
 		&& (status != HTTP_STATUS_NOT_MODIFIED)
 		&& http_response_is_compressible (http_receive, message);
+
+}
+
+static const char *http_response_compression_etag_suffix (const u32 format) {
+
+	const char *suffix = "";
+
+	if (format == CERVER_HTTP_PRECOMPRESSED_ZSTD) suffix = HTTP_ETAG_ZSTD_SUFFIX;
+	else if (format) suffix = HTTP_ETAG_COMPRESSED_SUFFIX;
+
+	return suffix;
 
 }
 
@@ -1975,8 +2016,9 @@ static void http_response_message_etag (HttpResponseMessage *message) {
 	}
 
 	else {
-		message->etag_length = cerver_http_etag_from_data (
-			message->body, message->body_length, message->compress, message->etag
+		message->etag_length = cerver_http_etag_from_data_encoded (
+			message->body, message->body_length,
+			http_response_compression_etag_suffix (message->compression), message->etag
 		);
 	}
 
@@ -2005,12 +2047,19 @@ static void http_response_message_compress (
 
 	void *compressed = NULL;
 	size_t compressed_length = 0;
-	if (
+
+	const bool done = (message->compression == CERVER_HTTP_PRECOMPRESSED_ZSTD) ?
+		cerver_http_compression_zstd (
+			arena, message->body, message->body_length, &compressed, &compressed_length
+		) :
 		cerver_http_compression_gzip (
 			arena, message->body, message->body_length,
 			http_response_compression_level (http_receive),
 			&compressed, &compressed_length
-		)
+		);
+
+	if (
+		done
 		&& (compressed_length < message->body_length)
 		// the header without the length of the plain body is the one that is sent
 		&& !http_response_message_filter (arena, message, HTTP_RESPONSE_FILTER_COMPRESSED)
@@ -2031,9 +2080,12 @@ static void http_response_extra_compression (HttpResponseMessage *message) {
 		&message->extra, HTTP_HEADER_CONTENT_LENGTH, length, length_length
 	);
 
+	// the two names have the same length
 	http_response_extra_add_header (
 		&message->extra, HTTP_HEADER_CONTENT_ENCODING,
-		HTTP_COMPRESSION_ENCODING, sizeof (HTTP_COMPRESSION_ENCODING) - 1
+		(message->compression == CERVER_HTTP_PRECOMPRESSED_ZSTD) ?
+			HTTP_COMPRESSION_ZSTD_ENCODING : HTTP_COMPRESSION_ENCODING,
+		sizeof (HTTP_COMPRESSION_ENCODING) - 1
 	);
 
 }
@@ -2605,8 +2657,9 @@ static bool http_response_message_transform (
 
 	const HttpEndpoint *endpoint = http_receive->endpoint;
 
-	message->compress = endpoint->resolved.compression
-		&& http_response_should_compress (http_receive, message);
+	if (endpoint->resolved.compression && http_response_should_compress (http_receive, message)) {
+		message->compression = http_response_compression_format (http_receive);
+	}
 
 	if (endpoint->resolved.etag && message->body && http_response_message_uses_etag (http_receive, message)) {
 		http_response_message_etag (message);
@@ -2620,7 +2673,7 @@ static bool http_response_message_transform (
 		}
 	}
 
-	if (!answered && message->compress) {
+	if (!answered && message->compression) {
 		http_response_message_compress (http_receive, message);
 
 		// a body that was not compressed has the entity tag of its plain bytes
@@ -2711,7 +2764,7 @@ static void http_response_message_init (
 	message->etag_length = 0;
 	message->etag_in_header = false;
 
-	message->compress = false;
+	message->compression = 0;
 	message->compressed = false;
 
 	http_headers_init (&message->extra);

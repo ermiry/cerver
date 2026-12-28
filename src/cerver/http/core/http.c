@@ -241,6 +241,7 @@ HttpCerver *cerver_http_new (void) {
 
 		http_cerver->compression_min_size = HTTP_COMPRESSION_DEFAULT_MIN_SIZE;
 		http_cerver->compression_level = HTTP_COMPRESSION_DEFAULT_LEVEL;
+		http_cerver->compression_zstd = false;
 
 		http_cerver->video_chunk_size = CERVER_HTTP_DEFAULT_VIDEO_CHUNK_SIZE;
 
