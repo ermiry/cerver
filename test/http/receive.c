@@ -199,6 +199,11 @@ static TestReceiveResult result;
 // the number of requests that were fed, printed at the end
 static size_t n_fed_requests = 0;
 
+// the files of the uploads that were open after a piece, only when a test asks for them
+static bool descriptors_observed = false;
+static unsigned int descriptors_open = 0;
+static unsigned int descriptors_inherited = 0;
+
 // the case that is running, printed when a check fails
 static const char *current_case = NULL;
 static const char *current_mode = NULL;
@@ -904,6 +909,12 @@ static void test_receive_feed (
 		const size_t end = (i < n_cuts) ? cuts[i] : request_len;
 		if (end > start) test_receive_feed_piece (http_receive, request + start, end - start);
 		start = end;
+
+		if (descriptors_observed) {
+			unsigned int inherited = 0;
+			descriptors_open += test_descriptors (TEST_RECEIVE_UPLOADS_PATH, &inherited);
+			descriptors_inherited += inherited;
+		}
 	}
 
 	result.status = http_receive->receive_status;
@@ -4257,6 +4268,28 @@ static void test_receive_uploads_modes (Cerver *cerver) {
 
 }
 
+// the file of a request is open while the rest of its body does not come
+static void test_receive_uploads_descriptors (Cerver *cerver) {
+
+	const char *file = strstr (multipart_request, multipart_first_file);
+	test_check_ptr (file);
+
+	descriptors_open = 0;
+	descriptors_inherited = 0;
+	descriptors_observed = true;
+
+	current_case = "the descriptors of the uploads";
+	test_receive_feed_split (cerver, multipart_request, strlen (multipart_request), (size_t) (file - multipart_request) + 1);
+
+	descriptors_observed = false;
+
+	test_receive_expect (test_receive_status_is ("200"));
+	test_receive_expect (observed.n_files == 2);
+	test_receive_expect (descriptors_open == 1);
+	test_receive_expect (!descriptors_inherited);
+
+}
+
 static void test_receive_check_moved (const unsigned int number, const char *expected) {
 
 	char path[TEST_RECEIVE_PATH_SIZE] = { 0 };
@@ -5378,6 +5411,7 @@ void http_tests_receive (void) {
 	test_receive_form_content_types (cerver);
 	test_receive_render_status (cerver);
 	test_receive_uploads_modes (cerver);
+	test_receive_uploads_descriptors (cerver);
 	test_receive_moved_files (cerver);
 	test_receive_empty_multi_part (cerver);
 	test_receive_parts_without_name (cerver);
