@@ -5,6 +5,7 @@
 #include <time.h>
 
 #include <arpa/inet.h>
+#include <dlfcn.h>
 #include <fcntl.h>
 #include <netinet/in.h>
 #include <pthread.h>
@@ -1781,8 +1782,8 @@ static void test_lifecycle_reconnect (void) {
 }
 
 #define LIFECYCLE_STOP_ROUNDS				(1 << 4)
-#define LIFECYCLE_STOP_LATE_ROUNDS			(1 << 7)
-#define LIFECYCLE_STOP_SPIN_SECONDS			0.1
+#define LIFECYCLE_STOP_LATE_ROUNDS			(1 << 4)
+#define LIFECYCLE_STOP_LATE_LOOKS			50
 #define LIFECYCLE_STOP_NANOSECONDS			100000000L
 #define LIFECYCLE_STOP_MAX_SECONDS			8
 #define LIFECYCLE_START_THREADS			2
@@ -1863,8 +1864,7 @@ static void lifecycle_stop_handler (void *packet_ptr) {
 		const double start = lifecycle_now ();
 		const double seconds = LIFECYCLE_WAIT_SECONDS * test_time_scale ();
 		while (__atomic_load_n (&packet->connection->active, __ATOMIC_ACQUIRE) && ((lifecycle_now () - start) < seconds)) {
-			// valgrind runs one thread at a time: the one that stops the connection could never run
-			if ((lifecycle_now () - start) > LIFECYCLE_STOP_SPIN_SECONDS) (void) nanosleep (&interval, NULL);
+			(void) nanosleep (&interval, NULL);
 		}
 
 		test_check_false (__atomic_load_n (&packet->connection->active, __ATOMIC_ACQUIRE));
@@ -2126,6 +2126,48 @@ static void test_lifecycle_stop_busy (void) {
 
 }
 
+typedef int (*LifecycleLock) (pthread_mutex_t *mutex);
+
+// the connection that this thread stops, until it is about to shut its socket down
+static __thread const Connection *lifecycle_stop_late = NULL;
+
+// the connection is not active and its socket is still open: its handler has the time to connect it again, that it
+// only does when the library lets it go on before the shutdown
+static void lifecycle_stop_late_wait (const pthread_mutex_t *mutex) {
+
+	const Connection *connection = lifecycle_stop_late;
+
+	if (
+		connection && (mutex == &connection->socket->close_mutex)
+		&& !__atomic_load_n (&connection->active, __ATOMIC_ACQUIRE)
+	) {
+		lifecycle_stop_late = NULL;
+
+		const struct timespec interval = { 0, LIFECYCLE_POLL_NANOSECONDS };
+		const unsigned int looks = LIFECYCLE_STOP_LATE_LOOKS * (unsigned int) test_time_scale ();
+		for (unsigned int i = 0; (i < looks) && !__atomic_load_n (&lifecycle_stop_gate, __ATOMIC_SEQ_CST); i++) {
+			(void) nanosleep (&interval, NULL);
+		}
+	}
+
+}
+
+int pthread_mutex_lock (pthread_mutex_t *mutex) {
+
+	static LifecycleLock next = NULL;
+	LifecycleLock found = __atomic_load_n (&next, __ATOMIC_ACQUIRE);
+	if (!found) {
+		void *symbol = dlsym (RTLD_NEXT, "pthread_mutex_lock");
+		(void) memcpy (&found, &symbol, sizeof (LifecycleLock));
+		__atomic_store_n (&next, found, __ATOMIC_RELEASE);
+	}
+
+	lifecycle_stop_late_wait (mutex);
+
+	return found (mutex);
+
+}
+
 static void lifecycle_stop_pause (void) {
 
 	const struct timespec interval = { 0, LIFECYCLE_STOP_NANOSECONDS };
@@ -2143,7 +2185,9 @@ static void test_lifecycle_stop_late (void) {
 		Client *client = lifecycle_client_create ();
 		Connection *connection = lifecycle_stop_connect (client, server, LIFECYCLE_STOP_LATE, 0);
 
+		lifecycle_stop_late = connection;
 		test_check_int_eq (client_connection_stop (client, connection), 0, NULL);
+		test_check (!lifecycle_stop_late, "the stop did not wait for the handler");
 		(void) test_wait_counter (&lifecycle_stop_gate, 1, TEST_WAIT_SECONDS * test_time_scale ());
 		lifecycle_stop_works (client, connection);
 
