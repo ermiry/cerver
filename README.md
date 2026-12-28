@@ -6,7 +6,7 @@
 
 **Cerver** is a framework, created by Ermiry, to build fast and reliable servers in C, also usable from C++. It is a single shared library, `libcerver.so`, with everything that a server needs out of the box: sockets and connections, the packets of its own protocol, handlers and threads, authentication and sessions, a load balancer, file transfers, game lobbies, an HTTP server and the collections and utilities that all of them are built with.
 
-This is the 2.1 line, the experimental one: the HTTP server of the 2.0 with an event loop, real keep alive, named pools, WebSocket and TLS. It can break its API for a better design, and every break is in [incompatibilities.md](./incompatibilities.md). It depends on pthreads and OpenSSL, and optionally on zlib for the compression of the HTTP responses and of the WebSocket messages.
+This is the 2.1 line: the HTTP server of the 2.0 with HTTP/2, WebSocket, TLS, named pools and an optional event loop with real keep alive. The changes from the 2.0 are in [incompatibilities.md](./incompatibilities.md), and the steps to update in the [migration](https://github.com/ermiry/cerver/wiki/Migration) of the wiki. It depends on pthreads and OpenSSL 3, and optionally on zlib for the compression of the HTTP responses and of the WebSocket messages, and on libcurl for the remote authentication.
 
 ## Goal
 
@@ -40,7 +40,7 @@ Cerver started in 2018 as the multiplayer server of a game. Linux exposes a sock
 ### HTTP
 
 - **An HTTP/1.1 server** in a `CERVER_TYPE_WEB` cerver, with keep alive, pipelining and limits for the headers and the body, parsed with llhttp in its strict mode
-- **Two models**: `CERVER_HANDLER_TYPE_THREADS`, a thread for each connection that is read, or `CERVER_HANDLER_TYPE_EVENTS`, event loops with epoll that read and parse every connection without waiting and give the requests to the pools, with the connections that are kept waiting in their loop and a wait or a 503 when the pools are full
+- **Two models**: `CERVER_HANDLER_TYPE_THREADS`, a thread for each connection that is read, or `CERVER_HANDLER_TYPE_EVENTS`, event loops with epoll that read and parse every connection without waiting and give the requests to the pools, with the connections that are kept waiting in their loop and a wait or a 503 when the pools are full. The event loop is optional and a cerver only uses it when it asks for it: it passed every test of the project, but it has not run for days with real applications yet
 - **Named pools** for the endpoints that must not wait for the others, with health and ready routes
 - **WebSocket** (RFC 6455) with permessage-deflate (RFC 7692), in endpoints and groups, with subprotocols, the origins, ping and pong, rooms, broadcasts, a bounded output queue with backpressure in each connection, and a client with reconnection and `wss://`; with the event loop a connection lives in its loop and its methods run in the pool of its endpoint (or in its loop, for short methods)
 - **TLS for HTTP** with the threads model and with the event loop, whose handshakes never take a thread: the name that the client asked for, the certificate of the client in each request, endpoints and groups that require it, the authentication by certificate, a port that only redirects to https, and `Strict-Transport-Security` (`examples/web/https.c` has the three kinds of ports)
@@ -62,10 +62,11 @@ Zero warnings with gcc, g++ and clang, unit and integration tests in IPv4 and IP
 
 | Line | Branch | What it is |
 |---|---|---|
-| **1.x** | `master` (releases), `core` (development), `beta` | The core of cerver, without HTTP |
-| **2.0** | `http` (development), `http-beta` | Everything in the core, plus the HTTP server. It reaches `master` with the release 2.0 |
-| **2.1** | `nightly` (development), `nightly-beta` | Experimental: an event loop, real keep alive, named pools, WebSocket and TLS over threads and in the loop; then the asynchronous authentication and HTTP/2 (its [roadmap](./roadmap.md)) |
-| **3.0** | `labs` (development), `labs-beta` | The next major line, with cerver's own code in place of the code of other projects |
+| **2.1** | `master` (releases), `http` (development), `http-beta` | The core of cerver and its HTTP server, with HTTP/2, WebSocket, TLS and an optional event loop. Its fixes are 2.1.N releases |
+| **2.0** | `http-2.0` | The HTTP server before the 2.1. It only gets serious fixes and security fixes, as 2.0.N releases |
+| **2.x** | `nightly` (development), `nightly-beta` | The next minor versions of the 2.x |
+| **3.0** | `labs` (development), `labs-beta` | Experimental: cerver with its own code only, and an I/O over io_uring as its goal |
+| **1.x** | `core` | The core without HTTP. The 1.9.10 is its last release |
 
 The changes between versions are in [CHANGELOG.md](./CHANGELOG.md) and [incompatibilities.md](./incompatibilities.md).
 
@@ -229,7 +230,7 @@ To install a released version, `cerver-install.sh` downloads it, builds it and i
 
 ## Documentation
 
-The [wiki](https://github.com/ermiry/cerver/wiki) has the guides of every module of the core and the reference of its whole API: the concepts, the lifecycle of a cerver, the protocol, building, the examples and the tests. The HTTP server is documented in its headers, in [include/cerver/http](./include/cerver/http), until its pages arrive to the wiki with the release 2.0.
+The [wiki](https://github.com/ermiry/cerver/wiki) has the guides of every module of the core and the reference of its whole API: the concepts, the lifecycle of a cerver, the protocol, building, the examples and the tests. It also has the pages of the HTTP server, and the [migration](https://github.com/ermiry/cerver/wiki/Migration) from the 1.9 to the 2.0 and from the 2.0 to the 2.1. What the 2.1 adds is documented in its headers, in [include/cerver](./include/cerver).
 
 ## Examples
 
