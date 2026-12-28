@@ -1558,6 +1558,8 @@ u8 cerver_start (Cerver *cerver) {
 		// the accept loop has ended or the cerver failed to start
 		cerver_stop_request (cerver);
 
+		cerver_tls_signals_restore (cerver);
+
 		if (!retval) cerver_start_stopped_log (cerver);
 
 		errno = error;

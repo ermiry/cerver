@@ -696,6 +696,31 @@ static bool cerver_tls_signal_register (const int fd, const int signal_number) {
 
 }
 
+// SA_RESTART does not restart a poll (): the signal would interrupt the wait of the thread of cerver_start (), that
+// stops the cerver, so only the thread of the maintenance and the ones of the application take it
+static void cerver_tls_signal_block (CerverTls *tls) {
+
+	sigset_t blocked;
+	sigset_t previous;
+	(void) sigemptyset (&blocked);
+	(void) sigemptyset (&previous);
+	(void) sigaddset (&blocked, tls->reload_signal);
+
+	tls->reload_signal_blocked = !pthread_sigmask (SIG_BLOCK, &blocked, &previous)
+		&& !sigismember (&previous, tls->reload_signal);
+
+}
+
+static void cerver_tls_signal_unblock (const CerverTls *tls) {
+
+	sigset_t blocked;
+	(void) sigemptyset (&blocked);
+	(void) sigaddset (&blocked, tls->reload_signal);
+
+	(void) pthread_sigmask (SIG_UNBLOCK, &blocked, NULL);
+
+}
+
 static void cerver_tls_signal_unregister (const int fd) {
 
 	for (unsigned int index = 0; index < CERVER_TLS_SIGNAL_SLOTS; index++) {
@@ -870,6 +895,8 @@ static void *cerver_tls_maintenance_thread (void *maintenance_ptr) {
 	CerverTlsMaintenance *maintenance = (CerverTlsMaintenance *) maintenance_ptr;
 	CerverTls *tls = maintenance->tls;
 
+	if (tls->reload_signal) cerver_tls_signal_unblock (tls);
+
 	while (!__atomic_load_n (&tls->stopping, __ATOMIC_ACQUIRE)) {
 		struct pollfd fds[CERVER_TLS_MAINTENANCE_FDS] = {
 			{ tls->wake_fd, POLLIN, 0 },
@@ -921,6 +948,8 @@ static u8 cerver_tls_maintenance_start (Cerver *cerver, CerverTls *tls) {
 		if (!thread_create_joinable (&tls->maintenance, cerver_tls_maintenance_thread, maintenance)) {
 			tls->maintenance_running = true;
 			retval = 0;
+
+			if (tls->reload_signal) cerver_tls_signal_block (tls);
 		}
 	}
 
@@ -994,6 +1023,23 @@ static u8 cerver_tls_context_start (Cerver *cerver, CerverTls *tls) {
 u8 cerver_tls_start (Cerver *cerver) {
 
 	return cerver_tls_each (cerver, cerver_tls_context_start);
+
+}
+
+static u8 cerver_tls_context_signal_restore (Cerver *cerver, CerverTls *tls) {
+
+	(void) cerver;
+
+	if (tls->reload_signal_blocked) cerver_tls_signal_unblock (tls);
+	tls->reload_signal_blocked = false;
+
+	return 0;
+
+}
+
+void cerver_tls_signals_restore (Cerver *cerver) {
+
+	(void) cerver_tls_each (cerver, cerver_tls_context_signal_restore);
 
 }
 

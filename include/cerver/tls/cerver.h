@@ -79,7 +79,9 @@ CERVER_EXPORT u8 cerver_tls_reload (struct _Cerver *cerver);
 /**
  * @brief Reloads the certificates when the process gets a signal, off by default.
  *
- * The signal only marks the reload, that the thread of the TLS of the cerver does; the threads of cerver block it.
+ * The signal only marks the reload, that the thread of the TLS of the cerver does. That thread takes it, and the
+ * other ones of cerver block it, also the one of cerver_start () until it returns: send it to the process, with
+ * kill ().
  *
  * @param[in,out] cerver a cerver with TLS that has not started
  * @param[in] signal_number the signal, like SIGHUP; 0 turns it off

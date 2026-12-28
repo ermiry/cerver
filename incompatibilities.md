@@ -33,6 +33,9 @@ places that were empty.
   without compression.
 - **A response with its own `Vary` gets another `Vary` line with what it does not say:** `Accept-Encoding` in an endpoint with
   compression, and `Origin` in one with CORS. Nothing is added when one of its lines already has the name, or `*`.
+- **The thread of `cerver_start ()` blocks the reload signal** of `cerver_tls_set_reload_signal ()` and
+  `cerver_listener_tls_set_reload_signal ()` until it returns, when it takes it again: send the signal to the process,
+  with `kill ()`. One that is sent to that thread with `pthread_kill ()` waits until `cerver_start ()` returns.
 
 ## 2.1b-43 (from 2.1b-42)
 
