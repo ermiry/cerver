@@ -566,14 +566,16 @@ CERVER_HIDDEN bool tls_connection_pending (TlsConnection *connection);
  * @param[in] parts the parts
  * @param[in] n_parts how many
  * @param[in] deadline the deadline, NULL to wait forever
+ * @param[in] cancelled a flag that ends the wait of a full socket, set with an atomic store and read only with a
+ * deadline; it can be NULL
  * @param[out] sent the plaintext bytes that were taken, it can be NULL
  * @param[out] error the errno of a failure, it can be NULL
  * @retval 0 everything was sent
- * @retval 1 the deadline passed (EAGAIN) or the socket failed
+ * @retval 1 the deadline passed or the flag was set (EAGAIN), or the socket failed
  */
 CERVER_HIDDEN u8 tls_connection_send_vector_until (
 	TlsConnection *connection, const struct iovec *parts, const int n_parts,
-	const struct timespec *deadline, size_t *sent, int *error
+	const struct timespec *deadline, const bool *cancelled, size_t *sent, int *error
 );
 
 /**
@@ -616,14 +618,16 @@ CERVER_HIDDEN size_t tls_connection_output_waiting (TlsConnection *connection);
  * @param[in,out] offset where it starts, advanced by what was sent; NULL for the offset of the file
  * @param[in] size the bytes
  * @param[in] deadline the deadline, NULL to wait forever
+ * @param[in] cancelled a flag that ends the wait of a full socket, set with an atomic store and read only with a
+ * deadline; it can be NULL
  * @param[out] sent the bytes that were sent, it can be NULL
  * @param[out] error the errno of a failure, it can be NULL
  * @retval 0 everything was sent
- * @retval 1 the deadline passed or the socket or the file failed
+ * @retval 1 the deadline passed or the flag was set (EAGAIN), or the socket or the file failed
  */
 CERVER_HIDDEN u8 tls_connection_send_file_until (
 	TlsConnection *connection, const int file_fd, off_t *offset, const size_t size,
-	const struct timespec *deadline, size_t *sent, int *error
+	const struct timespec *deadline, const bool *cancelled, size_t *sent, int *error
 );
 
 /**

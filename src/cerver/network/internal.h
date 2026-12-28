@@ -30,6 +30,21 @@ struct _Socket;
 
 /**
  * @internal
+ * @brief Waits until a full socket can be written again, its deadline ends or another thread sets a flag.
+ *
+ * The flag only ends the wait of a socket that is still full: the client of any other one is reading.
+ *
+ * @param[in] sock_fd the socket
+ * @param[in] deadline the deadline, it must not be NULL
+ * @param[in] cancelled the flag, set with an atomic store; it can be NULL
+ * @return true when it can be written
+ */
+CERVER_HIDDEN bool socket_wait_writable_or_cancelled (
+	const int sock_fd, const struct timespec *deadline, const bool *cancelled
+);
+
+/**
+ * @internal
  * @brief Works as socket_send_vector_until (), until another thread sets a flag.
  *
  * The flag is only read when the socket is full: then the send fails like when its deadline ends (EAGAIN), at most 250

@@ -382,7 +382,7 @@ static int socket_wait_part (const int remaining, const bool *cancelled) {
 // waits until a full socket can be written again, its deadline ends or another thread sets the flag, that can be NULL
 // the flag only ends the wait of a socket that is full, the client of any other one is reading
 // returns true if it can be written
-static bool socket_wait_writable_or_cancelled (
+bool socket_wait_writable_or_cancelled (
 	const int sock_fd, const struct timespec *deadline, const bool *cancelled
 ) {
 
@@ -501,7 +501,7 @@ u8 socket_send_vector_until_cancelled (
 ) {
 
 	if (socket->tls) {
-		return tls_connection_send_vector_until (socket->tls, parts, n_parts, deadline, sent, error);
+		return tls_connection_send_vector_until (socket->tls, parts, n_parts, deadline, cancelled, sent, error);
 	}
 
 	u8 retval = 0;
@@ -679,7 +679,7 @@ u8 socket_send_file_until_cancelled (
 ) {
 
 	if (socket->tls) {
-		return tls_connection_send_file_until (socket->tls, file_fd, offset, size, deadline, sent, error);
+		return tls_connection_send_file_until (socket->tls, file_fd, offset, size, deadline, cancelled, sent, error);
 	}
 
 	u8 retval = 0;
