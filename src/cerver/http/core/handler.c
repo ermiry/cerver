@@ -888,7 +888,7 @@ void http_receive_response_failed (
 
 }
 
-// the handler aborted the response: it failed, but its client did not leave
+// the handler, or the end of the cerver, aborted the response: it failed, but its client did not leave
 void http_receive_response_aborted (HttpReceive *http_receive) {
 
 	if (!http_receive->response_failed) {

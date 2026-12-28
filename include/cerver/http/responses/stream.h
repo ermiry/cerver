@@ -100,16 +100,19 @@ CERVER_EXPORT u8 http_response_stream_begin (
 /**
  * @brief Sends a piece of the body of a response started with http_response_stream_begin ().
  *
- * An empty piece is not sent, because it would end a chunked body; the pieces of a response to a HEAD request, or whose
- * status does not have a body, are not sent either.
+ * An empty piece is not sent, because it would end a chunked body, but it fails like the other ones when the cerver is
+ * ending: a handler that waits for something to send can use it to know if it has to return. The pieces of a response
+ * to a HEAD request, or whose status does not have a body, are not sent either.
  *
  * @param[in] http_receive the receive of the request
  * @param[in] data the piece
  * @param[in] length the length of the piece
  * @retval 0 the piece was sent, or it was empty, for a HEAD request or for a status without a body
- * @retval 1 the stream was not started, it failed before, or the piece was not sent
- * @warning A piece that fails ends the stream (HTTP_STREAM_STATE_FAILED): the client is gone, so the next pieces
- * fail without being sent and the handler should stop producing them.
+ * @retval 1 the stream was not started, it failed before, the piece was not sent, or the cerver is ending and its drain
+ * can not wait more (since 2.1b-42)
+ * @warning A piece that fails ends the stream (HTTP_STREAM_STATE_FAILED): the client or the cerver is gone, so the next
+ * pieces fail without being sent and the handler must stop producing them. A handler that sends a stream without an end
+ * only lets its cerver end if it returns when a piece fails, and if it sends one at least every half a second.
  */
 CERVER_EXPORT u8 http_response_stream_write (
 	const struct _HttpReceive *http_receive,
