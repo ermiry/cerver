@@ -13,6 +13,10 @@
 // the bits of each byte of a secret
 #define CRYPTO_KEY_BYTE_BITS				8
 
+// the bytes that the block of a secret is combined with in the two hashes of an HMAC (RFC 2104 section 2)
+#define CRYPTO_KEY_MAC_INNER_PAD			0x36
+#define CRYPTO_KEY_MAC_OUTER_PAD			0x5c
+
 #pragma region strings
 
 const char *cerver_crypto_key_type_to_string (const CerverCryptoKeyType type) {
@@ -75,6 +79,10 @@ static CerverCryptoKey *crypto_key_new (void) {
 		key->secret = NULL;
 		key->secret_size = 0;
 
+		key->mac_ready = false;
+		(void) memset (&key->mac_inner, 0, sizeof (CerverCryptoSha256));
+		(void) memset (&key->mac_outer, 0, sizeof (CerverCryptoSha256));
+
 		key->provider = NULL;
 	}
 
@@ -90,10 +98,66 @@ void cerver_crypto_key_delete (CerverCryptoKey *key) {
 			free (key->secret);
 		}
 
+		// the hashes of an HMAC come from the secret: they are erased with it
+		key->mac_ready = false;
+		cerver_crypto_cleanse (&key->mac_inner, sizeof (CerverCryptoSha256));
+		cerver_crypto_cleanse (&key->mac_outer, sizeof (CerverCryptoSha256));
+
 		cerver_crypto_provider_key_delete (key->provider);
 
 		free (key);
 	}
+
+}
+
+// a SHA-256 that already took the block of the secret with one of the pads of an HMAC
+static bool crypto_key_mac_hash (
+	CerverCryptoSha256 *sha, const u8 block[CERVER_CRYPTO_SHA_BLOCK_SIZE], const u8 pad
+) {
+
+	u8 padded[CERVER_CRYPTO_SHA_BLOCK_SIZE] = { 0 };
+	for (size_t i = 0; i < CERVER_CRYPTO_SHA_BLOCK_SIZE; i++) {
+		padded[i] = (u8) (block[i] ^ pad);
+	}
+
+	const bool ready = cerver_crypto_sha256_init (sha)
+		&& cerver_crypto_sha256_update (sha, padded, CERVER_CRYPTO_SHA_BLOCK_SIZE);
+
+	cerver_crypto_cleanse (padded, sizeof (padded));
+
+	return ready;
+
+}
+
+// the two hashes of an HMAC with SHA-256 after the block of the secret (RFC 2104 section 2):
+// a signature and a verification of the key continue a copy of them, and the secret is hashed only here
+static void crypto_key_mac_prepare (CerverCryptoKey *key) {
+
+	u8 block[CERVER_CRYPTO_SHA_BLOCK_SIZE] = { 0 };
+
+	// a secret that is longer than a block is its digest
+	bool ready = true;
+	if (key->secret_size > CERVER_CRYPTO_SHA_BLOCK_SIZE) {
+		ready = cerver_crypto_sha256 (key->secret, key->secret_size, block);
+	}
+
+	else {
+		(void) memcpy (block, key->secret, key->secret_size);
+	}
+
+	ready = ready
+		&& crypto_key_mac_hash (&key->mac_inner, block, CRYPTO_KEY_MAC_INNER_PAD)
+		&& crypto_key_mac_hash (&key->mac_outer, block, CRYPTO_KEY_MAC_OUTER_PAD);
+
+	// a key without its hashes computes its HMAC from the secret, as it always did
+	if (!ready) {
+		cerver_crypto_cleanse (&key->mac_inner, sizeof (CerverCryptoSha256));
+		cerver_crypto_cleanse (&key->mac_outer, sizeof (CerverCryptoSha256));
+	}
+
+	key->mac_ready = ready;
+
+	cerver_crypto_cleanse (block, sizeof (block));
 
 }
 
@@ -108,6 +172,8 @@ static CerverCryptoKeyError crypto_key_secret_set (
 	if (key->secret) {
 		(void) memcpy (key->secret, secret, size);
 		key->secret_size = size;
+
+		crypto_key_mac_prepare (key);
 
 		key->type = CERVER_CRYPTO_KEY_TYPE_SECRET;
 		key->is_private = true;

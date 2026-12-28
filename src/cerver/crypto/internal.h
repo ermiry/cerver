@@ -15,6 +15,7 @@
 
 #include "cerver/config.h"
 
+#include "cerver/crypto/hash.h"
 #include "cerver/crypto/key.h"
 
 #ifdef __cplusplus
@@ -40,6 +41,17 @@ struct CerverCryptoKey {
 	u8 *secret;
 	/** @internal @brief The bytes of #secret. */
 	size_t secret_size;
+
+	/**
+	 * @internal
+	 * @brief Whether #mac_inner and #mac_outer are the ones of the secret. They are written once, when
+	 * the key is created, and then only read: every use of the key continues its own copy of them.
+	 */
+	bool mac_ready;
+	/** @internal @brief The SHA-256 that already took the inner block of the secret of an HMAC. */
+	CerverCryptoSha256 mac_inner;
+	/** @internal @brief The SHA-256 that already took the outer block of the secret of an HMAC. */
+	CerverCryptoSha256 mac_outer;
 
 	/** @internal @brief The key of the provider (crypto/provider.h); NULL for a secret. */
 	void *provider;
