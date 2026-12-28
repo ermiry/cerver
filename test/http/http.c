@@ -11,6 +11,7 @@
 #include <cerver/http/parser/parser.h>
 #include <cerver/http/security/auth.h>
 
+#include "cerver/http/core/connection.h"
 #include "cerver/http/core/internal.h"
 #include "cerver/http/parser/api.h"
 
@@ -651,6 +652,61 @@ static void test_http_receive_create (void) {
 
 }
 
+// the end of a request that was refused stops its parser, only the one of any other request is handled
+static void test_http_receive_refused (void) {
+
+	static const HttpReceiveStatus refused[] = {
+		HTTP_RECEIVE_STATUS_TIMEOUT, HTTP_RECEIVE_STATUS_PARSER_ERROR, HTTP_RECEIVE_STATUS_LIMIT,
+		HTTP_RECEIVE_STATUS_REJECTED, HTTP_RECEIVE_STATUS_UPLOAD_ERROR
+	};
+
+	static const HttpReceiveStatus handled[] = { HTTP_RECEIVE_STATUS_HEADERS, HTTP_RECEIVE_STATUS_BODY };
+
+	HttpCerver http_cerver;
+	(void) memset (&http_cerver, 0, sizeof (HttpCerver));
+
+	Cerver cerver;
+	(void) memset (&cerver, 0, sizeof (Cerver));
+	cerver.cerver_data = &http_cerver;
+
+	CerverReceive cerver_receive;
+	(void) memset (&cerver_receive, 0, sizeof (CerverReceive));
+	cerver_receive.cerver = &cerver;
+
+	// the owner of a connection of an event loop is the one that handles the request
+	HttpConnection connection;
+	(void) memset (&connection, 0, sizeof (HttpConnection));
+
+	for (size_t idx = 0; idx < (sizeof (refused) / sizeof (HttpReceiveStatus)); idx++) {
+		HttpReceive *http_receive = http_receive_create (&cerver_receive);
+		http_receive->connection = &connection;
+		http_receive->receive_status = refused[idx];
+
+		const llhttp_settings_t *settings = http_receive_parser_settings (http_receive);
+		test_check_int_eq (settings->on_message_complete (http_receive_parser (http_receive)), HTTP_RECEIVE_PARSER_STOP, NULL);
+		test_check (http_receive->receive_status == refused[idx], NULL);
+		test_check (http_receive->pause == HTTP_RECEIVE_PAUSE_NONE, NULL);
+
+		http_receive->connection = NULL;
+		http_receive_delete (http_receive);
+	}
+
+	for (size_t idx = 0; idx < (sizeof (handled) / sizeof (HttpReceiveStatus)); idx++) {
+		HttpReceive *http_receive = http_receive_create (&cerver_receive);
+		http_receive->connection = &connection;
+		http_receive->receive_status = handled[idx];
+
+		const llhttp_settings_t *settings = http_receive_parser_settings (http_receive);
+		test_check_int_eq (settings->on_message_complete (http_receive_parser (http_receive)), HPE_PAUSED, NULL);
+		test_check (http_receive->receive_status == HTTP_RECEIVE_STATUS_COMPLETED, NULL);
+		test_check (http_receive->pause == HTTP_RECEIVE_PAUSE_MESSAGE, NULL);
+
+		http_receive->connection = NULL;
+		http_receive_delete (http_receive);
+	}
+
+}
+
 // the lenient flags of the cerver are set in the parser of each receive
 static void test_http_receive_create_lenient (void) {
 
@@ -741,6 +797,7 @@ static void http_tests_main (void) {
 	test_http_receive_new ();
 	test_http_receive_create ();
 	test_http_receive_create_lenient ();
+	test_http_receive_refused ();
 
 	(void) printf ("Done!\n");
 
