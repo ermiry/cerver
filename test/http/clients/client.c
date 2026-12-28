@@ -72,6 +72,10 @@
 #define CLIENT_PENDING_FILLERS				4
 
 // a port that nobody listens to: the one of a socket that was bound and closed
+// the first bytes of a head that comes in two pieces, and the most bytes of a response with one of them
+#define CLIENT_TEST_SPLIT_SIZE				12
+#define CLIENT_TEST_SPLIT_RESPONSE_SIZE		(HTTP_CLIENT_HEAD_SIZE + 256)
+
 #define CLIENT_TEST_STATUS_OK				200
 #define CLIENT_TEST_STATUS_NOT_FOUND		404
 
@@ -847,6 +851,89 @@ static void client_test_read_failed (
 	test_check_unsigned_eq (cerver_http_client_response_error (&request->response), error, NULL);
 
 	cerver_http_client_request_delete (request);
+
+}
+
+// reads a response whose head comes in two pieces, the second one with everything else
+static unsigned int client_test_read_split (
+	CerverHttpClientRequest *request, const char *response, const size_t length
+) {
+
+	http_client_response_start (request);
+
+	unsigned int result = http_client_response_read (request, response, CLIENT_TEST_SPLIT_SIZE);
+	if (result == HTTP_CLIENT_READ_MORE) {
+		result = http_client_response_read (
+			request, response + CLIENT_TEST_SPLIT_SIZE, length - CLIENT_TEST_SPLIT_SIZE
+		);
+	}
+
+	return result;
+
+}
+
+// the end of a head and a body that fill the buffer of a read: only the bytes of the head count for its size
+static void test_client_read_head_with_body (void) {
+
+	CerverHttpClient *client = client_test_create ();
+	CerverHttpClientRequest *request = cerver_http_client_request_create (
+		client, REQUEST_METHOD_GET, "http://localhost/"
+	);
+	test_check_ptr (request);
+
+	char *response = (char *) calloc (1, CLIENT_TEST_SPLIT_RESPONSE_SIZE + 1);
+	test_check_ptr (response);
+	const int head = snprintf (
+		response, CLIENT_TEST_SPLIT_RESPONSE_SIZE, "HTTP/1.1 200 OK\r\nContent-Length: %u\r\n\r\n",
+		(unsigned int) HTTP_CLIENT_HEAD_SIZE
+	);
+	test_check_int_gt (head, CLIENT_TEST_SPLIT_SIZE);
+	(void) memset (response + head, 'b', HTTP_CLIENT_HEAD_SIZE);
+
+	client_test_read_expect (
+		request, client_test_read_split (request, response, (size_t) head + HTTP_CLIENT_HEAD_SIZE), response + head
+	);
+
+	free (response);
+	cerver_http_client_request_delete (request);
+	cerver_http_client_delete (client);
+
+}
+
+// a head over its size fails, whole or without its end
+static void client_test_read_head_exceeded (const char *end) {
+
+	CerverHttpClient *client = client_test_create ();
+	CerverHttpClientRequest *request = cerver_http_client_request_create (
+		client, REQUEST_METHOD_GET, "http://localhost/"
+	);
+	test_check_ptr (request);
+
+	char *response = (char *) calloc (1, CLIENT_TEST_SPLIT_RESPONSE_SIZE + 1);
+	test_check_ptr (response);
+	const int start = snprintf (
+		response, CLIENT_TEST_SPLIT_RESPONSE_SIZE, "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nX-Large: "
+	);
+	(void) memset (response + start, 'h', HTTP_CLIENT_HEAD_SIZE);
+	(void) strcpy (response + start + HTTP_CLIENT_HEAD_SIZE, end);
+
+	test_check_unsigned_eq (
+		client_test_read_split (request, response, strlen (response)), HTTP_CLIENT_READ_FAILED, NULL
+	);
+	test_check_unsigned_eq (
+		cerver_http_client_response_error (&request->response), CERVER_HTTP_CLIENT_ERROR_SIZE, NULL
+	);
+
+	free (response);
+	cerver_http_client_request_delete (request);
+	cerver_http_client_delete (client);
+
+}
+
+static void test_client_read_head_exceeded (void) {
+
+	client_test_read_head_exceeded ("\r\n\r\n");
+	client_test_read_head_exceeded ("");
 
 }
 
@@ -2533,6 +2620,8 @@ static void client_tests_run (void) {
 
 	test_run (test_client_request);
 	test_run (test_client_read);
+	test_run (test_client_read_head_with_body);
+	test_run (test_client_read_head_exceeded);
 	test_run (test_client_perform);
 	test_run (test_client_send);
 	test_run (test_client_body);
