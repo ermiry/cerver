@@ -32,6 +32,7 @@
 #include "cerver/handler/events.h"
 #include "cerver/handler/handler.h"
 #include "cerver/network/socket.h"
+#include "cerver/packets/internal.h"
 #include "cerver/packets/packets.h"
 
 #include "cerver/threads/bsem.h"
@@ -492,6 +493,29 @@ u8 admin_send_packet (Admin *admin, Packet *packet) {
 		else {
 			cerver_log_error ("Failed to send packet to admin!");
 		}
+	}
+
+	return retval;
+
+}
+
+u8 admin_send_packet_until (
+	const Admin *admin, const Packet *packet, const struct timespec *deadline
+) {
+
+	const u8 retval = packet_send_to_until (
+		packet, deadline,
+		NULL, admin->client, (Connection *) dlist_start (admin->client->connections)->data
+	);
+
+	if (!retval) {
+		admin_cerver_packet_send_update_stats (
+			admin->admin_cerver->stats, packet->packet_type, packet->packet_size
+		);
+	}
+
+	else {
+		cerver_log_error ("Failed to send packet to admin!");
 	}
 
 	return retval;

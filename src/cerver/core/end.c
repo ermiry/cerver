@@ -70,9 +70,6 @@ static const i64 CERVER_STOP_MICROSECONDS_PER_SECOND = 1000000;
 static const i64 CERVER_STOP_NANOSECONDS_PER_MICROSECOND = 1000;
 static const i64 CERVER_STOP_NANOSECONDS_PER_SECOND = 1000000000;
 
-// the seconds that the clients have to take the packet of the teardown
-static const time_t CERVER_TEARDOWN_NOTICE_TIMEOUT = 1;
-
 void cerver_stop_pipe_create (Cerver *cerver) {
 
 	if (pipe2 (cerver->stop_pipe, O_CLOEXEC | O_NONBLOCK)) {
