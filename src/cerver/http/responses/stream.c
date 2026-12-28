@@ -5,6 +5,7 @@
 
 #include "cerver/types/types.h"
 
+#include "cerver/http/core/connection.h"
 #include "cerver/http/core/handler.h"
 #include "cerver/http/core/http.h"
 #include "cerver/http/headers/fields.h"
@@ -123,6 +124,19 @@ static void http_stream_log_no_body (HttpReceive *http_receive) {
 
 }
 
+// a stream can have no end and its cerver can not wait more for it: its handler stops when a piece fails, also one
+// that is not sent
+static void http_stream_expire (HttpReceive *http_receive) {
+
+	(void) http_response_stream_abort (http_receive);
+
+	// a response without a body is whole, but it takes no more pieces
+	http_receive->stream.state = HTTP_STREAM_STATE_FAILED;
+
+	cerver_log_warning ("The stream of a response was cut: its cerver is ending - sent %zu", http_receive->sent);
+
+}
+
 u8 http_response_stream_write (
 	const HttpReceive *http_receive,
 	const void *data, const size_t length
@@ -131,7 +145,11 @@ u8 http_response_stream_write (
 	u8 retval = 1;
 
 	if (http_receive && (http_receive->stream.state == HTTP_STREAM_STATE_STARTED)) {
-		if (!data || !length || http_stream_has_no_body (http_receive)) {
+		if (http_connection_drain_expired (http_receive->connection)) {
+			http_stream_expire ((HttpReceive *) http_receive);
+		}
+
+		else if (!data || !length || http_stream_has_no_body (http_receive)) {
 			if (data && length) http_stream_log_no_body ((HttpReceive *) http_receive);
 
 			retval = 0;
