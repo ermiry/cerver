@@ -124,6 +124,10 @@
 // the microseconds of a millisecond
 #define SERVER_TEST_MICROSECONDS			1000
 
+// the milliseconds of the sends to a client that does not read, and the ones that its responses take to fill the sockets
+#define SERVER_TEST_UNREAD_SEND_TIMEOUT		(1 << 15)
+#define SERVER_TEST_UNREAD_PAUSE			(1 << 9)
+
 // a guard for a test that hangs
 #define SERVER_TEST_ALARM					(1 << 9)
 
@@ -6328,6 +6332,67 @@ static void server_test_tls_pieces (RawTls *raw) {
 
 }
 
+static unsigned int server_unread_released = 0;
+
+// the data of a cerver is only released when it was drained
+static void server_unread_release (void *released_ptr) {
+
+	(void) __atomic_add_fetch ((unsigned int *) released_ptr, 1, __ATOMIC_SEQ_CST);
+
+}
+
+// a cerver that stops ends the connection of a client that has open windows and does not read, although the time of
+// its sends is longer than the drain and its grace
+static void server_test_drain_unread (const TestCertificates *certificates) {
+
+	static const u16 ids[] = { HTTP2_SETTING_INITIAL_WINDOW_SIZE };
+	static const u32 open[] = { SERVER_TEST_STUCK_WINDOW };
+
+	ServerTest *server = server_test_create (NULL, certificates ? server_test_tls_settings (certificates) : NULL);
+	http_cerver_set_custom_data (server->http_cerver, &server_unread_released);
+	http_cerver_set_delete_custom_data (server->http_cerver, server_unread_release);
+	cerver_set_drain_timeout (server->cerver, SERVER_TEST_DRAIN_TIMEOUT);
+	http_cerver_set_send_timeout_milliseconds (server->http_cerver, test_milliseconds (SERVER_TEST_UNREAD_SEND_TIMEOUT));
+	server_test_run (server);
+
+	Http2TestClient client;
+	if (certificates) {
+		http2_client_open_tls (&client, server_test_tls_connect (
+			server->port, certificates, server_test_alpn_both, sizeof (server_test_alpn_both)
+		));
+	}
+
+	else http2_client_open (&client, server->port);
+
+	http2_client_start (&client, ids, open, 1);
+	http2_client_send_word (&client, HTTP2_FRAME_TYPE_WINDOW_UPDATE, 0, SERVER_TEST_STUCK_WINDOW);
+
+	for (unsigned int index = 0; index < SERVER_TEST_STUCK_STREAMS; index++) {
+		http2_client_request (&client, (2 * index) + 1, "GET", "/large", NULL, 0, true);
+	}
+
+	// the socket fills
+	(void) usleep ((useconds_t) (test_milliseconds (SERVER_TEST_UNREAD_PAUSE) * SERVER_TEST_MICROSECONDS));
+	test_check_unsigned_eq (server_test_stats (server).n_active_connections, 1, NULL);
+
+	const unsigned int released = __atomic_load_n (&server_unread_released, __ATOMIC_SEQ_CST);
+	server_test_end (server);
+	test_check_unsigned_eq (
+		__atomic_load_n (&server_unread_released, __ATOMIC_SEQ_CST), released + 1,
+		"the cerver was not drained: it still sends to a client that does not read"
+	);
+
+	http2_client_close (&client);
+	server_test_check_fds (server);
+
+}
+
+static void test_server_drain_unread (void) {
+
+	server_test_drain_unread (NULL);
+
+}
+
 // ALPN chooses h2 and the requests work over TLS; a bad preface there is an error of HTTP/2
 static void server_test_tls (const TestCertificates *certificates) {
 
@@ -6488,6 +6553,7 @@ static void test_server_start_guards (void) {
 	test_certificates_create (&certificates);
 
 	server_test_tls (&certificates);
+	server_test_drain_unread (&certificates);
 	server_test_listeners (&certificates);
 	server_test_listeners_routes (&certificates);
 
@@ -10110,6 +10176,7 @@ static void server_tests_model (const CerverHandlerType handler_type, const unsi
 	test_run (test_server_drain_queue);
 	test_run (test_server_drain_upload);
 	test_run (test_server_drain_busy);
+	test_run (test_server_drain_unread);
 	test_run (test_server_response_interrupted);
 	test_run (test_server_heads);
 	test_run (test_server_response_guards);
