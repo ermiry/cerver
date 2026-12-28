@@ -172,6 +172,12 @@
 // 2^29 ns between the pieces of a response that never ends
 #define SERVER_TEST_ENDLESS_INTERVAL		536870912L
 
+// a response just before the last second of the drain (seconds and nanoseconds after its timeout),
+// and the seconds from it to the end of the cerver: less than the ones that it waits for a client at any other time
+#define SERVER_TEST_BEFORE_SECONDS			2
+#define SERVER_TEST_BEFORE_INTERVAL			900000000L
+#define SERVER_TEST_BEFORE_LIMIT			0.8
+
 #define SERVER_TEST_LAST_CHUNK				"0\r\n\r\n"
 #define SERVER_TEST_LAST_CHUNK_LENGTH		5
 
@@ -1371,6 +1377,46 @@ static void server_test_unread_handler (
 
 }
 
+// POST /pieces/late, answers in the last second of the drain of its cerver, without reading the body of its request
+static void server_test_late_handler (
+	const HttpReceive *http_receive, const HttpRequest *request
+) {
+
+	(void) request;
+
+	while (!__atomic_load_n (&http_receive->cr->cerver->drain_expired, __ATOMIC_SEQ_CST)) {
+		server_test_sleep (SERVER_TEST_CONNECT_INTERVAL);
+	}
+
+	server_test_sleep (SERVER_TEST_ENDLESS_INTERVAL);
+
+	(void) http_response_send (oki_doki, http_receive);
+
+}
+
+// when the response of the route before was sent
+static double server_late_response = 0;
+
+// POST /pieces/before, answers just before the last second of the drain of its cerver, without reading that body
+static void server_test_before_handler (
+	const HttpReceive *http_receive, const HttpRequest *request
+) {
+
+	(void) request;
+
+	while (!__atomic_load_n (&http_receive->http_cerver->drain_expired, __ATOMIC_SEQ_CST)) {
+		server_test_sleep (SERVER_TEST_CONNECT_INTERVAL);
+	}
+
+	(void) sleep (SERVER_TEST_BEFORE_SECONDS);
+	server_test_sleep (SERVER_TEST_BEFORE_INTERVAL);
+
+	server_late_response = server_test_now ();
+
+	(void) http_response_send (oki_doki, http_receive);
+
+}
+
 static void server_test_pieces_routes (HttpCerver *http_cerver) {
 
 	HttpGroup *pieces = http_cerver_group_create (http_cerver, "pieces");
@@ -1387,6 +1433,14 @@ static void server_test_pieces_routes (HttpCerver *http_cerver) {
 	HttpEndpoint *unread = http_group_post (pieces, "unread", server_test_unread_handler);
 	test_check_ptr (unread);
 	http_endpoint_set_max_body_size (unread, SERVER_TEST_PIECES_BODY_SIZE);
+
+	HttpEndpoint *late = http_group_post (pieces, "late", server_test_late_handler);
+	test_check_ptr (late);
+	http_endpoint_set_max_body_size (late, SERVER_TEST_PIECES_BODY_SIZE);
+
+	HttpEndpoint *before = http_group_post (pieces, "before", server_test_before_handler);
+	test_check_ptr (before);
+	http_endpoint_set_max_body_size (before, SERVER_TEST_PIECES_BODY_SIZE);
 
 	HttpEndpoint *secure = http_group_post (pieces, "secure", server_test_pieces_handler);
 	test_check_ptr (secure);
@@ -3658,6 +3712,71 @@ static void test_server_drain_upload (void) {
 
 }
 
+static unsigned int server_drained = 0;
+
+// the data of a cerver is only released when it was drained
+static void server_test_drained (void *drained_ptr) {
+
+	test_counter_add ((unsigned int *) drained_ptr);
+
+}
+
+// a response of the last second of the drain whose client does not close its connection does not keep the cerver
+static void server_test_drain_late (const char *route) {
+
+	ServerTestOptions options = server_test_options_default ();
+	options.drain_timeout = SERVER_TEST_UNREAD_DRAIN_TIMEOUT;
+	ServerTest *server = server_test_start (&options);
+
+	HttpCerver *http_cerver = (HttpCerver *) server->cerver->cerver_data;
+	http_cerver_set_custom_data (http_cerver, &server_drained);
+	http_cerver_set_delete_custom_data (http_cerver, server_test_drained);
+	__atomic_store_n (&server_drained, 0, __ATOMIC_SEQ_CST);
+
+	char request[SERVER_TEST_RESPONSE_SIZE];
+	(void) snprintf (
+		request, sizeof (request),
+		"POST /pieces/%s HTTP/1.1\r\nHost: localhost\r\nContent-Length: %d\r\n\r\nshort",
+		route, SERVER_TEST_PIECES_BODY_SIZE
+	);
+
+	int fd = server_test_connect (server->port);
+	server_test_send (fd, request);
+	while (thpool_get_num_threads_working (server->cerver->thpool) < 1) server_test_sleep (SERVER_TEST_CONNECT_INTERVAL);
+
+	server_test_stop (server);
+
+	test_check_unsigned_eq (
+		__atomic_load_n (&server_drained, __ATOMIC_SEQ_CST), 1,
+		"the cerver was not drained: a client did not close its connection"
+	);
+
+	char response[SERVER_TEST_RESPONSE_SIZE];
+	(void) server_test_read (fd, response);
+	(void) close (fd);
+
+	test_check (server_test_starts_with (response, "HTTP/1.1 200"), "the response did not arrive");
+
+}
+
+static void test_server_drain_late (void) {
+
+	server_test_drain_late ("late");
+
+}
+
+// the wait for the client starts before the last second of the drain, and it is as short as one that starts in it
+static void test_server_drain_before (void) {
+
+	server_test_drain_late ("before");
+
+	test_check (
+		(server_test_now () - server_late_response) < SERVER_TEST_BEFORE_LIMIT,
+		"the cerver waited for a client that did not close its connection"
+	);
+
+}
+
 #define SERVER_TEST_HEALTH_REQUEST(method, path)	method " " path " HTTP/1.1\r\nHost: localhost\r\n\r\n"
 
 // the most seconds of an answer of the health listener
@@ -5203,6 +5322,8 @@ static void server_tests_model (const CerverHandlerType handler_type) {
 	test_run (test_server_drain_endless_old);
 	test_run (test_server_drain_endless_head);
 	test_run (test_server_drain_upload);
+	test_run (test_server_drain_late);
+	test_run (test_server_drain_before);
 
 	test_run (test_server_health_full);
 	test_run (test_server_health_requests);
