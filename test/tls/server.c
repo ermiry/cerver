@@ -137,6 +137,7 @@
 #define SERVER_SHORT_HANDSHAKE				(1 << 8)
 
 #define SERVER_BODY_SIZE					(1 << 10)
+#define SERVER_COUNTED_SIZE					(1 << 12)
 
 // a body of several records of TLS, and what its handler reads each time: not a divisor of a record
 #define SERVER_PIECES_SIZE					(1 << 18)
@@ -200,6 +201,30 @@ static const char *server_default_request = "GET /nothing HTTP/1.1\r\nHost: loca
 // the first bytes of the header of a record of a handshake, never the whole header
 static const unsigned char server_partial_record[] = { 0x16, 0x03 };
 
+// requests to an endpoint that requires the certificate of its client: with the ones that follow them or that are in
+// their bodies, that nobody handles either when they are refused
+#define SERVER_COUNTED_OPEN					"GET /endpoints/open HTTP/1.1\r\nHost: localhost\r\n\r\n"
+#define SERVER_COUNTED_REQUESTS(group) \
+	"GET /" group "/counted HTTP/1.1\r\nHost: localhost\r\n\r\n", \
+	"POST /" group "/counted HTTP/1.1\r\nHost: localhost\r\nContent-Length: 4\r\n\r\nbody", \
+	"POST /" group "/counted HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n", \
+	"POST /" group "/counted HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nbody\r\n0\r\n\r\n", \
+	"POST /" group "/pieces HTTP/1.1\r\nHost: localhost\r\nContent-Length: 4\r\n\r\nbody"
+#define SERVER_COUNTED_FOLLOWED(group) \
+	"GET /" group "/counted HTTP/1.1\r\nHost: localhost\r\n\r\n" SERVER_COUNTED_OPEN, \
+	"POST /" group "/counted HTTP/1.1\r\nHost: localhost\r\nContent-Length: 49\r\n\r\n" SERVER_COUNTED_OPEN, \
+	"POST /" group "/pieces HTTP/1.1\r\nHost: localhost\r\nContent-Length: 49\r\n\r\n" SERVER_COUNTED_OPEN
+
+static const char *server_counted_requests[] = {
+	SERVER_COUNTED_REQUESTS ("mtls"), SERVER_COUNTED_REQUESTS ("endpoints"),
+	"GET /mtls/below/counted HTTP/1.1\r\nHost: localhost\r\n\r\n",
+	"POST /mtls/under/counted HTTP/1.1\r\nHost: localhost\r\nContent-Length: 4\r\n\r\nbody"
+};
+
+static const char *server_counted_followed[] = { SERVER_COUNTED_FOLLOWED ("mtls"), SERVER_COUNTED_FOLLOWED ("endpoints") };
+
+static unsigned int server_counted_runs = 0;
+
 static u16 server_port = TLS_TEST_PORT_BASE;
 
 static char *server_large = NULL;
@@ -228,6 +253,24 @@ static void server_hello (const HttpReceive *receive, const HttpRequest *request
 
 	(void) request;
 	(void) http_response_json_msg_send (receive, HTTP_STATUS_OK, "hello");
+
+}
+
+static void server_pieces (const HttpReceive *receive, const HttpRequest *request);
+
+// tells how many of its requests ran, the status of a response does not
+static void server_counted (const HttpReceive *receive, const HttpRequest *request) {
+
+	(void) request;
+	(void) __atomic_add_fetch (&server_counted_runs, 1, __ATOMIC_SEQ_CST);
+	(void) http_response_json_msg_send (receive, HTTP_STATUS_OK, "counted");
+
+}
+
+static void server_counted_pieces (const HttpReceive *receive, const HttpRequest *request) {
+
+	(void) __atomic_add_fetch (&server_counted_runs, 1, __ATOMIC_SEQ_CST);
+	server_pieces (receive, request);
 
 }
 
@@ -415,6 +458,20 @@ static void server_routes (HttpCerver *http_cerver) {
 	HttpGroup *mtls = http_cerver_group_create (http_cerver, "mtls");
 	http_group_set_client_certificate (mtls, HTTP_CLIENT_CERTIFICATE_REQUIRED);
 	(void) http_group_get (mtls, "secret", server_hello);
+	(void) http_group_get (mtls, "counted", server_counted);
+	(void) http_group_post (mtls, "counted", server_counted);
+	http_endpoint_set_body_streaming (http_group_post (mtls, "pieces", server_counted_pieces), true);
+	(void) http_group_get (http_group_create (mtls, "below"), "counted", server_counted);
+	(void) http_group_post (http_group_create (mtls, "under"), "counted", server_counted);
+
+	HttpGroup *endpoints = http_cerver_group_create (http_cerver, "endpoints");
+	(void) http_group_get (endpoints, "open", server_counted);
+	http_endpoint_set_client_certificate (http_group_get (endpoints, "counted", server_counted), HTTP_CLIENT_CERTIFICATE_REQUIRED);
+	http_endpoint_set_client_certificate (http_group_post (endpoints, "counted", server_counted), HTTP_CLIENT_CERTIFICATE_REQUIRED);
+
+	HttpEndpoint *pieces_endpoint = http_group_post (endpoints, "pieces", server_counted_pieces);
+	http_endpoint_set_body_streaming (pieces_endpoint, true);
+	http_endpoint_set_client_certificate (pieces_endpoint, HTTP_CLIENT_CERTIFICATE_REQUIRED);
 
 	HttpGroup *auth = http_cerver_group_create (http_cerver, "auth");
 	http_group_set_auth (auth, HTTP_ROUTE_AUTH_TYPE_CERTIFICATE);
@@ -785,6 +842,71 @@ static void test_server_mtls_optional (const TestCertificates *certificates) {
 	test_check_ptr (strstr (body, "cerver test client"));
 
 	server_stop (server);
+
+}
+
+static TlsServer *server_counted_start (const TestCertificates *certificates) {
+
+	TlsSettings *settings = server_settings (certificates);
+	test_check_unsigned_eq (tls_settings_set_ca (settings, certificates->authority, NULL), 0, NULL);
+	tls_settings_set_client_verify (settings, TLS_CLIENT_VERIFY_OPTIONAL);
+
+	__atomic_store_n (&server_counted_runs, 0, __ATOMIC_SEQ_CST);
+
+	return server_start_kept (settings, true);
+
+}
+
+// all that the cerver sends until it closes the connection: only the 403
+static void server_counted_refused (const TlsServer *server, const RawTlsOptions *options, const char *request) {
+
+	RawTls *raw = raw_tls_connect (server->port, options);
+	test_check_true (raw->connected);
+
+	size_t size = 0;
+	test_check_int_eq (SSL_write_ex (raw->ssl, request, strlen (request), &size), 1, NULL);
+
+	char received[SERVER_COUNTED_SIZE] = { 0 };
+	size_t total = 0;
+	while (
+		(total < (sizeof (received) - 1))
+		&& (SSL_read_ex (raw->ssl, received + total, sizeof (received) - 1 - total, &size) == 1)
+	) {
+		total += size;
+	}
+
+	test_check_ptr_eq (strstr (received, "HTTP/1.1 403"), received);
+	test_check_null_ptr (strstr (received + 1, "HTTP/1.1 "));
+	test_check_null_ptr (strstr (received, "counted"));
+
+	raw_tls_close (raw);
+
+}
+
+// a request without the certificate that its endpoint requires is refused before its handler, that never runs
+static void test_server_mtls_refused (const TestCertificates *certificates) {
+
+	const unsigned int n_requests = sizeof (server_counted_requests) / sizeof (const char *);
+	const unsigned int n_followed = sizeof (server_counted_followed) / sizeof (const char *);
+
+	TlsServer *server = server_counted_start (certificates);
+	RawTlsOptions options = server_options (certificates);
+	for (unsigned int idx = 0; idx < n_requests; idx++) server_counted_refused (server, &options, server_counted_requests[idx]);
+	for (unsigned int idx = 0; idx < n_followed; idx++) server_counted_refused (server, &options, server_counted_followed[idx]);
+
+	// the handlers ended with the cerver
+	server_stop (server);
+	test_check_unsigned_eq (__atomic_load_n (&server_counted_runs, __ATOMIC_SEQ_CST), 0, "the handler of a refused request ran");
+
+	server = server_counted_start (certificates);
+	options.client_chain = certificates->client_chain;
+	options.client_key = certificates->client_key;
+	for (unsigned int idx = 0; idx < n_requests; idx++) {
+		test_check_unsigned_eq (server_status (server, &options, server_counted_requests[idx], NULL), 200, NULL);
+	}
+
+	server_stop (server);
+	test_check_unsigned_eq (__atomic_load_n (&server_counted_runs, __ATOMIC_SEQ_CST), n_requests, NULL);
 
 }
 
@@ -3078,6 +3200,7 @@ static void server_tests (const TestCertificates *certificates) {
 	test_server_alpn (certificates);
 	test_server_mtls_required (certificates);
 	test_server_mtls_optional (certificates);
+	test_server_mtls_refused (certificates);
 	test_server_resumption (certificates);
 	test_server_session_names (certificates);
 	test_server_ticket_rotation (certificates);
@@ -3141,6 +3264,7 @@ void tls_tests_server (const TestCertificates *certificates) {
 
 	// a thread of the pool reads each request too
 	server_handler_type = CERVER_HANDLER_TYPE_POLL;
+	test_server_mtls_refused (certificates);
 	test_server_slow_types (certificates);
 
 	server_handler_type = CERVER_HANDLER_TYPE_EVENTS;

@@ -6606,6 +6606,70 @@ static void server_test_unread_open (
 
 }
 
+static unsigned int server_counted_runs = 0;
+
+// tells how many of its requests ran, the status of a response does not
+static void server_test_counted (const HttpReceive *receive, const HttpRequest *request) {
+
+	(void) request;
+	(void) __atomic_add_fetch (&server_counted_runs, 1, __ATOMIC_SEQ_CST);
+	(void) http_response_json_msg_send (receive, HTTP_STATUS_OK, "counted");
+
+}
+
+// a request without the certificate that its endpoint requires gets only its 403, and its handler never runs
+static void server_test_certificate_refused (const TestCertificates *certificates) {
+
+	static const char *const methods[] = { "GET", "POST", "POST" };
+	static const char *const paths[] = { "/certified/endpoint", "/certified/endpoint", "/certified/group/pieces" };
+
+	TlsSettings *settings = server_test_tls_settings (certificates);
+	test_check_unsigned_eq (tls_settings_set_ca (settings, certificates->authority, NULL), 0, NULL);
+	tls_settings_set_client_verify (settings, TLS_CLIENT_VERIFY_OPTIONAL);
+
+	ServerTest *server = server_test_create (NULL, settings);
+	HttpGroup *certified = http_cerver_group_create (server->http_cerver, "certified");
+	http_endpoint_set_client_certificate (http_group_get (certified, "endpoint", server_test_counted), HTTP_CLIENT_CERTIFICATE_REQUIRED);
+	http_endpoint_set_client_certificate (http_group_post (certified, "endpoint", server_test_counted), HTTP_CLIENT_CERTIFICATE_REQUIRED);
+
+	HttpGroup *group = http_group_create (certified, "group");
+	http_group_set_client_certificate (group, HTTP_CLIENT_CERTIFICATE_REQUIRED);
+	http_endpoint_set_body_streaming (http_group_post (group, "pieces", server_test_counted), true);
+	server_test_run (server);
+
+	__atomic_store_n (&server_counted_runs, 0, __ATOMIC_SEQ_CST);
+
+	for (unsigned int idx = 0; idx < (sizeof (paths) / sizeof (const char *)); idx++) {
+		Http2TestClient client;
+		http2_client_open_tls (&client, server_test_tls_connect (
+			server->port, certificates, server_test_alpn_both, sizeof (server_test_alpn_both)
+		));
+		http2_client_start (&client, NULL, NULL, 0);
+		http2_client_request (&client, 1, methods[idx], paths[idx], NULL, 0, !idx);
+		if (idx) http2_client_send_data (&client, 1, "body", strlen ("body"), true);
+
+		Http2TestResponse response;
+		http2_client_response_init (&response, 1);
+		test_check (http2_client_collect (&client, &response, 1, HTTP2_TEST_CLIENT_TIMEOUT), "the response did not arrive");
+		test_check_unsigned_eq (response.status, HTTP_STATUS_FORBIDDEN, NULL);
+		http2_client_response_end (&response);
+
+		// nothing else of the stream comes after its response
+		Http2TestFrame frame;
+		while (http2_client_next (&client, &frame, HTTP2_TEST_CLIENT_QUIET)) {
+			test_check_false (frame.header.type == HTTP2_FRAME_TYPE_HEADERS);
+			test_check_false (frame.header.type == HTTP2_FRAME_TYPE_DATA);
+			http2_client_frame_delete (&frame);
+		}
+
+		http2_client_close (&client);
+	}
+
+	server_test_stop (server);
+	test_check_unsigned_eq (__atomic_load_n (&server_counted_runs, __ATOMIC_SEQ_CST), 0, "the handler of a refused request ran");
+
+}
+
 // a client that asks for new keys of TLS while its responses fill the socket gets all of them when it reads again
 static void server_test_update_unread (const TestCertificates *certificates, const bool ktls) {
 
@@ -6895,6 +6959,7 @@ static void test_server_start_guards (void) {
 	test_certificates_create (&certificates);
 
 	server_test_tls (&certificates);
+	server_test_certificate_refused (&certificates);
 	server_test_drain_unread_tls (&certificates);
 	server_test_listeners (&certificates);
 	server_test_listeners_routes (&certificates);
