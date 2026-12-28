@@ -82,6 +82,17 @@ CERVER_HIDDEN void connection_unreference (Connection *connection);
 
 /**
  * @internal
+ * @brief Shuts down the socket of a connection with attempt reconnect, that does not connect again.
+ *
+ * It does not wait for its update thread, and the connection is still the one of its client, that ends it. A connect that
+ * is in progress ends first, and then its socket is closed.
+ *
+ * @param[in,out] connection the connection
+ */
+CERVER_HIDDEN void connection_reconnect_stop (Connection *connection);
+
+/**
+ * @internal
  * @brief Deletes the packets of the send queue that were not sent.
  *
  * @param[in,out] connection a connection with a send queue, that has another reference than the ones of the packets

@@ -16,6 +16,7 @@
 #include "cerver/client/requests.h"
 #include "cerver/connection/connection.h"
 #include "cerver/connection/end.h"
+#include "cerver/connection/internal.h"
 #include "cerver/core/cerver.h"
 #include "cerver/handler/errors.h"
 #include "cerver/handler/handler.h"
@@ -429,6 +430,14 @@ u8 balancer_service_connect (
 	}
 
 	return retval;
+
+}
+
+void balancer_services_stop (Balancer *balancer) {
+
+	for (int i = 0; i < balancer->n_services; i++) {
+		if (balancer->services[i]) connection_reconnect_stop (balancer->services[i]->connection);
+	}
 
 }
 

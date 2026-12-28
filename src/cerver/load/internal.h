@@ -131,6 +131,18 @@ CERVER_HIDDEN u8 balancer_service_connect (
 
 /**
  * @internal
+ * @brief Shuts down the connections to the services, that do not connect again: a client that waits to send to one of
+ * them gets an error.
+ *
+ * It does not wait for any thread and does not release anything, client_teardown () ends the connections.
+ *
+ * @param[in,out] balancer the balancer; a reconnect thread, that balancer_teardown () ends before this, can still connect
+ * its service
+ */
+CERVER_HIDDEN void balancer_services_stop (Balancer *balancer);
+
+/**
+ * @internal
  * @brief Starts the thread that connects to a service that was down when the balancer started.
  *
  * @param[in] balancer the balancer
