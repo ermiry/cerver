@@ -493,7 +493,8 @@ CERVER_HIDDEN void http_connection_abort (HttpConnection *connection);
 /**
  * @internal
  * @brief Ends a connection that the loop owns when it still writes a response and its socket is full, before its send
- * timeout: the time of its cerver to stop is ending. Any other one does not change.
+ * timeout, or when it only waited for its client to close for HTTP_RECEIVE_DRAIN_EXPIRED_MILLISECONDS: the time of its
+ * cerver to stop is ending. Any other one does not change.
  *
  * @param[in,out] connection the connection
  */

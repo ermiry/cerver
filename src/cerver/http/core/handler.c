@@ -3096,19 +3096,43 @@ static int http_receive_handle_message_completed (llhttp_t *parser) {
 
 }
 
-// waits for more data of the client until the deadline
-static bool http_receive_drain_wait (const int sock_fd, const struct timespec *deadline) {
+// the time left of the deadline, that is a shorter one from the moment that the drain of the cerver expires
+static int http_receive_drain_remaining (const Cerver *cerver, struct timespec *deadline) {
+
+	const int timeout = (int) http_receive_drain_timeout (cerver);
+
+	int remaining = socket_deadline_remaining (deadline);
+	if (remaining > timeout) {
+		socket_deadline_create_milliseconds (deadline, (u32) timeout);
+		remaining = timeout;
+	}
+
+	return remaining;
+
+}
+
+// waits for more data of the client until the deadline, the drain of the cerver can expire while it waits
+static bool http_receive_drain_wait (const Cerver *cerver, const int sock_fd, struct timespec *deadline) {
 
 	struct pollfd descriptor = { sock_fd, POLLIN, 0 };
-	const int remaining = socket_deadline_remaining (deadline);
 
-	return (remaining > 0) && (poll (&descriptor, 1, remaining) > 0);
+	int ready = 0;
+	int remaining = http_receive_drain_remaining (cerver, deadline);
+	while (!ready && (remaining > 0)) {
+		ready = poll (
+			&descriptor, 1, (remaining < HTTP_RECEIVE_DRAIN_LOOK) ? remaining : HTTP_RECEIVE_DRAIN_LOOK
+		);
+
+		remaining = http_receive_drain_remaining (cerver, deadline);
+	}
+
+	return ready > 0;
 
 }
 
 // reads the data that the client already sent, up to HTTP_RECEIVE_DRAIN_SIZE bytes
 // with a deadline it waits for more data until it passes
-static void http_receive_drain (const int sock_fd, const struct timespec *deadline) {
+static void http_receive_drain (const Cerver *cerver, const int sock_fd, struct timespec *deadline) {
 
 	char buffer[HTTP_RECEIVE_DRAIN_BUFFER_SIZE];
 
@@ -3121,7 +3145,7 @@ static void http_receive_drain (const int sock_fd, const struct timespec *deadli
 
 		else {
 			draining = deadline && (received < 0) && ((errno == EAGAIN) || (errno == EWOULDBLOCK))
-				&& http_receive_drain_wait (sock_fd, deadline);
+				&& http_receive_drain_wait (cerver, sock_fd, deadline);
 		}
 	}
 
@@ -3135,7 +3159,7 @@ u8 http_receive_drain_available (const int sock_fd) {
 	u8 retval = 1;
 
 	if (sock_fd > -1) {
-		http_receive_drain (sock_fd, NULL);
+		http_receive_drain (NULL, sock_fd, NULL);
 		retval = 0;
 	}
 
@@ -3167,6 +3191,17 @@ void http_receive_connection_cut (Socket *socket) {
 
 }
 
+#define HTTP_RECEIVE_MILLISECONDS_PER_SECOND			1000
+
+// a cerver in the last second of its drain does not wait for a client that does not close as long as it always does
+u32 http_receive_drain_timeout (const Cerver *cerver) {
+
+	return __atomic_load_n (&cerver->drain_expired, __ATOMIC_ACQUIRE) ?
+		HTTP_RECEIVE_DRAIN_EXPIRED_MILLISECONDS :
+		(u32) HTTP_RECEIVE_DRAIN_TIMEOUT * HTTP_RECEIVE_MILLISECONDS_PER_SECOND;
+
+}
+
 // closes the connection after its response was sent
 // the data that the client already sent is read first,
 // because a close () with unread data answers with a RST that can destroy the response
@@ -3192,9 +3227,11 @@ void http_receive_close (
 		socket_end_writes (connection->socket);
 
 		struct timespec deadline;
-		socket_deadline_create (&deadline, HTTP_RECEIVE_DRAIN_TIMEOUT);
+		socket_deadline_create_milliseconds (&deadline, http_receive_drain_timeout (http_receive->cr->cerver));
 
-		http_receive_drain (sock_fd, (rejected && !http_receive->close_without_wait) ? &deadline : NULL);
+		http_receive_drain (
+			http_receive->cr->cerver, sock_fd, (rejected && !http_receive->close_without_wait) ? &deadline : NULL
+		);
 
 		connection_close (connection);
 	}
