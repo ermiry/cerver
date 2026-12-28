@@ -602,15 +602,22 @@ void connection_set_send_queue (
 	Connection *connection, int flags
 ) {
 
-	if (connection && !__atomic_load_n (&connection->send_queue, __ATOMIC_SEQ_CST)) {
-		JobQueue *send_queue = job_queue_create (JOB_QUEUE_TYPE_JOBS);
-		if (send_queue) {
-			connection->use_send_queue = true;
-			connection->send_flags = flags;
+	if (connection) {
+		// two handlers can set it at once: only the first one creates it
+		if (connection->state_mutex) (void) pthread_mutex_lock (connection->state_mutex);
 
-			// a handler can set it while another thread ends the connection
-			__atomic_store_n (&connection->send_queue, send_queue, __ATOMIC_SEQ_CST);
+		if (!__atomic_load_n (&connection->send_queue, __ATOMIC_SEQ_CST)) {
+			JobQueue *send_queue = job_queue_create (JOB_QUEUE_TYPE_JOBS);
+			if (send_queue) {
+				connection->use_send_queue = true;
+				connection->send_flags = flags;
+
+				// a handler can set it while another thread ends the connection
+				__atomic_store_n (&connection->send_queue, send_queue, __ATOMIC_SEQ_CST);
+			}
 		}
+
+		if (connection->state_mutex) (void) pthread_mutex_unlock (connection->state_mutex);
 	}
 
 }

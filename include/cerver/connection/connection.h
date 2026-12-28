@@ -214,7 +214,7 @@ struct _Connection {
 
 	/** @brief The state of the connection, read with connection_get_state (). */
 	ConnectionState state;
-	/** @brief Protects #state. */
+	/** @brief Protects #state and the creation of #send_queue. */
 	pthread_mutex_t *state_mutex;
 
 	/** @brief When the connection started. */
