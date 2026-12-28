@@ -120,6 +120,8 @@
 
 // the milliseconds between the pieces of a response that never ends: its client reads each one before the next
 #define SERVER_TEST_ENDLESS_PAUSE			(1 << 3)
+// 2^29 ns between the ones of a slow one
+#define SERVER_TEST_ENDLESS_SLOW_PAUSE		536870912L
 
 #define SERVER_TEST_BODY_PATH_SIZE			64
 
@@ -715,6 +717,22 @@ static void server_test_endless_handler (CerverHttpContext *context) {
 
 }
 
+// a response that never ends, with more time between its pieces than what the last cut of a drain takes
+static void server_test_endless_slow_handler (CerverHttpContext *context) {
+
+	test_check_unsigned_eq (cerver_http_response_stream_begin (context), 0, NULL);
+
+	test_counter_add (&server_test_entered);
+
+	const struct timespec pause = { 0, SERVER_TEST_ENDLESS_SLOW_PAUSE };
+	while (!cerver_http_response_stream_write (context, server_test_piece, sizeof (server_test_piece) - 1)) {
+		(void) nanosleep (&pause, NULL);
+	}
+
+	(void) cerver_http_response_stream_end (context);
+
+}
+
 static void server_test_held_file_handler (CerverHttpContext *context) {
 
 	server_test_hold ();
@@ -1033,6 +1051,10 @@ static void server_test_routes (CerverHttp *http_cerver) {
 	CerverHttpEndpoint *endless = cerver_http_group_get (group, "endless", server_test_endless_handler);
 	test_check_ptr (endless);
 	cerver_http_endpoint_set_pool (endless, HTTP_POOL_DEFAULT_NAME);
+
+	CerverHttpEndpoint *endless_slow = cerver_http_group_get (group, "endless/slow", server_test_endless_slow_handler);
+	test_check_ptr (endless_slow);
+	cerver_http_endpoint_set_pool (endless_slow, HTTP_POOL_DEFAULT_NAME);
 
 	CerverHttpEndpoint *file_held = cerver_http_group_get (group, "file/held", server_test_held_file_handler);
 	test_check_ptr (file_held);
@@ -5352,7 +5374,7 @@ static void *server_test_stop_reader (void *fd_ptr) {
 }
 
 // a response that never ends does not keep its cerver after its drain, with a client that reads all of it
-static void test_server_stop_endless (void) {
+static void server_test_stop_endless (const char *request) {
 
 	const size_t threads = server_test_event_threads_alive ();
 
@@ -5362,10 +5384,9 @@ static void test_server_stop_endless (void) {
 
 	const unsigned int entered = __atomic_load_n (&server_test_entered, __ATOMIC_SEQ_CST);
 
-	static const char request[] = { "GET /http2/endless HTTP/1.1\r\nHost: localhost\r\n\r\n" };
 	int fd = server_test_stop_connect (server->port);
-	const ssize_t sent = send (fd, request, sizeof (request) - 1, MSG_NOSIGNAL);
-	test_check (sent == (ssize_t) (sizeof (request) - 1), "send () failed");
+	const ssize_t sent = send (fd, request, strlen (request), MSG_NOSIGNAL);
+	test_check (sent == (ssize_t) strlen (request), "send () failed");
 	test_check_unsigned_eq (
 		test_wait_counter (&server_test_entered, entered + 1, TEST_WAIT_SECONDS), entered + 1, NULL
 	);
@@ -5383,6 +5404,25 @@ static void test_server_stop_endless (void) {
 
 	(void) close (fd);
 	free (server);
+
+}
+
+static void test_server_stop_endless (void) {
+
+	server_test_stop_endless ("GET /http2/endless HTTP/1.1\r\nHost: localhost\r\n\r\n");
+
+}
+
+static void test_server_stop_endless_slow (void) {
+
+	server_test_stop_endless ("GET /http2/endless/slow HTTP/1.1\r\nHost: localhost\r\n\r\n");
+
+}
+
+// its pieces are never sent
+static void test_server_stop_endless_head (void) {
+
+	server_test_stop_endless ("HEAD /http2/endless/slow HTTP/1.1\r\nHost: localhost\r\n\r\n");
 
 }
 
@@ -8017,6 +8057,8 @@ void http2_tests_server (void) {
 	test_run (test_server_stop_waits);
 	test_run (test_server_stop_file);
 	test_run (test_server_stop_endless);
+	test_run (test_server_stop_endless_slow);
+	test_run (test_server_stop_endless_head);
 	test_run (test_server_connection_requests);
 	test_run (test_server_settle_shared);
 	test_run (test_server_send_timeout);
