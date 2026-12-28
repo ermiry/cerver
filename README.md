@@ -43,7 +43,7 @@ Cerver started in 2018 as the multiplayer server of a game. Linux exposes a sock
 - **JWT authentication** with HMAC, RSA or ECDSA keys (HS, RS and ES of 256, 384 and 512 bits), validated against their algorithm when the cerver starts
 - **Uploads** of multipart forms, with their own limits and a path that never keeps the files of a request that failed
 - **JSON** to parse the bodies and to build the responses
-- **Responses** with files, streams and chunked bodies, ETag and 304, gzip, CORS by origin and the headers of every response
+- **Responses** with files, streams and chunked bodies, ETag and 304, gzip and Zstandard, CORS by origin and the headers of every response
 - **Behind a proxy**: the real address of the client from the trusted proxies, and a request id
 - **Metrics** of the routes, the requests and their responses, and the requests that their clients abandoned at each stage
 - **Admin routes** to inspect a running cerver

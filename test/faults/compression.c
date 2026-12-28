@@ -8,6 +8,7 @@
 #include <cerver/compression/deflate.h>
 #include <cerver/compression/gzip.h>
 #include <cerver/compression/inflate.h>
+#include <cerver/compression/zstd.h>
 
 #include <cerver/http/websockets/deflate.h>
 #include <cerver/http/websockets/frame.h>
@@ -24,6 +25,9 @@
 #define FAULTS_COMPRESSION_WINDOW_SIZE		((size_t) 1 << CERVER_INFLATE_MAX_WINDOW_BITS)
 
 #define FAULTS_COMPRESSION_OUTPUT_SIZE		(1 << 6)
+
+// the most content of a block of Zstandard
+#define FAULTS_COMPRESSION_ZSTD_BLOCK_SIZE	((size_t) 1 << 17)
 #define FAULTS_COMPRESSION_HELLO_SIZE		5
 
 // the most allocations of a compressor, with room to see that the runs end
@@ -143,6 +147,79 @@ static void test_faults_compression_gzip (void) {
 
 }
 
+// Zstandard without its state, whole and by pieces, and without the memory of its content
+static void test_faults_compression_zstd (void) {
+
+	u8 frame[FAULTS_COMPRESSION_OUTPUT_SIZE];
+	u8 output[FAULTS_COMPRESSION_OUTPUT_SIZE];
+	size_t frame_size = 0;
+
+	faults_arm (FAULTS_FUNCTION_MALLOC, true, FAULTS_ANY_SIZE);
+	test_check_false (cerver_zstd_compress ("hello", FAULTS_COMPRESSION_HELLO_SIZE, frame, sizeof (frame), &frame_size));
+	faults_disarm (FAULTS_FUNCTION_MALLOC);
+
+	test_check_true (cerver_zstd_compress ("hello", FAULTS_COMPRESSION_HELLO_SIZE, frame, sizeof (frame), &frame_size));
+
+	faults_arm (FAULTS_FUNCTION_MALLOC, true, FAULTS_ANY_SIZE);
+	test_check_int_eq (
+		(int) cerver_zstd_decompress (frame, frame_size, output, sizeof (output), NULL, NULL),
+		(int) CERVER_ZSTD_RESULT_MEMORY, NULL
+	);
+
+	faults_arm (FAULTS_FUNCTION_MALLOC, true, FAULTS_ANY_SIZE);
+	test_check_null_ptr (cerver_zstd_inflate_create ());
+	faults_disarm (FAULTS_FUNCTION_MALLOC);
+
+	CerverZstdInflate *zstd = cerver_zstd_inflate_create ();
+	test_check_ptr (zstd);
+
+	const u8 *input = frame;
+	size_t input_size = frame_size;
+	size_t produced = 0;
+
+	// it stays with its result until it starts again
+	faults_arm (FAULTS_FUNCTION_REALLOC, true, FAULTS_ANY_SIZE);
+	for (unsigned int idx = 0; idx < 2; idx++) {
+		test_check_int_eq (
+			(int) cerver_zstd_inflate_run (zstd, &input, &input_size, output, sizeof (output), &produced),
+			(int) CERVER_ZSTD_RESULT_MEMORY, NULL
+		);
+		faults_disarm (FAULTS_FUNCTION_REALLOC);
+	}
+
+	cerver_zstd_inflate_reset (zstd);
+	input = frame;
+	input_size = frame_size;
+	test_check_int_eq (
+		(int) cerver_zstd_inflate_run (zstd, &input, &input_size, output, sizeof (output), &produced),
+		(int) CERVER_ZSTD_RESULT_END, NULL
+	);
+	test_check_unsigned_eq (produced, FAULTS_COMPRESSION_HELLO_SIZE, NULL);
+	test_check (!memcmp (output, "hello", FAULTS_COMPRESSION_HELLO_SIZE), "the frame after the reset is wrong");
+
+	// a frame that says a window of 8 MB and has one byte takes the memory of a block, not the one of the window
+	static const u8 window[] = { 0x28, 0xB5, 0x2F, 0xFD, 0x00, 0x68, 0x09, 0x00, 0x00, 'a' };
+
+	cerver_zstd_inflate_delete (zstd);
+	zstd = cerver_zstd_inflate_create ();
+	test_check_ptr (zstd);
+
+	const unsigned int before = faults_triggered (FAULTS_FUNCTION_REALLOC);
+
+	input = window;
+	input_size = sizeof (window);
+	faults_arm (FAULTS_FUNCTION_REALLOC, true, FAULTS_COMPRESSION_ZSTD_BLOCK_SIZE);
+	test_check_int_eq (
+		(int) cerver_zstd_inflate_run (zstd, &input, &input_size, output, sizeof (output), &produced),
+		(int) CERVER_ZSTD_RESULT_MEMORY, NULL
+	);
+	test_check_unsigned_eq (faults_triggered (FAULTS_FUNCTION_REALLOC), before + 1, NULL);
+	faults_disarm (FAULTS_FUNCTION_REALLOC);
+
+	cerver_zstd_inflate_delete (zstd);
+
+}
+
 #ifndef CERVER_ZLIB
 
 // the same word as the payload of a WebSocket message (RFC 7692 section 7.2.3.1)
@@ -204,6 +281,7 @@ void faults_tests_compression (void) {
 	test_run (test_faults_compression_inflate_create);
 	test_run (test_faults_compression_deflate_create);
 	test_run (test_faults_compression_gzip);
+	test_run (test_faults_compression_zstd);
 
 	#ifndef CERVER_ZLIB
 	test_run (test_faults_compression_message);

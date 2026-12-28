@@ -131,6 +131,7 @@ static void http_route_settings_init (HttpRouteSettings *settings) {
 	settings->compression = false;
 	settings->compression_min_size = 0;
 	settings->compression_level = 0;
+	settings->compression_zstd = false;
 
 	http_route_settings_limits_init (settings);
 
@@ -259,6 +260,8 @@ static void http_route_settings_inherit (
 	if (missing & HTTP_ROUTE_SETTING_ETAG) resolved->etag = source->etag;
 
 	if (missing & HTTP_ROUTE_SETTING_COMPRESSION) resolved->compression = source->compression;
+
+	if (missing & HTTP_ROUTE_SETTING_COMPRESSION_ZSTD) resolved->compression_zstd = source->compression_zstd;
 
 	if (missing & HTTP_ROUTE_SETTING_COMPRESSION_MIN_SIZE) {
 		resolved->compression_min_size = source->compression_min_size;
@@ -651,6 +654,17 @@ void cerver_http_endpoint_set_compression (
 	if (endpoint) {
 		endpoint->settings.compression = compression;
 		endpoint->settings.set |= HTTP_ROUTE_SETTING_COMPRESSION;
+	}
+
+}
+
+void cerver_http_endpoint_set_compression_zstd (
+	HttpEndpoint *endpoint, const bool zstd
+) {
+
+	if (endpoint) {
+		endpoint->settings.compression_zstd = zstd;
+		endpoint->settings.set |= HTTP_ROUTE_SETTING_COMPRESSION_ZSTD;
 	}
 
 }
@@ -1331,6 +1345,17 @@ void cerver_http_group_set_compression (
 	if (group) {
 		group->settings.compression = compression;
 		group->settings.set |= HTTP_ROUTE_SETTING_COMPRESSION;
+	}
+
+}
+
+void cerver_http_group_set_compression_zstd (
+	HttpGroup *group, const bool zstd
+) {
+
+	if (group) {
+		group->settings.compression_zstd = zstd;
+		group->settings.set |= HTTP_ROUTE_SETTING_COMPRESSION_ZSTD;
 	}
 
 }

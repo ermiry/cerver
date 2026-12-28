@@ -174,6 +174,13 @@ struct HttpPool;
 #define HTTP_ROUTE_SETTING_BODY_STREAMING			(1 << 26)
 
 /**
+ * @brief #HttpRouteSettings::compression_zstd was set.
+ *
+ * @since 3.0b-37
+ */
+#define HTTP_ROUTE_SETTING_COMPRESSION_ZSTD			(1 << 27)
+
+/**
  * @brief The public key of the JWT was set.
  *
  * @since 3.0b-14
@@ -348,6 +355,13 @@ struct _HttpRouteSettings {
 	 * @since 3.0b-13
 	 */
 	int compression_level;
+
+	/**
+	 * @brief The responses that are compressed can use Zstandard; the one of the cerver when it was not set.
+	 *
+	 * @since 3.0b-37
+	 */
+	bool compression_zstd;
 
 	/**
 	 * @brief The milliseconds that a request has, from its first byte to the end of its response; 0 uses the

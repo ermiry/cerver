@@ -3,6 +3,19 @@
 The changes of each version that can break code, binaries or peers built with the version before it, the newest first.
 Unlike `CHANGELOG.md`, which only has the current version, every entry stays here.
 
+## 3.0b-37 (from 3.0b-36)
+
+The zstd format, and the responses that are compressed with it. `libcerver.so` only adds symbols, and no public struct
+changes.
+
+- **New: `cerver/compression/zstd.h`,** that `cerver/compression/compression.h` includes: `cerver_zstd_compress ()`,
+  `cerver_zstd_decompress ()` and a decompressor that takes a frame in pieces. The frames that need a dictionary or a
+  window over 8 MB (RFC 9659) are rejected.
+- **New: `cerver_http_set_compression_zstd ()`, `cerver_http_group_set_compression_zstd ()` and
+  `cerver_http_endpoint_set_compression_zstd ()`.** They are off, and they only work in the endpoints that already
+  compress their responses (`cerver_http_endpoint_set_compression ()`). With them, the entity tag that cerver writes
+  for a response compressed with zstd ends in `-zstd`; the one that a handler sets does not change.
+
 ## 3.0b-36 (from 3.0b-35)
 
 The body of a request can be taken while it arrives, instead of whole. `libcerver.so` only adds symbols, no public

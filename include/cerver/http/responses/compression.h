@@ -63,6 +63,31 @@ CERVER_PUBLIC bool cerver_http_compression_accepts_gzip (
 	const char *accept_encoding, const size_t length
 );
 
+/**
+ * @brief The value of the Content-Encoding of the bodies that are compressed with Zstandard.
+ *
+ * @since 3.0b-37
+ */
+#define HTTP_COMPRESSION_ZSTD_ENCODING				"zstd"
+
+/**
+ * @brief Compresses a body with Zstandard, in the memory of an arena.
+ *
+ * @param[in,out] arena the arena
+ * @param[in] data the body
+ * @param[in] length the length of the body
+ * @param[out] compressed the compressed body
+ * @param[out] compressed_length its length
+ * @return true if the body was compressed
+ * @note For the internal methods of cerver.
+ * @since 3.0b-37
+ */
+CERVER_PRIVATE bool cerver_http_compression_zstd (
+	struct Arena *arena,
+	const void *data, const size_t length,
+	void **compressed, size_t *compressed_length
+);
+
 /** @brief The formats of CerverHttpPrecompressed. */
 #define HTTP_COMPRESSION_N_FORMATS					3
 

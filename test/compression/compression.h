@@ -48,6 +48,8 @@ extern void compression_tests_deflate (void);
 
 extern void compression_tests_gzip (void);
 
+extern void compression_tests_zstd (void);
+
 #pragma region random
 
 static inline u64 compression_test_random (u64 *state) {

@@ -95,6 +95,18 @@ CERVER_EXPORT void cerver_http_set_compression_level (
 );
 
 /**
+ * @brief Sets whether the responses that are compressed can use Zstandard, in the endpoints and the groups that do not
+ * set their own (cerver_http_endpoint_set_compression_zstd ()).
+ *
+ * @param[in,out] http_cerver the CerverHttp, NULL is ignored
+ * @param[in] zstd true to use it, the default is false
+ * @since 3.0b-37
+ */
+CERVER_EXPORT void cerver_http_set_compression_zstd (
+	CerverHttp *http_cerver, const bool zstd
+);
+
+/**
  * @brief Sets from which peers the X-Forwarded-For and X-Real-IP headers are used to find the address of the
  * client (http_request_get_client_ip ()).
  *

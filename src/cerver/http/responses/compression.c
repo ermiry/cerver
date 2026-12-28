@@ -12,6 +12,7 @@
 #include "cerver/collections/arena.h"
 
 #include "cerver/compression/gzip.h"
+#include "cerver/compression/zstd.h"
 
 #include "cerver/http/core/public.h"
 
@@ -227,7 +228,7 @@ static const struct {
 
 } cerver_http_compression_formats[HTTP_COMPRESSION_N_FORMATS] = {
 	{ CERVER_HTTP_PRECOMPRESSED_BROTLI, { "br", NULL } },
-	{ CERVER_HTTP_PRECOMPRESSED_ZSTD, { "zstd", NULL } },
+	{ CERVER_HTTP_PRECOMPRESSED_ZSTD, { HTTP_COMPRESSION_ZSTD_ENCODING, NULL } },
 	{ CERVER_HTTP_PRECOMPRESSED_GZIP, { cerver_http_compression_gzip_name, cerver_http_compression_x_gzip_name } }
 };
 
@@ -368,6 +369,28 @@ bool cerver_http_compression_is_compressible (
 	}
 
 	return compressible;
+
+}
+
+bool cerver_http_compression_zstd (
+	Arena *arena,
+	const void *data, const size_t length,
+	void **compressed, size_t *compressed_length
+) {
+
+	bool done = false;
+
+	if (arena && data && length && compressed && compressed_length) {
+		const size_t bound = cerver_zstd_bound (length);
+
+		void *output = arena_alloc (arena, bound);
+		if (output && cerver_zstd_compress (data, length, output, bound, compressed_length)) {
+			*compressed = output;
+			done = true;
+		}
+	}
+
+	return done;
 
 }
 

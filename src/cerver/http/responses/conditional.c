@@ -56,9 +56,9 @@ static size_t cerver_http_etag_written (const int written) {
 
 }
 
-size_t cerver_http_etag_from_data (
+size_t cerver_http_etag_from_data_encoded (
 	const void *data, const size_t length,
-	const bool compressed, char *etag
+	const char *suffix, char *etag
 ) {
 
 	size_t etag_length = 0;
@@ -67,11 +67,22 @@ size_t cerver_http_etag_from_data (
 		etag_length = cerver_http_etag_written (snprintf (
 			etag, HTTP_ETAG_SIZE, HTTP_ETAG_DATA_FORMAT,
 			cerver_http_etag_hash (data, length),
-			compressed ? HTTP_ETAG_COMPRESSED_SUFFIX : ""
+			suffix
 		));
 	}
 
 	return etag_length;
+
+}
+
+size_t cerver_http_etag_from_data (
+	const void *data, const size_t length,
+	const bool compressed, char *etag
+) {
+
+	return cerver_http_etag_from_data_encoded (
+		data, length, compressed ? HTTP_ETAG_COMPRESSED_SUFFIX : "", etag
+	);
 
 }
 

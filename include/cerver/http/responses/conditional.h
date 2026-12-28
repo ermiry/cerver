@@ -35,6 +35,13 @@
  */
 #define HTTP_ETAG_COMPRESSED_SUFFIX		"-gzip"
 
+/**
+ * @brief What the entity tag of a body that is sent with Zstandard has after the one of its plain bytes.
+ *
+ * @since 3.0b-37
+ */
+#define HTTP_ETAG_ZSTD_SUFFIX			"-zstd"
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -54,6 +61,22 @@ struct _HttpRequest;
 CERVER_PUBLIC size_t cerver_http_etag_from_data (
 	const void *data, const size_t length,
 	const bool compressed, char *etag
+);
+
+/**
+ * @brief Writes the strong entity tag of a body, like cerver_http_etag_from_data (), with the suffix of its encoding.
+ *
+ * @param[in] data the body, it can be NULL only when length is 0
+ * @param[in] length the length of the body
+ * @param[in] suffix the suffix, an empty one for the plain body
+ * @param[out] etag where the entity tag is written, at least #HTTP_ETAG_SIZE bytes
+ * @return the length of the entity tag, 0 on error
+ * @note For the internal methods of cerver.
+ * @since 3.0b-37
+ */
+CERVER_PRIVATE size_t cerver_http_etag_from_data_encoded (
+	const void *data, const size_t length,
+	const char *suffix, char *etag
 );
 
 /**

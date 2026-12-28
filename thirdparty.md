@@ -80,3 +80,6 @@ they are not part of cerver.
 
 The vectors of the base64 of cerver follow a published technique, not the code of a project: Wojciech Muła and Daniel
 Lemire, "Faster Base64 Encoding and Decoding using AVX2 Instructions", ACM Transactions on the Web 12 (3), 2018.
+
+The Zstandard of cerver (`cerver/compression/zstd/`) is written from RFC 8878 and RFC 9659. The tables of its codes and
+the constants of its checksum are the ones that the format defines; the official library is not part of cerver.
