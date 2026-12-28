@@ -32,6 +32,7 @@
 #include "cerver/handler/errors.h"
 #include "cerver/handler/events.h"
 #include "cerver/handler/handler.h"
+#include "cerver/handler/internal.h"
 #include "cerver/network/network.h"
 #include "cerver/network/udp.h"
 #include "cerver/packets/packets.h"
@@ -498,6 +499,20 @@ u8 cerver_request_handlers_start (Cerver *cerver) {
 	}
 
 	return errors;
+
+}
+
+bool cerver_request_handlers_detach_current (Cerver *cerver) {
+
+	bool current = false;
+
+	for (unsigned int type = 0; type < CERVER_REQUEST_PACKET_TYPES; type++) {
+		for (u32 request = 0; !current && (request < cerver->request_handlers_size[type]); request++) {
+			current = handler_detach_current (cerver->request_handlers[type][request]);
+		}
+	}
+
+	return current;
 
 }
 
