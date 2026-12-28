@@ -326,7 +326,7 @@ struct _Client {
 	/** @brief The async connect and request threads that use the client, client_teardown () waits for them. */
 	unsigned int n_async_threads;
 
-	/** @brief Set by client_teardown (), it cancels the connect backoff of the connections. */
+	/** @brief Set by the teardown, it cancels the connect backoff of the connections and ends the handlers. */
 	bool teardown_requested;
 
 	/**
