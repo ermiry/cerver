@@ -131,6 +131,8 @@
 // a guard for a test that hangs
 #define SERVER_TEST_ALARM					(1 << 9)
 
+#define SERVER_TEST_EMPTY_PATH_SIZE			(1 << 6)
+
 static const char *server_test_json = { "{\"message\":\"hello\"}" };
 static const char *server_test_released = { "released" };
 static const char *server_test_pool = { "slow" };
@@ -1071,6 +1073,41 @@ static void server_test_status_handler (const HttpReceive *http_receive, const H
 
 }
 
+static void server_test_empty_stream (const HttpReceive *http_receive, const http_status status) {
+
+	HttpResponse *response = http_response_create (status, NULL, 0);
+	test_check_ptr (response);
+
+	test_check_unsigned_eq (http_response_stream_begin (http_receive, response), 0, NULL);
+	test_check_unsigned_eq (
+		http_response_stream_write (http_receive, server_test_released, strlen (server_test_released)), 0, NULL
+	);
+	test_check_unsigned_eq (http_response_stream_end (http_receive), 0, NULL);
+
+	http_response_delete (response);
+
+}
+
+// GET /empty/:kind/:status, a body with a status that can be one of the ones that do not have it
+static void server_test_empty_handler (const HttpReceive *http_receive, const HttpRequest *request) {
+
+	const char *kind = http_request_get_param_at_idx (request, 0)->str;
+	const http_status status = (http_status) atoi (http_request_get_param_at_idx (request, 1)->str);
+
+	if (!strcmp (kind, "text")) {
+		test_check_unsigned_eq (http_response_render_text (
+			http_receive, status, server_test_released, strlen (server_test_released)
+		), 0, NULL);
+	}
+
+	else if (!strcmp (kind, "file")) {
+		test_check_unsigned_eq (http_response_send_file (http_receive, status, "./test/web/public/index.html"), 0, NULL);
+	}
+
+	else server_test_empty_stream (http_receive, status);
+
+}
+
 // POST /pieces/gated, the body read by pieces once the gate opens: until then its handler reads nothing of it
 static void server_test_pieces_gated_handler (
 	const HttpReceive *http_receive, const HttpRequest *request
@@ -1798,6 +1835,10 @@ static void server_test_routes (HttpCerver *http_cerver) {
 	http_cerver_route_register (http_cerver, http_route_create (REQUEST_METHOD_GET, "piece", server_held_file_handler));
 	http_cerver_route_register (http_cerver, http_route_create (REQUEST_METHOD_GET, "small", server_held_small_handler));
 	http_cerver_route_register (http_cerver, http_route_create (REQUEST_METHOD_GET, "status", server_test_status_handler));
+
+	HttpGroup *empty = http_cerver_group_create (http_cerver, "empty");
+	test_check_ptr (empty);
+	test_check_ptr (http_group_get (empty, ":kind/:status", server_test_empty_handler));
 
 	HttpGroup *heads = http_cerver_group_create (http_cerver, "heads");
 	test_check_ptr (heads);
@@ -3783,6 +3824,42 @@ static void server_test_heads_compare (const char *path, const char *head, const
 
 	if (fields != compared) (void) fprintf (stderr, "%s: %u fields over HTTP/2, %u headers over HTTP/1.1\n", path, fields, compared);
 	test_check_unsigned_eq (fields, compared, "the head of HTTP/2 has fields that the one of HTTP/1.1 does not");
+
+}
+
+// the statuses without a body end with their HEADERS, whatever the handler sends
+static void test_server_empty (void) {
+
+	static const char *kinds[] = { "text", "file", "stream" };
+	static const unsigned int statuses[] = { HTTP_STATUS_NO_CONTENT, HTTP_STATUS_NOT_MODIFIED, HTTP_STATUS_OK };
+
+	ServerTest *server = server_test_start (NULL);
+
+	Http2TestClient client;
+	http2_client_connect (&client, server->port);
+
+	u32 stream_id = 1;
+	for (size_t kind = 0; kind < (sizeof (kinds) / sizeof (kinds[0])); kind++) {
+		for (size_t index = 0; index < (sizeof (statuses) / sizeof (statuses[0])); index++) {
+			char path[SERVER_TEST_EMPTY_PATH_SIZE] = { 0 };
+			(void) snprintf (path, sizeof (path), "/empty/%s/%u", kinds[kind], statuses[index]);
+
+			Http2TestResponse response;
+			http2_client_get (&client, stream_id, path, &response);
+			test_check_unsigned_eq (response.status, statuses[index], NULL);
+			test_check_true ((response.body_size > 0) == (statuses[index] == HTTP_STATUS_OK));
+
+			if (statuses[index] == HTTP_STATUS_NO_CONTENT) {
+				test_check_null_ptr (http2_client_response_field (&response, "content-length"));
+			}
+
+			http2_client_response_end (&response);
+			stream_id += 2;
+		}
+	}
+
+	http2_client_close (&client);
+	server_test_stop (server);
 
 }
 
@@ -10178,6 +10255,7 @@ static void server_tests_model (const CerverHandlerType handler_type, const unsi
 	test_run (test_server_drain_busy);
 	test_run (test_server_drain_unread);
 	test_run (test_server_response_interrupted);
+	test_run (test_server_empty);
 	test_run (test_server_heads);
 	test_run (test_server_response_guards);
 	test_run (test_server_response_cut);
