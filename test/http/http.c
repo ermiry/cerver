@@ -839,6 +839,9 @@ int main (void) {
 	// the connections that are kept between requests
 	http_tests_keepalive ();
 
+	// the pairs that a query and a form can have
+	http_tests_values ();
+
 	// the pools of threads of the routes, and the health and ready routes
 	http_tests_pools ();
 
