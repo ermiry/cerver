@@ -539,7 +539,8 @@ ssize_t tls_connection_ktls_send (
 	struct timespec deadline;
 	socket_deadline_create_milliseconds (&deadline, TLS_CLOSE_TIMEOUT_MILLISECONDS);
 
-	const int flags = connection->closing_now ? (MSG_DONTWAIT | MSG_NOSIGNAL) : MSG_NOSIGNAL;
+	// the mutex is held: a socket that blocks would keep it for as long as its client does not read
+	const int flags = MSG_DONTWAIT | MSG_NOSIGNAL;
 
 	ssize_t sent = -1;
 	bool sending = true;
@@ -549,7 +550,7 @@ ssize_t tls_connection_ktls_send (
 			send (connection->fd, data, size, flags);
 
 		sending = (sent < 0) && ((errno == EINTR) || (
-			!connection->closing_now && tls_connection_would_block (errno)
+			!connection->sending_now && tls_connection_would_block (errno)
 				&& tls_connection_wait (connection->fd, POLLOUT, &deadline)
 		));
 	}
@@ -946,8 +947,9 @@ static CryptoTlsResult tls_connection_session_read (
 
 // one decryption with the mutex held; what the provider wrote while it read (an alert, a ticket, a key update)
 // is sent if the socket takes it now, the rest waits for the next send
+// a read that does not wait does not wait either to send the records that answer to what it read
 static CryptoTlsResult tls_connection_receive_step (
-	TlsConnection *connection, void *buffer, const size_t size, size_t *read
+	TlsConnection *connection, void *buffer, const size_t size, const bool now, size_t *read
 ) {
 
 	CryptoTlsResult result = CRYPTO_TLS_RESULT_FAILED;
@@ -965,7 +967,9 @@ static CryptoTlsResult tls_connection_receive_step (
 
 	else if (!connection->failed) {
 		const u64 appended = connection->output_appended;
+		connection->sending_now = now;
 		result = tls_connection_session_read (connection, buffer, size, read);
+		connection->sending_now = false;
 		const u64 answers = connection->output_appended - appended;
 
 		if (result == CRYPTO_TLS_RESULT_CLOSED) connection->received_close = true;
@@ -996,7 +1000,9 @@ ssize_t tls_connection_receive (
 
 	while (receiving) {
 		size_t read = 0;
-		const CryptoTlsResult result = tls_connection_receive_step (connection, buffer, size, &read);
+		const CryptoTlsResult result = tls_connection_receive_step (
+			connection, buffer, size, (flags & MSG_DONTWAIT) != 0, &read
+		);
 
 		if (result == CRYPTO_TLS_RESULT_DONE) {
 			retval = (ssize_t) read;
@@ -1358,6 +1364,15 @@ u8 tls_connection_send_file_until (
 
 #pragma region close
 
+// the close_notify with the mutex held; with kTLS the alert leaves at once, so it only goes after the data that waits
+static void tls_connection_close_session (TlsConnection *connection) {
+
+	if (!connection->ktls_send || !tls_buffer_used (&connection->output)) {
+		cerver_crypto_provider_tls_session_close (connection->session);
+	}
+
+}
+
 void tls_connection_close (TlsConnection *connection) {
 
 	struct timespec deadline;
@@ -1375,7 +1390,7 @@ void tls_connection_close (TlsConnection *connection) {
 		if (connection->ktls_send) (void) tls_connection_flush_until (connection, target, &deadline, NULL, &error);
 
 		(void) pthread_mutex_lock (&connection->mutex);
-		cerver_crypto_provider_tls_session_close (connection->session);
+		tls_connection_close_session (connection);
 		target = connection->output_appended;
 		(void) pthread_mutex_unlock (&connection->mutex);
 
@@ -1392,15 +1407,12 @@ void tls_connection_cut (TlsConnection *connection) {
 
 }
 
-// the close_notify with the mutex held; with kTLS the alert leaves at once, so it only goes after the data
-// that waits, and a socket that does not take that data now gets no alert
+// a socket that does not take the data that waits now gets no alert
 static void tls_connection_close_notify_now (TlsConnection *connection) {
 
 	if (connection->ktls_send) (void) tls_connection_output_send_once (connection);
 
-	if (!connection->ktls_send || !tls_buffer_used (&connection->output)) {
-		cerver_crypto_provider_tls_session_close (connection->session);
-	}
+	tls_connection_close_session (connection);
 
 }
 
@@ -1410,9 +1422,9 @@ static void tls_connection_close_now_locked (TlsConnection *connection) {
 	if (closing) {
 		connection->sent_close = true;
 
-		connection->closing_now = true;
+		connection->sending_now = true;
 		tls_connection_close_notify_now (connection);
-		connection->closing_now = false;
+		connection->sending_now = false;
 	}
 
 	(void) tls_connection_output_send_once (connection);
