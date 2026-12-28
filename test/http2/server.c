@@ -233,18 +233,19 @@ static const char *server_test_http1_unfinished = {
 #define SERVER_TEST_HEADS_REQUEST_FORMAT	"GET %s HTTP/1.1\r\nHost: localhost\r\n%s%s%s%s\r\n"
 #define SERVER_TEST_HEADS_ZIP_SIZE			(1 << 12)
 #define SERVER_TEST_HEADS_ZIP_BYTE			'z'
-#define SERVER_TEST_N_HEADS					5
+#define SERVER_TEST_N_HEADS					6
 #define SERVER_TEST_N_HEADS_SKIPPED			4
 static const char *server_test_heads_paths[SERVER_TEST_N_HEADS] = {
-	"/heads/own", "/heads/raw", "/json", "/pieces/unread", "/heads/zip"
+	"/heads/own", "/heads/raw", "/json", "/pieces/unread", "/heads/zip", "/heads/tagged"
 };
 
 // the header that a request adds, the status of its response, and whether its body is text that is compared
 static const Http2TestField server_test_heads_fields[SERVER_TEST_N_HEADS] = {
-	{ NULL, NULL }, { NULL, NULL }, { NULL, NULL }, { "if-none-match", "*" }, { "accept-encoding", "gzip" }
+	{ NULL, NULL }, { NULL, NULL }, { NULL, NULL }, { "if-none-match", "*" }, { "accept-encoding", "gzip" },
+	{ "accept-encoding", "gzip" }
 };
-static const unsigned int server_test_heads_statuses[SERVER_TEST_N_HEADS] = { 200, 200, 200, 304, 200 };
-static const bool server_test_heads_text[SERVER_TEST_N_HEADS] = { true, true, true, true, false };
+static const unsigned int server_test_heads_statuses[SERVER_TEST_N_HEADS] = { 200, 200, 200, 304, 200, 200 };
+static const bool server_test_heads_text[SERVER_TEST_N_HEADS] = { true, true, true, true, false, false };
 static const char *server_test_heads_skipped[SERVER_TEST_N_HEADS_SKIPPED] = {
 	"connection", "keep-alive", "transfer-encoding", "date"
 };
@@ -1056,6 +1057,26 @@ static void server_test_heads_zip_handler (const HttpReceive *http_receive, cons
 	(void) memset (text, SERVER_TEST_HEADS_ZIP_BYTE, sizeof (text));
 
 	(void) http_response_render_text (http_receive, HTTP_STATUS_OK, text, sizeof (text));
+
+}
+
+// GET /heads/tagged, the same with the Vary and the entity tag of its application
+static void server_test_heads_tagged_handler (const HttpReceive *http_receive, const HttpRequest *request) {
+
+	(void) request;
+
+	char text[SERVER_TEST_HEADS_ZIP_SIZE];
+	(void) memset (text, SERVER_TEST_HEADS_ZIP_BYTE, sizeof (text));
+
+	HttpResponse *response = http_response_get ();
+	http_response_set_status (response, HTTP_STATUS_OK);
+	(void) http_response_add_header (response, HTTP_HEADER_CONTENT_TYPE, "text/plain");
+	(void) http_response_add_content_length_header (response, sizeof (text));
+	(void) http_response_header_add_with_name (response, "Vary", "Cookie");
+	(void) http_response_add_header (response, HTTP_HEADER_ETAG, "\"own-1\"");
+	(void) http_response_set_data_ref (response, text, sizeof (text));
+	(void) http_response_send (response, http_receive);
+	http_response_return (response);
 
 }
 
@@ -1884,6 +1905,11 @@ static void server_test_routes (HttpCerver *http_cerver) {
 	HttpEndpoint *zip = http_group_get (heads, "zip", server_test_heads_zip_handler);
 	test_check_ptr (zip);
 	http_endpoint_set_compression (zip, true);
+
+	HttpEndpoint *tagged = http_group_get (heads, "tagged", server_test_heads_tagged_handler);
+	test_check_ptr (tagged);
+	http_endpoint_set_compression (tagged, true);
+
 	http_cerver_route_register (http_cerver, http_route_create (REQUEST_METHOD_GET, "large", server_test_large_handler));
 	http_cerver_route_register (http_cerver, http_route_create (REQUEST_METHOD_GET, "counted", server_test_counted_handler));
 	http_cerver_route_register (http_cerver, http_route_create (REQUEST_METHOD_GET, "block", server_test_block_handler));
@@ -5582,11 +5608,9 @@ static void test_server_stream_aborted (void) {
 	http2_client_request (&client, 9, "GET", "/left", NULL, 0, true);
 	server_test_wait_gone_started (1);
 
-	Http2TestFrame head;
-	test_check (http2_client_next (&client, &head, HTTP2_TEST_CLIENT_TIMEOUT), "the head did not arrive");
-	test_check_unsigned_eq (head.header.type, HTTP2_FRAME_TYPE_HEADERS, NULL);
-	test_check_unsigned_eq (head.header.stream_id, 9, NULL);
-	http2_client_frame_delete (&head);
+	http2_client_response_init (&response, 9);
+	http2_client_head (&client, &response);
+	http2_client_response_end (&response);
 
 	http2_client_send_word (&client, HTTP2_FRAME_TYPE_RST_STREAM, 9, HTTP2_ERROR_CANCEL);
 	server_test_wait_gone_seen (1);
@@ -6580,6 +6604,70 @@ static void server_test_unread_open (
 
 }
 
+static unsigned int server_counted_runs = 0;
+
+// tells how many of its requests ran, the status of a response does not
+static void server_test_counted (const HttpReceive *receive, const HttpRequest *request) {
+
+	(void) request;
+	(void) __atomic_add_fetch (&server_counted_runs, 1, __ATOMIC_SEQ_CST);
+	(void) http_response_json_msg_send (receive, HTTP_STATUS_OK, "counted");
+
+}
+
+// a request without the certificate that its endpoint requires gets only its 403, and its handler never runs
+static void server_test_certificate_refused (const TestCertificates *certificates) {
+
+	static const char *const methods[] = { "GET", "POST", "POST" };
+	static const char *const paths[] = { "/certified/endpoint", "/certified/endpoint", "/certified/group/pieces" };
+
+	TlsSettings *settings = server_test_tls_settings (certificates);
+	test_check_unsigned_eq (tls_settings_set_ca (settings, certificates->authority, NULL), 0, NULL);
+	tls_settings_set_client_verify (settings, TLS_CLIENT_VERIFY_OPTIONAL);
+
+	ServerTest *server = server_test_create (NULL, settings);
+	HttpGroup *certified = http_cerver_group_create (server->http_cerver, "certified");
+	http_endpoint_set_client_certificate (http_group_get (certified, "endpoint", server_test_counted), HTTP_CLIENT_CERTIFICATE_REQUIRED);
+	http_endpoint_set_client_certificate (http_group_post (certified, "endpoint", server_test_counted), HTTP_CLIENT_CERTIFICATE_REQUIRED);
+
+	HttpGroup *group = http_group_create (certified, "group");
+	http_group_set_client_certificate (group, HTTP_CLIENT_CERTIFICATE_REQUIRED);
+	http_endpoint_set_body_streaming (http_group_post (group, "pieces", server_test_counted), true);
+	server_test_run (server);
+
+	__atomic_store_n (&server_counted_runs, 0, __ATOMIC_SEQ_CST);
+
+	for (unsigned int idx = 0; idx < (sizeof (paths) / sizeof (const char *)); idx++) {
+		Http2TestClient client;
+		http2_client_open_tls (&client, server_test_tls_connect (
+			server->port, certificates, server_test_alpn_both, sizeof (server_test_alpn_both)
+		));
+		http2_client_start (&client, NULL, NULL, 0);
+		http2_client_request (&client, 1, methods[idx], paths[idx], NULL, 0, !idx);
+		if (idx) http2_client_send_data (&client, 1, "body", strlen ("body"), true);
+
+		Http2TestResponse response;
+		http2_client_response_init (&response, 1);
+		test_check (http2_client_collect (&client, &response, 1, HTTP2_TEST_CLIENT_TIMEOUT), "the response did not arrive");
+		test_check_unsigned_eq (response.status, HTTP_STATUS_FORBIDDEN, NULL);
+		http2_client_response_end (&response);
+
+		// nothing else of the stream comes after its response
+		Http2TestFrame frame;
+		while (http2_client_next (&client, &frame, HTTP2_TEST_CLIENT_QUIET)) {
+			test_check_false (frame.header.type == HTTP2_FRAME_TYPE_HEADERS);
+			test_check_false (frame.header.type == HTTP2_FRAME_TYPE_DATA);
+			http2_client_frame_delete (&frame);
+		}
+
+		http2_client_close (&client);
+	}
+
+	server_test_stop (server);
+	test_check_unsigned_eq (__atomic_load_n (&server_counted_runs, __ATOMIC_SEQ_CST), 0, "the handler of a refused request ran");
+
+}
+
 // a client that asks for new keys of TLS while its responses fill the socket gets all of them when it reads again
 static void server_test_update_unread (const TestCertificates *certificates, const bool ktls) {
 
@@ -6869,6 +6957,7 @@ static void test_server_start_guards (void) {
 	test_certificates_create (&certificates);
 
 	server_test_tls (&certificates);
+	server_test_certificate_refused (&certificates);
 	server_test_drain_unread_tls (&certificates);
 	server_test_listeners (&certificates);
 	server_test_listeners_routes (&certificates);

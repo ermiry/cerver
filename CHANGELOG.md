@@ -1,17 +1,19 @@
 ## General
-- Keeping one thread in the handlers of a client that restarts
-- Waiting for all the handlers of a client that is being deleted
-- Sending files with kTLS only while the client can take them
-- Writing the records of kTLS without blocking on the socket
-- Added the new changes of 2.1b-43 to the incompatibilities
+- Added the new changes of Beta 2.2b-1 to incompatibilities
 
 ## HTTP
-- Waiting less for clients that do not close as the drain ends
-- Marking the lists of pairs that a request has as deprecated
+- Keeping the connection of a body that cerver compressed
+- Never compressing a body that sets its Transfer-Encoding
+- Telling the clients of a rejection that it ends its connection
+- Documenting the responses of the authentication handlers
+- Stopping the parser at the end of a request that is refused
+- Documenting when a rejection ends a HTTP/1.1 connection
 
 ## Tests
-- Added the tests of the handlers in a client that starts again
-- Starting the tests of each HTTP cerver with its threads idle
-- Added the test of a late response with a client that is open
-- Added the tests of kTLS with clients that do not read at all
-- Waiting for the line of each request in the tests of the logs
+- Added the tests of the compressed bodies in connections
+- Added the tests of bodies without a length or with chunks
+- Added the tests of the rejections that write their response
+- Added the test of the end of the requests that are refused
+- Stopping the tests of a build with UBSan at their first error
+- Leaving the generated parser of llhttp out of the coverage
+- Reading the head of a stream with its fields in the h2 tests

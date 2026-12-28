@@ -339,6 +339,8 @@ typedef struct _CerverTls {
 
 	/** @internal @brief The signal that reloads the certificates, 0 without one. */
 	int reload_signal;
+	/** @internal @brief The thread of cerver_start () took it before cerver blocked it there. */
+	bool reload_signal_blocked;
 	/** @internal @brief The files are watched to reload them. */
 	bool reload_watch;
 	/** @internal @brief The milliseconds that the watch waits for the files to settle. */
@@ -792,6 +794,15 @@ CERVER_HIDDEN void cerver_tls_delete (void *tls_ptr);
  * @retval 1 the certificates or the settings failed, or a thread could not start
  */
 CERVER_HIDDEN u8 cerver_tls_start (struct _Cerver *cerver);
+
+/**
+ * @internal
+ * @brief The thread of cerver_start () takes again the signals that reload the certificates, that cerver_tls_start ()
+ * blocked in it; called by cerver_start () before it returns.
+ *
+ * @param[in,out] cerver the cerver
+ */
+CERVER_HIDDEN void cerver_tls_signals_restore (struct _Cerver *cerver);
 
 /**
  * @internal

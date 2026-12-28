@@ -80,7 +80,7 @@ typedef struct FileReceiveWait {
 } FileReceiveWait;
 
 // a received file is always a new one, a path that exists is not opened
-#define FILES_RECEIVE_OPEN_FLAGS		(O_CREAT | O_WRONLY | O_EXCL)
+#define FILES_RECEIVE_OPEN_FLAGS		(O_CREAT | O_WRONLY | O_EXCL | O_CLOEXEC)
 #define FILES_RECEIVE_FILE_MODE			0777
 
 // the bytes that a file of a connection with TLS is decrypted in: 2^16

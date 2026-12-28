@@ -418,6 +418,30 @@ struct _Connection {
 	bool ended;
 
 	/**
+	 * @brief Only the update thread closes the socket, any other one asks for it. With #mutex, only cerver sets it.
+	 * @since 2.1.1
+	 */
+	bool update_closes;
+
+	/**
+	 * @brief Another thread started the connection while it had its update thread. With #mutex, only cerver sets it.
+	 * @since 2.1.1
+	 */
+	bool started_again;
+
+	/**
+	 * @brief Another thread connects the connection again, so its update thread ends. With #mutex, only cerver sets it.
+	 * @since 2.1.1
+	 */
+	bool replaced;
+
+	/**
+	 * @brief The update thread connected the connection again in one of its handlers. Only that thread uses it.
+	 * @since 2.1.1
+	 */
+	bool restarted;
+
+	/**
 	 * @brief The client of the packets that have a reference to the connection, with a reference of its own that is given
 	 * back with the last one of the connection. Only cerver uses it.
 	 * @since 2.0.5
@@ -699,6 +723,10 @@ CERVER_PUBLIC void connection_set_custom_receive (
 /**
  * @brief Enables the send queue of the connection: connection_send_packet () queues its packets, and a dedicated
  * thread, created when the connection starts and joined when it is destroyed, sends them.
+ *
+ * It is for the connection of a client, before client_connection_start (). When it is set later, or in a connection that
+ * a cerver accepted, no thread sends the packets: they stay in the queue until the connection ends, and then they are
+ * deleted. Use packet_send () there.
  *
  * @param[in,out] connection the connection, one that already has a send queue keeps it and its flags
  * @param[in] flags the flags of the sends

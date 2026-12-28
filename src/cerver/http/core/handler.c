@@ -1282,6 +1282,26 @@ static bool http_receive_handle_auth_custom_result (HttpReceive *http_receive, c
 
 }
 
+// calls the authentication handler of a route: a response that it writes is the one of a rejection, whose connection is
+// closed, and it is written before cerver has the verdict. Without the connection kept meanwhile, the response says it.
+// The handler can not leave its response for later: the one of a request is always written before its handler returns
+static unsigned int http_receive_authentication_run (
+	HttpReceive *http_receive,
+	const HttpRouteSettings *found, HttpRequest *request
+) {
+
+	const bool keep_alive = http_receive->keep_alive;
+
+	http_receive->keep_alive = false;
+
+	const unsigned int result = found->authentication_handler (http_receive, request);
+
+	if (!http_receive->responded) http_receive->keep_alive = keep_alive;
+
+	return result;
+
+}
+
 // returns true if the route's custom authentication handler accepts the request
 static bool http_receive_handle_select_auth_custom (
 	HttpReceive *http_receive,
@@ -1292,7 +1312,7 @@ static bool http_receive_handle_select_auth_custom (
 
 	if (found->authentication_handler) {
 		authenticated = http_receive_handle_auth_custom_result (
-			http_receive, found->authentication_handler (http_receive, request)
+			http_receive, http_receive_authentication_run (http_receive, found, request)
 		);
 	}
 
@@ -2061,7 +2081,9 @@ static int http_receive_headers_authorize_handle (HttpReceive *http_receive) {
 
 	if (endpoint) {
 		if (http_receive_client_certificate_missing (endpoint, request)) {
-			return http_receive_reject (http_receive, forbidden_error, HTTP_RECEIVE_STATUS_REJECTED);
+			return http_receive_parser_result (
+				http_receive_reject (http_receive, forbidden_error, HTTP_RECEIVE_STATUS_REJECTED)
+			);
 		}
 
 		// the preflight of an admin route has no credentials: it is not authenticated, and its body is never saved
@@ -2219,7 +2241,8 @@ static int http_receive_handle_headers_completed (llhttp_t *parser) {
 		return HPE_PAUSED;
 	}
 
-	return authorized;
+	// any other value than the ones of the parser would only tell it that the request has no body
+	return http_receive_parser_result (authorized);
 
 }
 
@@ -3057,6 +3080,25 @@ void http_receive_message_complete (HttpReceive *http_receive) {
 
 }
 
+// a request that was refused already has its response, its parser had to stop with it
+static bool http_receive_is_refused (const HttpReceive *http_receive) {
+
+	bool refused = false;
+
+	switch (http_receive->receive_status) {
+		case HTTP_RECEIVE_STATUS_TIMEOUT:
+		case HTTP_RECEIVE_STATUS_PARSER_ERROR:
+		case HTTP_RECEIVE_STATUS_LIMIT:
+		case HTTP_RECEIVE_STATUS_REJECTED:
+		case HTTP_RECEIVE_STATUS_UPLOAD_ERROR: refused = true; break;
+
+		default: break;
+	}
+
+	return refused;
+
+}
+
 // the endpoint and its authentication were resolved in on_headers_complete,
 // now that the body is complete the request is handled
 // the request of an event loop is not handled in the parser: its loop answers it or gives it to the pool
@@ -3076,7 +3118,7 @@ static int http_receive_handle_message_completed (llhttp_t *parser) {
 		return HPE_PAUSED;
 	}
 
-	if (http_receive_parts_end (http_receive)) return HTTP_RECEIVE_PARSER_STOP;
+	if (http_receive_parts_end (http_receive) || http_receive_is_refused (http_receive)) return HTTP_RECEIVE_PARSER_STOP;
 
 	http_receive->receive_status = HTTP_RECEIVE_STATUS_COMPLETED;
 	http_receive->stage = HTTP_STAGE_HANDLER;

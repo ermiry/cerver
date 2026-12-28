@@ -8,6 +8,7 @@
 #define _CERVER_ADMIN_INTERNAL_H_
 
 #include <stdbool.h>
+#include <time.h>
 
 #include "cerver/types/types.h"
 
@@ -17,6 +18,7 @@
 #include "cerver/admin/cerver.h"
 #include "cerver/admin/stats.h"
 #include "cerver/connection/connection.h"
+#include "cerver/packets/packets.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -48,6 +50,19 @@ CERVER_HIDDEN void admin_cerver_stats_delete (AdminCerverStats *admin_cerver_sta
  */
 CERVER_HIDDEN void admin_cerver_packet_send_update_stats (
 	AdminCerverStats *stats, PacketType packet_type, size_t sent
+);
+
+/**
+ * @internal
+ * @brief Works as admin_send_packet (), but it does not wait after a deadline, see packet_send_to_until ().
+ *
+ * @param[in] admin the admin
+ * @param[in] packet the packet
+ * @param[in] deadline the deadline (CLOCK_MONOTONIC), many sends can share it
+ * @return 0 on success, 1 on error
+ */
+CERVER_HIDDEN u8 admin_send_packet_until (
+	const Admin *admin, const Packet *packet, const struct timespec *deadline
 );
 
 /**

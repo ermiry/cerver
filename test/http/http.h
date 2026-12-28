@@ -72,6 +72,8 @@ extern void http_tests_server_children (void);
 
 extern void http_tests_keepalive (void);
 
+extern void http_tests_compressed (void);
+
 extern void http_tests_pools (void);
 
 extern void http_tests_remote (void);
