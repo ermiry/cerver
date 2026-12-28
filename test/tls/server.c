@@ -1245,6 +1245,31 @@ static void test_server_start_errors (const TestCertificates *certificates) {
 	(void) tls_settings_set_ciphers (ciphers, "TLS_NOT_A_CIPHER", NULL);
 	server_check_start_fails (ciphers);
 
+	// the ciphers that do not authenticate the cerver or that do not encrypt, also next to a good one
+	static const char *refused[] = {
+		"TLS_DH_anon_WITH_AES_128_GCM_SHA256", "TLS_ECDH_anon_WITH_AES_128_CBC_SHA",
+		"TLS_ECDHE_ECDSA_WITH_NULL_SHA", "TLS_RSA_WITH_NULL_SHA256",
+		"TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256:TLS_ECDH_anon_WITH_AES_128_CBC_SHA"
+	};
+
+	for (size_t index = 0; index < (sizeof (refused) / sizeof (refused[0])); index++) {
+		TlsSettings *settings = server_settings (certificates);
+		test_check_unsigned_eq (tls_settings_set_ciphers (settings, refused[index], NULL), 0, NULL);
+		server_check_start_fails (settings);
+	}
+
+	// one of TLS 1.3 that only has integrity
+	TlsSettings *integrity = server_settings (certificates);
+	test_check_unsigned_eq (tls_settings_set_ciphers (integrity, NULL, "TLS_SHA256_SHA256"), 0, NULL);
+	server_check_start_fails (integrity);
+
+	// one that only lowers the security is still taken
+	TlsSettings *lower = server_settings (certificates);
+	test_check_unsigned_eq (tls_settings_set_ciphers (
+		lower, "TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA", "TLS_AES_128_GCM_SHA256"
+	), 0, NULL);
+	server_stop (server_start (lower));
+
 	// a cerver with an event loop has TLS since 2.1b-23
 	Cerver *events = cerver_create_web ("tls-events", server_port++, CERVER_DEFAULT_CONNECTION_QUEUE);
 	cerver_set_handler_type (events, CERVER_HANDLER_TYPE_EVENTS);
