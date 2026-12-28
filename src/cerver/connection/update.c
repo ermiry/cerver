@@ -124,10 +124,13 @@ static void connection_update_receive (
 
 	connection->receive_handle.state = RECEIVE_HANDLE_STATE_NORMAL;
 
+	// another thread can be closing it
+	(void) pthread_mutex_lock (&connection->socket->close_mutex);
 	(void) sock_set_timeout (
 		connection->socket->sock_fd,
 		connection->update_timeout
 	);
+	(void) pthread_mutex_unlock (&connection->socket->close_mutex);
 
 	// check if we have a custom receive method
 	if (connection->custom_receive) {
