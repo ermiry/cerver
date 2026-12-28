@@ -3,6 +3,18 @@
 The changes of each version that can break code, binaries or peers built with the version before it, the newest first.
 Unlike `CHANGELOG.md`, which only has the current version, every entry stays here.
 
+## 2.1.1 (from 2.1)
+
+An application does not need to be built again: the API only has two new functions.
+
+- **A request with more than 4096 pairs in its query, or in its form (a body with the type
+  `application/x-www-form-urlencoded`), is answered with 400 and its handler does not run.** Its connection is closed
+  after the response; in HTTP/2 only its stream ends. `http_pairs_set_max ()` sets another number for the whole
+  process, and with 0 there is no limit, like before.
+- **`http_parse_query_into_pairs ()` returns NULL for a query with more pairs than that limit.** A query without pairs
+  still gets an empty list.
+- **`arena_reset ()` keeps up to a mebibyte of the chunks of an arena,** and releases the rest; it kept all of them.
+
 ## 2.1 (from 2.0.11)
 
 The 2.1 is the 2.0 with an event loop, real keep alive, named pools, WebSocket, TLS, HTTP/2, a client of HTTP requests
