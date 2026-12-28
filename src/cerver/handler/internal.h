@@ -32,6 +32,35 @@ CERVER_HIDDEN bool handler_stop_until (Handler *handler, const struct timespec *
 
 /**
  * @internal
+ * @brief Whether the current thread is the one of a handler with a queue.
+ *
+ * @param[in] handler the handler, it can be NULL
+ * @return true when the thread runs the handler
+ */
+CERVER_HIDDEN bool handler_is_current (const Handler *handler);
+
+/**
+ * @internal
+ * @brief Detaches a handler with a queue when the current thread is the one of it, because nothing joins it later.
+ *
+ * @param[in,out] handler the handler, it can be NULL
+ * @return true when the thread runs the handler
+ */
+CERVER_HIDDEN bool handler_detach_current (Handler *handler);
+
+struct _Cerver;
+
+/**
+ * @internal
+ * @brief Whether the current thread runs a direct handler with a packet of a cerver.
+ *
+ * @param[in] cerver the cerver, it is only compared
+ * @return true when a direct handler of the cerver did not return in this thread
+ */
+CERVER_HIDDEN bool handler_direct_is_current (const struct _Cerver *cerver);
+
+/**
+ * @internal
  * @brief The arguments of an action, shared by its event and by the data of each trigger: the last one that releases
  * them deletes them, so an event that is replaced or unregistered while its action runs in a thread does not delete
  * the arguments that the action uses.

@@ -717,6 +717,33 @@ static bool handler_stop_expired (const struct timespec *limit) {
 
 }
 
+// the cerver whose packet a direct handler has in the current thread
+static __thread const Cerver *handler_direct_cerver = NULL;
+
+bool handler_direct_is_current (const Cerver *cerver) {
+
+	return cerver && (handler_direct_cerver == cerver);
+
+}
+
+bool handler_is_current (const Handler *handler) {
+
+	return handler && handler->joinable && pthread_equal (handler->thread_id, pthread_self ());
+
+}
+
+bool handler_detach_current (Handler *handler) {
+
+	const bool current = handler_is_current (handler);
+	if (current) {
+		(void) pthread_detach (handler->thread_id);
+		handler->joinable = false;
+	}
+
+	return current;
+
+}
+
 // wakes the handler's thread until it sees that its owner stopped and joins it,
 // the thread checks its owner with the queue's lock, so a wake is never lost,
 // it is repeated in case the thread was handling a job
@@ -725,7 +752,7 @@ bool handler_stop_until (Handler *handler, const struct timespec *limit) {
 	bool stopped = true;
 
 	// with a limit, the handler that stops itself is one that did not end: it uses its owner when its method returns
-	if (handler && handler->joinable && limit && pthread_equal (handler->thread_id, pthread_self ())) {
+	if (limit && handler_is_current (handler)) {
 		__atomic_store_n (&handler->ending, true, __ATOMIC_SEQ_CST);
 
 		stopped = false;
@@ -871,7 +898,12 @@ void handler_packet_dispatch (
 			HandlerPacketValues values;
 			handler_packet_values_start (&values, packet);
 
+			const Cerver *previous = handler_direct_cerver;
+			if (packet->cerver) handler_direct_cerver = packet->cerver;
+
 			handler->handler (packet);
+
+			handler_direct_cerver = previous;
 
 			handler_stats_add (handler, &values);
 

@@ -179,6 +179,15 @@ CERVER_HIDDEN u8 cerver_request_handlers_start (Cerver *cerver);
 
 /**
  * @internal
+ * @brief Detaches the request handler of the current thread, see cerver_handlers_detach_current ().
+ *
+ * @param[in,out] cerver the cerver
+ * @return true when the thread runs one of them
+ */
+CERVER_HIDDEN bool cerver_request_handlers_detach_current (Cerver *cerver);
+
+/**
+ * @internal
  * @brief Stops every request handler.
  *
  * @param[in,out] cerver the cerver
@@ -192,6 +201,17 @@ CERVER_HIDDEN void cerver_request_handlers_stop (Cerver *cerver);
  * @param[in,out] cerver the cerver
  */
 CERVER_HIDDEN void cerver_request_handlers_delete (Cerver *cerver);
+
+/**
+ * @internal
+ * @brief Whether the current thread runs an app, app error, custom, multiple or request handler, also a direct one.
+ *
+ * The thread of one with a queue is detached: it is not joined, and it releases its own resources when it ends.
+ *
+ * @param[in,out] cerver the cerver
+ * @return true when the thread runs one of them
+ */
+CERVER_HIDDEN bool cerver_handlers_detach_current (Cerver *cerver);
 
 /**
  * @internal
