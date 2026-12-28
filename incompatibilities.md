@@ -22,6 +22,9 @@ places that were empty.
 - **`cerver_teardown ()` in a handler of the admins does not release the memory of the cerver,** that the handler still uses
   when its method returns. It waits for the limit of the handlers of the admins, and returns 0 with a warning in the log.
   Before, the memory was used after it was released. Use `cerver_shutdown ()` there, and tear it down in another thread.
+- **`cerver_teardown ()` gives its clients one second, for all of them, to take the packet that tells them about it.** One that
+  does not read can end without it, and one that took only a part of it is shut down. Before, each one could hold the teardown
+  for the send timeout of the cerver.
 - **A strong `ETag` that the application sets is sent as a weak one, `W/"abc"`, when cerver compresses the body.**
   `If-None-Match` still matches with any of the two. `If-Match` and `If-Range` do not match with a weak one. A 304 for a
   client that accepts gzip has the weak one too, also when the compressed body would not be smaller and the 200 is sent
