@@ -1647,6 +1647,8 @@ static size_t server_test_read (const int fd, char *response);
 
 static void server_test_send_all (const int fd, const char *data, const size_t size);
 
+static void server_test_wait_idle (Cerver *cerver);
+
 static ServerTest *server_test_start (const ServerTestOptions *options) {
 
 	ServerTest *server = (ServerTest *) calloc (1, sizeof (ServerTest));
@@ -1664,6 +1666,9 @@ static ServerTest *server_test_start (const ServerTestOptions *options) {
 	char response[SERVER_TEST_RESPONSE_SIZE];
 	(void) server_test_read (fd, response);
 	(void) close (fd);
+
+	// a test that waits for a busy thread does not find the one of that request
+	server_test_wait_idle (server->cerver);
 
 	return server;
 
