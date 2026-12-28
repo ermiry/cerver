@@ -172,6 +172,12 @@ extern size_t raw_tls_forge (
 
 extern void raw_tls_close (RawTls *raw);
 
+// returns true if the kernel encrypts the records of a TCP connection (kTLS)
+extern bool test_ktls_available (void);
+
+// returns true if a test with kTLS can run, a kernel without it is written: the test of that name did not check it
+extern bool test_ktls_check (const char *name);
+
 // sends bytes that are not a whole handshake, the client can close its side after them
 // returns true if the cerver closed the connection before the timeout of a raw client
 extern bool raw_tls_is_refused (const u16 port, const void *bytes, const size_t size, const bool closes);

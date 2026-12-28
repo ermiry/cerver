@@ -3,6 +3,26 @@
 The changes of each version that can break code, binaries or peers built with the version before it, the newest first.
 Unlike `CHANGELOG.md`, which only has the current version, every entry stays here.
 
+## 2.1b-43 (from 2.1b-42)
+
+An application does not need to be built again: no function of the API changes, and the new fields of `Handler` are in places
+that were empty.
+
+- **The compiler warns when the fields `query_params` and `body_values` of an `HttpRequest` are used.** They are NULL until
+  `http_request_get_query_params ()` and `http_request_get_body_values ()` create the lists. Read a value with
+  `http_request_query_params_get_value ()` and `http_request_body_get_value ()`. With `-Werror` the build of an application
+  that uses the fields stops: change it, or add `-Wno-error=deprecated-declarations`.
+- **The handlers of a client keep their thread until its teardown,** also while the client has no connections. The packets
+  that were in the queue of a handler when the last connection ended are handled then, not when the client connects again.
+  A client that connects again uses the same threads and the same data of its handlers.
+- **`client_delete ()` waits for the threads of the handlers of the client,** and `client_set_app_handlers ()` and
+  `client_set_custom_handler ()` for the one of the handler that they replace: call them while the client has no
+  connections, and never from an update thread of it. A handler can delete its own client: its thread releases it when its
+  method returns.
+- **`client_teardown_async ()` cancels the connect backoff of the connections,** like `client_teardown ()`.
+- **A web cerver in the last second of the grace of its drain waits a quarter of a second, not one second, for a client that
+  does not close its connection.** A client that still sends then can get a reset.
+
 ## 2.1b-42 (from 2.1b-41)
 
 An application does not need to be built again: no function of the API changes, and the new fields of `Client`, `Cerver` and

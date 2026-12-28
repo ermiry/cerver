@@ -13,6 +13,7 @@
 #include <sched.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#include <sys/ioctl.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/types.h>
@@ -55,6 +56,7 @@
 #include <cerver/http/websockets/websocket.h>
 
 #include <cerver/tls/cerver.h>
+#include "cerver/tls/internal.h"
 #include <cerver/tls/tls.h>
 
 #include "../late.h"
@@ -127,6 +129,15 @@
 // the milliseconds of the sends to a client that does not read, and the ones that its responses take to fill the sockets
 #define SERVER_TEST_UNREAD_SEND_TIMEOUT		(1 << 15)
 #define SERVER_TEST_UNREAD_PAUSE			(1 << 9)
+#define SERVER_TEST_UNREAD_FILE_SIZE		(1 << 20)
+#define SERVER_TEST_UNREAD_STREAMS			(1u << 5)
+
+// the clients of one event loop that do not read and send a record that is not valid: the responses of each one are
+// larger than the buffers of its two sockets
+#define SERVER_TEST_INVALID_CLIENTS			(1u << 4)
+#define SERVER_TEST_INVALID_STREAMS			(1u << 4)
+#define SERVER_TEST_INVALID_RECORD_SIZE		37
+#define SERVER_TEST_INVALID_PAUSE			(1 << 14)
 
 // the milliseconds between the pieces of a response without an end
 #define SERVER_TEST_ENDLESS_PAUSE			(1 << 5)
@@ -6444,13 +6455,18 @@ static void server_unread_release (void *released_ptr) {
 }
 
 // a cerver that stops ends the connection of a client that has open windows and does not read, although the time of
-// its sends is longer than the drain and its grace
-static void server_test_drain_unread (const TestCertificates *certificates) {
+// its sends is longer than the drain and its grace; the client can also ask for new keys of TLS after the socket fills
+static void server_test_drain_unread (
+	const TestCertificates *certificates, const char *path, const bool ktls, const bool update
+) {
 
 	static const u16 ids[] = { HTTP2_SETTING_INITIAL_WINDOW_SIZE };
 	static const u32 open[] = { SERVER_TEST_STUCK_WINDOW };
 
-	ServerTest *server = server_test_create (NULL, certificates ? server_test_tls_settings (certificates) : NULL);
+	TlsSettings *settings = certificates ? server_test_tls_settings (certificates) : NULL;
+	if (settings) tls_settings_set_ktls (settings, ktls);
+
+	ServerTest *server = server_test_create (NULL, settings);
 	http_cerver_set_custom_data (server->http_cerver, &server_unread_released);
 	http_cerver_set_delete_custom_data (server->http_cerver, server_unread_release);
 	cerver_set_drain_timeout (server->cerver, SERVER_TEST_DRAIN_TIMEOUT);
@@ -6470,11 +6486,23 @@ static void server_test_drain_unread (const TestCertificates *certificates) {
 	http2_client_send_word (&client, HTTP2_FRAME_TYPE_WINDOW_UPDATE, 0, SERVER_TEST_STUCK_WINDOW);
 
 	for (unsigned int index = 0; index < SERVER_TEST_STUCK_STREAMS; index++) {
-		http2_client_request (&client, (2 * index) + 1, "GET", "/large", NULL, 0, true);
+		http2_client_request (&client, (2 * index) + 1, "GET", path, NULL, 0, true);
 	}
 
 	// the socket fills
 	(void) usleep ((useconds_t) (test_milliseconds (SERVER_TEST_UNREAD_PAUSE) * SERVER_TEST_MICROSECONDS));
+
+	if (certificates) {
+		TlsStats stats;
+		test_check_unsigned_eq (cerver_tls_get_stats (server->cerver, &stats), 0, NULL);
+		test_check_true ((stats.ktls_send > 0) == ktls);
+	}
+
+	if (update) {
+		test_check_int_eq (SSL_key_update (client.tls->ssl, SSL_KEY_UPDATE_REQUESTED), 1, NULL);
+		test_check_int_eq (SSL_do_handshake (client.tls->ssl), 1, NULL);
+		(void) usleep ((useconds_t) (test_milliseconds (SERVER_TEST_UNREAD_PAUSE) * SERVER_TEST_MICROSECONDS));
+	}
 	test_check_unsigned_eq (server_test_stats (server).n_active_connections, 1, NULL);
 
 	const unsigned int released = __atomic_load_n (&server_unread_released, __ATOMIC_SEQ_CST);
@@ -6536,9 +6564,148 @@ static void test_server_drain_endless (void) {
 
 }
 
+// a client with open windows
+static void server_test_unread_open (
+	Http2TestClient *client, const ServerTest *server, const TestCertificates *certificates
+) {
+
+	static const u16 ids[] = { HTTP2_SETTING_INITIAL_WINDOW_SIZE };
+	static const u32 open[] = { SERVER_TEST_STUCK_WINDOW };
+
+	http2_client_open_tls (client, server_test_tls_connect (
+		server->port, certificates, server_test_alpn_both, sizeof (server_test_alpn_both)
+	));
+	http2_client_start (client, ids, open, 1);
+	http2_client_send_word (client, HTTP2_FRAME_TYPE_WINDOW_UPDATE, 0, SERVER_TEST_STUCK_WINDOW);
+
+}
+
+// a client that asks for new keys of TLS while its responses fill the socket gets all of them when it reads again
+static void server_test_update_unread (const TestCertificates *certificates, const bool ktls) {
+
+	TlsSettings *settings = server_test_tls_settings (certificates);
+	tls_settings_set_ktls (settings, ktls);
+	ServerTest *server = server_test_start_tls (NULL, settings);
+
+	Http2TestClient client;
+	server_test_unread_open (&client, server, certificates);
+
+	for (unsigned int index = 0; index < SERVER_TEST_UNREAD_STREAMS; index++) {
+		http2_client_request (&client, (2 * index) + 1, "GET", "/file", NULL, 0, true);
+	}
+
+	(void) usleep ((useconds_t) (test_milliseconds (SERVER_TEST_UNREAD_PAUSE) * SERVER_TEST_MICROSECONDS));
+	test_check_int_eq (SSL_key_update (client.tls->ssl, SSL_KEY_UPDATE_REQUESTED), 1, NULL);
+	test_check_int_eq (SSL_do_handshake (client.tls->ssl), 1, NULL);
+	(void) usleep ((useconds_t) (test_milliseconds (SERVER_TEST_UNREAD_PAUSE) * SERVER_TEST_MICROSECONDS));
+
+	unsigned int ended = 0;
+	Http2TestFrame frame;
+	while ((ended < SERVER_TEST_UNREAD_STREAMS) && http2_client_next (&client, &frame, HTTP2_TEST_CLIENT_TIMEOUT)) {
+		if ((frame.header.type == HTTP2_FRAME_TYPE_DATA) && (frame.header.flags & HTTP2_FRAME_FLAG_END_STREAM)) ended++;
+		http2_client_frame_delete (&frame);
+	}
+
+	test_check_unsigned_eq (ended, SERVER_TEST_UNREAD_STREAMS, "a response was not complete");
+
+	http2_client_close (&client);
+	server_test_stop (server);
+
+}
+
+// the socket of a client that does not read is full: it has a part of its responses, and no more arrives
+static void server_test_check_full (const Http2TestClient *client) {
+
+	int first = 0, second = 0;
+	test_check_int_eq (ioctl (client->tls->fd, FIONREAD, &first), 0, NULL);
+	(void) usleep (SERVER_TEST_INVALID_PAUSE);
+	test_check_int_eq (ioctl (client->tls->fd, FIONREAD, &second), 0, NULL);
+
+	test_check_true (first > 0);
+	test_check_int_eq (first, second, NULL);
+	test_check_true ((unsigned int) second < (SERVER_TEST_INVALID_STREAMS * SERVER_TEST_UNREAD_FILE_SIZE));
+
+}
+
+// the alerts for clients that do not read do not stop the other connections of their event loop
+static void server_test_invalid_unread (const TestCertificates *certificates) {
+
+	// the header of a record of data, what follows does not decrypt
+	static const u8 record[SERVER_TEST_INVALID_RECORD_SIZE] = { 0x17, 0x03, 0x03, 0x00, 0x20 };
+
+	TlsSettings *settings = server_test_tls_settings (certificates);
+	tls_settings_set_ktls (settings, true);
+	ServerTest *server = server_test_create (NULL, settings);
+
+	// each response has a thread until it is sent
+	cerver_set_thpool_n_threads (
+		server->cerver, (SERVER_TEST_INVALID_CLIENTS * SERVER_TEST_INVALID_STREAMS) + SERVER_TEST_THREADS
+	);
+	server_test_run (server);
+
+	Http2TestClient stuck[SERVER_TEST_INVALID_CLIENTS];
+	for (unsigned int index = 0; index < SERVER_TEST_INVALID_CLIENTS; index++) {
+		server_test_unread_open (&stuck[index], server, certificates);
+		for (unsigned int stream = 0; stream < SERVER_TEST_INVALID_STREAMS; stream++) {
+			http2_client_request (&stuck[index], (2 * stream) + 1, "GET", "/file", NULL, 0, true);
+		}
+	}
+
+	Http2TestClient client;
+	server_test_unread_open (&client, server, certificates);
+
+	(void) usleep ((useconds_t) (test_milliseconds (SERVER_TEST_UNREAD_PAUSE) * SERVER_TEST_MICROSECONDS));
+
+	for (unsigned int index = 0; index < SERVER_TEST_INVALID_CLIENTS; index++) server_test_check_full (&stuck[index]);
+
+	TlsStats stats;
+	test_check_unsigned_eq (cerver_tls_get_stats (server->cerver, &stats), 0, NULL);
+	test_check_true (stats.ktls_send > SERVER_TEST_INVALID_CLIENTS);
+
+	for (unsigned int index = 0; index < SERVER_TEST_INVALID_CLIENTS; index++) {
+		test_check_int_eq ((int) send (stuck[index].tls->fd, record, sizeof (record), MSG_NOSIGNAL), (int) sizeof (record), NULL);
+	}
+
+	const double start = test_wait_now ();
+	Http2TestResponse response;
+	http2_client_get (&client, 1, "/json", &response);
+	const unsigned int elapsed = (unsigned int) ((test_wait_now () - start) * SERVER_TEST_MILLISECONDS_PER_SECOND);
+	http2_client_response_end (&response);
+
+	(void) printf ("\t\tkTLS with %u clients that do not read: answered in %u ms\n", SERVER_TEST_INVALID_CLIENTS, elapsed);
+
+	// the kernel still takes most of the alerts, one that waits is enough
+	if (test_time_scale () == 1) test_check_true (elapsed < TLS_CLOSE_TIMEOUT_MILLISECONDS);
+
+	http2_client_close (&client);
+	for (unsigned int index = 0; index < SERVER_TEST_INVALID_CLIENTS; index++) http2_client_close (&stuck[index]);
+	server_test_stop (server);
+
+}
+
+static void server_test_drain_unread_tls (const TestCertificates *certificates) {
+
+	server_test_file_create (SERVER_TEST_UNREAD_FILE_SIZE);
+
+	server_test_drain_unread (certificates, "/large", false, false);
+	server_test_drain_unread (certificates, "/file", false, false);
+	server_test_update_unread (certificates, false);
+
+	if (test_ktls_check ("a client of HTTP/2 that does not read, in the drain")) {
+		server_test_drain_unread (certificates, "/large", true, false);
+		server_test_drain_unread (certificates, "/file", true, false);
+		server_test_drain_unread (certificates, "/file", true, true);
+		server_test_update_unread (certificates, true);
+		if (server_test_io_threads == 1) server_test_invalid_unread (certificates);
+	}
+
+	(void) unlink (server_test_file);
+
+}
+
 static void test_server_drain_unread (void) {
 
-	server_test_drain_unread (NULL);
+	server_test_drain_unread (NULL, "/large", false, false);
 
 }
 
@@ -6702,7 +6869,7 @@ static void test_server_start_guards (void) {
 	test_certificates_create (&certificates);
 
 	server_test_tls (&certificates);
-	server_test_drain_unread (&certificates);
+	server_test_drain_unread_tls (&certificates);
 	server_test_listeners (&certificates);
 	server_test_listeners_routes (&certificates);
 

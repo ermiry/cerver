@@ -12,6 +12,7 @@
 #include <stddef.h>
 #include <time.h>
 
+#include <sys/time.h>
 #include <sys/types.h>
 #include <sys/uio.h>
 
@@ -42,6 +43,57 @@ struct _Socket;
 CERVER_HIDDEN bool socket_wait_writable_or_cancelled (
 	const int sock_fd, const struct timespec *deadline, const bool *cancelled
 );
+
+/** @internal @brief The state of a file that is sent with sendfile (), that has no MSG_DONTWAIT. */
+typedef struct SocketFileSend {
+
+	/** @brief The socket. */
+	int sock_fd;
+
+	/** @brief The calls to sendfile () can wait: each one has a limit of time and of bytes. */
+	bool blocking;
+
+	/** @brief #timeout has the send timeout that the socket gets back at the end. */
+	bool restore;
+
+	/** @brief The send timeout of the socket before the file. */
+	struct timeval timeout;
+
+} SocketFileSend;
+
+/**
+ * @internal
+ * @brief Starts to send a file: keeps the send timeout of its socket if it is a blocking one.
+ *
+ * @param[out] send the state, socket_file_send_end () ends it
+ * @param[in] sock_fd the socket
+ */
+CERVER_HIDDEN void socket_file_send_start (SocketFileSend *send, const int sock_fd);
+
+/**
+ * @internal
+ * @brief Returns how many bytes the next sendfile () can send without waiting for a client that does not read.
+ *
+ * Waits until a blocking socket can be written, and limits its send timeout to what is left of the deadline.
+ *
+ * @param[in] send the state
+ * @param[in] deadline the deadline, it must not be NULL
+ * @param[in] cancelled the flag of another thread, set with an atomic store; it can be NULL
+ * @param[in] pending the bytes that are left
+ * @return the bytes, 0 when the deadline ended or the flag was set
+ */
+CERVER_HIDDEN size_t socket_file_send_ready (
+	const SocketFileSend *send,
+	const struct timespec *deadline, const bool *cancelled, const size_t pending
+);
+
+/**
+ * @internal
+ * @brief Gives its send timeout back to the socket.
+ *
+ * @param[in] send the state
+ */
+CERVER_HIDDEN void socket_file_send_end (const SocketFileSend *send);
 
 /**
  * @internal

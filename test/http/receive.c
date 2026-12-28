@@ -60,6 +60,9 @@
 #include "../test.h"
 #include "http.h"
 
+// it checks when the deprecated lists of the pairs are created
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+
 // feeds http_receive_handle () with requests split between recv () calls
 // at every byte offset, one byte at a time and whole, through a socket pair,
 // and checks what the route handlers received and what the client got back

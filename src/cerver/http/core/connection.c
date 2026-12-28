@@ -629,9 +629,7 @@ static void http_connection_linger (HttpConnection *connection) {
 
 	connection->drained = 0;
 
-	const u64 deadline = connection->loop->now + (
-		(u64) HTTP_RECEIVE_DRAIN_TIMEOUT * HTTP_CONNECTION_MILLISECONDS_PER_SECOND
-	);
+	const u64 deadline = connection->loop->now + (u64) http_receive_drain_timeout (connection->loop->cerver);
 
 	// the deadline of the read that the connection had can be later
 	http_connection_deadline_clear (connection);
@@ -2893,9 +2891,24 @@ static bool http_connection_socket_is_full (const HttpConnection *connection) {
 
 }
 
+// its response was sent and it only waits for its client to close: the timers of the loop can be a tick late,
+// so the looks of the loop end that wait
+static void http_connection_cut_linger (HttpConnection *connection) {
+
+	const u64 now = connection->loop->now;
+	const u64 latest = now + HTTP_RECEIVE_DRAIN_EXPIRED_MILLISECONDS;
+
+	if (connection->deadline <= now) http_connection_end (connection);
+
+	else if (connection->deadline > latest) http_connection_deadline_set (connection, latest);
+
+}
+
 void http_connection_cut (HttpConnection *connection) {
 
-	if ((connection->state == HTTP_CONNECTION_STATE_WRITE) && http_connection_socket_is_full (connection)) {
+	if (connection->state == HTTP_CONNECTION_STATE_CLOSING) http_connection_cut_linger (connection);
+
+	else if ((connection->state == HTTP_CONNECTION_STATE_WRITE) && http_connection_socket_is_full (connection)) {
 		http_connection_expired (connection);
 	}
 

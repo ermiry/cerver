@@ -29,6 +29,9 @@
 
 #include "cerver/utils/utils.h"
 
+// only this file sets and releases the lists of the pairs, whose fields are deprecated
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+
 static const char http_request_bytes_range[] = { "bytes=" };
 static const size_t http_request_bytes_range_len = 6;
 

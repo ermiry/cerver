@@ -41,7 +41,8 @@ PREDEFINED             = "CERVER_EXPORT=extern" \
                          "CERVER_INLINE=inline" \
                          "CERVER_PRINTF_FORMAT(a,b)=" \
                          "CERVER_ATTRS(x)=" \
-                         "DEPRECATED(func)=func"
+                         "DEPRECATED(func)=func" \
+                         "DEPRECATED_FIELD(message)="
 SKIP_FUNCTION_MACROS   = YES
 EXCLUDE_SYMBOLS        = XX
 GENERATE_HTML          = YES

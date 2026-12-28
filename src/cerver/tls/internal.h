@@ -260,8 +260,8 @@ struct _TlsConnection {
 	bool ktls_allowed;
 	/** @internal @brief An event loop advances the handshake: nothing waits for the socket meanwhile. */
 	bool advancing;
-	/** @internal @brief Its close leaves now: with kTLS nothing waits for the socket meanwhile. */
-	bool closing_now;
+	/** @internal @brief What the provider sends leaves now: with kTLS nothing waits for the socket meanwhile. */
+	bool sending_now;
 
 	/** @internal @brief The deadline of the handshake, NULL out of it. */
 	const struct timespec *deadline;
@@ -617,7 +617,7 @@ CERVER_HIDDEN size_t tls_connection_output_waiting (TlsConnection *connection);
  * @param[in] file_fd the file
  * @param[in,out] offset where it starts, advanced by what was sent; NULL for the offset of the file
  * @param[in] size the bytes
- * @param[in] deadline the deadline, NULL to wait forever
+ * @param[in] deadline the deadline, never NULL
  * @param[in] cancelled a flag that ends the wait of a full socket, set with an atomic store and read only with a
  * deadline; it can be NULL
  * @param[out] sent the bytes that were sent, it can be NULL

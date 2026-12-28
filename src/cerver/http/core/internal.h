@@ -1614,6 +1614,24 @@ CERVER_HIDDEN bool http_receive_is_between_requests (const HttpReceive *http_rec
 
 /**
  * @internal
+ * @brief The milliseconds of HTTP_RECEIVE_DRAIN_TIMEOUT when the drain of the cerver expired: the wait has to end before
+ * its grace does.
+ */
+#define HTTP_RECEIVE_DRAIN_EXPIRED_MILLISECONDS		(1 << 8)
+
+/** @internal @brief The milliseconds between the looks for that drain of a thread that waits for a client to close. */
+#define HTTP_RECEIVE_DRAIN_LOOK						(1 << 6)
+
+/**
+ * @internal
+ * @brief Returns the most milliseconds that a connection that ends waits for its client to close it.
+ *
+ * @param[in] cerver the cerver, it must not be NULL
+ */
+CERVER_HIDDEN u32 http_receive_drain_timeout (const Cerver *cerver);
+
+/**
+ * @internal
  * @brief Ends a connection that is not kept alive: it shuts down its writes, reads what the client still sends and
  * ends the connection.
  *

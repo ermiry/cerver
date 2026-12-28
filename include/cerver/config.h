@@ -117,6 +117,13 @@
 #define DEPRECATED(func) func __attribute__ ((deprecated))
 
 /**
+ * @brief Marks a field of a struct as deprecated.
+ *
+ * @param[in] message what replaces it, a literal that the compiler adds to its warning
+ */
+#define DEPRECATED_FIELD(message) __attribute__ ((deprecated (message)))
+
+/**
  * @brief Adds the attributes of GCC and clang to a declaration, nothing with other compilers.
  *
  * @param x the attributes, between parentheses
