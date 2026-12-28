@@ -1493,6 +1493,25 @@ CERVER_PRIVATE u8 http_connection_send_file (
 
 /**
  * @internal
+ * @brief Takes a part of a file as http_connection_send_file () does, and the file with it: the connection
+ * sends it from the fd that it is given, without a copy of it, and closes it.
+ *
+ * @param[in,out] connection the connection
+ * @param[in] file the fd of the file, that is of the connection from the call: it is closed after its part
+ * was sent, and here when it was not taken
+ * @param[in] offset the position of its first byte
+ * @param[in] length the bytes to send
+ * @param[out] error the errno when it was not taken
+ * @return 0 on success, 1 on error
+ * @threadsafety The thread that owns the request of the connection.
+ * @warning The caller never uses the fd again, whatever is returned.
+ */
+CERVER_PRIVATE u8 http_connection_send_file_given (
+	HttpConnection *connection, const int file, const off_t offset, const size_t length, int *error
+);
+
+/**
+ * @internal
  * @brief Queues the head of the response of a stream of HTTP/2 in its output, without encoding it: the loop of
  * its connection encodes it when it leaves. Any thread that writes the response of its request can call it.
  *

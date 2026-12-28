@@ -1296,6 +1296,49 @@ u8 http_connection_send (
 
 }
 
+u8 http_connection_send_file_given (
+	HttpConnection *connection, const int file, const off_t offset, const size_t length, int *error
+) {
+
+	u8 retval = 1;
+
+	*error = 0;
+
+	if (!http_connection_output_writable_by (connection)) {
+		*error = ETIMEDOUT;
+	}
+
+	else if (http_connection_output_is_failed (connection)) {
+		*error = http_connection_output_error (connection);
+	}
+
+	else {
+		// the file is of the connection: its loop sends it later and closes it, without a copy of it
+		HttpConnectionOutput *output = http_connection_output_new (connection, 0, 0);
+		if (output) {
+			output->file = file;
+			output->file_offset = offset;
+			output->file_length = length;
+
+			http_connection_output_give (connection, output, length);
+
+			retval = 0;
+		}
+
+		else {
+			*error = ENOMEM;
+
+			http_connection_output_refuse (connection, *error);
+		}
+	}
+
+	// a file that was not queued is closed here: its caller gave it with the call
+	if (retval) (void) close (file);
+
+	return retval;
+
+}
+
 u8 http_connection_send_file (
 	HttpConnection *connection, const int file, const off_t offset, const size_t length, int *error
 ) {
