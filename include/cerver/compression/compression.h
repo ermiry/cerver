@@ -8,7 +8,8 @@
 
 /**
  * @defgroup compression Compression
- * @brief The compressor and the decompressor of deflate streams, and the gzip format over them.
+ * @brief The compressor and the decompressor of deflate streams, the gzip format over them, and
+ * the Zstandard format.
  *
  * Nothing here needs another library. The streams are read and written in pieces, each connection or each
  * message with its own state; a decompressor has a limit of its output, so a small input can not fill the memory.
@@ -18,6 +19,7 @@
 #include "cerver/compression/deflate.h"
 #include "cerver/compression/gzip.h"
 #include "cerver/compression/inflate.h"
+#include "cerver/compression/zstd.h"
 
 /** @} */
 
