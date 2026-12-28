@@ -12,6 +12,9 @@
 #include "../../test.h"
 #include "../data.h"
 
+// it checks when the deprecated lists of the pairs are created
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+
 static const char *base_dir = { "/var/uploads" };
 static const char *basic_dir = { "hola" };
 static const char *full_dir = { "/var/uploads/hola" };

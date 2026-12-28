@@ -143,8 +143,12 @@ struct _HttpRequest {
 	 * from #query_pairs.
 	 *
 	 * @warning Since 2.1b-19 the field is not set when the request is parsed: read it with its getter.
+	 * @deprecated Since 2.1b-43 the compiler warns when it is used: read a value with http_request_query_params_get_value (),
+	 * or the list with http_request_get_query_params ().
 	 */
-	DoubleList *query_params;
+	DoubleList *query_params DEPRECATED_FIELD (
+		"it is NULL until http_request_get_query_params () creates it, use http_request_query_params_get_value ()"
+	);
 
 	/** @brief The route params. */
 	unsigned int n_params;
@@ -200,8 +204,12 @@ struct _HttpRequest {
 	 * http_request_get_body_values () creates it from #body_pairs.
 	 *
 	 * @warning Since 2.1b-19 the field is not set when the request is parsed: read it with its getter.
+	 * @deprecated Since 2.1b-43 the compiler warns when it is used: read a value with http_request_body_get_value (),
+	 * or the list with http_request_get_body_values ().
 	 */
-	DoubleList *body_values;
+	DoubleList *body_values DEPRECATED_FIELD (
+		"it is NULL until http_request_get_body_values () creates it, use http_request_body_get_value ()"
+	);
 
 	/** @brief Its uploaded files are kept when it ends. */
 	bool keep_files;
