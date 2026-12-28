@@ -7,6 +7,7 @@
 
 #include <arpa/inet.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 
 #include <sys/socket.h>
 #include <sys/time.h>
@@ -60,11 +61,26 @@ static void *listeners_started_event (void *event_data_ptr) {
 
 }
 
+// a connection takes the option of the socket that accepted it: its responses do not wait for the ACK of the one before
+static void listeners_check_no_delay (const HttpReceive *http_receive) {
+
+	int enabled = 0;
+	socklen_t length = sizeof (int);
+	test_check_int_eq (
+		getsockopt (http_receive->cr->connection->socket->sock_fd, IPPROTO_TCP, TCP_NODELAY, &enabled, &length), 0, NULL
+	);
+
+	test_check (enabled, "the responses of a connection wait for the ACK of the one before");
+
+}
+
 static void listeners_handler (
 	const HttpReceive *http_receive, const HttpRequest *request
 ) {
 
 	(void) request;
+
+	listeners_check_no_delay (http_receive);
 
 	HttpResponse *response = http_response_create_json_key_value (HTTP_STATUS_OK, "msg", "served");
 	(void) http_response_send (response, http_receive);
@@ -147,7 +163,7 @@ static int listeners_connect (const u16 port) {
 
 }
 
-// cerver closes the connection after each response
+// asks for the close, the end of the connection is the end of the response
 static void listeners_request (const u16 port, const char *line, const char *status) {
 
 	const int sock_fd = listeners_connect (port);
@@ -155,7 +171,7 @@ static void listeners_request (const u16 port, const char *line, const char *sta
 	char request[LISTENERS_REQUEST_SIZE] = { 0 };
 	const int len = snprintf (
 		request, LISTENERS_REQUEST_SIZE,
-		"%s HTTP/1.1\r\nHost: localhost\r\nContent-Length: 4\r\n\r\ndata", line
+		"%s HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Length: 4\r\n\r\ndata", line
 	);
 
 	test_check (send (sock_fd, request, (size_t) len, MSG_NOSIGNAL) == (ssize_t) len, "failed to send");
@@ -252,6 +268,7 @@ void http_tests_listeners (void) {
 
 	test_http_listeners (CERVER_HANDLER_TYPE_POLL);
 	test_http_listeners (CERVER_HANDLER_TYPE_THREADS);
+	test_http_listeners (CERVER_HANDLER_TYPE_EVENTS);
 
 	(void) printf ("Done!\n");
 

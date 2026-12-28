@@ -21,9 +21,9 @@
 #include "cerver/http/core/health.h"
 #include "cerver/http/core/http.h"
 #include "cerver/http/core/internal.h"
+#include "cerver/http/core/pool.h"
 #include "cerver/http/responses/response.h"
 
-#include "cerver/threads/thpool.h"
 #include "cerver/threads/thread.h"
 
 #include "cerver/utils/log.h"
@@ -82,25 +82,6 @@ struct _HttpHealth {
 };
 
 typedef struct _HttpHealth HttpHealth;
-
-#pragma region ready
-
-bool http_cerver_is_ready (const HttpCerver *http_cerver) {
-
-	bool ready = false;
-
-	if (http_cerver && http_cerver->cerver) {
-		const Cerver *cerver = http_cerver->cerver;
-
-		ready = cerver_is_running (cerver)
-			&& (!cerver->thpool || !thpool_is_full (cerver->thpool));
-	}
-
-	return ready;
-
-}
-
-#pragma endregion
 
 #pragma region connection
 
@@ -292,7 +273,6 @@ static void http_health_stop (HttpHealth *health) {
 		// a child of the process can have a copy of the fds, so closing them would not wake the thread or free the port
 		const ssize_t written = write (health->stop_pipe[HTTP_HEALTH_PIPE_WRITE], "", 1);
 		(void) written;
-
 		(void) shutdown (health->sock, SHUT_RDWR);
 
 		(void) pthread_join (health->thread, NULL);

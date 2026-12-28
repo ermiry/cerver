@@ -12,6 +12,7 @@
 #include <netinet/in.h>
 #include <poll.h>
 #include <pthread.h>
+#include <sys/epoll.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
@@ -22,6 +23,7 @@
 #include <cerver/core/cerver.h>
 #include <cerver/core/end.h>
 #include <cerver/core/start.h>
+#include "cerver/events/internal.h"
 #include <cerver/files/files.h>
 #include <cerver/network/network.h>
 
@@ -729,6 +731,19 @@ static void disconnect_gone_handler (
 
 }
 
+// POST /members authenticates with its body: it is rejected after its client left, with its file saved
+static unsigned int disconnect_gone_authentication (
+	const HttpReceive *http_receive, const HttpRequest *request
+) {
+
+	(void) request;
+
+	(void) disconnect_gone_wait (http_receive);
+
+	return 1;
+
+}
+
 static char *disconnect_large_body = NULL;
 
 // the socket of the handler keeps a small buffer, so the response never fits in it
@@ -970,7 +985,7 @@ static unsigned int disconnect_gate_waiting (void) {
 }
 
 static void disconnect_route (
-	HttpCerver *http_cerver, const RequestMethod method, const char *path,
+	HttpCerver *http_cerver, const HttpRequestMethod method, const char *path,
 	void (*handler) (const HttpReceive *, const HttpRequest *)
 ) {
 
@@ -989,6 +1004,13 @@ static void disconnect_routes (HttpCerver *http_cerver) {
 	HttpRoute *upload_route = http_route_create (REQUEST_METHOD_POST, "upload", disconnect_upload_handler);
 	http_route_set_modifier (upload_route, HTTP_ROUTE_MODIFIER_MULTI_PART);
 	http_cerver_route_register (http_cerver, upload_route);
+
+	HttpRoute *members_route = http_route_create (REQUEST_METHOD_POST, "members", disconnect_upload_handler);
+	http_route_set_modifier (members_route, HTTP_ROUTE_MODIFIER_MULTI_PART);
+	http_route_set_auth (members_route, HTTP_ROUTE_AUTH_TYPE_CUSTOM);
+	http_route_set_authentication_handler (members_route, disconnect_gone_authentication);
+	http_route_set_authentication_with_body (members_route, true);
+	http_cerver_route_register (http_cerver, members_route);
 
 	HttpRoute *private_route = http_route_create (REQUEST_METHOD_GET, "private", disconnect_ok_handler);
 	http_route_set_auth (private_route, HTTP_ROUTE_AUTH_TYPE_BEARER);
@@ -1334,9 +1356,17 @@ static void disconnect_leave (const int fd, const DisconnectForm form) {
 
 }
 
+// the connections that the cerver took and the ones that it finished:
+// with a thread for each connection they are the jobs of its thpool,
+// with event loops a connection takes none, one or two jobs, so the loops count them
 static void disconnect_thpool_stats (const DisconnectServer *server, ThpoolStats *stats) {
 
 	thpool_get_stats (server->thpool, stats);
+
+	if (server->cerver->handler_type == CERVER_HANDLER_TYPE_EVENTS) {
+		stats->total_jobs = event_loop_group_accepted (server->cerver);
+		stats->completed_jobs = event_loop_group_ended (server->cerver);
+	}
 
 }
 
@@ -1433,10 +1463,14 @@ static void disconnect_server_ready (DisconnectServer *server) {
 
 }
 
+// how the cervers of the tests that run now handle their connections,
+// the tests run with a thread for each connection and with event loops
+static CerverHandlerType disconnect_handler_type = CERVER_HANDLER_TYPE_THREADS;
+
 static DisconnectOptions disconnect_options_default (void) {
 
 	DisconnectOptions options;
-	options.handler_type = CERVER_HANDLER_TYPE_THREADS;
+	options.handler_type = disconnect_handler_type;
 	options.threads = DISCONNECT_THREADS;
 	options.queue_size = DISCONNECT_QUEUE_SIZE;
 	options.overload_policy = CERVER_OVERLOAD_POLICY_WAIT;
@@ -1445,7 +1479,8 @@ static DisconnectOptions disconnect_options_default (void) {
 
 }
 
-// a sanitizer or a loaded machine makes the reads of a half-close client slower, the timeout grows with the scale
+// a loaded machine (a sanitizer, or other suites at the same time) gives the clients that read a large response
+// less time to read it: the time of each response scales like the short timeouts of the tests
 // (with 1 second and less than half of a cpu, a half-close client only got a part of a compressed response)
 static unsigned int disconnect_send_timeout (void) {
 
@@ -1485,6 +1520,10 @@ static DisconnectServer *disconnect_server_start (const DisconnectOptions *optio
 	HttpCerver *http_cerver = (HttpCerver *) cerver->cerver_data;
 	http_cerver_set_idle_timeout_milliseconds (http_cerver, disconnect_idle_timeout ());
 	http_cerver_set_headers_timeout_milliseconds (http_cerver, DISCONNECT_HEADERS_TIMEOUT);
+
+	// the clients of these tests read each response until the cerver closes its connection,
+	// the connections that are kept have their own tests (keepalive.c)
+	http_cerver_set_keep_alive (http_cerver, false);
 
 	http_cerver_set_uploads_path (http_cerver, DISCONNECT_UPLOADS_PATH);
 	http_cerver_set_default_uploads_filename_generator (http_cerver);
@@ -2192,6 +2231,40 @@ static void test_disconnect_handler (void) {
 
 }
 
+static const char *members_request = {
+	"POST /members HTTP/1.1\r\nHost: localhost\r\n"
+	"Content-Type: multipart/form-data; boundary=limit\r\nContent-Length: 91\r\n\r\n"
+	"--limit\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.txt\"\r\n\r\nfile\r\n--limit--\r\n"
+};
+
+// the files of a request that is rejected after they were saved are removed, also when its client is not there to
+// receive the response
+static void test_disconnect_rejected_files (void) {
+
+	const HttpCerver *http_cerver = disconnect_server->http_cerver;
+	const size_t failed = CERVER_STATS_GET (http_cerver->n_failed_responses);
+	const unsigned int waiting = __atomic_load_n (&gone_waiting, __ATOMIC_SEQ_CST);
+
+	const int fd = disconnect_connect (disconnect_server->port, false);
+	disconnect_send (fd, members_request, strlen (members_request));
+
+	disconnect_wait_value (&gone_waiting, waiting + 1);
+	test_check (disconnect_directory_count (DISCONNECT_UPLOADS_PATH) > 0, "the file was not saved");
+
+	disconnect_leave (fd, DISCONNECT_FORM_RESET);
+
+	const double deadline = test_wait_now () + (double) (DISCONNECT_CLIENT_TIMEOUT * test_time_scale ());
+	while (disconnect_directory_count (DISCONNECT_UPLOADS_PATH) && (test_wait_now () < deadline)) disconnect_sleep ();
+
+	test_check (CERVER_STATS_GET (http_cerver->n_failed_responses) == (failed + 1), "the response was sent");
+	test_check_unsigned_eq (
+		(unsigned int) disconnect_directory_count (DISCONNECT_UPLOADS_PATH), 0, "the files of a rejected request were kept"
+	);
+
+	disconnect_wait_idle (disconnect_server);
+
+}
+
 // a cerver can take a half-close client as still connected
 static void test_disconnect_half_close_not_gone (void) {
 
@@ -2483,15 +2556,40 @@ static long disconnect_task_syscall (const char *task) {
 
 static pid_t disconnect_probe_task = 0;
 
-// keeps its task id and waits in the same recv () as the connections of the cerver
+// the thread of an event loop waits for its connections in its poller, not in a recv ()
+static void disconnect_receive_probe_poller (const int fd) {
+
+	const int poller = epoll_create1 (EPOLL_CLOEXEC);
+
+	struct epoll_event event;
+	(void) memset (&event, 0, sizeof (struct epoll_event));
+	event.events = EPOLLIN;
+	event.data.fd = fd;
+	(void) epoll_ctl (poller, EPOLL_CTL_ADD, fd, &event);
+
+	struct epoll_event ready;
+	(void) epoll_wait (poller, &ready, 1, -1);
+
+	(void) close (poller);
+
+}
+
+// keeps its task id and waits like the thread that reads the connections of the cerver:
+// in the same recv (), or in the poller of an event loop
 static void *disconnect_receive_probe (void *fd_ptr) {
 
 	const int fd = *(const int *) fd_ptr;
 
 	__atomic_store_n (&disconnect_probe_task, (pid_t) syscall (SYS_gettid), __ATOMIC_SEQ_CST);
 
-	char byte = 0;
-	(void) recv (fd, &byte, sizeof (byte), 0);
+	if (disconnect_handler_type == CERVER_HANDLER_TYPE_EVENTS) {
+		disconnect_receive_probe_poller (fd);
+	}
+
+	else {
+		char byte = 0;
+		(void) recv (fd, &byte, sizeof (byte), 0);
+	}
 
 	return NULL;
 
@@ -2618,7 +2716,7 @@ static void test_disconnect_interrupted (void) {
 
 	test_check_int_eq (sigaction (SIGUSR1, &previous, NULL), 0, NULL);
 
-	test_check (interrupted > 0, "the thread of the connection was not interrupted in recvfrom ()");
+	test_check (interrupted > 0, "the thread that reads the connection was not interrupted while it waited");
 	test_check (
 		!strncmp (response, disconnect_ok_status, strlen (disconnect_ok_status)),
 		"an interrupted recv () ended the request"
@@ -2785,6 +2883,16 @@ static void test_disconnect_pipelined (void) {
 
 #pragma region overload
 
+// waits until the queue of the thpool has the expected jobs
+static void disconnect_wait_queued (const DisconnectServer *server, const unsigned int expected) {
+
+	const double deadline = test_wait_now () + (double) disconnect_wait_seconds ();
+	while ((thpool_get_queued (server->thpool) < expected) && (test_wait_now () < deadline)) disconnect_sleep ();
+
+	test_check (thpool_get_queued (server->thpool) >= expected, "the request did not reach the queue of the thpool");
+
+}
+
 // a client that leaves before reading the 503 of a full cerver
 static void test_disconnect_overload (void) {
 
@@ -2800,16 +2908,26 @@ static void test_disconnect_overload (void) {
 	int blocked = -1;
 	disconnect_gate_fill (server, &blocked, 1);
 
+	// a cerver with a thread for each connection queues the connection when it accepts it;
+	// one with event loops queues its request when it is complete, so its client sends it now
+	const bool events = (options.handler_type == CERVER_HANDLER_TYPE_EVENTS);
+
 	const int queued = disconnect_connect (server->port, false);
+	if (events) {
+		disconnect_send (queued, ok_request, strlen (ok_request));
+		disconnect_wait_queued (server, 1);
+	}
 
 	ThpoolStats stats;
 	disconnect_thpool_stats (server, &stats);
 
 	const u64 rejected = __atomic_load_n (&server->cerver->stats->total_rejected_connections, __ATOMIC_SEQ_CST);
 
-	// the queue is full, the cerver answers 503 to a client that already left
+	// the queue is full, the cerver answers 503 to a client that already left:
+	// with event loops the client leaves after its request, that has to arrive to be rejected
 	const int extra = disconnect_connect (server->port, false);
-	disconnect_leave (extra, DISCONNECT_FORM_RESET);
+	if (events) disconnect_send (extra, ok_request, strlen (ok_request));
+	disconnect_leave (extra, events ? DISCONNECT_FORM_CLOSE : DISCONNECT_FORM_RESET);
 
 	test_check (
 		test_wait_counter_64 (&server->cerver->stats->total_rejected_connections, rejected + 1, disconnect_wait_seconds ()) == rejected + 1,
@@ -2818,7 +2936,7 @@ static void test_disconnect_overload (void) {
 
 	disconnect_gate_release (&blocked, 1);
 
-	disconnect_send (queued, ok_request, strlen (ok_request));
+	if (!events) disconnect_send (queued, ok_request, strlen (ok_request));
 
 	char response[DISCONNECT_RESPONSE_SIZE] = { 0 };
 	(void) disconnect_read (queued, DISCONNECT_RESPONSE_SIZE - 1, response, DISCONNECT_RESPONSE_SIZE - 1);
@@ -2949,13 +3067,12 @@ static void test_disconnect_requests_poll (void) {
 
 }
 
-void http_tests_disconnect (void) {
+// the tests of a cerver that handles its connections with a model: a thread for each one, or event loops
+static void disconnect_tests_model (const CerverHandlerType handler_type) {
 
-	(void) printf ("Testing HTTP disconnect...\n");
+	disconnect_handler_type = handler_type;
 
-	disconnect_level_init ();
-
-	disconnect_files_create ();
+	(void) printf ("%s\n", cerver_handler_type_to_string (handler_type));
 
 	disconnect_job_queue = job_queue_create (JOB_QUEUE_TYPE_HANDLERS);
 	test_check_ptr (disconnect_job_queue);
@@ -2969,6 +3086,7 @@ void http_tests_disconnect (void) {
 
 	test_run (test_disconnect_requests);
 	test_run (test_disconnect_handler);
+	test_run (test_disconnect_rejected_files);
 	test_run (test_disconnect_half_close_not_gone);
 	test_run (test_disconnect_worker);
 	test_run (test_disconnect_responses);
@@ -2984,9 +3102,25 @@ void http_tests_disconnect (void) {
 	job_queue_delete (disconnect_job_queue);
 	disconnect_job_queue = NULL;
 
-	test_run (test_disconnect_requests_poll);
 	test_run (test_disconnect_overload);
 	test_run (test_disconnect_drain);
+
+	disconnect_handler_type = CERVER_HANDLER_TYPE_THREADS;
+
+}
+
+void http_tests_disconnect (void) {
+
+	(void) printf ("Testing HTTP disconnect...\n");
+
+	disconnect_level_init ();
+
+	disconnect_files_create ();
+
+	disconnect_tests_model (CERVER_HANDLER_TYPE_THREADS);
+	disconnect_tests_model (CERVER_HANDLER_TYPE_EVENTS);
+
+	test_run (test_disconnect_requests_poll);
 
 	disconnect_files_delete ();
 

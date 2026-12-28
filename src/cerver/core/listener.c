@@ -6,6 +6,7 @@
 
 #include <arpa/inet.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -17,6 +18,8 @@
 #include "cerver/core/internal.h"
 #include "cerver/core/listener.h"
 #include "cerver/network/network.h"
+
+#include "cerver/tls/internal.h"
 
 #include "cerver/utils/log.h"
 
@@ -43,6 +46,9 @@ static CerverListener *cerver_listener_create (
 		listener->sock = -1;
 		listener->port = port;
 		listener->any_address = !address;
+
+		listener->tls.own = NULL;
+		listener->tls.disabled = false;
 
 		if (address) {
 			(void) snprintf (listener->bind_address, CERVER_BIND_ADDRESS_SIZE, "%s", address);
@@ -122,7 +128,10 @@ void cerver_listeners_delete (Cerver *cerver) {
 
 	while (listener) {
 		CerverListener *next = listener->next;
+
+		cerver_tls_delete (listener->tls.own);
 		free (listener);
+
 		listener = next;
 	}
 
@@ -330,7 +339,7 @@ static unsigned int cerver_listener_socket_configure (
 	}
 
 	if (cerver->reusable) errors |= (sock_set_reusable (sock) != 0);
-	if (cerver->reusable_port) errors |= (sock_set_reusable_port (sock) != 0);
+	if (cerver_network_shares_port (cerver)) errors |= (sock_set_reusable_port (sock) != 0);
 
 	// only the poll () of the cerver waits for its connections
 	errors |= !sock_set_blocking (sock, false);
@@ -461,6 +470,19 @@ unsigned int cerver_listeners_open (Cerver *cerver) {
 
 }
 
+// a response that follows another one (a pipelined request, a stream) would wait for the ACK of the first, that its
+// client delays: the connections take the option from the socket that accepts them, without a system call for each one
+int cerver_socket_listen (const Cerver *cerver, const i32 sock) {
+
+	if (cerver->type == CERVER_TYPE_WEB) {
+		const int enabled = 1;
+		(void) setsockopt (sock, IPPROTO_TCP, TCP_NODELAY, &enabled, sizeof (int));
+	}
+
+	return listen (sock, cerver->connection_queue);
+
+}
+
 // returns 0 on success, 1 on error
 static unsigned int cerver_listeners_listen_added (const Cerver *cerver) {
 
@@ -468,7 +490,7 @@ static unsigned int cerver_listeners_listen_added (const Cerver *cerver) {
 
 	const CerverListener *listener = cerver_listeners_first (cerver);
 	while (listener && !errors) {
-		if (listen (listener->sock, cerver->connection_queue)) {
+		if (cerver_socket_listen (cerver, listener->sock)) {
 			cerver_listener_open_failed (cerver, listener, "listen () failed");
 			errors = 1;
 		}
@@ -484,7 +506,7 @@ unsigned int cerver_listeners_listen (Cerver *cerver) {
 
 	unsigned int retval = 1;
 
-	if (listen (cerver->sock, cerver->connection_queue)) {
+	if (cerver_socket_listen (cerver, cerver->sock)) {
 		cerver_log (
 			LOG_TYPE_ERROR, LOG_TYPE_CERVER,
 			"Failed to listen in cerver %s socket!",

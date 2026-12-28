@@ -43,9 +43,13 @@
 #include "cerver/game/game.h"
 
 #include "cerver/http/core/http.h"
+#include "cerver/http/websockets/internal.h"
+#include "cerver/http/websockets/registry.h"
 
 #include "cerver/threads/thpool.h"
 #include "cerver/threads/thread.h"
+
+#include "cerver/tls/internal.h"
 
 #include "cerver/utils/log.h"
 #include "cerver/utils/utils.h"
@@ -172,6 +176,11 @@ Cerver *cerver_new (void) {
 		cerver->check_packets = CERVER_DEFAULT_CHECK_PACKETS;
 		cerver->max_bad_packets = CERVER_DEFAULT_MAX_BAD_PACKETS;
 
+		cerver->n_io_threads = CERVER_DEFAULT_IO_THREADS;
+		cerver->max_connections = CERVER_DEFAULT_MAX_CONNECTIONS;
+		cerver->overload_wait_timeout = CERVER_DEFAULT_OVERLOAD_WAIT_TIMEOUT;
+		cerver->event_loops = NULL;
+
 		cerver->update_thread_id = 0;
 		cerver->update = NULL;
 		cerver->update_args = NULL;
@@ -199,6 +208,8 @@ Cerver *cerver_new (void) {
 
 		cerver->balancer = NULL;
 
+		cerver->tls = NULL;
+
 		cerver->stats_requests = CERVER_DEFAULT_STATS_REQUESTS;
 		cerver->receive_resync = CERVER_DEFAULT_RECEIVE_RESYNC;
 
@@ -206,6 +217,9 @@ Cerver *cerver_new (void) {
 		cerver->n_listeners = 0;
 		cerver->listening_port = 0;
 		cerver->accepted_connections = 0;
+
+		cerver->listener_tls.own = NULL;
+		cerver->listener_tls.disabled = false;
 
 		cerver->start_failed = false;
 	}
@@ -272,6 +286,9 @@ void cerver_delete (void *ptr) {
 		thread_cond_delete (cerver->handlers_alive_cond);
 
 		admin_cerver_delete (cerver->admin);
+
+		cerver_tls_delete (cerver->tls);
+		cerver_tls_delete (cerver->listener_tls.own);
 
 		for (unsigned int i = 0; i < CERVER_MAX_EVENTS; i++)
 			if (cerver->events[i]) cerver_event_delete (cerver->events[i]);
@@ -402,6 +419,12 @@ void cerver_set_running (Cerver *cerver, bool value) {
 
 }
 
+bool cerver_is_stopping (const Cerver *cerver) {
+
+	return cerver ? __atomic_load_n (&cerver->stop_requested, __ATOMIC_SEQ_CST) : false;
+
+}
+
 // sets whether cerver_start () ignores SIGPIPE when the process has not set a handler for it,
 // writing to a connection that the client reset raises SIGPIPE, that by default kills the process
 // the default value is CERVER_DEFAULT_IGNORE_SIGPIPE
@@ -505,6 +528,37 @@ void cerver_set_overload_policy (
 	if (cerver && (policy > CERVER_OVERLOAD_POLICY_NONE) && (policy < CERVER_OVERLOAD_POLICY_MAX)) {
 		cerver->overload_policy = policy;
 	}
+
+}
+
+// sets the secs that a connection of an event loop waits for a place in a full thpool
+// with CERVER_OVERLOAD_POLICY_WAIT before it is answered with 503
+// the default value is CERVER_DEFAULT_OVERLOAD_WAIT_TIMEOUT
+void cerver_set_overload_wait_timeout (
+	Cerver *cerver, u32 seconds
+) {
+
+	if (cerver) cerver->overload_wait_timeout = seconds;
+
+}
+
+// sets the I/O threads of a cerver with CERVER_HANDLER_TYPE_EVENTS, 0 keeps the current value
+// the default value is CERVER_DEFAULT_IO_THREADS
+void cerver_set_io_threads (
+	Cerver *cerver, unsigned int n_threads
+) {
+
+	if (cerver && n_threads) cerver->n_io_threads = n_threads;
+
+}
+
+// sets the connections that a cerver with CERVER_HANDLER_TYPE_EVENTS has at most, 0 keeps the current value
+// the default value is CERVER_DEFAULT_MAX_CONNECTIONS
+void cerver_set_max_connections (
+	Cerver *cerver, unsigned int max_connections
+) {
+
+	if (cerver && max_connections) cerver->max_connections = max_connections;
 
 }
 

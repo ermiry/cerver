@@ -389,6 +389,13 @@ struct _Client {
 	struct _Client *recycle_next;
 
 	/**
+	 * @brief The TLS of the TCP connections of the client, NULL without it (see client_set_tls ()).
+	 *
+	 * @since 2.1b-22
+	 */
+	struct _ClientTls *tls;
+
+	/**
 	 * @brief A corrupted stream from a cerver continues at its next valid header, see client_set_receive_resync ();
 	 * at the end of the struct, so the offsets of the other fields do not change.
 	 * @since 1.9.3
@@ -409,17 +416,17 @@ struct _Client {
 	bool deleted;
 
 	/**
-	 * @brief The client was deleted, and the last of its update threads deletes its packet handlers. With #lock.
-	 * @since 2.0.7
-	 */
-	bool handlers_deferred;
-
-	/**
 	 * @brief The references: the owner of the client has one, and every packet that waits for the thread of a handler
 	 * and every update thread of its connections another one. The client is released with the last one. Only cerver uses it.
 	 * @since 2.0.5
 	 */
 	unsigned int references;
+
+	/**
+	 * @brief The client was deleted, and the last of its update threads deletes its packet handlers. With #lock.
+	 * @since 2.1b-41
+	 */
+	bool handlers_deferred;
 
 };
 
@@ -899,7 +906,7 @@ CERVER_PUBLIC void client_broadcast_to_all_avl (
  * @param[out] sent the connections that got the packet, it can be NULL
  * @retval 0 the packet was sent, a connection that failed is not in sent
  * @retval 1 a NULL argument, the cerver is an UDP one or it has not started, or there is no memory
- * @since 2.0.3
+ * @since 2.1b-40
  */
 CERVER_PUBLIC u8 cerver_broadcast_to_all_clients (
 	struct _Cerver *cerver, struct _Packet *packet, size_t *sent

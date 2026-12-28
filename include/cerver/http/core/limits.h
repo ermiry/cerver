@@ -1,6 +1,6 @@
 /**
  * @file cerver/http/core/limits.h
- * @brief The limits and the timeouts of the requests of an HttpCerver.
+ * @brief The limits and the timeouts of the requests of an HttpCerver, and the lenient flags of its parser.
  */
 
 #ifndef _CERVER_HTTP_CORE_LIMITS_H_
@@ -39,7 +39,8 @@ CERVER_EXPORT void http_cerver_set_max_body_size (
  * 414.
  *
  * @param[in,out] http_cerver the HttpCerver
- * @param[in] max_url_size the size, 0 disables the limit; the default is #HTTP_CERVER_DEFAULT_MAX_URL_SIZE
+ * @param[in] max_url_size the size, the limit is always active and 0 sets the default,
+ * #HTTP_CERVER_DEFAULT_MAX_URL_SIZE
  */
 CERVER_EXPORT void http_cerver_set_max_url_size (
 	HttpCerver *http_cerver, const size_t max_url_size
@@ -49,10 +50,8 @@ CERVER_EXPORT void http_cerver_set_max_url_size (
  * @brief Sets the max size in bytes of all the headers of a request; bigger headers are answered with 431.
  *
  * @param[in,out] http_cerver the HttpCerver
- * @param[in] max_header_size the size, 0 disables the limit of cerver; the default is
- * #HTTP_CERVER_DEFAULT_MAX_HEADER_SIZE
- * @note The parser has its own limit, HTTP_MAX_HEADER_SIZE (80 KB), for the first line and the headers together. It
- * is also there with 0 or with a bigger size, and it is answered with 400.
+ * @param[in] max_header_size the size, the limit is always active (the parser does not have one of its own) and 0
+ * sets the default, #HTTP_CERVER_DEFAULT_MAX_HEADER_SIZE
  * @note Since 2.0b-83 it also limits the names and the values of all the headers of each part of a multipart body,
  * its filename included; the count starts again in each part.
  */
@@ -86,6 +85,7 @@ CERVER_EXPORT void http_cerver_set_max_headers (
  * @note Set it before the cerver starts; the headers that are added before it have the default. A response is created
  * without its cerver, so in a process with more than one HTTP cerver all the responses have the limit of the first one
  * that started, and when it ends, the one of another that is alive.
+ * @since 2.1b-39
  */
 CERVER_EXPORT void http_cerver_set_max_response_headers_size (
 	HttpCerver *http_cerver, const size_t max_response_headers_size
@@ -205,6 +205,114 @@ CERVER_EXPORT void http_cerver_set_send_timeout_milliseconds (
 );
 
 /**
+ * @brief Sets whether a connection is kept after a request for the next one of its client, when the client
+ * asked for it and its response tells where it ends.
+ *
+ * Without this call a cerver of CERVER_HANDLER_TYPE_EVENTS keeps its connections and the other handler types
+ * close each one after its response.
+ *
+ * @param[in,out] http_cerver the HttpCerver
+ * @param[in] keep_alive true to keep the connections, false to close each one after its response
+ * @warning With a handler type that is not CERVER_HANDLER_TYPE_EVENTS a connection that is kept uses a thread of
+ * the pool of the cerver while it waits for its next request, up to the timeout of
+ * http_cerver_set_keep_alive_timeout ().
+ * @since 2.1b-16
+ */
+CERVER_EXPORT void http_cerver_set_keep_alive (
+	HttpCerver *http_cerver, const bool keep_alive
+);
+
+/**
+ * @brief Sets the most seconds that a connection that is kept waits for its next request, then it is closed
+ * without a response.
+ *
+ * Behind a proxy that keeps its connections it has to be more than the time that the proxy keeps an idle one,
+ * so the proxy is the one that closes them: a proxy that sends a request through a connection that the cerver
+ * is closing answers 502.
+ *
+ * @param[in,out] http_cerver the HttpCerver
+ * @param[in] keep_alive_timeout the seconds, 0 sets the default, #HTTP_CERVER_DEFAULT_KEEP_ALIVE_TIMEOUT
+ * @since 2.1b-16
+ */
+CERVER_EXPORT void http_cerver_set_keep_alive_timeout (
+	HttpCerver *http_cerver, const unsigned int keep_alive_timeout
+);
+
+/**
+ * @brief The same as http_cerver_set_keep_alive_timeout (), in milliseconds.
+ *
+ * @param[in,out] http_cerver the HttpCerver
+ * @param[in] keep_alive_timeout the milliseconds, 0 sets the default,
+ * #HTTP_CERVER_DEFAULT_KEEP_ALIVE_TIMEOUT_MILLISECONDS
+ * @since 2.1b-16
+ */
+CERVER_EXPORT void http_cerver_set_keep_alive_timeout_milliseconds (
+	HttpCerver *http_cerver, const unsigned int keep_alive_timeout
+);
+
+/**
+ * @brief Sets the most requests that a connection handles: the response of the last one has
+ * "Connection: close" and the connection is closed after it.
+ *
+ * Behind a proxy that keeps its connections it has to be more than the requests that the proxy sends through
+ * one of them.
+ *
+ * @param[in,out] http_cerver the HttpCerver
+ * @param[in] keep_alive_requests the requests, 0 disables the limit; the default is
+ * #HTTP_CERVER_DEFAULT_KEEP_ALIVE_REQUESTS
+ * @since 2.1b-16
+ */
+CERVER_EXPORT void http_cerver_set_keep_alive_requests (
+	HttpCerver *http_cerver, const unsigned int keep_alive_requests
+);
+
+/**
+ * @brief Sets the time that the thread of a pool that answered a request of a connection that is kept looks for
+ * the next request of that connection, to handle it by itself.
+ *
+ * A request that arrives in that time is read, parsed and handled by the thread that answered the one before it:
+ * it does not wait for its event loop nor for another thread, that cost more than the request of a quick client.
+ * The thread looks for it without sleeping, so a connection whose client did not send it in time is looked
+ * for less often (once in 2, 4 ... 64 requests) until one arrives in time again. A thread never does it while
+ * another request waits for a thread of its pool, and it stops looking when one arrives: the cerver gains with
+ * it while it has threads without work, and it changes nothing when all of them are busy. A request that is
+ * not complete in what the thread read, that needs its authentication before its body or that belongs to
+ * another pool goes back to the event loop as it is.
+ *
+ * @param[in,out] http_cerver the HttpCerver
+ * @param[in] microseconds the time, #HTTP_CERVER_KEEP_ALIVE_FOLLOW_SHORT is one to start with; 0 disables it,
+ * the connection always goes back to its event loop: it is the default (#HTTP_CERVER_DEFAULT_KEEP_ALIVE_FOLLOW)
+ * @note Only with CERVER_HANDLER_TYPE_EVENTS: with the other handler types a thread already has its connection.
+ * @warning A thread that looks for a request uses its processor all that time. It pays when the clients send
+ * their next request at once and the cerver has threads and processors without work; a cerver that shares its
+ * processors with other work (its clients, in a test) can lose more than it gains.
+ * @since 2.1b-17
+ */
+CERVER_EXPORT void http_cerver_set_keep_alive_follow (
+	HttpCerver *http_cerver, const unsigned int microseconds
+);
+
+/**
+ * @brief Sets whether the threads of the pools read the next request of a connection that is kept.
+ *
+ * With it the next request of an idle connection is read, parsed and handled by a thread of the pool of the
+ * request before it, without its event loop, the way a thread of CERVER_HANDLER_TYPE_THREADS handles its own
+ * connection. The event loop still reads it when that pool has no place for it (it is full, or requests already
+ * wait for it in the loop) or the cerver rejects its requests, so a request waits and is refused like any other.
+ * A request that is not complete in what the thread read goes back to the event loop with the time of any
+ * request, and one of another pool goes to that pool.
+ *
+ * @param[in,out] http_cerver the HttpCerver
+ * @param[in] pool_read true for the threads of the pools to read it, the default
+ * (#HTTP_CERVER_DEFAULT_KEEP_ALIVE_POOL_READ); false for the event loop to read every request
+ * @note Only with CERVER_HANDLER_TYPE_EVENTS and connections that are kept (http_cerver_set_keep_alive ()).
+ * @since 2.1b-19
+ */
+CERVER_EXPORT void http_cerver_set_keep_alive_pool_read (
+	HttpCerver *http_cerver, const bool pool_read
+);
+
+/**
  * @brief Sets whether http_receive_is_client_gone () takes a client that closed its side of the connection
  * (HTTP_CLIENT_STATE_CLOSED) as gone.
  *
@@ -215,6 +323,34 @@ CERVER_EXPORT void http_cerver_set_send_timeout_milliseconds (
  */
 CERVER_EXPORT void http_cerver_set_half_close_is_gone (
 	HttpCerver *http_cerver, const bool half_close_is_gone
+);
+
+/**
+ * @brief Sets the lenient flags of the parser of every request.
+ *
+ * Each flag accepts requests that the strict mode answers with 400; a warning is logged for each flag that is
+ * enabled.
+ *
+ * @param[in,out] http_cerver the HttpCerver
+ * @param[in] lenient the HttpParserLenient flags combined with |, the values out of #HTTP_PARSER_LENIENT_ALL are
+ * dropped; the default is HTTP_PARSER_LENIENT_NONE (the strict mode)
+ * @warning Each flag can open the cerver to request smuggling or cache poisoning attacks.
+ */
+CERVER_EXPORT void http_cerver_set_parser_lenient (
+	HttpCerver *http_cerver, const unsigned int lenient
+);
+
+/**
+ * @brief Returns the lenient flags of the parser of every request.
+ *
+ * @param[in] http_cerver the HttpCerver
+ * @return the HttpParserLenient flags combined with | that http_cerver_set_parser_lenient () kept, or
+ * HTTP_PARSER_LENIENT_NONE (the strict mode) without an HttpCerver
+ * @threadsafety Safe from any thread once the cerver started.
+ * @since 2.1b-21
+ */
+CERVER_EXPORT unsigned int http_cerver_get_parser_lenient (
+	const HttpCerver *http_cerver
 );
 
 /** @} */

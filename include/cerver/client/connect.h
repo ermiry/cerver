@@ -35,7 +35,8 @@ extern "C" {
  * @param[in,out] client the client
  * @param[in,out] connection the connection
  * @retval 0 the connection was established
- * @retval 1 a NULL argument, it failed to connect, or its update thread did not end in time
+ * @retval 1 a NULL argument, a TCP connection of another client (or of none) when any of the two has TLS, it failed to
+ * connect, or its update thread did not end in time
  */
 CERVER_EXPORT unsigned int client_connect (
 	Client *client, struct _Connection *connection
@@ -104,7 +105,8 @@ CERVER_EXPORT unsigned int client_connect_to_cerver_async (
  * @param[in,out] client the client
  * @param[in,out] connection the connection, it must be active
  * @retval 0 the connection was started
- * @retval 1 a NULL argument, an inactive connection, or the client, the connection or the thread failed to start
+ * @retval 1 a NULL argument, an inactive connection, a connection with TLS and a client without it, or the client, the
+ * connection or the thread failed to start
  */
 CERVER_EXPORT int client_connection_start (
 	Client *client, struct _Connection *connection
@@ -148,7 +150,9 @@ CERVER_EXPORT u8 client_connect_and_start_async (
  *
  * The socket of a connection that another thread of a cerver receives from is only shut down: that thread closes it and
  * removes the connection, so do not use it after the call.
- * After its client joined a lobby, use client_connection_drop (): the thread of the lobby can already have removed it.
+ * In the events of a new connection of a cerver, it is closed and removed when the actions of the event return.
+ * The connection has to exist during the call: client_connection_drop () checks that the client still has it, for a
+ * thread that can not know it.
  *
  * @param[in,out] client the client
  * @param[in,out] connection the connection

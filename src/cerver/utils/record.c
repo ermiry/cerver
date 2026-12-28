@@ -20,6 +20,9 @@
 // what the end of a line can need: the mark of a cut text, both ids and the line break
 #define LOG_RECORD_END_SIZE				256
 
+// an id of a request and its end, see HTTP_REQUEST_ID_SIZE
+#define LOG_CONTEXT_ID_SIZE				65
+
 static const char log_record_replacement[] = { "\\ufffd" };
 static const char log_record_line_end[] = { "}\n" };
 static const char log_record_truncated[] = { ",\"truncated\":true" };
@@ -29,8 +32,12 @@ static const char *const log_record_level_warning = { "warning" };
 static const char *const log_record_level_debug = { "debug" };
 static const char *const log_record_level_info = { "info" };
 
-static __thread const char *log_context_request_id = NULL;
-static __thread const char *log_context_trace_id = NULL;
+// the ids are copied: a request can be released while its thread still writes in the log
+static __thread char log_context_request_id[LOG_CONTEXT_ID_SIZE] = { 0 };
+static __thread char log_context_trace_id[LOG_CONTEXT_ID_SIZE] = { 0 };
+
+// the parts of the request that the thread is in, one inside another
+static __thread unsigned int log_context_levels = 0;
 
 void *log_record_new (void) {
 
@@ -44,17 +51,38 @@ void log_record_delete (void *record_ptr) {
 
 }
 
-void cerver_log_context_set (const char *request_id, const char *trace_id) {
+static void log_context_copy (char *context, const char *id) {
 
-	log_context_request_id = request_id;
-	log_context_trace_id = trace_id;
+	const size_t length = id ? strnlen (id, LOG_CONTEXT_ID_SIZE - 1) : 0;
+
+	if (length) (void) memcpy (context, id, length);
+	context[length] = '\0';
 
 }
 
-void cerver_log_context_clear (void) {
+void cerver_log_context_set (const char *request_id, const char *trace_id) {
 
-	log_context_request_id = NULL;
-	log_context_trace_id = NULL;
+	log_context_copy (log_context_request_id, request_id);
+	log_context_copy (log_context_trace_id, trace_id);
+
+}
+
+void cerver_log_context_enter (const char *request_id, const char *trace_id) {
+
+	if (!log_context_levels) cerver_log_context_set (request_id, trace_id);
+
+	log_context_levels += 1;
+
+}
+
+void cerver_log_context_leave (void) {
+
+	log_context_levels -= 1;
+
+	if (!log_context_levels) {
+		log_context_request_id[0] = '\0';
+		log_context_trace_id[0] = '\0';
+	}
 
 }
 

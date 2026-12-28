@@ -1781,197 +1781,6 @@ static void test_lifecycle_reconnect (void) {
 
 }
 
-static void *lifecycle_client_thread (void *server_ptr) {
-
-	const LifecycleServer *server = (const LifecycleServer *) server_ptr;
-
-	for (unsigned int i = 0; i < LIFECYCLE_CLIENTS_REPEATS; i++) {
-		Client *client = lifecycle_client_create ();
-
-		Connection *connection = lifecycle_connect (client, server);
-		(void) lifecycle_connect (client, server);
-
-		test_check_int_eq (client_connection_end (client, connection), 0, NULL);
-		test_check_unsigned_eq (client_teardown (client), 0, NULL);
-	}
-
-	return NULL;
-
-}
-
-static unsigned int lifecycle_responses = 0;
-static unsigned int lifecycle_handled_at_event = 0;
-
-static void lifecycle_app_handler (void *packet_ptr) {
-
-	(void) packet_ptr;
-
-	test_counter_add (&lifecycle_responses);
-
-}
-
-// CONNECTION_DATA comes after the response was handled
-static void *lifecycle_request_done (void *event_data_ptr) {
-
-	__atomic_store_n (
-		&lifecycle_handled_at_event,
-		__atomic_load_n (&lifecycle_responses, __ATOMIC_SEQ_CST), __ATOMIC_SEQ_CST
-	);
-
-	return lifecycle_event (event_data_ptr);
-
-}
-
-// client_request_to_cerver_async () triggers CONNECTION_DATA when its response was handled,
-// and client_requests_wait () returns when no request is left
-static void test_lifecycle_request_async (void) {
-
-	LifecycleServer *server = lifecycle_server_start (LIFECYCLE_BEHAVIOR_ECHO);
-	Client *client = lifecycle_client_create ();
-
-	lifecycle_events_reset ();
-	__atomic_store_n (&lifecycle_responses, 0, __ATOMIC_SEQ_CST);
-	__atomic_store_n (&lifecycle_handled_at_event, 0, __ATOMIC_SEQ_CST);
-
-	Handler *app_handler = handler_create (lifecycle_app_handler);
-	handler_set_direct_handle (app_handler, true);
-	client_set_app_handlers (client, app_handler, NULL);
-
-	test_check_unsigned_eq (
-		client_event_register (
-			client, CLIENT_EVENT_CONNECTION_DATA,
-			lifecycle_request_done, &lifecycle_events[CLIENT_EVENT_CONNECTION_DATA], NULL,
-			false, false
-		), 0, NULL
-	);
-
-	// connected but not started, the request thread receives the response
-	Connection *connection = lifecycle_connection_create (client, server->port);
-	test_check_unsigned_eq (client_connect (client, connection), 0, NULL);
-
-	Packet *request = packet_create_request (PACKET_TYPE_APP, LIFECYCLE_REQUEST_TYPE);
-	test_check_ptr (request);
-	test_check_unsigned_eq (client_request_to_cerver_async (client, connection, request), 0, NULL);
-
-	test_check_unsigned_eq (
-		test_wait_counter (&lifecycle_events[CLIENT_EVENT_CONNECTION_DATA], 1, TEST_WAIT_SECONDS),
-		1, "the async request did not end"
-	);
-
-	test_check_unsigned_eq (__atomic_load_n (&lifecycle_handled_at_event, __ATOMIC_SEQ_CST), 1, NULL);
-
-	client_requests_wait (client);
-	test_check_unsigned_eq (client->n_async_threads, 0, NULL);
-
-	packet_delete (request);
-
-	test_check_int_eq (client_connection_end (client, connection), 0, NULL);
-	test_check_unsigned_eq (client_teardown (client), 0, NULL);
-	lifecycle_server_stop (server);
-
-}
-
-// a request whose cerver closes the connection fails and only closes it,
-// the connection stays registered until the app ends it (it used to be ended and freed by the read)
-static void test_lifecycle_request_closed (void) {
-
-	LifecycleServer *server = lifecycle_server_start (LIFECYCLE_BEHAVIOR_RECEIVE);
-	Client *client = lifecycle_client_create ();
-
-	Connection *connection = lifecycle_connection_create (client, server->port);
-	test_check_unsigned_eq (client_connect (client, connection), 0, NULL);
-
-	Packet *request = packet_create_request (PACKET_TYPE_APP, LIFECYCLE_REQUEST_TYPE);
-	test_check_ptr (request);
-	test_check_unsigned_eq (client_request_to_cerver (client, connection, request), 1, NULL);
-
-	test_check_false (connection->active);
-	test_check_unsigned_eq (lifecycle_connections_count (client), 1, "the closed connection was removed");
-
-	packet_delete (request);
-
-	test_check_int_eq (client_connection_end (client, connection), 0, NULL);
-	test_check_unsigned_eq (client_teardown (client), 0, NULL);
-	lifecycle_server_stop (server);
-
-}
-
-// an async request whose cerver closes the connection triggers CONNECTION_DATA
-// with the connection closed and still registered
-static void test_lifecycle_request_async_closed (void) {
-
-	LifecycleServer *server = lifecycle_server_start (LIFECYCLE_BEHAVIOR_RECEIVE);
-	Client *client = lifecycle_client_create ();
-
-	lifecycle_events_reset ();
-
-	test_check_unsigned_eq (
-		client_event_register (
-			client, CLIENT_EVENT_CONNECTION_DATA,
-			lifecycle_event, &lifecycle_events[CLIENT_EVENT_CONNECTION_DATA], NULL,
-			false, false
-		), 0, NULL
-	);
-
-	Connection *connection = lifecycle_connection_create (client, server->port);
-	test_check_unsigned_eq (client_connect (client, connection), 0, NULL);
-
-	Packet *request = packet_create_request (PACKET_TYPE_APP, LIFECYCLE_REQUEST_TYPE);
-	test_check_ptr (request);
-	test_check_unsigned_eq (client_request_to_cerver_async (client, connection, request), 0, NULL);
-
-	test_check_unsigned_eq (
-		test_wait_counter (&lifecycle_events[CLIENT_EVENT_CONNECTION_DATA], 1, TEST_WAIT_SECONDS),
-		1, "the async request did not end"
-	);
-
-	client_requests_wait (client);
-
-	test_check_false (connection->active);
-	test_check_unsigned_eq (lifecycle_connections_count (client), 1, "the closed connection was removed");
-
-	packet_delete (request);
-
-	test_check_int_eq (client_connection_end (client, connection), 0, NULL);
-	test_check_unsigned_eq (client_teardown (client), 0, NULL);
-	lifecycle_server_stop (server);
-
-}
-
-// the client ends a connection that receives its limit of bad packets, and keeps one below it
-static void test_lifecycle_bad_packets (void) {
-
-	LifecycleServer *server = lifecycle_server_start (LIFECYCLE_BEHAVIOR_BAD);
-
-	// below the limit
-	__atomic_store_n (&lifecycle_bad_packets, LIFECYCLE_MAX_BAD_PACKETS - 1, __ATOMIC_SEQ_CST);
-
-	Client *kept = lifecycle_client_create ();
-	client_set_max_bad_packets (kept, LIFECYCLE_MAX_BAD_PACKETS);
-	(void) lifecycle_connect (kept, server);
-
-	test_check_unsigned_eq (
-		test_wait_counter_64 (&kept->stats->received_packets->n_bad_packets, LIFECYCLE_MAX_BAD_PACKETS - 1, TEST_WAIT_SECONDS),
-		LIFECYCLE_MAX_BAD_PACKETS - 1, "the bad packets were not counted"
-	);
-
-	test_check_unsigned_eq (lifecycle_connections_count (kept), 1, "the connection was ended before the limit");
-	test_check_unsigned_eq (client_teardown (kept), 0, NULL);
-
-	// at the limit
-	__atomic_store_n (&lifecycle_bad_packets, LIFECYCLE_MAX_BAD_PACKETS, __ATOMIC_SEQ_CST);
-
-	Client *ended = lifecycle_client_create ();
-	client_set_max_bad_packets (ended, LIFECYCLE_MAX_BAD_PACKETS);
-	(void) lifecycle_connect (ended, server);
-
-	test_check (lifecycle_wait_connections (ended, 0), "the connection was not ended at the limit");
-	test_check_unsigned_eq (client_teardown (ended), 0, NULL);
-
-	lifecycle_server_stop (server);
-
-}
-
 #define LIFECYCLE_STOP_ROUNDS				(1 << 4)
 #define LIFECYCLE_STOP_LATE_ROUNDS			(1 << 4)
 #define LIFECYCLE_STOP_LATE_LOOKS			50
@@ -2795,6 +2604,197 @@ static void test_lifecycle_handler_replaced (void) {
 
 	lifecycle_server_stop (echo);
 	lifecycle_server_stop (closes);
+
+}
+
+static void *lifecycle_client_thread (void *server_ptr) {
+
+	const LifecycleServer *server = (const LifecycleServer *) server_ptr;
+
+	for (unsigned int i = 0; i < LIFECYCLE_CLIENTS_REPEATS; i++) {
+		Client *client = lifecycle_client_create ();
+
+		Connection *connection = lifecycle_connect (client, server);
+		(void) lifecycle_connect (client, server);
+
+		test_check_int_eq (client_connection_end (client, connection), 0, NULL);
+		test_check_unsigned_eq (client_teardown (client), 0, NULL);
+	}
+
+	return NULL;
+
+}
+
+static unsigned int lifecycle_responses = 0;
+static unsigned int lifecycle_handled_at_event = 0;
+
+static void lifecycle_app_handler (void *packet_ptr) {
+
+	(void) packet_ptr;
+
+	test_counter_add (&lifecycle_responses);
+
+}
+
+// CONNECTION_DATA comes after the response was handled
+static void *lifecycle_request_done (void *event_data_ptr) {
+
+	__atomic_store_n (
+		&lifecycle_handled_at_event,
+		__atomic_load_n (&lifecycle_responses, __ATOMIC_SEQ_CST), __ATOMIC_SEQ_CST
+	);
+
+	return lifecycle_event (event_data_ptr);
+
+}
+
+// client_request_to_cerver_async () triggers CONNECTION_DATA when its response was handled,
+// and client_requests_wait () returns when no request is left
+static void test_lifecycle_request_async (void) {
+
+	LifecycleServer *server = lifecycle_server_start (LIFECYCLE_BEHAVIOR_ECHO);
+	Client *client = lifecycle_client_create ();
+
+	lifecycle_events_reset ();
+	__atomic_store_n (&lifecycle_responses, 0, __ATOMIC_SEQ_CST);
+	__atomic_store_n (&lifecycle_handled_at_event, 0, __ATOMIC_SEQ_CST);
+
+	Handler *app_handler = handler_create (lifecycle_app_handler);
+	handler_set_direct_handle (app_handler, true);
+	client_set_app_handlers (client, app_handler, NULL);
+
+	test_check_unsigned_eq (
+		client_event_register (
+			client, CLIENT_EVENT_CONNECTION_DATA,
+			lifecycle_request_done, &lifecycle_events[CLIENT_EVENT_CONNECTION_DATA], NULL,
+			false, false
+		), 0, NULL
+	);
+
+	// connected but not started, the request thread receives the response
+	Connection *connection = lifecycle_connection_create (client, server->port);
+	test_check_unsigned_eq (client_connect (client, connection), 0, NULL);
+
+	Packet *request = packet_create_request (PACKET_TYPE_APP, LIFECYCLE_REQUEST_TYPE);
+	test_check_ptr (request);
+	test_check_unsigned_eq (client_request_to_cerver_async (client, connection, request), 0, NULL);
+
+	test_check_unsigned_eq (
+		test_wait_counter (&lifecycle_events[CLIENT_EVENT_CONNECTION_DATA], 1, TEST_WAIT_SECONDS),
+		1, "the async request did not end"
+	);
+
+	test_check_unsigned_eq (__atomic_load_n (&lifecycle_handled_at_event, __ATOMIC_SEQ_CST), 1, NULL);
+
+	client_requests_wait (client);
+	test_check_unsigned_eq (client->n_async_threads, 0, NULL);
+
+	packet_delete (request);
+
+	test_check_int_eq (client_connection_end (client, connection), 0, NULL);
+	test_check_unsigned_eq (client_teardown (client), 0, NULL);
+	lifecycle_server_stop (server);
+
+}
+
+// a request whose cerver closes the connection fails and only closes it,
+// the connection stays registered until the app ends it (it used to be ended and freed by the read)
+static void test_lifecycle_request_closed (void) {
+
+	LifecycleServer *server = lifecycle_server_start (LIFECYCLE_BEHAVIOR_RECEIVE);
+	Client *client = lifecycle_client_create ();
+
+	Connection *connection = lifecycle_connection_create (client, server->port);
+	test_check_unsigned_eq (client_connect (client, connection), 0, NULL);
+
+	Packet *request = packet_create_request (PACKET_TYPE_APP, LIFECYCLE_REQUEST_TYPE);
+	test_check_ptr (request);
+	test_check_unsigned_eq (client_request_to_cerver (client, connection, request), 1, NULL);
+
+	test_check_false (connection->active);
+	test_check_unsigned_eq (lifecycle_connections_count (client), 1, "the closed connection was removed");
+
+	packet_delete (request);
+
+	test_check_int_eq (client_connection_end (client, connection), 0, NULL);
+	test_check_unsigned_eq (client_teardown (client), 0, NULL);
+	lifecycle_server_stop (server);
+
+}
+
+// an async request whose cerver closes the connection triggers CONNECTION_DATA
+// with the connection closed and still registered
+static void test_lifecycle_request_async_closed (void) {
+
+	LifecycleServer *server = lifecycle_server_start (LIFECYCLE_BEHAVIOR_RECEIVE);
+	Client *client = lifecycle_client_create ();
+
+	lifecycle_events_reset ();
+
+	test_check_unsigned_eq (
+		client_event_register (
+			client, CLIENT_EVENT_CONNECTION_DATA,
+			lifecycle_event, &lifecycle_events[CLIENT_EVENT_CONNECTION_DATA], NULL,
+			false, false
+		), 0, NULL
+	);
+
+	Connection *connection = lifecycle_connection_create (client, server->port);
+	test_check_unsigned_eq (client_connect (client, connection), 0, NULL);
+
+	Packet *request = packet_create_request (PACKET_TYPE_APP, LIFECYCLE_REQUEST_TYPE);
+	test_check_ptr (request);
+	test_check_unsigned_eq (client_request_to_cerver_async (client, connection, request), 0, NULL);
+
+	test_check_unsigned_eq (
+		test_wait_counter (&lifecycle_events[CLIENT_EVENT_CONNECTION_DATA], 1, TEST_WAIT_SECONDS),
+		1, "the async request did not end"
+	);
+
+	client_requests_wait (client);
+
+	test_check_false (connection->active);
+	test_check_unsigned_eq (lifecycle_connections_count (client), 1, "the closed connection was removed");
+
+	packet_delete (request);
+
+	test_check_int_eq (client_connection_end (client, connection), 0, NULL);
+	test_check_unsigned_eq (client_teardown (client), 0, NULL);
+	lifecycle_server_stop (server);
+
+}
+
+// the client ends a connection that receives its limit of bad packets, and keeps one below it
+static void test_lifecycle_bad_packets (void) {
+
+	LifecycleServer *server = lifecycle_server_start (LIFECYCLE_BEHAVIOR_BAD);
+
+	// below the limit
+	__atomic_store_n (&lifecycle_bad_packets, LIFECYCLE_MAX_BAD_PACKETS - 1, __ATOMIC_SEQ_CST);
+
+	Client *kept = lifecycle_client_create ();
+	client_set_max_bad_packets (kept, LIFECYCLE_MAX_BAD_PACKETS);
+	(void) lifecycle_connect (kept, server);
+
+	test_check_unsigned_eq (
+		test_wait_counter_64 (&kept->stats->received_packets->n_bad_packets, LIFECYCLE_MAX_BAD_PACKETS - 1, TEST_WAIT_SECONDS),
+		LIFECYCLE_MAX_BAD_PACKETS - 1, "the bad packets were not counted"
+	);
+
+	test_check_unsigned_eq (lifecycle_connections_count (kept), 1, "the connection was ended before the limit");
+	test_check_unsigned_eq (client_teardown (kept), 0, NULL);
+
+	// at the limit
+	__atomic_store_n (&lifecycle_bad_packets, LIFECYCLE_MAX_BAD_PACKETS, __ATOMIC_SEQ_CST);
+
+	Client *ended = lifecycle_client_create ();
+	client_set_max_bad_packets (ended, LIFECYCLE_MAX_BAD_PACKETS);
+	(void) lifecycle_connect (ended, server);
+
+	test_check (lifecycle_wait_connections (ended, 0), "the connection was not ended at the limit");
+	test_check_unsigned_eq (client_teardown (ended), 0, NULL);
+
+	lifecycle_server_stop (server);
 
 }
 

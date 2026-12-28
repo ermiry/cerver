@@ -16,14 +16,13 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-#include <openssl/crypto.h>
-#include <openssl/sha.h>
-
 #include "cerver/types/string.h"
 #include "cerver/types/types.h"
 
 #include "cerver/collections/arena.h"
 #include "cerver/collections/pool.h"
+
+#include "cerver/version.h"
 
 #include "cerver/connection/connection.h"
 #include "cerver/files/files.h"
@@ -31,6 +30,9 @@
 #include "cerver/handler/handler.h"
 #include "cerver/network/network.h"
 #include "cerver/packets/packets.h"
+#include "cerver/system/timer.h"
+
+#include "cerver/crypto/memory.h"
 
 #include "cerver/http/core/custom.h"
 #include "cerver/http/core/handler.h"
@@ -39,12 +41,14 @@
 #include "cerver/http/core/pairs.h"
 #include "cerver/http/core/recycle.h"
 #include "cerver/http/core/settings.h"
+#include "cerver/http/headers/fields.h"
 #include "cerver/http/headers/header.h"
 #include "cerver/http/json/json.h"
 #include "cerver/http/jwt/alg.h"
 #include "cerver/http/jwt/jwt.h"
 #include "cerver/http/jwt/key.h"
-#include "cerver/http/parser/http_parser.h"
+#include "cerver/http/parser/api.h"
+#include "cerver/http/parser/helpers.h"
 #include "cerver/http/requests/method.h"
 #include "cerver/http/requests/multipart.h"
 #include "cerver/http/requests/request.h"
@@ -55,6 +59,11 @@
 #include "cerver/http/routes/route.h"
 #include "cerver/http/security/auth.h"
 #include "cerver/http/security/proxy.h"
+#include "cerver/http/websockets/deflate.h"
+#include "cerver/http/websockets/handshake.h"
+#include "cerver/http/websockets/internal.h"
+#include "cerver/http/websockets/registry.h"
+#include "cerver/http/websockets/websocket.h"
 
 #include "cerver/threads/worker.h"
 
@@ -68,9 +77,9 @@
 
 static Pool *multi_parts_pool = NULL;
 
-static const char *const multi_part_header_value = { "multipart/form-data" };
+static const char *multi_part_header_value = { "multipart/form-data" };
 
-static const char *const multi_part_form_data = { "form-data;" };
+static const char *multi_part_form_data = { "form-data;" };
 static const size_t multi_part_form_data_len = 10;
 
 #pragma region mpart
@@ -356,14 +365,65 @@ static int http_receive_mpart_file_open (
 
 }
 
-static void http_receive_mpart_file_wrote (MultiPart *multi_part, const size_t wrote) {
+// a file can have more than 4 GB, its first counter stops in its max
+static void http_receive_mpart_file_saved (MultiPart *multi_part, const size_t wrote) {
 
 	multi_part->saved_size += wrote;
 	multi_part->total_wrote = (multi_part->saved_size < UINT32_MAX) ? (u32) multi_part->saved_size : UINT32_MAX;
 
 }
 
-// writes a piece of a multi-part file, write () can save less bytes than requested
+static const size_t http_receive_mpart_microseconds_per_second = 1000000;
+static const size_t http_receive_mpart_nanoseconds_per_microsecond = 1000;
+
+// the monotonic clock in microseconds, to measure what a write to the disk takes
+static size_t http_receive_mpart_clock (void) {
+
+	struct timespec now = { 0, 0 };
+	(void) clock_gettime (CLOCK_MONOTONIC, &now);
+
+	return ((size_t) now.tv_sec * http_receive_mpart_microseconds_per_second)
+		+ ((size_t) now.tv_nsec / http_receive_mpart_nanoseconds_per_microsecond);
+
+}
+
+// the time and the bytes of a piece of a file that was written, also of one that failed in its middle:
+// the write to the disk runs in the thread that receives the request (the event loop, with one)
+static void http_receive_mpart_file_wrote (
+	HttpCerver *http_cerver, const size_t start, const size_t wrote
+) {
+
+	CERVER_STATS_ADD (http_cerver->uploads_write_microseconds, http_receive_mpart_clock () - start);
+	CERVER_STATS_ADD (http_cerver->uploads_write_bytes, wrote);
+
+}
+
+// write () can save less bytes than requested
+// returns the bytes that were written, less than the requested ones when it failed (errno has why)
+static size_t http_receive_mpart_file_write_all (
+	MultiPart *multi_part, const char *at, const size_t length
+) {
+
+	const char *pending = at;
+	size_t pending_length = length;
+	while (pending_length > 0) {
+		const ssize_t wrote = write (multi_part->fd, pending, pending_length);
+		if (wrote < 0) {
+			if (errno == EINTR) continue;
+
+			break;
+		}
+
+		http_receive_mpart_file_saved (multi_part, (size_t) wrote);
+		pending += wrote;
+		pending_length -= (size_t) wrote;
+	}
+
+	return length - pending_length;
+
+}
+
+// writes a piece of a multi-part file
 // returns 0 on success, 1 if the request was rejected
 static int http_receive_mpart_file_write (
 	HttpReceive *http_receive, MultiPart *multi_part,
@@ -379,24 +439,14 @@ static int http_receive_mpart_file_write (
 		);
 	}
 
-	const char *pending = at;
-	size_t pending_length = length;
-	while (pending_length > 0) {
-		const ssize_t wrote = write (multi_part->fd, pending, pending_length);
-		if (wrote < 0) {
-			if (errno == EINTR) continue;
+	const size_t start = http_receive_mpart_clock ();
+	const size_t wrote = http_receive_mpart_file_write_all (multi_part, at, length);
+	const int error = errno;
 
-			return http_receive_mpart_file_failed (
-				http_receive, multi_part, "write", errno
-			);
-		}
+	http_receive_mpart_file_wrote (http_receive->http_cerver, start, wrote);
 
-		http_receive_mpart_file_wrote (multi_part, (size_t) wrote);
-		pending += wrote;
-		pending_length -= (size_t) wrote;
-	}
-
-	return 0;
+	return (wrote < length) ?
+		http_receive_mpart_file_failed (http_receive, multi_part, "write", error) : 0;
 
 }
 
@@ -894,12 +944,20 @@ int http_receive_handle_mpart_data_end (multipart_parser *parser) {
 }
 
 int http_receive_handle_mpart_body (
-	http_parser *parser, const char *at, size_t length
+	llhttp_t *parser, const char *at, size_t length
 ) {
 
 	HttpReceive *http_receive = (HttpReceive *) parser->data;
 
-	if (http_receive_check_body_size (http_receive, length)) return 1;
+	if (http_receive_check_body_size (http_receive, length)) return HTTP_RECEIVE_PARSER_STOP;
+
+	return http_receive_parser_result (http_receive_parts_execute (http_receive, at, length));
+
+}
+
+int http_receive_parts_execute (
+	HttpReceive *http_receive, const char *at, const size_t length
+) {
 
 	const size_t parsed = multipart_parser_execute (
 		http_receive->mpart_parser, at, length
@@ -907,6 +965,14 @@ int http_receive_handle_mpart_body (
 
 	// a callback rejected the request, or the multi-part body is not valid
 	return (parsed != length) ?
+		http_receive_reject (http_receive, bad_request_error, HTTP_RECEIVE_STATUS_PARSER_ERROR) : 0;
+
+}
+
+// a multi-part body without its last boundary is not complete: its last part can be cut
+int http_receive_parts_end (HttpReceive *http_receive) {
+
+	return (http_receive->mpart_parser && !multipart_parser_is_complete (http_receive->mpart_parser)) ?
 		http_receive_reject (http_receive, bad_request_error, HTTP_RECEIVE_STATUS_PARSER_ERROR) : 0;
 
 }

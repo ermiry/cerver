@@ -52,7 +52,7 @@ struct _HttpCerver;
  * @param[in] port the port, 0 to let the kernel choose one, see http_cerver_get_health_port ()
  * @retval 0 the listener was set, and it replaces the previous one
  * @retval 1 a NULL HttpCerver, an address that is not valid, a listener that is already running, or without memory
- * @since 2.0.2
+ * @since 2.1b-40
  */
 CERVER_EXPORT u8 http_cerver_set_health_listener (
 	struct _HttpCerver *http_cerver, const char *address, const u16 port
@@ -64,21 +64,9 @@ CERVER_EXPORT u8 http_cerver_set_health_listener (
  * @param[in] http_cerver the HttpCerver
  * @return the real port after cerver_start () and the one that was set before it; 0 without a health listener
  * @threadsafety Safe from any thread.
- * @since 2.0.2
+ * @since 2.1b-40
  */
 CERVER_EXPORT u16 http_cerver_get_health_port (const struct _HttpCerver *http_cerver);
-
-/**
- * @brief Returns whether an HTTP cerver can take a request: what /ready answers.
- *
- * @param[in] http_cerver the HttpCerver
- * @return false for a NULL cerver, one that is not running or that is stopping, or one whose pool has no place for
- * another connection
- * @note Call it after the cerver started, like from its CERVER_EVENT_STARTED event: before it, the answer says nothing.
- * @threadsafety Safe from any thread since the cerver started and until it is torn down.
- * @since 2.0.2
- */
-CERVER_EXPORT bool http_cerver_is_ready (const struct _HttpCerver *http_cerver);
 
 /** @} */
 

@@ -12,6 +12,12 @@ SANITIZER	:=
 # 1 compiles the gzip compression of the HTTP responses with zlib
 ZLIB		:= 0
 
+# 1 compiles the requests of the asynchronous authentication with libcurl
+CURL		:= 0
+
+# the provider of the cryptography of cerver/crypto: openssl
+CRYPTO		:= openssl
+
 WERROR		?= 0
 
 # gcc -fanalyzer (test/analyze.sh)
@@ -43,9 +49,15 @@ OPENSSL		:= -l ssl -l crypto
 
 ZLIBLIB		:= -l z
 
-CURL		:= -l curl
+CURLLIB		:= -l curl
 
 DEFINES		:= -D _GNU_SOURCE
+
+ifeq ($(CRYPTO), openssl)
+	override DEFINES += -D CERVER_CRYPTO_OPENSSL
+else
+$(error the provider of the cryptography $(CRYPTO) is not supported)
+endif
 
 BASE_DEBUG	:= -D CERVER_DEBUG -D CERVER_STATS 				\
 				-D CLIENT_DEBUG -D CLIENT_STATS 			\
@@ -168,6 +180,11 @@ ifeq ($(ZLIB), 1)
 	LIB += $(ZLIBLIB)
 endif
 
+ifeq ($(CURL), 1)
+	CFLAGS += -D CERVER_CURL
+	LIB += $(CURLLIB)
+endif
+
 ifeq ($(TYPE), test)
 	ifeq ($(COVERAGE), 1)
 		LIB += -lgcov --coverage
@@ -184,6 +201,13 @@ SRCCOVS		:= $(patsubst $(SRCDIR)/%,$(BUILDDIR)/%,$(SOURCES:.$(SRCEXT)=.$(SRCEXT)
 
 # pull in dependency info for *existing* .o files
 -include $(OBJECTS:.$(OBJEXT)=.$(DEPEXT))
+
+# the parser is internal, its objects never export their symbols:
+# llhttp.c is generated and it defines its methods without a visibility,
+# parser.o has the public names of the lenient flags
+PARSEROBJS	:= $(filter-out $(BUILDDIR)/cerver/http/parser/parser.$(OBJEXT),$(filter $(BUILDDIR)/cerver/http/parser/%,$(OBJECTS)))
+
+$(PARSEROBJS): CFLAGS += -fvisibility=hidden
 
 $(SLIB):
 	$(MAKE) $(OBJECTS)
@@ -303,6 +327,9 @@ web: $(EXOBJS)
 	$(CC) $(EXAINC) ./$(EXABUILD)/web/admin.o -o ./$(EXATARGET)/web/admin $(EXALIBS)
 	$(CC) $(EXAINC) ./$(EXABUILD)/web/api.o ./$(EXABUILD)/users.o ./$(EXABUILD)/web/users.o -o ./$(EXATARGET)/web/api $(EXALIBS)
 	$(CC) $(EXAINC) ./$(EXABUILD)/web/auth.o ./$(EXABUILD)/users.o -o ./$(EXATARGET)/web/auth $(EXALIBS)
+	$(CC) $(EXAINC) ./$(EXABUILD)/web/http2.o -o ./$(EXATARGET)/web/http2 $(EXALIBS)
+	$(CC) $(EXAINC) ./$(EXABUILD)/web/https.o -o ./$(EXATARGET)/web/https $(EXALIBS)
+	$(CC) $(EXAINC) ./$(EXABUILD)/web/fetch.o -o ./$(EXATARGET)/web/fetch $(EXALIBS)
 	$(CC) $(EXAINC) ./$(EXABUILD)/web/download.o -o ./$(EXATARGET)/web/download $(EXALIBS)
 	$(CC) $(EXAINC) ./$(EXABUILD)/web/jobs.o -o ./$(EXATARGET)/web/jobs $(EXALIBS)
 	$(CC) $(EXAINC) ./$(EXABUILD)/web/json.o -o ./$(EXATARGET)/web/json $(EXALIBS)
@@ -314,6 +341,7 @@ web: $(EXOBJS)
 	$(CC) $(EXAINC) ./$(EXABUILD)/web/upload.o -o ./$(EXATARGET)/web/upload $(EXALIBS)
 	$(CC) $(EXAINC) ./$(EXABUILD)/web/videos.o -o ./$(EXATARGET)/web/videos $(EXALIBS)
 	$(CC) $(EXAINC) ./$(EXABUILD)/web/web.o -o ./$(EXATARGET)/web/web $(EXALIBS)
+	$(CC) $(EXAINC) ./$(EXABUILD)/web/websocket.o -o ./$(EXATARGET)/web/websocket $(EXALIBS)
 	$(CC) $(EXAINC) ./$(EXABUILD)/web/worker.o ./$(EXABUILD)/data.o -o ./$(EXATARGET)/web/worker $(EXALIBS)
 
 examples: $(EXOBJS)
@@ -351,6 +379,17 @@ endif
 
 ifeq ($(NATIVE), 1)
 	TESTFLAGS += -march=native
+endif
+
+TESTZLIB	:=
+
+ifeq ($(ZLIB), 1)
+	TESTFLAGS += -D CERVER_ZLIB
+	TESTZLIB += $(ZLIBLIB)
+endif
+
+ifeq ($(CURL), 1)
+	TESTFLAGS += -D CERVER_CURL
 endif
 
 TESTLIBS	:= -L /usr/local/lib $(PTHREAD) $(SANITIZERFLAGS)
@@ -422,20 +461,25 @@ units: testout $(TESTOBJS)
 	$(CC) $(TESTINC) ./$(TESTBUILD)/network/*.o -o ./$(TESTTARGET)/network $(TESTLIBS)
 	$(CC) $(TESTINC) ./$(TESTBUILD)/collections/*.o -o ./$(TESTTARGET)/collections $(TESTLIBS)
 	$(CC) $(TESTINC) ./$(TESTBUILD)/crypto/*.o -o ./$(TESTTARGET)/crypto $(TESTLIBS)
+	$(CC) $(TESTINC) ./$(TESTBUILD)/events/*.o -o ./$(TESTTARGET)/events $(TESTLIBS)
 ifeq ($(SANITIZER),)
-	$(CC) $(TESTINC) ./$(TESTBUILD)/faults/*.o -o ./$(TESTTARGET)/faults $(TESTLIBS)
+	$(CC) $(TESTINC) ./$(TESTBUILD)/faults/*.o ./$(TESTBUILD)/websockets/raw.o ./$(TESTBUILD)/tls/certificates.o -o ./$(TESTTARGET)/faults $(TESTLIBS) $(OPENSSL)
 endif
 	$(CC) $(TESTINC) ./$(TESTBUILD)/http/*.o ./$(TESTBUILD)/http/*/*.o -o ./$(TESTTARGET)/http $(TESTLIBS) $(TESTAPPLIB) $(OPENSSL)
+	$(CC) $(TESTINC) ./$(TESTBUILD)/http2/*.o ./$(TESTBUILD)/websockets/raw.o ./$(TESTBUILD)/tls/raw.o ./$(TESTBUILD)/tls/certificates.o -o ./$(TESTTARGET)/http2 $(TESTLIBS) $(OPENSSL)
+	$(CC) $(TESTINC) ./$(TESTBUILD)/clients/*.o ./$(TESTBUILD)/websockets/raw.o ./$(TESTBUILD)/tls/certificates.o -o ./$(TESTTARGET)/clients $(TESTLIBS) $(OPENSSL)
 	$(CC) $(TESTINC) ./$(TESTBUILD)/files/*.o -o ./$(TESTTARGET)/files $(TESTLIBS)
 	$(CC) $(TESTINC) ./$(TESTBUILD)/handler/*.o -o ./$(TESTTARGET)/handler $(TESTLIBS)
 	$(CC) $(TESTINC) ./$(TESTBUILD)/json/*.o -o ./$(TESTTARGET)/json $(TESTLIBS)
-	$(CC) $(TESTINC) ./$(TESTBUILD)/jwt/*.o -o ./$(TESTTARGET)/jwt $(TESTLIBS)
+	$(CC) $(TESTINC) ./$(TESTBUILD)/jwt/*.o -o ./$(TESTTARGET)/jwt $(TESTLIBS) $(OPENSSL)
 	$(CC) $(TESTINC) ./$(TESTBUILD)/packets/*.o -o ./$(TESTTARGET)/packets $(TESTLIBS)
 	$(CC) $(TESTINC) ./$(TESTBUILD)/system/*.o -o ./$(TESTTARGET)/system $(TESTLIBS)
 	$(CC) $(TESTINC) ./$(TESTBUILD)/threads/*.o -o ./$(TESTTARGET)/threads $(TESTLIBS)
+	$(CC) $(TESTINC) ./$(TESTBUILD)/tls/*.o -o ./$(TESTTARGET)/tls $(TESTLIBS) $(OPENSSL)
 	$(CC) $(TESTINC) ./$(TESTBUILD)/types/*.o -o ./$(TESTTARGET)/types $(TESTLIBS)
 	$(CC) $(TESTINC) ./$(TESTBUILD)/utils/*.o -o ./$(TESTTARGET)/utils $(TESTLIBS)
 	$(CC) $(TESTINC) ./$(TESTBUILD)/version.o -o ./$(TESTTARGET)/version $(TESTLIBS)
+	$(CC) $(TESTINC) ./$(TESTBUILD)/websockets/*.o -o ./$(TESTTARGET)/websockets $(TESTLIBS) $(TESTZLIB)
 
 INTCERVERIN		:= ./$(TESTBUILD)/cerver
 INTCERVEROUT	:= ./$(TESTTARGET)/cerver
@@ -493,6 +537,7 @@ integration-web:
 	@mkdir -p ./$(TESTTARGET)/web
 	$(CC) $(TESTINC) $(INTWEBIN)/admin.o -o $(INTWEBOUT)/admin $(INTWEBLIBS)
 	$(CC) $(TESTINC) $(INTWEBIN)/api.o -o $(INTWEBOUT)/api $(INTWEBLIBS)
+	$(CC) $(TESTINC) $(INTWEBIN)/autobahn.o -o $(INTWEBOUT)/autobahn $(INTWEBLIBS)
 	$(CC) $(TESTINC) $(INTWEBIN)/auth.o -o $(INTWEBOUT)/auth $(INTWEBLIBS)
 	$(CC) $(TESTINC) $(INTWEBIN)/disconnect.o -o $(INTWEBOUT)/disconnect $(INTWEBLIBS)
 	$(CC) $(TESTINC) $(INTWEBIN)/features.o -o $(INTWEBOUT)/features $(INTWEBLIBS)
@@ -500,29 +545,35 @@ integration-web:
 	$(CC) $(TESTINC) $(INTWEBIN)/json.o -o $(INTWEBOUT)/json $(INTWEBLIBS)
 	$(CC) $(TESTINC) $(INTWEBIN)/multi.o -o $(INTWEBOUT)/multi $(INTWEBLIBS)
 	$(CC) $(TESTINC) $(INTWEBIN)/multiple.o -o $(INTWEBOUT)/multiple $(INTWEBLIBS)
+	$(CC) $(TESTINC) $(INTWEBIN)/pools.o -o $(INTWEBOUT)/pools $(INTWEBLIBS)
 	$(CC) $(TESTINC) $(INTWEBIN)/router.o -o $(INTWEBOUT)/router $(INTWEBLIBS)
+	$(CC) $(TESTINC) $(INTWEBIN)/tls.o -o $(INTWEBOUT)/tls $(INTWEBLIBS)
 	$(CC) $(TESTINC) $(INTWEBIN)/upload.o -o $(INTWEBOUT)/upload $(INTWEBLIBS)
 	$(CC) $(TESTINC) $(INTWEBIN)/web.o -o $(INTWEBOUT)/web $(INTWEBLIBS)
+	$(CC) $(TESTINC) $(INTWEBIN)/websocket.o -o $(INTWEBOUT)/websocket $(INTWEBLIBS)
 	$(CC) $(TESTINC) $(INTWEBIN)/worker.o -o $(INTWEBOUT)/worker $(INTWEBLIBS)
 
 INTWEBCLIENTIN		:= ./$(TESTBUILD)/client/web
 INTWEBCLIENTOUT		:= ./$(TESTTARGET)/client/web
-INTWEBCLIENTLIBS	:= $(TESTLIBS) $(CURL)
+INTWEBCLIENTLIBS	:= $(TESTLIBS) $(CURLLIB)
 
 integration-web-client:
 	@mkdir -p ./$(TESTTARGET)/client/web
 	$(CC) $(TESTINC) $(INTWEBCLIENTIN)/admin.o $(INTWEBCLIENTIN)/curl.o -o $(INTWEBCLIENTOUT)/admin $(INTWEBCLIENTLIBS)
 	$(CC) $(TESTINC) $(INTWEBCLIENTIN)/api.o $(INTWEBCLIENTIN)/curl.o -o $(INTWEBCLIENTOUT)/api $(INTWEBCLIENTLIBS)
 	$(CC) $(TESTINC) $(INTWEBCLIENTIN)/auth.o $(INTWEBCLIENTIN)/curl.o -o $(INTWEBCLIENTOUT)/auth $(INTWEBCLIENTLIBS)
+	$(CC) $(TESTINC) $(INTWEBCLIENTIN)/autobahn.o -o $(INTWEBCLIENTOUT)/autobahn $(TESTLIBS)
 	$(CC) $(TESTINC) $(INTWEBCLIENTIN)/disconnect.o -o $(INTWEBCLIENTOUT)/disconnect $(TESTLIBS)
 	$(CC) $(TESTINC) $(INTWEBCLIENTIN)/features.o $(INTWEBCLIENTIN)/curl.o -o $(INTWEBCLIENTOUT)/features $(INTWEBCLIENTLIBS)
 	$(CC) $(TESTINC) $(INTWEBCLIENTIN)/jobs.o $(INTWEBCLIENTIN)/curl.o -o $(INTWEBCLIENTOUT)/jobs $(INTWEBCLIENTLIBS)
 	$(CC) $(TESTINC) $(INTWEBCLIENTIN)/json.o $(INTWEBCLIENTIN)/curl.o -o $(INTWEBCLIENTOUT)/json $(INTWEBCLIENTLIBS)
 	$(CC) $(TESTINC) $(INTWEBCLIENTIN)/multi.o $(INTWEBCLIENTIN)/curl.o -o $(INTWEBCLIENTOUT)/multi $(INTWEBCLIENTLIBS)
 	$(CC) $(TESTINC) $(INTWEBCLIENTIN)/multiple.o $(INTWEBCLIENTIN)/curl.o -o $(INTWEBCLIENTOUT)/multiple $(INTWEBCLIENTLIBS)
+	$(CC) $(TESTINC) $(INTWEBCLIENTIN)/pools.o $(INTWEBCLIENTIN)/curl.o -o $(INTWEBCLIENTOUT)/pools $(INTWEBCLIENTLIBS)
 	$(CC) $(TESTINC) $(INTWEBCLIENTIN)/router.o $(INTWEBCLIENTIN)/curl.o -o $(INTWEBCLIENTOUT)/router $(INTWEBCLIENTLIBS)
 	$(CC) $(TESTINC) $(INTWEBCLIENTIN)/upload.o $(INTWEBCLIENTIN)/curl.o -o $(INTWEBCLIENTOUT)/upload $(INTWEBCLIENTLIBS)
 	$(CC) $(TESTINC) $(INTWEBCLIENTIN)/web.o $(INTWEBCLIENTIN)/curl.o -o $(INTWEBCLIENTOUT)/web $(INTWEBCLIENTLIBS)
+	$(CC) $(TESTINC) $(INTWEBCLIENTIN)/websocket.o -o $(INTWEBCLIENTOUT)/websocket $(TESTLIBS)
 	$(CC) $(TESTINC) $(INTWEBCLIENTIN)/worker.o $(INTWEBCLIENTIN)/curl.o -o $(INTWEBCLIENTOUT)/worker $(INTWEBCLIENTLIBS)
 
 integration: testout $(TESTOBJS)
@@ -586,13 +637,13 @@ BENCHTARGET	:= $(BENCHDIR)/bin
 BENCHFLAGS	:= $(DEFINES) $(COMMON) -O3
 
 ifeq ($(NATIVE), 1)
-	BENCHFLAGS += -march=native -mavx2
+	BENCHFLAGS += -march=native
 endif
 
-BENCHLIBS	:= $(PTHREAD) $(CURL) -Wl,-rpath=./$(TARGETDIR) -L ./$(TARGETDIR) -l cerver
+BENCHLIBS	:= $(PTHREAD) $(CURLLIB) -Wl,-rpath=./$(TARGETDIR) -L ./$(TARGETDIR) -l cerver
 BENCHINC	:= -I $(INCDIR) -I ./$(BENCHDIR)
 
-BENCHS		:= $(shell find $(BENCHDIR) -type f -name '*.$(SRCEXT)')
+BENCHS		:= $(shell find $(BENCHDIR) -type f -name '*.$(SRCEXT)' -not -path '$(BENCHDIR)/competitors/*')
 BENCHOBJS	:= $(patsubst $(BENCHDIR)/%,$(BENCHBUILD)/%,$(BENCHS:.$(SRCEXT)=.$(OBJEXT)))
 
 # a benchmark is compiled again when a header that it includes changes
@@ -601,8 +652,9 @@ BENCHOBJS	:= $(patsubst $(BENCHDIR)/%,$(BENCHBUILD)/%,$(BENCHS:.$(SRCEXT)=.$(OBJ
 bench: $(BENCHOBJS)
 	@mkdir -p ./$(BENCHTARGET)
 	$(CC) $(BENCHINC) ./$(BENCHBUILD)/base64.o -o ./$(BENCHTARGET)/base64 $(BENCHLIBS)
+	$(CC) $(BENCHINC) ./$(BENCHBUILD)/frames.o -o ./$(BENCHTARGET)/frames $(BENCHLIBS)
 	$(CC) $(BENCHINC) ./$(BENCHBUILD)/handler.o -o ./$(BENCHTARGET)/handler $(BENCHLIBS)
-	$(CC) $(BENCHINC) ./$(BENCHBUILD)/http-parser.o -o ./$(BENCHTARGET)/http-parser $(BENCHLIBS)
+	$(CC) $(BENCHINC) ./$(BENCHBUILD)/http-parser.o $(PARSEROBJS) -o ./$(BENCHTARGET)/http-parser $(BENCHLIBS)
 	$(CC) $(BENCHINC) ./$(BENCHBUILD)/web.o ./$(BENCHBUILD)/curl.o -o ./$(BENCHTARGET)/web $(BENCHLIBS)
 
 # matches real routes with the matcher of 2.0b-58 and with the routes tree
@@ -610,11 +662,13 @@ tree: $(BENCHBUILD)/tree.$(OBJEXT)
 	@mkdir -p ./$(BENCHTARGET)
 	$(CC) $(BENCHINC) ./$(BENCHBUILD)/tree.o -o ./$(BENCHTARGET)/tree $(BENCHLIBS)
 
-# a web server and a load generator that work in any architecture
-load: $(BENCHBUILD)/server.$(OBJEXT) $(BENCHBUILD)/load.$(OBJEXT)
+# a web server and the load generators of its requests and its WebSocket messages, in any architecture
+load: $(BENCHBUILD)/server.$(OBJEXT) $(BENCHBUILD)/load.$(OBJEXT) $(BENCHBUILD)/messages.$(OBJEXT) $(BENCHBUILD)/streams.$(OBJEXT)
 	@mkdir -p ./$(BENCHTARGET)
 	$(CC) $(BENCHINC) ./$(BENCHBUILD)/server.o -o ./$(BENCHTARGET)/server $(BENCHLIBS)
 	$(CC) $(BENCHINC) ./$(BENCHBUILD)/load.o -o ./$(BENCHTARGET)/load $(PTHREAD)
+	$(CC) $(BENCHINC) ./$(BENCHBUILD)/messages.o -o ./$(BENCHTARGET)/messages $(PTHREAD)
+	$(CC) $(BENCHINC) ./$(BENCHBUILD)/streams.o -o ./$(BENCHTARGET)/streams
 
 # compile benchmarks
 $(BENCHBUILD)/%.$(OBJEXT): $(BENCHDIR)/%.$(SRCEXT)

@@ -41,6 +41,8 @@
 
 #include "cerver/threads/thread.h"
 
+#include "cerver/tls/internal.h"
+
 #include "cerver/utils/log.h"
 #include "cerver/utils/utils.h"
 
@@ -79,6 +81,17 @@ static bool client_connection_is_starting (const Client *client, const Connectio
 	(void) pthread_mutex_unlock (&client_starts_mutex);
 
 	return (start != NULL);
+
+}
+
+// the cerver forgets the sock fd of a connection that left its client in its event
+static void client_start_fd_release (Cerver *cerver, const Client *client, const i32 sock_fd) {
+
+	if (client_get_with_sock_fd (cerver, sock_fd) == client) {
+		if (cerver->handler_type == CERVER_HANDLER_TYPE_POLL) (void) cerver_poll_unregister_sock_fd (cerver, sock_fd);
+
+		(void) htab_remove (cerver->client_sock_fd_map, &sock_fd, sizeof (i32));
+	}
 
 }
 
@@ -342,6 +355,8 @@ Client *client_new (void) {
 
 		client->recycle_next = NULL;
 
+		client->tls = NULL;
+
 		client->receive_resync = CLIENT_DEFAULT_RECEIVE_RESYNC;
 
 		client->ended = false;
@@ -405,6 +420,9 @@ void client_release (Client *client) {
 		str_delete (client->paths[i]);
 
 	str_delete (client->uploads_path);
+
+	client_tls_delete (client->tls);
+	client->tls = NULL;
 
 	// the stats, the lock and the synchronization values live inside the client
 	client_recycle (client);
@@ -911,12 +929,17 @@ void client_drop (Cerver *cerver, Client *client) {
 
 }
 
-// the threads of the connections of the client go through its list with the lock
+// the connect () of the connection asks its client for the TLS,
+// it is set before the connection can be seen in the list
 // returns 0 on success, 1 on error
 static int client_connection_insert (Client *client, Connection *connection) {
 
 	int retval = 1;
 
+	Client *previous = connection->client;
+	__atomic_store_n (&connection->client, client, __ATOMIC_RELEASE);
+
+	// the threads of its connections go through the list with the lock
 	if (client->lock) (void) pthread_mutex_lock (client->lock);
 
 	if (client->connections) {
@@ -927,7 +950,20 @@ static int client_connection_insert (Client *client, Connection *connection) {
 
 	if (client->lock) (void) pthread_mutex_unlock (client->lock);
 
+	if (retval) __atomic_store_n (&connection->client, previous, __ATOMIC_RELEASE);
+
 	return retval;
+
+}
+
+// a connection that is taken out of its client can outlive it
+static void client_connection_forget (const Client *client, Connection *connection) {
+
+	// the thread of the connection can be reading it, and another client can be taking the connection
+	Client *expected = (Client *) client;
+	(void) __atomic_compare_exchange_n (
+		&connection->client, &expected, (Client *) NULL, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE
+	);
 
 }
 
@@ -951,6 +987,9 @@ static u8 client_connection_take_out (Client *client, Connection *connection, co
 
 	u8 retval = 1;
 
+	// the event of the connection runs: its owner can close the fd before the event returns
+	i32 starting_fd = -1;
+
 	// the threads that send to the lobby of the client take its connections with this lock
 	Cerver *cerver = client_start_cerver (client);
 	if (cerver) game_cerver_lock (cerver);
@@ -969,6 +1008,11 @@ static u8 client_connection_take_out (Client *client, Connection *connection, co
 		&& (owner || !connection_is_received (connection) || client_connection_is_starting (client, connection))
 	) {
 		(void) dlist_remove (client->connections, connection, client_connection_same);
+		client_connection_forget (client, connection);
+
+		if (connection->socket && client_connection_is_starting (client, connection)) {
+			starting_fd = connection->socket->sock_fd;
+		}
 
 		connection_release (connection);
 
@@ -980,6 +1024,9 @@ static u8 client_connection_take_out (Client *client, Connection *connection, co
 	if (client->lock) (void) pthread_mutex_unlock (client->lock);
 
 	if (cerver) game_cerver_unlock (cerver);
+
+	// another connection can take the fd while the event runs
+	if (cerver && (starting_fd > -1)) client_start_fd_release (cerver, client, starting_fd);
 
 	return retval;
 
@@ -996,7 +1043,13 @@ u8 client_connection_remove_owned (Client *client, Connection *connection) {
 // returns 0 on success, 1 on error
 u8 client_connection_add (Client *client, Connection *connection) {
 
-	return (client && connection) ? (u8) client_connection_insert (client, connection) : 1;
+	u8 retval = 1;
+
+	if (client && connection) {
+		retval = (u8) client_connection_insert (client, connection);
+	}
+
+	return retval;
 
 }
 
@@ -1298,11 +1351,7 @@ static void client_start_release (const ClientStart *start, const i32 sock_fd) {
 	Cerver *cerver = start->cerver;
 	Client *client = start->client;
 
-	if (client_get_with_sock_fd (cerver, sock_fd) == client) {
-		if (cerver->handler_type == CERVER_HANDLER_TYPE_POLL) (void) cerver_poll_unregister_sock_fd (cerver, sock_fd);
-
-		(void) htab_remove (cerver->client_sock_fd_map, &sock_fd, sizeof (i32));
-	}
+	client_start_fd_release (cerver, client, sock_fd);
 
 	client_start_player_end (cerver, client);
 

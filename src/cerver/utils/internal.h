@@ -126,18 +126,31 @@ CERVER_HIDDEN void log_record_end (LogRecord *record);
 
 /**
  * @internal
- * @brief Sets the request that the thread handles, its ids go in every line that the thread logs in JSON.
+ * @brief Sets the ids of the request that the thread is in, they go in every line that the thread logs in JSON.
  *
- * @param[in] request_id its id, "" or NULL without one; it is not copied
- * @param[in] trace_id its trace id, "" or NULL without one; it is not copied
+ * Only between cerver_log_context_enter () and cerver_log_context_leave ().
+ *
+ * @param[in] request_id its id, "" or NULL without one; it is copied
+ * @param[in] trace_id its trace id, "" or NULL without one; it is copied
  */
 CERVER_HIDDEN void cerver_log_context_set (const char *request_id, const char *trace_id);
 
 /**
  * @internal
- * @brief Forgets the request of the thread, before it is released.
+ * @brief The thread starts a part of a request, that can be inside another part of the same one.
+ *
+ * A request of an event loop or of HTTP/2 goes from one thread to another: each one enters and leaves.
+ *
+ * @param[in] request_id its id, "" or NULL without one; it is copied
+ * @param[in] trace_id its trace id, "" or NULL without one; it is copied
  */
-CERVER_HIDDEN void cerver_log_context_clear (void);
+CERVER_HIDDEN void cerver_log_context_enter (const char *request_id, const char *trace_id);
+
+/**
+ * @internal
+ * @brief The thread ends the part of the request, the first one that it entered forgets the ids.
+ */
+CERVER_HIDDEN void cerver_log_context_leave (void);
 
 /**
  * @internal

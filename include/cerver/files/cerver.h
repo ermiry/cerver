@@ -30,7 +30,7 @@ extern "C" {
 /**
  * @brief The default bytes per second that a client that sends a file has to keep.
  *
- * @since 2.0.1
+ * @since 2.1b-39
  */
 #define FILE_CERVER_DEFAULT_MIN_RECEIVE_RATE	1024
 
@@ -110,7 +110,7 @@ struct _FileCerver {
 	/**
 	 * @brief The bytes per second that a client that sends a file has to keep, 0 for none.
 	 *
-	 * @since 2.0.1
+	 * @since 2.1b-39
 	 */
 	u32 min_receive_rate;
 
@@ -218,7 +218,7 @@ CERVER_EXPORT void file_cerver_set_file_upload_cb (
  * #FILE_CERVER_DEFAULT_MIN_RECEIVE_RATE
  * @note A cerver with CERVER_HANDLER_TYPE_POLL receives each file in the thread that polls, so its other clients wait
  * for it, also with a rate: CERVER_HANDLER_TYPE_THREADS receives each one in the thread of its connection.
- * @since 2.0.1
+ * @since 2.1b-39
  */
 CERVER_EXPORT void file_cerver_set_min_receive_rate (
 	FileCerver *file_cerver, const u32 min_receive_rate

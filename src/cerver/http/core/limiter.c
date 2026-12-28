@@ -470,8 +470,11 @@ static void http_limiter_select (
 	limiters[0] = NULL;
 	limiters[1] = NULL;
 
+	// the probes of the health and the ready routes are never limited
 	if (
 		(http_receive->request->method != REQUEST_METHOD_OPTIONS)
+		&& (http_receive->dispatch != HTTP_RECEIVE_DISPATCH_HEALTH)
+		&& (http_receive->dispatch != HTTP_RECEIVE_DISPATCH_READY)
 		&& !(endpoint && endpoint->resolved.limiter_exempt)
 	) {
 		limiters[0] = http_receive->http_cerver->limiter;
@@ -505,6 +508,20 @@ static void http_limiter_reject (
 
 	// nothing else has to arrive, so its thread does not wait for the client
 	http_receive->close_without_wait = !http_receive_has_body (http_receive);
+
+}
+
+bool http_receive_limit_has_key (const HttpReceive *http_receive) {
+
+	HttpLimiter *limiters[HTTP_RECEIVE_LIMITERS];
+	http_limiter_select (http_receive, limiters);
+
+	bool has_key = false;
+	for (unsigned int idx = 0; (idx < HTTP_RECEIVE_LIMITERS) && !has_key; idx++) {
+		has_key = limiters[idx] && limiters[idx]->buckets && limiters[idx]->interval && limiters[idx]->get_key;
+	}
+
+	return has_key;
 
 }
 
@@ -570,7 +587,9 @@ bool http_receive_limit_concurrent (HttpReceive *http_receive) {
 	for (unsigned int idx = 0; (idx < HTTP_RECEIVE_LIMITERS) && !limited; idx++) {
 		HttpLimiter *limiter = limiters[idx];
 		if (limiter && limiter->max_concurrent) {
-			if (http_limiter_place_take (limiter)) http_receive->limiters_taken[idx] = limiter;
+			if (http_limiter_place_take (limiter)) {
+				http_receive->limiters_taken[idx] = limiter;
+			}
 
 			else {
 				limited = true;

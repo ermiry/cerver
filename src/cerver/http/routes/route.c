@@ -76,7 +76,7 @@ const char *http_route_auth_type_description (
 
 }
 
-static const char *const http_route_methods_separator = { ", " };
+static const char *http_route_methods_separator = { ", " };
 
 #pragma region stats
 
@@ -408,6 +408,8 @@ HttpRoute *http_route_new (void) {
 
 		route->authentication_with_body = false;
 
+		route->pool_name = NULL;
+
 		route->limiter = NULL;
 		route->limiter_exempt = false;
 	}
@@ -439,6 +441,8 @@ void http_route_delete (void *route_ptr) {
 
 		http_route_file_stats_delete (route->file_stats);
 
+		str_delete (route->pool_name);
+
 		free (route_ptr);
 	}
 
@@ -446,7 +450,7 @@ void http_route_delete (void *route_ptr) {
 
 // a handler for a method outside REQUEST_METHOD_MAP is never registered
 static void http_route_set_method_handler (
-	HttpRoute *route, const RequestMethod method, const HttpHandler handler
+	HttpRoute *route, const HttpRequestMethod method, const HttpHandler handler
 ) {
 
 	if (http_request_method_is_valid (method)) {
@@ -468,7 +472,7 @@ static void http_route_set_method_handler (
 
 // creates a new route that can be registered to be used by an http cerver
 HttpRoute *http_route_create (
-	const RequestMethod method,
+	const HttpRequestMethod method,
 	const char *actual_route,
 	const HttpHandler handler
 ) {
@@ -500,7 +504,7 @@ HttpRoute *http_route_create (
 
 // sets the route's handler for the selected http method
 void http_route_set_handler (
-	HttpRoute *route, const RequestMethod method, const HttpHandler handler
+	HttpRoute *route, const HttpRequestMethod method, const HttpHandler handler
 ) {
 
 	if (route) {
@@ -603,6 +607,17 @@ void http_route_set_authentication_with_body (
 
 }
 
+void http_route_set_pool (
+	HttpRoute *route, const char *name
+) {
+
+	if (route) {
+		str_delete (route->pool_name);
+		route->pool_name = name ? str_new (name) : NULL;
+	}
+
+}
+
 void http_route_set_limiter (
 	HttpRoute *route, struct _HttpLimiter *limiter
 ) {
@@ -652,7 +667,7 @@ size_t http_route_methods_string (
 			const int written = snprintf (
 				buffer + length, buffer_size - length, "%s%s",
 				length ? http_route_methods_separator : "",
-				http_request_method_str ((RequestMethod) method)
+				http_request_method_to_string ((HttpRequestMethod) method)
 			);
 
 			if ((written < 0) || ((size_t) written >= (buffer_size - length))) break;

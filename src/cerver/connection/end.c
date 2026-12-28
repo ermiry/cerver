@@ -37,6 +37,8 @@
 #include "cerver/threads/jobs.h"
 #include "cerver/threads/thread.h"
 
+#include "cerver/tls/internal.h"
+
 #include "cerver/utils/log.h"
 #include "cerver/utils/utils.h"
 
@@ -88,6 +90,18 @@ void connection_release (Connection *connection) {
 
 }
 
+// called with the mutex of the close: the close_notify goes before the end of a TLS that is not cut, without a wait;
+// a thread that sends or receives has the mutex of the session, and the shutdown ends what it does
+static u8 connection_shutdown (const Socket *socket) {
+
+	if (socket->sock_fd < 0) return 1;
+
+	if (socket->tls) tls_connection_close_try (socket->tls);
+
+	return (u8) (shutdown (socket->sock_fd, SHUT_RDWR) != 0);
+
+}
+
 // returns true when another thread receives from the connection, that is asked to end
 static bool connection_end_request (Connection *connection) {
 
@@ -101,7 +115,7 @@ static bool connection_end_request (Connection *connection) {
 	const bool requested = connection->received;
 	if (requested) {
 		__atomic_store_n (&connection->shut_down, true, __ATOMIC_RELEASE);
-		if (socket->sock_fd > -1) (void) shutdown (socket->sock_fd, SHUT_RDWR);
+		(void) connection_shutdown (socket);
 	}
 
 	(void) pthread_mutex_unlock (&socket->close_mutex);
@@ -303,7 +317,11 @@ u8 connection_drop_request (Connection *connection) {
 
 		// the thread that receives from the connection can delete it as soon as the shutdown wakes it up
 		Socket *socket = socket_reference (connection->socket);
-		retval = socket_shutdown (socket);
+
+		(void) pthread_mutex_lock (&socket->close_mutex);
+		retval = connection_shutdown (socket);
+		(void) pthread_mutex_unlock (&socket->close_mutex);
+
 		socket_delete (socket);
 	}
 

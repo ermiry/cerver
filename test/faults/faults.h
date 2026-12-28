@@ -13,8 +13,15 @@ typedef enum FaultsFunction {
 	FAULTS_FUNCTION_CALLOC = 1,
 	FAULTS_FUNCTION_REALLOC = 2,
 	FAULTS_FUNCTION_THREAD = 3,
+	FAULTS_FUNCTION_POLL = 4,
 
-	FAULTS_FUNCTION_COUNT = 4
+	// only the calls that add or change a descriptor, a removal never fails
+	FAULTS_FUNCTION_EPOLL_CONTROL = 5,
+
+	// the work that a thpool does not take
+	FAULTS_FUNCTION_THPOOL = 6,
+
+	FAULTS_FUNCTION_COUNT = 7
 
 } FaultsFunction;
 
@@ -40,6 +47,10 @@ extern void faults_set_thread_failed (void (*work) (void *), void *arguments);
 // the function does not fail, even if it was armed and not called
 extern void faults_disarm (const FaultsFunction function);
 
+// the work that a thpool is made to refuse waits before it is refused while it is held, so a test chooses what happens
+// between the refusal and what its caller does with it
+extern void faults_hold_thpool (const bool hold);
+
 // the calls of the function that were made to fail
 extern unsigned int faults_triggered (const FaultsFunction function);
 
@@ -49,6 +60,9 @@ extern unsigned int faults_triggered (const FaultsFunction function);
 // the allocations of size bytes (FAULTS_ANY_SIZE for any) that this thread makes are watched
 // until faults_watch_stop (), and their free () is seen in any thread, so a test finds what a failure path leaks
 extern void faults_watch_start (const size_t size);
+
+// like faults_watch_start (), with the allocations of every thread, like the ones of the threads of a cerver
+extern void faults_watch_start_any_thread (const size_t size);
 
 // no new allocation is watched, the ones already watched still see their free ()
 extern void faults_watch_stop (void);

@@ -28,13 +28,13 @@ scan_build () {
 clang_tidy () {
 	find src -name '*.c' | sort > "$WORK/sources.txt"
 	analyze clang-tidy xargs -a "$WORK/sources.txt" -P "$JOBS" -n 4 \
-		bash -c 'clang-tidy --quiet "$@" -- -std=c11 -D_GNU_SOURCE -Iinclude -Isrc 2> /dev/null' tidy
+		bash -c 'clang-tidy --quiet "$@" -- -std=c11 -D_GNU_SOURCE -DCERVER_CRYPTO_OPENSSL -Iinclude -Isrc 2> /dev/null' tidy
 	sed -n 's|^/*\(.*/\)\{0,1\}\(src/[^:]*\):[0-9]*:[0-9]*: warning: .*\[\([a-z0-9.,-]*\)\]$|clang-tidy \2 \3|p' "$WORK/clang-tidy.log"
 }
 
 cppcheck_run () {
 	analyze cppcheck cppcheck -q --enable=warning,portability --inline-suppr --suppress=normalCheckLevelMaxBranches \
-		-D_GNU_SOURCE -D__GNUC__ -I include -I src --template='cppcheck {file} {id}' src
+		-D_GNU_SOURCE -D__GNUC__ -D CERVER_CRYPTO_OPENSSL -I include -I src --template='cppcheck {file} {id}' src
 	cat "$WORK/cppcheck.log"
 }
 

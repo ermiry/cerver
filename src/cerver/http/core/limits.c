@@ -15,14 +15,13 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-#include <openssl/crypto.h>
-#include <openssl/sha.h>
-
 #include "cerver/types/string.h"
 #include "cerver/types/types.h"
 
 #include "cerver/collections/arena.h"
 #include "cerver/collections/pool.h"
+
+#include "cerver/version.h"
 
 #include "cerver/connection/connection.h"
 #include "cerver/files/files.h"
@@ -30,18 +29,22 @@
 #include "cerver/handler/handler.h"
 #include "cerver/network/network.h"
 #include "cerver/packets/packets.h"
+#include "cerver/system/timer.h"
+
+#include "cerver/crypto/memory.h"
 
 #include "cerver/http/core/custom.h"
 #include "cerver/http/core/http.h"
 #include "cerver/http/core/internal.h"
 #include "cerver/http/core/limits.h"
 #include "cerver/http/core/recycle.h"
-#include "cerver/http/headers/header.h"
+#include "cerver/http/headers/fields.h"
 #include "cerver/http/json/json.h"
 #include "cerver/http/jwt/alg.h"
 #include "cerver/http/jwt/jwt.h"
 #include "cerver/http/jwt/key.h"
-#include "cerver/http/parser/http_parser.h"
+#include "cerver/http/parser/api.h"
+#include "cerver/http/parser/helpers.h"
 #include "cerver/http/requests/method.h"
 #include "cerver/http/requests/multipart.h"
 #include "cerver/http/requests/request.h"
@@ -52,6 +55,11 @@
 #include "cerver/http/routes/route.h"
 #include "cerver/http/security/auth.h"
 #include "cerver/http/security/proxy.h"
+#include "cerver/http/websockets/deflate.h"
+#include "cerver/http/websockets/handshake.h"
+#include "cerver/http/websockets/internal.h"
+#include "cerver/http/websockets/registry.h"
+#include "cerver/http/websockets/websocket.h"
 
 #include "cerver/threads/worker.h"
 
@@ -92,7 +100,8 @@ void http_cerver_set_max_url_size (
 
 	if (http_cerver) {
 		http_cerver_limit_check_power_of_two ("max_url_size", max_url_size);
-		http_cerver->max_url_size = max_url_size;
+		http_cerver->max_url_size = max_url_size ?
+			max_url_size : HTTP_CERVER_DEFAULT_MAX_URL_SIZE;
 	}
 
 }
@@ -103,7 +112,8 @@ void http_cerver_set_max_header_size (
 
 	if (http_cerver) {
 		http_cerver_limit_check_power_of_two ("max_header_size", max_header_size);
-		http_cerver->max_header_size = max_header_size;
+		http_cerver->max_header_size = max_header_size ?
+			max_header_size : HTTP_CERVER_DEFAULT_MAX_HEADER_SIZE;
 	}
 
 }
@@ -237,11 +247,109 @@ void http_cerver_set_send_timeout_milliseconds (
 
 }
 
+void http_cerver_set_keep_alive (
+	HttpCerver *http_cerver, const bool keep_alive
+) {
+
+	if (http_cerver) {
+		http_cerver->keep_alive = keep_alive;
+		http_cerver->keep_alive_configured = true;
+	}
+
+}
+
+void http_cerver_set_keep_alive_timeout (
+	HttpCerver *http_cerver, const unsigned int keep_alive_timeout
+) {
+
+	if (http_cerver) {
+		http_cerver_limit_check_power_of_two ("keep_alive_timeout", keep_alive_timeout);
+
+		http_cerver_set_keep_alive_timeout_milliseconds (
+			http_cerver, http_cerver_timeout_milliseconds (keep_alive_timeout)
+		);
+	}
+
+}
+
+void http_cerver_set_keep_alive_timeout_milliseconds (
+	HttpCerver *http_cerver, const unsigned int keep_alive_timeout
+) {
+
+	if (http_cerver) {
+		http_cerver->keep_alive_timeout = keep_alive_timeout ?
+			keep_alive_timeout : HTTP_CERVER_DEFAULT_KEEP_ALIVE_TIMEOUT_MILLISECONDS;
+	}
+
+}
+
+void http_cerver_set_keep_alive_requests (
+	HttpCerver *http_cerver, const unsigned int keep_alive_requests
+) {
+
+	if (http_cerver) {
+		http_cerver_limit_check_power_of_two ("keep_alive_requests", keep_alive_requests);
+		http_cerver->keep_alive_requests = keep_alive_requests;
+	}
+
+}
+
+void http_cerver_set_keep_alive_follow (
+	HttpCerver *http_cerver, const unsigned int microseconds
+) {
+
+	if (http_cerver) http_cerver->keep_alive_follow = microseconds;
+
+}
+
+void http_cerver_set_keep_alive_pool_read (
+	HttpCerver *http_cerver, const bool pool_read
+) {
+
+	if (http_cerver) http_cerver->keep_alive_pool_read = pool_read;
+
+}
+
 void http_cerver_set_half_close_is_gone (
 	HttpCerver *http_cerver, const bool half_close_is_gone
 ) {
 
 	if (http_cerver) http_cerver->half_close_is_gone = half_close_is_gone;
+
+}
+
+static void http_cerver_parser_lenient_warning (
+	const HttpCerver *http_cerver, const HttpParserLenient lenient
+) {
+
+	if (http_cerver->parser_lenient & (unsigned int) lenient) {
+		cerver_log_warning (
+			"HTTP cerver - the parser accepts %s (lenient %s), "
+			"it can open the cerver to request smuggling or cache poisoning attacks",
+			http_parser_lenient_description (lenient), http_parser_lenient_to_string (lenient)
+		);
+	}
+
+}
+
+void http_cerver_set_parser_lenient (
+	HttpCerver *http_cerver, const unsigned int lenient
+) {
+
+	if (http_cerver) {
+		http_cerver->parser_lenient = lenient & HTTP_PARSER_LENIENT_ALL;
+
+		#define XX(num, name, string, description) \
+			http_cerver_parser_lenient_warning (http_cerver, HTTP_PARSER_LENIENT_##name);
+		HTTP_PARSER_LENIENT_MAP(XX)
+		#undef XX
+	}
+
+}
+
+unsigned int http_cerver_get_parser_lenient (const HttpCerver *http_cerver) {
+
+	return http_cerver ? http_cerver->parser_lenient : HTTP_PARSER_LENIENT_NONE;
 
 }
 

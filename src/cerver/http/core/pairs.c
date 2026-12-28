@@ -15,14 +15,13 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-#include <openssl/crypto.h>
-#include <openssl/sha.h>
-
 #include "cerver/types/string.h"
 #include "cerver/types/types.h"
 
 #include "cerver/collections/arena.h"
 #include "cerver/collections/pool.h"
+
+#include "cerver/version.h"
 
 #include "cerver/connection/connection.h"
 #include "cerver/files/files.h"
@@ -30,18 +29,22 @@
 #include "cerver/handler/handler.h"
 #include "cerver/network/network.h"
 #include "cerver/packets/packets.h"
+#include "cerver/system/timer.h"
+
+#include "cerver/crypto/memory.h"
 
 #include "cerver/http/core/custom.h"
 #include "cerver/http/core/http.h"
 #include "cerver/http/core/internal.h"
 #include "cerver/http/core/pairs.h"
 #include "cerver/http/core/recycle.h"
-#include "cerver/http/headers/header.h"
+#include "cerver/http/headers/fields.h"
 #include "cerver/http/json/json.h"
 #include "cerver/http/jwt/alg.h"
 #include "cerver/http/jwt/jwt.h"
 #include "cerver/http/jwt/key.h"
-#include "cerver/http/parser/http_parser.h"
+#include "cerver/http/parser/api.h"
+#include "cerver/http/parser/helpers.h"
 #include "cerver/http/requests/method.h"
 #include "cerver/http/requests/multipart.h"
 #include "cerver/http/requests/request.h"
@@ -52,6 +55,11 @@
 #include "cerver/http/routes/route.h"
 #include "cerver/http/security/auth.h"
 #include "cerver/http/security/proxy.h"
+#include "cerver/http/websockets/deflate.h"
+#include "cerver/http/websockets/handshake.h"
+#include "cerver/http/websockets/internal.h"
+#include "cerver/http/websockets/registry.h"
+#include "cerver/http/websockets/websocket.h"
 
 #include "cerver/threads/worker.h"
 
@@ -160,7 +168,7 @@ const String *key_value_pairs_get_value (
 }
 
 // what is printed for the key or the value that a pair does not have
-static const char *const key_value_pair_missing = { "" };
+static const char *key_value_pair_missing = { "" };
 
 static inline const char *key_value_pair_string (const String *string) {
 
@@ -187,35 +195,18 @@ void key_value_pairs_print (const DoubleList *pairs) {
 
 }
 
-// a piece without a key or a value is not a pair
-// returns 0 on success, 1 if the pair could not be allocated
-static u8 http_query_pairs_insert (
-	DoubleList *pairs,
+// what is done with each piece of a query: the characters of its key and of its value,
+// the value ones are NULL for a piece without a '='
+typedef void (*HttpQueryPiece) (
+	void *args,
 	const char *key_first, const char *key_after,
 	const char *value_first, const char *value_after
+);
+
+// splits a query by '&' and each piece by its first '='
+static void http_query_split (
+	const char *first, const char *last, HttpQueryPiece piece, void *args
 ) {
-
-	u8 retval = 0;
-
-	if (key_first && key_after && value_first && value_after) {
-		KeyValuePair *kvp = key_value_pair_create_pieces (key_first, key_after, value_first, value_after);
-		if (!kvp || dlist_insert_at_end (pairs, kvp)) {
-			key_value_pair_delete (kvp);
-			retval = 1;
-		}
-	}
-
-	return retval;
-
-}
-
-// adds the pairs of the query to the list
-// returns 0 on success, 1 if one of them could not be allocated
-static u8 http_query_pairs_add (
-	DoubleList *pairs, const char *first, const char *last
-) {
-
-	u8 errors = 0;
 
 	const char *walk = first;
 	const char *key_first = first;
@@ -229,7 +220,7 @@ static u8 http_query_pairs_add (
 				if (value_first != NULL) value_after = walk;
 				else key_after = walk;
 
-				errors |= http_query_pairs_insert (pairs, key_first, key_after, value_first, value_after);
+				piece (args, key_first, key_after, value_first, value_after);
 
 				if (walk + 1 < last) key_first = walk + 1;
 				else key_first = NULL;
@@ -256,19 +247,19 @@ static u8 http_query_pairs_add (
 	if (value_first != NULL) value_after = walk;
 	else key_after = walk;
 
-	errors |= http_query_pairs_insert (pairs, key_first, key_after, value_first, value_after);
-
-	return errors;
+	piece (args, key_first, key_after, value_first, value_after);
 
 }
 
-u8 http_query_pairs_parse (
-	const char *first, const char *last, DoubleList **pairs
+// a pair that the list does not take is deleted (it was lost)
+static void http_query_pairs_insert (
+	void *pairs_ptr,
+	const char *key_first, const char *key_after,
+	const char *value_first, const char *value_after
 ) {
 
-	*pairs = dlist_init (key_value_pair_delete, NULL);
-
-	return *pairs ? http_query_pairs_add (*pairs, first, last) : 1;
+	KeyValuePair *kvp = key_value_pair_create_pieces (key_first, key_after, value_first, value_after);
+	if (kvp && dlist_insert_at_end ((DoubleList *) pairs_ptr, kvp)) key_value_pair_delete (kvp);
 
 }
 
@@ -278,9 +269,134 @@ DoubleList *http_parse_query_into_pairs (
 
 	DoubleList *pairs = NULL;
 
-	if (first && last) (void) http_query_pairs_parse (first, last, &pairs);
+	if (first && last) {
+		pairs = dlist_init (key_value_pair_delete, NULL);
+
+		if (pairs) http_query_split (first, last, http_query_pairs_insert, pairs);
+	}
 
 	return pairs;
+
+}
+
+// the pairs of a query in an arena: at most one for each piece between its '&'
+typedef struct HttpQueryArena {
+
+	struct Arena *arena;
+
+	KeyValuePair *pairs;
+	size_t n_pairs;
+	size_t size;
+
+	// one of the pairs could not be allocated
+	bool failed;
+
+} HttpQueryArena;
+
+// the pieces of a query, one more than its '&'
+static size_t http_query_pieces_count (const char *first, const char *last) {
+
+	size_t pieces = 1;
+	for (const char *walk = first; walk < last; walk++) {
+		if (*walk == '&') pieces += 1;
+	}
+
+	return pieces;
+
+}
+
+static String *http_query_arena_piece (struct Arena *arena, const char *first, const char *after) {
+
+	return str_create_from_bytes_arena (arena, first, (size_t) (after - first));
+
+}
+
+// a piece without a '=' is not a pair, like in a list
+static void http_query_arena_insert (
+	void *query_ptr,
+	const char *key_first, const char *key_after,
+	const char *value_first, const char *value_after
+) {
+
+	HttpQueryArena *query = (HttpQueryArena *) query_ptr;
+
+	if (key_first && key_after && value_first && value_after && (query->n_pairs < query->size)) {
+		KeyValuePair *pair = &query->pairs[query->n_pairs];
+
+		pair->key = http_query_arena_piece (query->arena, key_first, key_after);
+		pair->value = http_query_arena_piece (query->arena, value_first, value_after);
+
+		if (pair->key && pair->value) query->n_pairs += 1;
+		else query->failed = true;
+	}
+
+}
+
+KeyValuePair *http_query_pairs_arena (
+	struct Arena *arena, const char *first, const char *last, size_t *n_pairs
+) {
+
+	KeyValuePair *pairs = NULL;
+
+	if (n_pairs) *n_pairs = 0;
+
+	if (arena && first && last && n_pairs) {
+		const size_t size = http_query_pieces_count (first, last);
+
+		HttpQueryArena query = {
+			arena, (KeyValuePair *) arena_alloc (arena, size * sizeof (KeyValuePair)), 0, size, false
+		};
+
+		if (query.pairs) {
+			http_query_split (first, last, http_query_arena_insert, &query);
+
+			if (!query.failed) {
+				pairs = query.pairs;
+				*n_pairs = query.n_pairs;
+			}
+		}
+	}
+
+	return pairs;
+
+}
+
+const String *http_query_pairs_find (
+	const KeyValuePair *pairs, const size_t n_pairs, const char *key
+) {
+
+	const String *value = NULL;
+
+	if (pairs && key) {
+		for (size_t idx = 0; (idx < n_pairs) && !value; idx++) {
+			if (!strcmp (pairs[idx].key->str, key)) value = pairs[idx].value;
+		}
+	}
+
+	return value;
+
+}
+
+DoubleList *http_query_pairs_list (const KeyValuePair *pairs, const size_t n_pairs) {
+
+	DoubleList *list = (pairs && n_pairs) ? dlist_init (key_value_pair_delete, NULL) : NULL;
+	if (list) {
+		// with their lengths: a decoded value can have a '\0'
+		for (size_t idx = 0; idx < n_pairs; idx++) {
+			const String *key = pairs[idx].key;
+			const String *value = pairs[idx].value;
+
+			http_query_pairs_insert (list, key->str, key->str + key->len, value->str, value->str + value->len);
+		}
+
+		// a list without one of the pairs is not returned
+		if (dlist_size (list) != n_pairs) {
+			dlist_delete (list);
+			list = NULL;
+		}
+	}
+
+	return list;
 
 }
 
@@ -297,4 +413,5 @@ void http_query_pairs_print (const DoubleList *pairs) {
 	key_value_pairs_print (pairs);
 
 }
+
 #pragma endregion

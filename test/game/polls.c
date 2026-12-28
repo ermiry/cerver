@@ -220,6 +220,7 @@ static bool polls_update_waits = false;
 static unsigned int polls_slow_updates = 0;
 static unsigned int polls_teardowns = 0;
 static unsigned int polls_app_ends = 0;
+static unsigned int polls_app_sent = 0;
 
 static bool polls_join_ends = false;
 static unsigned int polls_final_ends = 0;
@@ -320,6 +321,7 @@ static void polls_reset (void) {
 	polls_slow_updates = 0;
 	polls_teardowns = 0;
 	polls_app_ends = 0;
+	polls_app_sent = 0;
 
 	polls_join_ends = false;
 	polls_final_ends = 0;
@@ -2066,8 +2068,8 @@ static void *polls_event_join_stop (void *event_data_ptr) {
 
 }
 
-// the action of the event gives the connection to the thread of a lobby and closes it: that thread removes it, and
-// its fd is not the one of another connection before it does
+// the action of the event joins the client to a lobby that runs and closes its connection: it is removed when the event
+// ends, also from the lobby, whose thread is busy, and another connection can have its fd
 static void test_polls_join_stop (void) {
 
 	PollsCerver polls;
@@ -2095,10 +2097,9 @@ static void test_polls_join_stop (void) {
 	polls_lobby_set (NULL);
 	polls_connect (&other, &polls);
 	polls_ping (&other, POLLS_APP_LAST, polls_cerver_packets);
-	test_check_unsigned_eq (polls_read (&polls_events[CERVER_EVENT_CLIENT_DROPPED]), 0, NULL);
+	polls_check_event (CERVER_EVENT_CLIENT_DROPPED, 1);
 
 	polls_gate_open ();
-	polls_check_event (CERVER_EVENT_CLIENT_DROPPED, 1);
 	(void) close (gone.fd);
 
 	polls_join (&other, owner.summary.id);
@@ -3798,20 +3799,55 @@ unsigned int thread_group_create (ThreadGroup *group, void *(*work) (void *), vo
 
 }
 
-typedef int (*PollsUnlock) (pthread_mutex_t *mutex);
+typedef int (*PollsMutex) (pthread_mutex_t *mutex);
 
-// what happens when the thread that registers a connection releases the lock of the poll, once
+// what happens when the thread that registers a connection releases the lock of the game cerver, once: it gives the
+// connection to its poll with it, and from there on the thread of a lobby that starts can receive from the connection
 static void (*polls_window) (void) = NULL;
 static pthread_t polls_window_thread;
 static Cerver *polls_window_cerver = NULL;
+static unsigned int polls_window_locks = 0;
+
+static bool polls_window_is_lock (const pthread_mutex_t *mutex) {
+
+	return __atomic_load_n (&polls_window, __ATOMIC_ACQUIRE)
+		&& pthread_equal (polls_window_thread, pthread_self ())
+		&& (mutex == &((GameCerver *) polls_window_cerver->cerver_data)->lock);
+
+}
+
+static int polls_lock_next (pthread_mutex_t *mutex) {
+
+	static PollsMutex next = NULL;
+
+	PollsMutex found = __atomic_load_n (&next, __ATOMIC_ACQUIRE);
+	if (!found) {
+		polls_symbol_next ("pthread_mutex_lock", &found, sizeof (PollsMutex));
+		__atomic_store_n (&next, found, __ATOMIC_RELEASE);
+	}
+
+	return found (mutex);
+
+}
+
+// the one of the library too, the lock is a recursive one
+int pthread_mutex_lock (pthread_mutex_t *mutex) {
+
+	const int retval = polls_lock_next (mutex);
+
+	if (polls_window_is_lock (mutex)) polls_window_locks += 1;
+
+	return retval;
+
+}
 
 static int polls_unlock_next (pthread_mutex_t *mutex) {
 
-	static PollsUnlock next = NULL;
+	static PollsMutex next = NULL;
 
-	PollsUnlock found = __atomic_load_n (&next, __ATOMIC_ACQUIRE);
+	PollsMutex found = __atomic_load_n (&next, __ATOMIC_ACQUIRE);
 	if (!found) {
-		polls_symbol_next ("pthread_mutex_unlock", &found, sizeof (PollsUnlock));
+		polls_symbol_next ("pthread_mutex_unlock", &found, sizeof (PollsMutex));
 		__atomic_store_n (&next, found, __ATOMIC_RELEASE);
 	}
 
@@ -3826,10 +3862,13 @@ int pthread_mutex_unlock (pthread_mutex_t *mutex) {
 
 	polls_release_drop (mutex);
 
-	void (*window) (void) = __atomic_load_n (&polls_window, __ATOMIC_ACQUIRE);
-	if (window && pthread_equal (polls_window_thread, pthread_self ()) && (mutex == polls_window_cerver->poll_lock)) {
-		__atomic_store_n (&polls_window, NULL, __ATOMIC_RELEASE);
-		window ();
+	if (polls_window_is_lock (mutex)) {
+		polls_window_locks -= 1;
+
+		if (!polls_window_locks) {
+			void (*window) (void) = __atomic_exchange_n (&polls_window, NULL, __ATOMIC_ACQ_REL);
+			window ();
+		}
 	}
 
 	return retval;
@@ -3868,6 +3907,7 @@ static void polls_event_window (void *event_data_ptr, void (*window) (void)) {
 		(Cerver *) event_data->cerver, (Client *) event_data->client, __atomic_load_n (&polls_lobby, __ATOMIC_SEQ_CST)
 	), 0, NULL);
 
+	polls_window_locks = 0;
 	polls_window_thread = pthread_self ();
 	polls_window_cerver = (Cerver *) event_data->cerver;
 	__atomic_store_n (&polls_window, window, __ATOMIC_RELEASE);
@@ -4681,7 +4721,10 @@ static void test_polls_drop_without_connections (void) {
 
 }
 
-// joins the lobby, whose thread ends the connection before the action returns
+// the time that the thread of the lobby has to get a packet that it must not get yet, 2^27 ns
+static const struct timespec polls_join_pause = { 0, 134217728L };
+
+// joins the lobby, whose thread does not get the packet that the client sent until the action returns
 static void *polls_event_join_wait (void *event_data_ptr) {
 
 	CerverEventData *event_data = (CerverEventData *) event_data_ptr;
@@ -4690,9 +4733,9 @@ static void *polls_event_join_wait (void *event_data_ptr) {
 		(Cerver *) event_data->cerver, (Client *) event_data->client, __atomic_load_n (&polls_lobby, __ATOMIC_SEQ_CST)
 	), 0, NULL);
 
-	test_check_unsigned_eq (
-		test_wait_counter (&polls_app_ends, 1, TEST_WAIT_SECONDS), 1, "the lobby did not get the packet"
-	);
+	test_check_unsigned_eq (test_wait_counter (&polls_app_sent, 1, TEST_WAIT_SECONDS), 1, NULL);
+	(void) nanosleep (&polls_join_pause, NULL);
+	test_check_unsigned_eq (polls_read (&polls_app_ends), 0, "the lobby got a packet of a connection that starts");
 
 	cerver_event_data_delete (event_data);
 
@@ -4700,7 +4743,7 @@ static void *polls_event_join_wait (void *event_data_ptr) {
 
 }
 
-// a handler of the lobby ends the connection that joined it in its own event, that has not returned: the thread of
+// a handler of the lobby ends the connection that joined it in its own event, as soon as the event ends: the thread of
 // the lobby still uses the connection, and it is the one that removes it
 static void test_polls_join_end (void) {
 
@@ -4725,6 +4768,7 @@ static void test_polls_join_end (void) {
 
 	polls_connect (&gone, &polls);
 	polls_send_one (&gone, polls_app_packet (POLLS_APP_END));
+	test_counter_add (&polls_app_sent);
 	polls_gate_check_entered ();
 
 	// the thread of the cerver answers when it is done with the connection

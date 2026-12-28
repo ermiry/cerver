@@ -100,27 +100,27 @@ void *jsonp_malloc (size_t size) {
 
 }
 
-void jsonp_free (void *pointer) {
+void jsonp_free (void *ptr) {
 
-	if (pointer) free (pointer);
-
-}
-
-char *jsonp_strdup (const char *string) {
-
-	return jsonp_strndup (string, strlen (string));
+	if (ptr) free (ptr);
 
 }
 
-char *jsonp_strndup (const char *string, size_t length) {
+char *jsonp_strdup (const char *str) {
 
-	char *new_string = (char *) jsonp_malloc (length + 1);
-	if (!new_string)
+	return jsonp_strndup (str, strlen (str));
+
+}
+
+char *jsonp_strndup (const char *str, size_t len) {
+
+	char *new_str = (char *) jsonp_malloc (len + 1);
+	if (!new_str)
 		return NULL;
 
-	(void) memcpy (new_string, string, length);
-	new_string[length] = '\0';
-	return new_string;
+	(void) memcpy (new_str, str, len);
+	new_str[len] = '\0';
+	return new_str;
 
 }
 
@@ -137,10 +137,10 @@ static int json_error_position (const size_t position) {
 }
 
 CERVER_INLINE enum json_error_code json_error_code (
-	const json_error_t *error
+	const json_error_t *e
 ) {
 
-	return (enum json_error_code) error->text[JSON_ERROR_TEXT_LENGTH - 1];
+	return (enum json_error_code) e->text[JSON_ERROR_TEXT_LENGTH - 1];
 
 }
 
@@ -176,7 +176,7 @@ void jsonp_error_set_source (
 void jsonp_error_vset (
 	json_error_t *error, int line, int column, size_t position,
 	enum json_error_code code,
-	const char *message, va_list arguments
+	const char *msg, va_list ap
 ) {
 
 	if (!error)
@@ -191,7 +191,7 @@ void jsonp_error_vset (
 	error->column = column;
 	error->position = json_error_position (position);
 
-	(void) vsnprintf (error->text, JSON_ERROR_TEXT_LENGTH - 1, message, arguments);
+	(void) vsnprintf (error->text, JSON_ERROR_TEXT_LENGTH - 1, msg, ap);
 	error->text[JSON_ERROR_TEXT_LENGTH - 2] = '\0';
 	error->text[JSON_ERROR_TEXT_LENGTH - 1] = code;
 
@@ -200,14 +200,14 @@ void jsonp_error_vset (
 void jsonp_error_set (
 	json_error_t *error, int line, int column, size_t position,
 	enum json_error_code code,
-	const char *message, ...
+	const char *msg, ...
 ) {
 
-	va_list arguments;
+	va_list ap;
 
-	va_start (arguments, message);
-	jsonp_error_vset (error, line, column, position, code, message, arguments);
-	va_end (arguments);
+	va_start (ap, msg);
+	jsonp_error_vset (error, line, column, position, code, msg, ap);
+	va_end (ap);
 
 }
 
@@ -227,106 +227,106 @@ typedef struct strbuffer_t {
 
 } strbuffer_t;
 
-static int strbuffer_init (strbuffer_t *string_buffer) {
+static int strbuffer_init (strbuffer_t *strbuff) {
 
-	string_buffer->size = STRBUFFER_MIN_SIZE;
-	string_buffer->length = 0;
+	strbuff->size = STRBUFFER_MIN_SIZE;
+	strbuff->length = 0;
 
-	string_buffer->value = (char *) jsonp_malloc (string_buffer->size);
-	if (!string_buffer->value)
+	strbuff->value = (char *) jsonp_malloc (strbuff->size);
+	if (!strbuff->value)
 		return -1;
 
 	/* initialize to empty */
-	string_buffer->value[0] = '\0';
+	strbuff->value[0] = '\0';
 	return 0;
 
 }
 
-static void strbuffer_close (strbuffer_t *string_buffer) {
+static void strbuffer_close (strbuffer_t *strbuff) {
 
-	if (string_buffer->value)
-		jsonp_free (string_buffer->value);
+	if (strbuff->value)
+		jsonp_free (strbuff->value);
 
-	string_buffer->size = 0;
-	string_buffer->length = 0;
-	string_buffer->value = NULL;
+	strbuff->size = 0;
+	strbuff->length = 0;
+	strbuff->value = NULL;
 
 }
 
-static void strbuffer_clear (strbuffer_t *string_buffer) {
+static void strbuffer_clear (strbuffer_t *strbuff) {
 
-	string_buffer->length = 0;
-	string_buffer->value[0] = '\0';
+	strbuff->length = 0;
+	strbuff->value[0] = '\0';
 
 }
 
 static const char *strbuffer_value (
-	const strbuffer_t *string_buffer
+	const strbuffer_t *strbuff
 ) {
-
-	return string_buffer->value;
-
+	
+	return strbuff->value;
+	
 }
 
-static char *strbuffer_steal_value (strbuffer_t *string_buffer) {
+static char *strbuffer_steal_value (strbuffer_t *strbuff) {
 
-	char *result = string_buffer->value;
-	string_buffer->value = NULL;
+	char *result = strbuff->value;
+	strbuff->value = NULL;
 	return result;
 
 }
 
 static int strbuffer_append_bytes (
-	strbuffer_t *string_buffer, const char *data, size_t size
+	strbuffer_t *strbuff, const char *data, size_t size
 ) {
 
-	if (size >= string_buffer->size - string_buffer->length) {
+	if (size >= strbuff->size - strbuff->length) {
 		size_t new_size;
 		char *new_value;
 
 		/* avoid integer overflow */
-		if (string_buffer->size > STRBUFFER_SIZE_MAX / STRBUFFER_FACTOR ||
+		if (strbuff->size > STRBUFFER_SIZE_MAX / STRBUFFER_FACTOR ||
 			size > STRBUFFER_SIZE_MAX - 1 ||
-			string_buffer->length > STRBUFFER_SIZE_MAX - 1 - size)
+			strbuff->length > STRBUFFER_SIZE_MAX - 1 - size)
 			return -1;
 
-		new_size = MAX (string_buffer->size * STRBUFFER_FACTOR, string_buffer->length + size + 1);
+		new_size = MAX (strbuff->size * STRBUFFER_FACTOR, strbuff->length + size + 1);
 
 		new_value = (char *) jsonp_malloc (new_size);
 		if (!new_value)
 			return -1;
 
-		(void) memcpy (new_value, string_buffer->value, string_buffer->length);
+		(void) memcpy (new_value, strbuff->value, strbuff->length);
 
-		jsonp_free (string_buffer->value);
-		string_buffer->value = new_value;
-		string_buffer->size = new_size;
+		jsonp_free (strbuff->value);
+		strbuff->value = new_value;
+		strbuff->size = new_size;
 	}
 
-	(void) memcpy (string_buffer->value + string_buffer->length, data, size);
-	string_buffer->length += size;
-	string_buffer->value[string_buffer->length] = '\0';
+	(void) memcpy (strbuff->value + strbuff->length, data, size);
+	strbuff->length += size;
+	strbuff->value[strbuff->length] = '\0';
 
 	return 0;
 
 }
 
 static int strbuffer_append_byte (
-	strbuffer_t *string_buffer, char byte
+	strbuffer_t *strbuff, char byte
 ) {
 
-	return strbuffer_append_bytes (string_buffer, &byte, 1);
+	return strbuffer_append_bytes (strbuff, &byte, 1);
 
 }
 
-static char strbuffer_pop (strbuffer_t *string_buffer) {
+static char strbuffer_pop (strbuffer_t *strbuff) {
 
-	if (string_buffer->length > 0) {
-		char character = string_buffer->value[--string_buffer->length];
-		string_buffer->value[string_buffer->length] = '\0';
-		return character;
+	if (strbuff->length > 0) {
+		char c = strbuff->value[--strbuff->length];
+		strbuff->value[strbuff->length] = '\0';
+		return c;
 	}
-
+	
 	else return '\0';
 
 }
@@ -359,7 +359,7 @@ static locale_t json_numbers_locale_get (void) {
 // the lexer only gives numbers, a number that is not read whole is an error,
 // an underflow gives zero or a subnormal value that is valid,
 // only an overflow (an infinite value) is an error
-static int jsonp_strtod (strbuffer_t *string_buffer, double *output) {
+static int jsonp_strtod (strbuffer_t *strbuffer, double *out) {
 
 	const locale_t locale = json_numbers_locale_get ();
 	if (!locale)
@@ -368,15 +368,15 @@ static int jsonp_strtod (strbuffer_t *string_buffer, double *output) {
 	char *end = NULL;
 
 	errno = 0;
-	const double value = strtod_l (string_buffer->value, &end, locale);
+	const double value = strtod_l (strbuffer->value, &end, locale);
 
-	if (end != (string_buffer->value + string_buffer->length))
+	if (end != (strbuffer->value + strbuffer->length))
 		return -1;
 
 	if ((errno == ERANGE) && isinf (value))
 		return -1;
 
-	*output = value;
+	*out = value;
 	return 0;
 
 }
@@ -392,11 +392,11 @@ static int jsonp_dtostr_format (
 
 	const locale_t previous = uselocale (locale);
 
-	const int written = snprintf (buffer, size, "%.*g", precision, value);
+	const int ret = snprintf (buffer, size, "%.*g", precision, value);
 
 	(void) uselocale (previous);
 
-	return written;
+	return ret;
 
 }
 
@@ -404,18 +404,18 @@ int jsonp_dtostr (
 	char *buffer, size_t size, double value, int precision
 ) {
 
-	int written = 0;
+	int ret = 0;
 	char *start = NULL, *end = NULL;
 	size_t length = 0;
 
 	if (precision == 0)
 		precision = JSON_REAL_DEFAULT_PRECISION;
 
-	written = jsonp_dtostr_format (buffer, size, value, precision);
-	if (written < 0)
+	ret = jsonp_dtostr_format (buffer, size, value, precision);
+	if (ret < 0)
 		return -1;
 
-	length = (size_t)written;
+	length = (size_t)ret;
 	if (length >= size)
 		return -1;
 
@@ -462,8 +462,8 @@ int jsonp_dtostr (
 #define MAX_INTEGER_STR_LENGTH 100
 #define MAX_REAL_STR_LENGTH    100
 
-#define FLAGS_TO_INDENT(flags)    ((flags)&0x1F)
-#define FLAGS_TO_PRECISION(flags) (((flags) >> 11) & 0x1F)
+#define FLAGS_TO_INDENT(f)    ((f)&0x1F)
+#define FLAGS_TO_PRECISION(f) (((f) >> 11) & 0x1F)
 
 struct buffer {
 
@@ -485,12 +485,12 @@ static int dump_to_buffer (
 	const char *buffer, size_t size, void *data
 ) {
 
-	struct buffer *destination = (struct buffer *) data;
+	struct buffer *buf = (struct buffer *) data;
 
-	if (destination->used + size <= destination->size)
-		(void) memcpy (&destination->data[destination->used], buffer, size);
+	if (buf->used + size <= buf->size)
+		(void) memcpy (&buf->data[buf->used], buffer, size);
 
-	destination->used += size;
+	buf->used += size;
 	return 0;
 
 }
@@ -499,8 +499,8 @@ static int dump_to_file (
 	const char *buffer, size_t size, void *data
 ) {
 
-	FILE *destination = (FILE *)data;
-	if (fwrite (buffer, size, 1, destination) != 1)
+	FILE *dest = (FILE *)data;
+	if (fwrite (buffer, size, 1, dest) != 1)
 		return -1;
 	
 	return 0;
@@ -512,8 +512,8 @@ static int dump_to_fd (
 ) {
 
 	// HAVE_UNISTD_H of upstream was never defined, so the dumps to a fd always failed
-	int *destination = (int *)data;
-	if (write (*destination, buffer, size) == (ssize_t)size)
+	int *dest = (int *)data;
+	if (write (*dest, buffer, size) == (ssize_t)size)
 		return 0;
 
 	return -1;
@@ -529,19 +529,19 @@ static int dump_indent (
 ) {
 
 	if (FLAGS_TO_INDENT (flags) > 0) {
-		unsigned int indent = FLAGS_TO_INDENT (flags), n_spaces = depth * indent;
+		unsigned int ws_count = FLAGS_TO_INDENT (flags), n_spaces = depth * ws_count;
 
 		if (dump ("\n", 1, data))
 			return -1;
 
 		while (n_spaces > 0) {
-			int n_written =
+			int cur_n =
 				n_spaces < sizeof whitespace - 1 ? n_spaces : sizeof whitespace - 1;
 
-			if (dump (whitespace, n_written, data))
+			if (dump (whitespace, cur_n, data))
 				return -1;
 
-			n_spaces -= n_written;
+			n_spaces -= cur_n;
 		}
 	}
 	
@@ -554,25 +554,25 @@ static int dump_indent (
 }
 
 static int dump_string (
-	const char *string, size_t length, json_dump_callback_t dump, void *data,
+	const char *str, size_t len, json_dump_callback_t dump, void *data,
 	size_t flags
 ) {
 
-	const char *position, *end, *limit;
+	const char *pos, *end, *lim;
 	int32_t codepoint = 0;
 
 	if (dump ("\"", 1, data))
 		return -1;
 
-	end = position = string;
-	limit = string + length;
+	end = pos = str;
+	lim = str + len;
 	while (1) {
 		const char *text;
-		char sequence[13];
-		int text_length;
+		char seq[13];
+		int length;
 
-		while (end < limit) {
-			end = utf8_iterate (position, limit - position, &codepoint);
+		while (end < lim) {
+			end = utf8_iterate (pos, lim - pos, &codepoint);
 			if (!end)
 				return -1;
 
@@ -588,19 +588,19 @@ static int dump_string (
 			if ((flags & JSON_ENSURE_ASCII) && codepoint > 0x7F)
 				break;
 
-			position = end;
+			pos = end;
 		}
 
-		if (position != string) {
-			if (dump (string, position - string, data))
+		if (pos != str) {
+			if (dump (str, pos - str, data))
 				return -1;
 		}
 
-		if (end == position)
+		if (end == pos)
 			break;
 
 		/* handle \, /, ", and control codes */
-		text_length = 2;
+		length = 2;
 		switch (codepoint) {
 			case '\\':
 				text = "\\\\";
@@ -629,8 +629,8 @@ static int dump_string (
 			default: {
 				/* codepoint is in BMP */
 				if (codepoint < 0x10000) {
-					snprintf (sequence, sizeof (sequence), "\\u%04X", (unsigned int)codepoint);
-					text_length = 6;
+					snprintf (seq, sizeof (seq), "\\u%04X", (unsigned int)codepoint);
+					length = 6;
 				}
 
 				/* not in BMP -> construct a UTF-16 surrogate pair */
@@ -641,20 +641,20 @@ static int dump_string (
 					first = 0xD800 | ((codepoint & 0xffc00) >> 10);
 					last = 0xDC00 | (codepoint & 0x003ff);
 
-					snprintf (sequence, sizeof (sequence), "\\u%04X\\u%04X", (unsigned int)first,
+					snprintf (seq, sizeof (seq), "\\u%04X\\u%04X", (unsigned int)first,
 							 (unsigned int)last);
-					text_length = 12;
+					length = 12;
 				}
 
-				text = sequence;
+				text = seq;
 				break;
 			}
 		}
 
-		if (dump (text, text_length, data))
+		if (dump (text, length, data))
 			return -1;
 
-		string = position = end;
+		str = pos = end;
 	}
 
 	return dump ("\"", 1, data);
@@ -726,7 +726,7 @@ static int do_dump (
 			);
 
 		case JSON_ARRAY: {
-			size_t n_items;
+			size_t n;
 			size_t i;
 			/* Space for "0x", double the sizeof a pointer for the hex and a
 			 * terminator. */
@@ -736,25 +736,25 @@ static int do_dump (
 			if (jsonp_loop_check (parents, json, key, sizeof (key)))
 				return -1;
 
-			n_items = json_array_size (json);
+			n = json_array_size (json);
 
 			if (!embed && dump ("[", 1, data))
 				return -1;
-			if (n_items == 0) {
+			if (n == 0) {
 				hashtable_del (parents, key);
 				return embed ? 0 : dump ("]", 1, data);
 			}
 			if (dump_indent (flags, depth + 1, 0, dump, data))
 				return -1;
 
-			for (i = 0; i < n_items; ++i) {
+			for (i = 0; i < n; ++i) {
 				if (do_dump (
 					json_array_get (json, i), flags, depth + 1, parents, dump,
 					data
 				))
 					return -1;
 
-				if (i < n_items - 1) {
+				if (i < n - 1) {
 					if (dump (",", 1, data) ||
 						dump_indent (flags, depth + 1, 1, dump, data))
 						return -1;
@@ -769,7 +769,7 @@ static int do_dump (
 		}
 
 		case JSON_OBJECT: {
-			void *iterator;
+			void *iter;
 			const char *separator;
 			int separator_length;
 			char loop_key[JSON_LOOP_KEY_LENGTH];
@@ -786,11 +786,11 @@ static int do_dump (
 			if (jsonp_loop_check (parents, json, loop_key, sizeof (loop_key)))
 				return -1;
 
-			iterator = json_object_iter ((json_t *)json);
+			iter = json_object_iter ((json_t *)json);
 
 			if (!embed && dump ("{", 1, data))
 				return -1;
-			if (!iterator) {
+			if (!iter) {
 				hashtable_del (parents, loop_key);
 				return embed ? 0 : dump ("}", 1, data);
 			}
@@ -807,9 +807,9 @@ static int do_dump (
 					return -1;
 
 				i = 0;
-				while (iterator) {
-					keys[i] = json_object_iter_key (iterator);
-					iterator = json_object_iter_next ((json_t *)json, iterator);
+				while (iter) {
+					keys[i] = json_object_iter_key (iter);
+					iter = json_object_iter_next ((json_t *)json, iter);
 					i++;
 				}
 				assert (i == size);
@@ -849,13 +849,13 @@ static int do_dump (
 			} else {
 				/* Don't sort keys */
 
-				while (iterator) {
-					void *next = json_object_iter_next ((json_t *)json, iterator);
-					const char *key = json_object_iter_key (iterator);
+				while (iter) {
+					void *next = json_object_iter_next ((json_t *)json, iter);
+					const char *key = json_object_iter_key (iter);
 
 					dump_string (key, strlen (key), dump, data, flags);
 					if (dump (separator, separator_length, data) ||
-						do_dump (json_object_iter_value (iterator), flags, depth + 1, parents,
+						do_dump (json_object_iter_value (iter), flags, depth + 1, parents,
 								dump, data))
 						return -1;
 
@@ -868,7 +868,7 @@ static int do_dump (
 							return -1;
 					}
 
-					iterator = next;
+					iter = next;
 				}
 			}
 
@@ -884,18 +884,18 @@ static int do_dump (
 
 char *json_dumps (const json_t *json, size_t flags) {
 
-	strbuffer_t string_buffer;
+	strbuffer_t strbuff;
 	char *result;
 
-	if (strbuffer_init (&string_buffer))
+	if (strbuffer_init (&strbuff))
 		return NULL;
 
-	if (json_dump_callback (json, dump_to_strbuffer, (void *)&string_buffer, flags))
+	if (json_dump_callback (json, dump_to_strbuffer, (void *)&strbuff, flags))
 		result = NULL;
 	else
-		result = jsonp_strdup (strbuffer_value (&string_buffer));
+		result = jsonp_strdup (strbuffer_value (&strbuff));
 
-	strbuffer_close (&string_buffer);
+	strbuffer_close (&strbuff);
 	return result;
 
 }
@@ -904,12 +904,12 @@ size_t json_dumpb (
 	const json_t *json, char *buffer, size_t size, size_t flags
 ) {
 
-	struct buffer destination = {size, 0, buffer};
+	struct buffer buf = {size, 0, buffer};
 
-	if (json_dump_callback (json, dump_to_buffer, (void *)&destination, flags))
+	if (json_dump_callback (json, dump_to_buffer, (void *)&buf, flags))
 		return 0;
 
-	return destination.used;
+	return buf.used;
 
 }
 
@@ -951,7 +951,7 @@ int json_dump_callback (
 	size_t flags
 ) {
 
-	int result;
+	int res;
 	hashtable_t parents_set;
 
 	if (!(flags & JSON_ENCODE_ANY)) {
@@ -961,10 +961,10 @@ int json_dump_callback (
 
 	if (hashtable_init (&parents_set))
 		return -1;
-	result = do_dump (json, flags, 0, &parents_set, callback, data);
+	res = do_dump (json, flags, 0, &parents_set, callback, data);
 	hashtable_close (&parents_set);
 
-	return result;
+	return res;
 
 }
 
@@ -986,12 +986,12 @@ int json_dump_callback (
 #define TOKEN_NULL    261
 
 /* Locale independent versions of isxxx() functions */
-#define l_isupper(character) ('A' <= (character) && (character) <= 'Z')
-#define l_islower(character) ('a' <= (character) && (character) <= 'z')
-#define l_isalpha(character) (l_isupper (character) || l_islower (character))
-#define l_isdigit(character) ('0' <= (character) && (character) <= '9')
-#define l_isxdigit(character)                                                                    \
-	(l_isdigit (character) || ('A' <= (character) && (character) <= 'F') || ('a' <= (character) && (character) <= 'f'))
+#define l_isupper(c) ('A' <= (c) && (c) <= 'Z')
+#define l_islower(c) ('a' <= (c) && (c) <= 'z')
+#define l_isalpha(c) (l_isupper (c) || l_islower (c))
+#define l_isdigit(c) ('0' <= (c) && (c) <= '9')
+#define l_isxdigit(c)                                                                    \
+	(l_isdigit (c) || ('A' <= (c) && (c) <= 'F') || ('a' <= (c) && (c) <= 'f'))
 
 /* Read one byte from stream, convert to unsigned char, then int, and
    return. return EOF on end of file. This corresponds to the
@@ -1003,7 +1003,7 @@ typedef struct {
 	get_func get;
 	void *data;
 	char buffer[5];
-	size_t buffer_position;
+	size_t buffer_pos;
 	// the bytes of the character in the buffer: a NUL byte of the text is a character, not the end of the buffer
 	size_t buffer_length;
 	int state;
@@ -1022,8 +1022,8 @@ typedef struct {
 	int token;
 	union {
 		struct {
-			char *value;
-			size_t length;
+			char *val;
+			size_t len;
 		} string;
 		json_int_t integer;
 		double real;
@@ -1036,40 +1036,40 @@ typedef struct {
 // the errors of a parse
 
 CERVER_PRINTF_FORMAT (4, 5) static void error_set (
-	json_error_t *error, const lex_t *lexer, enum json_error_code code,
-	const char *message, ...
+	json_error_t *error, const lex_t *lex, enum json_error_code code,
+	const char *msg, ...
 ) {
-	va_list arguments;
-	char message_text[JSON_ERROR_TEXT_LENGTH];
-	char message_with_context[JSON_ERROR_TEXT_LENGTH_MAX];
+	va_list ap;
+	char msg_text[JSON_ERROR_TEXT_LENGTH];
+	char msg_with_context[JSON_ERROR_TEXT_LENGTH_MAX];
 
-	int line = -1, column = -1;
-	size_t position = 0;
-	const char *result = message_text;
+	int line = -1, col = -1;
+	size_t pos = 0;
+	const char *result = msg_text;
 
 	if (!error)
 		return;
 
-	va_start (arguments, message);
-	vsnprintf (message_text, JSON_ERROR_TEXT_LENGTH, message, arguments);
-	message_text[JSON_ERROR_TEXT_LENGTH - 1] = '\0';
-	va_end (arguments);
+	va_start (ap, msg);
+	vsnprintf (msg_text, JSON_ERROR_TEXT_LENGTH, msg, ap);
+	msg_text[JSON_ERROR_TEXT_LENGTH - 1] = '\0';
+	va_end (ap);
 
-	if (lexer) {
-		const char *saved_text = strbuffer_value (&lexer->saved_text);
+	if (lex) {
+		const char *saved_text = strbuffer_value (&lex->saved_text);
 
-		line = lexer->stream.line;
-		column = lexer->stream.column;
-		position = lexer->stream.position;
+		line = lex->stream.line;
+		col = lex->stream.column;
+		pos = lex->stream.position;
 
 		if (saved_text && saved_text[0]) {
-			if (lexer->saved_text.length <= 20) {
+			if (lex->saved_text.length <= 20) {
 				(void) snprintf (
-					message_with_context, JSON_ERROR_TEXT_LENGTH_MAX - 1,
-					"%s near '%s'", message_text, saved_text
+					msg_with_context, JSON_ERROR_TEXT_LENGTH_MAX - 1,
+					"%s near '%s'", msg_text, saved_text
 				);
-
-				result = message_with_context;
+				
+				result = msg_with_context;
 			}
 		}
 		
@@ -1079,23 +1079,23 @@ CERVER_PRINTF_FORMAT (4, 5) static void error_set (
 				code = json_error_premature_end_of_input;
 			}
 
-			if (lexer->stream.state == STREAM_STATE_ERROR) {
+			if (lex->stream.state == STREAM_STATE_ERROR) {
 				/* No context for UTF-8 decoding errors */
-				result = message_text;
+				result = msg_text;
 			}
-
+			
 			else {
 				(void) snprintf (
-					message_with_context, JSON_ERROR_TEXT_LENGTH_MAX - 1,
-					"%s near end of file", message_text
+					msg_with_context, JSON_ERROR_TEXT_LENGTH_MAX - 1,
+					"%s near end of file", msg_text
 				);
-
-				result = message_with_context;
+				
+				result = msg_with_context;
 			}
 		}
 	}
 
-	jsonp_error_set (error, line, column, position, code, "%s", result);
+	jsonp_error_set (error, line, col, pos, code, "%s", result);
 }
 
 // the lexer
@@ -1107,7 +1107,7 @@ static void stream_init (
 	stream->get = get;
 	stream->data = data;
 	stream->buffer[0] = '\0';
-	stream->buffer_position = 0;
+	stream->buffer_pos = 0;
 	stream->buffer_length = 0;
 
 	stream->state = STREAM_STATE_OK;
@@ -1123,14 +1123,14 @@ static void stream_init (
 
 // the stream can not be read after a byte that is not UTF-8
 static int stream_decode_failed (
-	stream_t *stream, json_error_t *error, const int character
+	stream_t *stream, json_error_t *error, const int c
 ) {
 
 	stream->state = STREAM_STATE_ERROR;
 
 	error_set (
 		error, stream_to_lex (stream), json_error_invalid_utf8,
-		"unable to decode byte 0x%x", (unsigned int) character
+		"unable to decode byte 0x%x", (unsigned int) c
 	);
 
 	return STREAM_STATE_ERROR;
@@ -1139,9 +1139,9 @@ static int stream_decode_failed (
 
 // reads the rest of a character of many bytes into the buffer
 // returns true if it is valid UTF-8
-static bool stream_read_multi_byte (stream_t *stream, const int character) {
+static bool stream_read_multi_byte (stream_t *stream, const int c) {
 
-	const size_t count = utf8_check_first ((char) character);
+	const size_t count = utf8_check_first ((char) c);
 	if (!count) return false;
 
 	assert (count >= 2);
@@ -1160,18 +1160,18 @@ static bool stream_read_multi_byte (stream_t *stream, const int character) {
 }
 
 // the line and the column of the character that was read
-static void stream_advance (stream_t *stream, const int character) {
+static void stream_advance (stream_t *stream, const int c) {
 
 	stream->position += 1;
 
-	if (character == '\n') {
+	if (c == '\n') {
 		stream->line += 1;
 		stream->last_column = stream->column;
 		stream->column = 0;
 	}
 
 	// the column of Unicode characters, only the first byte of each one counts
-	else if (utf8_check_first ((char) character)) {
+	else if (utf8_check_first ((char) c)) {
 		stream->column += 1;
 	}
 
@@ -1184,20 +1184,20 @@ static int stream_get (
 	if (stream->state != STREAM_STATE_OK) return stream->state;
 
 	// a NUL byte that was put back with stream_unget () is read again, it is not the end of the buffer
-	if (stream->buffer_position >= stream->buffer_length) {
-		const int character = stream->get (stream->data);
-		if (character == EOF) {
+	if (stream->buffer_pos >= stream->buffer_length) {
+		const int c = stream->get (stream->data);
+		if (c == EOF) {
 			stream->state = STREAM_STATE_EOF;
 			return STREAM_STATE_EOF;
 		}
 
 		json_parse_budget_add ();
 
-		stream->buffer[0] = (char) character;
-		stream->buffer_position = 0;
+		stream->buffer[0] = (char) c;
+		stream->buffer_pos = 0;
 
-		if ((STREAM_MULTI_BYTE_FIRST <= character) && (character <= STREAM_MULTI_BYTE_LAST)) {
-			if (!stream_read_multi_byte (stream, character)) return stream_decode_failed (stream, error, character);
+		if ((STREAM_MULTI_BYTE_FIRST <= c) && (c <= STREAM_MULTI_BYTE_LAST)) {
+			if (!stream_read_multi_byte (stream, c)) return stream_decode_failed (stream, error, c);
 		}
 
 		else {
@@ -1206,111 +1206,111 @@ static int stream_get (
 		}
 	}
 
-	const int character = stream->buffer[stream->buffer_position++];
+	const int c = stream->buffer[stream->buffer_pos++];
 
-	stream_advance (stream, character);
+	stream_advance (stream, c);
 
-	return character;
+	return c;
 
 }
 
-static void stream_unget (stream_t *stream, int character) {
-	if (character == STREAM_STATE_EOF || character == STREAM_STATE_ERROR)
+static void stream_unget (stream_t *stream, int c) {
+	if (c == STREAM_STATE_EOF || c == STREAM_STATE_ERROR)
 		return;
 
 	stream->position--;
-	if (character == '\n') {
+	if (c == '\n') {
 		stream->line--;
 		stream->column = stream->last_column;
-	} else if (utf8_check_first (character))
+	} else if (utf8_check_first (c))
 		stream->column--;
 
-	assert (stream->buffer_position > 0);
-	stream->buffer_position--;
-	assert (stream->buffer[stream->buffer_position] == character);
+	assert (stream->buffer_pos > 0);
+	stream->buffer_pos--;
+	assert (stream->buffer[stream->buffer_pos] == c);
 }
 
-static int lex_get (lex_t *lexer, json_error_t *error) {
-	return stream_get (&lexer->stream, error);
+static int lex_get (lex_t *lex, json_error_t *error) {
+	return stream_get (&lex->stream, error);
 }
 
-static void lex_save (lex_t *lexer, int character) {
-
-	(void) strbuffer_append_byte (&lexer->saved_text, character);
-
+static void lex_save (lex_t *lex, int c) {
+	
+	(void) strbuffer_append_byte (&lex->saved_text, c);
+	
 }
 
-static int lex_get_save (lex_t *lexer, json_error_t *error) {
+static int lex_get_save (lex_t *lex, json_error_t *error) {
 
-	int character = stream_get (&lexer->stream, error);
-	if (character != STREAM_STATE_EOF && character != STREAM_STATE_ERROR)
-		lex_save (lexer, character);
-
-	return character;
-
-}
-
-static void lex_unget (lex_t *lexer, int character) {
-
-	stream_unget (&lexer->stream, character);
+	int c = stream_get (&lex->stream, error);
+	if (c != STREAM_STATE_EOF && c != STREAM_STATE_ERROR)
+		lex_save (lex, c);
+	
+	return c;
 
 }
 
-static void lex_unget_unsave (lex_t *lexer, int character) {
+static void lex_unget (lex_t *lex, int c) {
+	
+	stream_unget (&lex->stream, c);
+	
+}
 
-	if (character != STREAM_STATE_EOF && character != STREAM_STATE_ERROR) {
+static void lex_unget_unsave (lex_t *lex, int c) {
+
+	if (c != STREAM_STATE_EOF && c != STREAM_STATE_ERROR) {
 /* Since we treat warnings as errors, when assertions are turned
- * off the "popped" variable would be set but never used. Which is
+ * off the "d" variable would be set but never used. Which is
  * treated as an error by GCC.
  */
 #ifndef NDEBUG
-		char popped;
+		char d;
 #endif
-		stream_unget (&lexer->stream, character);
+		stream_unget (&lex->stream, c);
 #ifndef NDEBUG
-		popped =
+		d =
 #endif
-			strbuffer_pop (&lexer->saved_text);
-		assert (character == popped);
+			strbuffer_pop (&lex->saved_text);
+		assert (c == d);
 	}
 
 }
 
-static void lex_save_cached (lex_t *lexer) {
+static void lex_save_cached (lex_t *lex) {
 
-	while (lexer->stream.buffer_position < lexer->stream.buffer_length) {
-		lex_save (lexer, lexer->stream.buffer[lexer->stream.buffer_position]);
-		lexer->stream.buffer_position++;
-		lexer->stream.position++;
+	while (lex->stream.buffer_pos < lex->stream.buffer_length) {
+		lex_save (lex, lex->stream.buffer[lex->stream.buffer_pos]);
+		lex->stream.buffer_pos++;
+		lex->stream.position++;
 	}
 
 }
 
-static void lex_free_string (lex_t *lexer) {
+static void lex_free_string (lex_t *lex) {
 
-	jsonp_free (lexer->value.string.value);
-	lexer->value.string.value = NULL;
-	lexer->value.string.length = 0;
+	jsonp_free (lex->value.string.val);
+	lex->value.string.val = NULL;
+	lex->value.string.len = 0;
 
 }
 
-/* assumes that string points to 'u' plus at least 4 valid hex digits */
-static int32_t decode_unicode_escape (const char *string) {
+/* assumes that str points to 'u' plus at least 4 valid hex digits */
+static int32_t decode_unicode_escape (const char *str) {
 
 	int i;
 	int32_t value = 0;
 
-	assert (string[0] == 'u');
+	assert (str[0] == 'u');
 
 	for (i = 1; i <= 4; i++) {
-		char character = string[i];
+		char c = str[i];
 		value <<= 4;
-		if (l_isdigit (character))
-			value += character - '0';
-		else if (l_islower (character))
-			value += character - 'a' + 10;
-		else if (l_isupper (character))
-			value += character - 'A' + 10;
+		if (l_isdigit (c))
+			value += c - '0';
+		else if (l_islower (c))
+			value += c - 'a' + 10;
+		else if (l_isupper (c))
+			value += c - 'A' + 10;
 		else
 			return -1;
 	}
@@ -1337,53 +1337,53 @@ static int32_t decode_unicode_escape (const char *string) {
 #define LEX_SURROGATE_BASE				0x10000
 
 // a control character inside a string is an error
-static bool lex_scan_string_control (lex_t *lexer, const int character, json_error_t *error) {
+static bool lex_scan_string_control (lex_t *lex, const int c, json_error_t *error) {
 
-	lex_unget_unsave (lexer, character);
+	lex_unget_unsave (lex, c);
 
-	if (character == '\n') {
-		error_set (error, lexer, json_error_invalid_syntax, "unexpected newline");
+	if (c == '\n') {
+		error_set (error, lex, json_error_invalid_syntax, "unexpected newline");
 	}
 
 	else {
-		error_set (error, lexer, json_error_invalid_syntax, "control character 0x%x", (unsigned int) character);
+		error_set (error, lex, json_error_invalid_syntax, "control character 0x%x", (unsigned int) c);
 	}
 
 	return false;
 
 }
 
-static bool lex_is_short_escape (const int character) {
+static bool lex_is_short_escape (const int c) {
 
-	return (character == '"') || (character == '\\') || (character == '/') || (character == 'b')
-		|| (character == 'f') || (character == 'n') || (character == 'r') || (character == 't');
+	return (c == '"') || (c == '\\') || (c == '/') || (c == 'b')
+		|| (c == 'f') || (c == 'n') || (c == 'r') || (c == 't');
 
 }
 
 // an escape after its '\\': \uXXXX or one of the short ones
-// returns true if it is valid, with the character after it in character
-static bool lex_scan_string_escape (lex_t *lexer, int *character, json_error_t *error) {
+// returns true if it is valid, with the character after it in c
+static bool lex_scan_string_escape (lex_t *lex, int *c, json_error_t *error) {
 
-	*character = lex_get_save (lexer, error);
+	*c = lex_get_save (lex, error);
 
-	if (*character == 'u') {
-		*character = lex_get_save (lexer, error);
+	if (*c == 'u') {
+		*c = lex_get_save (lex, error);
 		for (unsigned int digit = 0; digit < LEX_UNICODE_ESCAPE_DIGITS; digit++) {
-			if (!l_isxdigit (*character)) {
-				error_set (error, lexer, json_error_invalid_syntax, "invalid escape");
+			if (!l_isxdigit (*c)) {
+				error_set (error, lex, json_error_invalid_syntax, "invalid escape");
 				return false;
 			}
 
-			*character = lex_get_save (lexer, error);
+			*c = lex_get_save (lex, error);
 		}
 	}
 
-	else if (lex_is_short_escape (*character)) {
-		*character = lex_get_save (lexer, error);
+	else if (lex_is_short_escape (*c)) {
+		*c = lex_get_save (lex, error);
 	}
 
 	else {
-		error_set (error, lexer, json_error_invalid_syntax, "invalid escape");
+		error_set (error, lex, json_error_invalid_syntax, "invalid escape");
 		return false;
 	}
 
@@ -1393,26 +1393,26 @@ static bool lex_scan_string_escape (lex_t *lexer, int *character, json_error_t *
 
 // reads the string up to its closing quote into the saved text
 // returns true if it is a valid string
-static bool lex_scan_string_read (lex_t *lexer, json_error_t *error) {
+static bool lex_scan_string_read (lex_t *lex, json_error_t *error) {
 
-	int character = lex_get_save (lexer, error);
+	int c = lex_get_save (lex, error);
 
-	while (character != '"') {
-		if (character == STREAM_STATE_ERROR) return false;
+	while (c != '"') {
+		if (c == STREAM_STATE_ERROR) return false;
 
-		if (character == STREAM_STATE_EOF) {
-			error_set (error, lexer, json_error_premature_end_of_input, "premature end of input");
+		if (c == STREAM_STATE_EOF) {
+			error_set (error, lex, json_error_premature_end_of_input, "premature end of input");
 			return false;
 		}
 
-		if ((0 <= character) && (character <= LEX_CONTROL_CHARACTER_LAST)) return lex_scan_string_control (lexer, character, error);
+		if ((0 <= c) && (c <= LEX_CONTROL_CHARACTER_LAST)) return lex_scan_string_control (lex, c, error);
 
-		if (character == '\\') {
-			if (!lex_scan_string_escape (lexer, &character, error)) return false;
+		if (c == '\\') {
+			if (!lex_scan_string_escape (lex, &c, error)) return false;
 		}
 
 		else {
-			character = lex_get_save (lexer, error);
+			c = lex_get_save (lex, error);
 		}
 	}
 
@@ -1421,18 +1421,18 @@ static bool lex_scan_string_read (lex_t *lexer, json_error_t *error) {
 }
 
 // an escape whose 4 characters are not hex digits, from its '\\'
-static bool lex_unicode_escape_invalid (lex_t *lexer, json_error_t *error, const char *escape) {
+static bool lex_unicode_escape_invalid (lex_t *lex, json_error_t *error, const char *escape) {
 
-	error_set (error, lexer, json_error_invalid_syntax, "invalid Unicode escape '%.6s'", escape);
+	error_set (error, lex, json_error_invalid_syntax, "invalid Unicode escape '%.6s'", escape);
 
 	return false;
 
 }
 
 // a surrogate without its other half
-static bool lex_unicode_value_invalid (lex_t *lexer, json_error_t *error, const int32_t value) {
+static bool lex_unicode_value_invalid (lex_t *lex, json_error_t *error, const int32_t value) {
 
-	error_set (error, lexer, json_error_invalid_syntax, "invalid Unicode '\\u%04X'", (unsigned int) value);
+	error_set (error, lex, json_error_invalid_syntax, "invalid Unicode '\\u%04X'", (unsigned int) value);
 
 	return false;
 
@@ -1440,11 +1440,11 @@ static bool lex_unicode_value_invalid (lex_t *lexer, json_error_t *error, const 
 
 // a high surrogate followed by a value that is not a low one
 static bool lex_unicode_pair_invalid (
-	lex_t *lexer, json_error_t *error, const int32_t first, const int32_t second
+	lex_t *lex, json_error_t *error, const int32_t first, const int32_t second
 ) {
 
 	error_set (
-		error, lexer, json_error_invalid_syntax,
+		error, lex, json_error_invalid_syntax,
 		"invalid Unicode '\\u%04X\\u%04X'", (unsigned int) first, (unsigned int) second
 	);
 
@@ -1452,35 +1452,35 @@ static bool lex_unicode_pair_invalid (
 
 }
 
-// the code point of a \uXXXX escape that position points to, with the 'u',
-// or of two that form a surrogate pair, position is moved after them
+// the code point of a \uXXXX escape that p points to, with the 'u',
+// or of two that form a surrogate pair, p is moved after them
 // returns true if the code point is valid
 static bool lex_decode_unicode (
-	lex_t *lexer, json_error_t *error, const char **position, int32_t *code_point
+	lex_t *lex, json_error_t *error, const char **p, int32_t *code_point
 ) {
 
-	int32_t value = decode_unicode_escape (*position);
-	if (value < 0) return lex_unicode_escape_invalid (lexer, error, *position - 1);
+	int32_t value = decode_unicode_escape (*p);
+	if (value < 0) return lex_unicode_escape_invalid (lex, error, *p - 1);
 
-	*position += LEX_UNICODE_ESCAPE_LENGTH;
+	*p += LEX_UNICODE_ESCAPE_LENGTH;
 
 	if ((LEX_LOW_SURROGATE_FIRST <= value) && (value <= LEX_LOW_SURROGATE_LAST)) {
-		return lex_unicode_value_invalid (lexer, error, value);
+		return lex_unicode_value_invalid (lex, error, value);
 	}
 
 	if ((LEX_HIGH_SURROGATE_FIRST <= value) && (value <= LEX_HIGH_SURROGATE_LAST)) {
 		// a high surrogate must be followed by a low one
-		if (((*position)[0] != '\\') || ((*position)[1] != 'u')) return lex_unicode_value_invalid (lexer, error, value);
+		if (((*p)[0] != '\\') || ((*p)[1] != 'u')) return lex_unicode_value_invalid (lex, error, value);
 
-		*position += 1;
+		*p += 1;
 
-		const int32_t second = decode_unicode_escape (*position);
-		if (second < 0) return lex_unicode_escape_invalid (lexer, error, *position - 1);
+		const int32_t second = decode_unicode_escape (*p);
+		if (second < 0) return lex_unicode_escape_invalid (lex, error, *p - 1);
 
-		*position += LEX_UNICODE_ESCAPE_LENGTH;
+		*p += LEX_UNICODE_ESCAPE_LENGTH;
 
 		if ((second < LEX_LOW_SURROGATE_FIRST) || (second > LEX_LOW_SURROGATE_LAST)) {
-			return lex_unicode_pair_invalid (lexer, error, value, second);
+			return lex_unicode_pair_invalid (lex, error, value, second);
 		}
 
 		value = ((value - LEX_HIGH_SURROGATE_FIRST) << LEX_SURROGATE_SHIFT)
@@ -1517,24 +1517,24 @@ static char lex_short_escape_value (const char escape) {
 // it is never longer than its source: a short escape (2 bytes) gives 1 byte,
 // a \uXXXX (6 bytes) at most 3, and a surrogate pair (12 bytes) 4
 // returns true on success
-static bool lex_scan_string_decode (lex_t *lexer, json_error_t *error) {
+static bool lex_scan_string_decode (lex_t *lex, json_error_t *error) {
 
-	char *value = (char *) jsonp_malloc (lexer->saved_text.length + 1);
+	char *value = (char *) jsonp_malloc (lex->saved_text.length + 1);
 	if (!value) return false;
 
-	lexer->value.string.value = value;
+	lex->value.string.val = value;
 
 	// after the opening quote
-	const char *position = strbuffer_value (&lexer->saved_text) + 1;
+	const char *p = strbuffer_value (&lex->saved_text) + 1;
 
-	while (*position != '"') {
-		if (*position != '\\') {
-			*(value++) = *(position++);
+	while (*p != '"') {
+		if (*p != '\\') {
+			*(value++) = *(p++);
 		}
 
-		else if (*(++position) == 'u') {
+		else if (*(++p) == 'u') {
 			int32_t code_point = 0;
-			if (!lex_decode_unicode (lexer, error, &position, &code_point)) return false;
+			if (!lex_decode_unicode (lex, error, &p, &code_point)) return false;
 
 			size_t length = 0;
 			if (utf8_encode (code_point, value, &length)) assert (0);
@@ -1542,28 +1542,28 @@ static bool lex_scan_string_decode (lex_t *lexer, json_error_t *error) {
 		}
 
 		else {
-			*(value++) = lex_short_escape_value (*(position++));
+			*(value++) = lex_short_escape_value (*(p++));
 		}
 	}
 
 	*value = '\0';
-	lexer->value.string.length = (size_t) (value - lexer->value.string.value);
+	lex->value.string.len = (size_t) (value - lex->value.string.val);
 
 	return true;
 
 }
 
-static void lex_scan_string (lex_t *lexer, json_error_t *error) {
+static void lex_scan_string (lex_t *lex, json_error_t *error) {
 
-	lexer->value.string.value = NULL;
-	lexer->token = TOKEN_INVALID;
+	lex->value.string.val = NULL;
+	lex->token = TOKEN_INVALID;
 
-	if (lex_scan_string_read (lexer, error) && lex_scan_string_decode (lexer, error)) {
-		lexer->token = TOKEN_STRING;
+	if (lex_scan_string_read (lex, error) && lex_scan_string_decode (lex, error)) {
+		lex->token = TOKEN_STRING;
 	}
 
 	else {
-		lex_free_string (lexer);
+		lex_free_string (lex);
 	}
 
 }
@@ -1578,45 +1578,45 @@ static void lex_scan_string (lex_t *lexer, json_error_t *error) {
 #define LEX_NUMBER_INVALID				-3
 
 // reads digits while they come, returns the first character that is not one
-static int lex_scan_digits (lex_t *lexer, json_error_t *error) {
+static int lex_scan_digits (lex_t *lex, json_error_t *error) {
 
-	int character = 0;
+	int c = 0;
 
 	do {
-		character = lex_get_save (lexer, error);
-	} while (l_isdigit (character));
+		c = lex_get_save (lex, error);
+	} while (l_isdigit (c));
 
-	return character;
+	return c;
 
 }
 
 // an integer that fits in a json_int_t
 // returns 0 on success, -1 on error
-static int lex_scan_integer (lex_t *lexer, int character, json_error_t *error) {
+static int lex_scan_integer (lex_t *lex, int c, json_error_t *error) {
 
-	lex_unget_unsave (lexer, character);
+	lex_unget_unsave (lex, c);
 
-	const char *saved_text = strbuffer_value (&lexer->saved_text);
+	const char *saved_text = strbuffer_value (&lex->saved_text);
 
 	char *end = NULL;
 	errno = 0;
 	const json_int_t integer = json_strtoint (saved_text, &end, LEX_INTEGER_BASE);
 	if (errno == ERANGE) {
 		if (integer < 0) {
-			error_set (error, lexer, json_error_numeric_overflow, "too big negative integer");
+			error_set (error, lex, json_error_numeric_overflow, "too big negative integer");
 		}
 
 		else {
-			error_set (error, lexer, json_error_numeric_overflow, "too big integer");
+			error_set (error, lex, json_error_numeric_overflow, "too big integer");
 		}
 
 		return -1;
 	}
 
-	assert (end == saved_text + lexer->saved_text.length);
+	assert (end == saved_text + lex->saved_text.length);
 
-	lexer->token = TOKEN_INTEGER;
-	lexer->value.integer = integer;
+	lex->token = TOKEN_INTEGER;
+	lex->value.integer = integer;
 
 	return 0;
 
@@ -1624,96 +1624,96 @@ static int lex_scan_integer (lex_t *lexer, int character, json_error_t *error) {
 
 // the digits after the dot of a real
 // returns the character after them, or LEX_NUMBER_INVALID if there are none
-static int lex_scan_fraction (lex_t *lexer, json_error_t *error) {
+static int lex_scan_fraction (lex_t *lex, json_error_t *error) {
 
-	int character = lex_get (lexer, error);
-	if (!l_isdigit (character)) {
-		lex_unget (lexer, character);
+	int c = lex_get (lex, error);
+	if (!l_isdigit (c)) {
+		lex_unget (lex, c);
 		return LEX_NUMBER_INVALID;
 	}
 
-	lex_save (lexer, character);
+	lex_save (lex, c);
 
-	return lex_scan_digits (lexer, error);
+	return lex_scan_digits (lex, error);
 
 }
 
 // the exponent of a real, with its sign and its digits
 // returns the character after them, or LEX_NUMBER_INVALID if there are no digits
-static int lex_scan_exponent (lex_t *lexer, json_error_t *error) {
+static int lex_scan_exponent (lex_t *lex, json_error_t *error) {
 
-	int character = lex_get_save (lexer, error);
-	if ((character == '+') || (character == '-')) character = lex_get_save (lexer, error);
+	int c = lex_get_save (lex, error);
+	if ((c == '+') || (c == '-')) c = lex_get_save (lex, error);
 
-	if (!l_isdigit (character)) {
-		lex_unget_unsave (lexer, character);
+	if (!l_isdigit (c)) {
+		lex_unget_unsave (lex, c);
 		return LEX_NUMBER_INVALID;
 	}
 
-	return lex_scan_digits (lexer, error);
+	return lex_scan_digits (lex, error);
 
 }
 
 // the integer part of a number: a single 0 or digits that do not start with 0
 // returns the character after it, or LEX_NUMBER_INVALID if it is not valid
-static int lex_scan_integer_part (lex_t *lexer, int character, json_error_t *error) {
+static int lex_scan_integer_part (lex_t *lex, int c, json_error_t *error) {
 
-	if (character == '0') {
-		character = lex_get_save (lexer, error);
-		if (l_isdigit (character)) {
-			lex_unget_unsave (lexer, character);
+	if (c == '0') {
+		c = lex_get_save (lex, error);
+		if (l_isdigit (c)) {
+			lex_unget_unsave (lex, c);
 			return LEX_NUMBER_INVALID;
 		}
 	}
 
-	else if (l_isdigit (character)) {
-		character = lex_scan_digits (lexer, error);
+	else if (l_isdigit (c)) {
+		c = lex_scan_digits (lex, error);
 	}
 
 	else {
-		lex_unget_unsave (lexer, character);
+		lex_unget_unsave (lex, c);
 		return LEX_NUMBER_INVALID;
 	}
 
-	return character;
+	return c;
 
 }
 
 static int lex_scan_number (
-	lex_t *lexer, int character, json_error_t *error
+	lex_t *lex, int c, json_error_t *error
 ) {
 
-	lexer->token = TOKEN_INVALID;
+	lex->token = TOKEN_INVALID;
 
-	if (character == '-') character = lex_get_save (lexer, error);
+	if (c == '-') c = lex_get_save (lex, error);
 
-	character = lex_scan_integer_part (lexer, character, error);
-	if (character == LEX_NUMBER_INVALID) return -1;
+	c = lex_scan_integer_part (lex, c, error);
+	if (c == LEX_NUMBER_INVALID) return -1;
 
-	if (!(lexer->flags & JSON_DECODE_INT_AS_REAL) && (character != '.') && (character != 'E') && (character != 'e')) {
-		return lex_scan_integer (lexer, character, error);
+	if (!(lex->flags & JSON_DECODE_INT_AS_REAL) && (c != '.') && (c != 'E') && (c != 'e')) {
+		return lex_scan_integer (lex, c, error);
 	}
 
-	if (character == '.') {
-		character = lex_scan_fraction (lexer, error);
-		if (character == LEX_NUMBER_INVALID) return -1;
+	if (c == '.') {
+		c = lex_scan_fraction (lex, error);
+		if (c == LEX_NUMBER_INVALID) return -1;
 	}
 
-	if ((character == 'E') || (character == 'e')) {
-		character = lex_scan_exponent (lexer, error);
-		if (character == LEX_NUMBER_INVALID) return -1;
+	if ((c == 'E') || (c == 'e')) {
+		c = lex_scan_exponent (lex, error);
+		if (c == LEX_NUMBER_INVALID) return -1;
 	}
 
-	lex_unget_unsave (lexer, character);
+	lex_unget_unsave (lex, c);
 
 	double real = 0;
-	if (jsonp_strtod (&lexer->saved_text, &real)) {
-		error_set (error, lexer, json_error_numeric_overflow, "real number overflow");
+	if (jsonp_strtod (&lex->saved_text, &real)) {
+		error_set (error, lex, json_error_numeric_overflow, "real number overflow");
 		return -1;
 	}
 
-	lexer->token = TOKEN_REAL;
-	lexer->value.real = real;
+	lex->token = TOKEN_REAL;
+	lex->value.real = real;
 
 	return 0;
 
@@ -1724,86 +1724,86 @@ static int lex_scan_number (
 #define LEX_WORD_NULL					"null"
 
 // the whole word is read, so its error is clearer
-static void lex_scan_word (lex_t *lexer, json_error_t *error) {
+static void lex_scan_word (lex_t *lex, json_error_t *error) {
 
-	int character = 0;
+	int c = 0;
 	do {
-		character = lex_get_save (lexer, error);
-	} while (l_isalpha (character));
+		c = lex_get_save (lex, error);
+	} while (l_isalpha (c));
 
-	lex_unget_unsave (lexer, character);
+	lex_unget_unsave (lex, c);
 
-	const char *saved_text = strbuffer_value (&lexer->saved_text);
+	const char *saved_text = strbuffer_value (&lex->saved_text);
 
-	if (!strcmp (saved_text, LEX_WORD_TRUE)) lexer->token = TOKEN_TRUE;
-	else if (!strcmp (saved_text, LEX_WORD_FALSE)) lexer->token = TOKEN_FALSE;
-	else if (!strcmp (saved_text, LEX_WORD_NULL)) lexer->token = TOKEN_NULL;
-	else lexer->token = TOKEN_INVALID;
+	if (!strcmp (saved_text, LEX_WORD_TRUE)) lex->token = TOKEN_TRUE;
+	else if (!strcmp (saved_text, LEX_WORD_FALSE)) lex->token = TOKEN_FALSE;
+	else if (!strcmp (saved_text, LEX_WORD_NULL)) lex->token = TOKEN_NULL;
+	else lex->token = TOKEN_INVALID;
 
 }
 
 static int lex_scan (
-	lex_t *lexer, json_error_t *error
+	lex_t *lex, json_error_t *error
 ) {
 
-	int character = 0;
+	int c = 0;
 
-	strbuffer_clear (&lexer->saved_text);
+	strbuffer_clear (&lex->saved_text);
 
-	if (lexer->token == TOKEN_STRING)
-		lex_free_string (lexer);
+	if (lex->token == TOKEN_STRING)
+		lex_free_string (lex);
 
 	do
-		character = lex_get (lexer, error);
-	while (character == ' ' || character == '\t' || character == '\n' || character == '\r');
+		c = lex_get (lex, error);
+	while (c == ' ' || c == '\t' || c == '\n' || c == '\r');
 
-	if (character == STREAM_STATE_EOF) {
-		lexer->token = TOKEN_EOF;
-		return lexer->token;
+	if (c == STREAM_STATE_EOF) {
+		lex->token = TOKEN_EOF;
+		return lex->token;
 	}
 
-	if (character == STREAM_STATE_ERROR) {
-		lexer->token = TOKEN_INVALID;
-		return lexer->token;
+	if (c == STREAM_STATE_ERROR) {
+		lex->token = TOKEN_INVALID;
+		return lex->token;
 	}
 
-	lex_save (lexer, character);
+	lex_save (lex, c);
 
-	if (character == '{' || character == '}' || character == '[' || character == ']' || character == ':' || character == ',')
-		lexer->token = character;
+	if (c == '{' || c == '}' || c == '[' || c == ']' || c == ':' || c == ',')
+		lex->token = c;
 
-	else if (character == '"')
-		lex_scan_string (lexer, error);
+	else if (c == '"')
+		lex_scan_string (lex, error);
 
 	// a number that fails keeps its invalid token
-	else if (l_isdigit (character) || (character == '-')) {
-		(void) lex_scan_number (lexer, character, error);
+	else if (l_isdigit (c) || (c == '-')) {
+		(void) lex_scan_number (lex, c, error);
 	}
 
-	else if (l_isalpha (character)) {
-		lex_scan_word (lexer, error);
+	else if (l_isalpha (c)) {
+		lex_scan_word (lex, error);
 	}
 
 	// the rest of the UTF-8 sequence is saved, so its error is valid UTF-8
 	else {
-		lex_save_cached (lexer);
-		lexer->token = TOKEN_INVALID;
+		lex_save_cached (lex);
+		lex->token = TOKEN_INVALID;
 	}
 
-	return lexer->token;
+	return lex->token;
 
 }
 
 static char *lex_steal_string (
-	lex_t *lexer, size_t *output_length
+	lex_t *lex, size_t *out_len
 ) {
 
 	char *result = NULL;
-	if (lexer->token == TOKEN_STRING) {
-		result = lexer->value.string.value;
-		*output_length = lexer->value.string.length;
-		lexer->value.string.value = NULL;
-		lexer->value.string.length = 0;
+	if (lex->token == TOKEN_STRING) {
+		result = lex->value.string.val;
+		*out_len = lex->value.string.len;
+		lex->value.string.val = NULL;
+		lex->value.string.len = 0;
 	}
 
 	return result;
@@ -1811,55 +1811,55 @@ static char *lex_steal_string (
 }
 
 static int lex_init (
-	lex_t *lexer, get_func get, size_t flags, void *data
+	lex_t *lex, get_func get, size_t flags, void *data
 ) {
 
-	stream_init (&lexer->stream, get, data);
-	if (strbuffer_init (&lexer->saved_text))
+	stream_init (&lex->stream, get, data);
+	if (strbuffer_init (&lex->saved_text))
 		return -1;
 
-	lexer->flags = flags;
-	lexer->token = TOKEN_INVALID;
+	lex->flags = flags;
+	lex->token = TOKEN_INVALID;
 
 	return 0;
 
 }
 
-static void lex_close (lex_t *lexer) {
+static void lex_close (lex_t *lex) {
 
-	if (lexer->token == TOKEN_STRING)
-		lex_free_string (lexer);
-	strbuffer_close (&lexer->saved_text);
+	if (lex->token == TOKEN_STRING)
+		lex_free_string (lex);
+	strbuffer_close (&lex->saved_text);
 
 }
 
 // the parser
 
 static json_t *parse_value (
-	lex_t *lexer, size_t flags, json_error_t *error
+	lex_t *lex, size_t flags, json_error_t *error
 );
 
 // the key of a member: a string without NUL bytes that is not repeated if they are rejected
 // returns the key, released with jsonp_free (), or NULL on error
 static char *parse_object_key (
-	lex_t *lexer, size_t flags, json_error_t *error, const json_t *object
+	lex_t *lex, size_t flags, json_error_t *error, const json_t *object
 ) {
 
-	if (lexer->token != TOKEN_STRING) {
-		error_set (error, lexer, json_error_invalid_syntax, "string or '}' expected");
+	if (lex->token != TOKEN_STRING) {
+		error_set (error, lex, json_error_invalid_syntax, "string or '}' expected");
 		return NULL;
 	}
 
 	size_t length = 0;
-	char *key = lex_steal_string (lexer, &length);
+	char *key = lex_steal_string (lex, &length);
 	if (!key) return NULL;
 
 	if (memchr (key, '\0', length)) {
-		error_set (error, lexer, json_error_null_byte_in_key, "NUL byte in object key not supported");
+		error_set (error, lex, json_error_null_byte_in_key, "NUL byte in object key not supported");
 	}
 
 	else if ((flags & JSON_REJECT_DUPLICATES) && json_object_get (object, key)) {
-		error_set (error, lexer, json_error_duplicate_key, "duplicate object key");
+		error_set (error, lex, json_error_duplicate_key, "duplicate object key");
 	}
 
 	else {
@@ -1875,23 +1875,23 @@ static char *parse_object_key (
 // a "key": value of the object
 // returns true if it was parsed and set
 static bool parse_object_member (
-	lex_t *lexer, size_t flags, json_error_t *error, json_t *object
+	lex_t *lex, size_t flags, json_error_t *error, json_t *object
 ) {
 
-	char *key = parse_object_key (lexer, flags, error, object);
+	char *key = parse_object_key (lex, flags, error, object);
 	if (!key) return false;
 
 	bool parsed = false;
 
-	lex_scan (lexer, error);
-	if (lexer->token != ':') {
-		error_set (error, lexer, json_error_invalid_syntax, "':' expected");
+	lex_scan (lex, error);
+	if (lex->token != ':') {
+		error_set (error, lex, json_error_invalid_syntax, "':' expected");
 	}
 
 	else {
-		lex_scan (lexer, error);
+		lex_scan (lex, error);
 
-		json_t *value = parse_value (lexer, flags, error);
+		json_t *value = parse_value (lex, flags, error);
 		parsed = value && !json_object_set_new_nocheck (object, key, value);
 	}
 
@@ -1902,28 +1902,28 @@ static bool parse_object_member (
 }
 
 static json_t *parse_object (
-	lex_t *lexer, size_t flags, json_error_t *error
+	lex_t *lex, size_t flags, json_error_t *error
 ) {
 
 	json_t *object = json_object ();
 	if (!object) return NULL;
 
-	lex_scan (lexer, error);
-	if (lexer->token == '}') return object;
+	lex_scan (lex, error);
+	if (lex->token == '}') return object;
 
 	bool parsed = true;
 	while (parsed) {
-		parsed = parse_object_member (lexer, flags, error, object);
+		parsed = parse_object_member (lex, flags, error, object);
 		if (!parsed) break;
 
-		lex_scan (lexer, error);
-		if (lexer->token != ',') break;
+		lex_scan (lex, error);
+		if (lex->token != ',') break;
 
-		lex_scan (lexer, error);
+		lex_scan (lex, error);
 	}
 
-	if (parsed && (lexer->token != '}')) {
-		error_set (error, lexer, json_error_invalid_syntax, "'}' expected");
+	if (parsed && (lex->token != '}')) {
+		error_set (error, lex, json_error_invalid_syntax, "'}' expected");
 		parsed = false;
 	}
 
@@ -1937,31 +1937,31 @@ static json_t *parse_object (
 }
 
 static json_t *parse_array (
-	lex_t *lexer, size_t flags, json_error_t *error
+	lex_t *lex, size_t flags, json_error_t *error
 ) {
 
 	json_t *array = json_array ();
 	if (!array) return NULL;
 
-	lex_scan (lexer, error);
-	if (lexer->token == ']') return array;
+	lex_scan (lex, error);
+	if (lex->token == ']') return array;
 
 	bool parsed = true;
-	while (lexer->token) {
-		json_t *element = parse_value (lexer, flags, error);
+	while (lex->token) {
+		json_t *element = parse_value (lex, flags, error);
 
 		// the array releases the element when it fails to append it
 		parsed = element && !json_array_append_new (array, element);
 		if (!parsed) break;
 
-		lex_scan (lexer, error);
-		if (lexer->token != ',') break;
+		lex_scan (lex, error);
+		if (lex->token != ',') break;
 
-		lex_scan (lexer, error);
+		lex_scan (lex, error);
 	}
 
-	if (parsed && (lexer->token != ']')) {
-		error_set (error, lexer, json_error_invalid_syntax, "']' expected");
+	if (parsed && (lex->token != ']')) {
+		error_set (error, lex, json_error_invalid_syntax, "']' expected");
 		parsed = false;
 	}
 
@@ -1975,43 +1975,43 @@ static json_t *parse_array (
 }
 
 static json_t *parse_value (
-	lex_t *lexer, size_t flags, json_error_t *error
+	lex_t *lex, size_t flags, json_error_t *error
 ) {
 
 	json_t *json;
 
-	lexer->depth++;
-	if (lexer->depth > JSON_PARSER_MAX_DEPTH) {
-		error_set (error, lexer, json_error_stack_overflow, "maximum parsing depth reached");
+	lex->depth++;
+	if (lex->depth > JSON_PARSER_MAX_DEPTH) {
+		error_set (error, lex, json_error_stack_overflow, "maximum parsing depth reached");
 		return NULL;
 	}
 
-	switch (lexer->token) {
+	switch (lex->token) {
 		case TOKEN_STRING: {
-			const char *value = lexer->value.string.value;
-			size_t length = lexer->value.string.length;
+			const char *value = lex->value.string.val;
+			size_t len = lex->value.string.len;
 
 			if (!(flags & JSON_ALLOW_NUL)) {
-				if (memchr (value, '\0', length)) {
-					error_set (error, lexer, json_error_null_character,
+				if (memchr (value, '\0', len)) {
+					error_set (error, lex, json_error_null_character,
 							  "\\u0000 is not allowed without JSON_ALLOW_NUL");
 					return NULL;
 				}
 			}
 
-			json = jsonp_stringn_nocheck_own (value, length);
-			lexer->value.string.value = NULL;
-			lexer->value.string.length = 0;
+			json = jsonp_stringn_nocheck_own (value, len);
+			lex->value.string.val = NULL;
+			lex->value.string.len = 0;
 			break;
 		}
 
 		case TOKEN_INTEGER: {
-			json = json_integer (lexer->value.integer);
+			json = json_integer (lex->value.integer);
 			break;
 		}
 
 		case TOKEN_REAL: {
-			json = json_real (lexer->value.real);
+			json = json_real (lex->value.real);
 			break;
 		}
 
@@ -2028,38 +2028,38 @@ static json_t *parse_value (
 			break;
 
 		case '{':
-			json = parse_object (lexer, flags, error);
+			json = parse_object (lex, flags, error);
 			break;
 
 		case '[':
-			json = parse_array (lexer, flags, error);
+			json = parse_array (lex, flags, error);
 			break;
 
 		case TOKEN_INVALID:
-			error_set (error, lexer, json_error_invalid_syntax, "invalid token");
+			error_set (error, lex, json_error_invalid_syntax, "invalid token");
 			return NULL;
 
 		default:
-			error_set (error, lexer, json_error_invalid_syntax, "unexpected token");
+			error_set (error, lex, json_error_invalid_syntax, "unexpected token");
 			return NULL;
 	}
 
 	if (!json)
 		return NULL;
 
-	lexer->depth--;
+	lex->depth--;
 	return json;
 
 }
 
 // a parse that ran out of its memory says why, whatever error its parser saw after that
-static void parse_json_exhausted (lex_t *lexer, json_error_t *error) {
+static void parse_json_exhausted (lex_t *lex, json_error_t *error) {
 
 	if (json_parse_exhausted) {
 		if (error) error->text[0] = '\0';
 
 		error_set (
-			error, lexer, json_error_out_of_memory,
+			error, lex, json_error_out_of_memory,
 			"the json needs more memory than its size allows"
 		);
 	}
@@ -2067,29 +2067,29 @@ static void parse_json_exhausted (lex_t *lexer, json_error_t *error) {
 }
 
 static json_t *parse_json_value (
-	lex_t *lexer, size_t flags, json_error_t *error
+	lex_t *lex, size_t flags, json_error_t *error
 ) {
 
 	json_t *result;
 
-	lexer->depth = 0;
+	lex->depth = 0;
 
-	lex_scan (lexer, error);
+	lex_scan (lex, error);
 	if (!(flags & JSON_DECODE_ANY)) {
-		if (lexer->token != '[' && lexer->token != '{') {
-			error_set (error, lexer, json_error_invalid_syntax, "'[' or '{' expected");
+		if (lex->token != '[' && lex->token != '{') {
+			error_set (error, lex, json_error_invalid_syntax, "'[' or '{' expected");
 			return NULL;
 		}
 	}
 
-	result = parse_value (lexer, flags, error);
+	result = parse_value (lex, flags, error);
 	if (!result)
 		return NULL;
 
 	if (!(flags & JSON_DISABLE_EOF_CHECK)) {
-		lex_scan (lexer, error);
-		if (lexer->token != TOKEN_EOF) {
-			error_set (error, lexer, json_error_end_of_input_expected,
+		lex_scan (lex, error);
+		if (lex->token != TOKEN_EOF) {
+			error_set (error, lex, json_error_end_of_input_expected,
 					  "end of file expected");
 			json_decref (result);
 			return NULL;
@@ -2098,7 +2098,7 @@ static json_t *parse_json_value (
 
 	if (error) {
 		/* Save the position even though there was no error */
-		error->position = json_error_position (lexer->stream.position);
+		error->position = json_error_position (lex->stream.position);
 	}
 
 	return result;
@@ -2107,13 +2107,13 @@ static json_t *parse_json_value (
 
 // the memory of the values is limited by the size of the document
 static json_t *parse_json (
-	lex_t *lexer, size_t flags, json_error_t *error
+	lex_t *lex, size_t flags, json_error_t *error
 ) {
 
 	json_parse_budget_start ();
 
-	json_t *result = parse_json_value (lexer, flags, error);
-	if (!result) parse_json_exhausted (lexer, error);
+	json_t *result = parse_json_value (lex, flags, error);
+	if (!result) parse_json_exhausted (lex, error);
 
 	json_parse_budget_end ();
 
@@ -2124,20 +2124,20 @@ static json_t *parse_json (
 typedef struct {
 
 	const char *data;
-	size_t position;
+	size_t pos;
 
 } string_data_t;
 
 static int string_get (void *data) {
 
-	char character;
+	char c;
 	string_data_t *stream = (string_data_t *)data;
-	character = stream->data[stream->position];
-	if (character == '\0')
+	c = stream->data[stream->pos];
+	if (c == '\0')
 		return EOF;
 	else {
-		stream->position++;
-		return (unsigned char)character;
+		stream->pos++;
+		return (unsigned char)c;
 	}
 
 }
@@ -2146,7 +2146,7 @@ json_t *json_loads (
 	const char *string, size_t flags, json_error_t *error
 ) {
 
-	lex_t lexer;
+	lex_t lex;
 	json_t *result;
 	string_data_t stream_data;
 
@@ -2158,14 +2158,14 @@ json_t *json_loads (
 	}
 
 	stream_data.data = string;
-	stream_data.position = 0;
+	stream_data.pos = 0;
 
-	if (lex_init (&lexer, string_get, flags, (void *)&stream_data))
+	if (lex_init (&lex, string_get, flags, (void *)&stream_data))
 		return NULL;
 
-	result = parse_json (&lexer, flags, error);
+	result = parse_json (&lex, flags, error);
 
-	lex_close (&lexer);
+	lex_close (&lex);
 	return result;
 
 }
@@ -2173,29 +2173,29 @@ json_t *json_loads (
 typedef struct {
 
 	const char *data;
-	size_t length;
-	size_t position;
+	size_t len;
+	size_t pos;
 
 } buffer_data_t;
 
 static int buffer_get (void *data) {
 
-	char character;
+	char c;
 	buffer_data_t *stream = (buffer_data_t *) data;
-	if (stream->position >= stream->length)
+	if (stream->pos >= stream->len)
 		return EOF;
 
-	character = stream->data[stream->position];
-	stream->position++;
-	return (unsigned char)character;
+	c = stream->data[stream->pos];
+	stream->pos++;
+	return (unsigned char)c;
 
 }
 
 json_t *json_loadb (
-	const char *buffer, size_t buffer_length, size_t flags, json_error_t *error
+	const char *buffer, size_t buflen, size_t flags, json_error_t *error
 ) {
 
-	lex_t lexer;
+	lex_t lex;
 	json_t *result;
 	buffer_data_t stream_data;
 
@@ -2207,15 +2207,15 @@ json_t *json_loadb (
 	}
 
 	stream_data.data = buffer;
-	stream_data.position = 0;
-	stream_data.length = buffer_length;
+	stream_data.pos = 0;
+	stream_data.len = buflen;
 
-	if (lex_init (&lexer, buffer_get, flags, (void *)&stream_data))
+	if (lex_init (&lex, buffer_get, flags, (void *)&stream_data))
 		return NULL;
 
-	result = parse_json (&lexer, flags, error);
+	result = parse_json (&lex, flags, error);
 
-	lex_close (&lexer);
+	lex_close (&lex);
 	return result;
 
 }
@@ -2230,7 +2230,7 @@ json_t *json_loadf (
 	FILE *input, size_t flags, json_error_t *error
 ) {
 
-	lex_t lexer;
+	lex_t lex;
 	const char *source;
 	json_t *result;
 
@@ -2246,22 +2246,22 @@ json_t *json_loadf (
 		return NULL;
 	}
 
-	if (lex_init (&lexer, file_get_func, flags, input))
+	if (lex_init (&lex, file_get_func, flags, input))
 		return NULL;
 
-	result = parse_json (&lexer, flags, error);
+	result = parse_json (&lex, flags, error);
 
-	lex_close (&lexer);
+	lex_close (&lex);
 	return result;
 
 }
 
 static int fd_get_func (void *data) {
 
-	uint8_t character = 0;
-	if (read (*(int *) data, &character, 1) == 1)
-		return (int) character;
-
+	uint8_t c = 0;
+	if (read (*(int *) data, &c, 1) == 1)
+		return (int) c;
+	
 	return EOF;
 
 }
@@ -2270,7 +2270,7 @@ json_t *json_loadfd (
 	int input, size_t flags, json_error_t *error
 ) {
 
-	lex_t lexer = CERVER_ZERO_INITIALIZER;
+	lex_t lex = CERVER_ZERO_INITIALIZER;
 	const char *source;
 	json_t *result;
 
@@ -2283,12 +2283,12 @@ json_t *json_loadfd (
 		return NULL;
 	}
 
-	if (lex_init (&lexer, fd_get_func, flags, &input))
+	if (lex_init (&lex, fd_get_func, flags, &input))
 		return NULL;
 
-	result = parse_json (&lexer, flags, error);
+	result = parse_json (&lex, flags, error);
 
-	lex_close (&lexer);
+	lex_close (&lex);
 	return result;
 
 }
@@ -2298,7 +2298,7 @@ json_t *json_load_file (
 ) {
 
 	json_t *result;
-	FILE *file;
+	FILE *fp;
 
 	jsonp_error_init (error, path);
 
@@ -2307,63 +2307,63 @@ json_t *json_load_file (
 		return NULL;
 	}
 
-	file = fopen (path, "rb");
-	if (!file) {
+	fp = fopen (path, "rb");
+	if (!fp) {
 		error_set (error, NULL, json_error_cannot_open_file, "unable to open %s: %s", path,
 				  strerror (errno));
 		return NULL;
 	}
 
-	result = json_loadf (file, flags, error);
+	result = json_loadf (fp, flags, error);
 
-	fclose (file);
+	fclose (fp);
 	return result;
 
 }
 
-#define CALLBACK_BUFFER_SIZE 1024
+#define MAX_BUF_LEN 1024
 
 typedef struct {
 
-	char data[CALLBACK_BUFFER_SIZE];
-	size_t length;
-	size_t position;
+	char data[MAX_BUF_LEN];
+	size_t len;
+	size_t pos;
 	json_load_callback_t callback;
-	void *argument;
+	void *arg;
 
 } callback_data_t;
 
 static int callback_get (void *data) {
 
-	char character;
+	char c;
 	callback_data_t *stream = (callback_data_t *) data;
 
-	if (stream->position >= stream->length) {
-		stream->position = 0;
-		stream->length = stream->callback (stream->data, CALLBACK_BUFFER_SIZE, stream->argument);
-		if (stream->length == 0 || stream->length == (size_t)-1)
+	if (stream->pos >= stream->len) {
+		stream->pos = 0;
+		stream->len = stream->callback (stream->data, MAX_BUF_LEN, stream->arg);
+		if (stream->len == 0 || stream->len == (size_t)-1)
 			return EOF;
 	}
 
-	character = stream->data[stream->position];
-	stream->position++;
-	return (unsigned char)character;
+	c = stream->data[stream->pos];
+	stream->pos++;
+	return (unsigned char)c;
 
 }
 
 json_t *json_load_callback (
-	json_load_callback_t callback, void *argument, size_t flags,
+	json_load_callback_t callback, void *arg, size_t flags,
 	json_error_t *error
 ) {
 
-	lex_t lexer = CERVER_ZERO_INITIALIZER;
+	lex_t lex = CERVER_ZERO_INITIALIZER;
 	json_t *result = NULL;
 
 	callback_data_t stream_data;
 
 	memset (&stream_data, 0, sizeof (stream_data));
 	stream_data.callback = callback;
-	stream_data.argument = argument;
+	stream_data.arg = arg;
 
 	jsonp_error_init (error, "<callback>");
 
@@ -2372,12 +2372,12 @@ json_t *json_load_callback (
 		return NULL;
 	}
 
-	if (lex_init (&lexer, callback_get, flags, &stream_data))
+	if (lex_init (&lex, callback_get, flags, &stream_data))
 		return NULL;
 
-	result = parse_json (&lexer, flags, error);
+	result = parse_json (&lex, flags, error);
 
-	lex_close (&lexer);
+	lex_close (&lex);
 	return result;
 
 }
@@ -2390,7 +2390,7 @@ typedef struct token_t {
 
 	int line;
 	int column;
-	size_t position;
+	size_t pos;
 	char token;
 
 } token_t;
@@ -2398,7 +2398,7 @@ typedef struct token_t {
 typedef struct scanner_t {
 
 	const char *start;
-	const char *format;
+	const char *fmt;
 	token_t prev_token;
 	token_t token;
 	token_t next_token;
@@ -2406,7 +2406,7 @@ typedef struct scanner_t {
 	size_t flags;
 	int line;
 	int column;
-	size_t position;
+	size_t pos;
 	int has_error;
 
 } scanner_t;
@@ -2418,193 +2418,193 @@ static const char *const type_names[] = {
 	"real",   "true",  "false",  "null"
 };
 
-#define type_name(json) type_names[json_typeof (json)]
+#define type_name(x) type_names[json_typeof (x)]
 
 static const char unpack_value_starters[] = "{[siIbfFOon";
 
 static void scanner_init (
-	scanner_t *scanner, json_error_t *error, size_t flags,
-	const char *format
+	scanner_t *s, json_error_t *error, size_t flags,
+	const char *fmt
 ) {
 
-	scanner->error = error;
-	scanner->flags = flags;
-	scanner->format = scanner->start = format;
-	(void) memset (&scanner->prev_token, 0, sizeof (token_t));
-	(void) memset (&scanner->token, 0, sizeof (token_t));
-	(void) memset (&scanner->next_token, 0, sizeof (token_t));
-	scanner->line = 1;
-	scanner->column = 0;
-	scanner->position = 0;
-	scanner->has_error = 0;
+	s->error = error;
+	s->flags = flags;
+	s->fmt = s->start = fmt;
+	(void) memset (&s->prev_token, 0, sizeof (token_t));
+	(void) memset (&s->token, 0, sizeof (token_t));
+	(void) memset (&s->next_token, 0, sizeof (token_t));
+	s->line = 1;
+	s->column = 0;
+	s->pos = 0;
+	s->has_error = 0;
 
 }
 
-static void next_token (scanner_t *scanner) {
+static void next_token (scanner_t *s) {
 
-	const char *cursor;
-	scanner->prev_token = scanner->token;
+	const char *t;
+	s->prev_token = s->token;
 
-	if (scanner->next_token.line) {
-		scanner->token = scanner->next_token;
-		scanner->next_token.line = 0;
+	if (s->next_token.line) {
+		s->token = s->next_token;
+		s->next_token.line = 0;
 		return;
 	}
 
-	if (!token (scanner) && !*scanner->format)
+	if (!token (s) && !*s->fmt)
 		return;
 
-	cursor = scanner->format;
-	scanner->column++;
-	scanner->position++;
+	t = s->fmt;
+	s->column++;
+	s->pos++;
 
 	/* skip space and ignored chars */
-	while (*cursor == ' ' || *cursor == '\t' || *cursor == '\n' || *cursor == ',' || *cursor == ':') {
-		if (*cursor == '\n') {
-			scanner->line++;
-			scanner->column = 1;
+	while (*t == ' ' || *t == '\t' || *t == '\n' || *t == ',' || *t == ':') {
+		if (*t == '\n') {
+			s->line++;
+			s->column = 1;
 		} else
-			scanner->column++;
+			s->column++;
 
-		scanner->position++;
-		cursor++;
+		s->pos++;
+		t++;
 	}
 
-	scanner->token.token = *cursor;
-	scanner->token.line = scanner->line;
-	scanner->token.column = scanner->column;
-	scanner->token.position = scanner->position;
+	s->token.token = *t;
+	s->token.line = s->line;
+	s->token.column = s->column;
+	s->token.pos = s->pos;
 
-	if (*cursor)
-		cursor++;
-	scanner->format = cursor;
+	if (*t)
+		t++;
+	s->fmt = t;
 
 }
 
-static void prev_token (scanner_t *scanner) {
+static void prev_token (scanner_t *s) {
 
-	scanner->next_token = scanner->token;
-	scanner->token = scanner->prev_token;
+	s->next_token = s->token;
+	s->token = s->prev_token;
 
 }
 
 CERVER_PRINTF_FORMAT (4, 5) static void set_error (
-	scanner_t *scanner, const char *source, enum json_error_code code,
-	const char *format, ...
+	scanner_t *s, const char *source, enum json_error_code code,
+	const char *fmt, ...
 ) {
 
-	va_list arguments;
-	va_start (arguments, format);
+	va_list ap;
+	va_start (ap, fmt);
 
 	jsonp_error_vset (
-		scanner->error, scanner->token.line, scanner->token.column, scanner->token.position,
-		code, format, arguments
+		s->error, s->token.line, s->token.column, s->token.pos,
+		code, fmt, ap
 	);
 
-	jsonp_error_set_source (scanner->error, source);
+	jsonp_error_set_source (s->error, source);
 
-	va_end (arguments);
+	va_end (ap);
 }
 
-static json_t *pack (scanner_t *scanner, va_list *arguments);
+static json_t *pack (scanner_t *s, va_list *ap);
 
 /* ours will be set to 1 if jsonp_free() must be called for the result
    afterwards */
 static char *read_string (
-	scanner_t *scanner, va_list *arguments, const char *purpose, size_t *output_length,
+	scanner_t *s, va_list *ap, const char *purpose, size_t *out_len,
 	int *ours, int optional
 ) {
 
-	char following;
-	strbuffer_t string_buffer;
-	const char *string;
+	char t;
+	strbuffer_t strbuff;
+	const char *str;
 	size_t length;
 
-	next_token (scanner);
-	following = token (scanner);
-	prev_token (scanner);
+	next_token (s);
+	t = token (s);
+	prev_token (s);
 
 	*ours = 0;
-	if (following != '#' && following != '%' && following != '+') {
+	if (t != '#' && t != '%' && t != '+') {
 		/* Optimize the simple case */
-		string = va_arg (*arguments, const char *);
+		str = va_arg (*ap, const char *);
 
-		if (!string) {
+		if (!str) {
 			if (!optional) {
-				set_error (scanner, "<args>", json_error_null_value, "NULL %s", purpose);
-				scanner->has_error = 1;
+				set_error (s, "<args>", json_error_null_value, "NULL %s", purpose);
+				s->has_error = 1;
 			}
 			return NULL;
 		}
 
-		length = strlen (string);
+		length = strlen (str);
 
-		if (!utf8_check_string (string, length)) {
-			set_error (scanner, "<args>", json_error_invalid_utf8, "Invalid UTF-8 %s", purpose);
-			scanner->has_error = 1;
+		if (!utf8_check_string (str, length)) {
+			set_error (s, "<args>", json_error_invalid_utf8, "Invalid UTF-8 %s", purpose);
+			s->has_error = 1;
 			return NULL;
 		}
 
-		*output_length = length;
-		return (char *)string;
+		*out_len = length;
+		return (char *)str;
 	} else if (optional) {
-		set_error (scanner, "<format>", json_error_invalid_format,
-				  "Cannot use '%c' on optional strings", following);
-		scanner->has_error = 1;
+		set_error (s, "<format>", json_error_invalid_format,
+				  "Cannot use '%c' on optional strings", t);
+		s->has_error = 1;
 
 		return NULL;
 	}
 
-	if (strbuffer_init (&string_buffer)) {
-		set_error (scanner, "<internal>", json_error_out_of_memory, "Out of memory");
-		scanner->has_error = 1;
+	if (strbuffer_init (&strbuff)) {
+		set_error (s, "<internal>", json_error_out_of_memory, "Out of memory");
+		s->has_error = 1;
 	}
 
 	while (1) {
-		string = va_arg (*arguments, const char *);
-		if (!string) {
-			set_error (scanner, "<args>", json_error_null_value, "NULL %s", purpose);
-			scanner->has_error = 1;
+		str = va_arg (*ap, const char *);
+		if (!str) {
+			set_error (s, "<args>", json_error_null_value, "NULL %s", purpose);
+			s->has_error = 1;
 		}
 
-		next_token (scanner);
+		next_token (s);
 
-		if (token (scanner) == '#') {
-			length = va_arg (*arguments, int);
-		} else if (token (scanner) == '%') {
-			length = va_arg (*arguments, size_t);
+		if (token (s) == '#') {
+			length = va_arg (*ap, int);
+		} else if (token (s) == '%') {
+			length = va_arg (*ap, size_t);
 		} else {
-			prev_token (scanner);
-			length = scanner->has_error ? 0 : strlen (string);
+			prev_token (s);
+			length = s->has_error ? 0 : strlen (str);
 		}
 
-		if (!scanner->has_error && strbuffer_append_bytes (&string_buffer, string, length) == -1) {
-			set_error (scanner, "<internal>", json_error_out_of_memory, "Out of memory");
-			scanner->has_error = 1;
+		if (!s->has_error && strbuffer_append_bytes (&strbuff, str, length) == -1) {
+			set_error (s, "<internal>", json_error_out_of_memory, "Out of memory");
+			s->has_error = 1;
 		}
 
-		next_token (scanner);
-		if (token (scanner) != '+') {
-			prev_token (scanner);
+		next_token (s);
+		if (token (s) != '+') {
+			prev_token (s);
 			break;
 		}
 	}
 
-	if (scanner->has_error) {
-		strbuffer_close (&string_buffer);
+	if (s->has_error) {
+		strbuffer_close (&strbuff);
 		return NULL;
 	}
 
-	if (!utf8_check_string (string_buffer.value, string_buffer.length)) {
-		set_error (scanner, "<args>", json_error_invalid_utf8, "Invalid UTF-8 %s", purpose);
-		strbuffer_close (&string_buffer);
-		scanner->has_error = 1;
+	if (!utf8_check_string (strbuff.value, strbuff.length)) {
+		set_error (s, "<args>", json_error_invalid_utf8, "Invalid UTF-8 %s", purpose);
+		strbuffer_close (&strbuff);
+		s->has_error = 1;
 		return NULL;
 	}
 
-	*output_length = string_buffer.length;
+	*out_len = strbuff.length;
 	*ours = 1;
-	return strbuffer_steal_value (&string_buffer);
+	return strbuffer_steal_value (&strbuff);
 
 }
 
@@ -2612,21 +2612,21 @@ static char *read_string (
 #define PACK_OPTIONAL_VALUE				'*'
 
 // the token that follows the value, without moving the scanner
-static char pack_peek_next (scanner_t *scanner) {
+static char pack_peek_next (scanner_t *s) {
 
-	next_token (scanner);
-	const char next = token (scanner);
-	prev_token (scanner);
+	next_token (s);
+	const char next = token (s);
+	prev_token (s);
 
 	return next;
 
 }
 
 // a format that ends before its object or array, it can not be recovered from
-static bool pack_check_format_end (scanner_t *scanner) {
+static bool pack_check_format_end (scanner_t *s) {
 
-	if (!token (scanner)) {
-		set_error (scanner, "<format>", json_error_invalid_format, "Unexpected end of format string");
+	if (!token (s)) {
+		set_error (s, "<format>", json_error_invalid_format, "Unexpected end of format string");
 		return false;
 	}
 
@@ -2636,59 +2636,59 @@ static bool pack_check_format_end (scanner_t *scanner) {
 
 // a "key": value of the object, the errors of the arguments are kept in the scanner
 // returns false on an error of the format, that ends the object
-static bool pack_object_member (scanner_t *scanner, va_list *arguments, json_t *object) {
+static bool pack_object_member (scanner_t *s, va_list *ap, json_t *object) {
 
-	if (!pack_check_format_end (scanner)) return false;
+	if (!pack_check_format_end (s)) return false;
 
-	if (token (scanner) != 's') {
-		set_error (scanner, "<format>", json_error_invalid_format, "Expected format 's', got '%c'", token (scanner));
+	if (token (s) != 's') {
+		set_error (s, "<format>", json_error_invalid_format, "Expected format 's', got '%c'", token (s));
 		return false;
 	}
 
 	size_t length = 0;
 	int ours = 0;
-	char *key = read_string (scanner, arguments, "object key", &length, &ours, 0);
+	char *key = read_string (s, ap, "object key", &length, &ours, 0);
 
-	next_token (scanner);
+	next_token (s);
 
-	const char value_format = pack_peek_next (scanner);
+	const char value_format = pack_peek_next (s);
 
-	json_t *value = pack (scanner, arguments);
+	json_t *value = pack (s, ap);
 	if (!value) {
 		if (value_format != PACK_OPTIONAL_VALUE) {
-			set_error (scanner, "<args>", json_error_null_value, "NULL object value");
-			scanner->has_error = 1;
+			set_error (s, "<args>", json_error_null_value, "NULL object value");
+			s->has_error = 1;
 		}
 	}
 
-	else if (scanner->has_error) {
+	else if (s->has_error) {
 		json_decref (value);
 	}
 
 	else if (json_object_set_new_nocheck (object, key, value)) {
-		set_error (scanner, "<internal>", json_error_out_of_memory, "Unable to add key \"%s\"", key);
-		scanner->has_error = 1;
+		set_error (s, "<internal>", json_error_out_of_memory, "Unable to add key \"%s\"", key);
+		s->has_error = 1;
 	}
 
 	if (ours) jsonp_free (key);
 
-	next_token (scanner);
+	next_token (s);
 
 	return true;
 
 }
 
-static json_t *pack_object (scanner_t *scanner, va_list *arguments) {
+static json_t *pack_object (scanner_t *s, va_list *ap) {
 
 	json_t *object = json_object ();
-	next_token (scanner);
+	next_token (s);
 
 	bool packed = true;
-	while (packed && (token (scanner) != '}')) {
-		packed = pack_object_member (scanner, arguments, object);
+	while (packed && (token (s) != '}')) {
+		packed = pack_object_member (s, ap, object);
 	}
 
-	if (!packed || scanner->has_error) {
+	if (!packed || s->has_error) {
 		json_decref (object);
 		object = NULL;
 	}
@@ -2699,43 +2699,43 @@ static json_t *pack_object (scanner_t *scanner, va_list *arguments) {
 
 // a value of the array, the errors of the arguments are kept in the scanner
 // returns false on an error of the format, that ends the array
-static bool pack_array_element (scanner_t *scanner, va_list *arguments, json_t *array) {
+static bool pack_array_element (scanner_t *s, va_list *ap, json_t *array) {
 
-	if (!pack_check_format_end (scanner)) return false;
+	if (!pack_check_format_end (s)) return false;
 
-	const char value_format = pack_peek_next (scanner);
+	const char value_format = pack_peek_next (s);
 
-	json_t *value = pack (scanner, arguments);
+	json_t *value = pack (s, ap);
 	if (!value) {
-		if (value_format != PACK_OPTIONAL_VALUE) scanner->has_error = 1;
+		if (value_format != PACK_OPTIONAL_VALUE) s->has_error = 1;
 	}
 
-	else if (scanner->has_error) {
+	else if (s->has_error) {
 		json_decref (value);
 	}
 
 	else if (json_array_append_new (array, value)) {
-		set_error (scanner, "<internal>", json_error_out_of_memory, "Unable to append to array");
-		scanner->has_error = 1;
+		set_error (s, "<internal>", json_error_out_of_memory, "Unable to append to array");
+		s->has_error = 1;
 	}
 
-	next_token (scanner);
+	next_token (s);
 
 	return true;
 
 }
 
-static json_t *pack_array (scanner_t *scanner, va_list *arguments) {
+static json_t *pack_array (scanner_t *s, va_list *ap) {
 
 	json_t *array = json_array ();
-	next_token (scanner);
+	next_token (s);
 
 	bool packed = true;
-	while (packed && (token (scanner) != ']')) {
-		packed = pack_array_element (scanner, arguments, array);
+	while (packed && (token (s) != ']')) {
+		packed = pack_array_element (s, ap, array);
 	}
 
-	if (!packed || scanner->has_error) {
+	if (!packed || s->has_error) {
 		json_decref (array);
 		array = NULL;
 	}
@@ -2744,56 +2744,56 @@ static json_t *pack_array (scanner_t *scanner, va_list *arguments) {
 
 }
 
-static json_t *pack_string (scanner_t *scanner, va_list *arguments) {
+static json_t *pack_string (scanner_t *s, va_list *ap) {
 
-	char *string;
-	char modifier;
-	size_t length;
+	char *str;
+	char t;
+	size_t len;
 	int ours;
 	int optional;
 
-	next_token (scanner);
-	modifier = token (scanner);
-	optional = modifier == '?' || modifier == '*';
+	next_token (s);
+	t = token (s);
+	optional = t == '?' || t == '*';
 	if (!optional)
-		prev_token (scanner);
+		prev_token (s);
 
-	string = read_string (scanner, arguments, "string", &length, &ours, optional);
+	str = read_string (s, ap, "string", &len, &ours, optional);
 
-	if (!string)
-		return modifier == '?' && !scanner->has_error ? json_null () : NULL;
+	if (!str)
+		return t == '?' && !s->has_error ? json_null () : NULL;
 
-	if (scanner->has_error) {
-		/* It's impossible to reach this point if ours != 0, do not free string. */
+	if (s->has_error) {
+		/* It's impossible to reach this point if ours != 0, do not free str. */
 		return NULL;
 	}
 
 	if (ours)
-		return jsonp_stringn_nocheck_own (string, length);
+		return jsonp_stringn_nocheck_own (str, len);
 
-	return json_stringn_nocheck (string, length);
+	return json_stringn_nocheck (str, len);
 
 }
 
 static json_t *pack_object_inter (
-	scanner_t *scanner, va_list *arguments, int need_incref
+	scanner_t *s, va_list *ap, int need_incref
 ) {
 
 	json_t *json;
-	char next;
+	char ntoken;
 
-	next_token (scanner);
-	next = token (scanner);
+	next_token (s);
+	ntoken = token (s);
 
-	if (next != '?' && next != '*')
-		prev_token (scanner);
+	if (ntoken != '?' && ntoken != '*')
+		prev_token (s);
 
-	json = va_arg (*arguments, json_t *);
+	json = va_arg (*ap, json_t *);
 
 	if (json)
 		return need_incref ? json_incref (json) : json;
 
-	switch (next) {
+	switch (ntoken) {
 		case '?':
 			return json_null ();
 		case '*':
@@ -2802,33 +2802,33 @@ static json_t *pack_object_inter (
 			break;
 	}
 
-	set_error (scanner, "<args>", json_error_null_value, "NULL object");
-	scanner->has_error = 1;
+	set_error (s, "<args>", json_error_null_value, "NULL object");
+	s->has_error = 1;
 	return NULL;
 
 }
 
-static json_t *pack_integer (scanner_t *scanner, json_int_t value) {
+static json_t *pack_integer (scanner_t *s, json_int_t value) {
 
 	json_t *json = json_integer (value);
 
 	if (!json) {
-		set_error (scanner, "<internal>", json_error_out_of_memory, "Out of memory");
-		scanner->has_error = 1;
+		set_error (s, "<internal>", json_error_out_of_memory, "Out of memory");
+		s->has_error = 1;
 	}
 
 	return json;
 
 }
 
-static json_t *pack_real (scanner_t *scanner, double value) {
+static json_t *pack_real (scanner_t *s, double value) {
 
 	/* Allocate without setting value so we can identify OOM error. */
 	json_t *json = json_real (0.0);
 
 	if (!json) {
-		set_error (scanner, "<internal>", json_error_out_of_memory, "Out of memory");
-		scanner->has_error = 1;
+		set_error (s, "<internal>", json_error_out_of_memory, "Out of memory");
+		s->has_error = 1;
 
 		return NULL;
 	}
@@ -2836,9 +2836,9 @@ static json_t *pack_real (scanner_t *scanner, double value) {
 	if (json_real_set (json, value)) {
 		json_decref (json);
 
-		set_error (scanner, "<args>", json_error_numeric_overflow,
+		set_error (s, "<args>", json_error_numeric_overflow,
 				  "Invalid floating point value");
-		scanner->has_error = 1;
+		s->has_error = 1;
 
 		return NULL;
 	}
@@ -2847,49 +2847,49 @@ static json_t *pack_real (scanner_t *scanner, double value) {
 
 }
 
-static json_t *pack (scanner_t *scanner, va_list *arguments) {
+static json_t *pack (scanner_t *s, va_list *ap) {
 
-	switch (token (scanner)) {
+	switch (token (s)) {
 		case '{':
-			return pack_object (scanner, arguments);
+			return pack_object (s, ap);
 
 		case '[':
-			return pack_array (scanner, arguments);
+			return pack_array (s, ap);
 
 		case 's': /* string */
-			return pack_string (scanner, arguments);
+			return pack_string (s, ap);
 
 		case 'n': /* null */
 			return json_null ();
 
 		case 'b': /* boolean */
-			return va_arg (*arguments, int) ? json_true () : json_false ();
+			return va_arg (*ap, int) ? json_true () : json_false ();
 
 		case 'i': /* integer from int */
-			return pack_integer (scanner, va_arg (*arguments, int));
+			return pack_integer (s, va_arg (*ap, int));
 
 		case 'I': /* integer from json_int_t */
-			return pack_integer (scanner, va_arg (*arguments, json_int_t));
+			return pack_integer (s, va_arg (*ap, json_int_t));
 
 		case 'f': /* real */
-			return pack_real (scanner, va_arg (*arguments, double));
+			return pack_real (s, va_arg (*ap, double));
 
 		case 'O': /* a json_t object; increments refcount */
-			return pack_object_inter (scanner, arguments, 1);
+			return pack_object_inter (s, ap, 1);
 
 		case 'o': /* a json_t object; doesn't increment refcount */
-			return pack_object_inter (scanner, arguments, 0);
+			return pack_object_inter (s, ap, 0);
 
 		default:
-			set_error (scanner, "<format>", json_error_invalid_format,
-					  "Unexpected format character '%c'", token (scanner));
-			scanner->has_error = 1;
+			set_error (s, "<format>", json_error_invalid_format,
+					  "Unexpected format character '%c'", token (s));
+			s->has_error = 1;
 			return NULL;
 	}
 
 }
 
-static int unpack (scanner_t *scanner, json_t *root, va_list *arguments);
+static int unpack (scanner_t *s, json_t *root, va_list *ap);
 
 // how an object format ends: '!' every key must be unpacked, '*' some can be left
 #define UNPACK_STRICT_NONE				0
@@ -2915,13 +2915,13 @@ typedef struct UnpackObject {
 // the value of the key, NULL when the object is skipped or an optional key is missing
 // returns 0 on success, -1 if a key that is not optional is missing
 static int unpack_object_value (
-	scanner_t *scanner, json_t *root, const char *key, const bool optional, json_t **value
+	scanner_t *s, json_t *root, const char *key, const bool optional, json_t **value
 ) {
 
 	*value = root ? json_object_get (root, key) : NULL;
 
 	if (root && !*value && !optional) {
-		set_error (scanner, "<validation>", json_error_item_not_found, "Object item not found: %s", key);
+		set_error (s, "<validation>", json_error_item_not_found, "Object item not found: %s", key);
 		return -1;
 	}
 
@@ -2932,37 +2932,37 @@ static int unpack_object_value (
 // a "key": value of the format, the key is the next argument
 // returns 0 on success, -1 on error
 static int unpack_object_member (
-	scanner_t *scanner, json_t *root, va_list *arguments, UnpackObject *unpacked
+	scanner_t *s, json_t *root, va_list *ap, UnpackObject *unpacked
 ) {
 
-	if (token (scanner) != 's') {
-		set_error (scanner, "<format>", json_error_invalid_format, "Expected format 's', got '%c'", token (scanner));
+	if (token (s) != 's') {
+		set_error (s, "<format>", json_error_invalid_format, "Expected format 's', got '%c'", token (s));
 		return -1;
 	}
 
-	const char *key = va_arg (*arguments, const char *);
+	const char *key = va_arg (*ap, const char *);
 	if (!key) {
-		set_error (scanner, "<args>", json_error_null_value, "NULL object key");
+		set_error (s, "<args>", json_error_null_value, "NULL object key");
 		return -1;
 	}
 
-	next_token (scanner);
+	next_token (s);
 
 	bool optional = false;
-	if (token (scanner) == UNPACK_OPTIONAL_FORMAT) {
+	if (token (s) == UNPACK_OPTIONAL_FORMAT) {
 		optional = true;
 		unpacked->got_optional = true;
-		next_token (scanner);
+		next_token (s);
 	}
 
 	json_t *value = NULL;
-	if (unpack_object_value (scanner, root, key, optional, &value)) return -1;
+	if (unpack_object_value (s, root, key, optional, &value)) return -1;
 
-	if (unpack (scanner, value, arguments)) return -1;
+	if (unpack (s, value, ap)) return -1;
 
 	(void) hashtable_set (&unpacked->keys, key, json_null ());
 
-	next_token (scanner);
+	next_token (s);
 
 	return 0;
 
@@ -2971,34 +2971,34 @@ static int unpack_object_member (
 // the members of the format up to its '}'
 // returns 0 on success, -1 on error
 static int unpack_object_members (
-	scanner_t *scanner, json_t *root, va_list *arguments, UnpackObject *unpacked
+	scanner_t *s, json_t *root, va_list *ap, UnpackObject *unpacked
 ) {
 
-	next_token (scanner);
+	next_token (s);
 
-	while (token (scanner) != '}') {
+	while (token (s) != '}') {
 		if (unpacked->strict != UNPACK_STRICT_NONE) {
 			set_error (
-				scanner, "<format>", json_error_invalid_format,
+				s, "<format>", json_error_invalid_format,
 				"Expected '}' after '%c', got '%c'",
 				(unpacked->strict == UNPACK_STRICT_ALL) ? UNPACK_STRICT_ALL_FORMAT : UNPACK_STRICT_SOME_FORMAT,
-				token (scanner)
+				token (s)
 			);
 
 			return -1;
 		}
 
-		if (!token (scanner)) {
-			set_error (scanner, "<format>", json_error_invalid_format, "Unexpected end of format string");
+		if (!token (s)) {
+			set_error (s, "<format>", json_error_invalid_format, "Unexpected end of format string");
 			return -1;
 		}
 
-		if ((token (scanner) == UNPACK_STRICT_ALL_FORMAT) || (token (scanner) == UNPACK_STRICT_SOME_FORMAT)) {
-			unpacked->strict = (token (scanner) == UNPACK_STRICT_ALL_FORMAT) ? UNPACK_STRICT_ALL : UNPACK_STRICT_SOME;
-			next_token (scanner);
+		if ((token (s) == UNPACK_STRICT_ALL_FORMAT) || (token (s) == UNPACK_STRICT_SOME_FORMAT)) {
+			unpacked->strict = (token (s) == UNPACK_STRICT_ALL_FORMAT) ? UNPACK_STRICT_ALL : UNPACK_STRICT_SOME;
+			next_token (s);
 		}
 
-		else if (unpack_object_member (scanner, root, arguments, unpacked)) {
+		else if (unpack_object_member (s, root, ap, unpacked)) {
 			return -1;
 		}
 	}
@@ -3027,7 +3027,7 @@ static int unpack_object_left_key (strbuffer_t *left_keys, int keys_result, cons
 
 // with '!' or JSON_STRICT, every key of the object that is not optional must have been unpacked
 // returns 0 on success, -1 if keys were left
-static int unpack_object_check_left (scanner_t *scanner, json_t *root, UnpackObject *unpacked) {
+static int unpack_object_check_left (scanner_t *s, json_t *root, UnpackObject *unpacked) {
 
 	if (!unpacked->got_optional && (json_object_size (root) == unpacked->keys.size)) return 0;
 
@@ -3047,7 +3047,7 @@ static int unpack_object_check_left (scanner_t *scanner, json_t *root, UnpackObj
 	if (!left) return 0;
 
 	set_error (
-		scanner, "<validation>", json_error_end_of_input_expected,
+		s, "<validation>", json_error_end_of_input_expected,
 		"%li object item(s) left unpacked: %s", left,
 		keys_result ? "<unknown>" : strbuffer_value (&left_keys)
 	);
@@ -3058,28 +3058,28 @@ static int unpack_object_check_left (scanner_t *scanner, json_t *root, UnpackObj
 
 }
 
-static int unpack_object (scanner_t *scanner, json_t *root, va_list *arguments) {
+static int unpack_object (scanner_t *s, json_t *root, va_list *ap) {
 
 	UnpackObject unpacked = CERVER_ZERO_INITIALIZER;
 	unpacked.strict = UNPACK_STRICT_NONE;
 	unpacked.got_optional = false;
 
 	if (hashtable_init (&unpacked.keys)) {
-		set_error (scanner, "<internal>", json_error_out_of_memory, "Out of memory");
+		set_error (s, "<internal>", json_error_out_of_memory, "Out of memory");
 		return -1;
 	}
 
 	int retval = -1;
 
 	if (root && !json_is_object (root)) {
-		set_error (scanner, "<validation>", json_error_wrong_type, "Expected object, got %s", type_name (root));
+		set_error (s, "<validation>", json_error_wrong_type, "Expected object, got %s", type_name (root));
 	}
 
-	else if (!unpack_object_members (scanner, root, arguments, &unpacked)) {
-		if ((unpacked.strict == UNPACK_STRICT_NONE) && (scanner->flags & JSON_STRICT)) unpacked.strict = UNPACK_STRICT_ALL;
+	else if (!unpack_object_members (s, root, ap, &unpacked)) {
+		if ((unpacked.strict == UNPACK_STRICT_NONE) && (s->flags & JSON_STRICT)) unpacked.strict = UNPACK_STRICT_ALL;
 
 		retval = (root && (unpacked.strict == UNPACK_STRICT_ALL)) ?
-			unpack_object_check_left (scanner, root, &unpacked) : 0;
+			unpack_object_check_left (s, root, &unpacked) : 0;
 	}
 
 	hashtable_close (&unpacked.keys);
@@ -3088,42 +3088,42 @@ static int unpack_object (scanner_t *scanner, json_t *root, va_list *arguments) 
 
 }
 
-static int unpack_array (scanner_t *scanner, json_t *root, va_list *arguments) {
+static int unpack_array (scanner_t *s, json_t *root, va_list *ap) {
 	size_t i = 0;
 	int strict = 0;
 
 	if (root && !json_is_array (root)) {
-		set_error (scanner, "<validation>", json_error_wrong_type, "Expected array, got %s",
+		set_error (s, "<validation>", json_error_wrong_type, "Expected array, got %s",
 				  type_name (root));
 		return -1;
 	}
-	next_token (scanner);
+	next_token (s);
 
-	while (token (scanner) != ']') {
+	while (token (s) != ']') {
 		json_t *value;
 
 		if (strict != 0) {
-			set_error (scanner, "<format>", json_error_invalid_format,
+			set_error (s, "<format>", json_error_invalid_format,
 					  "Expected ']' after '%c', got '%c'", (strict == 1 ? '!' : '*'),
-					  token (scanner));
+					  token (s));
 			return -1;
 		}
 
-		if (!token (scanner)) {
-			set_error (scanner, "<format>", json_error_invalid_format,
+		if (!token (s)) {
+			set_error (s, "<format>", json_error_invalid_format,
 					  "Unexpected end of format string");
 			return -1;
 		}
 
-		if (token (scanner) == '!' || token (scanner) == '*') {
-			strict = (token (scanner) == '!' ? 1 : -1);
-			next_token (scanner);
+		if (token (s) == '!' || token (s) == '*') {
+			strict = (token (s) == '!' ? 1 : -1);
+			next_token (s);
 			continue;
 		}
 
-		if (!strchr (unpack_value_starters, token (scanner))) {
-			set_error (scanner, "<format>", json_error_invalid_format,
-					  "Unexpected format character '%c'", token (scanner));
+		if (!strchr (unpack_value_starters, token (s))) {
+			set_error (s, "<format>", json_error_invalid_format,
+					  "Unexpected format character '%c'", token (s));
 			return -1;
 		}
 
@@ -3133,94 +3133,94 @@ static int unpack_array (scanner_t *scanner, json_t *root, va_list *arguments) {
 		} else {
 			value = json_array_get (root, i);
 			if (!value) {
-				set_error (scanner, "<validation>", json_error_index_out_of_range,
+				set_error (s, "<validation>", json_error_index_out_of_range,
 						  "Array index %lu out of range", (unsigned long)i);
 				return -1;
 			}
 		}
 
-		if (unpack (scanner, value, arguments))
+		if (unpack (s, value, ap))
 			return -1;
 
-		next_token (scanner);
+		next_token (s);
 		i++;
 	}
 
-	if (strict == 0 && (scanner->flags & JSON_STRICT))
+	if (strict == 0 && (s->flags & JSON_STRICT))
 		strict = 1;
 
 	if (root && strict == 1 && i != json_array_size (root)) {
-		long difference = (long)json_array_size (root) - (long)i;
-		set_error (scanner, "<validation>", json_error_end_of_input_expected,
-				  "%li array item(s) left unpacked", difference);
+		long diff = (long)json_array_size (root) - (long)i;
+		set_error (s, "<validation>", json_error_end_of_input_expected,
+				  "%li array item(s) left unpacked", diff);
 		return -1;
 	}
 
 	return 0;
 }
 
-static int unpack (scanner_t *scanner, json_t *root, va_list *arguments) {
+static int unpack (scanner_t *s, json_t *root, va_list *ap) {
 
-	switch (token (scanner)) {
+	switch (token (s)) {
 		case '{':
-			return unpack_object (scanner, root, arguments);
+			return unpack_object (s, root, ap);
 
 		case '[':
-			return unpack_array (scanner, root, arguments);
+			return unpack_array (s, root, ap);
 
 		case 's':
 			if (root && !json_is_string (root)) {
-				set_error (scanner, "<validation>", json_error_wrong_type,
+				set_error (s, "<validation>", json_error_wrong_type,
 						  "Expected string, got %s", type_name (root));
 				return -1;
 			}
 
-			if (!(scanner->flags & JSON_VALIDATE_ONLY)) {
-				const char **string_target;
-				size_t *length_target = NULL;
+			if (!(s->flags & JSON_VALIDATE_ONLY)) {
+				const char **str_target;
+				size_t *len_target = NULL;
 
-				string_target = va_arg (*arguments, const char **);
-				if (!string_target) {
-					set_error (scanner, "<args>", json_error_null_value, "NULL string argument");
+				str_target = va_arg (*ap, const char **);
+				if (!str_target) {
+					set_error (s, "<args>", json_error_null_value, "NULL string argument");
 					return -1;
 				}
 
-				next_token (scanner);
+				next_token (s);
 
-				if (token (scanner) == '%') {
-					length_target = va_arg (*arguments, size_t *);
-					if (!length_target) {
-						set_error (scanner, "<args>", json_error_null_value,
+				if (token (s) == '%') {
+					len_target = va_arg (*ap, size_t *);
+					if (!len_target) {
+						set_error (s, "<args>", json_error_null_value,
 								  "NULL string length argument");
 						return -1;
 					}
 				} else
-					prev_token (scanner);
+					prev_token (s);
 
 				if (root) {
-					*string_target = json_string_value (root);
-					if (length_target)
-						*length_target = json_string_length (root);
+					*str_target = json_string_value (root);
+					if (len_target)
+						*len_target = json_string_length (root);
 				}
 			}
 			return 0;
 
 		case 'i':
 			if (root && !json_is_integer (root)) {
-				set_error (scanner, "<validation>", json_error_wrong_type,
+				set_error (s, "<validation>", json_error_wrong_type,
 						  "Expected integer, got %s", type_name (root));
 				return -1;
 			}
 
 			// an integer that does not fit in an int is an error, it was cut before
 			if (root && ((json_integer_value (root) > INT_MAX) || (json_integer_value (root) < INT_MIN))) {
-				set_error (scanner, "<validation>", json_error_numeric_overflow,
+				set_error (s, "<validation>", json_error_numeric_overflow,
 						  "Integer %" JSON_INTEGER_FORMAT " does not fit in an int", json_integer_value (root));
 				return -1;
 			}
 
-			if (!(scanner->flags & JSON_VALIDATE_ONLY)) {
-				int *target = va_arg (*arguments, int *);
+			if (!(s->flags & JSON_VALIDATE_ONLY)) {
+				int *target = va_arg (*ap, int *);
 				if (root)
 					*target = (int)json_integer_value (root);
 			}
@@ -3229,13 +3229,13 @@ static int unpack (scanner_t *scanner, json_t *root, va_list *arguments) {
 
 		case 'I':
 			if (root && !json_is_integer (root)) {
-				set_error (scanner, "<validation>", json_error_wrong_type,
+				set_error (s, "<validation>", json_error_wrong_type,
 						  "Expected integer, got %s", type_name (root));
 				return -1;
 			}
 
-			if (!(scanner->flags & JSON_VALIDATE_ONLY)) {
-				json_int_t *target = va_arg (*arguments, json_int_t *);
+			if (!(s->flags & JSON_VALIDATE_ONLY)) {
+				json_int_t *target = va_arg (*ap, json_int_t *);
 				if (root)
 					*target = json_integer_value (root);
 			}
@@ -3244,13 +3244,13 @@ static int unpack (scanner_t *scanner, json_t *root, va_list *arguments) {
 
 		case 'b':
 			if (root && !json_is_boolean (root)) {
-				set_error (scanner, "<validation>", json_error_wrong_type,
+				set_error (s, "<validation>", json_error_wrong_type,
 						  "Expected true or false, got %s", type_name (root));
 				return -1;
 			}
 
-			if (!(scanner->flags & JSON_VALIDATE_ONLY)) {
-				int *target = va_arg (*arguments, int *);
+			if (!(s->flags & JSON_VALIDATE_ONLY)) {
+				int *target = va_arg (*ap, int *);
 				if (root)
 					*target = json_is_true (root);
 			}
@@ -3259,13 +3259,13 @@ static int unpack (scanner_t *scanner, json_t *root, va_list *arguments) {
 
 		case 'f':
 			if (root && !json_is_real (root)) {
-				set_error (scanner, "<validation>", json_error_wrong_type,
+				set_error (s, "<validation>", json_error_wrong_type,
 						  "Expected real, got %s", type_name (root));
 				return -1;
 			}
 
-			if (!(scanner->flags & JSON_VALIDATE_ONLY)) {
-				double *target = va_arg (*arguments, double *);
+			if (!(s->flags & JSON_VALIDATE_ONLY)) {
+				double *target = va_arg (*ap, double *);
 				if (root)
 					*target = json_real_value (root);
 			}
@@ -3274,13 +3274,13 @@ static int unpack (scanner_t *scanner, json_t *root, va_list *arguments) {
 
 		case 'F':
 			if (root && !json_is_number (root)) {
-				set_error (scanner, "<validation>", json_error_wrong_type,
+				set_error (s, "<validation>", json_error_wrong_type,
 						  "Expected real or integer, got %s", type_name (root));
 				return -1;
 			}
 
-			if (!(scanner->flags & JSON_VALIDATE_ONLY)) {
-				double *target = va_arg (*arguments, double *);
+			if (!(s->flags & JSON_VALIDATE_ONLY)) {
+				double *target = va_arg (*ap, double *);
 				if (root)
 					*target = json_number_value (root);
 			}
@@ -3288,13 +3288,13 @@ static int unpack (scanner_t *scanner, json_t *root, va_list *arguments) {
 			return 0;
 
 		case 'O':
-			if (root && !(scanner->flags & JSON_VALIDATE_ONLY))
+			if (root && !(s->flags & JSON_VALIDATE_ONLY))
 				json_incref (root);
 			/* Fall through */
 
 		case 'o':
-			if (!(scanner->flags & JSON_VALIDATE_ONLY)) {
-				json_t **target = va_arg (*arguments, json_t **);
+			if (!(s->flags & JSON_VALIDATE_ONLY)) {
+				json_t **target = va_arg (*ap, json_t **);
 				if (root)
 					*target = root;
 			}
@@ -3304,29 +3304,29 @@ static int unpack (scanner_t *scanner, json_t *root, va_list *arguments) {
 		case 'n':
 			/* Never assign, just validate */
 			if (root && !json_is_null (root)) {
-				set_error (scanner, "<validation>", json_error_wrong_type,
+				set_error (s, "<validation>", json_error_wrong_type,
 						  "Expected null, got %s", type_name (root));
 				return -1;
 			}
 			return 0;
 
 		default:
-			set_error (scanner, "<format>", json_error_invalid_format,
-					  "Unexpected format character '%c'", token (scanner));
+			set_error (s, "<format>", json_error_invalid_format,
+					  "Unexpected format character '%c'", token (s));
 			return -1;
 	}
 }
 
 json_t *json_vpack_ex (
 	json_error_t *error, size_t flags,
-	const char *format, va_list arguments
+	const char *fmt, va_list ap
 ) {
 
-	scanner_t scanner = CERVER_ZERO_INITIALIZER;
-	va_list arguments_copy;
+	scanner_t s = CERVER_ZERO_INITIALIZER;
+	va_list ap_copy;
 	json_t *value = NULL;
 
-	if (!format || !*format) {
+	if (!fmt || !*fmt) {
 		jsonp_error_init (error, "<format>");
 		jsonp_error_set (error, -1, -1, 0, json_error_invalid_argument,
 						"NULL or empty format string");
@@ -3334,21 +3334,21 @@ json_t *json_vpack_ex (
 	}
 	jsonp_error_init (error, NULL);
 
-	scanner_init (&scanner, error, flags, format);
-	next_token (&scanner);
+	scanner_init (&s, error, flags, fmt);
+	next_token (&s);
 
-	va_copy (arguments_copy, arguments);
-	value = pack (&scanner, &arguments_copy);
-	va_end (arguments_copy);
+	va_copy (ap_copy, ap);
+	value = pack (&s, &ap_copy);
+	va_end (ap_copy);
 
-	/* This will cover all situations where scanner.has_error is true */
+	/* This will cover all situations where s.has_error is true */
 	if (!value)
 		return NULL;
 
-	next_token (&scanner);
-	if (token (&scanner)) {
+	next_token (&s);
+	if (token (&s)) {
 		json_decref (value);
-		set_error (&scanner, "<format>", json_error_invalid_format,
+		set_error (&s, "<format>", json_error_invalid_format,
 				  "Garbage after format string");
 		return NULL;
 	}
@@ -3359,26 +3359,26 @@ json_t *json_vpack_ex (
 
 json_t *json_pack_ex (
 	json_error_t *error, size_t flags,
-	const char *format, ...
+	const char *fmt, ...
 ) {
 
-	va_list arguments;
+	va_list ap;
 
-	va_start (arguments, format);
-	json_t * value = json_vpack_ex (error, flags, format, arguments);
-	va_end (arguments);
+	va_start (ap, fmt);
+	json_t * value = json_vpack_ex (error, flags, fmt, ap);
+	va_end (ap);
 
 	return value;
 
 }
 
-json_t *json_pack (const char *format, ...) {
+json_t *json_pack (const char *fmt, ...) {
 
-	va_list arguments;
+	va_list ap;
 
-	va_start (arguments, format);
-	json_t *value = json_vpack_ex (NULL, 0, format, arguments);
-	va_end (arguments);
+	va_start (ap, fmt);
+	json_t *value = json_vpack_ex (NULL, 0, fmt, ap);
+	va_end (ap);
 
 	return value;
 
@@ -3386,11 +3386,11 @@ json_t *json_pack (const char *format, ...) {
 
 int json_vunpack_ex (
 	json_t *root, json_error_t *error, size_t flags,
-	const char *format, va_list arguments
+	const char *fmt, va_list ap
 ) {
 
-	scanner_t scanner = CERVER_ZERO_INITIALIZER;
-	va_list arguments_copy;
+	scanner_t s = CERVER_ZERO_INITIALIZER;
+	va_list ap_copy;
 
 	if (!root) {
 		jsonp_error_init (error, "<root>");
@@ -3398,7 +3398,7 @@ int json_vunpack_ex (
 		return -1;
 	}
 
-	if (!format || !*format) {
+	if (!fmt || !*fmt) {
 		jsonp_error_init (error, "<format>");
 		jsonp_error_set (error, -1, -1, 0, json_error_invalid_argument,
 						"NULL or empty format string");
@@ -3406,19 +3406,19 @@ int json_vunpack_ex (
 	}
 	jsonp_error_init (error, NULL);
 
-	scanner_init (&scanner, error, flags, format);
-	next_token (&scanner);
+	scanner_init (&s, error, flags, fmt);
+	next_token (&s);
 
-	va_copy (arguments_copy, arguments);
-	if (unpack (&scanner, root, &arguments_copy)) {
-		va_end (arguments_copy);
+	va_copy (ap_copy, ap);
+	if (unpack (&s, root, &ap_copy)) {
+		va_end (ap_copy);
 		return -1;
 	}
-	va_end (arguments_copy);
+	va_end (ap_copy);
 
-	next_token (&scanner);
-	if (token (&scanner)) {
-		set_error (&scanner, "<format>", json_error_invalid_format,
+	next_token (&s);
+	if (token (&s)) {
+		set_error (&s, "<format>", json_error_invalid_format,
 				  "Garbage after format string");
 		return -1;
 	}
@@ -3429,27 +3429,27 @@ int json_vunpack_ex (
 
 int json_unpack_ex (
 	json_t *root, json_error_t *error, size_t flags,
-	const char *format, ...
+	const char *fmt, ...
 ) {
 
-	va_list arguments;
+	va_list ap;
 
-	va_start (arguments, format);
-	int result = json_vunpack_ex (root, error, flags, format, arguments);
-	va_end (arguments);
+	va_start (ap, fmt);
+	int ret = json_vunpack_ex (root, error, flags, fmt, ap);
+	va_end (ap);
 
-	return result;
+	return ret;
 }
 
-int json_unpack (json_t *root, const char *format, ...) {
+int json_unpack (json_t *root, const char *fmt, ...) {
 
-	va_list arguments;
+	va_list ap;
 
-	va_start (arguments, format);
-	int result = json_vunpack_ex (root, NULL, 0, format, arguments);
-	va_end (arguments);
+	va_start (ap, fmt);
+	int ret = json_vunpack_ex (root, NULL, 0, fmt, ap);
+	va_end (ap);
 
-	return result;
+	return ret;
 }
 
 #pragma endregion

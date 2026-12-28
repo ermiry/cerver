@@ -23,17 +23,20 @@
 #include <cerver/http/core/limiter.h>
 #include <cerver/http/core/limits.h>
 #include <cerver/http/core/metrics.h>
+#include <cerver/http/core/pool.h>
+#include <cerver/http/core/uploads.h>
 #include <cerver/http/core/public.h>
 #include <cerver/http/core/routes.h>
 #include <cerver/http/core/settings.h>
 #include <cerver/http/core/stats.h>
-#include <cerver/http/core/uploads.h>
 #include <cerver/http/headers/header.h>
 #include <cerver/http/requests/request.h>
 #include <cerver/http/responses/response.h>
 #include <cerver/http/routes/route.h>
 #include <cerver/http/routes/tree.h>
 #include <cerver/http/security/proxy.h>
+#include <cerver/http/websockets/settings.h>
+#include <cerver/http/websockets/websocket.h>
 
 #include "cerver/http/core/internal.h"
 
@@ -73,6 +76,8 @@
 	"--limit\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.txt\"\r\n\r\nfile\r\n--limit--\r\n"
 
 static unsigned int limiter_test_port = LIMITER_TEST_PORT_BASE;
+
+static CerverHandlerType limiter_handler_type = CERVER_HANDLER_TYPE_THREADS;
 
 static size_t limiter_authentications = 0;
 
@@ -330,6 +335,15 @@ static void limiter_test_sleep (void) {
 
 }
 
+static void limiter_test_wait_count (const size_t *count, const size_t expected) {
+
+	unsigned int retries = 0;
+	while ((__atomic_load_n (count, __ATOMIC_SEQ_CST) < expected) && (retries++ < (1 << 12))) limiter_test_sleep ();
+
+	test_check (__atomic_load_n (count, __ATOMIC_SEQ_CST) >= expected, "the count did not change");
+
+}
+
 static void limiter_gate_wait_for (const unsigned int expected) {
 
 	unsigned int waiting = 0;
@@ -384,6 +398,33 @@ static unsigned int limiter_test_authentication (const HttpReceive *http_receive
 
 }
 
+static size_t limiter_test_key (
+	const HttpReceive *http_receive, const HttpRequest *request, char *key
+) {
+
+	(void) http_receive;
+
+	const String *authorization = http_request_get_header (request, HTTP_HEADER_AUTHORIZATION);
+
+	size_t length = 0;
+	if (authorization) {
+		length = (authorization->len < HTTP_LIMITER_KEY_SIZE) ? authorization->len : HTTP_LIMITER_KEY_SIZE;
+		(void) memcpy (key, authorization->str, length);
+	}
+
+	return length;
+
+}
+
+typedef struct LimiterTest {
+
+	Cerver *cerver;
+	HttpCerver *http_cerver;
+	u16 port;
+	pthread_t thread;
+
+} LimiterTest;
+
 // the client leaves before its request is rejected
 static unsigned int limiter_test_authentication_gone (const HttpReceive *http_receive, const HttpRequest *request) {
 
@@ -419,33 +460,6 @@ static unsigned int limiter_test_authentication_answers (const HttpReceive *http
 	return 1;
 
 }
-
-static size_t limiter_test_key (
-	const HttpReceive *http_receive, const HttpRequest *request, char *key
-) {
-
-	(void) http_receive;
-
-	const String *authorization = http_request_get_header (request, HTTP_HEADER_AUTHORIZATION);
-
-	size_t length = 0;
-	if (authorization) {
-		length = (authorization->len < HTTP_LIMITER_KEY_SIZE) ? authorization->len : HTTP_LIMITER_KEY_SIZE;
-		(void) memcpy (key, authorization->str, length);
-	}
-
-	return length;
-
-}
-
-typedef struct LimiterTest {
-
-	Cerver *cerver;
-	HttpCerver *http_cerver;
-	u16 port;
-	pthread_t thread;
-
-} LimiterTest;
 
 static unsigned int limiter_places_inside = 0;
 
@@ -486,9 +500,7 @@ static void test_limiter_places (void) {
 	pthread_t threads[LIMITER_TEST_THREADS];
 	LimiterTestTaker takers[LIMITER_TEST_THREADS];
 	for (unsigned int idx = 0; idx < LIMITER_TEST_THREADS; idx++) {
-		takers[idx].limiter = limiter;
-		takers[idx].n_taken = 0;
-		takers[idx].n_over = 0;
+		takers[idx] = (LimiterTestTaker) { .limiter = limiter, .n_taken = 0, .n_over = 0 };
 		test_check_int_eq (pthread_create (&threads[idx], NULL, limiter_test_places_thread, &takers[idx]), 0, NULL);
 	}
 
@@ -526,9 +538,12 @@ static void limiter_test_create (LimiterTest *test, const u16 threads) {
 	test->port = (u16) limiter_test_port;
 	test->http_cerver = limiter_test_http_cerver_create (&test->cerver);
 
-	cerver_set_handler_type (test->cerver, CERVER_HANDLER_TYPE_THREADS);
+	cerver_set_handler_type (test->cerver, limiter_handler_type);
 	cerver_set_reusable_address_flags (test->cerver, true);
 	cerver_set_thpool_n_threads (test->cerver, threads);
+
+	// the clients read until the end of their connection
+	http_cerver_set_keep_alive (test->http_cerver, false);
 
 	// the tests choose the address of each client
 	http_cerver_set_trusted_proxies (test->http_cerver, HTTP_TRUSTED_PROXIES_ALL);
@@ -641,15 +656,6 @@ static void limiter_test_expect (
 
 }
 
-static void limiter_test_wait_count (const size_t *count, const size_t expected) {
-
-	unsigned int retries = 0;
-	while ((__atomic_load_n (count, __ATOMIC_SEQ_CST) < expected) && (retries++ < (1 << 12))) limiter_test_sleep ();
-
-	test_check (__atomic_load_n (count, __ATOMIC_SEQ_CST) >= expected, "the count did not change");
-
-}
-
 static void limiter_test_wait_empty (const HttpLimiter *limiter) {
 
 	unsigned int retries = 0;
@@ -747,7 +753,7 @@ static void test_limiter_groups (void) {
 	limiter_test_expect (&test, "GET /api/private", "10.0.0.3", NULL, 401);
 	limiter_test_expect (&test, "GET /api/private", "10.0.0.3", NULL, 401);
 	limiter_test_expect (&test, "GET /api/private", "10.0.0.3", "Authorization: secret\r\n", 429);
-	test_check_unsigned_eq (__atomic_load_n (&limiter_authentications, __ATOMIC_SEQ_CST), 2, NULL);
+	test_check_unsigned_eq ((unsigned int) __atomic_load_n (&limiter_authentications, __ATOMIC_SEQ_CST), 2, NULL);
 
 	// an endpoint without the limiter of its group only has the one of the cerver
 	for (unsigned int idx = 0; idx < 6; idx++) limiter_test_expect (&test, "GET /api/free", "10.0.0.4", NULL, 200);
@@ -831,6 +837,35 @@ static void test_limiter_routes (void) {
 	for (unsigned int idx = 0; idx < 8; idx++) {
 		limiter_test_expect (&test, "GET /main/cerver/metrics", "10.0.0.1", NULL, 200);
 	}
+
+	limiter_test_stop (&test);
+
+}
+
+static void test_limiter_too_large (void) {
+
+	LimiterTest test;
+	limiter_test_create (&test, 2);
+
+	HttpLimiter *rate = http_cerver_limiter_create (test.http_cerver, "rate");
+	http_limiter_set_rate (rate, 1, LIMITER_TEST_HOUR, 1);
+	http_cerver_set_limiter (test.http_cerver, rate);
+
+	HttpGroup *api = http_cerver_group_create (test.http_cerver, "api");
+	test_check_ptr (http_group_get (api, "ok", limiter_test_ok_handler));
+	HttpEndpoint *small = http_group_post (api, "small", limiter_test_ok_handler);
+	http_endpoint_set_max_body_size (small, 8);
+
+	limiter_test_start (&test);
+
+	// a request that is rejected by its headers does not count for the rate
+	for (unsigned int idx = 0; idx < 2; idx++) {
+		limiter_test_expect (&test, "POST /api/small", "10.0.0.1", "Content-Length: 9\r\n\r\n123456789", 413);
+	}
+
+	limiter_test_expect (&test, "GET /api/ok", "10.0.0.1", NULL, 200);
+	limiter_test_expect (&test, "GET /api/ok", "10.0.0.1", NULL, 429);
+	limiter_test_expect (&test, "POST /api/small", "10.0.0.1", "Content-Length: 9\r\n\r\n123456789", 413);
 
 	limiter_test_stop (&test);
 
@@ -967,6 +1002,86 @@ static void test_limiter_concurrent (void) {
 
 }
 
+static void limiter_test_on_message (
+	HttpWebSocket *web_socket, HttpWebSocketOpcode type, const void *data, size_t size
+) {
+
+	(void) web_socket;
+	(void) type;
+	(void) data;
+	(void) size;
+
+}
+
+static const HttpWebSocketHandlers limiter_test_socket_handlers = {
+	NULL, NULL, limiter_test_on_message, NULL, NULL, NULL, NULL, NULL, NULL
+};
+
+// a WebSocket gives back the place of its upgrade, it does not keep it while it is open
+static void test_limiter_web_socket (void) {
+
+	LimiterTest test;
+	limiter_test_create (&test, 2);
+
+	HttpLimiter *sockets = http_cerver_limiter_create (test.http_cerver, "sockets");
+	http_limiter_set_max_concurrent (sockets, 1);
+
+	HttpGroup *live = http_cerver_group_create (test.http_cerver, "live");
+	http_group_set_limiter (live, sockets);
+	test_check_ptr (http_group_web_socket_add (live, "socket", &limiter_test_socket_handlers));
+	test_check_ptr (http_group_get (live, "ok", limiter_test_ok_handler));
+
+	limiter_test_start (&test);
+
+	static const char *upgrade = {
+		"Upgrade: websocket\r\nConnection: Upgrade\r\n"
+		"Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n"
+	};
+
+	const int fd = limiter_test_send (&test, "GET /live/socket", "10.0.0.1", upgrade);
+
+	char response[LIMITER_TEST_RESPONSE_SIZE] = { 0 };
+	test_check (recv (fd, response, LIMITER_TEST_RESPONSE_SIZE - 1, 0) > 0, "the upgrade was not answered");
+	limiter_test_check_status (response, "GET /live/socket", 101);
+
+	limiter_test_wait_empty (sockets);
+	limiter_test_expect (&test, "GET /live/ok", "10.0.0.2", NULL, 200);
+	limiter_test_wait_empty (sockets);
+
+	// it is still open
+	char byte = 0;
+	test_check_int_eq ((int) recv (fd, &byte, sizeof (byte), MSG_DONTWAIT), -1, NULL);
+	test_check ((errno == EAGAIN) || (errno == EWOULDBLOCK), "the WebSocket ended");
+
+	// and an upgrade takes a place like any other request
+	test_check_unsigned_eq (CERVER_STATS_GET (sockets->n_saturated), 0, NULL);
+	__atomic_store_n (&sockets->n_concurrent, 1, __ATOMIC_SEQ_CST);
+	limiter_test_expect (&test, "GET /live/socket", "10.0.0.2", upgrade, 503);
+	test_check_unsigned_eq (CERVER_STATS_GET (sockets->n_saturated), 1, NULL);
+	__atomic_store_n (&sockets->n_concurrent, 0, __ATOMIC_SEQ_CST);
+
+	(void) close (fd);
+
+	limiter_test_stop (&test);
+
+}
+
+static void limiter_test_kept_get (const int fd, const char *path) {
+
+	char request[LIMITER_TEST_REQUEST_SIZE] = { 0 };
+	const int length = snprintf (
+		request, LIMITER_TEST_REQUEST_SIZE, "GET %s HTTP/1.1\r\nHost: localhost\r\nX-Forwarded-For: 10.0.0.1\r\n\r\n", path
+	);
+
+	test_check (send (fd, request, (size_t) length, MSG_NOSIGNAL) == (ssize_t) length, "send () failed");
+
+	char response[LIMITER_TEST_RESPONSE_SIZE] = { 0 };
+	const ssize_t received = recv (fd, response, LIMITER_TEST_RESPONSE_SIZE - 1, 0);
+	test_check (received > 0, "a connection that is kept has no response");
+	limiter_test_check_status (response, path, 200);
+
+}
+
 // the files of an upload without a place are removed, also when its client left before the response
 static void test_limiter_uploads (void) {
 
@@ -1041,6 +1156,67 @@ static void test_limiter_uploads (void) {
 
 }
 
+// a connection that waits for its next request has no place, and each of its requests takes one
+static void test_limiter_keep_alive (void) {
+
+	LimiterTest test;
+	limiter_test_create (&test, LIMITER_TEST_WORKERS);
+	http_cerver_set_keep_alive (test.http_cerver, true);
+
+	HttpLimiter *places = http_cerver_limiter_create (test.http_cerver, "places");
+	http_limiter_set_max_concurrent (places, 1);
+	http_cerver_set_limiter (test.http_cerver, places);
+
+	HttpGroup *api = http_cerver_group_create (test.http_cerver, "api");
+	test_check_ptr (http_group_get (api, "one", limiter_test_ok_handler));
+
+	limiter_test_start (&test);
+
+	// a connection is not kept while another one waits for a thread, so the second one connects after a response
+	const int kept = limiter_test_connect (test.port);
+	limiter_test_kept_get (kept, "/api/one");
+	limiter_test_wait_empty (places);
+
+	const int other = limiter_test_connect (test.port);
+	for (unsigned int idx = 0; idx < LIMITER_TEST_WORKERS; idx++) {
+		limiter_test_kept_get (other, "/api/one");
+		limiter_test_wait_empty (places);
+		limiter_test_kept_get (kept, "/api/one");
+		limiter_test_wait_empty (places);
+	}
+
+	(void) close (kept);
+	(void) close (other);
+
+	limiter_test_stop (&test);
+
+}
+
+// the checks of the health and the ready routes are never limited
+static void test_limiter_health_routes (void) {
+
+	LimiterTest test;
+	limiter_test_create (&test, 2);
+	http_cerver_set_health_route (test.http_cerver, "/health");
+	http_cerver_set_ready_route (test.http_cerver, "/ready");
+	http_cerver_set_limiter (test.http_cerver, limiter_test_hour_limiter (test.http_cerver, "all", 1));
+
+	limiter_test_start (&test);
+
+	limiter_test_expect (&test, "GET /missing", "10.0.0.1", NULL, 404);
+	limiter_test_expect (&test, "GET /missing", "10.0.0.1", NULL, 429);
+
+	for (unsigned int idx = 0; idx < 4; idx++) {
+		limiter_test_expect (&test, "GET /health", "10.0.0.1", NULL, 200);
+		limiter_test_expect (&test, "GET /ready", "10.0.0.1", NULL, 200);
+	}
+
+	limiter_test_stop (&test);
+
+}
+
+#pragma endregion
+
 // the response of an authentication handler is complete, and its client does not keep the thread
 static void test_limiter_authentication_answers (void) {
 
@@ -1086,7 +1262,33 @@ static void test_limiter_authentication_answers (void) {
 
 }
 
-#pragma endregion
+static void limiter_tests_model (const CerverHandlerType handler_type) {
+
+	(void) printf ("\t%s\n", cerver_handler_type_to_string (handler_type));
+
+	limiter_handler_type = handler_type;
+	limiter_authentications = 0;
+
+	(void) alarm (LIMITER_TEST_ALARM);
+
+	test_run (test_limiter_groups);
+	test_run (test_limiter_routes);
+	test_run (test_limiter_too_large);
+	test_run (test_limiter_rejected_wait);
+
+	test_run (test_limiter_concurrent);
+	test_run (test_limiter_web_socket);
+	test_run (test_limiter_keep_alive);
+	test_run (test_limiter_uploads);
+	test_run (test_limiter_authentication_answers);
+
+	if (handler_type == CERVER_HANDLER_TYPE_EVENTS) test_run (test_limiter_health_routes);
+
+	(void) alarm (0);
+
+	limiter_handler_type = CERVER_HANDLER_TYPE_THREADS;
+
+}
 
 void http_tests_limiter (void) {
 
@@ -1101,15 +1303,10 @@ void http_tests_limiter (void) {
 	test_run (test_limiter_threads);
 	test_run (test_limiter_places);
 
-	test_run (test_limiter_groups);
-	test_run (test_limiter_routes);
-	test_run (test_limiter_rejected_wait);
-
-	test_run (test_limiter_concurrent);
-	test_run (test_limiter_uploads);
-	test_run (test_limiter_authentication_answers);
-
 	(void) alarm (0);
+
+	limiter_tests_model (CERVER_HANDLER_TYPE_THREADS);
+	limiter_tests_model (CERVER_HANDLER_TYPE_EVENTS);
 
 	(void) printf ("Done!\n");
 

@@ -1,6 +1,7 @@
 #include <ctype.h>
 #include <stdarg.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include <pthread.h>
@@ -9,8 +10,10 @@
 #include "cerver/types/types.h"
 
 #include "cerver/http/headers/buffer.h"
-#include "cerver/http/headers/header.h"
+#include "cerver/http/headers/fields.h"
 #include "cerver/http/headers/internal.h"
+
+#pragma region buffer
 
 static const char http_headers_name_separator = ':';
 
@@ -81,3 +84,5 @@ bool http_headers_buffer_find (
 	return found;
 
 }
+
+#pragma endregion

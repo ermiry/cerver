@@ -135,8 +135,12 @@ static bool connection_insert_to_client (Client *client, Connection *connection)
 		(void) pthread_mutex_lock (client->connections->mutex);
 
 		if (!client->ended) {
+			// restored when the client does not take it
+			Client *previous = connection->client;
 			connection->client = client;
+
 			inserted = !dlist_insert_at_end (client->connections, connection);
+			if (!inserted) connection->client = previous;
 		}
 
 		(void) pthread_mutex_unlock (client->connections->mutex);

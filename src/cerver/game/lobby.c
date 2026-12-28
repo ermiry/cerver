@@ -1121,9 +1121,7 @@ u8 lobby_poll_register_connection (Lobby *lobby, Player *player, Connection *con
 		if ((idx < 0) && !lobby_realloc_poll_fds (lobby)) idx = lobby_poll_get_free_idx (lobby);
 
 		if (idx >= 0) {
-			lobby->players_fds[idx].fd = connection->socket->sock_fd;
-			lobby->players_fds[idx].events = POLLIN;
-			lobby->players_fds[idx].revents = 0;
+			cerver_poll_fd_start (&lobby->players_fds[idx], connection->socket);
 			lobby->current_players_fds++;
 
 			retval = 0;
@@ -1221,7 +1219,7 @@ static void lobby_wake_drain (const Lobby *lobby) {
 // poll () fails with more fds than the ones that the process can open, and a lobby can have more places than them
 // returns the copy, that grows with the fds of the lobby, or NULL on error
 static struct pollfd *lobby_poll_copy_fds (
-	Lobby *lobby, struct pollfd *polled, u32 *polled_size, u32 *n_fds
+	Lobby *lobby, struct pollfd *polled, u32 *polled_size, u32 *n_fds, int *ready
 ) {
 
 	game_cerver_lock (lobby->cerver);
@@ -1250,7 +1248,9 @@ static struct pollfd *lobby_poll_copy_fds (
 		polled[count].events = POLLIN;
 		polled[count].revents = 0;
 
+		// the marks of the data that TLS already has are in the copy
 		*n_fds = count;
+		*ready = lobby->players_fds ? cerver_poll_fds_take_marks (lobby->players_fds, lobby->max_players_fds) : 0;
 	}
 
 	game_cerver_unlock (lobby->cerver);
@@ -1340,10 +1340,11 @@ void lobby_poll (void *ptr) {
 
 		while (buffer && lobby_is_running (lobby)) {
 			u32 n_fds = 0;
-			polled = lobby_poll_copy_fds (lobby, polled, &polled_size, &n_fds);
+			int ready = 0;
+			polled = lobby_poll_copy_fds (lobby, polled, &polled_size, &n_fds, &ready);
 			if (!polled) break;
 
-			const int poll_retval = poll (polled, n_fds + 1, (int) lobby->poll_timeout);
+			const int poll_retval = ready ? ready : poll (polled, n_fds + 1, (int) lobby->poll_timeout);
 
 			if (poll_retval < 0) {
 				if (errno == EINTR) continue;

@@ -6,6 +6,7 @@
 #include "cerver/version.h"
 
 #include "cerver/core/cerver.h"
+#include "cerver/events/internal.h"
 #include "cerver/system/system.h"
 
 #include "cerver/http/core/admin.h"
@@ -14,16 +15,20 @@
 #include "cerver/http/core/internal.h"
 #include "cerver/http/core/limiter.h"
 #include "cerver/http/core/metrics.h"
+#include "cerver/http/core/pool.h"
 #include "cerver/http/core/settings.h"
 #include "cerver/http/core/stats.h"
 #include "cerver/http/json/json.h"
 #include "cerver/http/json/value.h"
 #include "cerver/http/requests/request.h"
+#include "cerver/http/responses/internal.h"
 #include "cerver/http/responses/response.h"
 #include "cerver/http/routes/route.h"
 #include "cerver/http/routes/tree.h"
 #include "cerver/http/security/auth.h"
+#include "cerver/http/websockets/registry.h"
 
+#include "cerver/threads/thpool.h"
 #include "cerver/threads/worker.h"
 
 #include "cerver/utils/log.h"
@@ -166,7 +171,7 @@ static void http_cerver_admin_handler_general_stats (
 }
 
 static json_t *http_cerver_admin_handler_single_route_handler_stats (
-	const RequestMethod method, const HttpRouteStats *route_stats
+	const HttpRequestMethod method, const HttpRouteStats *route_stats
 ) {
 
 	// the stats are updated with atomic operations while the requests are handled
@@ -178,7 +183,7 @@ static json_t *http_cerver_admin_handler_single_route_handler_stats (
 	json_t *handler_object = json_object ();
 
 	(void) json_object_set_new (
-		handler_object, "method", json_string (http_request_method_str (method))
+		handler_object, "method", json_string (http_request_method_to_string (method))
 	);
 
 	(void) json_object_set_new (
@@ -275,10 +280,10 @@ static json_t *http_cerver_admin_handler_single_route_handlers_stats (
 	json_t *handlers_array = json_array ();
 
 	json_t *handler_object = NULL;
-	RequestMethod method = (RequestMethod) REQUEST_METHOD_UNDEFINED;
+	HttpRequestMethod method = (HttpRequestMethod) REQUEST_METHOD_UNDEFINED;
 	for (unsigned int i = 0; i < HTTP_HANDLERS_COUNT; i++) {
 		if (route->handlers[i] && route->stats[i]) {
-			method = (RequestMethod) i;
+			method = (HttpRequestMethod) i;
 			handler_object = http_cerver_admin_handler_single_route_handler_stats (
 				method, route->stats[i]
 			);
@@ -543,6 +548,163 @@ static void http_cerver_admin_handler_gone_stats (
 
 }
 
+static void http_cerver_admin_web_socket_value (
+	json_t *web_sockets, const char *name, const u64 value
+) {
+
+	(void) json_object_set_new (web_sockets, name, json_integer ((json_int_t) value));
+
+}
+
+// the WebSocket connections that are open, what they did and how they ended
+static void http_cerver_admin_handler_web_socket_stats (
+	const HttpCerver *http_cerver, json_t *json
+) {
+
+	HttpWebSocketStats stats;
+	if (!http_cerver_web_socket_get_stats (http_cerver, &stats)) {
+		json_t *web_sockets = json_object ();
+
+		http_cerver_admin_web_socket_value (web_sockets, "connections", stats.n_connections);
+		http_cerver_admin_web_socket_value (web_sockets, "n_opened", stats.n_opened);
+		http_cerver_admin_web_socket_value (web_sockets, "n_closed", stats.n_closed);
+		http_cerver_admin_web_socket_value (web_sockets, "n_messages_received", stats.n_messages_received);
+		http_cerver_admin_web_socket_value (web_sockets, "n_messages_sent", stats.n_messages_sent);
+		http_cerver_admin_web_socket_value (web_sockets, "n_bytes_received", stats.n_bytes_received);
+		http_cerver_admin_web_socket_value (web_sockets, "n_bytes_sent", stats.n_bytes_sent);
+		http_cerver_admin_web_socket_value (web_sockets, "n_failed_sends", stats.n_slow);
+		http_cerver_admin_web_socket_value (web_sockets, "n_dropped", stats.n_dropped);
+		http_cerver_admin_web_socket_value (web_sockets, "n_drains", stats.n_drains);
+		http_cerver_admin_web_socket_value (web_sockets, "queued_bytes", stats.n_queued_bytes);
+		http_cerver_admin_web_socket_value (web_sockets, "n_errors", stats.n_errors);
+
+		json_t *rejected = json_object ();
+		for (unsigned int rejection = 0; rejection < HTTP_WEB_SOCKET_REJECTIONS; rejection++) {
+			http_cerver_admin_web_socket_value (
+				rejected, http_web_socket_rejection_to_string ((HttpWebSocketRejection) rejection),
+				stats.n_rejected[rejection]
+			);
+		}
+
+		(void) json_object_set_new (web_sockets, "n_rejected", rejected);
+		(void) json_object_set_new (json, "websockets", web_sockets);
+	}
+
+}
+
+static void http_cerver_admin_value (
+	json_t *json, const char *name, const size_t value
+) {
+
+	(void) json_object_set_new (json, name, json_integer ((json_int_t) value));
+
+}
+
+// a pool that has threads: what it has now and what it did
+static json_t *http_cerver_admin_handler_pool_stats (const HttpPool *pool) {
+
+	json_t *json = json_object ();
+
+	ThpoolStats stats;
+	thpool_get_stats (pool->thpool, &stats);
+
+	(void) json_object_set_new (json, "name", json_string (pool->name));
+
+	http_cerver_admin_value (json, "threads", thpool_get_num_threads_alive (pool->thpool));
+	http_cerver_admin_value (json, "working", thpool_get_num_threads_working (pool->thpool));
+	http_cerver_admin_value (json, "queued", thpool_get_queued (pool->thpool));
+	http_cerver_admin_value (
+		json, "parked", event_loop_group_lane_parked (pool->http_cerver->cerver, pool->index)
+	);
+
+	http_cerver_admin_value (json, "n_jobs", (size_t) stats.total_jobs);
+	http_cerver_admin_value (json, "n_parked", (size_t) __atomic_load_n (&pool->n_parked, __ATOMIC_RELAXED));
+	http_cerver_admin_value (
+		json, "n_unavailable", (size_t) __atomic_load_n (&pool->n_unavailable, __ATOMIC_RELAXED)
+	);
+	http_cerver_admin_value (
+		json, "parked_microseconds", (size_t) __atomic_load_n (&pool->parked_total_microseconds, __ATOMIC_RELAXED)
+	);
+
+	return json;
+
+}
+
+// the pools of the cerver that have threads, the first one is the thpool of the cerver;
+// a cerver that has not started has none
+static void http_cerver_admin_handler_pools_stats (
+	const HttpCerver *http_cerver, json_t *json
+) {
+
+	json_t *pools = json_array ();
+
+	for (unsigned int idx = 0; idx < http_cerver->n_pools; idx++) {
+		const HttpPool *pool = http_cerver->pools[idx];
+
+		if (pool->thpool) {
+			(void) json_array_append_new (pools, http_cerver_admin_handler_pool_stats (pool));
+		}
+	}
+
+	(void) json_object_set_new (json, "pools", pools);
+
+}
+
+// the connections of the event loops: the ones that are open, the ones that wait for their next request
+// and every one that was accepted
+static void http_cerver_admin_handler_loops_stats (
+	const Cerver *cerver, json_t *connections
+) {
+
+	http_cerver_admin_value (connections, "open", event_loop_group_connections (cerver));
+	http_cerver_admin_value (connections, "idle", event_loop_group_idle (cerver));
+	http_cerver_admin_value (connections, "n_accepted", (size_t) event_loop_group_accepted (cerver));
+
+}
+
+// the connections that were reused, and the ones that ended with their requests
+static void http_cerver_admin_handler_connections_stats (
+	const HttpCerver *http_cerver, json_t *json
+) {
+
+	json_t *connections = json_object ();
+
+	size_t ended = 0;
+	for (unsigned int i = 0; i < HTTP_CERVER_CONNECTION_REQUESTS_BUCKETS; i++) {
+		ended += CERVER_STATS_GET (http_cerver->connection_requests[i]);
+	}
+
+	http_cerver_admin_value (connections, "n_reused", CERVER_STATS_GET (http_cerver->n_reused_connections));
+	http_cerver_admin_value (connections, "n_followed", CERVER_STATS_GET (http_cerver->n_followed_requests));
+	http_cerver_admin_value (connections, "n_pool_read", CERVER_STATS_GET (http_cerver->n_pool_read_requests));
+	http_cerver_admin_value (connections, "n_ended", ended);
+	http_cerver_admin_value (connections, "n_requests", CERVER_STATS_GET (http_cerver->n_connection_requests));
+
+	if (http_cerver->cerver && http_cerver->cerver->event_loops) {
+		http_cerver_admin_handler_loops_stats (http_cerver->cerver, connections);
+	}
+
+	(void) json_object_set_new (json, "connections", connections);
+
+}
+
+// the requests of the health and the ready routes, and what the uploads wrote
+static void http_cerver_admin_handler_health_stats (
+	const HttpCerver *http_cerver, json_t *json
+) {
+
+	http_cerver_admin_value (json, "n_health_requests", CERVER_STATS_GET (http_cerver->n_health_requests));
+	http_cerver_admin_value (json, "n_ready_requests", CERVER_STATS_GET (http_cerver->n_ready_requests));
+	http_cerver_admin_value (json, "n_not_ready_requests", CERVER_STATS_GET (http_cerver->n_not_ready_requests));
+
+	http_cerver_admin_value (
+		json, "uploads_write_microseconds", CERVER_STATS_GET (http_cerver->uploads_write_microseconds)
+	);
+
+	http_cerver_admin_value (json, "uploads_write_bytes", CERVER_STATS_GET (http_cerver->uploads_write_bytes));
+
+}
+
 // the requests that each limiter rejected
 static void http_cerver_admin_handler_limiters_stats (
 	const HttpCerver *http_cerver, json_t *json
@@ -585,6 +747,14 @@ char *http_cerver_admin_generate_routes_stats_json (
 		http_cerver_admin_handler_responses_stats (http_cerver, json);
 
 		http_cerver_admin_handler_gone_stats (http_cerver, json);
+
+		http_cerver_admin_handler_web_socket_stats (http_cerver, json);
+
+		http_cerver_admin_handler_pools_stats (http_cerver, json);
+
+		http_cerver_admin_handler_connections_stats (http_cerver, json);
+
+		http_cerver_admin_handler_health_stats (http_cerver, json);
 
 		http_cerver_admin_handler_limiters_stats (http_cerver, json);
 
@@ -1502,7 +1672,7 @@ static void http_cerver_admin_endpoint_set_auth (
 
 static void http_cerver_admin_group_endpoint (
 	const HttpCerver *http_cerver, HttpGroup *group,
-	const RequestMethod method, const char *path, const HttpHandler handler
+	const HttpRequestMethod method, const char *path, const HttpHandler handler
 ) {
 
 	HttpEndpoint *endpoint = http_group_route_add (group, method, path, handler);

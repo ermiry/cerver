@@ -40,9 +40,9 @@ struct _HttpCerver;
 /**
  * @brief Generates the metrics of the cerver in the Prometheus text format.
  *
- * They have its version and its uptime, the responses by status code, the limited, aborted and vanished
- * requests, the threads of its pool and, for every endpoint, its requests, its bytes and the histogram of its
- * process times. The metrics of the application go after them, see http_cerver_metric_counter ().
+ * They have its version and its uptime, the responses by status code, the rejected, aborted and vanished
+ * requests, the threads of its pool, its WebSocket connections and, for every endpoint, its requests, its bytes and
+ * the histogram of its process times. The metrics of the application go after them, see http_cerver_metric_counter ().
  *
  * @param[in] http_cerver the HttpCerver
  * @return a new string that must be deleted with str_delete (), empty if its memory could not be reserved; NULL for

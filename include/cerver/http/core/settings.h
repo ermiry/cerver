@@ -195,20 +195,84 @@ CERVER_PUBLIC struct _HttpResponse *not_found_error;
 CERVER_PUBLIC struct _HttpResponse *server_error;
 
 /**
- * @brief Adds a header to every response of the HttpCerver; a response with the same header keeps its own, and a
- * second call with the same type replaces its value.
+ * @brief Adds a header to every response of the HttpCerver; a response with the same header keeps its own.
  *
  * @param[in,out] http_cerver the HttpCerver
  * @param[in] type the header
  * @param[in] actual_header the value, copied
  * @retval 0 the header was added
- * @retval 1 a NULL argument, an unknown type, a value with a CR or a LF, or a header that does not fit
- * (http_cerver_set_max_response_headers_size ()); it is logged and the cerver keeps the one that it had
+ * @retval 1 a NULL argument, an invalid name or value, or a header that does not fit
+ * (http_cerver_set_max_response_headers_size ()): the HttpCerver keeps the one that it had
  * @note Add them before the cerver starts, then it returns 1: its threads read them without a lock.
  */
 CERVER_PUBLIC u8 http_cerver_add_responses_header (
 	HttpCerver *http_cerver,
 	const http_header type, const char *actual_header
+);
+
+/**
+ * @brief Works like http_cerver_add_responses_header () with the name of any header; it replaces the ones with the
+ * same name.
+ *
+ * @param[in,out] http_cerver the HttpCerver
+ * @param[in] name the name of the header
+ * @param[in] value the value, copied
+ * @retval 0 the header was added
+ * @retval 1 a NULL argument, an invalid name or value, or a header that does not fit
+ * (http_cerver_set_max_response_headers_size ()): the HttpCerver keeps the one that it had
+ * @note Add them before the cerver starts, then it returns 1: its threads read them without a lock.
+ */
+CERVER_PUBLIC u8 http_cerver_add_responses_header_with_name (
+	HttpCerver *http_cerver, const char *name, const char *value
+);
+
+/** @brief The port of https, that the urls do not write. @since 2.1b-30 */
+#define HTTP_HTTPS_PORT						443
+
+/** @brief The smallest max age that the preload lists of the browsers take: a year, in seconds. @since 2.1b-30 */
+#define HTTP_HSTS_PRELOAD_MAX_AGE			31536000
+
+/**
+ * @brief Makes a listener without TLS answer every request with 308 to https, with the path and the query of the
+ * request; the 308 keeps the method and the body.
+ *
+ * The request is answered with its headers, before its route, its authentication and its body, and its connection is
+ * closed. The health and the ready routes (http_cerver_set_health_route ()) are still answered in the listener. The
+ * host is always the one that is set here, never the Host of the request, that the client controls.
+ *
+ * @param[in,out] http_cerver the HttpCerver of a cerver that has not started
+ * @param[in] listener_id the listener, #CERVER_LISTENER_MAIN is the one of the port of the cerver
+ * @param[in] host the name, the IPv4 or the IPv6 between brackets of the urls, copied
+ * @param[in] port the port of the urls, 0 or #HTTP_HTTPS_PORT are not written
+ * @retval 0 set, it replaces the previous one of the listener
+ * @retval 1 a NULL argument, a host that is not valid, a listener that does not exist or a cerver that is running
+ * @note cerver_start () fails when the listener uses TLS: its clients would be redirected in circles.
+ * @since 2.1b-30
+ */
+CERVER_EXPORT u8 http_cerver_set_https_redirect (
+	HttpCerver *http_cerver, const u32 listener_id, const char *host, const u16 port
+);
+
+/**
+ * @brief Adds Strict-Transport-Security (RFC 6797) to the responses that are sent over TLS; it is off by default.
+ *
+ * The browsers that receive it only use https with the host, until its max age ends: there is no way back before it
+ * for the ones that do not visit it again, so start with a short one. A response that already has the header keeps
+ * its own. The X-Forwarded-Proto of a proxy is not used: the proxy that ends TLS is the one that adds it. The
+ * responses without the common headers never have it: the 101 of a WebSocket, the raw ones and the 503 of a cerver
+ * without a place for a connection.
+ *
+ * @param[in,out] http_cerver the HttpCerver of a cerver that has not started
+ * @param[in] max_age the seconds, 0 tells the browsers to forget it
+ * @param[in] include_subdomains it is also for every subdomain of the host
+ * @param[in] preload the owner of the host accepts to be in the preload lists of the browsers; it needs the
+ * subdomains and at least #HTTP_HSTS_PRELOAD_MAX_AGE
+ * @retval 0 set
+ * @retval 1 a NULL HttpCerver, a preload without what it needs, no memory or a cerver that is running
+ * @since 2.1b-30
+ */
+CERVER_EXPORT u8 http_cerver_set_hsts (
+	HttpCerver *http_cerver, const u32 max_age, const bool include_subdomains, const bool preload
 );
 
 /** @} */

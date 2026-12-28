@@ -6,8 +6,9 @@
 #include "cerver/collections/arena.h"
 
 #include "cerver/http/core/custom.h"
+#include "cerver/http/core/internal.h"
 
-static const char *const http_custom_header_empty_value = { "" };
+static const char *http_custom_header_empty_value = { "" };
 
 // creates a custom header with an empty value in the arena
 HttpCustomHeader *http_custom_header_create (

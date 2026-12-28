@@ -3,11 +3,15 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include <sys/socket.h>
+#include <unistd.h>
+
 #include <cerver/types/string.h>
 
 #include <cerver/collections/dlist.h>
 
-#include <cerver/config.h>
+#include <cerver/connection/connection.h>
+#include <cerver/connection/end.h>
 
 #include <cerver/core/cerver.h>
 #include <cerver/core/end.h>
@@ -22,7 +26,7 @@
 #include <cerver/http/core/pairs.h>
 #include <cerver/http/core/public.h>
 #include <cerver/http/core/routes.h>
-#include <cerver/http/parser/http_parser.h>
+#include <cerver/http/headers/fields.h>
 #include <cerver/http/requests/request.h>
 #include <cerver/http/responses/response.h>
 #include <cerver/http/routes/tree.h>
@@ -38,11 +42,10 @@
 #define FAULTS_HTTP_QUERY_KEY			"name"
 #define FAULTS_HTTP_QUERY				FAULTS_HTTP_QUERY_KEY "=cerver"
 
-// two headers of this length do not fit in the buffer of the response,
-// so its header is the only calloc () of its size
-#define FAULTS_HTTP_HEADER_VALUE_SIZE	160
-
 #define FAULTS_HTTP_BODY				"{\"msg\": \"body\"}"
+
+#define FAULTS_HTTP_WEB_CERVER			"faults-http-web"
+#define FAULTS_HTTP_WEB_PORT			7481
 
 // the characters of the path are the only calloc () of its size, and its String the only malloc () of its size
 #define FAULTS_HTTP_STATIC_PATH			"/tmp/cerver-faults-static-path"
@@ -67,76 +70,43 @@ static void faults_http_query_pairs (void) {
 
 }
 
-// a response with two headers that do not fit in its buffer and a body
-static HttpResponse *faults_http_response_create (const char *value) {
+// adds the static path with a fault armed in one of the allocations of its path
+static void faults_http_static_path_add_failed (
+	HttpCerver *http_cerver, const FaultsFunction function, const size_t size
+) {
 
-	HttpResponse *response = (HttpResponse *) http_response_new ();
-	test_check_ptr (response);
+	const size_t paths = dlist_size (http_cerver->static_paths);
 
-	test_check_unsigned_eq (http_response_add_header (response, HTTP_HEADER_LOCATION, value), 0, NULL);
-	test_check_unsigned_eq (http_response_add_header (response, HTTP_HEADER_CONTENT_LOCATION, value), 0, NULL);
-	test_check_unsigned_eq (
-		http_response_set_data_ref (response, FAULTS_HTTP_BODY, strlen (FAULTS_HTTP_BODY)), 0, NULL
-	);
+	const unsigned int triggered = faults_triggered (function);
+	faults_arm (function, true, size);
+	HttpStaticPath *static_path = http_cerver_static_path_add (http_cerver, FAULTS_HTTP_STATIC_PATH);
+	faults_disarm (function);
 
-	return response;
-
-}
-
-// the size of the calloc () of the header of the response, measured with a twin response
-static size_t faults_http_response_header_size (const char *value) {
-
-	HttpResponse *twin = faults_http_response_create (value);
-	http_response_compile_header (twin);
-	const size_t header_size = twin->header_len + 1;
-	http_response_delete (twin);
-
-	return header_size;
+	test_check_unsigned_eq (faults_triggered (function), triggered + 1, "the path did not fail");
+	test_check_null_ptr (static_path);
+	test_check_unsigned_eq ((unsigned int) dlist_size (http_cerver->static_paths), (unsigned int) paths, NULL);
 
 }
 
-// a response whose header could not be allocated is not compiled with only its body
-static void faults_http_response_compile (void) {
+// a static path without memory for its path is not added (it was resolved with a NULL path)
+static void faults_http_static_path (void) {
 
-	HttpCerver *http_cerver = http_cerver_new ();
+	// the lists of the HttpCerver are created with it, without a cerver
+	HttpCerver *http_cerver = http_cerver_create (NULL);
 	test_check_ptr (http_cerver);
-	test_check_unsigned_eq (http_responses_init (http_cerver), 0, NULL);
 
-	char value[FAULTS_HTTP_HEADER_VALUE_SIZE] = { 0 };
-	(void) memset (value, 'v', FAULTS_HTTP_HEADER_VALUE_SIZE - 1);
+	faults_http_static_path_add_failed (http_cerver, FAULTS_FUNCTION_CALLOC, sizeof (FAULTS_HTTP_STATIC_PATH));
+	faults_http_static_path_add_failed (http_cerver, FAULTS_FUNCTION_MALLOC, sizeof (String));
 
-	const size_t header_size = faults_http_response_header_size (value);
-	test_check (header_size > HTTP_RESPONSE_HEADER_BUFFER_SIZE, "the header fits in the buffer of the response");
+	test_check_ptr (http_cerver_static_path_add (http_cerver, FAULTS_HTTP_STATIC_PATH));
+	test_check_unsigned_eq ((unsigned int) dlist_size (http_cerver->static_paths), 1, NULL);
 
-	HttpResponse *response = faults_http_response_create (value);
-
-	const unsigned int triggered = faults_triggered (FAULTS_FUNCTION_CALLOC);
-	faults_arm (FAULTS_FUNCTION_CALLOC, true, header_size);
-	const u8 result = http_response_compile (response);
-	faults_disarm (FAULTS_FUNCTION_CALLOC);
-
-	test_check_unsigned_eq (faults_triggered (FAULTS_FUNCTION_CALLOC), triggered + 1, "the header did not fail");
-	test_check_unsigned_eq (result, 1, NULL);
-	test_check_null_ptr (response->header);
-	test_check_null_ptr (response->res);
-
-	// with memory again, it is compiled with its header
-	test_check_unsigned_eq (http_response_compile (response), 0, NULL);
-	test_check_unsigned_eq (
-		(unsigned int) response->res_len, (unsigned int) (header_size - 1 + strlen (FAULTS_HTTP_BODY)), NULL
-	);
-
-	http_response_compile_header (NULL);
-	test_check_unsigned_eq (http_response_compile (NULL), 1, NULL);
-
-	http_response_delete (response);
-
-	http_responses_end ();
 	http_cerver_delete (http_cerver);
 
 }
 
 #define FAULTS_HTTP_LONG_VALUE_SIZE		700
+#define FAULTS_HTTP_FORMAT_VALUE_SIZE	(HTTP_RESPONSE_HEADER_FORMAT_SIZE + 1)
 
 // a header that needs memory and does not get it is not added, the one that the response had is kept
 static void faults_http_response_header_grow (void) {
@@ -161,10 +131,13 @@ static void faults_http_response_header_grow (void) {
 	test_check_unsigned_eq (response->headers.length, length, NULL);
 	test_check_unsigned_eq (http_headers_count (&response->headers, HTTP_HEADER_LOCATION), 1, NULL);
 
-	// the value that is formatted
+	// the value that is formatted, longer than the buffer of the stack
+	char format_value[FAULTS_HTTP_FORMAT_VALUE_SIZE] = { 0 };
+	(void) memset (format_value, 'f', FAULTS_HTTP_FORMAT_VALUE_SIZE - 1);
+
 	triggered = faults_triggered (FAULTS_FUNCTION_MALLOC);
-	faults_arm (FAULTS_FUNCTION_MALLOC, true, FAULTS_HTTP_LONG_VALUE_SIZE);
-	result = http_response_add_custom_header (response, HTTP_HEADER_LOCATION, "%s", value);
+	faults_arm (FAULTS_FUNCTION_MALLOC, true, FAULTS_HTTP_FORMAT_VALUE_SIZE);
+	result = http_response_add_custom_header (response, HTTP_HEADER_LOCATION, "%s", format_value);
 	faults_disarm (FAULTS_FUNCTION_MALLOC);
 
 	test_check_unsigned_eq (faults_triggered (FAULTS_FUNCTION_MALLOC), triggered + 1, "the value did not fail");
@@ -217,6 +190,8 @@ static void faults_http_response_incomplete (void) {
 	test_check_null_ptr (response->header);
 	test_check_null_ptr (response->res);
 
+	test_check_unsigned_eq (http_response_header_count (response, HTTP_HEADER_CONTENT_LENGTH), 0, NULL);
+
 	// a response that is reset is a new one
 	http_response_reset (response);
 	test_check_unsigned_eq (http_response_add_content_length_header (response, 0), 0, NULL);
@@ -227,47 +202,27 @@ static void faults_http_response_incomplete (void) {
 
 }
 
+// a web cerver without memory for its HttpCerver is not created
+static void faults_http_cerver_create (void) {
+
+	const unsigned int triggered = faults_triggered (FAULTS_FUNCTION_MALLOC);
+	faults_arm (FAULTS_FUNCTION_MALLOC, true, sizeof (HttpCerver));
+	Cerver *cerver = cerver_create_web (
+		FAULTS_HTTP_WEB_CERVER, FAULTS_HTTP_WEB_PORT, CERVER_DEFAULT_CONNECTION_QUEUE
+	);
+	faults_disarm (FAULTS_FUNCTION_MALLOC);
+
+	test_check_unsigned_eq (faults_triggered (FAULTS_FUNCTION_MALLOC), triggered + 1, "the HttpCerver did not fail");
+	test_check_null_ptr (cerver);
+
+}
+
 static void faults_http_handler (
 	const HttpReceive *http_receive, const HttpRequest *request
 ) {
 
 	(void) http_receive;
 	(void) request;
-
-}
-
-// adds the static path with a fault armed in one of the allocations of its path
-static void faults_http_static_path_add_failed (
-	HttpCerver *http_cerver, const FaultsFunction function, const size_t size
-) {
-
-	const size_t paths = dlist_size (http_cerver->static_paths);
-
-	const unsigned int triggered = faults_triggered (function);
-	faults_arm (function, true, size);
-	HttpStaticPath *static_path = http_cerver_static_path_add (http_cerver, FAULTS_HTTP_STATIC_PATH);
-	faults_disarm (function);
-
-	test_check_unsigned_eq (faults_triggered (function), triggered + 1, "the path did not fail");
-	test_check_null_ptr (static_path);
-	test_check_unsigned_eq ((unsigned int) dlist_size (http_cerver->static_paths), (unsigned int) paths, NULL);
-
-}
-
-// a static path without memory for its path is not added (it was resolved with a NULL path)
-static void faults_http_static_path (void) {
-
-	// the lists of the HttpCerver are created with it, without a cerver
-	HttpCerver *http_cerver = http_cerver_create (NULL);
-	test_check_ptr (http_cerver);
-
-	faults_http_static_path_add_failed (http_cerver, FAULTS_FUNCTION_CALLOC, sizeof (FAULTS_HTTP_STATIC_PATH));
-	faults_http_static_path_add_failed (http_cerver, FAULTS_FUNCTION_MALLOC, sizeof (String));
-
-	test_check_ptr (http_cerver_static_path_add (http_cerver, FAULTS_HTTP_STATIC_PATH));
-	test_check_unsigned_eq ((unsigned int) dlist_size (http_cerver->static_paths), 1, NULL);
-
-	http_cerver_delete (http_cerver);
 
 }
 
@@ -446,50 +401,119 @@ static void faults_http_tree (void) {
 
 }
 
-static unsigned int faults_http_triggered (void) {
+// the request of the faults of a receive: its path and its query, a header that must be unique and one that can repeat
+#define FAULTS_HTTP_REQUEST_CERVER		"faults-http-request"
+#define FAULTS_HTTP_REQUEST_PORT		7480
+#define FAULTS_HTTP_REQUEST_ROUTE		"faults"
+#define FAULTS_HTTP_REQUEST_QUERY		"first=1"
+#define FAULTS_HTTP_REQUEST				\
+	"GET /" FAULTS_HTTP_REQUEST_ROUTE "?" FAULTS_HTTP_REQUEST_QUERY " HTTP/1.1\r\n"	\
+	"Host: localhost\r\nAccept: text/plain\r\n\r\n"
 
-	return faults_triggered (FAULTS_FUNCTION_MALLOC) + faults_triggered (FAULTS_FUNCTION_CALLOC);
+static const FaultsFunction faults_http_allocators[] = {
+	FAULTS_FUNCTION_MALLOC, FAULTS_FUNCTION_CALLOC, FAULTS_FUNCTION_REALLOC
+};
+
+#define FAULTS_HTTP_N_ALLOCATORS		(sizeof (faults_http_allocators) / sizeof (faults_http_allocators[0]))
+
+// the requests that their handler got whole, and the ones that came to it without a part of them
+static unsigned int faults_http_request_whole = 0;
+static unsigned int faults_http_request_partial = 0;
+
+static void faults_http_request_handler (
+	const HttpReceive *http_receive, const HttpRequest *request
+) {
+
+	const bool whole = request->url && request->query
+		&& !strcmp (request->query->str, FAULTS_HTTP_REQUEST_QUERY)
+		&& http_request_get_header (request, HTTP_HEADER_HOST)
+		&& http_request_get_header (request, HTTP_HEADER_ACCEPT);
+
+	if (whole) faults_http_request_whole += 1;
+	else faults_http_request_partial += 1;
+
+	(void) http_response_json_msg_send (http_receive, HTTP_STATUS_OK, FAULTS_HTTP_REQUEST_ROUTE);
 
 }
 
-// a receive of the size of the part is created with the allocation of that part failing
-static void faults_http_receive_create_failed (CerverReceive *cerver_receive, const size_t size) {
+// a request of HTTP/1.1 is parsed and handled with the allocation after the passed ones failing
+// returns true if that allocation was reached, and failed
+static bool faults_http_request_failed (
+	Cerver *cerver, const FaultsFunction function, const unsigned int passed
+) {
 
-	const unsigned int triggered = faults_http_triggered ();
+	int fds[2] = { -1, -1 };
+	test_check_int_eq (socketpair (AF_UNIX, SOCK_STREAM, 0, fds), 0, NULL);
 
-	// the compiler can merge a malloc () and its memset () in a calloc ()
-	faults_arm (FAULTS_FUNCTION_MALLOC, true, size);
-	faults_arm (FAULTS_FUNCTION_CALLOC, true, size);
-	HttpReceive *http_receive = http_receive_create (cerver_receive);
-	faults_disarm (FAULTS_FUNCTION_CALLOC);
-	faults_disarm (FAULTS_FUNCTION_MALLOC);
+	Connection *connection = connection_create_empty ();
+	test_check_ptr (connection);
+	connection->socket->sock_fd = fds[0];
+	connection->active = true;
 
-	test_check_unsigned_eq (faults_http_triggered (), triggered + 1, "the part of the receive did not fail");
-	test_check_null_ptr (http_receive);
-
-}
-
-// a receive without memory for its parser or its request is not returned
-// (the parser was initialized in NULL, and the request was used without a check)
-static void faults_http_receive_create (void) {
-
-	HttpCerver *http_cerver = http_cerver_create (NULL);
-	test_check_ptr (http_cerver);
-
-	Cerver cerver = CERVER_ZERO_INITIALIZER;
-	cerver.cerver_data = http_cerver;
-
-	CerverReceive cerver_receive = CERVER_ZERO_INITIALIZER;
-	cerver_receive.cerver = &cerver;
-
-	faults_http_receive_create_failed (&cerver_receive, sizeof (http_parser));
-	faults_http_receive_create_failed (&cerver_receive, sizeof (HttpRequest));
+	CerverReceive cerver_receive;
+	(void) memset (&cerver_receive, 0, sizeof (CerverReceive));
+	cerver_receive.cerver = cerver;
+	cerver_receive.socket = connection->socket;
+	cerver_receive.connection = connection;
 
 	HttpReceive *http_receive = http_receive_create (&cerver_receive);
 	test_check_ptr (http_receive);
+
+	char *bytes = strdup (FAULTS_HTTP_REQUEST);
+	test_check_ptr (bytes);
+
+	const unsigned int before = faults_triggered (function);
+	faults_arm_after (function, true, FAULTS_ANY_SIZE, passed);
+	http_receive->handler (http_receive, (ssize_t) strlen (bytes), bytes);
+	faults_disarm (function);
+
+	const bool failed = (faults_triggered (function) != before);
+
+	free (bytes);
+
+	if (connection->socket->sock_fd != -1) connection_end (connection);
+
 	http_receive_delete (http_receive);
 
-	http_cerver_delete (http_cerver);
+	connection_delete (connection);
+
+	(void) close (fds[1]);
+
+	return failed;
+
+}
+
+// every allocation of a request of HTTP/1.1 fails once: a request that lost its url, its query or one of its headers
+// is never handled, it would be another one
+static void faults_http_request (void) {
+
+	Cerver *cerver = cerver_create_web (
+		FAULTS_HTTP_REQUEST_CERVER, FAULTS_HTTP_REQUEST_PORT, CERVER_DEFAULT_CONNECTION_QUEUE
+	);
+
+	test_check_ptr (cerver);
+
+	HttpCerver *http_cerver = (HttpCerver *) cerver->cerver_data;
+
+	HttpGroup *root = http_cerver_group_create (http_cerver, "");
+	test_check_ptr (http_group_get (root, FAULTS_HTTP_REQUEST_ROUTE, faults_http_request_handler));
+
+	test_check_unsigned_eq (http_cerver_init (http_cerver), 0, NULL);
+
+	faults_http_request_whole = 0;
+	faults_http_request_partial = 0;
+
+	for (size_t index = 0; index < FAULTS_HTTP_N_ALLOCATORS; index++) {
+		unsigned int passed = 0;
+		while (faults_http_request_failed (cerver, faults_http_allocators[index], passed)) passed++;
+	}
+
+	test_check_unsigned_gt (faults_http_request_whole, 0);
+	test_check_unsigned_eq (
+		faults_http_request_partial, 0, "a request was handled without a part of it that could not be saved"
+	);
+
+	test_check_unsigned_eq (cerver_teardown (cerver), 0, NULL);
 
 }
 
@@ -499,11 +523,11 @@ void faults_tests_http (void) {
 
 	faults_http_query_pairs ();
 
-	faults_http_response_compile ();
-
 	faults_http_response_header_grow ();
 
 	faults_http_response_incomplete ();
+
+	faults_http_cerver_create ();
 
 	faults_http_static_path ();
 
@@ -511,7 +535,7 @@ void faults_tests_http (void) {
 
 	faults_http_tree ();
 
-	faults_http_receive_create ();
+	faults_http_request ();
 
 	(void) printf ("Done!\n");
 

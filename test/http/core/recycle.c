@@ -9,6 +9,7 @@
 
 #include <cerver/http/core/http.h>
 #include "cerver/http/core/recycle.h"
+#include <cerver/http/headers/fields.h>
 #include <cerver/http/headers/header.h>
 #include <cerver/http/responses/response.h>
 #include <cerver/http/responses/status.h>
@@ -113,6 +114,7 @@ static void test_recycle_response_check_empty (const HttpResponse *response) {
 
 	test_check_null_ptr (response->header);
 	test_check_unsigned_eq (response->header_len, 0, NULL);
+	test_check_bool_eq (response->header_is_raw, false, NULL);
 	test_check_str_empty (response->header_buffer);
 
 	test_check_null_ptr (response->data);

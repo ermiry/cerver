@@ -1,0 +1,48 @@
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+
+#include "../test.h"
+#include "http2.h"
+
+int main (int argc, char **argv) {
+
+	(void) argc;
+	(void) argv;
+
+	test_output_init ();
+
+	// a peer that leaves is a failed send, never a signal
+	(void) signal (SIGPIPE, SIG_IGN);
+
+	(void) printf ("Testing HTTP/2...\n");
+
+	http2_tests_huffman ();
+
+	http2_tests_hpack ();
+
+	http2_tests_frame ();
+
+	http2_tests_stream ();
+
+	http2_tests_priority ();
+
+	http2_tests_scheduler ();
+
+	http2_tests_headers ();
+
+	http2_tests_request ();
+
+	http2_tests_queue ();
+
+	http2_tests_server ();
+
+	http2_tests_log ();
+
+	http2_tests_auth ();
+
+	(void) printf ("\nDone with HTTP/2 tests!\n\n");
+
+	return 0;
+
+}

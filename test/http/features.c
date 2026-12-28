@@ -21,12 +21,13 @@
 #include <cerver/http/core/admin.h>
 #include <cerver/http/core/handler.h>
 #include <cerver/http/core/http.h>
+#include <cerver/http/core/limits.h>
 #include <cerver/http/core/metrics.h>
 #include <cerver/http/core/public.h>
 #include <cerver/http/core/routes.h>
 #include <cerver/http/core/settings.h>
 #include <cerver/http/headers/buffer.h>
-#include <cerver/http/headers/header.h>
+#include <cerver/http/headers/fields.h>
 #include <cerver/http/requests/request.h>
 #include <cerver/http/responses/compression.h>
 #include <cerver/http/responses/conditional.h>
@@ -45,7 +46,7 @@
 #define FEATURES_TEST_PORT					((1 << 13) + (1 << 10))
 #define FEATURES_TEST_ADDRESS				"127.0.0.1"
 
-#define FEATURES_TEST_RESPONSE_SIZE			(1 << 16)
+#define FEATURES_TEST_RESPONSE_SIZE			(1 << 17)
 
 #define FEATURES_TEST_CONNECT_RETRIES		(1 << 8)
 // 2^22 ns
@@ -73,6 +74,13 @@ static const char *features_other_origin = { "https://other.com" };
 
 static const char *features_stream_first = { "first" };
 static const char *features_stream_second = { "second" };
+
+static const char *features_first_cookie = { "session=first; Path=/" };
+static const char *features_second_cookie = { "theme=dark; Path=/" };
+static const char *features_trace_name = { "X-Trace" };
+static const char *features_trace_value = { "abc-123" };
+
+static const char *features_video_file = { "./test/web/public/index.html" };
 
 static const char *features_unexpected = { "UNEXPECTED" };
 
@@ -110,6 +118,61 @@ static void features_json_handler (
 	(void) http_response_render_json (
 		http_receive, HTTP_STATUS_OK, features_json, features_json_length
 	);
+
+}
+
+// the headers of the responses with the same body that cerver filters: one of them has its headers
+// in its list, the other one has them as the bytes of its header
+#define FEATURES_TEST_CACHE_CONTROL			"max-age=60"
+#define FEATURES_TEST_KEPT_NAME				"X-Kept"
+#define FEATURES_TEST_KEPT_VALUE			"yes"
+
+// a Date of the response: cerver does not add its own to the response that has it,
+// and a 304 does not keep it, so its Date is the one of cerver
+#define FEATURES_TEST_OWN_DATE				"Sun, 06 Nov 1994 08:49:37 GMT"
+
+#define FEATURES_TEST_RAW_HEADER																	\
+	"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: %zu\r\n"					\
+	"Cache-Control: " FEATURES_TEST_CACHE_CONTROL "\r\n"											\
+	"Date: " FEATURES_TEST_OWN_DATE "\r\n"															\
+	FEATURES_TEST_KEPT_NAME ": " FEATURES_TEST_KEPT_VALUE "\r\n\r\n"
+
+// GET /features/listed, the body with headers of its own in the list of the response
+static void features_listed_handler (
+	const HttpReceive *http_receive, const HttpRequest *request
+) {
+
+	(void) request;
+
+	HttpResponse *response = http_response_get ();
+	http_response_set_status (response, HTTP_STATUS_OK);
+	(void) http_response_add_header (response, HTTP_HEADER_CONTENT_TYPE, "application/json");
+	(void) http_response_add_content_length_header (response, features_json_length);
+	(void) http_response_add_header (response, HTTP_HEADER_CACHE_CONTROL, FEATURES_TEST_CACHE_CONTROL);
+	(void) http_response_add_header (response, HTTP_HEADER_DATE, FEATURES_TEST_OWN_DATE);
+	(void) http_response_header_add_with_name (response, FEATURES_TEST_KEPT_NAME, FEATURES_TEST_KEPT_VALUE);
+	(void) http_response_set_data_ref (response, features_json, features_json_length);
+	(void) http_response_send (response, http_receive);
+	http_response_return (response);
+
+}
+
+// GET /features/raw, the same response with its header set as bytes
+static void features_raw_handler (
+	const HttpReceive *http_receive, const HttpRequest *request
+) {
+
+	(void) request;
+
+	char header[FEATURES_TEST_VALUE_SIZE] = { 0 };
+	const int length = snprintf (header, FEATURES_TEST_VALUE_SIZE, FEATURES_TEST_RAW_HEADER, features_json_length);
+
+	HttpResponse *response = http_response_get ();
+	http_response_set_status (response, HTTP_STATUS_OK);
+	http_response_set_header (response, strdup (header), (size_t) length);
+	(void) http_response_set_data_ref (response, features_json, features_json_length);
+	(void) http_response_send (response, http_receive);
+	http_response_return (response);
 
 }
 
@@ -328,14 +391,15 @@ static void features_named_handler (
 	test_check_unsigned_eq (http_response_header_add_with_name (response, "content-type", "text/csv"), 0, NULL);
 
 	static const char *rejected[][2] = {
-		{ "Content-Length", "1" }, { "content-length", "1" }, { "CONNECTION", "keep-alive" },
-		{ "Transfer-Encoding", "chunked" }, { "transfer-encoding", "chunked" },
 		{ "", "value" }, { "X Space", "value" }, { "X-Colon:", "value" }, { "X-Line\r\nX-Other", "value" },
-		{ "X-Value", "one\r\nX-Other: two" }, { "X-Value", "one\ntwo" }
+		{ "X-Value", "one\r\nX-Other: two" }, { "X-Value", "one\ntwo" },
+		{ "Content-Length", "1" }, { "content-length", "1" }, { "CONNECTION", "keep-alive" },
+		{ "Transfer-Encoding", "chunked" }, { "transfer-encoding", "chunked" }
 	};
 
 	for (size_t idx = 0; idx < (sizeof (rejected) / sizeof (rejected[0])); idx++) {
 		test_check_unsigned_eq (http_response_header_add_with_name (response, rejected[idx][0], rejected[idx][1]), 1, NULL);
+		test_check_unsigned_eq (http_response_header_set_with_name (response, rejected[idx][0], rejected[idx][1]), 1, NULL);
 	}
 
 	test_check_unsigned_eq (http_response_header_add_with_name (NULL, "X-Name", "value"), 1, NULL);
@@ -376,7 +440,77 @@ static void features_client_handler (
 
 }
 
+// GET /features/cookies, a header that is repeated and one with a name of the application
+static void features_cookies_handler (
+	const HttpReceive *http_receive, const HttpRequest *request
+) {
+
+	(void) request;
+
+	HttpResponse *response = http_response_get ();
+	http_response_set_status (response, HTTP_STATUS_OK);
+	test_check_unsigned_eq (http_response_header_add (response, HTTP_HEADER_SET_COOKIE, features_first_cookie), 0, NULL);
+	test_check_unsigned_eq (http_response_header_add_with_name (response, features_trace_name, features_trace_value), 0, NULL);
+	test_check_unsigned_eq (http_response_header_add (response, HTTP_HEADER_SET_COOKIE, features_second_cookie), 0, NULL);
+	(void) http_response_add_content_type_header (response, HTTP_CONTENT_TYPE_TXT);
+	(void) http_response_add_content_length_header (response, strlen (features_stream_first));
+	(void) http_response_set_data_ref (response, features_stream_first, strlen (features_stream_first));
+	(void) http_response_send (response, http_receive);
+	http_response_return (response);
+
+}
+
+// GET /features/connection, a response that says what its connection does
+static void features_connection_handler (
+	const HttpReceive *http_receive, const HttpRequest *request
+) {
+
+	(void) request;
+
+	HttpResponse *response = http_response_get ();
+	http_response_set_status (response, HTTP_STATUS_OK);
+	test_check_unsigned_eq (http_response_header_add (response, HTTP_HEADER_CONNECTION, HTTP_RESPONSE_CONNECTION_CLOSE), 0, NULL);
+	(void) http_response_add_content_length_header (response, strlen (features_stream_first));
+	(void) http_response_set_data_ref (response, features_stream_first, strlen (features_stream_first));
+	(void) http_response_send (response, http_receive);
+	http_response_return (response);
+
+}
+
+// GET /features/created, a body without its length, that ends when the connection is closed
+static void features_created_handler (
+	const HttpReceive *http_receive, const HttpRequest *request
+) {
+
+	(void) request;
+
+	(void) http_response_create_and_send (
+		HTTP_STATUS_CREATED, features_stream_first, strlen (features_stream_first), http_receive
+	);
+
+}
+
+// GET /features/video, a range of a file
+static void features_video_handler (
+	const HttpReceive *http_receive, const HttpRequest *request
+) {
+
+	(void) request;
+
+	(void) http_response_handle_video (http_receive, features_video_file);
+
+}
+
 // GET /plain/small, an endpoint without the settings of the features group
+// the authentication of POST /plain/denied starts a response that it can not end
+static unsigned int features_denied_authentication (const HttpReceive *http_receive, const HttpRequest *request) {
+
+	features_stream_aborted_handler (http_receive, request);
+
+	return 1;
+
+}
+
 static void features_plain_handler (
 	const HttpReceive *http_receive, const HttpRequest *request
 ) {
@@ -412,16 +546,21 @@ static void features_stream_slow_handler (
 
 }
 
-// a response that is compiled before its status is changed, the client reads the one of its header
+// a header that was set as bytes with another status than the one of its response, the client reads the one of the bytes
 static void features_without_body_compiled (
 	const HttpReceive *http_receive, HttpResponse *response, const http_status status
 ) {
 
-	http_response_set_status (response, status);
-	(void) http_response_set_data_ref (response, features_unexpected, strlen (features_unexpected));
-	(void) http_response_add_content_length_header (response, strlen (features_unexpected));
-	test_check_unsigned_eq (http_response_compile (response), 0, NULL);
+	char *header = (char *) malloc (FEATURES_TEST_VALUE_SIZE);
+	test_check_ptr (header);
+	const int length = snprintf (
+		header, FEATURES_TEST_VALUE_SIZE, "HTTP/1.1 %u Status\r\nContent-Length: %zu\r\n\r\n",
+		(unsigned int) status, strlen (features_unexpected)
+	);
+
 	http_response_set_status (response, HTTP_STATUS_OK);
+	(void) http_response_set_data_ref (response, features_unexpected, strlen (features_unexpected));
+	http_response_set_header (response, header, (size_t) length);
 
 	test_check_unsigned_eq (http_response_send (response, http_receive), 0, NULL);
 
@@ -534,6 +673,8 @@ static void features_routes (HttpCerver *http_cerver) {
 
 	test_check_ptr (http_group_get (features, "small", features_small_handler));
 	test_check_ptr (http_group_get (features, "json", features_json_handler));
+	test_check_ptr (http_group_get (features, "listed", features_listed_handler));
+	test_check_ptr (http_group_get (features, "raw", features_raw_handler));
 	test_check_ptr (http_group_get (features, "own", features_own_handler));
 	test_check_ptr (http_group_get (features, "own/raw", features_own_raw_handler));
 	test_check_ptr (http_group_get (features, "own/encoding", features_own_encoding_handler));
@@ -548,14 +689,24 @@ static void features_routes (HttpCerver *http_cerver) {
 	test_check_ptr (http_group_get (features, "stream", features_stream_handler));
 	test_check_ptr (http_group_get (features, "stream/ended", features_stream_ended_handler));
 	test_check_ptr (http_group_get (features, "stream/aborted", features_stream_aborted_handler));
+	http_endpoint_set_body_streaming (http_group_post (features, "stream/aborted", features_stream_aborted_handler), true);
 	test_check_ptr (http_group_get (features, "stream/slow", features_stream_slow_handler));
 	test_check_ptr (http_group_get (features, "named", features_named_handler));
 	test_check_ptr (http_group_get (features, "bodies/:kind/:status", features_without_body_handler));
 	test_check_ptr (http_group_post (features, "echo", features_echo_handler));
 	test_check_ptr (http_group_get (features, "client", features_client_handler));
+	test_check_ptr (http_group_get (features, "cookies", features_cookies_handler));
+	test_check_ptr (http_group_get (features, "connection", features_connection_handler));
+	test_check_ptr (http_group_get (features, "created", features_created_handler));
+	test_check_ptr (http_group_get (features, "video", features_video_handler));
 
 	HttpGroup *plain = http_cerver_group_create (http_cerver, "plain");
 	test_check_ptr (http_group_get (plain, "small", features_plain_handler));
+
+	HttpEndpoint *denied = http_group_post (plain, "denied", features_plain_handler);
+	test_check_ptr (denied);
+	http_endpoint_set_auth (denied, HTTP_ROUTE_AUTH_TYPE_CUSTOM);
+	http_endpoint_set_authentication_handler (denied, features_denied_authentication);
 
 }
 
@@ -610,16 +761,24 @@ static int features_connect (void) {
 
 }
 
+// how the cerver of the tests that run now handles its connections,
+// the tests run with a thread for each connection and with event loops
+static CerverHandlerType features_handler_type = CERVER_HANDLER_TYPE_THREADS;
+
 static void features_cerver_start (void) {
 
 	features_cerver = cerver_create_web ("features-test", FEATURES_TEST_PORT, CERVER_DEFAULT_CONNECTION_QUEUE);
 	test_check_ptr (features_cerver);
 
-	cerver_set_handler_type (features_cerver, CERVER_HANDLER_TYPE_THREADS);
+	cerver_set_handler_type (features_cerver, features_handler_type);
 	cerver_set_reusable_address_flags (features_cerver, true);
 	cerver_set_thpool_n_threads (features_cerver, 2);
 
 	HttpCerver *http_cerver = (HttpCerver *) features_cerver->cerver_data;
+
+	// the clients of these tests read each response until the cerver closes its connection,
+	// the connections that are kept have their own tests (keepalive.c)
+	http_cerver_set_keep_alive (http_cerver, false);
 
 	http_cerver_set_request_id (http_cerver, true);
 
@@ -888,10 +1047,43 @@ static void test_features_cors (void) {
 
 }
 
-#define FEATURES_TEST_PREFLIGHT_SIZE		(1 << 15)
+#define FEATURES_TEST_REJECTED_BODY			((1 << 15) + (1 << 14))
 
-static void features_admin_preflight (
-	const char *origin, const char *headers, FeaturesResponse *response
+// a client that already sent all its body reads the whole 415, and then the end of the connection
+static void test_features_rejected_multi_part (void) {
+
+	static const char *header = {
+		"POST /features/echo HTTP/1.1\r\nHost: localhost\r\n"
+		"Content-Type: multipart/form-data; boundary=features\r\n"
+	};
+
+	char *request = (char *) malloc (FEATURES_TEST_REJECTED_BODY << 1);
+	test_check_ptr (request);
+
+	const int length = snprintf (
+		request, FEATURES_TEST_REJECTED_BODY, "%sContent-Length: %d\r\n\r\n", header, FEATURES_TEST_REJECTED_BODY
+	);
+
+	(void) memset (request + length, 'b', FEATURES_TEST_REJECTED_BODY);
+
+	FeaturesResponse response;
+	features_request (request, (size_t) length + FEATURES_TEST_REJECTED_BODY, &response);
+	features_expect_status (&response, "HTTP/1.1 415");
+	test_check_unsigned_eq (response.body_length, features_content_length (&response), NULL);
+
+	free (request);
+
+	// the next request is answered
+	features_get ("/features/small", NULL, &response);
+	features_expect_status (&response, "HTTP/1.1 200");
+
+}
+
+#define FEATURES_TEST_PREFLIGHT_SIZE		(1 << 15)
+#define FEATURES_TEST_PREFLIGHT_LIST		(1 << 13)
+
+static void features_preflight (
+	const char *path, const char *origin, const char *headers, FeaturesResponse *response
 ) {
 
 	char *request = (char *) malloc (FEATURES_TEST_PREFLIGHT_SIZE);
@@ -899,9 +1091,9 @@ static void features_admin_preflight (
 
 	const int length = snprintf (
 		request, FEATURES_TEST_PREFLIGHT_SIZE,
-		"OPTIONS /features/cerver/info HTTP/1.1\r\nHost: localhost\r\nOrigin: %s\r\n"
+		"OPTIONS %s HTTP/1.1\r\nHost: localhost\r\nOrigin: %s\r\n"
 		"Access-Control-Request-Method: GET\r\n%s%s%s\r\n",
-		origin,
+		path, origin,
 		headers ? "Access-Control-Request-Headers: " : "", headers ? headers : "", headers ? "\r\n" : ""
 	);
 
@@ -910,6 +1102,38 @@ static void features_admin_preflight (
 	features_request (request, (size_t) length, response);
 
 	free (request);
+
+}
+
+static void features_admin_preflight (
+	const char *origin, const char *headers, FeaturesResponse *response
+) {
+
+	features_preflight ("/features/cerver/info", origin, headers, response);
+
+}
+
+// a preflight that asks for more headers than the ones that a response can have
+static void features_preflight_too_large (const char *path) {
+
+	char *headers = (char *) malloc (HTTP_CERVER_DEFAULT_MAX_RESPONSE_HEADERS_SIZE + 1);
+	test_check_ptr (headers);
+	(void) memset (headers, 'h', HTTP_CERVER_DEFAULT_MAX_RESPONSE_HEADERS_SIZE);
+	headers[HTTP_CERVER_DEFAULT_MAX_RESPONSE_HEADERS_SIZE] = '\0';
+
+	FeaturesResponse response;
+	features_preflight (path, features_origin, headers, &response);
+	features_expect_status (&response, "HTTP/1.1 431");
+	features_expect_no_header (&response, "Access-Control-Allow-Headers");
+
+	free (headers);
+
+}
+
+static void test_features_preflight_too_large (void) {
+
+	features_preflight_too_large ("/features/small");
+	features_preflight_too_large ("/features/cerver/info");
 
 }
 
@@ -943,49 +1167,25 @@ static void test_features_admin_preflight (void) {
 	features_expect_status (&response, "HTTP/1.1 200");
 	features_expect_no_header (&response, "Access-Control-Allow-Headers");
 
-	// more headers than the ones that a response can have
-	char *headers = (char *) malloc (HTTP_CERVER_DEFAULT_MAX_RESPONSE_HEADERS_SIZE + 1);
+	// a list of any size that its request can have
+	char *headers = (char *) malloc (FEATURES_TEST_PREFLIGHT_LIST + 1);
 	test_check_ptr (headers);
-	(void) memset (headers, 'h', HTTP_CERVER_DEFAULT_MAX_RESPONSE_HEADERS_SIZE);
-	headers[HTTP_CERVER_DEFAULT_MAX_RESPONSE_HEADERS_SIZE] = '\0';
+	(void) memset (headers, 'h', FEATURES_TEST_PREFLIGHT_LIST);
+	headers[FEATURES_TEST_PREFLIGHT_LIST] = '\0';
 
 	features_admin_preflight (features_origin, headers, &response);
-	features_expect_status (&response, "HTTP/1.1 431");
-	features_expect_no_header (&response, "Access-Control-Allow-Headers");
+	features_expect_status (&response, "HTTP/1.1 204");
+
+	const char *found = NULL;
+	size_t found_length = 0;
+	test_check_true (http_headers_buffer_find (
+		response.raw, response.header_length - 2,
+		"Access-Control-Allow-Headers", strlen ("Access-Control-Allow-Headers"), &found, &found_length
+	));
+	test_check_unsigned_eq (found_length, FEATURES_TEST_PREFLIGHT_LIST, NULL);
+	test_check_int_eq (memcmp (found, headers, FEATURES_TEST_PREFLIGHT_LIST), 0, NULL);
 
 	free (headers);
-
-}
-
-#define FEATURES_TEST_REJECTED_BODY			((1 << 15) + (1 << 14))
-
-// a client that already sent all its body reads the whole 415, and then the end of the connection
-static void test_features_rejected_multi_part (void) {
-
-	static const char *header = {
-		"POST /features/echo HTTP/1.1\r\nHost: localhost\r\n"
-		"Content-Type: multipart/form-data; boundary=features\r\n"
-	};
-
-	char *request = (char *) malloc (FEATURES_TEST_REJECTED_BODY << 1);
-	test_check_ptr (request);
-
-	const int length = snprintf (
-		request, FEATURES_TEST_REJECTED_BODY, "%sContent-Length: %d\r\n\r\n", header, FEATURES_TEST_REJECTED_BODY
-	);
-
-	(void) memset (request + length, 'b', FEATURES_TEST_REJECTED_BODY);
-
-	FeaturesResponse response;
-	features_request (request, (size_t) length + FEATURES_TEST_REJECTED_BODY, &response);
-	features_expect_status (&response, "HTTP/1.1 415");
-	test_check_unsigned_eq (response.body_length, features_content_length (&response), NULL);
-
-	free (request);
-
-	// the next request is answered
-	features_get ("/features/small", NULL, &response);
-	features_expect_status (&response, "HTTP/1.1 200");
 
 }
 
@@ -1031,6 +1231,74 @@ static void test_features_etag (void) {
 	features_request (head_request, strlen (head_request), &head);
 	features_expect_header (&head, "ETag", etag);
 	test_check_unsigned_eq (head.body_length, 0, NULL);
+
+}
+
+// what cerver takes from the headers of a response when it compresses it and when it answers it
+// with a 304: the same from the list of the response and from a header that was set as bytes
+static void features_filtered (const char *path) {
+
+	FeaturesResponse response;
+	char etag[FEATURES_TEST_VALUE_SIZE] = { 0 };
+	char date[FEATURES_TEST_VALUE_SIZE] = { 0 };
+	char header[FEATURES_TEST_VALUE_SIZE * 2] = { 0 };
+
+	// as it is: its length and every one of its headers, its Date is the only one
+	features_get (path, NULL, &response);
+	features_expect_status (&response, "HTTP/1.1 200");
+	features_expect_header (&response, "Cache-Control", FEATURES_TEST_CACHE_CONTROL);
+	features_expect_header (&response, FEATURES_TEST_KEPT_NAME, FEATURES_TEST_KEPT_VALUE);
+	features_expect_header (&response, "Date", FEATURES_TEST_OWN_DATE);
+	test_check_unsigned_eq (features_header_count (&response, "\r\nDate: "), 1, NULL);
+	test_check_unsigned_eq (features_header_count (&response, "\r\nContent-Length: "), 1, NULL);
+	test_check_unsigned_eq (features_content_length (&response), features_json_length, NULL);
+	test_check_unsigned_eq (response.body_length, features_json_length, NULL);
+	test_check_ptr (features_header (&response, "ETag", etag));
+
+	// its 304 keeps the Cache-Control and the entity tag, never the length nor the type nor the others
+	(void) snprintf (header, sizeof (header), "If-None-Match: %s\r\n", etag);
+	features_get (path, header, &response);
+	features_expect_status (&response, "HTTP/1.1 304");
+	features_expect_header (&response, "Cache-Control", FEATURES_TEST_CACHE_CONTROL);
+	features_expect_header (&response, "ETag", etag);
+	features_expect_no_header (&response, "Content-Length");
+	features_expect_no_header (&response, "Content-Type");
+	features_expect_no_header (&response, FEATURES_TEST_KEPT_NAME);
+	test_check_unsigned_eq (response.body_length, 0, NULL);
+
+	// the Date of the response is one of the headers that a 304 does not keep: it is not found
+	// in the message anymore, so cerver adds its own (the 304 of the list had no Date)
+	test_check_ptr (features_header (&response, "Date", date));
+	test_check (strcmp (date, FEATURES_TEST_OWN_DATE) != 0, "the 304 kept the Date of the response");
+	test_check_unsigned_eq (features_header_count (&response, "\r\nDate: "), 1, NULL);
+
+	// compressed: only the length of the plain body is taken away, and the one of the gzip is added
+	features_get (path, "Accept-Encoding: gzip\r\n", &response);
+	features_expect_status (&response, "HTTP/1.1 200");
+	features_expect_header (&response, "Cache-Control", FEATURES_TEST_CACHE_CONTROL);
+	features_expect_header (&response, FEATURES_TEST_KEPT_NAME, FEATURES_TEST_KEPT_VALUE);
+	features_expect_header (&response, "Content-Type", "application/json");
+	features_expect_header (&response, "Date", FEATURES_TEST_OWN_DATE);
+	test_check_unsigned_eq (features_header_count (&response, "\r\nDate: "), 1, NULL);
+	test_check_unsigned_eq (features_header_count (&response, "\r\nContent-Length: "), 1, NULL);
+	test_check_unsigned_eq (response.body_length, features_content_length (&response), NULL);
+
+	if (http_compression_available ()) {
+		features_expect_header (&response, "Content-Encoding", HTTP_COMPRESSION_ENCODING);
+		test_check (response.body_length < features_json_length, "the body was not compressed");
+	}
+
+	else {
+		test_check_unsigned_eq (response.body_length, features_json_length, NULL);
+	}
+
+}
+
+static void test_features_filtered (void) {
+
+	features_filtered ("/features/listed");
+
+	features_filtered ("/features/raw");
 
 }
 
@@ -1345,12 +1613,29 @@ static void test_features_stream_abort (void) {
 	test_check_str_eq (body + 4, "first", NULL);
 	test_check_unsigned_eq (CERVER_STATS_GET (http_cerver->n_failed_responses), n_failed + 2, NULL);
 
+	// also when the handler did not read the body of the request
+	test_check_int_eq (features_request_end (
+		"POST /features/stream/aborted HTTP/1.0\r\nContent-Length: 64\r\n\r\nbody", raw
+	), ECONNRESET, NULL);
+	body = strstr (raw, "\r\n\r\n");
+	test_check_ptr (body);
+	test_check_str_eq (body + 4, "first", NULL);
+	test_check_unsigned_eq (CERVER_STATS_GET (http_cerver->n_failed_responses), n_failed + 3, NULL);
+
+	// also the one of an authentication, that rejects the request before its body
+	test_check_int_eq (features_request_end (
+		"POST /plain/denied HTTP/1.0\r\nContent-Length: 64\r\n\r\nbody", raw
+	), ECONNRESET, NULL);
+	body = strstr (raw, "\r\n\r\n");
+	test_check_ptr (body);
+	test_check_str_eq (body + 4, "first", NULL);
+
 	// a HEAD is complete
 	test_check_int_eq (features_request_end ("HEAD /features/stream/aborted HTTP/1.0\r\n\r\n", raw), 0, NULL);
 	body = strstr (raw, "\r\n\r\n");
 	test_check_ptr (body);
 	test_check_str_eq (body + 4, "", NULL);
-	test_check_unsigned_eq (CERVER_STATS_GET (http_cerver->n_failed_responses), n_failed + 2, NULL);
+	test_check_unsigned_eq (CERVER_STATS_GET (http_cerver->n_failed_responses), n_failed + 4, NULL);
 
 	// no client left
 	test_check_unsigned_eq (features_aborted_requests (http_cerver), n_aborted, NULL);
@@ -1530,6 +1815,183 @@ static void test_features_metrics (void) {
 }
 
 // the date header can be disabled
+// the response says once that its connection is closed
+static void features_expect_close (const FeaturesResponse *response) {
+
+	if (features_header_count (response, "\r\nConnection: ") != 1) {
+		(void) fprintf (stderr, "unexpected Connection headers in: %.*s\n", (int) response->header_length, response->raw);
+	}
+
+	test_check_unsigned_eq (features_header_count (response, "\r\nConnection: "), 1, NULL);
+	features_expect_header (response, "Connection", HTTP_RESPONSE_CONNECTION_CLOSE);
+
+}
+
+static void features_send (const char *request, FeaturesResponse *response) {
+
+	features_request (request, strlen (request), response);
+
+}
+
+// cerver closes the connection after every response, and each one says it once,
+// whatever the way it was created and sent
+static void test_features_connection (void) {
+
+	FeaturesResponse response;
+	char etag[FEATURES_TEST_VALUE_SIZE] = { 0 };
+	char header[FEATURES_TEST_VALUE_SIZE * 2] = { 0 };
+
+	// a compiled response of cerver
+	features_get ("/features/small", NULL, &response);
+	features_expect_status (&response, "HTTP/1.1 200");
+	features_expect_close (&response);
+	test_check_ptr (features_header (&response, "ETag", etag));
+
+	features_get ("/plain/small", NULL, &response);
+	features_expect_close (&response);
+
+	// its 304
+	(void) snprintf (header, sizeof (header), "If-None-Match: %s\r\n", etag);
+	features_get ("/features/small", header, &response);
+	features_expect_status (&response, "HTTP/1.1 304");
+	features_expect_close (&response);
+
+	// its HEAD
+	features_send ("HEAD /features/small HTTP/1.1\r\nHost: localhost\r\n\r\n", &response);
+	features_expect_status (&response, "HTTP/1.1 200");
+	features_expect_close (&response);
+
+	// a rendered body, plain and compressed
+	features_get ("/features/json", NULL, &response);
+	features_expect_status (&response, "HTTP/1.1 200");
+	features_expect_close (&response);
+
+	features_get ("/features/json", "Accept-Encoding: gzip\r\n", &response);
+	features_expect_status (&response, "HTTP/1.1 200");
+	features_expect_close (&response);
+	test_check_unsigned_eq (features_header_count (&response, "\r\nContent-Length: "), 1, NULL);
+
+	// a response with its own headers
+	features_get ("/features/image", NULL, &response);
+	features_expect_status (&response, "HTTP/1.1 200");
+	features_expect_close (&response);
+
+	// the errors of cerver
+	features_get ("/features/missing", NULL, &response);
+	features_expect_status (&response, "HTTP/1.1 404");
+	features_expect_close (&response);
+
+	features_send ("DELETE /features/small HTTP/1.1\r\nHost: localhost\r\n\r\n", &response);
+	features_expect_close (&response);
+
+	features_send ("GET /features/small HTTP/1.1\r\nHost: localhost\r\nBad Header\r\n\r\n", &response);
+	features_expect_status (&response, "HTTP/1.1 400");
+	features_expect_close (&response);
+
+	// the answer to a preflight
+	features_send (
+		"OPTIONS /features/small HTTP/1.1\r\nHost: localhost\r\n"
+		"Origin: https://ermiry.com\r\nAccess-Control-Request-Method: GET\r\n\r\n",
+		&response
+	);
+
+	features_expect_close (&response);
+
+	// a redirect to the path without its last slash
+	features_get ("/features/small/", NULL, &response);
+	features_expect_close (&response);
+
+	// a stream, chunked and until the connection is closed
+	features_get ("/features/stream", NULL, &response);
+	features_expect_header (&response, "Transfer-Encoding", HTTP_STREAM_CHUNKED_ENCODING);
+	features_expect_close (&response);
+
+	features_send ("GET /features/stream HTTP/1.0\r\n\r\n", &response);
+	features_expect_close (&response);
+
+	// a file, its 304 and a range of it
+	features_get ("/index.html", NULL, &response);
+	features_expect_status (&response, "HTTP/1.1 200");
+	features_expect_close (&response);
+	test_check_ptr (features_header (&response, "ETag", etag));
+
+	(void) snprintf (header, sizeof (header), "If-None-Match: %s\r\n", etag);
+	features_get ("/index.html", header, &response);
+	features_expect_status (&response, "HTTP/1.1 304");
+	features_expect_close (&response);
+
+	features_get ("/features/video", "Range: bytes=0-15\r\n", &response);
+	features_expect_status (&response, "HTTP/1.1 206");
+	features_expect_close (&response);
+	features_expect_header (&response, "Content-Range", NULL);
+	test_check_unsigned_eq (response.body_length, features_content_length (&response), NULL);
+
+	// a body without its length
+	features_get ("/features/created", NULL, &response);
+	features_expect_status (&response, "HTTP/1.1 201");
+	features_expect_close (&response);
+	features_expect_no_header (&response, "Content-Length");
+	test_check_str_eq (response.body, features_stream_first, NULL);
+
+	// a response that already says it is not told twice
+	features_get ("/features/connection", NULL, &response);
+	features_expect_status (&response, "HTTP/1.1 200");
+	features_expect_close (&response);
+	test_check_str_eq (response.body, features_stream_first, NULL);
+
+	// the admin routes
+	features_get ("/cerver/stats", NULL, &response);
+	features_expect_close (&response);
+
+}
+
+// a header can be repeated, and they arrive in the order that the handler added them
+static void test_features_repeated_headers (void) {
+
+	FeaturesResponse response;
+
+	features_get ("/features/cookies", NULL, &response);
+	features_expect_status (&response, "HTTP/1.1 200");
+
+	test_check_unsigned_eq (features_header_count (&response, "\r\nSet-Cookie: "), 2, NULL);
+	features_expect_header (&response, features_trace_name, features_trace_value);
+
+	const char *first = strstr (response.raw, "\r\nSet-Cookie: session=first; Path=/\r\n");
+	const char *trace = strstr (response.raw, "\r\nX-Trace: abc-123\r\n");
+	const char *second = strstr (response.raw, "\r\nSet-Cookie: theme=dark; Path=/\r\n");
+	const char *type = strstr (response.raw, "\r\nContent-Type: ");
+	const char *date = strstr (response.raw, "\r\nDate: ");
+
+	test_check_ptr (first);
+	test_check_ptr (trace);
+	test_check_ptr (second);
+	test_check_ptr (type);
+	test_check_ptr (date);
+
+	test_check (first < trace, NULL);
+	test_check (trace < second, NULL);
+	test_check (second < type, NULL);
+
+	// the headers that cerver adds for the request go after the ones of the response
+	test_check (type < date, NULL);
+
+	features_expect_close (&response);
+	test_check_str_eq (response.body, features_stream_first, NULL);
+
+	// the 304 of the response keeps none of them
+	char etag[FEATURES_TEST_VALUE_SIZE] = { 0 };
+	char header[FEATURES_TEST_VALUE_SIZE * 2] = { 0 };
+	test_check_ptr (features_header (&response, "ETag", etag));
+
+	(void) snprintf (header, sizeof (header), "If-None-Match: %s\r\n", etag);
+	features_get ("/features/cookies", header, &response);
+	features_expect_status (&response, "HTTP/1.1 304");
+	test_check_unsigned_eq (features_header_count (&response, "\r\nSet-Cookie: "), 0, NULL);
+	features_expect_no_header (&response, features_trace_name);
+	features_expect_close (&response);
+
+}
+
 static void test_features_without_date (void) {
 
 	HttpCerver *http_cerver = (HttpCerver *) features_cerver->cerver_data;
@@ -1545,13 +2007,14 @@ static void test_features_without_date (void) {
 
 #pragma endregion
 
-void http_tests_features (void) {
+// the features of a cerver that handles its connections with a model: a thread for each one, or event loops
+static void features_tests_model (const CerverHandlerType handler_type) {
 
-	(void) printf ("Testing HTTP features...\n");
+	features_handler_type = handler_type;
+
+	(void) printf ("\t%s\n", cerver_handler_type_to_string (handler_type));
 
 	(void) alarm (FEATURES_TEST_ALARM);
-
-	features_json_create ();
 
 	features_cerver_start ();
 
@@ -1559,12 +2022,14 @@ void http_tests_features (void) {
 	test_features_request_id ();
 	test_features_client_ip ();
 	test_features_cors ();
-	test_features_admin_preflight ();
 	test_features_rejected_multi_part ();
+	test_features_admin_preflight ();
+	test_features_preflight_too_large ();
 	test_features_etag ();
 	test_features_static_files ();
 	test_features_compression ();
 	test_features_own ();
+	test_features_filtered ();
 	test_features_stream ();
 	test_features_without_body ();
 	test_features_stream_abort ();
@@ -1572,11 +2037,26 @@ void http_tests_features (void) {
 	test_features_named_headers ();
 	test_features_chunked_body ();
 	test_features_metrics ();
+	test_features_connection ();
+	test_features_repeated_headers ();
 	test_features_without_date ();
 
 	features_cerver_stop ();
 
 	(void) alarm (0);
+
+	features_handler_type = CERVER_HANDLER_TYPE_THREADS;
+
+}
+
+void http_tests_features (void) {
+
+	(void) printf ("Testing HTTP features...\n");
+
+	features_json_create ();
+
+	features_tests_model (CERVER_HANDLER_TYPE_THREADS);
+	features_tests_model (CERVER_HANDLER_TYPE_EVENTS);
 
 	(void) printf ("Done!\n");
 

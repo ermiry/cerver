@@ -83,6 +83,9 @@ typedef struct FileReceiveWait {
 #define FILES_RECEIVE_OPEN_FLAGS		(O_CREAT | O_WRONLY | O_EXCL | O_CLOEXEC)
 #define FILES_RECEIVE_FILE_MODE			0777
 
+// the bytes that a file of a connection with TLS is decrypted in: 2^16
+#define FILES_RECEIVE_DECRYPTED_SIZE	65536
+
 #pragma region receive
 
 // move from socket to pipe buffer
@@ -263,16 +266,16 @@ static u64 file_receive_now (void) {
 }
 
 // waits for the next bytes of the file until their deadline: the socket of a cerver that polls has no timeout
-// of its own
+// of its own, and the records of TLS without data never bring one
 // returns true when the socket can be read
 static bool file_receive_wait_bytes (const Connection *connection, const struct timespec *deadline) {
 
 	const int sock_fd = connection->socket->sock_fd;
 
-	bool ready = false;
+	bool ready = (sock_fd >= 0) && socket_pending (connection->socket);
 
 	// a socket that was closed is not waited for
-	bool waiting = (sock_fd >= 0);
+	bool waiting = (sock_fd >= 0) && !ready;
 	while (waiting) {
 		struct pollfd descriptor = { sock_fd, POLLIN, 0 };
 
@@ -385,6 +388,61 @@ static u8 file_receive_write_all (
 
 }
 
+// with TLS the bytes of the socket are encrypted: they can not go to the file with splice (),
+// they are decrypted to a buffer and written
+static u8 file_receive_decrypted (
+	Connection *connection, size_t filelen, int file_fd, const u32 min_rate
+) {
+
+	u8 retval = 1;
+
+	char *buffer = (char *) malloc (FILES_RECEIVE_DECRYPTED_SIZE);
+	if (buffer) {
+		FileReceiveWait wait = { file_receive_wait_timeout (connection), min_rate, 0, 0, { 0, 0 } };
+		file_receive_wait_start (&wait);
+
+		bool failed = false;
+		while (!failed && filelen) {
+			const size_t chunk = (filelen < FILES_RECEIVE_DECRYPTED_SIZE) ? filelen : FILES_RECEIVE_DECRYPTED_SIZE;
+
+			// a read that does not wait: records without data are not bytes of the file
+			const ssize_t received = file_receive_wait (connection, &wait) ?
+				socket_receive (connection->socket, buffer, chunk, MSG_DONTWAIT) : 0;
+
+			if (received > 0) {
+				failed = file_receive_write_all (file_fd, buffer, (size_t) received);
+				filelen -= (size_t) received;
+				wait.received += (u64) received;
+
+				file_receive_wait_start (&wait);
+			}
+
+			else {
+				// a read that brought no bytes of the file after their deadline ends it
+				failed = !file_receive_internal_retry (received) || !socket_deadline_remaining (&wait.deadline);
+			}
+		}
+
+		free (buffer);
+
+		if (!failed && !filelen) retval = 0;
+	}
+
+	return retval;
+
+}
+
+// the rest of the file goes through splice (), or through the TLS of the socket
+static u8 file_receive_select (
+	Connection *connection, size_t filelen, int file_fd, const u32 min_rate
+) {
+
+	return connection->socket->tls ?
+		file_receive_decrypted (connection, filelen, file_fd, min_rate) :
+		file_receive_internal (connection, filelen, file_fd, min_rate);
+
+}
+
 // a file that was not received complete is removed, so no partial file is left with its name
 static void file_receive_discard (char **saved_filename) {
 
@@ -441,7 +499,7 @@ static u8 file_receive_with_fd (
 			file_header->len, file_data_len, real_filelen
 		);
 		#endif
-		if (!file_receive_internal (
+		if (!file_receive_select (
 			connection,
 			real_filelen,
 			file_fd, min_rate

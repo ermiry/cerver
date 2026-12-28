@@ -45,50 +45,51 @@ static const char *HEADER_WEB_SOCKET_VERSION = { "Sec-WebSocket-Version" };
 
 static const char *HEADER_OTHER = { "Undefined" };
 
+static const char *content_type_header = { "Content-Type: application/json\r\n" };
 static const char *content_length_header = { "Content-Length: 128\r\n" };
 
 static void test_http_headers_get_string (void) {
 
-	test_check_str_eq (http_header_string (HTTP_HEADER_ACCEPT), HEADER_ACCEPT, NULL);
-	test_check_str_eq (http_header_string (HTTP_HEADER_ACCEPT_CHARSET), HEADER_ACCEPT_CHARSET, NULL);
-	test_check_str_eq (http_header_string (HTTP_HEADER_ACCEPT_ENCODING), HEADER_ACCEPT_ENCODING, NULL);
-	test_check_str_eq (http_header_string (HTTP_HEADER_ACCEPT_LANGUAGE), HEADER_ACCEPT_LANGUAGE, NULL);
+	test_check_str_eq (http_header_to_string (HTTP_HEADER_ACCEPT), HEADER_ACCEPT, NULL);
+	test_check_str_eq (http_header_to_string (HTTP_HEADER_ACCEPT_CHARSET), HEADER_ACCEPT_CHARSET, NULL);
+	test_check_str_eq (http_header_to_string (HTTP_HEADER_ACCEPT_ENCODING), HEADER_ACCEPT_ENCODING, NULL);
+	test_check_str_eq (http_header_to_string (HTTP_HEADER_ACCEPT_LANGUAGE), HEADER_ACCEPT_LANGUAGE, NULL);
 
-	test_check_str_eq (http_header_string (HTTP_HEADER_ACCESS_CONTROL_REQUEST_HEADERS), HEADER_ACCESS_CONTROL_REQUEST_HEADERS, NULL);
+	test_check_str_eq (http_header_to_string (HTTP_HEADER_ACCESS_CONTROL_REQUEST_HEADERS), HEADER_ACCESS_CONTROL_REQUEST_HEADERS, NULL);
 
-	test_check_str_eq (http_header_string (HTTP_HEADER_AUTHORIZATION), HEADER_AUTHORIZATION, NULL);
+	test_check_str_eq (http_header_to_string (HTTP_HEADER_AUTHORIZATION), HEADER_AUTHORIZATION, NULL);
 
-	test_check_str_eq (http_header_string (HTTP_HEADER_CACHE_CONTROL), HEADER_CACHE_CONTROL, NULL);
+	test_check_str_eq (http_header_to_string (HTTP_HEADER_CACHE_CONTROL), HEADER_CACHE_CONTROL, NULL);
 
-	test_check_str_eq (http_header_string (HTTP_HEADER_CONNECTION), HEADER_CONNECTION, NULL);
+	test_check_str_eq (http_header_to_string (HTTP_HEADER_CONNECTION), HEADER_CONNECTION, NULL);
 
-	test_check_str_eq (http_header_string (HTTP_HEADER_CONTENT_LENGTH), HEADER_CONTENT_LENGTH, NULL);
-	test_check_str_eq (http_header_string (HTTP_HEADER_CONTENT_TYPE), HEADER_CONTENT_TYPE, NULL);
+	test_check_str_eq (http_header_to_string (HTTP_HEADER_CONTENT_LENGTH), HEADER_CONTENT_LENGTH, NULL);
+	test_check_str_eq (http_header_to_string (HTTP_HEADER_CONTENT_TYPE), HEADER_CONTENT_TYPE, NULL);
 
-	test_check_str_eq (http_header_string (HTTP_HEADER_COOKIE), HEADER_COOKIE, NULL);
+	test_check_str_eq (http_header_to_string (HTTP_HEADER_COOKIE), HEADER_COOKIE, NULL);
 
-	test_check_str_eq (http_header_string (HTTP_HEADER_DATE), HEADER_DATE, NULL);
+	test_check_str_eq (http_header_to_string (HTTP_HEADER_DATE), HEADER_DATE, NULL);
 
-	test_check_str_eq (http_header_string (HTTP_HEADER_EXPECT), HEADER_EXPECT, NULL);
+	test_check_str_eq (http_header_to_string (HTTP_HEADER_EXPECT), HEADER_EXPECT, NULL);
 
-	test_check_str_eq (http_header_string (HTTP_HEADER_HOST), HEADER_HOST, NULL);
+	test_check_str_eq (http_header_to_string (HTTP_HEADER_HOST), HEADER_HOST, NULL);
 
-	test_check_str_eq (http_header_string (HTTP_HEADER_ORIGIN), HEADER_ORIGIN, NULL);
+	test_check_str_eq (http_header_to_string (HTTP_HEADER_ORIGIN), HEADER_ORIGIN, NULL);
 
-	test_check_str_eq (http_header_string (HTTP_HEADER_PROXY_AUTHORIZATION), HEADER_PROXY_AUTHORIZATION, NULL);
+	test_check_str_eq (http_header_to_string (HTTP_HEADER_PROXY_AUTHORIZATION), HEADER_PROXY_AUTHORIZATION, NULL);
 
-	test_check_str_eq (http_header_string (HTTP_HEADER_UPGRADE), HEADER_UPGRADE, NULL);
+	test_check_str_eq (http_header_to_string (HTTP_HEADER_UPGRADE), HEADER_UPGRADE, NULL);
 
-	test_check_str_eq (http_header_string (HTTP_HEADER_USER_AGENT), HEADER_USER_AGENT, NULL);
+	test_check_str_eq (http_header_to_string (HTTP_HEADER_USER_AGENT), HEADER_USER_AGENT, NULL);
 
-	test_check_str_eq (http_header_string (HTTP_HEADER_SEC_WEBSOCKET_KEY), HEADER_WEB_SOCKET_KEY, NULL);
-	test_check_str_eq (http_header_string (HTTP_HEADER_SEC_WEBSOCKET_VERSION), HEADER_WEB_SOCKET_VERSION, NULL);
+	test_check_str_eq (http_header_to_string (HTTP_HEADER_SEC_WEBSOCKET_KEY), HEADER_WEB_SOCKET_KEY, NULL);
+	test_check_str_eq (http_header_to_string (HTTP_HEADER_SEC_WEBSOCKET_VERSION), HEADER_WEB_SOCKET_VERSION, NULL);
 
-	test_check_str_eq (http_header_string (HTTP_HEADER_UNDEFINED), HEADER_OTHER, NULL);
-	test_check_str_eq (http_header_string ((const http_header) 73), HEADER_OTHER, NULL);
-	test_check_str_eq (http_header_string ((const http_header) 85), HEADER_OTHER, NULL);
-	test_check_str_eq (http_header_string ((const http_header) 100), HEADER_OTHER, NULL);
-	test_check_str_eq (http_header_string ((const http_header) 1024), HEADER_OTHER, NULL);
+	test_check_str_eq (http_header_to_string (HTTP_HEADER_UNDEFINED), HEADER_OTHER, NULL);
+	test_check_str_eq (http_header_to_string ((const http_header) 73), HEADER_OTHER, NULL);
+	test_check_str_eq (http_header_to_string ((const http_header) 85), HEADER_OTHER, NULL);
+	test_check_str_eq (http_header_to_string ((const http_header) 100), HEADER_OTHER, NULL);
+	test_check_str_eq (http_header_to_string ((const http_header) 1024), HEADER_OTHER, NULL);
 
 }
 
@@ -138,46 +139,46 @@ static void test_http_headers_get_type_by_string (void) {
 
 static void test_http_header_type_by_string (void) {
 
-	test_check_ptr (http_header_string (HTTP_HEADER_ACCEPT));
-	test_check_ptr (http_header_string (HTTP_HEADER_ACCEPT_CHARSET));
-	test_check_ptr (http_header_string (HTTP_HEADER_ACCEPT_ENCODING));
-	test_check_ptr (http_header_string (HTTP_HEADER_ACCEPT_LANGUAGE));
+	test_check_ptr (http_header_to_string (HTTP_HEADER_ACCEPT));
+	test_check_ptr (http_header_to_string (HTTP_HEADER_ACCEPT_CHARSET));
+	test_check_ptr (http_header_to_string (HTTP_HEADER_ACCEPT_ENCODING));
+	test_check_ptr (http_header_to_string (HTTP_HEADER_ACCEPT_LANGUAGE));
 
-	test_check_ptr (http_header_string (HTTP_HEADER_ACCESS_CONTROL_REQUEST_HEADERS));
+	test_check_ptr (http_header_to_string (HTTP_HEADER_ACCESS_CONTROL_REQUEST_HEADERS));
 
-	test_check_ptr (http_header_string (HTTP_HEADER_AUTHORIZATION));
+	test_check_ptr (http_header_to_string (HTTP_HEADER_AUTHORIZATION));
 
-	test_check_ptr (http_header_string (HTTP_HEADER_CACHE_CONTROL));
+	test_check_ptr (http_header_to_string (HTTP_HEADER_CACHE_CONTROL));
 
-	test_check_ptr (http_header_string (HTTP_HEADER_CONNECTION));
+	test_check_ptr (http_header_to_string (HTTP_HEADER_CONNECTION));
 
-	test_check_ptr (http_header_string (HTTP_HEADER_CONTENT_LENGTH));
-	test_check_ptr (http_header_string (HTTP_HEADER_CONTENT_TYPE));
+	test_check_ptr (http_header_to_string (HTTP_HEADER_CONTENT_LENGTH));
+	test_check_ptr (http_header_to_string (HTTP_HEADER_CONTENT_TYPE));
 
-	test_check_ptr (http_header_string (HTTP_HEADER_COOKIE));
+	test_check_ptr (http_header_to_string (HTTP_HEADER_COOKIE));
 
-	test_check_ptr (http_header_string (HTTP_HEADER_DATE));
+	test_check_ptr (http_header_to_string (HTTP_HEADER_DATE));
 
-	test_check_ptr (http_header_string (HTTP_HEADER_EXPECT));
+	test_check_ptr (http_header_to_string (HTTP_HEADER_EXPECT));
 
-	test_check_ptr (http_header_string (HTTP_HEADER_HOST));
+	test_check_ptr (http_header_to_string (HTTP_HEADER_HOST));
 
-	test_check_ptr (http_header_string (HTTP_HEADER_ORIGIN));
+	test_check_ptr (http_header_to_string (HTTP_HEADER_ORIGIN));
 
-	test_check_ptr (http_header_string (HTTP_HEADER_PROXY_AUTHORIZATION));
+	test_check_ptr (http_header_to_string (HTTP_HEADER_PROXY_AUTHORIZATION));
 
-	test_check_ptr (http_header_string (HTTP_HEADER_UPGRADE));
+	test_check_ptr (http_header_to_string (HTTP_HEADER_UPGRADE));
 
-	test_check_ptr (http_header_string (HTTP_HEADER_USER_AGENT));
+	test_check_ptr (http_header_to_string (HTTP_HEADER_USER_AGENT));
 
-	test_check_ptr (http_header_string (HTTP_HEADER_SEC_WEBSOCKET_KEY));
-	test_check_ptr (http_header_string (HTTP_HEADER_SEC_WEBSOCKET_VERSION));
+	test_check_ptr (http_header_to_string (HTTP_HEADER_SEC_WEBSOCKET_KEY));
+	test_check_ptr (http_header_to_string (HTTP_HEADER_SEC_WEBSOCKET_VERSION));
 
-	test_check_str_eq (http_header_string (HTTP_HEADER_UNDEFINED), HEADER_OTHER, NULL);
-	test_check_str_eq (http_header_string ((const http_header) 73), HEADER_OTHER, NULL);
-	test_check_str_eq (http_header_string ((const http_header) 85), HEADER_OTHER, NULL);
-	test_check_str_eq (http_header_string ((const http_header) 100), HEADER_OTHER, NULL);
-	test_check_str_eq (http_header_string ((const http_header) 1024), HEADER_OTHER, NULL);
+	test_check_str_eq (http_header_to_string (HTTP_HEADER_UNDEFINED), HEADER_OTHER, NULL);
+	test_check_str_eq (http_header_to_string ((const http_header) 73), HEADER_OTHER, NULL);
+	test_check_str_eq (http_header_to_string ((const http_header) 85), HEADER_OTHER, NULL);
+	test_check_str_eq (http_header_to_string ((const http_header) 100), HEADER_OTHER, NULL);
+	test_check_str_eq (http_header_to_string ((const http_header) 1024), HEADER_OTHER, NULL);
 
 }
 
@@ -195,14 +196,28 @@ static void test_http_header_set (void) {
 
 }
 
-static void test_http_header_print (void) {
+// a value that does not fit is truncated and its length is the one that was kept
+static void test_http_header_set_truncated (void) {
 
-	const char *content_type = "application/json";
+	char long_value[HTTP_HEADER_VALUE_SIZE * 2] = { 0 };
+	(void) memset (long_value, 'a', sizeof (long_value) - 1);
+
+	HttpHeader header;
+	http_header_set (&header, "%s", long_value);
+
+	test_check_int_eq (header.len, (int) strlen (header.value), "the length of a truncated header is not the one that was kept");
+
+}
+
+static void test_http_header_print (void) {
 
 	HttpHeader header;
 
 	// "Content-Type: application/json\r\n"
-	http_header_set (&header, "Content-Type: %s\r\n", content_type);
+	http_header_set (&header, "%s", content_type_header);
+
+	test_check_str_eq (header.value, content_type_header, NULL);
+	test_check_int_eq (header.len, (int) strlen (content_type_header), NULL);
 
 	http_header_print (&header);
 
@@ -262,51 +277,15 @@ static void test_http_header_descriptions (void) {
 
 }
 
-static void test_http_header_name_is_valid (void) {
-
-	char name[HTTP_HEADER_NAME_MAX + 1];
-	(void) memset (name, 'n', HTTP_HEADER_NAME_MAX + 1);
-
-	test_check_true (http_header_name_is_valid ("X-Custom_1", strlen ("X-Custom_1")));
-	test_check_true (http_header_name_is_valid (name, HTTP_HEADER_NAME_MAX));
-	test_check_false (http_header_name_is_valid (name, HTTP_HEADER_NAME_MAX + 1));
-
-	test_check_false (http_header_name_is_valid (NULL, 1));
-	test_check_false (http_header_name_is_valid ("", 0));
-	test_check_false (http_header_name_is_valid ("X Custom", strlen ("X Custom")));
-	test_check_false (http_header_name_is_valid ("X:Custom", strlen ("X:Custom")));
-	test_check_false (http_header_name_is_valid ("X\r\nCustom", strlen ("X\r\nCustom")));
-	test_check_false (http_header_name_is_valid ("X\0C", 3));
-
-}
-
-static void test_http_header_value_is_valid (void) {
-
-	test_check_true (http_header_value_is_valid ("", 0));
-	test_check_true (http_header_value_is_valid ("a value\twith \xc3\xb1", strlen ("a value\twith \xc3\xb1")));
-
-	test_check_false (http_header_value_is_valid (NULL, 0));
-	test_check_false (http_header_value_is_valid ("\rvalue", strlen ("\rvalue")));
-	test_check_false (http_header_value_is_valid ("va\nlue", strlen ("va\nlue")));
-	test_check_false (http_header_value_is_valid ("value\r\n", strlen ("value\r\n")));
-	test_check_false (http_header_value_is_valid ("va\0lue", 6));
-
-	// only the bytes of the value are read
-	test_check_true (http_header_value_is_valid ("value\r\n", strlen ("value")));
-
-}
-
 #pragma region list
-
-#define LIST_REPLACE_MAX_LENGTH			64
-#define LIST_REPLACE_FIELDS				300
-
-// the lines "Via: v\r\n" that fill a list
-#define LIST_LIMIT_FIELDS				(HTTP_HEADERS_LENGTH_DEFAULT >> 3)
 
 #define LIST_LONG_VALUE_SIZE		300
 #define LIST_MANY_FIELDS			40
 #define LIST_FILL_VALUE_SIZE		1000
+#define LIST_REPLACE_MAX_LENGTH		64
+#define LIST_REPLACE_FIELDS			300
+// the lines "Via: v\r\n" that fill a list
+#define LIST_LIMIT_FIELDS			(HTTP_HEADERS_LENGTH_DEFAULT >> 3)
 #define LIST_NUMBER_SIZE			16
 
 static const char *list_json = { "application/json" };
@@ -858,11 +837,9 @@ void http_tests_headers (void) {
 
 	test_http_header_set ();
 
+	test_http_header_set_truncated ();
+
 	test_http_header_print ();
-
-	test_http_header_name_is_valid ();
-
-	test_http_header_value_is_valid ();
 
 	(void) printf ("Done!\n");
 

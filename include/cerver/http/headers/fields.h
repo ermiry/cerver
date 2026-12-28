@@ -208,17 +208,17 @@ CERVER_PRIVATE u8 http_headers_set_with_name (
 );
 
 /**
- * @brief Logs why a header was not added to a list: its value is not valid or it does not fit.
+ * @brief Logs why a header was not added to a list: its name or its value is not valid, or it does not fit.
  *
- * The log has the name and the length of the header, never its value.
+ * The log has the name of the header, when it is valid, and its length, never its value.
  *
  * @param[in] headers the list, it must not be NULL
- * @param[in] type the type of the header
+ * @param[in] name the name of the header, it must not be NULL
  * @param[in] value the value, it must not be NULL
  * @param[in] value_length its length
  */
 CERVER_PRIVATE void http_headers_log_rejected (
-	const HttpHeaders *headers, const http_header type,
+	const HttpHeaders *headers, const char *name,
 	const char *value, const size_t value_length
 );
 

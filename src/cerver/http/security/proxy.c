@@ -11,7 +11,7 @@
 
 #include "cerver/http/core/http.h"
 #include "cerver/http/core/internal.h"
-#include "cerver/http/headers/header.h"
+#include "cerver/http/headers/fields.h"
 #include "cerver/http/requests/request.h"
 #include "cerver/http/security/proxy.h"
 
@@ -26,7 +26,7 @@ static const char http_proxy_prefix_separator = '/';
 static const char http_proxy_list_separator = ',';
 
 // the loopback and the private networks (RFC 1918, RFC 4193) and the link local ones
-static const char *const http_proxy_private_cidrs[] = {
+static const char *http_proxy_private_cidrs[] = {
 	"127.0.0.0/8",
 	"10.0.0.0/8",
 	"172.16.0.0/12",
@@ -42,7 +42,9 @@ static const char *const http_proxy_private_cidrs[] = {
 static HttpProxyNetwork http_proxy_private_networks[HTTP_PROXY_PRIVATE_NETWORKS];
 static pthread_once_t http_proxy_private_networks_once = PTHREAD_ONCE_INIT;
 
-const char *http_trusted_proxies_string (
+static const char *http_trusted_proxies_undefined = { "Undefined" };
+
+const char *http_trusted_proxies_to_string (
 	const HttpTrustedProxies trusted_proxies
 ) {
 
@@ -52,7 +54,7 @@ const char *http_trusted_proxies_string (
 		#undef XX
 	}
 
-	return http_trusted_proxies_string (HTTP_TRUSTED_PROXIES_NONE);
+	return http_trusted_proxies_undefined;
 
 }
 

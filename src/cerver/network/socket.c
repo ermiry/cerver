@@ -22,6 +22,8 @@
 #include "cerver/network/internal.h"
 #include "cerver/network/socket.h"
 
+#include "cerver/tls/internal.h"
+
 #pragma region recycle
 
 static FreeList socket_recycled = FREELIST_INITIALIZER (
@@ -92,6 +94,8 @@ Socket *socket_new (void) {
 		socket->references = 1;
 
 		socket->recycle_next = NULL;
+
+		socket->tls = NULL;
 	}
 
 	return socket;
@@ -122,6 +126,9 @@ void socket_delete (void *socket_ptr) {
 		// a send that another thread started finishes before the socket is reused
 		(void) pthread_mutex_lock (&socket->write_mutex_storage);
 		(void) pthread_mutex_unlock (&socket->write_mutex_storage);
+
+		tls_connection_delete (socket->tls);
+		socket->tls = NULL;
 
 		socket_recycle (socket);
 	}
@@ -167,11 +174,18 @@ int socket_close (Socket *socket) {
 	int retval = 0;
 
 	if (socket) {
+		// the close_notify of an orderly close goes before the shutdown (RFC 8446 section 6.1)
+		if (socket->tls) tls_connection_close (socket->tls);
+
 		socket_close_wait_sends (socket);
 
 		(void) pthread_mutex_lock (&socket->close_mutex);
 		const int sock_fd = socket->sock_fd;
 		socket->sock_fd = -1;
+
+		// a thread that still has the socket never reaches the fd that another connection takes
+		if (socket->tls) tls_connection_detach (socket->tls);
+
 		(void) pthread_mutex_unlock (&socket->close_mutex);
 
 		// it can wait for the SO_LINGER of the application, and the mutex is also of the ones that end the connection
@@ -187,14 +201,87 @@ int socket_close (Socket *socket) {
 void socket_replace (Socket *socket, const int fd) {
 
 	if (socket) {
+		// a send can still use the TLS that is deleted here
+		socket_close_wait_sends (socket);
+
 		(void) pthread_mutex_lock (&socket->close_mutex);
 
 		const int previous = socket->sock_fd;
 		socket->sock_fd = fd;
+
+		// the TLS was of the previous fd
+		tls_connection_delete (socket->tls);
+		socket->tls = NULL;
+
 		(void) pthread_mutex_unlock (&socket->close_mutex);
 
 		if (previous >= 0) (void) close (previous);
+
+		if (socket->write_mutex) (void) pthread_mutex_unlock (socket->write_mutex);
 	}
+
+}
+
+void socket_set_tls (Socket *socket, struct _TlsConnection *tls) {
+
+	// a send that saw the socket without TLS ends first
+	if (socket->write_mutex) (void) pthread_mutex_lock (socket->write_mutex);
+	(void) pthread_mutex_lock (&socket->close_mutex);
+
+	tls_connection_delete (socket->tls);
+	socket->tls = tls;
+
+	(void) pthread_mutex_unlock (&socket->close_mutex);
+	if (socket->write_mutex) (void) pthread_mutex_unlock (socket->write_mutex);
+
+}
+
+void socket_end_writes (Socket *socket) {
+
+	if (socket) {
+		// the close_notify goes before the FIN (RFC 8446 section 6.1)
+		if (socket->tls) tls_connection_close (socket->tls);
+
+		(void) pthread_mutex_lock (&socket->close_mutex);
+		if (socket->sock_fd >= 0) (void) shutdown (socket->sock_fd, SHUT_WR);
+		(void) pthread_mutex_unlock (&socket->close_mutex);
+	}
+
+}
+
+ssize_t socket_receive (Socket *socket, void *buffer, const size_t size, const int flags) {
+
+	ssize_t received = -1;
+
+	if (socket->tls) {
+		received = tls_connection_receive (socket->tls, buffer, size, flags);
+	}
+
+	else {
+		received = recv (socket->sock_fd, buffer, size, flags);
+	}
+
+	return received;
+
+}
+
+bool socket_pending (Socket *socket) {
+
+	return socket->tls ? tls_connection_pending (socket->tls) : false;
+
+}
+
+int socket_peek (Socket *socket) {
+
+	int retval = 1;
+
+	if (!socket->tls || !tls_connection_pending (socket->tls)) {
+		char byte = 0;
+		const ssize_t peeked = recv (socket->sock_fd, &byte, sizeof (byte), MSG_PEEK | MSG_DONTWAIT);
+		retval = (peeked > 0) ? 1 : (int) peeked;
+	}
+
+	return retval;
 
 }
 
@@ -295,7 +382,7 @@ static int socket_wait_part (const int remaining, const bool *cancelled) {
 // waits until a full socket can be written again, its deadline ends or another thread sets the flag, that can be NULL
 // the flag only ends the wait of a socket that is full, the client of any other one is reading
 // returns true if it can be written
-static bool socket_wait_writable_or_cancelled (
+bool socket_wait_writable_or_cancelled (
 	const int sock_fd, const struct timespec *deadline, const bool *cancelled
 ) {
 
@@ -412,6 +499,10 @@ u8 socket_send_vector_until_cancelled (
 	int flags, const struct timespec *deadline, const bool *cancelled,
 	size_t *sent, int *error
 ) {
+
+	if (socket->tls) {
+		return tls_connection_send_vector_until (socket->tls, parts, n_parts, deadline, cancelled, sent, error);
+	}
 
 	u8 retval = 0;
 
@@ -559,21 +650,41 @@ static size_t socket_send_file_room (const int sock_fd, const size_t pending) {
 // so sendfile () can block longer than what is left of the deadline:
 // it waits until the socket can be written before the deadline, and sends only what fits in its buffer
 // returns the bytes to send, 0 if the deadline expired or the flag was set
-static size_t socket_send_file_ready (
-	const int sock_fd, const bool blocking,
+size_t socket_file_send_ready (
+	const SocketFileSend *send,
 	const struct timespec *deadline, const bool *cancelled, const size_t pending
 ) {
 
 	size_t count = 0;
 
-	if (socket_send_file_limit (sock_fd, blocking, deadline)) {
-		if (!blocking) count = pending;
-		else if (socket_wait_writable_or_cancelled (sock_fd, deadline, cancelled)) {
-			count = socket_send_file_room (sock_fd, pending);
+	if (socket_send_file_limit (send->sock_fd, send->blocking, deadline)) {
+		if (!send->blocking) count = pending;
+		else if (socket_wait_writable_or_cancelled (send->sock_fd, deadline, cancelled)) {
+			count = socket_send_file_room (send->sock_fd, pending);
 		}
 	}
 
 	return count;
+
+}
+
+void socket_file_send_start (SocketFileSend *send, const int sock_fd) {
+
+	(void) memset (send, 0, sizeof (SocketFileSend));
+
+	send->sock_fd = sock_fd;
+	send->blocking = socket_is_blocking (sock_fd);
+
+	socklen_t size = sizeof (struct timeval);
+	send->restore = send->blocking && !getsockopt (sock_fd, SOL_SOCKET, SO_SNDTIMEO, &send->timeout, &size);
+
+}
+
+void socket_file_send_end (const SocketFileSend *send) {
+
+	if (send->restore) {
+		(void) setsockopt (send->sock_fd, SOL_SOCKET, SO_SNDTIMEO, &send->timeout, sizeof (struct timeval));
+	}
 
 }
 
@@ -587,23 +698,22 @@ u8 socket_send_file_until_cancelled (
 	size_t *sent, int *error
 ) {
 
+	if (socket->tls) {
+		return tls_connection_send_file_until (socket->tls, file_fd, offset, size, deadline, cancelled, sent, error);
+	}
+
 	u8 retval = 0;
 
 	size_t total = 0;
 	int failure = 0;
 
 	const int sock_fd = socket->sock_fd;
-	const bool blocking = socket_is_blocking (sock_fd);
 
-	// the send timeout of the socket is restored after the file
-	struct timeval original = CERVER_ZERO_INITIALIZER;
-	socklen_t original_size = sizeof (struct timeval);
-	const bool restore = blocking && !getsockopt (
-		sock_fd, SOL_SOCKET, SO_SNDTIMEO, &original, &original_size
-	);
+	SocketFileSend file;
+	socket_file_send_start (&file, sock_fd);
 
 	while (total < size) {
-		const size_t count = socket_send_file_ready (sock_fd, blocking, deadline, cancelled, size - total);
+		const size_t count = socket_file_send_ready (&file, deadline, cancelled, size - total);
 		if (!count) {
 			failure = EAGAIN;
 			retval = 1;
@@ -628,9 +738,7 @@ u8 socket_send_file_until_cancelled (
 		total += (size_t) result;
 	}
 
-	if (restore) {
-		(void) setsockopt (sock_fd, SOL_SOCKET, SO_SNDTIMEO, &original, sizeof (struct timeval));
-	}
+	socket_file_send_end (&file);
 
 	socket_send_result (sent, total, error, retval ? failure : 0);
 

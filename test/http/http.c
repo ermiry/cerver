@@ -5,9 +5,14 @@
 #include <cerver/http/core/admin.h>
 #include <cerver/http/core/handler.h>
 #include <cerver/http/core/http.h>
+#include <cerver/http/core/limits.h>
 #include <cerver/http/core/settings.h>
 #include <cerver/http/core/uploads.h>
+#include <cerver/http/parser/parser.h>
 #include <cerver/http/security/auth.h>
+
+#include "cerver/http/core/internal.h"
+#include "cerver/http/parser/api.h"
 
 #include <cerver/threads/worker.h>
 
@@ -75,6 +80,8 @@ static void test_http_cerver_new (void) {
 
 	test_check_unsigned_eq (http_cerver->response_headers.count, 0, NULL);
 	test_check_unsigned_eq (http_cerver->response_headers.length, 0, NULL);
+	test_check_null_ptr (http_cerver->response_headers.fields);
+	test_check_null_ptr (http_cerver->response_headers.buffer);
 
 	test_check_unsigned_eq (http_cerver->n_incompleted_requests, 0, NULL);
 	test_check_unsigned_eq (http_cerver->n_unhandled_requests, 0, NULL);
@@ -153,6 +160,8 @@ static HttpCerver *test_http_cerver_create (void) {
 
 	test_check_unsigned_eq (http_cerver->response_headers.count, 0, NULL);
 	test_check_unsigned_eq (http_cerver->response_headers.length, 0, NULL);
+	test_check_null_ptr (http_cerver->response_headers.fields);
+	test_check_null_ptr (http_cerver->response_headers.buffer);
 
 	test_check_unsigned_eq (http_cerver->n_incompleted_requests, 0, NULL);
 	test_check_unsigned_eq (http_cerver->n_unhandled_requests, 0, NULL);
@@ -547,7 +556,12 @@ static void test_http_receive_new (void) {
 
 	test_check_null_ptr (http_receive->http_cerver);
 
-	test_check_null_ptr (http_receive->parser);
+	// the parser is embedded and empty until the receive is created for a connection
+	test_check_null_ptr (http_receive_parser_read (http_receive)->data);
+	test_check_null_ptr (http_receive_parser_read (http_receive)->settings);
+	test_check_null_ptr (http_receive_parser_settings (http_receive)->on_url);
+	test_check_false (http_receive->keep_alive_requested);
+	test_check_unsigned_eq (http_receive->unparsed, 0, NULL);
 
 	test_check_null_ptr (http_receive->mpart_parser);
 
@@ -594,20 +608,31 @@ static void test_http_receive_create (void) {
 
 	test_check_ptr (http_receive->http_cerver);
 
-	test_check_ptr (http_receive->parser);
+	// the parser is embedded, it parses requests with the receive's own settings
+	const llhttp_t *parser = http_receive_parser_read (http_receive);
+	const llhttp_settings_t *settings = http_receive_parser_settings (http_receive);
+	test_check (parser->data == http_receive, NULL);
+	test_check (parser->settings == settings, NULL);
+	test_check_unsigned_eq (parser->type, HTTP_REQUEST, NULL);
+	// the parser takes any version, the receive decides the ones that are served
+	test_check_unsigned_eq (parser->lenient_flags, LENIENT_VERSION, NULL);
 
-	http_receive->parser->data = http_receive;
-
-	test_check_null_ptr (http_receive->settings.on_message_begin);
-	test_check_ptr (http_receive->settings.on_url);
-	test_check_null_ptr (http_receive->settings.on_status);
-	test_check_ptr (http_receive->settings.on_header_field);
-	test_check_ptr (http_receive->settings.on_header_value);
-	test_check_ptr (http_receive->settings.on_headers_complete);
-	test_check_ptr (http_receive->settings.on_body);
-	test_check_ptr (http_receive->settings.on_message_complete);
-	test_check_null_ptr (http_receive->settings.on_chunk_header);
-	test_check_null_ptr (http_receive->settings.on_chunk_complete);
+	test_check_null_ptr (settings->on_message_begin);
+	test_check_ptr (settings->on_url);
+	test_check_ptr (settings->on_url_complete);
+	test_check_null_ptr (settings->on_status);
+	test_check_null_ptr (settings->on_method);
+	test_check_null_ptr (settings->on_version);
+	test_check_ptr (settings->on_header_field);
+	test_check_null_ptr (settings->on_header_field_complete);
+	test_check_ptr (settings->on_header_value);
+	test_check_ptr (settings->on_header_value_complete);
+	test_check_ptr (settings->on_headers_complete);
+	test_check_ptr (settings->on_body);
+	test_check_ptr (settings->on_message_complete);
+	test_check_null_ptr (settings->on_chunk_header);
+	test_check_null_ptr (settings->on_chunk_complete);
+	test_check_null_ptr (settings->on_reset);
 
 	test_check_null_ptr (http_receive->mpart_parser);
 
@@ -622,6 +647,59 @@ static void test_http_receive_create (void) {
 
 	test_check_ptr (http_receive->file_stats);
 
+	http_receive_delete (http_receive);
+
+}
+
+// the lenient flags of the cerver are set in the parser of each receive
+static void test_http_receive_create_lenient (void) {
+
+	HttpCerver http_cerver;
+	(void) memset (&http_cerver, 0, sizeof (HttpCerver));
+
+	test_check_unsigned_eq (http_cerver_get_parser_lenient (&http_cerver), HTTP_PARSER_LENIENT_NONE, NULL);
+	test_check_unsigned_eq (http_cerver_get_parser_lenient (NULL), HTTP_PARSER_LENIENT_NONE, NULL);
+
+	http_cerver_set_parser_lenient (&http_cerver, HTTP_PARSER_LENIENT_VERSION | HTTP_PARSER_LENIENT_HEADERS);
+	test_check_unsigned_eq (http_cerver.parser_lenient, (LENIENT_VERSION | LENIENT_HEADERS), NULL);
+	test_check_unsigned_eq (
+		http_cerver_get_parser_lenient (&http_cerver), (HTTP_PARSER_LENIENT_VERSION | HTTP_PARSER_LENIENT_HEADERS), NULL
+	);
+
+	// the values that cerver has are the ones of llhttp, and a flag out of the table is dropped
+	#define XX(num, name, string, description) \
+		test_check_unsigned_eq ((unsigned int) HTTP_PARSER_LENIENT_##name, (unsigned int) LENIENT_##name, NULL);
+	HTTP_PARSER_LENIENT_MAP(XX)
+	#undef XX
+	test_check_unsigned_eq (HTTP_PARSER_LENIENT_ALL, LLHTTP_LENIENT_ALL, NULL);
+
+	http_cerver_set_parser_lenient (&http_cerver, HTTP_PARSER_LENIENT_ALL | LLHTTP_LENIENT_HEADER_VALUE_RELAXED);
+	test_check_unsigned_eq (http_cerver_get_parser_lenient (&http_cerver), HTTP_PARSER_LENIENT_ALL, NULL);
+	http_cerver_set_parser_lenient (&http_cerver, HTTP_PARSER_LENIENT_VERSION | HTTP_PARSER_LENIENT_HEADERS);
+
+	test_check_str_eq (http_parser_lenient_to_string (HTTP_PARSER_LENIENT_VERSION), "version", NULL);
+	test_check_str_eq (http_parser_lenient_to_string (HTTP_PARSER_LENIENT_NONE), "none", NULL);
+	test_check_str_eq (http_parser_lenient_description (HTTP_PARSER_LENIENT_VERSION), "any HTTP version", NULL);
+
+	Cerver cerver;
+	(void) memset (&cerver, 0, sizeof (Cerver));
+	cerver.cerver_data = &http_cerver;
+
+	CerverReceive cerver_receive;
+	(void) memset (&cerver_receive, 0, sizeof (CerverReceive));
+	cerver_receive.cerver = &cerver;
+
+	HttpReceive *http_receive = http_receive_create (&cerver_receive);
+	test_check_ptr (http_receive);
+	test_check_unsigned_eq (http_receive_parser_read (http_receive)->lenient_flags, (LENIENT_VERSION | LENIENT_HEADERS), NULL);
+	http_receive_delete (http_receive);
+
+	// the strict mode again for the next receives
+	http_cerver_set_parser_lenient (&http_cerver, HTTP_PARSER_LENIENT_NONE);
+
+	http_receive = http_receive_create (&cerver_receive);
+	test_check_ptr (http_receive);
+	test_check_unsigned_eq (http_receive_parser_read (http_receive)->lenient_flags, LENIENT_VERSION, NULL);
 	http_receive_delete (http_receive);
 
 }
@@ -662,6 +740,7 @@ static void http_tests_main (void) {
 	// receive
 	test_http_receive_new ();
 	test_http_receive_create ();
+	test_http_receive_create_lenient ();
 
 	(void) printf ("Done!\n");
 
@@ -670,6 +749,15 @@ static void http_tests_main (void) {
 // the full matrix of test/disconnect.sh runs alone, without the other suites
 #define DISCONNECT_ONLY_VARIABLE			"DISCONNECT_ONLY"
 #define LISTENERS_ONLY_VARIABLE			"LISTENERS_ONLY"
+
+// the connections that are kept run alone to be repeated, they hand each connection between threads
+#define KEEPALIVE_ONLY_VARIABLE				"KEEPALIVE_ONLY"
+
+// the pools of threads run alone to be repeated, their requests wait and move between threads
+#define POOLS_ONLY_VARIABLE					"POOLS_ONLY"
+
+// the remote authentication runs alone to be repeated, its requests wait in the loop
+#define REMOTE_ONLY_VARIABLE				"REMOTE_ONLY"
 
 int main (void) {
 
@@ -680,12 +768,30 @@ int main (void) {
 		return 0;
 	}
 
+	if (getenv (KEEPALIVE_ONLY_VARIABLE)) {
+		http_tests_keepalive ();
+		return 0;
+	}
+
+	if (getenv (POOLS_ONLY_VARIABLE)) {
+		http_tests_pools ();
+		return 0;
+	}
+
+	if (getenv (REMOTE_ONLY_VARIABLE)) {
+		http_tests_remote ();
+		return 0;
+	}
+
 	if (getenv (LISTENERS_ONLY_VARIABLE)) {
 		http_tests_listeners ();
 		return 0;
 	}
 
 	(void) printf ("Testing HTTP...\n");
+
+	// before any other test has threads
+	http_tests_server_children ();
 
 	http_tests_main ();
 
@@ -721,11 +827,23 @@ int main (void) {
 
 	http_tests_admin ();
 
+	// the warnings of what the 2.1 deprecates
+	http_tests_deprecated ();
+
 	// the parser fed with every request split at every byte
 	http_tests_receive ();
 
 	// a real cerver: deadlines, overload policies, drain and signals
 	http_tests_server ();
+
+	// the connections that are kept between requests
+	http_tests_keepalive ();
+
+	// the pools of threads of the routes, and the health and ready routes
+	http_tests_pools ();
+
+	// a custom authentication that asks another service, without a thread while it waits in a loop
+	http_tests_remote ();
 
 	// the rate of each client and the max requests at the same time
 	http_tests_limiter ();

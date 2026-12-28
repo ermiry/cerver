@@ -12,6 +12,10 @@ int main (void) {
 
 	crypto_tests_random ();
 
+	crypto_tests_hash ();
+
+	crypto_tests_memory ();
+
 	(void) printf ("\nDone with CRYPTO tests!\n\n");
 
 	return 0;

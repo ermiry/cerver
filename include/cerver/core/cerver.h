@@ -35,6 +35,8 @@
 #include "cerver/threads/thpool.h"
 #include "cerver/threads/thread.h"
 
+#include "cerver/tls/cerver.h"
+
 #include "cerver/utils/histogram.h"
 
 /**
@@ -115,6 +117,28 @@
  * still running; a free slot wakes it up right away.
  */
 #define CERVER_OVERLOAD_WAIT_TIMEOUT				1024
+
+/**
+ * @brief The default seconds that a connection of a cerver with CERVER_HANDLER_TYPE_EVENTS waits for a place in a
+ * full thpool with CERVER_OVERLOAD_POLICY_WAIT.
+ *
+ * @since 2.1b-15
+ */
+#define CERVER_DEFAULT_OVERLOAD_WAIT_TIMEOUT		(1 << 5)
+
+/**
+ * @brief The default I/O threads of a cerver with CERVER_HANDLER_TYPE_EVENTS.
+ *
+ * @since 2.1b-15
+ */
+#define CERVER_DEFAULT_IO_THREADS					1
+
+/**
+ * @brief The default limit of connections of a cerver with CERVER_HANDLER_TYPE_EVENTS.
+ *
+ * @since 2.1b-15
+ */
+#define CERVER_DEFAULT_MAX_CONNECTIONS				(1 << 14)
 
 /** @brief The default drain policy. */
 #define CERVER_DEFAULT_DRAIN_POLICY					CERVER_DRAIN_POLICY_RUN
@@ -300,7 +324,8 @@ struct _Cerver {
 	/**
 	 * @brief The pipe that wakes up the threads of the cerver that sleep when the cerver stops: the stop writes a
 	 * byte in its write end, which is async-signal-safe, and the sleeps poll its read end; -1 if it could not be
-	 * created (the sleeps then wait their whole time).
+	 * created (the sleeps then wait their whole time). With CERVER_HANDLER_TYPE_EVENTS, cerver_start () waits on
+	 * its read end too.
 	 * @since 1.9b-2
 	 */
 	i32 stop_pipe[2];
@@ -498,6 +523,42 @@ struct _Cerver {
 	struct _Balancer *balancer;
 
 	/**
+	 * @brief The TLS of the cerver, NULL without it (see cerver_set_tls ()).
+	 *
+	 * @since 2.1b-22
+	 */
+	struct _CerverTls *tls;
+
+	/**
+	 * @brief The I/O threads of a cerver with CERVER_HANDLER_TYPE_EVENTS.
+	 *
+	 * @since 2.1b-15
+	 */
+	unsigned int n_io_threads;
+
+	/**
+	 * @brief The connections that a cerver with CERVER_HANDLER_TYPE_EVENTS has at most at the same time.
+	 *
+	 * @since 2.1b-15
+	 */
+	unsigned int max_connections;
+
+	/**
+	 * @brief The seconds that a connection of a cerver with CERVER_HANDLER_TYPE_EVENTS waits for a place in the
+	 * thpool with CERVER_OVERLOAD_POLICY_WAIT before it is answered with 503.
+	 *
+	 * @since 2.1b-15
+	 */
+	u32 overload_wait_timeout;
+
+	/**
+	 * @brief The event loops of a cerver with CERVER_HANDLER_TYPE_EVENTS while it runs.
+	 *
+	 * @since 2.1b-15
+	 */
+	struct EventLoopGroup *event_loops;
+
+	/**
 	 * @brief The cerver answers the stats requests of its authenticated clients, see cerver_set_stats_requests ();
 	 * at the end of the struct, so the offsets of the other fields do not change.
 	 * @since 1.9.3
@@ -534,8 +595,14 @@ struct _Cerver {
 	u64 accepted_connections;
 
 	/**
+	 * @brief What the main listener does with TLS, see cerver_listener_set_tls ().
+	 * @since 2.1b-30
+	 */
+	CerverListenerTls listener_tls;
+
+	/**
 	 * @brief cerver_start () failed, so the cerver can not be started again; only cerver_start () uses it.
-	 * @since 2.0.1
+	 * @since 2.1b-39
 	 */
 	bool start_failed;
 
@@ -761,6 +828,55 @@ CERVER_EXPORT void cerver_set_overload_policy (
 );
 
 /**
+ * @brief Sets how long a connection of a cerver with CERVER_HANDLER_TYPE_EVENTS waits for a place in a full
+ * thpool with CERVER_OVERLOAD_POLICY_WAIT.
+ *
+ * The connection waits in its event loop without using a thread; when the time ends it is answered with 503 and a
+ * Retry-After header.
+ *
+ * @param[in,out] cerver the cerver
+ * @param[in] seconds the seconds, 0 answers 503 as soon as the thpool has no place; the default is
+ * #CERVER_DEFAULT_OVERLOAD_WAIT_TIMEOUT
+ * @note The other handler types ignore it: with them the cerver stops accepting connections until the thpool has
+ * space, without a limit.
+ * @since 2.1b-15
+ */
+CERVER_EXPORT void cerver_set_overload_wait_timeout (
+	Cerver *cerver, u32 seconds
+);
+
+/**
+ * @brief Sets the I/O threads of a cerver with CERVER_HANDLER_TYPE_EVENTS: each one is an event loop that accepts
+ * connections and reads their requests.
+ *
+ * With more than one, each loop listens in its own socket with SO_REUSEPORT and the kernel shares the new
+ * connections among them.
+ *
+ * @param[in,out] cerver the cerver
+ * @param[in] n_threads the threads, 0 keeps the current value; the default is #CERVER_DEFAULT_IO_THREADS
+ * @note Call it before cerver_start (). The other handler types ignore it.
+ * @since 2.1b-15
+ */
+CERVER_EXPORT void cerver_set_io_threads (
+	Cerver *cerver, unsigned int n_threads
+);
+
+/**
+ * @brief Sets the connections that a cerver with CERVER_HANDLER_TYPE_EVENTS has at most at the same time.
+ *
+ * At the limit the cerver stops accepting, and the new connections wait in the listen backlog until one ends.
+ *
+ * @param[in,out] cerver the cerver
+ * @param[in] max_connections the limit, 0 keeps the current value; the default is
+ * #CERVER_DEFAULT_MAX_CONNECTIONS
+ * @note Call it before cerver_start (). The other handler types ignore it.
+ * @since 2.1b-15
+ */
+CERVER_EXPORT void cerver_set_max_connections (
+	Cerver *cerver, unsigned int max_connections
+);
+
+/**
  * @brief Sets what happens with the queued connections when the cerver is drained.
  *
  * In cerver_teardown (), the cerver stops accepting connections and waits the drain timeout
@@ -778,6 +894,7 @@ CERVER_EXPORT void cerver_set_drain_policy (
 /**
  * @brief Sets how many seconds the cerver waits for its connections when it is drained.
  *
+ * Its event loops, its thpool, its named pools and its connection threads share this time, they do not get it each.
  * The connections that are still queued after it are rejected. The ones that are working have
  * #CERVER_DRAIN_GRACE_TIMEOUT more seconds; in the last one of them, a web cerver cancels the responses that are waiting
  * for a client that does not read (since 2.0.8).

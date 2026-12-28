@@ -16,6 +16,7 @@
 
 #include "cerver/config.h"
 
+#include "cerver/http/headers/fields.h"
 #include "cerver/http/headers/header.h"
 
 /**
@@ -229,7 +230,7 @@ struct _MultiPart {
 	/**
 	 * @brief The bytes written to the file, also when they are more than 4 GB.
 	 *
-	 * @since 2.0.1
+	 * @since 2.1b-39
 	 */
 	u64 saved_size;
 
@@ -424,7 +425,7 @@ CERVER_PUBLIC u32 http_multi_part_get_total_wrote (
  *
  * @param[in] multi_part the part
  * @return the bytes
- * @since 2.0.1
+ * @since 2.1b-39
  */
 CERVER_PUBLIC u64 http_multi_part_get_saved_size (
 	const MultiPart *multi_part
