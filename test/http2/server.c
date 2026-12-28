@@ -128,6 +128,9 @@
 #define SERVER_TEST_UNREAD_SEND_TIMEOUT		(1 << 15)
 #define SERVER_TEST_UNREAD_PAUSE			(1 << 9)
 
+// the milliseconds between the pieces of a response without an end
+#define SERVER_TEST_ENDLESS_PAUSE			(1 << 5)
+
 // a guard for a test that hangs
 #define SERVER_TEST_ALARM					(1 << 9)
 
@@ -1088,6 +1091,26 @@ static void server_test_empty_stream (const HttpReceive *http_receive, const htt
 
 }
 
+// GET /endless, a response that only ends when a piece of it fails
+static void server_test_endless_handler (const HttpReceive *http_receive, const HttpRequest *request) {
+
+	(void) request;
+
+	HttpResponse *response = http_response_create (HTTP_STATUS_OK, NULL, 0);
+	test_check_ptr (response);
+
+	test_check_unsigned_eq (http_response_stream_begin (http_receive, response), 0, NULL);
+	while (!http_response_stream_write (http_receive, server_test_released, strlen (server_test_released))) {
+		(void) usleep (SERVER_TEST_ENDLESS_PAUSE * SERVER_TEST_MICROSECONDS);
+	}
+
+	test_check_false (http_response_stream_is_active (http_receive));
+	test_check_unsigned_eq (CERVER_STATS_GET (http_receive->http_cerver->n_failed_responses), 1, NULL);
+
+	http_response_delete (response);
+
+}
+
 // GET /empty/:kind/:status, a body with a status that can be one of the ones that do not have it
 static void server_test_empty_handler (const HttpReceive *http_receive, const HttpRequest *request) {
 
@@ -1835,6 +1858,8 @@ static void server_test_routes (HttpCerver *http_cerver) {
 	http_cerver_route_register (http_cerver, http_route_create (REQUEST_METHOD_GET, "piece", server_held_file_handler));
 	http_cerver_route_register (http_cerver, http_route_create (REQUEST_METHOD_GET, "small", server_held_small_handler));
 	http_cerver_route_register (http_cerver, http_route_create (REQUEST_METHOD_GET, "status", server_test_status_handler));
+
+	http_cerver_route_register (http_cerver, http_route_create (REQUEST_METHOD_GET, "endless", server_test_endless_handler));
 
 	HttpGroup *empty = http_cerver_group_create (http_cerver, "empty");
 	test_check_ptr (empty);
@@ -6464,6 +6489,53 @@ static void server_test_drain_unread (const TestCertificates *certificates) {
 
 }
 
+// a response without an end does not keep a cerver that stops, although its client reads all of it: its stream is reset
+static void test_server_drain_endless (void) {
+
+	ServerTest *server = server_test_create (NULL, NULL);
+	http_cerver_set_custom_data (server->http_cerver, &server_unread_released);
+	http_cerver_set_delete_custom_data (server->http_cerver, server_unread_release);
+	cerver_set_drain_timeout (server->cerver, SERVER_TEST_DRAIN_TIMEOUT);
+	server_test_run (server);
+
+	Http2TestClient client;
+	http2_client_connect (&client, server->port);
+	http2_client_request (&client, 1, "GET", "/endless", NULL, 0, true);
+
+	Http2TestResponse response;
+	http2_client_response_init (&response, 1);
+	test_check_false (http2_client_collect (&client, &response, 1, HTTP2_TEST_CLIENT_QUIET));
+
+	const unsigned int released = __atomic_load_n (&server_unread_released, __ATOMIC_SEQ_CST);
+
+	pthread_t thread;
+	test_check_int_eq (pthread_create (&thread, NULL, server_test_stopper, server), 0, NULL);
+
+	// the client knows that the body is not complete
+	u32 error = HTTP2_ERROR_NO_ERROR;
+	Http2TestFrame frame;
+	while ((error == HTTP2_ERROR_NO_ERROR) && http2_client_next (&client, &frame, HTTP2_TEST_CLIENT_TIMEOUT)) {
+		if (frame.header.type == HTTP2_FRAME_TYPE_RST_STREAM) error = http2_frame_word_read (frame.payload);
+		http2_client_frame_delete (&frame);
+	}
+
+	test_check_unsigned_eq (error, HTTP2_ERROR_INTERNAL_ERROR, NULL);
+
+	(void) http2_client_wait_end (&client, HTTP2_TEST_CLIENT_TIMEOUT);
+
+	test_check_int_eq (pthread_join (thread, NULL), 0, NULL);
+
+	test_check_unsigned_eq (
+		__atomic_load_n (&server_unread_released, __ATOMIC_SEQ_CST), released + 1,
+		"the cerver was not drained: a handler still sends a response that never ends"
+	);
+
+	http2_client_response_end (&response);
+	http2_client_close (&client);
+	server_test_check_fds (server);
+
+}
+
 static void test_server_drain_unread (void) {
 
 	server_test_drain_unread (NULL);
@@ -10254,6 +10326,7 @@ static void server_tests_model (const CerverHandlerType handler_type, const unsi
 	test_run (test_server_drain_upload);
 	test_run (test_server_drain_busy);
 	test_run (test_server_drain_unread);
+	test_run (test_server_drain_endless);
 	test_run (test_server_response_interrupted);
 	test_run (test_server_empty);
 	test_run (test_server_heads);
