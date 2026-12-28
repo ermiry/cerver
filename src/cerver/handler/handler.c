@@ -2432,7 +2432,13 @@ typedef struct HttpConnectionTimeouts {
 	// the SO_RCVTIMEO in milliseconds that the socket currently has
 	unsigned int applied_timeout;
 
+	// while the cerver is ending, when the idle timeout ends: its recv () waits less than it; 0 before it
+	double idle;
+
 } HttpConnectionTimeouts;
+
+// the most milliseconds that a recv () waits while the cerver is ending, so its thread sees the end of the drain
+#define HANDLER_DRAIN_RECEIVE_TIMEOUT				256
 
 #define HANDLER_MILLISECONDS_PER_SECOND				1000
 #define HANDLER_MICROSECONDS_PER_MILLISECOND		1000
@@ -2486,6 +2492,7 @@ static void cerver_receive_http_timeouts_init (
 		http_cerver->idle_timeout : HTTP_CERVER_DEFAULT_IDLE_TIMEOUT_MILLISECONDS;
 
 	timeouts->applied_timeout = 0;
+	timeouts->idle = 0;
 
 }
 
@@ -2506,16 +2513,50 @@ static double cerver_receive_http_deadline_current (
 
 }
 
+// a cerver that is ending waits for the requests in progress, but not for the ones that are not complete
+// when its drain expired; returns the most milliseconds that a recv () can wait
+static unsigned int cerver_receive_http_drain_timeout (
+	const Cerver *cerver, HttpConnectionTimeouts *timeouts
+) {
+
+	unsigned int timeout = timeouts->idle_timeout;
+
+	if (cerver_is_stopping (cerver)) {
+		if (timeouts->idle <= 0) {
+			timeouts->idle = cerver_receive_monotonic_time ()
+				+ ((double) timeouts->idle_timeout / (double) HANDLER_MILLISECONDS_PER_SECOND);
+		}
+
+		if (timeout > HANDLER_DRAIN_RECEIVE_TIMEOUT) timeout = HANDLER_DRAIN_RECEIVE_TIMEOUT;
+	}
+
+	return timeout;
+
+}
+
+// a recv () that waited less than the idle timeout, because the cerver is ending, is done again
+static bool cerver_receive_http_is_waiting (
+	const HttpConnectionTimeouts *timeouts, HttpReceiveDiagnostics *diagnostics
+) {
+
+	const bool waiting = diagnostics->timed_out && (timeouts->idle > cerver_receive_monotonic_time ());
+
+	if (waiting) diagnostics->timed_out = false;
+
+	return waiting;
+
+}
+
 // sets the socket's recv timeout to the time that is left
-// returns false if the current deadline has expired
+// returns false if the current deadline, or the drain of the cerver, has expired
 static bool cerver_receive_http_deadline_check (
 	const CerverReceive *cr, const HttpReceive *http_receive,
 	HttpConnectionTimeouts *timeouts
 ) {
 
-	bool retval = true;
+	bool retval = !__atomic_load_n (&cr->cerver->drain_expired, __ATOMIC_ACQUIRE);
 
-	unsigned int timeout = timeouts->idle_timeout;
+	unsigned int timeout = cerver_receive_http_drain_timeout (cr->cerver, timeouts);
 
 	const double deadline = cerver_receive_http_deadline_current (http_receive);
 	if (deadline > 0) {
@@ -2871,7 +2912,7 @@ static bool cerver_receive_http_requests (
 
 	// the socket's timeout is set by the first deadline check,
 	// so the thread never waits for data longer than the idle timeout
-	HttpConnectionTimeouts timeouts = { 0, 0 };
+	HttpConnectionTimeouts timeouts = { 0, 0, 0 };
 	cerver_receive_http_timeouts_init (http_receive->http_cerver, &timeouts);
 
 	HandlerIdle idle = HANDLER_IDLE_ARRIVED;
@@ -2886,7 +2927,12 @@ static bool cerver_receive_http_requests (
 			break;
 		}
 
-		if (cerver_receive_http_actual (cr, http_receive, &timeouts, buffer, buffer_size)) break;
+		if (cerver_receive_http_actual (cr, http_receive, &timeouts, buffer, buffer_size)) {
+			if (!cerver_receive_http_is_waiting (&timeouts, &http_receive->diagnostics)) break;
+		}
+
+		// something was received
+		else timeouts.idle = 0;
 	}
 
 	// an idle connection or an expired deadline
