@@ -1,62 +1,43 @@
 ## General
-- Writing the binary semaphores again using only its header
-- Setting a SONAME for the shared library without a version
-- Deleting the elements that pools or the log could not keep
-- Added a log format that writes each line as a JSON object
-- Added the changes of the 2.0.4 to the incompatibilities file
-- Keeping the clients until the last packet of them is deleted
-- Holding the connections of the packets that a handler has
-- Ending the send queue at the same time as its connection
-- Ending the clients only once, also the UDP peers & admins
-- A client that already ended does not get more connections
-- A connection that leaves its client forgets its lobby as well
-- Deleting the packets that wait in the handlers that stopped
-- Keeping the client & the connection of the queued packets
-- Checking the version in the header of each UDP datagram
-- Dropping the UDP datagrams without the token of its peer
-- Added the changes of the 2.0.5 to the incompatibilities file
-- Clearing the send queue of an UDP peer that was removed
-- Added the complete licenses of the code of other projects
-- Ending the connections of a file whose header is not valid
-- Keeping each client until all its update threads are finished
-- Forgetting the sockets of connections removed in an event
-- Added the new changes of 2.1b-41 to the incompatibilities
+- Keeping a balancer when its clients did not end in the stop
+- Reading the socket of one connection with its close mutex
+- Keeping a client until the last one of its threads has ended
+- Setting the client of a connection that an application reads
+- Refusing to tear down a client inside of its own close event
+- Keeping what the admins are using in the cerver teardown
+- Refusing the ciphers which do not authenticate or encrypt
+- Added the exception of the balancers to the uploads docs
+- Setting the send queue of a connection with atomic stores
+- Creating one send queue when two handlers set it at once
+- Added the new changes of 2.1b-42 to the incompatibilities
 
 ## HTTP
-- Returning an error when a HTTP cerver has no routes tree
-- Reading the trace id of the traceparent header of requests
-- Logging the requests of the HTTP cervers with JSON lines
-- Added counters, gauges & histograms for the applications
-- Using strong entity tags for the files that are not changing
-- Answering the ranges of files with only the bytes asked for
-- Added the cache & the compressed files of the static path
-- Added the examples of the log, metrics and the static files
-- Authenticating HTTP/2 requests before receiving the body
-- Reporting as not ready a HTTP cerver that has not started
-- Sending the 503 of the full pools without a body to a HEAD
-- Using only the last initial window of each SETTINGS frame
-- Limiting the DATA frames of the WebSockets over HTTP/2
-- Ending without close_notify the TLS streams that were cut
-- Resetting the streams that any authentication handler cut
+- Cancelling the responses that nobody is reading in a drain
+- Cancelling the TLS responses that nobody reads in a drain
+- Cancelling the HTTP/2 frames that nobody reads in a drain
+- Ending the unread responses of event loops during a drain
+- Sending the statuses without a body with just their header
+- Writing the ids of a request in the log of its remote answer
+- Failing the pieces of the streams when the drain must end
+- Ending all the incomplete requests when the drain expires
 
 ## Tests
-- Added the tests for the semaphores with threads that wait
-- Added the tests of the HTTP cervers without a routes tree
-- Added the tests of the lines of the log when they are JSON
-- Added the tests for the requests in the log and for their ids
-- Added the tests of the metrics that the applications create
-- Added the tests of the ranges and of the compressed files
-- Added the ranges and the traceparents to the fuzz targets
-- Added the tests of the logs & the metrics without memory
-- Letting the check of the leaks trace the test of the .gz files
-- Added the tests of the references of clients & connections
-- Added the tests of the forged datagrams & of their version
-- Added the tests of the lobby clients that a handler can end
-- Added the tests for the send queue of the UDP connection
-- Added the tests of the streams whose client does not read
-- Added the tests of clients deleted with an update thread on
-- Added the tests of the HTTP/2 authentication and its body
-- Added the tests of pools which can not take more requests
-- Added the tests of the larger frames & windows of HTTP/2
-- Added the tests of the streams that a handler cut with TLS
-- Added tests of the connections that end in their first event
+- Added the tests of the teardown of a balancer that is busy
+- Added the tests of clients that are deleted by their threads
+- Added the tests of client_receive () with a new connection
+- Added the tests of the clients that end inside a close event
+- Added the tests of the admins that work inside a teardown
+- Failing the test of analyzers when one of them did not end
+- Added the tests of the clients that do not read in the drain
+- Added the tests of TLS clients that do not read in the drain
+- Added the tests of the HTTP/2 clients that are not reading
+- Added the tests of the responses that cannot have a body
+- Added the tests of HTTP/2 for the statuses without a body
+- Added the tests of the ciphers that a cerver never accepts
+- Added the tests of the log lines of a remote authentication
+- Giving one millisecond of margin to the tests of a pool wait
+- Added the tests of the streams without an end in the drain
+- Added the tests of HTTP/2 for the streams without an end
+- Added the tests of the slow uploads while the cerver ends
+- Added the test of the send queues set in the end of a peer
+- Added the test of two handlers that set one queue at once
