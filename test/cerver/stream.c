@@ -97,6 +97,15 @@
 #define STREAM_REQUEST_DISCONNECT	1006
 #define STREAM_REQUEST_KEEP			1007
 #define STREAM_REQUEST_BROADCAST	1008
+#define STREAM_REQUEST_UNREAD		1009
+
+// longer than any teardown, that takes less than the other one
+#define STREAM_UNREAD_SEND_TIMEOUT	120
+#define STREAM_UNREAD_SECONDS		4
+// with poll the handler runs in the thread of cerver_start (), that returns after its send timeout
+#define STREAM_UNREAD_POLL_TIMEOUT	2
+// the microseconds in which the buffers of the client get full
+#define STREAM_UNREAD_FULL			300000
 
 #define STREAM_DISCONNECT_ROUNDS	400
 #define STREAM_BROADCAST_CLIENTS	8
@@ -224,6 +233,27 @@ static void stream_big_check (const Packet *packet) {
 
 }
 
+// a packet that does not fit in the buffers of a client that does not read
+static void stream_unread_send (const Packet *packet) {
+
+	char *data = (char *) calloc (1, STREAM_BROADCAST_SIZE);
+	test_check_ptr (data);
+
+	Packet *response = packet_generate_request (
+		PACKET_TYPE_APP, STREAM_REQUEST_UNREAD, data, STREAM_BROADCAST_SIZE
+	);
+	test_check_ptr (response);
+	packet_set_network_values (response, packet->cerver, packet->client, packet->connection, NULL);
+
+	test_counter_add (&stream_waited);
+	test_check_unsigned_eq (packet_send (response, 0, NULL, false), 1, "a client that does not read got its packet");
+	test_counter_add (&stream_waited);
+
+	packet_delete (response);
+	free (data);
+
+}
+
 static void stream_app_handler (void *packet_ptr) {
 
 	Packet *packet = (Packet *) packet_ptr;
@@ -279,6 +309,8 @@ static void stream_app_handler (void *packet_ptr) {
 
 			if (packet->connection->socket && packet->client->connections) test_counter_add (&stream_waited);
 		} break;
+
+		case STREAM_REQUEST_UNREAD: stream_unread_send (packet); break;
 
 		// another thread uses the client while the handler waits
 		case STREAM_REQUEST_KEEP: {
@@ -2400,6 +2432,66 @@ static void test_stream_closed_disconnect (void) {
 
 }
 
+// the cerver ends while a handler sends to a client that does not read: with threads it does not wait for its send
+// timeout, and with poll only for it
+static void stream_teardown_unread (const CerverHandlerType handler_type, const u32 send_timeout) {
+
+	const u16 port = stream_port++;
+	Cerver *cerver = stream_cerver_create (port, handler_type);
+	cerver_set_send_timeout (cerver, send_timeout);
+
+	StreamCerver stream;
+	stream_cerver_start (&stream, cerver, port);
+
+	// the ones that read are at both sides of the one that does not
+	const int before = stream_connect (port);
+	stream_expect_clients (cerver, 1);
+	const int fd = stream_connect (port);
+	stream_expect_clients (cerver, 2);
+	const int after = stream_connect (port);
+	stream_expect_clients (cerver, 3);
+
+	stream_send_packet (fd, PACKET_TYPE_APP, STREAM_REQUEST_UNREAD);
+	test_check_unsigned_eq (test_wait_counter (&stream_waited, 1, TEST_WAIT_SECONDS), 1, NULL);
+	(void) usleep (STREAM_UNREAD_FULL);
+	test_check_unsigned_eq (__atomic_load_n (&stream_waited, __ATOMIC_SEQ_CST), 1, "the send did not wait");
+
+	struct timespec start = { 0, 0 };
+	(void) clock_gettime (CLOCK_MONOTONIC, &start);
+
+	stream_cerver_stop (&stream);
+
+	struct timespec end = { 0, 0 };
+	(void) clock_gettime (CLOCK_MONOTONIC, &end);
+
+	test_check_unsigned_eq (stream_waited, 2, "the cerver ended before its handler");
+	(void) printf ("teardown with a client that does not read: %ld s\n", (long) (end.tv_sec - start.tv_sec));
+	test_check (
+		(end.tv_sec - start.tv_sec) < (STREAM_UNREAD_SECONDS * test_time_scale ()),
+		"the teardown waited for a client that does not read"
+	);
+
+	(void) close (fd);
+
+	stream_wait_teardown (before);
+	stream_wait_teardown (after);
+	(void) close (before);
+	(void) close (after);
+
+}
+
+static void test_stream_teardown_unread_poll (void) {
+
+	stream_teardown_unread (CERVER_HANDLER_TYPE_POLL, STREAM_UNREAD_POLL_TIMEOUT);
+
+}
+
+static void test_stream_teardown_unread_threads (void) {
+
+	stream_teardown_unread (CERVER_HANDLER_TYPE_THREADS, STREAM_UNREAD_SEND_TIMEOUT);
+
+}
+
 // the cerver ends while a client that disconnected has a handler that did not return
 static void test_stream_teardown_disconnect (void) {
 
@@ -3351,6 +3443,8 @@ static const StreamTest stream_tests[] = {
 	{ "event-closed", test_stream_event_closed },
 	{ "event-disconnect", test_stream_event_disconnect },
 	{ "closed-disconnect", test_stream_closed_disconnect },
+	{ "teardown-unread-poll", test_stream_teardown_unread_poll },
+	{ "teardown-unread-threads", test_stream_teardown_unread_threads },
 	{ "teardown-disconnect", test_stream_teardown_disconnect },
 	{ "teardown-event", test_stream_teardown_event },
 	{ "teardown-event-token", test_stream_teardown_event_token },
