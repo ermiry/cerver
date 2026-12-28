@@ -233,18 +233,19 @@ static const char *server_test_http1_unfinished = {
 #define SERVER_TEST_HEADS_REQUEST_FORMAT	"GET %s HTTP/1.1\r\nHost: localhost\r\n%s%s%s%s\r\n"
 #define SERVER_TEST_HEADS_ZIP_SIZE			(1 << 12)
 #define SERVER_TEST_HEADS_ZIP_BYTE			'z'
-#define SERVER_TEST_N_HEADS					5
+#define SERVER_TEST_N_HEADS					6
 #define SERVER_TEST_N_HEADS_SKIPPED			4
 static const char *server_test_heads_paths[SERVER_TEST_N_HEADS] = {
-	"/heads/own", "/heads/raw", "/json", "/pieces/unread", "/heads/zip"
+	"/heads/own", "/heads/raw", "/json", "/pieces/unread", "/heads/zip", "/heads/tagged"
 };
 
 // the header that a request adds, the status of its response, and whether its body is text that is compared
 static const Http2TestField server_test_heads_fields[SERVER_TEST_N_HEADS] = {
-	{ NULL, NULL }, { NULL, NULL }, { NULL, NULL }, { "if-none-match", "*" }, { "accept-encoding", "gzip" }
+	{ NULL, NULL }, { NULL, NULL }, { NULL, NULL }, { "if-none-match", "*" }, { "accept-encoding", "gzip" },
+	{ "accept-encoding", "gzip" }
 };
-static const unsigned int server_test_heads_statuses[SERVER_TEST_N_HEADS] = { 200, 200, 200, 304, 200 };
-static const bool server_test_heads_text[SERVER_TEST_N_HEADS] = { true, true, true, true, false };
+static const unsigned int server_test_heads_statuses[SERVER_TEST_N_HEADS] = { 200, 200, 200, 304, 200, 200 };
+static const bool server_test_heads_text[SERVER_TEST_N_HEADS] = { true, true, true, true, false, false };
 static const char *server_test_heads_skipped[SERVER_TEST_N_HEADS_SKIPPED] = {
 	"connection", "keep-alive", "transfer-encoding", "date"
 };
@@ -1056,6 +1057,26 @@ static void server_test_heads_zip_handler (const HttpReceive *http_receive, cons
 	(void) memset (text, SERVER_TEST_HEADS_ZIP_BYTE, sizeof (text));
 
 	(void) http_response_render_text (http_receive, HTTP_STATUS_OK, text, sizeof (text));
+
+}
+
+// GET /heads/tagged, the same with the Vary and the entity tag of its application
+static void server_test_heads_tagged_handler (const HttpReceive *http_receive, const HttpRequest *request) {
+
+	(void) request;
+
+	char text[SERVER_TEST_HEADS_ZIP_SIZE];
+	(void) memset (text, SERVER_TEST_HEADS_ZIP_BYTE, sizeof (text));
+
+	HttpResponse *response = http_response_get ();
+	http_response_set_status (response, HTTP_STATUS_OK);
+	(void) http_response_add_header (response, HTTP_HEADER_CONTENT_TYPE, "text/plain");
+	(void) http_response_add_content_length_header (response, sizeof (text));
+	(void) http_response_header_add_with_name (response, "Vary", "Cookie");
+	(void) http_response_add_header (response, HTTP_HEADER_ETAG, "\"own-1\"");
+	(void) http_response_set_data_ref (response, text, sizeof (text));
+	(void) http_response_send (response, http_receive);
+	http_response_return (response);
 
 }
 
@@ -1884,6 +1905,11 @@ static void server_test_routes (HttpCerver *http_cerver) {
 	HttpEndpoint *zip = http_group_get (heads, "zip", server_test_heads_zip_handler);
 	test_check_ptr (zip);
 	http_endpoint_set_compression (zip, true);
+
+	HttpEndpoint *tagged = http_group_get (heads, "tagged", server_test_heads_tagged_handler);
+	test_check_ptr (tagged);
+	http_endpoint_set_compression (tagged, true);
+
 	http_cerver_route_register (http_cerver, http_route_create (REQUEST_METHOD_GET, "large", server_test_large_handler));
 	http_cerver_route_register (http_cerver, http_route_create (REQUEST_METHOD_GET, "counted", server_test_counted_handler));
 	http_cerver_route_register (http_cerver, http_route_create (REQUEST_METHOD_GET, "block", server_test_block_handler));
