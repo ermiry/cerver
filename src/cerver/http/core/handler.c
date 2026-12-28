@@ -2061,7 +2061,9 @@ static int http_receive_headers_authorize_handle (HttpReceive *http_receive) {
 
 	if (endpoint) {
 		if (http_receive_client_certificate_missing (endpoint, request)) {
-			return http_receive_reject (http_receive, forbidden_error, HTTP_RECEIVE_STATUS_REJECTED);
+			return http_receive_parser_result (
+				http_receive_reject (http_receive, forbidden_error, HTTP_RECEIVE_STATUS_REJECTED)
+			);
 		}
 
 		// the preflight of an admin route has no credentials: it is not authenticated, and its body is never saved
