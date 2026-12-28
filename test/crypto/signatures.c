@@ -1172,6 +1172,32 @@ static void signature_test_mac_reference (
 
 }
 
+// the messages that end with a block of the hash, where its padding takes a block of its own, the ones
+// around them, and the last one that leaves the padding in its block
+static const size_t signature_test_mac_edges[] = { 1, 55, 56, 63, 64, 65, 119, 120, 127, 128, 129, 191, 192, 193 };
+
+#define SIGNATURE_TEST_MAC_EDGES				(sizeof (signature_test_mac_edges) / sizeof (signature_test_mac_edges[0]))
+
+// the HMAC of a message of a size is the one of its definition, and one with another bit is not verified
+static void signature_test_mac_size (
+	const CerverCryptoKey *key, const u8 *secret, const size_t secret_size,
+	const u8 *message, const size_t message_size
+) {
+
+	u8 expected[CERVER_CRYPTO_SHA256_SIZE] = { 0 };
+	signature_test_mac_reference (secret, secret_size, message, message_size, expected);
+
+	signature_test_exact (
+		key, CERVER_CRYPTO_SIGNATURE_HMAC_SHA256, message, message_size, expected, sizeof (expected)
+	);
+
+	expected[message_size % CERVER_CRYPTO_SHA256_SIZE] ^= SIGNATURE_TEST_BIT;
+	test_check_false (cerver_crypto_verify (
+		key, CERVER_CRYPTO_SIGNATURE_HMAC_SHA256, message, message_size, expected, sizeof (expected)
+	));
+
+}
+
 // every size of a secret and of a message around the blocks of the hash: the HMAC that a key signs
 // and verifies is the one of its definition, and a key verifies no other
 static void test_signature_mac_sizes (void) {
@@ -1188,17 +1214,11 @@ static void test_signature_mac_sizes (void) {
 		test_check_ptr (key);
 
 		for (size_t message_size = 0; message_size <= SIGNATURE_TEST_MAC_SIZES; message_size += SIGNATURE_TEST_MAC_STEP) {
-			u8 expected[CERVER_CRYPTO_SHA256_SIZE] = { 0 };
-			signature_test_mac_reference (secret, secret_size, message, message_size, expected);
+			signature_test_mac_size (key, secret, secret_size, message, message_size);
+		}
 
-			signature_test_exact (
-				key, CERVER_CRYPTO_SIGNATURE_HMAC_SHA256, message, message_size, expected, sizeof (expected)
-			);
-
-			expected[message_size % CERVER_CRYPTO_SHA256_SIZE] ^= SIGNATURE_TEST_BIT;
-			test_check_false (cerver_crypto_verify (
-				key, CERVER_CRYPTO_SIGNATURE_HMAC_SHA256, message, message_size, expected, sizeof (expected)
-			));
+		for (size_t i = 0; i < SIGNATURE_TEST_MAC_EDGES; i++) {
+			signature_test_mac_size (key, secret, secret_size, message, signature_test_mac_edges[i]);
 		}
 
 		cerver_crypto_key_delete (key);
