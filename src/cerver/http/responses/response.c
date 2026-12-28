@@ -578,15 +578,41 @@ u8 http_response_add_content_type_header (
 
 }
 
+// writes a number in decimal, without the formats of the library: it is written in every response
+// the value needs room for HTTP_RESPONSE_DECIMAL_DIGITS, and it is not terminated
+// returns the digits that were written
+static size_t http_response_decimal_write (size_t number, char *value) {
+
+	char digits[HTTP_RESPONSE_DECIMAL_DIGITS];
+	size_t count = 0;
+
+	// the digits come out from the last one
+	do {
+		digits[count] = (char) ('0' + (number % HTTP_RESPONSE_DECIMAL_BASE));
+		count += 1;
+
+		number /= HTTP_RESPONSE_DECIMAL_BASE;
+	} while (number);
+
+	for (size_t idx = 0; idx < count; idx++) {
+		value[idx] = digits[count - 1 - idx];
+	}
+
+	return count;
+
+}
+
 // the length of a body as the value of its header
 // returns the length of the value
 static size_t http_response_content_length_value (
 	const size_t length, char *value
 ) {
 
-	const int written = snprintf (value, HTTP_RESPONSE_CONTENT_LENGTH_SIZE, "%zu", length);
+	const size_t written = http_response_decimal_write (length, value);
 
-	return (written > 0) ? (size_t) written : 0;
+	value[written] = '\0';
+
+	return written;
 
 }
 
@@ -865,24 +891,54 @@ static const size_t http_response_header_end_length = 2;
 // the end of the last line of a head and its empty line
 static const char http_response_head_end[] = { "\r\n\r\n" };
 
-// the status line and the Server header, the start of the header that HTTP/1.1 sends
+// what the main header has before its status and after its phrase
+static const char http_response_main_start[] = { "HTTP/1.1 " };
+static const char http_response_main_server[] = { "\r\nServer: Cerver/" CERVER_VERSION "\r\n" };
+
+// adds a text to the main header, cut when it does not fit: its last byte is of its terminator
+// returns the length of the main header with it
+static size_t http_response_main_append (
+	char *main_header, const size_t length,
+	const char *text, const size_t text_length
+) {
+
+	const size_t room = (HTTP_RESPONSE_MAIN_HEADER_SIZE - 1) - length;
+	const size_t copied = (text_length < room) ? text_length : room;
+
+	(void) memcpy (main_header + length, text, copied);
+
+	return length + copied;
+
+}
+
+// the status line and the Server header, the start of the header that HTTP/1.1 sends,
+// written piece by piece: it is in every response
 // returns the length that was written
 static size_t http_response_main_header (
 	const CerverHttpStatus status, char *main_header
 ) {
 
-	const int written = snprintf (
-		main_header, HTTP_RESPONSE_MAIN_HEADER_SIZE,
-		"HTTP/1.1 %u %s\r\nServer: Cerver/%s\r\n",
-		(unsigned int) status, cerver_http_status_to_string (status),
-		CERVER_VERSION
+	const char *phrase = cerver_http_status_to_string (status);
+
+	char code[HTTP_RESPONSE_DECIMAL_DIGITS];
+	const size_t code_length = http_response_decimal_write ((size_t) (unsigned int) status, code);
+
+	size_t length = http_response_main_append (
+		main_header, 0, http_response_main_start, sizeof (http_response_main_start) - 1
+	);
+
+	length = http_response_main_append (main_header, length, code, code_length);
+	length = http_response_main_append (main_header, length, " ", 1);
+	length = http_response_main_append (main_header, length, phrase, strlen (phrase));
+
+	length = http_response_main_append (
+		main_header, length, http_response_main_server, sizeof (http_response_main_server) - 1
 	);
 
 	// a truncated main header is never used beyond its buffer
-	return (written < 0) ? 0 : (
-		((size_t) written < HTTP_RESPONSE_MAIN_HEADER_SIZE) ?
-			(size_t) written : HTTP_RESPONSE_MAIN_HEADER_SIZE - 1
-	);
+	main_header[length] = '\0';
+
+	return length;
 
 }
 

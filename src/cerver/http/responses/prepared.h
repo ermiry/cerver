@@ -74,6 +74,12 @@
 /** @brief The fd of a file of a response that was given to its connection, the one that closes it. */
 #define HTTP_RESPONSE_FILE_GIVEN				(-1)
 
+/** @brief The base of the numbers that a response writes. */
+#define HTTP_RESPONSE_DECIMAL_BASE				10
+
+/** @brief The most digits of a number that a response writes, the ones of the biggest size. */
+#define HTTP_RESPONSE_DECIMAL_DIGITS			20
+
 /** @brief The size of the longest value of a header that is written with a format. */
 #define HTTP_RESPONSE_HEADER_FORMAT_SIZE		(1 << 10)
 
