@@ -30,6 +30,7 @@
 #include <cerver/http/responses/response.h>
 #include <cerver/http/routes/tree.h>
 #include <cerver/http/security/proxy.h>
+#include <cerver/http/security/remote.h>
 
 #include <cerver/utils/log.h>
 
@@ -210,6 +211,34 @@ static unsigned int log_test_authentication (const HttpReceive *http_receive, co
 
 }
 
+// a service that does not listen
+#define LOG_TEST_REMOTE_URL					"http://127.0.0.1:1/"
+
+static unsigned int log_test_remote_answered (
+	const HttpReceive *http_receive, const HttpRequest *request, const HttpAuthResponse *response, void *data
+) {
+
+	(void) http_receive;
+	(void) request;
+	(void) response;
+	(void) data;
+
+	cerver_log_warning ("answered without its service");
+
+	return 1;
+
+}
+
+static unsigned int log_test_remote (const HttpReceive *http_receive, const HttpRequest *request) {
+
+	(void) request;
+
+	const HttpAuthRequest remote = { REQUEST_METHOD_GET, LOG_TEST_REMOTE_URL, NULL, 0, NULL, 0, 0 };
+
+	return http_auth_request (http_receive, &remote, log_test_remote_answered, NULL);
+
+}
+
 static void *log_test_thread (void *cerver_ptr) {
 
 	(void) cerver_start ((Cerver *) cerver_ptr);
@@ -311,6 +340,10 @@ static void log_test_run (
 	HttpEndpoint *private_endpoint = http_group_get (api, "private", log_test_handler);
 	http_endpoint_set_auth (private_endpoint, HTTP_ROUTE_AUTH_TYPE_CUSTOM);
 	http_endpoint_set_authentication_handler (private_endpoint, log_test_authentication);
+
+	HttpEndpoint *remote_endpoint = http_group_get (api, "remote", log_test_handler);
+	http_endpoint_set_auth (remote_endpoint, HTTP_ROUTE_AUTH_TYPE_CUSTOM);
+	http_endpoint_set_authentication_handler (remote_endpoint, log_test_remote);
 
 	// the log is changed while no cerver runs
 	cerver_log_end ();
@@ -545,6 +578,40 @@ static void test_log_outside (void) {
 
 }
 
+#ifdef CERVER_CURL
+
+// the line that the function of the answer of a remote authentication writes has the ids of its request
+static void test_log_remote (void) {
+
+	static const char *const requests[] = {
+		"GET /api/remote HTTP/1.1\r\nHost: a\r\nConnection: close\r\nX-Request-Id: remote\r\ntraceparent: "
+			LOG_TEST_TRACEPARENT "\r\n\r\n"
+	};
+
+	char *buffer = (char *) calloc (LOG_TEST_CONTENTS_SIZE, sizeof (char));
+	test_check_ptr (buffer);
+
+	log_test_run (requests, 1, true, buffer);
+
+	const char *contents = buffer;
+	json_t *message = log_test_next (&contents, "message", "answered without its service");
+	test_check_ptr (message);
+	log_test_check_field (message, "request_id", "remote");
+	log_test_check_field (message, "trace_id", LOG_TEST_TRACE_ID);
+	json_decref (message);
+
+	// the next line of the thread is not of the request
+	message = log_test_next (&contents, "message", "outside of a request");
+	test_check_ptr (message);
+	log_test_check_field (message, "request_id", NULL);
+	json_decref (message);
+
+	free (buffer);
+
+}
+
+#endif
+
 // a request that ends before it started, its line is still valid
 static void test_log_clock (void) {
 
@@ -575,6 +642,11 @@ static void log_tests_model (const CerverHandlerType handler_type) {
 	test_log_requests_without_ids ();
 	test_log_outside ();
 	test_log_clock ();
+
+	// without libcurl nothing is asked
+	#ifdef CERVER_CURL
+	test_log_remote ();
+	#endif
 
 }
 
