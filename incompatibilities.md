@@ -3,6 +3,19 @@
 The changes of each version that can break code, binaries or peers built with the version before it, the newest first.
 Unlike `CHANGELOG.md`, which only has the current version, every entry stays here.
 
+## 3.0b-38 (from 3.0b-37)
+
+The threads of the handlers of a client that connects again. No function of the API changes. A `Handler` has two new
+fields, that only cerver sets: its size and the place of the other ones do not change.
+
+- **The handlers of a client keep their thread until its teardown,** also while the client has no connections. The
+  packets that were in the queue of a handler when the cerver closed the last connection are handled then, not when the
+  client connects again. A client that connects again uses the same threads and the same data of its handlers.
+- **`client_delete ()` waits for the threads of the handlers of the client,** and `client_set_app_handlers ()` and
+  `client_set_custom_handler ()` for the one of the handler that they replace. A handler can delete its own client: its
+  thread releases it when its method returns.
+- **`client_teardown_async ()` cancels the connect backoff of the connections,** like `client_teardown ()`.
+
 ## 3.0b-37 (from 3.0b-36)
 
 The zstd format, and the responses that are compressed with it. `libcerver.so` only adds symbols, and no public struct
