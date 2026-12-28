@@ -57,6 +57,18 @@ CERVER_HIDDEN void cerver_set_running (Cerver *cerver, bool value);
 
 /**
  * @internal
+ * @brief Returns whether a stop of the cerver was requested (cerver_stop_request ()), with __atomic: a web
+ * cerver that stops does not keep its connections for another request.
+ *
+ * A cerver that has not started is not stopping.
+ *
+ * @param[in] cerver the cerver
+ * @return true after a stop was requested, false for a NULL cerver
+ */
+CERVER_HIDDEN bool cerver_is_stopping (const Cerver *cerver);
+
+/**
+ * @internal
  * @brief Works as cerver_teardown (), and also tells if the cerver was drained and released.
  *
  * @param[in] cerver the cerver
@@ -325,6 +337,18 @@ CERVER_HIDDEN unsigned int cerver_listeners_listen (Cerver *cerver);
 
 /**
  * @internal
+ * @brief Listens in a socket of a cerver; the connections of a web one send each response at once, without waiting
+ * for the ACK of the one before it.
+ *
+ * @param[in] cerver the cerver
+ * @param[in] sock the socket, already bound
+ * @retval 0 it listens
+ * @retval -1 on error, with errno
+ */
+CERVER_HIDDEN int cerver_socket_listen (const Cerver *cerver, const i32 sock);
+
+/**
+ * @internal
  * @brief Shuts down the listeners that were added, to wake up the thread that waits for them.
  *
  * @param[in] cerver the cerver
@@ -347,6 +371,29 @@ CERVER_HIDDEN void cerver_listeners_close (Cerver *cerver);
  * @param[in,out] cerver the cerver
  */
 CERVER_HIDDEN void cerver_listeners_delete (Cerver *cerver);
+
+/**
+ * @internal
+ * @brief Returns whether the listeners of the cerver use SO_REUSEPORT: it was asked for, or more than one event loop
+ * listens in the same address.
+ *
+ * @param[in] cerver the cerver
+ * @return true with SO_REUSEPORT
+ */
+CERVER_HIDDEN bool cerver_network_shares_port (const Cerver *cerver);
+
+/**
+ * @internal
+ * @brief Creates another socket that listens in the address of a listener, for an event loop that is not the
+ * first one: non blocking and with SO_REUSEPORT, like the socket of a cerver with more than one I/O thread.
+ *
+ * @param[in] cerver the cerver
+ * @param[in] address the address of the listener, with the port that its own socket got
+ * @return the socket, -1 on error
+ */
+CERVER_HIDDEN i32 cerver_network_listen_socket_create (
+	const Cerver *cerver, const struct sockaddr_storage *address
+);
 
 /**
  * @internal

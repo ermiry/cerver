@@ -1,7 +1,7 @@
 /**
  * @file cerver/cerver.h
- * @brief The umbrella header of cerver: it includes every part of the core, collections, crypto, game, threads,
- * types and utils, and declares nothing.
+ * @brief The umbrella header of the core of cerver: it includes every part of the core, collections, crypto, game,
+ * threads, types and utils, and declares nothing; HTTP has its own umbrella, cerver/http/http.h.
  */
 
 #ifndef _CERVER_H_
@@ -79,6 +79,8 @@
 #include "cerver/system/system.h"
 #include "cerver/system/timer.h"
 
+#include "cerver/crypto/hash.h"
+#include "cerver/crypto/memory.h"
 #include "cerver/crypto/random.h"
 
 #include "cerver/game/game.h"
@@ -93,6 +95,10 @@
 #include "cerver/threads/thpool.h"
 #include "cerver/threads/thread.h"
 #include "cerver/threads/worker.h"
+
+#include "cerver/tls/cerver.h"
+#include "cerver/tls/client.h"
+#include "cerver/tls/tls.h"
 
 #include "cerver/utils/base64.h"
 #include "cerver/utils/histogram.h"

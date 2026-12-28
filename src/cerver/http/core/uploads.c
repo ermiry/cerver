@@ -15,14 +15,13 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-#include <openssl/crypto.h>
-#include <openssl/sha.h>
-
 #include "cerver/types/string.h"
 #include "cerver/types/types.h"
 
 #include "cerver/collections/arena.h"
 #include "cerver/collections/pool.h"
+
+#include "cerver/version.h"
 
 #include "cerver/connection/connection.h"
 #include "cerver/files/files.h"
@@ -30,6 +29,9 @@
 #include "cerver/handler/handler.h"
 #include "cerver/network/network.h"
 #include "cerver/packets/packets.h"
+#include "cerver/system/timer.h"
+
+#include "cerver/crypto/memory.h"
 
 #include "cerver/http/core/custom.h"
 #include "cerver/http/core/handler.h"
@@ -37,12 +39,13 @@
 #include "cerver/http/core/internal.h"
 #include "cerver/http/core/recycle.h"
 #include "cerver/http/core/uploads.h"
-#include "cerver/http/headers/header.h"
+#include "cerver/http/headers/fields.h"
 #include "cerver/http/json/json.h"
 #include "cerver/http/jwt/alg.h"
 #include "cerver/http/jwt/jwt.h"
 #include "cerver/http/jwt/key.h"
-#include "cerver/http/parser/http_parser.h"
+#include "cerver/http/parser/api.h"
+#include "cerver/http/parser/helpers.h"
 #include "cerver/http/requests/method.h"
 #include "cerver/http/requests/multipart.h"
 #include "cerver/http/requests/request.h"
@@ -53,6 +56,11 @@
 #include "cerver/http/routes/route.h"
 #include "cerver/http/security/auth.h"
 #include "cerver/http/security/proxy.h"
+#include "cerver/http/websockets/deflate.h"
+#include "cerver/http/websockets/handshake.h"
+#include "cerver/http/websockets/internal.h"
+#include "cerver/http/websockets/registry.h"
+#include "cerver/http/websockets/websocket.h"
 
 #include "cerver/threads/worker.h"
 

@@ -20,9 +20,10 @@
 
 #include "cerver/http/headers/fields.h"
 #include "cerver/http/jwt/alg.h"
-#include "cerver/http/parser/http_parser.h"
+#include "cerver/http/parser/parser.h"
 #include "cerver/http/requests/multipart.h"
 #include "cerver/http/requests/request.h"
+#include "cerver/http/responses/status.h"
 #include "cerver/http/responses/stream.h"
 #include "cerver/http/routes/middleware.h"
 #include "cerver/http/routes/route.h"
@@ -63,12 +64,12 @@
 #define HTTP_CERVER_DEFAULT_MAX_HEADER_SIZE			(1 << 16)
 /** @brief The default max headers of a request; 0 disables the limit. */
 #define HTTP_CERVER_DEFAULT_MAX_HEADERS				(1 << 7)
-/** @brief The default max bytes of all the headers of a response; the limit is always active. */
-#define HTTP_CERVER_DEFAULT_MAX_RESPONSE_HEADERS_SIZE	HTTP_HEADERS_LENGTH_DEFAULT
-/** @brief The least max bytes of all the headers of a response: the ones that cerver adds to a preflight fit in it. */
-#define HTTP_CERVER_MIN_MAX_RESPONSE_HEADERS_SIZE		(1 << 10)
 /** @brief The default max bytes of a custom header; 0 disables the limit. */
 #define HTTP_CERVER_DEFAULT_MAX_CUSTOM_HEADER_SIZE	(1 << 13)
+/** @brief The default max bytes of all the headers of a response; the limit is always active. */
+#define HTTP_CERVER_DEFAULT_MAX_RESPONSE_HEADERS_SIZE	HTTP_HEADERS_LENGTH_DEFAULT
+/** @brief The least max bytes of all the headers of a response that can be set. */
+#define HTTP_CERVER_MIN_MAX_RESPONSE_HEADERS_SIZE		(1 << 10)
 /** @brief The default max parts of a multipart body; 0 disables the limit. */
 #define HTTP_CERVER_DEFAULT_MAX_MULTIPART_PARTS		(1 << 10)
 /** @brief The default max bytes of an uploaded file; 0 disables the limit. */
@@ -110,6 +111,77 @@
 	(HTTP_CERVER_DEFAULT_IDLE_TIMEOUT * HTTP_MILLISECONDS_PER_SECOND)
 
 /**
+ * @brief The default seconds that a connection that is kept waits for its next request, more than the time that
+ * a proxy keeps its idle connections: the proxy closes them first.
+ *
+ * @since 2.1b-16
+ */
+#define HTTP_CERVER_DEFAULT_KEEP_ALIVE_TIMEOUT		(1 << 7)
+/**
+ * @brief #HTTP_CERVER_DEFAULT_KEEP_ALIVE_TIMEOUT in milliseconds.
+ *
+ * @since 2.1b-16
+ */
+#define HTTP_CERVER_DEFAULT_KEEP_ALIVE_TIMEOUT_MILLISECONDS	\
+	(HTTP_CERVER_DEFAULT_KEEP_ALIVE_TIMEOUT * HTTP_MILLISECONDS_PER_SECOND)
+
+/**
+ * @brief The default requests that a connection handles before it is closed, more than the ones that a proxy
+ * sends through a connection.
+ *
+ * @since 2.1b-16
+ */
+#define HTTP_CERVER_DEFAULT_KEEP_ALIVE_REQUESTS		(1 << 10)
+
+/**
+ * @brief The pools of threads that an HTTP cerver has at most (http/core/pool.h), with the default one.
+ *
+ * @since 2.1b-17
+ */
+#define HTTP_CERVER_POOLS_SIZE						(1 << 4)
+
+/**
+ * @brief The default microseconds that the thread of a pool that answered a request looks for the next one of its
+ * connection, before it gives the connection back to its event loop: none, a cerver asks for it with
+ * http_cerver_set_keep_alive_follow ().
+ *
+ * @since 2.1b-17
+ */
+#define HTTP_CERVER_DEFAULT_KEEP_ALIVE_FOLLOW		0
+
+/**
+ * @brief The microseconds that a cerver that asks its threads to follow their connections can start with: the
+ * next request of a quick client arrives in less.
+ *
+ * @since 2.1b-17
+ */
+#define HTTP_CERVER_KEEP_ALIVE_FOLLOW_SHORT			(1 << 6)
+
+/**
+ * @brief By default the threads of the pools read the next request of a connection that is kept, without its
+ * event loop: http_cerver_set_keep_alive_pool_read ().
+ *
+ * @since 2.1b-19
+ */
+#define HTTP_CERVER_DEFAULT_KEEP_ALIVE_POOL_READ	true
+
+/**
+ * @brief The exponent of the last bucket with a limit of the requests that a connection handled: 2^10 requests,
+ * the default of #HTTP_CERVER_DEFAULT_KEEP_ALIVE_REQUESTS.
+ *
+ * @since 2.1b-17
+ */
+#define HTTP_CERVER_CONNECTION_REQUESTS_EXPONENT	10
+
+/**
+ * @brief The buckets of the requests that a connection handled: one for each power of two from 2^0 to
+ * 2^#HTTP_CERVER_CONNECTION_REQUESTS_EXPONENT, and one for the connections with more.
+ *
+ * @since 2.1b-17
+ */
+#define HTTP_CERVER_CONNECTION_REQUESTS_BUCKETS		(HTTP_CERVER_CONNECTION_REQUESTS_EXPONENT + 2)
+
+/**
  * @brief A client that closed its side of the connection (EOF) is taken as gone by default, although a half-close
  * (shutdown (SHUT_WR)) client still waits for the response.
  */
@@ -119,10 +191,7 @@
 #define HTTP_RECEIVE_DRAIN_SIZE						(1 << 16)
 /** @brief The size of the buffer that reads the body of a rejected request. */
 #define HTTP_RECEIVE_DRAIN_BUFFER_SIZE				(1 << 12)
-/**
- * @brief The most seconds, in total, that the rest of a rejected request is read. It is shorter in the last second of
- * #CERVER_DRAIN_GRACE_TIMEOUT, when the cerver ends.
- */
+/** @brief The most seconds, in total, that the rest of a rejected request is read. */
 #define HTTP_RECEIVE_DRAIN_TIMEOUT					1
 
 /** @brief Joins the values of a repeated header (RFC 9110 section 5.3). */
@@ -187,6 +256,9 @@ struct _HttpRouteFileStats;
 struct _HttpReceive;
 struct _HttpResponse;
 
+struct _HttpWebSocketRegistry;
+struct HttpWebSocketHandshake;
+
 struct jwt;
 struct JwtKey;
 
@@ -228,10 +300,11 @@ typedef enum HttpStage {
  * @brief Returns the string of a stage.
  *
  * @param[in] stage the stage
- * @return the string of its row in #HTTP_STAGE_MAP, or the one of HTTP_STAGE_QUEUED for a value out of the table; a
- * static string that must not be freed
+ * @return the string of its row in #HTTP_STAGE_MAP, or "Undefined" for a value out of the table; a static string
+ * that must not be freed
+ * @since 2.1b-21 (it was http_stage_string ())
  */
-CERVER_PUBLIC const char *http_stage_string (
+CERVER_PUBLIC const char *http_stage_to_string (
 	const HttpStage stage
 );
 
@@ -273,10 +346,11 @@ typedef enum HttpAbortReason {
  * @brief Returns the string of an abort reason.
  *
  * @param[in] reason the reason
- * @return the string of its row in #HTTP_ABORT_REASON_MAP, or the one of HTTP_ABORT_REASON_CLOSED for a value out
- * of the table; a static string that must not be freed
+ * @return the string of its row in #HTTP_ABORT_REASON_MAP, or "Undefined" for a value out of the table; a static
+ * string that must not be freed
+ * @since 2.1b-21 (it was http_abort_reason_string ())
  */
-CERVER_PUBLIC const char *http_abort_reason_string (
+CERVER_PUBLIC const char *http_abort_reason_to_string (
 	const HttpAbortReason reason
 );
 
@@ -318,10 +392,11 @@ typedef enum HttpClientState {
  * @brief Returns the string of a client state.
  *
  * @param[in] state the state
- * @return the string of its row in #HTTP_CLIENT_STATE_MAP, or the one of HTTP_CLIENT_STATE_CONNECTED for a value
- * out of the table; a static string that must not be freed
+ * @return the string of its row in #HTTP_CLIENT_STATE_MAP, or "Undefined" for a value out of the table; a static
+ * string that must not be freed
+ * @since 2.1b-21 (it was http_client_state_string ())
  */
-CERVER_PUBLIC const char *http_client_state_string (
+CERVER_PUBLIC const char *http_client_state_to_string (
 	const HttpClientState state
 );
 
@@ -432,8 +507,10 @@ struct _HttpCerver {
 	/** @brief Releases the data of the application when the HttpCerver is deleted. */
 	void (*delete_custom_data)(void *);
 
-	/** @brief The headers that are added to every response that does not have them, one of each type at most. */
+	/** @brief The headers that are added to every response that does not have them. */
 	HttpHeaders response_headers;
+	/** @brief The max bytes of all the headers of a response, http_cerver_set_max_response_headers_size (). */
+	size_t max_response_headers_size;
 
 	/**
 	 * @brief Holds a reference to the state shared by every HTTP cerver of the process: the jwt pool, the responses
@@ -497,16 +574,17 @@ struct _HttpCerver {
 	/** @brief Protects the stats. */
 	pthread_mutex_t *mutex;
 
+	/** @brief The lenient flags (HttpParserLenient) of the parser of each request, 0 is the strict mode. */
+	unsigned int parser_lenient;
+
 	/** @brief The max bytes of a body, 0 disables the limit. */
 	size_t max_body_size;
-	/** @brief The max bytes of an url, 0 disables the limit. */
+	/** @brief The max bytes of an url, always active. */
 	size_t max_url_size;
-	/** @brief The max bytes of the headers of a request, and of the ones of each part of its multipart; 0 disables it. */
+	/** @brief The max bytes of the headers of a request, and of the ones of each part of its multipart, always active. */
 	size_t max_header_size;
 	/** @brief The max headers of a request, 0 disables the limit. */
 	unsigned int max_headers;
-	/** @brief The max bytes of the lines of all the headers of a response; the limit is always active. */
-	size_t max_response_headers_size;
 	/** @brief The max parts of a multipart body, 0 disables the limit. */
 	unsigned int max_multipart_parts;
 	/** @brief The max bytes of an uploaded file, 0 disables the limit. */
@@ -527,6 +605,9 @@ struct _HttpCerver {
 
 	/** @brief The most milliseconds that all the sends of a response take together, 0 uses the send timeout of the cerver (seconds). */
 	unsigned int send_timeout;
+
+	/** @brief The WebSocket connections, their limit and their stats. */
+	struct _HttpWebSocketRegistry *web_sockets;
 
 	/** @brief The requests answered with 408. */
 	size_t n_timeout_requests;
@@ -574,23 +655,205 @@ struct _HttpCerver {
 	size_t n_failed_responses;
 
 	/**
+	 * @brief A connection is kept after a request for the next one of its client. When it was not configured, it
+	 * is set when the cerver starts: true with CERVER_HANDLER_TYPE_EVENTS, false with the other handler types.
+	 *
+	 * @since 2.1b-16
+	 */
+	bool keep_alive;
+	/**
+	 * @brief http_cerver_set_keep_alive () was called, the handler type does not choose.
+	 *
+	 * @since 2.1b-16
+	 */
+	bool keep_alive_configured;
+	/**
+	 * @brief The most milliseconds that a connection that is kept waits for its next request.
+	 *
+	 * @since 2.1b-16
+	 */
+	unsigned int keep_alive_timeout;
+	/**
+	 * @brief The most requests that a connection handles, the last one is answered with "Connection: close";
+	 * 0 disables the limit.
+	 *
+	 * @since 2.1b-16
+	 */
+	unsigned int keep_alive_requests;
+
+	/**
+	 * @brief The requests that arrived in a connection that had already handled another one, updated with atomic
+	 * operations.
+	 *
+	 * @since 2.1b-16
+	 */
+	size_t n_reused_connections;
+
+	/**
+	 * @brief The pools of threads that handle the requests (http/core/pool.h); the first one is the default one,
+	 * the thpool of the cerver.
+	 *
+	 * @since 2.1b-17
+	 */
+	struct HttpPool *pools[HTTP_CERVER_POOLS_SIZE];
+	/**
+	 * @brief The pools in #pools.
+	 *
+	 * @since 2.1b-17
+	 */
+	unsigned int n_pools;
+	/**
+	 * @brief The cerver started its pools: a pool can not be created anymore.
+	 *
+	 * @since 2.1b-17
+	 */
+	bool pools_started;
+
+	/**
+	 * @brief The path of the health route (http_cerver_set_health_route ()), NULL without one.
+	 *
+	 * @since 2.1b-17
+	 */
+	String *health_route;
+	/**
+	 * @brief The path of the ready route (http_cerver_set_ready_route ()), NULL without one.
+	 *
+	 * @since 2.1b-17
+	 */
+	String *ready_route;
+
+	/**
+	 * @brief The requests of the health route, updated with atomic operations.
+	 *
+	 * @since 2.1b-17
+	 */
+	size_t n_health_requests;
+	/**
+	 * @brief The requests of the ready route that were answered with 200, updated with atomic operations.
+	 *
+	 * @since 2.1b-17
+	 */
+	size_t n_ready_requests;
+	/**
+	 * @brief The requests of the ready route that were answered with 503: a pool had no place, or the cerver was
+	 * stopping; updated with atomic operations.
+	 *
+	 * @since 2.1b-17
+	 */
+	size_t n_not_ready_requests;
+
+	/**
+	 * @brief The connections that ended, by the requests that they handled: the bucket `i` has the ones with up to
+	 * 2^i requests (and more than 2^(i - 1)), the last one the ones with more; a connection that ended without a
+	 * request is not counted. Updated with atomic operations.
+	 *
+	 * @since 2.1b-17
+	 */
+	size_t connection_requests[HTTP_CERVER_CONNECTION_REQUESTS_BUCKETS];
+	/**
+	 * @brief The requests that the connections of #connection_requests handled, updated with atomic operations.
+	 *
+	 * @since 2.1b-17
+	 */
+	size_t n_connection_requests;
+
+	/**
+	 * @brief The microseconds that the cerver spent writing the files of its uploads, updated with atomic
+	 * operations.
+	 *
+	 * @since 2.1b-17
+	 */
+	size_t uploads_write_microseconds;
+	/**
+	 * @brief The bytes of the files of the uploads that the cerver wrote, updated with atomic operations.
+	 *
+	 * @since 2.1b-17
+	 */
+	size_t uploads_write_bytes;
+
+	/**
+	 * @brief The microseconds that the thread of a pool that answered a request of a connection that is kept looks
+	 * for its next request, to handle it by itself; 0 disables it (http_cerver_set_keep_alive_follow ()). Only with
+	 * event loops.
+	 *
+	 * @since 2.1b-17
+	 */
+	unsigned int keep_alive_follow;
+	/**
+	 * @brief The requests that the thread that answered the one before them handled by itself, without their event
+	 * loop; updated with atomic operations.
+	 *
+	 * @since 2.1b-17
+	 */
+	size_t n_followed_requests;
+
+	/**
+	 * @brief The threads of the pools read, parse and handle the next request of a connection that is kept, and
+	 * its event loop only reads it when its pool has no place (http_cerver_set_keep_alive_pool_read ()). Only with
+	 * event loops.
+	 *
+	 * @since 2.1b-19
+	 */
+	bool keep_alive_pool_read;
+	/**
+	 * @brief The requests of connections that were kept that a thread of a pool read and handled, without their
+	 * event loop; updated with atomic operations.
+	 *
+	 * @since 2.1b-19
+	 */
+	size_t n_pool_read_requests;
+
+	/**
+	 * @brief The settings and the stats of HTTP/2 of a cerver that serves it, NULL when it does not; set with
+	 * http_cerver_set_http2 (), only cerver reads them.
+	 *
+	 * @since 2.1b-26
+	 */
+	struct Http2Server *http2;
+
+	/**
+	 * @brief The listeners that redirect to https, NULL without one; set with http_cerver_set_https_redirect (),
+	 * only cerver reads them.
+	 *
+	 * @since 2.1b-30
+	 */
+	struct HttpsRedirect *https_redirects;
+
+	/**
+	 * @brief The Strict-Transport-Security of the responses over TLS, NULL without it; set with
+	 * http_cerver_set_hsts ().
+	 *
+	 * @since 2.1b-30
+	 */
+	String *hsts;
+
+	/**
+	 * @brief True once the time that the cerver gave to its connections to end, when it stopped, is over: the
+	 * handlers that still wait for the body of their request are told (http_request_body_read ()); only cerver
+	 * writes it, with atomic operations.
+	 *
+	 * @since 2.1b-31
+	 */
+	bool drain_expired;
+
+	/**
 	 * @brief The limiters that were created, see http_cerver_limiter_create ().
 	 *
-	 * @since 2.0.2
+	 * @since 2.1b-40
 	 */
 	DoubleList *limiters;
 
 	/**
 	 * @brief The limiter of every request, NULL without one.
 	 *
-	 * @since 2.0.2
+	 * @since 2.1b-40
 	 */
 	struct _HttpLimiter *limiter;
 
 	/**
 	 * @brief The health listener, NULL without one, see http_cerver_set_health_listener ().
 	 *
-	 * @since 2.0.2
+	 * @since 2.1b-40
 	 */
 	struct _HttpHealth *health;
 
@@ -622,8 +885,8 @@ typedef struct _HttpCerver HttpCerver;
 CERVER_PRIVATE HttpCerver *http_cerver_new (void);
 
 /**
- * @brief Releases an HttpCerver: its paths, its routes, its keys and its admin lists, and its data and the data of
- * its admin routes with their delete methods.
+ * @brief Releases an HttpCerver: its paths, its routes, its keys, its headers, its admin lists and its WebSocket
+ * registry, and its data with its delete method.
  *
  * @param[in] http_cerver_ptr the HttpCerver, it can be NULL
  * @note For the internal methods of cerver: the cerver releases it in its teardown.
@@ -644,7 +907,8 @@ CERVER_EXPORT HttpCerver *http_cerver_get (
 );
 
 /**
- * @brief Creates the HttpCerver of a cerver, with its lists, its routes tree and its default handlers.
+ * @brief Creates the HttpCerver of a cerver, with its lists, its routes tree, its default handlers and its
+ * WebSocket registry.
  *
  * @param[in] cerver the cerver
  * @return the new HttpCerver, NULL if it could not be allocated

@@ -262,6 +262,12 @@ struct _Connection {
 	u8 bad_packets;
 
 	/**
+	 * @brief The connection connects with TLS or it does not connect, set with __atomic by the first connect () for a
+	 * client with TLS and never cleared.
+	 */
+	bool tls_required;
+
+	/**
 	 * @brief A thread of a cerver receives from the connection, so any other one asks for its end.
 	 *
 	 * Protected by the close mutex of #socket.
@@ -413,25 +419,25 @@ struct _Connection {
 
 	/**
 	 * @brief Only the update thread closes the socket, any other one asks for it. With #mutex, only cerver sets it.
-	 * @since 2.0.11
+	 * @since 2.1.1
 	 */
 	bool update_closes;
 
 	/**
 	 * @brief Another thread started the connection while it had its update thread. With #mutex, only cerver sets it.
-	 * @since 2.0.11
+	 * @since 2.1.1
 	 */
 	bool started_again;
 
 	/**
 	 * @brief Another thread connects the connection again, so its update thread ends. With #mutex, only cerver sets it.
-	 * @since 2.0.11
+	 * @since 2.1.1
 	 */
 	bool replaced;
 
 	/**
 	 * @brief The update thread connected the connection again in one of its handlers. Only that thread uses it.
-	 * @since 2.0.11
+	 * @since 2.1.1
 	 */
 	bool restarted;
 

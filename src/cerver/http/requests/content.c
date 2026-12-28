@@ -77,7 +77,8 @@ ContentType http_content_type_with_mime (
 ) {
 
 	if (mime_string) {
-		#define XX(num, name, extension, description, mime) if (http_content_type_has_mime (mime_string, #mime)) return HTTP_CONTENT_TYPE_##name;
+		#define XX(num, name, extension, description, mime) \
+			if (http_content_type_has_mime (mime_string, #mime)) return HTTP_CONTENT_TYPE_##name;
 		HTTP_CONTENT_TYPE_MAP(XX)
 		#undef XX
 	}

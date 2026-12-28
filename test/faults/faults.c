@@ -5,7 +5,11 @@
 #include <string.h>
 
 #include <dlfcn.h>
+#include <poll.h>
 #include <pthread.h>
+#include <sys/epoll.h>
+
+#include <cerver/threads/thpool.h>
 
 #include "faults.h"
 
@@ -38,6 +42,25 @@ typedef int (*FaultsThreadCreate) (
 );
 
 typedef int (*FaultsClockGettime) (clockid_t clock, struct timespec *time);
+
+typedef int (*FaultsPoll) (struct pollfd *fds, nfds_t count, int timeout);
+
+typedef int (*FaultsEpollControl) (int epoll_fd, int operation, int fd, struct epoll_event *event);
+
+// what epoll_ctl () returns when it fails
+#define FAULTS_EPOLL_FAILED				(-1)
+
+typedef int (*FaultsThpoolAdd) (Thpool *thpool, void (*work) (void *), void (*reject) (void *), void *args);
+
+// what thpool_add_work_with_reject () returns when it does not take the work, and the time between two looks at the hold
+#define FAULTS_THPOOL_REFUSED			1
+#define FAULTS_THPOOL_NANOSECONDS		1000000
+
+// read and written atomically
+static bool faults_thpool_held = false;
+
+// what poll () returns when it fails
+#define FAULTS_POLL_FAILED				(-1)
 
 // what clock_gettime () returns when it fails
 #define FAULTS_CLOCK_FAILED				(-1)
@@ -159,6 +182,49 @@ unsigned int faults_sweep (FaultsSweepWork work, void *data) {
 
 }
 
+void faults_hold_thpool (const bool hold) {
+
+	__atomic_store_n (&faults_thpool_held, hold, __ATOMIC_RELEASE);
+
+}
+
+// the one of libcerver.so, the one after this program
+static FaultsThpoolAdd faults_thpool_add_next (void) {
+
+	static FaultsThpoolAdd next = NULL;
+
+	FaultsThpoolAdd found = __atomic_load_n (&next, __ATOMIC_ACQUIRE);
+	if (!found) {
+		void *symbol = dlsym (RTLD_NEXT, "thpool_add_work_with_reject");
+		(void) memcpy (&found, &symbol, sizeof (FaultsThpoolAdd));
+		__atomic_store_n (&next, found, __ATOMIC_RELEASE);
+	}
+
+	return found;
+
+}
+
+FAULTS_LINKAGE int thpool_add_work_with_reject (
+	Thpool *thpool, void (*work) (void *), void (*reject) (void *), void *args
+) {
+
+	static const struct timespec interval = { 0, FAULTS_THPOOL_NANOSECONDS };
+
+	int result = FAULTS_THPOOL_REFUSED;
+
+	if (faults_fails (FAULTS_FUNCTION_THPOOL, FAULTS_ANY_SIZE)) {
+		while (__atomic_load_n (&faults_thpool_held, __ATOMIC_ACQUIRE)) (void) nanosleep (&interval, NULL);
+	}
+
+	else {
+		FaultsThpoolAdd next = faults_thpool_add_next ();
+		if (next) result = next (thpool, work, reject, args);
+	}
+
+	return result;
+
+}
+
 typedef struct FaultsWatch {
 
 	// read and written atomically: free () reads the pointers in any thread
@@ -169,11 +235,14 @@ typedef struct FaultsWatch {
 	pthread_t thread;
 	size_t size;
 
+	// the allocations of every thread are watched, not only the ones of the thread that started the watch
+	bool any_thread;
+
 } FaultsWatch;
 
 static FaultsWatch faults_watch;
 
-void faults_watch_start (const size_t size) {
+static void faults_watch_begin (const size_t size, const bool any_thread) {
 
 	for (unsigned int i = 0; i < FAULTS_WATCH_CAPACITY; i++) {
 		__atomic_store_n (&faults_watch.pointers[i], NULL, __ATOMIC_RELEASE);
@@ -183,8 +252,21 @@ void faults_watch_start (const size_t size) {
 
 	faults_watch.thread = pthread_self ();
 	faults_watch.size = size;
+	faults_watch.any_thread = any_thread;
 
 	__atomic_store_n (&faults_watch.watching, true, __ATOMIC_RELEASE);
+
+}
+
+void faults_watch_start (const size_t size) {
+
+	faults_watch_begin (size, false);
+
+}
+
+void faults_watch_start_any_thread (const size_t size) {
+
+	faults_watch_begin (size, true);
 
 }
 
@@ -229,11 +311,18 @@ static bool faults_watch_sized (const size_t size) {
 
 }
 
+// the thread that started the watch, or any one when the watch takes them all
+static bool faults_watch_threaded (void) {
+
+	return faults_watch.any_thread || pthread_equal (faults_watch.thread, pthread_self ());
+
+}
+
 // an allocation of the watched size in the watched thread is kept
 static void faults_watch_add (void *pointer, const size_t size) {
 
 	const bool watched = pointer && __atomic_load_n (&faults_watch.watching, __ATOMIC_ACQUIRE)
-		&& faults_watch_sized (size) && pthread_equal (faults_watch.thread, pthread_self ());
+		&& faults_watch_sized (size) && faults_watch_threaded ();
 
 	if (!watched) return;
 
@@ -358,6 +447,86 @@ FAULTS_LINKAGE int pthread_create (
 
 		failed_work (faults_thread_failed_arguments);
 	}
+
+	return result;
+
+}
+
+// the poll () of the system, the one after this program
+static FaultsPoll faults_poll_next (void) {
+
+	static FaultsPoll next = NULL;
+
+	FaultsPoll found = __atomic_load_n (&next, __ATOMIC_ACQUIRE);
+	if (!found) {
+		void *symbol = dlsym (RTLD_NEXT, "poll");
+		(void) memcpy (&found, &symbol, sizeof (FaultsPoll));
+		__atomic_store_n (&next, found, __ATOMIC_RELEASE);
+	}
+
+	return found;
+
+}
+
+static int faults_poll (struct pollfd *fds, const nfds_t count, const int timeout) {
+
+	FaultsPoll next = faults_poll_next ();
+
+	int result = FAULTS_POLL_FAILED;
+
+	if (!next || faults_fails (FAULTS_FUNCTION_POLL, FAULTS_ANY_SIZE)) errno = ENOMEM;
+
+	else result = next (fds, count, timeout);
+
+	return result;
+
+}
+
+FAULTS_LINKAGE int poll (struct pollfd *fds, nfds_t count, int timeout) {
+
+	return faults_poll (fds, count, timeout);
+
+}
+
+// the poll () that checks the size of its descriptors, the one that clang calls with _FORTIFY_SOURCE
+FAULTS_LINKAGE int __poll_chk (struct pollfd *fds, nfds_t count, int timeout, size_t size);
+
+FAULTS_LINKAGE int __poll_chk (struct pollfd *fds, nfds_t count, int timeout, size_t size) {
+
+	(void) size;
+
+	return faults_poll (fds, count, timeout);
+
+}
+
+static FaultsEpollControl faults_epoll_control_next (void) {
+
+	static FaultsEpollControl next = NULL;
+
+	FaultsEpollControl found = __atomic_load_n (&next, __ATOMIC_ACQUIRE);
+	if (!found) {
+		void *symbol = dlsym (RTLD_NEXT, "epoll_ctl");
+
+		(void) memcpy (&found, &symbol, sizeof (FaultsEpollControl));
+		__atomic_store_n (&next, found, __ATOMIC_RELEASE);
+	}
+
+	return found;
+
+}
+
+FAULTS_LINKAGE int epoll_ctl (int epoll_fd, int operation, int fd, struct epoll_event *event) FAULTS_NO_THROW {
+
+	FaultsEpollControl next = faults_epoll_control_next ();
+
+	const bool fails = !next
+		|| ((operation != EPOLL_CTL_DEL) && faults_fails (FAULTS_FUNCTION_EPOLL_CONTROL, FAULTS_ANY_SIZE));
+
+	int result = FAULTS_EPOLL_FAILED;
+
+	if (fails) errno = ENOMEM;
+
+	else result = next (epoll_fd, operation, fd, event);
 
 	return result;
 

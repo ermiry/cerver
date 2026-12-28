@@ -14,6 +14,7 @@
 
 #include "cerver/http/core/http.h"
 #include "cerver/http/core/internal.h"
+#include "cerver/http/core/pool.h"
 #include "cerver/http/json/json.h"
 #include "cerver/http/json/value.h"
 #include "cerver/http/requests/request.h"
@@ -23,15 +24,16 @@
 #include "cerver/http/routes/tree.h"
 #include "cerver/http/routes/validator.h"
 #include "cerver/http/security/auth.h"
+#include "cerver/http/websockets/internal.h"
 
 #include "cerver/utils/log.h"
 
-static const char *const http_tree_root_path = { "/" };
-static const char *const http_tree_empty_path = { "" };
+static const char *http_tree_root_path = { "/" };
+static const char *http_tree_empty_path = { "" };
 
 // a level of the printed routes, the indentation of the first routes API print
-static const char *const http_tree_indent = { "    " };
-static const char *const http_tree_values_separator = { ", " };
+static const char *http_tree_indent = { "    " };
+static const char *http_tree_values_separator = { ", " };
 
 // the depth of the tree that is printed with indentation
 #define HTTP_TREE_PRINT_INDENT_SIZE			64
@@ -115,6 +117,7 @@ static void http_route_settings_init (HttpRouteSettings *settings) {
 	settings->delete_custom_data = NULL;
 
 	settings->max_body_size = 0;
+	settings->body_streaming = false;
 
 	settings->cors = false;
 
@@ -122,12 +125,43 @@ static void http_route_settings_init (HttpRouteSettings *settings) {
 
 	settings->compression = false;
 
+	(void) memset (settings->pool_name, 0, HTTP_POOL_NAME_SIZE);
+	settings->pool = NULL;
+
+	settings->client_certificate = HTTP_CLIENT_CERTIFICATE_NONE;
+
 	settings->listener = CERVER_LISTENER_MAIN;
+	http2_priority_init (&settings->priority);
 
 	settings->limiter = NULL;
 	settings->limiter_exempt = false;
 
 	http_middlewares_init (&settings->middlewares);
+
+	http_web_socket_settings_init (&settings->web_socket);
+
+}
+
+// keeps the name of the pool, the pool is found when the tree is compiled
+// returns 0 on success, 1 for a name that no pool can have
+static unsigned int http_route_settings_set_pool (
+	HttpRouteSettings *settings, const char *name
+) {
+
+	unsigned int retval = 1;
+
+	const char *pool_name = name ? name : http_tree_empty_path;
+
+	if (strlen (pool_name) < HTTP_POOL_NAME_SIZE) {
+		(void) memset (settings->pool_name, 0, HTTP_POOL_NAME_SIZE);
+		(void) snprintf (settings->pool_name, HTTP_POOL_NAME_SIZE, "%s", pool_name);
+
+		settings->set |= HTTP_ROUTE_SETTING_POOL;
+
+		retval = 0;
+	}
+
+	return retval;
 
 }
 
@@ -150,6 +184,8 @@ static void http_route_settings_end (HttpRouteSettings *settings) {
 	http_route_settings_end_custom_data (settings);
 
 	http_middlewares_end (&settings->middlewares);
+
+	http_web_socket_settings_end (&settings->web_socket);
 
 }
 
@@ -196,17 +232,28 @@ static void http_route_settings_inherit (
 
 	if (missing & HTTP_ROUTE_SETTING_MAX_BODY_SIZE) resolved->max_body_size = source->max_body_size;
 
+	if (missing & HTTP_ROUTE_SETTING_BODY_STREAMING) resolved->body_streaming = source->body_streaming;
+
 	if (missing & HTTP_ROUTE_SETTING_CORS) resolved->cors = source->cors;
 
 	if (missing & HTTP_ROUTE_SETTING_ETAG) resolved->etag = source->etag;
 
 	if (missing & HTTP_ROUTE_SETTING_COMPRESSION) resolved->compression = source->compression;
 
+	if (missing & HTTP_ROUTE_SETTING_POOL) {
+		(void) memcpy (resolved->pool_name, source->pool_name, HTTP_POOL_NAME_SIZE);
+	}
+
+	if (missing & HTTP_ROUTE_SETTING_CLIENT_CERTIFICATE) resolved->client_certificate = source->client_certificate;
+
 	if (missing & HTTP_ROUTE_SETTING_LISTENER) resolved->listener = source->listener;
+	if (missing & HTTP_ROUTE_SETTING_PRIORITY) resolved->priority = source->priority;
 
 	if (missing & HTTP_ROUTE_SETTING_LIMITER) resolved->limiter = source->limiter;
 
 	resolved->set |= missing;
+
+	http_web_socket_settings_inherit (&resolved->web_socket, &source->web_socket);
 
 }
 
@@ -220,7 +267,7 @@ static HttpEndpoint *http_endpoint_new (void) {
 	if (endpoint) {
 		endpoint->path = NULL;
 
-		endpoint->method = (RequestMethod) REQUEST_METHOD_UNDEFINED;
+		endpoint->method = (HttpRequestMethod) REQUEST_METHOD_UNDEFINED;
 		endpoint->handler = NULL;
 
 		endpoint->group = NULL;
@@ -282,7 +329,7 @@ void http_endpoint_delete (void *endpoint_ptr) {
 
 // creates an endpoint with its complete path
 HttpEndpoint *http_endpoint_create (
-	const char *path, const RequestMethod method, const HttpHandler handler
+	const char *path, const HttpRequestMethod method, const HttpHandler handler
 ) {
 
 	HttpEndpoint *endpoint = http_endpoint_new ();
@@ -309,11 +356,11 @@ const String *http_endpoint_get_path (
 
 }
 
-RequestMethod http_endpoint_get_method (
+HttpRequestMethod http_endpoint_get_method (
 	const HttpEndpoint *endpoint
 ) {
 
-	return endpoint ? endpoint->method : (RequestMethod) REQUEST_METHOD_UNDEFINED;
+	return endpoint ? endpoint->method : (HttpRequestMethod) REQUEST_METHOD_UNDEFINED;
 
 }
 
@@ -420,6 +467,17 @@ void http_endpoint_set_max_body_size (
 
 }
 
+void http_endpoint_set_body_streaming (
+	HttpEndpoint *endpoint, const bool streaming
+) {
+
+	if (endpoint) {
+		endpoint->settings.body_streaming = streaming;
+		endpoint->settings.set |= HTTP_ROUTE_SETTING_BODY_STREAMING;
+	}
+
+}
+
 void http_endpoint_set_cors (
 	HttpEndpoint *endpoint, const bool cors
 ) {
@@ -453,6 +511,44 @@ void http_endpoint_set_compression (
 
 }
 
+void http_endpoint_set_priority (
+	HttpEndpoint *endpoint, const u8 urgency, const bool incremental
+) {
+
+	if (endpoint && (urgency < HTTP2_PRIORITY_URGENCIES)) {
+		endpoint->settings.priority.urgency = urgency;
+		endpoint->settings.priority.incremental = incremental;
+		endpoint->settings.set |= HTTP_ROUTE_SETTING_PRIORITY;
+	}
+
+}
+
+void http_endpoint_set_client_certificate (
+	HttpEndpoint *endpoint, const HttpClientCertificate certificate
+) {
+
+	if (endpoint) {
+		endpoint->settings.client_certificate = certificate;
+		endpoint->settings.set |= HTTP_ROUTE_SETTING_CLIENT_CERTIFICATE;
+	}
+
+}
+
+void http_endpoint_set_pool (
+	HttpEndpoint *endpoint, const char *name
+) {
+
+	if (endpoint && http_route_settings_set_pool (&endpoint->settings, name)) {
+		http_tree_error (
+			endpoint->group ? endpoint->group->tree : NULL,
+			"route %s \"%s\" - the name of its pool is too long",
+			http_request_method_to_string (endpoint->method),
+			endpoint->path ? endpoint->path->str : http_tree_empty_path
+		);
+	}
+
+}
+
 void http_endpoint_set_limiter (
 	HttpEndpoint *endpoint, struct _HttpLimiter *limiter
 ) {
@@ -477,6 +573,27 @@ u8 http_endpoint_add_after (
 ) {
 
 	return endpoint ? http_middlewares_add_after (&endpoint->settings.middlewares, middleware) : 1;
+
+}
+
+#pragma endregion
+
+#pragma region websocket
+
+void http_endpoint_set_web_socket_handlers (
+	HttpEndpoint *endpoint, const HttpWebSocketHandlers *handlers
+) {
+
+	if (endpoint && handlers) {
+		http_endpoint_set_modifier (endpoint, HTTP_ROUTE_MODIFIER_WEB_SOCKET);
+		http_web_socket_settings_set_handlers (&endpoint->settings.web_socket, handlers);
+	}
+
+}
+
+HttpWebSocketSettings *http_endpoint_get_web_socket_settings (HttpEndpoint *endpoint) {
+
+	return endpoint ? &endpoint->settings.web_socket : NULL;
 
 }
 
@@ -796,10 +913,12 @@ const String *http_group_get_prefix (
 
 }
 
-// adds an endpoint to the group, the path is relative to the group's prefix
-HttpEndpoint *http_group_route_add (
+// adds an endpoint to the group, the path is relative to the group's prefix,
+// only a WebSocket endpoint can be without a handler
+static HttpEndpoint *http_group_endpoint_add (
 	HttpGroup *group,
-	const RequestMethod method, const char *path, const HttpHandler handler
+	const HttpRequestMethod method, const char *path, const HttpHandler handler,
+	const bool handler_required
 ) {
 
 	HttpEndpoint *endpoint = NULL;
@@ -811,12 +930,12 @@ HttpEndpoint *http_group_route_add (
 			http_tree_error (group->tree, "route \"%s\" - the method %d is not valid", path ? path : "", (int) method);
 		}
 
-		else if (!handler) {
-			http_tree_error (group->tree, "route %s \"%s\" - a handler is required", http_request_method_str (method), path ? path : "");
+		else if (handler_required && !handler) {
+			http_tree_error (group->tree, "route %s \"%s\" - a handler is required", http_request_method_to_string (method), path ? path : "");
 		}
 
 		else if (http_tree_path_validate (path, error, HTTP_TREE_ERROR_SIZE)) {
-			http_tree_error (group->tree, "route %s \"%s\" - %s", http_request_method_str (method), path ? path : "", error);
+			http_tree_error (group->tree, "route %s \"%s\" - %s", http_request_method_to_string (method), path ? path : "", error);
 		}
 
 		else {
@@ -843,7 +962,7 @@ HttpEndpoint *http_group_route_add (
 
 			if (!endpoint) {
 				http_tree_error (
-					group->tree, "route %s \"%s\" - there is no memory for it", http_request_method_str (method), path
+					group->tree, "route %s \"%s\" - there is no memory for it", http_request_method_to_string (method), path
 				);
 			}
 		}
@@ -853,9 +972,19 @@ HttpEndpoint *http_group_route_add (
 
 }
 
+// adds an endpoint to the group, the path is relative to the group's prefix
+HttpEndpoint *http_group_route_add (
+	HttpGroup *group,
+	const HttpRequestMethod method, const char *path, const HttpHandler handler
+) {
+
+	return http_group_endpoint_add (group, method, path, handler, true);
+
+}
+
 HttpEndpoint *http_group_root_add (
 	HttpGroup *group,
-	const RequestMethod method, const HttpHandler handler
+	const HttpRequestMethod method, const HttpHandler handler
 ) {
 
 	return http_group_route_add (group, method, http_tree_empty_path, handler);
@@ -989,6 +1118,17 @@ void http_group_set_max_body_size (
 
 }
 
+void http_group_set_body_streaming (
+	HttpGroup *group, const bool streaming
+) {
+
+	if (group) {
+		group->settings.body_streaming = streaming;
+		group->settings.set |= HTTP_ROUTE_SETTING_BODY_STREAMING;
+	}
+
+}
+
 void http_group_set_cors (
 	HttpGroup *group, const bool cors
 ) {
@@ -1018,6 +1158,42 @@ void http_group_set_compression (
 	if (group) {
 		group->settings.compression = compression;
 		group->settings.set |= HTTP_ROUTE_SETTING_COMPRESSION;
+	}
+
+}
+
+void http_group_set_priority (
+	HttpGroup *group, const u8 urgency, const bool incremental
+) {
+
+	if (group && (urgency < HTTP2_PRIORITY_URGENCIES)) {
+		group->settings.priority.urgency = urgency;
+		group->settings.priority.incremental = incremental;
+		group->settings.set |= HTTP_ROUTE_SETTING_PRIORITY;
+	}
+
+}
+
+void http_group_set_client_certificate (
+	HttpGroup *group, const HttpClientCertificate certificate
+) {
+
+	if (group) {
+		group->settings.client_certificate = certificate;
+		group->settings.set |= HTTP_ROUTE_SETTING_CLIENT_CERTIFICATE;
+	}
+
+}
+
+void http_group_set_pool (
+	HttpGroup *group, const char *name
+) {
+
+	if (group && http_route_settings_set_pool (&group->settings, name)) {
+		http_tree_error (
+			group->tree, "group \"%s\" - the name of its pool is too long",
+			group->prefix ? group->prefix->str : http_tree_empty_path
+		);
 	}
 
 }
@@ -1057,6 +1233,34 @@ u8 http_group_add_after (
 ) {
 
 	return group ? http_middlewares_add_after (&group->settings.middlewares, middleware) : 1;
+
+}
+
+HttpEndpoint *http_group_web_socket_add (
+	HttpGroup *group, const char *path, const HttpWebSocketHandlers *handlers
+) {
+
+	HttpEndpoint *endpoint = http_group_endpoint_add (group, REQUEST_METHOD_GET, path, NULL, false);
+
+	// without handlers it inherits the ones of its groups
+	http_endpoint_set_modifier (endpoint, HTTP_ROUTE_MODIFIER_WEB_SOCKET);
+	if (endpoint && handlers) http_web_socket_settings_set_handlers (&endpoint->settings.web_socket, handlers);
+
+	return endpoint;
+
+}
+
+void http_group_set_web_socket_handlers (
+	HttpGroup *group, const HttpWebSocketHandlers *handlers
+) {
+
+	if (group && handlers) http_web_socket_settings_set_handlers (&group->settings.web_socket, handlers);
+
+}
+
+HttpWebSocketSettings *http_group_get_web_socket_settings (HttpGroup *group) {
+
+	return group ? &group->settings.web_socket : NULL;
 
 }
 
@@ -1553,14 +1757,14 @@ static void http_tree_insert_fail (HttpTreeInsert *insert) {
 	if (insert->compatibility) {
 		http_tree_warning (
 			"route %s %s - %s - it is not registered",
-			http_request_method_str (endpoint->method), endpoint->path->str, insert->error
+			http_request_method_to_string (endpoint->method), endpoint->path->str, insert->error
 		);
 	}
 
 	else {
 		http_tree_error (
 			insert->tree, "route %s %s - %s",
-			http_request_method_str (endpoint->method), endpoint->path->str, insert->error
+			http_request_method_to_string (endpoint->method), endpoint->path->str, insert->error
 		);
 	}
 
@@ -1642,6 +1846,64 @@ static u8 http_tree_resolve_groups_middlewares (
 
 }
 
+// a WebSocket endpoint needs its handlers, set in it or in one of its groups, and it is a GET
+static u8 http_tree_resolve_web_socket (
+	HttpTree *tree, const HttpEndpoint *endpoint
+) {
+
+	u8 errors = 0;
+
+	if (endpoint->resolved.modifier == HTTP_ROUTE_MODIFIER_WEB_SOCKET) {
+		if (!(endpoint->resolved.web_socket.set & HTTP_WEB_SOCKET_SETTING_HANDLERS)) {
+			http_tree_error (
+				tree, "websocket \"%s\" - it needs its handlers (http_endpoint_set_web_socket ())",
+				endpoint->path->str
+			);
+
+			errors = 1;
+		}
+
+		else if (endpoint->method != REQUEST_METHOD_GET) {
+			http_tree_error (
+				tree, "websocket %s \"%s\" - a WebSocket endpoint is a GET",
+				http_request_method_to_string (endpoint->method), endpoint->path->str
+			);
+
+			errors = 1;
+		}
+	}
+
+	return errors;
+
+}
+
+// finds the pool that the endpoint or one of its groups chose, the cerver must have it
+u8 http_tree_resolve_pool (
+	HttpTree *tree, HttpEndpoint *endpoint
+) {
+
+	u8 errors = 0;
+
+	HttpRouteSettings *resolved = &endpoint->resolved;
+
+	resolved->pool = NULL;
+
+	if (resolved->pool_name[0]) {
+		resolved->pool = http_cerver_pool_get_with_name (tree->http_cerver, resolved->pool_name);
+		if (!resolved->pool) {
+			http_tree_error (
+				tree, "route %s \"%s\" - the cerver has no pool \"%s\" (http_cerver_pool_create ())",
+				http_request_method_to_string (endpoint->method), endpoint->path->str, resolved->pool_name
+			);
+
+			errors = 1;
+		}
+	}
+
+	return errors;
+
+}
+
 // resolves the settings that the endpoint inherits from its groups
 static u8 http_tree_resolve_endpoint (
 	HttpTree *tree, HttpEndpoint *endpoint
@@ -1660,7 +1922,11 @@ static u8 http_tree_resolve_endpoint (
 		http_route_settings_inherit (&endpoint->resolved, &group->settings);
 	}
 
-	u8 errors = http_middlewares_append (&endpoint->resolved.middlewares, &tree->middlewares);
+	u8 errors = http_tree_resolve_web_socket (tree, endpoint);
+
+	errors |= http_tree_resolve_pool (tree, endpoint);
+
+	errors |= http_middlewares_append (&endpoint->resolved.middlewares, &tree->middlewares);
 	errors |= http_tree_resolve_groups_middlewares (&endpoint->resolved.middlewares, endpoint->group);
 	errors |= http_middlewares_append (&endpoint->resolved.middlewares, &endpoint->settings.middlewares);
 
@@ -2156,7 +2422,7 @@ static void http_tree_print_methods (const HttpRouteNode *node, const char *inde
 
 	for (unsigned int method = 0; method < REQUEST_METHOD_SIZE; method++) {
 		if (node->endpoints[method]) {
-			http_tree_print_append (methods, &length, http_request_method_str (node->endpoints[method]->method));
+			http_tree_print_append (methods, &length, http_request_method_to_string (node->endpoints[method]->method));
 		}
 	}
 
@@ -2187,7 +2453,7 @@ static void http_tree_print_value (
 		char method_value[HTTP_TREE_PRINT_VALUES_SIZE] = { 0 };
 		(void) snprintf (
 			method_value, HTTP_TREE_PRINT_VALUES_SIZE, "%s %s",
-			http_request_method_str (node->endpoints[method]->method), value (node->endpoints[method])
+			http_request_method_to_string (node->endpoints[method]->method), value (node->endpoints[method])
 		);
 
 		http_tree_print_append (values, &length, method_value);
@@ -2221,7 +2487,7 @@ static void http_tree_print_listeners (const HttpRouteNode *node, const char *in
 			char value[HTTP_TREE_PRINT_VALUES_SIZE] = { 0 };
 			(void) snprintf (
 				value, HTTP_TREE_PRINT_VALUES_SIZE, "%s %u",
-				http_request_method_str (endpoint->method), endpoint->resolved.listener
+				http_request_method_to_string (endpoint->method), endpoint->resolved.listener
 			);
 
 			http_tree_print_append (values, &length, value);
@@ -2322,12 +2588,45 @@ size_t http_tree_get_n_endpoints (const HttpTree *tree) {
 
 #pragma region json
 
+// the WebSocket settings of an endpoint: its protocols, compression and limits
+static json_t *http_tree_web_socket_json (const HttpEndpoint *endpoint) {
+
+	const HttpWebSocketSettings *settings = &endpoint->resolved.web_socket;
+
+	json_t *web_socket = json_object ();
+	if (web_socket) {
+		json_t *protocols = json_array ();
+		for (unsigned int i = 0; protocols && (i < settings->n_protocols); i++) {
+			(void) json_array_append_new (protocols, json_string (settings->protocols[i]));
+		}
+
+		(void) json_object_set_new (web_socket, "protocols", protocols);
+		(void) json_object_set_new (web_socket, "compression", json_boolean (settings->compression.enabled));
+		(void) json_object_set_new (web_socket, "origin_check", json_boolean (settings->origin_check));
+		(void) json_object_set_new (web_socket, "max_message", json_integer ((json_int_t) settings->max_message));
+		(void) json_object_set_new (web_socket, "ping_interval", json_integer ((json_int_t) settings->ping_interval));
+	}
+
+	return web_socket;
+
+}
+
+// the priority of an endpoint like the value of its header
+static json_t *http_tree_priority_json (const HttpEndpoint *endpoint) {
+
+	char value[HTTP2_PRIORITY_VALUE_SIZE] = CERVER_ZERO_INITIALIZER;
+	(void) http2_priority_write (&endpoint->resolved.priority, value, HTTP2_PRIORITY_VALUE_SIZE);
+
+	return json_string (value);
+
+}
+
 static json_t *http_tree_endpoint_json (const HttpEndpoint *endpoint) {
 
 	json_t *endpoint_object = json_object ();
 	if (endpoint_object) {
 		(void) json_object_set_new (
-			endpoint_object, "method", json_string (http_request_method_str (endpoint->method))
+			endpoint_object, "method", json_string (http_request_method_to_string (endpoint->method))
 		);
 
 		(void) json_object_set_new (
@@ -2353,6 +2652,14 @@ static json_t *http_tree_endpoint_json (const HttpEndpoint *endpoint) {
 		(void) json_object_set_new (
 			endpoint_object, "compression", json_boolean (endpoint->resolved.compression)
 		);
+
+		if (endpoint->resolved.set & HTTP_ROUTE_SETTING_PRIORITY) {
+			(void) json_object_set_new (endpoint_object, "priority", http_tree_priority_json (endpoint));
+		}
+
+		if (endpoint->resolved.modifier == HTTP_ROUTE_MODIFIER_WEB_SOCKET) {
+			(void) json_object_set_new (endpoint_object, "websocket", http_tree_web_socket_json (endpoint));
+		}
 
 		if (http_endpoint_is_limited (endpoint)) {
 			(void) json_object_set_new (

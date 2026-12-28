@@ -308,7 +308,7 @@ u8 http_headers_add (
 		headers && http_headers_type_is_known (type)
 		&& http_header_value_is_valid (value, value_length)
 	) {
-		const char *name = http_header_string (type);
+		const char *name = http_header_to_string (type);
 
 		retval = http_headers_append (
 			headers, type, name, strlen (name), value, value_length
@@ -477,7 +477,7 @@ u8 http_headers_set (
 		headers && http_headers_type_is_known (type)
 		&& http_header_value_is_valid (value, value_length)
 	) {
-		const char *name = http_header_string (type);
+		const char *name = http_header_to_string (type);
 
 		retval = http_headers_replace (headers, type, name, strlen (name), value, value_length);
 	}
@@ -510,21 +510,26 @@ u8 http_headers_set_with_name (
 }
 
 void http_headers_log_rejected (
-	const HttpHeaders *headers, const http_header type,
+	const HttpHeaders *headers, const char *name,
 	const char *value, const size_t value_length
 ) {
 
-	if (http_header_value_is_valid (value, value_length)) {
+	// a name that is not valid can have a new line, that would write another line in the log
+	if (!http_header_name_is_valid (name, strlen (name))) {
+		cerver_log_warning ("A header with a name that is not valid was not added");
+	}
+
+	else if (http_header_value_is_valid (value, value_length)) {
 		cerver_log_warning (
 			"The %s header was not added, its value has %zu bytes and the headers have %zu of %zu",
-			http_header_string (type), value_length, headers->length, headers->max_length
+			name, value_length, headers->length, headers->max_length
 		);
 	}
 
 	else {
 		cerver_log_warning (
 			"The value of the %s header has a CR, a LF or a NUL, it was not added",
-			http_header_string (type)
+			name
 		);
 	}
 

@@ -46,7 +46,7 @@ typedef struct HttpStaticPath {
 	/**
 	 * @brief The hidden files are also served, see http_static_path_set_hidden_files ().
 	 *
-	 * @since 2.0.2
+	 * @since 2.1b-40
 	 */
 	bool hidden_files;
 
@@ -122,7 +122,7 @@ CERVER_EXPORT void http_static_path_set_authentication_handler (
  *
  * @param[in,out] static_path the static path, NULL is ignored
  * @param[in] hidden_files true to serve them
- * @since 2.0.2
+ * @since 2.1b-40
  */
 CERVER_EXPORT void http_static_path_set_hidden_files (
 	HttpStaticPath *static_path, const bool hidden_files

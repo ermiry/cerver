@@ -102,6 +102,27 @@ void client_connect_datagram (Client *client, Connection *connection) {
 
 }
 
+// a client with TLS never connects in the clear: a TCP connection that is not of this client is refused
+// when any of the two has TLS
+static bool client_connect_is_refused (const Client *client, const Connection *connection) {
+
+	const Client *owner = __atomic_load_n (&connection->client, __ATOMIC_ACQUIRE);
+	const bool refused = (owner != client) && (connection->protocol == PROTOCOL_TCP)
+		&& (
+			__atomic_load_n (&client->tls, __ATOMIC_ACQUIRE)
+			|| (owner && __atomic_load_n (&owner->tls, __ATOMIC_ACQUIRE))
+		);
+	if (refused) {
+		cerver_log_error (
+			"client_connect () - connection %s does not belong to the client %s, and one of them has TLS",
+			connection->name, client->name
+		);
+	}
+
+	return refused;
+
+}
+
 // the thread of a connection that was stopped can still be in a handler: it ends before the connection connects again,
 // also when it would connect it by itself. In that same thread nothing is waited for
 // connected is set when that thread connected it meanwhile
@@ -160,9 +181,9 @@ static void client_connect_socket_reset (Connection *connection) {
 // an end that was asked for before the new socket was in place shut down the previous one: nothing would wake up the
 // receive of this one
 // returns 0 on success, 1 on error
-static unsigned int client_connect_socket (Connection *connection) {
+static unsigned int client_connect_socket (const Client *client, Connection *connection) {
 
-	unsigned int retval = connection_connect (connection);
+	unsigned int retval = connection_connect_with_client (connection, client);
 
 	if (!retval && connection->mutex) {
 		(void) pthread_mutex_lock (connection->mutex);
@@ -187,7 +208,10 @@ static unsigned int client_connect_actual (Client *client, Connection *connectio
 
 	if (connected) retval = 0;
 
-	else if (ended && !client_connect_socket (connection)) {
+	else if (
+		ended
+		&& !client_connect_is_refused (client, connection) && !client_connect_socket (client, connection)
+	) {
 		// in a handler of its update thread, that goes on with the new socket: what is left of the other one is discarded
 		if (connection_is_update_thread (connection)) {
 			connection->restarted = true;
@@ -505,7 +529,11 @@ int client_connection_start (Client *client, Connection *connection) {
 	int retval = 1;
 
 	if (client && connection) {
-		if (connection_is_active (connection)) {
+		// its thread connects again with the TLS of this client
+		if (
+			connection_is_active (connection)
+			&& (!connection->socket->tls || __atomic_load_n (&client->tls, __ATOMIC_ACQUIRE))
+		) {
 			if (!client_start (client) && !connection_start (connection)) {
 				retval = client_connection_start_thread (client, connection);
 

@@ -48,25 +48,30 @@
 #define HTTP_RESPONSE_HEADER_BUFFER_SIZE		(1 << 8)
 
 /**
- * @brief The Connection header of every response.
+ * @brief The value of the Connection header of a response after which cerver closes the connection.
  *
- * cerver always closes the connection after sending a response, so every response must say so (RFC 9112 9.6),
- * otherwise a client (like nginx) may reuse the connection and its next request gets reset when cerver closes the
- * socket.
+ * A connection that cerver closes must say so (RFC 9112 9.6), otherwise a client (like nginx) may reuse it and its
+ * next request gets reset when cerver closes the socket; the header is added when the response is sent, as it
+ * depends on the connection.
  */
-#define HTTP_RESPONSE_CONNECTION_CLOSE_HEADER	"Connection: close\r\n"
+#define HTTP_RESPONSE_CONNECTION_CLOSE			"close"
 
-/** @brief The size of the digits of the length of a body. */
+/** @brief The Connection header of #HTTP_RESPONSE_CONNECTION_CLOSE, with its line end. */
+#define HTTP_RESPONSE_CONNECTION_CLOSE_HEADER	"Connection: " HTTP_RESPONSE_CONNECTION_CLOSE "\r\n"
+
+/**
+ * @brief The value of the Connection header of a response to an HTTP/1.0 client whose connection cerver keeps for
+ * its next request; an HTTP/1.1 client keeps its connection without the header.
+ *
+ * @since 2.1b-16
+ */
+#define HTTP_RESPONSE_CONNECTION_KEEP_ALIVE		"keep-alive"
+
+/** @brief The size of the digits of the biggest length of a body. */
 #define HTTP_RESPONSE_CONTENT_LENGTH_SIZE		32
 
-/** @brief The size of the header of a response that sends a file. */
-#define HTTP_RESPONSE_SEND_FILE_HEADER_SIZE		256
-
-/** @brief The size of the header of a response that renders a text. */
-#define HTTP_RESPONSE_RENDER_TEXT_HEADER_SIZE	256
-
-/** @brief The size of the header of a response that renders a json. */
-#define HTTP_RESPONSE_RENDER_JSON_HEADER_SIZE	256
+/** @brief The size of the values of the headers that are written with a format without more memory. */
+#define HTTP_RESPONSE_HEADER_FORMAT_SIZE		(1 << 10)
 
 /** @brief A response is sent as its header and its data, in a single system call. */
 #define HTTP_RESPONSE_PARTS						2
@@ -77,12 +82,6 @@
  */
 #define HTTP_RESPONSE_MESSAGE_PARTS				4
 
-/**
- * @brief The most bytes of the headers that cerver adds to a response: Date, X-Request-Id,
- * Access-Control-Allow-Origin, Vary, ETag and Content-Encoding.
- */
-#define HTTP_RESPONSE_EXTRA_HEADERS_SIZE		(1 << 10)
-
 /** @brief An option of http_response_send_message (): the entity tag and the compression of the endpoint apply. */
 #define HTTP_RESPONSE_SEND_OPTION_TRANSFORM		(1 << 0)
 
@@ -92,11 +91,11 @@
 /** @brief An option of http_response_send_message (): only the header is sent, its body goes after it (a file). */
 #define HTTP_RESPONSE_SEND_OPTION_HEADER_ONLY	(1 << 2)
 
+/** @brief The header does not have the default headers of the HTTP cerver of the request, they are added. */
+#define HTTP_RESPONSE_SEND_OPTION_DEFAULTS		(1 << 3)
+
 /** @brief The size of the pieces in which a file is sent. */
 #define HTTP_RESPONSE_FILE_CHUNK_SIZE			2097152
-
-/** @brief The size of the value of a header with a format that is written without allocating it. */
-#define HTTP_RESPONSE_HEADER_FORMAT_SIZE		128
 
 /** @brief The default size of the piece of a video that is sent when the range does not say it. */
 #define HTTP_RESPONSE_VIDEO_CHUNK_SIZE			2097152
@@ -144,27 +143,37 @@ struct _HttpResponse {
 	/** @brief The status of the response, HTTP_STATUS_OK by default. */
 	http_status status;
 
-	/** @brief The headers of the response, in the order they were added. */
-	HttpHeaders headers;
 	/**
-	 * @brief There was no memory for the Content-Type or the Content-Length that cerver writes: the response is not
-	 * compiled nor sent, until it is reset.
+	 * @brief What the response says, without the protocol that sends it: its headers in the order they were added,
+	 * a name can be repeated.
 	 */
-	bool incomplete;
+	HttpHeaders headers;
 
 	/**
-	 * @brief The status and the headers as they are sent, compiled from #headers and the headers of the cerver, or
-	 * set with http_response_set_header ().
+	 * @brief The status and the headers as HTTP/1.1 sends them, compiled from #headers when the response is sent;
+	 * a change of the headers or the status releases it, so it is compiled again.
 	 */
 	void *header;
 	/** @brief The length of #header. */
 	size_t header_len;
 
 	/**
+	 * @brief The header was set as bytes with http_response_set_header (), so it is sent as it is and #headers are
+	 * not in it.
+	 */
+	bool header_is_raw;
+
+	/**
 	 * @brief Where the header is written when it fits, then #header points to it, so a response without custom
 	 * headers does not allocate it.
 	 */
 	char header_buffer[HTTP_RESPONSE_HEADER_BUFFER_SIZE];
+
+	/** @brief There was no memory for a header that describes the body, so the response is not sent. */
+	bool incomplete;
+
+	/** @brief The header was compiled with the default headers of the HTTP cerver of its request. */
+	bool header_has_defaults;
 
 	/** @brief The body of the response. */
 	void *data;
@@ -230,9 +239,10 @@ CERVER_EXPORT void http_response_return (HttpResponse *response);
 /**
  * @brief Sets the status of a response.
  *
+ * A different status releases the compiled header, so it is compiled again.
+ *
  * @param[in,out] response the response
  * @param[in] status the status
- * @note A header that was already compiled keeps the status it had; compile it again after the change.
  */
 CERVER_EXPORT void http_response_set_status (
 	HttpResponse *response, const http_status status
@@ -241,8 +251,7 @@ CERVER_EXPORT void http_response_set_status (
 /**
  * @brief Sets the header of a response as the bytes that are sent.
  *
- * It releases the compiled header that the response had. The bytes are sent as they are: the application checks the
- * values that it writes in them.
+ * It replaces the existing one, and the headers that were added to the response are not sent.
  *
  * @param[in,out] response the response
  * @param[in] header the status line and the headers, with the empty line; the response owns them and frees them
@@ -254,65 +263,159 @@ CERVER_EXPORT void http_response_set_header (
 );
 
 /**
- * @brief Sets the header of a type of a response, after removing the ones with the same type.
+ * @brief Sets a header of a response: it replaces the ones that it has with the same type.
  *
  * @param[in,out] response the response
  * @param[in] type the header
- * @param[in] actual_header the value, copied
+ * @param[in] value the value, copied; it can not have a CR, a LF or a NUL
  * @retval 0 the header was set
- * @retval 1 a NULL argument, an unknown type, a value with a CR or a LF, or a header that does not fit
- * (http_cerver_set_max_response_headers_size ()); it is logged and the response keeps the one that it had
- * @note A response that was already compiled does not change: call http_response_compile_header () and then
- * http_response_compile () after the change, in that order. The ones of http_response_json_msg (),
- * http_response_json_error (), http_response_json_key_value () and http_response_json_custom () write their header
- * without these: call http_response_add_json_headers () with the length of the body before, or they lose their
- * Content-Type and their Content-Length.
+ * @retval 1 a NULL argument or a value that is not valid
  */
-CERVER_EXPORT u8 http_response_add_header (
-	HttpResponse *response,
-	const http_header type, const char *actual_header
+CERVER_EXPORT u8 http_response_header_set (
+	HttpResponse *response, const http_header type, const char *value
 );
 
 /**
- * @brief Adds a header to a response after the ones with the same type, that are kept: a response with two cookies has
- * two Set-Cookie.
+ * @brief Adds a header to a response, after the ones that it has, so a header can be repeated, like Set-Cookie.
  *
  * @param[in,out] response the response
  * @param[in] type the header
- * @param[in] value the value, copied
+ * @param[in] value the value, copied; it can not have a CR, a LF or a NUL
  * @retval 0 the header was added
- * @retval 1 a NULL argument, an unknown type, a value with a CR or a LF, or a header that does not fit
- * (http_cerver_set_max_response_headers_size ()); it is logged
- * @warning A header that can only be once in a response (Content-Length, Content-Type, Location) is also repeated: set
- * it with http_response_add_header ().
- * @note A response that was already compiled does not change: call http_response_compile_header () and then
- * http_response_compile () after the change, in that order. The ones of http_response_json_msg (),
- * http_response_json_error (), http_response_json_key_value () and http_response_json_custom () write their header
- * without these: call http_response_add_json_headers () with the length of the body before, or they lose their
- * Content-Type and their Content-Length.
- * @since 2.0b-84
+ * @retval 1 a NULL argument or a value that is not valid
  */
 CERVER_EXPORT u8 http_response_header_add (
 	HttpResponse *response, const http_header type, const char *value
 );
 
 /**
- * @brief Adds a header with any name to a response, like one that cerver does not know; the ones with the same name are
- * kept.
+ * @brief Removes the headers of a response with a type.
  *
  * @param[in,out] response the response
- * @param[in] name the name, a token (RFC 9110), copied
- * @param[in] value the value, copied
+ * @param[in] type the header
+ * @return the number of headers that were removed, 0 for a NULL response
+ */
+CERVER_EXPORT unsigned int http_response_header_remove (
+	HttpResponse *response, const http_header type
+);
+
+/**
+ * @brief Returns the number of headers of a response with a type.
+ *
+ * @param[in] response the response
+ * @param[in] type the header
+ * @return the number of headers, 0 for a NULL response
+ */
+CERVER_EXPORT unsigned int http_response_header_count (
+	const HttpResponse *response, const http_header type
+);
+
+/**
+ * @brief Returns the value of a header of a response, the one in a position between the ones with the type.
+ *
+ * @param[in] response the response
+ * @param[in] type the header
+ * @param[in] position the position, 0 is the first one that was added
+ * @param[out] value_length the length of the value, 0 when it does not have it; it can be NULL
+ * @return the value, that does not end with a terminator; NULL if the response does not have it
+ */
+CERVER_EXPORT const char *http_response_header_get (
+	const HttpResponse *response, const http_header type,
+	const unsigned int position, size_t *value_length
+);
+
+/**
+ * @brief Works like http_response_header_set () with the name of any header.
+ *
+ * @param[in,out] response the response
+ * @param[in] name the name, a token that is compared without case
+ * @param[in] value the value
+ * @retval 0 the header was set
+ * @retval 1 a NULL argument, a name that is not a token, a value that is not valid, or one of the headers that cerver
+ * manages: Connection, Content-Length and Transfer-Encoding
+ */
+CERVER_EXPORT u8 http_response_header_set_with_name (
+	HttpResponse *response, const char *name, const char *value
+);
+
+/**
+ * @brief Works like http_response_header_add () with the name of any header.
+ *
+ * @param[in,out] response the response
+ * @param[in] name the name, a token that is compared without case
+ * @param[in] value the value
  * @retval 0 the header was added
- * @retval 1 a NULL argument, a name that is not valid, a value with a CR or a LF, one of the headers that cerver
- * manages (Connection, Content-Length and Transfer-Encoding, in any case), or a header that does not fit
- * (http_cerver_set_max_response_headers_size ())
- * @warning Like http_response_header_add (), it also repeats a header that can only be once.
- * @note A response that was already compiled does not change, see http_response_header_add ().
- * @since 2.0.2
+ * @retval 1 a NULL argument, a name that is not a token, a value that is not valid, or one of the headers that cerver
+ * manages: Connection, Content-Length and Transfer-Encoding
  */
 CERVER_EXPORT u8 http_response_header_add_with_name (
 	HttpResponse *response, const char *name, const char *value
+);
+
+/**
+ * @brief Works like http_response_header_remove () with the name of any header.
+ *
+ * @param[in,out] response the response
+ * @param[in] name the name
+ * @return the number of headers that were removed, 0 for a NULL argument
+ */
+CERVER_EXPORT unsigned int http_response_header_remove_with_name (
+	HttpResponse *response, const char *name
+);
+
+/**
+ * @brief Works like http_response_header_count () with the name of any header.
+ *
+ * @param[in] response the response
+ * @param[in] name the name
+ * @return the number of headers, 0 for a NULL argument
+ */
+CERVER_EXPORT unsigned int http_response_header_count_with_name (
+	const HttpResponse *response, const char *name
+);
+
+/**
+ * @brief Works like http_response_header_get () with the name of any header.
+ *
+ * @param[in] response the response
+ * @param[in] name the name
+ * @param[in] position the position, 0 is the first one that was added
+ * @param[out] value_length the length of the value, 0 when it does not have it; it can be NULL
+ * @return the value, that does not end with a terminator; NULL if the response does not have it
+ */
+CERVER_EXPORT const char *http_response_header_get_with_name (
+	const HttpResponse *response, const char *name,
+	const unsigned int position, size_t *value_length
+);
+
+/**
+ * @brief Sets the priority of a response with its `priority` header (RFC 9218): in a connection of HTTP/2 it is used
+ * instead of the one of its endpoint and the one that the client asked for. A proxy in front of the cerver can also
+ * use it.
+ *
+ * @param[in,out] response the response
+ * @param[in] urgency the urgency, from 0, the most urgent one, to 7
+ * @param[in] incremental true when the client uses the response as it arrives
+ * @retval 0 the header was set
+ * @retval 1 a NULL response or an urgency out of its range
+ * @since 2.1b-33
+ */
+CERVER_EXPORT u8 http_response_set_priority (
+	HttpResponse *response, const u8 urgency, const bool incremental
+);
+
+/**
+ * @brief Sets a header of a response, like http_response_header_set ().
+ *
+ * @param[in,out] response the response
+ * @param[in] type the header
+ * @param[in] actual_header the value
+ * @retval 0 the header was set
+ * @retval 1 a NULL argument or a value that is not valid
+ */
+CERVER_EXPORT u8 http_response_add_header (
+	HttpResponse *response,
+	const http_header type, const char *actual_header
 );
 
 /**
@@ -323,8 +426,8 @@ CERVER_EXPORT u8 http_response_header_add_with_name (
  * @param[in] format the printf () format of the value
  * @param[in] ... the arguments of the format
  * @retval 0 the header was set
- * @retval 1 a NULL argument, an unknown type, a value with a CR, a LF or a NUL, a header that does not fit
- * (http_cerver_set_max_response_headers_size ()), or without memory; it is logged and never added cut
+ * @retval 1 a NULL argument, a value that does not fit or one
+ * that is not valid
  */
 CERVER_EXPORT u8 http_response_add_custom_header (
 	HttpResponse *response,
@@ -337,7 +440,7 @@ CERVER_EXPORT u8 http_response_add_custom_header (
  * @param[in,out] response the response
  * @param[in] type the content type
  * @retval 0 the header was set
- * @retval 1 a NULL response
+ * @retval 1 a NULL response or the header was not set
  */
 CERVER_EXPORT u8 http_response_add_content_type_header (
 	HttpResponse *response, const ContentType type
@@ -349,7 +452,7 @@ CERVER_EXPORT u8 http_response_add_content_type_header (
  * @param[in,out] response the response
  * @param[in] length the length of the body
  * @retval 0 the header was set
- * @retval 1 a NULL response
+ * @retval 1 a NULL response or the header was not set
  */
 CERVER_EXPORT u8 http_response_add_content_length_header (
 	HttpResponse *response, const size_t length
@@ -546,7 +649,7 @@ CERVER_EXPORT HttpResponse *http_response_create (
  * @brief Compiles the status and the headers of a response into its header, as HTTP/1.1 sends them.
  *
  * The header has no default headers of an HTTP cerver: when the response is sent, the cerver of the request adds
- * the ones that the header does not have.
+ * the ones that the response does not have.
  *
  * @param[in,out] response the response, a NULL one does nothing
  */
@@ -590,12 +693,13 @@ CERVER_PUBLIC void http_response_print (
  */
 
 /**
- * @brief Sends a complete header and its data, with the headers that cerver adds for the request (Date,
- * X-Request-Id, CORS, Vary), and with the entity tag and the compression of the endpoint when the options have
+ * @brief Sends a complete header and its data, with the headers that cerver adds for the request (Connection,
+ * Date, X-Request-Id, CORS, Vary), and with the entity tag and the compression of the endpoint when the options have
  * #HTTP_RESPONSE_SEND_OPTION_TRANSFORM.
  *
  * @param[in] http_receive the receive of the request
  * @param[in] status the status of the response
+ * @param[in] headers the headers that the header was compiled from, NULL when only its bytes are known
  * @param[in] header the header, it ends with an empty line; one that does not is sent as it is
  * @param[in] header_len the length of the header
  * @param[in] data the body
@@ -607,6 +711,7 @@ CERVER_PUBLIC void http_response_print (
  */
 CERVER_PRIVATE u8 http_response_send_message (
 	const struct _HttpReceive *http_receive, const http_status status,
+	const HttpHeaders *headers,
 	const void *header, const size_t header_len,
 	const void *data, const size_t data_len,
 	const unsigned int options
@@ -815,7 +920,7 @@ CERVER_EXPORT u8 http_response_render_json (
  * created or sent
  * @note When it returns 1, http_receive->responded is false if it did not try to send a response: only then the handler
  * can send another one.
- * @since 2.0b-75 (the 200 and the 416)
+ * @since 2.1b-18 (the 200 and the 416)
  */
 CERVER_EXPORT u8 http_response_handle_video (
 	const struct _HttpReceive *http_receive,
@@ -1126,8 +1231,8 @@ CERVER_EXPORT u8 http_response_json_custom_reference_send (
  * @brief Creates the producer of the responses and its pool.
  *
  * The producer is shared by every HTTP cerver of the process: the origins whitelist of the deprecated
- * http_response_add_whitelist_cors_header () and http_response_add_whitelist_cors_header_from_origin () is the one of
- * the first HTTP cerver that is alive.
+ * http_response_add_whitelist_cors_header () and http_response_add_whitelist_cors_header_from_origin () is the one
+ * of the first HTTP cerver that is alive.
  *
  * @param[in] http_cerver the HTTP cerver
  * @retval 0 the producer was created

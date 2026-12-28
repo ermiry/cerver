@@ -15,25 +15,30 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-#include <openssl/crypto.h>
-#include <openssl/sha.h>
-
 #include "cerver/types/string.h"
 #include "cerver/types/types.h"
 
 #include "cerver/collections/arena.h"
 #include "cerver/collections/pool.h"
 
+#include "cerver/version.h"
+
 #include "cerver/connection/connection.h"
 #include "cerver/connection/end.h"
 #include "cerver/connection/internal.h"
+#include "cerver/core/cerver.h"
+#include "cerver/core/internal.h"
 #include "cerver/files/files.h"
 #include "cerver/handler/errors.h"
 #include "cerver/handler/handler.h"
 #include "cerver/network/network.h"
 #include "cerver/network/socket.h"
 #include "cerver/packets/packets.h"
+#include "cerver/system/timer.h"
 
+#include "cerver/crypto/memory.h"
+
+#include "cerver/http/core/connection.h"
 #include "cerver/http/core/custom.h"
 #include "cerver/http/core/handler.h"
 #include "cerver/http/core/http.h"
@@ -42,12 +47,14 @@
 #include "cerver/http/core/public.h"
 #include "cerver/http/core/recycle.h"
 #include "cerver/http/core/settings.h"
-#include "cerver/http/headers/header.h"
+#include "cerver/http/headers/fields.h"
+#include "cerver/http/http2/internal.h"
 #include "cerver/http/json/json.h"
 #include "cerver/http/jwt/alg.h"
 #include "cerver/http/jwt/jwt.h"
 #include "cerver/http/jwt/key.h"
-#include "cerver/http/parser/http_parser.h"
+#include "cerver/http/parser/api.h"
+#include "cerver/http/parser/helpers.h"
 #include "cerver/http/requests/method.h"
 #include "cerver/http/requests/multipart.h"
 #include "cerver/http/requests/request.h"
@@ -58,18 +65,28 @@
 #include "cerver/http/responses/stream.h"
 #include "cerver/http/routes/route.h"
 #include "cerver/http/security/auth.h"
+#include "cerver/http/security/internal.h"
 #include "cerver/http/security/proxy.h"
+#include "cerver/http/security/remote.h"
+#include "cerver/http/websockets/deflate.h"
+#include "cerver/http/websockets/handshake.h"
+#include "cerver/http/websockets/internal.h"
+#include "cerver/http/websockets/registry.h"
+#include "cerver/http/websockets/websocket.h"
 
+#include "cerver/threads/thpool.h"
 #include "cerver/threads/worker.h"
+
+#include "cerver/tls/internal.h"
 
 #include "cerver/utils/base64.h"
 #include "cerver/utils/internal.h"
 #include "cerver/utils/log.h"
 #include "cerver/utils/utils.h"
 
-static const char *const form_urlencoded_value = { "application/x-www-form-urlencoded" };
+static const char *form_urlencoded_value = { "application/x-www-form-urlencoded" };
 
-static const char *const query_separator = { "?" };
+static const char *query_separator = { "?" };
 
 // a space in a query and in the values of a form
 static const char query_encoded_space = '+';
@@ -77,17 +94,22 @@ static const char query_space = ' ';
 
 static const char static_file_extension_separator = '.';
 
-static const char *const expect_continue_value = { "100-continue" };
-static const char *const continue_response = { "HTTP/1.1 100 Continue\r\n\r\n" };
+static const char *expect_continue_value = { "100-continue" };
+static const char *continue_response = { "HTTP/1.1 100 Continue\r\n\r\n" };
 static const size_t continue_response_len = 25;
+
+static const char *http_receive_parser_no_reason = { "No reason" };
 
 #pragma region handler
 
-static int http_receive_handle_headers_completed (http_parser *parser);
+static int http_receive_handle_headers_completed (llhttp_t *parser);
 
-static int http_receive_handle_message_completed (http_parser *parser);
+static int http_receive_handle_message_completed (llhttp_t *parser);
 
-const char *http_receive_status_str (
+// the string of a value out of the table of its enum
+static const char *http_receive_undefined = { "Undefined" };
+
+const char *http_receive_status_to_string (
 	const HttpReceiveStatus status
 ) {
 
@@ -97,11 +119,11 @@ const char *http_receive_status_str (
 		#undef XX
 	}
 
-	return http_receive_status_str (HTTP_RECEIVE_STATUS_NONE);
+	return http_receive_undefined;
 
 }
 
-const char *http_stage_string (const HttpStage stage) {
+const char *http_stage_to_string (const HttpStage stage) {
 
 	switch (stage) {
 		#define XX(num, name, string, label) case HTTP_STAGE_##name: return #string;
@@ -109,7 +131,7 @@ const char *http_stage_string (const HttpStage stage) {
 		#undef XX
 	}
 
-	return http_stage_string (HTTP_STAGE_QUEUED);
+	return http_receive_undefined;
 
 }
 
@@ -125,7 +147,7 @@ const char *http_stage_label (const HttpStage stage) {
 
 }
 
-const char *http_abort_reason_string (const HttpAbortReason reason) {
+const char *http_abort_reason_to_string (const HttpAbortReason reason) {
 
 	switch (reason) {
 		#define XX(num, name, string, label) case HTTP_ABORT_REASON_##name: return #string;
@@ -133,7 +155,7 @@ const char *http_abort_reason_string (const HttpAbortReason reason) {
 		#undef XX
 	}
 
-	return http_abort_reason_string (HTTP_ABORT_REASON_CLOSED);
+	return http_receive_undefined;
 
 }
 
@@ -149,7 +171,7 @@ const char *http_abort_reason_label (const HttpAbortReason reason) {
 
 }
 
-const char *http_client_state_string (const HttpClientState state) {
+const char *http_client_state_to_string (const HttpClientState state) {
 
 	switch (state) {
 		#define XX(num, name, string) case HTTP_CLIENT_STATE_##name: return #string;
@@ -157,7 +179,7 @@ const char *http_client_state_string (const HttpClientState state) {
 		#undef XX
 	}
 
-	return http_client_state_string (HTTP_CLIENT_STATE_CONNECTED);
+	return http_receive_undefined;
 
 }
 
@@ -174,112 +196,241 @@ HttpReceive *http_receive_new (void) {
 
 }
 
+// what belongs to a request: every request of a connection starts with these values
+static void http_receive_request_init (HttpReceive *http_receive) {
+
+	http_receive->receive_status = HTTP_RECEIVE_STATUS_NONE;
+
+	// decided when the request is complete, the response of a request that is rejected before closes
+	http_receive->keep_alive = false;
+
+	http_receive->keep_alive_requested = false;
+	http_receive->unparsed = 0;
+
+	(void) memset (&http_receive->message, 0, sizeof (HttpReceiveMessage));
+
+	http_receive->body_streaming = false;
+	http_receive->body_error = 0;
+
+	// the buffer of the source stays with its connection
+	http_receive->source.length = 0;
+	http_receive->source.position = 0;
+	http_receive->source.dispatched = false;
+	http_receive->source.refilled = false;
+	http_receive->source.paused = false;
+	http_receive->source.ended = false;
+	http_receive->source.carry = NULL;
+	http_receive->source.carry_length = 0;
+	http_receive->source.target = NULL;
+	http_receive->source.target_size = 0;
+	http_receive->source.target_length = 0;
+
+	http_receive->protocol_length = 0;
+	http_receive->protocol_other = false;
+
+	http_receive->mpart_parser = NULL;
+	(void) memset (&http_receive->mpart_settings, 0, sizeof (multipart_parser_settings));
+
+	http_receive->request = NULL;
+
+	http_receive->type = HTTP_RECEIVE_TYPE_NONE;
+	http_receive->dispatch = HTTP_RECEIVE_DISPATCH_NONE;
+	http_receive->node = NULL;
+	http_receive->endpoint = NULL;
+	http_receive->route = NULL;
+	http_receive->served_file = NULL;
+
+	http_receive->head = false;
+	http_receive->max_body_size = 0;
+
+	http_receive->status = HTTP_STATUS_NONE;
+	http_receive->sent = 0;
+
+	http_receive->is_multi_part = false;
+	http_receive->file_stats = NULL;
+
+	http_receive->upload_sequence = 0;
+	http_receive->upload_directory_created = false;
+
+	http_receive->header_size = 0;
+	http_receive->n_headers = 0;
+	http_receive->body_size = 0;
+	http_receive->n_parts = 0;
+	http_receive->part_header_size = 0;
+
+	http_receive->responded = false;
+	http_receive->framed = false;
+
+	http_receive->stream.state = HTTP_STREAM_STATE_NONE;
+	http_receive->stream.chunked = false;
+	http_receive->stream.without_body = false;
+
+	http_receive->start_time = 0;
+	http_receive->received = 0;
+
+	http_receive->diagnostics.last_rc = 0;
+	http_receive->diagnostics.last_errno = 0;
+	http_receive->diagnostics.n_recvs = 0;
+	http_receive->diagnostics.timed_out = false;
+
+	http_receive->headers_deadline = 0;
+	http_receive->request_deadline = 0;
+
+	http_receive->stage = HTTP_STAGE_QUEUED;
+	http_receive->abort_reason = HTTP_ABORT_REASON_CLOSED;
+
+	http_receive->response_failed = false;
+	http_receive->response_error = 0;
+
+	http_receive->send_deadline.tv_sec = 0;
+	http_receive->send_deadline.tv_nsec = 0;
+	http_receive->send_deadline_set = false;
+
+	http_receive->web_socket = NULL;
+
+	http_receive->pause = HTTP_RECEIVE_PAUSE_NONE;
+	http_receive->authorize_pending = false;
+
+	http_receive->reset_connection = false;
+	(void) memset (http_receive->limiters_taken, 0, sizeof (http_receive->limiters_taken));
+	http_receive->close_without_wait = false;
+
+}
+
+// what belongs to the connection, and the values of its first request
 static void http_receive_init (HttpReceive *http_receive) {
 
 	if (http_receive) {
-		http_receive->receive_status = HTTP_RECEIVE_STATUS_NONE;
-
 		http_receive->cr = NULL;
-
-		http_receive->keep_alive = false;
 
 		http_receive->handler = NULL;
 
 		http_receive->http_cerver = NULL;
 
-		http_receive->parser = NULL;
-		(void) memset (&http_receive->settings, 0, sizeof (http_parser_settings));
+		(void) memset (&http_receive->parser, 0, sizeof (HttpParserState));
+		llhttp_settings_init (http_receive_parser_settings (http_receive));
 
-		http_receive->mpart_parser = NULL;
-		(void) memset (&http_receive->mpart_settings, 0, sizeof (multipart_parser_settings));
-
-		http_receive->request = NULL;
-
-		http_receive->type = HTTP_RECEIVE_TYPE_NONE;
-		http_receive->dispatch = HTTP_RECEIVE_DISPATCH_NONE;
-		http_receive->node = NULL;
-		http_receive->endpoint = NULL;
-		http_receive->route = NULL;
-		http_receive->served_file = NULL;
-
-		http_receive->head = false;
-		http_receive->max_body_size = 0;
-
-		http_receive->status = HTTP_STATUS_NONE;
-		http_receive->sent = 0;
-
-		http_receive->is_multi_part = false;
-		http_receive->file_stats = NULL;
-
-		http_receive->upload_sequence = 0;
-		http_receive->upload_directory_created = false;
-
-		http_receive->token = HTTP_RECEIVE_TOKEN_NONE;
 		http_receive->url_buffer = NULL;
 		http_receive->field_buffer = NULL;
 		http_receive->value_buffer = NULL;
 
-		http_receive->header_size = 0;
-		http_receive->n_headers = 0;
-		http_receive->body_size = 0;
-		http_receive->n_parts = 0;
-
-		http_receive->responded = false;
-
-		http_receive->stream.state = HTTP_STREAM_STATE_NONE;
-		http_receive->stream.chunked = false;
-		http_receive->stream.without_body = false;
-
 		http_receive->arena = NULL;
 		http_receive->borrowed_buffers = false;
 
-		http_receive->stage = HTTP_STAGE_QUEUED;
-		http_receive->abort_reason = HTTP_ABORT_REASON_CLOSED;
+		http_receive->sock_fd = -1;
 
-		http_receive->response_failed = false;
-		http_receive->response_error = 0;
-
-		http_receive->send_deadline.tv_sec = 0;
-		http_receive->send_deadline.tv_nsec = 0;
-		http_receive->send_deadline_set = false;
+		http_receive->upgraded = false;
 
 		http_receive->client_state = HTTP_CLIENT_STATE_CONNECTED;
 
-		http_receive->part_header_size = 0;
+		http_receive->connection = NULL;
 
-		http_receive->reset_connection = false;
+		http_receive->n_requests = 0;
 
-		(void) memset (http_receive->limiters_taken, 0, sizeof (http_receive->limiters_taken));
-		http_receive->close_without_wait = false;
+		http_receive->http2 = NULL;
+		http_receive->detached_next = NULL;
+
+		http_headers_init (&http_receive->trailers);
+		http_receive->trailers_dropped = false;
+
+		http_receive->source.buffer = NULL;
+		http_receive->source.size = 0;
+
+		http_receive_request_init (http_receive);
 	}
 
 }
 
-static void http_receive_settings_init (HttpReceive *http_receive);
+static void http_receive_parser_init (HttpReceive *http_receive);
 
-// the parser, the request and the file stats of a receive that was allocated on its own,
-// a part that could not be allocated releases the receive
-static HttpReceive *http_receive_create_parts (HttpReceive *http_receive) {
+static const double http_receive_milliseconds_per_second = 1000.0;
+static const double http_receive_nanoseconds_per_second = 1000000000.0;
 
-	http_receive->parser = (http_parser *) malloc (sizeof (http_parser));
-	http_receive->request = http_request_new ();
-	http_receive->file_stats = http_route_file_stats_new ();
+static double http_receive_monotonic_time (void) {
 
-	if (http_receive->parser && http_receive->request && http_receive->file_stats) {
-		http_parser_init (http_receive->parser, HTTP_REQUEST);
-		http_receive->parser->data = http_receive;
+	struct timespec now = { 0, 0 };
+	(void) clock_gettime (CLOCK_MONOTONIC, &now);
 
-		http_receive_settings_init (http_receive);
+	return (double) now.tv_sec + ((double) now.tv_nsec / http_receive_nanoseconds_per_second);
 
-		http_receive->request->keep_files = !http_receive->http_cerver->uploads_delete_when_done;
+}
+
+// a deadline in monotonic secs after the milliseconds of a timeout, 0 when it is disabled
+static double http_receive_deadline (const double now, const unsigned int timeout) {
+
+	return timeout ? now + ((double) timeout / http_receive_milliseconds_per_second) : 0;
+
+}
+
+// the clock and the deadlines of a request start when its receive is ready for it
+static void http_receive_request_begin (HttpReceive *http_receive) {
+
+	const HttpCerver *http_cerver = http_receive->http_cerver;
+
+	http_receive->start_time = timer_get_current_time ();
+
+	if (http_cerver) {
+		const double now = http_receive_monotonic_time ();
+
+		http_receive->headers_deadline = http_receive_deadline (now, http_cerver->headers_timeout);
+		http_receive->request_deadline = http_receive_deadline (now, http_cerver->request_timeout);
 	}
 
-	else {
-		http_receive_delete (http_receive);
-		http_receive = NULL;
+}
+
+// creates the request and the stats of its uploads,
+// in the arena that was lent to the receive or allocated
+// returns 0 on success, 1 on error
+static u8 http_receive_request_create (HttpReceive *http_receive) {
+
+	u8 retval = 1;
+
+	Arena *arena = http_receive->arena;
+
+	HttpRequest *request = arena ? http_request_new_arena (arena) : http_request_new ();
+	HttpRouteFileStats *file_stats = arena ?
+		(HttpRouteFileStats *) arena_alloc (arena, sizeof (HttpRouteFileStats)) :
+		http_route_file_stats_new ();
+
+	if (request && file_stats) {
+		request->keep_files = !http_receive->http_cerver->uploads_delete_when_done;
+
+		// the request reads the body that its handler asks for by pieces through its receive
+		request->receive = http_receive;
+
+		// the stats in an arena are released with it
+		if (arena) http_route_file_stats_init (file_stats);
+
+		http_receive->request = request;
+		http_receive->file_stats = file_stats;
+
+		retval = 0;
 	}
 
-	return http_receive;
+	else if (!arena) {
+		if (request) http_request_delete (request);
+		if (file_stats) http_route_file_stats_delete (file_stats);
+	}
+
+	return retval;
+
+}
+
+// what a receive takes from its connection: its cerver receive, its cerver,
+// its fd and the parser of its requests
+static void http_receive_connection_set (
+	HttpReceive *http_receive, CerverReceive *cerver_receive
+) {
+
+	http_receive->cr = cerver_receive;
+
+	http_receive->handler = http_receive_handle;
+
+	http_receive->http_cerver = (HttpCerver *) cerver_receive->cerver->cerver_data;
+
+	http_receive->sock_fd = cerver_receive->socket ? cerver_receive->socket->sock_fd : -1;
+
+	http_receive_parser_init (http_receive);
 
 }
 
@@ -287,13 +438,16 @@ HttpReceive *http_receive_create (CerverReceive *cerver_receive) {
 
 	HttpReceive *http_receive = http_receive_new ();
 	if (http_receive) {
-		http_receive->cr = cerver_receive;
+		http_receive_connection_set (http_receive, cerver_receive);
 
-		http_receive->handler = http_receive_handle;
+		if (!http_receive_request_create (http_receive)) {
+			http_receive_request_begin (http_receive);
+		}
 
-		http_receive->http_cerver = (HttpCerver *) cerver_receive->cerver->cerver_data;
-
-		http_receive = http_receive_create_parts (http_receive);
+		else {
+			free (http_receive);
+			http_receive = NULL;
+		}
 	}
 
 	return http_receive;
@@ -307,66 +461,86 @@ static void http_receive_borrow_buffer (String **destination, String *buffer) {
 
 }
 
-// creates the receive, its parser and its request in the arena of the thread
-HttpReceive *http_receive_create_arena (
-	CerverReceive *cerver_receive, Arena *arena,
-	String *url_buffer, String *field_buffer, String *value_buffer
-) {
+static bool http_receive_resources_are_complete (const HttpReceiveResources *resources) {
 
-	HttpReceive *http_receive = (HttpReceive *) arena_alloc (arena, sizeof (HttpReceive));
-	http_parser *parser = (http_parser *) arena_alloc (arena, sizeof (http_parser));
-	HttpRequest *request = http_request_new_arena (arena);
-	HttpRouteFileStats *file_stats = (HttpRouteFileStats *) arena_alloc (arena, sizeof (HttpRouteFileStats));
-
-	if (http_receive && parser && request && file_stats && url_buffer && field_buffer && value_buffer) {
-		http_receive_init (http_receive);
-		http_receive->arena = arena;
-
-		http_receive->cr = cerver_receive;
-		http_receive->handler = http_receive_handle;
-		http_receive->http_cerver = (HttpCerver *) cerver_receive->cerver->cerver_data;
-
-		http_receive->parser = parser;
-		http_parser_init (http_receive->parser, HTTP_REQUEST);
-		http_receive->parser->data = http_receive;
-
-		http_receive_settings_init (http_receive);
-
-		http_receive->request = request;
-		http_receive->request->keep_files = !http_receive->http_cerver->uploads_delete_when_done;
-
-		// the stats of the uploads of the request live in the arena too
-		http_route_file_stats_init (file_stats);
-		http_receive->file_stats = file_stats;
-
-		http_receive->borrowed_buffers = true;
-		http_receive_borrow_buffer (&http_receive->url_buffer, url_buffer);
-		http_receive_borrow_buffer (&http_receive->field_buffer, field_buffer);
-		http_receive_borrow_buffer (&http_receive->value_buffer, value_buffer);
-	}
-
-	else {
-		http_receive = NULL;
-	}
-
-	return http_receive;
+	return resources && resources->arena
+		&& resources->url_buffer && resources->field_buffer && resources->value_buffer;
 
 }
 
-static void http_receive_settings_init (HttpReceive *http_receive) {
+// the receive is not in the arena of its request, so the arena can be released
+// after each one of them while the receive stays with its connection
+u8 http_receive_prepare (
+	HttpReceive *http_receive,
+	CerverReceive *cerver_receive, const HttpReceiveResources *resources
+) {
 
-	if (http_receive) {
-		http_receive->settings.on_message_begin = NULL;
-		http_receive->settings.on_url = http_receive_handle_url;
-		http_receive->settings.on_status = NULL;
-		http_receive->settings.on_header_field = http_receive_handle_header_field;
-		http_receive->settings.on_header_value = http_receive_handle_header_value;
-		http_receive->settings.on_headers_complete = http_receive_handle_headers_completed;
-		http_receive->settings.on_body = http_receive_handle_body;
-		http_receive->settings.on_message_complete = http_receive_handle_message_completed;
-		http_receive->settings.on_chunk_header = NULL;
-		http_receive->settings.on_chunk_complete = NULL;
+	u8 retval = 1;
+
+	if (http_receive && cerver_receive && http_receive_resources_are_complete (resources)) {
+		http_receive_init (http_receive);
+
+		http_receive->arena = resources->arena;
+
+		http_receive->borrowed_buffers = true;
+		http_receive_borrow_buffer (&http_receive->url_buffer, resources->url_buffer);
+		http_receive_borrow_buffer (&http_receive->field_buffer, resources->field_buffer);
+		http_receive_borrow_buffer (&http_receive->value_buffer, resources->value_buffer);
+
+		http_receive_connection_set (http_receive, cerver_receive);
+
+		retval = http_receive_request_create (http_receive);
+
+		if (!retval) http_receive_request_begin (http_receive);
+
+		// what a request that could not be created left in the arena
+		else arena_reset (resources->arena);
 	}
+
+	return retval;
+
+}
+
+// only the callbacks that cerver uses, the rest stay NULL
+static void http_receive_settings_init (llhttp_settings_t *settings) {
+
+	llhttp_settings_init (settings);
+
+	settings->on_url = http_receive_handle_url;
+	settings->on_url_complete = http_receive_handle_url_complete;
+	settings->on_protocol = http_receive_handle_protocol;
+	settings->on_protocol_complete = http_receive_handle_protocol_complete;
+	settings->on_version_complete = http_receive_handle_version_complete;
+	settings->on_header_field = http_receive_handle_header_field;
+	settings->on_header_value = http_receive_handle_header_value;
+	settings->on_header_value_complete = http_receive_handle_header_value_complete;
+	settings->on_chunk_extension_name = http_receive_handle_discarded;
+	settings->on_chunk_extension_value = http_receive_handle_discarded;
+	settings->on_headers_complete = http_receive_handle_headers_completed;
+	settings->on_body = http_receive_handle_body;
+	settings->on_message_complete = http_receive_handle_message_completed;
+
+}
+
+// the parser is embedded in the receive and it uses the receive's settings,
+// so its on_body can change for each request
+static void http_receive_parser_init (HttpReceive *http_receive) {
+
+	llhttp_t *parser = http_receive_parser (http_receive);
+	llhttp_settings_t *settings = http_receive_parser_settings (http_receive);
+
+	http_receive_settings_init (settings);
+
+	llhttp_init (parser, HTTP_REQUEST, settings);
+	parser->data = http_receive;
+
+	if (http_receive->http_cerver) {
+		llhttp_set_lenient_flags (parser, (uint16_t) http_receive->http_cerver->parser_lenient);
+	}
+
+	// the parser takes any version, the receive decides the ones that are served
+	// (http_receive_handle_version_complete ()): every HTTP/1.x, that the parser alone rejects above 1.1
+	llhttp_set_lenient_version (parser, true);
 
 }
 
@@ -426,38 +600,94 @@ static void http_receive_uploads_release (HttpReceive *http_receive) {
 
 }
 
+// what a request leaves when it ends: its uploads, the place of its upgrade,
+// the request with its data, the stats of its uploads and the parser of its parts
+static void http_receive_request_end (HttpReceive *http_receive) {
+
+	// a connection that is kept does not keep the place of the request that ended
+	http_receive_limit_release (http_receive);
+
+	http_receive_uploads_release (http_receive);
+
+	http_receive_web_socket_release (http_receive);
+
+	http_request_delete (http_receive->request);
+	http_receive->request = NULL;
+
+	// the trailers that the request gave to its handler
+	http_headers_reset (&http_receive->trailers);
+	http_receive->trailers_dropped = false;
+
+	http_receive->node = NULL;
+	http_receive->endpoint = NULL;
+	http_receive->route = NULL;
+
+	// the stats in an arena are released with it
+	if (!http_receive->arena) http_route_file_stats_delete (http_receive->file_stats);
+	http_receive->file_stats = NULL;
+
+	if (http_receive->mpart_parser) {
+		multipart_parser_free (http_receive->mpart_parser);
+		http_receive->mpart_parser = NULL;
+	}
+
+}
+
+u8 http_receive_reset (HttpReceive *http_receive) {
+
+	u8 retval = 1;
+
+	if (http_receive) {
+		http_receive_request_end (http_receive);
+
+		// the data of the request that ended is released all at once
+		if (http_receive->arena) arena_reset (http_receive->arena);
+
+		http_receive_request_init (http_receive);
+
+		// the parser keeps its type and its lenient flags,
+		// and the callbacks that a request changed are the ones of a new request
+		http_receive_settings_init (http_receive_parser_settings (http_receive));
+		llhttp_reset (http_receive_parser (http_receive));
+
+		http_receive_buffer_reset (http_receive->url_buffer);
+		http_receive_buffer_reset (http_receive->field_buffer);
+		http_receive_buffer_reset (http_receive->value_buffer);
+
+		retval = http_receive_request_create (http_receive);
+
+		if (!retval) http_receive_request_begin (http_receive);
+	}
+
+	return retval;
+
+}
+
+void http_receive_request_arrived (HttpReceive *http_receive) {
+
+	http_receive_request_begin (http_receive);
+
+}
+
+bool http_receive_is_between_requests (const HttpReceive *http_receive) {
+
+	return http_receive->n_requests && !http_receive->received
+		&& (http_receive->receive_status == HTTP_RECEIVE_STATUS_NONE);
+
+}
+
 void http_receive_delete (HttpReceive *http_receive) {
 
 	if (http_receive) {
-		// the ids of the log belong to the request
-		cerver_log_context_clear ();
-
-		http_receive_uploads_release (http_receive);
-
-		http_receive_limit_release (http_receive);
+		http_receive_request_end (http_receive);
 
 		http_receive->cr = NULL;
 
 		http_receive->http_cerver = NULL;
 
-		if (!http_receive->arena) free (http_receive->parser);
-
-		http_request_delete (http_receive->request);
-
-		http_receive->node = NULL;
-		http_receive->endpoint = NULL;
-		http_receive->route = NULL;
-
-		// the stats in an arena are released with it
-		if (!http_receive->arena) http_route_file_stats_delete (http_receive->file_stats);
-		http_receive->file_stats = NULL;
-
-		if (http_receive->mpart_parser)
-			multipart_parser_free (http_receive->mpart_parser);
-
 		http_receive_delete_buffers (http_receive);
 
-		// the receive in an arena is released with it
+		// a receive that was prepared lives in the memory of its owner
 		if (!http_receive->arena) free (http_receive);
 	}
 
@@ -629,7 +859,7 @@ static void http_receive_count_gone (
 static void http_receive_response_cut (HttpReceive *http_receive) {
 
 	http_receive->reset_connection = (http_receive->stream.state != HTTP_STREAM_STATE_NONE)
-		&& !http_receive->stream.chunked;
+		&& !http_receive->stream.chunked && !http_receive->http2;
 
 }
 
@@ -643,11 +873,11 @@ void http_receive_response_failed (
 		receive->response_failed = true;
 		receive->response_error = error;
 
+		http_receive_response_cut (receive);
+
 		if (!http_receive_error_is_timeout (error)) {
 			receive->client_state = HTTP_CLIENT_STATE_RESET;
 		}
-
-		http_receive_response_cut (receive);
 
 		if (receive->http_cerver) {
 			CERVER_STATS_ADD (receive->http_cerver->n_failed_responses, 1);
@@ -658,27 +888,12 @@ void http_receive_response_failed (
 
 }
 
-bool http_receive_has_body (const HttpReceive *http_receive) {
-
-	const http_parser *parser = http_receive->parser;
-
-	return (parser->flags & F_CHUNKED)
-		|| (parser->content_length && (parser->content_length != (uint64_t) -1));
-
-}
-
-// the handler or the end of the cerver aborted the response: it failed, but its client did not leave
-void http_receive_response_aborted (HttpReceive *http_receive, const char *reason) {
+// the handler, or the end of the cerver, aborted the response: it failed, but its client did not leave
+void http_receive_response_aborted (HttpReceive *http_receive) {
 
 	if (!http_receive->response_failed) {
 		http_receive->response_failed = true;
 		http_receive->response_error = ECANCELED;
-
-		cerver_log_with_date (
-			LOG_TYPE_WARNING, LOG_TYPE_HTTP,
-			"The stream of fd %d was cut - %s - sent %zu", http_receive->cr->connection->socket->sock_fd,
-			reason, http_receive->sent
-		);
 
 		if (http_receive->http_cerver) {
 			CERVER_STATS_ADD (http_receive->http_cerver->n_failed_responses, 1);
@@ -721,7 +936,13 @@ static HttpClientState http_receive_client_state_check (const HttpReceive *http_
 	const Connection *connection = http_receive->cr ? http_receive->cr->connection : NULL;
 	const int sock_fd = (connection && connection->socket) ? connection->socket->sock_fd : -1;
 
-	if (sock_fd > -1) {
+	// the client of a request of HTTP/2 is gone when it reset its stream or its connection ended:
+	// its socket has the frames of other requests, it says nothing of this one
+	if (http_receive->http2) {
+		state = http2_stream_is_cancelled (http_receive->http2) ? HTTP_CLIENT_STATE_RESET : HTTP_CLIENT_STATE_CONNECTED;
+	}
+
+	else if (sock_fd > -1) {
 		struct pollfd descriptor = { sock_fd, POLLIN | POLLRDHUP, 0 };
 
 		const int ready = poll (&descriptor, 1, 0);
@@ -798,7 +1019,7 @@ static void http_receive_handle_catch_all (
 	#ifdef HTTP_RECEIVE_DEBUG
 	cerver_log_warning (
 		"No matching route for %s %s",
-		http_method_str ((enum http_method) request->method),
+		http_request_method_to_string (request->method),
 		request->url->str
 	);
 	#endif
@@ -842,21 +1063,21 @@ static void http_query_piece_decode (String *piece) {
 // the pairs of a query are split by the separators of the original text
 // and then each key and each value is decoded, so an escaped separator is part of its value:
 // decoding the whole text first made a new pair out of "%26" and "%3D"
-// returns 0 on success, 1 if they could not be allocated
-static u8 http_query_pairs_decoded (const char *query, DoubleList **pairs) {
+// they live in the arena of the request, its lists are only created when they are asked for
+static KeyValuePair *http_query_pairs_decoded (
+	HttpRequest *request, const String *query, size_t *n_pairs
+) {
 
-	u8 retval = query ? http_query_pairs_parse (query, query + strlen (query), pairs) : 0;
-	if (*pairs) {
-		KeyValuePair *pair = NULL;
-		for (ListElement *le = dlist_start (*pairs); le; le = le->next) {
-			pair = (KeyValuePair *) le->data;
+	KeyValuePair *pairs = http_query_pairs_arena (
+		http_request_get_arena (request), query->str, query->str + query->len, n_pairs
+	);
 
-			http_query_piece_decode (pair->key);
-			http_query_piece_decode (pair->value);
-		}
+	for (size_t idx = 0; idx < *n_pairs; idx++) {
+		http_query_piece_decode (pairs[idx].key);
+		http_query_piece_decode (pairs[idx].value);
 	}
 
-	return retval;
+	return pairs;
 
 }
 
@@ -864,7 +1085,9 @@ static u8 http_query_pairs_decoded (const char *query, DoubleList **pairs) {
 // returns 0 on success, 1 if they could not be allocated
 static u8 http_receive_parse_query (HttpRequest *request) {
 
-	return http_query_pairs_decoded (request->query->str, &request->query_params);
+	request->query_pairs = http_query_pairs_decoded (request, request->query, &request->n_query_pairs);
+
+	return request->query_pairs ? 0 : 1;
 
 }
 
@@ -879,7 +1102,8 @@ static u8 http_receive_parse_body_values (HttpRequest *request) {
 		content_type
 		&& http_content_type_has_mime (content_type->str, form_urlencoded_value)
 	) {
-		retval = http_query_pairs_decoded (request->body->str, &request->body_values);
+		request->body_pairs = http_query_pairs_decoded (request, request->body, &request->n_body_pairs);
+		if (!request->body_pairs) retval = 1;
 	}
 
 	return retval;
@@ -895,6 +1119,7 @@ static u8 http_receive_parse_values (HttpRequest *request) {
 }
 
 // runs the before middlewares, the handler and the after middlewares
+
 static void http_receive_handle_endpoint (
 	HttpReceive *http_receive, HttpRequest *request, const HttpEndpoint *endpoint
 ) {
@@ -910,6 +1135,26 @@ static void http_receive_handle_endpoint (
 	// a stream that the handler did not end is ended by cerver
 	if (http_response_stream_is_active (http_receive)) {
 		(void) http_response_stream_end (http_receive);
+	}
+
+}
+
+// an upgrade that passed its checks, a request without one goes to the handler of the endpoint,
+// a route of the first API with the modifier is answered with 501
+static void http_receive_handle_match_web_socket (
+	HttpReceive *http_receive, HttpRequest *request, const HttpEndpoint *endpoint
+) {
+
+	if (http_receive->web_socket) {
+		http_receive_web_socket_upgrade (http_receive, request, endpoint);
+	}
+
+	else if (endpoint->handler && http_endpoint_is_web_socket (endpoint)) {
+		http_receive_handle_endpoint (http_receive, request, endpoint);
+	}
+
+	else {
+		(void) http_response_send (not_implemented_error, http_receive);
 	}
 
 }
@@ -931,9 +1176,8 @@ static void http_receive_handle_match (
 	}
 
 	switch (endpoint->resolved.modifier) {
-		// the websocket connections are not supported yet
 		case HTTP_ROUTE_MODIFIER_WEB_SOCKET:
-			(void) http_response_send (not_implemented_error, http_receive);
+			http_receive_handle_match_web_socket (http_receive, request, endpoint);
 			break;
 
 		default:
@@ -997,6 +1241,47 @@ static bool http_receive_handle_select_auth_bearer (
 
 }
 
+// what the custom authentication handler returned: a request that it left to wait in the loop, with
+// HTTP_AUTHENTICATION_PENDING, is not accepted nor answered yet; one that it left with another value is never sent,
+// and its request is rejected: the handler asked for an answer that it did not wait for
+// returns true when the handler accepted the request
+static bool http_receive_handle_auth_custom_result (HttpReceive *http_receive, const unsigned int result) {
+
+	bool authenticated = false;
+
+	const bool asked = http_remote_is_waiting (http_receive);
+	const bool waits = asked && (result == HTTP_AUTHENTICATION_PENDING);
+	if (!waits) http_remote_discard (http_receive);
+
+	if (!result && !asked) {
+		#ifdef HTTP_AUTH_DEBUG
+		cerver_log_success ("Success authentication with custom method!");
+		#endif
+
+		authenticated = true;
+	}
+
+	else if (!waits) {
+		if (asked) {
+			cerver_log_with_date (
+				LOG_TYPE_ERROR, LOG_TYPE_HTTP,
+				"http_receive_handle_auth_custom_result () - the authentication handler left a remote request waiting "
+				"without HTTP_AUTHENTICATION_PENDING (it returned %u), the request is rejected",
+				result
+			);
+		}
+
+		#ifdef HTTP_AUTH_DEBUG
+		cerver_log_error ("Failed authentication with custom method!");
+		#endif
+
+		http_receive_handle_select_failed_auth (http_receive);
+	}
+
+	return authenticated;
+
+}
+
 // returns true if the route's custom authentication handler accepts the request
 static bool http_receive_handle_select_auth_custom (
 	HttpReceive *http_receive,
@@ -1006,23 +1291,9 @@ static bool http_receive_handle_select_auth_custom (
 	bool authenticated = false;
 
 	if (found->authentication_handler) {
-		if (!found->authentication_handler (
-			http_receive, request
-		)) {
-			#ifdef HTTP_AUTH_DEBUG
-			cerver_log_success ("Success authentication with custom method!");
-			#endif
-
-			authenticated = true;
-		}
-
-		else {
-			#ifdef HTTP_AUTH_DEBUG
-			cerver_log_error ("Failed authentication with custom method!");
-			#endif
-
-			http_receive_handle_select_failed_auth (http_receive);
-		}
+		authenticated = http_receive_handle_auth_custom_result (
+			http_receive, found->authentication_handler (http_receive, request)
+		);
 	}
 
 	// no authentication method was provided
@@ -1037,6 +1308,78 @@ static bool http_receive_handle_select_auth_custom (
 	return authenticated;
 
 }
+
+#pragma region tls
+
+
+// the TLS of the connection of a request, that a thread or an event loop reads
+TlsConnection *http_receive_tls (const HttpReceive *http_receive) {
+
+	const CerverReceive *cr = http_receive->cr;
+
+	return (cr && cr->connection && cr->connection->socket) ? cr->connection->socket->tls : NULL;
+
+}
+
+// what the TLS of the connection tells of the request: SNI, the early data (only the first request of the
+// connection can come in it) and the certificate of the client
+static void http_receive_tls_request (const HttpReceive *http_receive, HttpRequest *request) {
+
+	TlsConnection *tls = http_receive_tls (http_receive);
+	if (tls) {
+		request->tls.secure = true;
+		request->tls.server_name = tls_connection_server_name (tls);
+		request->tls.early_data = tls->early_data && !http_receive->n_requests;
+		request->tls.client_certificate = tls_connection_peer_certificate (tls);
+	}
+
+}
+
+// a GET, a HEAD or an OPTIONS without a body
+static bool http_receive_early_data_allowed (const HttpReceive *http_receive, const HttpRequest *request) {
+
+	const bool idempotent = (request->method == REQUEST_METHOD_GET)
+		|| (request->method == REQUEST_METHOD_HEAD)
+		|| (request->method == REQUEST_METHOD_OPTIONS);
+
+	return idempotent && !http_receive_has_body (http_receive);
+
+}
+
+static void http_receive_tls_count_early (const HttpReceive *http_receive, const bool accepted) {
+
+	TlsConnection *tls = http_receive_tls (http_receive);
+	if (tls && tls->counters) {
+		tls_counter_add (
+			accepted ? &tls->counters->stats.early_data_accepted : &tls->counters->stats.early_data_rejected, 1
+		);
+	}
+
+}
+
+// returns true if the client presented a certificate that verified
+static bool http_receive_handle_select_auth_certificate (
+	HttpReceive *http_receive, const HttpRequest *request
+) {
+
+	const bool authenticated = (request->tls.client_certificate != NULL);
+	if (!authenticated) http_receive_handle_select_failed_auth (http_receive);
+
+	return authenticated;
+
+}
+
+// an endpoint that requires the certificate of the client answers 403 without one
+static bool http_receive_client_certificate_missing (
+	const HttpEndpoint *endpoint, const HttpRequest *request
+) {
+
+	return (endpoint->resolved.client_certificate == HTTP_CLIENT_CERTIFICATE_REQUIRED)
+		&& !request->tls.client_certificate;
+
+}
+
+#pragma endregion
 
 // authenticates the request with the found route's method
 // a failed authentication is answered here
@@ -1067,6 +1410,11 @@ static bool http_receive_handle_authenticate (
 			authenticated = http_receive_handle_select_auth_custom (
 				http_receive, found, request
 			);
+		} break;
+
+		// the client presented a certificate of TLS that verified
+		case HTTP_ROUTE_AUTH_TYPE_CERTIFICATE: {
+			authenticated = http_receive_handle_select_auth_certificate (http_receive, request);
 		} break;
 
 		default: {
@@ -1118,7 +1466,7 @@ static bool http_receive_select_node (
 
 // the endpoint of a method in the node, hidden is set when it is only served in other listeners
 static HttpEndpoint *http_receive_select_endpoint (
-	const HttpRouteNode *node, const RequestMethod method, const u32 listener, bool *hidden
+	const HttpRouteNode *node, const HttpRequestMethod method, const u32 listener, bool *hidden
 ) {
 
 	HttpEndpoint *endpoint = http_request_method_is_valid (method) ? node->endpoints[method] : NULL;
@@ -1139,7 +1487,7 @@ static void http_receive_select_method (
 ) {
 
 	const HttpRouteNode *node = http_receive->node;
-	const RequestMethod method = request->method;
+	const HttpRequestMethod method = request->method;
 
 	HttpEndpoint *endpoint = http_receive_select_endpoint (node, method, listener, &hidden);
 	if (!endpoint && (method == REQUEST_METHOD_HEAD)) {
@@ -1158,9 +1506,52 @@ static void http_receive_select_method (
 
 }
 
+static bool http_receive_select_is_route (const String *route, const HttpRequest *request) {
+
+	return route && (route->len == request->url->len)
+		&& !memcmp (route->str, request->url->str, route->len);
+
+}
+
+static HttpReceiveDispatch http_receive_select_own_route (
+	const HttpCerver *http_cerver, const HttpRequest *request
+) {
+
+	HttpReceiveDispatch dispatch = HTTP_RECEIVE_DISPATCH_NONE;
+
+	if (http_receive_select_is_route (http_cerver->health_route, request)) dispatch = HTTP_RECEIVE_DISPATCH_HEALTH;
+	else if (http_receive_select_is_route (http_cerver->ready_route, request)) dispatch = HTTP_RECEIVE_DISPATCH_READY;
+
+	return dispatch;
+
+}
+
+// the health and the ready routes are answered by cerver, before the routes tree:
+// a GET or a HEAD of their exact path, without an endpoint and without an authentication
+// returns whether the request is one of them
+static bool http_receive_select_own (HttpReceive *http_receive) {
+
+	const HttpRequest *request = http_receive->request;
+
+	HttpReceiveDispatch dispatch = HTTP_RECEIVE_DISPATCH_NONE;
+
+	if ((request->method == REQUEST_METHOD_GET) || (request->method == REQUEST_METHOD_HEAD)) {
+		dispatch = http_receive_select_own_route (http_receive->http_cerver, request);
+	}
+
+	const bool selected = (dispatch != HTTP_RECEIVE_DISPATCH_NONE);
+	if (selected) {
+		http_receive->dispatch = dispatch;
+		http_receive->head = (request->method == REQUEST_METHOD_HEAD);
+	}
+
+	return selected;
+
+}
+
 // selects how the request will be answered with the routes tree
 // returns 0 on success, 1 without memory for the params of its route
-static u8 http_receive_select (HttpReceive *http_receive) {
+static u8 http_receive_select_tree (HttpReceive *http_receive) {
 
 	HttpRequest *request = http_receive->request;
 	const HttpTree *tree = http_receive->http_cerver->tree;
@@ -1199,12 +1590,38 @@ static u8 http_receive_select (HttpReceive *http_receive) {
 
 }
 
+// selects how the request will be answered: by cerver, or with the routes tree
+// returns 0 on success, 1 without memory
+static u8 http_receive_select (HttpReceive *http_receive) {
+
+	return http_receive_select_own (http_receive) ? 0 : http_receive_select_tree (http_receive);
+
+}
+
+// a listener that redirects to https only answers its health and its ready routes
+// returns the redirect of the request, NULL without one
+static const HttpsRedirect *http_receive_select_https (HttpReceive *http_receive) {
+
+	const HttpsRedirect *redirect = http_receive_https_redirect (http_receive);
+
+	return (redirect && !http_receive_select_own (http_receive)) ? redirect : NULL;
+
+}
+
+static bool http_receive_dispatch_is_own (const HttpReceive *http_receive) {
+
+	return (http_receive->dispatch == HTTP_RECEIVE_DISPATCH_HEALTH)
+		|| (http_receive->dispatch == HTTP_RECEIVE_DISPATCH_READY);
+
+}
+
 // a GET (or HEAD) with a file extension that no endpoint handles is served from the static paths
 static bool http_receive_is_static_file (
 	const HttpReceive *http_receive, const HttpRequest *request
 ) {
 
 	return (http_receive->dispatch != HTTP_RECEIVE_DISPATCH_ENDPOINT)
+		&& !http_receive_dispatch_is_own (http_receive)
 		&& ((request->method == REQUEST_METHOD_GET) || (request->method == REQUEST_METHOD_HEAD))
 		&& http_receive->http_cerver->static_paths->size
 		&& strrchr (request->url->str, static_file_extension_separator);
@@ -1313,18 +1730,50 @@ int http_receive_init_mpart_parser (
 
 }
 
+// the socket of a request that a thread reads is blocking, the one of an event loop never waits:
+// its bytes leave with the send of the responses, that also keeps what a full socket does not take
+// returns the bytes that were sent, -1 on error
+static ssize_t http_receive_send_continue (HttpReceive *http_receive) {
+
+	ssize_t sent = -1;
+
+	// the one of a stream of HTTP/2 is an interim head of its stream
+	if (http_receive->http2) {
+		if (!http_response_send_interim (http_receive, continue_response, continue_response_len)) {
+			sent = (ssize_t) continue_response_len;
+		}
+	}
+
+	// with TLS the interim response goes encrypted, through the socket
+	else if (!http_receive->connection) {
+		const u8 failed = socket_send_buffer (
+			http_receive->cr->connection->socket,
+			continue_response, continue_response_len, 0, 0, NULL, NULL
+		);
+
+		if (!failed) sent = (ssize_t) continue_response_len;
+	}
+
+	else if (!http_response_send_interim (http_receive, continue_response, continue_response_len)) {
+		sent = (ssize_t) continue_response_len;
+	}
+
+	return sent;
+
+}
+
 // answers "100 Continue" to a client that waits for it before sending the body
 // returns 0 on success, 1 if the client is gone
 static int http_receive_handle_expect_continue (HttpReceive *http_receive) {
 
 	int retval = 0;
 
-	const String *expect = http_receive->request->headers[HTTP_HEADER_EXPECT];
+	// a request of HTTP/2 only gets it when its handler reads its body by pieces
+	const bool arrived = http_receive->http2 && !http_receive->body_streaming;
+
+	const String *expect = arrived ? NULL : http_receive->request->headers[HTTP_HEADER_EXPECT];
 	if (expect && !strcasecmp (expect->str, expect_continue_value)) {
-		const ssize_t sent = send (
-			http_receive->cr->connection->socket->sock_fd,
-			continue_response, continue_response_len, MSG_NOSIGNAL
-		);
+		const ssize_t sent = http_receive_send_continue (http_receive);
 
 		if (sent != (ssize_t) continue_response_len) {
 			http_receive_client_left (http_receive, (sent < 0) ? errno : EPIPE);
@@ -1333,6 +1782,14 @@ static int http_receive_handle_expect_continue (HttpReceive *http_receive) {
 	}
 
 	return retval;
+
+}
+
+bool http_receive_has_parts (const HttpReceive *http_receive) {
+
+	const String *content_type = http_receive->request->headers[HTTP_HEADER_CONTENT_TYPE];
+
+	return content_type && is_multipart (content_type->str);
 
 }
 
@@ -1350,7 +1807,7 @@ static int http_receive_handle_headers_boundary (
 	if (!http_mpart_get_boundary (
 		boundary, content_type->str, (unsigned int) content_type->len
 	)) {
-		http_receive->settings.on_body = http_receive_handle_mpart_body;
+		http_receive_parser_settings (http_receive)->on_body = http_receive_handle_mpart_body;
 
 		if (http_receive_init_mpart_parser (http_receive, boundary)) {
 			retval = http_receive->responded ? 1 : http_receive_reject (
@@ -1391,12 +1848,22 @@ static int http_receive_handle_headers_multi_part (HttpReceive *http_receive) {
 // a request without a route is answered by the catch all handler,
 // so its body is only checked against the limit, but it is not saved
 static int http_receive_handle_body_discard (
-	http_parser *parser, const char *at, size_t length
+	llhttp_t *parser, const char *at, size_t length
 ) {
 
 	(void) at;
 
-	return http_receive_check_body_size ((HttpReceive *) parser->data, length);
+	return http_receive_parser_result (
+		http_receive_check_body_size ((HttpReceive *) parser->data, length)
+	);
+
+}
+
+void http_receive_log_enter (const HttpReceive *http_receive) {
+
+	const HttpRequest *request = http_receive->request;
+
+	cerver_log_context_enter (request ? request->id : NULL, request ? request->trace_id : NULL);
 
 }
 
@@ -1420,17 +1887,34 @@ static void http_receive_identify (HttpReceive *http_receive) {
 
 }
 
+// a body bigger than the limit is rejected before receiving it
+// (only a request with a Content-Length says its length)
+static bool http_receive_body_too_large (const HttpReceive *http_receive) {
+
+	return http_receive->max_body_size
+		&& http_receive->message.has_length
+		&& (http_receive->message.length > http_receive->max_body_size);
+
+}
+
+// a request whose Transfer-Encoding does not end with chunked can not tell the length of its body
+// (RFC 9112 section 6.3): the parser rejects it, but with its lenient flags of the transfer encoding
+// it reads the body until the connection is closed, a request that cerver never completes nor answers
+static bool http_receive_body_has_no_end (const HttpReceive *http_receive) {
+
+	return http_receive->message.endless;
+
+}
+
 static bool http_receive_handle_static_authenticate (
 	HttpReceive *http_receive, HttpRequest *request
 );
 
-// the url and the headers are complete: the route is selected
-// and the request is authenticated before its body is received,
-// so the files of a rejected request are never saved
-// a non zero value stops the parser (1 would only skip the body)
-static int http_receive_handle_headers_completed (http_parser *parser) {
+// the first part of the complete headers, only CPU: the request's id and its client,
+// the route that answers it and the limit of its body; it sends nothing
+// returns what rejects the request
+static HttpReceiveVerdict http_receive_head_verdict (HttpReceive *http_receive) {
 
-	HttpReceive *http_receive = (HttpReceive *) parser->data;
 	HttpCerver *http_cerver = http_receive->http_cerver;
 	HttpRequest *request = http_receive->request;
 
@@ -1439,43 +1923,39 @@ static int http_receive_handle_headers_completed (http_parser *parser) {
 	// the headers are complete, what follows is the body
 	http_receive->stage = HTTP_STAGE_BODY;
 
-	if (http_receive->token == HTTP_RECEIVE_TOKEN_VALUE) {
-		if (http_receive_close_header (http_receive)) return -1;
-	}
-
-	http_receive->token = HTTP_RECEIVE_TOKEN_NONE;
-
-	// a request without its url is not routed
-	if (http_receive_close_url (http_receive)) {
-		(void) http_receive_reject (http_receive, server_error, HTTP_RECEIVE_STATUS_PARSER_ERROR);
-
-		return -1;
-	}
-
-	request->method = (RequestMethod) parser->method;
-
 	http_receive_identify (http_receive);
+
+	if (http_receive_body_has_no_end (http_receive)) return HTTP_RECEIVE_VERDICT_BAD_REQUEST;
+
+	// a method that the parser accepts but cerver does not know (RFC 9110 section 9.1)
+	if (!http_request_method_is_valid (request->method)) return HTTP_RECEIVE_VERDICT_NOT_IMPLEMENTED;
+
+	http_receive_tls_request (http_receive, request);
+
+	// early data can be a replay: only an idempotent request without a body is answered from it (RFC 8470)
+	if (request->tls.early_data && !http_receive_early_data_allowed (http_receive, request)) {
+		http_receive_tls_count_early (http_receive, false);
+
+		return HTTP_RECEIVE_VERDICT_TOO_EARLY;
+	}
+
+	if (request->tls.early_data) http_receive_tls_count_early (http_receive, true);
 
 	#ifdef HTTP_DEBUG
 	cerver_log (
 		LOG_TYPE_DEBUG, LOG_TYPE_HTTP,
 		"%s %s",
-		http_method_str ((enum http_method) request->method),
+		http_request_method_to_string (request->method),
 		request->url->str
 	);
 	#endif
 
 	http_receive->type = HTTP_RECEIVE_TYPE_ROUTE;
 
-	// a request whose route could not be selected is not answered as one without a route
-	if (http_receive_select (http_receive)) {
-		(void) http_receive_reject (http_receive, server_error, HTTP_RECEIVE_STATUS_PARSER_ERROR);
+	// the redirect is the answer of the thread that handles the request, like every other one of a verdict
+	if (http_receive_select_https (http_receive)) return HTTP_RECEIVE_VERDICT_REDIRECT;
 
-		return -1;
-	}
-
-	// before the authentication, so it also slows down the ones that guess a password
-	if (http_receive_limit_rate (http_receive)) return -1;
+	if (http_receive_select (http_receive)) return HTTP_RECEIVE_VERDICT_FAILED;
 
 	const HttpEndpoint *endpoint = http_receive->endpoint;
 
@@ -1483,41 +1963,122 @@ static int http_receive_handle_headers_completed (http_parser *parser) {
 	http_receive->max_body_size = (endpoint && endpoint->resolved.max_body_size) ?
 		endpoint->resolved.max_body_size : http_cerver->max_body_size;
 
-	// a body bigger than the limit is rejected before receiving it
-	if (
-		http_receive->max_body_size
-		&& (parser->content_length != (uint64_t) -1)
-		&& (parser->content_length > http_receive->max_body_size)
-	) {
-		(void) http_receive_reject (
-			http_receive, payload_too_large_error, HTTP_RECEIVE_STATUS_LIMIT
-		);
+	return http_receive_body_too_large (http_receive) ?
+		HTTP_RECEIVE_VERDICT_TOO_LARGE : HTTP_RECEIVE_VERDICT_NONE;
 
-		return -1;
+}
+
+HttpReceiveVerdict http_receive_head_select (HttpReceive *http_receive) {
+
+	http_receive_log_enter (http_receive);
+	const HttpReceiveVerdict verdict = http_receive_head_verdict (http_receive);
+	cerver_log_context_leave ();
+
+	return verdict;
+
+}
+
+// the first part of the complete headers of a request that is answered right away
+// returns 0 on success, 1 if the request was rejected
+static int http_receive_headers_select (HttpReceive *http_receive) {
+
+	return http_receive_head_reject (http_receive, http_receive_head_select (http_receive));
+
+}
+
+// the authentication of the endpoint, before its body; the one of a request of an event loop can leave a remote
+// request to wait in its loop (http/security/remote.c): it is not accepted yet, and the parser stops
+// returns true when the request is authenticated
+static bool http_receive_headers_authenticate (HttpReceive *http_receive, const HttpEndpoint *endpoint) {
+
+	http_remote_allow (http_receive, true);
+
+	const bool authenticated = http_receive_handle_authenticate (
+		http_receive->http_cerver, http_receive, &endpoint->resolved, http_receive->request
+	);
+
+	http_remote_allow (http_receive, false);
+
+	return authenticated;
+
+}
+
+static int http_receive_headers_authorized_handle (HttpReceive *http_receive) {
+
+	// a request that will be authenticated with its body has no place yet
+	if (!http_receive->endpoint->resolved.authentication_with_body && http_receive_limit_concurrent (http_receive)) {
+		return HTTP_RECEIVE_PARSER_STOP;
 	}
 
-	// the preflight of an admin route has no credentials: it is not authenticated, and its body is never saved
-	if (http_cerver_admin_is_preflight (http_receive)) {
-		http_receive->settings.on_body = http_receive_handle_body_discard;
+	if (http_receive_handle_headers_web_socket (http_receive)) {
+		return HTTP_RECEIVE_PARSER_STOP;
 	}
 
-	else if (endpoint) {
+	if (http_receive_handle_headers_multi_part (http_receive)) {
+		return HTTP_RECEIVE_PARSER_STOP;
+	}
+
+	// a client that is gone stops the parser, without a response
+	return http_receive_parser_result (http_receive_handle_expect_continue (http_receive));
+
+}
+
+int http_receive_headers_authorized (HttpReceive *http_receive) {
+
+	http_receive_log_enter (http_receive);
+	const int result = http_receive_headers_authorized_handle (http_receive);
+	cerver_log_context_leave ();
+
+	return result;
+
+}
+
+int http_receive_remote_rejected (HttpReceive *http_receive) {
+
+	http_receive_log_enter (http_receive);
+	http_receive_handle_select_failed_auth (http_receive);
+	cerver_log_context_leave ();
+
+	return HTTP_RECEIVE_PARSER_STOP;
+
+}
+
+// the second part of the complete headers, the one that can wait or run methods of the application:
+// the authentication, the upgrade, the directory of the uploads, the static path and "100 Continue"
+// it runs in the parser, or in a thread of the pool when the request is of an event loop
+// returns 0 on success, HTTP_RECEIVE_PARSER_STOP if the request was rejected or its client is gone, or when its
+// authentication waits for a remote request in its loop (http_remote_is_waiting ())
+static int http_receive_headers_authorize_handle (HttpReceive *http_receive) {
+
+	HttpRequest *request = http_receive->request;
+
+	const HttpEndpoint *endpoint = http_receive->endpoint;
+
+	http_receive->authorize_pending = false;
+
+	// before the authentication, so it also slows down the ones that guess a password
+	if (http_receive_limit_rate (http_receive)) return HTTP_RECEIVE_PARSER_STOP;
+
+	if (endpoint) {
+		if (http_receive_client_certificate_missing (endpoint, request)) {
+			return http_receive_parser_result (
+				http_receive_reject (http_receive, forbidden_error, HTTP_RECEIVE_STATUS_REJECTED)
+			);
+		}
+
+		// the preflight of an admin route has no credentials: it is not authenticated, and its body is never saved
+		if (http_cerver_admin_is_preflight (http_receive)) {
+			http_receive_parser_settings (http_receive)->on_body = http_receive_handle_body_discard;
+
+			return http_receive_parser_result (http_receive_handle_expect_continue (http_receive));
+		}
+
 		// the authentication handler can use the request's endpoint
-		if (
-			!endpoint->resolved.authentication_with_body
-			&& !http_receive_handle_authenticate (http_cerver, http_receive, &endpoint->resolved, request)
-		) {
-			return -1;
+		if (!endpoint->resolved.authentication_with_body && !http_receive_headers_authenticate (http_receive, endpoint)) {
+			return HTTP_RECEIVE_PARSER_STOP;
 		}
 
-		// a request that will be authenticated with its body has no place yet
-		if (!endpoint->resolved.authentication_with_body && http_receive_limit_concurrent (http_receive)) {
-			return -1;
-		}
-
-		if (http_receive_handle_headers_multi_part (http_receive)) {
-			return -1;
-		}
+		return http_receive_headers_authorized (http_receive);
 	}
 
 	// a request that no endpoint handles never saves its body
@@ -1526,16 +2087,141 @@ static int http_receive_handle_headers_completed (http_parser *parser) {
 			http_receive->type = HTTP_RECEIVE_TYPE_FILE;
 			http_receive->head = (request->method == REQUEST_METHOD_HEAD);
 
-			if (!http_receive_handle_static_authenticate (http_receive, request)) return -1;
+			if (!http_receive_handle_static_authenticate (http_receive, request)) return HTTP_RECEIVE_PARSER_STOP;
 		}
 
-		if (http_receive_limit_concurrent (http_receive)) return -1;
+		if (http_receive_limit_concurrent (http_receive)) return HTTP_RECEIVE_PARSER_STOP;
 
-		http_receive->settings.on_body = http_receive_handle_body_discard;
+		http_receive_parser_settings (http_receive)->on_body = http_receive_handle_body_discard;
 	}
 
 	// a client that is gone stops the parser, without a response
-	return http_receive_handle_expect_continue (http_receive) ? -1 : 0;
+	return http_receive_parser_result (http_receive_handle_expect_continue (http_receive));
+
+}
+
+int http_receive_headers_authorize (HttpReceive *http_receive) {
+
+	http_receive_log_enter (http_receive);
+	const int result = http_receive_headers_authorize_handle (http_receive);
+	cerver_log_context_leave ();
+
+	return result;
+
+}
+
+bool http_receive_authorizes_first (const HttpReceive *http_receive) {
+
+	const HttpEndpoint *endpoint = http_receive->endpoint;
+
+	return endpoint && (
+		(endpoint->resolved.client_certificate == HTTP_CLIENT_CERTIFICATE_REQUIRED)
+		|| ((endpoint->resolved.auth_type != HTTP_ROUTE_AUTH_TYPE_NONE) && !endpoint->resolved.authentication_with_body)
+	);
+
+}
+
+// a request has a body to wait for when it is chunked or its Content-Length is not 0
+bool http_receive_has_body (const HttpReceive *http_receive) {
+
+	return http_receive->message.unbounded || (http_receive->message.length > 0);
+
+}
+
+// what an I/O thread never runs for the request of an event loop: a custom authentication
+// or the key of a limiter (methods of the application that can wait) and the search of a file in the static paths
+static bool http_receive_authorize_is_deferred (const HttpReceive *http_receive) {
+
+	bool deferred = false;
+
+	if (http_receive->connection) {
+		const HttpEndpoint *endpoint = http_receive->endpoint;
+
+		deferred = endpoint ?
+			((endpoint->resolved.auth_type == HTTP_ROUTE_AUTH_TYPE_CUSTOM) && !endpoint->resolved.authentication_with_body) :
+			http_receive_is_static_file (http_receive, http_receive->request);
+
+		deferred = deferred || http_receive_limit_has_key (http_receive);
+	}
+
+	return deferred;
+
+}
+
+// the handler of the request reads its body by pieces: its endpoint asked for it, a body follows, and there is a
+// buffer to receive it into: the one of the thread of the connection, or the one of the thread of the pool that
+// handles the request of an event loop (the one of a stream of HTTP/2 does not come here for its body)
+static bool http_receive_body_streams (const HttpReceive *http_receive) {
+
+	const HttpEndpoint *endpoint = http_receive->endpoint;
+
+	return endpoint && endpoint->resolved.body_streaming
+		&& !http_receive->http2
+		&& (http_receive->connection || (http_receive->source.buffer && http_receive->source.size))
+		&& http_receive_has_body (http_receive);
+
+}
+
+bool http_receive_body_stream (HttpReceive *http_receive) {
+
+	const bool streams = http_receive_body_streams (http_receive);
+
+	if (streams) {
+		http_receive->body_streaming = true;
+
+		http_receive_parser_settings (http_receive)->on_body = http_receive_handle_body_piece;
+	}
+
+	return streams;
+
+}
+
+// the url and the headers are complete (each header was saved with its value):
+// the route is selected and the request is authenticated before its body is received,
+// so the files of a rejected request are never saved
+// HTTP_RECEIVE_PARSER_STOP stops the parser (1 would only skip the body)
+// the request of an event loop that a thread of the pool has to authorize pauses the parser
+// when its body follows; without a body it is authorized by the job that handles it
+static int http_receive_handle_headers_completed (llhttp_t *parser) {
+
+	HttpReceive *http_receive = (HttpReceive *) parser->data;
+
+	// what the parser knows of the request, for the parts that handle it without reading the parser
+	http_receive_message_set (http_receive, parser);
+
+	http_receive->request->method = (HttpRequestMethod) llhttp_get_method (parser);
+
+	if (http_receive_headers_select (http_receive)) return HTTP_RECEIVE_PARSER_STOP;
+
+	// the body of a request that an event loop would reject when it is complete is not received
+	if (
+		http_receive->connection && http_receive_has_body (http_receive)
+		&& http_connection_refuse (http_receive->connection)
+	) {
+		return HTTP_RECEIVE_PARSER_STOP;
+	}
+
+	if (http_receive_authorize_is_deferred (http_receive)) {
+		http_receive->authorize_pending = true;
+
+		if (!http_receive_has_body (http_receive)) return 0;
+
+		http_receive->pause = HTTP_RECEIVE_PAUSE_HEADERS;
+
+		return HPE_PAUSED;
+	}
+
+	const int authorized = http_receive_headers_authorize (http_receive);
+
+	// a handler that reads the body by pieces gets its request now: the parser stops before the body,
+	// and the handler makes it go on with what it reads
+	if (!authorized && http_receive_body_stream (http_receive)) {
+		http_receive->pause = HTTP_RECEIVE_PAUSE_HEADERS;
+
+		return HPE_PAUSED;
+	}
+
+	return authorized;
 
 }
 
@@ -1544,7 +2230,7 @@ static const char http_static_path_compressed_extension[] = { ".gz" };
 // a file that was found in a static path, and what its request needs to know if a route has its path
 typedef struct HttpReceiveFile {
 
-	RequestMethod method;
+	HttpRequestMethod method;
 	u32 listener;
 
 	// the name that is compared with the routes, it has the path inside the static path at its end
@@ -1556,7 +2242,7 @@ typedef struct HttpReceiveFile {
 
 // an endpoint that the listener serves, or one of another listener when its path has no params
 static bool http_receive_file_is_endpoint (
-	const HttpReceiveFile *file, const HttpRouteNode *node, const RequestMethod method, const bool literal
+	const HttpReceiveFile *file, const HttpRouteNode *node, const HttpRequestMethod method, const bool literal
 ) {
 
 	const HttpEndpoint *endpoint = node->endpoints[method];
@@ -2023,7 +2709,8 @@ static void http_receive_handle_method_not_allowed (HttpReceive *http_receive) {
 
 }
 
-// the path without its trailing slash and the query, with the size that they need
+// the Location of a redirected trailing slash: the path without it and the query of the request, in memory of
+// their real size, so the one of a long url is whole
 // returns 0 on success, 1 on error
 static u8 http_receive_redirect_location (
 	const HttpRequest *request, HttpResponse *response
@@ -2046,7 +2733,7 @@ static u8 http_receive_redirect_location (
 
 		location[path_len + separator_len + query_len] = '\0';
 
-		retval = http_response_add_header (response, HTTP_HEADER_LOCATION, location);
+		retval = http_response_header_set (response, HTTP_HEADER_LOCATION, location);
 
 		free (location);
 	}
@@ -2072,12 +2759,51 @@ static void http_receive_handle_redirect (HttpReceive *http_receive) {
 		http_response_delete (response);
 	}
 
+	else (void) http_response_send (server_error, http_receive);
+
+}
+
+// the health route: the cerver runs
+static void http_receive_handle_health (HttpReceive *http_receive) {
+
+	CERVER_STATS_ADD (http_receive->http_cerver->n_health_requests, 1);
+
+	(void) http_response_send (oki_doki, http_receive);
+
+}
+
+// the ready route: 200 when the cerver can take a request,
+// 503 when one of its pools has no place for one or the cerver is stopping
+static void http_receive_handle_ready (HttpReceive *http_receive) {
+
+	HttpCerver *http_cerver = http_receive->http_cerver;
+
+	if (http_cerver_is_ready (http_cerver)) {
+		CERVER_STATS_ADD (http_cerver->n_ready_requests, 1);
+
+		(void) http_response_send (oki_doki, http_receive);
+	}
+
+	else {
+		CERVER_STATS_ADD (http_cerver->n_not_ready_requests, 1);
+
+		(void) http_response_send (not_ready_error, http_receive);
+	}
+
 }
 
 // answers a request that matched a path of the routes tree, or the catch all handler
 static void http_receive_handle_dispatch (HttpReceive *http_receive) {
 
 	switch (http_receive->dispatch) {
+		case HTTP_RECEIVE_DISPATCH_HEALTH:
+			http_receive_handle_health (http_receive);
+			break;
+
+		case HTTP_RECEIVE_DISPATCH_READY:
+			http_receive_handle_ready (http_receive);
+			break;
+
 		case HTTP_RECEIVE_DISPATCH_ENDPOINT:
 			http_receive_handle_route (http_receive);
 			break;
@@ -2116,16 +2842,45 @@ static const char *http_receive_url (const HttpReceive *http_receive) {
 
 }
 
+// the response of a handler that could not read the body of its request to its end, and returned without an
+// answer of its own: the status of what ended the body; a client that left has no one to answer
+static HttpResponse *http_receive_body_error_response (const int error) {
+
+	HttpResponse *response = NULL;
+
+	switch (error) {
+		case EFBIG: response = payload_too_large_error; break;
+		case EBADMSG: response = bad_request_error; break;
+		case ETIMEDOUT: response = request_timeout_error; break;
+		case ENOMEM: response = server_error; break;
+
+		default: break;
+	}
+
+	return response;
+
+}
+
 // a handler that returned without sending a response is answered with 500,
 // instead of closing the connection without one (a proxy answers it with 502)
 static void http_receive_handle_unanswered (HttpReceive *http_receive) {
+
+	// the body that its handler read by pieces did not end well: that is the answer, and not an error of the handler
+	if (!http_receive->responded && http_receive->body_error) {
+		HttpResponse *response = http_receive_body_error_response (http_receive->body_error);
+
+		if (response) (void) http_response_send (response, http_receive);
+
+		// nothing more is sent to a client that is gone
+		else http_receive->responded = true;
+	}
 
 	if (!http_receive->responded) {
 		cerver_log_with_date (
 			LOG_TYPE_WARNING, LOG_TYPE_HTTP,
 			"http_receive_handle () - the request was not answered - fd %d - %s %s",
 			http_receive->cr->connection->socket->sock_fd,
-			http_request_method_str (http_receive->request->method),
+			http_request_method_to_string (http_receive->request->method),
 			http_receive_url (http_receive)
 		);
 
@@ -2136,19 +2891,53 @@ static void http_receive_handle_unanswered (HttpReceive *http_receive) {
 
 }
 
-// the endpoint and its authentication were resolved in on_headers_complete,
-// now that the body is complete the request is handled
-static int http_receive_handle_message_completed (http_parser *parser) {
+// what cerver answers by itself with a short response, without a method of the application:
+// a redirect, an OPTIONS, a 405 and the routes of the requests that no endpoint handles
+static bool http_receive_dispatch_is_short (const HttpReceive *http_receive) {
 
-	HttpReceive *http_receive = (HttpReceive *) parser->data;
+	const HttpCerver *http_cerver = http_receive->http_cerver;
 
-	// a multi-part body without its last boundary is not complete: its last part can be cut
-	if (http_receive->mpart_parser && !multipart_parser_is_complete (http_receive->mpart_parser)) {
-		return http_receive_reject (http_receive, bad_request_error, HTTP_RECEIVE_STATUS_PARSER_ERROR);
+	bool is_short = false;
+
+	switch (http_receive->dispatch) {
+		case HTTP_RECEIVE_DISPATCH_ENDPOINT: break;
+
+		case HTTP_RECEIVE_DISPATCH_OPTIONS:
+		case HTTP_RECEIVE_DISPATCH_REDIRECT:
+		case HTTP_RECEIVE_DISPATCH_HEALTH:
+		case HTTP_RECEIVE_DISPATCH_READY:
+			is_short = true;
+			break;
+
+		case HTTP_RECEIVE_DISPATCH_METHOD_NOT_ALLOWED:
+			is_short = !http_cerver->tree->method_not_allowed_handler;
+			break;
+
+		default:
+			is_short = http_cerver->not_found_handler ?
+				(http_cerver->not_found == http_receive_handle_not_found_route) :
+				(http_cerver->default_handler == http_receive_handle_default_route);
+			break;
 	}
 
-	http_receive->receive_status = HTTP_RECEIVE_STATUS_COMPLETED;
-	http_receive->stage = HTTP_STAGE_HANDLER;
+	return is_short;
+
+}
+
+bool http_receive_dispatch_is_inline (const HttpReceive *http_receive) {
+
+	return !http_receive->authorize_pending
+		&& (http_receive->type != HTTP_RECEIVE_TYPE_FILE)
+		&& http_receive_dispatch_is_short (http_receive);
+
+}
+
+// handles a complete request: a file of the static paths, its endpoint or the catch all handler,
+// and the request that its handler did not answer
+// the request of an event loop that was not authorized with its headers is authorized first
+static void http_receive_dispatch_handle (HttpReceive *http_receive) {
+
+	if (http_receive->authorize_pending && http_receive_headers_authorize (http_receive)) return;
 
 	switch (http_receive->type) {
 		case HTTP_RECEIVE_TYPE_FILE:
@@ -2167,28 +2956,157 @@ static int http_receive_handle_message_completed (http_parser *parser) {
 		http_receive->receive_status = HTTP_RECEIVE_STATUS_RESPONSE_FAILED;
 	}
 
-	// only one request is handled by connection,
-	// the parser stops here, so a pipelined request in the same buffer is never parsed
-	http_parser_pause (parser, 1);
+}
 
-	return 0;
+void http_receive_dispatch (HttpReceive *http_receive) {
+
+	http_receive_log_enter (http_receive);
+	http_receive_dispatch_handle (http_receive);
+	cerver_log_context_leave ();
 
 }
 
-// the milliseconds of HTTP_RECEIVE_DRAIN_TIMEOUT when the drain of the cerver expired, and the ones between its looks
-#define HTTP_RECEIVE_DRAIN_EXPIRED_MILLISECONDS			(1 << 8)
-#define HTTP_RECEIVE_DRAIN_LOOK							(1 << 6)
+// a connection that is not in an event loop keeps its thread while it waits for its next request,
+// so it is not kept while another connection waits in the queue of the pool for a thread:
+// under load the cerver closes each connection after its response, and says it
+static bool http_receive_thread_is_needed (const HttpReceive *http_receive) {
+
+	return !http_receive->connection
+		&& (thpool_get_queued (http_receive->cr->cerver->thpool) > 0);
+
+}
+
+// the connection can handle another request: the cerver keeps its connections, the client asked for it,
+// the connection has not reached its requests and the cerver is not stopping
+// the bytes that follow an upgrade are not a request
+static bool http_receive_keep_alive_allowed (const HttpReceive *http_receive) {
+
+	const HttpCerver *http_cerver = http_receive->http_cerver;
+
+	return http_cerver->keep_alive
+		&& http_receive->keep_alive_requested
+		&& !http_receive->message.upgrade
+		&& (
+			!http_cerver->keep_alive_requests
+			|| (http_receive->n_requests < http_cerver->keep_alive_requests)
+		)
+		&& !cerver_is_stopping (http_receive->cr->cerver)
+		&& !http_receive_thread_is_needed (http_receive);
+
+}
+
+// the request is complete: the cerver decides whether its connection is kept before the request is handled,
+// so its response says it; the requests after the first one of a connection reused it
+static void http_receive_keep_alive_decide (HttpReceive *http_receive) {
+
+	// what the client asked (HTTP/1.1 without close, HTTP/1.0 with keep-alive)
+	http_receive->keep_alive_requested = http_receive->message.keep_alive;
+
+	http_receive->n_requests += 1;
+
+	if (http_receive->n_requests > 1) {
+		CERVER_STATS_ADD (http_receive->http_cerver->n_reused_connections, 1);
+	}
+
+	http_receive->keep_alive = http_receive_keep_alive_allowed (http_receive);
+
+}
+
+// the request was received completely and it was not rejected: its handler answers it,
+// or cerver when no route matched it
+bool http_receive_was_handled (const HttpReceive *http_receive) {
+
+	return (http_receive->receive_status == HTTP_RECEIVE_STATUS_COMPLETED)
+		|| (http_receive->receive_status == HTTP_RECEIVE_STATUS_UNHANDLED);
+
+}
+
+// the handler of the request closed its connection, or connection_end () asked for its end:
+// the requests behind it are not handled
+static bool http_receive_is_ending (const HttpReceive *http_receive) {
+
+	const CerverReceive *cr = http_receive->cr;
+
+	return (cr->socket && (cr->socket->sock_fd < 0))
+		|| (cr->connection && __atomic_load_n (&cr->connection->shut_down, __ATOMIC_ACQUIRE));
+
+}
+
+bool http_receive_keeps_connection (HttpReceive *http_receive) {
+
+	if (http_receive->keep_alive) {
+		http_receive->keep_alive = http_receive->responded && http_receive->framed
+			&& !http_receive->response_failed
+			&& http_receive_was_handled (http_receive)
+			&& !http_receive->upgraded
+			&& (http_receive->client_state == HTTP_CLIENT_STATE_CONNECTED)
+			&& !http_receive_is_ending (http_receive)
+			&& !cerver_is_stopping (http_receive->cr->cerver);
+	}
+
+	return http_receive->keep_alive;
+
+}
+
+void http_receive_message_complete (HttpReceive *http_receive) {
+
+	http_receive->receive_status = HTTP_RECEIVE_STATUS_COMPLETED;
+	http_receive->stage = HTTP_STAGE_HANDLER;
+
+	http_receive_keep_alive_decide (http_receive);
+
+	http_receive_dispatch (http_receive);
+
+}
+
+// the endpoint and its authentication were resolved in on_headers_complete,
+// now that the body is complete the request is handled
+// the request of an event loop is not handled in the parser: its loop answers it or gives it to the pool
+static int http_receive_handle_message_completed (llhttp_t *parser) {
+
+	HttpReceive *http_receive = (HttpReceive *) parser->data;
+
+	// the trailers of a chunked body are all there
+	if (!http_receive->trailers_dropped && http_headers_get (&http_receive->trailers, 0)) {
+		http_receive->request->trailers = &http_receive->trailers;
+	}
+
+	// the handler of the request already runs, it read its body by pieces to this end
+	if (http_receive->source.dispatched) {
+		http_receive->source.ended = true;
+
+		return HPE_PAUSED;
+	}
+
+	if (http_receive_parts_end (http_receive)) return HTTP_RECEIVE_PARSER_STOP;
+
+	http_receive->receive_status = HTTP_RECEIVE_STATUS_COMPLETED;
+	http_receive->stage = HTTP_STAGE_HANDLER;
+
+	// the parser knows it for sure now that the message is complete
+	http_receive->message.keep_alive = llhttp_should_keep_alive (parser) ? true : false;
+
+	http_receive_keep_alive_decide (http_receive);
+
+	if (http_receive->connection) http_receive->pause = HTTP_RECEIVE_PAUSE_MESSAGE;
+	else http_receive_dispatch (http_receive);
+
+	// one request is handled at a time: the parser pauses here, and the owner of the connection
+	// starts the next request (a pipelined one in the same buffer) once this one was answered
+	// (a callback can not call llhttp_pause (), it returns HPE_PAUSED)
+	return HPE_PAUSED;
+
+}
 
 // the time left of the deadline, that is a shorter one from the moment that the drain of the cerver expires
 static int http_receive_drain_remaining (const Cerver *cerver, struct timespec *deadline) {
 
+	const int timeout = (int) http_receive_drain_timeout (cerver);
+
 	int remaining = socket_deadline_remaining (deadline);
-	if (
-		(remaining > HTTP_RECEIVE_DRAIN_EXPIRED_MILLISECONDS)
-		&& cerver && __atomic_load_n (&cerver->drain_expired, __ATOMIC_ACQUIRE)
-	) {
-		socket_deadline_create_milliseconds (deadline, HTTP_RECEIVE_DRAIN_EXPIRED_MILLISECONDS);
-		remaining = HTTP_RECEIVE_DRAIN_EXPIRED_MILLISECONDS;
+	if (remaining > timeout) {
+		socket_deadline_create_milliseconds (deadline, (u32) timeout);
+		remaining = timeout;
 	}
 
 	return remaining;
@@ -2203,12 +3121,14 @@ static bool http_receive_drain_wait (const Cerver *cerver, const int sock_fd, st
 	int ready = 0;
 	int remaining = http_receive_drain_remaining (cerver, deadline);
 	while (!ready && (remaining > 0)) {
-		ready = poll (&descriptor, 1, (remaining < HTTP_RECEIVE_DRAIN_LOOK) ? remaining : HTTP_RECEIVE_DRAIN_LOOK);
+		ready = poll (
+			&descriptor, 1, (remaining < HTTP_RECEIVE_DRAIN_LOOK) ? remaining : HTTP_RECEIVE_DRAIN_LOOK
+		);
 
 		remaining = http_receive_drain_remaining (cerver, deadline);
 	}
 
-	return (ready > 0);
+	return ready > 0;
 
 }
 
@@ -2251,7 +3171,7 @@ u8 http_receive_drain_available (const int sock_fd) {
 
 // a connect () to no address resets a TCP connection without a FIN before it, that would be the end of the response;
 // its socket stays open, so the connection is closed like any other one
-// returns 0 on success, 1 on error
+// returns 0 on success, 1 when the socket can not do it (one with the TLS of the kernel)
 u8 http_receive_connection_reset (const int sock_fd) {
 
 	struct sockaddr address = CERVER_ZERO_INITIALIZER;
@@ -2261,12 +3181,34 @@ u8 http_receive_connection_reset (const int sock_fd) {
 
 }
 
+void http_receive_connection_cut (Socket *socket) {
+
+	if (http_receive_connection_reset (socket->sock_fd)) {
+		// the close of the socket is a reset, after the end of what was sent
+		const struct linger linger = { 1, 0 };
+		(void) setsockopt (socket->sock_fd, SOL_SOCKET, SO_LINGER, &linger, sizeof (struct linger));
+
+		if (socket->tls) tls_connection_cut (socket->tls);
+	}
+
+}
+
+#define HTTP_RECEIVE_MILLISECONDS_PER_SECOND			1000
+
+// a cerver in the last second of its drain does not wait for a client that does not close as long as it always does
+u32 http_receive_drain_timeout (const Cerver *cerver) {
+
+	return __atomic_load_n (&cerver->drain_expired, __ATOMIC_ACQUIRE) ?
+		HTTP_RECEIVE_DRAIN_EXPIRED_MILLISECONDS :
+		(u32) HTTP_RECEIVE_DRAIN_TIMEOUT * HTTP_RECEIVE_MILLISECONDS_PER_SECOND;
+
+}
+
 // closes the connection after its response was sent
 // the data that the client already sent is read first,
 // because a close () with unread data answers with a RST that can destroy the response
-// a rejected request waits for the rest of its body, up to HTTP_RECEIVE_DRAIN_TIMEOUT in total,
-// that is shorter in the last second of the drain of its cerver
-static void http_receive_close (
+// a rejected request waits for the rest of its body, up to HTTP_RECEIVE_DRAIN_TIMEOUT in total
+void http_receive_close (
 	HttpReceive *http_receive, const bool rejected
 ) {
 
@@ -2277,16 +3219,17 @@ static void http_receive_close (
 	const int sock_fd = connection->socket->sock_fd;
 
 	if (http_receive->reset_connection && (sock_fd > -1)) {
-		(void) http_receive_connection_reset (sock_fd);
+		http_receive_connection_cut (connection->socket);
 
 		connection_close (connection);
 	}
 
-	else if (!http_receive->keep_alive && (sock_fd > -1)) {
-		(void) shutdown (sock_fd, SHUT_WR);
+	// the connection of a stream of HTTP/2 has the ones of other requests: only its stream ends
+	else if (!http_receive->http2 && !http_receive->keep_alive && (sock_fd > -1)) {
+		socket_end_writes (connection->socket);
 
 		struct timespec deadline;
-		socket_deadline_create (&deadline, HTTP_RECEIVE_DRAIN_TIMEOUT);
+		socket_deadline_create_milliseconds (&deadline, http_receive_drain_timeout (http_receive->cr->cerver));
 
 		http_receive_drain (
 			http_receive->cr->cerver, sock_fd, (rejected && !http_receive->close_without_wait) ? &deadline : NULL
@@ -2297,32 +3240,41 @@ static void http_receive_close (
 
 }
 
-// a request that http_parser could not parse is answered with 400,
+// a request that the parser could not parse is answered with 400,
 // unless a callback already answered it (a limit, a failed authentication, ...)
 // or it stopped the parser because the client is gone
-static void http_receive_handle_parser_error (
-	HttpReceive *http_receive,
+void http_receive_parser_failed (
+	HttpReceive *http_receive, const llhttp_errno_t parser_errno,
 	const size_t n_parsed, const ssize_t received
 ) {
 
 	if (!http_receive->responded && (http_receive->receive_status != HTTP_RECEIVE_STATUS_CLOSED)) {
-		const enum http_errno parser_errno = HTTP_PARSER_ERRNO (http_receive->parser);
+		const char *reason = llhttp_get_error_reason (http_receive_parser_read (http_receive));
 
 		cerver_log_with_date (
 			LOG_TYPE_ERROR, LOG_TYPE_HTTP,
-			"http_receive_handle () - http_parser_execute () failed - n parsed %zu / received %zd"
+			"http_receive_handle () - llhttp_execute () failed - n parsed %zu / received %zd"
 			" - fd %d - %s: %s - status %s",
 			n_parsed, received,
 			http_receive->cr->connection->socket->sock_fd,
-			http_errno_name (parser_errno),
-			http_errno_description (parser_errno),
-			http_receive_status_str (http_receive->receive_status)
+			llhttp_errno_name (parser_errno),
+			reason ? reason : http_receive_parser_no_reason,
+			http_receive_status_to_string (http_receive->receive_status)
 		);
 
 		(void) http_receive_reject (
 			http_receive, bad_request_error, HTTP_RECEIVE_STATUS_PARSER_ERROR
 		);
 	}
+
+}
+
+static void http_receive_handle_parser_error (
+	HttpReceive *http_receive, const llhttp_errno_t parser_errno,
+	const size_t n_parsed, const ssize_t received
+) {
+
+	http_receive_parser_failed (http_receive, parser_errno, n_parsed, received);
 
 	http_receive_close (http_receive, true);
 
@@ -2337,8 +3289,8 @@ bool http_receive_is_receiving_headers (const HttpReceive *http_receive) {
 }
 
 // a request that did not arrive in time is answered with 408
-// if the client did not send anything, the connection is only closed
-void http_receive_handle_timeout (
+// if the client did not send anything, only its status changes
+void http_receive_timed_out (
 	HttpReceive *http_receive, const bool received
 ) {
 
@@ -2355,7 +3307,110 @@ void http_receive_handle_timeout (
 		http_receive->receive_status = HTTP_RECEIVE_STATUS_TIMEOUT;
 	}
 
+}
+
+// a request that did not arrive in time is answered with 408
+// if the client did not send anything, the connection is only closed
+void http_receive_handle_timeout (
+	HttpReceive *http_receive, const bool received
+) {
+
+	http_receive_timed_out (http_receive, received);
+
 	http_receive_close (http_receive, false);
+
+}
+
+// the bytes of the buffer that the parser consumed,
+// after an error or a pause llhttp tells where it stopped
+static size_t http_receive_parsed_bytes (
+	const HttpReceive *http_receive, const llhttp_errno_t parser_errno,
+	const char *buffer, const size_t length
+) {
+
+	size_t parsed = length;
+
+	const char *position = llhttp_get_error_pos (http_receive_parser_read (http_receive));
+	if (
+		(parser_errno != HPE_OK) && position
+		&& (position >= buffer) && (position <= (buffer + length))
+	) {
+		parsed = (size_t) (position - buffer);
+	}
+
+	return parsed;
+
+}
+
+llhttp_errno_t http_receive_execute (
+	HttpReceive *http_receive,
+	const char *buffer, const size_t length, size_t *n_parsed
+) {
+
+	// the first bytes start the request line
+	if (http_receive->stage == HTTP_STAGE_QUEUED) {
+		http_receive->stage = HTTP_STAGE_REQUEST_LINE;
+	}
+
+	http_receive_log_enter (http_receive);
+	const llhttp_errno_t parser_errno = llhttp_execute (
+		http_receive_parser (http_receive), buffer, length
+	);
+	cerver_log_context_leave ();
+
+	*n_parsed = http_receive_parsed_bytes (http_receive, parser_errno, buffer, length);
+
+	return parser_errno;
+
+}
+
+void http_receive_resume (HttpReceive *http_receive) {
+
+	http_receive->pause = HTTP_RECEIVE_PAUSE_NONE;
+
+	llhttp_resume (http_receive_parser (http_receive));
+
+}
+
+void http_receive_dispatch_streamed (
+	HttpReceive *http_receive, const size_t length, const size_t position
+) {
+
+	HttpReceiveSource *source = &http_receive->source;
+
+	source->length = length;
+	source->position = position;
+	source->dispatched = true;
+
+	http_receive->pause = HTTP_RECEIVE_PAUSE_NONE;
+
+	// what the client asked for its connection is known with the headers
+	http_receive_message_complete (http_receive);
+
+	http_receive->unparsed = source->length - source->position;
+
+	// a body that its handler did not read to its end leaves bytes that are not a request, whatever the handler
+	// answered with (a response that it compiled, a 304): the connection is closed, after reading for a while
+	// what its client is still sending
+	if (!source->ended) http_receive->keep_alive = false;
+
+}
+
+// the request of a handler that reads its body by pieces is handled with its headers: the handler parses the
+// body from the buffer of the connection, where it also receives what is still to come, and when it is done the
+// bytes that are left in the buffer are the ones of the next request
+static void http_receive_handle_streamed (
+	HttpReceive *http_receive, const size_t length, char *packet_buffer, const size_t n_parsed
+) {
+
+	const HttpReceiveSource *source = &http_receive->source;
+
+	// the bytes that were handled can start after the ones of a request before this one
+	const size_t offset = (size_t) (packet_buffer - source->buffer);
+
+	http_receive_dispatch_streamed (http_receive, offset + length, offset + n_parsed);
+
+	if (!http_receive_keeps_connection (http_receive)) http_receive_close (http_receive, !source->ended);
 
 }
 
@@ -2364,26 +3419,36 @@ void http_receive_handle (
 	ssize_t rc, char *packet_buffer
 ) {
 
-	// the first bytes start the request line
-	if (http_receive->stage == HTTP_STAGE_QUEUED) {
-		http_receive->stage = HTTP_STAGE_REQUEST_LINE;
-	}
-
-	const size_t n_parsed = http_parser_execute (
-		http_receive->parser, &http_receive->settings, packet_buffer, (size_t) rc
+	size_t n_parsed = 0;
+	const llhttp_errno_t parser_errno = http_receive_execute (
+		http_receive, packet_buffer, (size_t) rc, &n_parsed
 	);
 
-	switch (HTTP_PARSER_ERRNO (http_receive->parser)) {
+	switch (parser_errno) {
 		// all the data was parsed, the request is not complete yet
 		case HPE_OK: break;
 
-		// the request was completed and handled
+		// the request was completed and handled,
+		// the bytes after it (a pipelined request) were not parsed
 		case HPE_PAUSED:
-			http_receive_close (http_receive, false);
+		case HPE_PAUSED_UPGRADE:
+			// the parser stopped after the headers of a request whose handler reads its body by pieces
+			if (http_receive->body_streaming && (http_receive->pause == HTTP_RECEIVE_PAUSE_HEADERS)) {
+				http_receive_handle_streamed (http_receive, (size_t) rc, packet_buffer, n_parsed);
+				break;
+			}
+
+			http_receive->unparsed = (size_t) rc - n_parsed;
+
+			// the connection belongs to its WebSocket now, with the bytes that followed the request
+			if (http_receive->upgraded) http_receive_web_socket_pending (http_receive, packet_buffer + n_parsed);
+
+			// a connection that is kept stays open: its owner starts its next request with those bytes
+			else if (!http_receive_keeps_connection (http_receive)) http_receive_close (http_receive, false);
 			break;
 
 		default:
-			http_receive_handle_parser_error (http_receive, n_parsed, rc);
+			http_receive_handle_parser_error (http_receive, parser_errno, n_parsed, rc);
 			break;
 	}
 

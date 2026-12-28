@@ -1,0 +1,1 @@
+wss://host?room=1

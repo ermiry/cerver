@@ -7,7 +7,7 @@
 
 #include <sys/stat.h>
 
-#include "cerver/http/headers/header.h"
+#include "cerver/http/headers/fields.h"
 #include "cerver/http/requests/request.h"
 #include "cerver/http/responses/conditional.h"
 #include "cerver/http/responses/date.h"

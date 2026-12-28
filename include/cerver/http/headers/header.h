@@ -1,12 +1,11 @@
 /**
  * @file cerver/http/headers/header.h
- * @brief A header with its value in a fixed buffer, like the one of a part of a multipart body.
+ * @brief A header with its value in a fixed buffer, like the headers of a part of a multipart body.
  */
 
 #ifndef _CERVER_HTTP_HEADERS_HEADER_H_
 #define _CERVER_HTTP_HEADERS_HEADER_H_
 
-#include <stdarg.h>
 #include <stdbool.h>
 #include <stddef.h>
 
@@ -36,7 +35,12 @@ extern "C" {
  * @note cerver does not use it.
  */
 #define HTTP_HEADER_TEMP_SIZE			128
-
+/**
+ * @brief The size of an actual header.
+ *
+ * @note cerver does not use it.
+ */
+#define HTTP_HEADER_ACTUAL_SIZE			128
 /**
  * @brief A header with its value in a fixed buffer.
  */
@@ -66,8 +70,8 @@ CERVER_PRIVATE void http_header_reset (HttpHeader *header);
  * @param[out] header the header, it must not be NULL
  * @param[in] format the printf () format of the value
  * @param[in] ... the arguments of the format
- * @note A value that does not fit is truncated and its length is the one that was kept. For the internal methods
- * of cerver.
+ * @note A value that does not fit is truncated and its length is the one that was kept; a format that fails leaves
+ * it empty. For the internal methods of cerver.
  */
 CERVER_PRIVATE void http_header_set (
 	HttpHeader *header, const char *format, ...

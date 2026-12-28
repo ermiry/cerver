@@ -15,14 +15,13 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-#include <openssl/crypto.h>
-#include <openssl/sha.h>
-
 #include "cerver/types/string.h"
 #include "cerver/types/types.h"
 
 #include "cerver/collections/arena.h"
 #include "cerver/collections/pool.h"
+
+#include "cerver/version.h"
 
 #include "cerver/connection/connection.h"
 #include "cerver/files/files.h"
@@ -30,6 +29,9 @@
 #include "cerver/handler/handler.h"
 #include "cerver/network/network.h"
 #include "cerver/packets/packets.h"
+#include "cerver/system/timer.h"
+
+#include "cerver/crypto/memory.h"
 
 #include "cerver/http/core/custom.h"
 #include "cerver/http/core/http.h"
@@ -37,12 +39,13 @@
 #include "cerver/http/core/limiter.h"
 #include "cerver/http/core/recycle.h"
 #include "cerver/http/core/stats.h"
-#include "cerver/http/headers/header.h"
+#include "cerver/http/headers/fields.h"
 #include "cerver/http/json/json.h"
 #include "cerver/http/jwt/alg.h"
 #include "cerver/http/jwt/jwt.h"
 #include "cerver/http/jwt/key.h"
-#include "cerver/http/parser/http_parser.h"
+#include "cerver/http/parser/api.h"
+#include "cerver/http/parser/helpers.h"
 #include "cerver/http/requests/method.h"
 #include "cerver/http/requests/multipart.h"
 #include "cerver/http/requests/request.h"
@@ -53,6 +56,11 @@
 #include "cerver/http/routes/route.h"
 #include "cerver/http/security/auth.h"
 #include "cerver/http/security/proxy.h"
+#include "cerver/http/websockets/deflate.h"
+#include "cerver/http/websockets/handshake.h"
+#include "cerver/http/websockets/internal.h"
+#include "cerver/http/websockets/registry.h"
+#include "cerver/http/websockets/websocket.h"
 
 #include "cerver/threads/worker.h"
 
@@ -112,7 +120,7 @@ void http_cerver_routes_stats_print (const HttpCerver *http_cerver) {
 }
 
 static void http_cerver_route_handler_stats_print (
-	const RequestMethod method, const HttpRouteStats *route_stats
+	const HttpRequestMethod method, const HttpRouteStats *route_stats
 ) {
 
 	HttpRouteStats snapshot;
@@ -122,7 +130,7 @@ static void http_cerver_route_handler_stats_print (
 
 	cerver_log_msg (
 		"\t\t%s\t%zu",
-		http_request_method_str (method),
+		http_request_method_to_string (method),
 		stats->n_requests
 	);
 
@@ -164,7 +172,7 @@ static void http_cerver_route_file_stats_print (
 }
 
 static void http_cerver_child_route_handler_stats_print (
-	const RequestMethod method, const HttpRouteStats *route_stats
+	const HttpRequestMethod method, const HttpRouteStats *route_stats
 ) {
 
 	HttpRouteStats snapshot;
@@ -174,7 +182,7 @@ static void http_cerver_child_route_handler_stats_print (
 
 	cerver_log_msg (
 		"\t\t\t%s\t%zu",
-		http_request_method_str (method),
+		http_request_method_to_string (method),
 		stats->n_requests
 	);
 
@@ -219,7 +227,7 @@ static void http_cerver_route_children_stats_print (
 
 	cerver_log_msg ("\t\t%zu children:", route->children->size);
 
-	RequestMethod method = (RequestMethod) REQUEST_METHOD_UNDEFINED;
+	HttpRequestMethod method = (HttpRequestMethod) REQUEST_METHOD_UNDEFINED;
 
 	HttpRoute *child = NULL;
 	for (ListElement *le = dlist_start (route->children); le; le = le->next) {
@@ -229,7 +237,7 @@ static void http_cerver_route_children_stats_print (
 
 		for (unsigned int i = 0; i < HTTP_HANDLERS_COUNT; i++) {
 			if (child->handlers[i]) {
-				method = (RequestMethod) i;
+				method = (HttpRequestMethod) i;
 				http_cerver_child_route_handler_stats_print (
 					method, child->stats[i]
 				);
@@ -254,10 +262,10 @@ void http_cerver_route_stats_print (const HttpRoute *route) {
 	if (route) {
 		cerver_log_msg ("\t%s:", route->route->str);
 
-		RequestMethod method = (RequestMethod) REQUEST_METHOD_UNDEFINED;
+		HttpRequestMethod method = (HttpRequestMethod) REQUEST_METHOD_UNDEFINED;
 		for (unsigned int i = 0; i < HTTP_HANDLERS_COUNT; i++) {
 			if (route->handlers[i]) {
-				method = (RequestMethod) i;
+				method = (HttpRequestMethod) i;
 				http_cerver_route_handler_stats_print (
 					method, route->stats[i]
 				);
@@ -304,7 +312,7 @@ static void http_cerver_gone_stats_print (const HttpCerver *http_cerver) {
 			if (aborted) {
 				cerver_log_msg (
 					"Aborted requests (%s, %s): %zu",
-					http_stage_string ((HttpStage) stage), http_abort_reason_string ((HttpAbortReason) reason),
+					http_stage_to_string ((HttpStage) stage), http_abort_reason_to_string ((HttpAbortReason) reason),
 					aborted
 				);
 			}
@@ -312,7 +320,7 @@ static void http_cerver_gone_stats_print (const HttpCerver *http_cerver) {
 
 		const size_t vanished = CERVER_STATS_GET (http_cerver->n_vanished_requests[stage]);
 		if (vanished) {
-			cerver_log_msg ("Vanished requests (%s): %zu", http_stage_string ((HttpStage) stage), vanished);
+			cerver_log_msg ("Vanished requests (%s): %zu", http_stage_to_string ((HttpStage) stage), vanished);
 		}
 	}
 

@@ -1,5 +1,7 @@
 .git
 .vscode
+autobahn-certificates
+autobahn-reports
 benchmarks/bin
 benchmarks/objs
 bin
@@ -9,8 +11,12 @@ docs
 examples/bin
 examples/objs
 fuzz-artifacts
+http2-certificates
+http2-reports
+nginx-tls-certificates
 objs
 repeat-artifacts
 test/bin
 test/objs
+testssl-reports
 uploads

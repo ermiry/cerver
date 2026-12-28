@@ -2,6 +2,8 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include <malloc.h>
+
 #include <cerver/collections/dlist.h>
 
 #include <cerver/core/cerver.h>
@@ -35,6 +37,9 @@
 #define TEST_TREE_FUZZ_URLS					(1 << 14)
 #define TEST_TREE_FUZZ_SEGMENTS				4
 #define TEST_TREE_FUZZ_SEED					0x5eed
+
+// malloc () fills what it gives with the complement of this byte (M_PERTURB), never with zeros
+#define TEST_TREE_PERTURB_BYTE				0x5a
 
 static const char *test_tree_fuzz_alphabet[] = { "a", "b", "users", "items", "1", "me" };
 static const size_t test_tree_fuzz_alphabet_size = 6;
@@ -123,7 +128,7 @@ static HttpCerver *test_tree_cerver (void) {
 
 // returns the endpoint of the method in the node that matched the path, NULL if none
 static const HttpEndpoint *test_tree_match (
-	const HttpCerver *http_cerver, const RequestMethod method, const char *path,
+	const HttpCerver *http_cerver, const HttpRequestMethod method, const char *path,
 	HttpRequestParam *params, unsigned int *n_params
 ) {
 
@@ -148,7 +153,7 @@ static bool test_tree_param_is (
 }
 
 static void test_tree_expect_path (
-	const HttpCerver *http_cerver, const RequestMethod method,
+	const HttpCerver *http_cerver, const HttpRequestMethod method,
 	const char *url, const char *expected_path
 ) {
 
@@ -495,7 +500,7 @@ static void test_tree_registration_errors (void) {
 	HttpGroup *api = http_cerver_group_create (http_cerver, "api");
 	test_check_null_ptr (http_group_get (api, "a//b", test_tree_handler));
 	test_check_null_ptr (http_group_get (api, "users", NULL));
-	test_check_null_ptr (http_group_route_add (api, (RequestMethod) REQUEST_METHOD_UNDEFINED, "users", test_tree_handler));
+	test_check_null_ptr (http_group_route_add (api, (HttpRequestMethod) REQUEST_METHOD_UNDEFINED, "users", test_tree_handler));
 	test_check_null_ptr (http_cerver_group_create (http_cerver, "bad//group"));
 	test_check_unsigned_eq (http_cerver_routes_errors_count (http_cerver), 4, NULL);
 
@@ -585,6 +590,37 @@ static void test_tree_inheritance (void) {
 
 	test_check_true (http_tree_match (http_cerver->tree, "/api/public/upload", strlen ("/api/public/upload"), params, &match));
 	test_check_str_eq (match.node->allow, "POST, OPTIONS", NULL);
+
+	http_cerver_delete (http_cerver);
+
+}
+
+// an endpoint and a group start with every setting in its default, also over memory that malloc () did not clear:
+// the client certificate was left out of the init and an endpoint of a WebSocket answered 403 at random
+static void test_tree_settings_defaults (void) {
+
+	(void) mallopt (M_PERTURB, TEST_TREE_PERTURB_BYTE);
+
+	HttpCerver *http_cerver = test_tree_cerver ();
+
+	HttpGroup *open = http_cerver_group_create (http_cerver, "open");
+
+	HttpGroup *secure = http_cerver_group_create (http_cerver, "secure");
+	http_group_set_client_certificate (secure, HTTP_CLIENT_CERTIFICATE_REQUIRED);
+
+	HttpEndpoint *plain = http_group_get (open, "plain", test_tree_handler);
+	HttpEndpoint *inherited = http_group_get (secure, "inherited", test_tree_handler);
+
+	(void) mallopt (M_PERTURB, 0);
+
+	test_check_unsigned_eq (open->settings.client_certificate, HTTP_CLIENT_CERTIFICATE_NONE, NULL);
+	test_check_unsigned_eq (plain->settings.client_certificate, HTTP_CLIENT_CERTIFICATE_NONE, NULL);
+	test_check_unsigned_eq (secure->settings.client_certificate, HTTP_CLIENT_CERTIFICATE_REQUIRED, NULL);
+
+	test_check_unsigned_eq (http_cerver_routes_compile (http_cerver), 0, NULL);
+
+	test_check_unsigned_eq (plain->resolved.client_certificate, HTTP_CLIENT_CERTIFICATE_NONE, NULL);
+	test_check_unsigned_eq (inherited->resolved.client_certificate, HTTP_CLIENT_CERTIFICATE_REQUIRED, NULL);
 
 	http_cerver_delete (http_cerver);
 
@@ -766,7 +802,7 @@ static void test_tree_group_root (void) {
 }
 
 static void test_tree_expect_auth (
-	const HttpCerver *http_cerver, const RequestMethod method,
+	const HttpCerver *http_cerver, const HttpRequestMethod method,
 	const char *url, const HttpRouteAuthType auth_type
 ) {
 
@@ -894,6 +930,7 @@ static void test_tree_json (void) {
 	http_group_set_authentication_handler (api, test_tree_authentication);
 	http_group_set_etag (api, true);
 	http_group_set_compression (api, true);
+	http_group_set_priority (api, 5, true);
 	test_check_ptr (http_group_root_add (api, REQUEST_METHOD_GET, test_tree_handler));
 
 	HttpEndpoint *upload = http_group_post (api, "upload", test_tree_handler);
@@ -902,6 +939,10 @@ static void test_tree_json (void) {
 	http_endpoint_set_compression (upload, false);
 	http_endpoint_set_cors (upload, true);
 	http_endpoint_set_etag (upload, false);
+	http_endpoint_set_priority (upload, 1, false);
+
+	// an urgency out of its range is not set
+	http_endpoint_set_priority (upload, HTTP2_PRIORITY_URGENCIES, true);
 
 	HttpEndpoint *internal = http_group_post (api, "internal", test_tree_handler);
 	test_check_ptr (internal);
@@ -932,6 +973,7 @@ static void test_tree_json (void) {
 	test_check (json_is_true (json_object_get (root, "etag")), NULL);
 	test_check (json_is_true (json_object_get (root, "compression")), NULL);
 	test_check (json_is_false (json_object_get (root, "cors")), NULL);
+	test_check_str_eq (json_string_value (json_object_get (root, "priority")), "u=5, i", NULL);
 
 	const json_t *upload_json = test_tree_json_endpoint (endpoints, "POST", "/api/service/upload");
 	test_check_ptr (upload_json);
@@ -939,6 +981,7 @@ static void test_tree_json (void) {
 	test_check (json_is_false (json_object_get (upload_json, "etag")), NULL);
 	test_check (json_is_false (json_object_get (upload_json, "compression")), NULL);
 	test_check (json_is_true (json_object_get (upload_json, "cors")), NULL);
+	test_check_str_eq (json_string_value (json_object_get (upload_json, "priority")), "u=1, i=?0", NULL);
 
 	const json_t *internal_json = test_tree_json_endpoint (endpoints, "POST", "/api/service/internal");
 	test_check_ptr (internal_json);
@@ -947,6 +990,7 @@ static void test_tree_json (void) {
 	const json_t *main_json = test_tree_json_endpoint (endpoints, "GET", "/api/main");
 	test_check_ptr (main_json);
 	test_check (json_is_true (json_object_get (main_json, "compatibility")), NULL);
+	test_check_null_ptr (json_object_get (main_json, "priority"));
 
 	json_decref (json);
 	http_cerver_routes_json_delete (json_string);
@@ -1340,6 +1384,7 @@ void http_tests_tree (void) {
 	test_tree_params_names ();
 	test_tree_registration_errors ();
 	test_tree_inheritance ();
+	test_tree_settings_defaults ();
 	test_tree_middlewares ();
 	test_tree_compatibility ();
 	test_tree_group_root ();

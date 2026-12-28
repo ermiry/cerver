@@ -113,6 +113,7 @@ Connection *connection_new (void) {
 		connection->delete_deferred = false;
 		connection->leaving = false;
 		connection->shut_down = false;
+		connection->tls_required = false;
 		connection->received = false;
 
 		connection->auth_tries = CONNECTION_DEFAULT_MAX_AUTH_TRIES;

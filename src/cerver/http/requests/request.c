@@ -7,8 +7,6 @@
 
 #include <strings.h>
 
-#include <openssl/rand.h>
-
 #include "cerver/types/string.h"
 #include "cerver/types/types.h"
 
@@ -16,59 +14,37 @@
 
 #include "cerver/config.h"
 
+#include "cerver/crypto/random.h"
+
 #include "cerver/http/core/custom.h"
 #include "cerver/http/core/http.h"
 #include "cerver/http/core/internal.h"
 #include "cerver/http/core/pairs.h"
 #include "cerver/http/core/recycle.h"
 #include "cerver/http/core/utils.h"
-#include "cerver/http/headers/header.h"
+#include "cerver/http/headers/fields.h"
 #include "cerver/http/requests/content.h"
 #include "cerver/http/requests/request.h"
 #include "cerver/http/requests/url.h"
 
 #include "cerver/utils/utils.h"
 
+// only this file sets and releases the lists of the pairs, whose fields are deprecated
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+
 static const char http_request_bytes_range[] = { "bytes=" };
 static const size_t http_request_bytes_range_len = 6;
 
 static const char http_request_bytes_range_separator = '-';
-static const int http_request_bytes_range_base = 10;
 
-static const char *const request_method_undefined = { "Undefined" };
+// the scheme of a request that does not say its own: the one of its connection
+static const char http_request_scheme_plain[] = { "http" };
+static const char http_request_scheme_secure[] = { "https" };
+static const int http_request_bytes_range_base = 10;
 
 void http_request_multi_part_discard_files (
 	const HttpRequest *http_request
 );
-
-const char *http_request_method_str (
-	const RequestMethod request_method
-) {
-
-	switch (request_method) {
-		#define XX(num, name, string) case REQUEST_METHOD_##name: return #string;
-		REQUEST_METHOD_MAP(XX)
-		#undef XX
-	}
-
-	return request_method_undefined;
-
-}
-
-// returns true if the method is one of REQUEST_METHOD_MAP
-bool http_request_method_is_valid (
-	const RequestMethod request_method
-) {
-
-	switch (request_method) {
-		#define XX(num, name, string) case REQUEST_METHOD_##name: return true;
-		REQUEST_METHOD_MAP(XX)
-		#undef XX
-	}
-
-	return false;
-
-}
 
 static void http_request_init (HttpRequest *http_request);
 
@@ -96,10 +72,20 @@ HttpRequest *http_request_new_arena (Arena *arena) {
 
 }
 
+const struct TlsCertificate *http_request_get_client_certificate (
+	const HttpRequest *http_request
+) {
+
+	return http_request ? http_request->tls.client_certificate : NULL;
+
+}
+
 static void http_request_init (HttpRequest *http_request) {
 
 	if (http_request) {
-		http_request->method = (RequestMethod) REQUEST_METHOD_UNDEFINED;
+		http_request->method = (HttpRequestMethod) REQUEST_METHOD_UNDEFINED;
+
+		(void) memset (&http_request->tls, 0, sizeof (HttpRequestTls));
 
 		http_request->url = NULL;
 		http_request->query = NULL;
@@ -144,8 +130,19 @@ static void http_request_init (HttpRequest *http_request) {
 		http_request->id[0] = '\0';
 		http_request->client_ip[0] = '\0';
 
+		http_request->version = HTTP_PROTOCOL_VERSION_NONE;
+		http_request->scheme = NULL;
+		http_request->trailers = NULL;
+		http_request->receive = NULL;
+
 		http_request->arena = NULL;
 		http_request->own_arena = NULL;
+
+		http_request->query_pairs = NULL;
+		http_request->n_query_pairs = 0;
+
+		http_request->body_pairs = NULL;
+		http_request->n_body_pairs = 0;
 
 		http_request->trace_id[0] = '\0';
 	}
@@ -252,7 +249,7 @@ void http_request_destroy (HttpRequest *http_request) {
 
 }
 
-RequestMethod http_request_get_method (
+HttpRequestMethod http_request_get_method (
 	const HttpRequest *http_request
 ) {
 
@@ -273,6 +270,65 @@ const char *http_request_get_client_ip (
 ) {
 
 	return http_request->client_ip;
+
+}
+
+HttpProtocolVersion http_request_get_protocol_version (
+	const HttpRequest *http_request
+) {
+
+	return http_request ? http_request->version : HTTP_PROTOCOL_VERSION_NONE;
+
+}
+
+const char *http_request_get_scheme (
+	const HttpRequest *http_request
+) {
+
+	const char *scheme = http_request_scheme_plain;
+
+	if (http_request) {
+		if (http_request->scheme) scheme = http_request->scheme;
+
+		else if (http_request->tls.secure) scheme = http_request_scheme_secure;
+	}
+
+	return scheme;
+
+}
+
+unsigned int http_request_get_trailers_count (
+	const HttpRequest *http_request
+) {
+
+	unsigned int count = 0;
+
+	if (http_request && http_request->trailers) {
+		while (http_headers_get (http_request->trailers, count)) count += 1;
+	}
+
+	return count;
+
+}
+
+const char *http_request_get_trailer (
+	const HttpRequest *http_request, const char *name, size_t *length
+) {
+
+	const char *value = NULL;
+	size_t value_length = 0;
+
+	if (http_request && http_request->trailers && name) {
+		const HttpHeaderField *field = http_headers_find_with_name (
+			http_request->trailers, name, strlen (name), 0
+		);
+
+		if (field) value = http_headers_field_value (http_request->trailers, field, &value_length);
+	}
+
+	if (length) *length = value_length;
+
+	return value;
 
 }
 
@@ -346,7 +402,7 @@ u8 http_request_id_generate (char *id) {
 	u8 retval = 1;
 
 	unsigned char bytes[HTTP_REQUEST_ID_UUID_BYTES] = { 0 };
-	if (id && (RAND_bytes (bytes, HTTP_REQUEST_ID_UUID_BYTES) == 1)) {
+	if (id && cerver_crypto_random_bytes (bytes, HTTP_REQUEST_ID_UUID_BYTES)) {
 		bytes[HTTP_REQUEST_ID_UUID_VERSION_BYTE] = (unsigned char) (
 			(bytes[HTTP_REQUEST_ID_UUID_VERSION_BYTE] & HTTP_REQUEST_ID_UUID_VERSION_MASK)
 			| HTTP_REQUEST_ID_UUID_VERSION
@@ -504,9 +560,17 @@ const String *http_request_get_query (
 
 }
 
+// the list of the query params is created from its pairs the first time that it is asked for:
+// the getter takes a const request, the thread that handles the request is the only one that uses it
 const DoubleList *http_request_get_query_params (
 	const HttpRequest *http_request
 ) {
+
+	if (!http_request->query_params && http_request->n_query_pairs) {
+		((HttpRequest *) http_request)->query_params = http_query_pairs_list (
+			http_request->query_pairs, http_request->n_query_pairs
+		);
+	}
 
 	return http_request->query_params;
 
@@ -951,9 +1015,16 @@ void http_request_set_dirname (
 
 }
 
+// created from its pairs the first time that it is asked for, like the list of the query params
 const DoubleList *http_request_get_body_values (
 	const HttpRequest *http_request
 ) {
+
+	if (!http_request->body_values && http_request->n_body_pairs) {
+		((HttpRequest *) http_request)->body_values = http_query_pairs_list (
+			http_request->body_pairs, http_request->n_body_pairs
+		);
+	}
 
 	return http_request->body_values;
 
@@ -966,7 +1037,7 @@ void http_request_headers_print (const HttpRequest *http_request) {
 			if (http_request->headers[i]) {
 				cerver_log_msg (
 					"%s: %s",
-					http_header_string ((const http_header) i),
+					http_header_to_string ((const http_header) i),
 					http_request->headers[i]->str
 				);
 			}
@@ -978,11 +1049,11 @@ void http_request_headers_print (const HttpRequest *http_request) {
 void http_request_headers_print_full (const HttpRequest *http_request) {
 
 	if (http_request) {
-		static const char *const null = "NULL";
+		static const char *null = "NULL";
 		for (u8 i = 0; i < HTTP_HEADERS_MAX; i++) {
 			cerver_log_msg (
 				"%s: %s",
-				http_header_string ((const http_header) i),
+				http_header_to_string ((const http_header) i),
 				http_request->headers[i] ? http_request->headers[i]->str : null
 			);
 		}
@@ -994,18 +1065,18 @@ void http_request_query_params_print (
 	const HttpRequest *http_request
 ) {
 
-	if (http_request) key_value_pairs_print (http_request->query_params);
+	if (http_request) key_value_pairs_print (http_request_get_query_params (http_request));
 
 }
 
-// returns the matching query param value for the specified key
+// returns the matching query param value for the specified key, from the pairs in the arena of the request
 // returns NULL if no match or no query params
 const String *http_request_query_params_get_value (
 	const HttpRequest *http_request, const char *key
 ) {
 
 	return http_request ?
-		key_value_pairs_get_value (http_request->query_params, key) : NULL;
+		http_query_pairs_find (http_request->query_pairs, http_request->n_query_pairs, key) : NULL;
 
 }
 
@@ -1288,14 +1359,16 @@ void http_request_multi_parts_files_print (
 					if (mpart->moved_file) {
 						(void) printf (
 							"MOVED %s - %s -> %s\n",
-							http_multi_part_name_text (mpart), http_multi_part_get_filename (mpart), mpart->saved_filename
+							http_multi_part_name_text (mpart),
+							http_multi_part_get_filename (mpart), mpart->saved_filename
 						);
 					}
 
 					else {
 						(void) printf (
 							"%s - %s -> %s\n",
-							http_multi_part_name_text (mpart), http_multi_part_get_filename (mpart), mpart->saved_filename
+							http_multi_part_name_text (mpart),
+							http_multi_part_get_filename (mpart), mpart->saved_filename
 						);
 					}
 				}
@@ -1318,6 +1391,6 @@ const String *http_request_body_get_value (
 	const HttpRequest *http_request, const char *key
 ) {
 
-	return key_value_pairs_get_value (http_request->body_values, key);
+	return http_query_pairs_find (http_request->body_pairs, http_request->n_body_pairs, key);
 
 }

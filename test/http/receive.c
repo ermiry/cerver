@@ -9,7 +9,11 @@
 
 #include <dirent.h>
 #include <dlfcn.h>
+#include <netinet/in.h>
+#include <poll.h>
+#include <pthread.h>
 #include <sys/prctl.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -24,6 +28,11 @@
 #include <cerver/files/files.h>
 #include <cerver/handler/handler.h>
 
+#include "cerver/events/internal.h"
+
+#include "cerver/http/core/access.h"
+#include "cerver/http/core/connection.h"
+#include "cerver/http/core/internal.h"
 #include <cerver/http/core/admin.h>
 #include <cerver/http/core/handler.h>
 #include <cerver/http/core/http.h>
@@ -34,18 +43,25 @@
 #include <cerver/http/core/routes.h>
 #include <cerver/http/core/settings.h>
 #include <cerver/http/core/uploads.h>
-#include <cerver/http/headers/header.h>
+#include <cerver/http/headers/fields.h>
 #include <cerver/http/jwt/alg.h>
 #include <cerver/http/requests/multipart.h>
 #include <cerver/http/requests/request.h>
 #include <cerver/http/responses/response.h>
 #include <cerver/http/routes/route.h>
+#include <cerver/http/routes/tree.h>
 #include <cerver/http/security/auth.h>
+#include "cerver/http/websockets/internal.h"
+#include <cerver/http/websockets/registry.h>
+#include <cerver/http/websockets/websocket.h>
 #include <cerver/version.h>
 #include <cerver/threads/worker.h>
 
 #include "../test.h"
 #include "http.h"
+
+// it checks when the deprecated lists of the pairs are created
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
 
 // feeds http_receive_handle () with requests split between recv () calls
 // at every byte offset, one byte at a time and whole, through a socket pair,
@@ -67,6 +83,9 @@
 
 #define TEST_RECEIVE_RESPONSE_SIZE			(1 << 16)
 #define TEST_RECEIVE_VALUE_SIZE				(1 << 12)
+
+// the pairs of the query of the echo request, key and other
+#define TEST_RECEIVE_QUERY_PAIRS			2
 #define TEST_RECEIVE_FILES_SIZE				4
 #define TEST_RECEIVE_PATH_SIZE				(1 << 9)
 
@@ -104,11 +123,35 @@
 static Arena *receive_arena = NULL;
 static String *receive_buffers[TEST_RECEIVE_BUFFERS] = { NULL, NULL, NULL };
 
+// the receive that uses the arena and the buffers, it is not in the arena of its request
+static HttpReceive receive_storage;
+
+// when it is set, the requests are read from their socket by the connection of an event loop
+static EventLoop *receive_loop = NULL;
+static EventDispatcher receive_dispatcher;
+
+// a case that can not run in an event loop sets it
+static bool receive_loop_skip = false;
+
+// the steps that the loop takes at most to end a connection, and the milliseconds that each one waits
+#define TEST_RECEIVE_LOOP_STEPS				256
+#define TEST_RECEIVE_LOOP_WAIT				16
+
 static const char *public_file_content = { "<html>public</html>" };
 static const char *secret_file_content = { "secret-content" };
 static const char *private_file_content = { "private-report" };
 
 static const char *valid_authorization = { "Bearer test-token" };
+
+// the request that follows another one in the same buffer
+#define PIPELINED_SECOND_REQUEST			\
+	"POST /test/echo HTTP/1.1\r\n"			\
+	"Host: localhost:8080\r\n"				\
+	"Content-Length: 6\r\n"					\
+	"\r\n"									\
+	"second"
+
+static const char *pipelined_second_request = { PIPELINED_SECOND_REQUEST };
 
 static const char *catch_all_message = { "HTTP Cerver!" };
 static const char *continue_response = { "HTTP/1.1 100 Continue\r\n\r\n" };
@@ -158,6 +201,16 @@ typedef struct TestReceiveObserved {
 	char body_value[TEST_RECEIVE_VALUE_SIZE];
 	char body_other[TEST_RECEIVE_VALUE_SIZE];
 
+	// the pairs live in the arena of the request (2.1b-19): its lists only exist once they are asked for,
+	// and a value read without them is the same one
+	bool query_list_before;
+	bool query_list_after;
+	bool body_list_before;
+	bool body_list_after;
+	char query_key_found[TEST_RECEIVE_VALUE_SIZE];
+	bool query_key_in_arena;
+	char body_value_listed[TEST_RECEIVE_VALUE_SIZE];
+
 	char param[TEST_RECEIVE_VALUE_SIZE];
 
 	unsigned int n_parts;
@@ -185,6 +238,17 @@ static TestReceiveObserved observed;
 typedef struct TestReceiveResult {
 
 	HttpReceiveStatus status;
+
+	// what the parser found when the request was completed
+	bool keep_alive_requested;
+	size_t unparsed;
+
+	// the client can find the end of the response without the close of the connection
+	bool framed;
+
+	// the 101 was sent, with the bytes after the request kept for its connection
+	bool upgraded;
+	size_t pending_size;
 
 	// the status of the response that the receive keeps for its log
 	http_status sent_status;
@@ -275,6 +339,14 @@ static void test_receive_echo_handler (
 	observed.arena_used = receive_arena ? receive_arena->used : 0;
 
 	test_receive_copy (observed.query, http_request_get_query (request));
+
+	// a value read before the list exists comes from the arena of the request
+	observed.query_list_before = (request->query_params != NULL);
+	const String *found = http_request_query_params_get_value (request, "key");
+	test_receive_copy (observed.query_key_found, found);
+	observed.query_key_in_arena = found && (request->n_query_pairs == TEST_RECEIVE_QUERY_PAIRS)
+		&& (found == request->query_pairs[0].value);
+
 	test_receive_copy (
 		observed.query_key,
 		http_query_pairs_get_value (http_request_get_query_params (request), "key")
@@ -285,8 +357,18 @@ static void test_receive_echo_handler (
 		http_query_pairs_get_value (http_request_get_query_params (request), "other")
 	);
 
+	observed.query_list_after = (request->query_params != NULL);
+
+	observed.body_list_before = (request->body_values != NULL);
 	test_receive_copy (observed.body_value, http_request_body_get_value (request, "b"));
 	test_receive_copy (observed.body_other, http_request_body_get_value (request, "other"));
+
+	test_receive_copy (
+		observed.body_value_listed,
+		http_query_pairs_get_value (http_request_get_body_values (request), "b")
+	);
+
+	observed.body_list_after = (request->body_values != NULL);
 
 	(void) http_response_send (oki_doki, http_receive);
 
@@ -357,6 +439,156 @@ static void test_receive_render_handler (
 	(void) http_response_render_json (
 		http_receive, HTTP_STATUS_OK, render_json_body, strlen (render_json_body)
 	);
+
+}
+
+static const char *framed_body = { "framed-body" };
+static const char *framed_raw_header = { "HTTP/1.1 200 OK\r\nX-Raw: incomplete\r\n" };
+static const char *framed_bytes_header = { "HTTP/1.1 200 OK\r\nContent-Length: 11\r\n\r\n" };
+
+// GET /v2/framed/created, a body without its length ends when the connection is closed
+static void test_receive_framed_created_handler (
+	const HttpReceive *http_receive, const HttpRequest *request
+) {
+
+	(void) request;
+
+	observed.n_handled += 1;
+
+	(void) http_response_create_and_send (
+		HTTP_STATUS_CREATED, framed_body, strlen (framed_body), http_receive
+	);
+
+}
+
+// GET /v2/framed/empty, a response without a body and without its length
+static void test_receive_framed_empty_handler (
+	const HttpReceive *http_receive, const HttpRequest *request
+) {
+
+	(void) request;
+
+	observed.n_handled += 1;
+
+	(void) http_response_create_and_send (HTTP_STATUS_OK, NULL, 0, http_receive);
+
+}
+
+// GET /v2/framed/stream, the stream is ended by cerver after its handler
+static void test_receive_framed_stream_handler (
+	const HttpReceive *http_receive, const HttpRequest *request
+) {
+
+	(void) request;
+
+	observed.n_handled += 1;
+
+	HttpResponse *response = http_response_get ();
+	http_response_set_status (response, HTTP_STATUS_OK);
+
+	if (!http_response_stream_begin (http_receive, response)) {
+		(void) http_response_stream_write (http_receive, framed_body, strlen (framed_body));
+
+		// the response has no end until its last chunk is sent
+		test_check_bool_eq (http_receive->framed, false, NULL);
+	}
+
+	http_response_return (response);
+
+}
+
+static void test_receive_framed_send_header (
+	const HttpReceive *http_receive, const char *header
+) {
+
+	HttpResponse *response = http_response_get ();
+	http_response_set_status (response, HTTP_STATUS_OK);
+	http_response_set_header (response, strdup (header), strlen (header));
+	(void) http_response_set_data_ref (response, framed_body, strlen (framed_body));
+	(void) http_response_send (response, http_receive);
+	http_response_return (response);
+
+}
+
+// GET /v2/framed/raw, a header that cerver can not complete is sent as it is
+static void test_receive_framed_raw_handler (
+	const HttpReceive *http_receive, const HttpRequest *request
+) {
+
+	(void) request;
+
+	observed.n_handled += 1;
+
+	test_receive_framed_send_header (http_receive, framed_raw_header);
+
+}
+
+// GET /v2/framed/bytes, a complete header that was set as bytes, with the length of its body
+static void test_receive_framed_bytes_handler (
+	const HttpReceive *http_receive, const HttpRequest *request
+) {
+
+	(void) request;
+
+	observed.n_handled += 1;
+
+	test_receive_framed_send_header (http_receive, framed_bytes_header);
+
+}
+
+// GET /v2/framed/silent, the handler does not answer, cerver does
+static void test_receive_framed_silent_handler (
+	const HttpReceive *http_receive, const HttpRequest *request
+) {
+
+	(void) http_receive;
+	(void) request;
+
+	observed.n_handled += 1;
+
+}
+
+static unsigned int observed_custom_deleted = 0;
+static unsigned int observed_decoded_deleted = 0;
+
+static void test_receive_custom_data_delete (void *data) {
+
+	observed_custom_deleted += 1;
+
+	free (data);
+
+}
+
+static void test_receive_decoded_data_delete (void *data) {
+
+	observed_decoded_deleted += 1;
+
+	free (data);
+
+}
+
+// POST /v2/data, a request with data that is deleted when it ends
+static void test_receive_data_handler (
+	const HttpReceive *http_receive, const HttpRequest *request
+) {
+
+	observed.n_handled += 1;
+
+	test_receive_observe_body (request);
+
+	// a request never has the data of the one that the connection had before
+	test_check_null_ptr (http_request_get_custom_data (request));
+	test_check_null_ptr (http_request_get_decoded_data (request));
+
+	HttpRequest *owner = (HttpRequest *) request;
+
+	http_request_set_custom_data (owner, strdup ("custom"));
+	http_request_set_delete_custom_data (owner, test_receive_custom_data_delete);
+
+	http_request_set_decoded_data (owner, strdup ("decoded"));
+	http_request_set_delete_decoded_data (owner, test_receive_decoded_data_delete);
+
+	(void) http_response_send (oki_doki, http_receive);
 
 }
 
@@ -670,6 +902,11 @@ static unsigned int test_receive_uploads_count (void) {
 
 }
 
+// the methods of the WebSocket endpoints, a socket pair never starts their connections
+static const HttpWebSocketHandlers test_receive_web_socket_handlers = {
+	NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL
+};
+
 static HttpRoute *test_receive_child_route (
 	HttpRoute *parent, const char *path, const HttpHandler handler
 ) {
@@ -708,8 +945,18 @@ static void test_receive_groups_create (HttpCerver *http_cerver) {
 	HttpEndpoint *limited = http_group_post (v2, "limited", test_receive_echo_handler);
 	http_endpoint_set_max_body_size (limited, TEST_RECEIVE_ENDPOINT_MAX_BODY);
 
+	http_endpoint_set_body_streaming (http_group_post (v2, "unread", test_receive_render_handler), true);
+
+	// a request without an upgrade goes to its handler
 	HttpEndpoint *socket = http_group_get (v2, "socket", test_receive_echo_handler);
-	http_endpoint_set_modifier (socket, HTTP_ROUTE_MODIFIER_WEB_SOCKET);
+	http_endpoint_set_web_socket_handlers (socket, &test_receive_web_socket_handlers);
+
+	// a request without an upgrade is answered with 426
+	test_check_ptr (http_group_web_socket_add (v2, "only", &test_receive_web_socket_handlers));
+
+	// the methods that the parser accepts since llhttp
+	test_check_ptr (http_group_route_add (v2, REQUEST_METHOD_PROPFIND, "dav", test_receive_echo_handler));
+	test_check_ptr (http_group_route_add (v2, REQUEST_METHOD_QUERY, "search", test_receive_echo_handler));
 
 	// a wildcard, like the one of a proxy, and the same with the modifier of its group
 	test_check_ptr (http_group_post (v2, "forward/*path", test_receive_upload_handler));
@@ -721,6 +968,16 @@ static void test_receive_groups_create (HttpCerver *http_cerver) {
 	HttpGroup *cors = http_group_create (v2, "cors");
 	http_group_set_cors (cors, true);
 	test_check_ptr (http_group_get (cors, "resource", test_receive_echo_handler));
+
+	HttpGroup *framed = http_group_create (v2, "framed");
+	test_check_ptr (http_group_get (framed, "created", test_receive_framed_created_handler));
+	test_check_ptr (http_group_get (framed, "empty", test_receive_framed_empty_handler));
+	test_check_ptr (http_group_get (framed, "stream", test_receive_framed_stream_handler));
+	test_check_ptr (http_group_get (framed, "raw", test_receive_framed_raw_handler));
+	test_check_ptr (http_group_get (framed, "bytes", test_receive_framed_bytes_handler));
+	test_check_ptr (http_group_get (framed, "silent", test_receive_framed_silent_handler));
+
+	test_check_ptr (http_group_post (v2, "data", test_receive_data_handler));
 
 	test_check_unsigned_eq (http_cerver_add_origin_to_whitelist (http_cerver, TEST_RECEIVE_ALLOWED_ORIGIN), 0, NULL);
 
@@ -778,6 +1035,10 @@ static Cerver *test_receive_cerver_create (void) {
 
 	HttpRoute *bearer_route = test_receive_child_route (main_route, "bearer", test_receive_echo_handler);
 	http_route_set_auth (bearer_route, HTTP_ROUTE_AUTH_TYPE_BEARER);
+
+	// the first routes API has no WebSocket connections, they are answered with 501
+	HttpRoute *socket_route = test_receive_child_route (main_route, "socket", test_receive_echo_handler);
+	http_route_set_modifier (socket_route, HTTP_ROUTE_MODIFIER_WEB_SOCKET);
 
 	HttpRoute *body_route = test_receive_child_route (main_route, "body", test_receive_upload_handler);
 	http_route_set_auth (body_route, HTTP_ROUTE_AUTH_TYPE_CUSTOM);
@@ -845,6 +1106,35 @@ static void test_receive_feed_piece (
 
 }
 
+// the same receive that a worker thread prepares with its arena and its buffers,
+// or one that allocates its own memory
+static HttpReceive *test_receive_create (CerverReceive *cerver_receive) {
+
+	HttpReceive *http_receive = NULL;
+
+	if (receive_arena) {
+		const HttpReceiveResources resources = {
+			receive_arena,
+			receive_buffers[TEST_RECEIVE_URL_BUFFER],
+			receive_buffers[TEST_RECEIVE_FIELD_BUFFER],
+			receive_buffers[TEST_RECEIVE_VALUE_BUFFER]
+		};
+
+		test_check_unsigned_eq (http_receive_prepare (&receive_storage, cerver_receive, &resources), 0, NULL);
+
+		http_receive = &receive_storage;
+	}
+
+	else {
+		http_receive = http_receive_create (cerver_receive);
+	}
+
+	test_check_ptr (http_receive);
+
+	return http_receive;
+
+}
+
 static void test_receive_read_response (const int client_fd) {
 
 	ssize_t received = 0;
@@ -863,6 +1153,109 @@ static void test_receive_read_response (const int client_fd) {
 
 }
 
+#pragma endregion
+
+#pragma region loop
+
+// the result of a request of the loop is taken when it ends, before its receive is released
+static void test_receive_loop_observe (const HttpReceive *http_receive, void *args) {
+
+	(void) args;
+
+	result.status = http_receive->receive_status;
+	result.keep_alive_requested = http_receive->keep_alive_requested;
+	result.unparsed = http_receive->unparsed;
+	result.framed = http_receive->framed;
+	result.upgraded = http_receive->upgraded;
+	result.pending_size = http_receive->web_socket ? http_receive->web_socket->pending_size : 0;
+
+}
+
+// the requests that are fed from now on are read from their socket by an event loop,
+// that runs the jobs of its connections in the same thread
+static void test_receive_loop_start (Cerver *cerver) {
+
+	event_dispatcher_inline (&receive_dispatcher);
+
+	receive_loop = event_loop_create (cerver, &receive_dispatcher);
+	test_check_ptr (receive_loop);
+
+	receive_loop->observer = test_receive_loop_observe;
+
+}
+
+static void test_receive_loop_end (void) {
+
+	test_check_unsigned_eq (event_loop_connections (receive_loop), 0, NULL);
+
+	event_loop_delete (receive_loop);
+	receive_loop = NULL;
+
+}
+
+// the piece is one read of the loop: it is written and the loop takes a step,
+// a connection that already ended does not get the rest of its request
+static void test_receive_loop_piece (
+	const int client_fd, const char *piece, const size_t piece_len
+) {
+
+	size_t written = 0;
+	bool closed = false;
+
+	while ((written < piece_len) && !closed && event_loop_connections (receive_loop)) {
+		const ssize_t sent = send (client_fd, piece + written, piece_len - written, MSG_NOSIGNAL);
+
+		if (sent > 0) written += (size_t) sent;
+		else if ((errno != EAGAIN) && (errno != EWOULDBLOCK)) closed = true;
+
+		(void) event_loop_step (receive_loop, 0);
+	}
+
+}
+
+static void test_receive_feed_loop (
+	const char *request, const size_t request_len,
+	const size_t *cuts, const size_t n_cuts
+) {
+
+	int fds[2] = { -1, -1 };
+	test_check_int_eq (socketpair (AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, fds), 0, NULL);
+
+	struct sockaddr_storage address;
+	(void) memset (&address, 0, sizeof (struct sockaddr_storage));
+
+	test_check_unsigned_eq (event_loop_adopt (receive_loop, fds[TEST_RECEIVE_SERVER], &address, 0), 0, NULL);
+
+	size_t start = 0;
+	for (size_t i = 0; (i <= n_cuts) && event_loop_connections (receive_loop); i++) {
+		const size_t end = (i < n_cuts) ? cuts[i] : request_len;
+		if (end > start) test_receive_loop_piece (fds[TEST_RECEIVE_CLIENT], request + start, end - start);
+		start = end;
+	}
+
+	// the client is done writing, a connection that waits for more ends with it
+	(void) shutdown (fds[TEST_RECEIVE_CLIENT], SHUT_WR);
+
+	for (
+		unsigned int steps = 0;
+		event_loop_connections (receive_loop) && (steps < TEST_RECEIVE_LOOP_STEPS);
+		steps++
+	) {
+		(void) event_loop_step (receive_loop, TEST_RECEIVE_LOOP_WAIT);
+	}
+
+	test_check_unsigned_eq (event_loop_connections (receive_loop), 0, NULL);
+
+	test_receive_read_response (fds[TEST_RECEIVE_CLIENT]);
+
+	(void) close (fds[TEST_RECEIVE_CLIENT]);
+
+}
+
+#pragma endregion
+
+#pragma region feed
+
 // feeds the request in pieces that end at each cut
 static void test_receive_feed (
 	Cerver *cerver,
@@ -874,6 +1267,11 @@ static void test_receive_feed (
 	(void) memset (&result, 0, sizeof (TestReceiveResult));
 
 	n_fed_requests += 1;
+
+	if (receive_loop) {
+		test_receive_feed_loop (request, request_len, cuts, n_cuts);
+		return;
+	}
 
 	int fds[2] = { -1, -1 };
 	test_check_int_eq (socketpair (AF_UNIX, SOCK_STREAM, 0, fds), 0, NULL);
@@ -893,19 +1291,11 @@ static void test_receive_feed (
 	cerver_receive.socket = connection->socket;
 	cerver_receive.connection = connection;
 
-	// the same receive that a worker thread creates in its arena
-	HttpReceive *http_receive = receive_arena ?
-		http_receive_create_arena (
-			&cerver_receive, receive_arena,
-			receive_buffers[TEST_RECEIVE_URL_BUFFER],
-			receive_buffers[TEST_RECEIVE_FIELD_BUFFER],
-			receive_buffers[TEST_RECEIVE_VALUE_BUFFER]
-		) : http_receive_create (&cerver_receive);
+	HttpReceive *http_receive = test_receive_create (&cerver_receive);
 
-	test_check_ptr (http_receive);
-
+	// an upgraded connection is read by its WebSocket, never by the parser again
 	size_t start = 0;
-	for (size_t i = 0; (i <= n_cuts) && (connection->socket->sock_fd != -1); i++) {
+	for (size_t i = 0; (i <= n_cuts) && (connection->socket->sock_fd != -1) && !http_receive->upgraded; i++) {
 		const size_t end = (i < n_cuts) ? cuts[i] : request_len;
 		if (end > start) test_receive_feed_piece (http_receive, request + start, end - start);
 		start = end;
@@ -918,6 +1308,11 @@ static void test_receive_feed (
 	}
 
 	result.status = http_receive->receive_status;
+	result.keep_alive_requested = http_receive->keep_alive_requested;
+	result.unparsed = http_receive->unparsed;
+	result.framed = http_receive->framed;
+	result.upgraded = http_receive->upgraded;
+	result.pending_size = http_receive->web_socket ? http_receive->web_socket->pending_size : 0;
 	result.sent_status = http_receive->status;
 
 	// a request that was not completed is closed like the receive loop does
@@ -1011,6 +1406,13 @@ static void test_receive_every_split (
 	receive_arena = arena;
 	test_receive_every_split_actual (cerver, request, request_len, check);
 
+	// and read from its socket by an event loop
+	if (!receive_loop_skip) {
+		test_receive_loop_start (cerver);
+		test_receive_every_split_actual (cerver, request, request_len, check);
+		test_receive_loop_end ();
+	}
+
 }
 
 static void test_receive_arena_create (void) {
@@ -1101,6 +1503,12 @@ static void test_receive_check_echo_json (void) {
 	test_receive_expect (!strcmp (observed.query, "key=value%20x&other=1"));
 	test_receive_expect (!strcmp (observed.query_key, "value x"));
 
+	// the pairs were in the arena, the list was created when the handler asked for it
+	test_receive_expect (!observed.query_list_before);
+	test_receive_expect (observed.query_list_after);
+	test_receive_expect (!strcmp (observed.query_key_found, "value x"));
+	test_receive_expect (observed.query_key_in_arena);
+
 }
 
 // a binary body with '\0' bytes
@@ -1140,6 +1548,11 @@ static void test_receive_check_urlencoded (void) {
 	test_receive_expect (test_receive_status_is ("200"));
 	test_receive_expect (observed.n_handled == 1);
 	test_receive_expect (!strcmp (observed.body_value, "hello world"));
+
+	// like the query params: the list only exists once it is asked for, with the same values
+	test_receive_expect (!observed.body_list_before);
+	test_receive_expect (observed.body_list_after);
+	test_receive_expect (!strcmp (observed.body_value_listed, "hello world"));
 
 }
 
@@ -1484,17 +1897,17 @@ static void test_receive_bad_requests (Cerver *cerver) {
 		"Content-Length: 5\r\n"
 		"\r\n"
 		"first"
-		"POST /test/echo HTTP/1.1\r\n"
-		"Host: localhost:8080\r\n"
-		"Content-Length: 6\r\n"
-		"\r\n"
-		"second"
+		PIPELINED_SECOND_REQUEST
 	);
 
 	test_receive_expect (test_receive_status_is ("200"));
 	test_receive_expect (observed.n_handled == 1);
 	test_receive_expect (!strcmp (observed.body, "first"));
 	test_receive_expect (test_receive_count_responses () == 1);
+
+	// the parser stopped after the first request, the second one was not parsed
+	test_receive_expect (result.keep_alive_requested);
+	test_receive_expect (result.unparsed == strlen (pipelined_second_request));
 
 }
 
@@ -1619,6 +2032,16 @@ static void test_receive_limits (Cerver *cerver) {
 		"POST /test/echo HTTP/1.1\r\nHost: localhost:8080\r\nTransfer-Encoding: chunked\r\n\r\n"
 		"4\r\ndata\r\n0\r\n"
 		"X-One: 1\r\nX-Two: 2\r\n\r\n",
+		"431"
+	);
+
+	// the extensions of the chunks are not used, but their bytes count for the size of the headers
+	http_cerver_set_max_header_size (http_cerver, 1 << 6);
+	test_receive_limit_case (
+		cerver, "chunk extensions size limit",
+		"POST /test/echo HTTP/1.1\r\nHost: localhost:8080\r\nTransfer-Encoding: chunked\r\n\r\n"
+		"4;extension=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\r\ndata\r\n"
+		"0\r\n\r\n",
 		"431"
 	);
 
@@ -1755,6 +2178,36 @@ static void test_receive_numbered_filenames (Cerver *cerver) {
 	test_receive_expect (test_receive_uploads_count () == 0);
 
 	http_cerver_set_default_uploads_filename_generator (http_cerver);
+
+}
+
+// the cerver counts the bytes of the files that it wrote and the time that it took,
+// a value of a form is not a file
+static void test_receive_written_files (Cerver *cerver) {
+
+	const HttpCerver *http_cerver = (const HttpCerver *) cerver->cerver_data;
+
+	const size_t bytes = CERVER_STATS_GET (http_cerver->uploads_write_bytes);
+	const size_t microseconds = CERVER_STATS_GET (http_cerver->uploads_write_microseconds);
+
+	test_receive_whole_case (cerver, "the bytes of the files that were written", multipart_request);
+
+	test_receive_expect (test_receive_status_is ("200"));
+	test_receive_expect (observed.n_files == 2);
+	test_receive_expect (
+		CERVER_STATS_GET (http_cerver->uploads_write_bytes)
+			== (bytes + strlen ("first-file-content") + strlen ("second-file-content"))
+	);
+
+	test_receive_expect (CERVER_STATS_GET (http_cerver->uploads_write_microseconds) >= microseconds);
+
+	// a request without files writes nothing
+	test_receive_whole_case (cerver, "a request without files writes nothing", echo_json_request);
+
+	test_receive_expect (
+		CERVER_STATS_GET (http_cerver->uploads_write_bytes)
+			== (bytes + strlen ("first-file-content") + strlen ("second-file-content"))
+	);
 
 }
 
@@ -2393,7 +2846,7 @@ static void test_receive_sanitize_huge_filename (Cerver *cerver) {
 	HttpCerver *http_cerver = (HttpCerver *) cerver->cerver_data;
 
 	// a filename is part of a header of its part
-	http_cerver_set_max_header_size (http_cerver, 0);
+	http_cerver_set_max_header_size (http_cerver, TEST_RECEIVE_SANITIZE_HUGE_SIZE << 1);
 
 	char *params = (char *) calloc (TEST_RECEIVE_SANITIZE_HUGE_SIZE + TEST_RECEIVE_PART_REQUEST_SIZE, sizeof (char));
 	test_check_ptr (params);
@@ -2567,7 +3020,7 @@ static void test_receive_part_headers_limit (Cerver *cerver) {
 
 	http_cerver_set_max_header_size (http_cerver, 0);
 	test_receive_part_padding_case (
-		cerver, "a part without a limit of its headers", exact + 1, test_receive_check_part_name
+		cerver, "a part with the default limit of its headers", exact + 1, test_receive_check_part_name
 	);
 
 	test_receive_limits_reset (http_cerver);
@@ -3729,8 +4182,25 @@ static void test_receive_groups (Cerver *cerver) {
 	test_receive_expect (observed.n_handled == 0);
 
 	test_receive_whole_case (
-		cerver, "websocket routes are not implemented",
+		cerver, "a websocket endpoint without an upgrade goes to its handler",
 		"GET /v2/socket HTTP/1.1\r\nHost: localhost:8080\r\n\r\n"
+	);
+
+	test_receive_expect (test_receive_status_is ("200"));
+	test_receive_expect (observed.n_handled == 1);
+
+	test_receive_whole_case (
+		cerver, "a websocket endpoint without a handler requires the upgrade",
+		"GET /v2/only HTTP/1.1\r\nHost: localhost:8080\r\n\r\n"
+	);
+
+	test_receive_expect (test_receive_status_is ("426"));
+	test_receive_expect (strstr (result.response, "Upgrade: websocket\r\n"));
+	test_receive_expect (observed.n_handled == 0);
+
+	test_receive_whole_case (
+		cerver, "a route of the first API with the websocket modifier",
+		"POST /test/socket HTTP/1.1\r\nHost: localhost:8080\r\nContent-Length: 0\r\n\r\n"
 	);
 
 	test_receive_expect (test_receive_status_is ("501"));
@@ -4389,7 +4859,7 @@ static void test_receive_parts_without_name (Cerver *cerver) {
 }
 
 // what the cerver counted
-typedef struct TestReceiveCounters {
+typedef struct TestReceiveMalformedCounters {
 
 	size_t n_responses_by_status[HTTP_CERVER_RESPONSES_STATUS_SIZE];
 	size_t n_aborted_requests[HTTP_STAGES][HTTP_ABORT_REASONS];
@@ -4399,14 +4869,14 @@ typedef struct TestReceiveCounters {
 	size_t n_unanswered_requests;
 	size_t n_failed_responses;
 
-} TestReceiveCounters;
+} TestReceiveMalformedCounters;
 
 // starts the counters again after they are read
-static void test_receive_counters_take (Cerver *cerver, TestReceiveCounters *counters) {
+static void test_receive_malformed_counters_take (Cerver *cerver, TestReceiveMalformedCounters *counters) {
 
 	HttpCerver *http_cerver = http_cerver_get (cerver);
 
-	(void) memset (counters, 0, sizeof (TestReceiveCounters));
+	(void) memset (counters, 0, sizeof (TestReceiveMalformedCounters));
 
 	(void) memcpy (counters->n_responses_by_status, http_cerver->n_responses_by_status, sizeof (http_cerver->n_responses_by_status));
 	(void) memcpy (counters->n_aborted_requests, http_cerver->n_aborted_requests, sizeof (http_cerver->n_aborted_requests));
@@ -4427,9 +4897,9 @@ static void test_receive_counters_take (Cerver *cerver, TestReceiveCounters *cou
 }
 
 // the counters of a body that the parser of the parts rejects after a file
-static void test_receive_malformed_counters (Cerver *cerver, TestReceiveCounters *counters) {
+static void test_receive_malformed_counters (Cerver *cerver, TestReceiveMalformedCounters *counters) {
 
-	test_receive_counters_take (cerver, counters);
+	test_receive_malformed_counters_take (cerver, counters);
 
 	test_receive_multi_part_body (
 		cerver, "a malformed multi-part body", "/test/upload", part_type, TEST_RECEIVE_PART_FILE "\r\n--partX", "400"
@@ -4437,13 +4907,13 @@ static void test_receive_malformed_counters (Cerver *cerver, TestReceiveCounters
 	test_receive_expect (result.status == HTTP_RECEIVE_STATUS_PARSER_ERROR);
 	test_receive_expect (test_receive_uploads_count () == 0);
 
-	test_receive_counters_take (cerver, counters);
+	test_receive_malformed_counters_take (cerver, counters);
 
 }
 
 // the end of a chunked body is known with its last chunk, in one or in many pieces
 static void test_receive_multi_part_chunked (
-	Cerver *cerver, const char *body, const TestReceiveCounters *expected
+	Cerver *cerver, const char *body, const TestReceiveMalformedCounters *expected
 ) {
 
 	char request[TEST_RECEIVE_BEARER_REQUEST_SIZE];
@@ -4455,9 +4925,9 @@ static void test_receive_multi_part_chunked (
 
 	current_case = "a chunked multi-part body that was cut";
 
-	TestReceiveCounters counters;
+	TestReceiveMalformedCounters counters;
 	for (unsigned int i = 0; i < 2; i++) {
-		test_receive_counters_take (cerver, &counters);
+		test_receive_malformed_counters_take (cerver, &counters);
 
 		if (i) test_receive_feed_bytes (cerver, request, (size_t) request_len);
 		else test_receive_feed_whole (cerver, request, (size_t) request_len);
@@ -4469,8 +4939,8 @@ static void test_receive_multi_part_chunked (
 		test_receive_expect (test_receive_uploads_count () == 0);
 
 		// it is counted like the other bodies that are rejected
-		test_receive_counters_take (cerver, &counters);
-		test_receive_expect (!memcmp (&counters, expected, sizeof (TestReceiveCounters)));
+		test_receive_malformed_counters_take (cerver, &counters);
+		test_receive_expect (!memcmp (&counters, expected, sizeof (TestReceiveMalformedCounters)));
 	}
 
 }
@@ -4484,7 +4954,7 @@ static void test_receive_multi_part_last_boundary (Cerver *cerver) {
 		"--part-", "--partX", "--part-X", TEST_RECEIVE_PART_FILE "\r\n--part", TEST_RECEIVE_PART_FILE "\r\n--part-", TEST_RECEIVE_PART_FILE "\r\n--part\r\n"
 	};
 
-	TestReceiveCounters expected;
+	TestReceiveMalformedCounters expected;
 	test_receive_malformed_counters (cerver, &expected);
 
 	for (size_t i = 0; i < (sizeof (cut_bodies) / sizeof (const char *)); i++) {
@@ -4736,15 +5206,761 @@ static void test_receive_cors_preflight (Cerver *cerver) {
 
 }
 
+#pragma endregion
+
+#pragma region parser
+
+// a header value bigger than the default limit of the headers
+#define TEST_RECEIVE_BIG_HEADER_VALUE		(HTTP_CERVER_DEFAULT_MAX_HEADER_SIZE + (1 << 10))
+#define TEST_RECEIVE_BIG_REQUEST_SIZE		(TEST_RECEIVE_BIG_HEADER_VALUE + (1 << 8))
+
+static const char *query_request = {
+	"QUERY /v2/search?key=value HTTP/1.1\r\n"
+	"Host: localhost:8080\r\n"
+	"Content-Type: application/json\r\n"
+	"Content-Length: 26\r\n"
+	"\r\n"
+	"{\"select\": [\"name\", \"id\"]}"
+};
+
+static const char *query_body = { "{\"select\": [\"name\", \"id\"]}" };
+
+static void test_receive_check_query (void) {
+
+	test_receive_expect (test_receive_status_is ("200"));
+	test_receive_expect (observed.n_handled == 1);
+	test_receive_expect (!strcmp (observed.body, query_body));
+	test_receive_expect (!strcmp (observed.query_key, "value"));
+
+}
+
+// a request that only the lenient flag makes valid, it is answered by the echo route
+typedef struct TestReceiveStrictCase {
+
+	const char *name;
+	const char *request;
+	unsigned int lenient;
+	const char *body;
+
+} TestReceiveStrictCase;
+
+// llhttp needs both flags to accept a line that ends with LF
+#define TEST_RECEIVE_LENIENT_LF				(HTTP_PARSER_LENIENT_OPTIONAL_CR_BEFORE_LF | HTTP_PARSER_LENIENT_OPTIONAL_LF_AFTER_CR)
+
+static const TestReceiveStrictCase strict_cases[] = {
+	{
+		"LF without CR",
+		"POST /test/echo HTTP/1.1\nHost: localhost:8080\nContent-Length: 5\n\nfirst",
+		TEST_RECEIVE_LENIENT_LF, "first"
+	},
+	{
+		"obsolete line folding",
+		"POST /test/echo HTTP/1.1\r\nHost: localhost:8080\r\nX-Custom: first\r\n second\r\nContent-Length: 5\r\n\r\nfirst",
+		HTTP_PARSER_LENIENT_HEADERS, "first"
+	},
+	{
+		"an unknown version",
+		"POST /test/echo HTTP/3.5\r\nHost: localhost:8080\r\nContent-Length: 5\r\n\r\nfirst",
+		HTTP_PARSER_LENIENT_VERSION, "first"
+	},
+	{
+		"Transfer-Encoding with Content-Length",
+		"POST /test/echo HTTP/1.1\r\nHost: localhost:8080\r\nTransfer-Encoding: chunked\r\nContent-Length: 5\r\n\r\n"
+		"5\r\nfirst\r\n0\r\n\r\n",
+		HTTP_PARSER_LENIENT_CHUNKED_LENGTH, "first"
+	},
+	{
+		"spaces after a chunk size",
+		"POST /test/echo HTTP/1.1\r\nHost: localhost:8080\r\nTransfer-Encoding: chunked\r\n\r\n"
+		"5  \r\nfirst\r\n0\r\n\r\n",
+		HTTP_PARSER_LENIENT_SPACES_AFTER_CHUNK_SIZE, "first"
+	},
+	{
+		"a chunk without CRLF after its data",
+		"POST /test/echo HTTP/1.1\r\nHost: localhost:8080\r\nTransfer-Encoding: chunked\r\n\r\n"
+		"5\r\nfirst0\r\n\r\n",
+		HTTP_PARSER_LENIENT_OPTIONAL_CRLF_AFTER_CHUNK, "first"
+	},
+	{
+		"a control character in a header value",
+		"POST /test/echo HTTP/1.1\r\nHost: localhost:8080\r\nX-Custom: a\x01" "b\r\nContent-Length: 5\r\n\r\nfirst",
+		HTTP_PARSER_LENIENT_HEADERS, "first"
+	},
+	{
+		"CR without LF after the request line",
+		"POST /test/echo HTTP/1.1\rHost: localhost:8080\r\nContent-Length: 5\r\n\r\nfirst",
+		HTTP_PARSER_LENIENT_OPTIONAL_LF_AFTER_CR, "first"
+	}
+};
+
+#define TEST_RECEIVE_STRICT_CASES		(sizeof (strict_cases) / sizeof (strict_cases[0]))
+
+static const char nul_value_request[] = {
+	"POST /test/echo HTTP/1.1\r\nHost: localhost:8080\r\nX-Custom: a\0b\r\nContent-Length: 5\r\n\r\nfirst"
+};
+
+static const char nul_origin_request[] = {
+	"POST /test/echo HTTP/1.1\r\nHost: localhost:8080\r\n"
+	"Origin: " TEST_RECEIVE_ALLOWED_ORIGIN "\0.other.com\r\nContent-Length: 5\r\n\r\nfirst"
+};
+
+static const char *lf_request = {
+	"POST /test/echo?key=value HTTP/1.1\n"
+	"Host: localhost:8080\n"
+	"Content-Type: application/json\n"
+	"X-Custom: custom-value\n"
+	"Content-Length: 5\n"
+	"\n"
+	"first"
+};
+
+static void test_receive_check_lf (void) {
+
+	test_receive_expect (test_receive_status_is ("200"));
+	test_receive_expect (observed.n_handled == 1);
+	test_receive_expect (!strcmp (observed.body, "first"));
+	test_receive_expect (!strcmp (observed.content_type, "application/json"));
+	test_receive_expect (!strcmp (observed.custom, "custom-value"));
+	test_receive_expect (!strcmp (observed.query_key, "value"));
+
+}
+
+static void test_receive_parser_rejected (void) {
+
+	test_receive_expect (test_receive_status_is ("400"));
+	test_receive_expect (result.status == HTTP_RECEIVE_STATUS_PARSER_ERROR);
+	test_receive_expect (observed.n_handled == 0);
+
+}
+
+// a version of HTTP that cerver does not speak is a 505
+static void test_receive_version_rejected (void) {
+
+	test_receive_expect (test_receive_status_is ("505"));
+	test_receive_expect (result.status == HTTP_RECEIVE_STATUS_REJECTED);
+	test_receive_expect (observed.n_handled == 0);
+
+}
+
+// the methods of llhttp: WebDAV and QUERY can be registered,
+// the RTSP methods are rejected by the parser and the preface of HTTP/2 by its version
+static void test_receive_parser_methods (Cerver *cerver) {
+
+	HttpCerver *http_cerver = (HttpCerver *) cerver->cerver_data;
+
+	test_receive_every_split (
+		cerver, "QUERY with a body", query_request, strlen (query_request), test_receive_check_query
+	);
+
+	test_receive_whole_case (cerver, "a WebDAV method", "PROPFIND /v2/dav HTTP/1.1\r\nHost: localhost:8080\r\n\r\n");
+	test_receive_expect (test_receive_status_is ("200"));
+	test_receive_expect (observed.n_handled == 1);
+
+	http_cerver_set_method_not_allowed (http_cerver, true);
+
+	test_receive_whole_case (cerver, "a method that the path does not have", "MKCOL /v2/dav HTTP/1.1\r\nHost: localhost:8080\r\n\r\n");
+	test_receive_expect (test_receive_status_is ("405"));
+	test_receive_expect (test_receive_has_header ("Allow: OPTIONS, PROPFIND\r\n"));
+	test_receive_expect (observed.n_handled == 0);
+
+	http_cerver_set_method_not_allowed (http_cerver, false);
+
+	test_receive_whole_case (cerver, "an RTSP method", "DESCRIBE /v2/dav HTTP/1.1\r\nHost: localhost:8080\r\n\r\n");
+	test_receive_parser_rejected ();
+
+	// its version is not one that cerver speaks
+	test_receive_whole_case (cerver, "the preface of HTTP/2", "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n");
+	test_receive_version_rejected ();
+
+	test_receive_whole_case (cerver, "a lower case method", "post /test/echo HTTP/1.1\r\nHost: localhost:8080\r\n\r\n");
+	test_receive_parser_rejected ();
+
+}
+
+static const char *rtsp_request = {
+	"POST /test/echo RTSP/1.0\r\nHost: localhost:8080\r\nContent-Length: 5\r\n\r\nfirst"
+};
+
+static const char *second_version_request = {
+	"POST /test/echo HTTP/2.0\r\nHost: localhost:8080\r\nContent-Length: 5\r\n\r\nfirst"
+};
+
+static const char *later_minor_request = {
+	"POST /test/echo HTTP/1.2\r\nHost: localhost:8080\r\nContent-Length: 5\r\n\r\nfirst"
+};
+
+static const char *unknown_version_request = {
+	"POST /test/echo HTTP/3.0\r\nHost: localhost:8080\r\nContent-Length: 5\r\n\r\nfirst"
+};
+
+// a minor version above 1.1 is read as HTTP/1.1 (RFC 9112 section 2.3): its request is handled
+static void test_receive_check_later_minor (void) {
+
+	test_receive_expect (test_receive_status_is ("200"));
+	test_receive_expect (observed.n_handled == 1);
+	test_receive_expect (!strcmp (observed.body, "first"));
+
+}
+
+// every HTTP/1.x is served: llhttp also takes the request lines of RTSP and ICE
+// and any version, and their requests with a method of HTTP reached the handlers
+static void test_receive_parser_protocols (Cerver *cerver) {
+
+	HttpCerver *http_cerver = (HttpCerver *) cerver->cerver_data;
+
+	test_receive_whole_case (
+		cerver, "HTTP/1.0", "POST /test/echo HTTP/1.0\r\nHost: localhost:8080\r\nContent-Length: 5\r\n\r\nfirst"
+	);
+
+	test_receive_expect (test_receive_status_is ("200"));
+	test_receive_expect (observed.n_handled == 1);
+	test_receive_expect (!strcmp (observed.body, "first"));
+
+	test_receive_every_split (cerver, "a request of RTSP", rtsp_request, strlen (rtsp_request), test_receive_parser_rejected);
+
+	test_receive_whole_case (cerver, "a method of RTSP in a request of RTSP", "DESCRIBE /v2/dav RTSP/1.0\r\nHost: localhost:8080\r\n\r\n");
+	test_receive_parser_rejected ();
+
+	test_receive_whole_case (cerver, "a request of ICE", "SOURCE /test/echo ICE/1.0\r\nHost: localhost:8080\r\n\r\n");
+	test_receive_parser_rejected ();
+
+	test_receive_every_split (
+		cerver, "HTTP/2.0", second_version_request, strlen (second_version_request), test_receive_version_rejected
+	);
+
+	test_receive_whole_case (cerver, "HTTP/0.9", "GET /test/echo HTTP/0.9\r\nHost: localhost:8080\r\n\r\n");
+	test_receive_version_rejected ();
+
+	test_receive_every_split (
+		cerver, "HTTP/1.2", later_minor_request, strlen (later_minor_request), test_receive_check_later_minor
+	);
+
+	// a version that HTTP does not have is not a 505
+	test_receive_every_split (
+		cerver, "HTTP/3.0", unknown_version_request, strlen (unknown_version_request), test_receive_parser_rejected
+	);
+
+	// the lenient flag of the version is for the versions that cerver does not know, never for another protocol
+	http_cerver_set_parser_lenient (http_cerver, HTTP_PARSER_LENIENT_VERSION);
+
+	test_receive_whole_case (cerver, "HTTP/2.0 with the lenient version", second_version_request);
+	test_receive_expect (test_receive_status_is ("200"));
+	test_receive_expect (observed.n_handled == 1);
+
+	test_receive_whole_case (cerver, "a request of RTSP with the lenient version", rtsp_request);
+	test_receive_parser_rejected ();
+
+	http_cerver_set_parser_lenient (http_cerver, HTTP_PARSER_LENIENT_NONE);
+
+}
+
+// each request is rejected in the strict mode and accepted with its lenient flag
+static void test_receive_parser_strict (Cerver *cerver) {
+
+	HttpCerver *http_cerver = (HttpCerver *) cerver->cerver_data;
+
+	for (size_t i = 0; i < TEST_RECEIVE_STRICT_CASES; i++) {
+		const TestReceiveStrictCase *strict = &strict_cases[i];
+
+		test_receive_whole_case (cerver, strict->name, strict->request);
+		test_receive_parser_rejected ();
+
+		http_cerver_set_parser_lenient (http_cerver, strict->lenient);
+		test_check_unsigned_eq (http_cerver->parser_lenient, strict->lenient, NULL);
+
+		test_receive_whole_case (cerver, strict->name, strict->request);
+		test_receive_expect (test_receive_status_is ("200"));
+		test_receive_expect (observed.n_handled == 1);
+		test_receive_expect (!strcmp (observed.body, strict->body));
+
+		http_cerver_set_parser_lenient (http_cerver, HTTP_PARSER_LENIENT_NONE);
+	}
+
+	// the lenient flags are applied to the parser of every request, also in pieces
+	http_cerver_set_parser_lenient (http_cerver, TEST_RECEIVE_LENIENT_LF);
+	test_receive_every_split (cerver, "lenient LF without CR", lf_request, strlen (lf_request), test_receive_check_lf);
+
+	// a value outside the flags is ignored, also the header value relaxed of llhttp (0x400),
+	// that loops forever with a NUL in a header value
+	http_cerver_set_parser_lenient (http_cerver, ~0u);
+	test_check_unsigned_eq (http_cerver->parser_lenient, HTTP_PARSER_LENIENT_ALL, NULL);
+	test_check_false (http_cerver->parser_lenient & LLHTTP_LENIENT_HEADER_VALUE_RELAXED);
+
+	// some requests are rejected even with every flag: a NUL in a header value was accepted
+	// by the headers lenient flag, and the value that cerver compares ends in it:
+	// an Origin of the whitelist followed by a NUL and anything else was allowed
+	current_case = "a NUL in a header value with every flag";
+	test_receive_feed_whole (cerver, nul_value_request, sizeof (nul_value_request) - 1);
+	test_receive_parser_rejected ();
+
+	current_case = "a NUL in an Origin with every flag";
+	test_receive_feed_whole (cerver, nul_origin_request, sizeof (nul_origin_request) - 1);
+	test_receive_parser_rejected ();
+
+	// a request whose Transfer-Encoding does not end with chunked has no length:
+	// with its lenient flags it was read until the client closed and never answered
+	test_receive_whole_case (
+		cerver, "a Transfer-Encoding that does not end with chunked and every flag",
+		"POST /test/echo HTTP/1.1\r\nHost: localhost:8080\r\nTransfer-Encoding: chunked, gzip\r\n\r\n"
+		"5\r\nfirst\r\n0\r\n\r\n"
+	);
+
+	test_receive_parser_rejected ();
+
+	test_receive_whole_case (
+		cerver, "a Transfer-Encoding without chunked, a Content-Length and every flag",
+		"POST /test/echo HTTP/1.1\r\nHost: localhost:8080\r\nTransfer-Encoding: gzip\r\nContent-Length: 5\r\n\r\nfirst"
+	);
+
+	test_receive_parser_rejected ();
+
+	http_cerver_set_parser_lenient (http_cerver, HTTP_PARSER_LENIENT_NONE);
+
+	current_case = "a NUL in a header value";
+	test_receive_feed_whole (cerver, nul_value_request, sizeof (nul_value_request) - 1);
+	test_receive_parser_rejected ();
+
+	test_receive_whole_case (
+		cerver, "a Transfer-Encoding that does not end with chunked",
+		"POST /test/echo HTTP/1.1\r\nHost: localhost:8080\r\nTransfer-Encoding: chunked, gzip\r\n\r\n"
+		"5\r\nfirst\r\n0\r\n\r\n"
+	);
+
+	test_receive_parser_rejected ();
+
+	test_receive_whole_case (cerver, "a space before a colon", "POST /test/echo HTTP/1.1\r\nHost : localhost:8080\r\n\r\n");
+	test_receive_parser_rejected ();
+
+	test_receive_whole_case (
+		cerver, "two Content-Length",
+		"POST /test/echo HTTP/1.1\r\nHost: localhost:8080\r\nContent-Length: 5\r\nContent-Length: 5\r\n\r\nfirst"
+	);
+
+	test_receive_parser_rejected ();
+
+}
+
+// the request of RFC 6455 section 1.3, with its accept
+#define TEST_RECEIVE_WEB_SOCKET_REQUEST(headers)										\
+	"GET /v2/socket HTTP/1.1\r\n"														\
+	"Host: localhost:8080\r\n"															\
+	"Upgrade: websocket\r\n"															\
+	"Connection: Upgrade\r\n"															\
+	"Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"									\
+	headers																				\
+	"\r\n"
+
+#define TEST_RECEIVE_WEB_SOCKET_VERSION			"Sec-WebSocket-Version: 13\r\n"
+
+static const char *test_receive_web_socket_accept = { "Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n" };
+
+// a masked text frame "Hello" (RFC 6455 section 5.7)
+static const char test_receive_web_socket_frame[] = {
+	(char) 0x81, (char) 0x85, 0x37, (char) 0xfa, 0x21, 0x3d, 0x7f, (char) 0x9f, 0x4d, 0x51, 0x58
+};
+
+#define TEST_RECEIVE_WEB_SOCKET_FRAME_SIZE		sizeof (test_receive_web_socket_frame)
+
+// the upgrade was answered with the 101 of RFC 6455, and its place was given back with the receive
+static void test_receive_web_socket_switched (void) {
+
+	test_receive_expect (test_receive_status_is ("101"));
+	test_receive_expect (result.upgraded);
+	test_receive_expect (strstr (result.response, test_receive_web_socket_accept));
+	test_receive_expect (strstr (result.response, "Upgrade: websocket\r\n"));
+	test_receive_expect (strstr (result.response, "Connection: Upgrade\r\n"));
+	test_receive_expect (!strstr (result.response, "Content-Length"));
+	test_receive_expect (!strstr (result.response, "close"));
+	test_receive_expect (observed.n_handled == 0);
+
+}
+
+// a handshake that was not completed by its connection gives its place back
+static void test_receive_web_socket_released (Cerver *cerver) {
+
+	const HttpCerver *http_cerver = (const HttpCerver *) cerver->cerver_data;
+	test_check_unsigned_eq (http_cerver->web_sockets->reserved, 0, NULL);
+	test_check_unsigned_eq (http_cerver->web_sockets->count, 0, NULL);
+
+}
+
+static void test_receive_web_socket_upgrade_rejected (Cerver *cerver) {
+
+	test_receive_whole_case (
+		cerver, "an upgrade without a key",
+		"GET /v2/socket HTTP/1.1\r\nHost: localhost:8080\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n" TEST_RECEIVE_WEB_SOCKET_VERSION "\r\n"
+	);
+
+	test_receive_expect (test_receive_status_is ("400"));
+	test_receive_expect (!result.upgraded);
+
+	test_receive_whole_case (cerver, "an upgrade without a version", TEST_RECEIVE_WEB_SOCKET_REQUEST (""));
+	test_receive_expect (test_receive_status_is ("426"));
+	test_receive_expect (strstr (result.response, "Sec-WebSocket-Version: 13\r\n"));
+
+	test_receive_whole_case (
+		cerver, "an upgrade with another version",
+		TEST_RECEIVE_WEB_SOCKET_REQUEST ("Sec-WebSocket-Version: 8\r\n")
+	);
+
+	test_receive_expect (test_receive_status_is ("426"));
+
+	test_receive_whole_case (
+		cerver, "an upgrade with a short key",
+		"GET /v2/socket HTTP/1.1\r\nHost: localhost:8080\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+		"Sec-WebSocket-Key: c2hvcnQ=\r\n" TEST_RECEIVE_WEB_SOCKET_VERSION "\r\n"
+	);
+
+	test_receive_expect (test_receive_status_is ("400"));
+
+	test_receive_whole_case (
+		cerver, "an upgrade with two keys",
+		TEST_RECEIVE_WEB_SOCKET_REQUEST ("Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n" TEST_RECEIVE_WEB_SOCKET_VERSION)
+	);
+
+	test_receive_expect (test_receive_status_is ("400"));
+
+	test_receive_whole_case (
+		cerver, "an upgrade with a body",
+		TEST_RECEIVE_WEB_SOCKET_REQUEST (TEST_RECEIVE_WEB_SOCKET_VERSION "Content-Length: 5\r\n") "first"
+	);
+
+	test_receive_expect (test_receive_status_is ("400"));
+
+	test_receive_whole_case (
+		cerver, "an upgrade with HTTP/1.0",
+		"GET /v2/socket HTTP/1.0\r\nHost: localhost:8080\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+		"Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n" TEST_RECEIVE_WEB_SOCKET_VERSION "\r\n"
+	);
+
+	test_receive_expect (test_receive_status_is ("400"));
+
+	test_receive_whole_case (
+		cerver, "an upgrade with POST",
+		"POST /v2/socket HTTP/1.1\r\nHost: localhost:8080\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+		"Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n" TEST_RECEIVE_WEB_SOCKET_VERSION "Content-Length: 0\r\n\r\n"
+	);
+
+	// the endpoint is a GET, a POST goes to the catch all (405 is opt-in): its 200, never a 101
+	test_receive_expect (test_receive_status_is ("200"));
+	test_receive_expect (!test_receive_has_header ("Sec-WebSocket-Accept"));
+	test_receive_expect (!result.upgraded);
+
+	test_receive_web_socket_released (cerver);
+
+}
+
+// the length of the request before its first frame
+static size_t test_receive_web_socket_header_len = 0;
+
+// the bytes of the frame that came in the piece that completed the request,
+// the pieces after the 101 are read by the thread of the connection, never by the parser
+static size_t test_receive_web_socket_expected_pending (void) {
+
+	size_t expected = TEST_RECEIVE_WEB_SOCKET_FRAME_SIZE;
+
+	if (!strcmp (current_mode, "one byte per recv")) {
+		expected = 0;
+	}
+
+	else if (!strcmp (current_mode, "split at") && (current_offset >= test_receive_web_socket_header_len)) {
+		expected = current_offset - test_receive_web_socket_header_len;
+	}
+
+	return expected;
+
+}
+
+static void test_receive_web_socket_switched_split (void) {
+
+	test_receive_web_socket_switched ();
+	test_receive_expect (result.pending_size == test_receive_web_socket_expected_pending ());
+
+}
+
+// the upgrade of RFC 6455, with the tokens of Firefox, and with the first frame in the same packet
+static void test_receive_web_socket_upgrade (Cerver *cerver) {
+
+	test_receive_web_socket_upgrade_rejected (cerver);
+
+	test_receive_whole_case (
+		cerver, "an upgrade to a websocket endpoint",
+		TEST_RECEIVE_WEB_SOCKET_REQUEST (TEST_RECEIVE_WEB_SOCKET_VERSION)
+	);
+
+	test_receive_web_socket_switched ();
+	test_receive_expect (result.pending_size == 0);
+
+	test_receive_whole_case (
+		cerver, "an upgrade with the tokens in lists",
+		"GET /v2/socket HTTP/1.1\r\nHost: localhost:8080\r\nUpgrade: WebSocket\r\nConnection: keep-alive, Upgrade\r\n"
+		"Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n" TEST_RECEIVE_WEB_SOCKET_VERSION "\r\n"
+	);
+
+	test_receive_web_socket_switched ();
+
+	char request[TEST_RECEIVE_RESPONSE_SIZE];
+	const size_t header_len = strlen (TEST_RECEIVE_WEB_SOCKET_REQUEST (TEST_RECEIVE_WEB_SOCKET_VERSION));
+	test_receive_web_socket_header_len = header_len;
+	(void) memcpy (request, TEST_RECEIVE_WEB_SOCKET_REQUEST (TEST_RECEIVE_WEB_SOCKET_VERSION), header_len);
+	(void) memcpy (request + header_len, test_receive_web_socket_frame, TEST_RECEIVE_WEB_SOCKET_FRAME_SIZE);
+
+	// an event loop starts the WebSocket of an upgraded connection:
+	// it is covered by the servers of the WebSocket tests, here the handshake is not completed
+	receive_loop_skip = true;
+
+	test_receive_every_split (
+		cerver, "an upgrade with its first frame",
+		request, header_len + TEST_RECEIVE_WEB_SOCKET_FRAME_SIZE,
+		test_receive_web_socket_switched_split
+	);
+
+	receive_loop_skip = false;
+
+	test_receive_web_socket_released (cerver);
+
+}
+
+// an Upgrade or a CONNECT is answered and closed without waiting for another protocol
+static void test_receive_parser_upgrade (Cerver *cerver) {
+
+	test_receive_whole_case (
+		cerver, "an upgrade to a route without websocket",
+		"POST /test/echo HTTP/1.1\r\nHost: localhost:8080\r\nUpgrade: h2c\r\nConnection: Upgrade\r\nContent-Length: 5\r\n\r\nfirst"
+	);
+
+	test_receive_expect (test_receive_status_is ("200"));
+	test_receive_expect (observed.n_handled == 1);
+	test_receive_expect (!strcmp (observed.body, "first"));
+
+	test_receive_web_socket_upgrade (cerver);
+
+	test_receive_whole_case (cerver, "a CONNECT", "CONNECT localhost:443 HTTP/1.1\r\nHost: localhost:443\r\n\r\n");
+	test_receive_expect (test_receive_count_responses () == 1);
+	test_receive_expect (result.status != HTTP_RECEIVE_STATUS_NONE);
+
+}
+
+// what the client asked is kept for the keep-alive, the connection is still closed
+static void test_receive_parser_keep_alive (Cerver *cerver) {
+
+	test_receive_whole_case (cerver, "HTTP/1.1", "POST /test/echo HTTP/1.1\r\nHost: localhost:8080\r\nContent-Length: 0\r\n\r\n");
+	test_receive_expect (test_receive_status_is ("200"));
+	test_receive_expect (result.keep_alive_requested);
+	test_receive_expect (result.unparsed == 0);
+
+	test_receive_whole_case (
+		cerver, "HTTP/1.1 with Connection close",
+		"POST /test/echo HTTP/1.1\r\nHost: localhost:8080\r\nConnection: close\r\nContent-Length: 5\r\n\r\nfirst"
+		PIPELINED_SECOND_REQUEST
+	);
+
+	test_receive_expect (test_receive_status_is ("200"));
+	test_receive_expect (!result.keep_alive_requested);
+	test_receive_expect (result.unparsed == strlen (pipelined_second_request));
+	test_receive_expect (test_receive_count_responses () == 1);
+
+	// the lenient flags of what follows a request with Connection close change nothing:
+	// the parser is paused when its request is complete, what follows it is not parsed
+	HttpCerver *http_cerver = (HttpCerver *) cerver->cerver_data;
+	http_cerver_set_parser_lenient (http_cerver, HTTP_PARSER_LENIENT_KEEP_ALIVE | HTTP_PARSER_LENIENT_DATA_AFTER_CLOSE);
+
+	test_receive_whole_case (
+		cerver, "HTTP/1.1 with Connection close and the lenient flags of what follows it",
+		"POST /test/echo HTTP/1.1\r\nHost: localhost:8080\r\nConnection: close\r\nContent-Length: 5\r\n\r\nfirst"
+		PIPELINED_SECOND_REQUEST
+	);
+
+	test_receive_expect (test_receive_status_is ("200"));
+	test_receive_expect (observed.n_handled == 1);
+	test_receive_expect (!result.keep_alive_requested);
+	test_receive_expect (result.unparsed == strlen (pipelined_second_request));
+	test_receive_expect (test_receive_count_responses () == 1);
+
+	http_cerver_set_parser_lenient (http_cerver, HTTP_PARSER_LENIENT_NONE);
+
+	test_receive_whole_case (cerver, "HTTP/1.0", "POST /test/echo HTTP/1.0\r\nHost: localhost:8080\r\nContent-Length: 0\r\n\r\n");
+	test_receive_expect (test_receive_status_is ("200"));
+	test_receive_expect (!result.keep_alive_requested);
+
+	test_receive_whole_case (
+		cerver, "HTTP/1.0 with keep-alive",
+		"POST /test/echo HTTP/1.0\r\nHost: localhost:8080\r\nConnection: keep-alive\r\nContent-Length: 0\r\n\r\n"
+	);
+
+	test_receive_expect (test_receive_status_is ("200"));
+	test_receive_expect (result.keep_alive_requested);
+
+}
+
+// llhttp does not limit the headers (http_parser stopped at 80 KiB),
+// the limit of the cerver is always active, 0 sets its default value
+static void test_receive_parser_header_limit (Cerver *cerver) {
+
+	HttpCerver *http_cerver = (HttpCerver *) cerver->cerver_data;
+
+	http_cerver_set_max_header_size (http_cerver, 0);
+	test_check_unsigned_eq (http_cerver->max_header_size, HTTP_CERVER_DEFAULT_MAX_HEADER_SIZE, NULL);
+
+	http_cerver_set_max_url_size (http_cerver, 0);
+	test_check_unsigned_eq (http_cerver->max_url_size, HTTP_CERVER_DEFAULT_MAX_URL_SIZE, NULL);
+
+	char *request = (char *) malloc (TEST_RECEIVE_BIG_REQUEST_SIZE);
+	test_check_ptr (request);
+
+	size_t length = (size_t) snprintf (
+		request, TEST_RECEIVE_BIG_REQUEST_SIZE, "POST /test/echo HTTP/1.1\r\nHost: localhost:8080\r\nX-Big: "
+	);
+
+	(void) memset (request + length, 'a', TEST_RECEIVE_BIG_HEADER_VALUE);
+	length += TEST_RECEIVE_BIG_HEADER_VALUE;
+	(void) snprintf (request + length, TEST_RECEIVE_BIG_REQUEST_SIZE - length, "\r\nContent-Length: 0\r\n\r\n");
+
+	test_receive_limit_case (cerver, "headers bigger than the default limit", request, "431");
+
+	free (request);
+
+}
+
+#pragma endregion
+
+#pragma region framed
+
+static void test_receive_framed_case (
+	Cerver *cerver, const char *name, const char *request,
+	const char *status, const bool framed
+) {
+
+	test_receive_whole_case (cerver, name, request);
+
+	test_receive_expect (test_receive_status_is (status));
+	test_receive_expect (result.framed == framed);
+
+}
+
+// the client finds the end of a response without the close of the connection
+// when it has its length, when its status has no body, when it answers a HEAD
+// or when its stream sent its last chunk: a connection can only be kept after one of those
+static void test_receive_framed (Cerver *cerver) {
+
+	test_receive_framed_case (
+		cerver, "framed: a compiled response of cerver",
+		"POST /test/echo HTTP/1.1\r\nHost: localhost:8080\r\nContent-Length: 0\r\n\r\n", "200", true
+	);
+
+	test_receive_framed_case (
+		cerver, "framed: a rendered body",
+		"GET /v2/render HTTP/1.1\r\nHost: localhost:8080\r\n\r\n", "200", true
+	);
+
+	test_receive_framed_case (
+		cerver, "framed: a json body sent from its header and its data",
+		"PATCH /v2/items/16 HTTP/1.1\r\nHost: localhost:8080\r\nContent-Length: 0\r\n\r\n", "200", true
+	);
+
+	test_receive_framed_case (
+		cerver, "framed: a static file",
+		"GET /index.html HTTP/1.1\r\nHost: localhost:8080\r\n\r\n", "200", true
+	);
+
+	test_receive_framed_case (
+		cerver, "framed: the answer to a preflight has no body",
+		"OPTIONS /v2/cors/resource HTTP/1.1\r\nHost: localhost:8080\r\n"
+		"Origin: " TEST_RECEIVE_ALLOWED_ORIGIN "\r\nAccess-Control-Request-Method: GET\r\n\r\n",
+		"204", true
+	);
+
+	HttpCerver *http_cerver = (HttpCerver *) cerver->cerver_data;
+
+	http_cerver_set_trailing_slash (http_cerver, HTTP_TRAILING_SLASH_REDIRECT);
+
+	test_receive_framed_case (
+		cerver, "framed: a redirect with an empty body",
+		"GET /v2/render/ HTTP/1.1\r\nHost: localhost:8080\r\n\r\n", "308", true
+	);
+
+	http_cerver_set_trailing_slash (http_cerver, HTTP_TRAILING_SLASH_TOLERANT);
+
+	test_receive_framed_case (
+		cerver, "framed: the response that cerver sends for a handler that did not answer",
+		"GET /v2/framed/silent HTTP/1.1\r\nHost: localhost:8080\r\n\r\n", "500", true
+	);
+
+	test_receive_framed_case (
+		cerver, "framed: a request that the parser rejects",
+		"GET /v2/render HTTP/1.1\r\nBad Header\r\n\r\n", "400", true
+	);
+
+	test_receive_expect (result.status != HTTP_RECEIVE_STATUS_COMPLETED);
+
+	test_receive_framed_case (
+		cerver, "framed: a complete header that was set as bytes, with its length",
+		"GET /v2/framed/bytes HTTP/1.1\r\nHost: localhost:8080\r\n\r\n", "200", true
+	);
+
+	test_receive_expect (strstr (result.response, framed_body) != NULL);
+
+	// a stream whose handler did not end it is ended by cerver with its last chunk
+	test_receive_framed_case (
+		cerver, "framed: a chunked stream",
+		"GET /v2/framed/stream HTTP/1.1\r\nHost: localhost:8080\r\n\r\n", "200", true
+	);
+
+	test_receive_expect (strstr (result.response, "\r\n0\r\n\r\n") != NULL);
+
+	// the answer to a HEAD has no body, whatever its GET sends
+	test_receive_framed_case (
+		cerver, "framed: a HEAD of a body without its length",
+		"HEAD /v2/framed/created HTTP/1.1\r\nHost: localhost:8080\r\n\r\n", "201", true
+	);
+
+	test_receive_expect (strstr (result.response, framed_body) == NULL);
+
+	// the ones that only end when the connection is closed
+	test_receive_framed_case (
+		cerver, "not framed: a body without its length",
+		"GET /v2/framed/created HTTP/1.1\r\nHost: localhost:8080\r\n\r\n", "201", false
+	);
+
+	test_receive_expect (!test_receive_has_header ("Content-Length"));
+	test_receive_expect (strstr (result.response, framed_body) != NULL);
+
+	test_receive_framed_case (
+		cerver, "not framed: a response without a body and without its length",
+		"GET /v2/framed/empty HTTP/1.1\r\nHost: localhost:8080\r\n\r\n", "200", false
+	);
+
+	test_receive_framed_case (
+		cerver, "not framed: a stream to an HTTP/1.0 client",
+		"GET /v2/framed/stream HTTP/1.0\r\n\r\n", "200", false
+	);
+
+	test_receive_expect (!test_receive_has_header ("Transfer-Encoding"));
+
+	test_receive_framed_case (
+		cerver, "not framed: a header that cerver can not complete",
+		"GET /v2/framed/raw HTTP/1.1\r\nHost: localhost:8080\r\n\r\n", "200", false
+	);
+
+	// an upgrade is not a response that a request can follow
+	test_receive_whole_case (
+		cerver, "not framed: an upgrade",
+		"GET /v2/socket HTTP/1.1\r\nHost: localhost:8080\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+		"Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+	);
+
+	test_receive_expect (test_receive_status_is ("101"));
+	test_receive_expect (result.upgraded);
+	test_receive_expect (!result.framed);
+
+}
+
 #define TEST_RECEIVE_PREFLIGHT_REQUEST_SIZE		(1 << 15)
 #define TEST_RECEIVE_PREFLIGHT_LONG_HEADERS		300
 #define TEST_RECEIVE_PREFLIGHT_HUGE_HEADERS		(1 << 13)
 
-static const char *preflight_header_end = { "\r\n\r\n" };
-static const char *preflight_allow_headers = { "Access-Control-Allow-Headers: " };
-
 static void test_receive_preflight_headers_case (
-	Cerver *cerver, const char *name, const size_t headers_length, const bool fits
+	Cerver *cerver, const char *name, const size_t headers_length
 ) {
 
 	char *headers = (char *) malloc (headers_length + 1);
@@ -4768,152 +5984,3272 @@ static void test_receive_preflight_headers_case (
 	current_case = name;
 	test_receive_feed_whole (cerver, request, (size_t) request_length);
 
-	test_receive_expect (result.response_len > strlen (preflight_header_end));
+	test_receive_expect (test_receive_status_is ("204"));
 
-	// every header that it asks for is sent back
-	if (fits) {
-		test_receive_expect (test_receive_status_is ("204"));
-		test_receive_expect (result.response_len == strlen (result.response));
-		test_receive_expect (
-			!strcmp (result.response + result.response_len - strlen (preflight_header_end), preflight_header_end)
-		);
+	// the whole value is sent back in its header, and nothing else:
+	// the response is text until its end, and its header ends with its empty line
+	test_receive_expect (result.response_len == strlen (result.response));
 
-		const char *allowed = strstr (result.response, preflight_allow_headers);
-		test_receive_expect (allowed && !strncmp (allowed + strlen (preflight_allow_headers), headers, headers_length));
-		test_receive_expect (allowed && (allowed[strlen (preflight_allow_headers) + headers_length] == '\r'));
+	const char *allowed = strstr (result.response, "\r\nAccess-Control-Allow-Headers: ");
+	test_receive_expect (allowed != NULL);
 
-		test_receive_expect (test_receive_has_header ("Access-Control-Allow-Origin: " TEST_RECEIVE_ALLOWED_ORIGIN "\r\n"));
-		test_receive_expect (test_receive_has_header ("Access-Control-Allow-Methods: GET, HEAD, OPTIONS\r\n"));
-	}
+	allowed += strlen ("\r\nAccess-Control-Allow-Headers: ");
+	test_receive_expect (!strncmp (allowed, headers, headers_length));
+	test_receive_expect (!strncmp (allowed + headers_length, "\r\n", strlen ("\r\n")));
 
-	else {
-		test_receive_expect (test_receive_status_is ("431"));
-		test_receive_expect (!test_receive_has_header (preflight_allow_headers));
-	}
+	test_receive_expect (
+		!strcmp (result.response + result.response_len - strlen ("\r\n\r\n"), "\r\n\r\n")
+	);
 
 	free (request);
 	free (headers);
 
 }
 
-// the headers that a preflight asks for are sent back, or it is answered with 431:
-// a 204 without them leaves the browser without a reason
+// the smallest send buffer that the kernel gives to a socket, it rounds this size up to its minimum
+#define TEST_RECEIVE_SMALL_SEND_BUFFER			1
+
+// milliseconds that the loop waits to write its response to a client that does not read
+#define TEST_RECEIVE_LOOP_SEND_TIMEOUT			64
+
+// a preflight whose response does not fit in the smallest send buffer
+static size_t test_receive_loop_output_request (char *request, char *headers) {
+
+	(void) memset (headers, 'h', TEST_RECEIVE_PREFLIGHT_HUGE_HEADERS);
+	headers[TEST_RECEIVE_PREFLIGHT_HUGE_HEADERS] = '\0';
+
+	const int request_length = snprintf (
+		request, TEST_RECEIVE_PREFLIGHT_REQUEST_SIZE,
+		"OPTIONS /v2/cors/resource HTTP/1.1\r\nHost: localhost:8080\r\n"
+		"Origin: " TEST_RECEIVE_ALLOWED_ORIGIN "\r\nAccess-Control-Request-Method: GET\r\n"
+		"Access-Control-Request-Headers: %s\r\n\r\n",
+		headers
+	);
+
+	test_check ((request_length > 0) && (request_length < TEST_RECEIVE_PREFLIGHT_REQUEST_SIZE), NULL);
+
+	return (size_t) request_length;
+
+}
+
+// a connection of the loop of the tests whose socket takes very little of a response,
+// with the preflight already read: its response is answered by the loop
+static int test_receive_loop_output_start (const char *request, const size_t request_length) {
+
+	(void) memset (&result, 0, sizeof (TestReceiveResult));
+
+	int fds[2] = { -1, -1 };
+	test_check_int_eq (socketpair (AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, fds), 0, NULL);
+
+	const int send_buffer = TEST_RECEIVE_SMALL_SEND_BUFFER;
+	test_check_int_eq (
+		setsockopt (fds[TEST_RECEIVE_SERVER], SOL_SOCKET, SO_SNDBUF, &send_buffer, sizeof (send_buffer)), 0, NULL
+	);
+
+	struct sockaddr_storage address;
+	(void) memset (&address, 0, sizeof (struct sockaddr_storage));
+
+	test_check_unsigned_eq (event_loop_adopt (receive_loop, fds[TEST_RECEIVE_SERVER], &address, 0), 0, NULL);
+
+	test_check (
+		send (fds[TEST_RECEIVE_CLIENT], request, request_length, MSG_NOSIGNAL) == (ssize_t) request_length,
+		"the request was not sent"
+	);
+
+	(void) event_loop_step (receive_loop, 0);
+
+	return fds[TEST_RECEIVE_CLIENT];
+
+}
+
+// a short response of cerver that the socket does not take whole is kept by its connection
+// and written when its client reads: the loop never waits for it and nothing of the response is lost
+static void test_receive_loop_output (Cerver *cerver) {
+
+	char *headers = (char *) malloc (TEST_RECEIVE_PREFLIGHT_HUGE_HEADERS + 1);
+	char *request = (char *) malloc (TEST_RECEIVE_PREFLIGHT_REQUEST_SIZE);
+	test_check_ptr (headers);
+	test_check_ptr (request);
+
+	const size_t request_length = test_receive_loop_output_request (request, headers);
+
+	current_case = "loop: a response that does not fit in its socket";
+	current_mode = "whole";
+
+	test_receive_loop_start (cerver);
+
+	const int client_fd = test_receive_loop_output_start (request, request_length);
+
+	// the request was answered and the loop is free, what the socket did not take waits to be written
+	test_check_unsigned_eq (event_loop_connections (receive_loop), 1, NULL);
+
+	const HttpConnection *connection = receive_loop->active;
+	test_check_ptr (connection);
+	test_check_int_eq ((int) connection->state, (int) HTTP_CONNECTION_STATE_WRITE, NULL);
+	test_check (connection->output.length > connection->output.offset, "nothing of the response was kept");
+
+	// the client reads what is ready and the loop writes more, until the connection ends
+	for (
+		unsigned int steps = 0;
+		event_loop_connections (receive_loop) && (steps < TEST_RECEIVE_LOOP_STEPS);
+		steps++
+	) {
+		test_receive_read_response (client_fd);
+
+		(void) event_loop_step (receive_loop, TEST_RECEIVE_LOOP_WAIT);
+	}
+
+	test_check_unsigned_eq (event_loop_connections (receive_loop), 0, NULL);
+
+	test_receive_read_response (client_fd);
+	(void) close (client_fd);
+
+	test_receive_expect (test_receive_status_is ("204"));
+	test_receive_expect (result.response_len == strlen (result.response));
+
+	const char *allowed = strstr (result.response, "\r\nAccess-Control-Allow-Headers: ");
+	test_receive_expect (allowed != NULL);
+
+	allowed += strlen ("\r\nAccess-Control-Allow-Headers: ");
+	test_receive_expect (!strncmp (allowed, headers, TEST_RECEIVE_PREFLIGHT_HUGE_HEADERS));
+	test_receive_expect (!strncmp (allowed + TEST_RECEIVE_PREFLIGHT_HUGE_HEADERS, "\r\n", strlen ("\r\n")));
+
+	test_receive_expect (
+		!strcmp (result.response + result.response_len - strlen ("\r\n\r\n"), "\r\n\r\n")
+	);
+
+	test_receive_loop_end ();
+
+	free (request);
+	free (headers);
+
+}
+
+// a client that never reads the response that its connection keeps does not hold the connection:
+// it ends when the send timeout of the response passes, counted as a response that failed
+static void test_receive_loop_output_timeout (Cerver *cerver) {
+
+	HttpCerver *http_cerver = (HttpCerver *) cerver->cerver_data;
+
+	char *headers = (char *) malloc (TEST_RECEIVE_PREFLIGHT_HUGE_HEADERS + 1);
+	char *request = (char *) malloc (TEST_RECEIVE_PREFLIGHT_REQUEST_SIZE);
+	test_check_ptr (headers);
+	test_check_ptr (request);
+
+	const size_t request_length = test_receive_loop_output_request (request, headers);
+
+	current_case = "loop: a client that does not read its response";
+	current_mode = "whole";
+
+	http_cerver_set_send_timeout_milliseconds (http_cerver, TEST_RECEIVE_LOOP_SEND_TIMEOUT);
+
+	const u64 failed = CERVER_STATS_GET (http_cerver->n_failed_responses);
+
+	test_receive_loop_start (cerver);
+
+	const int client_fd = test_receive_loop_output_start (request, request_length);
+
+	test_check_unsigned_eq (event_loop_connections (receive_loop), 1, NULL);
+
+	for (
+		unsigned int steps = 0;
+		event_loop_connections (receive_loop) && (steps < TEST_RECEIVE_LOOP_STEPS);
+		steps++
+	) {
+		(void) event_loop_step (receive_loop, TEST_RECEIVE_LOOP_WAIT);
+	}
+
+	test_check_unsigned_eq (event_loop_connections (receive_loop), 0, NULL);
+	test_check_unsigned_eq (CERVER_STATS_GET (http_cerver->n_failed_responses), failed + 1, NULL);
+
+	// what the socket took arrived, the rest was never written
+	test_receive_read_response (client_fd);
+	(void) close (client_fd);
+
+	test_receive_expect (test_receive_status_is ("204"));
+	test_receive_expect (result.response_len < request_length);
+
+	test_receive_loop_end ();
+
+	http_cerver_set_send_timeout_milliseconds (http_cerver, 0);
+
+	free (request);
+	free (headers);
+
+}
+
+// the headers that a preflight asks for are sent back complete, whatever their length:
+// a header of a response kept 256 bytes and its length was the one of the whole value,
+// so the bytes after it were sent to the client
 static void test_receive_preflight_long_headers (Cerver *cerver) {
 
 	test_receive_preflight_headers_case (
 		cerver, "a preflight that asks for headers longer than 256 bytes",
-		TEST_RECEIVE_PREFLIGHT_LONG_HEADERS, true
+		TEST_RECEIVE_PREFLIGHT_LONG_HEADERS
 	);
 
 	test_receive_preflight_headers_case (
-		cerver, "a preflight that asks for many headers",
-		TEST_RECEIVE_PREFLIGHT_HUGE_HEADERS, true
-	);
-
-	test_receive_preflight_headers_case (
-		cerver, "a preflight that asks for more headers than the ones of a response",
-		HTTP_CERVER_DEFAULT_MAX_RESPONSE_HEADERS_SIZE, false
+		cerver, "a preflight that asks for headers that are not kept inside a response",
+		TEST_RECEIVE_PREFLIGHT_HUGE_HEADERS
 	);
 
 }
 
 #pragma endregion
 
-#pragma region admin
+#pragma region parked
 
-static const char *admin_worker_name = { "test-admin-worker" };
-static const char *admin_header = { "Test Admin" };
+// the jobs that the dispatcher of these tests takes at most
+#define TEST_RECEIVE_MANUAL_JOBS				4
 
-static Cerver *test_receive_admin_cerver_create (const bool info) {
+// the requests that are parked before the one that arrives when a place is free
+#define TEST_RECEIVE_MANUAL_PARKED				(TEST_RECEIVE_MANUAL_JOBS - 1)
 
-	Cerver *cerver = cerver_create (CERVER_TYPE_WEB, "test-receive-admin", 8080, PROTOCOL_TCP, false, 2);
-	test_check_ptr (cerver);
+// the requests of a test with one that takes the place and one that waits
+#define TEST_RECEIVE_MANUAL_PAIR				2
 
-	HttpCerver *http_cerver = (HttpCerver *) cerver->cerver_data;
+// the seconds that a test waits for the thread of its loop
+#define TEST_RECEIVE_MANUAL_SECONDS				TEST_WAIT_SECONDS
 
-	http_cerver_route_register (http_cerver, http_route_create (REQUEST_METHOD_POST, "api", test_receive_echo_handler));
+// the seconds that a request waits for a place in these tests, and its milliseconds
+#define TEST_RECEIVE_MANUAL_WAIT				4
+#define TEST_RECEIVE_MANUAL_WAIT_MILLISECONDS	(TEST_RECEIVE_MANUAL_WAIT * HTTP_CONNECTION_MILLISECONDS_PER_SECOND)
 
-	test_check_unsigned_eq (http_cerver_add_responses_header (http_cerver, HTTP_HEADER_SERVER, admin_header), 0, NULL);
-	test_check_unsigned_eq (http_cerver_add_origin_to_whitelist (http_cerver, TEST_RECEIVE_ALLOWED_ORIGIN), 0, NULL);
+// where the clock of these tests starts
+#define TEST_RECEIVE_MANUAL_CLOCK_START			(1 << 20)
 
-	http_cerver_enable_admin_routes (http_cerver, true);
-	http_cerver_enable_admin_info_route (http_cerver, info);
-	http_cerver_enable_admin_cors_headers (http_cerver, true);
-	http_cerver_enable_admin_routes_authentication (http_cerver, HTTP_ROUTE_AUTH_TYPE_CUSTOM);
-	http_cerver_admin_routes_set_authentication_handler (http_cerver, test_receive_authentication_handler);
+static const char *manual_request = { "GET /v2/render HTTP/1.1\r\nHost: localhost:8080\r\n\r\n" };
 
-	return cerver;
+// a dispatcher that takes the jobs while it has places, like a pool whose queue has a limit;
+// the test runs each job when it wants, like a thread of the pool
+typedef struct TestReceiveManual {
+
+	// atomic, the thread of a loop uses them
+	unsigned int places;
+	unsigned int n_taken;
+
+	// the connections of the jobs in the order that they were taken, with their sockets
+	HttpConnection *taken[TEST_RECEIVE_MANUAL_JOBS];
+	int fds[TEST_RECEIVE_MANUAL_JOBS];
+
+	// a job that was taken waits for a thread, the test says it
+	bool awaited;
+
+} TestReceiveManual;
+
+static TestReceiveManual manual;
+
+// the clock of a loop of these tests, it only moves when the test moves it
+static u64 manual_clock = 0;
+
+static u64 test_receive_manual_clock (void) {
+
+	return manual_clock;
 
 }
 
-static void test_receive_admin_get (Cerver *cerver, const char *path, const char *authorization) {
+// the read of the clock of a step of the loop that comes after its wait, the first one is before it
+#define TEST_RECEIVE_ARRIVE_READ				2
 
-	char request[TEST_RECEIVE_VALUE_SIZE] = { 0 };
-	(void) snprintf (
-		request, TEST_RECEIVE_VALUE_SIZE,
-		"GET %s HTTP/1.1\r\nHost: localhost:8080\r\nOrigin: " TEST_RECEIVE_ALLOWED_ORIGIN "\r\nAuthorization: %s\r\n\r\n",
-		path, authorization
-	);
+// what arrives at each connection while its loop is behind, and the milliseconds that it is behind
+typedef struct TestReceiveArrive {
 
-	test_receive_whole_case (cerver, path, request);
+	const int *fds;
+	unsigned int count;
+	const char *bytes;
+	u64 late;
 
-}
+	// the milliseconds that pass before each read of the clock that comes after that one
+	u64 look;
 
-// the admin routes with a custom authentication (#336), with the headers of every response and CORS (#338),
-// the info of the cerver (#348) and the state of its workers (#355)
-static void test_receive_admin (void) {
+	unsigned int reads;
 
-	Cerver *cerver = test_receive_admin_cerver_create (true);
-	HttpCerver *http_cerver = (HttpCerver *) cerver->cerver_data;
+} TestReceiveArrive;
 
-	Worker *worker = worker_create ();
-	test_check_ptr (worker);
-	worker_set_name (worker, admin_worker_name);
-	http_cerver_register_admin_worker (http_cerver, worker);
+static TestReceiveArrive arrive;
 
-	test_check_unsigned_eq (http_cerver_init (http_cerver), 0, NULL);
+// the bytes arrive after a wait that found nothing, and the time of the loop is already late
+static u64 test_receive_arrive_clock (void) {
 
-	static const char *paths[] = {
-		"/api/cerver/info", "/api/cerver/stats", "/api/cerver/stats/filesystems", "/api/cerver/stats/workers"
-	};
+	arrive.reads += 1;
 
-	for (size_t i = 0; i < (sizeof (paths) / sizeof (const char *)); i++) {
-		test_receive_admin_get (cerver, paths[i], "bad");
-		test_receive_expect (test_receive_status_is ("401"));
-		test_receive_expect (observed.n_authentications == 1);
+	if (arrive.reads == TEST_RECEIVE_ARRIVE_READ) {
+		const size_t length = strlen (arrive.bytes);
+		for (unsigned int idx = 0; idx < arrive.count; idx++) {
+			test_check (
+				send (arrive.fds[idx], arrive.bytes, length, MSG_NOSIGNAL) == (ssize_t) length,
+				"the late bytes were not sent"
+			);
+		}
 
-		test_receive_admin_get (cerver, paths[i], valid_authorization);
-		test_receive_expect (test_receive_status_is ("200"));
-		test_receive_expect (observed.n_authentications == 1);
-		test_receive_expect (test_receive_has_header ("Server: Test Admin\r\n"));
-		test_receive_expect (test_receive_has_header ("Access-Control-Allow-Origin: " TEST_RECEIVE_ALLOWED_ORIGIN "\r\n"));
-		test_receive_expect (test_receive_has_header ("Access-Control-Allow-Credentials: true\r\n"));
+		manual_clock += arrive.late;
 	}
 
-	test_receive_expect (strstr (result.response, admin_worker_name) != NULL);
-	test_receive_expect (strstr (result.response, worker_state_to_string (worker_get_state (worker))) != NULL);
+	if (arrive.reads > TEST_RECEIVE_ARRIVE_READ) manual_clock += arrive.look;
 
-	test_receive_admin_get (cerver, "/api/cerver/info", valid_authorization);
-	test_receive_expect (strstr (result.response, "\"name\": \"test-receive-admin\"") != NULL);
-	test_receive_expect (strstr (result.response, "\"name\": \"" CERVER_VERSION_NAME "\"") != NULL);
-	test_receive_expect (strstr (result.response, "\"time_started\": ") != NULL);
-	test_receive_expect (strstr (result.response, "\"uptime\": ") != NULL);
+	return manual_clock;
 
-	(void) cerver_teardown (cerver);
-	worker_delete (worker);
+}
 
-	// without its info route
-	cerver = test_receive_admin_cerver_create (false);
-	test_check_unsigned_eq (http_cerver_init ((HttpCerver *) cerver->cerver_data), 0, NULL);
+static unsigned int test_receive_manual_submit (
+	EventDispatcher *dispatcher, struct HttpConnection *connection
+) {
 
-	test_receive_admin_get (cerver, "/api/cerver/info", valid_authorization);
-	test_receive_expect (observed.n_authentications == 0);
-	test_receive_expect (strstr (result.response, "time_started") == NULL);
+	TestReceiveManual *jobs = (TestReceiveManual *) dispatcher->data;
 
-	test_receive_admin_get (cerver, "/api/cerver/stats", valid_authorization);
+	const unsigned int taken = __atomic_load_n (&jobs->n_taken, __ATOMIC_ACQUIRE);
+
+	unsigned int retval = 1;
+
+	if (__atomic_load_n (&jobs->places, __ATOMIC_ACQUIRE) && (taken < TEST_RECEIVE_MANUAL_JOBS)) {
+		jobs->taken[taken] = connection;
+		jobs->fds[taken] = connection->peer->socket->sock_fd;
+
+		(void) __atomic_sub_fetch (&jobs->places, 1, __ATOMIC_RELEASE);
+		__atomic_store_n (&jobs->n_taken, taken + 1, __ATOMIC_RELEASE);
+
+		retval = 0;
+	}
+
+	return retval;
+
+}
+
+static bool test_receive_manual_is_full (const EventDispatcher *dispatcher) {
+
+	const TestReceiveManual *jobs = (const TestReceiveManual *) dispatcher->data;
+
+	return !__atomic_load_n (&jobs->places, __ATOMIC_ACQUIRE);
+
+}
+
+static bool test_receive_manual_is_awaited (const EventDispatcher *dispatcher) {
+
+	return ((const TestReceiveManual *) dispatcher->data)->awaited;
+
+}
+
+static unsigned int test_receive_manual_taken (void) {
+
+	return __atomic_load_n (&manual.n_taken, __ATOMIC_ACQUIRE);
+
+}
+
+// a place of the dispatcher is free: a job left its queue
+static void test_receive_manual_place (void) {
+
+	(void) __atomic_add_fetch (&manual.places, 1, __ATOMIC_RELEASE);
+
+}
+
+// a loop whose jobs are taken by the dispatcher of these tests, with the places that it starts with
+static void test_receive_manual_start (Cerver *cerver, const unsigned int places) {
+
+	(void) memset (&manual, 0, sizeof (TestReceiveManual));
+	manual.places = places;
+
+	receive_dispatcher.submit = test_receive_manual_submit;
+	receive_dispatcher.is_full = test_receive_manual_is_full;
+	receive_dispatcher.is_awaited = test_receive_manual_is_awaited;
+	receive_dispatcher.data = &manual;
+
+	receive_loop = event_loop_create (cerver, &receive_dispatcher);
+	test_check_ptr (receive_loop);
+
+}
+
+// a client whose request is complete when the loop takes its connection: the loop reads it at once
+// and submits its job; returns the socket of the client and gives the one of the loop
+static int test_receive_manual_client (int *server_fd) {
+
+	int fds[2] = { -1, -1 };
+	test_check_int_eq (socketpair (AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, fds), 0, NULL);
+
+	const size_t request_length = strlen (manual_request);
+	test_check (
+		send (fds[TEST_RECEIVE_CLIENT], manual_request, request_length, MSG_NOSIGNAL) == (ssize_t) request_length,
+		"the request was not sent"
+	);
+
+	struct sockaddr_storage address;
+	(void) memset (&address, 0, sizeof (struct sockaddr_storage));
+
+	test_check_unsigned_eq (event_loop_adopt (receive_loop, fds[TEST_RECEIVE_SERVER], &address, 0), 0, NULL);
+
+	*server_fd = fds[TEST_RECEIVE_SERVER];
+
+	return fds[TEST_RECEIVE_CLIENT];
+
+}
+
+// the job of a request runs like in a thread of the pool, that also ends its connection
+static void test_receive_manual_work (const unsigned int job) {
+
+	http_connection_work (manual.taken[job]);
+
+}
+
+static void test_receive_manual_response (const int client_fd, const char *status) {
+
+	(void) memset (&result, 0, sizeof (TestReceiveResult));
+
+	test_receive_read_response (client_fd);
+	(void) close (client_fd);
+
+	test_receive_expect (test_receive_status_is (status));
+
+}
+
+// the parked request of the loop loses its timer: its loop has nothing to wait for but a wake up
+static void test_receive_manual_parked_forever (void) {
+
+	test_check_unsigned_eq (event_loop_parked (receive_loop), 1, NULL);
+	const EventLane *lane = &receive_loop->lanes[EVENT_LOOP_LANE_DEFAULT];
+
+	test_check_ptr (lane->parked_head);
+
+	event_wheel_remove (&receive_loop->wheel, &lane->parked_head->timer);
+
+}
+
+// one step of a loop in its thread, that waits in its poller as long as it has to
+static void *test_receive_manual_step (void *loop_ptr) {
+
+	(void) event_loop_step ((EventLoop *) loop_ptr, EVENT_POLLER_WAIT_FOREVER);
+
+	return NULL;
+
+}
+
+// waits until the loop told that it is going to wait in its poller
+static void test_receive_manual_wait_loop (EventLoop *loop) {
+
+	const struct timespec interval = { 0, TEST_WAIT_POLL_NANOSECONDS };
+	const double deadline = test_wait_now () + (double) TEST_RECEIVE_MANUAL_SECONDS;
+
+	bool waiting = false;
+	while (!waiting && (test_wait_now () < deadline)) {
+		(void) pthread_mutex_lock (&loop->completed_mutex);
+		waiting = loop->waiting;
+		(void) pthread_mutex_unlock (&loop->completed_mutex);
+
+		if (!waiting) (void) nanosleep (&interval, NULL);
+	}
+
+	test_check (waiting, "the loop does not wait in its poller");
+
+}
+
+// the requests that wait for a place of the pool get the places in the order that they arrived,
+// and a request that arrives when a place is free does not take it from them:
+// it got the place, and under a constant load the ones that waited were answered much later
+static void test_receive_loop_parked_order (Cerver *cerver) {
+
+	current_case = "loop: the parked requests take the places in their order";
+	current_mode = "whole";
+
+	test_receive_manual_start (cerver, 0);
+
+	int server_fds[TEST_RECEIVE_MANUAL_JOBS] = { -1, -1, -1, -1 };
+	int client_fds[TEST_RECEIVE_MANUAL_JOBS] = { -1, -1, -1, -1 };
+
+	for (unsigned int idx = 0; idx < TEST_RECEIVE_MANUAL_PARKED; idx++) {
+		client_fds[idx] = test_receive_manual_client (&server_fds[idx]);
+	}
+
+	test_check_unsigned_eq (event_loop_parked (receive_loop), TEST_RECEIVE_MANUAL_PARKED, NULL);
+	test_check_unsigned_eq (test_receive_manual_taken (), 0, NULL);
+
+	// a place is free when the last request arrives: it waits behind the parked ones
+	test_receive_manual_place ();
+
+	client_fds[TEST_RECEIVE_MANUAL_PARKED] = test_receive_manual_client (&server_fds[TEST_RECEIVE_MANUAL_PARKED]);
+
+	test_check_unsigned_eq (event_loop_parked (receive_loop), TEST_RECEIVE_MANUAL_JOBS, NULL);
+	test_check_unsigned_eq (test_receive_manual_taken (), 0, NULL);
+
+	// the loop gives each place to the request that has waited the most
+	for (unsigned int idx = 0; idx < TEST_RECEIVE_MANUAL_JOBS; idx++) {
+		if (idx) test_receive_manual_place ();
+
+		(void) event_loop_step (receive_loop, 0);
+
+		test_check_unsigned_eq (test_receive_manual_taken (), idx + 1, NULL);
+		test_check_int_eq (manual.fds[idx], server_fds[idx], NULL);
+		test_check_unsigned_eq (event_loop_parked (receive_loop), TEST_RECEIVE_MANUAL_JOBS - idx - 1, NULL);
+	}
+
+	for (unsigned int idx = 0; idx < TEST_RECEIVE_MANUAL_JOBS; idx++) {
+		test_receive_manual_work (idx);
+
+		test_receive_manual_response (client_fds[idx], "200");
+	}
+
+	test_receive_loop_end ();
+
+}
+
+// the jobs of the test that are not of a connection, in the order in which they got their places
+static unsigned int manual_waiters = 0;
+
+static unsigned int test_receive_manual_waiter_submit (EventWaiter *waiter) {
+
+	(void) __atomic_sub_fetch (&manual.places, 1, __ATOMIC_RELEASE);
+
+	manual_waiters += 1;
+	test_check_unsigned_eq (*(const unsigned int *) waiter->owner, manual_waiters, "a waiter lost its turn");
+
+	return 0;
+
+}
+
+// the parked requests and the jobs that are not of a connection take the places in turns, and a request that
+// arrives when only those jobs wait goes after them
+static void test_receive_loop_parked_turns (Cerver *cerver) {
+
+	current_case = "loop: the parked requests and the other jobs take turns";
+	current_mode = "whole";
+
+	test_receive_manual_start (cerver, 0);
+	manual_waiters = 0;
+
+	EventWaiter waiters[TEST_RECEIVE_MANUAL_PAIR];
+	unsigned int turns[TEST_RECEIVE_MANUAL_PAIR];
+	(void) memset (waiters, 0, sizeof (waiters));
+
+	for (unsigned int idx = 0; idx < TEST_RECEIVE_MANUAL_PAIR; idx++) {
+		turns[idx] = idx + 1;
+		waiters[idx].owner = &turns[idx];
+		waiters[idx].submit = test_receive_manual_waiter_submit;
+		event_loop_waiter_add (receive_loop, &waiters[idx]);
+	}
+
+	test_receive_manual_place ();
+
+	int server_fds[TEST_RECEIVE_MANUAL_PAIR] = { -1, -1 };
+	int client_fds[TEST_RECEIVE_MANUAL_PAIR] = { -1, -1 };
+	for (unsigned int idx = 0; idx < TEST_RECEIVE_MANUAL_PAIR; idx++) {
+		client_fds[idx] = test_receive_manual_client (&server_fds[idx]);
+	}
+
+	test_check_unsigned_eq (test_receive_manual_taken (), 0, "a request took the place of a job that waits");
+	test_check_unsigned_eq (event_loop_parked (receive_loop), 2 * TEST_RECEIVE_MANUAL_PAIR, NULL);
+
+	for (unsigned int idx = 0; idx < TEST_RECEIVE_MANUAL_PAIR; idx++) {
+		if (idx) test_receive_manual_place ();
+		(void) event_loop_step (receive_loop, 0);
+		test_check_unsigned_eq (test_receive_manual_taken (), idx + 1, NULL);
+		test_check_int_eq (manual.fds[idx], server_fds[idx], NULL);
+		test_check_unsigned_eq (manual_waiters, idx, NULL);
+
+		test_receive_manual_place ();
+		(void) event_loop_step (receive_loop, 0);
+		test_check_unsigned_eq (test_receive_manual_taken (), idx + 1, NULL);
+		test_check_unsigned_eq (manual_waiters, idx + 1, NULL);
+	}
+
+	test_check_unsigned_eq (event_loop_parked (receive_loop), 0, NULL);
+
+	for (unsigned int idx = 0; idx < TEST_RECEIVE_MANUAL_PAIR; idx++) {
+		test_receive_manual_work (idx);
+		test_receive_manual_response (client_fds[idx], "200");
+	}
+
+	test_receive_loop_end ();
+
+}
+
+// a request that waits for a place is answered with 503 when the wait of the cerver ends and not before,
+// and the one that the pool owns has no timer in its loop
+static void test_receive_loop_parked_timeout (Cerver *cerver) {
+
+	current_case = "loop: a parked request whose wait ends";
+	current_mode = "whole";
+
+	cerver_set_overload_wait_timeout (cerver, TEST_RECEIVE_MANUAL_WAIT);
+
+	const u64 rejected = CERVER_STATS_GET (cerver->stats->total_rejected_connections);
+
+	test_receive_manual_start (cerver, 1);
+
+	manual_clock = TEST_RECEIVE_MANUAL_CLOCK_START;
+	event_loop_set_clock (receive_loop, test_receive_manual_clock);
+
+	int server_fds[TEST_RECEIVE_MANUAL_PAIR] = { -1, -1 };
+	int client_fds[TEST_RECEIVE_MANUAL_PAIR] = { -1, -1 };
+
+	// the first request takes the place, the second one waits
+	client_fds[0] = test_receive_manual_client (&server_fds[0]);
+	client_fds[1] = test_receive_manual_client (&server_fds[1]);
+
+	test_check_unsigned_eq (test_receive_manual_taken (), 1, NULL);
+	test_check (!manual.taken[0]->timer.armed, "a connection of the pool has a timer in its loop");
+	test_check_unsigned_eq (event_loop_parked (receive_loop), 1, NULL);
+
+	// right before the end of the wait
+	manual_clock += TEST_RECEIVE_MANUAL_WAIT_MILLISECONDS - 1;
+	(void) event_loop_step (receive_loop, 0);
+
+	test_check_unsigned_eq (event_loop_parked (receive_loop), 1, NULL);
+	test_check_unsigned_eq (CERVER_STATS_GET (cerver->stats->total_rejected_connections), rejected, NULL);
+
+	// a timer expires at most a tick after its deadline
+	manual_clock += 1 + EVENT_WHEEL_TICK;
+	(void) event_loop_step (receive_loop, 0);
+
+	test_check_unsigned_eq (event_loop_parked (receive_loop), 0, NULL);
+	test_check_unsigned_eq (CERVER_STATS_GET (cerver->stats->total_rejected_connections), rejected + 1, NULL);
+
+	// its connection ended, only the one of the pool is left
+	test_check_unsigned_eq (event_loop_connections (receive_loop), 1, NULL);
+	test_check_unsigned_eq (test_receive_manual_taken (), 1, NULL);
+
+	test_receive_manual_response (client_fds[1], "503");
+
+	test_receive_manual_work (0);
+
+	test_receive_manual_response (client_fds[0], "200");
+
+	test_receive_loop_end ();
+
+	cerver_set_overload_wait_timeout (cerver, CERVER_DEFAULT_OVERLOAD_WAIT_TIMEOUT);
+
+}
+
+// a parked request whose pool has a place when its loop is late, after the end of its wait: it takes the place
+static void test_receive_loop_parked_late (Cerver *cerver) {
+
+	current_case = "loop: a parked request has a place when its loop is late";
+	current_mode = "whole";
+
+	cerver_set_overload_wait_timeout (cerver, TEST_RECEIVE_MANUAL_WAIT);
+
+	const u64 rejected = CERVER_STATS_GET (cerver->stats->total_rejected_connections);
+
+	test_receive_manual_start (cerver, 1);
+
+	manual_clock = TEST_RECEIVE_MANUAL_CLOCK_START;
+	event_loop_set_clock (receive_loop, test_receive_manual_clock);
+
+	int server_fds[TEST_RECEIVE_MANUAL_PAIR] = { -1, -1 };
+	int client_fds[TEST_RECEIVE_MANUAL_PAIR] = { -1, -1 };
+
+	client_fds[0] = test_receive_manual_client (&server_fds[0]);
+	client_fds[1] = test_receive_manual_client (&server_fds[1]);
+
+	test_check_unsigned_eq (test_receive_manual_taken (), 1, NULL);
+	test_check_unsigned_eq (event_loop_parked (receive_loop), 1, NULL);
+
+	test_receive_manual_place ();
+
+	manual_clock += TEST_RECEIVE_MANUAL_WAIT_MILLISECONDS + 1 + EVENT_WHEEL_TICK;
+	(void) event_loop_step (receive_loop, 0);
+
+	test_check_unsigned_eq (event_loop_parked (receive_loop), 0, NULL);
+	test_check_unsigned_eq (test_receive_manual_taken (), TEST_RECEIVE_MANUAL_PAIR, NULL);
+	test_check_unsigned_eq (CERVER_STATS_GET (cerver->stats->total_rejected_connections), rejected, NULL);
+
+	test_receive_manual_work (1);
+	test_receive_manual_response (client_fds[1], "200");
+
+	test_receive_manual_work (0);
+	test_receive_manual_response (client_fds[0], "200");
+
+	test_receive_loop_end ();
+
+	cerver_set_overload_wait_timeout (cerver, CERVER_DEFAULT_OVERLOAD_WAIT_TIMEOUT);
+
+}
+
+// a loop that waits in its poller with a parked request is woken up by the job that leaves the pool:
+// the request gets the place at once, not at the next tick of the timers
+static void test_receive_loop_parked_wake (Cerver *cerver) {
+
+	current_case = "loop: a place wakes the loop of a parked request up";
+	current_mode = "whole";
+
+	test_receive_manual_start (cerver, 1);
+
+	int server_fds[TEST_RECEIVE_MANUAL_PAIR] = { -1, -1 };
+	int client_fds[TEST_RECEIVE_MANUAL_PAIR] = { -1, -1 };
+
+	client_fds[0] = test_receive_manual_client (&server_fds[0]);
+	client_fds[1] = test_receive_manual_client (&server_fds[1]);
+
+	test_check_unsigned_eq (test_receive_manual_taken (), 1, NULL);
+
+	test_receive_manual_parked_forever ();
+
+	pthread_t thread;
+	test_check_int_eq (pthread_create (&thread, NULL, test_receive_manual_step, receive_loop), 0, NULL);
+
+	test_receive_manual_wait_loop (receive_loop);
+
+	// a thread of the pool takes the first job: its place is free and it tells the loops
+	test_receive_manual_place ();
+	test_receive_manual_work (0);
+
+	test_check_unsigned_eq (
+		test_wait_counter (&manual.n_taken, TEST_RECEIVE_MANUAL_PAIR, TEST_RECEIVE_MANUAL_SECONDS),
+		TEST_RECEIVE_MANUAL_PAIR, "the loop was not woken up"
+	);
+
+	test_check_int_eq (pthread_join (thread, NULL), 0, NULL);
+
+	test_check_unsigned_eq (event_loop_parked (receive_loop), 0, NULL);
+	test_check_int_eq (manual.fds[1], server_fds[1], NULL);
+
+	test_receive_manual_response (client_fds[0], "200");
+
+	test_receive_manual_work (1);
+
+	test_receive_manual_response (client_fds[1], "200");
+
+	test_receive_loop_end ();
+
+}
+
+// a place that was freed before the loop told that it waits wakes nobody up (the loop was running):
+// the loop finds it before it waits, a loop without timers waited forever with the place free
+static void test_receive_loop_parked_place (Cerver *cerver) {
+
+	current_case = "loop: a place that was freed before the loop waits";
+	current_mode = "whole";
+
+	test_receive_manual_start (cerver, 0);
+
+	int server_fd = -1;
+	const int client_fd = test_receive_manual_client (&server_fd);
+
+	test_check_unsigned_eq (test_receive_manual_taken (), 0, NULL);
+
+	test_receive_manual_parked_forever ();
+
+	test_receive_manual_place ();
+
+	pthread_t thread;
+	test_check_int_eq (pthread_create (&thread, NULL, test_receive_manual_step, receive_loop), 0, NULL);
+
+	test_check_unsigned_eq (
+		test_wait_counter (&manual.n_taken, 1, TEST_RECEIVE_MANUAL_SECONDS), 1,
+		"the loop waits with a place for its parked request"
+	);
+
+	test_check_int_eq (pthread_join (thread, NULL), 0, NULL);
+
+	test_check_unsigned_eq (event_loop_parked (receive_loop), 0, NULL);
+	test_check_int_eq (manual.fds[0], server_fd, NULL);
+
+	test_receive_manual_work (0);
+
+	test_receive_manual_response (client_fd, "200");
+
+	test_receive_loop_end ();
+
+}
+
+static void test_receive_loop_parked (Cerver *cerver) {
+
+	test_receive_loop_parked_order (cerver);
+
+	test_receive_loop_parked_turns (cerver);
+	test_receive_loop_parked_timeout (cerver);
+	test_receive_loop_parked_late (cerver);
+	test_receive_loop_parked_wake (cerver);
+	test_receive_loop_parked_place (cerver);
+
+}
+
+#pragma endregion
+
+#pragma region accept
+
+// the clients that wait in the listening socket of the loop
+#define TEST_RECEIVE_ACCEPT_CLIENTS				8
+
+// the fds that the process can still open when the loop accepts them
+#define TEST_RECEIVE_ACCEPT_PLACES				2
+
+// the clients that the loop can not accept
+#define TEST_RECEIVE_ACCEPT_REJECTED			(TEST_RECEIVE_ACCEPT_CLIENTS - TEST_RECEIVE_ACCEPT_PLACES)
+
+// the milliseconds that a client waits for its connection to be closed
+#define TEST_RECEIVE_ACCEPT_WAIT				1024
+
+// the listeners that take turns, the clients that wait in each one and the times that each one goes first
+#define TEST_RECEIVE_TURN_LISTENERS				4
+#define TEST_RECEIVE_TURN_CLIENTS				8
+#define TEST_RECEIVE_TURN_ROUNDS				3
+
+// the most places that are freed at once
+#define TEST_RECEIVE_TURN_PLACES				2
+
+// the most pauses that end without a place before each one that is freed
+#define TEST_RECEIVE_TURN_PAUSES				2
+
+// valgrind runs the binary with its preload, and it keeps fds of its own
+#define TEST_RECEIVE_PRELOAD_VARIABLE			"LD_PRELOAD"
+#define TEST_RECEIVE_VALGRIND_PRELOAD			"vgpreload"
+
+// under valgrind the fds that the process gets are not the next ones, so the limit can not be the next fds
+static bool test_receive_accept_limit_is_valid (void) {
+
+	const char *preload = getenv (TEST_RECEIVE_PRELOAD_VARIABLE);
+
+	return !(preload && strstr (preload, TEST_RECEIVE_VALGRIND_PRELOAD));
+
+}
+
+// a socket that listens in a port of the loopback that the system chooses, and its address
+static int test_receive_accept_listen (struct sockaddr_in *address) {
+
+	const int listen_fd = socket (AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
+	test_check (listen_fd > -1, "socket () failed");
+
+	(void) memset (address, 0, sizeof (struct sockaddr_in));
+	address->sin_family = AF_INET;
+	address->sin_addr.s_addr = htonl (INADDR_LOOPBACK);
+
+	socklen_t address_length = sizeof (struct sockaddr_in);
+
+	test_check_int_eq (bind (listen_fd, (const struct sockaddr *) address, address_length), 0, NULL);
+	test_check_int_eq (listen (listen_fd, TEST_RECEIVE_ACCEPT_CLIENTS), 0, NULL);
+	test_check_int_eq (getsockname (listen_fd, (struct sockaddr *) address, &address_length), 0, NULL);
+
+	return listen_fd;
+
+}
+
+// a client whose connection waits in the listening socket: it is complete before it is accepted
+static int test_receive_accept_client (const struct sockaddr_in *address) {
+
+	const int client_fd = socket (AF_INET, SOCK_STREAM, 0);
+	test_check (client_fd > -1, "socket () failed");
+
+	test_check_int_eq (
+		connect (client_fd, (const struct sockaddr *) address, sizeof (struct sockaddr_in)), 0, NULL
+	);
+
+	return client_fd;
+
+}
+
+// the process can only open the fds of the connections that the loop can accept;
+// returns the limit that it had
+static rlim_t test_receive_accept_limit_set (const int listen_fd) {
+
+	struct rlimit limit;
+	test_check_int_eq (getrlimit (RLIMIT_NOFILE, &limit), 0, NULL);
+
+	const rlim_t previous = limit.rlim_cur;
+
+	// the next fd that the process gets, the limit counts the numbers of the fds
+	const int next_fd = dup (listen_fd);
+	test_check (next_fd > -1, "dup () failed");
+	(void) close (next_fd);
+
+	limit.rlim_cur = (rlim_t) next_fd + TEST_RECEIVE_ACCEPT_PLACES;
+	test_check_int_eq (setrlimit (RLIMIT_NOFILE, &limit), 0, NULL);
+
+	return previous;
+
+}
+
+static void test_receive_accept_limit_restore (const rlim_t previous) {
+
+	struct rlimit limit;
+	test_check_int_eq (getrlimit (RLIMIT_NOFILE, &limit), 0, NULL);
+
+	limit.rlim_cur = previous;
+	test_check_int_eq (setrlimit (RLIMIT_NOFILE, &limit), 0, NULL);
+
+}
+
+// returns whether the connection of the client was closed by its peer
+static bool test_receive_accept_is_closed (const int client_fd) {
+
+	struct pollfd poll_fd = { client_fd, POLLIN, 0 };
+	char byte = 0;
+
+	return (poll (&poll_fd, 1, TEST_RECEIVE_ACCEPT_WAIT) > 0)
+		&& (recv (client_fd, &byte, sizeof (byte), MSG_DONTWAIT) == 0);
+
+}
+
+// a loop without fds rejects in one step every connection that waits in its listening socket:
+// it rejected one each time that its accept came back from its pause, and the rest waited in the
+// listen backlog for seconds
+static void test_receive_loop_out_of_fds (Cerver *cerver) {
+
+	if (!test_receive_accept_limit_is_valid ()) return;
+
+	current_case = "loop: the connections that wait when the process has no fds";
+	current_mode = "whole";
+
+	test_receive_loop_start (cerver);
+
+	struct sockaddr_in address;
+	const int listen_fd = test_receive_accept_listen (&address);
+
+	test_check_unsigned_eq (event_loop_listen (receive_loop, 0, listen_fd, false), 0, NULL);
+
+	int client_fds[TEST_RECEIVE_ACCEPT_CLIENTS];
+	for (unsigned int idx = 0; idx < TEST_RECEIVE_ACCEPT_CLIENTS; idx++) {
+		client_fds[idx] = test_receive_accept_client (&address);
+	}
+
+	const u64 rejected = CERVER_STATS_GET (cerver->stats->total_rejected_connections);
+
+	const rlim_t limit = test_receive_accept_limit_set (listen_fd);
+
+	(void) event_loop_step (receive_loop, 0);
+
+	test_receive_accept_limit_restore (limit);
+
+	// the loop has the connections that it had fds for, the rest were accepted with the reserve fd and closed
+	test_check_unsigned_eq (event_loop_connections (receive_loop), TEST_RECEIVE_ACCEPT_PLACES, NULL);
+	test_check_unsigned_eq (
+		CERVER_STATS_GET (cerver->stats->total_rejected_connections), rejected + TEST_RECEIVE_ACCEPT_REJECTED, NULL
+	);
+
+	unsigned int closed = 0;
+	for (unsigned int idx = TEST_RECEIVE_ACCEPT_PLACES; idx < TEST_RECEIVE_ACCEPT_CLIENTS; idx++) {
+		if (test_receive_accept_is_closed (client_fds[idx])) closed += 1;
+	}
+
+	test_check_unsigned_eq (closed, TEST_RECEIVE_ACCEPT_REJECTED, NULL);
+
+	// the clients leave and the loop ends the connections that it accepted
+	for (unsigned int idx = 0; idx < TEST_RECEIVE_ACCEPT_CLIENTS; idx++) (void) close (client_fds[idx]);
+
+	for (
+		unsigned int steps = 0;
+		event_loop_connections (receive_loop) && (steps < TEST_RECEIVE_LOOP_STEPS);
+		steps++
+	) {
+		(void) event_loop_step (receive_loop, TEST_RECEIVE_LOOP_WAIT);
+	}
+
+	test_receive_loop_end ();
+
+	(void) close (listen_fd);
+
+}
+
+#pragma endregion
+
+#pragma region kept
+
+// the connections of an event loop that are kept between requests, with the dispatcher and the clock
+// of the parked tests: the test runs each job like a thread of the pool and moves the time
+
+// the milliseconds that the cerver of these tests keeps an idle connection
+#define TEST_RECEIVE_KEPT_TIMEOUT				(1 << 12)
+
+// the ticks of the timers that a loop is late after that time
+#define TEST_RECEIVE_LATE_TICKS					2
+
+// more connections than the events that a wait of the poller reports
+#define TEST_RECEIVE_LATE_BATCH					(EVENT_POLLER_DEFAULT_EVENTS + (EVENT_POLLER_DEFAULT_EVENTS >> 2))
+
+// the connections of a loop whose looks take long and handle one of them each, and the looks that fit in a tick
+#define TEST_RECEIVE_SLOW_CONNECTIONS			8
+#define TEST_RECEIVE_SLOW_LOOKS					2
+
+// the requests that a connection of the limit test handles
+#define TEST_RECEIVE_KEPT_REQUESTS				2
+
+static const char *kept_close_request = {
+	"GET /v2/render HTTP/1.1\r\nHost: localhost:8080\r\nConnection: close\r\n\r\n"
+};
+
+static const char *kept_pipelined_requests = {
+	"GET /v2/render HTTP/1.1\r\nHost: localhost:8080\r\n\r\n"
+	"GET /v2/items HTTP/1.1\r\nHost: localhost:8080\r\n\r\n"
+	"GET /v2/render HTTP/1.1\r\nHost: localhost:8080\r\n\r\n"
+};
+
+// a loop of a cerver that keeps its connections, with a place for the job of each request
+static void test_receive_kept_start (Cerver *cerver, const unsigned int places) {
+
+	HttpCerver *http_cerver = (HttpCerver *) cerver->cerver_data;
+
+	http_cerver_set_keep_alive (http_cerver, true);
+	http_cerver_set_keep_alive_timeout_milliseconds (http_cerver, TEST_RECEIVE_KEPT_TIMEOUT);
+
+	// the thread that answers a request gives its connection back at once, the tests of a thread that follows
+	// its connection have their own start
+	http_cerver_set_keep_alive_follow (http_cerver, 0);
+
+	// the loop reads the next request of an idle connection, the tests of the pool that reads it have their own start
+	http_cerver_set_keep_alive_pool_read (http_cerver, false);
+
+	test_receive_manual_start (cerver, places);
+
+	manual_clock = TEST_RECEIVE_MANUAL_CLOCK_START;
+	event_loop_set_clock (receive_loop, test_receive_manual_clock);
+
+}
+
+static void test_receive_kept_end (Cerver *cerver) {
+
+	HttpCerver *http_cerver = (HttpCerver *) cerver->cerver_data;
+
+	test_receive_loop_end ();
+
+	http_cerver_set_keep_alive (http_cerver, false);
+	http_cerver_set_keep_alive_timeout (http_cerver, 0);
+	http_cerver_set_keep_alive_requests (http_cerver, HTTP_CERVER_DEFAULT_KEEP_ALIVE_REQUESTS);
+	http_cerver_set_keep_alive_follow (http_cerver, HTTP_CERVER_DEFAULT_KEEP_ALIVE_FOLLOW);
+	http_cerver_set_keep_alive_pool_read (http_cerver, HTTP_CERVER_DEFAULT_KEEP_ALIVE_POOL_READ);
+
+}
+
+// reads the response that the client has, its connection stays open
+static void test_receive_kept_response (const int client_fd, const char *status) {
+
+	(void) memset (&result, 0, sizeof (TestReceiveResult));
+
+	ssize_t received = 0;
+	while (
+		(result.response_len < (TEST_RECEIVE_RESPONSE_SIZE - 1))
+		&& ((received = recv (
+			client_fd, result.response + result.response_len,
+			TEST_RECEIVE_RESPONSE_SIZE - 1 - result.response_len, MSG_DONTWAIT
+		)) > 0)
+	) {
+		result.response_len += (size_t) received;
+	}
+
+	result.response[result.response_len] = '\0';
+
+	test_receive_expect (test_receive_status_is (status));
+	test_receive_expect (test_receive_count_responses () == 1);
+
+}
+
+// the cerver closed its side of the connection, and it sent nothing before that
+static void test_receive_kept_expect_closed (const int client_fd) {
+
+	char byte = 0;
+	test_check (recv (client_fd, &byte, sizeof (byte), MSG_DONTWAIT) == 0, "the connection was not closed");
+
+}
+
+static void test_receive_kept_expect_open (const int client_fd) {
+
+	char byte = 0;
+	test_check (
+		(recv (client_fd, &byte, sizeof (byte), MSG_DONTWAIT) < 0) && (errno == EAGAIN),
+		"the connection was closed, or it has bytes that were not expected"
+	);
+
+}
+
+// a connection whose request was answered goes back to its loop and waits idle for the next one:
+// it is not pending (a drain does not wait for it), its next request is handled like the first one,
+// and the time that it waited idle is not the time of its request
+static void test_receive_loop_kept_idle (Cerver *cerver) {
+
+	current_case = "loop: a connection that is kept waits idle for its next request";
+	current_mode = "whole";
+
+	const HttpCerver *http_cerver = (const HttpCerver *) cerver->cerver_data;
+	const size_t reused = __atomic_load_n (&http_cerver->n_reused_connections, __ATOMIC_RELAXED);
+
+	test_receive_kept_start (cerver, TEST_RECEIVE_MANUAL_JOBS);
+
+	int server_fd = -1;
+	const int client_fd = test_receive_manual_client (&server_fd);
+
+	test_check_unsigned_eq (test_receive_manual_taken (), 1, NULL);
+
+	test_receive_manual_work (0);
+
+	// the thread that answered its request gave it to the idle ones of its loop by itself:
+	// the loop has nothing to do for it until its client sends its next request
+	test_check_unsigned_eq (event_loop_idle (receive_loop), 1, NULL);
+	test_check_unsigned_eq (event_loop_pending (receive_loop), 0, NULL);
+	test_check_unsigned_eq (event_loop_connections (receive_loop), 1, NULL);
+	test_check (!manual.taken[0]->timer.armed, "an idle connection has a timer in its loop");
+
+	(void) event_loop_step (receive_loop, 0);
+
+	test_check_unsigned_eq (event_loop_idle (receive_loop), 1, NULL);
+	test_check_unsigned_eq (event_loop_connections (receive_loop), 1, NULL);
+
+	test_receive_kept_response (client_fd, "200");
+	test_receive_expect (!test_receive_has_header ("Connection"));
+	test_receive_kept_expect_open (client_fd);
+
+	// most of its time passes, then its next request arrives: the headers timeout starts with it
+	manual_clock += TEST_RECEIVE_KEPT_TIMEOUT - 1;
+	(void) event_loop_step (receive_loop, 0);
+
+	test_check_unsigned_eq (event_loop_idle (receive_loop), 1, NULL);
+
+	const size_t request_length = strlen (manual_request);
+	test_check (
+		send (client_fd, manual_request, request_length, MSG_NOSIGNAL) == (ssize_t) request_length,
+		"the second request was not sent"
+	);
+
+	(void) event_loop_step (receive_loop, 0);
+
+	test_check_unsigned_eq (event_loop_idle (receive_loop), 0, NULL);
+	test_check_unsigned_eq (test_receive_manual_taken (), TEST_RECEIVE_MANUAL_PAIR, NULL);
+	test_check_int_eq (manual.fds[1], server_fd, NULL);
+
+	test_receive_manual_work (1);
+	(void) event_loop_step (receive_loop, 0);
+
+	test_receive_kept_response (client_fd, "200");
+	test_check_unsigned_eq (event_loop_idle (receive_loop), 1, NULL);
+
+	test_check_unsigned_eq (
+		__atomic_load_n (&http_cerver->n_reused_connections, __ATOMIC_RELAXED), reused + 1, NULL
+	);
+
+	// its client leaves while it is idle: there is no request to count
+	const size_t incompleted = http_cerver->n_incompleted_requests;
+	const u64 idle_closed = event_loop_idle_closed_total (receive_loop);
+
+	(void) close (client_fd);
+	(void) event_loop_step (receive_loop, 0);
+
+	test_check_unsigned_eq (event_loop_connections (receive_loop), 0, NULL);
+	test_check_unsigned_eq (event_loop_idle (receive_loop), 0, NULL);
+	test_check_unsigned_eq (http_cerver->n_incompleted_requests, incompleted, NULL);
+	test_check_unsigned_eq (event_loop_idle_closed_total (receive_loop), idle_closed + 1, NULL);
+
+	test_receive_kept_end (cerver);
+
+}
+
+// an idle connection is closed when the time that the cerver keeps it ends and not before,
+// without a response: its client sees the end of the connection, and the loop ends it when its client does
+static void test_receive_loop_kept_timeout (Cerver *cerver) {
+
+	current_case = "loop: an idle connection whose time ends";
+	current_mode = "whole";
+
+	test_receive_kept_start (cerver, TEST_RECEIVE_MANUAL_JOBS);
+
+	int server_fd = -1;
+	const int client_fd = test_receive_manual_client (&server_fd);
+
+	test_receive_manual_work (0);
+	(void) event_loop_step (receive_loop, 0);
+
+	test_receive_kept_response (client_fd, "200");
+
+	// right before the end of its time
+	manual_clock += TEST_RECEIVE_KEPT_TIMEOUT - 1;
+	(void) event_loop_step (receive_loop, 0);
+
+	test_check_unsigned_eq (event_loop_idle (receive_loop), 1, NULL);
+	test_receive_kept_expect_open (client_fd);
+
+	const u64 idle_closed = event_loop_idle_closed_total (receive_loop);
+
+	// the loop checks its idle connections every few milliseconds, with a timer that expires
+	// at most a tick after its deadline
+	manual_clock += 1 + EVENT_LOOP_IDLE_SWEEP + EVENT_WHEEL_TICK;
+	(void) event_loop_step (receive_loop, 0);
+
+	test_check_unsigned_eq (event_loop_idle (receive_loop), 0, NULL);
+	test_receive_kept_expect_closed (client_fd);
+
+	// the loop waits for the end of its client, so its close never answers with a reset
+	test_check_unsigned_eq (event_loop_connections (receive_loop), 1, NULL);
+
+	(void) close (client_fd);
+	(void) event_loop_step (receive_loop, 0);
+
+	test_check_unsigned_eq (event_loop_connections (receive_loop), 0, NULL);
+	test_check_unsigned_eq (event_loop_idle_closed_total (receive_loop), idle_closed + 1, NULL);
+
+	test_receive_kept_end (cerver);
+
+}
+
+// the handler answers before it reads the body of its request: its connection is closed, but it was never idle
+static void test_receive_loop_kept_unread (Cerver *cerver) {
+
+	current_case = "loop: a connection whose body was not read";
+	current_mode = "whole";
+
+	test_receive_kept_start (cerver, TEST_RECEIVE_MANUAL_JOBS);
+
+	const u64 idle_closed = event_loop_idle_closed_total (receive_loop);
+
+	const char *render = manual_request;
+	manual_request = "POST /v2/unread HTTP/1.1\r\nHost: localhost:8080\r\nContent-Length: 50\r\n\r\nshort";
+
+	int server_fd = -1;
+	const int client_fd = test_receive_manual_client (&server_fd);
+
+	manual_request = render;
+
+	test_receive_manual_work (0);
+	(void) event_loop_step (receive_loop, 0);
+
+	test_receive_manual_response (client_fd, "200");
+
+	// the client left after its response, and the loop did not see it yet
+	test_check_unsigned_eq (event_loop_connections (receive_loop), 1, NULL);
+	test_check_unsigned_eq (event_loop_idle (receive_loop), 0, NULL);
+
+	(void) event_loop_step (receive_loop, 0);
+
+	test_check_unsigned_eq (event_loop_connections (receive_loop), 0, NULL);
+	test_check_unsigned_eq (event_loop_idle_closed_total (receive_loop), idle_closed, NULL);
+
+	test_receive_kept_end (cerver);
+
+}
+
+// one step of a loop whose thread falls behind after its wait, more than the time of its connections
+static void test_receive_late_step (const int *client_fds, const unsigned int count, const char *bytes) {
+
+	arrive.fds = client_fds;
+	arrive.count = count;
+	arrive.bytes = bytes;
+	arrive.late = TEST_RECEIVE_KEPT_TIMEOUT + EVENT_LOOP_IDLE_SWEEP + (TEST_RECEIVE_LATE_TICKS * EVENT_WHEEL_TICK);
+	arrive.reads = 0;
+
+	// not event_loop_set_clock (): it starts the timers again
+	receive_loop->clock = test_receive_arrive_clock;
+
+	(void) event_loop_step (receive_loop, 0);
+
+	receive_loop->clock = test_receive_manual_clock;
+
+}
+
+// a connection without a whole request: the bytes that it sent first, then what arrives late
+static void test_receive_late_connection (Cerver *cerver, const char *first, const char *late, const char *status) {
+
+	HttpCerver *http_cerver = (HttpCerver *) cerver->cerver_data;
+	http_cerver_set_idle_timeout_milliseconds (http_cerver, TEST_RECEIVE_KEPT_TIMEOUT);
+
+	test_receive_kept_start (cerver, TEST_RECEIVE_MANUAL_JOBS);
+
+	int fds[TEST_RECEIVE_MANUAL_PAIR] = { -1, -1 };
+	test_check_int_eq (socketpair (AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, fds), 0, NULL);
+	const int client_fd = fds[TEST_RECEIVE_CLIENT];
+
+	const size_t length = strlen (first);
+	test_check (send (client_fd, first, length, MSG_NOSIGNAL) == (ssize_t) length, "the first bytes were not sent");
+
+	struct sockaddr_storage address;
+	(void) memset (&address, 0, sizeof (struct sockaddr_storage));
+	test_check_unsigned_eq (event_loop_adopt (receive_loop, fds[TEST_RECEIVE_SERVER], &address, 0), 0, NULL);
+
+	(void) event_loop_step (receive_loop, 0);
+
+	test_receive_late_step (&client_fd, 1, late);
+
+	const unsigned int handled = status ? 1 : 0;
+	test_check_unsigned_eq (test_receive_manual_taken (), handled, NULL);
+
+	if (status) {
+		test_receive_manual_work (0);
+		(void) event_loop_step (receive_loop, 0);
+		test_receive_kept_response (client_fd, status);
+	}
+
+	else test_receive_kept_expect_closed (client_fd);
+
+	(void) close (client_fd);
+	(void) event_loop_step (receive_loop, 0);
+	test_check_unsigned_eq (event_loop_connections (receive_loop), 0, NULL);
+
+	test_receive_kept_end (cerver);
+
+	http_cerver_set_idle_timeout_milliseconds (http_cerver, HTTP_CERVER_DEFAULT_IDLE_TIMEOUT_MILLISECONDS);
+
+}
+
+// a connection that sent nothing yet, returns the socket of its client
+static int test_receive_late_client (void) {
+
+	int fds[TEST_RECEIVE_MANUAL_PAIR] = { -1, -1 };
+	test_check_int_eq (socketpair (AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, fds), 0, NULL);
+
+	struct sockaddr_storage address;
+	(void) memset (&address, 0, sizeof (struct sockaddr_storage));
+	test_check_unsigned_eq (event_loop_adopt (receive_loop, fds[TEST_RECEIVE_SERVER], &address, 0), 0, NULL);
+
+	return fds[TEST_RECEIVE_CLIENT];
+
+}
+
+// more connections than the ones that a wait of the poller reports, all of them with the start of their request
+// when their loop is late: it looks again until it read them all, and none of them expires
+static void test_receive_loop_late_batch (Cerver *cerver) {
+
+	current_case = "loop: more connections than a wait of the poller when their loop is late";
+	current_mode = "whole";
+
+	HttpCerver *http_cerver = (HttpCerver *) cerver->cerver_data;
+	http_cerver_set_idle_timeout_milliseconds (http_cerver, TEST_RECEIVE_KEPT_TIMEOUT);
+
+	const size_t timeouts = CERVER_STATS_GET (http_cerver->n_timeout_requests);
+
+	test_receive_kept_start (cerver, TEST_RECEIVE_MANUAL_JOBS);
+
+	int client_fds[TEST_RECEIVE_LATE_BATCH];
+	for (unsigned int idx = 0; idx < TEST_RECEIVE_LATE_BATCH; idx++) client_fds[idx] = test_receive_late_client ();
+
+	(void) event_loop_step (receive_loop, 0);
+
+	test_receive_late_step (client_fds, TEST_RECEIVE_LATE_BATCH, "GET");
+
+	test_check_unsigned_eq (event_loop_connections (receive_loop), TEST_RECEIVE_LATE_BATCH, NULL);
+	test_check_unsigned_eq (CERVER_STATS_GET (http_cerver->n_timeout_requests), timeouts, NULL);
+
+	for (unsigned int idx = 0; idx < TEST_RECEIVE_LATE_BATCH; idx++) (void) close (client_fds[idx]);
+
+	for (unsigned int steps = 0; event_loop_connections (receive_loop) && (steps < TEST_RECEIVE_LATE_BATCH); steps++) {
+		(void) event_loop_step (receive_loop, 0);
+	}
+
+	test_check_unsigned_eq (event_loop_connections (receive_loop), 0, NULL);
+
+	test_receive_kept_end (cerver);
+
+	http_cerver_set_idle_timeout_milliseconds (http_cerver, HTTP_CERVER_DEFAULT_IDLE_TIMEOUT_MILLISECONDS);
+
+}
+
+// the looks of a loop that is late take long and each one finds something: it stops looking when the time of a tick
+// passed, with connections that are still ready, and its timers expire in that same step
+static void test_receive_loop_late_slow (Cerver *cerver) {
+
+	current_case = "loop: the looks of a late loop take longer than a tick of its timers";
+	current_mode = "whole";
+
+	HttpCerver *http_cerver = (HttpCerver *) cerver->cerver_data;
+	http_cerver_set_idle_timeout_milliseconds (http_cerver, TEST_RECEIVE_KEPT_TIMEOUT);
+
+	test_receive_kept_start (cerver, TEST_RECEIVE_MANUAL_JOBS);
+
+	int client_fds[TEST_RECEIVE_SLOW_CONNECTIONS];
+	for (unsigned int idx = 0; idx < TEST_RECEIVE_SLOW_CONNECTIONS; idx++) client_fds[idx] = test_receive_late_client ();
+
+	(void) event_loop_step (receive_loop, 0);
+
+	const int max_ready = receive_loop->max_ready;
+	receive_loop->max_ready = 1;
+	arrive.look = EVENT_WHEEL_TICK / TEST_RECEIVE_SLOW_LOOKS;
+
+	test_receive_late_step (client_fds, TEST_RECEIVE_SLOW_CONNECTIONS, "GET");
+
+	arrive.look = 0;
+	receive_loop->max_ready = max_ready;
+
+	test_check_unsigned_eq (event_loop_connections (receive_loop), TEST_RECEIVE_SLOW_LOOKS, "the timers waited for the looks");
+
+	for (unsigned int idx = 0; idx < TEST_RECEIVE_SLOW_CONNECTIONS; idx++) (void) close (client_fds[idx]);
+
+	(void) event_loop_step (receive_loop, 0);
+	test_check_unsigned_eq (event_loop_connections (receive_loop), 0, NULL);
+
+	test_receive_kept_end (cerver);
+
+	http_cerver_set_idle_timeout_milliseconds (http_cerver, HTTP_CERVER_DEFAULT_IDLE_TIMEOUT_MILLISECONDS);
+
+}
+
+// a byte that arrives when the loop is late does not move the time that the headers of a request have
+static void test_receive_loop_late_headers (Cerver *cerver) {
+
+	current_case = "loop: a byte arrives when its loop is late, after the time of the headers";
+	current_mode = "whole";
+
+	HttpCerver *http_cerver = (HttpCerver *) cerver->cerver_data;
+	const unsigned int headers_timeout = http_cerver->headers_timeout;
+	http_cerver_set_headers_timeout_milliseconds (http_cerver, TEST_RECEIVE_KEPT_TIMEOUT);
+
+	const size_t timeouts = CERVER_STATS_GET (http_cerver->n_timeout_requests);
+
+	test_receive_kept_start (cerver, TEST_RECEIVE_MANUAL_JOBS);
+
+	const int client_fd = test_receive_late_client ();
+	test_check (send (client_fd, "GE", strlen ("GE"), MSG_NOSIGNAL) > 0, "the first bytes were not sent");
+	(void) event_loop_step (receive_loop, 0);
+
+	test_receive_late_step (&client_fd, 1, "T");
+
+	// the timer that is armed again in the past expires in the next tick
+	manual_clock += EVENT_WHEEL_TICK;
+	(void) event_loop_step (receive_loop, 0);
+
+	test_receive_kept_response (client_fd, "408");
+	test_check_unsigned_eq (CERVER_STATS_GET (http_cerver->n_timeout_requests), timeouts + 1, NULL);
+
+	(void) close (client_fd);
+	(void) event_loop_step (receive_loop, 0);
+
+	test_receive_kept_end (cerver);
+
+	http_cerver_set_headers_timeout_milliseconds (http_cerver, headers_timeout);
+
+}
+
+// what arrived is handled before the timers of a loop that fell behind: the first request of a connection, the rest
+// of a request and the next one of a connection that was kept; a client that sent nothing expires in the same step
+static void test_receive_loop_late (Cerver *cerver) {
+
+	current_mode = "whole";
+
+	current_case = "loop: the first request of a connection arrives when its loop is late";
+	test_receive_late_connection (cerver, "", manual_request, "200");
+
+	current_case = "loop: the rest of a request arrives when its loop is late";
+	test_receive_late_connection (cerver, "GET /v2/render HTTP/1.1\r\nHost: local", "host:8080\r\n\r\n", "200");
+
+	current_case = "loop: nothing arrives when its loop is late";
+	test_receive_late_connection (cerver, "", "", NULL);
+
+	current_case = "loop: the next request of a kept connection arrives when its loop is late";
+	test_receive_kept_start (cerver, TEST_RECEIVE_MANUAL_JOBS);
+
+	int server_fd = -1;
+	const int client_fd = test_receive_manual_client (&server_fd);
+
+	test_receive_manual_work (0);
+	(void) event_loop_step (receive_loop, 0);
+	test_receive_kept_response (client_fd, "200");
+	test_check_unsigned_eq (event_loop_idle (receive_loop), 1, NULL);
+
+	test_receive_late_step (&client_fd, 1, manual_request);
+	test_check_unsigned_eq (test_receive_manual_taken (), TEST_RECEIVE_MANUAL_PAIR, NULL);
+
+	test_receive_manual_work (1);
+	(void) event_loop_step (receive_loop, 0);
+	test_receive_kept_response (client_fd, "200");
+
+	(void) close (client_fd);
+	(void) event_loop_step (receive_loop, 0);
+
+	test_receive_kept_end (cerver);
+
+}
+
+// a connection that is not kept is ended by the thread that handled its request, like before:
+// its loop is not woken up and has nothing to do for it
+static void test_receive_loop_kept_close (Cerver *cerver) {
+
+	current_case = "loop: a client that asks to close its connection";
+	current_mode = "whole";
+
+	test_receive_kept_start (cerver, TEST_RECEIVE_MANUAL_JOBS);
+
+	int fds[2] = { -1, -1 };
+	test_check_int_eq (socketpair (AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, fds), 0, NULL);
+
+	const size_t request_length = strlen (kept_close_request);
+	test_check (
+		send (fds[TEST_RECEIVE_CLIENT], kept_close_request, request_length, MSG_NOSIGNAL) == (ssize_t) request_length,
+		"the request was not sent"
+	);
+
+	struct sockaddr_storage address;
+	(void) memset (&address, 0, sizeof (struct sockaddr_storage));
+
+	test_check_unsigned_eq (event_loop_adopt (receive_loop, fds[TEST_RECEIVE_SERVER], &address, 0), 0, NULL);
+
+	test_check_unsigned_eq (test_receive_manual_taken (), 1, NULL);
+
+	test_receive_manual_work (0);
+
+	test_check_unsigned_eq (event_loop_connections (receive_loop), 0, NULL);
+
+	test_receive_manual_response (fds[TEST_RECEIVE_CLIENT], "200");
+	test_receive_expect (test_receive_has_header ("Connection"));
+
+	test_receive_kept_end (cerver);
+
+}
+
+// a connection handles the requests that its cerver allows: the response of the last one says "close"
+// and the thread that handled it ends the connection
+static void test_receive_loop_kept_requests (Cerver *cerver) {
+
+	current_case = "loop: a connection that reaches its requests";
+	current_mode = "whole";
+
+	test_receive_kept_start (cerver, TEST_RECEIVE_MANUAL_JOBS);
+
+	http_cerver_set_keep_alive_requests ((HttpCerver *) cerver->cerver_data, TEST_RECEIVE_KEPT_REQUESTS);
+
+	int server_fd = -1;
+	const int client_fd = test_receive_manual_client (&server_fd);
+
+	test_receive_manual_work (0);
+	(void) event_loop_step (receive_loop, 0);
+
+	test_receive_kept_response (client_fd, "200");
+	test_receive_expect (!test_receive_has_header ("Connection"));
+
+	const size_t request_length = strlen (manual_request);
+	test_check (
+		send (client_fd, manual_request, request_length, MSG_NOSIGNAL) == (ssize_t) request_length,
+		"the last request was not sent"
+	);
+
+	(void) event_loop_step (receive_loop, 0);
+
+	test_receive_manual_work (1);
+
+	test_check_unsigned_eq (event_loop_connections (receive_loop), 0, NULL);
+
+	test_receive_manual_response (client_fd, "200");
+	test_receive_expect (test_receive_has_header ("Connection"));
+
+	test_receive_kept_end (cerver);
+
+}
+
+// a loop that stops closes its idle connections at once, and it does not keep the ones that come back to it
+static void test_receive_loop_kept_stop (Cerver *cerver) {
+
+	current_case = "loop: the idle connections of a loop that stops";
+	current_mode = "whole";
+
+	test_receive_kept_start (cerver, TEST_RECEIVE_MANUAL_JOBS);
+
+	int server_fds[TEST_RECEIVE_MANUAL_PAIR] = { -1, -1 };
+	int client_fds[TEST_RECEIVE_MANUAL_PAIR] = { -1, -1 };
+
+	// the first one is idle when the loop stops, the request of the second one is being handled
+	client_fds[0] = test_receive_manual_client (&server_fds[0]);
+	test_receive_manual_work (0);
+	(void) event_loop_step (receive_loop, 0);
+	test_receive_kept_response (client_fds[0], "200");
+
+	client_fds[1] = test_receive_manual_client (&server_fds[1]);
+
+	test_check_unsigned_eq (event_loop_idle (receive_loop), 1, NULL);
+
+	const u64 idle_closed = event_loop_idle_closed_total (receive_loop);
+
+	event_loop_stop (receive_loop, false);
+	(void) event_loop_step (receive_loop, 0);
+
+	test_check_unsigned_eq (event_loop_idle (receive_loop), 0, NULL);
+	test_receive_kept_expect_closed (client_fds[0]);
+
+	(void) close (client_fds[0]);
+	(void) event_loop_step (receive_loop, 0);
+
+	test_check_unsigned_eq (event_loop_connections (receive_loop), 1, NULL);
+	test_check_unsigned_eq (event_loop_idle_closed_total (receive_loop), idle_closed + 1, NULL);
+
+	// its response is complete, and its connection is closed when it comes back
+	test_receive_manual_work (1);
+	(void) event_loop_step (receive_loop, 0);
+
+	test_check_unsigned_eq (event_loop_idle (receive_loop), 0, NULL);
+	test_check_unsigned_eq (event_loop_connections (receive_loop), 0, NULL);
+
+	test_receive_manual_response (client_fds[1], "200");
+
+	test_receive_kept_end (cerver);
+
+}
+
+// the requests that arrive together are handled one at a time, in their order: the one without a route
+// is answered by the loop (the catch all), and the others by the pool; nothing is handled while another one is
+static void test_receive_loop_kept_pipelined (Cerver *cerver) {
+
+	current_case = "loop: pipelined requests";
+	current_mode = "whole";
+
+	test_receive_kept_start (cerver, TEST_RECEIVE_MANUAL_JOBS);
+
+	int fds[2] = { -1, -1 };
+	test_check_int_eq (socketpair (AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, fds), 0, NULL);
+
+	const size_t requests_length = strlen (kept_pipelined_requests);
+	test_check (
+		send (fds[TEST_RECEIVE_CLIENT], kept_pipelined_requests, requests_length, MSG_NOSIGNAL) == (ssize_t) requests_length,
+		"the requests were not sent"
+	);
+
+	struct sockaddr_storage address;
+	(void) memset (&address, 0, sizeof (struct sockaddr_storage));
+
+	test_check_unsigned_eq (event_loop_adopt (receive_loop, fds[TEST_RECEIVE_SERVER], &address, 0), 0, NULL);
+
+	// only the first one went to the pool, the others wait behind it
+	test_check_unsigned_eq (test_receive_manual_taken (), 1, NULL);
+	(void) event_loop_step (receive_loop, 0);
+	test_check_unsigned_eq (test_receive_manual_taken (), 1, NULL);
+	test_receive_kept_expect_open (fds[TEST_RECEIVE_CLIENT]);
+
+	test_receive_manual_work (0);
+	test_receive_kept_response (fds[TEST_RECEIVE_CLIENT], "200");
+
+	// the loop answers the second one by itself and gives the third one to the pool
+	for (
+		unsigned int steps = 0;
+		(test_receive_manual_taken () < TEST_RECEIVE_MANUAL_PAIR) && (steps < TEST_RECEIVE_LOOP_STEPS);
+		steps++
+	) {
+		(void) event_loop_step (receive_loop, 0);
+	}
+
+	test_check_unsigned_eq (test_receive_manual_taken (), TEST_RECEIVE_MANUAL_PAIR, NULL);
+	test_receive_kept_response (fds[TEST_RECEIVE_CLIENT], "200");
+	test_receive_expect (strstr (result.response, catch_all_message) != NULL);
+
+	test_receive_manual_work (1);
+	test_receive_kept_response (fds[TEST_RECEIVE_CLIENT], "200");
+	test_receive_expect (strstr (result.response, catch_all_message) == NULL);
+
+	(void) event_loop_step (receive_loop, 0);
+
+	test_check_unsigned_eq (event_loop_idle (receive_loop), 1, NULL);
+
+	(void) close (fds[TEST_RECEIVE_CLIENT]);
+	(void) event_loop_step (receive_loop, 0);
+
+	test_check_unsigned_eq (event_loop_connections (receive_loop), 0, NULL);
+
+	test_receive_kept_end (cerver);
+
+}
+
+// the thread of the pool that answered a request follows its connection: it looks for its next request for a
+// short time and handles it by itself; here that request is already in the socket when the job runs,
+// so nothing depends on the time
+
+// the responses of a client whose two requests were handled by the same job
+#define TEST_RECEIVE_FOLLOWED_REQUESTS			2
+// the jobs that the dispatcher took after the third request of a connection went through its loop
+#define TEST_RECEIVE_FOLLOWED_JOBS				3
+// the requests that are not followed after the second miss in a row
+#define TEST_RECEIVE_FOLLOWED_SKIP				3
+// the milliseconds that pass while the first request of a connection is handled, less than the time of its headers
+#define TEST_RECEIVE_FOLLOWED_DELAY				(1 << 10)
+
+static const char *followed_start = { "GET /v2/render HTTP/1.1\r\nHost: local" };
+static const char *followed_end = { "host:8080\r\n\r\n" };
+
+static const char *followed_bad_request = { "NOT A REQUEST\r\n\r\n" };
+
+static void test_receive_followed_start (Cerver *cerver) {
+
+	test_receive_kept_start (cerver, TEST_RECEIVE_MANUAL_JOBS);
+
+	http_cerver_set_keep_alive_follow (
+		(HttpCerver *) cerver->cerver_data, HTTP_CERVER_KEEP_ALIVE_FOLLOW_SHORT
+	);
+
+}
+
+static void test_receive_followed_send (const int client_fd, const char *request) {
+
+	const size_t length = strlen (request);
+	test_check (send (client_fd, request, length, MSG_NOSIGNAL) == (ssize_t) length, "the request was not sent");
+
+}
+
+// reads the responses that the client has, its connection stays open
+static void test_receive_followed_responses (const int client_fd, const unsigned int count) {
+
+	(void) memset (&result, 0, sizeof (TestReceiveResult));
+
+	ssize_t received = 0;
+	while (
+		(result.response_len < (TEST_RECEIVE_RESPONSE_SIZE - 1))
+		&& ((received = recv (
+			client_fd, result.response + result.response_len,
+			TEST_RECEIVE_RESPONSE_SIZE - 1 - result.response_len, MSG_DONTWAIT
+		)) > 0)
+	) {
+		result.response_len += (size_t) received;
+	}
+
+	result.response[result.response_len] = '\0';
+
+	test_check_unsigned_eq (test_receive_count_responses (), count, NULL);
+
+}
+
+// a complete request: the thread handles it, the loop is not told and no job is submitted for it;
+// a connection whose client sent nothing in time waits idle, and its next request is not followed
+static void test_receive_loop_followed (Cerver *cerver) {
+
+	current_case = "loop: the thread that answered a request handles the next one of its connection";
+	current_mode = "whole";
+
+	const HttpCerver *http_cerver = (const HttpCerver *) cerver->cerver_data;
+	const size_t followed = CERVER_STATS_GET (http_cerver->n_followed_requests);
+	const size_t reused = CERVER_STATS_GET (http_cerver->n_reused_connections);
+
+	test_receive_followed_start (cerver);
+
+	int server_fd = -1;
+	const int client_fd = test_receive_manual_client (&server_fd);
+
+	test_check_unsigned_eq (test_receive_manual_taken (), 1, NULL);
+
+	test_receive_followed_send (client_fd, manual_request);
+
+	test_receive_manual_work (0);
+
+	test_receive_followed_responses (client_fd, TEST_RECEIVE_FOLLOWED_REQUESTS);
+	test_receive_expect (!test_receive_has_header ("Connection"));
+
+	test_check_unsigned_eq (test_receive_manual_taken (), 1, NULL);
+	test_check_unsigned_eq (CERVER_STATS_GET (http_cerver->n_followed_requests), followed + 1, NULL);
+	test_check_unsigned_eq (CERVER_STATS_GET (http_cerver->n_reused_connections), reused + 1, NULL);
+
+	// no third request arrived in its time: the connection waits idle in its loop, with its first miss
+	const HttpConnection *connection = manual.taken[0];
+	test_check_unsigned_eq (event_loop_idle (receive_loop), 1, NULL);
+	test_check_unsigned_eq (event_loop_connections (receive_loop), 1, NULL);
+	test_check_unsigned_eq (connection->follow_misses, 1, NULL);
+	test_check_unsigned_eq (connection->follow_skip, 1, NULL);
+
+	// the third one goes through its loop; the thread that answers it does not look for the fourth one,
+	// that is already there: the request after a miss is not followed
+	test_receive_followed_send (client_fd, manual_request);
+	(void) event_loop_step (receive_loop, 0);
+
+	test_check_unsigned_eq (test_receive_manual_taken (), TEST_RECEIVE_MANUAL_PAIR, NULL);
+
+	test_receive_followed_send (client_fd, manual_request);
+
+	test_receive_manual_work (1);
+
+	test_receive_followed_responses (client_fd, 1);
+	test_check_unsigned_eq (connection->follow_skip, 0, NULL);
+	test_check_unsigned_eq (CERVER_STATS_GET (http_cerver->n_followed_requests), followed + 1, NULL);
+
+	// the loop reads the fourth one; the thread looks again after it, and the second miss in a row
+	// leaves more requests without it
+	(void) event_loop_step (receive_loop, 0);
+
+	test_check_unsigned_eq (test_receive_manual_taken (), TEST_RECEIVE_FOLLOWED_JOBS, NULL);
+
+	test_receive_manual_work (TEST_RECEIVE_MANUAL_PAIR);
+
+	test_receive_followed_responses (client_fd, 1);
+	test_check_unsigned_eq (connection->follow_misses, TEST_RECEIVE_MANUAL_PAIR, NULL);
+	test_check_unsigned_eq (connection->follow_skip, TEST_RECEIVE_FOLLOWED_SKIP, NULL);
+	test_check_unsigned_eq (event_loop_idle (receive_loop), 1, NULL);
+
+	(void) close (client_fd);
+	(void) event_loop_step (receive_loop, 0);
+
+	test_check_unsigned_eq (event_loop_connections (receive_loop), 0, NULL);
+
+	test_receive_kept_end (cerver);
+
+}
+
+// a request that is not complete in what the thread read: the connection goes back to its loop in the middle
+// of it, the loop reads the rest and gives the request to the pool like any other
+static void test_receive_loop_followed_partial (Cerver *cerver) {
+
+	current_case = "loop: a thread gives back a connection whose next request is not complete";
+	current_mode = "whole";
+
+	const HttpCerver *http_cerver = (const HttpCerver *) cerver->cerver_data;
+	const size_t followed = CERVER_STATS_GET (http_cerver->n_followed_requests);
+
+	// the headers of a request have the time that an idle connection is kept
+	const unsigned int headers_timeout = http_cerver->headers_timeout;
+	http_cerver_set_headers_timeout_milliseconds ((HttpCerver *) cerver->cerver_data, TEST_RECEIVE_KEPT_TIMEOUT);
+
+	test_receive_followed_start (cerver);
+
+	int server_fd = -1;
+	const int client_fd = test_receive_manual_client (&server_fd);
+
+	test_receive_followed_send (client_fd, followed_start);
+
+	// time passes while its first request is handled
+	manual_clock += TEST_RECEIVE_FOLLOWED_DELAY;
+
+	test_receive_manual_work (0);
+
+	test_receive_followed_responses (client_fd, 1);
+
+	// the loop owns it again, in the middle of a request: it is not idle, and a drain waits for it
+	(void) event_loop_step (receive_loop, 0);
+
+	test_check_unsigned_eq (event_loop_idle (receive_loop), 0, NULL);
+	test_check_unsigned_eq (event_loop_pending (receive_loop), 1, NULL);
+	test_check_unsigned_eq (test_receive_manual_taken (), 1, NULL);
+	test_check_unsigned_eq (manual.taken[0]->state, HTTP_CONNECTION_STATE_READ, NULL);
+	test_check (manual.taken[0]->timer.armed, "a request that is being read has no deadline");
+
+	// the time of its headers started when the loop got it back, not when its connection was accepted:
+	// the time of a first request has passed, and this one still has some
+	manual_clock += TEST_RECEIVE_KEPT_TIMEOUT - TEST_RECEIVE_FOLLOWED_DELAY + 1;
+	(void) event_loop_step (receive_loop, 0);
+
+	test_receive_kept_expect_open (client_fd);
+	test_check_unsigned_eq (manual.taken[0]->state, HTTP_CONNECTION_STATE_READ, NULL);
+
+	test_receive_followed_send (client_fd, followed_end);
+	(void) event_loop_step (receive_loop, 0);
+
+	test_check_unsigned_eq (test_receive_manual_taken (), TEST_RECEIVE_MANUAL_PAIR, NULL);
+
+	test_receive_manual_work (1);
+
+	test_receive_followed_responses (client_fd, 1);
+	test_receive_expect (test_receive_status_is ("200"));
+	test_check_unsigned_eq (CERVER_STATS_GET (http_cerver->n_followed_requests), followed, NULL);
+
+	(void) close (client_fd);
+	(void) event_loop_step (receive_loop, 0);
+
+	test_check_unsigned_eq (event_loop_connections (receive_loop), 0, NULL);
+
+	test_receive_kept_end (cerver);
+
+	http_cerver_set_headers_timeout_milliseconds ((HttpCerver *) cerver->cerver_data, headers_timeout);
+
+}
+
+// a request that needs its authentication before its body: the thread is one of the pool that would run that
+// job, so it authorizes it by itself, continues with the body that it already read and handles it;
+// the loop is not told and no job is submitted for it
+static void test_receive_loop_followed_authorized (Cerver *cerver) {
+
+	current_case = "loop: the thread that follows its connection authorizes its next request before its body";
+	current_mode = "whole";
+
+	const HttpCerver *http_cerver = (const HttpCerver *) cerver->cerver_data;
+	const size_t followed = CERVER_STATS_GET (http_cerver->n_followed_requests);
+
+	test_receive_followed_start (cerver);
+
+	int server_fd = -1;
+	const int client_fd = test_receive_manual_client (&server_fd);
+
+	test_receive_followed_send (client_fd, private_request);
+
+	test_receive_manual_work (0);
+
+	test_receive_followed_responses (client_fd, TEST_RECEIVE_FOLLOWED_REQUESTS);
+	test_receive_expect (strstr (result.response, "HTTP/1.1 401") == NULL);
+	test_check_unsigned_eq (test_receive_manual_taken (), 1, NULL);
+	test_check_unsigned_eq (CERVER_STATS_GET (http_cerver->n_followed_requests), followed + 1, NULL);
+
+	(void) close (client_fd);
+
+	for (
+		unsigned int steps = 0;
+		event_loop_connections (receive_loop) && (steps < TEST_RECEIVE_LOOP_STEPS);
+		steps++
+	) {
+		(void) event_loop_step (receive_loop, 0);
+	}
+
+	test_check_unsigned_eq (event_loop_connections (receive_loop), 0, NULL);
+
+	test_receive_kept_end (cerver);
+
+}
+
+// the pool reads the next request of an idle connection (2.1b-19): with the dispatcher of these tests,
+// the job of a reported idle connection is HTTP_CONNECTION_JOB_READ and the test runs it like a thread of the pool
+
+// the requests that a connection of these tests sends before its client leaves
+#define TEST_RECEIVE_READ_JOBS					3
+
+static void test_receive_read_start (Cerver *cerver, const unsigned int places) {
+
+	test_receive_kept_start (cerver, places);
+
+	http_cerver_set_keep_alive_pool_read ((HttpCerver *) cerver->cerver_data, true);
+
+}
+
+// the loop runs its steps until the dispatcher took a number of jobs
+static void test_receive_read_wait_taken (const unsigned int taken) {
+
+	for (
+		unsigned int steps = 0;
+		(test_receive_manual_taken () < taken) && (steps < TEST_RECEIVE_LOOP_STEPS);
+		steps++
+	) {
+		(void) event_loop_step (receive_loop, 0);
+	}
+
+	test_check_unsigned_eq (test_receive_manual_taken (), taken, NULL);
+
+}
+
+// the loop runs its steps until its connections ended, and the test runs the jobs that it submits meanwhile:
+// the one of an idle connection whose client left is ended by the thread that reads it
+static void test_receive_read_wait_ended (void) {
+
+	unsigned int worked = test_receive_manual_taken ();
+
+	for (
+		unsigned int steps = 0;
+		event_loop_connections (receive_loop) && (steps < TEST_RECEIVE_LOOP_STEPS);
+		steps++
+	) {
+		(void) event_loop_step (receive_loop, 0);
+
+		for (; worked < test_receive_manual_taken (); worked++) test_receive_manual_work (worked);
+	}
+
+	test_check_unsigned_eq (event_loop_connections (receive_loop), 0, NULL);
+
+}
+
+// the next request of an idle connection goes to the pool of the one before it without being read by the loop,
+// and the thread reads, parses and handles it; the connection waits idle again after it. Its client leaves while
+// it is idle: the thread that reads it finds the end, there is no request to count
+static void test_receive_loop_read (Cerver *cerver) {
+
+	current_case = "loop: the pool reads the next request of an idle connection";
+	current_mode = "whole";
+
+	const HttpCerver *http_cerver = (const HttpCerver *) cerver->cerver_data;
+	const size_t pool_read = CERVER_STATS_GET (http_cerver->n_pool_read_requests);
+	const size_t reused = CERVER_STATS_GET (http_cerver->n_reused_connections);
+
+	test_receive_read_start (cerver, TEST_RECEIVE_MANUAL_JOBS);
+
+	int server_fd = -1;
+	const int client_fd = test_receive_manual_client (&server_fd);
+
+	test_receive_manual_work (0);
+	test_receive_kept_response (client_fd, "200");
+	test_check_unsigned_eq (event_loop_idle (receive_loop), 1, NULL);
+
+	test_receive_followed_send (client_fd, manual_request);
+	(void) event_loop_step (receive_loop, 0);
+
+	// the loop did not read it: the connection is with the pool, with nothing received of its next request
+	const HttpConnection *connection = manual.taken[1];
+	test_check_unsigned_eq (test_receive_manual_taken (), TEST_RECEIVE_MANUAL_PAIR, NULL);
+	test_check (connection == manual.taken[0], "the job is not of the same connection");
+	test_check_unsigned_eq (connection->job, HTTP_CONNECTION_JOB_READ, NULL);
+	test_check_unsigned_eq (connection->state, HTTP_CONNECTION_STATE_DISPATCHED, NULL);
+	test_check_unsigned_eq (connection->receive.received, 0, NULL);
+	test_check_unsigned_eq (event_loop_idle (receive_loop), 0, NULL);
+	test_check_unsigned_eq (event_loop_pending (receive_loop), 0, NULL);
+
+	test_receive_manual_work (1);
+
+	test_receive_kept_response (client_fd, "200");
+	test_receive_expect (!test_receive_has_header ("Connection"));
+	test_check_unsigned_eq (CERVER_STATS_GET (http_cerver->n_pool_read_requests), pool_read + 1, NULL);
+	test_check_unsigned_eq (CERVER_STATS_GET (http_cerver->n_reused_connections), reused + 1, NULL);
+	test_check_unsigned_eq (event_loop_idle (receive_loop), 1, NULL);
+	test_check (!connection->timer.armed, "an idle connection has a timer in its loop");
+
+	// its client leaves while it is idle
+	const size_t incompleted = http_cerver->n_incompleted_requests;
+	const u64 idle_closed = event_loop_idle_closed_total (receive_loop);
+
+	(void) close (client_fd);
+
+	test_receive_read_wait_taken (TEST_RECEIVE_READ_JOBS);
+	test_check_unsigned_eq (manual.taken[TEST_RECEIVE_MANUAL_PAIR]->job, HTTP_CONNECTION_JOB_READ, NULL);
+
+	test_receive_manual_work (TEST_RECEIVE_MANUAL_PAIR);
+
+	test_check_unsigned_eq (event_loop_connections (receive_loop), 0, NULL);
+	test_check_unsigned_eq (event_loop_idle (receive_loop), 0, NULL);
+	test_check_unsigned_eq (http_cerver->n_incompleted_requests, incompleted, NULL);
+	test_check_unsigned_eq (event_loop_idle_closed_total (receive_loop), idle_closed + 1, NULL);
+	test_check_unsigned_eq (CERVER_STATS_GET (http_cerver->n_pool_read_requests), pool_read + 1, NULL);
+
+	test_receive_kept_end (cerver);
+
+}
+
+// a request that is not complete in what the thread read goes back to its loop in the middle of it,
+// with the time of a request from that moment: the loop reads the rest and submits it like any other
+static void test_receive_loop_read_partial (Cerver *cerver) {
+
+	current_case = "loop: the pool gives back an idle connection whose next request is not complete";
+	current_mode = "whole";
+
+	const HttpCerver *http_cerver = (const HttpCerver *) cerver->cerver_data;
+	const size_t pool_read = CERVER_STATS_GET (http_cerver->n_pool_read_requests);
+
+	test_receive_read_start (cerver, TEST_RECEIVE_MANUAL_JOBS);
+
+	int server_fd = -1;
+	const int client_fd = test_receive_manual_client (&server_fd);
+
+	test_receive_manual_work (0);
+	test_receive_kept_response (client_fd, "200");
+
+	test_receive_followed_send (client_fd, followed_start);
+	test_receive_read_wait_taken (TEST_RECEIVE_MANUAL_PAIR);
+
+	test_receive_manual_work (1);
+
+	// the loop owns it again, in the middle of a request: it is not idle, and a drain waits for it
+	(void) event_loop_step (receive_loop, 0);
+
+	const HttpConnection *connection = manual.taken[1];
+	test_check_unsigned_eq (connection->state, HTTP_CONNECTION_STATE_READ, NULL);
+	test_check (connection->timer.armed, "a request that is being read has no deadline");
+	test_check_unsigned_eq (event_loop_idle (receive_loop), 0, NULL);
+	test_check_unsigned_eq (event_loop_pending (receive_loop), 1, NULL);
+
+	test_receive_followed_send (client_fd, followed_end);
+	test_receive_read_wait_taken (TEST_RECEIVE_READ_JOBS);
+	test_check_unsigned_eq (manual.taken[TEST_RECEIVE_MANUAL_PAIR]->job, HTTP_CONNECTION_JOB_DISPATCH, NULL);
+
+	test_receive_manual_work (TEST_RECEIVE_MANUAL_PAIR);
+
+	test_receive_kept_response (client_fd, "200");
+	test_check_unsigned_eq (CERVER_STATS_GET (http_cerver->n_pool_read_requests), pool_read, NULL);
+
+	(void) close (client_fd);
+	test_receive_read_wait_ended ();
+
+	test_receive_kept_end (cerver);
+
+}
+
+// a request that needs its authentication before its body: the thread that reads it authorizes it and handles it,
+// a request whose authentication fails is answered and its loop closes the connection
+static void test_receive_loop_read_authorized (Cerver *cerver) {
+
+	current_case = "loop: the pool authorizes the next request of an idle connection before its body";
+	current_mode = "whole";
+
+	const HttpCerver *http_cerver = (const HttpCerver *) cerver->cerver_data;
+	const size_t pool_read = CERVER_STATS_GET (http_cerver->n_pool_read_requests);
+
+	test_receive_read_start (cerver, TEST_RECEIVE_MANUAL_JOBS);
+
+	int server_fd = -1;
+	const int client_fd = test_receive_manual_client (&server_fd);
+
+	test_receive_manual_work (0);
+	test_receive_kept_response (client_fd, "200");
+
+	test_receive_followed_send (client_fd, private_request);
+	test_receive_read_wait_taken (TEST_RECEIVE_MANUAL_PAIR);
+
+	test_receive_manual_work (1);
+
+	test_receive_followed_responses (client_fd, 1);
+	test_receive_expect (strstr (result.response, "HTTP/1.1 401") == NULL);
+	test_check_unsigned_eq (test_receive_manual_taken (), TEST_RECEIVE_MANUAL_PAIR, NULL);
+	test_check_unsigned_eq (CERVER_STATS_GET (http_cerver->n_pool_read_requests), pool_read + 1, NULL);
+
+	(void) close (client_fd);
+
+	test_receive_read_wait_taken (TEST_RECEIVE_READ_JOBS);
+	test_receive_manual_work (TEST_RECEIVE_MANUAL_PAIR);
+
+	test_receive_read_wait_ended ();
+
+	test_receive_kept_end (cerver);
+
+}
+
+// bytes that are not a request: the thread that reads them answers them with 400, and the loop closes
+// the connection like the one of any request that it could not parse
+static void test_receive_loop_read_failed (Cerver *cerver) {
+
+	current_case = "loop: the pool gives back an idle connection whose next request can not be parsed";
+	current_mode = "whole";
+
+	const HttpCerver *http_cerver = (const HttpCerver *) cerver->cerver_data;
+	const size_t pool_read = CERVER_STATS_GET (http_cerver->n_pool_read_requests);
+
+	test_receive_read_start (cerver, TEST_RECEIVE_MANUAL_JOBS);
+
+	int server_fd = -1;
+	const int client_fd = test_receive_manual_client (&server_fd);
+
+	test_receive_manual_work (0);
+	test_receive_kept_response (client_fd, "200");
+
+	test_receive_followed_send (client_fd, followed_bad_request);
+	test_receive_read_wait_taken (TEST_RECEIVE_MANUAL_PAIR);
+
+	test_receive_manual_work (1);
+
+	test_receive_followed_responses (client_fd, 1);
+	test_receive_expect (strstr (result.response, "HTTP/1.1 400") != NULL);
+	test_receive_expect (test_receive_has_header ("Connection"));
+	test_check_unsigned_eq (CERVER_STATS_GET (http_cerver->n_pool_read_requests), pool_read, NULL);
+
+	// its writes are shut down, and it ends when its client closes it too
+	(void) event_loop_step (receive_loop, 0);
+
+	test_check_unsigned_eq (event_loop_idle (receive_loop), 0, NULL);
+	test_receive_kept_expect_closed (client_fd);
+
+	(void) close (client_fd);
+	test_receive_read_wait_ended ();
+
+	test_check_unsigned_eq (test_receive_manual_taken (), TEST_RECEIVE_MANUAL_PAIR, NULL);
+
+	test_receive_kept_end (cerver);
+
+}
+
+// a pool without a place for the next request: the loop reads it, and it waits for a place like any other;
+// a loop that rejects its requests reads it too, and answers it with 503
+static void test_receive_loop_read_no_place (Cerver *cerver) {
+
+	current_case = "loop: the loop reads the next request of an idle connection when its pool has no place";
+	current_mode = "whole";
+
+	const HttpCerver *http_cerver = (const HttpCerver *) cerver->cerver_data;
+	const size_t pool_read = CERVER_STATS_GET (http_cerver->n_pool_read_requests);
+
+	test_receive_read_start (cerver, 1);
+
+	int server_fd = -1;
+	const int client_fd = test_receive_manual_client (&server_fd);
+
+	test_receive_manual_work (0);
+	test_receive_kept_response (client_fd, "200");
+
+	// the only place was not given back: the loop reads the request and parks its job
+	test_receive_followed_send (client_fd, manual_request);
+	(void) event_loop_step (receive_loop, 0);
+
+	test_check_unsigned_eq (test_receive_manual_taken (), 1, NULL);
+	test_check_unsigned_eq (event_loop_parked (receive_loop), 1, NULL);
+
+	test_receive_manual_place ();
+	test_receive_read_wait_taken (TEST_RECEIVE_MANUAL_PAIR);
+	test_check_unsigned_eq (manual.taken[1]->job, HTTP_CONNECTION_JOB_DISPATCH, NULL);
+
+	test_receive_manual_work (1);
+	test_receive_kept_response (client_fd, "200");
+
+	// the loop rejects its requests: it reads the next one and answers it
+	test_receive_manual_place ();
+	__atomic_store_n (&receive_loop->rejecting, true, __ATOMIC_RELEASE);
+
+	test_receive_followed_send (client_fd, manual_request);
+	(void) event_loop_step (receive_loop, 0);
+
+	test_receive_followed_responses (client_fd, 1);
+	test_receive_expect (strstr (result.response, "HTTP/1.1 503") != NULL);
+	test_check_unsigned_eq (test_receive_manual_taken (), TEST_RECEIVE_MANUAL_PAIR, NULL);
+	test_check_unsigned_eq (CERVER_STATS_GET (http_cerver->n_pool_read_requests), pool_read, NULL);
+
+	(void) close (client_fd);
+	test_receive_read_wait_ended ();
+
+	test_receive_kept_end (cerver);
+
+}
+
+// a job of an idle connection that the pool drops without running it (a drain that rejects): it has no request,
+// so it gets no 503, it is closed like an idle connection whose time ended
+static void test_receive_loop_read_dropped (Cerver *cerver) {
+
+	current_case = "loop: the pool drops the job of an idle connection";
+	current_mode = "whole";
+
+	test_receive_read_start (cerver, TEST_RECEIVE_MANUAL_JOBS);
+
+	int server_fd = -1;
+	const int client_fd = test_receive_manual_client (&server_fd);
+
+	test_receive_manual_work (0);
+	test_receive_kept_response (client_fd, "200");
+
+	test_receive_followed_send (client_fd, manual_request);
+	test_receive_read_wait_taken (TEST_RECEIVE_MANUAL_PAIR);
+
+	http_connection_work_dropped (manual.taken[1]);
+	(void) event_loop_step (receive_loop, 0);
+
+	test_receive_kept_expect_closed (client_fd);
+
+	(void) close (client_fd);
+	test_receive_read_wait_ended ();
+
+	test_receive_kept_end (cerver);
+
+}
+
+// bytes that are not a request: the thread answers them with 400, and the loop closes the connection
+// like the one of any request that it could not parse
+static void test_receive_loop_followed_failed (Cerver *cerver) {
+
+	current_case = "loop: a thread gives back a connection whose next request can not be parsed";
+	current_mode = "whole";
+
+	const HttpCerver *http_cerver = (const HttpCerver *) cerver->cerver_data;
+	const size_t followed = CERVER_STATS_GET (http_cerver->n_followed_requests);
+
+	test_receive_followed_start (cerver);
+
+	int server_fd = -1;
+	const int client_fd = test_receive_manual_client (&server_fd);
+
+	test_receive_followed_send (client_fd, followed_bad_request);
+
+	test_receive_manual_work (0);
+
+	test_receive_followed_responses (client_fd, TEST_RECEIVE_FOLLOWED_REQUESTS);
+	test_receive_expect (strstr (result.response, "HTTP/1.1 400") != NULL);
+	test_receive_expect (test_receive_has_header ("Connection"));
+
+	test_check_unsigned_eq (CERVER_STATS_GET (http_cerver->n_followed_requests), followed, NULL);
+
+	// its writes are shut down, and it ends when its client closes it too
+	(void) event_loop_step (receive_loop, 0);
+
+	test_check_unsigned_eq (event_loop_idle (receive_loop), 0, NULL);
+	test_receive_kept_expect_closed (client_fd);
+
+	(void) close (client_fd);
+	(void) event_loop_step (receive_loop, 0);
+
+	test_check_unsigned_eq (event_loop_connections (receive_loop), 0, NULL);
+	test_check_unsigned_eq (test_receive_manual_taken (), 1, NULL);
+
+	test_receive_kept_end (cerver);
+
+}
+
+// while a job waits for a thread, the thread does not look for the next request of its connection:
+// the request that is already there goes first. It gives the connection back, without a miss, and its loop reads
+// that request; without a job that waits, the thread handles the one after it
+static void test_receive_loop_followed_awaited (Cerver *cerver) {
+
+	current_case = "loop: a thread does not follow its connection while a job waits for it";
+	current_mode = "whole";
+
+	const HttpCerver *http_cerver = (const HttpCerver *) cerver->cerver_data;
+	const size_t followed = CERVER_STATS_GET (http_cerver->n_followed_requests);
+
+	test_receive_followed_start (cerver);
+
+	manual.awaited = true;
+
+	int server_fd = -1;
+	const int client_fd = test_receive_manual_client (&server_fd);
+
+	test_receive_followed_send (client_fd, manual_request);
+
+	test_receive_manual_work (0);
+
+	// the request that was there was not read by the thread: its connection waits idle with it
+	test_receive_followed_responses (client_fd, 1);
+	test_check_unsigned_eq (CERVER_STATS_GET (http_cerver->n_followed_requests), followed, NULL);
+	test_check_unsigned_eq (manual.taken[0]->follow_misses, 0, NULL);
+	test_check_unsigned_eq (manual.taken[0]->follow_skip, 0, NULL);
+	test_check_unsigned_eq (event_loop_idle (receive_loop), 1, NULL);
+
+	(void) event_loop_step (receive_loop, 0);
+
+	test_check_unsigned_eq (test_receive_manual_taken (), TEST_RECEIVE_MANUAL_PAIR, NULL);
+
+	// no job waits now, and the third request of the connection is there: the thread handles it too
+	manual.awaited = false;
+
+	test_receive_followed_send (client_fd, manual_request);
+
+	test_receive_manual_work (1);
+
+	test_receive_followed_responses (client_fd, TEST_RECEIVE_FOLLOWED_REQUESTS);
+	test_check_unsigned_eq (CERVER_STATS_GET (http_cerver->n_followed_requests), followed + 1, NULL);
+	test_check_unsigned_eq (test_receive_manual_taken (), TEST_RECEIVE_MANUAL_PAIR, NULL);
+
+	(void) close (client_fd);
+	(void) event_loop_step (receive_loop, 0);
+
+	test_check_unsigned_eq (event_loop_connections (receive_loop), 0, NULL);
+
+	test_receive_kept_end (cerver);
+
+}
+
+// a request that waits in the loop for a place in the pool goes before the next one of a connection that a
+// thread follows: the thread gives its connection back, and the loop gives the place to the one that waited
+static void test_receive_loop_followed_parked (Cerver *cerver) {
+
+	current_case = "loop: a thread gives back a connection when a request waits for a place in its pool";
+	current_mode = "whole";
+
+	const HttpCerver *http_cerver = (const HttpCerver *) cerver->cerver_data;
+	const size_t followed = CERVER_STATS_GET (http_cerver->n_followed_requests);
+
+	test_receive_kept_start (cerver, 1);
+
+	http_cerver_set_keep_alive_follow (
+		(HttpCerver *) cerver->cerver_data, HTTP_CERVER_KEEP_ALIVE_FOLLOW_SHORT
+	);
+
+	int server_fd = -1;
+	const int client_fd = test_receive_manual_client (&server_fd);
+
+	test_check_unsigned_eq (test_receive_manual_taken (), 1, NULL);
+
+	// the only place is taken: the request of another client waits for it
+	int parked_server_fd = -1;
+	const int parked_client_fd = test_receive_manual_client (&parked_server_fd);
+
+	test_check_unsigned_eq (event_loop_parked (receive_loop), 1, NULL);
+
+	test_receive_followed_send (client_fd, manual_request);
+
+	test_receive_manual_work (0);
+
+	test_receive_followed_responses (client_fd, 1);
+	test_check_unsigned_eq (CERVER_STATS_GET (http_cerver->n_followed_requests), followed, NULL);
+
+	// the place of the job that ended is for the request that waited, the one of the thread waits behind it
+	test_receive_manual_place ();
+	(void) event_loop_step (receive_loop, 0);
+
+	test_check_unsigned_eq (test_receive_manual_taken (), TEST_RECEIVE_MANUAL_PAIR, NULL);
+	test_check_int_eq (manual.fds[1], parked_server_fd, NULL);
+	test_check_unsigned_eq (event_loop_parked (receive_loop), 1, NULL);
+
+	test_receive_manual_work (1);
+	test_receive_followed_responses (parked_client_fd, 1);
+
+	test_receive_manual_place ();
+	(void) event_loop_step (receive_loop, 0);
+
+	test_check_unsigned_eq (test_receive_manual_taken (), TEST_RECEIVE_FOLLOWED_JOBS, NULL);
+	test_check_int_eq (manual.fds[TEST_RECEIVE_MANUAL_PAIR], server_fd, NULL);
+
+	test_receive_manual_work (TEST_RECEIVE_MANUAL_PAIR);
+	test_receive_followed_responses (client_fd, 1);
+
+	(void) close (client_fd);
+	(void) close (parked_client_fd);
+	(void) event_loop_step (receive_loop, 0);
+
+	test_check_unsigned_eq (event_loop_connections (receive_loop), 0, NULL);
+
+	test_receive_kept_end (cerver);
+
+}
+
+// a loop that rejects its requests (its cerver is drained with that policy) answers 503 to the one that a
+// thread found while it followed its connection: the thread does not handle it
+static void test_receive_loop_followed_rejecting (Cerver *cerver) {
+
+	current_case = "loop: a thread gives back a connection whose loop rejects its requests";
+	current_mode = "whole";
+
+	const HttpCerver *http_cerver = (const HttpCerver *) cerver->cerver_data;
+	const size_t followed = CERVER_STATS_GET (http_cerver->n_followed_requests);
+
+	test_receive_followed_start (cerver);
+
+	int server_fd = -1;
+	const int client_fd = test_receive_manual_client (&server_fd);
+
+	__atomic_store_n (&receive_loop->rejecting, true, __ATOMIC_RELEASE);
+
+	test_receive_followed_send (client_fd, manual_request);
+
+	test_receive_manual_work (0);
+
+	test_check_unsigned_eq (CERVER_STATS_GET (http_cerver->n_followed_requests), followed, NULL);
+
+	for (
+		unsigned int steps = 0;
+		event_loop_connections (receive_loop) && (steps < TEST_RECEIVE_LOOP_STEPS);
+		steps++
+	) {
+		(void) event_loop_step (receive_loop, 0);
+	}
+
+	test_receive_followed_responses (client_fd, TEST_RECEIVE_FOLLOWED_REQUESTS);
+	test_receive_expect (strstr (result.response, "HTTP/1.1 503") != NULL);
+	test_check_unsigned_eq (test_receive_manual_taken (), 1, NULL);
+
+	(void) close (client_fd);
+	(void) event_loop_step (receive_loop, 0);
+
+	test_check_unsigned_eq (event_loop_connections (receive_loop), 0, NULL);
+
+	test_receive_kept_end (cerver);
+
+}
+
+// a loop at the limit of connections of its cerver, without an idle one that can give its place, stops accepting
+// for EVENT_LOOP_ACCEPT_BACKOFF and not for a tick of its timers (2^8 ms): a connection that arrives meanwhile
+// waits that time in the listen backlog at most
+static void test_receive_loop_accept_pause (Cerver *cerver) {
+
+	current_case = "loop: the pause of the accept at the limit of connections";
+	current_mode = "whole";
+
+	const unsigned int max_connections = cerver->max_connections;
+
+	test_receive_kept_start (cerver, TEST_RECEIVE_MANUAL_JOBS);
+
+	struct sockaddr_in address;
+	const int listen_fd = test_receive_accept_listen (&address);
+	test_check_unsigned_eq (event_loop_listen (receive_loop, 0, listen_fd, false), 0, NULL);
+
+	// the only connection that the cerver can have is being handled, it is not idle
+	int server_fd = -1;
+	const int client_fd = test_receive_manual_client (&server_fd);
+	cerver->max_connections = 1;
+
+	const int waiting_fd = test_receive_accept_client (&address);
+	(void) event_loop_step (receive_loop, TEST_RECEIVE_LOOP_WAIT);
+
+	test_check (!receive_loop->listeners[0].source.registered, "the loop did not stop accepting at its limit");
+	test_check_unsigned_eq (receive_loop->accept_resume, manual_clock + EVENT_LOOP_ACCEPT_BACKOFF, NULL);
+
+	manual_clock += EVENT_LOOP_ACCEPT_BACKOFF - 1;
+	(void) event_loop_step (receive_loop, 0);
+	test_check (!receive_loop->listeners[0].source.registered, "the loop accepted before its pause ended");
+
+	manual_clock += 1;
+	(void) event_loop_step (receive_loop, 0);
+	test_check (receive_loop->listeners[0].source.registered, "the loop did not accept again when its pause ended");
+
+	cerver->max_connections = max_connections;
+
+	(void) close (waiting_fd);
+	(void) close (client_fd);
+
+	test_receive_manual_work (0);
+	test_receive_read_wait_ended ();
+
+	test_receive_kept_end (cerver);
+
+	(void) close (listen_fd);
+
+}
+
+// the cerver of the tests has the listeners of the turns from here on, no socket of the system is opened for them
+static void test_receive_turn_listeners_add (Cerver *cerver) {
+
+	while (cerver_get_n_listeners (cerver) < TEST_RECEIVE_TURN_LISTENERS) {
+		u32 listener_id = CERVER_LISTENER_MAIN;
+		test_check_unsigned_eq (cerver_listener_add (cerver, NULL, 0, &listener_id), 0, NULL);
+	}
+
+}
+
+static u64 test_receive_turn_accepted (const Cerver *cerver) {
+
+	u64 accepted = 0;
+	for (u32 id = 0; id < TEST_RECEIVE_TURN_LISTENERS; id++) accepted += cerver_listener_get_accepted (cerver, id);
+
+	return accepted;
+
+}
+
+// ends the pause of the loop, that accepts what it has a place for
+static void test_receive_turn_pause_end (void) {
+
+	manual_clock += EVENT_LOOP_ACCEPT_BACKOFF;
+
+	(void) event_loop_step (receive_loop, 0);
+	(void) event_loop_step (receive_loop, 0);
+
+}
+
+// at the limit of connections of the cerver, every listener of a loop has more clients than places are freed, and
+// what is freed is for the next listener, whatever the pauses that ended before without a place
+static void test_receive_loop_accept_turns (
+	Cerver *cerver, const u32 n_listeners, const unsigned int places, const unsigned int pauses
+) {
+
+	current_case = "loop: the listeners take turns at the limit of connections";
+	current_mode = pauses ? "pauses" : "whole";
+
+	const unsigned int max_connections = cerver->max_connections;
+
+	test_receive_kept_start (cerver, TEST_RECEIVE_MANUAL_JOBS);
+
+	// the only connection that the cerver can have is being handled, it is not idle
+	int server_fd = -1;
+	const int client_fd = test_receive_manual_client (&server_fd);
+	cerver->max_connections = 1;
+
+	int listen_fds[TEST_RECEIVE_TURN_LISTENERS];
+	int client_fds[TEST_RECEIVE_TURN_LISTENERS][TEST_RECEIVE_TURN_CLIENTS];
+	u64 before[TEST_RECEIVE_TURN_LISTENERS];
+
+	for (u32 id = 0; id < n_listeners; id++) {
+		struct sockaddr_in address;
+		listen_fds[id] = test_receive_accept_listen (&address);
+		test_check_unsigned_eq (event_loop_listen (receive_loop, id, listen_fds[id], false), 0, NULL);
+
+		for (unsigned int idx = 0; idx < TEST_RECEIVE_TURN_CLIENTS; idx++) {
+			client_fds[id][idx] = test_receive_accept_client (&address);
+		}
+
+		before[id] = cerver_listener_get_accepted (cerver, id);
+	}
+
+	(void) event_loop_step (receive_loop, 0);
+
+	const u64 accepted = test_receive_turn_accepted (cerver);
+
+	for (unsigned int round = 1; round <= TEST_RECEIVE_TURN_ROUNDS; round++) {
+		for (u32 turn = 0; turn < n_listeners; turn++) {
+			for (unsigned int idx = 0; idx < pauses; idx++) test_receive_turn_pause_end ();
+
+			cerver->max_connections += places;
+			test_receive_turn_pause_end ();
+		}
+
+		test_check_unsigned_eq (
+			test_receive_turn_accepted (cerver) - accepted, (u64) round * n_listeners * places, NULL
+		);
+
+		for (u32 id = 0; id < n_listeners; id++) {
+			test_check_unsigned_eq (
+				cerver_listener_get_accepted (cerver, id) - before[id], (u64) round * places,
+				"a listener did not get the place of its turn"
+			);
+		}
+	}
+
+	cerver->max_connections = max_connections;
+
+	for (u32 id = 0; id < n_listeners; id++) {
+		for (unsigned int idx = 0; idx < TEST_RECEIVE_TURN_CLIENTS; idx++) (void) close (client_fds[id][idx]);
+	}
+
+	(void) close (client_fd);
+
+	test_receive_turn_pause_end ();
+
+	test_receive_manual_work (0);
+	test_receive_read_wait_ended ();
+
+	test_receive_kept_end (cerver);
+
+	for (u32 id = 0; id < n_listeners; id++) (void) close (listen_fds[id]);
+
+}
+
+static void test_receive_loop_kept (Cerver *cerver) {
+
+	test_receive_loop_accept_pause (cerver);
+
+	test_receive_turn_listeners_add (cerver);
+	for (u32 n_listeners = 1; n_listeners <= TEST_RECEIVE_TURN_LISTENERS; n_listeners++) {
+		for (unsigned int pauses = 0; pauses <= TEST_RECEIVE_TURN_PAUSES; pauses++) {
+			for (unsigned int places = 1; places <= TEST_RECEIVE_TURN_PLACES; places++) {
+				test_receive_loop_accept_turns (cerver, n_listeners, places, pauses);
+			}
+		}
+	}
+
+	test_receive_loop_kept_idle (cerver);
+	test_receive_loop_kept_timeout (cerver);
+	test_receive_loop_kept_unread (cerver);
+	test_receive_loop_late (cerver);
+	test_receive_loop_late_batch (cerver);
+	test_receive_loop_late_slow (cerver);
+	test_receive_loop_late_headers (cerver);
+	test_receive_loop_kept_close (cerver);
+	test_receive_loop_kept_requests (cerver);
+	test_receive_loop_kept_stop (cerver);
+	test_receive_loop_kept_pipelined (cerver);
+
+	test_receive_loop_followed (cerver);
+	test_receive_loop_followed_partial (cerver);
+	test_receive_loop_followed_authorized (cerver);
+	test_receive_loop_followed_failed (cerver);
+	test_receive_loop_followed_awaited (cerver);
+	test_receive_loop_followed_parked (cerver);
+	test_receive_loop_followed_rejecting (cerver);
+
+	test_receive_loop_read (cerver);
+	test_receive_loop_read_partial (cerver);
+	test_receive_loop_read_authorized (cerver);
+	test_receive_loop_read_failed (cerver);
+	test_receive_loop_read_no_place (cerver);
+	test_receive_loop_read_dropped (cerver);
+
+}
+
+#pragma endregion
+
+#pragma region reset
+
+// a connection that handles more than one request with the same receive
+typedef struct TestReceiveSession {
+
+	int fds[2];
+
+	Connection *connection;
+	CerverReceive cerver_receive;
+
+	HttpReceive *http_receive;
+
+	// the callback of the body of a request that has not started
+	llhttp_data_cb on_body;
+
+	// what a request that has not started uses of the arena that was lent
+	size_t arena_used;
+	size_t arena_allocations;
+
+} TestReceiveSession;
+
+// a request that the cerver rejects closes its connection (HttpReceive::keep_alive is only set when a request
+// is completed); the session holds it open, so its end can be accounted and the receive can be used again
+static void test_receive_session_hold (const TestReceiveSession *session) {
+
+	session->http_receive->keep_alive = true;
+
+}
+
+static void test_receive_session_start (TestReceiveSession *session, Cerver *cerver) {
+
+	test_check_int_eq (socketpair (AF_UNIX, SOCK_STREAM, 0, session->fds), 0, NULL);
+
+	session->connection = connection_create_empty ();
+	test_check_ptr (session->connection);
+	session->connection->socket->sock_fd = session->fds[TEST_RECEIVE_SERVER];
+	session->connection->active = true;
+
+	(void) memset (&session->cerver_receive, 0, sizeof (CerverReceive));
+	session->cerver_receive.cerver = cerver;
+	session->cerver_receive.socket = session->connection->socket;
+	session->cerver_receive.connection = session->connection;
+
+	session->http_receive = test_receive_create (&session->cerver_receive);
+
+	session->on_body = http_receive_parser_settings (session->http_receive)->on_body;
+
+	session->arena_used = receive_arena ? receive_arena->used : 0;
+	session->arena_allocations = receive_arena ? receive_arena->n_allocations : 0;
+
+	// the cerver keeps the connection after each request that it completes
+	http_cerver_set_keep_alive ((HttpCerver *) cerver->cerver_data, true);
+
+	test_receive_session_hold (session);
+
+}
+
+// reads the response that is already in the socket, the connection is still open
+static void test_receive_session_read (const TestReceiveSession *session) {
+
+	ssize_t received = 0;
+	while (
+		(result.response_len < (TEST_RECEIVE_RESPONSE_SIZE - 1))
+		&& ((received = recv (
+			session->fds[TEST_RECEIVE_CLIENT],
+			result.response + result.response_len,
+			TEST_RECEIVE_RESPONSE_SIZE - 1 - result.response_len,
+			MSG_DONTWAIT
+		)) > 0)
+	) {
+		result.response_len += (size_t) received;
+	}
+
+	result.response[result.response_len] = '\0';
+
+}
+
+// feeds a request of the connection in two pieces and keeps what it left
+static void test_receive_session_request (
+	TestReceiveSession *session,
+	const char *request, const size_t request_len, const size_t cut
+) {
+
+	HttpReceive *http_receive = session->http_receive;
+
+	(void) memset (&observed, 0, sizeof (TestReceiveObserved));
+	(void) memset (&result, 0, sizeof (TestReceiveResult));
+
+	n_fed_requests += 1;
+
+	if (cut) test_receive_feed_piece (http_receive, request, cut);
+	if (request_len > cut) test_receive_feed_piece (http_receive, request + cut, request_len - cut);
+
+	result.status = http_receive->receive_status;
+	result.keep_alive_requested = http_receive->keep_alive_requested;
+	result.unparsed = http_receive->unparsed;
+	result.framed = http_receive->framed;
+
+	test_receive_session_read (session);
+
+}
+
+static void test_receive_session_end (TestReceiveSession *session) {
+
+	http_cerver_set_keep_alive ((HttpCerver *) session->cerver_receive.cerver->cerver_data, false);
+
+	http_receive_delete (session->http_receive);
+	if (receive_arena) arena_reset (receive_arena);
+
+	connection_delete (session->connection);
+
+	(void) close (session->fds[TEST_RECEIVE_CLIENT]);
+
+}
+
+// what belongs to a request starts again, and what belongs to the connection is kept
+static void test_receive_reset_check (
+	const TestReceiveSession *session, const HttpReceive *before
+) {
+
+	const HttpReceive *http_receive = session->http_receive;
+
+	test_receive_expect (http_receive->receive_status == HTTP_RECEIVE_STATUS_NONE);
+	test_receive_expect (http_receive->stage == HTTP_STAGE_QUEUED);
+	test_receive_expect (!http_receive->keep_alive);
+	test_receive_expect (!http_receive->keep_alive_requested);
+	test_receive_expect (http_receive->unparsed == 0);
+	test_receive_expect (http_receive->mpart_parser == NULL);
+	test_receive_expect (http_receive->type == HTTP_RECEIVE_TYPE_NONE);
+	test_receive_expect (http_receive->dispatch == HTTP_RECEIVE_DISPATCH_NONE);
+	test_receive_expect (http_receive->node == NULL);
+	test_receive_expect (http_receive->endpoint == NULL);
+	test_receive_expect (http_receive->route == NULL);
+	test_receive_expect (http_receive->served_file == NULL);
+	test_receive_expect (!http_receive->head);
+	test_receive_expect (http_receive->max_body_size == 0);
+	test_receive_expect (http_receive->status == HTTP_STATUS_NONE);
+	test_receive_expect (http_receive->sent == 0);
+	test_receive_expect (!http_receive->is_multi_part);
+	test_receive_expect (http_receive->upload_sequence == 0);
+	test_receive_expect (!http_receive->upload_directory_created);
+	test_receive_expect (http_receive->header_size == 0);
+	test_receive_expect (http_receive->n_headers == 0);
+	test_receive_expect (http_receive->body_size == 0);
+	test_receive_expect (http_receive->n_parts == 0);
+	test_receive_expect (!http_receive->responded);
+	test_receive_expect (!http_receive->framed);
+	test_receive_expect (http_receive->stream.state == HTTP_STREAM_STATE_NONE);
+	test_receive_expect (http_receive->received == 0);
+	test_receive_expect (http_receive->diagnostics.n_recvs == 0);
+	test_receive_expect (!http_receive->diagnostics.timed_out);
+	test_receive_expect (!http_receive->response_failed);
+	test_receive_expect (!http_receive->send_deadline_set);
+	test_receive_expect (http_receive->web_socket == NULL);
+	test_receive_expect (http_receive->start_time > 0);
+
+	// the parser is ready for a new request with the callbacks of a new one
+	test_receive_expect (http_receive_parser_read (http_receive)->error == HPE_OK);
+	test_receive_expect (http_receive_parser_read (http_receive)->data == http_receive);
+	test_receive_expect (http_receive_parser_read (http_receive)->settings == http_receive_parser_settings_read (http_receive));
+	test_receive_expect (http_receive_parser_settings_read (http_receive)->on_body == session->on_body);
+
+	// the request is a new one, without what the one before received
+	const HttpRequest *request = http_receive->request;
+	test_receive_expect (request != NULL);
+	test_receive_expect (request->url == NULL);
+	test_receive_expect (request->query == NULL);
+	test_receive_expect (request->body == NULL);
+	test_receive_expect (request->multi_parts == NULL);
+	test_receive_expect (request->custom_data == NULL);
+	test_receive_expect (request->decoded_data == NULL);
+	test_receive_expect (request->n_params == 0);
+	for (unsigned int idx = 0; idx < HTTP_HEADERS_SIZE; idx++) {
+		test_receive_expect (request->headers[idx] == NULL);
+	}
+
+	test_receive_expect (http_receive->file_stats != NULL);
+
+	// the arena only has the new request, the data of the one that ended was released
+	if (receive_arena) {
+		test_receive_expect (http_receive->arena == receive_arena);
+		test_receive_expect (receive_arena->used == session->arena_used);
+		test_receive_expect (receive_arena->n_allocations == session->arena_allocations);
+	}
+
+	// the connection
+	test_receive_expect (http_receive->cr == before->cr);
+	test_receive_expect (http_receive->http_cerver == before->http_cerver);
+	test_receive_expect (http_receive->handler == before->handler);
+	test_receive_expect (http_receive->n_requests == before->n_requests);
+	test_receive_expect (http_receive->arena == before->arena);
+	test_receive_expect (http_receive->borrowed_buffers == before->borrowed_buffers);
+	test_receive_expect (http_receive->sock_fd == before->sock_fd);
+	test_receive_expect (http_receive->client_state == before->client_state);
+	test_receive_expect (http_receive->upgraded == before->upgraded);
+
+	if (before->borrowed_buffers) {
+		test_receive_expect (http_receive->url_buffer == before->url_buffer);
+		test_receive_expect (http_receive->field_buffer == before->field_buffer);
+		test_receive_expect (http_receive->value_buffer == before->value_buffer);
+	}
+
+}
+
+static void test_receive_session_reset (TestReceiveSession *session) {
+
+	const HttpReceive before = *session->http_receive;
+
+	test_check_unsigned_eq (http_receive_reset (session->http_receive), 0, NULL);
+
+	test_receive_reset_check (session, &before);
+
+	test_receive_session_hold (session);
+
+}
+
+static const char *reset_param_request = {
+	"POST /test/items/first-item/update?stale=query HTTP/1.1\r\n"
+	"Host: localhost:8080\r\n"
+	"Content-Type: text/plain\r\n"
+	"Accept: text/stale\r\n"
+	"X-Custom: stale-custom\r\n"
+	"Content-Length: 10\r\n"
+	"\r\n"
+	"first-body"
+};
+
+static const char *reset_data_request = {
+	"POST /v2/data HTTP/1.1\r\n"
+	"Host: localhost:8080\r\n"
+	"Content-Length: 4\r\n"
+	"\r\n"
+	"data"
+};
+
+static const char *reset_not_found_request = {
+	"GET /v2/items HTTP/1.1\r\nHost: localhost:8080\r\n\r\n"
+};
+
+static const char *reset_bad_request = {
+	"GET /v2/render HTTP/1.1\r\nBad Header\r\n\r\n"
+};
+
+static const char *reset_incomplete_request = {
+	"POST /test/echo HTTP/1.1\r\nHost: localhost:8080\r\nContent-Length: 64\r\n\r\npartial"
+};
+
+// a connection that is kept does not say that it is closed
+static void test_receive_reset_check_kept (void) {
+
+	test_receive_expect (!test_receive_has_header ("Connection"));
+	test_receive_expect (test_receive_count_responses () == 1);
+
+}
+
+// the echo request after any other request of its connection:
+// it only has what it sent, and its response is the only one in the socket
+static void test_receive_reset_echo (TestReceiveSession *session, const size_t cut) {
+
+	test_receive_session_reset (session);
+
+	test_receive_session_request (session, echo_json_request, strlen (echo_json_request), cut);
+
+	test_receive_check_echo_json ();
+	test_receive_expect (result.status == HTTP_RECEIVE_STATUS_COMPLETED);
+	test_receive_expect (result.framed);
+	test_receive_expect (observed.accept[0] == '\0');
+	test_receive_expect (observed.param[0] == '\0');
+	test_receive_expect (observed.n_files == 0);
+
+	test_receive_reset_check_kept ();
+
+}
+
+// the second request of a connection, cut at every byte
+static void test_receive_reset_every_split (Cerver *cerver) {
+
+	const size_t request_len = strlen (echo_json_request);
+
+	current_case = "reset: a second request cut at every byte";
+	current_mode = "split";
+
+	for (size_t cut = 0; cut <= request_len; cut++) {
+		current_offset = cut;
+
+		TestReceiveSession session;
+		test_receive_session_start (&session, cerver);
+
+		test_receive_session_request (&session, reset_param_request, strlen (reset_param_request), 0);
+
+		test_receive_expect (test_receive_status_is ("200"));
+		test_receive_expect (!strcmp (observed.param, "first-item"));
+		test_receive_expect (observed.body_len == strlen ("first-body"));
+		test_receive_reset_check_kept ();
+
+		test_receive_reset_echo (&session, cut);
+
+		test_receive_session_end (&session);
+	}
+
+	current_mode = "whole";
+	current_offset = 0;
+
+}
+
+// many requests of every kind with the same receive
+static void test_receive_reset_many (Cerver *cerver) {
+
+	HttpCerver *http_cerver = (HttpCerver *) cerver->cerver_data;
+
+	current_case = "reset: many requests in a connection";
+
+	observed_custom_deleted = 0;
+	observed_decoded_deleted = 0;
+
+	TestReceiveSession session;
+	test_receive_session_start (&session, cerver);
+
+	// the data that a request keeps is deleted when it ends, once
+	test_receive_session_request (&session, reset_data_request, strlen (reset_data_request), 0);
+	test_receive_expect (test_receive_status_is ("200"));
+	test_receive_expect (observed.n_handled == 1);
+	test_receive_expect (observed_custom_deleted == 0);
+	test_receive_expect (observed_decoded_deleted == 0);
+
+	test_receive_session_reset (&session);
+	test_receive_expect (observed_custom_deleted == 1);
+	test_receive_expect (observed_decoded_deleted == 1);
+
+	test_receive_session_request (&session, reset_data_request, strlen (reset_data_request), 0);
+	test_receive_expect (test_receive_status_is ("200"));
+	test_receive_expect (observed.n_handled == 1);
+
+	test_receive_reset_echo (&session, 0);
+	test_receive_expect (observed_custom_deleted == 2);
+	test_receive_expect (observed_decoded_deleted == 2);
+
+	// the uploads of each request have their own directory, and none is left
+	http_cerver_set_default_uploads_dirname_generator (http_cerver);
+
+	char first[TEST_RECEIVE_PATH_SIZE] = { 0 };
+	char second[TEST_RECEIVE_PATH_SIZE] = { 0 };
+
+	test_receive_session_reset (&session);
+	test_receive_session_request (&session, multipart_request, strlen (multipart_request), 0);
+	test_receive_expect (test_receive_status_is ("200"));
+	test_receive_expect (observed.n_parts == 3);
+	test_receive_expect (observed.n_files == 2);
+	test_receive_expect (!strcmp (observed.files[0].content, "first-file-content"));
+	test_receive_copy_c_string (first, observed.files[0].saved_filename);
+	test_receive_reset_check_kept ();
+
+	test_receive_session_reset (&session);
+	test_receive_expect (test_receive_uploads_count () == 0);
+
+	test_receive_session_request (&session, multipart_request, strlen (multipart_request), 0);
+	test_receive_expect (test_receive_status_is ("200"));
+	test_receive_expect (observed.n_parts == 3);
+	test_receive_expect (observed.n_files == 2);
+	test_receive_expect (!strcmp (observed.files[1].content, "second-file-content"));
+	test_receive_copy_c_string (second, observed.files[0].saved_filename);
+
+	test_receive_expect (first[0] != '\0');
+	test_receive_expect (strcmp (first, second) != 0);
+
+	// a body after an upload is not handled as its parts
+	test_receive_reset_echo (&session, 0);
+	test_receive_expect (test_receive_uploads_count () == 0);
+	test_receive_expect (observed.n_parts == 0);
+
+	http_cerver_set_uploads_dirname_generator (http_cerver, NULL);
+
+	// a request without a body after one with it, and a stream
+	test_receive_session_reset (&session);
+	test_receive_session_request (
+		&session, "GET /v2/render HTTP/1.1\r\nHost: localhost:8080\r\n\r\n",
+		strlen ("GET /v2/render HTTP/1.1\r\nHost: localhost:8080\r\n\r\n"), 0
+	);
+
+	test_receive_expect (test_receive_status_is ("200"));
+	test_receive_expect (strstr (result.response, render_json_body) != NULL);
+	test_receive_expect (!observed.has_body);
+	test_receive_reset_check_kept ();
+
+	test_receive_session_reset (&session);
+	test_receive_session_request (
+		&session, "GET /v2/framed/stream HTTP/1.1\r\nHost: localhost:8080\r\n\r\n",
+		strlen ("GET /v2/framed/stream HTTP/1.1\r\nHost: localhost:8080\r\n\r\n"), 0
+	);
+
+	test_receive_expect (test_receive_status_is ("200"));
+	test_receive_expect (result.framed);
+	test_receive_expect (strstr (result.response, "\r\n0\r\n\r\n") != NULL);
+
+	test_receive_reset_echo (&session, 0);
+
+	// a request that the parser rejected and one that did not match
+	test_receive_session_reset (&session);
+	test_receive_session_request (&session, reset_bad_request, strlen (reset_bad_request), 0);
+	test_receive_expect (test_receive_status_is ("400"));
+	test_receive_expect (result.status != HTTP_RECEIVE_STATUS_COMPLETED);
+
+	test_receive_reset_echo (&session, 0);
+
+	test_receive_session_reset (&session);
+	test_receive_session_request (&session, reset_not_found_request, strlen (reset_not_found_request), 0);
+	test_receive_expect (observed.n_handled == 0);
+
+	test_receive_reset_echo (&session, 0);
+
+	// a request that was left in the middle of its body
+	test_receive_session_reset (&session);
+	test_receive_session_request (&session, reset_incomplete_request, strlen (reset_incomplete_request), 0);
+	test_receive_expect (observed.n_handled == 0);
+	test_receive_expect (result.response_len == 0);
+	test_receive_expect (session.http_receive->body_size == strlen ("partial"));
+
+	test_receive_reset_echo (&session, 0);
+
+	// the last request also deletes its data, with the receive
+	test_receive_session_reset (&session);
+	test_receive_session_request (&session, reset_data_request, strlen (reset_data_request), 0);
 	test_receive_expect (test_receive_status_is ("200"));
 
-	(void) cerver_teardown (cerver);
+	test_receive_session_end (&session);
+
+	test_receive_expect (observed_custom_deleted == 3);
+	test_receive_expect (observed_decoded_deleted == 3);
+	test_receive_expect (test_receive_uploads_count () == 0);
+
+}
+
+// the counters of a cerver that the end of a request can change
+typedef struct TestReceiveCounters {
+
+	size_t n_unhandled;
+	size_t n_incompleted;
+	size_t n_aborted;
+	size_t n_vanished;
+	size_t n_failed_responses;
+
+} TestReceiveCounters;
+
+static void test_receive_counters_take (
+	const HttpCerver *http_cerver, TestReceiveCounters *counters
+) {
+
+	counters->n_unhandled = http_cerver->n_unhandled_requests;
+	counters->n_incompleted = http_cerver->n_incompleted_requests;
+	counters->n_failed_responses = http_cerver->n_failed_responses;
+
+	counters->n_aborted = 0;
+	counters->n_vanished = 0;
+	for (unsigned int stage = 0; stage < HTTP_STAGES; stage++) {
+		counters->n_vanished += http_cerver->n_vanished_requests[stage];
+
+		for (unsigned int reason = 0; reason < HTTP_ABORT_REASONS; reason++) {
+			counters->n_aborted += http_cerver->n_aborted_requests[stage][reason];
+		}
+	}
+
+}
+
+// the request of the session is logged and counted, and only the expected counters change
+static void test_receive_access_check (
+	const TestReceiveSession *session, const TestReceiveCounters *expected_changes
+) {
+
+	const HttpCerver *http_cerver = session->http_receive->http_cerver;
+
+	TestReceiveCounters before;
+	test_receive_counters_take (http_cerver, &before);
+
+	http_access_request (session->http_receive);
+
+	TestReceiveCounters after;
+	test_receive_counters_take (http_cerver, &after);
+
+	test_receive_expect (after.n_unhandled == before.n_unhandled + expected_changes->n_unhandled);
+	test_receive_expect (after.n_incompleted == before.n_incompleted + expected_changes->n_incompleted);
+	test_receive_expect (after.n_aborted == before.n_aborted + expected_changes->n_aborted);
+	test_receive_expect (after.n_vanished == before.n_vanished + expected_changes->n_vanished);
+	test_receive_expect (after.n_failed_responses == before.n_failed_responses + expected_changes->n_failed_responses);
+
+}
+
+// feeds a request in a new connection that is left open, so its end can be accounted
+static void test_receive_access_feed (
+	TestReceiveSession *session, Cerver *cerver, const char *request
+) {
+
+	test_receive_session_start (session, cerver);
+	test_receive_session_request (session, request, strlen (request), 0);
+
+	// the bytes that the connection received for the request
+	session->http_receive->received = strlen (request);
+
+}
+
+// every request is logged and counted once when it ends, by what happened to it:
+// the stats of its endpoint, or the counter of the requests that had no route,
+// that could not be parsed, whose client left or that stopped arriving
+static void test_receive_access (Cerver *cerver) {
+
+	HttpCerver *http_cerver = (HttpCerver *) cerver->cerver_data;
+
+	TestReceiveSession session;
+	TestReceiveCounters changes;
+
+	// a request that its endpoint answered is counted in the stats of the endpoint
+	current_case = "access: a request answered by its endpoint";
+	test_receive_access_feed (&session, cerver, reset_data_request);
+	test_receive_expect (session.http_receive->receive_status == HTTP_RECEIVE_STATUS_COMPLETED);
+
+	const HttpEndpoint *endpoint = session.http_receive->endpoint;
+	test_receive_expect (endpoint != NULL);
+
+	HttpRouteStats stats_before;
+	http_route_stats_snapshot (endpoint->stats, &stats_before);
+
+	(void) memset (&changes, 0, sizeof (TestReceiveCounters));
+	test_receive_access_check (&session, &changes);
+
+	HttpRouteStats stats_after;
+	http_route_stats_snapshot (endpoint->stats, &stats_after);
+	test_receive_expect (stats_after.n_requests == stats_before.n_requests + 1);
+	test_receive_expect (stats_after.sum_request_sizes == stats_before.sum_request_sizes + strlen (reset_data_request));
+	test_receive_expect (stats_after.sum_response_sizes == stats_before.sum_response_sizes + session.http_receive->sent);
+	test_receive_expect (session.http_receive->sent == result.response_len);
+
+	// each request of a connection is counted with its own bytes and its own time
+	test_receive_session_reset (&session);
+	test_receive_session_request (&session, echo_json_request, strlen (echo_json_request), 0);
+	session.http_receive->received = strlen (echo_json_request);
+	test_receive_expect (session.http_receive->endpoint != endpoint);
+
+	(void) memset (&changes, 0, sizeof (TestReceiveCounters));
+	test_receive_access_check (&session, &changes);
+
+	http_route_stats_snapshot (endpoint->stats, &stats_after);
+	test_receive_expect (stats_after.n_requests == stats_before.n_requests + 1);
+
+	test_receive_session_end (&session);
+
+	// a file is only logged
+	current_case = "access: a static file";
+	test_receive_access_feed (&session, cerver, "GET /index.html HTTP/1.1\r\nHost: localhost:8080\r\n\r\n");
+	test_receive_expect (session.http_receive->type == HTTP_RECEIVE_TYPE_FILE);
+
+	(void) memset (&changes, 0, sizeof (TestReceiveCounters));
+	test_receive_access_check (&session, &changes);
+	test_receive_session_end (&session);
+
+	// a request without a route
+	current_case = "access: a request without a route";
+	test_receive_access_feed (&session, cerver, reset_not_found_request);
+	test_receive_expect (session.http_receive->receive_status == HTTP_RECEIVE_STATUS_UNHANDLED);
+
+	(void) memset (&changes, 0, sizeof (TestReceiveCounters));
+	changes.n_unhandled = 1;
+	test_receive_access_check (&session, &changes);
+	test_receive_session_end (&session);
+
+	// a request that was answered before its body is only logged
+	current_case = "access: a request that was rejected";
+	test_receive_access_feed (
+		&session, cerver,
+		"POST /test/private HTTP/1.1\r\nHost: localhost:8080\r\nAuthorization: Bearer wrong\r\nContent-Length: 0\r\n\r\n"
+	);
+
+	test_receive_expect (session.http_receive->receive_status == HTTP_RECEIVE_STATUS_REJECTED);
+
+	(void) memset (&changes, 0, sizeof (TestReceiveCounters));
+	test_receive_access_check (&session, &changes);
+	test_receive_session_end (&session);
+
+	// a request that the parser could not parse
+	current_case = "access: a request that could not be parsed";
+	test_receive_access_feed (&session, cerver, reset_bad_request);
+
+	(void) memset (&changes, 0, sizeof (TestReceiveCounters));
+	changes.n_incompleted = 1;
+	test_receive_access_check (&session, &changes);
+	test_receive_session_end (&session);
+
+	// a request whose client left before it was complete
+	current_case = "access: a request whose client left";
+	test_receive_access_feed (&session, cerver, reset_incomplete_request);
+	http_receive_client_left (session.http_receive, 0);
+	test_receive_expect (session.http_receive->receive_status == HTTP_RECEIVE_STATUS_CLOSED);
+
+	(void) memset (&changes, 0, sizeof (TestReceiveCounters));
+	changes.n_aborted = 1;
+	test_receive_access_check (&session, &changes);
+
+	const size_t aborted_in_body = http_cerver->n_aborted_requests[HTTP_STAGE_BODY][HTTP_ABORT_REASON_CLOSED];
+	test_receive_expect (aborted_in_body > 0);
+	test_receive_session_end (&session);
+
+	// a request that stopped arriving until its deadline
+	current_case = "access: a request that stopped arriving";
+	test_receive_access_feed (&session, cerver, reset_incomplete_request);
+	http_receive_handle_timeout (session.http_receive, true);
+	test_receive_expect (session.http_receive->receive_status == HTTP_RECEIVE_STATUS_TIMEOUT);
+
+	(void) memset (&changes, 0, sizeof (TestReceiveCounters));
+	changes.n_vanished = 1;
+	test_receive_access_check (&session, &changes);
+	test_receive_session_end (&session);
+
+	// a request whose response failed was counted where its client left, it is not counted again
+	current_case = "access: a request whose response failed";
+	test_receive_access_feed (&session, cerver, reset_incomplete_request);
+
+	(void) memset (&changes, 0, sizeof (TestReceiveCounters));
+	TestReceiveCounters before_failed;
+	test_receive_counters_take (http_cerver, &before_failed);
+
+	http_receive_response_failed (session.http_receive, EPIPE);
+	http_receive_client_left (session.http_receive, EPIPE);
+
+	TestReceiveCounters after_failed;
+	test_receive_counters_take (http_cerver, &after_failed);
+	test_receive_expect (after_failed.n_failed_responses == before_failed.n_failed_responses + 1);
+
+	test_receive_access_check (&session, &changes);
+	test_receive_session_end (&session);
+
+	// the method of a request that was rejected is the one of its parser; the receive of a stream of HTTP/2 has
+	// a parser that parsed nothing, and its method is the one that its fields set
+	current_case = "access: the method of a rejected request";
+	test_receive_access_feed (&session, cerver, reset_data_request);
+	test_receive_expect (session.http_receive->receive_status == HTTP_RECEIVE_STATUS_COMPLETED);
+	test_receive_expect (http_access_rejected_method (session.http_receive) == session.http_receive->request->method);
+	test_receive_session_end (&session);
+
+	test_receive_session_start (&session, cerver);
+	session.http_receive->http2 = (struct Http2Stream *) &session;
+	session.http_receive->request->method = REQUEST_METHOD_POST;
+	test_receive_expect (http_access_rejected_method (session.http_receive) == REQUEST_METHOD_POST);
+	session.http_receive->http2 = NULL;
+	test_receive_session_end (&session);
+
+}
+
+// a receive is used by all the requests of its connection, with its own memory
+// and with the arena and the buffers that its owner lends to it
+static void test_receive_reset (Cerver *cerver) {
+
+	test_receive_reset_many (cerver);
+	test_receive_reset_every_split (cerver);
+	test_receive_access (cerver);
+
+	Arena *arena = receive_arena;
+	receive_arena = NULL;
+
+	test_receive_reset_many (cerver);
+	test_receive_reset_every_split (cerver);
+	test_receive_access (cerver);
+
+	receive_arena = arena;
+
+	// a receive that does not exist
+	test_check_unsigned_eq (http_receive_reset (NULL), 1, NULL);
 
 }
 
@@ -5103,6 +9439,106 @@ static void test_receive_admin_preflight (void) {
 	test_receive_admin_preflight_auth (HTTP_ROUTE_AUTH_TYPE_BEARER, true);
 	test_receive_admin_preflight_auth (HTTP_ROUTE_AUTH_TYPE_CUSTOM, false);
 	test_receive_admin_preflight_auth (HTTP_ROUTE_AUTH_TYPE_CUSTOM, true);
+
+}
+
+#pragma endregion
+
+#pragma region admin
+
+static const char *admin_worker_name = { "test-admin-worker" };
+static const char *admin_header = { "Test Admin" };
+
+static Cerver *test_receive_admin_cerver_create (const bool info) {
+
+	Cerver *cerver = cerver_create (CERVER_TYPE_WEB, "test-receive-admin", 8080, PROTOCOL_TCP, false, 2);
+	test_check_ptr (cerver);
+
+	HttpCerver *http_cerver = (HttpCerver *) cerver->cerver_data;
+
+	http_cerver_route_register (http_cerver, http_route_create (REQUEST_METHOD_POST, "api", test_receive_echo_handler));
+
+	test_check_unsigned_eq (http_cerver_add_responses_header (http_cerver, HTTP_HEADER_SERVER, admin_header), 0, NULL);
+	test_check_unsigned_eq (http_cerver_add_origin_to_whitelist (http_cerver, TEST_RECEIVE_ALLOWED_ORIGIN), 0, NULL);
+
+	http_cerver_enable_admin_routes (http_cerver, true);
+	http_cerver_enable_admin_info_route (http_cerver, info);
+	http_cerver_enable_admin_cors_headers (http_cerver, true);
+	http_cerver_enable_admin_routes_authentication (http_cerver, HTTP_ROUTE_AUTH_TYPE_CUSTOM);
+	http_cerver_admin_routes_set_authentication_handler (http_cerver, test_receive_authentication_handler);
+
+	return cerver;
+
+}
+
+static void test_receive_admin_get (Cerver *cerver, const char *path, const char *authorization) {
+
+	char request[TEST_RECEIVE_VALUE_SIZE] = { 0 };
+	(void) snprintf (
+		request, TEST_RECEIVE_VALUE_SIZE,
+		"GET %s HTTP/1.1\r\nHost: localhost:8080\r\nOrigin: " TEST_RECEIVE_ALLOWED_ORIGIN "\r\nAuthorization: %s\r\n\r\n",
+		path, authorization
+	);
+
+	test_receive_whole_case (cerver, path, request);
+
+}
+
+// the admin routes with a custom authentication (#336), with the headers of every response and CORS (#338),
+// the info of the cerver (#348) and the state of its workers (#355)
+static void test_receive_admin (void) {
+
+	Cerver *cerver = test_receive_admin_cerver_create (true);
+	HttpCerver *http_cerver = (HttpCerver *) cerver->cerver_data;
+
+	Worker *worker = worker_create ();
+	test_check_ptr (worker);
+	worker_set_name (worker, admin_worker_name);
+	http_cerver_register_admin_worker (http_cerver, worker);
+
+	test_check_unsigned_eq (http_cerver_init (http_cerver), 0, NULL);
+
+	static const char *paths[] = {
+		"/api/cerver/info", "/api/cerver/stats", "/api/cerver/stats/filesystems", "/api/cerver/stats/workers"
+	};
+
+	for (size_t i = 0; i < (sizeof (paths) / sizeof (const char *)); i++) {
+		test_receive_admin_get (cerver, paths[i], "bad");
+		test_receive_expect (test_receive_status_is ("401"));
+		test_receive_expect (observed.n_authentications == 1);
+
+		test_receive_admin_get (cerver, paths[i], valid_authorization);
+		test_receive_expect (test_receive_status_is ("200"));
+		test_receive_expect (observed.n_authentications == 1);
+		test_receive_expect (test_receive_has_header ("Server: Test Admin\r\n"));
+		test_receive_expect (test_receive_has_header ("Access-Control-Allow-Origin: " TEST_RECEIVE_ALLOWED_ORIGIN "\r\n"));
+		test_receive_expect (test_receive_has_header ("Access-Control-Allow-Credentials: true\r\n"));
+	}
+
+	test_receive_expect (strstr (result.response, admin_worker_name) != NULL);
+	test_receive_expect (strstr (result.response, worker_state_to_string (worker_get_state (worker))) != NULL);
+
+	test_receive_admin_get (cerver, "/api/cerver/info", valid_authorization);
+	test_receive_expect (strstr (result.response, "\"name\": \"test-receive-admin\"") != NULL);
+	test_receive_expect (strstr (result.response, "\"name\": \"" CERVER_VERSION_NAME "\"") != NULL);
+	test_receive_expect (strstr (result.response, "\"time_started\": ") != NULL);
+	test_receive_expect (strstr (result.response, "\"uptime\": ") != NULL);
+
+	(void) cerver_teardown (cerver);
+	worker_delete (worker);
+
+	// without its info route
+	cerver = test_receive_admin_cerver_create (false);
+	test_check_unsigned_eq (http_cerver_init ((HttpCerver *) cerver->cerver_data), 0, NULL);
+
+	test_receive_admin_get (cerver, "/api/cerver/info", valid_authorization);
+	test_receive_expect (observed.n_authentications == 0);
+	test_receive_expect (strstr (result.response, "time_started") == NULL);
+
+	test_receive_admin_get (cerver, "/api/cerver/stats", valid_authorization);
+	test_receive_expect (test_receive_status_is ("200"));
+
+	(void) cerver_teardown (cerver);
 
 }
 
@@ -5379,6 +9815,7 @@ void http_tests_receive (void) {
 	test_receive_custom_header_too_large (cerver);
 	test_receive_authentication_with_body (cerver);
 	test_receive_numbered_filenames (cerver);
+	test_receive_written_files (cerver);
 	test_receive_unsafe_filenames (cerver);
 	test_receive_dirname_without_uploads_path (cerver);
 	test_receive_dirname_with_uploads_path (cerver);
@@ -5423,7 +9860,22 @@ void http_tests_receive (void) {
 	test_receive_connect (cerver);
 	test_receive_multi_part_modifier (cerver);
 	test_receive_cors_preflight (cerver);
+
+	test_receive_parser_methods (cerver);
+	test_receive_parser_protocols (cerver);
+	test_receive_parser_strict (cerver);
+	test_receive_parser_upgrade (cerver);
+	test_receive_parser_keep_alive (cerver);
+	test_receive_parser_header_limit (cerver);
+
+	test_receive_framed (cerver);
 	test_receive_preflight_long_headers (cerver);
+	test_receive_loop_output (cerver);
+	test_receive_loop_output_timeout (cerver);
+	test_receive_loop_parked (cerver);
+	test_receive_loop_out_of_fds (cerver);
+	test_receive_loop_kept (cerver);
+	test_receive_reset (cerver);
 
 	(void) cerver_teardown (cerver);
 
@@ -5436,8 +9888,9 @@ void http_tests_receive (void) {
 	test_receive_sent_files ();
 	test_receive_sent_growing ();
 
-	test_receive_admin ();
 	test_receive_admin_preflight ();
+
+	test_receive_admin ();
 
 	test_receive_listeners ();
 

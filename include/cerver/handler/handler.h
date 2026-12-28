@@ -417,6 +417,7 @@ CERVER_PRIVATE u8 cerver_udp_packet_handle (struct _Packet *packet);
  */
 
 struct Arena;
+struct _HttpReceive;
 
 /**
  * @brief The memory that a worker thread reuses between requests; the data of a request lives in the arena only
@@ -438,6 +439,9 @@ typedef struct HandlerThreadContext {
 	String *field_buffer;
 	/** @brief The buffer of the value of a header. */
 	String *value_buffer;
+
+	/** @brief The receive of the HTTP connection that the thread handles, with the arena and the buffers of the thread. */
+	struct _HttpReceive *http_receive;
 
 } HandlerThreadContext;
 
@@ -496,6 +500,22 @@ typedef struct CerverReceive {
 
 	/** @brief The lobby of the connection. */
 	struct _Lobby *lobby;
+
+	/**
+	 * @brief The requests that a web connection that is kept has handled: its thread gives the connection back to
+	 * the thpool between two requests when another connection waits for a thread, and the thread that takes it
+	 * again continues from here.
+	 *
+	 * @since 2.1b-16
+	 */
+	unsigned int n_requests;
+	/**
+	 * @brief When the wait of that connection for its next request ends, in the secs of the monotonic clock;
+	 * 0 while it does not wait.
+	 *
+	 * @since 2.1b-16
+	 */
+	double idle_deadline;
 
 	/** @brief The next deleted receive that waits to be reused. */
 	struct CerverReceive *recycle_next;

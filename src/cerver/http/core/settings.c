@@ -15,14 +15,13 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-#include <openssl/crypto.h>
-#include <openssl/sha.h>
-
 #include "cerver/types/string.h"
 #include "cerver/types/types.h"
 
 #include "cerver/collections/arena.h"
 #include "cerver/collections/pool.h"
+
+#include "cerver/version.h"
 
 #include "cerver/connection/connection.h"
 #include "cerver/files/files.h"
@@ -30,18 +29,22 @@
 #include "cerver/handler/handler.h"
 #include "cerver/network/network.h"
 #include "cerver/packets/packets.h"
+#include "cerver/system/timer.h"
+
+#include "cerver/crypto/memory.h"
 
 #include "cerver/http/core/custom.h"
 #include "cerver/http/core/http.h"
 #include "cerver/http/core/internal.h"
 #include "cerver/http/core/recycle.h"
 #include "cerver/http/core/settings.h"
-#include "cerver/http/headers/header.h"
+#include "cerver/http/headers/fields.h"
 #include "cerver/http/json/json.h"
 #include "cerver/http/jwt/alg.h"
 #include "cerver/http/jwt/jwt.h"
 #include "cerver/http/jwt/key.h"
-#include "cerver/http/parser/http_parser.h"
+#include "cerver/http/parser/api.h"
+#include "cerver/http/parser/helpers.h"
 #include "cerver/http/requests/method.h"
 #include "cerver/http/requests/multipart.h"
 #include "cerver/http/requests/request.h"
@@ -52,6 +55,11 @@
 #include "cerver/http/routes/route.h"
 #include "cerver/http/security/auth.h"
 #include "cerver/http/security/proxy.h"
+#include "cerver/http/websockets/deflate.h"
+#include "cerver/http/websockets/handshake.h"
+#include "cerver/http/websockets/internal.h"
+#include "cerver/http/websockets/registry.h"
+#include "cerver/http/websockets/websocket.h"
 
 #include "cerver/threads/worker.h"
 
@@ -261,11 +269,23 @@ void http_cerver_set_default_delete_custom_data (
 
 #pragma region responses
 
+// the threads that send the responses read their headers without a lock, so they do not change after the start
+static bool http_cerver_responses_header_is_late (const HttpCerver *http_cerver, const char *name) {
+
+	if (http_cerver->global_reference) {
+		cerver_log_warning (
+			"The default header %s was not added, the cerver already started", name
+		);
+	}
+
+	return http_cerver->global_reference;
+
+}
+
 // adds a new global responses header
 // this header will be added to all the responses
 // if the response has the same header type,
 // it will be used instead of the global header
-// a header that does not fit in the ones of the cerver is not added
 // returns 0 on success, 1 on error
 u8 http_cerver_add_responses_header (
 	HttpCerver *http_cerver,
@@ -274,20 +294,35 @@ u8 http_cerver_add_responses_header (
 
 	u8 retval = 1;
 
-	// the threads that send the responses read them without a lock
-	if (http_cerver && http_cerver->global_reference) {
-		cerver_log_warning (
-			"http_cerver_add_responses_header () - The %s header was not added, the cerver already started",
-			http_header_string (type)
-		);
-	}
-
-	else if (http_cerver && actual_header && (type < HTTP_HEADER_UNDEFINED)) {
+	if (http_cerver && actual_header && !http_cerver_responses_header_is_late (http_cerver, http_header_to_string (type))) {
 		const size_t length = strlen (actual_header);
 
 		retval = http_headers_set (&http_cerver->response_headers, type, actual_header, length);
 
-		if (retval) http_headers_log_rejected (&http_cerver->response_headers, type, actual_header, length);
+		if (retval) http_headers_log_rejected (
+			&http_cerver->response_headers, http_header_to_string (type), actual_header, length
+		);
+	}
+
+	return retval;
+
+}
+
+// works like http_cerver_add_responses_header () with the name of any header,
+// it replaces the ones with the same name
+// returns 0 on success, 1 on error
+u8 http_cerver_add_responses_header_with_name (
+	HttpCerver *http_cerver, const char *name, const char *value
+) {
+
+	u8 retval = 1;
+
+	if (http_cerver && name && value && !http_cerver_responses_header_is_late (http_cerver, name)) {
+		const size_t length = strlen (value);
+
+		retval = http_headers_set_with_name (&http_cerver->response_headers, name, strlen (name), value, length);
+
+		if (retval) http_headers_log_rejected (&http_cerver->response_headers, name, value, length);
 	}
 
 	return retval;

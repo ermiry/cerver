@@ -22,6 +22,7 @@
 extern "C" {
 #endif
 
+struct _HttpLimiter;
 struct _HttpRoute;
 struct _HttpReceive;
 
@@ -81,7 +82,8 @@ CERVER_PUBLIC const char *http_route_modifier_description (
 #define HTTP_ROUTE_AUTH_TYPE_MAP(XX)																\
 	XX(0,	NONE, 			None,		Undefined)													\
 	XX(1,	BEARER, 		Bearer,		A bearer token is expected in the authorization header)		\
-	XX(2,	CUSTOM, 		Custom,		A custom method is used to handle authentication)
+	XX(2,	CUSTOM, 		Custom,		A custom method is used to handle authentication)			\
+	XX(3,	CERTIFICATE, 	Certificate,	The client presents a certificate of TLS that verifies)
 
 /**
  * @brief The authentication type of a route, one `HTTP_ROUTE_AUTH_TYPE_<name>` for each row of
@@ -347,8 +349,6 @@ CERVER_PUBLIC void http_route_file_stats_snapshot (
 	const HttpRouteFileStats *file_stats, HttpRouteFileStats *snapshot
 );
 
-struct _HttpLimiter;
-
 /**
  * @brief A route of the first routes API, that is still supported.
  *
@@ -401,16 +401,24 @@ struct _HttpRoute {
 	bool authentication_with_body;
 
 	/**
+	 * @brief The name of the pool of threads that handles its requests (http_route_set_pool ()), NULL for the
+	 * default one.
+	 *
+	 * @since 2.1b-17
+	 */
+	String *pool_name;
+
+	/**
 	 * @brief The limiter of the requests, NULL for none.
 	 *
-	 * @since 2.0.2
+	 * @since 2.1b-40
 	 */
 	struct _HttpLimiter *limiter;
 
 	/**
 	 * @brief The requests have no limits, not even the ones of the cerver, like the ones of the admin routes.
 	 *
-	 * @since 2.0.2
+	 * @since 2.1b-40
 	 */
 	bool limiter_exempt;
 
@@ -442,9 +450,12 @@ CERVER_PUBLIC void http_route_delete (void *route_ptr);
  * @param[in] handler the handler of the method; an invalid method is logged and gets no handler
  * @return the new route, released with http_route_delete () (the HTTP cerver releases the ones that it has); NULL
  * for a NULL actual_route or if it could not be allocated
+ * @deprecated The first routes API is deprecated in the 2.1, and a web cerver that registers its routes logs a
+ * warning each time that it starts: the routes go in groups (http_cerver_group_create (), http_group_route_add ()).
+ * It is removed in a later 2.x.
  */
 CERVER_EXPORT HttpRoute *http_route_create (
-	const RequestMethod method,
+	const HttpRequestMethod method,
 	const char *actual_route,
 	const HttpHandler handler
 );
@@ -458,7 +469,7 @@ CERVER_EXPORT HttpRoute *http_route_create (
  */
 CERVER_EXPORT void http_route_set_handler (
 	HttpRoute *route,
-	const RequestMethod method,
+	const HttpRequestMethod method,
 	const HttpHandler handler
 );
 
@@ -502,6 +513,8 @@ CERVER_EXPORT void http_route_set_auth (
  * @param[in,out] route the route
  * @param[in] decode_data the method that decodes the data
  * @param[in] delete_decoded_data the method that releases it, NULL so it is not freed
+ * @warning With CERVER_HANDLER_TYPE_EVENTS decode_data runs in an I/O thread, that reads no other connection
+ * until it returns: it must not wait.
  */
 CERVER_EXPORT void http_route_set_decode_data (
 	HttpRoute *route,
@@ -548,6 +561,21 @@ CERVER_EXPORT void http_route_set_authentication_with_body (
 );
 
 /**
+ * @brief Sets the pool of threads that handles the requests of a route (cerver/http/core/pool.h), with
+ * CERVER_HANDLER_TYPE_EVENTS; its children do not inherit it.
+ *
+ * The pool is found when the cerver starts: a name that no pool of the cerver has is an error of the routes and
+ * the cerver does not start.
+ *
+ * @param[in,out] route the route
+ * @param[in] name the name of the pool, copied; NULL or "default" for the thpool of the cerver
+ * @since 2.1b-17
+ */
+CERVER_EXPORT void http_route_set_pool (
+	HttpRoute *route, const char *name
+);
+
+/**
  * @brief Sets the limiter of a route of the first routes API.
  *
  * Its children do not inherit it.
@@ -555,7 +583,7 @@ CERVER_EXPORT void http_route_set_authentication_with_body (
  * @param[in,out] route the route, NULL is ignored
  * @param[in] limiter a limiter of the same cerver (http_cerver_limiter_create ()), NULL for none; the one of the
  * cerver is also checked
- * @since 2.0.2
+ * @since 2.1b-40
  */
 CERVER_EXPORT void http_route_set_limiter (
 	HttpRoute *route, struct _HttpLimiter *limiter
@@ -600,8 +628,8 @@ CERVER_EXPORT void http_route_print (
 	const HttpRoute *route
 );
 
-/** @brief The size of the string with the methods of a route that its print shows. */
-#define HTTP_ROUTE_METHODS_STRING_SIZE		128
+/** @brief The size that fits every method of REQUEST_METHOD_MAP with its separator (35 methods, 319 bytes). */
+#define HTTP_ROUTE_METHODS_STRING_SIZE		512
 
 /**
  * @brief Writes the methods with a handler, separated with ", ".

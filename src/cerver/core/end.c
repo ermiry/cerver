@@ -33,6 +33,7 @@
 #include "cerver/core/handler.h"
 #include "cerver/core/internal.h"
 #include "cerver/core/start.h"
+#include "cerver/events/internal.h"
 #include "cerver/files/cerver.h"
 #include "cerver/files/files.h"
 #include "cerver/handler/errors.h"
@@ -48,10 +49,15 @@
 
 #include "cerver/http/core/http.h"
 #include "cerver/http/core/internal.h"
+#include "cerver/http/http2/internal.h"
+#include "cerver/http/websockets/internal.h"
+#include "cerver/http/websockets/registry.h"
 #include "cerver/load/internal.h"
 
 #include "cerver/threads/thpool.h"
 #include "cerver/threads/thread.h"
+
+#include "cerver/tls/internal.h"
 
 #include "cerver/utils/log.h"
 #include "cerver/utils/utils.h"
@@ -84,8 +90,8 @@ void cerver_stop_pipe_close (Cerver *cerver) {
 
 }
 
-// a byte in the stop pipe wakes up every sleep, and the pipe stays readable,
-// so a sleep that starts after the stop returns at once
+// a byte in the stop pipe wakes up every sleep and the wait of cerver_start () with event loops,
+// and the pipe stays readable, so a sleep that starts after the stop returns at once
 // write () is async-signal-safe: the stop can be requested from a signal handler,
 // the old condition variable needed a mutex that the sleeping thread could hold
 static void cerver_stop_wake_threads (Cerver *cerver) {
@@ -344,61 +350,119 @@ static void cerver_shutdown_clients (Cerver *cerver) {
 
 }
 
-#define CERVER_DRAIN_NANOSECONDS_PER_SECOND			1000000000L
+// the HTTP data of a web cerver, with its named pools of threads
+static HttpCerver *cerver_http_data (const Cerver *cerver) {
 
-// the seconds that are left until the deadline of a drain, rounded up, 0 when it passed
-static time_t cerver_drain_remaining (const struct timespec *deadline) {
-
-	struct timespec now = { 0, 0 };
-	(void) clock_gettime (CLOCK_MONOTONIC, &now);
-
-	const i64 nanoseconds = ((i64) (deadline->tv_sec - now.tv_sec) * CERVER_DRAIN_NANOSECONDS_PER_SECOND)
-		+ (i64) (deadline->tv_nsec - now.tv_nsec);
-
-	return (nanoseconds > 0)
-		? (time_t) ((nanoseconds + CERVER_DRAIN_NANOSECONDS_PER_SECOND - 1) / CERVER_DRAIN_NANOSECONDS_PER_SECOND)
-		: 0;
+	return (cerver->type == CERVER_TYPE_WEB) ? (HttpCerver *) cerver->cerver_data : NULL;
 
 }
 
-// the connection threads get what the thpool left of the timeout, not a timeout of their own;
-// without any time left they are only counted: a timeout of 0 waits for them (THREAD_GROUP_WAIT_FOREVER)
-// returns the threads that are still alive
-static unsigned int cerver_drain_wait_threads (
-	Cerver *cerver, const time_t timeout, const struct timespec *deadline
+// the named pools of a web cerver are drained like its thpool
+// returns true if their jobs finished before the deadline
+static bool cerver_drain_pools (
+	const Cerver *cerver, const bool run_queued, const u64 deadline
 ) {
 
-	if (timeout == THREAD_GROUP_WAIT_FOREVER) {
+	HttpCerver *http_cerver = cerver_http_data (cerver);
+
+	return !http_cerver || !http_cerver_pools_drain (http_cerver, run_queued, deadline);
+
+}
+
+// the threads that run a job: the ones of the thpool and the ones of the named pools of a web cerver
+static unsigned int cerver_drain_working (const Cerver *cerver) {
+
+	const HttpCerver *http_cerver = cerver_http_data (cerver);
+
+	return (cerver->thpool ? thpool_get_num_threads_working (cerver->thpool) : 0)
+		+ (http_cerver ? http_cerver_pools_working (http_cerver) : 0);
+
+}
+
+// the jobs that wait for a thread, in the thpool and in the named pools of a web cerver
+static unsigned int cerver_drain_queued (const Cerver *cerver) {
+
+	const HttpCerver *http_cerver = cerver_http_data (cerver);
+
+	return (cerver->thpool ? thpool_get_queued (cerver->thpool) : 0)
+		+ (http_cerver ? http_cerver_pools_queued (http_cerver) : 0);
+
+}
+
+#define CERVER_DRAIN_MILLISECONDS_PER_SECOND		1000
+
+// the deadline of a drain in the clock of the event loops, a timeout of 0 has none
+static u64 cerver_drain_deadline (const time_t timeout) {
+
+	return timeout ?
+		event_clock_milliseconds () + ((u64) timeout * CERVER_DRAIN_MILLISECONDS_PER_SECOND) :
+		EVENT_LOOP_GROUP_NO_DEADLINE;
+
+}
+
+// the thpool waits until the deadline of the drain; once it passed, it only rejects what it has queued
+// returns true if its jobs finished before the deadline
+static bool cerver_drain_thpool (Thpool *thpool, const bool run_queued, const u64 deadline) {
+
+	struct timespec until = { 0, 0 };
+
+	return !thpool_drain_until (thpool, run_queued, event_clock_deadline_timespec (deadline, &until));
+
+}
+
+// the connection threads get what the other steps left of the deadline, not a timeout of their own;
+// without any time left they are only counted: a timeout of 0 waits for them (THREAD_GROUP_WAIT_FOREVER)
+// returns the threads that are still alive
+static unsigned int cerver_drain_wait_threads (Cerver *cerver, const u64 deadline) {
+
+	if (deadline == EVENT_LOOP_GROUP_NO_DEADLINE) {
 		return thread_group_wait (&cerver->connection_threads, THREAD_GROUP_WAIT_FOREVER);
 	}
 
-	const time_t remaining = cerver_drain_remaining (deadline);
+	const time_t left = event_clock_seconds_left (deadline);
 
-	return remaining
-		? thread_group_wait (&cerver->connection_threads, remaining)
+	return left
+		? thread_group_wait (&cerver->connection_threads, left)
 		: thread_group_alive (&cerver->connection_threads);
 
 }
 
-// waits for the thpool and for the detachable connection threads, both in the same timeout,
-// returns true if both finished before it
+// waits for the event loops, the thpool, the named pools and the detachable connection threads,
+// each step until the deadline that they share, returns true if all of them finished before it
+// the connection threads wait in seconds, that round up what is left of it
 static bool cerver_drain_wait (Cerver *cerver, const time_t timeout) {
 
-	struct timespec deadline = { 0, 0 };
-	(void) clock_gettime (CLOCK_MONOTONIC, &deadline);
-	deadline.tv_sec += timeout;
+	const u64 deadline = cerver_drain_deadline (timeout);
 
 	bool drained = true;
 
-	if (cerver->thpool) {
-		drained = !thpool_drain (
-			cerver->thpool,
-			(cerver->drain_policy == CERVER_DRAIN_POLICY_RUN),
-			timeout
-		);
+	const bool run_queued = (cerver->drain_policy == CERVER_DRAIN_POLICY_RUN);
+
+	// the requests that the event loops are reading go to the thpool or end first:
+	// a thpool that is being drained does not take them anymore
+	if (cerver->event_loops && !event_loop_group_quiesce (cerver->event_loops, !run_queued, deadline)) {
+		drained = false;
 	}
 
-	if (cerver_drain_wait_threads (cerver, timeout, &deadline)) {
+	// and so do the requests that the connections of HTTP/2 with a thread of their own took
+	if (!http2_server_quiesce (cerver_http_data (cerver), !run_queued, deadline)) {
+		drained = false;
+	}
+
+	if (cerver->thpool && !cerver_drain_thpool (cerver->thpool, run_queued, deadline)) {
+		drained = false;
+	}
+
+	if (!cerver_drain_pools (cerver, run_queued, deadline)) {
+		drained = false;
+	}
+
+	// the event loops end when the thpool gave them back their connections
+	if (cerver->event_loops && !event_loop_group_finish (cerver->event_loops, deadline)) {
+		drained = false;
+	}
+
+	if (cerver_drain_wait_threads (cerver, deadline)) {
 		drained = false;
 	}
 
@@ -414,12 +478,23 @@ static void cerver_drain_report (Cerver *cerver) {
 		"%u thpool connections working - %u queued - %u connection threads - "
 		"%u event threads - %u handlers alive, the data they use will not be released",
 		cerver->info->name, cerver->drain_timeout, CERVER_DRAIN_GRACE_TIMEOUT,
-		cerver->thpool ? thpool_get_num_threads_working (cerver->thpool) : 0,
-		cerver->thpool ? thpool_get_queued (cerver->thpool) : 0,
+		cerver_drain_working (cerver),
+		cerver_drain_queued (cerver),
 		thread_group_alive (&cerver->connection_threads),
 		thread_group_alive (&cerver->event_threads),
 		cerver_get_n_handlers_alive (cerver)
 	);
+
+}
+
+// the WebSocket connections of a web cerver go away with 1001, or they are cut
+static void cerver_drain_web_sockets (Cerver *cerver, const bool abort) {
+
+	HttpCerver *http_cerver = (HttpCerver *) cerver->cerver_data;
+	if (http_cerver && http_cerver->web_sockets) {
+		if (abort) http_web_socket_registry_abort (http_cerver->web_sockets);
+		else http_web_socket_registry_go_away (http_cerver->web_sockets);
+	}
 
 }
 
@@ -462,8 +537,8 @@ static void cerver_drain (Cerver *cerver) {
 		cerver_log_msg (
 			"Draining cerver %s - %u working - %u queued - %u connection threads - %s policy - %u secs timeout",
 			cerver->info->name,
-			cerver->thpool ? thpool_get_num_threads_working (cerver->thpool) : 0,
-			cerver->thpool ? thpool_get_queued (cerver->thpool) : 0,
+			cerver_drain_working (cerver),
+			cerver_drain_queued (cerver),
 			thread_group_alive (&cerver->connection_threads),
 			cerver_drain_policy_to_string (cerver->drain_policy),
 			cerver->drain_timeout
@@ -473,6 +548,11 @@ static void cerver_drain (Cerver *cerver) {
 			cerver_shutdown_clients (cerver);
 		}
 
+		// the WebSocket connections are closed with 1001, their threads end with their handshake
+		else {
+			cerver_drain_web_sockets (cerver, false);
+		}
+
 		cerver->drained = cerver_drain_wait (cerver, (time_t) cerver->drain_timeout);
 
 		if (!cerver->drained) {
@@ -480,6 +560,13 @@ static void cerver_drain (Cerver *cerver) {
 				"Cerver %s was NOT drained in %u secs - waiting %u more secs",
 				cerver->info->name, cerver->drain_timeout, CERVER_DRAIN_GRACE_TIMEOUT
 			);
+
+			// the WebSocket connections that did not end are cut, and the handlers that still wait for the body
+			// of their request stop waiting
+			if (cerver->type == CERVER_TYPE_WEB) {
+				cerver_drain_web_sockets (cerver, true);
+				http_cerver_drain_expire ((HttpCerver *) cerver->cerver_data);
+			}
 
 			// a client can wait for a service that does not read
 			if (cerver->balancer) balancer_services_stop (cerver->balancer);
@@ -538,7 +625,18 @@ static void cerver_destroy_clients (Cerver *cerver) {
 
 }
 
+// the threads of the named pools of a web cerver end like the ones of its thpool
+static void cerver_clean_pools (const Cerver *cerver) {
+
+	HttpCerver *http_cerver = cerver_http_data (cerver);
+
+	if (http_cerver) http_cerver_pools_end (http_cerver);
+
+}
+
 static void cerver_clean_thpool (Cerver *cerver) {
+
+	cerver_clean_pools (cerver);
 
 	if (cerver->thpool) {
 		#ifdef CERVER_DEBUG
@@ -593,6 +691,9 @@ static bool cerver_clean (Cerver *cerver) {
 
 		cerver_stop_threads (cerver);
 
+		// the handshakes end before the drain: a connection that waited for its own drops itself
+		cerver_tls_end (cerver);
+
 		cerver_drain (cerver);
 
 		// it reads the thpool, and its port is also closed when the cerver was not drained
@@ -623,6 +724,9 @@ static bool cerver_clean (Cerver *cerver) {
 			}
 
 			cerver_clean_thpool (cerver);
+
+			// the event loops ended with the drain, no thread uses them
+			event_loop_group_delete (cerver);
 
 			cerver_clean_data (cerver);
 		}

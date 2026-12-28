@@ -41,7 +41,7 @@ CERVER_HIDDEN struct json_t *jsonp_stringn_nocheck_own (
 );
 
 CERVER_HIDDEN int jsonp_dtostr (
-	char *buffer, size_t size, double value, int precision
+	char *buffer, size_t size, double value, int prec
 );
 
 /* Wrappers for custom memory functions */
@@ -49,14 +49,14 @@ CERVER_HIDDEN void *jsonp_malloc (
 	size_t size
 ) CERVER_ATTRS ((warn_unused_result));
 
-CERVER_HIDDEN void jsonp_free (void *pointer);
+CERVER_HIDDEN void jsonp_free (void *ptr);
 
 CERVER_HIDDEN char *jsonp_strdup (
-	const char *string
+	const char *str
 ) CERVER_ATTRS ((warn_unused_result));
 
 CERVER_HIDDEN char *jsonp_strndup (
-	const char *string, size_t length
+	const char *str, size_t len
 ) CERVER_ATTRS ((warn_unused_result));
 
 // the key of a value in the check of circular references:

@@ -1,7 +1,8 @@
 /**
  * @file handler/internal.h
  * @internal
- * @brief What the events and the errors of the cerver share, never exported by libcerver.so.
+ * @brief What the events and the errors of the cerver share, and the methods of the handler that other parts of
+ * cerver use, never exported by libcerver.so.
  */
 
 #ifndef _CERVER_HANDLER_INTERNAL_H_
@@ -10,11 +11,14 @@
 #include <stdbool.h>
 #include <time.h>
 
+#include <poll.h>
+
 #include "cerver/types/types.h"
 
 #include "cerver/config.h"
 
 #include "cerver/handler/handler.h"
+#include "cerver/network/socket.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -108,6 +112,42 @@ CERVER_HIDDEN void cerver_action_args_release (CerverActionArgs *action_args);
 
 /**
  * @internal
+ * @brief Opens the fd that the process keeps in reserve, when it is not open: with it a connection can still be
+ * accepted and closed when the process runs out of fds, instead of staying in the listen backlog.
+ *
+ * @threadsafety Safe from any thread, the reserve is one for the process.
+ */
+CERVER_HIDDEN void cerver_accept_reserve_fd_open (void);
+
+/**
+ * @internal
+ * @brief Rejects the connection that waits in a listening socket of a process without fds: it closes the reserve
+ * fd, accepts the connection with the fd that it leaves, closes it and opens the reserve again.
+ *
+ * @param[in] listen_fd the listening socket, that never waits when no connection does
+ * @return true when a connection waited and it was rejected; a process without fds gets EMFILE from accept ()
+ * also when no connection waits
+ * @threadsafety Safe from any thread.
+ */
+CERVER_HIDDEN bool cerver_accept_reserve_fd_reject (const int listen_fd);
+
+struct _Cerver;
+struct _Connection;
+
+/**
+ * @internal
+ * @brief Registers a new connection that is ready, by the type of its cerver; it is dropped when it fails.
+ *
+ * The accept calls it for a plain connection, and the pool of the handshakes of TLS after the handshake.
+ *
+ * @param[in,out] cerver the cerver
+ * @param[in] connection the new connection
+ * @since 2.1b-22
+ */
+CERVER_HIDDEN void cerver_register_new_connection_ready (struct _Cerver *cerver, struct _Connection *connection);
+
+/**
+ * @internal
  * @brief Removes the connection of a receive from the cerver when a handler closed it while it was received.
  *
  * @param[in] cr the receive
@@ -126,6 +166,26 @@ CERVER_HIDDEN size_t receive_handle_missing (const ReceiveHandle *receive_handle
 
 /**
  * @internal
+ * @brief Starts a place of a poll for a connection, marked when the TLS of its socket already has data: the thread that
+ * received from the connection before took it out of the fd, that does not wake up a poll () for it.
+ *
+ * @param[out] fd the place, protected by the lock of its poll
+ * @param[in] socket the socket of the connection
+ */
+CERVER_HIDDEN void cerver_poll_fd_start (struct pollfd *fd, Socket *socket);
+
+/**
+ * @internal
+ * @brief Clears the marks of the places of a poll that its thread copied.
+ *
+ * @param[in,out] fds the places, protected by the lock of the poll
+ * @param[in] count the number of places
+ * @return the number of marked ones: the copy has them as ready, without a poll ()
+ */
+CERVER_HIDDEN int cerver_poll_fds_take_marks (struct pollfd *fds, const u32 count);
+
+/**
+ * @internal
  * @brief Takes a slot of the main poll for a connection that is not polled yet. It counts as one of its connections,
  * cerver_poll_register_connection () starts to poll it and cerver_poll_unregister_sock_fd () releases it.
  *
@@ -135,15 +195,6 @@ CERVER_HIDDEN size_t receive_handle_missing (const ReceiveHandle *receive_handle
  * @retval 1 the poll is full
  */
 CERVER_HIDDEN u8 cerver_poll_reserve_connection (struct _Cerver *cerver, struct _Connection *connection);
-
-/**
- * @internal
- * @brief Checks if the main poll of the cerver has a fd, also when its place is only reserved.
- *
- * @param[in,out] cerver the cerver, with a main poll
- * @param[in] sock_fd the fd
- */
-CERVER_HIDDEN bool cerver_poll_has_sock_fd (struct _Cerver *cerver, const i32 sock_fd);
 
 /**
  * @internal

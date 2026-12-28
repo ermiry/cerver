@@ -33,6 +33,12 @@
 /** @brief The last chunk of a stream, without trailers. */
 #define HTTP_STREAM_LAST_CHUNK				"0\r\n\r\n"
 
+/** @brief The size of the last chunk of a stream with trailers, that follow it. */
+#define HTTP_STREAM_TRAILERS_CHUNK			"0\r\n"
+
+/** @brief The parts of the end of a stream with trailers: its last chunk, the trailers and "\r\n". */
+#define HTTP_STREAM_TRAILERS_PARTS			3
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -103,12 +109,10 @@ CERVER_EXPORT u8 http_response_stream_begin (
  * @param[in] length the length of the piece
  * @retval 0 the piece was sent, or it was empty, for a HEAD request or for a status without a body
  * @retval 1 the stream was not started, it failed before, the piece was not sent, or the cerver is ending and its drain
- * can not wait more (since 2.0.9)
+ * can not wait more (since 2.1b-42)
  * @warning A piece that fails ends the stream (HTTP_STREAM_STATE_FAILED): the client or the cerver is gone, so the next
  * pieces fail without being sent and the handler must stop producing them. A handler that sends a stream without an end
- * only lets its cerver end if it returns when a piece fails, and if it sends one at least every half a second. To an
- * HTTP/1.0 client the end of the connection is the end of the body, so the connection is reset, and what it did not
- * receive yet is lost.
+ * only lets its cerver end if it returns when a piece fails, and if it sends one at least every half a second.
  */
 CERVER_EXPORT u8 http_response_stream_write (
 	const struct _HttpReceive *http_receive,
@@ -129,18 +133,41 @@ CERVER_EXPORT u8 http_response_stream_end (
 );
 
 /**
+ * @brief Ends the body of a response with trailers: the headers that are only known after the body was sent,
+ * like a checksum or a status of the whole stream.
+ *
+ * In HTTP/1.1 the trailers follow the last chunk (RFC 9112 section 7.1.2), and in HTTP/2 they are the header block
+ * that ends the stream (RFC 9113 section 8.1). The response that started the stream should name them in its
+ * `Trailer` header.
+ *
+ * @param[in] http_receive the receive of the request
+ * @param[in] trailers a response whose headers are the trailers (added with http_response_add_header () or
+ * http_response_add_custom_header ()); only its headers are read, it stays with its owner. NULL or one without
+ * headers ends the stream like http_response_stream_end ()
+ * @retval 0 the stream was ended, or it was already ended
+ * @retval 1 a NULL receive, a stream that was not started or that failed, or its end was not sent
+ * @warning The trailers are not sent to a client of HTTP/1.0, whose stream is not chunked, nor in the response of a
+ * HEAD request.
+ * @since 2.1b-26
+ */
+CERVER_EXPORT u8 http_response_stream_end_with_trailers (
+	const struct _HttpReceive *http_receive, const struct _HttpResponse *trailers
+);
+
+/**
  * @brief Ends the connection without the end of the body, so the client knows that the response is not complete.
  *
  * A handler calls it when it can not produce the rest of the body: without it, cerver ends the stream and the client
  * takes a cut body as a complete one. A chunked stream is closed without its last chunk. To an HTTP/1.0 client the end
- * of the connection is the end of the body, so the connection is reset, and what it did not receive yet is lost.
+ * of the connection is the end of the body, so the connection is reset, and what it did not receive yet is lost. The
+ * one of a stream whose send failed also ends like that, without this call.
  *
  * The connection ends when the handler returns. The response counts as a failed one, but not as a client that left.
  *
  * @param[in] http_receive the receive of the request
  * @retval 0 the stream was aborted, or it had already failed; the one of a HEAD request has no body and is not cut
  * @retval 1 a NULL receive, or a stream that was not started or that was already ended
- * @since 2.0.2
+ * @since 2.1b-40
  */
 CERVER_EXPORT u8 http_response_stream_abort (
 	const struct _HttpReceive *http_receive

@@ -16,10 +16,13 @@
 
 #include "cerver/config.h"
 
+#include "cerver/http/http2/priority.h"
 #include "cerver/http/requests/request.h"
 #include "cerver/http/routes/middleware.h"
 #include "cerver/http/routes/route.h"
 #include "cerver/http/routes/validator.h"
+#include "cerver/http/websockets/deflate.h"
+#include "cerver/http/websockets/settings.h"
 
 /**
  * @defgroup http_routes Routes
@@ -158,10 +161,74 @@ CERVER_PUBLIC const char *http_trailing_slash_description (
 #define HTTP_ROUTE_SETTING_ETAG						(1 << 8)
 /** @brief The compression was set. */
 #define HTTP_ROUTE_SETTING_COMPRESSION				(1 << 9)
+/**
+ * @brief The pool of threads was set.
+ *
+ * @since 2.1b-17
+ */
+#define HTTP_ROUTE_SETTING_POOL						(1 << 10)
+/**
+ * @brief What is asked of the certificate of the client was set.
+ *
+ * @since 2.1b-22
+ */
+#define HTTP_ROUTE_SETTING_CLIENT_CERTIFICATE		(1 << 11)
 /** @brief The listener was set. */
-#define HTTP_ROUTE_SETTING_LISTENER					(1 << 10)
-/** @brief The limiter was set. */
-#define HTTP_ROUTE_SETTING_LIMITER					(1 << 11)
+#define HTTP_ROUTE_SETTING_LISTENER					(1 << 12)
+/**
+ * @brief Whether the handler reads the body of its requests by pieces was set.
+ *
+ * @since 2.1b-31
+ */
+#define HTTP_ROUTE_SETTING_BODY_STREAMING			(1 << 13)
+
+/**
+ * @brief The priority of the responses was set.
+ *
+ * @since 2.1b-33
+ */
+#define HTTP_ROUTE_SETTING_PRIORITY					(1 << 14)
+
+/**
+ * @brief The limiter was set.
+ *
+ * @since 2.1b-40
+ */
+#define HTTP_ROUTE_SETTING_LIMITER					(1 << 15)
+
+/**
+ * @brief The X-macro table of what an endpoint asks of the certificate of the client (mTLS): the number, the name and
+ * the description of each one.
+ *
+ * TLS 1.3 never renegotiates (RFC 8740), so the cerver asks for the certificate in its handshake
+ * (tls_settings_set_client_verify () with TLS_CLIENT_VERIFY_OPTIONAL) and an endpoint only checks that it came.
+ */
+#define HTTP_CLIENT_CERTIFICATE_MAP(XX)																	\
+	XX(0,	NONE,		The endpoint does not need a certificate)											\
+	XX(1,	REQUIRED,	A request without a certificate that verified is answered with 403)
+
+/**
+ * @brief What an endpoint asks of the certificate of the client, one `HTTP_CLIENT_CERTIFICATE_<name>` for each row
+ * of #HTTP_CLIENT_CERTIFICATE_MAP.
+ *
+ * @since 2.1b-22
+ */
+typedef enum HttpClientCertificate {
+
+	#define XX(num, name, description) HTTP_CLIENT_CERTIFICATE_##name = num,
+	HTTP_CLIENT_CERTIFICATE_MAP (XX)
+	#undef XX
+
+} HttpClientCertificate;
+
+/**
+ * @brief The size of the name of a pool of threads (http/core/pool.h), with its end.
+ *
+ * @since 2.1b-17
+ */
+#define HTTP_POOL_NAME_SIZE							32
+
+struct HttpPool;
 
 /**
  * @brief The settings of a group or an endpoint.
@@ -197,6 +264,14 @@ struct _HttpRouteSettings {
 	size_t max_body_size;
 
 	/**
+	 * @brief The handler reads the body of its requests by pieces, with http_request_body_read (): the request
+	 * reaches it when its headers are complete, and its body is not kept.
+	 *
+	 * @since 2.1b-31
+	 */
+	bool body_streaming;
+
+	/**
 	 * @brief Answers the CORS preflight requests (OPTIONS) with the origins whitelist, and adds the
 	 * Access-Control-Allow-Origin of a whitelisted origin to every response.
 	 */
@@ -211,8 +286,39 @@ struct _HttpRouteSettings {
 	/** @brief The responses are compressed with gzip when the request accepts it (only when cerver was compiled with zlib). */
 	bool compression;
 
+	/**
+	 * @brief The name of the pool of threads that handles the requests (http/core/pool.h).
+	 *
+	 * @since 2.1b-17
+	 */
+	char pool_name[HTTP_POOL_NAME_SIZE];
+	/**
+	 * @brief The pool with that name, found when the cerver starts; NULL without a name: the default pool, the
+	 * thpool of the cerver.
+	 *
+	 * @since 2.1b-17
+	 */
+	struct HttpPool *pool;
+
+	/**
+	 * @brief What is asked of the certificate of the client.
+	 *
+	 * @since 2.1b-22
+	 */
+	HttpClientCertificate client_certificate;
+
+	/**
+	 * @brief The priority of the responses in a connection of HTTP/2.
+	 *
+	 * @since 2.1b-33
+	 */
+	Http2Priority priority;
+
 	/** @brief The middlewares. */
 	HttpMiddlewares middlewares;
+
+	/** @brief The settings of the connections of a WebSocket endpoint (HTTP_ROUTE_MODIFIER_WEB_SOCKET), each one inherited on its own. */
+	HttpWebSocketSettings web_socket;
 
 	/** @brief The only listener that serves the routes, every listener serves them when it was not set. */
 	u32 listener;
@@ -220,14 +326,14 @@ struct _HttpRouteSettings {
 	/**
 	 * @brief The limiter of the requests, NULL for none; it is checked after the one of the cerver.
 	 *
-	 * @since 2.0.2
+	 * @since 2.1b-40
 	 */
 	struct _HttpLimiter *limiter;
 
 	/**
 	 * @brief The requests have no limits, not even the ones of the cerver, like the ones of the admin routes.
 	 *
-	 * @since 2.0.2
+	 * @since 2.1b-40
 	 */
 	bool limiter_exempt;
 
@@ -257,8 +363,8 @@ struct _HttpEndpoint {
 	String *path;
 
 	/** @brief The request method. */
-	RequestMethod method;
-	/** @brief The handler. */
+	HttpRequestMethod method;
+	/** @brief The handler, NULL in a WebSocket endpoint without one. */
 	HttpHandler handler;
 
 	/** @brief The group of the endpoint, NULL for the ones of the first routes API. */
@@ -300,7 +406,7 @@ typedef struct _HttpEndpoint HttpEndpoint;
  * @note For the internal methods of cerver.
  */
 CERVER_PRIVATE HttpEndpoint *http_endpoint_create (
-	const char *path, const RequestMethod method, const HttpHandler handler
+	const char *path, const HttpRequestMethod method, const HttpHandler handler
 );
 
 /**
@@ -327,7 +433,7 @@ CERVER_EXPORT const String *http_endpoint_get_path (
  * @param[in] endpoint the endpoint
  * @return the method, REQUEST_METHOD_UNDEFINED for a NULL endpoint
  */
-CERVER_EXPORT RequestMethod http_endpoint_get_method (
+CERVER_EXPORT HttpRequestMethod http_endpoint_get_method (
 	const HttpEndpoint *endpoint
 );
 
@@ -357,6 +463,8 @@ CERVER_EXPORT void http_endpoint_set_auth (
  * @param[in,out] endpoint the endpoint
  * @param[in] decode_data the method that decodes the data
  * @param[in] delete_decoded_data the method that releases it, NULL so it is not freed
+ * @warning With CERVER_HANDLER_TYPE_EVENTS decode_data runs in an I/O thread, that reads no other connection
+ * until it returns: it must not wait.
  */
 CERVER_EXPORT void http_endpoint_set_decode_data (
 	HttpEndpoint *endpoint,
@@ -401,7 +509,7 @@ CERVER_EXPORT void http_endpoint_set_authentication_with_body (
  * @param[in,out] endpoint the endpoint, NULL is ignored
  * @param[in] limiter a limiter of the same cerver (http_cerver_limiter_create ()), NULL for none; the one of the
  * cerver is also checked
- * @since 2.0.2
+ * @since 2.1b-40
  */
 CERVER_EXPORT void http_endpoint_set_limiter (
 	HttpEndpoint *endpoint, struct _HttpLimiter *limiter
@@ -437,6 +545,32 @@ CERVER_EXPORT const void *http_endpoint_get_custom_data (
  */
 CERVER_EXPORT void http_endpoint_set_max_body_size (
 	HttpEndpoint *endpoint, const size_t max_body_size
+);
+
+/**
+ * @brief Sets whether the handler of an endpoint reads the body of its requests by pieces.
+ *
+ * The handler of a request with a streamed body runs when the headers of the request are complete, and it reads
+ * the body with http_request_body_read () while it arrives: the body is never kept whole, so it can be larger
+ * than the memory, and its client only sends as fast as the handler reads. The max body size of the endpoint is
+ * the limit of what the handler can read. The body of a streamed request is not parsed: http_request_get_body ()
+ * returns NULL, and its parts and its values are not there. The authentication of its endpoint runs before the body,
+ * also with http_endpoint_set_authentication_with_body ().
+ *
+ * It applies to the requests of HTTP/2 and of HTTP/1.1. The handler keeps its thread while it waits for its client,
+ * also in a cerver with event loops. A connection of HTTP/1.1 is closed after the response of a handler that did not
+ * read the body to its end.
+ *
+ * @param[in,out] endpoint the endpoint
+ * @param[in] streaming true to read the body by pieces
+ * @warning The time of a request (http_cerver_set_request_timeout ()) is the one of each read, not the one of the
+ * whole body: a body has no total time, so that a long upload is not cut. A client that sends a byte just before
+ * each read gives up keeps its handler, and a thread of the cerver, for as long as it wants. A handler that needs
+ * a total time or a minimum rate measures them between its reads and stops reading.
+ * @since 2.1b-31
+ */
+CERVER_EXPORT void http_endpoint_set_body_streaming (
+	HttpEndpoint *endpoint, const bool streaming
 );
 
 /**
@@ -477,6 +611,48 @@ CERVER_EXPORT void http_endpoint_set_compression (
 );
 
 /**
+ * @brief Sets the priority of the responses of an endpoint in a connection of HTTP/2 (RFC 9218): it is used instead
+ * of the one that the client asked for, and http_response_set_priority () changes it in one response.
+ *
+ * @param[in,out] endpoint the endpoint
+ * @param[in] urgency the urgency, from 0, the most urgent one, to 7; another value is not set
+ * @param[in] incremental true when the client uses the response as it arrives, like a video or an image
+ * @since 2.1b-33
+ */
+CERVER_EXPORT void http_endpoint_set_priority (
+	HttpEndpoint *endpoint, const u8 urgency, const bool incremental
+);
+
+/**
+ * @brief Sets what an endpoint asks of the certificate of the client (mTLS).
+ *
+ * @param[in,out] endpoint the endpoint
+ * @param[in] certificate HTTP_CLIENT_CERTIFICATE_REQUIRED answers 403 to a request without a certificate that
+ * verified; the cerver must ask for it (tls_settings_set_client_verify () with TLS_CLIENT_VERIFY_OPTIONAL)
+ * @since 2.1b-22
+ */
+CERVER_EXPORT void http_endpoint_set_client_certificate (
+	HttpEndpoint *endpoint, const HttpClientCertificate certificate
+);
+
+/**
+ * @brief Sets the pool of threads that handles the requests of an endpoint (http/core/pool.h), with
+ * CERVER_HANDLER_TYPE_EVENTS: its handler, its middlewares and its custom authentication run in the threads of
+ * that pool.
+ *
+ * The pool is found when the cerver starts: a name that no pool of the cerver has is an error of the routes and
+ * the cerver does not start.
+ *
+ * @param[in,out] endpoint the endpoint
+ * @param[in] name the name of the pool, copied; NULL or "default" for the thpool of the cerver. A name of more than
+ * #HTTP_POOL_NAME_SIZE - 1 bytes is an error of the routes
+ * @since 2.1b-17
+ */
+CERVER_EXPORT void http_endpoint_set_pool (
+	HttpEndpoint *endpoint, const char *name
+);
+
+/**
  * @brief Adds a before middleware to an endpoint, after the ones of its groups.
  *
  * @param[in,out] endpoint the endpoint
@@ -499,6 +675,40 @@ CERVER_EXPORT u8 http_endpoint_add_before (
 CERVER_EXPORT u8 http_endpoint_add_after (
 	HttpEndpoint *endpoint, const HttpAfterMiddleware middleware
 );
+
+/** @} */
+
+/**
+ * @defgroup http_routes_web_socket WebSocket endpoints
+ * @ingroup http_routes
+ * @brief The settings of the WebSocket connections of an endpoint.
+ * @{
+ */
+
+/**
+ * @brief Makes a GET endpoint take WebSocket connections (RFC 6455) with the methods of the handlers.
+ *
+ * A request without an upgrade goes to its handler, or it is answered with 426 when it has none.
+ *
+ * @param[in,out] endpoint the endpoint
+ * @param[in] handlers the handlers, copied; NULL changes nothing
+ * @since 2.1b-21 (it was http_endpoint_set_web_socket ())
+ */
+CERVER_EXPORT void http_endpoint_set_web_socket_handlers (
+	HttpEndpoint *endpoint, const HttpWebSocketHandlers *handlers
+);
+
+/**
+ * @brief Returns the settings of the WebSocket connections of an endpoint, which take the ones of its groups that
+ * it does not set.
+ *
+ * They are set with the http_web_socket_settings_set_* () methods, before the cerver starts.
+ *
+ * @param[in] endpoint the endpoint
+ * @return its settings, or NULL without an endpoint
+ * @since 2.1b-21 (it replaces the http_endpoint_set_web_socket_* () methods of each setting)
+ */
+CERVER_EXPORT HttpWebSocketSettings *http_endpoint_get_web_socket_settings (HttpEndpoint *endpoint);
 
 /** @} */
 
@@ -595,7 +805,7 @@ CERVER_EXPORT const String *http_group_get_prefix (
  */
 CERVER_EXPORT HttpEndpoint *http_group_route_add (
 	HttpGroup *group,
-	const RequestMethod method, const char *path, const HttpHandler handler
+	const HttpRequestMethod method, const char *path, const HttpHandler handler
 );
 
 /**
@@ -609,7 +819,7 @@ CERVER_EXPORT HttpEndpoint *http_group_route_add (
  */
 CERVER_EXPORT HttpEndpoint *http_group_root_add (
 	HttpGroup *group,
-	const RequestMethod method, const HttpHandler handler
+	const HttpRequestMethod method, const HttpHandler handler
 );
 
 /**
@@ -698,6 +908,8 @@ CERVER_EXPORT void http_group_set_auth (
  * @param[in,out] group the group
  * @param[in] decode_data the method that decodes the data
  * @param[in] delete_decoded_data the method that releases it, NULL so it is not freed
+ * @warning With CERVER_HANDLER_TYPE_EVENTS decode_data runs in an I/O thread, that reads no other connection
+ * until it returns: it must not wait.
  */
 CERVER_EXPORT void http_group_set_decode_data (
 	HttpGroup *group,
@@ -756,6 +968,18 @@ CERVER_EXPORT void http_group_set_max_body_size (
 );
 
 /**
+ * @brief Sets whether the handlers of the endpoints of a group read the body of their requests by pieces, like
+ * http_endpoint_set_body_streaming (); the endpoints of the group inherit it.
+ *
+ * @param[in,out] group the group
+ * @param[in] streaming true to read the body by pieces
+ * @since 2.1b-31
+ */
+CERVER_EXPORT void http_group_set_body_streaming (
+	HttpGroup *group, const bool streaming
+);
+
+/**
  * @brief Sets the CORS that the endpoints of a group inherit, like http_endpoint_set_cors ().
  *
  * @param[in,out] group the group
@@ -783,6 +1007,41 @@ CERVER_EXPORT void http_group_set_etag (
  */
 CERVER_EXPORT void http_group_set_compression (
 	HttpGroup *group, const bool compression
+);
+
+/**
+ * @brief Sets the priority that the endpoints of a group inherit, like http_endpoint_set_priority ().
+ *
+ * @param[in,out] group the group
+ * @param[in] urgency the urgency, from 0 to 7; another value is not set
+ * @param[in] incremental true when the client uses the responses as they arrive
+ * @since 2.1b-33
+ */
+CERVER_EXPORT void http_group_set_priority (
+	HttpGroup *group, const u8 urgency, const bool incremental
+);
+
+/**
+ * @brief Sets what the endpoints of a group ask of the certificate of the client, like
+ * http_endpoint_set_client_certificate ().
+ *
+ * @param[in,out] group the group
+ * @param[in] certificate what is asked
+ * @since 2.1b-22
+ */
+CERVER_EXPORT void http_group_set_client_certificate (
+	HttpGroup *group, const HttpClientCertificate certificate
+);
+
+/**
+ * @brief Sets the pool of threads that the endpoints of a group inherit, like http_endpoint_set_pool ().
+ *
+ * @param[in,out] group the group
+ * @param[in] name the name of the pool, copied; NULL or "default" for the thpool of the cerver
+ * @since 2.1b-17
+ */
+CERVER_EXPORT void http_group_set_pool (
+	HttpGroup *group, const char *name
 );
 
 /**
@@ -824,7 +1083,7 @@ CERVER_EXPORT void http_group_set_listener (
  * @param[in,out] group the group, NULL is ignored
  * @param[in] limiter a limiter of the same cerver (http_cerver_limiter_create ()), NULL for none; the one of the
  * cerver is also checked
- * @since 2.0.2
+ * @since 2.1b-40
  */
 CERVER_EXPORT void http_group_set_limiter (
 	HttpGroup *group, struct _HttpLimiter *limiter
@@ -853,6 +1112,43 @@ CERVER_EXPORT u8 http_group_add_before (
 CERVER_EXPORT u8 http_group_add_after (
 	HttpGroup *group, const HttpAfterMiddleware middleware
 );
+
+/**
+ * @brief Adds a WebSocket endpoint (GET) to a group, without a handler for the requests without an upgrade.
+ *
+ * @param[in,out] group the group
+ * @param[in] path the path, relative to the prefix of the group
+ * @param[in] handlers the handlers, copied; NULL inherits the ones of its groups
+ * @return the endpoint, NULL for a NULL group or on error (the error is kept in the tree and the cerver does not
+ * start)
+ */
+CERVER_EXPORT HttpEndpoint *http_group_web_socket_add (
+	HttpGroup *group, const char *path, const HttpWebSocketHandlers *handlers
+);
+
+/**
+ * @brief Sets the WebSocket handlers that the WebSocket endpoints of a group inherit; the other endpoints of the
+ * group are not changed.
+ *
+ * @param[in,out] group the group
+ * @param[in] handlers the handlers, copied; NULL changes nothing
+ * @since 2.1b-21 (it was http_group_set_web_socket ())
+ */
+CERVER_EXPORT void http_group_set_web_socket_handlers (
+	HttpGroup *group, const HttpWebSocketHandlers *handlers
+);
+
+/**
+ * @brief Returns the settings that the WebSocket endpoints of a group (and its subgroups) inherit; an endpoint or a
+ * subgroup keeps the ones that it sets.
+ *
+ * They are set with the http_web_socket_settings_set_* () methods, before the cerver starts.
+ *
+ * @param[in] group the group
+ * @return its settings, or NULL without a group
+ * @since 2.1b-21 (it replaces the http_group_set_web_socket_* () methods of each setting)
+ */
+CERVER_EXPORT HttpWebSocketSettings *http_group_get_web_socket_settings (HttpGroup *group);
 
 /** @} */
 
@@ -1079,6 +1375,21 @@ CERVER_PRIVATE String *http_tree_path_join (
  */
 CERVER_PRIVATE u8 http_tree_insert (
 	HttpTree *tree, HttpEndpoint *endpoint, const bool compatibility
+);
+
+/**
+ * @brief Finds the pool of threads of an endpoint with the name of its resolved settings: the cerver of the tree
+ * must have it, an unknown name is an error of the tree.
+ *
+ * @param[in,out] tree the tree
+ * @param[in,out] endpoint the endpoint, with its resolved settings
+ * @retval 0 the pool was found, or the endpoint did not choose one
+ * @retval 1 no pool has the name (the cerver does not start)
+ * @note For the internal methods of cerver.
+ * @since 2.1b-17
+ */
+CERVER_PRIVATE u8 http_tree_resolve_pool (
+	HttpTree *tree, HttpEndpoint *endpoint
 );
 
 /**

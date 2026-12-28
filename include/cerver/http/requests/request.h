@@ -7,6 +7,9 @@
 #define _CERVER_HTTP_REQUEST_H_
 
 #include <stdbool.h>
+#include <stddef.h>
+
+#include <sys/types.h>
 
 #include "cerver/types/string.h"
 
@@ -18,8 +21,9 @@
 
 #include "cerver/http/core/custom.h"
 #include "cerver/http/core/utils.h"
-#include "cerver/http/headers/header.h"
+#include "cerver/http/headers/fields.h"
 #include "cerver/http/requests/content.h"
+#include "cerver/http/requests/method.h"
 #include "cerver/http/requests/multipart.h"
 
 /**
@@ -33,16 +37,6 @@
 
 /** @brief The size of the directory of the uploads of a request, with its terminator. */
 #define REQUEST_DIRNAME_SIZE			512
-
-/**
- * @brief The value of a method that is not one of #REQUEST_METHOD_MAP.
- *
- * The values of the methods are the ones of http_parser (cerver/http/requests/method.h).
- */
-#define REQUEST_METHOD_UNDEFINED		34
-
-/** @brief The size of the tables indexed by a request method: the highest value of #REQUEST_METHOD_MAP + 1. */
-#define REQUEST_METHOD_SIZE				29
 
 /** @brief The size of the chunks of the arena of a request that was not created in the arena of its thread. */
 #define REQUEST_ARENA_CHUNK_SIZE		(1 << 10)
@@ -70,53 +64,6 @@ extern "C" {
 struct Arena;
 
 /**
- * @brief The X-macro table of the methods that a route can handle: the number (the one of http_parser), the name and
- * the string of each one.
- */
-#define REQUEST_METHOD_MAP(XX)			\
-	XX(0,  DELETE,      DELETE)			\
-	XX(1,  GET,         GET)			\
-	XX(2,  HEAD,        HEAD)			\
-	XX(3,  POST,        POST)			\
-	XX(4,  PUT,         PUT)			\
-	XX(5,  CONNECT,     CONNECT)		\
-	XX(6,  OPTIONS,     OPTIONS)		\
-	XX(7,  TRACE,       TRACE)			\
-	XX(28, PATCH,       PATCH)
-
-/**
- * @brief The method of a request, one `REQUEST_METHOD_<name>` for each row of #REQUEST_METHOD_MAP.
- */
-typedef enum RequestMethod {
-
-	#define XX(num, name, string) REQUEST_METHOD_##name = num,
-	REQUEST_METHOD_MAP(XX)
-	#undef XX
-
-} RequestMethod;
-
-/**
- * @brief Returns the string of a request method.
- *
- * @param[in] request_method the method
- * @return the string of its row in #REQUEST_METHOD_MAP, or `Undefined` for any other value; a static string that
- * must not be freed
- */
-CERVER_PUBLIC const char *http_request_method_str (
-	const RequestMethod request_method
-);
-
-/**
- * @brief Returns whether a value is one of the methods of #REQUEST_METHOD_MAP.
- *
- * @param[in] request_method the method
- * @return true if it is a row of #REQUEST_METHOD_MAP
- */
-CERVER_PUBLIC bool http_request_method_is_valid (
-	const RequestMethod request_method
-);
-
-/**
  * @brief A route param: a slice of the url of the request.
  *
  * Its percent-decoded value is created in the arena of the request when it is requested.
@@ -133,21 +80,75 @@ typedef struct HttpRequestParam {
 
 } HttpRequestParam;
 
+struct TlsCertificate;
+
+/**
+ * @brief What the TLS of its connection tells of a request; empty in a plain connection.
+ *
+ * @since 2.1b-22
+ */
+typedef struct HttpRequestTls {
+
+	/** @brief The connection uses TLS. */
+	bool secure;
+	/** @brief The name that the client asked for (SNI), NULL without it; it lives with the connection. */
+	const char *server_name;
+	/** @brief The request arrived as early data of TLS 1.3 (0-RTT): it can be a replay (RFC 8470). */
+	bool early_data;
+	/** @brief The certificate that the client presented and that verified, NULL without one; it lives with the connection. */
+	struct TlsCertificate *client_certificate;
+
+} HttpRequestTls;
+
+/**
+ * @brief The version of the protocol of a request.
+ *
+ * @since 2.1b-31
+ */
+typedef enum HttpProtocolVersion {
+
+	/** @brief The request has no version yet: nothing of it was parsed. */
+	HTTP_PROTOCOL_VERSION_NONE			= 0,
+	/** @brief HTTP/1.0. */
+	HTTP_PROTOCOL_VERSION_1_0			= 1,
+	/** @brief HTTP/1.1. */
+	HTTP_PROTOCOL_VERSION_1_1			= 2,
+	/** @brief HTTP/2: the request of a stream, never the one of a parser of HTTP/1.x. */
+	HTTP_PROTOCOL_VERSION_2				= 3
+
+} HttpProtocolVersion;
+
 /**
  * @brief A request.
  */
 struct _HttpRequest {
 
 	/** @brief The method. */
-	RequestMethod method;
+	HttpRequestMethod method;
+
+	/**
+	 * @brief What the TLS of the connection tells: SNI, the early data and the certificate of the client.
+	 *
+	 * @since 2.1b-22
+	 */
+	HttpRequestTls tls;
 
 	/** @brief The path of the url. */
 	String *url;
 	/** @brief The query of the url. */
 	String *query;
 
-	/** @brief The query params, as key value pairs. */
-	DoubleList *query_params;
+	/**
+	 * @brief The query params, as a list of key value pairs: NULL until http_request_get_query_params () creates it
+	 * from #query_pairs.
+	 *
+	 * @warning Since 2.1b-19 the field is not set when the request is parsed: read it with its getter.
+	 * @deprecated Since 2.1b-43 the compiler warns when it is used: read a value with http_request_query_params_get_value (),
+	 * or the list with http_request_get_query_params ().
+	 */
+	DoubleList *query_params DEPRECATED_FIELD (
+		"it is NULL until http_request_get_query_params () creates it, use http_request_query_params_get_value ()"
+	);
 
 	/** @brief The route params. */
 	unsigned int n_params;
@@ -198,8 +199,17 @@ struct _HttpRequest {
 	/** @brief The directory of its uploads, generated by the uploads dirname generator. */
 	char dirname[REQUEST_DIRNAME_SIZE];
 
-	/** @brief The values of a x-www-form-urlencoded body, as key value pairs. */
-	DoubleList *body_values;
+	/**
+	 * @brief The values of a x-www-form-urlencoded body, as a list of key value pairs: NULL until
+	 * http_request_get_body_values () creates it from #body_pairs.
+	 *
+	 * @warning Since 2.1b-19 the field is not set when the request is parsed: read it with its getter.
+	 * @deprecated Since 2.1b-43 the compiler warns when it is used: read a value with http_request_body_get_value (),
+	 * or the list with http_request_get_body_values ().
+	 */
+	DoubleList *body_values DEPRECATED_FIELD (
+		"it is NULL until http_request_get_body_values () creates it, use http_request_body_get_value ()"
+	);
 
 	/** @brief Its uploaded files are kept when it ends. */
 	bool keep_files;
@@ -220,6 +230,64 @@ struct _HttpRequest {
 
 	/** @brief The arena of a request that was not created in an arena: it holds its params, its custom headers and their strings. */
 	struct Arena *own_arena;
+
+	/**
+	 * @brief The query params, decoded, in the arena of the request: the getters of a value read them without
+	 * allocating.
+	 *
+	 * @since 2.1b-19
+	 */
+	struct KeyValuePair *query_pairs;
+	/**
+	 * @brief The pairs of #query_pairs.
+	 *
+	 * @since 2.1b-19
+	 */
+	size_t n_query_pairs;
+
+	/**
+	 * @brief The values of a x-www-form-urlencoded body, decoded, in the arena of the request, like #query_pairs.
+	 *
+	 * @since 2.1b-19
+	 */
+	struct KeyValuePair *body_pairs;
+	/**
+	 * @brief The pairs of #body_pairs.
+	 *
+	 * @since 2.1b-19
+	 */
+	size_t n_body_pairs;
+
+	/**
+	 * @brief The version of the protocol that the request came in, set when its head is complete.
+	 *
+	 * @since 2.1b-31
+	 */
+	HttpProtocolVersion version;
+
+	/**
+	 * @brief The scheme that a request of HTTP/2 said (its `:scheme`), in the arena of the request; NULL for a
+	 * request of HTTP/1.x, whose scheme is the one of its connection.
+	 *
+	 * @since 2.1b-31
+	 */
+	const char *scheme;
+
+	/**
+	 * @brief The trailers of the request, the fields that came after its body; NULL without them. They are not
+	 * the request's own: they live as long as it does.
+	 *
+	 * @since 2.1b-31
+	 */
+	const HttpHeaders *trailers;
+
+	/**
+	 * @brief The receive of the connection that the request came in, that reads the body of a request whose
+	 * handler asks for it by pieces; NULL for a request that was not received. Only cerver reads it.
+	 *
+	 * @since 2.1b-31
+	 */
+	struct _HttpReceive *receive;
 
 	/**
 	 * @brief The trace id of its traceparent, "" without a valid one, see http_cerver_set_trace_context ().
@@ -292,7 +360,7 @@ CERVER_PRIVATE void http_request_destroy (
  * @param[in] http_request the request
  * @return the method
  */
-CERVER_EXPORT RequestMethod http_request_get_method (
+CERVER_EXPORT HttpRequestMethod http_request_get_method (
 	const HttpRequest *http_request
 );
 
@@ -356,6 +424,96 @@ CERVER_EXPORT const char *http_request_get_client_ip (
 );
 
 /**
+ * @brief Returns the version of the protocol that a request came in.
+ *
+ * A handler answers the requests of every version the same way; this tells them apart for what depends on the
+ * protocol, like what a log says.
+ *
+ * @param[in] http_request the request
+ * @return the version, #HTTP_PROTOCOL_VERSION_2 for the request of a stream of HTTP/2
+ * @since 2.1b-31
+ */
+CERVER_EXPORT HttpProtocolVersion http_request_get_protocol_version (
+	const HttpRequest *http_request
+);
+
+/**
+ * @brief Returns the scheme of a request.
+ *
+ * @param[in] http_request the request
+ * @return the `:scheme` of a request of HTTP/2; for a request of HTTP/1.x, "https" when its connection has TLS
+ * and "http" when it does not; a string that the request owns or a static one
+ * @since 2.1b-31
+ */
+CERVER_EXPORT const char *http_request_get_scheme (
+	const HttpRequest *http_request
+);
+
+/**
+ * @brief Returns the number of trailers of a request: the fields that its client sent after its body, the ones
+ * of a chunked body in HTTP/1.1 and the header block that ends its stream in HTTP/2.
+ *
+ * @param[in] http_request the request
+ * @return the number of trailers, 0 without them
+ * @since 2.1b-31
+ */
+CERVER_EXPORT unsigned int http_request_get_trailers_count (
+	const HttpRequest *http_request
+);
+
+/**
+ * @brief Returns the value of a trailer of a request.
+ *
+ * @param[in] http_request the request
+ * @param[in] name the name of the trailer, in any case
+ * @param[out] length the length of the value, it can be NULL
+ * @return the value of the first trailer with that name, terminated like the line of a header and not with a
+ * '\0' (use its length); NULL when the request has no trailer with that name
+ * @since 2.1b-31
+ */
+CERVER_EXPORT const char *http_request_get_trailer (
+	const HttpRequest *http_request, const char *name, size_t *length
+);
+
+/**
+ * @brief Returns whether the handler of a request reads its body by pieces: its endpoint asked for it with
+ * http_endpoint_set_body_streaming () and the connection of the request can give its body that way.
+ *
+ * @param[in] http_request the request
+ * @return true when the body is read with http_request_body_read (); false when the request has its body like
+ * any other (http_request_get_body ()), also for a request without a body
+ * @since 2.1b-31
+ */
+CERVER_EXPORT bool http_request_body_is_streaming (
+	const HttpRequest *http_request
+);
+
+/**
+ * @brief Reads bytes of the body of a request whose handler reads it by pieces, and waits for them while its
+ * client has not sent them, up to the time that the cerver gives to a request
+ * (http_cerver_set_request_timeout ()).
+ *
+ * The handler calls it until it returns 0. A client only sends as fast as the handler reads: in HTTP/2 the
+ * window of the stream of the request is given back with what was read. The trailers of the request are there
+ * after it returned 0.
+ *
+ * @param[in,out] http_request the request, inside its handler
+ * @param[out] buffer where the bytes are copied
+ * @param[in] size the bytes that the buffer takes
+ * @return the bytes that were read; 0 when the body ended; -1 on error, with errno: EINVAL for a request whose
+ * body is not streamed or a NULL argument, ETIMEDOUT when no bytes arrived in time, ECONNRESET for a client that
+ * left or reset its request, EFBIG for a body over the max body size of its endpoint, EBADMSG for a body that is
+ * not valid (it does not match its Content-Length, or its chunks are not valid), ECANCELED when its cerver stopped
+ * and the time that it gave to its connections to end (cerver_set_drain_timeout ()) is over,
+ * ENOMEM without memory to receive it
+ * @threadsafety Only the thread that handles the request reads its body.
+ * @since 2.1b-31
+ */
+CERVER_EXPORT ssize_t http_request_body_read (
+	HttpRequest *http_request, void *buffer, const size_t size
+);
+
+/**
  * @brief Sets the id of a request: its X-Request-Id if it is valid, or a new UUID v4.
  *
  * @param[in,out] http_request the request; its id is "" if a new one could not be generated
@@ -363,6 +521,17 @@ CERVER_EXPORT const char *http_request_get_client_ip (
  */
 CERVER_PRIVATE void http_request_resolve_id (
 	HttpRequest *http_request
+);
+
+/**
+ * @brief Returns the certificate that the client of a request presented with TLS (mTLS) and that verified.
+ *
+ * @param[in] http_request the request
+ * @return the certificate, owned by the connection; NULL without TLS, without one, or one that did not verify
+ * @since 2.1b-22
+ */
+CERVER_EXPORT const struct TlsCertificate *http_request_get_client_certificate (
+	const HttpRequest *http_request
 );
 
 /**
@@ -378,7 +547,7 @@ CERVER_PUBLIC bool http_request_id_is_valid (
 );
 
 /**
- * @brief Writes a new UUID v4 from the random bytes of OpenSSL (RAND_bytes ()).
+ * @brief Writes a new UUID v4 from the random bytes of the kernel.
  *
  * @param[out] id the buffer, of at least #HTTP_REQUEST_ID_UUID_LENGTH + 1 bytes
  * @retval 0 the id was written
@@ -410,7 +579,9 @@ CERVER_EXPORT const String *http_request_get_query (
  * @brief Returns the query params of a request.
  *
  * @param[in] http_request the request
- * @return the list of KeyValuePair, NULL if it has none
+ * @return the list of KeyValuePair, NULL if it has none or if one of its pairs could not be allocated
+ * @note The list is created the first time that it is asked for, with a copy of each pair: a handler that only
+ * reads some values reads them with http_request_query_params_get_value (), that does not allocate.
  */
 CERVER_EXPORT const DoubleList *http_request_get_query_params (
 	const HttpRequest *http_request
@@ -724,7 +895,9 @@ CERVER_PUBLIC void http_request_set_dirname (
  * @brief Returns the values of a x-www-form-urlencoded body.
  *
  * @param[in] http_request the request
- * @return the list of KeyValuePair, NULL if it has none
+ * @return the list of KeyValuePair, NULL if it has none or if one of its pairs could not be allocated
+ * @note The list is created the first time that it is asked for, like the one of http_request_get_query_params ();
+ * http_request_body_get_value () does not allocate.
  */
 CERVER_EXPORT const DoubleList *http_request_get_body_values (
 	const HttpRequest *http_request

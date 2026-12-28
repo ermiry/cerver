@@ -1498,8 +1498,8 @@ static u8 packet_send_tcp_until (
 			sent, &error
 		);
 
-		// what follows a part of a packet can not be read
-		if (retval && *sent) (void) socket_end_on_send_timeout (connection->socket, error);
+		// what follows a part of a packet, or of a record of TLS, can not be read
+		if (retval && (*sent || connection->socket->tls)) (void) socket_end_on_send_timeout (connection->socket, error);
 
 		(void) pthread_mutex_unlock (connection->socket->write_mutex);
 	}
@@ -2088,14 +2088,16 @@ u8 packet_route_between_connections (
 
 	u8 retval = 1;
 
+	// splice () moves the bytes of the fds: a socket with TLS has records, never the plaintext of a packet
 	if (from && to && header) {
 		u8 encoded[PACKET_HEADER_SIZE];
 		packet_header_encode (header, encoded);
 
 		(void) pthread_mutex_lock (to->socket->write_mutex);
 
-		// first send the header
-		ssize_t s = send (to->socket->sock_fd, encoded, PACKET_HEADER_SIZE, MSG_NOSIGNAL);
+		// first send the header, the TLS of a socket is set with its write mutex
+		const bool clear = !from->socket->tls && !to->socket->tls;
+		const ssize_t s = clear ? send (to->socket->sock_fd, encoded, PACKET_HEADER_SIZE, MSG_NOSIGNAL) : -1;
 		if ((s == PACKET_HEADER_SIZE) && (header->packet_size >= PACKET_HEADER_SIZE)) {
 			if (sent) *sent = (size_t) s;
 

@@ -56,14 +56,20 @@
 #include "cerver/game/internal.h"
 #include "cerver/game/lobby.h"
 
+#include "cerver/http/core/access.h"
 #include "cerver/http/core/handler.h"
 #include "cerver/http/core/http.h"
+#include "cerver/http/core/internal.h"
+#include "cerver/http/http2/internal.h"
 #include "cerver/http/responses/response.h"
+#include "cerver/http/websockets/internal.h"
+#include "cerver/http/websockets/websocket.h"
 
 #include "cerver/threads/jobs.h"
 #include "cerver/threads/thread.h"
 
-#include "cerver/utils/internal.h"
+#include "cerver/tls/internal.h"
+
 #include "cerver/utils/log.h"
 #include "cerver/utils/utils.h"
 
@@ -1896,6 +1902,9 @@ CerverReceive *cerver_receive_new (void) {
 
 		cr->lobby = NULL;
 
+		cr->n_requests = 0;
+		cr->idle_deadline = 0;
+
 		cr->recycle_next = NULL;
 	}
 
@@ -2263,17 +2272,15 @@ static size_t cerver_receive_size (const CerverReceive *cr, const size_t packet_
 
 }
 
-void cerver_receive_internal (
+static ssize_t cerver_receive_internal_once (
 	CerverReceive *cr,
 	char *packet_buffer, const size_t packet_buffer_size
 ) {
 
-	// a fd without its client or its connection, that another thread removed, has no socket to read
-	if (!cr->socket) return;
-
-	// only the polls receive here, and they never wait for data: the next poll () reports it
-	ssize_t rc = recv (
-		cr->socket->sock_fd,
+	// only the polls receive here, and they never wait for data, nor for the rest of a record of TLS:
+	// the next poll () reports it
+	ssize_t rc = socket_receive (
+		cr->socket,
 		packet_buffer, cerver_receive_size (cr, packet_buffer_size),
 		MSG_DONTWAIT
 	);
@@ -2325,6 +2332,39 @@ void cerver_receive_internal (
 		} break;
 	}
 
+	return rc;
+
+}
+
+// a connection that authenticated is received by another thread, that can delete it
+static bool cerver_receive_is_owner (const CerverReceive *cr, const i32 sock_fd) {
+
+	if (
+		(cr->type == RECEIVE_TYPE_ON_HOLD)
+		&& (connection_get_with_sock_fd_from_on_hold (cr->cerver, sock_fd) != cr->connection)
+	) return false;
+
+	return (cr->socket->sock_fd > -1);
+
+}
+
+// with TLS the records that were decrypted already never wake the poll () again, they are received now
+void cerver_receive_internal (
+	CerverReceive *cr,
+	char *packet_buffer, const size_t packet_buffer_size
+) {
+
+	// a fd without its client or its connection (another thread removed them, or a rogue fd that the receive
+	// already closed) has no socket to read: the polls called it anyway, and it read from a NULL socket
+	if (!cr->socket) return;
+
+	const i32 sock_fd = cr->socket->sock_fd;
+	ssize_t rc = cerver_receive_internal_once (cr, packet_buffer, packet_buffer_size);
+
+	while ((rc > 0) && cerver_receive_is_owner (cr, sock_fd) && socket_pending (cr->socket)) {
+		rc = cerver_receive_internal_once (cr, packet_buffer, packet_buffer_size);
+	}
+
 }
 
 // packet buffer only gets deleted if cerver_receive_handle_buffer () is used
@@ -2334,8 +2374,8 @@ static inline u8 cerver_receive_threads_actual (
 ) {
 
 	u8 retval = 1;
-	
-	ssize_t rc = recv (cr->socket->sock_fd, buffer, buffer_size, 0);
+
+	ssize_t rc = socket_receive (cr->socket, buffer, buffer_size, 0);
 	switch (rc) {
 		case -1: {
 			if (cerver_receive_should_retry (errno)) {
@@ -2499,25 +2539,9 @@ static void cerver_receive_threads_reject (void *cerver_receive_ptr) {
 
 }
 
-// FIXME:
-// keeps track of the recv () calls of a single HTTP connection
-// to explain why a request ended before being completed
-typedef struct HttpReceiveDiagnostics {
-
-	ssize_t last_rc;
-	int last_errno;
-	unsigned int n_recvs;
-
-	// the last recv () timed out or a deadline expired
-	bool timed_out;
-
-} HttpReceiveDiagnostics;
-
-// the deadlines of a single request, in monotonic secs, 0 when disabled
-typedef struct HttpReceiveDeadlines {
-
-	double headers;
-	double request;
+// the timeouts of the recv () calls of a HTTP connection,
+// the deadlines of each one of its requests are in its receive
+typedef struct HttpConnectionTimeouts {
 
 	// the most milliseconds that a recv () waits, the idle timeout of the cerver
 	unsigned int idle_timeout;
@@ -2528,13 +2552,34 @@ typedef struct HttpReceiveDeadlines {
 	// while the cerver is ending, when the idle timeout ends: its recv () waits less than it; 0 before it
 	double idle;
 
-} HttpReceiveDeadlines;
+} HttpConnectionTimeouts;
 
 // the most milliseconds that a recv () waits while the cerver is ending, so its thread sees the end of the drain
 #define HANDLER_DRAIN_RECEIVE_TIMEOUT				256
 
 #define HANDLER_MILLISECONDS_PER_SECOND				1000
 #define HANDLER_MICROSECONDS_PER_MILLISECOND		1000
+
+// the most milliseconds that a thread waits for the next request of its connection
+// before it checks again whether its cerver stops or another connection waits for a thread
+#define HANDLER_KEEP_ALIVE_POLL						(1 << 6)
+
+// the milliseconds that a thread waits for the next request of its connection while another one waits for a thread:
+// then it gives its idle connection back to the thpool and takes the next one, so the threads take turns
+// with the connections that wait for a request without spinning
+#define HANDLER_KEEP_ALIVE_YIELD_POLL				(1 << 2)
+
+// what the wait for the next request of a connection that is kept ended with
+typedef enum HandlerIdle {
+
+	// the first bytes of its next request arrived
+	HANDLER_IDLE_ARRIVED		= 0,
+	// the connection was closed: its client left, its time ended or the cerver stops
+	HANDLER_IDLE_CLOSED			= 1,
+	// another connection waits for a thread: the idle one goes back to the thpool as it is
+	HANDLER_IDLE_YIELDED		= 2
+
+} HandlerIdle;
 
 // sets the socket's recv timeout in milliseconds
 static void cerver_receive_http_set_timeout (const int sock_fd, const unsigned int timeout) {
@@ -2556,36 +2601,29 @@ static double cerver_receive_monotonic_time (void) {
 
 }
 
-static void cerver_receive_http_deadlines_init (
-	const HttpCerver *http_cerver, HttpReceiveDeadlines *deadlines
+static void cerver_receive_http_timeouts_init (
+	const HttpCerver *http_cerver, HttpConnectionTimeouts *timeouts
 ) {
 
-	const double now = cerver_receive_monotonic_time ();
-	const double milliseconds = (double) HANDLER_MILLISECONDS_PER_SECOND;
-
-	deadlines->headers = http_cerver->headers_timeout ?
-		now + ((double) http_cerver->headers_timeout / milliseconds) : 0;
-
-	deadlines->request = http_cerver->request_timeout ?
-		now + ((double) http_cerver->request_timeout / milliseconds) : 0;
-
-	deadlines->idle_timeout = http_cerver->idle_timeout ?
+	timeouts->idle_timeout = http_cerver->idle_timeout ?
 		http_cerver->idle_timeout : HTTP_CERVER_DEFAULT_IDLE_TIMEOUT_MILLISECONDS;
 
-	deadlines->applied_timeout = 0;
-	deadlines->idle = 0;
+	timeouts->applied_timeout = 0;
+	timeouts->idle = 0;
 
 }
 
-// returns the deadline that applies right now, 0 if there is none
+// returns the deadline of the request that applies right now, 0 if there is none
 static double cerver_receive_http_deadline_current (
-	const HttpReceive *http_receive, const HttpReceiveDeadlines *deadlines
+	const HttpReceive *http_receive
 ) {
 
-	double deadline = deadlines->request;
+	double deadline = http_receive->request_deadline;
 
-	if ((deadlines->headers > 0) && http_receive_is_receiving_headers (http_receive)) {
-		if ((deadline <= 0) || (deadlines->headers < deadline)) deadline = deadlines->headers;
+	if ((http_receive->headers_deadline > 0) && http_receive_is_receiving_headers (http_receive)) {
+		if ((deadline <= 0) || (http_receive->headers_deadline < deadline)) {
+			deadline = http_receive->headers_deadline;
+		}
 	}
 
 	return deadline;
@@ -2595,30 +2633,30 @@ static double cerver_receive_http_deadline_current (
 // a cerver that is ending waits for the requests in progress, but not for the ones that are not complete
 // when its drain expired; returns the most milliseconds that a recv () can wait
 static unsigned int cerver_receive_http_drain_timeout (
-	const Cerver *cerver, HttpReceiveDeadlines *deadlines, const unsigned int timeout
+	const Cerver *cerver, HttpConnectionTimeouts *timeouts
 ) {
 
-	unsigned int retval = timeout;
+	unsigned int timeout = timeouts->idle_timeout;
 
-	if (__atomic_load_n (&cerver->stop_requested, __ATOMIC_ACQUIRE)) {
-		if (deadlines->idle <= 0) {
-			deadlines->idle = cerver_receive_monotonic_time ()
-				+ ((double) deadlines->idle_timeout / (double) HANDLER_MILLISECONDS_PER_SECOND);
+	if (cerver_is_stopping (cerver)) {
+		if (timeouts->idle <= 0) {
+			timeouts->idle = cerver_receive_monotonic_time ()
+				+ ((double) timeouts->idle_timeout / (double) HANDLER_MILLISECONDS_PER_SECOND);
 		}
 
-		if (retval > HANDLER_DRAIN_RECEIVE_TIMEOUT) retval = HANDLER_DRAIN_RECEIVE_TIMEOUT;
+		if (timeout > HANDLER_DRAIN_RECEIVE_TIMEOUT) timeout = HANDLER_DRAIN_RECEIVE_TIMEOUT;
 	}
 
-	return retval;
+	return timeout;
 
 }
 
 // a recv () that waited less than the idle timeout, because the cerver is ending, is done again
 static bool cerver_receive_http_is_waiting (
-	const HttpReceiveDeadlines *deadlines, HttpReceiveDiagnostics *diagnostics
+	const HttpConnectionTimeouts *timeouts, HttpReceiveDiagnostics *diagnostics
 ) {
 
-	const bool waiting = diagnostics->timed_out && (deadlines->idle > cerver_receive_monotonic_time ());
+	const bool waiting = diagnostics->timed_out && (timeouts->idle > cerver_receive_monotonic_time ());
 
 	if (waiting) diagnostics->timed_out = false;
 
@@ -2630,14 +2668,14 @@ static bool cerver_receive_http_is_waiting (
 // returns false if the current deadline, or the drain of the cerver, has expired
 static bool cerver_receive_http_deadline_check (
 	const CerverReceive *cr, const HttpReceive *http_receive,
-	HttpReceiveDeadlines *deadlines
+	HttpConnectionTimeouts *timeouts
 ) {
 
 	bool retval = !__atomic_load_n (&cr->cerver->drain_expired, __ATOMIC_ACQUIRE);
 
-	unsigned int timeout = cerver_receive_http_drain_timeout (cr->cerver, deadlines, deadlines->idle_timeout);
+	unsigned int timeout = cerver_receive_http_drain_timeout (cr->cerver, timeouts);
 
-	const double deadline = cerver_receive_http_deadline_current (http_receive, deadlines);
+	const double deadline = cerver_receive_http_deadline_current (http_receive);
 	if (deadline > 0) {
 		const double remaining = (deadline - cerver_receive_monotonic_time ()) * (double) HANDLER_MILLISECONDS_PER_SECOND;
 		if (remaining <= 0) retval = false;
@@ -2646,9 +2684,9 @@ static bool cerver_receive_http_deadline_check (
 		else if (remaining < (double) timeout) timeout = (unsigned int) remaining + 1;
 	}
 
-	if (retval && (timeout != deadlines->applied_timeout)) {
+	if (retval && (timeout != timeouts->applied_timeout)) {
 		cerver_receive_http_set_timeout (cr->socket->sock_fd, timeout);
-		deadlines->applied_timeout = timeout;
+		timeouts->applied_timeout = timeout;
 	}
 
 	return retval;
@@ -2657,9 +2695,10 @@ static bool cerver_receive_http_deadline_check (
 
 // a recv () error ends the request, for example when the client resets the connection
 static void cerver_receive_http_failed (
-	const CerverReceive *cr, HttpReceive *http_receive,
-	const size_t total_received, const HttpReceiveDiagnostics *diagnostics
+	const CerverReceive *cr, HttpReceive *http_receive
 ) {
+
+	const HttpReceiveDiagnostics *diagnostics = &http_receive->diagnostics;
 
 	char error_description[CERVER_ERRNO_DESCRIPTION_SIZE] = { 0 };
 	cerver_log_with_date (
@@ -2667,23 +2706,199 @@ static void cerver_receive_http_failed (
 		"cerver_receive_http () - recv () failed - fd %d - errno %d (%s) - received %zu - recv #%u",
 		cr->socket->sock_fd, diagnostics->last_errno,
 		strerror_r (diagnostics->last_errno, error_description, sizeof (error_description)),
-		total_received, diagnostics->n_recvs
+		http_receive->received, diagnostics->n_recvs
 	);
 
 	http_receive_client_left (http_receive, diagnostics->last_errno);
 
 }
 
+// the request of a connection that is kept ended: it is logged and counted, its data is released
+// and the next request of the connection starts; a connection whose next request can not be created is closed
+// returns true when the connection takes its next request, false when it was not kept
+static bool cerver_receive_http_next (HttpReceive *http_receive) {
+
+	bool next = false;
+
+	if (http_receive->keep_alive) {
+		http_access_request (http_receive);
+
+		next = !http_receive_reset (http_receive);
+
+		if (!next) http_receive_close (http_receive, false);
+	}
+
+	return next;
+
+}
+
+// handles what the connection received: a request that keeps its connection is followed by the next one,
+// that starts with the bytes that arrived behind it (a pipelined request)
+static void cerver_receive_http_handle (
+	HttpReceive *http_receive, char *buffer, const size_t length
+) {
+
+	char *data = buffer;
+	size_t remaining = length;
+
+	while (remaining) {
+		http_receive->received += remaining;
+
+		http_receive->handler (http_receive, (ssize_t) remaining, data);
+
+		// what the request that ended did not use, read before its receive starts again
+		const size_t unparsed = http_receive->unparsed;
+
+		// a handler that read the body of its request by pieces can have received more bytes into the buffer:
+		// what is left of them starts where its parser stopped
+		if (http_receive->source.refilled) data = http_receive->source.buffer + http_receive->source.position;
+		else data += (remaining - unparsed);
+
+		remaining = cerver_receive_http_next (http_receive) ? unparsed : 0;
+	}
+
+}
+
+// waits for the socket of an idle connection until its deadline, a part of the time at most
+// returns what poll () found: 0 when nothing arrived, a negative value on error
+static int cerver_receive_http_idle_poll (
+	const int sock_fd, const double deadline, const int part
+) {
+
+	const double remaining = (deadline - cerver_receive_monotonic_time ()) * (double) HANDLER_MILLISECONDS_PER_SECOND;
+
+	// rounded up, so the last wait ends after the deadline
+	const int timeout = (remaining < (double) part) ? (int) remaining + 1 : part;
+
+	struct pollfd descriptor;
+	(void) memset (&descriptor, 0, sizeof (struct pollfd));
+	descriptor.fd = sock_fd;
+	descriptor.events = POLLIN;
+
+	const int ready = poll (&descriptor, 1, timeout);
+
+	// a signal interrupted the wait, the client is still there
+	return ((ready < 0) && (errno == EINTR)) ? 0 : ready;
+
+}
+
+// the client of an idle connection sent the first bytes of its next request, or it left
+static bool cerver_receive_http_idle_arrived (Socket *socket) {
+
+	return socket_peek (socket) > 0;
+
+}
+
+// another connection waits in the queue of the pool for a thread: the ones that keep an idle connection are needed
+static bool cerver_receive_http_thread_is_needed (const CerverReceive *cr) {
+
+	return thpool_get_queued (cr->cerver->thpool) > 0;
+
+}
+
+// an idle connection can go back to the thpool when another one waits for a thread and the queue has a place for it
+static bool cerver_receive_http_can_yield (const CerverReceive *cr) {
+
+	return cerver_receive_http_thread_is_needed (cr) && !thpool_is_full (cr->cerver->thpool);
+
+}
+
+// a thread that is needed only waits a moment for its idle connection
+static int cerver_receive_http_idle_part (const CerverReceive *cr) {
+
+	return cerver_receive_http_thread_is_needed (cr) ? HANDLER_KEEP_ALIVE_YIELD_POLL : HANDLER_KEEP_ALIVE_POLL;
+
+}
+
+// the wait of a connection for its next request ends once, also when it moves between threads
+static double cerver_receive_http_idle_deadline (CerverReceive *cr, const HttpReceive *http_receive) {
+
+	if (cr->idle_deadline <= 0) {
+		cr->idle_deadline = cerver_receive_monotonic_time () + (
+			(double) http_receive->http_cerver->keep_alive_timeout / (double) HANDLER_MILLISECONDS_PER_SECOND
+		);
+	}
+
+	return cr->idle_deadline;
+
+}
+
+// waits for the next request of a connection that is kept, up to the keep alive timeout of its cerver:
+// the thread stays with the connection, and it checks every few milliseconds whether the cerver stops
+// or whether another connection waits for a thread
+// an idle connection is never closed for the one that waits: its client can be sending its next request,
+// and a proxy that reuses a connection that was closed answers 502. The idle one goes back to the queue
+// of the thpool instead, after one short wait (so the threads never spin), and its thread takes the next one
+// a client that left is only closed; one that is still there when its time ends or when the cerver stops
+// can be sending its next request, so its end is waited for a moment and the close does not answer it with a reset
+static HandlerIdle cerver_receive_http_idle (CerverReceive *cr, HttpReceive *http_receive) {
+
+	const int sock_fd = cr->socket->sock_fd;
+
+	const double deadline = cerver_receive_http_idle_deadline (cr, http_receive);
+
+	int ready = 0;
+	bool yield = false;
+	while (
+		!ready && !yield && !cerver_is_stopping (cr->cerver)
+		&& (cerver_receive_monotonic_time () < deadline)
+	) {
+		// with TLS a request that was decrypted already never makes the fd readable
+		ready = socket_pending (cr->socket) ?
+			1 : cerver_receive_http_idle_poll (sock_fd, deadline, cerver_receive_http_idle_part (cr));
+
+		yield = !ready && cerver_receive_http_can_yield (cr);
+	}
+
+	HandlerIdle idle = HANDLER_IDLE_YIELDED;
+
+	if ((ready > 0) && cerver_receive_http_idle_arrived (cr->socket)) {
+		cr->idle_deadline = 0;
+
+		http_receive_request_arrived (http_receive);
+
+		idle = HANDLER_IDLE_ARRIVED;
+	}
+
+	else if (ready || !yield) {
+		http_receive_close (http_receive, !ready);
+
+		idle = HANDLER_IDLE_CLOSED;
+	}
+
+	return idle;
+
+}
+
+// with TLS some bytes can bring no data (a part of a record, a key update), and they can arrive without an end: a read
+// that waits for data would never let its thread check the deadlines of the request. The thread waits here for the
+// bytes instead, as long as a recv () would, and the ones without data end the read as a signal does: with EINTR
+static ssize_t cerver_receive_http_read (
+	CerverReceive *cr, const HttpConnectionTimeouts *timeouts, char *buffer, const size_t buffer_size
+) {
+
+	ssize_t received = socket_receive (cr->socket, buffer, buffer_size, cr->socket->tls ? MSG_DONTWAIT : 0);
+
+	if (cr->socket->tls && (received < 0) && ((errno == EAGAIN) || (errno == EWOULDBLOCK))) {
+		struct pollfd descriptor = { cr->socket->sock_fd, POLLIN, 0 };
+
+		errno = poll (&descriptor, 1, (int) timeouts->applied_timeout) ? EINTR : EAGAIN;
+	}
+
+	return received;
+
+}
+
 static inline u8 cerver_receive_http_actual (
-	CerverReceive *cr, HttpReceive *http_receive,
-	size_t *total_received,
-	char *buffer, const size_t buffer_size,
-	HttpReceiveDiagnostics *diagnostics
+	CerverReceive *cr, HttpReceive *http_receive, const HttpConnectionTimeouts *timeouts,
+	char *buffer, const size_t buffer_size
 ) {
 
 	u8 retval = 1;
 
-	ssize_t rc = recv (cr->socket->sock_fd, buffer, buffer_size, 0);
+	HttpReceiveDiagnostics *diagnostics = &http_receive->diagnostics;
+
+	ssize_t rc = cerver_receive_http_read (cr, timeouts, buffer, buffer_size);
 
 	diagnostics->last_rc = rc;
 	diagnostics->last_errno = (rc < 0) ? errno : 0;
@@ -2699,8 +2914,7 @@ static inline u8 cerver_receive_http_actual (
 				);
 				#endif
 
-				if (http_receive->keep_alive) retval = 0;
-				else diagnostics->timed_out = true;
+				diagnostics->timed_out = true;
 			}
 
 			// a signal interrupted the recv (), the client is still there
@@ -2709,9 +2923,7 @@ static inline u8 cerver_receive_http_actual (
 			}
 
 			else {
-				cerver_receive_http_failed (
-					cr, http_receive, *total_received, diagnostics
-				);
+				cerver_receive_http_failed (cr, http_receive);
 			}
 		} break;
 
@@ -2753,13 +2965,16 @@ static inline u8 cerver_receive_http_actual (
 			CERVER_STATS_ADD (cr->cerver->stats->total_n_receives_done, 1);
 			CERVER_STATS_ADD (cr->cerver->stats->total_bytes_received, (u64) rc);
 
-			*total_received += rc;
+			// the handler of a request can read its body by pieces from this buffer, and receive into it
+			http_receive->source.buffer = buffer;
+			http_receive->source.size = buffer_size;
 
 			const Connection *previous = connection_receiving_start (cr->connection);
-			http_receive->handler (http_receive, rc, buffer);
+			cerver_receive_http_handle (http_receive, buffer, (size_t) rc);
 			connection_receiving_end (previous);
 
-			retval = 0;
+			// an upgraded connection is read by its WebSocket from now on
+			retval = http_receive->upgraded ? 1 : 0;
 		} break;
 	}
 
@@ -2767,392 +2982,218 @@ static inline u8 cerver_receive_http_actual (
 
 }
 
-static const char *http_receive_unknown_path = { "-" };
-
-// the address of the client and the one of the proxy that forwarded its request
-#define CERVER_RECEIVE_HTTP_LOG_CLIENT_SIZE		((2 * CONNECTION_IP_SIZE) + 8)
-
-static const char *http_receive_log_id_separator = { " - " };
-static const char *http_receive_log_empty = { "" };
-
-// writes the client's address, with " via <peer>" when a proxy forwarded the request
-static void cerver_receive_http_log_client (
-	const CerverReceive *cr, const HttpReceive *http_receive, char *client
+// the receive of the connection: the one of the thread, with its arena and its buffers,
+// or one that allocates its own memory when the thread has no context
+static HttpReceive *cerver_receive_http_create (
+	CerverReceive *cr, HandlerThreadContext **context
 ) {
 
-	const char *peer = cr->connection->ip;
-	const HttpRequest *request = http_receive->request;
-	const char *ip = (request && request->client_ip[0]) ? request->client_ip : peer;
+	HttpReceive *http_receive = NULL;
 
-	if (strcmp (ip, peer)) {
-		(void) snprintf (client, CERVER_RECEIVE_HTTP_LOG_CLIENT_SIZE, "%s via %s", ip, peer);
-	}
+	if (*context) {
+		const HttpReceiveResources resources = {
+			(*context)->arena,
+			(*context)->url_buffer, (*context)->field_buffer, (*context)->value_buffer
+		};
 
-	else {
-		(void) snprintf (client, CERVER_RECEIVE_HTTP_LOG_CLIENT_SIZE, "%s", ip);
-	}
-
-}
-
-static inline bool cerver_receive_http_log_has_id (const HttpReceive *http_receive) {
-
-	return http_receive->request && http_receive->request->id[0];
-
-}
-
-static inline const char *cerver_receive_http_log_id_separator (const HttpReceive *http_receive) {
-
-	return cerver_receive_http_log_has_id (http_receive) ? http_receive_log_id_separator : http_receive_log_empty;
-
-}
-
-static inline const char *cerver_receive_http_log_id (const HttpReceive *http_receive) {
-
-	return cerver_receive_http_log_has_id (http_receive) ? http_receive->request->id : http_receive_log_empty;
-
-}
-
-// what the line of a request has in both formats
-typedef struct HttpReceiveSummary {
-
-	const CerverReceive *cr;
-	const HttpReceive *http_receive;
-	const HttpReceiveDiagnostics *diagnostics;
-
-	int sock_fd;
-	size_t total_received;
-	double process_time;
-
-} HttpReceiveSummary;
-
-static const char *http_receive_log_outcome_failed = { "failed" };
-static const char *http_receive_log_outcome_unhandled = { "unhandled" };
-static const char *http_receive_log_outcome_rejected = { "rejected" };
-static const char *http_receive_log_outcome_incomplete = { "incomplete" };
-
-// the pattern of the route, or the url without its query; NULL if the request did not have it yet
-static const char *cerver_receive_http_log_path (const HttpReceive *http_receive) {
-
-	const char *path = NULL;
-	if (http_receive->endpoint) path = http_receive->endpoint->path->str;
-	else if (http_receive->request && http_receive->request->url) path = http_receive->request->url->str;
-
-	return path;
-
-}
-
-static void cerver_receive_http_log_json_client (
-	LogRecord *record, const HttpReceiveSummary *summary
-) {
-
-	const char *peer = summary->cr->connection->ip;
-	const HttpRequest *request = summary->http_receive->request;
-	const char *ip = (request && request->client_ip[0]) ? request->client_ip : peer;
-
-	log_record_text (record, "client", ip, strlen (ip));
-
-	// the proxy that forwarded it
-	if (strcmp (ip, peer)) log_record_text (record, "peer", peer, strlen (peer));
-
-}
-
-// the line of a request in JSON, a completed one has no outcome
-// the query, the headers and the body are never logged
-static void cerver_receive_http_log_json (
-	const HttpReceiveSummary *summary, const char *outcome
-) {
-
-	const HttpReceive *http_receive = summary->http_receive;
-
-	LogRecord *record = cerver_log_record_start (LOG_TYPE_NONE, LOG_TYPE_HTTP);
-	if (record) {
-		log_record_label (record, "type", "access");
-
-		cerver_receive_http_log_json_client (record, summary);
-
-		const char *path = cerver_receive_http_log_path (http_receive);
-		if (path) {
-			const char *method = http_request_method_str ((RequestMethod) http_receive->parser->method);
-			log_record_text (record, "method", method, strlen (method));
-			log_record_text (record, "route", path, strlen (path));
-		}
-
-		if (http_receive->status) log_record_integer (record, "status", (long long) http_receive->status);
-		log_record_integer (record, "received", (long long) summary->total_received);
-		log_record_integer (record, "sent", (long long) http_receive->sent);
-		log_record_seconds (record, "duration", summary->process_time);
-
-		if (outcome) log_record_label (record, "outcome", outcome);
-
-		if ((outcome == http_receive_log_outcome_rejected) || (outcome == http_receive_log_outcome_incomplete)) {
-			log_record_label (record, "reason", http_receive_status_str (http_receive->receive_status));
-		}
-
-		if (outcome == http_receive_log_outcome_incomplete) {
-			log_record_label (record, "stage", http_stage_label (http_receive->stage));
-			log_record_label (record, "parser", http_errno_name (HTTP_PARSER_ERRNO (http_receive->parser)));
-		}
-
-		cerver_log_record_send (record);
-	}
-
-}
-
-static void cerver_receive_http_log_file_text (const HttpReceiveSummary *summary) {
-
-	const HttpReceive *http_receive = summary->http_receive;
-
-	cerver_log_with_date (
-		LOG_TYPE_NONE, LOG_TYPE_NONE,
-		"%s -> [%s] %s - %zu -> %fs -> %u - %zu",
-		summary->cr->connection->ip,
-		http_request_method_str (http_receive->request->method),
-		http_receive->served_file,
-		summary->total_received,
-		summary->process_time,
-		(unsigned int) http_receive->status, http_receive->sent
-	);
-
-}
-
-static void cerver_receive_http_log_unhandled_text (const HttpReceiveSummary *summary) {
-
-	const HttpReceive *http_receive = summary->http_receive;
-
-	cerver_log_with_date (
-		LOG_TYPE_NONE, LOG_TYPE_NONE,
-		"%s -> [%s] %s - %zu -> %fs -> No matching route -> %u - %zu",
-		summary->cr->connection->ip,
-		http_request_method_str (http_receive->request->method),
-		http_receive->request->url->str,
-		summary->total_received,
-		summary->process_time,
-		(unsigned int) http_receive->status, http_receive->sent
-	);
-
-}
-
-static void cerver_receive_http_log_incomplete_text (const HttpReceiveSummary *summary) {
-
-	const HttpReceive *http_receive = summary->http_receive;
-	const HttpReceiveDiagnostics *diagnostics = summary->diagnostics;
-
-	cerver_log_with_date (
-		LOG_TYPE_NONE, LOG_TYPE_NONE,
-		"%s -> Bad request - fd %d - status %s - stage %s - received %zu - recvs %u"
-		" - last rc %zd - errno %d - parser %s - running %d - %fs",
-		summary->cr->connection->ip, summary->sock_fd,
-		http_receive_status_str (http_receive->receive_status),
-		http_stage_string (http_receive->stage),
-		summary->total_received, diagnostics->n_recvs,
-		diagnostics->last_rc, diagnostics->last_errno,
-		http_errno_name (HTTP_PARSER_ERRNO (http_receive->parser)),
-		cerver_is_running (summary->cr->cerver), summary->process_time
-	);
-
-}
-
-// a request that was answered by an endpoint,
-// an OPTIONS, a 405 or a redirect answered by the cerver only logs the url
-static void cerver_receive_http_log_completed_text (
-	const CerverReceive *cr, const HttpReceive *http_receive,
-	const size_t total_received, const double process_time
-) {
-
-	const HttpEndpoint *endpoint = http_receive->endpoint;
-
-	char client[CERVER_RECEIVE_HTTP_LOG_CLIENT_SIZE] = { 0 };
-	cerver_receive_http_log_client (cr, http_receive, client);
-
-	cerver_log_with_date (
-		LOG_TYPE_NONE, LOG_TYPE_NONE,
-		"%s -> [%s] %s - %zu -> %fs -> %u - %zu%s%s",
-		client,
-		http_request_method_str (http_receive->request->method),
-		endpoint ? endpoint->path->str : http_receive->request->url->str,
-		total_received,
-		process_time,
-		(unsigned int) http_receive->status, http_receive->sent,
-		cerver_receive_http_log_id_separator (http_receive),
-		cerver_receive_http_log_id (http_receive)
-	);
-
-}
-
-// updates the stats of the endpoint that answered the request
-static void cerver_receive_http_stats_update (const HttpReceiveSummary *summary) {
-
-	const HttpReceive *http_receive = summary->http_receive;
-	const HttpEndpoint *endpoint = http_receive->endpoint;
-
-	if (endpoint) {
-		http_route_stats_update (
-			endpoint->stats, summary->process_time, summary->total_received, http_receive->sent
-		);
-
-		if (
-			(endpoint->resolved.modifier == HTTP_ROUTE_MODIFIER_MULTI_PART)
-			&& http_receive->is_multi_part
-		) {
-			http_route_file_stats_update (endpoint->file_stats, http_receive->file_stats);
+		if (!http_receive_prepare ((*context)->http_receive, cr, &resources)) {
+			http_receive = (*context)->http_receive;
 		}
 	}
 
+	if (!http_receive) {
+		*context = NULL;
+		http_receive = http_receive_create (cr);
+	}
+
+	return http_receive;
+
 }
 
-// logs a request that was answered before its body was handled:
-// a failed authentication, a limit that was exceeded or a file that could not be saved
-static void cerver_receive_http_log_rejected_text (
-	const CerverReceive *cr, const HttpReceive *http_receive,
-	const size_t total_received, const double process_time
+// a connection that was kept waits for its next request
+// returns how its wait ended, HANDLER_IDLE_ARRIVED for a connection that does not wait
+static HandlerIdle cerver_receive_http_wait (CerverReceive *cr, HttpReceive *http_receive) {
+
+	return http_receive_is_between_requests (http_receive) ?
+		cerver_receive_http_idle (cr, http_receive) : HANDLER_IDLE_ARRIVED;
+
+}
+
+// receives the data of the connection until its request ends,
+// and the requests that follow it in a connection that is kept
+// returns true when the connection goes back to the thpool between two requests: it is not ended
+static bool cerver_receive_http_requests (
+	CerverReceive *cr, HttpReceive *http_receive,
+	char *buffer, const size_t buffer_size
 ) {
 
-	const char *path = http_receive_unknown_path;
-	if (http_receive->endpoint) path = http_receive->endpoint->path->str;
-	else if (http_receive->request->url) path = http_receive->request->url->str;
+	// the socket's timeout is set by the first deadline check,
+	// so the thread never waits for data longer than the idle timeout
+	HttpConnectionTimeouts timeouts = { 0, 0, 0 };
+	cerver_receive_http_timeouts_init (http_receive->http_cerver, &timeouts);
 
-	char client[CERVER_RECEIVE_HTTP_LOG_CLIENT_SIZE] = { 0 };
-	cerver_receive_http_log_client (cr, http_receive, client);
+	HandlerIdle idle = HANDLER_IDLE_ARRIVED;
 
-	cerver_log_with_date (
-		LOG_TYPE_NONE, LOG_TYPE_NONE,
-		"%s -> [%s] %s - %zu -> %fs -> %s -> %u - %zu%s%s",
-		client,
-		http_request_method_str ((RequestMethod) http_receive->parser->method),
-		path,
-		total_received,
-		process_time,
-		http_receive_status_str (http_receive->receive_status),
-		(unsigned int) http_receive->status, http_receive->sent,
-		cerver_receive_http_log_id_separator (http_receive),
-		cerver_receive_http_log_id (http_receive)
-	);
+	// a request in progress is completed even if the cerver is being drained
+	while (cr->socket->sock_fd > -1) {
+		idle = cerver_receive_http_wait (cr, http_receive);
+		if (idle != HANDLER_IDLE_ARRIVED) break;
 
-}
-
-// the line of a request that a handler, a file or the cerver answered
-static void cerver_receive_http_log_completed (const HttpReceiveSummary *summary) {
-
-	const HttpReceive *http_receive = summary->http_receive;
-
-	if (cerver_log_is_json ()) {
-		cerver_receive_http_log_json (
-			summary, (http_receive->receive_status == HTTP_RECEIVE_STATUS_RESPONSE_FAILED) ?
-				http_receive_log_outcome_failed : NULL
-		);
-	}
-
-	else if (http_receive->type == HTTP_RECEIVE_TYPE_FILE) cerver_receive_http_log_file_text (summary);
-
-	else {
-		cerver_receive_http_log_completed_text (
-			summary->cr, http_receive, summary->total_received, summary->process_time
-		);
-	}
-
-}
-
-static void cerver_receive_http_log_unhandled (const HttpReceiveSummary *summary) {
-
-	if (cerver_log_is_json ()) cerver_receive_http_log_json (summary, http_receive_log_outcome_unhandled);
-	else cerver_receive_http_log_unhandled_text (summary);
-
-}
-
-static void cerver_receive_http_log_rejected (const HttpReceiveSummary *summary) {
-
-	if (cerver_log_is_json ()) cerver_receive_http_log_json (summary, http_receive_log_outcome_rejected);
-
-	else {
-		cerver_receive_http_log_rejected_text (
-			summary->cr, summary->http_receive, summary->total_received, summary->process_time
-		);
-	}
-
-}
-
-static void cerver_receive_http_log_incomplete (const HttpReceiveSummary *summary) {
-
-	if (cerver_log_is_json ()) cerver_receive_http_log_json (summary, http_receive_log_outcome_incomplete);
-	else cerver_receive_http_log_incomplete_text (summary);
-
-}
-
-// a request that did not complete: the client left (aborted), it stopped sending
-// until a timeout ended it (vanished), or http_parser could not parse it (incompleted)
-// a request whose response failed was already counted where its client left
-static void cerver_receive_http_count_incomplete (const HttpReceive *http_receive) {
-
-	HttpCerver *http_cerver = http_receive->http_cerver;
-	const HttpStage stage = http_receive->stage;
-	const bool counted = http_receive->response_failed;
-
-	switch (http_receive->receive_status) {
-		case HTTP_RECEIVE_STATUS_CLOSED:
-			if (!counted) CERVER_STATS_ADD (http_cerver->n_aborted_requests[stage][http_receive->abort_reason], 1);
+		if (!cerver_receive_http_deadline_check (cr, http_receive, &timeouts)) {
+			http_receive->diagnostics.timed_out = true;
 			break;
+		}
 
-		case HTTP_RECEIVE_STATUS_TIMEOUT:
-			if (!counted) CERVER_STATS_ADD (http_cerver->n_vanished_requests[stage], 1);
-			break;
+		if (cerver_receive_http_actual (cr, http_receive, &timeouts, buffer, buffer_size)) {
+			if (!cerver_receive_http_is_waiting (&timeouts, &http_receive->diagnostics)) break;
+		}
 
-		default:
-			CERVER_STATS_ADD (http_cerver->n_incompleted_requests, 1);
-			break;
+		// something was received
+		else timeouts.idle = 0;
+	}
+
+	// an idle connection or an expired deadline
+	if (http_receive->diagnostics.timed_out && (cr->socket->sock_fd > -1)) {
+		http_receive_handle_timeout (http_receive, (http_receive->received > 0));
+	}
+
+	return idle == HANDLER_IDLE_YIELDED;
+
+}
+
+// the connection of a thread ended: its request is logged and counted before its data is released
+// (a connection that ended between two requests has none), and it is dropped or handed to its WebSocket
+static void cerver_receive_http_end (CerverReceive *cr, HttpReceive *http_receive) {
+
+	if (!http_receive_is_between_requests (http_receive)) http_access_request (http_receive);
+
+	http_cerver_connection_ended (http_receive->http_cerver, http_receive->n_requests);
+
+	// the connection has ended, or it belongs to its WebSocket now, that runs in its own thread
+	if (!http_web_socket_start (cr, http_receive, NULL)) {
+		connection_drop (cr->cerver, cr->connection);
 	}
 
 }
 
-// a connection whose receive could not be allocated is dropped without reading it
-static void *cerver_receive_http_unavailable (CerverReceive *cr) {
+static void cerver_receive_http_work (void *cerver_receive_ptr);
 
-	cerver_log_error (
-		"cerver_receive_http () - Failed to allocate the receive of the connection with sock fd <%d>!",
-		cr->socket->sock_fd
-	);
+// an idle connection that waited in the queue of the thpool while the cerver was drained
+// with the reject policy or its timeout expired: it has no request to be answered, it is only closed
+static void cerver_receive_http_idle_reject (void *cerver_receive_ptr) {
+
+	CerverReceive *cr = (CerverReceive *) cerver_receive_ptr;
+
+	// it ends with the requests that it handled before it went back to the thpool
+	http_cerver_connection_ended ((HttpCerver *) cr->cerver->cerver_data, cr->n_requests);
 
 	connection_drop (cr->cerver, cr->connection);
 
 	cerver_receive_delete (cr);
 
-	return NULL;
+}
+
+// gives an idle connection back to the thpool, where a thread takes it again to wait for its next request;
+// its thread does not use it anymore, so this is the last thing that it does with it
+// a queue that got full before that has no place for it: the connection is closed
+static void cerver_receive_http_yield (CerverReceive *cr) {
+
+	if (thpool_add_work_with_reject (
+		cr->cerver->thpool,
+		cerver_receive_http_work, cerver_receive_http_idle_reject,
+		cr
+	)) {
+		cerver_receive_http_idle_reject (cr);
+	}
 
 }
 
-// we expect only one request to be sent,
-// so keep reading the socket until no more data is left,
-// and then handle the complete buffer
-static void *cerver_receive_http (void *cerver_receive_ptr) {
+// a connection whose handshake of TLS failed (counted by its reason) is closed without an answer
+static void cerver_receive_http_handshake_failed (CerverReceive *cr) {
 
-	// #if defined (HANDLER_DEBUG) && defined (HTTP_DEBUG)
-	double start_time = timer_get_current_time ();
-	// #endif
+	http_cerver_connection_ended ((HttpCerver *) cr->cerver->cerver_data, cr->n_requests);
+
+	connection_drop (cr->cerver, cr->connection);
+
+	cerver_receive_delete (cr);
+
+}
+
+// the connection of a client that could not get the memory of its receive is closed
+static void cerver_receive_http_unavailable (CerverReceive *cr) {
+
+	cerver_log (
+		LOG_TYPE_ERROR, LOG_TYPE_HANDLER,
+		"cerver_receive_http () - "
+		"Failed to create the receive of the connection with sock fd <%d>!",
+		cr->connection->socket->sock_fd
+	);
+
+	http_cerver_connection_ended ((HttpCerver *) cr->cerver->cerver_data, cr->n_requests);
+
+	connection_drop (cr->cerver, cr->connection);
+
+	cerver_receive_delete (cr);
+
+}
+
+// a connection of a cerver that serves HTTP/2 speaks it when its handshake of TLS chose it in its ALPN,
+// and without TLS when its first bytes are the preface of HTTP/2; only before its first request:
+// a connection that came back from the thpool already speaks HTTP/1.1
+static bool cerver_receive_http_is_http2 (const CerverReceive *cr) {
+
+	const HttpCerver *http_cerver = (const HttpCerver *) cr->cerver->cerver_data;
+
+	bool http2 = false;
+
+	if (http_cerver->http2 && !cr->n_requests) {
+		const unsigned int timeout = http_cerver->headers_timeout ?
+			http_cerver->headers_timeout : HTTP_CERVER_DEFAULT_HEADERS_TIMEOUT_MILLISECONDS;
+
+		http2 = cr->socket->tls ?
+			tls_connection_alpn_is (cr->socket->tls, HTTP2_ALPN_PROTOCOL) :
+			http2_preface_peek (cr->socket->sock_fd, timeout);
+	}
+
+	return http2;
+
+}
+
+// a cerver closes the connection after its request, so one request is expected:
+// the socket is read until the request ends, then the request is logged and counted,
+// and the connection is dropped or handed to its WebSocket
+// a connection that is kept handles more requests, and it can come back here after it waited in the thpool
+static void *cerver_receive_http (void *cerver_receive_ptr) {
 
 	CerverReceive *cr = (CerverReceive *) cerver_receive_ptr;
 
-	size_t total_received = 0;
-
-	HttpReceiveDiagnostics diagnostics = { 0, 0, 0, false };
-
-	// the request lives in the arena of the thread, if it is available
-	HandlerThreadContext *context = handler_context_get (cr->cerver->receive_buffer_size);
-	HttpReceive *http_receive = context ?
-		http_receive_create_arena (
-			cr, context->arena,
-			context->url_buffer, context->field_buffer, context->value_buffer
-		) : NULL;
-
-	if (!http_receive) {
-		// what the arena could allocate before it failed is released
-		if (context) arena_reset (context->arena);
-
-		context = NULL;
-		http_receive = http_receive_create (cr);
+	// the handshake of TLS runs once, in the first thread that takes the connection
+	CerverTls *tls = cerver_connection_tls (cr->cerver, cr->connection);
+	if (tls && !cerver_tls_accept (tls, cr->socket)) {
+		cerver_receive_http_handshake_failed (cr);
+		return NULL;
 	}
 
-	if (!http_receive) return cerver_receive_http_unavailable (cr);
+	// a connection of HTTP/2 is read by a thread of its own from now on, that owns it
+	if (cerver_receive_http_is_http2 (cr)) {
+		if (!http2_connection_start (cr)) cerver_receive_http_unavailable (cr);
+		return NULL;
+	}
 
-	i32 sock_fd = cr->socket->sock_fd;
+	// the receive and the data of its request use the memory of the thread, if it is available
+	HandlerThreadContext *context = handler_context_get (cr->cerver->receive_buffer_size);
+	HttpReceive *http_receive = cerver_receive_http_create (cr, &context);
+	if (!http_receive) {
+		cerver_receive_http_unavailable (cr);
+		return NULL;
+	}
+
+	// the requests that the connection handled with another thread
+	http_receive->n_requests = cr->n_requests;
+
+	#ifdef HANDLER_DEBUG
+	const i32 sock_fd = cr->socket->sock_fd;
+	#endif
 
 	// check that the fd still belongs to the accepted connection
 	// before reading from it (another thread may have closed it)
@@ -3180,33 +3221,12 @@ static void *cerver_receive_http (void *cerver_receive_ptr) {
 	}
 	#endif
 
-	// the socket's timeout is set by the first deadline check,
-	// so the thread never waits for data longer than the idle timeout
-	HttpReceiveDeadlines deadlines = { 0, 0, 0, 0, 0 };
-	cerver_receive_http_deadlines_init (http_receive->http_cerver, &deadlines);
+	bool yielded = false;
 
-	// a request in progress is completed even if the cerver is being drained
 	const size_t buffer_size = cr->cerver->receive_buffer_size;
 	char *buffer = context ? context->buffer : (char *) calloc (buffer_size, sizeof (char));
 	if (buffer) {
-		while (cr->socket->sock_fd > -1) {
-			if (!cerver_receive_http_deadline_check (cr, http_receive, &deadlines)) {
-				diagnostics.timed_out = true;
-				break;
-			}
-
-			if (cerver_receive_http_actual (
-				cr, http_receive,
-				&total_received,
-				buffer, buffer_size,
-				&diagnostics
-			)) {
-				if (!cerver_receive_http_is_waiting (&deadlines, &diagnostics)) break;
-			}
-
-			// something was received
-			else deadlines.idle = 0;
-		}
+		yielded = cerver_receive_http_requests (cr, http_receive, buffer, buffer_size);
 
 		if (!context) free (buffer);
 	}
@@ -3220,11 +3240,6 @@ static void *cerver_receive_http (void *cerver_receive_ptr) {
 		);
 	}
 
-	// an idle connection or an expired deadline
-	if (diagnostics.timed_out && (cr->socket->sock_fd > -1)) {
-		http_receive_handle_timeout (http_receive, (total_received > 0));
-	}
-
 	#ifdef HANDLER_DEBUG
 	cerver_log (
 		LOG_TYPE_DEBUG, LOG_TYPE_CERVER,
@@ -3234,63 +3249,24 @@ static void *cerver_receive_http (void *cerver_receive_ptr) {
 	);
 	#endif
 
-	double process_time = timer_get_current_time () - start_time;
+	// a connection that goes back to the thpool keeps its requests for the thread that takes it
+	if (yielded) cr->n_requests = http_receive->n_requests;
+	else cerver_receive_http_end (cr, http_receive);
 
-	const HttpReceiveSummary summary = {
-		cr, http_receive, &diagnostics, sock_fd, total_received, process_time
-	};
-
-	// log request summary
-	switch (http_receive->receive_status) {
-		// a response that failed is logged and counted in its route
-		// with the status that it tried to send
-		case HTTP_RECEIVE_STATUS_COMPLETED:
-		case HTTP_RECEIVE_STATUS_RESPONSE_FAILED:
-			cerver_receive_http_log_completed (&summary);
-
-			if (http_receive->type != HTTP_RECEIVE_TYPE_FILE) cerver_receive_http_stats_update (&summary);
-			break;
-
-		// no matching route to handle request
-		case HTTP_RECEIVE_STATUS_UNHANDLED:
-			cerver_receive_http_log_unhandled (&summary);
-
-			// update stats
-			CERVER_STATS_ADD (http_receive->http_cerver->n_unhandled_requests, 1);
-			break;
-
-		// answered before the body was handled: a failed authentication,
-		// a limit that was exceeded or a file that could not be saved
-		case HTTP_RECEIVE_STATUS_REJECTED:
-		case HTTP_RECEIVE_STATUS_LIMIT:
-		case HTTP_RECEIVE_STATUS_UPLOAD_ERROR:
-			cerver_receive_http_log_rejected (&summary);
-			break;
-
-		// the request was not completed
-		default:
-			cerver_receive_http_log_incomplete (&summary);
-
-			cerver_receive_http_count_incomplete (http_receive);
-			break;
-	}
-
-	// the connection has ended
-	connection_drop (cr->cerver, cr->connection);
+	#if defined (HANDLER_DEBUG) && defined (HTTP_DEBUG)
+	cerver_log_debug (
+		"cerver_receive_http () ended in %f seconds",
+		timer_get_current_time () - http_receive->start_time
+	);
+	#endif
 
 	http_receive_delete (http_receive);
 
 	// the request data is released all at once
 	if (context) arena_reset (context->arena);
 
-	cerver_receive_delete (cr);
-
-	#if defined (HANDLER_DEBUG) && defined (HTTP_DEBUG)
-	cerver_log_debug (
-		"cerver_receive_http () ended in %f seconds",
-		timer_get_current_time () - start_time
-	);
-	#endif
+	if (yielded) cerver_receive_http_yield (cr);
+	else cerver_receive_delete (cr);
 
 	return NULL;
 
@@ -3321,6 +3297,8 @@ static void handler_context_delete (void *context_ptr) {
 		str_delete (context->field_buffer);
 		str_delete (context->value_buffer);
 
+		free (context->http_receive);
+
 		free (context);
 	}
 
@@ -3342,9 +3320,12 @@ static HandlerThreadContext *handler_context_create (void) {
 		context->field_buffer = str_new (NULL);
 		context->value_buffer = str_new (NULL);
 
+		context->http_receive = (HttpReceive *) calloc (1, sizeof (HttpReceive));
+
 		if (
 			!context->arena
 			|| !context->url_buffer || !context->field_buffer || !context->value_buffer
+			|| !context->http_receive
 			|| pthread_setspecific (handler_context_key, context)
 		) {
 			handler_context_delete (context);
@@ -3397,6 +3378,7 @@ HandlerThreadContext *handler_context_get (const size_t buffer_size) {
 // answers 503 to a web connection that the cerver can not handle,
 // the data that the client already sent is read before the close,
 // otherwise the close answers with a RST that can destroy the response
+// with TLS the connection is closed without its handshake: a full cerver never spends one on it
 static void cerver_reject_web_connection (
 	Cerver *cerver, Connection *connection
 ) {
@@ -3405,7 +3387,12 @@ static void cerver_reject_web_connection (
 
 	CERVER_STATS_ADD (cerver->stats->total_rejected_connections, 1);
 
-	if (sock_fd > -1) {
+	CerverTls *tls = cerver_connection_tls (cerver, connection);
+	if (tls) {
+		cerver_tls_reject (tls);
+	}
+
+	else if (sock_fd > -1) {
 		(void) http_response_send_service_unavailable (sock_fd);
 
 		(void) shutdown (sock_fd, SHUT_WR);
@@ -3700,10 +3687,9 @@ u8 cerver_register_new_connection_normal_default_select_handler (
 	switch (cerver->handler_type) {
 		case CERVER_HANDLER_TYPE_NONE: break;
 
+		// the connection has its place since it was registered, now the poll starts to receive from it
 		case CERVER_HANDLER_TYPE_POLL: {
-			// nothing to be done, as connection will be handled by poll ()
-			// after being registered to the cerver
-			retval = 0;     // success
+			retval = cerver_handler_register_connection (cerver, client, connection);
 		} break;
 
 		// handle connection in dedicated thread
@@ -3720,7 +3706,7 @@ u8 cerver_register_new_connection_normal_default_select_handler (
 
 }
 
-// the event runs before the handler owns the connection, the receive thread can delete it as soon as it starts
+// the event runs before the handler owns the connection, the thread that receives can delete it as soon as it starts
 static u8 cerver_register_new_connection_normal_default_start (
 	Cerver *cerver, Client *client, Connection *connection
 ) {
@@ -3737,26 +3723,17 @@ static u8 cerver_register_new_connection_normal_default_start (
 
 	const bool has = client_start_end (&start, connection, sock_fd);
 
-	// read before the poll: from there on the thread of a lobby that starts can close it
-	(void) pthread_mutex_lock (&socket->close_mutex);
-	const bool closed = (socket->sock_fd < 0);
-	(void) pthread_mutex_unlock (&socket->close_mutex);
+	// the action can end a connection that no handler receives from yet, its socket is only shut down
+	const bool open = has && (socket->sock_fd > -1) && !__atomic_load_n (&connection->shut_down, __ATOMIC_ACQUIRE);
 
-	// a poll already has the connection: when it is the one of a lobby, another thread receives from it,
-	// that ends it and removes it at any time
-	const bool polled = (cerver->handler_type == CERVER_HANDLER_TYPE_POLL);
-	const bool given = polled && !cerver_poll_has_sock_fd (cerver, sock_fd);
-	if (has && !given) {
-		// the action of the event ended the connection, or dropped its client
-		if (closed) client_remove_closed_connection (cerver, client, connection, socket, sock_fd, false);
-
-		// one that is in the poll can already be of the thread of a lobby
-		else if (!polled) {
-			// a connection that no handler took is dropped by the caller, without its client
-			retval = cerver_register_new_connection_normal_default_select_handler (cerver, client, connection);
-			if (retval) cerver_new_connection_release (cerver, client, connection);
-		}
+	if (open) {
+		// a connection that no handler took is dropped by the caller, without its client
+		retval = cerver_register_new_connection_normal_default_select_handler (cerver, client, connection);
+		if (retval) cerver_new_connection_release (cerver, client, connection);
 	}
+
+	// the action of the event ended the connection, or dropped its client
+	else if (has) client_remove_closed_connection (cerver, client, connection, socket, sock_fd, false);
 
 	socket_delete (socket);
 
@@ -3774,7 +3751,8 @@ static u8 cerver_register_new_connection_normal_default (
 	if (client) {
 		(void) connection_register_to_client (client, connection);
 
-		if (!client_register_to_cerver (cerver, client)) {
+		// with TLS it runs in a thread of its handshakes, that is not the one of the poll
+		if (!client_register_to_cerver_reserved (cerver, client)) {
 			connection_set_active (connection, true);
 
 			(void) cerver_info_send_info_packet (cerver, client, connection);
@@ -3835,6 +3813,45 @@ static inline u8 cerver_register_new_connection_select (
 
 }
 
+void cerver_register_new_connection_ready (Cerver *cerver, Connection *connection) {
+
+	if (!cerver_register_new_connection_select (cerver, connection)) {
+		#ifdef CERVER_DEBUG
+		cerver_log (
+			LOG_TYPE_SUCCESS, LOG_TYPE_CERVER,
+			"New connection to cerver %s!", cerver->info->name
+		);
+		#endif
+	}
+
+	// internal server error - failed to handle the new connection
+	else {
+		cerver_log_error (
+			"cerver_register_new_connection () "
+			"- internal error - dropping sock fd <%d> connection...",
+			connection->socket->sock_fd
+		);
+
+		connection_drop (cerver, connection);
+	}
+
+}
+
+// a connection with TLS of a cerver that is not a web one is registered after its handshake, in the pool of its TLS,
+// so its info packet is the first thing that goes encrypted; a web one runs it in the thread that receives
+static void cerver_register_new_connection_dispatch (Cerver *cerver, Connection *connection) {
+
+	CerverTls *tls = (cerver->type != CERVER_TYPE_WEB) ? cerver_connection_tls (cerver, connection) : NULL;
+	if (tls) {
+		if (cerver_tls_dispatch (cerver, tls, connection)) connection_drop (cerver, connection);
+	}
+
+	else {
+		cerver_register_new_connection_ready (cerver, connection);
+	}
+
+}
+
 static void cerver_register_new_connection (
 	Cerver *cerver, const u32 listener_id,
 	const i32 new_fd, const struct sockaddr_storage *client_address
@@ -3843,7 +3860,7 @@ static void cerver_register_new_connection (
 	Connection *connection = cerver_connection_create (
 		cerver, listener_id, new_fd, client_address
 	);
-	
+
 	if (connection) {
 		#ifdef CERVER_DEBUG
 		cerver_log (
@@ -3864,25 +3881,7 @@ static void cerver_register_new_connection (
 
 		connection_set_active (connection, true);
 
-		if (!cerver_register_new_connection_select (cerver, connection)) {
-			#ifdef CERVER_DEBUG
-			cerver_log (
-				LOG_TYPE_SUCCESS, LOG_TYPE_CERVER,
-				"New connection to cerver %s!", cerver->info->name
-			);
-			#endif
-		}
-
-		// internal server error - failed to handle the new connection
-		else {
-			cerver_log_error (
-				"cerver_register_new_connection () "
-				"- internal error - dropping sock fd <%d> connection...",
-				connection->socket->sock_fd
-			);
-
-			connection_drop (cerver, connection);
-		}
+		cerver_register_new_connection_dispatch (cerver, connection);
 	}
 
 	else {
@@ -3956,7 +3955,7 @@ static int handler_reserve_fd = -1;
 
 // keeps a fd open, so a connection can still be accepted and closed
 // when the process runs out of fds, instead of leaving it in the backlog
-static void cerver_accept_reserve_fd_open (void) {
+void cerver_accept_reserve_fd_open (void) {
 
 	(void) pthread_mutex_lock (&handler_reserve_fd_mutex);
 
@@ -3968,12 +3967,11 @@ static void cerver_accept_reserve_fd_open (void) {
 
 }
 
-// without fds, the pending connection is accepted with the reserve fd and closed,
-// then the cerver waits a bit, otherwise the listening socket is always readable
-// and accept () fails in a busy loop
-static void cerver_accept_out_of_fds (
-	Cerver *cerver, const i32 sock, const int error
-) {
+// the pending connection of a listening socket is accepted with the reserve fd and closed
+// returns true when a connection waited: a process without fds gets EMFILE from accept () also when none does
+static bool cerver_accept_reserve_fd_use (const int listen_fd) {
+
+	bool rejected = false;
 
 	(void) pthread_mutex_lock (&handler_reserve_fd_mutex);
 
@@ -3981,11 +3979,37 @@ static void cerver_accept_out_of_fds (
 		(void) close (handler_reserve_fd);
 		handler_reserve_fd = -1;
 
-		int fd = accept (sock, NULL, NULL);
-		if (fd > -1) (void) close (fd);
+		int fd = accept (listen_fd, NULL, NULL);
+		if (fd > -1) {
+			(void) close (fd);
+			rejected = true;
+		}
 	}
 
 	(void) pthread_mutex_unlock (&handler_reserve_fd_mutex);
+
+	return rejected;
+
+}
+
+bool cerver_accept_reserve_fd_reject (const int listen_fd) {
+
+	const bool rejected = cerver_accept_reserve_fd_use (listen_fd);
+
+	cerver_accept_reserve_fd_open ();
+
+	return rejected;
+
+}
+
+// without fds, the pending connection is accepted with the reserve fd and closed,
+// then the cerver waits a bit, otherwise the listening socket is always readable
+// and accept () fails in a busy loop
+static void cerver_accept_out_of_fds (
+	Cerver *cerver, const i32 sock, const int error
+) {
+
+	(void) cerver_accept_reserve_fd_use (sock);
 
 	CERVER_STATS_ADD (cerver->stats->total_rejected_connections, 1);
 
@@ -4263,6 +4287,29 @@ static i32 cerver_poll_get_slot (Cerver *cerver, const i32 sock_fd) {
 
 }
 
+void cerver_poll_fd_start (struct pollfd *fd, Socket *socket) {
+
+	fd->fd = socket->sock_fd;
+	fd->events = POLLIN;
+	fd->revents = socket_pending (socket) ? POLLIN : 0;
+
+}
+
+int cerver_poll_fds_take_marks (struct pollfd *fds, const u32 count) {
+
+	int marks = 0;
+
+	for (u32 idx = 0; idx < count; idx++) {
+		if (fds[idx].revents) {
+			fds[idx].revents = 0;
+			marks += 1;
+		}
+	}
+
+	return marks;
+
+}
+
 static bool cerver_poll_slot_is_reserved (const Cerver *cerver, const i32 idx) {
 
 	return (idx > -1) && (cerver->fds[idx].fd < 0);
@@ -4378,15 +4425,11 @@ static u8 cerver_poll_add_connection (
 
 		(void) pthread_mutex_lock (cerver->poll_lock);
 
-		const i32 idx = cerver_poll_get_slot (cerver, sock_fd);
-		if (cerver_poll_slot_is_reserved (cerver, idx)) {
-			cerver->fds[idx].fd = sock_fd;
-			cerver->fds[idx].revents = 0;
+		retval = cerver_poll_slot_is_reserved (cerver, cerver_poll_get_slot (cerver, sock_fd)) ?
+			0 : cerver_poll_add (cerver, sock_fd, limited);
 
-			retval = 0;
-		}
-
-		else retval = cerver_poll_add (cerver, sock_fd, limited);
+		const i32 idx = retval ? -1 : cerver_poll_get_slot (cerver, sock_fd);
+		if (idx > -1) cerver_poll_fd_start (&cerver->fds[idx], connection->socket);
 
 		(void) pthread_mutex_unlock (cerver->poll_lock);
 	}
@@ -4421,18 +4464,6 @@ u8 cerver_poll_reserve_connection (Cerver *cerver, Connection *connection) {
 	(void) pthread_mutex_unlock (cerver->poll_lock);
 
 	return retval;
-
-}
-
-bool cerver_poll_has_sock_fd (Cerver *cerver, const i32 sock_fd) {
-
-	(void) pthread_mutex_lock (cerver->poll_lock);
-
-	const bool found = (cerver_poll_get_slot (cerver, sock_fd) > -1);
-
-	(void) pthread_mutex_unlock (cerver->poll_lock);
-
-	return found;
 
 }
 
@@ -4618,7 +4649,7 @@ static inline void cerver_poll_handle_actual_receive (
 // because other threads register connections (and realloc the array) while it polls
 // returns the copy, that grows with the registered fds, or NULL on error
 static struct pollfd *cerver_poll_copy_fds (
-	Cerver *cerver, struct pollfd *polled_fds, u32 *polled_size
+	Cerver *cerver, struct pollfd *polled_fds, u32 *polled_size, int *ready
 ) {
 
 	(void) pthread_mutex_lock (cerver->poll_lock);
@@ -4637,6 +4668,7 @@ static struct pollfd *cerver_poll_copy_fds (
 	const u32 count = (cerver->max_n_fds < *polled_size) ? cerver->max_n_fds : *polled_size;
 	// a first copy that could not be allocated has nothing to copy into
 	if (polled_fds) (void) memcpy (polled_fds, cerver->fds, sizeof (struct pollfd) * count);
+	*ready = polled_fds ? cerver_poll_fds_take_marks (cerver->fds, count) : 0;
 
 	for (u32 idx = count; idx < *polled_size; idx++) {
 		polled_fds[idx].fd = -1;
@@ -4748,13 +4780,9 @@ u8 cerver_poll (Cerver *cerver) {
 
 			int poll_retval = 0;
 			while (cerver_is_running (cerver)) {
-				polled_fds = cerver_poll_copy_fds (cerver, polled_fds, &polled_size);
+				polled_fds = cerver_poll_copy_fds (cerver, polled_fds, &polled_size, &poll_retval);
 
-				poll_retval = poll (
-					polled_fds,
-					polled_size,
-					cerver->poll_timeout
-				);
+				if (!poll_retval) poll_retval = poll (polled_fds, polled_size, cerver->poll_timeout);
 
 				switch (poll_retval) {
 					case -1: {

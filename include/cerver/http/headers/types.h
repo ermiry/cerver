@@ -34,8 +34,7 @@ extern "C" {
 #define HTTP_HEADERS_MAX				63
 /** @brief The number of rows of #HTTP_HEADERS_MAP, with HTTP_HEADER_UNDEFINED. */
 #define HTTP_HEADERS_SIZE				64
-
-/** @brief The most bytes of the name of a header of a list. */
+/** @brief The longest name of a header that is not one of the known ones. */
 #define HTTP_HEADER_NAME_MAX			128
 
 /** @brief The size of the open addressing table that finds a header type by its name, a power of 2 bigger than twice the number of headers. */
@@ -145,8 +144,9 @@ typedef enum http_header {
  * @param[in] header the header
  * @return the name of its row in #HTTP_HEADERS_MAP, or "Undefined" for a value out of the table; a static string that
  * must not be freed
+ * @since 2.1b-21 (it was http_header_string ())
  */
-CERVER_PUBLIC const char *http_header_string (
+CERVER_PUBLIC const char *http_header_to_string (
 	const http_header header
 );
 

@@ -32,6 +32,12 @@
  * - The limits are of the process: two replicas let twice the requests in.
  * - The place of a request is taken before its body, so slow uploads keep their places: use a short
  *   http_cerver_set_request_timeout () with them. The one of a route that is authenticated with the body is taken after it.
+ * - A request of HTTP/2 is limited and authenticated when its body is complete, or with its headers if its handler reads
+ *   the body by pieces: a slow upload has no place while it arrives.
+ * - A request that is rejected by its headers, like one with a body that is too large, does not count for the rate.
+ * - A connection of HTTP/1.1 ends after a rejection, like after any other one. In HTTP/2 only the stream ends.
+ * - A WebSocket only has a place during its upgrade: the ones that are open are not counted, they have their own limit,
+ *   http_cerver_set_web_socket_max_connections ().
  * - A limiter counts and rejects requests: it does not replace the time limits of a request, like
  *   http_cerver_set_request_timeout (), or a thpool with enough threads.
  * - The settings are set before cerver_start ().
@@ -118,7 +124,7 @@ typedef struct _HttpLimiter HttpLimiter;
  * @param[in,out] http_cerver the HttpCerver
  * @param[in] name the name for the logs and the metrics, unique in the cerver, copied
  * @return the limiter, NULL for a NULL argument, an empty or a repeated name, or without memory
- * @since 2.0.2
+ * @since 2.1b-40
  */
 CERVER_EXPORT HttpLimiter *http_cerver_limiter_create (
 	struct _HttpCerver *http_cerver, const char *name
@@ -135,7 +141,7 @@ CERVER_EXPORT HttpLimiter *http_cerver_limiter_create (
  * @param[in] milliseconds the time, 0 removes the limit
  * @param[in] burst the requests that a client can do at once, 0 is taken as 1
  * @warning Behind a proxy, set http_cerver_set_trusted_proxies (), or all its clients are the same one.
- * @since 2.0.2
+ * @since 2.1b-40
  */
 CERVER_EXPORT void http_limiter_set_rate (
 	HttpLimiter *limiter,
@@ -145,9 +151,12 @@ CERVER_EXPORT void http_limiter_set_rate (
 /**
  * @brief Sets how many requests can be handled at the same time, of all the clients.
  *
+ * The place of a request is free when it ends, after its response was sent, so the next request of a client that just
+ * received its response can still find the limiter full.
+ *
  * @param[in,out] limiter the limiter, NULL is ignored
  * @param[in] max_concurrent the requests, 0 removes the limit (the default)
- * @since 2.0.2
+ * @since 2.1b-40
  */
 CERVER_EXPORT void http_limiter_set_max_concurrent (
 	HttpLimiter *limiter, const unsigned int max_concurrent
@@ -160,7 +169,7 @@ CERVER_EXPORT void http_limiter_set_max_concurrent (
  *
  * @param[in,out] limiter the limiter, NULL is ignored
  * @param[in] max_clients the clients, rounded up to a power of 2; 0 uses #HTTP_LIMITER_DEFAULT_MAX_CLIENTS
- * @since 2.0.2
+ * @since 2.1b-40
  */
 CERVER_EXPORT void http_limiter_set_max_clients (
 	HttpLimiter *limiter, const unsigned int max_clients
@@ -173,7 +182,7 @@ CERVER_EXPORT void http_limiter_set_max_clients (
  *
  * @param[in,out] limiter the limiter, NULL is ignored
  * @param[in] key writes the key of a client, NULL to use its address
- * @since 2.0.2
+ * @since 2.1b-40
  */
 CERVER_EXPORT void http_limiter_set_key (
 	HttpLimiter *limiter, const HttpLimiterKey key
@@ -184,7 +193,7 @@ CERVER_EXPORT void http_limiter_set_key (
  *
  * @param[in,out] http_cerver the HttpCerver, NULL is ignored
  * @param[in] limiter a limiter of the same cerver, NULL for none
- * @since 2.0.2
+ * @since 2.1b-40
  */
 CERVER_EXPORT void http_cerver_set_limiter (
 	struct _HttpCerver *http_cerver, HttpLimiter *limiter
@@ -210,7 +219,6 @@ CERVER_PRIVATE u64 http_limiter_take (
  * @param[in,out] limiter a limiter with a max of requests at the same time
  * @return false when all of them are taken
  * @note For the internal methods of cerver.
- * @since 2.0.5
  */
 CERVER_PRIVATE bool http_limiter_place_take (HttpLimiter *limiter);
 

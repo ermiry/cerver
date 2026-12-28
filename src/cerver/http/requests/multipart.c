@@ -12,6 +12,7 @@
 #include "cerver/http/core/http.h"
 #include "cerver/http/core/internal.h"
 #include "cerver/http/core/pairs.h"
+#include "cerver/http/headers/header.h"
 #include "cerver/http/requests/multipart.h"
 
 static const char *const multi_part_empty_text = { "" };

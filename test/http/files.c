@@ -210,7 +210,7 @@ static void files_test_request (
 
 	char request[FILES_TEST_REQUEST_SIZE] = { 0 };
 	const int length = snprintf (
-		request, FILES_TEST_REQUEST_SIZE, "%s %s HTTP/1.1\r\nHost: localhost\r\n%s\r\n", method, path, headers
+		request, FILES_TEST_REQUEST_SIZE, "%s %s HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n%s\r\n", method, path, headers
 	);
 
 	const int fd = files_test_connect ();
@@ -492,6 +492,34 @@ static void test_files_cache_control (void) {
 
 }
 
+// a compressed file that the cerver can not read, root can read all of them
+static void test_files_unreadable (void) {
+
+	FilesTestResponse response;
+	char original[FILES_TEST_VALUE_SIZE] = { 0 };
+
+	files_test_request ("GET", "/page.html", "", &response);
+	(void) files_test_header (&response, "ETag", original);
+
+	const uid_t user = geteuid ();
+	test_check_int_eq (chmod (FILES_TEST_CACHED "/page.html.gz", 0), 0, NULL);
+	if (!user) test_check_int_eq (seteuid (FILES_TEST_USER), 0, NULL);
+	files_test_request ("GET", "/page.html", "Accept-Encoding: gzip\r\n", &response);
+	if (!user) {
+		test_check_int_eq (seteuid (user), 0, NULL);
+
+		// the change of user leaves the process as one that others can not trace, and the check of the leaks traces it
+		test_check_int_eq (prctl (PR_SET_DUMPABLE, 1), 0, NULL);
+	}
+
+	test_check_int_eq (chmod (FILES_TEST_CACHED "/page.html.gz", 0644), 0, NULL);
+	files_test_check (&response, 200, files_test_content);
+	files_test_check_header (&response, "Content-Encoding", NULL);
+	files_test_check_header (&response, "Vary", "Accept-Encoding");
+	files_test_check_header (&response, "ETag", original);
+
+}
+
 static void test_files_precompressed (void) {
 
 	FilesTestResponse response;
@@ -536,24 +564,6 @@ static void test_files_precompressed (void) {
 		files_test_check_header (&response, "Content-Encoding", NULL);
 		files_test_check_header (&response, "Vary", "Accept-Encoding");
 	}
-
-	// a compressed file that the cerver can not read, root can read all of them
-	const uid_t user = geteuid ();
-	test_check_int_eq (chmod (FILES_TEST_CACHED "/page.html.gz", 0), 0, NULL);
-	if (!user) test_check_int_eq (seteuid (FILES_TEST_USER), 0, NULL);
-	files_test_request ("GET", "/page.html", "Accept-Encoding: gzip\r\n", &response);
-	if (!user) {
-		test_check_int_eq (seteuid (user), 0, NULL);
-
-		// the change of user leaves the process as one that others can not trace, and the check of the leaks traces it
-		test_check_int_eq (prctl (PR_SET_DUMPABLE, 1), 0, NULL);
-	}
-
-	test_check_int_eq (chmod (FILES_TEST_CACHED "/page.html.gz", 0644), 0, NULL);
-	files_test_check (&response, 200, files_test_content);
-	files_test_check_header (&response, "Content-Encoding", NULL);
-	files_test_check_header (&response, "Vary", "Accept-Encoding");
-	files_test_check_header (&response, "ETag", original);
 
 	files_test_request ("GET", "/orphan.html", "Accept-Encoding: gzip\r\n", &response);
 	test_check (!strncmp (response.content, "HTTP/1.1 404", 12), "a file without its original must not be found");
@@ -602,18 +612,14 @@ static void test_files_settings (void) {
 
 #pragma endregion
 
-void http_tests_files (void) {
-
-	(void) printf ("Testing HTTP files...\n");
-
-	test_files_settings ();
+static void files_tests_model (const CerverHandlerType handler_type) {
 
 	files_test_create ();
 
 	Cerver *cerver = cerver_create_web ("files-test", FILES_TEST_PORT, CERVER_DEFAULT_CONNECTION_QUEUE);
 	test_check_ptr (cerver);
 
-	cerver_set_handler_type (cerver, CERVER_HANDLER_TYPE_THREADS);
+	cerver_set_handler_type (cerver, handler_type);
 	cerver_set_reusable_address_flags (cerver, true);
 	cerver_set_thpool_n_threads (cerver, 2);
 
@@ -641,6 +647,9 @@ void http_tests_files (void) {
 	test_files_cache_control ();
 	test_files_precompressed ();
 
+	// glibc changes the user of the other threads with a signal, that stops a cerver that waits in its loop
+	if (handler_type == CERVER_HANDLER_TYPE_THREADS) test_files_unreadable ();
+
 	test_check_unsigned_eq (cerver_shutdown (cerver), 0, NULL);
 
 	struct timespec deadline;
@@ -650,6 +659,17 @@ void http_tests_files (void) {
 	test_check_unsigned_eq (cerver_teardown (cerver), 0, NULL);
 
 	files_test_delete ();
+
+}
+
+void http_tests_files (void) {
+
+	(void) printf ("Testing HTTP files...\n");
+
+	test_files_settings ();
+
+	files_tests_model (CERVER_HANDLER_TYPE_THREADS);
+	files_tests_model (CERVER_HANDLER_TYPE_EVENTS);
 
 	(void) printf ("Done!\n");
 

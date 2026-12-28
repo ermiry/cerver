@@ -62,9 +62,19 @@ extern void http_tests_tokens (void);
 
 extern void http_tests_admin (void);
 
+extern void http_tests_deprecated (void);
+
 extern void http_tests_receive (void);
 
 extern void http_tests_server (void);
+
+extern void http_tests_server_children (void);
+
+extern void http_tests_keepalive (void);
+
+extern void http_tests_pools (void);
+
+extern void http_tests_remote (void);
 
 extern void http_tests_limiter (void);
 

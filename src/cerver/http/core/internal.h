@@ -1,8 +1,8 @@
 /**
  * @file http/core/internal.h
  * @internal
- * @brief What the parts of the HttpCerver share and never export: the admin stats, the responses of the errors,
- * and the callbacks of the parser of a request.
+ * @brief What the parts of the HttpCerver share and never export: the admin stats, the custom headers, the
+ * responses of the errors, and the callbacks of the parsers of a request.
  */
 
 #ifndef _CERVER_HTTP_CORE_INTERNAL_H_
@@ -10,6 +10,7 @@
 
 #include <stdbool.h>
 #include <stddef.h>
+#include <time.h>
 
 #include <sys/types.h>
 
@@ -18,14 +19,19 @@
 
 #include "cerver/config.h"
 
+#include "cerver/core/types.h"
 #include "cerver/system/system.h"
 
 #include "cerver/http/core/handler.h"
 #include "cerver/http/core/http.h"
-#include "cerver/http/parser/http_parser.h"
+#include "cerver/http/core/pool.h"
+#include "cerver/http/parser/api.h"
 #include "cerver/http/requests/multipart.h"
 #include "cerver/http/requests/request.h"
 #include "cerver/http/responses/response.h"
+#include "cerver/http/routes/tree.h"
+
+#include "cerver/threads/thpool.h"
 
 /** @internal @brief The size of the path of a file system of the admin stats, with its terminator. */
 #define HTTP_ADMIN_FILE_SYSTEM_STATS_PATH_SIZE				128
@@ -34,10 +40,257 @@
 extern "C" {
 #endif
 
+struct _Cerver;
 struct _HttpCerver;
 struct _HttpEndpoint;
 struct _HttpGroup;
 struct _HttpRoute;
+
+/**
+ * @internal
+ * @brief A pool of threads of an HTTP cerver (http/core/pool.h).
+ *
+ * The default pool, the first one of its cerver, is the thpool of the cerver: it takes its threads, its queue, its
+ * policy and its wait from the cerver, and the cerver starts it and releases it.
+ */
+struct HttpPool {
+
+	/** @internal @brief The name of the pool. */
+	char name[HTTP_POOL_NAME_SIZE];
+	/** @internal @brief Its position in the pools of its cerver, 0 for the default one. */
+	unsigned int index;
+
+	/** @internal @brief The HTTP cerver of the pool. */
+	struct _HttpCerver *http_cerver;
+
+	/** @internal @brief The threads of the pool. */
+	unsigned int n_threads;
+	/** @internal @brief The size of its queue, 0 for the default of the thpool. */
+	unsigned int queue_size;
+
+	/** @internal @brief The policy of the pool was set, without it the pool uses the one of its cerver. */
+	bool policy_configured;
+	/** @internal @brief What the pool does with a request when its queue is full. */
+	CerverOverloadPolicy overload_policy;
+
+	/** @internal @brief The wait of the pool was set, without it the pool uses the one of its cerver. */
+	bool wait_configured;
+	/** @internal @brief The seconds that a request waits for a place in the pool. */
+	unsigned int wait_timeout;
+
+	/** @internal @brief The thpool: the one of the cerver for the default pool, its own for the others; NULL until the cerver starts. */
+	Thpool *thpool;
+	/** @internal @brief The pool created its thpool and releases it. */
+	bool owns_thpool;
+
+	/** @internal @brief Every request that waited in its event loop for a place in the pool; atomic. */
+	u64 n_parked;
+	/** @internal @brief Every request that was answered with 503 because the pool had no place for it, at once or when its wait ended; atomic. */
+	u64 n_unavailable;
+
+	/**
+	 * @internal
+	 * @brief The requests that stopped waiting in their event loop for a place in the pool (they got it, their wait
+	 * ended, or the cerver stopped) by the time that they waited, in buckets of up to 2^i ms like the histograms of
+	 * a thpool; atomic.
+	 *
+	 * @since 2.1b-19
+	 */
+	u64 parked_histogram[THPOOL_HISTOGRAM_BUCKETS];
+	/** @internal @brief The microseconds that those requests waited; atomic. */
+	u64 parked_total_microseconds;
+
+};
+
+/**
+ * @internal
+ * @brief Creates the default pool of an HTTP cerver, when it is created.
+ *
+ * @param[in,out] http_cerver the HTTP cerver
+ * @return 0 on success, 1 on error
+ */
+CERVER_HIDDEN unsigned int http_cerver_pools_create (struct _HttpCerver *http_cerver);
+
+/**
+ * @internal
+ * @brief Releases the pools of an HTTP cerver, their threads must have ended.
+ *
+ * @param[in,out] http_cerver the HTTP cerver
+ */
+CERVER_HIDDEN void http_cerver_pools_delete (struct _HttpCerver *http_cerver);
+
+/**
+ * @internal
+ * @brief Starts the pools of an HTTP cerver when it starts: the default one takes the thpool of the cerver, and
+ * the others create their own with CERVER_HANDLER_TYPE_EVENTS; with another handler type they are not started and
+ * a warning is logged.
+ *
+ * @param[in,out] http_cerver the HTTP cerver
+ * @return 0 on success, 1 when the thpool of a pool could not be started
+ */
+CERVER_HIDDEN unsigned int http_cerver_pools_start (struct _HttpCerver *http_cerver);
+
+/**
+ * @internal
+ * @brief The milliseconds that a handler waits for the body of its request before it looks again at whether the
+ * time that its cerver gave to its connections to end is over: well below the grace that follows that time
+ * (#CERVER_DRAIN_GRACE_TIMEOUT).
+ */
+#define HTTP_CERVER_DRAIN_WAIT_MILLISECONDS			256
+
+/**
+ * @internal
+ * @brief The time that a cerver that stops gave to its connections to end is over: the handlers that wait for the
+ * body of their request stop waiting, within #HTTP_CERVER_DRAIN_WAIT_MILLISECONDS.
+ *
+ * @param[in,out] http_cerver the HTTP cerver
+ */
+CERVER_HIDDEN void http_cerver_drain_expire (struct _HttpCerver *http_cerver);
+
+/**
+ * @internal
+ * @brief Whether the time that a cerver that stops gave to its connections to end is over.
+ *
+ * @param[in] http_cerver the HTTP cerver
+ * @return true once http_cerver_drain_expire () was called
+ */
+CERVER_PRIVATE bool http_cerver_drain_is_expired (const struct _HttpCerver *http_cerver);
+
+/**
+ * @internal
+ * @brief Drains the named pools of an HTTP cerver, like the cerver drains its thpool (thpool_drain ()); the pools
+ * share the deadline.
+ *
+ * A pool whose turn comes when the deadline passed does not wait: it stops taking jobs, rejects the ones that it
+ * has queued and it is counted when it was not idle.
+ *
+ * @param[in,out] http_cerver the HTTP cerver
+ * @param[in] run_queued true to run the jobs that wait in their queues, false to drop them
+ * @param[in] deadline the milliseconds of event_clock_milliseconds () when the drain ends,
+ * #EVENT_LOOP_GROUP_NO_DEADLINE waits until every job has finished
+ * @return the pools that still had threads working or jobs queued when the time ended, 0 when every pool was drained
+ */
+CERVER_HIDDEN unsigned int http_cerver_pools_drain (
+	struct _HttpCerver *http_cerver, const bool run_queued, const u64 deadline
+);
+
+/**
+ * @internal
+ * @brief Ends the threads of the named pools of an HTTP cerver and releases their thpools, after they were drained.
+ *
+ * @param[in,out] http_cerver the HTTP cerver
+ */
+CERVER_HIDDEN void http_cerver_pools_end (struct _HttpCerver *http_cerver);
+
+/**
+ * @internal
+ * @brief Returns the threads of the named pools of an HTTP cerver that are running a job.
+ *
+ * @param[in] http_cerver the HTTP cerver
+ * @return the threads
+ */
+CERVER_HIDDEN unsigned int http_cerver_pools_working (const struct _HttpCerver *http_cerver);
+
+/**
+ * @internal
+ * @brief Returns the jobs that wait in the queues of the named pools of an HTTP cerver.
+ *
+ * @param[in] http_cerver the HTTP cerver
+ * @return the jobs
+ */
+CERVER_HIDDEN unsigned int http_cerver_pools_queued (const struct _HttpCerver *http_cerver);
+
+/**
+ * @internal
+ * @brief Counts a connection that ended by the requests that it handled (HttpCerver::connection_requests).
+ *
+ * The owner of the connection calls it once, when the connection ends: its event loop or the thread that had it.
+ * A connection of a thread that goes back to the thpool to wait for its next request has not ended.
+ *
+ * @param[in,out] http_cerver the HTTP cerver, NULL does nothing
+ * @param[in] n_requests the requests that the connection handled, a connection without one is not counted
+ * @threadsafety Any thread, the counters are atomic.
+ */
+CERVER_HIDDEN void http_cerver_connection_ended (struct _HttpCerver *http_cerver, const size_t n_requests);
+
+/**
+ * @internal
+ * @brief Returns what a pool does when its queue is full: its own policy, or the one of the cerver.
+ *
+ * @param[in] cerver the cerver
+ * @param[in] pool the pool, NULL for the default one
+ * @return the policy
+ */
+CERVER_PRIVATE CerverOverloadPolicy http_pool_overload_policy (
+	const struct _Cerver *cerver, const struct HttpPool *pool
+);
+
+/**
+ * @internal
+ * @brief Returns the seconds that a request waits for a place in a pool: its own wait, or the one of the cerver.
+ *
+ * @param[in] cerver the cerver
+ * @param[in] pool the pool, NULL for the default one
+ * @return the seconds
+ */
+CERVER_PRIVATE unsigned int http_pool_wait_timeout (
+	const struct _Cerver *cerver, const struct HttpPool *pool
+);
+
+/**
+ * @internal
+ * @brief Counts a request that stopped waiting in its event loop for a place in a pool, with the time that it waited.
+ *
+ * @param[in,out] pool the pool, nothing is done with NULL
+ * @param[in] milliseconds the time that it waited
+ * @threadsafety Safe from any thread, it only uses atomic operations.
+ * @since 2.1b-19
+ */
+CERVER_HIDDEN void http_pool_parked_count (struct HttpPool *pool, const u64 milliseconds);
+
+struct Arena;
+struct KeyValuePair;
+
+/**
+ * @internal
+ * @brief Parses the query of an url into an array of key value pairs in an arena, like
+ * http_parse_query_into_pairs () does into a list: the pairs, their keys and their values are released with it.
+ *
+ * @param[in,out] arena the arena
+ * @param[in] first the first character of the query
+ * @param[in] last the character after the last one of the query
+ * @param[out] n_pairs the pairs
+ * @return the pairs, also when there are none; NULL when one of them could not be allocated
+ * @since 2.1b-19
+ */
+CERVER_HIDDEN struct KeyValuePair *http_query_pairs_arena (
+	struct Arena *arena, const char *first, const char *last, size_t *n_pairs
+);
+
+/**
+ * @internal
+ * @brief Returns the value of the first pair of an array with a key.
+ *
+ * @param[in] pairs the pairs, from http_query_pairs_arena ()
+ * @param[in] n_pairs the pairs
+ * @param[in] key the key
+ * @return the value, that belongs to the pair; NULL for a NULL argument or a missing key
+ * @since 2.1b-19
+ */
+CERVER_HIDDEN const String *http_query_pairs_find (
+	const struct KeyValuePair *pairs, const size_t n_pairs, const char *key
+);
+
+/**
+ * @internal
+ * @brief Creates a list of KeyValuePair with a copy of each pair of an array.
+ *
+ * @param[in] pairs the pairs, from http_query_pairs_arena ()
+ * @param[in] n_pairs the pairs
+ * @return the list, released with dlist_delete (); NULL without pairs or without memory
+ * @since 2.1b-19
+ */
+CERVER_HIDDEN DoubleList *http_query_pairs_list (const struct KeyValuePair *pairs, const size_t n_pairs);
 
 /**
  * @internal
@@ -156,6 +409,35 @@ CERVER_PRIVATE u8 http_cerver_admin_group_init (
 
 /**
  * @internal
+ * @brief Creates a custom header with an empty value in an arena.
+ *
+ * @param[in] arena the arena of the request
+ * @param[in] header the name of the header
+ * @param[in] header_len the length of the name
+ * @return the new custom header, NULL on error
+ */
+CERVER_PRIVATE HttpCustomHeader *http_custom_header_create (
+	struct Arena *arena, const char *header, const size_t header_len
+);
+
+/**
+ * @internal
+ * @brief Sets the value of a custom header, a new string in the arena.
+ *
+ * @param[in] arena the arena of the request
+ * @param[in,out] custom_header the custom header
+ * @param[in] value the value
+ * @param[in] value_len the length of the value
+ * @retval 0 the value was set
+ * @retval 1 the string could not be created
+ */
+CERVER_PRIVATE unsigned int http_custom_header_set_value (
+	struct Arena *arena, HttpCustomHeader *custom_header,
+	const char *value, const size_t value_len
+);
+
+/**
+ * @internal
  * @brief Checks if a request is the CORS preflight of an admin route from an allowed origin.
  *
  * It is answered without authentication, because a browser sends no credentials in it, and its body is not used.
@@ -225,22 +507,19 @@ CERVER_HIDDEN bool http_endpoint_is_served (
 	const struct _HttpEndpoint *endpoint, const u32 listener
 );
 
-/** @internal @brief The response of the catch all route, created by http_cerver_init (). */
+/** @internal @brief The response of the catch all route, created by the first HTTP cerver. */
 CERVER_HIDDEN HttpResponse *catch_all;
 
-/** @internal @brief The 413 of a body, a header or a part that is too large. */
+/** @internal @brief The 413 response. */
 CERVER_HIDDEN HttpResponse *payload_too_large_error;
-
 /** @internal @brief The 415 of a multi-part request to a route without the modifier for it. */
 CERVER_HIDDEN HttpResponse *unsupported_media_type_error;
 
-/** @internal @brief The 414 of a url that is too long. */
+/** @internal @brief The 414 response. */
 CERVER_HIDDEN HttpResponse *uri_too_long_error;
-
-/** @internal @brief The 431 of headers that are too large. */
+/** @internal @brief The 431 response. */
 CERVER_HIDDEN HttpResponse *header_fields_too_large_error;
-
-/** @internal @brief The 408 of a request that did not arrive in time. */
+/** @internal @brief The 408 response. */
 CERVER_HIDDEN HttpResponse *request_timeout_error;
 
 /** @internal @brief The 429 of a limiter, only used without memory for the one with its Retry-After. */
@@ -249,62 +528,109 @@ CERVER_HIDDEN HttpResponse *too_many_requests_error;
 /** @internal @brief The 503 of a limiter, only used without memory for the one with its Retry-After. */
 CERVER_HIDDEN HttpResponse *service_unavailable_error;
 
-/** @internal @brief The 405 of a method that the route does not have. */
+/** @internal @brief The 405 response. */
 CERVER_HIDDEN HttpResponse *method_not_allowed_error;
-
-/** @internal @brief The 501 of a method that cerver does not serve. */
+/** @internal @brief The 501 response. */
 CERVER_HIDDEN HttpResponse *not_implemented_error;
+/** @internal @brief The 505 response. */
+CERVER_HIDDEN HttpResponse *http_version_not_supported_error;
+
+/** @internal @brief The 426 response of a request that has to upgrade to a WebSocket. */
+CERVER_HIDDEN HttpResponse *upgrade_required_error;
+/** @internal @brief The 403 response. */
+CERVER_HIDDEN HttpResponse *forbidden_error;
+/** @internal @brief The 425 response of a request that came as early data and is not idempotent (RFC 8470). */
+CERVER_HIDDEN HttpResponse *too_early_error;
+/** @internal @brief The 503 response of a WebSocket that the cerver can not take. */
+CERVER_HIDDEN HttpResponse *web_socket_unavailable_error;
 
 /**
  * @internal
- * @brief Adds the admin routes once, when they are enabled: to the main route (the first route when it has none),
- * or else to the first group of the routes tree.
- *
- * @param[in,out] http_cerver the HttpCerver
+ * @brief The 503 response of the ready route of a cerver that can not take a request, with its Retry-After; it
+ * does not close its connection like the one of a request that was rejected.
  */
-CERVER_HIDDEN void http_cerver_init_admin_routes (HttpCerver *http_cerver);
+CERVER_HIDDEN HttpResponse *not_ready_error;
 
 /**
  * @internal
- * @brief Releases a static path, the destroy of the list of the static paths.
+ * @brief Keeps the memory of a string but empties its contents.
  *
- * @param[in] http_static_path_ptr the static path, it can be NULL
+ * @param[in,out] buffer the string, it can be NULL
  */
-CERVER_HIDDEN void http_static_path_delete (void *http_static_path_ptr);
+static inline void http_receive_buffer_reset (String *buffer) {
+
+	if (buffer) {
+		buffer->len = 0;
+		if (buffer->str) buffer->str[0] = '\0';
+	}
+
+}
 
 /**
  * @internal
- * @brief Compares two static paths by their path, the comparator of the list of the static paths.
- *
- * @param[in] a the first static path
- * @param[in] b the second static path
- * @return the result of strcmp () of their paths
+ * @brief The value that a parser callback returns when it stops the parser, because it rejected the request or
+ * because its client is gone (public until 2.1b-20).
  */
-CERVER_HIDDEN int http_static_path_comparator (const void *a, const void *b);
+#define HTTP_RECEIVE_PARSER_STOP			HPE_USER
 
 /**
  * @internal
- * @brief Sends a response before the request was completed and marks the receive with a status, once: a receive
- * that already responded keeps its response and its status.
- *
- * A status of HTTP_RECEIVE_STATUS_LIMIT is counted in the limited requests of the HttpCerver.
- *
- * @param[in,out] http_receive the receive
- * @param[in] response the response that is sent
- * @param[in] status the status of the receive
- * @return always 1, the value that stops the parser
- */
-CERVER_HIDDEN int http_receive_reject (
-	HttpReceive *http_receive,
-	HttpResponse *response, const HttpReceiveStatus status
-);
-
-/**
- * @internal
- * @brief Returns whether the request of a receive has a body, after its headers were completed.
+ * @brief Returns the parser of a receive, which lives in its opaque HttpReceive::parser.
  *
  * @param[in] http_receive the receive
- * @return true with a Content-Length that is not 0 or with a chunked body
+ * @return its parser
+ */
+static inline llhttp_t *http_receive_parser (HttpReceive *http_receive) {
+
+	return (llhttp_t *) http_receive->parser.bytes;
+
+}
+
+/**
+ * @internal
+ * @brief Returns the parser of a receive that is only read.
+ *
+ * @param[in] http_receive the receive
+ * @return its parser
+ */
+static inline const llhttp_t *http_receive_parser_read (const HttpReceive *http_receive) {
+
+	return (const llhttp_t *) http_receive->parser.bytes;
+
+}
+
+/**
+ * @internal
+ * @brief Returns the callbacks of the parser of a receive, which live in its opaque HttpReceive::settings.
+ *
+ * @param[in] http_receive the receive
+ * @return the callbacks of its parser
+ */
+static inline llhttp_settings_t *http_receive_parser_settings (HttpReceive *http_receive) {
+
+	return (llhttp_settings_t *) http_receive->settings.bytes;
+
+}
+
+/**
+ * @internal
+ * @brief Returns the callbacks of the parser of a receive that are only read.
+ *
+ * @param[in] http_receive the receive
+ * @return the callbacks of its parser
+ */
+static inline const llhttp_settings_t *http_receive_parser_settings_read (const HttpReceive *http_receive) {
+
+	return (const llhttp_settings_t *) http_receive->settings.bytes;
+
+}
+
+/**
+ * @internal
+ * @brief Returns whether a request has a body to wait for: it is chunked or its Content-Length is not 0.
+ *
+ * @param[in] http_receive the receive, after its headers were completed
+ * @return true with a body
  */
 CERVER_HIDDEN bool http_receive_has_body (const HttpReceive *http_receive);
 
@@ -316,6 +642,15 @@ CERVER_HIDDEN bool http_receive_has_body (const HttpReceive *http_receive);
  * @return true if the request was rejected
  */
 CERVER_HIDDEN bool http_receive_limit_rate (HttpReceive *http_receive);
+
+/**
+ * @internal
+ * @brief Returns whether a limiter of a request gets its key from a method of the application, that can wait.
+ *
+ * @param[in] http_receive the receive, with its endpoint already selected
+ * @return true when the rates can not be checked in the thread of an event loop
+ */
+CERVER_HIDDEN bool http_receive_limit_has_key (const HttpReceive *http_receive);
 
 /**
  * @internal
@@ -403,75 +738,475 @@ CERVER_HIDDEN bool http_proxy_address_parse (
 
 /**
  * @internal
- * @brief Marks the response as failed because its handler, or the end of its cerver, aborted the stream, once, and
- * resets the connection at its end when the stream is not chunked.
+ * @brief Marks the response as failed because its handler aborted the stream, once, and resets the connection at its
+ * end when the stream is not chunked.
  *
  * @param[in,out] http_receive the receive
- * @param[in] reason why, for the log
  */
-CERVER_HIDDEN void http_receive_response_aborted (HttpReceive *http_receive, const char *reason);
+CERVER_HIDDEN void http_receive_response_aborted (HttpReceive *http_receive);
 
 /**
  * @internal
- * @brief Resets a TCP connection without a FIN before it; its socket stays open until the connection is closed.
+ * @brief Resets a TCP connection without a FIN before it, that would be the end of the response of its client.
  *
- * @param[in] sock_fd the fd of the socket
+ * The socket stays open: the connection is closed like any other one.
+ *
+ * @param[in] sock_fd the socket of the connection
  * @retval 0 the connection was reset
- * @retval 1 the socket could not be disconnected
+ * @retval 1 the socket can not do it, like one with the TLS of the kernel
  */
 CERVER_HIDDEN u8 http_receive_connection_reset (const int sock_fd);
 
 /**
  * @internal
- * @brief Empties a buffer of the parser that is reused.
+ * @brief Resets the connection of a response that was cut, before it is closed. One that can not be reset, with the TLS of
+ * the kernel, ends without its close_notify.
  *
- * @param[in,out] buffer the buffer, it can be NULL
+ * @param[in,out] socket the socket of the connection
+ * @since 2.1b-41
  */
-CERVER_HIDDEN void http_receive_buffer_reset (String *buffer);
+CERVER_HIDDEN void http_receive_connection_cut (struct _Socket *socket);
 
 /**
  * @internal
- * @brief Parses the query of an url into a list of key value pairs, like http_parse_query_into_pairs ().
+ * @brief The value that a parser callback returns: the parser stops when the request was rejected or its client is
+ * gone.
  *
- * @param[in] first the first character of the query
- * @param[in] last the character after the last one of the query
- * @param[out] pairs the list with the pairs that were added, NULL if it could not be created
- * @retval 0 the list has all the pairs of the query
- * @retval 1 the list or one of its pairs could not be allocated
+ * @param[in] rejected not 0 when the request was rejected or its client is gone
+ * @return #HTTP_RECEIVE_PARSER_STOP or 0
  */
-CERVER_HIDDEN u8 http_query_pairs_parse (
-	const char *first, const char *last, DoubleList **pairs
+static inline int http_receive_parser_result (const int rejected) {
+
+	return rejected ? HTTP_RECEIVE_PARSER_STOP : 0;
+
+}
+
+/**
+ * @internal
+ * @brief Adds the admin routes to the routes, only once, when they are enabled.
+ *
+ * @param[in,out] http_cerver the HttpCerver
+ */
+CERVER_HIDDEN void http_cerver_init_admin_routes (HttpCerver *http_cerver);
+
+/**
+ * @internal
+ * @brief Releases a static path.
+ *
+ * @param[in] http_static_path_ptr the static path, it can be NULL
+ */
+CERVER_HIDDEN void http_static_path_delete (void *http_static_path_ptr);
+
+/**
+ * @internal
+ * @brief Compares two static paths by their paths.
+ *
+ * @param[in] a the first static path
+ * @param[in] b the second static path
+ * @return the result of strcmp () of their paths
+ */
+CERVER_HIDDEN int http_static_path_comparator (const void *a, const void *b);
+
+/**
+ * @internal
+ * @brief Answers a request that is rejected, once: it sends the response and sets the status of the receive.
+ *
+ * @param[in,out] http_receive the receive
+ * @param[in] response the response
+ * @param[in] status the new status; HTTP_RECEIVE_STATUS_LIMIT also counts a limited request
+ * @return always 1, so a parser callback stops
+ */
+CERVER_HIDDEN int http_receive_reject (
+	HttpReceive *http_receive,
+	HttpResponse *response, const HttpReceiveStatus status
 );
 
 /**
  * @internal
- * @brief Closes the url of the request that arrived in pieces, in on_headers_complete.
+ * @brief A listener that redirects its requests to https.
  *
- * @param[in,out] http_receive the receive
- * @retval 0 the request has its url, and its query when the target has one
- * @retval 1 the url or the query could not be allocated
+ * @since 2.1b-30
  */
-CERVER_HIDDEN u8 http_receive_close_url (HttpReceive *http_receive);
+typedef struct HttpsRedirect {
+
+	/** @internal @brief The listener. */
+	u32 listener_id;
+	/** @internal @brief The start of every Location: https, the host and the port when it is not the default one. */
+	String *origin;
+	/** @internal @brief The one of another listener. */
+	struct HttpsRedirect *next;
+
+} HttpsRedirect;
 
 /**
  * @internal
- * @brief Saves the header whose field and value arrived in pieces, and empties both buffers.
+ * @brief Checks that no listener with TLS redirects to https.
  *
- * @param[in,out] http_receive the receive
- * @return 0 without a field, or the result of saving the header
+ * @param[in] http_cerver the HttpCerver, before it starts
+ * @return 0 on success, 1 on error
+ * @since 2.1b-30
  */
-CERVER_HIDDEN int http_receive_close_header (HttpReceive *http_receive);
+CERVER_HIDDEN unsigned int http_cerver_init_https (const HttpCerver *http_cerver);
 
 /**
  * @internal
- * @brief Adds the bytes of the body that arrived and checks them against the max body size of the request.
+ * @brief Releases the redirects to https of every listener.
+ *
+ * @param[in,out] http_cerver the HttpCerver
+ * @since 2.1b-30
+ */
+CERVER_HIDDEN void http_cerver_https_redirects_delete (HttpCerver *http_cerver);
+
+/**
+ * @internal
+ * @brief Returns the redirect to https of the listener that accepted the connection of a request.
+ *
+ * @param[in] http_receive the receive
+ * @return the redirect, NULL when the listener does not have one
+ * @since 2.1b-30
+ */
+CERVER_HIDDEN const HttpsRedirect *http_receive_https_redirect (const HttpReceive *http_receive);
+
+/**
+ * @internal
+ * @brief Rejects a request with its redirect to https.
+ *
+ * @param[in,out] http_receive the receive, with the method and the url of its request
+ * @param[in] redirect the redirect of its listener
+ * @return always 1, like http_receive_reject ()
+ * @since 2.1b-30
+ */
+CERVER_HIDDEN int http_receive_reject_https (HttpReceive *http_receive, const HttpsRedirect *redirect);
+
+/**
+ * @internal
+ * @brief Returns the TLS of the connection of a request.
+ *
+ * @param[in] http_receive the receive
+ * @return the TLS, NULL when the connection does not use it
+ */
+CERVER_HIDDEN struct _TlsConnection *http_receive_tls (const HttpReceive *http_receive);
+
+/**
+ * @internal
+ * @brief What rejects a request before its handler: (value, name, description).
+ *
+ * The parts that find it only return it, they send nothing: the request of a stream of HTTP/2 is checked by the
+ * thread of its connection, that can not send while it has its mutex, and it is answered later by the thread
+ * that handles it. A request of HTTP/1.x is answered right away, with http_receive_head_reject ().
+ *
+ * @since 2.1b-31
+ */
+#define HTTP_RECEIVE_VERDICT_MAP(XX)																\
+	XX(0,	NONE,				None,				The request is not rejected)					\
+	XX(1,	BAD_REQUEST,		Bad Request,		A header that must be unique is repeated or the body has no end)	\
+	XX(2,	NOT_IMPLEMENTED,	Not Implemented,	The method is not one that cerver knows)		\
+	XX(3,	TOO_EARLY,			Too Early,			Early data with a request that is not safe to replay)	\
+	XX(4,	TOO_LARGE,			Too Large,			The body exceeds its limit)						\
+	XX(5,	URL_TOO_LONG,		URL Too Long,		The url exceeds its limit)						\
+	XX(6,	FIELDS_TOO_LARGE,	Fields Too Large,	The headers exceed one of their limits)			\
+	XX(7,	FAILED,				Failed,				A header could not be saved)					\
+	XX(8,	REDIRECT,			Redirect,			The listener of the request redirects to https)
+
+/**
+ * @internal
+ * @brief What rejects a request before its handler, one `HTTP_RECEIVE_VERDICT_<name>` for each row of
+ * #HTTP_RECEIVE_VERDICT_MAP.
+ *
+ * @since 2.1b-31
+ */
+typedef enum HttpReceiveVerdict {
+
+	#define XX(num, name, string, description) HTTP_RECEIVE_VERDICT_##name = num,
+	HTTP_RECEIVE_VERDICT_MAP(XX)
+	#undef XX
+
+} HttpReceiveVerdict;
+
+/**
+ * @internal
+ * @brief Answers a request that a verdict rejects, once, with the response and the status of the receive of that
+ * verdict.
  *
  * @param[in,out] http_receive the receive
- * @param[in] length the bytes of the body that arrived
- * @return 0, or the value of the rejection with a 413 (http_receive_reject ()) when the body is too large
+ * @param[in] verdict what rejects the request, nothing is sent with #HTTP_RECEIVE_VERDICT_NONE
+ * @return 0 with #HTTP_RECEIVE_VERDICT_NONE, 1 when the request was rejected, so a parser callback stops
+ * @since 2.1b-31
+ */
+CERVER_HIDDEN int http_receive_head_reject (HttpReceive *http_receive, const HttpReceiveVerdict verdict);
+
+/**
+ * @internal
+ * @brief Saves a complete header in the request: one of the HTTP headers map or a custom one, a repeated one is
+ * joined unless it must be unique. It counts the header against the limit of the headers. It sends nothing.
+ *
+ * @param[in,out] http_receive the receive
+ * @param[in] name the name of the header, terminated with '\0'
+ * @param[in] name_length the length of the name
+ * @param[in] value the value
+ * @param[in] value_length the length of the value
+ * @return what rejects the request, #HTTP_RECEIVE_VERDICT_NONE when the header was saved
+ * @since 2.1b-31
+ */
+CERVER_HIDDEN HttpReceiveVerdict http_receive_header_save (
+	HttpReceive *http_receive,
+	const char *name, const size_t name_length,
+	const char *value, const size_t value_length
+);
+
+/**
+ * @internal
+ * @brief Saves the complete url of a request that did not come in the pieces of a parser, against the limit of
+ * the url of its cerver, and splits it into the path and the query of the request. It sends nothing.
+ *
+ * @param[in,out] http_receive the receive
+ * @param[in] url the target of the request, with its query
+ * @param[in] length the length of the url
+ * @return what rejects the request, #HTTP_RECEIVE_VERDICT_NONE when the url was saved
+ * @since 2.1b-31
+ */
+CERVER_HIDDEN HttpReceiveVerdict http_receive_url_save (
+	HttpReceive *http_receive, const char *url, const size_t length
+);
+
+/**
+ * @internal
+ * @brief Adds bytes to the body of the request, against its limit. It sends nothing.
+ *
+ * @param[in,out] http_receive the receive
+ * @param[in] length the bytes
+ * @return #HTTP_RECEIVE_VERDICT_TOO_LARGE when the body exceeds its limit, #HTTP_RECEIVE_VERDICT_NONE otherwise
+ * @since 2.1b-31
+ */
+CERVER_HIDDEN HttpReceiveVerdict http_receive_body_count (HttpReceive *http_receive, const size_t length);
+
+/**
+ * @internal
+ * @brief The callback of the parser for the pieces of the body of a request whose handler reads it by pieces:
+ * they are copied to the buffer of the read that is waiting (HttpReceive::source), what does not fit stays for
+ * the next one, and the parser stops when the reader has what it asked for. A body over its limit sets the error
+ * of the body and stops the parser, without a response.
+ *
+ * @param[in] parser the parser, its data is the receive
+ * @param[in] at the piece
+ * @param[in] length the bytes of the piece
+ * @return 0, or HPE_PAUSED to stop the parser
+ * @since 2.1b-31
+ */
+CERVER_HIDDEN int http_receive_handle_body_piece (
+	llhttp_t *parser, const char *at, size_t length
+);
+
+/**
+ * @internal
+ * @brief Adds bytes to the body that the request keeps for its handler, that it creates with the first ones.
+ * They are not counted against the limit of the body, that is http_receive_body_count ().
+ *
+ * @param[in,out] http_receive the receive
+ * @param[in] at the bytes
+ * @param[in] length the number of bytes
+ * @return 0 on success, 1 without memory
+ * @since 2.1b-31
+ */
+CERVER_HIDDEN int http_receive_body_save (
+	HttpReceive *http_receive, const char *at, const size_t length
+);
+
+/**
+ * @internal
+ * @brief Returns whether the body of the request is made of parts (its Content-Type is a multipart one).
+ *
+ * @param[in] http_receive the receive, with the headers of its request complete
+ * @return true for a request with parts
+ * @since 2.1b-31
+ */
+CERVER_HIDDEN bool http_receive_has_parts (const HttpReceive *http_receive);
+
+/**
+ * @internal
+ * @brief Gives bytes of the body of a request with parts to its parser, after the headers of the request were
+ * authorized; the request is rejected with a 400 when they are not valid parts, or by what a part exceeds.
+ * They are not counted against the limit of the body.
+ *
+ * @param[in,out] http_receive the receive
+ * @param[in] at the bytes
+ * @param[in] length the number of bytes
+ * @return 0 on success, 1 when the request was rejected
+ * @since 2.1b-31
+ */
+CERVER_HIDDEN int http_receive_parts_execute (
+	HttpReceive *http_receive, const char *at, const size_t length
+);
+
+/**
+ * @internal
+ * @brief Checks the end of the body of a request with parts, when all of it was given to its parser; the request is
+ * rejected with a 400 without its last boundary.
+ *
+ * @param[in,out] http_receive the receive, also one without parts
+ * @return 0 on success, 1 when the request was rejected
+ * @since 2.1b-37
+ */
+CERVER_HIDDEN int http_receive_parts_end (HttpReceive *http_receive);
+
+/**
+ * @internal
+ * @brief Handles a request whose body is complete and that was not read by a parser of HTTP/1.x, like the one of
+ * a stream of HTTP/2: what its connection does after it is decided and its handler answers it.
+ *
+ * @param[in,out] http_receive the receive, after http_receive_headers_authorize ()
+ * @since 2.1b-31
+ */
+CERVER_HIDDEN void http_receive_message_complete (HttpReceive *http_receive);
+
+/**
+ * @internal
+ * @brief The first part of the complete head of a request, only CPU: the id of the request and its client, its
+ * TLS, the route that answers it and the limit of its body. The method and what the request says of itself
+ * (HttpReceive::message) are already set by the parser of its protocol. It sends nothing.
+ *
+ * @param[in,out] http_receive the receive
+ * @return what rejects the request, #HTTP_RECEIVE_VERDICT_NONE when it goes on
+ * @since 2.1b-31
+ */
+CERVER_HIDDEN HttpReceiveVerdict http_receive_head_select (HttpReceive *http_receive);
+
+/**
+ * @internal
+ * @brief Adds bytes to the body of the request and rejects it with 413 when it exceeds its limit.
+ *
+ * @param[in,out] http_receive the receive
+ * @param[in] length the bytes
+ * @return 0 while it is below the limit, 1 when it was rejected
  */
 CERVER_HIDDEN int http_receive_check_body_size (
 	HttpReceive *http_receive, const size_t length
+);
+
+/**
+ * @internal
+ * @brief The callback of the parser for the pieces of the headers that are not kept, only counted for the limit of
+ * the headers.
+ *
+ * @param[in] parser the parser, its data is the receive
+ * @param[in] at the piece
+ * @param[in] length the bytes of the piece
+ * @return 0, or #HTTP_RECEIVE_PARSER_STOP when the headers exceed their limit
+ */
+CERVER_HIDDEN int http_receive_handle_discarded (
+	llhttp_t *parser, const char *at, size_t length
+);
+
+/**
+ * @internal
+ * @brief The callback of the parser for a piece of the url.
+ *
+ * @param[in] parser the parser, its data is the receive
+ * @param[in] at the piece
+ * @param[in] length the bytes of the piece
+ * @return 0, or #HTTP_RECEIVE_PARSER_STOP to stop the parser
+ */
+CERVER_HIDDEN int http_receive_handle_url (
+	llhttp_t *parser, const char *at, size_t length
+);
+
+/**
+ * @internal
+ * @brief The callback of the parser when the url is complete.
+ *
+ * @param[in] parser the parser, its data is the receive
+ * @return 0, or #HTTP_RECEIVE_PARSER_STOP to stop the parser
+ */
+CERVER_HIDDEN int http_receive_handle_url_complete (llhttp_t *parser);
+
+/**
+ * @internal
+ * @brief The callback of the parser for a piece of the protocol of the request line.
+ *
+ * @param[in] parser the parser, its data is the receive
+ * @param[in] at the piece
+ * @param[in] length the bytes of the piece
+ * @return 0, or #HTTP_RECEIVE_PARSER_STOP to stop the parser
+ */
+CERVER_HIDDEN int http_receive_handle_protocol (
+	llhttp_t *parser, const char *at, size_t length
+);
+
+/**
+ * @internal
+ * @brief The callback of the parser when the protocol of the request line is complete.
+ *
+ * @param[in] parser the parser, its data is the receive
+ * @return 0, or #HTTP_RECEIVE_PARSER_STOP to stop the parser
+ */
+CERVER_HIDDEN int http_receive_handle_protocol_complete (llhttp_t *parser);
+
+/**
+ * @internal
+ * @brief The callback of the parser when the version of the request line is complete.
+ *
+ * @param[in] parser the parser, its data is the receive
+ * @return 0, or #HTTP_RECEIVE_PARSER_STOP to stop the parser
+ */
+CERVER_HIDDEN int http_receive_handle_version_complete (llhttp_t *parser);
+
+/**
+ * @internal
+ * @brief Sets what the request of a parser of HTTP/1.x says of itself, when its headers are complete: its
+ * version (never the one of HTTP/2), its length, its transfer encoding, its upgrade and what it asked for its
+ * connection.
+ *
+ * @param[in,out] http_receive the receive
+ * @param[in] parser the parser of the request
+ */
+CERVER_HIDDEN void http_receive_message_set (HttpReceive *http_receive, const llhttp_t *parser);
+
+/**
+ * @internal
+ * @brief The callback of the parser for a piece of the name of a header.
+ *
+ * @param[in] parser the parser, its data is the receive
+ * @param[in] at the piece
+ * @param[in] length the bytes of the piece
+ * @return 0, or #HTTP_RECEIVE_PARSER_STOP to stop the parser
+ */
+CERVER_HIDDEN int http_receive_handle_header_field (
+	llhttp_t *parser, const char *at, size_t length
+);
+
+/**
+ * @internal
+ * @brief The callback of the parser for a piece of the value of a header.
+ *
+ * @param[in] parser the parser, its data is the receive
+ * @param[in] at the piece
+ * @param[in] length the bytes of the piece
+ * @return 0, or #HTTP_RECEIVE_PARSER_STOP to stop the parser
+ */
+CERVER_HIDDEN int http_receive_handle_header_value (
+	llhttp_t *parser, const char *at, size_t length
+);
+
+/**
+ * @internal
+ * @brief The callback of the parser when the value of a header is complete.
+ *
+ * @param[in] parser the parser, its data is the receive
+ * @return 0, or #HTTP_RECEIVE_PARSER_STOP to stop the parser
+ */
+CERVER_HIDDEN int http_receive_handle_header_value_complete (llhttp_t *parser);
+
+/**
+ * @internal
+ * @brief The callback of the parser for a piece of a body that is not multipart.
+ *
+ * @param[in] parser the parser, its data is the receive
+ * @param[in] at the piece
+ * @param[in] length the bytes of the piece
+ * @return 0, or #HTTP_RECEIVE_PARSER_STOP to stop the parser
+ */
+CERVER_HIDDEN int http_receive_handle_body (
+	llhttp_t *parser, const char *at, size_t length
 );
 
 /**
@@ -495,35 +1230,46 @@ CERVER_HIDDEN const char *http_multi_part_name_text (const MultiPart *mpart);
 
 /**
  * @internal
- * @brief Returns whether a content type is a multipart form.
+ * @brief Returns whether a content type is the one of a multipart form, compared without case or its parameters.
  *
- * @param[in] content the value of the Content-Type header, it must not be NULL
- * @return true if it starts with `multipart/form-data;`, compared without case
+ * @param[in] content the value of the Content-Type, it must not be NULL
+ * @return true for a multipart form
  */
 CERVER_HIDDEN bool is_multipart (const char *content);
 
 /**
  * @internal
- * @brief Creates the pool of the multi parts that the HTTP cervers share.
+ * @brief Creates the pool of the multi-parts that every HTTP cerver of the process shares, with
+ * #HTTP_CERVER_MULTI_PARTS_POOL_INIT multi-parts.
  *
- * @return 0 on success, 1 on error
+ * @retval 0 the pool is ready
+ * @retval 1 it could not be created
  */
 CERVER_HIDDEN unsigned int http_multi_parts_init_pool (void);
 
 /**
  * @internal
- * @brief Releases the pool of the multi parts.
+ * @brief Releases the pool of the multi-parts.
  */
 CERVER_HIDDEN void http_multi_parts_end_pool (void);
 
 /**
  * @internal
- * @brief Copies the boundary of a multipart Content-Type header.
+ * @brief Gives a multi-part back to its pool.
  *
- * @param[out] boundary where the boundary is copied
- * @param[in] content_type the value of the header
+ * @param[in] multi_part_ptr the multi-part
+ */
+CERVER_HIDDEN void http_multi_parts_return (void *multi_part_ptr);
+
+/**
+ * @internal
+ * @brief Copies the boundary of a multipart Content-Type, with its leading "--".
+ *
+ * @param[out] boundary the buffer of HTTP_MULTI_PART_BOUNDARY_MAX_SIZE bytes; a longer boundary is truncated
+ * @param[in] content_type the value of the Content-Type
  * @param[in] content_type_len its length
- * @return 0 on success, 1 when the header does not have a valid boundary
+ * @retval 0 the boundary was copied
+ * @retval 1 the Content-Type has no boundary
  */
 CERVER_HIDDEN unsigned int http_mpart_get_boundary (
 	char *boundary,
@@ -532,7 +1278,90 @@ CERVER_HIDDEN unsigned int http_mpart_get_boundary (
 
 /**
  * @internal
- * @brief Answers a request with the response of the catch all route.
+ * @brief The callback of the multipart parser when a part begins.
+ *
+ * @param[in] parser the multipart parser, its data is the receive
+ * @return 0 to continue, not 0 to stop the parser
+ */
+CERVER_HIDDEN int http_receive_handle_mpart_part_data_begin (
+	multipart_parser *parser
+);
+
+/**
+ * @internal
+ * @brief The callback of the multipart parser for a piece of the name of a header of a part.
+ *
+ * @param[in] parser the multipart parser, its data is the receive
+ * @param[in] at the piece
+ * @param[in] length the bytes of the piece
+ * @return 0 to continue, not 0 to stop the parser
+ */
+CERVER_HIDDEN int http_receive_handle_mpart_header_field (
+	multipart_parser *parser, const char *at, size_t length
+);
+
+/**
+ * @internal
+ * @brief The callback of the multipart parser for a piece of the value of a header of a part.
+ *
+ * @param[in] parser the multipart parser, its data is the receive
+ * @param[in] at the piece
+ * @param[in] length the bytes of the piece
+ * @return 0 to continue, not 0 to stop the parser
+ */
+CERVER_HIDDEN int http_receive_handle_mpart_header_value (
+	multipart_parser *parser, const char *at, size_t length
+);
+
+/**
+ * @internal
+ * @brief The callback of the multipart parser when the headers of a part are complete: a file part opens its file.
+ *
+ * @param[in] parser the multipart parser, its data is the receive
+ * @return 0 to continue, not 0 to stop the parser
+ */
+CERVER_HIDDEN int http_receive_handle_mpart_headers_completed (
+	multipart_parser *parser
+);
+
+/**
+ * @internal
+ * @brief The callback of the multipart parser for a piece of the data of a part.
+ *
+ * @param[in] parser the multipart parser, its data is the receive
+ * @param[in] at the piece
+ * @param[in] length the bytes of the piece
+ * @return 0 to continue, not 0 to stop the parser
+ */
+CERVER_HIDDEN int http_receive_handle_mpart_data (
+	multipart_parser *parser, const char *at, size_t length
+);
+
+/**
+ * @internal
+ * @brief The callback of the multipart parser when the data of a part ends.
+ *
+ * @param[in] parser the multipart parser, its data is the receive
+ * @return 0 to continue, not 0 to stop the parser
+ */
+CERVER_HIDDEN int http_receive_handle_mpart_data_end (multipart_parser *parser);
+
+/**
+ * @internal
+ * @brief The callback of the parser for a piece of a multipart body, that goes to the multipart parser.
+ *
+ * @param[in] parser the parser, its data is the receive
+ * @param[in] at the piece
+ * @param[in] length the bytes of the piece
+ * @return 0, or #HTTP_RECEIVE_PARSER_STOP to stop the parser
+ */
+CERVER_HIDDEN int http_receive_handle_mpart_body (
+	llhttp_t *parser, const char *at, size_t length
+);
+
+/**
+ * @internal
+ * @brief The default catch all handler.
  *
  * @param[in] http_receive the receive
  * @param[in] request the request
@@ -543,7 +1372,7 @@ CERVER_HIDDEN void http_receive_handle_default_route (
 
 /**
  * @internal
- * @brief Answers a request whose route was not found with a 404.
+ * @brief The default not found handler, that answers with 404.
  *
  * @param[in] http_receive the receive
  * @param[in] request the request
@@ -554,25 +1383,24 @@ CERVER_HIDDEN void http_receive_handle_not_found_route (
 
 /**
  * @internal
- * @brief Creates the multipart parser of a request with the boundary of its Content-Type, the list of its parts,
- * and the directory of its uploads.
+ * @brief Prepares the multipart parser of a request and the directory of its uploads.
  *
  * @param[in,out] http_receive the receive
- * @param[in] boundary the boundary
- * @return 0 on success, 1 on error
+ * @param[in] boundary the boundary of the body
+ * @retval 0 the parser is ready
+ * @retval 1 the parser, the list of the parts or the directory could not be created
  */
 CERVER_HIDDEN int http_receive_init_mpart_parser (
-	HttpReceive *http_receive,
-	const char *boundary
+	HttpReceive *http_receive, const char *boundary
 );
 
 /**
  * @internal
- * @brief Gives the bytes of a recv () to the parser of the receive.
+ * @brief Handles a buffer that the connection received: it parses it and answers the requests that it completes.
  *
  * @param[in,out] http_receive the receive
  * @param[in] rc the bytes that were received
- * @param[in] packet_buffer the buffer with the bytes
+ * @param[in] packet_buffer the buffer
  */
 CERVER_HIDDEN void http_receive_handle (
 	HttpReceive *http_receive,
@@ -581,169 +1409,287 @@ CERVER_HIDDEN void http_receive_handle (
 
 /**
  * @internal
- * @brief The `on_url` callback of the parser of a request: a piece of the url, closed in on_headers_complete.
+ * @brief Gives a buffer to the parser of the receive, without closing its connection: what
+ * http_receive_handle () does before it handles the result of the parser.
  *
- * @param[in] parser the parser, its data is the receive
- * @param[in] at the piece
- * @param[in] length its length
- * @return 0 to go on, other value to stop the parser
+ * The request of an event loop (HttpReceive::connection) is not handled by the parser: it stops with
+ * HPE_PAUSED and HttpReceive::pause tells why.
+ *
+ * @param[in,out] http_receive the receive
+ * @param[in] buffer the bytes, a valid pointer also when length is 0
+ * @param[in] length the bytes of the buffer
+ * @param[out] n_parsed the bytes of the buffer that the parser consumed
+ * @return the result of the parser: HPE_OK when it needs more bytes, HPE_PAUSED after a pause, or its error
  */
-CERVER_HIDDEN int http_receive_handle_url (
-	http_parser *parser, const char *at, size_t length
+CERVER_HIDDEN llhttp_errno_t http_receive_execute (
+	HttpReceive *http_receive,
+	const char *buffer, const size_t length, size_t *n_parsed
 );
 
 /**
  * @internal
- * @brief The `on_header_field` callback: a piece of the field of a header, a new field closes the previous header.
+ * @brief Lets the parser of a receive continue after a pause in its headers (#HTTP_RECEIVE_PAUSE_HEADERS), the
+ * next http_receive_execute () gives it the bytes of the body.
  *
- * @param[in] parser the parser, its data is the receive
- * @param[in] at the piece
- * @param[in] length its length
- * @return 0 to go on, other value to stop the parser
+ * @param[in,out] http_receive the receive
  */
-CERVER_HIDDEN int http_receive_handle_header_field (
-	http_parser *parser, const char *at, size_t length
+CERVER_HIDDEN void http_receive_resume (HttpReceive *http_receive);
+
+/**
+ * @internal
+ * @brief Answers with 400 a request that the parser could not parse, unless it was answered or its client is gone.
+ *
+ * @param[in,out] http_receive the receive
+ * @param[in] parser_errno the error of the parser
+ * @param[in] n_parsed the bytes that the parser consumed
+ * @param[in] received the bytes that it was given
+ */
+CERVER_HIDDEN void http_receive_parser_failed (
+	HttpReceive *http_receive, const llhttp_errno_t parser_errno,
+	const size_t n_parsed, const ssize_t received
 );
 
 /**
  * @internal
- * @brief The `on_header_value` callback: a piece of the value of a header.
+ * @brief Counts a request that did not arrive in time and answers it with 408, without closing its connection;
+ * when the client did not send anything only the status of the receive changes.
  *
- * @param[in] parser the parser, its data is the receive
- * @param[in] at the piece
- * @param[in] length its length
- * @return 0 to go on, other value to stop the parser
+ * @param[in,out] http_receive the receive
+ * @param[in] received the client sent bytes of the request
  */
-CERVER_HIDDEN int http_receive_handle_header_value (
-	http_parser *parser, const char *at, size_t length
+CERVER_HIDDEN void http_receive_timed_out (
+	HttpReceive *http_receive, const bool received
 );
 
 /**
  * @internal
- * @brief The `on_body` callback of a request that is not a multipart form.
+ * @brief Runs the second part of the complete headers: the authentication of the endpoint or of the static path,
+ * the validation of an upgrade, the directory of the uploads and "100 Continue".
  *
- * @param[in] parser the parser, its data is the receive
- * @param[in] at the piece of the body
- * @param[in] length its length
- * @return 0 to go on, other value to stop the parser
+ * It runs inside the parser, or in a thread of the pool for the request of an event loop that set
+ * HttpReceive::authorize_pending.
+ *
+ * @param[in,out] http_receive the receive
+ * @return 0 on success, #HTTP_RECEIVE_PARSER_STOP when the request was rejected (it was answered) or its client
+ * is gone, or when the authentication of an endpoint left a remote request to wait in the loop
+ * (http_remote_is_waiting ())
  */
-CERVER_HIDDEN int http_receive_handle_body (
-	http_parser *parser, const char *at, size_t length
+CERVER_HIDDEN int http_receive_headers_authorize (HttpReceive *http_receive);
+
+/**
+ * @internal
+ * @brief Whether a request is authenticated before its body arrives: its endpoint needs a client certificate, or an
+ * authentication that does not use the body.
+ *
+ * @param[in] http_receive the receive, after http_receive_head_select ()
+ * @return true when http_receive_headers_authorize () can reject the request without its body
+ * @since 2.1b-41
+ */
+CERVER_HIDDEN bool http_receive_authorizes_first (const HttpReceive *http_receive);
+
+/**
+ * @internal
+ * @brief The thread starts a part of the request, whose ids go in the lines that it logs in JSON.
+ *
+ * It ends with cerver_log_context_leave (), in the same thread.
+ *
+ * @param[in] http_receive the receive
+ */
+CERVER_HIDDEN void http_receive_log_enter (const HttpReceive *http_receive);
+
+/**
+ * @internal
+ * @brief What the second part of the complete headers of an endpoint runs after its authentication: the validation
+ * of an upgrade, the directory of the uploads and "100 Continue"; the remote authentication continues there.
+ *
+ * @param[in,out] http_receive the receive, of a request of an endpoint that was authenticated
+ * @return 0 on success, #HTTP_RECEIVE_PARSER_STOP when the request was rejected (it was answered) or its client
+ * is gone
+ * @since 2.1b-24
+ */
+CERVER_HIDDEN int http_receive_headers_authorized (HttpReceive *http_receive);
+
+/**
+ * @internal
+ * @brief Answers a request whose remote authentication did not accept it, like a custom authentication that fails.
+ *
+ * @param[in,out] http_receive the receive
+ * @return #HTTP_RECEIVE_PARSER_STOP
+ * @since 2.1b-24
+ */
+CERVER_HIDDEN int http_receive_remote_rejected (HttpReceive *http_receive);
+
+/**
+ * @internal
+ * @brief Handles a complete request: it serves its file, runs its endpoint or the handler of the requests that
+ * no endpoint handles, and answers with 500 the one that was not answered.
+ *
+ * A request with HttpReceive::authorize_pending is authorized first, a rejected one is not handled.
+ *
+ * @param[in,out] http_receive the receive
+ */
+CERVER_HIDDEN void http_receive_dispatch (HttpReceive *http_receive);
+
+/**
+ * @internal
+ * @brief Sets the body of an authorized request to be read by pieces by its handler, when its endpoint asked for it
+ * and a body follows: its parser stays before the body, and the request is handled with
+ * http_receive_dispatch_streamed ().
+ *
+ * @param[in,out] http_receive the receive
+ * @return true when the handler reads the body by pieces
+ * @since 2.1b-34
+ */
+CERVER_HIDDEN bool http_receive_body_stream (HttpReceive *http_receive);
+
+/**
+ * @internal
+ * @brief Handles a request whose handler reads its body by pieces, from the buffer of its HttpReceive::source.
+ *
+ * @param[in,out] http_receive the receive
+ * @param[in] length the bytes that the buffer has
+ * @param[in] position where the ones that were not parsed start
+ * @since 2.1b-34
+ */
+CERVER_HIDDEN void http_receive_dispatch_streamed (
+	HttpReceive *http_receive, const size_t length, const size_t position
 );
 
 /**
  * @internal
- * @brief The `on_part_data_begin` callback of the multipart parser: a new part starts.
+ * @brief Returns whether cerver answers the complete request by itself with a short response (a redirect, an
+ * OPTIONS, a 405 or the default routes of a request without an endpoint), so an event loop can answer it
+ * without the pool.
  *
- * @param[in] parser the multipart parser, its data is the receive
- * @return 0 to go on, other value to stop the parser
+ * @param[in] http_receive the receive
+ * @return true when no method of the application nor a file is needed to answer it
  */
-CERVER_HIDDEN int http_receive_handle_mpart_part_data_begin (
-	multipart_parser *parser
+CERVER_HIDDEN bool http_receive_dispatch_is_inline (const HttpReceive *http_receive);
+
+/**
+ * @internal
+ * @brief Returns whether the request was received completely and it was not rejected: its handler answers it, or
+ * cerver when no route matched it.
+ *
+ * A response that is sent to a request that was not handled says that its connection is closed, whatever
+ * HttpReceive::keep_alive has.
+ *
+ * @param[in] http_receive the receive
+ * @return true with HTTP_RECEIVE_STATUS_COMPLETED or HTTP_RECEIVE_STATUS_UNHANDLED
+ */
+CERVER_HIDDEN bool http_receive_was_handled (const HttpReceive *http_receive);
+
+/**
+ * @internal
+ * @brief Returns whether the connection of a request that was answered is kept for the next request of its
+ * client, and updates HttpReceive::keep_alive with it.
+ *
+ * The cerver decided it when the request was completed; a request that was not answered, a response whose end
+ * the client can not find or that could not be sent, an upgrade, a client that left or a cerver that stops
+ * close the connection anyway.
+ *
+ * @param[in,out] http_receive the receive, after its request was handled
+ * @return true when the owner of the connection starts its next request with http_receive_reset ()
+ */
+CERVER_HIDDEN bool http_receive_keeps_connection (HttpReceive *http_receive);
+
+/**
+ * @internal
+ * @brief Starts the clock and the deadlines of a request again, when the first bytes of the next request of a
+ * connection that was kept arrive: the time that the connection waited idle is not the one of the request.
+ *
+ * @param[in,out] http_receive the receive, after http_receive_reset ()
+ */
+CERVER_HIDDEN void http_receive_request_arrived (HttpReceive *http_receive);
+
+/**
+ * @internal
+ * @brief Returns whether the connection of a receive is between two requests: it handled one and nothing of
+ * the next one has arrived. A connection that ends there has no request to log or to count.
+ *
+ * @param[in] http_receive the receive
+ * @return true for a connection that was kept and waits for its next request
+ */
+CERVER_HIDDEN bool http_receive_is_between_requests (const HttpReceive *http_receive);
+
+/**
+ * @internal
+ * @brief The milliseconds of HTTP_RECEIVE_DRAIN_TIMEOUT when the drain of the cerver expired: the wait has to end before
+ * its grace does.
+ */
+#define HTTP_RECEIVE_DRAIN_EXPIRED_MILLISECONDS		(1 << 8)
+
+/** @internal @brief The milliseconds between the looks for that drain of a thread that waits for a client to close. */
+#define HTTP_RECEIVE_DRAIN_LOOK						(1 << 6)
+
+/**
+ * @internal
+ * @brief Returns the most milliseconds that a connection that ends waits for its client to close it.
+ *
+ * @param[in] cerver the cerver, it must not be NULL
+ */
+CERVER_HIDDEN u32 http_receive_drain_timeout (const Cerver *cerver);
+
+/**
+ * @internal
+ * @brief Ends a connection that is not kept alive: it shuts down its writes, reads what the client still sends and
+ * ends the connection.
+ *
+ * @param[in,out] http_receive the receive
+ * @param[in] rejected the request was rejected, so the rest of it is read with a short timeout
+ */
+CERVER_HIDDEN void http_receive_close (
+	HttpReceive *http_receive, const bool rejected
 );
 
 /**
  * @internal
- * @brief The `on_header_field` callback of the multipart parser.
+ * @brief Returns whether an endpoint takes WebSocket connections: its modifier is the one of WebSockets and it has
+ * its handlers.
  *
- * @param[in] parser the multipart parser, its data is the receive
- * @param[in] at the piece of the field
- * @param[in] length its length
- * @return 0 to go on, other value to stop the parser
+ * @param[in] endpoint the endpoint, it must not be NULL
+ * @return true for a WebSocket endpoint
  */
-CERVER_HIDDEN int http_receive_handle_mpart_header_field (
-	multipart_parser *parser, const char *at, size_t length
+CERVER_HIDDEN bool http_endpoint_is_web_socket (const HttpEndpoint *endpoint);
+
+/**
+ * @internal
+ * @brief Releases the WebSocket handshake of a request, and its reservation in the registry if it had one.
+ *
+ * @param[in,out] http_receive the receive
+ */
+CERVER_HIDDEN void http_receive_web_socket_release (HttpReceive *http_receive);
+
+/**
+ * @internal
+ * @brief Checks the headers of a request to a WebSocket endpoint and keeps its handshake.
+ *
+ * @param[in,out] http_receive the receive, with what its request says of itself already set
+ * @return 0 to continue, not 0 when the request was rejected
+ */
+CERVER_HIDDEN int http_receive_handle_headers_web_socket (HttpReceive *http_receive);
+
+/**
+ * @internal
+ * @brief Keeps the bytes that arrived after the request of an upgrade, for its WebSocket.
+ *
+ * @param[in,out] http_receive the receive
+ * @param[in] unparsed the bytes after the request
+ */
+CERVER_HIDDEN void http_receive_web_socket_pending (
+	HttpReceive *http_receive, const char *unparsed
 );
 
 /**
  * @internal
- * @brief The `on_header_value` callback of the multipart parser.
+ * @brief Upgrades the connection of a request to a WebSocket of its endpoint.
  *
- * @param[in] parser the multipart parser, its data is the receive
- * @param[in] at the piece of the value
- * @param[in] length its length
- * @return 0 to go on, other value to stop the parser
+ * @param[in,out] http_receive the receive
+ * @param[in,out] request the request
+ * @param[in] endpoint the WebSocket endpoint
  */
-CERVER_HIDDEN int http_receive_handle_mpart_header_value (
-	multipart_parser *parser, const char *at, size_t length
-);
-
-/**
- * @internal
- * @brief The `on_headers_complete` callback of the multipart parser: the headers of a part ended.
- *
- * @param[in] parser the multipart parser, its data is the receive
- * @return 0 to go on, other value to stop the parser
- */
-CERVER_HIDDEN int http_receive_handle_mpart_headers_completed (multipart_parser *parser);
-
-/**
- * @internal
- * @brief The `on_part_data` callback of the multipart parser: a piece of the data of a part.
- *
- * @param[in] parser the multipart parser, its data is the receive
- * @param[in] at the piece
- * @param[in] length its length
- * @return 0 to go on, other value to stop the parser
- */
-CERVER_HIDDEN int http_receive_handle_mpart_data (
-	multipart_parser *parser, const char *at, size_t length
-);
-
-/**
- * @internal
- * @brief The `on_part_data_end` callback of the multipart parser: a part ended.
- *
- * @param[in] parser the multipart parser, its data is the receive
- * @return 0 to go on, other value to stop the parser
- */
-CERVER_HIDDEN int http_receive_handle_mpart_data_end (multipart_parser *parser);
-
-/**
- * @internal
- * @brief The `on_body` callback of a multipart form: it gives the body to the multipart parser.
- *
- * @param[in] parser the parser of the request, its data is the receive
- * @param[in] at the piece of the body
- * @param[in] length its length
- * @return 0 to go on, other value to stop the parser
- */
-CERVER_HIDDEN int http_receive_handle_mpart_body (
-	http_parser *parser, const char *at, size_t length
-);
-
-/**
- * @internal
- * @brief Resets a multi part and returns it to the pool, the destroy of the list of the parts of a request.
- *
- * @param[in] multi_part_ptr the multi part, it can be NULL
- */
-CERVER_HIDDEN void http_multi_parts_return (void *multi_part_ptr);
-
-/**
- * @internal
- * @brief Compiles the header of a response with the default headers of an HttpCerver, the one of its request.
- *
- * http_response_compile_header () compiles it without them: the cerver that sends it adds its own ones.
- *
- * @param[in,out] response the response, it must not be NULL
- * @param[in] http_cerver the cerver of the request; NULL for none of the default headers
- */
-CERVER_HIDDEN void http_response_compile_header_with_cerver (
-	HttpResponse *response, const HttpCerver *http_cerver
-);
-
-/**
- * @internal
- * @brief Works like http_response_compile (), with the default headers of an HttpCerver, the one of its request.
- *
- * @param[in,out] response the response, it can be NULL
- * @param[in] http_cerver the cerver of the request; NULL for none of the default headers
- * @retval 0 the response was compiled
- * @retval 1 a NULL response or its buffer could not be allocated
- */
-CERVER_HIDDEN u8 http_response_compile_with_cerver (
-	HttpResponse *response, const HttpCerver *http_cerver
+CERVER_HIDDEN void http_receive_web_socket_upgrade (
+	HttpReceive *http_receive, HttpRequest *request, const HttpEndpoint *endpoint
 );
 
 /**

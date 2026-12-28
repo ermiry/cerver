@@ -3,4 +3,8 @@
 
 extern void crypto_tests_random (void);
 
+extern void crypto_tests_hash (void);
+
+extern void crypto_tests_memory (void);
+
 #endif

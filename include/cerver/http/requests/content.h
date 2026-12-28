@@ -182,7 +182,8 @@ CERVER_PUBLIC const char *http_content_type_mime_with_extension (
  * @brief Returns whether a content type is "application/json", compared without case and without its parameters.
  *
  * @param[in] description the value of a Content-Type
- * @return true for json, also with parameters, like "application/json; charset=utf-8"; false for any other value or NULL
+ * @return true for json, also with parameters, like "application/json; charset=utf-8";
+ * false for any other value or NULL
  */
 CERVER_PUBLIC bool http_content_type_is_json (
 	const char *description

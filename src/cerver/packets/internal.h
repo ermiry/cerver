@@ -8,8 +8,6 @@
 #ifndef _CERVER_PACKETS_INTERNAL_H_
 #define _CERVER_PACKETS_INTERNAL_H_
 
-#include <stddef.h>
-
 #include <stdbool.h>
 #include <stddef.h>
 #include <time.h>

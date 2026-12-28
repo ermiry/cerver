@@ -153,7 +153,7 @@ typedef struct CerverUdp {
 	/**
 	 * @brief A client was dropped, and the receive loop has to remove its peers; set and read with __atomic.
 	 *
-	 * @since 2.0.1
+	 * @since 2.1b-39
 	 */
 	bool drops;
 
