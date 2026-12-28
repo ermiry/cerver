@@ -17,6 +17,9 @@
 #define CRYPTO_KEY_MAC_INNER_PAD			0x36
 #define CRYPTO_KEY_MAC_OUTER_PAD			0x5c
 
+// the zeros that are hashed over what the hashes of a secret left: two blocks
+#define CRYPTO_KEY_MAC_SCRUB_SIZE			(2 * CERVER_CRYPTO_SHA_BLOCK_SIZE)
+
 #pragma region strings
 
 const char *cerver_crypto_key_type_to_string (const CerverCryptoKeyType type) {
@@ -129,6 +132,25 @@ static bool crypto_key_mac_hash (
 
 }
 
+// The rounds of a hash without the instructions of the processor leave the words of their last block in the
+// stack, and here that block is the secret. The same calls with zeros write over them as far as they use the
+// same stack, which nothing guarantees: once in each key, so the hashes of the requests do not pay for it
+static void crypto_key_mac_scrub (const bool digested) {
+
+	const u8 zeros[CRYPTO_KEY_MAC_SCRUB_SIZE] = { 0 };
+
+	CerverCryptoSha256 sha;
+	(void) crypto_key_mac_hash (&sha, zeros, 0);
+	cerver_crypto_cleanse (&sha, sizeof (CerverCryptoSha256));
+
+	// the digest of a long secret hashed its blocks from other calls
+	if (digested) {
+		u8 digest[CERVER_CRYPTO_SHA256_SIZE] = { 0 };
+		(void) cerver_crypto_sha256 (zeros, sizeof (zeros), digest);
+	}
+
+}
+
 // the two hashes of an HMAC with SHA-256 after the block of the secret (RFC 2104 section 2):
 // a signature and a verification of the key continue a copy of them, and the secret is hashed only here
 static void crypto_key_mac_prepare (CerverCryptoKey *key) {
@@ -158,6 +180,8 @@ static void crypto_key_mac_prepare (CerverCryptoKey *key) {
 	key->mac_ready = ready;
 
 	cerver_crypto_cleanse (block, sizeof (block));
+
+	crypto_key_mac_scrub (key->secret_size > CERVER_CRYPTO_SHA_BLOCK_SIZE);
 
 }
 
