@@ -3,6 +3,21 @@
 The changes of each version that can break code, binaries or peers built with the version before it, the newest first.
 Unlike `CHANGELOG.md`, which only has the current version, every entry stays here.
 
+## 2.2b-1 (from 2.1)
+
+An application does not need to be built again: no function of the API changes, and no struct changes its size.
+
+- **In HTTP/1.1, a response that cerver compresses keeps its connection.** Before, every body that cerver compressed
+  was sent with `Connection: close`, also in a connection that was kept. A client that opened a connection for each
+  compressed response now reuses it: one that reads until the connection ends has to use the `Content-Length`.
+- **A body with the `Transfer-Encoding` of its handler is not compressed anymore:** it is sent as its handler wrote it,
+  and in HTTP/1.1 its connection is closed after it, as before.
+- **In HTTP/1.1, a response that an authentication handler sends ends its connection, also when the handler accepts the
+  request,** and it says it with `Connection: close`. Before, the connection of a rejection was closed without saying
+  it, and the one of a handler that answered and accepted was kept. In HTTP/2 the connection goes on, as before. A
+  request with a body that the handler accepts is the exception, until the 2.2b-2: its response says it, and the
+  connection can stay open.
+
 ## 2.1 (from 2.0.11)
 
 The 2.1 is the 2.0 with an event loop, real keep alive, named pools, WebSocket, TLS, HTTP/2, a client of HTTP requests
