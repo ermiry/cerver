@@ -16,6 +16,8 @@ int main (void) {
 
 	compression_tests_gzip ();
 
+	compression_tests_zstd ();
+
 	(void) printf ("\nDone with COMPRESSION tests!\n\n");
 
 	return 0;
