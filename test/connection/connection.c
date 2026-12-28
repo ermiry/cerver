@@ -4,12 +4,14 @@
 #include <string.h>
 
 #include <pthread.h>
+#include <sched.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
 #include <cerver/client/client.h>
 #include <cerver/connection/connection.h>
 #include <cerver/connection/end.h>
+#include <cerver/connection/lifecycle.h>
 #include <cerver/connection/send.h>
 #include <cerver/packets/packets.h>
 
@@ -236,6 +238,11 @@ static void test_connection_end_concurrent (void) {
 #define CONNECTION_TEST_QUEUE_THREADS			4
 #define CONNECTION_TEST_QUEUE_ROUNDS			256
 
+#define CONNECTION_TEST_START_ROUNDS			4096
+#define CONNECTION_TEST_START_DELAYS			64
+#define CONNECTION_TEST_START_DELAY				32
+#define CONNECTION_TEST_START_LOOKS				(1 << 12)
+
 typedef struct ConnectionTestQueue {
 
 	Connection *connection;
@@ -290,6 +297,78 @@ static void test_connection_send_queue_concurrent (void) {
 
 }
 
+typedef struct ConnectionTestStart {
+
+	Connection *connection;
+
+	// both threads spin until the other one is here, and the start waits a different time in each round
+	unsigned int ready;
+	unsigned int delay;
+
+} ConnectionTestStart;
+
+static void test_connection_start_meet (ConnectionTestStart *start) {
+
+	(void) __atomic_add_fetch (&start->ready, 1, __ATOMIC_RELAXED);
+	unsigned int looks = 0;
+	while (__atomic_load_n (&start->ready, __ATOMIC_RELAXED) < CONNECTION_TEST_END_THREADS) {
+		// valgrind runs one thread at a time
+		looks += 1;
+		if (!(looks % CONNECTION_TEST_START_LOOKS)) (void) sched_yield ();
+	}
+
+}
+
+static void *test_connection_start_thread (void *start_ptr) {
+
+	ConnectionTestStart *start = (ConnectionTestStart *) start_ptr;
+
+	test_connection_start_meet (start);
+	for (volatile unsigned int i = 0; i < start->delay; i = i + 1);
+	(void) connection_start (start->connection);
+
+	return NULL;
+
+}
+
+static void *test_connection_start_queue_thread (void *start_ptr) {
+
+	ConnectionTestStart *start = (ConnectionTestStart *) start_ptr;
+
+	test_connection_start_meet (start);
+	connection_set_send_queue (start->connection, 0);
+
+	return NULL;
+
+}
+
+// a connection starts while a handler sets its send queue: its thread only starts with the queue
+static void test_connection_send_queue_start (void) {
+
+	for (unsigned int round = 0; round < CONNECTION_TEST_START_ROUNDS; round++) {
+		Connection *connection = test_connection_create ();
+
+		int fds[2] = { -1, -1 };
+		test_check_int_eq (socketpair (AF_UNIX, SOCK_STREAM, 0, fds), 0, NULL);
+		connection->socket->sock_fd = fds[0];
+		connection_set_state (connection, CONNECTION_STATE_READY);
+		connection->active = true;
+
+		ConnectionTestStart start = {
+			connection, 0, (round % CONNECTION_TEST_START_DELAYS) * CONNECTION_TEST_START_DELAY
+		};
+		pthread_t threads[CONNECTION_TEST_END_THREADS];
+		test_check_int_eq (pthread_create (&threads[0], NULL, test_connection_start_queue_thread, &start), 0, NULL);
+		test_check_int_eq (pthread_create (&threads[1], NULL, test_connection_start_thread, &start), 0, NULL);
+		for (unsigned int i = 0; i < CONNECTION_TEST_END_THREADS; i++) (void) pthread_join (threads[i], NULL);
+
+		connection_end (connection);
+		(void) close (fds[1]);
+		connection_delete (connection);
+	}
+
+}
+
 // a new connection does not have a socket until it is initialized
 static void test_connection_without_socket (void) {
 
@@ -332,6 +411,8 @@ int main (void) {
 	test_connection_end_concurrent ();
 
 	test_connection_send_queue_concurrent ();
+
+	test_connection_send_queue_start ();
 
 	test_connection_without_socket ();
 
