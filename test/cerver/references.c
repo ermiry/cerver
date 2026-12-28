@@ -1139,6 +1139,85 @@ static void test_references_admin_self (void) { queue_admin_self (false); }
 
 static void test_references_admin_self_direct (void) { queue_admin_self (true); }
 
+typedef enum QueueSelf {
+
+	QUEUE_SELF_APP = 0,
+	QUEUE_SELF_MULTIPLE,
+	QUEUE_SELF_REQUEST,
+	QUEUE_SELF_DIRECT,
+
+	QUEUE_SELF_KINDS
+
+} QueueSelf;
+
+// their memory is not released
+static Cerver *queue_self_kept[QUEUE_SELF_KINDS] = { NULL, NULL, NULL, NULL };
+
+static void queue_self_set (Cerver *cerver, const QueueSelf kind) {
+
+	Handler *handler = (kind == QUEUE_SELF_MULTIPLE) ?
+		handler_create_with_id (0, queue_admin_self_handler) :
+		handler_create ((kind == QUEUE_SELF_DIRECT) ? queue_admin_self_direct_handler : queue_admin_self_handler);
+	test_check_ptr (handler);
+	handler_set_direct_handle (handler, kind == QUEUE_SELF_DIRECT);
+
+	switch (kind) {
+		case QUEUE_SELF_MULTIPLE: {
+			test_check_int_eq (cerver_set_multiple_handlers (cerver, 1), 0, NULL);
+			test_check_unsigned_eq (cerver_handlers_add (cerver, handler), 0, NULL);
+		} break;
+
+		case QUEUE_SELF_REQUEST:
+			test_check_unsigned_eq (
+				cerver_set_request_handler (cerver, PACKET_TYPE_APP, QUEUE_REQUEST_USE, handler), 0, NULL
+			);
+			break;
+
+		default: cerver_set_app_handlers (cerver, handler, NULL); break;
+	}
+
+}
+
+// a handler of the application that tears down its cerver uses it when its method returns
+static void queue_self (const QueueSelf kind) {
+
+	// the direct one runs in the thread of cerver_start (), that returns after it
+	const bool direct = (kind == QUEUE_SELF_DIRECT);
+
+	QueueCerver queue;
+	queue_cerver_create (
+		&queue, CERVER_TYPE_CUSTOM, direct ? CERVER_HANDLER_TYPE_POLL : CERVER_HANDLER_TYPE_THREADS, false
+	);
+	queue_self_set (queue.cerver, kind);
+	queue_self_kept[kind] = queue.cerver;
+	queue_cerver_run (&queue);
+
+	const int client = queue_login (&queue, 1);
+	queue_send (client, QUEUE_REQUEST_USE);
+	queue_expect (&queue_entered, 1, NULL);
+
+	if (!direct) queue_cerver_shutdown (&queue);
+	test_counter_add (&queue_gate);
+	test_check_unsigned_eq (
+		test_wait_counter (&queue_handled, 1, QUEUE_STOP_LIMIT_SECONDS * test_time_scale ()), 1,
+		"cerver_teardown () did not return"
+	);
+	if (direct) queue_thread_join (queue.thread, "cerver_start () did not return");
+
+	test_check (!queue.cerver->drained, "the cerver was released with the handler that stopped it");
+
+	(void) close (client);
+
+}
+
+static void test_references_self_app (void) { queue_self (QUEUE_SELF_APP); }
+
+static void test_references_self_multiple (void) { queue_self (QUEUE_SELF_MULTIPLE); }
+
+static void test_references_self_request (void) { queue_self (QUEUE_SELF_REQUEST); }
+
+static void test_references_self_direct (void) { queue_self (QUEUE_SELF_DIRECT); }
+
 // fills the socket of the first admin, that does not read
 static void queue_admin_fill (const QueueCerver *queue) {
 
@@ -1678,6 +1757,10 @@ int main (void) {
 	test_run (test_references_admin_wait_client);
 	test_run (test_references_admin_self);
 	test_run (test_references_admin_self_direct);
+	test_run (test_references_self_app);
+	test_run (test_references_self_multiple);
+	test_run (test_references_self_request);
+	test_run (test_references_self_direct);
 	test_run (test_references_admin_broadcast);
 	test_run (test_references_balancer_file);
 	test_run (test_references_balancer_admin);
