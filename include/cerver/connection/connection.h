@@ -206,7 +206,7 @@ struct _Connection {
 
 	/** @brief The state of the connection, read with connection_get_state (). */
 	ConnectionState state;
-	/** @brief Protects #state. */
+	/** @brief Protects #state and the creation of #send_queue. */
 	pthread_mutex_t *state_mutex;
 
 	/** @brief When the connection started. */
@@ -312,7 +312,7 @@ struct _Connection {
 	bool send_thread_running;
 	/** @brief The send thread. */
 	pthread_t send_thread_id;
-	/** @brief The queue of the packets to send. */
+	/** @brief The queue of the packets to send, set with __atomic. */
 	JobQueue *send_queue;
 
 	/** @brief The connection has authenticated to the cerver. */

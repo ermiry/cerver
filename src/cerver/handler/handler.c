@@ -165,6 +165,8 @@ static Handler *handler_new (void) {
 		handler->id = -1;
 		handler->thread_id = 0;
 		handler->joinable = false;
+		handler->ending = false;
+		handler->thread_releases = false;
 
 		handler->data = NULL;
 		handler->data_create = NULL;
@@ -198,9 +200,31 @@ static void handler_queue_clear (Handler *handler) {
 
 }
 
+// the thread of the handler of a client uses it until it ends
+// returns false when it is the current one, that releases the handler and its reference of the client later
+static bool handler_delete_stop (Handler *handler) {
+
+	bool stopped = true;
+
+	if (handler->joinable && (handler->type == HANDLER_TYPE_CLIENT)) {
+		stopped = !pthread_equal (handler->thread_id, pthread_self ());
+		if (stopped) handler_stop (handler);
+
+		else {
+			__atomic_store_n (&handler->ending, true, __ATOMIC_SEQ_CST);
+
+			handler->thread_releases = true;
+			(void) client_reference (handler->client);
+		}
+	}
+
+	return stopped;
+
+}
+
 void handler_delete (void *handler_ptr) {
 
-	if (handler_ptr) {
+	if (handler_ptr && handler_delete_stop ((Handler *) handler_ptr)) {
 		Handler *handler = (Handler *) handler_ptr;
 
 		// a handler that was never stopped does not keep its thread resources,
@@ -327,9 +351,12 @@ static bool handler_cerver_stopped (const void *handler_ptr) {
 
 }
 
+// a client without connections can connect again, its handlers wait for it until its teardown
 static bool handler_client_stopped (const void *handler_ptr) {
 
-	return !client_is_running (((const Handler *) handler_ptr)->client);
+	const Handler *handler = (const Handler *) handler_ptr;
+
+	return __atomic_load_n (&handler->ending, __ATOMIC_SEQ_CST) || client_teardown_is_requested (handler->client);
 
 }
 
@@ -466,11 +493,11 @@ static void handler_do_while_cerver (Handler *handler) {
 
 }
 
-// while client is running, check for new jobs and handle them
+// until the teardown of the client or the end of the handler, check for new jobs and handle them
 static void handler_do_while_client (Handler *handler) {
 
 	HandlerData *handler_data = handler_data_new ();
-	while (client_is_running (handler->client)) {
+	while (!handler_client_stopped (handler)) {
 		Job *job = (Job *) job_queue_pull_interruptible (
 			handler->job_queue, handler_client_stopped, handler
 		);
@@ -530,6 +557,19 @@ static pthread_mutex_t *handler_owner_lock (const Handler *handler) {
 	}
 
 	return handlers_lock;
+
+}
+
+// the thread of a handler that was deleted inside of its method
+static void handler_release_own (Handler *handler) {
+
+	Client *client = handler->client;
+
+	(void) pthread_detach (handler->thread_id);
+	handler->joinable = false;
+	handler_delete (handler);
+
+	client_unreference (client);
 
 }
 
@@ -608,6 +648,8 @@ static void *handler_do (void *handler_ptr) {
 			default: break;
 		}
 		(void) pthread_mutex_unlock (handlers_lock);
+
+		if (handler->thread_releases) handler_release_own (handler);
 	}
 
 	return NULL;
@@ -621,7 +663,12 @@ int handler_start (Handler *handler) {
 	int retval = 1;
 
 	if (handler) {
-		if (handler->type != HANDLER_TYPE_NONE) {
+		// the one of a client that starts again still has its thread
+		if ((handler->type == HANDLER_TYPE_CLIENT) && handler->joinable) {
+			retval = 0;
+		}
+
+		else if (handler->type != HANDLER_TYPE_NONE) {
 			if (!thread_create_joinable (
 				&handler->thread_id,
 				(void *(*)(void *)) handler_do,
@@ -684,6 +731,8 @@ bool handler_stop_until (Handler *handler, const struct timespec *limit) {
 	bool stopped = true;
 
 	if (handler && handler->joinable) {
+		__atomic_store_n (&handler->ending, true, __ATOMIC_SEQ_CST);
+
 		struct timespec deadline = { 0, 0 };
 
 		int joined = 0;

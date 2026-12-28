@@ -4624,6 +4624,12 @@ static bool http_connection_socket_is_full (const HttpConnection *connection) {
 
 }
 
+bool http_connection_drain_expired (const HttpConnection *connection) {
+
+	return connection && __atomic_load_n (&connection->loop->cutting, __ATOMIC_ACQUIRE);
+
+}
+
 void http_connection_output_cut (HttpConnection *connection, const bool all) {
 
 	const bool multiplexed = connection->state == HTTP_CONNECTION_STATE_MULTIPLEXED;

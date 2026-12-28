@@ -382,9 +382,12 @@ CERVER_EXPORT u8 cerver_http_response_stream_begin (
  *
  * @param[in,out] context the context of the request
  * @param[in] data the piece, copied to the connection
- * @param[in] length the bytes of the piece; a piece without bytes is not sent
+ * @param[in] length the bytes of the piece; a piece without bytes is not sent, but it fails like the other ones
  * @retval 0 the piece was given to the connection
- * @retval 1 the response is not a stream, or the connection failed: the handler stops writing
+ * @retval 1 the response is not a stream, the connection failed, or the cerver is ending and its drain is in its last
+ * second: the handler stops writing
+ * @warning A handler that sends a stream without an end only lets its cerver end when it returns after a piece that
+ * failed, and when it writes one at least every half a second.
  * @since 3.0b-12 it replaces http_response_stream_write ().
  */
 CERVER_EXPORT u8 cerver_http_response_stream_write (

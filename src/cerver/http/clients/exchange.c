@@ -971,6 +971,29 @@ static HttpClientFeed http_client_response_head_rejected (CerverHttpClientReques
 
 }
 
+static HttpClientFeed http_client_response_head_exceeded (CerverHttpClientRequest *request) {
+
+	http_client_request_error (request, CERVER_HTTP_CLIENT_ERROR_SIZE, 0);
+
+	return HTTP_CLIENT_FEED_FAILED;
+
+}
+
+// the parser has its own limit for the bytes of the headers: a head over it is too big, not a bad one
+static HttpClientFeed http_client_response_head_failed (CerverHttpClientRequest *request) {
+
+	const bool exceeded = (
+		cerver_http_parser_get_error (&request->response.parser) == CERVER_HTTP_PARSER_ERROR_HEADERS_SIZE
+	);
+
+	http_client_request_error (
+		request, exceeded ? CERVER_HTTP_CLIENT_ERROR_SIZE : CERVER_HTTP_CLIENT_ERROR_RESPONSE, 0
+	);
+
+	return HTTP_CLIENT_FEED_FAILED;
+
+}
+
 static bool http_client_response_is_informational (const CerverHttpClientResponse *response) {
 
 	const unsigned int status = response->parser.head.status;
@@ -1052,11 +1075,18 @@ static HttpClientFeed http_client_response_head_parse (CerverHttpClientRequest *
 
 		switch (result) {
 			case CERVER_HTTP_PARSER_RESULT_MORE:
+				if (response->head_length > HTTP_CLIENT_HEAD_SIZE) feed = http_client_response_head_exceeded (request);
+
 				parsing = false;
 				break;
 
 			case CERVER_HTTP_PARSER_RESULT_HEAD:
-				if (!http_client_response_has_status (response)) {
+				if (consumed > HTTP_CLIENT_HEAD_SIZE) {
+					feed = http_client_response_head_exceeded (request);
+					parsing = false;
+				}
+
+				else if (!http_client_response_has_status (response)) {
 					feed = http_client_response_head_rejected (request);
 					parsing = false;
 				}
@@ -1073,16 +1103,12 @@ static HttpClientFeed http_client_response_head_parse (CerverHttpClientRequest *
 				break;
 
 			case CERVER_HTTP_PARSER_RESULT_FIELDS:
-				http_client_request_error (request, CERVER_HTTP_CLIENT_ERROR_SIZE, 0);
-
-				feed = HTTP_CLIENT_FEED_FAILED;
+				feed = http_client_response_head_exceeded (request);
 				parsing = false;
 				break;
 
 			default:
-				http_client_request_error (request, CERVER_HTTP_CLIENT_ERROR_RESPONSE, 0);
-
-				feed = HTTP_CLIENT_FEED_FAILED;
+				feed = http_client_response_head_failed (request);
 				parsing = false;
 				break;
 		}
@@ -1092,7 +1118,8 @@ static HttpClientFeed http_client_response_head_parse (CerverHttpClientRequest *
 
 }
 
-// the bytes of the head of a response: the parser reads a head from its first byte, so they are kept together
+// the bytes of the head of a response: the parser reads a head from its first byte, so they are kept together. The last
+// ones can come with the start of the body, that does not count for the size of the head
 static HttpClientFeed http_client_response_feed_head (
 	CerverHttpClientRequest *request, const char *data, const size_t length
 ) {
@@ -1101,11 +1128,7 @@ static HttpClientFeed http_client_response_feed_head (
 
 	HttpClientFeed feed = HTTP_CLIENT_FEED_FAILED;
 
-	if ((response->head_length + length) > HTTP_CLIENT_HEAD_SIZE) {
-		http_client_request_error (request, CERVER_HTTP_CLIENT_ERROR_SIZE, 0);
-	}
-
-	else if (!http_client_buffer_reserve (&response->head, &response->head_capacity, response->head_length + length + 1)) {
+	if (!http_client_buffer_reserve (&response->head, &response->head_capacity, response->head_length + length + 1)) {
 		http_client_request_error (request, CERVER_HTTP_CLIENT_ERROR_MEMORY, 0);
 	}
 

@@ -1370,6 +1370,15 @@ CERVER_HIDDEN void http_connection_output_cut (HttpConnection *connection, const
 
 /**
  * @internal
+ * @brief Whether the cerver of the connection can not wait more for its responses: the time of its drain is ending.
+ *
+ * @param[in] connection the connection, or the one of a stream; NULL for false
+ * @threadsafety Any thread that has the request of the connection.
+ */
+CERVER_HIDDEN bool http_connection_drain_expired (const HttpConnection *connection);
+
+/**
+ * @internal
  * @brief Closes at once an idle connection of a loop, to give its place to a new connection when the cerver is
  * at its limit of connections; nothing is done with a connection that is not idle.
  *

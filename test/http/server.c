@@ -2865,6 +2865,70 @@ static void test_server_drain_reject (void) {
 
 }
 
+// the seconds of a drain that a client does not let end, and the milliseconds between the bytes of its body
+#define SERVER_TEST_UPLOAD_DRAIN_TIMEOUT	1
+#define SERVER_TEST_UPLOAD_INTERVAL			128
+
+typedef struct ServerTestUploader {
+
+	int fd;
+
+	// the test does not wait more for the end of the connection
+	bool stop;
+
+	// the cerver ended the connection
+	bool ended;
+
+} ServerTestUploader;
+
+// sends a byte of the body at a time until the cerver answers or ends the connection
+static void *server_test_uploader_thread (void *uploader_ptr) {
+
+	ServerTestUploader *uploader = (ServerTestUploader *) uploader_ptr;
+
+	bool ended = false;
+	while (!ended && !__atomic_load_n (&uploader->stop, __ATOMIC_SEQ_CST)) {
+		struct pollfd poll_fd = { uploader->fd, POLLIN, 0 };
+		ended = (send (uploader->fd, "a", 1, MSG_NOSIGNAL) != 1)
+			|| (poll (&poll_fd, 1, SERVER_TEST_UPLOAD_INTERVAL) > 0);
+	}
+
+	__atomic_store_n (&uploader->ended, ended, __ATOMIC_SEQ_CST);
+
+	return NULL;
+
+}
+
+// a client that sends its body slowly does not keep the cerver after its drain
+static void test_server_drain_upload (void) {
+
+	ServerTestOptions options = server_test_options_default ();
+	options.drain_timeout = SERVER_TEST_UPLOAD_DRAIN_TIMEOUT;
+	ServerTest *server = server_test_start (&options);
+
+	ServerTestUploader uploader = { server_test_connect (server->port), false, false };
+	server_test_send (
+		uploader.fd,
+		"POST /echo HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 4096\r\n\r\n"
+	);
+
+	pthread_t uploader_id;
+	test_check_int_eq (pthread_create (&uploader_id, NULL, server_test_uploader_thread, &uploader), 0, NULL);
+
+	// some of its body was received before the cerver is asked to stop
+	server_test_sleep (SERVER_TEST_SLOW_SLEEP);
+
+	server_test_stop (server);
+
+	server_test_sleep (SERVER_TEST_SLOW_SLEEP);
+	__atomic_store_n (&uploader.stop, true, __ATOMIC_SEQ_CST);
+	(void) pthread_join (uploader_id, NULL);
+	(void) close (uploader.fd);
+
+	test_check (uploader.ended, "the cerver was not drained: a client still sends its body");
+
+}
+
 #define SERVER_TEST_HEALTH_REQUEST(method, path)	method " " path " HTTP/1.1\r\nHost: localhost\r\n\r\n"
 
 // the most seconds of an answer of the health listener
@@ -4448,6 +4512,7 @@ static void server_tests_model (void) {
 
 	test_run (test_server_drain_run);
 	test_run (test_server_drain_reject);
+	test_run (test_server_drain_upload);
 
 	test_run (test_server_health_full);
 	test_run (test_server_health_requests);

@@ -3,6 +3,26 @@
 The changes of each version that can break code, binaries or peers built with the version before it, the newest first.
 Unlike `CHANGELOG.md`, which only has the current version, every entry stays here.
 
+## 3.0b-38 (from 3.0b-37)
+
+The threads of the handlers of a client that connects again. No function of the API changes. A `Handler` has two new
+fields, that only cerver sets: its size and the place of the other ones do not change.
+
+- **The handlers of a client keep their thread until its teardown,** also while the client has no connections. The
+  packets that were in the queue of a handler when the cerver closed the last connection are handled then, not when the
+  client connects again. A client that connects again uses the same threads and the same data of its handlers.
+- **`client_delete ()` waits for the threads of the handlers of the client,** and `client_set_app_handlers ()` and
+  `client_set_custom_handler ()` for the one of the handler that they replace. A handler can delete its own client: its
+  thread releases it when its method returns.
+- **`client_teardown_async ()` cancels the connect backoff of the connections,** like `client_teardown ()`.
+- **The `send_queue` of a `Connection` is set with `__atomic`,** so an application that reads the field reads it with
+  `__atomic` too. Two handlers that call `connection_set_send_queue ()` for the same connection at once get the same
+  queue, with the flags of the first one. Before, one of the queues could be lost with its packets.
+- **A stream fails its next piece in the last second of the grace of a drain,** also an empty one, one of a response to
+  a HEAD request and one whose client reads it. Its response is cut, and a handler that sends a stream without an end
+  returns then. Before, one that sent its pieces with more than a quarter of a second between them could keep the memory
+  of its cerver.
+
 ## 3.0b-37 (from 3.0b-36)
 
 The zstd format, and the responses that are compressed with it. `libcerver.so` only adds symbols, and no public struct
