@@ -50,6 +50,8 @@
 #define LOG_TEST_RESPONSE_SIZE			(1 << 12)
 
 #define LOG_TEST_CONNECT_RETRIES		(1 << 8)
+#define LOG_TEST_LINE_RETRIES			(1 << 12)
+#define LOG_TEST_ACCESS					"\"type\":\"access\""
 // 2^22 ns
 #define LOG_TEST_INTERVAL				4194304L
 #define LOG_TEST_RECEIVE_TIMEOUT		16
@@ -288,7 +290,10 @@ static void log_test_request (const u16 port, const char *request) {
 
 }
 
-static void log_test_read_file (char *contents) {
+// the lines of the log wait in the buffer of its file
+static void log_test_load (char *contents, const bool remove_file) {
+
+	(void) fflush (NULL);
 
 	DIR *directory = opendir (LOG_TEST_PATH);
 	test_check_ptr (directory);
@@ -305,12 +310,38 @@ static void log_test_read_file (char *contents) {
 			contents[length] = '\0';
 			(void) fclose (file);
 
-			(void) unlink (filename);
+			if (remove_file) (void) unlink (filename);
 		}
 	}
 
 	(void) closedir (directory);
+
+}
+
+static void log_test_read_file (char *contents) {
+
+	log_test_load (contents, true);
+
 	(void) rmdir (LOG_TEST_PATH);
+
+}
+
+// the line of a request is written after its connection is closed, maybe when another thread already has the next request
+static void log_test_wait_access (char *contents, const size_t expected) {
+
+	const struct timespec interval = { 0, LOG_TEST_INTERVAL };
+
+	size_t found = 0;
+	for (unsigned int i = 0; (i < LOG_TEST_LINE_RETRIES) && (found < expected); i++) {
+		if (i) (void) nanosleep (&interval, NULL);
+
+		log_test_load (contents, false);
+
+		found = 0;
+		for (const char *line = contents; (line = strstr (line, LOG_TEST_ACCESS)); line++) found++;
+	}
+
+	test_check (found >= expected, "the request was not logged");
 
 }
 
@@ -355,7 +386,10 @@ static void log_test_run (
 	pthread_t thread;
 	test_check_int_eq (pthread_create (&thread, NULL, log_test_thread, cerver), 0, NULL);
 
-	for (size_t i = 0; i < n_requests; i++) log_test_request (port, requests[i]);
+	for (size_t i = 0; i < n_requests; i++) {
+		log_test_request (port, requests[i]);
+		log_test_wait_access (contents, i + 1);
+	}
 
 	log_test_run_outside (cerver);
 
