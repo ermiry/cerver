@@ -18,6 +18,8 @@
 #include <cerver/core/start.h>
 #include <cerver/network/network.h>
 
+#include <cerver/compression/zstd.h>
+
 #include <cerver/http/core/admin.h>
 #include <cerver/http/core/context.h>
 #include <cerver/http/core/http.h>
@@ -516,6 +518,17 @@ static void features_routes (CerverHttp *http_cerver) {
 	test_check_unsigned_eq (cerver_http_endpoint_set_compression_level (shortest, HTTP_COMPRESSION_MAX_LEVEL), 0, NULL);
 
 	test_check_ptr (cerver_http_group_get (features, "json", features_json_handler));
+
+	// a group that uses Zstandard, with an endpoint that does not
+	CerverHttpGroup *zstd = cerver_http_group_subgroup_add (features, "zstd");
+	test_check_ptr (zstd);
+	cerver_http_group_set_compression_zstd (zstd, true);
+	test_check_ptr (cerver_http_group_get (zstd, "json", features_json_handler));
+	test_check_ptr (cerver_http_group_get (zstd, "small", features_short_handler));
+	CerverHttpEndpoint *without = cerver_http_group_get (zstd, "without", features_json_handler);
+	test_check_ptr (without);
+	cerver_http_endpoint_set_compression_zstd (without, false);
+
 	test_check_ptr (cerver_http_group_get (features, "listed", features_listed_handler));
 	test_check_ptr (cerver_http_group_get (features, "raw", features_raw_handler));
 	test_check_ptr (cerver_http_group_get (features, "image", features_image_handler));
@@ -1184,6 +1197,81 @@ static void test_features_compression (void) {
 
 }
 
+// the encoding that an endpoint answers with to an Accept-Encoding, NULL for none, and its entity tag
+static void features_expect_encoding (
+	const char *path, const char *accept, const char *encoding, char *etag
+) {
+
+	FeaturesResponse response;
+	char header[FEATURES_TEST_VALUE_SIZE] = { 0 };
+	(void) snprintf (header, sizeof (header), "Accept-Encoding: %s\r\n", accept);
+
+	features_get (path, header, &response);
+	features_expect_status (&response, "HTTP/1.1 200");
+	features_expect_header (&response, "Vary", "Origin, Accept-Encoding");
+	test_check_unsigned_eq (response.body_length, features_content_length (&response), NULL);
+
+	if (encoding) features_expect_header (&response, "Content-Encoding", encoding);
+	else features_expect_no_header (&response, "Content-Encoding");
+
+	if (encoding && !strcmp (encoding, HTTP_COMPRESSION_ZSTD_ENCODING)) {
+		char *content = (char *) malloc (features_json_length);
+		test_check_ptr (content);
+
+		size_t length = 0;
+		test_check_int_eq (
+			(int) cerver_zstd_decompress (
+				response.body, response.body_length, content, features_json_length, &length, NULL
+			),
+			(int) CERVER_ZSTD_RESULT_END, NULL
+		);
+		test_check_unsigned_eq (length, features_json_length, NULL);
+		test_check (!memcmp (content, features_json, features_json_length), "the body that was compressed is not the same");
+
+		free (content);
+	}
+
+	if (etag) test_check_ptr (features_header (&response, "ETag", etag));
+
+}
+
+static void test_features_zstd (void) {
+
+	FeaturesResponse response;
+	char plain[FEATURES_TEST_VALUE_SIZE] = { 0 };
+	char gzip[FEATURES_TEST_VALUE_SIZE] = { 0 };
+	char zstd[FEATURES_TEST_VALUE_SIZE] = { 0 };
+
+	// it is off until someone turns it on
+	features_expect_encoding ("/features/json", "zstd", NULL, NULL);
+	features_expect_encoding ("/features/json", "gzip, zstd", HTTP_COMPRESSION_ENCODING, NULL);
+	features_expect_encoding ("/features/zstd/without", "gzip, zstd", HTTP_COMPRESSION_ENCODING, NULL);
+
+	features_expect_encoding ("/features/zstd/json", "gzip, deflate, br, zstd", HTTP_COMPRESSION_ZSTD_ENCODING, zstd);
+	features_expect_encoding ("/features/zstd/json", "zstd", HTTP_COMPRESSION_ZSTD_ENCODING, NULL);
+	features_expect_encoding ("/features/zstd/json", "*", HTTP_COMPRESSION_ZSTD_ENCODING, NULL);
+	features_expect_encoding ("/features/zstd/json", "gzip", HTTP_COMPRESSION_ENCODING, gzip);
+	features_expect_encoding ("/features/zstd/json", "gzip;q=1.0, zstd;q=0.5", HTTP_COMPRESSION_ENCODING, NULL);
+	features_expect_encoding ("/features/zstd/json", "gzip, zstd;q=0", HTTP_COMPRESSION_ENCODING, NULL);
+	features_expect_encoding ("/features/zstd/json", "br", NULL, plain);
+	features_expect_encoding ("/features/zstd/small", "zstd", NULL, NULL);
+
+	// each representation has its own entity tag
+	test_check (strstr (zstd, HTTP_ETAG_ZSTD_SUFFIX) != NULL, NULL);
+	test_check (strstr (gzip, HTTP_ETAG_COMPRESSED_SUFFIX) != NULL, NULL);
+	test_check (strcmp (plain, gzip) && strcmp (plain, zstd) && strcmp (gzip, zstd), "two encodings have the same entity tag");
+
+	char header[FEATURES_TEST_VALUE_SIZE * 2] = { 0 };
+	(void) snprintf (header, sizeof (header), "Accept-Encoding: zstd\r\nIf-None-Match: %s\r\n", zstd);
+	features_get ("/features/zstd/json", header, &response);
+	features_expect_status (&response, "HTTP/1.1 304");
+
+	(void) snprintf (header, sizeof (header), "Accept-Encoding: zstd\r\nIf-None-Match: %s\r\n", gzip);
+	features_get ("/features/zstd/json", header, &response);
+	features_expect_status (&response, "HTTP/1.1 200");
+
+}
+
 // sends the request, reads until its end and returns the error of the last recv (), 0 for the end of the connection
 static int features_request_end (const char *method, const char *path, const char *version, char *raw) {
 
@@ -1826,6 +1914,7 @@ static void features_tests (void) {
 	test_features_etag ();
 	test_features_static_files ();
 	test_features_compression ();
+	test_features_zstd ();
 	test_features_filtered ();
 	test_features_stream ();
 	test_features_stream_abort ();
