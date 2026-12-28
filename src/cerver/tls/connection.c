@@ -1242,7 +1242,8 @@ ssize_t tls_connection_write (
 
 }
 
-// with kTLS the kernel encrypts the file: what waits is sent first, and then sendfile () without copies
+// with kTLS the kernel encrypts the file: what waits is sent first, and then sendfile () without copies,
+// and the mutex is not held while the socket of a client that does not read is full
 static u8 tls_connection_send_file_ktls (
 	TlsConnection *connection, const int file_fd, off_t *offset, const size_t size,
 	const struct timespec *deadline, const bool *cancelled, size_t *sent, int *error
@@ -1254,16 +1255,22 @@ static u8 tls_connection_send_file_ktls (
 
 	u8 retval = tls_connection_flush_until (connection, target, deadline, cancelled, error);
 	if (!retval) {
+		SocketFileSend file;
+		socket_file_send_start (&file, tls_connection_fd (connection));
+
 		size_t total = 0;
 		while (!retval && (total < size)) {
-			if (!tls_connection_wait_writable (connection, deadline, cancelled)) {
+			const size_t count = tls_connection_wait_writable (connection, deadline, cancelled) ?
+				socket_file_send_ready (&file, deadline, cancelled, size - total) : 0;
+
+			if (!count) {
 				if (error) *error = EAGAIN;
 				retval = 1;
 			}
 
 			else {
 				(void) pthread_mutex_lock (&connection->mutex);
-				const ssize_t result = sendfile (connection->fd, file_fd, offset, size - total);
+				const ssize_t result = sendfile (connection->fd, file_fd, offset, count);
 				const int failure = errno;
 				(void) pthread_mutex_unlock (&connection->mutex);
 
@@ -1274,6 +1281,8 @@ static u8 tls_connection_send_file_ktls (
 				}
 			}
 		}
+
+		socket_file_send_end (&file);
 
 		if (sent) *sent = total;
 	}

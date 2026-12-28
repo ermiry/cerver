@@ -650,21 +650,41 @@ static size_t socket_send_file_room (const int sock_fd, const size_t pending) {
 // so sendfile () can block longer than what is left of the deadline:
 // it waits until the socket can be written before the deadline, and sends only what fits in its buffer
 // returns the bytes to send, 0 if the deadline expired or the flag was set
-static size_t socket_send_file_ready (
-	const int sock_fd, const bool blocking,
+size_t socket_file_send_ready (
+	const SocketFileSend *send,
 	const struct timespec *deadline, const bool *cancelled, const size_t pending
 ) {
 
 	size_t count = 0;
 
-	if (socket_send_file_limit (sock_fd, blocking, deadline)) {
-		if (!blocking) count = pending;
-		else if (socket_wait_writable_or_cancelled (sock_fd, deadline, cancelled)) {
-			count = socket_send_file_room (sock_fd, pending);
+	if (socket_send_file_limit (send->sock_fd, send->blocking, deadline)) {
+		if (!send->blocking) count = pending;
+		else if (socket_wait_writable_or_cancelled (send->sock_fd, deadline, cancelled)) {
+			count = socket_send_file_room (send->sock_fd, pending);
 		}
 	}
 
 	return count;
+
+}
+
+void socket_file_send_start (SocketFileSend *send, const int sock_fd) {
+
+	(void) memset (send, 0, sizeof (SocketFileSend));
+
+	send->sock_fd = sock_fd;
+	send->blocking = socket_is_blocking (sock_fd);
+
+	socklen_t size = sizeof (struct timeval);
+	send->restore = send->blocking && !getsockopt (sock_fd, SOL_SOCKET, SO_SNDTIMEO, &send->timeout, &size);
+
+}
+
+void socket_file_send_end (const SocketFileSend *send) {
+
+	if (send->restore) {
+		(void) setsockopt (send->sock_fd, SOL_SOCKET, SO_SNDTIMEO, &send->timeout, sizeof (struct timeval));
+	}
 
 }
 
@@ -688,17 +708,12 @@ u8 socket_send_file_until_cancelled (
 	int failure = 0;
 
 	const int sock_fd = socket->sock_fd;
-	const bool blocking = socket_is_blocking (sock_fd);
 
-	// the send timeout of the socket is restored after the file
-	struct timeval original = CERVER_ZERO_INITIALIZER;
-	socklen_t original_size = sizeof (struct timeval);
-	const bool restore = blocking && !getsockopt (
-		sock_fd, SOL_SOCKET, SO_SNDTIMEO, &original, &original_size
-	);
+	SocketFileSend file;
+	socket_file_send_start (&file, sock_fd);
 
 	while (total < size) {
-		const size_t count = socket_send_file_ready (sock_fd, blocking, deadline, cancelled, size - total);
+		const size_t count = socket_file_send_ready (&file, deadline, cancelled, size - total);
 		if (!count) {
 			failure = EAGAIN;
 			retval = 1;
@@ -723,9 +738,7 @@ u8 socket_send_file_until_cancelled (
 		total += (size_t) result;
 	}
 
-	if (restore) {
-		(void) setsockopt (sock_fd, SOL_SOCKET, SO_SNDTIMEO, &original, sizeof (struct timeval));
-	}
+	socket_file_send_end (&file);
 
 	socket_send_result (sent, total, error, retval ? failure : 0);
 
