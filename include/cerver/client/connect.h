@@ -28,11 +28,15 @@ extern "C" {
  * CLIENT_EVENT_CONNECTED or CLIENT_EVENT_CONNECTION_FAILED. The application handles how it receives the packets and
  * sends its requests; an UDP connection asks for the cerver info and sends its auth packet.
  *
+ * A connection that was stopped can connect again. It waits up to 5 seconds for its update thread, that can be in a
+ * handler. In a handler of that same thread it does not wait: the thread goes on with the new socket when the handler
+ * returns, and what is left of the previous one is discarded.
+ *
  * @param[in,out] client the client
  * @param[in,out] connection the connection
  * @retval 0 the connection was established
- * @retval 1 a NULL argument, a TCP connection of another client (or of none) when any of the two has TLS, or it failed to
- * connect
+ * @retval 1 a NULL argument, a TCP connection of another client (or of none) when any of the two has TLS, it failed to
+ * connect, or its update thread did not end in time
  */
 CERVER_EXPORT unsigned int client_connect (
 	Client *client, struct _Connection *connection
@@ -136,9 +140,14 @@ CERVER_EXPORT u8 client_connect_and_start_async (
 );
 
 /**
- * @brief Closes the socket of the connection and sets it as inactive, triggering CLIENT_EVENT_CONNECTION_CLOSE.
+ * @brief Ends the socket of the connection and sets it as inactive, triggering CLIENT_EVENT_CONNECTION_CLOSE.
  *
- * It does not send a close connection packet to the cerver.
+ * It does not send a close connection packet to the cerver. The connection is not deleted: it is still the one of its
+ * client, and it can connect again. A connection with attempt reconnect is connected again by its update thread.
+ *
+ * With an update thread, the socket is shut down at once and that thread closes it when it leaves its receive or its
+ * handler, without a wait here.
+ *
  * The socket of a connection that another thread of a cerver receives from is only shut down: that thread closes it and
  * removes the connection, so do not use it after the call.
  * In the events of a new connection of a cerver, it is closed and removed when the actions of the event return.
@@ -155,8 +164,8 @@ CERVER_PUBLIC int client_connection_stop (
 );
 
 /**
- * @brief Sends a close connection packet to the cerver (when the connection got its info) and closes the socket,
- * but does not destroy the connection.
+ * @brief Sends a close connection packet to the cerver (when the connection got its info) and ends the socket like
+ * client_connection_stop (), but does not destroy the connection.
  *
  * @param[in,out] client the client
  * @param[in,out] connection the connection
