@@ -63,7 +63,7 @@ Zero warnings with gcc, g++ and clang, unit and integration tests in IPv4 and IP
 | Line | Branch | What it is |
 |---|---|---|
 | **2.1** | `master` (releases), `http` (development), `http-beta` | The core of cerver and its HTTP server, with HTTP/2, WebSocket, TLS and an optional event loop. Its fixes are 2.1.N releases |
-| **2.0** | `http-2.0` | The HTTP server before the 2.1. It only gets serious fixes and security fixes, as 2.0.N releases |
+| **2.0** | `http-2.0` (releases), `http-work` (development) | The HTTP server before the 2.1. It only gets serious fixes and security fixes, as 2.0.N releases |
 | **2.x** | `nightly` (development), `nightly-beta` | The next minor versions of the 2.x |
 | **3.0** | `labs` (development), `labs-beta` | Experimental: cerver with its own code only, and an I/O over io_uring as its goal |
 | **1.x** | `core` | The core without HTTP. The 1.9.10 is its last release |

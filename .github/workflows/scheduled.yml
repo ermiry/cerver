@@ -20,7 +20,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        ref: [http, http-2.0, nightly]
+        ref: [http, http-work, nightly]
     steps:
       - name: Dispatch
         run: gh workflow run scheduled.yml --repo "${{ github.repository }}" --ref "${{ matrix.ref }}"
