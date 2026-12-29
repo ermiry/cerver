@@ -1327,15 +1327,15 @@ TlsConnection *http_receive_tls (const HttpReceive *http_receive) {
 
 }
 
-// what the TLS of the connection tells of the request: SNI, the early data (only the first request of the
-// connection can come in it) and the certificate of the client
+// what the TLS of the connection tells of the request: SNI, the early data (every request that has a byte of it) and
+// the certificate of the client
 static void http_receive_tls_request (const HttpReceive *http_receive, HttpRequest *request) {
 
 	TlsConnection *tls = http_receive_tls (http_receive);
 	if (tls) {
 		request->tls.secure = true;
 		request->tls.server_name = tls_connection_server_name (tls);
-		request->tls.early_data = tls->early_data && !http_receive->n_requests;
+		request->tls.early_data = tls_connection_early_request (tls);
 		request->tls.client_certificate = tls_connection_peer_certificate (tls);
 	}
 
@@ -3353,6 +3353,10 @@ llhttp_errno_t http_receive_execute (
 	const char *buffer, const size_t length, size_t *n_parsed
 ) {
 
+	// a request that has a byte of the early data of its connection is one of it, also when it ends after it
+	TlsConnection *tls = http_receive_tls (http_receive);
+	tls_connection_early_begin (tls, http_receive->stage == HTTP_STAGE_QUEUED);
+
 	// the first bytes start the request line
 	if (http_receive->stage == HTTP_STAGE_QUEUED) {
 		http_receive->stage = HTTP_STAGE_REQUEST_LINE;
@@ -3365,6 +3369,8 @@ llhttp_errno_t http_receive_execute (
 	cerver_log_context_leave ();
 
 	*n_parsed = http_receive_parsed_bytes (http_receive, parser_errno, buffer, length);
+
+	tls_connection_early_parsed (tls, *n_parsed);
 
 	return parser_errno;
 

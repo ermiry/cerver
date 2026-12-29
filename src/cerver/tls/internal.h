@@ -243,6 +243,10 @@ struct _TlsConnection {
 	bool early_data;
 	/** @internal @brief The early data was read: always in a client, in a cerver once the client sent it all. */
 	bool early_ended;
+	/** @internal @brief The bytes of early data that the application took and has not parsed yet. */
+	size_t early_left;
+	/** @internal @brief What the application receives now started with early data (tls_connection_early_begin ()). */
+	bool early_request;
 
 	/** @internal @brief The handshake ended. */
 	bool established;
@@ -696,6 +700,34 @@ CERVER_HIDDEN const char *tls_connection_server_name (const TlsConnection *conne
  * @return true when the connection chose that protocol; false without ALPN or with another one
  */
 CERVER_HIDDEN bool tls_connection_alpn_is (const TlsConnection *connection, const char *protocol);
+
+/**
+ * @internal
+ * @brief Tells the connection that the application starts to parse bytes that it received: what it receives is of
+ * the early data while a byte of it was not parsed, and until the request or the frame that those bytes started ends.
+ *
+ * @param[in,out] connection the connection, it can be NULL
+ * @param[in] starts true when the bytes start a request or a frame, false when they continue one
+ */
+CERVER_HIDDEN void tls_connection_early_begin (TlsConnection *connection, const bool starts);
+
+/**
+ * @internal
+ * @brief Tells the connection how many of the bytes that the application received were parsed.
+ *
+ * @param[in,out] connection the connection, it can be NULL
+ * @param[in] parsed the bytes
+ */
+CERVER_HIDDEN void tls_connection_early_parsed (TlsConnection *connection, const size_t parsed);
+
+/**
+ * @internal
+ * @brief Returns whether what the application receives now started with early data, that can be a replay.
+ *
+ * @param[in,out] connection the connection, it can be NULL
+ * @return true for a request or a frame that has bytes of the early data, see tls_connection_early_begin ()
+ */
+CERVER_HIDDEN bool tls_connection_early_request (TlsConnection *connection);
 
 /**
  * @internal

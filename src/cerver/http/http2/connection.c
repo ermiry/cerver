@@ -27,6 +27,8 @@
 #include "cerver/network/internal.h"
 #include "cerver/network/socket.h"
 
+#include "cerver/tls/internal.h"
+
 #include "cerver/threads/thpool.h"
 #include "cerver/threads/thread.h"
 
@@ -4554,6 +4556,13 @@ void http2_connection_received (Http2Connection *connection, const char *bytes, 
 
 	size_t parsed = 0;
 
+	// a stream whose header block has a byte of the early data of its connection is one of it: the mark of the
+	// connection is only left between two frames, and never between the frames of one block
+	TlsConnection *tls = connection->socket ? connection->socket->tls : NULL;
+	tls_connection_early_begin (
+		tls, !connection->parser.header_read && !connection->block_expected
+	);
+
 	if (connection->preface_read < HTTP2_CLIENT_PREFACE_SIZE) {
 		parsed = http2_connection_preface (connection, bytes, length);
 	}
@@ -4566,6 +4575,9 @@ void http2_connection_received (Http2Connection *connection, const char *bytes, 
 			connection->error = connection->parser.error;
 		}
 	}
+
+	// every byte of a connection of HTTP/2 is parsed as it is received
+	tls_connection_early_parsed (tls, length);
 
 	connection->last_activity = http2_time ();
 
