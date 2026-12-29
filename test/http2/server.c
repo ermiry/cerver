@@ -5613,11 +5613,9 @@ static void test_server_stream_aborted (void) {
 	http2_client_request (&client, 9, "GET", "/left", NULL, 0, true);
 	server_test_wait_gone_started (1);
 
-	Http2TestFrame head;
-	test_check (http2_client_next (&client, &head, HTTP2_TEST_CLIENT_TIMEOUT), "the head did not arrive");
-	test_check_unsigned_eq (head.header.type, HTTP2_FRAME_TYPE_HEADERS, NULL);
-	test_check_unsigned_eq (head.header.stream_id, 9, NULL);
-	http2_client_frame_delete (&head);
+	http2_client_response_init (&response, 9);
+	http2_client_head (&client, &response);
+	http2_client_response_end (&response);
 
 	http2_client_send_word (&client, HTTP2_FRAME_TYPE_RST_STREAM, 9, HTTP2_ERROR_CANCEL);
 	server_test_wait_gone_seen (1);

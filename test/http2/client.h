@@ -253,6 +253,10 @@ extern const char *http2_client_response_field (const Http2TestResponse *respons
 // returns false on a timeout, a GOAWAY or when the connection ended before
 extern bool http2_client_collect (Http2TestClient *client, Http2TestResponse *responses, const unsigned int count, const int timeout);
 
+// reads only the head of a response. Its fields are decoded, although the test does not use them: a block can add some to
+// the dynamic table, and the next ones have their indexes
+extern void http2_client_head (Http2TestClient *client, Http2TestResponse *response);
+
 // a request that ends its stream and its whole response
 extern void http2_client_get (Http2TestClient *client, const u32 stream_id, const char *path, Http2TestResponse *response);
 
