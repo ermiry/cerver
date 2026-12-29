@@ -878,7 +878,10 @@ bool http2_connection_is_idle (const Http2Connection *connection) {
 // called with the mutex of the connection
 static void http2_connection_idle_check (Http2Connection *connection) {
 
-	if (!connection->loop && http2_connection_is_idle (connection)) connection->idle_since = http2_time ();
+	if (!connection->loop && http2_connection_is_idle (connection)) {
+		connection->idle_since = http2_time ();
+		connection->idle_queued = 0;
+	}
 
 }
 
@@ -4633,6 +4636,17 @@ double http2_connection_idle_start (const Http2Connection *connection) {
 
 }
 
+// a response ends when the socket takes its last byte, megabytes before a slow client reads it: a close then would lose
+// the rest when that client sends a WINDOW_UPDATE. One that acknowledges little in a whole idle time is not waited for
+bool http2_connection_idle_receives (Http2Connection *connection, const double now) {
+
+	const bool receives = socket_still_receives (connection->socket->sock_fd, &connection->idle_queued);
+	if (receives) connection->idle_since = now;
+
+	return receives;
+
+}
+
 static bool http2_connection_is_rejecting (const Http2Connection *connection) {
 
 	return connection->loop ?
@@ -4804,7 +4818,8 @@ static bool http2_connection_tick (Http2Connection *connection) {
 		connection->http_cerver->idle_timeout : HTTP_CERVER_DEFAULT_IDLE_TIMEOUT_MILLISECONDS;
 
 	const double idle_timeout = (double) idle_milliseconds / HTTP2_MILLISECONDS_PER_SECOND;
-	const bool idle_expired = idle && ((now - http2_connection_idle_start (connection)) > idle_timeout);
+	const bool idle_expired = idle && ((now - http2_connection_idle_start (connection)) > idle_timeout)
+		&& !http2_connection_idle_receives (connection, now);
 
 	const bool draining = goes_on && !connection->closing
 		&& (stopping || idle_expired || (connection->drain == HTTP2_DRAIN_ANNOUNCED));

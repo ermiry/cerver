@@ -31,6 +31,34 @@ struct _Socket;
 
 /**
  * @internal
+ * @brief The bytes that a socket still has to send, or that the other end did not acknowledge.
+ *
+ * @param[in] sock_fd the file descriptor of a socket of TCP
+ * @return the bytes, -1 on error
+ */
+CERVER_HIDDEN int socket_get_queued (const int sock_fd);
+
+/**
+ * @internal
+ * @brief The bytes that the other end acknowledges at least between two calls of socket_still_receives ().
+ */
+#define SOCKET_RECEIVES_MIN_SIZE		(1 << 14)
+
+/**
+ * @internal
+ * @brief If the other end still receives what the socket had: it is called once in each wait of the caller.
+ *
+ * What the socket has is at most its send buffer, and each call that returns true after the first one takes
+ * #SOCKET_RECEIVES_MIN_SIZE bytes of it, so the calls that return true have an end.
+ *
+ * @param[in] sock_fd the file descriptor of a socket of TCP
+ * @param[in,out] before what the socket had in the last call, 0 for the first one, that only needs something pending
+ * @return false when nothing is pending, or when too little of it was acknowledged since the last call
+ */
+CERVER_HIDDEN bool socket_still_receives (const int sock_fd, int *before);
+
+/**
+ * @internal
  * @brief Waits until a full socket can be written again, its deadline ends or another thread sets a flag.
  *
  * The flag only ends the wait of a socket that is still full: the client of any other one is reading.

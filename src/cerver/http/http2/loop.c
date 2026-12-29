@@ -1810,6 +1810,7 @@ static void http2_loop_idle_link (Http2Connection *connection) {
 
 	connection->idle = true;
 	connection->idle_since = http2_time ();
+	connection->idle_queued = 0;
 	connection->idle_next = NULL;
 	connection->idle_previous = loop->http2_idle_last;
 
@@ -2441,7 +2442,10 @@ static void http2_loop_expire_connection (Http2Connection *connection, const dou
 			http2_loop_drain (connection);
 		}
 
-		else if (http2_loop_can_expire (connection) && (now >= http2_loop_idle_deadline (connection))) {
+		else if (
+			http2_loop_can_expire (connection) && (now >= http2_loop_idle_deadline (connection))
+			&& !http2_connection_idle_receives (connection, http2_time ())
+		) {
 			http2_loop_drain (connection);
 		}
 	}
