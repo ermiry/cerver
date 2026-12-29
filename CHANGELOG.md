@@ -1,13 +1,9 @@
-We recommend to update every server that gets requests from the internet. The code of an application does not change, and it does not need to be built again.
+Cerver 2.0.13 changes how a connection is closed after its request was rejected. The code of an application does not change, and it does not need to be built again.
 
 ## Changed
-- The query of a request, and its form, can have 4096 fields at most. A request with more is answered with a 400, and its connection is closed
-- `http_pairs_set_max ()` sets another limit for the whole process, and with 0 there is none
-- `http_parse_query_into_pairs ()` returns `NULL` for a query with more fields than the limit
+- The rest of a request that was rejected before its body arrived is read for up to 30 seconds, or 5 without data, before its connection is closed
+- A thread of the cerver, `cerver-rejected`, waits for those clients, and the ones that handle the requests do not
 
-## The branches of the 2.0
-- Its development is in the branch `http-work`, and its releases in `http-2.0`
-
-## To update from the 2.0.11
-- Set a bigger limit if a query or a form of your application has more than 4096 fields
+## To update from the 2.0.12
+- Leave room for up to 288 more connections in the limit of open files
 - Every change is in `incompatibilities.md`

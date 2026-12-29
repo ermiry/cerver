@@ -229,6 +229,8 @@ HttpCerver *http_cerver_new (void) {
 		http_cerver->trace_context = HTTP_CERVER_DEFAULT_TRACE_CONTEXT;
 
 		http_cerver->metrics = NULL;
+
+		http_cerver->rejected = http_rejected_create ();
 	}
 
 	return http_cerver;
@@ -241,6 +243,8 @@ void http_cerver_delete (void *http_cerver_ptr) {
 		HttpCerver *http_cerver = (HttpCerver *) http_cerver_ptr;
 
 		http_health_delete (http_cerver->health);
+
+		http_rejected_delete (http_cerver->rejected);
 
 		dlist_delete (http_cerver->static_paths);
 

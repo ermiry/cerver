@@ -1374,6 +1374,8 @@ static void disconnect_wait_value (const unsigned int *counter, const unsigned i
 
 }
 
+static const char *rejected_request = { "NOT A REQUEST\r\n\r\n" };
+
 static const char *ok_request = { "GET /ok HTTP/1.1\r\nHost: localhost\r\n\r\n" };
 
 // a new request is answered after every case,
@@ -1428,6 +1430,20 @@ static void disconnect_server_ready (DisconnectServer *server) {
 	disconnect_wait_value (&disconnect_handled, handled + 1);
 
 	server->thpool = server->cerver->thpool;
+
+	disconnect_wait_idle (server);
+
+}
+
+// the thread that waits for the clients of rejected requests starts with the first one, and its cerver keeps its fds
+static void disconnect_server_reject (const DisconnectServer *server) {
+
+	const int fd = disconnect_connect (server->port, false);
+	disconnect_send (fd, rejected_request, strlen (rejected_request));
+
+	char response[DISCONNECT_RESPONSE_SIZE] = { 0 };
+	(void) disconnect_read (fd, DISCONNECT_RESPONSE_SIZE - 1, response, DISCONNECT_RESPONSE_SIZE - 1);
+	(void) close (fd);
 
 	disconnect_wait_idle (server);
 
@@ -1846,7 +1862,14 @@ static void disconnect_counters_expect (
 // the cerver closed every connection of the case and its uploads path is empty
 static void disconnect_resources_expect (const size_t fds, const char *description) {
 
-	const size_t fds_after = disconnect_open_fds ();
+	// the connection of a rejected request can be closed after its job
+	const double deadline = test_wait_now () + (double) disconnect_wait_seconds ();
+	size_t fds_after = disconnect_open_fds ();
+	while ((fds_after != fds) && (test_wait_now () < deadline)) {
+		disconnect_sleep ();
+		fds_after = disconnect_open_fds ();
+	}
+
 	if (fds_after != fds) {
 		(void) fprintf (stderr, "disconnect case: %s - fds %zu before, %zu after\n", description, fds, fds_after);
 	}
@@ -2964,6 +2987,7 @@ void http_tests_disconnect (void) {
 
 	DisconnectOptions options = disconnect_options_default ();
 	disconnect_server = disconnect_server_start (&options);
+	disconnect_server_reject (disconnect_server);
 
 	disconnect_models_create (disconnect_server->http_cerver);
 
