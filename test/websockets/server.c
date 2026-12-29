@@ -1819,11 +1819,15 @@ static void server_test_park_go (const ServerTest *server) {
 	const double deadline = test_wait_now () + (double) TEST_WAIT_SECONDS;
 
 	test_counter_add (&server_test_park_goes);
-	while (thpool_get_num_threads_working (server->cerver->thpool) && (test_wait_now () < deadline)) {
+
+	// it is read once in each round: the loop can give the pool the work of the connection right after it
+	unsigned int working = thpool_get_num_threads_working (server->cerver->thpool);
+	while (working && (test_wait_now () < deadline)) {
 		(void) nanosleep (&interval, NULL);
+		working = thpool_get_num_threads_working (server->cerver->thpool);
 	}
 
-	test_check_unsigned_eq (thpool_get_num_threads_working (server->cerver->thpool), 0, NULL);
+	test_check_unsigned_eq (working, 0, NULL);
 
 	__atomic_store_n (&http_web_socket_park_hook, NULL, __ATOMIC_SEQ_CST);
 
