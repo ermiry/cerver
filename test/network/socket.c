@@ -55,6 +55,9 @@
 #define SOCKET_TEST_LONG_TIMEOUT			64
 // less than what a send lets the others go first
 #define SOCKET_TEST_TURN_NANOSECONDS		100000000
+// the milliseconds, less than the longest wait for a turn
+#define SOCKET_TEST_TURN_STOPPED			500
+#define SOCKET_TEST_STOP_TIMEOUT			2
 
 #define SOCKET_TEST_FILE_TEMPLATE			"/tmp/cerver-socket-XXXXXX"
 #define SOCKET_TEST_FILE_PATH_SIZE			64
@@ -425,7 +428,80 @@ static void test_socket_send_turn (void) {
 		test_check_unsigned_eq (turn.locked, 1, NULL);
 	}
 
+	// a thread whose stop ended its sends does not wait for the others
+	const bool stopped = true;
+	socket_send_set_stop (&stopped, SOCKET_TEST_STOP_TIMEOUT);
+	const struct timespec interval = { 0, SOCKET_TEST_TURN_NANOSECONDS };
+	while (!socket_send_stop_expired ()) (void) nanosleep (&interval, NULL);
+
+	__atomic_store_n (&turn.socket->send_waiting, 1, __ATOMIC_SEQ_CST);
+
+	struct timespec start = { 0, 0 };
+	(void) clock_gettime (CLOCK_MONOTONIC, &start);
+	socket_send_give_turn (turn.socket);
+	test_check (socket_test_elapsed (&start) < SOCKET_TEST_TURN_STOPPED, "the stop did not end the wait");
+
+	socket_send_set_stop (NULL, 0);
 	socket_delete (turn.socket);
+
+}
+
+// the waits of a send end when the time of a stop does, and go on until their deadline without one
+static void test_socket_send_stop (void) {
+
+	int fds[2];
+	socket_test_pair (fds);
+
+	Socket *socket = socket_create (fds[0]);
+	socket->accepted = true;
+	char *buffer = socket_test_buffer_create (SOCKET_TEST_LARGE_SIZE);
+
+	bool stopped = false;
+	socket_send_set_stop (&stopped, SOCKET_TEST_SHORT_TIMEOUT);
+	test_check_false (socket_send_stop_expired ());
+
+	struct timespec start = { 0, 0 };
+	(void) clock_gettime (CLOCK_MONOTONIC, &start);
+
+	int error = 0;
+	test_check_unsigned_eq (socket_send_buffer (
+		socket, buffer, SOCKET_TEST_LARGE_SIZE, 0, SOCKET_TEST_STOP_TIMEOUT, NULL, &error
+	), 1, NULL);
+	test_check_int_eq (error, EAGAIN, NULL);
+	test_check (
+		socket_test_elapsed (&start) >= ((SOCKET_TEST_STOP_TIMEOUT * SOCKET_MILLISECONDS_PER_SECOND) - 1),
+		"the send did not wait until its deadline"
+	);
+
+	// the buffer of the socket is full, and another thread has the mutex
+	(void) pthread_mutex_lock (socket->write_mutex);
+	__atomic_store_n (&stopped, true, __ATOMIC_SEQ_CST);
+	(void) clock_gettime (CLOCK_MONOTONIC, &start);
+
+	test_check_false (socket_send_lock (socket, SOCKET_TEST_LONG_TIMEOUT));
+	test_check_unsigned_eq (socket_send_buffer (
+		socket, buffer, SOCKET_TEST_LARGE_SIZE, 0, SOCKET_TEST_LONG_TIMEOUT, NULL, &error
+	), 1, NULL);
+	test_check_int_eq (error, EAGAIN, NULL);
+	test_check_true (socket_send_stop_expired ());
+	test_check (
+		socket_test_elapsed (&start) < (SOCKET_TEST_LONG_TIMEOUT * SOCKET_MILLISECONDS_PER_SECOND),
+		"the sends waited until their deadline"
+	);
+
+	(void) pthread_mutex_unlock (socket->write_mutex);
+	test_check_true (socket_send_lock (socket, SOCKET_TEST_LONG_TIMEOUT));
+	(void) pthread_mutex_unlock (socket->write_mutex);
+
+	// without seconds only the deadlines of the sends end them
+	socket_send_set_stop (&stopped, 0);
+	test_check_false (socket_send_stop_expired ());
+
+	socket_send_set_stop (NULL, 0);
+	free (buffer);
+	(void) close (fds[0]);
+	(void) close (fds[1]);
+	socket_delete (socket);
 
 }
 
@@ -933,6 +1009,8 @@ void socket_tests (void) {
 
 	test_socket_send_lock ();
 	test_socket_send_turn ();
+
+	test_socket_send_stop ();
 
 	test_socket_send_file_limit ();
 
