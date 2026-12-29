@@ -3,6 +3,26 @@
 The changes of each version that can break code, binaries or peers built with the version before it, the newest first.
 Unlike `CHANGELOG.md`, which only has the current version, every entry stays here.
 
+## 2.2b-3 (from 2.2b-2)
+
+`Socket` has new fields at its end, so it changes its size; the new one of `Cerver` does not change its size. The offsets
+of the other fields are the same and the library allocates both: an application only needs to be built again when it uses
+`sizeof (Socket)`, or has a `Socket` inside a struct of its own.
+
+- **A send of the main poll waits at most one second for a client:** with `CERVER_HANDLER_TYPE_POLL`, and while a
+  connection waits to authenticate with any handler type, a client that asks and does not read loses its connection
+  after that time, and not after the send timeout (32 seconds by default). Meanwhile no other client was answered. A
+  file only needs that the client takes some of it in each second. A slow client can be cut by a big packet: change
+  the limit with `cerver_set_poll_send_timeout_milliseconds ()`, 0 is the behavior of before.
+- **When another thread is sending to that client,** the send of the poll fails after the same time, and the client
+  stays connected.
+- **The stop of a cerver ends the sends of its main poll** after the drain timeout, when they had more time left.
+  Before, `cerver_start ()` did not return until their send timeout.
+- **The header of a part of a `multipart/form-data` request can have up to 16 params** (the `name`, the `filename` and
+  the others of its `Content-Disposition`), and so can the `Content-Type` of the request. A request that goes over it in
+  any of them is answered with 400 and its handler does not run; its connection is closed, and in HTTP/2 only its stream
+  ends.
+
 ## 2.2b-2 (from 2.2b-1)
 
 An application does not need to be built again: the API only has two new functions.
