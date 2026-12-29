@@ -3,6 +3,16 @@
 The changes of each version that can break code, binaries or peers built with the version before it, the newest first.
 Unlike `CHANGELOG.md`, which only has the current version, every entry stays here.
 
+## 2.0.14 (from 2.0.13)
+
+An application does not need to be built again: nothing of the API changes.
+
+- **The header of a part of a `multipart/form-data` request can have up to 16 params** (the `name`, the `filename` and
+  the others of its `Content-Disposition`), and so can the `Content-Type` of the request. A request that goes over it
+  in any of them is answered with 400 and its handler does not run; its connection is closed.
+- **`cerver_teardown ()` waits for the calls to `cerver_shutdown ()` that already started in other threads.** It can
+  take up to 4 more seconds when one of them does not return.
+
 ## 2.0.13 (from 2.0.12)
 
 An application does not need to be built again: no function of the API changes, and the new field of `HttpCerver` is the
