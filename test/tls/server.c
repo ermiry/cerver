@@ -3146,20 +3146,33 @@ static void test_server_last_answer (const TestCertificates *certificates) {
 #define SERVER_PINGS_MESSAGE_SIZE			(1 << 14)
 #define SERVER_PINGS_MESSAGES				(1 << 12)
 
-// sends messages until the queue has no place for their echoes, and reads what the cerver counted
-static void server_pings_full (
-	HttpCerver *http_cerver, const RawTls *raw, const u64 dropped, HttpWebSocketStats *stats
-) {
+// the message that comes with a ping
+#define SERVER_PINGS_ECHO_SIZE				100
+
+// the buffers of the sockets that are full with a few echoes
+#define SERVER_PINGS_BUFFER					(1 << 13)
+
+// sends a message, that has its echo
+static void server_pings_message (const RawTls *raw) {
 
 	unsigned char message[sizeof (server_flood_frame_mask) * 2 + SERVER_PINGS_MESSAGE_SIZE] = {
 		0x82, 0xfe, SERVER_PINGS_MESSAGE_SIZE >> 8, SERVER_PINGS_MESSAGE_SIZE & 0xff
 	};
 
+	size_t written = 0;
+	test_check_int_eq (SSL_write_ex (raw->ssl, message, sizeof (message), &written), 1, NULL);
+	(void) usleep (1 << 10);
+
+}
+
+// sends messages until the queue has no place for their echoes, and reads what the cerver counted
+static void server_pings_full (
+	HttpCerver *http_cerver, const RawTls *raw, const u64 dropped, HttpWebSocketStats *stats
+) {
+
 	(void) memset (stats, 0, sizeof (HttpWebSocketStats));
 	for (unsigned int sent = 0; (stats->n_dropped < dropped) && (sent < SERVER_PINGS_MESSAGES); sent++) {
-		size_t written = 0;
-		test_check_int_eq (SSL_write_ex (raw->ssl, message, sizeof (message), &written), 1, NULL);
-		(void) usleep (1 << 10);
+		server_pings_message (raw);
 		test_check_unsigned_eq (http_cerver_web_socket_get_stats (http_cerver, stats), 0, NULL);
 	}
 
@@ -3222,6 +3235,70 @@ static void test_server_pings (const TestCertificates *certificates) {
 	test_check (stats.n_queued_bytes <= (SERVER_PINGS_QUEUE << 1), "the pongs made the queue bigger than its limit");
 
 	server_pings_last (raw, ping + SERVER_PINGS_HEAD);
+
+	raw_tls_close (raw);
+	server_stop (server);
+
+}
+
+// the socket of the cerver for the connection of a client, both are of this process
+static int server_pings_socket (const RawTls *raw) {
+
+	struct sockaddr_in address;
+	(void) memset (&address, 0, sizeof (address));
+	socklen_t size = sizeof (address);
+	test_check_int_eq (getsockname (raw->fd, (struct sockaddr *) &address, &size), 0, NULL);
+
+	int found = -1;
+	for (int fd = 0; (found < 0) && (fd < (int) sysconf (_SC_OPEN_MAX)); fd++) {
+		struct sockaddr_in peer;
+		(void) memset (&peer, 0, sizeof (peer));
+		size = sizeof (peer);
+		if (!getpeername (fd, (struct sockaddr *) &peer, &size) && (peer.sin_port == address.sin_port)) found = fd;
+	}
+
+	test_check_int_gt (found, -1);
+
+	return found;
+
+}
+
+// a pong has its place in the queue before the echo of the message that came with its ping: both are in the same record
+static void test_server_pings_echo (const TestCertificates *certificates) {
+
+	TlsServer *server = server_start (server_settings (certificates));
+
+	RawTlsOptions options = server_options (certificates);
+	RawTls *raw = raw_tls_connect (server->port, &options);
+	test_check_true (raw->connected);
+	server_read_timeout (raw);
+	test_check_unsigned_eq (raw_tls_request (raw, server_flood_socket_request, NULL, 0), 101, NULL);
+
+	const int buffer = SERVER_PINGS_BUFFER;
+	test_check_int_eq (setsockopt (raw->fd, SOL_SOCKET, SO_RCVBUF, &buffer, sizeof (int)), 0, NULL);
+	test_check_int_eq (setsockopt (server_pings_socket (raw), SOL_SOCKET, SO_SNDBUF, &buffer, sizeof (int)), 0, NULL);
+
+	unsigned char sent[(SERVER_PINGS_HEAD * 2) + HTTP_WEB_SOCKET_CONTROL_MAX_SIZE + SERVER_PINGS_ECHO_SIZE] = {
+		0x89, 0x80 | HTTP_WEB_SOCKET_CONTROL_MAX_SIZE
+	};
+	unsigned char *message = sent + SERVER_PINGS_HEAD + HTTP_WEB_SOCKET_CONTROL_MAX_SIZE;
+	(void) memset (sent + SERVER_PINGS_HEAD, 'p', HTTP_WEB_SOCKET_CONTROL_MAX_SIZE);
+	message[0] = 0x82;
+	message[1] = 0x80 | SERVER_PINGS_ECHO_SIZE;
+
+	// the client does not read, so the socket is full once an echo stays in the queue
+	HttpWebSocketStats stats;
+	(void) memset (&stats, 0, sizeof (HttpWebSocketStats));
+	const HttpCerver *http_cerver = (const HttpCerver *) server->cerver->cerver_data;
+	for (unsigned int idx = 0; !stats.n_queued_bytes && (idx < SERVER_PINGS_MESSAGES); idx++) {
+		server_pings_message (raw);
+		test_check_unsigned_eq (http_cerver_web_socket_get_stats (http_cerver, &stats), 0, NULL);
+	}
+
+	size_t written = 0;
+	test_check_int_eq (SSL_write_ex (raw->ssl, sent, sizeof (sent), &written), 1, NULL);
+
+	server_pings_last (raw, sent + SERVER_PINGS_HEAD);
 
 	raw_tls_close (raw);
 	server_stop (server);
@@ -3910,6 +3987,7 @@ static void server_tests (const TestCertificates *certificates) {
 	test_server_answers (certificates);
 	test_server_last_answer (certificates);
 	test_server_pings (certificates);
+	test_server_pings_echo (certificates);
 
 	test_server_drain_unread_types (certificates);
 	test_server_slow_types (certificates);
