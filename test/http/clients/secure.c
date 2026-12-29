@@ -842,6 +842,35 @@ static void test_client_secure_resume (void) {
 
 }
 
+// the protocols of a client can change after its first request was created: it is sent with the ones of then
+static void test_client_secure_changed (void) {
+
+	const SecureScript script = secure_script_default ();
+	SecureScriptServer *server = secure_script_start (&script);
+
+	CerverHttpClient *client = secure_client_create ();
+
+	CerverHttpClientRequest *request = cerver_http_client_request_create (
+		client, REQUEST_METHOD_GET, secure_client_url (secure_client_name, server->port, "/")
+	);
+	test_check_ptr (request);
+
+	cerver_http_client_set_http2 (client, CERVER_HTTP_CLIENT_HTTP2_NEVER);
+
+	test_check_unsigned_eq (cerver_http_client_request_perform (request), 0, NULL);
+
+	const CerverHttpClientResponse *response = cerver_http_client_request_response (request);
+	test_check_unsigned_eq (cerver_http_client_response_error (response), CERVER_HTTP_CLIENT_ERROR_NONE, NULL);
+	test_check_unsigned_eq (cerver_http_client_response_status (response), SECURE_CLIENT_STATUS_OK, NULL);
+
+	cerver_http_client_request_delete (request);
+
+	cerver_http_client_delete (client);
+
+	secure_script_stop (server);
+
+}
+
 // a server that chooses HTTP/1.1: the requests that are sent together wait for the first connection, and then
 // each one goes in its own, up to the limit of the client
 static void test_client_secure_http1 (void) {
@@ -984,6 +1013,7 @@ static void secure_client_tests_run (void) {
 	test_run (test_client_secure_certificates);
 	test_run (test_client_secure_close);
 	test_run (test_client_secure_resume);
+	test_run (test_client_secure_changed);
 	test_run (test_client_secure_http1);
 	test_run (test_client_secure_http2);
 	test_run (test_client_secure_silent);

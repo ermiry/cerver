@@ -899,9 +899,13 @@ static u8 http_client_request_start (CerverHttpClientRequest *request) {
 
 	const bool multiplexed = request->negotiated || (http2 == CERVER_HTTP_CLIENT_HTTP2_PRIOR_KNOWLEDGE);
 
+	// the protocols that its client offers could change after the request was created, and its TLS with them: from
+	// here on they do not
+	const bool ready = !request->secure || http_client_tls_context (request->client);
+
 	// the header block of HTTP/2 depends on the ones before it in its connection: it is written by its loop. The
 	// bytes of HTTP/1.1 are also written for a request that can end up in a connection of it
-	if ((multiplexed && !request->negotiated) || !http_client_request_write (request)) {
+	if (ready && ((multiplexed && !request->negotiated) || !http_client_request_write (request))) {
 		http_client_response_start (request);
 
 		if (multiplexed) {
