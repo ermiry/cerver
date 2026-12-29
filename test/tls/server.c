@@ -134,6 +134,11 @@
 
 // the early data that a client sends
 #define SERVER_EARLY_DATA_SIZE				(1 << 14)
+// the responses to the requests of a flight, the flight, and the bytes of a request that go in it
+#define SERVER_EARLY_RESPONSES_SIZE			(1 << 14)
+#define SERVER_EARLY_FLIGHT_SIZE			(1 << 10)
+#define SERVER_EARLY_STATUSES				(1 << 2)
+#define SERVER_EARLY_PIECE					(1 << 5)
 
 // the deadline of the handshake of the test of the timeout
 #define SERVER_SHORT_HANDSHAKE				(1 << 8)
@@ -445,6 +450,7 @@ static void server_routes (HttpCerver *http_cerver) {
 	(void) http_group_get (root, "held", server_held_handler);
 	(void) http_group_get (root, "cut", server_cut_handler);
 	(void) http_group_post (root, "echo", server_echo);
+	(void) http_group_post (root, "early", server_counted);
 	(void) http_group_get (root, "name", server_name);
 	(void) http_group_get (root, "certificate", server_certificate);
 	(void) http_group_get (root, "large", server_large_handler);
@@ -1142,6 +1148,119 @@ static void test_server_early_data (const TestCertificates *certificates) {
 	const TlsStats stats = server_stats (server);
 	test_check_true (stats.early_data_accepted >= 1);
 	test_check_true (stats.early_data_rejected >= 2);
+
+	server_stop (server);
+
+}
+
+// every response that the cerver sends until it closes the connection
+static unsigned int server_early_statuses (RawTls *raw, unsigned int *statuses, const unsigned int size) {
+
+	char *responses = (char *) calloc (1, SERVER_EARLY_RESPONSES_SIZE);
+	test_check_ptr (responses);
+
+	size_t used = 0;
+	size_t read = 0;
+	while (
+		(used < (SERVER_EARLY_RESPONSES_SIZE - 1))
+		&& (SSL_read_ex (raw->ssl, responses + used, SERVER_EARLY_RESPONSES_SIZE - 1 - used, &read) == 1)
+	) used += read;
+
+	ERR_clear_error ();
+
+	unsigned int count = 0;
+	for (const char *found = strstr (responses, "HTTP/1.1 "); found; found = strstr (found + 1, "HTTP/1.1 ")) {
+		if (count < size) statuses[count] = (unsigned int) atoi (found + strlen ("HTTP/1.1 "));
+
+		count += 1;
+	}
+
+	free (responses);
+
+	return count;
+
+}
+
+// a connection with early data, and the responses to it and to what its client sends after the handshake
+static unsigned int server_early_exchange (
+	const TlsServer *server, const TestCertificates *certificates,
+	const char *early, const char *later, unsigned int *statuses, const unsigned int size
+) {
+
+	RawTlsOptions options = server_options (certificates);
+	options.session = server_session (server, &options);
+	options.early_data = early;
+
+	RawTls *raw = raw_tls_connect (server->port, &options);
+	test_check_true (raw->connected);
+	test_check_true (raw->early_accepted);
+
+	size_t written = 0;
+	if (later) test_check_true (SSL_write_ex (raw->ssl, later, strlen (later), &written) == 1);
+
+	const unsigned int count = server_early_statuses (raw, statuses, size);
+
+	raw_tls_close (raw);
+
+	SSL_SESSION_free (options.session);
+
+	return count;
+
+}
+
+// every request that has a byte of the early data is one of it, not only the first one of its connection: the ones
+// that come behind it in the same flight, and the one that starts in it and ends after the handshake
+static void test_server_early_requests (const TestCertificates *certificates) {
+
+	static const char *get = "GET /hello HTTP/1.1\r\nHost: localhost\r\n\r\n";
+	static const char *post = "POST /early HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Length: 2\r\n\r\nhi";
+
+	char flight[SERVER_EARLY_FLIGHT_SIZE];
+	unsigned int statuses[SERVER_EARLY_STATUSES] = { 0 };
+
+	// a cerver that closes each connection after its response never gets to the second request
+	if (server_handler_type == CERVER_HANDLER_TYPE_POLL) return;
+
+	TlsSettings *settings = server_settings (certificates);
+	test_check_unsigned_eq (tls_settings_set_early_data (settings, SERVER_EARLY_DATA_SIZE), 0, NULL);
+
+	TlsServer *server = server_start_kept (settings, true);
+
+	__atomic_store_n (&server_counted_runs, 0, __ATOMIC_SEQ_CST);
+
+	// a request that is not idempotent behind an idempotent one
+	(void) snprintf (flight, sizeof (flight), "%s%s", get, post);
+	test_check_unsigned_eq (server_early_exchange (server, certificates, flight, NULL, statuses, SERVER_EARLY_STATUSES), 2, NULL);
+	test_check_unsigned_eq (statuses[0], 200, NULL);
+	test_check_unsigned_eq (statuses[1], 425, NULL);
+
+	// and behind two of them
+	(void) snprintf (flight, sizeof (flight), "%s%s%s", get, get, post);
+	test_check_unsigned_eq (server_early_exchange (server, certificates, flight, NULL, statuses, SERVER_EARLY_STATUSES), 3, NULL);
+	test_check_unsigned_eq (statuses[0], 200, NULL);
+	test_check_unsigned_eq (statuses[1], 200, NULL);
+	test_check_unsigned_eq (statuses[2], 425, NULL);
+
+	// one that starts in the early data and ends after the handshake
+	(void) snprintf (flight, sizeof (flight), "%s%.*s", get, SERVER_EARLY_PIECE, post);
+	test_check_unsigned_eq (
+		server_early_exchange (server, certificates, flight, post + SERVER_EARLY_PIECE, statuses, SERVER_EARLY_STATUSES), 2, NULL
+	);
+	test_check_unsigned_eq (statuses[0], 200, NULL);
+	test_check_unsigned_eq (statuses[1], 425, NULL);
+
+	test_check_unsigned_eq (__atomic_load_n (&server_counted_runs, __ATOMIC_SEQ_CST), 0, "no handler of them ran");
+
+	// a request that arrives whole after the handshake is not of the early data
+	test_check_unsigned_eq (server_early_exchange (server, certificates, get, post, statuses, SERVER_EARLY_STATUSES), 2, NULL);
+	test_check_unsigned_eq (statuses[0], 200, NULL);
+	test_check_unsigned_eq (statuses[1], 200, NULL);
+	test_check_unsigned_eq (__atomic_load_n (&server_counted_runs, __ATOMIC_SEQ_CST), 1, NULL);
+
+	// every request that was answered from the early data is counted
+	const TlsStats stats = server_stats (server);
+	test_check_unsigned_eq ((unsigned int) stats.early_data_accepted, 5, NULL);
+	test_check_unsigned_eq ((unsigned int) stats.early_data_rejected, 3, NULL);
 
 	server_stop (server);
 
@@ -3298,6 +3417,7 @@ static void server_tests (const TestCertificates *certificates) {
 	test_server_session_names (certificates);
 	test_server_ticket_rotation (certificates);
 	test_server_early_data (certificates);
+	test_server_early_requests (certificates);
 	test_server_reload (certificates);
 	test_server_reload_signal_and_watch (certificates);
 	test_server_reload_signal_models (certificates);
