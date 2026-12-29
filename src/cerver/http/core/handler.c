@@ -3000,11 +3000,13 @@ static bool http_receive_thread_is_needed (const HttpReceive *http_receive) {
 // the connection can handle another request: the cerver keeps its connections, the client asked for it,
 // the connection has not reached its requests and the cerver is not stopping
 // the bytes that follow an upgrade are not a request
+// a response that was written before the end of its request, by its authentication, already said that it is closed
 static bool http_receive_keep_alive_allowed (const HttpReceive *http_receive) {
 
 	const HttpCerver *http_cerver = http_receive->http_cerver;
 
 	return http_cerver->keep_alive
+		&& !http_receive->responded
 		&& http_receive->keep_alive_requested
 		&& !http_receive->message.upgrade
 		&& (
