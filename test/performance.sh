@@ -16,6 +16,13 @@ POST_MAX_ALLOCATIONS=0
 
 HANDLER=events
 
+# the event loops of the bench server. Each one keeps the connections that end for the next ones, as many as it
+# had at once (two allocations in each new one), so with a loop for each processor the same requests create more
+# connections in a bigger machine: 0 to 5 allocations in 1024 requests with one loop, up to 36 with 4 and up to
+# 121 with 16. With one, the connections of the warm-up are the ones of the load, and the slack does not depend
+# on the machine
+EVENT_LOOPS=1
+
 BACKENDS=(${BACKENDS:-uring epoll})
 BACKEND=${BACKENDS[0]}
 
@@ -35,7 +42,7 @@ JSON_BODY='{"name": "cerver", "values": [1, 2, 3]}'
 AUTH_PATH=/bench/auth
 AUTH_SECRET=0123456789abcdef0123456789abcdef
 AUTH_TOKEN=eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpZCI6ImJlbmNoIn0.3TAmk5kUhCB7ekKomaB0Lj3TleEkd8jvyTzPU72RMT8
-AUTH_MAX_ALLOCATIONS=1
+AUTH_MAX_ALLOCATIONS=0
 
 WEB_SOCKET_PATH=/ws/echo
 WEB_SOCKET_SIZE=64
@@ -82,7 +89,7 @@ server_start () {
 
 	[ "$LOOP" -ne 0 ] && handlers=loop
 
-	BENCH_BACKEND=$BACKEND BENCH_HANDLERS=$handlers "$@" ./benchmarks/bin/server $PORT $THREADS $HANDLER > "$log" 2>&1 &
+	BENCH_BACKEND=$BACKEND BENCH_HANDLERS=$handlers "$@" ./benchmarks/bin/server $PORT $THREADS $HANDLER $EVENT_LOOPS > "$log" 2>&1 &
 	SERVER_PID=$!
 
 	wait_until "$ready" is_listening $PORT || { echo "the bench server with $(mode_name) did not start"; tail -n 8 "$log"; exit 1; }
