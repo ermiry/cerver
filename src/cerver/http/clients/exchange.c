@@ -2472,7 +2472,7 @@ static bool http_client_resolve_submit (CerverHttpClientRequest *request) {
 }
 
 // the address of a host that is a name is looked for outside of the loop: getaddrinfo () waits
-static void http_client_exchange_resolve (CerverHttpClientRequest *request) {
+static void http_client_exchange_resolve (CerverHttpClientRequest *request, HttpClientPool *pool) {
 
 	CerverHttpClient *client = request->client;
 
@@ -2483,7 +2483,15 @@ static void http_client_exchange_resolve (CerverHttpClientRequest *request) {
 	// the thread still uses the request after it gave it back
 	(void) cerver_http_client_request_reference (request);
 
-	if (!http_client_resolve_submit (request)) {
+	if (http_client_resolve_submit (request)) {
+		// what the thread found is taken in another turn of this loop
+		if (pool) {
+			request->resolve_next = pool->resolving;
+			pool->resolving = request;
+		}
+	}
+
+	else {
 		cerver_http_client_request_release (request);
 
 		(void) __atomic_sub_fetch (&client->n_resolving, 1, __ATOMIC_SEQ_CST);
@@ -2606,10 +2614,67 @@ static void http_client_exchange_resolved (CerverHttpClientRequest *request) {
 
 }
 
+// the ones that waited for the addresses of a request take what its thread found, also when that one ended before.
+// They are the ones of its loop, that keep their own time: each one that ended while it waited is only left
+static void http_client_resolve_share (CerverHttpClientRequest *request) {
+
+	HttpClientPool *pool = http_client_pool_of (request->client, request->source.loop);
+
+	// the next one that asks for the host does not wait for a request that has its answer
+	CerverHttpClientRequest **place = pool ? &pool->resolving : NULL;
+	while (place && *place && (*place != request)) place = &(*place)->resolve_next;
+	if (place && *place) *place = request->resolve_next;
+	request->resolve_next = NULL;
+
+	// in the order that they came
+	CerverHttpClientRequest *first = NULL;
+	while (request->resolve_waiters) {
+		CerverHttpClientRequest *waiter = request->resolve_waiters;
+		request->resolve_waiters = waiter->resolve_next;
+		waiter->resolve_next = first;
+		first = waiter;
+	}
+
+	while (first) {
+		CerverHttpClientRequest *waiter = first;
+		first = waiter->resolve_next;
+		waiter->resolve_next = NULL;
+
+		(void) memcpy (waiter->addresses, request->addresses, sizeof (waiter->addresses));
+		waiter->n_addresses = request->n_addresses;
+		waiter->resolve_code = request->resolve_code;
+
+		http_client_exchange_resolved (waiter);
+	}
+
+}
+
+// one thread looks for each host of a loop: many requests at once would fill the pool of the cerver, that has no
+// place for the ones that are left
+static void http_client_exchange_look (CerverHttpClientRequest *request) {
+
+	HttpClientPool *pool = http_client_pool_of (request->client, request->source.loop);
+
+	CerverHttpClientRequest *looks = pool ? pool->resolving : NULL;
+	while (looks && ((looks->port != request->port) || strcmp (looks->host, request->host))) looks = looks->resolve_next;
+
+	if (looks) {
+		request->state = HTTP_CLIENT_STATE_RESOLVE;
+
+		request->resolve_next = looks->resolve_waiters;
+		looks->resolve_waiters = request;
+	}
+
+	else {
+		http_client_exchange_resolve (request, pool);
+	}
+
+}
+
 static void http_client_exchange_connect (CerverHttpClientRequest *request) {
 
 	if (request->n_addresses || http_client_dns_lookup (request)) http_client_exchange_open (request);
-	else http_client_exchange_resolve (request);
+	else http_client_exchange_look (request);
 
 }
 
@@ -3420,6 +3485,8 @@ static void http_client_request_asked (CerverHttpClientRequest *request, const u
 	if ((asks & HTTP_CLIENT_ASK_START) && !cancelled) http_client_exchange_start (request);
 
 	if (asks & HTTP_CLIENT_ASK_RESOLVED) {
+		http_client_resolve_share (request);
+
 		// no thread has it anymore: it is left when it is cancelled
 		if (cancelled && !request->completed) request->state = HTTP_CLIENT_STATE_CONNECT;
 		else http_client_exchange_resolved (request);

@@ -573,6 +573,14 @@ typedef struct HttpClientPool {
 	HttpClientDnsEntry dns[HTTP_CLIENT_DNS_CACHE_SIZE];
 	/**
 	 * @internal
+	 * @brief The requests that have a thread that looks for their host, one for each host and port; only the loop
+	 * uses them.
+	 *
+	 * @since 3.0b-41
+	 */
+	struct _CerverHttpClientRequest *resolving;
+	/**
+	 * @internal
 	 * @brief The entry of #dns that the next host takes when it has none.
 	 *
 	 * @since 3.0b-14
@@ -757,6 +765,21 @@ struct _CerverHttpClientRequest {
 	unsigned int next_address;
 	/** @internal @brief What getaddrinfo () returned for its host, 0 when it found its addresses. */
 	int resolve_code;
+	/**
+	 * @internal
+	 * @brief The requests that wait for the addresses that this one looks for, the last one that came first.
+	 *
+	 * @since 3.0b-41
+	 */
+	struct _CerverHttpClientRequest *resolve_waiters;
+	/**
+	 * @internal
+	 * @brief The next one of the list that it is in: the ones of #resolve_waiters, or the ones of its pool that look
+	 * for a host.
+	 *
+	 * @since 3.0b-41
+	 */
+	struct _CerverHttpClientRequest *resolve_next;
 
 	/** @internal @brief The target of its request line: the path and the query of its url. */
 	char *target;
