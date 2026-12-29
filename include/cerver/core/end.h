@@ -46,6 +46,9 @@ CERVER_PRIVATE void cerver_stop_request (Cerver *cerver);
  * @retval 1 the cerver is NULL
  * @note It is async-signal-safe, like cerver_stop_request (): it does not log, cerver_start () logs the stop with
  * CERVER_DEBUG in its own thread.
+ * @note Any thread can call it. cerver_teardown () waits for the calls that already started before it releases the
+ * cerver, for up to #CERVER_DRAIN_GRACE_TIMEOUT seconds, and it does not release its memory when one did not return in
+ * them. A call that starts later uses a cerver that was released: the application stops calling it before.
  */
 CERVER_EXPORT u8 cerver_shutdown (Cerver *cerver);
 
