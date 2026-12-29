@@ -188,9 +188,10 @@ void key_value_pairs_print (const DoubleList *pairs) {
 }
 
 // a piece without a key or a value is not a pair
+// without a list the pair is only counted
 // returns 0 on success, 1 if the pair could not be allocated
 static u8 http_query_pairs_insert (
-	DoubleList *pairs,
+	DoubleList *pairs, size_t *count,
 	const char *key_first, const char *key_after,
 	const char *value_first, const char *value_after
 ) {
@@ -198,10 +199,14 @@ static u8 http_query_pairs_insert (
 	u8 retval = 0;
 
 	if (key_first && key_after && value_first && value_after) {
-		KeyValuePair *kvp = key_value_pair_create_pieces (key_first, key_after, value_first, value_after);
-		if (!kvp || dlist_insert_at_end (pairs, kvp)) {
-			key_value_pair_delete (kvp);
-			retval = 1;
+		*count += 1;
+
+		if (pairs) {
+			KeyValuePair *kvp = key_value_pair_create_pieces (key_first, key_after, value_first, value_after);
+			if (!kvp || dlist_insert_at_end (pairs, kvp)) {
+				key_value_pair_delete (kvp);
+				retval = 1;
+			}
 		}
 	}
 
@@ -209,10 +214,10 @@ static u8 http_query_pairs_insert (
 
 }
 
-// adds the pairs of the query to the list
+// adds the pairs of the query to the list, or only counts them when there is no list
 // returns 0 on success, 1 if one of them could not be allocated
 static u8 http_query_pairs_add (
-	DoubleList *pairs, const char *first, const char *last
+	DoubleList *pairs, size_t *count, const char *first, const char *last
 ) {
 
 	u8 errors = 0;
@@ -229,7 +234,7 @@ static u8 http_query_pairs_add (
 				if (value_first != NULL) value_after = walk;
 				else key_after = walk;
 
-				errors |= http_query_pairs_insert (pairs, key_first, key_after, value_first, value_after);
+				errors |= http_query_pairs_insert (pairs, count, key_first, key_after, value_first, value_after);
 
 				if (walk + 1 < last) key_first = walk + 1;
 				else key_first = NULL;
@@ -256,9 +261,23 @@ static u8 http_query_pairs_add (
 	if (value_first != NULL) value_after = walk;
 	else key_after = walk;
 
-	errors |= http_query_pairs_insert (pairs, key_first, key_after, value_first, value_after);
+	errors |= http_query_pairs_insert (pairs, count, key_first, key_after, value_first, value_after);
 
 	return errors;
+
+}
+
+static size_t http_pairs_max = HTTP_PAIRS_DEFAULT_MAX;
+
+void http_pairs_set_max (const size_t max) {
+
+	__atomic_store_n (&http_pairs_max, max, __ATOMIC_RELAXED);
+
+}
+
+size_t http_pairs_get_max (void) {
+
+	return __atomic_load_n (&http_pairs_max, __ATOMIC_RELAXED);
 
 }
 
@@ -266,9 +285,20 @@ u8 http_query_pairs_parse (
 	const char *first, const char *last, DoubleList **pairs
 ) {
 
+	*pairs = NULL;
+
+	// the pairs are counted before anything is created for them, with the walk that creates them
+	size_t count = 0;
+	(void) http_query_pairs_add (NULL, &count, first, last);
+
+	const size_t max = http_pairs_get_max ();
+	if (max && (count > max)) return HTTP_QUERY_PAIRS_TOO_MANY;
+
 	*pairs = dlist_init (key_value_pair_delete, NULL);
 
-	return *pairs ? http_query_pairs_add (*pairs, first, last) : 1;
+	count = 0;
+
+	return *pairs ? http_query_pairs_add (*pairs, &count, first, last) : 1;
 
 }
 

@@ -79,6 +79,34 @@ CERVER_PUBLIC void key_value_pairs_print (
 );
 
 /**
+ * @brief The pairs that a query or a form can have, see http_pairs_set_max ().
+ *
+ * @since 2.0.12
+ */
+#define HTTP_PAIRS_DEFAULT_MAX				(1 << 12)
+
+/**
+ * @brief Sets the pairs that the query of a request can have, and the ones of its form (a body with the type
+ * application/x-www-form-urlencoded): a request with more in one of them is answered with 400 and its handler does not
+ * run.
+ *
+ * The value is of the whole process, for every cerver of it, and it can be changed before or after they start; the
+ * requests that are being handled keep the one that they found.
+ *
+ * @param[in] max the pairs, #HTTP_PAIRS_DEFAULT_MAX by default; 0 for no limit
+ * @since 2.0.12
+ */
+CERVER_PUBLIC void http_pairs_set_max (const size_t max);
+
+/**
+ * @brief Returns the pairs that a query or a form can have (http_pairs_set_max ()).
+ *
+ * @return the pairs, 0 for no limit
+ * @since 2.0.12
+ */
+CERVER_PUBLIC size_t http_pairs_get_max (void);
+
+/**
  * @brief Parses the query of an url into a list of key value pairs.
  *
  * The pairs are split by '&' and their keys by the first '='; a piece without a '=' is not added.
@@ -87,7 +115,8 @@ CERVER_PUBLIC void key_value_pairs_print (
  *
  * @param[in] first the first character of the query
  * @param[in] last the character after the last one of the query
- * @return the new list of KeyValuePair, released with dlist_delete (); NULL for a NULL argument or without memory
+ * @return the new list of KeyValuePair, released with dlist_delete (), that is empty for a query without pairs; NULL
+ * for a NULL argument, without memory, and for a query with more pairs than http_pairs_get_max (), that is not parsed
  */
 CERVER_PUBLIC DoubleList *http_parse_query_into_pairs (
 	const char *first, const char *last
