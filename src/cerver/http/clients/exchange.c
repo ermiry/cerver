@@ -1610,6 +1610,19 @@ static bool http_client_secure_flush (HttpClientConnection *connection) {
 
 }
 
+// the last records of a connection that is about to be closed: they go when its socket takes them at once, and
+// nobody waits for them. A send of its backend would end with the connection
+static void http_client_secure_send_last (HttpClientConnection *connection) {
+
+	if (!(connection->source.handle.operations & EVENT_OPERATION_SEND)) {
+		size_t length = 0;
+		const char *records = tls_connection_output_peek (connection->tls, &length);
+
+		if (records) (void) send (connection->source.handle.fd, records, length, MSG_NOSIGNAL | MSG_DONTWAIT);
+	}
+
+}
+
 // a connection that is closed says so to its server. Its close_notify is always written: a session that ends
 // without it is not resumed by the next connection of its destination. It is sent when its socket takes it at once,
 // and nobody waits for it
@@ -1620,10 +1633,7 @@ static void http_client_secure_goodbye (HttpClientConnection *connection) {
 		&& !tls_connection_output_waiting (connection->tls);
 
 	if (connection->secured && (tls_connection_close (connection->tls) == TLS_STEP_DONE) && quiet) {
-		size_t length = 0;
-		const char *records = tls_connection_output_peek (connection->tls, &length);
-
-		if (records) (void) send (connection->source.handle.fd, records, length, MSG_NOSIGNAL | MSG_DONTWAIT);
+		http_client_secure_send_last (connection);
 	}
 
 }
@@ -1737,13 +1747,14 @@ static void http_client_secure_handshake (HttpClientConnection *connection) {
 		}
 	}
 
-	else {
-		const bool flushed = http_client_secure_flush (connection);
-		const int code = flushed ? 0 : errno;
+	else if (step != TLS_STEP_READ) {
+		http_client_secure_send_last (connection);
 
-		if (step != TLS_STEP_READ) http_client_secure_refused (connection, http_client_secure_error (connection), 0);
+		http_client_secure_refused (connection, http_client_secure_error (connection), 0);
+	}
 
-		else if (!flushed) http_client_secure_refused (connection, CERVER_HTTP_CLIENT_ERROR_TLS, code);
+	else if (!http_client_secure_flush (connection)) {
+		http_client_secure_refused (connection, CERVER_HTTP_CLIENT_ERROR_TLS, errno);
 	}
 
 }

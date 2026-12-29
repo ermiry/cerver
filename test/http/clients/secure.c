@@ -142,6 +142,8 @@ typedef struct SecureScriptServer {
 	unsigned int accepted;
 	unsigned int resumed;
 	unsigned int running;
+	// the handshakes that its clients ended with an alert
+	unsigned int alerts;
 
 } SecureScriptServer;
 
@@ -253,6 +255,13 @@ static void *secure_script_connection_thread (void *connection_ptr) {
 
 			if (server->script.close_notify) (void) SSL_shutdown (ssl);
 		}
+
+		// the reasons of the alerts that arrive go after this one
+		else if (ERR_GET_REASON (ERR_peek_error ()) > SSL_AD_REASON_OFFSET) {
+			test_counter_add (&server->alerts);
+		}
+
+		ERR_clear_error ();
 
 		// nothing is sent when it is released: a connection without its close_notify ends with its socket
 		SSL_set_quiet_shutdown (ssl, 1);
@@ -726,6 +735,11 @@ static void secure_client_check_refused (const char *chain, const char *key, con
 
 		cerver_http_client_delete (client);
 	}
+
+	// each server was told why: its connections ended with an alert
+	const unsigned int accepted = __atomic_load_n (&server->accepted, __ATOMIC_SEQ_CST);
+
+	test_check_unsigned_eq (test_wait_counter (&server->alerts, accepted, SECURE_CLIENT_WAIT * test_time_scale ()), accepted, NULL);
 
 	secure_script_stop (server);
 
