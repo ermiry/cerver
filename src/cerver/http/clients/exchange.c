@@ -83,7 +83,9 @@ static void http_client_connection_close (HttpClientConnection *connection);
 static void http_client_secure_goodbye (HttpClientConnection *connection);
 static bool http_client_secure_flush (HttpClientConnection *connection);
 static void http_client_multiplex_remove (HttpClientConnection *connection);
-static void http_client_multiplex_leave (HttpClientConnection *connection, CerverHttpClientRequest *request);
+static void http_client_multiplex_leave (
+	HttpClientConnection *connection, CerverHttpClientRequest *request, const bool given_up
+);
 static void http_client_multiplex_be_careful (HttpClientConnection *connection);
 static void http_client_multiplex_begin (HttpClientConnection *connection, CerverHttpClientRequest *request);
 static HttpClientConnection *http_client_exchange_take (CerverHttpClientRequest *request);
@@ -523,6 +525,8 @@ static void http_client_connection_free (HttpClientConnection *connection) {
 
 	tls_connection_delete (connection->tls);
 
+	cerver_http_client_request_release (connection->sending);
+
 	free (connection);
 
 	// before the connection stops counting: the thread that deletes the client releases its pools, with their
@@ -699,18 +703,32 @@ static void http_client_request_wake (CerverHttpClientRequest *request) {
 }
 
 // the loop leaves a request: the one of a handler is released, the one of a caller that waits is its again
+// One that is in the queue of its loop is left when the loop takes it from there
 static void http_client_request_release (CerverHttpClientRequest *request) {
 
 	CerverHttpClient *client = request->client;
 
 	request->state = HTTP_CLIENT_STATE_DONE;
 
-	event_loop_source_remove (&request->source);
+	(void) pthread_mutex_lock (&request->mutex);
 
-	if (request->blocking) http_client_request_wake (request);
-	else http_client_request_free (request);
+	const bool waits = request->given;
+	if (!waits) request->gone = true;
 
-	(void) __atomic_sub_fetch (&client->n_requests, 1, __ATOMIC_SEQ_CST);
+	(void) pthread_mutex_unlock (&request->mutex);
+
+	if (waits) {
+		event_loop_source_timer_clear (&request->source);
+	}
+
+	else {
+		event_loop_source_remove (&request->source);
+
+		if (request->blocking) http_client_request_wake (request);
+		else cerver_http_client_request_release (request);
+
+		(void) __atomic_sub_fetch (&client->n_requests, 1, __ATOMIC_SEQ_CST);
+	}
 
 }
 
@@ -722,12 +740,18 @@ static void http_client_request_finish (CerverHttpClientRequest *request) {
 
 }
 
-// takes its connection from a request, NULL without one
+// takes its connection from a request, NULL without one. The backend can still read the bytes of a send that did not
+// end: the connection, that is closed, keeps the request until then
 static HttpClientConnection *http_client_request_detach (CerverHttpClientRequest *request) {
 
 	HttpClientConnection *connection = request->connection;
 
 	request->connection = NULL;
+
+	const bool reads = connection && !connection->session && !connection->tls && !connection->sending
+		&& (connection->source.handle.operations & EVENT_OPERATION_SEND);
+
+	if (reads) connection->sending = cerver_http_client_request_reference (request);
 
 	return connection;
 
@@ -997,7 +1021,45 @@ bool http_client_response_body_add (
 
 }
 
-// the bytes of the body of a response: each piece that the parser gives is added to the body
+// what a handler of a request in pieces said: a request that it cancelled takes nothing more
+static bool http_client_response_goes_on (CerverHttpClientRequest *request, const bool taken) {
+
+	const bool goes_on = taken && !__atomic_load_n (&request->cancelled, __ATOMIC_SEQ_CST);
+
+	if (!goes_on) http_client_request_error (request, CERVER_HTTP_CLIENT_ERROR_CANCELLED, 0);
+
+	return goes_on;
+
+}
+
+bool http_client_response_headed (CerverHttpClientRequest *request) {
+
+	return http_client_response_goes_on (request, true)
+		&& (!request->on_head || http_client_response_goes_on (request, request->on_head (&request->response, request->data)));
+
+}
+
+bool http_client_response_piece (
+	CerverHttpClientRequest *request, const char *piece, const size_t length
+) {
+
+	bool taken = false;
+
+	if (!request->on_body) {
+		taken = http_client_response_body_add (request, piece, length);
+	}
+
+	else if (http_client_response_goes_on (request, true)) {
+		taken = http_client_response_goes_on (
+			request, request->on_body (&request->response, piece, length, request->data)
+		);
+	}
+
+	return taken;
+
+}
+
+// the bytes of the body of a response: each piece that the parser gives is taken at once
 static HttpClientFeed http_client_response_feed_body (
 	CerverHttpClientRequest *request, const char *data, const size_t length
 ) {
@@ -1021,7 +1083,7 @@ static HttpClientFeed http_client_response_feed_body (
 
 		switch (result) {
 			case CERVER_HTTP_PARSER_RESULT_BODY:
-				if (!http_client_response_body_add (request, piece, piece_length)) {
+				if (!http_client_response_piece (request, piece, piece_length)) {
 					feed = HTTP_CLIENT_FEED_FAILED;
 					reading = false;
 				}
@@ -1163,7 +1225,9 @@ static HttpClientFeed http_client_response_head_done (
 
 	http_client_response_head_terminate (response);
 
-	return http_client_response_feed_body (request, response->head + consumed, response->head_length - consumed);
+	return http_client_response_headed (request) ?
+		http_client_response_feed_body (request, response->head + consumed, response->head_length - consumed) :
+		HTTP_CLIENT_FEED_FAILED;
 
 }
 
@@ -1287,7 +1351,7 @@ static void http_client_exchange_done (CerverHttpClientRequest *request) {
 	if (connection) {
 		const bool reusable = cerver_http_parser_keep_alive (&request->response.parser)
 			&& !request->response.exceeded && !request->response.ended
-			&& (request->sent == request->output_length)
+			&& (request->sent == request->output_length) && http_client_parts_are_done (&request->parts)
 			&& !(connection->source.handle.operations & EVENT_OPERATION_SEND);
 
 		http_client_connection_release (connection, reusable);
@@ -1297,7 +1361,14 @@ static void http_client_exchange_done (CerverHttpClientRequest *request) {
 
 }
 
-// the request that was opening a connection ends by its time: the connection goes on with the first request that
+// the request gave up, or was told to: its connection did nothing wrong
+static bool http_client_error_is_of_request (const CerverHttpClientError error) {
+
+	return (error == CERVER_HTTP_CLIENT_ERROR_CANCELLED) || (error == CERVER_HTTP_CLIENT_ERROR_SEND);
+
+}
+
+// the request that was opening a connection ends by its time, or is cancelled: the connection goes on with the first request that
 // waits for it, that takes its addresses. HTTP/1.1 closes it, its requests open their own ones
 static bool http_client_connection_hand (HttpClientConnection *connection, const CerverHttpClientRequest *from) {
 
@@ -1331,11 +1402,12 @@ static void http_client_exchange_abandon (
 	CerverHttpClientRequest *request, HttpClientConnection *connection, const CerverHttpClientError error
 ) {
 
-	if (connection->session) http_client_multiplex_leave (connection, request);
+	const bool given_up = http_client_error_is_of_request (error);
 
-	else if ((error != CERVER_HTTP_CLIENT_ERROR_TIMEOUT) || !http_client_connection_hand (connection, request)) {
-		http_client_connection_close (connection);
-	}
+	const bool hands = given_up || (error == CERVER_HTTP_CLIENT_ERROR_TIMEOUT);
+
+	if (connection->session) http_client_multiplex_leave (connection, request, given_up);
+	else if (!hands || !http_client_connection_hand (connection, request)) http_client_connection_close (connection);
 
 }
 
@@ -1399,23 +1471,26 @@ static bool http_client_exchange_is_unsent (const CerverHttpClientRequest *reque
 
 // a connection that was kept can have been closed by its server at any moment: a request that found it like
 // that, before any byte of its response, is sent again in a new connection, once, with the place of its
-// destination that the one that was kept had. Once a byte of it can have left, only if its method allows it
+// destination that the one that was kept had. Once a byte of it can have left, only if its method allows it, and one
+// whose body started to go out in pieces does not have them anymore
 static void http_client_exchange_broken (
 	CerverHttpClientRequest *request, const CerverHttpClientError error, const int code, const bool unsent
 ) {
 
 	const HttpClientConnection *connection = request->connection;
 
-	if (
-		connection && connection->reused && !request->response.started && !request->retried
-		&& (unsent || http_client_method_is_idempotent (request->method))
-	) {
+	const bool again = connection && connection->reused && !request->response.started && !request->retried
+		&& !request->parts.taken && (unsent || http_client_method_is_idempotent (request->method));
+
+	if (again) {
 		request->retried = true;
 		request->sent = 0;
 		request->encrypted = 0;
 
 		// the end was the one of the connection that was kept: the new one can be kept after its response
 		request->response.ended = false;
+
+		request->stalled = false;
 
 		HttpClientConnection *broken = http_client_request_detach (request);
 
@@ -1445,7 +1520,7 @@ static bool http_client_exchange_send_secure (CerverHttpClientRequest *request) 
 		size_t written = 0;
 
 		switch (tls_connection_write (
-			connection->tls, request->output + request->encrypted, request->output_length - request->encrypted, &written
+			connection->tls, request->sending + request->encrypted, request->output_length - request->encrypted, &written
 		)) {
 			case TLS_STEP_DONE: request->encrypted += written; break;
 			case TLS_STEP_WRITE: full = true; break;
@@ -1461,16 +1536,25 @@ static bool http_client_exchange_send_secure (CerverHttpClientRequest *request) 
 
 }
 
-static void http_client_exchange_send (CerverHttpClientRequest *request) {
+static bool http_client_exchange_send_clear (const CerverHttpClientRequest *request) {
 
 	HttpClientConnection *connection = request->connection;
 
-	const bool sent = connection->tls ?
-		http_client_exchange_send_secure (request) :
-		!event_backend_send (
-			http_client_connection_backend (connection), &connection->source.handle,
-			request->output + request->sent, request->output_length - request->sent
-		);
+	const size_t left = request->output_length - request->sent;
+
+	return !left || !event_backend_send (
+		http_client_connection_backend (connection), &connection->source.handle, request->sending + request->sent, left
+	);
+
+}
+
+// what is left of a request goes out: the next part of a body in pieces once the one before it was sent
+static void http_client_exchange_send (CerverHttpClientRequest *request) {
+
+	if (request->sent == request->output_length) (void) http_client_parts_next (request);
+
+	const bool sent = request->connection->tls ?
+		http_client_exchange_send_secure (request) : http_client_exchange_send_clear (request);
 
 	if (!sent) http_client_exchange_broken (request, CERVER_HTTP_CLIENT_ERROR_SEND, errno, http_client_exchange_is_unsent (request));
 
@@ -1495,6 +1579,17 @@ static void http_client_exchange_begin (CerverHttpClientRequest *request) {
 
 }
 
+// bytes of a request were sent
+static void http_client_exchange_count (CerverHttpClientRequest *request, const size_t length) {
+
+	request->sent += length;
+
+	http_client_request_active (request, request->source.loop->now);
+
+	if (request->sent == request->output_length) http_client_parts_sent (request);
+
+}
+
 static void http_client_exchange_sent (CerverHttpClientRequest *request, const int result) {
 
 	if (result < 0) {
@@ -1502,9 +1597,9 @@ static void http_client_exchange_sent (CerverHttpClientRequest *request, const i
 	}
 
 	else {
-		request->sent += (size_t) result;
+		http_client_exchange_count (request, (size_t) result);
 
-		if (request->sent < request->output_length) http_client_exchange_send (request);
+		http_client_exchange_send (request);
 	}
 
 }
@@ -1532,6 +1627,21 @@ static void http_client_exchange_ended (CerverHttpClientRequest *request, const 
 
 }
 
+static bool http_client_request_is_paused (const CerverHttpClientRequest *request) {
+
+	return __atomic_load_n (&request->paused, __ATOMIC_SEQ_CST);
+
+}
+
+// bytes of a response were read and it goes on: its body counts as activity, and nothing more is read in a pause
+static void http_client_exchange_progress (CerverHttpClientRequest *request) {
+
+	if (request->response.head_complete) http_client_request_active (request, request->source.loop->now);
+
+	request->stalled = http_client_request_is_paused (request);
+
+}
+
 static void http_client_exchange_received (
 	CerverHttpClientRequest *request, const char *data, const size_t length
 ) {
@@ -1540,7 +1650,12 @@ static void http_client_exchange_received (
 
 	switch (http_client_response_feed (request, data, length)) {
 		case HTTP_CLIENT_FEED_MORE:
-			if (event_backend_receive (http_client_connection_backend (connection), &connection->source.handle)) {
+			http_client_exchange_progress (request);
+
+			if (
+				!request->stalled
+				&& event_backend_receive (http_client_connection_backend (connection), &connection->source.handle)
+			) {
 				http_client_exchange_fail (request, CERVER_HTTP_CLIENT_ERROR_RECEIVE, errno);
 			}
 			break;
@@ -1831,7 +1946,11 @@ static bool http_client_secure_deliver (HttpClientConnection *connection, const 
 
 	else {
 		switch (http_client_response_feed (request, data, length)) {
-			case HTTP_CLIENT_FEED_MORE: break;
+			case HTTP_CLIENT_FEED_MORE:
+				http_client_exchange_progress (request);
+
+				reading = !request->stalled;
+				break;
 
 			case HTTP_CLIENT_FEED_COMPLETE:
 				http_client_secure_rest (connection, request);
@@ -1899,6 +2018,39 @@ static void http_client_secure_read (HttpClientConnection *connection) {
 
 }
 
+// a read of what the TLS of a connection has ended: more bytes of its socket are asked for, unless its request is
+// paused, and it is released when it was closed meanwhile
+static void http_client_secure_read_end (HttpClientConnection *connection) {
+
+	const bool stalled = connection->request && connection->request->stalled;
+
+	if (!connection->closing && !connection->ended && !stalled && !http_client_connection_listens (connection)) {
+		http_client_secure_broken (connection, errno);
+	}
+
+}
+
+static void http_client_secure_leave (HttpClientConnection *connection) {
+
+	connection->reading = false;
+
+	if (connection->released) http_client_connection_free (connection);
+
+}
+
+// the request of a connection was paused: what its TLS still has is read first
+static void http_client_secure_resume (HttpClientConnection *connection) {
+
+	connection->reading = true;
+
+	http_client_secure_read (connection);
+
+	http_client_secure_read_end (connection);
+
+	http_client_secure_leave (connection);
+
+}
+
 // the bytes of the socket of a connection with TLS, or its end: they go to its TLS, that gives its handshake and
 // then the bytes of its exchange. The connection can be closed at any step: it is released at the end
 static void http_client_secure_received (HttpClientConnection *connection, const EventCompletion *completion) {
@@ -1931,13 +2083,9 @@ static void http_client_secure_received (HttpClientConnection *connection, const
 		// the first bytes of its server can come with the end of its handshake
 		if (fed && !connection->closing && connection->secured) http_client_secure_read (connection);
 
-		if (fed && !connection->closing && !connection->ended && !http_client_connection_listens (connection)) {
-			http_client_secure_broken (connection, errno);
-		}
+		if (fed) http_client_secure_read_end (connection);
 
-		connection->reading = false;
-
-		if (connection->released) http_client_connection_free (connection);
+		http_client_secure_leave (connection);
 	}
 
 }
@@ -1971,7 +2119,7 @@ static void http_client_secure_sent (HttpClientConnection *connection, const int
 		}
 
 		else if (request && connection->secured) {
-			request->sent += plain;
+			http_client_exchange_count (request, plain);
 
 			http_client_exchange_send (request);
 		}
@@ -2234,7 +2382,9 @@ static void http_client_resolve_give (CerverHttpClientRequest *request) {
 
 	CerverHttpClient *client = request->client;
 
-	event_loop_source_give (&request->source);
+	http_client_request_ask (request, HTTP_CLIENT_ASK_RESOLVED);
+
+	cerver_http_client_request_release (request);
 
 	(void) __atomic_sub_fetch (&client->n_resolving, 1, __ATOMIC_SEQ_CST);
 
@@ -2321,7 +2471,12 @@ static void http_client_exchange_resolve (CerverHttpClientRequest *request) {
 
 	(void) __atomic_add_fetch (&client->n_resolving, 1, __ATOMIC_SEQ_CST);
 
+	// the thread still uses the request after it gave it back
+	(void) cerver_http_client_request_reference (request);
+
 	if (!http_client_resolve_submit (request)) {
+		cerver_http_client_request_release (request);
+
 		(void) __atomic_sub_fetch (&client->n_resolving, 1, __ATOMIC_SEQ_CST);
 
 		// no thread has the request
@@ -2453,13 +2608,16 @@ static void http_client_exchange_connect (CerverHttpClientRequest *request) {
 
 #pragma region start
 
-// the time of a request counts from the moment that its loop takes it
+// the time of a request counts from the moment that its loop takes it; the one of a request in pieces starts again
+// with each one
 static void http_client_exchange_deadline (CerverHttpClientRequest *request) {
 
 	const u64 timeout = request->timeout ? request->timeout : request->client->request_timeout;
 
 	if (timeout) {
 		request->deadline = request->source.loop->now + timeout;
+
+		if (request->on_body || request->parts.used) request->inactivity = timeout;
 
 		event_loop_source_timer_set (&request->source, timeout);
 	}
@@ -2640,6 +2798,8 @@ static void http_client_multiplex_send (HttpClientConnection *connection) {
 
 	const bool can_send = !connection->mute && !(connection->source.handle.operations & EVENT_OPERATION_SEND);
 
+	connection->session->now = connection->source.loop->now;
+
 	size_t length = 0;
 	const u8 *bytes = (can_send && !connection->tls) ? http_client_session_output (connection->session, &length) : NULL;
 
@@ -2660,10 +2820,15 @@ static void http_client_multiplex_send (HttpClientConnection *connection) {
 }
 
 // the connection of a request that ended before its response: only its stream is cancelled. When nothing arrived
-// since the request was sent the connection can be dead, so no other request goes in it until something does
-static void http_client_multiplex_leave (HttpClientConnection *connection, CerverHttpClientRequest *request) {
+// since the request was sent the connection can be dead, so no other request goes in it until something does; a
+// request that was cancelled says nothing of it
+static void http_client_multiplex_leave (
+	HttpClientConnection *connection, CerverHttpClientRequest *request, const bool given_up
+) {
 
-	if (!http_client_session_cancel (connection->session, request) && http_client_multiplex_takes (connection)) {
+	const bool alive = http_client_session_cancel (connection->session, request);
+
+	if (!alive && !given_up && http_client_multiplex_takes (connection)) {
 		const u64 timeout = connection->client->connect_timeout;
 
 		connection->suspect = true;
@@ -2784,6 +2949,11 @@ static void http_client_multiplex_repeat (CerverHttpClientRequest *request, cons
 
 	if (request->source.stopped) {
 		http_client_exchange_fail (request, CERVER_HTTP_CLIENT_ERROR_STOPPED, 0);
+	}
+
+	// its server did not process it, but what was written of its body is gone
+	else if (request->parts.taken) {
+		http_client_exchange_fail (request, CERVER_HTTP_CLIENT_ERROR_REFUSED, 0);
 	}
 
 	else if ((request->n_repeats >= HTTP_CLIENT_REPEATS) || (refused && (request->n_refusals >= HTTP_CLIENT_REFUSALS))) {
@@ -3176,16 +3346,137 @@ static void http_client_multiplex_pool_close (HttpClientPool *pool) {
 
 #pragma region sources
 
+// the reads of the connection of a request that was paused go on
+static void http_client_exchange_unstall (CerverHttpClientRequest *request) {
+
+	HttpClientConnection *connection = request->connection;
+
+	if (request->stalled && !http_client_request_is_paused (request)) {
+		request->stalled = false;
+
+		if (connection->tls) http_client_secure_resume (connection);
+
+		else if (!http_client_connection_listens (connection)) {
+			http_client_exchange_fail (request, CERVER_HTTP_CLIENT_ERROR_RECEIVE, errno);
+		}
+	}
+
+}
+
+// a request goes on after a pause, wherever it is: its time starts again
+static void http_client_request_resumed (CerverHttpClientRequest *request) {
+
+	HttpClientConnection *connection = request->connection;
+
+	if (request->inactivity) {
+		request->deadline = request->source.loop->now + request->inactivity;
+
+		http_client_multiplex_request_timer (
+			request, (request->state == HTTP_CLIENT_STATE_PAUSE) ? HTTP_CLIENT_REPEAT_PAUSE : 0
+		);
+	}
+
+	if (connection && connection->session) {
+		if (!http_client_request_is_paused (request)) {
+			http_client_session_resume (connection->session, request);
+
+			http_client_multiplex_touch (connection);
+		}
+	}
+
+	else if (connection) http_client_exchange_unstall (request);
+
+}
+
+// the body of a request has more bytes, or its end: the ones of a request that is not being sent yet go after its head
+static void http_client_request_written (CerverHttpClientRequest *request) {
+
+	HttpClientConnection *connection = request->connection;
+
+	http_client_request_active (request, request->source.loop->now);
+
+	if (connection && (request->state == HTTP_CLIENT_STATE_EXCHANGE)) {
+		if (connection->session) http_client_multiplex_touch (connection);
+		else if (request->sent == request->output_length) http_client_exchange_send (request);
+	}
+
+}
+
+// what other threads asked of a request, in the order that matters: one that is cancelled does not start. A request
+// that ended only waits for the thread that looks for its address
+static void http_client_request_asked (CerverHttpClientRequest *request, const unsigned int asks) {
+
+	const bool cancelled = asks & HTTP_CLIENT_ASK_CANCEL;
+
+	if ((asks & HTTP_CLIENT_ASK_START) && !cancelled) http_client_exchange_start (request);
+
+	if (asks & HTTP_CLIENT_ASK_RESOLVED) {
+		// no thread has it anymore: it is left when it is cancelled
+		if (cancelled && !request->completed) request->state = HTTP_CLIENT_STATE_CONNECT;
+		else http_client_exchange_resolved (request);
+	}
+
+	if (cancelled && !request->completed) http_client_exchange_fail (request, CERVER_HTTP_CLIENT_ERROR_CANCELLED, 0);
+
+	if ((asks & HTTP_CLIENT_ASK_BROKEN) && !request->completed) {
+		http_client_exchange_fail (request, CERVER_HTTP_CLIENT_ERROR_SEND, 0);
+	}
+
+	if ((asks & HTTP_CLIENT_ASK_RESUME) && !request->completed) http_client_request_resumed (request);
+
+	if ((asks & HTTP_CLIENT_ASK_WRITE) && !request->completed) http_client_request_written (request);
+
+}
+
 static void http_client_request_given (EventSource *source) {
 
 	CerverHttpClientRequest *request = (CerverHttpClientRequest *) source;
 
-	switch (request->state) {
-		case HTTP_CLIENT_STATE_GIVEN: http_client_exchange_start (request); break;
-		case HTTP_CLIENT_STATE_RESOLVE: http_client_exchange_resolved (request); break;
+	// what was asked can end the request: its memory stays until all of it was looked at
+	(void) cerver_http_client_request_reference (request);
 
-		default: break;
+	(void) pthread_mutex_lock (&request->mutex);
+
+	const unsigned int asks = request->asked;
+
+	request->asked = 0;
+	request->given = false;
+
+	(void) pthread_mutex_unlock (&request->mutex);
+
+	// it ended while it was in the queue
+	if (request->state == HTTP_CLIENT_STATE_DONE) http_client_request_release (request);
+	else http_client_request_asked (request, asks);
+
+	cerver_http_client_request_release (request);
+
+}
+
+// the timer of a request in pieces does not follow each one: it finds out here that the request still has time. One
+// that is paused has no time until it goes on
+static bool http_client_request_has_time (CerverHttpClientRequest *request) {
+
+	bool has_time = false;
+
+	if (request->inactivity) {
+		const u64 now = request->source.loop->now;
+
+		(void) pthread_mutex_lock (&request->mutex);
+
+		const bool asked = request->asked & (HTTP_CLIENT_ASK_RESUME | HTTP_CLIENT_ASK_WRITE);
+		const bool paused = http_client_request_is_paused (request);
+
+		(void) pthread_mutex_unlock (&request->mutex);
+
+		if (asked) http_client_request_active (request, now);
+
+		has_time = paused || (request->deadline > now);
+
+		if (paused) request->deadline = 0;
+		else if (has_time) event_loop_source_timer_set (&request->source, request->deadline - now);
 	}
+
+	return has_time;
 
 }
 
@@ -3194,9 +3485,11 @@ static void http_client_request_expired (EventSource *source) {
 
 	CerverHttpClientRequest *request = (CerverHttpClientRequest *) source;
 
-	if (request->queue) (void) __atomic_add_fetch (&request->client->n_waited, 1, __ATOMIC_SEQ_CST);
+	if (!http_client_request_has_time (request)) {
+		if (request->queue) (void) __atomic_add_fetch (&request->client->n_waited, 1, __ATOMIC_SEQ_CST);
 
-	http_client_exchange_fail (request, CERVER_HTTP_CLIENT_ERROR_TIMEOUT, ETIMEDOUT);
+		http_client_exchange_fail (request, CERVER_HTTP_CLIENT_ERROR_TIMEOUT, ETIMEDOUT);
+	}
 
 }
 
@@ -3361,7 +3654,7 @@ static void http_client_multiplex_request_timeout (EventSource *source) {
 		http_client_multiplex_resume (request);
 	}
 
-	else {
+	else if (!http_client_request_has_time (request)) {
 		// without a limit it did not wait for a place, only for a connection that was being opened
 		if (request->queue && request->client->max_connections) {
 			(void) __atomic_add_fetch (&request->client->n_waited, 1, __ATOMIC_SEQ_CST);

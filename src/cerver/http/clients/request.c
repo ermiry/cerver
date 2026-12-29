@@ -1,5 +1,6 @@
 #include <ctype.h>
 #include <stdbool.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -47,6 +48,7 @@
 #define HTTP_CLIENT_HEADER_FORMAT				"%s: %s\r\n"
 #define HTTP_CLIENT_CONTENT_TYPE_FORMAT			"Content-Type: %s\r\n"
 #define HTTP_CLIENT_CONTENT_LENGTH_FORMAT		"Content-Length: %zu\r\n"
+#define HTTP_CLIENT_CHUNKED_LINE				"Transfer-Encoding: chunked\r\n"
 
 // the names of the fields of HTTP/2 that a request always has, and the ones of its body
 #define HTTP_CLIENT_METHOD_NAME					":method"
@@ -150,6 +152,22 @@ const char *cerver_http_client_protocol_to_string (
 	}
 
 	return cerver_http_client_protocol_to_string (CERVER_HTTP_CLIENT_PROTOCOL_HTTP1);
+
+}
+
+const char *cerver_http_client_write_to_string (
+	const CerverHttpClientWrite result
+) {
+
+	switch (result) {
+		#define XX(num, name, string, description) case CERVER_HTTP_CLIENT_WRITE_##name: return #string;
+		CERVER_HTTP_CLIENT_WRITE_MAP(XX)
+		#undef XX
+
+		default: break;
+	}
+
+	return cerver_http_client_write_to_string (CERVER_HTTP_CLIENT_WRITE_FAILED);
 
 }
 
@@ -398,6 +416,8 @@ void http_client_request_free (CerverHttpClientRequest *request) {
 		free (request->body);
 		free (request->output);
 
+		http_client_parts_end (&request->parts);
+
 		(void) pthread_cond_destroy (&request->condition);
 		(void) pthread_mutex_destroy (&request->mutex);
 
@@ -416,6 +436,7 @@ static CerverHttpClientRequest *http_client_request_new (
 
 		request->client = client;
 		request->method = method;
+		request->references = 1;
 
 		(void) pthread_mutex_init (&request->mutex, NULL);
 		(void) pthread_cond_init (&request->condition, NULL);
@@ -456,7 +477,7 @@ void cerver_http_client_request_delete (
 	CerverHttpClientRequest *request
 ) {
 
-	if (request && http_client_request_is_of_caller (request)) http_client_request_free (request);
+	if (request && http_client_request_is_of_caller (request)) http_client_request_discard (request);
 
 }
 
@@ -554,6 +575,8 @@ static u8 http_client_request_body_replace (
 		free (request->content_type);
 		free (request->body);
 
+		http_client_parts_end (&request->parts);
+
 		request->content_type = type_copy;
 		request->body = body_copy;
 		request->body_length = length;
@@ -586,6 +609,38 @@ u8 cerver_http_client_request_set_body (
 	}
 
 	return retval;
+
+}
+
+u8 cerver_http_client_request_set_body_stream (
+	CerverHttpClientRequest *request, const char *content_type, const size_t length, void (*on_drained) (void *data)
+) {
+
+	const u8 retval = cerver_http_client_request_set_body (request, content_type, NULL, 0);
+
+	if (!retval) {
+		request->parts.used = true;
+		request->parts.promised = length;
+		request->parts.on_drained = on_drained;
+	}
+
+	return retval;
+
+}
+
+void cerver_http_client_request_set_head_handler (
+	CerverHttpClientRequest *request, CerverHttpClientHead on_head
+) {
+
+	if (request && (request->state == HTTP_CLIENT_STATE_NONE)) request->on_head = on_head;
+
+}
+
+void cerver_http_client_request_set_body_handler (
+	CerverHttpClientRequest *request, CerverHttpClientBody on_body
+) {
+
+	if (request && (request->state == HTTP_CLIENT_STATE_NONE)) request->on_body = on_body;
 
 }
 
@@ -629,13 +684,28 @@ static void http_client_request_host_header (const CerverHttpClientRequest *requ
 
 }
 
+// the body of a request is written in pieces and nobody said how long it is
+static bool http_client_request_is_endless (const CerverHttpClientRequest *request) {
+
+	return request->parts.used && (request->parts.promised == SIZE_MAX);
+
+}
+
 // a request with a body says its length, also when it is empty; the methods that carry one say it without one
 static bool http_client_request_sends_length (const CerverHttpClientRequest *request) {
 
-	return request->has_body
+	const bool carries = request->has_body
 		|| (request->method == REQUEST_METHOD_POST)
 		|| (request->method == REQUEST_METHOD_PUT)
 		|| (request->method == REQUEST_METHOD_PATCH);
+
+	return carries && !http_client_request_is_endless (request);
+
+}
+
+static size_t http_client_request_length (const CerverHttpClientRequest *request) {
+
+	return request->parts.used ? request->parts.promised : request->body_length;
 
 }
 
@@ -652,8 +722,12 @@ static size_t http_client_request_content_lines (
 
 	if (http_client_request_sends_length (request)) {
 		length += (size_t) snprintf (
-			lines + length, size - length, HTTP_CLIENT_CONTENT_LENGTH_FORMAT, request->body_length
+			lines + length, size - length, HTTP_CLIENT_CONTENT_LENGTH_FORMAT, http_client_request_length (request)
 		);
+	}
+
+	else if (http_client_request_is_endless (request)) {
+		length += (size_t) snprintf (lines + length, size - length, HTTP_CLIENT_CHUNKED_LINE);
 	}
 
 	return length;
@@ -703,6 +777,7 @@ static u8 http_client_request_write (CerverHttpClientRequest *request) {
 		}
 
 		request->output = output;
+		request->sending = output;
 		request->output_length = length;
 
 		retval = 0;
@@ -776,7 +851,7 @@ static size_t http_client_request_list_start (const CerverHttpClientRequest *req
 	if (request->content_type) size += http_client_request_field_size (HTTP_CLIENT_CONTENT_TYPE_NAME, request->content_type);
 
 	if (http_client_request_sends_length (request)) {
-		const int digits = snprintf (NULL, 0, HTTP_CLIENT_LENGTH_FORMAT, request->body_length);
+		const int digits = snprintf (NULL, 0, HTTP_CLIENT_LENGTH_FORMAT, http_client_request_length (request));
 
 		size += http2_hpack_field_size (strlen (HTTP_CLIENT_CONTENT_LENGTH_NAME), (size_t) digits);
 	}
@@ -821,7 +896,9 @@ static u8 http_client_request_encode_content (const CerverHttpClientRequest *req
 
 	if (http_client_request_sends_length (request)) {
 		char length[HTTP_CLIENT_CONTENT_LINES_SIZE] = { 0 };
-		(void) snprintf (length, HTTP_CLIENT_CONTENT_LINES_SIZE, HTTP_CLIENT_LENGTH_FORMAT, request->body_length);
+		(void) snprintf (
+			length, HTTP_CLIENT_CONTENT_LINES_SIZE, HTTP_CLIENT_LENGTH_FORMAT, http_client_request_length (request)
+		);
 
 		errors |= http_client_request_encode_text (encoder, HTTP_CLIENT_CONTENT_LENGTH_NAME, length);
 	}
@@ -935,7 +1012,7 @@ u8 cerver_http_client_request_send (
 		}
 
 		// the request is of its client from the call, also when it could not be sent
-		if (retval) http_client_request_free (request);
+		if (retval) http_client_request_discard (request);
 	}
 
 	return retval;
@@ -973,6 +1050,7 @@ u8 cerver_http_client_request_perform (
 
 			free (request->output);
 			request->output = NULL;
+			request->sending = NULL;
 		}
 	}
 

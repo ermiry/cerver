@@ -231,7 +231,7 @@ static u8 http_client_request_give_loop (CerverHttpClientRequest *request) {
 	if (loop && !event_loop_source_add (loop, &request->source)) {
 		request->state = HTTP_CLIENT_STATE_GIVEN;
 
-		event_loop_source_give (&request->source);
+		http_client_request_ask (request, HTTP_CLIENT_ASK_START);
 
 		retval = 0;
 	}
