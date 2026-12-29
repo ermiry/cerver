@@ -187,11 +187,18 @@
  */
 #define HTTP_CERVER_DEFAULT_HALF_CLOSE_IS_GONE		true
 
-/** @brief The most bytes read from a connection before it is closed, when a request was rejected before its body was received. */
+/**
+ * @brief The most bytes that the thread of a request reads from its connection before it is closed. The rest of a rejected
+ * request is read by another thread or by its event loop, without this limit; the one of the request reads it when that
+ * thread can not.
+ */
 #define HTTP_RECEIVE_DRAIN_SIZE						(1 << 16)
 /** @brief The size of the buffer that reads the body of a rejected request. */
 #define HTTP_RECEIVE_DRAIN_BUFFER_SIZE				(1 << 12)
-/** @brief The most seconds, in total, that the rest of a rejected request is read. */
+/**
+ * @brief The most seconds, in total, that the thread of a rejected request reads the rest of it, when the one that waits
+ * for the rejected clients can not, and the ones that a cerver that ends still waits for them.
+ */
 #define HTTP_RECEIVE_DRAIN_TIMEOUT					1
 
 /** @brief Joins the values of a repeated header (RFC 9110 section 5.3). */

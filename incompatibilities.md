@@ -3,6 +3,21 @@
 The changes of each version that can break code, binaries or peers built with the version before it, the newest first.
 Unlike `CHANGELOG.md`, which only has the current version, every entry stays here.
 
+## 2.1.2 (from 2.1.1)
+
+An application does not need to be built again: no function of the API changes, and the new field of `HttpCerver` is the
+last one.
+
+- **The rest of a rejected request is read for up to 30 seconds, or 5 without data, and without a limit of bytes,** instead
+  of 1 second and 64 KB, so a client that sends its body slowly keeps its connection for that time.
+- **With event loops those connections are still counted in `cerver_set_max_connections ()`,** now for up to that time.
+- **With threads, one named `cerver-rejected` waits for those clients.** It starts with the first rejected request, with two
+  fds of its own, and ends with the cerver.
+- **With threads, up to 288 connections of rejected requests can wait at once.** They are not counted in the limits of the
+  cerver, so leave room for them in the limit of open files (`RLIMIT_NOFILE`). When 256 wait, the oldest one is closed for a
+  new one, and its client can lose its response.
+- **`cerver_teardown ()` can take one second more than the drain timeout,** that it gives to the clients that still wait.
+
 ## 2.1.1 (from 2.1)
 
 An application does not need to be built again: the API only has two new functions.
