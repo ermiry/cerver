@@ -5111,7 +5111,7 @@ static void test_server_events_rejected_drain (void) {
 		}
 	}
 
-	test_check (closed >= SERVER_TEST_DRAIN_IDLE, "a client that still sent was closed like a silent one");
+	test_check (closed >= (SERVER_TEST_DRAIN_TOTAL - 1), "a slow client was closed before its time");
 	test_check (closed <= (SERVER_TEST_DRAIN_TOTAL + (SERVER_TEST_DRAIN_INTERVAL * 2) + SERVER_TEST_DRAIN_MARGIN), "a slow client was never closed");
 	server_test_wait_connections (server->cerver, 0);
 
