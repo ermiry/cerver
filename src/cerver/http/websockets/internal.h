@@ -303,6 +303,8 @@ typedef struct HttpWebSocketBatch {
 	unsigned int n_events;
 	/** @internal @brief The places of #events. */
 	unsigned int capacity;
+	/** @internal @brief The first event whose method did not run yet, of the batch of a job. */
+	unsigned int next;
 
 	/** @internal @brief The payloads of the events. */
 	u8 *data;
@@ -331,6 +333,8 @@ typedef struct HttpWebSocketBatch {
 #define HTTP_WEB_SOCKET_REQUEST_INPUT				(1u << 7)
 /** @internal @brief The stream of HTTP/2 is gone, it is told once. */
 #define HTTP_WEB_SOCKET_REQUEST_LEFT				(1u << 8)
+/** @internal @brief The turn of a job that runs in the loop ended with events left, they go on in the next step. */
+#define HTTP_WEB_SOCKET_REQUEST_JOB_TURN			(1u << 9)
 
 /** @internal @brief A park whose connection is owned by its loop or by a thread of its pool. */
 #define HTTP_WEB_SOCKET_PARK_TAKEN					0

@@ -79,6 +79,9 @@ CERVER_PUBLIC const char *http_middleware_result_description (
  *
  * A middleware that returns HTTP_MIDDLEWARE_RESULT_STOP must send the response; any other value lets the request
  * continue.
+ *
+ * The uploaded files of a request that a middleware stops are removed with it, as its handler never got them,
+ * unless the middleware kept them with http_request_multi_part_keep_files ().
  */
 typedef HttpMiddlewareResult (*HttpBeforeMiddleware)(
 	const struct _HttpReceive *http_receive,

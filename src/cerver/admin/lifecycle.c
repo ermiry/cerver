@@ -489,6 +489,9 @@ static u8 admin_cerver_disconnect_admins (AdminCerver *admin_cerver) {
 	u8 errors = 0;
 
 	if (admin_cerver) {
+		// a broadcast that still sends uses the admin cerver, also when its admins already left
+		admin_cerver_broadcasts_wait (admin_cerver);
+
 		if (dlist_size (admin_cerver->admins)) {
 			// send a cerver teardown packet to all clients connected to cerver
 			Packet *packet = packet_generate_request (PACKET_TYPE_CERVER, CERVER_PACKET_TYPE_TEARDOWN, NULL, 0);

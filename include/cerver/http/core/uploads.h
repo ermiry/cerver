@@ -156,6 +156,9 @@ CERVER_EXPORT void http_cerver_set_default_uploads_dirname_generator (
  * @brief Sets whether the uploaded files are deleted when their request ends, unless they were kept with
  * http_request_multi_part_keep_files ().
  *
+ * The files of a request that a before middleware stops are always deleted when it ends, unless the middleware kept
+ * them: its handler never got them.
+ *
  * @param[in,out] http_cerver the HttpCerver
  * @param[in] value true to delete them, the default is #HTTP_CERVER_DEFAULT_UPLOADS_DELETE
  */
