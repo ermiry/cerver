@@ -90,6 +90,13 @@ static unsigned int thpool_round_power_of_two (unsigned int value) {
 
 }
 
+// the ring has two places more for each thread: the work that it gave back, and the next one that it gives back
+static unsigned int thpool_jobs_size (const Thpool *thpool, const unsigned int queue_size) {
+
+	return thpool_round_power_of_two (queue_size + (2 * thpool->n_threads));
+
+}
+
 static pthread_cond_t *thpool_cond_create (void) {
 
 	pthread_cond_t *cond = (pthread_cond_t *) malloc (sizeof (pthread_cond_t));
@@ -150,6 +157,9 @@ static Thpool *thpool_new (void) {
 		(void) memset (&thpool->waiter, 0, sizeof (ThpoolWaiter));
 		thpool->num_threads_waiting = 0;
 		thpool->waiter_wakes = 0;
+
+		thpool->jobs_size = 0;
+		thpool->queue_returned = 0;
 	}
 
 	return thpool;
@@ -285,17 +295,19 @@ static void thpool_queue_changed (Thpool *thpool) {
 static void thpool_queue_push (
 	Thpool *thpool,
 	void (*work) (void *), void (*reject) (void *),
-	void *args
+	void *args, const bool returned
 ) {
 
-	unsigned int idx = (thpool->queue_start + thpool->queue_count) & (thpool->queue_size - 1);
+	unsigned int idx = (thpool->queue_start + thpool->queue_count) & (thpool->jobs_size - 1);
 
 	thpool->jobs[idx].work = work;
 	thpool->jobs[idx].reject = reject;
 	thpool->jobs[idx].args = args;
+	thpool->jobs[idx].returned = returned;
 	(void) clock_gettime (CLOCK_MONOTONIC, &thpool->jobs[idx].queued);
 
 	thpool->queue_count += 1;
+	if (returned) thpool->queue_returned += 1;
 	thpool_queue_changed (thpool);
 
 	thpool_stats_queued (thpool);
@@ -324,6 +336,15 @@ static void thpool_waiter_wake_all (Thpool *thpool, const ThpoolWaiter *waiter) 
 
 }
 
+// the works that were given back do not count: a queue full of them would not take any other one while they wait
+// a place for each thread is always left for the next work that it gives back
+static bool thpool_queue_is_full (const Thpool *thpool) {
+
+	return ((thpool->queue_count - thpool->queue_returned) >= thpool->queue_size)
+		|| (thpool->queue_count >= (thpool->jobs_size - thpool->n_threads));
+
+}
+
 static ThpoolJob thpool_queue_pop (Thpool *thpool) {
 
 	ThpoolJob job = thpool->jobs[thpool->queue_start];
@@ -332,12 +353,16 @@ static ThpoolJob thpool_queue_pop (Thpool *thpool) {
 	thpool->jobs[thpool->queue_start].reject = NULL;
 	thpool->jobs[thpool->queue_start].args = NULL;
 
-	thpool->queue_start = (thpool->queue_start + 1) & (thpool->queue_size - 1);
+	thpool->queue_start = (thpool->queue_start + 1) & (thpool->jobs_size - 1);
 	thpool->queue_count -= 1;
+	if (job.returned) thpool->queue_returned -= 1;
 	thpool_queue_changed (thpool);
 
-	(void) pthread_cond_signal (thpool->has_space);
-	thpool_space_notify (thpool);
+	// it can still be full: the job was one that was given back
+	if (!thpool_queue_is_full (thpool)) {
+		(void) pthread_cond_signal (thpool->has_space);
+		thpool_space_notify (thpool);
+	}
 
 	return job;
 
@@ -364,12 +389,6 @@ static void thpool_queue_reject_all (Thpool *thpool) {
 	}
 
 	(void) pthread_mutex_unlock (thpool->mutex);
-
-}
-
-static bool thpool_queue_is_full (const Thpool *thpool) {
-
-	return (thpool->queue_count == thpool->queue_size);
 
 }
 
@@ -468,7 +487,7 @@ static void *thread_do (void *thread_ptr) {
 
 	// the queued jobs are still executed after keep_alive is false,
 	// except when thpool_destroy () rejected them first
-	ThpoolJob job = { NULL, NULL, NULL, { 0, 0 } };
+	ThpoolJob job = { NULL, NULL, NULL, { 0, 0 }, false };
 	while (thread_do_wait (thpool, &job)) {
 		thpool->num_threads_working += 1;
 
@@ -605,7 +624,7 @@ static int thpool_add_work_internal (
 	}
 
 	if (thpool->accepting && !thpool_queue_is_full (thpool)) {
-		thpool_queue_push (thpool, work, reject, args);
+		thpool_queue_push (thpool, work, reject, args, false);
 		retval = 0;
 	}
 
@@ -635,7 +654,8 @@ Thpool *thpool_create (unsigned int n_threads) {
 			n_threads * THPOOL_DEFAULT_QUEUE_SIZE_FACTOR
 		);
 
-		thpool->jobs = (ThpoolJob *) calloc (thpool->queue_size, sizeof (ThpoolJob));
+		thpool->jobs_size = thpool_jobs_size (thpool, thpool->queue_size);
+		thpool->jobs = (ThpoolJob *) calloc (thpool->jobs_size, sizeof (ThpoolJob));
 
 		thpool->mutex = (pthread_mutex_t *) malloc (sizeof (pthread_mutex_t));
 		if (thpool->mutex) (void) pthread_mutex_init (thpool->mutex, NULL);
@@ -666,17 +686,21 @@ unsigned int thpool_set_queue_size (
 
 	unsigned int retval = 1;
 
-	if (thpool && queue_size && !thpool->keep_alive) {
+	if (thpool && queue_size && (queue_size <= THPOOL_MAX_QUEUE_SIZE) && !thpool->keep_alive) {
 		unsigned int size = thpool_round_power_of_two (queue_size);
 
-		ThpoolJob *jobs = (ThpoolJob *) calloc (size, sizeof (ThpoolJob));
+		const unsigned int jobs_size = thpool_jobs_size (thpool, size);
+
+		ThpoolJob *jobs = (ThpoolJob *) calloc (jobs_size, sizeof (ThpoolJob));
 		if (jobs) {
 			free (thpool->jobs);
 
 			thpool->jobs = jobs;
+			thpool->jobs_size = jobs_size;
 			thpool->queue_size = size;
 			thpool->queue_start = 0;
 			thpool->queue_count = 0;
+			thpool->queue_returned = 0;
 
 			retval = 0;
 		}
@@ -970,6 +994,47 @@ int thpool_add_work_with_reject (
 	return (thpool && work) ? thpool_add_work_internal (
 		thpool, work, reject, args, false
 	) : 1;
+
+}
+
+// gives back the work of a thread of the thpool, that ends right after this and takes the first one of the queue:
+// each thread gives back one at most before that, so there is always a place for it
+int thpool_return_work (
+	Thpool *thpool,
+	void (*work) (void *), void (*reject) (void *),
+	void *args
+) {
+
+	int retval = 1;
+
+	if (thpool && work) {
+		(void) pthread_mutex_lock (thpool->mutex);
+
+		if (thpool->accepting && (thpool->queue_count < thpool->jobs_size)) {
+			thpool_queue_push (thpool, work, reject, args, true);
+			retval = 0;
+		}
+
+		else {
+			thpool->stats.rejected_jobs += 1;
+		}
+
+		(void) pthread_mutex_unlock (thpool->mutex);
+	}
+
+	return retval;
+
+}
+
+bool thpool_is_accepting (Thpool *thpool) {
+
+	(void) pthread_mutex_lock (thpool->mutex);
+
+	const bool accepting = thpool->accepting;
+
+	(void) pthread_mutex_unlock (thpool->mutex);
+
+	return accepting;
 
 }
 
