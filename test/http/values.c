@@ -27,6 +27,7 @@
 #include <cerver/http/core/http.h>
 #include <cerver/http/core/limits.h>
 #include <cerver/http/core/pairs.h>
+#include <cerver/http/core/settings.h>
 #include <cerver/http/core/uploads.h>
 #include <cerver/http/requests/content.h>
 #include <cerver/http/requests/request.h>
@@ -110,6 +111,9 @@ static unsigned int values_uploads_walk (const char *path) {
 }
 
 static unsigned int values_uploads_count (void) { return values_uploads_walk (values_uploads); }
+
+// whether the cerver of the test deletes the files of its requests when they are done
+static bool values_delete = false;
 
 // what the last handler found in the folder
 static unsigned int values_uploads_seen = 0;
@@ -359,6 +363,38 @@ static void values_handler (const HttpReceive *receive, const HttpRequest *reque
 
 }
 
+// answers the request, so its handler never runs
+static HttpMiddlewareResult values_refuse_before (const HttpReceive *receive, const HttpRequest *request) {
+
+	(void) request;
+
+	(void) http_response_send (bad_auth_error, receive);
+
+	return HTTP_MIDDLEWARE_RESULT_STOP;
+
+}
+
+// answers the request too, and its files are the ones that it wanted
+static HttpMiddlewareResult values_take_before (const HttpReceive *receive, const HttpRequest *request) {
+
+	http_request_multi_part_keep_files ((HttpRequest *) request);
+
+	(void) http_response_send (oki_doki, receive);
+
+	return HTTP_MIDDLEWARE_RESULT_STOP;
+
+}
+
+// lets the request continue to its handler
+static HttpMiddlewareResult values_pass_before (const HttpReceive *receive, const HttpRequest *request) {
+
+	(void) receive;
+	(void) request;
+
+	return HTTP_MIDDLEWARE_RESULT_CONTINUE;
+
+}
+
 static void *values_thread (void *server_ptr) {
 
 	test_check_start (cerver_start (((ValuesServer *) server_ptr)->cerver));
@@ -423,6 +459,7 @@ static void values_server_start (ValuesServer *server, const CerverHandlerType t
 	}
 
 	http_cerver_set_uploads_path (http_cerver, values_uploads);
+	http_cerver_set_uploads_delete_when_done (http_cerver, values_delete);
 
 	// the one that takes the parts of a form
 	HttpEndpoint *multipart = http_group_post (root, "upload", values_handler);
@@ -432,6 +469,22 @@ static void values_server_start (ValuesServer *server, const CerverHandlerType t
 	HttpEndpoint *parts = http_group_post (root, "parts", values_handler);
 	test_check_ptr (parts);
 	http_endpoint_set_body_streaming (parts, true);
+
+	// the ones whose requests pass through a middleware before their handler: it refuses them, takes them or lets them go
+	HttpEndpoint *refused = http_group_post (root, "refused", values_handler);
+	test_check_ptr (refused);
+	http_endpoint_set_modifier (refused, HTTP_ROUTE_MODIFIER_MULTI_PART);
+	test_check_unsigned_eq (http_endpoint_add_before (refused, values_refuse_before), 0, NULL);
+
+	HttpEndpoint *taken = http_group_post (root, "taken", values_handler);
+	test_check_ptr (taken);
+	http_endpoint_set_modifier (taken, HTTP_ROUTE_MODIFIER_MULTI_PART);
+	test_check_unsigned_eq (http_endpoint_add_before (taken, values_take_before), 0, NULL);
+
+	HttpEndpoint *passed = http_group_post (root, "passed", values_handler);
+	test_check_ptr (passed);
+	http_endpoint_set_modifier (passed, HTTP_ROUTE_MODIFIER_MULTI_PART);
+	test_check_unsigned_eq (http_endpoint_add_before (passed, values_pass_before), 0, NULL);
 
 	test_check_int_eq (pthread_create (&server->thread, NULL, values_thread, server), 0, NULL);
 	(void) close (values_connect (server->port));
@@ -882,6 +935,97 @@ static void values_test_parts (const CerverHandlerType type) {
 
 }
 
+// a request with the file of an upload, for the route that it is given
+static char *values_file_request (const char *route) {
+
+	static const char *file = "--parts\r\nContent-Disposition: form-data; name=\"file\"; filename=\"one.txt\"\r\n\r\n"
+		"the file\r\n--parts--\r\n";
+
+	char *request = (char *) calloc (VALUES_PARTS_SIZE, sizeof (char));
+	test_check_ptr (request);
+
+	(void) snprintf (
+		request, VALUES_PARTS_SIZE,
+		"POST /%s HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n"
+		"Content-Type: multipart/form-data; boundary=parts\r\nContent-Length: %zu\r\n\r\n%s",
+		route, strlen (file), file
+	);
+
+	return request;
+
+}
+
+// sends the file of an upload to the route and returns how many entries more its folder has when its request ended
+static unsigned int values_file_left (
+	const ValuesServer *server, const char *route, const unsigned int expected, const unsigned int runs
+) {
+
+	unsigned int status = 0;
+	bool closes = false;
+
+	const unsigned int files = values_uploads_count ();
+
+	char *request = values_file_request (route);
+	test_check_unsigned_eq (values_responses (server, request, &status, &closes), 1, NULL);
+	test_check_unsigned_eq (status, expected, route);
+	test_check_unsigned_eq (__atomic_load_n (&values_runs, __ATOMIC_SEQ_CST), runs, route);
+	free (request);
+
+	// its connection ended, and its request with it
+	(void) usleep (VALUES_UPLOADS_PAUSE);
+
+	return values_uploads_count () - files;
+
+}
+
+// the files of an upload are of the one that handles its request: the ones of a request that a before middleware
+// stops are removed with it, unless the middleware asked for them
+static void values_test_stopped (const CerverHandlerType type) {
+
+	ValuesServer server;
+
+	values_server_start (&server, type);
+
+	// the handler of the request got its file, and it stays
+	test_check_unsigned_eq (values_file_left (&server, "upload", HTTP_STATUS_OK, 1), 1, "the files of a handler stay");
+
+	// the same with a middleware that lets the request go
+	test_check_unsigned_eq (values_file_left (&server, "passed", HTTP_STATUS_OK, 2), 1, "a middleware let them go");
+
+	// the middleware answered and nobody got the files
+	test_check_unsigned_eq (
+		values_file_left (&server, "refused", HTTP_STATUS_UNAUTHORIZED, 2), 0, "no file of the stopped request is left"
+	);
+
+	// the middleware answered and asked for the files
+	test_check_unsigned_eq (values_file_left (&server, "taken", HTTP_STATUS_OK, 2), 1, "the files of a middleware stay");
+
+	// and the request after them is handled like any other
+	test_check_unsigned_eq (values_file_left (&server, "upload", HTTP_STATUS_OK, 3), 1, NULL);
+
+	// a cerver that deletes the files of its requests when they are done deletes all of them
+	values_server_stop (&server);
+
+	values_delete = true;
+	values_server_start (&server, type);
+
+	test_check_unsigned_eq (values_file_left (&server, "upload", HTTP_STATUS_OK, 1), 0, NULL);
+	test_check_unsigned_eq (__atomic_load_n (&values_uploads_seen, __ATOMIC_SEQ_CST) > 0, 1, "its handler had them");
+	test_check_unsigned_eq (values_file_left (&server, "passed", HTTP_STATUS_OK, 2), 0, NULL);
+	test_check_unsigned_eq (values_file_left (&server, "refused", HTTP_STATUS_UNAUTHORIZED, 2), 0, NULL);
+
+	// but the ones that were asked for
+	test_check_unsigned_eq (values_file_left (&server, "taken", HTTP_STATUS_OK, 2), 1, NULL);
+
+	values_delete = false;
+	values_server_stop (&server);
+
+}
+
+static void values_test_stopped_events (void) { values_test_stopped (CERVER_HANDLER_TYPE_EVENTS); }
+
+static void values_test_stopped_threads (void) { values_test_stopped (CERVER_HANDLER_TYPE_THREADS); }
+
 static void values_test_parts_events (void) { values_test_parts (CERVER_HANDLER_TYPE_EVENTS); }
 
 static void values_test_parts_threads (void) { values_test_parts (CERVER_HANDLER_TYPE_THREADS); }
@@ -899,6 +1043,8 @@ void http_tests_values (void) {
 	test_run (values_test_requests_threads);
 	test_run (values_test_parts_events);
 	test_run (values_test_parts_threads);
+	test_run (values_test_stopped_events);
+	test_run (values_test_stopped_threads);
 
 	// the folder of the uploads of the test
 	if (values_uploads[0]) values_uploads_remove (values_uploads);
