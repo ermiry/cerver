@@ -489,6 +489,9 @@ CERVER_EXPORT void http_web_socket_settings_set_origin_check (
  * relay, a counter, a broadcast to a room) are faster in the loop. Its connection is not read while its method
  * runs, and neither is any other connection of the loop.
  *
+ * The messages that arrived together run their methods for about a millisecond, then the loop goes on with its other
+ * connections and its timers before the rest of them, in order: a client that sends without a stop does not keep it.
+ *
  * @param[in,out] settings the settings of a group or an endpoint
  * @param[in] loop_callbacks true to run them in the loop
  * @warning A method that waits (I/O, a lock held long, a sleep) stops every connection of its loop: only methods

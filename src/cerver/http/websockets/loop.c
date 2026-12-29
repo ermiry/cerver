@@ -3,6 +3,7 @@
 #include <stddef.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #include <poll.h>
 #include <pthread.h>
@@ -33,6 +34,10 @@
 // the first places of the events of a batch, they double when they run out
 #define HTTP_WEB_SOCKET_BATCH_EVENTS				(1 << 4)
 #define HTTP_WEB_SOCKET_BATCH_GROWTH				2
+
+// what the methods of a connection can take of a step of the loop when they run in it (2^20 ns)
+#define HTTP_WEB_SOCKET_LOOP_TURN_NANOSECONDS		(1L << 20)
+#define HTTP_WEB_SOCKET_LOOP_SECOND_NANOSECONDS		1000000000L
 
 // a timer that is not armed
 #define HTTP_WEB_SOCKET_LOOP_NO_TIMEOUT				(-1)
@@ -79,6 +84,7 @@ void http_web_socket_batch_delete (HttpWebSocketBatch *batch) {
 static void http_web_socket_batch_clear (HttpWebSocketBatch *batch) {
 
 	batch->n_events = 0;
+	batch->next = 0;
 	batch->size = 0;
 
 }
@@ -257,13 +263,15 @@ static bool http_web_socket_loop_skips (const HttpWebSocket *web_socket) {
 
 }
 
-// the methods of the events of the job, in order
-static void http_web_socket_events_run (HttpWebSocket *web_socket) {
+// the method of the next event of the job
+// returns true when there is another one after it
+static bool http_web_socket_events_next (HttpWebSocket *web_socket) {
 
-	const HttpWebSocketBatch *batch = &web_socket->running;
+	HttpWebSocketBatch *batch = &web_socket->running;
 
-	for (unsigned int idx = 0; idx < batch->n_events; idx++) {
-		const HttpWebSocketEvent *event = &batch->events[idx];
+	if (batch->next < batch->n_events) {
+		const HttpWebSocketEvent *event = &batch->events[batch->next];
+		batch->next += 1;
 
 		const bool runs = (event->type == HTTP_WEB_SOCKET_EVENT_END)
 			|| (event->type == HTTP_WEB_SOCKET_EVENT_OPEN) || !http_web_socket_loop_skips (web_socket);
@@ -272,6 +280,41 @@ static void http_web_socket_events_run (HttpWebSocket *web_socket) {
 
 		if (runs) http_web_socket_event_run (web_socket, event, data);
 	}
+
+	return batch->next < batch->n_events;
+
+}
+
+// the methods of the events of the job, in order
+static void http_web_socket_events_run (HttpWebSocket *web_socket) {
+
+	while (http_web_socket_events_next (web_socket));
+
+}
+
+static long http_web_socket_turn_elapsed (const struct timespec *start) {
+
+	struct timespec now = { 0, 0 };
+	(void) clock_gettime (CLOCK_MONOTONIC, &now);
+
+	return ((long) (now.tv_sec - start->tv_sec) * HTTP_WEB_SOCKET_LOOP_SECOND_NANOSECONDS)
+		+ (now.tv_nsec - start->tv_nsec);
+
+}
+
+// one read can bring thousands of small messages: in the loop their methods run until the turn of the connection ends
+// returns true when all of them ran
+static bool http_web_socket_events_turn (HttpWebSocket *web_socket) {
+
+	struct timespec start = { 0, 0 };
+	(void) clock_gettime (CLOCK_MONOTONIC, &start);
+
+	bool more = http_web_socket_events_next (web_socket);
+	while (more && (http_web_socket_turn_elapsed (&start) < HTTP_WEB_SOCKET_LOOP_TURN_NANOSECONDS)) {
+		more = http_web_socket_events_next (web_socket);
+	}
+
+	return !more;
 
 }
 
@@ -299,12 +342,13 @@ static bool http_web_socket_loop_is_stopping (const EventLoop *loop) {
 
 }
 
-// a loop that stops runs the jobs that its pools do not take: the pools are being drained
+// the loop runs the job by turns: the connection keeps it, and is not read, until its last event; what is left goes on
+// in the next step, after the other connections and the timers
+// a loop that stops also runs the jobs that its pools do not take: the pools are being drained
 static void http_web_socket_loop_inline (HttpWebSocket *web_socket) {
 
-	http_web_socket_events_run (web_socket);
-
-	http_web_socket_loop_job_done (web_socket);
+	if (http_web_socket_events_turn (web_socket)) http_web_socket_loop_job_done (web_socket);
+	else http_web_socket_loop_request (web_socket, HTTP_WEB_SOCKET_REQUEST_JOB_TURN);
 
 }
 
@@ -918,7 +962,9 @@ void http_web_socket_loop_requests (HttpWebSocket *web_socket) {
 	if (!web_socket->released) {
 		if (requests & HTTP_WEB_SOCKET_REQUEST_ADOPT) http_web_socket_loop_adopted (web_socket);
 
-		if (requests & HTTP_WEB_SOCKET_REQUEST_JOB_REJECTED) http_web_socket_loop_inline (web_socket);
+		if (requests & (HTTP_WEB_SOCKET_REQUEST_JOB_REJECTED | HTTP_WEB_SOCKET_REQUEST_JOB_TURN)) {
+			http_web_socket_loop_inline (web_socket);
+		}
 
 		if (requests & HTTP_WEB_SOCKET_REQUEST_JOB_DONE) http_web_socket_loop_job_done (web_socket);
 	}
