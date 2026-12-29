@@ -7,6 +7,7 @@
 #include <poll.h>
 #include <pthread.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include <cerver/auth/auth.h>
@@ -19,6 +20,8 @@
 #include <cerver/core/end.h>
 #include <cerver/core/report.h>
 #include <cerver/core/start.h>
+#include <cerver/files/cerver.h>
+#include <cerver/files/send.h>
 #include <cerver/handler/errors.h>
 #include <cerver/handler/events.h>
 #include <cerver/handler/handler.h>
@@ -26,6 +29,7 @@
 #include <cerver/load/end.h>
 #include <cerver/load/service.h>
 #include <cerver/load/start.h>
+#include <cerver/network/socket.h>
 #include <cerver/packets/packets.h>
 
 #include "../test.h"
@@ -45,6 +49,7 @@
 // - the balancer is not released while the thread of a client still uses it, and its services do not connect again
 // - the services get the packet that the balancer sends behind its credentials
 // - the balancer routes the packets that a client sends behind its credentials, in the same write
+// - the services refuse the files of a client, with an error for it, and keep the packets of the other ones
 
 #define ROUTING_ADDRESS					"127.0.0.1"
 #define ROUTING_PORT_BASE				7400
@@ -80,6 +85,12 @@
 
 #define ROUTING_BODY_PATTERN			0xFF
 
+#define ROUTING_FILES_PATH				"/tmp/routing-files"
+#define ROUTING_FILES_NAME				"routing.txt"
+#define ROUTING_FILES_MODE				0755
+#define ROUTING_FILES_SIZE				(1 << 20)
+#define ROUTING_FILES_BYTES				(1 << 10)
+
 #define ROUTING_AUTH_TRIES				1
 #define ROUTING_CREDENTIALS				"credentials"
 #define ROUTING_MILLISECONDS			1000
@@ -92,6 +103,10 @@ typedef struct RoutingService {
 
 	// NULL in a service without authentication
 	delegate authenticate;
+
+	// a files cerver, its uploads path can be NULL
+	bool files;
+	const char *uploads_path;
 
 	pthread_t thread;
 	u8 start_result;
@@ -127,6 +142,7 @@ static u16 routing_port = ROUTING_PORT_BASE;
 static unsigned int echoes = 0;
 static unsigned int bad_echoes = 0;
 static unsigned int packet_errors = 0;
+static unsigned int file_errors = 0;
 static unsigned int unavailable_packets = 0;
 
 // the handlers that wait until they are released
@@ -146,6 +162,7 @@ static void routing_counters_reset (void) {
 	echoes = 0;
 	bad_echoes = 0;
 	packet_errors = 0;
+	file_errors = 0;
 	unavailable_packets = 0;
 	behind_auths = 0;
 	held = 0;
@@ -255,6 +272,23 @@ static void routing_service_handler (void *packet_ptr) {
 
 }
 
+// the data of a files cerver is not its service
+static void routing_service_files_handler (void *packet_ptr) {
+
+	routing_service_echo ((const Packet *) packet_ptr);
+
+}
+
+static void routing_service_files_set (const RoutingService *service) {
+
+	FileCerver *file_cerver = (FileCerver *) service->cerver->cerver_data;
+	test_check_ptr (file_cerver);
+
+	test_check_unsigned_eq (file_cerver_add_path (file_cerver, ROUTING_FILES_PATH), 0, NULL);
+	file_cerver_set_uploads_path (file_cerver, service->uploads_path);
+
+}
+
 static void *routing_started (void *event_data_ptr) {
 
 	CerverEventData *event_data = (CerverEventData *) event_data_ptr;
@@ -283,14 +317,15 @@ static void routing_service_start (RoutingService *service) {
 	service->start_result = 0;
 
 	service->cerver = cerver_create (
-		CERVER_TYPE_CUSTOM, "routing-service",
+		service->files ? CERVER_TYPE_FILES : CERVER_TYPE_CUSTOM, "routing-service",
 		service->port, PROTOCOL_TCP, false, CERVER_DEFAULT_CONNECTION_QUEUE
 	);
 
 	test_check_ptr (service->cerver);
 
 	// the handler finds its service with the cerver data, it is not deleted by the cerver
-	service->cerver->cerver_data = service;
+	if (service->files) routing_service_files_set (service);
+	else service->cerver->cerver_data = service;
 
 	cerver_set_reusable_address_flags (service->cerver, true);
 	cerver_set_thpool_n_threads (service->cerver, ROUTING_THREADS);
@@ -299,7 +334,7 @@ static void routing_service_start (RoutingService *service) {
 
 	if (service->authenticate) routing_auth_set (service->cerver);
 
-	Handler *app_handler = handler_create (routing_service_handler);
+	Handler *app_handler = handler_create (service->files ? routing_service_files_handler : routing_service_handler);
 	handler_set_direct_handle (app_handler, true);
 	cerver_set_app_handlers (service->cerver, app_handler, NULL);
 
@@ -335,7 +370,7 @@ static void routing_service_stop (RoutingService *service) {
 	routing_join (service->thread);
 	test_check_unsigned_eq (service->start_result, 0, NULL);
 
-	service->cerver->cerver_data = NULL;
+	if (!service->files) service->cerver->cerver_data = NULL;
 	test_check_unsigned_eq (cerver_teardown (service->cerver), 0, NULL);
 	service->cerver = NULL;
 
@@ -377,6 +412,8 @@ static void routing_balancer_create (
 		routing->services[i].packets = 0;
 		routing->services[i].cerver = NULL;
 		routing->services[i].authenticate = NULL;
+		routing->services[i].files = false;
+		routing->services[i].uploads_path = NULL;
 	}
 
 	routing->balancer = balancer_create (
@@ -516,6 +553,16 @@ static void *routing_client_packet_error (void *error_data_ptr) {
 
 }
 
+static void *routing_client_file_error (void *error_data_ptr) {
+
+	client_error_data_delete ((ClientErrorData *) error_data_ptr);
+
+	test_counter_add (&file_errors);
+
+	return NULL;
+
+}
+
 static RoutingClient routing_client_connect (const u16 port) {
 
 	RoutingClient routing = { NULL, NULL };
@@ -528,6 +575,18 @@ static RoutingClient routing_client_connect (const u16 port) {
 	(void) client_error_register (
 		routing.client, CLIENT_ERROR_PACKET_ERROR,
 		routing_client_packet_error, NULL, NULL,
+		false, false
+	);
+
+	(void) client_error_register (
+		routing.client, CLIENT_ERROR_GET_FILE,
+		routing_client_file_error, NULL, NULL,
+		false, false
+	);
+
+	(void) client_error_register (
+		routing.client, CLIENT_ERROR_SEND_FILE,
+		routing_client_file_error, NULL, NULL,
 		false, false
 	);
 
@@ -1280,6 +1339,121 @@ static void test_routing_teardown_kept (void) {
 
 }
 
+static void routing_client_send_file_request (const RoutingClient *routing, const u32 request_type) {
+
+	Packet *packet = file_header_packet_create (request_type, ROUTING_FILES_NAME, ROUTING_FILES_SIZE);
+	test_check_ptr (packet);
+
+	packet_set_network_values (packet, NULL, routing->client, routing->connection, NULL);
+	test_check_unsigned_eq (packet_send (packet, 0, NULL, false), 0, NULL);
+
+	packet_delete (packet);
+
+}
+
+static unsigned int routing_service_file_requests (const RoutingService *service, const u32 request_type) {
+
+	const FileCerver *file_cerver = (const FileCerver *) service->cerver->cerver_data;
+
+	return test_wait_counter_64 (
+		(request_type == REQUEST_PACKET_TYPE_GET_FILE) ?
+			&file_cerver->stats->n_files_requests : &file_cerver->stats->n_files_upload_requests,
+		1, TEST_WAIT_SECONDS
+	);
+
+}
+
+// each service gets a request of a file, and it has one connection for the two clients
+static void routing_files (const u32 request_type, const char *uploads_path) {
+
+	routing_counters_reset ();
+
+	(void) mkdir (ROUTING_FILES_PATH, ROUTING_FILES_MODE);
+	FILE *file = fopen (ROUTING_FILES_PATH "/" ROUTING_FILES_NAME, "w");
+	test_check_ptr (file);
+	test_check_int_eq (ftruncate (fileno (file), ROUTING_FILES_SIZE), 0, NULL);
+	(void) fclose (file);
+
+	RoutingBalancer routing;
+	routing_balancer_create (&routing, BALANCER_TYPE_ROUND_ROBIN);
+	for (unsigned int i = 0; i < ROUTING_SERVICES; i++) {
+		routing.services[i].files = true;
+		routing.services[i].uploads_path = uploads_path;
+		routing_service_start (&routing.services[i]);
+	}
+
+	routing_balancer_start (&routing);
+
+	RoutingClient good = routing_client_connect (routing.port);
+	RoutingClient files = routing_client_connect (routing.port);
+
+	for (unsigned int i = 0; i < ROUTING_SERVICES; i++) {
+		routing_client_send_file_request (&files, request_type);
+	}
+
+	for (unsigned int i = 0; i < ROUTING_SERVICES; i++) {
+		test_check_unsigned_eq (routing_service_file_requests (&routing.services[i], request_type), 1, NULL);
+	}
+
+	routing_client_send_many (&good, 0, ROUTING_PACKETS);
+	routing_check_echoes (ROUTING_PACKETS);
+
+	test_check_unsigned_eq (
+		test_wait_counter (&file_errors, ROUTING_SERVICES, TEST_WAIT_SECONDS),
+		ROUTING_SERVICES, "the client did not get the errors of its files"
+	);
+
+	routing_client_send_many (&files, 0, ROUTING_PACKETS);
+	routing_check_echoes (ROUTING_PACKETS * 2);
+
+	routing_client_end (&files);
+	routing_client_end (&good);
+	routing_stop (&routing);
+
+}
+
+// the bytes of a file that follow its packet end the connection of its client, but not the one of its service
+static void test_routing_files_bytes (void) {
+
+	routing_counters_reset ();
+
+	RoutingBalancer routing;
+	routing_balancer_create (&routing, BALANCER_TYPE_ROUND_ROBIN);
+	for (unsigned int i = 0; i < ROUTING_SERVICES; i++) {
+		routing.services[i].files = true;
+		routing_service_start (&routing.services[i]);
+	}
+
+	routing_balancer_start (&routing);
+
+	RoutingClient good = routing_client_connect (routing.port);
+	RoutingClient files = routing_client_connect (routing.port);
+
+	char bytes[ROUTING_FILES_BYTES];
+	(void) memset (bytes, 0xFF, ROUTING_FILES_BYTES);
+
+	routing_client_send_file_request (&files, REQUEST_PACKET_TYPE_SEND_FILE);
+	test_check_int_eq (
+		(int) send (files.connection->socket->sock_fd, bytes, ROUTING_FILES_BYTES, MSG_NOSIGNAL), ROUTING_FILES_BYTES, NULL
+	);
+
+	test_check (routing_client_stopped (&files), "the client that sent the bytes of a file goes on");
+
+	routing_client_send_many (&good, 0, ROUTING_PACKETS);
+	routing_check_echoes (ROUTING_PACKETS);
+
+	routing_client_end (&files);
+	routing_client_end (&good);
+	routing_stop (&routing);
+
+}
+
+static void test_routing_files_get (void) { routing_files (REQUEST_PACKET_TYPE_GET_FILE, NULL); }
+
+static void test_routing_files_send (void) { routing_files (REQUEST_PACKET_TYPE_SEND_FILE, ROUTING_FILES_PATH); }
+
+static void test_routing_files_send_reject (void) { routing_files (REQUEST_PACKET_TYPE_SEND_FILE, NULL); }
+
 #pragma endregion
 
 void routing_tests (void) {
@@ -1306,6 +1480,11 @@ void routing_tests (void) {
 
 	test_routing_service_auth ();
 	test_routing_balancer_auth ();
+
+	test_routing_files_get ();
+	test_routing_files_send ();
+	test_routing_files_send_reject ();
+	test_routing_files_bytes ();
 
 	test_routing_teardown_stuck ();
 	test_routing_teardown_kept ();

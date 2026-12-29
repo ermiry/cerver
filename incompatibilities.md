@@ -3,6 +3,14 @@
 The changes of each version that can break code, binaries or peers built with the version before it, the newest first.
 Unlike `CHANGELOG.md`, which only has the current version, every entry stays here.
 
+## 3.0b-40 (from 3.0b-39)
+
+What a files cerver does behind a load balancer. No function of the API changes.
+
+- **A files cerver behind a load balancer answers the requests of files with an error,** `CERVER_ERROR_GET_FILE` or
+  `CERVER_ERROR_SEND_FILE`, that reaches the client that made them, and the methods of the application for the uploads
+  do not run. The balancer ends the connection of a client that sends the bytes of a file.
+
 ## 3.0b-39 (from 3.0b-38)
 
 How a response writes its head, how a file is sent and how an HMAC with SHA-256 is computed. No function of the API

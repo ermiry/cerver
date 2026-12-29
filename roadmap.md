@@ -538,9 +538,10 @@ cifras de la máquina oficial.
   - 133 mutantes de las reglas de seguridad: 128 muertos y 5 equivalentes;
 - **la barra:** un bearer HS256 costaba 10 asignaciones por petición en los tres modos (eran 39), todas dentro del
   `HMAC ()` de OpenSSL. Desde la 3.0b-39 no cuesta ninguna: el HMAC con SHA-256 sale de los dos hashes que la llave
-  guarda de su secreto, con el SHA-256 propio. El tope de la prueba queda en 1 y no en 0: cada event loop
-  guarda para la siguiente las conexiones que terminan (hasta las que tuvo a la vez), así que con más loops que las
-  8 conexiones que cuenta la holgura de la prueba se crean más conexiones que esa holgura, en todas las rutas.
+  guarda de su secreto, con el SHA-256 propio. El tope de la prueba es 0 desde que su servidor
+  arranca un solo event loop (`EVENT_LOOPS` en `test/performance.sh`): cada loop guarda para la siguiente las
+  conexiones que terminan (hasta las que tuvo a la vez), y con un loop por procesador una máquina más grande creaba
+  más conexiones que las que cuenta la holgura de la prueba, en todas las rutas.
 
 **Lo que midió** (2026-11-16, en la Mac con la máquina sola: las cifras de la máquina oficial siguen pendientes;
 `benchmarks/competitors/results/aarch64.txt`, la mediana de 5 corridas, tokens por segundo y, entre paréntesis, las

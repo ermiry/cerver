@@ -18,6 +18,13 @@
  *
  * The log is created by cerver_init () (cerver_log_init ()) and released by cerver_end (): a message printed before
  * it, or after it, is not printed.
+ *
+ * A message is written by the thread that logs it: stdout and the log file keep their text in a buffer, and the
+ * thread that fills it writes it. The line of each request of a web cerver is logged by the event loop of its
+ * connection, so an output that takes no more bytes, like a full pipe that no process reads, stops that loop and all
+ * its connections until it takes them, and then every thread that logs to the same output. A process that starts a
+ * cerver with its output in a pipe has to read it all the time, or send it to a file. cerver_log_set_quiet () turns
+ * off the lines of the requests, but not the errors, the warnings and the successes.
  * @{
  */
 

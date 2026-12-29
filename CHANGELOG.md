@@ -1,25 +1,17 @@
-## Crypto
-- Keeping the hashes of the secret of every HMAC in its key
-- Signing and verifying HMACs from the hashes of their key
-- Writing over what the hashes of a secret leave in the stack
-- Writing only a block over what the hashes of secrets leave
+## Core
+- Starting the send thread of a connection with its queue set
 
-## HTTP
-- Added the send of a file that is given to its own connection
-- Sending the files without asking for their status nor a copy
-- Removed the check of a file that fails without its own error
-- Writing status lines & lengths of responses with no format
-- Writing the dates of all responses without the libc formats
+## Files
+- Refusing the files that a client asks behind a load balancer
 
 ## Tests
-- Added the tests of the descriptors of the files that are sent
-- Added the tests of the bytes of status lines & their lengths
-- Added the tests of the dates of years that have four digits
-- Added the dates of years 1 & 999 to the tests of the dates
-- Added the tests of the HMACs of every size with RFC 2104
-- Added the HMACs of messages that end in a block of hash
-- Lowered to 1 the allocations that a bearer of HS256 can do
+- Added the test of a send queue set as a connection starts
+- Starting the server of the allocation test with a single loop
+- Added the tests of the files that go behind a load balancer
+- Added the test of the bytes of a file sent to a load balancer
 
 ## General
-- Added the changes of this 3.0b-39 to the incompatibilities
-- Updated the allocations of bearers in the guide & roadmap
+- Added the memory that the event loops keep to the guide
+- Documented that log outputs nobody reads stop the loops
+- Added what an unread output of the log stops to the guide
+- Added files behind a load balancer to the incompatibilities
