@@ -1102,7 +1102,10 @@ typedef enum ClientTestFake {
 	CLIENT_TEST_FAKE_SILENT = 9,
 
 	// a response whose headers never end
-	CLIENT_TEST_FAKE_ENDLESS = 10
+	CLIENT_TEST_FAKE_ENDLESS = 10,
+
+	// a server that does not read, and sends pings when the queue of the client is full
+	CLIENT_TEST_FAKE_PINGS = 11
 
 } ClientTestFake;
 
@@ -1110,6 +1113,17 @@ typedef enum ClientTestFake {
 #define CLIENT_TEST_ENDLESS_SIZE			(HTTP_WEB_SOCKET_CLIENT_RESPONSE_SIZE << 1)
 
 static const char *client_test_endless_start = { "HTTP/1.1 101 Switching Protocols\r\nX-Endless: " };
+
+// the pings of the fake server, and the limit of the queue of the client that answers them
+#define CLIENT_TEST_PINGS					(1 << 12)
+#define CLIENT_TEST_PINGS_QUEUE				(1 << 16)
+#define CLIENT_TEST_PINGS_MESSAGE			(1 << 14)
+
+// 1 when the queue of the client is full, and 2 when the test looked at it after the pings
+static unsigned int client_test_full = 0;
+
+// the fake server read the pong of its last ping
+static unsigned int client_test_answered = 0;
 
 typedef struct ClientTestFakeServer {
 
@@ -1231,6 +1245,42 @@ static void client_test_fake_respond (ClientTestFakeServer *fake, const int fd, 
 
 }
 
+// pings without a pause once the queue of the client is full, and a text after them
+static void client_test_fake_pings (const int fd) {
+
+	(void) test_wait_counter (&client_test_full, 1, TEST_WAIT_SECONDS);
+
+	u8 frame[HTTP_WEB_SOCKET_FRAME_HEADER_MAX_SIZE + HTTP_WEB_SOCKET_CONTROL_MAX_SIZE];
+	u8 data[HTTP_WEB_SOCKET_CONTROL_MAX_SIZE] = { 0 };
+	for (u32 number = 0; number < CLIENT_TEST_PINGS; number++) {
+		(void) memcpy (data, &number, sizeof (number));
+		raw_send (fd, frame, raw_frame (frame, true, false, HTTP_WEB_SOCKET_OPCODE_PING, data, sizeof (data), false));
+	}
+
+	raw_send (fd, frame, raw_frame (frame, true, false, HTTP_WEB_SOCKET_OPCODE_TEXT, "pinged", 6, false));
+
+	// it reads once the test looked at the queue
+	(void) test_wait_counter (&client_test_full, 2, TEST_WAIT_SECONDS);
+
+}
+
+// reads until the pong of the last ping
+static bool client_test_fake_pongs (RawReader *reader) {
+
+	const u32 last = CLIENT_TEST_PINGS - 1;
+
+	bool answered = false;
+	RawFrame frame;
+	while (!answered && raw_read_frame (reader, &frame, RAW_TIMEOUT)) {
+		answered = (frame.opcode == HTTP_WEB_SOCKET_OPCODE_PONG)
+			&& (frame.size == HTTP_WEB_SOCKET_CONTROL_MAX_SIZE) && !memcmp (frame.data, &last, sizeof (last));
+		raw_frame_delete (&frame);
+	}
+
+	return answered;
+
+}
+
 // what the fake server does after its response
 static void client_test_fake_after (ClientTestFakeServer *fake, const int fd) {
 
@@ -1247,6 +1297,11 @@ static void client_test_fake_after (ClientTestFakeServer *fake, const int fd) {
 
 	else if (fake->behavior == CLIENT_TEST_FAKE_CLOSE) {
 		raw_send (fd, frame, raw_frame (frame, true, false, HTTP_WEB_SOCKET_OPCODE_CLOSE, "\x03\xE8", 2, false));
+	}
+
+	else if (fake->behavior == CLIENT_TEST_FAKE_PINGS) {
+		client_test_fake_pings (fd);
+		if (client_test_fake_pongs (&reader)) test_counter_add (&client_test_answered);
 	}
 
 	// the close of the client, then the server ends the TCP connection
@@ -1359,6 +1414,56 @@ static u8 client_test_fake (const ClientTestFake behavior, ClientTestFakeServer 
 	(void) close (fake->listener);
 
 	return result;
+
+}
+
+// the pings of a server that does not read respect the limit of the queue of the client, and the last one has its pong
+static void test_client_pings (void) {
+
+	client_test_state_reset ();
+
+	ClientTestFakeServer fake;
+	(void) memset (&fake, 0, sizeof (ClientTestFakeServer));
+	fake.port = client_test_port++;
+	fake.behavior = CLIENT_TEST_FAKE_PINGS;
+	fake.listener = client_test_listen (fake.port);
+	test_check_int_eq (pthread_create (&fake.thread, NULL, client_test_fake_thread, &fake), 0, NULL);
+
+	HttpWebSocketClient *client = client_test_create (fake.port, "/fake");
+	http_web_socket_settings_set_queue (
+		http_web_socket_client_get_settings (client), CLIENT_TEST_PINGS_QUEUE, HTTP_WEB_SOCKET_OVERFLOW_DROP
+	);
+
+	test_check_unsigned_eq (http_web_socket_client_connect (client), 0, NULL);
+	HttpWebSocket *web_socket = http_web_socket_client_get_web_socket (client);
+	test_check_ptr (web_socket);
+
+	u8 *data = (u8 *) calloc (1, CLIENT_TEST_PINGS_MESSAGE);
+	test_check_ptr (data);
+	HttpWebSocketSendResult sent = HTTP_WEB_SOCKET_SEND_QUEUED;
+	while (http_web_socket_send_result_is_taken (sent)) {
+		sent = http_web_socket_send_binary (web_socket, data, CLIENT_TEST_PINGS_MESSAGE);
+	}
+	free (data);
+
+	test_counter_add (&client_test_full);
+	test_check_unsigned_eq (test_wait_counter (&state.messages, 1, TEST_WAIT_SECONDS), 1, NULL);
+	test_check (
+		http_web_socket_get_buffered_size (web_socket) <= (CLIENT_TEST_PINGS_QUEUE + HTTP_WEB_SOCKET_CONTROL_MAX_SIZE),
+		"the pongs made the queue bigger than its limit"
+	);
+
+	test_counter_add (&client_test_full);
+	const unsigned int answered = test_wait_counter (&client_test_answered, 1, TEST_WAIT_SECONDS);
+	test_check_unsigned_eq (answered, 1, "the last ping has no pong");
+
+	http_web_socket_release (web_socket);
+	(void) http_web_socket_client_close (client, 1000, NULL);
+	http_web_socket_client_wait (client);
+	http_web_socket_client_delete (client);
+
+	test_check_int_eq (pthread_join (fake.thread, NULL), 0, NULL);
+	(void) close (fake.listener);
 
 }
 
@@ -1476,6 +1581,7 @@ void web_socket_tests_client (void) {
 	test_run (test_client_refused);
 	test_run (test_client_cancel);
 	test_run (test_client_fake_servers);
+	test_run (test_client_pings);
 	test_run (test_client_close_while_opening);
 
 	(void) alarm (0);

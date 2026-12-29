@@ -37,6 +37,8 @@
 #include <cerver/http/responses/response.h>
 #include <cerver/http/responses/stream.h>
 #include <cerver/http/routes/tree.h>
+#include <cerver/http/websockets/frame.h>
+#include <cerver/http/websockets/registry.h>
 #include <cerver/http/websockets/settings.h>
 #include <cerver/http/websockets/websocket.h>
 
@@ -2602,6 +2604,97 @@ static void test_server_last_answer (const TestCertificates *certificates) {
 
 }
 
+// the pings of a client that does not read, and the limit of the queue of its WebSocket
+#define SERVER_PINGS						(1 << 12)
+#define SERVER_PINGS_QUEUE					(1 << 16)
+
+// the bytes before the payload of a masked control frame
+#define SERVER_PINGS_HEAD					6
+
+// a binary message of a client with a mask of zeros, and the most of them that a test sends
+#define SERVER_PINGS_MESSAGE_SIZE			(1 << 14)
+#define SERVER_PINGS_MESSAGES				(1 << 12)
+
+// sends messages until the queue has no place for their echoes, and reads what the cerver counted
+static void server_pings_full (
+	HttpCerver *http_cerver, const RawTls *raw, const u64 dropped, HttpWebSocketStats *stats
+) {
+
+	unsigned char message[sizeof (server_flood_frame_mask) * 2 + SERVER_PINGS_MESSAGE_SIZE] = {
+		0x82, 0xfe, SERVER_PINGS_MESSAGE_SIZE >> 8, SERVER_PINGS_MESSAGE_SIZE & 0xff
+	};
+
+	(void) memset (stats, 0, sizeof (HttpWebSocketStats));
+	for (unsigned int sent = 0; (stats->n_dropped < dropped) && (sent < SERVER_PINGS_MESSAGES); sent++) {
+		size_t written = 0;
+		test_check_int_eq (SSL_write_ex (raw->ssl, message, sizeof (message), &written), 1, NULL);
+		(void) usleep (1 << 10);
+		test_check_unsigned_eq (http_cerver_web_socket_get_stats (http_cerver, stats), 0, NULL);
+	}
+
+	test_check (stats->n_dropped >= dropped, "the queue always had a place");
+
+}
+
+// reads until the pong of the last ping, that is the end of what arrives
+static void server_pings_last (const RawTls *raw, const unsigned char *expected) {
+
+	const size_t size = HTTP_WEB_SOCKET_CONTROL_MAX_SIZE;
+	unsigned char buffer[SERVER_PINGS_MESSAGE_SIZE + HTTP_WEB_SOCKET_CONTROL_MAX_SIZE] = { 0 };
+
+	while (memcmp (buffer, expected, size)) {
+		size_t length = 0;
+		const int result = SSL_read_ex (raw->ssl, buffer + size, SERVER_PINGS_MESSAGE_SIZE, &length);
+		test_check_int_eq (result, 1, "the last ping has no pong");
+		(void) memmove (buffer, buffer + length, size);
+	}
+
+}
+
+// the pings of a client that does not read respect the limit of the queue with the encrypted bytes too, and the last
+// one has its pong when it reads
+static void test_server_pings (const TestCertificates *certificates) {
+
+	TlsServer *server = (TlsServer *) calloc (1, sizeof (TlsServer));
+	test_check_ptr (server);
+
+	server->port = server_port++;
+	server->cerver = server_create (server->port, server_settings (certificates));
+
+	HttpCerver *http_cerver = (HttpCerver *) server->cerver->cerver_data;
+	http_cerver_set_web_socket_queue (http_cerver, SERVER_PINGS_QUEUE, HTTP_WEB_SOCKET_OVERFLOW_DROP);
+	server_run (server);
+
+	RawTlsOptions options = server_options (certificates);
+	RawTls *raw = raw_tls_connect (server->port, &options);
+	test_check_true (raw->connected);
+	server_read_timeout (raw);
+	test_check_unsigned_eq (raw_tls_request (raw, server_flood_socket_request, NULL, 0), 101, NULL);
+
+	// the echoes fill the socket and the queue
+	HttpWebSocketStats stats;
+	server_pings_full (http_cerver, raw, 1, &stats);
+
+	unsigned char ping[SERVER_PINGS_HEAD + HTTP_WEB_SOCKET_CONTROL_MAX_SIZE] = {
+		0x89, 0x80 | HTTP_WEB_SOCKET_CONTROL_MAX_SIZE
+	};
+	for (unsigned int number = 0; number < SERVER_PINGS; number++) {
+		(void) memcpy (ping + SERVER_PINGS_HEAD, &number, sizeof (number));
+		size_t written = 0;
+		test_check_int_eq (SSL_write_ex (raw->ssl, ping, sizeof (ping), &written), 1, NULL);
+	}
+
+	// an echo more has no place, so all the pings were read
+	server_pings_full (http_cerver, raw, stats.n_dropped + 1, &stats);
+	test_check (stats.n_queued_bytes <= (SERVER_PINGS_QUEUE << 1), "the pongs made the queue bigger than its limit");
+
+	server_pings_last (raw, ping + SERVER_PINGS_HEAD);
+
+	raw_tls_close (raw);
+	server_stop (server);
+
+}
+
 // the other clients of an event loop have their turn while a client sends records without data: a new one is answered
 // before what comes at the end of those records, that is answered too
 static void test_server_flood (const TestCertificates *certificates, const ServerFloodType type) {
@@ -3238,6 +3331,7 @@ static void server_tests (const TestCertificates *certificates) {
 	test_server_records_empty (certificates, 1);
 	test_server_answers (certificates);
 	test_server_last_answer (certificates);
+	test_server_pings (certificates);
 
 	test_server_drain_unread_types (certificates);
 	test_server_slow_types (certificates);

@@ -91,6 +91,10 @@
 #define SERVER_TEST_FILL_MESSAGES			(1 << 14)
 #define SERVER_TEST_LARGE_BUFFER			(1 << 20)
 
+// the pings of a client that does not read, much more than the queue, and the most that waits then
+#define SERVER_TEST_PINGS					(1 << 13)
+#define SERVER_TEST_PINGS_LIMIT				(SERVER_TEST_SMALL_QUEUE + HTTP_WEB_SOCKET_CONTROL_MAX_SIZE)
+
 // a socket buffer that fills fast
 #define SERVER_TEST_SMALL_BUFFER			(1 << 12)
 
@@ -516,6 +520,40 @@ static void server_test_on_drain (HttpWebSocket *web_socket) {
 
 }
 
+// the bytes that the transport of the next connections says that it keeps, like the encrypted ones of TLS
+static size_t server_test_kept = 0;
+static HttpWebSocketTransport server_test_kept_transport;
+
+static size_t server_test_kept_waiting (const HttpWebSocket *web_socket) {
+
+	(void) web_socket;
+
+	return __atomic_load_n (&server_test_kept, __ATOMIC_SEQ_CST);
+
+}
+
+static ssize_t server_test_kept_flush (HttpWebSocket *web_socket) {
+
+	return (ssize_t) server_test_kept_waiting (web_socket);
+
+}
+
+static void server_test_kept_on_open (HttpWebSocket *web_socket) {
+
+	server_test_kept_transport = *web_socket->transport;
+	server_test_kept_transport.waiting = server_test_kept_waiting;
+	server_test_kept_transport.flush = server_test_kept_flush;
+	web_socket->transport = &server_test_kept_transport;
+
+	server_test_on_open (web_socket);
+
+}
+
+static const HttpWebSocketHandlers server_test_kept_handlers = {
+	NULL, server_test_kept_on_open, server_test_on_message, NULL,
+	NULL, NULL, server_test_on_close, server_test_on_error, server_test_on_drain
+};
+
 static const HttpWebSocketHandlers server_test_queue_handlers = {
 	NULL, server_test_on_open, server_test_on_message, NULL,
 	NULL, NULL, server_test_on_close, server_test_on_error, server_test_on_drain
@@ -940,6 +978,14 @@ static void server_test_routes (HttpCerver *http_cerver) {
 	http_web_socket_settings_set_queue (
 		http_endpoint_get_web_socket_settings (drop), SERVER_TEST_SMALL_QUEUE, HTTP_WEB_SOCKET_OVERFLOW_DROP
 	);
+
+	HttpEndpoint *kept = http_group_web_socket_add (ws, "kept", &server_test_kept_handlers);
+	http_web_socket_settings_set_queue (
+		http_endpoint_get_web_socket_settings (kept), SERVER_TEST_SMALL_QUEUE, HTTP_WEB_SOCKET_OVERFLOW_DROP
+	);
+
+	// its loop reads the transport that its on_open () changes
+	http_web_socket_settings_set_loop_callbacks (http_endpoint_get_web_socket_settings (kept), true);
 
 	HttpEndpoint *strict = http_group_web_socket_add (ws, "strict", &server_test_queue_handlers);
 	http_web_socket_settings_set_queue (
@@ -1932,7 +1978,7 @@ static void test_server_written_while_blocked (void) {
 }
 
 // a client that does not read fills the small queue of the connection of the endpoint, with the command given
-static int server_test_fill_start (const ServerTest *server, const char *path, const char *command) {
+static int server_test_fill_open (const ServerTest *server, const char *path, const char *command) {
 
 	const int fd = raw_connect (server->port);
 	const int size = SERVER_TEST_SMALL_BUFFER;
@@ -1954,10 +2000,23 @@ static int server_test_fill_start (const ServerTest *server, const char *path, c
 	test_check_unsigned_eq (http_cerver_web_socket_get_stats (server->http_cerver, &stats), 0, NULL);
 	test_check_unsigned_eq (stats.n_dropped, 1, NULL);
 
-	// the client reads fast from now: with the small buffer every segment waits for a delayed ACK, and the socket
-	// would take longer than the send timeout of the queue to make a place for it
+	return fd;
+
+}
+
+// the client reads fast from now: with the small buffer every segment waits for a delayed ACK, and the socket
+// would take longer than the send timeout of the queue to make a place for it
+static void server_test_fill_fast (const int fd) {
+
 	const int large = SERVER_TEST_LARGE_BUFFER;
 	(void) setsockopt (fd, SOL_SOCKET, SO_RCVBUF, &large, sizeof (int));
+
+}
+
+static int server_test_fill_start (const ServerTest *server, const char *path, const char *command) {
+
+	const int fd = server_test_fill_open (server, path, command);
+	server_test_fill_fast (fd);
 
 	return fd;
 
@@ -2023,6 +2082,170 @@ static void test_server_queue_drop (void) {
 
 	raw_reader_end (&reader);
 	(void) close (fd);
+
+	server_test_stop (server);
+
+}
+
+// the pings of a client that does not read, each one with its number, and a message after them
+static void server_test_pings_send (const ServerTest *server, const int fd) {
+
+	u8 data[HTTP_WEB_SOCKET_CONTROL_MAX_SIZE] = { 0 };
+	for (u32 number = 0; number < SERVER_TEST_PINGS; number++) {
+		(void) memcpy (data, &number, sizeof (number));
+		raw_send_frame (fd, true, HTTP_WEB_SOCKET_OPCODE_PING, data, sizeof (data));
+	}
+
+	raw_send_frame (fd, true, HTTP_WEB_SOCKET_OPCODE_TEXT, "alive", 5);
+	test_check_unsigned_eq (test_wait_counter (&counters.messages, 2, TEST_WAIT_SECONDS), 2, NULL);
+
+	HttpWebSocketStats stats;
+	test_check_unsigned_eq (http_cerver_web_socket_get_stats (server->http_cerver, &stats), 0, NULL);
+	test_check (stats.n_queued_bytes <= SERVER_TEST_PINGS_LIMIT, "the pongs made the queue bigger than its limit");
+
+}
+
+// returns true when the frame is the pong of the last ping
+static bool server_test_is_last_pong (const RawFrame *frame) {
+
+	const u32 last = SERVER_TEST_PINGS - 1;
+
+	return (frame->opcode == HTTP_WEB_SOCKET_OPCODE_PONG)
+		&& (frame->size == HTTP_WEB_SOCKET_CONTROL_MAX_SIZE) && !memcmp (frame->data, &last, sizeof (last));
+
+}
+
+// the pongs of a client that does not read respect the limit of the queue, and once it reads, the last ping has its
+// pong before the end of the queue
+static void test_server_queue_pongs (void) {
+
+	ServerTest *server = server_test_start (0);
+
+	const int fd = server_test_fill_open (server, "/ws/drop", "fill");
+	server_test_pings_send (server, fd);
+	server_test_fill_fast (fd);
+
+	RawReader reader;
+	raw_reader_init (&reader, fd);
+
+	bool answered = false;
+	while (!answered) {
+		RawFrame frame;
+		test_check (raw_read_frame (&reader, &frame, RAW_TIMEOUT), "the last ping has no pong");
+		answered = server_test_is_last_pong (&frame);
+		raw_frame_delete (&frame);
+	}
+
+	raw_reader_end (&reader);
+	(void) close (fd);
+	server_test_wait_closed (1);
+
+	server_test_stop (server);
+
+}
+
+// that pong also has a place while other sends fill the queue again
+static void test_server_queue_pongs_busy (void) {
+
+	ServerTest *server = server_test_start (0);
+
+	const int fd = server_test_fill_open (server, "/ws/drop", "fill");
+	server_test_pings_send (server, fd);
+	server_test_fill_fast (fd);
+
+	HttpWebSocket *web_socket = NULL;
+	http_cerver_web_socket_for_each (server->http_cerver, NULL, server_test_take, &web_socket);
+	test_check_ptr (web_socket);
+
+	RawReader reader;
+	raw_reader_init (&reader, fd);
+
+	u8 *data = (u8 *) calloc (1, SERVER_TEST_FILL_SIZE);
+	test_check_ptr (data);
+
+	bool answered = false;
+	for (unsigned int count = 0; !answered && (count < SERVER_TEST_FILL_MESSAGES); count++) {
+		while (http_web_socket_send_result_is_taken (http_web_socket_send_binary (web_socket, data, SERVER_TEST_FILL_SIZE)));
+
+		RawFrame frame;
+		test_check (raw_read_frame (&reader, &frame, RAW_TIMEOUT), "the frames of the queue did not arrive");
+		answered = server_test_is_last_pong (&frame);
+		raw_frame_delete (&frame);
+	}
+
+	test_check (answered, "the last ping has no pong");
+
+	free (data);
+	http_web_socket_release (web_socket);
+
+	raw_reader_end (&reader);
+	(void) close (fd);
+	server_test_wait_closed (1);
+
+	server_test_stop (server);
+
+}
+
+static void server_test_wait_dropped (const ServerTest *server, const u64 expected) {
+
+	const struct timespec interval = { 0, TEST_WAIT_POLL_NANOSECONDS };
+	const double deadline = test_wait_now () + (double) TEST_WAIT_SECONDS;
+
+	HttpWebSocketStats stats;
+	(void) memset (&stats, 0, sizeof (stats));
+	while ((stats.n_dropped < expected) && (test_wait_now () < deadline)) {
+		test_check_unsigned_eq (http_cerver_web_socket_get_stats (server->http_cerver, &stats), 0, NULL);
+		(void) nanosleep (&interval, NULL);
+	}
+
+	test_check_unsigned_eq (stats.n_dropped, expected, NULL);
+
+}
+
+// a transport that gives back its place without a write of the queue: the next frame takes the pong that waits with it,
+// a message of the application or the pong of another ping
+static void test_server_queue_pongs_kept (void) {
+
+	ServerTest *server = server_test_start (0);
+
+	const int fd = raw_open (server->port, "/ws/kept", NULL);
+	test_check_unsigned_eq (test_wait_counter (&counters.opened, 1, TEST_WAIT_SECONDS), 1, NULL);
+	server_test_wait_registered (server, 1);
+
+	HttpWebSocket *web_socket = NULL;
+	http_cerver_web_socket_for_each (server->http_cerver, NULL, server_test_take, &web_socket);
+	test_check_ptr (web_socket);
+
+	RawReader reader;
+	raw_reader_init (&reader, fd);
+
+	for (unsigned int messages = 1; messages < 3; messages++) {
+		(void) __atomic_store_n (&server_test_kept, SERVER_TEST_SMALL_QUEUE, __ATOMIC_SEQ_CST);
+
+		// the text has no place for its echo, so the ping before it was read
+		raw_send_frame (fd, true, HTTP_WEB_SOCKET_OPCODE_PING, "first", 5);
+		raw_send_frame (fd, true, HTTP_WEB_SOCKET_OPCODE_TEXT, "alive", 5);
+		server_test_wait_dropped (server, messages);
+
+		(void) __atomic_store_n (&server_test_kept, 0, __ATOMIC_SEQ_CST);
+
+		if (messages == 1) {
+			test_check_int_eq (http_web_socket_send_text (web_socket, "text", 4), HTTP_WEB_SOCKET_SEND_QUEUED, NULL);
+			server_test_expect_frame (&reader, HTTP_WEB_SOCKET_OPCODE_TEXT, "text", 4);
+			server_test_expect_frame (&reader, HTTP_WEB_SOCKET_OPCODE_PONG, "first", 5);
+		}
+
+		else {
+			raw_send_frame (fd, true, HTTP_WEB_SOCKET_OPCODE_PING, "last", 4);
+			server_test_expect_frame (&reader, HTTP_WEB_SOCKET_OPCODE_PONG, "last", 4);
+		}
+	}
+
+	http_web_socket_release (web_socket);
+
+	raw_reader_end (&reader);
+	(void) close (fd);
+	server_test_wait_closed (1);
 
 	server_test_stop (server);
 
@@ -3752,6 +3975,9 @@ void web_socket_tests_server (void) {
 	#endif
 	test_run (test_server_written_while_blocked);
 	test_run (test_server_queue_drop);
+	test_run (test_server_queue_pongs);
+	test_run (test_server_queue_pongs_busy);
+	test_run (test_server_queue_pongs_kept);
 	test_run (test_server_queue_close);
 	test_run (test_server_queue_drained_in_job);
 	test_run (test_server_rooms);
