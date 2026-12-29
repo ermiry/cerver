@@ -17,6 +17,7 @@
 #include "cerver/admin/admin.h"
 #include "cerver/admin/cerver.h"
 #include "cerver/admin/stats.h"
+#include "cerver/client/client.h"
 #include "cerver/connection/connection.h"
 #include "cerver/packets/packets.h"
 
@@ -51,6 +52,77 @@ CERVER_HIDDEN void admin_cerver_stats_delete (AdminCerverStats *admin_cerver_sta
 CERVER_HIDDEN void admin_cerver_packet_send_update_stats (
 	AdminCerverStats *stats, PacketType packet_type, size_t sent
 );
+
+/**
+ * @internal
+ * @brief The client and the first connection of an admin, where its packets are sent.
+ */
+typedef struct AdminTarget {
+
+	/** @brief The client of the admin. */
+	Client *client;
+	/** @brief The first connection of the admin. */
+	Connection *connection;
+
+} AdminTarget;
+
+/**
+ * @internal
+ * @brief Returns where the packets of an admin are sent, without a reference to them.
+ *
+ * @param[in] admin the admin, with a connection
+ * @return its client and its first connection
+ */
+CERVER_HIDDEN AdminTarget admin_target_get (const Admin *admin);
+
+/**
+ * @internal
+ * @brief Works as admin_send_packet (), with the client and the connection of the admin.
+ *
+ * @param[in,out] admin_cerver the admin cerver, its stats count the packet
+ * @param[in] target the client and the connection, the admin can have ended when they have a reference
+ * @param[in,out] packet the packet
+ * @return 0 on success, 1 on error
+ */
+CERVER_HIDDEN u8 admin_target_send_packet (AdminCerver *admin_cerver, const AdminTarget *target, Packet *packet);
+
+/**
+ * @internal
+ * @brief Works as admin_send_packet_split (), see admin_target_send_packet ().
+ *
+ * @param[in,out] admin_cerver the admin cerver, its stats count the packet
+ * @param[in] target the client and the connection
+ * @param[in,out] packet the packet
+ * @return 0 on success, 1 on error
+ */
+CERVER_HIDDEN u8 admin_target_send_packet_split (
+	AdminCerver *admin_cerver, const AdminTarget *target, Packet *packet
+);
+
+/**
+ * @internal
+ * @brief Works as admin_send_packet_pieces (), see admin_target_send_packet ().
+ *
+ * @param[in,out] admin_cerver the admin cerver, its stats count the packet
+ * @param[in] target the client and the connection
+ * @param[in,out] packet the packet
+ * @param[in] pieces the pieces
+ * @param[in] sizes the size of each piece
+ * @param[in] n_pieces the number of pieces
+ * @return 0 on success, 1 on error
+ */
+CERVER_HIDDEN u8 admin_target_send_packet_pieces (
+	AdminCerver *admin_cerver, const AdminTarget *target, Packet *packet,
+	void **pieces, size_t *sizes, u32 n_pieces
+);
+
+/**
+ * @internal
+ * @brief Waits until the broadcasts of the other threads to the admins return, they use the admin cerver.
+ *
+ * @param[in] admin_cerver the admin cerver
+ */
+CERVER_HIDDEN void admin_cerver_broadcasts_wait (const AdminCerver *admin_cerver);
 
 /**
  * @internal
