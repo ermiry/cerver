@@ -292,8 +292,8 @@ struct HttpConnection {
 	/** @internal @brief What follows when the output was written. */
 	HttpConnectionNext next;
 
-	/** @internal @brief The bytes that were read from a connection that is closing. */
-	size_t drained;
+	/** @internal @brief The last moment to read from a connection that is closing, whatever its client still sends. */
+	u64 closing_deadline;
 	/**
 	 * @internal
 	 * @brief It is closing because the handler of its last request did not read the body to its end: the request was
