@@ -202,7 +202,8 @@ static bool http_client_url_host_set (
 
 }
 
-// the host, in brackets for an IPv6, until its port or its path
+// the host, in brackets for an IPv6, until its port or its path. What is in the brackets has no '/': with it, the
+// destination of a request in clear text could be written as the one of a request of TLS
 // returns the position after it, 0 on error
 static size_t http_client_url_host (
 	CerverHttpClientRequest *request, const char *url, const size_t position, const size_t length
@@ -216,7 +217,9 @@ static size_t http_client_url_host (
 			const size_t start = position + 1;
 			const size_t end = (size_t) (closing - url);
 
-			if (http_client_url_host_set (request, url + start, end - start)) {
+			const bool path = memchr (url + start, http_client_path_start, end - start) != NULL;
+
+			if (!path && http_client_url_host_set (request, url + start, end - start)) {
 				request->ipv6 = true;
 				next = end + 1;
 			}

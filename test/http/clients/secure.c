@@ -606,6 +606,9 @@ static void test_client_secure_request (void) {
 	test_check_null_ptr (cerver_http_client_request_create (client, REQUEST_METHOD_GET, "https://localhost:0/"));
 	test_check_null_ptr (cerver_http_client_request_create (client, REQUEST_METHOD_GET, "httpss://localhost/"));
 
+	// what goes in brackets can not be written as the destination of another scheme
+	test_check_null_ptr (cerver_http_client_request_create (client, REQUEST_METHOD_GET, "http://[https://localhost]:443/"));
+
 	// the port of each scheme, and a destination for each one: their connections are never shared
 	CerverHttpClientRequest *secure = cerver_http_client_request_create (client, REQUEST_METHOD_GET, "HTTPS://localhost/");
 	test_check_ptr (secure);
