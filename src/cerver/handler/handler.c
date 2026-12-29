@@ -3434,6 +3434,7 @@ static Connection *cerver_connection_create (
 
 	if (connection) {
 		connection->listener = listener_id;
+		connection->socket->accepted = true;
 
 		// before any other thread or method of the application can get it
 		connection->received = (cerver->handler_type != CERVER_HANDLER_TYPE_NONE);
@@ -4778,6 +4779,10 @@ u8 cerver_poll (Cerver *cerver) {
 		if (packet_buffer) {
 			cerver_accept_reserve_fd_open ();
 
+			// a client that does not read delays all of them
+			socket_send_set_limit (cerver->poll_send_timeout);
+			socket_send_set_stop (&cerver->stop_requested, cerver->drain_timeout);
+
 			int poll_retval = 0;
 			while (cerver_is_running (cerver)) {
 				polled_fds = cerver_poll_copy_fds (cerver, polled_fds, &polled_size, &poll_retval);
@@ -4803,6 +4808,9 @@ u8 cerver_poll (Cerver *cerver) {
 					} break;
 				}
 			}
+
+			socket_send_set_limit (0);
+			socket_send_set_stop (NULL, 0);
 
 			#ifdef CERVER_DEBUG
 			cerver_log (

@@ -165,6 +165,9 @@
 /** @brief The default timeout in milliseconds of the main poll. */
 #define CERVER_DEFAULT_POLL_TIMEOUT					2000
 
+/** @brief The default milliseconds that a send of the main poll waits for a client, 0 for only the send timeout. */
+#define CERVER_DEFAULT_POLL_SEND_TIMEOUT			1000
+
 /** @brief The default max connections of the main poll: 0 is no limit. */
 #define CERVER_DEFAULT_POLL_MAX_CONNECTIONS			0
 
@@ -606,6 +609,12 @@ struct _Cerver {
 	 */
 	bool start_failed;
 
+	/**
+	 * @brief The milliseconds that a send of the main poll waits for a client, 0 for only #send_timeout; see
+	 * cerver_set_poll_send_timeout_milliseconds ().
+	 */
+	u32 poll_send_timeout;
+
 };
 
 /** @brief A cerver, see struct _Cerver. */
@@ -899,6 +908,10 @@ CERVER_EXPORT void cerver_set_drain_policy (
  * #CERVER_DRAIN_GRACE_TIMEOUT more seconds; in the last one of them, a web cerver cancels the responses that are waiting
  * for a client that does not read (since 2.0.8).
  *
+ * It also ends what the main poll and the poll of the connections that wait to authenticate are sending when the cerver
+ * stops, that they do in the thread that has to end: each send that waits ends at most this time after the stop, also
+ * one that a handler does as the client of another cerver. With 0 they only have their own limits.
+ *
  * @param[in,out] cerver the cerver
  * @param[in] drain_timeout the seconds, 0 waits until every connection has finished; the default is
  * #CERVER_DEFAULT_DRAIN_TIMEOUT
@@ -950,9 +963,9 @@ CERVER_EXPORT void cerver_set_inactive_clients (
  *
  * CERVER_HANDLER_TYPE_POLL accepts, receives and runs the direct handlers in a single thread with poll (), and the
  * accepted sockets block with #CERVER_DEFAULT_SEND_TIMEOUT, so a client that does not read, or a slow direct
- * handler, delays every connection; handlers with their own queues avoid it. CERVER_HANDLER_TYPE_THREADS receives
- * each connection in its own thread, a thread of the thpool or a detachable one
- * (cerver_set_handle_detachable_threads ()).
+ * handler, delays every connection; cerver_set_poll_send_timeout_milliseconds () limits the first one, and handlers
+ * with their own queues avoid both. CERVER_HANDLER_TYPE_THREADS receives each connection in its own thread, a thread
+ * of the thpool or a detachable one (cerver_set_handle_detachable_threads ()).
  *
  * @param[in,out] cerver the cerver
  * @param[in] handler_type the handler type, the default is CERVER_HANDLER_TYPE_NONE
@@ -982,6 +995,44 @@ CERVER_EXPORT void cerver_set_handle_detachable_threads (
  */
 CERVER_EXPORT void cerver_set_poll_time_out (
 	Cerver *cerver, const u32 poll_timeout
+);
+
+/**
+ * @brief Sets how long a send of the main poll waits for a client.
+ *
+ * With CERVER_HANDLER_TYPE_POLL a single thread receives from every client and runs the direct handlers, so a client
+ * that asks and does not read makes the others wait. This is the limit of what that thread sends to the clients of a
+ * cerver, apart from cerver_set_send_timeout (), that is the one of any other thread and always applies when it is
+ * less:
+ * - **The client does not read:** the whole packet must fit in its socket in this time, or its connection is closed.
+ * - **Another thread is sending to the client:** the send fails and the client stays connected; the next ones fail
+ *   without waiting until that thread ends.
+ * - **A file:** the client must take some of it in this time, and the whole file still has the send timeout. The
+ *   system of a client that reads slowly tells it by steps, so a limit much shorter than the default can cut it.
+ *
+ * The threads that send to the client let the sends of the poll go first, at most one second for each packet. One of
+ * its answers can still fail, even if it reads, when a packet that another thread already started takes longer than
+ * this time.
+ *
+ * It can cut a client that is slow and not wrong: a big packet (1 MB needs about 8 Mbit/s with the default, less what
+ * the buffer of the socket takes), or one of a phone that lost its signal with its buffer full. A cerver that sends
+ * big packets from its direct handlers sets a longer limit, or sends them from another thread.
+ *
+ * The wait for the other thread and the one for the socket have this time each, so a packet takes at most twice as
+ * long. Each client has its own limit, so many clients that do not read add their waits, and a client that reads a
+ * file slowly still keeps the thread until the send timeout.
+ *
+ * @param[in,out] cerver the cerver, before cerver_start ()
+ * @param[in] timeout the milliseconds, 0 uses only the send timeout; the default is
+ * #CERVER_DEFAULT_POLL_SEND_TIMEOUT
+ * @note The poll of the connections that wait to authenticate has it too, with any handler type.
+ * @note The threads of a cerver of another type, the handlers with their own queue, the lobbies, the load balancer
+ * and the connections that a handler makes as a client do not have it.
+ * @note The responses of HTTP have their own timeouts and not this one, also when the thread of the poll sends them. A
+ * packet to a client with UDP waits without this limit while another thread sends to that client.
+ */
+CERVER_EXPORT void cerver_set_poll_send_timeout_milliseconds (
+	Cerver *cerver, const u32 timeout
 );
 
 /**

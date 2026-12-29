@@ -1,26 +1,27 @@
 ## General
-- Releasing the chunks that an arena has over what it keeps
-- Added the new changes of Beta 2.2b-2 to incompatibilities
+- Limiting how long the main poll waits for one client to read
+- Limiting how long a client on hold keeps the others waiting
+- Ending the sends of the poll of a cerver when it is stopped
+- Added the new changes of Beta 2.2b-3 to incompatibilities
 
 ## HTTP
-- Limiting the pairs of the query & of the form of any request
-- Telling the clients of remote rejections that they are closed
-- Never keeping the connection that an authentication ends
+- Limiting the params of the header of the parts of a request
 
 ## HTTP/2
-- Keeping the idle HTTP/2 connections of a client that reads
-- Documented when idle HTTP/2 connections are kept open
-- Waiting for the slow clients of HTTP/2 as connections end
-- Keeping the slow HTTP/2 connections when the limit is full
-- Documented how long the slow HTTP/2 client is waited for
+- Documented which slow HTTP/2 clients are not waited for
+- Removing the broken link to the event loops from the limits
+
+## WebSockets
+- Taking a WebSocket connection only out of the park it is in
 
 ## Tests
-- Added the tests of idle HTTP/2 clients that are still reading
-- Added the tests of the slow HTTP/2 clients which still read
-- Added the tests of remote rejections that write a response
-- Added the tests of authentications which answer & accept
-- Added the tests of the limit of the pairs of queries & forms
-- Added the tests of the pairs limit in the streams of HTTP/2
+- Added the tests of WebSockets that are taken from a park
+- Added the tests of a poll whose clients ask and never read
+- Added the tests of clients on hold that ask and do not read
+- Added the tests of the stops while the poll sends to clients
+- Added the tests of the limit of the params of a part header
+- Added the tests of the limit of params of a part in a stream
+- Added tests of the params in the content type of requests
 
 ## Known limits
 - A client of HTTP/2 that reads nothing for longer than the idle timeout (5 seconds by default) can still lose the end of its last response

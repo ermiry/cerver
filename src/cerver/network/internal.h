@@ -72,11 +72,28 @@ CERVER_HIDDEN bool socket_wait_writable_or_cancelled (
 	const int sock_fd, const struct timespec *deadline, const bool *cancelled
 );
 
+/**
+ * @internal
+ * @brief Works as socket_wait_writable_or_cancelled (), while the peer takes some bytes every idle milliseconds.
+ *
+ * @param[in] sock_fd the socket
+ * @param[in] idle the milliseconds, 0 to wait until the deadline
+ * @param[in] deadline the deadline of the whole wait, it must not be NULL
+ * @param[in] cancelled the flag, set with an atomic store; it can be NULL
+ * @return true when it can be written
+ */
+CERVER_HIDDEN bool socket_wait_writable_idle (
+	const int sock_fd, const u32 idle, const struct timespec *deadline, const bool *cancelled
+);
+
 /** @internal @brief The state of a file that is sent with sendfile (), that has no MSG_DONTWAIT. */
 typedef struct SocketFileSend {
 
 	/** @brief The socket. */
 	int sock_fd;
+
+	/** @brief The milliseconds that the peer has to take some bytes, 0 for only the deadline. */
+	u32 idle;
 
 	/** @brief The calls to sendfile () can wait: each one has a limit of time and of bytes. */
 	bool blocking;
@@ -95,8 +112,9 @@ typedef struct SocketFileSend {
  *
  * @param[out] send the state, socket_file_send_end () ends it
  * @param[in] sock_fd the socket
+ * @param[in] idle the milliseconds that the peer has to take some bytes, 0 for only the deadline
  */
-CERVER_HIDDEN void socket_file_send_start (SocketFileSend *send, const int sock_fd);
+CERVER_HIDDEN void socket_file_send_start (SocketFileSend *send, const int sock_fd, const u32 idle);
 
 /**
  * @internal

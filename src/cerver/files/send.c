@@ -141,7 +141,7 @@ ssize_t file_send_actual (
 
 	ssize_t retval = -1;
 
-	(void) pthread_mutex_lock (connection->socket->write_mutex);
+	if (!socket_send_lock (connection->socket, (time_t) connection->send_timeout)) return retval;
 
 	// send a first packet with file info
 	if (!file_send_header (
