@@ -748,6 +748,9 @@ int main (void) {
 	// clients that leave in every part of the HTTP process
 	http_tests_disconnect ();
 
+	// the pairs that a query and a form can have
+	http_tests_values ();
+
 	(void) printf ("\nDone with HTTP tests!\n\n");
 
 	return 0;

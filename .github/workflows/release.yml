@@ -3,7 +3,7 @@ name: Cerver Release
 on:
   push:
     branches:
-      - 'master'
+      - 'http-2.0'
 
 jobs:
   build:
@@ -38,3 +38,5 @@ jobs:
           body: ${{ steps.get_changes.outputs.changes }}
           draft: false
           prerelease: false
+          # the latest release is the one of master
+          make_latest: false

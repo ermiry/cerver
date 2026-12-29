@@ -842,7 +842,7 @@ static void http_query_piece_decode (String *piece) {
 // the pairs of a query are split by the separators of the original text
 // and then each key and each value is decoded, so an escaped separator is part of its value:
 // decoding the whole text first made a new pair out of "%26" and "%3D"
-// returns 0 on success, 1 if they could not be allocated
+// returns 0 on success, 1 if they could not be allocated, HTTP_QUERY_PAIRS_TOO_MANY if they are too many
 static u8 http_query_pairs_decoded (const char *query, DoubleList **pairs) {
 
 	u8 retval = query ? http_query_pairs_parse (query, query + strlen (query), pairs) : 0;
@@ -886,11 +886,15 @@ static u8 http_receive_parse_body_values (HttpRequest *request) {
 
 }
 
-// returns 0 when the request has all the values of its query and its body
+// returns 0 when the request has all the values of its query and its body,
+// HTTP_QUERY_PAIRS_TOO_MANY when one of them has more pairs than a request can have (http_pairs_set_max ())
 static u8 http_receive_parse_values (HttpRequest *request) {
 
-	return (request->query && http_receive_parse_query (request))
-		|| (request->body && http_receive_parse_body_values (request));
+	u8 retval = request->query ? http_receive_parse_query (request) : 0;
+
+	if (!retval && request->body) retval = http_receive_parse_body_values (request);
+
+	return retval;
 
 }
 
@@ -922,11 +926,18 @@ static void http_receive_handle_match (
 ) {
 
 	// the handler never gets a request without some of its values
-	if (http_receive_parse_values (request)) {
+	const u8 values = http_receive_parse_values (request);
+	if (values) {
 		// its files are removed with it, no handler got them
 		request->keep_files = false;
 
-		(void) http_response_send (server_error, http_receive);
+		// a request with more values than one can have is a bad one
+		if (values == HTTP_QUERY_PAIRS_TOO_MANY) {
+			(void) http_receive_reject (http_receive, bad_request_error, HTTP_RECEIVE_STATUS_REJECTED);
+		}
+
+		else (void) http_response_send (server_error, http_receive);
+
 		return;
 	}
 

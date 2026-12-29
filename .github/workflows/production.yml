@@ -3,10 +3,10 @@ name: Cerver Production Integration
 on:
   push:
     branches:
-      - 'master'
+      - 'http-2.0'
   pull_request:
     branches:
-      - 'master'
+      - 'http-2.0'
 
 env:
   WERROR: 1
@@ -86,7 +86,7 @@ jobs:
         with:
           context: .
           file: ./Dockerfile.prod
-          tags: ermiry/cerver:production
+          tags: ermiry/cerver:2.0-production
       -
         name: Image digest
         run: echo ${{ steps.docker_build.outputs.digest }}

@@ -3,11 +3,11 @@ name: Cerver Continuous Integration
 on:
   push:
     branches-ignore:
-      - 'master'
+      - 'http-2.0'
       - '*beta'
   pull_request:
     branches-ignore:
-      - 'master'
+      - 'http-2.0'
       - '*beta'
 
 env:

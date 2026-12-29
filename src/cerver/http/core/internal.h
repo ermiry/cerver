@@ -429,15 +429,19 @@ CERVER_HIDDEN u8 http_receive_connection_reset (const int sock_fd);
  */
 CERVER_HIDDEN void http_receive_buffer_reset (String *buffer);
 
+// what http_query_pairs_parse () returns for a query that was refused
+#define HTTP_QUERY_PAIRS_TOO_MANY			2
+
 /**
  * @internal
  * @brief Parses the query of an url into a list of key value pairs, like http_parse_query_into_pairs ().
  *
  * @param[in] first the first character of the query
  * @param[in] last the character after the last one of the query
- * @param[out] pairs the list with the pairs that were added, NULL if it could not be created
+ * @param[out] pairs the list with the pairs that were added, NULL if it could not be created or the query was refused
  * @retval 0 the list has all the pairs of the query
  * @retval 1 the list or one of its pairs could not be allocated
+ * @retval HTTP_QUERY_PAIRS_TOO_MANY the query has more pairs than http_pairs_get_max (), and nothing was created
  */
 CERVER_HIDDEN u8 http_query_pairs_parse (
 	const char *first, const char *last, DoubleList **pairs

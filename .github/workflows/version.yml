@@ -4,11 +4,11 @@ on:
   push:
     branches:
       - '*beta'
-      - 'master'
+      - 'http-2.0'
   pull_request:
     branches:
       - '*beta'
-      - 'master'
+      - 'http-2.0'
 
 env:
   WERROR: 1

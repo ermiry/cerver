@@ -3,7 +3,7 @@ name: Cerver Test Builders
 on:
   pull_request:
     branches:
-      - 'master'
+      - 'http-2.0'
       - '*beta'
 
 jobs:
