@@ -702,6 +702,8 @@ static void test_client_request (void) {
 	test_check_null_ptr (cerver_http_client_request_create (client, REQUEST_METHOD_GET, "http://localhost:port/"));
 	test_check_null_ptr (cerver_http_client_request_create (client, REQUEST_METHOD_GET, "http://localhost/a b"));
 	test_check_null_ptr (cerver_http_client_request_create (client, REQUEST_METHOD_GET, "http://localhost/a#b"));
+	test_check_null_ptr (cerver_http_client_request_create (client, REQUEST_METHOD_GET, "http://localhost#b"));
+	test_check_null_ptr (cerver_http_client_request_create (client, REQUEST_METHOD_GET, "http://[::1]#b"));
 	test_check_null_ptr (cerver_http_client_request_create (client, REQUEST_METHOD_GET, "http://[::1/"));
 	test_check_null_ptr (cerver_http_client_request_create (client, REQUEST_METHOD_GET, "http://localhost/\r\nX: y"));
 

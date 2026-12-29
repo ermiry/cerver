@@ -179,6 +179,7 @@ static size_t http_client_url_host_end (const char *url, const size_t position, 
 	while (
 		(end < length) && (url[end] != http_client_port_separator)
 		&& (url[end] != http_client_path_start) && (url[end] != http_client_query_start)
+		&& (url[end] != http_client_fragment_start)
 	) {
 		end += 1;
 	}
