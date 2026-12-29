@@ -60,7 +60,7 @@ How tests are linked (see the `units`, `integration-*` and `testhandler` targets
 - `test/http/disconnect.c` (2.0b-65) is a web cerver in the same process whose raw clients leave in every part of the process in four ways (a close, a reset, a half-close and vanishing): the requests cut at each byte (the expected stage comes from the rules of the parser), the handler that asks for its client's state (also from the thread of a worker), the large responses cut after some bytes (gzip included), the statuses that are not 200 (304, 404, 405, 500, 401, 413), a `recv` interrupted by a signal, the queue, the pipeline, the 503 and the drain. After each batch the counters must change exactly (`n_aborted_requests[stage][reason]`, `n_vanished_requests[stage]`, `n_failed_responses`), the fds must be the ones it had and the uploads path must be empty. `test/run.sh` runs a sample (`DISCONNECT_LEVEL=sample`, the seed is printed, `DISCONNECT_SEED` repeats it); `bash test/disconnect.sh` runs every offset with `DISCONNECT_ONLY=1` in the normal, ASan+UBSan and TSan images (valgrind with the sample) in both families. Behind nginx, `test/web/disconnect.c` and `test/client/web/disconnect.c` run in the three configurations of `test/nginx/` (`CONFIGS`: `direct` with HTTP/1.1 and an unbuffered location, `services` with HTTP/1.0 and buffering, `pair` with two instances, one of them crashing on `/crash`).
 - `.github/workflows/scheduled.yml` (`workflow_dispatch`, dispatched by the cron of `master`) runs the TSan pairs, the flaky hunter, long fuzzing, performance, nginx and the disconnect matrix. The jobs run in `container: gcc:16.2`, the test ones with `--sysctl net.ipv6.conf.all.disable_ipv6=0` for the IPv6 tests.
 - The routes tree is covered by `test/http/tree.c` (match table, registration errors, inheritance, middlewares, compatibility, group roots, admin routes in groups, the routes json, fuzz) and end to end by `test/http/receive.c` and the `test/web/router.c` pair. `make tree` builds `benchmarks/bin/tree`.
-- `test/bin/version` checks that `CERVER_VERSION` in `include/cerver/version.h` matches `version.txt` (run by CI on `master`/`*beta`).
+- `test/bin/version` checks that `CERVER_VERSION` in `include/cerver/version.h` matches `version.txt` (run by CI on `http-2.0`/`*beta`).
 
 Coverage: `bash coverage.sh` (builds with `TYPE=test`, runs units, then `make coverage`).
 
@@ -118,6 +118,7 @@ HTTP layer (`http/`), used when the cerver type is `CERVER_TYPE_WEB`:
 
 ## Branches
 
-- `http` / `http-beta` is the 2.0 line, released to `master`: its fixes are 2.0.N releases. `nightly` / `nightly-beta` is the 2.1 line and `labs` / `labs-beta` the 3.0 one.
-- `core` is an archive: the 1.9.10 is the last release of the 1.x, and its history is in `master`, that has the tree of `http` since the 2.0.
-- The cron of `scheduled.yml` only runs from `master`, and dispatches the tests of `http` and `nightly`.
+- `http-work` is the development of the 2.0 line, and `http-2.0` its releases: a merge of a version that ended creates its tag and its GitHub release, that is never the latest one. Its fixes are only the serious ones and the ones of security, as 2.0.N releases.
+- `http` / `http-beta` is the 2.1 line, released to `master`. `nightly` / `nightly-beta` is the next 2.x, and `labs` / `labs-beta` the 3.0 one.
+- `core` is an archive: the 1.9.10 is the last release of the 1.x, and its history is in `master`.
+- The cron of `scheduled.yml` only runs from `master`, that has the list of the branches that it dispatches.
