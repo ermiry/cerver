@@ -557,6 +557,11 @@ static const char *server_test_connection_fields[] = {
 #define SERVER_TUNNEL_MESSAGE_WAIT			20000
 #define SERVER_TUNNEL_SMALL_SIZE			(1 << 6)
 
+// the pings of a client that does not open its windows, the limit of the queue, and the windows that take all of it
+#define SERVER_TUNNEL_PINGS					(1 << 8)
+#define SERVER_TUNNEL_PINGS_QUEUE			(1 << 12)
+#define SERVER_TUNNEL_PINGS_WINDOW			(1 << 20)
+
 // the times that a stream ends while another thread sends in its WebSocket
 #define SERVER_TUNNEL_SENDER_ROUNDS			10
 
@@ -5608,11 +5613,9 @@ static void test_server_stream_aborted (void) {
 	http2_client_request (&client, 9, "GET", "/left", NULL, 0, true);
 	server_test_wait_gone_started (1);
 
-	Http2TestFrame head;
-	test_check (http2_client_next (&client, &head, HTTP2_TEST_CLIENT_TIMEOUT), "the head did not arrive");
-	test_check_unsigned_eq (head.header.type, HTTP2_FRAME_TYPE_HEADERS, NULL);
-	test_check_unsigned_eq (head.header.stream_id, 9, NULL);
-	http2_client_frame_delete (&head);
+	http2_client_response_init (&response, 9);
+	http2_client_head (&client, &response);
+	http2_client_response_end (&response);
 
 	http2_client_send_word (&client, HTTP2_FRAME_TYPE_RST_STREAM, 9, HTTP2_ERROR_CANCEL);
 	server_test_wait_gone_seen (1);
@@ -7215,6 +7218,67 @@ static void test_server_tunnel_echo (void) {
 
 	server_tunnel_send (&client, 1, HTTP_WEB_SOCKET_OPCODE_TEXT, server_tunnel_hello, strlen (server_tunnel_hello));
 	server_tunnel_expect (&client, 1, HTTP_WEB_SOCKET_OPCODE_TEXT, server_tunnel_hello, strlen (server_tunnel_hello));
+
+	http2_client_close (&client);
+
+	server_tunnel_wait_close (SERVER_TUNNEL_ABNORMAL);
+	server_test_stop (server);
+
+}
+
+// the pings of a client that does not open the windows of its stream: their pongs respect the limit of the queue, and
+// the last one arrives when it opens them
+static void test_server_tunnel_pings (void) {
+
+	ServerTest *server = server_test_create (NULL, NULL);
+	http_cerver_set_web_socket_queue (server->http_cerver, SERVER_TUNNEL_PINGS_QUEUE, HTTP_WEB_SOCKET_OVERFLOW_DROP);
+	server_test_run (server);
+	server_tunnel_counters_reset ();
+
+	static const u16 ids[] = { HTTP2_SETTING_INITIAL_WINDOW_SIZE };
+	static const u32 window = SERVER_TUNNEL_SMALL_WINDOW;
+
+	Http2TestClient client;
+	http2_client_open (&client, server->port);
+	http2_client_start (&client, ids, &window, 1);
+
+	server_tunnel_open (&client, 1);
+
+	u8 data[HTTP_WEB_SOCKET_CONTROL_MAX_SIZE] = { 0 };
+	for (u32 number = 0; number < SERVER_TUNNEL_PINGS; number++) {
+		(void) memcpy (data, &number, sizeof (number));
+		server_tunnel_send (&client, 1, HTTP_WEB_SOCKET_OPCODE_PING, data, sizeof (data));
+	}
+
+	// the echo of the last message has no place, so all the pings were read
+	server_tunnel_send (&client, 1, HTTP_WEB_SOCKET_OPCODE_BINARY, server_test_large, SERVER_TUNNEL_PINGS_QUEUE);
+
+	HttpWebSocketStats stats;
+	(void) memset (&stats, 0, sizeof (stats));
+	const double deadline = test_wait_now () + TEST_WAIT_SECONDS;
+	while (!stats.n_dropped && (test_wait_now () < deadline)) {
+		test_check_unsigned_eq (http_cerver_web_socket_get_stats (server->http_cerver, &stats), 0, NULL);
+	}
+
+	test_check_unsigned_eq (stats.n_dropped, 1, NULL);
+	test_check (stats.n_queued_bytes <= (SERVER_TUNNEL_PINGS_QUEUE << 1), "the pongs passed the limit of the queue");
+
+	http2_client_send_word (&client, HTTP2_FRAME_TYPE_WINDOW_UPDATE, 0, SERVER_TUNNEL_PINGS_WINDOW);
+	http2_client_send_word (&client, HTTP2_FRAME_TYPE_WINDOW_UPDATE, 1, SERVER_TUNNEL_PINGS_WINDOW);
+
+	// the last pong is the end of what arrives
+	u8 last[sizeof (data) + HTTP2_FRAME_DEFAULT_MAX_SIZE] = { 0 };
+	while (memcmp (last, data, sizeof (data))) {
+		Http2TestFrame frame;
+		http2_client_expect (&client, &frame);
+		test_check_unsigned_eq (frame.header.type, HTTP2_FRAME_TYPE_DATA, NULL);
+		test_check (frame.header.length <= HTTP2_FRAME_DEFAULT_MAX_SIZE, "the frame is larger than the client takes");
+
+		(void) memcpy (last + sizeof (data), frame.payload, frame.header.length);
+		(void) memmove (last, last + frame.header.length, sizeof (data));
+
+		http2_client_frame_delete (&frame);
+	}
 
 	http2_client_close (&client);
 
@@ -10542,6 +10606,7 @@ static void server_tests_model (const CerverHandlerType handler_type, const unsi
 	test_run (test_server_tunnel_settings);
 	test_run (test_server_tunnel_echo);
 	test_run (test_server_tunnel_flow);
+	test_run (test_server_tunnel_pings);
 	test_run (test_server_tunnel_large_frames);
 	test_run (test_server_tunnel_padded);
 	test_run (test_server_tunnel_quiet);

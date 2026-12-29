@@ -886,9 +886,48 @@ size_t tls_connection_take_early (
 
 	(void) pthread_mutex_lock (&connection->mutex);
 	const size_t taken = tls_buffer_take (&connection->early, buffer, size);
+	connection->early_left += taken;
 	(void) pthread_mutex_unlock (&connection->mutex);
 
 	return taken;
+
+}
+
+void tls_connection_early_begin (TlsConnection *connection, const bool starts) {
+
+	if (connection) {
+		(void) pthread_mutex_lock (&connection->mutex);
+
+		// what starts after the last byte of the early data was parsed is not of it
+		if (connection->early_left) connection->early_request = true;
+		else if (starts) connection->early_request = false;
+
+		(void) pthread_mutex_unlock (&connection->mutex);
+	}
+
+}
+
+void tls_connection_early_parsed (TlsConnection *connection, const size_t parsed) {
+
+	if (connection) {
+		(void) pthread_mutex_lock (&connection->mutex);
+		connection->early_left -= (parsed < connection->early_left) ? parsed : connection->early_left;
+		(void) pthread_mutex_unlock (&connection->mutex);
+	}
+
+}
+
+bool tls_connection_early_request (TlsConnection *connection) {
+
+	bool early = false;
+
+	if (connection) {
+		(void) pthread_mutex_lock (&connection->mutex);
+		early = connection->early_data && connection->early_request;
+		(void) pthread_mutex_unlock (&connection->mutex);
+	}
+
+	return early;
 
 }
 
@@ -958,6 +997,8 @@ static CryptoTlsResult tls_connection_receive_step (
 
 	*read = tls_buffer_take (&connection->early, buffer, size);
 	if (*read) {
+		connection->early_left += *read;
+
 		result = CRYPTO_TLS_RESULT_DONE;
 	}
 

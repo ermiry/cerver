@@ -3,6 +3,33 @@
 The changes of each version that can break code, binaries or peers built with the version before it, the newest first.
 Unlike `CHANGELOG.md`, which only has the current version, every entry stays here.
 
+## 2.1.2 (from 2.1.1)
+
+An application does not need to be built again: no function of the API changes, and the new field of `HttpCerver` is the
+last one.
+
+- **The rest of a rejected request is read for up to 30 seconds, or 5 without data, and without a limit of bytes,** instead
+  of 1 second and 64 KB, so a client that sends its body slowly keeps its connection for that time.
+- **With event loops those connections are still counted in `cerver_set_max_connections ()`,** now for up to that time.
+- **With threads, one named `cerver-rejected` waits for those clients,** and for the ones of the idle connections that the
+  cerver closes. It starts with the first of them, with two fds of its own, and ends with the cerver.
+- **With threads, up to 288 of those connections can wait at once.** They are not counted in the limits of the cerver, so
+  leave room for them in the limit of open files (`RLIMIT_NOFILE`). When 256 wait, the oldest one is closed for a new one,
+  also for an idle one, and the client of a rejected request can lose its response.
+- **`cerver_teardown ()` can take one second more than the drain timeout,** that it gives to the clients that still wait.
+- **The pongs take a place in the queue of a WebSocket,** like the messages: when the queue has no place for one, only the
+  pong of the last ping is sent, once there is a place.
+- **Every request that has a byte of the early data of its connection (TLS 1.3, 0-RTT) is one of it.** Each one that is
+  not an idempotent request without a body is answered with 425.
+- **A request that asks for another protocol in the early data is answered with 425:** an Upgrade in HTTP/1.1, the
+  extended CONNECT in HTTP/2. After the handshake it is handled like before.
+- **In HTTP/2 only the streams of the early data are of it.** A stream that its client opens after the handshake is
+  handled like in a connection without early data; all the streams of such a connection were taken as early data. One
+  that arrives together with the end of a frame that started in the early data can still be answered with 425, and its
+  client can send it again.
+- **`TlsStats::early_data_accepted` counts every request that was answered from the early data,** as its text says: more
+  than one for a connection whose client sent several.
+
 ## 2.1.1 (from 2.1)
 
 An application does not need to be built again: the API only has two new functions.

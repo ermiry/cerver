@@ -132,6 +132,8 @@ ifeq ($(TYPE), development)
 	CFLAGS += -g -fasynchronous-unwind-tables $(DEVELOPMENT)
 else ifeq ($(TYPE), test)
 	CFLAGS += -g -fasynchronous-unwind-tables -D_FORTIFY_SOURCE=2 -fstack-protector -O2
+	# what only the tests use to stop a thread where they need it
+	CFLAGS += -D CERVER_TEST_HOOKS
 	ifeq ($(COVERAGE), 1)
 		CFLAGS += -fprofile-arcs -ftest-coverage
 	endif
@@ -372,6 +374,7 @@ TESTCOVDIR	:= $(COVDIR)/test
 TESTFLAGS	:= -g $(DEFINES) $(COMMON) $(SANITIZERFLAGS) $(RECYCLEFLAGS)
 
 ifeq ($(TYPE), test)
+	TESTFLAGS += -D CERVER_TEST_HOOKS
 	ifeq ($(COVERAGE), 1)
 		TESTFLAGS += -fprofile-arcs -ftest-coverage
 	endif

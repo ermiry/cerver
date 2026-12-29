@@ -1072,11 +1072,14 @@ void http_web_socket_parks_delete (EventLoop *loop) {
 }
 
 // returns true when the caller took the connection from its park, and owns it
-static bool http_web_socket_park_claim (HttpWebSocketPark *park) {
+// a park goes to another connection when the one that had it ends: only the connection that waits in it is taken
+static bool http_web_socket_park_claim (HttpWebSocketPark *park, const HttpWebSocket *web_socket) {
 
 	(void) pthread_mutex_lock (&park->mutex);
 
-	const bool claimed = (http_web_socket_park_state (park) == HTTP_WEB_SOCKET_PARK_PARKED);
+	const bool claimed = (http_web_socket_park_state (park) == HTTP_WEB_SOCKET_PARK_PARKED)
+		&& (park->web_socket == web_socket);
+
 	if (claimed) {
 		http_web_socket_park_set (park, HTTP_WEB_SOCKET_PARK_TAKEN);
 		park->source.silent = true;
@@ -1139,6 +1142,19 @@ static bool http_web_socket_park_allowed (const HttpWebSocket *web_socket) {
 
 }
 
+#ifdef CERVER_TEST_HOOKS
+
+void (*http_web_socket_park_hook)(const HttpWebSocketPark *park) = NULL;
+
+static void http_web_socket_park_test (const HttpWebSocketPark *park) {
+
+	void (*hook)(const HttpWebSocketPark *) = __atomic_load_n (&http_web_socket_park_hook, __ATOMIC_SEQ_CST);
+	if (hook) hook (park);
+
+}
+
+#endif
+
 // the socket is armed once in the poller of the pool; another thread can take the connection and give it back to
 // its loop before this one returns, so it holds a reference
 // returns true when the connection waits in its park, or another thread took it from there
@@ -1160,9 +1176,16 @@ static bool http_web_socket_park (HttpWebSocket *web_socket) {
 
 	(void) pthread_mutex_unlock (&park->mutex);
 
-	// a loop that asked for it after the check of this thread did not find it parked: this thread gives it back
+	#ifdef CERVER_TEST_HOOKS
+	if (armed) http_web_socket_park_test (park);
+	#endif
+
+	// a loop that asked for it after the check of this thread did not find it parked: this thread gives it back,
+	// unless another thread already took it, that maybe ended it or parked it again
 	bool parked = armed;
-	if (parked && http_web_socket_park_recalled (web_socket)) parked = !http_web_socket_park_claim (park);
+	if (parked && http_web_socket_park_recalled (web_socket)) {
+		parked = !http_web_socket_park_claim (park, web_socket);
+	}
 
 	http_web_socket_release (web_socket);
 
@@ -1297,7 +1320,7 @@ static bool http_web_socket_loop_unpark (HttpWebSocket *web_socket) {
 
 	HttpWebSocketPark *park = web_socket->park;
 
-	const bool unparked = park && http_web_socket_park_claim (park);
+	const bool unparked = park && http_web_socket_park_claim (park, web_socket);
 	if (unparked) {
 		(void) event_poller_remove (park->source.poller, &park->source);
 

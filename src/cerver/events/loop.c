@@ -1443,6 +1443,21 @@ static void event_loop_unpark_closed (EventLoop *loop) {
 
 }
 
+// a loop that stops has less time for the clients of rejected requests: one that does not send would not wake it up.
+// The ones that are rejected later already have that time
+static void event_loop_closing_limit (EventLoop *loop) {
+
+	HttpConnection *connection = loop->active;
+	while (connection) {
+		HttpConnection *next = connection->active_next;
+
+		if (connection->state == HTTP_CONNECTION_STATE_CLOSING) http_connection_abort (connection);
+
+		connection = next;
+	}
+
+}
+
 // the drain of the cerver can not wait anymore for the clients that do not read
 static bool event_loop_is_cutting (const EventLoop *loop) {
 
@@ -1471,6 +1486,8 @@ static void event_loop_stop_check (EventLoop *loop) {
 		event_loop_idle_end (loop);
 
 		http2_loop_stop (loop);
+
+		if (!__atomic_load_n (&loop->stopped, __ATOMIC_RELAXED)) event_loop_closing_limit (loop);
 
 		if (__atomic_load_n (&loop->rejecting, __ATOMIC_ACQUIRE)) event_loop_reject_pending (loop);
 

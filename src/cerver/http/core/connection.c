@@ -505,7 +505,7 @@ static void http_connection_recycle (HttpConnection *connection) {
 	connection->output_failed = false;
 	connection->next = HTTP_CONNECTION_NEXT_NONE;
 
-	connection->drained = 0;
+	connection->closing_deadline = 0;
 	connection->unread = false;
 
 	connection->preface_expected = false;
@@ -586,40 +586,64 @@ static void http_connection_close (HttpConnection *connection) {
 
 }
 
-// reads what the client of a closing connection still sends, without waiting
-// the connection ends with the end of the client, an error or HTTP_RECEIVE_DRAIN_SIZE bytes
+// the most time that a closing connection is still read, that is a shorter one when its loop stops
+static void http_connection_closing_limit (HttpConnection *connection, const u64 timeout) {
+
+	const u64 latest = connection->loop->now + timeout;
+
+	if (connection->closing_deadline > latest) connection->closing_deadline = latest;
+
+}
+
+static u64 http_connection_drain_timeout (const HttpConnection *connection) {
+
+	return (u64) http_receive_drain_timeout (connection->loop->cerver);
+
+}
+
+// waits for more data of the client of a closing connection
+// returns 0 on success, 1 when the connection ended
+static unsigned int http_connection_drain_wait (HttpConnection *connection) {
+
+	if (http_connection_loop_is_stopping (connection)) {
+		http_connection_closing_limit (connection, http_connection_drain_timeout (connection));
+	}
+
+	const u64 idle = connection->loop->now + HTTP_CONNECTION_DRAIN_IDLE_TIMEOUT;
+
+	return http_connection_wait (
+		connection, EVENT_INTEREST_READ,
+		(idle < connection->closing_deadline) ? idle : connection->closing_deadline
+	);
+
+}
+
+// reads what the client of a closing connection still sends, without waiting, and throws it away
+// each turn takes one read, like the ones of the other connections of the loop: its poller reports what is left
+// the connection ends with the end of its client, an error or its deadline
 // the records of a client with TLS are thrown away as they came, without decrypting them
 static void http_connection_drain (HttpConnection *connection) {
 
 	EventLoop *loop = connection->loop;
 
-	bool ended = false;
-	bool waiting = false;
+	const ssize_t received = recv (http_connection_fd (connection), loop->buffer, loop->buffer_size, 0);
 
-	while (!ended && !waiting) {
-		const ssize_t received = recv (http_connection_fd (connection), loop->buffer, loop->buffer_size, 0);
+	const bool waiting = (received < 0)
+		&& ((errno == EAGAIN) || (errno == EWOULDBLOCK) || (errno == EINTR));
 
-		if (received > 0) {
-			connection->drained += (size_t) received;
-			ended = (connection->drained >= HTTP_RECEIVE_DRAIN_SIZE);
-		}
-
-		else if ((received < 0) && ((errno == EAGAIN) || (errno == EWOULDBLOCK) || (errno == EINTR))) {
-			waiting = true;
-		}
-
-		else {
-			ended = true;
-		}
+	if (received > 0) {
+		if (connection->closing_deadline <= loop->now) http_connection_end (connection);
+		else (void) http_connection_drain_wait (connection);
 	}
 
-	if (ended) http_connection_end (connection);
+	else if (!waiting) {
+		http_connection_end (connection);
+	}
 
 }
 
-// closes a connection whose request was rejected before it was complete: its client can still be
-// sending it, so its writes are shut down and the rest is read for a short time before the close
-static void http_connection_linger (HttpConnection *connection) {
+// its writes are shut down and what its client still sends is read until it closes, or for a time
+static void http_connection_linger_for (HttpConnection *connection, const u64 timeout) {
 
 	http_connection_tls_close (connection);
 
@@ -627,16 +651,22 @@ static void http_connection_linger (HttpConnection *connection) {
 
 	http_connection_set_state (connection, HTTP_CONNECTION_STATE_CLOSING);
 
-	connection->drained = 0;
-
-	const u64 deadline = connection->loop->now + (u64) http_receive_drain_timeout (connection->loop->cerver);
+	connection->closing_deadline = connection->loop->now + timeout;
 
 	// the deadline of the read that the connection had can be later
 	http_connection_deadline_clear (connection);
 
-	if (!http_connection_wait (connection, EVENT_INTEREST_READ, deadline)) {
+	if (!http_connection_drain_wait (connection)) {
 		http_connection_drain (connection);
 	}
+
+}
+
+// closes a connection whose request was rejected before it was complete: its client can still be sending it,
+// and a close with data that was not read answers with a RST that can destroy the response
+static void http_connection_linger (HttpConnection *connection) {
+
+	http_connection_linger_for (connection, HTTP_CONNECTION_DRAIN_TIMEOUT);
 
 }
 
@@ -1541,7 +1571,7 @@ static void http_connection_idle (HttpConnection *connection) {
 // is not answered with a reset
 static void http_connection_idle_close (HttpConnection *connection) {
 
-	http_connection_linger (connection);
+	http_connection_linger_for (connection, http_connection_drain_timeout (connection));
 
 }
 
@@ -2953,7 +2983,15 @@ void http_connection_abort (HttpConnection *connection) {
 			http_connection_unavailable (connection);
 			break;
 
-		// the other states end by themselves: a write, a close, or a job of the pool
+		// a client that is still sending a request that was rejected has less time
+		case HTTP_CONNECTION_STATE_CLOSING:
+			http_connection_closing_limit (connection, http_connection_drain_timeout (connection));
+			if (connection->deadline > connection->closing_deadline) {
+				http_connection_deadline_set (connection, connection->closing_deadline);
+			}
+			break;
+
+		// the other states end by themselves: a write, or a job of the pool
 		default: break;
 	}
 

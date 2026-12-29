@@ -548,6 +548,13 @@ struct _HttpWebSocket {
 	/** @internal @brief The writes of the stream were ended (SHUT_WR). */
 	bool writes_ended;
 
+	/** @internal @brief The pong of the last ping, that answers all of them, waits for a place in the queue. */
+	bool pong_waits;
+	/** @internal @brief The bytes of #pong. */
+	size_t pong_size;
+	/** @internal @brief The payload of the pong that waits. */
+	u8 pong[HTTP_WEB_SOCKET_CONTROL_MAX_SIZE];
+
 	/** @internal @brief The loop that owns the connection, NULL with a thread (CERVER_HANDLER_TYPE_THREADS and the clients). */
 	EventLoop *loop;
 	/** @internal @brief Its source in the poller of its loop. */
@@ -1031,6 +1038,18 @@ CERVER_HIDDEN HttpWebSocketSendResult http_web_socket_queue_frame (
 
 /**
  * @internal
+ * @brief Sends the pong of a ping of the peer. One that does not fit in the queue waits for its place, instead of the
+ * one that already waited (RFC 6455 section 5.5.3): a peer that does not read can not make the queue bigger with
+ * its pings. The send mutex must be held.
+ *
+ * @param[in,out] web_socket the connection
+ * @param[in] payload the payload of the ping
+ * @param[in] size the bytes of the payload, up to #HTTP_WEB_SOCKET_CONTROL_MAX_SIZE
+ */
+CERVER_HIDDEN void http_web_socket_queue_pong (HttpWebSocket *web_socket, const u8 *payload, const size_t size);
+
+/**
+ * @internal
  * @brief Writes what the stream takes of the queue, without waiting; the send mutex must be held.
  *
  * @param[in,out] web_socket the connection
@@ -1250,6 +1269,17 @@ CERVER_HIDDEN void http_web_socket_park_rescued (HttpWebSocketPark *park);
  * @param[in,out] loop the loop
  */
 CERVER_HIDDEN void http_web_socket_parks_delete (EventLoop *loop);
+
+#ifdef CERVER_TEST_HOOKS
+
+/**
+ * @internal
+ * @brief The tests set it to stop a thread that parked a connection, before it looks if its loop asked for it. It is
+ * only in the builds of the tests.
+ */
+CERVER_PRIVATE void (*http_web_socket_park_hook)(const HttpWebSocketPark *park);
+
+#endif
 
 /**
  * @internal

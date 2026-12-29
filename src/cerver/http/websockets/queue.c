@@ -352,6 +352,28 @@ static HttpWebSocketSendResult http_web_socket_queue_take (
 
 }
 
+static bool http_web_socket_queue_fits_pong (const HttpWebSocket *web_socket) {
+
+	return http_web_socket_queue_fits (
+		web_socket, HTTP_WEB_SOCKET_FRAME_HEADER_MAX_SIZE + HTTP_WEB_SOCKET_CONTROL_MAX_SIZE
+	);
+
+}
+
+// the pong that waits goes to the queue as soon as it has a place: when the queue is written, and after another frame
+// that found one
+static void http_web_socket_queue_pong_flush (HttpWebSocket *web_socket) {
+
+	if (web_socket->pong_waits && http_web_socket_queue_fits_pong (web_socket)) {
+		web_socket->pong_waits = false;
+
+		(void) http_web_socket_queue_frame (
+			web_socket, true, false, HTTP_WEB_SOCKET_OPCODE_PONG, web_socket->pong, web_socket->pong_size, true
+		);
+	}
+
+}
+
 HttpWebSocketSendResult http_web_socket_queue_frame (
 	HttpWebSocket *web_socket,
 	const bool fin, const bool rsv1, const u8 opcode,
@@ -361,6 +383,9 @@ HttpWebSocketSendResult http_web_socket_queue_frame (
 	HttpWebSocketSendResult result = HTTP_WEB_SOCKET_SEND_CLOSED;
 
 	if (http_web_socket_queue_is_writable (web_socket)) {
+		// nothing goes after the close frame
+		if (opcode == HTTP_WEB_SOCKET_OPCODE_CLOSE) web_socket->pong_waits = false;
+
 		u8 header[HTTP_WEB_SOCKET_FRAME_HEADER_MAX_SIZE];
 		u8 mask[HTTP_WEB_SOCKET_MASK_SIZE];
 
@@ -372,9 +397,28 @@ HttpWebSocketSendResult http_web_socket_queue_frame (
 		result = (exempt || http_web_socket_queue_fits (web_socket, header_size + size)) ?
 			http_web_socket_queue_take (web_socket, opcode, header, header_size, payload, size, masked ? mask : NULL) :
 			http_web_socket_queue_overflow (web_socket);
+
+		// the transport can give back a place without a write of the queue (TLS, as it reads)
+		if (http_web_socket_send_result_is_taken (result)) http_web_socket_queue_pong_flush (web_socket);
 	}
 
 	return result;
+
+}
+
+void http_web_socket_queue_pong (HttpWebSocket *web_socket, const u8 *payload, const size_t size) {
+
+	if (http_web_socket_queue_fits_pong (web_socket)) {
+		// it answers the one that waited too
+		web_socket->pong_waits = false;
+		(void) http_web_socket_queue_frame (web_socket, true, false, HTTP_WEB_SOCKET_OPCODE_PONG, payload, size, true);
+	}
+
+	else if (size <= HTTP_WEB_SOCKET_CONTROL_MAX_SIZE) {
+		if (size) (void) memcpy (web_socket->pong, payload, size);
+		web_socket->pong_size = size;
+		web_socket->pong_waits = true;
+	}
 
 }
 
@@ -441,6 +485,8 @@ u8 http_web_socket_queue_flush (HttpWebSocket *web_socket) {
 	if (!http_web_socket_queue_waiting (web_socket)) http_web_socket_queue_emptied (web_socket);
 
 	http_web_socket_queue_publish (web_socket);
+
+	if (!retval) http_web_socket_queue_pong_flush (web_socket);
 
 	return retval;
 

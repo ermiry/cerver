@@ -37,6 +37,8 @@
 #include <cerver/http/responses/response.h>
 #include <cerver/http/responses/stream.h>
 #include <cerver/http/routes/tree.h>
+#include <cerver/http/websockets/frame.h>
+#include <cerver/http/websockets/registry.h>
 #include <cerver/http/websockets/settings.h>
 #include <cerver/http/websockets/websocket.h>
 
@@ -132,6 +134,16 @@
 
 // the early data that a client sends
 #define SERVER_EARLY_DATA_SIZE				(1 << 14)
+// the responses to the requests of a flight, the flight, and the bytes of a request that go in it
+#define SERVER_EARLY_RESPONSES_SIZE			(1 << 14)
+#define SERVER_EARLY_FLIGHT_SIZE			(1 << 10)
+#define SERVER_EARLY_STATUSES				(1 << 2)
+#define SERVER_EARLY_PIECE					(1 << 5)
+// the frames of HTTP/2 that a test writes, and the wait for what they cause
+#define SERVER_FRAME_HEADER_SIZE				9
+#define SERVER_FRAMES_SIZE					(1 << 10)
+#define SERVER_FRAMES_ATTEMPTS				(1 << 11)
+#define SERVER_FRAMES_INTERVAL				(1 << 12)
 
 // the deadline of the handshake of the test of the timeout
 #define SERVER_SHORT_HANDSHAKE				(1 << 8)
@@ -149,6 +161,9 @@
 #define SERVER_DRIP_MILLISECONDS			(1 << 6)
 #define SERVER_DRIP_TIMEOUT					(1 << 10)
 #define SERVER_PIECE_SIZE					1000
+
+// the times that a client sends the large body in a request that was rejected
+#define SERVER_REJECTED_PIECES				8
 
 #define SERVER_NAME_SIZE					(1 << 7)
 
@@ -443,6 +458,7 @@ static void server_routes (HttpCerver *http_cerver) {
 	(void) http_group_get (root, "held", server_held_handler);
 	(void) http_group_get (root, "cut", server_cut_handler);
 	(void) http_group_post (root, "echo", server_echo);
+	(void) http_group_post (root, "early", server_counted);
 	(void) http_group_get (root, "name", server_name);
 	(void) http_group_get (root, "certificate", server_certificate);
 	(void) http_group_get (root, "large", server_large_handler);
@@ -1140,6 +1156,523 @@ static void test_server_early_data (const TestCertificates *certificates) {
 	const TlsStats stats = server_stats (server);
 	test_check_true (stats.early_data_accepted >= 1);
 	test_check_true (stats.early_data_rejected >= 2);
+
+	server_stop (server);
+
+}
+
+// every response that the cerver sends until it closes the connection
+static unsigned int server_early_statuses (RawTls *raw, unsigned int *statuses, const unsigned int size) {
+
+	char *responses = (char *) calloc (1, SERVER_EARLY_RESPONSES_SIZE);
+	test_check_ptr (responses);
+
+	size_t used = 0;
+	size_t read = 0;
+	while (
+		(used < (SERVER_EARLY_RESPONSES_SIZE - 1))
+		&& (SSL_read_ex (raw->ssl, responses + used, SERVER_EARLY_RESPONSES_SIZE - 1 - used, &read) == 1)
+	) used += read;
+
+	ERR_clear_error ();
+
+	unsigned int count = 0;
+	for (const char *found = strstr (responses, "HTTP/1.1 "); found; found = strstr (found + 1, "HTTP/1.1 ")) {
+		if (count < size) statuses[count] = (unsigned int) atoi (found + strlen ("HTTP/1.1 "));
+
+		count += 1;
+	}
+
+	free (responses);
+
+	return count;
+
+}
+
+// a connection with early data, and the responses to it and to what its client sends after the handshake
+static unsigned int server_early_exchange (
+	const TlsServer *server, const TestCertificates *certificates,
+	const char *early, const char *later, unsigned int *statuses, const unsigned int size
+) {
+
+	RawTlsOptions options = server_options (certificates);
+	options.session = server_session (server, &options);
+	options.early_data = early;
+
+	RawTls *raw = raw_tls_connect (server->port, &options);
+	test_check_true (raw->connected);
+	test_check_true (raw->early_accepted);
+
+	size_t written = 0;
+	if (later) test_check_true (SSL_write_ex (raw->ssl, later, strlen (later), &written) == 1);
+
+	const unsigned int count = server_early_statuses (raw, statuses, size);
+
+	raw_tls_close (raw);
+
+	SSL_SESSION_free (options.session);
+
+	return count;
+
+}
+
+// every request that has a byte of the early data is one of it, not only the first one of its connection: the ones
+// that come behind it in the same flight, and the one that starts in it and ends after the handshake
+static void test_server_early_requests (const TestCertificates *certificates) {
+
+	static const char *get = "GET /hello HTTP/1.1\r\nHost: localhost\r\n\r\n";
+	static const char *post = "POST /early HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Length: 2\r\n\r\nhi";
+
+	char flight[SERVER_EARLY_FLIGHT_SIZE];
+	unsigned int statuses[SERVER_EARLY_STATUSES] = { 0 };
+
+	// a cerver that closes each connection after its response never gets to the second request
+	if (server_handler_type == CERVER_HANDLER_TYPE_POLL) return;
+
+	TlsSettings *settings = server_settings (certificates);
+	test_check_unsigned_eq (tls_settings_set_early_data (settings, SERVER_EARLY_DATA_SIZE), 0, NULL);
+
+	TlsServer *server = server_start_kept (settings, true);
+
+	__atomic_store_n (&server_counted_runs, 0, __ATOMIC_SEQ_CST);
+
+	// a request that is not idempotent behind an idempotent one
+	(void) snprintf (flight, sizeof (flight), "%s%s", get, post);
+	test_check_unsigned_eq (server_early_exchange (server, certificates, flight, NULL, statuses, SERVER_EARLY_STATUSES), 2, NULL);
+	test_check_unsigned_eq (statuses[0], 200, NULL);
+	test_check_unsigned_eq (statuses[1], 425, NULL);
+
+	// and behind two of them
+	(void) snprintf (flight, sizeof (flight), "%s%s%s", get, get, post);
+	test_check_unsigned_eq (server_early_exchange (server, certificates, flight, NULL, statuses, SERVER_EARLY_STATUSES), 3, NULL);
+	test_check_unsigned_eq (statuses[0], 200, NULL);
+	test_check_unsigned_eq (statuses[1], 200, NULL);
+	test_check_unsigned_eq (statuses[2], 425, NULL);
+
+	// one that starts in the early data and ends after the handshake
+	(void) snprintf (flight, sizeof (flight), "%s%.*s", get, SERVER_EARLY_PIECE, post);
+	test_check_unsigned_eq (
+		server_early_exchange (server, certificates, flight, post + SERVER_EARLY_PIECE, statuses, SERVER_EARLY_STATUSES), 2, NULL
+	);
+	test_check_unsigned_eq (statuses[0], 200, NULL);
+	test_check_unsigned_eq (statuses[1], 425, NULL);
+
+	test_check_unsigned_eq (__atomic_load_n (&server_counted_runs, __ATOMIC_SEQ_CST), 0, "no handler of them ran");
+
+	// a request that arrives whole after the handshake is not of the early data
+	test_check_unsigned_eq (server_early_exchange (server, certificates, get, post, statuses, SERVER_EARLY_STATUSES), 2, NULL);
+	test_check_unsigned_eq (statuses[0], 200, NULL);
+	test_check_unsigned_eq (statuses[1], 200, NULL);
+	test_check_unsigned_eq (__atomic_load_n (&server_counted_runs, __ATOMIC_SEQ_CST), 1, NULL);
+
+	// an idempotent request with a body, with its length or in chunks, is not answered from the early data: nothing of
+	// its body is read by its handler, and the request behind it is not handled
+	static const char *lengths = "GET /hello HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\n\r\nhi";
+	static const char *chunks = "GET /unread/body HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nhi\r\n0\r\n\r\n";
+
+	(void) snprintf (flight, sizeof (flight), "%s%s", lengths, post);
+	test_check_unsigned_eq (server_early_exchange (server, certificates, flight, NULL, statuses, SERVER_EARLY_STATUSES), 1, NULL);
+	test_check_unsigned_eq (statuses[0], 425, NULL);
+
+	(void) snprintf (flight, sizeof (flight), "%s%s", chunks, post);
+	test_check_unsigned_eq (server_early_exchange (server, certificates, flight, NULL, statuses, SERVER_EARLY_STATUSES), 1, NULL);
+	test_check_unsigned_eq (statuses[0], 425, NULL);
+
+	test_check_unsigned_eq (__atomic_load_n (&server_counted_runs, __ATOMIC_SEQ_CST), 1, NULL);
+
+	// every request that was answered from the early data is counted
+	const TlsStats stats = server_stats (server);
+	test_check_unsigned_eq ((unsigned int) stats.early_data_accepted, 5, NULL);
+	test_check_unsigned_eq ((unsigned int) stats.early_data_rejected, 5, NULL);
+
+	server_stop (server);
+
+}
+
+// the messages of the WebSocket of the tests of the early data
+static unsigned int server_early_messages = 0;
+
+static void server_early_message (HttpWebSocket *web_socket, HttpWebSocketOpcode type, const void *data, size_t size) {
+
+	(void) web_socket;
+	(void) type;
+	(void) data;
+	(void) size;
+
+	(void) __atomic_add_fetch (&server_early_messages, 1, __ATOMIC_SEQ_CST);
+
+}
+
+// a request that asks for another protocol in the early data is not answered from it: what its client sends behind
+// it, in the same flight, would be the first messages of that protocol. After the handshake it is like any other
+static void test_server_early_upgrade (const TestCertificates *certificates) {
+
+	// a text message of two bytes, masked
+	static const char *upgrade = "GET /early/socket HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n"
+		"Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n";
+	static const char message[] = { (char) 0x81, (char) 0x82, 1, 1, 1, 1, 'h' ^ 1, 'i' ^ 1, 0 };
+
+	char flight[SERVER_EARLY_FLIGHT_SIZE];
+	unsigned int statuses[SERVER_EARLY_STATUSES] = { 0 };
+
+	if (server_handler_type == CERVER_HANDLER_TYPE_POLL) return;
+
+	TlsSettings *settings = server_settings (certificates);
+	test_check_unsigned_eq (tls_settings_set_early_data (settings, SERVER_EARLY_DATA_SIZE), 0, NULL);
+
+	TlsServer *server = (TlsServer *) calloc (1, sizeof (TlsServer));
+	test_check_ptr (server);
+
+	server->port = server_port++;
+	server->cerver = server_create (server->port, settings);
+
+	HttpCerver *http_cerver = (HttpCerver *) server->cerver->cerver_data;
+	http_cerver_set_keep_alive (http_cerver, true);
+
+	HttpWebSocketHandlers handlers;
+	(void) memset (&handlers, 0, sizeof (HttpWebSocketHandlers));
+	handlers.on_message = server_early_message;
+
+	HttpGroup *group = http_cerver_group_create (http_cerver, "early");
+	test_check_ptr (http_group_web_socket_add (group, "socket", &handlers));
+
+	server_run (server);
+
+	__atomic_store_n (&server_early_messages, 0, __ATOMIC_SEQ_CST);
+
+	// the upgrade and its first message in the early data
+	(void) snprintf (flight, sizeof (flight), "%s%s", upgrade, message);
+	test_check_unsigned_eq (server_early_exchange (server, certificates, flight, NULL, statuses, SERVER_EARLY_STATUSES), 1, NULL);
+	test_check_unsigned_eq (statuses[0], 425, NULL);
+
+	const TlsStats stats = server_stats (server);
+	test_check_unsigned_eq ((unsigned int) stats.early_data_rejected, 1, NULL);
+
+	// an idempotent request in the early data, and the upgrade with its message after the handshake
+	RawTlsOptions options = server_options (certificates);
+	options.session = server_session (server, &options);
+	options.early_data = "GET /hello HTTP/1.1\r\nHost: localhost\r\n\r\n";
+
+	RawTls *raw = raw_tls_connect (server->port, &options);
+	test_check_true (raw->connected);
+	test_check_true (raw->early_accepted);
+	test_check_unsigned_eq (raw_tls_response (raw, NULL, 0), 200, NULL);
+
+	(void) snprintf (flight, sizeof (flight), "%s%s", upgrade, message);
+	test_check_unsigned_eq (raw_tls_request (raw, flight, NULL, 0), 101, NULL);
+
+	for (unsigned int attempt = 0; attempt < SERVER_FRAMES_ATTEMPTS; attempt++) {
+		if (__atomic_load_n (&server_early_messages, __ATOMIC_SEQ_CST)) break;
+
+		(void) usleep (SERVER_FRAMES_INTERVAL);
+	}
+
+	test_check_unsigned_eq (__atomic_load_n (&server_early_messages, __ATOMIC_SEQ_CST), 1, "only the message after the handshake");
+
+	raw_tls_close (raw);
+
+	SSL_SESSION_free (options.session);
+
+	server_stop (server);
+
+}
+
+// the frames of a client of HTTP/2 that a test writes by itself: the preface and its settings, a request whose fields
+// are the ones of the static table of HPACK and literals that are not indexed, and its body
+static size_t server_frames_start (unsigned char *frames) {
+
+	static const char preface[] = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+	static const unsigned char settings[] = { 0, 0, 0, 4, 0, 0, 0, 0, 0 };
+
+	(void) memcpy (frames, preface, strlen (preface));
+	(void) memcpy (frames + strlen (preface), settings, sizeof (settings));
+
+	return strlen (preface) + sizeof (settings);
+
+}
+
+static size_t server_frames_literal (unsigned char *block, const unsigned char name, const char *value) {
+
+	block[0] = name;
+	block[1] = (unsigned char) strlen (value);
+	(void) memcpy (block + 2, value, strlen (value));
+
+	return 2 + strlen (value);
+
+}
+
+// a GET that ends its stream, or a POST of two bytes without them
+static size_t server_frames_request_with (
+	unsigned char *frames, const unsigned char stream, const bool post, const bool length, const char *path
+) {
+
+	unsigned char *block = frames + SERVER_FRAME_HEADER_SIZE;
+	size_t size = 0;
+
+	// :method and :scheme https of the static table, :path and :authority by their index, content-length by its own
+	block[size++] = post ? 0x83 : 0x82;
+	block[size++] = 0x87;
+	size += server_frames_literal (block + size, 0x04, path);
+	size += server_frames_literal (block + size, 0x01, "localhost");
+	if (post && length) {
+		// its name is the entry 28 of the static table: 15 in the 4 bits of the prefix, and 13 more
+		block[size++] = 0x0f;
+		block[size++] = 0x0d;
+		block[size++] = 1;
+		block[size++] = '2';
+	}
+
+	frames[0] = 0;
+	frames[1] = 0;
+	frames[2] = (unsigned char) size;
+	frames[3] = 1;
+	frames[4] = post ? 0x04 : 0x05;
+	frames[5] = frames[6] = frames[7] = 0;
+	frames[8] = stream;
+
+	return SERVER_FRAME_HEADER_SIZE + size;
+
+}
+
+static size_t server_frames_request (unsigned char *frames, const unsigned char stream, const bool post, const char *path) {
+
+	return server_frames_request_with (frames, stream, post, true, path);
+
+}
+
+static size_t server_frames_body (unsigned char *frames, const unsigned char stream) {
+
+	static const unsigned char data[] = { 0, 0, 2, 0, 1, 0, 0, 0, 0, 'h', 'i' };
+
+	(void) memcpy (frames, data, sizeof (data));
+	frames[8] = stream;
+
+	return sizeof (data);
+
+}
+
+// a field whose name is not in the static table
+static size_t server_frames_named (unsigned char *block, const char *name, const char *value) {
+
+	block[0] = 0;
+	block[1] = (unsigned char) strlen (name);
+	(void) memcpy (block + 2, name, strlen (name));
+
+	block[2 + strlen (name)] = (unsigned char) strlen (value);
+	(void) memcpy (block + 3 + strlen (name), value, strlen (value));
+
+	return 3 + strlen (name) + strlen (value);
+
+}
+
+// the extended CONNECT of a WebSocket (RFC 8441), and its first message in a frame of data that leaves its stream open
+static size_t server_frames_connect (unsigned char *frames, const unsigned char stream, const char *path) {
+
+	static const unsigned char message[] = { 0, 0, 8, 0, 0, 0, 0, 0, 0, 0x81, 0x82, 1, 1, 1, 1, 'h' ^ 1, 'i' ^ 1 };
+
+	unsigned char *block = frames + SERVER_FRAME_HEADER_SIZE;
+	size_t size = 0;
+
+	size += server_frames_literal (block + size, 0x02, "CONNECT");
+	size += server_frames_named (block + size, ":protocol", "websocket");
+	block[size++] = 0x87;
+	size += server_frames_literal (block + size, 0x04, path);
+	size += server_frames_literal (block + size, 0x01, "localhost");
+	size += server_frames_named (block + size, "sec-websocket-version", "13");
+
+	frames[0] = 0;
+	frames[1] = 0;
+	frames[2] = (unsigned char) size;
+	frames[3] = 1;
+	frames[4] = 0x04;
+	frames[5] = frames[6] = frames[7] = 0;
+	frames[8] = stream;
+
+	(void) memcpy (block + size, message, sizeof (message));
+	block[size + 8] = stream;
+
+	return SERVER_FRAME_HEADER_SIZE + size + sizeof (message);
+
+}
+
+static RawTlsOptions server_frames_options (const TestCertificates *certificates) {
+
+	RawTlsOptions options = server_options (certificates);
+	options.min_version = TLS1_3_VERSION;
+	options.alpn = server_alpn_h2;
+	options.alpn_size = sizeof (server_alpn_h2);
+
+	return options;
+
+}
+
+// the session of a connection of HTTP/2, that its client gets with the first frames of its cerver
+static SSL_SESSION *server_frames_session (const TlsServer *server, const RawTlsOptions *options) {
+
+	unsigned char frames[SERVER_FRAMES_SIZE];
+	size_t done = 0;
+
+	RawTls *raw = raw_tls_connect (server->port, options);
+	test_check_true (raw->connected);
+
+	test_check_true (SSL_write_ex (raw->ssl, frames, server_frames_start (frames), &done) == 1);
+	test_check_true (SSL_read_ex (raw->ssl, frames, sizeof (frames), &done) == 1);
+
+	SSL_SESSION *session = SSL_get1_session (raw->ssl);
+	test_check_ptr (session);
+
+	raw_tls_close (raw);
+
+	return session;
+
+}
+
+static unsigned int server_counted_wait (const unsigned int expected) {
+
+	for (unsigned int attempt = 0; attempt < SERVER_FRAMES_ATTEMPTS; attempt++) {
+		if (__atomic_load_n (&server_counted_runs, __ATOMIC_SEQ_CST) >= expected) break;
+
+		(void) usleep (SERVER_FRAMES_INTERVAL);
+	}
+
+	return __atomic_load_n (&server_counted_runs, __ATOMIC_SEQ_CST);
+
+}
+
+static u64 server_early_rejected (const TlsStats *stats) { return stats->early_data_rejected; }
+
+// the streams of a connection of HTTP/2 whose header block has a byte of the early data are of it, also the one whose
+// body comes after the handshake; the ones that its client opens after it are not
+static void test_server_early_streams (const TestCertificates *certificates) {
+
+	unsigned char frames[SERVER_FRAMES_SIZE];
+	size_t size = 0;
+	size_t done = 0;
+
+	if (server_handler_type == CERVER_HANDLER_TYPE_POLL) return;
+
+	TlsSettings *settings = server_settings (certificates);
+	test_check_unsigned_eq (tls_settings_set_early_data (settings, SERVER_EARLY_DATA_SIZE), 0, NULL);
+
+	TlsServer *server = (TlsServer *) calloc (1, sizeof (TlsServer));
+	test_check_ptr (server);
+
+	server->port = server_port++;
+	server->cerver = server_create (server->port, settings);
+	test_check_unsigned_eq (http_cerver_set_http2 ((HttpCerver *) server->cerver->cerver_data, true), 0, NULL);
+
+	HttpWebSocketHandlers handlers;
+	(void) memset (&handlers, 0, sizeof (HttpWebSocketHandlers));
+	handlers.on_message = server_early_message;
+
+	HttpGroup *group = http_cerver_group_create ((HttpCerver *) server->cerver->cerver_data, "early");
+	test_check_ptr (http_group_web_socket_add (group, "socket", &handlers));
+
+	server_run (server);
+
+	__atomic_store_n (&server_counted_runs, 0, __ATOMIC_SEQ_CST);
+	__atomic_store_n (&server_early_messages, 0, __ATOMIC_SEQ_CST);
+
+	RawTlsOptions options = server_frames_options (certificates);
+
+	// an idempotent request and one that is not, with its body, in the early data
+	options.session = server_frames_session (server, &options);
+
+	size = server_frames_start (frames);
+	size += server_frames_request (frames + size, 1, false, "/hello");
+	size += server_frames_request (frames + size, 3, true, "/early");
+	size += server_frames_body (frames + size, 3);
+
+	options.early_data = (const char *) frames;
+	options.early_size = size;
+
+	RawTls *raw = raw_tls_connect (server->port, &options);
+	test_check_true (raw->connected);
+	test_check_true (raw->early_accepted);
+
+	test_check_true (server_wait_stat (server, server_early_rejected, 1) == 1);
+
+	// the stream that the same connection opens after its handshake is handled
+	size = server_frames_request (frames, 5, true, "/early");
+	size += server_frames_body (frames + size, 5);
+	test_check_true (SSL_write_ex (raw->ssl, frames, size, &done) == 1);
+
+	test_check_unsigned_eq (server_counted_wait (1), 1, "the stream after the handshake is not of the early data");
+
+	raw_tls_close (raw);
+
+	SSL_SESSION_free (options.session);
+
+	// the header block of a request in the early data, and its body after the handshake
+	options.early_data = NULL;
+	options.early_size = 0;
+	options.session = NULL;
+	options.session = server_frames_session (server, &options);
+
+	size = server_frames_start (frames);
+	size += server_frames_request (frames + size, 1, true, "/early");
+
+	options.early_data = (const char *) frames;
+	options.early_size = size;
+
+	raw = raw_tls_connect (server->port, &options);
+	test_check_true (raw->connected);
+	test_check_true (raw->early_accepted);
+
+	unsigned char body[SERVER_FRAME_HEADER_SIZE + 2];
+	test_check_true (SSL_write_ex (raw->ssl, body, server_frames_body (body, 1), &done) == 1);
+
+	test_check_true (server_wait_stat (server, server_early_rejected, 2) == 2);
+
+	size = server_frames_request (frames, 3, true, "/early");
+	size += server_frames_body (frames + size, 3);
+	test_check_true (SSL_write_ex (raw->ssl, frames, size, &done) == 1);
+
+	test_check_unsigned_eq (server_counted_wait (2), 2, NULL);
+
+	raw_tls_close (raw);
+
+	SSL_SESSION_free (options.session);
+
+	// one without the length of its body, that its stream leaves open; and the extended CONNECT of a WebSocket with its
+	// first message
+	for (unsigned int round = 0; round < 2; round++) {
+		options.early_data = NULL;
+		options.early_size = 0;
+		options.session = NULL;
+		options.session = server_frames_session (server, &options);
+
+		size = server_frames_start (frames);
+		size += round ?
+			server_frames_connect (frames + size, 1, "/early/socket") :
+			server_frames_request_with (frames + size, 1, true, false, "/early");
+
+		options.early_data = (const char *) frames;
+		options.early_size = size;
+
+		raw = raw_tls_connect (server->port, &options);
+		test_check_true (raw->connected);
+		test_check_true (raw->early_accepted);
+
+		test_check_true (server_wait_stat (server, server_early_rejected, 3 + round) == (3 + round));
+
+		// the connection handles what comes after the handshake
+		size = server_frames_request (frames, 3, true, "/early");
+		size += server_frames_body (frames + size, 3);
+		test_check_true (SSL_write_ex (raw->ssl, frames, size, &done) == 1);
+
+		test_check_unsigned_eq (server_counted_wait (3 + round), 3 + round, NULL);
+
+		raw_tls_close (raw);
+
+		SSL_SESSION_free (options.session);
+	}
+
+	test_check_unsigned_eq (__atomic_load_n (&server_early_messages, __ATOMIC_SEQ_CST), 0, "no message of the early data");
+
+	// the idempotent request of the first connection is the only one that was answered from the early data
+	const TlsStats stats = server_stats (server);
+	test_check_unsigned_eq ((unsigned int) stats.early_data_accepted, 1, NULL);
 
 	server_stop (server);
 
@@ -2602,6 +3135,97 @@ static void test_server_last_answer (const TestCertificates *certificates) {
 
 }
 
+// the pings of a client that does not read, and the limit of the queue of its WebSocket
+#define SERVER_PINGS						(1 << 12)
+#define SERVER_PINGS_QUEUE					(1 << 16)
+
+// the bytes before the payload of a masked control frame
+#define SERVER_PINGS_HEAD					6
+
+// a binary message of a client with a mask of zeros, and the most of them that a test sends
+#define SERVER_PINGS_MESSAGE_SIZE			(1 << 14)
+#define SERVER_PINGS_MESSAGES				(1 << 12)
+
+// sends messages until the queue has no place for their echoes, and reads what the cerver counted
+static void server_pings_full (
+	HttpCerver *http_cerver, const RawTls *raw, const u64 dropped, HttpWebSocketStats *stats
+) {
+
+	unsigned char message[sizeof (server_flood_frame_mask) * 2 + SERVER_PINGS_MESSAGE_SIZE] = {
+		0x82, 0xfe, SERVER_PINGS_MESSAGE_SIZE >> 8, SERVER_PINGS_MESSAGE_SIZE & 0xff
+	};
+
+	(void) memset (stats, 0, sizeof (HttpWebSocketStats));
+	for (unsigned int sent = 0; (stats->n_dropped < dropped) && (sent < SERVER_PINGS_MESSAGES); sent++) {
+		size_t written = 0;
+		test_check_int_eq (SSL_write_ex (raw->ssl, message, sizeof (message), &written), 1, NULL);
+		(void) usleep (1 << 10);
+		test_check_unsigned_eq (http_cerver_web_socket_get_stats (http_cerver, stats), 0, NULL);
+	}
+
+	test_check (stats->n_dropped >= dropped, "the queue always had a place");
+
+}
+
+// reads until the pong of the last ping, that is the end of what arrives
+static void server_pings_last (const RawTls *raw, const unsigned char *expected) {
+
+	const size_t size = HTTP_WEB_SOCKET_CONTROL_MAX_SIZE;
+	unsigned char buffer[SERVER_PINGS_MESSAGE_SIZE + HTTP_WEB_SOCKET_CONTROL_MAX_SIZE] = { 0 };
+
+	while (memcmp (buffer, expected, size)) {
+		size_t length = 0;
+		const int result = SSL_read_ex (raw->ssl, buffer + size, SERVER_PINGS_MESSAGE_SIZE, &length);
+		test_check_int_eq (result, 1, "the last ping has no pong");
+		(void) memmove (buffer, buffer + length, size);
+	}
+
+}
+
+// the pings of a client that does not read respect the limit of the queue with the encrypted bytes too, and the last
+// one has its pong when it reads
+static void test_server_pings (const TestCertificates *certificates) {
+
+	TlsServer *server = (TlsServer *) calloc (1, sizeof (TlsServer));
+	test_check_ptr (server);
+
+	server->port = server_port++;
+	server->cerver = server_create (server->port, server_settings (certificates));
+
+	HttpCerver *http_cerver = (HttpCerver *) server->cerver->cerver_data;
+	http_cerver_set_web_socket_queue (http_cerver, SERVER_PINGS_QUEUE, HTTP_WEB_SOCKET_OVERFLOW_DROP);
+	server_run (server);
+
+	RawTlsOptions options = server_options (certificates);
+	RawTls *raw = raw_tls_connect (server->port, &options);
+	test_check_true (raw->connected);
+	server_read_timeout (raw);
+	test_check_unsigned_eq (raw_tls_request (raw, server_flood_socket_request, NULL, 0), 101, NULL);
+
+	// the echoes fill the socket and the queue
+	HttpWebSocketStats stats;
+	server_pings_full (http_cerver, raw, 1, &stats);
+
+	unsigned char ping[SERVER_PINGS_HEAD + HTTP_WEB_SOCKET_CONTROL_MAX_SIZE] = {
+		0x89, 0x80 | HTTP_WEB_SOCKET_CONTROL_MAX_SIZE
+	};
+	for (unsigned int number = 0; number < SERVER_PINGS; number++) {
+		(void) memcpy (ping + SERVER_PINGS_HEAD, &number, sizeof (number));
+		size_t written = 0;
+		test_check_int_eq (SSL_write_ex (raw->ssl, ping, sizeof (ping), &written), 1, NULL);
+	}
+
+	// an echo more has no place, so all the pings were read
+	server_pings_full (http_cerver, raw, stats.n_dropped + 1, &stats);
+	test_check (stats.n_queued_bytes <= (SERVER_PINGS_QUEUE << 1), "the pongs made the queue bigger than its limit");
+
+	server_pings_last (raw, ping + SERVER_PINGS_HEAD);
+
+	raw_tls_close (raw);
+	server_stop (server);
+
+}
+
 // the other clients of an event loop have their turn while a client sends records without data: a new one is answered
 // before what comes at the end of those records, that is answered too
 static void test_server_flood (const TestCertificates *certificates, const ServerFloodType type) {
@@ -2797,6 +3421,14 @@ static void server_slow_check_time (const double start) {
 
 }
 
+// what the client of a rejected request sends is read for longer, no thread that handles requests waits for it;
+// a cerver that is stopped does not wait for it
+static bool server_slow_goes_on (const ServerSlowType type, const bool stops) {
+
+	return (type == SERVER_SLOW_REJECTED) && !stops;
+
+}
+
 // as many slow clients as threads: each one is closed when its deadline passes, although it never stops sending.
 // A client that waits for a thread is answered then, or a cerver that is stopped ends
 static void test_server_slow (const TestCertificates *certificates, const ServerSlowType type, const bool stops) {
@@ -2824,7 +3456,7 @@ static void test_server_slow (const TestCertificates *certificates, const Server
 
 	for (unsigned int index = 0; index < SERVER_THREADS; index++) {
 		test_check_int_eq (pthread_join (slow[index].thread, NULL), 0, NULL);
-		test_check_true (slow[index].closed);
+		test_check_true (slow[index].closed || server_slow_goes_on (type, stops));
 		server_slow_end (&slow[index]);
 	}
 
@@ -3057,6 +3689,38 @@ static void test_server_drain_unread_types (const TestCertificates *certificates
 
 }
 
+// a client that sends its whole body before it reads finds the response of a request that was rejected with its headers
+static void test_server_rejected_body (const TestCertificates *certificates) {
+
+	TlsServer *server = server_start (server_settings (certificates));
+
+	static const char *expects[] = { "", "Expect: 100-continue\r\n" };
+	for (unsigned int index = 0; index < (sizeof (expects) / sizeof (expects[0])); index++) {
+		const RawTlsOptions options = server_options (certificates);
+		RawTls *raw = raw_tls_connect (server->port, &options);
+		test_check_true (raw->connected);
+
+		char head[SERVER_NAME_SIZE * 2] = { 0 };
+		const int length = snprintf (
+			head, sizeof (head), "POST /echo HTTP/1.1\r\nHost: localhost\r\n%sContent-Length: %zu\r\n\r\n",
+			expects[index], (size_t) HTTP_CERVER_DEFAULT_MAX_BODY_SIZE + 1
+		);
+		test_check_int_eq (SSL_write (raw->ssl, head, length), length, NULL);
+
+		for (unsigned int piece = 0; piece < SERVER_REJECTED_PIECES; piece++) {
+			size_t written = 0;
+			test_check_int_eq (SSL_write_ex (raw->ssl, server_large, SERVER_LARGE_SIZE, &written), 1, NULL);
+		}
+
+		test_check_unsigned_eq (raw_tls_response (raw, NULL, 0), 413, NULL);
+
+		raw_tls_close (raw);
+	}
+
+	server_stop (server);
+
+}
+
 // a certificate that expires before TLS_CERTIFICATE_EXPIRY_WARNING_DAYS is a warning of the start of its cerver,
 // that goes to stderr: the test reads it from a file while the cerver starts
 static void test_server_expiry_warning (const TestCertificates *certificates) {
@@ -3205,6 +3869,9 @@ static void server_tests (const TestCertificates *certificates) {
 	test_server_session_names (certificates);
 	test_server_ticket_rotation (certificates);
 	test_server_early_data (certificates);
+	test_server_early_requests (certificates);
+	test_server_early_upgrade (certificates);
+	test_server_early_streams (certificates);
 	test_server_reload (certificates);
 	test_server_reload_signal_and_watch (certificates);
 	test_server_reload_signal_models (certificates);
@@ -3227,6 +3894,8 @@ static void server_tests (const TestCertificates *certificates) {
 	// an event loop stops accepting at its limit of connections, it never rejects one
 	if (server_handler_type == CERVER_HANDLER_TYPE_THREADS) test_server_full (certificates);
 
+	test_server_rejected_body (certificates);
+
 	test_server_expiry_warning (certificates);
 	test_server_key_error (certificates);
 	test_server_flush_mark (certificates);
@@ -3238,6 +3907,7 @@ static void server_tests (const TestCertificates *certificates) {
 	test_server_records_empty (certificates, 1);
 	test_server_answers (certificates);
 	test_server_last_answer (certificates);
+	test_server_pings (certificates);
 
 	test_server_drain_unread_types (certificates);
 	test_server_slow_types (certificates);

@@ -1327,28 +1327,29 @@ TlsConnection *http_receive_tls (const HttpReceive *http_receive) {
 
 }
 
-// what the TLS of the connection tells of the request: SNI, the early data (only the first request of the
-// connection can come in it) and the certificate of the client
+// what the TLS of the connection tells of the request: SNI, the early data (every request that has a byte of it) and
+// the certificate of the client
 static void http_receive_tls_request (const HttpReceive *http_receive, HttpRequest *request) {
 
 	TlsConnection *tls = http_receive_tls (http_receive);
 	if (tls) {
 		request->tls.secure = true;
 		request->tls.server_name = tls_connection_server_name (tls);
-		request->tls.early_data = tls->early_data && !http_receive->n_requests;
+		request->tls.early_data = tls_connection_early_request (tls);
 		request->tls.client_certificate = tls_connection_peer_certificate (tls);
 	}
 
 }
 
-// a GET, a HEAD or an OPTIONS without a body
+// a GET, a HEAD or an OPTIONS without a body, that does not ask for another protocol: what follows an upgrade in
+// the early data would be handled from it too
 static bool http_receive_early_data_allowed (const HttpReceive *http_receive, const HttpRequest *request) {
 
 	const bool idempotent = (request->method == REQUEST_METHOD_GET)
 		|| (request->method == REQUEST_METHOD_HEAD)
 		|| (request->method == REQUEST_METHOD_OPTIONS);
 
-	return idempotent && !http_receive_has_body (http_receive);
+	return idempotent && !http_receive_has_body (http_receive) && !http_receive->message.upgrade;
 
 }
 
@@ -3213,7 +3214,8 @@ u32 http_receive_drain_timeout (const Cerver *cerver) {
 // closes the connection after its response was sent
 // the data that the client already sent is read first,
 // because a close () with unread data answers with a RST that can destroy the response
-// a rejected request waits for the rest of its body, up to HTTP_RECEIVE_DRAIN_TIMEOUT in total
+// the rest of the body of a rejected request is read by another thread (HttpRejected), this one only waits for it when
+// that thread can not take the connection: up to HTTP_RECEIVE_DRAIN_TIMEOUT in total
 void http_receive_close (
 	HttpReceive *http_receive, const bool rejected
 ) {
@@ -3234,12 +3236,13 @@ void http_receive_close (
 	else if (!http_receive->http2 && !http_receive->keep_alive && (sock_fd > -1)) {
 		socket_end_writes (connection->socket);
 
-		struct timespec deadline;
-		socket_deadline_create_milliseconds (&deadline, http_receive_drain_timeout (http_receive->cr->cerver));
+		const bool waits = rejected && !http_receive->close_without_wait;
+		if (!waits || http_rejected_add (http_receive->http_cerver->rejected, connection->socket)) {
+			struct timespec deadline;
+			socket_deadline_create_milliseconds (&deadline, http_receive_drain_timeout (http_receive->cr->cerver));
 
-		http_receive_drain (
-			http_receive->cr->cerver, sock_fd, (rejected && !http_receive->close_without_wait) ? &deadline : NULL
-		);
+			http_receive_drain (http_receive->cr->cerver, sock_fd, waits ? &deadline : NULL);
+		}
 
 		connection_close (connection);
 	}
@@ -3353,6 +3356,10 @@ llhttp_errno_t http_receive_execute (
 	const char *buffer, const size_t length, size_t *n_parsed
 ) {
 
+	// a request that has a byte of the early data of its connection is one of it, also when it ends after it
+	TlsConnection *tls = http_receive_tls (http_receive);
+	tls_connection_early_begin (tls, http_receive->stage == HTTP_STAGE_QUEUED);
+
 	// the first bytes start the request line
 	if (http_receive->stage == HTTP_STAGE_QUEUED) {
 		http_receive->stage = HTTP_STAGE_REQUEST_LINE;
@@ -3365,6 +3372,8 @@ llhttp_errno_t http_receive_execute (
 	cerver_log_context_leave ();
 
 	*n_parsed = http_receive_parsed_bytes (http_receive, parser_errno, buffer, length);
+
+	tls_connection_early_parsed (tls, *n_parsed);
 
 	return parser_errno;
 

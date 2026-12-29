@@ -475,7 +475,7 @@ unsigned int http_web_socket_send_milliseconds (const HttpWebSocket *web_socket)
 
 }
 
-// sends a control frame (a pong, a ping), that always fits in the queue
+// sends a control frame (a ping), that always fits in the queue
 // returns 0 when it was taken, 1 when it was not
 static u8 http_web_socket_send_control (
 	HttpWebSocket *web_socket, const u8 opcode,
@@ -996,7 +996,9 @@ static int http_web_socket_on_ping (void *web_socket_ptr, const u8 *payload, siz
 
 	// a pong answers every ping, until the close frame was sent
 	if (!http_web_socket_close_was_sent (web_socket)) {
-		(void) http_web_socket_send_control (web_socket, HTTP_WEB_SOCKET_OPCODE_PONG, payload, size);
+		(void) pthread_mutex_lock (&web_socket->send_mutex);
+		http_web_socket_queue_pong (web_socket, payload, size);
+		(void) pthread_mutex_unlock (&web_socket->send_mutex);
 	}
 
 	if (web_socket->settings.handlers.on_ping) {
