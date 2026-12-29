@@ -1285,7 +1285,7 @@ void http_request_multi_parts_all_filenames_delete (
 // signals that the files referenced by the request should be kept
 // so they won't be deleted after the request has ended
 // files only get deleted if the http cerver's uploads_delete_when_done
-// is set to TRUE
+// is set to TRUE, or if a before middleware stops their request
 void http_request_multi_part_keep_files (
 	HttpRequest *http_request
 ) {
