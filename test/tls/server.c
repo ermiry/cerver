@@ -1262,10 +1262,25 @@ static void test_server_early_requests (const TestCertificates *certificates) {
 	test_check_unsigned_eq (statuses[1], 200, NULL);
 	test_check_unsigned_eq (__atomic_load_n (&server_counted_runs, __ATOMIC_SEQ_CST), 1, NULL);
 
+	// an idempotent request with a body, with its length or in chunks, is not answered from the early data: nothing of
+	// its body is read by its handler, and the request behind it is not handled
+	static const char *lengths = "GET /hello HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\n\r\nhi";
+	static const char *chunks = "GET /unread/body HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nhi\r\n0\r\n\r\n";
+
+	(void) snprintf (flight, sizeof (flight), "%s%s", lengths, post);
+	test_check_unsigned_eq (server_early_exchange (server, certificates, flight, NULL, statuses, SERVER_EARLY_STATUSES), 1, NULL);
+	test_check_unsigned_eq (statuses[0], 425, NULL);
+
+	(void) snprintf (flight, sizeof (flight), "%s%s", chunks, post);
+	test_check_unsigned_eq (server_early_exchange (server, certificates, flight, NULL, statuses, SERVER_EARLY_STATUSES), 1, NULL);
+	test_check_unsigned_eq (statuses[0], 425, NULL);
+
+	test_check_unsigned_eq (__atomic_load_n (&server_counted_runs, __ATOMIC_SEQ_CST), 1, NULL);
+
 	// every request that was answered from the early data is counted
 	const TlsStats stats = server_stats (server);
 	test_check_unsigned_eq ((unsigned int) stats.early_data_accepted, 5, NULL);
-	test_check_unsigned_eq ((unsigned int) stats.early_data_rejected, 3, NULL);
+	test_check_unsigned_eq ((unsigned int) stats.early_data_rejected, 5, NULL);
 
 	server_stop (server);
 
