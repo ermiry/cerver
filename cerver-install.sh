@@ -1,6 +1,6 @@
 #!/bin/bash
 
-CERVER_VERSION=3.0b-39
+CERVER_VERSION=3.0b-40
 
 # sudo apt-get update && sudo apt-get install -y make wget
 
