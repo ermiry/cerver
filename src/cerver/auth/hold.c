@@ -633,6 +633,9 @@ void *on_hold_poll (void *cerver_ptr) {
 			);
 			#endif
 
+			// as in the main poll, a client that does not read delays all of them
+			socket_send_set_limit (cerver->poll_send_timeout);
+
 			int poll_retval = 0;
 			while (cerver_is_running (cerver)) {
 				poll_retval = on_hold_poll_copy_fds (cerver, polled_fds);
@@ -674,6 +677,8 @@ void *on_hold_poll (void *cerver_ptr) {
 
 				on_hold_poll_expire (cerver, polled_fds);
 			}
+
+			socket_send_set_limit (0);
 
 			#ifdef AUTH_DEBUG
 			cerver_log (
