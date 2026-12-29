@@ -43,6 +43,9 @@
 #define VALUES_RESPONSE_SIZE				(1 << 12)
 #define VALUES_PAIR_SIZE					(1 << 4)
 #define VALUES_HEAD_SIZE					(1 << 9)
+// the params that the header of a part can have, and the size of a request with a part
+#define VALUES_PARTS_MAX						(1 << 4)
+#define VALUES_PARTS_SIZE					(1 << 13)
 
 // a limit that fits in the target of a request
 #define VALUES_QUERY_MAX					(1 << 6)
@@ -289,6 +292,11 @@ static void values_server_start (ValuesServer *server, const CerverHandlerType t
 	test_check_ptr (http_group_get (root, "values", values_handler));
 	test_check_ptr (http_group_post (root, "values", values_handler));
 
+	// the one that takes the parts of a form
+	HttpEndpoint *multipart = http_group_post (root, "upload", values_handler);
+	test_check_ptr (multipart);
+	http_endpoint_set_modifier (multipart, HTTP_ROUTE_MODIFIER_MULTI_PART);
+
 	test_check_int_eq (pthread_create (&server->thread, NULL, values_thread, server), 0, NULL);
 	(void) close (values_connect (server->port));
 
@@ -514,6 +522,125 @@ static void values_test_requests_poll (void) { values_test_requests (CERVER_HAND
 
 static void values_test_requests_threads (void) { values_test_requests (CERVER_HANDLER_TYPE_THREADS); }
 
+// a request with one part, with the header that it is given
+static char *values_parts_request_with (const char *header) {
+
+	char *body = (char *) calloc (VALUES_PARTS_SIZE, sizeof (char));
+	char *request = (char *) calloc (VALUES_PARTS_SIZE * 2, sizeof (char));
+	test_check_ptr (body);
+	test_check_ptr (request);
+
+	const int length = snprintf (body, VALUES_PARTS_SIZE, "--parts\r\n%s\r\n\r\nvalue\r\n--parts--\r\n", header);
+
+	(void) snprintf (
+		request, VALUES_PARTS_SIZE * 2,
+		"POST /upload HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n"
+		"Content-Type: multipart/form-data; boundary=parts\r\nContent-Length: %d\r\n\r\n%s",
+		length, body
+	);
+
+	free (body);
+
+	return request;
+
+}
+
+// a request with one part, whose header has that many params: its name and the others, with a value or without one
+static char *values_parts_request_of (const unsigned int params, const bool valued) {
+
+	char *header = (char *) calloc (VALUES_PARTS_SIZE, sizeof (char));
+	test_check_ptr (header);
+
+	size_t used = (size_t) snprintf (header, VALUES_PARTS_SIZE, "Content-Disposition: form-data; name=\"first\"");
+	for (unsigned int idx = 1; idx < params; idx++) {
+		used += valued ?
+			(size_t) snprintf (header + used, VALUES_PARTS_SIZE - used, "; p%u=%u", idx, idx) :
+			(size_t) snprintf (header + used, VALUES_PARTS_SIZE - used, ";=");
+	}
+
+	char *request = values_parts_request_with (header);
+
+	free (header);
+
+	return request;
+
+}
+
+static char *values_parts_request (const unsigned int params) {
+
+	return values_parts_request_of (params, true);
+
+}
+
+// the header of a part can have as many params as HTTP_MULTI_PART_PARAMS_MAX says and not one more: the request of
+// the one that has more is answered with 400 before its handler, and its connection is closed
+static void values_test_parts (const CerverHandlerType type) {
+
+	ValuesServer server;
+
+	unsigned int status = 0;
+	bool closes = false;
+
+	values_server_start (&server, type);
+
+	char *request = values_parts_request (VALUES_PARTS_MAX);
+	test_check_unsigned_eq (values_responses (&server, request, &status, &closes), 1, NULL);
+	test_check_unsigned_eq (status, HTTP_STATUS_OK, "as many as a header can have");
+	test_check_unsigned_eq (__atomic_load_n (&values_runs, __ATOMIC_SEQ_CST), 1, NULL);
+	free (request);
+
+	request = values_parts_request (VALUES_PARTS_MAX + 1);
+	test_check_unsigned_eq (values_responses (&server, request, &status, &closes), 1, NULL);
+	test_check_unsigned_eq (status, HTTP_STATUS_BAD_REQUEST, "one more");
+	test_check_true (closes);
+	test_check_unsigned_eq (__atomic_load_n (&values_runs, __ATOMIC_SEQ_CST), 1, "its handler did not run");
+	free (request);
+
+	// many more
+	request = values_parts_request (VALUES_PARTS_MAX << 4);
+	test_check_unsigned_eq (values_responses (&server, request, &status, &closes), 1, NULL);
+	test_check_unsigned_eq (status, HTTP_STATUS_BAD_REQUEST, NULL);
+	test_check_unsigned_eq (__atomic_load_n (&values_runs, __ATOMIC_SEQ_CST), 1, NULL);
+	free (request);
+
+	// the ones without a name and without a value are params too
+	request = values_parts_request_of (VALUES_PARTS_MAX + 1, false);
+	test_check_unsigned_eq (values_responses (&server, request, &status, &closes), 1, NULL);
+	test_check_unsigned_eq (status, HTTP_STATUS_BAD_REQUEST, NULL);
+	test_check_unsigned_eq (__atomic_load_n (&values_runs, __ATOMIC_SEQ_CST), 1, NULL);
+	free (request);
+
+	request = values_parts_request_of (VALUES_PARTS_MAX, false);
+	test_check_unsigned_eq (values_responses (&server, request, &status, &closes), 1, NULL);
+	test_check_unsigned_eq (status, HTTP_STATUS_OK, NULL);
+	test_check_unsigned_eq (__atomic_load_n (&values_runs, __ATOMIC_SEQ_CST), 2, NULL);
+	free (request);
+
+	// the file of an upload like any browser sends it: its name with quotes and separators, and the one of RFC 5987
+	request = values_parts_request_with (
+		"Content-Disposition: form-data; name=\"file\"; filename=\"the \\\"big\\\" one; of = two.txt\"; "
+		"filename*=UTF-8''the%20big%20one.txt\r\nContent-Type: text/plain; charset=utf-8"
+	);
+	test_check_unsigned_eq (values_responses (&server, request, &status, &closes), 1, NULL);
+	test_check_unsigned_eq (status, HTTP_STATUS_OK, "a normal upload");
+	test_check_unsigned_eq (__atomic_load_n (&values_runs, __ATOMIC_SEQ_CST), 3, NULL);
+	free (request);
+
+	// and the request after them is handled like any other
+	request = values_parts_request (1);
+	test_check_unsigned_eq (values_responses (&server, request, &status, &closes), 1, NULL);
+	test_check_unsigned_eq (status, HTTP_STATUS_OK, NULL);
+	test_check_unsigned_eq (__atomic_load_n (&values_runs, __ATOMIC_SEQ_CST), 4, NULL);
+	free (request);
+
+	values_server_stop (&server);
+
+}
+
+static void values_test_parts_poll (void) { values_test_parts (CERVER_HANDLER_TYPE_POLL); }
+
+static void values_test_parts_threads (void) { values_test_parts (CERVER_HANDLER_TYPE_THREADS); }
+
 #pragma endregion
 
 void http_tests_values (void) {
@@ -524,6 +651,8 @@ void http_tests_values (void) {
 	test_run (values_test_fuzz);
 	test_run (values_test_requests_poll);
 	test_run (values_test_requests_threads);
+	test_run (values_test_parts_poll);
+	test_run (values_test_parts_threads);
 
 	(void) printf ("Done!\n");
 
