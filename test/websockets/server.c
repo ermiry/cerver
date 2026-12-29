@@ -30,6 +30,7 @@
 #include <cerver/http/websockets/registry.h>
 #include <cerver/http/websockets/websocket.h>
 
+#include <cerver/threads/thpool.h>
 #include <cerver/threads/thread.h>
 
 #include "../handler.h"
@@ -1681,6 +1682,168 @@ static void test_server_owner (void) {
 	server_test_stop (server);
 
 }
+
+#ifdef CERVER_TEST_HOOKS
+
+// the thread that parks a connection stops there until the test lets it go, the next ones do not
+static unsigned int server_test_park_stops = 0;
+static unsigned int server_test_park_stopped = 0;
+static unsigned int server_test_park_goes = 0;
+static const HttpWebSocketPark *server_test_park = NULL;
+
+static void server_test_park_hook (const HttpWebSocketPark *park) {
+
+	if (__atomic_exchange_n (&server_test_park_stops, 0, __ATOMIC_SEQ_CST)) {
+		__atomic_store_n (&server_test_park, park, __ATOMIC_SEQ_CST);
+
+		test_counter_add (&server_test_park_stopped);
+		(void) test_wait_counter (&server_test_park_goes, 1, TEST_WAIT_SECONDS);
+	}
+
+}
+
+// a connection whose thread stopped after it parked it
+static int server_test_park_open (const ServerTest *server, const char *path, RawReader *reader) {
+
+	__atomic_store_n (&server_test_park_goes, 0, __ATOMIC_SEQ_CST);
+	__atomic_store_n (&server_test_park_stopped, 0, __ATOMIC_SEQ_CST);
+
+	const int fd = raw_open (server->port, path, NULL);
+	raw_reader_init (reader, fd);
+
+	__atomic_store_n (&server_test_park_stops, 1, __ATOMIC_SEQ_CST);
+	__atomic_store_n (&http_web_socket_park_hook, &server_test_park_hook, __ATOMIC_SEQ_CST);
+
+	raw_send_frame (fd, true, HTTP_WEB_SOCKET_OPCODE_TEXT, "first", 5);
+	server_test_expect_frame (reader, HTTP_WEB_SOCKET_OPCODE_TEXT, "first", 5);
+	test_check_unsigned_eq (test_wait_counter (&server_test_park_stopped, 1, TEST_WAIT_SECONDS), 1, NULL);
+
+	return fd;
+
+}
+
+// the thread goes on, and it already did what it had to do with the park when no thread of the pool works
+static void server_test_park_go (const ServerTest *server) {
+
+	const struct timespec interval = { 0, TEST_WAIT_POLL_NANOSECONDS };
+	const double deadline = test_wait_now () + (double) TEST_WAIT_SECONDS;
+
+	test_counter_add (&server_test_park_goes);
+	while (thpool_get_num_threads_working (server->cerver->thpool) && (test_wait_now () < deadline)) {
+		(void) nanosleep (&interval, NULL);
+	}
+
+	test_check_unsigned_eq (thpool_get_num_threads_working (server->cerver->thpool), 0, NULL);
+
+	__atomic_store_n (&http_web_socket_park_hook, NULL, __ATOMIC_SEQ_CST);
+
+}
+
+// the only connection of the cerver, that waits in the park where the thread stopped: the caller releases it
+static HttpWebSocket *server_test_park_wait (const ServerTest *server) {
+
+	const struct timespec interval = { 0, TEST_WAIT_POLL_NANOSECONDS };
+	const double deadline = test_wait_now () + (double) TEST_WAIT_SECONDS;
+
+	HttpWebSocket *web_socket = NULL;
+	http_cerver_web_socket_for_each (server->http_cerver, NULL, server_test_take, &web_socket);
+	test_check_ptr (web_socket);
+
+	const HttpWebSocketPark *park = __atomic_load_n (&server_test_park, __ATOMIC_SEQ_CST);
+	test_check_true (web_socket->park == park);
+
+	while (
+		(__atomic_load_n (&park->state, __ATOMIC_SEQ_CST) != HTTP_WEB_SOCKET_PARK_PARKED)
+		&& (test_wait_now () < deadline)
+	) {
+		(void) nanosleep (&interval, NULL);
+	}
+
+	test_check_unsigned_eq (__atomic_load_n (&park->state, __ATOMIC_SEQ_CST), HTTP_WEB_SOCKET_PARK_PARKED, NULL);
+
+	return web_socket;
+
+}
+
+static void server_test_park_end (ServerTest *server, RawReader *reader, const int fd, const unsigned int closed) {
+
+	raw_send_frame (fd, true, HTTP_WEB_SOCKET_OPCODE_TEXT, "last", 4);
+	server_test_expect_frame (reader, HTTP_WEB_SOCKET_OPCODE_TEXT, "last", 4);
+
+	raw_send_close (fd, 1000, NULL);
+	server_test_expect_close (reader, 1000);
+	server_test_wait_closed (closed);
+
+	raw_reader_end (reader);
+	(void) close (fd);
+
+	server_test_stop (server);
+
+	test_check_unsigned_eq (__atomic_load_n (&counters.closed, __ATOMIC_SEQ_CST), closed, NULL);
+
+}
+
+// F6b: the park of a connection that ended goes to the next one, that waits in it when the thread that parked the
+// first one goes on: the thread leaves it there
+static void test_server_park_next (void) {
+
+	if ((test_handler_type () != CERVER_HANDLER_TYPE_EVENTS) || (test_io_threads () > 1)) return;
+
+	ServerTest *server = server_test_start (0);
+
+	RawReader reader;
+	int fd = server_test_park_open (server, "/ws/echo", &reader);
+
+	// another thread reads its end, and its loop gives the park back
+	raw_reset (fd);
+	raw_reader_end (&reader);
+	server_test_wait_closed (1);
+	server_test_wait_loop_empty (server);
+	test_check_unsigned_eq (server_test_loop_web_sockets (server), 0, NULL);
+
+	fd = raw_open (server->port, "/ws/echo", NULL);
+	raw_reader_init (&reader, fd);
+	raw_send_frame (fd, true, HTTP_WEB_SOCKET_OPCODE_TEXT, "second", 6);
+	server_test_expect_frame (&reader, HTTP_WEB_SOCKET_OPCODE_TEXT, "second", 6);
+	http_web_socket_release (server_test_park_wait (server));
+
+	server_test_park_go (server);
+	test_check_unsigned_eq (
+		__atomic_load_n (&__atomic_load_n (&server_test_park, __ATOMIC_SEQ_CST)->state, __ATOMIC_SEQ_CST),
+		HTTP_WEB_SOCKET_PARK_PARKED, NULL
+	);
+
+	server_test_park_end (server, &reader, fd, 2);
+
+}
+
+// the same connection was read and parked again by another thread, and its loop has something for it: the first
+// thread gives it back to its loop, once
+static void test_server_park_again (void) {
+
+	if ((test_handler_type () != CERVER_HANDLER_TYPE_EVENTS) || (test_io_threads () > 1)) return;
+
+	ServerTest *server = server_test_start (0);
+
+	RawReader reader;
+	const int fd = server_test_park_open (server, "/ws/drop", &reader);
+
+	raw_send_frame (fd, true, HTTP_WEB_SOCKET_OPCODE_TEXT, "again", 5);
+	server_test_expect_frame (&reader, HTTP_WEB_SOCKET_OPCODE_TEXT, "again", 5);
+
+	HttpWebSocket *web_socket = server_test_park_wait (server);
+	__atomic_store_n (&web_socket->drain_pending, true, __ATOMIC_SEQ_CST);
+
+	server_test_park_go (server);
+	server_test_expect_frame (&reader, HTTP_WEB_SOCKET_OPCODE_TEXT, "drained", 7);
+	test_check_true (!__atomic_load_n (&web_socket->drain_pending, __ATOMIC_SEQ_CST));
+	http_web_socket_release (web_socket);
+
+	server_test_park_end (server, &reader, fd, 1);
+
+}
+
+#endif
 
 // F6b: the owner of a connection writes its queue while one of its methods runs: with the event loop a message
 // larger than what the socket takes (and than the queue) arrives whole while on_message () is blocked, and what
@@ -3582,6 +3745,11 @@ void web_socket_tests_server (void) {
 	test_run (test_server_ping_late);
 	test_run (test_server_concurrent_sends);
 	test_run (test_server_owner);
+
+	#ifdef CERVER_TEST_HOOKS
+	test_run (test_server_park_next);
+	test_run (test_server_park_again);
+	#endif
 	test_run (test_server_written_while_blocked);
 	test_run (test_server_queue_drop);
 	test_run (test_server_queue_close);
