@@ -695,7 +695,8 @@ CERVER_HIDDEN u8 http_cerver_limiters_init (HttpCerver *http_cerver);
  * @internal
  * @brief The most connections of rejected requests that wait for their clients at once. The cerver does not count them
  * with the ones that it handles, so they take up to HTTP_REJECTED_CONNECTIONS + HTTP_REJECTED_ADDED fds more. The oldest
- * one is closed when there is no place for a new one.
+ * one is closed when there is no place for a new one, first the ones that were closed between two requests: they never
+ * take the place of a rejected one.
  */
 #define HTTP_REJECTED_CONNECTIONS				256
 
@@ -730,10 +731,11 @@ CERVER_HIDDEN HttpRejected *http_rejected_create (void);
  *
  * @param[in,out] rejected the rejected connections, it can be NULL
  * @param[in,out] socket the socket of the connection, it has no fd after a success
+ * @param[in] between_requests if the connection was kept and waited for its next request, it has no response to lose
  * @retval 0 the thread closes it
  * @retval 1 the thread could not start or has no place, or the cerver ends: the socket did not change
  */
-CERVER_HIDDEN u8 http_rejected_add (HttpRejected *rejected, struct _Socket *socket);
+CERVER_HIDDEN u8 http_rejected_add (HttpRejected *rejected, struct _Socket *socket, const bool between_requests);
 
 /**
  * @internal

@@ -38,7 +38,17 @@ typedef struct HttpRejectedConnection {
 	i64 idle;
 	i64 deadline;
 
+	// it was closed between two requests: no response can be lost with it
+	bool between_requests;
+
 } HttpRejectedConnection;
+
+typedef struct HttpRejectedAdded {
+
+	int fd;
+	bool between_requests;
+
+} HttpRejectedAdded;
 
 struct _HttpRejected {
 
@@ -51,7 +61,7 @@ struct _HttpRejected {
 	bool late;
 	int pipe[2];
 	unsigned int n_added;
-	int added[HTTP_REJECTED_ADDED];
+	HttpRejectedAdded added[HTTP_REJECTED_ADDED];
 
 	// only of its thread, the first poll fd is the one of its pipe
 	unsigned int n_connections;
@@ -89,27 +99,46 @@ static void http_rejected_close (HttpRejected *rejected, const unsigned int idx)
 
 }
 
-static void http_rejected_close_oldest (HttpRejected *rejected) {
+// the ones that were closed between two requests are the first ones to leave
+static bool http_rejected_leaves_before (const HttpRejectedConnection *a, const HttpRejectedConnection *b) {
 
-	unsigned int oldest = 0;
-	for (unsigned int idx = 1; idx < rejected->n_connections; idx++) {
-		if (rejected->connections[idx].deadline < rejected->connections[oldest].deadline) oldest = idx;
-	}
-
-	http_rejected_close (rejected, oldest);
+	return (a->between_requests == b->between_requests) ? (a->deadline < b->deadline) : a->between_requests;
 
 }
 
-static void http_rejected_open (HttpRejected *rejected, const int fd, const i64 now) {
+// makes a place for a new connection, one between two requests never takes the place of a rejected one
+// returns false when there is no place for it
+static bool http_rejected_make_place (HttpRejected *rejected, const bool between_requests) {
 
-	if (rejected->n_connections == HTTP_REJECTED_CONNECTIONS) http_rejected_close_oldest (rejected);
+	unsigned int first = 0;
+	for (unsigned int idx = 1; idx < rejected->n_connections; idx++) {
+		if (http_rejected_leaves_before (&rejected->connections[idx], &rejected->connections[first])) first = idx;
+	}
+
+	const bool leaves = !between_requests || rejected->connections[first].between_requests;
+	if (leaves) http_rejected_close (rejected, first);
+
+	return leaves;
+
+}
+
+static void http_rejected_open (HttpRejected *rejected, const HttpRejectedAdded *added, const i64 now) {
+
+	if (
+		(rejected->n_connections == HTTP_REJECTED_CONNECTIONS)
+		&& !http_rejected_make_place (rejected, added->between_requests)
+	) {
+		(void) close (added->fd);
+		return;
+	}
 
 	const unsigned int idx = rejected->n_connections;
-	rejected->connections[idx].fd = fd;
+	rejected->connections[idx].fd = added->fd;
+	rejected->connections[idx].between_requests = added->between_requests;
 	rejected->connections[idx].idle = now + HTTP_CONNECTION_DRAIN_IDLE_TIMEOUT;
 	rejected->connections[idx].deadline = now + HTTP_CONNECTION_DRAIN_TIMEOUT;
 
-	rejected->fds[idx + 1].fd = fd;
+	rejected->fds[idx + 1].fd = added->fd;
 	rejected->fds[idx + 1].events = POLLIN;
 	rejected->fds[idx + 1].revents = 0;
 
@@ -141,7 +170,7 @@ static bool http_rejected_take_added (HttpRejected *rejected) {
 
 	(void) pthread_mutex_lock (&rejected->mutex);
 
-	for (unsigned int idx = 0; idx < rejected->n_added; idx++) http_rejected_open (rejected, rejected->added[idx], now);
+	for (unsigned int idx = 0; idx < rejected->n_added; idx++) http_rejected_open (rejected, &rejected->added[idx], now);
 	rejected->n_added = 0;
 
 	const bool stopping = rejected->stopping;
@@ -283,7 +312,7 @@ static int http_rejected_take_fd (Socket *socket) {
 
 }
 
-u8 http_rejected_add (HttpRejected *rejected, Socket *socket) {
+u8 http_rejected_add (HttpRejected *rejected, Socket *socket, const bool between_requests) {
 
 	u8 retval = 1;
 
@@ -296,7 +325,8 @@ u8 http_rejected_add (HttpRejected *rejected, Socket *socket) {
 		) {
 			const int fd = http_rejected_take_fd (socket);
 			if (fd > -1) {
-				rejected->added[rejected->n_added] = fd;
+				rejected->added[rejected->n_added].fd = fd;
+				rejected->added[rejected->n_added].between_requests = between_requests;
 				rejected->n_added += 1;
 
 				http_rejected_wake (rejected);
