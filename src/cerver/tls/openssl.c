@@ -2480,6 +2480,15 @@ static bool crypto_tls_is_address (const char *name) {
 
 }
 
+// a session is resumed without the certificate of its server: not after the one that it was verified with ended
+static bool crypto_tls_session_is_valid (SSL_SESSION *ssl_session) {
+
+	const X509 *leaf = SSL_SESSION_get0_peer (ssl_session);
+
+	return leaf && (X509_cmp_current_time (X509_get0_notAfter (leaf)) > 0);
+
+}
+
 // a client asks for the name with SNI and verifies it in the certificate (RFC 9525), an address by its IP
 static bool crypto_tls_session_client (CryptoTlsSession *session, const char *server_name, const char *destination) {
 
@@ -2505,7 +2514,10 @@ static bool crypto_tls_session_client (CryptoTlsSession *session, const char *se
 
 		for (size_t index = 0; index < CRYPTO_TLS_CLIENT_CACHE_SIZE; index++) {
 			CryptoTlsCachedSession *entry = &context->cache[index];
-			if (entry->session && !strcmp (entry->destination, destination)) {
+			if (
+				entry->session && !strcmp (entry->destination, destination)
+				&& crypto_tls_session_is_valid (entry->session)
+			) {
 				(void) SSL_set_session (session->ssl, entry->session);
 				entry->used = ++context->cache_clock;
 			}

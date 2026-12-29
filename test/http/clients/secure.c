@@ -13,7 +13,10 @@
 #include <unistd.h>
 
 #include <openssl/err.h>
+#include <openssl/evp.h>
+#include <openssl/pem.h>
 #include <openssl/ssl.h>
+#include <openssl/x509.h>
 
 #include <cerver/types/types.h>
 
@@ -59,6 +62,9 @@
 
 // the milliseconds that a connection has for a handshake that never ends
 #define SECURE_CLIENT_CONNECT_TIMEOUT		300
+
+// the seconds that a certificate that ends during its test is valid
+#define SECURE_CLIENT_SHORT_VALID			4
 
 // the requests that are sent together
 #define SECURE_CLIENT_MANY					16
@@ -842,6 +848,72 @@ static void test_client_secure_resume (void) {
 
 }
 
+// the certificate of the server of the tests, signed again to end in some seconds
+static void secure_client_short_certificate (const char *path, const long seconds) {
+
+	FILE *file = fopen (secure_client_certificates.server_chain, "r");
+	test_check_ptr (file);
+	X509 *certificate = PEM_read_X509 (file, NULL, NULL, NULL);
+	test_check_ptr (certificate);
+	(void) fclose (file);
+
+	file = fopen (secure_client_certificates.authority_key, "r");
+	test_check_ptr (file);
+	EVP_PKEY *key = PEM_read_PrivateKey (file, NULL, NULL, NULL);
+	test_check_ptr (key);
+	(void) fclose (file);
+
+	test_check_ptr (X509_gmtime_adj (X509_getm_notAfter (certificate), seconds));
+	test_check_true (X509_sign (certificate, key, EVP_sha256 ()) > 0);
+
+	file = fopen (path, "w");
+	test_check_ptr (file);
+	test_check_int_eq (PEM_write_X509 (file, certificate), 1, NULL);
+	(void) fclose (file);
+
+	EVP_PKEY_free (key);
+	X509_free (certificate);
+
+}
+
+// a session is not resumed after the certificate that it was verified with ended: the server has to show one
+static void test_client_secure_resume_expired (void) {
+
+	char path[TEST_CERTIFICATE_PATH_SIZE + SECURE_CLIENT_BODY_SIZE] = { 0 };
+	(void) snprintf (path, sizeof (path), "%s/short.pem", secure_client_certificates.directory);
+
+	const unsigned int valid = SECURE_CLIENT_SHORT_VALID * test_time_scale ();
+	secure_client_short_certificate (path, (long) valid);
+
+	SecureScript script = secure_script_default ();
+	script.chain = path;
+	script.keep = false;
+
+	SecureScriptServer *server = secure_script_start (&script);
+
+	CerverHttpClient *client = secure_client_create ();
+
+	secure_client_get (
+		client, secure_client_url (secure_client_name, server->port, "/"),
+		CERVER_HTTP_CLIENT_ERROR_NONE, SECURE_CLIENT_STATUS_OK, secure_client_text_body
+	);
+
+	(void) sleep (valid + 1);
+
+	secure_client_get (
+		client, secure_client_url (secure_client_name, server->port, "/"), CERVER_HTTP_CLIENT_ERROR_CERTIFICATE, 0, NULL
+	);
+
+	test_check_unsigned_eq (__atomic_load_n (&server->resumed, __ATOMIC_SEQ_CST), 0, NULL);
+
+	cerver_http_client_delete (client);
+
+	secure_script_stop (server);
+
+	(void) unlink (path);
+
+}
+
 // the protocols of a client can change after its first request was created: it is sent with the ones of then
 static void test_client_secure_changed (void) {
 
@@ -1013,6 +1085,7 @@ static void secure_client_tests_run (void) {
 	test_run (test_client_secure_certificates);
 	test_run (test_client_secure_close);
 	test_run (test_client_secure_resume);
+	test_run (test_client_secure_resume_expired);
 	test_run (test_client_secure_changed);
 	test_run (test_client_secure_http1);
 	test_run (test_client_secure_http2);
